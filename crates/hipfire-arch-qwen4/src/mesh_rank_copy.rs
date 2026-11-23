@@ -1079,7 +1079,14 @@ pub(crate) fn prepare_target_only(
             .lane_ple_normed_rows(row_begin, rows)
             .map_err(|e| format!("target-only window: PLE rows: {e}"))?;
         lane_call(bundle.with_lane(state, None, |b| {
-            b.rollback_verify_rows_retain_with(gpu, snapshot, consumed, &verify.rows, &ple_normed)
+            b.rollback_verify_rows_retain_with(
+                gpu,
+                snapshot,
+                consumed,
+                verify.rows.len(),
+                &verify.rows,
+                &ple_normed,
+            )
         }))
         .map_err(|e| format!("target-only window: ring rollback: {e}"))?;
     }
