@@ -5,7 +5,7 @@
 
 ## Purpose
 
-Gemma 4 text on one weight stack, state and layer program: the 12B dense, strictly admitted E2B/E4B, and the 26B-A4B MoE. Hybrid attention (5 sliding window-1024 layers per 1 full layer with head_dim 256/512, K=V sharing on full), sandwich RMSNorm with per-layer `layer_scalar`, attention scale 1.0 (Q pre-scaled so kernel's `1/√d` cancels), `logit_softcap` = 30, `softcap_scale` 60. Verified against HF Gemma4 F32. The `//!` docs in [`src/lib.rs`](src/lib.rs) enumerate the distinguishing features vs plain pre-norm. `bundle.rs` owns the engine session cache (`SessionState`); `mtp.rs` puts the EAGLE drafter on the generic `MtpDrafter`/`SpecTarget` seams; `emit.rs` routes thought-channel output for AR and spec.
+Gemma 4 text on one weight stack, state and layer program: the 12B dense, strictly admitted E2B/E4B, and the 26B-A4B MoE. Hybrid attention (5 sliding window-1024 layers per 1 full layer with head_dim 256/512, K=V sharing on full), sandwich RMSNorm with per-layer `layer_scalar`, attention scale 1.0 (Q pre-scaled so kernel's `1/√d` cancels), `logit_softcap` = 30, `softcap_scale` 60. Verified against HF Gemma4 F32. The `//!` docs in [`src/lib.rs`](src/lib.rs) enumerate the distinguishing features vs plain pre-norm. `bundle.rs` owns the engine session cache (`SessionState`); `bundle/mesh_family.rs` declares the G12 engine-loop family (`MeshFamily`: step program, prompt schedule, one-owner bindings); `mtp.rs` puts the EAGLE drafter on the generic `MtpDrafter`/`SpecTarget` seams; `emit.rs` routes thought-channel output for AR and spec.
 
 ## Gotchas
 
