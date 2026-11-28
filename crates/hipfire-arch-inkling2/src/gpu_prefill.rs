@@ -65,6 +65,7 @@ use rdna_compute::inkling2_attention::{inkling2_attn_fa2_splits, Fa2Bias, Inklin
 use rdna_compute::inkling2_attention_prefill::{Inkling2PrefillAttn, INKLING2_ATTN_PREFILL_REL};
 use rdna_compute::inkling2_fuse::{FzRow, FzTarget, Inkling2FzMixNormRot};
 use rdna_compute::inkling2_fuse_post::{FzKv16, Inkling2DecodeAddr, Inkling2FzAttnPost};
+use rdna_compute::inkling2_fuse_q8::fz_q8_bytes;
 use rdna_compute::inkling2_fuse_row::{FzGemvSeg, Inkling2FzRouteRow, FZ_ROUTE_MAX_K};
 use rdna_compute::inkling2_hilo::{Inkling2HiloBlend, Inkling2HiloGemm};
 use rdna_compute::{DType, Gpu, GpuTensor, Int8MmqPrepared};
@@ -1433,6 +1434,57 @@ fn linear_rot(
     Ok(())
 }
 
+/// [`linear_rot`] of the blocked A8 dense route over rows whose producer
+/// already quantized them into the `block_i8_128` sidecar `xq`
+/// (`[K/128, rows]` records; [`dense_q8_route`]): the A8 GEMM with the `set`
+/// epilogue, bitwise the batched entry's zero-fill + quantize + `add` GEMM
+/// (the accumulators fold from +0 by `fma` and are never -0, so `set` stores
+/// what `+0 + acc` does).
+fn linear_q8(
+    gpu: &mut Gpu,
+    w: &WeightTensor,
+    xq: &GpuTensor,
+    y: &GpuTensor,
+    rows: usize,
+) -> Result<(), String> {
+    hip(
+        gpu.inkling2_dense_a8_set(&w.buf, xq, y, w.m, w.k, rows),
+        "a8 prequant gemm",
+    )
+}
+
+/// Whether this visit's dense projections run the A8 sidecar route
+/// ([`Gpu::inkling2_fz_mix_norm_rot_q8`], [`Gpu::inkling2_fz_gate_rot_q8`],
+/// [`linear_q8`]) instead of the F32 `x_rot` rows + [`linear_rot`]: a blocked
+/// multi-row visit at the A8 dense tier on gfx1201 where the batched GEMM entry
+/// would itself take its A8 arm at every dense width (`e` for Q/K/V/Rel/gate,
+/// `eattn` for O), over typed-XTS (MQ4G256V2 + AWQ) weights. Every other
+/// visit (F16/FP8/A4 route, row-exact, one row, frozen decode, other arch, or
+/// an A8 arm the entry would not take) keeps the F32 producers.
+fn dense_q8_route(
+    gpu: &Gpu,
+    c: &BlockCtx<'_>,
+    layer: &Inkling2GpuLayer,
+    n: usize,
+    e: usize,
+    eattn: usize,
+) -> bool {
+    let typed = |w: &WeightTensor, k: usize| {
+        w.gpu_dtype == DType::MQ4G256V2 && w.awq_scale.is_some() && w.k == k
+    };
+    c.mode.gemm
+        && n > 1
+        && c.frozen.is_none()
+        && c.routes.dense == PrefillActTier::A8
+        && gpu.arch_caps.is_gfx1201()
+        && gpu.inkling2_dense_a8_prequant_active(n, e)
+        && gpu.inkling2_dense_a8_prequant_active(n, eattn)
+        && [&layer.wq, &layer.wk, &layer.wv, &layer.wr, &layer.wgate]
+            .into_iter()
+            .all(|w| typed(w, e))
+        && typed(&layer.wo, eattn)
+}
+
 /// One-row [`linear_rot`]s `(w, x_rot [k], y [m])` with a common `k` in one
 /// launch ([`Gpu::inkling2_fz_gemv_segs`]): each segment is bitwise the
 /// singleton gfx1201 `gemv_mq4g256v2_multirow_r2` that `weight_gemv_prerotated`
@@ -1483,6 +1535,36 @@ fn fz(
             mix_eps,
         }),
         "mix/norm/producer",
+    )
+}
+
+/// [`fz`] of the attention-input launches (the ones with the dense producers):
+/// `q8` writes each producer's output as its A8 sidecar
+/// ([`Gpu::inkling2_fz_mix_norm_rot_q8`]) instead of the F32 `x_rot` rows.
+#[allow(clippy::too_many_arguments)]
+fn fz_roles(
+    gpu: &mut Gpu,
+    q8: bool,
+    states: &[&GpuTensor],
+    query: Option<&GpuTensor>,
+    out: &[FzRow<'_>],
+    n: usize,
+    e: usize,
+    mix_eps: f32,
+) -> Result<(), String> {
+    if !q8 {
+        return fz(gpu, states, query, out, n, e, mix_eps);
+    }
+    hip(
+        gpu.inkling2_fz_mix_norm_rot_q8(&Inkling2FzMixNormRot {
+            states,
+            query,
+            out,
+            rows: n,
+            n: e,
+            mix_eps,
+        }),
+        "mix/norm/producer a8",
     )
 }
 
@@ -1782,9 +1864,14 @@ fn visit_body(
     };
     // Producer outputs: Q, shared with Rel and gate when their AWQ sidecars
     // match (`qrg_awq_shared`), K and V. Normed inputs: Q's feeds the sinks;
-    // full layers' dynamic K/V taps read the normed K/V inputs.
+    // full layers' dynamic K/V taps read the normed K/V inputs. On the blocked
+    // A8 dense route (`q8`) a producer output is its `block_i8_128` sidecar
+    // (`[e/128, n]` records) rather than F32 rows: nothing else reads the F32
+    // `x_rot` rows, so they are never written.
+    let q8 = dense_q8_route(gpu, c, layer, n, e, eattn);
+    let rot_len = if q8 { fz_q8_bytes(n, e) / 4 } else { ne };
     let shared = layer.qrg_awq_shared;
-    let rot_q = ar.f32(gpu, ne, "rot_q")?;
+    let rot_q = ar.f32(gpu, rot_len, "rot_q")?;
     let qi = ar.f32(gpu, ne, "q_in")?;
     let ai = AttnIn {
         swa,
@@ -1796,15 +1883,15 @@ fn visit_body(
         rot_r: if shared {
             rot_q
         } else {
-            ar.f32(gpu, ne, "rot_r")?
+            ar.f32(gpu, rot_len, "rot_r")?
         },
         rot_g: if shared {
             rot_q
         } else {
-            ar.f32(gpu, ne, "rot_gate")?
+            ar.f32(gpu, rot_len, "rot_gate")?
         },
-        rot_k: ar.f32(gpu, ne, "rot_k")?,
-        rot_v: ar.f32(gpu, ne, "rot_v")?,
+        rot_k: ar.f32(gpu, rot_len, "rot_k")?,
+        rot_v: ar.f32(gpu, rot_len, "rot_v")?,
     };
     let (ki, vi, rot_r, rot_g, rot_k, rot_v) =
         (ai.ki, ai.vi, ai.rot_r, ai.rot_g, ai.rot_k, ai.rot_v);
@@ -1843,12 +1930,12 @@ fn visit_body(
     match (&msgs, attn_query) {
         (None, None) => {
             let rows = role_rows(1, ai.roles(ar, layer, [0, 0, 0])?, e, eps);
-            fz(gpu, &[x], None, &rows, n, e, eps)?
+            fz_roles(gpu, q8, &[x], None, &rows, n, e, eps)?
         }
         (None, Some((aq, qr))) => {
             let src = if qr >= 3 { [0, 1, 2] } else { [0, 0, 0] };
             let rows = role_rows(qr, ai.roles(ar, layer, src)?, e, eps);
-            fz(gpu, &states, Some(aq), &rows, n, e, eps)?
+            fz_roles(gpu, q8, &states, Some(aq), &rows, n, e, eps)?
         }
         (Some((bank, prev_out, cross, ctrls)), Some((aq, qr))) => {
             if cross.buf.size() / 4 < 4 * e {
@@ -1908,7 +1995,7 @@ fn visit_body(
                 .collect::<Result<Vec<_>, _>>()?;
             let srcs: Vec<&GpuTensor> = outs_v.iter().collect();
             let rows = role_rows(3, ai.roles(ar, layer, [0, 1, 2])?, e, eps);
-            fz(gpu, &srcs, None, &rows, n, e, eps)?;
+            fz_roles(gpu, q8, &srcs, None, &rows, n, e, eps)?;
         }
         (Some(_), None) => return Err("inkling2 prefill: phys 0 has no base".into()),
     }
@@ -1935,7 +2022,11 @@ fn visit_body(
         gemv_one_row(gpu, &ps)?;
     } else {
         for &(w, x, y) in &projs[..4] {
-            linear_rot(gpu, w, ar.get(x), ar.get(y), n, gemm)?;
+            if q8 {
+                linear_q8(gpu, w, ar.get(x), ar.get(y), n)?;
+            } else {
+                linear_rot(gpu, w, ar.get(x), ar.get(y), n, gemm)?;
+            }
         }
     }
     // Dynamic conv taps (full layers).
@@ -2131,30 +2222,59 @@ fn visit_body(
     // Output gate (sigmoid · mul folded into the `wo` producer), projection,
     // post conv + residual.
     if !one_row_proj {
-        linear_rot(gpu, &layer.wgate, ar.get(rot_g), ar.get(gate), n, gemm)?;
+        if q8 {
+            linear_q8(gpu, &layer.wgate, ar.get(rot_g), ar.get(gate), n)?;
+        } else {
+            linear_rot(gpu, &layer.wgate, ar.get(rot_g), ar.get(gate), n, gemm)?;
+        }
     }
-    let rot_o = ar.f32(gpu, n * eattn, "rot_o")?;
+    let rot_o = ar.f32(
+        gpu,
+        if q8 {
+            fz_q8_bytes(n, eattn) / 4
+        } else {
+            n * eattn
+        },
+        "rot_o",
+    )?;
     let wo_awq = layer
         .wo
         .awq_scale
         .as_ref()
         .ok_or("inkling2 prefill: wo without its AWQ sidecar")?;
-    hip(
-        gpu.inkling2_fz_gate_rot(
-            ar.get(attn_heads),
-            ar.get(gate),
-            wo_awq,
-            ar.get(rot_o),
-            eattn,
-            n,
-        ),
-        "gate producer",
-    )?;
+    if q8 {
+        hip(
+            gpu.inkling2_fz_gate_rot_q8(
+                ar.get(attn_heads),
+                ar.get(gate),
+                wo_awq,
+                ar.get(rot_o),
+                eattn,
+                n,
+            ),
+            "gate producer a8",
+        )?;
+    } else {
+        hip(
+            gpu.inkling2_fz_gate_rot(
+                ar.get(attn_heads),
+                ar.get(gate),
+                wo_awq,
+                ar.get(rot_o),
+                eattn,
+                n,
+            ),
+            "gate producer",
+        )?;
+    }
     let wo_out = ar.f32(gpu, ne, "wo_out")?;
     // The frozen decode folds the post conv + residual into the o GEMV
     // (`inkling2_fz_gemv_conv_res`, bitwise the two launches below).
+    // `q8` needs n > 1 and no frozen state, so it never meets `fold_o`.
     let fold_o = c.frozen.is_some() && one_row_proj;
-    if !fold_o {
+    if q8 {
+        linear_q8(gpu, &layer.wo, ar.get(rot_o), ar.get(wo_out), n)?;
+    } else if !fold_o {
         linear_rot(gpu, &layer.wo, ar.get(rot_o), ar.get(wo_out), n, gemm)?;
     }
     // AttnRes bookkeeping: first visit of a block pushes x and takes the

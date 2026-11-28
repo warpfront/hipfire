@@ -16,6 +16,10 @@
 //!   (256 threads) per (row, query row); the mix keeps the states in registers,
 //!   so the bank is read once instead of three times and the per-state
 //!   reductions share their barrier levels (each state's tree is unchanged).
+//!
+//! The blocked A8 prefill's twin of the producer stage, quantizing straight into
+//! the `block_i8_128` sidecar, is [`crate::inkling2_fuse_q8`]: a separate module,
+//! so the kernels here (also the decode body's) keep their text, symbol and ABI.
 
 use std::ffi::c_void;
 

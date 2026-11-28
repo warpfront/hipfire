@@ -961,6 +961,7 @@ module	inkling2_control_blend	non-core-family	Non-core family route: Inkling-2-M
 module	inkling2_embed	non-core-family	Non-core family route: Inkling-2-Mini (arch 24), gfx1201 blocked prefill embedding decode; rdna-compute/src/inkling2_embed.rs:131
 module	inkling2_fuse	non-core-family	Non-core family route: Inkling-2-Mini (arch 24), gfx1201 blocked-body fused mix/norm/producer glue; rdna-compute/src/inkling2_fuse.rs:461
 module	inkling2_fuse_post	non-core-family	Non-core family route: Inkling-2-Mini (arch 24), gfx1201 blocked-body fused attention epilogue / gate / conv glue; rdna-compute/src/inkling2_fuse_post.rs:308
+module	inkling2_fuse_q8	non-core-family	Non-core family route: Inkling-2-Mini (arch 24), gfx1201 blocked-prefill dense producers quantizing into the A8 sidecar; rdna-compute/src/inkling2_fuse_q8.rs:534
 module	inkling2_fuse_row	non-core-family	Non-core family route: Inkling-2-Mini (arch 24), gfx1201 one-row fused projections and routing; rdna-compute/src/inkling2_fuse_row.rs:267
 module	inkling2_gpu_forward	non-core-family	Non-core family route: Inkling-2-Mini (arch 24); hipfire-arch-inkling2/src/gpu_forward.rs:170
 module	inkling2_gpu_prefill	non-core-family	Non-core family route: Inkling-2-Mini (arch 24), blocked prefill row kernels; hipfire-arch-inkling2/src/gpu_prefill.rs:437

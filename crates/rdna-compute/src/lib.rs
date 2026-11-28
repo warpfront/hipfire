@@ -85,6 +85,7 @@ pub mod inkling2_control;
 pub mod inkling2_embed;
 pub mod inkling2_fuse;
 pub mod inkling2_fuse_post;
+pub mod inkling2_fuse_q8;
 pub mod inkling2_fuse_row;
 pub mod inkling2_hilo;
 pub mod inkling2_mix;
