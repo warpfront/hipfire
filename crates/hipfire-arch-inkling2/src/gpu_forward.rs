@@ -294,6 +294,41 @@ fn free_all(gpu: &mut Gpu, ts: Vec<GpuTensor>) {
     }
 }
 
+/// Host→device upload into a pool-served buffer. `Gpu::upload_raw` /
+/// `upload_f32` `hipMalloc` outside the pool, and `free_tensor` then parks that
+/// buffer, so a per-token upload grows device memory and the free list without
+/// bound. Here the pool serves the buffer and `free_tensor` returns it, so the
+/// same bytes are reused from the next token on.
+fn upload_pooled(
+    gpu: &mut Gpu,
+    bytes: &[u8],
+    shape: &[usize],
+    dtype: DType,
+    what: &str,
+) -> Result<GpuTensor, String> {
+    let t = gpu
+        .alloc_tensor(shape, dtype)
+        .map_err(|e| format!("inkling2 gpu fwd: alloc {what}: {e:?}"))?;
+    if let Err(e) = gpu.memcpy_htod_auto(&t.buf, bytes) {
+        let _ = gpu.free_tensor(t);
+        return Err(format!("inkling2 gpu fwd: upload {what}: {e:?}"));
+    }
+    Ok(t)
+}
+
+/// Return every tensor in `v` to the pool (all of them, even after a failure)
+/// and report the first failure.
+fn free_owned(gpu: &mut Gpu, v: &mut Vec<GpuTensor>, what: &str) -> Result<(), String> {
+    let mut res = Ok(());
+    for t in std::mem::take(v) {
+        let f = hip(gpu.free_tensor(t), what);
+        if res.is_ok() {
+            res = f;
+        }
+    }
+    res
+}
+
 /// Checked non-owning byte-range view into a pool-served buffer.
 ///
 /// The reuse pool best-fit may hand a larger buffer to an exact-size request,
@@ -413,10 +448,13 @@ fn dup(gpu: &mut Gpu, src: &GpuTensor, what: &str) -> Result<GpuTensor, String> 
     let out = gpu
         .alloc_tensor(&[n], DType::F32)
         .map_err(|e| format!("inkling2 gpu fwd: dup {what}: {e:?}"))?;
-    hip(
+    if let Err(e) = hip(
         gpu.copy_rows_strided_f32(src, &out, 1, n, n, n, 0, None),
         "dup",
-    )?;
+    ) {
+        let _ = gpu.free_tensor(out);
+        return Err(e);
+    }
     Ok(out)
 }
 
@@ -626,7 +664,9 @@ fn gpu_control(
     ) {
         return fail(gpu, tmp, format!("inkling2 gpu fwd: control: {e2:?}"));
     }
-    let _ = tmp.remove(scratch);
+    // The scratch is a pool owner: return it (dropping the handle would leak
+    // the pool buffer for the life of the Gpu).
+    let _ = gpu.free_tensor(tmp.remove(scratch));
     let got = tmp.remove(out);
     free_all(gpu, tmp);
     Ok(got)
@@ -1057,14 +1097,14 @@ fn run_visit(
     let n_kv = slots.len();
     let dist_bytes: Vec<u8> = dists.iter().flat_map(|d| d.to_le_bytes()).collect();
     let dist = step!(
-        hip(gpu.upload_raw(&dist_bytes, &[dist_bytes.len()]), "dist"),
+        upload_pooled(gpu, &dist_bytes, &[dist_bytes.len()], DType::Raw, "dist"),
         "dist"
     );
     tmp.push(dist);
     let di = tmp.len() - 1;
     let slot_bytes: Vec<u8> = slots.iter().flat_map(|s| s.to_le_bytes()).collect();
     let slot_buf = step!(
-        hip(gpu.upload_raw(&slot_bytes, &[slot_bytes.len()]), "slots"),
+        upload_pooled(gpu, &slot_bytes, &[slot_bytes.len()], DType::Raw, "slots"),
         "slots"
     );
     tmp.push(slot_buf);
@@ -1577,7 +1617,8 @@ fn step_visit(
     trace: &mut Option<Vec<Vec<f32>>>,
 ) -> Result<(), String> {
     let phys = cfg.loop_cfg.layer_phys(visit);
-    let x = o.x.take().expect("inkling2 gpu fwd: missing x");
+    // Validate and build the message tuple before `o.x` is taken: an early
+    // refusal must leave the stream owner where `drive` frees it.
     let msgs = match take_msgs {
         Some((core_i, _)) => {
             let skip = o.prelude_blocks.len() + 1;
@@ -1607,7 +1648,8 @@ fn step_visit(
         }
         None => None,
     };
-    let vo = run_visit(
+    let x = o.x.take().expect("inkling2 gpu fwd: missing x");
+    let vo = match run_visit(
         gpu,
         cfg,
         &gw.layers[phys],
@@ -1619,16 +1661,26 @@ fn step_visit(
         msgs,
         gs,
         cap,
-    )?;
-    if let Some(t) = trace.as_mut() {
-        t.push(dl(gpu, &vo.visit_out)?);
-    }
+    ) {
+        Ok(vo) => vo,
+        Err(e) => {
+            // run_visit released its own temporaries; the stream owner goes
+            // back so `drive` frees it.
+            o.x = Some(x);
+            return Err(e);
+        }
+    };
+    // Register every surviving owner before any fallible step.
+    let trace_row = trace.as_ref().map(|_| dl(gpu, &vo.visit_out));
     if let Some(p) = vo.push {
         o.blocks.push(p);
     }
-    hip(gpu.free_tensor(x), "x free")?;
     o.x = Some(vo.visit_out);
-    Ok(())
+    let freed = hip(gpu.free_tensor(x), "x free");
+    if let (Some(row), Some(t)) = (trace_row, trace.as_mut()) {
+        t.push(row?);
+    }
+    freed
 }
 
 /// Capture-swap helper: run one loop iteration capturing only when
@@ -1683,14 +1735,29 @@ fn drive_body(
     // Embed: host row decode (packed qt44 stays on the host by 01 design),
     // then the token RMSNorm on the device.
     let row = gw.embed_packed.row_f32(token_id)?;
-    let emb = hip(gpu.upload_f32(&row, &[e]), "embed upload")?;
-    let tok = hip(gpu.alloc_tensor(&[e], DType::F32), "tok")?;
-    hip(
-        gpu.rmsnorm_f32(&emb, &gw.embed_norm, &tok, cfg.rms_norm_eps),
-        "embed norm",
-    )?;
-    hip(gpu.free_tensor(emb), "embed free")?;
+    let row_bytes: Vec<u8> = row.iter().flat_map(|v| v.to_le_bytes()).collect();
+    let emb = upload_pooled(gpu, &row_bytes, &[e], DType::F32, "embed upload")?;
+    let tok = match hip(gpu.alloc_tensor(&[e], DType::F32), "tok") {
+        Ok(t) => t,
+        Err(msg) => {
+            let _ = gpu.free_tensor(emb);
+            return Err(msg);
+        }
+    };
+    // `tok` is registered before the norm: `drive` frees it on any failure.
     o.x = Some(tok);
+    let normed = hip(
+        gpu.rmsnorm_f32(
+            &emb,
+            &gw.embed_norm,
+            o.x.as_ref().expect("x"),
+            cfg.rms_norm_eps,
+        ),
+        "embed norm",
+    );
+    let emb_freed = hip(gpu.free_tensor(emb), "embed free");
+    normed?;
+    emb_freed?;
     let mut visit = 0usize;
     // Prelude visits 0..core_start.
     for _ in 0..cfg.loop_cfg.core_start {
@@ -1711,11 +1778,22 @@ fn drive_body(
     }
     // Snapshot prelude stream for the pass resets.
     o.prelude_x = Some(dup(gpu, o.x.as_ref().expect("x"), "prelude_x")?);
-    for b in o.blocks.drain(..) {
-        let d = dup(gpu, &b, "prelude_block")?;
-        o.prelude_blocks.push(d);
-        hip(gpu.free_tensor(b), "block free")?;
+    // Every drained block is freed even if a dup fails part-way.
+    let src_blocks = std::mem::take(&mut o.blocks);
+    let mut moved = Ok(());
+    for b in src_blocks {
+        if moved.is_ok() {
+            match dup(gpu, &b, "prelude_block") {
+                Ok(d) => o.prelude_blocks.push(d),
+                Err(msg) => moved = Err(msg),
+            }
+        }
+        let f = hip(gpu.free_tensor(b), "block free");
+        if moved.is_ok() {
+            moved = f;
+        }
     }
+    moved?;
     // prev_* seeds pass 1's bank (pass 0 itself takes no messages).
     for b in &o.prelude_blocks {
         o.prev_blocks.push(dup(gpu, b, "prev_block")?);
@@ -1727,9 +1805,7 @@ fn drive_body(
         if let Some(x) = o.x.take() {
             hip(gpu.free_tensor(x), "x free")?;
         }
-        for b in o.blocks.drain(..) {
-            hip(gpu.free_tensor(b), "block free")?;
-        }
+        free_owned(gpu, &mut o.blocks, "block free")?;
         o.x = Some(dup(gpu, o.prelude_x.as_ref().expect("x"), "pass x")?);
         for b in &o.prelude_blocks {
             o.blocks.push(dup(gpu, b, "pass block")?);
@@ -1753,9 +1829,7 @@ fn drive_body(
         }
         // prev_* for the next pass (dead after the last one — skip it).
         if pass + 1 < cfg.loop_cfg.num_passes {
-            for b in o.prev_blocks.drain(..) {
-                hip(gpu.free_tensor(b), "prev block free")?;
-            }
+            free_owned(gpu, &mut o.prev_blocks, "prev block free")?;
             for b in &o.blocks {
                 o.prev_blocks.push(dup(gpu, b, "prev block")?);
             }

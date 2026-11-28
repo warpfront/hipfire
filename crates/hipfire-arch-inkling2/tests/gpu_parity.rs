@@ -723,3 +723,277 @@ fn gate4_tok_per_sec() {
         1.0 / dt
     );
 }
+
+// ---------------------------------------------------------------------------
+// Scalar ownership (CARDS-PLAN slice 1): every pool owner the scalar body takes
+// is returned on success and on every failure.
+// ---------------------------------------------------------------------------
+
+/// Pool and device census for the ownership tests.
+#[derive(Clone, Copy, Debug)]
+struct PoolSnap {
+    /// Real `hipMalloc` calls so far (pool misses).
+    new: usize,
+    /// Free-list hits so far.
+    reused: usize,
+    /// Cumulative bytes of those `hipMalloc`s.
+    bytes_new: usize,
+    /// Bytes parked in the pool free lists (allocated, owned by no tensor).
+    parked: usize,
+    /// Device bytes in use minus parked: weights, state and any leaked owner.
+    live: usize,
+}
+
+fn pool_snap(gpu: &Gpu) -> PoolSnap {
+    let (new, reused, bytes_new) = gpu.pool_stats();
+    let (free, total) = gpu.device_mem_info().expect("device mem info");
+    let parked = gpu.pool_parked_bytes();
+    PoolSnap {
+        new,
+        reused,
+        bytes_new,
+        parked,
+        live: total.saturating_sub(free).saturating_sub(parked),
+    }
+}
+
+fn env_usize(name: &str, default: usize) -> usize {
+    std::env::var(name)
+        .ok()
+        .map(|v| {
+            v.parse()
+                .unwrap_or_else(|_| panic!("{name}={v}: not a number"))
+        })
+        .unwrap_or(default)
+}
+
+/// Deterministic prompt token `i` (any id below the unpadded vocab).
+fn plateau_token(i: usize, vocab: usize) -> u32 {
+    (((i as u64 + 1) * 2_654_435_761 + 12_345) % vocab as u64) as u32
+}
+
+fn unload(bundle: &mut Inkling2Bundle, gpu: &mut Gpu) {
+    if let Some(gw) = bundle.gpu_weights.take() {
+        gw.free_gpu(gpu);
+    }
+    if let Some(gs) = bundle.gpu_state.take() {
+        gs.free_gpu(gpu);
+    }
+    gpu.drain_pool();
+}
+
+/// Release-on-error oracle: a scalar token that fails mid-body (full-layer KV
+/// overflow at `pos == max_seq`, after earlier visits already hold the stream,
+/// block and temporaries) must return every owner it took. Repeated failures
+/// leave live device bytes and the `hipMalloc` count flat; a token still runs
+/// afterwards.
+#[test]
+#[ignore = "needs the 14 GB MQ4 artifact + a HIP GPU"]
+fn scalar_release_on_error_oracle() {
+    const MAX_SEQ: usize = 64;
+    let (cfg, weights) = open_artifact();
+    let mut gpu = test_gpu();
+    let (gw, gs) = upload_test_bundle(&cfg, &weights, &mut gpu, MAX_SEQ);
+    let mut bundle = make_bundle(cfg, weights, gw, gs);
+    let uma = gpu.is_uma();
+
+    // Fill the session to the row limit with real tokens (JIT, pool classes,
+    // every ring/KV slot written), so the next token passes every SWA visit and
+    // fails at the first full-attention visit, mid-body.
+    for pos in 0..MAX_SEQ {
+        let t = plateau_token(pos, bundle.config.unpadded_vocab_size);
+        forward_token_gpu(&mut bundle, &mut gpu, t, pos).expect("fill token");
+    }
+    let base = pool_snap(&gpu);
+    eprintln!("release-on-error: baseline {base:?} uma={uma}");
+
+    let mut snaps = Vec::new();
+    for i in 0..4 {
+        let err = forward_token_gpu(&mut bundle, &mut gpu, 12345, MAX_SEQ)
+            .expect_err("a token at pos == max_seq must fail");
+        assert!(
+            err.contains("KV overflow"),
+            "failure {i} must be the mid-body full-layer overflow, got `{err}`"
+        );
+        let s = pool_snap(&gpu);
+        eprintln!("release-on-error: failure {i}: `{err}` {s:?}");
+        snaps.push(s);
+    }
+    if !uma {
+        // Parked bytes may move (a pool class can drain or refill); bytes owned
+        // by a tensor may not.
+        for (i, s) in snaps.iter().enumerate() {
+            assert_eq!(
+                s.live, base.live,
+                "failure {i} leaked device bytes: live {} vs baseline {}",
+                s.live, base.live
+            );
+        }
+    }
+    for w in snaps.windows(2).skip(1) {
+        assert_eq!(
+            w[1].new, w[0].new,
+            "a repeated failing token still hipMallocs ({:?} -> {:?})",
+            w[0], w[1]
+        );
+    }
+
+    // The session survives: restart it and run a real token.
+    bundle
+        .gpu_state
+        .as_mut()
+        .unwrap()
+        .reset_session_state(&mut gpu)
+        .expect("reset after failures");
+    let logits = forward_token_gpu(&mut bundle, &mut gpu, 5000, 0).expect("token after failures");
+    assert!(logits.iter().all(|v| v.is_finite()));
+    unload(&mut bundle, &mut gpu);
+    eprintln!("release-on-error: PASS");
+}
+
+/// Allocation plateau: `INKLING2_PLATEAU_LOADS` (3) fresh loads, each running
+/// `INKLING2_PLATEAU_REPS` (3) repeats of a scalar prefill of
+/// `INKLING2_PLATEAU_PREFILL` (96) tokens, session reset, then
+/// `INKLING2_PLATEAU_DECODE` (16) greedy steps, then unload + drain + reload.
+/// After the first repeat warms the pool classes, later repeats must not
+/// `hipMalloc` and must keep live device bytes flat; unload returns to the
+/// empty-device baseline. Counters print per repeat. Admitted-limit run:
+/// `INKLING2_PLATEAU_PREFILL=8064 INKLING2_PLATEAU_DECODE=128`.
+#[test]
+#[ignore = "needs the 14 GB MQ4 artifact + a HIP GPU; long at full size"]
+fn scalar_allocation_plateau() {
+    let loads = env_usize("INKLING2_PLATEAU_LOADS", 3);
+    let reps = env_usize("INKLING2_PLATEAU_REPS", 3);
+    let prefill = env_usize("INKLING2_PLATEAU_PREFILL", 96);
+    let decode = env_usize("INKLING2_PLATEAU_DECODE", 16);
+    assert!(reps >= 3, "need >= 3 repeats to see a plateau");
+    let max_seq = prefill + decode;
+    let (cfg, weights) = open_artifact();
+    let vocab = cfg.unpadded_vocab_size;
+    let mut gpu = test_gpu();
+    let uma = gpu.is_uma();
+    let empty = pool_snap(&gpu);
+    eprintln!("plateau: empty device {empty:?} uma={uma} prefill={prefill} decode={decode}");
+
+    let mut unloaded_live: Option<usize> = None;
+    let (gw, gs) = upload_test_bundle(&cfg, &weights, &mut gpu, max_seq);
+    let mut bundle = make_bundle(cfg, weights, gw, gs);
+    for load in 0..loads {
+        if load > 0 {
+            let (gw, gs) =
+                upload(&bundle.weights, &bundle.config, &mut gpu, max_seq).expect("gpu reload");
+            bundle.gpu_weights = Some(gw);
+            bundle.gpu_state = Some(gs);
+        }
+        let mut snaps: Vec<PoolSnap> = Vec::new();
+        for rep in 0..reps {
+            bundle
+                .gpu_state
+                .as_mut()
+                .unwrap()
+                .reset_session_state(&mut gpu)
+                .expect("reset");
+            let mut pos = 0usize;
+            for i in 0..prefill {
+                let t = plateau_token(i, vocab);
+                forward_token_gpu(&mut bundle, &mut gpu, t, pos).expect("prefill token");
+                pos += 1;
+            }
+            let mut last = plateau_token(prefill, vocab);
+            for _ in 0..decode {
+                let logits =
+                    forward_token_gpu(&mut bundle, &mut gpu, last, pos).expect("decode token");
+                pos += 1;
+                last = argmax(&logits) as u32;
+            }
+            let s = pool_snap(&gpu);
+            eprintln!("plateau: load {load} rep {rep}: {s:?}");
+            snaps.push(s);
+        }
+        for r in 2..reps {
+            assert_eq!(
+                snaps[r].new,
+                snaps[r - 1].new,
+                "load {load} rep {r}: pool still hipMallocs after warm-up"
+            );
+        }
+        if !uma {
+            for r in 1..reps {
+                assert_eq!(
+                    snaps[r].live,
+                    snaps[r - 1].live,
+                    "load {load} rep {r}: live bytes drift {} -> {}",
+                    snaps[r - 1].live,
+                    snaps[r].live
+                );
+            }
+        }
+        unload(&mut bundle, &mut gpu);
+        let after = pool_snap(&gpu);
+        eprintln!("plateau: load {load} unloaded: {after:?}");
+        // The first unload fixes the residue (HIP context, loaded code objects);
+        // every later unload must return to exactly that: a model swap leaks nothing.
+        if !uma {
+            match unloaded_live {
+                None => unloaded_live = Some(after.live),
+                Some(first) => assert!(
+                    after.live.abs_diff(first) <= 2 << 20,
+                    "load {load}: unload left {} live bytes vs {first} after the first unload",
+                    after.live
+                ),
+            }
+        }
+    }
+    eprintln!("plateau: PASS");
+}
+
+/// Full-vector digests of the scalar body, for before/after byte comparison:
+/// SHA-256 of every logits vector (f32 little-endian bytes) at the short gate-3b
+/// positions, and of the chain over `INKLING2_DIGEST_LONG` (48) positions
+/// (default 48; use > 1100 to wrap the SWA ring). Prints `DIGEST` lines.
+#[test]
+#[ignore = "needs the 14 GB MQ4 artifact + a HIP GPU"]
+fn scalar_logits_digest() {
+    use sha2::{Digest, Sha256};
+    const SHORT: [u32; 4] = [5000, 12345, 777, 31274];
+    let long = env_usize("INKLING2_DIGEST_LONG", 48);
+    let (cfg, weights) = open_artifact();
+    let vocab = cfg.unpadded_vocab_size;
+    let mut gpu = test_gpu();
+    let (gw, gs) = upload_test_bundle(&cfg, &weights, &mut gpu, long.max(SHORT.len()) + 8);
+    let mut bundle = make_bundle(cfg, weights, gw, gs);
+    let hex = |d: &[u8]| d.iter().map(|b| format!("{b:02x}")).collect::<String>();
+    let bytes = |l: &[f32]| l.iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<u8>>();
+
+    for (pos, &t) in SHORT.iter().enumerate() {
+        let l = forward_token_gpu(&mut bundle, &mut gpu, t, pos).expect("short token");
+        let b = bytes(&l);
+        eprintln!(
+            "DIGEST short pos {pos} bytes {} sha256 {}",
+            b.len(),
+            hex(&Sha256::digest(&b))
+        );
+    }
+    bundle
+        .gpu_state
+        .as_mut()
+        .unwrap()
+        .reset_session_state(&mut gpu)
+        .expect("reset");
+    let mut chain = Sha256::new();
+    let mut last_sha = String::new();
+    for pos in 0..long {
+        let t = plateau_token(pos, vocab);
+        let l = forward_token_gpu(&mut bundle, &mut gpu, t, pos).expect("long token");
+        let b = bytes(&l);
+        chain.update(&b);
+        if pos + 1 == long {
+            last_sha = hex(&Sha256::digest(&b));
+        }
+    }
+    eprintln!(
+        "DIGEST long positions {long} chain sha256 {} last-row sha256 {last_sha}",
+        hex(&chain.finalize())
+    );
+    unload(&mut bundle, &mut gpu);
+}
