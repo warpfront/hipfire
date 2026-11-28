@@ -408,10 +408,10 @@ impl Driver {
         }
         // Peak requests holding state at once, for each of them
         // (`continuous_batch.max_active_lanes`).
-        let active = self.core.active();
-        for &idx in &active {
+        let active = self.core.active().count();
+        for idx in self.core.active() {
             if let Some(BatchLane::Running(lane)) = sched.lanes.get_mut(idx) {
-                lane.max_active_lanes = lane.max_active_lanes.max(active.len());
+                lane.max_active_lanes = lane.max_active_lanes.max(active);
             }
         }
         let mut ctx = Ctx::of(
@@ -1834,7 +1834,7 @@ impl Batch for Ctx<'_> {
             .zip(windows)
             .map(|(&(idx, _), window)| {
                 if let Some(spec) = self.live(idx).lane_spec.as_mut() {
-                    if window.drafted > 0 {
+                    if !window.ar {
                         spec.tally.windows += 1;
                         spec.tally.accepted += window.accepted;
                     } else {

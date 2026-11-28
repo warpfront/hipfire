@@ -119,12 +119,14 @@ class Daemon:
         it after that many token or reasoning events (mid-decode)."""
         return self.generate_many([(rid, req, "now" if abort_now else abort_at_token)])[rid]
 
-    def generate_many(self, specs, then=None):
+    def generate_many(self, specs, then=None, after=None):
         """Run several requests at once to their terminal events; returns {rid: result}.
         specs: [(rid, req, abort)]; abort is None, "now" (sent right behind the
         request), "start" (sent on its `gen_start`: admitted, so it lands in the
         prompt) or N (sent after N token or reasoning events: mid-decode).
-        then: {rid: (rid2, req2)} sends rid2's `generate` right behind rid's abort."""
+        then: {rid: (rid2, req2)} sends rid2's `generate` right behind rid's abort.
+        after: {rid: (N, rid2, req2)} sends rid2's `generate` after rid's N-th token or
+        reasoning event (a peer that arrives while rid decodes)."""
         live = {}
 
         def generate(rid, req, abort):
@@ -153,6 +155,8 @@ class Daemon:
                 s["events"].append([t[0], e.get("text", "")])
                 if isinstance(s["abort"], int) and len(s["events"]) == s["abort"]:
                     abort_(rid)
+                if rid in (after or {}) and len(s["events"]) == after[rid][0]:
+                    generate(*after[rid][1:], None)
             elif t == "committed":  # HIPFIRE_EMIT_TOKEN_IDS=1: exact token ids
                 s["ids"].append([e.get("tok_id"), e.get("pos")])
             elif t == "commit_ready":
@@ -283,8 +287,10 @@ def run_batch(args, route, arm, out):
     """One fresh daemon on the continuous-batch route: turn 0 of P, P~, D, D~ at once;
     then their turn 1 at once, P's aborted on `gen_start` (in the prompt), D's after
     8 tokens; then P's and D's turn 1 again; then D's turn 2 alone (resident), aborted
-    after 8 tokens with P's turn 2 sent right behind the abort; then D's and D~'s turn 2.
-    Returns {request: result}."""
+    after 8 tokens with P's turn 2 sent right behind the abort; then D's and D~'s turn 2;
+    then D's and P's turn 0 again, each alone (S0c, S1c: the controls); then D's turn 0
+    (S0) with P's turn 0 (S1) arriving after its 8th token, so S0 moves into a lane
+    mid-decode. Returns {request: result}."""
     prefix = f"{out}/{route['name']}.batch.{arm}"
     wait_gpu_released()  # a `--conc` bench's daemon can still hold the reservation (HIPF-472 r4)
     d = Daemon(args.daemon, arm_env(route, arm), prefix, args.timeout)
@@ -294,6 +300,7 @@ def run_batch(args, route, arm, out):
         res["loaded"] = d.load(route["model"], {**route.get("load", {}), **route.get("batch_load", BATCH_LOAD)})
         hist = {c: chat_start(route, c[0]) + [{"role": "user", "content": BATCH_TURNS[c[0]][0]}]
                 for c in ("P", "P~", "D", "D~")}
+        first = {c: batch_req(list(hist[c]), mt) for c in ("P", "D")}
         res.update(d.generate_many([(c + "0", batch_req(hist[c], mt), None) for c in hist]))
         for c in hist:
             hist[c] += [{"role": "assistant", "content": res[c + "0"]["text"]},
@@ -313,6 +320,9 @@ def run_batch(args, route, arm, out):
         res.update(d.generate_many([("D3", batch_req(hist["D"], mt), "ready")],
                                    then={"D3": ("P3", batch_req(hist["P"], mt))}))
         res.update(d.generate_many([("D3r", batch_req(hist["D"], mt), None), ("D~3", batch_req(hist["D~"], mt), None)]))
+        res.update(d.generate_many([("S0c", first["D"], None)]))
+        res.update(d.generate_many([("S1c", first["P"], None)]))
+        res.update(d.generate_many([("S0", first["D"], None)], after={"S0": (8, "S1", first["P"])}))
     finally:
         res["daemon_rc"] = d.close()
     lines = Path(f"{prefix}.jsonl").read_text().splitlines()
@@ -331,7 +341,7 @@ def hist_len(r):
     return (d.get("cached_tokens") or 0) + (d.get("prefill_tokens") or 0) + n
 
 
-def batch_checks(rows, expect_engine, reuse_mode="turn", ref=None, eos_ids=()):
+def batch_checks(rows, expect_engine, reuse_mode="turn", ref=None, eos_ids=(), exact_rounds=False):
     """The `--batch` gates on one arm's rows (the run gates the engine arm only;
     legacy fn-lanes keep no records). Pure: --self-test drives it with fakes.
     - every request ends in `done`; the aborted ones `aborted`, the others batched
@@ -347,12 +357,15 @@ def batch_checks(rows, expect_engine, reuse_mode="turn", ref=None, eos_ids=()):
       control's reuse gives the control's tokens and ids
     - expect_engine: the engine logged the D2 and D3 aborts on the resident state
       (`resident_cancels`); a lane cancel passes the reuse gates but tests another path;
-      and every finished request counts its ids minus a terminal EOS (`eos_ids`)"""
+      and every finished request counts its ids minus a terminal EOS (`eos_ids`)
+    - expect_engine: S0, which moved into a lane mid-decode, and S1 equal their
+      controls S0c and S1c (each run alone) at the same reuse; with `exact_rounds`
+      (`conc.exact_rounds`) they and the twins also ran as many spec windows"""
     fails, unex, notes = [], [], []
     cached = lambda r: r["done"].get("cached_tokens") or 0
     same = lambda a, b: (a["events"], a["ids"]) == (b["events"], b["ids"])
     for name in ("P0", "P~0", "D0", "D~0", "P1", "P~1", "D1", "D~1", "P1r", "D1r", "D2", "P2", "D2r", "D~2",
-                 "D3", "P3", "D3r", "D~3"):
+                 "D3", "P3", "D3r", "D~3", "S0c", "S1c", "S0", "S1"):
         r, aborted = rows[name], name in ("P1", "D1", "D2", "D3")
         if r["type"] != "done":
             fails.append(f"{name} error: {r['done'].get('message')}")
@@ -375,6 +388,22 @@ def batch_checks(rows, expect_engine, reuse_mode="turn", ref=None, eos_ids=()):
     for a, b in (("P0", "P~0"), ("D0", "D~0")):
         if not same(rows[a], rows[b]):
             fails.append(f"twins {a}/{b} differ at turn 0")
+    # S0 moved into a lane mid-decode (S1 arrived after its 8th token): the engine's
+    # lanes are row-exact, so it equals its control run alone at the same reuse (HIPF-642)
+    if expect_engine:
+        if ((rows["S0"]["done"].get("continuous_batch") or {}).get("max_active_lanes") or 0) < 2:
+            unex.append("S0: S1 did not overlap it")
+        for a, b in (("S0", "S0c"), ("S1", "S1c")):
+            if cached(rows[a]) != cached(rows[b]):
+                notes.append(f"{a} reused {cached(rows[a])}, {b} {cached(rows[b])}: tokens not compared")
+            elif not same(rows[a], rows[b]):
+                fails.append(f"{a} differs from {b} at the same reuse")
+            elif exact_rounds and rows[a]["done"].get("rounds") != rows[b]["done"].get("rounds"):
+                fails.append(f"{a} ran {rows[a]['done'].get('rounds')} windows, {b} {rows[b]['done'].get('rounds')}")
+    if exact_rounds and expect_engine:
+        for a, b in (("P0", "P~0"), ("D0", "D~0")):
+            if rows[a]["done"].get("rounds") != rows[b]["done"].get("rounds"):
+                fails.append(f"twins {a}/{b} ran {rows[a]['done'].get('rounds')} and {rows[b]['done'].get('rounds')} windows")
     reuse = {}
     for turn, prev, n in (("P~1", "P~0", 0), ("D~1", "D~0", 0), ("P1r", "P0", 0), ("D1r", "D0", 0),
                           ("P2", "P1r", 1), ("D~2", "D~1", 1), ("D2r", "D1r", 1),
@@ -920,6 +949,12 @@ def conc_self_test():
     batch["backend"] = "batch"
     assert judge_conc({"legacy-noslots": spec_arm("legacy"), "engine-batch": batch},
                       {"spec": "gemma4_eagle"}, True)["ok"]
+    assert "require_overlap: no engine batch arm" in sj(spec_arm("engine"))["unexercised"]
+    # exact_rounds: a k>1 request that equals C1 ran as many windows (Loki HIPF-660 S2)
+    more = spec_arm("engine")
+    more["reqs"]["stateless/4/1/0/0"]["done"]["rounds"] = 4
+    assert sj(more, {**eagle, "exact_rounds": True})["fails"] == ["engine-noslots: rounds != C1 1"]
+    assert sj(more)["ok"] and sj(spec_arm("engine"), {**eagle, "exact_rounds": True})["ok"]
     # intended diff 6 on an EAGLE route: positions may differ from legacy, ids may not
     shift = spec_arm("engine")
     for x in shift["reqs"].values():
@@ -1082,11 +1117,22 @@ def batch_self_test():
                 "D2r": row("ij", cached=14), "D~2": row("ij", cached=14),  # turn 2 commits 14 + 5 + 2 = 21
                 "D3": row("kl", finish="aborted"), "P3": row("mn", cached=21),
                 "D3r": row("kl", cached=21), "D~3": row("kl", cached=21), "daemon_rc": 0,
-                "resident_cancels": ["D2", "D3"]}
+                "resident_cancels": ["D2", "D3"], "S0": row(), "S1": row(), "S0c": row(), "S1c": row()}
+        base["S0"]["done"]["continuous_batch"]["max_active_lanes"] = 2
         return {**base, **over}
     good = batch_checks(rows(), True)
     assert good["ok"] and not good["unexercised"] and not good["notes"], good
     assert good["reuse"]["P1r"] == [7, 7]
+    # a lane that a peer's arrival moved mid-decode equals its twin, also in windows (HIPF-642)
+    assert batch_checks(rows(S0=row("aX")), True)["fails"] == ["S0 differs from S0c at the same reuse"]
+    assert batch_checks(rows(S0=row()), True)["unexercised"] == ["S0: S1 did not overlap it"]
+    assert batch_checks(rows(S1=row("aX", cached=3)), True)["notes"] == [
+        "S1 reused 3, S1c 0: tokens not compared"]
+    w = rows()
+    w["S1"]["done"]["rounds"], w["D~0"]["done"]["rounds"] = 3, 2
+    assert batch_checks(w, True)["ok"]
+    assert batch_checks(w, True, exact_rounds=True)["fails"] == [
+        "S1 ran 3 windows, S1c None", "twins D0/D~0 ran None and 2 windows"], batch_checks(w, True, exact_rounds=True)
     p0 = row()
     p0["done"]["tokens"] = 2  # the old lane count: EOS "b" (98) counted
     assert batch_checks(rows(P0=p0), True, eos_ids=[98])["fails"] == [
@@ -1435,6 +1481,9 @@ def judge_conc(arms, c, expect_engine, eos_ids=()):
     fails, unexercised, report = [], [], {}
     if ref is None or (c.get("target") and target is None):
         fails.append("ref or target arm missing")
+    if c.get("require_overlap") and not any(a["loop"] == "engine" and a["backend"] == "batch"
+                                            for a in arms.values()):
+        unexercised.append("require_overlap: no engine batch arm")
     for tag, a in arms.items():
         if a["rc"] != 0 or not a["cells"] or not a["reqs"]:
             fails.append(f"{tag}: bench rc {a['rc']}, {len(a['cells'])} cells, {len(a['reqs'])} requests")
@@ -1483,6 +1532,14 @@ def judge_conc(arms, c, expect_engine, eos_ids=()):
                 r["c1_ne_cn"].append(k)
                 if why:
                     r["c1_ne_cn_exempt"][k] = why
+        # `exact_rounds` (lanes that run the singleton's windows, Gemma 4 EAGLE, HIPF-642):
+        # each k>1 request that equals its C1 request also ran as many windows; greedy
+        # verify keeps ids exact whatever the drafter proposes, so this catches lane
+        # drafter-state defects (Loki HIPF-660 S2)
+        r["rounds_ne_c1"] = sorted(
+            k for k, x in reqs.items() if c.get("exact_rounds") and k.split("/")[1] != "1"
+            and k not in r["c1_ne_cn"] and k not in r["c1_ne_cn_exempt"] and reqs.get(at(k, 1)) is not None
+            and x["done"].get("rounds") != reqs[at(k, 1)]["done"].get("rounds"))
         # G-tok: against the ref request with the same prefix reuse (same k first),
         # since a reused prefix and a cold prefill are not token-exact
         refs = {k: next((y for y in (rr.get(at(k, kk)) for kk in [k.split("/")[1], *ks])
@@ -1567,6 +1624,7 @@ def judge_conc(arms, c, expect_engine, eos_ids=()):
                     and m["ttft_p50_ms"] <= t["ttft_p50_ms"] * (1 + tol)
                     and m["ttft_p99_ms"] <= t["ttft_p99_ms"] * (1 + tol))
         for name, bad in (("errors", r["errors"]), ("loop", loop_bad), ("C1 != CN", r["c1_ne_cn"]),
+                          ("rounds != C1", r["rounds_ne_c1"]),
                           ("done.tokens", r["miscounted"]),
                           ("tokens != ref", r["ne_ref"]), ("cached_tokens < ref", r["cache_below_ref"]),
                           ("cached_tokens < C1", r["cache_below_c1"]),
@@ -1685,6 +1743,8 @@ def main():
     out.mkdir(parents=True, exist_ok=True)
     model = os.path.expanduser(route["model"])
     route["model"] = model
+    # load paths (an EAGLE drafter) expand like the model, for the A/B and --batch daemons
+    route["load"] = {k: os.path.expanduser(v) if isinstance(v, str) else v for k, v in route.get("load", {}).items()}
 
     # identify the harness when it starts: a run takes hours and the file may change under it
     me = Path(__file__).resolve()
@@ -1726,7 +1786,7 @@ def main():
         # gated on the engine arm; legacy fn-lanes keep no lane records (reference row)
         mode = route.get("batch_reuse", "turn")
         batch = {"engine": batch_checks(brows["engine"], route.get("expect_engine", False), mode, brows["legacy"],
-                                        route.get("eos_ids", ())),
+                                        route.get("eos_ids", ()), route.get("conc", {}).get("exact_rounds", False)),
                  "legacy_reference": batch_checks(brows["legacy"], False, mode), "arms": brows}
         unex += [f"batch: {u}" for u in batch["engine"]["unexercised"]]
         summary.append(f"batch reuse={batch['engine']['reuse']} "

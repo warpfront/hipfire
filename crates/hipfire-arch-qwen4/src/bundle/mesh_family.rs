@@ -204,7 +204,7 @@ impl Qwen4Bundle {
                     .find(|advance| advance.epoch == *epoch && !advance.committed_ids.is_empty())
                     .map(|advance| LaneWindow {
                         committed: advance.committed_ids.clone(),
-                        drafted: advance.verified_rows.saturating_sub(1),
+                        ar: advance.verified_rows <= 1,
                         accepted: advance.accepted_drafts,
                     })
                     .ok_or_else(|| format!("lane {} committed nothing", epoch.request_tag))

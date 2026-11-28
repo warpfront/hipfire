@@ -252,7 +252,7 @@ impl Gemma4Bundle {
             lane.n_tokens = advanced;
             windows.push(LaneWindow {
                 committed: window.committed,
-                drafted: window.drafts_generated,
+                ar: false,
                 accepted: window.accepted,
             });
         }

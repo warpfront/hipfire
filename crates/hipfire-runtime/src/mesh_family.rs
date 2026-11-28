@@ -222,8 +222,10 @@ pub trait MeshLanes {
 /// One lane's window ([`MeshLanes::step_windows`]).
 pub struct LaneWindow {
     pub committed: Vec<u32>,
-    /// Drafts it verified (0: an AR row).
-    pub drafted: usize,
+    /// The lane ran an AR row (a floor-retired lane), not a window. A
+    /// window that verifies its seed only is still a window, as on the
+    /// singleton.
+    pub ar: bool,
     pub accepted: usize,
 }
 

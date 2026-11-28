@@ -11,6 +11,7 @@
  "max_tokens": 64,
  "expect_engine": true,
  "batch_reuse": "prompt",
+ "chat_system": true,
  "name": "gemma4-26b-eagle",
  "conc": {
   "k": "1,2,4",
@@ -35,6 +36,7 @@
   ],
   "spec": "gemma4_eagle",
   "require_overlap": true,
+  "exact_rounds": true,
   "load": {
    "drafter": "~/mesh-validation/HIPF-522/fixtures/gemma4-26b-a4b-assistant.q8f16.hfq",
    "spec": 3

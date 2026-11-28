@@ -278,8 +278,9 @@ still hold it after its bench returned.
   tap (the requests on `<wire>.in` show them; a leading `~` in a string value
   is expanded). For a load knob the bench lacks, e.g. the Gemma 4 EAGLE
   drafter: `{"drafter": "<path>.hfq", "spec": 3}` (HIPF-633). The Gemma 4
-  EAGLE route is `benchmarks/engine-loop-ab/gemma4-26b-eagle.json`; run it
-  with `--conc-only` (its top-level `load.drafter` is sent unexpanded).
+  EAGLE route is `benchmarks/engine-loop-ab/gemma4-26b-eagle.json`. Its
+  top-level `load.drafter` (a leading `~` is expanded) loads the drafter for
+  the A/B and `--batch` daemons too.
 - `spec`: the `done.spec` every request of every arm must report, with at least
   one window (`rounds` > 0) and no `done.fallback`. An AR fallback fails the
   run instead of counting as a spec row (e.g. `"gemma4_eagle"`, HIPF-633). With
@@ -297,6 +298,11 @@ still hold it after its bench returned.
   lists `max_active_lanes` per cell (the most requests that held state at the
   same time as any request of the cell); it is a measurement only from daemons
   at or after `f2dd6695c` (HIPF-642), earlier daemons report a constant 1.
+- `exact_rounds` (lanes that run the singleton's windows, Gemma 4 EAGLE): each
+  k>1 request that equals its k=1 request (C1 == CN) also reports the same
+  `done.rounds`. Greedy verify keeps the ids exact whatever the drafter
+  proposes, so only the window count shows a lane drafter-state defect (Loki
+  HIPF-660 S2). `--batch` applies it to the twins and to S0/S1.
 
 Per cell (workload, k) the receipt reports the median over runs of output
 tok/s (Σ tokens / sample wall), TTFT p50/p99 from `t_send` (a client-side queue
@@ -381,6 +387,8 @@ pairs of conversations (identical messages): P (abort in the prompt) and D
 | 5 | turn 2 of D again (`D2r`) and of D~ (`D~2`, the control) | – |
 | 6 | turn 3 of D alone: it finishes on the resident state and the client aborts on `commit_ready`; P's turn 3 is sent right behind the abort | D on `commit_ready` |
 | 7 | turn 3 of D again (`D3r`) and of D~ (`D~3`) | – |
+| 8 | turn 0 of D alone (`S0c`), then turn 0 of P alone (`S1c`): the controls | – |
+| 9 | turn 0 of D (`S0`); turn 0 of P (`S1`) is sent after S0's 8th token event, so S0 moves into a lane mid-decode | – |
 
 Gates, on the engine arm (the legacy arm is a reference row: legacy fn-lanes
 keep no records):
@@ -418,6 +426,9 @@ keep no records):
   `resident_cancels`). A changed timing that cancels D2 or D3 in a lane can
   pass every reuse gate, but it does not test the resident cancel, so it fails
   here (HIPF-616)
+- with `expect_engine`, S0 equals S0c and S1 equals S1c (tokens and ids) when
+  each pair reuses the same prefix (otherwise only noted). S0 must report
+  `max_active_lanes` >= 2, else the step is unexercised (HIPF-642)
 
 The notes also list the requests whose lane record the engine logged as not
 continued (`refused`, tag N = the N-th `gen_start` on the daemon's stdout), so
