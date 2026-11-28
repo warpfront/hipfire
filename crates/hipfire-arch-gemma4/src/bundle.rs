@@ -66,6 +66,16 @@ fn grid_boundaries(width: usize, prompt: &[u32], after: usize, up_to: usize) -> 
     boundaries
 }
 
+/// Whether a snapshot of a shorter prompt restores cold-exact state for a
+/// longer one at prefill `width`. The cache resumes a longer prompt at a
+/// shorter prompt's grid end, which falls inside one of the longer prompt's
+/// 256-row chunks. Batched rows match bit for bit only when that split is a
+/// multiple of 64 rows (Loki HIPF-653 oracle, gfx1151: widths 64, 256 exact;
+/// 8, 32, 48, 100 not). Per-token prefill splits anywhere.
+fn cache_exact_width(width: usize) -> bool {
+    width == 1 || width % 64 == 0
+}
+
 /// Published Gemma 4 owner (arch_id 13).
 pub struct Gemma4Bundle {
     pub config: Gemma4Config,
@@ -311,8 +321,10 @@ impl SessionState for Gemma4Bundle {
     /// prefills the same way on either. The prefill width is part of it
     /// because batched and per-token prefill write different KV bits.
     fn snapshot_scope(&self, _route: SessionRoute) -> Option<String> {
-        (self.state.kv_sliding.quant_q8 && self.state.kv_full.quant_q8)
-            .then(|| format!("gemma4/rows{}", self.prefill_rows))
+        (self.state.kv_sliding.quant_q8
+            && self.state.kv_full.quant_q8
+            && cache_exact_width(self.prefill_rows))
+        .then(|| format!("gemma4/rows{}", self.prefill_rows))
     }
 
     fn snapshot_boundaries(&self, prompt: &[u32], after: usize, up_to: usize) -> Vec<usize> {
