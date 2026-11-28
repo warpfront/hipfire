@@ -449,6 +449,14 @@ impl Gpu {
         )
     }
 
+    /// Cards the one-row routing fusion launches on: the exact cards of the Inkling-2 blocked body.
+    /// gfx1201 is the certified one; gfx1100 / gfx1151 are the same HIP source recompiled for the
+    /// exact target, admitted here only for the byte micro-gate (`inkling_xts_routes gates`) and
+    /// selected by no product path until that gate and the end-to-end timing qualify them.
+    pub fn inkling2_fz_route_row_arch_admitted(&self) -> bool {
+        self.arch_caps.is_gfx1201() || self.arch_caps.is_gfx1100() || self.arch_caps.is_gfx1151()
+    }
+
     /// One row's routing, scatter tables and gate/up A8 sidecar in one launch
     /// (module doc). Reserves the int8 MMQ sidecar for `top_k` rows of width
     /// `k` and returns it prepared; it stays valid until the next int8
@@ -458,10 +466,15 @@ impl Gpu {
         a: &Inkling2FzRouteRow<'_>,
     ) -> HipResult<Int8MmqPrepared> {
         self.bind_thread()?;
+        if !self.inkling2_fz_route_row_arch_admitted() {
+            return Err(HipError::new(
+                0,
+                "inkling2_fz_route_row: exact gfx1201 / gfx1100 / gfx1151 only",
+            ));
+        }
         let f32_len = |t: &GpuTensor| t.buf.size() / 4;
         let (ne, tk, k) = (a.n_experts, a.top_k, a.k);
-        if !self.arch_caps.is_gfx1201()
-            || ne == 0
+        if ne == 0
             || ne > FZ_ROUTE_MAX_E
             || tk == 0
             || tk > FZ_ROUTE_MAX_K
