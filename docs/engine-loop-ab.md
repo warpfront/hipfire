@@ -281,16 +281,22 @@ still hold it after its bench returned.
   EAGLE route is `benchmarks/engine-loop-ab/gemma4-26b-eagle.json`; run it
   with `--conc-only` (its top-level `load.drafter` is sent unexpanded).
 - `spec`: the `done.spec` every request of every arm must report, with at least
-  one window (`rounds` > 0). An AR fallback fails the run instead of counting
-  as a spec row (e.g. `"gemma4_eagle"`, HIPF-633). With `"gemma4_eagle"` and a
-  legacy `ref`, G-tok compares token ids without positions (intended diff 6).
-- `require_overlap`: a k>1 cell of an engine `batch` arm with an
-  overlap-rejected sample (the bench's serialization check) fails. A `noslots`
-  arm runs one request at a time by design and is not gated. Without the key
-  the cell is listed as `serialized` only: the bench reports a cell `ok` when
-  its backend is serialized by design. The receipt also lists
-  `max_active_lanes` per cell (the most requests that held state at the same
-  time as any request of the cell).
+  one window (`rounds` > 0) and no `done.fallback`. An AR fallback fails the
+  run instead of counting as a spec row (e.g. `"gemma4_eagle"`, HIPF-633). With
+  `"gemma4_eagle"` and a legacy `ref`, G-tok checks the intended diff 6
+  exactly: engine position = legacy position + `cached_tokens` +
+  `prefill_tokens` (Loki HIPF-646 S2).
+- `require_overlap`: a k>1 cell of an engine `batch` arm fails when a sample
+  never had all k streams decoding together (`frac_all_decoding` < 0.5,
+  `serialized_samples`). The bench's TTFT-linearity rejection is not used: it
+  rejects a correct engine near its R² limit (Loki HIPF-646 S1). The gate
+  measures stream overlap, not batched compute: step-interleaved decode with
+  no throughput gain passes it, so read out tok/s against the target. A
+  `noslots` arm runs one request at a time by design and is not gated.
+  Without the key the cell is listed as `serialized` only. The receipt also
+  lists `max_active_lanes` per cell (the most requests that held state at the
+  same time as any request of the cell); it is a measurement only from daemons
+  at or after `f2dd6695c` (HIPF-642), earlier daemons report a constant 1.
 
 Per cell (workload, k) the receipt reports the median over runs of output
 tok/s (Σ tokens / sample wall), TTFT p50/p99 from `t_send` (a client-side queue
