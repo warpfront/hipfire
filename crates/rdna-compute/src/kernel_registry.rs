@@ -5435,13 +5435,15 @@ pub fn entries(arch: &str, extra_flags: &str) -> Result<Vec<KernelEntry>, Regist
             kernels::GEMM_QKV_HFQ4G256_WMMA_SRC,
             ["gemm_qkv_hfq4g256_wmma"]
         );
-        // F16 lm_head (`gemm_f16_batched_lmhead`; gfx12 takes `gemm_f16_wmma_mb8`).
+        // F16 lm_head (`gemm_f16_batched_lmhead`; gfx12 takes `gemm_f16_wmma_mb8`)
+        // and the Inkling-2 router SET sibling (`inkling2_router_f16_set`).
         add!(
             "gemm_mw16_residual_wmma",
             kernels::GEMM_MW16_RESIDUAL_WMMA_SRC,
             [
                 "gemm_mw16_residual_wmma",
-                "gemm_mw16_residual_wmma_gfx1151_xlds"
+                "gemm_mw16_residual_wmma_gfx1151_xlds",
+                "gemm_mw16_set_wmma"
             ]
         );
         // Sparse sampled DFlash host-accept target rows (speculative.rs

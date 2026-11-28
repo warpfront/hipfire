@@ -23934,6 +23934,100 @@ impl Gpu {
         result
     }
 
+    /// Inkling-2 router projection, SET form, on gfx1100 / gfx1151:
+    /// `y [n, m] = x [n, k] . w [m, k]^T` with `w` F16, `x` F32 rounded to F16
+    /// (the shared F16 conversion scratch, source-pointer cache invalidated
+    /// first: the frozen arena reuses one address for new bytes), F32 accumulate
+    /// over K16 WMMA steps in order. Row-major `Y[n, m]`, every element written
+    /// as `0.0f + acc`, i.e. bitwise what [`Self::gemm_f16_batched_lmhead`]'s
+    /// memset + `Y += acc` leaves, with no memset in the body. `k % 16 == 0`,
+    /// `w` 32-byte aligned. Refuses any other arch (gfx12 keeps
+    /// `GemmF16WmmaColsGfx12`).
+    pub fn inkling2_router_f16_set(
+        &mut self,
+        w: &GpuTensor,
+        x: &GpuTensor,
+        y: &GpuTensor,
+        m: usize,
+        k: usize,
+        n: usize,
+    ) -> HipResult<()> {
+        self.bind_thread()?;
+        let bad = |msg: String| {
+            Err(hip_bridge::HipError::new(
+                0,
+                &format!("inkling2_router_f16_set: {msg}"),
+            ))
+        };
+        if !self.arch_caps.has_wmma_w32() {
+            return bad(format!("needs gfx11 wave32 WMMA, not {}", self.arch));
+        }
+        if m == 0 || k == 0 || n == 0 || k % 16 != 0 {
+            return bad(format!("shape m={m} k={k} n={n} (k % 16 == 0, all > 0)"));
+        }
+        if i32::try_from(m.max(k).max(n)).is_err()
+            || m.checked_mul(k).is_none()
+            || n.checked_mul(k.max(m)).is_none()
+        {
+            return bad(format!("shape m={m} k={k} n={n} exceeds i32"));
+        }
+        if w.buf.size() < m * k * 2 || x.buf.size() < n * k * 4 || y.buf.size() < n * m * 4 {
+            return bad(format!(
+                "operand bytes w {} x {} y {} < {} / {} / {}",
+                w.buf.size(),
+                x.buf.size(),
+                y.buf.size(),
+                m * k * 2,
+                n * k * 4,
+                n * m * 4
+            ));
+        }
+        if !(w.buf.as_ptr() as usize).is_multiple_of(32) {
+            return bad("weight not 32-byte aligned".into());
+        }
+        self.ensure_kernel(
+            "gemm_mw16_residual_wmma",
+            kernels::GEMM_MW16_RESIDUAL_WMMA_SRC,
+            "gemm_mw16_set_wmma",
+        )?;
+        self.scratch.fp16_x_source_ptr = std::ptr::null_mut();
+        let xp = self.ensure_fp16_x(x, n * k)?;
+        let (wp, yp) = (w.buf.as_ptr(), y.buf.as_ptr());
+        let (mi, ki, ni) = (m as i32, k as i32, n as i32);
+        let mut params: Vec<*mut c_void> = vec![
+            &wp as *const _ as *mut c_void,
+            &xp as *const _ as *mut c_void,
+            &yp as *const _ as *mut c_void,
+            &mi as *const _ as *mut c_void,
+            &ki as *const _ as *mut c_void,
+            &ni as *const _ as *mut c_void,
+        ];
+        let grid = [m.div_ceil(16) as u32, n.div_ceil(16) as u32, 1];
+        let bytes = m * k * 2 + n * k * 2 + n * m * 4;
+        let timer = crate::profile::begin_timer(&self.hip, "gemm", "gemm_mw16_set_wmma", bytes);
+        let result = self.launch_maybe_blob(
+            "gemm_mw16_set_wmma",
+            grid,
+            [32, 1, 1],
+            0,
+            &mut params,
+            || {
+                let mut b = hip_bridge::KernargBlob::new();
+                b.push_ptr(wp);
+                b.push_ptr(xp);
+                b.push_ptr(yp);
+                b.push_i32(mi);
+                b.push_i32(ki);
+                b.push_i32(ni);
+                b
+            },
+        );
+        if let Some(t) = timer {
+            t.finish(&self.hip);
+        }
+        result
+    }
+
     /// K2-pipelined WMMA GEMM: F16 weight × pre-converted F16 input → F32 output.
     ///
     /// Like `gemm_f16_batched_lmhead` (RDNA3 arm) but takes a caller-owned F16
