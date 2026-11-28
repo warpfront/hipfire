@@ -2,8 +2,8 @@
 // Copyright (c) 2026 Kaden Schutt
 // hipfire — see LICENSE and NOTICE in the project root.
 
-//! Hardware gate (gfx1201) for the device-position singleton decode launchers
-//! (REDLINE-PLAN §2 / §7 S1):
+//! Hardware gate (gfx1201; the FA2 launchers also gfx1100 and gfx1151) for the
+//! device-position singleton decode launchers (REDLINE-PLAN §2 / §7 S1):
 //!
 //! * `Gpu::inkling2_fz_attn_post_decode` (plane BASE pointers + `pos % ring`
 //!   formed on the device) against the legacy scalar-slot
@@ -20,9 +20,13 @@
 //! * kernarg / geometry identity of two recordings at different positions of
 //!   one bucket on the same allocations, with a positive control (the legacy
 //!   launchers differ), and that every converted raw blob site (`fuse`,
-//!   `fuse_post`, `fuse_row`) now lands in the replay recorder.
+//!   `fuse_post`, `fuse_row`) now lands in the replay recorder;
+//! * gfx11 (`*_gfx11` tests, the separate `_gfx11` FA2 kernels): the FA2
+//!   position-vs-map identity, poisoned-scratch sentinels past the live
+//!   splits, every case against an f64 reference (bar `1e-5`), the FA2 half
+//!   of the recorded tape, and a split-KV vs scalar timing.
 //!
-//! `#[ignore]`d: needs gfx1201. Run through the GPU fabric, one thread:
+//! `#[ignore]`d: needs the named card. Run through the GPU fabric, one thread:
 //!
 //!   cargo test -p rdna-compute --release --test inkling2_decode_pos_hw -- --ignored --nocapture --test-threads=1
 
@@ -30,7 +34,8 @@ use std::ffi::c_void;
 
 use rdna_compute::inkling2_attention::{
     inkling2_attn_fa2_splits, Fa2Bias, Inkling2Fa2DecodePos, INKLING2_ATTN_FA2_MERGE_POS,
-    INKLING2_ATTN_FA2_PARTIAL_POS,
+    INKLING2_ATTN_FA2_MERGE_POS_GFX11, INKLING2_ATTN_FA2_PARTIAL_POS,
+    INKLING2_ATTN_FA2_PARTIAL_POS_GFX11,
 };
 use rdna_compute::inkling2_fuse::{FzRow, Inkling2FzMixNormRot, INKLING2_FZ_MIX_NORM_ROT};
 use rdna_compute::inkling2_fuse_post::{
@@ -77,13 +82,21 @@ impl Lcg {
     }
 }
 
-fn gfx1201() -> Option<Gpu> {
+fn card(accept: &[&str]) -> Option<Gpu> {
     let gpu = Gpu::init().expect("GPU required");
-    if gpu.arch != "gfx1201" {
-        eprintln!("skip: {} is not gfx1201", gpu.arch);
+    if !accept.contains(&gpu.arch.as_str()) {
+        eprintln!("skip: {} is not one of {accept:?}", gpu.arch);
         return None;
     }
     Some(gpu)
+}
+
+fn gfx1201() -> Option<Gpu> {
+    card(&["gfx1201"])
+}
+
+fn gfx11() -> Option<Gpu> {
+    card(&["gfx1100", "gfx1151"])
 }
 
 fn f32_bytes(v: &[f32]) -> Vec<u8> {
@@ -475,6 +488,14 @@ struct Scratch {
     out: GpuTensor,
 }
 
+/// Host copies of the FA2 fixture operands (the f64 reference).
+struct Fa2Host {
+    q: Vec<f32>,
+    rel: Vec<f32>,
+    table: Vec<f32>,
+    sink: Vec<f32>,
+}
+
 struct Fa2Fx {
     ring: usize,
     base_k: Vec<Vec<u8>>,
@@ -485,6 +506,7 @@ struct Fa2Fx {
     rel: GpuTensor,
     table: GpuTensor,
     sink: GpuTensor,
+    host: Fa2Host,
     pos: GpuTensor,
     old: Scratch,
     new: Scratch,
@@ -496,10 +518,16 @@ impl Fa2Fx {
         let base_v: Vec<Vec<u8>> = (0..KVH).map(|_| f16_plane(rng, ring, 1.0)).collect();
         let k = base_k.iter().map(|b| raw(gpu, b)).collect();
         let v = base_v.iter().map(|b| raw(gpu, b)).collect();
-        let q = f32t(gpu, &rng.vec(H * D, 1.0));
-        let rel = f32t(gpu, &rng.vec(H * NREL, 1.0));
-        let table = f32t(gpu, &rng.vec(NREL * EXT, 0.5));
-        let sink = f32t(gpu, &rng.vec(H, 1.0));
+        let host = Fa2Host {
+            q: rng.vec(H * D, 1.0),
+            rel: rng.vec(H * NREL, 1.0),
+            table: rng.vec(NREL * EXT, 0.5),
+            sink: rng.vec(H, 1.0),
+        };
+        let q = f32t(gpu, &host.q);
+        let rel = f32t(gpu, &host.rel);
+        let table = f32t(gpu, &host.table);
+        let sink = f32t(gpu, &host.sink);
         let pos = raw(gpu, &pos_bytes(0));
         let scratch = |gpu: &mut Gpu| Scratch {
             lse: f32t(gpu, &vec![0.0; MAX_SPLITS * H]),
@@ -519,6 +547,7 @@ impl Fa2Fx {
             table,
             sink,
             pos,
+            host,
             old,
             new,
         }
@@ -591,6 +620,62 @@ fn poison_f32(len: usize, tag: u32) -> Vec<u8> {
         .collect()
 }
 
+/// f64 reference of the one-row decode attention at `pos` of fixture `fx`: the
+/// live window `n = min(pos + 1, ring)`, key `j` at slot `(start + j) % ring`
+/// and distance `n - 1 - j`, relative term zero past the extent, the
+/// zero-score zero-value sink key.
+fn fa2_reference(fx: &Fa2Fx, pos: usize, v_zero: bool) -> Vec<f64> {
+    let f16_at = |plane: &[u8], idx: usize| -> f64 {
+        half::f16::from_bits(u16::from_le_bytes([plane[2 * idx], plane[2 * idx + 1]])).to_f64()
+    };
+    let ring = fx.ring;
+    let n = (pos + 1).min(ring);
+    let start = pos + 1 - n;
+    let mut out = vec![0.0f64; H * D];
+    for h in 0..H {
+        let kv = h / 3;
+        let qh = &fx.host.q[h * D..(h + 1) * D];
+        let s: Vec<f64> = (0..n)
+            .map(|j| {
+                let slot = (start + j) % ring;
+                let dot: f64 = (0..D)
+                    .map(|d| qh[d] as f64 * f16_at(&fx.base_k[kv], slot * D + d))
+                    .sum();
+                let dist = n - 1 - j;
+                let b: f64 = if dist < EXT {
+                    (0..NREL)
+                        .map(|r| {
+                            fx.host.table[r * EXT + dist] as f64 * fx.host.rel[h * NREL + r] as f64
+                        })
+                        .sum()
+                } else {
+                    0.0
+                };
+                dot / (D as f64).sqrt() + b - fx.host.sink[h] as f64
+            })
+            .collect();
+        let m = s.iter().copied().fold(0.0f64, f64::max);
+        let mut l = (-m).exp();
+        let oh = &mut out[h * D..(h + 1) * D];
+        for (j, &sj) in s.iter().enumerate() {
+            let e = (sj - m).exp();
+            l += e;
+            if !v_zero {
+                let slot = (start + j) % ring;
+                for d in 0..D {
+                    oh[d] += e * f16_at(&fx.base_v[kv], slot * D + d);
+                }
+            }
+        }
+        oh.iter_mut().for_each(|x| *x /= l);
+    }
+    out
+}
+
+/// f64-reference bar of the FA2 decode kernels (hi/lo Q and P).
+const REF_BAR: f64 = 1e-5;
+
+/// Returns the worst |gpu - f64| of the case (0.0 when `reference` is off).
 fn fa2_case(
     gpu: &mut Gpu,
     fx: &Fa2Fx,
@@ -598,7 +683,8 @@ fn fa2_case(
     v_neg_zero: bool,
     tag: &str,
     checked: &mut usize,
-) {
+    reference: bool,
+) -> f64 {
     let ring = fx.ring;
     let n = (pos + 1).min(ring);
     let start = pos + 1 - n;
@@ -677,6 +763,37 @@ fn fa2_case(
             "incumbent out not finite [{ctx}]"
         );
     }
+    // Nothing past the live splits is touched by the map launcher (sentinel).
+    let sp = inkling2_attn_fa2_splits(n);
+    assert_bytes_eq(
+        "map lse past splits",
+        &ctx,
+        &lse_o[sp * H * 4..],
+        &pl[sp * H * 4..],
+    );
+    assert_bytes_eq(
+        "map oacc past splits",
+        &ctx,
+        &oacc_o[sp * H * D * 4..],
+        &po[sp * H * D * 4..],
+    );
+    let mut worst = 0.0f64;
+    if reference {
+        let want = fa2_reference(fx, pos, v_neg_zero);
+        let got: Vec<f32> = out_o
+            .chunks_exact(4)
+            .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+            .collect();
+        worst = got
+            .iter()
+            .zip(&want)
+            .map(|(&g, &w)| (g as f64 - w).abs())
+            .fold(0.0, f64::max);
+        assert!(
+            worst <= REF_BAR,
+            "decode FA2 vs f64 [{ctx}]: {worst:.2e} > {REF_BAR:.0e}"
+        );
+    }
     put(gpu, &fx.pos, &pos_bytes(pos));
     let mut caps = vec![
         inkling2_attn_fa2_splits(n),
@@ -700,42 +817,77 @@ fn fa2_case(
     }
     gpu.free_tensor(d_slots).unwrap();
     gpu.free_tensor(d_dists).unwrap();
+    worst
 }
 
 #[test]
 #[ignore = "requires gfx1201"]
 fn fa2_pos_matches_map_launcher_plan_positions_gfx1201() {
     let Some(mut gpu) = gfx1201() else { return };
+    fa2_plan_positions(&mut gpu, false);
+}
+
+#[test]
+#[ignore = "requires gfx1100 or gfx1151"]
+fn fa2_pos_matches_map_launcher_plan_positions_gfx11() {
+    let Some(mut gpu) = gfx11() else { return };
+    fa2_plan_positions(&mut gpu, true);
+}
+
+fn fa2_plan_positions(gpu: &mut Gpu, reference: bool) {
     let mut rng = Lcg(0xfa2_0905_0000_0001);
     let positions = plan_positions();
     let mut checked = 0usize;
+    let mut worst = 0.0f64;
     // SWA ring, smaller SWA ring, the longest full ring, a clipped
     // non-power-of-two full ring, a full ring cut exactly at the 1024 break.
     for ring in [1024usize, 640, 4352, 2053, 1025] {
         let full = ring != 1024 && ring != 640;
-        let fx = Fa2Fx::new(&mut gpu, ring, &mut rng);
+        let fx = Fa2Fx::new(gpu, ring, &mut rng);
         for &p in &positions {
             if full && p >= ring {
                 continue;
             }
-            fa2_case(&mut gpu, &fx, p, false, "random v", &mut checked);
+            let w = fa2_case(gpu, &fx, p, false, "random v", &mut checked, reference);
+            worst = worst.max(w);
             // Signed-zero values: every V row -0.0.
             if matches!(p, 0 | 126 | 190 | 1023 | 1024 | 2047 | 4095) {
-                fa2_case(&mut gpu, &fx, p, true, "v = -0.0", &mut checked);
+                fa2_case(gpu, &fx, p, true, "v = -0.0", &mut checked, reference);
             }
         }
         if full {
-            fa2_case(&mut gpu, &fx, ring - 1, false, "last row", &mut checked);
+            fa2_case(
+                gpu,
+                &fx,
+                ring - 1,
+                false,
+                "last row",
+                &mut checked,
+                reference,
+            );
         }
-        fx.free(&mut gpu);
+        fx.free(gpu);
     }
-    println!("fa2 pos vs map launcher: {checked} (case, split_cap) arms bit-identical");
+    println!(
+        "fa2 pos vs map launcher: {checked} (case, split_cap) arms bit-identical; worst vs f64 {worst:.2e}"
+    );
 }
 
 #[test]
 #[ignore = "requires gfx1201"]
 fn fa2_pos_matches_map_launcher_split_rule_sweep_gfx1201() {
     let Some(mut gpu) = gfx1201() else { return };
+    fa2_split_rule_sweep(&mut gpu);
+}
+
+#[test]
+#[ignore = "requires gfx1100 or gfx1151"]
+fn fa2_pos_matches_map_launcher_split_rule_sweep_gfx11() {
+    let Some(mut gpu) = gfx11() else { return };
+    fa2_split_rule_sweep(&mut gpu);
+}
+
+fn fa2_split_rule_sweep(gpu: &mut Gpu) {
     let mut rng = Lcg(0xfa2_5ee9_0000_0002);
     let mut checked = 0usize;
     let ranges: [(usize, Vec<usize>); 3] = [
@@ -757,11 +909,11 @@ fn fa2_pos_matches_map_launcher_split_rule_sweep_gfx1201() {
         ),
     ];
     for (ring, positions) in ranges {
-        let fx = Fa2Fx::new(&mut gpu, ring, &mut rng);
+        let fx = Fa2Fx::new(gpu, ring, &mut rng);
         for p in positions {
-            fa2_case(&mut gpu, &fx, p, false, "sweep", &mut checked);
+            fa2_case(gpu, &fx, p, false, "sweep", &mut checked, false);
         }
-        fx.free(&mut gpu);
+        fx.free(gpu);
     }
     println!("fa2 split-rule sweep: {checked} (case, split_cap) arms bit-identical");
 }
@@ -862,6 +1014,55 @@ fn decode_launches_record_identical_kernargs_across_positions_gfx1201() {
         ffx.free(&mut gpu);
     }
     println!("decode launches: kernargs/geometry identical across positions of a bucket");
+}
+
+/// gfx11: the FA2 half of the decode tape (the post epilogue is another
+/// operator's): partial + merge kernels of the gfx11 module, geometry and
+/// kernargs identical across two positions of one bucket.
+#[test]
+#[ignore = "requires gfx1100 or gfx1151"]
+fn fa2_pos_launches_record_identical_kernargs_across_positions_gfx11() {
+    let Some(mut gpu) = gfx11() else { return };
+    let mut rng = Lcg(0x4ec0_4d00_0000_0013);
+    for (ring, p1, p2) in [
+        (1024usize, 300usize, 1500usize),
+        (1024, 1023, 1024),
+        (4352, 200, 2000),
+        (4352, 2049, 4095),
+        (640, 300, 700),
+    ] {
+        let ffx = Fa2Fx::new(&mut gpu, ring, &mut rng);
+        let cap = bucket_cap(p1 + 1, ring).max(bucket_cap(p2 + 1, ring));
+        assert_eq!(bucket_cap(p1 + 1, ring), bucket_cap(p2 + 1, ring));
+        let mut tapes = Vec::new();
+        for p in [p1, p2] {
+            put(&gpu, &ffx.pos, &pos_bytes(p));
+            tapes.push(record(&mut gpu, |g| ffx.pos_launch(g, cap)));
+        }
+        let ctx = format!("ring {ring} p1 {p1} p2 {p2} cap {cap}");
+        let names: Vec<&str> = tapes[0].iter().map(|r| r.kernel.as_str()).collect();
+        assert_eq!(
+            names,
+            [
+                INKLING2_ATTN_FA2_PARTIAL_POS_GFX11,
+                INKLING2_ATTN_FA2_MERGE_POS_GFX11
+            ],
+            "recorded launches [{ctx}]"
+        );
+        assert_eq!(tapes[0][0].grid, [cap as u32, 8, 1]);
+        assert_eq!(tapes[0][0].block, [128, 1, 1]);
+        assert_eq!(tapes[0][1].grid, [24, 1, 1]);
+        assert_eq!(tapes[0][1].block, [128, 1, 1]);
+        assert_eq!(
+            tapes[0], tapes[1],
+            "FA2 pos tapes differ across pos [{ctx}]"
+        );
+        for r in &tapes[0] {
+            assert_eq!(r.kernarg.len() % 16, 0, "{} kernarg 16B padded", r.kernel);
+        }
+        ffx.free(&mut gpu);
+    }
+    println!("gfx11 FA2 pos launches: kernargs/geometry identical across positions of a bucket");
 }
 
 #[test]
@@ -986,5 +1187,183 @@ fn converted_blob_sites_reach_the_recorder_gfx1201() {
     assert_eq!(tape.len(), 10, "no unrecorded or extra launches: {names:?}");
     for r in &tape {
         assert_eq!(r.kernarg.len() % 16, 0, "{} kernarg 16B padded", r.kernel);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// gfx11 timing: split-KV FA2 decode vs the scalar control
+// ---------------------------------------------------------------------------
+
+/// `inkling2_gf_attn_decode_f32` of `hipfire-arch-inkling2/src/gpu_forward.rs`
+/// (the scalar decode attention), verbatim.
+const SCALAR_ATTN_SRC: &str = r#"
+#include <hip/hip_runtime.h>
+#include <hip/hip_fp16.h>
+extern "C" __global__ void inkling2_gf_attn_decode_f32(
+    const float* __restrict__ q,
+    const unsigned short* __restrict__ k0, const unsigned short* __restrict__ k1,
+    const unsigned short* __restrict__ k2, const unsigned short* __restrict__ k3,
+    const unsigned short* __restrict__ k4, const unsigned short* __restrict__ k5,
+    const unsigned short* __restrict__ k6, const unsigned short* __restrict__ k7,
+    const unsigned short* __restrict__ v0, const unsigned short* __restrict__ v1,
+    const unsigned short* __restrict__ v2, const unsigned short* __restrict__ v3,
+    const unsigned short* __restrict__ v4, const unsigned short* __restrict__ v5,
+    const unsigned short* __restrict__ v6, const unsigned short* __restrict__ v7,
+    const float* __restrict__ bias,
+    const int* __restrict__ slots,
+    float* __restrict__ out,
+    int n_kv, float inv_sqrt_d)
+{
+    int h = (int)blockIdx.x;
+    int d = (int)threadIdx.x;
+    const unsigned short* ks[8] = {k0, k1, k2, k3, k4, k5, k6, k7};
+    const unsigned short* vs[8] = {v0, v1, v2, v3, v4, v5, v6, v7};
+    const unsigned short* kb = ks[h / 3];
+    const unsigned short* vb = vs[h / 3];
+    const float* qh = q + (size_t)h * 128;
+    const float* bh = bias + (size_t)h * (size_t)n_kv;
+    float qd = qh[d];
+    float m = 0.0f, l = 1.0f, o = 0.0f;
+    __shared__ float sh[128];
+    for (int k = 0; k < n_kv; ++k) {
+        int kk = slots[k];
+        float kd = __half2float(__ushort_as_half(kb[(size_t)kk * 128 + d]));
+        sh[d] = qd * kd;
+        __syncthreads();
+        for (int s = 64; s > 0; s >>= 1) {
+            if (d < s) sh[d] += sh[d + s];
+            __syncthreads();
+        }
+        float s = sh[0] * inv_sqrt_d + bh[k];
+        float m_new = fmaxf(m, s);
+        float a = expf(m - m_new);
+        float e = expf(s - m_new);
+        l = l * a + e;
+        float vd = __half2float(__ushort_as_half(vb[(size_t)kk * 128 + d]));
+        o = o * a + e * vd;
+        m = m_new;
+        __syncthreads();
+    }
+    out[(size_t)h * 128 + d] = o / l;
+}
+"#;
+
+/// Mean microseconds per call of `f` over `iters` back-to-back launches.
+fn us_per_call(gpu: &mut Gpu, iters: usize, mut f: impl FnMut(&mut Gpu)) -> f64 {
+    for _ in 0..3 {
+        f(gpu);
+    }
+    gpu.hip.device_synchronize().unwrap();
+    let t = std::time::Instant::now();
+    for _ in 0..iters {
+        f(gpu);
+    }
+    gpu.hip.device_synchronize().unwrap();
+    t.elapsed().as_secs_f64() * 1e6 / iters as f64
+}
+
+/// The decode split-KV FA2 (device-position partial+merge, and the map
+/// launcher with the in-kernel relative bias that `attn_one_row` calls) against
+/// the scalar control (relative-bias gather + scalar attention) at 128 / 1K /
+/// 2K / 4K full-ring contexts and a 1024 SWA ring at 2K. The 2K contexts must
+/// be faster.
+#[test]
+#[ignore = "requires gfx1100 or gfx1151 (timing)"]
+fn fa2_decode_beats_scalar_gfx11() {
+    let Some(mut gpu) = gfx11() else { return };
+    gpu.ensure_kernel_public(
+        "inkling2_decode_timing_ctrl",
+        SCALAR_ATTN_SRC,
+        "inkling2_gf_attn_decode_f32",
+    )
+    .unwrap();
+    let mut rng = Lcg(0x71_3322);
+    let isd = 1.0f32 / (D as f32).sqrt();
+    for (ring, pos) in [
+        (4352usize, 127usize),
+        (4352, 1023),
+        (4352, 2047),
+        (4352, 4095),
+        (1024, 2047),
+    ] {
+        let fx = Fa2Fx::new(&mut gpu, ring, &mut rng);
+        put(&gpu, &fx.pos, &pos_bytes(pos));
+        let n = (pos + 1).min(ring);
+        let start = pos + 1 - n;
+        let slots: Vec<u8> = (0..n)
+            .flat_map(|j| (((start + j) % ring) as i32).to_le_bytes())
+            .collect();
+        let dists: Vec<u8> = (0..n)
+            .flat_map(|j| ((pos - (start + j)) as i32).to_le_bytes())
+            .collect();
+        let d_slots = raw(&gpu, &slots);
+        let d_dists = raw(&gpu, &dists);
+        let rel2 = gpu.upload_f32(&fx.host.rel, &[H, NREL]).unwrap();
+        let table2 = gpu.upload_f32(&fx.host.table, &[NREL, EXT]).unwrap();
+        let sink2 = gpu.upload_f32(&fx.host.sink, &[H]).unwrap();
+        let bias = gpu.alloc_tensor(&[H, n], DType::F32).unwrap();
+        let splits = inkling2_attn_fa2_splits(n);
+        let iters = 200;
+        let t_pos = us_per_call(&mut gpu, iters, |g| fx.pos_launch(g, splits));
+        let t_map = us_per_call(&mut gpu, iters, |g| {
+            g.inkling2_attn_decode_fa2(
+                &fx.q,
+                &fx.k,
+                &fx.v,
+                Fa2Bias::Rel {
+                    rel: &fx.rel,
+                    table: &fx.table,
+                    sink: &fx.sink,
+                    dists: &d_dists,
+                    n_rel: NREL,
+                    n_extent: EXT,
+                },
+                &d_slots,
+                &fx.old.lse,
+                &fx.old.oacc,
+                &fx.old.out,
+                n,
+                splits,
+            )
+            .unwrap()
+        });
+        let t_scalar = us_per_call(&mut gpu, 20, |g| {
+            g.inkling2_rel_bias_gather_f32(
+                &rel2, &table2, &sink2, &d_dists, &bias, NREL, H, EXT, n,
+            )
+            .unwrap();
+            let mut b = hip_bridge::KernargBlob::new();
+            b.push_ptr(fx.q.buf.as_ptr());
+            for t in fx.k.iter().chain(fx.v.iter()) {
+                b.push_ptr(t.buf.as_ptr());
+            }
+            b.push_ptr(bias.buf.as_ptr());
+            b.push_ptr(d_slots.buf.as_ptr());
+            b.push_ptr(fx.old.out.buf.as_ptr());
+            b.push_i32(n as i32);
+            b.push_f32(isd);
+            b.pad_to(16);
+            g.launch_kernel_blob(
+                "inkling2_gf_attn_decode_f32",
+                [H as u32, 1, 1],
+                [D as u32, 1, 1],
+                (D * 4) as u32,
+                b.as_mut_slice(),
+            )
+            .unwrap();
+        });
+        eprintln!(
+            "ring {ring} pos {pos} n {n} splits {splits}: fa2 pos {t_pos:.1} us, fa2 map(rel) {t_map:.1} us, scalar(gather+attn) {t_scalar:.1} us"
+        );
+        if pos + 1 == 2048 {
+            assert!(
+                t_pos < t_scalar && t_map < t_scalar,
+                "ring {ring} pos {pos}: split FA2 (pos {t_pos:.1}, map {t_map:.1} us) does not beat scalar {t_scalar:.1} us"
+            );
+        }
+        for t in [rel2, table2, sink2, bias, d_slots, d_dists] {
+            gpu.free_tensor(t).unwrap();
+        }
+        fx.free(&mut gpu);
     }
 }

@@ -2,7 +2,7 @@
 // Copyright (c) 2026 Kaden Schutt
 // hipfire — see LICENSE and NOTICE in the project root.
 
-//! Inkling-2 blocked (multi-row) causal prefill attention, FA2 (gfx1201 only).
+//! Inkling-2 blocked (multi-row) causal prefill attention, FA2 (gfx1201, gfx1100, gfx1151).
 //!
 //! The prefill producer of the split-KV decode kernel in
 //! [`crate::inkling2_attention`]: fragment-major LDS planes, swapped-operand
@@ -44,8 +44,24 @@
 //! pos]` (`window = 0`: full causal).
 //!
 //! Scratch: none. Output `out [rows, 24, 128]` F32.
+//!
+//! gfx11 (gfx1100 / gfx1151 exactly): the same schedule in the separate
+//! module [`INKLING2_ATTN_PREFILL_GFX11_MODULE`]
+//! (`kernels/src/inkling2_attn_fa2_prefill.gfx11.hip`, symbol
+//! `inkling2_attn_fa2_prefill_gfx11`) on the gfx11 fragment law (`half16`
+//! lane-replicated operands, C rows `2*j + kg`, lane-row permutation so each
+//! lane keeps the gfx12 lane's keys/channels); the gfx1201 source and symbol
+//! below are unchanged. The launcher selects on the exact target.
 
 pub const INKLING2_ATTN_PREFILL_MODULE: &str = "inkling2_attention_prefill";
+
+/// Module, source and symbol of the gfx11 (gfx1100 / gfx1151) kernel.
+pub const INKLING2_ATTN_PREFILL_GFX11_MODULE: &str = "inkling2_attention_prefill_gfx11";
+pub const INKLING2_ATTN_PREFILL_GFX11_HIP_SRC: &str =
+    include_str!("../../../kernels/src/inkling2_attn_fa2_prefill.gfx11.hip");
+pub const INKLING2_ATTN_PREFILL_GFX11_SYMBOL: &str = "inkling2_attn_fa2_prefill_gfx11";
+/// gfx1201 symbol.
+pub const INKLING2_ATTN_PREFILL_GFX1201_SYMBOL: &str = "inkling2_attn_fa2_prefill_gfx1201";
 
 pub const INKLING2_ATTN_PREFILL_HIP_SRC: &str = r#"
 #include <hip/hip_runtime.h>
@@ -443,7 +459,9 @@ pub struct Inkling2PrefillAttn<'a> {
 
 impl Gpu {
     /// Blocked causal FA2 prefill attention for `rows` consecutive Inkling-2
-    /// query rows starting at logical position `pos0`. Fails closed off gfx1201.
+    /// query rows starting at logical position `pos0`. Fails closed off
+    /// gfx1201, gfx1100 and gfx1151 (exact targets: the gfx1201 kernel, or the
+    /// separate gfx11 module on the other two).
     pub fn inkling2_attn_prefill_fa2(&mut self, a: &Inkling2PrefillAttn<'_>) -> HipResult<()> {
         self.bind_thread()?;
         let (h, kvh, d, nrel) = (
@@ -453,9 +471,24 @@ impl Gpu {
             INKLING2_ATTN_PREFILL_REL,
         );
         let bad = |m: String| Err(HipError::new(0, &format!("inkling2_attn_prefill_fa2: {m}")));
-        if !self.arch_caps.is_gfx1201() {
-            return bad(format!("gfx1201 only, not {}", self.arch));
-        }
+        let (module, src, symbol) = if self.arch_caps.is_gfx1201() {
+            (
+                INKLING2_ATTN_PREFILL_MODULE,
+                INKLING2_ATTN_PREFILL_HIP_SRC,
+                INKLING2_ATTN_PREFILL_GFX1201_SYMBOL,
+            )
+        } else if self.arch_caps.is_gfx1100() || self.arch_caps.is_gfx1151() {
+            (
+                INKLING2_ATTN_PREFILL_GFX11_MODULE,
+                INKLING2_ATTN_PREFILL_GFX11_HIP_SRC,
+                INKLING2_ATTN_PREFILL_GFX11_SYMBOL,
+            )
+        } else {
+            return bad(format!(
+                "gfx1201, gfx1100 and gfx1151 only, not {}",
+                self.arch
+            ));
+        };
         if a.k_cache.len() != kvh || a.v_cache.len() != kvh {
             return bad("need 8 K and 8 V head planes".into());
         }
@@ -497,11 +530,7 @@ impl Gpu {
         {
             return bad("operand too small".into());
         }
-        self.ensure_kernel(
-            INKLING2_ATTN_PREFILL_MODULE,
-            INKLING2_ATTN_PREFILL_HIP_SRC,
-            "inkling2_attn_fa2_prefill_gfx1201",
-        )?;
+        self.ensure_kernel(module, src, symbol)?;
         let planes = |ts: &[GpuTensor]| {
             KvPlanes(std::array::from_fn(|i| ts[i].buf.as_ptr() as *const c_void))
         };
@@ -545,7 +574,7 @@ impl Gpu {
         ];
         let grid_x = a.rows.div_ceil(INKLING2_ATTN_PREFILL_QROWS) as u32;
         self.launch_maybe_blob(
-            "inkling2_attn_fa2_prefill_gfx1201",
+            symbol,
             [grid_x, kvh as u32, 1],
             [INKLING2_ATTN_PREFILL_THREADS, 1, 1],
             0,

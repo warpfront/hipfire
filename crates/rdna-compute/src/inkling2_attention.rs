@@ -2,7 +2,7 @@
 // Copyright (c) 2026 Kaden Schutt
 // hipfire — see LICENSE and NOTICE in the project root.
 
-//! Inkling-2 singleton decode attention, split-KV FA2 (gfx1201 only).
+//! Inkling-2 singleton decode attention, split-KV FA2 (gfx1201, gfx1100, gfx1151).
 //!
 //! Drop-in numerical replacement for the scalar `inkling2_gf_attn_decode_f32`
 //! (`hipfire-arch-inkling2/src/gpu_forward.rs`) on the same operands:
@@ -28,6 +28,16 @@
 //! faults 38/38. Not a serving route: no dispatch or route selects it.
 //!
 //! Scratch is caller-owned F32: `lse [splits,24]`, `oacc [splits,24,128]`.
+//!
+//! gfx11 (gfx1100 / gfx1151 exactly): the same family built from the separate
+//! source `kernels/src/inkling2_attn_fa2_decode.gfx11.hip` (symbols suffixed
+//! `_gfx11`, modules suffixed `_gfx11`) on the gfx11 fragment law: `half16`
+//! lane-replicated WMMA operands, accumulator rows `2*j + kg`, and a
+//! lane-row permutation that keeps each lane on the gfx12 lane's keys and
+//! output channels, so the split geometry, the split records (`lse`, `oacc`),
+//! the merge and the device-position contract are unchanged. The launchers
+//! select the gfx1201 or gfx11 kernels on the exact target; the gfx1201
+//! sources and symbols are untouched.
 
 pub const INKLING2_ATTN_FA2_MODULE: &str = "inkling2_attention_fa2";
 
@@ -413,8 +423,90 @@ pub const INKLING2_ATTN_FA2_PARTIAL_POS: &str = "inkling2_attn_fa2_partial_pos_g
 /// Device-position merge kernel symbol (grid `[24, 1, 1]`).
 pub const INKLING2_ATTN_FA2_MERGE_POS: &str = "inkling2_attn_fa2_merge_pos_gfx1201";
 
+/// gfx11 (gfx1100 / gfx1151) sources, the same three builds as above.
+pub const INKLING2_ATTN_FA2_GFX11_MODULE: &str = "inkling2_attention_fa2_gfx11";
+pub const INKLING2_ATTN_FA2_GFX11_RELB_MODULE: &str = "inkling2_attention_fa2_relb_gfx11";
+pub const INKLING2_ATTN_FA2_GFX11_POS_MODULE: &str = "inkling2_attention_fa2_pos_gfx11";
+pub const INKLING2_ATTN_FA2_GFX11_HIP_SRC: &str =
+    include_str!("../../../kernels/src/inkling2_attn_fa2_decode.gfx11.hip");
+pub const INKLING2_ATTN_FA2_GFX11_RELB_HIP_SRC: &str = concat!(
+    "#define INK_FA2_RELB 1\n",
+    include_str!("../../../kernels/src/inkling2_attn_fa2_decode.gfx11.hip")
+);
+pub const INKLING2_ATTN_FA2_GFX11_POS_HIP_SRC: &str = concat!(
+    "#define INK_FA2_POS 1\n#define INK_FA2_RELB 1\n",
+    include_str!("../../../kernels/src/inkling2_attn_fa2_decode.gfx11.hip")
+);
+
+/// gfx11 device-position partial kernel symbol (grid `[split_cap, 8, 1]`).
+pub const INKLING2_ATTN_FA2_PARTIAL_POS_GFX11: &str = "inkling2_attn_fa2_partial_pos_gfx11";
+
+/// gfx11 device-position merge kernel symbol (grid `[24, 1, 1]`).
+pub const INKLING2_ATTN_FA2_MERGE_POS_GFX11: &str = "inkling2_attn_fa2_merge_pos_gfx11";
+
+/// Modules, sources and symbols of the FA2 decode kernels of one exact target.
+struct Fa2Target {
+    /// Plain (`Fa2Bias::Rows`) partial and the merge share this module.
+    plain: (&'static str, &'static str),
+    partial: &'static str,
+    merge: &'static str,
+    relb: (&'static str, &'static str),
+    partial_relb: &'static str,
+    /// Device-position partial and merge share this module.
+    pos: (&'static str, &'static str),
+    partial_pos: &'static str,
+    merge_pos: &'static str,
+}
+
+const FA2_GFX1201: Fa2Target = Fa2Target {
+    plain: (INKLING2_ATTN_FA2_MODULE, INKLING2_ATTN_FA2_HIP_SRC),
+    partial: "inkling2_attn_fa2_partial_gfx1201",
+    merge: "inkling2_attn_fa2_merge_gfx1201",
+    relb: (
+        INKLING2_ATTN_FA2_RELB_MODULE,
+        INKLING2_ATTN_FA2_RELB_HIP_SRC,
+    ),
+    partial_relb: "inkling2_attn_fa2_partial_relb_gfx1201",
+    pos: (INKLING2_ATTN_FA2_POS_MODULE, INKLING2_ATTN_FA2_POS_HIP_SRC),
+    partial_pos: INKLING2_ATTN_FA2_PARTIAL_POS,
+    merge_pos: INKLING2_ATTN_FA2_MERGE_POS,
+};
+
+const FA2_GFX11: Fa2Target = Fa2Target {
+    plain: (
+        INKLING2_ATTN_FA2_GFX11_MODULE,
+        INKLING2_ATTN_FA2_GFX11_HIP_SRC,
+    ),
+    partial: "inkling2_attn_fa2_partial_gfx11",
+    merge: "inkling2_attn_fa2_merge_gfx11",
+    relb: (
+        INKLING2_ATTN_FA2_GFX11_RELB_MODULE,
+        INKLING2_ATTN_FA2_GFX11_RELB_HIP_SRC,
+    ),
+    partial_relb: "inkling2_attn_fa2_partial_relb_gfx11",
+    pos: (
+        INKLING2_ATTN_FA2_GFX11_POS_MODULE,
+        INKLING2_ATTN_FA2_GFX11_POS_HIP_SRC,
+    ),
+    partial_pos: INKLING2_ATTN_FA2_PARTIAL_POS_GFX11,
+    merge_pos: INKLING2_ATTN_FA2_MERGE_POS_GFX11,
+};
+
+/// The FA2 decode kernels of this exact target (`None` off gfx1201, gfx1100,
+/// gfx1151).
+fn fa2_target(caps: &ArchCaps) -> Option<&'static Fa2Target> {
+    if caps.is_gfx1201() {
+        Some(&FA2_GFX1201)
+    } else if caps.is_gfx1100() || caps.is_gfx1151() {
+        Some(&FA2_GFX11)
+    } else {
+        None
+    }
+}
+
 use std::ffi::c_void;
 
+use crate::arch_caps::ArchCaps;
 use crate::dispatch::{Gpu, GpuTensor, ReplayLaunchBindings};
 use crate::inkling2_fuse_post::Inkling2DecodeAddr;
 use hip_bridge::{HipError, HipResult};
@@ -458,7 +550,8 @@ pub enum Fa2Bias<'a> {
 impl Gpu {
     /// Split-KV FA2 decode attention for one Inkling-2 query row.
     /// `out [24,128]` F32; `lse`/`oacc` are caller-owned scratch of at least
-    /// `splits*24` / `splits*24*128` F32. Fails closed off gfx1201.
+    /// `splits*24` / `splits*24*128` F32. Fails closed off gfx1201, gfx1100 and
+    /// gfx1151.
     #[allow(clippy::too_many_arguments)]
     pub fn inkling2_attn_decode_fa2(
         &mut self,
@@ -479,12 +572,15 @@ impl Gpu {
             INKLING2_ATTN_KV_HEADS,
             INKLING2_ATTN_HEAD_DIM,
         );
-        if self.arch != "gfx1201" {
+        let Some(t) = fa2_target(&self.arch_caps) else {
             return Err(HipError::new(
                 0,
-                &format!("inkling2_attn_decode_fa2: gfx1201 only, not {}", self.arch),
+                &format!(
+                    "inkling2_attn_decode_fa2: gfx1201, gfx1100 and gfx1151 only, not {}",
+                    self.arch
+                ),
             ));
-        }
+        };
         if k_cache.len() != kvh || v_cache.len() != kvh {
             return Err(HipError::new(
                 0,
@@ -528,27 +624,15 @@ impl Gpu {
         }
         let partial = match bias {
             Fa2Bias::Rows(_) => {
-                self.ensure_kernel(
-                    INKLING2_ATTN_FA2_MODULE,
-                    INKLING2_ATTN_FA2_HIP_SRC,
-                    "inkling2_attn_fa2_partial_gfx1201",
-                )?;
-                "inkling2_attn_fa2_partial_gfx1201"
+                self.ensure_kernel(t.plain.0, t.plain.1, t.partial)?;
+                t.partial
             }
             Fa2Bias::Rel { .. } => {
-                self.ensure_kernel(
-                    INKLING2_ATTN_FA2_RELB_MODULE,
-                    INKLING2_ATTN_FA2_RELB_HIP_SRC,
-                    "inkling2_attn_fa2_partial_relb_gfx1201",
-                )?;
-                "inkling2_attn_fa2_partial_relb_gfx1201"
+                self.ensure_kernel(t.relb.0, t.relb.1, t.partial_relb)?;
+                t.partial_relb
             }
         };
-        self.ensure_kernel(
-            INKLING2_ATTN_FA2_MODULE,
-            INKLING2_ATTN_FA2_HIP_SRC,
-            "inkling2_attn_fa2_merge_gfx1201",
-        )?;
+        self.ensure_kernel(t.plain.0, t.plain.1, t.merge)?;
 
         let q_ptr = q.buf.as_ptr();
         let kp = KvPlanes(std::array::from_fn(|i| {
@@ -634,7 +718,7 @@ impl Gpu {
             &splits_val as *const _ as *mut c_void,
         ];
         self.launch_maybe_blob(
-            "inkling2_attn_fa2_merge_gfx1201",
+            t.merge,
             [h as u32, 1, 1],
             [d as u32, 1, 1],
             0,
@@ -692,7 +776,7 @@ impl Gpu {
     /// partial grid is `[split_cap, 8, 1]` (splits past the actual count
     /// return before touching LDS or scratch), the merge grid `[24, 1, 1]`;
     /// both derive the actual split count from the device position. Fails
-    /// closed off gfx1201.
+    /// closed off gfx1201, gfx1100 and gfx1151.
     pub fn inkling2_attn_decode_fa2_pos(&mut self, a: &Inkling2Fa2DecodePos<'_>) -> HipResult<()> {
         self.bind_thread()?;
         let bad = |m: String| {
@@ -706,9 +790,12 @@ impl Gpu {
             INKLING2_ATTN_KV_HEADS,
             INKLING2_ATTN_HEAD_DIM,
         );
-        if !self.arch_caps.is_gfx1201() {
-            return bad(format!("gfx1201 only, not {}", self.arch));
-        }
+        let Some(t) = fa2_target(&self.arch_caps) else {
+            return bad(format!(
+                "gfx1201, gfx1100 and gfx1151 only, not {}",
+                self.arch
+            ));
+        };
         if a.k_cache.len() != kvh || a.v_cache.len() != kvh {
             return bad("need 8 K and 8 V head planes".into());
         }
@@ -738,16 +825,8 @@ impl Gpu {
         {
             return bad("operand too small".into());
         }
-        self.ensure_kernel(
-            INKLING2_ATTN_FA2_POS_MODULE,
-            INKLING2_ATTN_FA2_POS_HIP_SRC,
-            INKLING2_ATTN_FA2_PARTIAL_POS,
-        )?;
-        self.ensure_kernel(
-            INKLING2_ATTN_FA2_POS_MODULE,
-            INKLING2_ATTN_FA2_POS_HIP_SRC,
-            INKLING2_ATTN_FA2_MERGE_POS,
-        )?;
+        self.ensure_kernel(t.pos.0, t.pos.1, t.partial_pos)?;
+        self.ensure_kernel(t.pos.0, t.pos.1, t.merge_pos)?;
         let p = |t: &GpuTensor| t.buf.as_ptr() as *const c_void;
         let (lse_ptr, oacc_ptr, pos_ptr) = (p(a.lse), p(a.oacc), p(a.addr.pos));
         let isd = 1.0f32 / (d as f32).sqrt();
@@ -768,7 +847,7 @@ impl Gpu {
         b.push_f32(isd);
         b.pad_to(16);
         self.launch_blob_recorded(
-            INKLING2_ATTN_FA2_PARTIAL_POS,
+            t.partial_pos,
             [cap as u32, kvh as u32, 1],
             [128, 1, 1],
             0,
@@ -783,7 +862,7 @@ impl Gpu {
         m.push_i32(ring as i32);
         m.pad_to(16);
         self.launch_blob_recorded(
-            INKLING2_ATTN_FA2_MERGE_POS,
+            t.merge_pos,
             [h as u32, 1, 1],
             [d as u32, 1, 1],
             0,
