@@ -1014,7 +1014,7 @@ fn keep_record(
     tokens: &[u32],
     drafter: Option<&mut (dyn Speculator + 'static)>,
 ) {
-    if lanes.windows() != drafter.is_some() || !make_room(lanes, &mut runner.records) {
+    if lanes.window_records() != drafter.is_some() || !make_room(lanes, &mut runner.records) {
         return;
     }
     match park_record(lanes, gpus, tag, tokens, drafter) {
@@ -1044,10 +1044,10 @@ fn park_record(
     // The park refuses a state that does not sit after `ran`, before it
     // moves anything.
     let parked = match drafter {
-        Some(drafter) if lanes.windows() => lanes
+        Some(drafter) if lanes.window_records() => lanes
             .park_window(gpus, tag, ran, &[0], &mut *drafter, 0)
             .map(|()| Some(drafter)),
-        None if !lanes.windows() => lanes.park(gpus, tag, ran, &[], 0, 0).map(|()| None),
+        None if !lanes.window_records() => lanes.park(gpus, tag, ran, &[], 0, 0).map(|()| None),
         _ => return Ok(false),
     };
     match parked {
@@ -1161,7 +1161,7 @@ fn park_cancelled(
         None => ran.len() < prompt.len(),
     };
     if !lanes.keeps_records()
-        || lanes.windows() != drafter.is_some()
+        || lanes.window_records() != drafter.is_some()
         || ran.is_empty()
         || !keeps
         || !make_room(lanes, &mut runner.records)

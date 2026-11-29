@@ -555,6 +555,12 @@ impl MeshLanes for Qwen4Bundle {
     fn ar_lanes(&self) -> bool {
         self.lanes().is_some_and(|store| store.spec().is_none())
     }
+    /// A DFlash2 turn that ran on the resident state stays live there, as on
+    /// an AR store: a record round trip of that state is not the singleton's
+    /// continuation (HIPF-587). Native-MTP records park as windows.
+    fn window_records(&self) -> bool {
+        self.lanes().is_some_and(|store| store.spec().is_some())
+    }
 
     fn park_window(
         &mut self,
