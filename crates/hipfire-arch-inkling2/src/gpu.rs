@@ -26,7 +26,8 @@
 //!   F32 with row 0 the oldest tap and row `kernel-1` the current token; full
 //!   layers' `static_w` is flipped along the kernel axis once here, so brief
 //!   03 never flips/transposes per visit.
-//! * KV dtype is [`INKLING2_KV_DTYPE`] (F16); brief 03 reads that constant.
+//! * KV codec is [`Inkling2KvCodec`] (F16 default, or the shared Q8_0 layout),
+//!   chosen per load from `LoadCtx::kv_mode_override` and carried by the state.
 //! * Indexed by visit (0..48), never by physical layer.
 
 use crate::config::Inkling2Config;
@@ -37,12 +38,69 @@ use rdna_compute::inkling2_attention::{
 };
 use rdna_compute::{DType, Gpu, GpuTensor};
 
-// ── Constants (brief 03 reads the KV dtype + conv width) ─────────────────
+// ── Constants (brief 03 reads the conv width; the KV codec is per load) ───
 
-/// KV element type for every per-visit K/V buffer. F16: SWA-aware total
-/// 1,241,513,984 B = 1.156 GiB at max_seq 32768 (the plan's f16 row); fits
-/// the 24 GiB budget with the +0.45 GiB down-proj repack inside ~14.5 GiB.
-pub const INKLING2_KV_DTYPE: DType = DType::F16;
+/// Element type of an F16-codec K/V head plane ([`Inkling2KvCodec::F16`]).
+/// SWA-aware total 1,241,513,984 B = 1.156 GiB at max_seq 32768 (the plan's
+/// f16 row); fits the 24 GiB budget with the +0.45 GiB down-proj repack inside
+/// ~14.5 GiB.
+const KV_F16_DTYPE: DType = DType::F16;
+
+/// Bytes of one row of one side of a Q8_0 KV plane: 8 KV heads x 4 blocks x
+/// 34 B (f16 scale + 32 int8), the layout the shared `kv_cache_write_q8_0`
+/// writers produce. Row stride 1088 B, head stride 136 B.
+pub const INKLING2_Q8_ROW_BYTES: usize = 8 * (128 / 32) * 34;
+
+/// The KV codec of a load. F16: `[visit][kv_head]` F16 `[rows, 128]` planes
+/// (the default; every F16 route is unchanged). Q8: ONE shared-Q8_0 byte plane
+/// per visit and side (`rows * 1088` B), read by the FA2 Q8 readers only.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Default)]
+pub enum Inkling2KvCodec {
+    #[default]
+    F16,
+    Q8,
+}
+
+impl Inkling2KvCodec {
+    /// Spelling of the load summary and the evidence receipts.
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::F16 => "f16",
+            Self::Q8 => "q8",
+        }
+    }
+
+    pub fn is_q8(self) -> bool {
+        self == Self::Q8
+    }
+
+    /// The codec a load's `kv_mode_override` names (the Inkling site of
+    /// `hipfire_runtime::kv_mode`: unset / `auto` / `f16` -> F16, `q8` -> Q8,
+    /// anything else is an error naming the string).
+    pub fn from_kv_mode(raw: Option<&str>) -> Result<Self, String> {
+        use hipfire_runtime::kv_mode::{resolve_inkling2, KvMode};
+        match resolve_inkling2(raw)? {
+            KvMode::F16 => Ok(Self::F16),
+            KvMode::Q8 => Ok(Self::Q8),
+            other => Err(format!(
+                "inkling2: kv mode {other:?} has no Inkling KV codec"
+            )),
+        }
+    }
+
+    /// Typed refusal of the scalar decode attention (no Q8 reader): a Q8 load
+    /// never runs F16 math on Q8 bytes.
+    pub fn refuse_scalar_attention(self) -> Result<(), String> {
+        match self {
+            Self::F16 => Ok(()),
+            Self::Q8 => Err(
+                "inkling2: KV codec q8 has no scalar decode attention reader; Q8 KV runs on the \
+                 FA2 attention only (gfx1201, gfx1100, gfx1151)"
+                    .to_string(),
+            ),
+        }
+    }
+}
 
 /// Unified conv state width: `2*n_embd_kv + 2*n_embd` = 2*1024 + 2*2304.
 pub const INKLING2_CONV_WIDTH: usize = 6656;
@@ -735,6 +793,8 @@ pub struct VramSummary {
     pub weight_bytes: u64,
     pub weight_tensors: usize,
     pub kv_bytes: u64,
+    /// The load's KV codec ([`Inkling2KvCodec`]).
+    pub kv_codec: Inkling2KvCodec,
     pub conv_bytes: u64,
     pub down_pad_extra_bytes: u64,
     pub max_seq: usize,
@@ -779,7 +839,7 @@ impl VramSummary {
         };
         format!(
             "inkling2 gpu load summary: weights {:.3} GiB ({} tensors, incl. down_proj pad +{:.3} GiB), \
-             KV {:.3} GiB ({} full + {} SWA visits, max_seq {}), conv {:.4} GiB, \
+             KV{kv_tag} {:.3} GiB ({} full + {} SWA visits, max_seq {}), conv {:.4} GiB, \
              prefill scratch {:.3} GiB ({} rows), slack {:.3} GiB -> \
              total {:.3} GiB (fits 24 GiB: {}){plan}",
             Self::gib(self.weight_bytes),
@@ -799,6 +859,7 @@ impl VramSummary {
             } else {
                 "NO"
             },
+            kv_tag = if self.kv_codec.is_q8() { " q8" } else { "" },
         )
     }
 }
@@ -1155,9 +1216,10 @@ impl Inkling2GpuWeights {
 }
 
 pub struct Inkling2GpuState {
-    /// `[visit][kv_head]` K buffers, `[cap_rows, head_dim]` F16.
+    /// F16 codec: `[visit][kv_head]` K buffers, `[cap_rows, head_dim]` F16.
+    /// Q8 codec: `[visit][0]` ONE Q8_0 byte plane of `cap_rows * 1088` B.
     pub k_cache: Vec<Vec<GpuTensor>>,
-    /// `[visit][kv_head]` V buffers, `[cap_rows, head_dim]` F16.
+    /// V buffers, shaped like [`Self::k_cache`].
     pub v_cache: Vec<Vec<GpuTensor>>,
     /// One unified `[kernel-1, 6656]` F32 conv state per visit (zeroed).
     pub conv: Vec<GpuTensor>,
@@ -1173,6 +1235,8 @@ pub struct Inkling2GpuState {
     pub seq_pos: usize,
     pub max_seq: usize,
     pub kv_bytes: u64,
+    /// The load's KV codec (never changes after the load).
+    pub kv_codec: Inkling2KvCodec,
     pub conv_bytes: u64,
     /// Decode attention route: `false` = the scalar `inkling2_gf_attn_decode_f32`,
     /// `true` = the split-KV FA2 kernel (`Gpu::inkling2_attn_decode_fa2`,
@@ -1254,19 +1318,25 @@ fn device_alloc_bytes(bytes: u64) -> u64 {
 }
 
 /// Device bytes of the per-visit state at `max_seq`: K+V of every visit
-/// (global visits `max_seq` rows, SWA rings `min(max_seq, 1024)`; one
-/// `[rows, head_dim]` plane per KV head and side, each rounded to the
-/// allocation granule), conv states and the τ table, in u64.
-pub fn kv_state_bytes(cfg: &Inkling2Config, max_seq: usize) -> u64 {
-    let plane_row = (cfg.head_dim * INKLING2_KV_DTYPE.size()) as u64;
+/// (global visits `max_seq` rows, SWA rings `min(max_seq, 1024)`), conv states
+/// and the τ table, in u64. F16: one `[rows, head_dim]` plane per KV head and
+/// side. Q8: one `rows * 1088` B plane per side. Each allocation is rounded to
+/// the allocation granule.
+pub fn kv_state_bytes(cfg: &Inkling2Config, max_seq: usize, codec: Inkling2KvCodec) -> u64 {
     let planes: u64 = (0..cfg.loop_cfg.n_slot())
         .map(|v| {
             let rows = if cfg.swa_layers[cfg.loop_cfg.layer_phys(v)] {
                 max_seq.min(SWA_WINDOW_ROWS)
             } else {
                 max_seq
-            };
-            2 * cfg.n_head_kv as u64 * device_alloc_bytes(rows as u64 * plane_row)
+            } as u64;
+            match codec {
+                Inkling2KvCodec::F16 => {
+                    let plane_row = (cfg.head_dim * KV_F16_DTYPE.size()) as u64;
+                    2 * cfg.n_head_kv as u64 * device_alloc_bytes(rows * plane_row)
+                }
+                Inkling2KvCodec::Q8 => 2 * device_alloc_bytes(rows * INKLING2_Q8_ROW_BYTES as u64),
+            }
         })
         .sum();
     let conv = (cfg.loop_cfg.n_slot() * (cfg.conv_kernel - 1) * INKLING2_CONV_WIDTH * 4) as u64;
@@ -1274,20 +1344,56 @@ pub fn kv_state_bytes(cfg: &Inkling2Config, max_seq: usize) -> u64 {
     planes + conv + tau
 }
 
+/// One Q8_0 KV plane of exactly `bytes` (a whole number of 1088 B rows: the Q8
+/// readers check the buffer size, so an oversized pool reuse is not allowed),
+/// zeroed like the F16 planes' first use.
+fn alloc_q8_plane(gpu: &mut Gpu, bytes: usize) -> Result<GpuTensor, String> {
+    let t = gpu
+        .alloc_tensor_exact(&[bytes], DType::Raw)
+        .map_err(|e| format!("{e:?}"))?;
+    let zeroed = match gpu.active_stream.as_ref() {
+        Some(stream) => gpu.hip.memset_async(&t.buf, 0, bytes, stream),
+        None => gpu.hip.memset(&t.buf, 0, bytes),
+    };
+    if let Err(e) = zeroed {
+        let _ = gpu.free_tensor(t);
+        return Err(format!("zero fill: {e:?}"));
+    }
+    Ok(t)
+}
+
 impl Inkling2GpuState {
     /// Allocate per-visit state. `max_seq` comes from `LoadCtx` (never a
     /// silent default): full visits keep `max_seq` rows, SWA visits keep
-    /// `min(max_seq, 1024)` — never 48 x max_seq.
+    /// `min(max_seq, 1024)` — never 48 x max_seq. `kv_codec` is the load's KV
+    /// codec; Q8 is admitted only where its FA2 readers run (gfx1201, gfx1100,
+    /// gfx1151) with the Mini 8 x 128 KV geometry.
     pub fn new_with_max_seq(
         gpu: &mut Gpu,
         cfg: &Inkling2Config,
         max_seq: usize,
+        kv_codec: Inkling2KvCodec,
     ) -> Result<Self, String> {
         if max_seq == 0 {
             return Err("inkling2: max_seq must be >= 1".into());
         }
         if cfg.swa_layers.len() != cfg.n_phys {
             return Err("inkling2: swa_layers length != n_phys".into());
+        }
+        if kv_codec.is_q8() {
+            if cfg.n_head_kv != 8 || cfg.head_dim != 128 {
+                return Err(format!(
+                    "inkling2: KV codec q8 is the 8 KV head x head_dim 128 plane (got {} x {})",
+                    cfg.n_head_kv, cfg.head_dim
+                ));
+            }
+            if !crate::gpu_prefill::blocked_prefill_arch(&gpu.arch_caps) {
+                return Err(format!(
+                    "{} (device {})",
+                    kv_codec.refuse_scalar_attention().unwrap_err(),
+                    gpu.arch
+                ));
+            }
         }
         let n_slot = cfg.loop_cfg.n_slot();
         let n_kv = cfg.n_head_kv;
@@ -1297,7 +1403,7 @@ impl Inkling2GpuState {
         // must fit the device's free memory with the working reserve left for
         // prefill scratch, the decode arena and the pool. Refused with the
         // requested and reachable rows instead of failing mid-allocation.
-        let need = kv_state_bytes(cfg, max_seq);
+        let need = kv_state_bytes(cfg, max_seq, kv_codec);
         if let Ok((free, _)) = gpu.device_mem_info() {
             // Pool-parked buffers count as used to HIP but are returned to
             // it before any allocation fails: they are free for this state.
@@ -1309,7 +1415,7 @@ impl Inkling2GpuState {
                 let (mut lo, mut hi) = (0usize, max_seq);
                 while lo < hi {
                     let mid = lo + (hi - lo).div_ceil(2);
-                    if kv_state_bytes(cfg, mid) <= budget {
+                    if kv_state_bytes(cfg, mid, kv_codec) <= budget {
                         lo = mid;
                     } else {
                         hi = mid - 1;
@@ -1360,42 +1466,64 @@ impl Inkling2GpuState {
             };
             visit_rows.push(rows);
             visit_pos_tags.push(vec![0u32; rows]);
-            let mut k_row = Vec::with_capacity(n_kv);
-            let mut v_row = Vec::with_capacity(n_kv);
-            for _ in 0..n_kv {
-                match gpu.alloc_tensor(&[rows, hd], INKLING2_KV_DTYPE) {
-                    Ok(t) => {
-                        kv_bytes += t.byte_size() as u64;
-                        k_row.push(t);
-                    }
+            let (k_row, v_row) = if kv_codec.is_q8() {
+                let bytes = rows * INKLING2_Q8_ROW_BYTES;
+                let k = match alloc_q8_plane(gpu, bytes) {
+                    Ok(t) => t,
                     Err(e) => {
-                        for t in k_row.drain(..) {
-                            let _ = gpu.free_tensor(t);
-                        }
-                        for t in v_row.drain(..) {
-                            let _ = gpu.free_tensor(t);
-                        }
                         free_partial(&mut k_cache, &mut v_cache, &mut conv, gpu);
-                        return Err(format!("inkling2: KV alloc visit {visit}: {e:?}"));
+                        return Err(format!("inkling2: KV alloc visit {visit}: {e}"));
+                    }
+                };
+                let v = match alloc_q8_plane(gpu, bytes) {
+                    Ok(t) => t,
+                    Err(e) => {
+                        let _ = gpu.free_tensor(k);
+                        free_partial(&mut k_cache, &mut v_cache, &mut conv, gpu);
+                        return Err(format!("inkling2: KV alloc visit {visit}: {e}"));
+                    }
+                };
+                kv_bytes += (k.buf.size() + v.buf.size()) as u64;
+                (vec![k], vec![v])
+            } else {
+                let mut k_row = Vec::with_capacity(n_kv);
+                let mut v_row = Vec::with_capacity(n_kv);
+                for _ in 0..n_kv {
+                    match gpu.alloc_tensor(&[rows, hd], KV_F16_DTYPE) {
+                        Ok(t) => {
+                            kv_bytes += t.byte_size() as u64;
+                            k_row.push(t);
+                        }
+                        Err(e) => {
+                            for t in k_row.drain(..) {
+                                let _ = gpu.free_tensor(t);
+                            }
+                            for t in v_row.drain(..) {
+                                let _ = gpu.free_tensor(t);
+                            }
+                            free_partial(&mut k_cache, &mut v_cache, &mut conv, gpu);
+                            return Err(format!("inkling2: KV alloc visit {visit}: {e:?}"));
+                        }
+                    }
+                    match gpu.alloc_tensor(&[rows, hd], KV_F16_DTYPE) {
+                        Ok(t) => {
+                            kv_bytes += t.byte_size() as u64;
+                            v_row.push(t);
+                        }
+                        Err(e) => {
+                            for t in k_row.drain(..) {
+                                let _ = gpu.free_tensor(t);
+                            }
+                            for t in v_row.drain(..) {
+                                let _ = gpu.free_tensor(t);
+                            }
+                            free_partial(&mut k_cache, &mut v_cache, &mut conv, gpu);
+                            return Err(format!("inkling2: KV alloc visit {visit}: {e:?}"));
+                        }
                     }
                 }
-                match gpu.alloc_tensor(&[rows, hd], INKLING2_KV_DTYPE) {
-                    Ok(t) => {
-                        kv_bytes += t.byte_size() as u64;
-                        v_row.push(t);
-                    }
-                    Err(e) => {
-                        for t in k_row.drain(..) {
-                            let _ = gpu.free_tensor(t);
-                        }
-                        for t in v_row.drain(..) {
-                            let _ = gpu.free_tensor(t);
-                        }
-                        free_partial(&mut k_cache, &mut v_cache, &mut conv, gpu);
-                        return Err(format!("inkling2: KV alloc visit {visit}: {e:?}"));
-                    }
-                }
-            }
+                (k_row, v_row)
+            };
             k_cache.push(k_row);
             v_cache.push(v_row);
             match gpu.zeros(&[cfg.conv_kernel - 1, INKLING2_CONV_WIDTH], DType::F32) {
@@ -1464,6 +1592,7 @@ impl Inkling2GpuState {
             seq_pos: 0,
             max_seq,
             kv_bytes,
+            kv_codec,
             conv_bytes,
             attn_fa2: crate::gpu_prefill::blocked_prefill_arch(&gpu.arch_caps),
             fa2_lse,
@@ -1835,12 +1964,14 @@ struct LayerSlots {
 }
 
 /// Upload the full weight set + allocate per-visit state. `max_seq` comes
-/// from `LoadCtx` (carrier). On any error the transaction frees what landed.
+/// from `LoadCtx` (carrier); `kv_codec` is the load's KV codec. On any error
+/// the transaction frees what landed.
 pub fn upload(
     weights: &Inkling2Weights,
     cfg: &Inkling2Config,
     gpu: &mut Gpu,
     max_seq: usize,
+    kv_codec: Inkling2KvCodec,
 ) -> Result<(Inkling2GpuWeights, Inkling2GpuState), String> {
     use rayon::prelude::*;
     let e = cfg.n_embd;
@@ -2302,7 +2433,7 @@ pub fn upload(
         .xts
         .as_ref()
         .map(|cert| xts_route_capability(cert, cfg, &*g));
-    let mut state = Inkling2GpuState::new_with_max_seq(g, cfg, max_seq)?;
+    let mut state = Inkling2GpuState::new_with_max_seq(g, cfg, max_seq, kv_codec)?;
     let mut prefill_plan = None;
     if let Some(r) = xts_routes.as_ref().and_then(|c| c.prefill) {
         state.prefill_routes = r;
@@ -2433,6 +2564,7 @@ pub fn upload(
         weight_bytes: acc.bytes,
         weight_tensors: acc.tensors,
         kv_bytes,
+        kv_codec,
         conv_bytes,
         down_pad_extra_bytes,
         max_seq,
@@ -2462,6 +2594,69 @@ pub fn upload(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn q8_kv_state_bytes_is_one_1088_byte_plane_per_visit_and_side() {
+        let cfg = Inkling2Config::from_metadata_json(crate::TEST_METADATA).unwrap();
+        assert_eq!(INKLING2_Q8_ROW_BYTES, 1088);
+        let granule = 2u64 << 20;
+        let up = |b: u64| {
+            if b >= granule {
+                b.next_multiple_of(granule)
+            } else {
+                b
+            }
+        };
+        for max_seq in [1usize, 1000, 1024, 1025, 4096, 32768, 1 << 20] {
+            let mut planes = 0u64;
+            for v in 0..cfg.loop_cfg.n_slot() {
+                let rows = if cfg.swa_layers[cfg.loop_cfg.layer_phys(v)] {
+                    max_seq.min(SWA_WINDOW_ROWS)
+                } else {
+                    max_seq
+                } as u64;
+                planes += 2 * up(rows * 1088);
+            }
+            let conv =
+                (cfg.loop_cfg.n_slot() * (cfg.conv_kernel - 1) * INKLING2_CONV_WIDTH * 4) as u64;
+            let tau = up(max_seq.saturating_sub(cfg.log_floor) as u64 * 4);
+            assert_eq!(
+                kv_state_bytes(&cfg, max_seq, Inkling2KvCodec::Q8),
+                planes + conv + tau,
+                "max_seq {max_seq}"
+            );
+        }
+        // At 32768 rows a global plane is exactly 1088 * 32768 B (a granule
+        // multiple), so the Q8 planes are 1088/2048 of the F16 planes.
+        let q8 = kv_state_bytes(&cfg, 32768, Inkling2KvCodec::Q8);
+        let f16 = kv_state_bytes(&cfg, 32768, Inkling2KvCodec::F16);
+        assert!(q8 < f16, "{q8} < {f16}");
+    }
+
+    #[test]
+    fn kv_codec_parses_the_load_override_and_names_the_refusal() {
+        assert_eq!(
+            Inkling2KvCodec::from_kv_mode(None).unwrap(),
+            Inkling2KvCodec::F16
+        );
+        assert_eq!(
+            Inkling2KvCodec::from_kv_mode(Some("auto")).unwrap(),
+            Inkling2KvCodec::F16
+        );
+        assert_eq!(
+            Inkling2KvCodec::from_kv_mode(Some("f16")).unwrap(),
+            Inkling2KvCodec::F16
+        );
+        assert_eq!(
+            Inkling2KvCodec::from_kv_mode(Some("q8")).unwrap(),
+            Inkling2KvCodec::Q8
+        );
+        let e = Inkling2KvCodec::from_kv_mode(Some("fp8")).unwrap_err();
+        assert!(e.contains("inkling2") && e.contains("fp8"), "{e}");
+        assert!(Inkling2KvCodec::F16.refuse_scalar_attention().is_ok());
+        let e = Inkling2KvCodec::Q8.refuse_scalar_attention().unwrap_err();
+        assert!(e.contains("q8") && e.contains("scalar"), "{e}");
+    }
 
     #[test]
     fn dtype_map_adds_44_and_47() {
@@ -2722,7 +2917,8 @@ mod tests {
         let (free0, total) = gpu.device_mem_info().expect("mem info");
         eprintln!("baseline: free {free0} / total {total}");
         for i in 0..3 {
-            let (gw, gs) = upload(&weights, &cfg, &mut gpu, 32768).expect("upload");
+            let (gw, gs) =
+                upload(&weights, &cfg, &mut gpu, 32768, Inkling2KvCodec::F16).expect("upload");
             let (free1, _) = gpu.device_mem_info().expect("mem info");
             let (pnew, reused, bnew) = gpu.pool_stats();
             eprintln!(

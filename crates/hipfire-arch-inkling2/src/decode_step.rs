@@ -28,7 +28,7 @@
 use crate::arch_model::Inkling2Bundle;
 use crate::config::Inkling2Config;
 use crate::dspark_body::{TAP_ROW, TAP_VISITS};
-use crate::gpu::{Inkling2GpuState, Inkling2GpuWeights, INKLING2_KV_DTYPE};
+use crate::gpu::{Inkling2GpuState, Inkling2GpuWeights, Inkling2KvCodec};
 use crate::gpu_forward::ensure_kernels;
 use crate::gpu_prefill::{
     check_pre_block_tags, ensure_pf_kernels, frozen_copy, frozen_head, frozen_scope_enter,
@@ -358,6 +358,10 @@ pub struct DeviceIdentity {
 pub struct DecodeRecipe {
     pub arch_id: u32,
     pub abi_rev: u32,
+    /// The load's KV codec is F16 (`false`: the shared Q8_0 plane, whose body
+    /// adds the two Q8 row writers per visit and reads through the `_q8` FA2
+    /// kernels). Part of the key, so a tape recorded on one codec never
+    /// replays on the other.
     pub kv_f16: bool,
     pub dense_tier: u8,
     pub expert_tier: u8,
@@ -679,7 +683,7 @@ impl DecodeArena {
         let recipe = DecodeRecipe {
             arch_id: crate::config::ARCH_ID as u32,
             abi_rev: DECODE_ABI_REV,
-            kv_f16: INKLING2_KV_DTYPE == DType::F16,
+            kv_f16: gs.kv_codec == Inkling2KvCodec::F16,
             dense_tier: tier_code(routes.dense),
             expert_tier: tier_code(routes.experts),
             attn_fa2: gs.attn_fa2,

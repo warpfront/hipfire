@@ -26,7 +26,9 @@
 //! Admission (§4 of the redline plan): gfx1201, gfx1100 or gfx1151, the Mini
 //! fixed 48-visit schedule over 24 physical layers, the typed-XTS certificate
 //! (24/24 symmetric layers, symmetric unembed, F16 router, AWQ sidecars, padded
-//! down), the A8 expert tier, F16 KV, the FA2 decode attention, one device, and
+//! down), the A8 expert tier, F16 or Q8_0 KV (the load's codec; the frozen body
+//! writes and reads whichever the load holds, and the codec is part of the
+//! decode key), the FA2 decode attention, one device, and
 //! no foreign capture / retained controller. gfx1201 additionally needs the
 //! fused producer recipe (its checks are unchanged); gfx1100 / gfx1151 run the
 //! split-producer recipe (top-k, scatter, per-slot producer and quantize as
@@ -75,11 +77,11 @@ use crate::decode_replay::{
     pm4_dev_opt_in, pm4_refusal, DecodeGraph, DecodePm4, GraphStats, Pm4Route, Pm4Stats, StepRoute,
 };
 use crate::decode_step::ensure_decode_arena;
-use crate::gpu::{DOWN_K_PADDED, INKLING2_KV_DTYPE};
+use crate::gpu::DOWN_K_PADDED;
 use crate::gpu_prefill::{forward_decode_gpu, forward_decode_gpu_taps, prefill_supported};
 use hipfire_dispatch::pipeline::PrefillActTier;
 use rdna_compute::replay::{ReplayBackendRequest, ReplayState};
-use rdna_compute::{DType, Gpu, GpuTensor};
+use rdna_compute::{Gpu, GpuTensor};
 
 /// The single switch of the product default: `true` makes the retained PM4 tape
 /// the default decode route of the admitted row (the daemon enables the load's
@@ -628,9 +630,9 @@ pub fn admit_row(bundle: &Inkling2Bundle, gpu: &Gpu) -> Result<(), String> {
     if gfx1201 && !gpu.flags.gfx12_producer_quant_fused_enabled() {
         return Err("the fused producer recipe is off".into());
     }
-    if INKLING2_KV_DTYPE != DType::F16 {
-        return Err("KV is not F16".into());
-    }
+    // The load's KV codec (F16 or Q8_0) is part of the decode key; both run
+    // the frozen body, and a Q8 load without the FA2 attention is refused at
+    // the load itself (`Inkling2GpuState::new_with_max_seq`).
     if !gs.attn_fa2 {
         return Err("the FA2 decode attention is off".into());
     }

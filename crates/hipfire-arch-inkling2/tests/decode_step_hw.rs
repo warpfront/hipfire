@@ -70,7 +70,15 @@ pub(crate) fn load(gpu: &mut Gpu, max_seq: usize) -> Inkling2Bundle {
     let hfq = HfqFile::open(std::path::Path::new(&art)).expect("open artifact");
     let cfg = Inkling2Config::from_metadata_json(&hfq.metadata_json).expect("config");
     let weights = Inkling2Weights::load(&hfq, &cfg).expect("weights");
-    let (gw, mut gs) = upload(&weights, &cfg, gpu, max_seq).expect("upload");
+    // F16 only: the plane oracles below read F16 head planes.
+    let (gw, mut gs) = upload(
+        &weights,
+        &cfg,
+        gpu,
+        max_seq,
+        hipfire_arch_inkling2::Inkling2KvCodec::F16,
+    )
+    .expect("upload");
     if let Ok(r) = std::env::var("INKLING2_ROUTES") {
         gs.prefill_routes = PrefillRoutes::parse(&r).expect("INKLING2_ROUTES");
     }

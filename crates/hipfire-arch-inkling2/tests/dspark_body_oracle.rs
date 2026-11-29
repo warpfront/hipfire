@@ -1374,7 +1374,14 @@ fn packed_body_replay() {
     let draft = InklingDsparkWeights::load(&side_hfq, &identity).expect("sidecar load");
     let cfg = Inkling2Config::from_metadata_json(&hfq.metadata_json).expect("config");
     let weights = Inkling2Weights::load(&hfq, &cfg).expect("trunk weights");
-    let (gw, _gs) = upload_trunk(&weights, &cfg, gpu, max_seq).expect("trunk upload");
+    let (gw, _gs) = upload_trunk(
+        &weights,
+        &cfg,
+        gpu,
+        max_seq,
+        hipfire_arch_inkling2::Inkling2KvCodec::F16,
+    )
+    .expect("trunk upload");
     let mut body = unsafe { load_packed_body(gpu, &draft, &gw, 1 << 16) }.expect("packed body");
     let alpha = *body.alpha();
     eprintln!(

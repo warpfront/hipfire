@@ -94,7 +94,11 @@ fn needle_retrieval_product_route() {
     assert!(fill_ids.len() > 1000, "filler too short");
     let max_len = *lens.iter().max().unwrap();
     let mut gpu = Gpu::init().expect("gpu");
-    let (gw, gs) = upload(&weights, &cfg, &mut gpu, max_len + GEN + 64).expect("upload");
+    let kv = hipfire_arch_inkling2::Inkling2KvCodec::from_kv_mode(
+        std::env::var("INKLING2_KV").ok().as_deref(),
+    )
+    .expect("INKLING2_KV");
+    let (gw, gs) = upload(&weights, &cfg, &mut gpu, max_len + GEN + 64, kv).expect("upload");
     let mut b = Inkling2Bundle {
         config: cfg,
         weights,

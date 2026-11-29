@@ -19,15 +19,16 @@
 //! runs and reports their peaks and the free memory after teardown.
 //!
 //! Env: `INKLING2_MQ4` (typed-XTS artifact), `INKLING2_CAP_MAX_SEQ` (optional
-//! request, default `INKLING2_NATIVE_CONTEXT`); the full-prompt proof also
-//! takes `INKLING2_NEEDLE_FILLER` (UTF-8 filler text) and `INKLING2_CAP_DECODE`
-//! (`S`, default 64).
+//! request, default `INKLING2_NATIVE_CONTEXT`), `INKLING2_KV` (`q8` | `f16`,
+//! default F16: the KV codec whose state is admitted); the full-prompt proof
+//! also takes `INKLING2_NEEDLE_FILLER` (UTF-8 filler text) and
+//! `INKLING2_CAP_DECODE` (`S`, default 64).
 //!
 //!   cargo test -p hipfire-arch-inkling2 --release --test longctx_cap_hw -- --ignored --nocapture --test-threads=1
 
 use hipfire_arch_inkling2::arch_model::{Inkling2Bundle, Inkling2State};
 use hipfire_arch_inkling2::config::Inkling2Config;
-use hipfire_arch_inkling2::gpu::{kv_state_bytes, upload, Inkling2GpuState};
+use hipfire_arch_inkling2::gpu::{kv_state_bytes, upload, Inkling2GpuState, Inkling2KvCodec};
 use hipfire_arch_inkling2::weights::Inkling2Weights;
 use hipfire_arch_inkling2::{
     forward_plain_ar_gpu, forward_prefill_gpu, serve_stats, PrefillLogits, INKLING2_NATIVE_CONTEXT,
@@ -59,17 +60,20 @@ fn admission_boundary() {
     let cfg = Inkling2Config::from_metadata_json(&hfq.metadata_json).expect("config");
     let weights = Inkling2Weights::load(&hfq, &cfg).expect("weights");
     let mut gpu = Gpu::init().expect("gpu");
+    let kv = Inkling2KvCodec::from_kv_mode(std::env::var("INKLING2_KV").ok().as_deref())
+        .expect("INKLING2_KV");
     let free_init = free_mib(&gpu);
     // Weights plus a one-row state: the state under test is allocated on top.
-    let (gw, gs) = upload(&weights, &cfg, &mut gpu, 1).expect("upload");
+    let (gw, gs) = upload(&weights, &cfg, &mut gpu, 1, kv).expect("upload");
     gs.free_gpu(&mut gpu);
     let free_w = free_mib(&gpu);
     eprintln!(
-        "cap: arch {} free {free_init} MiB at init, {free_w} MiB with weights resident; request max_seq {want} ({} MiB KV state)",
+        "cap: arch {} kv {} free {free_init} MiB at init, {free_w} MiB with weights resident; request max_seq {want} ({} MiB KV state)",
         gpu.arch,
-        kv_state_bytes(&cfg, want) >> 20
+        kv.name(),
+        kv_state_bytes(&cfg, want, kv) >> 20
     );
-    let admitted = match Inkling2GpuState::new_with_max_seq(&mut gpu, &cfg, want) {
+    let admitted = match Inkling2GpuState::new_with_max_seq(&mut gpu, &cfg, want, kv) {
         Ok(gs) => {
             eprintln!(
                 "cap: max_seq {want} ADMITTED, free {} MiB after the state",
@@ -87,15 +91,15 @@ fn admission_boundary() {
                 .unwrap_or_else(|| panic!("refusal names no reachable max_seq: {e}"));
             assert!(n < want, "reachable {n} not below the refused {want}");
             assert!(n >= 1, "card admits no context at all: {e}");
-            let gs = Inkling2GpuState::new_with_max_seq(&mut gpu, &cfg, n)
+            let gs = Inkling2GpuState::new_with_max_seq(&mut gpu, &cfg, n, kv)
                 .unwrap_or_else(|e| panic!("reachable max_seq {n} failed to allocate: {e}"));
             eprintln!(
                 "cap: max_seq {n} ADMITTED ({} MiB KV state), free {} MiB after the state",
-                kv_state_bytes(&cfg, n) >> 20,
+                kv_state_bytes(&cfg, n, kv) >> 20,
                 free_mib(&gpu)
             );
             gs.free_gpu(&mut gpu);
-            let e = Inkling2GpuState::new_with_max_seq(&mut gpu, &cfg, n + 1)
+            let e = Inkling2GpuState::new_with_max_seq(&mut gpu, &cfg, n + 1, kv)
                 .err()
                 .unwrap_or_else(|| panic!("max_seq {} past the reachable {n} was admitted", n + 1));
             eprintln!("cap: max_seq {} refused: {e}", n + 1);
@@ -257,6 +261,8 @@ fn admitted_max_full_prompt() {
     let cfg = Inkling2Config::from_metadata_json(&hfq.metadata_json).expect("config");
     let tok = Tokenizer::from_hfq_metadata(&hfq.metadata_json).expect("tokenizer");
     let weights = Inkling2Weights::load(&hfq, &cfg).expect("weights");
+    let kv = Inkling2KvCodec::from_kv_mode(std::env::var("INKLING2_KV").ok().as_deref())
+        .expect("INKLING2_KV");
     let mut gpu = Gpu::init().expect("gpu");
     let peaks = Peaks::start();
     let free_init = free_mib(&gpu);
@@ -265,7 +271,7 @@ fn admitted_max_full_prompt() {
     let mut req = want;
     let mut card_capped = false;
     let (gw, gs) = loop {
-        match upload(&weights, &cfg, &mut gpu, req) {
+        match upload(&weights, &cfg, &mut gpu, req, kv) {
             Ok(x) => break x,
             Err(e) => {
                 eprintln!("cap: load max_seq {req} refused: {e}");
@@ -284,7 +290,7 @@ fn admitted_max_full_prompt() {
         "cap: {} load max_seq {n} ADMITTED in {:.1}s ({} MiB KV state), free {free_init} MiB at init, {} MiB after the load; {}",
         gpu.arch,
         t_load.elapsed().as_secs_f64(),
-        mib(kv_state_bytes(&cfg, n)),
+        mib(kv_state_bytes(&cfg, n, kv)),
         free_mib(&gpu),
         gw.summary.text()
     );
@@ -386,7 +392,7 @@ fn admitted_max_full_prompt() {
     if card_capped {
         let cfg = Inkling2Config::from_metadata_json(&hfq.metadata_json).expect("config");
         let weights = Inkling2Weights::load(&hfq, &cfg).expect("weights");
-        match upload(&weights, &cfg, &mut gpu, n + 1) {
+        match upload(&weights, &cfg, &mut gpu, n + 1, kv) {
             Ok((gw, gs)) => {
                 gs.free_gpu(&mut gpu);
                 gw.free_gpu(&mut gpu);

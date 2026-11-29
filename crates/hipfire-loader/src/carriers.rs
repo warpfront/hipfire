@@ -13574,13 +13574,20 @@ impl Carrier for Inkling2Carrier {
             );
         }
         let mut bundle = hipfire_arch_inkling2::load_inkling2_bundle(src, ctx)?;
-        // Load summary states the route that actually runs: F16 KV whatever
-        // the requested mode and the prefill route (blocked at the rung the
-        // load's VRAM admitted, or one prompt row per forward where the
-        // blocked prefill is unsupported).
+        // Load summary states the route that actually runs: the KV codec the
+        // load holds (F16 unless `--kv-mode q8` was admitted) and the prefill
+        // route (blocked at the rung the load's VRAM admitted, or one prompt
+        // row per forward where the blocked prefill is unsupported).
         hipfire_config::load_summary::note(
             hipfire_config::load_summary::Facet::Kv,
-            format!("{:?}", hipfire_arch_inkling2::INKLING2_KV_DTYPE).to_ascii_lowercase(),
+            bundle
+                .gpu_state
+                .as_ref()
+                .map_or(hipfire_arch_inkling2::Inkling2KvCodec::F16, |gs| {
+                    gs.kv_codec
+                })
+                .name()
+                .to_string(),
         );
         let block_rows = hipfire_arch_inkling2::prefill_chunk_rows(&bundle, ctx.gpu);
         hipfire_config::load_summary::note(

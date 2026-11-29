@@ -143,7 +143,14 @@ fn upload_test_bundle(
     gpu: &mut Gpu,
     max_seq: usize,
 ) -> (Inkling2GpuWeights, Inkling2GpuState) {
-    upload(weights, cfg, gpu, max_seq).expect("gpu upload")
+    upload(
+        weights,
+        cfg,
+        gpu,
+        max_seq,
+        hipfire_arch_inkling2::Inkling2KvCodec::F16,
+    )
+    .expect("gpu upload")
 }
 
 fn make_bundle(
@@ -880,8 +887,14 @@ fn scalar_allocation_plateau() {
     let mut bundle = make_bundle(cfg, weights, gw, gs);
     for load in 0..loads {
         if load > 0 {
-            let (gw, gs) =
-                upload(&bundle.weights, &bundle.config, &mut gpu, max_seq).expect("gpu reload");
+            let (gw, gs) = upload(
+                &bundle.weights,
+                &bundle.config,
+                &mut gpu,
+                max_seq,
+                hipfire_arch_inkling2::Inkling2KvCodec::F16,
+            )
+            .expect("gpu reload");
             bundle.gpu_weights = Some(gw);
             bundle.gpu_state = Some(gs);
         }

@@ -429,7 +429,8 @@ impl Gpu {
     /// `(*addr.pos % addr.ring_rows) * 128` F16 elements, in the same launch
     /// and op order as the legacy slot-offset launch (Q/Rel clips, F16
     /// conversion, static/dynamic conv taps, history shift, all before the
-    /// attention). One row, `state_update`, no F32 K/V outputs. The kernel
+    /// attention). One row, `state_update`; the K/V rows may also (or, with
+    /// `kv16` absent, only) be written as F32 rows. The kernel
     /// arguments hold no position value, only the stable `pos` address.
     pub fn inkling2_fz_attn_post_decode(
         &mut self,
@@ -446,11 +447,14 @@ impl Gpu {
         if a.rows != 1 || !a.state_update {
             return bad("one row with the in-kernel history shift only");
         }
-        if a.k_f32.is_some() || a.v_f32.is_some() {
-            return bad("no F32 K/V output");
+        // K/V land as F16 at the plane bases' device-formed slot (`kv16`, row_ld
+        // 0), as F32 rows (`k_f32` / `v_f32`: the Q8_0 KV codec quantizes them
+        // with the shared writers), or both; at least one destination per side.
+        if a.kv16.as_ref().is_some_and(|kv| kv.row_ld != 0) {
+            return bad("kv16 plane bases need row_ld 0");
         }
-        if !a.kv16.as_ref().is_some_and(|kv| kv.row_ld == 0) {
-            return bad("needs kv16 plane bases with row_ld 0");
+        if a.kv16.is_none() && (a.k_f32.is_none() || a.v_f32.is_none()) {
+            return bad("needs kv16 plane bases or both F32 K/V rows");
         }
         if addr.ring_rows == 0 || addr.ring_rows > i32::MAX as u32 || addr.pos.buf.size() < 4 {
             return bad("ring_rows 0 or position buffer smaller than one u32");

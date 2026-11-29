@@ -43,14 +43,15 @@
 //!   `m = 0, l = 1`, `score = dot/sqrt(d) + bias[h,k]`.
 //!   Position-correct for any `pos >= 0`: logical row `k` reads physical
 //!   slot `slots[k]` (SWA ring; identity below the ring size), dist from
-//!   the position tags. K/V caches stay F16 (`INKLING2_KV_DTYPE`);
-//!   conversion happens on load.
+//!   the position tags. K/V caches are the load's KV codec
+//!   ([`crate::gpu::Inkling2KvCodec`]): F16 planes (conversion on load), or
+//!   one shared Q8_0 plane per visit and side (FA2 readers only).
 
 use crate::arch_model::Inkling2Bundle;
 use crate::config::Inkling2Config;
 use crate::gpu::{
     swa_gather_map, swa_slot, Inkling2Controller, Inkling2GpuLayer, Inkling2GpuState,
-    Inkling2GpuWeights, Inkling2XtsLayer, INKLING2_CONV_WIDTH,
+    Inkling2GpuWeights, Inkling2KvCodec, Inkling2XtsLayer, INKLING2_CONV_WIDTH,
 };
 use hip_bridge::{DeviceBuffer, KernargBlob};
 use hipfire_dispatch::pipeline::run_uniform_moe_down_expanded;
@@ -266,6 +267,57 @@ pub(crate) fn launch_attn(
         blob.as_mut_slice(),
     )
     .map_err(|e| format!("inkling2 gpu fwd: attn launch: {e:?}"))
+}
+
+/// Write one F32 K or V row (`[n_kv_heads * head_dim]`) into a visit's Q8_0
+/// plane with the shared writers: global visits at row `*pos`, SWA visits at
+/// ring slot `*pos % ring_rows` (`swa_slot`). `pos` is a device i32 holding
+/// the absolute position.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn write_q8_row(
+    gpu: &mut Gpu,
+    plane: &GpuTensor,
+    src: &GpuTensor,
+    pos: &DeviceBuffer,
+    swa: bool,
+    ring_rows: usize,
+    n_kv_heads: usize,
+    head_dim: usize,
+) -> Result<(), String> {
+    let r = if swa {
+        gpu.kv_cache_write_q8_0_ring(plane, src, pos, n_kv_heads, head_dim, ring_rows)
+    } else {
+        gpu.kv_cache_write_q8_0(plane, src, pos, n_kv_heads, head_dim)
+    };
+    r.map_err(|e| format!("inkling2: Q8 KV row write: {e:?}"))
+}
+
+/// The split-KV FA2 decode attention over the load's KV codec: the F16 head
+/// planes, or the one-element Q8_0 plane slices of the visit.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn fa2_decode(
+    gpu: &mut Gpu,
+    codec: Inkling2KvCodec,
+    q: &GpuTensor,
+    k_cache: &[GpuTensor],
+    v_cache: &[GpuTensor],
+    bias: Fa2Bias<'_>,
+    slots: &GpuTensor,
+    lse: &GpuTensor,
+    oacc: &GpuTensor,
+    out: &GpuTensor,
+    n_kv: usize,
+    splits: usize,
+) -> Result<(), hip_bridge::HipError> {
+    if codec.is_q8() {
+        gpu.inkling2_attn_decode_fa2_q8(
+            q, k_cache, v_cache, bias, slots, lse, oacc, out, n_kv, splits,
+        )
+    } else {
+        gpu.inkling2_attn_decode_fa2(
+            q, k_cache, v_cache, bias, slots, lse, oacc, out, n_kv, splits,
+        )
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1139,20 +1191,57 @@ fn run_visit(
     step!(cap_put(cap, gpu, "rc", &tmp[r]), "capture");
     step!(cap_put(cap, gpu, "sinks", &tmp[sinks]), "capture");
     step!(cap_put(cap, gpu, "rel_bias", &tmp[rel_bias]), "capture");
-    // KV write (F32 -> F16 rows), then decode attention over 0..n_kv.
-    for h in 0..nkv {
-        let src_k = step!(head_view(&tmp[k_conv], h, hd), "view");
-        let dst_k = gs.k_cache[visit][h].sub_offset(wpos * hd, hd);
+    // KV write (F32 -> the load's codec rows), then decode attention over 0..n_kv.
+    if gs.kv_codec.is_q8() {
+        // Shared Q8_0 writers over the F32 K / V rows: global visits write row
+        // `pos`, SWA visits ring slot `pos % rows` (= `wpos`).
+        let pos_t = step!(
+            upload_pooled(gpu, &(pos as i32).to_le_bytes(), &[4], DType::Raw, "kv pos"),
+            "kv pos"
+        );
+        tmp.push(pos_t);
+        let pi = tmp.len() - 1;
         step!(
-            gpu.convert_f32_to_f16_into(&src_k, &dst_k, hd),
+            write_q8_row(
+                gpu,
+                &gs.k_cache[visit][0],
+                &tmp[k_conv],
+                &tmp[pi].buf,
+                swa,
+                rows,
+                nkv,
+                hd
+            ),
             "k cache write"
         );
-        let src_v = step!(head_view(&tmp[vc], h, hd), "view");
-        let dst_v = gs.v_cache[visit][h].sub_offset(wpos * hd, hd);
         step!(
-            gpu.convert_f32_to_f16_into(&src_v, &dst_v, hd),
+            write_q8_row(
+                gpu,
+                &gs.v_cache[visit][0],
+                &tmp[vc],
+                &tmp[pi].buf,
+                swa,
+                rows,
+                nkv,
+                hd
+            ),
             "v cache write"
         );
+    } else {
+        for h in 0..nkv {
+            let src_k = step!(head_view(&tmp[k_conv], h, hd), "view");
+            let dst_k = gs.k_cache[visit][h].sub_offset(wpos * hd, hd);
+            step!(
+                gpu.convert_f32_to_f16_into(&src_k, &dst_k, hd),
+                "k cache write"
+            );
+            let src_v = step!(head_view(&tmp[vc], h, hd), "view");
+            let dst_v = gs.v_cache[visit][h].sub_offset(wpos * hd, hd);
+            step!(
+                gpu.convert_f32_to_f16_into(&src_v, &dst_v, hd),
+                "v cache write"
+            );
+        }
     }
     gs.visit_cap[visit] = pos + 1;
     let attn_heads = step!(at(gpu, &mut tmp, &[eattn], "attn_heads"), "alloc");
@@ -1163,7 +1252,9 @@ fn run_visit(
         let qv = step!(view2(&tmp[q], nh, hd), "view");
         step!(
             hip(
-                gpu.inkling2_attn_decode_fa2(
+                fa2_decode(
+                    gpu,
+                    gs.kv_codec,
                     &qv,
                     &gs.k_cache[visit],
                     &gs.v_cache[visit],
@@ -1180,6 +1271,7 @@ fn run_visit(
             "attn"
         );
     } else {
+        step!(gs.kv_codec.refuse_scalar_attention(), "attn");
         let qv = step!(view2(&tmp[q], nh, hd), "view");
         step!(
             launch_attn(

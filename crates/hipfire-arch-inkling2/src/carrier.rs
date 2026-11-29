@@ -39,6 +39,16 @@ pub fn load_inkling2_bundle(src: ModelSource, ctx: &mut LoadCtx) -> Result<Inkli
                     ctx.max_seq
                 ));
             }
+            // The KV codec of this load, refused by name before any weight is
+            // read (default F16; `q8` is the shared Q8_0 plane).
+            let kv_codec = crate::gpu::Inkling2KvCodec::from_kv_mode(ctx.kv_mode_override)?;
+            if kv_codec.is_q8() && !crate::gpu_prefill::blocked_prefill_arch(&ctx.gpu.arch_caps) {
+                return Err(format!(
+                    "{} (device {})",
+                    kv_codec.refuse_scalar_attention().unwrap_err(),
+                    ctx.gpu.arch
+                ));
+            }
             let config = <Inkling2 as Architecture>::config_from_hfq(&hfq_file)?;
             let weights =
                 <Inkling2 as Architecture>::load_weights(&mut hfq_file, &config, ctx.gpu)?;
@@ -54,7 +64,7 @@ pub fn load_inkling2_bundle(src: ModelSource, ctx: &mut LoadCtx) -> Result<Inkli
             // on `Inkling2Weights` closes it).
             let free0 = ctx.gpu.device_mem_info().ok().map(|(f, _)| f);
             let (gpu_weights, gpu_state) =
-                crate::gpu::upload(&weights, &config, ctx.gpu, ctx.max_seq)?;
+                crate::gpu::upload(&weights, &config, ctx.gpu, ctx.max_seq, kv_codec)?;
             let summary = gpu_weights.summary.text();
             if let Some(f0) = free0 {
                 if let Ok((f1, _)) = ctx.gpu.device_mem_info() {

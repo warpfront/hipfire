@@ -145,7 +145,14 @@ fn reset(b: &mut Inkling2Bundle, gpu: &mut Gpu) {
 }
 
 fn bundle(cfg: Inkling2Config, weights: Inkling2Weights, gpu: &mut Gpu) -> Inkling2Bundle {
-    let (gw, gs) = upload(&weights, &cfg, gpu, 64).expect("upload");
+    let (gw, gs) = upload(
+        &weights,
+        &cfg,
+        gpu,
+        64,
+        hipfire_arch_inkling2::Inkling2KvCodec::F16,
+    )
+    .expect("upload");
     Inkling2Bundle {
         config: cfg,
         weights,

@@ -453,6 +453,11 @@ fn layout_fingerprint(bundle: &Inkling2Bundle, gpu: &Gpu, tapped: bool) -> Resul
             fold(t.buf.as_ptr() as usize);
         }
     }
+    if gs.kv_codec.is_q8() {
+        // The Q8 body names a different plane shape (one byte plane per
+        // visit and side); F16 loads keep their fingerprint unchanged.
+        fold(0x5138_4b56);
+    }
     let sc = &gpu.scratch;
     let buf = |o: &Option<hip_bridge::DeviceBuffer>| o.as_ref().map_or(0, |b| b.as_ptr() as usize);
     let ten =
@@ -1156,8 +1161,10 @@ impl DecodePm4 {
 /// fingerprint and the arch.
 fn route_identity(key: &DecodeStepKey, layout: u64) -> String {
     let taps = if key.recipe.taps { ";taps=1" } else { "" };
+    // F16 keeps its identity string; a Q8 KV recording names its codec.
+    let kv = if key.recipe.kv_f16 { "" } else { ";kv=q8" };
     format!(
-        "ink2-c1-decode;gen={};epoch={};arch={}#{};bucket={}-{};sched={:016x};layout={layout:016x}{taps}",
+        "ink2-c1-decode;gen={};epoch={};arch={}#{};bucket={}-{};sched={:016x};layout={layout:016x}{taps}{kv}",
         key.load_generation,
         key.layout_epoch,
         key.device.arch,
