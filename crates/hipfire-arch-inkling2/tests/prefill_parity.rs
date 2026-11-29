@@ -3,7 +3,10 @@
 // hipfire — see LICENSE and NOTICE in the project root.
 
 //! Blocked-prefill oracle (`forward_prefill_gpu`) against the scalar loop
-//! (`forward_token_gpu` per row) on the typed-XTS artifact, gfx1201.
+//! (`forward_token_gpu` per row) on the typed-XTS artifact, on gfx1201, gfx1100
+//! or gfx1151 (each card against its own scalar loop). `INKLING2_ORACLE_ROUTES`
+//! (`dense=<tier>,experts=<tier>`, default `f16`/`f16`) picks the blocked arms'
+//! activation tiers; the row-exact arm never reads them.
 //!
 //! One process, three arms over the same prompt rows on one load:
 //! 1. scalar: one `forward_token_gpu` per row (visit traces and logits at the
@@ -114,6 +117,14 @@ const RUNGS: Case = Case {
         2047, 2048, 2049, 2347, 2348, 2349, 2599,
     ],
 };
+
+/// Blocked arms' activation tiers: `INKLING2_ORACLE_ROUTES` or weight-only F16.
+fn oracle_routes() -> PrefillRoutes {
+    match std::env::var("INKLING2_ORACLE_ROUTES") {
+        Ok(s) => PrefillRoutes::parse(&s).expect("INKLING2_ORACLE_ROUTES"),
+        Err(_) => PrefillRoutes::F16,
+    }
+}
 
 fn tokens(c: &Case) -> Vec<u32> {
     // Deterministic ids inside the vocabulary (LCG); content is irrelevant to parity.
@@ -275,7 +286,7 @@ fn run_prefill(
                     sink: &mut sink,
                 },
                 mode,
-                PrefillRoutes::F16,
+                oracle_routes(),
                 block,
                 Some(&mut trace),
             )
@@ -537,6 +548,13 @@ fn setup(c: &Case) -> (Gpu, Inkling2Bundle, Vec<u32>, Arm, Vec<u32>) {
         prefill_supported(&b, &gpu),
         "blocked prefill not supported on this load"
     );
+    eprintln!(
+        "oracle card {} (attn_fa2 {}); blocked arms' routes {:?}; load default {:?}",
+        gpu.arch,
+        b.gpu_state.as_ref().unwrap().attn_fa2,
+        oracle_routes(),
+        b.gpu_state.as_ref().unwrap().prefill_routes,
+    );
     let toks = tokens(c);
     // The load's rung (VRAM-budgeted), then the scratch for the widest rung.
     let load_rows = prefill_chunk_rows(&b, &gpu);
@@ -639,7 +657,7 @@ fn finish(mut gpu: Gpu, mut b: Inkling2Bundle, fails: Vec<String>) {
 }
 
 #[test]
-#[ignore = "needs the typed-XTS Inkling-2 artifact + gfx1201"]
+#[ignore = "needs the typed-XTS Inkling-2 artifact + gfx1201/gfx1100/gfx1151"]
 fn blocked_prefill_oracle() {
     let c = &ORIGINAL;
     let (mut gpu, mut b, toks, scalar, cont) = setup(c);
@@ -659,10 +677,10 @@ fn blocked_prefill_oracle() {
     // attention kernel, `attn_fa2 = false`) on the same prompt, same metrics.
     // (printed for scale; the envelope reference is the grouped-only arm)
     {
-        b.gpu_state.as_mut().unwrap().attn_fa2 = false;
+        let attn_prev = std::mem::replace(&mut b.gpu_state.as_mut().unwrap().attn_fa2, false);
         let mut s0 = run_scalar(&mut b, &mut gpu, c, &toks);
         decode(&mut b, &mut gpu, c, &cont, &mut s0);
-        b.gpu_state.as_mut().unwrap().attn_fa2 = true;
+        b.gpu_state.as_mut().unwrap().attn_fa2 = attn_prev;
         eprintln!("reference: scalar loop with the scalar attention kernel vs FA2 decode");
         report(c, &scalar, &s0, "noise-ref", &mut Vec::new());
     }
@@ -715,7 +733,7 @@ fn blocked_prefill_oracle() {
 }
 
 #[test]
-#[ignore = "needs the typed-XTS Inkling-2 artifact + gfx1201"]
+#[ignore = "needs the typed-XTS Inkling-2 artifact + gfx1201/gfx1100/gfx1151"]
 fn blocked_prefill_oracle_rungs() {
     let c = &RUNGS;
     let (mut gpu, mut b, toks, scalar, cont) = setup(c);

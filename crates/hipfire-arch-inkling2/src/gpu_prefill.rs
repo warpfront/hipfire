@@ -37,7 +37,7 @@
 //!
 //! **Routes.** Stage 1 executes the F16 dense route and the grouped
 //! weight-only experts; [`PrefillRoutes`] names the activation tier of each
-//! site. Typed-XTS loads on gfx1201 only; anything else keeps the scalar loop.
+//! site. Typed-XTS loads on gfx1201, gfx1100 and gfx1151; anything else keeps the scalar loop.
 
 use crate::arch_model::Inkling2Bundle;
 use crate::config::Inkling2Config;
@@ -360,8 +360,15 @@ fn launch(
     mut blob: KernargBlob,
 ) -> Result<(), String> {
     blob.pad_to(16);
-    gpu.launch_kernel_blob(sym, grid, block, shared, blob.as_mut_slice())
-        .map_err(|e| format!("inkling2 prefill: {sym}: {e:?}"))
+    gpu.launch_blob_recorded(
+        sym,
+        grid,
+        block,
+        shared,
+        blob.as_mut_slice(),
+        rdna_compute::ReplayLaunchBindings::NONE,
+    )
+    .map_err(|e| format!("inkling2 prefill: {sym}: {e:?}"))
 }
 
 fn hip<T>(r: Result<T, hip_bridge::HipError>, what: &str) -> Result<T, String> {
@@ -576,7 +583,7 @@ pub const PREFILL_ROUTES_DEFAULT: PrefillRoutes = PrefillRoutes {
     experts: PrefillActTier::A8,
 };
 
-/// Whether [`forward_prefill_gpu`] runs the blocked path for this load: gfx1201,
+/// Whether [`forward_prefill_gpu`] runs the blocked path for this load: gfx1201/gfx1100/gfx1151,
 /// typed-XTS layout (symmetric qt44 + AWQ sidecars, F16 router), Mini geometry,
 /// and the load's [`PrefillScratch`].
 pub fn prefill_supported(bundle: &Inkling2Bundle, gpu: &Gpu) -> bool {
@@ -600,7 +607,7 @@ pub fn prefill_supported(bundle: &Inkling2Bundle, gpu: &Gpu) -> bool {
 /// The device and model-geometry half of [`prefill_supported`] (what the load
 /// checks before it sizes a [`PrefillScratch`]).
 pub fn prefill_geometry_supported(cfg: &Inkling2Config, gpu: &Gpu) -> bool {
-    gpu.arch_caps.is_gfx1201()
+    blocked_prefill_arch(&gpu.arch_caps)
         && cfg.n_head == 24
         && cfg.n_head_kv == 8
         && cfg.head_dim == 128
@@ -608,6 +615,42 @@ pub fn prefill_geometry_supported(cfg: &Inkling2Config, gpu: &Gpu) -> bool {
         && cfg.conv_kernel == 4
         && cfg.n_expert_used == 8
         && cfg.n_embd % 256 == 0
+}
+
+/// Devices the blocked prefill has a qualified kernel recipe for: exact
+/// gfx1201, gfx1100 and gfx1151 (CARDS-PLAN section 2). Exact-card capability
+/// bits, never an arch family.
+pub fn blocked_prefill_arch(caps: &rdna_compute::arch_caps::ArchCaps) -> bool {
+    caps.is_gfx1201() || caps.is_gfx1100() || caps.is_gfx1151()
+}
+
+/// Whether `routes` name activation tiers the blocked prefill executes on this
+/// device, as a pure check (no state is touched): gfx1201 runs every tier; on
+/// gfx1100/gfx1151 the dense projections run A8, A4 or F16 and the grouped
+/// experts run W4A8 or F16 (generic grouped W4A4 and FP8 are gfx1201 only, and
+/// dense FP8 is a gfx12 arm). Only the sites `mode` runs blocked are checked.
+pub fn prefill_routes_executable(
+    caps: &rdna_compute::arch_caps::ArchCaps,
+    routes: PrefillRoutes,
+    mode: PrefillMode,
+) -> Result<(), String> {
+    use PrefillActTier as T;
+    if !blocked_prefill_arch(caps) {
+        return Err("no blocked prefill on this device".to_string());
+    }
+    if caps.is_gfx1201() {
+        return Ok(());
+    }
+    if mode.gemm && routes.dense == T::Fp8 {
+        return Err("dense FP8 activations are a gfx12 arm (gfx11: a8, a4 or f16)".to_string());
+    }
+    if mode.grouped && matches!(routes.experts, T::A4 | T::Fp8) {
+        return Err(format!(
+            "grouped experts at {:?} have no gfx11 kernel (gfx11 grouped experts: a8 or f16)",
+            routes.experts
+        ));
+    }
+    Ok(())
 }
 
 /// Persistent per-load buffers of the blocked prefill, sized for `rows` block
@@ -884,11 +927,15 @@ pub fn forward_prefill_gpu_with(
     if block_rows == 0 {
         return Err("inkling2 prefill: block_rows must be > 0".into());
     }
-    if (mode.gemm || mode.grouped || mode.blocked_attn) && !gpu.arch_caps.is_gfx1201() {
+    if (mode.gemm || mode.grouped || mode.blocked_attn) && !blocked_prefill_arch(&gpu.arch_caps) {
         return Err(format!(
-            "inkling2 prefill: blocked sites are gfx1201 only, not {}",
+            "inkling2 prefill: blocked sites are not available on {}",
             gpu.arch
         ));
+    }
+    if mode.gemm || mode.grouped {
+        prefill_routes_executable(&gpu.arch_caps, routes, mode)
+            .map_err(|e| format!("inkling2 prefill: {} cannot run {routes:?}: {e}", gpu.arch))?;
     }
     let cfg = bundle.config.clone();
     let gw = bundle
@@ -1028,17 +1075,21 @@ fn prefill_blocks(
     Ok(())
 }
 
-/// Pin the dense activation arm of `dense` for the prefill: the gfx12 qt44
-/// GEMM ladder picks it from `gpu.flags` (A8 > IU4 > FP8 > F16). Returns the
-/// caller's flags, which the prefill restores on every exit.
+/// Pin the dense activation arm of `dense` for the prefill: the qt44 GEMM
+/// ladder picks it from `gpu.flags` (gfx1201: A8 > IU4 > FP8 > F16; gfx11: A8
+/// (`gfx11_a8_prefill`) > IU4 > the Q8_1 / weight-only arms). Each arch sets
+/// only the opt-in it owns: the gfx12 A8 bit has no authority on gfx11 and
+/// `gfx11_a8_prefill` none on gfx1201. Returns the caller's flags, which the
+/// prefill restores on every exit.
 fn pin_dense_route(
     gpu: &mut Gpu,
     dense: PrefillActTier,
 ) -> Arc<rdna_compute::feature_flags::FeatureFlags> {
     let saved = gpu.flags.clone();
     let mut f = (*saved).clone();
-    f.a8_prefill = dense == PrefillActTier::A8;
-    f.gfx11_a8_prefill = false;
+    let gfx11 = gpu.arch_caps.is_gfx1100() || gpu.arch_caps.is_gfx1151();
+    f.a8_prefill = dense == PrefillActTier::A8 && !gfx11;
+    f.gfx11_a8_prefill = dense == PrefillActTier::A8 && gfx11;
     f.iu4_prefill = Some(dense == PrefillActTier::A4);
     f.gfx12_mq4v2_fp8_resid = dense == PrefillActTier::Fp8;
     gpu.flags = Arc::new(f);
@@ -1360,6 +1411,33 @@ fn control_rows(
 
 static GEMM_FAMILY: LazyLock<GemmFamily> = LazyLock::new(GemmFamily::new);
 
+/// Dense F16 tier on gfx1100/gfx1151 (the prefill pins `iu4_prefill=Some(false)`
+/// and no A8 opt-in): the qt44 batched entry would take its Q8_1 MMQ arm there
+/// at every ordinary-prefill row count, which is not the F16-activation
+/// control, so the F16 tier runs the weight-only WMMA GEMM directly.
+fn gfx11_dense_f16(gpu: &Gpu) -> bool {
+    (gpu.arch_caps.is_gfx1100() || gpu.arch_caps.is_gfx1151())
+        && gpu.flags.iu4_prefill == Some(false)
+        && !gpu.flags.gfx11_a8_prefill
+}
+
+/// `y = W x_rot` over pre-rotated F32 rows by the gfx11 weight-only F16 WMMA
+/// residual GEMM on a zeroed `y` (F32 rows rounded to F16 once, F32 accumulate).
+fn dense_f16_gfx11(
+    gpu: &mut Gpu,
+    w: &WeightTensor,
+    x_rot: &GpuTensor,
+    y: &GpuTensor,
+    rows: usize,
+) -> Result<(), String> {
+    gpu.scratch.fp16_x_source_ptr = std::ptr::null_mut();
+    hip(gpu.hip.memset(&y.buf, 0, rows * w.m * 4), "f16 dense zero")?;
+    hip(
+        gpu.gemm_mq4g256v2_residual_wmma_base(&w.buf, x_rot, y, w.m, w.k, rows),
+        "f16 dense gemm",
+    )
+}
+
 /// Dense qt44 projection over `rows` rows: one GEMM (blocked) or the singleton
 /// GEMV per row (row-exact).
 fn linear(
@@ -1370,6 +1448,17 @@ fn linear(
     rows: usize,
     gemm: bool,
 ) -> Result<(), String> {
+    if gemm && rows > 1 && w.gpu_dtype == DType::MQ4G256V2 && gfx11_dense_f16(gpu) {
+        hip(gpu.ensure_mq_signs(), "mq signs")?;
+        let x_rot = hip(gpu.alloc_tensor(&[rows, w.k], DType::F32), "f16 rot alloc")?;
+        let r = hip(
+            hipfire_runtime::llama::rotate_x_mq_batched_for(gpu, w, x, &x_rot, w.k, rows),
+            "f16 rotate",
+        )
+        .and_then(|()| dense_f16_gfx11(gpu, w, &x_rot, y, rows));
+        hip(gpu.free_tensor(x_rot), "f16 rot free")?;
+        return r;
+    }
     if gemm && rows > 1 {
         return hip(weight_gemm(gpu, w, x, y, rows), "gemm");
     }
@@ -1397,6 +1486,9 @@ fn linear_rot(
             "inkling2 prefill: pre-rotated linear needs MQ4G256V2 + AWQ, got {:?}",
             w.gpu_dtype
         ));
+    }
+    if gemm && rows > 1 && gfx11_dense_f16(gpu) {
+        return dense_f16_gfx11(gpu, w, x_rot, y, rows);
     }
     if gemm && rows > 1 {
         hip(gpu.ensure_mq_signs(), "mq signs")?;
@@ -1687,6 +1779,14 @@ fn router_rows(
 ) -> Result<(), String> {
     if !gemm || w.gpu_dtype != DType::F16 {
         return linear(gpu, w, x, y, rows, false);
+    }
+    if gpu.arch_caps.is_gfx1100() || gpu.arch_caps.is_gfx1151() {
+        // gfx11: the row-major F16 WMMA SET entry (bitwise the zero + ADD
+        // batched entry; no memset node).
+        return hip(
+            gpu.inkling2_router_f16_set(&w.buf, x, y, w.m, w.k, rows),
+            "router set",
+        );
     }
     let ctx = DispatchCtx::new(gpu);
     let wr = WeightRef {

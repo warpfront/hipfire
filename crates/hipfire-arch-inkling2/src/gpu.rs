@@ -849,7 +849,7 @@ pub struct XtsRouteInputs {
     /// `kernel.gfx12_mq4v2_fp8_resid` (`HIPFIRE_GFX12_MQ4V2_FP8_RESID`): the
     /// `kernel.iu4_prefill=false` dense arm is FP8 when on, F16 when off.
     pub fp8_resid: bool,
-    /// `ArchCaps::is_gfx1201`: the device the blocked prefill's kernels exist for.
+    /// [`crate::gpu_prefill::blocked_prefill_arch`]: the device the blocked prefill's kernels exist for.
     pub blocked_prefill_device: bool,
 }
 
@@ -872,6 +872,7 @@ pub fn resolve_prefill_routes(
     if !f.blocked_prefill_device {
         return None;
     }
+    let gfx11 = matches!(f.arch.as_str(), "gfx1100" | "gfx1151");
     let mut dense = defaults.dense;
     let mut experts = defaults.experts;
     if f.a8_prefill_forced {
@@ -881,15 +882,26 @@ pub fn resolve_prefill_routes(
         match f.iu4_prefill_flag {
             Some(true) => {
                 dense = T::A4;
-                experts = T::A4;
+                // gfx11 has no generic grouped W4A4: `kernel.iu4_prefill=true` is
+                // dense A4 plus the W4A8 / F16 experts the defaults chose.
+                if !gfx11 {
+                    experts = T::A4;
+                }
             }
             Some(false) => {
-                dense = if f.fp8_resid { T::Fp8 } else { T::F16 };
+                dense = if f.fp8_resid && !gfx11 {
+                    T::Fp8
+                } else {
+                    T::F16
+                };
                 experts = T::F16;
             }
             None => {}
         }
         match f.moe_sym_iu4_flag {
+            // `HIPFIRE_MOE_SYM_IU4=1` asks for grouped A4: refused by name on
+            // gfx11 ([`resolve_xts_routes`]), the experts keep their tier.
+            Some(true) if gfx11 => {}
             Some(true) if f.iu4_prefill_flag != Some(false) => experts = T::A4,
             Some(false) if experts == T::A4 => experts = T::F16,
             _ => {}
@@ -1012,10 +1024,16 @@ pub fn resolve_xts_routes(
             format!("no W4A4 consumer on {}", f.arch)
         },
     );
+    let gfx11 = matches!(f.arch.as_str(), "gfx1100" | "gfx1151");
     let moe_sym = pick(
-        experts_all && f.moe_sym_iu4_requested && moe_geometry_ok,
+        experts_all && f.moe_sym_iu4_requested && moe_geometry_ok && !gfx11,
         f.moe_sym_iu4_flag == Some(true),
-        if !experts_all {
+        if gfx11 {
+            format!(
+                "HIPFIRE_MOE_SYM_IU4: grouped W4A4 experts have no {} kernel (experts run W4A8 or F16)",
+                f.arch
+            )
+        } else if !experts_all {
             "routed experts not verified symmetric".to_string()
         } else if f.moe_sym_iu4_flag == Some(false) || f.iu4_prefill_flag == Some(false) {
             "killed by HIPFIRE_MOE_SYM_IU4=0 / HIPFIRE_IU4_PREFILL=0".to_string()
@@ -1056,11 +1074,11 @@ fn xts_route_capability(
         moe_sym_iu4_flag: hipfire_config::developer_typed_bool("HIPFIRE_MOE_SYM_IU4"),
         moe_sym_iu4_requested: gpu.moe_sym_iu4_requested(),
         a8_prefill_enabled: gpu.flags.a8_prefill_enabled(),
-        a8_prefill_forced: gpu.flags.a8_prefill || gpu.flags.gfx11_a8_prefill,
+        a8_prefill_forced: gpu.flags.a8_prefill_enabled(),
         qwen4_down_a8_requested: gpu.qwen4_moe_down_a8_requested(),
         qwen4_ep_a8: gpu.flags.qwen4_moe_ep_a8,
         fp8_resid: gpu.flags.gfx12_mq4v2_fp8_resid,
-        blocked_prefill_device: gpu.arch_caps.is_gfx1201(),
+        blocked_prefill_device: crate::gpu_prefill::blocked_prefill_arch(&gpu.arch_caps),
     };
     let dense = cert.layers.iter().filter(|l| l.dense_symmetric).count();
     let experts = cert.layers.iter().filter(|l| l.experts_symmetric).count();
@@ -1320,7 +1338,7 @@ impl Inkling2GpuState {
             max_seq,
             kv_bytes,
             conv_bytes,
-            attn_fa2: gpu.arch == "gfx1201",
+            attn_fa2: crate::gpu_prefill::blocked_prefill_arch(&gpu.arch_caps),
             fa2_lse,
             fa2_oacc,
             prefill_routes: crate::gpu_prefill::PrefillRoutes::F16,
@@ -2616,7 +2634,7 @@ mod xts_gpu_tests {
             qwen4_down_a8_requested: false,
             qwen4_ep_a8: None,
             fp8_resid: true,
-            blocked_prefill_device: arch == "gfx1201",
+            blocked_prefill_device: matches!(arch, "gfx1201" | "gfx1100" | "gfx1151"),
         }
     }
 
@@ -2630,12 +2648,42 @@ mod xts_gpu_tests {
         };
         let r = |f: &XtsRouteInputs| resolve_prefill_routes(true, true, f, d).unwrap();
         let rt = |dense, experts| PrefillRoutes { dense, experts };
-        // Unset knobs take the defaults; off gfx1201 there is no blocked prefill.
+        // Unset knobs take the defaults; off the admitted cards there is no blocked prefill.
         assert_eq!(r(&inputs("gfx1201")), d);
         assert_eq!(
-            resolve_prefill_routes(true, true, &inputs("gfx1100"), d),
+            resolve_prefill_routes(true, true, &inputs("gfx1030"), d),
             None
         );
+        // gfx11: no generic grouped W4A4 and no FP8: IU4 is dense A4 over the default
+        // experts, `HIPFIRE_MOE_SYM_IU4=1` never changes the experts, `=0` dense F16.
+        let d11 = PrefillRoutes {
+            dense: A8,
+            experts: A8,
+        };
+        for arch in ["gfx1100", "gfx1151"] {
+            let r11 = |f: &XtsRouteInputs| resolve_prefill_routes(true, true, f, d11).unwrap();
+            assert_eq!(r11(&inputs(arch)), d11);
+            let mut f = inputs(arch);
+            f.iu4_prefill_flag = Some(true);
+            assert_eq!(r11(&f), rt(A4, A8));
+            f.moe_sym_iu4_flag = Some(true);
+            assert_eq!(r11(&f), rt(A4, A8));
+            let mut f = inputs(arch);
+            f.moe_sym_iu4_flag = Some(true);
+            assert_eq!(r11(&f), d11);
+            let mut f = inputs(arch);
+            f.iu4_prefill_flag = Some(false);
+            assert_eq!(r11(&f), rt(F16, F16));
+            let mut f = inputs(arch);
+            f.a8_prefill_forced = true;
+            f.iu4_prefill_flag = Some(true);
+            assert_eq!(r11(&f), rt(A8, A8));
+            // The named refusal of the grouped A4 request.
+            let mut f = inputs(arch);
+            f.moe_sym_iu4_flag = Some(true);
+            let (_, sym, _) = resolve_xts_routes(true, true, true, &f);
+            assert!(matches!(&sym, XtsRouteState::Refused(w) if w.contains("HIPFIRE_MOE_SYM_IU4")));
+        }
         // kernel.iu4_prefill=true: A4 both; developer.moe_sym_iu4=false keeps the experts off A4.
         let mut f = inputs("gfx1201");
         f.iu4_prefill_flag = Some(true);

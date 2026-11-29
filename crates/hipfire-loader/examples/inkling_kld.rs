@@ -2526,6 +2526,12 @@ fn load_inkling(
         if !hipfire_arch_inkling2::prefill_supported(b, gpu) {
             return Err("--prefill-routes: blocked prefill not supported on this load".into());
         }
+        hipfire_arch_inkling2::gpu_prefill::prefill_routes_executable(
+            &gpu.arch_caps,
+            r,
+            hipfire_arch_inkling2::PrefillMode::BLOCKED,
+        )
+        .map_err(|e| format!("--prefill-routes: {} cannot execute {r:?}: {e}", gpu.arch))?;
         let cap = b
             .gpu_weights
             .as_ref()
@@ -2888,6 +2894,41 @@ struct ChunkResult {
     logits_sha256: String,
     klds: Vec<f64>,
     seconds: f64,
+    /// The route the worker actually executed ([`effective_route`]).
+    #[serde(default)]
+    effective_route: String,
+}
+
+/// What a worker really runs for `route` on this load: arch, prefill body and
+/// the activation tiers actually pinned, the decode attention kernel. A pinned
+/// `--prefill-routes` that cannot execute never reaches here ([`load_inkling`]).
+fn effective_route(
+    b: &hipfire_arch_inkling2::Inkling2Bundle,
+    gpu: &rdna_compute::Gpu,
+    route: Route,
+) -> String {
+    let Some(gs) = b.gpu_state.as_ref() else {
+        return format!("arch={} no gpu state", gpu.arch);
+    };
+    let attn = if gs.attn_fa2 { "fa2" } else { "scalar" };
+    let blocked = hipfire_arch_inkling2::prefill_supported(b, gpu);
+    match route {
+        Route::Ar => format!(
+            "arch={} scalar forward_token_gpu per position, attn={attn}",
+            gpu.arch
+        ),
+        Route::Prefill | Route::DecodeScalar | Route::DecodeBlocked => format!(
+            "arch={} blocked_prefill={blocked} dense={:?} experts={:?} decode_body={} decode_attn={attn}",
+            gpu.arch,
+            gs.prefill_routes.dense,
+            gs.prefill_routes.experts,
+            if route == Route::DecodeBlocked {
+                "blocked-one-row"
+            } else {
+                "scalar"
+            },
+        ),
+    }
 }
 
 fn open_ref(path: &Path) -> Result<(KldRef, memmap2::Mmap), String> {
@@ -3019,6 +3060,7 @@ fn eval_worker(a: &Args) -> Result<(), String> {
             logits_sha256: format!("{:x}", digest.finalize()),
             klds,
             seconds: t0.elapsed().as_secs_f64(),
+            effective_route: effective_route(b, &gpu, route),
         });
     }
     let text = serde_json::to_string(&results).map_err(|e| e.to_string())?;
@@ -3124,6 +3166,14 @@ fn eval(a: &Args) -> Result<(), String> {
     let env: HashMap<String, String> = std::env::vars()
         .filter(|(k, _)| k.starts_with("HIPFIRE_"))
         .collect();
+    let effective = {
+        let routes: std::collections::BTreeSet<&str> =
+            results.iter().map(|r| r.effective_route.as_str()).collect();
+        if routes.len() != 1 {
+            return Err(format!("workers executed different routes: {routes:?}"));
+        }
+        routes.into_iter().next().map(str::to_string)
+    };
     let receipt = serde_json::json!({
         "schema": RECEIPT_SCHEMA,
         "kldseq": artifact_id(&output)?,
@@ -3138,6 +3188,7 @@ fn eval(a: &Args) -> Result<(), String> {
         "route": Route::parse(a)?.receipt(),
         "kv_dtype": format!("{:?}", hipfire_arch_inkling2::INKLING2_KV_DTYPE),
         "prefill_routes": prefill_routes_arg(a)?.map(|r| format!("{r:?}")),
+        "effective_route": effective,
         "max_seq": hipfire_arch_inkling2::INKLING2_MAX_CONTEXT,
         "chunks_per_process": per_process,
         "env": env,
@@ -3189,6 +3240,8 @@ fn bench(a: &Args) -> Result<(), String> {
     }
     let ids = &tokens[..n];
     let block_rows = a.opt_num("block-rows")?;
+    // `--body scalar`: time the scalar loop instead of the blocked prefill.
+    let scalar_body = a.0.get("body").map(String::as_str) == Some("scalar");
     let routes = prefill_routes_arg(a)?;
     let mut gpu = rdna_compute::Gpu::init().map_err(|e| format!("gpu init: {e:?}"))?;
     let t_load = Instant::now();
@@ -3240,26 +3293,36 @@ fn bench(a: &Args) -> Result<(), String> {
         b.reset_session_state(&mut gpu)?;
         let mut last = Vec::new();
         let t0 = Instant::now();
-        let logits = hipfire_arch_inkling2::PrefillLogits::Last(&mut last);
-        match block_rows {
-            None => hipfire_arch_inkling2::forward_prefill_gpu(b, &mut gpu, ids, 0, logits)?,
-            Some(rows) => {
-                let routes = b
-                    .gpu_state
-                    .as_ref()
-                    .ok_or("bench: no Inkling-2 gpu state")?
-                    .prefill_routes;
-                hipfire_arch_inkling2::forward_prefill_gpu_with(
-                    b,
-                    &mut gpu,
-                    ids,
-                    0,
-                    logits,
-                    hipfire_arch_inkling2::PrefillMode::BLOCKED,
-                    routes,
-                    rows,
-                    None,
-                )?
+        if scalar_body {
+            // The scalar loop (the same-card denominator): one forward_token_gpu per row.
+            for (pos, &id) in ids.iter().enumerate() {
+                let row = hipfire_arch_inkling2::forward_token_gpu(b, &mut gpu, id, pos)?;
+                if pos + 1 == n {
+                    last = row;
+                }
+            }
+        } else {
+            let logits = hipfire_arch_inkling2::PrefillLogits::Last(&mut last);
+            match block_rows {
+                None => hipfire_arch_inkling2::forward_prefill_gpu(b, &mut gpu, ids, 0, logits)?,
+                Some(rows) => {
+                    let routes = b
+                        .gpu_state
+                        .as_ref()
+                        .ok_or("bench: no Inkling-2 gpu state")?
+                        .prefill_routes;
+                    hipfire_arch_inkling2::forward_prefill_gpu_with(
+                        b,
+                        &mut gpu,
+                        ids,
+                        0,
+                        logits,
+                        hipfire_arch_inkling2::PrefillMode::BLOCKED,
+                        routes,
+                        rows,
+                        None,
+                    )?
+                }
             }
         }
         let ms = t0.elapsed().as_secs_f64() * 1e3;

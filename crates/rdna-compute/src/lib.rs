@@ -209,6 +209,7 @@ pub use compiler::KernelCompiler;
 pub use dispatch::FirstUseMarker;
 #[cfg(feature = "lab")]
 pub use dispatch::LabKernelFaultReceipt;
+pub use dispatch::ReplayLaunchBindings;
 pub use dispatch::{
     gen_fwht_signs, ActivationCapture, BlockHessianAcc, DType, Gpu, GpuTensor, HessianCapture,
     HostAllocLease, KvFitFloor, MemsetBatch, PlannedCapacity, QsaExtentDepth, VmmPrefixSet,
