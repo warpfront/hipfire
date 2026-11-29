@@ -1665,7 +1665,7 @@ fn decode_plan(params: &Value, facts: &DecodeFacts<'_>) -> DecodePlan {
     .then_some("dspark");
     if mechanism.is_some() {
         reason.push_str(
-            "; mechanism=dspark (paired <stem>-dspark sidecar, K<=7, greedy interleaved verify), mtp_measured_ar_floor=false: slower than AR, drops the PM4 default while attached; sampled requests run AR",
+            "; mechanism=dspark (paired <stem>-dspark sidecar, K<=7, interleaved verify: greedy exact, sampled by rejection), mtp_measured_ar_floor=false: slower than AR, drops the PM4 default while attached",
         );
     }
     DecodePlan {
