@@ -205,8 +205,8 @@ struct FakeFwd {
     eos_boost: f32,
     /// Whether the forward owns a batched window (the copy arms).
     windowed: bool,
-    /// Planted fault: window row `i` is built from the committed prefix and
-    /// its own token only, ignoring the window's earlier rows.
+    /// Planted fault: every window row is built from the committed prefix and
+    /// the seed only (row `i` repeats row 0), ignoring the candidates.
     stale_rows: bool,
     /// The open window: `(start, tokens)`.
     window: Option<(usize, Vec<u32>)>,
@@ -271,7 +271,7 @@ impl InklingTapForward for FakeFwd {
         for i in 0..tokens.len() {
             let mut hist = self.fed[..position].to_vec();
             if self.stale_rows {
-                hist.push(tokens[i]);
+                hist.push(tokens[0]);
             } else {
                 hist.extend_from_slice(&tokens[..=i]);
             }
