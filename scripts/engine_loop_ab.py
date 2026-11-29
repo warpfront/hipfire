@@ -898,7 +898,7 @@ def conc_self_test():
     # metrics: tok/s over the sample wall, TTFT from t_send (queue wait included)
     s = lambda t_send, t_first, t_end, tokens: {"t_send": t_send, "t_first": t_first, "t_end": t_end,
                                                  "tokens": tokens, "ok": True}
-    m = cell_metrics({"status": "ok", "rejected_samples": [], "samples": [
+    m = cell_metrics({"status": "ok", "k": 2, "rejected_samples": [], "samples": [
         {"overlap": {}, "streams": [s(0, 1, 3, 11), s(0, 2, 4, 11)]}]})
     assert (m["out_tok_s"], m["ttft_p50_ms"], m["tpot_p50_ms"]) == (5.5, 1500.0, 200.0), m
     assert abs(pctl([1, 2, 3, 4], 0.99) - 3.97) < 1e-9
@@ -919,7 +919,7 @@ def conc_self_test():
             reqs["stateless/4/1/0/0"] = k4
         if mt4:
             reqs["multiturn/4/1/0/1"] = mt4
-        cells = {f"{wl}/{k}": {"out_tok_s": tok_s, "ttft_p50_ms": ttft, "ttft_p99_ms": ttft}
+        cells = {f"{wl}/{k}": {"out_tok_s": tok_s, "ttft_p50_ms": ttft, "ttft_p99_ms": ttft, "serialized_samples": 0}
                  for wl in ("stateless", "multiturn") for k in (1, 4)}
         return {"loop": loop, "backend": backend, "rc": rc, "cells": cells, "reqs": reqs}
 
@@ -1011,7 +1011,7 @@ def conc_self_test():
             if loop == "engine":  # engine positions continue the prompt (intended diff 6)
                 x["ids"] = [[t, p + x["done"].get("cached_tokens", 0)] for t, p in x["ids"]]
         for m in a["cells"].values():
-            m.update(samples=1, overlap_rejected=rejected)
+            m.update(samples=1, overlap_rejected=rejected, serialized_samples=rejected)
         return a
     eagle = {"spec": "gemma4_eagle", "require_overlap": True}
     sj = lambda eng, c=eagle: cj(eng=eng, leg=spec_arm("legacy"), batch=spec_arm("legacy"), c=c)
@@ -1037,23 +1037,50 @@ def conc_self_test():
     assert sj(more)["ok"] and sj(spec_arm("engine"), {**eagle, "exact_rounds": True})["ok"]
     # intended diff 6 on an EAGLE route: positions may differ from legacy, ids may not
     shift = spec_arm("engine")
+    leg50 = spec_arm("legacy")
+    for x in leg50["reqs"].values():
+        x["done"]["prefill_tokens"] = 50
     for x in shift["reqs"].values():
         x["done"]["prefill_tokens"] = 50
         x["ids"] = [[t, p + 50] for t, p in x["ids"]]
-    assert sj(shift)["ok"] and not sj(shift, {})["ok"]
+    s50 = lambda eng, c=eagle: cj(eng=eng, leg=leg50, batch=spec_arm("legacy"), c=c)
+    assert s50(shift)["ok"] and not s50(shift, {})["ok"]
     off = copy.deepcopy(shift)  # a position error common to every engine path (Loki HIPF-646 S2)
     off["reqs"]["stateless/1/1/0/0"]["ids"][0][1] += 1
-    assert not sj(off)["ok"]
+    assert not s50(off)["ok"]
+    off = copy.deepcopy(shift)  # engine prefill_tokens +1 with every position +1 (Loki HIPF-690 N2)
+    for x in off["reqs"].values():
+        x["done"]["prefill_tokens"] += 1
+        x["ids"] = [[t, p + 1] for t, p in x["ids"]]
+    assert not s50(off)["ok"]
     shift["reqs"]["stateless/1/1/0/0"]["ids"][0][0] += 1
-    assert not sj(shift)["ok"]
+    assert not s50(shift)["ok"]
     fb = spec_arm("engine")
-    fb["reqs"]["stateless/1/1/0/0"]["done"]["fallback"] = {"to": "ar"}
+    fb["reqs"]["stateless/1/1/0/0"]["done"]["fallback"] = [{"kind": "spec_to_ar"}]
     assert not sj(fb)["ok"]
-    # serialized = no sample with all streams decoding (frac < 0.5), not the bench's TTFT rule (HIPF-646 S1)
-    cm = lambda frac, rej: cell_metrics({"status": "ok", "samples": [] if rej else [smp(frac)],
-                                         "rejected_samples": [smp(frac)] if rej else []})
-    smp = lambda frac: {"streams": [], "overlap": {"frac_all_decoding": frac}}
-    assert cm(0.8, True)["serialized_samples"] == 0 and cm(0.0, False)["serialized_samples"] == 1
+    fb["reqs"]["stateless/1/1/0/0"]["done"]["fallback"] = [{"kind": "lane_to_resident"}]
+    assert sj(fb)["ok"]  # windows still run on the resident state (Loki HIPF-690 N1)
+    # serialized (HIPF-646 S1, HIPF-690 S1/S2): frac < 0.5, or a first-wave stream waits for
+    # another first-wave stream's whole decode; the bench's TTFT rule (overlap-rejected) is not used
+    st_ = lambda d, f, e, n=8: {"conv": d, "t_send": 0.0, "t_dispatch": d * 0.01, "t_first": f, "t_end": e,
+                                "tokens": n, "ok": True}
+    smp = lambda frac, streams: {"streams": streams, "overlap": {"frac_all_decoding": frac}}
+    together = [st_(0, 0.2, 2.0), st_(1, 0.3, 2.1)]
+    waits = [st_(0, 0.25, 1.11), st_(1, 1.34, 2.5)]  # HIPF-471 conc6 MTP stateless/2 shape
+    eos = [st_(0, 0.25, 0.3, n=1), st_(1, 1.34, 2.5)]  # a 1-token stream ended early: no witness
+    cm = lambda frac, streams, rej: cell_metrics({"status": "ok", "k": 2, "samples": [] if rej else [smp(frac, streams)],
+                                                   "rejected_samples": [smp(frac, streams)] if rej else []})
+    assert [cm(f, s, r)["serialized_samples"] for f, s, r in (
+        (0.8, together, True), (0.45, together, False), (0.0, together, False), (0.71, waits, False),
+        (0.71, eos, False))] == [0, 1, 1, 1, 0]
+    # judge wiring: the batch arm gates on serialized_samples, not on the bench's rejection
+    wired = spec_arm("engine", rejected=1)
+    wired["backend"] = "batch"
+    for m in wired["cells"].values():
+        m["serialized_samples"] = 0
+    assert judge_conc({"legacy-noslots": spec_arm("legacy"), "engine-batch": wired}, eagle, True)["ok"]
+    wired["cells"]["stateless/4"]["serialized_samples"], wired["cells"]["stateless/4"]["overlap_rejected"] = 1, 0
+    assert not judge_conc({"legacy-noslots": spec_arm("legacy"), "engine-batch": wired}, eagle, True)["ok"]
     assert not cj(eng=conc_arm("engine", "noslots", tau=2.9), leg=conc_arm("legacy", "noslots", tau=3.0), c={})["ok"]
     assert cj(eng=conc_arm("engine", "noslots", tau=2.98), leg=conc_arm("legacy", "noslots", tau=3.0), c={})["ok"]
     # done.tokens (HIPF-572): ids minus a terminal EOS ("b" = 98) passes; the old lane
@@ -1477,6 +1504,20 @@ def pctl(xs, p):
     return xs[lo] + (xs[min(lo + 1, len(xs) - 1)] - xs[lo]) * (i - lo)
 
 
+def serialized(s, k):
+    """A bench sample whose streams ran one after another: all k streams decode together
+    for under half the steady window (bench OVERLAP_MIN_FRAC), or a first-wave stream (the
+    first k dispatched) gets its first token only after another first-wave stream that
+    decoded more than one token has ended (Loki HIPF-690 S1: later waves overlap, frac
+    passes). The bench's TTFT-linearity rule rejects a correct engine at R2 0.898 (HIPF-646 S1)."""
+    if (s["overlap"].get("frac_all_decoding") or 0) < 0.5:
+        return True
+    wave = sorted((x for x in s["streams"] if x.get("t_dispatch") is not None),
+                  key=lambda x: x["t_dispatch"])[:k]
+    return any(b["t_first"] is None or b["t_first"] > a["t_end"]
+               for a in wave if a["t_first"] is not None and a.get("tokens", 0) > 1 for b in wave if b is not a)
+
+
 def cell_metrics(cell):
     """Median over a bench cell's samples of output tok/s and per-sample TTFT/TPOT
     p50/p99 (ms). Overlap-rejected samples count too: a loop that serializes is
@@ -1497,10 +1538,7 @@ def cell_metrics(cell):
                 row[f"{name}_p{p}_ms"] = None if v is None else 1000 * v
         rows.append(row)
     m = {"status": cell["status"], "samples": len(rows), "overlap_rejected": len(cell["rejected_samples"]),
-         # serialized: streams never all decode together (bench OVERLAP_MIN_FRAC 0.5); the bench's
-         # TTFT-linearity rejection also hits a correct engine at R2 0.898 (Loki HIPF-646 S1)
-         "serialized_samples": sum((s["overlap"].get("frac_all_decoding") or 0) < 0.5
-                                   for s in cell["samples"] + cell["rejected_samples"])}
+         "serialized_samples": sum(serialized(s, cell["k"]) for s in cell["samples"] + cell["rejected_samples"])}
     for key in ("out_tok_s", "ttft_p50_ms", "ttft_p99_ms", "tpot_p50_ms", "tpot_p99_ms", "decode_concurrency"):
         xs = [r[key] for r in rows if r[key] is not None]
         m[key] = round(statistics.median(xs), 2) if xs else None
@@ -1636,8 +1674,10 @@ def judge_conc(arms, c, expect_engine, eos_ids=()):
             fails.append(f"{tag}: bench rc {a['rc']}, {len(a['cells'])} cells, {len(a['reqs'])} requests")
         # `spec`: every request of every arm ran that speculator with at least one window;
         # an AR fallback is not a spec row (HIPF-633)
+        # lane_to_resident keeps running windows on the resident state: not a fallback off spec (HIPF-690 N1)
+        off_spec = lambda d: [f for f in d.get("fallback") or [] if f.get("kind") != "lane_to_resident"]
         not_spec = sorted(k for k, x in a["reqs"].items() if c.get("spec") and (
-            x["done"].get("spec") != c["spec"] or not x["done"].get("rounds") or x["done"].get("fallback")))
+            x["done"].get("spec") != c["spec"] or not x["done"].get("rounds") or off_spec(x["done"])))
         if not_spec:
             fails.append(f"{tag}: not {c['spec']} {len(not_spec)} (first {not_spec[0]})")
     same = lambda x, y: x is not None and y is not None and (x["events"], x["ids"]) == (y["events"], y["ids"])
@@ -1692,9 +1732,10 @@ def judge_conc(arms, c, expect_engine, eos_ids=()):
         refs = {k: next((y for y in (rr.get(at(k, kk)) for kk in [k.split("/")[1], *ks])
                          if y is not None and cached(y) == cached(x)), None) for k, x in reqs.items()}
         # intended diff 6: legacy Gemma 4 EAGLE stamps positions from the first generated token, the
-        # engine from the prompt end: engine pos == legacy pos + cached + prefill (Loki HIPF-646 S2)
+        # engine from the prompt end: engine pos == legacy pos + the ref's cached + prefill, the
+        # same prompt length (Loki HIPF-646 S2, HIPF-690 N2)
         tok_eq = ((lambda x, y: x["events"] == y["events"] and x["ids"] == [
-                      [t, p + cached(x) + (x["done"].get("prefill_tokens") or 0)] for t, p in y["ids"]])
+                      [t, p + cached(y) + (y["done"].get("prefill_tokens") or 0)] for t, p in y["ids"]])
                   if c.get("spec") == "gemma4_eagle" and (ref or {}).get("loop") == "legacy" else same)
         r["ne_ref"] = sorted(k for k, x in reqs.items() if k not in rr or (refs[k] and not tok_eq(x, refs[k])))
         r["ref_reuse_unmatched"] = sorted(k for k in reqs if k in rr and refs[k] is None)
@@ -1725,11 +1766,11 @@ def judge_conc(arms, c, expect_engine, eos_ids=()):
             fails.append(f"{tag}: require_reuse without multi-turn follow-ups")
         elif follow and not r["cache_hits"][0] and not strict:
             unexercised.append(f"{tag}: no multi-turn follow-up reused a prefix")
-        # `require_overlap`: a k>1 cell of a batch arm with an overlap-rejected (serialized)
-        # sample fails; the bench reports such a cell `ok` on a serialized_by_design backend
+        # `require_overlap`: a k>1 cell of a batch arm with a serialized sample (`serialized`)
+        # fails; the bench reports such a cell `ok` on a serialized_by_design backend
         # (HIPF-633). A noslots arm runs one request at a time by design (HIPF-642).
         r["serialized"] = sorted(cell for cell, m in a["cells"].items() if int(cell.split("/")[1]) > 1
-                                 and (m.get("serialized_samples", m.get("overlap_rejected")) or not m.get("samples")))
+                                 and (m["serialized_samples"] or not m.get("samples")))
         if c.get("require_overlap") and a["backend"] == "batch" and r["serialized"]:
             fails.append(f"{tag}: serialized {r['serialized']}")
         r["max_active_lanes"] = {cell: max((x["done"].get("continuous_batch", {}).get("max_active_lanes") or 0

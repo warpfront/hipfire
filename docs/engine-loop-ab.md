@@ -288,14 +288,19 @@ still hold it after its bench returned.
   top-level `load.drafter` (a leading `~` is expanded) loads the drafter for
   the A/B and `--batch` daemons too.
 - `spec`: the `done.spec` every request of every arm must report, with at least
-  one window (`rounds` > 0) and no `done.fallback`. An AR fallback fails the
-  run instead of counting as a spec row (e.g. `"gemma4_eagle"`, HIPF-633). With
-  `"gemma4_eagle"` and a legacy `ref`, G-tok checks the intended diff 6
-  exactly: engine position = legacy position + `cached_tokens` +
-  `prefill_tokens` (Loki HIPF-646 S2).
+  one window (`rounds` > 0) and no `done.fallback` other than
+  `lane_to_resident` (that one keeps running windows on the resident state).
+  An AR fallback fails the run instead of counting as a spec row (e.g.
+  `"gemma4_eagle"`, HIPF-633). With `"gemma4_eagle"` and a legacy `ref`, G-tok
+  checks the intended diff 6 exactly: engine position = legacy position + the
+  ref's `cached_tokens` + `prefill_tokens` (Loki HIPF-646 S2, HIPF-690 N2).
 - `require_overlap`: a k>1 cell of an engine `batch` arm fails when a sample
-  never had all k streams decoding together (`frac_all_decoding` < 0.5,
-  `serialized_samples`). The bench's TTFT-linearity rejection is not used: it
+  is serialized (`serialized_samples`): all k streams decode together for less
+  than half of the steady window (`frac_all_decoding` < 0.5), or a first-wave
+  stream (the first k dispatched) gets its first token only after another
+  first-wave stream that decoded more than one token has ended (later waves
+  can overlap, Loki HIPF-690 S1). The bench's TTFT-linearity rejection is not
+  used: it
   rejects a correct engine near its R² limit (Loki HIPF-646 S1). The gate
   measures stream overlap, not batched compute: step-interleaved decode with
   no throughput gain passes it, so read out tok/s against the target. A
