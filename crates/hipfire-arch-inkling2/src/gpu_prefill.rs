@@ -1354,6 +1354,11 @@ fn prefill_impl(
     if gs.verify_open {
         return Err("inkling2 prefill: a verify window is open on this state".into());
     }
+    if gs.kv_codec != Inkling2KvCodec::F16 {
+        return Err(
+            "inkling2 prefill: the blocked host is F16-only; use scalar prefill for Q8/Q4".into(),
+        );
+    }
     gs.check_decode_health()?;
     if gw.layers.iter().any(|l| l.xts.is_none()) {
         return Err("inkling2 prefill: needs the typed-XTS layout".into());
