@@ -45,8 +45,8 @@ pub use dspark_weights::{
 };
 pub use gpu::{
     upload, EmbedPacked, Inkling2Controller, Inkling2Expert, Inkling2GpuLayer, Inkling2GpuState,
-    Inkling2GpuWeights, VramSummary, DOWN_K_LOGICAL, DOWN_K_PADDED, INKLING2_CONV_WIDTH,
-    INKLING2_KV_DTYPE, SWA_WINDOW_ROWS, VRAM_SLACK_BYTES,
+    Inkling2GpuWeights, Inkling2KvMode, VramSummary, DOWN_K_LOGICAL, DOWN_K_PADDED,
+    INKLING2_CONV_WIDTH, INKLING2_KV_DTYPE, SWA_WINDOW_ROWS, VRAM_SLACK_BYTES,
 };
 pub use gpu_forward::{forward_token_gpu, forward_token_gpu_capture, forward_token_gpu_trace};
 pub use gpu_prefill::{

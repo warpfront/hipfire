@@ -26,23 +26,95 @@
 //!   F32 with row 0 the oldest tap and row `kernel-1` the current token; full
 //!   layers' `static_w` is flipped along the kernel axis once here, so brief
 //!   03 never flips/transposes per visit.
-//! * KV dtype is [`INKLING2_KV_DTYPE`] (F16); brief 03 reads that constant.
+//! * KV dtype defaults to [`INKLING2_KV_DTYPE`] (F16); the resolved mode is
+//!   stored on [`Inkling2GpuState::kv_mode`] and Q8 is an explicit gfx1100 opt-in.
 //! * Indexed by visit (0..48), never by physical layer.
 
 use crate::config::Inkling2Config;
 use crate::weights::Inkling2Weights;
 use hipfire_runtime::llama::WeightTensor;
 use rdna_compute::inkling2_attention::{
-    INKLING2_ATTN_HEADS, INKLING2_ATTN_HEAD_DIM, INKLING2_ATTN_MAX_SPLITS,
+    INKLING2_ATTN_HEAD_DIM, INKLING2_ATTN_HEADS, INKLING2_ATTN_MAX_SPLITS,
 };
 use rdna_compute::{DType, Gpu, GpuTensor};
 
 // ── Constants (brief 03 reads the KV dtype + conv width) ─────────────────
 
-/// KV element type for every per-visit K/V buffer. F16: SWA-aware total
-/// 1,241,513,984 B = 1.156 GiB at max_seq 32768 (the plan's f16 row); fits
-/// the 24 GiB budget with the +0.45 GiB down-proj repack inside ~14.5 GiB.
+/// Default/reference KV element type. F16 uses 1,241,513,984 B = 1.156 GiB at
+/// max_seq 32768; the resolved per-load mode lives on `Inkling2GpuState`.
 pub const INKLING2_KV_DTYPE: DType = DType::F16;
+
+/// Decode-time KV encoding. F16 remains the correctness/default reference;
+/// Q8_0 is an explicit gfx1100 scalar-route option.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Inkling2KvMode {
+    F16,
+    Q8,
+}
+
+impl Inkling2KvMode {
+    pub fn dtype(self) -> DType {
+        match self {
+            Self::F16 => DType::F16,
+            Self::Q8 => DType::Q8_0,
+        }
+    }
+
+    /// Encoded bytes of one K or V head row. Q8_0 packs each 32 values into
+    /// one f16 scale plus 32 int8 codes (34 bytes).
+    pub fn kv_row_bytes(self, head_dim: usize) -> usize {
+        match self {
+            Self::F16 => head_dim * 2,
+            Self::Q8 => head_dim / 32 * 34,
+        }
+    }
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::F16 => "f16",
+            Self::Q8 => "q8",
+        }
+    }
+
+    /// The blocked/frozen attention kernels consume F16 rows only.
+    pub(crate) const fn supports_fa2(self) -> bool {
+        matches!(self, Self::F16)
+    }
+}
+
+/// Parse `HIPFIRE_INKLING2_KV_MODE` without reading process-global state.
+pub fn parse_inkling2_kv_mode(val: Option<&str>) -> Result<Inkling2KvMode, String> {
+    match val.map(str::trim).filter(|s| !s.is_empty()) {
+        None => Ok(Inkling2KvMode::F16),
+        Some(v)
+            if v.eq_ignore_ascii_case("f16")
+                || v.eq_ignore_ascii_case("fp16")
+                || v.eq_ignore_ascii_case("float16") =>
+        {
+            Ok(Inkling2KvMode::F16)
+        }
+        Some(v)
+            if v.eq_ignore_ascii_case("q8")
+                || v.eq_ignore_ascii_case("q8_0")
+                || v.eq_ignore_ascii_case("int8") =>
+        {
+            Ok(Inkling2KvMode::Q8)
+        }
+        Some(v) => Err(format!(
+            "inkling2: unknown HIPFIRE_INKLING2_KV_MODE '{v}' (expected f16 or q8)"
+        )),
+    }
+}
+
+pub fn resolve_inkling2_kv_mode() -> Result<Inkling2KvMode, String> {
+    match hipfire_config::developer_var("HIPFIRE_INKLING2_KV_MODE") {
+        Ok(raw) => parse_inkling2_kv_mode(Some(&raw)),
+        Err(std::env::VarError::NotPresent) => parse_inkling2_kv_mode(None),
+        Err(std::env::VarError::NotUnicode(_)) => {
+            Err("inkling2: HIPFIRE_INKLING2_KV_MODE is not valid Unicode".to_string())
+        }
+    }
+}
 
 /// Unified conv state width: `2*n_embd_kv + 2*n_embd` = 2*1024 + 2*2304.
 pub const INKLING2_CONV_WIDTH: usize = 6656;
@@ -228,7 +300,7 @@ fn load_f32(
         qt => {
             return Err(format!(
                 "inkling2: expected F16/F32/Q8 keep for {name}, got qt={qt}"
-            ))
+            ));
         }
     };
     let want: usize = shape.iter().product();
@@ -772,8 +844,10 @@ impl VramSummary {
                 Self::gib(p.working_set_bytes),
                 p.rows,
                 crate::gpu_prefill::PREFILL_BLOCK_RUNGS,
-                p.budget_bytes
-                    .map_or("unknown".to_string(), |b| format!("{:.3} GiB", Self::gib(b))),
+                p.budget_bytes.map_or("unknown".to_string(), |b| format!(
+                    "{:.3} GiB",
+                    Self::gib(b)
+                )),
             ),
             None => String::new(),
         };
@@ -1155,10 +1229,13 @@ impl Inkling2GpuWeights {
 }
 
 pub struct Inkling2GpuState {
-    /// `[visit][kv_head]` K buffers, `[cap_rows, head_dim]` F16.
+    /// `[visit][kv_head]` K buffers. F16 uses `[cap_rows, head_dim]`; Q8_0
+    /// uses raw `[cap_rows * kv_row_bytes]` bytes.
     pub k_cache: Vec<Vec<GpuTensor>>,
-    /// `[visit][kv_head]` V buffers, `[cap_rows, head_dim]` F16.
+    /// `[visit][kv_head]` V buffers with the same layout rule as `k_cache`.
     pub v_cache: Vec<Vec<GpuTensor>>,
+    /// Resolved K/V encoding for this load.
+    pub kv_mode: Inkling2KvMode,
     /// One unified `[kernel-1, 6656]` F32 conv state per visit (zeroed).
     pub conv: Vec<GpuTensor>,
     /// Rows already cached per visit (KV cursors).
@@ -1174,10 +1251,10 @@ pub struct Inkling2GpuState {
     pub max_seq: usize,
     pub kv_bytes: u64,
     pub conv_bytes: u64,
-    /// Decode attention route: `false` = the scalar `inkling2_gf_attn_decode_f32`,
-    /// `true` = the split-KV FA2 kernel (`Gpu::inkling2_attn_decode_fa2`,
-    /// gfx1201 only; it fails closed elsewhere). Same operands either way.
-    /// Defaults to FA2 on gfx1201 and scalar on every other arch.
+    /// Decode attention route: `false` = the scalar mode-specific kernel,
+    /// `true` = the split-KV F16 FA2 kernel (`Gpu::inkling2_attn_decode_fa2`).
+    /// Defaults to FA2 on the blocked-prefill cards only for F16 KV; packed
+    /// modes always use scalar attention.
     pub attn_fa2: bool,
     /// FA2 partition scratch, `lse [MAX_SPLITS,24]` and `oacc [MAX_SPLITS,24,128]`
     /// F32 (~400 KB), allocated once per state so a visit does no HIP
@@ -1220,7 +1297,11 @@ pub const INKLING2_STATE_RESERVE_BYTES: u64 = 3 << 29;
 /// (global visits `max_seq` rows, SWA rings `min(max_seq, 1024)`), conv
 /// states and the τ table, in u64.
 pub fn kv_state_bytes(cfg: &Inkling2Config, max_seq: usize) -> u64 {
-    let row = 2 * (cfg.n_head_kv * cfg.head_dim) as u64 * INKLING2_KV_DTYPE.size() as u64;
+    kv_state_bytes_for_mode(cfg, max_seq, Inkling2KvMode::F16)
+}
+
+fn kv_state_bytes_for_mode(cfg: &Inkling2Config, max_seq: usize, kv_mode: Inkling2KvMode) -> u64 {
+    let row = 2 * (cfg.n_head_kv * cfg.head_dim) as u64 * kv_mode.kv_row_bytes(cfg.head_dim) as u64;
     let rows: u64 = (0..cfg.loop_cfg.n_slot())
         .map(|v| {
             if cfg.swa_layers[cfg.loop_cfg.layer_phys(v)] {
@@ -1253,12 +1334,21 @@ impl Inkling2GpuState {
         let n_slot = cfg.loop_cfg.n_slot();
         let n_kv = cfg.n_head_kv;
         let hd = cfg.head_dim;
-        // Admission before any allocation: the whole KV (8 global visits of
-        // `max_seq` rows, SWA rings of min(max_seq, 1024)) plus the τ table
-        // must fit the device's free memory with the working reserve left for
-        // prefill scratch, the decode arena and the pool. Refused with the
-        // requested and reachable rows instead of failing mid-allocation.
-        let need = kv_state_bytes(cfg, max_seq);
+        let kv_mode = resolve_inkling2_kv_mode()?;
+        if kv_mode == Inkling2KvMode::Q8 && !gpu.arch_caps.is_gfx1100() {
+            return Err(format!(
+                "inkling2: Q8 KV is gfx1100-only in this phase, not {}",
+                gpu.arch
+            ));
+        }
+        if hd == 0 || !hd.is_multiple_of(32) {
+            return Err(format!(
+                "inkling2: KV head_dim must be a nonzero multiple of 32, got {hd}"
+            ));
+        }
+        // Admission before any allocation uses the resolved encoding, including
+        // packed rows, and leaves the working reserve for prefill and decode.
+        let need = kv_state_bytes_for_mode(cfg, max_seq, kv_mode);
         if let Ok((free, _)) = gpu.device_mem_info() {
             // Pool-parked buffers count as used to HIP but are returned to
             // it before any allocation fails: they are free for this state.
@@ -1269,7 +1359,7 @@ impl Inkling2GpuState {
                 let (mut lo, mut hi) = (0usize, max_seq);
                 while lo < hi {
                     let mid = lo + (hi - lo).div_ceil(2);
-                    if kv_state_bytes(cfg, mid) <= budget {
+                    if kv_state_bytes_for_mode(cfg, mid, kv_mode) <= budget {
                         lo = mid;
                     } else {
                         hi = mid - 1;
@@ -1283,6 +1373,11 @@ impl Inkling2GpuState {
                 ));
             }
         }
+        let kv_dtype = kv_mode.dtype();
+        let kv_shape = |rows| match kv_mode {
+            Inkling2KvMode::F16 => vec![rows, hd],
+            Inkling2KvMode::Q8 => vec![rows * kv_mode.kv_row_bytes(hd)],
+        };
         let mut k_cache = Vec::with_capacity(n_slot);
         let mut v_cache = Vec::with_capacity(n_slot);
         let mut conv = Vec::with_capacity(n_slot);
@@ -1323,7 +1418,7 @@ impl Inkling2GpuState {
             let mut k_row = Vec::with_capacity(n_kv);
             let mut v_row = Vec::with_capacity(n_kv);
             for _ in 0..n_kv {
-                match gpu.alloc_tensor(&[rows, hd], INKLING2_KV_DTYPE) {
+                match gpu.alloc_tensor(&kv_shape(rows), kv_dtype) {
                     Ok(t) => {
                         kv_bytes += t.byte_size() as u64;
                         k_row.push(t);
@@ -1339,7 +1434,7 @@ impl Inkling2GpuState {
                         return Err(format!("inkling2: KV alloc visit {visit}: {e:?}"));
                     }
                 }
-                match gpu.alloc_tensor(&[rows, hd], INKLING2_KV_DTYPE) {
+                match gpu.alloc_tensor(&kv_shape(rows), kv_dtype) {
                     Ok(t) => {
                         kv_bytes += t.byte_size() as u64;
                         v_row.push(t);
@@ -1417,6 +1512,7 @@ impl Inkling2GpuState {
         Ok(Self {
             k_cache,
             v_cache,
+            kv_mode,
             conv,
             visit_cap,
             visit_rows,
@@ -1425,7 +1521,8 @@ impl Inkling2GpuState {
             max_seq,
             kv_bytes,
             conv_bytes,
-            attn_fa2: crate::gpu_prefill::blocked_prefill_arch(&gpu.arch_caps),
+            attn_fa2: kv_mode.supports_fa2()
+                && crate::gpu_prefill::blocked_prefill_arch(&gpu.arch_caps),
             fa2_lse,
             fa2_oacc,
             tau_table,
@@ -2256,35 +2353,37 @@ pub fn upload(
         .map(|cert| xts_route_capability(cert, cfg, &*g));
     let mut state = Inkling2GpuState::new_with_max_seq(g, cfg, max_seq)?;
     let mut prefill_plan = None;
-    if let Some(r) = xts_routes.as_ref().and_then(|c| c.prefill) {
-        state.prefill_routes = r;
-        // The blocked prefill's persistent scratch, sized for the widest block
-        // rung the VRAM left after the weights, KV and conv admits (parked
-        // pool buffers count as free: an allocation drains them first).
-        if crate::gpu_prefill::prefill_geometry_supported(cfg, g) {
-            let budget = g
-                .device_mem_info()
-                .ok()
-                .map(|(free, _)| (free + g.pool_parked_bytes()) as u64);
-            let plan = crate::gpu_prefill::PrefillBlockPlan::choose(cfg, budget);
-            // gfx1100 / gfx1151 fail closed: a certified XTS load there either
-            // gets a rung its known free VRAM admits or fails here with the
-            // bytes, never a prefill that cannot hold its working set
-            // (gfx1201 keeps the floor and lets the scratch allocation decide).
-            if !g.arch_caps.is_gfx1201() {
-                if let Some(why) = plan.unfit(cfg) {
-                    state.free_gpu(g);
-                    return Err(why);
+    if state.kv_mode == Inkling2KvMode::F16 {
+        if let Some(r) = xts_routes.as_ref().and_then(|c| c.prefill) {
+            state.prefill_routes = r;
+            // The blocked prefill's persistent scratch, sized for the widest block
+            // rung the VRAM left after the weights, KV and conv admits (parked
+            // pool buffers count as free: an allocation drains them first).
+            if crate::gpu_prefill::prefill_geometry_supported(cfg, g) {
+                let budget = g
+                    .device_mem_info()
+                    .ok()
+                    .map(|(free, _)| (free + g.pool_parked_bytes()) as u64);
+                let plan = crate::gpu_prefill::PrefillBlockPlan::choose(cfg, budget);
+                // gfx1100 / gfx1151 fail closed: a certified XTS load there either
+                // gets a rung its known free VRAM admits or fails here with the
+                // bytes, never a prefill that cannot hold its working set
+                // (gfx1201 keeps the floor and lets the scratch allocation decide).
+                if !g.arch_caps.is_gfx1201() {
+                    if let Some(why) = plan.unfit(cfg) {
+                        state.free_gpu(g);
+                        return Err(why);
+                    }
                 }
-            }
-            match crate::gpu_prefill::PrefillScratch::new(g, cfg, plan.rows) {
-                Ok(s) => state.prefill_scratch = Some(s),
-                Err(e) => {
-                    state.free_gpu(g);
-                    return Err(e);
+                match crate::gpu_prefill::PrefillScratch::new(g, cfg, plan.rows) {
+                    Ok(s) => state.prefill_scratch = Some(s),
+                    Err(e) => {
+                        state.free_gpu(g);
+                        return Err(e);
+                    }
                 }
+                prefill_plan = Some(plan);
             }
-            prefill_plan = Some(plan);
         }
     }
 
@@ -2428,6 +2527,33 @@ mod tests {
     fn encoded_rows_reject_ragged_k() {
         assert!(encoded_row_bytes(DType::MQ4G256V2, 1152).is_err());
         assert_eq!(encoded_row_bytes(DType::MQ4G256V2, 1280).unwrap(), 5 * 136);
+    }
+
+    #[test]
+    fn kv_mode_parse_row_bytes_and_backend_admission() {
+        assert_eq!(parse_inkling2_kv_mode(None).unwrap(), Inkling2KvMode::F16);
+        assert_eq!(
+            parse_inkling2_kv_mode(Some("")).unwrap(),
+            Inkling2KvMode::F16
+        );
+        assert_eq!(
+            parse_inkling2_kv_mode(Some("q8")).unwrap(),
+            Inkling2KvMode::Q8
+        );
+        assert_eq!(
+            parse_inkling2_kv_mode(Some("Q8_0")).unwrap(),
+            Inkling2KvMode::Q8
+        );
+        assert_eq!(
+            parse_inkling2_kv_mode(Some("f16")).unwrap(),
+            Inkling2KvMode::F16
+        );
+        assert!(parse_inkling2_kv_mode(Some("q4")).is_err());
+        assert_eq!(Inkling2KvMode::F16.kv_row_bytes(128), 256);
+        assert_eq!(Inkling2KvMode::Q8.kv_row_bytes(128), 136);
+        assert_eq!(Inkling2KvMode::Q8.dtype(), DType::Q8_0);
+        assert!(Inkling2KvMode::F16.supports_fa2());
+        assert!(!Inkling2KvMode::Q8.supports_fa2());
     }
 
     #[test]
@@ -2579,6 +2705,9 @@ mod tests {
         let kv = (8 * full_rows + 40 * swa_rows) as u64 * per_slot as u64;
         assert_eq!(kv, 1_241_513_984);
         assert!((kv as f64 / (1u64 << 30) as f64 - 1.156).abs() < 0.001);
+        let q8_per_slot = 8 * 2 * Inkling2KvMode::Q8.kv_row_bytes(128);
+        let q8_kv = (8 * full_rows + 40 * swa_rows) as u64 * q8_per_slot as u64;
+        assert_eq!(q8_kv, 659_554_304);
         // conv: 48 visits x 6656 x 3 taps x 4 B.
         assert_eq!(48 * INKLING2_CONV_WIDTH * 3 * 4, 3_833_856);
     }
@@ -2672,7 +2801,8 @@ mod tests {
                 "iter {i}: pool new={pnew} reused={reused} bytes_new={bnew} ({} MiB) parked={} slabs={:?}",
                 bnew / (1 << 20),
                 gpu.pool_parked_bytes(),
-                gpu.pinned_weight_slabs().map(|s| (s.slabs, s.slab_bytes, s.live_views)),
+                gpu.pinned_weight_slabs()
+                    .map(|s| (s.slabs, s.slab_bytes, s.live_views)),
             );
             eprintln!(
                 "iter {i}: after upload free {free1} (delta {} MiB); {}",
@@ -2739,7 +2869,7 @@ mod tests {
 mod xts_gpu_tests {
     use super::*;
     use crate::weights::xts_tests::{build, f16_vec, put, sym_qt44, tiny_cfg, weights_with};
-    use crate::weights::{certify_xts, AWQ_SIDECAR_SUFFIX};
+    use crate::weights::{AWQ_SIDECAR_SUFFIX, certify_xts};
 
     fn inputs(arch: &str) -> XtsRouteInputs {
         XtsRouteInputs {

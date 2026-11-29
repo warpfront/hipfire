@@ -43,7 +43,7 @@ use crate::arch_model::Inkling2Bundle;
 use crate::config::Inkling2Config;
 use crate::gpu::{
     swa_gather_map, swa_slot, swa_window_len, Inkling2Controller, Inkling2GpuLayer,
-    Inkling2GpuState, Inkling2GpuWeights, INKLING2_CONV_WIDTH,
+    Inkling2GpuState, Inkling2GpuWeights, Inkling2KvMode, INKLING2_CONV_WIDTH,
 };
 use crate::gpu_forward::{ensure_kernels, launch_attn};
 use hip_bridge::KernargBlob;
@@ -608,7 +608,7 @@ pub const PREFILL_ROUTES_DEFAULT: PrefillRoutes = PrefillRoutes {
 
 /// Whether [`forward_prefill_gpu`] runs the blocked path for this load: gfx1201/gfx1100/gfx1151,
 /// typed-XTS layout (symmetric qt44 + AWQ sidecars, F16 router), Mini geometry,
-/// and the load's [`PrefillScratch`].
+/// F16 KV, and the load's [`PrefillScratch`]. Packed KV keeps the scalar prefill.
 pub fn prefill_supported(bundle: &Inkling2Bundle, gpu: &Gpu) -> bool {
     let cfg = &bundle.config;
     let Some(gw) = bundle.gpu_weights.as_ref() else {
@@ -618,7 +618,7 @@ pub fn prefill_supported(bundle: &Inkling2Bundle, gpu: &Gpu) -> bool {
         && bundle
             .gpu_state
             .as_ref()
-            .is_some_and(|s| s.prefill_scratch.is_some())
+            .is_some_and(|s| s.kv_mode == Inkling2KvMode::F16 && s.prefill_scratch.is_some())
         && gw.xts_routes.as_ref().is_some_and(|c| c.prefill.is_some())
         && !gw.layers.is_empty()
         && gw
@@ -849,7 +849,7 @@ pub fn prefill_chunk_rows(bundle: &Inkling2Bundle, gpu: &Gpu) -> usize {
 /// the session cursor). Success advances every visit's KV/conv state and the
 /// cursor by exactly `ids.len()`. Blocked path when [`prefill_supported`], in
 /// blocks of the load's prefill block rows ([`prefill_chunk_rows`]); otherwise
-/// the scalar loop (one [`crate::forward_token_gpu`] per row).
+/// the scalar loop (one [`crate::forward_token_gpu`] per row), including packed KV.
 pub fn forward_prefill_gpu(
     bundle: &mut Inkling2Bundle,
     gpu: &mut Gpu,
@@ -969,6 +969,11 @@ pub fn forward_prefill_gpu_with(
         .gpu_state
         .as_mut()
         .ok_or("inkling2 prefill: no gpu state")?;
+    if gs.kv_mode != Inkling2KvMode::F16 {
+        return Err(
+            "inkling2 prefill: the blocked host is F16-only; use scalar prefill for Q8".into(),
+        );
+    }
     if gw.layers.iter().any(|l| l.xts.is_none()) {
         return Err("inkling2 prefill: needs the typed-XTS layout".into());
     }
@@ -2698,6 +2703,7 @@ fn attn_row_exact(
                 n_kv,
                 nh,
                 hd,
+                gs.kv_mode,
             )?;
         }
     }
@@ -2969,6 +2975,7 @@ fn attn_one_row(
         n_kv,
         nh,
         hd,
+        gs.kv_mode,
     )
 }
 

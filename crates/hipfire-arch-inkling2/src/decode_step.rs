@@ -27,7 +27,7 @@
 
 use crate::arch_model::Inkling2Bundle;
 use crate::config::Inkling2Config;
-use crate::gpu::{Inkling2GpuState, Inkling2GpuWeights, INKLING2_KV_DTYPE};
+use crate::gpu::{Inkling2GpuState, Inkling2GpuWeights, Inkling2KvMode};
 use crate::gpu_forward::ensure_kernels;
 use crate::gpu_prefill::{
     check_pre_block_tags, ensure_pf_kernels, frozen_copy, frozen_head, frozen_scope_enter,
@@ -617,6 +617,9 @@ impl DecodeArena {
         gs: &Inkling2GpuState,
         embed_row_bytes: usize,
     ) -> Result<Self, String> {
+        if gs.kv_mode != Inkling2KvMode::F16 {
+            return Err("inkling2 decode: the frozen body requires F16 KV".into());
+        }
         let e = cfg.n_embd;
         if embed_row_bytes != e / 256 * 136 {
             return Err(format!(
@@ -657,7 +660,7 @@ impl DecodeArena {
         let recipe = DecodeRecipe {
             arch_id: crate::config::ARCH_ID as u32,
             abi_rev: DECODE_ABI_REV,
-            kv_f16: INKLING2_KV_DTYPE == DType::F16,
+            kv_f16: gs.kv_mode == Inkling2KvMode::F16,
             dense_tier: tier_code(routes.dense),
             expert_tier: tier_code(routes.experts),
             attn_fa2: gs.attn_fa2,
