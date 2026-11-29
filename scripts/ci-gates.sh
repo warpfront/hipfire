@@ -32,6 +32,8 @@ run python3 scripts/check-changelog.py
 run python3 scripts/check-conflict-markers.py
 run python3 scripts/check-selector-receipts.py
 run python3 scripts/check-env-docs.py
+# Routing of the pre-commit HOTSPOT early exit (HIPF-630, HIPF-678).
+run bash scripts/test-precommit-hotspot.sh
 # Developer env-flag call sites must match tests/golden/flags-defaults/developer-callsites.tsv
 # (the GPU-free CI shard's flags_defaults_golden). Regenerate with cargo xtask regen;
 # it also rebuilds the crate maps and the lifecycle/env-inventory tables checked here.
