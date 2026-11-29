@@ -47,7 +47,7 @@ pub const INKLING2_KV_DTYPE: DType = DType::F16;
 
 /// Decode-time KV encoding. F16 remains the correctness/default reference;
 /// Q8_0 is an explicit gfx1100 scalar-route option. Q4 HFQ4-G128 and the
-/// fwht4-K/lloyd4-V pair are internal bring-up only and have no public selector.
+/// fwht-K/lloyd-V pairs are internal bring-up only and have no public selector.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Inkling2KvMode {
     F16,
@@ -55,6 +55,8 @@ pub enum Inkling2KvMode {
     Q4,
     #[doc(hidden)]
     Fwht4Lloyd4,
+    #[doc(hidden)]
+    Fwht3Lloyd3,
 }
 
 impl Inkling2KvMode {
@@ -64,7 +66,7 @@ impl Inkling2KvMode {
             Self::Q8 => DType::Q8_0,
             // HFQ4-G128 has no generic DType row-byte formula; Inkling2 stores
             // its packed 72-byte records in explicitly sized raw buffers.
-            Self::Q4 | Self::Fwht4Lloyd4 => DType::Raw,
+            Self::Q4 | Self::Fwht4Lloyd4 | Self::Fwht3Lloyd3 => DType::Raw,
         }
     }
 
@@ -72,12 +74,14 @@ impl Inkling2KvMode {
     /// one f16 scale plus 32 int8 codes (34 bytes). Q4 HFQ4-G128 is one
     /// 128-value record: f32 scale, f32 zero, then 64 nibble bytes. The
     /// fwht4/lloyd4 pair is one f32 cnorm plus 64 nibble bytes (68 B at D128).
+    /// The fwht3/lloyd3 pair stores 48 packed bytes (52 B at D128).
     pub fn kv_row_bytes(self, head_dim: usize) -> usize {
         match self {
             Self::F16 => head_dim * 2,
             Self::Q8 => head_dim / 32 * 34,
             Self::Q4 => 8 + head_dim / 2,
             Self::Fwht4Lloyd4 => 4 + head_dim / 2,
+            Self::Fwht3Lloyd3 => 4 + head_dim * 3 / 8,
         }
     }
 
@@ -87,6 +91,7 @@ impl Inkling2KvMode {
             Self::Q8 => "q8",
             Self::Q4 => "q4",
             Self::Fwht4Lloyd4 => "fwht4-lloyd4",
+            Self::Fwht3Lloyd3 => "fwht3-lloyd3",
         }
     }
 
@@ -107,7 +112,11 @@ fn kv_mode_admission_error(
             kv_mode.name()
         ));
     }
-    if matches!(kv_mode, Inkling2KvMode::Q4 | Inkling2KvMode::Fwht4Lloyd4) && head_dim != 128 {
+    if matches!(
+        kv_mode,
+        Inkling2KvMode::Q4 | Inkling2KvMode::Fwht4Lloyd4 | Inkling2KvMode::Fwht3Lloyd3
+    ) && head_dim != 128
+    {
         return Some(format!(
             "inkling2: {} KV requires head_dim=128, got {head_dim}",
             kv_mode.name()
@@ -1418,9 +1427,10 @@ impl Inkling2GpuState {
         let kv_dtype = kv_mode.dtype();
         let kv_shape = |rows| match kv_mode {
             Inkling2KvMode::F16 => vec![rows, hd],
-            Inkling2KvMode::Q8 | Inkling2KvMode::Q4 | Inkling2KvMode::Fwht4Lloyd4 => {
-                vec![rows * kv_mode.kv_row_bytes(hd)]
-            }
+            Inkling2KvMode::Q8
+            | Inkling2KvMode::Q4
+            | Inkling2KvMode::Fwht4Lloyd4
+            | Inkling2KvMode::Fwht3Lloyd3 => vec![rows * kv_mode.kv_row_bytes(hd)],
         };
         let mut k_cache = Vec::with_capacity(n_slot);
         let mut v_cache = Vec::with_capacity(n_slot);
@@ -2598,6 +2608,10 @@ mod tests {
             "lloyd4",
             "fwht4-lloyd4",
             "fwht4_lloyd4",
+            "fwht3",
+            "lloyd3",
+            "fwht3-lloyd3",
+            "fwht3_lloyd3",
             "fwht4-lloyd2",
             "fwht3-lloyd4",
             "fwht4+q8",
@@ -2613,10 +2627,24 @@ mod tests {
         assert_eq!(Inkling2KvMode::Fwht4Lloyd4.kv_row_bytes(128), 68);
         assert_eq!(Inkling2KvMode::Fwht4Lloyd4.dtype(), DType::Raw);
         assert_eq!(Inkling2KvMode::Fwht4Lloyd4.name(), "fwht4-lloyd4");
+        assert_eq!(Inkling2KvMode::Fwht3Lloyd3.kv_row_bytes(128), 52);
+        assert_eq!(Inkling2KvMode::Fwht3Lloyd3.dtype(), DType::Raw);
+        assert_eq!(Inkling2KvMode::Fwht3Lloyd3.name(), "fwht3-lloyd3");
         assert!(Inkling2KvMode::F16.supports_fa2());
         assert!(!Inkling2KvMode::Q8.supports_fa2());
         assert!(!Inkling2KvMode::Q4.supports_fa2());
         assert!(!Inkling2KvMode::Fwht4Lloyd4.supports_fa2());
+        assert!(!Inkling2KvMode::Fwht3Lloyd3.supports_fa2());
+    }
+
+    #[test]
+    fn fwht3_lloyd3_admission_is_internal_gfx1100_d128_only() {
+        use Inkling2KvMode::Fwht3Lloyd3;
+        assert!(kv_mode_admission_error(Fwht3Lloyd3, true, 128).is_none());
+        assert!(kv_mode_admission_error(Fwht3Lloyd3, true, 64).is_some());
+        assert!(kv_mode_admission_error(Fwht3Lloyd3, true, 256).is_some());
+        assert!(kv_mode_admission_error(Fwht3Lloyd3, true, 0).is_some());
+        assert!(kv_mode_admission_error(Fwht3Lloyd3, false, 128).is_some());
     }
 
     #[test]
@@ -2789,6 +2817,9 @@ mod tests {
         let fwht4_per_slot = 8 * 2 * Inkling2KvMode::Fwht4Lloyd4.kv_row_bytes(128);
         let fwht4_kv = (8 * full_rows + 40 * swa_rows) as u64 * fwht4_per_slot as u64;
         assert_eq!(fwht4_kv, 329_777_152);
+        let fwht3_per_slot = 8 * 2 * Inkling2KvMode::Fwht3Lloyd3.kv_row_bytes(128);
+        let fwht3_kv = (8 * full_rows + 40 * swa_rows) as u64 * fwht3_per_slot as u64;
+        assert_eq!(fwht3_kv, 252_182_528);
         // conv: 48 visits x 6656 x 3 taps x 4 B.
         assert_eq!(48 * INKLING2_CONV_WIDTH * 3 * 4, 3_833_856);
     }
