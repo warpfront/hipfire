@@ -23,10 +23,12 @@ the recorder funnels in either arm.
 import argparse
 import json
 import os
+import queue
 import select
 import statistics
 import subprocess
 import sys
+import threading
 import time
 from pathlib import Path
 
@@ -66,6 +68,33 @@ class Daemon:
             bufsize=1,
             start_new_session=True,
         )
+        # select() cannot wait on anonymous Windows pipes. A single reader
+        # thread preserves the same line protocol and timeout semantics.
+        self._lines = queue.Queue() if os.name == "nt" else None
+        if self._lines is not None:
+            assert self.proc.stdout is not None
+
+            def pump():
+                for line in self.proc.stdout:
+                    self._lines.put(line)
+                self._lines.put(None)
+
+            threading.Thread(target=pump, daemon=True).start()
+
+    def _readline(self):
+        assert self.proc.stdout is not None
+        if self._lines is None:
+            ready, _, _ = select.select([self.proc.stdout], [], [], self.timeout_s)
+            if not ready:
+                raise TimeoutError(f"daemon response timed out after {self.timeout_s}s")
+            return self.proc.stdout.readline()
+        try:
+            line = self._lines.get(timeout=self.timeout_s)
+        except queue.Empty as exc:
+            raise TimeoutError(f"daemon response timed out after {self.timeout_s}s") from exc
+        if line is None:
+            return ""
+        return line
 
     def request(self, message):
         if self.proc.poll() is not None:
@@ -74,10 +103,12 @@ class Daemon:
         assert self.proc.stdout is not None
         self.proc.stdin.write(json.dumps(message, separators=(",", ":")) + "\n")
         self.proc.stdin.flush()
-        ready, _, _ = select.select([self.proc.stdout], [], [], self.timeout_s)
-        if not ready:
-            raise TimeoutError(f"daemon response timed out after {self.timeout_s}s: {message['type']}")
-        line = self.proc.stdout.readline()
+        try:
+            line = self._readline()
+        except TimeoutError as exc:
+            raise TimeoutError(
+                f"daemon response timed out after {self.timeout_s}s: {message['type']}"
+            ) from exc
         if not line:
             raise RuntimeError(f"daemon closed while handling {message['type']}")
         response = json.loads(line)
