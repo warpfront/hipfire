@@ -31,6 +31,7 @@
 //! shipped C1 rows.
 
 use super::*;
+use hipfire_dispatch::ops::verify_rows;
 
 /// Which sites run the exact N-row tile instead of the per-row C1 call.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -159,7 +160,7 @@ fn mq4_tile(
     if gpu.arch_caps.is_gfx1100() {
         for &(w, y) in parts {
             hip(
-                gpu.gemv_mq4g256v2_xbatch(&w.buf, x, y, w.m, k, rows),
+                verify_rows::xbatch(gpu, &w.buf, x, y, w.m, k, rows),
                 "window dense xbatch",
             )?;
         }
@@ -172,7 +173,7 @@ fn mq4_tile(
         *slot = (&w.buf, y, w.m);
     }
     hip(
-        gpu.gemv_mq4g256v2_rows_x4(p, x, k, rows),
+        verify_rows::rows_x4(gpu, p, x, k, rows),
         "window dense rows tile",
     )
 }
