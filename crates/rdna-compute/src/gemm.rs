@@ -26836,15 +26836,18 @@ impl Gpu {
         self.gemm_q8_0_batched_f32_chunked(a_raw, x, y, m, k, n)
     }
 
-    /// Explicit F32-precision Q8_0 batched GEMM. Outside eager verify this
-    /// delegates to scalar `gemm_q8_0_batched` (F32 activations/dequant),
-    /// which owns the physical 64-row split, unlike the automatic F16 WMMA
-    /// selector in [`Self::gemm_q8_0_batched_chunked`]. In admitted eager
-    /// verify, retain Halo's staged singleton recipe where available, then
-    /// use an admitted architecture's actual row tile when supported;
-    /// otherwise execute [`Self::gemv_q8_0`] independently for each row.
-    /// The tile method owns architecture, family, scope, K-domain, and
-    /// full-window validation. Y[n, m] = X[n, k] @ A_q8[m, k]^T.
+    /// Explicit F32-precision Q8_0 batched GEMM, unlike the automatic F16 WMMA
+    /// selector in [`Self::gemm_q8_0_batched_chunked`]. On gfx1151 few-row
+    /// calls every row is bitwise [`Self::gemv_q8_0`]: the staged / wide row
+    /// kernels ([`Self::gemv_q8_0_staged_rows`]) at K <= 1536 and at K = 2560
+    /// for 1 or 2 rows or past 8 route rows, else [`Self::gemv_q8_0_rows_exact`]
+    /// (its `gemv_q8_0_rows` tile) at K > 1536 up to 8 route rows. In admitted
+    /// eager verify, other shapes use an admitted architecture's actual row
+    /// tile when supported, otherwise [`Self::gemv_q8_0`] for each row; the
+    /// tile method owns architecture, family, scope, K-domain, and full-window
+    /// validation. Every other call runs scalar `gemm_q8_0_batched` (F32
+    /// activations/dequant), which owns the physical 64-row split.
+    /// Y[n, m] = X[n, k] @ A_q8[m, k]^T.
     pub fn gemm_q8_0_batched_f32_chunked(
         &mut self,
         a_raw: &GpuTensor,
@@ -26878,13 +26881,19 @@ impl Gpu {
             }
         }
         // Few rows (speculative verify) on gfx1151: the decode kernels over
-        // every row, weights read once.
-        if self.gemv_q8_0_staged_rows_supported(k, self.route_rows(n)) {
+        // every row, weights read once. K = 2560 takes the `gemv_q8_0_rows`
+        // tile below from 3 rows (same bits; at 2 rows it is up to 3% slower
+        // on a large M, at 3 to 8 rows 2-45% faster).
+        let route_rows = self.route_rows(n);
+        if self.gemv_q8_0_staged_rows_supported(k, route_rows)
+            && !(k == 2560
+                && (3..=crate::prefill_invariant::FEW_ROW_ROUTE_ROWS).contains(&route_rows))
+        {
             return self.gemv_q8_0_staged_rows(a_raw, x, y, m, k, n);
         }
         if self.arch_caps.is_gfx1151()
             && k > crate::gemv::Q8_0_DECODE_WIDE_MAX_K
-            && (1..=crate::prefill_invariant::FEW_ROW_ROUTE_ROWS).contains(&self.route_rows(n))
+            && (1..=crate::prefill_invariant::FEW_ROW_ROUTE_ROWS).contains(&route_rows)
         {
             return self.gemv_q8_0_rows_exact(a_raw, x, y, m, k, n);
         }
