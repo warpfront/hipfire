@@ -14,6 +14,8 @@
 //! (`rolled_back: false`, no `done`), then `BatchDriveError::Poisoned`: the
 //! next request is refused with "state poisoned".
 //! - q: 5 requests on 4 lanes, the queued 5th aborted: `done` with `loop legacy`.
+//!
+//! A test-only daemon environment flag fails the drafter reset after an MTP park.
 #![cfg(feature = "serve-fault-inject")]
 
 use serde_json::{json, Value};
@@ -32,14 +34,18 @@ struct Daemon {
 }
 
 impl Daemon {
-    fn load(model: &str) -> Self {
-        let mut child = Command::new(env!("CARGO_BIN_EXE_daemon"))
-            .env("HIPFIRE_ENGINE_LOOP", "engine")
+    fn load(model: &str, fail_parked_drafter_reset: bool) -> Self {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_daemon"));
+        cmd.env("HIPFIRE_ENGINE_LOOP", "engine")
             .env("HIPFIRE_PLE_FORMAT", "q4")
             .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .spawn()
-            .expect("spawn daemon");
+            .stdout(Stdio::piped());
+        if fail_parked_drafter_reset {
+            cmd.env("HIPFIRE_TEST_FAULT_PARKED_DRAFTER_RESET", "1");
+        } else {
+            cmd.env_remove("HIPFIRE_TEST_FAULT_PARKED_DRAFTER_RESET");
+        }
+        let mut child = cmd.spawn().expect("spawn daemon");
         let stdin = child.stdin.take().unwrap();
         let stdout = child.stdout.take().unwrap();
         let (tx, rx) = channel();
@@ -53,9 +59,14 @@ impl Daemon {
             }
         });
         let mut d = Self { child, stdin, rx };
-        // mtp off: with MTP a client cancel keeps the fed state and never rolls back.
+        // The cancel cases use AR to exercise rollback, not MTP's keep-fed path.
+        let mtp_mode = if fail_parked_drafter_reset {
+            "on"
+        } else {
+            "off"
+        };
         d.send(json!({"type": "load", "model": model, "params": {
-            "max_seq": 4096, "mtp_mode": "off", "continuous_batch_size": 4,
+            "max_seq": 4096, "mtp_mode": mtp_mode, "continuous_batch_size": 4,
             "serve_vmm_batch": {"sampled": true}}}));
         loop {
             let e = d.recv();
@@ -65,8 +76,10 @@ impl Daemon {
                 _ => {}
             }
         }
-        // Precondition: the fixture serves on the engine loop (else every
-        // assertion below would read as a product defect).
+        if fail_parked_drafter_reset {
+            return d;
+        }
+        // Confirm the AR fixture uses the engine loop before testing rollback.
         d.generate("W1", YES, 8);
         let w = d.run(&["W1"], None, None, None);
         let w = &w[0].1[0];
@@ -176,14 +189,14 @@ fn fixture() -> String {
     })
 }
 
-/// The cancelled request's one fail-closed terminal, then the poisoned batch.
-fn assert_fail_closed_then_poisoned(d: &mut Daemon, terminals: &[Value]) {
+/// The request's one fail-closed terminal, then the poisoned batch.
+fn assert_fail_closed_then_poisoned(d: &mut Daemon, terminals: &[Value], fault: &str) {
     assert_eq!(terminals.len(), 1, "exactly one terminal: {terminals:?}");
     let t = &terminals[0];
     assert_eq!(t["type"], "error", "no done: {t}");
     assert_eq!(t["rolled_back"], false, "{t}");
     let message = t["message"].as_str().unwrap_or("");
-    assert!(message.contains("injected engine reset fault"), "{t}");
+    assert!(message.contains(fault), "{t}");
     // Err(BatchDriveError::Poisoned): the daemon drops the scheduler.
     d.generate("P1", YES, 16);
     let p = d.run(&["P1"], None, None, None);
@@ -203,21 +216,21 @@ fn engine_cancel_with_failed_reset_poisons_the_batch() {
     let model = fixture();
 
     // x: tick site.
-    let mut d = Daemon::load(&model);
+    let mut d = Daemon::load(&model, false);
     d.generate("X1", COUNT, 200);
     let r = d.run(&["X1"], Some(("X1", 20)), None, None);
-    assert_fail_closed_then_poisoned(&mut d, &r[0].1);
+    assert_fail_closed_then_poisoned(&mut d, &r[0].1, "injected engine reset fault");
     drop(d);
 
     // xc: settle_terminals site.
-    let mut d = Daemon::load(&model);
+    let mut d = Daemon::load(&model, false);
     d.generate("XC1", YES, 48);
     let r = d.run(&["XC1"], None, Some("XC1"), None);
-    assert_fail_closed_then_poisoned(&mut d, &r[0].1);
+    assert_fail_closed_then_poisoned(&mut d, &r[0].1, "injected engine reset fault");
     drop(d);
 
     // q: a core-queued abort is never admitted: loop legacy.
-    let mut d = Daemon::load(&model);
+    let mut d = Daemon::load(&model, false);
     let ids = ["Q1", "Q2", "Q3", "Q4", "Q5"];
     for id in ids {
         d.generate(id, COUNT, 64);
@@ -231,4 +244,13 @@ fn engine_cancel_with_failed_reset_poisons_the_batch() {
     assert_eq!(q5["finish_reason"], "aborted", "{q5}");
     assert_eq!(q5["loop"], "legacy", "{q5}");
     assert_eq!(r[0].1[0]["loop"], "engine", "{}", r[0].1[0]);
+}
+
+#[test]
+#[ignore = "real GPU + Qwen4 native MTP fixture"]
+fn engine_commit_with_failed_parked_drafter_reset_poisons_the_batch() {
+    let mut d = Daemon::load(&fixture(), true);
+    d.generate("MTP1", COUNT, 32);
+    let r = d.run(&["MTP1"], None, None, None);
+    assert_fail_closed_then_poisoned(&mut d, &r[0].1, "injected parked drafter reset fault");
 }

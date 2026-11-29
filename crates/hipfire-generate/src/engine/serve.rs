@@ -772,9 +772,6 @@ impl Driver {
                 let _ = sched.abort_lane(idx, &key, admission);
                 continue;
             }
-            let tokenizer = m.tokenizer.as_ref().ok_or("tokenizer disappeared")?;
-            live.wire
-                .commit_turn(tokenizer, &live.streamed, &mut m.asst_turn_cache);
             let keeps_records = lanes_of(m).is_some_and(|lanes| lanes.keeps_records());
             match live.held {
                 Some(Place::Resident) => {
@@ -790,14 +787,33 @@ impl Driver {
                     state.session_commit_live_mesh(gpus, kept);
                     if keeps_records && !live.invalidated {
                         if let Some(lanes) = state.mesh_family().and_then(|f| f.mesh_lanes()) {
-                            keep_record(
+                            if let Err(error) = keep_record(
                                 lanes,
                                 runner,
                                 gpus,
                                 live.tag,
                                 &live.history,
                                 speculator.as_deref_mut().filter(|_| live.spec.is_some()),
-                            );
+                            ) {
+                                self.poisoned = true;
+                                let error =
+                                    format!("engine record park failed; reload required: {error}");
+                                emit_generation_error(
+                                    self.route,
+                                    stdout,
+                                    Some(&key.id),
+                                    &error,
+                                    "gpu",
+                                    false,
+                                    false,
+                                );
+                                batch_clear_terminal_at_generation(
+                                    &key.id,
+                                    key.attempt_id,
+                                    admission,
+                                );
+                                return Err(error);
+                            }
                         }
                     }
                     self.core.release_resident();
@@ -812,6 +828,9 @@ impl Driver {
                     }
                 }
             }
+            let tokenizer = m.tokenizer.as_ref().ok_or("tokenizer disappeared")?;
+            live.wire
+                .commit_turn(tokenizer, &live.streamed, &mut m.asst_turn_cache);
             emit_generation_done_value(self.route, stdout, &done);
             batch_clear_terminal_at_generation(&key.id, key.attempt_id, admission);
         }
@@ -1013,18 +1032,17 @@ fn keep_record(
     tag: u64,
     tokens: &[u32],
     drafter: Option<&mut (dyn Speculator + 'static)>,
-) {
+) -> Result<(), String> {
     if lanes.window_records() != drafter.is_some() || !make_room(lanes, &mut runner.records) {
-        return;
+        return Ok(());
     }
-    match park_record(lanes, gpus, tag, tokens, drafter) {
-        Ok(true) => runner.records.push(LaneRecord {
+    if park_record(lanes, gpus, tag, tokens, drafter)? {
+        runner.records.push(LaneRecord {
             tag,
             tokens: tokens.to_vec(),
-        }),
-        Ok(false) => {}
-        Err(error) => eprintln!("[engine] conversation not kept in a lane: {error}"),
+        });
     }
+    Ok(())
 }
 
 /// Move the resident state, which ran `ran`, into lane `tag` as a record: a
@@ -1068,6 +1086,10 @@ fn reset_parked_drafter(
     gpu: &mut rdna_compute::Gpu,
     drafter: &mut dyn Speculator,
 ) -> Result<(), String> {
+    #[cfg(feature = "serve-fault-inject")]
+    if std::env::var_os("HIPFIRE_TEST_FAULT_PARKED_DRAFTER_RESET").is_some() {
+        return Err("injected parked drafter reset fault".into());
+    }
     let reset = drafter.reset(gpu);
     crate::common::fail_closed_invalidate_graphs_and_replay(gpu);
     gpu.replay.rearm_after_layout_growth();
@@ -1184,8 +1206,7 @@ fn park_cancelled(
         }
     }
     if lanes.rewind_point(tag).is_none() && ran.len() < prompt.len() {
-        // No mark (no prompt row of this turn ran yet): the lane holds
-        // exactly `ran`, a prefix of the prompt, its conversation's record.
+        // Without a mark, keep only the prompt prefix that the park attested.
         runner.records.push(LaneRecord {
             tag,
             tokens: ran.to_vec(),
