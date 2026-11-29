@@ -1959,15 +1959,15 @@ fn qsa_bf16_split_production_route_matches_fused() {
     );
     let split_on = true;
     let fx = Fixture::new(&mut gpu, PRODUCTION);
-    let reserved =
-        reserve_qsa_bf16_split_scratch(&mut gpu, DType::BF16).expect("reserve split scratch");
+    let reserved = reserve_qsa_bf16_split_scratch(&mut gpu, DType::BF16, CAPACITY_BLOCKS)
+        .expect("reserve split scratch");
     assert_eq!(
         reserved > 0,
         split_on,
         "the reserve is live exactly when the route is"
     );
     assert_eq!(
-        reserve_qsa_bf16_split_scratch(&mut gpu, DType::F32).expect("F32 reserve"),
+        reserve_qsa_bf16_split_scratch(&mut gpu, DType::F32, CAPACITY_BLOCKS).expect("F32 reserve"),
         0,
         "F32 pooled keys never reserve"
     );

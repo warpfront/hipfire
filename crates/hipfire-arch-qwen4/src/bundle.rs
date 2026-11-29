@@ -1908,13 +1908,14 @@ impl Qwen4Bundle {
         }
         // The gfx1201 / gfx1100 BF16 split selector and the gfx1151 recorded
         // score/select pair keep their scores in the selector slot. Reserve the
-        // constant upper bound now, before any capture or record, so no
+        // upper bound now, before any capture or record, so no
         // retained decode tape ever sees that slot grow or move. A no-op unless
         // one of those routes can run.
         if let Some(qsa) = self.state.qsa.first() {
             let reserved = rdna_compute::tensor_ops::reserve_qsa_bf16_split_scratch(
                 gpu,
                 qsa.pooled_keys.dtype,
+                qsa.pooled_capacity,
             )
             .map_err(BundleError::Hip)?;
             if reserved > 0 {
@@ -7699,8 +7700,12 @@ impl Qwen4Bundle {
             .map_err(BundleError::Hip)?;
         }
         if let Some(qsa) = self.state.qsa.first() {
-            rdna_compute::tensor_ops::reserve_qsa_bf16_split_scratch(gpu, qsa.pooled_keys.dtype)
-                .map_err(BundleError::Hip)?;
+            rdna_compute::tensor_ops::reserve_qsa_bf16_split_scratch(
+                gpu,
+                qsa.pooled_keys.dtype,
+                qsa.pooled_capacity,
+            )
+            .map_err(BundleError::Hip)?;
         }
         // The overlay and requantization the ordinary attach applies before the forward is built.
         let _overlay_route = self.apply_pending_trunk_overlay(gpu)?;

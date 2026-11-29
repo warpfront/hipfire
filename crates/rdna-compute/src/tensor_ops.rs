@@ -7447,11 +7447,7 @@ fn indexed_attention_select_fused(
     }
     let scores_stride = shape_blocks.div_ceil(4) * 4;
     let scores_global = if global {
-        let bytes = QSA_SELECT_GLOBAL_ROWS
-            .checked_mul(scores_stride)
-            .and_then(|n| n.checked_mul(std::mem::size_of::<f32>()))
-            .ok_or_else(|| HipError::new(0, "QSA select score rows overflow"))?;
-        gpu.qsa_select_scores(bytes)?
+        gpu.qsa_select_scores(qsa_global_score_bytes(scores_stride)?)?
     } else {
         std::ptr::null_mut()
     };
@@ -7954,10 +7950,8 @@ fn indexed_attention_select_rows8_core(
         let s = qsa_filter_scratch(gpu, score_bytes, group, knobs.cap)?;
         (group, s.scores, s.cand, s.ctl)
     } else if gpu.replay.is_recording() {
-        // A tape names its score pointer: the dedicated selector slot, reserved at
-        // load to a constant ([`reserve_qsa_bf16_split_scratch`]), never moves under
-        // later growth. The shared F16 slot grows with prefill, which would free the
-        // pointer a retained tape replays (HIPF-661 B2).
+        // Reserve the selector slot at load; the shared F16 slot can move
+        // when prefill grows and leave the tape with a freed score pointer.
         let group = score_group.min(p.rows);
         let bytes = group
             .checked_mul(stride)
@@ -8256,8 +8250,9 @@ fn qsa_bf16_split_arch_admits(
 
 /// Exact gfx1201 or exact gfx1100 (byte identity on gfx1100 is proven by the exhaustive score
 /// gate); gfx1151 keeps its PM routes and every
-/// other arch keeps the fused selector. The route, the scratch reserve and the
-/// expert-residency census all call this one fn, so they agree in a process.
+/// other arch keeps the fused selector. The split route and the selector reserve
+/// ([`qsa_bf16_split_reserves`], which also admits the gfx1151 recorded pair)
+/// call this one fn, so route, reserve and census agree in a process.
 fn qsa_bf16_split_arch(gpu: &Gpu) -> bool {
     qsa_bf16_split_arch_admits(
         gpu.arch_caps.is_gfx1201(),
@@ -8377,21 +8372,34 @@ fn qsa_bf16_split_reserves(gpu: &Gpu, pooled: DType) -> bool {
             && !*QWEN4_QSA_SELECT_EXACT)
 }
 
-/// Bytes of the QSA split-route selector scratch that
-/// [`reserve_qsa_bf16_split_scratch`] allocates for `pooled` keys on `gpu`:
-/// the constant score + filter-candidate + control extent, or 0 when the route
-/// cannot run (same gates as the reservation). Selector only: the gather path
-/// is not included. Does not allocate or touch the device.
-pub fn qsa_bf16_split_scratch_bytes(gpu: &Gpu, pooled: DType) -> usize {
+/// Bytes of the QSA selector scratch that [`reserve_qsa_bf16_split_scratch`]
+/// allocates for `pooled` keys and a `shape_blocks` pooled bound on `gpu`, or 0
+/// when no route records into it (same gates as the reservation). Selector
+/// only: the gather path is not included. Does not allocate or touch the device.
+pub fn qsa_bf16_split_scratch_bytes(
+    gpu: &Gpu,
+    pooled: DType,
+    shape_blocks: usize,
+) -> HipResult<usize> {
     if !qsa_bf16_split_reserves(gpu, pooled) {
-        return 0;
+        return Ok(0);
     }
-    qsa_bf16_split_capacity_bytes()
+    let stride = shape_blocks
+        .div_ceil(4)
+        .checked_mul(4)
+        .ok_or_else(|| HipError::new(0, "QSA select score stride overflow"))?;
+    // A later fused launch must not outgrow the slot a recorded pair names.
+    Ok(qsa_bf16_split_capacity_bytes().max(qsa_global_score_bytes(stride)?))
 }
 
-/// The constant extent [`reserve_qsa_bf16_split_scratch`] reserves when the
-/// split route can run (score + filter candidates + control rows). No `Gpu`,
-/// arch or env gate: those decide only whether it is reserved at all.
+fn qsa_global_score_bytes(stride: usize) -> HipResult<usize> {
+    stride
+        .checked_mul(QSA_SELECT_GLOBAL_ROWS * std::mem::size_of::<f32>())
+        .ok_or_else(|| HipError::new(0, "QSA select score rows overflow"))
+}
+
+/// Constant size of the BF16 split layout (scores, filter candidates and
+/// control rows), before accounting for the fused selector.
 pub fn qsa_bf16_split_capacity_bytes() -> usize {
     // The layout inputs are compile-time constants; the unit test pins the result.
     qsa_bf16_split_reserve_layout()
@@ -8399,18 +8407,18 @@ pub fn qsa_bf16_split_capacity_bytes() -> usize {
         .total
 }
 
-/// Reserves the selector score / filter scratch at its constant upper bound
-/// before any capture or record, so [`Gpu::qsa_select_scores`] never grows
-/// (and the pointer never moves) under a recorder. A no-op, returning 0,
-/// unless a route that records into it can run ([`qsa_bf16_split_reserves`]).
-/// Returns the reserved bytes.
-pub fn reserve_qsa_bf16_split_scratch(gpu: &mut Gpu, pooled: DType) -> HipResult<usize> {
-    if !qsa_bf16_split_reserves(gpu, pooled) {
-        return Ok(0);
+/// Reserve the most scratch any selector route needs at `shape_blocks`.
+/// A later eager launch must not move an address already on a tape.
+pub fn reserve_qsa_bf16_split_scratch(
+    gpu: &mut Gpu,
+    pooled: DType,
+    shape_blocks: usize,
+) -> HipResult<usize> {
+    let bytes = qsa_bf16_split_scratch_bytes(gpu, pooled, shape_blocks)?;
+    if bytes > 0 {
+        gpu.qsa_select_scores(bytes)?;
     }
-    let layout = qsa_bf16_split_reserve_layout()?;
-    gpu.qsa_select_scores(layout.total)?;
-    Ok(layout.total)
+    Ok(bytes)
 }
 
 /// Declarations of a split-route or rows8-route launch's two position-derived slots: the
@@ -17644,7 +17652,7 @@ mod tests {
             eprintln!("skip: needs exact gfx1151");
             return;
         }
-        assert!(reserve_qsa_bf16_split_scratch(&mut gpu, DType::F32).expect("reserve") > 0);
+        assert!(reserve_qsa_bf16_split_scratch(&mut gpu, DType::F32, 1100).expect("reserve") > 0);
         let (heads, dim, budget, shape, max_rows) = (4usize, 128usize, 64usize, 1100usize, 16);
         let capacity = budget * 16 + 16;
         let mut seed = 0x2890_u32;
@@ -17804,6 +17812,12 @@ mod tests {
                             eager == read(&mut gpu),
                             "{label} position {position}: replayed bytes differ from eager"
                         );
+                        if position == last {
+                            poison(&mut gpu);
+                            gpu.replay_recorded_hip_prefix_at(launches.len(), position)
+                                .expect("full-grid replay");
+                            assert!(eager == read(&mut gpu), "{label}: full-grid replay differs");
+                        }
                         checked += 1;
                     }
                 }
@@ -17812,6 +17826,80 @@ mod tests {
         eprintln!("{checked} replayed positions equal eager");
         for t in [pooled_gpu, mirror_bf16, query_gpu, selected, mirror] {
             gpu.free_tensor(t).expect("free");
+        }
+    }
+
+    #[test]
+    fn qsa_fused_global_keeps_the_recorded_score_address_gfx1151() {
+        let Some(mut gpu) = try_gpu() else {
+            return;
+        };
+        if !gpu.arch_caps.is_gfx1151() || !gpu.arch_caps.has_qwen4_parallel_qsa_gdn() {
+            return;
+        }
+        let shape_blocks = 131_072;
+        let compress = 4;
+        let mut keys = vec![0.0; 257 * 128];
+        keys[256 * 128] = 1.0;
+        let pooled = gpu.upload_f32(&keys, &[keys.len()]).expect("pooled keys");
+        let query = gpu.upload_f32(&[1.0; 512], &[512]).expect("query");
+        let selected = gpu.zeros(&[5 * 4], DType::Raw).expect("selected");
+        let call = |position_start| IndexedAttentionSelectBatch {
+            pooled_bf16: None,
+            pooled_bf16_valid_blocks: 0,
+            query: &query,
+            pooled: &pooled,
+            selected: &selected,
+            rows: 1,
+            query_row_stride: 512,
+            block_count: (position_start + 1) / compress,
+            index_heads: 4,
+            index_dim: 128,
+            budget_blocks: 1,
+            compress,
+            position_start,
+            capacity: 5,
+            shape_blocks,
+        };
+        reserve_qsa_bf16_split_scratch(&mut gpu, DType::F32, shape_blocks).expect("reserve");
+        gpu.replay =
+            crate::replay::ReplayController::new_armed(crate::replay::ReplayBackendRequest::Auto);
+        gpu.replay.begin_capture().expect("open recording");
+        indexed_attention_select_batch(&mut gpu, &call(200)).expect("record score/select");
+        gpu.replay.finish_capture().expect("close recording");
+        let launches = gpu.replay.recorded_launches().len();
+        assert_eq!(launches, 2);
+        let scores = gpu
+            .scratch
+            .qsa_select_scores
+            .as_ref()
+            .expect("scores")
+            .as_ptr();
+        // Zero live blocks force the fused path, whose global scratch is sized by the bound.
+        indexed_attention_select_batch(&mut gpu, &call(0)).expect("fused select");
+        assert_eq!(
+            gpu.scratch
+                .qsa_select_scores
+                .as_ref()
+                .expect("scores")
+                .as_ptr(),
+            scores,
+            "fused select moved the score slot named by the tape"
+        );
+        let position = 1027;
+        indexed_attention_select_batch(&mut gpu, &call(position)).expect("eager reference");
+        let eager = gpu.download_raw_bytes(&selected).expect("eager bytes");
+        gpu.hip
+            .memset(&selected.buf, 0x5a, 5 * 4)
+            .expect("poison output");
+        gpu.replay_recorded_hip_prefix_at(launches, position)
+            .expect("replay");
+        assert_eq!(
+            gpu.download_raw_bytes(&selected).expect("replay bytes"),
+            eager
+        );
+        for tensor in [pooled, query, selected] {
+            gpu.free_tensor(tensor).expect("free");
         }
     }
 
