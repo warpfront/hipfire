@@ -69,10 +69,14 @@ fn grid_boundaries(width: usize, prompt: &[u32], after: usize, up_to: usize) -> 
 /// Whether a snapshot of a shorter prompt restores cold-exact state for a
 /// longer one at prefill `width`. The cache resumes a longer prompt at a
 /// shorter prompt's grid end, which falls inside one of the longer prompt's
-/// 256-row chunks. Batched rows match bit for bit only when that split is a
-/// multiple of 64 rows (Loki HIPF-653 oracle, gfx1151: widths 64, 256 exact;
-/// 8, 32, 48, 100 not). Per-token prefill splits anywhere.
-fn cache_exact_width(width: usize) -> bool {
+/// 256-row chunks; the KV bytes equal a cold prefill only when every chunk
+/// starts on a 64-row edge. Two gfx1151 kernel facts set the 64 (Loki
+/// HIPF-679): dense MQ4V2 projections take IU4 only at n >= 64 rows
+/// (`prefill_rows_admit`, F16 WMMA below), and sliding-window prefill
+/// attention puts each row group's key-tile origin relative to the chunk
+/// start. Change either and `tests/session_cache_hw.rs` fails. Per-token
+/// prefill splits anywhere.
+pub fn cache_exact_width(width: usize) -> bool {
     width == 1 || width % 64 == 0
 }
 
@@ -116,6 +120,11 @@ impl Gemma4Bundle {
                 "  gemma4: batched prefill is unavailable for this load; using per-token prefill"
             );
             prefill_rows = 1;
+        }
+        if !cache_exact_width(prefill_rows) {
+            eprintln!(
+                "  gemma4: prefill width {prefill_rows} is not 1 or a multiple of 64; session cache off"
+            );
         }
         Self {
             eos_tok: config.eos_token,
@@ -462,7 +471,17 @@ impl hipfire_runtime::arch_model::ArchModel for Gemma4Bundle {
 
 #[cfg(test)]
 mod tests {
-    use super::{grid_boundaries, prefill_rows_for_arch, SESSION_STRIDE};
+    use super::{cache_exact_width, grid_boundaries, prefill_rows_for_arch, SESSION_STRIDE};
+
+    #[test]
+    fn session_cache_only_at_64_row_exact_widths() {
+        for width in [1, 64, 128, 192, 256] {
+            assert!(cache_exact_width(width), "{width}");
+        }
+        for width in [8, 32, 48, 96, 100] {
+            assert!(!cache_exact_width(width), "{width}");
+        }
+    }
 
     #[test]
     fn validated_arches_default_to_batched_prefill() {
