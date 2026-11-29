@@ -29,12 +29,30 @@
 //! is handed) must EXCEED the exact-law bar on at least one order, or the test
 //! has no power and fails. Seeded requests must replay exactly.
 //!
+//! ## The copy lane (slice B4)
+//!
+//! The same claim is checked with the n-gram copy lane armed on the route:
+//! `DsparkCopy` (DSpark body plus the lane: a copy hit takes the window, else
+//! the body drafts) and `CopyOnly` (no drafting body: a copy hit or one target
+//! row). The prompt is a 64-token path of the target's own law, so copy
+//! candidates (`n_match` 1, windows of up to `K + 1` rows) are often inside
+//! the target's top-k and often accepted, often not. The target verifies the
+//! copy windows through the batched-window seam (`set_batched_verify`; the
+//! fake forward implements `forward_window` / `publish_window`), so the lazy
+//! `p` rows come from one window and the rejected tail is undone at publish.
+//! A copied token is drawn from no distribution: its proposal law is the point
+//! mass (`q = 1`). Planted controls that must FAIL the exact-law bar: the
+//! wrong penalty history, and window rows built from stale history (row `i`
+//! ignoring the candidates before it).
+//!
 //! ```sh
 //! cargo test --release -p hipfire-arch-inkling2 --test dspark_sampled_law -- --ignored --nocapture
 //! ```
 
 use hipfire_arch_inkling2::dspark_body::TAP_ROW;
+use hipfire_arch_inkling2::spec_target::verify_window::WindowRows;
 use hipfire_arch_inkling2::spec_target::{InklingSpecTarget, InklingTapForward};
+use hipfire_runtime::copy_lane::CopyLane;
 use hipfire_runtime::dspark_core::{
     new_dspark_committed_drafter, DraftPick, DraftResult, DsparkCommittedBody, DsparkTapSchema,
 };
@@ -185,6 +203,16 @@ struct FakeFwd {
     fed: Vec<u32>,
     last: Option<Vec<f32>>,
     eos_boost: f32,
+    /// Whether the forward owns a batched window (the copy arms).
+    windowed: bool,
+    /// Planted fault: window row `i` is built from the committed prefix and
+    /// its own token only, ignoring the window's earlier rows.
+    stale_rows: bool,
+    /// The open window: `(start, tokens)`.
+    window: Option<(usize, Vec<u32>)>,
+    /// Windows run / rows published, for the arms' coverage asserts.
+    windows_run: usize,
+    rows_published: usize,
 }
 
 impl InklingTapForward for FakeFwd {
@@ -221,8 +249,59 @@ impl InklingTapForward for FakeFwd {
         self.last.take()
     }
 
+    fn window_capable(&self) -> bool {
+        self.windowed
+    }
+
+    fn forward_window(
+        &mut self,
+        _gpu: &mut Gpu,
+        tokens: &[u32],
+        position: usize,
+        _taps: &GpuTensor,
+        want_logits: bool,
+    ) -> Result<WindowRows, String> {
+        assert!(self.window.is_none(), "a window is already open");
+        assert_eq!(
+            self.fed.len(),
+            position,
+            "window entry is the committed prefix"
+        );
+        let mut rows = WindowRows::default();
+        for i in 0..tokens.len() {
+            let mut hist = self.fed[..position].to_vec();
+            if self.stale_rows {
+                hist.push(tokens[i]);
+            } else {
+                hist.extend_from_slice(&tokens[..=i]);
+            }
+            let logits = target_logits(&hist, self.eos_boost);
+            rows.picks.push(argmax(&logits));
+            if want_logits {
+                rows.logits.push(logits);
+            }
+        }
+        self.window = Some((position, tokens.to_vec()));
+        self.windows_run += 1;
+        Ok(rows)
+    }
+
+    fn publish_window(&mut self, _gpu: &mut Gpu, keep: usize) -> Result<(), String> {
+        let (start, tokens) = self.window.take().ok_or("no open window")?;
+        self.fed.truncate(start);
+        self.fed.extend_from_slice(&tokens[..keep]);
+        self.rows_published += keep;
+        Ok(())
+    }
+
+    fn abort_window(&mut self, _gpu: &mut Gpu) -> Result<(), String> {
+        self.window = None;
+        Ok(())
+    }
+
     fn reset_state(&mut self, _gpu: &mut Gpu) -> Result<(), String> {
         self.fed.clear();
+        self.window = None;
         Ok(())
     }
 
@@ -241,6 +320,8 @@ struct FakeBody {
     schema: DsparkTapSchema,
     len: usize,
     eos_boost: f32,
+    /// `false`: the copy-only route (no drafting body).
+    drafts: bool,
 }
 
 impl DsparkCommittedBody for FakeBody {
@@ -252,6 +333,9 @@ impl DsparkCommittedBody for FakeBody {
     }
     fn proposal_capacity(&self) -> usize {
         K
+    }
+    fn can_draft(&self) -> bool {
+        self.drafts
     }
     fn committed_len(&self) -> usize {
         self.len
@@ -325,6 +409,7 @@ fn spec_request(
     gpu: &mut Gpu,
     drafter: &mut impl MtpDrafter,
     target: &mut InklingSpecTarget<FakeFwd>,
+    prompt: &[u32],
     sc: &Scenario,
     seed: u64,
     wrong_history: bool,
@@ -332,14 +417,14 @@ fn spec_request(
     drafter.configure_request(sc.request(seed));
     let never = || false;
     let first = match drafter
-        .mtp_prefill(gpu, target, &PROMPT, &PROMPT, 0, false, &never)
+        .mtp_prefill(gpu, target, prompt, prompt, 0, false, &never)
         .expect("prefill")
     {
         PrefillOutcome::Ready { first_token } => first_token,
         PrefillOutcome::Aborted => unreachable!("never aborted"),
     };
     let mut emitted = vec![first];
-    let mut position = PROMPT.len();
+    let mut position = prompt.len();
     while emitted.len() < DEPTH && *emitted.last().unwrap() != EOS {
         let seed_tok = *emitted.last().unwrap();
         let history = if wrong_history {
@@ -362,9 +447,9 @@ fn spec_request(
 }
 
 /// The AR sampler's request: `sample_cpu` over the whole conversation.
-fn ar_request(sc: &Scenario) -> Seq {
+fn ar_request(prompt: &[u32], sc: &Scenario) -> Seq {
     let cfg = naive_target_sampler(&sc.request(1));
-    let mut conv: Vec<u32> = PROMPT.to_vec();
+    let mut conv: Vec<u32> = prompt.to_vec();
     let mut out = Vec::new();
     while out.len() < DEPTH {
         let mut logits = target_logits(&conv, sc.eos_boost);
@@ -381,7 +466,7 @@ fn ar_request(sc: &Scenario) -> Seq {
 /// The exact law of the first `DEPTH` tokens of AR, by enumeration of
 /// `build_from_logits` over `apply_logit_policy_cpu` rows (the distribution
 /// `sample_cpu` draws from).
-fn ar_exact(sc: &Scenario) -> Law {
+fn ar_exact(prompt: &[u32], sc: &Scenario) -> Law {
     let req = sc.request(1);
     let cfg = naive_target_sampler(&req);
     let spec = SampleSpec::cpu_ar(req.temp, req.top_p, req.top_k, req.min_p);
@@ -412,7 +497,7 @@ fn ar_exact(sc: &Scenario) -> Law {
             conv.pop();
         }
     }
-    let mut conv = PROMPT.to_vec();
+    let mut conv = prompt.to_vec();
     rec(&mut conv, &mut Vec::new(), 1.0, sc, &cfg, spec, &mut out);
     out
 }
@@ -460,8 +545,49 @@ fn bar_two_sample(n: usize) -> f64 {
     3.0 * std::f64::consts::SQRT_2 * expected_tv(n)
 }
 
-fn make_drafter(eos_boost: f32) -> hipfire_runtime::dspark_core::DsparkDrafter {
-    new_dspark_committed_drafter(
+/// The routes under law test: the DSpark body alone (A4), the DSpark body with
+/// the copy lane (a copy hit wins, else the body drafts), and the copy-only
+/// route (a copy hit, else one target row).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Arm {
+    Dspark,
+    DsparkCopy,
+    CopyOnly,
+}
+
+impl Arm {
+    fn name(self) -> &'static str {
+        match self {
+            Arm::Dspark => "dspark",
+            Arm::DsparkCopy => "dspark+copy",
+            Arm::CopyOnly => "copy-only",
+        }
+    }
+
+    fn prompt(self) -> Vec<u32> {
+        match self {
+            Arm::Dspark => PROMPT.to_vec(),
+            _ => copy_prompt(),
+        }
+    }
+}
+
+/// A 64-token path of the target's own law (rank `mix(t) % 4` of the top 4 at
+/// each step): copy candidates drawn from it are often inside the target's
+/// support, so a copy window accepts some rows and rejects others.
+fn copy_prompt() -> Vec<u32> {
+    let mut conv: Vec<u32> = PROMPT.to_vec();
+    for t in 0..58u64 {
+        let logits = target_logits(&conv, 0.0);
+        let mut order: Vec<usize> = (0..V).collect();
+        order.sort_by(|&a, &b| logits[b].partial_cmp(&logits[a]).unwrap().then(a.cmp(&b)));
+        conv.push(order[(mix(t + 77) % TOP_K as u64) as usize] as u32);
+    }
+    conv
+}
+
+fn make_drafter(eos_boost: f32, arm: Arm) -> hipfire_runtime::dspark_core::DsparkDrafter {
+    let drafter = new_dspark_committed_drafter(
         Box::new(FakeBody {
             schema: DsparkTapSchema {
                 taps: vec![5, 23, 41, 48],
@@ -469,50 +595,82 @@ fn make_drafter(eos_boost: f32) -> hipfire_runtime::dspark_core::DsparkDrafter {
             },
             len: 0,
             eos_boost,
+            drafts: arm != Arm::CopyOnly,
         }),
         1 << 20,
-    )
+    );
+    match arm {
+        Arm::Dspark => drafter,
+        // n_match 1 so a short prompt offers copy hits at almost every window.
+        _ => drafter
+            .with_copy_lane(CopyLane::new((1, 1, 63), K + 1).expect("copy lane"))
+            .expect("copy lane on the committed binding"),
+    }
 }
 
-fn make_target(eos_boost: f32) -> InklingSpecTarget<FakeFwd> {
+fn make_target(eos_boost: f32, arm: Arm) -> InklingSpecTarget<FakeFwd> {
     InklingSpecTarget::new(FakeFwd {
         fed: Vec::new(),
         last: None,
         eos_boost,
+        windowed: arm != Arm::Dspark,
+        stale_rows: false,
+        window: None,
+        windows_run: 0,
+        rows_published: 0,
     })
 }
 
-#[test]
-#[ignore = "needs a GPU"]
-fn sampled_stream_has_the_ar_law() {
-    let mut gpu = Gpu::init().expect("gpu init");
+/// The law claim of one arm: the first `DEPTH` tokens of the speculative
+/// stream have AR's law under every scenario.
+fn law_of_arm(gpu: &mut Gpu, arm: Arm) {
     println!(
-        "[law] arch={} N={N} K={K} depth={DEPTH} top_k={TOP_K}",
-        gpu.arch
+        "[law] arch={} arm={} N={N} K={K} depth={DEPTH} top_k={TOP_K}",
+        gpu.arch,
+        arm.name()
     );
+    let prompt = arm.prompt();
     for sc in SCENARIOS {
-        let exact = ar_exact(&sc);
+        let exact = ar_exact(&prompt, &sc);
         let total: f64 = exact.values().sum();
         assert!((total - 1.0).abs() < 1e-4, "exact law mass {total}");
-        let mut drafter = make_drafter(sc.eos_boost);
-        let mut target = make_target(sc.eos_boost);
+        let mut drafter = make_drafter(sc.eos_boost, arm);
+        let mut target = make_target(sc.eos_boost, arm);
 
         let spec_seqs: Vec<Seq> = (0..N)
             .map(|i| {
                 spec_request(
-                    &mut gpu,
+                    gpu,
                     &mut drafter,
                     &mut target,
+                    &prompt,
                     &sc,
                     1_000 + i as u64,
                     false,
                 )
             })
             .collect();
+        if arm != Arm::Dspark {
+            // The lane did its work: windows ran through the batched seam and
+            // rows were published (a copy-armed arm that never proposed would
+            // prove nothing).
+            let fwd = target.forward();
+            println!(
+                "[law]   windows run {} rows published {}",
+                fwd.windows_run, fwd.rows_published
+            );
+            assert!(
+                fwd.windows_run > N / 20,
+                "{}: the copy lane took only {} windows in {N} requests",
+                sc.name,
+                fwd.windows_run
+            );
+            assert!(fwd.rows_published > fwd.windows_run, "no copy row accepted");
+        }
         // One seeding, then N consecutive requests: AR's own stream (a reseed
         // per request would sample the first xorshift outputs of nearby seeds).
         hipfire_runtime::llama::reset_cpu_sampler_rng(0x5EED_0001);
-        let ar_seqs: Vec<Seq> = (0..N).map(|_| ar_request(&sc)).collect();
+        let ar_seqs: Vec<Seq> = (0..N).map(|_| ar_request(&prompt, &sc)).collect();
         let spec_law = counts(&spec_seqs);
         let ar_law = counts(&ar_seqs);
 
@@ -549,36 +707,66 @@ fn sampled_stream_has_the_ar_law() {
     }
 }
 
-/// The planted control: the same pipeline with a wrong penalty history must
-/// FAIL the exact-law bar, or the bar above proves nothing.
 #[test]
 #[ignore = "needs a GPU"]
-fn planted_wrong_history_fails_the_bar() {
+fn sampled_stream_has_the_ar_law() {
     let mut gpu = Gpu::init().expect("gpu init");
+    law_of_arm(&mut gpu, Arm::Dspark);
+}
+
+/// Slice B4: the DSpark route with the copy lane armed (copy hit wins, else
+/// the body drafts); copy windows verify through the batched window.
+#[test]
+#[ignore = "needs a GPU"]
+fn copy_armed_dspark_stream_has_the_ar_law() {
+    let mut gpu = Gpu::init().expect("gpu init");
+    law_of_arm(&mut gpu, Arm::DsparkCopy);
+}
+
+/// Slice B4: the copy-only route (no drafting body; a window without a copy
+/// hit is one target row).
+#[test]
+#[ignore = "needs a GPU"]
+fn copy_only_stream_has_the_ar_law() {
+    let mut gpu = Gpu::init().expect("gpu init");
+    law_of_arm(&mut gpu, Arm::CopyOnly);
+}
+
+/// The planted control: the same pipeline with a wrong penalty history must
+/// FAIL the exact-law bar, or the bar above proves nothing. On the copy arms
+/// the control also plants stale window rows (each row ignoring the candidates
+/// before it), a fault only the copy windows can have.
+fn planted_control(gpu: &mut Gpu, arm: Arm, stale_rows: bool, wrong_history: bool) {
     let sc = SCENARIOS[1];
-    let exact = ar_exact(&sc);
-    let unpenalized = ar_exact(&Scenario {
-        repeat_penalty: 1.0,
-        repeat_window: 0,
-        presence: 0.0,
-        frequency: 0.0,
-        ..sc
-    });
+    let prompt = arm.prompt();
+    let exact = ar_exact(&prompt, &sc);
+    let unpenalized = ar_exact(
+        &prompt,
+        &Scenario {
+            repeat_penalty: 1.0,
+            repeat_window: 0,
+            presence: 0.0,
+            frequency: 0.0,
+            ..sc
+        },
+    );
     println!(
         "[control] the penalties move the exact 2-token law by TV {:.4}",
         tv(&prefix_law(&exact, 2), &prefix_law(&unpenalized, 2))
     );
-    let mut drafter = make_drafter(sc.eos_boost);
-    let mut target = make_target(sc.eos_boost);
+    let mut drafter = make_drafter(sc.eos_boost, arm);
+    let mut target = make_target(sc.eos_boost, arm);
+    target.forward().stale_rows = stale_rows;
     let seqs: Vec<Seq> = (0..N)
         .map(|i| {
             spec_request(
-                &mut gpu,
+                gpu,
                 &mut drafter,
                 &mut target,
+                &prompt,
                 &sc,
                 1_000 + i as u64,
-                true,
+                wrong_history,
             )
         })
         .collect();
@@ -587,15 +775,37 @@ fn planted_wrong_history_fails_the_bar() {
     for n in 1..=DEPTH {
         let d = tv(&prefix_law(&law, n), &prefix_law(&exact, n));
         println!(
-            "[control] wrong history n={n}: TV(spec,exact)={d:.4} (bar {:.4})",
+            "[control] {} stale_rows={stale_rows} wrong_history={wrong_history} n={n}: TV(spec,exact)={d:.4} (bar {:.4})",
+            arm.name(),
             bar_exact(n)
         );
         exceeded |= d > bar_exact(n);
     }
     assert!(
         exceeded,
-        "the wrong-history control stayed inside the bar: the test has no power"
+        "the planted control ({} stale_rows={stale_rows} wrong_history={wrong_history}) stayed inside the bar: the test has no power",
+        arm.name()
     );
+}
+
+#[test]
+#[ignore = "needs a GPU"]
+fn planted_wrong_history_fails_the_bar() {
+    let mut gpu = Gpu::init().expect("gpu init");
+    planted_control(&mut gpu, Arm::Dspark, false, true);
+    planted_control(&mut gpu, Arm::DsparkCopy, false, true);
+    planted_control(&mut gpu, Arm::CopyOnly, false, true);
+}
+
+/// A copy window whose rows ignore the candidates before them (the fault a
+/// batched window can have and a walk cannot) must break the law of the
+/// copy-armed routes.
+#[test]
+#[ignore = "needs a GPU"]
+fn planted_stale_window_rows_fail_the_bar() {
+    let mut gpu = Gpu::init().expect("gpu init");
+    planted_control(&mut gpu, Arm::DsparkCopy, true, false);
+    planted_control(&mut gpu, Arm::CopyOnly, true, false);
 }
 
 /// Seeded requests replay exactly, run to run; another seed draws differently.
@@ -603,22 +813,148 @@ fn planted_wrong_history_fails_the_bar() {
 #[ignore = "needs a GPU"]
 fn seeded_requests_are_reproducible() {
     let mut gpu = Gpu::init().expect("gpu init");
-    for sc in SCENARIOS {
-        let mut drafter = make_drafter(sc.eos_boost);
-        let mut target = make_target(sc.eos_boost);
-        let mut run = |seed: u64| -> Vec<Seq> {
-            (0..400)
-                .map(|i| spec_request(&mut gpu, &mut drafter, &mut target, &sc, seed + i, false))
-                .collect()
+    for arm in [Arm::Dspark, Arm::DsparkCopy, Arm::CopyOnly] {
+        let prompt = arm.prompt();
+        for sc in SCENARIOS {
+            let mut drafter = make_drafter(sc.eos_boost, arm);
+            let mut target = make_target(sc.eos_boost, arm);
+            let mut run = |seed: u64| -> Vec<Seq> {
+                (0..400)
+                    .map(|i| {
+                        spec_request(
+                            &mut gpu,
+                            &mut drafter,
+                            &mut target,
+                            &prompt,
+                            &sc,
+                            seed + i,
+                            false,
+                        )
+                    })
+                    .collect()
+            };
+            let a = run(42);
+            let b = run(42);
+            let c = run(43);
+            assert_eq!(a, b, "{} {}: same seeds must replay", arm.name(), sc.name);
+            assert_ne!(
+                a,
+                c,
+                "{} {}: another seed range must draw differently",
+                arm.name(),
+                sc.name
+            );
+        }
+    }
+}
+
+/// Greedy: the copy-armed stream is AR's byte for byte, a window with a
+/// rejected copy tail leaves the target exactly as if it had never run it
+/// (the fake forward's committed prefix is checked after every request), and
+/// the copy index never records a candidate.
+#[test]
+#[ignore = "needs a GPU"]
+fn greedy_copy_stream_is_ar_and_leaves_no_trace() {
+    let mut gpu = Gpu::init().expect("gpu init");
+    for arm in [Arm::DsparkCopy, Arm::CopyOnly] {
+        let prompt = arm.prompt();
+        let greedy = Scenario {
+            name: "greedy",
+            temp: 0.0,
+            top_p: 1.0,
+            repeat_penalty: 1.0,
+            repeat_window: 0,
+            presence: 0.0,
+            frequency: 0.0,
+            eos_boost: 0.0,
         };
-        let a = run(42);
-        let b = run(42);
-        let c = run(43);
-        assert_eq!(a, b, "{}: same seeds must replay", sc.name);
-        assert_ne!(
-            a, c,
-            "{}: another seed range must draw differently",
-            sc.name
+        let mut drafter = make_drafter(0.0, arm);
+        let mut target = make_target(0.0, arm);
+        let (mut tot_windows, mut tot_drafts, mut tot_accepted) = (0usize, 0usize, 0usize);
+        for round in 0..6u64 {
+            let want_len = 40 + 11 * round as usize;
+            drafter.configure_request(greedy.request(round));
+            let never = || false;
+            let first = match drafter
+                .mtp_prefill(&mut gpu, &mut target, &prompt, &prompt, 0, false, &never)
+                .expect("prefill")
+            {
+                PrefillOutcome::Ready { first_token } => first_token,
+                PrefillOutcome::Aborted => unreachable!(),
+            };
+            let mut emitted = vec![first];
+            let mut position = prompt.len();
+            while emitted.len() < want_len && *emitted.last().unwrap() != EOS {
+                let seed_tok = *emitted.last().unwrap();
+                let w = drafter
+                    .mtp_step(
+                        &mut gpu,
+                        &mut target,
+                        position,
+                        seed_tok,
+                        &emitted,
+                        K,
+                        EOS,
+                        None,
+                    )
+                    .expect("window");
+                position += w.committed.len();
+                emitted.extend_from_slice(&w.committed);
+            }
+            // AR's greedy chain.
+            let mut conv = prompt.clone();
+            let mut ar = Vec::new();
+            while ar.len() < emitted.len() {
+                let t = argmax(&target_logits(&conv, 0.0));
+                conv.push(t);
+                ar.push(t);
+            }
+            assert_eq!(
+                emitted,
+                ar,
+                "{} round {round}: greedy stream is AR's",
+                arm.name()
+            );
+            // The target consumed exactly the rows before the pending seed (a
+            // stream that ended on EOS may or may not have consumed the EOS row).
+            if *emitted.last().unwrap() != EOS {
+                assert_eq!(
+                    target.forward().fed,
+                    conv[..prompt.len() + emitted.len() - 1].to_vec(),
+                    "{} round {round}: the committed prefix is AR's (no rejected row left)",
+                    arm.name()
+                );
+            }
+            // The copy index holds prompt ++ emitted only.
+            let lane = drafter.request_stats();
+            assert!(lane.mtp_ngram, "lane armed");
+            println!(
+                "[greedy] {} round {round}: tokens {} copy windows {} proposed {} accepted {} dspark windows {} ar windows {}",
+                arm.name(),
+                emitted.len(),
+                lane.ngram_mod_windows,
+                lane.ngram_mod_drafts,
+                lane.ngram_mod_accepted,
+                lane.mtp_windows,
+                lane.ar_windows
+            );
+            tot_windows += lane.ngram_mod_windows;
+            tot_drafts += lane.ngram_mod_drafts;
+            tot_accepted += lane.ngram_mod_accepted;
+            if arm == Arm::CopyOnly {
+                assert_eq!(lane.mtp_windows, 0, "a copy-only route never drafts");
+            }
+        }
+        assert!(tot_windows > 0, "{}: no copy window ran", arm.name());
+        assert!(
+            tot_accepted > 0,
+            "{}: no copy candidate was accepted",
+            arm.name()
+        );
+        assert!(
+            tot_drafts > tot_accepted,
+            "{}: no copy candidate was rejected: the rewind is unexercised",
+            arm.name()
         );
     }
 }

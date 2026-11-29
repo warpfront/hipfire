@@ -10,8 +10,13 @@
 //!
 //! The arms (each in its own scratch directory of symlinks, never beside the
 //! artifacts):
-//!   - `--spec mtp` / `--spec dspark` with no sidecar: refused, naming the path;
-//!   - the paired sidecar under another name (renamed): refused as missing;
+//!   - `--spec dspark` with no sidecar: refused, naming the path; `--spec mtp`
+//!     with no sidecar is the copy-only route (slice B4) and is admitted while
+//!     `speculation.mtp_ngram_copy` is not an explicit `off` (the load, which
+//!     knows its GPU, decides; `--spec mtp` with the lane off is refused,
+//!     naming the path);
+//!   - the paired sidecar under another name (renamed): refused as missing
+//!     (`--spec dspark`);
 //!   - another trunk's sidecar under the paired name (mismatched): refused by
 //!     the pin / digest check;
 //!   - the paired sidecar: admitted;
@@ -89,7 +94,15 @@ fn dspark_on() -> SpecLoadCfg {
 fn missing_sidecar_is_refused_before_anything_loads() {
     let trunk = env_path("INKLING2_SPEC_TRUNK");
     let dir = scratch("missing", &trunk, None);
-    for spec in [mtp_on(), dspark_on()] {
+    let mut strict = vec![dspark_on()];
+    // `--spec mtp` without a sidecar is the copy-only route unless the lane is
+    // explicitly off.
+    if hipfire_config::mtp_ngram_copy_off() {
+        strict.push(mtp_on());
+    } else {
+        admit(&dir, mtp_on()).expect("`--spec mtp` without a sidecar admits the copy-only route");
+    }
+    for spec in strict {
         let error = admit(&dir, spec).expect_err("a missing sidecar must refuse");
         assert!(
             error.contains("inkling2-mini-xts-c-dspark.hfq") && error.contains("sidecar"),
@@ -110,7 +123,7 @@ fn renamed_sidecar_is_refused_as_missing() {
         "inkling2-mini-xts-c.mtp",
     ] {
         let dir = scratch("renamed", &trunk, Some((&sidecar, name)));
-        let error = admit(&dir, mtp_on()).expect_err(name);
+        let error = admit(&dir, dspark_on()).expect_err(name);
         assert!(
             error.contains("inkling2-mini-xts-c-dspark.hfq"),
             "{name}: {error}"
@@ -207,7 +220,7 @@ fn load_level_sidecar_failures_fail_before_any_allocation() {
             4096,
             KvBackendHints::without_device(),
             SourceAdmissionOptions {
-                spec: mtp_on(),
+                spec: dspark_on(),
                 ..SourceAdmissionOptions::default()
             },
         )
@@ -234,7 +247,7 @@ fn load_level_sidecar_failures_fail_before_any_allocation() {
             None,
             None,
             1,
-            mtp_on(),
+            dspark_on(),
             &mut gpu,
         );
         let error = match result {
