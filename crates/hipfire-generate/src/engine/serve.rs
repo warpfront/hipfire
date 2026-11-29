@@ -1086,7 +1086,9 @@ fn log_resident_cancel(tag: u64) {
 /// tokens its turn committed (empty inside its prompt); `fed`: the rows its
 /// state ran. The state rewinds in a lane ([`park_cancelled`]); else a
 /// speculative target that keeps sessions keeps what it ran past the prompt
-/// live, as the legacy cancel does; else the resident state rolls back.
+/// live, as the legacy cancel does (the drafter is not reset there, so its
+/// AR-floor timing carries into the next request: draft efficiency only, ids
+/// unchanged); else the resident state rolls back.
 #[allow(clippy::too_many_arguments)]
 fn release_cancelled(
     state: &mut dyn ArchModel,
@@ -1142,7 +1144,9 @@ fn release_cancelled(
 /// ([`cancel_lane`]), so another conversation's turn on the resident state
 /// does not drop it. `None`: the park would keep nothing (no mark short of
 /// the prompt; checked before a record gives its lane up) or the state did
-/// not move, and the caller rolls it back.
+/// not move, and the caller rolls it back. A park the family refuses after
+/// `make_room` (its position check) has already freed the oldest record;
+/// no such refusal was observed (Loki HIPF-687 N2).
 #[allow(clippy::too_many_arguments)]
 fn park_cancelled(
     lanes: &mut dyn MeshLanes,
