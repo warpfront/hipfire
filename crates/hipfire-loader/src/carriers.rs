@@ -13273,7 +13273,7 @@ fn inkling2_note_spec_attached(
         |n| n.to_string_lossy().into_owned(),
     );
     eprintln!(
-        "[inkling2] speculation attached: route=mtp mechanism=dspark sidecar={name} K<=7, greedy interleaved verify (one shipped one-row forward per emitted token, first reject ends the window), mtp_measured_ar_floor=false"
+        "[inkling2] speculation attached: route=mtp mechanism=dspark sidecar={name} K<=7, interleaved verify: greedy exact, sampled by rejection (one shipped one-row forward per emitted token, first reject ends the window), mtp_measured_ar_floor=false"
     );
     eprintln!(
         "[inkling2] mechanism=dspark explicit route is slower than AR: every emitted token still costs one eager one-row forward and the window adds the draft; use it for exactness, `auto` keeps AR"
