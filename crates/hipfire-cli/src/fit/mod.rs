@@ -1665,7 +1665,7 @@ fn decode_plan(params: &Value, facts: &DecodeFacts<'_>) -> DecodePlan {
     .then_some("dspark");
     if mechanism.is_some() {
         reason.push_str(
-            "; mechanism=dspark (paired <stem>-dspark sidecar, K<=7, interleaved verify: greedy exact, sampled by rejection), mtp_measured_ar_floor=false: slower than AR, keeps the PM4 default on gfx1201/gfx1100 via the tapped tape (gfx1151 eager)",
+            "; mechanism=dspark (paired <stem>-dspark sidecar, K<=7, interleaved verify: greedy exact, sampled by rejection), mtp_measured_ar_floor=false: slower than AR, keeps the PM4 default on gfx1201/gfx1100 via the tapped tape (gfx1151 eager); with the n-gram copy lane armed (speculation.mtp_ngram_copy) a verbatim-copy hit takes the window through the exact batched verify, and `--spec mtp` without the sidecar runs that lane alone (mechanism=copy)",
         );
     }
     DecodePlan {

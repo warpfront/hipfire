@@ -735,6 +735,16 @@ pub trait SpecTarget {
     fn spec_tap_chunk_rows(&self, _gpu: &Gpu) -> usize {
         0
     }
+
+    /// Verify-engine hint for the NEXT verify window(s), set by a drafter
+    /// whose candidates are expected to be accepted in long runs (a verbatim
+    /// copy window): `true` lets a target that owns an exact batched N-row
+    /// engine verify the whole block in one pass instead of walking it row by
+    /// row; `false` (the state every window starts from) is the target's own
+    /// default engine. The hint never changes which rows are verified or what
+    /// they compute (the engine must be bitwise the default's), only what the
+    /// window costs. Default: ignored (a target with one engine).
+    fn set_batched_verify(&mut self, _on: bool) {}
 }
 
 /// Device destination of [`SpecTarget::spec_advance_taps_gpu`].

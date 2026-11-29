@@ -7565,14 +7565,27 @@ fn generate_inkling_spec(
                 .map(|s| s.counts.clone())
                 .unwrap_or_default();
             let c1 = s1.as_ref().map(|s| s.counts.clone()).unwrap_or_default();
+            // The mechanism that ran and what the copy lane did this turn
+            // (the drafter's own counters, reset at the turn's prefill).
+            let (mechanism, lane) = m
+                .speculator
+                .as_ref()
+                .map_or(("dspark", Default::default()), |s| {
+                    (s.name(), s.request_stats())
+                });
             eprintln!(
-                "[inkling2] turn decode route: speculation route=mtp mechanism=dspark interleaved-{} steps={generated} windows={windows} proposed={proposed} accepted={accepted} tau={:.3} settle={settle} tapped_rows={} pm4_replays={} pm4_record_steps={} pm4_warm_steps={} pm4_failed_steps={} eager={} pm4_sticky={:?}",
+                "[inkling2] turn decode route: speculation route=mtp mechanism={mechanism} {}-verify steps={generated} windows={windows} proposed={proposed} accepted={accepted} tau={:.3} copy_windows={} copy_proposed={} copy_accepted={} dspark_windows={} ar_windows={} settle={settle} tapped_rows={} pm4_replays={} pm4_record_steps={} pm4_warm_steps={} pm4_failed_steps={} eager={} pm4_sticky={:?}",
                 if request.temp > 0.0 { "sampled" } else { "greedy" },
                 if windows > 0 {
                     (accepted + windows) as f64 / windows as f64
                 } else {
                     0.0
                 },
+                lane.ngram_mod_windows,
+                lane.ngram_mod_drafts,
+                lane.ngram_mod_accepted,
+                lane.mtp_windows,
+                lane.ar_windows,
                 c1.tapped_steps - c0.tapped_steps,
                 c1.pm4_replays - c0.pm4_replays,
                 c1.pm4_record_steps - c0.pm4_record_steps,

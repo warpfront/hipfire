@@ -27,6 +27,7 @@ pub mod chatml;
 pub mod checkpoint_pool;
 pub mod config;
 pub mod coproc;
+pub mod copy_lane;
 #[cfg(feature = "deltanet")]
 pub mod cpu_router;
 pub mod device_mesh;

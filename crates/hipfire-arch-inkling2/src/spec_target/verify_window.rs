@@ -738,6 +738,28 @@ impl VerifyWindow {
         Ok(())
     }
 
+    /// Phase of the open ticket: `Some(true)` published (resolvable with
+    /// [`Self::finalize`], trimmable with [`Self::shrink_last`]), `Some(false)`
+    /// prepared or enqueued (resolve with [`Self::publish_prefix`] or
+    /// [`Self::abort`]), `None` no ticket.
+    pub fn open_published(&self) -> Option<bool> {
+        self.open
+            .as_ref()
+            .map(|o| matches!(o.phase, Phase::Published { .. }))
+    }
+
+    /// Drop the open ticket WITHOUT restoring anything and let the state run
+    /// ordinary forwards again. Only for a state about to be reset (a failed
+    /// request's guard teardown): the dirty ring slots and conv histories of
+    /// an unresolved window are not undone, so the committed prefix is
+    /// meaningless until the next `reset_session_state`.
+    pub fn force_close(&mut self, bundle: &mut Inkling2Bundle) {
+        if let Some(gs) = bundle.gpu_state.as_mut() {
+            gs.verify_open = false;
+        }
+        self.open = None;
+    }
+
     /// Resolve a published ticket: drop the undo journal and let ordinary
     /// forwards run. An unpublished ticket is an error (`abort` it).
     pub fn finalize(&mut self, bundle: &mut Inkling2Bundle) -> Result<(), String> {

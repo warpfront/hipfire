@@ -13159,16 +13159,113 @@ impl Carrier for MinimaxCarrier {
 
 // ─── Inkling2Carrier ─────────────────────────────────────────────────
 //
-// Speculation on arch 24 is the explicit paired DSpark head only: Inkling's
-// one draft head (`mtp.safetensors`) packed as the artifact-C sidecar
-// `<stem>-dspark.<ext>` beside the trunk. `--spec mtp` / `speculation.mtp = on`
-// and `--spec dspark` / `speculation.dspark = on` attach it (the route is named
-// mtp, the mechanism that runs is dspark); `auto` and `off` open no file
+// Speculation on arch 24 is the explicit route only: Inkling's one draft head
+// (`mtp.safetensors`) packed as the artifact-C sidecar `<stem>-dspark.<ext>`
+// beside the trunk, and the n-gram copy lane (`speculation.mtp_ngram_copy`,
+// triple 5/1/63, verified through the exact batched window). `--spec mtp` /
+// `speculation.mtp = on` and `--spec dspark` / `speculation.dspark = on` attach
+// the sidecar (the route is named mtp, the mechanism that runs is dspark); the
+// copy lane rides the same ask, per window a copy hit wins, else the DSpark
+// block, else one target row. `--spec mtp` with NO sidecar beside the trunk and
+// the copy lane armed is the copy-only route (mechanism=copy); `--spec dspark`
+// always needs the sidecar. `auto` and `off` open no file and arm nothing
 // (`MTP_MEASURED_AR_FLOOR = false`: no measured price beats AR).
 
 /// Whether the load explicitly asks for the Inkling draft head.
 pub(crate) fn inkling2_spec_requested(spec: &SpecLoadCfg) -> bool {
     spec.mtp == Some(true) || spec.dspark == Some(true)
+}
+
+/// What an explicit Inkling speculation ask attaches.
+pub(crate) enum Inkling2SpecPlan {
+    /// Nothing (`auto` / `off`).
+    Off,
+    /// The validated paired sidecar; the copy lane rides it when armed.
+    Dspark {
+        path: std::path::PathBuf,
+        weights: Box<hipfire_arch_inkling2::InklingDsparkWeights>,
+        copy: bool,
+    },
+    /// No sidecar, copy lane armed: the copy-only route.
+    CopyOnly,
+}
+
+/// Whether `speculation.mtp_ngram_copy` leaves the copy lane possible on
+/// SOME GPU (anything but an explicit `off`): the GPU-blind admission's test
+/// for a missing sidecar under `--spec mtp`. The load decides with the GPU.
+fn inkling2_copy_possible() -> bool {
+    !hipfire_config::mtp_ngram_copy_off()
+}
+
+/// The decision of an Inkling speculation ask, from what is on disk and
+/// whether the n-gram copy lane is armed: nothing (`auto` / `off`), the paired
+/// sidecar (the copy lane riding it when armed), the copy-only route, or a
+/// missing sidecar the ask cannot do without.
+#[derive(Debug, PartialEq, Eq)]
+enum Inkling2SpecAsk {
+    Off,
+    Dspark,
+    CopyOnly,
+    Missing,
+}
+
+/// `--spec dspark` always needs the paired sidecar; `--spec mtp` without one
+/// is the copy-only route when the copy lane is armed. A present sidecar is
+/// always attached (and validated by the caller).
+fn inkling2_spec_ask(
+    spec: &SpecLoadCfg,
+    sidecar_present: bool,
+    copy_armed: bool,
+) -> Inkling2SpecAsk {
+    if !inkling2_spec_requested(spec) {
+        Inkling2SpecAsk::Off
+    } else if sidecar_present {
+        Inkling2SpecAsk::Dspark
+    } else if spec.dspark != Some(true) && copy_armed {
+        Inkling2SpecAsk::CopyOnly
+    } else {
+        Inkling2SpecAsk::Missing
+    }
+}
+
+/// Resolve what the explicit ask attaches. `copy_armed`: the copy lane is
+/// armed for this GPU (`hipfire_config::mtp_ngram_copy_enabled_for_arch`).
+///
+/// * a sidecar beside the trunk is validated (an invalid one always fails the
+///   load) and attached, the copy lane riding it when armed;
+/// * no sidecar: `--spec dspark` fails; `--spec mtp` with the copy lane armed
+///   is the copy-only route, else it fails naming both fixes.
+///
+/// Read-only: nothing is allocated on the GPU, so every refusal leaves the
+/// process as it was.
+pub(crate) fn inkling2_spec_plan(
+    src: &ModelSource,
+    trunk_path: &str,
+    spec: &SpecLoadCfg,
+    copy_armed: bool,
+) -> Result<Inkling2SpecPlan, String> {
+    let sidecar = inkling2_dspark_sidecar_path(trunk_path);
+    match inkling2_spec_ask(spec, sidecar.is_ok(), copy_armed) {
+        Inkling2SpecAsk::Off => Ok(Inkling2SpecPlan::Off),
+        Inkling2SpecAsk::Dspark => {
+            let (path, weights) = inkling2_open_dspark(src, trunk_path)?;
+            Ok(Inkling2SpecPlan::Dspark {
+                path,
+                weights: Box::new(weights),
+                copy: copy_armed,
+            })
+        }
+        Inkling2SpecAsk::CopyOnly => {
+            if !matches!(src, ModelSource::Hfq(_)) {
+                return Err(
+                    "inkling2: speculation needs a single HFQ trunk (a safetensors directory has no paired DSpark sidecar)"
+                        .into(),
+                );
+            }
+            Ok(Inkling2SpecPlan::CopyOnly)
+        }
+        Inkling2SpecAsk::Missing => Err(sidecar.err().unwrap_or_default()),
+    }
 }
 
 /// The load-summary reason an Inkling load attaches no draft head.
@@ -13216,7 +13313,7 @@ pub(crate) fn inkling2_dspark_sidecar_path(trunk: &str) -> Result<std::path::Pat
         return Ok(found.clone());
     }
     Err(format!(
-        "inkling2: speculation (--spec mtp / dspark) needs the paired DSpark sidecar, expected `{}` beside the trunk; pull it, or turn speculation off to load Inkling-2-Mini",
+        "inkling2: speculation (--spec mtp / dspark) needs the paired DSpark sidecar, expected `{}` beside the trunk; pull it, turn speculation off, or (--spec mtp only) arm the n-gram copy lane (speculation.mtp_ngram_copy = on) for the copy-only route, to load Inkling-2-Mini",
         candidates
             .first()
             .map_or_else(|| format!("{trunk}-dspark"), |p| p.display().to_string())
@@ -13260,41 +13357,74 @@ pub(crate) fn inkling2_open_dspark(
     Ok((path, weights))
 }
 
-/// What an attached Inkling draft head means for the load, said once: the
-/// mechanism that runs, the missing floor, that the route loses to AR, and
-/// whether its one-row rows keep the retained PM4 default (tapped tape) or run
-/// eager.
+/// What an attached Inkling speculation route means for the load, said once:
+/// the mechanism that runs, the missing floor, that the route loses to AR on
+/// non-copy text, the copy lane when armed, and whether the one-row rows keep
+/// the retained PM4 default (tapped tape) or run eager.
 fn inkling2_note_spec_attached(
     bundle: &hipfire_arch_inkling2::Inkling2Bundle,
     gpu: &rdna_compute::Gpu,
-    sidecar: &std::path::Path,
+    sidecar: Option<&std::path::Path>,
+    copy: Option<(usize, usize, usize)>,
+    window_bytes: u64,
 ) {
-    let name = sidecar.file_name().map_or_else(
-        || sidecar.display().to_string(),
-        |n| n.to_string_lossy().into_owned(),
+    let name = sidecar.map(|sidecar| {
+        sidecar.file_name().map_or_else(
+            || sidecar.display().to_string(),
+            |n| n.to_string_lossy().into_owned(),
+        )
+    });
+    let lane = copy.map_or_else(
+        || "copy lane off".to_string(),
+        |(n_match, n_min, n_max)| {
+            format!(
+                "copy lane armed (triple {n_match}/{n_min}/{n_max}, windows of up to 8 rows through the exact batched verify, {} MiB journal arena)",
+                window_bytes >> 20
+            )
+        },
     );
-    eprintln!(
-        "[inkling2] speculation attached: route=mtp mechanism=dspark sidecar={name} K<=7, interleaved verify: greedy exact, sampled by rejection (one shipped one-row forward per emitted token, first reject ends the window), mtp_measured_ar_floor=false"
-    );
-    eprintln!(
-        "[inkling2] mechanism=dspark explicit route is slower than AR: every emitted token still costs one tapped one-row forward and the window adds the draft; use it for exactness, `auto` keeps AR"
-    );
+    match &name {
+        Some(name) => {
+            eprintln!(
+                "[inkling2] speculation attached: route=mtp mechanism=dspark sidecar={name} K<=7, {lane}; windows without a copy hit are interleaved: greedy exact, sampled by rejection (one shipped one-row forward per emitted token, first reject ends the window), mtp_measured_ar_floor=false"
+            );
+            eprintln!(
+                "[inkling2] mechanism=dspark explicit route is slower than AR on text without copy runs: every emitted token still costs one tapped one-row forward and the window adds the draft; use it for exactness, `auto` keeps AR"
+            );
+        }
+        None => {
+            eprintln!(
+                "[inkling2] speculation attached: route=mtp mechanism=copy (no DSpark sidecar beside the trunk), {lane}; windows without a copy hit are one tapped one-row target step: greedy exact, sampled by rejection with point-mass proposals, mtp_measured_ar_floor=false"
+            );
+            eprintln!(
+                "[inkling2] mechanism=copy gains on text that repeats its context (code edits, quotes); on novel text it pays the tapped one-row step's overhead over plain AR; `auto` keeps AR"
+            );
+        }
+    }
     if hipfire_arch_inkling2::retained_tapped_qualified(bundle, gpu) {
         eprintln!(
-            "[inkling2] retained PM4 default kept with the drafter attached: the one-row rows run the tapped PM4 tape (inkling2_redline_default, tapped identity qualified on {}); plain-AR requests keep their own tape",
+            "[inkling2] retained PM4 default kept with the speculation route attached: the one-row rows run the tapped PM4 tape (inkling2_redline_default, tapped identity qualified on {}); plain-AR requests keep their own tape",
             gpu.arch
         );
     } else {
         eprintln!(
-            "[inkling2] retained PM4 default not applicable with the drafter attached on {}: the one-row rows run eager (the tapped PM4 identity is qualified on gfx1201 and gfx1100 only)",
+            "[inkling2] retained PM4 default not applicable with the speculation route attached on {}: the one-row rows run eager (the tapped PM4 identity is qualified on gfx1201 and gfx1100 only)",
             gpu.arch
         );
     }
+    let lane_summary = copy.map_or_else(String::new, |(n_match, n_min, n_max)| {
+        format!(", copy lane {n_match}/{n_min}/{n_max} (point-mass q, request-local index, exact batched window)")
+    });
     hipfire_config::load_summary::note(
         hipfire_config::load_summary::Facet::SpecOn,
-        format!(
-            "mtp route, mechanism=dspark ({name}), K<=7 interleaved (greedy exact, sampled by rejection), mtp_measured_ar_floor=false, slower than AR"
-        ),
+        match &name {
+            Some(name) => format!(
+                "mtp route, mechanism=dspark ({name}), K<=7 interleaved (greedy exact, sampled by rejection){lane_summary}, mtp_measured_ar_floor=false, slower than AR on text without copy runs"
+            ),
+            None => format!(
+                "mtp route, mechanism=copy (no sidecar){lane_summary}, mtp_measured_ar_floor=false, gains only on text that repeats its context"
+            ),
+        },
     );
 }
 
@@ -13335,7 +13465,26 @@ impl Carrier for Inkling2Carrier {
     ) -> Result<(), String> {
         self.admit_options(draft_path, options)?;
         if inkling2_spec_requested(&options.spec) {
-            inkling2_open_dspark(source, path)?;
+            // The GPU is not known here: a missing sidecar under `--spec mtp`
+            // is admitted while the copy lane may arm on some GPU (the load,
+            // which knows its GPU, makes the final call); an invalid one always
+            // fails.
+            let sidecar = inkling2_dspark_sidecar_path(path);
+            match inkling2_spec_ask(&options.spec, sidecar.is_ok(), inkling2_copy_possible()) {
+                Inkling2SpecAsk::Dspark => {
+                    inkling2_open_dspark(source, path)?;
+                }
+                Inkling2SpecAsk::CopyOnly => {
+                    if !matches!(source, ModelSource::Hfq(_)) {
+                        return Err(
+                            "inkling2: speculation needs a single HFQ trunk (a safetensors directory has no paired DSpark sidecar)"
+                                .into(),
+                        );
+                    }
+                }
+                Inkling2SpecAsk::Missing => return Err(sidecar.err().unwrap_or_default()),
+                Inkling2SpecAsk::Off => {}
+            }
         }
         Ok(())
     }
@@ -13407,19 +13556,24 @@ impl Carrier for Inkling2Carrier {
             expert_count_override: ctx.deepseek4_experts_per_token.is_some(),
         };
         self.admit_options(ctx.draft_path, options)?;
-        // The explicit DSpark head is validated against this trunk file BEFORE
-        // any weight is uploaded: a missing, foreign or renamed sidecar fails
-        // the load with nothing allocated. `auto` / `off` open no file.
-        let sidecar = if inkling2_spec_requested(&ctx.spec) {
-            Some(inkling2_open_dspark(&src, ctx.path)?)
-        } else {
+        // The explicit route is resolved against this trunk file BEFORE any
+        // weight is uploaded: a foreign or renamed sidecar fails the load with
+        // nothing allocated, and so does a missing one unless `--spec mtp` runs
+        // copy-only (copy lane armed on this GPU). `auto` / `off` open no file
+        // and arm nothing.
+        let copy_armed = inkling2_spec_requested(&ctx.spec)
+            && hipfire_config::mtp_ngram_copy_enabled_for_arch(
+                hipfire_arch_inkling2::ARCH_ID,
+                &ctx.gpu.arch,
+            );
+        let plan = inkling2_spec_plan(&src, ctx.path, &ctx.spec, copy_armed)?;
+        if matches!(plan, Inkling2SpecPlan::Off) {
             hipfire_config::load_summary::note(
                 hipfire_config::load_summary::Facet::SpecOff,
                 inkling2_spec_off_note(&ctx.spec),
             );
-            None
-        };
-        let bundle = hipfire_arch_inkling2::load_inkling2_bundle(src, ctx)?;
+        }
+        let mut bundle = hipfire_arch_inkling2::load_inkling2_bundle(src, ctx)?;
         // Load summary states the route that actually runs: F16 KV whatever
         // the requested mode and the prefill route (blocked at the rung the
         // load's VRAM admitted, or one prompt row per forward where the
@@ -13440,27 +13594,52 @@ impl Carrier for Inkling2Carrier {
                 "single-row (one prompt token per forward, no chunking)".to_string()
             },
         );
-        // The paired DSpark head, built over the loaded trunk (its body borrows
+        // The explicit route, built over the loaded trunk (a DSpark body borrows
         // the trunk's unembed / embed norm / embedding: `unload_model` frees the
         // speculator before the bundle). A build refusal frees the bundle: the
         // load fails with nothing resident.
-        let speculator = match sidecar {
-            None => None,
-            Some((sidecar_path, weights)) => {
-                match crate::spec_build::build_inkling2_speculator(
-                    ctx.gpu,
-                    &weights,
-                    &bundle,
-                    ctx.max_seq,
-                ) {
-                    Ok(speculator) => {
-                        inkling2_note_spec_attached(&bundle, ctx.gpu, &sidecar_path);
-                        Some(speculator)
-                    }
-                    Err(error) => {
-                        hipfire_runtime::arch_model::ArchModel::free_gpu(Box::new(bundle), ctx.gpu);
-                        return Err(error);
-                    }
+        let copy_triple = hipfire_config::ngram_mod_triple_for_arch(
+            hipfire_arch_inkling2::ARCH_ID,
+            &ctx.gpu.arch,
+        );
+        let (sidecar_path, sidecar_weights, copy) = match &plan {
+            Inkling2SpecPlan::Off => (None, None, None),
+            Inkling2SpecPlan::Dspark {
+                path,
+                weights,
+                copy,
+            } => (
+                Some(path.as_path()),
+                Some(weights.as_ref()),
+                copy.then_some(copy_triple),
+            ),
+            Inkling2SpecPlan::CopyOnly => (None, None, Some(copy_triple)),
+        };
+        let speculator = if matches!(plan, Inkling2SpecPlan::Off) {
+            None
+        } else {
+            match crate::spec_build::build_inkling2_speculator(
+                ctx.gpu,
+                sidecar_weights,
+                &mut bundle,
+                ctx.max_seq,
+                copy,
+            ) {
+                Ok(speculator) => {
+                    let window_bytes = bundle
+                        .gpu_state
+                        .as_ref()
+                        .and_then(|gs| gs.spec_window.as_ref())
+                        .map_or(
+                            0,
+                            hipfire_arch_inkling2::spec_target::verify_window::VerifyWindow::bytes,
+                        );
+                    inkling2_note_spec_attached(&bundle, ctx.gpu, sidecar_path, copy, window_bytes);
+                    Some(speculator)
+                }
+                Err(error) => {
+                    hipfire_runtime::arch_model::ArchModel::free_gpu(Box::new(bundle), ctx.gpu);
+                    return Err(error);
                 }
             }
         };
@@ -19535,6 +19714,49 @@ mod inkling2_spec_tests {
             spec,
             ..SourceAdmissionOptions::default()
         }
+    }
+
+    #[test]
+    fn spec_ask_resolves_sidecar_copy_only_and_refusals() {
+        let cfg = |mtp, dspark| SpecLoadCfg {
+            mtp,
+            dspark,
+            ..SpecLoadCfg::default()
+        };
+        let mtp = cfg(Some(true), Some(false)); // `--spec mtp`
+        let dspark = cfg(Some(false), Some(true)); // `--spec dspark`
+        let auto = cfg(None, None);
+        let off = cfg(Some(false), Some(false));
+        for copy in [false, true] {
+            // `auto` / `off` open nothing and arm nothing, whatever is on disk.
+            for sidecar in [false, true] {
+                assert_eq!(
+                    inkling2_spec_ask(&auto, sidecar, copy),
+                    Inkling2SpecAsk::Off
+                );
+                assert_eq!(inkling2_spec_ask(&off, sidecar, copy), Inkling2SpecAsk::Off);
+            }
+            // A sidecar beside the trunk is always the DSpark mechanism.
+            assert_eq!(inkling2_spec_ask(&mtp, true, copy), Inkling2SpecAsk::Dspark);
+            assert_eq!(
+                inkling2_spec_ask(&dspark, true, copy),
+                Inkling2SpecAsk::Dspark
+            );
+            // `--spec dspark` never runs without its sidecar.
+            assert_eq!(
+                inkling2_spec_ask(&dspark, false, copy),
+                Inkling2SpecAsk::Missing
+            );
+        }
+        // `--spec mtp` without a sidecar: the copy-only route iff the lane is armed.
+        assert_eq!(
+            inkling2_spec_ask(&mtp, false, true),
+            Inkling2SpecAsk::CopyOnly
+        );
+        assert_eq!(
+            inkling2_spec_ask(&mtp, false, false),
+            Inkling2SpecAsk::Missing
+        );
     }
 
     #[test]

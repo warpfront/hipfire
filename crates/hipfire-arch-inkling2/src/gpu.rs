@@ -1214,6 +1214,13 @@ pub struct Inkling2GpuState {
     /// owned by the open ticket, so every ordinary forward and every reset is
     /// refused until the ticket resolves.
     pub verify_open: bool,
+    /// The exact batched verify window's journal arena
+    /// ([`crate::spec_target::verify_window::VerifyWindow`]), allocated only
+    /// when the explicit speculation route arms the n-gram copy lane
+    /// ([`crate::spec_target::attach_copy_window`]) and freed with the state.
+    /// A request's spec target moves it out for the request and back at its
+    /// end.
+    pub spec_window: Option<crate::spec_target::verify_window::VerifyWindow>,
 }
 
 /// Device memory a load keeps free past its KV state: the blocked prefill's
@@ -1468,6 +1475,7 @@ impl Inkling2GpuState {
             decode_arena: None,
             decode_serve: None,
             verify_open: false,
+            spec_window: None,
         })
     }
 
@@ -1526,6 +1534,9 @@ impl Inkling2GpuState {
         }
         if let Some(a) = self.decode_arena {
             a.free(gpu);
+        }
+        if let Some(w) = self.spec_window {
+            w.free(gpu);
         }
     }
 

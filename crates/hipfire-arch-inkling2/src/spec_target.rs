@@ -18,21 +18,30 @@
 //! bundle's blocked prefill and eager one-row decode with taps), borrowed for a
 //! request through [`InklingSlotGuard`].
 //!
-//! [`verify_window`] is the batched verify transaction (ticket, per-row C1
-//! window, `publish_prefix`, `abort`, `shrink_last`). No route selects it: the
-//! explicit route above stays interleaved until a width has a measured price
-//! below it.
+//! [`verify_window`] is the batched verify transaction (ticket, exact N-row
+//! window engine, `publish_prefix`, `abort`, `shrink_last`). The walk above is
+//! the default engine of every window. A window whose drafter hints
+//! [`SpecTarget::set_batched_verify`] (the n-gram copy lane: candidates copied
+//! verbatim, expected to be accepted in long runs) takes the batched window
+//! instead when the load attached one ([`attach_copy_window`]): one exact
+//! N-row pass over the seed and every candidate, then `publish_prefix` keeps
+//! the accepted prefix (the rejected tail is undone from the journal, so the
+//! target state is that of never having run it). Every row is bitwise the
+//! walk's row, so the two engines emit the same ids.
 
 pub mod verify_window;
 
 use crate::arch_model::Inkling2Bundle;
 use crate::decode_serve::forward_plain_ar_gpu_taps;
 use crate::dspark_body::{TAP_ROW, TAP_VISITS};
-use crate::gpu_prefill::{forward_prefill_gpu_taps, prefill_chunk_rows, PrefillLogits};
+use crate::gpu_prefill::{
+    forward_prefill_gpu_taps, prefill_chunk_rows, PrefillLogits, WindowSites,
+};
 use hipfire_runtime::arch_model::ArchModel;
 use hipfire_runtime::spec::{SpecAdvance, SpecScratch, SpecTapSink, SpecTarget, SpecTargetGuard};
 use rdna_compute::{DType, Gpu, GpuTensor};
 use std::any::Any;
+use verify_window::{HeadOut, Ticket, VerifyWindow, WindowRows, MAX_WINDOW_ROWS};
 
 /// The scalar tap seam on the target forward.
 pub trait InklingTapForward {
@@ -112,6 +121,36 @@ pub trait InklingTapForward {
     fn take_last_logits(&mut self) -> Option<Vec<f32>> {
         None
     }
+    /// Whether this forward owns an exact batched N-row window
+    /// ([`Self::forward_window`]). `false` (the default): every verify walks.
+    fn window_capable(&self) -> bool {
+        false
+    }
+    /// Open a window for `tokens` at `position` and run all its rows exactly
+    /// (each row bitwise the one-row forward's), writing row `i`'s DSpark taps
+    /// to `taps` row `i`. Returns every row's greedy pick (and every row's
+    /// logits when `want_logits`). The committed prefix stays `[0, position)`
+    /// until [`Self::publish_window`] or [`Self::abort_window`]; on an error
+    /// no window is open and the state is untouched.
+    fn forward_window(
+        &mut self,
+        _gpu: &mut Gpu,
+        _tokens: &[u32],
+        _position: usize,
+        _taps: &GpuTensor,
+        _want_logits: bool,
+    ) -> Result<WindowRows, String> {
+        Err("inkling spec target: this forward has no batched window".into())
+    }
+    /// Keep the first `keep` rows of the open window: the committed prefix
+    /// becomes `position + keep`, the rejected rows' state is undone.
+    fn publish_window(&mut self, _gpu: &mut Gpu, _keep: usize) -> Result<(), String> {
+        Err("inkling spec target: no open window to publish".into())
+    }
+    /// Drop the open, unpublished window: the state is the entry state.
+    fn abort_window(&mut self, _gpu: &mut Gpu) -> Result<(), String> {
+        Ok(())
+    }
 }
 
 /// [`SpecTarget`] over an [`InklingTapForward`].
@@ -120,12 +159,22 @@ pub struct InklingSpecTarget<F> {
     /// Rows consumed so far (the next row's position).
     position: usize,
     eos: u32,
+    /// The drafter's hint for the verify in flight
+    /// ([`SpecTarget::set_batched_verify`]).
+    batched: bool,
 }
 
-/// The walk of the outstanding verify: `(window start, rows consumed)`.
+/// The outstanding verify: `(window start, rows consumed)`, and for a batched
+/// window the rows it ran (not yet published, so `consumed` is the window's
+/// width and the target's own position still names the window start).
 #[derive(Default)]
 pub struct InklingSpecScratch {
     pending: Option<(usize, usize)>,
+    /// The pending verify is an open batched window.
+    windowed: bool,
+    /// Every row's logits of an open sampled window (row `i` served to the
+    /// lazy rejection walk once; the greedy window keeps none).
+    rows: WindowRows,
 }
 
 impl SpecScratch for InklingSpecScratch {
@@ -137,6 +186,8 @@ impl SpecScratch for InklingSpecScratch {
 
     fn clear(&mut self) {
         self.pending = None;
+        self.windowed = false;
+        self.rows = WindowRows::default();
     }
 }
 
@@ -170,6 +221,7 @@ impl<F: InklingTapForward> InklingSpecTarget<F> {
             fwd,
             position: 0,
             eos,
+            batched: false,
         }
     }
 
@@ -231,6 +283,57 @@ impl<F: InklingTapForward> InklingSpecTarget<F> {
             }
         }
         sc.pending = Some((position, consumed));
+        Ok(picks)
+    }
+
+    /// Whether the verify of `rows` rows takes the batched window: the drafter
+    /// hinted it, the forward owns one, and the block is a real window (a
+    /// one-row block is the one-row forward itself).
+    fn takes_window(&self, rows: usize) -> bool {
+        self.batched && rows >= 2 && self.fwd.window_capable()
+    }
+
+    /// Run `block` as one exact batched window at `position`: all rows run, the
+    /// committed prefix stays `position` until [`SpecTarget::commit_prefix`]
+    /// publishes the accepted prefix. Returns every row's pick; with
+    /// `want_logits` the rows' logits stay in the scratch for the lazy
+    /// rejection walk.
+    fn window(
+        &mut self,
+        gpu: &mut Gpu,
+        block: &[u32],
+        position: usize,
+        s: &mut dyn SpecScratch,
+        capture: &GpuTensor,
+        want_logits: bool,
+    ) -> Result<Vec<u32>, String> {
+        self.check_position(position)?;
+        let sc = scratch(s)?;
+        if sc.pending.is_some() {
+            return Err("inkling spec target: verify while another is uncommitted".into());
+        }
+        if block.len() < 2
+            || block.len() > MAX_WINDOW_ROWS
+            || capture.buf.size() < block.len() * TAP_ROW * 4
+        {
+            return Err("inkling spec target: window block or capture size out of range".into());
+        }
+        let mut rows = self
+            .fwd
+            .forward_window(gpu, block, position, capture, want_logits)?;
+        if rows.picks.len() != block.len() || (want_logits && rows.logits.len() != block.len()) {
+            let _ = self.fwd.abort_window(gpu);
+            return Err(format!(
+                "inkling spec target: the window returned {} picks / {} logit rows for {} rows",
+                rows.picks.len(),
+                rows.logits.len(),
+                block.len()
+            ));
+        }
+        let picks = std::mem::take(&mut rows.picks);
+        sc.pending = Some((position, block.len()));
+        sc.windowed = true;
+        sc.rows = rows;
         Ok(picks)
     }
 }
@@ -411,6 +514,14 @@ impl<F: InklingTapForward + 'static> SpecTarget for InklingSpecTarget<F> {
         s: &mut dyn SpecScratch,
         hidden_gpu: &GpuTensor,
     ) -> Result<(Vec<u32>, bool), String> {
+        if self.takes_window(block.len()) {
+            // Every row's taps are written (rows past the verdict are
+            // discarded by the publish).
+            return Ok((
+                self.window(gpu, block, position, s, hidden_gpu, false)?,
+                true,
+            ));
+        }
         // Rows `0..consumed` are written: the anchor plus every accepted draft,
         // the only rows the committed binding reads.
         Ok((self.walk(gpu, block, position, s, hidden_gpu)?, true))
@@ -429,7 +540,25 @@ impl<F: InklingTapForward + 'static> SpecTarget for InklingSpecTarget<F> {
         if row >= block.len() || capture.buf.size() < (row + 1) * TAP_ROW * 4 {
             return Err("inkling spec target: verify row outside the block or capture".into());
         }
+        if row == 0 && scratch(s)?.pending.is_none() && self.takes_window(block.len()) {
+            // The sampled verify reads row 0 first: run the whole window once
+            // with every row's logits, then serve the rows as it asks.
+            self.window(gpu, block, position, s, capture, true)?;
+        }
         let sc = scratch(s)?;
+        if sc.windowed {
+            let Some((start, n)) = sc.pending else {
+                return Err("inkling spec target: a window flag without a window".into());
+            };
+            if start != position || row >= n || sc.rows.logits.len() != n {
+                return Err(format!(
+                    "inkling spec target: window row {row} outside the {n}-row window at {start}"
+                ));
+            }
+            logits.clear();
+            logits.extend_from_slice(&sc.rows.logits[row]);
+            return Ok(());
+        }
         match (row, sc.pending) {
             (0, None) => {}
             (0, Some(_)) => {
@@ -457,7 +586,7 @@ impl<F: InklingTapForward + 'static> SpecTarget for InklingSpecTarget<F> {
 
     fn commit_prefix(
         &mut self,
-        _gpu: &mut Gpu,
+        gpu: &mut Gpu,
         _block: &[u32],
         accept_len: usize,
         position: usize,
@@ -467,6 +596,22 @@ impl<F: InklingTapForward + 'static> SpecTarget for InklingSpecTarget<F> {
         let Some((start, consumed)) = sc.pending.take() else {
             return Err("inkling spec target: commit without a verify".into());
         };
+        if sc.windowed {
+            sc.windowed = false;
+            sc.rows = WindowRows::default();
+            if start != position || accept_len + 1 > consumed {
+                // A window that cannot publish is aborted so the state stays
+                // the entry state (the error is the caller's to surface).
+                let _ = self.fwd.abort_window(gpu);
+                return Err(format!(
+                    "inkling spec target: the {consumed}-row window at {start} cannot keep {} at {position}",
+                    accept_len + 1
+                ));
+            }
+            self.fwd.publish_window(gpu, accept_len + 1)?;
+            self.position = position + accept_len + 1;
+            return Ok(());
+        }
         if start != position || consumed != accept_len + 1 {
             return Err(format!(
                 "inkling spec target: the walk consumed {consumed} rows at {start}, commit keeps {} at {position}",
@@ -476,7 +621,15 @@ impl<F: InklingTapForward + 'static> SpecTarget for InklingSpecTarget<F> {
         Ok(())
     }
 
-    fn abandon_verify(&mut self, _gpu: &mut Gpu, s: &mut dyn SpecScratch) -> Result<(), String> {
+    fn abandon_verify(&mut self, gpu: &mut Gpu, s: &mut dyn SpecScratch) -> Result<(), String> {
+        let sc = scratch(s)?;
+        if sc.windowed {
+            // An open batched window is undone exactly from its journal.
+            sc.windowed = false;
+            sc.pending = None;
+            sc.rows = WindowRows::default();
+            return self.fwd.abort_window(gpu);
+        }
         // The walk's rows are committed target state; without a snapshot of
         // the 48 visit slots (Kaden's seam, SEAM.md) they cannot be undone.
         match scratch(s)?.pending.take() {
@@ -518,6 +671,10 @@ impl<F: InklingTapForward + 'static> SpecTarget for InklingSpecTarget<F> {
     fn dflash_extract_layers(&self) -> Option<&[usize]> {
         Some(&TAP_VISITS)
     }
+
+    fn set_batched_verify(&mut self, on: bool) {
+        self.batched = on;
+    }
 }
 
 /// The production tap forward over a loaded Inkling bundle: the cold prefill
@@ -532,18 +689,96 @@ pub struct BundleTapForward {
     bundle: Box<Inkling2Bundle>,
     /// The last prefill block's logits (see [`InklingTapForward::take_last_logits`]).
     last_logits: Option<Vec<f32>>,
+    /// The load's batched-window arena ([`attach_copy_window`]), moved out of
+    /// the state for this request and back by [`Self::into_bundle`].
+    window: Option<VerifyWindow>,
+    /// The window in flight (`published`: the accepted prefix is committed
+    /// and the entry journal is kept for a terminal trim).
+    ticket: Option<(Ticket, bool)>,
+}
+
+/// The exact-window sites of the copy lane: every site on its N-row tile
+/// (each bit-equal to the one-row C1 site, `B3-REPORT`).
+const COPY_WINDOW_SITES: WindowSites = WindowSites {
+    dense: true,
+    experts: true,
+    head: true,
+};
+
+/// Allocate the load's batched verify window (journal arena for windows of up
+/// to [`MAX_WINDOW_ROWS`] rows, every site on its exact tile) into the GPU
+/// state, for the explicit route's n-gram copy lane. Returns the arena's
+/// device bytes. Idempotent.
+pub fn attach_copy_window(bundle: &mut Inkling2Bundle, gpu: &mut Gpu) -> Result<u64, String> {
+    if let Some(w) = bundle
+        .gpu_state
+        .as_ref()
+        .and_then(|gs| gs.spec_window.as_ref())
+    {
+        return Ok(w.bytes());
+    }
+    let mut window = VerifyWindow::new(bundle, gpu, MAX_WINDOW_ROWS)?;
+    window.set_sites(Some(COPY_WINDOW_SITES));
+    let bytes = window.bytes();
+    bundle
+        .gpu_state
+        .as_mut()
+        .ok_or("inkling2: the copy window needs the GPU state")?
+        .spec_window = Some(window);
+    Ok(bytes)
 }
 
 impl BundleTapForward {
-    pub fn new(bundle: Box<Inkling2Bundle>) -> Self {
+    pub fn new(mut bundle: Box<Inkling2Bundle>) -> Self {
+        let window = bundle
+            .gpu_state
+            .as_mut()
+            .and_then(|gs| gs.spec_window.take());
         Self {
             bundle,
             last_logits: None,
+            window,
+            ticket: None,
         }
     }
 
-    pub fn into_bundle(self) -> Box<Inkling2Bundle> {
+    /// The bundle back, with the window arena returned to the state and any
+    /// ticket resolved: a published window is finalized (the committed prefix
+    /// stands); an unresolved one (a failed request, the state is reset by the
+    /// caller's rollback) is force-closed so the state accepts a reset.
+    pub fn into_bundle(mut self) -> Box<Inkling2Bundle> {
+        if let Some(mut w) = self.window.take() {
+            if self.ticket.take().is_some() || w.is_open() {
+                match w.open_published() {
+                    Some(true) => {
+                        let _ = w.finalize(&mut self.bundle);
+                    }
+                    Some(false) => w.force_close(&mut self.bundle),
+                    None => {}
+                }
+            }
+            if let Some(gs) = self.bundle.gpu_state.as_mut() {
+                gs.spec_window = Some(w);
+            }
+        }
         self.bundle
+    }
+
+    /// Resolve a published window before an ordinary forward or a reset (the
+    /// state refuses both while a ticket is open). An unpublished window at
+    /// this point is a driver bug.
+    fn close_window(&mut self) -> Result<(), String> {
+        let Some(w) = self.window.as_mut() else {
+            return Ok(());
+        };
+        match self.ticket.take() {
+            None => Ok(()),
+            Some((_, true)) => w.finalize(&mut self.bundle),
+            Some((ticket, false)) => {
+                self.ticket = Some((ticket, false));
+                Err("inkling spec target: a forward while a batched window is unresolved".into())
+            }
+        }
     }
 }
 
@@ -555,12 +790,17 @@ impl InklingTapForward for BundleTapForward {
         position: usize,
         taps: &GpuTensor,
     ) -> Result<u32, String> {
+        self.close_window()?;
         let mut logits = Vec::new();
         forward_plain_ar_gpu_taps(&mut self.bundle, gpu, token, position, &mut logits, taps)?;
         Ok(hipfire_runtime::llama::argmax(&logits))
     }
 
     fn reset_state(&mut self, gpu: &mut Gpu) -> Result<(), String> {
+        if matches!(self.ticket, Some((_, false))) {
+            self.abort_window(gpu)?;
+        }
+        self.close_window()?;
         self.bundle.reset_session_state(gpu)
     }
 
@@ -584,6 +824,7 @@ impl InklingTapForward for BundleTapForward {
         taps: &GpuTensor,
         last_pick: bool,
     ) -> Result<u32, String> {
+        self.close_window()?;
         let mut logits = Vec::new();
         let want = if last_pick {
             PrefillLogits::Last(&mut logits)
@@ -608,11 +849,85 @@ impl InklingTapForward for BundleTapForward {
         taps: &GpuTensor,
         logits: &mut Vec<f32>,
     ) -> Result<(), String> {
+        self.close_window()?;
         forward_plain_ar_gpu_taps(&mut self.bundle, gpu, token, position, logits, taps)
     }
 
     fn take_last_logits(&mut self) -> Option<Vec<f32>> {
         self.last_logits.take()
+    }
+
+    fn window_capable(&self) -> bool {
+        self.window.is_some()
+    }
+
+    fn forward_window(
+        &mut self,
+        gpu: &mut Gpu,
+        tokens: &[u32],
+        position: usize,
+        taps: &GpuTensor,
+        want_logits: bool,
+    ) -> Result<WindowRows, String> {
+        self.close_window()?;
+        let w = self
+            .window
+            .as_mut()
+            .ok_or("inkling spec target: no batched window attached")?;
+        let ticket = w.prepare(&mut self.bundle, gpu, position, tokens)?;
+        let head = if want_logits {
+            HeadOut::AllLogits
+        } else {
+            HeadOut::Picks
+        };
+        // An enqueue error rolls the window back and closes the ticket.
+        let rows = w.enqueue(&mut self.bundle, gpu, &ticket, head, Some(taps))?;
+        self.ticket = Some((ticket, false));
+        Ok(rows)
+    }
+
+    fn publish_window(&mut self, gpu: &mut Gpu, keep: usize) -> Result<(), String> {
+        let (Some(w), Some((ticket, published))) = (self.window.as_mut(), self.ticket.as_mut())
+        else {
+            return Err("inkling spec target: no open window to publish".into());
+        };
+        if *published {
+            return Err("inkling spec target: the window is already published".into());
+        }
+        w.publish_prefix(&mut self.bundle, gpu, ticket, keep)?;
+        *published = true;
+        Ok(())
+    }
+
+    fn abort_window(&mut self, gpu: &mut Gpu) -> Result<(), String> {
+        let (Some(w), Some((ticket, published))) = (self.window.as_mut(), self.ticket.take())
+        else {
+            return Ok(());
+        };
+        if published {
+            return Err("inkling spec target: abort after publish (trim instead)".into());
+        }
+        w.abort(&mut self.bundle, gpu, &ticket)
+    }
+
+    /// A terminal trim of the last window: keep `replay` (a prefix of the
+    /// window's ids) and drop the rest exactly, from the entry journal. Only a
+    /// published batched window is restorable; the walk keeps no snapshot.
+    fn restore_window(
+        &mut self,
+        gpu: &mut Gpu,
+        window_start: usize,
+        replay: &[u32],
+    ) -> Result<bool, String> {
+        let (Some(w), Some((ticket, true))) = (self.window.as_mut(), self.ticket.as_ref()) else {
+            return Ok(false);
+        };
+        if ticket.position() != window_start {
+            return Ok(false);
+        }
+        w.shrink_last(&mut self.bundle, gpu, ticket, replay)?;
+        self.close_window()?;
+        Ok(true)
     }
 }
 

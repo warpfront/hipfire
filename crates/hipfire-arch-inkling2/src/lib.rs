@@ -13,6 +13,7 @@ pub mod arch;
 pub mod arch_model;
 pub mod carrier;
 pub mod config;
+pub mod copy_body;
 pub mod decode_replay;
 pub mod decode_serve;
 pub mod decode_step;
