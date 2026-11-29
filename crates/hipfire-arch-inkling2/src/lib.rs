@@ -26,6 +26,14 @@ pub mod oracle;
 pub mod spec_target;
 pub mod weights;
 
+/// Producer capability: the DSpark draft head (`spec_target::InklingSlotGuard`
+/// target, the paired `<stem>-dspark.<ext>` sidecar) has no measured
+/// autoregressive floor, and its explicit interleaved route is slower than
+/// plain AR (one shipped one-row forward per emitted token plus the draft), so
+/// `speculation.mtp = auto` keeps plain AR and opens no file; an explicit
+/// `--spec mtp` / `speculation.mtp = on` (or `--spec dspark`) attaches it.
+pub const MTP_MEASURED_AR_FLOOR: bool = false;
+
 pub use arch::Inkling2;
 pub use arch_model::{Inkling2Bundle, Inkling2State};
 pub use carrier::{load_inkling2_bundle, INKLING2_MAX_CONTEXT, INKLING2_NATIVE_CONTEXT};

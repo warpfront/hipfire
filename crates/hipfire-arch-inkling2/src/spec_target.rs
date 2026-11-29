@@ -2,21 +2,31 @@
 // Copyright (c) 2026 Kaden Schutt
 // hipfire — see LICENSE and NOTICE in the project root.
 
-//! Scalar interleaved [`SpecTarget`] for the Inkling-2-Mini DSpark committed
-//! binding (`MTP-PLAN.md` §2, slice C): a correctness bridge, not a speed path.
+//! Interleaved [`SpecTarget`] for the Inkling-2-Mini DSpark committed binding
+//! (`MTP-PLAN.md` §2, slice C; the explicit `--spec mtp` / `--spec dspark`
+//! route): exact by construction, not a speed path.
 //!
-//! The target forward is reached only through [`InklingTapForward`], the
-//! scalar tap seam (`inkling/dspark-body/SEAM.md`): one committed row at a
-//! time, returning its greedy pick and writing its DSpark tap row. Verify
-//! walks the window causally: forward the anchor, and forward draft `i` only
-//! while it equals the target's pick after the previous row (stopping after an
-//! accepted EOS). A rejected draft is never forwarded, so the target consumes
-//! exactly the committed rows and needs no rollback; [`SpecTarget::commit_prefix`]
-//! only checks that the driver's accepted prefix is the walk's.
+//! The target forward is reached only through [`InklingTapForward`], the tap
+//! seam (`inkling/dspark-body/SEAM.md`): one committed row at a time (or one
+//! cold-prefill block), returning its greedy pick and writing its DSpark tap
+//! row(s). Verify walks the window causally: forward the anchor, and forward
+//! draft `i` only while it equals the target's pick after the previous row
+//! (stopping after an accepted EOS). A rejected draft is never forwarded, so
+//! the target consumes exactly the committed rows and needs no rollback;
+//! [`SpecTarget::commit_prefix`] only checks that the driver's accepted prefix
+//! is the walk's. The production forward is [`BundleTapForward`] (the loaded
+//! bundle's blocked prefill and eager one-row decode with taps), borrowed for a
+//! request through [`InklingSlotGuard`].
 
+use crate::arch_model::Inkling2Bundle;
 use crate::dspark_body::{TAP_ROW, TAP_VISITS};
-use hipfire_runtime::spec::{SpecAdvance, SpecScratch, SpecTapSink, SpecTarget};
+use crate::gpu_prefill::{
+    forward_decode_gpu_taps, forward_prefill_gpu_taps, prefill_chunk_rows, PrefillLogits,
+};
+use hipfire_runtime::arch_model::ArchModel;
+use hipfire_runtime::spec::{SpecAdvance, SpecScratch, SpecTapSink, SpecTarget, SpecTargetGuard};
 use rdna_compute::{DType, Gpu, GpuTensor};
+use std::any::Any;
 
 /// The scalar tap seam on the target forward.
 pub trait InklingTapForward {
@@ -49,6 +59,33 @@ pub trait InklingTapForward {
     }
     fn eos_token(&self) -> u32;
     fn ctx_capacity(&self) -> usize;
+    /// Rows per forward block of a cold prefill: the partition the untapped
+    /// prefill uses, which the tapped one must keep so its logits and state
+    /// are bit equal to it. `1` (the default): rows are forwarded one at a
+    /// time ([`Self::forward_row_taps`]).
+    fn block_rows(&self, _gpu: &Gpu) -> usize {
+        1
+    }
+    /// Forward `tokens` as the committed rows at `position..`, writing row
+    /// `i`'s DSpark taps to `taps` row `i` (`[tokens.len(), 4, 2304]` F32),
+    /// and return the greedy pick of the LAST row (meaningful only when
+    /// `last_pick`; a target that skips the head on other blocks may return
+    /// anything otherwise). `tokens.len() <= self.block_rows(gpu)` on a
+    /// blocked target. The default forwards the rows one at a time.
+    fn forward_block_taps(
+        &mut self,
+        gpu: &mut Gpu,
+        tokens: &[u32],
+        position: usize,
+        taps: &GpuTensor,
+        _last_pick: bool,
+    ) -> Result<u32, String> {
+        let mut last = 0;
+        for (i, &t) in tokens.iter().enumerate() {
+            last = self.forward_row_taps(gpu, t, position + i, &tap_view(taps, i))?;
+        }
+        Ok(last)
+    }
 }
 
 /// [`SpecTarget`] over an [`InklingTapForward`].
@@ -87,6 +124,15 @@ fn tap_view(t: &GpuTensor, row: usize) -> GpuTensor {
     GpuTensor {
         buf: t.buf.byte_view(row * TAP_ROW * 4, TAP_ROW * 4),
         shape: vec![TAP_ROW],
+        dtype: DType::F32,
+    }
+}
+
+/// `rows` consecutive tap rows of `t` starting at `row`.
+fn tap_rows_view(t: &GpuTensor, row: usize, rows: usize) -> GpuTensor {
+    GpuTensor {
+        buf: t.buf.byte_view(row * TAP_ROW * 4, rows * TAP_ROW * 4),
+        shape: vec![rows * TAP_ROW],
         dtype: DType::F32,
     }
 }
@@ -252,11 +298,24 @@ impl<F: InklingTapForward + 'static> SpecTarget for InklingSpecTarget<F> {
         if cap == 0 || sink.chunk().buf.size() < cap * TAP_ROW * 4 {
             return Err("inkling spec target: tap chunk smaller than its row capacity".into());
         }
+        // A cold prefill keeps the forward's own partition (the blocks the
+        // untapped prefill takes); every later advance is single decode rows.
+        let block = if start_pos == 0 {
+            self.fwd.block_rows(gpu).max(1)
+        } else {
+            1
+        };
+        if block > 1 && !cap.is_multiple_of(block) {
+            return Err(format!(
+                "inkling spec target: a {cap}-row tap chunk is not a multiple of the {block}-row prefill block"
+            ));
+        }
         let mut last = 0;
         let mut done = 0;
         while done < tokens.len() {
             let n = (tokens.len() - done).min(cap);
-            for i in 0..n {
+            let mut i = 0;
+            while i < n {
                 if abort() {
                     // Rows already forwarded in this chunk are delivered, then
                     // the state resets: the caller drops both.
@@ -266,12 +325,18 @@ impl<F: InklingTapForward + 'static> SpecTarget for InklingSpecTarget<F> {
                     self.reset_recurrent(gpu)?;
                     return Ok(SpecAdvance::Aborted);
                 }
+                let b = (n - i).min(block);
                 let pos = start_pos + done + i;
-                let view = tap_view(sink.chunk(), i);
-                last = self
-                    .fwd
-                    .forward_row_taps(gpu, tokens[done + i], pos, &view)?;
-                self.position = pos + 1;
+                let view = tap_rows_view(sink.chunk(), i, b);
+                last = self.fwd.forward_block_taps(
+                    gpu,
+                    &tokens[done + i..done + i + b],
+                    pos,
+                    &view,
+                    done + i + b == tokens.len(),
+                )?;
+                self.position = pos + b;
+                i += b;
             }
             sink.on_rows(gpu, start_pos + done, n)?;
             done += n;
@@ -280,6 +345,10 @@ impl<F: InklingTapForward + 'static> SpecTarget for InklingSpecTarget<F> {
             last_argmax: last,
             last_logits: None,
         })
+    }
+
+    fn spec_tap_chunk_rows(&self, gpu: &Gpu) -> usize {
+        self.fwd.block_rows(gpu)
     }
 
     fn verify_block(
@@ -383,5 +452,122 @@ impl<F: InklingTapForward + 'static> SpecTarget for InklingSpecTarget<F> {
 
     fn dflash_extract_layers(&self) -> Option<&[usize]> {
         Some(&TAP_VISITS)
+    }
+}
+
+/// The production tap forward over a loaded Inkling bundle: the cold prefill
+/// is the load's own blocked prefill ([`forward_prefill_gpu_taps`], the
+/// partition [`prefill_chunk_rows`] gives the untapped prefill) and every
+/// decode row the eager blocked one-row decode ([`forward_decode_gpu_taps`]),
+/// both with the DSpark taps captured. The pick is the host argmax of the row's
+/// logits, the rule plain AR applies at temperature 0 (`llama::argmax`).
+pub struct BundleTapForward {
+    bundle: Box<Inkling2Bundle>,
+}
+
+impl BundleTapForward {
+    pub fn new(bundle: Box<Inkling2Bundle>) -> Self {
+        Self { bundle }
+    }
+
+    pub fn into_bundle(self) -> Box<Inkling2Bundle> {
+        self.bundle
+    }
+}
+
+impl InklingTapForward for BundleTapForward {
+    fn forward_row_taps(
+        &mut self,
+        gpu: &mut Gpu,
+        token: u32,
+        position: usize,
+        taps: &GpuTensor,
+    ) -> Result<u32, String> {
+        let logits = forward_decode_gpu_taps(&mut self.bundle, gpu, token, position, taps)?;
+        Ok(hipfire_runtime::llama::argmax(&logits))
+    }
+
+    fn reset_state(&mut self, gpu: &mut Gpu) -> Result<(), String> {
+        self.bundle.reset_session_state(gpu)
+    }
+
+    fn eos_token(&self) -> u32 {
+        self.bundle.eos_tok
+    }
+
+    fn ctx_capacity(&self) -> usize {
+        self.bundle.gpu_state.as_ref().map_or(0, |s| s.max_seq)
+    }
+
+    fn block_rows(&self, gpu: &Gpu) -> usize {
+        prefill_chunk_rows(&self.bundle, gpu)
+    }
+
+    fn forward_block_taps(
+        &mut self,
+        gpu: &mut Gpu,
+        tokens: &[u32],
+        position: usize,
+        taps: &GpuTensor,
+        last_pick: bool,
+    ) -> Result<u32, String> {
+        let mut logits = Vec::new();
+        let want = if last_pick {
+            PrefillLogits::Last(&mut logits)
+        } else {
+            PrefillLogits::None
+        };
+        forward_prefill_gpu_taps(&mut self.bundle, gpu, tokens, position, want, taps)?;
+        Ok(if last_pick {
+            hipfire_runtime::llama::argmax(&logits)
+        } else {
+            0
+        })
+    }
+}
+
+/// RAII borrow of the loaded Inkling bundle as an [`InklingSpecTarget`] for one
+/// speculative request. It moves the boxed bundle out of the model state and puts
+/// it back on drop, on every exit path (the Qwen3.5 slot guard's contract), so a
+/// request that fails or unwinds never leaves the model without its state.
+pub struct InklingSlotGuard<'m> {
+    state: &'m mut Option<Box<dyn ArchModel>>,
+    target: Option<InklingSpecTarget<BundleTapForward>>,
+}
+
+impl<'m> InklingSlotGuard<'m> {
+    /// Take the bundle out of `state`; an error leaves `state` untouched.
+    pub fn take(state: &'m mut Option<Box<dyn ArchModel>>) -> Result<Self, String> {
+        let is_bundle = state
+            .as_ref()
+            .is_some_and(|s| (s.as_ref() as &dyn Any).is::<Inkling2Bundle>());
+        if !is_bundle {
+            return Err("inkling2: spec target state mismatch".into());
+        }
+        let boxed = state.take().expect("checked above");
+        let Ok(bundle) = (boxed as Box<dyn Any>).downcast::<Inkling2Bundle>() else {
+            unreachable!("the state was checked to be an Inkling2Bundle");
+        };
+        Ok(Self {
+            state,
+            target: Some(InklingSpecTarget::new(BundleTapForward::new(bundle))),
+        })
+    }
+}
+
+impl SpecTargetGuard for InklingSlotGuard<'_> {
+    fn slot(&mut self) -> Result<&mut dyn SpecTarget, String> {
+        self.target
+            .as_mut()
+            .map(|t| t as &mut dyn SpecTarget)
+            .ok_or_else(|| "inkling2: the spec target is gone".to_string())
+    }
+}
+
+impl Drop for InklingSlotGuard<'_> {
+    fn drop(&mut self) {
+        if let Some(target) = self.target.take() {
+            *self.state = Some(target.into_inner().into_bundle() as Box<dyn ArchModel>);
+        }
     }
 }

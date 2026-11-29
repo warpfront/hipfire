@@ -6994,6 +6994,32 @@ pub fn generate_inkling(
 
     let t0 = Instant::now();
 
+    // Explicit paired-DSpark route (`--spec mtp` / `--spec dspark`): greedy,
+    // penalty-free turns only. Everything else on such a load runs the plain
+    // AR below, said on stderr.
+    if inkling_spec_route(
+        m,
+        temp,
+        repeat_penalty,
+        repeat_window,
+        presence_penalty,
+        frequency_penalty,
+    ) {
+        generate_inkling_spec(
+            m,
+            gpu,
+            stdout,
+            id,
+            &prompt_ids,
+            max_tokens,
+            eos_tok,
+            frame_markers,
+            tools,
+            t0,
+        );
+        return;
+    }
+
     // Prefill: blocked rows (`forward_prefill_gpu`: gfx1201 typed-XTS loads)
     // in chunks of the load's prefill block rows (the widest rung its VRAM
     // budget admitted), the head on the final row only; other loads keep one
@@ -7159,8 +7185,62 @@ pub fn generate_inkling(
             s1.and_then(|s| s.sticky)
         );
     }
-    frames.finish_into(&mut frame_events);
-    hipfire_engine::emit::emit_channel_events(stdout, id, &mut frame_events);
+    inkling_finish_turn(
+        m,
+        gpu,
+        stdout,
+        id,
+        &mut frames,
+        &mut frame_events,
+        InklingTurnEnd {
+            generated_count,
+            hit_eos,
+            prompt_len,
+            seq_pos: prompt_len + generated_count,
+            t0,
+            decode_t0,
+            prefill_s,
+        },
+    );
+}
+
+/// How an Inkling turn ended, for the terminal events shared by the AR and
+/// the DSpark routes.
+struct InklingTurnEnd {
+    generated_count: usize,
+    /// The model emitted the sampling-end token (else the budget ended the turn).
+    hit_eos: bool,
+    prompt_len: usize,
+    /// Where the host record places the device state after the turn.
+    seq_pos: usize,
+    t0: Instant,
+    decode_t0: Instant,
+    prefill_s: f64,
+}
+
+/// The turn's tail, after the last token: flush the frame router, honour a
+/// client cancel, compute the terminal (a malformed tool call is an error, no
+/// `done`) and publish the staged `done` through the two-phase terminal commit.
+fn inkling_finish_turn(
+    m: &mut LoadedModel,
+    gpu: &mut rdna_compute::Gpu,
+    stdout: &mut std::io::Stdout,
+    id: &str,
+    frames: &mut hipfire_runtime::emit_text::MessageFrameRouter,
+    frame_events: &mut Vec<hipfire_runtime::emit_text::ThinkRouteEvent>,
+    end: InklingTurnEnd,
+) {
+    let InklingTurnEnd {
+        generated_count,
+        hit_eos,
+        prompt_len,
+        seq_pos,
+        t0,
+        decode_t0,
+        prefill_s,
+    } = end;
+    frames.finish_into(frame_events);
+    hipfire_engine::emit::emit_channel_events(stdout, id, frame_events);
 
     if check_abort(id) {
         let ep = production_fail_closed_rollback(m, gpu, None, None);
@@ -7168,7 +7248,7 @@ pub fn generate_inkling(
         return;
     }
 
-    m.seq_pos = prompt_len + generated_count;
+    m.seq_pos = seq_pos;
 
     let decode_s = decode_t0.elapsed().as_secs_f64();
     let decode_ms = decode_t0.elapsed().as_millis().max(1);
@@ -7180,7 +7260,7 @@ pub fn generate_inkling(
     };
     let rate = |n: usize, s: f64| if s > 0.0 { n as f64 / s } else { 0.0 };
     let round1 = |v: f64| (v * 10.0).round() / 10.0;
-    let (finish_reason, tool_calls) = match inkling_terminal(hit_eos, &frames) {
+    let (finish_reason, tool_calls) = match inkling_terminal(hit_eos, frames) {
         Ok(terminal) => terminal,
         Err(reason) => {
             emit_active_attempt_error(
@@ -7227,6 +7307,449 @@ pub fn generate_inkling(
             let ep = production_fail_closed_rollback(m, gpu, None, None);
             emit_spec_cancel_after_rollback(stdout, id, generated_count, &ep);
         }
+    }
+}
+
+/// Why a turn on a draft-attached Inkling load runs plain AR instead of the
+/// DSpark route (`None`: it runs DSpark). The greedy interleaved verify
+/// reproduces exactly the AR sampler's argmax at temperature 0 with no repeat /
+/// presence / frequency penalty (a penalty would move the argmax); a sampled
+/// turn needs the rejection verify, which is not wired.
+fn inkling_spec_ar_reason(
+    temp: f32,
+    repeat_penalty: f32,
+    repeat_window: usize,
+    presence_penalty: f32,
+    frequency_penalty: f32,
+) -> Option<&'static str> {
+    if temp > 0.0 {
+        return Some("temperature > 0 (the sampled DSpark verify is not wired)");
+    }
+    let cfg = SpecRequestConfig {
+        repeat_penalty,
+        repeat_window,
+        presence_penalty,
+        frequency_penalty,
+        ..SpecRequestConfig::default()
+    };
+    cfg.penalties_active().then_some(
+        "repeat/presence/frequency penalties (the greedy DSpark verify reproduces the unpenalized argmax only)",
+    )
+}
+
+/// Whether this Inkling turn runs the explicit DSpark route: a draft head is
+/// attached and [`inkling_spec_ar_reason`] finds nothing keeping the turn on
+/// plain AR. A turn that stays on AR on a draft-attached load says why on stderr.
+fn inkling_spec_route(
+    m: &LoadedModel,
+    temp: f32,
+    repeat_penalty: f32,
+    repeat_window: usize,
+    presence_penalty: f32,
+    frequency_penalty: f32,
+) -> bool {
+    if m.speculator.is_none() {
+        return false;
+    }
+    match inkling_spec_ar_reason(
+        temp,
+        repeat_penalty,
+        repeat_window,
+        presence_penalty,
+        frequency_penalty,
+    ) {
+        None => true,
+        Some(reason) => {
+            eprintln!(
+                "[inkling2] speculation attached (mechanism=dspark) but this turn runs plain AR: {reason}"
+            );
+            false
+        }
+    }
+}
+
+#[cfg(test)]
+mod inkling_spec_route_tests {
+    use super::inkling_spec_ar_reason;
+
+    #[test]
+    fn greedy_neutral_turn_takes_the_dspark_route() {
+        assert_eq!(inkling_spec_ar_reason(0.0, 1.0, 64, 0.0, 0.0), None);
+        // A repeat window with every penalty neutral moves nothing.
+        assert_eq!(inkling_spec_ar_reason(0.0, 1.0, 0, 0.0, 0.0), None);
+        // A penalty with no window is inactive (the AR sampler skips it).
+        assert_eq!(inkling_spec_ar_reason(0.0, 1.3, 0, 0.5, 0.5), None);
+    }
+
+    #[test]
+    fn sampled_turn_stays_on_ar() {
+        assert!(inkling_spec_ar_reason(0.7, 1.0, 64, 0.0, 0.0)
+            .is_some_and(|r| r.contains("temperature")));
+        assert!(inkling_spec_ar_reason(f32::MIN_POSITIVE, 1.0, 64, 0.0, 0.0).is_some());
+    }
+
+    #[test]
+    fn penalized_greedy_turn_stays_on_ar() {
+        for (rp, rw, pp, fp) in [
+            (1.1, 64, 0.0, 0.0),
+            (1.0, 64, 0.5, 0.0),
+            (1.0, 64, 0.0, 0.2),
+        ] {
+            assert!(
+                inkling_spec_ar_reason(0.0, rp, rw, pp, fp)
+                    .is_some_and(|r| r.contains("penalties")),
+                "rp={rp} rw={rw} pp={pp} fp={fp}"
+            );
+        }
+    }
+}
+
+/// What the speculative decode of one Inkling turn ended in, resolved once the
+/// target guard has handed the bundle back.
+enum InklingSpecEnd {
+    Done {
+        hit_eos: bool,
+        generated: usize,
+        /// Host position of the device state after the terminal settle.
+        seq_pos: usize,
+        prefill_s: f64,
+        decode_t0: Instant,
+        windows: usize,
+        proposed: usize,
+        accepted: usize,
+        /// The settle ran the terminal repair, flush or reset (diagnostics).
+        settle: &'static str,
+    },
+    /// Client cancel before the first token (during or right after prefill).
+    PrefillCancelled,
+    /// Client cancel with `generated` tokens already emitted.
+    Cancelled {
+        generated: usize,
+    },
+    Failed(String),
+}
+
+/// The Inkling turn on the shared speculator: cold prefill through
+/// `Speculator::prefill` (the load's own blocked-prefill partition, taps
+/// streamed to the draft context), then one `Speculator::step` window per
+/// round, emitting the prefill pick and every window's tokens exactly as the AR
+/// loop emits a sampled one (abort polled before and after each token, the
+/// length budget checked before each, EOS ends the turn unemitted). The window
+/// is interleaved: the target forwards one committed row per emitted token and
+/// stops at the first rejected draft, so no speculative row is ever committed
+/// and the emitted ids are the AR ids. The turn ends with the terminal settle
+/// the Qwen loop runs: the repaired window prefix or the one pending token
+/// flushed (`on_forced_advance`), or a reset when the stop consumed a row AR
+/// would not have. Not entered for a sampled or penalized turn
+/// ([`inkling_spec_route`]).
+#[allow(clippy::too_many_arguments)]
+fn generate_inkling_spec(
+    m: &mut LoadedModel,
+    gpu: &mut rdna_compute::Gpu,
+    stdout: &mut std::io::Stdout,
+    id: &str,
+    prompt_ids: &[u32],
+    max_tokens: usize,
+    eos_tok: u32,
+    frame_markers: hipfire_runtime::emit_text::MessageFrameMarkers,
+    tools: Option<&[serde_json::Value]>,
+    t0: Instant,
+) {
+    let prompt_len = prompt_ids.len();
+    let mut frames = match tools.filter(|t| !t.is_empty()) {
+        Some(t) => hipfire_runtime::emit_text::MessageFrameRouter::with_tools(
+            frame_markers,
+            inkling_tool_names(t),
+        ),
+        None => hipfire_runtime::emit_text::MessageFrameRouter::new(frame_markers),
+    };
+    let mut frame_events = Vec::new();
+    let Some(carrier) = hipfire_loader::carrier_for(m.arch_id) else {
+        dense_fail_closed_error(
+            m,
+            gpu,
+            stdout,
+            id,
+            "inkling2 speculation: no carrier for the loaded model",
+        );
+        return;
+    };
+    let end = {
+        let (Some(spec), Some(tokenizer)) = (m.speculator.as_mut(), m.tokenizer.as_ref()) else {
+            dense_fail_closed_error(
+                m,
+                gpu,
+                stdout,
+                id,
+                "inkling2 speculation: the speculator or tokenizer is gone",
+            );
+            return;
+        };
+        inkling_spec_decode(
+            gpu,
+            stdout,
+            id,
+            carrier,
+            &mut m.state,
+            spec.as_mut(),
+            tokenizer,
+            &mut m.conversation_tokens,
+            prompt_ids,
+            max_tokens,
+            eos_tok,
+            &mut frames,
+            &mut frame_events,
+            t0,
+        )
+    };
+    match end {
+        InklingSpecEnd::Failed(message) => {
+            dense_fail_closed_error(m, gpu, stdout, id, &message);
+        }
+        InklingSpecEnd::PrefillCancelled => {
+            inkling_spec_cancel(m, gpu, stdout, id, 0);
+        }
+        InklingSpecEnd::Cancelled { generated } => {
+            inkling_spec_cancel(m, gpu, stdout, id, generated);
+        }
+        InklingSpecEnd::Done {
+            hit_eos,
+            generated,
+            seq_pos,
+            prefill_s,
+            decode_t0,
+            windows,
+            proposed,
+            accepted,
+            settle,
+        } => {
+            // Served-route proof of this turn (stderr, one line): the draft
+            // mechanism that ran and what its windows did.
+            eprintln!(
+                "[inkling2] turn decode route: speculation route=mtp mechanism=dspark interleaved-greedy steps={generated} windows={windows} proposed={proposed} accepted={accepted} tau={:.3} settle={settle}",
+                if windows > 0 {
+                    (accepted + windows) as f64 / windows as f64
+                } else {
+                    0.0
+                }
+            );
+            inkling_finish_turn(
+                m,
+                gpu,
+                stdout,
+                id,
+                &mut frames,
+                &mut frame_events,
+                InklingTurnEnd {
+                    generated_count: generated,
+                    hit_eos,
+                    prompt_len,
+                    seq_pos,
+                    t0,
+                    decode_t0,
+                    prefill_s,
+                },
+            );
+        }
+    }
+}
+
+/// A client cancel on the DSpark route: the bundle is back in the model state
+/// (the guard is gone), so reset it (a window may have left it mid-sequence),
+/// then the one production rollback epilogue (which also resets the
+/// speculator) and its attested cancel terminal.
+fn inkling_spec_cancel(
+    m: &mut LoadedModel,
+    gpu: &mut rdna_compute::Gpu,
+    stdout: &mut std::io::Stdout,
+    id: &str,
+    generated: usize,
+) {
+    if let Some(bundle) = m.inkling2_mut() {
+        let _ = bundle.reset_session_state(gpu);
+    }
+    let ep = production_fail_closed_rollback(m, gpu, None, None);
+    emit_spec_cancel_after_rollback(stdout, id, generated, &ep);
+}
+
+/// The decode body of [`generate_inkling_spec`], over disjoint borrows of the
+/// model so the target guard (which moves the bundle out of `state`) can live
+/// across the speculator calls and hand the bundle back before the terminal.
+#[allow(clippy::too_many_arguments)]
+fn inkling_spec_decode(
+    gpu: &mut rdna_compute::Gpu,
+    stdout: &mut std::io::Stdout,
+    id: &str,
+    carrier: &'static dyn hipfire_loader::Carrier,
+    state: &mut Option<Box<dyn ArchModel>>,
+    spec: &mut dyn Speculator,
+    tokenizer: &hipfire_runtime::tokenizer::Tokenizer,
+    conversation_tokens: &mut Vec<u32>,
+    prompt_ids: &[u32],
+    max_tokens: usize,
+    eos_tok: u32,
+    frames: &mut hipfire_runtime::emit_text::MessageFrameRouter,
+    frame_events: &mut Vec<hipfire_runtime::emit_text::ThinkRouteEvent>,
+    t0: Instant,
+) -> InklingSpecEnd {
+    let prompt_len = prompt_ids.len();
+    let mut guard = match carrier.spec_target_guard(state) {
+        Ok(guard) => guard,
+        Err(e) => return InklingSpecEnd::Failed(format!("inkling2 speculation: {e}")),
+    };
+    let slot = match guard.slot() {
+        Ok(slot) => slot,
+        Err(e) => return InklingSpecEnd::Failed(format!("inkling2 speculation: {e}")),
+    };
+    // Greedy: the verify reads no sampling field, but the contract is
+    // installed once per request like every speculator route.
+    spec.configure_request(SpecRequestConfig::default());
+
+    // Cold prefill: the speculator resets the target and the draft context,
+    // runs the load's blocked prefill with the taps captured and returns the
+    // pick of the last row, the first token AR samples. Abort is polled
+    // before each prefill block.
+    let abort = || check_abort(id);
+    let first_token = match spec.prefill(gpu, slot, prompt_ids, prompt_ids, 0, false, None, &abort)
+    {
+        Ok(hipfire_runtime::spec::PrefillOutcome::Ready { first_token }) => first_token,
+        Ok(hipfire_runtime::spec::PrefillOutcome::Aborted) => {
+            return InklingSpecEnd::PrefillCancelled
+        }
+        Err(e) => return InklingSpecEnd::Failed(format!("inkling2 prefill failed: {e}")),
+    };
+    if check_abort(id) {
+        return InklingSpecEnd::PrefillCancelled;
+    }
+    conversation_tokens.extend_from_slice(prompt_ids);
+    let prefill_s = t0.elapsed().as_secs_f64();
+
+    let decode_t0 = Instant::now();
+    let mut generated = 0usize;
+    let mut hit_eos = false;
+    // Generated tokens so far (the window's `emitted` history).
+    let mut emitted: Vec<u32> = Vec::new();
+    // Absolute position of the pending seed: the next token to forward.
+    let mut position = prompt_len;
+    // Rows the target actually consumed, and the last window's identity.
+    let mut rows_consumed = prompt_len;
+    let mut last_window: Option<(usize, u32, usize)> = None; // (start, seed, emitted_before)
+    let (mut windows, mut proposed, mut accepted) = (0usize, 0usize, 0usize);
+    let mut batch: Vec<u32> = vec![first_token];
+    'turn: loop {
+        for &token in &batch {
+            if check_abort(id) {
+                return InklingSpecEnd::Cancelled { generated };
+            }
+            if generated >= max_tokens {
+                break 'turn;
+            }
+            if token == eos_tok {
+                hit_eos = true;
+                break 'turn;
+            }
+            // Probe-mode token-id stream (HIPFIRE_EMIT_TOKEN_IDS=1): the
+            // committed ids, independent of how the frame router presents them.
+            emit_committed_event(
+                stdout,
+                id,
+                token,
+                generated,
+                decode_t0.elapsed().as_millis() as u64,
+            );
+            frames.push_token(tokenizer, token, frame_events);
+            hipfire_engine::emit::emit_channel_events(stdout, id, frame_events);
+            conversation_tokens.push(token);
+            emitted.push(token);
+            generated += 1;
+            if check_abort(id) {
+                return InklingSpecEnd::Cancelled { generated };
+            }
+        }
+        if generated >= max_tokens {
+            break;
+        }
+        let seed = *batch.last().expect("a window emits at least one token");
+        let emitted_before = emitted.len();
+        let step = match spec.step(
+            gpu,
+            slot,
+            position,
+            seed,
+            &emitted,
+            None,
+            0.0,
+            max_tokens - generated,
+        ) {
+            Ok(step) => step,
+            Err(e) => return InklingSpecEnd::Failed(format!("inkling2 decode failed: {e}")),
+        };
+        windows += 1;
+        proposed += step.proposed;
+        accepted += step.accepted;
+        last_window = Some((position, seed, emitted_before));
+        // The window consumed the seed and every accepted draft (an accepted
+        // EOS row included); the bonus / replacement is emitted, not forwarded.
+        rows_consumed = position + 1 + step.accepted;
+        position += step.emit.len();
+        batch = step.emit.to_vec();
+    }
+
+    // Terminal settle. AR forwards every emitted token, so its device state
+    // holds `prompt + generated` rows; the window loop consumed `rows_consumed`.
+    let want = prompt_len + generated;
+    let never = || false;
+    let mut settle = "kept";
+    let mut reset = false;
+    if rows_consumed + 1 == want {
+        // The last emitted token (the bonus / first token) is still pending:
+        // forward it, as the terminal flush of the Qwen loop does.
+        let last = *emitted.last().expect("a pending token was emitted");
+        settle = "flushed";
+        match spec.on_forced_advance(gpu, slot, &[last], rows_consumed, &never) {
+            Ok(true) => {}
+            Ok(false) | Err(_) => reset = true,
+        }
+    } else if rows_consumed > want {
+        // The window consumed an accepted EOS row AR never forwards: repair
+        // away the unretained rows, then flush the last retained token.
+        let repaired = match last_window {
+            Some((start, seed, emitted_before)) => spec
+                .repair_terminal_prefix(gpu, slot, start, seed, &emitted[emitted_before..])
+                .unwrap_or(false),
+            None => false,
+        };
+        if repaired {
+            settle = "repaired";
+            let last = *emitted.last().expect("a retained token was emitted");
+            match spec.on_forced_advance(gpu, slot, &[last], want - 1, &never) {
+                Ok(true) => {}
+                Ok(false) | Err(_) => reset = true,
+            }
+        } else {
+            reset = true;
+        }
+    } else if rows_consumed != want {
+        reset = true;
+    }
+    let mut seq_pos = want;
+    if reset {
+        settle = "reset";
+        let _ = slot.reset_after_unrepaired_terminal(gpu);
+        let _ = spec.reset_for_realign(gpu);
+        conversation_tokens.clear();
+        seq_pos = 0;
+    }
+    InklingSpecEnd::Done {
+        hit_eos,
+        generated,
+        seq_pos,
+        prefill_s,
+        decode_t0,
+        windows,
+        proposed,
+        accepted,
+        settle,
     }
 }
 

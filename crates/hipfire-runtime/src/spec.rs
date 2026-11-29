@@ -696,6 +696,15 @@ pub trait SpecTarget {
     ) -> Result<SpecAdvance, String> {
         Err("spec_advance_taps_gpu: target does not stream DSpark taps".to_string())
     }
+
+    /// Rows the target needs [`SpecTapSink::rows_capacity`] to hold so that
+    /// [`spec_advance_taps_gpu`](Self::spec_advance_taps_gpu) can keep its own
+    /// forward partition (a blocked prefill whose rows must be forwarded in the
+    /// blocks the untapped path uses). The committed DSpark binding sizes its
+    /// tap chunk to at least this. Default `0`: no requirement.
+    fn spec_tap_chunk_rows(&self, _gpu: &Gpu) -> usize {
+        0
+    }
 }
 
 /// Device destination of [`SpecTarget::spec_advance_taps_gpu`].

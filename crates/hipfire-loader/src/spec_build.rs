@@ -337,3 +337,57 @@ pub fn build_speculator(
     }
     None
 }
+
+/// The arch-24 (Inkling-2-Mini) arm of the registry: the paired DSpark sidecar's
+/// packed body over the loaded trunk, driven by the shared committed-context
+/// driver ([`hipfire_runtime::dspark_core::build_dspark_committed_speculator`]).
+/// It cannot sit inside [`build_speculator`]: the body binds the loaded trunk's
+/// device weights, so it needs the bundle and the device, which the generic
+/// cascade (arch id and policy only) never holds. The carrier calls this only
+/// for an explicit `--spec mtp` / `--spec dspark`; `sidecar` is the weights
+/// [`crate::carriers::inkling2_open_dspark`] validated against the trunk file.
+///
+/// The body borrows the trunk's unembed, embed norm and host embedding, so it
+/// must be freed before the bundle: `unload_model` frees `m.speculator` ahead of
+/// `m.state`, and a failed load frees the bundle after this refusal, never the
+/// other way round.
+pub fn build_inkling2_speculator(
+    gpu: &mut rdna_compute::Gpu,
+    sidecar: &hipfire_arch_inkling2::InklingDsparkWeights,
+    bundle: &hipfire_arch_inkling2::Inkling2Bundle,
+    ctx_capacity: usize,
+) -> Result<Box<dyn Speculator>, String> {
+    if !hipfire_arch_inkling2::prefill_supported(bundle, gpu) {
+        return Err(
+            "inkling2: speculation needs the blocked prefill (the DSpark taps are captured on it), which this load does not have; turn speculation off"
+                .into(),
+        );
+    }
+    let weights = bundle
+        .gpu_weights
+        .as_ref()
+        .ok_or("inkling2: speculation needs the GPU weights")?;
+    let position_capacity = bundle
+        .gpu_state
+        .as_ref()
+        .map(|state| state.max_seq)
+        .ok_or("inkling2: speculation needs the GPU state")?;
+    // SAFETY: the body is freed before the trunk (see above) and the trunk's
+    // weights are not moved or dropped while it lives: the bundle is boxed into
+    // `m.state`, whose heap allocation (device buffers and the host embedding
+    // vector the body points into) never moves.
+    let body = unsafe {
+        hipfire_arch_inkling2::dspark_body::load_packed_body(
+            gpu,
+            sidecar,
+            weights,
+            position_capacity,
+        )
+    }?;
+    Ok(
+        hipfire_runtime::dspark_core::build_dspark_committed_speculator(
+            Box::new(body),
+            ctx_capacity,
+        ),
+    )
+}

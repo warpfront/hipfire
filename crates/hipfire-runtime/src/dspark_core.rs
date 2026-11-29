@@ -1284,16 +1284,30 @@ impl CommittedBinding {
             ));
         }
         let row_floats = self.body.tap_schema().row_floats();
+        // The chunk holds at least what the target's forward partition needs
+        // (a blocked prefill block), else the default row count.
+        let chunk_rows = COMMITTED_TAP_CHUNK_ROWS.max(target.spec_tap_chunk_rows(gpu));
+        if self
+            .tap_chunk
+            .as_ref()
+            .is_some_and(|chunk| chunk.numel() < chunk_rows * row_floats)
+        {
+            if let Some(old) = self.tap_chunk.take() {
+                let _ = gpu.free_tensor(old);
+            }
+        }
         if self.tap_chunk.is_none() {
             self.tap_chunk = Some(
-                gpu.alloc_tensor(&[COMMITTED_TAP_CHUNK_ROWS * row_floats], DType::F32)
+                gpu.alloc_tensor(&[chunk_rows * row_floats], DType::F32)
                     .map_err(|e| format!("dspark committed binding: alloc tap chunk: {e:?}"))?,
             );
         }
+        let chunk = self.tap_chunk.as_ref().expect("allocated above");
+        let rows_capacity = chunk.numel() / row_floats;
         let mut sink = CommittedTapSink {
             body: self.body.as_mut(),
-            chunk: self.tap_chunk.as_ref().expect("allocated above"),
-            rows_capacity: COMMITTED_TAP_CHUNK_ROWS,
+            chunk,
+            rows_capacity,
         };
         let out = target.spec_advance_taps_gpu(gpu, tokens, start_pos, abort, &mut sink)?;
         if matches!(out, crate::spec::SpecAdvance::Ready { .. })

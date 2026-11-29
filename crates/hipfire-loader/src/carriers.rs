@@ -13158,6 +13158,129 @@ impl Carrier for MinimaxCarrier {
 }
 
 // ─── Inkling2Carrier ─────────────────────────────────────────────────
+//
+// Speculation on arch 24 is the explicit paired DSpark head only: Inkling's
+// one draft head (`mtp.safetensors`) packed as the artifact-C sidecar
+// `<stem>-dspark.<ext>` beside the trunk. `--spec mtp` / `speculation.mtp = on`
+// and `--spec dspark` / `speculation.dspark = on` attach it (the route is named
+// mtp, the mechanism that runs is dspark); `auto` and `off` open no file
+// (`MTP_MEASURED_AR_FLOOR = false`: no measured price beats AR).
+
+/// Whether the load explicitly asks for the Inkling draft head.
+pub(crate) fn inkling2_spec_requested(spec: &SpecLoadCfg) -> bool {
+    spec.mtp == Some(true) || spec.dspark == Some(true)
+}
+
+/// The load-summary reason an Inkling load attaches no draft head.
+fn inkling2_spec_off_note(spec: &SpecLoadCfg) -> String {
+    if spec.mtp == Some(false) || spec.dspark == Some(false) {
+        "MTP off: speculation=off".to_string()
+    } else {
+        "MTP off: auto keeps AR (mtp_measured_ar_floor=false); --spec mtp / --spec dspark attaches the paired DSpark head"
+            .to_string()
+    }
+}
+
+/// The paired DSpark sidecar of an Inkling trunk: `<stem>-dspark.<ext>` in the
+/// trunk's directory as named, else in the directory of its canonical target
+/// (a symlinked trunk). A missing file is a load error naming the expected path.
+pub(crate) fn inkling2_dspark_sidecar_path(trunk: &str) -> Result<std::path::PathBuf, String> {
+    use std::path::{Path, PathBuf};
+    fn beside(trunk: &Path) -> Option<PathBuf> {
+        Some(trunk.parent()?.join(format!(
+            "{}-dspark.{}",
+            trunk.file_stem()?.to_string_lossy(),
+            trunk.extension()?.to_string_lossy()
+        )))
+    }
+    let typed = Path::new(trunk);
+    let mut candidates: Vec<PathBuf> = beside(typed).into_iter().collect();
+    if let Some(canonical) = std::fs::canonicalize(typed)
+        .ok()
+        .and_then(|canonical| beside(&canonical))
+    {
+        if !candidates.contains(&canonical) {
+            candidates.push(canonical);
+        }
+    }
+    if let Some(found) = candidates.iter().find(|candidate| candidate.is_file()) {
+        return Ok(found.clone());
+    }
+    Err(format!(
+        "inkling2: speculation (--spec mtp / dspark) needs the paired DSpark sidecar, expected `{}` beside the trunk; pull it, or turn speculation off to load Inkling-2-Mini",
+        candidates
+            .first()
+            .map_or_else(|| format!("{trunk}-dspark"), |p| p.display().to_string())
+    ))
+}
+
+/// Resolve and validate the paired DSpark sidecar against `src`, the trunk
+/// file it must pair with (source pin, tokenizer, loop schedule, and the
+/// embedding / embed-norm / unembed digests). Read-only: nothing is allocated
+/// on the GPU, so every refusal leaves the process as it was. Returns the
+/// sidecar path and its validated host weights.
+pub(crate) fn inkling2_open_dspark(
+    src: &ModelSource,
+    trunk_path: &str,
+) -> Result<
+    (
+        std::path::PathBuf,
+        hipfire_arch_inkling2::InklingDsparkWeights,
+    ),
+    String,
+> {
+    let ModelSource::Hfq(trunk) = src else {
+        return Err(
+            "inkling2: speculation needs a single HFQ trunk (a safetensors directory has no paired DSpark sidecar)"
+                .into(),
+        );
+    };
+    let path = inkling2_dspark_sidecar_path(trunk_path)?;
+    let identity = hipfire_arch_inkling2::InklingDsparkTargetIdentity::from_trunk(
+        trunk,
+        hipfire_arch_inkling2::InklingDsparkSource::mini(),
+    )?;
+    let mut sidecar = hipfire_runtime::hfq::HfqFile::open(&path).map_err(|e| {
+        format!(
+            "inkling2: cannot open the DSpark sidecar {}: {e}",
+            path.display()
+        )
+    })?;
+    let weights = hipfire_arch_inkling2::InklingDsparkWeights::load(&sidecar, &identity)?;
+    sidecar.drop_mmap();
+    Ok((path, weights))
+}
+
+/// What an attached Inkling draft head means for the load, said once: the
+/// mechanism that runs, the missing floor, that the route loses to AR, and the
+/// retained PM4 default it displaces.
+fn inkling2_note_spec_attached(
+    bundle: &hipfire_arch_inkling2::Inkling2Bundle,
+    gpu: &rdna_compute::Gpu,
+    sidecar: &std::path::Path,
+) {
+    let name = sidecar.file_name().map_or_else(
+        || sidecar.display().to_string(),
+        |n| n.to_string_lossy().into_owned(),
+    );
+    eprintln!(
+        "[inkling2] speculation attached: route=mtp mechanism=dspark sidecar={name} K<=7, greedy interleaved verify (one shipped one-row forward per emitted token, first reject ends the window), mtp_measured_ar_floor=false"
+    );
+    eprintln!(
+        "[inkling2] mechanism=dspark explicit route is slower than AR: every emitted token still costs one eager one-row forward and the window adds the draft; use it for exactness, `auto` keeps AR"
+    );
+    if hipfire_arch_inkling2::retained_default_qualified(bundle, gpu) {
+        eprintln!(
+            "[inkling2] retained PM4 default withheld: a drafter is attached (inkling2_redline_default requires no draft); plain-AR requests on this load run the HIP graph or eager"
+        );
+    }
+    hipfire_config::load_summary::note(
+        hipfire_config::load_summary::Facet::SpecOn,
+        format!(
+            "mtp route, mechanism=dspark ({name}), K<=7 greedy interleaved, mtp_measured_ar_floor=false, slower than AR"
+        ),
+    );
+}
 
 pub struct Inkling2Carrier;
 impl Carrier for Inkling2Carrier {
@@ -13192,18 +13315,18 @@ impl Carrier for Inkling2Carrier {
         draft_path: Option<&str>,
         options: crate::admission::SourceAdmissionOptions,
     ) -> Result<(), String> {
-        // Single-GPU AR only: any spec ask, adaptive KV, or foreign drafter
-        // must refuse here — without this, `--spec mtp` would silently run
-        // AR (the default `admit_options` returns `Ok`).
+        // Single-GPU only. The one speculation route is the explicit paired
+        // DSpark head (`--spec mtp` / `speculation.mtp = on` or `--spec dspark` /
+        // `speculation.dspark = on`); every other spec ask, adaptive KV, or
+        // foreign drafter must refuse here — without this, `--spec ngram` would
+        // silently run AR (the default `admit_options` returns `Ok`).
         let spec = options.spec;
         let unsupported = [
             (
                 draft_path.is_some(),
-                "draft model (draft_path; inkling2 has no speculator)",
+                "draft model (draft_path; inkling2's only draft is its paired DSpark sidecar)",
             ),
             (spec.dflash == Some(true), "DFlash (speculation.dflash)"),
-            (spec.mtp == Some(true), "native MTP (speculation.mtp)"),
-            (spec.dspark == Some(true), "DSpark (speculation.dspark)"),
             (
                 spec.ngram_draft == Some(true),
                 "n-gram draft (speculation.ngram_draft)",
@@ -13222,7 +13345,17 @@ impl Carrier for Inkling2Carrier {
         }
         Ok(())
     }
-    // No topology_caps / spec overrides: multi-card and spec decode refuse.
+    fn spec_target_guard<'m>(
+        &self,
+        state: &'m mut Option<Box<dyn hipfire_runtime::arch_model::ArchModel>>,
+    ) -> Result<Box<dyn SpecTargetGuard + 'm>, String> {
+        Ok(Box::new(
+            hipfire_arch_inkling2::spec_target::InklingSlotGuard::take(state)?,
+        ))
+    }
+    fn mtp_measured_ar_floor(&self) -> bool {
+        hipfire_arch_inkling2::MTP_MEASURED_AR_FLOOR
+    }
     fn load(&self, src: ModelSource, ctx: &mut LoadCtx) -> Result<LoadedModel, String> {
         if ctx.pp > 1 {
             return Err(crate::pp_unsupported_message(
@@ -13245,6 +13378,18 @@ impl Carrier for Inkling2Carrier {
             expert_count_override: ctx.deepseek4_experts_per_token.is_some(),
         };
         self.admit_options(ctx.draft_path, options)?;
+        // The explicit DSpark head is validated against this trunk file BEFORE
+        // any weight is uploaded: a missing, foreign or renamed sidecar fails
+        // the load with nothing allocated. `auto` / `off` open no file.
+        let sidecar = if inkling2_spec_requested(&ctx.spec) {
+            Some(inkling2_open_dspark(&src, ctx.path)?)
+        } else {
+            hipfire_config::load_summary::note(
+                hipfire_config::load_summary::Facet::SpecOff,
+                inkling2_spec_off_note(&ctx.spec),
+            );
+            None
+        };
         let bundle = hipfire_arch_inkling2::load_inkling2_bundle(src, ctx)?;
         // Load summary states the route that actually runs: F16 KV whatever
         // the requested mode and the prefill route (blocked at the rung the
@@ -13266,11 +13411,33 @@ impl Carrier for Inkling2Carrier {
                 "single-row (one prompt token per forward, no chunking)".to_string()
             },
         );
-        // No speculator on arch 24: every spec ask refused above, so the
-        // load stays plain AR (no `build_speculator` call).
+        // The paired DSpark head, built over the loaded trunk (its body borrows
+        // the trunk's unembed / embed norm / embedding: `unload_model` frees the
+        // speculator before the bundle). A build refusal frees the bundle: the
+        // load fails with nothing resident.
+        let speculator = match sidecar {
+            None => None,
+            Some((sidecar_path, weights)) => {
+                match crate::spec_build::build_inkling2_speculator(
+                    ctx.gpu,
+                    &weights,
+                    &bundle,
+                    ctx.max_seq,
+                ) {
+                    Ok(speculator) => {
+                        inkling2_note_spec_attached(&bundle, ctx.gpu, &sidecar_path);
+                        Some(speculator)
+                    }
+                    Err(error) => {
+                        hipfire_runtime::arch_model::ArchModel::free_gpu(Box::new(bundle), ctx.gpu);
+                        return Err(error);
+                    }
+                }
+            }
+        };
         Ok(LoadedModel {
             state: Some(Box::new(bundle)),
-            speculator: None,
+            speculator,
             ..LoadedModel::skeleton(
                 meta.arch_id,
                 meta.tokenizer,
@@ -19309,5 +19476,161 @@ impl Carrier for Lfm3Carrier {
                 meta.chat_template_source,
             )
         })
+    }
+}
+
+#[cfg(test)]
+mod inkling2_spec_tests {
+    use super::*;
+    use crate::admission::SourceAdmissionOptions;
+    use std::path::{Path, PathBuf};
+
+    fn scratch_dir(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "hipfire-inkling2-spec-{tag}-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("scratch dir");
+        dir
+    }
+
+    fn touch(path: &Path) {
+        std::fs::write(path, b"x").expect("touch");
+    }
+
+    fn options(f: impl FnOnce(&mut SpecLoadCfg)) -> SourceAdmissionOptions {
+        let mut spec = SpecLoadCfg::default();
+        f(&mut spec);
+        SourceAdmissionOptions {
+            spec,
+            ..SourceAdmissionOptions::default()
+        }
+    }
+
+    #[test]
+    fn only_an_explicit_mtp_or_dspark_ask_requests_the_sidecar() {
+        let cfg = |mtp, dspark| SpecLoadCfg {
+            mtp,
+            dspark,
+            ..SpecLoadCfg::default()
+        };
+        assert!(inkling2_spec_requested(&cfg(Some(true), Some(false))));
+        assert!(inkling2_spec_requested(&cfg(Some(false), Some(true))));
+        assert!(inkling2_spec_requested(&cfg(Some(true), Some(true))));
+        // `auto` (None) and `off` (Some(false)) open no file.
+        assert!(!inkling2_spec_requested(&cfg(None, None)));
+        assert!(!inkling2_spec_requested(&cfg(Some(false), Some(false))));
+        assert!(!inkling2_spec_requested(&cfg(None, Some(false))));
+        assert!(!inkling2_spec_requested(&cfg(Some(false), None)));
+    }
+
+    #[test]
+    fn admission_admits_the_draft_head_and_still_refuses_every_other_spec_ask() {
+        let c = Inkling2Carrier;
+        assert!(c.admit_options(None, options(|_| {})).is_ok());
+        assert!(c
+            .admit_options(None, options(|s| s.mtp = Some(true)))
+            .is_ok());
+        assert!(c
+            .admit_options(None, options(|s| s.dspark = Some(true)))
+            .is_ok());
+        for (name, opts) in [
+            ("DFlash", options(|s| s.dflash = Some(true))),
+            ("n-gram", options(|s| s.ngram_draft = Some(true))),
+            (
+                "adaptive KV",
+                SourceAdmissionOptions {
+                    kv_adaptive: true,
+                    ..SourceAdmissionOptions::default()
+                },
+            ),
+            (
+                "EAGLE",
+                SourceAdmissionOptions {
+                    eagle_drafter: true,
+                    ..SourceAdmissionOptions::default()
+                },
+            ),
+        ] {
+            let error = c.admit_options(None, opts).expect_err(name);
+            assert!(error.contains(name), "{name}: {error}");
+        }
+        let error = c
+            .admit_options(Some("draft.hfq"), options(|_| {}))
+            .expect_err("a foreign draft model");
+        assert!(error.contains("draft model"), "{error}");
+    }
+
+    #[test]
+    fn the_producer_declares_no_measured_ar_floor() {
+        assert!(!Inkling2Carrier.mtp_measured_ar_floor());
+    }
+
+    #[test]
+    fn sidecar_is_stem_dspark_ext_beside_the_trunk() {
+        let dir = scratch_dir("beside");
+        let trunk = dir.join("inkling2-mini-xts-c.hfq");
+        touch(&trunk);
+        // Missing: the error names the one expected path.
+        let error = inkling2_dspark_sidecar_path(trunk.to_str().unwrap()).unwrap_err();
+        assert!(
+            error.contains("inkling2-mini-xts-c-dspark.hfq"),
+            "the expected sidecar name is in the refusal: {error}"
+        );
+        assert!(error.contains("turn speculation off"), "{error}");
+        // Renamed sidecars are not the pair.
+        for renamed in [
+            "inkling2-mini-xts-c.dspark.hfq",
+            "inkling2-mini-xts-c-dspark",
+            "inkling2-mini-xts-b-dspark.hfq",
+            "dspark-inkling2-mini-xts-c.hfq",
+            "inkling2-mini-xts-c.mtp",
+        ] {
+            touch(&dir.join(renamed));
+            assert!(
+                inkling2_dspark_sidecar_path(trunk.to_str().unwrap()).is_err(),
+                "{renamed} must not resolve as the sidecar"
+            );
+        }
+        let sidecar = dir.join("inkling2-mini-xts-c-dspark.hfq");
+        touch(&sidecar);
+        assert_eq!(
+            inkling2_dspark_sidecar_path(trunk.to_str().unwrap()).unwrap(),
+            sidecar
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_symlinked_trunk_finds_the_sidecar_beside_its_target() {
+        let dir = scratch_dir("link");
+        let real = dir.join("real");
+        let models = dir.join("models");
+        std::fs::create_dir_all(&real).unwrap();
+        std::fs::create_dir_all(&models).unwrap();
+        touch(&real.join("inkling2-mini-xts-c.hfq"));
+        touch(&real.join("inkling2-mini-xts-c-dspark.hfq"));
+        let link = models.join("inkling2-mini-xts-c.hfq");
+        std::os::unix::fs::symlink(real.join("inkling2-mini-xts-c.hfq"), &link).unwrap();
+        let found = inkling2_dspark_sidecar_path(link.to_str().unwrap()).unwrap();
+        assert_eq!(
+            std::fs::canonicalize(found).unwrap(),
+            std::fs::canonicalize(real.join("inkling2-mini-xts-c-dspark.hfq")).unwrap()
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn off_and_auto_summaries_say_why_no_file_was_opened() {
+        let off = inkling2_spec_off_note(&SpecLoadCfg {
+            mtp: Some(false),
+            dspark: Some(false),
+            ..SpecLoadCfg::default()
+        });
+        assert!(off.contains("off"), "{off}");
+        let auto = inkling2_spec_off_note(&SpecLoadCfg::default());
+        assert!(auto.contains("mtp_measured_ar_floor=false"), "{auto}");
     }
 }
