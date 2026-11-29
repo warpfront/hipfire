@@ -2092,7 +2092,7 @@ pub static FIELDS: &[ConfigField] = &[
         true,
         false,
         Some("HIPFIRE_MTP_NGRAM_COPY"),
-        "N-gram copy lane (verbatim-copy matcher, triple 5/1/63). Native Qwen4 MTP: adaptive take of up to the row-exact verify rows minus one, row-0 confirmation only until the copy source is established, kept on floor-retired requests; on/1 arms it wherever the native Qwen4 n-gram source is armed; off/0 keeps the 5/3/3 pool with row-0 confirmation on every takeover (kill switch). Inkling-2-Mini (arch 24), explicit route only (--spec mtp / --spec dspark; auto and off speculation never arm it): a copy hit takes the window (up to 8 rows) through the exact batched verify, point-mass proposal law on sampled requests, request-local index; --spec mtp without the DSpark sidecar runs the lane alone (copy-only, mechanism=copy); on/1 arms it, off/0 leaves DSpark-only windows. auto (default) arms Qwen4 on gfx1151 and gfx1201 and Inkling on no GPU yet (INKLING2_COPY_AUTO_GPUS, filled by the per-card kill gate); every other GPU stays off."
+        "N-gram copy lane (verbatim-copy matcher, triple 5/1/63). Native Qwen4 MTP: adaptive take of up to the row-exact verify rows minus one, row-0 confirmation only until the copy source is established, kept on floor-retired requests; on/1 arms it wherever the native Qwen4 n-gram source is armed; off/0 keeps the 5/3/3 pool with row-0 confirmation on every takeover (kill switch). Inkling-2-Mini (arch 24), explicit route only (--spec mtp / --spec dspark; auto and off speculation never arm it): a copy hit takes the window (up to 8 rows) through the exact batched verify, point-mass proposal law on sampled requests, request-local index; --spec mtp without the DSpark sidecar runs the lane alone (copy-only, mechanism=copy); on/1 arms it, off/0 leaves DSpark-only windows. auto (default) arms Qwen4 on gfx1151 and gfx1201 and Inkling on gfx1201 (INKLING2_COPY_AUTO_GPUS, per-card kill gate); every other GPU stays off."
     ),
     field!(
         "speculation.mode",
@@ -9285,7 +9285,7 @@ fn copy_lane_declared_arch(model_arch: u32) -> bool {
 /// cleared 1.10 on the copy prompt class (`B4-REPORT`, VERDICT §3 experiment
 /// 1). Everywhere else the lane stays opt-in (`speculation.mtp_ngram_copy =
 /// on`).
-pub const INKLING2_COPY_AUTO_GPUS: &[&str] = &[];
+pub const INKLING2_COPY_AUTO_GPUS: &[&str] = &["gfx1201"];
 /// The GPUs the copy lane's `auto` arms: native Qwen4 MTP (model arch 16) on
 /// gfx1151 and gfx1201, Inkling-2-Mini (model arch 24) on
 /// [`INKLING2_COPY_AUTO_GPUS`].
