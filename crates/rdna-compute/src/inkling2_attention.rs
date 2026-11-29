@@ -43,6 +43,9 @@
 //! and source. They keep the incumbent KT64 body and split ABI, dequantize
 //! packed 72-byte records during the shared GQA tile fill, and are not selected
 //! by any product host/default dispatch.
+//!
+//! The Q8_0 KT64 launchers below are the same shape for packed 136-byte
+//! records (f16 group scale + 32 int8 codes); exact gfx1100 only.
 
 pub const INKLING2_ATTN_FA2_MODULE: &str = "inkling2_attention_fa2";
 
@@ -490,6 +493,91 @@ pub const INKLING2_ATTN_FA2_Q4_KT64_GFX11_FILL_BENCH_HIP_SRC: &str = concat!(
 pub const INKLING2_ATTN_FA2_Q4_KT64_GFX11_FILL_BENCH: &str =
     "inkling2_attn_fa2_q4_fill_bench_gfx11";
 
+/// Developer-only gfx11 Q8_0 KT64 modules. Separate from the incumbent
+/// F16 KT64, the gfx1201 sources and the Q4 KT64 family; no host/default
+/// route selects them. The fill dequantizes each packed 136-byte record once
+/// per KV head/tile.
+pub const INKLING2_ATTN_FA2_Q8_KT64_GFX11_MODULE: &str = "inkling2_attention_fa2_q8_kt64_gfx11";
+pub const INKLING2_ATTN_FA2_Q8_KT64_GFX11_RELB_MODULE: &str =
+    "inkling2_attention_fa2_q8_kt64_relb_gfx11";
+pub const INKLING2_ATTN_FA2_Q8_KT64_GFX11_POS_MODULE: &str =
+    "inkling2_attention_fa2_q8_kt64_pos_gfx11";
+pub const INKLING2_ATTN_FA2_Q8_KT64_GFX11_HIP_SRC: &str =
+    include_str!("../../../kernels/src/inkling2_attn_fa2_decode_q8_kt64.gfx11.hip");
+pub const INKLING2_ATTN_FA2_Q8_KT64_GFX11_RELB_HIP_SRC: &str = concat!(
+    "#define INK_FA2_RELB 1\n",
+    include_str!("../../../kernels/src/inkling2_attn_fa2_decode_q8_kt64.gfx11.hip")
+);
+pub const INKLING2_ATTN_FA2_Q8_KT64_GFX11_POS_HIP_SRC: &str = concat!(
+    "#define INK_FA2_POS 1\n#define INK_FA2_RELB 1\n",
+    include_str!("../../../kernels/src/inkling2_attn_fa2_decode_q8_kt64.gfx11.hip")
+);
+
+/// Developer-only Q8 KT64 partial symbols (grid `[splits, 8, 1]`).
+pub const INKLING2_ATTN_FA2_Q8_KT64_GFX11_PARTIAL: &str = "inkling2_attn_fa2_partial_q8_kt64_gfx11";
+pub const INKLING2_ATTN_FA2_Q8_KT64_GFX11_PARTIAL_RELB: &str =
+    "inkling2_attn_fa2_partial_relb_q8_kt64_gfx11";
+pub const INKLING2_ATTN_FA2_Q8_KT64_GFX11_PARTIAL_POS: &str =
+    "inkling2_attn_fa2_partial_pos_q8_kt64_gfx11";
+
+/// Developer-only Q8 KT64 merge symbols (grid `[24, 1, 1]`).
+pub const INKLING2_ATTN_FA2_Q8_KT64_GFX11_MERGE: &str = "inkling2_attn_fa2_merge_q8_kt64_gfx11";
+pub const INKLING2_ATTN_FA2_Q8_KT64_GFX11_MERGE_POS: &str =
+    "inkling2_attn_fa2_merge_pos_q8_kt64_gfx11";
+
+/// Test-only contiguous-row fill/dequant timing hook.
+pub const INKLING2_ATTN_FA2_Q8_KT64_GFX11_FILL_BENCH_MODULE: &str =
+    "inkling2_attention_fa2_q8_fill_bench_gfx11";
+pub const INKLING2_ATTN_FA2_Q8_KT64_GFX11_FILL_BENCH_HIP_SRC: &str = concat!(
+    "#define INK_FA2_Q8_FILL_BENCH 1\n",
+    include_str!("../../../kernels/src/inkling2_attn_fa2_decode_q8_kt64.gfx11.hip")
+);
+pub const INKLING2_ATTN_FA2_Q8_KT64_GFX11_FILL_BENCH: &str =
+    "inkling2_attn_fa2_q8_fill_bench_gfx11";
+
+/// Developer-only gfx11 fwht4/lloyd4 KT64 modules. Separate from the incumbent
+/// F16 KT64, the gfx1201 sources and the Q4/Q8 KT64 families; no host/default
+/// route selects them. The fill dequantizes each packed 68-byte
+/// `cnorm * TURBO_C4` record once per KV head/tile. The kernel file uses
+/// `TURBO_C4` without including it (the runtime hipcc has no `-I kernels/src`);
+/// the launcher prepends `turbo_common.h`, the `kernels.rs` concat pattern for
+/// turbo-family sources. Lloyd4 rides free: V records share the rotated 68-byte
+/// codec, so no second loader or module exists.
+pub const INKLING2_ATTN_FA2_FWHT4_KT64_GFX11_MODULE: &str =
+    "inkling2_attention_fa2_fwht4_kt64_gfx11";
+pub const INKLING2_ATTN_FA2_FWHT4_KT64_GFX11_RELB_MODULE: &str =
+    "inkling2_attention_fa2_fwht4_kt64_relb_gfx11";
+pub const INKLING2_ATTN_FA2_FWHT4_KT64_GFX11_POS_MODULE: &str =
+    "inkling2_attention_fa2_fwht4_kt64_pos_gfx11";
+pub const INKLING2_ATTN_FA2_FWHT4_KT64_GFX11_HIP_SRC: &str = concat!(
+    include_str!("../../../kernels/src/turbo_common.h"),
+    include_str!("../../../kernels/src/inkling2_attn_fa2_decode_fwht4_kt64.gfx11.hip"),
+);
+pub const INKLING2_ATTN_FA2_FWHT4_KT64_GFX11_RELB_HIP_SRC: &str = concat!(
+    "#define INK_FA2_RELB 1\n",
+    include_str!("../../../kernels/src/turbo_common.h"),
+    include_str!("../../../kernels/src/inkling2_attn_fa2_decode_fwht4_kt64.gfx11.hip"),
+);
+pub const INKLING2_ATTN_FA2_FWHT4_KT64_GFX11_POS_HIP_SRC: &str = concat!(
+    "#define INK_FA2_POS 1\n#define INK_FA2_RELB 1\n",
+    include_str!("../../../kernels/src/turbo_common.h"),
+    include_str!("../../../kernels/src/inkling2_attn_fa2_decode_fwht4_kt64.gfx11.hip"),
+);
+
+/// Developer-only fwht4 KT64 partial symbols (grid `[splits, 8, 1]`).
+pub const INKLING2_ATTN_FA2_FWHT4_KT64_GFX11_PARTIAL: &str =
+    "inkling2_attn_fa2_partial_fwht4_kt64_gfx11";
+pub const INKLING2_ATTN_FA2_FWHT4_KT64_GFX11_PARTIAL_RELB: &str =
+    "inkling2_attn_fa2_partial_relb_fwht4_kt64_gfx11";
+pub const INKLING2_ATTN_FA2_FWHT4_KT64_GFX11_PARTIAL_POS: &str =
+    "inkling2_attn_fa2_partial_pos_fwht4_kt64_gfx11";
+
+/// Developer-only fwht4 KT64 merge symbols (grid `[24, 1, 1]`).
+pub const INKLING2_ATTN_FA2_FWHT4_KT64_GFX11_MERGE: &str =
+    "inkling2_attn_fa2_merge_fwht4_kt64_gfx11";
+pub const INKLING2_ATTN_FA2_FWHT4_KT64_GFX11_MERGE_POS: &str =
+    "inkling2_attn_fa2_merge_pos_fwht4_kt64_gfx11";
+
 /// Modules, sources and symbols of the FA2 decode kernels of one exact target.
 struct Fa2Target {
     /// Plain (`Fa2Bias::Rows`) partial and the merge share this module.
@@ -804,6 +892,477 @@ fn inkling2_fa2_q4_kt64_pos_admit(a: &Inkling2Fa2DecodePos<'_>) -> Result<(), St
         a.oacc,
         crate::DType::F32,
         inkling2_fa2_q4_kt64_count(oacc_values, 4)?,
+    )?;
+    Ok(())
+}
+
+const INKLING2_Q8_RECORD_BYTES: usize = 136;
+
+fn inkling2_fa2_q8_kt64_count(a: usize, b: usize) -> Result<usize, String> {
+    a.checked_mul(b)
+        .ok_or_else(|| "operand element count overflows".to_string())
+}
+
+fn inkling2_fa2_q8_kt64_logical_bytes(t: &GpuTensor) -> Option<usize> {
+    t.shape
+        .iter()
+        .try_fold(1usize, |n, &dim| n.checked_mul(dim))
+        .and_then(|n| n.checked_mul(t.dtype.size()))
+}
+
+fn inkling2_fa2_q8_kt64_require(
+    name: &str,
+    t: &GpuTensor,
+    dtype: crate::DType,
+    required: usize,
+) -> Result<(), String> {
+    if t.dtype == dtype
+        && inkling2_fa2_q8_kt64_logical_bytes(t).is_some_and(|n| n >= required)
+        && t.buf.size() >= required
+    {
+        Ok(())
+    } else {
+        Err(format!(
+            "inkling2_attn_decode_fa2_q8_kt64: {name} dtype/capacity mismatch"
+        ))
+    }
+}
+
+fn inkling2_fa2_q8_kt64_lengths(n_kv: usize, splits: usize) -> Result<(i32, i32), String> {
+    if n_kv == 0 || splits == 0 || splits > INKLING2_ATTN_MAX_SPLITS {
+        return Err(format!(
+            "inkling2_attn_decode_fa2_q8_kt64: splits {splits}, n_kv {n_kv}"
+        ));
+    }
+    if n_kv > i32::MAX as usize - 63 {
+        return Err("inkling2_attn_decode_fa2_q8_kt64: n_kv overflows KT64 tile arithmetic".into());
+    }
+    Ok((
+        i32::try_from(n_kv)
+            .map_err(|_| "inkling2_attn_decode_fa2_q8_kt64: n_kv exceeds i32".to_string())?,
+        i32::try_from(splits)
+            .map_err(|_| "inkling2_attn_decode_fa2_q8_kt64: splits exceeds i32".to_string())?,
+    ))
+}
+
+/// Validate all eight packed planes and return their minimum logical row
+/// capacity. Allocation slack is deliberately not a cache row.
+fn inkling2_fa2_q8_kt64_planes(
+    k_cache: &[GpuTensor],
+    v_cache: &[GpuTensor],
+    rows: usize,
+) -> Result<i32, String> {
+    if k_cache.len() != INKLING2_ATTN_KV_HEADS || v_cache.len() != INKLING2_ATTN_KV_HEADS {
+        return Err("inkling2_attn_decode_fa2_q8_kt64: need 8 K and 8 V head planes".into());
+    }
+    let required = inkling2_fa2_q8_kt64_count(rows, INKLING2_Q8_RECORD_BYTES)?;
+    let mut cache_rows = usize::MAX;
+    for (i, t) in k_cache.iter().chain(v_cache).enumerate() {
+        inkling2_fa2_q8_kt64_require(&format!("K/V plane {i}"), t, crate::DType::Q8_0, required)?;
+        let logical = inkling2_fa2_q8_kt64_logical_bytes(t)
+            .expect("packed plane logical extent was checked above");
+        if logical % INKLING2_Q8_RECORD_BYTES != 0 {
+            return Err(format!(
+                "inkling2_attn_decode_fa2_q8_kt64: K/V plane {i} logical extent is not a 136-byte record multiple"
+            ));
+        }
+        cache_rows = cache_rows.min(logical / INKLING2_Q8_RECORD_BYTES);
+    }
+    i32::try_from(cache_rows)
+        .map_err(|_| "inkling2_attn_decode_fa2_q8_kt64: K/V cache row capacity exceeds i32".into())
+}
+
+fn inkling2_fa2_q8_kt64_map_admit(
+    q: &GpuTensor,
+    k_cache: &[GpuTensor],
+    v_cache: &[GpuTensor],
+    bias: &Fa2Bias<'_>,
+    slots: &GpuTensor,
+    lse: &GpuTensor,
+    oacc: &GpuTensor,
+    out: &GpuTensor,
+    n_kv: usize,
+    splits: usize,
+) -> Result<i32, String> {
+    inkling2_fa2_q8_kt64_lengths(n_kv, splits)?;
+    let cache_rows = inkling2_fa2_q8_kt64_planes(k_cache, v_cache, n_kv)?;
+    let h = INKLING2_ATTN_HEADS;
+    let d = INKLING2_ATTN_HEAD_DIM;
+    let q_bytes = inkling2_fa2_q8_kt64_count(inkling2_fa2_q8_kt64_count(h, d)?, 4)?;
+    inkling2_fa2_q8_kt64_require("q", q, crate::DType::F32, q_bytes)?;
+    inkling2_fa2_q8_kt64_require("out", out, crate::DType::F32, q_bytes)?;
+    match bias {
+        Fa2Bias::Rows(b) => {
+            let values = inkling2_fa2_q8_kt64_count(h, n_kv)?;
+            inkling2_fa2_q8_kt64_require(
+                "bias",
+                b,
+                crate::DType::F32,
+                inkling2_fa2_q8_kt64_count(values, 4)?,
+            )?;
+        }
+        Fa2Bias::Rel {
+            rel,
+            table,
+            sink,
+            dists,
+            n_rel,
+            n_extent,
+        } => {
+            if *n_rel == 0
+                || *n_rel > i32::MAX as usize
+                || *n_extent == 0
+                || *n_extent > i32::MAX as usize
+            {
+                return Err(format!(
+                    "inkling2_attn_decode_fa2_q8_kt64: n_rel {n_rel}, n_extent {n_extent}"
+                ));
+            }
+            let rel_values = inkling2_fa2_q8_kt64_count(h, *n_rel)?;
+            let table_values = inkling2_fa2_q8_kt64_count(*n_rel, *n_extent)?;
+            inkling2_fa2_q8_kt64_require(
+                "rel",
+                rel,
+                crate::DType::F32,
+                inkling2_fa2_q8_kt64_count(rel_values, 4)?,
+            )?;
+            inkling2_fa2_q8_kt64_require(
+                "table",
+                table,
+                crate::DType::F32,
+                inkling2_fa2_q8_kt64_count(table_values, 4)?,
+            )?;
+            inkling2_fa2_q8_kt64_require(
+                "sink",
+                sink,
+                crate::DType::F32,
+                inkling2_fa2_q8_kt64_count(h, 4)?,
+            )?;
+            inkling2_fa2_q8_kt64_require(
+                "dists",
+                dists,
+                crate::DType::Raw,
+                inkling2_fa2_q8_kt64_count(n_kv, 4)?,
+            )?;
+        }
+    }
+    inkling2_fa2_q8_kt64_require(
+        "slots",
+        slots,
+        crate::DType::Raw,
+        inkling2_fa2_q8_kt64_count(n_kv, 4)?,
+    )?;
+    let lse_values = inkling2_fa2_q8_kt64_count(splits, h)?;
+    let oacc_values = inkling2_fa2_q8_kt64_count(lse_values, d)?;
+    inkling2_fa2_q8_kt64_require(
+        "lse",
+        lse,
+        crate::DType::F32,
+        inkling2_fa2_q8_kt64_count(lse_values, 4)?,
+    )?;
+    inkling2_fa2_q8_kt64_require(
+        "oacc",
+        oacc,
+        crate::DType::F32,
+        inkling2_fa2_q8_kt64_count(oacc_values, 4)?,
+    )?;
+    Ok(cache_rows)
+}
+
+fn inkling2_fa2_q8_kt64_pos_admit(a: &Inkling2Fa2DecodePos<'_>) -> Result<(), String> {
+    let bad = |m: String| Err(format!("inkling2_attn_decode_fa2_q8_kt64_pos: {m}"));
+    let h = INKLING2_ATTN_HEADS;
+    let d = INKLING2_ATTN_HEAD_DIM;
+    let ring = a.addr.ring_rows as usize;
+    let cap = a.split_cap;
+    if cap == 0 || cap > INKLING2_ATTN_MAX_SPLITS {
+        return bad(format!("split_cap {cap}"));
+    }
+    if ring == 0 || ring > i32::MAX as usize - 63 {
+        return bad(format!("ring_rows {ring} overflows KT64 tile arithmetic"));
+    }
+    if a.n_rel == 0
+        || a.n_rel > i32::MAX as usize
+        || a.n_extent == 0
+        || a.n_extent > i32::MAX as usize
+    {
+        return bad(format!("n_rel {}, n_extent {}", a.n_rel, a.n_extent));
+    }
+    inkling2_fa2_q8_kt64_planes(&a.k_cache, &a.v_cache, ring)?;
+    let q_bytes = inkling2_fa2_q8_kt64_count(inkling2_fa2_q8_kt64_count(h, d)?, 4)?;
+    let rel_values = inkling2_fa2_q8_kt64_count(h, a.n_rel)?;
+    let table_values = inkling2_fa2_q8_kt64_count(a.n_rel, a.n_extent)?;
+    let lse_values = inkling2_fa2_q8_kt64_count(cap, h)?;
+    let oacc_values = inkling2_fa2_q8_kt64_count(lse_values, d)?;
+    inkling2_fa2_q8_kt64_require("q", a.q, crate::DType::F32, q_bytes)?;
+    inkling2_fa2_q8_kt64_require("out", a.out, crate::DType::F32, q_bytes)?;
+    inkling2_fa2_q8_kt64_require(
+        "rel",
+        a.rel,
+        crate::DType::F32,
+        inkling2_fa2_q8_kt64_count(rel_values, 4)?,
+    )?;
+    inkling2_fa2_q8_kt64_require(
+        "table",
+        a.table,
+        crate::DType::F32,
+        inkling2_fa2_q8_kt64_count(table_values, 4)?,
+    )?;
+    inkling2_fa2_q8_kt64_require(
+        "sink",
+        a.sink,
+        crate::DType::F32,
+        inkling2_fa2_q8_kt64_count(h, 4)?,
+    )?;
+    inkling2_fa2_q8_kt64_require("pos", a.addr.pos, crate::DType::Raw, 4)?;
+    inkling2_fa2_q8_kt64_require(
+        "lse",
+        a.lse,
+        crate::DType::F32,
+        inkling2_fa2_q8_kt64_count(lse_values, 4)?,
+    )?;
+    inkling2_fa2_q8_kt64_require(
+        "oacc",
+        a.oacc,
+        crate::DType::F32,
+        inkling2_fa2_q8_kt64_count(oacc_values, 4)?,
+    )?;
+    Ok(())
+}
+
+const INKLING2_FWHT4_RECORD_BYTES: usize = 68;
+
+fn inkling2_fa2_fwht4_kt64_count(a: usize, b: usize) -> Result<usize, String> {
+    a.checked_mul(b)
+        .ok_or_else(|| "operand element count overflows".to_string())
+}
+
+fn inkling2_fa2_fwht4_kt64_logical_bytes(t: &GpuTensor) -> Option<usize> {
+    t.shape
+        .iter()
+        .try_fold(1usize, |n, &dim| n.checked_mul(dim))
+        .and_then(|n| n.checked_mul(t.dtype.size()))
+}
+
+fn inkling2_fa2_fwht4_kt64_require(
+    name: &str,
+    t: &GpuTensor,
+    dtype: crate::DType,
+    required: usize,
+) -> Result<(), String> {
+    if t.dtype == dtype
+        && inkling2_fa2_fwht4_kt64_logical_bytes(t).is_some_and(|n| n >= required)
+        && t.buf.size() >= required
+    {
+        Ok(())
+    } else {
+        Err(format!(
+            "inkling2_attn_decode_fa2_fwht4_kt64: {name} dtype/capacity mismatch"
+        ))
+    }
+}
+
+fn inkling2_fa2_fwht4_kt64_lengths(n_kv: usize, splits: usize) -> Result<(i32, i32), String> {
+    if n_kv == 0 || splits == 0 || splits > INKLING2_ATTN_MAX_SPLITS {
+        return Err(format!(
+            "inkling2_attn_decode_fa2_fwht4_kt64: splits {splits}, n_kv {n_kv}"
+        ));
+    }
+    if n_kv > i32::MAX as usize - 63 {
+        return Err(
+            "inkling2_attn_decode_fa2_fwht4_kt64: n_kv overflows KT64 tile arithmetic".into(),
+        );
+    }
+    Ok((
+        i32::try_from(n_kv)
+            .map_err(|_| "inkling2_attn_decode_fa2_fwht4_kt64: n_kv exceeds i32".to_string())?,
+        i32::try_from(splits)
+            .map_err(|_| "inkling2_attn_decode_fa2_fwht4_kt64: splits exceeds i32".to_string())?,
+    ))
+}
+
+/// Validate all eight packed planes and return their minimum logical row
+/// capacity. Allocation slack is deliberately not a cache row.
+fn inkling2_fa2_fwht4_kt64_planes(
+    k_cache: &[GpuTensor],
+    v_cache: &[GpuTensor],
+    rows: usize,
+) -> Result<i32, String> {
+    if k_cache.len() != INKLING2_ATTN_KV_HEADS || v_cache.len() != INKLING2_ATTN_KV_HEADS {
+        return Err("inkling2_attn_decode_fa2_fwht4_kt64: need 8 K and 8 V head planes".into());
+    }
+    let required = inkling2_fa2_fwht4_kt64_count(rows, INKLING2_FWHT4_RECORD_BYTES)?;
+    let mut cache_rows = usize::MAX;
+    for (i, t) in k_cache.iter().chain(v_cache).enumerate() {
+        inkling2_fa2_fwht4_kt64_require(&format!("K/V plane {i}"), t, crate::DType::Raw, required)?;
+        let logical = inkling2_fa2_fwht4_kt64_logical_bytes(t)
+            .expect("packed plane logical extent was checked above");
+        if logical % INKLING2_FWHT4_RECORD_BYTES != 0 {
+            return Err(format!(
+                "inkling2_attn_decode_fa2_fwht4_kt64: K/V plane {i} logical extent is not a 68-byte record multiple"
+            ));
+        }
+        cache_rows = cache_rows.min(logical / INKLING2_FWHT4_RECORD_BYTES);
+    }
+    i32::try_from(cache_rows).map_err(|_| {
+        "inkling2_attn_decode_fa2_fwht4_kt64: K/V cache row capacity exceeds i32".into()
+    })
+}
+
+fn inkling2_fa2_fwht4_kt64_map_admit(
+    q: &GpuTensor,
+    k_cache: &[GpuTensor],
+    v_cache: &[GpuTensor],
+    bias: &Fa2Bias<'_>,
+    slots: &GpuTensor,
+    lse: &GpuTensor,
+    oacc: &GpuTensor,
+    out: &GpuTensor,
+    n_kv: usize,
+    splits: usize,
+) -> Result<i32, String> {
+    inkling2_fa2_fwht4_kt64_lengths(n_kv, splits)?;
+    let cache_rows = inkling2_fa2_fwht4_kt64_planes(k_cache, v_cache, n_kv)?;
+    let h = INKLING2_ATTN_HEADS;
+    let d = INKLING2_ATTN_HEAD_DIM;
+    let q_bytes = inkling2_fa2_fwht4_kt64_count(inkling2_fa2_fwht4_kt64_count(h, d)?, 4)?;
+    inkling2_fa2_fwht4_kt64_require("q", q, crate::DType::F32, q_bytes)?;
+    inkling2_fa2_fwht4_kt64_require("out", out, crate::DType::F32, q_bytes)?;
+    match bias {
+        Fa2Bias::Rows(b) => {
+            let values = inkling2_fa2_fwht4_kt64_count(h, n_kv)?;
+            inkling2_fa2_fwht4_kt64_require(
+                "bias",
+                b,
+                crate::DType::F32,
+                inkling2_fa2_fwht4_kt64_count(values, 4)?,
+            )?;
+        }
+        Fa2Bias::Rel {
+            rel,
+            table,
+            sink,
+            dists,
+            n_rel,
+            n_extent,
+        } => {
+            if *n_rel == 0
+                || *n_rel > i32::MAX as usize
+                || *n_extent == 0
+                || *n_extent > i32::MAX as usize
+            {
+                return Err(format!(
+                    "inkling2_attn_decode_fa2_fwht4_kt64: n_rel {n_rel}, n_extent {n_extent}"
+                ));
+            }
+            let rel_values = inkling2_fa2_fwht4_kt64_count(h, *n_rel)?;
+            let table_values = inkling2_fa2_fwht4_kt64_count(*n_rel, *n_extent)?;
+            inkling2_fa2_fwht4_kt64_require(
+                "rel",
+                rel,
+                crate::DType::F32,
+                inkling2_fa2_fwht4_kt64_count(rel_values, 4)?,
+            )?;
+            inkling2_fa2_fwht4_kt64_require(
+                "table",
+                table,
+                crate::DType::F32,
+                inkling2_fa2_fwht4_kt64_count(table_values, 4)?,
+            )?;
+            inkling2_fa2_fwht4_kt64_require(
+                "sink",
+                sink,
+                crate::DType::F32,
+                inkling2_fa2_fwht4_kt64_count(h, 4)?,
+            )?;
+            inkling2_fa2_fwht4_kt64_require(
+                "dists",
+                dists,
+                crate::DType::Raw,
+                inkling2_fa2_fwht4_kt64_count(n_kv, 4)?,
+            )?;
+        }
+    }
+    inkling2_fa2_fwht4_kt64_require(
+        "slots",
+        slots,
+        crate::DType::Raw,
+        inkling2_fa2_fwht4_kt64_count(n_kv, 4)?,
+    )?;
+    let lse_values = inkling2_fa2_fwht4_kt64_count(splits, h)?;
+    let oacc_values = inkling2_fa2_fwht4_kt64_count(lse_values, d)?;
+    inkling2_fa2_fwht4_kt64_require(
+        "lse",
+        lse,
+        crate::DType::F32,
+        inkling2_fa2_fwht4_kt64_count(lse_values, 4)?,
+    )?;
+    inkling2_fa2_fwht4_kt64_require(
+        "oacc",
+        oacc,
+        crate::DType::F32,
+        inkling2_fa2_fwht4_kt64_count(oacc_values, 4)?,
+    )?;
+    Ok(cache_rows)
+}
+
+fn inkling2_fa2_fwht4_kt64_pos_admit(a: &Inkling2Fa2DecodePos<'_>) -> Result<(), String> {
+    let bad = |m: String| Err(format!("inkling2_attn_decode_fa2_fwht4_kt64_pos: {m}"));
+    let h = INKLING2_ATTN_HEADS;
+    let d = INKLING2_ATTN_HEAD_DIM;
+    let ring = a.addr.ring_rows as usize;
+    let cap = a.split_cap;
+    if cap == 0 || cap > INKLING2_ATTN_MAX_SPLITS {
+        return bad(format!("split_cap {cap}"));
+    }
+    if ring == 0 || ring > i32::MAX as usize - 63 {
+        return bad(format!("ring_rows {ring} overflows KT64 tile arithmetic"));
+    }
+    if a.n_rel == 0
+        || a.n_rel > i32::MAX as usize
+        || a.n_extent == 0
+        || a.n_extent > i32::MAX as usize
+    {
+        return bad(format!("n_rel {}, n_extent {}", a.n_rel, a.n_extent));
+    }
+    inkling2_fa2_fwht4_kt64_planes(&a.k_cache, &a.v_cache, ring)?;
+    let q_bytes = inkling2_fa2_fwht4_kt64_count(inkling2_fa2_fwht4_kt64_count(h, d)?, 4)?;
+    let rel_values = inkling2_fa2_fwht4_kt64_count(h, a.n_rel)?;
+    let table_values = inkling2_fa2_fwht4_kt64_count(a.n_rel, a.n_extent)?;
+    let lse_values = inkling2_fa2_fwht4_kt64_count(cap, h)?;
+    let oacc_values = inkling2_fa2_fwht4_kt64_count(lse_values, d)?;
+    inkling2_fa2_fwht4_kt64_require("q", a.q, crate::DType::F32, q_bytes)?;
+    inkling2_fa2_fwht4_kt64_require("out", a.out, crate::DType::F32, q_bytes)?;
+    inkling2_fa2_fwht4_kt64_require(
+        "rel",
+        a.rel,
+        crate::DType::F32,
+        inkling2_fa2_fwht4_kt64_count(rel_values, 4)?,
+    )?;
+    inkling2_fa2_fwht4_kt64_require(
+        "table",
+        a.table,
+        crate::DType::F32,
+        inkling2_fa2_fwht4_kt64_count(table_values, 4)?,
+    )?;
+    inkling2_fa2_fwht4_kt64_require(
+        "sink",
+        a.sink,
+        crate::DType::F32,
+        inkling2_fa2_fwht4_kt64_count(h, 4)?,
+    )?;
+    inkling2_fa2_fwht4_kt64_require("pos", a.addr.pos, crate::DType::Raw, 4)?;
+    inkling2_fa2_fwht4_kt64_require(
+        "lse",
+        a.lse,
+        crate::DType::F32,
+        inkling2_fa2_fwht4_kt64_count(lse_values, 4)?,
+    )?;
+    inkling2_fa2_fwht4_kt64_require(
+        "oacc",
+        a.oacc,
+        crate::DType::F32,
+        inkling2_fa2_fwht4_kt64_count(oacc_values, 4)?,
     )?;
     Ok(())
 }
@@ -1247,6 +1806,475 @@ impl Gpu {
     }
 }
 
+impl Gpu {
+    /// Developer-only gfx11 Q8_0 KT64 split-KV FA2 decode.
+    ///
+    /// Same Rows/RELB operands and scratch layout as
+    /// [`Gpu::inkling2_attn_decode_fa2`], with strict Raw/logical/physical
+    /// admission. Mapped slots outside the minimum logical K/V plane row
+    /// capacity are absent keys and are never read. This entry is not selected
+    /// by beta host/default dispatch; non-F16 product attention stays scalar.
+    #[allow(clippy::too_many_arguments)]
+    pub fn inkling2_attn_decode_fa2_q8_kt64(
+        &mut self,
+        q: &GpuTensor,
+        k_cache: &[GpuTensor],
+        v_cache: &[GpuTensor],
+        bias: Fa2Bias<'_>,
+        slots: &GpuTensor,
+        lse: &GpuTensor,
+        oacc: &GpuTensor,
+        out: &GpuTensor,
+        n_kv: usize,
+        splits: usize,
+    ) -> HipResult<()> {
+        self.bind_thread()?;
+        if !self.arch_caps.is_gfx1100() {
+            return Err(HipError::new(
+                0,
+                &format!(
+                    "inkling2_attn_decode_fa2_q8_kt64: exact gfx1100 only, not {}",
+                    self.arch
+                ),
+            ));
+        }
+        let cache_rows_val = inkling2_fa2_q8_kt64_map_admit(
+            q, k_cache, v_cache, &bias, slots, lse, oacc, out, n_kv, splits,
+        )
+        .map_err(|m| HipError::new(0, &m))?;
+        let (module, source, partial) = match &bias {
+            Fa2Bias::Rows(_) => (
+                INKLING2_ATTN_FA2_Q8_KT64_GFX11_MODULE,
+                INKLING2_ATTN_FA2_Q8_KT64_GFX11_HIP_SRC,
+                INKLING2_ATTN_FA2_Q8_KT64_GFX11_PARTIAL,
+            ),
+            Fa2Bias::Rel { .. } => (
+                INKLING2_ATTN_FA2_Q8_KT64_GFX11_RELB_MODULE,
+                INKLING2_ATTN_FA2_Q8_KT64_GFX11_RELB_HIP_SRC,
+                INKLING2_ATTN_FA2_Q8_KT64_GFX11_PARTIAL_RELB,
+            ),
+        };
+        self.ensure_kernel(module, source, partial)?;
+        self.ensure_kernel(
+            INKLING2_ATTN_FA2_Q8_KT64_GFX11_MODULE,
+            INKLING2_ATTN_FA2_Q8_KT64_GFX11_HIP_SRC,
+            INKLING2_ATTN_FA2_Q8_KT64_GFX11_MERGE,
+        )?;
+
+        let q_ptr = q.buf.as_ptr();
+        let kp = KvPlanes(std::array::from_fn(|i| {
+            k_cache[i].buf.as_ptr() as *const c_void
+        }));
+        let vp = KvPlanes(std::array::from_fn(|i| {
+            v_cache[i].buf.as_ptr() as *const c_void
+        }));
+        let slots_ptr = slots.buf.as_ptr();
+        let lse_ptr = lse.buf.as_ptr();
+        let oacc_ptr = oacc.buf.as_ptr();
+        let out_ptr = out.buf.as_ptr();
+        let n_kv_val = n_kv as i32;
+        let splits_val = splits as i32;
+        let isd = 1.0f32 / (INKLING2_ATTN_HEAD_DIM as f32).sqrt();
+        let (bias_ptrs, bias_ints): (Vec<*mut c_void>, Vec<i32>) = match &bias {
+            Fa2Bias::Rows(b) => (vec![b.buf.as_ptr()], Vec::new()),
+            Fa2Bias::Rel {
+                rel,
+                table,
+                sink,
+                dists,
+                n_rel,
+                n_extent,
+            } => (
+                vec![
+                    rel.buf.as_ptr(),
+                    table.buf.as_ptr(),
+                    sink.buf.as_ptr(),
+                    dists.buf.as_ptr(),
+                ],
+                vec![*n_rel as i32, *n_extent as i32],
+            ),
+        };
+        let mut params: Vec<*mut c_void> = vec![
+            &q_ptr as *const _ as *mut c_void,
+            &kp as *const _ as *mut c_void,
+            &vp as *const _ as *mut c_void,
+        ];
+        params.extend(bias_ptrs.iter().map(|p| p as *const _ as *mut c_void));
+        params.extend(bias_ints.iter().map(|v| v as *const _ as *mut c_void));
+        params.extend([
+            &slots_ptr as *const _ as *mut c_void,
+            &lse_ptr as *const _ as *mut c_void,
+            &oacc_ptr as *const _ as *mut c_void,
+            &n_kv_val as *const _ as *mut c_void,
+            &splits_val as *const _ as *mut c_void,
+            &cache_rows_val as *const _ as *mut c_void,
+            &isd as *const _ as *mut c_void,
+        ]);
+        self.launch_maybe_blob(
+            partial,
+            [splits as u32, INKLING2_ATTN_KV_HEADS as u32, 1],
+            [128, 1, 1],
+            0,
+            &mut params,
+            || {
+                let mut b = hip_bridge::KernargBlob::new();
+                b.push_ptr(q_ptr);
+                for p in kp.0.iter().chain(vp.0.iter()) {
+                    b.push_ptr(*p);
+                }
+                for p in &bias_ptrs {
+                    b.push_ptr(*p);
+                }
+                for v in &bias_ints {
+                    b.push_i32(*v);
+                }
+                b.push_ptr(slots_ptr);
+                b.push_ptr(lse_ptr);
+                b.push_ptr(oacc_ptr);
+                b.push_i32(n_kv_val);
+                b.push_i32(splits_val);
+                b.push_i32(cache_rows_val);
+                b.push_f32(isd);
+                b
+            },
+        )?;
+        let mut mparams: Vec<*mut c_void> = vec![
+            &lse_ptr as *const _ as *mut c_void,
+            &oacc_ptr as *const _ as *mut c_void,
+            &out_ptr as *const _ as *mut c_void,
+            &splits_val as *const _ as *mut c_void,
+        ];
+        self.launch_maybe_blob(
+            INKLING2_ATTN_FA2_Q8_KT64_GFX11_MERGE,
+            [INKLING2_ATTN_HEADS as u32, 1, 1],
+            [INKLING2_ATTN_HEAD_DIM as u32, 1, 1],
+            0,
+            &mut mparams,
+            || {
+                let mut b = hip_bridge::KernargBlob::new();
+                b.push_ptr(lse_ptr);
+                b.push_ptr(oacc_ptr);
+                b.push_ptr(out_ptr);
+                b.push_i32(splits_val);
+                b
+            },
+        )
+    }
+}
+
+impl Gpu {
+    /// Developer-only gfx11 Q8_0 KT64 device-position partial + merge.
+    /// Same position/ring contract as [`Gpu::inkling2_attn_decode_fa2_pos`],
+    /// with strict Raw/logical/physical admission. Splits past the device-derived
+    /// count return before touching LDS or scratch. No host/default route selects
+    /// this entry.
+    pub fn inkling2_attn_decode_fa2_q8_kt64_pos(
+        &mut self,
+        a: &Inkling2Fa2DecodePos<'_>,
+    ) -> HipResult<()> {
+        self.bind_thread()?;
+        if !self.arch_caps.is_gfx1100() {
+            return Err(HipError::new(
+                0,
+                &format!(
+                    "inkling2_attn_decode_fa2_q8_kt64_pos: exact gfx1100 only, not {}",
+                    self.arch
+                ),
+            ));
+        }
+        inkling2_fa2_q8_kt64_pos_admit(a).map_err(|m| HipError::new(0, &m))?;
+        self.ensure_kernel(
+            INKLING2_ATTN_FA2_Q8_KT64_GFX11_POS_MODULE,
+            INKLING2_ATTN_FA2_Q8_KT64_GFX11_POS_HIP_SRC,
+            INKLING2_ATTN_FA2_Q8_KT64_GFX11_PARTIAL_POS,
+        )?;
+        self.ensure_kernel(
+            INKLING2_ATTN_FA2_Q8_KT64_GFX11_POS_MODULE,
+            INKLING2_ATTN_FA2_Q8_KT64_GFX11_POS_HIP_SRC,
+            INKLING2_ATTN_FA2_Q8_KT64_GFX11_MERGE_POS,
+        )?;
+        let p = |t: &GpuTensor| t.buf.as_ptr() as *const c_void;
+        let (lse_ptr, oacc_ptr, pos_ptr) = (p(a.lse), p(a.oacc), p(a.addr.pos));
+        let isd = 1.0f32 / (INKLING2_ATTN_HEAD_DIM as f32).sqrt();
+        let mut b = hip_bridge::KernargBlob::new();
+        b.push_ptr(p(a.q));
+        for t in a.k_cache.iter().chain(a.v_cache) {
+            b.push_ptr(p(t));
+        }
+        b.push_ptr(p(a.rel));
+        b.push_ptr(p(a.table));
+        b.push_ptr(p(a.sink));
+        b.push_ptr(pos_ptr);
+        b.push_ptr(lse_ptr);
+        b.push_ptr(oacc_ptr);
+        b.push_i32(a.addr.ring_rows as i32);
+        b.push_i32(a.n_rel as i32);
+        b.push_i32(a.n_extent as i32);
+        b.push_f32(isd);
+        b.pad_to(16);
+        self.launch_blob_recorded(
+            INKLING2_ATTN_FA2_Q8_KT64_GFX11_PARTIAL_POS,
+            [a.split_cap as u32, INKLING2_ATTN_KV_HEADS as u32, 1],
+            [128, 1, 1],
+            0,
+            b.as_mut_slice(),
+            ReplayLaunchBindings::NONE,
+        )?;
+        let mut m = hip_bridge::KernargBlob::new();
+        m.push_ptr(lse_ptr);
+        m.push_ptr(oacc_ptr);
+        m.push_ptr(p(a.out));
+        m.push_ptr(pos_ptr);
+        m.push_i32(a.addr.ring_rows as i32);
+        m.pad_to(16);
+        self.launch_blob_recorded(
+            INKLING2_ATTN_FA2_Q8_KT64_GFX11_MERGE_POS,
+            [INKLING2_ATTN_HEADS as u32, 1, 1],
+            [INKLING2_ATTN_HEAD_DIM as u32, 1, 1],
+            0,
+            m.as_mut_slice(),
+            ReplayLaunchBindings::NONE,
+        )
+    }
+}
+
+impl Gpu {
+    /// Developer-only exact-gfx1100 fwht4/lloyd4 KT64 split-KV FA2 decode.
+    ///
+    /// Same Rows/RELB operands and scratch layout as
+    /// [`Gpu::inkling2_attn_decode_fa2`], with strict Raw/logical/physical
+    /// admission on the 68-byte rotated records. The caller passes Q already
+    /// rotated (the Q pre-convert) and inverse-rotates O after (the O
+    /// post-invert); the kernel itself consumes and produces rotated space.
+    /// Mapped slots outside the minimum logical K/V plane row capacity are
+    /// absent keys and are never read. This entry is not selected by beta
+    /// host/default dispatch; non-F16 product attention stays scalar.
+    #[allow(clippy::too_many_arguments)]
+    pub fn inkling2_attn_decode_fa2_fwht4_kt64(
+        &mut self,
+        q: &GpuTensor,
+        k_cache: &[GpuTensor],
+        v_cache: &[GpuTensor],
+        bias: Fa2Bias<'_>,
+        slots: &GpuTensor,
+        lse: &GpuTensor,
+        oacc: &GpuTensor,
+        out: &GpuTensor,
+        n_kv: usize,
+        splits: usize,
+    ) -> HipResult<()> {
+        self.bind_thread()?;
+        if !self.arch_caps.is_gfx1100() {
+            return Err(HipError::new(
+                0,
+                &format!(
+                    "inkling2_attn_decode_fa2_fwht4_kt64: exact gfx1100 only, not {}",
+                    self.arch
+                ),
+            ));
+        }
+        let cache_rows_val = inkling2_fa2_fwht4_kt64_map_admit(
+            q, k_cache, v_cache, &bias, slots, lse, oacc, out, n_kv, splits,
+        )
+        .map_err(|m| HipError::new(0, &m))?;
+        let (module, source, partial) = match &bias {
+            Fa2Bias::Rows(_) => (
+                INKLING2_ATTN_FA2_FWHT4_KT64_GFX11_MODULE,
+                INKLING2_ATTN_FA2_FWHT4_KT64_GFX11_HIP_SRC,
+                INKLING2_ATTN_FA2_FWHT4_KT64_GFX11_PARTIAL,
+            ),
+            Fa2Bias::Rel { .. } => (
+                INKLING2_ATTN_FA2_FWHT4_KT64_GFX11_RELB_MODULE,
+                INKLING2_ATTN_FA2_FWHT4_KT64_GFX11_RELB_HIP_SRC,
+                INKLING2_ATTN_FA2_FWHT4_KT64_GFX11_PARTIAL_RELB,
+            ),
+        };
+        self.ensure_kernel(module, source, partial)?;
+        self.ensure_kernel(
+            INKLING2_ATTN_FA2_FWHT4_KT64_GFX11_MODULE,
+            INKLING2_ATTN_FA2_FWHT4_KT64_GFX11_HIP_SRC,
+            INKLING2_ATTN_FA2_FWHT4_KT64_GFX11_MERGE,
+        )?;
+
+        let q_ptr = q.buf.as_ptr();
+        let kp = KvPlanes(std::array::from_fn(|i| {
+            k_cache[i].buf.as_ptr() as *const c_void
+        }));
+        let vp = KvPlanes(std::array::from_fn(|i| {
+            v_cache[i].buf.as_ptr() as *const c_void
+        }));
+        let slots_ptr = slots.buf.as_ptr();
+        let lse_ptr = lse.buf.as_ptr();
+        let oacc_ptr = oacc.buf.as_ptr();
+        let out_ptr = out.buf.as_ptr();
+        let n_kv_val = n_kv as i32;
+        let splits_val = splits as i32;
+        let isd = 1.0f32 / (INKLING2_ATTN_HEAD_DIM as f32).sqrt();
+        let (bias_ptrs, bias_ints): (Vec<*mut c_void>, Vec<i32>) = match &bias {
+            Fa2Bias::Rows(b) => (vec![b.buf.as_ptr()], Vec::new()),
+            Fa2Bias::Rel {
+                rel,
+                table,
+                sink,
+                dists,
+                n_rel,
+                n_extent,
+            } => (
+                vec![
+                    rel.buf.as_ptr(),
+                    table.buf.as_ptr(),
+                    sink.buf.as_ptr(),
+                    dists.buf.as_ptr(),
+                ],
+                vec![*n_rel as i32, *n_extent as i32],
+            ),
+        };
+        let mut params: Vec<*mut c_void> = vec![
+            &q_ptr as *const _ as *mut c_void,
+            &kp as *const _ as *mut c_void,
+            &vp as *const _ as *mut c_void,
+        ];
+        params.extend(bias_ptrs.iter().map(|p| p as *const _ as *mut c_void));
+        params.extend(bias_ints.iter().map(|v| v as *const _ as *mut c_void));
+        params.extend([
+            &slots_ptr as *const _ as *mut c_void,
+            &lse_ptr as *const _ as *mut c_void,
+            &oacc_ptr as *const _ as *mut c_void,
+            &n_kv_val as *const _ as *mut c_void,
+            &splits_val as *const _ as *mut c_void,
+            &cache_rows_val as *const _ as *mut c_void,
+            &isd as *const _ as *mut c_void,
+        ]);
+        self.launch_maybe_blob(
+            partial,
+            [splits as u32, INKLING2_ATTN_KV_HEADS as u32, 1],
+            [128, 1, 1],
+            0,
+            &mut params,
+            || {
+                let mut b = hip_bridge::KernargBlob::new();
+                b.push_ptr(q_ptr);
+                for p in kp.0.iter().chain(vp.0.iter()) {
+                    b.push_ptr(*p);
+                }
+                for p in &bias_ptrs {
+                    b.push_ptr(*p);
+                }
+                for v in &bias_ints {
+                    b.push_i32(*v);
+                }
+                b.push_ptr(slots_ptr);
+                b.push_ptr(lse_ptr);
+                b.push_ptr(oacc_ptr);
+                b.push_i32(n_kv_val);
+                b.push_i32(splits_val);
+                b.push_i32(cache_rows_val);
+                b.push_f32(isd);
+                b
+            },
+        )?;
+        let mut mparams: Vec<*mut c_void> = vec![
+            &lse_ptr as *const _ as *mut c_void,
+            &oacc_ptr as *const _ as *mut c_void,
+            &out_ptr as *const _ as *mut c_void,
+            &splits_val as *const _ as *mut c_void,
+        ];
+        self.launch_maybe_blob(
+            INKLING2_ATTN_FA2_FWHT4_KT64_GFX11_MERGE,
+            [INKLING2_ATTN_HEADS as u32, 1, 1],
+            [INKLING2_ATTN_HEAD_DIM as u32, 1, 1],
+            0,
+            &mut mparams,
+            || {
+                let mut b = hip_bridge::KernargBlob::new();
+                b.push_ptr(lse_ptr);
+                b.push_ptr(oacc_ptr);
+                b.push_ptr(out_ptr);
+                b.push_i32(splits_val);
+                b
+            },
+        )
+    }
+}
+
+impl Gpu {
+    /// Developer-only exact-gfx1100 fwht4/lloyd4 KT64 device-position partial
+    /// + merge. Same position/ring contract as
+    /// [`Gpu::inkling2_attn_decode_fa2_pos`], with strict Raw/logical/physical
+    /// admission. The caller passes Q rotated and inverse-rotates O after, as
+    /// in [`Gpu::inkling2_attn_decode_fa2_fwht4_kt64`]. Splits past the
+    /// device-derived count return before touching LDS or scratch. No
+    /// host/default route selects this entry.
+    pub fn inkling2_attn_decode_fa2_fwht4_kt64_pos(
+        &mut self,
+        a: &Inkling2Fa2DecodePos<'_>,
+    ) -> HipResult<()> {
+        self.bind_thread()?;
+        if !self.arch_caps.is_gfx1100() {
+            return Err(HipError::new(
+                0,
+                &format!(
+                    "inkling2_attn_decode_fa2_fwht4_kt64_pos: exact gfx1100 only, not {}",
+                    self.arch
+                ),
+            ));
+        }
+        inkling2_fa2_fwht4_kt64_pos_admit(a).map_err(|m| HipError::new(0, &m))?;
+        self.ensure_kernel(
+            INKLING2_ATTN_FA2_FWHT4_KT64_GFX11_POS_MODULE,
+            INKLING2_ATTN_FA2_FWHT4_KT64_GFX11_POS_HIP_SRC,
+            INKLING2_ATTN_FA2_FWHT4_KT64_GFX11_PARTIAL_POS,
+        )?;
+        self.ensure_kernel(
+            INKLING2_ATTN_FA2_FWHT4_KT64_GFX11_POS_MODULE,
+            INKLING2_ATTN_FA2_FWHT4_KT64_GFX11_POS_HIP_SRC,
+            INKLING2_ATTN_FA2_FWHT4_KT64_GFX11_MERGE_POS,
+        )?;
+        let p = |t: &GpuTensor| t.buf.as_ptr() as *const c_void;
+        let (lse_ptr, oacc_ptr, pos_ptr) = (p(a.lse), p(a.oacc), p(a.addr.pos));
+        let isd = 1.0f32 / (INKLING2_ATTN_HEAD_DIM as f32).sqrt();
+        let mut b = hip_bridge::KernargBlob::new();
+        b.push_ptr(p(a.q));
+        for t in a.k_cache.iter().chain(a.v_cache) {
+            b.push_ptr(p(t));
+        }
+        b.push_ptr(p(a.rel));
+        b.push_ptr(p(a.table));
+        b.push_ptr(p(a.sink));
+        b.push_ptr(pos_ptr);
+        b.push_ptr(lse_ptr);
+        b.push_ptr(oacc_ptr);
+        b.push_i32(a.addr.ring_rows as i32);
+        b.push_i32(a.n_rel as i32);
+        b.push_i32(a.n_extent as i32);
+        b.push_f32(isd);
+        b.pad_to(16);
+        self.launch_blob_recorded(
+            INKLING2_ATTN_FA2_FWHT4_KT64_GFX11_PARTIAL_POS,
+            [a.split_cap as u32, INKLING2_ATTN_KV_HEADS as u32, 1],
+            [128, 1, 1],
+            0,
+            b.as_mut_slice(),
+            ReplayLaunchBindings::NONE,
+        )?;
+        let mut m = hip_bridge::KernargBlob::new();
+        m.push_ptr(lse_ptr);
+        m.push_ptr(oacc_ptr);
+        m.push_ptr(p(a.out));
+        m.push_ptr(pos_ptr);
+        m.push_i32(a.addr.ring_rows as i32);
+        m.pad_to(16);
+        self.launch_blob_recorded(
+            INKLING2_ATTN_FA2_FWHT4_KT64_GFX11_MERGE_POS,
+            [INKLING2_ATTN_HEADS as u32, 1, 1],
+            [INKLING2_ATTN_HEAD_DIM as u32, 1, 1],
+            0,
+            m.as_mut_slice(),
+            ReplayLaunchBindings::NONE,
+        )
+    }
+}
+
 /// Operands of [`Gpu::inkling2_attn_decode_fa2_pos`]: the device-position
 /// singleton FA2 decode attention. The live window comes from the device
 /// position and the visit's constant ring size alone (`n = min(pos+1, ring)`,
@@ -1488,6 +2516,40 @@ mod tests {
                         &[n * INKLING2_Q4_RECORD_BYTES],
                         crate::DType::Raw,
                         n * INKLING2_Q4_RECORD_BYTES,
+                    )
+                })
+                .take(INKLING2_ATTN_KV_HEADS)
+                .collect::<Vec<_>>()
+            };
+            f.k = planes();
+            f.v = planes();
+            f
+        }
+        fn new_q8(n: usize, splits: usize) -> Self {
+            let mut f = Self::new(n, splits);
+            let planes = || {
+                std::iter::repeat_with(|| {
+                    tensor(
+                        &[n * INKLING2_Q8_RECORD_BYTES],
+                        crate::DType::Q8_0,
+                        n * INKLING2_Q8_RECORD_BYTES,
+                    )
+                })
+                .take(INKLING2_ATTN_KV_HEADS)
+                .collect::<Vec<_>>()
+            };
+            f.k = planes();
+            f.v = planes();
+            f
+        }
+        fn new_fwht4(n: usize, splits: usize) -> Self {
+            let mut f = Self::new(n, splits);
+            let planes = || {
+                std::iter::repeat_with(|| {
+                    tensor(
+                        &[n * INKLING2_FWHT4_RECORD_BYTES],
+                        crate::DType::Raw,
+                        n * INKLING2_FWHT4_RECORD_BYTES,
                     )
                 })
                 .take(INKLING2_ATTN_KV_HEADS)
@@ -1749,5 +2811,544 @@ mod tests {
         let mut wrong_pos = Fixture::new_q4(65, 16);
         wrong_pos.pos.dtype = crate::DType::F32;
         assert!(inkling2_fa2_q4_kt64_pos_admit(&wrong_pos.pos(16)).is_err());
+    }
+
+    #[test]
+    fn q8_kt64_source_symbols_and_fill_contract_are_separate() {
+        let src = INKLING2_ATTN_FA2_Q8_KT64_GFX11_HIP_SRC;
+        assert!(src.contains("void inkling2_attn_fa2_partial_q8_kt64_gfx11"));
+        assert!(src.contains("void inkling2_attn_fa2_partial_relb_q8_kt64_gfx11"));
+        assert!(src.contains("void inkling2_attn_fa2_partial_pos_q8_kt64_gfx11"));
+        assert!(src.contains("void inkling2_attn_fa2_merge_q8_kt64_gfx11"));
+        assert!(src.contains("void inkling2_attn_fa2_merge_pos_q8_kt64_gfx11"));
+        assert!(!src.contains("void inkling2_attn_fa2_partial_q4_kt64_gfx11"));
+        assert!(!src.contains("void inkling2_attn_fa2_partial_gfx11"));
+        assert!(!src.contains("void inkling2_attn_fa2_partial_gfx1201"));
+        assert!(src.contains("const int tiles_total = (n_kv + 63) / 64;"));
+        assert!(src
+            .contains("return n <= 128 ? 2 : n <= 192 ? 4 : n <= 2048 ? 8 : n <= 4096 ? 16 : 8;"));
+        assert!(src.contains("ik_q8_8(kb + row, c)"));
+        assert!(src.contains("group * 34 + 2"));
+        assert!(src.contains("[group * 17]"));
+        assert!(src.contains("slot >= 0 && slot < cache_rows"));
+        assert!(src.contains("key_valid[key - kt]"));
+        assert!(src.contains("(size_t)slot * 136"));
+        assert!(!src.contains("* 72"));
+        assert!(!src.contains("72-byte"));
+        assert_ne!(
+            INKLING2_ATTN_FA2_Q8_KT64_GFX11_MODULE,
+            INKLING2_ATTN_FA2_Q4_KT64_GFX11_MODULE
+        );
+        assert_ne!(
+            INKLING2_ATTN_FA2_Q8_KT64_GFX11_MODULE,
+            INKLING2_ATTN_FA2_GFX11_MODULE
+        );
+        assert!(INKLING2_ATTN_FA2_Q8_KT64_GFX11_FILL_BENCH_HIP_SRC
+            .contains("void inkling2_attn_fa2_q8_fill_bench_gfx11"));
+    }
+
+    #[test]
+    fn q8_kt64_cpu_group_scale_and_int8_contract() {
+        // One 136-byte Q8_0 record: per 32-group an f16 scale then 32 int8
+        // codes; dimension d lives in group d/32 at code (d%32).
+        let mut record = vec![0u8; INKLING2_Q8_RECORD_BYTES];
+        for g in 0..4 {
+            let scale = 0.05f32 * (g as f32 + 1.0);
+            let bits = half::f16::from_f32(scale).to_bits().to_le_bytes();
+            record[g * 34] = bits[0];
+            record[g * 34 + 1] = bits[1];
+            for l in 0..32 {
+                record[g * 34 + 2 + l] = (l as i8).wrapping_add(g as i8) as u8;
+            }
+        }
+        for d in 0..INKLING2_ATTN_HEAD_DIM {
+            let g = d / 32;
+            let l = d % 32;
+            let bits = u16::from_le_bytes([record[g * 34], record[g * 34 + 1]]);
+            let scale = half::f16::from_bits(bits).to_f32();
+            let code = record[g * 34 + 2 + l] as i8 as f32;
+            let got = half::f16::from_f32(scale * code).to_bits();
+            let want_scale = half::f16::from_f32(0.05f32 * (g as f32 + 1.0)).to_f32();
+            let want =
+                half::f16::from_f32(want_scale * ((l as i8).wrapping_add(g as i8) as f32))
+                    .to_bits();
+            assert_eq!(got, want, "dimension {d}");
+        }
+    }
+
+    #[test]
+    fn q8_kt64_admission_checks_raw_logical_and_physical_capacity() {
+        let f = Fixture::new_q8(65, 2);
+        assert_eq!(
+            inkling2_fa2_q8_kt64_map_admit(
+                &f.q,
+                &f.k,
+                &f.v,
+                &f.rows(),
+                &f.slots,
+                &f.lse,
+                &f.oacc,
+                &f.out,
+                f.n,
+                f.splits,
+            ),
+            Ok(65)
+        );
+        assert_eq!(
+            inkling2_fa2_q8_kt64_map_admit(
+                &f.q,
+                &f.k,
+                &f.v,
+                &f.rel(),
+                &f.slots,
+                &f.lse,
+                &f.oacc,
+                &f.out,
+                f.n,
+                f.splits,
+            ),
+            Ok(65)
+        );
+        assert_eq!(inkling2_fa2_q8_kt64_pos_admit(&f.pos(2)), Ok(()));
+
+        let mut wrong = Fixture::new_q8(65, 2);
+        wrong.q.dtype = crate::DType::F16;
+        assert!(inkling2_fa2_q8_kt64_map_admit(
+            &wrong.q,
+            &wrong.k,
+            &wrong.v,
+            &wrong.rows(),
+            &wrong.slots,
+            &wrong.lse,
+            &wrong.oacc,
+            &wrong.out,
+            wrong.n,
+            wrong.splits,
+        )
+        .unwrap_err()
+        .contains("q dtype/capacity"));
+
+        let mut plane = Fixture::new_q8(65, 2);
+        plane.k[0].dtype = crate::DType::Raw;
+        assert!(inkling2_fa2_q8_kt64_map_admit(
+            &plane.q,
+            &plane.k,
+            &plane.v,
+            &plane.rows(),
+            &plane.slots,
+            &plane.lse,
+            &plane.oacc,
+            &plane.out,
+            plane.n,
+            plane.splits,
+        )
+        .unwrap_err()
+        .contains("K/V plane 0"));
+
+        let mut logical = Fixture::new_q8(65, 2);
+        logical.k[0].shape = vec![64 * INKLING2_Q8_RECORD_BYTES];
+        assert!(inkling2_fa2_q8_kt64_map_admit(
+            &logical.q,
+            &logical.k,
+            &logical.v,
+            &logical.rows(),
+            &logical.slots,
+            &logical.lse,
+            &logical.oacc,
+            &logical.out,
+            logical.n,
+            logical.splits,
+        )
+        .unwrap_err()
+        .contains("K/V plane 0"));
+
+        let mut ragged = Fixture::new_q8(65, 2);
+        ragged.k[0].shape = vec![65 * INKLING2_Q8_RECORD_BYTES + 1];
+        assert!(inkling2_fa2_q8_kt64_map_admit(
+            &ragged.q,
+            &ragged.k,
+            &ragged.v,
+            &ragged.rows(),
+            &ragged.slots,
+            &ragged.lse,
+            &ragged.oacc,
+            &ragged.out,
+            ragged.n,
+            ragged.splits,
+        )
+        .unwrap_err()
+        .contains("136-byte record multiple"));
+
+        let mut physical = Fixture::new_q8(65, 2);
+        physical.v[7] = tensor(
+            &[65 * INKLING2_Q8_RECORD_BYTES],
+            crate::DType::Raw,
+            64 * INKLING2_Q8_RECORD_BYTES,
+        );
+        assert!(inkling2_fa2_q8_kt64_map_admit(
+            &physical.q,
+            &physical.k,
+            &physical.v,
+            &physical.rows(),
+            &physical.slots,
+            &physical.lse,
+            &physical.oacc,
+            &physical.out,
+            physical.n,
+            physical.splits,
+        )
+        .is_err());
+
+        let mut slots = Fixture::new_q8(65, 2);
+        slots.slots.dtype = crate::DType::F32;
+        assert!(inkling2_fa2_q8_kt64_map_admit(
+            &slots.q,
+            &slots.k,
+            &slots.v,
+            &slots.rows(),
+            &slots.slots,
+            &slots.lse,
+            &slots.oacc,
+            &slots.out,
+            slots.n,
+            slots.splits,
+        )
+        .is_err());
+
+        let mut short = Fixture::new_q8(65, 2);
+        short.oacc = tensor(
+            &[short.splits, INKLING2_ATTN_HEADS, INKLING2_ATTN_HEAD_DIM],
+            crate::DType::F32,
+            short.splits * INKLING2_ATTN_HEADS * INKLING2_ATTN_HEAD_DIM * 4 - 4,
+        );
+        assert!(inkling2_fa2_q8_kt64_map_admit(
+            &short.q,
+            &short.k,
+            &short.v,
+            &short.rows(),
+            &short.slots,
+            &short.lse,
+            &short.oacc,
+            &short.out,
+            short.n,
+            short.splits,
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn q8_kt64_admission_refuses_bad_lengths_ring_and_rel_extents() {
+        for (n, splits) in [(0, 2), (65, 0), (65, INKLING2_ATTN_MAX_SPLITS + 1)] {
+            assert!(inkling2_fa2_q8_kt64_lengths(n, splits).is_err());
+        }
+        assert!(inkling2_fa2_q8_kt64_lengths(i32::MAX as usize - 62, 2)
+            .unwrap_err()
+            .contains("KT64"));
+
+        let f = Fixture::new_q8(65, 16);
+        assert!(inkling2_fa2_q8_kt64_map_admit(
+            &f.q,
+            &f.k,
+            &f.v,
+            &Fa2Bias::Rel {
+                rel: &f.rel,
+                table: &f.table,
+                sink: &f.sink,
+                dists: &f.dists,
+                n_rel: 0,
+                n_extent: 16,
+            },
+            &f.slots,
+            &f.lse,
+            &f.oacc,
+            &f.out,
+            f.n,
+            f.splits,
+        )
+        .is_err());
+        assert!(inkling2_fa2_q8_kt64_pos_admit(&f.pos(0)).is_err());
+        assert!(inkling2_fa2_q8_kt64_pos_admit(&f.pos(INKLING2_ATTN_MAX_SPLITS + 1)).is_err());
+        let mut a = f.pos(16);
+        a.addr.ring_rows = 0;
+        assert!(inkling2_fa2_q8_kt64_pos_admit(&a).is_err());
+        a.addr.ring_rows = (i32::MAX as usize - 62) as u32;
+        assert!(inkling2_fa2_q8_kt64_pos_admit(&a).is_err());
+        a.addr.ring_rows = f.n as u32;
+        assert_eq!(inkling2_fa2_q8_kt64_pos_admit(&a), Ok(()));
+        let mut wrong_pos = Fixture::new_q8(65, 16);
+        wrong_pos.pos.dtype = crate::DType::F32;
+        assert!(inkling2_fa2_q8_kt64_pos_admit(&wrong_pos.pos(16)).is_err());
+    }
+
+    #[test]
+    fn fwht4_kt64_source_symbols_and_fill_contract_are_separate() {
+        let src = INKLING2_ATTN_FA2_FWHT4_KT64_GFX11_HIP_SRC;
+        assert!(src.contains("void inkling2_attn_fa2_partial_fwht4_kt64_gfx11"));
+        assert!(src.contains("void inkling2_attn_fa2_partial_relb_fwht4_kt64_gfx11"));
+        assert!(src.contains("void inkling2_attn_fa2_partial_pos_fwht4_kt64_gfx11"));
+        assert!(src.contains("void inkling2_attn_fa2_merge_fwht4_kt64_gfx11"));
+        assert!(src.contains("void inkling2_attn_fa2_merge_pos_fwht4_kt64_gfx11"));
+        assert!(!src.contains("void inkling2_attn_fa2_partial_gfx11"));
+        assert!(!src.contains("void inkling2_attn_fa2_partial_gfx1201"));
+        assert!(!src.contains("partial_q4_kt64"));
+        assert!(!src.contains("partial_q8_kt64"));
+        assert!(src.contains("const int tiles_total = (n_kv + 63) / 64;"));
+        assert!(src
+            .contains("return n <= 128 ? 2 : n <= 192 ? 4 : n <= 2048 ? 8 : n <= 4096 ? 16 : 8;"));
+        assert!(src.contains("row[4 + c * 4 + (i >> 1)]"));
+        assert!(!src.contains("row[8 + c * 4 + (i >> 1)]"));
+        assert!(src.contains("(packed >> 4) : (packed & 0xF)"));
+        assert!(src.contains("cnorm * TURBO_C4[code]"));
+        assert!(src.contains("TURBO_C4[16]"));
+        assert!(!src.contains("(scale * (float)code + zero)"));
+        assert!(src.contains("slot >= 0 && slot < cache_rows"));
+        assert!(src.contains("key_valid[key - kt]"));
+        assert!(src.contains("(size_t)slot * 68"));
+        assert!(!src.contains("* 72"));
+        assert!(!src.contains("136"));
+        assert_ne!(
+            INKLING2_ATTN_FA2_FWHT4_KT64_GFX11_MODULE,
+            INKLING2_ATTN_FA2_GFX11_MODULE
+        );
+        assert_ne!(
+            INKLING2_ATTN_FA2_FWHT4_KT64_GFX11_MODULE,
+            INKLING2_ATTN_FA2_Q4_KT64_GFX11_MODULE
+        );
+        assert_ne!(
+            INKLING2_ATTN_FA2_FWHT4_KT64_GFX11_MODULE,
+            INKLING2_ATTN_FA2_Q8_KT64_GFX11_MODULE
+        );
+    }
+
+    /// Host copy of the device `TURBO_C4` Lloyd-Max centroids the 68-byte
+    /// records decode through.
+    const FWHT4_KT64_CENTROIDS: [f32; 16] = [
+        -0.241565, -0.182875, -0.143012, -0.111016, -0.083262, -0.057983, -0.034295, -0.011225,
+        0.011225, 0.034295, 0.057983, 0.083262, 0.111016, 0.143012, 0.182875, 0.241565,
+    ];
+
+    #[test]
+    fn fwht4_kt64_cpu_nibble_order_and_cnorm_codec_contract() {
+        let mut record = vec![0u8; INKLING2_FWHT4_RECORD_BYTES];
+        let cnorm = 0.7f32;
+        record[..4].copy_from_slice(&cnorm.to_le_bytes());
+        for i in 0..64 {
+            record[4 + i] = (((2 * i + 1) % 16) as u8) << 4 | ((2 * i) % 16) as u8;
+        }
+        for d in 0..INKLING2_ATTN_HEAD_DIM {
+            let packed = record[4 + d / 2];
+            let code = if d & 1 == 0 {
+                packed & 0xF
+            } else {
+                packed >> 4
+            };
+            let got = half::f16::from_f32(cnorm * FWHT4_KT64_CENTROIDS[code as usize]).to_f32();
+            let want =
+                half::f16::from_f32(cnorm * FWHT4_KT64_CENTROIDS[(d % 16) as usize]).to_f32();
+            assert_eq!(got.to_bits(), want.to_bits(), "dimension {d}");
+        }
+    }
+
+    #[test]
+    fn fwht4_kt64_admission_checks_raw_logical_and_physical_capacity() {
+        let f = Fixture::new_fwht4(65, 2);
+        assert_eq!(
+            inkling2_fa2_fwht4_kt64_map_admit(
+                &f.q,
+                &f.k,
+                &f.v,
+                &f.rows(),
+                &f.slots,
+                &f.lse,
+                &f.oacc,
+                &f.out,
+                f.n,
+                f.splits,
+            ),
+            Ok(65)
+        );
+        assert_eq!(
+            inkling2_fa2_fwht4_kt64_map_admit(
+                &f.q,
+                &f.k,
+                &f.v,
+                &f.rel(),
+                &f.slots,
+                &f.lse,
+                &f.oacc,
+                &f.out,
+                f.n,
+                f.splits,
+            ),
+            Ok(65)
+        );
+        assert_eq!(inkling2_fa2_fwht4_kt64_pos_admit(&f.pos(2)), Ok(()));
+
+        let mut wrong = Fixture::new_fwht4(65, 2);
+        wrong.q.dtype = crate::DType::F16;
+        assert!(inkling2_fa2_fwht4_kt64_map_admit(
+            &wrong.q,
+            &wrong.k,
+            &wrong.v,
+            &wrong.rows(),
+            &wrong.slots,
+            &wrong.lse,
+            &wrong.oacc,
+            &wrong.out,
+            wrong.n,
+            wrong.splits,
+        )
+        .unwrap_err()
+        .contains("q dtype/capacity"));
+
+        let mut plane = Fixture::new_fwht4(65, 2);
+        plane.k[0].dtype = crate::DType::F16;
+        assert!(inkling2_fa2_fwht4_kt64_map_admit(
+            &plane.q,
+            &plane.k,
+            &plane.v,
+            &plane.rows(),
+            &plane.slots,
+            &plane.lse,
+            &plane.oacc,
+            &plane.out,
+            plane.n,
+            plane.splits,
+        )
+        .is_err());
+
+        let mut logical = Fixture::new_fwht4(65, 2);
+        logical.k[0].shape = vec![64 * INKLING2_FWHT4_RECORD_BYTES];
+        assert!(inkling2_fa2_fwht4_kt64_map_admit(
+            &logical.q,
+            &logical.k,
+            &logical.v,
+            &logical.rows(),
+            &logical.slots,
+            &logical.lse,
+            &logical.oacc,
+            &logical.out,
+            logical.n,
+            logical.splits,
+        )
+        .unwrap_err()
+        .contains("K/V plane 0"));
+
+        let mut ragged = Fixture::new_fwht4(65, 2);
+        ragged.k[0].shape = vec![65 * INKLING2_FWHT4_RECORD_BYTES + 1];
+        assert!(inkling2_fa2_fwht4_kt64_map_admit(
+            &ragged.q,
+            &ragged.k,
+            &ragged.v,
+            &ragged.rows(),
+            &ragged.slots,
+            &ragged.lse,
+            &ragged.oacc,
+            &ragged.out,
+            ragged.n,
+            ragged.splits,
+        )
+        .unwrap_err()
+        .contains("68-byte record multiple"));
+
+        let mut physical = Fixture::new_fwht4(65, 2);
+        physical.v[7] = tensor(
+            &[65 * INKLING2_FWHT4_RECORD_BYTES],
+            crate::DType::Raw,
+            64 * INKLING2_FWHT4_RECORD_BYTES,
+        );
+        assert!(inkling2_fa2_fwht4_kt64_map_admit(
+            &physical.q,
+            &physical.k,
+            &physical.v,
+            &physical.rows(),
+            &physical.slots,
+            &physical.lse,
+            &physical.oacc,
+            &physical.out,
+            physical.n,
+            physical.splits,
+        )
+        .is_err());
+
+        let mut slots = Fixture::new_fwht4(65, 2);
+        slots.slots.dtype = crate::DType::F32;
+        assert!(inkling2_fa2_fwht4_kt64_map_admit(
+            &slots.q,
+            &slots.k,
+            &slots.v,
+            &slots.rows(),
+            &slots.slots,
+            &slots.lse,
+            &slots.oacc,
+            &slots.out,
+            slots.n,
+            slots.splits,
+        )
+        .is_err());
+
+        let mut short = Fixture::new_fwht4(65, 2);
+        short.oacc = tensor(
+            &[short.splits, INKLING2_ATTN_HEADS, INKLING2_ATTN_HEAD_DIM],
+            crate::DType::F32,
+            short.splits * INKLING2_ATTN_HEADS * INKLING2_ATTN_HEAD_DIM * 4 - 4,
+        );
+        assert!(inkling2_fa2_fwht4_kt64_map_admit(
+            &short.q,
+            &short.k,
+            &short.v,
+            &short.rows(),
+            &short.slots,
+            &short.lse,
+            &short.oacc,
+            &short.out,
+            short.n,
+            short.splits,
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn fwht4_kt64_admission_refuses_bad_lengths_ring_and_rel_extents() {
+        for (n, splits) in [(0, 2), (65, 0), (65, INKLING2_ATTN_MAX_SPLITS + 1)] {
+            assert!(inkling2_fa2_fwht4_kt64_lengths(n, splits).is_err());
+        }
+        assert!(inkling2_fa2_fwht4_kt64_lengths(i32::MAX as usize - 62, 2)
+            .unwrap_err()
+            .contains("KT64"));
+
+        let f = Fixture::new_fwht4(65, 16);
+        assert!(inkling2_fa2_fwht4_kt64_map_admit(
+            &f.q,
+            &f.k,
+            &f.v,
+            &Fa2Bias::Rel {
+                rel: &f.rel,
+                table: &f.table,
+                sink: &f.sink,
+                dists: &f.dists,
+                n_rel: 0,
+                n_extent: 16,
+            },
+            &f.slots,
+            &f.lse,
+            &f.oacc,
+            &f.out,
+            f.n,
+            f.splits,
+        )
+        .is_err());
+        assert!(inkling2_fa2_fwht4_kt64_pos_admit(&f.pos(0)).is_err());
+        assert!(inkling2_fa2_fwht4_kt64_pos_admit(&f.pos(INKLING2_ATTN_MAX_SPLITS + 1)).is_err());
+        let mut a = f.pos(16);
+        a.addr.ring_rows = 0;
+        assert!(inkling2_fa2_fwht4_kt64_pos_admit(&a).is_err());
+        a.addr.ring_rows = (i32::MAX as usize - 62) as u32;
+        assert!(inkling2_fa2_fwht4_kt64_pos_admit(&a).is_err());
+        a.addr.ring_rows = f.n as u32;
+        assert_eq!(inkling2_fa2_fwht4_kt64_pos_admit(&a), Ok(()));
+        let mut wrong_pos = Fixture::new_fwht4(65, 16);
+        wrong_pos.pos.dtype = crate::DType::F32;
+        assert!(inkling2_fa2_fwht4_kt64_pos_admit(&wrong_pos.pos(16)).is_err());
     }
 }

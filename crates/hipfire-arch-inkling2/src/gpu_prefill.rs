@@ -965,9 +965,9 @@ fn scalar_prefill(
 /// the unpadded vocab. Runs the blocked body at one row when
 /// [`prefill_supported`] (the load's prefill routes: dense GEMV at M=1, routed
 /// experts as grouped GEMMs, blocked FA2 attention), otherwise
-/// [`crate::forward_token_gpu`]. Exact-gfx1100 Q4 is the one packed mode the
-/// one-row body admits (KT64 FA2 decode); every other packed mode keeps the
-/// scalar loop. Row-exact or replay-identity callers use
+/// [`crate::forward_token_gpu`]. Exact-gfx1100 Q4/Q8/fwht4 are the packed modes
+/// the one-row body admits (KT64 FA2 decode); every other packed mode keeps
+/// the scalar loop. Row-exact or replay-identity callers use
 /// [`crate::forward_token_gpu`] directly.
 pub fn forward_decode_gpu(
     bundle: &mut Inkling2Bundle,
@@ -979,14 +979,16 @@ pub fn forward_decode_gpu(
         .gpu_state
         .as_ref()
         .is_some_and(|s| s.kv_mode != Inkling2KvMode::F16);
-    // Exact-gfx1100 Q4 decodes through the one-row blocked body (its FA2
-    // route); every other packed mode keeps the scalar decode path. The
+    // Exact-gfx1100 Q4/Q8/fwht4 decode through the one-row blocked body (their
+    // FA2 routes); every other packed mode keeps the scalar decode path. The
     // frozen/graph routes stay F16-only.
-    let q4_fa2_decode = bundle
-        .gpu_state
-        .as_ref()
-        .is_some_and(|s| s.kv_mode == Inkling2KvMode::Q4 && s.attn_fa2);
-    if packed && !q4_fa2_decode {
+    let q_fa2_decode = bundle.gpu_state.as_ref().is_some_and(|s| {
+        matches!(
+            s.kv_mode,
+            Inkling2KvMode::Q4 | Inkling2KvMode::Q8 | Inkling2KvMode::Fwht4Lloyd4
+        ) && s.attn_fa2
+    });
+    if packed && !q_fa2_decode {
         // Packed KV keeps the scalar decode path even when multi-row prefill is
         // admitted. The blocked one-row body and frozen/graph routes are F16-only.
         return crate::gpu_forward::forward_token_gpu(bundle, gpu, token_id, pos);
@@ -1029,13 +1031,15 @@ pub fn forward_prefill_gpu_with(
     if packed && mode == PrefillMode::BLOCKED {
         // The blocked packed kernel is multi-row only. Keep singleton calls and
         // a one-row tail on the scalar packed path, including score sinks —
-        // except exact-gfx1100 Q4 decode on an FA2 load, which runs the
-        // one-row blocked body (`attn_one_row` dispatches the KT64 kernel).
-        let q4_fa2_decode = bundle
-            .gpu_state
-            .as_ref()
-            .is_some_and(|s| s.kv_mode == Inkling2KvMode::Q4 && s.attn_fa2);
-        if ids.len() == 1 && !q4_fa2_decode {
+        // except exact-gfx1100 Q4/Q8/fwht4 decode on an FA2 load, which runs
+        // the one-row blocked body (`attn_one_row` dispatches the KT64 kernel).
+        let q_fa2_decode = bundle.gpu_state.as_ref().is_some_and(|s| {
+            matches!(
+                s.kv_mode,
+                Inkling2KvMode::Q4 | Inkling2KvMode::Q8 | Inkling2KvMode::Fwht4Lloyd4
+            ) && s.attn_fa2
+        });
+        if ids.len() == 1 && !q_fa2_decode {
             return scalar_prefill(bundle, gpu, ids, start_pos, logits);
         }
         if ids.len() > block_rows && ids.len() % block_rows == 1 {
@@ -2859,8 +2863,8 @@ fn attn_row_exact(
         let qv = view(ar.get(q), i * eattn, &[nh, hd])?;
         let out = view(ar.get(attn_heads), i * eattn, &[eattn])?;
         if gs.attn_fa2 && gs.kv_mode.supports_fa2() {
-            // F16 only: Q4 keeps the scalar per-row kernel here (no
-            // blocked-prefill change); its FA2 route is the one-row path.
+            // F16 only: Q4/Q8 keep the scalar per-row kernel here (no
+            // blocked-prefill change); their FA2 route is the one-row path.
             let splits = inkling2_attn_fa2_splits(n_kv);
             // The state's persistent partition scratch, as the decode visit uses it.
             hip(
@@ -3115,8 +3119,9 @@ impl RowMaps {
 
 /// Attention of a one-row block (decode), whose K/V the visit's attention
 /// epilogue already stored in its cache slot: the split-KV FA2 decode
-/// attention of the scalar decode visit over the call's [`RowMaps`] (the Q4
-/// KT64 kernel on exact-gfx1100 Q4 loads, the F16 kernel otherwise). The
+/// attention of the scalar decode visit over the call's [`RowMaps`] (the
+/// Q4/Q8/fwht4 KT64 kernel on exact-gfx1100 admitted loads, the F16 kernel
+/// otherwise). The
 /// blocked FA2 prefill kernel tiles queries only, so one row would be one tile
 /// per head over every key (8.2 ms per token at 2K context against 1.2 ms for
 /// the decode kernels, `decode1-runs/runs/j1`).
@@ -3142,10 +3147,10 @@ fn attn_one_row(
     let qv = view(ar.get(q), 0, &[nh, hd])?;
     let out = view(ar.get(attn_heads), 0, &[nh * hd])?;
     if gs.kv_mode.one_row_fa2(gs.attn_fa2) {
+        // Exact-gfx1100 Q4/Q8/fwht4: the KT64 kernel, with the relative bias
+        // computed inside the partial kernel exactly as the F16 arm below
+        // (bitwise `inkling2_rel_bias_gather_f32`).
         if gs.kv_mode == Inkling2KvMode::Q4 {
-            // Exact-gfx1100 Q4: the KT64 kernel, with the relative bias
-            // computed inside the partial kernel exactly as the F16 arm below
-            // (bitwise `inkling2_rel_bias_gather_f32`).
             return hip(
                 gpu.inkling2_attn_decode_fa2_q4_kt64(
                     &qv,
@@ -3168,6 +3173,61 @@ fn attn_one_row(
                 ),
                 "attn fa2 q4",
             );
+        }
+        if gs.kv_mode == Inkling2KvMode::Q8 {
+            return hip(
+                gpu.inkling2_attn_decode_fa2_q8_kt64(
+                    &qv,
+                    &gs.k_cache[visit],
+                    &gs.v_cache[visit],
+                    Fa2Bias::Rel {
+                        rel: &rel,
+                        table: &layer.rel_table,
+                        sink: &sink,
+                        dists: &dists,
+                        n_rel: cfg.n_rel,
+                        n_extent: cfg.n_extent,
+                    },
+                    &slots,
+                    &gs.fa2_lse,
+                    &gs.fa2_oacc,
+                    &out,
+                    n_kv,
+                    inkling2_attn_fa2_splits(n_kv),
+                ),
+                "attn fa2 q8",
+            );
+        }
+        if gs.kv_mode == Inkling2KvMode::Fwht4Lloyd4 {
+            // Exact-gfx1100 fwht4: K/V hold rotated coefficients — rotate Q
+            // once, run the KT64 kernel in rotated space, inverse-rotate O
+            // once (same stream). Lloyd4 rides free: its records share the
+            // fwht4 rotated codec, so no second kernel exists.
+            crate::gpu_forward::launch_fwht_q_preconvert(gpu, ar.get(q), 1)?;
+            let r = hip(
+                gpu.inkling2_attn_decode_fa2_fwht4_kt64(
+                    &qv,
+                    &gs.k_cache[visit],
+                    &gs.v_cache[visit],
+                    Fa2Bias::Rel {
+                        rel: &rel,
+                        table: &layer.rel_table,
+                        sink: &sink,
+                        dists: &dists,
+                        n_rel: cfg.n_rel,
+                        n_extent: cfg.n_extent,
+                    },
+                    &slots,
+                    &gs.fa2_lse,
+                    &gs.fa2_oacc,
+                    &out,
+                    n_kv,
+                    inkling2_attn_fa2_splits(n_kv),
+                ),
+                "attn fa2 fwht4",
+            );
+            crate::gpu_forward::launch_fwht_o_postinvert(gpu, ar.get(attn_heads), 1)?;
+            return r;
         }
         // The relative bias is computed inside the partial kernel (bitwise
         // `inkling2_rel_bias_gather_f32`).

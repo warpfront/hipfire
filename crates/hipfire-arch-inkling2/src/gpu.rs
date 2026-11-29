@@ -46,7 +46,8 @@ use rdna_compute::{DType, Gpu, GpuTensor};
 pub const INKLING2_KV_DTYPE: DType = DType::F16;
 
 /// Decode-time KV encoding. F16 remains the correctness/default reference;
-/// Q8_0 is an explicit gfx1100 scalar-route option. Q4 HFQ4-G128 and the
+/// Q8_0 is an explicit gfx1100 opt-in (scalar row-exact, KT64 FA2 one-row
+/// decode on FA2-admitted loads). Q4 HFQ4-G128 and the
 /// fwht-K/lloyd-V pairs are internal bring-up only and have no public selector.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Inkling2KvMode {
@@ -106,24 +107,25 @@ impl Inkling2KvMode {
     }
 
     /// Decode-FA2 admission of this load's KV encoding on this device: F16 on
-    /// every blocked-prefill card; Q4 on exact gfx1100 only (the KT64 one-row
-    /// decode kernel); every other packed mode stays scalar. Selects the
+    /// every blocked-prefill card; Q4, Q8 and fwht4/lloyd4 on exact gfx1100
+    /// only (the KT64 one-row decode kernels); every other packed mode stays
+    /// scalar. Selects the
     /// load's attn_fa2; the frozen/graph/PM4 row stays F16-only by its own
     /// checks (admit_row, the frozen arena's F16-KV refusal).
     pub(crate) fn decode_fa2_admitted(self, caps: &rdna_compute::arch_caps::ArchCaps) -> bool {
         match self {
             Self::F16 => self.supports_fa2() && crate::gpu_prefill::blocked_prefill_arch(caps),
-            Self::Q4 => caps.is_gfx1100(),
+            Self::Q4 | Self::Q8 | Self::Fwht4Lloyd4 => caps.is_gfx1100(),
             _ => false,
         }
     }
 
     /// Whether the one-row decode path attends through an FA2 kernel rather
     /// than the scalar mode kernel on an FA2-admitted load: the F16 split-KV
-    /// kernel, or the Q4 KT64 kernel on exact gfx1100. Every other packed mode
-    /// keeps the scalar kernel even when FA2 is on.
+    /// kernel, or the Q4/Q8/fwht4 KT64 kernel on exact gfx1100. Every other packed
+    /// mode keeps the scalar kernel even when FA2 is on.
     pub(crate) const fn one_row_fa2(self, attn_fa2: bool) -> bool {
-        attn_fa2 && matches!(self, Self::F16 | Self::Q4)
+        attn_fa2 && matches!(self, Self::F16 | Self::Q4 | Self::Q8 | Self::Fwht4Lloyd4)
     }
 }
 
@@ -1328,7 +1330,7 @@ pub struct Inkling2GpuState {
     pub conv_bytes: u64,
     /// Decode attention route: `false` = the scalar mode-specific kernel,
     /// `true` = a split-KV FA2 kernel (F16 `Gpu::inkling2_attn_decode_fa2`,
-    /// or the Q4 KT64 kernel on exact gfx1100 in the one-row path).
+    /// or the Q4/Q8/fwht4 KT64 kernel on exact gfx1100 in the one-row path).
     /// Set by `Inkling2KvMode::decode_fa2_admitted`; every other packed
     /// mode always uses scalar attention.
     pub attn_fa2: bool,
@@ -2674,10 +2676,10 @@ mod tests {
     }
 
     /// Device-free admission table behind the load's `attn_fa2`: F16 on every
-    /// blocked-prefill card, Q4 on exact gfx1100 only, every other packed
-    /// mode scalar everywhere (no device, no kernels).
+    /// blocked-prefill card, Q4, Q8 and fwht4 on exact gfx1100 only, every other
+    /// packed mode scalar everywhere (no device, no kernels).
     #[test]
-    fn decode_fa2_admission_is_f16_blocked_cards_and_q4_exact_gfx1100() {
+    fn decode_fa2_admission_is_f16_blocked_cards_and_q4_q8_exact_gfx1100() {
         use rdna_compute::arch_caps::ArchCaps;
         use rdna_compute::feature_flags::FeatureFlags;
         use std::sync::Arc;
@@ -2695,24 +2697,32 @@ mod tests {
         assert!(!Q4.decode_fa2_admitted(&gfx1201));
         assert!(!Q4.decode_fa2_admitted(&gfx1151));
         assert!(!Q4.decode_fa2_admitted(&gfx942));
-        for m in [Q8, Fwht4Lloyd4, Fwht3Lloyd3, Fwht2Lloyd2] {
+        assert!(Q8.decode_fa2_admitted(&gfx1100));
+        assert!(!Q8.decode_fa2_admitted(&gfx1201));
+        assert!(!Q8.decode_fa2_admitted(&gfx1151));
+        assert!(!Q8.decode_fa2_admitted(&gfx942));
+        assert!(Fwht4Lloyd4.decode_fa2_admitted(&gfx1100));
+        assert!(!Fwht4Lloyd4.decode_fa2_admitted(&gfx1201));
+        assert!(!Fwht4Lloyd4.decode_fa2_admitted(&gfx1151));
+        assert!(!Fwht4Lloyd4.decode_fa2_admitted(&gfx942));
+        for m in [Fwht3Lloyd3, Fwht2Lloyd2] {
             for c in [&gfx1201, &gfx1100, &gfx1151, &gfx942] {
                 assert!(!m.decode_fa2_admitted(c), "{m:?}");
             }
         }
     }
 
-    /// Device-free one-row dispatch table: F16 and Q4 take the FA2 kernel on
-    /// an admitted load, every other packed mode keeps the scalar kernel even
-    /// when FA2 is on, and everything is scalar when FA2 is off.
+    /// Device-free one-row dispatch table: F16, Q4, Q8 and fwht4 take the FA2
+    /// kernel on an admitted load, every other packed mode keeps the scalar kernel
+    /// even when FA2 is on, and everything is scalar when FA2 is off.
     #[test]
-    fn one_row_fa2_routes_f16_and_q4_only_when_admitted() {
+    fn one_row_fa2_routes_f16_q4_and_q8_only_when_admitted() {
         use Inkling2KvMode::*;
-        for m in [F16, Q4] {
+        for m in [F16, Q4, Q8, Fwht4Lloyd4] {
             assert!(m.one_row_fa2(true));
             assert!(!m.one_row_fa2(false));
         }
-        for m in [Q8, Fwht4Lloyd4, Fwht3Lloyd3, Fwht2Lloyd2] {
+        for m in [Fwht3Lloyd3, Fwht2Lloyd2] {
             assert!(!m.one_row_fa2(true), "{m:?}");
             assert!(!m.one_row_fa2(false), "{m:?}");
         }
