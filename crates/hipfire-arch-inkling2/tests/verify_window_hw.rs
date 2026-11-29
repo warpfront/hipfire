@@ -35,6 +35,9 @@
 //!   cargo test --release -p hipfire-arch-inkling2 --test verify_window_hw -- \
 //!   --ignored --nocapture --test-threads=1 <name>
 //! ```
+//!
+//! `INKLING2_KV=q8` runs every scenario on a Q8_0 KV load (the window against
+//! the Q8 one-row C1 rows; planes hashed as opaque 1088 B ring rows).
 
 #[path = "decode_step_hw.rs"]
 #[allow(dead_code)]
@@ -44,14 +47,25 @@ use hipfire_arch_inkling2::arch_model::Inkling2Bundle;
 use hipfire_arch_inkling2::dspark_body::TAP_ROW;
 use hipfire_arch_inkling2::gpu_prefill::WindowSites;
 use hipfire_arch_inkling2::spec_target::verify_window::{HeadOut, Ticket, VerifyWindow};
-use hipfire_arch_inkling2::{forward_decode_gpu, forward_decode_gpu_taps, forward_plain_ar_gpu};
-use oracle::{load, prefill, reset, tokens};
+use hipfire_arch_inkling2::{
+    forward_decode_gpu, forward_decode_gpu_taps, forward_plain_ar_gpu, Inkling2KvCodec,
+    INKLING2_Q8_ROW_BYTES,
+};
+use oracle::{load_kv, prefill, reset, tokens};
 use rdna_compute::{DType, Gpu, GpuTensor};
 use sha2::{Digest as _, Sha256};
 use std::time::Instant;
 
 const MAX_SEQ: usize = 2112;
 const ROWS: usize = 8;
+
+/// The oracle load with the KV codec named by `INKLING2_KV` (default F16).
+fn load(gpu: &mut Gpu, max_seq: usize) -> Inkling2Bundle {
+    let kv = Inkling2KvCodec::from_kv_mode(std::env::var("INKLING2_KV").ok().as_deref())
+        .expect("INKLING2_KV");
+    println!("kv codec: {kv:?}");
+    load_kv(gpu, max_seq, kv)
+}
 
 /// The window under test. `INKLING2_WINDOW_SITES` selects the row engine:
 /// unset or `legacy` = the A5 window (N shipped one-row C1 calls); otherwise
@@ -143,7 +157,7 @@ struct Digest {
 
 fn digest(b: &Inkling2Bundle, gpu: &Gpu) -> Digest {
     let gs = b.gpu_state.as_ref().unwrap();
-    let hd = b.config.head_dim;
+    let rb = row_bytes(b);
     let mut kv = Vec::new();
     for v in 0..gs.conv.len() {
         let ring = gs.visit_rows[v];
@@ -155,7 +169,7 @@ fn digest(b: &Inkling2Bundle, gpu: &Gpu) -> Digest {
             let mut h = Sha256::new();
             for pos in lo..cap {
                 let slot = pos % ring;
-                h.update(&all[slot * hd * 2..(slot + 1) * hd * 2]);
+                h.update(&all[slot * rb..(slot + 1) * rb]);
             }
             per.push(<[u8; 32]>::from(h.finalize()));
         }
@@ -171,6 +185,15 @@ fn digest(b: &Inkling2Bundle, gpu: &Gpu) -> Digest {
             .map(|c| gpu.download_raw_bytes(c).expect("conv"))
             .collect(),
         kv,
+    }
+}
+
+/// Bytes of one ring row of one K/V plane.
+fn row_bytes(b: &Inkling2Bundle) -> usize {
+    if b.gpu_state.as_ref().unwrap().kv_codec.is_q8() {
+        INKLING2_Q8_ROW_BYTES
+    } else {
+        b.config.head_dim * 2
     }
 }
 

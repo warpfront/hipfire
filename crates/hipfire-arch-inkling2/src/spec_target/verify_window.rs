@@ -54,7 +54,7 @@
 
 use crate::arch_model::Inkling2Bundle;
 use crate::dspark_body::TAP_ROW;
-use crate::gpu::Inkling2GpuState;
+use crate::gpu::{Inkling2GpuState, INKLING2_Q8_ROW_BYTES};
 use crate::gpu_prefill::{
     forward_prefill_gpu, forward_prefill_gpu_taps, forward_window_rows, PrefillLogits, WindowHead,
     WindowJournal, WindowSites,
@@ -129,14 +129,16 @@ struct Open {
 pub struct VerifyWindow {
     max_rows: usize,
     n_visit: usize,
-    n_kv: usize,
-    hd: usize,
+    /// K/V planes per side: one per KV head (F16), one shared plane (Q8).
+    planes: usize,
+    /// Bytes of one ring row of one plane.
+    row_bytes: usize,
     /// Bytes of one visit's conv history.
     conv_bytes: usize,
     /// `[max_rows][n_visit][conv_bytes]`: snapshot `j` = conv after `j` rows.
     conv_bank: GpuTensor,
-    /// `[n_visit][2 * n_kv][max_rows][hd]` F16: the K (planes `0..n_kv`) and V
-    /// bytes of the ring slot row `i` overwrites.
+    /// `[n_visit][2 * planes][max_rows][row_bytes]`: the K (planes
+    /// `0..planes`) and V bytes of the ring slot row `i` overwrites.
     undo: GpuTensor,
     next_id: u64,
     open: Option<Open>,
@@ -178,8 +180,11 @@ impl VerifyWindow {
             .as_ref()
             .ok_or("inkling2 verify window: no gpu state")?;
         let n_visit = gs.conv.len();
-        let n_kv = bundle.config.n_head_kv;
-        let hd = bundle.config.head_dim;
+        let (planes, row_bytes) = if gs.kv_codec.is_q8() {
+            (1, INKLING2_Q8_ROW_BYTES)
+        } else {
+            (bundle.config.n_head_kv, bundle.config.head_dim * 2)
+        };
         let conv_bytes = gs.conv.first().map_or(0, |c| c.buf.size());
         if n_visit == 0 || conv_bytes == 0 || gs.conv.iter().any(|c| c.buf.size() != conv_bytes) {
             return Err("inkling2 verify window: unexpected conv layout".into());
@@ -188,18 +193,19 @@ impl VerifyWindow {
             gpu.alloc_tensor(&[max_rows * n_visit * conv_bytes], DType::Raw),
             "alloc conv bank",
         )?;
-        let undo = match gpu.alloc_tensor(&[n_visit * 2 * n_kv * max_rows * hd * 2], DType::Raw) {
-            Ok(t) => t,
-            Err(e) => {
-                let _ = gpu.free_tensor(conv_bank);
-                return Err(format!("inkling2 verify window: alloc undo: {e:?}"));
-            }
-        };
+        let undo =
+            match gpu.alloc_tensor(&[n_visit * 2 * planes * max_rows * row_bytes], DType::Raw) {
+                Ok(t) => t,
+                Err(e) => {
+                    let _ = gpu.free_tensor(conv_bank);
+                    return Err(format!("inkling2 verify window: alloc undo: {e:?}"));
+                }
+            };
         Ok(Self {
             max_rows,
             n_visit,
-            n_kv,
-            hd,
+            planes,
+            row_bytes,
             conv_bytes,
             conv_bank,
             undo,
@@ -259,14 +265,14 @@ impl VerifyWindow {
     }
 
     fn undo_off(&self, visit: usize, plane: usize, row: usize) -> usize {
-        ((visit * 2 * self.n_kv + plane) * self.max_rows + row) * self.hd * 2
+        ((visit * 2 * self.planes + plane) * self.max_rows + row) * self.row_bytes
     }
 
-    fn plane(gs: &Inkling2GpuState, visit: usize, plane: usize, n_kv: usize) -> &GpuTensor {
-        if plane < n_kv {
+    fn plane(gs: &Inkling2GpuState, visit: usize, plane: usize, planes: usize) -> &GpuTensor {
+        if plane < planes {
             &gs.k_cache[visit][plane]
         } else {
-            &gs.v_cache[visit][plane - n_kv]
+            &gs.v_cache[visit][plane - planes]
         }
     }
 
@@ -313,16 +319,16 @@ impl VerifyWindow {
         p: usize,
         n: usize,
     ) -> Result<(), String> {
-        let rb = self.hd * 2;
+        let rb = self.row_bytes;
         for v in 0..self.n_visit {
             let ring = gs.visit_rows[v];
             for (i, slot, cnt) in slot_runs(p, ring.saturating_sub(p), n, ring) {
-                for pl in 0..2 * self.n_kv {
+                for pl in 0..2 * self.planes {
                     hip(
                         gpu.memcpy_dtod_at_auto(
                             &self.undo.buf,
                             self.undo_off(v, pl, i),
-                            &Self::plane(gs, v, pl, self.n_kv).buf,
+                            &Self::plane(gs, v, pl, self.planes).buf,
                             slot * rb,
                             cnt * rb,
                         ),
@@ -343,14 +349,14 @@ impl VerifyWindow {
         from: usize,
         n: usize,
     ) -> Result<(), String> {
-        let rb = self.hd * 2;
+        let rb = self.row_bytes;
         for v in 0..self.n_visit {
             let ring = gs.visit_rows[v];
             for (i, slot, cnt) in slot_runs(p, ring.saturating_sub(p).max(from), n, ring) {
-                for pl in 0..2 * self.n_kv {
+                for pl in 0..2 * self.planes {
                     hip(
                         gpu.memcpy_dtod_at_auto(
-                            &Self::plane(gs, v, pl, self.n_kv).buf,
+                            &Self::plane(gs, v, pl, self.planes).buf,
                             slot * rb,
                             &self.undo.buf,
                             self.undo_off(v, pl, i),

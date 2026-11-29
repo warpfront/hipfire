@@ -1303,14 +1303,19 @@ pub fn state_reserve_bytes(cfg: &Inkling2Config) -> u64 {
 /// scratch, allocator rounding of the small conv / ring tensors).
 pub const INKLING2_STATE_SLACK_BYTES: u64 = 64 << 20;
 
-/// HIP rounds a device allocation of at least this size up to a multiple of
-/// it (measured: 128 full-visit KV planes of 69.3 MiB at max_seq 283,881 on
-/// gfx1100 took 88 MiB more than their bytes).
+/// HIP rounds a device allocation larger than [`DEVICE_ALLOC_SMALL`] up to a
+/// multiple of this (measured: 128 full-visit KV planes of 69.3 MiB at max_seq
+/// 283,881 on gfx1100 took 88 MiB more than their bytes).
 const DEVICE_ALLOC_GRANULE: u64 = 2 << 20;
+
+/// Allocations up to this size are packed by HIP's small-block allocator
+/// (measured on gfx1201: 640 F16 SWA head planes of 256 KiB cost their bytes,
+/// while 80 Q8 SWA planes of 1.06 MiB took about 2 MiB each).
+const DEVICE_ALLOC_SMALL: u64 = 1 << 20;
 
 /// Device bytes one allocation of `bytes` takes ([`DEVICE_ALLOC_GRANULE`]).
 fn device_alloc_bytes(bytes: u64) -> u64 {
-    if bytes >= DEVICE_ALLOC_GRANULE {
+    if bytes > DEVICE_ALLOC_SMALL {
         bytes.next_multiple_of(DEVICE_ALLOC_GRANULE)
     } else {
         bytes
@@ -2831,8 +2836,12 @@ mod tests {
         // gfx1100 receipt: a 283,881-row F16 plane (69.3 MiB) takes 70 MiB.
         assert_eq!(device_alloc_bytes(283_881 * 256), 70 << 20);
         assert_eq!(device_alloc_bytes(2 << 20), 2 << 20);
-        // Below the granule (SWA rings, conv): the bytes themselves.
+        // Past the small-block bound (a Q8 SWA ring plane, 1024 x 1088 B):
+        // a whole granule.
+        assert_eq!(device_alloc_bytes(1024 * 1088), 2 << 20);
+        // Small blocks (F16 SWA head planes, conv): the bytes themselves.
         assert_eq!(device_alloc_bytes(1024 * 256), 1024 * 256);
+        assert_eq!(device_alloc_bytes(1 << 20), 1 << 20);
     }
 
     #[test]

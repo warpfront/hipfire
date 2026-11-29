@@ -29,7 +29,7 @@ use hipfire_arch_inkling2::dspark_body::{
 use hipfire_arch_inkling2::dspark_weights::{
     InklingDsparkSource, InklingDsparkTargetIdentity, InklingDsparkWeights,
 };
-use hipfire_arch_inkling2::gpu::{upload as upload_trunk, Inkling2GpuWeights};
+use hipfire_arch_inkling2::gpu::{upload as upload_trunk, Inkling2GpuWeights, Inkling2KvCodec};
 use hipfire_arch_inkling2::weights::Inkling2Weights;
 use hipfire_runtime::dspark_core::DsparkCommittedBody;
 use rdna_compute::dspark_tower::DsparkGemmCfg;
@@ -153,7 +153,8 @@ fn load_rig(gpu: &mut Gpu) -> Rig {
     let draft = InklingDsparkWeights::load(&side_hfq, &identity).expect("sidecar load");
     let cfg = Inkling2Config::from_metadata_json(&hfq.metadata_json).expect("config");
     let weights = Inkling2Weights::load(&hfq, &cfg).expect("trunk weights");
-    let (gw, _gs) = upload_trunk(&weights, &cfg, gpu, max_seq).expect("trunk upload");
+    let (gw, _gs) =
+        upload_trunk(&weights, &cfg, gpu, max_seq, Inkling2KvCodec::F16).expect("trunk upload");
     let mut body = unsafe { load_packed_body(gpu, &draft, &gw, 1 << 16) }.expect("packed body");
     apply_env(&mut body);
     Rig {
@@ -1272,7 +1273,8 @@ fn draft_tau() {
     let side_hfq = hipfire_runtime::hfq::HfqFile::open(&sidecar).expect("sidecar");
     let cfg = Inkling2Config::from_metadata_json(&hfq.metadata_json).expect("config");
     let weights = Inkling2Weights::load(&hfq, &cfg).expect("trunk weights");
-    let (gw, _gs) = upload_trunk(&weights, &cfg, gpu, 4096).expect("trunk upload");
+    let (gw, _gs) =
+        upload_trunk(&weights, &cfg, gpu, 4096, Inkling2KvCodec::F16).expect("trunk upload");
     let accept_json: Value =
         serde_json::from_str(&std::fs::read_to_string(&accept).unwrap()).unwrap();
     let correct = accept_json["results"]

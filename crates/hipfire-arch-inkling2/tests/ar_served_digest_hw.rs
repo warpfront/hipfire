@@ -26,7 +26,7 @@
 use hip_bridge::{launch_counters, memory_effects};
 use hipfire_arch_inkling2::arch_model::{Inkling2Bundle, Inkling2State};
 use hipfire_arch_inkling2::config::Inkling2Config;
-use hipfire_arch_inkling2::gpu::upload;
+use hipfire_arch_inkling2::gpu::{upload, Inkling2KvCodec};
 use hipfire_arch_inkling2::weights::Inkling2Weights;
 use hipfire_arch_inkling2::{
     forward_plain_ar_gpu, forward_prefill_gpu, serve_stats, PrefillLogits,
@@ -79,7 +79,7 @@ fn ar_served_digest() {
     let hfq = HfqFile::open(std::path::Path::new(&art)).expect("open artifact");
     let cfg = Inkling2Config::from_metadata_json(&hfq.metadata_json).expect("config");
     let weights = Inkling2Weights::load(&hfq, &cfg).expect("weights");
-    let (gw, gs) = upload(&weights, &cfg, &mut gpu, MAX_SEQ).expect("upload");
+    let (gw, gs) = upload(&weights, &cfg, &mut gpu, MAX_SEQ, Inkling2KvCodec::F16).expect("upload");
     let mut b = Inkling2Bundle {
         config: cfg,
         weights,

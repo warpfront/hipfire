@@ -269,9 +269,9 @@ pub(super) fn dense_single(
 // Attention
 // ---------------------------------------------------------------------------
 
-/// Attention of the window's rows over their F16-staged K/V: row `i` commits
-/// its key/value to the ring, then the decode attention of row `i` runs over
-/// row `i`'s gather map.
+/// Attention of the window's rows over their staged K/V (F16 `[nkv, rows, hd]`
+/// or Q8 `[rows][row bytes]`): row `i` commits its key/value to the ring, then
+/// the decode attention of row `i` runs over row `i`'s gather map.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn attn_rows(
     gpu: &mut Gpu,
@@ -292,20 +292,41 @@ pub(super) fn attn_rows(
     let nkv = cfg.n_head_kv;
     let ring = gs.visit_rows[visit];
     for i in 0..n {
-        let mut b = KernargBlob::new();
-        b.push_ptr(ptr(ar.get(staged.0)));
-        b.push_ptr(ptr(ar.get(staged.1)));
-        for h in 0..nkv {
-            b.push_ptr(ptr(&gs.k_cache[visit][h]));
+        if gs.kv_codec.is_q8() {
+            // Q8 rows are already in the shared plane layout: a byte copy.
+            let row = INKLING2_Q8_ROW_BYTES;
+            let slot = swa_slot(p + i, ring);
+            for (stage, planes) in [
+                (staged.0, &gs.k_cache[visit]),
+                (staged.1, &gs.v_cache[visit]),
+            ] {
+                hip(
+                    gpu.memcpy_dtod_at_auto(
+                        &planes[0].buf,
+                        slot * row,
+                        &ar.get(stage).buf,
+                        i * row,
+                        row,
+                    ),
+                    "window kv q8 commit",
+                )?;
+            }
+        } else {
+            let mut b = KernargBlob::new();
+            b.push_ptr(ptr(ar.get(staged.0)));
+            b.push_ptr(ptr(ar.get(staged.1)));
+            for h in 0..nkv {
+                b.push_ptr(ptr(&gs.k_cache[visit][h]));
+            }
+            for h in 0..nkv {
+                b.push_ptr(ptr(&gs.v_cache[visit][h]));
+            }
+            b.push_i32(n as i32);
+            b.push_i32(i as i32);
+            b.push_i32((p + i) as i32);
+            b.push_i32(ring as i32);
+            launch(gpu, WIN_SYM, [4, 1, 1], [256, 1, 1], 0, b)?;
         }
-        for h in 0..nkv {
-            b.push_ptr(ptr(&gs.v_cache[visit][h]));
-        }
-        b.push_i32(n as i32);
-        b.push_i32(i as i32);
-        b.push_i32((p + i) as i32);
-        b.push_i32(ring as i32);
-        launch(gpu, WIN_SYM, [4, 1, 1], [256, 1, 1], 0, b)?;
         kv_tags(gs, visit, p + i, 1);
         attn_one_row(
             gpu, cfg, layer, gs, ar, &w.maps[i], i, visit, q, r, sinks, attn_heads,

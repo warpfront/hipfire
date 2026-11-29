@@ -13,14 +13,16 @@
 //!   (prefill logits, then 15 decode steps). Reports max |Δlogit| and top-1
 //!   agreement; asserts finite logits and top-1 agreement >= 15 / 16.
 //! * `q8_prefill_is_chunk_invariant`: Q8 prefill in one call vs two calls split
-//!   at a non-block boundary: identical K/V plane bytes (downloaded and
-//!   compared) and bitwise-identical last logits.
+//!   at the 2048-row block rung (the second call wraps the SWA ring and reads
+//!   the first from the committed Q8 cache): identical K/V plane bytes
+//!   (downloaded and compared) and bitwise-identical last logits.
 //! * `q8_served_decode_graph_equals_eager`: the served decode wrapper on a Q8
 //!   load, product default (HIP graph or retained PM4, whichever the card and
 //!   `HIPFIRE_REPLAY_BACKEND` select) vs the kill-switched eager arm, 16 steps:
 //!   bitwise logits and K/V planes.
-//! * `kv_state_bytes_q8_matches_the_measured_drop`: `kv_state_bytes(Q8, n)` vs
-//!   the device free-memory drop of the allocated state, within 4 MiB.
+//! * `kv_state_bytes_q8_matches_the_measured_drop`: `kv_state_bytes(codec, n)`
+//!   vs the device free-memory drop of the allocated state, F16 and Q8 after a
+//!   warm-up pass, within 4 MiB.
 //! * `unknown_kv_mode_is_refused_by_name` (no GPU) and
 //!   `carrier_refuses_unknown_kv_mode_before_loading`.
 //!
@@ -123,16 +125,22 @@ fn argmax(row: &[f32]) -> u32 {
         .0 as u32
 }
 
-/// Every K then V plane of every visit, downloaded: `[visit * 2 + side]`.
-/// Q8 planes are one byte tensor per visit and side.
+/// Every K then V plane of every visit, downloaded: `[visit * 2 + side]`
+/// (Q8: one byte tensor per visit and side; F16: the side's head planes
+/// concatenated).
 fn q8_planes(b: &Inkling2Bundle, gpu: &Gpu) -> Vec<Vec<u8>> {
     let gs = b.gpu_state.as_ref().expect("gpu state");
-    assert!(gs.kv_codec.is_q8());
     let mut out = Vec::new();
     for v in 0..gs.k_cache.len() {
         for side in [&gs.k_cache[v], &gs.v_cache[v]] {
-            assert_eq!(side.len(), 1, "one Q8 plane per visit and side");
-            out.push(gpu.download_raw_bytes(&side[0]).expect("download plane"));
+            if gs.kv_codec.is_q8() {
+                assert_eq!(side.len(), 1, "one Q8 plane per visit and side");
+            }
+            let mut bytes = Vec::new();
+            for t in side {
+                bytes.extend(gpu.download_raw_bytes(t).expect("download plane"));
+            }
+            out.push(bytes);
         }
     }
     out
@@ -214,8 +222,14 @@ fn q8_vs_f16_first16_greedy_and_logit_envelope() {
     let (mut agree, mut max_abs) = (0usize, 0f32);
     for (i, (a, b)) in f16.iter().zip(&q8).enumerate() {
         assert_eq!(a.len(), b.len(), "step {i}: vocab length");
-        assert!(a.iter().all(|x| x.is_finite()), "step {i}: F16 logits not finite");
-        assert!(b.iter().all(|x| x.is_finite()), "step {i}: Q8 logits not finite");
+        assert!(
+            a.iter().all(|x| x.is_finite()),
+            "step {i}: F16 logits not finite"
+        );
+        assert!(
+            b.iter().all(|x| x.is_finite()),
+            "step {i}: Q8 logits not finite"
+        );
         let d = a
             .iter()
             .zip(b)
@@ -247,12 +261,18 @@ fn q8_vs_f16_first16_greedy_and_logit_envelope() {
 #[ignore = "needs the typed-XTS artifact on a gfx1201 / gfx1100 / gfx1151 card"]
 fn q8_prefill_is_chunk_invariant() {
     let prompt = tokens(2600, 2);
-    // Not a multiple of any block rung (512 / 1024 / 2048).
-    let split = 1337usize;
+    // At a split off the block rungs (512 / 1024 / 2048) the blocked prefill
+    // is not bitwise chunk-invariant even with F16 KV: the block rows change
+    // the visit math (gfx1201, split 1337: visit 1 K differs at row 0 on F16
+    // and on Q8 alike). At a rung both runs see the same blocks, so the Q8
+    // stage, its commit and the cross-call cache reads must reproduce the
+    // one-call bytes exactly.
+    let split = 2048usize;
+    let kv = Inkling2KvCodec::Q8;
     let mut gpu = Gpu::init().expect("gpu");
     let max_seq = prompt.len() + 64;
 
-    let mut b = load(&mut gpu, max_seq, Inkling2KvCodec::Q8);
+    let mut b = load(&mut gpu, max_seq, kv);
     reset(&mut b, &mut gpu);
     let mut one = Vec::new();
     forward_prefill_gpu(&mut b, &mut gpu, &prompt, 0, PrefillLogits::Last(&mut one))
@@ -260,7 +280,7 @@ fn q8_prefill_is_chunk_invariant() {
     let planes_one = q8_planes(&b, &gpu);
     teardown(b, &mut gpu);
 
-    let mut b = load(&mut gpu, max_seq, Inkling2KvCodec::Q8);
+    let mut b = load(&mut gpu, max_seq, kv);
     reset(&mut b, &mut gpu);
     forward_prefill_gpu(&mut b, &mut gpu, &prompt[..split], 0, PrefillLogits::None)
         .expect("first chunk");
@@ -364,8 +384,14 @@ fn q8_served_decode_graph_equals_eager() {
         );
     }
     for (i, (a, b)) in eager_rows.iter().zip(&rows).enumerate() {
-        assert!(a.iter().all(|x| x.is_finite()), "step {i}: logits not finite");
-        let diff = a.iter().zip(b).position(|(x, y)| x.to_bits() != y.to_bits());
+        assert!(
+            a.iter().all(|x| x.is_finite()),
+            "step {i}: logits not finite"
+        );
+        let diff = a
+            .iter()
+            .zip(b)
+            .position(|(x, y)| x.to_bits() != y.to_bits());
         assert!(
             a.len() == b.len() && diff.is_none(),
             "step {i}: retained-route logits differ from eager at {diff:?}"
@@ -389,25 +415,35 @@ fn kv_state_bytes_q8_matches_the_measured_drop() {
     let (_hfq, cfg) = open();
     let mut gpu = Gpu::init().expect("gpu");
     let n = 65_536usize;
-    let (free0, _) = gpu.device_mem_info().expect("mem info");
-    let gs = Inkling2GpuState::new_with_max_seq(&mut gpu, &cfg, n, Inkling2KvCodec::Q8)
-        .expect("allocate the Q8 state");
-    let (free1, _) = gpu.device_mem_info().expect("mem info");
-    let drop = free0 as i64 - free1 as i64;
-    let want = kv_state_bytes(&cfg, n, Inkling2KvCodec::Q8) as i64;
-    eprintln!(
-        "kv_q8 state at max_seq {n}: kv_state_bytes {} MiB, measured drop {} MiB (delta {} B), state.kv_bytes {} MiB",
-        want >> 20,
-        drop >> 20,
-        drop - want,
-        gs.kv_bytes >> 20
-    );
-    gs.free_gpu(&mut gpu);
-    assert!(
-        (drop - want).abs() <= 4 << 20,
-        "measured drop {drop} B vs kv_state_bytes {want} B: off by {} B (> 4 MiB)",
-        drop - want
-    );
+    // The first state of a process also pays one-time device allocations, so
+    // each codec is measured after a warm-up pass (F16, Q8, F16, Q8; the last
+    // two count): each warmed drop must equal its kv_state_bytes.
+    let mut drops = Vec::new();
+    for codec in [Inkling2KvCodec::F16, Inkling2KvCodec::Q8].repeat(2) {
+        // Freed buffers park in the pool: drain it so each arm allocates fresh.
+        gpu.drain_pool();
+        let (free0, _) = gpu.device_mem_info().expect("mem info");
+        let gs = Inkling2GpuState::new_with_max_seq(&mut gpu, &cfg, n, codec)
+            .expect("allocate the state");
+        let (free1, _) = gpu.device_mem_info().expect("mem info");
+        let drop = free0 as i64 - free1 as i64;
+        eprintln!(
+            "kv {codec:?} state at max_seq {n}: kv_state_bytes {} MiB, measured drop {} MiB, state.kv_bytes {} MiB",
+            kv_state_bytes(&cfg, n, codec) >> 20,
+            drop >> 20,
+            gs.kv_bytes >> 20
+        );
+        gs.free_gpu(&mut gpu);
+        drops.push((codec, drop));
+    }
+    for &(codec, drop) in &drops[2..] {
+        let want = kv_state_bytes(&cfg, n, codec) as i64;
+        assert!(
+            (drop - want).abs() <= 4 << 20,
+            "{codec:?}: measured drop {drop} B vs kv_state_bytes {want} B: off by {} B (> 4 MiB)",
+            drop - want
+        );
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -417,7 +453,10 @@ fn kv_state_bytes_q8_matches_the_measured_drop() {
 #[test]
 fn unknown_kv_mode_is_refused_by_name() {
     for raw in [None, Some(""), Some("auto"), Some("f16")] {
-        assert_eq!(Inkling2KvCodec::from_kv_mode(raw).unwrap(), Inkling2KvCodec::F16);
+        assert_eq!(
+            Inkling2KvCodec::from_kv_mode(raw).unwrap(),
+            Inkling2KvCodec::F16
+        );
     }
     for raw in ["q8", "q8_0"] {
         assert_eq!(

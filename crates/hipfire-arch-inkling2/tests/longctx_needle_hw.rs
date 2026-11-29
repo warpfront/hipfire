@@ -258,7 +258,9 @@ fn needle_case_routes() {
     let uv = cfg.unpadded_vocab_size;
     let weights = Inkling2Weights::load(&hfq, &cfg).expect("weights");
     let mut gpu = Gpu::init().expect("gpu");
-    let (gw, gs) = upload(&weights, &cfg, &mut gpu, seq.len() + 64).expect("upload");
+    // F16: the route comparison includes the scalar attention (no Q8 reader).
+    let f16 = hipfire_arch_inkling2::Inkling2KvCodec::F16;
+    let (gw, gs) = upload(&weights, &cfg, &mut gpu, seq.len() + 64, f16).expect("upload");
     let mut b = Inkling2Bundle {
         config: cfg,
         weights,
