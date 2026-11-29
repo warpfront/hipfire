@@ -612,13 +612,16 @@ def run_g0(daemon, args, report):
 
 # --- Inkling-2-Mini (arch 24) served decode route proof -------------------
 #
-# The product decode of the admitted row is the retained PM4 tape (graph under
-# HIPFIRE_REPLAY_BACKEND=hip, eager under HIPFIRE_GRAPH=0). This mode loads the
+# The product decode of the admitted row on gfx1201 is the retained PM4 tape
+# (graph under HIPFIRE_REPLAY_BACKEND=hip, eager under HIPFIRE_GRAPH=0). On
+# gfx1100 / gfx1151 PM4 is not qualified for Inkling: `--inkling2-graph-only`
+# runs the graph, the unpinned default (no replay env: must be the graph) and
+# eager arms only. This mode loads the
 # model once per arm with exactly that environment and drives the daemon's
 # arch-24 `bench_decode` (the same `forward_plain_ar_gpu` wrapper `serve`
 # decodes with), requiring: the executed backend is the arm's (no fallback,
 # every timed step a replay), the FNV-1a digest of every step's full unpadded
-# logits is identical across all three arms and across repeated requests (exact
+# logits is identical across all arms and across repeated requests (exact
 # C1), and the daemon log carries the typed route line. Manual shadow state
 # comparison (KV/conv/tags/banks, blob oracle) lives in
 # `crates/hipfire-arch-inkling2/tests/{decode_replay_hw,decode_serve_hw}.rs`.
@@ -658,12 +661,52 @@ INKLING2_ARMS = {
         "eager",
         "decode backend: eager",
     ),
+    # The unpinned load: no replay or graph env at all. On gfx1100 (and for any
+    # load whose retained default is not qualified) the product default is the
+    # HIP graph; on gfx1151 it is the eager decode (no measured graph win;
+    # HIPFIRE_REPLAY_BACKEND=hip arms the graph). The harness does not know the
+    # device arch, so the expectation is `--inkling2-default-backend`
+    # (graph|eager, default graph); see `inkling2_arm_expectation`. Only
+    # meaningful in `--inkling2-graph-only`.
+    "default": (
+        {
+            "HIPFIRE_REPLAY_BACKEND": None,
+            "HIPFIRE_REPLAY_TRANSPORT": None,
+            "HIPFIRE_REPLAY_MANUAL_CAPTURE": None,
+            "HIPFIRE_AR_GRAPH": None,
+            "HIPFIRE_GRAPH": None,
+        },
+        "graph",
+        "decode backend: graph",
+    ),
 }
+
+# Set by main() from `--inkling2-default-backend`.
+INKLING2_DEFAULT_BACKEND = "graph"
+
+
+def inkling2_arm_expectation(arm):
+    """(backend, log marker) wanted of an arm; the unpinned arm follows
+    `--inkling2-default-backend`."""
+    _env, backend, marker = INKLING2_ARMS[arm]
+    if arm == "default":
+        backend = INKLING2_DEFAULT_BACKEND
+        marker = f"decode backend: {backend}"
+    return backend, marker
+
+# Arms of the all-arm proof (gfx1201: PM4 default / graph / eager) and of
+# `--inkling2-graph-only` (no PM4 arm; the unpinned default is proven too).
+INKLING2_ALL_ARMS = ("pm4", "graph", "eager")
+INKLING2_GRAPH_ONLY_ARMS = ("graph", "default", "eager")
+
+
+def inkling2_arm_names(graph_only):
+    return INKLING2_GRAPH_ONLY_ARMS if graph_only else INKLING2_ALL_ARMS
 
 
 def inkling2_arm_failures(arm, rows, log_text):
     """Failures of one arm's bench_decode rows (`rows` = list of responses)."""
-    _env, backend, marker = INKLING2_ARMS[arm]
+    backend, marker = inkling2_arm_expectation(arm)
     failures = []
     if not rows:
         return [f"{arm}: no bench_decode rows"]
@@ -683,14 +726,14 @@ def inkling2_arm_failures(arm, rows, log_text):
             "pm4": "timed_pm4_replays",
             "graph": "timed_graph_replays",
             "eager": "timed_eager_steps",
-        }[arm]
+        }[backend]
         if ledger.get(want) != steps:
             failures.append(f"{label}: {want}={ledger.get(want)} of {steps} timed steps")
         other = {
             "pm4": ("timed_graph_replays", "timed_eager_steps", "timed_pm4_failed_steps"),
             "graph": ("timed_pm4_replays", "timed_eager_steps", "timed_graph_capture_failed_steps"),
             "eager": ("timed_pm4_replays", "timed_graph_replays"),
-        }[arm]
+        }[backend]
         for key in other:
             if ledger.get(key):
                 failures.append(f"{label}: {key}={ledger.get(key)} (a fallback or foreign route ran)")
@@ -706,11 +749,11 @@ def inkling2_arm_failures(arm, rows, log_text):
     return failures
 
 
-def inkling2_failures(report):
+def inkling2_failures(report, arm_names=INKLING2_ALL_ARMS):
     """Verdict over `report["arms"]` = {arm: {"rows": [...], "log": str}}."""
     failures = []
     digests = {}
-    for arm in INKLING2_ARMS:
+    for arm in arm_names:
         data = report["arms"].get(arm)
         if data is None:
             failures.append(f"{arm}: arm missing")
@@ -728,16 +771,20 @@ def inkling2_failures(report):
 
 def run_inkling2(args, model, daemon_path):
     arms = {}
+    arm_names = inkling2_arm_names(args.inkling2_graph_only)
     report = {
         "mode": "inkling2",
         "model": str(model),
         "daemon": str(daemon_path),
+        "graph_only": bool(args.inkling2_graph_only),
+        "arm_names": list(arm_names),
         "contexts": args.inkling2_contexts,
         "iterations": args.inkling2_iterations,
         "repeats": args.inkling2_repeats,
         "arms": arms,
     }
-    for arm, (env, _backend, _marker) in INKLING2_ARMS.items():
+    for arm in arm_names:
+        env, _backend, _marker = INKLING2_ARMS[arm]
         log_path = Path(args.log).with_suffix(f".{arm}.log")
         # An isolated HIPFIRE_HOME: the caller's config.toml (for example an
         # iu4/A4 prefill tier) would change the recipe and refuse the admitted
@@ -787,7 +834,7 @@ def run_inkling2(args, model, daemon_path):
                 f"({row.get('tok_s', 0):.1f} tok/s) digest={row.get('logits_fnv64')}",
                 flush=True,
             )
-    failures = inkling2_failures(report)
+    failures = inkling2_failures(report, arm_names)
     report["failures"] = failures
     report["pass"] = not failures
     output = Path(args.out)
@@ -987,10 +1034,34 @@ def main():
             "and every timed step must be a replay of the arm's own backend"
         ),
     )
+    parser.add_argument(
+        "--inkling2-graph-only",
+        action="store_true",
+        help=(
+            "with --inkling2: run only the HIP-graph, unpinned-default (see "
+            "--inkling2-default-backend) and eager arms with the same ledger, digest and route "
+            "checks (gfx1100 / gfx1151, where PM4 is not qualified for Inkling-2). "
+            "Not valid without --inkling2."
+        ),
+    )
+    parser.add_argument(
+        "--inkling2-default-backend",
+        choices=("graph", "eager"),
+        default="graph",
+        help=(
+            "backend the unpinned `default` arm must execute (default: graph, gfx1100). "
+            "Pass eager on gfx1151, where the HIP graph is armed only by "
+            "HIPFIRE_REPLAY_BACKEND=hip."
+        ),
+    )
     parser.add_argument("--inkling2-contexts", type=int, nargs="+", default=[128, 2048])
     parser.add_argument("--inkling2-iterations", type=int, default=48)
     parser.add_argument("--inkling2-repeats", type=int, default=2)
     args = parser.parse_args()
+    if args.inkling2_graph_only and not args.inkling2:
+        parser.error("--inkling2-graph-only requires --inkling2")
+    global INKLING2_DEFAULT_BACKEND
+    INKLING2_DEFAULT_BACKEND = args.inkling2_default_backend
     if args.inkling2 and args.kv_mode is None:
         args.kv_mode = ""
     if args.kv_mode is None:

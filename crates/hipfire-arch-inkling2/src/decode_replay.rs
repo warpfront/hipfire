@@ -460,6 +460,12 @@ fn layout_fingerprint(bundle: &Inkling2Bundle, gpu: &Gpu) -> Result<u64, String>
     fold(ten(&sc.mq_signs1));
     fold(ten(&sc.mq_signs2));
     fold(ten(&sc.mq_x_rot));
+    // gfx1100 / gfx1151: the router's F16 SET entry bakes the shared F16
+    // conversion scratch (`gpu_prefill::router_rows`); the gfx1201 body never
+    // bakes it, so its fingerprint is unchanged.
+    if gpu.arch_caps.is_gfx1100() || gpu.arch_caps.is_gfx1151() {
+        fold(buf(&sc.fp16_x_scratch));
+    }
     Ok(h)
 }
 
@@ -476,11 +482,23 @@ pub const PM4_ROUTE_KEY: u64 = 0x494e_4b32_5043_3031;
 
 /// The dev opt-in of the ruler: `HIPFIRE_REPLAY_BACKEND=redline` with the PM4
 /// transport on a gfx1201 card. The executor never reads the environment; the
-/// ruler passes this to [`DecodePm4::new`].
+/// ruler passes this to [`DecodePm4::new`]. PM4 is qualified for Inkling-2 on
+/// gfx1201 only: gfx1100 / gfx1151 are never opted in (see [`pm4_refusal`]).
 pub fn pm4_dev_opt_in(gpu: &Gpu) -> bool {
     gpu.arch_caps.is_gfx1201()
         && gpu.replay.request() == ReplayBackendRequest::Auto
         && gpu.replay.uses_pm4_transport()
+}
+
+/// The named refusal of an explicit retained-replay (PM4) request on a card
+/// where PM4 is not qualified for Inkling-2 (gfx1100 / gfx1151 today). The
+/// served step then runs the HIP graph and reports it as the graph.
+pub fn pm4_refusal(gpu: &Gpu) -> String {
+    format!(
+        "retained PM4 (HIPFIRE_REPLAY_BACKEND=redline, transport {}) is not qualified for Inkling-2 on {} (gfx1201 only); request refused",
+        gpu.replay.transport_name(),
+        gpu.arch
+    )
 }
 
 /// What one [`DecodePm4::forward`] call executed.
@@ -663,10 +681,10 @@ impl DecodePm4 {
             }
         }
         if self.enabled && !pm4_dev_opt_in(gpu) {
-            return Err(
-                "inkling2 pm4: needs HIPFIRE_REPLAY_BACKEND=redline HIPFIRE_REPLAY_TRANSPORT=pm4 on gfx1201"
-                    .into(),
-            );
+            return Err(format!(
+                "inkling2 pm4: needs HIPFIRE_REPLAY_BACKEND=redline HIPFIRE_REPLAY_TRANSPORT=pm4 on gfx1201 (this device: {})",
+                gpu.arch
+            ));
         }
         if self.enabled && self.sticky.is_none() && gpu.replay.state() == ReplayState::Fallback {
             let why = gpu

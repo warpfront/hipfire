@@ -16,19 +16,32 @@
 //!         explicit HIPFIRE_REPLAY_BACKEND=redline)
 //! Graph   the HIP-graph executor over the same body
 //!         ([`crate::decode_replay::DecodeGraph`]): bucket arm / record /
-//!         replay. The route under HIPFIRE_REPLAY_BACKEND=hip, and the
+//!         replay. The route under HIPFIRE_REPLAY_BACKEND=hip and the unpinned
+//!         default on gfx1100 (NOT on gfx1151, which runs eager unless the
+//!         graph is requested), and the
 //!         fail-closed fallback of PM4 (a refused record / prepare leaves the
 //!         step's token committed, then the load stays on the graph)
 //! Eager   the incumbent blocked one-row decode ([`crate::forward_decode_gpu`])
 //! ```
 //!
-//! Admission (§4 of the redline plan): gfx1201, the Mini fixed 48-visit
-//! schedule over 24 physical layers, the typed-XTS certificate (24/24
-//! symmetric layers, symmetric unembed, F16 router, AWQ sidecars, padded
-//! down), the A8 expert tier with the fused producer recipe, F16 KV, the FA2
-//! decode attention, one device, and no foreign capture / retained controller.
-//! Anything else runs the incumbent eager decode with a typed reason
-//! ([`EagerReason`]); nothing is truncated or approximated.
+//! Admission (§4 of the redline plan): gfx1201, gfx1100 or gfx1151, the Mini
+//! fixed 48-visit schedule over 24 physical layers, the typed-XTS certificate
+//! (24/24 symmetric layers, symmetric unembed, F16 router, AWQ sidecars, padded
+//! down), the A8 expert tier, F16 KV, the FA2 decode attention, one device, and
+//! no foreign capture / retained controller. gfx1201 additionally needs the
+//! fused producer recipe (its checks are unchanged); gfx1100 / gfx1151 run the
+//! split-producer recipe (top-k, scatter, per-slot producer and quantize as
+//! separate launches), so the graph does not require the gfx12 fusion flag
+//! there. The retained PM4 route is gfx1201-only: on gfx1100 / gfx1151 an
+//! explicit PM4 request is refused by name and the load runs the HIP graph
+//! (never reported as PM4). Anything else runs the incumbent eager decode with
+//! a typed reason ([`EagerReason`]); nothing is truncated or approximated.
+//!
+//! gfx1151 default: no measured graph win, so an unpinned load (no
+//! `HIPFIRE_REPLAY_BACKEND`, or `auto`) runs the incumbent eager decode with a
+//! typed reason ([`gfx1151_unpinned_eager`]). Any explicit
+//! `HIPFIRE_REPLAY_BACKEND` (`hip`, or the refused-by-name `redline`) keeps the
+//! HIP graph exactly as on gfx1100.
 //!
 //! Kill switch: the existing graph switches. `HIPFIRE_GRAPH=0` or
 //! `HIPFIRE_AR_GRAPH=0` (the process-config spelling `experimental.graph.*`)
@@ -55,13 +68,13 @@
 
 use crate::arch_model::Inkling2Bundle;
 use crate::decode_replay::{
-    pm4_dev_opt_in, DecodeGraph, DecodePm4, GraphStats, Pm4Route, Pm4Stats, StepRoute,
+    pm4_dev_opt_in, pm4_refusal, DecodeGraph, DecodePm4, GraphStats, Pm4Route, Pm4Stats, StepRoute,
 };
 use crate::decode_step::ensure_decode_arena;
 use crate::gpu::{DOWN_K_PADDED, INKLING2_KV_DTYPE};
 use crate::gpu_prefill::{forward_decode_gpu, prefill_supported};
 use hipfire_dispatch::pipeline::PrefillActTier;
-use rdna_compute::replay::ReplayState;
+use rdna_compute::replay::{ReplayBackendRequest, ReplayState};
 use rdna_compute::{DType, Gpu};
 
 /// The single switch of the product default: `true` makes the retained PM4 tape
@@ -265,6 +278,9 @@ impl DecodeServe {
             return Err(EagerReason::ArenaRefused(r.clone()));
         }
         admit_row(bundle, gpu).map_err(EagerReason::Ineligible)?;
+        if let Some(r) = gfx1151_unpinned_eager(gpu) {
+            return Err(r);
+        }
         // Foreign capture: never share the stream with it.
         if gpu.graphs.capture_mode {
             return Err(EagerReason::Ineligible(
@@ -328,10 +344,27 @@ impl DecodeServe {
                 )));
             }
         }
-        if gpu.replay.is_recording() || gpu.replay.is_enabled() {
-            return Err(EagerReason::Ineligible(
-                "the retained replay controller is active (not the PM4 route)".into(),
-            ));
+        let foreign_recorder = gpu.replay.is_recording();
+        if foreign_recorder || gpu.replay.is_enabled() {
+            if gpu.arch_caps.is_gfx1201() || foreign_recorder {
+                return Err(EagerReason::Ineligible(
+                    "the retained replay controller is active (not the PM4 route)".into(),
+                ));
+            }
+            // gfx1100 / gfx1151: the retained route (PM4) is not qualified for
+            // Inkling here. An explicit request for it is refused by name and
+            // the load stays on the HIP graph: the idle controller is poisoned
+            // (never a foreign active recorder) so the graph's own
+            // "no retained controller" check holds.
+            if gpu.replay.request() != ReplayBackendRequest::Auto {
+                return Err(EagerReason::Ineligible(format!(
+                    "a non-PM4 retained replay controller is active on {}",
+                    gpu.arch
+                )));
+            }
+            let why = pm4_refusal(gpu);
+            gpu.replay.poison(format!("inkling2: {why}"));
+            eprintln!("[inkling2] decode backend: {why}; running the HIP graph");
         }
         if let Some(r) = self.graph.sticky_reason() {
             return Err(EagerReason::Sticky(r.to_owned()));
@@ -461,8 +494,12 @@ impl DecodeServe {
 /// foreign-capture state.
 pub fn admit_row(bundle: &Inkling2Bundle, gpu: &Gpu) -> Result<(), String> {
     let cfg = &bundle.config;
-    if !gpu.arch_caps.is_gfx1201() {
-        return Err(format!("device {} is not gfx1201", gpu.arch));
+    let gfx1201 = gpu.arch_caps.is_gfx1201();
+    if !(gfx1201 || gpu.arch_caps.is_gfx1100() || gpu.arch_caps.is_gfx1151()) {
+        return Err(format!(
+            "device {} is not gfx1201 / gfx1100 / gfx1151",
+            gpu.arch
+        ));
     }
     if cfg.loop_cfg.n_slot() != 48 || cfg.n_phys != 24 {
         return Err(format!(
@@ -501,7 +538,7 @@ pub fn admit_row(bundle: &Inkling2Bundle, gpu: &Gpu) -> Result<(), String> {
             gs.prefill_routes.experts
         ));
     }
-    if !gpu.flags.gfx12_producer_quant_fused_enabled() {
+    if gfx1201 && !gpu.flags.gfx12_producer_quant_fused_enabled() {
         return Err("the fused producer recipe is off".into());
     }
     if INKLING2_KV_DTYPE != DType::F16 {
@@ -565,5 +602,27 @@ pub fn release_decode_graph(bundle: &mut Inkling2Bundle, gpu: &mut Gpu) -> bool 
 /// [`PM4_DEFAULT_ON`]. A fact of the load's typed certificate and recipe
 /// ([`admit_row`]), never of the model name, file name or weight-format label.
 pub fn retained_default_qualified(bundle: &Inkling2Bundle, gpu: &Gpu) -> bool {
-    PM4_DEFAULT_ON && admit_row(bundle, gpu).is_ok()
+    PM4_DEFAULT_ON && gpu.arch_caps.is_gfx1201() && admit_row(bundle, gpu).is_ok()
+}
+
+/// The named reason an unpinned load on exact gfx1151 runs the incumbent eager
+/// decode: the HIP graph has no measured win there, so it is armed only by an
+/// explicit `HIPFIRE_REPLAY_BACKEND` request (`hip`, or the refused-by-name
+/// `redline`). The daemon's model default rewrites the controller's request to
+/// `Hip` for a non-qualified load, so the explicit request is read from the
+/// process config, not from `gpu.replay.request()`.
+pub fn gfx1151_unpinned_eager(gpu: &Gpu) -> Option<EagerReason> {
+    if !gpu.arch_caps.is_gfx1151() {
+        return None;
+    }
+    let explicit = hipfire_config::process_value("HIPFIRE_REPLAY_BACKEND")
+        .as_deref()
+        .is_some_and(|v| v != "auto");
+    if explicit {
+        return None;
+    }
+    Some(EagerReason::Ineligible(
+        "gfx1151: HIP graph not the default (no measured win; HIPFIRE_REPLAY_BACKEND=hip arms it)"
+            .into(),
+    ))
 }

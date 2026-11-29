@@ -32,11 +32,12 @@ use crate::gpu_forward::ensure_kernels;
 use crate::gpu_prefill::{
     check_pre_block_tags, ensure_pf_kernels, frozen_copy, frozen_head, frozen_scope_enter,
     frozen_scope_exit, frozen_visit, prefill_supported, FrozenScratch, FrozenVisit, Msgs,
-    PrefillScratch,
+    PrefillRoutes, PrefillScratch,
 };
 use hipfire_dispatch::pipeline::PrefillActTier;
 use hipfire_runtime::llama::weight_gemv;
 use rdna_compute::inkling2_attention::{inkling2_attn_fa2_splits, INKLING2_ATTN_MAX_SPLITS};
+use rdna_compute::inkling2_fuse_row::FZ_ROUTE_MAX_K;
 use rdna_compute::{DType, Gpu, GpuTensor};
 use std::cell::RefCell;
 use std::collections::hash_map::DefaultHasher;
@@ -387,6 +388,28 @@ pub struct DecodeStepPlan {
     pub key: DecodeStepKey,
 }
 
+/// Whether the frozen one-row visit runs the fused `inkling2_fz_route_row_f32`
+/// launch (top-k + scatter + per-slot producer + gate/up quantization in one
+/// launch). Mirrors the launch predicate of `gpu_prefill::experts_rows` at one
+/// row on the blocked body (grouped A8 experts, exact gfx1201, the fused
+/// kernel's rank bound); the key records the selection that actually runs, so
+/// no other card or tier can carry a tape that was recorded for the fusion.
+/// The hardware tests check this fact against the recorded launch inventory.
+pub fn route_row_selected(gpu: &Gpu, cfg: &Inkling2Config, routes: PrefillRoutes) -> bool {
+    routes.experts == PrefillActTier::A8
+        && gpu.arch_caps.is_gfx1201()
+        && cfg.n_expert_used <= FZ_ROUTE_MAX_K
+}
+
+/// Whether the A8 expert producers run their fused-quantization twins (the
+/// `ink_pf_rotate_awq_slots_i8` gate/up launch when `route_row` is not taken,
+/// and the down producer): the exact-gfx1201 producer-quant flag at the A8
+/// tier. Always false on gfx1100 / gfx1151, whose body is the split
+/// top-k / scatter / producer / quantize chain.
+pub fn fused_producer_selected(gpu: &Gpu, routes: PrefillRoutes) -> bool {
+    routes.experts == PrefillActTier::A8 && gpu.flags.gfx12_producer_quant_fused_enabled()
+}
+
 fn tier_code(t: PrefillActTier) -> u8 {
     match t {
         PrefillActTier::F16 => 0,
@@ -643,8 +666,8 @@ impl DecodeArena {
             dense_tier: tier_code(routes.dense),
             expert_tier: tier_code(routes.experts),
             attn_fa2: gs.attn_fa2,
-            fused_producer: false,
-            route_row: routes.experts == PrefillActTier::A8,
+            fused_producer: fused_producer_selected(gpu, routes),
+            route_row: route_row_selected(gpu, cfg, routes),
         };
         let vis_cap = v.vis.buf.size();
         Ok(Self {
@@ -774,6 +797,37 @@ impl DecodeArena {
             dtype: DType::F32,
         };
         m("head", weight_gemv(gpu, &gw.unembed, &hv, &self.logits))?;
+        if gpu.arch_caps.is_gfx1100() || gpu.arch_caps.is_gfx1151() {
+            self.prime_gfx11(gpu, gw)?;
+        }
+        Ok(())
+    }
+
+    /// gfx1100 / gfx1151 transients that the gfx1201 body does not have. The
+    /// router is the F16 row-major WMMA SET entry (`inkling2_router_f16_set`),
+    /// which rounds its F32 row into the shared F16 conversion scratch: that
+    /// scratch is grown (and its conversion module resolved) here, outside any
+    /// capture, with one real one-row projection on the arena's own rows, and the
+    /// conversion's source-pointer cache is cleared so no later projection can
+    /// take the skip on bytes this call left behind.
+    fn prime_gfx11(&self, gpu: &mut Gpu, gw: &Inkling2GpuWeights) -> Result<(), String> {
+        let router = &gw
+            .layers
+            .first()
+            .ok_or("inkling2 decode: prime router: no layers")?
+            .router;
+        if router.gpu_dtype == DType::F16 {
+            gpu.inkling2_router_f16_set(
+                &router.buf,
+                &self.x[0],
+                &self.hidden,
+                router.m,
+                router.k,
+                1,
+            )
+            .map_err(|e| format!("inkling2 decode: prime router: {e:?}"))?;
+            gpu.scratch.fp16_x_source_ptr = std::ptr::null_mut();
+        }
         Ok(())
     }
 
@@ -967,7 +1021,8 @@ pub fn plan_decode_step(
         .filter(|b| b.lo <= n_full)
         .ok_or_else(|| format!("inkling2 decode: no bucket for {n_full} keys"))?;
     let mut recipe = arena.recipe;
-    recipe.fused_producer = gpu.flags.gfx12_producer_quant_fused_enabled();
+    recipe.fused_producer = fused_producer_selected(gpu, gs.prefill_routes);
+    recipe.route_row = route_row_selected(gpu, &bundle.config, gs.prefill_routes);
     Ok(DecodeStepPlan {
         key: DecodeStepKey {
             load_generation: arena.load_generation,

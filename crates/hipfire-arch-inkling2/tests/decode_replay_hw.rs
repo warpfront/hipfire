@@ -3,7 +3,8 @@
 // hipfire — see LICENSE and NOTICE in the project root.
 
 //! HIP-graph executor (`decode_replay::DecodeGraph`) against the frozen eager
-//! decode on the typed-XTS artifact, gfx1201.
+//! decode on the typed-XTS artifact, gfx1201 / gfx1100 / gfx1151 (the HIP graph
+//! tests run on all three; the PM4 tests are gfx1201-only).
 //!
 //! Same lockstep design as `decode_step_hw` (whose helpers it reuses through a
 //! `#[path]` module): every compared step starts both arms from the IDENTICAL
@@ -23,8 +24,9 @@
 //! The graph arm is the real `DecodeGraph::forward`. Per step the test proves
 //! which route actually ran: a replay issues exactly ONE `hipGraphLaunch`
 //! (hip-bridge counter) and ZERO module launches, one H2D and one D2H; the
-//! capture step runs the eager token (976 launches) plus the recording
-//! (976 more, executing nothing) and issues no graph launch. The captured
+//! capture step runs the eager token (the exact target's launch census,
+//! `oracle::expect_nodes`) plus the recording (the same number of launches,
+//! executing nothing) and issues no graph launch. The captured
 //! node count (= graph-owned kernarg blobs = launches observed while recording)
 //! must equal the eager census.
 //!
@@ -48,12 +50,10 @@ use hipfire_arch_inkling2::{
     stage_decode_input,
 };
 use oracle::{
-    compare_post, f32_bytes, load, poison, post_state, prefill, reset, restore, save_pre, sha,
-    tokens, witness, Receipt,
+    compare_post, expect_nodes, f32_bytes, fa2_pos_symbols, load, poison, post_state, prefill,
+    reset, restore, save_pre, sha, tokens, witness, Receipt,
 };
 use rdna_compute::Gpu;
-
-const EXPECT_NODES: usize = 976;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Expect {
@@ -229,7 +229,11 @@ fn step(
             stats1.nodes, eager_launches as usize,
             "pos {pos}: captured nodes == eager census"
         );
-        assert_eq!(stats1.nodes, EXPECT_NODES, "pos {pos}: 976-launch body");
+        assert_eq!(
+            stats1.nodes,
+            expect_nodes(gpu),
+            "pos {pos}: the exact target's launch census"
+        );
         assert_eq!(stats1.eager_launches, eager_launches);
         rig.key = Some(plan.key.clone());
         rig.captured += 1;
@@ -470,7 +474,7 @@ fn wit_default(p: usize) -> bool {
 /// then reset into a different bucket, a crossing, and a reset into the
 /// retained bucket again.
 #[test]
-#[ignore = "needs the typed-XTS artifact on a gfx1201 card"]
+#[ignore = "needs the typed-XTS artifact on a gfx1201 / gfx1100 / gfx1151 card"]
 fn graph_vs_eager_clipped_2053() {
     use Expect::*;
     run_matrix(
@@ -492,7 +496,7 @@ fn graph_vs_eager_clipped_2053() {
 /// 4094..4098 across the 4095 -> 4096 16 -> 8 split-band change of a 4100-row
 /// load; the last legal row 4099 and the refused next one.
 #[test]
-#[ignore = "needs the typed-XTS artifact on a gfx1201 card"]
+#[ignore = "needs the typed-XTS artifact on a gfx1201 / gfx1100 / gfx1151 card"]
 fn graph_vs_eager_4100() {
     run_matrix(
         4100,
@@ -504,7 +508,7 @@ fn graph_vs_eager_4100() {
 
 /// Capacity exactly at the 1024 ring break (SWA ring == full rows).
 #[test]
-#[ignore = "needs the typed-XTS artifact on a gfx1201 card"]
+#[ignore = "needs the typed-XTS artifact on a gfx1201 / gfx1100 / gfx1151 card"]
 fn graph_vs_eager_1024() {
     run_matrix(
         1024,
@@ -536,7 +540,7 @@ fn planted() {
 /// Positive control: a flipped conv bit in the graph arm of a REPLAY step must
 /// be reported at its first differing site.
 #[test]
-#[ignore = "needs the typed-XTS artifact on a gfx1201 card"]
+#[ignore = "needs the typed-XTS artifact on a gfx1201 / gfx1100 / gfx1151 card"]
 #[should_panic(expected = "MISMATCH")]
 fn planted_conv_fault_in_a_replay_is_caught() {
     planted();
@@ -544,7 +548,7 @@ fn planted_conv_fault_in_a_replay_is_caught() {
 
 /// Sticky eager fallback, foreign-capture refusal, disabled executor.
 #[test]
-#[ignore = "needs the typed-XTS artifact on a gfx1201 card"]
+#[ignore = "needs the typed-XTS artifact on a gfx1201 / gfx1100 / gfx1151 card"]
 fn sticky_fallback_and_foreign_capture_refusal() {
     let mut gpu = Gpu::init().expect("gpu");
     let mut b = load(&mut gpu, 400);
@@ -664,7 +668,7 @@ fn sticky_fallback_and_foreign_capture_refusal() {
 /// each make the retained tape unusable: it is destroyed (quiesced) and a new
 /// one recorded, and the new tape is bitwise the eager step.
 #[test]
-#[ignore = "needs the typed-XTS artifact on a gfx1201 card"]
+#[ignore = "needs the typed-XTS artifact on a gfx1201 / gfx1100 / gfx1151 card"]
 fn scratch_growth_and_reload_invalidate_the_tape() {
     let mut gpu = Gpu::init().expect("gpu");
     let mut b = load(&mut gpu, 2053);
@@ -706,7 +710,7 @@ fn scratch_growth_and_reload_invalidate_the_tape() {
 /// staged contents, on the same allocations, carry byte-identical kernargs:
 /// no position (or token) is baked into the tape.
 #[test]
-#[ignore = "needs the typed-XTS artifact on a gfx1201 card"]
+#[ignore = "needs the typed-XTS artifact on a gfx1201 / gfx1100 / gfx1151 card"]
 fn same_bucket_recordings_have_identical_kernarg_bytes() {
     let mut gpu = Gpu::init().expect("gpu");
     let mut b = load(&mut gpu, 400);
@@ -732,7 +736,7 @@ fn same_bucket_recordings_have_identical_kernarg_bytes() {
         .unwrap();
     assert_eq!(r.route, StepRoute::EagerCaptured);
     let blobs_c = gpu.graphs.ar_forward_blobs.clone();
-    assert_eq!(blobs_a.len(), EXPECT_NODES);
+    assert_eq!(blobs_a.len(), expect_nodes(&gpu));
     assert_eq!(blobs_a.len(), blobs_c.len());
     for (i, (x, y)) in blobs_a.iter().zip(&blobs_c).enumerate() {
         assert_eq!(
@@ -752,7 +756,7 @@ fn same_bucket_recordings_have_identical_kernarg_bytes() {
 /// daemon invalidation calls `graph_destroy`) is a miss: the executor
 /// re-captures through the eager warm token and never launches a missing graph.
 #[test]
-#[ignore = "needs the typed-XTS artifact on a gfx1201 card"]
+#[ignore = "needs the typed-XTS artifact on a gfx1201 / gfx1100 / gfx1151 card"]
 fn graph_dropped_under_the_executor_is_a_miss() {
     let mut gpu = Gpu::init().expect("gpu");
     let mut b = load(&mut gpu, 400);
@@ -874,7 +878,7 @@ fn step4(
     let fe = memory_effects::snapshot().since(fx0);
     assert_eq!(
         (fe.launches as usize, fe.htod, fe.dtoh, fe.dtod, fe.memset),
-        (EXPECT_NODES, 1, 1, 0, 0),
+        (expect_nodes(&gpu), 1, 1, 0, 0),
         "pos {pos}: eager step effects {fe:?}"
     );
     let pe = post_state(b, gpu, pos, le);
@@ -902,7 +906,7 @@ fn step4(
                 fxb.dtod,
                 fxb.memset
             ),
-            (EXPECT_NODES, 1, 1, 0, 0),
+            (expect_nodes(&gpu), 1, 1, 0, 0),
             "pos {pos}: blob-oracle effects {fxb:?}"
         );
         rig.blob_replays += 1;
@@ -974,13 +978,15 @@ fn step4(
         }
         Pm4Route::Recorded => {
             assert_eq!(
-                fxp.launches as usize, EXPECT_NODES,
-                "pos {pos}: the recording token is a real 976-launch HIP token"
+                fxp.launches as usize,
+                expect_nodes(&gpu),
+                "pos {pos}: the recording token is a real full-body HIP token"
             );
             assert_eq!(obs.count, 0, "a recording token is not a retained replay");
             assert_eq!(stats1.recordings, stats0.recordings + 1);
             assert_eq!(
-                stats1.nodes, EXPECT_NODES,
+                stats1.nodes,
+                expect_nodes(&gpu),
                 "pos {pos}: recorded == body count"
             );
             assert!(stats1.unique_symbols > 0);
@@ -997,7 +1003,7 @@ fn step4(
             );
         }
         Pm4Route::Warm => {
-            assert_eq!(fxp.launches as usize, EXPECT_NODES);
+            assert_eq!(fxp.launches as usize, expect_nodes(&gpu));
             rig.warm = true;
         }
         Pm4Route::Eager(_) => unreachable!(),
@@ -1332,7 +1338,7 @@ fn recorded_sig(gpu: &Gpu) -> RecordedSig {
 
 /// Two recordings of the same bucket at different positions, with different
 /// staged contents, on the same allocations: identical kernel symbol, grid,
-/// block, LDS and padded kernarg bytes for all 976 launches (no position or
+/// block, LDS and padded kernarg bytes for every launch (no position or
 /// token baked), plus the capture census with the unique-symbol set.
 #[test]
 #[ignore = "needs the typed-XTS artifact on a gfx1201 card"]
@@ -1352,14 +1358,14 @@ fn pm4_recordings_are_byte_identical_and_census() {
     assert_eq!(r.route, Pm4Route::Recorded);
     let sig_a = recorded_sig(&gpu);
     let syms_a: Vec<String> = p.recorded_symbols().to_vec();
-    assert_eq!(sig_a.len(), EXPECT_NODES);
-    assert_eq!(gpu.replay.retained_body_launches(), EXPECT_NODES);
+    assert_eq!(sig_a.len(), expect_nodes(&gpu));
+    assert_eq!(gpu.replay.retained_body_launches(), expect_nodes(&gpu));
     // Kernels whose by-value structs embed device pointers (FzStates/FzQRows,
     // the K/V plane tables) record with unknown effects: untyped, serialized.
     let embedded = [
         "inkling2_fz_mix_norm_rot_f32",
         "inkling2_fz_mix_norm_rot_split_f32",
-        "inkling2_attn_fa2_partial_pos_gfx1201",
+        fa2_pos_symbols(&gpu).0,
         "inkling2_fz_attn_post_decode_f32",
     ];
     let mut n_embedded = 0;

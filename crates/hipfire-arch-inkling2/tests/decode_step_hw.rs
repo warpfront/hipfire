@@ -3,7 +3,8 @@
 // hipfire — see LICENSE and NOTICE in the project root.
 
 //! Frozen one-row decode step (`decode_step`: stage, body, finish) against the
-//! stock eager decode (`forward_decode_gpu`) on the typed-XTS artifact, gfx1201.
+//! stock eager decode (`forward_decode_gpu`) on the typed-XTS artifact: the frozen/graph
+//! tests run on exact gfx1201, gfx1100 and gfx1151 (each card against its own eager decode).
 //!
 //! Every compared step starts both arms from the **same** state: the pre-step
 //! conv histories, the K/V rows at the write slot of every visit and the host
@@ -734,7 +735,7 @@ fn run_matrix(max_seq: usize, segments: &[(usize, usize)], name: &str) {
 /// bucket crossing, the last legal row 2052 and the refused 2053; reset then a
 /// same-bucket and a different-bucket prompt.
 #[test]
-#[ignore = "needs the typed-XTS artifact on a gfx1201 card"]
+#[ignore = "needs the typed-XTS artifact on a gfx1201 / gfx1100 / gfx1151 card"]
 fn frozen_vs_stock_clipped_2053() {
     run_matrix(
         2053,
@@ -753,14 +754,14 @@ fn frozen_vs_stock_clipped_2053() {
 /// 4094..4098 across the 4095 -> 4096 16 -> 8 split-band change, the last
 /// legal row of a 4100-row load and the refused next one.
 #[test]
-#[ignore = "needs the typed-XTS artifact on a gfx1201 card"]
+#[ignore = "needs the typed-XTS artifact on a gfx1201 / gfx1100 / gfx1151 card"]
 fn frozen_vs_stock_4100() {
     run_matrix(4100, &[(4090, 4099)], "cap4100.jsonl");
 }
 
 /// Capacity exactly at the 1024 ring break (SWA ring == full rows).
 #[test]
-#[ignore = "needs the typed-XTS artifact on a gfx1201 card"]
+#[ignore = "needs the typed-XTS artifact on a gfx1201 / gfx1100 / gfx1151 card"]
 fn frozen_vs_stock_1024() {
     run_matrix(1024, &[(1010, 1023), (0, 30)], "cap1024.jsonl");
 }
@@ -769,7 +770,7 @@ fn frozen_vs_stock_1024() {
 /// (8192) of a 8200-row load. The last legal row 8191 is stepped, the next one
 /// (non-unit tau) is refused.
 #[test]
-#[ignore = "needs the typed-XTS artifact on a gfx1201 card"]
+#[ignore = "needs the typed-XTS artifact on a gfx1201 / gfx1100 / gfx1151 card"]
 fn frozen_vs_stock_longest_8192() {
     run_matrix(8200, &[(8184, 8191)], "cap8200.jsonl");
 }
@@ -827,6 +828,10 @@ fn pointers(b: &Inkling2Bundle, gpu: &Gpu) -> Vec<(String, usize)> {
     v.push(("mq_signs1".into(), t(&sc.mq_signs1)));
     v.push(("mq_signs2".into(), t(&sc.mq_signs2)));
     v.push(("mq_x_rot".into(), t(&sc.mq_x_rot)));
+    if gpu.arch != "gfx1201" {
+        // The gfx11 router SET entry bakes the shared F16 conversion scratch.
+        v.push(("fp16_x".into(), p(&sc.fp16_x_scratch)));
+    }
     v
 }
 
@@ -834,7 +839,7 @@ fn pointers(b: &Inkling2Bundle, gpu: &Gpu) -> Vec<(String, usize)> {
 /// D2H at finish, no memcpy/memset/readback in the body, stable pointers, no
 /// host commit before finish; exact added VRAM.
 #[test]
-#[ignore = "needs the typed-XTS artifact on a gfx1201 card"]
+#[ignore = "needs the typed-XTS artifact on a gfx1201 / gfx1100 / gfx1151 card"]
 fn decode_census() {
     let mut gpu = Gpu::init().expect("gpu");
     let mut b = load(&mut gpu, 2053);
@@ -1006,7 +1011,7 @@ fn planted(plant: u8) {
 /// Positive control: a flipped conv bit in the frozen arm must be reported at
 /// its first differing site.
 #[test]
-#[ignore = "needs the typed-XTS artifact on a gfx1201 card"]
+#[ignore = "needs the typed-XTS artifact on a gfx1201 / gfx1100 / gfx1151 card"]
 #[should_panic(expected = "MISMATCH")]
 fn planted_conv_fault_is_caught() {
     planted(1);
@@ -1015,7 +1020,7 @@ fn planted_conv_fault_is_caught() {
 /// Positive control: a stale device position (host plan says `pos`, the staged
 /// record says `pos - 1`) must change the output and be caught.
 #[test]
-#[ignore = "needs the typed-XTS artifact on a gfx1201 card"]
+#[ignore = "needs the typed-XTS artifact on a gfx1201 / gfx1100 / gfx1151 card"]
 #[should_panic(expected = "MISMATCH")]
 fn planted_stale_position_is_caught() {
     planted(2);
@@ -1025,7 +1030,7 @@ fn planted_stale_position_is_caught() {
 /// cut with everything else equal, a new layout epoch when shared scratch
 /// grows, a new load generation for a re-created arena.
 #[test]
-#[ignore = "needs the typed-XTS artifact on a gfx1201 card"]
+#[ignore = "needs the typed-XTS artifact on a gfx1201 / gfx1100 / gfx1151 card"]
 fn key_follows_bucket_scratch_and_reload() {
     let mut gpu = Gpu::init().expect("gpu");
     let mut b = load(&mut gpu, 2053);
@@ -1084,7 +1089,7 @@ fn key_follows_bucket_scratch_and_reload() {
 /// arena allocation plus whatever priming grows in the shared scratch, then
 /// what the first real token still grows (nothing, if priming is exact).
 #[test]
-#[ignore = "needs the typed-XTS artifact on a gfx1201 card"]
+#[ignore = "needs the typed-XTS artifact on a gfx1201 / gfx1100 / gfx1151 card"]
 fn added_vram_on_fresh_load() {
     let mut gpu = Gpu::init().expect("gpu");
     let mut b = load(&mut gpu, 2053);
@@ -1111,4 +1116,124 @@ fn added_vram_on_fresh_load() {
         l2 - l0,
         (l2 - l0) as f64 / 1048576.0
     );
+}
+
+// ---------------------------------------------------------------------------
+// Exact-target inventory
+// ---------------------------------------------------------------------------
+
+/// Body launches of one frozen decode step on the admitted row, per exact
+/// target (the eager census, which the graph's node count must equal).
+pub(crate) fn expect_nodes(gpu: &Gpu) -> usize {
+    match gpu.arch.as_str() {
+        "gfx1201" => 976,
+        "gfx1100" | "gfx1151" => EXPECT_NODES_GFX11,
+        other => panic!("no frozen-body inventory for {other}"),
+    }
+}
+
+/// Split-producer recipe of gfx1100 / gfx1151 (no route_row / fused-producer
+/// fusion): the measured frozen-body launch count.
+pub(crate) const EXPECT_NODES_GFX11: usize = 1504;
+
+/// `(partial_pos, merge_pos)` FA2 decode symbols of the exact target.
+pub(crate) fn fa2_pos_symbols(gpu: &Gpu) -> (&'static str, &'static str) {
+    use rdna_compute::inkling2_attention::{
+        INKLING2_ATTN_FA2_MERGE_POS, INKLING2_ATTN_FA2_MERGE_POS_GFX11,
+        INKLING2_ATTN_FA2_PARTIAL_POS, INKLING2_ATTN_FA2_PARTIAL_POS_GFX11,
+    };
+    match gpu.arch.as_str() {
+        "gfx1201" => (INKLING2_ATTN_FA2_PARTIAL_POS, INKLING2_ATTN_FA2_MERGE_POS),
+        "gfx1100" | "gfx1151" => (
+            INKLING2_ATTN_FA2_PARTIAL_POS_GFX11,
+            INKLING2_ATTN_FA2_MERGE_POS_GFX11,
+        ),
+        other => panic!("no FA2 decode symbols for {other}"),
+    }
+}
+
+/// The launch inventory of one frozen eager step, seen through the recorder
+/// funnels (G0 observation): every launch of the step passes a funnel (count
+/// == the hip-bridge launch tally), equals the exact target's census, names
+/// the exact target's FA2 symbols and none of the other target's, and the
+/// recipe's `route_row` / `fused_producer` facts agree with the launches that
+/// actually ran.
+#[test]
+#[ignore = "needs the typed-XTS artifact on a gfx1201 / gfx1100 / gfx1151 card"]
+fn frozen_launch_inventory_is_the_exact_target_set() {
+    use std::collections::BTreeMap;
+    let mut gpu = Gpu::init().expect("gpu");
+    let mut b = load(&mut gpu, 2053);
+    let toks = tokens(260);
+    reset(&mut b, &mut gpu);
+    prefill(&mut b, &mut gpu, &toks[..186]);
+    let _ = frozen_arm(&mut b, &mut gpu, toks[186], 186); // warm: resolves every module
+    let plan = plan_decode_step(&b, &gpu, 187).expect("plan");
+    let recipe = plan.key.recipe;
+    gpu.replay.begin_g0_observation().expect("g0 observation");
+    let fx0 = hip_bridge::memory_effects::snapshot();
+    let _ = frozen_arm(&mut b, &mut gpu, toks[187], 187);
+    let fx = hip_bridge::memory_effects::snapshot().since(fx0);
+    let seen = gpu
+        .replay
+        .finish_g0_observation()
+        .expect("finish observation");
+    let mut names: BTreeMap<&str, usize> = BTreeMap::new();
+    for l in &seen {
+        *names.entry(l.kernel.as_str()).or_default() += 1;
+    }
+    eprintln!(
+        "frozen inventory on {}: {} launches, {} unique symbols, recipe {:?}",
+        gpu.arch,
+        seen.len(),
+        names.len(),
+        recipe
+    );
+    for (k, n) in &names {
+        eprintln!("    {n:5} x {k}");
+    }
+    assert_eq!(
+        seen.len() as u64,
+        fx.launches,
+        "a launch bypassed the recorder funnels"
+    );
+    assert_eq!(seen.len(), expect_nodes(&gpu), "frozen body launch census");
+    let (partial, merge) = fa2_pos_symbols(&gpu);
+    assert_eq!(names.get(partial), Some(&48), "one {partial} per visit");
+    assert_eq!(names.get(merge), Some(&48), "one {merge} per visit");
+    for other in [
+        "inkling2_attn_fa2_partial_pos_gfx1201",
+        "inkling2_attn_fa2_merge_pos_gfx1201",
+        "inkling2_attn_fa2_partial_pos_gfx11",
+        "inkling2_attn_fa2_merge_pos_gfx11",
+    ] {
+        if other != partial && other != merge {
+            assert!(
+                !names.contains_key(other),
+                "{} launched the other target's {other}",
+                gpu.arch
+            );
+        }
+    }
+    assert_eq!(
+        names.contains_key("inkling2_fz_route_row_f32"),
+        recipe.route_row,
+        "recipe.route_row must be true exactly when the fused routing launch runs"
+    );
+    assert_eq!(
+        names.contains_key("ink_pf_rotate_awq_slots_i8"),
+        recipe.fused_producer && !recipe.route_row,
+        "recipe.fused_producer vs the fused gate/up producer launch"
+    );
+    assert_eq!(
+        names.contains_key("ink_pf_rotate_awq_slots"),
+        !(recipe.route_row || recipe.fused_producer),
+        "the split slot producer runs exactly when neither fusion is selected"
+    );
+    if gpu.arch != "gfx1201" {
+        assert!(
+            !recipe.route_row && !recipe.fused_producer,
+            "gfx1100 / gfx1151 run the split-producer recipe"
+        );
+    }
 }

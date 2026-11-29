@@ -3,7 +3,7 @@
 // hipfire — see LICENSE and NOTICE in the project root.
 
 //! The served decode wrapper (`decode_serve::forward_plain_ar_gpu`) on the
-//! typed-XTS artifact, gfx1201: the replay-vs-eager state oracle (C1) through
+//! typed-XTS artifact, gfx1201 / gfx1100 / gfx1151: the replay-vs-eager state oracle (C1) through
 //! the entry the generation loop and `bench_decode` call.
 //!
 //! Both arms are the SAME wrapper: the eager arm runs it with the existing
@@ -49,12 +49,10 @@ use hipfire_arch_inkling2::{
 use hipfire_runtime::arch_model::ArchModel;
 use hipfire_runtime::hfq::HfqFile;
 use oracle::{
-    compare_post, f32_bytes, poison, post_state, prefill, reset, restore, save_pre, sha, tokens,
-    witness, Receipt,
+    compare_post, expect_nodes, f32_bytes, poison, post_state, prefill, reset, restore, save_pre,
+    sha, tokens, witness, Receipt,
 };
 use rdna_compute::Gpu;
-
-const EXPECT_NODES: usize = 976;
 
 /// `HIPFIRE_AR_GRAPH` / `HIPFIRE_GRAPH` as the product resolves them, replaced
 /// on the device's shared flag set.
@@ -65,13 +63,19 @@ fn set_graph_flags(gpu: &mut Gpu, graph_ar: bool, graph_forward: Option<bool>) {
     gpu.flags = std::sync::Arc::new(f);
 }
 
-/// The graph tests run with the replay controller on HIP
-/// (`HIPFIRE_REPLAY_BACKEND` unset / `hip`): the route the graph owns.
+/// The graph tests run with the replay controller on HIP: the route the graph
+/// owns. `HIPFIRE_REPLAY_BACKEND` is unset / `hip` everywhere except gfx1151,
+/// where an unpinned load is eager by default (no measured graph win) and the
+/// graph tests therefore require `HIPFIRE_REPLAY_BACKEND=hip`.
 fn init_gpu() -> Gpu {
     let gpu = init_gpu_any();
     assert!(
         !pm4_dev_opt_in(&gpu),
-        "the graph tests need HIPFIRE_REPLAY_BACKEND unset or hip"
+        "the graph tests need HIPFIRE_REPLAY_BACKEND unset or hip (hip on gfx1151)"
+    );
+    assert!(
+        hipfire_arch_inkling2::gfx1151_unpinned_eager(&gpu).is_none(),
+        "on gfx1151 the graph tests need HIPFIRE_REPLAY_BACKEND=hip (the unpinned default is eager)"
     );
     gpu
 }
@@ -295,12 +299,17 @@ fn step(
             );
             assert_eq!(route.backend(), DecodeBackend::Eager);
             assert_eq!(
-                fxg.launches, EXPECT_NODES as u64,
-                "pos {pos}: the recording token is one real 976-launch body"
+                fxg.launches,
+                expect_nodes(&gpu) as u64,
+                "pos {pos}: the recording token is one real full-body launch census"
             );
             assert_eq!(s1.counts.pm4_record_steps, s0.counts.pm4_record_steps + 1);
             assert_eq!(s1.pm4.recordings, s0.pm4.recordings + 1);
-            assert_eq!(s1.pm4.nodes, EXPECT_NODES, "pos {pos}: 976-dispatch tape");
+            assert_eq!(
+                s1.pm4.nodes,
+                expect_nodes(&gpu),
+                "pos {pos}: the exact target's dispatch tape"
+            );
             rig.key = Some(plan.key.clone());
             rig.captured += 1;
         }
@@ -337,7 +346,11 @@ fn step(
         assert_eq!(glaunch, 0, "pos {pos}: capture launches nothing");
         assert_eq!(s1.counts.graph_arm_steps, s0.counts.graph_arm_steps + 1);
         assert_eq!(s1.graph.captures, s0.graph.captures + 1);
-        assert_eq!(s1.graph.nodes, EXPECT_NODES, "pos {pos}: 976-launch body");
+        assert_eq!(
+            s1.graph.nodes,
+            expect_nodes(&gpu),
+            "pos {pos}: the exact target's launch census"
+        );
         rig.key = Some(plan.key.clone());
         rig.captured += 1;
     }
@@ -514,7 +527,7 @@ fn bad_state_refusals(b: &mut Inkling2Bundle, gpu: &mut Gpu, toks: &[u32]) {
 /// crossing and last legal row, a reset into a different bucket (127 -> 128),
 /// and a reset into the retained bucket again.
 #[test]
-#[ignore = "needs the typed-XTS artifact on a gfx1201 card"]
+#[ignore = "needs the typed-XTS artifact on a gfx1201 / gfx1100 / gfx1151 card"]
 fn served_graph_vs_eager_clipped_2053() {
     use Expect::*;
     run_matrix(
@@ -535,7 +548,7 @@ fn served_graph_vs_eager_clipped_2053() {
 
 /// 4094..4098 across the 4095 -> 4096 16 -> 8 split-band change; 4100 refused.
 #[test]
-#[ignore = "needs the typed-XTS artifact on a gfx1201 card"]
+#[ignore = "needs the typed-XTS artifact on a gfx1201 / gfx1100 / gfx1151 card"]
 fn served_graph_vs_eager_4100() {
     run_matrix(
         4100,
@@ -547,7 +560,7 @@ fn served_graph_vs_eager_4100() {
 
 /// Capacity exactly at the 1024 ring break.
 #[test]
-#[ignore = "needs the typed-XTS artifact on a gfx1201 card"]
+#[ignore = "needs the typed-XTS artifact on a gfx1201 / gfx1100 / gfx1151 card"]
 fn served_graph_vs_eager_1024() {
     run_matrix(
         1024,
@@ -560,7 +573,7 @@ fn served_graph_vs_eager_1024() {
 /// Positive control: a flipped conv bit in the graph arm of a replay step is
 /// reported at its first differing site (the oracle is able to fail).
 #[test]
-#[ignore = "needs the typed-XTS artifact on a gfx1201 card"]
+#[ignore = "needs the typed-XTS artifact on a gfx1201 / gfx1100 / gfx1151 card"]
 #[should_panic(expected = "MISMATCH")]
 fn planted_conv_fault_in_a_served_replay_is_caught() {
     let mut gpu = init_gpu();
@@ -603,7 +616,7 @@ fn planted_conv_fault_in_a_served_replay_is_caught() {
 /// touch a graph; an out-of-row load (here: F16 expert tier) is refused with a
 /// typed reason and runs eager; flipping back re-admits.
 #[test]
-#[ignore = "needs the typed-XTS artifact on a gfx1201 card"]
+#[ignore = "needs the typed-XTS artifact on a gfx1201 / gfx1100 / gfx1151 card"]
 fn kill_switches_and_ineligible_rows_run_eager() {
     let mut gpu = init_gpu();
     let mut b = load(&mut gpu, 400);
@@ -699,7 +712,7 @@ fn kill_switches_and_ineligible_rows_run_eager() {
 /// incumbent blocked prefill and never selects, arms, replays or disturbs the
 /// graph; decode after it matches the eager arm.
 #[test]
-#[ignore = "needs the typed-XTS artifact on a gfx1201 card"]
+#[ignore = "needs the typed-XTS artifact on a gfx1201 / gfx1100 / gfx1151 card"]
 fn prefill_one_row_tail_never_selects_the_graph() {
     let mut gpu = init_gpu();
     let mut b = load(&mut gpu, 400);
@@ -782,7 +795,7 @@ fn prefill_one_row_tail_never_selects_the_graph() {
 /// and the explicit release never leave the wrapper replaying a destroyed
 /// graph: the next step re-arms (an eager token + a recording) and is exact.
 #[test]
-#[ignore = "needs the typed-XTS artifact on a gfx1201 card"]
+#[ignore = "needs the typed-XTS artifact on a gfx1201 / gfx1100 / gfx1151 card"]
 fn rollback_and_release_invalidate_the_tape_without_panic() {
     let mut gpu = init_gpu();
     let mut b = load(&mut gpu, 400);
@@ -806,7 +819,7 @@ fn rollback_and_release_invalidate_the_tape_without_panic() {
 /// exact eager logits, one commit, sticky eager afterwards (not cleared by a
 /// reset or another bucket), the kill-free wrapper still reports why.
 #[test]
-#[ignore = "needs the typed-XTS artifact on a gfx1201 card"]
+#[ignore = "needs the typed-XTS artifact on a gfx1201 / gfx1100 / gfx1151 card"]
 fn capture_failure_is_sticky_through_the_wrapper() {
     let mut gpu = init_gpu();
     let mut b = load(&mut gpu, 400);
@@ -860,7 +873,7 @@ fn capture_failure_is_sticky_through_the_wrapper() {
 /// graph before the weights/state go; a fresh load starts a fresh executor
 /// (no stale tape, no inherited sticky) and is bitwise the eager arm.
 #[test]
-#[ignore = "needs the typed-XTS artifact on a gfx1201 card"]
+#[ignore = "needs the typed-XTS artifact on a gfx1201 / gfx1100 / gfx1151 card"]
 fn reload_releases_the_graph_and_starts_a_fresh_executor() {
     let mut gpu = init_gpu();
     let mut b = load(&mut gpu, 400);
@@ -876,7 +889,7 @@ fn reload_releases_the_graph_and_starts_a_fresh_executor() {
     );
     assert!(gpu.graphs.graph_exec.is_some(), "a graph is held");
     let blobs = gpu.graphs.ar_forward_blobs.len();
-    assert_eq!(blobs, EXPECT_NODES);
+    assert_eq!(blobs, expect_nodes(&gpu));
     Box::new(b).free_gpu(&mut gpu);
     assert!(
         gpu.graphs.graph_exec.is_none(),
@@ -1007,7 +1020,7 @@ fn gate3b_served(pm4: bool) {
 }
 
 #[test]
-#[ignore = "needs the typed-XTS artifact + gfx1201; slow CPU reference"]
+#[ignore = "needs the typed-XTS artifact + gfx1201 / gfx1100 / gfx1151; slow CPU reference"]
 fn gate3b_multi_token_logits_served_graph() {
     gate3b_served(false);
 }
@@ -1217,4 +1230,148 @@ fn pm4_reload_releases_the_tape_and_starts_fresh() {
     );
     assert!(release_decode_graph(&mut b2, &mut gpu));
     Box::new(b2).free_gpu(&mut gpu);
+}
+
+/// The admitted row per exact target: gfx1100 / gfx1151 run the split-producer
+/// recipe (the gfx12 fusion flag is off there and does not gate the graph),
+/// and the retained PM4 default is qualified for gfx1201 only.
+#[test]
+#[ignore = "needs the typed-XTS artifact on a gfx1201 / gfx1100 / gfx1151 card"]
+fn admitted_row_and_pm4_default_per_exact_target() {
+    let mut gpu = init_gpu_any();
+    let b = load(&mut gpu, 400);
+    admit_row(&b, &gpu).expect("the artifact must be in the admitted row");
+    let gfx1201 = gpu.arch == "gfx1201";
+    assert_eq!(
+        gpu.flags.gfx12_producer_quant_fused_enabled(),
+        gfx1201,
+        "the producer-quant fusion flag is exact-gfx1201"
+    );
+    assert_eq!(
+        hipfire_arch_inkling2::retained_default_qualified(&b, &gpu),
+        gfx1201,
+        "the PM4 default is qualified for gfx1201 only"
+    );
+    assert!(
+        !gpu.replay.is_enabled(),
+        "an unpinned load must not carry an active retained controller"
+    );
+    assert!(!pm4_dev_opt_in(&gpu));
+    // The unpinned graph default per exact target: gfx1201 PM4-qualified (above),
+    // gfx1100 the HIP graph, gfx1151 eager with the named reason unless the
+    // process requested a replay backend explicitly.
+    let explicit = std::env::var("HIPFIRE_REPLAY_BACKEND")
+        .map(|v| v != "auto")
+        .unwrap_or(false);
+    match hipfire_arch_inkling2::gfx1151_unpinned_eager(&gpu) {
+        Some(r) => {
+            assert!(
+                gpu.arch == "gfx1151" && !explicit,
+                "{} explicit {explicit}",
+                gpu.arch
+            );
+            assert!(
+                r.to_string().contains("gfx1151: HIP graph not the default"),
+                "{r}"
+            );
+        }
+        None => assert!(
+            gpu.arch != "gfx1151" || explicit,
+            "gfx1151 unpinned must be eager"
+        ),
+    }
+    // The fused-producer requirement is gfx1201's: with the flag off a
+    // gfx1201 load is refused by name, gfx11 is not.
+    let mut f = (*gpu.flags).clone();
+    f.gfx12_producer_quant_fused = false;
+    gpu.flags = std::sync::Arc::new(f);
+    match admit_row(&b, &gpu) {
+        Ok(()) => assert!(
+            !gfx1201,
+            "gfx1201 must still require the fused producer recipe"
+        ),
+        Err(why) => {
+            assert!(
+                gfx1201,
+                "gfx11 must not require the gfx12 fusion flag: {why}"
+            );
+            assert!(why.contains("fused producer"), "{why}");
+        }
+    }
+    Box::new(b).free_gpu(&mut gpu);
+}
+
+/// An explicit PM4 request (`HIPFIRE_REPLAY_BACKEND=redline`, any transport)
+/// on gfx1100 / gfx1151 is refused by name and the served decode runs the
+/// HIP graph: never reported as PM4, no PM4 counter moves, the graph is
+/// exactly the eager decode, and the foreign controller does not defeat it.
+#[test]
+#[ignore = "needs the typed-XTS artifact on gfx1100 / gfx1151 with HIPFIRE_REPLAY_BACKEND=redline"]
+fn explicit_pm4_request_on_gfx11_is_refused_by_name_and_runs_the_graph() {
+    let mut gpu = init_gpu_any();
+    assert!(
+        gpu.arch == "gfx1100" || gpu.arch == "gfx1151",
+        "gfx11-only test (device {})",
+        gpu.arch
+    );
+    assert_eq!(
+        gpu.replay.request(),
+        rdna_compute::replay::ReplayBackendRequest::Auto,
+        "run with HIPFIRE_REPLAY_BACKEND=redline"
+    );
+    assert!(gpu.replay.is_enabled(), "the explicit controller is armed");
+    assert!(!pm4_dev_opt_in(&gpu), "gfx11 is never a PM4 opt-in");
+    let mut b = load(&mut gpu, 400);
+    admit_row(&b, &gpu).expect("the artifact must be in the admitted row");
+    assert!(!hipfire_arch_inkling2::retained_default_qualified(&b, &gpu));
+    let toks = tokens(420);
+    prewarm(&mut b, &mut gpu, &toks, 400);
+    reset(&mut b, &mut gpu);
+    prefill(&mut b, &mut gpu, &toks[..140]);
+    let g0 = launch_counters::graph_launch::count();
+    let mut pos = 140;
+    // Step 1: refused by name, the graph arms (eager token + capture).
+    let want = {
+        let pre = save_pre(&b, &gpu, pos);
+        let l = forward_decode_gpu(&mut b, &mut gpu, toks[pos], pos).unwrap();
+        restore(&mut b, &gpu, &pre);
+        l
+    };
+    let l = served(&mut b, &mut gpu, toks[pos], pos, true).unwrap();
+    assert_eq!(
+        last_route(&b),
+        ServeRoute::Graph(StepRoute::EagerCaptured),
+        "the refused PM4 request must leave the HIP graph, not eager or PM4"
+    );
+    assert_eq!(sha(f32_bytes(&want)), sha(f32_bytes(&l)));
+    assert!(
+        !gpu.replay.is_enabled(),
+        "the refused controller is poisoned"
+    );
+    pos += 1;
+    // Step 2: the captured graph replays, bitwise the eager arm.
+    let want = {
+        let pre = save_pre(&b, &gpu, pos);
+        let l = served(&mut b, &mut gpu, toks[pos], pos, false).unwrap();
+        restore(&mut b, &gpu, &pre);
+        l
+    };
+    let l = served(&mut b, &mut gpu, toks[pos], pos, true).unwrap();
+    assert_eq!(last_route(&b), ServeRoute::Graph(StepRoute::Replay));
+    assert_eq!(sha(f32_bytes(&want)), sha(f32_bytes(&l)));
+    assert_eq!(launch_counters::graph_launch::count(), g0 + 1);
+    let s = serve_stats(&b).unwrap();
+    assert_eq!(
+        (
+            s.counts.pm4_replays,
+            s.counts.pm4_warm_steps,
+            s.counts.pm4_record_steps,
+            s.counts.pm4_failed_steps
+        ),
+        (0, 0, 0, 0),
+        "no PM4 step may be reported on gfx11"
+    );
+    assert_eq!((s.pm4.nodes, s.pm4.recordings), (0, 0));
+    assert!(release_decode_graph(&mut b, &mut gpu));
+    Box::new(b).free_gpu(&mut gpu);
 }
