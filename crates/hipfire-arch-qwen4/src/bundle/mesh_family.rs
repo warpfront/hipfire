@@ -693,6 +693,10 @@ impl MeshLanes for Qwen4Bundle {
     fn rewind_point(&self, tag: u64) -> Option<usize> {
         self.session.as_ref()?.lane_mark(tag)
     }
+
+    fn mark_for(&self, ran: &[u32]) -> Option<usize> {
+        self.session.as_ref()?.mark_len(ran)
+    }
 }
 
 /// The unrun last pick of a window lane record at `at` (its pending `seed`)

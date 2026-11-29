@@ -398,7 +398,8 @@ its terminal at turn 3; in the prompt on the resident state at turn 4).
 | 6 | turn 3 of D alone: it finishes on the resident state and the client aborts on `commit_ready`; P's turn 3 is sent right behind the abort | D on `commit_ready` |
 | 7 | turn 3 of D again (`D3r`) and of D~ (`D~3`) | – |
 | 7a | turn 4 of D alone (a ~3k-token user turn: it runs its prompt on the resident state); P's turn 4 is sent right behind D4's abort | D on its `gen_start` |
-| 7b | turn 4 of D again (`D4r`) and of D~ (`D~4`) | – |
+| 7b | turn 4 of D~ alone (`D~4`), then of D again alone (`D4r`). The twins' prompts are equal, so in one burst D4r could take D~'s record; with D~4 first, a lost D record shows as a D4r loss | – |
+| 7c | turn 0 of a new conversation C (a ~3k-token user turn, cold: no record) alone; P's turn 5 is sent right behind C0's abort. C0 keeps nothing, so its cancel rolls the resident state back | C on its `gen_start` |
 | 8 | turn 0 of D alone (`S0c`), then turn 0 of P alone (`S1c`): the controls | – |
 | 9 | turn 0 of D (`S0`); turn 0 of P (`S1`) is sent after S0's 8th token event, so S0 moves into a lane mid-decode | – |
 
@@ -413,8 +414,9 @@ keep no records):
   conversation's committed turn 0; P2, D~2 and D2r (after the resident abort
   and P2's turn) at least their committed turn 1; P3, D~3 and D3r their
   committed turn 2; P4, D~4 and D4r (after D4's prompt abort) their committed
-  turn 3 (HIPF-610: before, D4r reused 0 and P4 0, because the engine rollback
-  cleared the assistant-turn cache):
+  turn 3; P5 (after C0's rollback) its committed turn 4 (HIPF-610: before, D4r
+  reused 0 and P4 0; P5 tests that the rollback keeps the assistant-turn cache,
+  because P's replies re-tokenize differently once the cache is cleared):
   `cached_tokens` >= its prompt plus every committed id (a follow-up that
   reuses the whole turn reports exactly that). The receipt lists
   `reuse[turn] = [cached, committed previous turn]`. D2r and D~2 have identical
@@ -437,9 +439,9 @@ keep no records):
   with more reuse the pair is only noted. With `batch_reuse` `"prompt"`, a
   control that reused more than its own committed turn restored its twin's
   prompt snapshots (the twin ran first); the pair is only noted
-- with `expect_engine`, the engine logged the D2, D3 and D4 aborts on the resident
+- with `expect_engine`, the engine logged the D2, D3, D4 and C0 aborts on the resident
   state (`[engine] request <tag> cancelled on the resident state`, receipt
-  `resident_cancels`). A changed timing that cancels D2, D3 or D4 in a lane can
+  `resident_cancels`). A changed timing that cancels D2, D3, D4 or C0 in a lane can
   pass every reuse gate, but it does not test the resident cancel, so it fails
   here (HIPF-616)
 - with `expect_engine`, S0 equals S0c and S1 equals S1c (tokens and ids) when
@@ -451,7 +453,7 @@ continued (`refused`, tag N = the N-th `gen_start` on the daemon's stdout), so
 a reuse failure caused by a known refusal (e.g. a retired MTP lane) is
 attributable. Such a failure still fails the gate.
 
-Unexercised (`pass-partial`): an abort that did not land, P1's or D4's abort after
+Unexercised (`pass-partial`): an abort that did not land, P1's, D4's or C0's abort after
 decode tokens, D1's or D2's past half its budget, or a finished request that did not
 run batched (`continuous_batch.executed`).
 

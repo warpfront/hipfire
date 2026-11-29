@@ -496,6 +496,18 @@ impl LiveMark {
     }
 }
 
+/// The tokens resident `r` holds when it backs a prefix of `prompt`, else 0.
+fn mark_backs(r: &Option<Resident>, prompt: &[u32]) -> usize {
+    r.as_ref().map_or(0, |r| {
+        let p = r.key.1 as usize;
+        if p <= prompt.len() && r.key.2 == prefix_fingerprint(&prompt[..p]) {
+            p
+        } else {
+            0
+        }
+    })
+}
+
 /// Which resident a capture fills.
 #[derive(Clone, Copy)]
 enum ResidentSlot {
@@ -4375,23 +4387,25 @@ impl SessionDriver {
     fn take_mark(&mut self, prompt: &[u32]) -> Option<LiveMark> {
         let route = self.turn.as_ref()?.1;
         let cache = &mut self.cache;
-        let backs = |r: &Option<Resident>| {
-            r.as_ref().map_or(0, |r| {
-                let p = r.key.1 as usize;
-                (p <= prompt.len() && r.key.2 == prefix_fingerprint(&prompt[..p]))
-                    .then_some(p)
-                    .unwrap_or(0)
-            })
-        };
-        let slot = if backs(&cache.resident_pending) >= backs(&cache.resident) {
-            &mut cache.resident_pending
-        } else {
-            &mut cache.resident
-        };
-        if backs(slot) == 0 {
+        let slot =
+            if mark_backs(&cache.resident_pending, prompt) >= mark_backs(&cache.resident, prompt) {
+                &mut cache.resident_pending
+            } else {
+                &mut cache.resident
+            };
+        if mark_backs(slot, prompt) == 0 {
             return None;
         }
         slot.take().map(|resident| LiveMark { resident, route })
+    }
+
+    /// The tokens of the mark [`Self::take_mark`] would take for `prompt`
+    /// now, without taking it.
+    pub fn mark_len(&self, prompt: &[u32]) -> Option<usize> {
+        self.turn.as_ref()?;
+        let at = mark_backs(&self.cache.resident_pending, prompt)
+            .max(mark_backs(&self.cache.resident, prompt));
+        (at > 0).then_some(at)
     }
 
     /// Free a mark [`Self::take_mark`] took (at the next turn's start).
@@ -9284,8 +9298,12 @@ mod tests {
             .unwrap());
         toy.advance(gpu, &b);
         // The park: the mark leaves with the state, the reset drops the rest.
+        // `mark_len` names that mark (the deepest backing resident) and takes nothing.
+        assert_eq!(driver.mark_len(&b), Some(a.len()));
+        assert_eq!(driver.mark_len(&a[..a.len() - 1]), Some(2 * STRIDE));
         driver.mark_lane(7, &b, &[]);
         assert_eq!(driver.lane_mark(7), Some(a.len()));
+        assert_eq!(driver.mark_len(&b), Some(2 * STRIDE));
         driver.forget_live();
         let mut decoded = b.clone();
         decoded.extend(prompt(3, 7));

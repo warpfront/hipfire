@@ -174,6 +174,12 @@ pub trait MeshLanes {
     fn rewind_point(&self, _tag: u64) -> Option<usize> {
         None
     }
+    /// The mark a [`Self::park`] of the resident request that ran `ran`
+    /// would take along (its [`Self::rewind_point`] after the park), without
+    /// moving anything. `None`: it would take none.
+    fn mark_for(&self, _ran: &[u32]) -> Option<usize> {
+        None
+    }
     /// Whether a finished conversation's lane is kept as its record
     /// ([`LaneRecord`]): a family whose decoded rows a cold turn would not
     /// reproduce frees the lane instead.

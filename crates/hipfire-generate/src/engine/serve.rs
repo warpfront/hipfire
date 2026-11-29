@@ -1140,8 +1140,9 @@ fn release_cancelled(
 /// request's with its `drafter`'s, [`park_record`]) moves into a lane, which
 /// rewinds to its turn's mark as a cancelled lane request's does
 /// ([`cancel_lane`]), so another conversation's turn on the resident state
-/// does not drop it. `None`: the state did not move, and the caller rolls it
-/// back.
+/// does not drop it. `None`: the park would keep nothing (no mark short of
+/// the prompt; checked before a record gives its lane up) or the state did
+/// not move, and the caller rolls it back.
 #[allow(clippy::too_many_arguments)]
 fn park_cancelled(
     lanes: &mut dyn MeshLanes,
@@ -1153,9 +1154,16 @@ fn park_cancelled(
     request: &mut Option<MeshRequest>,
     drafter: Option<&mut (dyn Speculator + 'static)>,
 ) -> Option<Result<(), String>> {
+    // What the lane keeps after the park: the prompt up to its mark, or
+    // without a mark `ran` itself; a park that keeps nothing frees no record.
+    let keeps = match lanes.mark_for(ran) {
+        Some(at) => at < prompt.len(),
+        None => ran.len() < prompt.len(),
+    };
     if !lanes.keeps_records()
         || lanes.windows() != drafter.is_some()
         || ran.is_empty()
+        || !keeps
         || !make_room(lanes, &mut runner.records)
     {
         return None;
