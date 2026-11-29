@@ -13183,24 +13183,33 @@ fn inkling2_spec_off_note(spec: &SpecLoadCfg) -> String {
 
 /// The paired DSpark sidecar of an Inkling trunk: `<stem>-dspark.<ext>` in the
 /// trunk's directory as named, else in the directory of its canonical target
-/// (a symlinked trunk). A missing file is a load error naming the expected path.
+/// (a symlinked trunk). A trunk whose extension is not `hfq` (the registry's
+/// `inkling2-mini.mq4-xts`) also accepts `<stem>-dspark.hfq`, the registry's
+/// sidecar file name: the sidecar is always an HFQ container. A missing file is
+/// a load error naming the expected path.
 pub(crate) fn inkling2_dspark_sidecar_path(trunk: &str) -> Result<std::path::PathBuf, String> {
     use std::path::{Path, PathBuf};
-    fn beside(trunk: &Path) -> Option<PathBuf> {
-        Some(trunk.parent()?.join(format!(
-            "{}-dspark.{}",
-            trunk.file_stem()?.to_string_lossy(),
-            trunk.extension()?.to_string_lossy()
-        )))
+    fn beside(trunk: &Path) -> Vec<PathBuf> {
+        let (Some(dir), Some(stem), Some(ext)) = (
+            trunk.parent(),
+            trunk.file_stem().map(|s| s.to_string_lossy().into_owned()),
+            trunk.extension().map(|s| s.to_string_lossy().into_owned()),
+        ) else {
+            return Vec::new();
+        };
+        let mut names = vec![format!("{stem}-dspark.{ext}")];
+        if ext != "hfq" {
+            names.push(format!("{stem}-dspark.hfq"));
+        }
+        names.into_iter().map(|name| dir.join(name)).collect()
     }
     let typed = Path::new(trunk);
-    let mut candidates: Vec<PathBuf> = beside(typed).into_iter().collect();
-    if let Some(canonical) = std::fs::canonicalize(typed)
-        .ok()
-        .and_then(|canonical| beside(&canonical))
-    {
-        if !candidates.contains(&canonical) {
-            candidates.push(canonical);
+    let mut candidates: Vec<PathBuf> = beside(typed);
+    if let Ok(canonical) = std::fs::canonicalize(typed) {
+        for candidate in beside(&canonical) {
+            if !candidates.contains(&candidate) {
+                candidates.push(candidate);
+            }
         }
     }
     if let Some(found) = candidates.iter().find(|candidate| candidate.is_file()) {
@@ -19618,6 +19627,21 @@ mod inkling2_spec_tests {
         assert_eq!(
             std::fs::canonicalize(found).unwrap(),
             std::fs::canonicalize(real.join("inkling2-mini-xts-c-dspark.hfq")).unwrap()
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn registry_trunk_resolves_its_hfq_named_sidecar() {
+        let dir = scratch_dir("registry");
+        let trunk = dir.join("inkling2-mini.mq4-xts");
+        touch(&trunk);
+        assert!(inkling2_dspark_sidecar_path(trunk.to_str().unwrap()).is_err());
+        let sidecar = dir.join("inkling2-mini-dspark.hfq");
+        touch(&sidecar);
+        assert_eq!(
+            inkling2_dspark_sidecar_path(trunk.to_str().unwrap()).unwrap(),
+            sidecar
         );
         let _ = std::fs::remove_dir_all(&dir);
     }

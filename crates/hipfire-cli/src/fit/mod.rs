@@ -33,6 +33,7 @@ use types::{gib, Finding, FitDevice, FitHost, PlacementPlan, Verdict};
 
 /// `plan.basis` in the JSON report.
 const PLAN_BASIS: &str = "pre-load";
+const INKLING2_ARCH_ID: u32 = 24;
 /// The text plan's `basis` line: what its numbers are, and what the load adds.
 #[cfg(not(windows))]
 const PLAN_BASIS_TEXT: &str = "pre-load estimate from file headers + sysfs; the load re-measures free VRAM after weights, drafts and scratch (max_seq fit) and may admit less";
@@ -211,6 +212,13 @@ struct Plan {
     /// Why the load takes that route (the setting that selected it, or the
     /// one that kept AR).
     decode_reason: String,
+    /// The speculative mechanism an explicit route attaches (Inkling-2: `dspark`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    decode_mechanism: Option<&'static str>,
+    /// The carrier's declared measured AR floor, when the carrier is resolved
+    /// before load; reported with a mechanism, absent otherwise.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    mtp_measured_ar_floor: Option<bool>,
     routes: Vec<Route>,
 }
 
@@ -741,6 +749,11 @@ fn analyze_model(
         owners.draft,
         &mut result.notes,
     );
+    // The carrier's own declaration. Unknown across ranks: the load attaches
+    // MTP there only on an explicit request.
+    let decode_floor = matches!(admitted.topology, EffectiveTopology::Single)
+        .then(|| admitted.carrier.map(|c| c.mtp_measured_ar_floor()))
+        .flatten();
     let decode = decode_plan(
         &params,
         &DecodeFacts {
@@ -748,11 +761,10 @@ fn analyze_model(
             from_flag: args.spec.is_some(),
             // The carrier's own declaration. Unknown across ranks: the load
             // attaches MTP there only on an explicit request.
-            mtp_measured_ar_floor: matches!(admitted.topology, EffectiveTopology::Single)
-                .then(|| admitted.carrier.map(|c| c.mtp_measured_ar_floor()))
-                .flatten(),
+            mtp_measured_ar_floor: decode_floor,
             mtp_auto: mtp_fit.as_ref(),
             draft_missing: draft_missing.as_ref(),
+            arch_id: admitted.arch_id,
         },
     );
     let mut plan = Plan {
@@ -799,6 +811,8 @@ fn analyze_model(
         },
         decode_route: decode.route,
         decode_reason: decode.reason,
+        decode_mechanism: decode.mechanism,
+        mtp_measured_ar_floor: decode_floor,
         routes: link_routes(device),
     };
     match admitted.topology {
@@ -1496,11 +1510,16 @@ struct DecodeFacts<'a> {
     /// ([`mtp_fit`]); `None` outside dense Qwen3.5 or when no head resolves.
     mtp_auto: Option<&'a MtpFit>,
     draft_missing: Option<&'a MissingDraft>,
+    /// The architecture id; selects architecture-specific route notes.
+    arch_id: u32,
 }
 
 struct DecodePlan {
     route: String,
     reason: String,
+    /// The speculative mechanism an explicit route attaches, when the
+    /// architecture names one (Inkling-2: `dspark`).
+    mechanism: Option<&'static str>,
 }
 
 /// Every decode route the params select and why. The load installs one
@@ -1629,6 +1648,7 @@ fn decode_plan(params: &Value, facts: &DecodeFacts<'_>) -> DecodePlan {
         return DecodePlan {
             route: "ar".into(),
             reason,
+            mechanism: None,
         };
     };
     let rest: Vec<String> = armed.map(|(route, _)| route).collect();
@@ -1638,7 +1658,21 @@ fn decode_plan(params: &Value, facts: &DecodeFacts<'_>) -> DecodePlan {
             rest.join(", ")
         ));
     }
-    DecodePlan { route, reason }
+    // An Inkling-2 load attaches its paired DSpark head for every explicit
+    // speculative request (`mtp`, `dspark`); name the mechanism and what it costs.
+    let mechanism = (facts.arch_id == INKLING2_ARCH_ID
+        && matches!(route.as_str(), "mtp" | "dspark"))
+    .then_some("dspark");
+    if mechanism.is_some() {
+        reason.push_str(
+            "; mechanism=dspark (paired <stem>-dspark sidecar, K<=7, greedy interleaved verify), mtp_measured_ar_floor=false: slower than AR, drops the PM4 default while attached; sampled requests run AR",
+        );
+    }
+    DecodePlan {
+        route,
+        reason,
+        mechanism,
+    }
 }
 
 fn link_routes(device: &FitDevice) -> Vec<Route> {
@@ -1972,6 +2006,14 @@ fn render_text(report: &Report, verbose: bool) -> String {
         let _ = writeln!(out, "  placement  {}", plan.placement.summary);
         let _ = writeln!(out, "  decode     {}", plan.decode_route);
         let _ = writeln!(out, "               {}", plan.decode_reason);
+        if let Some(mechanism) = plan.decode_mechanism {
+            let _ = writeln!(
+                out,
+                "  mechanism  {mechanism}, mtp_measured_ar_floor = {}",
+                plan.mtp_measured_ar_floor
+                    .map_or("unknown".to_owned(), |floor| floor.to_string())
+            );
+        }
         for route in &plan.routes {
             let _ = writeln!(
                 out,
@@ -2578,6 +2620,8 @@ mod tests {
                     decided_at_load: false,
                 },
                 decode_route: "ar".into(),
+                decode_mechanism: None,
+                mtp_measured_ar_floor: None,
                 decode_reason: "no speculative route is enabled".into(),
                 routes: vec![Route {
                     name: "prefill_chunk".into(),
@@ -3219,6 +3263,7 @@ mod tests {
             mtp_measured_ar_floor: Some(false),
             mtp_auto: None,
             draft_missing: missing,
+            arch_id: 0,
         };
         let plan = decode_plan(&missing_load.params, &facts("dflash", Some(missing)));
         assert_eq!(
@@ -3286,6 +3331,7 @@ mod tests {
                 mtp_measured_ar_floor: floor,
                 mtp_auto: None,
                 draft_missing: None,
+                arch_id: 0,
             },
         )
     }
@@ -3320,6 +3366,7 @@ mod tests {
                 mtp_measured_ar_floor: Some(false),
                 mtp_auto: auto,
                 draft_missing: None,
+                arch_id: 0,
             }
         }
         let armed = MtpFit {
@@ -3336,6 +3383,39 @@ mod tests {
         let plan = decode_plan(&params, &facts(Some(&declined)));
         assert_eq!(plan.route, "ar");
         assert!(plan.reason.contains("below-retention-and-floor"));
+    }
+
+    #[test]
+    fn inkling2_explicit_route_names_mechanism_and_floor() {
+        let facts = |selector, from_flag, arch_id| DecodeFacts {
+            selector,
+            from_flag,
+            mtp_measured_ar_floor: Some(false),
+            mtp_auto: None,
+            draft_missing: None,
+            arch_id,
+        };
+        let on = decode_plan(
+            &spec_params("off", "on", false, "off"),
+            &facts("mtp", true, INKLING2_ARCH_ID),
+        );
+        assert_eq!(on.route, "mtp");
+        assert_eq!(on.mechanism, Some("dspark"));
+        assert!(on.reason.contains("mtp_measured_ar_floor=false"));
+        assert!(on.reason.contains("slower than AR") && on.reason.contains("PM4"));
+        let dspark = decode_plan(
+            &spec_params("off", "off", false, "on"),
+            &facts("dspark", true, INKLING2_ARCH_ID),
+        );
+        assert_eq!(dspark.mechanism, Some("dspark"));
+        // `auto` stays AR (no measured floor); other architectures name no mechanism.
+        let auto = decode_plan(
+            &spec_params("off", "auto", false, "auto"),
+            &facts("auto", false, INKLING2_ARCH_ID),
+        );
+        assert_eq!((auto.route.as_str(), auto.mechanism), ("ar", None));
+        let other = decode_plan(&spec_params("off", "on", false, "off"), &facts("mtp", true, 16));
+        assert_eq!(other.mechanism, None);
     }
 
     #[test]
