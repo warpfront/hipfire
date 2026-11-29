@@ -896,6 +896,9 @@ fn reload_releases_the_graph_and_starts_a_fresh_executor() {
         "free_gpu destroyed the graph before the weights"
     );
     assert!(gpu.graphs.ar_forward_blobs.is_empty());
+    // Unload drains the pool once (parked scratch is not live): a 24 GiB card
+    // cannot hold the first load's parked blocks plus a second full upload.
+    gpu.drain_pool();
 
     let mut b2 = load(&mut gpu, 400);
     assert!(
