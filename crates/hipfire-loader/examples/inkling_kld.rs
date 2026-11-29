@@ -34,7 +34,8 @@
 //!   inkling_kld pair     --base BASE.kldseq --cand CAND.kldseq [--output OUT.json]
 //!                        [--boot 20000] [--seed 1]
 //!   inkling_kld needle   --source MODEL.safetensors --model ARTIFACT.hfq
-//!                        --cases NEEDLE.jsonl --output OUT.jsonl [--max-len N]
+//!                        --cases NEEDLE.jsonl --output OUT.jsonl [--max-len N] [--only 3,9]
+//!                        (`--source` may be a `.hfq` artifact: the quantized CPU control)
 //!
 //! `ref` tokenizes the slice with the artifact's own tokenizer (the product
 //! tokenizer; the artifact also supplies the config), cuts plain `n_ctx`
@@ -136,7 +137,7 @@ const USAGE: &str = "usage:
                        [--ctx 128] [--steps 64] [--reps 3] [--body stock|scalar|frozen|frozen-stream|graph|pm4|pm4-stream|pm4-blob] [--prefill-routes ...]
   inkling_kld pair     --base BASE.kldseq --cand CAND.kldseq [--output OUT.json] [--boot 20000] [--seed 1]
   inkling_kld needle   --source MODEL.safetensors --model ARTIFACT.hfq --cases NEEDLE.jsonl --output OUT.jsonl
-                       [--max-len N]";
+                       [--max-len N] [--only 3,9]   (--source X.hfq: quantized CPU control)";
 
 /// Receipt schema written beside every `.kldseq`.
 const RECEIPT_SCHEMA: &str = "hipfire.inkling2.kldseq_receipt.v1";
@@ -151,7 +152,12 @@ const RECEIPT_SCHEMA: &str = "hipfire.inkling2.kldseq_receipt.v1";
 /// with the quantizer's w13 `[g0,u0,g1,u1,..] -> [g..,u..]` regroup. Names are
 /// the checkpoint names, which are the HFQ names for everything but experts.
 struct SourceWeights {
-    st: SafetensorsFile,
+    /// The source checkpoint, or `None` for a quantized-artifact control.
+    st: Option<SafetensorsFile>,
+    /// A hipfire HFQ artifact decoded through the CPU reference's own decoder
+    /// (`Inkling2Weights::f32_uncached`): the same forward on the candidate's
+    /// dequantized weights, to separate quantization from GPU-path effects.
+    hfq: Option<hipfire_arch_inkling2::weights::Inkling2Weights>,
     dense: HashMap<String, (Vec<usize>, Vec<f32>)>,
 }
 
@@ -194,7 +200,43 @@ impl SourceWeights {
                 Ok((n.clone(), (meta.shape.clone(), v)))
             })
             .collect::<Result<HashMap<_, _>, String>>()?;
-        Ok(Self { st, dense })
+        Ok(Self {
+            st: Some(st),
+            hfq: None,
+            dense,
+        })
+    }
+
+    /// Dense tensors of an HFQ artifact decoded to F32 up front, experts
+    /// decoded on demand (uncached) per `(layer, expert)`.
+    fn open_hfq(path: &Path) -> Result<Self, String> {
+        let file = HfqFile::open(path).map_err(|e| format!("open {}: {e}", path.display()))?;
+        let cfg = Inkling2Config::from_metadata_json(&file.metadata_json)?;
+        let w = hipfire_arch_inkling2::weights::Inkling2Weights::load(&file, &cfg)?;
+        let names: Vec<String> = w
+            .tensors
+            .keys()
+            .filter(|n| n.starts_with("model.llm.") && parse_expert_name(n).is_none())
+            .cloned()
+            .collect();
+        let dense = names
+            .par_iter()
+            .map(|n| Ok((n.clone(), w.f32_uncached(n)?)))
+            .collect::<Result<HashMap<_, _>, String>>()?;
+        Ok(Self {
+            st: None,
+            hfq: Some(w),
+            dense,
+        })
+    }
+
+    /// `open` for a `.safetensors` source, `open_hfq` for a `.hfq` artifact.
+    fn open_any(path: &Path) -> Result<Self, String> {
+        if path.extension().is_some_and(|e| e == "hfq") {
+            Self::open_hfq(path)
+        } else {
+            Self::open(path)
+        }
     }
 
     fn dense(&self, name: &str) -> Result<&[f32], String> {
@@ -213,23 +255,23 @@ impl SourceWeights {
 
     /// One expert of a stacked `w13_weight`/`w2_weight`: `(rows, cols, F32)`.
     fn decode_stacked(&self, stem: &str, e: usize) -> Result<(usize, usize, Vec<f32>), String> {
-        let (wm, wb) = self
+        let st = self
             .st
+            .as_ref()
+            .ok_or_else(|| format!("source: {stem}: no checkpoint (HFQ control)"))?;
+        let (wm, wb) = st
             .tensor_data(stem)
             .ok_or_else(|| format!("source: missing {stem}"))?;
         let scale = format!("{stem}_scale");
-        let (sm, sb) = self
-            .st
+        let (sm, sb) = st
             .tensor_data(&scale)
             .ok_or_else(|| format!("source: missing {scale}"))?;
         if wm.shape.len() != 3 || sm.shape.len() != 3 || e >= wm.shape[0] {
             return Err(format!("{stem}: bad shape {:?} for expert {e}", wm.shape));
         }
         let rows = wm.shape[1];
-        let amax = self.st.tensor_data(&format!("{stem}_amax"));
-        let denom = self
-            .st
-            .tensor_data(&format!("{stem}_outer_scale_denominator"));
+        let amax = st.tensor_data(&format!("{stem}_amax"));
+        let denom = st.tensor_data(&format!("{stem}_outer_scale_denominator"));
         match (amax, denom) {
             (Some((_, ab)), Some((_, db))) => {
                 let cp = wm.shape[2];
@@ -268,6 +310,13 @@ impl SourceWeights {
     }
 
     fn gate_up(&self, phys: usize, e: usize) -> Result<(usize, usize, Vec<f32>), String> {
+        if let Some(w) = &self.hfq {
+            // The artifact already stores [gate..., up...] (the forward's order).
+            let (s, v) = w.f32_uncached(&format!(
+                "model.llm.layers.{phys}.mlp.experts.{e}.gate_up_proj.weight"
+            ))?;
+            return Ok((s[0], s[1], v));
+        }
         let (rows, cols, f) = self.decode_stacked(
             &format!("model.llm.layers.{phys}.mlp.experts.w13_weight"),
             e,
@@ -286,6 +335,12 @@ impl SourceWeights {
     }
 
     fn down(&self, phys: usize, e: usize) -> Result<(usize, usize, Vec<f32>), String> {
+        if let Some(w) = &self.hfq {
+            let (s, v) = w.f32_uncached(&format!(
+                "model.llm.layers.{phys}.mlp.experts.{e}.down_proj.weight"
+            ))?;
+            return Ok((s[0], s[1], v));
+        }
         self.decode_stacked(&format!("model.llm.layers.{phys}.mlp.experts.w2_weight"), e)
     }
 }
@@ -4101,6 +4156,8 @@ fn srcdump(a: &Args) -> Result<(), String> {
         let sha = format!("{:x}", hash.finalize());
         let kind = |stem: &str| {
             if w.st
+                .as_ref()
+                .expect("srcdump reads the source checkpoint")
                 .tensor_data(&format!("{pfx}mlp.experts.{stem}_amax"))
                 .is_some()
             {
@@ -4427,6 +4484,18 @@ fn needle(a: &Args) -> Result<(), String> {
     let cases = a.path("cases")?;
     let output = a.path("output")?;
     let max_len = a.num("max-len", usize::MAX)?;
+    let only: Option<BTreeSet<usize>> =
+        a.0.get("only")
+            .map(|s| {
+                s.split(',')
+                    .map(|x| {
+                        x.trim()
+                            .parse()
+                            .map_err(|_| format!("--only: bad case {x}"))
+                    })
+                    .collect()
+            })
+            .transpose()?;
     let hfq = HfqFile::open(&model).map_err(|e| format!("open {}: {e}", model.display()))?;
     let cfg = Inkling2Config::from_metadata_json(&hfq.metadata_json)?;
     let tok = hipfire_runtime::tokenizer::Tokenizer::from_hfq_metadata(&hfq.metadata_json)
@@ -4434,12 +4503,15 @@ fn needle(a: &Args) -> Result<(), String> {
     let text =
         std::fs::read_to_string(&cases).map_err(|e| format!("read {}: {e}", cases.display()))?;
     let teacher_id = artifact_id(&source)?;
-    let w = SourceWeights::open(&source)?;
+    let w = SourceWeights::open_any(&source)?;
     let teacher = Teacher { w: &w, cfg: &cfg };
     let uv = cfg.unpadded_vocab_size;
     let mut out =
         std::fs::File::create(&output).map_err(|e| format!("create {}: {e}", output.display()))?;
     for (n, line) in text.lines().enumerate() {
+        if only.as_ref().is_some_and(|o| !o.contains(&n)) {
+            continue;
+        }
         let v: serde_json::Value =
             serde_json::from_str(line).map_err(|e| format!("case {n}: {e}"))?;
         let ids = |k: &str| -> Result<Vec<u32>, String> {

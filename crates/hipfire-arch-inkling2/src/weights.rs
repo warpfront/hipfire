@@ -29,7 +29,7 @@ pub struct RawTensor {
 pub struct Inkling2Weights {
     pub tensors: HashMap<String, RawTensor>,
     /// Lazily decoded f32 weights (a 48-visit forward reuses each tensor many times).
-    f32_cache: std::cell::RefCell<HashMap<String, (Vec<usize>, Vec<f32>)>>,
+    f32_cache: std::sync::Mutex<HashMap<String, (Vec<usize>, Vec<f32>)>>,
     /// `Some` iff the file carries the typed `qt44-padded-awq-v1` layout and
     /// [`certify_xts`] accepted it; `None` for the legacy (shipped RTN) layout.
     pub xts: Option<XtsCertificate>,
@@ -108,7 +108,7 @@ impl Inkling2Weights {
 
         Ok(Self {
             tensors,
-            f32_cache: std::cell::RefCell::new(HashMap::new()),
+            f32_cache: std::sync::Mutex::new(HashMap::new()),
             xts,
         })
     }
@@ -121,9 +121,21 @@ impl Inkling2Weights {
     /// public HFQ decoder, which inverse-FWHTs the MQ4G256/G256V2 formats so
     /// the result is the original weight matrix (row-major, `shape`).
     pub fn f32(&self, name: &str) -> Result<(Vec<usize>, Vec<f32>), String> {
-        if let Some(cached) = self.f32_cache.borrow().get(name) {
+        if let Some(cached) = self.f32_cache.lock().unwrap().get(name) {
             return Ok(cached.clone());
         }
+        let result = self.f32_uncached(name)?;
+        self.f32_cache
+            .lock()
+            .unwrap()
+            .insert(name.to_string(), result.clone());
+        Ok(result)
+    }
+
+    /// [`Self::f32`] without the cache: for callers that decode each tensor
+    /// once and must not keep it resident (the routed experts of a batched
+    /// CPU forward would otherwise grow the cache to ~100 GB).
+    pub fn f32_uncached(&self, name: &str) -> Result<(Vec<usize>, Vec<f32>), String> {
         let t = self
             .get(name)
             .ok_or_else(|| format!("inkling2: tensor not found: {name}"))?;
@@ -140,16 +152,11 @@ impl Inkling2Weights {
                 vals.len()
             ));
         }
-        let (shape, vals) = if let Some(cert) = self.xts.as_ref() {
-            self.xts_calibrated_f32(name, cert, shape, vals)?
+        if let Some(cert) = self.xts.as_ref() {
+            self.xts_calibrated_f32(name, cert, shape, vals)
         } else {
-            (shape, vals)
-        };
-        let result = (shape, vals);
-        self.f32_cache
-            .borrow_mut()
-            .insert(name.to_string(), result.clone());
-        Ok(result)
+            Ok((shape, vals))
+        }
     }
 
     /// XTS layout: the stored qt44 of a calibrated tensor is `Q(R · (W ⊙ S))`,
@@ -1606,7 +1613,7 @@ pub(crate) mod xts_tests {
     ) -> Inkling2Weights {
         Inkling2Weights {
             tensors: map,
-            f32_cache: std::cell::RefCell::new(HashMap::new()),
+            f32_cache: std::sync::Mutex::new(HashMap::new()),
             xts,
         }
     }
