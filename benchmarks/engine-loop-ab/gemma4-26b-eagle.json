@@ -37,6 +37,7 @@
   "spec": "gemma4_eagle",
   "require_overlap": true,
   "exact_rounds": true,
+  "tok_tol_pct": 10.0,
   "load": {
    "drafter": "~/mesh-validation/HIPF-522/fixtures/gemma4-26b-a4b-assistant.q8f16.hfq",
    "spec": 3

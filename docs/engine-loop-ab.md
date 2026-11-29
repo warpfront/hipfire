@@ -379,8 +379,10 @@ rows; legacy fn-lanes are not row-exact by default):
   tau loss below ~15 %, and the k>1 targets do not catch one either (a −41 %
   mutant passed the multiturn/4 target, HIPF-604). A change that moves the
   lane window policy writes a new baseline and records why
-- **target** (k>1): output tok/s at least the target's − `tol_pct`, TTFT p50
-  and p99 at most the target's + `tol_pct`
+- **target** (k>1): output tok/s at least the target's − `tok_tol_pct`
+  (default `tol_pct`), TTFT p50 and p99 at most the target's + `tol_pct`. Set
+  `tok_tol_pct` to the measured same-binary spread on a route whose lanes add
+  no batched compute (Gemma 4 EAGLE: 10 %, HIPF-642)
 
 An arm whose bench exits non-zero or yields no cells fails the run. A
 `noslots` engine arm holds requests client-side, so it cannot overlap them.

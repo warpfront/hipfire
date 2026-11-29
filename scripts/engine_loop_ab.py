@@ -957,6 +957,11 @@ def conc_self_test():
     assert cj(eng=good)["ok"], cj(eng=good)
     assert not cj()["ok"]  # serialized engine: below the fn-lanes target
     assert cj(c={})["ok"]  # no target: correctness gates only
+    # tok_tol_pct loosens out tok/s only, never TTFT (HIPF-642)
+    slow = {"target": ["legacy", "batch"], "tok_tol_pct": 10.0}
+    assert not cj(eng=conc_arm("engine", "noslots", tok_s=55.0, ttft=900.0))["ok"]
+    assert cj(eng=conc_arm("engine", "noslots", tok_s=55.0, ttft=900.0), c=slow)["ok"]
+    assert not cj(eng=conc_arm("engine", "noslots", tok_s=55.0, ttft=950.0), c=slow)["ok"]
     c1 = cj(eng=conc_arm("engine", "noslots", k4=req("ax")), leg=conc_arm("legacy", "noslots", k4=req("ax")), c={})
     assert c1["fails"] == ["engine-noslots: C1 != CN 1"], c1["fails"]
     assert not cj(eng=conc_arm("engine", "noslots", k4=req("ax")), c={})["ok"]  # != ref
@@ -1689,6 +1694,9 @@ def judge_conc(arms, c, expect_engine, eos_ids=()):
     - count: every finished request's `done.tokens` is its ids minus a terminal EOS
       (`eos_ids`)"""
     tol = c.get("tol_pct", 2.0) / 100
+    # out tok/s may get its own tolerance: the measured same-binary spread of a route
+    # whose lanes add no batched compute (Gemma 4 EAGLE, HIPF-642)
+    tok_tol = c.get("tok_tol_pct", c.get("tol_pct", 2.0)) / 100
     ref = arms.get("-".join(c.get("ref", ["legacy", "noslots"])))
     target = arms.get("-".join(c["target"])) if c.get("target") else None
     fails, unexercised, report = [], [], {}
@@ -1840,7 +1848,7 @@ def judge_conc(arms, c, expect_engine, eos_ids=()):
             if target and int(cell.split("/")[1]) > 1:
                 r["target"][cell] = bool(t) and all(m[x] is not None and t[x] is not None for x in (
                     "out_tok_s", "ttft_p50_ms", "ttft_p99_ms")) and (
-                    m["out_tok_s"] >= t["out_tok_s"] * (1 - tol)
+                    m["out_tok_s"] >= t["out_tok_s"] * (1 - tok_tol)
                     and m["ttft_p50_ms"] <= t["ttft_p50_ms"] * (1 + tol)
                     and m["ttft_p99_ms"] <= t["ttft_p99_ms"] * (1 + tol))
         for name, bad in (("errors", r["errors"]), ("loop", loop_bad), ("C1 != CN", r["c1_ne_cn"]),
