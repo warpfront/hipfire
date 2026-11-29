@@ -409,8 +409,8 @@ impl hipfire_runtime::arch_model::ArchModel for Gemma4Bundle {
     fn bos_id(&self) -> Option<u32> {
         Some(self.config.bos_token)
     }
-    fn engine_lanes_staged(&self) -> bool {
-        self.lanes.is_some()
+    fn engine_lanes_sampled(&self) -> Option<bool> {
+        Gemma4Bundle::engine_lanes_sampled(self)
     }
     fn kv_cache_mut(&mut self) -> Option<&mut KvCache> {
         // Two caches (sliding + full) and no basis for preferring one.

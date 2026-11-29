@@ -614,6 +614,7 @@ pub fn generate_raon_spec(
         request_seed,
         None,
         enable_thinking,
+        false,
     ) {
         return;
     }

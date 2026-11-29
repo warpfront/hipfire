@@ -977,11 +977,12 @@ fn speculative(
     let inputs = crate::batch::batch_route_inputs(&req.original_msg, m, Some(drafter));
     match select_generation_route(&inputs) {
         GenerationRoute::Qwen4Spec => Ok(SpecRequest {
-            // A Qwen4 load: a pipeline mesh is its only `pp_gpus` load, and
-            // only Raon penalizes generated tokens alone.
+            // Engine lanes stage only on a single-card load, and the engine
+            // drives no pipeline mesh; only Raon penalizes generated tokens
+            // alone.
             config: crate::qwen::qwen_spec_config(
                 m.arch_id,
-                m.pp_gpus.is_some(),
+                false,
                 false,
                 drafter,
                 gpu_arch,

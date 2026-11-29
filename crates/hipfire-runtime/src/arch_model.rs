@@ -187,10 +187,12 @@ pub trait ArchModel: Send + std::any::Any {
         None
     }
 
-    /// Whether this load staged the lanes the engine's N-request scheduler
-    /// serves ([`crate::mesh_family::MeshFamily::mesh_lanes`]).
-    fn engine_lanes_staged(&self) -> bool {
-        false
+    /// The lanes the engine's N-request scheduler serves
+    /// ([`crate::mesh_family::MeshFamily::mesh_lanes`]): `None` when this
+    /// load staged none, else whether they take sampled requests
+    /// (`serve.batch_sampled`).
+    fn engine_lanes_sampled(&self) -> Option<bool> {
+        None
     }
 
     /// Whether a pipeline-parallel mesh that the bundle keeps itself is

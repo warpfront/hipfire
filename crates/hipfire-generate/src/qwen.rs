@@ -3399,6 +3399,8 @@ pub fn generate_dflash(
     request_seed: u64,
     reasoning_effort: Option<&str>,
     enable_thinking: bool,
+    // The caller's route is `Qwen4Spec`: the load is a Qwen4 model.
+    is_qwen4: bool,
     // Returns false in exactly one case: the request does not fit the loaded
     // speculator's reported ctx capacity (draft-side structures are capped at
     // load — see DEFAULT_DFLASH_CTX_CAP) — and NO output/events were emitted,
@@ -3488,10 +3490,6 @@ pub fn generate_dflash(
     // DFlash is single-turn by construction — `seq_pos` is reset to 0
     // below before seed_target_hidden_from_prompt runs — so we never
     // need to guard on `seq_pos == 0` here.
-    let is_qwen4 = m
-        .state
-        .as_deref()
-        .is_some_and(|state| state.arch_key() == "qwen4");
     // LFM2.5 (arch_id 11) REQUIRES its embedded Jinja chat_template — the
     // hand-rolled Plain ChatML path omits LFM2's `<|startoftext|>` BOS and
     // produces garbage (Plain only if the .hfq carries no template, e.g. an

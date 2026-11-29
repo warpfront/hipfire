@@ -2820,6 +2820,12 @@ pub fn is_vmm_batch_request_eligible(
     continuous_batch_size: usize,
     serve_continuous_batch: bool,
 ) -> bool {
+    if !serve_continuous_batch || continuous_batch_size <= 1 {
+        return false;
+    }
+    if let Some(route) = engine_lanes_route(m) {
+        return engine_lane_request_eligible(msg, m, route);
+    }
     let staged = qwen4_lanes_staged(m)
         || gemma4_engine_lanes_staged(m)
         || m.state.as_ref().is_some_and(|s| {
@@ -2827,27 +2833,7 @@ pub fn is_vmm_batch_request_eligible(
                 .downcast_ref::<hipfire_arch_qwen35::Qwen35Bundle>()
                 .is_some_and(|b| b.vmm_store.is_some())
         });
-    if !staged || !serve_continuous_batch || continuous_batch_size <= 1 {
-        return false;
-    }
-    let has_image = hipfire_engine::prompt::wire_has_image(msg);
-    let has_tools = msg
-        .get("tools")
-        .and_then(|v| v.as_array())
-        .is_some_and(|a| !a.is_empty());
-    let jinja = m.chat_template.is_some();
-    let shape_ok = if jinja {
-        batch_messages_are_text_chat(msg)
-    } else {
-        batch_messages_are_single_user(msg)
-    };
-    let stop_ok = hipfire_runtime::stop_sequence::parse_stop_field(msg.get("stop")).is_ok();
-    // Token logprob envelopes are emitted by the singleton sampler only.
-    let logprobs = msg
-        .get("logprobs")
-        .and_then(|v| v.as_bool())
-        .unwrap_or(false);
-    if !shape_ok || has_tools || has_image || !stop_ok || logprobs {
+    if !staged || !lane_request_shape_ok(msg, m) {
         return false;
     }
     // Flash-Next fn-lanes hold EOS and stops inactive below `min_tokens` (the
@@ -2857,13 +2843,7 @@ pub fn is_vmm_batch_request_eligible(
     if m.qwen4().is_none() && request_sets_min_tokens(msg) {
         return false;
     }
-    if m.kv_adaptive.is_some() {
-        return false;
-    }
     if !lane_batch_topology_supported(qwen4_lanes_staged(m), m.pp, m.ep.is_some()) {
-        return false;
-    }
-    if msg.get("budget_alert_at_tok").is_some() || msg.get("budget_alert_text").is_some() {
         return false;
     }
     let sampling = resolve_batch_sampling(msg, m);
@@ -2883,6 +2863,66 @@ pub fn is_vmm_batch_request_eligible(
         return qwen4_lane_sampling_admits(msg, &sampling, store_sampled);
     }
     sampling.temp <= 0.0 || vmm_sampled_lane(msg, m, &sampling).is_some()
+}
+
+/// The request checks every lane route shares: a text chat without tools,
+/// images, logprobs, budget alerts or an invalid stop, on a load without
+/// adaptive KV.
+fn lane_request_shape_ok(msg: &serde_json::Value, m: &LoadedModel) -> bool {
+    let has_image = hipfire_engine::prompt::wire_has_image(msg);
+    let has_tools = msg
+        .get("tools")
+        .and_then(|v| v.as_array())
+        .is_some_and(|a| !a.is_empty());
+    let jinja = m.chat_template.is_some();
+    let shape_ok = if jinja {
+        batch_messages_are_text_chat(msg)
+    } else {
+        batch_messages_are_single_user(msg)
+    };
+    let stop_ok = hipfire_runtime::stop_sequence::parse_stop_field(msg.get("stop")).is_ok();
+    // Token logprob envelopes are emitted by the singleton sampler only.
+    let logprobs = msg
+        .get("logprobs")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+    shape_ok
+        && !has_tools
+        && !has_image
+        && stop_ok
+        && !logprobs
+        && m.kv_adaptive.is_none()
+        && msg.get("budget_alert_at_tok").is_none()
+        && msg.get("budget_alert_text").is_none()
+}
+
+/// [`is_vmm_batch_request_eligible`] on the engine's lanes
+/// ([`engine_lanes_route`]): the model's lane facts come through
+/// `ArchModel`, so an engine arrival reaches no bundle downcast. Gemma 4
+/// lanes refuse `min_tokens` and stop sequences, as its singleton route
+/// does, and take sampled requests only when the lanes are sampled; Qwen4
+/// lanes admit as [`qwen4_lane_sampling_admits`].
+fn engine_lane_request_eligible(
+    msg: &serde_json::Value,
+    m: &LoadedModel,
+    route: GenerationRoute,
+) -> bool {
+    let Some(sampled) = m.state.as_deref().and_then(|s| s.engine_lanes_sampled()) else {
+        return false;
+    };
+    let qwen4 = route == GenerationRoute::Qwen4Ar;
+    if !lane_request_shape_ok(msg, m) || !lane_batch_topology_supported(qwen4, m.pp, m.ep.is_some())
+    {
+        return false;
+    }
+    let sampling = resolve_batch_sampling(msg, m);
+    if qwen4 {
+        return qwen4_lane_sampling_admits(msg, &sampling, sampled);
+    }
+    !request_sets_min_tokens(msg)
+        && (sampling.temp <= 0.0 || sampled)
+        && hipfire_runtime::stop_sequence::parse_stop_field(msg.get("stop"))
+            .is_ok_and(|stop| stop.is_empty())
 }
 
 /// Daemon: the VMM route serves this model (params parsed at load and
@@ -2973,13 +3013,7 @@ fn qwen4_lone_request_takes_lane_for(msg: &serde_json::Value, m: &LoadedModel) -
 /// arrives. Native-MTP lanes run the native MTP drafter's windows and Gemma 4
 /// lanes the EAGLE drafter's; DFlash2 requests verify on the resident state.
 pub fn engine_lanes_route(m: &LoadedModel) -> Option<GenerationRoute> {
-    if !m
-        .state
-        .as_deref()
-        .is_some_and(|state| state.engine_lanes_staged())
-    {
-        return None;
-    }
+    m.state.as_deref()?.engine_lanes_sampled()?;
     let route = batch_generation_route(&serde_json::Value::Null, m, None);
     crate::engine::runs_on_engine(route).then_some(route)
 }

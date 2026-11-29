@@ -59,6 +59,7 @@ ARCH_KEYS = [
     "dots_ocr",
     "gemma4",
     "muse_glimmer",
+    "qwen4",
 ]
 
 _ALT = "|".join(re.escape(k) for k in ARCH_KEYS)

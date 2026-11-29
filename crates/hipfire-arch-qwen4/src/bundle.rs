@@ -6774,8 +6774,9 @@ impl hipfire_runtime::arch_model::ArchModel for Qwen4Bundle {
         self.ple_serving_guard()
     }
 
-    fn engine_lanes_staged(&self) -> bool {
-        self.lane_topology() == "single" && self.lanes().is_some()
+    fn engine_lanes_sampled(&self) -> Option<bool> {
+        let lanes = self.lanes().filter(|_| self.lane_topology() == "single")?;
+        Some(lanes.sampled())
     }
 
     fn pipeline_mesh(&self) -> bool {
