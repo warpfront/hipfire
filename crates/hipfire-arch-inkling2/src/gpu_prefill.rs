@@ -143,6 +143,25 @@ extern "C" __global__ void ink_pf_kv_commit_f16(
     vc.p[h][dst] = vs[src];
 }
 
+struct Planes8Bytes { unsigned char* p[8]; };
+extern "C" __global__ void ink_pf_kv_commit_q8(
+    const unsigned char* __restrict__ ks, const unsigned char* __restrict__ vs,
+    Planes8Bytes kc, Planes8Bytes vc,
+    int rows, int first_row, int pos0, int ring_rows, int row_bytes)
+{
+    const int idx = (int)(blockIdx.x * 256 + threadIdx.x);
+    const int plane_bytes = 8 * row_bytes;
+    if (idx >= (rows - first_row) * plane_bytes) return;
+    const int r = first_row + idx / plane_bytes;
+    const int rem = idx - (r - first_row) * plane_bytes;
+    const int h = rem / row_bytes;
+    const int b = rem - h * row_bytes;
+    const size_t src = ((size_t)h * rows + r) * row_bytes + b;
+    const size_t dst = (size_t)((pos0 + r) % ring_rows) * row_bytes + b;
+    kc.p[h][dst] = ks[src];
+    vc.p[h][dst] = vs[src];
+}
+
 // `rotate_x_mq_awq_topk` over `slots` (token, rank) rows: row s reads token
 // row s / top_k of x_in and expert ids[s]. Same arithmetic per row.
 extern "C" __launch_bounds__(32, 16)
@@ -336,9 +355,10 @@ __global__ void ink_pf_rotate_awq_slots_i8(
 }
 "#;
 
-const PF_SYMBOLS: [&str; 4] = [
+const PF_SYMBOLS: [&str; 5] = [
     "ink_pf_gemv_f32_rows",
     "ink_pf_kv_commit_f16",
+    "ink_pf_kv_commit_q8",
     "ink_pf_rotate_awq_slots",
     "ink_pf_rotate_awq_slots_i8",
 ];
@@ -606,19 +626,28 @@ pub const PREFILL_ROUTES_DEFAULT: PrefillRoutes = PrefillRoutes {
     experts: PrefillActTier::A8,
 };
 
-/// Whether [`forward_prefill_gpu`] runs the blocked path for this load: gfx1201/gfx1100/gfx1151,
-/// typed-XTS layout (symmetric qt44 + AWQ sidecars, F16 router), Mini geometry,
-/// F16 KV, and the load's [`PrefillScratch`]. Packed KV keeps the scalar prefill.
+/// KV encodings admitted to the blocked prefill body. F16 keeps every qualified
+/// gfx11/gfx12 route; Q8 is exact-gfx1100 only in this phase.
+pub(crate) fn blocked_prefill_kv_supported(kv_mode: Inkling2KvMode, gpu: &Gpu) -> bool {
+    match kv_mode {
+        Inkling2KvMode::F16 => true,
+        Inkling2KvMode::Q8 => gpu.arch_caps.is_gfx1100(),
+        _ => false,
+    }
+}
+
+/// Whether [`forward_prefill_gpu`] runs the blocked path for this load: a
+/// qualified gfx11/gfx12 device, typed-XTS layout, Mini geometry, an admitted
+/// KV encoding, and the load's [`PrefillScratch`].
 pub fn prefill_supported(bundle: &Inkling2Bundle, gpu: &Gpu) -> bool {
     let cfg = &bundle.config;
     let Some(gw) = bundle.gpu_weights.as_ref() else {
         return false;
     };
     prefill_geometry_supported(cfg, gpu)
-        && bundle
-            .gpu_state
-            .as_ref()
-            .is_some_and(|s| s.kv_mode == Inkling2KvMode::F16 && s.prefill_scratch.is_some())
+        && bundle.gpu_state.as_ref().is_some_and(|s| {
+            blocked_prefill_kv_supported(s.kv_mode, gpu) && s.prefill_scratch.is_some()
+        })
         && gw.xts_routes.as_ref().is_some_and(|c| c.prefill.is_some())
         && !gw.layers.is_empty()
         && gw
@@ -919,6 +948,15 @@ pub fn forward_decode_gpu(
     token_id: u32,
     pos: usize,
 ) -> Result<Vec<f32>, String> {
+    let packed = bundle
+        .gpu_state
+        .as_ref()
+        .is_some_and(|s| s.kv_mode != Inkling2KvMode::F16);
+    if packed {
+        // Packed KV keeps the scalar decode path even when multi-row prefill is
+        // admitted. The blocked one-row body and frozen/graph routes are F16-only.
+        return crate::gpu_forward::forward_token_gpu(bundle, gpu, token_id, pos);
+    }
     let mut logits = Vec::new();
     forward_prefill_gpu(
         bundle,
@@ -950,6 +988,50 @@ pub fn forward_prefill_gpu_with(
     if block_rows == 0 {
         return Err("inkling2 prefill: block_rows must be > 0".into());
     }
+    let packed = bundle
+        .gpu_state
+        .as_ref()
+        .is_some_and(|s| s.kv_mode != Inkling2KvMode::F16);
+    if packed && mode == PrefillMode::BLOCKED {
+        // The blocked packed kernel is multi-row only. Keep singleton calls and
+        // a one-row tail on the scalar packed path, including score sinks.
+        if ids.len() == 1 {
+            return scalar_prefill(bundle, gpu, ids, start_pos, logits);
+        }
+        if ids.len() > block_rows && ids.len() % block_rows == 1 {
+            if trace.is_some() {
+                return Err(
+                    "inkling2 prefill: packed tail peel cannot populate visit trace".into(),
+                );
+            }
+            match &mut logits {
+                PrefillLogits::Rows { from, sink } => {
+                    scalar_prefill(
+                        bundle,
+                        gpu,
+                        &ids[..1],
+                        start_pos,
+                        PrefillLogits::Rows {
+                            from: *from,
+                            sink: &mut |pos, row| sink(pos, row),
+                        },
+                    )?;
+                }
+                _ => scalar_prefill(bundle, gpu, &ids[..1], start_pos, PrefillLogits::None)?,
+            }
+            return forward_prefill_gpu_with(
+                bundle,
+                gpu,
+                &ids[1..],
+                start_pos + 1,
+                logits,
+                mode,
+                routes,
+                block_rows,
+                trace,
+            );
+        }
+    }
     if (mode.gemm || mode.grouped || mode.blocked_attn) && !blocked_prefill_arch(&gpu.arch_caps) {
         return Err(format!(
             "inkling2 prefill: blocked sites are not available on {}",
@@ -969,9 +1051,16 @@ pub fn forward_prefill_gpu_with(
         .gpu_state
         .as_mut()
         .ok_or("inkling2 prefill: no gpu state")?;
-    if gs.kv_mode != Inkling2KvMode::F16 {
+    if !blocked_prefill_kv_supported(gs.kv_mode, gpu) {
+        return Err(format!(
+            "inkling2 prefill: blocked {} KV is not admitted on {}",
+            gs.kv_mode.name(),
+            gpu.arch
+        ));
+    }
+    if gs.kv_mode != Inkling2KvMode::F16 && mode.blocked_attn && mode != PrefillMode::BLOCKED {
         return Err(
-            "inkling2 prefill: the blocked host is F16-only; use scalar prefill for Q8/Q4".into(),
+            "inkling2 prefill: packed KV supports only the full blocked attention route".into(),
         );
     }
     if gw.layers.iter().any(|l| l.xts.is_none()) {
@@ -998,8 +1087,12 @@ pub fn forward_prefill_gpu_with(
         t.clear();
         t.resize(cfg.loop_cfg.n_slot(), Vec::new());
     }
+    let kv_mode = gs.kv_mode;
     let r = (|| {
         ensure_kernels(gpu)?;
+        if kv_mode == Inkling2KvMode::Q8 {
+            crate::gpu_forward::ensure_q8_kernels(gpu)?;
+        }
         ensure_pf_kernels(gpu)?;
         let saved = pin_dense_route(gpu, routes.dense);
         // Ordinary prefill intent: the quantized dense arms admit every block row
@@ -2204,21 +2297,26 @@ fn visit_body(
     if c.mode.blocked_attn && c.frozen.is_none() {
         check_pre_block_tags(gs, visit, swa, p)?;
     }
-    let plane = nkv * n * hd;
+    let packed = gs.kv_mode != Inkling2KvMode::F16;
+    let row_bytes = gs.kv_mode.kv_row_bytes(hd);
     let staged = if c.mode.blocked_attn && !one_row {
+        let dtype = if packed { DType::Q8_0 } else { DType::F16 };
+        let bytes = nkv * n * row_bytes;
         Some((
-            ar.alloc(gpu, &[plane], DType::F16, "k_stage")?,
-            ar.alloc(gpu, &[plane], DType::F16, "v_stage")?,
+            ar.alloc(gpu, &[bytes], dtype, "k_stage")?,
+            ar.alloc(gpu, &[bytes], dtype, "v_stage")?,
         ))
     } else {
         None
     };
-    let kv_f32 = if c.mode.blocked_attn {
+    let kv_f32 = if c.mode.blocked_attn && !packed {
         None
     } else {
         Some((ar.f32(gpu, n * ekv, "k_conv")?, ar.f32(gpu, n * ekv, "vc")?))
     };
-    let kv16 = if one_row {
+    let kv16 = if packed {
+        None
+    } else if one_row {
         // Frozen decode passes the plane BASES: the device forms the slot.
         let slot = if c.frozen.is_some() {
             0
@@ -2247,7 +2345,7 @@ fn visit_body(
         && (0..nkv).any(|h| {
             [&gs.k_cache[visit], &gs.v_cache[visit]]
                 .iter()
-                .any(|c| c.get(h).is_none_or(|t| t.buf.size() < ring * hd * 2))
+                .any(|c| c.get(h).is_none_or(|t| t.buf.size() < ring * row_bytes))
         })
     {
         return Err(format!("inkling2 prefill: visit {visit} KV cache planes"));
@@ -2295,6 +2393,35 @@ fn visit_body(
         },
         "attention epilogue",
     )?;
+    if packed && c.mode.blocked_attn && c.frozen.is_none() {
+        let (k_conv, vc) = kv_f32.expect("packed blocked prefill has F32 K/V rows");
+        if one_row {
+            crate::gpu_forward::launch_kv_write_q8_batched(
+                gpu,
+                ar.get(k_conv),
+                ar.get(vc),
+                &gs.k_cache[visit],
+                &gs.v_cache[visit],
+                swa_slot(p, ring),
+                row_bytes,
+            )?;
+        } else {
+            let planes = |t: T| {
+                (0..nkv)
+                    .map(|h| ar.get(t).sub_offset(h * n * row_bytes, n * row_bytes))
+                    .collect::<Vec<_>>()
+            };
+            crate::gpu_forward::launch_kv_write_q8_rows(
+                gpu,
+                ar.get(k_conv),
+                ar.get(vc),
+                &planes(staged.expect("packed blocked prefill has staging").0),
+                &planes(staged.expect("packed blocked prefill has staging").1),
+                n,
+                row_bytes,
+            )?;
+        }
+    }
     if one_row && c.frozen.is_none() {
         kv_tags(gs.live()?, visit, p, 1);
     }
@@ -2656,18 +2783,32 @@ fn attn_row_exact(
             ),
             "rel_bias",
         )?;
-        for h in 0..nkv {
-            let src_k = view(ar.get(k_conv), i * ekv + h * hd, &[hd])?;
-            let dst_k = gs.k_cache[visit][h].sub_offset(wpos * hd, hd);
-            hip(
-                gpu.convert_f32_to_f16_into(&src_k, &dst_k, hd),
-                "k cache write",
-            )?;
-            let src_v = view(ar.get(vc), i * ekv + h * hd, &[hd])?;
-            let dst_v = gs.v_cache[visit][h].sub_offset(wpos * hd, hd);
-            hip(
-                gpu.convert_f32_to_f16_into(&src_v, &dst_v, hd),
-                "v cache write",
+        if gs.kv_mode == Inkling2KvMode::F16 {
+            for h in 0..nkv {
+                let src_k = view(ar.get(k_conv), i * ekv + h * hd, &[hd])?;
+                let dst_k = gs.k_cache[visit][h].sub_offset(wpos * hd, hd);
+                hip(
+                    gpu.convert_f32_to_f16_into(&src_k, &dst_k, hd),
+                    "k cache write",
+                )?;
+                let src_v = view(ar.get(vc), i * ekv + h * hd, &[hd])?;
+                let dst_v = gs.v_cache[visit][h].sub_offset(wpos * hd, hd);
+                hip(
+                    gpu.convert_f32_to_f16_into(&src_v, &dst_v, hd),
+                    "v cache write",
+                )?;
+            }
+        } else {
+            let src_k = view(ar.get(k_conv), i * ekv, &[ekv])?;
+            let src_v = view(ar.get(vc), i * ekv, &[ekv])?;
+            crate::gpu_forward::launch_kv_write_q8_batched(
+                gpu,
+                &src_k,
+                &src_v,
+                &gs.k_cache[visit],
+                &gs.v_cache[visit],
+                wpos,
+                gs.kv_mode.kv_row_bytes(hd),
             )?;
         }
         gs.visit_cap[visit] = pos + 1;
@@ -2762,17 +2903,26 @@ fn kv_commit(
     b.push_i32(first as i32);
     b.push_i32(p as i32);
     b.push_i32(ring as i32);
+    let (symbol, row_bytes) = match gs.kv_mode {
+        Inkling2KvMode::F16 => ("ink_pf_kv_commit_f16", cfg.head_dim * 2),
+        Inkling2KvMode::Q8 => {
+            b.push_i32(gs.kv_mode.kv_row_bytes(cfg.head_dim) as i32);
+            ("ink_pf_kv_commit_q8", gs.kv_mode.kv_row_bytes(cfg.head_dim))
+        }
+        _ => {
+            return Err(
+                "inkling2 prefill: packed commit is not implemented for this KV mode".into(),
+            )
+        }
+    };
+    let bytes = (n - first)
+        .checked_mul(nkv)
+        .and_then(|v| v.checked_mul(row_bytes))
+        .ok_or("inkling2 prefill: kv commit extent overflows")?;
     launch(
         gpu,
-        "ink_pf_kv_commit_f16",
-        [
-            grid_u32(
-                ((n - first) * nkv * cfg.head_dim).div_ceil(256),
-                "kv commit",
-            )?,
-            1,
-            1,
-        ],
+        symbol,
+        [grid_u32(bytes.div_ceil(256), "kv commit")?, 1, 1],
         [256, 1, 1],
         0,
         b,
@@ -2815,23 +2965,28 @@ fn attn_blocked(
 ) -> Result<(), String> {
     let ring = gs.visit_rows[visit];
     let window = if swa { ring } else { 0 };
+    let a = Inkling2PrefillAttn {
+        q: ar.get(q),
+        rel: ar.get(r),
+        sinks: ar.get(sinks),
+        table: &layer.rel_table,
+        k_cache: &gs.k_cache[visit],
+        v_cache: &gs.v_cache[visit],
+        k_stage: ar.get(staged.0),
+        v_stage: ar.get(staged.1),
+        out: ar.get(attn_heads),
+        rows: n,
+        pos0: p,
+        window,
+        ring_rows: ring,
+        n_extent: cfg.n_extent,
+    };
     hip(
-        gpu.inkling2_attn_prefill_fa2(&Inkling2PrefillAttn {
-            q: ar.get(q),
-            rel: ar.get(r),
-            sinks: ar.get(sinks),
-            table: &layer.rel_table,
-            k_cache: &gs.k_cache[visit],
-            v_cache: &gs.v_cache[visit],
-            k_stage: ar.get(staged.0),
-            v_stage: ar.get(staged.1),
-            out: ar.get(attn_heads),
-            rows: n,
-            pos0: p,
-            window,
-            ring_rows: ring,
-            n_extent: cfg.n_extent,
-        }),
+        if gs.kv_mode == Inkling2KvMode::Q8 {
+            gpu.inkling2_attn_prefill_fa2_q8(&a)
+        } else {
+            gpu.inkling2_attn_prefill_fa2(&a)
+        },
         "attn prefill",
     )?;
     kv_commit(gpu, cfg, gs, ar, visit, p, n, staged)

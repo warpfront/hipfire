@@ -60,6 +60,11 @@ pub const INKLING2_ATTN_PREFILL_GFX11_MODULE: &str = "inkling2_attention_prefill
 pub const INKLING2_ATTN_PREFILL_GFX11_HIP_SRC: &str =
     include_str!("../../../kernels/src/inkling2_attn_fa2_prefill.gfx11.hip");
 pub const INKLING2_ATTN_PREFILL_GFX11_SYMBOL: &str = "inkling2_attn_fa2_prefill_gfx11";
+/// Developer-only packed-Q8 gfx1100 module, source and symbol.
+pub const INKLING2_ATTN_PREFILL_Q8_GFX1100_MODULE: &str = "inkling2_attention_prefill_q8_gfx1100";
+pub const INKLING2_ATTN_PREFILL_Q8_GFX1100_HIP_SRC: &str =
+    include_str!("../../../kernels/src/inkling2_attn_fa2_prefill_q8.gfx1100.hip");
+pub const INKLING2_ATTN_PREFILL_Q8_GFX1100_SYMBOL: &str = "inkling2_attn_fa2_prefill_q8_gfx1100";
 /// gfx1201 symbol.
 pub const INKLING2_ATTN_PREFILL_GFX1201_SYMBOL: &str = "inkling2_attn_fa2_prefill_gfx1201";
 
@@ -439,10 +444,12 @@ pub struct Inkling2PrefillAttn<'a> {
     pub sinks: &'a GpuTensor,
     /// F32 `[16, n_extent]` relative table.
     pub table: &'a GpuTensor,
-    /// The visit's eight F16 `[ring_rows, 128]` K and V cache head planes.
+    /// The visit's eight K and V cache head planes. F16 uses `[ring_rows, 128]`;
+    /// the packed-Q8 launcher uses 136-byte records.
     pub k_cache: &'a [GpuTensor],
     pub v_cache: &'a [GpuTensor],
-    /// The block's F16 keys and values, `[8, rows, 128]` (head-major planes).
+    /// The block's head-major K/V staging planes, F16 or packed Q8 according
+    /// to the selected launcher.
     pub k_stage: &'a GpuTensor,
     pub v_stage: &'a GpuTensor,
     /// F32 `[rows, 24, 128]`.
@@ -463,14 +470,6 @@ impl Gpu {
     /// gfx1201, gfx1100 and gfx1151 (exact targets: the gfx1201 kernel, or the
     /// separate gfx11 module on the other two).
     pub fn inkling2_attn_prefill_fa2(&mut self, a: &Inkling2PrefillAttn<'_>) -> HipResult<()> {
-        self.bind_thread()?;
-        let (h, kvh, d, nrel) = (
-            INKLING2_ATTN_HEADS,
-            INKLING2_ATTN_KV_HEADS,
-            INKLING2_ATTN_HEAD_DIM,
-            INKLING2_ATTN_PREFILL_REL,
-        );
-        let bad = |m: String| Err(HipError::new(0, &format!("inkling2_attn_prefill_fa2: {m}")));
         let (module, src, symbol) = if self.arch_caps.is_gfx1201() {
             (
                 INKLING2_ATTN_PREFILL_MODULE,
@@ -484,11 +483,66 @@ impl Gpu {
                 INKLING2_ATTN_PREFILL_GFX11_SYMBOL,
             )
         } else {
-            return bad(format!(
-                "gfx1201, gfx1100 and gfx1151 only, not {}",
-                self.arch
+            return Err(HipError::new(
+                0,
+                &format!(
+                    "inkling2_attn_prefill_fa2: gfx1201, gfx1100 and gfx1151 only, not {}",
+                    self.arch
+                ),
             ));
         };
+        self.inkling2_attn_prefill_fa2_impl(
+            a,
+            module,
+            src,
+            symbol,
+            INKLING2_ATTN_HEAD_DIM * 2,
+            crate::DType::F16,
+            "inkling2_attn_prefill_fa2",
+        )
+    }
+
+    /// Developer-only packed-Q8 blocked prefill attention on exact gfx1100.
+    pub fn inkling2_attn_prefill_fa2_q8(&mut self, a: &Inkling2PrefillAttn<'_>) -> HipResult<()> {
+        if !self.arch_caps.is_gfx1100() {
+            return Err(HipError::new(
+                0,
+                &format!(
+                    "inkling2_attn_prefill_fa2_q8: gfx1100 only, not {}",
+                    self.arch
+                ),
+            ));
+        }
+        self.inkling2_attn_prefill_fa2_impl(
+            a,
+            INKLING2_ATTN_PREFILL_Q8_GFX1100_MODULE,
+            INKLING2_ATTN_PREFILL_Q8_GFX1100_HIP_SRC,
+            INKLING2_ATTN_PREFILL_Q8_GFX1100_SYMBOL,
+            136,
+            crate::DType::Q8_0,
+            "inkling2_attn_prefill_fa2_q8",
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn inkling2_attn_prefill_fa2_impl(
+        &mut self,
+        a: &Inkling2PrefillAttn<'_>,
+        module: &'static str,
+        src: &'static str,
+        symbol: &'static str,
+        row_bytes: usize,
+        dtype: crate::DType,
+        name: &'static str,
+    ) -> HipResult<()> {
+        self.bind_thread()?;
+        let (h, kvh, d, nrel) = (
+            INKLING2_ATTN_HEADS,
+            INKLING2_ATTN_KV_HEADS,
+            INKLING2_ATTN_HEAD_DIM,
+            INKLING2_ATTN_PREFILL_REL,
+        );
+        let bad = |m: String| Err(HipError::new(0, &format!("{name}: {m}")));
         if a.k_cache.len() != kvh || a.v_cache.len() != kvh {
             return bad("need 8 K and 8 V head planes".into());
         }
@@ -514,21 +568,36 @@ impl Gpu {
                 a.window, a.ring_rows
             ));
         }
-        let f32_len = |t: &GpuTensor| t.buf.size() / 4;
-        let plane = a.rows * d * 2;
-        if f32_len(a.q) < a.rows * h * d
+        let f32_len = |t: &GpuTensor| t.byte_size() / 4;
+        let plane = a
+            .rows
+            .checked_mul(row_bytes)
+            .ok_or_else(|| HipError::new(0, &format!("{name}: stage extent overflows")))?;
+        let cache_bytes = a
+            .ring_rows
+            .checked_mul(row_bytes)
+            .ok_or_else(|| HipError::new(0, &format!("{name}: cache extent overflows")))?;
+        if a.q.dtype != crate::DType::F32
+            || a.out.dtype != crate::DType::F32
+            || a.rel.dtype != crate::DType::F32
+            || a.sinks.dtype != crate::DType::F32
+            || a.table.dtype != crate::DType::F32
+            || f32_len(a.q) < a.rows * h * d
             || f32_len(a.out) < a.rows * h * d
             || f32_len(a.rel) < a.rows * h * nrel
             || f32_len(a.sinks) < a.rows * h
             || f32_len(a.table) < nrel * a.n_extent
+            || a.k_stage.dtype != dtype
+            || a.v_stage.dtype != dtype
+            || a.k_stage.byte_size() < kvh * plane
+            || a.v_stage.byte_size() < kvh * plane
             || a.k_stage.buf.size() < kvh * plane
             || a.v_stage.buf.size() < kvh * plane
-            || a.k_cache
-                .iter()
-                .chain(a.v_cache.iter())
-                .any(|t| t.buf.size() < a.ring_rows * d * 2)
+            || a.k_cache.iter().chain(a.v_cache.iter()).any(|t| {
+                t.dtype != dtype || t.byte_size() < cache_bytes || t.buf.size() < cache_bytes
+            })
         {
-            return bad("operand too small".into());
+            return bad("operand dtype or extent is invalid".into());
         }
         self.ensure_kernel(module, src, symbol)?;
         let planes = |ts: &[GpuTensor]| {

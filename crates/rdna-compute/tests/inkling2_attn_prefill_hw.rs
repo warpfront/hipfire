@@ -30,7 +30,7 @@ use rdna_compute::inkling2_attention::{
     inkling2_attn_fa2_splits, Fa2Bias, INKLING2_ATTN_MAX_SPLITS,
 };
 use rdna_compute::inkling2_attention_prefill::Inkling2PrefillAttn;
-use rdna_compute::{DType, Gpu};
+use rdna_compute::{DType, Gpu, GpuTensor};
 
 const H: usize = 24;
 const KVH: usize = 8;
@@ -283,6 +283,176 @@ fn case(
     worst
 }
 
+/// Inkling Q8_0 record bytes and the F16 values the FA2 kernel consumes.
+fn q8(v: &[f32]) -> (Vec<u8>, Vec<f32>) {
+    assert!(v.len() % 32 == 0);
+    let mut bytes = Vec::with_capacity(v.len() / 32 * 34);
+    let mut decoded = Vec::with_capacity(v.len());
+    for group in v.chunks_exact(32) {
+        let amax = group.iter().fold(0.0f32, |m, &x| m.max(x.abs()));
+        let inv = if amax > 0.0 { 127.0 / amax } else { 0.0 };
+        let scale = if amax > 0.0 { amax / 127.0 } else { 1.0 };
+        let scale_bits = half::f16::from_f32(scale).to_bits();
+        bytes.extend_from_slice(&scale_bits.to_le_bytes());
+        let scale_f = half::f16::from_bits(scale_bits).to_f32();
+        for &x in group {
+            let q = (x * inv).round().clamp(-127.0, 127.0) as i8;
+            bytes.push(q as u8);
+            decoded.push(half::f16::from_f32(scale_f * q as f32).to_f32());
+        }
+    }
+    (bytes, decoded)
+}
+
+fn upload_q8(gpu: &mut Gpu, bytes: &[u8]) -> GpuTensor {
+    let mut t = gpu.upload_raw(bytes, &[bytes.len()]).unwrap();
+    t.dtype = DType::Q8_0;
+    t
+}
+
+fn case_q8(
+    gpu: &mut Gpu,
+    rows: usize,
+    pos0: usize,
+    window: usize,
+    all_rows: bool,
+    poison: bool,
+) -> f64 {
+    let ring = if window > 0 { window } else { 2112 };
+    let last = pos0 + rows - 1;
+    let mut r = Lcg(0x517c_c1b7 ^ (rows * 131 + pos0 * 7 + window) as u64);
+    let mut o = Ops {
+        q: r.vec(rows * H * D, 2.0),
+        rel: r.vec(rows * H * NREL, 1.0),
+        sinks: r.vec(rows * H, 1.0),
+        table: r.vec(NREL * EXT, 0.5),
+        kf: vec![],
+        vf: vec![],
+    };
+    let (mut kc, mut vc, mut ksb, mut vsb) = (vec![], vec![], vec![], vec![]);
+    let (mut kc_bytes, mut vc_bytes) = (vec![], vec![]);
+    for _ in 0..KVH {
+        let (kb, kr) = q8(&r.vec((last + 1) * D, 1.0));
+        let (vb, vr) = q8(&r.vec((last + 1) * D, 1.0));
+        let mut kcb = vec![0xffu8; ring * 136];
+        let mut vcb = vec![0xffu8; ring * 136];
+        if !poison {
+            kcb.fill(0);
+            vcb.fill(0);
+        }
+        let lo = if window > 0 {
+            pos0.saturating_sub(window)
+        } else {
+            0
+        };
+        for j in lo..pos0 {
+            let s = (j % ring) * 136;
+            kcb[s..s + 136].copy_from_slice(&kb[j * 136..(j + 1) * 136]);
+            vcb[s..s + 136].copy_from_slice(&vb[j * 136..(j + 1) * 136]);
+        }
+        kc.push(upload_q8(gpu, &kcb));
+        vc.push(upload_q8(gpu, &vcb));
+        kc_bytes.push(kcb);
+        vc_bytes.push(vcb);
+        ksb.extend_from_slice(&kb[pos0 * 136..]);
+        vsb.extend_from_slice(&vb[pos0 * 136..]);
+        o.kf.push(kr);
+        o.vf.push(vr);
+    }
+    let sentinel = vec![f32::from_bits(SENTINEL); (rows + 1) * H * D];
+    let a = Inkling2PrefillAttn {
+        q: &gpu.upload_f32(&o.q, &[rows, H, D]).unwrap(),
+        rel: &gpu.upload_f32(&o.rel, &[rows, H, NREL]).unwrap(),
+        sinks: &gpu.upload_f32(&o.sinks, &[rows, H]).unwrap(),
+        table: &gpu.upload_f32(&o.table, &[NREL, EXT]).unwrap(),
+        k_cache: &kc,
+        v_cache: &vc,
+        k_stage: &upload_q8(gpu, &ksb),
+        v_stage: &upload_q8(gpu, &vsb),
+        out: &gpu.upload_f32(&sentinel, &[sentinel.len()]).unwrap(),
+        rows,
+        pos0,
+        window,
+        ring_rows: ring,
+        n_extent: EXT,
+    };
+    let ctx = format!("q8 rows {rows} pos0 {pos0} window {window}");
+    gpu.inkling2_attn_prefill_fa2_q8(&a).unwrap();
+    let to_f32 = |b: &[u8]| -> Vec<f32> {
+        b.chunks_exact(4)
+            .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+            .collect()
+    };
+    let got_all = to_f32(&gpu.download_raw_bytes(a.out).unwrap());
+    let got = &got_all[..rows * H * D];
+    assert!(
+        got_all[rows * H * D..]
+            .iter()
+            .all(|x| x.to_bits() == SENTINEL),
+        "{ctx}: output canary stomped"
+    );
+    assert!(
+        got.iter().all(|x| x.is_finite()),
+        "{ctx}: non-finite output"
+    );
+    for h in 0..KVH {
+        assert_eq!(
+            gpu.download_raw_bytes(&kc[h]).unwrap(),
+            kc_bytes[h],
+            "{ctx}: K cache plane {h} modified"
+        );
+        assert_eq!(
+            gpu.download_raw_bytes(&vc[h]).unwrap(),
+            vc_bytes[h],
+            "{ctx}: V cache plane {h} modified"
+        );
+    }
+    assert_eq!(
+        gpu.download_raw_bytes(a.k_stage).unwrap(),
+        ksb,
+        "{ctx}: K stage modified"
+    );
+    assert_eq!(
+        gpu.download_raw_bytes(a.v_stage).unwrap(),
+        vsb,
+        "{ctx}: V stage modified"
+    );
+    gpu.inkling2_attn_prefill_fa2_q8(&a).unwrap();
+    let again = to_f32(&gpu.download_raw_bytes(a.out).unwrap());
+    assert!(
+        got.iter()
+            .zip(&again[..rows * H * D])
+            .all(|(x, y)| x.to_bits() == y.to_bits()),
+        "{ctx}: not bitwise run to run"
+    );
+    let rows_s: Vec<usize> = if all_rows {
+        (0..rows).collect()
+    } else {
+        let mut v: Vec<usize> = [
+            0, 1, 15, 16, 31, 32, 63, 64, 65, 127, 255, 300, 447, 511, 1023, 1500,
+        ]
+        .into_iter()
+        .filter(|&i| i < rows)
+        .collect();
+        v.push(rows - 1);
+        v.dedup();
+        v
+    };
+    let mut worst = 0.0f64;
+    for &i in &rows_s {
+        let want = reference(&o, pos0, window, i);
+        for (k, w) in want.iter().enumerate() {
+            worst = worst.max((got[i * H * D + k] as f64 - w).abs());
+        }
+    }
+    eprintln!("{ctx}: max |q8 fa2 - f64| {worst:.2e} (bar {BAR:.0e})");
+    assert!(worst <= BAR, "{ctx}: {worst:.2e} > {BAR:.0e}");
+    for t in kc.into_iter().chain(vc) {
+        gpu.free_tensor(t).unwrap();
+    }
+    worst
+}
+
 fn card(accept: &[&str]) -> Option<Gpu> {
     let gpu = Gpu::init().expect("GPU required");
     if !accept.contains(&gpu.arch.as_str()) {
@@ -376,6 +546,31 @@ fn prefill_fa2_matches_f64_reference_gfx11() {
         worst = worst.max(case(&mut gpu, rows, pos0, window, false, true));
     }
     eprintln!("gfx11 prefill FA2 matrix: worst {worst:.2e} (bar {BAR:.0e})");
+}
+
+#[test]
+#[ignore = "requires gfx1100 and the HIP toolchain"]
+fn prefill_fa2_q8_matches_f64_reference_gfx1100() {
+    let Some(mut gpu) = card(&["gfx1100"]) else {
+        return;
+    };
+    let matrix = [
+        (1, 0, 1024),
+        (1, 1024, 1024),
+        (37, 1000, 1024),
+        (65, 1900, 1024),
+        (512, 1024, 1024),
+        (1024, 1024, 1024),
+        (1, 777, 0),
+        (70, 2040, 0),
+        (512, 0, 0),
+        (512, 1536, 0),
+    ];
+    let mut worst = 0.0f64;
+    for (rows, pos0, window) in matrix {
+        worst = worst.max(case_q8(&mut gpu, rows, pos0, window, false, true));
+    }
+    eprintln!("gfx1100 Q8 prefill FA2 matrix: worst {worst:.2e} (bar {BAR:.0e})");
 }
 
 // ---------------------------------------------------------------------------

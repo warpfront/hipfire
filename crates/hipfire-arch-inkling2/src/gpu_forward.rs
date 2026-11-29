@@ -183,17 +183,18 @@ extern "C" __global__ void inkling2_gf_kv_write_q8_batched(
     unsigned char* __restrict__ v2, unsigned char* __restrict__ v3,
     unsigned char* __restrict__ v4, unsigned char* __restrict__ v5,
     unsigned char* __restrict__ v6, unsigned char* __restrict__ v7,
-    int wpos, int row_bytes)
+    int row_base, int rows, int row_bytes)
 {
     int h = (int)blockIdx.x;
     int kv = (int)blockIdx.y;
+    int r = (int)blockIdx.z;
     int d = (int)threadIdx.x;
-    if (h >= 8 || d >= 128) return;
+    if (h >= 8 || r >= rows || d >= 128) return;
     int grp = d / 32, l = d % 32;
     unsigned char* ks[8] = {k0, k1, k2, k3, k4, k5, k6, k7};
     unsigned char* vs[8] = {v0, v1, v2, v3, v4, v5, v6, v7};
-    const float* src = (kv == 0 ? k_conv : vc) + (size_t)h * 128;
-    unsigned char* row = (kv == 0 ? ks[h] : vs[h]) + (size_t)wpos * (size_t)row_bytes;
+    const float* src = (kv == 0 ? k_conv : vc) + ((size_t)r * 8 + h) * 128;
+    unsigned char* row = (kv == 0 ? ks[h] : vs[h]) + (size_t)(row_base + r) * (size_t)row_bytes;
     float v = src[d];
     __shared__ float sh[128];
     sh[d] = fabsf(v);
@@ -847,7 +848,7 @@ pub(crate) fn ensure_kernels(gpu: &mut Gpu) -> Result<(), String> {
     Ok(())
 }
 
-fn ensure_q8_kernels(gpu: &mut Gpu) -> Result<(), String> {
+pub(crate) fn ensure_q8_kernels(gpu: &mut Gpu) -> Result<(), String> {
     gpu.ensure_kernel_public(
         INKLING2_GF_MODULE,
         INKLING2_GF_HIP_SRC,
@@ -967,35 +968,41 @@ fn launch_conv(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn launch_kv_write_q8_batched(
+fn launch_kv_write_q8(
     gpu: &mut Gpu,
     k_conv: &GpuTensor,
     vc: &GpuTensor,
     k_cache: &[GpuTensor],
     v_cache: &[GpuTensor],
-    wpos: usize,
+    row_base: usize,
+    rows: usize,
     row_bytes: usize,
 ) -> Result<(), String> {
     if k_cache.len() != 8 || v_cache.len() != 8 {
-        return Err("inkling2 gpu fwd: q8 kv write needs 8 K and 8 V caches".into());
+        return Err("inkling2 gpu fwd: q8 kv write needs 8 K and 8 V planes".into());
     }
-    if row_bytes != 136 {
+    if row_bytes != 136 || rows == 0 {
         return Err(format!(
-            "inkling2 gpu fwd: q8 row stride must be 136, got {row_bytes}"
+            "inkling2 gpu fwd: q8 row stride must be 136 and rows > 0, got {row_bytes}/{rows}"
         ));
     }
-    let src_bytes = 8 * 128 * 4;
+    let src_bytes = rows
+        .checked_mul(8 * 128 * 4)
+        .ok_or("inkling2 gpu fwd: q8 source extent overflows")?;
     if k_conv.dtype != DType::F32
         || vc.dtype != DType::F32
+        || k_conv.byte_size() < src_bytes
+        || vc.byte_size() < src_bytes
         || k_conv.buf.size() < src_bytes
         || vc.buf.size() < src_bytes
     {
-        return Err("inkling2 gpu fwd: q8 kv source bank must be F32 [8,128]".into());
+        return Err("inkling2 gpu fwd: q8 kv source bank must be F32 [rows,8,128]".into());
     }
-    let end = wpos
-        .checked_mul(row_bytes)
-        .and_then(|v| v.checked_add(row_bytes));
-    if i32::try_from(wpos).is_err()
+    let end = row_base
+        .checked_add(rows)
+        .and_then(|v| v.checked_mul(row_bytes));
+    if i32::try_from(row_base).is_err()
+        || i32::try_from(rows).is_err()
         || end.is_none_or(|v| {
             k_cache.iter().chain(v_cache.iter()).any(|t| {
                 t.dtype != DType::Q8_0
@@ -1005,7 +1012,7 @@ fn launch_kv_write_q8_batched(
             })
         })
     {
-        return Err("inkling2 gpu fwd: q8 cache extent or wpos is invalid".into());
+        return Err("inkling2 gpu fwd: q8 plane extent or row range is invalid".into());
     }
     let mut blob = KernargBlob::new();
     blob.push_ptr(k_conv.buf.as_ptr());
@@ -1016,17 +1023,44 @@ fn launch_kv_write_q8_batched(
     for t in v_cache {
         blob.push_ptr(t.buf.as_ptr());
     }
-    blob.push_i32(wpos as i32);
+    blob.push_i32(row_base as i32);
+    blob.push_i32(rows as i32);
     blob.push_i32(row_bytes as i32);
     blob.pad_to(16);
     gpu.launch_kernel_blob(
         "inkling2_gf_kv_write_q8_batched",
-        [8, 2, 1],
+        [8, 2, rows as u32],
         [128, 1, 1],
         128 * 4,
         blob.as_mut_slice(),
     )
     .map_err(|e| format!("inkling2 gpu fwd: q8 kv write launch: {e:?}"))
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn launch_kv_write_q8_batched(
+    gpu: &mut Gpu,
+    k_conv: &GpuTensor,
+    vc: &GpuTensor,
+    k_cache: &[GpuTensor],
+    v_cache: &[GpuTensor],
+    wpos: usize,
+    row_bytes: usize,
+) -> Result<(), String> {
+    launch_kv_write_q8(gpu, k_conv, vc, k_cache, v_cache, wpos, 1, row_bytes)
+}
+
+/// Quantize all rows of a blocked prefill into head-major Q8 staging planes.
+pub(crate) fn launch_kv_write_q8_rows(
+    gpu: &mut Gpu,
+    k_conv: &GpuTensor,
+    vc: &GpuTensor,
+    k_stage: &[GpuTensor],
+    v_stage: &[GpuTensor],
+    rows: usize,
+    row_bytes: usize,
+) -> Result<(), String> {
+    launch_kv_write_q8(gpu, k_conv, vc, k_stage, v_stage, 0, rows, row_bytes)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -3713,9 +3747,9 @@ mod tests {
         fwht4_lloyd4_dequantize_row, fwht4_lloyd4_quantize_row_f32, fwht_lloyd_attention_reference,
         fwht_lloyd_dequantize_row, fwht_lloyd_quantize_row_f32, head_view, launch_attn,
         launch_kv_write_fwht4_lloyd4_batched, launch_kv_write_fwht_lloyd_batched,
-        launch_kv_write_q4_batched, launch_kv_write_q8_batched, packed_cache_rows,
-        q4_quantize_row_f32, q8_dequantize_row, q8_quantize_row_f32, sub_buf, upload_pooled, view2,
-        Inkling2GpuState, Inkling2KvMode,
+        launch_kv_write_q4_batched, launch_kv_write_q8_batched, launch_kv_write_q8_rows,
+        packed_cache_rows, q4_quantize_row_f32, q8_dequantize_row, q8_quantize_row_f32, sub_buf,
+        upload_pooled, view2, Inkling2GpuState, Inkling2KvMode,
     };
     use hip_bridge::DeviceBuffer;
     use hipfire_runtime::weight_backend::dequantize_weight_to_f32 as q4_decode;
@@ -5079,6 +5113,65 @@ mod tests {
             gpu.free_tensor(t).unwrap();
         }
         planes.free(&mut gpu);
+    }
+
+    #[test]
+    #[ignore = "requires gfx1100 and the HIP toolchain"]
+    fn gpu_q8_rows_writer_matches_reference_and_preserves_canaries() {
+        let mut gpu = Gpu::init().expect("GPU required");
+        assert_eq!(gpu.arch, "gfx1100");
+        ensure_q8_kernels(&mut gpu).expect("q8 kernels");
+
+        let rows = 37usize;
+        let row_bytes = 136usize;
+        let mut k_src = vec![0.0f32; rows * 8 * 128];
+        let mut v_src = vec![0.0f32; rows * 8 * 128];
+        for r in 0..rows {
+            for i in 0..8 * 128 {
+                k_src[r * 8 * 128 + i] =
+                    (((r * 8 * 128 + i) * 7919 + 17) % 2003) as f32 / 1001.0 - 1.0;
+                v_src[r * 8 * 128 + i] =
+                    (((r * 8 * 128 + i) * 3571 + 29) % 2017) as f32 / 1008.5 - 1.0;
+            }
+        }
+        let kb = gpu.upload_f32(&k_src, &[rows, 8 * 128]).unwrap();
+        let vb = gpu.upload_f32(&v_src, &[rows, 8 * 128]).unwrap();
+        let mut k_stage = Vec::new();
+        let mut v_stage = Vec::new();
+        for _ in 0..8 {
+            let poison = vec![0xa5u8; (rows + 1) * row_bytes];
+            k_stage.push(gpu.upload_raw(&poison, &[poison.len()]).unwrap());
+            v_stage.push(gpu.upload_raw(&poison, &[poison.len()]).unwrap());
+        }
+        // upload_raw is Raw; the writer validates the packed dtype.
+        for t in k_stage.iter_mut().chain(v_stage.iter_mut()) {
+            t.dtype = DType::Q8_0;
+        }
+        launch_kv_write_q8_rows(&mut gpu, &kb, &vb, &k_stage, &v_stage, rows, row_bytes)
+            .expect("multi-row q8 writer");
+        for h in 0..8 {
+            let kout = gpu.download_raw_bytes(&k_stage[h]).unwrap();
+            let vout = gpu.download_raw_bytes(&v_stage[h]).unwrap();
+            for r in 0..rows {
+                let ke = q8_quantize_row_f32(&k_src[(r * 8 + h) * 128..(r * 8 + h + 1) * 128]);
+                let ve = q8_quantize_row_f32(&v_src[(r * 8 + h) * 128..(r * 8 + h + 1) * 128]);
+                assert_eq!(
+                    &kout[r * row_bytes..(r + 1) * row_bytes],
+                    ke,
+                    "Q8 K head {h} row {r}"
+                );
+                assert_eq!(
+                    &vout[r * row_bytes..(r + 1) * row_bytes],
+                    ve,
+                    "Q8 V head {h} row {r}"
+                );
+            }
+            assert!(kout[rows * row_bytes..].iter().all(|&b| b == 0xa5));
+            assert!(vout[rows * row_bytes..].iter().all(|&b| b == 0xa5));
+        }
+        for t in [kb, vb].into_iter().chain(k_stage).chain(v_stage) {
+            gpu.free_tensor(t).unwrap();
+        }
     }
 
     #[test]

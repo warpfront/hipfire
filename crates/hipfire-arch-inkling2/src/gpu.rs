@@ -2414,7 +2414,7 @@ pub fn upload(
         .map(|cert| xts_route_capability(cert, cfg, &*g));
     let mut state = Inkling2GpuState::new_with_max_seq(g, cfg, max_seq)?;
     let mut prefill_plan = None;
-    if state.kv_mode == Inkling2KvMode::F16 {
+    if crate::gpu_prefill::blocked_prefill_kv_supported(state.kv_mode, g) {
         if let Some(r) = xts_routes.as_ref().and_then(|c| c.prefill) {
             state.prefill_routes = r;
             // The blocked prefill's persistent scratch, sized for the widest block

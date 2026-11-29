@@ -18,7 +18,7 @@
 //!    structural state exactly (tags, cursors, `seq_pos`), numeric state and
 //!    logits within an envelope relative to accepted arithmetic (below).
 //!
-//! Two tests, each its own process (`--exact`):
+//! Three tests, each its own process (`--exact`):
 //! * `blocked_prefill_oracle` (1100 rows): row-exact at an odd block (200, so
 //!   blocks end mid-sequence and the last one is partial), the decode-route
 //!   noise reference, the single-site arms, and blocked/512 and blocked/200.
@@ -62,6 +62,11 @@
 //! max 1.042e-2 / mean 1.078e-3 (512) and 1.042e-2 / 1.049e-3 (wide) against
 //! bars 1.537e-2 / 1.172e-3; the planted fault lands at 5.2e-2 / 1.8e-2
 //! (InkBlockPolicy o1, 2026-11-28).
+//! * `blocked_prefill_q8_oracle_rungs` (2600 rows, exact gfx1100 with
+//!   `HIPFIRE_INKLING2_KV_MODE=q8`): row-exact Q8 bytes/state bitwise, then the
+//!   grouped-only reference and blocked 512/1024/2048 arms over the same wrap,
+//!   split and wider-than-ring cases, with packed-Q8 state dequantized for the
+//!   numeric report.
 //!
 //! **Planted fault.** `INKLING2_ORACLE_PLANT=ctrl-swap` swaps the gain and forget
 //! weights of every controller of the first core layer before the gated arms
@@ -80,7 +85,7 @@
 
 use hipfire_arch_inkling2::arch_model::{Inkling2Bundle, Inkling2State};
 use hipfire_arch_inkling2::config::Inkling2Config;
-use hipfire_arch_inkling2::gpu::upload;
+use hipfire_arch_inkling2::gpu::{upload, Inkling2KvMode};
 use hipfire_arch_inkling2::weights::Inkling2Weights;
 use hipfire_arch_inkling2::{
     forward_prefill_gpu_with, forward_token_gpu, forward_token_gpu_trace, prefill_chunk_rows,
@@ -170,6 +175,8 @@ struct Arm {
     argmax: Vec<usize>,
     /// Live KV bytes per visit (K then V, head-major).
     kv: Vec<Vec<u8>>,
+    /// Packed row width, or `head_dim * 2` for F16.
+    kv_row_bytes: usize,
     conv: Vec<Vec<f32>>,
     tags: Vec<Vec<u32>>,
     caps: Vec<usize>,
@@ -197,14 +204,15 @@ fn reset(b: &mut Inkling2Bundle, gpu: &mut Gpu) {
 
 fn snapshot(b: &Inkling2Bundle, gpu: &Gpu, arm: &mut Arm) {
     let gs = b.gpu_state.as_ref().unwrap();
-    let hd = b.config.head_dim;
+    let row_bytes = gs.kv_mode.kv_row_bytes(b.config.head_dim);
+    arm.kv_row_bytes = row_bytes;
     for v in 0..gs.k_cache.len() {
         let live = gs.visit_cap[v].min(gs.visit_rows[v]);
         let mut bytes = Vec::new();
         for planes in [&gs.k_cache[v], &gs.v_cache[v]] {
             for t in planes.iter() {
                 let all = gpu.download_raw_bytes(t).expect("kv download");
-                bytes.extend_from_slice(&all[..live * hd * 2]);
+                bytes.extend_from_slice(&all[..live * row_bytes]);
             }
         }
         arm.kv.push(bytes);
@@ -369,6 +377,25 @@ fn f16_bits_max_diff(a: &[u8], b: &[u8]) -> f32 {
         .fold(0.0f32, f32::max)
 }
 
+fn q8_bytes_max_diff(a: &[u8], b: &[u8]) -> f32 {
+    if a.len() != b.len() || a.len() % 136 != 0 {
+        return f32::INFINITY;
+    }
+    let mut worst = 0.0f32;
+    for (x, y) in a.chunks_exact(136).zip(b.chunks_exact(136)) {
+        for g in 0..4 {
+            let sx = half::f16::from_le_bytes([x[g * 34], x[g * 34 + 1]]).to_f32();
+            let sy = half::f16::from_le_bytes([y[g * 34], y[g * 34 + 1]]).to_f32();
+            for l in 0..32 {
+                let vx = sx * (x[g * 34 + 2 + l] as i8 as f32);
+                let vy = sy * (y[g * 34 + 2 + l] as i8 as f32);
+                worst = worst.max((vx - vy).abs());
+            }
+        }
+    }
+    worst
+}
+
 /// Bitwise comparison; returns the first mismatch description.
 fn exact_mismatch(c: &Case, s: &Arm, x: &Arm) -> Option<String> {
     for (i, &p) in c.probes.iter().enumerate() {
@@ -458,8 +485,13 @@ fn report(
     if agree * 100 < n_tok * 95 {
         fails.push(format!("{label}: argmax agreement {agree}/{n_tok}"));
     }
+    let kv_diff = if scalar.kv_row_bytes == 136 {
+        q8_bytes_max_diff
+    } else {
+        f16_bits_max_diff
+    };
     let kv_worst = (0..scalar.kv.len())
-        .map(|v| f16_bits_max_diff(&scalar.kv[v], &got.kv[v]))
+        .map(|v| kv_diff(&scalar.kv[v], &got.kv[v]))
         .fold(0.0f32, f32::max);
     let conv_worst = (0..scalar.conv.len())
         .map(|v| rel_rms(&got.conv[v], &scalar.conv[v]))
@@ -775,6 +807,60 @@ fn blocked_prefill_oracle_rungs() {
             Some(b512) => match exact_mismatch(c, b512, &blk) {
                 None => eprintln!("  {label}: BITWISE equal to blocked/512"),
                 Some(m) => eprintln!("  {label}: differs from blocked/512: {m}"),
+            },
+        }
+    }
+    finish(gpu, b, fails);
+}
+
+#[test]
+#[ignore = "needs exact gfx1100, HIPFIRE_INKLING2_KV_MODE=q8, and the typed-XTS artifact"]
+fn blocked_prefill_q8_oracle_rungs() {
+    let c = &RUNGS;
+    let (mut gpu, mut b, toks, scalar, cont) = setup(c);
+    assert_eq!(gpu.arch, "gfx1100");
+    assert_eq!(b.gpu_state.as_ref().unwrap().kv_mode, Inkling2KvMode::Q8);
+    let mut fails = Vec::new();
+    row_exact(
+        &mut b,
+        &mut gpu,
+        c,
+        &toks,
+        &cont,
+        &scalar,
+        EXACT_BLOCK,
+        0,
+        &mut fails,
+    );
+    let (_, grouped, _) = arm(
+        &mut b,
+        &mut gpu,
+        c,
+        &toks,
+        &cont,
+        &scalar,
+        ("grouped-only", only(false, true, false), 200, 0),
+    );
+    let mut blocked512: Option<Arm> = None;
+    for (block, split) in [(512, 0), (1024, SPLIT), (2048, SPLIT)] {
+        let label = format!("q8-blocked/{block}");
+        let (blk, rows, arm_fails) = arm(
+            &mut b,
+            &mut gpu,
+            c,
+            &toks,
+            &cont,
+            &scalar,
+            ("blocked", PrefillMode::BLOCKED, block, split),
+        );
+        fails.extend(arm_fails);
+        let r_ref: Vec<f64> = grouped.iter().map(|x| x.0).collect();
+        envelope(c, &label, &rows, &r_ref, &grouped, false, &mut fails);
+        match blocked512.as_ref() {
+            None => blocked512 = Some(blk),
+            Some(b512) => match exact_mismatch(c, b512, &blk) {
+                None => eprintln!("  {label}: BITWISE equal to q8-blocked/512"),
+                Some(m) => eprintln!("  {label}: differs from q8-blocked/512: {m}"),
             },
         }
     }
