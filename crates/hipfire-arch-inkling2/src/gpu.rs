@@ -1211,28 +1211,55 @@ pub struct Inkling2GpuState {
     pub decode_serve: Option<crate::decode_serve::DecodeServe>,
 }
 
-/// Device memory a load keeps free past its KV state for the blocked-prefill
-/// scratch (its rung adapts to what is left), the decode arena, replay and the
-/// pool high water.
-pub const INKLING2_STATE_RESERVE_BYTES: u64 = 3 << 29;
+/// Device memory a load keeps free past its KV state: the blocked prefill's
+/// floor rung ([`crate::gpu_prefill::PrefillBlockPlan::need_bytes`]: its
+/// scratch, its pooled working set and the headroom for the decode arena,
+/// replay and transients) plus [`INKLING2_STATE_SLACK_BYTES`]. Gfx11 loads
+/// fail closed when the floor does not fit after the state, so an admitted
+/// `max_seq` always leaves the floor room.
+pub fn state_reserve_bytes(cfg: &Inkling2Config) -> u64 {
+    let floor =
+        crate::gpu_prefill::PREFILL_BLOCK_RUNGS[crate::gpu_prefill::PREFILL_BLOCK_RUNGS.len() - 1];
+    crate::gpu_prefill::PrefillBlockPlan::need_bytes(cfg, floor) + INKLING2_STATE_SLACK_BYTES
+}
+
+/// The state's allocations [`kv_state_bytes`] does not count (FA2 split
+/// scratch, allocator rounding of the small conv / ring tensors).
+pub const INKLING2_STATE_SLACK_BYTES: u64 = 64 << 20;
+
+/// HIP rounds a device allocation of at least this size up to a multiple of
+/// it (measured: 128 full-visit KV planes of 69.3 MiB at max_seq 283,881 on
+/// gfx1100 took 88 MiB more than their bytes).
+const DEVICE_ALLOC_GRANULE: u64 = 2 << 20;
+
+/// Device bytes one allocation of `bytes` takes ([`DEVICE_ALLOC_GRANULE`]).
+fn device_alloc_bytes(bytes: u64) -> u64 {
+    if bytes >= DEVICE_ALLOC_GRANULE {
+        bytes.next_multiple_of(DEVICE_ALLOC_GRANULE)
+    } else {
+        bytes
+    }
+}
 
 /// Device bytes of the per-visit state at `max_seq`: K+V of every visit
-/// (global visits `max_seq` rows, SWA rings `min(max_seq, 1024)`), conv
-/// states and the τ table, in u64.
+/// (global visits `max_seq` rows, SWA rings `min(max_seq, 1024)`; one
+/// `[rows, head_dim]` plane per KV head and side, each rounded to the
+/// allocation granule), conv states and the τ table, in u64.
 pub fn kv_state_bytes(cfg: &Inkling2Config, max_seq: usize) -> u64 {
-    let row = 2 * (cfg.n_head_kv * cfg.head_dim) as u64 * INKLING2_KV_DTYPE.size() as u64;
-    let rows: u64 = (0..cfg.loop_cfg.n_slot())
+    let plane_row = (cfg.head_dim * INKLING2_KV_DTYPE.size()) as u64;
+    let planes: u64 = (0..cfg.loop_cfg.n_slot())
         .map(|v| {
-            if cfg.swa_layers[cfg.loop_cfg.layer_phys(v)] {
-                max_seq.min(SWA_WINDOW_ROWS) as u64
+            let rows = if cfg.swa_layers[cfg.loop_cfg.layer_phys(v)] {
+                max_seq.min(SWA_WINDOW_ROWS)
             } else {
-                max_seq as u64
-            }
+                max_seq
+            };
+            2 * cfg.n_head_kv as u64 * device_alloc_bytes(rows as u64 * plane_row)
         })
         .sum();
     let conv = (cfg.loop_cfg.n_slot() * (cfg.conv_kernel - 1) * INKLING2_CONV_WIDTH * 4) as u64;
-    let tau = max_seq.saturating_sub(cfg.log_floor) as u64 * 4;
-    rows * row + conv + tau
+    let tau = device_alloc_bytes(max_seq.saturating_sub(cfg.log_floor) as u64 * 4);
+    planes + conv + tau
 }
 
 impl Inkling2GpuState {
@@ -1263,7 +1290,8 @@ impl Inkling2GpuState {
             // Pool-parked buffers count as used to HIP but are returned to
             // it before any allocation fails: they are free for this state.
             let free = free as u64 + gpu.pool_parked_bytes() as u64;
-            let budget = free.saturating_sub(INKLING2_STATE_RESERVE_BYTES);
+            let reserve = state_reserve_bytes(cfg);
+            let budget = free.saturating_sub(reserve);
             if need > budget {
                 // Bytes grow with rows: binary search the largest fit.
                 let (mut lo, mut hi) = (0usize, max_seq);
@@ -1279,7 +1307,7 @@ impl Inkling2GpuState {
                     "inkling2: max_seq {max_seq} needs {} MiB of KV state, over the {} MiB free after weights less the {} MiB working reserve; this device admits max_seq <= {lo}",
                     need >> 20,
                     budget >> 20,
-                    INKLING2_STATE_RESERVE_BYTES >> 20
+                    reserve >> 20
                 ));
             }
         }
@@ -2581,6 +2609,15 @@ mod tests {
         assert!((kv as f64 / (1u64 << 30) as f64 - 1.156).abs() < 0.001);
         // conv: 48 visits x 6656 x 3 taps x 4 B.
         assert_eq!(48 * INKLING2_CONV_WIDTH * 3 * 4, 3_833_856);
+    }
+
+    #[test]
+    fn kv_planes_round_to_the_allocation_granule() {
+        // gfx1100 receipt: a 283,881-row F16 plane (69.3 MiB) takes 70 MiB.
+        assert_eq!(device_alloc_bytes(283_881 * 256), 70 << 20);
+        assert_eq!(device_alloc_bytes(2 << 20), 2 << 20);
+        // Below the granule (SWA rings, conv): the bytes themselves.
+        assert_eq!(device_alloc_bytes(1024 * 256), 1024 * 256);
     }
 
     #[test]
