@@ -52,7 +52,8 @@ const ENGINE_ROUTES: &[crate::ar::GenerationRoute] = &[
 /// the cancel's `done`); a request that took its route lists none.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Fallback {
-    /// The engine loop is on, but the request's route or settings never ask it.
+    /// The request's own settings (e.g. logprobs) keep it off the engine route
+    /// its load runs.
     NoAdmission,
     /// The engine declined the request; a legacy loop serves it.
     EngineToLegacy,
@@ -126,7 +127,9 @@ fn capabilities(
         Err(reason) => serde_json::json!({ "engine": false, "reason": reason }),
     };
     let on_engine = |route: GenerationRoute| {
-        if runs_on_engine(route) {
+        if !hipfire_runtime::config::get().engine_loop {
+            Err("generation.engine_loop is legacy".to_string())
+        } else if runs_on_engine(route) {
             Ok(())
         } else {
             Err(format!("route {} has no engine loop", route.name()))

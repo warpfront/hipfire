@@ -133,27 +133,28 @@ impl Live {
         }
     }
 
+    fn fallback_steps(&self) -> Vec<serde_json::Value> {
+        self.fallback
+            .iter()
+            .map(|(step, reason)| serde_json::json!({ "kind": step.kind(), "reason": reason }))
+            .collect()
+    }
+
     /// Its fallbacks on `done` (and so on its `commit_ready`).
     fn stamp_fallback(&self, done: &mut serde_json::Value) {
         if !self.fallback.is_empty() {
-            done["fallback"] = self
-                .fallback
-                .iter()
-                .map(|(step, reason)| serde_json::json!({ "kind": step.kind(), "reason": reason }))
-                .collect();
+            done["fallback"] = self.fallback_steps().into();
         }
     }
 
-    /// Its fallbacks for the cancel's `done` ([`emit_engine_cancel`]).
+    /// It is the thread's current request for terminal stamping, with
+    /// exactly its fallbacks (a cancel's `done`, [`emit_engine_cancel`]).
     fn publish_fallback(&self) {
-        for (step, reason) in &self.fallback {
-            hipfire_runtime::semantic::note_fallback(
-                &self.key.id,
-                self.key.attempt_id,
-                step.kind(),
-                reason,
-            );
-        }
+        hipfire_runtime::semantic::set_fallback(
+            &self.key.id,
+            self.key.attempt_id,
+            self.fallback_steps(),
+        );
     }
 }
 
@@ -449,7 +450,9 @@ impl Driver {
                 let _scope =
                     BatchAttemptScope::enter_for_generation(&key.id, key.attempt_id, admission);
                 emit_generation_start(self.route, stdout, &key.id, false);
-                // Never admitted: a pre-admission cancel is legacy, as at the inbox drain.
+                // Never admitted: a pre-admission cancel is legacy, as at the
+                // inbox drain, with no fallback (it left no route).
+                hipfire_runtime::semantic::set_fallback(&key.id, key.attempt_id, Vec::new());
                 emit_generation_cancel(self.route, stdout, &key.id, 0);
                 sched.abort_queued(&key, admission);
             }
@@ -1451,6 +1454,7 @@ impl<'a> Ctx<'a> {
         let mut done = metrics.done_value(&live.key.id, finish_reason);
         live.wire.stamp_done(&mut done, &metrics);
         live.stamp_fallback(&mut done);
+        live.publish_fallback();
         if let (Some((spec_done, invalidated)), Some(spec)) = (spec, live.spec.as_ref()) {
             (spec.stamp)(&mut done, &spec_done);
             live.invalidated = invalidated;

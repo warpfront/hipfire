@@ -2847,16 +2847,13 @@ pub fn generate(
             );
         }
     }
-    // G12: a Qwen4 request the drafter does not verify, or a route the engine
-    // loop does not run, says so on its terminal.
+    // G12: a Qwen4 request the drafter does not verify says so on its
+    // terminal. A route without an engine loop is the load's, declared on
+    // its ack (`engine.ar`), not a fallback of the request.
     if selected_route == GenerationRoute::Qwen4Ar && route_inputs.has_speculator {
         if let Some(reason) = qwen4_spec_declines(&route_inputs) {
             crate::engine::fell_back(id, crate::engine::Fallback::SpecToAr, reason);
         }
-    }
-    if !crate::engine::runs_on_engine(selected_route) {
-        let reason = format!("route {} has no engine loop", selected_route.name());
-        crate::engine::fell_back(id, crate::engine::Fallback::NoAdmission, &reason);
     }
     let tools_nonempty = tools.map(|t| !t.is_empty()).unwrap_or(false);
     if tools_nonempty && !selected_route.supports_tools() {

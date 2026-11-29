@@ -3097,6 +3097,8 @@ fn main() {
                     }
                 };
                 set_active_attempt_id(gen_attempt_id);
+                // A reused (id, attempt) inherits no earlier request's fallback.
+                hipfire_runtime::semantic::begin_fallback();
                 let _attempt_guard = ActiveAttemptGuard;
                 let id = msg.get("id").and_then(|v| v.as_str()).unwrap_or("0");
                 let singleton_handoff = singleton_transfer_from_message.is_some();

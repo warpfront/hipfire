@@ -3803,6 +3803,11 @@ pub fn generate_dflash(
                 spec_ctx_capacity
             ),
         );
+        crate::engine::fell_back(
+            id,
+            crate::engine::Fallback::SpecToAr,
+            "prompt + budget + one draft block exceed the drafter's context",
+        );
         // The AR body below continues the live state.
         settle_deferred_spec_seed(m, gpu);
         return false;

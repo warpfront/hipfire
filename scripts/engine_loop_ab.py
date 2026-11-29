@@ -600,16 +600,25 @@ def sampled_checks(res):
 def loop_checks(res, expect_engine):
     """Every done envelope carries `loop` once an arm emits it at all; the value is
     `legacy` or the arm's own; with expect_engine, every engine-arm done is `engine`
-    (catches an engine arm that silently fell back to legacy)."""
+    (catches an engine arm that silently fell back to legacy). A binary whose load ack
+    declares `engine` (HIPF-631) names every engine-arm fallback: a finished `legacy`
+    done there must carry `fallback`."""
     out, ok = {}, True
     for arm in ARMS:
-        vals = [r["done"].get("loop") for sc, rows in res[arm].items() if sc not in ("load", "daemon_rc")
-                for r in rows if r["type"] == "done"]
+        dones = [r["done"] for sc, rows in res[arm].items() if sc not in ("load", "daemon_rc")
+                 for r in rows if r["type"] == "done"]
+        vals = [d.get("loop") for d in dones]
         out[arm] = {str(v): vals.count(v) for v in set(vals)}
         bad = [v for v in vals if v not in (None, "legacy", arm)]
         missing = None in vals and any(v is not None for v in vals)
         fell_back = arm == "engine" and expect_engine and any(v != "engine" for v in vals)
-        ok = ok and not bad and not missing and not fell_back
+        declares = "engine" in ((res[arm].get("load") or [{}])[0].get("done") or {})
+        silent = arm == "engine" and declares and any(
+            d.get("loop") == "legacy" and d.get("finish_reason") != "aborted" and not d.get("fallback")
+            for d in dones)
+        if silent:
+            out[arm]["silent_fallback"] = True
+        ok = ok and not bad and not missing and not fell_back and not silent
     return ok, out
 
 
@@ -807,6 +816,18 @@ def self_test():
     mixed = arm(loop="engine")
     mixed["cold"][0]["done"].pop("loop")
     assert not ok(mixed)
+    # HIPF-631: a binary that declares `engine` names every engine-arm fallback.
+    named = arm(loop="engine")
+    named["load"][0]["done"]["engine"] = {"loop": "engine"}
+    assert ok(named)
+    named["cold"][0]["done"].update(loop="legacy", fallback=[{"kind": "engine_to_legacy", "reason": "x"}])
+    assert ok(named)
+    named["cold"][0]["done"].pop("fallback")
+    assert not ok(named)  # silent fallback
+    named["cold"][0]["done"]["finish_reason"] = "aborted"
+    aborted = arm()
+    aborted["cold"][0]["done"]["finish_reason"] = "aborted"
+    assert ok(named, leg=aborted)  # a cancel before admission is no fallback
     assert not ok(arm(), perf={"median": {"g_perf": False}})
     assert ok(arm(), perf={"median": {"g_perf": True}})
     assert perf_ok({"prefill_tok_s_delta_pct": -1.9, "decode_tok_s_delta_pct": 1.9})

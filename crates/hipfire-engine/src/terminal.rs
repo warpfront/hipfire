@@ -1528,6 +1528,26 @@ pub fn think_continuation() -> String {
 mod tests {
     use super::*;
 
+    /// HIPF-631: a staged legacy terminal carries its request's fallback on
+    /// `commit_ready`; a request on its route (another id) carries none.
+    #[test]
+    fn commit_ready_names_the_request_fallback() {
+        use hipfire_runtime::semantic::{begin_fallback, note_fallback};
+        begin_fallback();
+        note_fallback("r", 3, "engine_to_legacy", "a speculator is attached");
+        let staged = serde_json::json!({"type": "done", "id": "r", "attempt_id": 3});
+        let ready = commit_ready_envelope(&staged).unwrap();
+        assert_eq!(ready["loop"], "legacy");
+        assert_eq!(ready["fallback"][0]["kind"], "engine_to_legacy");
+        let other =
+            serde_json::json!({"type": "done", "id": "s", "attempt_id": 3, "loop": "engine"});
+        assert!(commit_ready_envelope(&other)
+            .unwrap()
+            .get("fallback")
+            .is_none());
+        begin_fallback();
+    }
+
     #[test]
     fn commit_effects_commit_preserves_intended_flags() {
         for (release, store) in [(true, true), (true, false), (false, true), (false, false)] {
