@@ -105,8 +105,9 @@ use hipfire_arch_inkling2::config::Inkling2Config;
 use hipfire_arch_inkling2::gpu::{upload, Inkling2KvMode};
 use hipfire_arch_inkling2::weights::Inkling2Weights;
 use hipfire_arch_inkling2::{
-    forward_prefill_gpu_with, forward_token_gpu, forward_token_gpu_trace, prefill_chunk_rows,
-    prefill_supported, PrefillLogits, PrefillMode, PrefillRoutes, PREFILL_BLOCK_RUNGS,
+    forward_decode_gpu, forward_prefill_gpu_with, forward_token_gpu, forward_token_gpu_trace,
+    prefill_chunk_rows, prefill_supported, PrefillLogits, PrefillMode, PrefillRoutes,
+    PREFILL_BLOCK_RUNGS,
 };
 use hipfire_runtime::hfq::HfqFile;
 use hipfire_runtime::weight_backend::dequantize_weight_to_f32 as qt7_decode;
@@ -663,7 +664,9 @@ fn force_q4_state(gpu: &mut Gpu, b: &mut Inkling2Bundle) {
     assert_eq!(hd, 128);
     let gs = b.gpu_state.as_mut().unwrap();
     gs.kv_mode = Inkling2KvMode::Q4;
-    gs.attn_fa2 = false;
+    // Mirror production (`decode_fa2_admitted` on exact gfx1100): Q4 decode
+    // runs the KT64 one-row FA2 route, not the scalar loop.
+    gs.attn_fa2 = true;
     let mut kv_bytes = 0u64;
     for planes in gs.k_cache.iter_mut().chain(gs.v_cache.iter_mut()) {
         for t in planes.iter_mut() {
@@ -1121,6 +1124,91 @@ fn blocked_prefill_q4_oracle_rungs() {
         }
     }
     finish(gpu, b, fails);
+}
+
+/// Q4 decode trajectory through the new KT64 one-row FA2 route
+/// ([`forward_decode_gpu`]) against the scalar loop ([`forward_token_gpu`]):
+/// same 64-row scalar prefix, then 8 decode steps each way. Tags/cursors
+/// must match exactly; per-step logits use the oracle's correlation/KL lens
+/// (the blocked epilogue legitimately differs from the scalar one, as in
+/// prefill, so the trajectory must stay in the accepted class rather than
+/// match bitwise).
+#[test]
+#[ignore = "needs exact gfx1100, crate-internal Q4 state, and the typed-XTS artifact"]
+fn q4_decode_route_parity() {
+    let c = &ORIGINAL;
+    let art = std::env::var("INKLING2_MQ4").expect("set INKLING2_MQ4 to the typed-XTS .hfq");
+    assert!(
+        std::path::Path::new(&art).exists(),
+        "missing artifact {art}"
+    );
+    let mut gpu = Gpu::init().expect("gpu init");
+    assert_eq!(gpu.arch, "gfx1100");
+    let mut b = load(&mut gpu, c);
+    force_q4_state(&mut gpu, &mut b);
+    assert!(b.gpu_state.as_ref().unwrap().attn_fa2);
+    let toks = tokens(c);
+    let (prefix, steps) = (64usize, 8usize);
+    assert!(c.n_tok > prefix + steps);
+    // Arm A: scalar loop throughout.
+    reset(&mut b, &mut gpu);
+    for (pos, &t) in toks[..prefix].iter().enumerate() {
+        forward_token_gpu(&mut b, &mut gpu, t, pos).expect("prefix");
+    }
+    let mut dec_a = Vec::new();
+    for d in 0..steps {
+        let l = forward_token_gpu(&mut b, &mut gpu, toks[prefix + d], prefix + d)
+            .expect("scalar decode");
+        dec_a.push(l);
+    }
+    let mut end_a = Arm::default();
+    snapshot(&b, &gpu, &mut end_a);
+    // Arm B: the one-row blocked FA2 body for the decode steps.
+    reset(&mut b, &mut gpu);
+    for (pos, &t) in toks[..prefix].iter().enumerate() {
+        forward_token_gpu(&mut b, &mut gpu, t, pos).expect("prefix");
+    }
+    let mut dec_b = Vec::new();
+    for d in 0..steps {
+        let l =
+            forward_decode_gpu(&mut b, &mut gpu, toks[prefix + d], prefix + d).expect("fa2 decode");
+        dec_b.push(l);
+    }
+    let mut end_b = Arm::default();
+    snapshot(&b, &gpu, &mut end_b);
+    assert_eq!(end_a.tags, end_b.tags, "end tags differ");
+    assert_eq!(end_a.caps, end_b.caps, "end caps differ");
+    assert_eq!(end_a.seq_pos, end_b.seq_pos, "end seq_pos differs");
+    let mut fails = Vec::new();
+    for (d, (s, g)) in dec_a.iter().zip(&dec_b).enumerate() {
+        let (r, k) = (pearson(s, g), kl(s, g));
+        let am = argmax(s) == argmax(g);
+        eprintln!(
+            "  q4 decode {d}: r={r:.7} KL={k:.3e} max|d|={:.3e} argmax {}",
+            max_abs(s, g),
+            if am { "=" } else { "DIFF" }
+        );
+        if !g.iter().all(|v| v.is_finite()) || r.is_nan() || r < 0.90 {
+            fails.push(format!("q4 decode {d}: r {r} (floor 0.90, finite)"));
+        }
+    }
+    let agree = dec_a
+        .iter()
+        .zip(&dec_b)
+        .filter(|(a, b)| argmax(a) == argmax(b))
+        .count();
+    eprintln!("  q4 decode argmax agreement {agree}/{steps}");
+    if agree * 100 < steps * 95 {
+        fails.push(format!("q4 decode argmax agreement {agree}/{steps}"));
+    }
+    assert!(fails.is_empty(), "q4 decode route: {}", fails.join("; "));
+    if let Some(gw) = b.gpu_weights.take() {
+        gw.free_gpu(&mut gpu);
+    }
+    if let Some(gs) = b.gpu_state.take() {
+        gs.free_gpu(&mut gpu);
+    }
+    eprintln!("q4 decode route: PASS");
 }
 
 #[test]
