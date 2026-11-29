@@ -1410,7 +1410,9 @@ def cell_metrics(cell):
 
 
 def run_conc(args, route, out):
-    """One `hipfire bench --concurrency` process per `conc.arms` entry."""
+    """One `hipfire bench --concurrency` process per `conc.arms` entry, and per k on a
+    `chat_system` route (there a round's k>1 conversation would reuse its k=1 twin's
+    long system prefix, Loki HIPF-645 B1)."""
     c = route["conc"]
     points = sorted({int(x) for x in str(c.get("k", "1,2,4")).split(",")})
     workloads = [w for w in WORKLOADS if w in c.get("workloads", WORKLOADS)]
@@ -1419,37 +1421,45 @@ def run_conc(args, route, out):
     tap.write_text(TAP)
     tap.chmod(0o755)
     arms = {}
+    groups = [[k] for k in points] if route.get("chat_system") else [points]
     for loop, backend in c.get("arms", [["legacy", "noslots"], ["engine", "noslots"]]):
-        base = out / f"{route['name']}.conc.{loop}-{backend}"
-        wire = Path(f"{base}.wire.jsonl")
-        wire.write_text("")
-        Path(f"{wire}.in").write_text("")
-        env = {**arm_env(route, loop), "HIPFIRE_DAEMON_BIN": str(tap), "TAP_FILTER": TAP_FILTER,
-               "TAP_LOAD": json.dumps({k: os.path.expanduser(v) if isinstance(v, str) else v
-                                       for k, v in c.get("load", {}).items()}),
-               "TAP_DAEMON": os.path.realpath(args.daemon), "TAP_OUT": str(wire)}
-        cmd = [args.hipfire, "bench", route["model"], "--concurrency", ",".join(map(str, points)),
-               "--backend", backend, "--workload", workloads[0] if len(workloads) == 1 else "both",
-               "--runs", str(runs), "-j", *c.get("args", [])]
-        if route.get("chat_system"):  # each bench conversation opens with its own system message
-            cmd += ["--system", chat_start(route, "{conv}")[0]["content"]]
-        wait_gpu_released()
-        host = host_state()
-        with open(f"{base}.json", "w") as fo, open(f"{base}.log", "w") as fe:
-            rc = subprocess.run(cmd, env=env, stdout=fo, stderr=fe).returncode
-        try:
-            cells = json.loads(Path(f"{base}.json").read_text())["cells"]
-        except (json.JSONDecodeError, KeyError):
-            cells = []
-        with wire.open() as f:
-            reqs = wire_requests(f, bench_order(workloads, points, runs))
-        with wire.open() as f:
-            refused, unmapped = refused_followups(f, Path(f"{base}.log").read_text(errors="replace"),
-                                                  bench_order(workloads, points, runs))
-        arms[f"{loop}-{backend}"] = {
-            "loop": loop, "backend": backend, "rc": rc, "cmd": " ".join(cmd), "host": host,
-            "cells": {f"{x['workload']}/{x['k']}": cell_metrics(x) for x in cells}, "reqs": reqs,
-            "refused": refused, "refusals_unmapped": unmapped}
+        arm = {"loop": loop, "backend": backend, "rc": 0, "cmd": [], "host": None, "cells": {}, "reqs": {},
+               "refused": [], "refusals_unmapped": []}
+        for ks in groups:
+            base = out / (f"{route['name']}.conc.{loop}-{backend}" + ("" if len(groups) == 1 else f".k{ks[0]}"))
+            wire = Path(f"{base}.wire.jsonl")
+            wire.write_text("")
+            Path(f"{wire}.in").write_text("")
+            env = {**arm_env(route, loop), "HIPFIRE_DAEMON_BIN": str(tap), "TAP_FILTER": TAP_FILTER,
+                   "TAP_LOAD": json.dumps({k: os.path.expanduser(v) if isinstance(v, str) else v
+                                           for k, v in c.get("load", {}).items()}),
+                   "TAP_DAEMON": os.path.realpath(args.daemon), "TAP_OUT": str(wire)}
+            cmd = [args.hipfire, "bench", route["model"], "--concurrency", ",".join(map(str, ks)),
+                   "--backend", backend, "--workload", workloads[0] if len(workloads) == 1 else "both",
+                   "--runs", str(runs), "-j", *c.get("args", [])]
+            if route.get("chat_system"):  # the bench's Q<round>-<i>. tag opens it, naming the conversation
+                cmd += ["--system", CHAT_SYSTEM]
+            wait_gpu_released()
+            arm["host"] = arm["host"] or host_state()
+            with open(f"{base}.json", "w") as fo, open(f"{base}.log", "w") as fe:
+                rc = subprocess.run(cmd, env=env, stdout=fo, stderr=fe).returncode
+            try:
+                cells = json.loads(Path(f"{base}.json").read_text())["cells"]
+            except (json.JSONDecodeError, KeyError):
+                cells = []
+            with wire.open() as f:
+                reqs = wire_requests(f, bench_order(workloads, ks, runs))
+            with wire.open() as f:
+                refused, unmapped = refused_followups(f, Path(f"{base}.log").read_text(errors="replace"),
+                                                      bench_order(workloads, ks, runs))
+            arm["rc"] = arm["rc"] or rc
+            arm["cmd"].append(" ".join(cmd))
+            arm["cells"].update({f"{x['workload']}/{x['k']}": cell_metrics(x) for x in cells})
+            arm["reqs"].update(reqs)
+            arm["refused"] += refused
+            arm["refusals_unmapped"] += unmapped
+        arm["cmd"] = " ; ".join(arm["cmd"])
+        arms[f"{loop}-{backend}"] = arm
     return arms
 
 

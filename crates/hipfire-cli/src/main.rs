@@ -851,7 +851,7 @@ pub(crate) struct BenchArgs {
     #[arg(long, value_name = "N")]
     num_prompts: Option<usize>,
     /// `--concurrency` system message for every conversation (overrides
-    /// `prompt.system`); `{conv}` becomes the conversation's index.
+    /// `prompt.system`).
     #[arg(long)]
     system: Option<String>,
     /// `--concurrency` sampling temperature (default 0 `steady`, 0.7

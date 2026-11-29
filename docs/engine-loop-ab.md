@@ -88,8 +88,10 @@ own route files: Qwen4 native MTP via `"mtp_mode": "on"`, a DFlash drafter via
   conversation, and both abort scenarios, with a long system message (about
   430 tokens) whose first line names the conversation, so every prompt is
   longer than the 256-row prefill chunk and a first-chunk reuse comes only from
-  the same conversation. `--conc` does not use it yet: the bench prompts stay
-  short, so the Gemma 4 conc cache rows reuse 0 tokens. Set it on the Gemma 4 routes: a
+  the same conversation. `--conc` sends it as `hipfire bench --system` (the
+  bench's `Q<round>-<i>.` tag names each conversation) and runs one bench
+  process per k: a round sends the same conversations at every k, so in one
+  process a k>1 request would reuse its k=1 twin's prefix (Loki HIPF-645 B1). Set it on the Gemma 4 routes: a
   Gemma 4 follow-up reuses only the previous prompt rounded down to the chunk
   (or a 1024-token stride snapshot), so short prompts reuse nothing (HIPF-598).
 - `perf_decode_gain` (default false): a G-perf decode gain above +2 % is

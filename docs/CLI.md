@@ -557,16 +557,16 @@ Perf claim protocol (warmup, fresh-process, noise): [methodology/perf-benchmarki
 | `--spec <m>`, `--kv-mode`, `--kv-backend`, `--kv-k`, `--kv-v`, `--max-seq` | Same contracts as on `run`/`serve`. |
 | `--prompt-file PATH` | Read the standard-bench prompt verbatim (raw bytes); mutually exclusive with positional prompt words. |
 | `--emu <id\|off>` | SKU capacity-emulation profile for every spawned bench daemon; overrides `HIPFIRE_EMU`, including `off`. Unknown ids and UMA-knob conflicts fail before any daemon starts. See [EMU.md](EMU.md). |
-| `--concurrency`, `--backend`, `--workload`, `--bench-shape`, `--num-prompts`, `--temperature` | Concurrency sweep controls ([below](#bench-concurrency---concurrency)). |
+| `--concurrency`, `--backend`, `--workload`, `--bench-shape`, `--num-prompts`, `--temperature`, `--system` | Concurrency sweep controls ([below](#bench-concurrency---concurrency)). |
 
 ### Bench concurrency (`--concurrency`)
 
-`hipfire bench <model> --concurrency 1,2,4,8 [--backend batch|noslots|slots|both] [--workload stateless|multiturn|both] [--bench-shape <shape>] [--num-prompts N] [--temperature T] [--reasoning-on] [--runs N]` measures serving throughput with a closed-loop sweep at each concurrency level K (`--bench-shape` defaults to `steady`; `hipfire bench --help` lists the other shapes and the flags they need):
+`hipfire bench <model> --concurrency 1,2,4,8 [--backend batch|noslots|slots|both] [--workload stateless|multiturn|both] [--bench-shape <shape>] [--num-prompts N] [--temperature T] [--system TEXT] [--reasoning-on] [--runs N]` measures serving throughput with a closed-loop sweep at each concurrency level K (`--bench-shape` defaults to `steady`; `hipfire bench --help` lists the other shapes and the flags they need):
 
 - **Closed loop at K.** K client lanes drain one FIFO of N requests. A lane sends its next request the moment its previous one ends, so there is no burst barrier and no lane idles until the queue is empty. Request i is prompt `i mod len` of the shape's list, so every K sends the same multiset in the same order.
 - **Warmup discarded.** Before every sample, 8 separate warmup prompts run closed-loop at the same K with 64-token outputs. No measured prompt is ever a warmup prompt.
-- **No prefix-cache hits.** Each request's first message starts with a `Q<run>-<i>.` tag, unique per `--runs` round and request. Every K of a round therefore sends the same tokens, and a later round's repeat never hits the daemon's prompt cache. `cached` reports any prompt tokens the daemon served from cache.
-- **Chat turns, neutral sampling.** Requests carry `messages` (plus `prompt.system`, as `hipfire serve` injects it), thinking off unless `--reasoning-on`, and neutral penalties (`repeat_penalty` 1.0, `presence_penalty` 0, `min_p` 0).
+- **No prefix-cache hits across rounds.** Each request's first message starts with a `Q<run>-<i>.` tag, unique per `--runs` round and request. Every K of a round therefore sends the same tokens, and a later round's repeat never hits the daemon's prompt cache. Within a round, a system message long enough to cross the daemon's cache grid lets a later K reuse an earlier K's prefix, so those cells do not do equal work; run one K per process to compare them. `cached` reports any prompt tokens the daemon served from cache.
+- **Chat turns, neutral sampling.** Requests carry `messages` (plus `--system`, else `prompt.system` as `hipfire serve` injects it), thinking off unless `--reasoning-on`, and neutral penalties (`repeat_penalty` 1.0, `presence_penalty` 0, `min_p` 0).
 - **Levels are interleaved** across `--runs` (`1,2,4,8,1,2,4,8,…`), and the table reports each metric's median over the runs.
 
 | Backend | What it loads and sends |
