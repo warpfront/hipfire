@@ -2,6 +2,8 @@
 # Routing test for the HOTSPOT early exit in .githooks/pre-commit (HIPF-630).
 # Runs the real hook in a scratch repo. Gate scripts are stubs that record calls.
 set -u
+# Env config overrides the repo-local core.quotePath pin below.
+unset GIT_CONFIG_PARAMETERS GIT_CONFIG_COUNT
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
 T=$(mktemp -d); trap 'rm -rf "$T"' EXIT
 cd "$T" && git init -q . && git config core.quotePath true && mkdir -p .githooks scripts
@@ -18,7 +20,7 @@ run() { # name expect(gates|none) paths...
     for f in "$@"; do mkdir -p "$(dirname "$f")"; echo "$RANDOM" > "$f"; git add -f "$f"; done
     SKIP_REGEN=1 SKIP_FMT_CHECK=1 HIPFIRE_SKIP_AGENTIC_GATE=0 bash .githooks/pre-commit >"$T/out" 2>&1
     rc=$?
-    if [ "$rc" -ne 0 ]; then echo "FAIL $name: hook exit $rc"; fail=1
+    if [ "$rc" -ne 0 ]; then echo "FAIL $name: hook exit $rc"; sed 's/^/    /' "$T/out"; fail=1
     elif [ "$expect" = none ] && [ -s "$T/calls" ]; then echo "FAIL $name: gates ran"; fail=1
     elif [ "$expect" = gates ] && ! grep -q gate "$T/calls"; then echo "FAIL $name: no gate"; fail=1
     else echo "ok   $name"; fi
