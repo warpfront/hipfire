@@ -11321,6 +11321,10 @@ impl DonorLoan {
 /// (lane-rows PM, router `_fast`, MoE down r4) out of the tapes;
 /// `HIPFIRE_QWEN4_VERIFY_TAPE_CAL_GAP` sets the positions between a key's two
 /// calibration recordings (default 1).
+/// Any parsed knob, even one that can never admit a key (`ROWS=9`, `ROWS=1`, or
+/// a GPU that is not exact gfx1151), latches the recorded QSA reference for
+/// every decode tile: that is the keys-armed eager reference the evidence
+/// compares against.
 /// ponytail: developer knob; HIPF-298 owns the default and the pre-warm.
 fn qwen4_verify_tapes_from_env() -> Option<rdna_compute::retained_keys::RetainedKeys> {
     let spec = hipfire_config::developer_var("HIPFIRE_QWEN4_VERIFY_TAPE_ROWS").ok()?;
@@ -17490,7 +17494,7 @@ impl Qwen4GpuForward {
         // verify remains eager but must reproduce the singleton AR arithmetic
         // that would run at this exact boundary, and so must a one-row forward
         // the retained route hands to HIP.
-        // HIPF-297 prototype: with a verify key armed, every decode tile takes
+        // HIPF-297: with the verify-tape knob set, every decode tile takes
         // the recorded arithmetic its tape bakes in, so replayed and eager
         // windows agree (as Redline+MTP does through the AR tape).
         let verify_reference = qwen4_tile_verify_reference(self.prefill_scope, || {
@@ -17520,7 +17524,7 @@ impl Qwen4GpuForward {
         let prior_rows_scope = gpu.lane_rows_scope;
         gpu.lane_rows_scope |= wide_verify > 0;
         let prior_verify_reference = gpu.set_qwen4_verify_reference(verify_reference);
-        // HIPF-297 prototype: an admitted verify forward runs on its key's
+        // HIPF-297: an admitted verify forward runs on its key's
         // controller; the AR controller is parked in the key meanwhile.
         let slot = bundle
             .state
@@ -18833,8 +18837,10 @@ impl Qwen4GpuForward {
                 None
             };
             if shadow_route.is_none() {
-                // HIPF-297 prototype: the verify key skips the unvalidated-gfx11
-                // refusal of the AR tape; its own digest check is the gate.
+                // HIPF-297: a verify key skips the unvalidated-gfx11 refusal of the
+                // AR tape. Its gate is offline: the M4 binding proof and the
+                // keys-armed eager digest equality (EVIDENCE), plus the
+                // zero-binding comparator check at every prepare.
                 let admission = if self.verify_tape_active {
                     specialized_sealed_moe_retained_admission()
                 } else {

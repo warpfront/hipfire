@@ -5909,7 +5909,7 @@ pub struct ReplayController {
     /// Count of PM4 programs prepared by this controller: the check mode's
     /// once-per-program weights verification keys on it.
     pm4_generation: u64,
-    /// HIPF-297 prototype: the bitwise-identical eager verify routes
+    /// HIPF-297 verify keys: the bitwise-identical eager verify routes
     /// (lane-rows PM, router `_fast`, MoE down r4) may record into this
     /// controller's tape. Only a secondary verify controller sets it.
     verify_routes_recordable: bool,
