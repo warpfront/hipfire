@@ -42,6 +42,7 @@ mod oracle;
 
 use hipfire_arch_inkling2::arch_model::Inkling2Bundle;
 use hipfire_arch_inkling2::dspark_body::TAP_ROW;
+use hipfire_arch_inkling2::gpu_prefill::WindowSites;
 use hipfire_arch_inkling2::spec_target::verify_window::{HeadOut, Ticket, VerifyWindow};
 use hipfire_arch_inkling2::{forward_decode_gpu, forward_decode_gpu_taps, forward_plain_ar_gpu};
 use oracle::{load, prefill, reset, tokens};
@@ -51,6 +52,23 @@ use std::time::Instant;
 
 const MAX_SEQ: usize = 2112;
 const ROWS: usize = 8;
+
+/// The window under test. `INKLING2_WINDOW_SITES` selects the row engine:
+/// unset or `legacy` = the A5 window (N shipped one-row C1 calls); otherwise
+/// the interleaved window with `rows` (every site per-row C1), `all`, or a
+/// comma list of `dense`, `experts`, `head` on the exact N-row tile.
+fn new_win(b: &Inkling2Bundle, gpu: &mut Gpu) -> VerifyWindow {
+    let mut w = VerifyWindow::new(b, gpu, ROWS).expect("window");
+    match std::env::var("INKLING2_WINDOW_SITES") {
+        Ok(s) if s != "legacy" && !s.is_empty() => {
+            let sites = WindowSites::parse(&s).expect("INKLING2_WINDOW_SITES");
+            println!("window engine: interleaved, sites {sites:?}");
+            w.set_sites(Some(sites));
+        }
+        _ => println!("window engine: legacy N x C1"),
+    }
+    w
+}
 
 // ---------------------------------------------------------------------------
 // State: snapshot, restore, digest
@@ -461,7 +479,7 @@ fn run_positions_on(
 ) {
     let (mut gpu, mut b) = (gpu_in, b_in);
     let toks = tokens(MAX_SEQ + 64);
-    let mut win = VerifyWindow::new(&b, &mut gpu, ROWS).expect("window");
+    let mut win = new_win(&b, &mut gpu);
     println!("arch {} journal arena {} KiB", gpu.arch, win.bytes() / 1024);
     let mut fails: Vec<String> = Vec::new();
     for &p in positions {
@@ -504,7 +522,7 @@ fn run_positions_on(
                     println!("P={p} N={n} keep={keep}: FAIL {e}");
                     // A failed window may leave the state open; reset the
                     // arena's view of it for the next scenario.
-                    win = VerifyWindow::new(&b, &mut gpu, ROWS).expect("window");
+                    win = new_win(&b, &mut gpu);
                 }
             }
         }
@@ -524,7 +542,7 @@ fn run_positions_on(
             if let Err(e) = r {
                 fails.push(format!("P={p} N={n} abort: {e}"));
                 println!("P={p} N={n} abort: FAIL {e}");
-                win = VerifyWindow::new(&b, &mut gpu, ROWS).expect("window");
+                win = new_win(&b, &mut gpu);
             }
         }
         // Double shrink: each publish length, then two shrinks.
@@ -549,7 +567,7 @@ fn run_positions_on(
             if let Err(e) = r {
                 fails.push(format!("P={p} N={n} {end:?}: {e}"));
                 println!("P={p} N={n} {end:?}: FAIL {e}");
-                win = VerifyWindow::new(&b, &mut gpu, ROWS).expect("window");
+                win = new_win(&b, &mut gpu);
             }
         }
         // A second rejected tail for the same kept prefix: the window's first
@@ -583,7 +601,7 @@ fn run_positions_on(
                 if let Err(e) = r {
                     fails.push(format!("P={p} other tail keep={keep}: {e}"));
                     println!("P={p} other tail keep={keep}: FAIL {e}");
-                    win = VerifyWindow::new(&b, &mut gpu, ROWS).expect("window");
+                    win = new_win(&b, &mut gpu);
                 }
             }
         }
@@ -596,6 +614,186 @@ fn run_positions_on(
         fails.len(),
         &fails[..fails.len().min(12)]
     );
+}
+
+// ---------------------------------------------------------------------------
+// Site probe: one site configuration, every N, no early stop
+// ---------------------------------------------------------------------------
+
+/// First visit/row where the window's visit outputs depart from the C1 rows'
+/// (and the logits), for `ids` at `p` under `sites`. Evidence for localizing a
+/// failing site; the state is restored afterwards.
+fn trace_diag(
+    b: &mut Inkling2Bundle,
+    gpu: &mut Gpu,
+    s: &Snap,
+    p: usize,
+    ids: &[u32],
+    sites: WindowSites,
+) -> String {
+    use hipfire_arch_inkling2::gpu_prefill::{forward_window_rows_traced, WindowHead};
+    use hipfire_arch_inkling2::{forward_prefill_gpu_with, prefill_chunk_rows};
+    use hipfire_arch_inkling2::{PrefillLogits, PrefillMode};
+    let routes = b.gpu_state.as_ref().unwrap().prefill_routes;
+    let block = prefill_chunk_rows(b, gpu);
+    restore(b, gpu, s);
+    let mut c1_tr: Vec<Vec<Vec<f32>>> = Vec::new();
+    let mut c1_lg: Vec<Vec<f32>> = Vec::new();
+    for (i, &t) in ids.iter().enumerate() {
+        let mut tr = Vec::new();
+        let mut lg = Vec::new();
+        forward_prefill_gpu_with(
+            b,
+            gpu,
+            &[t],
+            p + i,
+            PrefillLogits::Last(&mut lg),
+            PrefillMode::BLOCKED,
+            routes,
+            block,
+            Some(&mut tr),
+        )
+        .expect("c1 traced row");
+        c1_tr.push(tr);
+        c1_lg.push(lg);
+    }
+    restore(b, gpu, s);
+    let mut tr = Vec::new();
+    let lg = match forward_window_rows_traced(
+        b,
+        gpu,
+        ids,
+        p,
+        sites,
+        WindowHead::Logits,
+        None,
+        None,
+        Some(&mut tr),
+    ) {
+        Ok(l) => l,
+        Err(e) => {
+            restore(b, gpu, s);
+            return format!("window traced run failed: {e}");
+        }
+    };
+    restore(b, gpu, s);
+    let e = b.config.n_embd;
+    for v in 0..tr.len() {
+        for r in 0..ids.len() {
+            let want = &c1_tr[r][v];
+            let got = &tr[v][r * e..(r + 1) * e];
+            let bad = want
+                .iter()
+                .zip(got)
+                .filter(|(a, b)| a.to_bits() != b.to_bits())
+                .count();
+            if bad > 0 {
+                return format!("first departure at visit {v} row {r}: {bad}/{e} words differ");
+            }
+        }
+    }
+    for r in 0..ids.len() {
+        if let Some(d) = bits_diff(&c1_lg[r], &lg[r]) {
+            return format!("visits equal; logits row {r}: {d}");
+        }
+    }
+    "all visits and logits equal".to_string()
+}
+
+/// Every width N = 1..=8 under every site configuration of
+/// `INKLING2_WINDOW_SITES` (`;`-separated: `legacy`, `rows`, `all`, comma lists)
+/// at every position of `INKLING2_PROBE_P` (comma list, default 128): the full
+/// scenario (logits, taps, state after publish(N), the next 8 C1 rows), then
+/// the visit-level diagnostic of any failing width. One model load; prints one
+/// `SITE_PROBE` line per (config, P, N); fails at the end.
+#[test]
+#[ignore = "needs the typed-XTS Inkling-2 artifact + gfx1201/gfx1100/gfx1151"]
+fn window_site_probe() {
+    let ps: Vec<usize> = std::env::var("INKLING2_PROBE_P")
+        .unwrap_or_else(|_| "128".into())
+        .split(',')
+        .map(|s| s.trim().parse().expect("INKLING2_PROBE_P"))
+        .collect();
+    let specs: Vec<String> = std::env::var("INKLING2_WINDOW_SITES")
+        .unwrap_or_else(|_| "rows".into())
+        .split(';')
+        .map(|s| s.trim().to_string())
+        .collect();
+    let mut gpu = Gpu::init().expect("gpu");
+    let mut b = load(&mut gpu, MAX_SEQ);
+    let toks = tokens(MAX_SEQ + 64);
+    let mut fails = Vec::new();
+    for &p in &ps {
+        reset(&mut b, &mut gpu);
+        prefill(&mut b, &mut gpu, &toks[..p]);
+        let s = snap(&b, &gpu);
+        let cont: Vec<u32> = toks[p + 8..p + 16].to_vec();
+        // Three id sets: random ids (wide expert unions), one repeated id (every
+        // row routes alike: the most rows per expert), and the 8 ids before P
+        // (a copied span: routes the prefix already used).
+        let variants: Vec<(&str, Vec<u32>)> = vec![
+            ("rand", toks[p..p + ROWS].to_vec()),
+            ("same", vec![toks[p]; ROWS]),
+            ("copy", toks[p - ROWS..p].to_vec()),
+        ];
+        for (vname, ids) in &variants {
+            let refs = build_refs(&mut b, &mut gpu, &s, p, ids, &cont);
+            let c = Ctx {
+                p,
+                s: &s,
+                refs: &refs,
+                cont: &cont,
+            };
+            for spec in &specs {
+                let mk = |b: &Inkling2Bundle, gpu: &mut Gpu| {
+                    let mut w = VerifyWindow::new(b, gpu, ROWS).expect("window");
+                    if spec != "legacy" {
+                        w.set_sites(Some(WindowSites::parse(spec).expect("sites")));
+                    }
+                    w
+                };
+                let mut win = mk(&b, &mut gpu);
+                let sites = win.sites();
+                for n in 1..=ROWS {
+                    let end = End::Publish {
+                        keep: n,
+                        shrinks: vec![],
+                    };
+                    let r = scenario(
+                        &mut b,
+                        &mut gpu,
+                        &mut win,
+                        &c,
+                        &ids[..n],
+                        &end,
+                        true,
+                        n as u32,
+                    );
+                    let card = gpu.arch.clone();
+                    match r {
+                        Ok(()) => println!(
+                            "SITE_PROBE card={card} sites={spec} ids={vname} P={p} N={n} PASS"
+                        ),
+                        Err(e) => {
+                            println!(
+                                "SITE_PROBE card={card} sites={spec} ids={vname} P={p} N={n} FAIL {e}"
+                            );
+                            fails.push(format!("{spec} {vname} P={p} N={n}"));
+                            win = mk(&b, &mut gpu);
+                            if let Some(sites) = sites {
+                                let d = trace_diag(&mut b, &mut gpu, &s, p, &ids[..n], sites);
+                                println!(
+                                    "SITE_PROBE_DIAG card={card} sites={spec} ids={vname} P={p} N={n} {d}"
+                                );
+                            }
+                        }
+                    }
+                }
+                win.free(&mut gpu);
+            }
+        }
+    }
+    assert!(fails.is_empty(), "failing: {fails:?}");
 }
 
 #[test]
@@ -638,7 +836,7 @@ fn window_cache_cap_edge() {
     let p = MAX_SEQ - 7;
     reset(&mut b, &mut gpu);
     prefill(&mut b, &mut gpu, &toks[..p]);
-    let mut win = VerifyWindow::new(&b, &mut gpu, ROWS).expect("window");
+    let mut win = new_win(&b, &mut gpu);
     let err = win
         .prepare(&mut b, &mut gpu, p, &toks[p..p + 8])
         .expect_err("a window past the cache must be refused");
@@ -665,7 +863,7 @@ fn window_guards_and_refusals() {
     let p = 40;
     reset(&mut b, &mut gpu);
     prefill(&mut b, &mut gpu, &toks[..p]);
-    let mut win = VerifyWindow::new(&b, &mut gpu, ROWS).expect("window");
+    let mut win = new_win(&b, &mut gpu);
     let s = snap(&b, &gpu);
     let ids = &toks[p..p + 4];
     let mut checks = 0usize;
@@ -794,7 +992,7 @@ fn window_planted_faults_are_caught() {
     let ids: Vec<u32> = toks[p..p + ROWS].to_vec();
     let cont: Vec<u32> = toks[p + 8..p + 16].to_vec();
     let refs = build_refs(&mut b, &mut gpu, &s, p, &ids, &cont);
-    let mut win = VerifyWindow::new(&b, &mut gpu, ROWS).expect("window");
+    let mut win = new_win(&b, &mut gpu);
     let keep = 5;
     let resolve = |b: &mut Inkling2Bundle, gpu: &mut Gpu, win: &mut VerifyWindow| {
         restore(b, gpu, &s);
@@ -889,7 +1087,7 @@ fn window_wall_ms() {
     let mut gpu = Gpu::init().expect("gpu");
     let mut b = load(&mut gpu, MAX_SEQ);
     let toks = tokens(MAX_SEQ + 64);
-    let mut win = VerifyWindow::new(&b, &mut gpu, ROWS).expect("window");
+    let mut win = new_win(&b, &mut gpu);
     let reps: usize = std::env::var("INKLING2_VW_REPS")
         .ok()
         .and_then(|s| s.parse().ok())
@@ -981,4 +1179,151 @@ fn window_wall_ms() {
         gpu.free_tensor(taps).ok();
     }
     win.free(&mut gpu);
+}
+
+/// Window wall ms per (P, N, site configuration), ABBA across configurations in
+/// one process. Configurations come from `INKLING2_WALL_SITES` (`;`-separated:
+/// `legacy`, `rows`, comma lists, `all`); the first is repeated at the end as the
+/// A/A pair. Round `r` runs the configurations in order (odd rounds reversed),
+/// `INKLING2_VW_REPS` (default 5) windows each, after one warm-up; a cell's
+/// value is the median of the per-round medians, its A/A noise the spread of
+/// the first configuration's per-round medians and its distance to its repeat.
+/// No taps (the copy lane needs none), host argmax of every row, whole
+/// transaction: prepare + enqueue + publish(N), device-synchronised at each
+/// edge. Also times the shipped one-row C1 (eager, untapped) per P. Timing class.
+#[test]
+#[ignore = "needs the typed-XTS Inkling-2 artifact + gfx1201/gfx1100/gfx1151; timing class"]
+fn window_wall_matrix() {
+    let specs: Vec<String> = std::env::var("INKLING2_WALL_SITES")
+        .unwrap_or_else(|_| "legacy;rows;all".into())
+        .split(';')
+        .map(|s| s.trim().to_string())
+        .collect();
+    let ps: Vec<usize> = std::env::var("INKLING2_WALL_P")
+        .unwrap_or_else(|_| "128,2048".into())
+        .split(',')
+        .map(|s| s.trim().parse().expect("INKLING2_WALL_P"))
+        .collect();
+    let ns: Vec<usize> = std::env::var("INKLING2_WALL_N")
+        .unwrap_or_else(|_| "1,2,3,4,5,6,7,8".into())
+        .split(',')
+        .map(|s| s.trim().parse().expect("INKLING2_WALL_N"))
+        .collect();
+    let reps: usize = std::env::var("INKLING2_VW_REPS")
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(5);
+    let rounds = 4usize;
+    let mut gpu = Gpu::init().expect("gpu");
+    let mut b = load(&mut gpu, MAX_SEQ);
+    let toks = tokens(MAX_SEQ + 64);
+    let ms = |t: Instant| t.elapsed().as_secs_f64() * 1e3;
+    // Slots: the configurations then the first again (A/A).
+    let mut slots: Vec<String> = specs.clone();
+    slots.push(specs[0].clone());
+    let mut wins: Vec<VerifyWindow> = slots
+        .iter()
+        .map(|spec| {
+            let mut w = VerifyWindow::new(&b, &mut gpu, ROWS).expect("window");
+            if spec != "legacy" {
+                w.set_sites(Some(WindowSites::parse(spec).expect("sites")));
+            }
+            w
+        })
+        .collect();
+    for &p in &ps {
+        reset(&mut b, &mut gpu);
+        prefill(&mut b, &mut gpu, &toks[..p]);
+        let s = snap(&b, &gpu);
+        // The shipped one-row C1 (eager, untapped, host argmax).
+        let mut c1 = Vec::new();
+        for rep in 0..reps * 2 + 1 {
+            restore(&mut b, &gpu, &s);
+            for i in 0..ROWS {
+                let t0 = Instant::now();
+                let l = forward_decode_gpu(&mut b, &mut gpu, toks[p + i], p + i).expect("c1");
+                let _ = hipfire_runtime::llama::argmax(&l);
+                if rep > 0 {
+                    c1.push(ms(t0));
+                }
+            }
+        }
+        restore(&mut b, &gpu, &s);
+        let t_c1 = median(&mut c1);
+        println!(
+            "WALL_C1 card={} P={p} one-row C1 eager median {t_c1:.3} ms ({} samples)",
+            gpu.arch,
+            c1.len()
+        );
+        for &n in &ns {
+            let ids = &toks[p..p + n];
+            // [slot][round] -> (total, prepare, enqueue, publish) medians.
+            let mut cell: Vec<Vec<[f64; 4]>> = vec![Vec::new(); slots.len()];
+            for round in 0..rounds {
+                let order: Vec<usize> = if round % 2 == 0 {
+                    (0..slots.len()).collect()
+                } else {
+                    (0..slots.len()).rev().collect()
+                };
+                for si in order {
+                    let win = &mut wins[si];
+                    let mut v: Vec<[f64; 4]> = Vec::new();
+                    for r in 0..reps + 1 {
+                        let t0 = Instant::now();
+                        let t = win.prepare(&mut b, &mut gpu, p, ids).expect("prepare");
+                        gpu.hip.device_synchronize().unwrap();
+                        let t1 = Instant::now();
+                        win.enqueue(&mut b, &mut gpu, &t, HeadOut::Picks, None)
+                            .expect("enqueue");
+                        gpu.hip.device_synchronize().unwrap();
+                        let t2 = Instant::now();
+                        win.publish_prefix(&mut b, &mut gpu, &t, n)
+                            .expect("publish");
+                        gpu.hip.device_synchronize().unwrap();
+                        let t3 = Instant::now();
+                        win.shrink_last(&mut b, &mut gpu, &t, &[]).expect("shrink");
+                        win.finalize(&mut b).expect("finalize");
+                        if r > 0 {
+                            v.push([
+                                (t3 - t0).as_secs_f64() * 1e3,
+                                (t1 - t0).as_secs_f64() * 1e3,
+                                (t2 - t1).as_secs_f64() * 1e3,
+                                (t3 - t2).as_secs_f64() * 1e3,
+                            ]);
+                        }
+                    }
+                    let med = |k: usize| median(&mut v.iter().map(|x| x[k]).collect::<Vec<_>>());
+                    cell[si].push([med(0), med(1), med(2), med(3)]);
+                }
+            }
+            let agg = |si: usize, k: usize| {
+                median(&mut cell[si].iter().map(|x| x[k]).collect::<Vec<_>>())
+            };
+            for (si, spec) in slots.iter().enumerate() {
+                let rm: Vec<String> = cell[si].iter().map(|x| format!("{:.3}", x[0])).collect();
+                println!(
+                    "WALL card={} P={p} N={n} sites={spec}{} total={:.3} prepare={:.3} enqueue={:.3} publish={:.3} rounds=[{}] c1={t_c1:.3} nxc1={:.3}",
+                    gpu.arch,
+                    if si == slots.len() - 1 { " (A/A repeat)" } else { "" },
+                    agg(si, 0),
+                    agg(si, 1),
+                    agg(si, 2),
+                    agg(si, 3),
+                    rm.join(","),
+                    t_c1 * n as f64
+                );
+            }
+            let a0 = &cell[0];
+            let spread = a0.iter().map(|x| x[0]).fold(f64::MIN, f64::max)
+                - a0.iter().map(|x| x[0]).fold(f64::MAX, f64::min);
+            let aa = (agg(0, 0) - agg(slots.len() - 1, 0)).abs();
+            println!(
+                "WALL_AA card={} P={p} N={n} round_spread={spread:.3} aa_distance={aa:.3}",
+                gpu.arch
+            );
+        }
+    }
+    for w in wins {
+        w.free(&mut gpu);
+    }
 }

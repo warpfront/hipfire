@@ -75,6 +75,11 @@ use rdna_compute::{DType, Gpu, GpuTensor, Int8MmqPrepared};
 use std::ffi::c_void;
 use std::sync::{Arc, LazyLock};
 
+mod window;
+pub use window::{
+    forward_window_rows, forward_window_rows_traced, WindowHead, WindowJournal, WindowSites,
+};
+
 /// Renormalization epsilon of the sigmoid + bias router.
 const INKLING2_ROUTE_EPS: f32 = 1e-20;
 
@@ -1199,6 +1204,7 @@ fn prefill_blocks(
             row_maps: row_maps.as_ref(),
             frozen: None,
             taps: blk_taps.as_ref(),
+            win: None,
         };
         let mut o = Owned::default();
         let r = drive_block(gpu, &ctx, gs, block, &mut o, want, trace.as_deref_mut());
@@ -1715,6 +1721,7 @@ fn dense_q8_route(
         w.gpu_dtype == DType::MQ4G256V2 && w.awq_scale.is_some() && w.k == k
     };
     c.mode.gemm
+        && c.win.is_none()
         && n > 1
         && c.frozen.is_none()
         && c.routes.dense == PrefillActTier::A8
@@ -2022,6 +2029,9 @@ struct BlockCtx<'a> {
     /// `[rows, 4, n_embd]` F32 tap destination of this block (tapped prefill
     /// only; `None` on every other path).
     taps: Option<&'a GpuTensor>,
+    /// Exact verify window (N rows, per-site tile or per-row C1); `None` on
+    /// every stock path.
+    win: Option<&'a window::WindowCtx<'a>>,
 }
 
 struct VisitOut {
@@ -2266,8 +2276,14 @@ fn visit_body(
         (&layer.wr, rot_r, r),
         (&layer.wgate, rot_g, gate),
     ];
-    let one_row_proj = n == 1 && gpu.arch_caps.is_gfx1201();
-    if one_row_proj {
+    let one_row_proj = n == 1 && gpu.arch_caps.is_gfx1201() && c.win.is_none();
+    if let Some(w) = c.win {
+        let ps: Vec<_> = projs
+            .iter()
+            .map(|&(wt, x, y)| (wt, ar.get(x), ar.get(y)))
+            .collect();
+        window::dense_group(gpu, w.sites.dense, &ps, n)?;
+    } else if one_row_proj {
         let ps: Vec<_> = projs
             .iter()
             .map(|&(w, x, y)| (w, ar.get(x), ar.get(y)))
@@ -2429,8 +2445,24 @@ fn visit_body(
         attn_one_row_pos(gpu, cfg, layer, gs, f, visit, ar, q, r, sinks, attn_heads)?;
     } else {
         match (c.row_maps, staged, kv_f32) {
+            (_, Some(st), _) if c.win.is_some() => window::attn_rows(
+                gpu,
+                cfg,
+                layer,
+                gs.live()?,
+                ar,
+                c.win.expect("window"),
+                visit,
+                p,
+                n,
+                q,
+                r,
+                sinks,
+                st,
+                attn_heads,
+            )?,
             (Some(maps), _, _) if one_row => attn_one_row(
-                gpu, cfg, layer, gs, ar, maps, visit, q, r, sinks, attn_heads,
+                gpu, cfg, layer, gs, ar, maps, 0, visit, q, r, sinks, attn_heads,
             )?,
             (_, Some(st), _) => attn_blocked(
                 gpu,
@@ -2470,7 +2502,7 @@ fn visit_body(
     }
     // Output gate (sigmoid · mul folded into the `wo` producer), projection,
     // post conv + residual.
-    if !one_row_proj {
+    if !one_row_proj && c.win.is_none() {
         if q8 {
             linear_q8(gpu, &layer.wgate, ar.get(rot_g), ar.get(gate), n)?;
         } else {
@@ -2523,6 +2555,15 @@ fn visit_body(
     let fold_o = c.frozen.is_some() && one_row_proj;
     if q8 {
         linear_q8(gpu, &layer.wo, ar.get(rot_o), ar.get(wo_out), n)?;
+    } else if let Some(w) = c.win {
+        window::dense_single(
+            gpu,
+            w.sites.dense,
+            &layer.wo,
+            ar.get(rot_o),
+            ar.get(wo_out),
+            n,
+        )?;
     } else if !fold_o {
         linear_rot(gpu, &layer.wo, ar.get(rot_o), ar.get(wo_out), n, gemm)?;
     }
@@ -2683,7 +2724,10 @@ fn visit_body(
         idx: topk_idx,
         w: topk_w,
     };
-    experts_rows(gpu, c, layer, ar, ffn_normed, route, moe_raw)?;
+    match c.win {
+        Some(w) => window::experts(gpu, c, w, layer, ar, ffn_normed, route, moe_raw)?,
+        None => experts_rows(gpu, c, layer, ar, ffn_normed, route, moe_raw)?,
+    }
     let visit_out = match c.frozen {
         Some(f) => ar.push(view(f.visit_out, 0, &[ne])?),
         None => ar.f32(gpu, ne, "visit_out")?,
@@ -2721,6 +2765,20 @@ fn visit_body(
             ),
             "conv history",
         )?;
+        if let Some(j) = c.win.and_then(|w| w.journal.as_ref()) {
+            window::journal_conv(
+                gpu,
+                j,
+                visit,
+                &[
+                    (ar.get(k_raw), 0, ekv),
+                    (ar.get(v_raw), ekv, ekv),
+                    (ar.get(wo_out), 2 * ekv, e),
+                    (ar.get(moe_raw), 2 * ekv + e, e),
+                ],
+                n,
+            )?;
+        }
     }
     Ok((visit_out, push))
 }
@@ -3035,6 +3093,7 @@ fn attn_one_row(
     gs: &Inkling2GpuState,
     ar: &mut Arena,
     maps: &RowMaps,
+    row: usize,
     visit: usize,
     q: T,
     r: T,
@@ -3044,10 +3103,10 @@ fn attn_one_row(
     let nh = cfg.n_head;
     let hd = cfg.head_dim;
     let (n_kv, slots, dists) = maps.get(gs.visit_rows[visit])?;
-    let rel = view(ar.get(r), 0, &[nh, cfg.n_rel])?;
-    let sink = view(ar.get(sinks), 0, &[nh])?;
-    let qv = view(ar.get(q), 0, &[nh, hd])?;
-    let out = view(ar.get(attn_heads), 0, &[nh * hd])?;
+    let rel = view(ar.get(r), row * nh * cfg.n_rel, &[nh, cfg.n_rel])?;
+    let sink = view(ar.get(sinks), row * nh, &[nh])?;
+    let qv = view(ar.get(q), row * nh * hd, &[nh, hd])?;
+    let out = view(ar.get(attn_heads), row * nh * hd, &[nh * hd])?;
     if gs.attn_fa2 {
         // The relative bias is computed inside the partial kernel (bitwise
         // `inkling2_rel_bias_gather_f32`).
@@ -3910,6 +3969,9 @@ fn head_rows(
     o: &Owned,
     head: HeadRows,
 ) -> Result<Vec<(usize, Vec<f32>)>, String> {
+    if let Some(w) = c.win {
+        return window::head_rows(gpu, c, w, o, head);
+    }
     let cfg = c.cfg;
     let gw = c.gw;
     let n = c.rows;
@@ -4061,6 +4123,7 @@ pub(crate) fn frozen_visit(
         row_maps: None,
         frozen: Some(f),
         taps: None,
+        win: None,
     };
     let mut g = Gs::Frozen(gs);
     visit_body(

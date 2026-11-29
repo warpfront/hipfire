@@ -6,13 +6,20 @@
 //! per-row exact verify, `publish_prefix`, `abort`, `shrink_last`
 //! (`DESIGN.md` §4, slice A5; veto rules 1 and 2). N = 1..=[`MAX_WINDOW_ROWS`].
 //!
-//! **Arithmetic.** Every row of a window runs the shipped one-row C1 forward
-//! ([`forward_prefill_gpu_taps`] / [`forward_prefill_gpu`] at one row: the eager
-//! blocked decode), one after another in causal order. Each row's logits, taps
-//! and state writes are therefore the C1 row's by construction; the window adds
-//! no arithmetic of its own. It is slow and exact. Faster sites (dense rows,
-//! head rows, grouped experts, N-query attention) replace the per-row call one
-//! at a time later, each under the oracle (`tests/verify_window_hw.rs`).
+//! **Arithmetic.** Two row engines, both bit-equal to the shipped one-row C1
+//! forward ([`forward_prefill_gpu_taps`] / [`forward_prefill_gpu`] at one row:
+//! the eager blocked decode) row by row.
+//!
+//! * The legacy engine ([`VerifyWindow::set_sites`] `None`, the default) runs
+//!   N C1 calls, one after another in causal order: exact by construction, slow
+//!   (window ~ N x C1).
+//! * The interleaved engine (`Some(`[`WindowSites`]`)`, slice B3,
+//!   [`forward_window_rows`]) runs the 48 visits once over all N rows: the
+//!   row-batched glue is row-exact, attention is the per-row decode attention
+//!   in position order, and each site (dense projections, routed experts, LM
+//!   head) is either the per-row C1 call or an exact N-row tile that reads each
+//!   weight once. Every site is verified against the C1 rows under the same
+//!   oracle (`tests/verify_window_hw.rs`, `INKLING2_WINDOW_SITES`).
 //!
 //! **State.** The rows write the live cache in place: a full-attention visit
 //! appends at slots `P..P+N` (unreachable until the cursors advance), an SWA
@@ -48,7 +55,10 @@
 use crate::arch_model::Inkling2Bundle;
 use crate::dspark_body::TAP_ROW;
 use crate::gpu::Inkling2GpuState;
-use crate::gpu_prefill::{forward_prefill_gpu, forward_prefill_gpu_taps, PrefillLogits};
+use crate::gpu_prefill::{
+    forward_prefill_gpu, forward_prefill_gpu_taps, forward_window_rows, PrefillLogits, WindowHead,
+    WindowJournal, WindowSites,
+};
 use rdna_compute::{DType, Gpu, GpuTensor};
 
 /// Widest window the transaction (and its journal arena) serves.
@@ -130,6 +140,10 @@ pub struct VerifyWindow {
     undo: GpuTensor,
     next_id: u64,
     open: Option<Open>,
+    /// `None`: the legacy window (N shipped one-row C1 calls, row after row).
+    /// `Some`: the interleaved window ([`forward_window_rows`]) with these
+    /// sites on the exact N-row tile and the others per-row C1.
+    sites: Option<WindowSites>,
 }
 
 fn hip<T>(r: Result<T, hip_bridge::HipError>, what: &str) -> Result<T, String> {
@@ -191,12 +205,26 @@ impl VerifyWindow {
             undo,
             next_id: 1,
             open: None,
+            sites: None,
         })
     }
 
     /// Device bytes the arena holds.
     pub fn bytes(&self) -> u64 {
         (self.conv_bank.buf.size() + self.undo.buf.size()) as u64
+    }
+
+    /// Select the row engine: `None` runs N shipped one-row C1 calls
+    /// (the A5 window); `Some(sites)` runs the visit-interleaved window with
+    /// each named site on its exact N-row tile and every other site per-row C1.
+    /// Takes effect at the next [`Self::enqueue`].
+    pub fn set_sites(&mut self, sites: Option<WindowSites>) {
+        self.sites = sites;
+    }
+
+    /// The row engine in force.
+    pub fn sites(&self) -> Option<WindowSites> {
+        self.sites
     }
 
     /// Free the arena. A ticket still open leaves the state `verify_open`
@@ -504,6 +532,9 @@ impl VerifyWindow {
         n: usize,
         out: &mut WindowRows,
     ) -> Result<(), String> {
+        if let Some(sites) = self.sites {
+            return self.run_window(bundle, gpu, ticket, head, taps, p, sites, out);
+        }
         for i in 0..n {
             let id = [ticket.ids[i]];
             let view = taps.map(|t| GpuTensor {
@@ -537,6 +568,59 @@ impl VerifyWindow {
             if i + 1 < n {
                 let gs = Self::gs(bundle)?;
                 self.snapshot_conv(gpu, gs, i + 1)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// The interleaved engine: one visit-by-visit pass over all rows.
+    #[allow(clippy::too_many_arguments)]
+    fn run_window(
+        &self,
+        bundle: &mut Inkling2Bundle,
+        gpu: &mut Gpu,
+        ticket: &Ticket,
+        head: HeadOut,
+        taps: Option<&GpuTensor>,
+        p: usize,
+        sites: WindowSites,
+        out: &mut WindowRows,
+    ) -> Result<(), String> {
+        let journal = WindowJournal {
+            bank: &self.conv_bank,
+            n_visit: self.n_visit,
+            conv_bytes: self.conv_bytes,
+        };
+        let want = if head == HeadOut::None {
+            WindowHead::None
+        } else {
+            WindowHead::Logits
+        };
+        Self::gs(bundle)?.verify_open = false;
+        let r = forward_window_rows(
+            bundle,
+            gpu,
+            &ticket.ids,
+            p,
+            sites,
+            want,
+            taps,
+            Some(journal),
+        );
+        Self::gs(bundle)?.verify_open = true;
+        let rows = r?;
+        match head {
+            HeadOut::None => {}
+            HeadOut::Picks => {
+                for logits in &rows {
+                    out.picks.push(hipfire_runtime::llama::argmax(logits));
+                }
+            }
+            HeadOut::AllLogits => {
+                for logits in rows {
+                    out.picks.push(hipfire_runtime::llama::argmax(&logits));
+                    out.logits.push(logits);
+                }
             }
         }
         Ok(())
