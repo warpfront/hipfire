@@ -176,3 +176,85 @@ fn paired_sidecar_is_admitted_and_auto_off_never_open_it() {
         );
     }
 }
+
+/// Load level (the carrier), on a real device: admission passes with the paired
+/// sidecar in place, then the sidecar is removed / swapped for another trunk's
+/// before the load runs. The load must fail naming the sidecar, with no model
+/// returned and the device's free memory unchanged (nothing was uploaded).
+#[test]
+#[ignore = "needs a GPU, the artifact-C trunk and its sidecars (INKLING2_SPEC_*)"]
+fn load_level_sidecar_failures_fail_before_any_allocation() {
+    use hipfire_loader::admission::SourceAdmission;
+    let trunk = env_path("INKLING2_SPEC_TRUNK");
+    let sidecar = env_path("INKLING2_SPEC_SIDECAR");
+    let other = env_path("INKLING2_SPEC_OTHER_SIDECAR");
+    let mut gpu = rdna_compute::Gpu::init().expect("gpu");
+    let paired = "inkling2-mini-xts-c-dspark.hfq";
+    for (tag, replace) in [("missing", None), ("mismatched", Some(other))] {
+        let dir = scratch(&format!("load-{tag}"), &trunk, Some((&sidecar, paired)));
+        let path = dir.join("inkling2-mini-xts-c.hfq");
+        let path = path.to_str().unwrap();
+        let admission: SourceAdmission = admit_source_with_options(
+            path,
+            1,
+            1,
+            KvBackendRequest::Automatic,
+            None,
+            gpu.arch.as_str(),
+            None,
+            "auto",
+            None,
+            4096,
+            KvBackendHints::without_device(),
+            SourceAdmissionOptions {
+                spec: mtp_on(),
+                ..SourceAdmissionOptions::default()
+            },
+        )
+        .expect("admission with the paired sidecar");
+        // The sidecar changes between admission and load.
+        std::fs::remove_file(dir.join(paired)).unwrap();
+        if let Some(other) = replace {
+            std::os::unix::fs::symlink(other, dir.join(paired)).unwrap();
+        }
+        let free_before = gpu.device_mem_info().unwrap().0;
+        let opens_before = HfqFile::open_count();
+        let result = hipfire_loader::load_admitted_with_gemma4_drafter(
+            admission,
+            path,
+            4096,
+            None,
+            hipfire_config::Deepseek4ComputePlacement::Single,
+            None,
+            None,
+            3,
+            None,
+            None,
+            None,
+            None,
+            None,
+            1,
+            mtp_on(),
+            &mut gpu,
+        );
+        let error = match result {
+            Ok(_) => panic!("{tag}: the load must refuse"),
+            Err(e) => e,
+        };
+        assert!(
+            error.contains("dspark") || error.contains("sidecar"),
+            "{tag}: {error}"
+        );
+        let free_after = gpu.device_mem_info().unwrap().0;
+        assert!(
+            free_before.abs_diff(free_after) < (64 << 20),
+            "{tag}: device memory moved {} -> {} bytes",
+            free_before,
+            free_after
+        );
+        eprintln!(
+            "{tag}: refused at load (opens {}): {error}",
+            HfqFile::open_count() - opens_before
+        );
+    }
+}
