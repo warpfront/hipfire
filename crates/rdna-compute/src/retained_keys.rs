@@ -279,9 +279,9 @@ impl RetainedKeys {
                 .to_owned();
             if key.prepared {
                 self.poison_all(&reason);
-                return;
+            } else {
+                key.poisoned = true;
             }
-            key.poisoned = true;
         }
         // A scratch growth inside the admitted forward reached only the key's
         // controller: apply it to the parked AR controller too.
@@ -295,7 +295,7 @@ impl RetainedKeys {
             ) {
                 gpu.replay.rearm_after_layout_growth();
             }
-            key.check_growth(gpu, epoch);
+            self.keys[index].check_growth(gpu, epoch);
         }
     }
 
@@ -451,21 +451,37 @@ fn tape_allocations(gpu: &Gpu, launches: usize) -> Vec<(u64, u64)> {
 
 /// Why a prepared tape is not proven clear of the growths since `epoch`.
 fn tape_hazard(gpu: &Gpu, allocations: &[(u64, u64)], epoch: u64) -> Option<String> {
-    let Some(freed) = crate::scratch::freed_scratch_since(epoch) else {
+    growth_hazard(
+        allocations,
+        crate::scratch::freed_scratch_since(epoch).as_deref(),
+        |base| {
+            gpu.hip
+                .mem_get_address_range(base as usize as *mut std::ffi::c_void)
+                .ok()
+                .map(|(b, s)| (b as usize as u64, s as u64))
+        },
+    )
+}
+
+/// The keep/rearm decision: `freed` is the logged frees since prepare
+/// (`None`: the log no longer reaches back), `live(base)` the allocation the
+/// base resolves to now.
+fn growth_hazard(
+    allocations: &[(u64, u64)],
+    freed: Option<&[(u64, u64)]>,
+    live: impl Fn(u64) -> Option<(u64, u64)>,
+) -> Option<String> {
+    let Some(freed) = freed else {
         return Some("the freed-scratch log no longer reaches the prepare epoch".to_owned());
     };
-    if let Some(hit) = overlapping(allocations, &freed) {
+    if let Some(hit) = overlapping(allocations, freed) {
         return Some(format!("the tape names freed scratch {hit:#x?}"));
     }
     // A growth outside the scratch helpers frees without logging: every
     // allocation must still resolve to the base and size it had at prepare.
     allocations.iter().find_map(|&(base, size)| {
-        let live = gpu
-            .hip
-            .mem_get_address_range(base as usize as *mut std::ffi::c_void)
-            .ok()
-            .map(|(b, s)| (b as usize as u64, s as u64));
-        (live != Some((base, size))).then(|| format!("allocation {base:#x}+{size:#x} changed"))
+        (live(base) != Some((base, size)))
+            .then(|| format!("allocation {base:#x}+{size:#x} changed"))
     })
 }
 
@@ -566,5 +582,23 @@ mod tests {
             Some((0x2000, 0x1001))
         );
         assert_eq!(overlapping(&tape, &[]), None);
+    }
+
+    /// S1 (HIPF-684): the keep/rearm decision after a growth.
+    #[test]
+    fn growth_hazard_keeps_only_untouched_tapes() {
+        let tape = [(0x1000, 0x100), (0x3000, 0x100)];
+        let same = |base: u64| tape.iter().copied().find(|&(b, _)| b == base);
+        // Untouched: no overlapping free, every allocation unchanged.
+        assert_eq!(growth_hazard(&tape, Some(&[(0x2000, 0x100)]), same), None);
+        // A logged free inside a tape allocation rearms.
+        assert!(growth_hazard(&tape, Some(&[(0x3080, 0x10)]), same).is_some());
+        // A free outside the helpers: the base now resolves to another size,
+        // or to nothing.
+        let grown = |base: u64| Some((base, if base == 0x3000 { 0x200 } else { 0x100 }));
+        assert!(growth_hazard(&tape, Some(&[]), grown).is_some());
+        assert!(growth_hazard(&tape, Some(&[]), |_| None).is_some());
+        // The log no longer reaches the prepare epoch.
+        assert!(growth_hazard(&tape, None, same).is_some());
     }
 }
