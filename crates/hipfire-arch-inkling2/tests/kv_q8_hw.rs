@@ -101,6 +101,9 @@ fn teardown(mut b: Inkling2Bundle, gpu: &mut Gpu) {
     if let Some(gw) = b.gpu_weights.take() {
         gw.free_gpu(gpu);
     }
+    // Weight slabs are released only by a drain: without it the next load
+    // (24 GiB gfx1100) cannot fit a second copy of the weights.
+    gpu.drain_pool();
 }
 
 fn reset(b: &mut Inkling2Bundle, gpu: &mut Gpu) {
