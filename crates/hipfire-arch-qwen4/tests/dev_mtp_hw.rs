@@ -17,6 +17,7 @@
 //!   before any comparison runs.
 //! * `HIPFIRE_QWEN4_DEV_EXPECT_REFUSAL` - (refusal test only) substring the
 //!   `attach_mtp` error must contain.
+//! * `RUST_MIN_STACK=33554432` - test thread stack for a debug Flash-Next load.
 //!
 //! MTP input path: DIRECT. S0 step 0 conditions the head on the reference
 //! trunk's pre-final-mixer streams (`mtp.in.backbone_multi_stream`, rows for
@@ -71,6 +72,7 @@ fn env_path(name: &str) -> PathBuf {
 struct Loaded {
     bundle: Qwen4Bundle,
     gpu: Gpu,
+    scratch_mode: hipfire_arch_qwen4::gpu_forward::Qwen4ForwardScratchMode,
     max_seq: usize,
     vocab: usize,
     hidden: usize,
@@ -185,6 +187,7 @@ fn load_dev(attach_forward: bool) -> Result<Loaded, String> {
         bundle,
         gpu,
         max_seq,
+        scratch_mode,
         vocab,
         hidden,
         hc_count,
@@ -478,21 +481,44 @@ impl Drop for Report {
 #[test]
 #[ignore = "needs a HIP GPU and HIPFIRE_QWEN4_DEV_ARTIFACT with an MTP head"]
 fn dev_mtp_attach_uses_allocated_trunk_capacity() {
-    let mut loaded = load_dev(true).unwrap_or_else(|error| panic!("load: {error}"));
-    let max_seq = loaded.max_seq;
-    let oversized = max_seq + 1;
-    loaded.bundle.state.max_seq_len = oversized;
-    let rejected = loaded.bundle.attach_mtp(&mut loaded.gpu, oversized);
-    loaded.bundle.state.max_seq_len = max_seq;
-    let error = rejected.expect_err("the public state field cannot extend the allocation");
-    assert_eq!(
-        error.to_string(),
-        format!("Qwen4 bundle config: MTP max_seq {oversized} exceeds trunk capacity {max_seq}")
-    );
+    let mut loaded = load_dev(false).unwrap_or_else(|error| panic!("load: {error}"));
+    let smaller = loaded.max_seq / 2;
+    let mut replacement = hipfire_arch_qwen4::state::Qwen4State::new(
+        &mut loaded.gpu,
+        &loaded.bundle.config,
+        smaller,
+        loaded.bundle.state_format(),
+    )
+    .expect("allocate smaller trunk state");
+    let oversized = smaller + 1;
+    replacement.max_seq_len = loaded.max_seq;
+    let original = std::mem::replace(&mut loaded.bundle.state, replacement);
+    let expected =
+        format!("Qwen4 bundle config: MTP max_seq {oversized} exceeds trunk capacity {smaller}");
+    let error = loaded
+        .bundle
+        .attach_mtp(&mut loaded.gpu, oversized)
+        .expect_err("the public state field cannot extend the replacement allocation");
+    assert_eq!(error.to_string(), expected);
+    loaded.bundle.state.max_seq_len = smaller;
     loaded
         .bundle
-        .attach_mtp(&mut loaded.gpu, max_seq)
+        .attach_forward(&mut loaded.gpu, smaller, loaded.scratch_mode)
+        .expect("reserve for the smaller trunk");
+    let replacement = std::mem::replace(&mut loaded.bundle.state, original);
+    let error = loaded
+        .bundle
+        .attach_mtp(&mut loaded.gpu, oversized)
+        .expect_err("installing a larger state cannot extend the existing reserve");
+    assert_eq!(error.to_string(), expected);
+    loaded
+        .bundle
+        .attach_mtp(&mut loaded.gpu, smaller)
         .expect("a rejected request leaves the bundle ready to attach");
+    let original = std::mem::replace(&mut loaded.bundle.state, replacement);
+    original
+        .free_gpu(&mut loaded.gpu)
+        .expect("free original state");
     loaded.free();
 }
 

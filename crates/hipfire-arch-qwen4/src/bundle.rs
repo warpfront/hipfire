@@ -173,7 +173,7 @@ pub struct Qwen4Bundle {
     pub config: Qwen4Config,
     pub weights: Qwen4Weights,
     pub state: Qwen4State,
-    allocated_max_seq: usize,
+    selector_context_limit: Option<usize>,
     /// Resident image tower; absent when vision is disabled or no sidecar was admitted.
     pub vision: Option<(
         crate::vision::Qwen4VisionConfig,
@@ -1035,7 +1035,7 @@ impl Qwen4Bundle {
             config,
             weights,
             state,
-            allocated_max_seq: max_seq_len,
+            selector_context_limit: None,
             vision: None,
             image_context: None,
             ple,
@@ -1908,25 +1908,7 @@ impl Qwen4Bundle {
                 );
             }
         }
-        // The gfx1201 / gfx1100 BF16 split selector and the gfx1151 recorded
-        // score/select pair keep their scores in the selector slot. Reserve the
-        // upper bound now, before any capture or record, so no
-        // retained decode tape ever sees that slot grow or move. A no-op unless
-        // one of those routes can run.
-        if let Some(qsa) = self.state.qsa.first() {
-            let reserved = rdna_compute::tensor_ops::reserve_qsa_bf16_split_scratch(
-                gpu,
-                qsa.pooled_keys.dtype,
-                qsa.pooled_capacity,
-            )
-            .map_err(BundleError::Hip)?;
-            if reserved > 0 {
-                eprintln!(
-                    "  qwen4 QSA selector: {} MiB score/filter scratch reserved",
-                    reserved >> 20
-                );
-            }
-        }
+        self.reserve_selector_scratch(gpu)?;
         // Admitted NPU numerics read stock MQ6, including z/a/b, before the
         // overlay swap. Effective off does no downloads, allocation or logging.
         #[cfg(target_os = "linux")]
@@ -2182,7 +2164,9 @@ impl Qwen4Bundle {
                 "Qwen4 MTP resources are already attached".to_string(),
             ));
         }
-        Self::require_mtp_context_fits(max_seq, self.allocated_max_seq)?;
+        let state_limit = self.state.allocated_max_seq();
+        let trunk_limit = state_limit.min(self.selector_context_limit.unwrap_or(state_limit));
+        Self::require_mtp_context_fits(max_seq, trunk_limit)?;
         // Read once per load, like the other D2 knobs. The head follows the
         // trunk's D2 verdict (`split_layers` is the trunk's armed set only:
         // the head executor never enters `forward.moe`).
@@ -2427,6 +2411,30 @@ impl Qwen4Bundle {
                 profile: profile.to_string(),
             })
         }
+    }
+
+    fn reserve_selector_scratch(&mut self, gpu: &mut Gpu) -> Result<(), BundleError> {
+        let limit = self.state.allocated_max_seq();
+        if let Some(mtp) = &self.mtp {
+            Self::require_mtp_context_fits(mtp.context_capacity(), limit)?;
+        }
+        if let Some(qsa) = self.state.qsa.first() {
+            let bytes = rdna_compute::tensor_ops::reserve_qsa_bf16_split_scratch(
+                gpu,
+                qsa.pooled_keys.dtype,
+                self.state.allocated_pooled_capacity(),
+            )
+            .map_err(BundleError::Hip)?;
+            if bytes > 0 {
+                eprintln!(
+                    "  qwen4 QSA selector: {} MiB score/filter scratch reserved",
+                    bytes >> 20
+                );
+            }
+        }
+        // A later state swap cannot enlarge the reserve made for this forward.
+        self.selector_context_limit = Some(limit);
+        Ok(())
     }
 
     fn require_mtp_context_fits(max_seq: usize, trunk_capacity: usize) -> Result<(), BundleError> {
@@ -7713,14 +7721,7 @@ impl Qwen4Bundle {
             }
             .map_err(BundleError::Hip)?;
         }
-        if let Some(qsa) = self.state.qsa.first() {
-            rdna_compute::tensor_ops::reserve_qsa_bf16_split_scratch(
-                gpu,
-                qsa.pooled_keys.dtype,
-                qsa.pooled_capacity,
-            )
-            .map_err(BundleError::Hip)?;
-        }
+        self.reserve_selector_scratch(gpu)?;
         // The overlay and requantization the ordinary attach applies before the forward is built.
         let _overlay_route = self.apply_pending_trunk_overlay(gpu)?;
         self.apply_pending_hc8_sidecar(gpu)?;

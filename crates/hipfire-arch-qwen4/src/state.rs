@@ -2406,6 +2406,7 @@ pub struct Qwen4State {
     pub ple_history: PleHistory,
     pub position: usize,
     pub max_seq_len: usize,
+    allocated_max_seq: usize,
     pub qsa_selected_capacity: usize,
     snapshot_arena: Qwen4StateSnapshotArena,
     /// Few-row verify rollback points per GDN layer: (recurrent-state ring,
@@ -2468,6 +2469,14 @@ pub struct Qwen4State {
 }
 
 impl Qwen4State {
+    pub(crate) fn allocated_max_seq(&self) -> usize {
+        self.allocated_max_seq
+    }
+
+    pub(crate) fn allocated_pooled_capacity(&self) -> usize {
+        self.allocated_max_seq.div_ceil(self.qsa_compress)
+    }
+
     /// Allocate all mutable device buffers once, the QSA context arenas as
     /// legacy full-capacity allocations; see [`Self::new_with_backend`].
     pub fn new(
@@ -2869,6 +2878,7 @@ impl Qwen4State {
             ple_history,
             position: 0,
             max_seq_len,
+            allocated_max_seq: max_seq_len,
             qsa_selected_capacity: selected_capacity,
             snapshot_arena,
             row_capture: Vec::new(),
@@ -7150,6 +7160,7 @@ mod tests {
             ple_history,
             position,
             max_seq_len: 8,
+            allocated_max_seq: 8,
             qsa_selected_capacity: 0,
             snapshot_arena: arena,
             row_capture: Vec::new(),
