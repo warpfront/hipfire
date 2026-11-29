@@ -13293,7 +13293,7 @@ fn inkling2_note_spec_attached(
     hipfire_config::load_summary::note(
         hipfire_config::load_summary::Facet::SpecOn,
         format!(
-            "mtp route, mechanism=dspark ({name}), K<=7 greedy interleaved, mtp_measured_ar_floor=false, slower than AR"
+            "mtp route, mechanism=dspark ({name}), K<=7 interleaved (greedy exact, sampled by rejection), mtp_measured_ar_floor=false, slower than AR"
         ),
     );
 }
