@@ -62,7 +62,9 @@ use rdna_compute::ffn_activation::{
     CombineOrder, FfnActivation, FfnActivationGrouped, FfnActivationGroupedI8, FfnActivationRows,
     FfnAwq, MoeCombine, MoeRouterTopK, RouterKind,
 };
-use rdna_compute::inkling2_attention::{inkling2_attn_fa2_splits, Fa2Bias, Inkling2Fa2DecodePos};
+use rdna_compute::inkling2_attention::{
+    inkling2_attn_fa2_long_splits, inkling2_attn_fa2_splits, Fa2Bias, Inkling2Fa2DecodePos,
+};
 use rdna_compute::inkling2_attention_prefill::{Inkling2PrefillAttn, INKLING2_ATTN_PREFILL_REL};
 use rdna_compute::inkling2_fuse::{FzRow, FzTarget, Inkling2FzMixNormRot};
 use rdna_compute::inkling2_fuse_post::{FzKv16, Inkling2DecodeAddr, Inkling2FzAttnPost};
@@ -2784,7 +2786,8 @@ fn attn_row_exact(
         let qv = view(ar.get(q), i * eattn, &[nh, hd])?;
         let out = view(ar.get(attn_heads), i * eattn, &[eattn])?;
         if gs.attn_fa2 {
-            let splits = inkling2_attn_fa2_splits(n_kv);
+            let splits =
+                inkling2_attn_fa2_splits(n_kv, inkling2_attn_fa2_long_splits(&gpu.arch_caps));
             // The state's persistent partition scratch, as the decode visit uses it.
             hip(
                 gpu.inkling2_attn_decode_fa2(
@@ -3053,7 +3056,7 @@ fn attn_one_row(
                 &gs.fa2_oacc,
                 &out,
                 n_kv,
-                inkling2_attn_fa2_splits(n_kv),
+                inkling2_attn_fa2_splits(n_kv, inkling2_attn_fa2_long_splits(&gpu.arch_caps)),
             ),
             "attn fa2",
         );

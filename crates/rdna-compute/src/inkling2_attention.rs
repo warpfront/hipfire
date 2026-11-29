@@ -516,15 +516,36 @@ pub const INKLING2_ATTN_KV_HEADS: usize = 8;
 pub const INKLING2_ATTN_HEAD_DIM: usize = 128;
 pub const INKLING2_ATTN_MAX_SPLITS: usize = 32;
 
-/// Partition count measured fastest on R9700 per key count (replay receipts
-/// `attn-replay/out/receipts-v2.jsonl`).
-pub fn inkling2_attn_fa2_splits(n_kv: usize) -> usize {
+/// Key count past which the per-arch long-context partition count applies
+/// ([`inkling2_attn_fa2_long_splits`]); at or below it the rule is the one
+/// measured on R9700 (replay receipts `attn-replay/out/receipts-v2.jsonl`).
+pub const INKLING2_ATTN_LONG_FROM: usize = 8192;
+
+/// Partition count for `n_kv > INKLING2_ATTN_LONG_FROM` on this card: 32 on
+/// gfx1100 and gfx1151, 8 elsewhere. Kernel sweep (`inkling2_split_sweep_hw`,
+/// one full-attention visit, 8K..1M keys, 2026-11-29): gfx1100 runs 8 splits
+/// at about half the speed of 32. gfx1201 keeps 8: its kernel sweep favoured
+/// 32 by 5-25%, but the served decode ABBA was 1.7% slower at 524,288 keys
+/// (50.7 vs 49.8 ms/token) and 0.5% slower at 32,768. The gfx11 device twin
+/// `ink_fa2_splits` picks the same value from the compile target.
+pub fn inkling2_attn_fa2_long_splits(caps: &ArchCaps) -> usize {
+    if caps.is_gfx1100() || caps.is_gfx1151() {
+        32
+    } else {
+        8
+    }
+}
+
+/// Partition count per key count; `long` is the card's
+/// [`inkling2_attn_fa2_long_splits`].
+pub fn inkling2_attn_fa2_splits(n_kv: usize, long: usize) -> usize {
     match n_kv {
         0..=128 => 2,
         129..=192 => 4,
         193..=2048 => 8,
         2049..=4096 => 16,
-        _ => 8,
+        4097..=INKLING2_ATTN_LONG_FROM => 8,
+        _ => long,
     }
 }
 

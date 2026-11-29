@@ -58,7 +58,9 @@ use hipfire_runtime::llama::{rotate_x_mq_for, weight_gemv};
 use rdna_compute::ffn_activation::{
     CombineOrder, FfnActivation, FfnActivationRows, FfnAwq, MoeCombine, MoeRouterTopK, RouterKind,
 };
-use rdna_compute::inkling2_attention::{inkling2_attn_fa2_splits, Fa2Bias};
+use rdna_compute::inkling2_attention::{
+    inkling2_attn_fa2_long_splits, inkling2_attn_fa2_splits, Fa2Bias,
+};
 use rdna_compute::{DType, Gpu, GpuTensor};
 use std::collections::HashMap;
 use std::ffi::c_void;
@@ -1157,7 +1159,7 @@ fn run_visit(
     if gs.attn_fa2 {
         // Split-KV FA2 (gfx1201): same q / KV / biased scores / ring slots;
         // partition scratch is the state's persistent `fa2_lse` / `fa2_oacc`.
-        let splits = inkling2_attn_fa2_splits(n_kv);
+        let splits = inkling2_attn_fa2_splits(n_kv, inkling2_attn_fa2_long_splits(&gpu.arch_caps));
         let qv = step!(view2(&tmp[q], nh, hd), "view");
         step!(
             hip(

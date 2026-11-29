@@ -33,8 +33,8 @@
 use std::ffi::c_void;
 
 use rdna_compute::inkling2_attention::{
-    inkling2_attn_fa2_splits, Fa2Bias, Inkling2Fa2DecodePos, INKLING2_ATTN_FA2_MERGE_POS,
-    INKLING2_ATTN_FA2_MERGE_POS_GFX11, INKLING2_ATTN_FA2_PARTIAL_POS,
+    inkling2_attn_fa2_long_splits, inkling2_attn_fa2_splits, Fa2Bias, Inkling2Fa2DecodePos,
+    INKLING2_ATTN_FA2_MERGE_POS, INKLING2_ATTN_FA2_MERGE_POS_GFX11, INKLING2_ATTN_FA2_PARTIAL_POS,
     INKLING2_ATTN_FA2_PARTIAL_POS_GFX11,
 };
 use rdna_compute::inkling2_fuse::{FzRow, Inkling2FzMixNormRot, INKLING2_FZ_MIX_NORM_ROT};
@@ -600,7 +600,7 @@ impl Fa2Fx {
 
 /// `max(splits(min(n, ring)))` over the inclusive key-count bucket of
 /// `n_full` (cuts 128 / 192 / 2048 / 4096, final bound 8192), REDLINE-PLAN §3.
-fn bucket_cap(n_full: usize, ring: usize) -> usize {
+fn bucket_cap(n_full: usize, ring: usize, long: usize) -> usize {
     let cuts = [128usize, 192, 2048, 4096, 8192];
     let hi = *cuts.iter().find(|&&c| n_full <= c).unwrap_or(&n_full);
     let lo = cuts
@@ -609,7 +609,7 @@ fn bucket_cap(n_full: usize, ring: usize) -> usize {
         .find(|&&c| c < n_full)
         .map_or(1, |&c| c + 1);
     (lo..=hi)
-        .map(|n| inkling2_attn_fa2_splits(n.min(ring)))
+        .map(|n| inkling2_attn_fa2_splits(n.min(ring), long))
         .max()
         .unwrap()
 }
@@ -750,7 +750,7 @@ fn fa2_case(
         &fx.old.oacc,
         &fx.old.out,
         n,
-        inkling2_attn_fa2_splits(n),
+        inkling2_attn_fa2_splits(n, inkling2_attn_fa2_long_splits(&gpu.arch_caps)),
     )
     .expect("fa2 map");
     let (lse_o, oacc_o, out_o) = (
@@ -766,7 +766,7 @@ fn fa2_case(
         );
     }
     // Nothing past the live splits is touched by the map launcher (sentinel).
-    let sp = inkling2_attn_fa2_splits(n);
+    let sp = inkling2_attn_fa2_splits(n, inkling2_attn_fa2_long_splits(&gpu.arch_caps));
     assert_bytes_eq(
         "map lse past splits",
         &ctx,
@@ -798,8 +798,8 @@ fn fa2_case(
     }
     put(gpu, &fx.pos, &pos_bytes(pos));
     let mut caps = vec![
-        inkling2_attn_fa2_splits(n),
-        bucket_cap(pos + 1, ring),
+        inkling2_attn_fa2_splits(n, inkling2_attn_fa2_long_splits(&gpu.arch_caps)),
+        bucket_cap(pos + 1, ring, inkling2_attn_fa2_long_splits(&gpu.arch_caps)),
         MAX_SPLITS,
     ];
     caps.sort_unstable();
@@ -892,7 +892,9 @@ fn fa2_pos_matches_map_launcher_split_rule_sweep_gfx11() {
 fn fa2_split_rule_sweep(gpu: &mut Gpu) {
     let mut rng = Lcg(0xfa2_5ee9_0000_0002);
     let mut checked = 0usize;
-    let ranges: [(usize, Vec<usize>); 3] = [
+    // The last full ring crosses the long-context cut (8192 keys): past it
+    // the device count must equal the card's `inkling2_attn_fa2_long_splits`.
+    let ranges: [(usize, Vec<usize>); 4] = [
         (
             4352,
             (0..=300).chain(2040..=2056).chain(4090..=4110).collect(),
@@ -908,6 +910,13 @@ fn fa2_split_rule_sweep(gpu: &mut Gpu) {
         (
             2053,
             (0..=200).chain(1020..=1030).chain(2040..=2052).collect(),
+        ),
+        (
+            12288,
+            (4090..=4110)
+                .chain(8180..=8200)
+                .chain(12280..=12290)
+                .collect(),
         ),
     ];
     for (ring, positions) in ranges {
@@ -967,8 +976,12 @@ fn decode_launches_record_identical_kernargs_across_positions_gfx1201() {
     ] {
         let pfx = PostFx::new(&mut gpu, ring, dynw);
         let ffx = Fa2Fx::new(&mut gpu, ring, &mut rng);
-        let cap = bucket_cap(p1 + 1, ring).max(bucket_cap(p2 + 1, ring));
-        assert_eq!(bucket_cap(p1 + 1, ring), bucket_cap(p2 + 1, ring));
+        let long = inkling2_attn_fa2_long_splits(&gpu.arch_caps);
+        let cap = bucket_cap(p1 + 1, ring, long).max(bucket_cap(p2 + 1, ring, long));
+        assert_eq!(
+            bucket_cap(p1 + 1, ring, long),
+            bucket_cap(p2 + 1, ring, long)
+        );
         let mut tapes = Vec::new();
         for p in [p1, p2] {
             put(&gpu, &pfx.pos, &pos_bytes(p));
@@ -1034,8 +1047,12 @@ fn fa2_pos_launches_record_identical_kernargs_across_positions_gfx11() {
         (640, 300, 700),
     ] {
         let ffx = Fa2Fx::new(&mut gpu, ring, &mut rng);
-        let cap = bucket_cap(p1 + 1, ring).max(bucket_cap(p2 + 1, ring));
-        assert_eq!(bucket_cap(p1 + 1, ring), bucket_cap(p2 + 1, ring));
+        let long = inkling2_attn_fa2_long_splits(&gpu.arch_caps);
+        let cap = bucket_cap(p1 + 1, ring, long).max(bucket_cap(p2 + 1, ring, long));
+        assert_eq!(
+            bucket_cap(p1 + 1, ring, long),
+            bucket_cap(p2 + 1, ring, long)
+        );
         let mut tapes = Vec::new();
         for p in [p1, p2] {
             put(&gpu, &ffx.pos, &pos_bytes(p));
@@ -1304,7 +1321,7 @@ fn fa2_decode_beats_scalar_gfx11() {
         let table2 = gpu.upload_f32(&fx.host.table, &[NREL, EXT]).unwrap();
         let sink2 = gpu.upload_f32(&fx.host.sink, &[H]).unwrap();
         let bias = gpu.alloc_tensor(&[H, n], DType::F32).unwrap();
-        let splits = inkling2_attn_fa2_splits(n);
+        let splits = inkling2_attn_fa2_splits(n, inkling2_attn_fa2_long_splits(&gpu.arch_caps));
         let iters = 200;
         let t_pos = us_per_call(&mut gpu, iters, |g| fx.pos_launch(g, splits));
         let t_map = us_per_call(&mut gpu, iters, |g| {

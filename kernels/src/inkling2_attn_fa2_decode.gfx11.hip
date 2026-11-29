@@ -92,11 +92,17 @@ __device__ __forceinline__ float ink_fa2_relb(
 #endif
 
 #ifdef INK_FA2_POS
-// `inkling2_attn_fa2_splits` (rdna-compute/src/inkling2_attention.rs); the
-// two MUST stay identical.
+// `inkling2_attn_fa2_splits` with `inkling2_attn_fa2_long_splits`
+// (rdna-compute/src/inkling2_attention.rs); the two MUST stay identical.
+#if defined(__gfx1100__) || defined(__gfx1151__)
+#define INK_FA2_LONG_SPLITS 32
+#else
+#define INK_FA2_LONG_SPLITS 8
+#endif
 __device__ __forceinline__ int ink_fa2_splits(int n)
 {
-    return n <= 128 ? 2 : n <= 192 ? 4 : n <= 2048 ? 8 : n <= 4096 ? 16 : 8;
+    return n <= 128 ? 2 : n <= 192 ? 4 : n <= 2048 ? 8 : n <= 4096 ? 16
+         : n <= 8192 ? 8 : INK_FA2_LONG_SPLITS;
 }
 #endif
 

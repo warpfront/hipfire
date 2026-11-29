@@ -36,7 +36,9 @@ use crate::gpu_prefill::{
 };
 use hipfire_dispatch::pipeline::PrefillActTier;
 use hipfire_runtime::llama::weight_gemv;
-use rdna_compute::inkling2_attention::{inkling2_attn_fa2_splits, INKLING2_ATTN_MAX_SPLITS};
+use rdna_compute::inkling2_attention::{
+    inkling2_attn_fa2_long_splits, inkling2_attn_fa2_splits, INKLING2_ATTN_MAX_SPLITS,
+};
 use rdna_compute::inkling2_fuse_row::FZ_ROUTE_MAX_K;
 use rdna_compute::{DType, Gpu, GpuTensor};
 use std::cell::RefCell;
@@ -50,12 +52,14 @@ pub const MAX_VISITS: usize = 48;
 
 /// Revision of the position-ABI / split policy / bank layout this body bakes;
 /// bump on any change a recorded tape would not survive. 2: the attention
-/// epilogue binds the load's read-only τ table.
-pub const DECODE_ABI_REV: u32 = 2;
+/// epilogue binds the load's read-only τ table. 3: past 8192 keys the FA2
+/// split count is the card's long-context count (32 on gfx1100 / gfx1151).
+pub const DECODE_ABI_REV: u32 = 3;
 
 /// Key-count cuts of the buckets (inclusive upper bounds); `max_seq` is
 /// appended as the final bound and every cut is clipped to it. Past 8192 every
-/// visit's split cap is the same fixed recipe, so one band covers the rest.
+/// visit's split cap is the card's fixed long-context count, so one band
+/// covers the rest.
 const BUCKET_CUTS: [usize; 5] = [128, 192, 2048, 4096, 8192];
 
 /// Bytes of the leading position word of the staged input record.
@@ -291,8 +295,13 @@ pub struct DecodeBucket {
     pub split_cap: [u16; MAX_VISITS],
 }
 
-/// All buckets of a load: cuts clipped to `max_seq`, deduplicated.
-fn build_buckets(max_seq: usize, visit_rows: &[usize]) -> Result<Vec<DecodeBucket>, String> {
+/// All buckets of a load: cuts clipped to `max_seq`, deduplicated. `long` is
+/// the arch's split cap for the long band (above `INKLING2_ATTN_LONG_FROM`).
+fn build_buckets(
+    max_seq: usize,
+    visit_rows: &[usize],
+    long: usize,
+) -> Result<Vec<DecodeBucket>, String> {
     let limit = max_seq;
     if limit == 0 {
         return Err("inkling2 decode: no executable position".into());
@@ -314,7 +323,7 @@ fn build_buckets(max_seq: usize, visit_rows: &[usize]) -> Result<Vec<DecodeBucke
                 Some(r) => r.1,
                 None => {
                     let c = (lo..=hi)
-                        .map(|n| inkling2_attn_fa2_splits(n.min(ring)))
+                        .map(|n| inkling2_attn_fa2_splits(n.min(ring), long))
                         .max()
                         .unwrap_or(0);
                     if c == 0 || c > INKLING2_ATTN_MAX_SPLITS {
@@ -630,7 +639,11 @@ impl DecodeArena {
             ));
         }
         let schedule = Arc::new(DecodeSchedule::build(cfg, &gs.visit_rows)?);
-        let buckets = build_buckets(gs.max_seq, &gs.visit_rows)?;
+        let buckets = build_buckets(
+            gs.max_seq,
+            &gs.visit_rows,
+            inkling2_attn_fa2_long_splits(&gpu.arch_caps),
+        )?;
         let (n_pre, n_prev, n_cur) = (
             schedule.n_pre as usize,
             schedule.n_prev as usize,
@@ -1354,7 +1367,8 @@ mod tests {
 
     /// Buckets: cuts at 128 / 192 / 2048 / 4096 clipped to the position limit,
     /// the limit as the final bound; per-visit FA2 grid width from the actual
-    /// split rule (SWA clamps at the ring).
+    /// split rule (SWA clamps at the ring). The band above 8192 uses the
+    /// arch's long split cap (32 here) on full visits; SWA stays at its ring cap.
     #[test]
     fn buckets_follow_the_split_rule() {
         let c = cfg();
@@ -1365,7 +1379,7 @@ mod tests {
         let full = (0..48)
             .find(|&v| !c.swa_layers[c.loop_cfg.layer_phys(v)])
             .unwrap();
-        let b = build_buckets(8192, &r).unwrap();
+        let b = build_buckets(8192, &r, 32).unwrap();
         let shape: Vec<(u32, u32, u16, u16)> = b
             .iter()
             .map(|k| (k.lo, k.hi, k.split_cap[full], k.split_cap[swa]))
@@ -1382,7 +1396,7 @@ mod tests {
         );
         // Clipped capacity: the cuts clip, the limit closes the last bucket.
         let r = rings(&c, 2053);
-        let b = build_buckets(2053, &r).unwrap();
+        let b = build_buckets(2053, &r, 32).unwrap();
         let bounds: Vec<(u32, u32)> = b.iter().map(|k| (k.lo, k.hi)).collect();
         assert_eq!(
             bounds,
@@ -1390,19 +1404,21 @@ mod tests {
         );
         assert_eq!(b[3].split_cap[full], 16);
         // A cap on the 1024 ring break: SWA ring == full rows.
-        let b = build_buckets(1024, &rings(&c, 1024)).unwrap();
+        let b = build_buckets(1024, &rings(&c, 1024), 32).unwrap();
         assert_eq!(b.last().map(|k| (k.lo, k.hi)), Some((193, 1024)));
         // Smaller than the first cut.
-        let b = build_buckets(100, &rings(&c, 100)).unwrap();
+        let b = build_buckets(100, &rings(&c, 100), 32).unwrap();
         assert_eq!(b.len(), 1);
         assert_eq!((b[0].lo, b[0].hi, b[0].split_cap[full]), (1, 100, 2));
         // Past 8192 one band runs to the capacity (the τ epilogue is on-device).
-        let b = build_buckets(32768, &rings(&c, 32768)).unwrap();
+        let b = build_buckets(32768, &rings(&c, 32768), 32).unwrap();
         assert_eq!(
             b.iter().map(|k| (k.lo, k.hi)).collect::<Vec<_>>()[4..],
             [(4097, 8192), (8193, 32768)]
         );
-        assert_eq!(b[5].split_cap[full], 8);
+        assert_eq!(b[4].split_cap[full], 8);
+        assert_eq!(b[5].split_cap[full], 32);
+        assert_eq!(b[5].split_cap[swa], 8);
         // Every key count maps to exactly one bucket.
         for n in [1u32, 128, 129, 192, 193, 2048, 2049, 4096, 4097] {
             let hits = b.iter().filter(|k| k.lo <= n && n <= k.hi).count();

@@ -18,7 +18,9 @@ use hipfire_arch_inkling2::gpu::{swa_gather_map, upload};
 use hipfire_arch_inkling2::weights::Inkling2Weights;
 use hipfire_arch_inkling2::{forward_token_gpu, forward_token_gpu_capture};
 use hipfire_runtime::hfq::HfqFile;
-use rdna_compute::inkling2_attention::{inkling2_attn_fa2_splits, Fa2Bias};
+use rdna_compute::inkling2_attention::{
+    inkling2_attn_fa2_long_splits, inkling2_attn_fa2_splits, Fa2Bias,
+};
 use rdna_compute::{DType, Gpu};
 use std::io::Write;
 
@@ -87,7 +89,7 @@ fn main() {
         let want = &cap["attn_heads"];
         assert_eq!(q.len(), nh * hd);
         assert_eq!(bias.len(), nh * n_kv);
-        let splits = inkling2_attn_fa2_splits(n_kv);
+        let splits = inkling2_attn_fa2_splits(n_kv, inkling2_attn_fa2_long_splits(&gpu.arch_caps));
         let tq = gpu.upload_f32(q, &[nh, hd]).expect("q");
         let tb = gpu.upload_f32(bias, &[nh, n_kv]).expect("bias");
         let sb: Vec<u8> = slots.iter().flat_map(|s| s.to_le_bytes()).collect();
