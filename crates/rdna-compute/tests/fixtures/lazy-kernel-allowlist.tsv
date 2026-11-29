@@ -974,6 +974,7 @@ module	inkling2_hilo_gemm_gfx11	non-core-family	Non-core family route: Inkling-2
 module	inkling2_mix_query	non-core-family	Non-core family route: Inkling-2-Mini (arch 24); rdna-compute/src/inkling2_mix.rs:341
 module	inkling2_rel_bias	non-core-family	Non-core family route: Inkling-2-Mini (arch 24); rdna-compute/src/inkling2_rel_bias.rs:285
 module	inkling2_rmsnorm_nogamma	non-core-family	Non-core family route: Inkling-2-Mini (arch 24); rdna-compute/src/inkling2_control.rs:375
+module	inkling2_window	non-core-family	Non-core family route: Inkling-2-Mini (arch 24) batched verify window KV commit (explicit --spec route only); hipfire-arch-inkling2/src/gpu_prefill/window.rs:126
 module	kv_cache_write	non-core-family	Non-core family route: Qwen2/Llama; rdna-compute/src/attention.rs:16667
 module	kv_cache_write_asym_k_fwht2	config-opt-in	Non-default configuration: attention.rs / memory.kv_cache; rdna-compute/src/attention.rs:15086
 module	kv_cache_write_asym_k_fwht2_batched	config-opt-in	Non-default configuration: attention.rs / memory.kv_cache; rdna-compute/src/attention.rs:13269
