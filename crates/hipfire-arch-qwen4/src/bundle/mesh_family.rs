@@ -659,6 +659,10 @@ impl MeshLanes for Qwen4Bundle {
             )
         };
         let dflash = self.dflash_lanes.iter().any(|(t, _)| *t == tag);
+        // A DFlash2 record's unrun pick runs on the resident state after the
+        // swap, through the drafter's forced advance: the singleton's terminal
+        // flush, row for row (a lane row is not that forward).
+        let mut flush = None;
         // A cancelled lane past its tokens rewinds to its mark of them (the
         // mark restores the head too: nothing of the lane's head is kept).
         let rewind = session.lane_rewinds(tag, at, tokens)?;
@@ -674,8 +678,7 @@ impl MeshLanes for Qwen4Bundle {
             // The forced row appends the owed rows first.
             if let Some(seed) = unrun_seed(head.is_some() || dflash, at, seed, tokens) {
                 if dflash {
-                    // A one-row window runs the pick and keeps its feature row.
-                    self.dflash_step(gpu, &[(tag, 0)])?;
+                    flush = Some(seed);
                 } else {
                     self.windows(gpu, &[(tag, 0)], &[(epoch, vec![seed])])?;
                 }
@@ -758,6 +761,42 @@ impl MeshLanes for Qwen4Bundle {
         // The kept state continues: request-local PLE work of an earlier
         // request must not publish into it (`session_begin`'s live rule).
         self.invalidate_ple_epoch().map_err(text)?;
+        let position = match flush {
+            Some(seed) => {
+                let speculator = drafter
+                    .as_deref_mut()
+                    .and_then(|d| d.drafter_any_mut())
+                    .and_then(|any| any.downcast_mut::<Dflash2Speculator>());
+                match speculator {
+                    Some(speculator) => {
+                        hipfire_runtime::spec::Speculator::on_forced_advance(
+                            speculator,
+                            gpu,
+                            self,
+                            &[seed],
+                            position,
+                            &|| false,
+                        )?;
+                    }
+                    None => {
+                        let advanced = hipfire_runtime::spec::SpecTarget::spec_advance(
+                            self,
+                            gpu,
+                            &[seed],
+                            position,
+                            false,
+                            &|| false,
+                            None,
+                        )?;
+                        if matches!(advanced, hipfire_runtime::spec::SpecAdvance::Aborted) {
+                            return Err(format!("lane record {tag}: the flush aborted"));
+                        }
+                    }
+                }
+                position + 1
+            }
+            None => position,
+        };
         let route = if mtp {
             SessionRoute::Mtp
         } else {
