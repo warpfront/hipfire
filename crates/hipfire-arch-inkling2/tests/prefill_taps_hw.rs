@@ -45,9 +45,26 @@ use rdna_compute::{DType, Gpu, GpuTensor};
 
 const PROMPT: usize = 1100;
 const DECODE: usize = 3;
-const MAX_SEQ: usize = 1280;
 /// First prefill call's rows (the second call starts mid-sequence).
 const SPLIT: usize = 700;
+
+fn env_n(k: &str, d: usize) -> usize {
+    std::env::var(k).ok().map_or(d, |v| v.parse().expect(k))
+}
+
+/// Prompt rows (`INKLING2_TAPS_PROMPT`; exceed the block rows to cross a chunk boundary).
+fn prompt() -> usize {
+    env_n("INKLING2_TAPS_PROMPT", PROMPT)
+}
+
+/// First prefill call's rows (`INKLING2_TAPS_SPLIT`).
+fn split() -> usize {
+    env_n("INKLING2_TAPS_SPLIT", SPLIT)
+}
+
+fn max_seq() -> usize {
+    prompt() + 64
+}
 
 fn taps_buf(gpu: &mut Gpu, rows: usize) -> GpuTensor {
     gpu.alloc_tensor(&[rows * TAP_ROW], DType::F32)
@@ -68,10 +85,10 @@ fn run_arm(b: &mut Inkling2Bundle, gpu: &mut Gpu, toks: &[u32], tapped: bool) ->
     let mut out = Vec::new();
     let mut pre_taps = Vec::new();
     let mut dec_taps = Vec::new();
-    let t = tapped.then(|| taps_buf(gpu, PROMPT));
+    let t = tapped.then(|| taps_buf(gpu, prompt()));
     // Call 1: no logits, rows [0, SPLIT).
     {
-        let ids = &toks[..SPLIT];
+        let ids = &toks[..split()];
         match &t {
             Some(t) => forward_prefill_gpu_taps(b, gpu, ids, 0, PrefillLogits::None, t),
             None => forward_prefill_gpu(b, gpu, ids, 0, PrefillLogits::None),
@@ -79,33 +96,40 @@ fn run_arm(b: &mut Inkling2Bundle, gpu: &mut Gpu, toks: &[u32], tapped: bool) ->
         .expect("prefill 1");
         out.push((
             "prefill[0,SPLIT)".to_string(),
-            post_state(b, gpu, SPLIT - 1, Vec::new()),
-            witness(b, gpu, SPLIT - 1),
+            post_state(b, gpu, split() - 1, Vec::new()),
+            witness(b, gpu, split() - 1),
         ));
     }
-    // Call 2: last-row logits, rows [SPLIT, PROMPT). The taps buffer view is the
+    // Call 2: last-row logits, rows [SPLIT, prompt()). The taps buffer view is the
     // call's own rows.
     {
-        let ids = &toks[SPLIT..PROMPT];
+        let ids = &toks[split()..prompt()];
         let mut logits = Vec::new();
         match &t {
             Some(t) => {
                 let t2 = GpuTensor {
                     buf: t
                         .buf
-                        .byte_view(SPLIT * TAP_ROW * 4, ids.len() * TAP_ROW * 4),
+                        .byte_view(split() * TAP_ROW * 4, ids.len() * TAP_ROW * 4),
                     shape: vec![ids.len() * TAP_ROW],
                     dtype: DType::F32,
                 };
-                forward_prefill_gpu_taps(b, gpu, ids, SPLIT, PrefillLogits::Last(&mut logits), &t2)
+                forward_prefill_gpu_taps(
+                    b,
+                    gpu,
+                    ids,
+                    split(),
+                    PrefillLogits::Last(&mut logits),
+                    &t2,
+                )
             }
-            None => forward_prefill_gpu(b, gpu, ids, SPLIT, PrefillLogits::Last(&mut logits)),
+            None => forward_prefill_gpu(b, gpu, ids, split(), PrefillLogits::Last(&mut logits)),
         }
         .expect("prefill 2");
         out.push((
             "prefill[SPLIT,P)".to_string(),
-            post_state(b, gpu, PROMPT - 1, logits),
-            witness(b, gpu, PROMPT - 1),
+            post_state(b, gpu, prompt() - 1, logits),
+            witness(b, gpu, prompt() - 1),
         ));
     }
     if let Some(t) = t {
@@ -113,7 +137,7 @@ fn run_arm(b: &mut Inkling2Bundle, gpu: &mut Gpu, toks: &[u32], tapped: bool) ->
         gpu.free_tensor(t).ok();
     }
     for i in 0..DECODE {
-        let pos = PROMPT + i;
+        let pos = prompt() + i;
         let tok = toks[pos];
         let logits = if tapped {
             let t1 = taps_buf(gpu, 1);
@@ -137,8 +161,8 @@ fn run_arm(b: &mut Inkling2Bundle, gpu: &mut Gpu, toks: &[u32], tapped: bool) ->
 #[ignore = "needs the typed-XTS Inkling-2 artifact + gfx1201/gfx1100/gfx1151"]
 fn taps_leave_logits_and_state_bit_equal() {
     let mut gpu = Gpu::init().expect("gpu");
-    let mut b = load(&mut gpu, MAX_SEQ);
-    let toks = tokens(PROMPT + DECODE);
+    let mut b = load(&mut gpu, max_seq());
+    let toks = tokens(prompt() + DECODE);
     println!(
         "arch {} block rows {} routes {:?}",
         gpu.arch,
@@ -241,8 +265,8 @@ fn harness_final(
 #[ignore = "needs the typed-XTS Inkling-2 artifact + gfx1201/gfx1100/gfx1151"]
 fn taps_match_the_harness_definition() {
     let mut gpu = Gpu::init().expect("gpu");
-    let mut b = load(&mut gpu, MAX_SEQ);
-    let toks = tokens(PROMPT + DECODE);
+    let mut b = load(&mut gpu, max_seq());
+    let toks = tokens(prompt() + DECODE);
     let e = b.config.n_embd;
     assert_eq!(TAP_VISITS, [5, 23, 41, 48]);
     assert_eq!(TAP_ROW, 4 * e);
@@ -251,11 +275,11 @@ fn taps_match_the_harness_definition() {
 
     // The call under test.
     reset(&mut b, &mut gpu);
-    let t = taps_buf(&mut gpu, PROMPT);
+    let t = taps_buf(&mut gpu, prompt());
     forward_prefill_gpu_taps(
         &mut b,
         &mut gpu,
-        &toks[..PROMPT],
+        &toks[..prompt()],
         0,
         PrefillLogits::None,
         &t,
@@ -269,7 +293,7 @@ fn taps_match_the_harness_definition() {
     forward_prefill_gpu_with(
         &mut b,
         &mut gpu,
-        &toks[..PROMPT],
+        &toks[..prompt()],
         0,
         PrefillLogits::None,
         PrefillMode::BLOCKED,
@@ -280,7 +304,7 @@ fn taps_match_the_harness_definition() {
     .expect("traced prefill");
     for (s, &v) in TAP_VISITS[..3].iter().enumerate() {
         let input = &trace[v - 1];
-        for row in 0..PROMPT {
+        for row in 0..prompt() {
             let got = &taps[row * TAP_ROW + s * e..row * TAP_ROW + (s + 1) * e];
             let want = &input[row * e..(row + 1) * e];
             assert!(
@@ -291,13 +315,25 @@ fn taps_match_the_harness_definition() {
             );
         }
     }
-    println!("slots 0..3: {PROMPT} rows bit equal to the trace's streams entering visits 5/23/41");
+    println!(
+        "slots 0..3: {} rows bit equal to the trace's streams entering visits 5/23/41",
+        prompt()
+    );
     // Final tap: the harness formula, rows across block boundaries and the tail.
     let gw = b.gpu_weights.as_ref().unwrap();
     let mut worst = (1f64, 0f64);
-    for row in [0, 1, block_rows - 1, block_rows, 699, 700, 1023, PROMPT - 1]
-        .into_iter()
-        .filter(|&r| r < PROMPT)
+    for row in [
+        0,
+        1,
+        block_rows - 1,
+        block_rows,
+        699,
+        700,
+        1023,
+        prompt() - 1,
+    ]
+    .into_iter()
+    .filter(|&r| r < prompt())
     {
         let tok_row = gw.embed_packed.row_f32(toks[row]).expect("embed row");
         let embed_norm = gpu.download_f32(&gw.embed_norm).unwrap();
@@ -324,20 +360,20 @@ fn taps_match_the_harness_definition() {
     // blocked call), so both see the same history.
     let history = |b: &mut Inkling2Bundle, gpu: &mut Gpu| {
         reset(b, gpu);
-        forward_prefill_gpu(b, gpu, &toks[..PROMPT], 0, PrefillLogits::None).expect("history");
+        forward_prefill_gpu(b, gpu, &toks[..prompt()], 0, PrefillLogits::None).expect("history");
     };
     history(&mut b, &mut gpu);
     let mut got = Vec::new();
     for i in 0..DECODE {
         let t1 = taps_buf(&mut gpu, 1);
-        forward_decode_gpu_taps(&mut b, &mut gpu, toks[PROMPT + i], PROMPT + i, &t1)
+        forward_decode_gpu_taps(&mut b, &mut gpu, toks[prompt() + i], prompt() + i, &t1)
             .expect("decode taps");
         got.push(gpu.download_f32(&t1).unwrap());
         gpu.free_tensor(t1).ok();
     }
     history(&mut b, &mut gpu);
     for (i, got) in got.iter().enumerate() {
-        let pos = PROMPT + i;
+        let pos = prompt() + i;
         let mut tr1 = Vec::new();
         forward_prefill_gpu_with(
             &mut b,
@@ -379,8 +415,8 @@ fn taps_match_the_harness_definition() {
 #[ignore = "needs the typed-XTS Inkling-2 artifact + gfx1201/gfx1100/gfx1151"]
 fn untapped_calls_take_no_tap_work() {
     let mut gpu = Gpu::init().expect("gpu");
-    let mut b = load(&mut gpu, MAX_SEQ);
-    let toks = tokens(PROMPT + 2);
+    let mut b = load(&mut gpu, max_seq());
+    let toks = tokens(prompt() + 2);
     let eff = |gpu: &mut Gpu, b: &mut Inkling2Bundle, tapped: bool, ids: &[u32], pos: usize| {
         let t = tapped.then(|| taps_buf(gpu, ids.len()));
         let before = memory_effects::snapshot();
@@ -395,8 +431,8 @@ fn untapped_calls_take_no_tap_work() {
         }
         fx
     };
-    for (name, ids_n) in [("prefill", PROMPT), ("decode", 1)] {
-        let base = if name == "decode" { PROMPT } else { 0 };
+    for (name, ids_n) in [("prefill", prompt()), ("decode", 1)] {
+        let base = if name == "decode" { prompt() } else { 0 };
         reset(&mut b, &mut gpu);
         if base > 0 {
             forward_prefill_gpu(&mut b, &mut gpu, &toks[..base], 0, PrefillLogits::None).unwrap();
