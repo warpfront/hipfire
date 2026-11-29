@@ -3925,6 +3925,75 @@ mod tests {
         }
     }
 
+    fn q4_fa2_dequant_row_f16(row: &[u8]) -> [f32; Q4_FA2_DIM] {
+        assert_eq!(row.len(), Q4_FA2_ROW_BYTES);
+        let scale = f32::from_le_bytes(row[..4].try_into().unwrap());
+        let zero = f32::from_le_bytes(row[4..8].try_into().unwrap());
+        let mut out = [0.0f32; Q4_FA2_DIM];
+        for d in 0..Q4_FA2_DIM {
+            let packed = row[8 + d / 2];
+            let code = if d & 1 == 0 {
+                packed & 0xF
+            } else {
+                packed >> 4
+            };
+            out[d] = half::f16::from_f32(scale * code as f32 + zero).to_f32();
+        }
+        out
+    }
+
+    fn q4_fa2_f16_planes(gpu: &mut Gpu, packed: &[GpuTensor], rows: usize) -> Vec<GpuTensor> {
+        let mut planes = Vec::with_capacity(packed.len());
+        for t in packed {
+            let bytes = gpu.download_raw_bytes(t).expect("download Q4 plane");
+            assert_eq!(bytes.len(), rows * Q4_FA2_ROW_BYTES);
+            let mut f16_bytes = Vec::with_capacity(rows * Q4_FA2_DIM * 2);
+            for row in bytes.chunks_exact(Q4_FA2_ROW_BYTES) {
+                for v in q4_fa2_dequant_row_f16(row) {
+                    f16_bytes.extend(half::f16::from_f32(v).to_bits().to_le_bytes());
+                }
+            }
+            planes.push(
+                upload_pooled(
+                    gpu,
+                    &f16_bytes,
+                    &[rows, Q4_FA2_DIM],
+                    DType::F16,
+                    "Q4-derived F16 plane",
+                )
+                .expect("upload Q4-derived F16 plane"),
+            );
+        }
+        planes
+    }
+
+    fn q4_fa2_time_route(
+        gpu: &mut Gpu,
+        route: &mut dyn FnMut(&mut Gpu) -> Result<(), String>,
+    ) -> f64 {
+        let start = std::time::Instant::now();
+        route(gpu).expect("timed route");
+        gpu.hip.device_synchronize().expect("timing sync");
+        start.elapsed().as_secs_f64() * 1e6
+    }
+
+    fn q4_fa2_snapshot_route(
+        gpu: &mut Gpu,
+        route: &mut dyn FnMut(&mut Gpu) -> Result<(), String>,
+        out: &GpuTensor,
+    ) -> Vec<f32> {
+        route(gpu).expect("correctness snapshot route");
+        get_f32(gpu, out)
+    }
+
+    fn q4_fa2_raw_us(samples: &[f64]) -> String {
+        samples
+            .iter()
+            .map(|v| format!("{v:.3}"))
+            .collect::<Vec<_>>()
+            .join(",")
+    }
+
     #[test]
     #[ignore = "requires gfx1100 or gfx1151 and the HIP toolchain (diagnostic timing)"]
     fn gpu_q4_fa2_fill_dequant_timing() {
@@ -3994,6 +4063,152 @@ mod tests {
                 gpu.arch
             );
             gpu.free_tensor(out).unwrap();
+        }
+        planes.free(&mut gpu);
+    }
+
+    #[test]
+    #[ignore = "requires gfx1100 or gfx1151 and the HIP toolchain (diagnostic timing)"]
+    fn gpu_q4_fa2_three_arm_direct_timing() {
+        use rdna_compute::inkling2_attention::{inkling2_attn_fa2_splits, Fa2Bias};
+
+        let mut gpu = Gpu::init().expect("GPU required");
+        assert!(
+            matches!(gpu.arch.as_str(), "gfx1100" | "gfx1151"),
+            "Q4 FA2 three-arm timing requires gfx1100/gfx1151, got {}",
+            gpu.arch
+        );
+        ensure_q4_kernels(&mut gpu).expect("scalar Q4 kernels");
+        let rows = 4096usize;
+        let planes = Q4Fa2Planes::new(&mut gpu, rows);
+        let f16_k = q4_fa2_f16_planes(&mut gpu, &planes.k, rows);
+        let f16_v = q4_fa2_f16_planes(&mut gpu, &planes.v, rows);
+        let scratch = Q4Fa2Scratch::new(&mut gpu);
+        let host_q = (0..Q4_FA2_HEADS * Q4_FA2_DIM)
+            .map(|i| ((i * 613 + 31) % 1021) as f32 / 510.5 - 1.0)
+            .collect::<Vec<_>>();
+        let q = gpu
+            .upload_f32(&host_q, &[Q4_FA2_HEADS, Q4_FA2_DIM])
+            .unwrap();
+
+        for n in [256usize, 512, 1024, 4096] {
+            let splits = inkling2_attn_fa2_splits(n);
+            let slots = raw_i32(&gpu, &(0..n).map(|v| v as i32).collect::<Vec<_>>());
+            let host_bias = (0..Q4_FA2_HEADS * n)
+                .map(|i| ((i * 17 + 7) % 101) as f32 / 50.0 - 1.0)
+                .collect::<Vec<_>>();
+            let bias = gpu.upload_f32(&host_bias, &[Q4_FA2_HEADS, n]).unwrap();
+            let mut routes: Vec<Box<dyn FnMut(&mut Gpu) -> Result<(), String> + '_>> = vec![
+                Box::new(|g: &mut Gpu| {
+                    g.inkling2_attn_decode_fa2_q4_kt64(
+                        &q,
+                        &planes.k,
+                        &planes.v,
+                        Fa2Bias::Rows(&bias),
+                        &slots,
+                        &scratch.lse,
+                        &scratch.oacc,
+                        &scratch.out,
+                        n,
+                        splits,
+                    )
+                    .map_err(|e| format!("{e:?}"))
+                }),
+                Box::new(|g: &mut Gpu| {
+                    launch_attn(
+                        g,
+                        &q,
+                        &planes.k,
+                        &planes.v,
+                        &bias,
+                        &slots,
+                        &scratch.out,
+                        n,
+                        Q4_FA2_HEADS,
+                        Q4_FA2_DIM,
+                        Inkling2KvMode::Q4,
+                    )
+                }),
+                Box::new(|g: &mut Gpu| {
+                    g.inkling2_attn_decode_fa2(
+                        &q,
+                        &f16_k,
+                        &f16_v,
+                        Fa2Bias::Rows(&bias),
+                        &slots,
+                        &scratch.lse,
+                        &scratch.oacc,
+                        &scratch.out,
+                        n,
+                        splits,
+                    )
+                    .map_err(|e| format!("{e:?}"))
+                }),
+            ];
+
+            let scalar_snapshot = q4_fa2_snapshot_route(&mut gpu, routes[1].as_mut(), &scratch.out);
+            let q4_err = q4_fa2_assert_close(
+                "timing Q4 FA2",
+                &q4_fa2_snapshot_route(&mut gpu, routes[0].as_mut(), &scratch.out),
+                &scalar_snapshot,
+            );
+            let f16_err = q4_fa2_assert_close(
+                "timing F16 FA2",
+                &q4_fa2_snapshot_route(&mut gpu, routes[2].as_mut(), &scratch.out),
+                &scalar_snapshot,
+            );
+
+            for route in routes.iter_mut() {
+                for _ in 0..5 {
+                    q4_fa2_time_route(&mut gpu, route.as_mut());
+                }
+            }
+            let mut samples: [Vec<f64>; 3] = std::array::from_fn(|_| Vec::with_capacity(32));
+            // Three-arm ABBA analog: each permutation and its reverse, twice per arm.
+            let permutations = [[0usize, 1, 2], [1, 2, 0], [2, 0, 1]];
+            for round in 0..16 {
+                let p = permutations[round % permutations.len()];
+                let order = [p[0], p[1], p[2], p[2], p[1], p[0]];
+                for arm in order {
+                    samples[arm].push(q4_fa2_time_route(&mut gpu, routes[arm].as_mut()));
+                }
+            }
+            for arm in samples.iter() {
+                assert_eq!(arm.len(), 32, "samples per arm");
+            }
+            let medians: [f64; 3] = std::array::from_fn(|i| q4_fa2_median_us(&samples[i]));
+            let mins: [f64; 3] =
+                std::array::from_fn(|i| samples[i].iter().copied().fold(f64::INFINITY, f64::min));
+            let maxs: [f64; 3] = std::array::from_fn(|i| {
+                samples[i].iter().copied().fold(f64::NEG_INFINITY, f64::max)
+            });
+            for (arm, name) in ["q4_fa2", "scalar_q4", "f16_fa2"].into_iter().enumerate() {
+                eprintln!(
+                    "q4_fa2_three_arm arch={} n_kv={n} splits={splits} arm={name} timing=host_launcher+route_kernels+one_sync warmup=5 abba_rounds=16 samples=32 median_us={:.3} min_us={:.3} max_us={:.3} raw=[{}]",
+                    gpu.arch,
+                    medians[arm],
+                    mins[arm],
+                    maxs[arm],
+                    q4_fa2_raw_us(&samples[arm])
+                );
+            }
+            eprintln!(
+                "q4_fa2_three_arm arch={} n_kv={n} splits={splits} routes=q4_fa2:partial+merge,scalar_q4:decode,f16_fa2:partial+merge order=mirrored_ABCCBA q4_fa2_over_scalar={:.4} q4_fa2_over_f16={:.4} scalar_over_f16={:.4} correctness_q4_fa2_max_abs={q4_err:.3e} correctness_f16_fa2_max_abs={f16_err:.3e}",
+                gpu.arch,
+                medians[0] / medians[1],
+                medians[0] / medians[2],
+                medians[1] / medians[2]
+            );
+            drop(routes);
+            for t in [slots, bias] {
+                gpu.free_tensor(t).unwrap();
+            }
+        }
+
+        gpu.free_tensor(q).unwrap();
+        scratch.free(&mut gpu);
+        for t in f16_k.into_iter().chain(f16_v) {
+            gpu.free_tensor(t).unwrap();
         }
         planes.free(&mut gpu);
     }
