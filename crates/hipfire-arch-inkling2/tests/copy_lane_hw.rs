@@ -408,60 +408,32 @@ fn planted_kept_rejected_row_fails_the_comparison() {
     }
 }
 
-/// The route: the real committed driver with the copy-only body and the copy
-/// lane, greedy, on a prompt that repeats itself. Its stream is the one-row
-/// chain's.
-#[test]
-#[ignore = "needs a GPU and INKLING2_MQ4"]
-fn copy_only_route_greedy_stream_is_the_one_row_chain() {
-    let mut gpu = Gpu::init().expect("gpu init");
-    println!("[copy-route] arch={}", gpu.arch);
-    let mut b = load(&mut gpu, MAX_SEQ);
-    attach_copy_window(&mut b, &mut gpu).expect("attach window");
-    // A passage of 48 ids repeated four times: the model tends to continue the
-    // repetition, so copy candidates are often right and sometimes wrong.
-    let passage = tokens(48);
-    let mut prompt: Vec<u32> = Vec::new();
-    for _ in 0..4 {
-        prompt.extend_from_slice(&passage);
-    }
-    prompt.extend_from_slice(&passage[..9]);
-    let gen = 96usize;
-
-    // Reference: the one-row chain.
-    reset(&mut b, &mut gpu);
-    oracle::prefill(&mut b, &mut gpu, &prompt[..prompt.len() - 1]);
-    let taps = gpu.alloc_tensor(&[TAP_ROW], DType::F32).expect("taps");
-    let mut want: Vec<u32> = Vec::new();
-    let mut cur = *prompt.last().unwrap();
-    for j in 0..gen {
-        let mut logits = Vec::new();
-        forward_plain_ar_gpu_taps(
-            &mut b,
-            &mut gpu,
-            cur,
-            prompt.len() - 1 + j,
-            &mut logits,
-            &taps,
-        )
-        .expect("ref row");
-        cur = argmax(&logits);
-        want.push(cur);
-    }
-    let _ = gpu.free_tensor(taps);
-
-    // The route.
-    reset(&mut b, &mut gpu);
+/// One greedy request on the real committed driver with the copy-only body,
+/// the copy lane on or off. Returns the emitted ids, the lane's counters and
+/// the bundle back.
+fn route_run(
+    gpu: &mut Gpu,
+    mut b: Inkling2Bundle,
+    prompt: &[u32],
+    gen: usize,
+    lane_on: bool,
+) -> (
+    Vec<u32>,
+    hipfire_runtime::spec::MtpRequestStats,
+    Inkling2Bundle,
+) {
+    reset(&mut b, gpu);
     let max_seq = b.gpu_state.as_ref().unwrap().max_seq;
-    let lane = CopyLane::new((5, 1, 63), COPY_LANE_MAX_ROWS).expect("lane");
-    let mut drafter = new_dspark_committed_drafter(Box::new(CopyOnlyBody::new(max_seq)), max_seq)
-        .with_copy_lane(lane)
-        .expect("lane on the body");
+    let mut drafter = new_dspark_committed_drafter(Box::new(CopyOnlyBody::new(max_seq)), max_seq);
+    if lane_on {
+        let lane = CopyLane::new((5, 1, 63), COPY_LANE_MAX_ROWS).expect("lane");
+        drafter = drafter.with_copy_lane(lane).expect("lane on the body");
+    }
     let mut target = InklingSpecTarget::new(BundleTapForward::new(Box::new(b)));
     drafter.configure_request(SpecRequestConfig::default());
     let never = || false;
     let first = match drafter
-        .mtp_prefill(&mut gpu, &mut target, &prompt, &prompt, 0, false, &never)
+        .mtp_prefill(gpu, &mut target, prompt, prompt, 0, false, &never)
         .expect("prefill")
     {
         PrefillOutcome::Ready { first_token } => first_token,
@@ -469,12 +441,11 @@ fn copy_only_route_greedy_stream_is_the_one_row_chain() {
     };
     let mut emitted = vec![first];
     let mut position = prompt.len();
-    let mut windows = 0usize;
     while emitted.len() < gen {
         let seed = *emitted.last().unwrap();
         let w = drafter
             .mtp_step(
-                &mut gpu,
+                gpu,
                 &mut target,
                 position,
                 seed,
@@ -484,23 +455,56 @@ fn copy_only_route_greedy_stream_is_the_one_row_chain() {
                 None,
             )
             .expect("window");
-        windows += 1;
         position += w.committed.len();
         emitted.extend_from_slice(&w.committed);
     }
     emitted.truncate(gen);
     let stats = drafter.request_stats();
+    (emitted, stats, leave(target))
+}
+
+/// The route: the same greedy request with the copy lane off (every window one
+/// target row: the shipped route) and on (copy windows through the exact
+/// batched window) must emit the same ids. The prompt is the model's own
+/// continuation fed back after the passage, so it tends to repeat it: copy
+/// candidates are often right and sometimes wrong.
+#[test]
+#[ignore = "needs a GPU and INKLING2_MQ4"]
+fn copy_only_route_greedy_stream_is_the_lane_off_stream() {
+    let mut gpu = Gpu::init().expect("gpu init");
+    println!("[copy-route] arch={}", gpu.arch);
+    let mut b = load(&mut gpu, MAX_SEQ);
+    attach_copy_window(&mut b, &mut gpu).expect("attach window");
+    let passage = tokens(48);
+    let mut seed_prompt: Vec<u32> = Vec::new();
+    for _ in 0..3 {
+        seed_prompt.extend_from_slice(&passage);
+    }
+    let gen = 120usize;
+    let (g, _, nb) = route_run(&mut gpu, b, &seed_prompt, gen, false);
+    b = nb;
+    // Feed the model's own text back so it is inclined to repeat it.
+    let mut prompt = seed_prompt.clone();
+    prompt.extend_from_slice(&g);
+    prompt.extend_from_slice(&g[..12]);
+
+    let (want, off_stats, nb) = route_run(&mut gpu, b, &prompt, gen, false);
+    b = nb;
+    let (got, stats, nb) = route_run(&mut gpu, b, &prompt, gen, true);
+    drop(nb);
     println!(
-        "[copy-route] {} tokens in {windows} windows: copy windows {} proposed {} accepted {} ar windows {}",
-        emitted.len(),
+        "[copy-route] {} tokens: lane off: copy windows {} ar windows {}; lane on: copy windows {} proposed {} accepted {} ar windows {}",
+        got.len(),
+        off_stats.ngram_mod_windows,
+        off_stats.ar_windows,
         stats.ngram_mod_windows,
         stats.ngram_mod_drafts,
         stats.ngram_mod_accepted,
         stats.ar_windows
     );
     assert_eq!(
-        emitted, want,
-        "the copy-only stream must be the one-row chain's"
+        got, want,
+        "the copy-armed stream must be the lane-off stream"
     );
     assert!(stats.ngram_mod_windows > 0, "no copy window ran");
     assert!(stats.ngram_mod_accepted > 0, "no candidate was accepted");
@@ -509,6 +513,4 @@ fn copy_only_route_greedy_stream_is_the_one_row_chain() {
         "no candidate was rejected: the rewind is unexercised"
     );
     assert_eq!(stats.mtp_windows, 0, "a copy-only route never drafts");
-    // Leave the bundle consistent for the allocator.
-    drop(leave(target));
 }
