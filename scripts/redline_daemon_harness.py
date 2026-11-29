@@ -637,7 +637,9 @@ INKLING2_ARMS = {
             "HIPFIRE_REPLAY_BACKEND": "redline",
             "HIPFIRE_REPLAY_TRANSPORT": "pm4",
             "HIPFIRE_REPLAY_MANUAL_CAPTURE": None,
-            "HIPFIRE_AR_GRAPH": None,
+            # Windows gfx1100 defaults the AR graph off (#655); the explicit
+            # replay arm must opt it back in or it silently measures eager.
+            "HIPFIRE_AR_GRAPH": "1",
             "HIPFIRE_GRAPH": None,
             "HIPFIRE_REPLAY_ROUTE_PROOF_LOG": "1",
         },
@@ -648,7 +650,7 @@ INKLING2_ARMS = {
         {
             "HIPFIRE_REPLAY_BACKEND": "hip",
             "HIPFIRE_REPLAY_MANUAL_CAPTURE": None,
-            "HIPFIRE_AR_GRAPH": None,
+            "HIPFIRE_AR_GRAPH": "1",
             "HIPFIRE_GRAPH": None,
         },
         "graph",
@@ -675,7 +677,7 @@ INKLING2_ARMS = {
             "HIPFIRE_REPLAY_BACKEND": None,
             "HIPFIRE_REPLAY_TRANSPORT": None,
             "HIPFIRE_REPLAY_MANUAL_CAPTURE": None,
-            "HIPFIRE_AR_GRAPH": None,
+            "HIPFIRE_AR_GRAPH": "1",
             "HIPFIRE_GRAPH": None,
         },
         "graph",
