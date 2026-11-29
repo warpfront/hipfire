@@ -18887,7 +18887,16 @@ impl Qwen4GpuForward {
             let pm4_route = match shadow_route {
                 Some(ShadowBodyRoute::Plan) => gpu.replay.prepared_pm4_plan_ready(),
                 Some(_) => false,
-                None => gpu.replay.should_route_pm4(),
+                // A verify key never replays across a scratch growth since its
+                // admit: release checks the tape first; this forward runs eager.
+                None => {
+                    gpu.replay.should_route_pm4()
+                        && !(self.verify_tape_active
+                            && self
+                                .verify_tape
+                                .as_ref()
+                                .is_some_and(|tapes| !tapes.replay_allowed()))
+                }
             };
             let aql_route = match shadow_route {
                 Some(ShadowBodyRoute::Plan) => gpu.replay.prepared_aql_plan_ready(),

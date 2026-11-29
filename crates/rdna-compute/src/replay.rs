@@ -4685,7 +4685,7 @@ fn check_prepared_grid(device_name: &str, symbol: &str, grid: [u32; 3]) -> Resul
         .map_err(|error| format!("{symbol}: {}", error.message))
 }
 
-fn is_plausible_device_address(value: u64) -> bool {
+pub(crate) fn is_plausible_device_address(value: u64) -> bool {
     // Heuristic: real device pointers are at least page-aligned and in a
     // high virtual range. Small integers (positions, scales, sizes) are
     // < 1M or have low entropy. Use a conservative band that captures
