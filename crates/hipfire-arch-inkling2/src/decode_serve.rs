@@ -76,16 +76,24 @@ use crate::decode_replay::{
 };
 use crate::decode_step::ensure_decode_arena;
 use crate::gpu::{DOWN_K_PADDED, INKLING2_KV_DTYPE};
-use crate::gpu_prefill::{forward_decode_gpu, prefill_supported};
+use crate::gpu_prefill::{forward_decode_gpu, forward_decode_gpu_taps, prefill_supported};
 use hipfire_dispatch::pipeline::PrefillActTier;
 use rdna_compute::replay::{ReplayBackendRequest, ReplayState};
-use rdna_compute::{DType, Gpu};
+use rdna_compute::{DType, Gpu, GpuTensor};
 
 /// The single switch of the product default: `true` makes the retained PM4 tape
 /// the default decode route of the admitted row (the daemon enables the load's
 /// replay controller for it, `inkling2_retained_default`); `false` keeps the HIP
 /// graph the default and leaves PM4 to an explicit `HIPFIRE_REPLAY_BACKEND=redline`.
 pub const PM4_DEFAULT_ON: bool = true;
+
+/// The single switch of the tapped one-row identity's coexistence with an
+/// attached DSpark drafter: `true` keeps the retained PM4 default on a load
+/// whose drafter attached ([`retained_tapped_qualified`], the typed
+/// `Inkling2Retained::tapped_dspark` fact of `inkling2_redline_default`);
+/// `false` withholds it (the tapped rows run eager) while plain AR keeps its
+/// own tape. Plain-AR serving is independent of this switch.
+pub const PM4_TAPPED_DEFAULT_ON: bool = true;
 
 /// The decode backends of a load.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -162,6 +170,9 @@ pub struct ServeCounts {
     pub pm4_record_steps: u64,
     /// Steps the PM4 executor ran eagerly after a refused record / prepare.
     pub pm4_failed_steps: u64,
+    /// Tapped one-row steps (the explicit DSpark route's C1 rows), on any
+    /// backend; also counted in the route counter that ran them.
+    pub tapped_steps: u64,
 }
 
 /// A snapshot of the per-load serving state for logs, the bench ledger and the
@@ -394,6 +405,28 @@ impl DecodeServe {
         Ok(())
     }
 
+    /// A tapped one-row step on the stock eager blocked decode (no graph or
+    /// PM4 identity: gfx1151, a kill switch, an ineligible row, a left PM4
+    /// route or the HIP-graph backend).
+    #[allow(clippy::too_many_arguments)]
+    fn eager_step_taps(
+        &mut self,
+        bundle: &mut Inkling2Bundle,
+        gpu: &mut Gpu,
+        token_id: u32,
+        pos: usize,
+        logits: &mut Vec<f32>,
+        taps: &GpuTensor,
+        why: EagerReason,
+    ) -> Result<(), String> {
+        self.announce(&format!("eager ({why})"));
+        *logits = forward_decode_gpu_taps(bundle, gpu, token_id, pos, taps)?;
+        self.counts.eager += 1;
+        self.counts.tapped_steps += 1;
+        self.last = Some(ServeRoute::Eager(why));
+        Ok(())
+    }
+
     fn step(
         &mut self,
         bundle: &mut Inkling2Bundle,
@@ -430,9 +463,44 @@ impl DecodeServe {
             );
         }
         match backend {
-            DecodeBackend::Pm4 => self.pm4_step(bundle, gpu, token_id, pos, logits),
+            DecodeBackend::Pm4 => self.pm4_step(bundle, gpu, token_id, pos, logits, None),
             _ => self.graph_step(bundle, gpu, token_id, pos, logits),
         }
+    }
+
+    /// One tapped one-row step: the retained PM4 tapped tape when the load's
+    /// backend is PM4, the stock eager tapped decode otherwise.
+    fn step_taps(
+        &mut self,
+        bundle: &mut Inkling2Bundle,
+        gpu: &mut Gpu,
+        token_id: u32,
+        pos: usize,
+        logits: &mut Vec<f32>,
+        taps: &GpuTensor,
+    ) -> Result<(), String> {
+        if self.pm4.quarantined() {
+            return Err(
+                "inkling2 decode: the retained PM4 route lost retirement proof; this load is quarantined and must be reloaded"
+                    .into(),
+            );
+        }
+        match self.pick(bundle, gpu) {
+            Ok(DecodeBackend::Pm4) => {}
+            Ok(_) => {
+                let why = EagerReason::Ineligible(
+                    "tapped one-row decode has no HIP-graph identity".into(),
+                );
+                return self.eager_step_taps(bundle, gpu, token_id, pos, logits, taps, why);
+            }
+            Err(why) => return self.eager_step_taps(bundle, gpu, token_id, pos, logits, taps, why),
+        }
+        if let Err(e) = ensure_decode_arena(gpu, bundle) {
+            self.arena_refusal = Some(e.clone());
+            let why = EagerReason::ArenaRefused(e);
+            return self.eager_step_taps(bundle, gpu, token_id, pos, logits, taps, why);
+        }
+        self.pm4_step(bundle, gpu, token_id, pos, logits, Some(taps))
     }
 
     fn pm4_step(
@@ -442,8 +510,18 @@ impl DecodeServe {
         token_id: u32,
         pos: usize,
         logits: &mut Vec<f32>,
+        taps: Option<&GpuTensor>,
     ) -> Result<(), String> {
-        let report = match self.pm4.forward(bundle, gpu, token_id, pos, logits) {
+        let what = if taps.is_some() {
+            "retained PM4 tapped"
+        } else {
+            "retained PM4"
+        };
+        let step = match taps {
+            Some(t) => self.pm4.forward_taps(bundle, gpu, token_id, pos, logits, t),
+            None => self.pm4.forward(bundle, gpu, token_id, pos, logits),
+        };
+        let report = match step {
             Ok(r) => r,
             Err(e) => {
                 if self.pm4.quarantined() {
@@ -452,15 +530,18 @@ impl DecodeServe {
                 return Err(e);
             }
         };
+        if taps.is_some() {
+            self.counts.tapped_steps += 1;
+        }
         match &report.route {
             Pm4Route::Replay => self.counts.pm4_replays += 1,
             Pm4Route::Warm => {
                 self.counts.pm4_warm_steps += 1;
-                self.announce("retained PM4 (eager warm token)");
+                self.announce(&format!("{what} (eager warm token)"));
             }
             Pm4Route::Recorded => {
                 self.counts.pm4_record_steps += 1;
-                self.announce("retained PM4 (tape recorded)");
+                self.announce(&format!("{what} (tape recorded)"));
             }
             Pm4Route::Eager(why) => {
                 self.counts.pm4_failed_steps += 1;
@@ -583,6 +664,37 @@ pub fn forward_plain_ar_gpu(
     r
 }
 
+/// One tapped one-row step of the explicit DSpark route: the same as
+/// [`forward_plain_ar_gpu`] (`token_id` at `pos`, the unpadded-vocab logits in
+/// `logits`) with the row's DSpark taps (`[TAP_ROW]` F32: the streams entering
+/// visits 5 / 23 / 41, then the final normalized hidden) written to `taps`. On
+/// the PM4 backend (the product default on gfx1201 and gfx1100 when
+/// `inkling2_redline_default` kept it for the attached drafter) it replays the
+/// tapped identity, a separate retained tape from plain AR's; every other
+/// backend (gfx1151, the kill switches, the HIP graph) runs the stock eager
+/// tapped decode. Logits, state and taps are bitwise the stock tapped decode's.
+pub fn forward_plain_ar_gpu_taps(
+    bundle: &mut Inkling2Bundle,
+    gpu: &mut Gpu,
+    token_id: u32,
+    pos: usize,
+    logits: &mut Vec<f32>,
+    taps: &GpuTensor,
+) -> Result<(), String> {
+    let mut serve = match bundle.gpu_state.as_mut() {
+        Some(gs) => gs.decode_serve.take().unwrap_or_default(),
+        None => {
+            *logits = forward_decode_gpu_taps(bundle, gpu, token_id, pos, taps)?;
+            return Ok(());
+        }
+    };
+    let r = serve.step_taps(bundle, gpu, token_id, pos, logits, taps);
+    if let Some(gs) = bundle.gpu_state.as_mut() {
+        gs.decode_serve = Some(serve);
+    }
+    r
+}
+
 /// The serving counters of a load (`None` before its first served step).
 pub fn serve_stats(bundle: &Inkling2Bundle) -> Option<ServeStats> {
     bundle
@@ -615,6 +727,29 @@ pub fn retained_default_qualified(bundle: &Inkling2Bundle, gpu: &Gpu) -> bool {
     PM4_DEFAULT_ON
         && (gpu.arch_caps.is_gfx1201() || gpu.arch_caps.is_gfx1100())
         && admit_row(bundle, gpu).is_ok()
+}
+
+/// Whether the tapped one-row identity (the explicit DSpark route's C1 rows on
+/// a retained tape) is qualified on this load's card: exact gfx1201 or gfx1100
+/// with the plain row qualified and [`PM4_TAPPED_DEFAULT_ON`]. gfx1151 is never
+/// qualified (PM4 is refused there; its tapped rows run eager). A fact of the
+/// load and the device, never of a model name.
+pub fn retained_tapped_qualified(bundle: &Inkling2Bundle, gpu: &Gpu) -> bool {
+    PM4_TAPPED_DEFAULT_ON
+        && (gpu.arch_caps.is_gfx1201() || gpu.arch_caps.is_gfx1100())
+        && retained_default_qualified(bundle, gpu)
+}
+
+/// The typed retained-PM4 facts of a load, as `inkling2_redline_default`
+/// reads them.
+pub fn retained_facts(
+    bundle: &Inkling2Bundle,
+    gpu: &Gpu,
+) -> hipfire_runtime::config::Inkling2Retained {
+    hipfire_runtime::config::Inkling2Retained {
+        plain_ar: retained_default_qualified(bundle, gpu),
+        tapped_dspark: retained_tapped_qualified(bundle, gpu),
+    }
 }
 
 /// The named reason an unpinned load on exact gfx1151 runs the incumbent eager

@@ -39,13 +39,15 @@ pub use arch_model::{Inkling2Bundle, Inkling2State};
 pub use carrier::{load_inkling2_bundle, INKLING2_MAX_CONTEXT, INKLING2_NATIVE_CONTEXT};
 pub use config::{LoopConfig, ARCH_ID, MTP_SIDECAR_ARCH_ID};
 pub use decode_serve::{
-    admit_row, forward_plain_ar_gpu, gfx1151_unpinned_eager, release_decode_graph,
-    retained_default_qualified, serve_stats, DecodeBackend, DecodeServe, EagerReason, ServeCounts,
-    ServeRoute, ServeStats, PM4_DEFAULT_ON,
+    admit_row, forward_plain_ar_gpu, forward_plain_ar_gpu_taps, gfx1151_unpinned_eager,
+    release_decode_graph, retained_default_qualified, retained_facts, retained_tapped_qualified,
+    serve_stats, DecodeBackend, DecodeServe, EagerReason, ServeCounts, ServeRoute, ServeStats,
+    PM4_DEFAULT_ON, PM4_TAPPED_DEFAULT_ON,
 };
 pub use decode_step::{
-    enqueue_decode_body, enqueue_decode_body_trace, ensure_decode_arena, finish_decode_step,
-    forward_decode_frozen, plan_decode_step, stage_decode_input, DecodeArena, DecodeBucket,
+    copy_decode_taps_out, enqueue_decode_body, enqueue_decode_body_trace, ensure_decode_arena,
+    ensure_decode_taps, finish_decode_step, forward_decode_frozen, forward_decode_frozen_taps,
+    plan_decode_step, plan_decode_step_with, stage_decode_input, DecodeArena, DecodeBucket,
     DecodeSchedule, DecodeStepKey, DecodeStepPlan,
 };
 pub use dspark_weights::{

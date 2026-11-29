@@ -27,6 +27,7 @@
 
 use crate::arch_model::Inkling2Bundle;
 use crate::config::Inkling2Config;
+use crate::dspark_body::{TAP_ROW, TAP_VISITS};
 use crate::gpu::{Inkling2GpuState, Inkling2GpuWeights, INKLING2_KV_DTYPE};
 use crate::gpu_forward::ensure_kernels;
 use crate::gpu_prefill::{
@@ -363,6 +364,11 @@ pub struct DecodeRecipe {
     pub attn_fa2: bool,
     pub fused_producer: bool,
     pub route_row: bool,
+    /// The tapped one-row identity: the body also copies the DSpark taps (the
+    /// streams entering visits 5 / 23 / 41 and the final normalized hidden)
+    /// into the arena's fixed tap row. A different tape from the untapped one
+    /// (four more launches), never selected for plain AR.
+    pub taps: bool,
 }
 
 /// Capacity half of the key.
@@ -562,6 +568,9 @@ pub struct DecodeArena {
     recipe: DecodeRecipe,
     load_generation: u64,
     vis_capacity: usize,
+    /// `[TAP_ROW]` F32 tap row the tapped body writes (allocated on the first
+    /// tapped step, [`ensure_decode_taps`]; stable for the arena's life).
+    taps: Option<GpuTensor>,
 }
 
 /// Entries of the three block banks of a schedule over `cfg`'s loop geometry.
@@ -676,6 +685,7 @@ impl DecodeArena {
             attn_fa2: gs.attn_fa2,
             fused_producer: fused_producer_selected(gpu, routes),
             route_row: route_row_selected(gpu, cfg, routes),
+            taps: false,
         };
         let vis_cap = v.vis.buf.size();
         Ok(Self {
@@ -707,6 +717,7 @@ impl DecodeArena {
             recipe,
             load_generation: NEXT_LOAD_GENERATION.fetch_add(1, Ordering::Relaxed),
             vis_capacity: vis_cap,
+            taps: None,
         })
     }
 
@@ -912,7 +923,15 @@ impl DecodeArena {
 
     /// Release the allocation (the views alias it and die with the arena).
     pub fn free(self, gpu: &mut Gpu) {
+        if let Some(t) = self.taps {
+            let _ = gpu.free_tensor(t);
+        }
         let _ = gpu.free_tensor(self.slab);
+    }
+
+    /// The tap row of the tapped body (`None` until the first tapped step).
+    pub fn taps(&self) -> Option<&GpuTensor> {
+        self.taps.as_ref()
     }
 }
 
@@ -960,6 +979,26 @@ pub fn ensure_decode_arena(gpu: &mut Gpu, bundle: &mut Inkling2Bundle) -> Result
     Ok(())
 }
 
+/// Allocate the load's tap row (idempotent): the fixed destination the tapped
+/// one-row body copies its DSpark taps to, so a retained tape can name it.
+/// Plain AR never calls this (the plain arena is unchanged). Needs the arena
+/// ([`ensure_decode_arena`]).
+pub fn ensure_decode_taps(gpu: &mut Gpu, bundle: &mut Inkling2Bundle) -> Result<(), String> {
+    let arena = bundle
+        .gpu_state
+        .as_mut()
+        .and_then(|s| s.decode_arena.as_mut())
+        .ok_or("inkling2 decode taps: this load has no decode arena (ensure_decode_arena)")?;
+    if arena.taps.is_some() {
+        return Ok(());
+    }
+    let t = gpu
+        .alloc_tensor(&[TAP_ROW], DType::F32)
+        .map_err(|e| format!("inkling2 decode taps: tap row alloc: {e:?}"))?;
+    arena.taps = Some(t);
+    Ok(())
+}
+
 // ---------------------------------------------------------------------------
 // plan / stage / enqueue / finish
 // ---------------------------------------------------------------------------
@@ -972,6 +1011,18 @@ pub fn plan_decode_step(
     bundle: &Inkling2Bundle,
     gpu: &Gpu,
     pos: usize,
+) -> Result<DecodeStepPlan, String> {
+    plan_decode_step_with(bundle, gpu, pos, false)
+}
+
+/// [`plan_decode_step`] for the tapped identity (`taps == true`): the same
+/// validation, the key carries `recipe.taps`, and the load's tap row must
+/// exist ([`ensure_decode_taps`]).
+pub fn plan_decode_step_with(
+    bundle: &Inkling2Bundle,
+    gpu: &Gpu,
+    pos: usize,
+    taps: bool,
 ) -> Result<DecodeStepPlan, String> {
     let gs = bundle
         .gpu_state
@@ -1023,6 +1074,12 @@ pub fn plan_decode_step(
         .filter(|b| b.lo <= n_full)
         .ok_or_else(|| format!("inkling2 decode: no bucket for {n_full} keys"))?;
     let mut recipe = arena.recipe;
+    if taps && arena.taps.is_none() {
+        return Err(
+            "inkling2 decode: a tapped plan needs the load's tap row (ensure_decode_taps)".into(),
+        );
+    }
+    recipe.taps = taps;
     recipe.fused_producer = fused_producer_selected(gpu, gs.prefill_routes);
     recipe.route_row = route_row_selected(gpu, &bundle.config, gs.prefill_routes);
     Ok(DecodeStepPlan {
@@ -1103,9 +1160,21 @@ fn run_body(
     {
         return Err("inkling2 decode: stale step plan for this arena".into());
     }
+    let taps = if k.recipe.taps {
+        Some(
+            arena
+                .taps
+                .as_ref()
+                .ok_or("inkling2 decode: a tapped plan without the load's tap row")?,
+        )
+    } else {
+        None
+    };
     let routes = state.prefill_routes;
     let scope = frozen_scope_enter(gpu, routes);
-    let r = body(gpu, cfg, weights, state, arena, &k.bucket, routes, trace);
+    let r = body(
+        gpu, cfg, weights, state, arena, &k.bucket, routes, taps, trace,
+    );
     frozen_scope_exit(gpu, scope);
     r
 }
@@ -1119,6 +1188,7 @@ fn body(
     arena: &DecodeArena,
     bucket: &DecodeBucket,
     routes: crate::gpu_prefill::PrefillRoutes,
+    taps: Option<&GpuTensor>,
     mut trace: Option<&mut Vec<Vec<f32>>>,
 ) -> Result<(), String> {
     let e = cfg.n_embd;
@@ -1159,6 +1229,13 @@ fn body(
         let vi = d.visit as usize;
         for c in &d.before {
             frozen_copy(gpu, arena.slot(c.src), arena.slot(c.dst), e)?;
+        }
+        // Tap seam: the stream entering a tap visit (after the visit's bank
+        // copies), into the fixed tap row. Only the tapped identity runs it.
+        if let Some(t) = taps {
+            if let Some(slot) = TAP_VISITS[..3].iter().position(|&v| v == vi) {
+                tap_slot_copy(gpu, &arena.x[d.x_in as usize], t, slot, e)?;
+            }
         }
         let f = FrozenVisit {
             pos: &arena.pos,
@@ -1212,7 +1289,12 @@ fn body(
         &arena.x[arena.schedule.x_final as usize],
         &arena.hidden,
         &arena.logits,
-    )
+    )?;
+    // The fourth tap: the final normalized hidden the head just produced.
+    if let Some(t) = taps {
+        tap_slot_copy(gpu, &arena.hidden, t, 3, e)?;
+    }
+    Ok(())
 }
 
 /// Complete a step: read the unpadded logits back (the ONE D2H) and only then
@@ -1251,6 +1333,57 @@ pub fn finish_decode_step(
     Ok(())
 }
 
+/// One tap row of the tapped body: `src [e]` into slot `slot` of the tap row
+/// (the stock bank-copy kernel, the launch the retained tape records).
+fn tap_slot_copy(
+    gpu: &mut Gpu,
+    src: &GpuTensor,
+    taps: &GpuTensor,
+    slot: usize,
+    e: usize,
+) -> Result<(), String> {
+    if TAP_ROW != 4 * e {
+        return Err(format!("inkling2 decode taps: n_embd {e} != tap width"));
+    }
+    let dst = GpuTensor {
+        buf: taps.buf.byte_view(slot * e * 4, e * 4),
+        shape: vec![e],
+        dtype: DType::F32,
+    };
+    frozen_copy(gpu, src, &dst, e)
+}
+
+/// Refuse a tap destination the copy-out could not fill: an F32 tensor of at
+/// least `[TAP_ROW]` words. Checked before a step is submitted, so a bad
+/// destination never leaves a committed step without its taps.
+pub fn check_taps_dst(dst: &GpuTensor) -> Result<(), String> {
+    if dst.dtype != DType::F32 || dst.buf.size() < TAP_ROW * 4 {
+        return Err(format!(
+            "inkling2 decode taps: need an F32 destination of {TAP_ROW} words"
+        ));
+    }
+    Ok(())
+}
+
+/// Copy the load's tap row (just written by a tapped step) into the caller's
+/// `[TAP_ROW]` F32 destination. Outside any tape: the caller's address is not
+/// stable, so the retained tape names only the arena's own row.
+pub fn copy_decode_taps_out(
+    gpu: &mut Gpu,
+    bundle: &Inkling2Bundle,
+    dst: &GpuTensor,
+) -> Result<(), String> {
+    check_taps_dst(dst)?;
+    let src = bundle
+        .gpu_state
+        .as_ref()
+        .and_then(|s| s.decode_arena.as_ref())
+        .and_then(DecodeArena::taps)
+        .ok_or("inkling2 decode taps: no tap row")?;
+    gpu.memcpy_dtod_auto(&dst.buf, &src.buf, TAP_ROW * 4)
+        .map_err(|e| format!("inkling2 decode taps: copy out: {e:?}"))
+}
+
 /// The frozen eager decode: plan, stage, enqueue, finish on the ordinary
 /// stream. Bitwise the incumbent [`crate::forward_decode_gpu`] (the oracle),
 /// with its logits written into the caller's reusable `Vec`. Creates the load's
@@ -1262,8 +1395,41 @@ pub fn forward_decode_frozen(
     pos: usize,
     logits: &mut Vec<f32>,
 ) -> Result<(), String> {
+    forward_decode_frozen_impl(bundle, gpu, token_id, pos, logits, false)
+}
+
+/// [`forward_decode_frozen`] of the tapped identity: the same step with the
+/// DSpark taps captured into the load's tap row ([`ensure_decode_taps`]
+/// first) and then copied into `taps` (`[TAP_ROW]` F32). Bitwise the stock
+/// tapped one-row decode ([`crate::forward_decode_gpu_taps`]), logits and taps.
+pub fn forward_decode_frozen_taps(
+    bundle: &mut Inkling2Bundle,
+    gpu: &mut Gpu,
+    token_id: u32,
+    pos: usize,
+    logits: &mut Vec<f32>,
+    taps: &GpuTensor,
+) -> Result<(), String> {
+    check_taps_dst(taps)?;
+    forward_decode_frozen_impl(bundle, gpu, token_id, pos, logits, true)?;
+    copy_decode_taps_out(gpu, bundle, taps)
+}
+
+/// The frozen eager step of either identity; the tap row is left in the
+/// arena (no copy out).
+pub(crate) fn forward_decode_frozen_impl(
+    bundle: &mut Inkling2Bundle,
+    gpu: &mut Gpu,
+    token_id: u32,
+    pos: usize,
+    logits: &mut Vec<f32>,
+    tapped: bool,
+) -> Result<(), String> {
     ensure_decode_arena(gpu, bundle)?;
-    let plan = plan_decode_step(bundle, gpu, pos)?;
+    if tapped {
+        ensure_decode_taps(gpu, bundle)?;
+    }
+    let plan = plan_decode_step_with(bundle, gpu, pos, tapped)?;
     let pos32 = u32::try_from(pos).map_err(|_| "inkling2 decode: pos exceeds u32".to_string())?;
     let cfg = &bundle.config;
     let gw = bundle

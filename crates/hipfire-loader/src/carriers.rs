@@ -13261,8 +13261,9 @@ pub(crate) fn inkling2_open_dspark(
 }
 
 /// What an attached Inkling draft head means for the load, said once: the
-/// mechanism that runs, the missing floor, that the route loses to AR, and the
-/// retained PM4 default it displaces.
+/// mechanism that runs, the missing floor, that the route loses to AR, and
+/// whether its one-row rows keep the retained PM4 default (tapped tape) or run
+/// eager.
 fn inkling2_note_spec_attached(
     bundle: &hipfire_arch_inkling2::Inkling2Bundle,
     gpu: &rdna_compute::Gpu,
@@ -13276,11 +13277,17 @@ fn inkling2_note_spec_attached(
         "[inkling2] speculation attached: route=mtp mechanism=dspark sidecar={name} K<=7, interleaved verify: greedy exact, sampled by rejection (one shipped one-row forward per emitted token, first reject ends the window), mtp_measured_ar_floor=false"
     );
     eprintln!(
-        "[inkling2] mechanism=dspark explicit route is slower than AR: every emitted token still costs one eager one-row forward and the window adds the draft; use it for exactness, `auto` keeps AR"
+        "[inkling2] mechanism=dspark explicit route is slower than AR: every emitted token still costs one tapped one-row forward and the window adds the draft; use it for exactness, `auto` keeps AR"
     );
-    if hipfire_arch_inkling2::retained_default_qualified(bundle, gpu) {
+    if hipfire_arch_inkling2::retained_tapped_qualified(bundle, gpu) {
         eprintln!(
-            "[inkling2] retained PM4 default withheld: a drafter is attached (inkling2_redline_default requires no draft); plain-AR requests on this load run the HIP graph or eager"
+            "[inkling2] retained PM4 default kept with the drafter attached: the one-row rows run the tapped PM4 tape (inkling2_redline_default, tapped identity qualified on {}); plain-AR requests keep their own tape",
+            gpu.arch
+        );
+    } else {
+        eprintln!(
+            "[inkling2] retained PM4 default not applicable with the drafter attached on {}: the one-row rows run eager (the tapped PM4 identity is qualified on gfx1201 and gfx1100 only)",
+            gpu.arch
         );
     }
     hipfire_config::load_summary::note(

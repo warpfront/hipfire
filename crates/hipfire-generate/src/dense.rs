@@ -7495,6 +7495,7 @@ fn generate_inkling_spec(
         None => hipfire_runtime::emit_text::MessageFrameRouter::new(frame_markers),
     };
     let mut frame_events = Vec::new();
+    let serve0 = m.inkling2().and_then(inkling2::serve_stats);
     let Some(carrier) = hipfire_loader::carrier_for(m.arch_id) else {
         dense_fail_closed_error(
             m,
@@ -7556,15 +7557,29 @@ fn generate_inkling_spec(
             settle,
         } => {
             // Served-route proof of this turn (stderr, one line): the draft
-            // mechanism that ran and what its windows did.
+            // mechanism that ran, what its windows did, and which backend the
+            // tapped one-row rows ran (deltas of the load's counters).
+            let s1 = m.inkling2().and_then(inkling2::serve_stats);
+            let c0 = serve0
+                .as_ref()
+                .map(|s| s.counts.clone())
+                .unwrap_or_default();
+            let c1 = s1.as_ref().map(|s| s.counts.clone()).unwrap_or_default();
             eprintln!(
-                "[inkling2] turn decode route: speculation route=mtp mechanism=dspark interleaved-{} steps={generated} windows={windows} proposed={proposed} accepted={accepted} tau={:.3} settle={settle}",
+                "[inkling2] turn decode route: speculation route=mtp mechanism=dspark interleaved-{} steps={generated} windows={windows} proposed={proposed} accepted={accepted} tau={:.3} settle={settle} tapped_rows={} pm4_replays={} pm4_record_steps={} pm4_warm_steps={} pm4_failed_steps={} eager={} pm4_sticky={:?}",
                 if request.temp > 0.0 { "sampled" } else { "greedy" },
                 if windows > 0 {
                     (accepted + windows) as f64 / windows as f64
                 } else {
                     0.0
-                }
+                },
+                c1.tapped_steps - c0.tapped_steps,
+                c1.pm4_replays - c0.pm4_replays,
+                c1.pm4_record_steps - c0.pm4_record_steps,
+                c1.pm4_warm_steps - c0.pm4_warm_steps,
+                c1.pm4_failed_steps - c0.pm4_failed_steps,
+                c1.eager - c0.eager,
+                s1.and_then(|s| s.pm4_sticky)
             );
             inkling_finish_turn(
                 m,
@@ -7788,13 +7803,18 @@ fn inkling_spec_decode(
     }
 }
 
-/// Whether the daemon enables the load's retained replay controller (the PM4
-/// route) by default: the typed fact of the Inkling-2-Mini admitted row
-/// (`inkling2::retained_default_qualified`), `false` for every other model. The
-/// one switch is `inkling2::PM4_DEFAULT_ON`.
-pub fn inkling2_retained_default_qualified(m: &LoadedModel, gpu: &rdna_compute::Gpu) -> bool {
+/// The typed retained-PM4 facts the daemon feeds `inkling2_redline_default`
+/// for the load: the plain-AR row and the tapped (DSpark coexistence) identity
+/// of the Inkling-2-Mini admitted row (`inkling2::retained_facts`); all false
+/// for every other model. The switches are `inkling2::PM4_DEFAULT_ON` and
+/// `inkling2::PM4_TAPPED_DEFAULT_ON`.
+pub fn inkling2_retained_facts(
+    m: &LoadedModel,
+    gpu: &rdna_compute::Gpu,
+) -> hipfire_runtime::config::Inkling2Retained {
     m.inkling2()
-        .is_some_and(|b| inkling2::retained_default_qualified(b, gpu))
+        .map(|b| inkling2::retained_facts(b, gpu))
+        .unwrap_or_default()
 }
 
 /// Daemon `bench_decode` for Inkling-2-Mini (arch_id=24): the synthetic

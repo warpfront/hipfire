@@ -49,13 +49,15 @@
 use crate::arch_model::Inkling2Bundle;
 use crate::config::Inkling2Config;
 use crate::decode_step::{
-    enqueue_decode_body, ensure_decode_arena, finish_decode_step, forward_decode_frozen,
-    plan_decode_step, stage_decode_input, DecodeArena, DecodeStepKey, DecodeStepPlan,
+    check_taps_dst, copy_decode_taps_out, enqueue_decode_body, ensure_decode_arena,
+    ensure_decode_taps, finish_decode_step, forward_decode_frozen, forward_decode_frozen_impl,
+    plan_decode_step, plan_decode_step_with, stage_decode_input, DecodeArena, DecodeStepKey,
+    DecodeStepPlan,
 };
 use crate::gpu::{Inkling2GpuState, Inkling2GpuWeights};
 use hip_bridge::memory_effects;
 use rdna_compute::replay::{ReplayBackendRequest, ReplayQuiescence, ReplayState};
-use rdna_compute::Gpu;
+use rdna_compute::{Gpu, GpuTensor};
 use std::collections::BTreeSet;
 use std::time::Instant;
 
@@ -203,7 +205,7 @@ impl DecodeGraph {
         gpu.ensure_capture_stream()
             .map_err(|e| format!("inkling2 graph: owned stream: {e:?}"))?;
         let plan = plan_decode_step(bundle, gpu, pos)?;
-        let layout = layout_fingerprint(bundle, gpu)?;
+        let layout = layout_fingerprint(bundle, gpu, false)?;
         // The Gpu-level graph can be dropped under the executor (fail-closed
         // rollback / daemon invalidation): a missing exec is a miss, never a
         // launch of a graph that no longer exists.
@@ -427,7 +429,7 @@ fn refuse_foreign(gpu: &Gpu) -> Result<(), String> {
 /// Fold of every address a recorded kernarg blob can name: the arena slab, the
 /// FA2 partition scratch, every conv history and K/V plane, and the shared
 /// scratch the body touches. A pointee that moved changes it.
-fn layout_fingerprint(bundle: &Inkling2Bundle, gpu: &Gpu) -> Result<u64, String> {
+fn layout_fingerprint(bundle: &Inkling2Bundle, gpu: &Gpu, tapped: bool) -> Result<u64, String> {
     let gs: &Inkling2GpuState = bundle
         .gpu_state
         .as_ref()
@@ -465,6 +467,10 @@ fn layout_fingerprint(bundle: &Inkling2Bundle, gpu: &Gpu) -> Result<u64, String>
     // bakes it, so its fingerprint is unchanged.
     if gpu.arch_caps.is_gfx1100() || gpu.arch_caps.is_gfx1151() {
         fold(buf(&sc.fp16_x_scratch));
+    }
+    if tapped {
+        // The tapped tape also names the load's tap row.
+        fold(arena.taps().map_or(0, |t| t.buf.as_ptr() as usize));
     }
     Ok(h)
 }
@@ -545,6 +551,12 @@ pub struct Pm4Stats {
     pub unique_symbols: usize,
     /// Body launches of the warm eager step.
     pub eager_launches: u64,
+    /// Body launches of the tapped identity's warm eager step.
+    pub tapped_eager_launches: u64,
+    /// Tapped-identity recordings and replays (also counted in `recordings`
+    /// / `replays`).
+    pub tapped_recordings: u64,
+    pub tapped_replays: u64,
     pub last_record_ns: u64,
     pub last_prepare_ns: u64,
     pub total_record_ns: u64,
@@ -570,7 +582,8 @@ pub struct DecodePm4 {
     /// the blocking null-stream copies.
     stream_ordered: bool,
     active: Option<ActivePm4>,
-    warmed: bool,
+    /// Per identity (`[untapped, tapped]`): the eager warm token ran.
+    warmed: [bool; 2],
     sticky: Option<String>,
     quarantined: bool,
     stats: Pm4Stats,
@@ -583,7 +596,7 @@ impl DecodePm4 {
             enabled,
             stream_ordered,
             active: None,
-            warmed: false,
+            warmed: [false; 2],
             sticky: None,
             quarantined: false,
             stats: Pm4Stats::default(),
@@ -710,9 +723,57 @@ impl DecodePm4 {
         pos: usize,
         logits: &mut Vec<f32>,
     ) -> Result<Pm4StepReport, String> {
+        self.forward_core(bundle, gpu, token_id, pos, logits, None)
+    }
+
+    /// [`Self::forward`] of the tapped identity: a separate retained tape
+    /// (key `recipe.taps`, its own warm token and census) whose body also
+    /// copies the DSpark taps into the load's tap row; `taps` (`[TAP_ROW]`
+    /// F32) receives them after the step (outside the tape: its address is
+    /// not stable). Logits and state are bitwise the untapped step's.
+    pub fn forward_taps(
+        &mut self,
+        bundle: &mut Inkling2Bundle,
+        gpu: &mut Gpu,
+        token_id: u32,
+        pos: usize,
+        logits: &mut Vec<f32>,
+        taps: &GpuTensor,
+    ) -> Result<Pm4StepReport, String> {
+        self.forward_core(bundle, gpu, token_id, pos, logits, Some(taps))
+    }
+
+    fn forward_core(
+        &mut self,
+        bundle: &mut Inkling2Bundle,
+        gpu: &mut Gpu,
+        token_id: u32,
+        pos: usize,
+        logits: &mut Vec<f32>,
+        taps: Option<&GpuTensor>,
+    ) -> Result<Pm4StepReport, String> {
+        if let Some(dst) = taps {
+            check_taps_dst(dst)?;
+        }
+        let report = self.forward_step(bundle, gpu, token_id, pos, logits, taps.is_some())?;
+        if let Some(dst) = taps {
+            copy_decode_taps_out(gpu, bundle, dst)?;
+        }
+        Ok(report)
+    }
+
+    fn forward_step(
+        &mut self,
+        bundle: &mut Inkling2Bundle,
+        gpu: &mut Gpu,
+        token_id: u32,
+        pos: usize,
+        logits: &mut Vec<f32>,
+        tapped: bool,
+    ) -> Result<Pm4StepReport, String> {
         self.preflight(gpu)?;
         if let Some(why) = self.eager_reason() {
-            forward_decode_frozen(bundle, gpu, token_id, pos, logits)?;
+            forward_decode_frozen_impl(bundle, gpu, token_id, pos, logits, tapped)?;
             self.stats.eager_steps += 1;
             return Ok(Pm4StepReport {
                 route: Pm4Route::Eager(why),
@@ -721,27 +782,36 @@ impl DecodePm4 {
             });
         }
         ensure_decode_arena(gpu, bundle)?;
+        if tapped {
+            ensure_decode_taps(gpu, bundle)?;
+        }
         if self.stream_ordered {
             gpu.ensure_capture_stream()
                 .map_err(|e| format!("inkling2 pm4: owned stream: {e:?}"))?;
         }
-        let plan = plan_decode_step(bundle, gpu, pos)?;
-        let layout = layout_fingerprint(bundle, gpu)?;
+        let plan = plan_decode_step_with(bundle, gpu, pos, tapped)?;
+        let layout = layout_fingerprint(bundle, gpu, tapped)?;
         let identity = route_identity(&plan.key, layout);
         match self.hit(gpu, &plan.key, layout, &identity) {
             Some(true) => return self.replay_step(bundle, gpu, token_id, pos, logits, false),
             Some(false) => self.release(gpu)?,
             None => {}
         }
-        if !self.warmed {
-            // The real token of a fresh load runs eagerly (it resolves every
-            // lazily built module and scratch) and is not recorded.
+        if !self.warmed[usize::from(tapped)] {
+            // The first real token of this identity on a load runs eagerly (it
+            // resolves every lazily built module and scratch) and is not
+            // recorded; it also fixes this identity's launch census.
             let fx0 = memory_effects::snapshot();
-            forward_decode_frozen(bundle, gpu, token_id, pos, logits)?;
-            self.stats.eager_launches = memory_effects::snapshot().since(fx0).launches;
+            forward_decode_frozen_impl(bundle, gpu, token_id, pos, logits, tapped)?;
+            let launches = memory_effects::snapshot().since(fx0).launches;
+            if tapped {
+                self.stats.tapped_eager_launches = launches;
+            } else {
+                self.stats.eager_launches = launches;
+            }
             self.stats.eager_steps += 1;
             self.stats.warm_steps += 1;
-            self.warmed = true;
+            self.warmed[usize::from(tapped)] = true;
             return Ok(Pm4StepReport {
                 route: Pm4Route::Warm,
                 record_ns: 0,
@@ -762,14 +832,48 @@ impl DecodePm4 {
         pos: usize,
         logits: &mut Vec<f32>,
     ) -> Result<Pm4StepReport, String> {
+        self.blob_oracle(bundle, gpu, token_id, pos, logits, None)
+    }
+
+    /// [`Self::forward_blob_oracle`] of the tapped tape (taps copied out of
+    /// the load's tap row afterwards).
+    pub fn forward_blob_oracle_taps(
+        &mut self,
+        bundle: &mut Inkling2Bundle,
+        gpu: &mut Gpu,
+        token_id: u32,
+        pos: usize,
+        logits: &mut Vec<f32>,
+        taps: &GpuTensor,
+    ) -> Result<Pm4StepReport, String> {
+        self.blob_oracle(bundle, gpu, token_id, pos, logits, Some(taps))
+    }
+
+    fn blob_oracle(
+        &mut self,
+        bundle: &mut Inkling2Bundle,
+        gpu: &mut Gpu,
+        token_id: u32,
+        pos: usize,
+        logits: &mut Vec<f32>,
+        taps: Option<&GpuTensor>,
+    ) -> Result<Pm4StepReport, String> {
+        if let Some(dst) = taps {
+            check_taps_dst(dst)?;
+        }
         self.preflight(gpu)?;
-        let plan = plan_decode_step(bundle, gpu, pos)?;
-        let layout = layout_fingerprint(bundle, gpu)?;
+        let tapped = taps.is_some();
+        let plan = plan_decode_step_with(bundle, gpu, pos, tapped)?;
+        let layout = layout_fingerprint(bundle, gpu, tapped)?;
         let identity = route_identity(&plan.key, layout);
         if self.hit(gpu, &plan.key, layout, &identity) != Some(true) {
             return Err("inkling2 pm4: the blob oracle needs a prepared tape for this key".into());
         }
-        self.replay_step(bundle, gpu, token_id, pos, logits, true)
+        let report = self.replay_step(bundle, gpu, token_id, pos, logits, true)?;
+        if let Some(dst) = taps {
+            copy_decode_taps_out(gpu, bundle, dst)?;
+        }
+        Ok(report)
     }
 
     /// Stage, submit (PM4 queue waited to retirement, or the blob oracle on
@@ -783,7 +887,8 @@ impl DecodePm4 {
         logits: &mut Vec<f32>,
         blob: bool,
     ) -> Result<Pm4StepReport, String> {
-        let count = self.active.as_ref().ok_or("inkling2 pm4: no tape")?.count;
+        let active = self.active.as_ref().ok_or("inkling2 pm4: no tape")?;
+        let (count, tapped) = (active.count, active.key.recipe.taps);
         let pos32 = u32::try_from(pos).map_err(|_| "inkling2 pm4: pos exceeds u32".to_string())?;
         let gw = bundle
             .gpu_weights
@@ -842,6 +947,9 @@ impl DecodePm4 {
                     self.stats.blob_replays += 1;
                 } else {
                     self.stats.replays += 1;
+                    if tapped {
+                        self.stats.tapped_replays += 1;
+                    }
                 }
                 Ok(Pm4StepReport {
                     route: Pm4Route::Replay,
@@ -907,6 +1015,11 @@ impl DecodePm4 {
     ) -> Result<Pm4StepReport, String> {
         // Staging is outside the window (and a refusal point).
         stage_decode_input(gpu, gw, arena, token_id, pos32)?;
+        let expected_launches = if plan.key.recipe.taps {
+            self.stats.tapped_eager_launches
+        } else {
+            self.stats.eager_launches
+        };
         let t0 = Instant::now();
         // Recorder refusals before the body ran: the step is still a valid
         // eager token; the route goes sticky eager.
@@ -961,7 +1074,7 @@ impl DecodePm4 {
             if count == 0
                 || fx.launches as usize != count
                 || gpu.replay.retained_body_launches() != count
-                || count as u64 != self.stats.eager_launches
+                || count as u64 != expected_launches
                 || (fx.htod, fx.dtod, fx.dtoh, fx.memset) != (0, 0, 0, 0)
                 || !gpu.replay.capture_window_effects().replayable()
             {
@@ -969,7 +1082,7 @@ impl DecodePm4 {
                     "capture census: recorded {count} / launches in window {} / body {} / warm eager {} / effects {fx:?}",
                     fx.launches,
                     gpu.replay.retained_body_launches(),
-                    self.stats.eager_launches
+                    expected_launches
                 ));
             }
             let (n, dwords, queue) = gpu
@@ -997,6 +1110,9 @@ impl DecodePm4 {
                     .collect();
                 self.symbols = syms.into_iter().collect();
                 self.stats.recordings += 1;
+                if plan.key.recipe.taps {
+                    self.stats.tapped_recordings += 1;
+                }
                 self.stats.nodes = count;
                 self.stats.unique_symbols = self.symbols.len();
                 self.stats.command_dwords = dwords;
@@ -1039,8 +1155,9 @@ impl DecodePm4 {
 /// Route identity string latched on the tape: the decode key, the layout
 /// fingerprint and the arch.
 fn route_identity(key: &DecodeStepKey, layout: u64) -> String {
+    let taps = if key.recipe.taps { ";taps=1" } else { "" };
     format!(
-        "ink2-c1-decode;gen={};epoch={};arch={}#{};bucket={}-{};sched={:016x};layout={layout:016x}",
+        "ink2-c1-decode;gen={};epoch={};arch={}#{};bucket={}-{};sched={:016x};layout={layout:016x}{taps}",
         key.load_generation,
         key.layout_epoch,
         key.device.arch,

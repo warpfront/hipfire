@@ -26,10 +26,9 @@
 pub mod verify_window;
 
 use crate::arch_model::Inkling2Bundle;
+use crate::decode_serve::forward_plain_ar_gpu_taps;
 use crate::dspark_body::{TAP_ROW, TAP_VISITS};
-use crate::gpu_prefill::{
-    forward_decode_gpu_taps, forward_prefill_gpu_taps, prefill_chunk_rows, PrefillLogits,
-};
+use crate::gpu_prefill::{forward_prefill_gpu_taps, prefill_chunk_rows, PrefillLogits};
 use hipfire_runtime::arch_model::ArchModel;
 use hipfire_runtime::spec::{SpecAdvance, SpecScratch, SpecTapSink, SpecTarget, SpecTargetGuard};
 use rdna_compute::{DType, Gpu, GpuTensor};
@@ -524,7 +523,9 @@ impl<F: InklingTapForward + 'static> SpecTarget for InklingSpecTarget<F> {
 /// The production tap forward over a loaded Inkling bundle: the cold prefill
 /// is the load's own blocked prefill ([`forward_prefill_gpu_taps`], the
 /// partition [`prefill_chunk_rows`] gives the untapped prefill) and every
-/// decode row the eager blocked one-row decode ([`forward_decode_gpu_taps`]),
+/// decode row the served tapped one-row decode ([`forward_plain_ar_gpu_taps`]:
+/// the retained PM4 tapped tape where the load runs PM4, the eager blocked
+/// one-row decode with taps otherwise),
 /// both with the DSpark taps captured. The pick is the host argmax of the row's
 /// logits, the rule plain AR applies at temperature 0 (`llama::argmax`).
 pub struct BundleTapForward {
@@ -554,7 +555,8 @@ impl InklingTapForward for BundleTapForward {
         position: usize,
         taps: &GpuTensor,
     ) -> Result<u32, String> {
-        let logits = forward_decode_gpu_taps(&mut self.bundle, gpu, token, position, taps)?;
+        let mut logits = Vec::new();
+        forward_plain_ar_gpu_taps(&mut self.bundle, gpu, token, position, &mut logits, taps)?;
         Ok(hipfire_runtime::llama::argmax(&logits))
     }
 

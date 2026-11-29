@@ -167,7 +167,8 @@ Inkling-2-Mini (arch 24) has its own typed predicate, `inkling2_redline_default`
 in `crates/hipfire-runtime/src/config.rs` (the generic `retained_redline_default`
 rule does not match it), keyed to `retained_default_qualified` in
 `crates/hipfire-arch-inkling2/src/decode_serve.rs`: the admitted row (typed-XTS
-certificate, A8 experts, F16 KV, FA2 decode, one device, no drafter) on **exact
+certificate, A8 experts, F16 KV, FA2 decode, one device; with an attached DSpark
+drafter it also needs the qualified tapped identity, below) on **exact
 gfx1201 or gfx1100** defaults to retained PM4 (gfx1201 NOP pacing is unchanged and
 stays gfx1201-only). On gfx1100 PM4 is byte-identical to the eager decode and 18%
 under the HIP graph on the 7900 XTX (13.49 / 14.12 ms vs 16.52 / 17.41 ms per
@@ -178,6 +179,22 @@ vs graph 23.64 / 25.84 ms), so the graph runs only on an explicit
 name and runs the graph. `HIPFIRE_GRAPH=0` / `HIPFIRE_AR_GRAPH=0` force eager on
 every card. Evidence and the oracle commands are in the Inkling-2-Mini row of
 [`VALIDATION.md`](VALIDATION.md).
+
+An attached DSpark drafter (the explicit `--spec mtp` / `--spec dspark` route; the
+only drafter the arch-24 carrier admits) keeps that default through a **tapped
+one-row retained tape**, a separate identity of the same frozen C1 body
+(`DecodeRecipe::taps`, route-identity suffix `;taps=1`, the load's tap row in the
+layout fingerprint; four extra bank-copy launches record the streams entering
+visits 5 / 23 / 41 and the final normalized hidden into a fixed row, copied to the
+caller's tap buffer outside the tape). The tapped tape has its own eager warm token,
+census and recording, never replaces plain AR's tape (a key change releases the held
+one), and plain AR with no drafter records the same tape and runs the same launches
+as before. The typed fact is `Inkling2Retained { plain_ar, tapped_dspark }`
+(`retained_facts`: the plain row plus `retained_tapped_qualified`, exact gfx1201 or
+gfx1100 and the single switch `PM4_TAPPED_DEFAULT_ON`), read by
+`inkling2_redline_default` in place of the old no-drafter rule; every other drafter
+kind is refused. gfx1151 never qualifies: its tapped rows run the stock eager tapped
+decode.
 
 Since 0.5.0 the MQ4R, MQ4RS and DS4 MQ2R SKUs are the file's identity, never its
 extension (`crates/hipfire-runtime/src/route_sku.rs`). The daemon resolves the
