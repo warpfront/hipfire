@@ -1387,7 +1387,8 @@ pub fn dflash2_retire_line(
         // No measured retirement line for the packed bring-up codecs.
         crate::Inkling2KvCodec::Q4
         | crate::Inkling2KvCodec::Fwht4Lloyd4
-        | crate::Inkling2KvCodec::Fwht3Lloyd3 => return None,
+        | crate::Inkling2KvCodec::Fwht3Lloyd3
+        | crate::Inkling2KvCodec::Fwht2Lloyd2 => return None,
     };
     Some(hipfire_runtime::spec_retire::BreakEven {
         base,
