@@ -1906,11 +1906,11 @@ impl Qwen4Bundle {
                 );
             }
         }
-        // The gfx1201 / gfx1100 BF16 split selector
-        // keeps its score / filter scratch in the selector slot. Reserve the
-        // route's constant upper bound now, before any capture or record, so
-        // no retained decode tape ever sees that slot grow or move. A no-op
-        // unless the route can run (gfx1201 / gfx1100, BF16 pooled keys).
+        // The gfx1201 / gfx1100 BF16 split selector and the gfx1151 recorded
+        // score/select pair keep their scores in the selector slot. Reserve the
+        // constant upper bound now, before any capture or record, so no
+        // retained decode tape ever sees that slot grow or move. A no-op unless
+        // one of those routes can run.
         if let Some(qsa) = self.state.qsa.first() {
             let reserved = rdna_compute::tensor_ops::reserve_qsa_bf16_split_scratch(
                 gpu,
@@ -1919,7 +1919,7 @@ impl Qwen4Bundle {
             .map_err(BundleError::Hip)?;
             if reserved > 0 {
                 eprintln!(
-                    "  qwen4 QSA BF16 split selector: {} MiB score/filter scratch reserved",
+                    "  qwen4 QSA selector: {} MiB score/filter scratch reserved",
                     reserved >> 20
                 );
             }

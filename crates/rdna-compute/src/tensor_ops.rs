@@ -7864,6 +7864,20 @@ fn indexed_attention_select_rows8(
     indexed_attention_select_rows8_core(gpu, p, mirror, pm, filter, None)
 }
 
+/// The score-grid replay binding of a recorded [`indexed_attention_select_rows8_core`]
+/// call: `ceil((position + rows) / (256 * compress))` score tiles cover every
+/// block live at the replay position (tiles past the live count return).
+fn qsa_rows8_score_grid_binding(
+    rows: usize,
+    compress: usize,
+) -> HipResult<crate::replay::ReplayGridBinding> {
+    Ok(crate::replay::ReplayGridBinding::PositionCeilDiv {
+        axis: 0,
+        addend: checked_u32(rows, "QSA batch select rows")?,
+        divisor: checked_u32(256 * compress, "QSA select tile divisor")?,
+    })
+}
+
 /// [`indexed_attention_select_rows8`] with explicit filter knobs (`None` keeps
 /// the select kernel) and optional per-row `[threshold, count | repaired << 32]`
 /// words of the filter control block, collected in row order (a host
@@ -7939,15 +7953,26 @@ fn indexed_attention_select_rows8_core(
             .ok_or_else(|| HipError::new(0, "QSA filter score scratch overflow"))?;
         let s = qsa_filter_scratch(gpu, score_bytes, group, knobs.cap)?;
         (group, s.scores, s.cand, s.ctl)
+    } else if gpu.replay.is_recording() {
+        // A tape names its score pointer: the dedicated selector slot, reserved at
+        // load to a constant ([`reserve_qsa_bf16_split_scratch`]), never moves under
+        // later growth. The shared F16 slot grows with prefill, which would free the
+        // pointer a retained tape replays (HIPF-661 B2).
+        let group = score_group.min(p.rows);
+        let bytes = group
+            .checked_mul(stride)
+            .and_then(|n| n.checked_mul(std::mem::size_of::<f32>()))
+            .ok_or_else(|| HipError::new(0, "QSA select score scratch overflow"))?;
+        let scores = gpu.qsa_select_scores(bytes)?;
+        (group, scores, std::ptr::null_mut(), std::ptr::null_mut())
     } else {
         let group = score_group.min(p.rows);
-        if p.shape_blocks > stride {
+        if gpu.arch_caps.is_gfx1201() && p.shape_blocks > stride {
             // The block count grows by one every compress-ratio tokens: an exact-size
             // request regrows the shared scratch (device sync + free + malloc, and the
             // captured-state invalidation) every few decode steps (served EP2 MTP:
             // ~0.6 per rank per step). Reserve the call's shape bound once; the scores
-            // below keep their exact view. A recorder's shape-bound request then finds
-            // the slot already sized, so no retained tape sees it grow.
+            // below keep their exact view.
             let bound = p.shape_blocks;
             let bound_group = (QSA_SELECT_SCORE_SCRATCH_BYTES / (bound * 4) / 16 * 16)
                 .max(16)
@@ -7962,6 +7987,11 @@ fn indexed_attention_select_rows8_core(
         }
         let scores = gpu.qwen4_f16_x_scratch(group * stride * 2)?.buf.as_ptr();
         (group, scores, std::ptr::null_mut(), std::ptr::null_mut())
+    };
+    let scores_arena = if gpu.replay.is_recording() {
+        "qsa_select_scores"
+    } else {
+        "fp16_x_scratch"
     };
     if bf16_copy.is_some() || p.pooled.dtype == DType::BF16 {
         gpu.ensure_embedded_kernel(
@@ -7994,17 +8024,8 @@ fn indexed_attention_select_rows8_core(
     let block_count = checked_i32(p.block_count, "QSA batch select blocks")?;
     let score_stride = checked_i32(stride, "QSA select score stride")?;
     let block_tiles = checked_u32(stride.div_ceil(256), "QSA select block tiles")?;
-    // Under a recorder the score grid narrows to the replay position's tiles
-    // (`ceil((position + rows) / (256 * compress))` covers every live block;
-    // tiles past the live count return).
     let score_grid_binding = crate::dispatch::pm4_dynamic_grid_enabled()
-        .then(|| -> HipResult<_> {
-            Ok(crate::replay::ReplayGridBinding::PositionCeilDiv {
-                axis: 0,
-                addend: checked_u32(p.rows, "QSA batch select rows")?,
-                divisor: checked_u32(256 * p.compress, "QSA select tile divisor")?,
-            })
-        })
+        .then(|| qsa_rows8_score_grid_binding(p.rows, p.compress))
         .transpose()?;
     let mut g0 = 0usize;
     while g0 < p.rows {
@@ -8045,7 +8066,7 @@ fn indexed_attention_select_rows8_core(
                     bf16_copy.unwrap_or(p.pooled),
                     score_sym.pooled_live_guarded,
                     scores,
-                    "fp16_x_scratch",
+                    scores_arena,
                     stride,
                     score_kernel,
                     false,
@@ -8075,7 +8096,7 @@ fn indexed_attention_select_rows8_core(
                     bf16_copy.unwrap_or(p.pooled),
                     score_sym.pooled_live_guarded,
                     scores,
-                    "fp16_x_scratch",
+                    scores_arena,
                     stride,
                     score_kernel,
                     true,
@@ -8142,7 +8163,7 @@ fn indexed_attention_select_rows8_core(
                 g0,
                 n,
                 scores,
-                "fp16_x_scratch",
+                scores_arena,
                 stride,
                 mirror.filter(|_| last),
                 select_kernel,
@@ -8167,7 +8188,7 @@ fn indexed_attention_select_rows8_core(
                 g0,
                 n,
                 scores,
-                "fp16_x_scratch",
+                scores_arena,
                 stride,
                 None,
                 select_kernel,
@@ -8344,11 +8365,16 @@ fn qsa_bf16_split_reserve_layout() -> HipResult<QsaBf16SplitLayout> {
 }
 
 /// Whether [`reserve_qsa_bf16_split_scratch`] reserves anything for `pooled`:
-/// exact gfx1201 / gfx1100 parallel-QSA arch, BF16 pooled keys. Pure metadata
-/// (no allocation, no device call); the runtime block-count crossover is not
-/// part of the reservation.
+/// exact gfx1201 / gfx1100 parallel-QSA arch with BF16 pooled keys (the split
+/// route), or exact gfx1151 parallel QSA (the recorded score/select pair keeps
+/// its scores in the same slot). Pure metadata (no allocation, no device
+/// call); the runtime block-count crossover is not part of the reservation.
 fn qsa_bf16_split_reserves(gpu: &Gpu, pooled: DType) -> bool {
-    pooled == DType::BF16 && qsa_bf16_split_arch(gpu)
+    (pooled == DType::BF16 && qsa_bf16_split_arch(gpu))
+        || (gpu.arch_caps.is_gfx1151()
+            && gpu.arch_caps.has_qwen4_parallel_qsa_gdn()
+            && !select_forced_serial()
+            && !*QWEN4_QSA_SELECT_EXACT)
 }
 
 /// Bytes of the QSA split-route selector scratch that
@@ -8373,10 +8399,10 @@ pub fn qsa_bf16_split_capacity_bytes() -> usize {
         .total
 }
 
-/// Reserves the split route's score / filter scratch at its constant upper
-/// bound before any capture or record, so [`Gpu::qsa_select_scores`] never
-/// grows (and the pointer never moves) under a recorder. A no-op, returning 0,
-/// unless the route can run: switch on, exact gfx1201, BF16 pooled keys.
+/// Reserves the selector score / filter scratch at its constant upper bound
+/// before any capture or record, so [`Gpu::qsa_select_scores`] never grows
+/// (and the pointer never moves) under a recorder. A no-op, returning 0,
+/// unless a route that records into it can run ([`qsa_bf16_split_reserves`]).
 /// Returns the reserved bytes.
 pub fn reserve_qsa_bf16_split_scratch(gpu: &mut Gpu, pooled: DType) -> HipResult<usize> {
     if !qsa_bf16_split_reserves(gpu, pooled) {
@@ -17600,10 +17626,14 @@ mod tests {
     }
 
     /// HIPF-289: on exact gfx1151 a recorder takes the PM score/select pair over
-    /// the shape bound. One tape, replayed at every position class (no live
-    /// block, inside a tile, across a 256-block tile edge, the last position),
-    /// must write the selected rows and mirror bytes the eager call writes at
-    /// that position. Eager reads the BF16 mirror; the tape never does.
+    /// the shape bound. One tape per (pooled dtype, rows, compress), replayed at
+    /// every position class (no live block, the 256-block tile edges, the budget
+    /// edge, the last position) the way PM4 replays it (declared kernargs
+    /// re-derived, the score grid narrowed by its binding, the score slot
+    /// poisoned first), must write the selected rows and mirror bytes the eager
+    /// call writes at that position. Eager reads the BF16 mirror of an F32 arena;
+    /// the tape never does. The load-time reservation keeps the recording from
+    /// growing any scratch.
     #[test]
     fn qsa_rows8_recorded_replays_eager_bytes_at_every_position_gfx1151() {
         let Some(mut gpu) = try_gpu() else {
@@ -17614,8 +17644,9 @@ mod tests {
             eprintln!("skip: needs exact gfx1151");
             return;
         }
-        let (heads, dim, compress, budget, capacity, shape) =
-            (4usize, 128usize, 4usize, 64usize, 384usize, 1100usize);
+        assert!(reserve_qsa_bf16_split_scratch(&mut gpu, DType::F32).expect("reserve") > 0);
+        let (heads, dim, budget, shape, max_rows) = (4usize, 128usize, 64usize, 1100usize, 16);
+        let capacity = budget * 16 + 16;
         let mut seed = 0x2890_u32;
         let mut next = move || {
             seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
@@ -17634,7 +17665,6 @@ mod tests {
             .upload_raw(&mirror_bytes, &[shape * dim])
             .expect("bf16 mirror");
         mirror_bf16.dtype = DType::BF16;
-        let max_rows = 3usize;
         let query: Vec<f32> = (0..max_rows * heads * dim)
             .map(|_| (next() % 33) as f32 * 0.0625 - 1.0)
             .collect();
@@ -17642,88 +17672,144 @@ mod tests {
         let selected_bytes = max_rows * capacity * std::mem::size_of::<i32>();
         let selected = gpu.zeros(&[selected_bytes], DType::Raw).expect("selected");
         let mirror = gpu.zeros(&[capacity], DType::F32).expect("mirror");
-        let call = |rows: usize, position: usize, bf16: bool| IndexedAttentionSelectBatch {
-            pooled_bf16: bf16.then_some(&mirror_bf16),
-            pooled_bf16_valid_blocks: 0,
-            query: &query_gpu,
-            pooled: &pooled_gpu,
-            selected: &selected,
-            rows,
-            query_row_stride: heads * dim,
-            block_count: (position + rows) / compress,
-            index_heads: heads,
-            index_dim: dim,
-            budget_blocks: budget,
-            compress,
-            position_start: position,
-            capacity,
-            shape_blocks: shape,
-        };
-        let clear = |gpu: &mut Gpu| {
-            gpu.hip
-                .memset(&selected.buf, 0x5a, selected_bytes)
-                .expect("clear");
-            gpu.hip
-                .memset(&mirror.buf, 0x5a, capacity * 4)
-                .expect("clear");
-        };
         let read = |gpu: &mut Gpu| {
             gpu.hip.device_synchronize().expect("sync");
             let mut out = gpu.download_raw_bytes(&selected).expect("selected");
             out.extend(gpu.download_raw_bytes(&mirror).expect("mirror"));
             out
         };
-        for rows in [1usize, max_rows] {
-            let last = shape * compress - rows;
-            let positions = [
-                0, 1, 2, 3, 4, 7, 1019, 1020, 1023, 1024, 2047, 2048, 3000, last,
-            ];
-            gpu.replay = crate::replay::ReplayController::new_armed(
-                crate::replay::ReplayBackendRequest::Auto,
-            );
-            gpu.replay.begin_capture().expect("open recording window");
-            indexed_attention_select_batch_mirrored(&mut gpu, &call(rows, 2001, true), &mirror)
-                .expect("recorded select");
-            gpu.replay.finish_capture().expect("close recording window");
-            let launches = gpu.replay.recorded_launches();
-            let kernels: Vec<&str> = launches.iter().map(|l| l.kernel.as_str()).collect();
-            assert_eq!(
-                kernels,
-                [
-                    "indexed_attention_select_scores_rows16_f32_pm_gfx1151",
-                    "indexed_attention_select_from_scores_pm_gfx1151"
-                ],
-                "rows {rows}: the recorder must take the PM pair over F32 keys"
-            );
-            assert_eq!(launches[0].grid[0], shape.div_ceil(256) as u32);
-            for launch in launches {
-                assert_eq!(
-                    launch.declared_kernarg_bindings().len(),
-                    2,
-                    "{}",
-                    launch.kernel
-                );
-            }
-            let count = launches.len();
-            for position in positions {
-                clear(&mut gpu);
-                indexed_attention_select_batch_mirrored(
-                    &mut gpu,
-                    &call(rows, position, true),
-                    &mirror,
-                )
-                .expect("eager select");
-                let eager = read(&mut gpu);
-                clear(&mut gpu);
-                gpu.replay_recorded_hip_prefix_at(count, position)
-                    .expect("replay");
-                let replayed = read(&mut gpu);
-                assert!(
-                    eager == replayed,
-                    "rows {rows} position {position}: replayed bytes differ from eager"
-                );
+        let mut checked = 0usize;
+        for bf16_pool in [false, true] {
+            for compress in [2usize, 4] {
+                for rows in [1usize, 3, 8, 16] {
+                    let call = |position: usize| IndexedAttentionSelectBatch {
+                        pooled_bf16: (!bf16_pool).then_some(&mirror_bf16),
+                        pooled_bf16_valid_blocks: 0,
+                        query: &query_gpu,
+                        pooled: if bf16_pool { &mirror_bf16 } else { &pooled_gpu },
+                        selected: &selected,
+                        rows,
+                        query_row_stride: heads * dim,
+                        block_count: (position + rows) / compress,
+                        index_heads: heads,
+                        index_dim: dim,
+                        budget_blocks: budget,
+                        compress,
+                        position_start: position,
+                        capacity,
+                        shape_blocks: shape,
+                    };
+                    let label = format!("bf16_pool {bf16_pool} compress {compress} rows {rows}");
+                    let last = shape * compress - rows;
+                    let record = last / 2 + 1;
+                    let mut positions: Vec<usize> = (0..=2 * compress + 3).collect();
+                    for edge in [
+                        256 * compress,
+                        512 * compress,
+                        1024 * compress,
+                        budget * compress,
+                    ] {
+                        positions.extend(
+                            (edge.saturating_sub(rows + 2)..=edge + 2).filter(|&p| p <= last),
+                        );
+                    }
+                    positions.extend([record, last]);
+                    gpu.replay = crate::replay::ReplayController::new_armed(
+                        crate::replay::ReplayBackendRequest::Auto,
+                    );
+                    let epoch = crate::scratch::scratch_growth_epoch();
+                    gpu.replay.begin_capture().expect("open recording window");
+                    indexed_attention_select_batch_mirrored(&mut gpu, &call(record), &mirror)
+                        .expect("recorded select");
+                    gpu.replay.finish_capture().expect("close recording window");
+                    assert_eq!(
+                        crate::scratch::scratch_growth_epoch(),
+                        epoch,
+                        "{label}: scratch grew under the recorder"
+                    );
+                    let launches = gpu.replay.recorded_launches().to_vec();
+                    let kernels: Vec<&str> = launches.iter().map(|l| l.kernel.as_str()).collect();
+                    let score = if bf16_pool { "bf16" } else { "f32" };
+                    assert_eq!(
+                        kernels,
+                        [
+                            format!("indexed_attention_select_scores_rows16_{score}_pm_gfx1151")
+                                .as_str(),
+                            "indexed_attention_select_from_scores_pm_gfx1151"
+                        ],
+                        "{label}: the recorder must take the PM pair, never the mirror"
+                    );
+                    assert_eq!(launches[0].grid[0], shape.div_ceil(256) as u32, "{label}");
+                    let grid_binding =
+                        qsa_rows8_score_grid_binding(rows, compress).expect("binding");
+                    assert!(
+                        launches[0].grid_binding.is_none_or(|b| b == grid_binding),
+                        "{label}: recorded grid binding {:?}",
+                        launches[0].grid_binding
+                    );
+                    for launch in &launches {
+                        assert_eq!(launch.declared_kernarg_bindings().len(), 2, "{label}");
+                    }
+                    let bindings = gpu
+                        .replay
+                        .retained_kernarg_bindings(launches.len())
+                        .expect("bindings");
+                    let crate::replay::ReplayGridBinding::PositionCeilDiv {
+                        addend, divisor, ..
+                    } = grid_binding;
+                    for &position in &positions {
+                        let poison = |gpu: &mut Gpu| {
+                            gpu.hip
+                                .memset(&selected.buf, 0x5a, selected_bytes)
+                                .expect("clear");
+                            gpu.hip
+                                .memset(&mirror.buf, 0x5a, capacity * 4)
+                                .expect("clear");
+                            // 0x7f7f7f7f is a valid score above every real one: a
+                            // cell the replay does not write must not pass as one.
+                            let bytes = gpu.scratch.qsa_select_scores_bytes;
+                            let slot = gpu.scratch.qsa_select_scores.as_ref().expect("slot");
+                            gpu.hip.memset(slot, 0x7f, bytes).expect("poison");
+                        };
+                        poison(&mut gpu);
+                        indexed_attention_select_batch_mirrored(&mut gpu, &call(position), &mirror)
+                            .expect("eager select");
+                        let eager = read(&mut gpu);
+                        poison(&mut gpu);
+                        for (index, launch) in launches.iter().enumerate() {
+                            let mut kernarg = launch.kernarg.clone();
+                            crate::replay::apply_kernarg_bindings_for_dispatch(
+                                &mut kernarg,
+                                index,
+                                position,
+                                &bindings,
+                            )
+                            .expect("kernarg bindings");
+                            // PM4 narrows the score grid to the replay position.
+                            let mut grid = launch.grid;
+                            if index == 0 {
+                                let units = (position as u32 + addend).div_ceil(divisor).max(1);
+                                grid[0] = units.min(grid[0]);
+                            }
+                            gpu.launch_kernel_blob(
+                                &launch.kernel,
+                                grid,
+                                launch.block,
+                                launch.shared_mem,
+                                &mut kernarg,
+                            )
+                            .expect("replay launch");
+                        }
+                        assert!(
+                            eager == read(&mut gpu),
+                            "{label} position {position}: replayed bytes differ from eager"
+                        );
+                        checked += 1;
+                    }
+                }
             }
         }
+        eprintln!("{checked} replayed positions equal eager");
         for t in [pooled_gpu, mirror_bf16, query_gpu, selected, mirror] {
             gpu.free_tensor(t).expect("free");
         }
