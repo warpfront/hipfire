@@ -184,9 +184,7 @@ fn emit_poisoned_admission_error(
     message: &str,
 ) {
     let Some(transfer) = transfer else {
-        emit_batch_admission_error(
-            stdout, id, attempt_id, admission, message, "gpu", false, false,
-        );
+        emit_retiring_gpu_refusal(stdout, id, attempt_id, Some(admission), message);
         return;
     };
     if !adopt_singleton_transfer(id, attempt_id, transfer) {
@@ -201,10 +199,7 @@ fn emit_poisoned_admission_error(
         let _ = stdout.flush();
         return;
     }
-    let _terminal = TerminalControlGuard;
-    let _scope = BatchAttemptScope::enter_singleton(attempt_id);
-    emit_active_attempt_error(stdout, Some(id), message, "gpu", false, false);
-    let _ = stdout.flush();
+    emit_retiring_gpu_refusal(stdout, id, attempt_id, None, message);
 }
 
 /// Parse attempt_id from a JSON number only (u64 or non-neg i64).
@@ -5742,19 +5737,52 @@ mod tests {
 
     #[test]
     fn poisoned_generate_refusals_retire_reader_and_singleton_owners() {
-        use hipfire_engine::terminal::batch_handoff_to_singleton_and_clear;
+        use hipfire_engine::terminal::{
+            batch_clear_terminal_at_generation, batch_handoff_to_singleton_and_clear,
+            BatchGeneration,
+        };
+
+        struct RetryAtLine<'a> {
+            id: &'a str,
+            attempt: u64,
+            wire: Vec<u8>,
+            next: Option<BatchGeneration>,
+        }
+
+        impl std::io::Write for RetryAtLine<'_> {
+            fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+                self.wire.extend_from_slice(bytes);
+                if self.wire.ends_with(b"\n") {
+                    assert!(self.next.is_none(), "unexpected second terminal");
+                    self.next = Some(
+                        batch_announce_terminal(self.id, self.attempt)
+                            .expect("the complete error line must permit an immediate retry"),
+                    );
+                }
+                Ok(bytes.len())
+            }
+
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
 
         let _lock = TERMINAL_TEST_LOCK.lock().unwrap();
         clear_terminal_control();
         batch_clear_all_terminals();
         for (id, attempt, singleton) in [("reader", 101, false), ("singleton", 102, true)] {
+            let mut admission = batch_announce_terminal(id, attempt).expect("initial admission");
             for _ in 0..2 {
-                let admission = batch_announce_terminal(id, attempt).expect("key can be reused");
                 let transfer = singleton.then(|| {
                     batch_handoff_to_singleton_and_clear(id, attempt, admission)
                         .expect("live admission transfers")
                 });
-                let mut out = Vec::new();
+                let mut out = RetryAtLine {
+                    id,
+                    attempt,
+                    wire: Vec::new(),
+                    next: None,
+                };
                 super::emit_poisoned_admission_error(
                     &mut out,
                     id,
@@ -5764,7 +5792,7 @@ mod tests {
                     "continuous batch GPU state poisoned; unload/reload required",
                 );
                 let event: serde_json::Value =
-                    serde_json::from_slice(&out).expect("one error and no other events");
+                    serde_json::from_slice(&out.wire).expect("one error and no other events");
                 assert_eq!(event["id"], id, "{event}");
                 assert_eq!(event["attempt_id"], attempt, "{event}");
                 assert_eq!(event["type"], "error", "{event}");
@@ -5772,7 +5800,22 @@ mod tests {
                 assert_eq!(event["rolled_back"], false, "{event}");
                 assert_eq!(event["retryable"], false, "{event}");
                 assert!(event["message"].as_str().unwrap().contains("unload/reload"));
+                let previous_admission = admission;
+                admission = out
+                    .next
+                    .expect("the next request was announced on the wire");
+                let mut stale = Vec::new();
+                super::emit_poisoned_admission_error(
+                    &mut stale,
+                    id,
+                    attempt,
+                    previous_admission,
+                    None,
+                    "stale refusal must not claim the retry",
+                );
+                assert!(stale.is_empty(), "stale generation emitted a terminal");
             }
+            assert!(batch_clear_terminal_at_generation(id, attempt, admission));
         }
     }
 

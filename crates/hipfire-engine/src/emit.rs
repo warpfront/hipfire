@@ -6,7 +6,10 @@
 //!
 //! Relocated verbatim from `crates/hipfire-daemon/src/main.rs` (wave 3).
 
-use crate::terminal::{active_attempt_id, claim_wire_terminal};
+use crate::terminal::{
+    active_attempt_id, batch_claim_terminal, batch_clear_terminal_at_generation,
+    claim_wire_terminal, clear_terminal_control, BatchAttemptScope, BatchGeneration,
+};
 
 /// Result of a terminal emission attempt.
 ///
@@ -327,6 +330,36 @@ pub fn emit_active_attempt_error_outcome(
             attempt_id,
         ),
     )
+}
+
+/// Claim an admission refusal and retire its owner before publishing the
+/// error. `None` denotes an already adopted singleton. The daemon can admit
+/// a retry as soon as the client sees the line, even before `flush` returns.
+pub fn emit_retiring_gpu_refusal(
+    stdout: &mut impl std::io::Write,
+    id: &str,
+    attempt_id: u64,
+    admission: Option<BatchGeneration>,
+    message: &str,
+) {
+    if attempt_id == 0 {
+        return;
+    }
+    if let Some(admission) = admission {
+        let _scope = BatchAttemptScope::enter_for_generation(id, attempt_id, admission);
+        if !batch_claim_terminal(id, attempt_id)
+            || !batch_clear_terminal_at_generation(id, attempt_id, admission)
+        {
+            return;
+        }
+    } else {
+        let _scope = BatchAttemptScope::enter_singleton(attempt_id);
+        if !claim_wire_terminal(id, attempt_id) {
+            return;
+        }
+        clear_terminal_control();
+    }
+    let _ = write_error_envelope(stdout, Some(id), message, "gpu", false, false, attempt_id);
 }
 
 pub fn emit_uncorrelated_error(
