@@ -18,7 +18,7 @@
 //!    structural state exactly (tags, cursors, `seq_pos`), numeric state and
 //!    logits within an envelope relative to accepted arithmetic (below).
 //!
-//! Four tests, each its own process (`--exact`):
+//! Five tests, each its own process (`--exact`):
 //! * `blocked_prefill_oracle` (1100 rows): row-exact at an odd block (200, so
 //!   blocks end mid-sequence and the last one is partial), the decode-route
 //!   noise reference, the single-site arms, and blocked/512 and blocked/200.
@@ -78,6 +78,12 @@
 //!   bin flips make gemm-only the worst row-2 arm, not grouped-only); the
 //!   absolute floors are gross-breakage backstops (0.90/0.95) because accepted
 //!   Q4 arms already reach r 0.95 / decode 0.987.
+//! * `blocked_prefill_fwht4_oracle_rungs` (2600 rows, exact gfx1100,
+//!   crate-internal fwht4/lloyd4 bring-up like Q4): row-exact fwht4 bytes/state
+//!   bitwise, then the same three single-site arms and blocked 512/1024/2048
+//!   arms, with packed-fwht4 state dequantized for the numeric report via the
+//!   `cnorm * TURBO_C4` decoder. Same pooled bars and backstop floors as Q4
+//!   (both are 4-bit lossy KV).
 //!
 //! **Planted fault.** `INKLING2_ORACLE_PLANT=ctrl-swap` swaps the gain and forget
 //! weights of every controller of the first core layer before the gated arms
@@ -423,6 +429,38 @@ fn q4_bytes_max_diff(a: &[u8], b: &[u8]) -> f32 {
     worst
 }
 
+/// Lloyd-Max centroids of the fwht4/lloyd4 codec (the host copy of the
+/// device `TURBO_C4` table).
+const FWHT4_CENTROIDS: [f32; 16] = [
+    -0.241565, -0.182875, -0.143012, -0.111016, -0.083262, -0.057983, -0.034295, -0.011225,
+    0.011225, 0.034295, 0.057983, 0.083262, 0.111016, 0.143012, 0.182875, 0.241565,
+];
+
+/// Dequantized elementwise max diff of two packed-fwht4 states
+/// (`cnorm * TURBO_C4[code]`, one 68-byte record per chunk).
+fn fwht4_bytes_max_diff(a: &[u8], b: &[u8]) -> f32 {
+    if a.len() != b.len() || a.len() % 68 != 0 {
+        return f32::INFINITY;
+    }
+    let dequant = |q: &[u8]| -> [f32; 128] {
+        let cnorm = f32::from_le_bytes([q[0], q[1], q[2], q[3]]);
+        let mut out = [0.0f32; 128];
+        for i in 0..128 {
+            let packed = q[4 + i / 2];
+            let code = if i % 2 == 0 { packed & 15 } else { packed >> 4 };
+            out[i] = cnorm * FWHT4_CENTROIDS[code as usize];
+        }
+        out
+    };
+    let mut worst = 0.0f32;
+    for (x, y) in a.chunks_exact(68).zip(b.chunks_exact(68)) {
+        for (vx, vy) in dequant(x).iter().zip(dequant(y)) {
+            worst = worst.max((vx - vy).abs());
+        }
+    }
+    worst
+}
+
 /// Bitwise comparison; returns the first mismatch description.
 fn exact_mismatch(c: &Case, s: &Arm, x: &Arm) -> Option<String> {
     for (i, &p) in c.probes.iter().enumerate() {
@@ -522,6 +560,8 @@ fn report(
         q8_bytes_max_diff
     } else if scalar.kv_row_bytes == 72 {
         q4_bytes_max_diff
+    } else if scalar.kv_row_bytes == 68 {
+        fwht4_bytes_max_diff
     } else {
         f16_bits_max_diff
     };
@@ -647,6 +687,45 @@ fn setup_q4(c: &Case) -> (Gpu, Inkling2Bundle, Vec<u32>, Arm, Vec<u32>) {
     assert_eq!(gpu.arch, "gfx1100");
     force_q4_state(&mut gpu, &mut b);
     assert_eq!(b.gpu_state.as_ref().unwrap().kv_mode, Inkling2KvMode::Q4);
+    let (toks, scalar, cont) = finish_setup(c, &mut gpu, &mut b);
+    (gpu, b, toks, scalar, cont)
+}
+
+/// Crate-internal fwht4/lloyd4 bring-up: flip the loaded F16 state to fwht4
+/// KV (there is no public selector) by reallocating every cache plane to
+/// 68-byte Raw records. Packed modes keep scalar attention.
+fn force_fwht4_state(gpu: &mut Gpu, b: &mut Inkling2Bundle) {
+    let hd = b.config.head_dim;
+    assert_eq!(hd, 128);
+    let gs = b.gpu_state.as_mut().unwrap();
+    gs.kv_mode = Inkling2KvMode::Fwht4Lloyd4;
+    gs.attn_fa2 = false;
+    let mut kv_bytes = 0u64;
+    for planes in gs.k_cache.iter_mut().chain(gs.v_cache.iter_mut()) {
+        for t in planes.iter_mut() {
+            let rows = t.byte_size() / (hd * 2);
+            assert_eq!(rows * hd * 2, t.byte_size());
+            let new = gpu
+                .alloc_tensor(&[rows * 68], DType::Raw)
+                .expect("fwht4 plane");
+            kv_bytes += new.byte_size() as u64;
+            let old = std::mem::replace(t, new);
+            gpu.free_tensor(old).expect("free f16 plane");
+        }
+    }
+    gs.kv_bytes = kv_bytes;
+}
+
+/// [`setup`] on the crate-internal fwht4/lloyd4 state.
+fn setup_fwht4(c: &Case) -> (Gpu, Inkling2Bundle, Vec<u32>, Arm, Vec<u32>) {
+    let mut gpu = Gpu::init().expect("gpu init");
+    let mut b = load(&mut gpu, c);
+    assert_eq!(gpu.arch, "gfx1100");
+    force_fwht4_state(&mut gpu, &mut b);
+    assert_eq!(
+        b.gpu_state.as_ref().unwrap().kv_mode,
+        Inkling2KvMode::Fwht4Lloyd4
+    );
     let (toks, scalar, cont) = finish_setup(c, &mut gpu, &mut b);
     (gpu, b, toks, scalar, cont)
 }
@@ -1038,6 +1117,87 @@ fn blocked_prefill_q4_oracle_rungs() {
             Some(b512) => match exact_mismatch(c, b512, &blk) {
                 None => eprintln!("  {label}: BITWISE equal to q4-blocked/512"),
                 Some(m) => eprintln!("  {label}: differs from q4-blocked/512: {m}"),
+            },
+        }
+    }
+    finish(gpu, b, fails);
+}
+
+#[test]
+#[ignore = "needs exact gfx1100, crate-internal fwht4 state, and the typed-XTS artifact"]
+fn blocked_prefill_fwht4_oracle_rungs() {
+    let c = &RUNGS;
+    let (mut gpu, mut b, toks, scalar, cont) = setup_fwht4(c);
+    assert_eq!(gpu.arch, "gfx1100");
+    assert_eq!(
+        b.gpu_state.as_ref().unwrap().kv_mode,
+        Inkling2KvMode::Fwht4Lloyd4
+    );
+    let mut fails = Vec::new();
+    row_exact(
+        &mut b,
+        &mut gpu,
+        c,
+        &toks,
+        &cont,
+        &scalar,
+        EXACT_BLOCK,
+        0,
+        &mut fails,
+    );
+    // Single-site references under fwht4 (ungated), as in the Q4 oracle:
+    // attn-only isolates the blocked FA2 kernel plus its Q pre-convert / O
+    // post-invert pair, gemm-only the dense GEMMs, grouped-only the routed
+    // experts. r_ref is their per-row worst; kl_ref pools their per-row
+    // worst KL so the pooled bars reference the worst accepted single-site
+    // arithmetic.
+    let mut r_ref = vec![f64::INFINITY; c.probes.len()];
+    let mut kl_ref = vec![0.0f64; c.probes.len()];
+    for (name, mode) in [
+        ("attn-only", only(false, false, true)),
+        ("gemm-only", only(true, false, false)),
+        ("grouped-only", only(false, true, false)),
+    ] {
+        let (_, rows, _) = arm(
+            &mut b,
+            &mut gpu,
+            c,
+            &toks,
+            &cont,
+            &scalar,
+            (name, mode, 200, 0),
+            0.90,
+            0.95,
+        );
+        for ((m, k), row) in r_ref.iter_mut().zip(kl_ref.iter_mut()).zip(&rows) {
+            *m = m.min(row.0);
+            *k = k.max(row.1);
+        }
+    }
+    // envelope() pools `grouped` for its bars; pass the per-row worst-KL
+    // reference (r slot unused there) so max-of-maxes is exact.
+    let grouped: Vec<(f64, f64)> = kl_ref.into_iter().map(|k| (f64::INFINITY, k)).collect();
+    let mut blocked512: Option<Arm> = None;
+    for (block, split) in [(512, 0), (1024, SPLIT), (2048, SPLIT)] {
+        let label = format!("fwht4-blocked/{block}");
+        let (blk, rows, arm_fails) = arm(
+            &mut b,
+            &mut gpu,
+            c,
+            &toks,
+            &cont,
+            &scalar,
+            ("blocked", PrefillMode::BLOCKED, block, split),
+            0.90,
+            0.95,
+        );
+        fails.extend(arm_fails);
+        envelope(c, &label, &rows, &r_ref, &grouped, false, &mut fails);
+        match blocked512.as_ref() {
+            None => blocked512 = Some(blk),
+            Some(b512) => match exact_mismatch(c, b512, &blk) {
+                None => eprintln!("  {label}: BITWISE equal to fwht4-blocked/512"),
+                Some(m) => eprintln!("  {label}: differs from fwht4-blocked/512: {m}"),
             },
         }
     }

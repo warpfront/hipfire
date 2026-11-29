@@ -405,8 +405,8 @@ extern "C" __global__ void inkling2_gf_attn_decode_q4_f32(
 "#,
     include_str!("../../../kernels/src/turbo_common.h"),
     r#"
-// D128 fwht4-K + lloyd4-V writer. One wave per (head, side); the first 128
-// entries of the existing MQ sign tables are the shared rotation.
+// D128 fwht4-K + lloyd4-V writer. One wave per (head, side, row); the first
+// 128 entries of the existing MQ sign tables are the shared rotation.
 extern "C" __global__ void inkling2_gf_kv_write_fwht4_lloyd4_batched(
     const float* __restrict__ k_conv,
     const float* __restrict__ vc,
@@ -419,17 +419,18 @@ extern "C" __global__ void inkling2_gf_kv_write_fwht4_lloyd4_batched(
     unsigned char* __restrict__ v4, unsigned char* __restrict__ v5,
     unsigned char* __restrict__ v6, unsigned char* __restrict__ v7,
     const float* __restrict__ signs1, const float* __restrict__ signs2,
-    int wpos, int row_stride)
+    int row_base, int rows, int row_stride)
 {
     const int h = (int)blockIdx.x;
     const int side = (int)blockIdx.y;
+    const int r = (int)blockIdx.z;
     const int tid = (int)threadIdx.x;
-    if (h >= 8 || side >= 2 || tid >= 32) return;
+    if (h >= 8 || side >= 2 || r >= rows || tid >= 32) return;
     unsigned char* ks[8] = {k0, k1, k2, k3, k4, k5, k6, k7};
     unsigned char* vs[8] = {v0, v1, v2, v3, v4, v5, v6, v7};
-    const float* src = (side == 0 ? k_conv : vc) + (size_t)h * 128;
+    const float* src = (side == 0 ? k_conv : vc) + ((size_t)r * 8 + h) * 128;
     unsigned char* row = (side == 0 ? ks[h] : vs[h])
-        + (size_t)wpos * (size_t)row_stride;
+        + (size_t)(row_base + r) * (size_t)row_stride;
 
     const int d0 = tid * 4;
     float a = src[d0];
@@ -461,6 +462,58 @@ extern "C" __global__ void inkling2_gf_kv_write_fwht4_lloyd4_batched(
     if (tid == 0) *(float*)row = cnorm;
     row[4 + tid * 2] = (unsigned char)((qb << 4) | qa);
     row[5 + tid * 2] = (unsigned char)((qd << 4) | qc);
+}
+
+// In-place D128 FWHT rotation of `[rows, 24, 128]` F32 (Q-space into the
+// rotated space the fwht4-K FA2 consumes). One wave32 per (row, head); the
+// lane owns dims `lane*4..+3`. Reads the first 128 entries of the G256 MQ
+// sign tables (seeds 42/1042).
+extern "C" __global__ void inkling2_gf_fwht_q_preconvert_f32(
+    float* __restrict__ io,
+    const float* __restrict__ signs1, const float* __restrict__ signs2,
+    int rows)
+{
+    const int r = (int)blockIdx.x;
+    const int h = (int)blockIdx.y;
+    const int tid = (int)threadIdx.x;
+    if (r >= rows || h >= 24 || tid >= 32) return;
+    float* row = io + ((size_t)r * 24 + h) * 128;
+    const int d0 = tid * 4;
+    float a = row[d0];
+    float b = row[d0 + 1];
+    float c = row[d0 + 2];
+    float d = row[d0 + 3];
+    fwht_shfl_forward(a, b, c, d, signs1, signs2, tid);
+    row[d0] = a;
+    row[d0 + 1] = b;
+    row[d0 + 2] = c;
+    row[d0 + 3] = d;
+}
+
+// Inverse of the pre-convert: in-place D128 inverse FWHT of
+// `[rows, 24, 128]` F32 (rotated-space O back to output space). Same grid
+// and lane mapping, so the blocked FA2's rotated output is recovered with
+// one launch on the same stream.
+extern "C" __global__ void inkling2_gf_fwht_o_postinvert_f32(
+    float* __restrict__ io,
+    const float* __restrict__ signs1, const float* __restrict__ signs2,
+    int rows)
+{
+    const int r = (int)blockIdx.x;
+    const int h = (int)blockIdx.y;
+    const int tid = (int)threadIdx.x;
+    if (r >= rows || h >= 24 || tid >= 32) return;
+    float* row = io + ((size_t)r * 24 + h) * 128;
+    const int d0 = tid * 4;
+    float a = row[d0];
+    float b = row[d0 + 1];
+    float c = row[d0 + 2];
+    float d = row[d0 + 3];
+    fwht_shfl_inverse(a, b, c, d, signs1, signs2, tid);
+    row[d0] = a;
+    row[d0 + 1] = b;
+    row[d0 + 2] = c;
+    row[d0 + 3] = d;
 }
 
 // D128 scalar decode. Each wave rotates Q once, keeps V accumulation in the
@@ -881,19 +934,16 @@ pub(crate) fn ensure_q4_kernels(gpu: &mut Gpu) -> Result<(), String> {
     Ok(())
 }
 
-fn ensure_fwht4_lloyd4_kernels(gpu: &mut Gpu) -> Result<(), String> {
-    gpu.ensure_kernel_public(
-        INKLING2_GF_MODULE,
-        INKLING2_GF_HIP_SRC,
+pub(crate) fn ensure_fwht4_lloyd4_kernels(gpu: &mut Gpu) -> Result<(), String> {
+    for sym in [
         "inkling2_gf_kv_write_fwht4_lloyd4_batched",
-    )
-    .map_err(|e| format!("inkling2 gpu fwd: fwht4/lloyd4 kv write kernel: {e:?}"))?;
-    gpu.ensure_kernel_public(
-        INKLING2_GF_MODULE,
-        INKLING2_GF_HIP_SRC,
         "inkling2_gf_attn_decode_fwht4_lloyd4_f32",
-    )
-    .map_err(|e| format!("inkling2 gpu fwd: fwht4/lloyd4 attn kernel: {e:?}"))?;
+        "inkling2_gf_fwht_q_preconvert_f32",
+        "inkling2_gf_fwht_o_postinvert_f32",
+    ] {
+        gpu.ensure_kernel_public(INKLING2_GF_MODULE, INKLING2_GF_HIP_SRC, sym)
+            .map_err(|e| format!("inkling2 gpu fwd: fwht4/lloyd4 kernel {sym}: {e:?}"))?;
+    }
     Ok(())
 }
 
@@ -1180,6 +1230,9 @@ pub(crate) fn launch_kv_write_packed_batched(
         Inkling2KvMode::Q4 => {
             launch_kv_write_q4_batched(gpu, k_conv, vc, k_cache, v_cache, wpos, row_bytes)
         }
+        Inkling2KvMode::Fwht4Lloyd4 => {
+            launch_kv_write_fwht4_lloyd4_batched(gpu, k_conv, vc, k_cache, v_cache, wpos, row_bytes)
+        }
         other => Err(format!(
             "inkling2 gpu fwd: no packed one-row kv writer for {}",
             other.name()
@@ -1207,6 +1260,9 @@ pub(crate) fn launch_kv_write_packed_rows(
         Inkling2KvMode::Q4 => {
             launch_kv_write_q4_rows(gpu, k_conv, vc, k_stage, v_stage, rows, row_bytes)
         }
+        Inkling2KvMode::Fwht4Lloyd4 => {
+            launch_kv_write_fwht4_lloyd4_rows(gpu, k_conv, vc, k_stage, v_stage, rows, row_bytes)
+        }
         other => Err(format!(
             "inkling2 gpu fwd: no packed multi-row kv writer for {}",
             other.name()
@@ -1215,35 +1271,41 @@ pub(crate) fn launch_kv_write_packed_rows(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn launch_kv_write_fwht4_lloyd4_batched(
+fn launch_kv_write_fwht4_lloyd4(
     gpu: &mut Gpu,
     k_conv: &GpuTensor,
     vc: &GpuTensor,
     k_cache: &[GpuTensor],
     v_cache: &[GpuTensor],
-    wpos: usize,
+    row_base: usize,
+    rows: usize,
     row_bytes: usize,
 ) -> Result<(), String> {
     if k_cache.len() != 8 || v_cache.len() != 8 {
-        return Err("inkling2 gpu fwd: fwht4/lloyd4 kv write needs 8 K and 8 V caches".into());
+        return Err("inkling2 gpu fwd: fwht4/lloyd4 kv write needs 8 K and 8 V planes".into());
     }
-    if row_bytes != 68 {
+    if row_bytes != 68 || rows == 0 {
         return Err(format!(
-            "inkling2 gpu fwd: fwht4/lloyd4 row stride must be 68, got {row_bytes}"
+            "inkling2 gpu fwd: fwht4/lloyd4 row stride must be 68 and rows > 0, got {row_bytes}/{rows}"
         ));
     }
-    let src_bytes = 8 * 128 * 4;
+    let src_bytes = rows
+        .checked_mul(8 * 128 * 4)
+        .ok_or("inkling2 gpu fwd: fwht4/lloyd4 source extent overflows")?;
     if k_conv.dtype != DType::F32
         || vc.dtype != DType::F32
+        || k_conv.byte_size() < src_bytes
+        || vc.byte_size() < src_bytes
         || k_conv.buf.size() < src_bytes
         || vc.buf.size() < src_bytes
     {
-        return Err("inkling2 gpu fwd: fwht4/lloyd4 source bank must be F32 [8,128]".into());
+        return Err("inkling2 gpu fwd: fwht4/lloyd4 source bank must be F32 [rows,8,128]".into());
     }
-    let end = wpos
-        .checked_mul(row_bytes)
-        .and_then(|v| v.checked_add(row_bytes));
-    if i32::try_from(wpos).is_err()
+    let end = row_base
+        .checked_add(rows)
+        .and_then(|v| v.checked_mul(row_bytes));
+    if i32::try_from(row_base).is_err()
+        || i32::try_from(rows).is_err()
         || end.is_none_or(|v| {
             k_cache.iter().chain(v_cache.iter()).any(|t| {
                 t.dtype != DType::Raw
@@ -1253,7 +1315,7 @@ fn launch_kv_write_fwht4_lloyd4_batched(
             })
         })
     {
-        return Err("inkling2 gpu fwd: fwht4/lloyd4 cache extent or wpos is invalid".into());
+        return Err("inkling2 gpu fwd: fwht4/lloyd4 plane extent or row range is invalid".into());
     }
     let (signs1, signs2) = mq_signs_ptrs(gpu)?;
     let mut blob = KernargBlob::new();
@@ -1267,17 +1329,115 @@ fn launch_kv_write_fwht4_lloyd4_batched(
     }
     blob.push_ptr(signs1);
     blob.push_ptr(signs2);
-    blob.push_i32(wpos as i32);
+    blob.push_i32(row_base as i32);
+    blob.push_i32(rows as i32);
     blob.push_i32(row_bytes as i32);
     blob.pad_to(16);
     gpu.launch_kernel_blob(
         "inkling2_gf_kv_write_fwht4_lloyd4_batched",
-        [8, 2, 1],
+        [8, 2, rows as u32],
         [32, 1, 1],
         0,
         blob.as_mut_slice(),
     )
     .map_err(|e| format!("inkling2 gpu fwd: fwht4/lloyd4 kv write launch: {e:?}"))
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn launch_kv_write_fwht4_lloyd4_batched(
+    gpu: &mut Gpu,
+    k_conv: &GpuTensor,
+    vc: &GpuTensor,
+    k_cache: &[GpuTensor],
+    v_cache: &[GpuTensor],
+    wpos: usize,
+    row_bytes: usize,
+) -> Result<(), String> {
+    launch_kv_write_fwht4_lloyd4(gpu, k_conv, vc, k_cache, v_cache, wpos, 1, row_bytes)
+}
+
+/// Quantize all rows of a blocked prefill into head-major fwht4/lloyd4
+/// staging planes.
+pub(crate) fn launch_kv_write_fwht4_lloyd4_rows(
+    gpu: &mut Gpu,
+    k_conv: &GpuTensor,
+    vc: &GpuTensor,
+    k_stage: &[GpuTensor],
+    v_stage: &[GpuTensor],
+    rows: usize,
+    row_bytes: usize,
+) -> Result<(), String> {
+    launch_kv_write_fwht4_lloyd4(gpu, k_conv, vc, k_stage, v_stage, 0, rows, row_bytes)
+}
+
+/// In-place D128 rotation of a `[rows, 24, 128]` F32 visit buffer (the
+/// blocked fwht4 FA2's Q pre-convert / O post-invert): one wave32 per
+/// (row, head), lane owns four dims, same stream as the attention launch.
+fn launch_fwht_rot(
+    gpu: &mut Gpu,
+    sym: &str,
+    io: &GpuTensor,
+    rows: usize,
+    what: &str,
+) -> Result<(), String> {
+    let want = rows
+        .checked_mul(24 * 128 * 4)
+        .ok_or_else(|| format!("inkling2 gpu fwd: {what} extent overflows"))?;
+    if rows == 0 || i32::try_from(rows).is_err() {
+        return Err(format!(
+            "inkling2 gpu fwd: {what} needs 1..=i32::MAX rows, got {rows}"
+        ));
+    }
+    if io.dtype != DType::F32 || io.byte_size() < want || io.buf.size() < want {
+        return Err(format!(
+            "inkling2 gpu fwd: {what} buffer must be F32 [rows,24,128]"
+        ));
+    }
+    let (signs1, signs2) = mq_signs_ptrs(gpu)?;
+    let mut blob = KernargBlob::new();
+    blob.push_ptr(io.buf.as_ptr());
+    blob.push_ptr(signs1);
+    blob.push_ptr(signs2);
+    blob.push_i32(rows as i32);
+    blob.pad_to(16);
+    gpu.launch_kernel_blob(
+        sym,
+        [rows as u32, 24, 1],
+        [32, 1, 1],
+        0,
+        blob.as_mut_slice(),
+    )
+    .map_err(|e| format!("inkling2 gpu fwd: {what} launch: {e:?}"))
+}
+
+/// Rotate Q into FWHT space before the blocked fwht4 FA2.
+pub(crate) fn launch_fwht_q_preconvert(
+    gpu: &mut Gpu,
+    q: &GpuTensor,
+    rows: usize,
+) -> Result<(), String> {
+    launch_fwht_rot(
+        gpu,
+        "inkling2_gf_fwht_q_preconvert_f32",
+        q,
+        rows,
+        "fwht q preconvert",
+    )
+}
+
+/// Inverse-rotate the blocked fwht4 FA2's rotated-space output.
+pub(crate) fn launch_fwht_o_postinvert(
+    gpu: &mut Gpu,
+    out: &GpuTensor,
+    rows: usize,
+) -> Result<(), String> {
+    launch_fwht_rot(
+        gpu,
+        "inkling2_gf_fwht_o_postinvert_f32",
+        out,
+        rows,
+        "fwht o postinvert",
+    )
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -3830,15 +3990,15 @@ mod tests {
     // daemon, and never silently clamp. Host-only: view cuts are pure
     // pointer arithmetic + size checks, no kernel launch.
     use super::{
-        Inkling2GpuState, Inkling2KvMode, ensure_fwht2_lloyd2_kernels, ensure_fwht3_lloyd3_kernels,
-        ensure_fwht4_lloyd4_kernels, ensure_q4_kernels, ensure_q8_kernels,
-        fwht_lloyd_attention_reference, fwht_lloyd_dequantize_row, fwht_lloyd_quantize_row_f32,
-        fwht4_lloyd4_attention_reference, fwht4_lloyd4_dequantize_row,
-        fwht4_lloyd4_quantize_row_f32, fwht128_cpu, head_view, launch_attn,
-        launch_kv_write_fwht_lloyd_batched, launch_kv_write_fwht4_lloyd4_batched,
+        ensure_fwht2_lloyd2_kernels, ensure_fwht3_lloyd3_kernels, ensure_fwht4_lloyd4_kernels,
+        ensure_q4_kernels, ensure_q8_kernels, fwht128_cpu, fwht4_lloyd4_attention_reference,
+        fwht4_lloyd4_dequantize_row, fwht4_lloyd4_quantize_row_f32, fwht_lloyd_attention_reference,
+        fwht_lloyd_dequantize_row, fwht_lloyd_quantize_row_f32, head_view, launch_attn,
+        launch_fwht_o_postinvert, launch_fwht_q_preconvert, launch_kv_write_fwht4_lloyd4_batched,
+        launch_kv_write_fwht4_lloyd4_rows, launch_kv_write_fwht_lloyd_batched,
         launch_kv_write_q4_batched, launch_kv_write_q4_rows, launch_kv_write_q8_batched,
         launch_kv_write_q8_rows, packed_cache_rows, q4_quantize_row_f32, q8_dequantize_row,
-        q8_quantize_row_f32, sub_buf, upload_pooled, view2,
+        q8_quantize_row_f32, sub_buf, upload_pooled, view2, Inkling2GpuState, Inkling2KvMode,
     };
     use hip_bridge::DeviceBuffer;
     use hipfire_runtime::weight_backend::dequantize_weight_to_f32 as q4_decode;
@@ -5327,6 +5487,137 @@ mod tests {
         for t in [kb, vb].into_iter().chain(k_stage).chain(v_stage) {
             gpu.free_tensor(t).unwrap();
         }
+    }
+
+    #[test]
+    #[ignore = "requires gfx1100 and the HIP toolchain"]
+    fn gpu_fwht4_rows_writer_matches_reference_and_preserves_canaries() {
+        let mut gpu = Gpu::init().expect("GPU required");
+        assert_eq!(gpu.arch, "gfx1100");
+        ensure_fwht4_lloyd4_kernels(&mut gpu).expect("fwht4 kernels");
+
+        let rows = 37usize;
+        let row_bytes = 68usize;
+        let mut k_src = vec![0.0f32; rows * 8 * 128];
+        let mut v_src = vec![0.0f32; rows * 8 * 128];
+        for h in 0..8 {
+            for i in 0..128 {
+                // Row 1 is constant; row 0 stays zero.
+                k_src[(8 + h) * 128 + i] = 2.5;
+                v_src[(8 + h) * 128 + i] = -1.25;
+            }
+        }
+        for r in 2..rows {
+            for i in 0..8 * 128 {
+                k_src[r * 8 * 128 + i] =
+                    (((r * 8 * 128 + i) * 7919 + 17) % 2003) as f32 / 1001.0 - 1.0;
+                v_src[r * 8 * 128 + i] =
+                    (((r * 8 * 128 + i) * 3571 + 29) % 2017) as f32 / 1008.5 - 1.0;
+            }
+        }
+        let kb = gpu.upload_f32(&k_src, &[rows, 8 * 128]).unwrap();
+        let vb = gpu.upload_f32(&v_src, &[rows, 8 * 128]).unwrap();
+        let mut k_stage = Vec::new();
+        let mut v_stage = Vec::new();
+        for _ in 0..8 {
+            let poison = vec![0xa5u8; (rows + 1) * row_bytes];
+            k_stage.push(gpu.upload_raw(&poison, &[poison.len()]).unwrap());
+            v_stage.push(gpu.upload_raw(&poison, &[poison.len()]).unwrap());
+        }
+        // upload_raw is Raw; the writer validates the packed dtype.
+        for t in k_stage.iter_mut().chain(v_stage.iter_mut()) {
+            t.dtype = DType::Raw;
+        }
+        launch_kv_write_fwht4_lloyd4_rows(&mut gpu, &kb, &vb, &k_stage, &v_stage, rows, row_bytes)
+            .expect("multi-row fwht4 writer");
+        for h in 0..8 {
+            let kout = gpu.download_raw_bytes(&k_stage[h]).unwrap();
+            let vout = gpu.download_raw_bytes(&v_stage[h]).unwrap();
+            // GPU warp reduction reassociates F32 norm additions relative to
+            // the independent CPU reference. Codes stay byte-exact; cnorm
+            // gets a few ulps (same contract as the singleton writer).
+            for r in 0..rows {
+                let ke =
+                    fwht4_lloyd4_quantize_row_f32(&k_src[(r * 8 + h) * 128..(r * 8 + h + 1) * 128]);
+                let ve =
+                    fwht4_lloyd4_quantize_row_f32(&v_src[(r * 8 + h) * 128..(r * 8 + h + 1) * 128]);
+                for (got, expected, side) in [(&kout, &ke, "K"), (&vout, &ve, "V")] {
+                    let at = r * row_bytes;
+                    assert_eq!(
+                        &got[at + 4..at + row_bytes],
+                        &expected[4..],
+                        "fwht4 {side} head {h} row {r} payload"
+                    );
+                    let got_cnorm = f32::from_le_bytes(got[at..at + 4].try_into().unwrap());
+                    let expected_cnorm = f32::from_le_bytes(expected[..4].try_into().unwrap());
+                    assert!(got_cnorm.is_finite() && expected_cnorm.is_finite());
+                    let tolerance = 2e-6 * expected_cnorm.abs().max(1.0);
+                    assert!(
+                        (got_cnorm - expected_cnorm).abs() <= tolerance,
+                        "fwht4 {side} head {h} row {r} cnorm: got {got_cnorm:?}, \
+                         expected {expected_cnorm:?}, tolerance {tolerance:?}"
+                    );
+                }
+            }
+            assert!(kout[rows * row_bytes..].iter().all(|&b| b == 0xa5));
+            assert!(vout[rows * row_bytes..].iter().all(|&b| b == 0xa5));
+        }
+        for t in [kb, vb].into_iter().chain(k_stage).chain(v_stage) {
+            gpu.free_tensor(t).unwrap();
+        }
+    }
+
+    #[test]
+    #[ignore = "requires gfx1100 and the HIP toolchain"]
+    fn gpu_fwht_q_preconvert_matches_cpu_and_roundtrips() {
+        let mut gpu = Gpu::init().expect("GPU required");
+        assert_eq!(gpu.arch, "gfx1100");
+        ensure_fwht4_lloyd4_kernels(&mut gpu).expect("fwht4 kernels");
+
+        // Odd row count with a zero row and a constant row (edge norms).
+        let rows = 37usize;
+        let mut host = vec![0.0f32; rows * 24 * 128];
+        for h in 0..24 {
+            for i in 0..128 {
+                host[(8 * 24 + h) * 128 + i] = 2.5;
+            }
+        }
+        for r in 2..rows {
+            for i in 0..24 * 128 {
+                host[r * 24 * 128 + i] =
+                    (((r * 24 * 128 + i) * 7919 + 17) % 2003) as f32 / 1001.0 - 1.0;
+            }
+        }
+        let buf = gpu.upload_f32(&host, &[rows, 24 * 128]).unwrap();
+        launch_fwht_q_preconvert(&mut gpu, &buf, rows).expect("q preconvert");
+        let got = gpu.download_f32(&buf).expect("download rotated");
+        // Device rotation matches the canonical D128 FWHT per 128-row.
+        let signs1 = rdna_compute::gen_fwht_signs(42, 128);
+        let signs2 = rdna_compute::gen_fwht_signs(1042, 128);
+        let mut worst = 0.0f32;
+        for r in 0..rows {
+            for h in 0..24 {
+                let mut want = [0.0f32; 128];
+                want.copy_from_slice(&host[(r * 24 + h) * 128..(r * 24 + h + 1) * 128]);
+                fwht128_cpu(&mut want, &signs1, &signs2, false);
+                for d in 0..128 {
+                    worst = worst.max((got[(r * 24 + h) * 128 + d] - want[d]).abs());
+                }
+            }
+        }
+        eprintln!("fwht q preconvert vs cpu: max|d| {worst:.3e}");
+        assert!(worst <= 1e-5, "preconvert drift {worst:.3e}");
+        // Inverse rotation recovers the input (the forward/inverse pair
+        // applies the shared 1/128 scale exactly once each).
+        launch_fwht_o_postinvert(&mut gpu, &buf, rows).expect("o postinvert");
+        let back = gpu.download_f32(&buf).expect("download roundtrip");
+        let mut rt = 0.0f32;
+        for (x, y) in back.iter().zip(host.iter()) {
+            rt = rt.max((x - y).abs());
+        }
+        eprintln!("fwht pre/post roundtrip: max|d| {rt:.3e}");
+        assert!(rt <= 1e-5, "roundtrip drift {rt:.3e}");
+        gpu.free_tensor(buf).unwrap();
     }
 
     #[test]

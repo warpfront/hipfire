@@ -146,8 +146,8 @@ extern "C" __global__ void ink_pf_kv_commit_f16(
 struct Planes8Bytes { unsigned char* p[8]; };
 // Byte-exact commit of staged rows `[first_row, rows)` to the cache ring
 // (slot = `(pos0 + r) % ring`), K and V, all 8 head planes, for any packed
-// row width (Q8_0's 136 B, HFQ4-G128's 72 B): the copy never interprets the
-// record bytes.
+// row width (Q8_0's 136 B, HFQ4-G128's 72 B, fwht4/lloyd4's 68 B): the copy
+// never interprets the record bytes.
 __device__ __forceinline__ void ink_pf_kv_commit_packed_impl(
     const unsigned char* __restrict__ ks, const unsigned char* __restrict__ vs,
     Planes8Bytes kc, Planes8Bytes vc,
@@ -650,11 +650,13 @@ pub const PREFILL_ROUTES_DEFAULT: PrefillRoutes = PrefillRoutes {
 };
 
 /// KV encodings admitted to the blocked prefill body. F16 keeps every qualified
-/// gfx11/gfx12 route; Q8 and Q4 are exact-gfx1100 only in this phase.
+/// gfx11/gfx12 route; Q8, Q4 and fwht4 are exact-gfx1100 only in this phase.
 pub(crate) fn blocked_prefill_kv_supported(kv_mode: Inkling2KvMode, gpu: &Gpu) -> bool {
     match kv_mode {
         Inkling2KvMode::F16 => true,
-        Inkling2KvMode::Q8 | Inkling2KvMode::Q4 => gpu.arch_caps.is_gfx1100(),
+        Inkling2KvMode::Q8 | Inkling2KvMode::Q4 | Inkling2KvMode::Fwht4Lloyd4 => {
+            gpu.arch_caps.is_gfx1100()
+        }
         _ => false,
     }
 }
@@ -1113,6 +1115,9 @@ pub fn forward_prefill_gpu_with(
         }
         if kv_mode == Inkling2KvMode::Q4 {
             crate::gpu_forward::ensure_q4_kernels(gpu)?;
+        }
+        if kv_mode == Inkling2KvMode::Fwht4Lloyd4 {
+            crate::gpu_forward::ensure_fwht4_lloyd4_kernels(gpu)?;
         }
         ensure_pf_kernels(gpu)?;
         let saved = pin_dense_route(gpu, routes.dense);
@@ -2929,7 +2934,7 @@ fn kv_commit(
     b.push_i32(ring as i32);
     let (symbol, row_bytes) = match gs.kv_mode {
         Inkling2KvMode::F16 => ("ink_pf_kv_commit_f16", cfg.head_dim * 2),
-        Inkling2KvMode::Q8 | Inkling2KvMode::Q4 => {
+        Inkling2KvMode::Q8 | Inkling2KvMode::Q4 | Inkling2KvMode::Fwht4Lloyd4 => {
             b.push_i32(gs.kv_mode.kv_row_bytes(cfg.head_dim) as i32);
             (
                 "ink_pf_kv_commit_packed",
@@ -2973,6 +2978,11 @@ fn kv_tags(gs: &mut Inkling2GpuState, visit: usize, p: usize, n: usize) {
 /// F16 or packed): the causal FA2 prefill over cache (pre-block) + staging (in-block) keys, then
 /// the block's commit to the cache ring and its position tags. The caller
 /// checked the pre-block tags before staging.
+///
+/// The fwht4 arm rotates Q into FWHT space once before the FA2 and
+/// inverse-rotates O once after (same stream, capture-safe launches): K/V
+/// records hold rotated coefficients, so the FA2 body consumes and produces
+/// rotated space.
 #[allow(clippy::too_many_arguments)]
 fn attn_blocked(
     gpu: &mut Gpu,
@@ -3008,14 +3018,22 @@ fn attn_blocked(
         ring_rows: ring,
         n_extent: cfg.n_extent,
     };
-    hip(
-        match gs.kv_mode {
-            Inkling2KvMode::Q8 => gpu.inkling2_attn_prefill_fa2_q8(&a),
-            Inkling2KvMode::Q4 => gpu.inkling2_attn_prefill_fa2_q4(&a),
-            _ => gpu.inkling2_attn_prefill_fa2(&a),
-        },
-        "attn prefill",
-    )?;
+    if gs.kv_mode == Inkling2KvMode::Fwht4Lloyd4 {
+        // FWHT4 K/V records hold rotated coefficients: rotate Q once before
+        // the FA2, inverse-rotate O once after (same stream).
+        crate::gpu_forward::launch_fwht_q_preconvert(gpu, ar.get(q), n)?;
+        hip(gpu.inkling2_attn_prefill_fa2_fwht4(&a), "attn prefill")?;
+        crate::gpu_forward::launch_fwht_o_postinvert(gpu, ar.get(attn_heads), n)?;
+    } else {
+        hip(
+            match gs.kv_mode {
+                Inkling2KvMode::Q8 => gpu.inkling2_attn_prefill_fa2_q8(&a),
+                Inkling2KvMode::Q4 => gpu.inkling2_attn_prefill_fa2_q4(&a),
+                _ => gpu.inkling2_attn_prefill_fa2(&a),
+            },
+            "attn prefill",
+        )?;
+    }
     kv_commit(gpu, cfg, gs, ar, visit, p, n, staged)
 }
 
@@ -4179,6 +4197,98 @@ mod tests {
         assert_eq!(gpu.arch, "gfx1100");
         ensure_pf_kernels(&mut gpu).expect("pf kernels");
         let row_bytes = 72usize;
+        for (rows, first, pos0, ring) in [
+            (1usize, 0usize, 0usize, 1024usize),
+            (37, 0, 1000, 1024),
+            (37, 5, 1000, 1024),
+            (200, 136, 3, 64),
+        ] {
+            let mut ks_h = vec![0u8; 8 * rows * row_bytes];
+            let mut vs_h = vec![0u8; 8 * rows * row_bytes];
+            for (i, b) in ks_h.iter_mut().enumerate() {
+                *b = ((i * 7919 + 17) % 251) as u8;
+            }
+            for (i, b) in vs_h.iter_mut().enumerate() {
+                *b = ((i * 3571 + 29) % 251) as u8;
+            }
+            let ks = gpu
+                .upload_raw(&ks_h, &[ks_h.len()])
+                .expect("commit ks staging");
+            let vs = gpu
+                .upload_raw(&vs_h, &[vs_h.len()])
+                .expect("commit vs staging");
+            // One canary row past each plane.
+            let init = vec![0xa5u8; (ring + 1) * row_bytes];
+            let kc: Vec<GpuTensor> = (0..8)
+                .map(|_| gpu.upload_raw(&init, &[init.len()]).expect("kc"))
+                .collect();
+            let vc: Vec<GpuTensor> = (0..8)
+                .map(|_| gpu.upload_raw(&init, &[init.len()]).expect("vc"))
+                .collect();
+            let mut b = KernargBlob::new();
+            b.push_ptr(ptr(&ks));
+            b.push_ptr(ptr(&vs));
+            for t in &kc {
+                b.push_ptr(ptr(t));
+            }
+            for t in &vc {
+                b.push_ptr(ptr(t));
+            }
+            b.push_i32(rows as i32);
+            b.push_i32(first as i32);
+            b.push_i32(pos0 as i32);
+            b.push_i32(ring as i32);
+            b.push_i32(row_bytes as i32);
+            b.pad_to(16);
+            let bytes = (rows - first) * 8 * row_bytes;
+            gpu.launch_kernel_blob(
+                "ink_pf_kv_commit_packed",
+                [bytes.div_ceil(256) as u32, 1, 1],
+                [256, 1, 1],
+                0,
+                b.as_mut_slice(),
+            )
+            .expect("packed commit launch");
+            for h in 0..8 {
+                let mut want_k = init.clone();
+                let mut want_v = init.clone();
+                for r in first..rows {
+                    let slot = (pos0 + r) % ring;
+                    want_k[slot * row_bytes..(slot + 1) * row_bytes].copy_from_slice(
+                        &ks_h[(h * rows + r) * row_bytes..(h * rows + r + 1) * row_bytes],
+                    );
+                    want_v[slot * row_bytes..(slot + 1) * row_bytes].copy_from_slice(
+                        &vs_h[(h * rows + r) * row_bytes..(h * rows + r + 1) * row_bytes],
+                    );
+                }
+                assert_eq!(
+                    gpu.download_raw_bytes(&kc[h]).expect("dl kc"),
+                    want_k,
+                    "commit K plane {h} rows={rows} first={first} pos0={pos0} ring={ring}"
+                );
+                assert_eq!(
+                    gpu.download_raw_bytes(&vc[h]).expect("dl vc"),
+                    want_v,
+                    "commit V plane {h} rows={rows} first={first} pos0={pos0} ring={ring}"
+                );
+            }
+            for t in kc.into_iter().chain(vc).chain([ks, vs]) {
+                gpu.free_tensor(t).expect("free");
+            }
+        }
+    }
+
+    /// `ink_pf_kv_commit_packed` with 68-byte fwht4/lloyd4 rows against a host
+    /// emulation: staged rows `[first_row, rows)` land at slot
+    /// `(pos0 + r) % ring`, K and V, all 8 head planes, every other byte
+    /// (including the canary row past each plane) untouched.
+    #[test]
+    #[ignore = "requires gfx1100 and the HIP toolchain"]
+    fn gpu_packed_commit_matches_host_oracle_68b() {
+        let mut gpu = Gpu::init().expect("GPU required");
+        assert_eq!(gpu.arch, "gfx1100");
+        ensure_pf_kernels(&mut gpu).expect("pf kernels");
+        let row_bytes = 68usize;
         for (rows, first, pos0, ring) in [
             (1usize, 0usize, 0usize, 1024usize),
             (37, 0, 1000, 1024),

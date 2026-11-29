@@ -45,6 +45,13 @@ const BAR: f64 = 1e-5;
 /// O(1) errors, and the model-level r/KL envelope is the acceptance metric).
 const Q4_BAR: f64 = 1e-4;
 
+/// fwht4/lloyd4 absolute bar: the same 4-bit budget as Q4 (codec F16 fill
+/// rounding plus 2048-key FA2 accumulation over rotated coefficients; mapping
+/// bugs still show as O(1) errors, and the model-level r/KL envelope is the
+/// acceptance metric). Calibrate only with measured evidence if the extreme
+/// cell exceeds it.
+const FWHT4_BAR: f64 = 1e-4;
+
 struct Lcg(u64);
 impl Lcg {
     fn unit(&mut self) -> f32 {
@@ -491,6 +498,324 @@ fn upload_q4(gpu: &mut Gpu, bytes: &[u8]) -> GpuTensor {
     t
 }
 
+/// Lloyd-Max centroids of the fwht4/lloyd4 codec (N(0,1/128) after unit-norm
+/// + FWHT): the host copy of the device `TURBO_C4` table.
+const FWHT4_CENTROIDS: [f32; 16] = [
+    -0.241565, -0.182875, -0.143012, -0.111016, -0.083262, -0.057983, -0.034295, -0.011225,
+    0.011225, 0.034295, 0.057983, 0.083262, 0.111016, 0.143012, 0.182875, 0.241565,
+];
+
+/// Decision boundaries between adjacent `FWHT4_CENTROIDS` (midpoints).
+const FWHT4_THRESHOLDS: [f32; 15] = [
+    -0.212220, -0.162944, -0.127014, -0.097139, -0.070622, -0.046139, -0.022760, 0.0, 0.022760,
+    0.046139, 0.070622, 0.097139, 0.127014, 0.162944, 0.212220,
+];
+
+/// Canonical D128 FWHT in f32 (the device `fwht_shfl_forward`/`inverse` op
+/// order: local strides then wave strides forward, wave then local inverse).
+fn fwht128_f32(x: &mut [f32; 128], signs1: &[f32], signs2: &[f32], inverse: bool) {
+    let order: &[usize] = if inverse {
+        &[4, 8, 16, 32, 64, 2, 1]
+    } else {
+        &[1, 2, 4, 8, 16, 32, 64]
+    };
+    if inverse {
+        for i in 0..128 {
+            x[i] *= signs2[i];
+        }
+    } else {
+        for i in 0..128 {
+            x[i] *= signs1[i];
+        }
+    }
+    for &stride in order {
+        let mut base = 0;
+        while base < 128 {
+            for j in 0..stride {
+                let a = x[base + j];
+                let b = x[base + j + stride];
+                x[base + j] = a + b;
+                x[base + j + stride] = a - b;
+            }
+            base += stride * 2;
+        }
+    }
+    let s = 0.08838834764831845f32;
+    if inverse {
+        for i in 0..128 {
+            x[i] *= s * signs1[i];
+        }
+    } else {
+        for i in 0..128 {
+            x[i] *= s * signs2[i];
+        }
+    }
+}
+
+/// fwht4/lloyd4 record bytes and the F16-rounded values the FA2 kernel consumes.
+fn fwht4(v: &[f32], signs1: &[f32], signs2: &[f32]) -> (Vec<u8>, Vec<f32>) {
+    assert!(!v.is_empty() && v.len() % D == 0);
+    let mut bytes = Vec::with_capacity(v.len() / D * 68);
+    let mut decoded = Vec::with_capacity(v.len());
+    let mut rot = [0.0f32; 128];
+    for row in v.chunks_exact(D) {
+        let orig_norm = row.iter().map(|&x| x * x).sum::<f32>().sqrt();
+        let inv_norm = if orig_norm > 1e-10 {
+            1.0 / orig_norm
+        } else {
+            0.0
+        };
+        for i in 0..D {
+            rot[i] = row[i] * inv_norm;
+        }
+        fwht128_f32(&mut rot, signs1, signs2, false);
+        let mut codes = [0u8; 128];
+        for i in 0..D {
+            codes[i] = FWHT4_THRESHOLDS.iter().filter(|&&t| rot[i] > t).count() as u8;
+        }
+        let recon_norm = codes
+            .iter()
+            .map(|&c| {
+                let x = FWHT4_CENTROIDS[c as usize];
+                x * x
+            })
+            .sum::<f32>()
+            .sqrt();
+        let cnorm = if recon_norm > 1e-10 {
+            orig_norm / recon_norm
+        } else {
+            orig_norm
+        };
+        bytes.extend_from_slice(&cnorm.to_le_bytes());
+        let base = bytes.len();
+        bytes.resize(base + 64, 0);
+        for (i, &c) in codes.iter().enumerate() {
+            bytes[base + i / 2] |= c << (4 * (i % 2));
+            // Single-rounding F16 cast to match the device fill
+            // `(_Float16)(cnorm * TURBO_C4[q])`.
+            decoded.push(half::f16::from_f32(cnorm * FWHT4_CENTROIDS[c as usize]).to_f32());
+        }
+    }
+    (bytes, decoded)
+}
+
+/// f64 reference of block row `i` in rotated space: rotated Q against the
+/// F16-rounded fwht4/lloyd4 K/V, normalized in rotated space (the device
+/// writes rotated-space O; the host-side inverse rotation is covered by the
+/// Q pre-convert / O post-invert roundtrip test and the model oracle).
+fn reference_fwht4(
+    o: &Ops,
+    pos0: usize,
+    window: usize,
+    i: usize,
+    _signs1: &[f32],
+    _signs2: &[f32],
+) -> Vec<f64> {
+    let pos = pos0 + i;
+    let lo = if window > 0 {
+        (pos + 1).saturating_sub(window)
+    } else {
+        0
+    };
+    let mut out = vec![0.0f64; H * D];
+    for h in 0..H {
+        let kv = h / 3;
+        let qh = &o.q[(i * H + h) * D..(i * H + h + 1) * D];
+        let rh = &o.rel[(i * H + h) * NREL..(i * H + h + 1) * NREL];
+        let sink = o.sinks[i * H + h] as f64;
+        let s: Vec<f64> = (lo..=pos)
+            .map(|j| {
+                let dot: f64 = (0..D)
+                    .map(|d| qh[d] as f64 * o.kf[kv][j * D + d] as f64)
+                    .sum();
+                let dist = pos - j;
+                let b: f64 = if dist < EXT {
+                    (0..NREL)
+                        .map(|r| o.table[r * EXT + dist] as f64 * rh[r] as f64)
+                        .sum()
+                } else {
+                    0.0
+                };
+                dot / (D as f64).sqrt() + b - sink
+            })
+            .collect();
+        let m = s.iter().copied().fold(0.0f64, f64::max);
+        let mut l = (-m).exp();
+        let oh = &mut out[h * D..(h + 1) * D];
+        for (n, &sj) in s.iter().enumerate() {
+            let e = (sj - m).exp();
+            l += e;
+            for d in 0..D {
+                oh[d] += e * o.vf[kv][(lo + n) * D + d] as f64;
+            }
+        }
+        oh.iter_mut().for_each(|x| *x /= l);
+    }
+    out
+}
+
+fn upload_fwht4(gpu: &mut Gpu, bytes: &[u8]) -> GpuTensor {
+    let mut t = gpu.upload_raw(bytes, &[bytes.len()]).unwrap();
+    t.dtype = DType::Raw;
+    t
+}
+
+#[allow(clippy::too_many_arguments)]
+fn case_fwht4(
+    gpu: &mut Gpu,
+    rows: usize,
+    pos0: usize,
+    window: usize,
+    all_rows: bool,
+    poison: bool,
+) -> f64 {
+    let ring = if window > 0 { window } else { 2112 };
+    let last = pos0 + rows - 1;
+    let signs1 = rdna_compute::gen_fwht_signs(42, 128);
+    let signs2 = rdna_compute::gen_fwht_signs(1042, 128);
+    let mut r = Lcg(0x517c_c1b7 ^ (rows * 131 + pos0 * 7 + window) as u64);
+    // Q is rotated on the host (the device pre-convert is a separate kernel,
+    // covered by the blocked-model oracle); the FA2 under test reads rotated
+    // Q and writes rotated-space O.
+    let mut q = r.vec(rows * H * D, 2.0);
+    for row in q.chunks_exact_mut(D) {
+        let mut rot = [0.0f32; 128];
+        rot.copy_from_slice(row);
+        fwht128_f32(&mut rot, &signs1, &signs2, false);
+        row.copy_from_slice(&rot);
+    }
+    let mut o = Ops {
+        q,
+        rel: r.vec(rows * H * NREL, 1.0),
+        sinks: r.vec(rows * H, 1.0),
+        table: r.vec(NREL * EXT, 0.5),
+        kf: vec![],
+        vf: vec![],
+    };
+    let (mut kc, mut vc, mut ksb, mut vsb) = (vec![], vec![], vec![], vec![]);
+    let (mut kc_bytes, mut vc_bytes) = (vec![], vec![]);
+    for _ in 0..KVH {
+        let (kb, kr) = fwht4(&r.vec((last + 1) * D, 1.0), &signs1, &signs2);
+        let (vb, vr) = fwht4(&r.vec((last + 1) * D, 1.0), &signs1, &signs2);
+        let mut kcb = vec![0xffu8; ring * 68];
+        let mut vcb = vec![0xffu8; ring * 68];
+        if !poison {
+            kcb.fill(0);
+            vcb.fill(0);
+        }
+        let lo = if window > 0 {
+            pos0.saturating_sub(window)
+        } else {
+            0
+        };
+        for j in lo..pos0 {
+            let s = (j % ring) * 68;
+            kcb[s..s + 68].copy_from_slice(&kb[j * 68..(j + 1) * 68]);
+            vcb[s..s + 68].copy_from_slice(&vb[j * 68..(j + 1) * 68]);
+        }
+        kc.push(upload_fwht4(gpu, &kcb));
+        vc.push(upload_fwht4(gpu, &vcb));
+        kc_bytes.push(kcb);
+        vc_bytes.push(vcb);
+        ksb.extend_from_slice(&kb[pos0 * 68..]);
+        vsb.extend_from_slice(&vb[pos0 * 68..]);
+        o.kf.push(kr);
+        o.vf.push(vr);
+    }
+    let sentinel = vec![f32::from_bits(SENTINEL); (rows + 1) * H * D];
+    let a = Inkling2PrefillAttn {
+        q: &gpu.upload_f32(&o.q, &[rows, H, D]).unwrap(),
+        rel: &gpu.upload_f32(&o.rel, &[rows, H, NREL]).unwrap(),
+        sinks: &gpu.upload_f32(&o.sinks, &[rows, H]).unwrap(),
+        table: &gpu.upload_f32(&o.table, &[NREL, EXT]).unwrap(),
+        k_cache: &kc,
+        v_cache: &vc,
+        k_stage: &upload_fwht4(gpu, &ksb),
+        v_stage: &upload_fwht4(gpu, &vsb),
+        out: &gpu.upload_f32(&sentinel, &[sentinel.len()]).unwrap(),
+        rows,
+        pos0,
+        window,
+        ring_rows: ring,
+        n_extent: EXT,
+    };
+    let ctx = format!("fwht4 rows {rows} pos0 {pos0} window {window}");
+    gpu.inkling2_attn_prefill_fa2_fwht4(&a).unwrap();
+    let to_f32 = |b: &[u8]| -> Vec<f32> {
+        b.chunks_exact(4)
+            .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+            .collect()
+    };
+    let got_all = to_f32(&gpu.download_raw_bytes(a.out).unwrap());
+    let got = &got_all[..rows * H * D];
+    assert!(
+        got_all[rows * H * D..]
+            .iter()
+            .all(|x| x.to_bits() == SENTINEL),
+        "{ctx}: output canary stomped"
+    );
+    assert!(
+        got.iter().all(|x| x.is_finite()),
+        "{ctx}: non-finite output"
+    );
+    for h in 0..KVH {
+        assert_eq!(
+            gpu.download_raw_bytes(&kc[h]).unwrap(),
+            kc_bytes[h],
+            "{ctx}: K cache plane {h} modified"
+        );
+        assert_eq!(
+            gpu.download_raw_bytes(&vc[h]).unwrap(),
+            vc_bytes[h],
+            "{ctx}: V cache plane {h} modified"
+        );
+    }
+    assert_eq!(
+        gpu.download_raw_bytes(a.k_stage).unwrap(),
+        ksb,
+        "{ctx}: K stage modified"
+    );
+    assert_eq!(
+        gpu.download_raw_bytes(a.v_stage).unwrap(),
+        vsb,
+        "{ctx}: V stage modified"
+    );
+    gpu.inkling2_attn_prefill_fa2_fwht4(&a).unwrap();
+    let again = to_f32(&gpu.download_raw_bytes(a.out).unwrap());
+    assert!(
+        got.iter()
+            .zip(&again[..rows * H * D])
+            .all(|(x, y)| x.to_bits() == y.to_bits()),
+        "{ctx}: not bitwise run to run"
+    );
+    let rows_s: Vec<usize> = if all_rows {
+        (0..rows).collect()
+    } else {
+        let mut v: Vec<usize> = [
+            0, 1, 15, 16, 31, 32, 63, 64, 65, 127, 255, 300, 447, 511, 1023, 1500,
+        ]
+        .into_iter()
+        .filter(|&i| i < rows)
+        .collect();
+        v.push(rows - 1);
+        v.dedup();
+        v
+    };
+    let mut worst = 0.0f64;
+    for &i in &rows_s {
+        let want = reference_fwht4(&o, pos0, window, i, &signs1, &signs2);
+        for (k, w) in want.iter().enumerate() {
+            worst = worst.max((got[i * H * D + k] as f64 - w).abs());
+        }
+    }
+    eprintln!("{ctx}: max |fwht4 fa2 - f64| {worst:.2e} (bar {FWHT4_BAR:.0e})");
+    assert!(worst <= FWHT4_BAR, "{ctx}: {worst:.2e} > {FWHT4_BAR:.0e}");
+    for t in kc.into_iter().chain(vc) {
+        gpu.free_tensor(t).unwrap();
+    }
+    worst
+}
+
 fn case_q4(
     gpu: &mut Gpu,
     rows: usize,
@@ -779,6 +1104,33 @@ fn prefill_fa2_q4_matches_f64_reference_gfx1100() {
         worst = worst.max(case_q4(&mut gpu, rows, pos0, window, false, true));
     }
     eprintln!("gfx1100 Q4 prefill FA2 matrix: worst {worst:.2e} (bar {Q4_BAR:.0e})");
+}
+
+#[test]
+#[ignore = "requires gfx1100 and the HIP toolchain"]
+fn prefill_fa2_fwht4_matches_f64_reference_gfx1100() {
+    let Some(mut gpu) = card(&["gfx1100"]) else {
+        return;
+    };
+    let matrix = [
+        (1, 0, 1024),
+        (1, 1024, 1024),
+        (37, 1000, 1024),
+        (65, 1900, 1024),
+        (512, 1024, 1024),
+        (1024, 1024, 1024),
+        (2048, 0, 1024),
+        (1, 777, 0),
+        (70, 2040, 0),
+        (512, 0, 0),
+        (512, 1536, 0),
+        (2048, 0, 0),
+    ];
+    let mut worst = 0.0f64;
+    for (rows, pos0, window) in matrix {
+        worst = worst.max(case_fwht4(&mut gpu, rows, pos0, window, false, true));
+    }
+    eprintln!("gfx1100 fwht4 prefill FA2 matrix: worst {worst:.2e} (bar {FWHT4_BAR:.0e})");
 }
 
 // ---------------------------------------------------------------------------
