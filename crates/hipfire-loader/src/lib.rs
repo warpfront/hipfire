@@ -185,6 +185,20 @@ pub trait Carrier: Send + Sync {
         Ok(())
     }
 
+    /// Read-only admission of the request against the source file itself, run
+    /// before any previous model is torn down: option refusals that need the
+    /// trunk, and any paired sidecar the request names (resolved and validated
+    /// against `source`, nothing allocated). Default: nothing to check.
+    fn admit_source(
+        &self,
+        _source: &ModelSource,
+        _path: &str,
+        _draft_path: Option<&str>,
+        _options: admission::SourceAdmissionOptions,
+    ) -> Result<(), String> {
+        Ok(())
+    }
+
     /// Read-only, per-carrier request-option refusal for a `topology.pp` > 1
     /// load, run at admission (before any previous model is torn down or a
     /// device is touched) for every carrier that declares a pipeline route.

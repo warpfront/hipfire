@@ -13319,6 +13319,19 @@ impl Carrier for Inkling2Carrier {
     fn sampling_defaults(&self) -> saddle_core::sampling::SamplingDefaults {
         saddle_core::sampling::SamplingDefaults::new(1.0, 1.0, 1.0)
     }
+    fn admit_source(
+        &self,
+        source: &ModelSource,
+        path: &str,
+        draft_path: Option<&str>,
+        options: crate::admission::SourceAdmissionOptions,
+    ) -> Result<(), String> {
+        self.admit_options(draft_path, options)?;
+        if inkling2_spec_requested(&options.spec) {
+            inkling2_open_dspark(source, path)?;
+        }
+        Ok(())
+    }
     fn admit_options(
         &self,
         draft_path: Option<&str>,

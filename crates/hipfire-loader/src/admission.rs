@@ -3721,20 +3721,12 @@ pub fn admit_source_with_options(
         if pp > 1 {
             carrier.admit_pp_options(pp, draft_path, options)?;
         }
-    }
-    // Inkling-2-Mini: the option refusals and an explicit draft head's sidecar
-    // are settled here, before the resident model is torn down. `--spec mtp` /
-    // `--spec dspark` must find `<stem>-dspark.<ext>` beside the trunk and
-    // validate it against this trunk file (pin, tokenizer, schedule, embedding,
-    // embed norm, unembed); `auto` / `off` open no file. Read-only: the load
-    // re-runs the same checks before its first allocation.
-    if arch_id == hipfire_arch_inkling2::ARCH_ID {
-        if let Some(carrier) = carrier {
-            carrier.admit_options(draft_path, options)?;
-        }
-        if crate::carriers::inkling2_spec_requested(&options.spec) {
-            crate::carriers::inkling2_open_dspark(&source, path)?;
-        }
+        // Source-level refusals and any paired sidecar the request names are
+        // settled here, before the resident model is torn down (Inkling-2-Mini:
+        // `--spec mtp` / `--spec dspark` validate `<stem>-dspark.<ext>` against
+        // this trunk; `auto` / `off` open no file). The load re-runs the same
+        // checks before its first allocation.
+        carrier.admit_source(&source, path, draft_path, options)?;
     }
     // Qwen MoE on a discrete card keeps the prior 32768 CLI/config default:
     // automatic context there is not validated against expert placement. On
