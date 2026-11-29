@@ -76,7 +76,7 @@ use crate::decode_replay::{
     pm4_dev_opt_in, pm4_refusal, DecodeGraph, DecodePm4, GraphStats, Pm4Route, Pm4Stats, StepRoute,
 };
 use crate::decode_step::ensure_decode_arena;
-use crate::gpu::{DOWN_K_PADDED, Inkling2KvMode};
+use crate::gpu::{Inkling2KvMode, DOWN_K_PADDED};
 use crate::gpu_prefill::{forward_decode_gpu, prefill_supported};
 use hipfire_dispatch::pipeline::PrefillActTier;
 use rdna_compute::replay::{ReplayBackendRequest, ReplayState};

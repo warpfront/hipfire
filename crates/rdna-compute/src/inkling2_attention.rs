@@ -1509,11 +1509,8 @@ mod tests {
         assert!(!src.contains("void inkling2_attn_fa2_partial_gfx11"));
         assert!(!src.contains("void inkling2_attn_fa2_partial_gfx1201"));
         assert!(src.contains("const int tiles_total = (n_kv + 63) / 64;"));
-        assert!(
-            src.contains(
-                "return n <= 128 ? 2 : n <= 192 ? 4 : n <= 2048 ? 8 : n <= 4096 ? 16 : 8;"
-            )
-        );
+        assert!(src
+            .contains("return n <= 128 ? 2 : n <= 192 ? 4 : n <= 2048 ? 8 : n <= 4096 ? 16 : 8;"));
         assert!(src.contains("row[8 + c * 4 + (i >> 1)]"));
         assert!(src.contains("(packed >> 4) : (packed & 0xF)"));
         assert!(src.contains("(_Float16)(scale * (float)code + zero)"));
@@ -1524,10 +1521,8 @@ mod tests {
             INKLING2_ATTN_FA2_Q4_KT64_GFX11_MODULE,
             INKLING2_ATTN_FA2_GFX11_MODULE
         );
-        assert!(
-            INKLING2_ATTN_FA2_Q4_KT64_GFX11_FILL_BENCH_HIP_SRC
-                .contains("void inkling2_attn_fa2_q4_fill_bench_gfx11")
-        );
+        assert!(INKLING2_ATTN_FA2_Q4_KT64_GFX11_FILL_BENCH_HIP_SRC
+            .contains("void inkling2_attn_fa2_q4_fill_bench_gfx11"));
     }
 
     #[test]
@@ -1590,78 +1585,70 @@ mod tests {
 
         let mut wrong = Fixture::new_q4(65, 2);
         wrong.q.dtype = crate::DType::F16;
-        assert!(
-            inkling2_fa2_q4_kt64_map_admit(
-                &wrong.q,
-                &wrong.k,
-                &wrong.v,
-                &wrong.rows(),
-                &wrong.slots,
-                &wrong.lse,
-                &wrong.oacc,
-                &wrong.out,
-                wrong.n,
-                wrong.splits,
-            )
-            .unwrap_err()
-            .contains("q dtype/capacity")
-        );
+        assert!(inkling2_fa2_q4_kt64_map_admit(
+            &wrong.q,
+            &wrong.k,
+            &wrong.v,
+            &wrong.rows(),
+            &wrong.slots,
+            &wrong.lse,
+            &wrong.oacc,
+            &wrong.out,
+            wrong.n,
+            wrong.splits,
+        )
+        .unwrap_err()
+        .contains("q dtype/capacity"));
 
         let mut plane = Fixture::new_q4(65, 2);
         plane.k[0].dtype = crate::DType::F16;
-        assert!(
-            inkling2_fa2_q4_kt64_map_admit(
-                &plane.q,
-                &plane.k,
-                &plane.v,
-                &plane.rows(),
-                &plane.slots,
-                &plane.lse,
-                &plane.oacc,
-                &plane.out,
-                plane.n,
-                plane.splits,
-            )
-            .is_err()
-        );
+        assert!(inkling2_fa2_q4_kt64_map_admit(
+            &plane.q,
+            &plane.k,
+            &plane.v,
+            &plane.rows(),
+            &plane.slots,
+            &plane.lse,
+            &plane.oacc,
+            &plane.out,
+            plane.n,
+            plane.splits,
+        )
+        .is_err());
 
         let mut logical = Fixture::new_q4(65, 2);
         logical.k[0].shape = vec![64 * INKLING2_Q4_RECORD_BYTES];
-        assert!(
-            inkling2_fa2_q4_kt64_map_admit(
-                &logical.q,
-                &logical.k,
-                &logical.v,
-                &logical.rows(),
-                &logical.slots,
-                &logical.lse,
-                &logical.oacc,
-                &logical.out,
-                logical.n,
-                logical.splits,
-            )
-            .unwrap_err()
-            .contains("K/V plane 0")
-        );
+        assert!(inkling2_fa2_q4_kt64_map_admit(
+            &logical.q,
+            &logical.k,
+            &logical.v,
+            &logical.rows(),
+            &logical.slots,
+            &logical.lse,
+            &logical.oacc,
+            &logical.out,
+            logical.n,
+            logical.splits,
+        )
+        .unwrap_err()
+        .contains("K/V plane 0"));
 
         let mut ragged = Fixture::new_q4(65, 2);
         ragged.k[0].shape = vec![65 * INKLING2_Q4_RECORD_BYTES + 1];
-        assert!(
-            inkling2_fa2_q4_kt64_map_admit(
-                &ragged.q,
-                &ragged.k,
-                &ragged.v,
-                &ragged.rows(),
-                &ragged.slots,
-                &ragged.lse,
-                &ragged.oacc,
-                &ragged.out,
-                ragged.n,
-                ragged.splits,
-            )
-            .unwrap_err()
-            .contains("72-byte record multiple")
-        );
+        assert!(inkling2_fa2_q4_kt64_map_admit(
+            &ragged.q,
+            &ragged.k,
+            &ragged.v,
+            &ragged.rows(),
+            &ragged.slots,
+            &ragged.lse,
+            &ragged.oacc,
+            &ragged.out,
+            ragged.n,
+            ragged.splits,
+        )
+        .unwrap_err()
+        .contains("72-byte record multiple"));
 
         let mut physical = Fixture::new_q4(65, 2);
         physical.v[7] = tensor(
@@ -1669,39 +1656,35 @@ mod tests {
             crate::DType::Raw,
             64 * INKLING2_Q4_RECORD_BYTES,
         );
-        assert!(
-            inkling2_fa2_q4_kt64_map_admit(
-                &physical.q,
-                &physical.k,
-                &physical.v,
-                &physical.rows(),
-                &physical.slots,
-                &physical.lse,
-                &physical.oacc,
-                &physical.out,
-                physical.n,
-                physical.splits,
-            )
-            .is_err()
-        );
+        assert!(inkling2_fa2_q4_kt64_map_admit(
+            &physical.q,
+            &physical.k,
+            &physical.v,
+            &physical.rows(),
+            &physical.slots,
+            &physical.lse,
+            &physical.oacc,
+            &physical.out,
+            physical.n,
+            physical.splits,
+        )
+        .is_err());
 
         let mut slots = Fixture::new_q4(65, 2);
         slots.slots.dtype = crate::DType::F32;
-        assert!(
-            inkling2_fa2_q4_kt64_map_admit(
-                &slots.q,
-                &slots.k,
-                &slots.v,
-                &slots.rows(),
-                &slots.slots,
-                &slots.lse,
-                &slots.oacc,
-                &slots.out,
-                slots.n,
-                slots.splits,
-            )
-            .is_err()
-        );
+        assert!(inkling2_fa2_q4_kt64_map_admit(
+            &slots.q,
+            &slots.k,
+            &slots.v,
+            &slots.rows(),
+            &slots.slots,
+            &slots.lse,
+            &slots.oacc,
+            &slots.out,
+            slots.n,
+            slots.splits,
+        )
+        .is_err());
 
         let mut short = Fixture::new_q4(65, 2);
         short.oacc = tensor(
@@ -1709,21 +1692,19 @@ mod tests {
             crate::DType::F32,
             short.splits * INKLING2_ATTN_HEADS * INKLING2_ATTN_HEAD_DIM * 4 - 4,
         );
-        assert!(
-            inkling2_fa2_q4_kt64_map_admit(
-                &short.q,
-                &short.k,
-                &short.v,
-                &short.rows(),
-                &short.slots,
-                &short.lse,
-                &short.oacc,
-                &short.out,
-                short.n,
-                short.splits,
-            )
-            .is_err()
-        );
+        assert!(inkling2_fa2_q4_kt64_map_admit(
+            &short.q,
+            &short.k,
+            &short.v,
+            &short.rows(),
+            &short.slots,
+            &short.lse,
+            &short.oacc,
+            &short.out,
+            short.n,
+            short.splits,
+        )
+        .is_err());
     }
 
     #[test]
@@ -1731,35 +1712,31 @@ mod tests {
         for (n, splits) in [(0, 2), (65, 0), (65, INKLING2_ATTN_MAX_SPLITS + 1)] {
             assert!(inkling2_fa2_q4_kt64_lengths(n, splits).is_err());
         }
-        assert!(
-            inkling2_fa2_q4_kt64_lengths(i32::MAX as usize - 62, 2)
-                .unwrap_err()
-                .contains("KT64")
-        );
+        assert!(inkling2_fa2_q4_kt64_lengths(i32::MAX as usize - 62, 2)
+            .unwrap_err()
+            .contains("KT64"));
 
         let f = Fixture::new_q4(65, 16);
-        assert!(
-            inkling2_fa2_q4_kt64_map_admit(
-                &f.q,
-                &f.k,
-                &f.v,
-                &Fa2Bias::Rel {
-                    rel: &f.rel,
-                    table: &f.table,
-                    sink: &f.sink,
-                    dists: &f.dists,
-                    n_rel: 0,
-                    n_extent: 16,
-                },
-                &f.slots,
-                &f.lse,
-                &f.oacc,
-                &f.out,
-                f.n,
-                f.splits,
-            )
-            .is_err()
-        );
+        assert!(inkling2_fa2_q4_kt64_map_admit(
+            &f.q,
+            &f.k,
+            &f.v,
+            &Fa2Bias::Rel {
+                rel: &f.rel,
+                table: &f.table,
+                sink: &f.sink,
+                dists: &f.dists,
+                n_rel: 0,
+                n_extent: 16,
+            },
+            &f.slots,
+            &f.lse,
+            &f.oacc,
+            &f.out,
+            f.n,
+            f.splits,
+        )
+        .is_err());
         assert!(inkling2_fa2_q4_kt64_pos_admit(&f.pos(0)).is_err());
         assert!(inkling2_fa2_q4_kt64_pos_admit(&f.pos(INKLING2_ATTN_MAX_SPLITS + 1)).is_err());
         let mut a = f.pos(16);

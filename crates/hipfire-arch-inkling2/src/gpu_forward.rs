@@ -49,8 +49,8 @@
 use crate::arch_model::Inkling2Bundle;
 use crate::config::Inkling2Config;
 use crate::gpu::{
-    INKLING2_CONV_WIDTH, Inkling2Controller, Inkling2GpuLayer, Inkling2GpuState,
-    Inkling2GpuWeights, Inkling2KvMode, Inkling2XtsLayer, swa_gather_map, swa_slot,
+    swa_gather_map, swa_slot, Inkling2Controller, Inkling2GpuLayer, Inkling2GpuState,
+    Inkling2GpuWeights, Inkling2KvMode, Inkling2XtsLayer, INKLING2_CONV_WIDTH,
 };
 use crate::gpu_prefill::mq_signs_ptrs;
 use hip_bridge::{DeviceBuffer, KernargBlob};
@@ -59,7 +59,7 @@ use hipfire_runtime::llama::{rotate_x_mq_for, weight_gemv};
 use rdna_compute::ffn_activation::{
     CombineOrder, FfnActivation, FfnActivationRows, FfnAwq, MoeCombine, MoeRouterTopK, RouterKind,
 };
-use rdna_compute::inkling2_attention::{Fa2Bias, inkling2_attn_fa2_splits};
+use rdna_compute::inkling2_attention::{inkling2_attn_fa2_splits, Fa2Bias};
 use rdna_compute::{DType, Gpu, GpuTensor};
 use std::collections::HashMap;
 use std::ffi::c_void;
@@ -3624,7 +3624,7 @@ pub fn forward_token_gpu_capture(
 
 #[cfg(test)]
 mod tests {
-    use crate::gpu::{SWA_WINDOW_ROWS, swa_gather_map, swa_slot, swa_window_len};
+    use crate::gpu::{swa_gather_map, swa_slot, swa_window_len, SWA_WINDOW_ROWS};
 
     /// Simulate `n` sequential ring writes into a tag array, as `run_visit`
     /// does (`tags[slot] = pos`), then check the gather map at `pos`.
@@ -3708,14 +3708,14 @@ mod tests {
     // daemon, and never silently clamp. Host-only: view cuts are pure
     // pointer arithmetic + size checks, no kernel launch.
     use super::{
-        Inkling2GpuState, Inkling2KvMode, ensure_fwht2_lloyd2_kernels, ensure_fwht3_lloyd3_kernels,
-        ensure_fwht4_lloyd4_kernels, ensure_q4_kernels, ensure_q8_kernels,
-        fwht_lloyd_attention_reference, fwht_lloyd_dequantize_row, fwht_lloyd_quantize_row_f32,
-        fwht4_lloyd4_attention_reference, fwht4_lloyd4_dequantize_row,
-        fwht4_lloyd4_quantize_row_f32, fwht128_cpu, head_view, launch_attn,
-        launch_kv_write_fwht_lloyd_batched, launch_kv_write_fwht4_lloyd4_batched,
+        ensure_fwht2_lloyd2_kernels, ensure_fwht3_lloyd3_kernels, ensure_fwht4_lloyd4_kernels,
+        ensure_q4_kernels, ensure_q8_kernels, fwht128_cpu, fwht4_lloyd4_attention_reference,
+        fwht4_lloyd4_dequantize_row, fwht4_lloyd4_quantize_row_f32, fwht_lloyd_attention_reference,
+        fwht_lloyd_dequantize_row, fwht_lloyd_quantize_row_f32, head_view, launch_attn,
+        launch_kv_write_fwht4_lloyd4_batched, launch_kv_write_fwht_lloyd_batched,
         launch_kv_write_q4_batched, launch_kv_write_q8_batched, packed_cache_rows,
         q4_quantize_row_f32, q8_dequantize_row, q8_quantize_row_f32, sub_buf, upload_pooled, view2,
+        Inkling2GpuState, Inkling2KvMode,
     };
     use hip_bridge::DeviceBuffer;
     use hipfire_runtime::weight_backend::dequantize_weight_to_f32 as q4_decode;
@@ -4938,7 +4938,7 @@ mod tests {
     #[test]
     #[ignore = "requires gfx1100 or gfx1151 and the HIP toolchain (diagnostic timing)"]
     fn gpu_q4_fa2_three_arm_direct_timing() {
-        use rdna_compute::inkling2_attention::{Fa2Bias, inkling2_attn_fa2_splits};
+        use rdna_compute::inkling2_attention::{inkling2_attn_fa2_splits, Fa2Bias};
 
         let mut gpu = Gpu::init().expect("GPU required");
         assert!(
@@ -5796,13 +5796,11 @@ mod tests {
         state.reset_session_state(&mut gpu).unwrap();
         assert_eq!(state.seq_pos, 0);
         assert!(state.visit_cap.iter().all(|&n| n == 0));
-        assert!(
-            state
-                .visit_pos_tags
-                .iter()
-                .flat_map(|tags| tags.iter())
-                .all(|&tag| tag == 0)
-        );
+        assert!(state
+            .visit_pos_tags
+            .iter()
+            .flat_map(|tags| tags.iter())
+            .all(|&tag| tag == 0));
         assert_eq!(state.kv_mode, mode);
         assert!(!state.attn_fa2);
         eprintln!(

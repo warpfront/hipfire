@@ -35,7 +35,7 @@ use crate::config::Inkling2Config;
 use crate::weights::Inkling2Weights;
 use hipfire_runtime::llama::WeightTensor;
 use rdna_compute::inkling2_attention::{
-    INKLING2_ATTN_HEAD_DIM, INKLING2_ATTN_HEADS, INKLING2_ATTN_MAX_SPLITS,
+    INKLING2_ATTN_HEADS, INKLING2_ATTN_HEAD_DIM, INKLING2_ATTN_MAX_SPLITS,
 };
 use rdna_compute::{DType, Gpu, GpuTensor};
 
@@ -3027,7 +3027,7 @@ mod tests {
 mod xts_gpu_tests {
     use super::*;
     use crate::weights::xts_tests::{build, f16_vec, put, sym_qt44, tiny_cfg, weights_with};
-    use crate::weights::{AWQ_SIDECAR_SUFFIX, certify_xts};
+    use crate::weights::{certify_xts, AWQ_SIDECAR_SUFFIX};
 
     fn inputs(arch: &str) -> XtsRouteInputs {
         XtsRouteInputs {
