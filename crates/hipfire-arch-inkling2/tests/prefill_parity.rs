@@ -18,7 +18,7 @@
 //!    structural state exactly (tags, cursors, `seq_pos`), numeric state and
 //!    logits within an envelope relative to accepted arithmetic (below).
 //!
-//! Two tests, each its own process (`--exact`):
+//! Three tests, each its own process (`--exact`):
 //! * `blocked_prefill_oracle` (1100 rows): row-exact at an odd block (200, so
 //!   blocks end mid-sequence and the last one is partial), the decode-route
 //!   noise reference, the single-site arms, and blocked/512 and blocked/200.
@@ -35,6 +35,11 @@
 //!   (informational: the split moves the FA2 key tiling, so it need not). The
 //!   scalar-attention noise reference stays in the first test: its VRAM grows
 //!   with context and 2600 rows do not fit beside the other arms.
+//!
+//! * `blocked_prefill_q4_oracle_rungs` (2600 rows, exact gfx1100, internal
+//!   Q4 state): the same rung ladder over packed HFQ4-G128 KV — writer and
+//!   delayed commit byte-checked against the scalar route's packed rows,
+//!   blocked attention within the envelope below.
 //!
 //! **Blocked-arm envelope.** The prompt is random tokens, so a probe row can sit
 //! on a near-tie that any accepted arithmetic change flips, and different
@@ -80,14 +85,15 @@
 
 use hipfire_arch_inkling2::arch_model::{Inkling2Bundle, Inkling2State};
 use hipfire_arch_inkling2::config::Inkling2Config;
-use hipfire_arch_inkling2::gpu::upload;
+use hipfire_arch_inkling2::gpu::{upload, Inkling2KvCodec};
 use hipfire_arch_inkling2::weights::Inkling2Weights;
 use hipfire_arch_inkling2::{
     forward_prefill_gpu_with, forward_token_gpu, forward_token_gpu_trace, prefill_chunk_rows,
     prefill_supported, PrefillLogits, PrefillMode, PrefillRoutes, PREFILL_BLOCK_RUNGS,
 };
 use hipfire_runtime::hfq::HfqFile;
-use rdna_compute::Gpu;
+use hipfire_runtime::weight_backend::dequantize_weight_to_f32 as qt7_decode;
+use rdna_compute::{DType, Gpu};
 
 const DECODE: usize = 6;
 const EXACT_BLOCK: usize = 200;
@@ -178,6 +184,8 @@ struct Arm {
     argmax: Vec<usize>,
     /// Live KV bytes per visit (K then V, head-major).
     kv: Vec<Vec<u8>>,
+    /// Encoded KV row bytes of the load's codec (256 F16, 1088 Q8 plane, 72 Q4).
+    kv_row_bytes: usize,
     conv: Vec<Vec<f32>>,
     tags: Vec<Vec<u32>>,
     caps: Vec<usize>,
@@ -206,13 +214,19 @@ fn reset(b: &mut Inkling2Bundle, gpu: &mut Gpu) {
 fn snapshot(b: &Inkling2Bundle, gpu: &Gpu, arm: &mut Arm) {
     let gs = b.gpu_state.as_ref().unwrap();
     let hd = b.config.head_dim;
+    arm.kv_row_bytes = if gs.kv_codec.is_q8() {
+        1088
+    } else {
+        gs.kv_codec.kv_row_bytes(hd)
+    };
     for v in 0..gs.k_cache.len() {
         let live = gs.visit_cap[v].min(gs.visit_rows[v]);
         let mut bytes = Vec::new();
         for planes in [&gs.k_cache[v], &gs.v_cache[v]] {
             for t in planes.iter() {
                 let all = gpu.download_raw_bytes(t).expect("kv download");
-                bytes.extend_from_slice(&all[..live * hd * 2]);
+                let per_row = t.byte_size() / gs.visit_rows[v].max(1);
+                bytes.extend_from_slice(&all[..live * per_row]);
             }
         }
         arm.kv.push(bytes);
@@ -377,6 +391,21 @@ fn f16_bits_max_diff(a: &[u8], b: &[u8]) -> f32 {
         .fold(0.0f32, f32::max)
 }
 
+/// Dequantized elementwise max diff of two packed-HFQ4-G128 states via the
+/// canonical qt7 decoder (one 72-byte record per chunk).
+fn q4_bytes_max_diff(a: &[u8], b: &[u8]) -> f32 {
+    if a.len() != b.len() || a.len() % 72 != 0 {
+        return f32::INFINITY;
+    }
+    let mut worst = 0.0f32;
+    for (x, y) in a.chunks_exact(72).zip(b.chunks_exact(72)) {
+        for (vx, vy) in qt7_decode(7, x, 128).iter().zip(qt7_decode(7, y, 128)) {
+            worst = worst.max((vx - vy).abs());
+        }
+    }
+    worst
+}
+
 /// Bitwise comparison; returns the first mismatch description.
 fn exact_mismatch(c: &Case, s: &Arm, x: &Arm) -> Option<String> {
     for (i, &p) in c.probes.iter().enumerate() {
@@ -419,12 +448,18 @@ fn exact_mismatch(c: &Case, s: &Arm, x: &Arm) -> Option<String> {
 
 /// Prints the arm's metrics, pushes structural and absolute-floor breaches to
 /// `fails`, and returns `(r, KL)` per probe row for the envelope gate.
+/// `probe_floor` / `decode_floor` are gross-breakage backstops: F16/Q8 use
+/// (0.99, 0.995); the lossy 4-bit codec needs (0.90, 0.95) because accepted
+/// single-site arms already reach r 0.95 / decode 0.987 under Q4 — the
+/// relative envelope (worst single-site reference) is the real gate there.
 fn report(
     c: &Case,
     scalar: &Arm,
     got: &Arm,
     label: &str,
     fails: &mut Vec<String>,
+    probe_floor: f64,
+    decode_floor: f64,
 ) -> Vec<(f64, f64)> {
     let n_tok = c.n_tok;
     if got.tags != scalar.tags || got.caps != scalar.caps || got.seq_pos != scalar.seq_pos {
@@ -446,9 +481,9 @@ fn report(
             max_abs(g, s),
             if am { "=" } else { "DIFF" }
         );
-        if !g.iter().all(|v| v.is_finite()) || r.is_nan() || r < 0.99 {
+        if !g.iter().all(|v| v.is_finite()) || r.is_nan() || r < probe_floor {
             fails.push(format!(
-                "{label} row {p}: logits r {r} (floor 0.99, finite)"
+                "{label} row {p}: logits r {r} (floor {probe_floor}, finite)"
             ));
         }
         rows.push((r, k));
@@ -466,8 +501,13 @@ fn report(
     if agree * 100 < n_tok * 95 {
         fails.push(format!("{label}: argmax agreement {agree}/{n_tok}"));
     }
+    let kv_diff = if scalar.kv_row_bytes == 72 {
+        q4_bytes_max_diff
+    } else {
+        f16_bits_max_diff
+    };
     let kv_worst = (0..scalar.kv.len())
-        .map(|v| f16_bits_max_diff(&scalar.kv[v], &got.kv[v]))
+        .map(|v| kv_diff(&scalar.kv[v], &got.kv[v]))
         .fold(0.0f32, f32::max);
     let conv_worst = (0..scalar.conv.len())
         .map(|v| rel_rms(&got.conv[v], &scalar.conv[v]))
@@ -482,8 +522,8 @@ fn report(
             "  {label} decode {d}: r={r:.7} KL={k:.3e} argmax {}",
             if argmax(g) == argmax(s) { "=" } else { "DIFF" }
         );
-        if r < 0.995 {
-            fails.push(format!("{label} decode {d}: r {r}"));
+        if r < decode_floor {
+            fails.push(format!("{label} decode {d}: r {r} (floor {decode_floor})"));
         }
     }
     eprintln!("  {label}: decode mean KL {:.3e}", klsum / DECODE as f64);
@@ -552,8 +592,51 @@ fn plant(b: &mut Inkling2Bundle, armed: &mut Option<String>) {
 fn setup(c: &Case) -> (Gpu, Inkling2Bundle, Vec<u32>, Arm, Vec<u32>) {
     let mut gpu = Gpu::init().expect("gpu init");
     let mut b = load(&mut gpu, c);
+    let (toks, scalar, cont) = finish_setup(c, &mut gpu, &mut b);
+    (gpu, b, toks, scalar, cont)
+}
+
+/// Crate-internal Q4 bring-up: flip the loaded F16 state to Q4 KV (there is
+/// no public selector) by reallocating every cache plane to 72-byte Raw
+/// records. Packed modes keep scalar attention.
+fn force_q4_state(gpu: &mut Gpu, b: &mut Inkling2Bundle) {
+    let hd = b.config.head_dim;
+    assert_eq!(hd, 128);
+    let gs = b.gpu_state.as_mut().unwrap();
+    gs.kv_codec = Inkling2KvCodec::Q4;
+    gs.attn_fa2 = false;
+    let mut kv_bytes = 0u64;
+    for planes in gs.k_cache.iter_mut().chain(gs.v_cache.iter_mut()) {
+        for t in planes.iter_mut() {
+            let rows = t.byte_size() / (hd * 2);
+            assert_eq!(rows * hd * 2, t.byte_size());
+            let new = gpu
+                .alloc_tensor(&[rows * 72], DType::Raw)
+                .expect("q4 plane");
+            kv_bytes += new.byte_size() as u64;
+            let old = std::mem::replace(t, new);
+            gpu.free_tensor(old).expect("free f16 plane");
+        }
+    }
+    gs.kv_bytes = kv_bytes;
+}
+
+/// [`setup`] on the crate-internal Q4 state.
+fn setup_q4(c: &Case) -> (Gpu, Inkling2Bundle, Vec<u32>, Arm, Vec<u32>) {
+    let mut gpu = Gpu::init().expect("gpu init");
+    let mut b = load(&mut gpu, c);
+    assert_eq!(gpu.arch, "gfx1100");
+    force_q4_state(&mut gpu, &mut b);
+    assert_eq!(b.gpu_state.as_ref().unwrap().kv_codec, Inkling2KvCodec::Q4);
+    let (toks, scalar, cont) = finish_setup(c, &mut gpu, &mut b);
+    (gpu, b, toks, scalar, cont)
+}
+
+/// The oracle arms behind [`setup`]: asserts the blocked prefill is supported
+/// on this load, then the scalar arm and its fixed greedy continuation.
+fn finish_setup(c: &Case, gpu: &mut Gpu, b: &mut Inkling2Bundle) -> (Vec<u32>, Arm, Vec<u32>) {
     assert!(
-        prefill_supported(&b, &gpu),
+        prefill_supported(b, gpu),
         "blocked prefill not supported on this load"
     );
     eprintln!(
@@ -565,23 +648,23 @@ fn setup(c: &Case) -> (Gpu, Inkling2Bundle, Vec<u32>, Arm, Vec<u32>) {
     );
     let toks = tokens(c);
     // The load's rung (VRAM-budgeted), then the scratch for the widest rung.
-    let load_rows = prefill_chunk_rows(&b, &gpu);
+    let load_rows = prefill_chunk_rows(b, gpu);
     let widest = PREFILL_BLOCK_RUNGS[0];
     let cfg = b.config.clone();
     b.gpu_state
         .as_mut()
         .unwrap()
-        .resize_prefill_scratch(&mut gpu, &cfg, widest)
+        .resize_prefill_scratch(gpu, &cfg, widest)
         .expect("prefill scratch at the widest rung");
     eprintln!("load rung: {load_rows}-row blocks; oracle scratch: {widest} rows");
 
-    let mut scalar = run_scalar(&mut b, &mut gpu, c, &toks);
+    let mut scalar = run_scalar(b, gpu, c, &toks);
     let cont: Vec<u32> = {
         // Fixed continuation: the scalar arm's greedy picks.
         let mut v = vec![*scalar.argmax.last().unwrap() as u32];
         let mut tmp = Arm::default();
         for d in 0..DECODE {
-            let l = forward_token_gpu(&mut b, &mut gpu, v[d], c.n_tok + d).expect("decode");
+            let l = forward_token_gpu(b, gpu, v[d], c.n_tok + d).expect("decode");
             v.push(argmax(&l) as u32);
             tmp.decode.push(l);
         }
@@ -590,7 +673,7 @@ fn setup(c: &Case) -> (Gpu, Inkling2Bundle, Vec<u32>, Arm, Vec<u32>) {
         v
     };
     eprintln!("scalar: {} rows in {:.1}s", c.n_tok, scalar.seconds);
-    (gpu, b, toks, scalar, cont)
+    (toks, scalar, cont)
 }
 
 /// Row-exact prefill at `block` (two calls when `split > 0`): bitwise the scalar loop.
@@ -632,6 +715,7 @@ fn only(gemm: bool, grouped: bool, blocked_attn: bool) -> PrefillMode {
 }
 
 /// One prefill arm, decoded and reported: `(arm, per-probe (r, KL), floor breaches)`.
+/// `probe_floor` / `decode_floor` go to [`report`] (lossy-codec backstop levels).
 fn arm(
     b: &mut Inkling2Bundle,
     gpu: &mut Gpu,
@@ -640,6 +724,8 @@ fn arm(
     cont: &[u32],
     scalar: &Arm,
     (name, mode, block, split): (&str, PrefillMode, usize, usize),
+    probe_floor: f64,
+    decode_floor: f64,
 ) -> (Arm, Vec<(f64, f64)>, Vec<String>) {
     let mut blk = run_prefill(b, gpu, c, toks, mode, block, split);
     decode(b, gpu, c, cont, &mut blk);
@@ -649,7 +735,15 @@ fn arm(
         c.n_tok as f64 / blk.seconds
     );
     let mut fails = Vec::new();
-    let rows = report(c, scalar, &blk, &format!("{name}/{block}"), &mut fails);
+    let rows = report(
+        c,
+        scalar,
+        &blk,
+        &format!("{name}/{block}"),
+        &mut fails,
+        probe_floor,
+        decode_floor,
+    );
     (blk, rows, fails)
 }
 
@@ -690,7 +784,7 @@ fn blocked_prefill_oracle() {
         decode(&mut b, &mut gpu, c, &cont, &mut s0);
         b.gpu_state.as_mut().unwrap().attn_fa2 = attn_prev;
         eprintln!("reference: scalar loop with the scalar attention kernel vs FA2 decode");
-        report(c, &scalar, &s0, "noise-ref", &mut Vec::new());
+        report(c, &scalar, &s0, "noise-ref", &mut Vec::new(), 0.99, 0.995);
     }
     let arms = [
         ("attn-only", only(false, false, true), 200, false),
@@ -715,6 +809,8 @@ fn blocked_prefill_oracle() {
             &cont,
             &scalar,
             (name, mode, block, 0),
+            0.99,
+            0.995,
         );
         if !gate {
             for (m, row) in r_ref.iter_mut().zip(&rows) {
@@ -759,6 +855,8 @@ fn blocked_prefill_oracle_rungs() {
         &cont,
         &scalar,
         ("grouped-only", only(false, true, false), 200, 0),
+        0.99,
+        0.995,
     );
     let mut planted = std::env::var("INKLING2_ORACLE_PLANT").ok();
     plant(&mut b, &mut planted);
@@ -774,6 +872,8 @@ fn blocked_prefill_oracle_rungs() {
             &cont,
             &scalar,
             ("blocked", PrefillMode::BLOCKED, block, split),
+            0.99,
+            0.995,
         );
         fails.extend(arm_fails);
         let r_ref: Vec<f64> = grouped.iter().map(|x| x.0).collect();
@@ -783,6 +883,83 @@ fn blocked_prefill_oracle_rungs() {
             Some(b512) => match exact_mismatch(c, b512, &blk) {
                 None => eprintln!("  {label}: BITWISE equal to blocked/512"),
                 Some(m) => eprintln!("  {label}: differs from blocked/512: {m}"),
+            },
+        }
+    }
+    finish(gpu, b, fails);
+}
+#[test]
+#[ignore = "needs exact gfx1100, crate-internal Q4 state, and the typed-XTS artifact"]
+fn blocked_prefill_q4_oracle_rungs() {
+    let c = &RUNGS;
+    let (mut gpu, mut b, toks, scalar, cont) = setup_q4(c);
+    assert_eq!(gpu.arch, "gfx1100");
+    assert_eq!(b.gpu_state.as_ref().unwrap().kv_codec, Inkling2KvCodec::Q4);
+    let mut fails = Vec::new();
+    row_exact(
+        &mut b,
+        &mut gpu,
+        c,
+        &toks,
+        &cont,
+        &scalar,
+        EXACT_BLOCK,
+        0,
+        &mut fails,
+    );
+    // Single-site references under Q4 (ungated): attn-only isolates the
+    // blocked FA2 kernel, gemm-only the dense GEMMs, grouped-only the routed
+    // experts. r_ref is their per-row worst, as in `blocked_prefill_oracle`;
+    // kl_ref pools their per-row worst KL so the pooled bars reference the
+    // worst accepted single-site arithmetic, not grouped-only alone (under
+    // 4-bit KV, GEMM-vs-GEMV bin flips make gemm-only the worst row-2 arm).
+    let mut r_ref = vec![f64::INFINITY; c.probes.len()];
+    let mut kl_ref = vec![0.0f64; c.probes.len()];
+    for (name, mode) in [
+        ("attn-only", only(false, false, true)),
+        ("gemm-only", only(true, false, false)),
+        ("grouped-only", only(false, true, false)),
+    ] {
+        let (_, rows, _) = arm(
+            &mut b,
+            &mut gpu,
+            c,
+            &toks,
+            &cont,
+            &scalar,
+            (name, mode, 200, 0),
+            0.90,
+            0.95,
+        );
+        for ((m, k), row) in r_ref.iter_mut().zip(kl_ref.iter_mut()).zip(&rows) {
+            *m = m.min(row.0);
+            *k = k.max(row.1);
+        }
+    }
+    // envelope() pools `grouped` for its bars; pass the per-row worst-KL
+    // reference (r slot unused there) so max-of-maxes is exact.
+    let grouped: Vec<(f64, f64)> = kl_ref.into_iter().map(|k| (f64::INFINITY, k)).collect();
+    let mut blocked512: Option<Arm> = None;
+    for (block, split) in [(512, 0), (1024, SPLIT), (2048, SPLIT)] {
+        let label = format!("q4-blocked/{block}");
+        let (blk, rows, arm_fails) = arm(
+            &mut b,
+            &mut gpu,
+            c,
+            &toks,
+            &cont,
+            &scalar,
+            ("blocked", PrefillMode::BLOCKED, block, split),
+            0.90,
+            0.95,
+        );
+        fails.extend(arm_fails);
+        envelope(c, &label, &rows, &r_ref, &grouped, false, &mut fails);
+        match blocked512.as_ref() {
+            None => blocked512 = Some(blk),
+            Some(b512) => match exact_mismatch(c, b512, &blk) {
+                None => eprintln!("  {label}: BITWISE equal to q4-blocked/512"),
+                Some(m) => eprintln!("  {label}: differs from q4-blocked/512: {m}"),
             },
         }
     }
