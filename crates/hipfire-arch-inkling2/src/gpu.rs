@@ -29,7 +29,7 @@
 //!   03 never flips/transposes per visit.
 //! * KV codec is [`Inkling2KvCodec`] (F16 default, or the shared Q8_0 layout),
 //!   chosen per load from `LoadCtx::kv_mode_override` and carried by the state.
-//!   Q4 is crate-internal bring-up only and has no public selector.
+//!   Q4 and fwht4/lloyd4 are crate-internal bring-up only, with no public selector.
 //! * Indexed by visit (0..48), never by physical layer.
 
 use crate::config::Inkling2Config;
@@ -56,14 +56,16 @@ pub const INKLING2_Q8_ROW_BYTES: usize = 8 * (128 / 32) * 34;
 /// The KV codec of a load. F16: `[visit][kv_head]` F16 `[rows, 128]` planes
 /// (the default; every F16 route is unchanged). Q8: ONE shared-Q8_0 byte plane
 /// per visit and side (`rows * 1088` B), read by the FA2 Q8 readers only.
-/// Q4: per-head packed HFQ4-G128 planes (72 B records at D128), crate-internal
-/// bring-up only, with no public selector.
+/// Q4: per-head packed HFQ4-G128 planes (72 B records at D128). Packed
+/// bring-up codecs are crate-internal only, with no public selector.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Default)]
 pub enum Inkling2KvCodec {
     #[default]
     F16,
     Q8,
     Q4,
+    #[doc(hidden)]
+    Fwht4Lloyd4,
 }
 
 impl Inkling2KvCodec {
@@ -74,18 +76,20 @@ impl Inkling2KvCodec {
         match self {
             Self::F16 => DType::F16,
             Self::Q8 => DType::Q8_0,
-            Self::Q4 => DType::Raw,
+            Self::Q4 | Self::Fwht4Lloyd4 => DType::Raw,
         }
     }
 
     /// Encoded bytes of one K or V head row. Q8_0 packs each 32 values into
     /// one f16 scale plus 32 int8 codes (34 bytes). Q4 HFQ4-G128 is one
-    /// 128-value record: f32 scale, f32 zero, then 64 nibble bytes.
+    /// 128-value record: f32 scale, f32 zero, then 64 nibble bytes. The
+    /// fwht4/lloyd4 pair is one f32 cnorm plus 64 nibble bytes (68 B at D128).
     pub fn kv_row_bytes(self, head_dim: usize) -> usize {
         match self {
             Self::F16 => head_dim * 2,
             Self::Q8 => head_dim / 32 * 34,
             Self::Q4 => 8 + head_dim / 2,
+            Self::Fwht4Lloyd4 => 4 + head_dim / 2,
         }
     }
 
@@ -95,6 +99,7 @@ impl Inkling2KvCodec {
             Self::F16 => "f16",
             Self::Q8 => "q8",
             Self::Q4 => "q4",
+            Self::Fwht4Lloyd4 => "fwht4-lloyd4",
         }
     }
 
@@ -120,7 +125,7 @@ impl Inkling2KvCodec {
     /// never runs F16 math on Q8 bytes.
     pub fn refuse_scalar_attention(self) -> Result<(), String> {
         match self {
-            Self::F16 | Self::Q4 => Ok(()),
+            Self::F16 | Self::Q4 | Self::Fwht4Lloyd4 => Ok(()),
             Self::Q8 => Err(
                 "inkling2: KV codec q8 has no scalar decode attention reader; Q8 KV runs on the \
                  FA2 attention only (gfx1201, gfx1100, gfx1151)"
@@ -128,6 +133,29 @@ impl Inkling2KvCodec {
             ),
         }
     }
+}
+
+/// Device-free admission for the packed bring-up codecs (Q4, fwht/lloyd):
+/// exact gfx1100 with head_dim 128. F16/Q8 admission lives with their own
+/// loaders; this keeps the bring-up gates testable without a device.
+pub(crate) fn packed_codec_admission_error(
+    codec: Inkling2KvCodec,
+    is_gfx1100: bool,
+    head_dim: usize,
+) -> Option<String> {
+    if !is_gfx1100 {
+        return Some(format!(
+            "inkling2: {} KV is gfx1100-only in this phase",
+            codec.name()
+        ));
+    }
+    if head_dim != 128 {
+        return Some(format!(
+            "inkling2: {} KV requires head_dim=128, got {head_dim}",
+            codec.name()
+        ));
+    }
+    None
 }
 
 /// Unified conv state width: `2*n_embd_kv + 2*n_embd` = 2*1024 + 2*2304.
@@ -1764,7 +1792,7 @@ pub fn kv_state_bytes(cfg: &Inkling2Config, max_seq: usize, codec: Inkling2KvCod
                     2 * cfg.n_head_kv as u64 * device_alloc_bytes(rows * plane_row)
                 }
                 Inkling2KvCodec::Q8 => 2 * device_alloc_bytes(rows * INKLING2_Q8_ROW_BYTES as u64),
-                Inkling2KvCodec::Q4 => {
+                Inkling2KvCodec::Q4 | Inkling2KvCodec::Fwht4Lloyd4 => {
                     let plane_row = codec.kv_row_bytes(cfg.head_dim) as u64;
                     2 * cfg.n_head_kv as u64 * device_alloc_bytes(rows * plane_row)
                 }
@@ -1908,18 +1936,16 @@ impl Inkling2GpuState {
         if cfg.swa_layers.len() != cfg.n_phys {
             return Err("inkling2: swa_layers length != n_phys".into());
         }
-        if kv_codec == Inkling2KvCodec::Q4 {
-            if !gpu.arch_caps.is_gfx1100() {
-                return Err(format!(
-                    "inkling2: q4 KV is gfx1100-only in this phase, not {}",
-                    gpu.arch
-                ));
-            }
-            if cfg.head_dim != 128 {
-                return Err(format!(
-                    "inkling2: Q4 HFQ4-G128 KV requires head_dim=128, got {}",
-                    cfg.head_dim
-                ));
+        if matches!(
+            kv_codec,
+            Inkling2KvCodec::Q4 | Inkling2KvCodec::Fwht4Lloyd4
+        ) {
+            if let Some(e) = packed_codec_admission_error(
+                kv_codec,
+                gpu.arch_caps.is_gfx1100(),
+                cfg.head_dim,
+            ) {
+                return Err(e);
             }
         }
         if kv_codec.is_q8() {
@@ -2030,7 +2056,10 @@ impl Inkling2GpuState {
                 kv_bytes += (k.buf.size() + v.buf.size()) as u64;
                 (vec![k], vec![v])
             } else {
-                let (kv_shape, kv_dtype) = if kv_codec == Inkling2KvCodec::Q4 {
+                let (kv_shape, kv_dtype) = if matches!(
+                    kv_codec,
+                    Inkling2KvCodec::Q4 | Inkling2KvCodec::Fwht4Lloyd4
+                ) {
                     (vec![rows * kv_codec.kv_row_bytes(hd)], DType::Raw)
                 } else {
                     (vec![rows, hd], KV_F16_DTYPE)
@@ -3606,6 +3635,18 @@ mod tests {
     }
 
     #[test]
+    fn packed_codec_admission_is_internal_gfx1100_d128_only() {
+        use Inkling2KvCodec::Fwht4Lloyd4;
+        assert!(packed_codec_admission_error(Fwht4Lloyd4, true, 128).is_none());
+        assert!(packed_codec_admission_error(Fwht4Lloyd4, true, 64).is_some());
+        assert!(packed_codec_admission_error(Fwht4Lloyd4, true, 256).is_some());
+        assert!(packed_codec_admission_error(Fwht4Lloyd4, true, 0).is_some());
+        assert!(packed_codec_admission_error(Fwht4Lloyd4, false, 128).is_some());
+        assert!(packed_codec_admission_error(Inkling2KvCodec::Q4, true, 128).is_none());
+        assert!(packed_codec_admission_error(Inkling2KvCodec::Q4, false, 128).is_some());
+    }
+
+    #[test]
     fn down_pad_byte_math_matches_brief() {
         // 3072 tensors x 156,672 B = +0.45 GiB model-wide.
         assert_eq!(DOWN_K_PADDED - DOWN_K_LOGICAL, 128);
@@ -3764,6 +3805,13 @@ mod tests {
         assert_eq!(Inkling2KvCodec::Q4.dtype(), DType::Raw);
         assert_eq!(Inkling2KvCodec::Q4.name(), "q4");
         assert!(Inkling2KvCodec::from_kv_mode(Some("q4")).is_err());
+        let fwht4_per_slot = 8 * 2 * Inkling2KvCodec::Fwht4Lloyd4.kv_row_bytes(128);
+        let fwht4_kv = (8 * full_rows + 40 * swa_rows) as u64 * fwht4_per_slot as u64;
+        assert_eq!(fwht4_kv, 329_777_152);
+        assert_eq!(Inkling2KvCodec::Fwht4Lloyd4.kv_row_bytes(128), 68);
+        assert_eq!(Inkling2KvCodec::Fwht4Lloyd4.dtype(), DType::Raw);
+        assert_eq!(Inkling2KvCodec::Fwht4Lloyd4.name(), "fwht4-lloyd4");
+        assert!(Inkling2KvCodec::from_kv_mode(Some("fwht4-lloyd4")).is_err());
         // conv: 48 visits x 6656 x 3 taps x 4 B.
         assert_eq!(48 * INKLING2_CONV_WIDTH * 3 * 4, 3_833_856);
     }

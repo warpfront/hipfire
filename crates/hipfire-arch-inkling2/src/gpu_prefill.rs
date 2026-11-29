@@ -60,7 +60,8 @@ use crate::decode_replay::latch_after_stage_failure;
 use crate::dspark_body::{TAP_ROW, TAP_VISITS};
 use crate::gpu::{
     swa_gather_map, swa_slot, swa_window_len, Inkling2Controller, Inkling2GpuLayer,
-    Inkling2GpuState, Inkling2GpuWeights, INKLING2_CONV_WIDTH, INKLING2_Q8_ROW_BYTES,
+    Inkling2GpuState, Inkling2GpuWeights, Inkling2KvCodec, INKLING2_CONV_WIDTH,
+    INKLING2_Q8_ROW_BYTES,
 };
 use crate::gpu_forward::{ensure_kernels, fa2_decode, launch_attn, write_q8_row};
 use hip_bridge::KernargBlob;
@@ -3591,6 +3592,7 @@ fn attn_row_exact(
                 n_kv,
                 nh,
                 hd,
+                gs.kv_codec,
             )?;
         }
     }
@@ -3908,6 +3910,7 @@ fn attn_one_row(
         n_kv,
         nh,
         hd,
+        gs.kv_codec,
     )
 }
 
@@ -3923,7 +3926,7 @@ struct Route {
 }
 
 /// Device pointers of the two MQ sign tables (ensured).
-fn mq_signs_ptrs(gpu: &mut Gpu) -> Result<(*const c_void, *const c_void), String> {
+pub(crate) fn mq_signs_ptrs(gpu: &mut Gpu) -> Result<(*const c_void, *const c_void), String> {
     hip(gpu.ensure_mq_signs(), "mq signs")?;
     match (
         gpu.scratch.mq_signs1.as_ref(),
