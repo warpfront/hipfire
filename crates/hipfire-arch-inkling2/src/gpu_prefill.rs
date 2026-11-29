@@ -2988,7 +2988,7 @@ struct Route {
 }
 
 /// Device pointers of the two MQ sign tables (ensured).
-fn mq_signs_ptrs(gpu: &mut Gpu) -> Result<(*const c_void, *const c_void), String> {
+pub(crate) fn mq_signs_ptrs(gpu: &mut Gpu) -> Result<(*const c_void, *const c_void), String> {
     hip(gpu.ensure_mq_signs(), "mq signs")?;
     match (
         gpu.scratch.mq_signs1.as_ref(),
