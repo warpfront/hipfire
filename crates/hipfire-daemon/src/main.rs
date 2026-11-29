@@ -566,9 +566,9 @@ fn write_typed_error(
 /// The request's wire `seed`, or `None` after refusing an out-of-domain one
 /// (negative, fractional, non-numeric) with a typed `validation` error — a
 /// client fault, never an `internal` one.
-/// Report a batch drive result; a poisoned (unattested) drive retires the
-/// scheduler until unload/reload. Checked teardown: reset_all was already
-/// attempted in fail_all.
+/// Retire the poisoned scheduler until unload/reload. Its driver has already
+/// retired the admissions it owned. Preserve the daemon inbox admissions so
+/// the generate handler can claim each request's poison refusal.
 fn apply_batch_drive_result(
     res: Result<(), BatchDriveError>,
     tag: &str,
@@ -586,7 +586,6 @@ fn apply_batch_drive_result(
             *batch_scheduler = None;
             *continuous_batch_size = 1;
             *batch_poisoned = Some(e);
-            batch_clear_all_terminals();
         }
     }
 }
