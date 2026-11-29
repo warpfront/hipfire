@@ -373,12 +373,14 @@ pub const Q8_0_DECODE_WIDE_MAX_K: usize = 1536;
 /// # What the existing multi-row paths are exact to
 ///
 /// * `gemm_q8_0_batched_f32_chunked` (the Q8 `rows > 1` trunk arm) is the
-///   singleton only inside an admitted eager verify scope (`wide_verify_rows`
-///   set, not recording/capture), where it runs `gemv_q8_0` per row (exact by
-///   construction) or, for `rows > 8` with the lab switch on, the row-tile twin
-///   below. Outside that scope it runs the scalar `gemm_q8_0_batched`, whose
-///   source is the single-chain `gemv_q8_0` recipe: it is the singleton only
-///   for K > 1536 and NOT the four-chain `gemv_q8_0_wide` at K <= 1536.
+///   singleton on gfx1151 few-row calls (its staged / wide row kernels or the
+///   `gemv_q8_0_rows` tile) and inside an admitted eager verify scope
+///   (`wide_verify_rows` set, not recording/capture), where it runs `gemv_q8_0`
+///   per row (exact by construction) or, for `rows > 8` with the lab switch on,
+///   the row-tile twin below. Every other call runs the scalar
+///   `gemm_q8_0_batched`, whose source is the single-chain `gemv_q8_0` recipe:
+///   it is the singleton only for K > 1536 and NOT the four-chain
+///   `gemv_q8_0_wide` at K <= 1536.
 /// * the gfx1100 `gemv_q8_0_*_rows_t8_pm_gfx1100` twins are builder (peacemaker)
 ///   transcriptions of acquired gfx1100 singleton objects (`q8-scalar.co` =
 ///   `gemv_q8_0`, `gemv_q8_0_wide.gfx1100.co` = `gemv_q8_0_wide`; see
@@ -26347,8 +26349,10 @@ mod gfx1151_q8_rows_exact_tests {
     use super::*;
 
     /// gfx1151's `gemv_q8_0_rows_exact` arms (the `gemv_q8_0_rows` tile, the
-    /// staged / wide row kernels, the narrow rows kernel at K % 64 != 0, and
-    /// groups past 8 rows) must write every row bitwise as `gemv_q8_0` does.
+    /// staged / wide row kernels, the narrow rows kernel at K % 64 != 0 or a
+    /// misaligned weight base, and groups past 8 rows) and the few-row arms of
+    /// `gemm_q8_0_batched_f32_chunked` must write every row bitwise as
+    /// `gemv_q8_0` does.
     #[test]
     fn rows_exact_is_bitwise_gemv_q8_0() {
         let Ok(mut gpu) = crate::gpu_test::init() else {
@@ -26366,45 +26370,71 @@ mod gfx1151_q8_rows_exact_tests {
             seed ^= seed << 17;
             seed
         };
-        // Not a multiple of the tile's 4 weight rows per wave.
-        const M: usize = 602;
-        // 320/640/1536: staged and wide K; 1568: K % 64 != 0; 1600: a
-        // two-block tail after the 8-block chunks; 2560: staged decode K;
-        // 2816-8192: Gemma 4 and Qwen4 MTP projections.
-        for k in [
-            320usize, 640, 1536, 1568, 1600, 2560, 2816, 3840, 4096, 6144, 8192,
-        ] {
-            let mut bytes = vec![0u8; M * k / 32 * 34];
-            for block in bytes.chunks_exact_mut(34) {
-                let scale = 0x1C00u16 + (next() % 0x0800) as u16;
-                block[..2].copy_from_slice(&scale.to_le_bytes());
-                for b in &mut block[2..] {
-                    *b = next() as u8;
+        // 602: not a multiple of the tile's 4 weight rows per wave; 3: fewer
+        // weight rows than one wave serves.
+        for m in [602usize, 3] {
+            // 320/640/1536: staged and wide K; 1568: K % 64 != 0; 1600: a
+            // two-block tail after the 8-block chunks; 2560: staged decode K;
+            // 2816-8192: Gemma 4 and Qwen4 MTP projections.
+            for k in [
+                320usize, 640, 1536, 1568, 1600, 2560, 2816, 3840, 4096, 6144, 8192,
+            ] {
+                let len = m * k / 32 * 34;
+                let mut bytes = vec![0u8; len + 2];
+                for block in bytes[2..].chunks_exact_mut(34) {
+                    let scale = 0x1C00u16 + (next() % 0x0800) as u16;
+                    block[..2].copy_from_slice(&scale.to_le_bytes());
+                    for b in &mut block[2..] {
+                        *b = next() as u8;
+                    }
                 }
-            }
-            let a = gpu.upload_raw(&bytes, &[bytes.len()]).expect("q8 matrix");
-            for rows in (1..=9).chain([17]) {
-                let x: Vec<f32> = (0..rows * k)
-                    .map(|_| (next() % 8191) as f32 / 4096.0 - 1.0)
-                    .collect();
-                let x = gpu.upload_f32(&x, &[rows * k]).expect("x");
-                let single = gpu.zeros(&[rows * M], DType::F32).expect("y");
-                let multi = gpu.zeros(&[rows * M], DType::F32).expect("y");
-                for r in 0..rows {
-                    let (xr, yr) = (x.sub_offset(r * k, k), single.sub_offset(r * M, M));
-                    gpu.gemv_q8_0(&a, &xr, &yr, M, k).expect("gemv_q8_0");
+                let aligned = gpu.upload_raw(&bytes[2..], &[len]).expect("q8 matrix");
+                let padded = gpu.upload_raw(&bytes, &[len + 2]).expect("q8 matrix");
+                // A 2-byte base keeps the tile off (it needs dword loads) where it
+                // would otherwise run; K = 2560's staged singleton needs 4 bytes too.
+                let misaligned = padded.sub_offset(2, len);
+                let mut bases = vec![("aligned", &aligned)];
+                if k > Q8_0_DECODE_WIDE_MAX_K && k % 64 == 0 && k != 2560 {
+                    bases.push(("2-byte", &misaligned));
                 }
-                gpu.gemv_q8_0_rows_exact(&a, &x, &multi, M, k, rows)
-                    .expect("gemv_q8_0_rows_exact");
-                let want = gpu.download_f32(&single).expect("download");
-                let got = gpu.download_f32(&multi).expect("download");
-                assert!(want.iter().all(|v| *v != 0.0));
-                let differing = want
-                    .iter()
-                    .zip(&got)
-                    .filter(|(p, q)| p.to_bits() != q.to_bits())
-                    .count();
-                assert_eq!(differing, 0, "k={k} rows={rows}: {differing} cells differ");
+                for (base, a) in bases {
+                    for rows in (1..=9).chain([17]) {
+                        let x: Vec<f32> = (0..rows * k)
+                            .map(|_| (next() % 8191) as f32 / 4096.0 - 1.0)
+                            .collect();
+                        let x = gpu.upload_f32(&x, &[rows * k]).expect("x");
+                        let single = gpu.zeros(&[rows * m], DType::F32).expect("y");
+                        for r in 0..rows {
+                            let (xr, yr) = (x.sub_offset(r * k, k), single.sub_offset(r * m, m));
+                            gpu.gemv_q8_0(a, &xr, &yr, m, k).expect("gemv_q8_0");
+                        }
+                        let want = gpu.download_f32(&single).expect("download");
+                        assert!(want.iter().all(|v| *v != 0.0));
+                        let mut entries = vec!["rows_exact"];
+                        if rows <= FEW_ROW_ROUTE_ROWS {
+                            entries.push("f32_chunked");
+                        }
+                        for entry in entries {
+                            let multi = gpu.zeros(&[rows * m], DType::F32).expect("y");
+                            if entry == "rows_exact" {
+                                gpu.gemv_q8_0_rows_exact(a, &x, &multi, m, k, rows)
+                            } else {
+                                gpu.gemm_q8_0_batched_f32_chunked(a, &x, &multi, m, k, rows)
+                            }
+                            .expect(entry);
+                            let got = gpu.download_f32(&multi).expect("download");
+                            let differing = want
+                                .iter()
+                                .zip(&got)
+                                .filter(|(p, q)| p.to_bits() != q.to_bits())
+                                .count();
+                            assert_eq!(
+                                differing, 0,
+                                "{entry} m={m} k={k} {base} base rows={rows}: {differing} cells differ"
+                            );
+                        }
+                    }
+                }
             }
         }
     }
