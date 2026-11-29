@@ -773,6 +773,16 @@ impl PrefillScratch {
         self.rows
     }
 
+    /// Overwrite every scratch buffer with `byte` (verification: a word the
+    /// next call reads before writing cannot reproduce the unpoisoned result).
+    pub fn poison(&self, gpu: &Gpu, byte: u8) -> Result<(), String> {
+        for t in [&self.x_rot, &self.y_gu, &self.y_dn, &self.msg, &self.embed] {
+            gpu.memset_stream_ordered(&t.buf, i32::from(byte), t.buf.size())
+                .map_err(|e| format!("inkling2 prefill scratch: poison: {e:?}"))?;
+        }
+        Ok(())
+    }
+
     /// Non-owning one-row scratch over caller-owned regions (the frozen decode
     /// arena's M=1 slices). Never passed to [`Self::free`]: the arena owns the
     /// allocation the views alias.
@@ -1076,6 +1086,9 @@ fn prefill_impl(
         .gpu_state
         .as_mut()
         .ok_or("inkling2 prefill: no gpu state")?;
+    if gs.verify_open {
+        return Err("inkling2 prefill: a verify window is open on this state".into());
+    }
     if gw.layers.iter().any(|l| l.xts.is_none()) {
         return Err("inkling2 prefill: needs the typed-XTS layout".into());
     }

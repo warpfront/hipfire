@@ -566,6 +566,9 @@ pub fn forward_plain_ar_gpu(
     pos: usize,
     logits: &mut Vec<f32>,
 ) -> Result<(), String> {
+    if bundle.gpu_state.as_ref().is_some_and(|gs| gs.verify_open) {
+        return Err("inkling2 decode: a verify window is open on this state".into());
+    }
     let mut serve = match bundle.gpu_state.as_mut() {
         Some(gs) => gs.decode_serve.take().unwrap_or_default(),
         None => {

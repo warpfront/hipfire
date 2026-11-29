@@ -1582,6 +1582,9 @@ fn drive(
             cfg.n_phys
         ));
     }
+    if gs.verify_open {
+        return Err("inkling2 gpu fwd: a verify window is open on this state".into());
+    }
     if pos != gs.seq_pos {
         return Err(format!(
             "inkling2 gpu fwd: pos {pos} != seq_pos {} (out-of-order)",

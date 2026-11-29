@@ -1209,6 +1209,11 @@ pub struct Inkling2GpuState {
     /// counters; [`crate::decode_serve::forward_plain_ar_gpu`]), created on the
     /// first served step and released before the arena, KV and weights it names.
     pub decode_serve: Option<crate::decode_serve::DecodeServe>,
+    /// A batched verify window ([`crate::spec_target::verify_window`]) holds
+    /// this state: its rows, the committed prefix and the undo descriptor are
+    /// owned by the open ticket, so every ordinary forward and every reset is
+    /// refused until the ticket resolves.
+    pub verify_open: bool,
 }
 
 /// Device memory a load keeps free past its KV state: the blocked prefill's
@@ -1462,6 +1467,7 @@ impl Inkling2GpuState {
             prefill_scratch: None,
             decode_arena: None,
             decode_serve: None,
+            verify_open: false,
         })
     }
 
@@ -1469,6 +1475,9 @@ impl Inkling2GpuState {
     /// are not zeroed: cursors gate every read, and brief 03 owns the
     /// write-before-read invariant.
     pub fn reset_session_state(&mut self, gpu: &mut Gpu) -> Result<(), String> {
+        if self.verify_open {
+            return Err("inkling2: reset while a verify window is open".into());
+        }
         for (v, t) in self.conv.iter().enumerate() {
             gpu.fill_f32(t, 0.0)
                 .map_err(|e| format!("inkling2: reset conv visit {v}: {e:?}"))?;

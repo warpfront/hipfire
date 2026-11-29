@@ -17,6 +17,13 @@
 //! is the walk's. The production forward is [`BundleTapForward`] (the loaded
 //! bundle's blocked prefill and eager one-row decode with taps), borrowed for a
 //! request through [`InklingSlotGuard`].
+//!
+//! [`verify_window`] is the batched verify transaction (ticket, per-row C1
+//! window, `publish_prefix`, `abort`, `shrink_last`). No route selects it: the
+//! explicit route above stays interleaved until a width has a measured price
+//! below it.
+
+pub mod verify_window;
 
 use crate::arch_model::Inkling2Bundle;
 use crate::dspark_body::{TAP_ROW, TAP_VISITS};
