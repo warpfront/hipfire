@@ -173,6 +173,40 @@ fn emit_batch_admission_error(
     }
     batch_clear_terminal_at_generation(id, attempt_id, admission);
 }
+
+/// A returned singleton owns its refusal even if generation never starts.
+fn emit_poisoned_admission_error(
+    stdout: &mut impl Write,
+    id: &str,
+    attempt_id: u64,
+    admission: BatchGeneration,
+    transfer: Option<SingletonTransfer>,
+    message: &str,
+) {
+    let Some(transfer) = transfer else {
+        emit_batch_admission_error(
+            stdout, id, attempt_id, admission, message, "gpu", false, false,
+        );
+        return;
+    };
+    if !adopt_singleton_transfer(id, attempt_id, transfer) {
+        emit_uncorrelated_error(
+            stdout,
+            Some(id),
+            "singleton handoff ownership is invalid",
+            "internal",
+            false,
+            false,
+        );
+        let _ = stdout.flush();
+        return;
+    }
+    let _terminal = TerminalControlGuard;
+    let _scope = BatchAttemptScope::enter_singleton(attempt_id);
+    emit_active_attempt_error(stdout, Some(id), message, "gpu", false, false);
+    let _ = stdout.flush();
+}
+
 /// Parse attempt_id from a JSON number only (u64 or non-neg i64).
 /// Decimal strings are rejected — no further coercion.
 fn parse_wire_attempt_id(value: Option<&serde_json::Value>) -> Option<u64> {
@@ -3234,17 +3268,15 @@ fn main() {
                     continue;
                 }
                 if let Some(reason) = batch_poisoned.as_ref() {
-                    emit_batch_admission_error(
+                    emit_poisoned_admission_error(
                         &mut stdout,
                         id,
                         gen_attempt_id,
                         admission,
+                        singleton_transfer_from_message.take(),
                         &format!(
                             "continuous batch GPU state poisoned; unload/reload required: {reason}"
                         ),
-                        "gpu",
-                        false,
-                        false,
                     );
                     continue;
                 }
@@ -3256,18 +3288,16 @@ fn main() {
                 // re-establishes a live context (model reload does not reset
                 // the primary context), so the latch is never cleared here.
                 if let Some(poison) = hipfire_runtime::reset_core::gpu_poison() {
-                    emit_batch_admission_error(
+                    emit_poisoned_admission_error(
                         &mut stdout,
                         id,
                         gen_attempt_id,
                         admission,
+                        singleton_transfer_from_message.take(),
                         &format!(
                             "GPU context dead after sticky HipError({}) at {}; process restart required",
                             poison.code, poison.site,
                         ),
-                        "gpu",
-                        false,
-                        false,
                     );
                     continue;
                 }
@@ -5708,6 +5738,42 @@ mod tests {
         batch_clear_all_terminals();
         clear_terminal_control();
         set_active_attempt_id(0);
+    }
+
+    #[test]
+    fn poisoned_generate_refusals_retire_reader_and_singleton_owners() {
+        use hipfire_engine::terminal::batch_handoff_to_singleton_and_clear;
+
+        let _lock = TERMINAL_TEST_LOCK.lock().unwrap();
+        clear_terminal_control();
+        batch_clear_all_terminals();
+        for (id, attempt, singleton) in [("reader", 101, false), ("singleton", 102, true)] {
+            for _ in 0..2 {
+                let admission = batch_announce_terminal(id, attempt).expect("key can be reused");
+                let transfer = singleton.then(|| {
+                    batch_handoff_to_singleton_and_clear(id, attempt, admission)
+                        .expect("live admission transfers")
+                });
+                let mut out = Vec::new();
+                super::emit_poisoned_admission_error(
+                    &mut out,
+                    id,
+                    attempt,
+                    admission,
+                    transfer,
+                    "continuous batch GPU state poisoned; unload/reload required",
+                );
+                let event: serde_json::Value =
+                    serde_json::from_slice(&out).expect("one error and no other events");
+                assert_eq!(event["id"], id, "{event}");
+                assert_eq!(event["attempt_id"], attempt, "{event}");
+                assert_eq!(event["type"], "error", "{event}");
+                assert_eq!(event["class"], "gpu", "{event}");
+                assert_eq!(event["rolled_back"], false, "{event}");
+                assert_eq!(event["retryable"], false, "{event}");
+                assert!(event["message"].as_str().unwrap().contains("unload/reload"));
+            }
+        }
     }
 
     /// `scripts/agentic_gate_driver.py` emits the requests checked in at

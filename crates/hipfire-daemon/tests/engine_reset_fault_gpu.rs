@@ -115,9 +115,15 @@ impl Daemon {
     }
 
     fn generate(&mut self, id: &str, prompt: &str, max_tokens: u32) {
-        self.send(json!({"type": "generate", "id": id, "attempt_id": 1,
+        self.generate_attempt(id, 1, prompt, max_tokens);
+    }
+
+    fn generate_attempt(&mut self, id: &str, attempt_id: u64, prompt: &str, max_tokens: u32) {
+        self.send(
+            json!({"type": "generate", "id": id, "attempt_id": attempt_id,
             "messages": [{"role": "user", "content": prompt}], "temperature": 0.0,
-            "max_tokens": max_tokens, "thinking_enabled": false, "serve_continuous_batch": true}));
+            "max_tokens": max_tokens, "thinking_enabled": false, "serve_continuous_batch": true}),
+        );
     }
 
     fn abort(&mut self, id: &str, fault: bool) {
@@ -201,39 +207,39 @@ fn fixture() -> String {
     })
 }
 
-fn assert_fault_error(terminals: &[Value], fault: &str) {
+fn assert_fault_error(terminals: &[Value], attempt_id: u64, fault: &str) {
     assert_eq!(terminals.len(), 1, "exactly one terminal: {terminals:?}");
     let t = &terminals[0];
     assert_eq!(t["type"], "error", "no done: {t}");
-    assert_eq!(t["attempt_id"], 1, "{t}");
+    assert_eq!(t["attempt_id"], attempt_id, "{t}");
     assert_eq!(t["rolled_back"], false, "{t}");
     let message = t["message"].as_str().unwrap_or("");
     assert!(message.contains(fault), "{t}");
 }
 
-fn assert_poison_error(terminals: &[Value]) {
+fn assert_poison_error(terminals: &[Value], attempt_id: u64) {
     assert_eq!(terminals.len(), 1, "exactly one terminal: {terminals:?}");
     let p = &terminals[0];
-    assert_eq!(p["attempt_id"], 1, "{p}");
+    assert_eq!(p["attempt_id"], attempt_id, "{p}");
     assert_eq!(p["class"], "gpu", "{p}");
     assert_eq!(p["rolled_back"], false, "{p}");
     assert_eq!(p["type"], "error", "{p}");
     assert!(
         p["message"]
             .as_str()
-            .is_some_and(|m| m.contains("state poisoned")),
+            .is_some_and(|m| m.starts_with("continuous batch GPU state poisoned;")),
         "{p}"
     );
 }
 
 /// The request's one fail-closed terminal, then the poisoned batch.
 fn assert_fail_closed_then_poisoned(d: &mut Daemon, terminals: &[Value], fault: &str) {
-    assert_fault_error(terminals, fault);
+    assert_fault_error(terminals, 1, fault);
     d.generate("P1", YES, 16);
     d.send(json!({"type": "ping"}));
     let mut refusals = Vec::new();
     d.terminals_through_pongs(1, &mut refusals);
-    assert_poison_error(&refusals);
+    assert_poison_error(&refusals, 1);
     assert_eq!(refusals[0]["id"], "P1");
 }
 
@@ -277,12 +283,13 @@ fn engine_cancel_with_failed_reset_poisons_the_batch() {
 #[ignore = "real GPU + Qwen4 native MTP fixture"]
 fn engine_commit_with_failed_parked_drafter_reset_poisons_the_batch() {
     let mut d = Daemon::load(&fixture(), true);
-    d.generate("MTP1", COUNT, 32);
+    d.generate_attempt("MTP1", 101, COUNT, 32);
     loop {
         let event = d.recv();
         match event["type"].as_str() {
             Some("commit_ready") => {
                 assert_eq!(event["id"], "MTP1", "{event}");
+                assert_eq!(event["attempt_id"], 101, "{event}");
                 break;
             }
             Some("done" | "error") => panic!("terminal before commit: {event}"),
@@ -292,8 +299,8 @@ fn engine_commit_with_failed_parked_drafter_reset_poisons_the_batch() {
     // The first ping stops the batch inbox drain before Q1. The reader still
     // announces Q1 before it records the commit decision for MTP1.
     d.send(json!({"type": "ping"}));
-    d.generate("Q1", YES, 16);
-    d.send(json!({"type": "commit", "id": "MTP1", "attempt_id": 1}));
+    d.generate_attempt("Q1", 102, YES, 16);
+    d.send(json!({"type": "commit", "id": "MTP1", "attempt_id": 101}));
     d.send(json!({"type": "ping"}));
     let mut wire = Vec::new();
     d.terminals_through_pongs(2, &mut wire);
@@ -303,7 +310,7 @@ fn engine_commit_with_failed_parked_drafter_reset_poisons_the_batch() {
         "commit and inbox terminals before the second pong: {wire:?}"
     );
 
-    d.generate("P1", YES, 16);
+    d.generate_attempt("P1", 103, YES, 16);
     d.send(json!({"type": "ping"}));
     d.terminals_through_pongs(1, &mut wire);
     assert_eq!(
@@ -314,9 +321,15 @@ fn engine_commit_with_failed_parked_drafter_reset_poisons_the_batch() {
     wire.sort_unstable_by(|a, b| a["id"].as_str().cmp(&b["id"].as_str()));
     assert_eq!(wire[0]["id"], "MTP1", "{wire:?}");
     assert_eq!(wire[0]["class"], "gpu", "{wire:?}");
+    assert!(
+        wire[0]["message"]
+            .as_str()
+            .is_some_and(|m| m.starts_with("engine record park failed;")),
+        "{wire:?}"
+    );
     assert_eq!(wire[1]["id"], "P1", "{wire:?}");
     assert_eq!(wire[2]["id"], "Q1", "{wire:?}");
-    assert_fault_error(&wire[..1], "injected parked drafter reset fault");
-    assert_poison_error(&wire[1..2]);
-    assert_poison_error(&wire[2..]);
+    assert_fault_error(&wire[..1], 101, "injected parked drafter reset fault");
+    assert_poison_error(&wire[1..2], 103);
+    assert_poison_error(&wire[2..], 102);
 }
