@@ -38,15 +38,21 @@
 //! arithmetic flips different rows: the ungated grouped-only arm (Stage-1
 //! grouped experts) alone reaches r 0.99458 / KL 1.0e-2 at row 999 (visit 45;
 //! `blocked/runs/oracle3`, 2026-11-27), while rows 0..3 sit near KL 1e-7. So no
-//! absolute per-row r and no per-row KL ratio is a bar. The gated arm is held
-//! to the grouped-only reference arm, measured in this process on the same
-//! prompt (accepted arithmetic without the dense / projection sites the gated
-//! arm adds): per probe row `r >= r_ref(row) - 0.001`; pooled over the probe
-//! rows, `max KL <= max(1e-4, 1.5 * max KL_ref)` and
+//! absolute per-row r and no per-row KL ratio is a bar. Each single-site arm
+//! (FA2 attention, dense GEMM, grouped experts) is accepted arithmetic on its
+//! own (paired KLD), so the gated arm's per-row reference is the worst of them
+//! at that row, measured in this process on the same card and prompt: per
+//! probe row `r >= min(r_attn, r_gemm, r_grouped)(row) - 0.001`. A near-tie
+//! that one accepted site flips may be flipped by the full arm too (gfx1151
+//! row 200: gemm-only r 0.99630, grouped-only r 0.99921, blocked A8/A8 r
+//! 0.99617; gfx1201's grouped-only arm happened to flip the same row). The
+//! pooled bars stay on the grouped-only reference: pooled over the probe rows,
+//! `max KL <= max(1e-4, 1.5 * max KL_ref)` and
 //! `mean KL <= 1.5 * mean KL_ref` (the 1e-4 floor covers near-zero rows).
 //! Absolute floors catch gross breakage regardless: finite logits and
 //! r >= 0.99 at every probe row, argmax agreement >= 95%, decode r >= 0.995.
-//! The rungs test gates the pooled bars and the floors; its per-row r bar is
+//! The rungs test runs only the grouped-only single-site arm; it gates the
+//! pooled bars and the floors, and its per-row r bar (against grouped-only) is
 //! printed, not gated: over 25 probes on 2600 rows it fails the accepted
 //! blocked/512 arithmetic itself (row 2347: r 0.99827 vs 0.99899) while 1024
 //! and 2048 flip a different row (2047: r 0.99884 vs 0.99898), with pooled KL
@@ -465,25 +471,26 @@ fn report(
     rows
 }
 
-/// The envelope gate of a blocked arm against the grouped-only reference
-/// (`rows` and `grouped` are [`report`]'s per-probe `(r, KL)`): the pooled KL
-/// bars, and with `per_row` the per-probe `r >= r_ref - 0.001` bar (otherwise
-/// its breaches are printed, not gated).
+/// The envelope gate of a blocked arm (`rows` and `grouped` are [`report`]'s
+/// per-probe `(r, KL)`): the pooled KL bars against the grouped-only arm, and
+/// with `per_row` the per-probe `r >= r_ref - 0.001` bar, `r_ref` the worst
+/// accepted single-site arm at that row (otherwise its breaches are printed,
+/// not gated).
 fn envelope(
     c: &Case,
     label: &str,
     rows: &[(f64, f64)],
+    r_ref: &[f64],
     grouped: &[(f64, f64)],
     per_row: bool,
     fails: &mut Vec<String>,
 ) {
-    assert_eq!(
-        grouped.len(),
-        c.probes.len(),
-        "grouped-only runs before the gated arms"
+    assert!(
+        grouped.len() == c.probes.len() && r_ref.len() == c.probes.len(),
+        "the single-site arms run before the gated arms"
     );
     for (i, &p) in c.probes.iter().enumerate() {
-        let (r, r_min) = (rows[i].0, grouped[i].0 - 0.001);
+        let (r, r_min) = (rows[i].0, r_ref[i] - 0.001);
         if !(r >= r_min) {
             let m = format!("{label} row {p}: r {r:.7} < {r_min:.7}");
             if per_row {
@@ -667,6 +674,8 @@ fn blocked_prefill_oracle() {
         ("blocked", PrefillMode::BLOCKED, 200, true),
     ];
     let mut grouped: Vec<(f64, f64)> = Vec::new();
+    // Per probe row: the worst r of the accepted single-site arms.
+    let mut r_ref = vec![f64::INFINITY; c.probes.len()];
     let mut planted = std::env::var("INKLING2_ORACLE_PLANT").ok();
     for (name, mode, block, gate) in arms {
         if gate {
@@ -681,6 +690,11 @@ fn blocked_prefill_oracle() {
             &scalar,
             (name, mode, block, 0),
         );
+        if !gate {
+            for (m, row) in r_ref.iter_mut().zip(&rows) {
+                *m = m.min(row.0);
+            }
+        }
         if name == "grouped-only" {
             grouped = rows.clone();
         }
@@ -690,6 +704,7 @@ fn blocked_prefill_oracle() {
                 c,
                 &format!("{name}/{block}"),
                 &rows,
+                &r_ref,
                 &grouped,
                 true,
                 &mut fails,
@@ -735,7 +750,8 @@ fn blocked_prefill_oracle_rungs() {
             ("blocked", PrefillMode::BLOCKED, block, split),
         );
         fails.extend(arm_fails);
-        envelope(c, &label, &rows, &grouped, false, &mut fails);
+        let r_ref: Vec<f64> = grouped.iter().map(|x| x.0).collect();
+        envelope(c, &label, &rows, &r_ref, &grouped, false, &mut fails);
         match blocked512.as_ref() {
             None => blocked512 = Some(blk),
             Some(b512) => match exact_mismatch(c, b512, &blk) {
