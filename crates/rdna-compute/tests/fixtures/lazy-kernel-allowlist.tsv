@@ -954,6 +954,9 @@ module	indexer_top_k_buf_unrolled	non-core-family	Non-core family route: DeepSee
 module	indexer_topk_twostage	non-core-family	Non-core family route: DeepSeek4; rdna-compute/src/attention.rs:22083
 module	inkling2_attention_fa2	non-core-family	Non-core family route: Inkling-2-Mini (arch 24), gfx1201 decode attention; rdna-compute/src/inkling2_attention.rs:347
 module	inkling2_attention_fa2_gfx11	non-core-family	Non-core family route: Inkling-2-Mini (arch 24), gfx1100/gfx1151 decode attention; rdna-compute/src/inkling2_attention.rs:627
+module	inkling2_attention_fa2_q4_kt64_gfx11	non-core-family	Developer-only Inkling-2-Mini (arch 24) gfx1100/gfx1151 Q4 KT64 Rows partial + merge; no host/default caller; rdna-compute/src/inkling2_attention.rs:455
+module	inkling2_attention_fa2_q4_kt64_pos_gfx11	non-core-family	Developer-only Inkling-2-Mini (arch 24) gfx1100/gfx1151 Q4 KT64 device-position partial + merge; no host/default caller; rdna-compute/src/inkling2_attention.rs:458
+module	inkling2_attention_fa2_q4_kt64_relb_gfx11	non-core-family	Developer-only Inkling-2-Mini (arch 24) gfx1100/gfx1151 Q4 KT64 in-kernel relative-bias partial; no host/default caller; rdna-compute/src/inkling2_attention.rs:456
 module	inkling2_attention_fa2_relb_gfx11	non-core-family	Non-core family route: Inkling-2-Mini (arch 24), gfx1100/gfx1151 one-row decode attention with the relative bias folded in; rdna-compute/src/inkling2_attention.rs:631
 module	inkling2_attention_fa2_relb	non-core-family	Non-core family route: Inkling-2-Mini (arch 24), gfx1201 one-row decode attention with the relative bias folded in; rdna-compute/src/inkling2_attention.rs:452
 module	inkling2_attention_fa2_pos	non-core-family	Non-core family route: Inkling-2-Mini (arch 24), gfx1201 device-position singleton decode attention (partial + merge, no host maps); rdna-compute/src/inkling2_attention.rs:737

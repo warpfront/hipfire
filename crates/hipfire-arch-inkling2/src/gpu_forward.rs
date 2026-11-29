@@ -3069,7 +3069,7 @@ mod tests {
         fwht4_lloyd4_quantize_row_f32, head_view, launch_attn,
         launch_kv_write_fwht4_lloyd4_batched, launch_kv_write_q4_batched,
         launch_kv_write_q8_batched, packed_cache_rows, q4_quantize_row_f32, q8_dequantize_row,
-        q8_quantize_row_f32, sub_buf, view2, Inkling2GpuState, Inkling2KvMode,
+        q8_quantize_row_f32, sub_buf, upload_pooled, view2, Inkling2GpuState, Inkling2KvMode,
     };
     use hip_bridge::DeviceBuffer;
     use hipfire_runtime::weight_backend::dequantize_weight_to_f32 as q4_decode;
@@ -3379,6 +3379,623 @@ mod tests {
         let k = vec![fwht_tensor(2), fwht_tensor(3)];
         let v = vec![fwht_tensor(4), fwht_tensor(1)];
         assert_eq!(packed_cache_rows(&k, &v, 68), Some(1));
+    }
+
+    const Q4_FA2_HEADS: usize = 24;
+    const Q4_FA2_KV_HEADS: usize = 8;
+    const Q4_FA2_DIM: usize = 128;
+    const Q4_FA2_ROW_BYTES: usize = 72;
+    const Q4_FA2_NREL: usize = 16;
+    const Q4_FA2_EXTENT: usize = 1024;
+    const Q4_FA2_MAX_SPLITS: usize = 32;
+    const Q4_FA2_BAR: f32 = 1e-5;
+
+    struct Q4Fa2Planes {
+        k: Vec<GpuTensor>,
+        v: Vec<GpuTensor>,
+    }
+
+    impl Q4Fa2Planes {
+        fn new(gpu: &mut Gpu, rows: usize) -> Self {
+            let row = |h: usize, slot: usize, side: usize| {
+                (0..Q4_FA2_DIM)
+                    .map(|d| {
+                        ((h * 131 + slot * 17 + side * 977 + d * 13) % 2003) as f32 / 1001.0 - 1.0
+                    })
+                    .collect::<Vec<_>>()
+            };
+            let mut k = Vec::with_capacity(Q4_FA2_KV_HEADS);
+            let mut v = Vec::with_capacity(Q4_FA2_KV_HEADS);
+            for h in 0..Q4_FA2_KV_HEADS {
+                let mut kb = Vec::with_capacity(rows * Q4_FA2_ROW_BYTES);
+                let mut vb = Vec::with_capacity(rows * Q4_FA2_ROW_BYTES);
+                for slot in 0..rows {
+                    kb.extend(q4_quantize_row_f32(&row(h, slot, 0)));
+                    vb.extend(q4_quantize_row_f32(&row(h, slot, 1)));
+                }
+                k.push(
+                    upload_pooled(gpu, &kb, &[kb.len()], DType::Raw, "Q4 FA2 K plane")
+                        .expect("Q4 FA2 K plane"),
+                );
+                v.push(
+                    upload_pooled(gpu, &vb, &[vb.len()], DType::Raw, "Q4 FA2 V plane")
+                        .expect("Q4 FA2 V plane"),
+                );
+            }
+            Self { k, v }
+        }
+
+        fn free(self, gpu: &mut Gpu) {
+            for t in self.k.into_iter().chain(self.v) {
+                gpu.free_tensor(t).expect("free Q4 FA2 plane");
+            }
+        }
+    }
+
+    struct Q4Fa2Scratch {
+        lse: GpuTensor,
+        oacc: GpuTensor,
+        out: GpuTensor,
+    }
+
+    impl Q4Fa2Scratch {
+        fn new(gpu: &mut Gpu) -> Self {
+            Self {
+                lse: gpu
+                    .alloc_tensor(&[Q4_FA2_MAX_SPLITS * Q4_FA2_HEADS], DType::F32)
+                    .unwrap(),
+                oacc: gpu
+                    .alloc_tensor(&[Q4_FA2_MAX_SPLITS * Q4_FA2_HEADS * Q4_FA2_DIM], DType::F32)
+                    .unwrap(),
+                out: gpu
+                    .alloc_tensor(&[Q4_FA2_HEADS, Q4_FA2_DIM], DType::F32)
+                    .unwrap(),
+            }
+        }
+
+        fn poison(&self, gpu: &Gpu, tag: u32) -> (Vec<f32>, Vec<f32>) {
+            let poison = |len: usize, salt: u32| {
+                (0..len)
+                    .map(|i| {
+                        f32::from_bits(
+                            0x7fc0_0000u32
+                                | ((i as u32).wrapping_mul(2_654_435_761) ^ tag ^ salt)
+                                    & 0x003f_ffff,
+                        )
+                    })
+                    .collect::<Vec<_>>()
+            };
+            let lse = poison(Q4_FA2_MAX_SPLITS * Q4_FA2_HEADS, 0x5555_5555);
+            let oacc = poison(Q4_FA2_MAX_SPLITS * Q4_FA2_HEADS * Q4_FA2_DIM, 0xaaaa_aaaa);
+            put_f32(gpu, &self.lse, &lse);
+            put_f32(gpu, &self.oacc, &oacc);
+            (lse, oacc)
+        }
+
+        fn free(self, gpu: &mut Gpu) {
+            for t in [self.lse, self.oacc, self.out] {
+                gpu.free_tensor(t).expect("free Q4 FA2 scratch");
+            }
+        }
+    }
+
+    fn put_f32(gpu: &Gpu, t: &GpuTensor, values: &[f32]) {
+        let bytes = values
+            .iter()
+            .flat_map(|v| v.to_le_bytes())
+            .collect::<Vec<_>>();
+        gpu.memcpy_htod_auto(&t.buf, &bytes).expect("htod f32");
+    }
+
+    fn get_f32(gpu: &Gpu, t: &GpuTensor) -> Vec<f32> {
+        gpu.hip.device_synchronize().expect("sync");
+        gpu.download_f32(t).expect("dtoh f32")
+    }
+
+    fn raw_i32(gpu: &Gpu, values: &[i32]) -> GpuTensor {
+        let bytes = values
+            .iter()
+            .flat_map(|v| v.to_le_bytes())
+            .collect::<Vec<_>>();
+        gpu.upload_raw(&bytes, &[bytes.len()])
+            .expect("upload i32 map")
+    }
+
+    fn q4_fa2_bias(
+        gpu: &mut Gpu,
+        rel: &GpuTensor,
+        table: &GpuTensor,
+        sink: &GpuTensor,
+        dists: &GpuTensor,
+        n: usize,
+    ) -> GpuTensor {
+        let bias = gpu
+            .alloc_tensor(&[Q4_FA2_HEADS, n], DType::F32)
+            .expect("alloc Q4 FA2 bias");
+        gpu.inkling2_rel_bias_gather_f32(
+            rel,
+            table,
+            sink,
+            dists,
+            &bias,
+            Q4_FA2_NREL,
+            Q4_FA2_HEADS,
+            Q4_FA2_EXTENT,
+            n,
+        )
+        .expect("gather Q4 FA2 bias");
+        bias
+    }
+
+    fn q4_fa2_scalar(
+        gpu: &mut Gpu,
+        planes: &Q4Fa2Planes,
+        q: &GpuTensor,
+        bias: &GpuTensor,
+        slots: &GpuTensor,
+        out: &GpuTensor,
+        n: usize,
+    ) -> Vec<f32> {
+        launch_attn(
+            gpu,
+            q,
+            &planes.k,
+            &planes.v,
+            bias,
+            slots,
+            out,
+            n,
+            Q4_FA2_HEADS,
+            Q4_FA2_DIM,
+            Inkling2KvMode::Q4,
+        )
+        .expect("scalar Q4 attention");
+        get_f32(gpu, out)
+    }
+
+    fn q4_fa2_rows(
+        gpu: &mut Gpu,
+        planes: &Q4Fa2Planes,
+        q: &GpuTensor,
+        bias: &GpuTensor,
+        slots: &GpuTensor,
+        scratch: &Q4Fa2Scratch,
+        n: usize,
+        splits: usize,
+        tag: u32,
+    ) -> (Vec<f32>, Vec<f32>, Vec<f32>) {
+        use rdna_compute::inkling2_attention::Fa2Bias;
+
+        scratch.poison(gpu, tag);
+        gpu.inkling2_attn_decode_fa2_q4_kt64(
+            q,
+            &planes.k,
+            &planes.v,
+            Fa2Bias::Rows(bias),
+            slots,
+            &scratch.lse,
+            &scratch.oacc,
+            &scratch.out,
+            n,
+            splits,
+        )
+        .expect("Q4 KT64 Rows");
+        let lse = get_f32(gpu, &scratch.lse);
+        let oacc = get_f32(gpu, &scratch.oacc);
+        (
+            get_f32(gpu, &scratch.out),
+            lse[..splits * Q4_FA2_HEADS].to_vec(),
+            oacc[..splits * Q4_FA2_HEADS * Q4_FA2_DIM].to_vec(),
+        )
+    }
+
+    fn q4_fa2_relb(
+        gpu: &mut Gpu,
+        planes: &Q4Fa2Planes,
+        q: &GpuTensor,
+        rel: &GpuTensor,
+        table: &GpuTensor,
+        sink: &GpuTensor,
+        dists: &GpuTensor,
+        slots: &GpuTensor,
+        scratch: &Q4Fa2Scratch,
+        n: usize,
+        splits: usize,
+        tag: u32,
+    ) -> (Vec<f32>, Vec<f32>, Vec<f32>) {
+        use rdna_compute::inkling2_attention::Fa2Bias;
+
+        scratch.poison(gpu, tag);
+        gpu.inkling2_attn_decode_fa2_q4_kt64(
+            q,
+            &planes.k,
+            &planes.v,
+            Fa2Bias::Rel {
+                rel,
+                table,
+                sink,
+                dists,
+                n_rel: Q4_FA2_NREL,
+                n_extent: Q4_FA2_EXTENT,
+            },
+            slots,
+            &scratch.lse,
+            &scratch.oacc,
+            &scratch.out,
+            n,
+            splits,
+        )
+        .expect("Q4 KT64 RELB");
+        let lse = get_f32(gpu, &scratch.lse);
+        let oacc = get_f32(gpu, &scratch.oacc);
+        (
+            get_f32(gpu, &scratch.out),
+            lse[..splits * Q4_FA2_HEADS].to_vec(),
+            oacc[..splits * Q4_FA2_HEADS * Q4_FA2_DIM].to_vec(),
+        )
+    }
+
+    fn q4_fa2_pos(
+        gpu: &mut Gpu,
+        planes: &Q4Fa2Planes,
+        q: &GpuTensor,
+        rel: &GpuTensor,
+        table: &GpuTensor,
+        sink: &GpuTensor,
+        pos: &GpuTensor,
+        scratch: &Q4Fa2Scratch,
+        cap: usize,
+        tag: u32,
+    ) -> (Vec<f32>, Vec<f32>, Vec<f32>, Vec<f32>, Vec<f32>) {
+        use rdna_compute::inkling2_attention::Inkling2Fa2DecodePos;
+        use rdna_compute::inkling2_fuse_post::Inkling2DecodeAddr;
+
+        let poison = scratch.poison(gpu, tag);
+        gpu.inkling2_attn_decode_fa2_q4_kt64_pos(&Inkling2Fa2DecodePos {
+            q,
+            k_cache: &planes.k,
+            v_cache: &planes.v,
+            rel,
+            table,
+            sink,
+            lse: &scratch.lse,
+            oacc: &scratch.oacc,
+            out: &scratch.out,
+            addr: Inkling2DecodeAddr {
+                pos,
+                ring_rows: 1024u32,
+            },
+            n_rel: Q4_FA2_NREL,
+            n_extent: Q4_FA2_EXTENT,
+            split_cap: cap,
+        })
+        .expect("Q4 KT64 POS");
+        (
+            get_f32(gpu, &scratch.out),
+            get_f32(gpu, &scratch.lse),
+            get_f32(gpu, &scratch.oacc),
+            poison.0,
+            poison.1,
+        )
+    }
+
+    fn q4_fa2_assert_close(what: &str, got: &[f32], scalar: &[f32]) -> f32 {
+        assert_eq!(got.len(), scalar.len(), "{what}: length");
+        assert!(got.iter().all(|v| v.is_finite()), "{what}: FA2 non-finite");
+        assert!(
+            scalar.iter().all(|v| v.is_finite()),
+            "{what}: scalar Q4 non-finite"
+        );
+        let worst = got
+            .iter()
+            .zip(scalar)
+            .map(|(g, s)| (g - s).abs())
+            .fold(0.0f32, f32::max);
+        assert!(
+            worst <= Q4_FA2_BAR,
+            "{what}: max |FA2-scalar Q4| {worst:.3e}"
+        );
+        worst
+    }
+
+    fn q4_fa2_check_neutral_record(what: &str, split: usize, lse: &[f32], oacc: &[f32]) {
+        for h in 0..Q4_FA2_HEADS {
+            let rec = split * Q4_FA2_HEADS + h;
+            assert_eq!(lse[rec], f32::NEG_INFINITY, "{what}: split {split} h {h}");
+            let row = &oacc[rec * Q4_FA2_DIM..(rec + 1) * Q4_FA2_DIM];
+            assert!(row.iter().all(|&v| v == 0.0), "{what}: split {split} h {h}");
+        }
+    }
+
+    fn q4_fa2_check_empty_splits(what: &str, n: usize, splits: usize, lse: &[f32], oacc: &[f32]) {
+        let tiles = n.div_ceil(64);
+        let per = tiles.div_ceil(splits);
+        for split in 0..splits {
+            if split * per < tiles {
+                continue;
+            }
+            q4_fa2_check_neutral_record(what, split, lse, oacc);
+        }
+    }
+
+    #[test]
+    #[ignore = "requires gfx1100 or gfx1151 and the HIP toolchain"]
+    fn gpu_q4_fa2_kt64_matches_scalar_q4_maps_wrap_bad_slots_and_empty_splits() {
+        use rdna_compute::inkling2_attention::inkling2_attn_fa2_splits;
+
+        let mut gpu = Gpu::init().expect("GPU required");
+        assert!(
+            matches!(gpu.arch.as_str(), "gfx1100" | "gfx1151"),
+            "Q4 FA2 oracle requires gfx1100/gfx1151, got {}",
+            gpu.arch
+        );
+        ensure_q4_kernels(&mut gpu).expect("scalar Q4 kernels");
+        let planes = Q4Fa2Planes::new(&mut gpu, 1024);
+        let scratch = Q4Fa2Scratch::new(&mut gpu);
+        let scalar_out = gpu
+            .alloc_tensor(&[Q4_FA2_HEADS, Q4_FA2_DIM], DType::F32)
+            .unwrap();
+        let host_q = (0..Q4_FA2_HEADS * Q4_FA2_DIM)
+            .map(|i| ((i * 613 + 31) % 1021) as f32 / 510.5 - 1.0)
+            .collect::<Vec<_>>();
+        let host_rel = (0..Q4_FA2_HEADS * Q4_FA2_NREL)
+            .map(|i| ((i * 37 + 11) % 101) as f32 / 50.0 - 1.0)
+            .collect::<Vec<_>>();
+        let host_table = (0..Q4_FA2_NREL * Q4_FA2_EXTENT)
+            .map(|i| ((i * 17 + 7) % 127) as f32 / 127.0 - 0.5)
+            .collect::<Vec<_>>();
+        let host_sink = (0..Q4_FA2_HEADS)
+            .map(|h| ((h * 29 + 3) % 101) as f32 / 50.0 - 1.0)
+            .collect::<Vec<_>>();
+        let q = gpu
+            .upload_f32(&host_q, &[Q4_FA2_HEADS, Q4_FA2_DIM])
+            .unwrap();
+        let rel = gpu
+            .upload_f32(&host_rel, &[Q4_FA2_HEADS, Q4_FA2_NREL])
+            .unwrap();
+        let table = gpu
+            .upload_f32(&host_table, &[Q4_FA2_NREL, Q4_FA2_EXTENT])
+            .unwrap();
+        let sink = gpu.upload_f32(&host_sink, &[Q4_FA2_HEADS]).unwrap();
+
+        let mut cases = vec![
+            (
+                "kt-tail",
+                65usize,
+                2usize,
+                (0..65).map(|v| v as i32).collect::<Vec<_>>(),
+            ),
+            (
+                "reversed",
+                257,
+                8,
+                (0..257).rev().map(|v| v as i32).collect::<Vec<_>>(),
+            ),
+            (
+                "pre-wrap-1023",
+                1023,
+                8,
+                (0..1023).map(|v| v as i32).collect::<Vec<_>>(),
+            ),
+            (
+                "wrap-1024",
+                1024,
+                8,
+                (0..1024).map(|v| v as i32).collect::<Vec<_>>(),
+            ),
+            (
+                "post-wrap-1024",
+                1024,
+                8,
+                (1..=1024).map(|v| (v % 1024) as i32).collect::<Vec<_>>(),
+            ),
+        ];
+        let mut bad = (0..65).map(|v| v as i32).collect::<Vec<_>>();
+        bad[0] = -1;
+        bad[31] = 1024;
+        bad[32] = i32::MAX;
+        bad[64] = -7;
+        cases.push(("bad-slots", 65, 2, bad));
+        cases.push(("all-invalid", 33, 2, vec![-1; 33]));
+        cases.push(("empty-splits", 1, 32, vec![0]));
+
+        let mut worst = 0.0f32;
+        for (i, (name, n, splits, slots)) in cases.iter().enumerate() {
+            let dists = (0..*n).rev().map(|v| v as i32).collect::<Vec<_>>();
+            let d_slots = raw_i32(&gpu, slots);
+            let d_dists = raw_i32(&gpu, &dists);
+            let bias = q4_fa2_bias(&mut gpu, &rel, &table, &sink, &d_dists, *n);
+            let scalar = q4_fa2_scalar(&mut gpu, &planes, &q, &bias, &d_slots, &scalar_out, *n);
+            let rows = q4_fa2_rows(
+                &mut gpu,
+                &planes,
+                &q,
+                &bias,
+                &d_slots,
+                &scratch,
+                *n,
+                *splits,
+                0x9400_0000 + i as u32 * 2,
+            );
+            let relb = q4_fa2_relb(
+                &mut gpu,
+                &planes,
+                &q,
+                &rel,
+                &table,
+                &sink,
+                &d_dists,
+                &d_slots,
+                &scratch,
+                *n,
+                *splits,
+                0x9400_0001 + i as u32 * 2,
+            );
+            assert_eq!(rows.0, relb.0, "{name}: Rows vs RELB out");
+            assert_eq!(rows.1, relb.1, "{name}: Rows vs RELB lse");
+            assert_eq!(rows.2, relb.2, "{name}: Rows vs RELB oacc");
+            let case_worst = q4_fa2_assert_close(name, &rows.0, &scalar);
+            worst = worst.max(case_worst);
+            q4_fa2_check_empty_splits(name, *n, *splits, &rows.1, &rows.2);
+            if *name == "bad-slots" {
+                q4_fa2_check_neutral_record("bad-slot all-invalid partition", 1, &rows.1, &rows.2);
+            }
+            if *name == "all-invalid" {
+                q4_fa2_check_neutral_record("all-invalid live partition", 0, &rows.1, &rows.2);
+                assert!(rows.0.iter().all(|&v| v == 0.0), "all-invalid sink");
+            }
+            eprintln!("Q4 FA2 map {name}: n={n} splits={splits} worst={case_worst:.3e}");
+            for t in [d_slots, d_dists, bias] {
+                gpu.free_tensor(t).unwrap();
+            }
+        }
+
+        for pos_value in [1022usize, 1023, 1024, 2047] {
+            let n = (pos_value + 1).min(1024);
+            let start = pos_value + 1 - n;
+            let slots = (0..n)
+                .map(|j| ((start + j) % 1024) as i32)
+                .collect::<Vec<_>>();
+            let dists = (0..n).rev().map(|v| v as i32).collect::<Vec<_>>();
+            let d_slots = raw_i32(&gpu, &slots);
+            let d_dists = raw_i32(&gpu, &dists);
+            let bias = q4_fa2_bias(&mut gpu, &rel, &table, &sink, &d_dists, n);
+            let scalar = q4_fa2_scalar(&mut gpu, &planes, &q, &bias, &d_slots, &scalar_out, n);
+            let mut pos_bytes = vec![0xabu8; 16];
+            pos_bytes[..4].copy_from_slice(&(pos_value as u32).to_le_bytes());
+            let d_pos = gpu.upload_raw(&pos_bytes, &[pos_bytes.len()]).unwrap();
+            let cap = Q4_FA2_MAX_SPLITS;
+            let pos = q4_fa2_pos(
+                &mut gpu,
+                &planes,
+                &q,
+                &rel,
+                &table,
+                &sink,
+                &d_pos,
+                &scratch,
+                cap,
+                0x9500_0000 + pos_value as u32,
+            );
+            let case_worst = q4_fa2_assert_close("POS", &pos.0, &scalar);
+            worst = worst.max(case_worst);
+            let live = inkling2_attn_fa2_splits(n);
+            assert_eq!(
+                pos.1[live * Q4_FA2_HEADS..]
+                    .iter()
+                    .map(|v| v.to_bits())
+                    .collect::<Vec<_>>(),
+                pos.3[live * Q4_FA2_HEADS..]
+                    .iter()
+                    .map(|v| v.to_bits())
+                    .collect::<Vec<_>>()
+            );
+            assert_eq!(
+                pos.2[live * Q4_FA2_HEADS * Q4_FA2_DIM..]
+                    .iter()
+                    .map(|v| v.to_bits())
+                    .collect::<Vec<_>>(),
+                pos.4[live * Q4_FA2_HEADS * Q4_FA2_DIM..]
+                    .iter()
+                    .map(|v| v.to_bits())
+                    .collect::<Vec<_>>()
+            );
+            eprintln!("Q4 FA2 POS pos={pos_value} n={n} live={live} worst={case_worst:.3e}");
+            for t in [d_slots, d_dists, bias, d_pos] {
+                gpu.free_tensor(t).unwrap();
+            }
+        }
+        eprintln!("Q4 FA2 vs scalar Q4: PASS worst={worst:.3e} bar={Q4_FA2_BAR:.3e}");
+
+        for t in [scalar_out, q, rel, table, sink] {
+            gpu.free_tensor(t).unwrap();
+        }
+        scratch.free(&mut gpu);
+        planes.free(&mut gpu);
+    }
+
+    fn q4_fa2_median_us(samples: &[f64]) -> f64 {
+        let mut sorted = samples.to_vec();
+        sorted.sort_by(f64::total_cmp);
+        let mid = sorted.len() / 2;
+        if sorted.len().is_multiple_of(2) {
+            (sorted[mid - 1] + sorted[mid]) / 2.0
+        } else {
+            sorted[mid]
+        }
+    }
+
+    #[test]
+    #[ignore = "requires gfx1100 or gfx1151 and the HIP toolchain (diagnostic timing)"]
+    fn gpu_q4_fa2_fill_dequant_timing() {
+        use rdna_compute::inkling2_attention::{
+            INKLING2_ATTN_FA2_Q4_KT64_GFX11_FILL_BENCH,
+            INKLING2_ATTN_FA2_Q4_KT64_GFX11_FILL_BENCH_HIP_SRC,
+            INKLING2_ATTN_FA2_Q4_KT64_GFX11_FILL_BENCH_MODULE,
+        };
+
+        let mut gpu = Gpu::init().expect("GPU required");
+        assert!(
+            matches!(gpu.arch.as_str(), "gfx1100" | "gfx1151"),
+            "Q4 fill timing requires gfx1100/gfx1151, got {}",
+            gpu.arch
+        );
+        gpu.ensure_kernel_public(
+            INKLING2_ATTN_FA2_Q4_KT64_GFX11_FILL_BENCH_MODULE,
+            INKLING2_ATTN_FA2_Q4_KT64_GFX11_FILL_BENCH_HIP_SRC,
+            INKLING2_ATTN_FA2_Q4_KT64_GFX11_FILL_BENCH,
+        )
+        .expect("Q4 fill bench kernel");
+        let rows = 4096usize;
+        let planes = Q4Fa2Planes::new(&mut gpu, rows);
+        for n in [256usize, 512, 1024, 4096] {
+            let tiles = n.div_ceil(64);
+            let out_len = tiles * Q4_FA2_KV_HEADS * 128;
+            let out = gpu.alloc_tensor(&[out_len], DType::F32).unwrap();
+            let launch = |gpu: &mut Gpu| {
+                let mut b = hip_bridge::KernargBlob::new();
+                for t in planes.k.iter().chain(planes.v.iter()) {
+                    b.push_ptr(t.buf.as_ptr());
+                }
+                b.push_ptr(out.buf.as_ptr());
+                b.push_i32(n as i32);
+                b.push_i32(rows as i32);
+                b.pad_to(16);
+                gpu.launch_kernel_blob(
+                    INKLING2_ATTN_FA2_Q4_KT64_GFX11_FILL_BENCH,
+                    [tiles as u32, Q4_FA2_KV_HEADS as u32, 1],
+                    [128, 1, 1],
+                    0,
+                    b.as_mut_slice(),
+                )
+                .expect("Q4 fill bench launch");
+            };
+            for _ in 0..5 {
+                launch(&mut gpu);
+            }
+            gpu.hip.device_synchronize().expect("warmup sync");
+            let mut samples = Vec::with_capacity(32);
+            for _ in 0..32 {
+                let start = std::time::Instant::now();
+                launch(&mut gpu);
+                gpu.hip.device_synchronize().expect("timing sync");
+                samples.push(start.elapsed().as_secs_f64() * 1e6);
+            }
+            let median = q4_fa2_median_us(&samples);
+            let min = samples.iter().copied().fold(f64::INFINITY, f64::min);
+            let max = samples.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+            let raw = samples
+                .iter()
+                .map(|v| format!("{v:.3}"))
+                .collect::<Vec<_>>()
+                .join(",");
+            eprintln!(
+                "q4_fill_dequant arch={} n_kv={n} tiles={tiles} timing=fill+lds+consume+one_sync warmup=5 samples=32 median_us={median:.3} min_us={min:.3} max_us={max:.3} raw=[{raw}]",
+                gpu.arch
+            );
+            gpu.free_tensor(out).unwrap();
+        }
+        planes.free(&mut gpu);
     }
 
     #[test]

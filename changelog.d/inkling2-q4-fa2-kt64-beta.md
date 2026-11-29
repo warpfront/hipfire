@@ -1,0 +1,3 @@
+### Developer: Inkling-2-Mini gfx11 Q4 KT64 FA2 decode lever
+
+- **Added a separate developer-only Q4 HFQ4-G128 KT64 partial + merge family for gfx1100/gfx1151.** It keeps the incumbent H24/KV8/D128/GQA3 fragment, hi/lo, split-table, sink and POS contracts, dequantizes each packed 72-byte K/V record once per KV head/tile with scalar-Q4 F32-affine/F16-cast precision, and masks bad mapped physical slots without reading either plane. Direct Rows/RELB/POS launchers use strict Raw/logical/physical admission; product host/default dispatch is unchanged and non-F16 attention remains eager scalar. Added CPU contract/admission tests plus ignored scalar-Q4 parity and fill/dequant timing hooks. No GPU result or performance claim is made here.
