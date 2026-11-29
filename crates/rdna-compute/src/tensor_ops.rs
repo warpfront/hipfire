@@ -17812,7 +17812,7 @@ mod tests {
                             eager == read(&mut gpu),
                             "{label} position {position}: replayed bytes differ from eager"
                         );
-                        if position == last {
+                        if position == compress {
                             poison(&mut gpu);
                             gpu.replay_recorded_hip_prefix_at(launches.len(), position)
                                 .expect("full-grid replay");
@@ -17837,7 +17837,7 @@ mod tests {
         if !gpu.arch_caps.is_gfx1151() || !gpu.arch_caps.has_qwen4_parallel_qsa_gdn() {
             return;
         }
-        let shape_blocks = 131_072;
+        let shape_blocks = 131_073;
         let compress = 4;
         let mut keys = vec![0.0; 257 * 128];
         keys[256 * 128] = 1.0;
@@ -17862,6 +17862,7 @@ mod tests {
             shape_blocks,
         };
         reserve_qsa_bf16_split_scratch(&mut gpu, DType::F32, shape_blocks).expect("reserve");
+        assert_eq!(gpu.scratch.qsa_select_scores_bytes, 134_221_824);
         gpu.replay =
             crate::replay::ReplayController::new_armed(crate::replay::ReplayBackendRequest::Auto);
         gpu.replay.begin_capture().expect("open recording");

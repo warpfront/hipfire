@@ -2171,6 +2171,7 @@ impl Qwen4Bundle {
         Ok(())
     }
     /// Attach the reusable native MTP head and its bounded GPU state.
+    /// `max_seq` must not exceed the trunk's allocated capacity.
     pub fn attach_mtp(&mut self, gpu: &mut Gpu, max_seq: usize) -> Result<(), BundleError> {
         self.ep_refuse("native MTP")?;
         Self::require_mtp_head(self.config.profile.id(), self.weights.mtp.is_some())?;
@@ -2179,6 +2180,7 @@ impl Qwen4Bundle {
                 "Qwen4 MTP resources are already attached".to_string(),
             ));
         }
+        Self::require_mtp_context_fits(max_seq, self.state.max_seq_len)?;
         // Read once per load, like the other D2 knobs. The head follows the
         // trunk's D2 verdict (`split_layers` is the trunk's armed set only:
         // the head executor never enters `forward.moe`).
@@ -2423,6 +2425,16 @@ impl Qwen4Bundle {
                 profile: profile.to_string(),
             })
         }
+    }
+
+    fn require_mtp_context_fits(max_seq: usize, trunk_capacity: usize) -> Result<(), BundleError> {
+        // The head shares the trunk's selector scratch reserve.
+        if max_seq > trunk_capacity {
+            return Err(BundleError::Config(format!(
+                "MTP max_seq {max_seq} exceeds trunk capacity {trunk_capacity}"
+            )));
+        }
+        Ok(())
     }
 
     pub(crate) fn ensure_spec_hidden(
@@ -8185,6 +8197,17 @@ mod tests {
             }
             other => panic!("expected NoMtpHead, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn mtp_attach_rejects_context_larger_than_trunk() {
+        let trunk_capacity = 32_768;
+        for max_seq in [1, trunk_capacity] {
+            Qwen4Bundle::require_mtp_context_fits(max_seq, trunk_capacity).unwrap();
+        }
+        let error = Qwen4Bundle::require_mtp_context_fits(trunk_capacity + 1, trunk_capacity)
+            .expect_err("head must fit the trunk reserve");
+        assert!(matches!(error, BundleError::Config(_)));
     }
 
     #[test]
