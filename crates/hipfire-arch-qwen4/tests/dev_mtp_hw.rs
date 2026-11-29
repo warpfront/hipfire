@@ -34,8 +34,9 @@
 
 #![cfg(feature = "qwen4-dev-profiles")]
 
+use hipfire_arch_qwen4::artifact::admit_hfqm_artifact_on;
 use hipfire_arch_qwen4::bundle::Qwen4Bundle;
-use hipfire_arch_qwen4::{admit_hfqm_artifact, Qwen4KvBackend};
+use hipfire_arch_qwen4::Qwen4KvBackend;
 use hipfire_runtime::device_mesh::DeviceMesh;
 use hipfire_runtime::hfq::{HfqFile, HfqModelSource};
 use hipfire_runtime::model_source::SourcePayload;
@@ -89,7 +90,18 @@ fn load_dev(attach_forward: bool) -> Result<Loaded, String> {
     let mut gpu = Gpu::init().map_err(|e| format!("gpu: {e:?}"))?;
     let path = env_path(ARTIFACT_ENV);
     let mut hfq = HfqFile::open(&path).map_err(|e| format!("open: {e:?}"))?;
-    let receipt = admit_hfqm_artifact(&hfq).map_err(|e| format!("admission: {e}"))?;
+    use hipfire_runtime::ple_sidecar::{attach_validation_ple_rows, PLE_BASE_MARKER_KEY};
+    let metadata: Value = serde_json::from_str(&hfq.metadata_json).map_err(|e| e.to_string())?;
+    if metadata.get(PLE_BASE_MARKER_KEY).is_some() {
+        attach_validation_ple_rows(
+            &mut hfq,
+            &path,
+            hipfire_config::memory::PleFormatRequest::Auto,
+            &gpu.arch,
+        )?;
+    }
+    let receipt =
+        admit_hfqm_artifact_on(&hfq, Some(&gpu.arch)).map_err(|e| format!("admission: {e}"))?;
     // The executor admission the loader runs before weight fulfillment.
     hipfire_arch_qwen4::bundle::admit_executable_profile(&receipt.config)
         .map_err(|e| format!("executor admission: {e}"))?;
@@ -114,6 +126,13 @@ fn load_dev(attach_forward: bool) -> Result<Loaded, String> {
         &mut gpu,
         expected,
         |entry| {
+            if let Some(payload) = hipfire_arch_qwen4::expert_arena::recipe_arena_payload(
+                &source,
+                receipt.recipe(),
+                entry,
+            ) {
+                return payload;
+            }
             source
                 .tensor_range(&entry.name)
                 .map_err(|e| e.to_string())?
@@ -143,7 +162,7 @@ fn load_dev(attach_forward: bool) -> Result<Loaded, String> {
     };
     let backend = Qwen4KvBackend::automatic(&gpu);
     let recipe = receipt.recipe().clone();
-    let mut bundle = Qwen4Bundle::assemble_with_metadata(
+    let mut bundle = Qwen4Bundle::assemble_with_ple_rows(
         receipt.config,
         &recipe,
         transaction,
@@ -151,8 +170,10 @@ fn load_dev(attach_forward: bool) -> Result<Loaded, String> {
         &mut gpu,
         max_seq,
         receipt.ple,
+        receipt.ple_rows,
         state_format,
         backend,
+        None,
     )
     .map_err(|e| format!("assemble: {e}"))?;
     if attach_forward {
@@ -453,6 +474,27 @@ impl Drop for Report {
 }
 
 // ------------------------------------------------------------------- tests
+
+#[test]
+#[ignore = "needs a HIP GPU and HIPFIRE_QWEN4_DEV_ARTIFACT with an MTP head"]
+fn dev_mtp_attach_uses_allocated_trunk_capacity() {
+    let mut loaded = load_dev(true).unwrap_or_else(|error| panic!("load: {error}"));
+    let max_seq = loaded.max_seq;
+    let oversized = max_seq + 1;
+    loaded.bundle.state.max_seq_len = oversized;
+    let rejected = loaded.bundle.attach_mtp(&mut loaded.gpu, oversized);
+    loaded.bundle.state.max_seq_len = max_seq;
+    let error = rejected.expect_err("the public state field cannot extend the allocation");
+    assert_eq!(
+        error.to_string(),
+        format!("Qwen4 bundle config: MTP max_seq {oversized} exceeds trunk capacity {max_seq}")
+    );
+    loaded
+        .bundle
+        .attach_mtp(&mut loaded.gpu, max_seq)
+        .expect("a rejected request leaves the bundle ready to attach");
+    loaded.free();
+}
 
 /// The head's logits (and diagnostics) over the S0 step-0 rows.
 #[test]

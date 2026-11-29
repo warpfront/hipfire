@@ -173,6 +173,7 @@ pub struct Qwen4Bundle {
     pub config: Qwen4Config,
     pub weights: Qwen4Weights,
     pub state: Qwen4State,
+    allocated_max_seq: usize,
     /// Resident image tower; absent when vision is disabled or no sidecar was admitted.
     pub vision: Option<(
         crate::vision::Qwen4VisionConfig,
@@ -1034,6 +1035,7 @@ impl Qwen4Bundle {
             config,
             weights,
             state,
+            allocated_max_seq: max_seq_len,
             vision: None,
             image_context: None,
             ple,
@@ -2180,7 +2182,7 @@ impl Qwen4Bundle {
                 "Qwen4 MTP resources are already attached".to_string(),
             ));
         }
-        Self::require_mtp_context_fits(max_seq, self.state.max_seq_len)?;
+        Self::require_mtp_context_fits(max_seq, self.allocated_max_seq)?;
         // Read once per load, like the other D2 knobs. The head follows the
         // trunk's D2 verdict (`split_layers` is the trunk's armed set only:
         // the head executor never enters `forward.moe`).
