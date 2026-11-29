@@ -389,7 +389,7 @@ pub fn build_inkling2_speculator(
             hipfire_arch_inkling2::spec_target::attach_copy_window(bundle, gpu)?;
             Some(hipfire_runtime::copy_lane::CopyLane::new(
                 triple,
-                hipfire_runtime::copy_lane::COPY_LANE_MAX_ROWS,
+                hipfire_runtime::copy_lane::COPY_LANE_WINDOW_ROWS,
             )?)
         }
     };

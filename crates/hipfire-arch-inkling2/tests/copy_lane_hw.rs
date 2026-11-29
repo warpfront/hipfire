@@ -43,7 +43,7 @@ use hipfire_arch_inkling2::copy_body::CopyOnlyBody;
 use hipfire_arch_inkling2::dspark_body::TAP_ROW;
 use hipfire_arch_inkling2::forward_plain_ar_gpu_taps;
 use hipfire_arch_inkling2::spec_target::{attach_copy_window, BundleTapForward, InklingSpecTarget};
-use hipfire_runtime::copy_lane::{CopyLane, COPY_LANE_MAX_ROWS};
+use hipfire_runtime::copy_lane::{CopyLane, COPY_LANE_WINDOW_ROWS};
 use hipfire_runtime::dspark_core::new_dspark_committed_drafter;
 use hipfire_runtime::spec::{
     accept_greedy_prefix, MtpDrafter, PrefillOutcome, SpecRequestConfig, SpecTapSink, SpecTarget,
@@ -56,7 +56,7 @@ const EOS: u32 = 200006;
 /// One-row continuation rows compared after a window resolves.
 const CONT: usize = 9;
 /// Reference chain length past the entry (window rows + continuation).
-const CHAIN: usize = COPY_LANE_MAX_ROWS + CONT + 2;
+const CHAIN: usize = COPY_LANE_WINDOW_ROWS + CONT + 2;
 
 type Target = InklingSpecTarget<BundleTapForward>;
 
@@ -208,10 +208,10 @@ fn window_case(
     }
     let mut target = enter(b, gpu, p);
     let mut scratch = target
-        .new_spec_scratch(gpu, COPY_LANE_MAX_ROWS)
+        .new_spec_scratch(gpu, COPY_LANE_WINDOW_ROWS)
         .expect("scratch");
     let capture = gpu
-        .alloc_tensor(&[COPY_LANE_MAX_ROWS * TAP_ROW], DType::F32)
+        .alloc_tensor(&[COPY_LANE_WINDOW_ROWS * TAP_ROW], DType::F32)
         .expect("capture");
     let mut diff: Option<String> = None;
     let mut note = |d: String| {
@@ -426,7 +426,7 @@ fn route_run(
     let max_seq = b.gpu_state.as_ref().unwrap().max_seq;
     let mut drafter = new_dspark_committed_drafter(Box::new(CopyOnlyBody::new(max_seq)), max_seq);
     if lane_on {
-        let lane = CopyLane::new((5, 1, 63), COPY_LANE_MAX_ROWS).expect("lane");
+        let lane = CopyLane::new((5, 1, 63), COPY_LANE_WINDOW_ROWS).expect("lane");
         drafter = drafter.with_copy_lane(lane).expect("lane on the body");
     }
     let mut target = InklingSpecTarget::new(BundleTapForward::new(Box::new(b)));
@@ -450,7 +450,7 @@ fn route_run(
                 position,
                 seed,
                 &emitted,
-                COPY_LANE_MAX_ROWS - 1,
+                COPY_LANE_WINDOW_ROWS - 1,
                 EOS,
                 None,
             )

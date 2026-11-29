@@ -25,14 +25,14 @@
 //!   the history and every key table exactly as if it had never been proposed
 //!   ([`MtpCopyContext::propose`] never writes, and the next proposal indexes
 //!   the emitted tokens only).
-//! * **Width.** A copy window is at most [`COPY_LANE_MAX_ROWS`] rows (seed +
+//! * **Width.** A copy window is at most [`COPY_LANE_WINDOW_ROWS`] rows (seed +
 //!   up to 7 candidates), the widest the exact batched verify window serves.
 
 use crate::ngram_mod::{MtpCopyContext, NgramModConfig};
 
 /// Rows of the widest copy window: the exact batched verify window's limit
 /// (`hipfire_arch_inkling2::spec_target::verify_window::MAX_WINDOW_ROWS`).
-pub const COPY_LANE_MAX_ROWS: usize = 8;
+pub const COPY_LANE_WINDOW_ROWS: usize = 8;
 
 /// Smallest and largest key-table capacity (u32 slots across all key lengths)
 /// a request's index is sized to.
@@ -71,11 +71,11 @@ pub struct CopyLane {
 
 impl CopyLane {
     /// A lane for the copy triple `(n_match, n_min, n_max)` taking at most
-    /// `max_rows - 1` candidates per window (`2..=`[`COPY_LANE_MAX_ROWS`]).
+    /// `max_rows - 1` candidates per window (`2..=`[`COPY_LANE_WINDOW_ROWS`]).
     pub fn new(triple: (usize, usize, usize), max_rows: usize) -> Result<Self, String> {
-        if !(2..=COPY_LANE_MAX_ROWS).contains(&max_rows) {
+        if !(2..=COPY_LANE_WINDOW_ROWS).contains(&max_rows) {
             return Err(format!(
-                "copy lane: {max_rows} window rows outside 2..={COPY_LANE_MAX_ROWS}"
+                "copy lane: {max_rows} window rows outside 2..={COPY_LANE_WINDOW_ROWS}"
             ));
         }
         let config = NgramModConfig {
@@ -163,7 +163,7 @@ mod tests {
     use super::*;
 
     fn lane() -> CopyLane {
-        CopyLane::new((5, 1, 63), COPY_LANE_MAX_ROWS).unwrap()
+        CopyLane::new((5, 1, 63), COPY_LANE_WINDOW_ROWS).unwrap()
     }
 
     /// A prompt with a long repeated span: `[a b c ..]` twice.
@@ -202,7 +202,7 @@ mod tests {
         let narrow = CopyLane::new((5, 1, 63), 3).unwrap();
         assert_eq!(narrow.max_candidates(), 2);
         assert!(CopyLane::new((5, 1, 63), 1).is_err());
-        assert!(CopyLane::new((5, 1, 63), COPY_LANE_MAX_ROWS + 1).is_err());
+        assert!(CopyLane::new((5, 1, 63), COPY_LANE_WINDOW_ROWS + 1).is_err());
         assert!(CopyLane::new((5, 64, 63), 8).is_err(), "n_min > n_max");
     }
 
