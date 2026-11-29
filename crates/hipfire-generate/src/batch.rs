@@ -506,6 +506,9 @@ pub(crate) fn drain_qwen_batch_inbox(
                         barrier = Some(daemon_regular_with_admission(json, None));
                         break;
                     };
+                    // A new generate: a reused (id, attempt) inherits no earlier
+                    // request's fallback, also on its pre-admission cancel below.
+                    hipfire_runtime::semantic::begin_fallback();
                     if batch_check_abort(&id, attempt_id, admission) {
                         let _scope =
                             BatchAttemptScope::enter_for_generation(&id, attempt_id, admission);

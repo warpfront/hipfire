@@ -198,7 +198,10 @@ A run passes when all of these hold:
 - **Loop:** every done envelope carries `loop` once an arm emits it at all;
   the value is `legacy` or the arm's own. With `expect_engine`, every
   engine-arm done envelope is `engine`. A pre-engine binary emits no `loop`
-  and passes.
+  and passes. When the engine arm's load ack declares an engine route
+  (`engine.ar` or `engine.verify` with `engine: true`), every engine-arm
+  `legacy` done must carry `fallback`; a pre-admission cancel (aborted, 0
+  completion tokens) is exempt.
 - **Isolation:** within each arm, `isolation` gives `cold`'s tokens and ids
   when it prefilled cold or restored the whole prompt. A partial prefix reuse
   is not token-exact with a cold prefill (see Concurrency), so it is
