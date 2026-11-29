@@ -2604,9 +2604,10 @@ mod tests {
     fn q8_kv_state_bytes_is_one_1088_byte_plane_per_visit_and_side() {
         let cfg = Inkling2Config::from_metadata_json(crate::TEST_METADATA).unwrap();
         assert_eq!(INKLING2_Q8_ROW_BYTES, 1088);
+        // Packed up to 1 MiB, whole 2 MiB granules past it.
         let granule = 2u64 << 20;
         let up = |b: u64| {
-            if b >= granule {
+            if b > 1 << 20 {
                 b.next_multiple_of(granule)
             } else {
                 b
