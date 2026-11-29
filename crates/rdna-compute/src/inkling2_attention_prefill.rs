@@ -65,6 +65,18 @@ pub const INKLING2_ATTN_PREFILL_Q4_GFX1100_MODULE: &str = "inkling2_attention_pr
 pub const INKLING2_ATTN_PREFILL_Q4_GFX1100_HIP_SRC: &str =
     include_str!("../../../kernels/src/inkling2_attn_fa2_prefill_q4.gfx1100.hip");
 pub const INKLING2_ATTN_PREFILL_Q4_GFX1100_SYMBOL: &str = "inkling2_attn_fa2_prefill_q4_gfx1100";
+/// Developer-only packed fwht4/lloyd4 gfx1100 module, source and symbol. The
+/// kernel file uses `TURBO_C4` without including it (the runtime hipcc has no
+/// `-I kernels/src`); the launcher prepends `turbo_common.h`, the
+/// `kernels.rs` concat pattern for turbo-family sources.
+pub const INKLING2_ATTN_PREFILL_FWHT4_GFX1100_MODULE: &str =
+    "inkling2_attention_prefill_fwht4_gfx1100";
+pub const INKLING2_ATTN_PREFILL_FWHT4_GFX1100_HIP_SRC: &str = concat!(
+    include_str!("../../../kernels/src/turbo_common.h"),
+    include_str!("../../../kernels/src/inkling2_attn_fa2_prefill_fwht4.gfx1100.hip"),
+);
+pub const INKLING2_ATTN_PREFILL_FWHT4_GFX1100_SYMBOL: &str =
+    "inkling2_attn_fa2_prefill_fwht4_gfx1100";
 /// gfx1201 symbol.
 pub const INKLING2_ATTN_PREFILL_GFX1201_SYMBOL: &str = "inkling2_attn_fa2_prefill_gfx1201";
 
@@ -525,6 +537,8 @@ enum Fa2KvKind {
     Q8,
     /// Developer-only packed HFQ4-G128 (72-byte records), exact gfx1100.
     PackedQ4,
+    /// Developer-only packed fwht4/lloyd4 (68-byte records), exact gfx1100.
+    PackedFwht4,
 }
 
 impl Gpu {
@@ -549,6 +563,26 @@ impl Gpu {
             ));
         }
         self.inkling2_attn_prefill_fa2_impl(a, Fa2KvKind::PackedQ4)
+    }
+
+    /// Developer-only packed-fwht4 blocked prefill attention on exact gfx1100.
+    /// K/V hold 68-byte records (`cnorm` + 64 nibbles); Q arrives already
+    /// FWHT-rotated and the output stays in rotated space (the caller runs
+    /// the Q pre-convert / O post-invert around this launch).
+    pub fn inkling2_attn_prefill_fa2_fwht4(
+        &mut self,
+        a: &Inkling2PrefillAttn<'_>,
+    ) -> HipResult<()> {
+        if !self.arch_caps.is_gfx1100() {
+            return Err(HipError::new(
+                0,
+                &format!(
+                    "inkling2_attn_prefill_fa2_fwht4: gfx1100 only, not {}",
+                    self.arch
+                ),
+            ));
+        }
+        self.inkling2_attn_prefill_fa2_impl(a, Fa2KvKind::PackedFwht4)
     }
 
     /// Q8_0 K/V reader of [`Self::inkling2_attn_prefill_fa2`]: the same kernel
@@ -584,6 +618,7 @@ impl Gpu {
                         Fa2KvKind::F16 => "",
                         Fa2KvKind::Q8 => "_q8",
                         Fa2KvKind::PackedQ4 => "_q4",
+                        Fa2KvKind::PackedFwht4 => "_fwht4",
                     }
                 ),
             ))
@@ -600,6 +635,11 @@ impl Gpu {
                 INKLING2_ATTN_PREFILL_Q4_GFX1100_MODULE,
                 INKLING2_ATTN_PREFILL_Q4_GFX1100_HIP_SRC,
                 INKLING2_ATTN_PREFILL_Q4_GFX1100_SYMBOL,
+            ),
+            Fa2KvKind::PackedFwht4 => (
+                INKLING2_ATTN_PREFILL_FWHT4_GFX1100_MODULE,
+                INKLING2_ATTN_PREFILL_FWHT4_GFX1100_HIP_SRC,
+                INKLING2_ATTN_PREFILL_FWHT4_GFX1100_SYMBOL,
             ),
             _ => match (gfx11, kind == Fa2KvKind::Q8) {
                 (false, false) => (
@@ -662,6 +702,7 @@ impl Gpu {
                 a.rows * INKLING2_Q8_ROW_BYTES,
             ),
             Fa2KvKind::PackedQ4 => (a.ring_rows * 72, kvh * a.rows * 72),
+            Fa2KvKind::PackedFwht4 => (a.ring_rows * 68, kvh * a.rows * 68),
             Fa2KvKind::F16 => (a.ring_rows * d * 2, kvh * plane),
         };
         if f32_len(a.q) < a.rows * h * d
@@ -692,6 +733,7 @@ impl Gpu {
         let stage_stride = match kind {
             Fa2KvKind::Q8 => INKLING2_Q8_HEAD_STRIDE,
             Fa2KvKind::PackedQ4 => a.rows * 72,
+            Fa2KvKind::PackedFwht4 => a.rows * 68,
             Fa2KvKind::F16 => plane,
         };
         let stage = |t: &GpuTensor| {
@@ -783,6 +825,28 @@ mod tests {
         );
         assert!(src.contains("row[8+c*4+(i>>1)]"));
         assert!(src.contains("* 72"));
+        assert!(!src.contains("136"));
+    }
+
+    /// The gfx1100 packed-fwht4 source keeps the Q4 schedule with a
+    /// `cnorm * TURBO_C4` loader on 68-byte records: the symbol exists, the
+    /// nibble addressing and the 68-byte stride are present, the centroid
+    /// table comes from the prepended `turbo_common.h`, and no Q4 72-byte
+    /// stride or affine scale/zero remains.
+    #[test]
+    fn fwht4_gfx1100_source_contract() {
+        let src = INKLING2_ATTN_PREFILL_FWHT4_GFX1100_HIP_SRC;
+        assert!(src.contains("inkling2_attn_fa2_prefill_fwht4_gfx1100"));
+        assert_eq!(
+            INKLING2_ATTN_PREFILL_FWHT4_GFX1100_SYMBOL,
+            "inkling2_attn_fa2_prefill_fwht4_gfx1100"
+        );
+        assert!(src.contains("row[4+c*4+(i>>1)]"));
+        assert!(src.contains("* 68"));
+        assert!(src.contains("cnorm * TURBO_C4[q]"));
+        assert!(src.contains("TURBO_C4[16]"));
+        assert!(!src.contains("row[8+c*4+(i>>1)]"));
+        assert!(!src.contains("* 72"));
         assert!(!src.contains("136"));
     }
 }
