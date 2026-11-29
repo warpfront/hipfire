@@ -356,7 +356,7 @@ fn load_f32(
         qt => {
             return Err(format!(
                 "inkling2: expected F16/F32/Q8 keep for {name}, got qt={qt}"
-            ));
+            ))
         }
     };
     let want: usize = shape.iter().product();
@@ -900,10 +900,8 @@ impl VramSummary {
                 Self::gib(p.working_set_bytes),
                 p.rows,
                 crate::gpu_prefill::PREFILL_BLOCK_RUNGS,
-                p.budget_bytes.map_or("unknown".to_string(), |b| format!(
-                    "{:.3} GiB",
-                    Self::gib(b)
-                )),
+                p.budget_bytes
+                    .map_or("unknown".to_string(), |b| format!("{:.3} GiB", Self::gib(b))),
             ),
             None => String::new(),
         };

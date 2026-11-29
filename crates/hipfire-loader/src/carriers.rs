@@ -4,14 +4,14 @@
 //! Per-arch carrier structs with object-safe [`Carrier`] impls.
 //! Each carrier owns its full load path (HFQ + safetensors-dir).
 
-use crate::Carrier;
 use crate::spec_build::Qwen35SlotGuard;
+use crate::Carrier;
 use crate::{
-    LoadedModel, SRC_DIR_JINJA, SRC_DIR_TOKENIZER_CONFIG, finish_qwen35_load,
-    resolve_chat_template, resolve_chat_template_overrides,
+    finish_qwen35_load, resolve_chat_template, resolve_chat_template_overrides, LoadedModel,
+    SRC_DIR_JINJA, SRC_DIR_TOKENIZER_CONFIG,
 };
 use hipfire_arch_inkling2;
-use hipfire_arch_minimax::{MiniMaxState, config_from_safetensors, load_weights_from_safetensors};
+use hipfire_arch_minimax::{config_from_safetensors, load_weights_from_safetensors, MiniMaxState};
 use hipfire_runtime::device_mesh::DeviceMesh;
 use hipfire_runtime::hfq::HfqModelSource;
 use hipfire_runtime::kv_backend::KvBackend;
@@ -19,7 +19,7 @@ use hipfire_runtime::llama::KvCacheExt;
 use hipfire_runtime::loader_api::{LoadCtx, ModelSource, SpecLoadCfg};
 use hipfire_runtime::model_source::ModelSource as _;
 use hipfire_runtime::spec::{InPlaceGuard, SpecEmit, SpecEmitCtx, SpecTargetGuard};
-use hipfire_runtime::weight_store::{WeightOrigin, fulfill_manifest_from_payloads};
+use hipfire_runtime::weight_store::{fulfill_manifest_from_payloads, WeightOrigin};
 use std::any::Any;
 
 // The ChatML/Hermes per-token emitter (`Qwen35Emit`) is shared by every
@@ -910,10 +910,8 @@ impl Carrier for Qwen4Carrier {
                     .ok_or("qwen4: sequence vision reserve overflows")?;
             }
             if let Some((_, _, weights, scratch, _)) = &vision_request {
-                eprintln!(
-                    "qwen4 vision: mode={} -> resident; vision_reserve={} bytes ({} resident weights incl. row padding + {} largest-image scratch incl. projected rows)",
-                    ctx.vision_mode, vision_reserve_bytes, weights, scratch
-                );
+                eprintln!("qwen4 vision: mode={} -> resident; vision_reserve={} bytes ({} resident weights incl. row padding + {} largest-image scratch incl. projected rows)",
+                    ctx.vision_mode, vision_reserve_bytes, weights, scratch);
             }
         }
         let shared = Qwen4RankShared {
@@ -1543,7 +1541,11 @@ fn qwen4_rank_native_mtp(
 /// MTP attaches none (the head's session snapshot is not run on a mesh, so
 /// MTP sessions stay refused); every other rank keeps `configured`.
 fn qwen4_pp_session_budget(pp_native_mtp: bool, configured: u64) -> u64 {
-    if pp_native_mtp { 0 } else { configured }
+    if pp_native_mtp {
+        0
+    } else {
+        configured
+    }
 }
 
 // ─── Qwen4 rank loader (single device and one rank of expert parallelism) ───
@@ -1762,9 +1764,7 @@ fn qwen4_measured_load_identity(
             fields.insert("overlay".to_string(), "none".to_string());
         }
         _ => {
-            eprintln!(
-                "  qwen4 measured load: unavailable (applied overlay path/byte evidence incomplete)"
-            );
+            eprintln!("  qwen4 measured load: unavailable (applied overlay path/byte evidence incomplete)");
             return None;
         }
     }
@@ -1778,9 +1778,7 @@ fn qwen4_measured_load_identity(
             fields.insert("hotset".to_string(), "none".to_string());
         }
         _ => {
-            eprintln!(
-                "  qwen4 measured load: unavailable (applied hot-set path/byte evidence incomplete)"
-            );
+            eprintln!("  qwen4 measured load: unavailable (applied hot-set path/byte evidence incomplete)");
             return None;
         }
     }
@@ -1926,15 +1924,11 @@ fn qwen4_measured_resource_snapshot(
     // Row-exact 64 enforced by `Qwen4LoadResourceSnapshot::new`; this early
     // gate only names the reason before the typed constructor does.
     if capture_rows != 64 {
-        eprintln!(
-            "  qwen4 measured resources: unavailable (settled capture rows {capture_rows}, not the row-exact 64)"
-        );
+        eprintln!("  qwen4 measured resources: unavailable (settled capture rows {capture_rows}, not the row-exact 64)");
         return None;
     }
     if admitted_chunk_rows < capture_rows {
-        eprintln!(
-            "  qwen4 measured resources: unavailable (settled forward scratch has {admitted_chunk_rows} rows, below actual capture {capture_rows})"
-        );
+        eprintln!("  qwen4 measured resources: unavailable (settled forward scratch has {admitted_chunk_rows} rows, below actual capture {capture_rows})");
         return None;
     }
     // Fulfillment's owning handles provide the physical extent authority for
@@ -2013,9 +2007,7 @@ fn qwen4_measured_resource_snapshot(
         capture_rows,
         owned_gdn_layers,
     ) else {
-        eprintln!(
-            "  qwen4 measured resources: unavailable (actual capture geometry has no checked byte authority)"
-        );
+        eprintln!("  qwen4 measured resources: unavailable (actual capture geometry has no checked byte authority)");
         return None;
     };
     if new_capture_bytes == 0 {
@@ -2086,16 +2078,12 @@ fn qwen4_measured_resource_snapshot(
                 return None;
             };
             let Some(device_capacity) = free.checked_add(preallocation_pool_bytes) else {
-                eprintln!(
-                    "  qwen4 measured resources: unavailable (original reclaimable device capacity overflows)"
-                );
+                eprintln!("  qwen4 measured resources: unavailable (original reclaimable device capacity overflows)");
                 return None;
             };
             if snapshot.device_plan_bytes() > device_capacity {
-                eprintln!(
-                    "  qwen4 measured resources: unavailable (device union upper bound {} exceeds original reclaimable capacity {device_capacity})",
-                    snapshot.device_plan_bytes()
-                );
+                eprintln!("  qwen4 measured resources: unavailable (device union upper bound {} exceeds original reclaimable capacity {device_capacity})",
+                    snapshot.device_plan_bytes());
                 return None;
             }
             let Some(available) = evidence.host_ram.mem_available else {
@@ -2105,9 +2093,7 @@ fn qwen4_measured_resource_snapshot(
                 return None;
             };
             if snapshot.host_plan_bytes() > available.saturating_add(evidence.host_ram.ttm_pool) {
-                eprintln!(
-                    "  qwen4 measured resources: unavailable (host union upper bound exceeds original MemAvailable plus TTM pool)"
-                );
+                eprintln!("  qwen4 measured resources: unavailable (host union upper bound exceeds original MemAvailable plus TTM pool)");
                 return None;
             }
             let gtt_plan = evidence
@@ -2127,9 +2113,7 @@ fn qwen4_measured_resource_snapshot(
                 return None;
             };
             if evidence.gtt_free_bytes.is_some_and(|free| gtt_plan > free) {
-                eprintln!(
-                    "  qwen4 measured resources: unavailable (GTT union upper bound exceeds original GTT room)"
-                );
+                eprintln!("  qwen4 measured resources: unavailable (GTT union upper bound exceeds original GTT room)");
                 return None;
             }
             Some(std::sync::Arc::new(snapshot))
@@ -4470,7 +4454,7 @@ fn qwen4_ep_apply_hot_loan(
                 "qwen4: {}={}: {why}",
                 hipfire_config::memory::EP_HOT_UNITS_ENV,
                 loan.path.display()
-            ));
+            ))
         }
         Err(why) => {
             eprintln!(
@@ -5231,7 +5215,7 @@ fn qwen4_ep_reserve_try(
             Err(why) => {
                 return Ok(Qwen4EpReserveResolution::Ordinary(format!(
                     "the lane store cannot be planned ({why})"
-                )));
+                )))
             }
         },
     };
@@ -5588,7 +5572,7 @@ pub fn qwen4_preload_resource_plan(
             .map_err(|error| format!("qwen4 preload plan: native MTP: {error}"))?;
     if expert_cache.is_some() {
         use hipfire_arch_qwen4::expert_cache_config::{
-            ExpertCacheAdmission, admit, railgun_check_always,
+            admit, railgun_check_always, ExpertCacheAdmission,
         };
         admit(&ExpertCacheAdmission {
             arch: &gpu.arch,
@@ -5893,10 +5877,9 @@ pub fn qwen4_preload_resource_plan(
                         > latest_budget
                     {
                         return Err(format!(
-                            "free VRAM dropped to {} MiB before the experts were placed; the planned GPU-resident experts need more than the remaining {} MiB. Free GPU memory or place fewer experts on the GPU",
-                            latest_free as u64 / (1 << 20),
-                            latest_budget / (1 << 20),
-                        ));
+                        "free VRAM dropped to {} MiB before the experts were placed; the planned GPU-resident experts need more than the remaining {} MiB. Free GPU memory or place fewer experts on the GPU",
+                        latest_free as u64 / (1 << 20), latest_budget / (1 << 20),
+                    ));
                     }
                     Ok((plan, budget, stage, host_bytes))
                 };
@@ -5926,9 +5909,7 @@ pub fn qwen4_preload_resource_plan(
             }
             Err(skip) => {
                 if expert_cache.is_some() {
-                    return Err(format!(
-                        "qwen4 preload plan: exact expert cache requires an applicable hotset: {skip}"
-                    ));
+                    return Err(format!("qwen4 preload plan: exact expert cache requires an applicable hotset: {skip}"));
                 }
                 if hotset_budget_for_plan.is_fixed() {
                     return Err(format!(
@@ -6465,11 +6446,9 @@ fn preload_whole_host_join(
     )?;
     let (admission_capacity_bytes, capacity_note) = match host_ram.mem_available {
         Some(available) => (
-            serde_json::json!(
-                available
-                    .checked_add(host_ram.ttm_pool)
-                    .ok_or("qwen4 preload plan: host admission capacity overflows")?
-            ),
+            serde_json::json!(available
+                .checked_add(host_ram.ttm_pool)
+                .ok_or("qwen4 preload plan: host admission capacity overflows")?),
             "MemAvailable plus TTM pool (observed reclaimable pages, never a planned allocation); headroom stays an explicit separate allowance, never usage; reporting only, not a fit verdict",
         ),
         None => (
@@ -6688,9 +6667,7 @@ fn preload_s1_union(
         })?;
         let projection =
             s1::project_at_tile(&inputs, s1::S1_PRODUCT_TILE_ROWS).map_err(|decline| {
-                format!(
-                    "qwen4 preload plan: S1 union: {route:?} tile projection unavailable: {decline}"
-                )
+                format!("qwen4 preload plan: S1 union: {route:?} tile projection unavailable: {decline}")
             })?;
         // Census and granule totals are required arithmetic: missing sums are
         // named errors, never silent route drops. A route the artifact layout
@@ -7299,7 +7276,7 @@ fn load_qwen4_rank_unscoped(
     let routed_experts = !config.ffn.is_dense();
     if expert_cache.is_some() {
         use hipfire_arch_qwen4::expert_cache_config::{
-            ExpertCacheAdmission, admit, railgun_check_always,
+            admit, railgun_check_always, ExpertCacheAdmission,
         };
         admit(&ExpertCacheAdmission {
             arch: &ctx.gpu.arch,
@@ -7806,10 +7783,8 @@ fn load_qwen4_rank_unscoped(
         _ => false,
     };
     if band.is_none() && planned_capture.is_some() && !capture_plan_admitted {
-        eprintln!(
-            "  qwen4 native capture: not preallocated (owning native-MTP census {:?} does not admit the requested capture; the existing pre-load head/spill policy must reserve it)",
-            placement_inputs.as_ref().map(|inputs| inputs.2.census.mtp)
-        );
+        eprintln!("  qwen4 native capture: not preallocated (owning native-MTP census {:?} does not admit the requested capture; the existing pre-load head/spill policy must reserve it)",
+            placement_inputs.as_ref().map(|inputs| inputs.2.census.mtp));
     }
     // What `auto` sizes its placement from: free VRAM, the non-expert and
     // per-layer expert bytes, and the reserve (with its native MTP and
@@ -8430,22 +8405,15 @@ fn load_qwen4_rank_unscoped(
             {
                 return Err(format!(
                     "free VRAM dropped to {} MiB before the experts were placed; the planned GPU-resident experts need more than the remaining {} MiB. Free GPU memory or place fewer experts on the GPU",
-                    latest_free as u64 / MIB,
-                    latest_budget / MIB,
+                    latest_free as u64 / MIB, latest_budget / MIB,
                 ));
             }
             eprintln!(
                 "  qwen4 expert hot set budget: {} MiB free - {} MiB non-expert weights - {} MiB reserve ({reserve_note}; {} MiB native MTP, {} MiB QSA gather) - {} bytes base tier tables - {} MiB safety margin - {} MiB long-prefill stage buffers - {} bytes extra stage tables/masks = {} MiB",
-                free / MIB,
-                non_expert / MIB,
-                reserve / MIB,
-                mtp_bytes.unwrap_or(0) / MIB,
-                gather_bytes.unwrap_or(0) / MIB,
+                free / MIB, non_expert / MIB, reserve / MIB,
+                mtp_bytes.unwrap_or(0) / MIB, gather_bytes.unwrap_or(0) / MIB,
                 residency::EXPERT_TIER_TABLE_BYTES,
-                residency::EXPERT_HOTSET_VRAM_MARGIN_BYTES / MIB,
-                stage / MIB,
-                extra_tables,
-                (total - stage - extra_tables) / MIB,
+                residency::EXPERT_HOTSET_VRAM_MARGIN_BYTES / MIB, stage / MIB, extra_tables, (total - stage - extra_tables) / MIB,
             );
             if let Some(cache) = expert_cache {
                 eprintln!(
@@ -8462,9 +8430,7 @@ fn load_qwen4_rank_unscoped(
             if hotset_budget.is_fixed() {
                 eprintln!(
                     "  qwen4 expert hot set fixed budget: {}={} MiB ({} bytes); ranked prefix independent of MTP mode",
-                    hotsets::HOT_BUDGET_MIB_ENV,
-                    budget / MIB,
-                    budget,
+                    hotsets::HOT_BUDGET_MIB_ENV, budget / MIB, budget,
                 );
             }
             Ok((
@@ -8747,9 +8713,9 @@ fn load_qwen4_rank_unscoped(
     }
     if !routed_experts && placement.is_some() {
         return Err(format!(
-            "qwen4: profile {} has a dense FFN (no routed experts to move to host RAM) and its resident weights do not fit device memory{unset_note}; free VRAM or lower memory.max_seq",
-            config.profile.id()
-        ));
+                "qwen4: profile {} has a dense FFN (no routed experts to move to host RAM) and its resident weights do not fit device memory{unset_note}; free VRAM or lower memory.max_seq",
+                config.profile.id()
+            ));
     }
     if hotset_plan.is_none() {
         eprintln!(
@@ -8777,9 +8743,9 @@ fn load_qwen4_rank_unscoped(
     // longer, its runtime having read the switches.
     if !use_ranges && std::env::var_os("HSA_USERPTR_FOR_PAGED_MEM").is_none() {
         eprintln!(
-            "  qwen4: host memory the GPU reads stays in reclaim (this process started for another model), so host-memory pressure can stall the load; start it for this model or with {} set",
-            residency::EXPERT_VRAM_LAYERS_ENV
-        );
+                "  qwen4: host memory the GPU reads stays in reclaim (this process started for another model), so host-memory pressure can stall the load; start it for this model or with {} set",
+                residency::EXPERT_VRAM_LAYERS_ENV
+            );
     }
     // Measured before placement mutates the manifest (the fit line below),
     // with the same charged reserve the EP split check applied.
@@ -9412,9 +9378,7 @@ fn load_qwen4_rank_unscoped(
                 .and_then(|free| free.checked_add(preallocation_pool_bytes))
                 .ok_or("qwen4: original device capacity unavailable for capture admission")?;
             if device_backed > capacity {
-                return Err(format!(
-                    "qwen4: 64-row planned device union upper bound {device_backed} exceeds original capacity {capacity}"
-                ));
+                return Err(format!("qwen4: 64-row planned device union upper bound {device_backed} exceeds original capacity {capacity}"));
             }
         }
         if use_ranges || admitted_capture_64 {
@@ -9428,9 +9392,7 @@ fn load_qwen4_rank_unscoped(
                 {
                     return Err(format!("qwen4: planned RAM/GTT upper bound: {reason}"));
                 }
-                eprintln!(
-                    "  qwen4: planned RAM/GTT upper bound: {reason} (memory.oom_guard off: loading anyway; no fit snapshot)"
-                );
+                eprintln!("  qwen4: planned RAM/GTT upper bound: {reason} (memory.oom_guard off: loading anyway; no fit snapshot)");
             }
         }
         Some(evidence)
@@ -9563,28 +9525,19 @@ fn load_qwen4_rank_unscoped(
             .map_err(|error| format!("hotset routing counts: {error}"))?;
         eprintln!(
             "  qwen4 expert hot set: {} sha256 {}, budget {} MiB, {} experts in VRAM ({} MiB), {} host-mapped ({} MiB), generation {}, digest {}, bound to base {} B, index sha256 {}",
-            hotset_path
-                .as_ref()
-                .expect("a hotset plan has a path")
-                .display(),
+            hotset_path.as_ref().expect("a hotset plan has a path").display(),
             sidecar.sha256(),
             budget / MIB,
-            device_experts,
-            lease.owner_bytes(Placement::Device) / MIB,
-            48 * 512 - device_experts,
-            lease.owner_bytes(Placement::HostMapped) / MIB,
-            lease.generation(),
-            digest_hex,
-            sidecar.base_size(),
-            &sidecar.base_index_sha256()[..12],
+            device_experts, lease.owner_bytes(Placement::Device) / MIB,
+            48 * 512 - device_experts, lease.owner_bytes(Placement::HostMapped) / MIB,
+            lease.generation(), digest_hex,
+            sidecar.base_size(), &sidecar.base_index_sha256()[..12],
         );
         if let Some(tail) = &cache_tail {
             eprintln!(
                 "  qwen4 exact expert cache: {} core experts in VRAM, {} evictable slots ({} MiB), immutable host mirror +{} MiB; dirty short prefill reads the published tables (one-row tiles the immutable core/host tables), longer prefill restores the donor tail",
-                device_experts.saturating_sub(tail.donors.len()),
-                tail.donors.len(),
-                tail.donor_bytes / MIB,
-                tail.donor_bytes / MIB,
+                device_experts.saturating_sub(tail.donors.len()), tail.donors.len(),
+                tail.donor_bytes / MIB, tail.donor_bytes / MIB,
             );
             hipfire_config::load_summary::note(
                 hipfire_config::load_summary::Facet::Placement,
@@ -9632,11 +9585,9 @@ fn load_qwen4_rank_unscoped(
                 tail.donor_offset + tail.donor_bytes,
                 tail.donor_bytes / MIB,
                 tail.donor_offset - tail.guard_offset,
-                share_digest(
-                    hipfire_arch_qwen4::expert_tier_owners::ExpertReadView::BorrowPrefill(
-                        lease.borrow_classes().saturating_sub(1)
-                    )
-                ),
+                share_digest(hipfire_arch_qwen4::expert_tier_owners::ExpertReadView::BorrowPrefill(
+                    lease.borrow_classes().saturating_sub(1)
+                )),
                 share_digest(hipfire_arch_qwen4::expert_tier_owners::ExpertReadView::Resident),
             );
             {
@@ -9693,10 +9644,7 @@ fn load_qwen4_rank_unscoped(
         }
         eprintln!(
             "  qwen4 expert hot set identity: aggregate-MQ4 structure validated (no full artifact digest held by this loader; artifact not rehashed); model_sha256 {}, counts_sha256 {}, format_map {}, format_map_sha256 {}",
-            sidecar.model_sha256(),
-            sidecar.counts_sha256(),
-            sidecar.format_map(),
-            sidecar.format_map_sha256(),
+            sidecar.model_sha256(), sidecar.counts_sha256(), sidecar.format_map(), sidecar.format_map_sha256(),
         );
         Some(lease)
     } else {
@@ -10516,23 +10464,21 @@ fn load_qwen4_rank_unscoped(
         None => ctx.max_seq,
         Some(Ok(admission)) => {
             eprintln!(
-                "  qwen4 memory admission: {} MiB free after load; a {}-token context commits {} MiB more ({} MiB QSA context incl. any F16 arena + {} MiB gather workspace + {} MiB MTP request) + {} MiB resident PLE + {} MiB headroom; card_cap {} tokens (with the current free host memory the context fits up to {} tokens; this limit moves with free host memory)",
-                admission.free / MIB,
-                admission.max_seq,
-                admission.growth() / MIB,
-                admission.context_growth / MIB,
-                admission.gather_growth / MIB,
-                admission.mtp_request / MIB,
-                admission.resident_ple / MIB,
-                admission.headroom / MIB,
-                admission.card_cap,
-                admission.card_cap
-            );
-            if admission.vision_reserve != 0 {
-                eprintln!(
-                    "  qwen4 memory admission: vision_reserve={} bytes (tower weights plus maximum image scratch; excluded from automatic context capacity)",
-                    admission.vision_reserve
+                    "  qwen4 memory admission: {} MiB free after load; a {}-token context commits {} MiB more ({} MiB QSA context incl. any F16 arena + {} MiB gather workspace + {} MiB MTP request) + {} MiB resident PLE + {} MiB headroom; card_cap {} tokens (with the current free host memory the context fits up to {} tokens; this limit moves with free host memory)",
+                    admission.free / MIB,
+                    admission.max_seq,
+                    admission.growth() / MIB,
+                    admission.context_growth / MIB,
+                    admission.gather_growth / MIB,
+                    admission.mtp_request / MIB,
+                    admission.resident_ple / MIB,
+                    admission.headroom / MIB,
+                    admission.card_cap,
+                    admission.card_cap
                 );
+            if admission.vision_reserve != 0 {
+                eprintln!("  qwen4 memory admission: vision_reserve={} bytes (tower weights plus maximum image scratch; excluded from automatic context capacity)",
+                    admission.vision_reserve);
             }
             if admission.ple_shrunk() {
                 eprintln!(
@@ -10666,11 +10612,11 @@ fn load_qwen4_rank_unscoped(
                 Ok(prewarm) => {
                     prewarm.set_budget(budget);
                     eprintln!(
-                        "  qwen4 ple prewarm: budget {} MiB of a {} MiB q4 sidecar (MemAvailable - CMA {} MiB)",
-                        budget.min(*data_bytes) / MIB,
-                        data_bytes / MIB,
-                        available.map_or(0, |bytes| bytes / MIB),
-                    );
+                            "  qwen4 ple prewarm: budget {} MiB of a {} MiB q4 sidecar (MemAvailable - CMA {} MiB)",
+                            budget.min(*data_bytes) / MIB,
+                            data_bytes / MIB,
+                            available.map_or(0, |bytes| bytes / MIB),
+                        );
                     if let Err(error) = bundle.attach_ple_prewarm(prewarm) {
                         eprintln!("  qwen4 ple prewarm: off ({error})");
                     }
@@ -10680,19 +10626,19 @@ fn load_qwen4_rank_unscoped(
         }
     }
     match bundle.qsa_context_committed_bytes(ctx.gpu) {
-        Ok((target, mtp)) => eprintln!(
-            "  qwen4 QSA context: {} storage, {context_state_mib} MiB virtual for {} tokens, {} MiB target + {} MiB MTP committed at load",
-            backend.name(),
-            ctx.max_seq,
-            target >> 20,
-            mtp >> 20
-        ),
-        Err(error) => {
-            let detail = error.to_string();
-            let _ = bundle.free_gpu(ctx.gpu);
-            return Err(format!("qwen4: QSA context census failed: {detail}"));
+            Ok((target, mtp)) => eprintln!(
+                "  qwen4 QSA context: {} storage, {context_state_mib} MiB virtual for {} tokens, {} MiB target + {} MiB MTP committed at load",
+                backend.name(),
+                ctx.max_seq,
+                target >> 20,
+                mtp >> 20
+            ),
+            Err(error) => {
+                let detail = error.to_string();
+                let _ = bundle.free_gpu(ctx.gpu);
+                return Err(format!("qwen4: QSA context census failed: {detail}"));
+            }
         }
-    }
     rdna_compute::load_phases::add(
         "qwen4_post_load",
         rdna_compute::load_phases::ns_since(post_load_started),
@@ -10735,28 +10681,20 @@ fn load_qwen4_rank_unscoped(
         // single-scope state on its own device — so both defer to the
         // ordinary incumbent with a named reason.
         if band.is_some() {
-            eprintln!(
-                "  qwen4 measured load: unavailable (topology.pp band loads carry no measured descriptor)"
-            );
+            eprintln!("  qwen4 measured load: unavailable (topology.pp band loads carry no measured descriptor)");
             None
         } else if ep.is_some() {
-            eprintln!(
-                "  qwen4 measured load: unavailable (expert-parallel ranks carry no measured descriptor)"
-            );
+            eprintln!("  qwen4 measured load: unavailable (expert-parallel ranks carry no measured descriptor)");
             None
         } else if bundle.lanes().is_some()
             || !bundle.config.profile.is_flash_next()
             || !native_mtp
             || bundle.native_mtp_cpu_window_rows().is_some()
         {
-            eprintln!(
-                "  qwen4 measured load: unavailable (requires single FN native MTP without lanes or CPU splice/split)"
-            );
+            eprintln!("  qwen4 measured load: unavailable (requires single FN native MTP without lanes or CPU splice/split)");
             None
         } else if overlay_identity_ambiguous {
-            eprintln!(
-                "  qwen4 measured load: unavailable (pre-existing trunk overlay marker cannot prove this candidate was applied)"
-            );
+            eprintln!("  qwen4 measured load: unavailable (pre-existing trunk overlay marker cannot prove this candidate was applied)");
             None
         } else {
             // PLE evidence uses the APPLIED source only: a bound sidecar rows
@@ -10794,9 +10732,7 @@ fn load_qwen4_rank_unscoped(
             };
             match ple_evidence {
                 PleEvidence::Ineligible => {
-                    eprintln!(
-                        "  qwen4 measured load: unavailable (applied PLE source is not a verified sidecar; embedded/absent rows are ineligible, never a fabricated digest)"
-                    );
+                    eprintln!("  qwen4 measured load: unavailable (applied PLE source is not a verified sidecar; embedded/absent rows are ineligible, never a fabricated digest)");
                     None
                 }
                 PleEvidence::UnsealedSidecar => None,
@@ -10818,9 +10754,7 @@ fn load_qwen4_rank_unscoped(
                     let gpu_uuid = match ctx.gpu.hip.device_uuid(ctx.gpu.device_id) {
                         Ok(uuid) => Some(uuid),
                         Err(error) => {
-                            eprintln!(
-                                "  qwen4 measured load: unavailable (device UUID query failed: {error})"
-                            );
+                            eprintln!("  qwen4 measured load: unavailable (device UUID query failed: {error})");
                             None
                         }
                     };
@@ -10876,9 +10810,7 @@ fn load_qwen4_rank_unscoped(
     // Publish the typed snapshot only from the actual settled capture and the
     // single retained planner/owner census, sharing the descriptor's Arc.
     let measured_resource_snapshot = if !fresh_resource_basis || initial_capture_rows != 0 {
-        eprintln!(
-            "  qwen4 measured resources: unavailable (retained/reused Gpu or prior {initial_capture_rows}-row ring has no original fresh-load preload basis)"
-        );
+        eprintln!("  qwen4 measured resources: unavailable (retained/reused Gpu or prior {initial_capture_rows}-row ring has no original fresh-load preload basis)");
         None
     } else if let (Some(identity), Some(evidence)) =
         (measured_load_identity.as_ref(), resource_evidence.take())
@@ -10899,9 +10831,7 @@ fn load_qwen4_rank_unscoped(
             bundle.forward_scratch_mode().unwrap_or(scratch_mode),
         )
     } else {
-        eprintln!(
-            "  qwen4 measured resources: unavailable (single-rank settled identity or placement evidence unavailable)"
-        );
+        eprintln!("  qwen4 measured resources: unavailable (single-rank settled identity or placement evidence unavailable)");
         None
     };
     let card_cap = ctx.sequence.map(|sequence| sequence.card_cap);
@@ -11463,14 +11393,8 @@ fn load_qwen4_pp_bundle(
     }
     eprintln!(
         "qwen4 PP plan: {stages} bands {:?} on devices {:?}, edge payload up to {} MiB ({chunk_rows} canonical rows)",
-        (0..stages)
-            .map(|stage| placement.band(stage))
-            .collect::<Vec<_>>(),
-        admitted
-            .ranks
-            .iter()
-            .map(|rank| rank.device_ordinal)
-            .collect::<Vec<_>>(),
+        (0..stages).map(|stage| placement.band(stage)).collect::<Vec<_>>(),
+        admitted.ranks.iter().map(|rank| rank.device_ordinal).collect::<Vec<_>>(),
         edge_bytes >> 20,
     );
     let mut root = bands.pop().expect("a PP load has at least two bands");
@@ -12070,10 +11994,10 @@ impl Carrier for Qwen35Carrier {
                 // sidecars, so a sidecar failure here fails the load closed —
                 // an explicitly requested tower must never silently serve text.
                 let (vision_config, vision_weights) = {
-                    use hipfire_arch_qwen35_vl::Qwen35Vl;
                     use hipfire_arch_qwen35_vl::qwen35_vl::{
-                        self, TowerResidency, load_vision_weights,
+                        self, load_vision_weights, TowerResidency,
                     };
+                    use hipfire_arch_qwen35_vl::Qwen35Vl;
                     use hipfire_runtime::arch::Architecture;
 
                     let residency = TowerResidency::from_vision_mode(&ctx.vision_mode);
@@ -13322,11 +13246,8 @@ impl Carrier for Inkling2Carrier {
         };
         self.admit_options(ctx.draft_path, options)?;
         let bundle = hipfire_arch_inkling2::load_inkling2_bundle(src, ctx)?;
-        // Load summary states the route that actually runs: the resolved KV
-        // mode, the prefill route (blocked at the rung the load's VRAM admitted,
-        // or one prompt row per forward where the blocked prefill is unsupported),
-        // and the executable context when the forward's full-attention τ limit
-        // is below the allocated max_seq.
+        // Load summary states the resolved KV mode and the prefill route that
+        // actually runs for this load.
         let kv_name = bundle
             .gpu_state
             .as_ref()
@@ -14600,7 +14521,11 @@ impl Carrier for MuseGlimmerCarrier {
                             "<eos>",
                         ],
                     );
-                    if tok == 1 { 200001 } else { tok }
+                    if tok == 1 {
+                        200001
+                    } else {
+                        tok
+                    }
                 };
                 // Optional DFlash drafter (arch 23). OFF by default — daemon
                 // only populates ctx.draft_path when HIPFIRE_DFLASH_DRAFT is set
@@ -14620,9 +14545,7 @@ impl Carrier for MuseGlimmerCarrier {
                         {
                             return Err(format!(
                                 "glimmer drafter '{}' has arch_id {} but a Muse Glimmer drafter must be arch_id {} (muse_glimmer_assistant); DFlash drafts (arch 20) and Gemma 4 drafts (arch 22) do not work here",
-                                dp,
-                                dhfq.arch_id,
-                                hipfire_arch_muse_glimmer::drafter::GLIMMER_DRAFTER_ARCH_ID
+                                dp, dhfq.arch_id, hipfire_arch_muse_glimmer::drafter::GLIMMER_DRAFTER_ARCH_ID
                             ));
                         }
                         let dcfg =
@@ -14636,10 +14559,7 @@ impl Carrier for MuseGlimmerCarrier {
                             ));
                         }
                         if dcfg.block_size != 16 {
-                            eprintln!(
-                                "glimmer drafter: WARNING block_size {} != 16 (expected diffusion recipe)",
-                                dcfg.block_size
-                            );
+                            eprintln!("glimmer drafter: WARNING block_size {} != 16 (expected diffusion recipe)", dcfg.block_size);
                         }
                         let dweights =
                             hipfire_arch_muse_glimmer::drafter::GlimmerDrafterWeights::load(
@@ -14674,12 +14594,7 @@ impl Carrier for MuseGlimmerCarrier {
                             };
                         eprintln!(
                             "  glimmer DFlash drafter loaded: {} (layers={}, hidden={}, block={}, mask={}, ctx_cap={})",
-                            dp,
-                            dcfg.n_layers,
-                            dcfg.hidden,
-                            dcfg.block_size,
-                            dcfg.mask_token_id,
-                            ctx_cap
+                            dp, dcfg.n_layers, dcfg.hidden, dcfg.block_size, dcfg.mask_token_id, ctx_cap
                         );
                         Ok(crate::GlimmerDrafterBundle {
                             config: dcfg,
@@ -14689,11 +14604,7 @@ impl Carrier for MuseGlimmerCarrier {
                     })() {
                         Ok(b) => Some(b),
                         Err(e) => {
-                            eprintln!(
-                                "  glimmer DFlash drafter load failed ({}): {} — falling back to AR only",
-                                ctx.draft_path.as_deref().unwrap_or(""),
-                                e
-                            );
+                            eprintln!("  glimmer DFlash drafter load failed ({}): {} — falling back to AR only", ctx.draft_path.as_deref().unwrap_or(""), e);
                             None
                         }
                     }
@@ -14906,8 +14817,8 @@ impl Carrier for FluxDiffusionCarrier {
             }
             other => {
                 return Err(format!(
-                    "flux (HFQ): arch {other} is not a FLUX trunk pack (40 FLUX.1 / 45 FLUX.2 Klein)"
-                ));
+                "flux (HFQ): arch {other} is not a FLUX trunk pack (40 FLUX.1 / 45 FLUX.2 Klein)"
+            ))
             }
         };
         // Reopen the trunk fresh: the loader's copy may have been prepared
@@ -15165,7 +15076,7 @@ mod qwen4_source_policy_tests {
 #[cfg(test)]
 mod qwen4_admission_tests {
     use super::Qwen4Carrier;
-    use crate::{Carrier, admission::SourceAdmissionOptions};
+    use crate::{admission::SourceAdmissionOptions, Carrier};
     use hipfire_runtime::loader_api::SpecLoadCfg;
 
     fn resolved_ar_spec() -> SpecLoadCfg {
@@ -15218,11 +15129,9 @@ mod qwen4_admission_tests {
             let error = Qwen4Carrier.admit_options(None, options).expect_err(option);
             assert!(error.contains("unsupported"), "{option}: {error}");
         }
-        assert!(
-            Qwen4Carrier
-                .admit_options(Some("draft.hfq"), defaults)
-                .is_err()
-        );
+        assert!(Qwen4Carrier
+            .admit_options(Some("draft.hfq"), defaults)
+            .is_err());
     }
 
     #[test]
@@ -15256,11 +15165,9 @@ mod qwen4_admission_tests {
             },
             ..Default::default()
         };
-        assert!(
-            Qwen4Carrier
-                .admit_options(Some("draft.hfq"), dflash)
-                .is_ok()
-        );
+        assert!(Qwen4Carrier
+            .admit_options(Some("draft.hfq"), dflash)
+            .is_ok());
         let error = Qwen4Carrier.admit_options(None, dflash).unwrap_err();
         assert!(error.contains("needs a DFlash2 draft"), "{error}");
         let both = SourceAdmissionOptions {
@@ -15285,17 +15192,15 @@ mod qwen4_admission_tests {
         };
         // ep == 1 never refuses here (the single-device gate is `admit_options`).
         assert!(qwen4_ep_option_refusal(1, None, &defaults).is_ok());
-        assert!(
-            qwen4_ep_option_refusal(
-                1,
-                Some("draft.hfq"),
-                &SourceAdmissionOptions {
-                    eagle_drafter: true,
-                    ..defaults
-                }
-            )
-            .is_ok()
-        );
+        assert!(qwen4_ep_option_refusal(
+            1,
+            Some("draft.hfq"),
+            &SourceAdmissionOptions {
+                eagle_drafter: true,
+                ..defaults
+            }
+        )
+        .is_ok());
         let with_spec = |edit: &dyn Fn(&mut SpecLoadCfg)| {
             let mut spec = resolved_ar_spec();
             edit(&mut spec);
@@ -15567,7 +15472,7 @@ mod qwen4_admission_tests {
         use hipfire_arch_qwen4::{
             expert_hotset::HotsetBudget,
             expert_residency as residency,
-            expert_tier_plan::{Placement, plan_expert_tiers_from_slabs},
+            expert_tier_plan::{plan_expert_tiers_from_slabs, Placement},
         };
         let (slabs, rank) = decode_share_fixture();
         for (stage_enabled, payload_room) in
@@ -15621,7 +15526,7 @@ mod qwen4_admission_tests {
             expert_arena::ARENA_TAIL_PAD_BYTES,
             expert_hotset::HotsetBudget,
             expert_residency as residency,
-            expert_tier_plan::{Placement, plan_expert_tiers_from_slabs},
+            expert_tier_plan::{plan_expert_tiers_from_slabs, Placement},
         };
         const PADDED: u64 = 1024 + 512;
         let (slabs, rank) = decode_share_fixture();
@@ -15664,11 +15569,9 @@ mod qwen4_admission_tests {
             let shared_ids = device_ids(&shared);
             assert_eq!(plain_ids, ranked(&plain));
             assert_eq!(shared_ids, ranked(&shared));
-            assert!(
-                shared_ids
-                    .iter()
-                    .all(|id| plain_ids.binary_search(id).is_ok())
-            );
+            assert!(shared_ids
+                .iter()
+                .all(|id| plain_ids.binary_search(id).is_ok()));
             // The extra device bytes are the guard (and nothing else here:
             // every offset is already 256-aligned).
             let same_budget = plan_expert_tiers_from_slabs(&slabs, &rank, budget).unwrap();
@@ -15760,7 +15663,7 @@ mod qwen4_admission_tests {
         use hipfire_arch_qwen4::{
             expert_hotset::HotsetBudget,
             expert_residency as residency,
-            expert_tier_plan::{Placement, plan_expert_tiers_from_slabs},
+            expert_tier_plan::{plan_expert_tiers_from_slabs, Placement},
         };
         const PADDED: u64 = 1024 + 512;
         let (slabs, rank) = decode_share_fixture();
@@ -15853,11 +15756,10 @@ mod qwen4_admission_tests {
         assert_eq!(tail.class_spans, spans);
         // Every class dirties at least the donors the shadow region spans.
         let region_donors = shadow.div_ceil(PADDED) as usize;
-        assert!(
-            tail.class_donors
-                .iter()
-                .all(|&donors| donors >= region_donors)
-        );
+        assert!(tail
+            .class_donors
+            .iter()
+            .all(|&donors| donors >= region_donors));
         assert_eq!(*tail.class_donors.last().unwrap(), tail.donors.len());
         // The donor tail covers the shadows and the largest scratch class.
         assert!(tail.donor_bytes >= need);
@@ -15966,7 +15868,7 @@ mod qwen4_admission_tests {
             expert_residency as residency,
             expert_slab_table::{ExpertSlab, ExpertSlabSpan},
             expert_slabs::ExpertFormat,
-            expert_tier_plan::{Placement, plan_expert_tiers_from_slabs},
+            expert_tier_plan::{plan_expert_tiers_from_slabs, Placement},
         };
         // Pure metadata, with the nonaligned spans used by the tier planner's
         // CPU fixtures. The actual planner owns payload packing and tail pads.
@@ -16090,8 +15992,8 @@ mod qwen4_admission_tests {
 #[cfg(test)]
 mod qwen4_ple_load_fill_tests {
     use super::{
-        PLE_LOAD_FILL_AUTO_BYTES, PLE_PREWARM_AUTO_CAP_BYTES, PLE_PREWARM_RESERVE_BYTES,
-        ple_load_fill_bytes, ple_prewarm_budget_for, ple_resident_bytes,
+        ple_load_fill_bytes, ple_prewarm_budget_for, ple_resident_bytes, PLE_LOAD_FILL_AUTO_BYTES,
+        PLE_PREWARM_AUTO_CAP_BYTES, PLE_PREWARM_RESERVE_BYTES,
     };
     use hipfire_config::memory::PleHotStoreBudget::{Auto, Bytes};
 
@@ -16794,11 +16696,9 @@ mod qwen4_slowlink_tests {
             );
         }
         // A settled placement no owner charged is still a refusal, never zero.
-        assert!(
-            super::qwen4_settled_charges(None)
-                .unwrap_err()
-                .contains("no owning margin/stage charge")
-        );
+        assert!(super::qwen4_settled_charges(None)
+            .unwrap_err()
+            .contains("no owning margin/stage charge"));
     }
 
     #[test]
@@ -17074,7 +16974,7 @@ mod qwen4_backing_tests {
     use super::{preload_whole_host_join, qwen4_host_union};
     use hipfire_arch_qwen4::expert_residency::{check_gtt_cap, check_host_ram};
     use hipfire_runtime::offload::{GttBudget, PinnableHostRam};
-    use rdna_compute::uma_memory::{DeviceMemory, device_free_from, gtt_backed};
+    use rdna_compute::uma_memory::{device_free_from, gtt_backed, DeviceMemory};
 
     const GIB: u64 = 1 << 30;
 
@@ -17133,13 +17033,11 @@ mod qwen4_backing_tests {
         assert_eq!(whole, host_only + GIB + GIB / 8);
         assert_eq!(report["whole_device_union_bytes"], device);
         // Real host-only overcommit remains refused even on a carve-out APU.
-        assert!(
-            check_host_ram(
-                qwen4_host_union(28 * GIB, device, shared).unwrap(),
-                ram(31 * GIB)
-            )
-            .is_err()
-        );
+        assert!(check_host_ram(
+            qwen4_host_union(28 * GIB, device, shared).unwrap(),
+            ram(31 * GIB)
+        )
+        .is_err());
     }
 
     #[test]
@@ -17150,16 +17048,14 @@ mod qwen4_backing_tests {
             let union = qwen4_host_union(GIB / 4, 70 * GIB, shared).unwrap();
             assert_eq!(union, 70 * GIB + GIB / 4);
             assert!(check_host_ram(union, ram(31 * GIB)).is_err());
-            assert!(
-                check_gtt_cap(
-                    union,
-                    Some(GttBudget {
-                        limit_bytes: 16 * GIB,
-                        used_bytes: 0
-                    })
-                )
-                .is_err()
-            );
+            assert!(check_gtt_cap(
+                union,
+                Some(GttBudget {
+                    limit_bytes: 16 * GIB,
+                    used_bytes: 0
+                })
+            )
+            .is_err());
             assert_eq!(
                 device_free_from(DeviceMemory {
                     device_free: 95 * GIB,
@@ -17283,9 +17179,9 @@ mod qwen4_ep_embed_host_tests {
 
 #[cfg(test)]
 mod qwen4_mtp_head_resident_tests {
-    use super::{Qwen4MtpHeadResident, qwen4_mtp_head_resident_verdict};
+    use super::{qwen4_mtp_head_resident_verdict, Qwen4MtpHeadResident};
     use hipfire_arch_qwen4::expert_residency::{
-        EXPERT_HOTSET_VRAM_MARGIN_BYTES, EXPERT_TIER_TABLE_BYTES, MtpHeadRoutedCensus,
+        MtpHeadRoutedCensus, EXPERT_HOTSET_VRAM_MARGIN_BYTES, EXPERT_TIER_TABLE_BYTES,
     };
     const MIB: u64 = 1 << 20;
 
@@ -17360,10 +17256,10 @@ mod qwen4_mtp_head_resident_tests {
 #[cfg(test)]
 mod qwen4_preload_plan_tests {
     use super::{
-        Qwen4SharedPlacement, Qwen4SharedPlacementInputs, preload_keep_mask_bytes,
-        preload_ple_envelope, preload_staging_bytes, preload_whole_host_join,
-        qwen4_shared_apply_placement, qwen4_shared_auto_whole_layers, qwen4_shared_charges,
-        qwen4_shared_table_mirror,
+        preload_keep_mask_bytes, preload_ple_envelope, preload_staging_bytes,
+        preload_whole_host_join, qwen4_shared_apply_placement, qwen4_shared_auto_whole_layers,
+        qwen4_shared_charges, qwen4_shared_table_mirror, Qwen4SharedPlacement,
+        Qwen4SharedPlacementInputs,
     };
     const MIB: u64 = 1 << 20;
 
@@ -17502,77 +17398,67 @@ mod qwen4_preload_plan_tests {
             report["admission_capacity_bytes_or_null"],
             serde_json::Value::Null
         );
-        assert!(
-            report["admission_capacity_note"]
-                .as_str()
-                .is_some_and(|note| note.contains("unreadable"))
-        );
+        assert!(report["admission_capacity_note"]
+            .as_str()
+            .is_some_and(|note| note.contains("unreadable")));
     }
 
     #[test]
     fn preload_whole_host_join_rejects_missing_keys_and_backing_mismatch() {
         let good = join_union(1, 2, 0, false);
-        assert!(
-            preload_whole_host_join(
-                &serde_json::json!({}),
-                false,
-                0,
-                0,
-                0,
-                0,
-                0,
-                pinnable(None, 0)
-            )
-            .is_err()
-        );
+        assert!(preload_whole_host_join(
+            &serde_json::json!({}),
+            false,
+            0,
+            0,
+            0,
+            0,
+            0,
+            pinnable(None, 0)
+        )
+        .is_err());
         assert!(preload_whole_host_join(&good, true, 0, 0, 0, 0, 0, pinnable(None, 0)).is_err());
     }
 
     #[test]
     fn preload_whole_host_join_rejects_overflow() {
         // Envelope at u64::MAX overflows the RAM-only checked add, never wraps.
-        assert!(
-            preload_whole_host_join(
-                &join_union(1, 2, 0, false),
-                false,
-                u64::MAX,
-                0,
-                0,
-                0,
-                0,
-                pinnable(None, 0)
-            )
-            .is_err()
-        );
+        assert!(preload_whole_host_join(
+            &join_union(1, 2, 0, false),
+            false,
+            u64::MAX,
+            0,
+            0,
+            0,
+            0,
+            pinnable(None, 0)
+        )
+        .is_err());
         // Headroom on top of u64::MAX pinned demand overflows the admission add.
-        assert!(
-            preload_whole_host_join(
-                &join_union(u64::MAX, 0, 0, false),
-                false,
-                0,
-                1,
-                0,
-                0,
-                0,
-                pinnable(None, 0)
-            )
-            .is_err()
-        );
+        assert!(preload_whole_host_join(
+            &join_union(u64::MAX, 0, 0, false),
+            false,
+            0,
+            1,
+            0,
+            0,
+            0,
+            pinnable(None, 0)
+        )
+        .is_err());
         // Some(MemAvailable) near u64::MAX plus TTM pool overflows the checked
         // capacity add instead of saturating.
-        assert!(
-            preload_whole_host_join(
-                &join_union(0, 0, 0, false),
-                false,
-                0,
-                0,
-                0,
-                0,
-                0,
-                pinnable(Some(u64::MAX), 1)
-            )
-            .is_err()
-        );
+        assert!(preload_whole_host_join(
+            &join_union(0, 0, 0, false),
+            false,
+            0,
+            0,
+            0,
+            0,
+            0,
+            pinnable(Some(u64::MAX), 1)
+        )
+        .is_err());
     }
 
     fn shared_inputs(
@@ -17765,12 +17651,10 @@ mod qwen4_preload_plan_tests {
             .and_then(|bytes| bytes.checked_add(7))
             .expect("fixture arithmetic");
         assert_eq!(charged, expect);
-        assert!(
-            qwen4_shared_charges(u64::MAX, true, false, 1)
-                .expect("charges")
-                .reserve(u64::MAX)
-                .is_err()
-        );
+        assert!(qwen4_shared_charges(u64::MAX, true, false, 1)
+            .expect("charges")
+            .reserve(u64::MAX)
+            .is_err());
     }
 
     #[test]
@@ -17922,7 +17806,7 @@ mod qwen4_preload_plan_tests {
             expert_residency as residency,
             expert_slab_table::{ExpertSlab, ExpertSlabSpan},
             expert_slabs::ExpertFormat,
-            expert_tier_plan::{Placement, plan_expert_tiers_from_slabs},
+            expert_tier_plan::{plan_expert_tiers_from_slabs, Placement},
         };
         // Real FN geometry, metadata only, with the same nonaligned spans as
         // the tier planner's CPU fixtures. Packing/tail costs belong to the
@@ -18104,10 +17988,10 @@ mod qwen4_preload_plan_tests {
 #[cfg(test)]
 mod qwen4_ep_reserve_loader_tests {
     use super::*;
-    use hipfire_arch_qwen4::Qwen4Config;
     use hipfire_arch_qwen4::ep_reserve as ep;
     use hipfire_arch_qwen4::expert_residency as residency;
     use hipfire_arch_qwen4::gpu_forward::Qwen4ForwardScratchMode as Mode;
+    use hipfire_arch_qwen4::Qwen4Config;
 
     const GIB: u64 = 1 << 30;
     const MIB: u64 = 1 << 20;
@@ -18452,12 +18336,10 @@ mod qwen4_ep_reserve_loader_tests {
         )
         .unwrap();
         assert!(split.reserve.is_none());
-        assert!(
-            split
-                .reserve_note
-                .as_deref()
-                .is_some_and(|note| note.contains("not applied"))
-        );
+        assert!(split
+            .reserve_note
+            .as_deref()
+            .is_some_and(|note| note.contains("not applied")));
     }
 
     #[test]
@@ -19036,17 +18918,15 @@ mod qwen4_ep_reserve_loader_tests {
         assert!(qwen4_ep_reserve_rank_terms(&plan, 33, with_shadows).is_err());
         // Shadows that cannot pack into the candidates refuse the plan (the donor plan then
         // falls back to the ordinary-reserve units).
-        assert!(
-            ep::plan_ep_reserve_with_donors_and_shadows(
-                &forward,
-                &geometry,
-                &capacity,
-                33,
-                &candidates[..bare.donor_layers.len()],
-                &shadows,
-            )
-            .is_err()
-        );
+        assert!(ep::plan_ep_reserve_with_donors_and_shadows(
+            &forward,
+            &geometry,
+            &capacity,
+            33,
+            &candidates[..bare.donor_layers.len()],
+            &shadows,
+        )
+        .is_err());
     }
 
     fn shadow_owner(
@@ -19238,12 +19118,10 @@ mod qwen4_ep_mtp_resident_tests {
         let with_head_host = pinned(&weights);
         // The rank load restores exactly the head's two stacks.
         assert_eq!(residency::keep_mtp_head_routed_resident(&mut weights), 2);
-        assert!(
-            weights
-                .iter()
-                .filter(|entry| entry.name.starts_with("mtp."))
-                .all(|entry| entry.residency == WeightResidency::Resident)
-        );
+        assert!(weights
+            .iter()
+            .filter(|entry| entry.name.starts_with("mtp."))
+            .all(|entry| entry.residency == WeightResidency::Resident));
         // The host census (host check, receipt) loses exactly the head's owned bytes plus its
         // two pads; the trunk's host layer is untouched.
         assert_eq!(
@@ -19354,9 +19232,7 @@ impl Carrier for Lfm3Carrier {
                         .tensor_data("model.audio_encoder.downsample.conv_in.weight")
                         .is_some()
                 {
-                    eprintln!(
-                        "lfm3: LFM3-Audio speech encoder detected — loading downsampler + encoder + projector weights"
-                    );
+                    eprintln!("lfm3: LFM3-Audio speech encoder detected — loading downsampler + encoder + projector weights");
                     let ac = lfm3_audio::audio_config_from_hfq(&hfq).ok_or_else(|| {
                         "lfm3-audio: audio_config not found in HFQ metadata".to_string()
                     })?;
@@ -19370,9 +19246,7 @@ impl Carrier for Lfm3Carrier {
                     .tensor_data("model.depth_decoder.depth_linear.weight")
                     .is_some()
                 {
-                    eprintln!(
-                        "lfm3: LFM3-Omni depth decoder detected — loading depth decoder + codebook embedding weights"
-                    );
+                    eprintln!("lfm3: LFM3-Omni depth decoder detected — loading depth decoder + codebook embedding weights");
                     let dc = lfm3_omni::depth_config_from_hfq(&hfq).ok_or_else(|| {
                         "lfm3-omni: depth_config not found in HFQ metadata".to_string()
                     })?;
