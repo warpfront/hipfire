@@ -159,9 +159,25 @@ After a successful model load, the daemon may request Auto via
 matches. **Current automatic runtime selection is only** the MQ4R predicate
 `mq4r_redline_default` (single-GPU MQ4R SKU on the exact GPU-arch allowlist),
 the gfx1100 and gfx1201 A3B MQ4RS SKU (`qwen3_5_moe`, no drafter, pp=tp=1; gfx1151 stays on HIP; gfx1100 receipts in §11.6) plus Qwen3.5 dense and Qwen4 (Flash-Next) plain-AR predicates below, the gfx1100 Qwen3.5 dense plain-AR predicate (selected by the decode weight format, never the file name), and
-the gfx1151 DeepSeek4 MQ2R SKU AR predicate. Existing LFM `.mq4` registry evidence is not
+the gfx1151 DeepSeek4 MQ2R SKU AR predicate, and the Inkling-2-Mini admitted-row predicate described next. Existing LFM `.mq4` registry evidence is not
 auto-selected because it is not an MQ4R SKU (not because LFM is categorically
 model-family exempt).
+
+Inkling-2-Mini (arch 24) has its own typed predicate, `inkling2_redline_default`
+in `crates/hipfire-runtime/src/config.rs` (the generic `retained_redline_default`
+rule does not match it), keyed to `retained_default_qualified` in
+`crates/hipfire-arch-inkling2/src/decode_serve.rs`: the admitted row (typed-XTS
+certificate, A8 experts, F16 KV, FA2 decode, one device, no drafter) on **exact
+gfx1201 or gfx1100** defaults to retained PM4 (gfx1201 NOP pacing is unchanged and
+stays gfx1201-only). On gfx1100 PM4 is byte-identical to the eager decode and 18%
+under the HIP graph on the 7900 XTX (13.49 / 14.12 ms vs 16.52 / 17.41 ms per
+token at context 128 / 2K, ABBA with fresh loads per arm). **gfx1151 defaults to
+eager**: the HIP graph is byte-exact there but not faster (eager 23.54 / 25.82 ms
+vs graph 23.64 / 25.84 ms), so the graph runs only on an explicit
+`HIPFIRE_REPLAY_BACKEND=hip`, and an explicit PM4 request on gfx1151 is refused by
+name and runs the graph. `HIPFIRE_GRAPH=0` / `HIPFIRE_AR_GRAPH=0` force eager on
+every card. Evidence and the oracle commands are in the Inkling-2-Mini row of
+[`VALIDATION.md`](VALIDATION.md).
 
 Since 0.5.0 the MQ4R, MQ4RS and DS4 MQ2R SKUs are the file's identity, never its
 extension (`crates/hipfire-runtime/src/route_sku.rs`). The daemon resolves the

@@ -685,6 +685,27 @@ builds the references on the CPU and scores candidates through the product path.
   `pin:kld/gfx1201.inkling2-mq4.wt2` and `pin:kld/gfx1201.inkling2-mq4.code24`.
   Each was reproduced byte for byte in two fresh runs on different R9700
   cards, with fresh HOME and empty kernel caches.
+- **gfx1100 / gfx1151 prefill pins.** The default `inkling2:mini-mq4-xts` artifact
+  (`pin:model/inkling2-mini.mq4-xts`, sha256 `3589198d...bc727b`, 14,442,113,024
+  bytes) scored through the blocked-prefill route that gfx11 serves:
+  `inkling_kld eval --route prefill --prefill-routes dense=a8,experts=a8`, which
+  runs `reset_session_state` + `forward_prefill_gpu` over `[0, 2047)` with the
+  head on the scored rows, one fresh process per chunk, F16 KV. Pins
+  `pin:kld/gfx1100.inkling2-mq4-xts.prefill-a8.wt2` (0.020341),
+  `pin:kld/gfx1100.inkling2-mq4-xts.prefill-a8.code24` (0.014228) and the same two
+  for `gfx1151`. The `.kldseq` is byte-identical on the 7900 XTX and the Strix
+  Halo (WT2 sha `04e19df9...`, code24 `437e422d...`), every chunk's logits digest
+  equal, so a re-run on either card must reproduce the same bytes. Paired against
+  the same card's scalar AR n=1 run (`inkling_kld pair`), the A8 prefill is within
+  noise on all four cells (bootstrap 95% CI of the delta spans zero; WT2 on the XTX
+  0.020099 to 0.020341, WT2 on the Halo 0.019971 to 0.020341, code24 on the XTX
+  0.014265 to 0.014228, code24 on the Halo 0.014390 to 0.014228); the F16/F16
+  control scores 0.019976 / 0.014135 on both cards. gfx11 refuses the dense FP8
+  and grouped A4/FP8 prefill tiers (`prefill_routes_executable`); the tiers scored
+  here are A8 and the F16 control. The A8 rows were re-run with the evaluator built
+  from the slice-6 tip (`pin:evaluator/inkling_kld-8e3ed35144`) and reproduce the
+  earlier pre-rebase run byte for byte (kldseq, mean, overall logits digest);
+  the scalar and F16 figures above come from that earlier run.
 
 Reproduce one cell from the worktree root (the receipt records the commit
 of the working directory):

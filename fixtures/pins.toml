@@ -196,6 +196,21 @@ recipe = "hipfire-quantize --format mq4v2 --arch-id 24 from thinkingmachines/Ink
 date = "2026-11-26"
 note = "Raufaser's PR #1192 file; local copy ~/.hipfire/models/inkling2/ on hiptrx"
 
+[model."inkling2-mini.mq4-xts"]
+status = "current"
+role = "Inkling-2-Mini (arch 24) default artifact `inkling2:mini-mq4-xts`: MQ4V2 XT symmetric (H2 GPTQ + AWQ, F16 routers); the gfx1100/gfx1151 prefill and decode port is pinned on it"
+hf_repo = "hipfire-models/inkling2-mini"
+file = "inkling2-mini.mq4-xts"
+registry_tag = "inkling2:mini-mq4-xts"
+aliases = ["inkling2", "inkling2:mini"]
+size_bytes = 14442113024
+sha256 = "3589198de91dad86aabded809e28387dadaefdf66e4ce58cd474436cb4bc727b"
+md5 = "e7d4e068e6bf57e6cd93421dbe20e94d"
+recipe = "hipfire-quantize --format mq4v2 --arch-id 24 from thinkingmachines/Inkling-2-Mini@c9d028302cd0f035fdf8e7e91f089a4ce94d2195: qt44 symmetric experts, H2 per-expert Hessian GPTQ + AWQ, F16 routers"
+date = "2026-11-29"
+mirrored_in = ["registry/v1.json"]
+note = "pinned here with the gfx1100/gfx1151 KLD rows; local copy ~/qcal/models/inkling2/ on hipx and hiptrx"
+
 # ---------------------------------------------------------------------------
 # DFlash drafts
 # ---------------------------------------------------------------------------
@@ -482,6 +497,19 @@ toolchain = "ROCm 10.1 / HIP 7.16.26385 / clang 24"
 receipt = "/home/kaden/qcal/release-0.5.0/inkling/teacher/RESULT.md"
 date = "2026-11-26"
 
+[evaluator."inkling_kld-8e3ed35144"]
+status = "current"
+role = "Inkling-2-Mini (arch 24) paired KLD evaluator with the gfx1100/gfx1151 blocked-prefill route: `eval --route prefill --prefill-routes dense=T,experts=T`, per-chunk effective_route, `pair`"
+tool = "inkling_kld"
+commit = "8e3ed35144"
+binary_md5 = "7eaf6c4cc0775935abbd86cc57171db2"
+binary_sha256 = "03c1c1181e480b7d12cd19ad10817123eb32b986ff3e012c3327464b04257e42"
+build_arch = ["gfx1201"]
+toolchain = "ROCm 10.1 / HIP 7.16.26385 / clang 24"
+receipt = "/home/kaden/qcal/release-0.5.0/inkling/cards/hw-s6-out/bins.md5"
+date = "2026-11-29"
+note = "built on hiptrx from the slice-6 code tree (8e3ed35144; built pre-rebase from the identical source as e0bdf5615e, the rebase added only a docs/env-vars.md regen line); its kldseq receipts record engine_commit unknown; the pre-rebase binary (md5 34ce5ca3...) produced the same kldseq bytes"
+
 # ---------------------------------------------------------------------------
 # KLD pins: Qwen3.8-27B (eval_hipfire --scoring-mode prefill --max-chunks 24)
 # and Flash-Next gfx942 (qwen4_kld eval --decode). Method: docs/fixtures.md.
@@ -704,6 +732,70 @@ evaluator = "inkling_kld-595afab91e"
 receipt = "/home/kaden/qcal/release-0.5.0/inkling/teacher/RESULT.md"
 date = "2026-11-26"
 note = "byte-identical in two fresh runs, cards C and B (fabric j11272, j11273); every chunk's logits digest equal"
+
+# gfx1100 / gfx1151: blocked prefill (forward_prefill_gpu over [0, 2047)), dense A8 + experts A8,
+# scored by `inkling_kld eval --route prefill --prefill-routes dense=a8,experts=a8`.
+# The kldseq is byte-identical on both cards (every chunk's logits digest equal).
+
+[kld."gfx1100.inkling2-mq4-xts.prefill-a8.wt2"]
+status = "current"
+arch = "gfx1100"
+route = "Inkling blocked prefill dense=A8 experts=A8 (hipfire_loader::load_model + reset_session_state + forward_prefill_gpu over [0, score_to), head on the scored rows, one fresh process per chunk), F16 KV, max_seq 32768"
+kv_flags = ""
+corpus = "WT2"
+kld = 0.020341
+kldseq_sha256 = "04e19df957cbedc61827afd0229792f9f93b56e40ad59232ddd7872f27c1a98e"
+model = "inkling2-mini.mq4-xts"
+reference = "inkling2-src-wt2-24x2048.v3.kldref"
+evaluator = "inkling_kld-8e3ed35144"
+receipt = "hipx:/home/kaden/qcal/release-0.5.0/inkling/cards/s6-kld-run/kld/xtx/wt2/prefill-a8.kldseq.json"
+date = "2026-11-29"
+note = "7900 XTX (hipx card xtx, fabric j6040); byte-identical to the gfx1151 kldseq and to the pre-rebase run (s3-run); scalar AR n=1 on the same card 0.020099, F16/F16 prefill 0.019976 (kldseq f457c480), both from the pre-rebase run"
+
+[kld."gfx1100.inkling2-mq4-xts.prefill-a8.code24"]
+status = "current"
+arch = "gfx1100"
+route = "Inkling blocked prefill dense=A8 experts=A8 (hipfire_loader::load_model + reset_session_state + forward_prefill_gpu over [0, score_to), head on the scored rows, one fresh process per chunk), F16 KV, max_seq 32768"
+kv_flags = ""
+corpus = "code24"
+kld = 0.014228
+kldseq_sha256 = "437e422dcad5eaff68bc9423992216ac583edfbc7e36e505acc1657d54c58f3b"
+model = "inkling2-mini.mq4-xts"
+reference = "inkling2-src-code24-24x2048.v3.kldref"
+evaluator = "inkling_kld-8e3ed35144"
+receipt = "hipx:/home/kaden/qcal/release-0.5.0/inkling/cards/s6-kld-run/kld/xtx/code24/prefill-a8.kldseq.json"
+date = "2026-11-29"
+note = "7900 XTX (hipx card xtx, fabric j6040); byte-identical to the gfx1151 kldseq and to the pre-rebase run (s3-run); scalar AR n=1 on the same card 0.014265, F16/F16 prefill 0.014135 (kldseq 8ee29440), both from the pre-rebase run"
+
+[kld."gfx1151.inkling2-mq4-xts.prefill-a8.wt2"]
+status = "current"
+arch = "gfx1151"
+route = "Inkling blocked prefill dense=A8 experts=A8 (hipfire_loader::load_model + reset_session_state + forward_prefill_gpu over [0, score_to), head on the scored rows, one fresh process per chunk), F16 KV, max_seq 32768"
+kv_flags = ""
+corpus = "WT2"
+kld = 0.020341
+kldseq_sha256 = "04e19df957cbedc61827afd0229792f9f93b56e40ad59232ddd7872f27c1a98e"
+model = "inkling2-mini.mq4-xts"
+reference = "inkling2-src-wt2-24x2048.v3.kldref"
+evaluator = "inkling_kld-8e3ed35144"
+receipt = "hipx:/home/kaden/qcal/release-0.5.0/inkling/cards/s6-kld-run/kld/halo/wt2/prefill-a8.kldseq.json"
+date = "2026-11-29"
+note = "Strix Halo (hipx card halo, fabric j6041); byte-identical to the gfx1100 kldseq and to the pre-rebase run (s3-run); scalar AR n=1 on the same card 0.019971, F16/F16 prefill 0.019976 (kldseq f457c480), both from the pre-rebase run"
+
+[kld."gfx1151.inkling2-mq4-xts.prefill-a8.code24"]
+status = "current"
+arch = "gfx1151"
+route = "Inkling blocked prefill dense=A8 experts=A8 (hipfire_loader::load_model + reset_session_state + forward_prefill_gpu over [0, score_to), head on the scored rows, one fresh process per chunk), F16 KV, max_seq 32768"
+kv_flags = ""
+corpus = "code24"
+kld = 0.014228
+kldseq_sha256 = "437e422dcad5eaff68bc9423992216ac583edfbc7e36e505acc1657d54c58f3b"
+model = "inkling2-mini.mq4-xts"
+reference = "inkling2-src-code24-24x2048.v3.kldref"
+evaluator = "inkling_kld-8e3ed35144"
+receipt = "hipx:/home/kaden/qcal/release-0.5.0/inkling/cards/s6-kld-run/kld/halo/code24/prefill-a8.kldseq.json"
+date = "2026-11-29"
+note = "Strix Halo (hipx card halo, fabric j6041); byte-identical to the gfx1100 kldseq and to the pre-rebase run (s3-run); scalar AR n=1 on the same card 0.014390, F16/F16 prefill 0.014135 (kldseq 8ee29440), both from the pre-rebase run"
 
 # Previous: pre-canonical RDNA pins (ROCm 10.1 / HIP 7.16), superseded by the
 # canonical GDN prefill re-pin of 2026-11-12.
