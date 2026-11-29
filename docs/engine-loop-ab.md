@@ -265,17 +265,20 @@ still hold it after its bench returned.
   Qwen4 MTP route and its baseline are in `benchmarks/engine-loop-ab/`.
 - `require_reuse`: the cache cell is strict. Every multi-turn follow-up on the
   engine arm and on `ref` must reuse a prefix, every first turn must start cold
-  (cached 0), both arms must hold the same requests, and each k>1 request must
-  equal its k=1 request. A refused lane record or earlier-turn reuse is
-  reported but exempts nothing. Without it, zero prefix hits only mark the run
-  `pass-partial`. Use it on a route whose conversations open with a long prefix
-  of their own, e.g. a `--bench-shape betterbench --bb-corpus` corpus whose
-  system messages are longer than 256 tokens (Gemma 4 records 256-token
-  boundaries, HIPF-632). The bench reuses each conversation's prompts in every
-  sample, so a first turn at k>1 is warm from the k=1 sample of the same
-  daemon: run one route per k (`"k": "1"`, `"2"`, `"4"`, a fresh bench and
-  daemon each) and judge the merged arms; the fairness sweep stays
-  interleaved.
+  (cached 0), both arms must hold the same requests, every k=1 request must
+  have its twin at every route k and every first turn its follow-up, and each
+  k>1 request must equal its k=1 request. A refused lane record or
+  earlier-turn reuse is reported but exempts nothing. The gate asks for a
+  reuse above 0, not a stated boundary: follow-ups that all reuse 256 instead
+  of 512 on both loops pass (only a k>1 drop below its C1 request fails).
+  Without the key, zero prefix hits only mark the run `pass-partial`. Use it
+  on a route whose conversations open with a long prefix of their own, e.g. a
+  `--bench-shape betterbench --bb-corpus` corpus whose system messages are
+  longer than 256 tokens (Gemma 4 records 256-token boundaries, HIPF-632).
+  The bench reuses each conversation's prompts in every sample, so the harness
+  runs one bench (and daemon) per k on such a route, as on a `chat_system`
+  route, and judges the merged arms. Add `require_overlap` to keep a
+  serialized engine k>1 cell failing.
 - `load`: params merged into every `load` request the bench sends, by the wire
   tap (the requests on `<wire>.in` show them; a leading `~` in a string value
   is expanded). For a load knob the bench lacks, e.g. the Gemma 4 EAGLE
@@ -296,6 +299,10 @@ still hold it after its bench returned.
   measures stream overlap, not batched compute: step-interleaved decode with
   no throughput gain passes it, so read out tok/s against the target. A
   `noslots` arm runs one request at a time by design and is not gated.
+  The bench still exits 1 on that rule; an arm whose bench failed only that
+  way (its last error is `overlap check failed`, every cell present) does not
+  fail as `bench rc`, and the receipt lists the error under the arm's
+  `bench_overlap_fail` (Loki HIPF-672 B1).
   Without the key the cell is listed as `serialized` only. The receipt also
   lists `max_active_lanes` per cell (the most requests that held state at the
   same time as any request of the cell); it is a measurement only from daemons

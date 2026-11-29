@@ -919,10 +919,10 @@ def conc_self_test():
     unex = cj(eng=conc_arm("engine", "noslots", cached=0), leg=conc_arm("legacy", "noslots", cached=0), c={})
     assert unex["ok"] and unex["unexercised"]
     zero = cj(eng=conc_arm("engine", "noslots", cached=0), leg=conc_arm("legacy", "noslots", cached=0),
-              c={"require_reuse": True})
+              c={"require_reuse": True, "k": "1,4"})
     assert zero["fails"] == ["engine-noslots: follow-up reused 0 4"], zero["fails"]
     # require_reuse is strict on each request and on ref too, never exempts (Loki HIPF-639 S2)
-    rr = {"require_reuse": True}
+    rr = {"require_reuse": True, "k": "1,4"}
     assert cj(c=rr)["ok"], cj(c=rr)
     one = conc_arm("engine", "noslots")
     one["reqs"]["multiturn/4/1/0/1"] = req("cd", cached=0)
@@ -930,12 +930,22 @@ def conc_self_test():
     leg0 = conc_arm("legacy", "noslots")
     leg0["reqs"]["multiturn/1/1/0/1"] = req("cd", cached=0, loop="legacy")
     assert "engine-noslots: follow-up reused 0 1" in cj(leg=leg0, c=rr)["fails"]
-    gone = conc_arm("engine", "noslots")
-    del gone["reqs"]["multiturn/1/1/0/1"]
-    assert not cj(eng=gone, c=rr)["ok"]
-    ref_ = conc_arm("engine", "noslots", mt4=req("cd", cached=0))
+    gone = conc_arm("engine", "noslots")  # a k>1 request missing from the engine arm only (Loki HIPF-672 N1)
+    del gone["reqs"]["multiturn/4/1/0/1"]
+    assert "engine-noslots: requests not in both arms 1" in cj(eng=gone, c=rr)["fails"]
+    both = [conc_arm("engine", "noslots"), conc_arm("legacy", "noslots")]  # missing from both (HIPF-672 S1)
+    for a in both:
+        del a["reqs"]["multiturn/4/1/0/1"]
+    assert cj(eng=both[0], leg=both[1], c=rr)["fails"] == ["engine-noslots: expected requests missing 1"]
+    for a in both:
+        a["reqs"] = {k: x for k, x in a["reqs"].items() if k.split("/")[1] == "1"}  # no k=4 at all
+    assert cj(eng=both[0], leg=both[1], c=rr)["fails"] == ["engine-noslots: expected requests missing 3"]
+    # a refused follow-up reusing less than ref and C1 (same ids) still fails (Loki HIPF-672 N2)
+    ref_ = conc_arm("engine", "noslots", mt4=req("cd", cached=3))
     ref_["refused"] = ["multiturn/4/1/0/1"]
-    assert not cj(eng=ref_, c=rr)["ok"]
+    assert cj(eng=ref_, c=rr)["fails"] == ["engine-noslots: cached_tokens < ref 1",
+                                           "engine-noslots: cached_tokens < C1 1"], cj(eng=ref_, c=rr)
+    assert cj(eng=ref_, c={"k": "1,4"})["ok"]  # without require_reuse the refusal exempts it
     def warm(loop):
         a = conc_arm(loop, "noslots", mt4=req("xx", cached=5, loop=loop))
         a["reqs"]["multiturn/4/1/0/0"] = req(cached=5, loop=loop)
@@ -1442,10 +1452,12 @@ def run_conc(args, route, out):
     tap.write_text(TAP)
     tap.chmod(0o755)
     arms = {}
-    groups = [[k] for k in points] if route.get("chat_system") else [points]
+    # one bench per k on a chat_system or require_reuse route: there a round's k>1 conversation
+    # would reuse its k=1 twin's long system prefix (Loki HIPF-645 B1, HIPF-639 B1)
+    groups = [[k] for k in points] if route.get("chat_system") or c.get("require_reuse") else [points]
     for loop, backend in c.get("arms", [["legacy", "noslots"], ["engine", "noslots"]]):
         arm = {"loop": loop, "backend": backend, "rc": 0, "cmd": [], "host": None, "cells": {}, "reqs": {},
-               "refused": [], "refusals_unmapped": []}
+               "refused": [], "refusals_unmapped": [], "bench_overlap_fail": []}
         for ks in groups:
             base = out / (f"{route['name']}.conc.{loop}-{backend}" + ("" if len(groups) == 1 else f".k{ks[0]}"))
             wire = Path(f"{base}.wire.jsonl")
@@ -1470,9 +1482,16 @@ def run_conc(args, route, out):
                 cells = []
             with wire.open() as f:
                 reqs = wire_requests(f, bench_order(workloads, ks, runs))
+            log = Path(f"{base}.log").read_text(errors="replace")
             with wire.open() as f:
-                refused, unmapped = refused_followups(f, Path(f"{base}.log").read_text(errors="replace"),
-                                                      bench_order(workloads, ks, runs))
+                refused, unmapped = refused_followups(f, log, bench_order(workloads, ks, runs))
+            # the bench exits 1 last when its TTFT-linearity overlap rule rejected every sample of a
+            # k>1 cell; that rule also rejects a correct engine whose first-wave prefills are long,
+            # so `serialized` (frac_all_decoding) judges overlap instead (Loki HIPF-646 S1, HIPF-672 B1)
+            errs = re.findall(r"^hipfire: (.*)$", log, re.M)
+            if rc == 1 and cells and errs and errs[-1].startswith("overlap check failed"):
+                arm["bench_overlap_fail"].append(errs[-1])
+                rc = 0
             arm["rc"] = arm["rc"] or rc
             arm["cmd"].append(" ".join(cmd))
             arm["cells"].update({f"{x['workload']}/{x['k']}": cell_metrics(x) for x in cells})
@@ -1601,6 +1620,13 @@ def judge_conc(arms, c, expect_engine, eos_ids=()):
         r["warm_first"] = sorted({f"{t}:{k}" for t, rs in ((tag, reqs), ("ref", rr)) for k in rs
                                   if k.startswith("multiturn/") and k.endswith("/0") and cached(rs[k])})
         r["key_mismatch"] = sorted(set(reqs) ^ set(rr))
+        # every k=1 request has its twin at every route k, and every first turn its follow-up
+        # (a request missing from both arms passes key_mismatch, Loki HIPF-672 S1)
+        pts = sorted({int(x) for x in str(c.get("k", "1,2,4")).split(",")})
+        r["key_missing"] = sorted({at(k, p) for rs in (reqs, rr) for k in rs if k.split("/")[1] == "1"
+                                   for p in pts if at(k, p) not in rs}
+                                  | {k[:-1] + "1" for rs in (reqs, rr) for k in rs
+                                     if k.startswith("multiturn/") and k.endswith("/0") and k[:-1] + "1" not in rs})
         if strict and not follow:
             fails.append(f"{tag}: require_reuse without multi-turn follow-ups")
         elif follow and not r["cache_hits"][0] and not strict:
@@ -1662,6 +1688,7 @@ def judge_conc(arms, c, expect_engine, eos_ids=()):
                           ("follow-up reused 0", strict and r["reused_none"]),
                           ("warm first turn", strict and r["warm_first"]),
                           ("requests not in both arms", strict and r["key_mismatch"]),
+                          ("expected requests missing", strict and r["key_missing"]),
                           ("G-spec", not all(r["g_spec"].values())),
                           ("lane tau", [k for k, v in r["lane_tau"].items() if not v["pass"]]),
                           ("target", [k for k, v in r["target"].items() if not v])):
