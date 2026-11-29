@@ -471,6 +471,29 @@ impl PrefillBlockPlan {
         }
     }
 
+    /// The load-failure reason when a known budget admits no rung, not even
+    /// the floor: the blocked prefill could not run its working set after the
+    /// load. `None` when the floor fits or the device reported no free memory
+    /// (the floor's scratch allocation then decides, see [`Self::choose`]).
+    pub fn unfit(&self, cfg: &Inkling2Config) -> Option<String> {
+        let budget = self.budget_bytes?;
+        let need = Self::need_bytes(cfg, self.rows);
+        let gib = |b: u64| b as f64 / (1u64 << 30) as f64;
+        (need > budget).then(|| {
+            format!(
+                "inkling2 prefill: the {}-row floor needs {:.3} GiB (scratch {:.3} + working set {:.3} \
+                 + headroom {:.3}), {:.3} GiB free after the load: no blocked-prefill rung fits; \
+                 load refused (lower max_seq or free VRAM)",
+                self.rows,
+                gib(need),
+                gib(self.scratch_bytes),
+                gib(self.working_set_bytes),
+                gib(PREFILL_VRAM_HEADROOM_BYTES),
+                gib(budget)
+            )
+        })
+    }
+
     /// One log line for a load that did not get the widest rung.
     pub fn fallback_line(&self, cfg: &Inkling2Config) -> Option<String> {
         let widest = self.refused?;
@@ -3951,5 +3974,12 @@ mod tests {
         assert_eq!((p.rows, p.refused), (512, Some(2048)));
         assert!(p.fallback_line(&cfg).unwrap().contains("512-row"));
         assert!(pick(Some(32 << 30)).fallback_line(&cfg).is_none());
+        // A known budget below the floor's need is a load failure; an
+        // unknown budget or a fitting floor is not.
+        assert!(pick(Some(0)).unfit(&cfg).unwrap().contains("load refused"));
+        assert!(pick(Some(need(512) - 1)).unfit(&cfg).is_some());
+        assert!(pick(Some(need(512))).unfit(&cfg).is_none());
+        assert!(pick(None).unfit(&cfg).is_none());
+        assert!(pick(Some(32 << 30)).unfit(&cfg).is_none());
     }
 }

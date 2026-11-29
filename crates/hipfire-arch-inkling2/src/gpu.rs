@@ -2158,6 +2158,16 @@ pub fn upload(
                 .ok()
                 .map(|(free, _)| (free + g.pool_parked_bytes()) as u64);
             let plan = crate::gpu_prefill::PrefillBlockPlan::choose(cfg, budget);
+            // gfx1100 / gfx1151 fail closed: a certified XTS load there either
+            // gets a rung its known free VRAM admits or fails here with the
+            // bytes, never a prefill that cannot hold its working set
+            // (gfx1201 keeps the floor and lets the scratch allocation decide).
+            if !g.arch_caps.is_gfx1201() {
+                if let Some(why) = plan.unfit(cfg) {
+                    state.free_gpu(g);
+                    return Err(why);
+                }
+            }
             match crate::gpu_prefill::PrefillScratch::new(g, cfg, plan.rows) {
                 Ok(s) => state.prefill_scratch = Some(s),
                 Err(e) => {
