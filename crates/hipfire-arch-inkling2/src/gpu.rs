@@ -3856,6 +3856,42 @@ mod tests {
         assert!(Inkling2KvCodec::from_kv_mode(Some("fwht2-lloyd2")).is_err());
         // conv: 48 visits x 6656 x 3 taps x 4 B.
         assert_eq!(48 * INKLING2_CONV_WIDTH * 3 * 4, 3_833_856);
+        let cfg = Inkling2Config::from_metadata_json(crate::TEST_METADATA).unwrap();
+        // kv_state_bytes prices each plane at its allocation granule, with the
+        // encoded row bytes counted once per head (never multiplied by
+        // head_dim a second time).
+        let overhead = 3_833_856u64
+            + device_alloc_bytes(32768usize.saturating_sub(cfg.log_floor) as u64 * 4);
+        for codec in [
+            Inkling2KvCodec::F16,
+            Inkling2KvCodec::Q8,
+            Inkling2KvCodec::Q4,
+            Inkling2KvCodec::Fwht4Lloyd4,
+            Inkling2KvCodec::Fwht3Lloyd3,
+            Inkling2KvCodec::Fwht2Lloyd2,
+        ] {
+            let planes: u64 = (0..cfg.loop_cfg.n_slot())
+                .map(|v| {
+                    let rows = if cfg.swa_layers[cfg.loop_cfg.layer_phys(v)] {
+                        1024u64
+                    } else {
+                        32768u64
+                    };
+                    if codec.is_q8() {
+                        2 * device_alloc_bytes(rows * INKLING2_Q8_ROW_BYTES as u64)
+                    } else {
+                        2 * cfg.n_head_kv as u64
+                            * device_alloc_bytes(rows * codec.kv_row_bytes(cfg.head_dim) as u64)
+                    }
+                })
+                .sum();
+            assert_eq!(
+                kv_state_bytes(&cfg, 32768, codec),
+                planes + overhead,
+                "{}",
+                codec.name()
+            );
+        }
     }
 
     #[test]
