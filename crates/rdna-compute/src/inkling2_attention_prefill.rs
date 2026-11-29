@@ -65,6 +65,11 @@ pub const INKLING2_ATTN_PREFILL_Q8_GFX1100_MODULE: &str = "inkling2_attention_pr
 pub const INKLING2_ATTN_PREFILL_Q8_GFX1100_HIP_SRC: &str =
     include_str!("../../../kernels/src/inkling2_attn_fa2_prefill_q8.gfx1100.hip");
 pub const INKLING2_ATTN_PREFILL_Q8_GFX1100_SYMBOL: &str = "inkling2_attn_fa2_prefill_q8_gfx1100";
+/// Developer-only packed-Q4 (HFQ4-G128) gfx1100 module, source and symbol.
+pub const INKLING2_ATTN_PREFILL_Q4_GFX1100_MODULE: &str = "inkling2_attention_prefill_q4_gfx1100";
+pub const INKLING2_ATTN_PREFILL_Q4_GFX1100_HIP_SRC: &str =
+    include_str!("../../../kernels/src/inkling2_attn_fa2_prefill_q4.gfx1100.hip");
+pub const INKLING2_ATTN_PREFILL_Q4_GFX1100_SYMBOL: &str = "inkling2_attn_fa2_prefill_q4_gfx1100";
 /// gfx1201 symbol.
 pub const INKLING2_ATTN_PREFILL_GFX1201_SYMBOL: &str = "inkling2_attn_fa2_prefill_gfx1201";
 
@@ -445,10 +450,11 @@ pub struct Inkling2PrefillAttn<'a> {
     /// F32 `[16, n_extent]` relative table.
     pub table: &'a GpuTensor,
     /// The visit's eight K and V cache head planes. F16 uses `[ring_rows, 128]`;
-    /// the packed-Q8 launcher uses 136-byte records.
+    /// the packed-Q8 launcher uses 136-byte records, the packed-Q4 launcher
+    /// 72-byte HFQ4-G128 records.
     pub k_cache: &'a [GpuTensor],
     pub v_cache: &'a [GpuTensor],
-    /// The block's head-major K/V staging planes, F16 or packed Q8 according
+    /// The block's head-major K/V staging planes, F16 or packed Q8/Q4 according
     /// to the selected launcher.
     pub k_stage: &'a GpuTensor,
     pub v_stage: &'a GpuTensor,
@@ -499,6 +505,28 @@ impl Gpu {
             INKLING2_ATTN_HEAD_DIM * 2,
             crate::DType::F16,
             "inkling2_attn_prefill_fa2",
+        )
+    }
+
+    /// Developer-only packed-Q4 blocked prefill attention on exact gfx1100.
+    pub fn inkling2_attn_prefill_fa2_q4(&mut self, a: &Inkling2PrefillAttn<'_>) -> HipResult<()> {
+        if !self.arch_caps.is_gfx1100() {
+            return Err(HipError::new(
+                0,
+                &format!(
+                    "inkling2_attn_prefill_fa2_q4: gfx1100 only, not {}",
+                    self.arch
+                ),
+            ));
+        }
+        self.inkling2_attn_prefill_fa2_impl(
+            a,
+            INKLING2_ATTN_PREFILL_Q4_GFX1100_MODULE,
+            INKLING2_ATTN_PREFILL_Q4_GFX1100_HIP_SRC,
+            INKLING2_ATTN_PREFILL_Q4_GFX1100_SYMBOL,
+            72,
+            crate::DType::Raw,
+            "inkling2_attn_prefill_fa2_q4",
         )
     }
 
@@ -672,5 +700,26 @@ impl Gpu {
                 b
             },
         )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The gfx1100 packed-Q4 source keeps the Q8 schedule with an HFQ4-G128
+    /// loader on 72-byte records: the symbol exists, the nibble addressing
+    /// and the 72-byte stride are present, and no Q8 136-byte stride remains.
+    #[test]
+    fn q4_gfx1100_source_contract() {
+        let src = INKLING2_ATTN_PREFILL_Q4_GFX1100_HIP_SRC;
+        assert!(src.contains("inkling2_attn_fa2_prefill_q4_gfx1100"));
+        assert_eq!(
+            INKLING2_ATTN_PREFILL_Q4_GFX1100_SYMBOL,
+            "inkling2_attn_fa2_prefill_q4_gfx1100"
+        );
+        assert!(src.contains("row[8+c*4+(i>>1)]"));
+        assert!(src.contains("* 72"));
+        assert!(!src.contains("136"));
     }
 }

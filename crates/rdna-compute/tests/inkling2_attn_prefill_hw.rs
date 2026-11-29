@@ -39,6 +39,12 @@ const NREL: usize = 16;
 const EXT: usize = 1024;
 const BAR: f64 = 1e-5;
 
+/// Q4 absolute bar: the 4-bit codec's F16 fill rounding plus 2048-key FA2
+/// accumulation cannot hold the lossless-codec 1e-5 on the largest cell
+/// (measured 5.6e-5 at 2048 full-causal keys; mapping bugs still show as
+/// O(1) errors, and the model-level r/KL envelope is the acceptance metric).
+const Q4_BAR: f64 = 1e-4;
+
 struct Lcg(u64);
 impl Lcg {
     fn unit(&mut self) -> f32 {
@@ -453,6 +459,181 @@ fn case_q8(
     worst
 }
 
+/// HFQ4-G128 record bytes and the F16-rounded values the FA2 kernel consumes.
+fn q4(v: &[f32]) -> (Vec<u8>, Vec<f32>) {
+    assert!(!v.is_empty() && v.len() % D == 0);
+    let mut bytes = Vec::with_capacity(v.len() / D * 72);
+    let mut decoded = Vec::with_capacity(v.len());
+    for row in v.chunks_exact(D) {
+        let min = row.iter().fold(f32::INFINITY, |m, &x| m.min(x));
+        let max = row.iter().fold(f32::NEG_INFINITY, |m, &x| m.max(x));
+        let scale = (max - min) / 15.0;
+        let inv = if scale > 0.0 { 1.0 / scale } else { 0.0 };
+        bytes.extend_from_slice(&scale.to_le_bytes());
+        bytes.extend_from_slice(&min.to_le_bytes());
+        let base = bytes.len();
+        bytes.resize(base + 64, 0);
+        for (i, &x) in row.iter().enumerate() {
+            let q = ((x - min) * inv).round_ties_even().clamp(0.0, 15.0);
+            bytes[base + i / 2] |= (q as u8) << (4 * (i % 2));
+            // Single-rounding FMA to match the device: HIP fuses
+            // `scale * q + zero` in both the FA2 fill and the scalar
+            // decode path (`__float2half(ksc * q + kzr)`).
+            decoded.push(half::f16::from_f32(scale.mul_add(q, min)).to_f32());
+        }
+    }
+    (bytes, decoded)
+}
+
+fn upload_q4(gpu: &mut Gpu, bytes: &[u8]) -> GpuTensor {
+    let mut t = gpu.upload_raw(bytes, &[bytes.len()]).unwrap();
+    t.dtype = DType::Raw;
+    t
+}
+
+fn case_q4(
+    gpu: &mut Gpu,
+    rows: usize,
+    pos0: usize,
+    window: usize,
+    all_rows: bool,
+    poison: bool,
+) -> f64 {
+    let ring = if window > 0 { window } else { 2112 };
+    let last = pos0 + rows - 1;
+    let mut r = Lcg(0x517c_c1b7 ^ (rows * 131 + pos0 * 7 + window) as u64);
+    let mut o = Ops {
+        q: r.vec(rows * H * D, 2.0),
+        rel: r.vec(rows * H * NREL, 1.0),
+        sinks: r.vec(rows * H, 1.0),
+        table: r.vec(NREL * EXT, 0.5),
+        kf: vec![],
+        vf: vec![],
+    };
+    let (mut kc, mut vc, mut ksb, mut vsb) = (vec![], vec![], vec![], vec![]);
+    let (mut kc_bytes, mut vc_bytes) = (vec![], vec![]);
+    for _ in 0..KVH {
+        let (kb, kr) = q4(&r.vec((last + 1) * D, 1.0));
+        let (vb, vr) = q4(&r.vec((last + 1) * D, 1.0));
+        let mut kcb = vec![0xffu8; ring * 72];
+        let mut vcb = vec![0xffu8; ring * 72];
+        if !poison {
+            kcb.fill(0);
+            vcb.fill(0);
+        }
+        let lo = if window > 0 {
+            pos0.saturating_sub(window)
+        } else {
+            0
+        };
+        for j in lo..pos0 {
+            let s = (j % ring) * 72;
+            kcb[s..s + 72].copy_from_slice(&kb[j * 72..(j + 1) * 72]);
+            vcb[s..s + 72].copy_from_slice(&vb[j * 72..(j + 1) * 72]);
+        }
+        kc.push(upload_q4(gpu, &kcb));
+        vc.push(upload_q4(gpu, &vcb));
+        kc_bytes.push(kcb);
+        vc_bytes.push(vcb);
+        ksb.extend_from_slice(&kb[pos0 * 72..]);
+        vsb.extend_from_slice(&vb[pos0 * 72..]);
+        o.kf.push(kr);
+        o.vf.push(vr);
+    }
+    let sentinel = vec![f32::from_bits(SENTINEL); (rows + 1) * H * D];
+    let a = Inkling2PrefillAttn {
+        q: &gpu.upload_f32(&o.q, &[rows, H, D]).unwrap(),
+        rel: &gpu.upload_f32(&o.rel, &[rows, H, NREL]).unwrap(),
+        sinks: &gpu.upload_f32(&o.sinks, &[rows, H]).unwrap(),
+        table: &gpu.upload_f32(&o.table, &[NREL, EXT]).unwrap(),
+        k_cache: &kc,
+        v_cache: &vc,
+        k_stage: &upload_q4(gpu, &ksb),
+        v_stage: &upload_q4(gpu, &vsb),
+        out: &gpu.upload_f32(&sentinel, &[sentinel.len()]).unwrap(),
+        rows,
+        pos0,
+        window,
+        ring_rows: ring,
+        n_extent: EXT,
+    };
+    let ctx = format!("q4 rows {rows} pos0 {pos0} window {window}");
+    gpu.inkling2_attn_prefill_fa2_q4(&a).unwrap();
+    let to_f32 = |b: &[u8]| -> Vec<f32> {
+        b.chunks_exact(4)
+            .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+            .collect()
+    };
+    let got_all = to_f32(&gpu.download_raw_bytes(a.out).unwrap());
+    let got = &got_all[..rows * H * D];
+    assert!(
+        got_all[rows * H * D..]
+            .iter()
+            .all(|x| x.to_bits() == SENTINEL),
+        "{ctx}: output canary stomped"
+    );
+    assert!(
+        got.iter().all(|x| x.is_finite()),
+        "{ctx}: non-finite output"
+    );
+    for h in 0..KVH {
+        assert_eq!(
+            gpu.download_raw_bytes(&kc[h]).unwrap(),
+            kc_bytes[h],
+            "{ctx}: K cache plane {h} modified"
+        );
+        assert_eq!(
+            gpu.download_raw_bytes(&vc[h]).unwrap(),
+            vc_bytes[h],
+            "{ctx}: V cache plane {h} modified"
+        );
+    }
+    assert_eq!(
+        gpu.download_raw_bytes(a.k_stage).unwrap(),
+        ksb,
+        "{ctx}: K stage modified"
+    );
+    assert_eq!(
+        gpu.download_raw_bytes(a.v_stage).unwrap(),
+        vsb,
+        "{ctx}: V stage modified"
+    );
+    gpu.inkling2_attn_prefill_fa2_q4(&a).unwrap();
+    let again = to_f32(&gpu.download_raw_bytes(a.out).unwrap());
+    assert!(
+        got.iter()
+            .zip(&again[..rows * H * D])
+            .all(|(x, y)| x.to_bits() == y.to_bits()),
+        "{ctx}: not bitwise run to run"
+    );
+    let rows_s: Vec<usize> = if all_rows {
+        (0..rows).collect()
+    } else {
+        let mut v: Vec<usize> = [
+            0, 1, 15, 16, 31, 32, 63, 64, 65, 127, 255, 300, 447, 511, 1023, 1500,
+        ]
+        .into_iter()
+        .filter(|&i| i < rows)
+        .collect();
+        v.push(rows - 1);
+        v.dedup();
+        v
+    };
+    let mut worst = 0.0f64;
+    for &i in &rows_s {
+        let want = reference(&o, pos0, window, i);
+        for (k, w) in want.iter().enumerate() {
+            worst = worst.max((got[i * H * D + k] as f64 - w).abs());
+        }
+    }
+    eprintln!("{ctx}: max |q4 fa2 - f64| {worst:.2e} (bar {Q4_BAR:.0e})");
+    assert!(worst <= Q4_BAR, "{ctx}: {worst:.2e} > {Q4_BAR:.0e}");
+    for t in kc.into_iter().chain(vc) {
+        gpu.free_tensor(t).unwrap();
+    }
+    worst
+}
+
 fn card(accept: &[&str]) -> Option<Gpu> {
     let gpu = Gpu::init().expect("GPU required");
     if !accept.contains(&gpu.arch.as_str()) {
@@ -571,6 +752,33 @@ fn prefill_fa2_q8_matches_f64_reference_gfx1100() {
         worst = worst.max(case_q8(&mut gpu, rows, pos0, window, false, true));
     }
     eprintln!("gfx1100 Q8 prefill FA2 matrix: worst {worst:.2e} (bar {BAR:.0e})");
+}
+
+#[test]
+#[ignore = "requires gfx1100 and the HIP toolchain"]
+fn prefill_fa2_q4_matches_f64_reference_gfx1100() {
+    let Some(mut gpu) = card(&["gfx1100"]) else {
+        return;
+    };
+    let matrix = [
+        (1, 0, 1024),
+        (1, 1024, 1024),
+        (37, 1000, 1024),
+        (65, 1900, 1024),
+        (512, 1024, 1024),
+        (1024, 1024, 1024),
+        (2048, 0, 1024),
+        (1, 777, 0),
+        (70, 2040, 0),
+        (512, 0, 0),
+        (512, 1536, 0),
+        (2048, 0, 0),
+    ];
+    let mut worst = 0.0f64;
+    for (rows, pos0, window) in matrix {
+        worst = worst.max(case_q4(&mut gpu, rows, pos0, window, false, true));
+    }
+    eprintln!("gfx1100 Q4 prefill FA2 matrix: worst {worst:.2e} (bar {Q4_BAR:.0e})");
 }
 
 // ---------------------------------------------------------------------------

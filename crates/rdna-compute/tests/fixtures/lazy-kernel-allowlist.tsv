@@ -964,6 +964,7 @@ module	inkling2_attention_fa2_pos_gfx11	non-core-family	Non-core family route: I
 module	inkling2_attention_prefill	non-core-family	Non-core family route: Inkling-2-Mini (arch 24), gfx1201 blocked prefill attention; rdna-compute/src/inkling2_attention_prefill.rs:362
 module	inkling2_attention_prefill_gfx11	non-core-family	Non-core family route: Inkling-2-Mini (arch 24), gfx1100/gfx1151 blocked prefill attention; rdna-compute/src/inkling2_attention_prefill.rs:533
 module	inkling2_attention_prefill_q8_gfx1100	non-core-family	Developer-only Inkling-2-Mini (arch 24) gfx1100 packed-Q8 blocked prefill attention; no default route; rdna-compute/src/inkling2_attention_prefill.rs:64
+module	inkling2_attention_prefill_q4_gfx1100	non-core-family	Developer-only Inkling-2-Mini (arch 24) gfx1100 packed-Q4 blocked prefill attention; no default route; rdna-compute/src/inkling2_attention_prefill.rs:68
 module	inkling2_clip	non-core-family	Non-core family route: Inkling-2-Mini (arch 24); rdna-compute/src/inkling2_clip.rs:274
 module	inkling2_control_blend	non-core-family	Non-core family route: Inkling-2-Mini (arch 24); rdna-compute/src/inkling2_control.rs:421
 module	inkling2_embed	non-core-family	Non-core family route: Inkling-2-Mini (arch 24), gfx1201 blocked prefill embedding decode; rdna-compute/src/inkling2_embed.rs:131
@@ -1168,6 +1169,7 @@ dynamic	crates/railgun-jitcorpus/src/lib.rs::verify_install	dynamic-enumerated	M
 dynamic	crates/rdna-compute/src/attention.rs::attention_flash_decode_gqa_pair	dynamic-enumerated	Forwarded finite variants are enumerated by kernel_registry::entries and checked at scanned callers; rdna-compute/src/attention.rs:11126
 dynamic	crates/rdna-compute/src/attention.rs::attention_flash_decode_gqa_tile	dynamic-enumerated	Beta DecodeGqaPair forwards the same finite tile descriptors as attention_flash_decode_gqa_pair; scanner cannot resolve the forwarded field; attention.rs:11761-11777.
 dynamic	crates/rdna-compute/src/attention.rs::attention_native_kv_batched_impl	dynamic-lazy	Forwards a caller module; static callers are checked separately. Non-core, config and codec variants retain explicit module exceptions; rdna-compute/src/attention.rs:4766
+dynamic	crates/rdna-compute/src/inkling2_attention_prefill.rs::inkling2_attn_prefill_fa2_impl	dynamic-lazy	Forwards a caller module/src/symbol; the three static callers (F16, packed-Q8, packed-Q4) carry their own module rows; rdna-compute/src/inkling2_attention_prefill.rs:630
 dynamic	crates/rdna-compute/src/attention.rs::attention_native_kv_impl	dynamic-lazy	Forwards a caller module; static callers are checked separately. Non-core, config and codec variants retain explicit module exceptions; rdna-compute/src/attention.rs:15763
 dynamic	crates/rdna-compute/src/attention.rs::attention_q8_0_flash_prefill_slots	dynamic-enumerated	Forwarded finite variants are enumerated by kernel_registry::entries and checked at scanned callers; attention.rs:5375
 dynamic	crates/rdna-compute/src/attention.rs::attention_q8_0_flash_prefill_wmma_slots_impl	dynamic-enumerated	Forwarded finite variants are enumerated by kernel_registry::entries and checked at scanned callers; attention.rs:6418

@@ -144,12 +144,15 @@ extern "C" __global__ void ink_pf_kv_commit_f16(
 }
 
 struct Planes8Bytes { unsigned char* p[8]; };
-extern "C" __global__ void ink_pf_kv_commit_q8(
+// Byte-exact commit of staged rows `[first_row, rows)` to the cache ring
+// (slot = `(pos0 + r) % ring`), K and V, all 8 head planes, for any packed
+// row width (Q8_0's 136 B, HFQ4-G128's 72 B): the copy never interprets the
+// record bytes.
+__device__ __forceinline__ void ink_pf_kv_commit_packed_impl(
     const unsigned char* __restrict__ ks, const unsigned char* __restrict__ vs,
     Planes8Bytes kc, Planes8Bytes vc,
-    int rows, int first_row, int pos0, int ring_rows, int row_bytes)
+    int idx, int rows, int first_row, int pos0, int ring_rows, int row_bytes)
 {
-    const int idx = (int)(blockIdx.x * 256 + threadIdx.x);
     const int plane_bytes = 8 * row_bytes;
     if (idx >= (rows - first_row) * plane_bytes) return;
     const int r = first_row + idx / plane_bytes;
@@ -160,6 +163,25 @@ extern "C" __global__ void ink_pf_kv_commit_q8(
     const size_t dst = (size_t)((pos0 + r) % ring_rows) * row_bytes + b;
     kc.p[h][dst] = ks[src];
     vc.p[h][dst] = vs[src];
+}
+extern "C" __global__ void ink_pf_kv_commit_packed(
+    const unsigned char* __restrict__ ks, const unsigned char* __restrict__ vs,
+    Planes8Bytes kc, Planes8Bytes vc,
+    int rows, int first_row, int pos0, int ring_rows, int row_bytes)
+{
+    ink_pf_kv_commit_packed_impl(ks, vs, kc, vc,
+        (int)(blockIdx.x * 256 + threadIdx.x),
+        rows, first_row, pos0, ring_rows, row_bytes);
+}
+// Alias of the packed commit kept for the Q8 callers.
+extern "C" __global__ void ink_pf_kv_commit_q8(
+    const unsigned char* __restrict__ ks, const unsigned char* __restrict__ vs,
+    Planes8Bytes kc, Planes8Bytes vc,
+    int rows, int first_row, int pos0, int ring_rows, int row_bytes)
+{
+    ink_pf_kv_commit_packed_impl(ks, vs, kc, vc,
+        (int)(blockIdx.x * 256 + threadIdx.x),
+        rows, first_row, pos0, ring_rows, row_bytes);
 }
 
 // `rotate_x_mq_awq_topk` over `slots` (token, rank) rows: row s reads token
@@ -355,9 +377,10 @@ __global__ void ink_pf_rotate_awq_slots_i8(
 }
 "#;
 
-const PF_SYMBOLS: [&str; 5] = [
+const PF_SYMBOLS: [&str; 6] = [
     "ink_pf_gemv_f32_rows",
     "ink_pf_kv_commit_f16",
+    "ink_pf_kv_commit_packed",
     "ink_pf_kv_commit_q8",
     "ink_pf_rotate_awq_slots",
     "ink_pf_rotate_awq_slots_i8",
@@ -627,11 +650,11 @@ pub const PREFILL_ROUTES_DEFAULT: PrefillRoutes = PrefillRoutes {
 };
 
 /// KV encodings admitted to the blocked prefill body. F16 keeps every qualified
-/// gfx11/gfx12 route; Q8 is exact-gfx1100 only in this phase.
+/// gfx11/gfx12 route; Q8 and Q4 are exact-gfx1100 only in this phase.
 pub(crate) fn blocked_prefill_kv_supported(kv_mode: Inkling2KvMode, gpu: &Gpu) -> bool {
     match kv_mode {
         Inkling2KvMode::F16 => true,
-        Inkling2KvMode::Q8 => gpu.arch_caps.is_gfx1100(),
+        Inkling2KvMode::Q8 | Inkling2KvMode::Q4 => gpu.arch_caps.is_gfx1100(),
         _ => false,
     }
 }
@@ -1058,11 +1081,6 @@ pub fn forward_prefill_gpu_with(
             gpu.arch
         ));
     }
-    if gs.kv_mode != Inkling2KvMode::F16 && mode.blocked_attn && mode != PrefillMode::BLOCKED {
-        return Err(
-            "inkling2 prefill: packed KV supports only the full blocked attention route".into(),
-        );
-    }
     if gw.layers.iter().any(|l| l.xts.is_none()) {
         return Err("inkling2 prefill: needs the typed-XTS layout".into());
     }
@@ -1092,6 +1110,9 @@ pub fn forward_prefill_gpu_with(
         ensure_kernels(gpu)?;
         if kv_mode == Inkling2KvMode::Q8 {
             crate::gpu_forward::ensure_q8_kernels(gpu)?;
+        }
+        if kv_mode == Inkling2KvMode::Q4 {
+            crate::gpu_forward::ensure_q4_kernels(gpu)?;
         }
         ensure_pf_kernels(gpu)?;
         let saved = pin_dense_route(gpu, routes.dense);
@@ -2291,8 +2312,8 @@ fn visit_body(
     // K/V convs (static on SWA; plus the dynamic taps on full layers), K clip,
     // V head-norm, the K/V stores and the Q / Rel clips: one launch. Where the
     // K/V land: the cache slot (one-row block, committed before its decode
-    // attention), F16 staging planes (blocked attention, committed after it)
-    // or F32 rows (row-exact attention writes them per row).
+    // attention), F16 or packed staging planes (blocked attention, committed
+    // after it) or F32 rows (row-exact attention writes them per row).
     let one_row = c.mode.blocked_attn && (c.row_maps.is_some() || c.frozen.is_some());
     if c.mode.blocked_attn && c.frozen.is_none() {
         check_pre_block_tags(gs, visit, swa, p)?;
@@ -2300,7 +2321,7 @@ fn visit_body(
     let packed = gs.kv_mode != Inkling2KvMode::F16;
     let row_bytes = gs.kv_mode.kv_row_bytes(hd);
     let staged = if c.mode.blocked_attn && !one_row {
-        let dtype = if packed { DType::Q8_0 } else { DType::F16 };
+        let dtype = gs.kv_mode.dtype();
         let bytes = nkv * n * row_bytes;
         Some((
             ar.alloc(gpu, &[bytes], dtype, "k_stage")?,
@@ -2396,8 +2417,9 @@ fn visit_body(
     if packed && c.mode.blocked_attn && c.frozen.is_none() {
         let (k_conv, vc) = kv_f32.expect("packed blocked prefill has F32 K/V rows");
         if one_row {
-            crate::gpu_forward::launch_kv_write_q8_batched(
+            crate::gpu_forward::launch_kv_write_packed_batched(
                 gpu,
+                gs.kv_mode,
                 ar.get(k_conv),
                 ar.get(vc),
                 &gs.k_cache[visit],
@@ -2411,8 +2433,9 @@ fn visit_body(
                     .map(|h| ar.get(t).sub_offset(h * n * row_bytes, n * row_bytes))
                     .collect::<Vec<_>>()
             };
-            crate::gpu_forward::launch_kv_write_q8_rows(
+            crate::gpu_forward::launch_kv_write_packed_rows(
                 gpu,
+                gs.kv_mode,
                 ar.get(k_conv),
                 ar.get(vc),
                 &planes(staged.expect("packed blocked prefill has staging").0),
@@ -2801,8 +2824,9 @@ fn attn_row_exact(
         } else {
             let src_k = view(ar.get(k_conv), i * ekv, &[ekv])?;
             let src_v = view(ar.get(vc), i * ekv, &[ekv])?;
-            crate::gpu_forward::launch_kv_write_q8_batched(
+            crate::gpu_forward::launch_kv_write_packed_batched(
                 gpu,
+                gs.kv_mode,
                 &src_k,
                 &src_v,
                 &gs.k_cache[visit],
@@ -2905,14 +2929,17 @@ fn kv_commit(
     b.push_i32(ring as i32);
     let (symbol, row_bytes) = match gs.kv_mode {
         Inkling2KvMode::F16 => ("ink_pf_kv_commit_f16", cfg.head_dim * 2),
-        Inkling2KvMode::Q8 => {
+        Inkling2KvMode::Q8 | Inkling2KvMode::Q4 => {
             b.push_i32(gs.kv_mode.kv_row_bytes(cfg.head_dim) as i32);
-            ("ink_pf_kv_commit_q8", gs.kv_mode.kv_row_bytes(cfg.head_dim))
+            (
+                "ink_pf_kv_commit_packed",
+                gs.kv_mode.kv_row_bytes(cfg.head_dim),
+            )
         }
         _ => {
             return Err(
                 "inkling2 prefill: packed commit is not implemented for this KV mode".into(),
-            )
+            );
         }
     };
     let bytes = (n - first)
@@ -2942,8 +2969,8 @@ fn kv_tags(gs: &mut Inkling2GpuState, visit: usize, p: usize, n: usize) {
     gs.visit_cap[visit] = p + n;
 }
 
-/// Blocked attention over the block's F16-staged K/V (`[nkv, n, hd]`): the
-/// causal FA2 prefill over cache (pre-block) + staging (in-block) keys, then
+/// Blocked attention over the block's staged K/V (`[nkv, n, row_bytes]`,
+/// F16 or packed): the causal FA2 prefill over cache (pre-block) + staging (in-block) keys, then
 /// the block's commit to the cache ring and its position tags. The caller
 /// checked the pre-block tags before staging.
 #[allow(clippy::too_many_arguments)]
@@ -2982,10 +3009,10 @@ fn attn_blocked(
         n_extent: cfg.n_extent,
     };
     hip(
-        if gs.kv_mode == Inkling2KvMode::Q8 {
-            gpu.inkling2_attn_prefill_fa2_q8(&a)
-        } else {
-            gpu.inkling2_attn_prefill_fa2(&a)
+        match gs.kv_mode {
+            Inkling2KvMode::Q8 => gpu.inkling2_attn_prefill_fa2_q8(&a),
+            Inkling2KvMode::Q4 => gpu.inkling2_attn_prefill_fa2_q4(&a),
+            _ => gpu.inkling2_attn_prefill_fa2(&a),
         },
         "attn prefill",
     )?;
@@ -4139,5 +4166,97 @@ mod tests {
         assert!(pick(Some(need(512))).unfit(&cfg).is_none());
         assert!(pick(None).unfit(&cfg).is_none());
         assert!(pick(Some(32 << 30)).unfit(&cfg).is_none());
+    }
+
+    /// `ink_pf_kv_commit_packed` with 72-byte HFQ4-G128 rows against a host
+    /// emulation: staged rows `[first_row, rows)` land at slot
+    /// `(pos0 + r) % ring`, K and V, all 8 head planes, every other byte
+    /// (including the canary row past each plane) untouched.
+    #[test]
+    #[ignore = "requires gfx1100 and the HIP toolchain"]
+    fn gpu_packed_commit_matches_host_oracle_72b() {
+        let mut gpu = Gpu::init().expect("GPU required");
+        assert_eq!(gpu.arch, "gfx1100");
+        ensure_pf_kernels(&mut gpu).expect("pf kernels");
+        let row_bytes = 72usize;
+        for (rows, first, pos0, ring) in [
+            (1usize, 0usize, 0usize, 1024usize),
+            (37, 0, 1000, 1024),
+            (37, 5, 1000, 1024),
+            (200, 136, 3, 64),
+        ] {
+            let mut ks_h = vec![0u8; 8 * rows * row_bytes];
+            let mut vs_h = vec![0u8; 8 * rows * row_bytes];
+            for (i, b) in ks_h.iter_mut().enumerate() {
+                *b = ((i * 7919 + 17) % 251) as u8;
+            }
+            for (i, b) in vs_h.iter_mut().enumerate() {
+                *b = ((i * 3571 + 29) % 251) as u8;
+            }
+            let ks = gpu
+                .upload_raw(&ks_h, &[ks_h.len()])
+                .expect("commit ks staging");
+            let vs = gpu
+                .upload_raw(&vs_h, &[vs_h.len()])
+                .expect("commit vs staging");
+            // One canary row past each plane.
+            let init = vec![0xa5u8; (ring + 1) * row_bytes];
+            let kc: Vec<GpuTensor> = (0..8)
+                .map(|_| gpu.upload_raw(&init, &[init.len()]).expect("kc"))
+                .collect();
+            let vc: Vec<GpuTensor> = (0..8)
+                .map(|_| gpu.upload_raw(&init, &[init.len()]).expect("vc"))
+                .collect();
+            let mut b = KernargBlob::new();
+            b.push_ptr(ptr(&ks));
+            b.push_ptr(ptr(&vs));
+            for t in &kc {
+                b.push_ptr(ptr(t));
+            }
+            for t in &vc {
+                b.push_ptr(ptr(t));
+            }
+            b.push_i32(rows as i32);
+            b.push_i32(first as i32);
+            b.push_i32(pos0 as i32);
+            b.push_i32(ring as i32);
+            b.push_i32(row_bytes as i32);
+            b.pad_to(16);
+            let bytes = (rows - first) * 8 * row_bytes;
+            gpu.launch_kernel_blob(
+                "ink_pf_kv_commit_packed",
+                [bytes.div_ceil(256) as u32, 1, 1],
+                [256, 1, 1],
+                0,
+                b.as_mut_slice(),
+            )
+            .expect("packed commit launch");
+            for h in 0..8 {
+                let mut want_k = init.clone();
+                let mut want_v = init.clone();
+                for r in first..rows {
+                    let slot = (pos0 + r) % ring;
+                    want_k[slot * row_bytes..(slot + 1) * row_bytes].copy_from_slice(
+                        &ks_h[(h * rows + r) * row_bytes..(h * rows + r + 1) * row_bytes],
+                    );
+                    want_v[slot * row_bytes..(slot + 1) * row_bytes].copy_from_slice(
+                        &vs_h[(h * rows + r) * row_bytes..(h * rows + r + 1) * row_bytes],
+                    );
+                }
+                assert_eq!(
+                    gpu.download_raw_bytes(&kc[h]).expect("dl kc"),
+                    want_k,
+                    "commit K plane {h} rows={rows} first={first} pos0={pos0} ring={ring}"
+                );
+                assert_eq!(
+                    gpu.download_raw_bytes(&vc[h]).expect("dl vc"),
+                    want_v,
+                    "commit V plane {h} rows={rows} first={first} pos0={pos0} ring={ring}"
+                );
+            }
+            for t in kc.into_iter().chain(vc).chain([ks, vs]) {
+                gpu.free_tensor(t).expect("free");
+            }
+        }
     }
 }
