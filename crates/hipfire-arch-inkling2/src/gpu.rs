@@ -1355,7 +1355,7 @@ pub fn kv_state_bytes(cfg: &Inkling2Config, max_seq: usize) -> u64 {
 }
 
 fn kv_state_bytes_for_mode(cfg: &Inkling2Config, max_seq: usize, kv_mode: Inkling2KvMode) -> u64 {
-    let row = 2 * (cfg.n_head_kv * cfg.head_dim) as u64 * kv_mode.kv_row_bytes(cfg.head_dim) as u64;
+    let row = 2 * cfg.n_head_kv as u64 * kv_mode.kv_row_bytes(cfg.head_dim) as u64;
     let rows: u64 = (0..cfg.loop_cfg.n_slot())
         .map(|v| {
             if cfg.swa_layers[cfg.loop_cfg.layer_phys(v)] {
@@ -2850,6 +2850,24 @@ mod tests {
         assert_eq!(fwht2_kv, 174_587_904);
         // conv: 48 visits x 6656 x 3 taps x 4 B.
         assert_eq!(48 * INKLING2_CONV_WIDTH * 3 * 4, 3_833_856);
+        let cfg = Inkling2Config::from_metadata_json(crate::TEST_METADATA).unwrap();
+        let overhead = 3_833_856u64 + 32768usize.saturating_sub(cfg.log_floor) as u64 * 4;
+        for (mode, expected) in [
+            (Inkling2KvMode::F16, kv),
+            (Inkling2KvMode::Q8, q8_kv),
+            (Inkling2KvMode::Q4, q4_kv),
+            (Inkling2KvMode::Fwht4Lloyd4, fwht4_kv),
+            (Inkling2KvMode::Fwht3Lloyd3, fwht3_kv),
+            (Inkling2KvMode::Fwht2Lloyd2, fwht2_kv),
+        ] {
+            assert_eq!(
+                kv_state_bytes_for_mode(&cfg, 32768, mode),
+                expected + overhead,
+                "{}",
+                mode.name()
+            );
+        }
+        assert_eq!(kv_state_bytes(&cfg, 32768), kv + overhead);
     }
 
     #[test]
