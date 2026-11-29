@@ -237,14 +237,16 @@ fn interrupt_leaves_an_unrelated_daemon_alone() {
 }
 
 /// The HIPF-651 stall: a wire tap in front of the daemon keeps reading stdin
-/// after the daemon's stdout is gone. A sweep that counted that EOF as one
-/// failed request then wrote the next queued request into the tap and waited
-/// out the 300 s stall deadline. Two queued requests at `k=1`.
-#[test]
-fn stdout_eof_during_generate_fails_the_sweep_without_another_request() {
+/// after the daemon's stdout is gone, so a request written after that EOF
+/// gets no reply and the sweep waits out the 300 s stall deadline. The fake
+/// daemon does the same: on the first `generate` it writes `tokens` token
+/// frames, then `done` if `tokens > 0`, then closes stdout and keeps
+/// reading. Two queued requests at `k=1`. Returns the bench status and the
+/// number of `generate` requests the daemon received.
+fn bench_after_stdout_eof(label: &str, tokens: usize) -> (std::process::ExitStatus, usize) {
     use std::os::unix::fs::PermissionsExt;
     let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
-    let root = root("stdout-eof");
+    let root = root(label);
     let pid_file = root.join("daemon.pid");
     let gens = root.join("generates");
     let script = format!(
@@ -253,12 +255,19 @@ import json, os, signal, sys
 signal.signal(signal.SIGTERM, signal.SIG_IGN)
 reply = {{"configure": "configured", "ping": "pong", "diag": "diag", "load": "loaded"}}
 for line in sys.stdin:
-    kind = json.loads(line).get("type")
+    req = json.loads(line)
+    kind = req.get("type")
     if kind == "generate":
         with open({gens:?}, "a") as f:
             f.write("g\n")
         with open({pid_file:?}, "w") as f:
             f.write(str(os.getpid()))
+        if {tokens}:
+            key = {{"id": req["id"], "attempt_id": req["attempt_id"]}}
+            for _ in range({tokens}):
+                sys.stdout.write(json.dumps({{"type": "token", "text": "x", **key}}) + "\n")
+            sys.stdout.write(json.dumps({{"type": "done", "tokens": {tokens}, "finish_reason": "length", **key}}) + "\n")
+            sys.stdout.flush()
         os.close(1)
         continue
     if kind in reply:
@@ -288,7 +297,7 @@ for line in sys.stdin:
         .stderr(Stdio::null())
         .spawn()
         .unwrap();
-    let status = wait_for_exit(&mut cli, "daemon stdout EOF during generate");
+    let status = wait_for_exit(&mut cli, label);
     if let Some(pid) = fs::read_to_string(&pid_file)
         .ok()
         .and_then(|t| t.trim().parse::<libc::pid_t>().ok())
@@ -297,14 +306,35 @@ for line in sys.stdin:
             force_kill(pid);
         }
     }
+    let count = fs::read_to_string(&gens)
+        .unwrap_or_default()
+        .lines()
+        .count();
+    let _ = fs::remove_dir_all(root);
+    (status, count)
+}
+
+/// The stream closes without `done`: the sweep must not dispatch the next
+/// queued request.
+#[test]
+fn stdout_eof_during_generate_fails_the_sweep_without_another_request() {
+    let (status, gens) = bench_after_stdout_eof("stdout-eof", 0);
     assert!(!status.success(), "a lost daemon stream fails the sweep");
     assert_eq!(
-        fs::read_to_string(&gens)
-            .unwrap_or_default()
-            .lines()
-            .count(),
-        1,
+        gens, 1,
         "no request is written after the daemon's stdout EOF"
     );
-    let _ = fs::remove_dir_all(root);
+}
+
+/// The first request completes, but the client reader reaches EOF while the
+/// bench still drains the token backlog: the next request is submitted after
+/// EOF and must fail at once (HIPF-657 S1).
+#[test]
+fn stdout_eof_behind_a_token_backlog_fails_the_next_submit() {
+    let (status, gens) = bench_after_stdout_eof("stdout-eof-backlog", 1000);
+    assert!(!status.success(), "a lost daemon stream fails the sweep");
+    assert_eq!(
+        gens, 1,
+        "no request is written after the daemon's stdout EOF"
+    );
 }

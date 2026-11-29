@@ -1038,6 +1038,14 @@ impl Engine {
     }
 
     pub fn send(&self, message: &Value) -> Result<()> {
+        // Every caller registers its reply channel before it sends. The reader
+        // publishes EOF before it drops those channels, under the same locks,
+        // so a channel registered after EOF is caught here, not left to wait
+        // forever for a reply (a process between us and the daemon can still
+        // accept the write).
+        if self.inner.stdout_closed.load(Ordering::Acquire) {
+            return Err(self.recv_closed_error());
+        }
         let mut stdin = self.inner.stdin.lock().unwrap();
         serde_json::to_writer(&mut *stdin, message).map_err(|error| {
             ClientError::Protocol(format!("failed to serialize request: {error}"))
