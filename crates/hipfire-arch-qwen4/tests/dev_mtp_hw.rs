@@ -482,6 +482,26 @@ impl Drop for Report {
 #[ignore = "needs a HIP GPU and HIPFIRE_QWEN4_DEV_ARTIFACT with an MTP head"]
 fn dev_mtp_attach_uses_allocated_trunk_capacity() {
     let mut loaded = load_dev(false).unwrap_or_else(|error| panic!("load: {error}"));
+    let ratio = loaded.bundle.config.indexer_compress_ratio;
+    loaded.bundle.config.indexer_compress_ratio = if ratio == 1 { 2 } else { 1 };
+    let head_error = loaded
+        .bundle
+        .attach_mtp(&mut loaded.gpu, loaded.max_seq)
+        .expect_err("the head and trunk must agree on QSA compression");
+    assert!(
+        head_error.to_string().contains("QSA compression"),
+        "{head_error}"
+    );
+    let forward_error = loaded
+        .bundle
+        .attach_forward(&mut loaded.gpu, loaded.max_seq, loaded.scratch_mode)
+        .expect_err("the forward and trunk must agree on QSA compression");
+    assert!(
+        forward_error.to_string().contains("QSA compression"),
+        "{forward_error}"
+    );
+    loaded.bundle.config.indexer_compress_ratio = ratio;
+
     let smaller = loaded.max_seq / 2;
     let mut replacement = hipfire_arch_qwen4::state::Qwen4State::new(
         &mut loaded.gpu,
@@ -519,6 +539,54 @@ fn dev_mtp_attach_uses_allocated_trunk_capacity() {
     original
         .free_gpu(&mut loaded.gpu)
         .expect("free original state");
+    loaded.free();
+}
+
+#[test]
+#[ignore = "needs a HIP GPU and HIPFIRE_QWEN4_DEV_ARTIFACT with an MTP head"]
+fn dev_mtp_attach_after_failed_forward() {
+    let mut loaded = load_dev(false).unwrap_or_else(|error| panic!("load: {error}"));
+    let smaller = loaded.max_seq / 2;
+    let replacement = hipfire_arch_qwen4::state::Qwen4State::new(
+        &mut loaded.gpu,
+        &loaded.bundle.config,
+        smaller,
+        loaded.bundle.state_format(),
+    )
+    .expect("allocate smaller trunk state");
+    let original = std::mem::replace(&mut loaded.bundle.state, replacement);
+    let rope_theta = loaded.bundle.config.rope_theta;
+    loaded.bundle.config.rope_theta = 1.0;
+    let error = loaded
+        .bundle
+        .attach_forward(&mut loaded.gpu, smaller, loaded.scratch_mode)
+        .expect_err("refuse the forward profile after the selector reserve");
+    assert!(error.to_string().contains("rope_theta"), "{error}");
+    loaded.bundle.config.rope_theta = rope_theta;
+
+    let replacement = std::mem::replace(&mut loaded.bundle.state, original);
+    let head_tokens = smaller + 1;
+    loaded
+        .bundle
+        .attach_mtp(&mut loaded.gpu, head_tokens)
+        .expect("a failed forward attach must not limit a later head attach");
+    let original = std::mem::replace(&mut loaded.bundle.state, replacement);
+    let error = loaded
+        .bundle
+        .attach_forward(&mut loaded.gpu, smaller, loaded.scratch_mode)
+        .expect_err("a smaller trunk cannot supply the attached head");
+    assert_eq!(
+        error.to_string(),
+        format!("Qwen4 bundle config: MTP max_seq {head_tokens} exceeds trunk capacity {smaller}")
+    );
+    let replacement = std::mem::replace(&mut loaded.bundle.state, original);
+    replacement
+        .free_gpu(&mut loaded.gpu)
+        .expect("free replacement state");
+    loaded
+        .bundle
+        .attach_forward(&mut loaded.gpu, smaller, loaded.scratch_mode)
+        .expect("a compatible trunk can supply the attached head");
     loaded.free();
 }
 

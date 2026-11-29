@@ -2473,6 +2473,10 @@ impl Qwen4State {
         self.allocated_max_seq
     }
 
+    pub(crate) fn qsa_compress(&self) -> usize {
+        self.qsa_compress
+    }
+
     pub(crate) fn allocated_pooled_capacity(&self) -> usize {
         self.allocated_max_seq.div_ceil(self.qsa_compress)
     }

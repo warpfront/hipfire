@@ -173,6 +173,7 @@ pub struct Qwen4Bundle {
     pub config: Qwen4Config,
     pub weights: Qwen4Weights,
     pub state: Qwen4State,
+    selector_compress: usize,
     selector_context_limit: Option<usize>,
     /// Resident image tower; absent when vision is disabled or no sidecar was admitted.
     pub vision: Option<(
@@ -1031,10 +1032,12 @@ impl Qwen4Bundle {
             }
         };
         state.bind_transaction_generation(transaction.inventory_len() as u64);
+        let selector_compress = state.qsa_compress();
         Ok(Self {
             config,
             weights,
             state,
+            selector_compress,
             selector_context_limit: None,
             vision: None,
             image_context: None,
@@ -1908,7 +1911,7 @@ impl Qwen4Bundle {
                 );
             }
         }
-        self.reserve_selector_scratch(gpu)?;
+        let selector_context_limit = self.reserve_selector_scratch(gpu)?;
         // Admitted NPU numerics read stock MQ6, including z/a/b, before the
         // overlay swap. Effective off does no downloads, allocation or logging.
         #[cfg(target_os = "linux")]
@@ -2148,6 +2151,7 @@ impl Qwen4Bundle {
                 return Err(BundleError::Hip(error));
             }
         };
+        self.selector_context_limit = Some(selector_context_limit);
         self.execution = Some(forward);
         self.spec_logits = Some(spec_logits);
         self.spec_top1 = Some(spec_top1);
@@ -2164,6 +2168,7 @@ impl Qwen4Bundle {
                 "Qwen4 MTP resources are already attached".to_string(),
             ));
         }
+        self.require_selector_compression()?;
         let state_limit = self.state.allocated_max_seq();
         let trunk_limit = state_limit.min(self.selector_context_limit.unwrap_or(state_limit));
         Self::require_mtp_context_fits(max_seq, trunk_limit)?;
@@ -2413,7 +2418,22 @@ impl Qwen4Bundle {
         }
     }
 
-    fn reserve_selector_scratch(&mut self, gpu: &mut Gpu) -> Result<(), BundleError> {
+    fn require_selector_compression(&self) -> Result<(), BundleError> {
+        // The token limit bounds pooled blocks only at the load's compression.
+        let state_compress = self.state.qsa_compress();
+        let expected = self.selector_compress;
+        let config_compress = self.config.indexer_compress_ratio;
+        let head_compress = self.config.mtp_geometry().indexer_compress_ratio;
+        if state_compress != expected || config_compress != expected || head_compress != expected {
+            return Err(BundleError::Config(format!(
+                "QSA compression must stay at {expected} (state {state_compress}, trunk {config_compress}, head {head_compress})"
+            )));
+        }
+        Ok(())
+    }
+
+    fn reserve_selector_scratch(&self, gpu: &mut Gpu) -> Result<usize, BundleError> {
+        self.require_selector_compression()?;
         let limit = self.state.allocated_max_seq();
         if let Some(mtp) = &self.mtp {
             Self::require_mtp_context_fits(mtp.context_capacity(), limit)?;
@@ -2432,9 +2452,7 @@ impl Qwen4Bundle {
                 );
             }
         }
-        // A later state swap cannot enlarge the reserve made for this forward.
-        self.selector_context_limit = Some(limit);
-        Ok(())
+        Ok(limit)
     }
 
     fn require_mtp_context_fits(max_seq: usize, trunk_capacity: usize) -> Result<(), BundleError> {
@@ -7721,7 +7739,7 @@ impl Qwen4Bundle {
             }
             .map_err(BundleError::Hip)?;
         }
-        self.reserve_selector_scratch(gpu)?;
+        let selector_context_limit = self.reserve_selector_scratch(gpu)?;
         // The overlay and requantization the ordinary attach applies before the forward is built.
         let _overlay_route = self.apply_pending_trunk_overlay(gpu)?;
         self.apply_pending_hc8_sidecar(gpu)?;
@@ -7765,6 +7783,7 @@ impl Qwen4Bundle {
                 return Err(BundleError::Hip(error));
             }
         };
+        self.selector_context_limit = Some(selector_context_limit);
         self.execution = Some(forward);
         self.spec_logits = Some(spec_logits);
         self.spec_top1 = Some(spec_top1);
