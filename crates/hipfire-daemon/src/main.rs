@@ -5738,8 +5738,8 @@ mod tests {
     #[test]
     fn poisoned_generate_refusals_retire_reader_and_singleton_owners() {
         use hipfire_engine::terminal::{
-            batch_clear_terminal_at_generation, batch_handoff_to_singleton_and_clear,
-            BatchGeneration,
+            adopt_singleton_transfer, batch_clear_terminal_at_generation,
+            batch_handoff_to_singleton_and_clear, BatchGeneration,
         };
 
         struct RetryAtLine<'a> {
@@ -5771,26 +5771,44 @@ mod tests {
         clear_terminal_control();
         batch_clear_all_terminals();
         for (id, attempt, singleton) in [("reader", 101, false), ("singleton", 102, true)] {
-            let mut admission = batch_announce_terminal(id, attempt).expect("initial admission");
-            for _ in 0..2 {
-                let transfer = singleton.then(|| {
+            let first_admission = batch_announce_terminal(id, attempt).expect("initial admission");
+            let mut admission = first_admission;
+            for retry in [false, true] {
+                let mut transfer = singleton.then(|| {
                     batch_handoff_to_singleton_and_clear(id, attempt, admission)
                         .expect("live admission transfers")
                 });
+                if retry {
+                    // A stale reader must not fall through to the retry's
+                    // singleton terminal after its batch entry has gone.
+                    if let Some(transfer) = transfer.take() {
+                        assert!(adopt_singleton_transfer(id, attempt, transfer));
+                    }
+                    let mut stale = Vec::new();
+                    super::emit_poisoned_admission_error(
+                        &mut stale,
+                        id,
+                        attempt,
+                        first_admission,
+                        None,
+                        "stale refusal must not claim the retry",
+                    );
+                    assert!(stale.is_empty(), "stale generation emitted a terminal");
+                }
                 let mut out = RetryAtLine {
                     id,
                     attempt,
                     wire: Vec::new(),
                     next: None,
                 };
-                super::emit_poisoned_admission_error(
-                    &mut out,
-                    id,
-                    attempt,
-                    admission,
-                    transfer,
-                    "continuous batch GPU state poisoned; unload/reload required",
-                );
+                let message = "continuous batch GPU state poisoned; unload/reload required";
+                if retry && singleton {
+                    super::emit_retiring_gpu_refusal(&mut out, id, attempt, None, message);
+                } else {
+                    super::emit_poisoned_admission_error(
+                        &mut out, id, attempt, admission, transfer, message,
+                    );
+                }
                 let event: serde_json::Value =
                     serde_json::from_slice(&out.wire).expect("one error and no other events");
                 assert_eq!(event["id"], id, "{event}");
@@ -5800,20 +5818,9 @@ mod tests {
                 assert_eq!(event["rolled_back"], false, "{event}");
                 assert_eq!(event["retryable"], false, "{event}");
                 assert!(event["message"].as_str().unwrap().contains("unload/reload"));
-                let previous_admission = admission;
                 admission = out
                     .next
                     .expect("the next request was announced on the wire");
-                let mut stale = Vec::new();
-                super::emit_poisoned_admission_error(
-                    &mut stale,
-                    id,
-                    attempt,
-                    previous_admission,
-                    None,
-                    "stale refusal must not claim the retry",
-                );
-                assert!(stale.is_empty(), "stale generation emitted a terminal");
             }
             assert!(batch_clear_terminal_at_generation(id, attempt, admission));
         }
