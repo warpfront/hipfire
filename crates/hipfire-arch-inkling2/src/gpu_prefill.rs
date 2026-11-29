@@ -41,6 +41,7 @@
 
 use crate::arch_model::Inkling2Bundle;
 use crate::config::Inkling2Config;
+use crate::dspark_body::{TAP_ROW, TAP_VISITS};
 use crate::gpu::{
     swa_gather_map, swa_slot, swa_window_len, Inkling2Controller, Inkling2GpuLayer,
     Inkling2GpuState, Inkling2GpuWeights, INKLING2_CONV_WIDTH,
@@ -930,10 +931,96 @@ pub fn forward_decode_gpu(
     Ok(logits)
 }
 
+/// [`forward_prefill_gpu`] that also captures the DSpark taps of every row of
+/// the call into `taps` (`[ids.len(), 4, n_embd]` F32, row-major: the stream
+/// entering visits 5, 23 and 41, then the final normalized hidden state that
+/// feeds the LM head; [`TAP_VISITS`] / [`TAP_ROW`]). Same chunk partition,
+/// routes and arithmetic as the untapped call, so logits and state are bit
+/// equal to it. Blocked path only: errors where [`prefill_supported`] is false
+/// (the scalar loop has no tap seam).
+pub fn forward_prefill_gpu_taps(
+    bundle: &mut Inkling2Bundle,
+    gpu: &mut Gpu,
+    ids: &[u32],
+    start_pos: usize,
+    logits: PrefillLogits<'_>,
+    taps: &GpuTensor,
+) -> Result<(), String> {
+    if !prefill_supported(bundle, gpu) {
+        return Err(
+            "inkling2 prefill taps: the blocked prefill is not available on this load".into(),
+        );
+    }
+    if taps.dtype != DType::F32 || taps.buf.size() < ids.len() * TAP_ROW * 4 {
+        return Err(format!(
+            "inkling2 prefill taps: need an F32 buffer of {} rows x {TAP_ROW}",
+            ids.len()
+        ));
+    }
+    let routes = bundle
+        .gpu_state
+        .as_ref()
+        .map(|s| s.prefill_routes)
+        .unwrap_or(PrefillRoutes::F16);
+    let block_rows = prefill_chunk_rows(bundle, gpu);
+    prefill_impl(
+        bundle,
+        gpu,
+        ids,
+        start_pos,
+        logits,
+        PrefillMode::BLOCKED,
+        routes,
+        block_rows,
+        None,
+        Some(taps),
+    )
+}
+
+/// [`forward_decode_gpu`] with the row's taps (`[4 * n_embd]` F32, see
+/// [`forward_prefill_gpu_taps`]): the eager one-row decode.
+pub fn forward_decode_gpu_taps(
+    bundle: &mut Inkling2Bundle,
+    gpu: &mut Gpu,
+    token_id: u32,
+    pos: usize,
+    taps: &GpuTensor,
+) -> Result<Vec<f32>, String> {
+    let mut logits = Vec::new();
+    forward_prefill_gpu_taps(
+        bundle,
+        gpu,
+        &[token_id],
+        pos,
+        PrefillLogits::Last(&mut logits),
+        taps,
+    )?;
+    Ok(logits)
+}
+
 /// Evidence entry: explicit mode, routes and block size; `trace` receives
 /// every visit's `visit_out` rows (`[visit][row * n_embd]`, all rows of the call).
 #[allow(clippy::too_many_arguments)]
 pub fn forward_prefill_gpu_with(
+    bundle: &mut Inkling2Bundle,
+    gpu: &mut Gpu,
+    ids: &[u32],
+    start_pos: usize,
+    logits: PrefillLogits<'_>,
+    mode: PrefillMode,
+    routes: PrefillRoutes,
+    block_rows: usize,
+    trace: Option<&mut Vec<Vec<f32>>>,
+) -> Result<(), String> {
+    prefill_impl(
+        bundle, gpu, ids, start_pos, logits, mode, routes, block_rows, trace, None,
+    )
+}
+
+/// Shared body of the untapped and tapped prefill. `taps` is `None` on every
+/// untapped caller, which then takes no tap branch anywhere below.
+#[allow(clippy::too_many_arguments)]
+fn prefill_impl(
     bundle: &mut Inkling2Bundle,
     gpu: &mut Gpu,
     ids: &[u32],
@@ -943,6 +1030,7 @@ pub fn forward_prefill_gpu_with(
     routes: PrefillRoutes,
     block_rows: usize,
     mut trace: Option<&mut Vec<Vec<f32>>>,
+    taps: Option<&GpuTensor>,
 ) -> Result<(), String> {
     if ids.is_empty() {
         return Ok(());
@@ -1013,6 +1101,7 @@ pub fn forward_prefill_gpu_with(
             routes,
             block_rows,
             trace,
+            taps,
         );
         gpu.ordinary_prefill_exit(ordinary);
         gpu.flags = saved;
@@ -1036,6 +1125,7 @@ fn prefill_blocks(
     routes: PrefillRoutes,
     block_rows: usize,
     mut trace: Option<&mut Vec<Vec<f32>>>,
+    taps: Option<&GpuTensor>,
 ) -> Result<(), String> {
     let n = ids.len();
     let mut done = 0usize;
@@ -1062,6 +1152,10 @@ fn prefill_blocks(
         } else {
             None
         };
+        let blk_taps = match taps {
+            Some(t) => Some(view(t, done * TAP_ROW, &[take * TAP_ROW])?),
+            None => None,
+        };
         let ctx = BlockCtx {
             cfg,
             gw,
@@ -1072,6 +1166,7 @@ fn prefill_blocks(
             p,
             row_maps: row_maps.as_ref(),
             frozen: None,
+            taps: blk_taps.as_ref(),
         };
         let mut o = Owned::default();
         let r = drive_block(gpu, &ctx, gs, block, &mut o, want, trace.as_deref_mut());
@@ -1892,6 +1987,9 @@ struct BlockCtx<'a> {
     row_maps: Option<&'a RowMaps>,
     /// Frozen decode body (one row, device position); `None` on every stock path.
     frozen: Option<&'a FrozenVisit<'a>>,
+    /// `[rows, 4, n_embd]` F32 tap destination of this block (tapped prefill
+    /// only; `None` on every other path).
+    taps: Option<&'a GpuTensor>,
 }
 
 struct VisitOut {
@@ -3473,6 +3571,10 @@ fn step(
     let cfg = c.cfg;
     let gw = c.gw;
     let phys = cfg.loop_cfg.layer_phys(visit);
+    if let (Some(taps), Some(t)) = (c.taps, TAP_VISITS[..3].iter().position(|&v| v == visit)) {
+        let x = o.x.as_ref().ok_or("inkling2 prefill: missing x")?;
+        tap_copy(gpu, x, taps, 0, c.rows, cfg.n_embd, t)?;
+    }
     let x = o.x.take().ok_or("inkling2 prefill: missing x")?;
     let msgs = match core_i {
         Some(i) => {
@@ -3636,6 +3738,9 @@ fn drive_block(
             cfg.loop_cfg.n_slot()
         ));
     }
+    if let Some(taps) = c.taps {
+        tap_final(gpu, c, o, head, taps)?;
+    }
     let heads = head_rows(gpu, c, o, head)?;
     gs.seq_pos = c.p + n;
     Ok(heads)
@@ -3687,6 +3792,81 @@ fn head_logits(
         gpu.logit_softcap_f32(logits, take * cfg.vocab_size, cfg.softcap),
         "softcap",
     )
+}
+
+/// Copy `src [rows, e]` into tap slot `slot` of block rows `row0..row0 + rows`
+/// of `taps` (`[block rows, 4, e]`): one strided device copy.
+fn tap_copy(
+    gpu: &mut Gpu,
+    src: &GpuTensor,
+    taps: &GpuTensor,
+    row0: usize,
+    rows: usize,
+    e: usize,
+    slot: usize,
+) -> Result<(), String> {
+    if TAP_ROW != 4 * e {
+        return Err(format!("inkling2 prefill taps: n_embd {e} != tap width"));
+    }
+    let dst = view(taps, row0 * TAP_ROW, &[rows * TAP_ROW])?;
+    gpu.copy_rows_strided_f32(
+        &view(src, 0, &[rows * e])?,
+        &dst,
+        rows,
+        e,
+        e,
+        TAP_ROW,
+        slot * e,
+        None,
+    )
+    .map_err(|er| format!("inkling2 prefill taps: copy: {er:?}"))
+}
+
+/// The fourth tap of every row of the block: the final normalized hidden state
+/// that feeds the LM head, produced by the head's own mix + norm. The head rows
+/// `r0..n` take the same `head_hidden` call (same row count, same inputs) that
+/// [`head_rows`] runs for the logits; the rows before them, which the logits
+/// path skips, take one call over `0..r0`.
+fn tap_final(
+    gpu: &mut Gpu,
+    c: &BlockCtx<'_>,
+    o: &Owned,
+    head: HeadRows,
+    taps: &GpuTensor,
+) -> Result<(), String> {
+    let cfg = c.cfg;
+    let gw = c.gw;
+    let n = c.rows;
+    let e = cfg.n_embd;
+    let r0 = match head {
+        HeadRows::None => n,
+        HeadRows::Last => n - 1,
+        HeadRows::From(f) => f.min(n),
+    };
+    if gw.output_query.buf.size() / 4 != e {
+        return Err(format!(
+            "inkling2 prefill taps: output_query len {} != {e}",
+            gw.output_query.buf.size() / 4
+        ));
+    }
+    let x = o.x.as_ref().ok_or("inkling2 prefill taps: missing x")?;
+    for (lo, hi) in [(0, r0), (r0, n)] {
+        let rows = hi - lo;
+        if rows == 0 {
+            continue;
+        }
+        let mut states = Vec::with_capacity(o.blocks.len() + 1);
+        for b in o.blocks.iter().chain(std::iter::once(x)) {
+            states.push(view(b, lo * e, &[rows, e])?);
+        }
+        let refs: Vec<&GpuTensor> = states.iter().collect();
+        let hidden = hip(gpu.alloc_tensor(&[rows * e], DType::F32), "tap hidden")?;
+        let r = head_hidden(gpu, cfg, gw, &refs, &hidden, rows)
+            .and_then(|()| tap_copy(gpu, &hidden, taps, lo, rows, e, 3));
+        let _ = gpu.free_tensor(hidden);
+        r?;
+    }
+    Ok(())
 }
 
 /// Final mix over the block streams, final norm, LM head + softcap on the
@@ -3847,6 +4027,7 @@ pub(crate) fn frozen_visit(
         p: 0,
         row_maps: None,
         frozen: Some(f),
+        taps: None,
     };
     let mut g = Gs::Frozen(gs);
     visit_body(
