@@ -1254,7 +1254,9 @@ pub(crate) fn forward_decode_device_head(
 /// the unpadded vocab. Runs the blocked body at one row when
 /// [`prefill_supported`] (the load's prefill routes: dense GEMV at M=1, routed
 /// experts as grouped GEMMs, blocked FA2 attention), otherwise
-/// [`crate::forward_token_gpu`]. Row-exact or replay-identity callers use
+/// [`crate::forward_token_gpu`]. Exact-gfx1100 Q4 is the one packed mode the
+/// one-row body admits (KT64 FA2 decode); every other packed mode keeps the
+/// scalar loop. Row-exact or replay-identity callers use
 /// [`crate::forward_token_gpu`] directly.
 pub fn forward_decode_gpu(
     bundle: &mut Inkling2Bundle,
@@ -1263,6 +1265,22 @@ pub fn forward_decode_gpu(
     pos: usize,
 ) -> Result<Vec<f32>, String> {
     check_decode_pos(bundle, pos)?;
+    // Exact-gfx1100 Q4 decodes through the one-row blocked body (its FA2
+    // route); a Q4 load without FA2 admission keeps the scalar decode path.
+    // The frozen/graph routes stay F16-only. (Q8 decode stays on the blocked
+    // body: its FA2 readers are the native stack's.)
+    let q4_decode = bundle
+        .gpu_state
+        .as_ref()
+        .is_some_and(|s| s.kv_codec == Inkling2KvCodec::Q4);
+    if q4_decode
+        && !bundle
+            .gpu_state
+            .as_ref()
+            .is_some_and(|s| s.attn_fa2)
+    {
+        return crate::gpu_forward::forward_token_gpu(bundle, gpu, token_id, pos);
+    }
     let mut logits = Vec::new();
     forward_prefill_gpu(
         bundle,
@@ -1383,6 +1401,56 @@ fn prefill_impl(
     }
     if block_rows == 0 {
         return Err("inkling2 prefill: block_rows must be > 0".into());
+    }
+    let packed = bundle
+        .gpu_state
+        .as_ref()
+        .is_some_and(|s| s.kv_codec == Inkling2KvCodec::Q4);
+    if packed && mode == PrefillMode::BLOCKED {
+        // The blocked packed kernel is multi-row only. Keep singleton calls and
+        // a one-row tail on the scalar packed path, including score sinks —
+        // except exact-gfx1100 Q4 decode on an FA2 load, which runs the
+        // one-row blocked body (`attn_one_row` dispatches the KT64 kernel).
+        let q4_fa2_decode = bundle
+            .gpu_state
+            .as_ref()
+            .is_some_and(|s| s.kv_codec == Inkling2KvCodec::Q4 && s.attn_fa2);
+        if ids.len() == 1 && !q4_fa2_decode {
+            return scalar_prefill(bundle, gpu, ids, start_pos, logits);
+        }
+        if ids.len() > block_rows && ids.len() % block_rows == 1 {
+            if trace.is_some() {
+                return Err(
+                    "inkling2 prefill: packed tail peel cannot populate visit trace".into(),
+                );
+            }
+            match &mut logits {
+                PrefillLogits::Rows { from, sink } => {
+                    scalar_prefill(
+                        bundle,
+                        gpu,
+                        &ids[..1],
+                        start_pos,
+                        PrefillLogits::Rows {
+                            from: *from,
+                            sink: &mut |pos, row| sink(pos, row),
+                        },
+                    )?;
+                }
+                _ => scalar_prefill(bundle, gpu, &ids[..1], start_pos, PrefillLogits::None)?,
+            }
+            return forward_prefill_gpu_with(
+                bundle,
+                gpu,
+                &ids[1..],
+                start_pos + 1,
+                logits,
+                mode,
+                routes,
+                block_rows,
+                trace,
+            );
+        }
     }
     if (mode.gemm || mode.grouped || mode.blocked_attn) && !blocked_prefill_arch(&gpu.arch_caps) {
         return Err(format!(
@@ -3690,7 +3758,9 @@ fn attn_row_exact(
         }
         let qv = view(ar.get(q), i * eattn, &[nh, hd])?;
         let out = view(ar.get(attn_heads), i * eattn, &[eattn])?;
-        if gs.attn_fa2 {
+        if gs.attn_fa2 && gs.kv_codec.supports_fa2() {
+            // F16 only: Q4 keeps the scalar per-row kernel here (no
+            // blocked-prefill change); its FA2 route is the one-row path.
             let splits =
                 inkling2_attn_fa2_splits(n_kv, inkling2_attn_fa2_long_splits(&gpu.arch_caps));
             // The state's persistent partition scratch, as the decode visit uses it.
@@ -4027,7 +4097,8 @@ impl RowMaps {
 
 /// Attention of a one-row block (decode), whose K/V the visit's attention
 /// epilogue already stored in its cache slot: the split-KV FA2 decode
-/// attention of the scalar decode visit over the call's [`RowMaps`]. The
+/// attention of the scalar decode visit over the call's [`RowMaps`] (the Q4
+/// KT64 kernel on exact-gfx1100 Q4 loads, the F16 kernel otherwise). The
 /// blocked FA2 prefill kernel tiles queries only, so one row would be one tile
 /// per head over every key (8.2 ms per token at 2K context against 1.2 ms for
 /// the decode kernels, `decode1-runs/runs/j1`).
@@ -4054,6 +4125,33 @@ fn attn_one_row(
     let qv = view(ar.get(q), row * nh * hd, &[nh, hd])?;
     let out = view(ar.get(attn_heads), row * nh * hd, &[nh * hd])?;
     if gs.attn_fa2 {
+        if gs.kv_codec == Inkling2KvCodec::Q4 {
+            // Exact-gfx1100 Q4: the KT64 kernel, with the relative bias
+            // computed inside the partial kernel exactly as the F16 arm below
+            // (bitwise `inkling2_rel_bias_gather_f32`).
+            return hip(
+                gpu.inkling2_attn_decode_fa2_q4_kt64(
+                    &qv,
+                    &gs.k_cache[visit],
+                    &gs.v_cache[visit],
+                    Fa2Bias::Rel {
+                        rel: &rel,
+                        table: &layer.rel_table,
+                        sink: &sink,
+                        dists: &dists,
+                        n_rel: cfg.n_rel,
+                        n_extent: cfg.n_extent,
+                    },
+                    &slots,
+                    &gs.fa2_lse,
+                    &gs.fa2_oacc,
+                    &out,
+                    n_kv,
+                    inkling2_attn_fa2_splits(n_kv, inkling2_attn_fa2_long_splits(&gpu.arch_caps)),
+                ),
+                "attn fa2 q4",
+            );
+        }
         // The relative bias is computed inside the partial kernel (bitwise
         // `inkling2_rel_bias_gather_f32`).
         return hip(
