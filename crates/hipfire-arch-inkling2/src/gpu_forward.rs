@@ -1034,11 +1034,18 @@ fn run_visit(
     }
     step!(cap_put(cap, gpu, "k_conv", &tmp[k_conv]), "capture");
     step!(cap_put(cap, gpu, "v_conv", &tmp[v_conv]), "capture");
-    // Clips + V head-norm.
+    // Clips + V head-norm. Full visits scale the clipped Q and R by the CPU
+    // τ of `pos` in the same launch (exactly 1.0, no multiply, below the
+    // floor); K and every SWA visit stay unscaled.
+    let tau = if swa {
+        1.0
+    } else {
+        cfg.full_attention_tau(pos)
+    };
     {
         let qv = step!(view2(&tmp[q], nh, hd), "view");
         step!(
-            gpu.inkling2_l2_clip_rows_f32(&qv, Some(&layer.q_clip), nh, hd, cfg.qk_clip),
+            gpu.inkling2_l2_clip_rows_tau_f32(&qv, Some(&layer.q_clip), nh, hd, cfg.qk_clip, tau),
             "q clip"
         );
         let kv = step!(view2(&tmp[k_conv], nkv, hd), "view");
@@ -1048,7 +1055,14 @@ fn run_visit(
         );
         let rv = step!(view2(&tmp[r], nh, cfg.n_rel), "view");
         step!(
-            gpu.inkling2_l2_clip_rows_f32(&rv, Some(&layer.rel_clip), nh, cfg.n_rel, cfg.rel_clip),
+            gpu.inkling2_l2_clip_rows_tau_f32(
+                &rv,
+                Some(&layer.rel_clip),
+                nh,
+                cfg.n_rel,
+                cfg.rel_clip,
+                tau
+            ),
             "r clip"
         );
     }
@@ -1059,16 +1073,6 @@ fn run_visit(
             gpu.inkling2_rmsnorm_nogamma_f32(&vin, &tmp[vc], nkv, hd, eps),
             "v norm"
         );
-    }
-    // Full-layer tau: exactly 1.0 below `log_floor`; fail closed beyond
-    // instead of silently dropping it. Generate admission refuses requests
-    // that would reach this through `Inkling2Config::gpu_position_limit`.
-    if !swa && !cfg.gpu_full_tau_supported(pos) {
-        free_all(gpu, tmp);
-        return Err(format!(
-            "inkling2 gpu fwd: full-layer tau {} at pos {pos} unimplemented",
-            cfg.full_attention_tau(pos)
-        ));
     }
     // Sinks + relative bias (sink folded in by the gather).
     let sinks = step!(at(gpu, &mut tmp, &[nh], "sinks"), "alloc");

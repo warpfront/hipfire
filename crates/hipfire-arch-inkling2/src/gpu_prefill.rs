@@ -2173,14 +2173,6 @@ fn visit_body(
         )?;
         Some((dk, dv, dw))
     };
-    // Full-layer tau: exactly 1.0 below `log_floor`; fail closed beyond.
-    if c.frozen.is_none() && !swa && !cfg.gpu_full_tau_supported(p + n - 1) {
-        return Err(format!(
-            "inkling2 prefill: full-layer tau {} at pos {} unimplemented",
-            cfg.full_attention_tau(p + n - 1),
-            p + n - 1
-        ));
-    }
     // Sinks `[n, nh]`.
     let sinks = ar.f32(gpu, n * nh, "sinks")?;
     proj_rows(
@@ -2280,6 +2272,10 @@ fn visit_body(
         rows: n,
         nh,
         nkv,
+        // Full visits: clipped Q/Rel of row `p + b` (frozen decode: the
+        // device position) times the load's τ table at and past the floor.
+        tau: gs.tau_operand(swa),
+        pos0: p,
     };
     hip(
         match c.frozen {

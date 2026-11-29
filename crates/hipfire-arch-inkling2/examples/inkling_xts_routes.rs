@@ -4329,6 +4329,8 @@ extern "C" __global__ void ink_pf_kv_stage_f16(
                         rows,
                         nh,
                         nkv,
+                        tau: None,
+                        pos0: 0,
                     };
                     let (r, syms) = traced(ctx, |c| {
                         if mode == 3 {

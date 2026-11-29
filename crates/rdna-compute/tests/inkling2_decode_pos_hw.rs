@@ -293,6 +293,8 @@ impl PostFx {
             rows: 1,
             nh: H,
             nkv: KVH,
+            tau: None,
+            pos0: 0,
         }
     }
 

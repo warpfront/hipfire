@@ -36,7 +36,8 @@ extern "C" __global__ void inkling2_l2_clip_rows_f32(
     int n_rows,
     int dim,
     float threshold,
-    int has_scale) {
+    int has_scale,
+    float tau) {
     const int r = blockIdx.x; // one block per row
     if (r >= n_rows) return;
     const int t = threadIdx.x;
@@ -54,7 +55,11 @@ extern "C" __global__ void inkling2_l2_clip_rows_f32(
     float factor = threshold / norm;
     if (factor > 1.0f) factor = 1.0f;
     // NaN factor (NaN row) propagates: NaN in = NaN out, fail closed.
-    rows[r * dim + t] = v * factor;
+    // `tau` (full-attention log-position scale) is one more F32 multiply of
+    // the clipped value, skipped when exactly one.
+    float o = v * factor;
+    if (tau != 1.0f) o = o * tau;
+    rows[r * dim + t] = o;
 }
 "#;
 
@@ -261,6 +266,22 @@ impl Gpu {
         dim: usize,
         threshold: f32,
     ) -> HipResult<()> {
+        self.inkling2_l2_clip_rows_tau_f32(rows, scale, n_rows, dim, threshold, 1.0)
+    }
+
+    /// [`Self::inkling2_l2_clip_rows_f32`] followed by the full-attention
+    /// log-position scale: every clipped element is multiplied by `tau` in
+    /// F32 (no multiply at exactly 1.0, so unit τ is the plain clip
+    /// bit for bit). Same kernel source.
+    pub fn inkling2_l2_clip_rows_tau_f32(
+        &mut self,
+        rows: &GpuTensor,
+        scale: Option<&GpuTensor>,
+        n_rows: usize,
+        dim: usize,
+        threshold: f32,
+        tau: f32,
+    ) -> HipResult<()> {
         self.bind_thread()?;
         assert!(
             dim.is_power_of_two() && dim <= 1024,
@@ -289,6 +310,7 @@ impl Gpu {
             &dim_val as *const _ as *mut c_void,
             &threshold as *const _ as *mut c_void,
             &has_scale as *const _ as *mut c_void,
+            &tau as *const _ as *mut c_void,
         ];
         self.launch_maybe_blob(
             "inkling2_l2_clip_rows_f32",
@@ -304,6 +326,7 @@ impl Gpu {
                 b.push_i32(dim_val);
                 b.push_f32(threshold);
                 b.push_i32(has_scale);
+                b.push_f32(tau);
                 b
             },
         )

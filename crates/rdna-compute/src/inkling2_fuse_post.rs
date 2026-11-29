@@ -18,7 +18,7 @@
 
 use std::ffi::c_void;
 
-use crate::dispatch::{Gpu, GpuTensor, ReplayLaunchBindings};
+use crate::dispatch::{DType, Gpu, GpuTensor, ReplayLaunchBindings};
 use crate::inkling2_fuse::fz_awq_fwht_hip;
 use hip_bridge::{HipError, HipResult, KernargBlob};
 
@@ -74,7 +74,9 @@ void FZ_KNAME(
     int state_update, float v_eps,
     float* __restrict__ k_f32, float* __restrict__ v_f32,
     FzPlanes8 k16, FzPlanes8 v16, int kv_ld,
-    int rows, int nh, int nkv FZ_EXTRA)
+    int rows, int nh, int nkv,
+    const float* __restrict__ tau_tab, unsigned tau_floor, unsigned tau_len,
+    unsigned pos0 FZ_EXTRA)
 {
     const int blk = (int)blockIdx.x;
     const int b = (int)blockIdx.y;
@@ -135,7 +137,9 @@ void FZ_KNAME(
         const float norm = sqrtf(sh[0]) + 1e-6f;
         float factor = qk_clip / norm;
         if (factor > 1.0f) factor = 1.0f;
-        q[idx] = v * factor;
+        float o = v * factor;
+        if (tau_tab) o = fz_tau(o, FZ_ROWPOS, tau_tab, tau_floor, tau_len);
+        q[idx] = o;
         return;
     }
     const int g = t >> 4;
@@ -153,7 +157,9 @@ void FZ_KNAME(
     const float norm = sqrtf(sh[g * 16]) + 1e-6f;
     float factor = rel_clip / norm;
     if (factor > 1.0f) factor = 1.0f;
-    rel[idx] = v * factor;
+    float o = v * factor;
+    if (tau_tab) o = fz_tau(o, FZ_ROWPOS, tau_tab, tau_floor, tau_len);
+    rel[idx] = o;
 }
 "#
     };
@@ -222,18 +228,31 @@ pub const INKLING2_FUSE_POST_HIP_SRC: &str = concat!(
 
 struct FzPlanes8 { _Float16* p[8]; };
 
+// Full-attention log-position scale of a clipped Q/Rel element at absolute
+// position `p`: `tau_tab[p - floor]` for p >= floor (one F32 multiply of the
+// clipped value), untouched below the floor. A position past the table is a
+// host bug: NaN, never a silent unit tau.
+__device__ __forceinline__ float fz_tau(float o, unsigned p, const float* __restrict__ tab,
+                                        unsigned floor, unsigned len) {
+    if (p < floor) return o;
+    const unsigned i = p - floor;
+    return o * (i < len ? tab[i] : __builtin_nanf(""));
+}
+
 "#,
     // The attention epilogue is one text built twice: the legacy launcher's
     // kernel (K/V planes already offset to the slot, host `kv_ld`) and the
     // singleton decode kernel (plane BASES, slot `*dpos % dring` on the
     // device). Same body, same math and operation order.
     "#define FZ_KNAME inkling2_fz_attn_post_f32\n#define FZ_DEC 0\n#define FZ_EXTRA\n",
+    "#define FZ_ROWPOS (pos0 + (unsigned)b)\n",
     fz_attn_post_kernel!(),
-    "#undef FZ_KNAME\n#undef FZ_DEC\n#undef FZ_EXTRA\n",
+    "#undef FZ_KNAME\n#undef FZ_DEC\n#undef FZ_EXTRA\n#undef FZ_ROWPOS\n",
     "#define FZ_KNAME inkling2_fz_attn_post_decode_f32\n#define FZ_DEC 1\n",
     "#define FZ_EXTRA , const unsigned* __restrict__ dpos, int dring\n",
+    "#define FZ_ROWPOS (*dpos)\n",
     fz_attn_post_kernel!(),
-    "#undef FZ_KNAME\n#undef FZ_DEC\n#undef FZ_EXTRA\n",
+    "#undef FZ_KNAME\n#undef FZ_DEC\n#undef FZ_EXTRA\n#undef FZ_ROWPOS\n",
     r#"
 
 // Output-gate producer: x_out = AWQ+FWHT256 of attn * sigmoid(gate) per row
@@ -324,6 +343,15 @@ pub struct Inkling2DecodeAddr<'a> {
     pub ring_rows: u32,
 }
 
+/// Read-only per-load full-attention τ table of [`Inkling2FzAttnPost`]:
+/// `table[i]` = τ(`floor + i`) as F32 (`[len]`), generated once at load from
+/// the model's CPU τ function. Positions below `floor` read nothing.
+#[derive(Clone, Copy)]
+pub struct Inkling2Tau<'a> {
+    pub table: &'a GpuTensor,
+    pub floor: u32,
+}
+
 /// [`Gpu::inkling2_fz_attn_post`] operands (head_dim 128, n_rel 16).
 pub struct Inkling2FzAttnPost<'a> {
     /// `[rows, nh, 128]`, clipped in place.
@@ -358,6 +386,13 @@ pub struct Inkling2FzAttnPost<'a> {
     pub rows: usize,
     pub nh: usize,
     pub nkv: usize,
+    /// Full-attention visit: scale the clipped Q/Rel of the row at absolute
+    /// position `p` by `tau.table[p - floor]` when `p >= floor`. `None` on SWA
+    /// visits and loads whose positions all sit below the floor.
+    pub tau: Option<Inkling2Tau<'a>>,
+    /// Absolute position of row 0 (row `b` is `pos0 + b`). The decode launch
+    /// reads the device position instead.
+    pub pos0: usize,
 }
 
 impl Gpu {
@@ -509,6 +544,35 @@ impl Gpu {
         b.push_i32(rows as i32);
         b.push_i32(nh as i32);
         b.push_i32(nkv as i32);
+        // Element count from the shape: the buffer may be rounded up.
+        let (tau_ptr, tau_floor, tau_len) = match a.tau {
+            Some(t) => (p(t.table), t.floor, t.table.shape.iter().product::<usize>()),
+            None => (null, 0, 0),
+        };
+        if let Some(t) = a.tau {
+            if t.table.dtype != DType::F32 || f32_len(t.table) < tau_len {
+                return bad("tau table must be F32 of its shape".into());
+            }
+        }
+        if let Some(t) = a.tau {
+            if tau_len == 0 || tau_len > u32::MAX as usize {
+                return bad(format!("tau table len {tau_len}"));
+            }
+            // Host-known rows must stay inside the table (the decode row's
+            // device position is bounded by the visit capacity upstream).
+            let last = a.pos0 + rows - 1;
+            let fl = t.floor as usize;
+            if decode.is_none() && last >= fl && last - fl >= tau_len {
+                return bad(format!(
+                    "position {last} past the tau table ({tau_len} from {fl})"
+                ));
+            }
+        }
+        let pos0 = u32::try_from(a.pos0).map_err(|_| HipError::new(0, "pos0 exceeds u32"))?;
+        b.push_ptr(tau_ptr);
+        b.push_u32(tau_floor);
+        b.push_u32(tau_len as u32);
+        b.push_u32(pos0);
         if let Some(addr) = decode {
             b.push_ptr(p(addr.pos));
             b.push_i32(addr.ring_rows as i32);

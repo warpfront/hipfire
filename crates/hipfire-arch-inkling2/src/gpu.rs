@@ -1185,6 +1185,14 @@ pub struct Inkling2GpuState {
     /// shared by all 48 visits.
     pub fa2_lse: GpuTensor,
     pub fa2_oacc: GpuTensor,
+    /// Read-only full-attention τ table of this load: `[max_seq - log_floor]`
+    /// F32, entry `i` = [`Inkling2Config::full_attention_tau`]`(log_floor + i)`.
+    /// `None` when every position sits below the floor (no non-unit row).
+    /// Built once at load, never re-uploaded per step; recorded decode tapes
+    /// bind its address (released before it).
+    pub tau_table: Option<GpuTensor>,
+    /// `log_floor` of [`Self::tau_table`].
+    pub tau_floor: u32,
     /// Activation tier of each blocked-prefill GEMM site
     /// ([`crate::gpu_prefill::forward_prefill_gpu`]).
     pub prefill_routes: crate::gpu_prefill::PrefillRoutes,
@@ -1327,6 +1335,31 @@ impl Inkling2GpuState {
                 return Err(format!("inkling2: FA2 oacc scratch alloc: {e:?}"));
             }
         };
+        let tau_floor = match u32::try_from(cfg.log_floor) {
+            Ok(f) if f > 0 => f,
+            _ => {
+                let _ = gpu.free_tensor(fa2_lse);
+                let _ = gpu.free_tensor(fa2_oacc);
+                free_partial(&mut k_cache, &mut v_cache, &mut conv, gpu);
+                return Err(format!("inkling2: invalid log_floor {}", cfg.log_floor));
+            }
+        };
+        let tau_table = if max_seq > cfg.log_floor {
+            let vals: Vec<f32> = (cfg.log_floor..max_seq)
+                .map(|p| cfg.full_attention_tau(p))
+                .collect();
+            match gpu.upload_f32(&vals, &[vals.len()]) {
+                Ok(t) => Some(t),
+                Err(e) => {
+                    let _ = gpu.free_tensor(fa2_lse);
+                    let _ = gpu.free_tensor(fa2_oacc);
+                    free_partial(&mut k_cache, &mut v_cache, &mut conv, gpu);
+                    return Err(format!("inkling2: tau table upload: {e:?}"));
+                }
+            }
+        } else {
+            None
+        };
         Ok(Self {
             k_cache,
             v_cache,
@@ -1341,6 +1374,8 @@ impl Inkling2GpuState {
             attn_fa2: crate::gpu_prefill::blocked_prefill_arch(&gpu.arch_caps),
             fa2_lse,
             fa2_oacc,
+            tau_table,
+            tau_floor,
             prefill_routes: crate::gpu_prefill::PrefillRoutes::F16,
             prefill_scratch: None,
             decode_arena: None,
@@ -1392,12 +1427,32 @@ impl Inkling2GpuState {
         }
         let _ = gpu.free_tensor(self.fa2_lse);
         let _ = gpu.free_tensor(self.fa2_oacc);
+        if let Some(t) = self.tau_table {
+            let _ = gpu.free_tensor(t);
+        }
         if let Some(s) = self.prefill_scratch {
             s.free(gpu);
         }
         if let Some(a) = self.decode_arena {
             a.free(gpu);
         }
+    }
+
+    /// The fused producer's τ operand of a visit: the load's table on full
+    /// visits, `None` on SWA visits and loads entirely below the floor.
+    pub fn tau_operand(
+        &self,
+        swa: bool,
+    ) -> Option<rdna_compute::inkling2_fuse_post::Inkling2Tau<'_>> {
+        if swa {
+            return None;
+        }
+        self.tau_table
+            .as_ref()
+            .map(|table| rdna_compute::inkling2_fuse_post::Inkling2Tau {
+                table,
+                floor: self.tau_floor,
+            })
     }
 }
 

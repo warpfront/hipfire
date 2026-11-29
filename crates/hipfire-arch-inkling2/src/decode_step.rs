@@ -49,12 +49,14 @@ use std::sync::Arc;
 pub const MAX_VISITS: usize = 48;
 
 /// Revision of the position-ABI / split policy / bank layout this body bakes;
-/// bump on any change a recorded tape would not survive.
-pub const DECODE_ABI_REV: u32 = 1;
+/// bump on any change a recorded tape would not survive. 2: the attention
+/// epilogue binds the load's read-only τ table.
+pub const DECODE_ABI_REV: u32 = 2;
 
-/// Key-count cuts of the buckets (inclusive upper bounds); the position limit
-/// is appended as the final bound and every cut is clipped to it.
-const BUCKET_CUTS: [usize; 4] = [128, 192, 2048, 4096];
+/// Key-count cuts of the buckets (inclusive upper bounds); `max_seq` is
+/// appended as the final bound and every cut is clipped to it. Past 8192 every
+/// visit's split cap is the same fixed recipe, so one band covers the rest.
+const BUCKET_CUTS: [usize; 5] = [128, 192, 2048, 4096, 8192];
 
 /// Bytes of the leading position word of the staged input record.
 const REC_HEAD: usize = 16;
@@ -289,13 +291,9 @@ pub struct DecodeBucket {
     pub split_cap: [u16; MAX_VISITS],
 }
 
-/// All buckets of a load: cuts clipped to the position limit, deduplicated.
-fn build_buckets(
-    cfg: &Inkling2Config,
-    max_seq: usize,
-    visit_rows: &[usize],
-) -> Result<Vec<DecodeBucket>, String> {
-    let limit = cfg.gpu_position_limit(max_seq).min(max_seq);
+/// All buckets of a load: cuts clipped to `max_seq`, deduplicated.
+fn build_buckets(max_seq: usize, visit_rows: &[usize]) -> Result<Vec<DecodeBucket>, String> {
+    let limit = max_seq;
     if limit == 0 {
         return Err("inkling2 decode: no executable position".into());
     }
@@ -362,7 +360,6 @@ pub struct DecodeRecipe {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct DecodeCapacity {
     pub max_seq: u32,
-    pub position_limit: u32,
     pub arena_bytes: u64,
     pub fa2_max_splits: u32,
 }
@@ -633,7 +630,7 @@ impl DecodeArena {
             ));
         }
         let schedule = Arc::new(DecodeSchedule::build(cfg, &gs.visit_rows)?);
-        let buckets = build_buckets(cfg, gs.max_seq, &gs.visit_rows)?;
+        let buckets = build_buckets(gs.max_seq, &gs.visit_rows)?;
         let (n_pre, n_prev, n_cur) = (
             schedule.n_pre as usize,
             schedule.n_prev as usize,
@@ -651,11 +648,9 @@ impl DecodeArena {
                 return Err(e);
             }
         };
-        let limit = cfg.gpu_position_limit(gs.max_seq).min(gs.max_seq);
         let routes = gs.prefill_routes;
         let capacity = DecodeCapacity {
             max_seq: gs.max_seq as u32,
-            position_limit: limit as u32,
             arena_bytes: total as u64,
             fa2_max_splits: INKLING2_ATTN_MAX_SPLITS as u32,
         };
@@ -958,8 +953,8 @@ pub fn ensure_decode_arena(gpu: &mut Gpu, bundle: &mut Inkling2Bundle) -> Result
 
 /// Host validation of one step at `pos`, before anything is submitted:
 /// `pos == seq_pos`, every visit's `visit_cap == pos`, the true position tags
-/// of every key the step reads, `pos + 1 <= max_seq` and inside the unit-τ
-/// position limit, and the load's arena. Returns the selection key.
+/// of every key the step reads, `pos + 1 <= max_seq`, and the load's arena.
+/// Returns the selection key.
 pub fn plan_decode_step(
     bundle: &Inkling2Bundle,
     gpu: &Gpu,
@@ -989,12 +984,6 @@ pub fn plan_decode_step(
         return Err(format!(
             "inkling2 decode: pos {pos} beyond max_seq {}",
             gs.max_seq
-        ));
-    }
-    if pos >= arena.capacity.position_limit as usize {
-        return Err(format!(
-            "inkling2 decode: pos {pos} beyond the unit-tau position limit {}",
-            arena.capacity.position_limit
         ));
     }
     for d in &arena.schedule.visits {
@@ -1376,7 +1365,7 @@ mod tests {
         let full = (0..48)
             .find(|&v| !c.swa_layers[c.loop_cfg.layer_phys(v)])
             .unwrap();
-        let b = build_buckets(&c, 8192, &r).unwrap();
+        let b = build_buckets(8192, &r).unwrap();
         let shape: Vec<(u32, u32, u16, u16)> = b
             .iter()
             .map(|k| (k.lo, k.hi, k.split_cap[full], k.split_cap[swa]))
@@ -1393,7 +1382,7 @@ mod tests {
         );
         // Clipped capacity: the cuts clip, the limit closes the last bucket.
         let r = rings(&c, 2053);
-        let b = build_buckets(&c, 2053, &r).unwrap();
+        let b = build_buckets(2053, &r).unwrap();
         let bounds: Vec<(u32, u32)> = b.iter().map(|k| (k.lo, k.hi)).collect();
         assert_eq!(
             bounds,
@@ -1401,18 +1390,19 @@ mod tests {
         );
         assert_eq!(b[3].split_cap[full], 16);
         // A cap on the 1024 ring break: SWA ring == full rows.
-        let b = build_buckets(&c, 1024, &rings(&c, 1024)).unwrap();
+        let b = build_buckets(1024, &rings(&c, 1024)).unwrap();
         assert_eq!(b.last().map(|k| (k.lo, k.hi)), Some((193, 1024)));
         // Smaller than the first cut.
-        let b = build_buckets(&c, 100, &rings(&c, 100)).unwrap();
+        let b = build_buckets(100, &rings(&c, 100)).unwrap();
         assert_eq!(b.len(), 1);
         assert_eq!((b[0].lo, b[0].hi, b[0].split_cap[full]), (1, 100, 2));
-        // The limit of an over-long capacity is the first non-unit-tau position.
-        let b = build_buckets(&c, 32768, &rings(&c, 32768)).unwrap();
+        // Past 8192 one band runs to the capacity (the τ epilogue is on-device).
+        let b = build_buckets(32768, &rings(&c, 32768)).unwrap();
         assert_eq!(
-            b.last().map(|k| k.hi),
-            Some(c.gpu_position_limit(32768) as u32)
+            b.iter().map(|k| (k.lo, k.hi)).collect::<Vec<_>>()[4..],
+            [(4097, 8192), (8193, 32768)]
         );
+        assert_eq!(b[5].split_cap[full], 8);
         // Every key count maps to exactly one bucket.
         for n in [1u32, 128, 129, 192, 193, 2048, 2049, 4096, 4097] {
             let hits = b.iter().filter(|k| k.lo <= n && n <= k.hi).count();
