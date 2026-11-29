@@ -2669,7 +2669,7 @@ Presence in the inventory means the token appears in source; it does **not** mea
 | `HIPFIRE_REPLAY_ROUTE_PROOF` | crates/rdna-compute/src/replay.rs, scripts/archive/redline-greedy-parity.py | developer |
 | `HIPFIRE_REPLAY_ROUTE_PROOF_LOG` | crates/hipfire-config/src/lib.rs, crates/rdna-compute/src/replay.rs | experimental |
 | `HIPFIRE_REPLAY_STABLE_TILING` | crates/rdna-compute/src/attention.rs | developer |
-| `HIPFIRE_REPLAY_TRANSPORT` | crates/hipfire-arch-inkling2/src/decode_replay.rs, crates/hipfire-arch-inkling2/tests/decode_replay_hw.rs | experimental |
+| `HIPFIRE_REPLAY_TRANSPORT` | crates/hipfire-arch-inkling2/src/decode_replay.rs, crates/hipfire-arch-inkling2/src/decode_serve.rs | experimental |
 | `HIPFIRE_REPO` | scripts/archive/quantize-dspark.sh | harness |
 | `HIPFIRE_REPO_ROOT` | benchmarks/quality-baselines/harness/spe_ablation.sh, crates/rdna-compute/examples/hip_loop/generic.rs | harness |
 | `HIPFIRE_REQUIRE_INSTALLED_A3B_HFQ` | crates/hipfire-arch-qwen35/src/qwen35/prefill.rs | developer |
