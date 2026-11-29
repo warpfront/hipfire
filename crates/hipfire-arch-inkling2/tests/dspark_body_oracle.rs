@@ -76,8 +76,10 @@ fn env(name: &str) -> PathBuf {
 fn read_f32(p: &Path) -> Vec<f32> {
     std::fs::read(p)
         .unwrap_or_else(|e| panic!("read {}: {e}", p.display()))
-        .chunks_exact(4)
-        .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|c| f32::from_le_bytes(*c))
         .collect()
 }
 
@@ -86,8 +88,10 @@ fn bf16(x: f32) -> f32 {
 }
 
 fn widen(b: &[u8]) -> Vec<f32> {
-    b.chunks_exact(2)
-        .map(|c| f32::from_bits((u16::from_le_bytes([c[0], c[1]]) as u32) << 16))
+    b.as_chunks::<2>()
+        .0
+        .iter()
+        .map(|c| f32::from_bits((u16::from_le_bytes(*c) as u32) << 16))
         .collect()
 }
 
@@ -475,8 +479,10 @@ fn dspark_body_oracle() {
     let key_len = fold_raw.len() - 4 * VOCAB * (RANK + 1);
     let key = String::from_utf8(fold_raw[..key_len].to_vec()).expect("fold key");
     let fvals: Vec<f32> = fold_raw[key_len..]
-        .chunks_exact(4)
-        .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|c| f32::from_le_bytes(*c))
         .collect();
     let fold = InklingFold {
         w_bf16: fvals[..VOCAB * RANK]
@@ -914,4 +920,997 @@ fn dspark_body_oracle() {
     );
     assert!(state_ok, "state behaviour: {state:?}");
     assert_eq!(fold_rows_equal, sample.len(), "fold rows");
+}
+
+// ===========================================================================
+// The packed binder (`load_packed_body`) and the device pick
+// ===========================================================================
+//
+// A1 of the MTP stack (`spec-design/VERDICT.md`): the draft bound to the
+// artifact's own packed trunk (the trunk's qt44 embedding and unembed, the
+// sidecar's stored fold), scoring on the device. Two tests:
+//
+// * `device_pick_matches_argmax_first` (GPU only): the per-step pick kernel
+//   equals the host `argmax_first` on ties, NaN, -inf and signed zeros.
+// * `packed_body_replay` (trunk + sidecar + recorded taps + GPU): committed-tap
+//   replay of the gate's moving windows through the packed body against a host
+//   oracle built from the same tensors (`HostOracle`): f_rnn from row `P - 1`,
+//   every rank-256 state, every logit, every proposal; device picks equal the
+//   host picks; planted visit, row and previous-ID faults must fail the oracle;
+//   draft / score / ingest timings per K.
+//
+// ```sh
+// INKLING_DSPARK_TRUNK=.../inkling2-mini-xts-c.hfq \
+// INKLING_DSPARK_SIDECAR=.../inkling2-mini-xts-c-dspark.hfq \
+// INKLING_DSPARK_GEN=$W/runs/gpu/gen INKLING_DSPARK_ACCEPT=$W/runs/accept/gpu136.json \
+// INKLING_DSPARK_RECEIPT=out.json \
+//   cargo test --release -p hipfire-arch-inkling2 --test dspark_body_oracle \
+//   packed_body_replay -- --ignored --nocapture
+// ```
+// Optional: `INKLING_DSPARK_GOLDEN` + `INKLING_DSPARK_SOURCE` (the golden
+// windows against the CPU reference's hidden, with the source teacher's anchor
+// row), `INKLING_DSPARK_ORACLE_STRIDE` (host-oracle every Nth window, default
+// 8), `INKLING_DSPARK_MAX_SEQ` (trunk KV rows, default 4096).
+
+use hipfire_arch_inkling2::config::Inkling2Config;
+use hipfire_arch_inkling2::dspark_body::{
+    argmax_first, load_packed_body, pick_first_max, InklingTargetHead, PackedTargetHead,
+    PADDED_VOCAB, SOFTCAP,
+};
+use hipfire_arch_inkling2::dspark_weights::{FOLD_BIAS, FOLD_WEIGHT};
+use hipfire_arch_inkling2::gpu::upload as upload_trunk;
+use hipfire_arch_inkling2::weights::Inkling2Weights;
+use rayon::prelude::*;
+
+/// Host oracle vs the body, rank-256 state, absolute (the state is `tanh`-range
+/// and recurrent: BF16 steps are the wrong ruler near zero, and an
+/// accumulation-order flip of the first step carries into the next ones).
+const MAX_STATE_ERR: f32 = 0.05;
+/// Host oracle vs the body, softcapped logits (one BF16 step at the softcap
+/// top, |logit| in [16, 30], is 0.125; the base logits come from the trunk's
+/// quantized head arithmetic, not an exact dot). Honest windows reach two
+/// steps on a few of 1.4 M logits; a wrong previous id moves them by ~15.
+const MAX_LOGIT_ERR: f32 = 0.5;
+
+/// Everything the oracle recomputes the draft's head from, on the host: the
+/// effective (decoded) unembed, the sidecar's stored fold and the Markov
+/// weights, F32 widenings of the BF16 sources.
+struct HostOracle {
+    unembed: Vec<f32>,
+    fold_w: Vec<f32>,
+    fold_b: Vec<f32>,
+    rnn_w: Vec<f32>,
+    rnn_b: Vec<f32>,
+    markov_w1: Vec<u8>,
+    alpha: [[f32; N_TAP]; 4],
+    markov_norm: Vec<f32>,
+}
+
+fn seq_dot(a: &[f32], b: &[f32]) -> f32 {
+    a.iter().zip(b).map(|(x, y)| x * y).sum()
+}
+
+fn draft_tensor<'a>(d: &'a InklingDsparkWeights, n: &str) -> &'a [u8] {
+    &d.tensors.iter().find(|(m, _)| m == n).expect(n).1.data
+}
+
+impl HostOracle {
+    fn new(d: &InklingDsparkWeights, trunk: &Inkling2Weights, alpha: [[f32; N_TAP]; 4]) -> Self {
+        let u = trunk.get("model.llm.unembed.weight").expect("unembed");
+        let (q, rows) = (u.info.quant_type, u.info.shape[0] as usize);
+        assert_eq!(rows, PADDED_VOCAB);
+        let stride = u.data.len() / rows;
+        let unembed: Vec<f32> = (0..VOCAB)
+            .into_par_iter()
+            .flat_map_iter(|v| {
+                hipfire_runtime::weight_backend::dequantize_weight_to_f32(
+                    q,
+                    &u.data[v * stride..(v + 1) * stride],
+                    HIDDEN,
+                )
+            })
+            .collect();
+        let fw = draft_tensor(d, FOLD_WEIGHT);
+        let fb = draft_tensor(d, FOLD_BIAS);
+        Self {
+            unembed,
+            fold_w: widen(&fw[..VOCAB * RANK * 2]),
+            fold_b: widen(&fb[..VOCAB * 2]),
+            rnn_w: widen(draft_tensor(d, "markov_head.rnn_proj.weight")),
+            rnn_b: widen(draft_tensor(d, "markov_head.rnn_proj.bias")),
+            markov_w1: draft_tensor(d, "markov_head.markov_w1.weight").to_vec(),
+            alpha,
+            markov_norm: widen(draft_tensor(d, "markov_head.dflare_norm.weight")),
+        }
+    }
+
+    /// `f_rnn` of one committed row's four taps (BF16-rounded first).
+    fn frnn(&self, taps_row: &[f32]) -> Vec<f32> {
+        let feat: Vec<f32> = taps_row.iter().map(|&v| bf16(v)).collect();
+        host_mix_norm(&feat, &self.alpha[3], &self.markov_norm)
+    }
+
+    /// The recurrent head over `prevs.len()` steps, teacher-forced with the
+    /// previous ids `prevs` (the anchor, then the body's own picks): per step
+    /// the rank-256 state and the softcapped BF16 logits, from the F32 block
+    /// hidden `hid` (`[k, HIDDEN]`, rows 1..=k of the tower) and `f_rnn`. The
+    /// arithmetic is the CPU reference's (`inkling_mtp/reference.rs`
+    /// `markov`), over the decoded packed unembed.
+    fn steps(&self, hid: &[f32], frnn: &[f32], prevs: &[u32]) -> Vec<(Vec<f32>, Vec<f32>)> {
+        let k = prevs.len();
+        let wcols = 2 * RANK + 2 * HIDDEN;
+        let base: Vec<Vec<f32>> = (0..VOCAB)
+            .into_par_iter()
+            .map(|v| {
+                let u = &self.unembed[v * HIDDEN..(v + 1) * HIDDEN];
+                (0..k)
+                    .map(|j| bf16(seq_dot(u, &hid[j * HIDDEN..(j + 1) * HIDDEN])))
+                    .collect()
+            })
+            .collect();
+        let mut state = vec![0.0f32; RANK];
+        let mut out = Vec::with_capacity(k);
+        for (step, &prev) in prevs.iter().enumerate() {
+            let hj = &hid[step * HIDDEN..(step + 1) * HIDDEN];
+            let w1 =
+                widen(&self.markov_w1[prev as usize * RANK * 2..(prev as usize + 1) * RANK * 2]);
+            let raw: Vec<f32> = (0..3 * RANK)
+                .map(|c| {
+                    let w = &self.rnn_w[c * wcols..(c + 1) * wcols];
+                    let ctx = self.rnn_b[c]
+                        + hj.iter()
+                            .chain(frnn)
+                            .zip(&w[2 * RANK..])
+                            .map(|(a, b)| a * b)
+                            .sum::<f32>();
+                    let rec: f32 = state
+                        .iter()
+                        .chain(&w1)
+                        .zip(&w[..2 * RANK])
+                        .map(|(a, b)| a * b)
+                        .sum();
+                    ctx + rec
+                })
+                .collect();
+            let mut latent = [0.0f32; RANK];
+            for c in 0..RANK {
+                let gate = bf16(raw[c]);
+                let cand = bf16(raw[RANK + c]);
+                let o = bf16(raw[2 * RANK + c]);
+                let gate = bf16(1.0 / (1.0 + (-gate).exp()));
+                let cand = bf16(cand.tanh());
+                let keep = bf16(gate * state[c]);
+                let update = bf16(bf16(1.0 - gate) * cand);
+                state[c] = bf16(keep + update);
+                latent[c] = bf16(o.tanh());
+            }
+            let logits: Vec<f32> = (0..VOCAB)
+                .into_par_iter()
+                .map(|v| {
+                    let dot = seq_dot(&latent, &self.fold_w[v * RANK..(v + 1) * RANK]);
+                    let bias = bf16(dot + self.fold_b[v]);
+                    let x = bf16(base[v][step] + bias);
+                    bf16((x / SOFTCAP).tanh() * SOFTCAP)
+                })
+                .collect();
+            out.push((state.clone(), logits));
+        }
+        out
+    }
+}
+
+/// One window against the oracle.
+#[derive(Clone, Debug, Default)]
+struct Verdict {
+    frnn_steps: u32,
+    state_err: f32,
+    logit_max_err: f32,
+    /// Steps where the body's pick is not the oracle's.
+    flips: usize,
+    /// Flips whose gap, on the oracle's own logits, exceeds `MAX_FLIP_LOGIT`.
+    unexplained: usize,
+    ok: bool,
+}
+
+/// Compare a traced window (`score_block` with tracing) against the oracle.
+/// `hid` is the tower hidden rows 1..=k, `taps_prev` the four taps of row
+/// `P - 1` as the oracle believes them, `prevs` the previous ids it uses.
+fn judge(
+    o: &HostOracle,
+    tr: &hipfire_arch_inkling2::dspark_body::InklingDraftTrace,
+    tokens: &[u32],
+    hid: &[f32],
+    taps_prev: &[f32],
+    prevs: &[u32],
+) -> Verdict {
+    let frnn = o.frnn(taps_prev);
+    let mut v = Verdict {
+        frnn_steps: tr
+            .frnn
+            .iter()
+            .zip(&frnn)
+            .map(|(&a, &b)| bf16_steps(a, b))
+            .max()
+            .unwrap_or(u32::MAX),
+        ..Default::default()
+    };
+    for (j, (state, logits)) in o.steps(hid, &frnn, prevs).iter().enumerate() {
+        v.state_err = tr.states[j]
+            .iter()
+            .zip(state)
+            .map(|(a, b)| (a - b).abs())
+            .fold(v.state_err, f32::max);
+        v.logit_max_err = tr.logits[j]
+            .iter()
+            .zip(logits)
+            .map(|(a, b)| (a - b).abs())
+            .fold(v.logit_max_err, f32::max);
+        let want = argmax_first(logits);
+        if tokens[j] != want {
+            v.flips += 1;
+            if logits[want as usize] - logits[tokens[j] as usize] > MAX_FLIP_LOGIT {
+                v.unexplained += 1;
+            }
+        }
+    }
+    v.ok = v.frnn_steps <= MAX_FRNN_STEPS
+        && v.state_err <= MAX_STATE_ERR
+        && v.logit_max_err <= MAX_LOGIT_ERR
+        && v.unexplained == 0;
+    v
+}
+
+fn median(v: &mut [f64]) -> f64 {
+    v.sort_by(|a, b| a.partial_cmp(b).unwrap());
+    v[v.len() / 2]
+}
+
+#[test]
+#[ignore = "needs a GPU"]
+fn device_pick_matches_argmax_first() {
+    let mut gpu = Gpu::init().expect("gpu init");
+    let gpu = &mut gpu;
+    let n = VOCAB;
+    let check = |gpu: &mut Gpu, name: &str, rows: &[Vec<f32>]| {
+        let flat: Vec<f32> = rows.iter().flatten().copied().collect();
+        let t = gpu.upload_f32(&flat, &[flat.len()]).expect("upload");
+        let got = pick_first_max(gpu, &t, rows.len(), n).expect("device pick");
+        let want: Vec<u32> = rows.iter().map(|r| argmax_first(r)).collect();
+        let _ = gpu.free_tensor(t);
+        assert_eq!(got, want, "{name}");
+    };
+    let mut seed = 0x9E37_79B9_7F4A_7C15u64;
+    let mut rnd = move || {
+        seed = seed
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
+        (seed >> 33) as u32
+    };
+    let at = |pairs: &[(usize, f32)], fill: f32| {
+        let mut r = vec![fill; n];
+        for &(i, v) in pairs {
+            r[i] = v;
+        }
+        r
+    };
+    // Ties: lowest index wins whichever thread owns it (block of 1024 threads,
+    // strided), including two maxima held by one thread and by neighbours.
+    check(
+        gpu,
+        "ties",
+        &[
+            vec![0.0; n],
+            at(&[(n - 1, 1.0)], 0.0),
+            at(&[(5, 2.0), (n - 3, 2.0)], 0.0),
+            at(&[(3, 2.0), (7 + 1024, 2.0), (7 + 2048, 2.0)], 0.0),
+            at(&[(6, 2.0), (6 + 1024, 2.0)], 0.0),
+            at(&[(1030, 2.0), (1029, 2.0)], 0.0),
+            at(&[(1030, 2.0), (6, 2.0)], 0.0),
+            at(&[(0, 2.0), (n - 1, 2.0)], -1.0),
+            at(&[(n - 1, 2.0), (n - 2, 2.0)], -1.0),
+        ],
+    );
+    // Non-finite and signed-zero rows: NaN never wins, -inf only if nothing
+    // else, -0.0 ties +0.0 (the first of the two wins).
+    check(
+        gpu,
+        "nan, -inf, signed zero",
+        &[
+            vec![f32::NAN; n],
+            vec![f32::NEG_INFINITY; n],
+            at(&[(0, f32::NAN)], 0.5),
+            at(&[(0, f32::NAN), (9, 0.75), (10, f32::NAN)], 0.5),
+            at(&[(n - 1, f32::NEG_INFINITY)], f32::NEG_INFINITY),
+            at(&[(3, -0.0), (10, 0.0)], -1.0),
+            at(&[(3, 0.0), (10, -0.0)], -1.0),
+            at(&[(100, 0.25)], f32::NAN),
+        ],
+    );
+    // The scorer's own domain: BF16-valued softcapped logits, where the grid is
+    // coarse and the top of a 200k row is full of exact ties.
+    let rows: Vec<Vec<f32>> = (0..64)
+        .map(|_| {
+            (0..n)
+                .map(|_| bf16(((rnd() % 20001) as f32 / 10000.0 - 1.0) * 30.0))
+                .collect()
+        })
+        .collect();
+    let ties: usize = rows
+        .iter()
+        .map(|r| {
+            let m = r[argmax_first(r) as usize];
+            r.iter().filter(|&&x| x == m).count() - 1
+        })
+        .sum();
+    assert!(ties > 64, "the random rows must exercise ties ({ties})");
+    check(gpu, "bf16 grid", &rows);
+    eprintln!("device pick == argmax_first: all cases, {ties} extra ties in the BF16-grid rows");
+}
+
+/// The packed body with the CPU reference's anchor row (the source teacher's
+/// BF16 embedding through `embed_norm`), so the tower can be held to the
+/// reference's golden hidden within the pinned tolerances: only the anchor
+/// row's source differs between the packed and the source binding.
+struct SourceAnchor {
+    inner: Box<dyn InklingTargetHead>,
+    rows: std::collections::HashMap<u32, Vec<f32>>,
+}
+
+impl InklingTargetHead for SourceAnchor {
+    fn anchor_embedding(&mut self, gpu: &mut Gpu, id: u32, out: &GpuTensor) -> Result<(), String> {
+        let row = self
+            .rows
+            .get(&id)
+            .ok_or("source anchor row not preloaded")?;
+        let bytes: Vec<u8> = row.iter().flat_map(|v| v.to_le_bytes()).collect();
+        gpu.memcpy_htod_auto(&out.buf.byte_view(0, HIDDEN * 4), &bytes)
+            .map_err(|e| format!("source anchor upload: {e:?}"))
+    }
+    fn unembed(
+        &mut self,
+        gpu: &mut Gpu,
+        x: &GpuTensor,
+        rows: usize,
+        out: &GpuTensor,
+    ) -> Result<(), String> {
+        self.inner.unembed(gpu, x, rows, out)
+    }
+    fn free(self: Box<Self>, gpu: &mut Gpu) {
+        self.inner.free(gpu)
+    }
+}
+
+/// `bf16(rmsnorm(row) · gain)`, F32 sequential, as the reference's
+/// `anchor_embed`.
+fn host_anchor(row: &[f32], gain: &[f32]) -> Vec<f32> {
+    let ms = row.iter().map(|v| v * v).sum::<f32>() / HIDDEN as f32;
+    let inv = 1.0 / (ms + EPS).sqrt();
+    row.iter()
+        .zip(gain)
+        .map(|(v, g)| bf16(v * inv * g))
+        .collect()
+}
+
+/// Taps of every row with slots `a` and `b` exchanged: the visit-23 / visit-41
+/// swap the plan's planted negatives name.
+fn swap_taps(taps: &[f32], a: usize, b: usize) -> Vec<f32> {
+    let mut t = taps.to_vec();
+    for row in t.as_chunks_mut::<TAP_ROW>().0 {
+        for i in 0..HIDDEN {
+            row.swap(a * HIDDEN + i, b * HIDDEN + i);
+        }
+    }
+    t
+}
+
+fn cos_rows(a: &[f32], b: &[f32]) -> f64 {
+    let mut worst = 1.0f64;
+    for r in 0..BLOCK {
+        let (mut ab, mut aa, mut bb) = (0.0f64, 0.0f64, 0.0f64);
+        for (&x, &y) in a[r * HIDDEN..(r + 1) * HIDDEN]
+            .iter()
+            .zip(&b[r * HIDDEN..(r + 1) * HIDDEN])
+        {
+            ab += x as f64 * y as f64;
+            aa += x as f64 * x as f64;
+            bb += y as f64 * y as f64;
+        }
+        worst = worst.min(ab / (aa.sqrt() * bb.sqrt()));
+    }
+    worst
+}
+
+fn sync(gpu: &Gpu) {
+    gpu.hip.device_synchronize().expect("device sync");
+}
+
+/// Median / min / max wall ms of `f` (device-synchronized), after warm-ups.
+fn time_ms(gpu: &mut Gpu, reps: usize, mut f: impl FnMut(&mut Gpu)) -> Value {
+    for _ in 0..3 {
+        f(gpu);
+    }
+    let mut ms = Vec::with_capacity(reps);
+    for _ in 0..reps {
+        sync(gpu);
+        let t = std::time::Instant::now();
+        f(gpu);
+        sync(gpu);
+        ms.push(t.elapsed().as_secs_f64() * 1e3);
+    }
+    let (lo, hi) = (
+        ms.iter().cloned().fold(f64::MAX, f64::min),
+        ms.iter().cloned().fold(0.0, f64::max),
+    );
+    json!({"median_ms": median(&mut ms), "min_ms": lo, "max_ms": hi, "reps": reps})
+}
+
+#[test]
+#[ignore = "needs the paired trunk and sidecar, the recorded taps and a GPU"]
+fn packed_body_replay() {
+    let trunk_path = env("INKLING_DSPARK_TRUNK");
+    let sidecar = env("INKLING_DSPARK_SIDECAR");
+    let gen_dir = env("INKLING_DSPARK_GEN");
+    let accept = env("INKLING_DSPARK_ACCEPT");
+    let receipt_path = env("INKLING_DSPARK_RECEIPT");
+    let opt = |n: &str| std::env::var(n).ok().map(PathBuf::from);
+    let usize_env = |n: &str, d: usize| {
+        std::env::var(n)
+            .ok()
+            .map(|v| v.parse().expect(n))
+            .unwrap_or(d)
+    };
+    let stride = usize_env("INKLING_DSPARK_ORACLE_STRIDE", 8);
+    let max_seq = usize_env("INKLING_DSPARK_MAX_SEQ", 4096);
+    let t0 = std::time::Instant::now();
+    let mut gpu = Gpu::init().expect("gpu init");
+    let gpu = &mut gpu;
+    let arch = gpu.arch.clone();
+
+    // --- the real binder: the paired trunk on the device, the sidecar's fold ---
+    let hfq = hipfire_runtime::hfq::HfqFile::open(&trunk_path).expect("trunk");
+    let identity = InklingDsparkTargetIdentity::from_trunk(&hfq, InklingDsparkSource::mini())
+        .expect("trunk identity");
+    let side_hfq = hipfire_runtime::hfq::HfqFile::open(&sidecar).expect("sidecar");
+    let draft = InklingDsparkWeights::load(&side_hfq, &identity).expect("sidecar load");
+    let cfg = Inkling2Config::from_metadata_json(&hfq.metadata_json).expect("config");
+    let weights = Inkling2Weights::load(&hfq, &cfg).expect("trunk weights");
+    let (gw, _gs) = upload_trunk(&weights, &cfg, gpu, max_seq).expect("trunk upload");
+    let mut body = unsafe { load_packed_body(gpu, &draft, &gw, 1 << 16) }.expect("packed body");
+    let alpha = *body.alpha();
+    eprintln!(
+        "packed: {arch}, trunk + body loaded in {:.0}s",
+        t0.elapsed().as_secs_f64()
+    );
+
+    // --- host oracle tensors; the stored fold is the decoded unembed's ---
+    let oracle = HostOracle::new(&draft, &weights, alpha);
+    let ho_w = widen(draft_tensor(&draft, "markov_head.hidden_out.weight"));
+    let ho_b = widen(draft_tensor(&draft, "markov_head.hidden_out.bias"));
+    let fold_bytes = draft_tensor(&draft, FOLD_WEIGHT);
+    let sample: Vec<usize> = (0..VOCAB).step_by(4099).collect();
+    let fold_rows_equal = sample
+        .iter()
+        .filter(|&&v| {
+            let (w, b) =
+                InklingFold::row(&oracle.unembed[v * HIDDEN..(v + 1) * HIDDEN], &ho_w, &ho_b);
+            let stored: Vec<u16> = fold_bytes[v * RANK * 2..(v + 1) * RANK * 2]
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .map(|c| u16::from_le_bytes(*c))
+                .collect();
+            w == stored && b.to_bits() == oracle.fold_b[v].to_bits()
+        })
+        .count();
+    eprintln!(
+        "fold: stored fold == decoded-unembed fold on {fold_rows_equal}/{} rows",
+        sample.len()
+    );
+
+    // --- the anchor row: device (packed qt44 embed + trunk embed_norm) vs host ---
+    let anchor_head = unsafe { PackedTargetHead::bind(gpu, &gw) }.expect("head");
+    let mut anchor_head: Box<dyn InklingTargetHead> = Box::new(anchor_head);
+    let embed = weights.get("model.llm.embed.weight").expect("embed");
+    let estride = embed.data.len() / PADDED_VOCAB;
+    let (_, embed_norm) = weights
+        .f32("model.llm.embed_norm.weight")
+        .expect("embed_norm");
+    let out = gpu.alloc_tensor(&[HIDDEN], DType::F32).unwrap();
+    let mut anchor_steps = 0u32;
+    let ids: Vec<u32> = vec![0, 1, EOS, 4242, 123_456, 200_057, 201_023];
+    for &id in &ids {
+        anchor_head.anchor_embedding(gpu, id, &out).expect("anchor");
+        let got = gpu.download_f32(&out).unwrap();
+        let row = hipfire_runtime::weight_backend::dequantize_weight_to_f32(
+            embed.info.quant_type,
+            &embed.data[id as usize * estride..(id as usize + 1) * estride],
+            HIDDEN,
+        );
+        let want = host_anchor(&row, &embed_norm);
+        anchor_steps = anchor_steps.max(
+            got.iter()
+                .zip(&want)
+                .map(|(&a, &b)| bf16_steps(a, b))
+                .max()
+                .unwrap(),
+        );
+    }
+    assert!(
+        anchor_head
+            .anchor_embedding(gpu, PADDED_VOCAB as u32, &out)
+            .is_err(),
+        "an anchor outside the vocabulary must be refused"
+    );
+    let _ = gpu.free_tensor(out);
+    anchor_head.free(gpu);
+    eprintln!("anchor row: worst {anchor_steps} BF16 steps vs the host decode of the packed embed");
+
+    // --- golden windows (needs the source teacher: the CPU reference's hidden) ---
+    let mut golden = Vec::new();
+    let mut golden_ok = true;
+    if let (Some(golden_dir), Some(source)) =
+        (opt("INKLING_DSPARK_GOLDEN"), opt("INKLING_DSPARK_SOURCE"))
+    {
+        let src_file = std::fs::File::open(&source).expect("source");
+        let src_map = unsafe { memmap2::Mmap::map(&src_file) }.expect("mmap source");
+        let st = safetensors::SafeTensors::deserialize(&src_map).expect("source header");
+        let tbytes = |n: &str| st.tensor(n).expect(n).data();
+        let gain = widen(tbytes("model.llm.embed_norm.weight"));
+        let esrc = tbytes("model.llm.embed.weight");
+        let mut names: Vec<PathBuf> = std::fs::read_dir(&golden_dir)
+            .expect("golden dir")
+            .map(|e| e.unwrap().path())
+            .filter(|p| p.join("meta.json").exists())
+            .collect();
+        names.sort();
+        let metas: Vec<Value> = names
+            .iter()
+            .map(|d| {
+                serde_json::from_str(&std::fs::read_to_string(d.join("meta.json")).unwrap())
+                    .unwrap()
+            })
+            .collect();
+        let rows: std::collections::HashMap<u32, Vec<f32>> = metas
+            .iter()
+            .map(|m| {
+                let id = m["anchor"].as_u64().unwrap() as u32;
+                let r = widen(&esrc[id as usize * HIDDEN * 2..(id as usize + 1) * HIDDEN * 2]);
+                (id, host_anchor(&r, &gain))
+            })
+            .collect();
+        let head: Box<dyn InklingTargetHead> = Box::new(SourceAnchor {
+            inner: Box::new(unsafe { PackedTargetHead::bind(gpu, &gw) }.expect("head")),
+            rows,
+        });
+        let fold = InklingFold::from_sidecar(&draft).expect("fold");
+        let mut cpu_body =
+            InklingDsparkBody::load(gpu, &draft, head, &fold, 1 << 16).expect("body");
+        let x_head = gpu.alloc_tensor(&[BLOCK * HIDDEN], DType::F32).unwrap();
+        for (dir, meta) in names.iter().zip(&metas) {
+            let pos = meta["pos"].as_u64().unwrap() as usize;
+            let anchor = meta["anchor"].as_u64().unwrap() as u32;
+            let feats = read_f32(&dir.join("feats.f32"));
+            let cpu_h = read_f32(&dir.join("hidden.f32"));
+            let hidden_of = |gpu: &mut Gpu, b: &mut InklingDsparkBody, f: &[f32], rows: usize| {
+                let dev = upload(gpu, f);
+                b.reset(gpu).unwrap();
+                b.ingest_committed(gpu, &dev, 0, rows).expect("ingest");
+                let _ = gpu.free_tensor(dev);
+                b.draft_block(gpu, anchor, rows, &x_head).expect("draft");
+                gpu.download_f32(&x_head).unwrap()
+            };
+            let clean = hidden_of(gpu, &mut cpu_body, &feats, pos);
+            let st = stats(&clean, &cpu_h);
+            let swapped = hidden_of(gpu, &mut cpu_body, &swap_taps(&feats, 1, 2), pos);
+            let st_swap = stats(&swapped, &cpu_h);
+            // The row fault: the committed rows shifted by one (the body's
+            // `[0, P)` is the recorded `[1, P + 1)`) needs the recorded row P.
+            let name = meta["name"].as_str().unwrap().to_string();
+            let rec = load_recorded(&gen_dir, &name);
+            let mut shifted: Vec<f32> = feats[TAP_ROW..].to_vec();
+            shifted.extend_from_slice(&rec.taps[pos * TAP_ROW..(pos + 1) * TAP_ROW]);
+            let shifted = hidden_of(gpu, &mut cpu_body, &shifted, pos);
+            let st_shift = stats(&shifted, &cpu_h);
+            let cos = |s: &Value| s["min_row_cos"].as_f64().unwrap();
+            let ok = cos(&st) >= MIN_ROW_COS
+                && st["rms_rel_diff"].as_f64().unwrap() <= MAX_RMS_REL
+                && cos(&st_swap) < MIN_ROW_COS
+                && cos(&st_shift) < MIN_ROW_COS;
+            golden_ok &= ok;
+            eprintln!(
+                "golden {}: cos {:.6} rms_rel {:.4}; planted visit swap cos {:.4}; planted row shift cos {:.4}",
+                dir.display(),
+                cos(&st),
+                st["rms_rel_diff"].as_f64().unwrap(),
+                cos(&st_swap),
+                cos(&st_shift)
+            );
+            golden.push(json!({
+                "fixture": dir.file_name().unwrap().to_string_lossy(), "pos": pos,
+                "hidden_vs_cpu": st, "planted_visit_swap": st_swap, "planted_row_shift": st_shift,
+                "ok": ok,
+            }));
+        }
+        let _ = gpu.free_tensor(x_head);
+        Box::new(cpu_body).free(gpu);
+    } else {
+        eprintln!("golden: skipped (set INKLING_DSPARK_GOLDEN and INKLING_DSPARK_SOURCE)");
+    }
+
+    // --- the gate's moving windows through the packed body ---
+    let accept_json: Value =
+        serde_json::from_str(&std::fs::read_to_string(&accept).unwrap()).unwrap();
+    let correct = accept_json["results"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["config"] == "correct")
+        .expect("correct arm")["sequences"]
+        .as_array()
+        .unwrap()
+        .clone();
+    let x_head = gpu.alloc_tensor(&[BLOCK * HIDDEN], DType::F32).unwrap();
+    let (mut windows, mut judged, mut judged_ok) = (0usize, 0usize, 0usize);
+    let (mut picks_equal, mut picks_total) = (0usize, 0usize);
+    // Informational: the CPU reference's own proposals (source BF16 head) for
+    // the same windows. The packed head's quantized unembed may differ at ties.
+    let (mut ref_windows_same, mut ref_props_same) = (0usize, 0usize);
+    // Accepted drafts per window against the recorded target ids (the static,
+    // non-moving proxy of tau - 1): this body vs the CPU reference's.
+    let (mut accepted_body, mut accepted_cpu) = (0usize, 0usize);
+    let (mut worst, mut flips, mut unexplained) = (Verdict::default(), 0usize, 0usize);
+    let mut failures = Vec::new();
+    let mut faults = serde_json::Map::new();
+    let mut fault_windows = 0usize;
+    for (si, s) in correct.iter().enumerate() {
+        let name = s["name"].as_str().unwrap().to_string();
+        let rec = load_recorded(&gen_dir, &name);
+        body.reset(gpu).unwrap();
+        for (i, c) in s["trace"].as_array().unwrap().iter().enumerate() {
+            let p = c["pos"].as_u64().unwrap() as usize;
+            let k = c["k"].as_u64().unwrap() as usize;
+            let have = body.committed_len();
+            let dev = upload(gpu, &rec.taps[have * TAP_ROW..p * TAP_ROW]);
+            body.ingest_committed(gpu, &dev, have, p - have)
+                .expect("ingest");
+            let _ = gpu.free_tensor(dev);
+            let anchor = rec.seq.ids[p];
+            body.draft_block(gpu, anchor, p, &x_head).expect("draft");
+            // The product scorer (device pick), then the host scorer (oracle
+            // path, traced) on the same tower output: the ids must be equal.
+            body.set_trace(false);
+            body.set_host_pick(false);
+            let dev_tokens = body
+                .score_block(gpu, &x_head, anchor, k)
+                .expect("score")
+                .tokens;
+            body.set_trace(true);
+            let host_tokens = body
+                .score_block(gpu, &x_head, anchor, k)
+                .expect("score")
+                .tokens;
+            let tr = body.trace().clone();
+            body.set_trace(false);
+            windows += 1;
+            picks_total += k;
+            picks_equal += dev_tokens
+                .iter()
+                .zip(&host_tokens)
+                .filter(|(a, b)| a == b)
+                .count();
+            assert_eq!(
+                dev_tokens, host_tokens,
+                "{name} @{p}: device pick != host pick"
+            );
+            assert_eq!(tr.frnn_row, Some(p - 1));
+            let cd: Vec<u32> = serde_json::from_value(c["draft"].clone()).unwrap();
+            ref_windows_same += (cd == dev_tokens) as usize;
+            ref_props_same += cd.iter().zip(&dev_tokens).filter(|(a, b)| a == b).count();
+            accepted_body += dev_tokens
+                .iter()
+                .zip(&rec.seq.ids[p + 1..])
+                .take_while(|(a, b)| a == b)
+                .count();
+            accepted_cpu += c["accepted"].as_u64().unwrap() as usize;
+            if i % stride != 0 {
+                continue;
+            }
+            let hid_all = gpu.download_f32(&x_head).unwrap();
+            let hid = &hid_all[HIDDEN..(k + 1) * HIDDEN];
+            let taps_prev = &rec.taps[(p - 1) * TAP_ROW..p * TAP_ROW];
+            let mut prevs = vec![anchor];
+            prevs.extend_from_slice(&host_tokens[..k - 1]);
+            let v = judge(&oracle, &tr, &host_tokens, hid, taps_prev, &prevs);
+            judged += 1;
+            judged_ok += v.ok as usize;
+            flips += v.flips;
+            unexplained += v.unexplained;
+            worst.frnn_steps = worst.frnn_steps.max(v.frnn_steps);
+            worst.state_err = worst.state_err.max(v.state_err);
+            worst.logit_max_err = worst.logit_max_err.max(v.logit_max_err);
+            if !v.ok {
+                failures
+                    .push(json!({"seq": name, "window": i, "pos": p, "verdict": format!("{v:?}")}));
+            }
+            // Planted faults, on the first judged window with seven proposals of
+            // each of the first three sequences.
+            if si < 3 && k == K_MAX && fault_windows == si {
+                fault_windows += 1;
+                let mut f = serde_json::Map::new();
+                let fails = |f: &mut serde_json::Map<String, Value>,
+                             label: &str,
+                             v: &Verdict,
+                             extra: Value| {
+                    f.insert(
+                        label.into(),
+                        json!({"verdict": format!("{v:?}"), "caught": !v.ok, "detail": extra}),
+                    );
+                };
+                let honest = v.clone();
+                let clean_hidden = hid_all.clone();
+                // Visit swap (23 <-> 41) in every committed row.
+                let t = swap_taps(&rec.taps[..p * TAP_ROW], 1, 2);
+                let dev = upload(gpu, &t);
+                body.reset(gpu).unwrap();
+                body.ingest_committed(gpu, &dev, 0, p).unwrap();
+                let _ = gpu.free_tensor(dev);
+                body.draft_block(gpu, anchor, p, &x_head).unwrap();
+                body.set_trace(true);
+                let toks = body.score_block(gpu, &x_head, anchor, k).unwrap().tokens;
+                let trf = body.trace().clone();
+                let h = gpu.download_f32(&x_head).unwrap();
+                let vf = judge(
+                    &oracle,
+                    &trf,
+                    &toks,
+                    &h[HIDDEN..(k + 1) * HIDDEN],
+                    taps_prev,
+                    &{
+                        let mut pv = vec![anchor];
+                        pv.extend_from_slice(&toks[..k - 1]);
+                        pv
+                    },
+                );
+                fails(
+                    &mut f,
+                    "visit_swap_23_41",
+                    &vf,
+                    json!({"hidden_cos_vs_clean": cos_rows(&h, &clean_hidden)}),
+                );
+                // Row shift: the body's rows [0, P) are the recorded [1, P + 1).
+                let dev = upload(gpu, &rec.taps[TAP_ROW..(p + 1) * TAP_ROW]);
+                body.reset(gpu).unwrap();
+                body.ingest_committed(gpu, &dev, 0, p).unwrap();
+                let _ = gpu.free_tensor(dev);
+                body.draft_block(gpu, anchor, p, &x_head).unwrap();
+                let toks = body.score_block(gpu, &x_head, anchor, k).unwrap().tokens;
+                let trf = body.trace().clone();
+                let h = gpu.download_f32(&x_head).unwrap();
+                let vf = judge(
+                    &oracle,
+                    &trf,
+                    &toks,
+                    &h[HIDDEN..(k + 1) * HIDDEN],
+                    taps_prev,
+                    &{
+                        let mut pv = vec![anchor];
+                        pv.extend_from_slice(&toks[..k - 1]);
+                        pv
+                    },
+                );
+                fails(
+                    &mut f,
+                    "row_shift",
+                    &vf,
+                    json!({"hidden_cos_vs_clean": cos_rows(&h, &clean_hidden)}),
+                );
+                // The anchor's own row committed: the draft must refuse the window.
+                let dev = upload(gpu, &rec.taps[..(p + 1) * TAP_ROW]);
+                body.reset(gpu).unwrap();
+                body.ingest_committed(gpu, &dev, 0, p + 1).unwrap();
+                let _ = gpu.free_tensor(dev);
+                let refused = body.draft_block(gpu, anchor, p, &x_head).is_err();
+                f.insert(
+                    "anchor_row_committed_refused".into(),
+                    json!({"caught": refused}),
+                );
+                // Previous-id faults: the body's seed off by one, and the oracle
+                // handed a wrong id at step 1 (a deeper step than the seed).
+                let dev = upload(gpu, &rec.taps[..p * TAP_ROW]);
+                body.reset(gpu).unwrap();
+                body.ingest_committed(gpu, &dev, 0, p).unwrap();
+                let _ = gpu.free_tensor(dev);
+                body.draft_block(gpu, anchor, p, &x_head).unwrap();
+                let toks = body
+                    .score_block(gpu, &x_head, anchor + 1, k)
+                    .unwrap()
+                    .tokens;
+                let trf = body.trace().clone();
+                let h = gpu.download_f32(&x_head).unwrap();
+                let mut pv = vec![anchor];
+                pv.extend_from_slice(&toks[..k - 1]);
+                let vf = judge(
+                    &oracle,
+                    &trf,
+                    &toks,
+                    &h[HIDDEN..(k + 1) * HIDDEN],
+                    taps_prev,
+                    &pv,
+                );
+                fails(
+                    &mut f,
+                    "previous_id_seed_off_by_one",
+                    &vf,
+                    json!({"picks_differ_from_honest": toks != host_tokens}),
+                );
+                let mut wrong = prevs.clone();
+                wrong[1] = (wrong[1] + 1) % VOCAB as u32;
+                body.set_trace(true);
+                let toks = body.score_block(gpu, &x_head, anchor, k).unwrap().tokens;
+                let trf = body.trace().clone();
+                let vf = judge(
+                    &oracle,
+                    &trf,
+                    &toks,
+                    &h[HIDDEN..(k + 1) * HIDDEN],
+                    taps_prev,
+                    &wrong,
+                );
+                fails(&mut f, "previous_id_chain_step_1", &vf, json!({}));
+                body.set_trace(false);
+                // Restore the clean prefix and check the honest window again.
+                let dev = upload(gpu, &rec.taps[..p * TAP_ROW]);
+                body.reset(gpu).unwrap();
+                body.ingest_committed(gpu, &dev, 0, p).unwrap();
+                let _ = gpu.free_tensor(dev);
+                f.insert(
+                    "honest_window".into(),
+                    json!({"verdict": format!("{honest:?}"), "caught": false}),
+                );
+                faults.insert(format!("{name}@{p}"), Value::Object(f));
+            }
+        }
+        eprintln!(
+            "{name}: {} windows replayed",
+            s["trace"].as_array().unwrap().len()
+        );
+    }
+    let faults_ok = faults.values().all(|f| {
+        f.as_object()
+            .unwrap()
+            .iter()
+            .all(|(k, v)| k == "honest_window" || v["caught"].as_bool() == Some(true))
+    }) && fault_windows == 3;
+    eprintln!(
+        "replay: {windows} windows, device == host picks {picks_equal}/{picks_total} (CPU-reference proposals equal {ref_props_same}/{picks_total}, {ref_windows_same} windows; accepted vs recorded target {accepted_body} body / {accepted_cpu} CPU reference); oracle on {judged} windows ({judged_ok} ok): f_rnn worst {} steps, state worst err {:.4}, logit worst err {:.4}, flips {flips} (unexplained {unexplained}); planted faults caught: {faults_ok}",
+        worst.frnn_steps, worst.state_err, worst.logit_max_err
+    );
+
+    // --- timing: draft (tower), score (K proposals), committed ingest ---
+    let long = std::env::var("INKLING_DSPARK_TIMING_SEQ").unwrap_or_else(|_| "native_2048".into());
+    let rec = load_recorded(&gen_dir, &long);
+    let mut timing = Vec::new();
+    for &p in &[128usize, 2048] {
+        if rec.rows < p + 8 {
+            continue;
+        }
+        let anchor = rec.seq.ids[p];
+        body.reset(gpu).unwrap();
+        let prefix = upload(gpu, &rec.taps[..p * TAP_ROW]);
+        sync(gpu);
+        let t = std::time::Instant::now();
+        body.ingest_committed(gpu, &prefix, 0, p).unwrap();
+        sync(gpu);
+        let prefix_ms = t.elapsed().as_secs_f64() * 1e3;
+        let _ = gpu.free_tensor(prefix);
+        let new_rows = upload(gpu, &rec.taps[p * TAP_ROW..(p + 8) * TAP_ROW]);
+        let reps = 21;
+        let draft_ms = time_ms(gpu, reps, |g| {
+            body.draft_block(g, anchor, p, &x_head).unwrap();
+        });
+        body.draft_block(gpu, anchor, p, &x_head).unwrap();
+        let mut by_k = serde_json::Map::new();
+        for &k in &[3usize, 7] {
+            body.set_host_pick(false);
+            let dev = time_ms(gpu, reps, |g| {
+                body.score_block(g, &x_head, anchor, k).unwrap();
+            });
+            body.set_host_pick(true);
+            let host = time_ms(gpu, reps, |g| {
+                body.score_block(g, &x_head, anchor, k).unwrap();
+            });
+            body.set_host_pick(false);
+            by_k.insert(
+                format!("K{k}"),
+                json!({"score_device_pick": dev, "score_host_pick": host}),
+            );
+        }
+        let mut ingest = serde_json::Map::new();
+        for &n in &[1usize, 3, 4, 8] {
+            ingest.insert(
+                format!("{n}_rows"),
+                time_ms(gpu, reps, |g| {
+                    body.ingest_committed(g, &new_rows, p, n).unwrap();
+                    sync(g);
+                    body.truncate_committed(g, p).unwrap();
+                }),
+            );
+        }
+        let _ = gpu.free_tensor(new_rows);
+        let med = |v: &Value| v["median_ms"].as_f64().unwrap();
+        let sum = |k: usize, n: usize| {
+            med(&draft_ms)
+                + med(&by_k[&format!("K{k}")]["score_device_pick"])
+                + med(&ingest[&format!("{n}_rows")])
+        };
+        // `ingest` times include the truncate and a sync; they are an upper bound.
+        timing.push(json!({
+            "context_rows": p, "prefix_ingest_ms": prefix_ms, "draft_block": draft_ms,
+            "score": by_k, "ingest": ingest,
+            "window_ms_all_accept": {"K3": sum(3, 4), "K7": sum(7, 8)},
+            "window_ms_typical_3_rows": {"K3": sum(3, 3), "K7": sum(7, 3)},
+        }));
+        eprintln!(
+            "timing {arch} P={p}: draft {:.2} ms, score K3 {:.2} / K7 {:.2} ms (host pick {:.2} / {:.2}), ingest 1 {:.2} / 4 {:.2} / 8 {:.2} ms",
+            med(&draft_ms),
+            med(&timing.last().unwrap()["score"]["K3"]["score_device_pick"]),
+            med(&timing.last().unwrap()["score"]["K7"]["score_device_pick"]),
+            med(&timing.last().unwrap()["score"]["K3"]["score_host_pick"]),
+            med(&timing.last().unwrap()["score"]["K7"]["score_host_pick"]),
+            med(&timing.last().unwrap()["ingest"]["1_rows"]),
+            med(&timing.last().unwrap()["ingest"]["4_rows"]),
+            med(&timing.last().unwrap()["ingest"]["8_rows"]),
+        );
+    }
+    let _ = gpu.free_tensor(x_head);
+
+    let wide_ok = judged_ok == judged && picks_equal == picks_total && unexplained == 0;
+    let receipt = json!({
+        "schema": "hipfire.inkling2.dspark_packed_oracle.v1",
+        "arch": arch,
+        "trunk": trunk_path.display().to_string(), "sidecar": sidecar.display().to_string(),
+        "fold_rows_equal": format!("{fold_rows_equal}/{}", sample.len()),
+        "anchor_row_worst_bf16_steps": anchor_steps,
+        "tolerances": {"max_frnn_steps": MAX_FRNN_STEPS, "max_state_err": MAX_STATE_ERR, "max_logit_err": MAX_LOGIT_ERR, "max_flip_logit_gap": MAX_FLIP_LOGIT},
+        "golden": golden,
+        "replay": {
+            "accept_receipt": accept.display().to_string(), "windows": windows,
+            "device_picks_equal_host": format!("{picks_equal}/{picks_total}"),
+            "cpu_reference_proposals_equal": format!("{ref_props_same}/{picks_total}"),
+            "cpu_reference_windows_equal": ref_windows_same,
+            "accepted_drafts_vs_recorded_target": {"body": accepted_body, "cpu_reference": accepted_cpu, "windows": windows},
+            "oracle_stride": stride, "oracle_windows": judged, "oracle_windows_ok": judged_ok,
+            "frnn_worst_steps": worst.frnn_steps, "state_worst_err": worst.state_err,
+            "logit_worst_err": worst.logit_max_err, "pick_flips": flips, "unexplained_flips": unexplained,
+            "failures": failures,
+        },
+        "planted_faults": faults,
+        "timing": timing,
+        "seconds": t0.elapsed().as_secs_f64(),
+        "ok": {"fold": fold_rows_equal == sample.len(), "anchor": anchor_steps <= 1, "golden": golden_ok, "replay": wide_ok, "faults": faults_ok},
+    });
+    std::fs::write(
+        &receipt_path,
+        serde_json::to_string_pretty(&receipt).unwrap() + "\n",
+    )
+    .expect("write receipt");
+    eprintln!(
+        "packed: {} in {:.0}s",
+        receipt_path.display(),
+        t0.elapsed().as_secs_f64()
+    );
+
+    // The body borrows the trunk: free it first.
+    Box::new(body).free(gpu);
+    gw.free_gpu(gpu);
+
+    assert_eq!(
+        fold_rows_equal,
+        sample.len(),
+        "stored fold vs decoded unembed"
+    );
+    assert!(anchor_steps <= 1, "anchor row: {anchor_steps} BF16 steps");
+    assert!(golden_ok, "golden windows");
+    assert!(wide_ok, "replay: {judged_ok}/{judged} judged ok, picks {picks_equal}/{picks_total}, unexplained {unexplained}, failures {failures:?}");
+    assert!(faults_ok, "planted faults: {faults:?}");
 }

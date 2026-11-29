@@ -200,7 +200,9 @@ impl InklingDsparkConfig {
         }
         if self.num_attention_heads == 0
             || self.num_key_value_heads == 0
-            || self.num_attention_heads % self.num_key_value_heads != 0
+            || !self
+                .num_attention_heads
+                .is_multiple_of(self.num_key_value_heads)
             || self.unpadded_vocab_size == 0
             || self.unpadded_vocab_size > self.vocab_size
             || self.markov_rank == 0
