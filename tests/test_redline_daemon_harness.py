@@ -193,6 +193,11 @@ class Inkling2RouteProofTests(unittest.TestCase):
         arms.update(over)
         return {"arms": arms}
 
+    def test_graph_and_default_opt_ar_graph_in_on_windows(self):
+        for arm in ("pm4", "graph", "default"):
+            self.assertEqual(harness.INKLING2_ARMS[arm][0]["HIPFIRE_AR_GRAPH"], "1")
+        self.assertEqual(harness.INKLING2_ARMS["eager"][0]["HIPFIRE_GRAPH"], "0")
+
     def test_exact_route_and_digest_pass(self):
         self.assertEqual(harness.inkling2_failures(self.report()), [])
 
