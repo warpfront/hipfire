@@ -288,7 +288,9 @@ def run_batch(args, route, arm, out):
     then their turn 1 at once, P's aborted on `gen_start` (in the prompt), D's after
     8 tokens; then P's and D's turn 1 again; then D's turn 2 alone (resident), aborted
     after 8 tokens with P's turn 2 sent right behind the abort; then D's and D~'s turn 2;
-    then D's and P's turn 0 again, each alone (S0c, S1c: the controls); then D's turn 0
+    D's turn 3 rejected at its terminal with P's turn 3 behind it, then D's and D~'s turn 3;
+    D's turn 4 alone aborted in its prompt with P's turn 4 behind it, then D's and D~'s
+    turn 4; then D's and P's turn 0 again, each alone (S0c, S1c: the controls); then D's turn 0
     (S0) with P's turn 0 (S1) arriving after its 8th token, so S0 moves into a lane
     mid-decode. Returns {request: result}."""
     prefix = f"{out}/{route['name']}.batch.{arm}"
@@ -320,6 +322,14 @@ def run_batch(args, route, arm, out):
         res.update(d.generate_many([("D3", batch_req(hist["D"], mt), "ready")],
                                    then={"D3": ("P3", batch_req(hist["P"], mt))}))
         res.update(d.generate_many([("D3r", batch_req(hist["D"], mt), None), ("D~3", batch_req(hist["D~"], mt), None)]))
+        # D's turn 4 alone (resident), aborted on `gen_start` (in its long prompt), with
+        # P's turn 4 right behind the abort; then D's and D~'s turn 4 (HIPF-610).
+        for c, turn in (("P", "P3"), ("D", "D3r"), ("D~", "D~3")):
+            hist[c] += [{"role": "assistant", "content": res[turn]["text"]},
+                        {"role": "user", "content": LONG if c[0] == "D" else BATCH_TURNS["P"][2]}]
+        res.update(d.generate_many([("D4", batch_req(hist["D"], mt), "start")],
+                                   then={"D4": ("P4", batch_req(hist["P"], mt))}))
+        res.update(d.generate_many([("D4r", batch_req(hist["D"], mt), None), ("D~4", batch_req(hist["D~"], mt), None)]))
         res.update(d.generate_many([("S0c", first["D"], None)]))
         res.update(d.generate_many([("S1c", first["P"], None)]))
         res.update(d.generate_many([("S0", first["D"], None)], after={"S0": (8, "S1", first["P"])}))
@@ -349,13 +359,14 @@ def batch_checks(rows, expect_engine, reuse_mode="turn", ref=None, eos_ids=(), e
     - reuse_mode "turn": every turn 1 that finished (P~1, D~1, and the retries P1r,
       D1r after the aborts) reuses at least its conversation's committed turn 0;
       P2, D~2 and D2r (after D2's resident abort and P2's turn) their committed
-      turn 1; P3, D~3, D3r their committed turn 2
+      turn 1; P3, D~3, D3r their committed turn 2; P4 (behind D4's prompt abort), D~4
+      and D4r their committed turn 3
     - reuse_mode "prompt" (a template that re-renders earlier replies, Gemma 4): the
       reply is never reusable, so every follow-up reuses more than 0 and at least
       the `ref` arm's (legacy) reuse of the same request
     - a retry reuses at least its control (the abort lost nothing), and with the
       control's reuse gives the control's tokens and ids
-    - expect_engine: the engine logged the D2 and D3 aborts on the resident state
+    - expect_engine: the engine logged the D2, D3 and D4 aborts on the resident state
       (`resident_cancels`); a lane cancel passes the reuse gates but tests another path;
       and every finished request counts its ids minus a terminal EOS (`eos_ids`)
     - expect_engine: S0, which moved into a lane mid-decode, and S1 equal their
@@ -365,8 +376,8 @@ def batch_checks(rows, expect_engine, reuse_mode="turn", ref=None, eos_ids=(), e
     cached = lambda r: r["done"].get("cached_tokens") or 0
     same = lambda a, b: (a["events"], a["ids"]) == (b["events"], b["ids"])
     for name in ("P0", "P~0", "D0", "D~0", "P1", "P~1", "D1", "D~1", "P1r", "D1r", "D2", "P2", "D2r", "D~2",
-                 "D3", "P3", "D3r", "D~3", "S0c", "S1c", "S0", "S1"):
-        r, aborted = rows[name], name in ("P1", "D1", "D2", "D3")
+                 "D3", "P3", "D3r", "D~3", "D4", "P4", "D4r", "D~4", "S0c", "S1c", "S0", "S1"):
+        r, aborted = rows[name], name in ("P1", "D1", "D2", "D3", "D4")
         if r["type"] != "done":
             fails.append(f"{name} error: {r['done'].get('message')}")
             continue
@@ -376,13 +387,14 @@ def batch_checks(rows, expect_engine, reuse_mode="turn", ref=None, eos_ids=(), e
             unex.append(f"{name}: the abort did not land (finish_reason {r['done'].get('finish_reason')})")
         if not aborted and not (r["done"].get("continuous_batch") or {}).get("executed"):
             unex.append(f"{name} ran on the singleton route, not batched")
-    if rows["P1"]["events"]:
-        unex.append(f"P1: the abort landed after {len(rows['P1']['events'])} decode events, not in the prompt")
+    for name in ("P1", "D4"):
+        if rows[name]["events"]:
+            unex.append(f"{name}: the abort landed after {len(rows[name]['events'])} decode events, not in the prompt")
     for name in ("D1", "D2"):
         if len(rows[name]["events"]) > rows[name]["max_tokens"] // 2:
             unex.append(f"{name}: the abort landed at {len(rows[name]['events'])}/{rows[name]['max_tokens']} events")
     if expect_engine:
-        for name in ("D2", "D3"):
+        for name in ("D2", "D3", "D4"):
             if name not in rows.get("resident_cancels", []):
                 fails.append(f"{name}: the abort did not land on the resident state (engine log)")
     for a, b in (("P0", "P~0"), ("D0", "D~0")):
@@ -407,7 +419,8 @@ def batch_checks(rows, expect_engine, reuse_mode="turn", ref=None, eos_ids=(), e
     reuse = {}
     for turn, prev, n in (("P~1", "P~0", 0), ("D~1", "D~0", 0), ("P1r", "P0", 0), ("D1r", "D0", 0),
                           ("P2", "P1r", 1), ("D~2", "D~1", 1), ("D2r", "D1r", 1),
-                          ("P3", "P2", 2), ("D~3", "D~2", 2), ("D3r", "D2r", 2)):
+                          ("P3", "P2", 2), ("D~3", "D~2", 2), ("D3r", "D2r", 2),
+                          ("P4", "P3", 3), ("D~4", "D~3", 3), ("D4r", "D3r", 3)):
         reuse[turn] = [cached(rows[turn]), hist_len(rows[prev])]
         if reuse_mode == "turn" and reuse[turn][0] < reuse[turn][1]:
             fails.append(f"{turn} reused {reuse[turn][0]} < {reuse[turn][1]} (its committed turn {n})")
@@ -418,8 +431,12 @@ def batch_checks(rows, expect_engine, reuse_mode="turn", ref=None, eos_ids=(), e
                 fails.append(f"{turn} reused no prefix")
             elif reuse[turn][0] < floor:
                 fails.append(f"{turn} reused {reuse[turn][0]} < legacy {floor}")
-    for retry, ctrl in (("P1r", "P~1"), ("D1r", "D~1"), ("D2r", "D~2"), ("D3r", "D~3")):
-        if cached(rows[retry]) < cached(rows[ctrl]):
+    for retry, ctrl in (("P1r", "P~1"), ("D1r", "D~1"), ("D2r", "D~2"), ("D3r", "D~3"), ("D4r", "D~4")):
+        # "prompt" mode: a control past its own committed turn reused its twin's prompt
+        # snapshots (the twin ran first, the template re-renders replies): it controls nothing.
+        if reuse_mode == "prompt" and cached(rows[ctrl]) > reuse[ctrl][1]:
+            notes.append(f"control {ctrl} reused {cached(rows[ctrl])} > its committed {reuse[ctrl][1]}: {retry} not compared")
+        elif cached(rows[retry]) < cached(rows[ctrl]):
             fails.append(f"{retry} reused {cached(rows[retry])} < control {ctrl} {cached(rows[ctrl])} (the abort lost reuse)")
         elif cached(rows[retry]) != cached(rows[ctrl]):
             notes.append(f"{retry} reused {cached(rows[retry])}, control {ctrl} {cached(rows[ctrl])}: tokens not compared")
@@ -1147,8 +1164,10 @@ def batch_self_test():
                 "D2": row("x" * 8, finish="aborted", mt=256), "P2": row("gh", cached=14),
                 "D2r": row("ij", cached=14), "D~2": row("ij", cached=14),  # turn 2 commits 14 + 5 + 2 = 21
                 "D3": row("kl", finish="aborted"), "P3": row("mn", cached=21),
-                "D3r": row("kl", cached=21), "D~3": row("kl", cached=21), "daemon_rc": 0,
-                "resident_cancels": ["D2", "D3"], "S0": row(), "S1": row(), "S0c": row(), "S1c": row()}
+                "D3r": row("kl", cached=21), "D~3": row("kl", cached=21),  # turn 3 commits 21 + 5 + 2 = 28
+                "D4": row("", finish="aborted"), "P4": row("op", cached=28),
+                "D4r": row("qr", cached=28), "D~4": row("qr", cached=28), "daemon_rc": 0,
+                "resident_cancels": ["D2", "D3", "D4"], "S0": row(), "S1": row(), "S0c": row(), "S1c": row()}
         base["S0"]["done"]["continuous_batch"]["max_active_lanes"] = 2
         return {**base, **over}
     good = batch_checks(rows(), True)
@@ -1178,8 +1197,20 @@ def batch_self_test():
     assert batch_checks(rows(D2r=row("ij", cached=0)), True)["fails"] == [
         "D2r reused 0 < 14 (its committed turn 1)", "D2r reused 0 < control D~2 14 (the abort lost reuse)"]
     # a retry below its control fails even where the turn floor holds (a control that reused more)
-    assert batch_checks(rows(**{"D~3": row("kl", cached=30)}), True)["fails"] == [
+    assert batch_checks(rows(**{"D~3": row("kl", cached=30), "D~4": row("qr", cached=37),
+                                "D4r": row("qr", cached=37)}), True)["fails"] == [
         "D3r reused 21 < control D~3 30 (the abort lost reuse)"]
+    # a prompt abort loses its own conversation or the next conversation's reuse (HIPF-610)
+    assert batch_checks(rows(D4r=row("qr", cached=0), P4=row("op", cached=0)), True)["fails"] == [
+        "P4 reused 0 < 28 (its committed turn 3)", "D4r reused 0 < 28 (its committed turn 3)",
+        "D4r reused 0 < control D~4 28 (the abort lost reuse)"]
+    assert batch_checks(rows(D4=row("x", finish="aborted")), True)["unexercised"] == [
+        "D4: the abort landed after 1 decode events, not in the prompt"]
+    # "prompt" mode: a control that reused its twin's prompt past its own turn controls nothing
+    twin = rows(**{"D~4": row("qr", cached=40)})
+    assert batch_checks(twin, True)["fails"] == ["D4r reused 28 < control D~4 40 (the abort lost reuse)"]
+    tw = batch_checks(twin, True, "prompt", rows())
+    assert tw["ok"] and "control D~4 reused 40 > its committed 28: D4r not compared" in tw["notes"], tw
     # "prompt" mode (Gemma 4): any reuse > 0 and >= legacy's; the committed turn is not required
     gem = rows(**{"P~1": row("cd", cached=3), "P1r": row("cd", cached=3)})
     leg = rows(**{"P~1": row("cd", cached=3), "D~1": row("ef", cached=2), "P1r": row("cd", cached=3)})
@@ -1191,7 +1222,8 @@ def batch_self_test():
                         )["fails"] == ["D~1 reused 1 < legacy 2", "D1r reused 1 < legacy 7"]
     assert batch_checks(rows(**{"P~1": row("cd", cached=0)}), True, "prompt")["fails"] == ["P~1 reused no prefix"]
     assert batch_checks(rows(D2r=row("iX", cached=14)), True)["fails"] == ["D2r tokens differ from D~2 at the same reuse"]
-    more = batch_checks(rows(D1r=row("eX", cached=9), D2r=row("ij", cached=16), D3r=row("kl", cached=23)),
+    more = batch_checks(rows(D1r=row("eX", cached=9), D2r=row("ij", cached=16), D3r=row("kl", cached=23),
+                             D4r=row("qX", cached=30)),
                         True)  # more than the control: not compared
     assert more["ok"] and more["notes"]
     assert batch_checks(rows(**{"P~0": row("aX")}), True)["fails"] == ["twins P0/P~0 differ at turn 0"]
@@ -1200,7 +1232,7 @@ def batch_self_test():
     assert not batch_checks(rows(D1r=row(typ="error")), True)["ok"]
     assert not batch_checks(rows(daemon_rc=1), True)["ok"]
     # D2's abort taken in a lane (the timing changed): the reuse gates pass, this one fails
-    assert batch_checks(rows(resident_cancels=["D3"]), True)["fails"] == [
+    assert batch_checks(rows(resident_cancels=["D3", "D4"]), True)["fails"] == [
         "D2: the abort did not land on the resident state (engine log)"]
     assert batch_checks(rows(resident_cancels=[]), False)["ok"]  # the legacy reference logs none
     late = batch_checks(rows(P1=row("ab", finish="aborted"), D1=row("x" * 200, finish="aborted", mt=256)), True)

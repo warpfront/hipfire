@@ -328,7 +328,6 @@ struct Ctx<'a> {
     stdout: &'a mut Stdout,
     conversation: &'a mut Vec<u32>,
     seq_pos: &'a mut usize,
-    asst_turn_cache: &'a mut AsstTurnCache,
     spec_deferred_seed: &'a mut Option<hipfire_loader::DeferredSpecSeed>,
     /// The load's drafter, while no speculative request owns it.
     speculator: &'a mut Option<Box<dyn Speculator>>,
@@ -716,73 +715,30 @@ impl Driver {
                         log_resident_cancel(live.tag);
                         let LoadedModel {
                             state,
-                            asst_turn_cache,
                             spec_deferred_seed,
                             speculator,
                             ..
                         } = &mut *m;
                         let state = state.as_deref_mut().ok_or("the model has no state")?;
-                        // A finished speculative turn the client left: a
-                        // target that keeps sessions keeps it live, as the
-                        // legacy cancel does; else target and drafter reset.
+                        // An unrepaired terminal window left no live state to keep.
                         let fed = if live.invalidated {
                             0
                         } else {
                             live.history.len()
                         };
-                        let kept = live.spec.is_some()
-                            && super::spec::keep_fed(
-                                state,
-                                gpus,
-                                &live.history,
-                                fed,
-                                live.prompt.len(),
-                            );
-                        // A finished AR turn the client left rewinds in a lane.
-                        let parked = if live.spec.is_none() {
-                            state
-                                .mesh_family()
-                                .and_then(|family| family.mesh_lanes())
-                                .and_then(|lanes| {
-                                    park_cancelled(
-                                        lanes,
-                                        runner,
-                                        gpus,
-                                        live.tag,
-                                        &live.prompt,
-                                        &live.history,
-                                        &mut None,
-                                    )
-                                })
-                        } else {
-                            None
-                        };
-                        let released = if kept {
-                            Ok(())
-                        } else if let Some(parked) = parked {
-                            parked
-                        } else {
-                            match (live.spec.is_some(), speculator.as_deref_mut()) {
-                                (true, Some(drafter)) => reset_drafting(state, gpus, drafter, true),
-                                (true, None) => Err("the drafter did not come back".into()),
-                                // The turn's prompt snapshots stay published,
-                                // as `reset_drafting` keeps a speculative one's.
-                                (false, _) => {
-                                    state.session_commit_live_mesh(gpus, &[]);
-                                    Ok(())
-                                }
-                            }
-                            .and_then(|()| {
-                                rollback(
-                                    state,
-                                    runner,
-                                    gpus,
-                                    asst_turn_cache,
-                                    spec_deferred_seed,
-                                    None,
-                                )
-                            })
-                        };
+                        let released = release_cancelled(
+                            state,
+                            runner,
+                            gpus,
+                            spec_deferred_seed,
+                            speculator,
+                            live.spec.is_some(),
+                            live.tag,
+                            &live.prompt,
+                            &live.history,
+                            fed,
+                            None,
+                        );
                         let generated =
                             done.get("tokens").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
                         let cancelled = cancel(self.route, stdout, &key.id, generated, released);
@@ -1068,31 +1024,82 @@ fn log_resident_cancel(tag: u64) {
     eprintln!("[engine] request {tag} cancelled on the resident state");
 }
 
-/// A resident AR request the client cancelled after its prompt ran, every
-/// token of `history` run: its state moves into a lane, which rewinds to its
-/// turn start as a cancelled lane request's does ([`cancel_lane`]), so another
-/// conversation's turn on the resident state does not drop it. `None`: the
-/// state did not move, and the caller rolls it back.
+/// A resident request the client cancelled, while it ran or at its terminal:
+/// one release for both, so the cancel keeps its own conversation at its
+/// turn's mark where it can and changes no other request. `history`: the
+/// tokens its turn committed (empty inside its prompt); `fed`: the rows its
+/// state ran. A speculative target that keeps sessions keeps what it ran
+/// past the prompt live, as the legacy cancel does; an AR request rewinds in
+/// a lane ([`park_cancelled`]); else the resident state rolls back.
+#[allow(clippy::too_many_arguments)]
+fn release_cancelled(
+    state: &mut dyn ArchModel,
+    runner: &mut MeshRunner,
+    gpus: &mut Gpus,
+    spec_deferred_seed: &mut Option<hipfire_loader::DeferredSpecSeed>,
+    speculator: &mut Option<Box<dyn Speculator>>,
+    spec: bool,
+    tag: u64,
+    prompt: &[u32],
+    history: &[u32],
+    fed: usize,
+    mut request: Option<MeshRequest>,
+) -> Result<(), String> {
+    if spec {
+        if super::spec::keep_fed(state, gpus, history, fed, prompt.len()) {
+            return Ok(());
+        }
+        match speculator.as_deref_mut() {
+            Some(drafter) => reset_drafting(state, gpus, drafter, true)?,
+            None => return Err("the drafter did not come back".into()),
+        }
+    } else {
+        // Inside its prompt the state holds the prompt rows it ran.
+        let ran = if history.len() >= prompt.len() {
+            history
+        } else {
+            &prompt[..fed.min(prompt.len())]
+        };
+        let parked = state
+            .mesh_family()
+            .and_then(|family| family.mesh_lanes())
+            .and_then(|lanes| park_cancelled(lanes, runner, gpus, tag, prompt, ran, &mut request));
+        if let Some(parked) = parked {
+            return parked;
+        }
+        // The turn's prompt snapshots stay published, as `reset_drafting`
+        // keeps a speculative one's.
+        state.session_commit_live_mesh(gpus, &[]);
+    }
+    rollback(state, runner, gpus, spec_deferred_seed, request)
+}
+
+/// A resident AR request the client cancelled, its state drained after
+/// `ran` (its prompt's rows so far, or its whole turn): the state moves into
+/// a lane, which rewinds to its turn's mark as a cancelled lane request's
+/// does ([`cancel_lane`]), so another conversation's turn on the resident
+/// state does not drop it. `None`: the state did not move, and the caller
+/// rolls it back.
 fn park_cancelled(
     lanes: &mut dyn MeshLanes,
     runner: &mut MeshRunner,
     gpus: &mut Gpus,
     tag: u64,
     prompt: &[u32],
-    history: &[u32],
+    ran: &[u32],
     request: &mut Option<MeshRequest>,
 ) -> Option<Result<(), String>> {
-    // A window (MTP) store parks no AR request: it rolls back. A prompt cut short has no history.
+    // A window (MTP) store parks no AR request: it rolls back.
     if !lanes.keeps_records()
         || lanes.windows()
-        || history.len() < prompt.len()
+        || ran.is_empty()
         || !make_room(lanes, &mut runner.records)
     {
         return None;
     }
     // A record never decodes: its seed is never run. The park refuses a state
-    // that does not sit after `history`, before it moves anything.
-    if let Err(error) = lanes.park(gpus, tag, history, &[], 0, 0) {
+    // that does not sit after `ran`, before it moves anything.
+    if let Err(error) = lanes.park(gpus, tag, ran, &[], 0, 0) {
         eprintln!("[engine] cancelled conversation not kept in a lane: {error}");
         return None;
     }
@@ -1177,13 +1184,14 @@ pub fn arm_engine_reset_fault() {
 }
 
 /// The attested rollback of the resident state (the singleton's): the
-/// request's outputs drained and freed, the turn cache and deferred seed
-/// dropped, every owner reset.
+/// request's outputs drained and freed, the deferred seed dropped, every
+/// owner reset. The assistant-turn cache stays: a turn that rolls back
+/// added nothing to it, and the prompts of other conversations render
+/// through it.
 fn rollback(
     state: &mut dyn ArchModel,
     runner: &mut MeshRunner,
     gpus: &mut Gpus,
-    asst_turn_cache: &mut AsstTurnCache,
     spec_deferred_seed: &mut Option<hipfire_loader::DeferredSpecSeed>,
     request: Option<MeshRequest>,
 ) -> Result<(), String> {
@@ -1191,7 +1199,6 @@ fn rollback(
         let _ = runner.end(request, gpus);
     }
     *spec_deferred_seed = None;
-    asst_turn_cache.clear();
     let family = state
         .mesh_family()
         .ok_or("the model declares no engine family")?;
@@ -1219,7 +1226,6 @@ impl<'a> Ctx<'a> {
             tokenizer,
             seq_pos,
             conversation_tokens,
-            asst_turn_cache,
             spec_deferred_seed,
             speculator,
             ..
@@ -1234,7 +1240,6 @@ impl<'a> Ctx<'a> {
             stdout,
             conversation: conversation_tokens,
             seq_pos,
-            asst_turn_cache,
             spec_deferred_seed,
             speculator,
             max_batch_tokens,
@@ -1266,7 +1271,6 @@ impl<'a> Ctx<'a> {
             &mut *self.state,
             self.runner,
             self.gpus,
-            self.asst_turn_cache,
             self.spec_deferred_seed,
             request,
         )
@@ -1319,60 +1323,36 @@ impl<'a> Ctx<'a> {
             },
             exit => exit,
         };
-        let mut live = self.lives[idx]
+        let live = self.lives[idx]
             .take()
             .expect("an ended request is admitted");
         live.publish_fallback();
         let released = match place {
-            Place::Resident if spec_reset => {
-                let cancel = matches!(exit, Exit::Aborted);
-                let prompt_len = live.prompt.len();
-                let history = match &self.sched.lanes[idx] {
-                    BatchLane::Running(lane) => lane.conversation_tokens.as_slice(),
-                    _ => &[],
-                };
-                // A client abort past the prompt keeps what the target ran
-                // live where it keeps sessions.
-                if cancel
-                    && super::spec::keep_fed(&mut *self.state, self.gpus, history, fed, prompt_len)
-                {
-                    Ok(())
-                } else {
-                    match self.speculator.as_deref_mut() {
-                        Some(drafter) => {
-                            reset_drafting(&mut *self.state, self.gpus, drafter, cancel)
-                        }
-                        None => Err("the drafter did not come back".into()),
-                    }
-                    .and_then(|()| self.rollback(live.request))
-                }
-            }
             Place::Resident if matches!(exit, Exit::Aborted) => {
                 let history = match &self.sched.lanes[idx] {
                     BatchLane::Running(lane) => lane.conversation_tokens.as_slice(),
                     _ => &[],
                 };
-                self.state
-                    .mesh_family()
-                    .and_then(|family| family.mesh_lanes())
-                    .and_then(|lanes| {
-                        park_cancelled(
-                            lanes,
-                            self.runner,
-                            self.gpus,
-                            live.tag,
-                            &live.prompt,
-                            history,
-                            &mut live.request,
-                        )
-                    })
-                    .unwrap_or_else(|| {
-                        // A client cancel keeps the snapshots its prompt
-                        // captured, as `reset_drafting` does.
-                        self.state.session_commit_live_mesh(self.gpus, &[]);
-                        self.rollback(live.request.take())
-                    })
+                release_cancelled(
+                    &mut *self.state,
+                    self.runner,
+                    self.gpus,
+                    self.spec_deferred_seed,
+                    self.speculator,
+                    spec_reset,
+                    live.tag,
+                    &live.prompt,
+                    history,
+                    fed,
+                    live.request,
+                )
             }
+            // A failed speculative request: target and drafter reset.
+            Place::Resident if spec_reset => match self.speculator.as_deref_mut() {
+                Some(drafter) => reset_drafting(&mut *self.state, self.gpus, drafter, false),
+                None => Err("the drafter did not come back".into()),
+            }
+            .and_then(|()| self.rollback(live.request)),
             Place::Resident => self.rollback(live.request),
             Place::Lane if matches!(exit, Exit::Aborted) => {
                 match self.state.mesh_family().and_then(|f| f.mesh_lanes()) {

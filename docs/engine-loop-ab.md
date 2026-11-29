@@ -385,7 +385,8 @@ records keep. `--batch` loads one more daemon per arm with `load` +
 `batch_load` and sends greedy chat turns as `hipfire bench --backend batch`
 does (`serve_continuous_batch`, neutral penalties, thinking off). Two twin
 pairs of conversations (identical messages): P (abort in the prompt) and D
-(abort in decode, in a lane at turn 1 and on the resident state at turn 2).
+(abort in decode, in a lane at turn 1 and on the resident state at turn 2; at
+its terminal at turn 3; in the prompt on the resident state at turn 4).
 
 | step | requests, sent together | abort |
 |---|---|---|
@@ -396,6 +397,8 @@ pairs of conversations (identical messages): P (abort in the prompt) and D
 | 5 | turn 2 of D again (`D2r`) and of D~ (`D~2`, the control) | – |
 | 6 | turn 3 of D alone: it finishes on the resident state and the client aborts on `commit_ready`; P's turn 3 is sent right behind the abort | D on `commit_ready` |
 | 7 | turn 3 of D again (`D3r`) and of D~ (`D~3`) | – |
+| 7a | turn 4 of D alone (a ~3k-token user turn: it runs its prompt on the resident state); P's turn 4 is sent right behind D4's abort | D on its `gen_start` |
+| 7b | turn 4 of D again (`D4r`) and of D~ (`D~4`) | – |
 | 8 | turn 0 of D alone (`S0c`), then turn 0 of P alone (`S1c`): the controls | – |
 | 9 | turn 0 of D (`S0`); turn 0 of P (`S1`) is sent after S0's 8th token event, so S0 moves into a lane mid-decode | – |
 
@@ -409,7 +412,9 @@ keep no records):
   follow-ups) and the retries P1r, D1r (after the aborts) reuse at least their
   conversation's committed turn 0; P2, D~2 and D2r (after the resident abort
   and P2's turn) at least their committed turn 1; P3, D~3 and D3r their
-  committed turn 2:
+  committed turn 2; P4, D~4 and D4r (after D4's prompt abort) their committed
+  turn 3 (HIPF-610: before, D4r reused 0 and P4 0, because the engine rollback
+  cleared the assistant-turn cache):
   `cached_tokens` >= its prompt plus every committed id (a follow-up that
   reuses the whole turn reports exactly that). The receipt lists
   `reuse[turn] = [cached, committed previous turn]`. D2r and D~2 have identical
@@ -426,13 +431,15 @@ keep no records):
   least the legacy arm's reuse of the same request (`reuse[turn] = [cached,
   committed previous turn, legacy cached]`). HIPF-598 head `a3a1f4354` passes
   it; its base `3f0594c3c` fails P~1, D~1, D1r, D~2, D2r and D3r (0 reused).
-- every retry (P1r, D1r, D2r, D3r) reuses at least its control (P~1, D~1,
-  D~2, D~3): the abort lost nothing a twin without an abort kept. With the
+- every retry (P1r, D1r, D2r, D3r, D4r) reuses at least its control (P~1, D~1,
+  D~2, D~3, D~4): the abort lost nothing a twin without an abort kept. With the
   control's reuse it has the control's tokens and ids (identical prompts);
-  with more reuse the pair is only noted
-- with `expect_engine`, the engine logged the D2 and D3 aborts on the resident
+  with more reuse the pair is only noted. With `batch_reuse` `"prompt"`, a
+  control that reused more than its own committed turn restored its twin's
+  prompt snapshots (the twin ran first); the pair is only noted
+- with `expect_engine`, the engine logged the D2, D3 and D4 aborts on the resident
   state (`[engine] request <tag> cancelled on the resident state`, receipt
-  `resident_cancels`). A changed timing that cancels D2 or D3 in a lane can
+  `resident_cancels`). A changed timing that cancels D2, D3 or D4 in a lane can
   pass every reuse gate, but it does not test the resident cancel, so it fails
   here (HIPF-616)
 - with `expect_engine`, S0 equals S0c and S1 equals S1c (tokens and ids) when
@@ -444,7 +451,7 @@ continued (`refused`, tag N = the N-th `gen_start` on the daemon's stdout), so
 a reuse failure caused by a known refusal (e.g. a retired MTP lane) is
 attributable. Such a failure still fails the gate.
 
-Unexercised (`pass-partial`): an abort that did not land, P1's abort after
+Unexercised (`pass-partial`): an abort that did not land, P1's or D4's abort after
 decode tokens, D1's or D2's past half its budget, or a finished request that did not
 run batched (`continuous_batch.executed`).
 
