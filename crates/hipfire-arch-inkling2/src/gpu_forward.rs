@@ -2841,9 +2841,11 @@ fn run_visit(
         }
     }
     let attn_heads = step!(at(gpu, &mut tmp, &[eattn], "attn_heads"), "alloc");
-    if gs.attn_fa2 {
-        // Split-KV FA2 (gfx1201): same q / KV / biased scores / ring slots;
+    if gs.attn_fa2 && gs.kv_codec.supports_fa2() {
+        // F16 split-KV FA2 (gfx1201): same q / KV / biased scores / ring slots;
         // partition scratch is the state's persistent `fa2_lse` / `fa2_oacc`.
+        // Packed modes keep the scalar kernel here; Q4 decode FA2 lives in
+        // the one-row blocked path.
         let splits = inkling2_attn_fa2_splits(n_kv, inkling2_attn_fa2_long_splits(&gpu.arch_caps));
         let qv = step!(view2(&tmp[q], nh, hd), "view");
         step!(
@@ -5430,7 +5432,8 @@ mod tests {
             Inkling2GpuState::new_with_max_seq_and_codec(&mut gpu, &cfg, 2, Inkling2KvCodec::Q4)
                 .unwrap();
         assert_eq!(state.kv_codec, Inkling2KvCodec::Q4);
-        assert!(!state.attn_fa2);
+        // Exact-gfx1100 Q4 loads admit the KT64 one-row decode FA2 route.
+        assert!(state.attn_fa2);
         let rows = 2usize;
         let row_bytes = 72usize;
         assert_eq!(
