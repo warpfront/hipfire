@@ -12628,6 +12628,20 @@ mod tests {
                 "{module} must not be a P0 module"
             );
         }
+        // Inkling-2-Mini DSpark draft window (explicit `--spec` route only).
+        const DSPARK_TOWER_ADDED_MODULES: [&str; 1] = ["dspark_tower"];
+        for module in DSPARK_TOWER_ADDED_MODULES {
+            assert!(
+                by_name.contains_key(module),
+                "missing DSpark tower module {module}"
+            );
+            assert!(
+                !expected
+                    .lines()
+                    .any(|l| l.split('\t').next() == Some(module)),
+                "{module} must not be a P0 module"
+            );
+        }
         assert_eq!(
             registry.len(),
             count
@@ -12677,7 +12691,8 @@ mod tests {
                 + ARGMAX_PAIR_MERGE_ADDED_MODULES.len()
                 + TRUNK_REDUCTION_PARTITION_ADDED_MODULES.len()
                 + TOPK8_ROWS_ADDED_MODULES.len()
-                + PACK_FIX_ADDED_MODULES.len(),
+                + PACK_FIX_ADDED_MODULES.len()
+                + DSPARK_TOWER_ADDED_MODULES.len(),
             "unexpected gfx1201 inventory size"
         );
         let default_prefill = by_name
