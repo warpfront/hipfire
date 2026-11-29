@@ -265,8 +265,9 @@ still hold it after its bench returned.
   Qwen4 MTP route and its baseline are in `benchmarks/engine-loop-ab/`.
 - `require_reuse`: the cache cell is strict. Every multi-turn follow-up on the
   engine arm and on `ref` must reuse a prefix, every first turn must start cold
-  (cached 0), both arms must hold the same requests, every k=1 request must
-  have its twin at every route k and every first turn its follow-up, and each
+  (cached 0), both arms must hold the same requests and every request the
+  route asks for (each route k, round 1..`runs`, conversation
+  0..`--num-prompts`−1, turn 0 and the multi-turn follow-up), and each
   k>1 request must equal its k=1 request. A refused lane record or
   earlier-turn reuse is reported but exempts nothing. The gate asks for a
   reuse above 0, not a stated boundary: follow-ups that all reuse 256 instead
@@ -299,10 +300,11 @@ still hold it after its bench returned.
   measures stream overlap, not batched compute: step-interleaved decode with
   no throughput gain passes it, so read out tok/s against the target. A
   `noslots` arm runs one request at a time by design and is not gated.
-  The bench still exits 1 on that rule; an arm whose bench failed only that
-  way (its last error is `overlap check failed`, every cell present) does not
-  fail as `bench rc`, and the receipt lists the error under the arm's
-  `bench_overlap_fail` (Loki HIPF-672 B1).
+  The bench still exits 1 on that rule; with `require_overlap`, an engine
+  `batch` arm whose bench failed only that way (its last error is `overlap
+  check failed`, every cell present) does not fail as `bench rc`, and the
+  receipt lists the error under the arm's `bench_overlap_fail` (Loki HIPF-672
+  B1). Every other arm keeps the bench rc as its overlap gate (HIPF-688 S1).
   Without the key the cell is listed as `serialized` only. The receipt also
   lists `max_active_lanes` per cell (the most requests that held state at the
   same time as any request of the cell); it is a measurement only from daemons
