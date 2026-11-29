@@ -16,9 +16,8 @@
 //!         explicit HIPFIRE_REPLAY_BACKEND=redline)
 //! Graph   the HIP-graph executor over the same body
 //!         ([`crate::decode_replay::DecodeGraph`]): bucket arm / record /
-//!         replay. The route under HIPFIRE_REPLAY_BACKEND=hip and the unpinned
-//!         default on gfx1100 (NOT on gfx1151, which runs eager unless the
-//!         graph is requested), and the
+//!         replay. The route under HIPFIRE_REPLAY_BACKEND=hip (NOT a default:
+//!         gfx1201 / gfx1100 default to PM4, gfx1151 to eager), and the
 //!         fail-closed fallback of PM4 (a refused record / prepare leaves the
 //!         step's token committed, then the load stays on the graph)
 //! Eager   the incumbent blocked one-row decode ([`crate::forward_decode_gpu`])
@@ -32,10 +31,15 @@
 //! fused producer recipe (its checks are unchanged); gfx1100 / gfx1151 run the
 //! split-producer recipe (top-k, scatter, per-slot producer and quantize as
 //! separate launches), so the graph does not require the gfx12 fusion flag
-//! there. The retained PM4 route is gfx1201-only: on gfx1100 / gfx1151 an
-//! explicit PM4 request is refused by name and the load runs the HIP graph
-//! (never reported as PM4). Anything else runs the incumbent eager decode with
-//! a typed reason ([`EagerReason`]); nothing is truncated or approximated.
+//! there. The retained PM4 route runs on exact gfx1201 or gfx1100 only, as the
+//! product default or on an explicit request
+//! (`HIPFIRE_REPLAY_BACKEND=redline HIPFIRE_REPLAY_TRANSPORT=pm4`); the product
+//! default is PM4 on gfx1201 and gfx1100
+//! (byte-exact and ~18% under the graph on the 7900 XTX) and eager on gfx1151.
+//! On gfx1151 an explicit PM4 request is refused by name and
+//! the load runs the HIP graph (never reported as PM4). Anything else runs the
+//! incumbent eager decode with a typed reason ([`EagerReason`]); nothing is
+//! truncated or approximated.
 //!
 //! gfx1151 default: no measured graph win, so an unpinned load (no
 //! `HIPFIRE_REPLAY_BACKEND`, or `auto`) runs the incumbent eager decode with a
@@ -351,11 +355,13 @@ impl DecodeServe {
                     "the retained replay controller is active (not the PM4 route)".into(),
                 ));
             }
-            // gfx1100 / gfx1151: the retained route (PM4) is not qualified for
-            // Inkling here. An explicit request for it is refused by name and
-            // the load stays on the HIP graph: the idle controller is poisoned
-            // (never a foreign active recorder) so the graph's own
-            // "no retained controller" check holds.
+            // Reached only where `pm4_dev_opt_in` is false (gfx1151, or a
+            // gfx1100 / other-arch request whose transport is not PM4): the
+            // retained route (PM4) is not qualified for Inkling here. An
+            // explicit request for it is refused by name and the load stays on
+            // the HIP graph: the idle controller is poisoned (never a foreign
+            // active recorder) so the graph's own "no retained controller"
+            // check holds.
             if gpu.replay.request() != ReplayBackendRequest::Auto {
                 return Err(EagerReason::Ineligible(format!(
                     "a non-PM4 retained replay controller is active on {}",
@@ -598,11 +604,14 @@ pub fn release_decode_graph(bundle: &mut Inkling2Bundle, gpu: &mut Gpu) -> bool 
 }
 
 /// Whether the daemon should enable the load's retained replay controller (PM4)
-/// by default: the admitted row, on one device, with no drafter, and
+/// by default: the admitted row on exact gfx1201 or gfx1100, on one device,
+/// with no drafter, and
 /// [`PM4_DEFAULT_ON`]. A fact of the load's typed certificate and recipe
 /// ([`admit_row`]), never of the model name, file name or weight-format label.
 pub fn retained_default_qualified(bundle: &Inkling2Bundle, gpu: &Gpu) -> bool {
-    PM4_DEFAULT_ON && gpu.arch_caps.is_gfx1201() && admit_row(bundle, gpu).is_ok()
+    PM4_DEFAULT_ON
+        && (gpu.arch_caps.is_gfx1201() || gpu.arch_caps.is_gfx1100())
+        && admit_row(bundle, gpu).is_ok()
 }
 
 /// The named reason an unpinned load on exact gfx1151 runs the incumbent eager

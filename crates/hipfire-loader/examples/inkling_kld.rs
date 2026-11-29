@@ -3397,7 +3397,7 @@ fn bench(a: &Args) -> Result<(), String> {
 /// `HIPFIRE_GRAPH=1`), `pm4` (`decode_replay::DecodePm4`: the retained PM4 tape
 /// of the whole body, null-stream staging/readback) or `pm4-stream` (the same
 /// with staging/readback ordered on the owned stream); both need
-/// `HIPFIRE_REPLAY_BACKEND=redline HIPFIRE_REPLAY_TRANSPORT=pm4` on gfx1201.
+/// `HIPFIRE_REPLAY_BACKEND=redline HIPFIRE_REPLAY_TRANSPORT=pm4` on gfx1201 or gfx1100.
 /// Each step's forward call is timed (host argmax excluded).
 /// One untimed warm-up rep (its per-step times are reported as the cold first
 /// turn; for `graph`/`pm4` it holds the eager token, the capture/recording and
@@ -3459,7 +3459,7 @@ fn bench_decode(a: &Args) -> Result<(), String> {
     }
     if pm4 && !hipfire_arch_inkling2::decode_replay::pm4_dev_opt_in(&gpu) {
         return Err(
-            "bench-decode --body pm4 is a dev opt-in: run with HIPFIRE_REPLAY_BACKEND=redline HIPFIRE_REPLAY_TRANSPORT=pm4 on gfx1201"
+            "bench-decode --body pm4 is a dev opt-in: run with HIPFIRE_REPLAY_BACKEND=redline HIPFIRE_REPLAY_TRANSPORT=pm4 on gfx1201 or gfx1100"
                 .into(),
         );
     }

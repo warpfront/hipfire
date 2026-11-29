@@ -4,7 +4,8 @@
 
 //! HIP-graph executor (`decode_replay::DecodeGraph`) against the frozen eager
 //! decode on the typed-XTS artifact, gfx1201 / gfx1100 / gfx1151 (the HIP graph
-//! tests run on all three; the PM4 tests are gfx1201-only).
+//! tests run on all three; the PM4 tests are gfx1201 / gfx1100 only, explicit
+//! request only: HIPFIRE_REPLAY_BACKEND=redline HIPFIRE_REPLAY_TRANSPORT=pm4).
 //!
 //! Same lockstep design as `decode_step_hw` (whose helpers it reuses through a
 //! `#[path]` module): every compared step starts both arms from the IDENTICAL
@@ -1198,7 +1199,7 @@ fn run_matrix4(
     let mut gpu = Gpu::init().expect("gpu");
     assert!(
         pm4_dev_opt_in(&gpu),
-        "run with HIPFIRE_REPLAY_BACKEND=redline HIPFIRE_REPLAY_TRANSPORT=pm4 on gfx1201"
+        "run with HIPFIRE_REPLAY_BACKEND=redline HIPFIRE_REPLAY_TRANSPORT=pm4 on gfx1201 or gfx1100"
     );
     assert!(
         !graph_dev_opt_in(&gpu),
@@ -1228,7 +1229,7 @@ fn run_matrix4(
 /// split crossing, last legal row, refusals), a reset into a different bucket
 /// (127 -> 128) and back into the retained one.
 #[test]
-#[ignore = "needs the typed-XTS artifact on a gfx1201 card"]
+#[ignore = "needs the typed-XTS artifact on a gfx1201 or gfx1100 card"]
 fn pm4_vs_eager_and_blob_clipped_2053() {
     run_matrix4(
         2053,
@@ -1248,13 +1249,13 @@ fn pm4_vs_eager_and_blob_clipped_2053() {
 }
 
 #[test]
-#[ignore = "needs the typed-XTS artifact on a gfx1201 card"]
+#[ignore = "needs the typed-XTS artifact on a gfx1201 or gfx1100 card"]
 fn pm4_vs_eager_and_blob_4100() {
     run_matrix4(4100, &[(4090, 4099)], "pm4-cap4100.jsonl", &wit_default);
 }
 
 #[test]
-#[ignore = "needs the typed-XTS artifact on a gfx1201 card"]
+#[ignore = "needs the typed-XTS artifact on a gfx1201 or gfx1100 card"]
 fn pm4_vs_eager_and_blob_1024() {
     run_matrix4(
         1024,
@@ -1267,7 +1268,7 @@ fn pm4_vs_eager_and_blob_1024() {
 /// Positive control: a flipped conv bit in the PM4 arm of a REPLAY step must
 /// be reported at its first differing site.
 #[test]
-#[ignore = "needs the typed-XTS artifact on a gfx1201 card"]
+#[ignore = "needs the typed-XTS artifact on a gfx1201 or gfx1100 card"]
 #[should_panic(expected = "MISMATCH")]
 fn pm4_planted_conv_fault_in_a_replay_is_caught() {
     let mut gpu = Gpu::init().expect("gpu");
@@ -1291,7 +1292,7 @@ fn pm4_planted_conv_fault_in_a_replay_is_caught() {
 /// Without the opt-in the executor refuses before submitting anything and
 /// leaves the load untouched; a disabled executor is the frozen eager step.
 #[test]
-#[ignore = "needs the typed-XTS artifact on a gfx1201 card"]
+#[ignore = "needs the typed-XTS artifact on a gfx1201 or gfx1100 card"]
 fn pm4_refuses_without_opt_in_and_disabled_is_eager() {
     let mut gpu = Gpu::init().expect("gpu");
     if pm4_dev_opt_in(&gpu) {
@@ -1341,7 +1342,7 @@ fn recorded_sig(gpu: &Gpu) -> RecordedSig {
 /// block, LDS and padded kernarg bytes for every launch (no position or
 /// token baked), plus the capture census with the unique-symbol set.
 #[test]
-#[ignore = "needs the typed-XTS artifact on a gfx1201 card"]
+#[ignore = "needs the typed-XTS artifact on a gfx1201 or gfx1100 card"]
 fn pm4_recordings_are_byte_identical_and_census() {
     let mut gpu = Gpu::init().expect("gpu");
     assert!(pm4_dev_opt_in(&gpu));
@@ -1432,7 +1433,7 @@ fn argmax_row(row: &[f32]) -> u32 {
 /// per-dispatch timestamps (perturbing) and prints the GPU time of every dispatch,
 /// summed by kernel symbol. Not a parity test.
 #[test]
-#[ignore = "needs the typed-XTS artifact on a gfx1201 card"]
+#[ignore = "needs the typed-XTS artifact on a gfx1201 or gfx1100 card"]
 fn pm4_gpu_side_timing_breakdown() {
     use std::time::Instant;
     let mut gpu = Gpu::init().expect("gpu");

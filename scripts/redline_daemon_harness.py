@@ -613,10 +613,13 @@ def run_g0(daemon, args, report):
 # --- Inkling-2-Mini (arch 24) served decode route proof -------------------
 #
 # The product decode of the admitted row on gfx1201 is the retained PM4 tape
-# (graph under HIPFIRE_REPLAY_BACKEND=hip, eager under HIPFIRE_GRAPH=0). On
-# gfx1100 / gfx1151 PM4 is not qualified for Inkling: `--inkling2-graph-only`
-# runs the graph, the unpinned default (no replay env: must be the graph) and
-# eager arms only. This mode loads the
+# (graph under HIPFIRE_REPLAY_BACKEND=hip, eager under HIPFIRE_GRAPH=0). PM4 is
+# the default on gfx1201 and gfx1100; there an explicit
+# HIPFIRE_REPLAY_BACKEND=redline HIPFIRE_REPLAY_TRANSPORT=pm4 runs it too, while on
+# gfx1151 that request is refused by name and the graph runs (PM4 is not
+# qualified for Inkling there; the gfx1151 default is eager).
+# `--inkling2-graph-only` runs the graph, the unpinned default (no replay env:
+# must be `--inkling2-default-backend`) and eager arms only. This mode loads the
 # model once per arm with exactly that environment and drives the daemon's
 # arch-24 `bench_decode` (the same `forward_plain_ar_gpu` wrapper `serve`
 # decodes with), requiring: the executed backend is the arm's (no fallback,
@@ -661,13 +664,12 @@ INKLING2_ARMS = {
         "eager",
         "decode backend: eager",
     ),
-    # The unpinned load: no replay or graph env at all. On gfx1100 (and for any
-    # load whose retained default is not qualified) the product default is the
-    # HIP graph; on gfx1151 it is the eager decode (no measured graph win;
-    # HIPFIRE_REPLAY_BACKEND=hip arms the graph). The harness does not know the
-    # device arch, so the expectation is `--inkling2-default-backend`
-    # (graph|eager, default graph); see `inkling2_arm_expectation`. Only
-    # meaningful in `--inkling2-graph-only`.
+    # The unpinned load: no replay or graph env at all. On gfx1201 and gfx1100
+    # the product default is the retained PM4 tape; on gfx1151 it is the eager
+    # decode (no measured graph win; HIPFIRE_REPLAY_BACKEND=hip arms the graph).
+    # The harness does not know the device arch, so the expectation is
+    # `--inkling2-default-backend` (pm4|graph|eager, default pm4); see
+    # `inkling2_arm_expectation`. Only meaningful in `--inkling2-graph-only`.
     "default": (
         {
             "HIPFIRE_REPLAY_BACKEND": None,
@@ -682,16 +684,15 @@ INKLING2_ARMS = {
 }
 
 # Set by main() from `--inkling2-default-backend`.
-INKLING2_DEFAULT_BACKEND = "graph"
+INKLING2_DEFAULT_BACKEND = "pm4"
 
 
 def inkling2_arm_expectation(arm):
     """(backend, log marker) wanted of an arm; the unpinned arm follows
-    `--inkling2-default-backend`."""
+    `--inkling2-default-backend` and takes that backend's arm marker."""
     _env, backend, marker = INKLING2_ARMS[arm]
     if arm == "default":
-        backend = INKLING2_DEFAULT_BACKEND
-        marker = f"decode backend: {backend}"
+        _env, backend, marker = INKLING2_ARMS[INKLING2_DEFAULT_BACKEND]
     return backend, marker
 
 # Arms of the all-arm proof (gfx1201: PM4 default / graph / eager) and of
@@ -1040,17 +1041,18 @@ def main():
         help=(
             "with --inkling2: run only the HIP-graph, unpinned-default (see "
             "--inkling2-default-backend) and eager arms with the same ledger, digest and route "
-            "checks (gfx1100 / gfx1151, where PM4 is not qualified for Inkling-2). "
+            "checks (gfx1151, where PM4 is not qualified for Inkling-2; or a PM4 card to "
+            "prove its unpinned default). "
             "Not valid without --inkling2."
         ),
     )
     parser.add_argument(
         "--inkling2-default-backend",
-        choices=("graph", "eager"),
-        default="graph",
+        choices=("pm4", "graph", "eager"),
+        default="pm4",
         help=(
-            "backend the unpinned `default` arm must execute (default: graph, gfx1100). "
-            "Pass eager on gfx1151, where the HIP graph is armed only by "
+            "backend the unpinned `default` arm must execute (default: pm4, gfx1201 / "
+            "gfx1100). Pass eager on gfx1151, where the HIP graph is armed only by "
             "HIPFIRE_REPLAY_BACKEND=hip."
         ),
     )

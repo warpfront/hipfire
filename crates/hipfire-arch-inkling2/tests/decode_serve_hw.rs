@@ -85,7 +85,7 @@ fn init_gpu_pm4() -> Gpu {
     let gpu = init_gpu_any();
     assert!(
         pm4_dev_opt_in(&gpu),
-        "the PM4 tests need HIPFIRE_REPLAY_BACKEND=redline (PM4 transport) on gfx1201"
+        "the PM4 tests need HIPFIRE_REPLAY_BACKEND=redline HIPFIRE_REPLAY_TRANSPORT=pm4 on gfx1201 or gfx1100"
     );
     gpu
 }
@@ -1029,7 +1029,7 @@ fn gate3b_multi_token_logits_served_graph() {
 }
 
 #[test]
-#[ignore = "needs the typed-XTS artifact + gfx1201 + HIPFIRE_REPLAY_BACKEND=redline; slow CPU reference"]
+#[ignore = "needs the typed-XTS artifact + gfx1201 or gfx1100 + HIPFIRE_REPLAY_BACKEND=redline; slow CPU reference"]
 fn gate3b_multi_token_logits_served_pm4() {
     gate3b_served(true);
 }
@@ -1038,7 +1038,7 @@ fn gate3b_multi_token_logits_served_pm4() {
 /// token, retained PM4 replays (bucket crossings, wraps, resets), against the
 /// incumbent eager decode.
 #[test]
-#[ignore = "needs the typed-XTS artifact + gfx1201 + HIPFIRE_REPLAY_BACKEND=redline"]
+#[ignore = "needs the typed-XTS artifact + gfx1201 or gfx1100 + HIPFIRE_REPLAY_BACKEND=redline"]
 fn served_pm4_vs_eager_clipped_2053() {
     use Expect::*;
     run_matrix(
@@ -1058,7 +1058,7 @@ fn served_pm4_vs_eager_clipped_2053() {
 }
 
 #[test]
-#[ignore = "needs the typed-XTS artifact + gfx1201 + HIPFIRE_REPLAY_BACKEND=redline"]
+#[ignore = "needs the typed-XTS artifact + gfx1201 or gfx1100 + HIPFIRE_REPLAY_BACKEND=redline"]
 fn served_pm4_vs_eager_4100() {
     run_matrix(
         4100,
@@ -1069,7 +1069,7 @@ fn served_pm4_vs_eager_4100() {
 }
 
 #[test]
-#[ignore = "needs the typed-XTS artifact + gfx1201 + HIPFIRE_REPLAY_BACKEND=redline"]
+#[ignore = "needs the typed-XTS artifact + gfx1201 or gfx1100 + HIPFIRE_REPLAY_BACKEND=redline"]
 fn served_pm4_vs_eager_1024() {
     run_matrix(
         1024,
@@ -1084,7 +1084,7 @@ fn served_pm4_vs_eager_1024() {
 /// leaves PM4 (tape released, controller poisoned) and runs the HIP graph: arm,
 /// then replays, every step exact against the incumbent eager decode.
 #[test]
-#[ignore = "needs the typed-XTS artifact + gfx1201 + HIPFIRE_REPLAY_BACKEND=redline"]
+#[ignore = "needs the typed-XTS artifact + gfx1201 or gfx1100 + HIPFIRE_REPLAY_BACKEND=redline"]
 fn pm4_refusal_falls_back_to_the_graph() {
     let mut gpu = init_gpu_pm4();
     let mut b = load(&mut gpu, 400);
@@ -1140,7 +1140,7 @@ fn pm4_refusal_falls_back_to_the_graph() {
 /// Prompt prefill (including a final one-row block) never selects PM4: no
 /// retained replay observation, no served step, and decode afterwards is exact.
 #[test]
-#[ignore = "needs the typed-XTS artifact + gfx1201 + HIPFIRE_REPLAY_BACKEND=redline"]
+#[ignore = "needs the typed-XTS artifact + gfx1201 or gfx1100 + HIPFIRE_REPLAY_BACKEND=redline"]
 fn pm4_prefill_one_row_tail_never_selects_the_route() {
     let mut gpu = init_gpu_pm4();
     let mut b = load(&mut gpu, 400);
@@ -1200,7 +1200,7 @@ fn pm4_prefill_one_row_tail_never_selects_the_route() {
 /// prepared tape before the weights go; a fresh load starts a fresh executor
 /// (warm, record, replay) and is exact.
 #[test]
-#[ignore = "needs the typed-XTS artifact + gfx1201 + HIPFIRE_REPLAY_BACKEND=redline"]
+#[ignore = "needs the typed-XTS artifact + gfx1201 or gfx1100 + HIPFIRE_REPLAY_BACKEND=redline"]
 fn pm4_reload_releases_the_tape_and_starts_fresh() {
     let mut gpu = init_gpu_pm4();
     let mut b = load(&mut gpu, 400);
@@ -1220,6 +1220,9 @@ fn pm4_reload_releases_the_tape_and_starts_fresh() {
         !gpu.replay.prepared_pm4_plan_ready(),
         "free_gpu released the tape before the weights"
     );
+    // Unload drains the pool once (as the product unload does): a 24 GiB card
+    // cannot hold the first load's parked blocks plus a second full upload.
+    gpu.drain_pool();
     let mut b2 = load(&mut gpu, 400);
     assert!(serve_stats(&b2).is_none(), "no inherited serving state");
     prewarm(&mut b2, &mut gpu, &toks, 400);
@@ -1237,7 +1240,7 @@ fn pm4_reload_releases_the_tape_and_starts_fresh() {
 
 /// The admitted row per exact target: gfx1100 / gfx1151 run the split-producer
 /// recipe (the gfx12 fusion flag is off there and does not gate the graph),
-/// and the retained PM4 default is qualified for gfx1201 only.
+/// and the retained PM4 default is qualified for gfx1201 and gfx1100 (not gfx1151).
 #[test]
 #[ignore = "needs the typed-XTS artifact on a gfx1201 / gfx1100 / gfx1151 card"]
 fn admitted_row_and_pm4_default_per_exact_target() {
@@ -1252,16 +1255,28 @@ fn admitted_row_and_pm4_default_per_exact_target() {
     );
     assert_eq!(
         hipfire_arch_inkling2::retained_default_qualified(&b, &gpu),
-        gfx1201,
-        "the PM4 default is qualified for gfx1201 only"
+        gfx1201 || gpu.arch == "gfx1100",
+        "the PM4 default is qualified for gfx1201 and gfx1100 only"
+    );
+    assert_eq!(
+        hipfire_runtime::config::inkling2_redline_default(
+            &gpu.arch,
+            1,
+            1,
+            1,
+            hipfire_runtime::config::AttachedDraft::None,
+            hipfire_arch_inkling2::retained_default_qualified(&b, &gpu),
+        ),
+        gfx1201 || gpu.arch == "gfx1100",
+        "the daemon's Inkling-2 PM4 default follows the load's qualification"
     );
     assert!(
         !gpu.replay.is_enabled(),
         "an unpinned load must not carry an active retained controller"
     );
     assert!(!pm4_dev_opt_in(&gpu));
-    // The unpinned graph default per exact target: gfx1201 PM4-qualified (above),
-    // gfx1100 the HIP graph, gfx1151 eager with the named reason unless the
+    // The unpinned non-PM4 default per exact target: gfx1201 / gfx1100
+    // PM4-qualified (above), gfx1151 eager with the named reason unless the
     // process requested a replay backend explicitly.
     let explicit = std::env::var("HIPFIRE_REPLAY_BACKEND")
         .map(|v| v != "auto")
@@ -1305,16 +1320,17 @@ fn admitted_row_and_pm4_default_per_exact_target() {
 }
 
 /// An explicit PM4 request (`HIPFIRE_REPLAY_BACKEND=redline`, any transport)
-/// on gfx1100 / gfx1151 is refused by name and the served decode runs the
-/// HIP graph: never reported as PM4, no PM4 counter moves, the graph is
-/// exactly the eager decode, and the foreign controller does not defeat it.
+/// on gfx1151 is refused by name (PM4 is qualified for Inkling-2 on gfx1201 and
+/// gfx1100 only) and the served decode runs the HIP graph: never reported as
+/// PM4, no PM4 counter moves, the graph is exactly the eager decode, and the
+/// foreign controller does not defeat it.
 #[test]
-#[ignore = "needs the typed-XTS artifact on gfx1100 / gfx1151 with HIPFIRE_REPLAY_BACKEND=redline"]
-fn explicit_pm4_request_on_gfx11_is_refused_by_name_and_runs_the_graph() {
+#[ignore = "needs the typed-XTS artifact on gfx1151 with HIPFIRE_REPLAY_BACKEND=redline"]
+fn explicit_pm4_request_on_gfx1151_is_refused_by_name_and_runs_the_graph() {
     let mut gpu = init_gpu_any();
     assert!(
-        gpu.arch == "gfx1100" || gpu.arch == "gfx1151",
-        "gfx11-only test (device {})",
+        gpu.arch == "gfx1151",
+        "gfx1151-only test: gfx1100 / gfx1201 run the explicit PM4 route (device {})",
         gpu.arch
     );
     assert_eq!(
@@ -1323,7 +1339,7 @@ fn explicit_pm4_request_on_gfx11_is_refused_by_name_and_runs_the_graph() {
         "run with HIPFIRE_REPLAY_BACKEND=redline"
     );
     assert!(gpu.replay.is_enabled(), "the explicit controller is armed");
-    assert!(!pm4_dev_opt_in(&gpu), "gfx11 is never a PM4 opt-in");
+    assert!(!pm4_dev_opt_in(&gpu), "gfx1151 is never a PM4 opt-in");
     let mut b = load(&mut gpu, 400);
     admit_row(&b, &gpu).expect("the artifact must be in the admitted row");
     assert!(!hipfire_arch_inkling2::retained_default_qualified(&b, &gpu));

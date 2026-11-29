@@ -201,8 +201,8 @@ pub fn retained_redline_default(
 
 /// Automatic retained-Redline (PM4) default of Inkling-2-Mini (arch 24, the
 /// frozen one-row decode body). `qualified` is the load's own typed fact
-/// (`hipfire_arch_inkling2::retained_default_qualified`: gfx1201, the Mini fixed
-/// schedule, the typed-XTS certificate, A8 experts with the fused producer
+/// (`hipfire_arch_inkling2::retained_default_qualified`: gfx1201 or gfx1100, the Mini fixed
+/// schedule, the typed-XTS certificate, A8 experts with the per-target producer
 /// recipe, F16 KV, FA2 attention, and the single product switch
 /// `PM4_DEFAULT_ON`); this adds only the topology: one device (PP = TP = EP = 1)
 /// and no drafter. Every other model, tier or fixture stays on `retained_redline_default`.
@@ -215,7 +215,7 @@ pub fn inkling2_redline_default(
     qualified: bool,
 ) -> bool {
     qualified
-        && gpu_arch.eq_ignore_ascii_case("gfx1201")
+        && (gpu_arch.eq_ignore_ascii_case("gfx1201") || gpu_arch.eq_ignore_ascii_case("gfx1100"))
         && pp == 1
         && tp == 1
         && ep == 1

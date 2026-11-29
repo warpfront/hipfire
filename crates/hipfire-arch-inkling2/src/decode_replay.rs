@@ -481,21 +481,24 @@ fn layout_fingerprint(bundle: &Inkling2Bundle, gpu: &Gpu) -> Result<u64, String>
 pub const PM4_ROUTE_KEY: u64 = 0x494e_4b32_5043_3031;
 
 /// The dev opt-in of the ruler: `HIPFIRE_REPLAY_BACKEND=redline` with the PM4
-/// transport on a gfx1201 card. The executor never reads the environment; the
-/// ruler passes this to [`DecodePm4::new`]. PM4 is qualified for Inkling-2 on
-/// gfx1201 only: gfx1100 / gfx1151 are never opted in (see [`pm4_refusal`]).
+/// transport on a gfx1201 or gfx1100 card. The executor never reads the
+/// environment; the ruler passes this to [`DecodePm4::new`]. PM4 runs for
+/// Inkling-2 on exact gfx1201 and gfx1100 only (the product default there too,
+/// see `retained_default_qualified`);
+/// gfx1151 is never opted in (see [`pm4_refusal`]).
 pub fn pm4_dev_opt_in(gpu: &Gpu) -> bool {
-    gpu.arch_caps.is_gfx1201()
+    (gpu.arch_caps.is_gfx1201() || gpu.arch_caps.is_gfx1100())
         && gpu.replay.request() == ReplayBackendRequest::Auto
         && gpu.replay.uses_pm4_transport()
 }
 
 /// The named refusal of an explicit retained-replay (PM4) request on a card
-/// where PM4 is not qualified for Inkling-2 (gfx1100 / gfx1151 today). The
-/// served step then runs the HIP graph and reports it as the graph.
+/// where PM4 is not qualified for Inkling-2 (gfx1151 today; any arch other
+/// than gfx1201 / gfx1100). The served step then runs the HIP graph and
+/// reports it as the graph.
 pub fn pm4_refusal(gpu: &Gpu) -> String {
     format!(
-        "retained PM4 (HIPFIRE_REPLAY_BACKEND=redline, transport {}) is not qualified for Inkling-2 on {} (gfx1201 only); request refused",
+        "retained PM4 (HIPFIRE_REPLAY_BACKEND=redline, transport {}) is not qualified for Inkling-2 on {} (gfx1201 and gfx1100 explicit only); request refused",
         gpu.replay.transport_name(),
         gpu.arch
     )
@@ -682,7 +685,7 @@ impl DecodePm4 {
         }
         if self.enabled && !pm4_dev_opt_in(gpu) {
             return Err(format!(
-                "inkling2 pm4: needs HIPFIRE_REPLAY_BACKEND=redline HIPFIRE_REPLAY_TRANSPORT=pm4 on gfx1201 (this device: {})",
+                "inkling2 pm4: needs HIPFIRE_REPLAY_BACKEND=redline HIPFIRE_REPLAY_TRANSPORT=pm4 on gfx1201 or gfx1100 (this device: {})",
                 gpu.arch
             ));
         }
