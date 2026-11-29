@@ -3414,7 +3414,10 @@ mod tests {
             &facts("auto", false, INKLING2_ARCH_ID),
         );
         assert_eq!((auto.route.as_str(), auto.mechanism), ("ar", None));
-        let other = decode_plan(&spec_params("off", "on", false, "off"), &facts("mtp", true, 16));
+        let other = decode_plan(
+            &spec_params("off", "on", false, "off"),
+            &facts("mtp", true, 16),
+        );
         assert_eq!(other.mechanism, None);
     }
 
