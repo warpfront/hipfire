@@ -18,7 +18,7 @@
 //! * No `attention_dflash_sliding_f32`, no `dynamic_causal_conv_f32`, no
 //!   `conv1d_silu_split_f32`, no `seal_decode` — all four are wrong here
 //!   (SwiGLU vs SiTU, missing sink/past/scale). The dedicated HIP below owns
-//!   conv, F16/Q8 decode attention and the batched Q8 cache writer.
+//!   conv, F16/Q8/Q4 decode attention and the batched Q8/Q4 cache writers.
 //! * MoE calls the building blocks directly in the minimax pattern:
 //!   router GEMV, `ffn_moe_router_topk_f32` (SigmoidBiasRenorm, eps 1e-20,
 //!   scale 8.0), `rotate_x_mq`, the `_batched` gate_up (NOT the unbatched
@@ -44,7 +44,7 @@
 //!   Position-correct for any `pos >= 0`: logical row `k` reads physical
 //!   slot `slots[k]` (SWA ring; identity below the ring size), dist from
 //!   the position tags. F16 caches convert on write; the Q8 twin reads packed
-//!   Q8_0 rows and dequantizes on load.
+//!   Q8_0 rows and the Q4 twin reads packed HFQ4-G128 rows, dequantizing on load.
 
 use crate::arch_model::Inkling2Bundle;
 use crate::config::Inkling2Config;
@@ -280,6 +280,124 @@ extern "C" __global__ void inkling2_gf_attn_decode_q8_f32(
     }
     out[(size_t)h * 128 + d] = o / l_;
 }
+
+// HFQ4-G128 twin of the batched writer. One 32-thread wave per (head, side)
+// reproduces the generic writer's min/max, round-to-nearest-even and nibble
+// order, but addresses Inkling2's head-major [slot][72 B] records.
+extern "C" __global__ void inkling2_gf_kv_write_q4_batched(
+    const float* __restrict__ k_conv,
+    const float* __restrict__ vc,
+    unsigned char* __restrict__ k0, unsigned char* __restrict__ k1,
+    unsigned char* __restrict__ k2, unsigned char* __restrict__ k3,
+    unsigned char* __restrict__ k4, unsigned char* __restrict__ k5,
+    unsigned char* __restrict__ k6, unsigned char* __restrict__ k7,
+    unsigned char* __restrict__ v0, unsigned char* __restrict__ v1,
+    unsigned char* __restrict__ v2, unsigned char* __restrict__ v3,
+    unsigned char* __restrict__ v4, unsigned char* __restrict__ v5,
+    unsigned char* __restrict__ v6, unsigned char* __restrict__ v7,
+    int wpos, int row_stride)
+{
+    int h = (int)blockIdx.x;
+    int kv = (int)blockIdx.y;
+    int tid = (int)threadIdx.x;
+    if (h >= 8 || tid >= 32) return;
+    unsigned char* ks[8] = {k0, k1, k2, k3, k4, k5, k6, k7};
+    unsigned char* vs[8] = {v0, v1, v2, v3, v4, v5, v6, v7};
+    const float* src = (kv == 0 ? k_conv : vc) + (size_t)h * 128;
+    unsigned char* row = (kv == 0 ? ks[h] : vs[h]) + (size_t)wpos * (size_t)row_stride;
+    float x0 = src[tid * 4];
+    float x1 = src[tid * 4 + 1];
+    float x2 = src[tid * 4 + 2];
+    float x3 = src[tid * 4 + 3];
+    float local_min = fminf(fminf(x0, x1), fminf(x2, x3));
+    float local_max = fmaxf(fmaxf(x0, x1), fmaxf(x2, x3));
+    for (int offset = 16; offset > 0; offset >>= 1) {
+        local_min = fminf(local_min, __shfl_xor(local_min, offset));
+        local_max = fmaxf(local_max, __shfl_xor(local_max, offset));
+    }
+    float scale = (local_max - local_min) / 15.0f;
+    float zero = local_min;
+    float inv_scale = (scale > 0.0f) ? (1.0f / scale) : 0.0f;
+    if (tid == 0) {
+        *(float*)row = scale;
+        *(float*)(row + 4) = zero;
+    }
+    int q0 = __float2int_rn((x0 - zero) * inv_scale); q0 = max(0, min(15, q0));
+    int q1 = __float2int_rn((x1 - zero) * inv_scale); q1 = max(0, min(15, q1));
+    int q2 = __float2int_rn((x2 - zero) * inv_scale); q2 = max(0, min(15, q2));
+    int q3 = __float2int_rn((x3 - zero) * inv_scale); q3 = max(0, min(15, q3));
+    row[8 + tid * 2] = (unsigned char)((q1 << 4) | q0);
+    row[8 + tid * 2 + 1] = (unsigned char)((q3 << 4) | q2);
+}
+
+// HFQ4-G128 scalar decode attention. Dequantization matches the FA2 fill
+// precision: affine F32 value, cast to F16, then widened back to F32.
+extern "C" __global__ void inkling2_gf_attn_decode_q4_f32(
+    const float* __restrict__ q,
+    const unsigned char* __restrict__ k0, const unsigned char* __restrict__ k1,
+    const unsigned char* __restrict__ k2, const unsigned char* __restrict__ k3,
+    const unsigned char* __restrict__ k4, const unsigned char* __restrict__ k5,
+    const unsigned char* __restrict__ k6, const unsigned char* __restrict__ k7,
+    const unsigned char* __restrict__ v0, const unsigned char* __restrict__ v1,
+    const unsigned char* __restrict__ v2, const unsigned char* __restrict__ v3,
+    const unsigned char* __restrict__ v4, const unsigned char* __restrict__ v5,
+    const unsigned char* __restrict__ v6, const unsigned char* __restrict__ v7,
+    const float* __restrict__ bias,
+    const int* __restrict__ slots,
+    float* __restrict__ out,
+    int row_stride, int cache_rows, int n_kv, float inv_sqrt_d)
+{
+    int h = (int)blockIdx.x;
+    int d = (int)threadIdx.x;
+    const unsigned char* ks[8] = {k0, k1, k2, k3, k4, k5, k6, k7};
+    const unsigned char* vs[8] = {v0, v1, v2, v3, v4, v5, v6, v7};
+    const unsigned char* kb = ks[h / 3];
+    const unsigned char* vb = vs[h / 3];
+    const float* qh = q + (size_t)h * 128;
+    const float* bh = bias + (size_t)h * (size_t)n_kv;
+    float qd = qh[d];
+    float m = 0.0f, l_ = 1.0f, o = 0.0f;
+    __shared__ float sh[128];
+    for (int k = 0; k < n_kv; ++k) {
+        int kk = slots[k];
+        // A bad physical slot is an absent key, never an out-of-bounds read.
+        // Keep every barrier unconditional: valid is uniform across the block.
+        const bool valid = (kk >= 0 && kk < cache_rows);
+        float kd = 0.0f;
+        if (valid) {
+            const unsigned char* krow = kb + (size_t)kk * (size_t)row_stride;
+            float ksc = *(const float*)krow;
+            float kzr = *(const float*)(krow + 4);
+            unsigned char kp = krow[8 + d / 2];
+            int kc = (d & 1) ? (kp >> 4) : (kp & 0xF);
+            kd = __half2float(__float2half(ksc * (float)kc + kzr));
+        }
+        sh[d] = qd * kd;
+        __syncthreads();
+        for (int s = 64; s > 0; s >>= 1) {
+            if (d < s) sh[d] += sh[d + s];
+            __syncthreads();
+        }
+        float s = valid ? sh[0] * inv_sqrt_d + bh[k] : -INFINITY;
+        float m_new = fmaxf(m, s);
+        float a = expf(m - m_new);
+        float e = valid ? expf(s - m_new) : 0.0f;
+        l_ = l_ * a + e;
+        float vd = 0.0f;
+        if (valid) {
+            const unsigned char* vrow = vb + (size_t)kk * (size_t)row_stride;
+            float vsc = *(const float*)vrow;
+            float vzr = *(const float*)(vrow + 4);
+            unsigned char vp = vrow[8 + d / 2];
+            int vc = (d & 1) ? (vp >> 4) : (vp & 0xF);
+            vd = __half2float(__float2half(vsc * (float)vc + vzr));
+        }
+        o = o * a + e * vd;
+        m = m_new;
+        __syncthreads();
+    }
+    out[(size_t)h * 128 + d] = o / l_;
+}
 "#;
 
 pub(crate) fn ensure_kernels(gpu: &mut Gpu) -> Result<(), String> {
@@ -311,6 +429,22 @@ fn ensure_q8_kernels(gpu: &mut Gpu) -> Result<(), String> {
         "inkling2_gf_attn_decode_q8_f32",
     )
     .map_err(|e| format!("inkling2 gpu fwd: q8 attn kernel: {e:?}"))?;
+    Ok(())
+}
+
+fn ensure_q4_kernels(gpu: &mut Gpu) -> Result<(), String> {
+    gpu.ensure_kernel_public(
+        INKLING2_GF_MODULE,
+        INKLING2_GF_HIP_SRC,
+        "inkling2_gf_kv_write_q4_batched",
+    )
+    .map_err(|e| format!("inkling2 gpu fwd: q4 kv write kernel: {e:?}"))?;
+    gpu.ensure_kernel_public(
+        INKLING2_GF_MODULE,
+        INKLING2_GF_HIP_SRC,
+        "inkling2_gf_attn_decode_q4_f32",
+    )
+    .map_err(|e| format!("inkling2 gpu fwd: q4 attn kernel: {e:?}"))?;
     Ok(())
 }
 
@@ -417,6 +551,69 @@ fn launch_kv_write_q8_batched(
 }
 
 #[allow(clippy::too_many_arguments)]
+fn launch_kv_write_q4_batched(
+    gpu: &mut Gpu,
+    k_conv: &GpuTensor,
+    vc: &GpuTensor,
+    k_cache: &[GpuTensor],
+    v_cache: &[GpuTensor],
+    wpos: usize,
+    row_bytes: usize,
+) -> Result<(), String> {
+    if k_cache.len() != 8 || v_cache.len() != 8 {
+        return Err("inkling2 gpu fwd: q4 kv write needs 8 K and 8 V caches".into());
+    }
+    if row_bytes != 72 {
+        return Err(format!(
+            "inkling2 gpu fwd: q4 row stride must be 72, got {row_bytes}"
+        ));
+    }
+    let src_bytes = 8 * 128 * 4;
+    if k_conv.dtype != DType::F32
+        || vc.dtype != DType::F32
+        || k_conv.buf.size() < src_bytes
+        || vc.buf.size() < src_bytes
+    {
+        return Err("inkling2 gpu fwd: q4 kv source bank must be F32 [8,128]".into());
+    }
+    let end = wpos
+        .checked_mul(row_bytes)
+        .and_then(|v| v.checked_add(row_bytes));
+    if i32::try_from(wpos).is_err()
+        || end.is_none_or(|v| {
+            k_cache.iter().chain(v_cache.iter()).any(|t| {
+                t.dtype != DType::Raw
+                    || t.byte_size() < v
+                    || t.byte_size() % row_bytes != 0
+                    || t.buf.size() < v
+            })
+        })
+    {
+        return Err("inkling2 gpu fwd: q4 cache extent or wpos is invalid".into());
+    }
+    let mut blob = KernargBlob::new();
+    blob.push_ptr(k_conv.buf.as_ptr());
+    blob.push_ptr(vc.buf.as_ptr());
+    for t in k_cache {
+        blob.push_ptr(t.buf.as_ptr());
+    }
+    for t in v_cache {
+        blob.push_ptr(t.buf.as_ptr());
+    }
+    blob.push_i32(wpos as i32);
+    blob.push_i32(row_bytes as i32);
+    blob.pad_to(16);
+    gpu.launch_kernel_blob(
+        "inkling2_gf_kv_write_q4_batched",
+        [8, 2, 1],
+        [32, 1, 1],
+        0,
+        blob.as_mut_slice(),
+    )
+    .map_err(|e| format!("inkling2 gpu fwd: q4 kv write launch: {e:?}"))
+}
+
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn launch_attn(
     gpu: &mut Gpu,
     q: &GpuTensor,
@@ -461,13 +658,22 @@ pub(crate) fn launch_attn(
     let func = match kv_mode {
         Inkling2KvMode::F16 => "inkling2_gf_attn_decode_f32",
         Inkling2KvMode::Q8 => {
-            let cache_rows = q8_cache_rows(k_cache, v_cache, row_bytes)
+            let cache_rows = packed_cache_rows(k_cache, v_cache, row_bytes)
                 .ok_or("inkling2 gpu fwd: q8 cache row capacity is unavailable")?;
             let cache_rows = i32::try_from(cache_rows)
                 .map_err(|_| "inkling2 gpu fwd: q8 cache row capacity exceeds i32".to_string())?;
             blob.push_i32(row_bytes as i32);
             blob.push_i32(cache_rows);
             "inkling2_gf_attn_decode_q8_f32"
+        }
+        Inkling2KvMode::Q4 => {
+            let cache_rows = packed_cache_rows(k_cache, v_cache, row_bytes)
+                .ok_or("inkling2 gpu fwd: q4 cache row capacity is unavailable")?;
+            let cache_rows = i32::try_from(cache_rows)
+                .map_err(|_| "inkling2 gpu fwd: q4 cache row capacity exceeds i32".to_string())?;
+            blob.push_i32(row_bytes as i32);
+            blob.push_i32(cache_rows);
+            "inkling2_gf_attn_decode_q4_f32"
         }
     };
     blob.push_i32(n_kv as i32);
@@ -483,9 +689,13 @@ pub(crate) fn launch_attn(
     .map_err(|e| format!("inkling2 gpu fwd: attn launch: {e:?}"))
 }
 
-/// Minimum physical Q8 row capacity across every K/V plane. The attention
+/// Minimum physical packed row capacity across every K/V plane. The attention
 /// kernel admits only slots in `[0, cache_rows)`; pool slack is not capacity.
-fn q8_cache_rows(k_cache: &[GpuTensor], v_cache: &[GpuTensor], row_bytes: usize) -> Option<usize> {
+fn packed_cache_rows(
+    k_cache: &[GpuTensor],
+    v_cache: &[GpuTensor],
+    row_bytes: usize,
+) -> Option<usize> {
     if row_bytes == 0 {
         return None;
     }
@@ -524,6 +734,31 @@ fn q8_dequantize_row(q: &[u8], hd: usize) -> Vec<f32> {
         for l in 0..32 {
             out[g * 32 + l] = scale * (q[g * 34 + 2 + l] as i8 as f32);
         }
+    }
+    out
+}
+
+// Host HFQ4-G128 codec: same 72-byte record and round-to-nearest-even nibble
+// contract as kv_cache_write_hfq4. Dequantization stays F32 here; the scalar
+// kernel applies the separate F16 fill-precision cast.
+fn q4_quantize_row_f32(x: &[f32]) -> Vec<u8> {
+    assert_eq!(x.len(), 128);
+    assert!(x.iter().all(|v| v.is_finite()));
+    let min = x.iter().fold(f32::INFINITY, |m, &v| m.min(v));
+    let max = x.iter().fold(f32::NEG_INFINITY, |m, &v| m.max(v));
+    let scale = (max - min) / 15.0;
+    let inv_scale = if scale > 0.0 { 1.0 / scale } else { 0.0 };
+    let mut out = vec![0u8; Inkling2KvMode::Q4.kv_row_bytes(x.len())];
+    out[..4].copy_from_slice(&scale.to_le_bytes());
+    out[4..8].copy_from_slice(&min.to_le_bytes());
+    for i in 0..x.len() / 2 {
+        let q0 = ((x[2 * i] - min) * inv_scale)
+            .round_ties_even()
+            .clamp(0.0, 15.0) as u8;
+        let q1 = ((x[2 * i + 1] - min) * inv_scale)
+            .round_ties_even()
+            .clamp(0.0, 15.0) as u8;
+        out[8 + i] = (q1 << 4) | q0;
     }
     out
 }
@@ -1429,6 +1664,18 @@ fn run_visit(
             ),
             "q8 kv write"
         ),
+        Inkling2KvMode::Q4 => step!(
+            launch_kv_write_q4_batched(
+                gpu,
+                &tmp[k_conv],
+                &tmp[vc],
+                &gs.k_cache[visit],
+                &gs.v_cache[visit],
+                wpos,
+                gs.kv_mode.kv_row_bytes(hd),
+            ),
+            "q4 kv write"
+        ),
     }
     gs.visit_cap[visit] = pos + 1;
     let attn_heads = step!(at(gpu, &mut tmp, &[eattn], "attn_heads"), "alloc");
@@ -1866,8 +2113,10 @@ fn drive(
         ));
     }
     ensure_kernels(gpu)?;
-    if gs.kv_mode == Inkling2KvMode::Q8 {
-        ensure_q8_kernels(gpu)?;
+    match gs.kv_mode {
+        Inkling2KvMode::F16 => {}
+        Inkling2KvMode::Q8 => ensure_q8_kernels(gpu)?,
+        Inkling2KvMode::Q4 => ensure_q4_kernels(gpu)?,
     }
     let mut o = Owned::default();
     let r = drive_body(
@@ -2388,10 +2637,12 @@ mod tests {
     // daemon, and never silently clamp. Host-only: view cuts are pure
     // pointer arithmetic + size checks, no kernel launch.
     use super::{
-        ensure_q8_kernels, head_view, launch_attn, launch_kv_write_q8_batched, q8_cache_rows,
-        q8_dequantize_row, q8_quantize_row_f32, sub_buf, view2, Inkling2KvMode,
+        Inkling2GpuState, Inkling2KvMode, ensure_q4_kernels, ensure_q8_kernels, head_view,
+        launch_attn, launch_kv_write_q4_batched, launch_kv_write_q8_batched, packed_cache_rows,
+        q4_quantize_row_f32, q8_dequantize_row, q8_quantize_row_f32, sub_buf, view2,
     };
     use hip_bridge::DeviceBuffer;
+    use hipfire_runtime::weight_backend::dequantize_weight_to_f32 as q4_decode;
     use rdna_compute::{DType, Gpu, GpuTensor};
 
     /// Fake pool buffer: host backing, never launched. Views only read the
@@ -2496,7 +2747,40 @@ mod tests {
     }
 
     #[test]
-    fn q8_cache_rows_uses_minimum_logical_extent() {
+    fn q4_codec_constant_nibbles_and_roundtrip() {
+        let zero = vec![0.0f32; 128];
+        let z = q4_quantize_row_f32(&zero);
+        assert_eq!(z.len(), 72);
+        assert_eq!(&z[..8], &[0u8; 8]);
+        assert!(z[8..].iter().all(|&b| b == 0));
+        assert_eq!(q4_decode(7, &z, 128), zero);
+
+        let constant = vec![2.5f32; 128];
+        let c = q4_quantize_row_f32(&constant);
+        assert_eq!(&c[..4], &0.0f32.to_le_bytes());
+        assert_eq!(&c[4..8], &2.5f32.to_le_bytes());
+        assert!(c[8..].iter().all(|&b| b == 0));
+        assert_eq!(q4_decode(7, &c, 128), constant);
+
+        let x: Vec<f32> = (0..128).map(|d| (d % 16) as f32).collect();
+        let q = q4_quantize_row_f32(&x);
+        assert_eq!(&q[..4], &1.0f32.to_le_bytes());
+        assert_eq!(&q[4..8], &0.0f32.to_le_bytes());
+        let expected: Vec<u8> = (0..64)
+            .map(|i| (((2 * i + 1) % 16) as u8) << 4 | ((2 * i) % 16) as u8)
+            .collect();
+        assert_eq!(&q[8..], expected.as_slice());
+        assert_eq!(q4_decode(7, &q, 128), x);
+
+        // __float2int_rn is nearest-even: 0.5->0, 1.5->2, 2.5->2, 3.5->4.
+        let mut ties = vec![0.0f32; 128];
+        ties[..5].copy_from_slice(&[0.5, 1.5, 2.5, 3.5, 15.0]);
+        let t = q4_quantize_row_f32(&ties);
+        assert_eq!(&t[8..11], &[0x20, 0x42, 0x0f]);
+    }
+
+    #[test]
+    fn packed_cache_rows_uses_minimum_logical_extent() {
         let tensor = |rows: usize| {
             let mut t = GpuTensor::null_for_test();
             t.shape = vec![rows * 136];
@@ -2505,14 +2789,24 @@ mod tests {
         };
         let k = vec![tensor(2), tensor(3)];
         let v = vec![tensor(4), tensor(1)];
-        assert_eq!(q8_cache_rows(&k, &v, 136), Some(1));
-        assert_eq!(q8_cache_rows(&k, &v, 0), None);
+        assert_eq!(packed_cache_rows(&k, &v, 136), Some(1));
+        assert_eq!(packed_cache_rows(&k, &v, 0), None);
         // The hardware bad-slot gate uses this bound: -1 and 1 are absent,
         // while 0 is the only admitted physical row in this fixture.
-        let cache_rows = q8_cache_rows(&k, &v, 136).unwrap() as i32;
+        let cache_rows = packed_cache_rows(&k, &v, 136).unwrap() as i32;
         assert!(!(-1 >= 0 && -1 < cache_rows));
         assert!(0 >= 0 && 0 < cache_rows);
         assert!(!(cache_rows >= 0 && cache_rows < cache_rows));
+
+        let q4_tensor = |rows: usize| {
+            let mut t = GpuTensor::null_for_test();
+            t.shape = vec![rows * 72];
+            t.dtype = DType::Raw;
+            t
+        };
+        let k = vec![q4_tensor(2), q4_tensor(3)];
+        let v = vec![q4_tensor(4), q4_tensor(1)];
+        assert_eq!(packed_cache_rows(&k, &v, 72), Some(1));
     }
 
     #[test]
@@ -2560,7 +2854,7 @@ mod tests {
             k_cache.push(gpu.alloc_tensor(&[rows * row_bytes], DType::Q8_0).unwrap());
             v_cache.push(gpu.alloc_tensor(&[rows * row_bytes], DType::Q8_0).unwrap());
         }
-        assert_eq!(q8_cache_rows(&k_cache, &v_cache, row_bytes), Some(rows));
+        assert_eq!(packed_cache_rows(&k_cache, &v_cache, row_bytes), Some(rows));
         for (wpos, (kb, vb)) in [(&k_bank, &v_bank), (&k_bank2, &v_bank2)]
             .into_iter()
             .enumerate()
@@ -2699,6 +2993,225 @@ mod tests {
         {
             gpu.free_tensor(t).unwrap();
         }
+    }
+
+    #[test]
+    #[ignore = "requires gfx1100 and the HIP toolchain"]
+    fn gpu_q4_codec_allocation_and_scalar_attention_match_reference() {
+        let mut gpu = Gpu::init().expect("GPU required");
+        assert_eq!(gpu.arch, "gfx1100");
+        ensure_q4_kernels(&mut gpu).expect("q4 kernels");
+        let cfg = crate::config::Inkling2Config::from_metadata_json(crate::TEST_METADATA).unwrap();
+        let state =
+            Inkling2GpuState::new_with_max_seq_and_mode(&mut gpu, &cfg, 2, Inkling2KvMode::Q4)
+                .unwrap();
+        assert_eq!(state.kv_mode, Inkling2KvMode::Q4);
+        assert!(!state.attn_fa2);
+        let rows = 2usize;
+        let row_bytes = 72usize;
+        assert_eq!(
+            state.kv_bytes,
+            cfg.loop_cfg.n_slot() as u64
+                * cfg.n_head_kv as u64
+                * 2
+                * rows as u64
+                * row_bytes as u64
+        );
+        for t in state.k_cache[0].iter().chain(state.v_cache[0].iter()) {
+            assert_eq!(t.dtype, DType::Raw);
+            assert_eq!(t.shape, vec![rows * row_bytes]);
+            assert_eq!(t.byte_size(), rows * row_bytes);
+            assert!(t.buf.size() >= rows * row_bytes);
+        }
+        assert_eq!(
+            packed_cache_rows(&state.k_cache[0], &state.v_cache[0], row_bytes),
+            Some(rows)
+        );
+
+        let mut k_src = vec![0.0f32; 8 * 128];
+        let mut v_src = vec![0.0f32; 8 * 128];
+        for h in 0..8 {
+            for d in 0..128 {
+                let i = h * 128 + d;
+                k_src[i] = if h == 0 {
+                    0.0
+                } else {
+                    (((i * 7919 + 17) % 2003) as f32 / 1001.0) - 1.0
+                };
+                v_src[i] = if h == 1 {
+                    2.5
+                } else {
+                    (((i * 3571 + 29) % 2017) as f32 / 1008.5) - 1.0
+                };
+            }
+        }
+        let mut k_src2 = vec![0.0f32; 8 * 128];
+        let mut v_src2 = vec![0.0f32; 8 * 128];
+        for h in 0..8 {
+            for d in 0..128 {
+                let i = h * 128 + d;
+                k_src2[i] = (((i * 4441 + 103) % 2029) as f32 / 1014.5) - 1.0;
+                v_src2[i] = (((i * 6151 + 107) % 2039) as f32 / 1019.5) - 1.0;
+            }
+        }
+        let k_bank = gpu.upload_f32(&k_src, &[8 * 128]).unwrap();
+        let v_bank = gpu.upload_f32(&v_src, &[8 * 128]).unwrap();
+        let k_bank2 = gpu.upload_f32(&k_src2, &[8 * 128]).unwrap();
+        let v_bank2 = gpu.upload_f32(&v_src2, &[8 * 128]).unwrap();
+        for (wpos, (kb, vb)) in [(&k_bank, &v_bank), (&k_bank2, &v_bank2)]
+            .into_iter()
+            .enumerate()
+        {
+            launch_kv_write_q4_batched(
+                &mut gpu,
+                kb,
+                vb,
+                &state.k_cache[0],
+                &state.v_cache[0],
+                wpos,
+                row_bytes,
+            )
+            .unwrap();
+        }
+        for h in 0..8 {
+            let kb = gpu.download_raw_bytes(&state.k_cache[0][h]).unwrap();
+            let vb = gpu.download_raw_bytes(&state.v_cache[0][h]).unwrap();
+            let ke = [
+                q4_quantize_row_f32(&k_src[h * 128..(h + 1) * 128]),
+                q4_quantize_row_f32(&k_src2[h * 128..(h + 1) * 128]),
+            ];
+            let ve = [
+                q4_quantize_row_f32(&v_src[h * 128..(h + 1) * 128]),
+                q4_quantize_row_f32(&v_src2[h * 128..(h + 1) * 128]),
+            ];
+            for p in 0..rows {
+                assert_eq!(
+                    &kb[p * row_bytes..(p + 1) * row_bytes],
+                    &ke[p],
+                    "Q4 K head {h} row {p}"
+                );
+                assert_eq!(
+                    &vb[p * row_bytes..(p + 1) * row_bytes],
+                    &ve[p],
+                    "Q4 V head {h} row {p}"
+                );
+            }
+        }
+
+        // Interleave valid rows with every bad-slot class. The kernel must not
+        // read K/V for -1, cache_rows, or i32::MAX; each has zero softmax weight.
+        let physical = [Some(1usize), None, Some(0), None, None];
+        let slot_values = [1i32, -1, 0, rows as i32, i32::MAX];
+        let n_slots = slot_values.len();
+        let mut q = vec![0.0f32; 24 * 128];
+        let mut bias = vec![0.0f32; 24 * n_slots];
+        for h in 0..24 {
+            for d in 0..128 {
+                q[h * 128 + d] = (((h * 128 + d) * 613 + 31) % 1021) as f32 / 510.5 - 1.0;
+            }
+            for k in 0..n_slots {
+                bias[h * n_slots + k] = (((h * 17 + k * 13) % 101) as f32 / 50.0) - 1.0;
+            }
+        }
+        let q_dev = gpu.upload_f32(&q, &[24 * 128]).unwrap();
+        let bias_dev = gpu.upload_f32(&bias, &[24 * n_slots]).unwrap();
+        let slot_bytes: Vec<u8> = slot_values.iter().flat_map(|v| v.to_le_bytes()).collect();
+        let slots = gpu.upload_raw(&slot_bytes, &[slot_bytes.len()]).unwrap();
+        let out = gpu.alloc_tensor(&[24 * 128], DType::F32).unwrap();
+        launch_attn(
+            &mut gpu,
+            &q_dev,
+            &state.k_cache[0],
+            &state.v_cache[0],
+            &bias_dev,
+            &slots,
+            &out,
+            n_slots,
+            24,
+            128,
+            Inkling2KvMode::Q4,
+        )
+        .unwrap();
+        let got = gpu.download_f32(&out).unwrap();
+
+        let f16_row = |row: Vec<f32>| {
+            row.into_iter()
+                .map(|v| half::f16::from_f32(v).to_f32())
+                .collect::<Vec<_>>()
+        };
+        let mut want = vec![0.0f32; 24 * 128];
+        let inv_sqrt_d = 1.0f32 / 128.0f32.sqrt();
+        for h in 0..24 {
+            let kvh = h / 3;
+            let krows = [
+                f16_row(q4_decode(
+                    7,
+                    &q4_quantize_row_f32(&k_src[kvh * 128..(kvh + 1) * 128]),
+                    128,
+                )),
+                f16_row(q4_decode(
+                    7,
+                    &q4_quantize_row_f32(&k_src2[kvh * 128..(kvh + 1) * 128]),
+                    128,
+                )),
+            ];
+            let vrows = [
+                f16_row(q4_decode(
+                    7,
+                    &q4_quantize_row_f32(&v_src[kvh * 128..(kvh + 1) * 128]),
+                    128,
+                )),
+                f16_row(q4_decode(
+                    7,
+                    &q4_quantize_row_f32(&v_src2[kvh * 128..(kvh + 1) * 128]),
+                    128,
+                )),
+            ];
+            for d in 0..128 {
+                let mut m = 0.0f32;
+                let mut l = 1.0f32;
+                let mut o = 0.0f32;
+                for k in 0..n_slots {
+                    // Absent keys leave the online-softmax sink state unchanged.
+                    let Some(row) = physical[k] else {
+                        continue;
+                    };
+                    let mut sh = [0.0f32; 128];
+                    for dim in 0..128 {
+                        sh[dim] = q[h * 128 + dim] * krows[row][dim];
+                    }
+                    for s in [64, 32, 16, 8, 4, 2, 1] {
+                        for dim in 0..s {
+                            sh[dim] += sh[dim + s];
+                        }
+                    }
+                    let score = sh[0] * inv_sqrt_d + bias[h * n_slots + k];
+                    let m_new = m.max(score);
+                    let a = (m - m_new).exp();
+                    let e = (score - m_new).exp();
+                    l = l * a + e;
+                    o = o * a + e * vrows[row][d];
+                    m = m_new;
+                }
+                want[h * 128 + d] = o / l;
+            }
+        }
+        let mut max_diff = 0.0f32;
+        for (g, w) in got.iter().zip(&want) {
+            assert!(g.is_finite());
+            max_diff = max_diff.max((g - w).abs());
+        }
+        assert!(max_diff <= 1e-4, "q4 scalar attention max diff {max_diff}");
+        eprintln!(
+            "q4 allocation + codec + scalar attention + bad slots: PASS max_diff={max_diff:.3e}"
+        );
+
+        for t in [
+            k_bank, v_bank, k_bank2, v_bank2, q_dev, bias_dev, slots, out,
+        ] {
+            gpu.free_tensor(t).unwrap();
+        }
+        state.free_gpu(&mut gpu);
     }
 
     #[test]

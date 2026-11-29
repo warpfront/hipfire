@@ -971,7 +971,7 @@ pub fn forward_prefill_gpu_with(
         .ok_or("inkling2 prefill: no gpu state")?;
     if gs.kv_mode != Inkling2KvMode::F16 {
         return Err(
-            "inkling2 prefill: the blocked host is F16-only; use scalar prefill for Q8".into(),
+            "inkling2 prefill: the blocked host is F16-only; use scalar prefill for Q8/Q4".into(),
         );
     }
     if gw.layers.iter().any(|l| l.xts.is_none()) {

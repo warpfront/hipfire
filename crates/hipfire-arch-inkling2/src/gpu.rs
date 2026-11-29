@@ -27,7 +27,8 @@
 //!   layers' `static_w` is flipped along the kernel axis once here, so brief
 //!   03 never flips/transposes per visit.
 //! * KV dtype defaults to [`INKLING2_KV_DTYPE`] (F16); the resolved mode is
-//!   stored on [`Inkling2GpuState::kv_mode`] and Q8 is an explicit gfx1100 opt-in.
+//!   stored on [`Inkling2GpuState::kv_mode`]. Q8 is an explicit gfx1100 opt-in;
+//!   Q4 is crate-internal bring-up only.
 //! * Indexed by visit (0..48), never by physical layer.
 
 use crate::config::Inkling2Config;
@@ -45,11 +46,13 @@ use rdna_compute::{DType, Gpu, GpuTensor};
 pub const INKLING2_KV_DTYPE: DType = DType::F16;
 
 /// Decode-time KV encoding. F16 remains the correctness/default reference;
-/// Q8_0 is an explicit gfx1100 scalar-route option.
+/// Q8_0 is an explicit gfx1100 scalar-route option. Q4 HFQ4-G128 is internal
+/// bring-up only and has no public selector.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Inkling2KvMode {
     F16,
     Q8,
+    Q4,
 }
 
 impl Inkling2KvMode {
@@ -57,15 +60,20 @@ impl Inkling2KvMode {
         match self {
             Self::F16 => DType::F16,
             Self::Q8 => DType::Q8_0,
+            // HFQ4-G128 has no generic DType row-byte formula; Inkling2 stores
+            // its packed 72-byte records in explicitly sized raw buffers.
+            Self::Q4 => DType::Raw,
         }
     }
 
     /// Encoded bytes of one K or V head row. Q8_0 packs each 32 values into
-    /// one f16 scale plus 32 int8 codes (34 bytes).
+    /// one f16 scale plus 32 int8 codes (34 bytes). Q4 HFQ4-G128 is one
+    /// 128-value record: f32 scale, f32 zero, then 64 nibble bytes.
     pub fn kv_row_bytes(self, head_dim: usize) -> usize {
         match self {
             Self::F16 => head_dim * 2,
             Self::Q8 => head_dim / 32 * 34,
+            Self::Q4 => 8 + head_dim / 2,
         }
     }
 
@@ -73,6 +81,7 @@ impl Inkling2KvMode {
         match self {
             Self::F16 => "f16",
             Self::Q8 => "q8",
+            Self::Q4 => "q4",
         }
     }
 
@@ -1229,8 +1238,8 @@ impl Inkling2GpuWeights {
 }
 
 pub struct Inkling2GpuState {
-    /// `[visit][kv_head]` K buffers. F16 uses `[cap_rows, head_dim]`; Q8_0
-    /// uses raw `[cap_rows * kv_row_bytes]` bytes.
+    /// `[visit][kv_head]` K buffers. F16 uses `[cap_rows, head_dim]`; packed
+    /// Q8_0/Q4 modes use raw `[cap_rows * kv_row_bytes]` bytes.
     pub k_cache: Vec<Vec<GpuTensor>>,
     /// `[visit][kv_head]` V buffers with the same layout rule as `k_cache`.
     pub v_cache: Vec<Vec<GpuTensor>>,
@@ -1325,6 +1334,18 @@ impl Inkling2GpuState {
         cfg: &Inkling2Config,
         max_seq: usize,
     ) -> Result<Self, String> {
+        let kv_mode = resolve_inkling2_kv_mode()?;
+        Self::new_with_max_seq_and_mode(gpu, cfg, max_seq, kv_mode)
+    }
+
+    /// Crate-internal mode override for bring-up gates. Production callers use
+    /// [`Self::new_with_max_seq`], so Q4 remains unreachable from user config.
+    pub(crate) fn new_with_max_seq_and_mode(
+        gpu: &mut Gpu,
+        cfg: &Inkling2Config,
+        max_seq: usize,
+        kv_mode: Inkling2KvMode,
+    ) -> Result<Self, String> {
         if max_seq == 0 {
             return Err("inkling2: max_seq must be >= 1".into());
         }
@@ -1334,11 +1355,16 @@ impl Inkling2GpuState {
         let n_slot = cfg.loop_cfg.n_slot();
         let n_kv = cfg.n_head_kv;
         let hd = cfg.head_dim;
-        let kv_mode = resolve_inkling2_kv_mode()?;
-        if kv_mode == Inkling2KvMode::Q8 && !gpu.arch_caps.is_gfx1100() {
+        if !matches!(kv_mode, Inkling2KvMode::F16) && !gpu.arch_caps.is_gfx1100() {
             return Err(format!(
-                "inkling2: Q8 KV is gfx1100-only in this phase, not {}",
+                "inkling2: {} KV is gfx1100-only in this phase, not {}",
+                kv_mode.name(),
                 gpu.arch
+            ));
+        }
+        if kv_mode == Inkling2KvMode::Q4 && hd != 128 {
+            return Err(format!(
+                "inkling2: Q4 HFQ4-G128 KV requires head_dim=128, got {hd}"
             ));
         }
         if hd == 0 || !hd.is_multiple_of(32) {
@@ -1376,7 +1402,9 @@ impl Inkling2GpuState {
         let kv_dtype = kv_mode.dtype();
         let kv_shape = |rows| match kv_mode {
             Inkling2KvMode::F16 => vec![rows, hd],
-            Inkling2KvMode::Q8 => vec![rows * kv_mode.kv_row_bytes(hd)],
+            Inkling2KvMode::Q8 | Inkling2KvMode::Q4 => {
+                vec![rows * kv_mode.kv_row_bytes(hd)]
+            }
         };
         let mut k_cache = Vec::with_capacity(n_slot);
         let mut v_cache = Vec::with_capacity(n_slot);
@@ -2552,8 +2580,12 @@ mod tests {
         assert_eq!(Inkling2KvMode::F16.kv_row_bytes(128), 256);
         assert_eq!(Inkling2KvMode::Q8.kv_row_bytes(128), 136);
         assert_eq!(Inkling2KvMode::Q8.dtype(), DType::Q8_0);
+        assert_eq!(Inkling2KvMode::Q4.kv_row_bytes(128), 72);
+        assert_eq!(Inkling2KvMode::Q4.dtype(), DType::Raw);
+        assert_eq!(Inkling2KvMode::Q4.name(), "q4");
         assert!(Inkling2KvMode::F16.supports_fa2());
         assert!(!Inkling2KvMode::Q8.supports_fa2());
+        assert!(!Inkling2KvMode::Q4.supports_fa2());
     }
 
     #[test]
@@ -2708,6 +2740,9 @@ mod tests {
         let q8_per_slot = 8 * 2 * Inkling2KvMode::Q8.kv_row_bytes(128);
         let q8_kv = (8 * full_rows + 40 * swa_rows) as u64 * q8_per_slot as u64;
         assert_eq!(q8_kv, 659_554_304);
+        let q4_per_slot = 8 * 2 * Inkling2KvMode::Q4.kv_row_bytes(128);
+        let q4_kv = (8 * full_rows + 40 * swa_rows) as u64 * q4_per_slot as u64;
+        assert_eq!(q4_kv, 349_175_808);
         // conv: 48 visits x 6656 x 3 taps x 4 B.
         assert_eq!(48 * INKLING2_CONV_WIDTH * 3 * 4, 3_833_856);
     }
