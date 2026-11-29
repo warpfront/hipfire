@@ -908,6 +908,21 @@ fn scalar_prefill(
     Ok(())
 }
 
+/// The typed `max_seq` refusal of an eager one-row decode, the same one the
+/// graph and PM4 routes give ([`crate::decode_step::plan_decode_step`]):
+/// `pos + 1 <= max_seq`, checked before anything is submitted.
+fn check_decode_pos(bundle: &Inkling2Bundle, pos: usize) -> Result<(), String> {
+    if let Some(gs) = bundle.gpu_state.as_ref() {
+        if pos + 1 > gs.max_seq {
+            return Err(format!(
+                "inkling2 decode: pos {pos} beyond max_seq {}",
+                gs.max_seq
+            ));
+        }
+    }
+    Ok(())
+}
+
 /// One decode step: `token_id` at `pos` (the session cursor), host logits of
 /// the unpadded vocab. Runs the blocked body at one row when
 /// [`prefill_supported`] (the load's prefill routes: dense GEMV at M=1, routed
@@ -920,6 +935,7 @@ pub fn forward_decode_gpu(
     token_id: u32,
     pos: usize,
 ) -> Result<Vec<f32>, String> {
+    check_decode_pos(bundle, pos)?;
     let mut logits = Vec::new();
     forward_prefill_gpu(
         bundle,
@@ -986,6 +1002,7 @@ pub fn forward_decode_gpu_taps(
     pos: usize,
     taps: &GpuTensor,
 ) -> Result<Vec<f32>, String> {
+    check_decode_pos(bundle, pos)?;
     let mut logits = Vec::new();
     forward_prefill_gpu_taps(
         bundle,
