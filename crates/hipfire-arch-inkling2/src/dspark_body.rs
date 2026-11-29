@@ -47,7 +47,7 @@ use hipfire_dispatch::context::DispatchCtx;
 use hipfire_dispatch::families::gemm::{GemmFamily, GemmParams};
 use hipfire_dispatch::families::gemv::WeightRef;
 use hipfire_dispatch::types::{DispatchError, KernelKey};
-use hipfire_runtime::dspark_core::{DraftResult, DsparkCommittedBody, DsparkTapSchema};
+use hipfire_runtime::dspark_core::{DraftPick, DraftResult, DsparkCommittedBody, DsparkTapSchema};
 use hipfire_runtime::llama::{weight_gemm, weight_gemv, WeightTensor};
 use rayon::prelude::*;
 use rdna_compute::tensor_ops::{argmax_f32, ArgmaxF32};
@@ -1418,12 +1418,13 @@ impl DsparkCommittedBody for InklingDsparkBody {
         copy(gpu, x_head, 0, &self.s.h, 0, n)
     }
 
-    fn score_block(
+    fn score_block_with(
         &mut self,
         gpu: &mut Gpu,
         x_head: &GpuTensor,
         seed: u32,
         k: usize,
+        mut pick: Option<&mut DraftPick<'_>>,
     ) -> Result<DraftResult, String> {
         if k == 0 || k > K_MAX {
             return Err(format!("inkling dspark: k {k} outside 1..={K_MAX}"));
@@ -1509,7 +1510,8 @@ impl DsparkCommittedBody for InklingDsparkBody {
         // Product path: each step's argmax stays on the device (it is the next
         // step's previous id) and the window's ids are read back once. The host
         // path (oracle, and tracing) downloads every step's logits instead.
-        let host_pick = self.host_pick || self.trace_enabled;
+        // A sampled proposal reads each step's row on the host too.
+        let host_pick = self.host_pick || self.trace_enabled || pick.is_some();
         let mut tokens = Vec::with_capacity(k);
         let mut host = Vec::new();
         for step in 0..k {
@@ -1571,7 +1573,10 @@ impl DsparkCommittedBody for InklingDsparkBody {
                         .push(gpu.download_f32(&state).map_err(hip("trace state"))?);
                     trace.logits.push(host.clone());
                 }
-                tokens.push(argmax_first(&host));
+                tokens.push(match pick.as_mut() {
+                    Some(f) => f(step, &mut host)?,
+                    None => argmax_first(&host),
+                });
             } else {
                 argmax_f32(
                     gpu,

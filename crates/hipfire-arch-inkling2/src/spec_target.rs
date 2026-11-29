@@ -86,6 +86,26 @@ pub trait InklingTapForward {
         }
         Ok(last)
     }
+    /// [`Self::forward_row_taps`] returning the row's full logits (replacing
+    /// `logits`) instead of its greedy pick: the sampled verify builds its
+    /// target distribution from them. A forward that cannot say so refuses.
+    fn forward_row_taps_logits(
+        &mut self,
+        _gpu: &mut Gpu,
+        _token: u32,
+        _position: usize,
+        _taps: &GpuTensor,
+        _logits: &mut Vec<f32>,
+    ) -> Result<(), String> {
+        Err("inkling spec target: this forward exposes no per-row logits".into())
+    }
+    /// The full logits of the last row of the last [`Self::forward_block_taps`]
+    /// call that asked for its pick, once (taken): the sampled route draws the
+    /// first token from the prefill's last row. `None` when the forward kept
+    /// none (the greedy route never reads them).
+    fn take_last_logits(&mut self) -> Option<Vec<f32>> {
+        None
+    }
 }
 
 /// [`SpecTarget`] over an [`InklingTapForward`].
@@ -343,7 +363,7 @@ impl<F: InklingTapForward + 'static> SpecTarget for InklingSpecTarget<F> {
         }
         Ok(SpecAdvance::Ready {
             last_argmax: last,
-            last_logits: None,
+            last_logits: self.fwd.take_last_logits(),
         })
     }
 
@@ -388,6 +408,45 @@ impl<F: InklingTapForward + 'static> SpecTarget for InklingSpecTarget<F> {
         // Rows `0..consumed` are written: the anchor plus every accepted draft,
         // the only rows the committed binding reads.
         Ok((self.walk(gpu, block, position, s, hidden_gpu)?, true))
+    }
+
+    fn verify_row_logits(
+        &mut self,
+        gpu: &mut Gpu,
+        block: &[u32],
+        position: usize,
+        row: usize,
+        s: &mut dyn SpecScratch,
+        capture: &GpuTensor,
+        logits: &mut Vec<f32>,
+    ) -> Result<(), String> {
+        if row >= block.len() || capture.buf.size() < (row + 1) * TAP_ROW * 4 {
+            return Err("inkling spec target: verify row outside the block or capture".into());
+        }
+        let sc = scratch(s)?;
+        match (row, sc.pending) {
+            (0, None) => {}
+            (0, Some(_)) => {
+                return Err("inkling spec target: verify while another is uncommitted".into())
+            }
+            (r, Some((start, consumed))) if start == position && consumed == r => {}
+            (r, other) => {
+                return Err(format!(
+                    "inkling spec target: row {r} out of order (walk state {other:?})"
+                ))
+            }
+        }
+        self.check_position(position + row)?;
+        self.fwd.forward_row_taps_logits(
+            gpu,
+            block[row],
+            position + row,
+            &tap_view(capture, row),
+            logits,
+        )?;
+        self.position = position + row + 1;
+        sc.pending = Some((position, row + 1));
+        Ok(())
     }
 
     fn commit_prefix(
@@ -463,11 +522,16 @@ impl<F: InklingTapForward + 'static> SpecTarget for InklingSpecTarget<F> {
 /// logits, the rule plain AR applies at temperature 0 (`llama::argmax`).
 pub struct BundleTapForward {
     bundle: Box<Inkling2Bundle>,
+    /// The last prefill block's logits (see [`InklingTapForward::take_last_logits`]).
+    last_logits: Option<Vec<f32>>,
 }
 
 impl BundleTapForward {
     pub fn new(bundle: Box<Inkling2Bundle>) -> Self {
-        Self { bundle }
+        Self {
+            bundle,
+            last_logits: None,
+        }
     }
 
     pub fn into_bundle(self) -> Box<Inkling2Bundle> {
@@ -518,11 +582,29 @@ impl InklingTapForward for BundleTapForward {
             PrefillLogits::None
         };
         forward_prefill_gpu_taps(&mut self.bundle, gpu, tokens, position, want, taps)?;
-        Ok(if last_pick {
-            hipfire_runtime::llama::argmax(&logits)
+        if last_pick {
+            let pick = hipfire_runtime::llama::argmax(&logits);
+            self.last_logits = Some(logits);
+            Ok(pick)
         } else {
-            0
-        })
+            Ok(0)
+        }
+    }
+
+    fn forward_row_taps_logits(
+        &mut self,
+        gpu: &mut Gpu,
+        token: u32,
+        position: usize,
+        taps: &GpuTensor,
+        logits: &mut Vec<f32>,
+    ) -> Result<(), String> {
+        *logits = forward_decode_gpu_taps(&mut self.bundle, gpu, token, position, taps)?;
+        Ok(())
+    }
+
+    fn take_last_logits(&mut self) -> Option<Vec<f32>> {
+        self.last_logits.take()
     }
 }
 

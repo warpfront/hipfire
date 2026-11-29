@@ -6994,9 +6994,10 @@ pub fn generate_inkling(
 
     let t0 = Instant::now();
 
-    // Explicit paired-DSpark route (`--spec mtp` / `--spec dspark`): greedy,
-    // penalty-free turns only. Everything else on such a load runs the plain
-    // AR below, said on stderr.
+    // Explicit paired-DSpark route (`--spec mtp` / `--spec dspark`): greedy
+    // penalty-free turns, and sampled turns (law-equivalent to the AR below,
+    // not draw-equivalent). A penalized greedy turn runs the plain AR below,
+    // said on stderr.
     if inkling_spec_route(
         m,
         temp,
@@ -7016,6 +7017,18 @@ pub fn generate_inkling(
             frame_markers,
             tools,
             t0,
+            SpecRequestConfig {
+                temp,
+                top_p,
+                top_k,
+                min_p: min_p.unwrap_or(0.0),
+                rng_seed: u64::from(request_seed),
+                repeat_penalty,
+                repeat_window,
+                presence_penalty,
+                frequency_penalty,
+                ..SpecRequestConfig::default()
+            },
         );
         return;
     }
@@ -7313,17 +7326,21 @@ fn inkling_finish_turn(
 /// Why a turn on a draft-attached Inkling load runs plain AR instead of the
 /// DSpark route (`None`: it runs DSpark). The greedy interleaved verify
 /// reproduces exactly the AR sampler's argmax at temperature 0 with no repeat /
-/// presence / frequency penalty (a penalty would move the argmax); a sampled
-/// turn needs the rejection verify, which is not wired.
+/// presence / frequency penalty (a penalty would move the argmax), so a
+/// penalized greedy turn stays on AR. A sampled turn (temperature > 0) runs the
+/// rejection verify under the request's own policy, penalties included, when
+/// the attached draft verifies sampled turns (`sampled_draft`).
 fn inkling_spec_ar_reason(
     temp: f32,
     repeat_penalty: f32,
     repeat_window: usize,
     presence_penalty: f32,
     frequency_penalty: f32,
+    sampled_draft: bool,
 ) -> Option<&'static str> {
     if temp > 0.0 {
-        return Some("temperature > 0 (the sampled DSpark verify is not wired)");
+        return (!sampled_draft)
+            .then_some("temperature > 0 (the attached draft does not verify sampled turns)");
     }
     let cfg = SpecRequestConfig {
         repeat_penalty,
@@ -7333,7 +7350,7 @@ fn inkling_spec_ar_reason(
         ..SpecRequestConfig::default()
     };
     cfg.penalties_active().then_some(
-        "repeat/presence/frequency penalties (the greedy DSpark verify reproduces the unpenalized argmax only)",
+        "repeat/presence/frequency penalties at temperature 0 (the greedy DSpark verify reproduces the unpenalized argmax only)",
     )
 }
 
@@ -7348,15 +7365,16 @@ fn inkling_spec_route(
     presence_penalty: f32,
     frequency_penalty: f32,
 ) -> bool {
-    if m.speculator.is_none() {
+    let Some(spec) = m.speculator.as_ref() else {
         return false;
-    }
+    };
     match inkling_spec_ar_reason(
         temp,
         repeat_penalty,
         repeat_window,
         presence_penalty,
         frequency_penalty,
+        !spec.requires_greedy(),
     ) {
         None => true,
         Some(reason) => {
@@ -7374,18 +7392,28 @@ mod inkling_spec_route_tests {
 
     #[test]
     fn greedy_neutral_turn_takes_the_dspark_route() {
-        assert_eq!(inkling_spec_ar_reason(0.0, 1.0, 64, 0.0, 0.0), None);
+        assert_eq!(inkling_spec_ar_reason(0.0, 1.0, 64, 0.0, 0.0, true), None);
         // A repeat window with every penalty neutral moves nothing.
-        assert_eq!(inkling_spec_ar_reason(0.0, 1.0, 0, 0.0, 0.0), None);
+        assert_eq!(inkling_spec_ar_reason(0.0, 1.0, 0, 0.0, 0.0, true), None);
         // A penalty with no window is inactive (the AR sampler skips it).
-        assert_eq!(inkling_spec_ar_reason(0.0, 1.3, 0, 0.5, 0.5), None);
+        assert_eq!(inkling_spec_ar_reason(0.0, 1.3, 0, 0.5, 0.5, true), None);
     }
 
     #[test]
-    fn sampled_turn_stays_on_ar() {
-        assert!(inkling_spec_ar_reason(0.7, 1.0, 64, 0.0, 0.0)
+    fn sampled_turn_takes_the_dspark_route_with_a_sampling_draft() {
+        assert_eq!(inkling_spec_ar_reason(0.7, 1.0, 64, 0.0, 0.0, true), None);
+        assert_eq!(
+            inkling_spec_ar_reason(f32::MIN_POSITIVE, 1.0, 64, 0.0, 0.0, true),
+            None
+        );
+        // The sampled verify applies the request's penalties as AR does.
+        assert_eq!(inkling_spec_ar_reason(0.7, 1.1, 64, 0.5, 0.2, true), None);
+    }
+
+    #[test]
+    fn sampled_turn_stays_on_ar_without_a_sampling_draft() {
+        assert!(inkling_spec_ar_reason(0.7, 1.0, 64, 0.0, 0.0, false)
             .is_some_and(|r| r.contains("temperature")));
-        assert!(inkling_spec_ar_reason(f32::MIN_POSITIVE, 1.0, 64, 0.0, 0.0).is_some());
     }
 
     #[test]
@@ -7396,7 +7424,7 @@ mod inkling_spec_route_tests {
             (1.0, 64, 0.0, 0.2),
         ] {
             assert!(
-                inkling_spec_ar_reason(0.0, rp, rw, pp, fp)
+                inkling_spec_ar_reason(0.0, rp, rw, pp, fp, true)
                     .is_some_and(|r| r.contains("penalties")),
                 "rp={rp} rw={rw} pp={pp} fp={fp}"
             );
@@ -7436,11 +7464,13 @@ enum InklingSpecEnd {
 /// loop emits a sampled one (abort polled before and after each token, the
 /// length budget checked before each, EOS ends the turn unemitted). The window
 /// is interleaved: the target forwards one committed row per emitted token and
-/// stops at the first rejected draft, so no speculative row is ever committed
-/// and the emitted ids are the AR ids. The turn ends with the terminal settle
-/// the Qwen loop runs: the repaired window prefix or the one pending token
-/// flushed (`on_forced_advance`), or a reset when the stop consumed a row AR
-/// would not have. Not entered for a sampled or penalized turn
+/// stops at the first rejected draft, so no speculative row is ever committed.
+/// Greedy, the emitted ids are the AR ids. Sampled (`request.temp > 0`), the
+/// rejection verify makes the emitted stream law-equivalent to AR's, not
+/// seed-equivalent (a different RNG consumes the draws). The turn ends with the
+/// terminal settle the Qwen loop runs: the repaired window prefix or the one
+/// pending token flushed (`on_forced_advance`), or a reset when the stop
+/// consumed a row AR would not have. Not entered for a penalized greedy turn
 /// ([`inkling_spec_route`]).
 #[allow(clippy::too_many_arguments)]
 fn generate_inkling_spec(
@@ -7454,6 +7484,7 @@ fn generate_inkling_spec(
     frame_markers: hipfire_runtime::emit_text::MessageFrameMarkers,
     tools: Option<&[serde_json::Value]>,
     t0: Instant,
+    request: SpecRequestConfig,
 ) {
     let prompt_len = prompt_ids.len();
     let mut frames = match tools.filter(|t| !t.is_empty()) {
@@ -7500,6 +7531,7 @@ fn generate_inkling_spec(
             &mut frames,
             &mut frame_events,
             t0,
+            request,
         )
     };
     match end {
@@ -7526,7 +7558,8 @@ fn generate_inkling_spec(
             // Served-route proof of this turn (stderr, one line): the draft
             // mechanism that ran and what its windows did.
             eprintln!(
-                "[inkling2] turn decode route: speculation route=mtp mechanism=dspark interleaved-greedy steps={generated} windows={windows} proposed={proposed} accepted={accepted} tau={:.3} settle={settle}",
+                "[inkling2] turn decode route: speculation route=mtp mechanism=dspark interleaved-{} steps={generated} windows={windows} proposed={proposed} accepted={accepted} tau={:.3} settle={settle}",
+                if request.temp > 0.0 { "sampled" } else { "greedy" },
                 if windows > 0 {
                     (accepted + windows) as f64 / windows as f64
                 } else {
@@ -7591,6 +7624,7 @@ fn inkling_spec_decode(
     frames: &mut hipfire_runtime::emit_text::MessageFrameRouter,
     frame_events: &mut Vec<hipfire_runtime::emit_text::ThinkRouteEvent>,
     t0: Instant,
+    request: SpecRequestConfig,
 ) -> InklingSpecEnd {
     let prompt_len = prompt_ids.len();
     let mut guard = match carrier.spec_target_guard(state) {
@@ -7601,9 +7635,10 @@ fn inkling_spec_decode(
         Ok(slot) => slot,
         Err(e) => return InklingSpecEnd::Failed(format!("inkling2 speculation: {e}")),
     };
-    // Greedy: the verify reads no sampling field, but the contract is
-    // installed once per request like every speculator route.
-    spec.configure_request(SpecRequestConfig::default());
+    // Greedy: the verify reads no sampling field. A sampled turn carries the
+    // whole request contract (temperature, truncation, penalties, seed). Either
+    // way it is installed once per request like every speculator route.
+    spec.configure_request(request);
 
     // Cold prefill: the speculator resets the target and the draft context,
     // runs the load's blocked prefill with the taps captured and returns the
