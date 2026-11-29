@@ -478,7 +478,7 @@ fn run_positions_on(
     cont_len: usize,
 ) {
     let (mut gpu, mut b) = (gpu_in, b_in);
-    let toks = tokens(MAX_SEQ + 64);
+    let toks = tokens((positions.iter().max().copied().unwrap_or(0) + ROWS + 64).max(MAX_SEQ + 64));
     let mut win = new_win(&b, &mut gpu);
     println!("arch {} journal arena {} KiB", gpu.arch, win.bytes() / 1024);
     let mut fails: Vec<String> = Vec::new();
@@ -821,6 +821,18 @@ fn window_swa_ring_edge() {
 fn window_second_wrap_2046() {
     // Rows 2046..2053 cross the second ring wrap at 2048.
     run_positions(&[2046], &[2046], 8);
+}
+
+#[test]
+#[ignore = "needs the typed-XTS Inkling-2 artifact + gfx1201/gfx1100/gfx1151"]
+fn window_cross_8192() {
+    // The tau guard at position 8192 is gone: every window start 8188..=8199
+    // (rows 8188..8206 straddle 8192), all (N, keep), abort, double shrink,
+    // two rejected tails at 8188, rows/taps/state bitwise vs fresh one-row C1.
+    let mut gpu = Gpu::init().expect("gpu");
+    let mut b = load(&mut gpu, 8192 + 128);
+    let ps: Vec<usize> = (8188..=8199).collect();
+    run_positions_on(&mut gpu, &mut b, &ps, &[8188], 8);
 }
 
 #[test]
