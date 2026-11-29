@@ -608,8 +608,7 @@ impl InklingTapForward for BundleTapForward {
         taps: &GpuTensor,
         logits: &mut Vec<f32>,
     ) -> Result<(), String> {
-        *logits = forward_decode_gpu_taps(&mut self.bundle, gpu, token, position, taps)?;
-        Ok(())
+        forward_plain_ar_gpu_taps(&mut self.bundle, gpu, token, position, logits, taps)
     }
 
     fn take_last_logits(&mut self) -> Option<Vec<f32>> {

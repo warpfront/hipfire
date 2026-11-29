@@ -419,7 +419,6 @@ impl VerifyWindow {
                 self.max_rows
             ));
         }
-        let cfg = bundle.config.clone();
         let gs = Self::gs(bundle)?;
         if gs.verify_open {
             return Err("inkling2 verify window: another window owns this state".into());
@@ -438,12 +437,6 @@ impl VerifyWindow {
                 "inkling2 verify window: rows {position}..{} exceed the {}-row cache",
                 position + n,
                 gs.max_seq
-            ));
-        }
-        if !cfg.gpu_full_tau_supported(position + n - 1) {
-            return Err(format!(
-                "inkling2 verify window: full-layer tau at pos {} unimplemented",
-                position + n - 1
             ));
         }
         self.snapshot_conv(gpu, gs, 0)?;
