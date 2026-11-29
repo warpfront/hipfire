@@ -18,6 +18,8 @@
 //! * `HIPFIRE_QWEN4_DEV_EXPECT_REFUSAL` - (refusal test only) substring the
 //!   `attach_mtp` error must contain.
 //! * `RUST_MIN_STACK=33554432` - test thread stack for a debug Flash-Next load.
+//! * The attach-capacity tests use the headed Flash-Next fixture. The late
+//!   forward refusal requires full attention to reach the RoPE check.
 //!
 //! MTP input path: DIRECT. S0 step 0 conditions the head on the reference
 //! trunk's pre-final-mixer streams (`mtp.in.backbone_multi_stream`, rows for
@@ -37,6 +39,12 @@
 
 use hipfire_arch_qwen4::artifact::admit_hfqm_artifact_on;
 use hipfire_arch_qwen4::bundle::Qwen4Bundle;
+use hipfire_arch_qwen4::config::{Qwen4Profile, Qwen4SyntheticProfile};
+use hipfire_arch_qwen4::ep_reserve::{
+    plan_ep_reserve, EpRankGeometry, EpReserveCapacity, EpReserveForwardPlan,
+};
+use hipfire_arch_qwen4::gpu_forward::Qwen4ForwardScratchMode;
+use hipfire_arch_qwen4::state::Qwen4State;
 use hipfire_arch_qwen4::Qwen4KvBackend;
 use hipfire_runtime::device_mesh::DeviceMesh;
 use hipfire_runtime::hfq::{HfqFile, HfqModelSource};
@@ -45,6 +53,7 @@ use hipfire_runtime::weight_store::{fulfill_manifest_from_payloads, WeightOrigin
 use rdna_compute::Gpu;
 use serde_json::{json, Map, Value};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 const ARTIFACT_ENV: &str = "HIPFIRE_QWEN4_DEV_ARTIFACT";
 const REF_ENV: &str = "HIPFIRE_QWEN4_DEV_MTP_REF";
@@ -482,12 +491,53 @@ impl Drop for Report {
 #[ignore = "needs a HIP GPU and HIPFIRE_QWEN4_DEV_ARTIFACT with an MTP head"]
 fn dev_mtp_attach_uses_allocated_trunk_capacity() {
     let mut loaded = load_dev(false).unwrap_or_else(|error| panic!("load: {error}"));
+    let config = &loaded.bundle.config;
+    let mode = Qwen4ForwardScratchMode::Full;
+    let forward = EpReserveForwardPlan::from_config_for_shard(config, mode, 0, true)
+        .expect("plan both shard ranks");
+    let geometry = EpRankGeometry::flash_next(config, 2).expect("Flash-Next EP geometry");
+    let capacity = EpReserveCapacity {
+        free_per_rank: vec![33 * geometry.layer_bytes().unwrap(); 2],
+        non_expert_bytes: 0,
+        reserve_bytes: 0,
+        lane_bytes: 0,
+        host_budget_bytes: 64 << 30,
+        min_resident_layers: 33,
+    };
+    let plan = plan_ep_reserve(&forward, &geometry, &capacity).expect("EP reserve plan");
+    let mut local = config
+        .trunk_shard_local(0, 2)
+        .expect("local shard geometry");
+    local.indexer_compress_ratio = usize::MAX;
+    let original_config = std::mem::replace(&mut loaded.bundle.config, local);
+    let error = loaded
+        .bundle
+        .attach_forward_ep_reserve(&mut loaded.gpu, forward.prompt_rows, mode, Arc::new(plan))
+        .expect_err("compression must be checked before sizing the EP shard");
+    assert!(error.to_string().contains("QSA compression"), "{error}");
+    loaded.bundle.config = original_config;
+
     let ratio = loaded.bundle.config.indexer_compress_ratio;
-    loaded.bundle.config.indexer_compress_ratio = if ratio == 1 { 2 } else { 1 };
+    let other_ratio = if ratio == 1 { 2 } else { 1 };
+    let mut other_config = loaded.bundle.config.clone();
+    other_config.profile = Qwen4Profile::Synthetic(Qwen4SyntheticProfile {
+        id: "selector-test".into(),
+        equation_source: other_config.profile.equation_source(),
+    });
+    other_config.indexer_compress_ratio = other_ratio;
+    let replacement = Qwen4State::new(
+        &mut loaded.gpu,
+        &other_config,
+        loaded.max_seq,
+        loaded.bundle.state_format(),
+    )
+    .expect("allocate trunk state with a different compression ratio");
+    let original = std::mem::replace(&mut loaded.bundle.state, replacement);
+    loaded.bundle.config.indexer_compress_ratio = other_ratio;
     let head_error = loaded
         .bundle
         .attach_mtp(&mut loaded.gpu, loaded.max_seq)
-        .expect_err("the head and trunk must agree on QSA compression");
+        .expect_err("the head cannot change the assembly ratio");
     assert!(
         head_error.to_string().contains("QSA compression"),
         "{head_error}"
@@ -495,15 +545,27 @@ fn dev_mtp_attach_uses_allocated_trunk_capacity() {
     let forward_error = loaded
         .bundle
         .attach_forward(&mut loaded.gpu, loaded.max_seq, loaded.scratch_mode)
-        .expect_err("the forward and trunk must agree on QSA compression");
+        .expect_err("the forward cannot change the assembly ratio");
     assert!(
         forward_error.to_string().contains("QSA compression"),
         "{forward_error}"
     );
     loaded.bundle.config.indexer_compress_ratio = ratio;
+    let replacement = std::mem::replace(&mut loaded.bundle.state, original);
+    replacement
+        .free_gpu(&mut loaded.gpu)
+        .expect("free state with the different compression ratio");
+
+    loaded.bundle.config.mtp_head = Some(Box::new(other_config));
+    let error = loaded
+        .bundle
+        .attach_mtp(&mut loaded.gpu, loaded.max_seq)
+        .expect_err("a separate head config must also match the assembly ratio");
+    assert!(error.to_string().contains("QSA compression"), "{error}");
+    loaded.bundle.config.mtp_head = None;
 
     let smaller = loaded.max_seq / 2;
-    let mut replacement = hipfire_arch_qwen4::state::Qwen4State::new(
+    let mut replacement = Qwen4State::new(
         &mut loaded.gpu,
         &loaded.bundle.config,
         smaller,
@@ -546,8 +608,12 @@ fn dev_mtp_attach_uses_allocated_trunk_capacity() {
 #[ignore = "needs a HIP GPU and HIPFIRE_QWEN4_DEV_ARTIFACT with an MTP head"]
 fn dev_mtp_attach_after_failed_forward() {
     let mut loaded = load_dev(false).unwrap_or_else(|error| panic!("load: {error}"));
+    assert!(
+        loaded.bundle.config.n_full_layers() > 0,
+        "the late RoPE refusal requires a full-attention layer"
+    );
     let smaller = loaded.max_seq / 2;
-    let replacement = hipfire_arch_qwen4::state::Qwen4State::new(
+    let replacement = Qwen4State::new(
         &mut loaded.gpu,
         &loaded.bundle.config,
         smaller,

@@ -1840,6 +1840,7 @@ impl Qwen4Bundle {
                 "Qwen4 forward chunk capacity is zero".to_string(),
             ));
         }
+        self.require_selector_compression()?;
         // A chunk's PLE prefetch is one row-store request: the staging sized
         // at assembly bounds it.  A profile without PLE has no row store.
         let ple_rows_cap = match (&self.ple, &self.config.ple) {
@@ -2433,7 +2434,6 @@ impl Qwen4Bundle {
     }
 
     fn reserve_selector_scratch(&self, gpu: &mut Gpu) -> Result<usize, BundleError> {
-        self.require_selector_compression()?;
         let limit = self.state.allocated_max_seq();
         if let Some(mtp) = &self.mtp {
             Self::require_mtp_context_fits(mtp.context_capacity(), limit)?;
@@ -7672,6 +7672,7 @@ impl Qwen4Bundle {
         mode: Qwen4ForwardScratchMode,
         plan: std::sync::Arc<crate::ep_reserve::EpReservePlan>,
     ) -> Result<(), BundleError> {
+        self.require_selector_compression()?;
         let fail = |message: String| BundleError::Forward(format!("EP reserve attach: {message}"));
         // A trunk-shard rank builds its scratch from its rank-local config while the shared
         // plan is the root-wise maximum of the ranks' own plans: this rank's roots must fit
