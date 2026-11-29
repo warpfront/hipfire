@@ -221,6 +221,15 @@ impl Inkling2Config {
             n_layers_per_attn_res_block,
         };
         loop_cfg.validate()?;
+        // Full-attention τ: a zero floor or non-finite alpha has no defined
+        // scale (and the per-load GPU table would be garbage); refuse the load.
+        let log_floor = num(t, "log_scaling_n_floor")?;
+        let log_alpha = fnum(t, "log_scaling_alpha")?;
+        if log_floor == 0 || log_floor > u32::MAX as usize || !log_alpha.is_finite() {
+            return Err(format!(
+                "inkling2: invalid log scaling floor {log_floor} / alpha {log_alpha}"
+            ));
+        }
         Ok(Self {
             n_phys,
             n_embd: num(t, "hidden_size")?,
@@ -234,8 +243,8 @@ impl Inkling2Config {
             n_extent: num(t, "rel_extent")?,
             qk_clip: fnum(t, "qk_l2_clip_threshold")?,
             rel_clip: fnum(t, "rel_l2_clip_threshold")?,
-            log_floor: num(t, "log_scaling_n_floor")?,
-            log_alpha: fnum(t, "log_scaling_alpha")?,
+            log_floor,
+            log_alpha,
             conv_kernel: num(t, "sconv_kernel_size")?,
             attn_res_block: n_layers_per_attn_res_block,
             softcap: fnum(t, "final_logit_softcapping")?,
@@ -258,31 +267,7 @@ impl Inkling2Config {
     pub fn full_attention_tau(&self, pos: usize) -> f32 {
         crate::oracle::tau(pos, self.log_floor, self.log_alpha)
     }
-
-    /// Whether the GPU forward executes a full-attention visit at `pos`: it
-    /// implements only unit τ and refuses the step otherwise (a NaN τ from a
-    /// degenerate config refuses too).
-    pub fn gpu_full_tau_supported(&self, pos: usize) -> bool {
-        (self.full_attention_tau(pos) - 1.0).abs() <= GPU_UNIT_TAU_TOLERANCE
-    }
-
-    /// Positions the GPU forward can execute below `bound`: the first
-    /// position whose full-attention visit [`Self::gpu_full_tau_supported`]
-    /// refuses, or `bound` when none does (or no layer is full-attention).
-    /// Independent of KV capacity and of the upstream trained window.
-    pub fn gpu_position_limit(&self, bound: usize) -> usize {
-        if self.swa_layers.iter().all(|&swa| swa) {
-            return bound;
-        }
-        // τ is exactly 1 below `log_floor`, so the scan starts there.
-        (self.log_floor.min(bound)..bound)
-            .find(|&pos| !self.gpu_full_tau_supported(pos))
-            .unwrap_or(bound)
-    }
 }
-
-/// Largest |τ − 1| the GPU forward treats as unit full-attention scaling.
-const GPU_UNIT_TAU_TOLERANCE: f32 = 1e-7;
 
 #[cfg(test)]
 mod tests {
@@ -404,27 +389,23 @@ mod tests {
     }
 
     #[test]
-    fn gpu_position_limit_is_the_first_non_unit_tau_position() {
-        let mut cfg = Inkling2Config::from_metadata_json(crate::TEST_METADATA).unwrap();
-        // Mini: floor 8192, alpha 0.1 — positions 0..=8191 run, 8192 refuses.
-        assert!(cfg.gpu_full_tau_supported(8191));
-        assert!(!cfg.gpu_full_tau_supported(8192));
+    fn tau_matches_the_plan_values_and_invalid_scaling_is_refused() {
+        let cfg = Inkling2Config::from_metadata_json(crate::TEST_METADATA).unwrap();
         assert_eq!(cfg.full_attention_tau(8191), 1.0);
-        assert_eq!(cfg.gpu_position_limit(32768), 8192);
-        // A smaller bound (KV capacity) is never exceeded.
-        assert_eq!(cfg.gpu_position_limit(8192), 8192);
-        assert_eq!(cfg.gpu_position_limit(4096), 4096);
-        // Tracks the config, not a constant.
-        cfg.log_floor = 1000;
-        assert_eq!(cfg.gpu_position_limit(32768), 1000);
-        // alpha so small that f32 τ rounds to 1 for a few rows past floor.
-        cfg.log_alpha = 1e-5;
-        let limit = cfg.gpu_position_limit(32768);
-        assert!(limit > 1000 && limit < 32768, "{limit}");
-        assert!(!cfg.gpu_full_tau_supported(limit));
-        assert!((0..limit).all(|pos| cfg.gpu_full_tau_supported(pos)));
-        // No full-attention layer: τ never gates.
-        cfg.swa_layers.iter_mut().for_each(|swa| *swa = true);
-        assert_eq!(cfg.gpu_position_limit(32768), 32768);
+        for (p, want) in [
+            (8192usize, 1.0000121593f64),
+            (8193, 1.0000244379),
+            (16383, 1.0693147182),
+            (32767, 1.1386294365),
+            (131071, 1.2772588730),
+            (1048575, 1.4852030277),
+        ] {
+            let got = cfg.full_attention_tau(p) as f64;
+            assert!((got - want).abs() < 1e-7, "τ({p}) {got} vs {want}");
+        }
+        let bad = crate::TEST_METADATA
+            .replace("\"log_scaling_n_floor\":8192", "\"log_scaling_n_floor\":0");
+        assert_ne!(bad, crate::TEST_METADATA);
+        assert!(Inkling2Config::from_metadata_json(&bad).is_err());
     }
 }

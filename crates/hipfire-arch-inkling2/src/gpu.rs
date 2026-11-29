@@ -1211,6 +1211,30 @@ pub struct Inkling2GpuState {
     pub decode_serve: Option<crate::decode_serve::DecodeServe>,
 }
 
+/// Device memory a load keeps free past its KV state for the blocked-prefill
+/// scratch (its rung adapts to what is left), the decode arena, replay and the
+/// pool high water.
+pub const INKLING2_STATE_RESERVE_BYTES: u64 = 3 << 29;
+
+/// Device bytes of the per-visit state at `max_seq`: K+V of every visit
+/// (global visits `max_seq` rows, SWA rings `min(max_seq, 1024)`), conv
+/// states and the τ table, in u64.
+pub fn kv_state_bytes(cfg: &Inkling2Config, max_seq: usize) -> u64 {
+    let row = 2 * (cfg.n_head_kv * cfg.head_dim) as u64 * INKLING2_KV_DTYPE.size() as u64;
+    let rows: u64 = (0..cfg.loop_cfg.n_slot())
+        .map(|v| {
+            if cfg.swa_layers[cfg.loop_cfg.layer_phys(v)] {
+                max_seq.min(SWA_WINDOW_ROWS) as u64
+            } else {
+                max_seq as u64
+            }
+        })
+        .sum();
+    let conv = (cfg.loop_cfg.n_slot() * (cfg.conv_kernel - 1) * INKLING2_CONV_WIDTH * 4) as u64;
+    let tau = max_seq.saturating_sub(cfg.log_floor) as u64 * 4;
+    rows * row + conv + tau
+}
+
 impl Inkling2GpuState {
     /// Allocate per-visit state. `max_seq` comes from `LoadCtx` (never a
     /// silent default): full visits keep `max_seq` rows, SWA visits keep
@@ -1229,6 +1253,36 @@ impl Inkling2GpuState {
         let n_slot = cfg.loop_cfg.n_slot();
         let n_kv = cfg.n_head_kv;
         let hd = cfg.head_dim;
+        // Admission before any allocation: the whole KV (8 global visits of
+        // `max_seq` rows, SWA rings of min(max_seq, 1024)) plus the τ table
+        // must fit the device's free memory with the working reserve left for
+        // prefill scratch, the decode arena and the pool. Refused with the
+        // requested and reachable rows instead of failing mid-allocation.
+        let need = kv_state_bytes(cfg, max_seq);
+        if let Ok((free, _)) = gpu.device_mem_info() {
+            // Pool-parked buffers count as used to HIP but are returned to
+            // it before any allocation fails: they are free for this state.
+            let free = free as u64 + gpu.pool_parked_bytes() as u64;
+            let budget = free.saturating_sub(INKLING2_STATE_RESERVE_BYTES);
+            if need > budget {
+                // Bytes grow with rows: binary search the largest fit.
+                let (mut lo, mut hi) = (0usize, max_seq);
+                while lo < hi {
+                    let mid = lo + (hi - lo).div_ceil(2);
+                    if kv_state_bytes(cfg, mid) <= budget {
+                        lo = mid;
+                    } else {
+                        hi = mid - 1;
+                    }
+                }
+                return Err(format!(
+                    "inkling2: max_seq {max_seq} needs {} MiB of KV state, over the {} MiB free after weights less the {} MiB working reserve; this device admits max_seq <= {lo}",
+                    need >> 20,
+                    budget >> 20,
+                    INKLING2_STATE_RESERVE_BYTES >> 20
+                ));
+            }
+        }
         let mut k_cache = Vec::with_capacity(n_slot);
         let mut v_cache = Vec::with_capacity(n_slot);
         let mut conv = Vec::with_capacity(n_slot);

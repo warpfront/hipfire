@@ -6651,31 +6651,12 @@ pub fn generate_lfm2moe(
 /// Context admission for one Inkling request, as the `context_length`
 /// refusal message (`None` = admitted). The decode loop forwards every
 /// budgeted token, the last included, so positions `0..prompt + max_tokens`
-/// must fit both the allocated KV `capacity` and the GPU forward's
-/// `position_limit` (`Inkling2Config::gpu_position_limit`). The limit wins
-/// when both are exceeded, since a larger `max_seq` cannot raise it.
-fn inkling_context_refusal(
-    prompt: usize,
-    max_tokens: usize,
-    capacity: usize,
-    position_limit: usize,
-) -> Option<String> {
+/// must fit the load's admitted `capacity` (the GPU state's `max_seq`; the
+/// forward runs every position below it, full-attention τ included).
+fn inkling_context_refusal(prompt: usize, max_tokens: usize, capacity: usize) -> Option<String> {
     // saturating_add: an adversarially huge max_tokens must not wrap usize
-    // and slip under either limit.
+    // and slip under the capacity.
     let needed = prompt.saturating_add(max_tokens);
-    if needed > position_limit {
-        let action = if prompt < position_limit {
-            format!(
-                "lower max_tokens to at most {} or shorten the prompt",
-                position_limit - prompt
-            )
-        } else {
-            format!("shorten the prompt below {position_limit} tokens")
-        };
-        return Some(format!(
-            "prompt exceeds executable context: prompt={prompt} + max_tokens={max_tokens} > position_limit={position_limit} (the inkling2 GPU forward implements full-attention log scaling only below position {position_limit}, whatever max_seq; capacity={capacity}) — {action}"
-        ));
-    }
     (needed > capacity).then(|| {
         format!("prompt exceeds context capacity: prompt={prompt} + max_tokens={max_tokens} > capacity={capacity} — reload model with a larger max_seq")
     })
@@ -6686,60 +6667,32 @@ mod inkling_context_refusal_tests {
     use super::inkling_context_refusal;
 
     #[test]
-    fn admits_exactly_up_to_the_tighter_limit() {
+    fn admits_exactly_up_to_the_capacity() {
         // Positions 0..prompt+max_tokens are forwarded, so equality fits.
-        assert_eq!(inkling_context_refusal(4000, 96, 4096, 8192), None);
-        assert_eq!(inkling_context_refusal(8064, 128, 8448, 8192), None);
-        assert_eq!(inkling_context_refusal(1, 0, 1, 8192), None);
+        assert_eq!(inkling_context_refusal(4000, 96, 4096), None);
+        // Past the old unit-τ limit (8192) with room in the KV.
+        assert_eq!(inkling_context_refusal(8064, 384, 8448), None);
+        assert_eq!(inkling_context_refusal(1_048_000, 576, 1_048_576), None);
+        assert_eq!(inkling_context_refusal(1, 0, 1), None);
     }
 
     #[test]
     fn capacity_refusal_keeps_the_counted_message() {
-        let msg = inkling_context_refusal(4001, 96, 4096, 8192).unwrap();
+        let msg = inkling_context_refusal(4001, 96, 4096).unwrap();
         assert_eq!(
             msg,
             "prompt exceeds context capacity: prompt=4001 + max_tokens=96 > capacity=4096 — reload model with a larger max_seq"
         );
-    }
-
-    #[test]
-    fn position_limit_refuses_whatever_the_capacity() {
-        // One row past the limit, with room in the KV.
-        let msg = inkling_context_refusal(8065, 128, 8448, 8192).unwrap();
-        assert!(
-            msg.starts_with(
-                "prompt exceeds executable context: prompt=8065 + max_tokens=128 > position_limit=8192 "
-            ),
-            "{msg}"
-        );
-        assert!(msg.contains("capacity=8448"), "{msg}");
-        assert!(
-            msg.ends_with("lower max_tokens to at most 127 or shorten the prompt"),
-            "{msg}"
-        );
-        // Both exceeded (9k prompt at the 4096 default load): reloading with
-        // a larger max_seq cannot help, so the limit names the action.
-        let msg = inkling_context_refusal(9000, 128, 4096, 8192).unwrap();
-        assert!(
-            msg.contains("prompt=9000 + max_tokens=128 > position_limit=8192"),
-            "{msg}"
-        );
-        assert!(
-            msg.ends_with("shorten the prompt below 8192 tokens"),
-            "{msg}"
-        );
-        // A full-limit prompt cannot decode even one token.
-        let msg = inkling_context_refusal(8192, 1, 8448, 8192).unwrap();
-        assert!(
-            msg.ends_with("shorten the prompt below 8192 tokens"),
-            "{msg}"
-        );
+        // One row past the capacity, and a full-capacity prompt that cannot
+        // decode one token.
+        assert!(inkling_context_refusal(8065, 384, 8448).is_some());
+        assert!(inkling_context_refusal(8448, 1, 8448).is_some());
     }
 
     #[test]
     fn huge_max_tokens_does_not_wrap() {
-        let msg = inkling_context_refusal(10, usize::MAX, 4096, 8192).unwrap();
-        assert!(msg.contains("position_limit=8192"), "{msg}");
+        let msg = inkling_context_refusal(10, usize::MAX, 4096).unwrap();
+        assert!(msg.contains("capacity=4096"), "{msg}");
     }
 }
 
@@ -7002,21 +6955,14 @@ pub fn generate_inkling(
     let eos_tok = m.inkling2().unwrap().eos_tok;
     // Admission before any state change: the KV row budget lives in the GPU
     // session state (sized from `max_seq` at load; full visits fail closed
-    // past it), and the GPU forward refuses full-attention visits past the
-    // config's unit-τ range independently of capacity. Refuse here, with
-    // counts, instead of partway through prefill or decode.
-    let (cap, position_limit) = {
+    // past it) and is the one context authority. Refuse here, with counts,
+    // instead of partway through prefill or decode.
+    let cap = {
         let b = m.inkling2().unwrap();
-        let cap = b.gpu_state.as_ref().map(|s| s.max_seq).unwrap_or(m.max_seq);
-        (
-            cap,
-            b.config.gpu_position_limit(inkling2::INKLING2_MAX_CONTEXT),
-        )
+        b.gpu_state.as_ref().map(|s| s.max_seq).unwrap_or(m.max_seq)
     };
-    let max_tokens = fit_max_tokens(max_tokens, prompt_ids.len(), cap.min(position_limit));
-    if let Some(refusal) =
-        inkling_context_refusal(prompt_ids.len(), max_tokens, cap, position_limit)
-    {
+    let max_tokens = fit_max_tokens(max_tokens, prompt_ids.len(), cap);
+    if let Some(refusal) = inkling_context_refusal(prompt_ids.len(), max_tokens, cap) {
         emit_active_attempt_error(stdout, Some(id), &refusal, "context_length", false, false);
         let _ = stdout.flush();
         return;

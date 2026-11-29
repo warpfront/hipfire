@@ -28,7 +28,7 @@ pub mod weights;
 
 pub use arch::Inkling2;
 pub use arch_model::{Inkling2Bundle, Inkling2State};
-pub use carrier::{load_inkling2_bundle, INKLING2_MAX_CONTEXT};
+pub use carrier::{load_inkling2_bundle, INKLING2_MAX_CONTEXT, INKLING2_NATIVE_CONTEXT};
 pub use config::{LoopConfig, ARCH_ID, MTP_SIDECAR_ARCH_ID};
 pub use decode_serve::{
     admit_row, forward_plain_ar_gpu, gfx1151_unpinned_eager, release_decode_graph,

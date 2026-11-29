@@ -12,8 +12,15 @@ use crate::arch_model::{Inkling2Bundle, Inkling2State};
 use hipfire_runtime::arch::Architecture;
 use hipfire_runtime::loader_api::{LoadCtx, ModelSource};
 
-/// Admitted context window. Matches the loader's omitted-`max_seq` default.
+/// Context of a load that omits `max_seq` (the loader's default). Not a cap:
+/// an explicit `max_seq` up to [`INKLING2_NATIVE_CONTEXT`] is admitted when the
+/// device holds its KV ([`crate::gpu::Inkling2GpuState::new_with_max_seq`]).
 pub const INKLING2_MAX_CONTEXT: usize = 32768;
+
+/// Native context of Inkling-2-Mini (`text_config.model_max_length` of the
+/// pinned source, `mtp_config.max_position_embeddings`): the largest
+/// `max_seq` a load may request.
+pub const INKLING2_NATIVE_CONTEXT: usize = 1 << 20;
 
 /// Build the Inkling-2-Mini bundle from an HFQ source.
 pub fn load_inkling2_bundle(src: ModelSource, ctx: &mut LoadCtx) -> Result<Inkling2Bundle, String> {
@@ -26,9 +33,9 @@ pub fn load_inkling2_bundle(src: ModelSource, ctx: &mut LoadCtx) -> Result<Inkli
     }
     match src {
         ModelSource::Hfq(mut hfq_file) => {
-            if ctx.max_seq == 0 || ctx.max_seq > INKLING2_MAX_CONTEXT {
+            if ctx.max_seq == 0 || ctx.max_seq > INKLING2_NATIVE_CONTEXT {
                 return Err(format!(
-                    "inkling2: max_seq {} is outside the admitted context range 1..={INKLING2_MAX_CONTEXT}",
+                    "inkling2: max_seq {} is outside the native context range 1..={INKLING2_NATIVE_CONTEXT}",
                     ctx.max_seq
                 ));
             }

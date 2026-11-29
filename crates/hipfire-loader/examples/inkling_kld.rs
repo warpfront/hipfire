@@ -33,6 +33,8 @@
 //!                        [--max-chunks N] [--chunks-per-process 1]
 //!   inkling_kld pair     --base BASE.kldseq --cand CAND.kldseq [--output OUT.json]
 //!                        [--boot 20000] [--seed 1]
+//!   inkling_kld needle   --source MODEL.safetensors --model ARTIFACT.hfq
+//!                        --cases NEEDLE.jsonl --output OUT.jsonl [--max-len N]
 //!
 //! `ref` tokenizes the slice with the artifact's own tokenizer (the product
 //! tokenizer; the artifact also supplies the config), cuts plain `n_ctx`
@@ -76,6 +78,14 @@
 //! independent recomputation. The observer is a shared `&dyn` (the expert loop
 //! is parallel); with `None` every output is bit-identical to the unobserved
 //! teacher.
+//!
+//! `needle` is the source-teacher baseline of `tests/longctx_needle_hw.rs`
+//! (its `INKLING2_NEEDLE_OUT` receipt carries `prompt_ids`, `secret_ids`,
+//! `decoy_ids`): one teacher forward over the prompt plus the secret answer
+//! (teacher-forced), then per answer row the argmax and the log-probabilities
+//! of the secret token and, at the first row where they differ, the decoy
+//! token. `greedy_secret` holds iff every answer row's argmax is the next
+//! secret token, i.e. the teacher's own greedy reply starts with the secret.
 
 #[allow(dead_code)]
 #[path = "../../hipfire-quantize/src/dequant.rs"]
@@ -124,7 +134,9 @@ const USAGE: &str = "usage:
                        [--reps 3] [--prefill-routes ...] [--block-rows N (dev)]
   inkling_kld bench-decode --model CANDIDATE.hfq --ref REF.kldref --output OUT.json
                        [--ctx 128] [--steps 64] [--reps 3] [--body stock|scalar|frozen|frozen-stream|graph|pm4|pm4-stream|pm4-blob] [--prefill-routes ...]
-  inkling_kld pair     --base BASE.kldseq --cand CAND.kldseq [--output OUT.json] [--boot 20000] [--seed 1]";
+  inkling_kld pair     --base BASE.kldseq --cand CAND.kldseq [--output OUT.json] [--boot 20000] [--seed 1]
+  inkling_kld needle   --source MODEL.safetensors --model ARTIFACT.hfq --cases NEEDLE.jsonl --output OUT.jsonl
+                       [--max-len N]";
 
 /// Receipt schema written beside every `.kldseq`.
 const RECEIPT_SCHEMA: &str = "hipfire.inkling2.kldseq_receipt.v1";
@@ -2492,18 +2504,19 @@ fn prefill_routes_arg(a: &Args) -> Result<Option<hipfire_arch_inkling2::PrefillR
         .transpose()
 }
 
-/// Load `model` for scoring on the product loader (Inkling-2 only), pinning the
-/// blocked prefill to `routes` when given. A quantized tier needs every layer's
-/// qt44 halves of that site symmetric (the grouped and dense symmetric cores do
-/// not read headers).
+/// Load `model` for scoring on the product loader (Inkling-2 only) with
+/// `max_seq` rows of KV, pinning the blocked prefill to `routes` when given. A
+/// quantized tier needs every layer's qt44 halves of that site symmetric (the
+/// grouped and dense symmetric cores do not read headers).
 fn load_inkling(
     model: &Path,
     gpu: &mut rdna_compute::Gpu,
     routes: Option<hipfire_arch_inkling2::PrefillRoutes>,
+    max_seq: usize,
 ) -> Result<hipfire_loader::LoadedModel, String> {
     let mut m = hipfire_loader::load_model(
         &model.display().to_string(),
-        hipfire_arch_inkling2::INKLING2_MAX_CONTEXT,
+        max_seq,
         None,
         None,
         None,
@@ -2956,7 +2969,9 @@ fn eval_worker(a: &Args) -> Result<(), String> {
     if routes.is_some() && route == Route::Ar {
         return Err("--prefill-routes needs a blocked route".into());
     }
-    let mut m = load_inkling(&model, &mut gpu, routes)?;
+    // The default load, or the reference window when it is longer.
+    let max_seq = h.n_ctx.max(hipfire_arch_inkling2::INKLING2_MAX_CONTEXT);
+    let mut m = load_inkling(&model, &mut gpu, routes, max_seq)?;
     let mut results = Vec::new();
     for c in c0..c1 {
         let t0 = Instant::now();
@@ -3189,7 +3204,7 @@ fn eval(a: &Args) -> Result<(), String> {
         "kv_dtype": format!("{:?}", hipfire_arch_inkling2::INKLING2_KV_DTYPE),
         "prefill_routes": prefill_routes_arg(a)?.map(|r| format!("{r:?}")),
         "effective_route": effective,
-        "max_seq": hipfire_arch_inkling2::INKLING2_MAX_CONTEXT,
+        "max_seq": h.n_ctx.max(hipfire_arch_inkling2::INKLING2_MAX_CONTEXT),
         "chunks_per_process": per_process,
         "env": env,
         "n_chunk": n_chunk,
@@ -3245,7 +3260,12 @@ fn bench(a: &Args) -> Result<(), String> {
     let routes = prefill_routes_arg(a)?;
     let mut gpu = rdna_compute::Gpu::init().map_err(|e| format!("gpu init: {e:?}"))?;
     let t_load = Instant::now();
-    let mut m = load_inkling(&model, &mut gpu, routes)?;
+    let mut m = load_inkling(
+        &model,
+        &mut gpu,
+        routes,
+        hipfire_arch_inkling2::INKLING2_MAX_CONTEXT,
+    )?;
     let load_s = t_load.elapsed().as_secs_f64();
     let b = m
         .inkling2_mut()
@@ -3438,7 +3458,12 @@ fn bench_decode(a: &Args) -> Result<(), String> {
     let ids = &tokens[..ctx];
     let routes = prefill_routes_arg(a)?;
     let mut gpu = rdna_compute::Gpu::init().map_err(|e| format!("gpu init: {e:?}"))?;
-    let mut m = load_inkling(&model, &mut gpu, routes)?;
+    let mut m = load_inkling(
+        &model,
+        &mut gpu,
+        routes,
+        hipfire_arch_inkling2::INKLING2_MAX_CONTEXT,
+    )?;
     let b = m
         .inkling2_mut()
         .ok_or("loaded model has no Inkling-2 bundle")?;
@@ -4391,6 +4416,112 @@ fn captest(a: &Args) -> Result<(), String> {
     Ok(())
 }
 
+// ---------------------------------------------------------------------------
+// needle (source-teacher baseline of the long-context needle test)
+// ---------------------------------------------------------------------------
+
+fn needle(a: &Args) -> Result<(), String> {
+    use std::io::Write as _;
+    let source = a.path("source")?;
+    let model = a.path("model")?;
+    let cases = a.path("cases")?;
+    let output = a.path("output")?;
+    let max_len = a.num("max-len", usize::MAX)?;
+    let hfq = HfqFile::open(&model).map_err(|e| format!("open {}: {e}", model.display()))?;
+    let cfg = Inkling2Config::from_metadata_json(&hfq.metadata_json)?;
+    let tok = hipfire_runtime::tokenizer::Tokenizer::from_hfq_metadata(&hfq.metadata_json)
+        .map_err(|e| format!("tokenizer: {e}"))?;
+    let text =
+        std::fs::read_to_string(&cases).map_err(|e| format!("read {}: {e}", cases.display()))?;
+    let teacher_id = artifact_id(&source)?;
+    let w = SourceWeights::open(&source)?;
+    let teacher = Teacher { w: &w, cfg: &cfg };
+    let uv = cfg.unpadded_vocab_size;
+    let mut out =
+        std::fs::File::create(&output).map_err(|e| format!("create {}: {e}", output.display()))?;
+    for (n, line) in text.lines().enumerate() {
+        let v: serde_json::Value =
+            serde_json::from_str(line).map_err(|e| format!("case {n}: {e}"))?;
+        let ids = |k: &str| -> Result<Vec<u32>, String> {
+            v[k].as_array()
+                .ok_or_else(|| format!("case {n}: no {k}"))?
+                .iter()
+                .map(|x| {
+                    x.as_u64()
+                        .and_then(|x| u32::try_from(x).ok())
+                        .ok_or_else(|| format!("case {n}: bad id in {k}"))
+                })
+                .collect()
+        };
+        let (prompt, secret, decoy) = (ids("prompt_ids")?, ids("secret_ids")?, ids("decoy_ids")?);
+        if prompt.is_empty() || secret.is_empty() || decoy.is_empty() {
+            return Err(format!("case {n}: empty prompt / secret / decoy ids"));
+        }
+        if prompt.len() > max_len {
+            continue;
+        }
+        let t0 = Instant::now();
+        let mut seq = prompt.clone();
+        seq.extend_from_slice(&secret[..secret.len() - 1]);
+        let hidden = teacher.forward(&[seq.as_slice()], None)?;
+        let logits = teacher.head(&hidden[prompt.len() - 1..])?;
+        let argmax: Vec<u32> = logits
+            .chunks_exact(uv)
+            .map(|row| {
+                row.iter()
+                    .enumerate()
+                    .fold((0usize, f32::NEG_INFINITY), |m, (i, &x)| {
+                        if x > m.1 {
+                            (i, x)
+                        } else {
+                            m
+                        }
+                    })
+                    .0 as u32
+            })
+            .collect();
+        let secret_lp: Vec<f64> = logits
+            .chunks_exact(uv)
+            .zip(&secret)
+            .map(|(row, &t)| {
+                nll_of(row, t as usize)
+                    .map(|l| -l)
+                    .map_err(|e| e.to_string())
+            })
+            .collect::<Result<_, _>>()?;
+        // First answer row where the decoy leaves the secret's path: the
+        // teacher-forced prefix is common up to there.
+        let div = secret.iter().zip(&decoy).position(|(s, d)| s != d);
+        let decoy_lp = match div {
+            Some(i) => Some(
+                -nll_of(&logits[i * uv..(i + 1) * uv], decoy[i] as usize)
+                    .map_err(|e| e.to_string())?,
+            ),
+            None => None,
+        };
+        let greedy_secret = argmax == secret;
+        let rec = serde_json::json!({
+            "len": prompt.len(), "depth": v["depth"], "needle_token": v["needle_token"],
+            "secret": v["secret"], "decoy": v["decoy"], "candidate_pass": v["pass"],
+            "candidate_reply": v["reply"], "prompt_ids_fnv1a": v["prompt_ids_fnv1a"],
+            "teacher": teacher_id.sha256, "greedy_secret": greedy_secret,
+            "argmax_ids": argmax, "argmax_text": tok.decode(&argmax),
+            "secret_lp": secret_lp, "secret_lp_sum": secret_lp.iter().sum::<f64>(),
+            "divergence_row": div, "secret_lp_at_div": div.map(|i| secret_lp[i]),
+            "decoy_lp_at_div": decoy_lp, "secs": t0.elapsed().as_secs_f64(),
+        });
+        eprintln!(
+            "needle teacher case {n} len {} needle {}: greedy_secret {greedy_secret} argmax {:?} (candidate pass {})",
+            prompt.len(),
+            v["needle_token"],
+            tok.decode(&argmax),
+            v["pass"]
+        );
+        writeln!(out, "{rec}").map_err(|e| e.to_string())?;
+    }
+    Ok(())
+}
+
 fn main() {
     let mut args = std::env::args().skip(1);
     let cmd = args.next().unwrap_or_default();
@@ -4405,6 +4536,7 @@ fn main() {
         "bench" => bench(&a),
         "bench-decode" => bench_decode(&a),
         "pair" => pair(&a),
+        "needle" => needle(&a),
         _ => Err(USAGE.to_string()),
     });
     if let Err(e) = result {
