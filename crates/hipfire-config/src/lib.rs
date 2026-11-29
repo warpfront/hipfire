@@ -2092,7 +2092,7 @@ pub static FIELDS: &[ConfigField] = &[
         true,
         false,
         Some("HIPFIRE_MTP_NGRAM_COPY"),
-        "Native Qwen4 MTP n-gram copy lane (verbatim-copy matcher, adaptive take of up to the row-exact verify rows minus one, row-0 confirmation only until the copy source is established, kept on floor-retired requests). on/1 arms it wherever the native Qwen4 n-gram source is armed (triple 5/1/63); off/0 keeps the 5/3/3 pool with row-0 confirmation on every takeover (kill switch); auto (default) arms it for native Qwen4 MTP (arch 16) on gfx1151 and gfx1201 and leaves every other GPU off."
+        "N-gram copy lane (verbatim-copy matcher, triple 5/1/63). Native Qwen4 MTP: adaptive take of up to the row-exact verify rows minus one, row-0 confirmation only until the copy source is established, kept on floor-retired requests; on/1 arms it wherever the native Qwen4 n-gram source is armed; off/0 keeps the 5/3/3 pool with row-0 confirmation on every takeover (kill switch). Inkling-2-Mini (arch 24), explicit route only (--spec mtp / --spec dspark; auto and off speculation never arm it): a copy hit takes the window (up to 8 rows) through the exact batched verify, point-mass proposal law on sampled requests, request-local index; --spec mtp without the DSpark sidecar runs the lane alone (copy-only, mechanism=copy); on/1 arms it, off/0 leaves DSpark-only windows. auto (default) arms Qwen4 on gfx1151 and gfx1201 and Inkling on no GPU yet (INKLING2_COPY_AUTO_GPUS, filled by the per-card kill gate); every other GPU stays off."
     ),
     field!(
         "speculation.mode",
