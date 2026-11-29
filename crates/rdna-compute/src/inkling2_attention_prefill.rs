@@ -63,6 +63,33 @@ pub const INKLING2_ATTN_PREFILL_GFX11_SYMBOL: &str = "inkling2_attn_fa2_prefill_
 /// gfx1201 symbol.
 pub const INKLING2_ATTN_PREFILL_GFX1201_SYMBOL: &str = "inkling2_attn_fa2_prefill_gfx1201";
 
+/// Q8_0 K/V builds of the two sources above: the same text with `INK_KV_Q8`
+/// defined and the kernel symbol suffixed `_q8`.
+pub const INKLING2_ATTN_PREFILL_Q8_MODULE: &str = "inkling2_attention_prefill_q8";
+pub const INKLING2_ATTN_PREFILL_GFX11_Q8_MODULE: &str = "inkling2_attention_prefill_gfx11_q8";
+pub const INKLING2_ATTN_PREFILL_GFX1201_Q8_SYMBOL: &str = "inkling2_attn_fa2_prefill_gfx1201_q8";
+pub const INKLING2_ATTN_PREFILL_GFX11_Q8_SYMBOL: &str = "inkling2_attn_fa2_prefill_gfx11_q8";
+static INKLING2_ATTN_PREFILL_Q8_HIP_SRC: std::sync::LazyLock<String> =
+    std::sync::LazyLock::new(|| {
+        q8_source(
+            INKLING2_ATTN_PREFILL_HIP_SRC,
+            INKLING2_ATTN_PREFILL_GFX1201_SYMBOL,
+            INKLING2_ATTN_PREFILL_GFX1201_Q8_SYMBOL,
+        )
+    });
+static INKLING2_ATTN_PREFILL_GFX11_Q8_HIP_SRC: std::sync::LazyLock<String> =
+    std::sync::LazyLock::new(|| {
+        q8_source(
+            INKLING2_ATTN_PREFILL_GFX11_HIP_SRC,
+            INKLING2_ATTN_PREFILL_GFX11_SYMBOL,
+            INKLING2_ATTN_PREFILL_GFX11_Q8_SYMBOL,
+        )
+    });
+
+fn q8_source(src: &str, symbol: &str, q8_symbol: &str) -> String {
+    format!("#define INK_KV_Q8 1\n{}", src.replace(symbol, q8_symbol))
+}
+
 pub const INKLING2_ATTN_PREFILL_HIP_SRC: &str = r#"
 #include <hip/hip_runtime.h>
 
@@ -100,15 +127,37 @@ __device__ __forceinline__ int ip_vfrag(int sub, int dc, int lane)
     return (sub * 8 + dc) * 32 + lane;
 }
 
+#ifdef INK_KV_Q8
+// Q8_0 plane row `slot` (1088 B rows, 4 x 34 B blocks per head: f16 scale + 32 int8),
+// channels c*8..c*8+7. Only 2-byte aligned: byte/short loads.
+__device__ __forceinline__ half8_t ip_q8x8(const unsigned short* plane, int slot, int c)
+{
+    const unsigned char* b = (const unsigned char*)plane + (size_t)slot * 1088 + (size_t)(c >> 2) * 34;
+    const float s = (float)__builtin_bit_cast(_Float16, *(const unsigned short*)b);
+    const signed char* q = (const signed char*)(b + 2 + (c & 3) * 8);
+    half8_t x;
+#pragma unroll
+    for (int i = 0; i < 8; ++i)
+        x[i] = (_Float16)(s * (float)q[i]);
+    return x;
+}
+#endif
+
 __device__ __forceinline__ half8_t ip_load(const unsigned short* sb, const unsigned short* cb,
     int j, int jhi, int c, int pos0, int ring_rows)
 {
     half8_t x = {0, 0, 0, 0, 0, 0, 0, 0};
     if (j <= jhi) {
         if (j >= pos0)
+#ifdef INK_KV_Q8
+            x = ip_q8x8(sb, j - pos0, c);
+        else
+            x = ip_q8x8(cb, j % ring_rows, c);
+#else
             x = *(const half8_t*)(sb + (size_t)(j - pos0) * ID + (size_t)c * 8);
         else
             x = *(const half8_t*)(cb + (size_t)(j % ring_rows) * ID + (size_t)c * 8);
+#endif
     }
     return x;
 }
@@ -457,12 +506,36 @@ pub struct Inkling2PrefillAttn<'a> {
     pub n_extent: usize,
 }
 
+/// Q8_0 plane geometry shared with the Qwen writers (8 heads x 4 x 34 B).
+const INKLING2_Q8_ROW_BYTES: usize = 1088;
+const INKLING2_Q8_HEAD_STRIDE: usize = 136;
+
 impl Gpu {
     /// Blocked causal FA2 prefill attention for `rows` consecutive Inkling-2
     /// query rows starting at logical position `pos0`. Fails closed off
     /// gfx1201, gfx1100 and gfx1151 (exact targets: the gfx1201 kernel, or the
     /// separate gfx11 module on the other two).
     pub fn inkling2_attn_prefill_fa2(&mut self, a: &Inkling2PrefillAttn<'_>) -> HipResult<()> {
+        self.inkling2_attn_prefill_fa2_impl(a, false)
+    }
+
+    /// Q8_0 K/V reader of [`Self::inkling2_attn_prefill_fa2`]: the same kernel
+    /// source built with `INK_KV_Q8` defined (module and symbol suffixed `_q8`).
+    /// `k_cache` / `v_cache` are ONE-element slices holding the visit's Q8
+    /// plane (`[ring_rows][8][4][34]` bytes, `ring_rows * 1088` bytes) and
+    /// `k_stage` / `v_stage` are Q8 planes of the block rows (`rows * 1088`
+    /// bytes, row `i` = block row `i`); head `h` starts at byte `h * 136`.
+    /// Each element is `(f16)(f32(scale) * f32(q))`. Fails closed on any other
+    /// slice count or on a plane smaller than the named byte sizes.
+    pub fn inkling2_attn_prefill_fa2_q8(&mut self, a: &Inkling2PrefillAttn<'_>) -> HipResult<()> {
+        self.inkling2_attn_prefill_fa2_impl(a, true)
+    }
+
+    fn inkling2_attn_prefill_fa2_impl(
+        &mut self,
+        a: &Inkling2PrefillAttn<'_>,
+        q8: bool,
+    ) -> HipResult<()> {
         self.bind_thread()?;
         let (h, kvh, d, nrel) = (
             INKLING2_ATTN_HEADS,
@@ -470,27 +543,51 @@ impl Gpu {
             INKLING2_ATTN_HEAD_DIM,
             INKLING2_ATTN_PREFILL_REL,
         );
-        let bad = |m: String| Err(HipError::new(0, &format!("inkling2_attn_prefill_fa2: {m}")));
-        let (module, src, symbol) = if self.arch_caps.is_gfx1201() {
-            (
-                INKLING2_ATTN_PREFILL_MODULE,
-                INKLING2_ATTN_PREFILL_HIP_SRC,
-                INKLING2_ATTN_PREFILL_GFX1201_SYMBOL,
-            )
-        } else if self.arch_caps.is_gfx1100() || self.arch_caps.is_gfx1151() {
-            (
-                INKLING2_ATTN_PREFILL_GFX11_MODULE,
-                INKLING2_ATTN_PREFILL_GFX11_HIP_SRC,
-                INKLING2_ATTN_PREFILL_GFX11_SYMBOL,
-            )
-        } else {
+        let bad = |m: String| {
+            Err(HipError::new(
+                0,
+                &format!(
+                    "inkling2_attn_prefill_fa2{}: {m}",
+                    if q8 { "_q8" } else { "" }
+                ),
+            ))
+        };
+        let gfx11 = self.arch_caps.is_gfx1100() || self.arch_caps.is_gfx1151();
+        if !self.arch_caps.is_gfx1201() && !gfx11 {
             return bad(format!(
                 "gfx1201, gfx1100 and gfx1151 only, not {}",
                 self.arch
             ));
+        }
+        let (module, src, symbol): (&str, &str, &str) = match (gfx11, q8) {
+            (false, false) => (
+                INKLING2_ATTN_PREFILL_MODULE,
+                INKLING2_ATTN_PREFILL_HIP_SRC,
+                INKLING2_ATTN_PREFILL_GFX1201_SYMBOL,
+            ),
+            (true, false) => (
+                INKLING2_ATTN_PREFILL_GFX11_MODULE,
+                INKLING2_ATTN_PREFILL_GFX11_HIP_SRC,
+                INKLING2_ATTN_PREFILL_GFX11_SYMBOL,
+            ),
+            (false, true) => (
+                INKLING2_ATTN_PREFILL_Q8_MODULE,
+                INKLING2_ATTN_PREFILL_Q8_HIP_SRC.as_str(),
+                INKLING2_ATTN_PREFILL_GFX1201_Q8_SYMBOL,
+            ),
+            (true, true) => (
+                INKLING2_ATTN_PREFILL_GFX11_Q8_MODULE,
+                INKLING2_ATTN_PREFILL_GFX11_Q8_HIP_SRC.as_str(),
+                INKLING2_ATTN_PREFILL_GFX11_Q8_SYMBOL,
+            ),
         };
-        if a.k_cache.len() != kvh || a.v_cache.len() != kvh {
-            return bad("need 8 K and 8 V head planes".into());
+        let want_planes = if q8 { 1 } else { kvh };
+        if a.k_cache.len() != want_planes || a.v_cache.len() != want_planes {
+            return bad(if q8 {
+                "need one Q8 K and one Q8 V cache plane".into()
+            } else {
+                "need 8 K and 8 V head planes".into()
+            });
         }
         if a.rows == 0 || a.ring_rows == 0 || a.n_extent == 0 {
             return bad(format!(
@@ -516,28 +613,44 @@ impl Gpu {
         }
         let f32_len = |t: &GpuTensor| t.buf.size() / 4;
         let plane = a.rows * d * 2;
+        let (cache_need, stage_need) = if q8 {
+            (
+                a.ring_rows * INKLING2_Q8_ROW_BYTES,
+                a.rows * INKLING2_Q8_ROW_BYTES,
+            )
+        } else {
+            (a.ring_rows * d * 2, kvh * plane)
+        };
         if f32_len(a.q) < a.rows * h * d
             || f32_len(a.out) < a.rows * h * d
             || f32_len(a.rel) < a.rows * h * nrel
             || f32_len(a.sinks) < a.rows * h
             || f32_len(a.table) < nrel * a.n_extent
-            || a.k_stage.buf.size() < kvh * plane
-            || a.v_stage.buf.size() < kvh * plane
+            || a.k_stage.buf.size() < stage_need
+            || a.v_stage.buf.size() < stage_need
             || a.k_cache
                 .iter()
                 .chain(a.v_cache.iter())
-                .any(|t| t.buf.size() < a.ring_rows * d * 2)
+                .any(|t| t.buf.size() < cache_need)
         {
             return bad("operand too small".into());
         }
         self.ensure_kernel(module, src, symbol)?;
         let planes = |ts: &[GpuTensor]| {
-            KvPlanes(std::array::from_fn(|i| ts[i].buf.as_ptr() as *const c_void))
+            if q8 {
+                let base = ts[0].buf.as_ptr() as *const u8;
+                KvPlanes(std::array::from_fn(|i| {
+                    base.wrapping_add(i * INKLING2_Q8_HEAD_STRIDE) as *const c_void
+                }))
+            } else {
+                KvPlanes(std::array::from_fn(|i| ts[i].buf.as_ptr() as *const c_void))
+            }
         };
+        let stage_stride = if q8 { INKLING2_Q8_HEAD_STRIDE } else { plane };
         let stage = |t: &GpuTensor| {
             let base = t.buf.as_ptr() as *const u8;
             KvPlanes(std::array::from_fn(|i| {
-                base.wrapping_add(i * plane) as *const c_void
+                base.wrapping_add(i * stage_stride) as *const c_void
             }))
         };
         let kc = planes(a.k_cache);

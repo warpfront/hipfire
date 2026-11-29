@@ -960,6 +960,14 @@ module	inkling2_attention_fa2_pos	non-core-family	Non-core family route: Inkling
 module	inkling2_attention_fa2_pos_gfx11	non-core-family	Non-core family route: Inkling-2-Mini (arch 24), gfx1100/gfx1151 device-position singleton decode attention (partial + merge, no host maps); rdna-compute/src/inkling2_attention.rs:828
 module	inkling2_attention_prefill	non-core-family	Non-core family route: Inkling-2-Mini (arch 24), gfx1201 blocked prefill attention; rdna-compute/src/inkling2_attention_prefill.rs:362
 module	inkling2_attention_prefill_gfx11	non-core-family	Non-core family route: Inkling-2-Mini (arch 24), gfx1100/gfx1151 blocked prefill attention; rdna-compute/src/inkling2_attention_prefill.rs:533
+module	inkling2_attention_prefill_q8	non-core-family	Non-core family route: Inkling-2-Mini (arch 24), gfx1201 blocked prefill attention over a Q8_0 KV cache; rdna-compute/src/inkling2_attention_prefill.rs:638
+module	inkling2_attention_prefill_gfx11_q8	non-core-family	Non-core family route: Inkling-2-Mini (arch 24), gfx1100/gfx1151 blocked prefill attention over a Q8_0 KV cache; rdna-compute/src/inkling2_attention_prefill.rs:638
+module	inkling2_attention_fa2_q8	non-core-family	Non-core family route: Inkling-2-Mini (arch 24), gfx1201 decode attention over a Q8_0 KV cache; rdna-compute/src/inkling2_attention.rs:811
+module	inkling2_attention_fa2_gfx11_q8	non-core-family	Non-core family route: Inkling-2-Mini (arch 24), gfx1100/gfx1151 decode attention over a Q8_0 KV cache; rdna-compute/src/inkling2_attention.rs:811
+module	inkling2_attention_fa2_relb_q8	non-core-family	Non-core family route: Inkling-2-Mini (arch 24), gfx1201 one-row decode attention with the relative bias folded in, Q8_0 KV cache; rdna-compute/src/inkling2_attention.rs:815
+module	inkling2_attention_fa2_relb_gfx11_q8	non-core-family	Non-core family route: Inkling-2-Mini (arch 24), gfx1100/gfx1151 one-row decode attention with the relative bias folded in, Q8_0 KV cache; rdna-compute/src/inkling2_attention.rs:815
+module	inkling2_attention_fa2_pos_q8	non-core-family	Non-core family route: Inkling-2-Mini (arch 24), gfx1201 device-position singleton decode attention, Q8_0 KV cache; rdna-compute/src/inkling2_attention.rs:1055
+module	inkling2_attention_fa2_pos_gfx11_q8	non-core-family	Non-core family route: Inkling-2-Mini (arch 24), gfx1100/gfx1151 device-position singleton decode attention, Q8_0 KV cache; rdna-compute/src/inkling2_attention.rs:1055
 module	inkling2_clip	non-core-family	Non-core family route: Inkling-2-Mini (arch 24); rdna-compute/src/inkling2_clip.rs:274
 module	inkling2_control_blend	non-core-family	Non-core family route: Inkling-2-Mini (arch 24); rdna-compute/src/inkling2_control.rs:421
 module	inkling2_embed	non-core-family	Non-core family route: Inkling-2-Mini (arch 24), gfx1201 blocked prefill embedding decode; rdna-compute/src/inkling2_embed.rs:131
