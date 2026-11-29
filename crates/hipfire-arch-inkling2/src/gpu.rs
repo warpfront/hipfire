@@ -66,6 +66,8 @@ pub enum Inkling2KvCodec {
     Q4,
     #[doc(hidden)]
     Fwht4Lloyd4,
+    #[doc(hidden)]
+    Fwht3Lloyd3,
 }
 
 impl Inkling2KvCodec {
@@ -76,7 +78,7 @@ impl Inkling2KvCodec {
         match self {
             Self::F16 => DType::F16,
             Self::Q8 => DType::Q8_0,
-            Self::Q4 | Self::Fwht4Lloyd4 => DType::Raw,
+            Self::Q4 | Self::Fwht4Lloyd4 | Self::Fwht3Lloyd3 => DType::Raw,
         }
     }
 
@@ -84,12 +86,14 @@ impl Inkling2KvCodec {
     /// one f16 scale plus 32 int8 codes (34 bytes). Q4 HFQ4-G128 is one
     /// 128-value record: f32 scale, f32 zero, then 64 nibble bytes. The
     /// fwht4/lloyd4 pair is one f32 cnorm plus 64 nibble bytes (68 B at D128).
+    /// The fwht3/lloyd3 pair stores 48 packed bytes (52 B at D128).
     pub fn kv_row_bytes(self, head_dim: usize) -> usize {
         match self {
             Self::F16 => head_dim * 2,
             Self::Q8 => head_dim / 32 * 34,
             Self::Q4 => 8 + head_dim / 2,
             Self::Fwht4Lloyd4 => 4 + head_dim / 2,
+            Self::Fwht3Lloyd3 => 4 + head_dim * 3 / 8,
         }
     }
 
@@ -100,6 +104,7 @@ impl Inkling2KvCodec {
             Self::Q8 => "q8",
             Self::Q4 => "q4",
             Self::Fwht4Lloyd4 => "fwht4-lloyd4",
+            Self::Fwht3Lloyd3 => "fwht3-lloyd3",
         }
     }
 
@@ -125,7 +130,7 @@ impl Inkling2KvCodec {
     /// never runs F16 math on Q8 bytes.
     pub fn refuse_scalar_attention(self) -> Result<(), String> {
         match self {
-            Self::F16 | Self::Q4 | Self::Fwht4Lloyd4 => Ok(()),
+            Self::F16 | Self::Q4 | Self::Fwht4Lloyd4 | Self::Fwht3Lloyd3 => Ok(()),
             Self::Q8 => Err(
                 "inkling2: KV codec q8 has no scalar decode attention reader; Q8 KV runs on the \
                  FA2 attention only (gfx1201, gfx1100, gfx1151)"
@@ -1792,7 +1797,9 @@ pub fn kv_state_bytes(cfg: &Inkling2Config, max_seq: usize, codec: Inkling2KvCod
                     2 * cfg.n_head_kv as u64 * device_alloc_bytes(rows * plane_row)
                 }
                 Inkling2KvCodec::Q8 => 2 * device_alloc_bytes(rows * INKLING2_Q8_ROW_BYTES as u64),
-                Inkling2KvCodec::Q4 | Inkling2KvCodec::Fwht4Lloyd4 => {
+                Inkling2KvCodec::Q4
+                | Inkling2KvCodec::Fwht4Lloyd4
+                | Inkling2KvCodec::Fwht3Lloyd3 => {
                     let plane_row = codec.kv_row_bytes(cfg.head_dim) as u64;
                     2 * cfg.n_head_kv as u64 * device_alloc_bytes(rows * plane_row)
                 }
@@ -1938,7 +1945,7 @@ impl Inkling2GpuState {
         }
         if matches!(
             kv_codec,
-            Inkling2KvCodec::Q4 | Inkling2KvCodec::Fwht4Lloyd4
+            Inkling2KvCodec::Q4 | Inkling2KvCodec::Fwht4Lloyd4 | Inkling2KvCodec::Fwht3Lloyd3
         ) {
             if let Some(e) = packed_codec_admission_error(
                 kv_codec,
@@ -2058,7 +2065,7 @@ impl Inkling2GpuState {
             } else {
                 let (kv_shape, kv_dtype) = if matches!(
                     kv_codec,
-                    Inkling2KvCodec::Q4 | Inkling2KvCodec::Fwht4Lloyd4
+                    Inkling2KvCodec::Q4 | Inkling2KvCodec::Fwht4Lloyd4 | Inkling2KvCodec::Fwht3Lloyd3
                 ) {
                     (vec![rows * kv_codec.kv_row_bytes(hd)], DType::Raw)
                 } else {
@@ -3644,6 +3651,9 @@ mod tests {
         assert!(packed_codec_admission_error(Fwht4Lloyd4, false, 128).is_some());
         assert!(packed_codec_admission_error(Inkling2KvCodec::Q4, true, 128).is_none());
         assert!(packed_codec_admission_error(Inkling2KvCodec::Q4, false, 128).is_some());
+        assert!(packed_codec_admission_error(Inkling2KvCodec::Fwht3Lloyd3, true, 128).is_none());
+        assert!(packed_codec_admission_error(Inkling2KvCodec::Fwht3Lloyd3, true, 64).is_some());
+        assert!(packed_codec_admission_error(Inkling2KvCodec::Fwht3Lloyd3, false, 128).is_some());
     }
 
     #[test]
@@ -3812,6 +3822,13 @@ mod tests {
         assert_eq!(Inkling2KvCodec::Fwht4Lloyd4.dtype(), DType::Raw);
         assert_eq!(Inkling2KvCodec::Fwht4Lloyd4.name(), "fwht4-lloyd4");
         assert!(Inkling2KvCodec::from_kv_mode(Some("fwht4-lloyd4")).is_err());
+        let fwht3_per_slot = 8 * 2 * Inkling2KvCodec::Fwht3Lloyd3.kv_row_bytes(128);
+        let fwht3_kv = (8 * full_rows + 40 * swa_rows) as u64 * fwht3_per_slot as u64;
+        assert_eq!(fwht3_kv, 252_182_528);
+        assert_eq!(Inkling2KvCodec::Fwht3Lloyd3.kv_row_bytes(128), 52);
+        assert_eq!(Inkling2KvCodec::Fwht3Lloyd3.dtype(), DType::Raw);
+        assert_eq!(Inkling2KvCodec::Fwht3Lloyd3.name(), "fwht3-lloyd3");
+        assert!(Inkling2KvCodec::from_kv_mode(Some("fwht3-lloyd3")).is_err());
         // conv: 48 visits x 6656 x 3 taps x 4 B.
         assert_eq!(48 * INKLING2_CONV_WIDTH * 3 * 4, 3_833_856);
     }
