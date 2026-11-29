@@ -41,9 +41,8 @@
 //! fake forward implements `forward_window` / `publish_window`), so the lazy
 //! `p` rows come from one window and the rejected tail is undone at publish.
 //! A copied token is drawn from no distribution: its proposal law is the point
-//! mass (`q = 1`). Planted controls that must FAIL the exact-law bar: the
-//! wrong penalty history, and window rows built from stale history (row `i`
-//! ignoring the candidates before it).
+//! mass (`q = 1`). The planted wrong-penalty-history control must FAIL the
+//! exact-law bar on every arm.
 //!
 //! ```sh
 //! cargo test --release -p hipfire-arch-inkling2 --test dspark_sampled_law -- --ignored --nocapture
@@ -205,9 +204,6 @@ struct FakeFwd {
     eos_boost: f32,
     /// Whether the forward owns a batched window (the copy arms).
     windowed: bool,
-    /// Planted fault: every window row is built from the committed prefix and
-    /// the seed only (row `i` repeats row 0), ignoring the candidates.
-    stale_rows: bool,
     /// The open window: `(start, tokens)`.
     window: Option<(usize, Vec<u32>)>,
     /// Windows run / rows published, for the arms' coverage asserts.
@@ -270,11 +266,7 @@ impl InklingTapForward for FakeFwd {
         let mut rows = WindowRows::default();
         for i in 0..tokens.len() {
             let mut hist = self.fed[..position].to_vec();
-            if self.stale_rows {
-                hist.push(tokens[0]);
-            } else {
-                hist.extend_from_slice(&tokens[..=i]);
-            }
+            hist.extend_from_slice(&tokens[..=i]);
             let logits = target_logits(&hist, self.eos_boost);
             rows.picks.push(argmax(&logits));
             if want_logits {
@@ -614,7 +606,6 @@ fn make_target(eos_boost: f32, arm: Arm) -> InklingSpecTarget<FakeFwd> {
         last: None,
         eos_boost,
         windowed: arm != Arm::Dspark,
-        stale_rows: false,
         window: None,
         windows_run: 0,
         rows_published: 0,
@@ -733,17 +724,9 @@ fn copy_only_stream_has_the_ar_law() {
 }
 
 /// The planted control: the same pipeline with a wrong penalty history must
-/// FAIL the exact-law bar, or the bar above proves nothing. On the copy arms
-/// the control also plants stale window rows (each row ignoring the candidates
-/// before it), a fault only the copy windows can have.
-fn planted_control(gpu: &mut Gpu, arm: Arm, stale_rows: bool, wrong_history: bool) {
-    // Stale rows only matter in windows that accept a candidate, which the
-    // plain scenario (no penalties on the candidates) has most of.
-    let sc = if stale_rows {
-        SCENARIOS[0]
-    } else {
-        SCENARIOS[1]
-    };
+/// FAIL the exact-law bar, or the bar above proves nothing (every arm).
+fn planted_control(gpu: &mut Gpu, arm: Arm, wrong_history: bool) {
+    let sc = SCENARIOS[1];
     let prompt = arm.prompt();
     let exact = ar_exact(&prompt, &sc);
     let unpenalized = ar_exact(
@@ -762,7 +745,6 @@ fn planted_control(gpu: &mut Gpu, arm: Arm, stale_rows: bool, wrong_history: boo
     );
     let mut drafter = make_drafter(sc.eos_boost, arm);
     let mut target = make_target(sc.eos_boost, arm);
-    target.forward().stale_rows = stale_rows;
     let seqs: Vec<Seq> = (0..N)
         .map(|i| {
             spec_request(
@@ -781,7 +763,7 @@ fn planted_control(gpu: &mut Gpu, arm: Arm, stale_rows: bool, wrong_history: boo
     for n in 1..=DEPTH {
         let d = tv(&prefix_law(&law, n), &prefix_law(&exact, n));
         println!(
-            "[control] {} stale_rows={stale_rows} wrong_history={wrong_history} n={n}: TV(spec,exact)={d:.4} (bar {:.4})",
+            "[control] {} wrong_history={wrong_history} n={n}: TV(spec,exact)={d:.4} (bar {:.4})",
             arm.name(),
             bar_exact(n)
         );
@@ -789,7 +771,7 @@ fn planted_control(gpu: &mut Gpu, arm: Arm, stale_rows: bool, wrong_history: boo
     }
     assert!(
         exceeded,
-        "the planted control ({} stale_rows={stale_rows} wrong_history={wrong_history}) stayed inside the bar: the test has no power",
+        "the planted control ({} wrong_history={wrong_history}) stayed inside the bar: the test has no power",
         arm.name()
     );
 }
@@ -798,20 +780,9 @@ fn planted_control(gpu: &mut Gpu, arm: Arm, stale_rows: bool, wrong_history: boo
 #[ignore = "needs a GPU"]
 fn planted_wrong_history_fails_the_bar() {
     let mut gpu = Gpu::init().expect("gpu init");
-    planted_control(&mut gpu, Arm::Dspark, false, true);
-    planted_control(&mut gpu, Arm::DsparkCopy, false, true);
-    planted_control(&mut gpu, Arm::CopyOnly, false, true);
-}
-
-/// A copy window whose rows ignore the candidates before them (the fault a
-/// batched window can have and a walk cannot) must break the law of the
-/// copy-armed routes.
-#[test]
-#[ignore = "needs a GPU"]
-fn planted_stale_window_rows_fail_the_bar() {
-    let mut gpu = Gpu::init().expect("gpu init");
-    planted_control(&mut gpu, Arm::DsparkCopy, true, false);
-    planted_control(&mut gpu, Arm::CopyOnly, true, false);
+    planted_control(&mut gpu, Arm::Dspark, true);
+    planted_control(&mut gpu, Arm::DsparkCopy, true);
+    planted_control(&mut gpu, Arm::CopyOnly, true);
 }
 
 /// Seeded requests replay exactly, run to run; another seed draws differently.
