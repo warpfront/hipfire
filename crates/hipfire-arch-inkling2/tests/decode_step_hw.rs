@@ -709,20 +709,25 @@ fn run_matrix(max_seq: usize, segments: &[(usize, usize)], name: &str) {
     let toks = tokens(max_seq + 16);
     let mut rec = Receipt::new(name);
     let mut salt = 0u32;
-    let wit = |p: usize| matches!(p, 1023 | 1024 | 1025 | 2047 | 2048 | 4095 | 4096);
+    let wit = |p: usize| {
+        matches!(
+            p,
+            1023 | 1024 | 1025 | 2047 | 2048 | 4095 | 4096 | 8191 | 8192 | 8193
+        )
+    };
     let tr = |p: usize| {
         p % 16 == 0
             || matches!(
                 p,
                 1 | 2 | 127 | 128 | 129 | 191 | 192 | 193 | 1023 | 1024 | 1025
             )
-            || p + 12 > max_seq.min(8192)
+            || p + 12 > max_seq
     };
     for &(s, e) in segments {
         segment(
             &mut b, &mut gpu, &mut rec, &toks, s, e, &tr, &wit, &mut salt,
         );
-        if e + 1 == max_seq.min(8192) {
+        if e + 1 == max_seq {
             refusals(&mut b, &mut gpu, e);
         }
     }
@@ -766,13 +771,14 @@ fn frozen_vs_stock_1024() {
     run_matrix(1024, &[(1010, 1023), (0, 30)], "cap1024.jsonl");
 }
 
-/// The longest admitted context on this fixture: the unit-tau position limit
-/// (8192) of a 8200-row load. The last legal row 8191 is stepped, the next one
-/// (non-unit tau) is refused.
+/// Across the τ floor (8192) on a 8200-row load: rows 8184..=8191 run at unit
+/// τ, 8192..=8199 at non-unit τ (both producers read the same per-load table),
+/// frozen must equal stock bitwise on every row, the last legal row 8199 is
+/// stepped and the capacity row 8200 is refused.
 #[test]
 #[ignore = "needs the typed-XTS artifact on a gfx1201 / gfx1100 / gfx1151 card"]
-fn frozen_vs_stock_longest_8192() {
-    run_matrix(8200, &[(8184, 8191)], "cap8200.jsonl");
+fn frozen_vs_stock_across_tau_floor() {
+    run_matrix(8200, &[(8184, 8199)], "cap8200.jsonl");
 }
 
 // ---------------------------------------------------------------------------
