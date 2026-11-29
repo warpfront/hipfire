@@ -21,6 +21,7 @@ pub mod dflash_hidden_scatter;
 pub mod dflash_sampled_accept;
 pub mod dflash_selector;
 pub mod dflash_state_copy;
+pub mod dspark_tower;
 mod dispatch;
 pub mod draft_lane_conv;
 pub mod draft_lane_rows;
