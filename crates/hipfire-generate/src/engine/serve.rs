@@ -783,14 +783,21 @@ impl Driver {
                     // resident state does not drop it. An unrepaired terminal
                     // window left no live state: its snapshots only.
                     let kept: &[u32] = if live.invalidated { &[] } else { &live.history };
-                    let state = m.state.as_deref_mut().ok_or("the model has no state")?;
+                    let LoadedModel {
+                        state, speculator, ..
+                    } = &mut *m;
+                    let state = state.as_deref_mut().ok_or("the model has no state")?;
                     state.session_commit_live_mesh(gpus, kept);
-                    // A resident speculative turn keeps no lane record: a
-                    // record parks through the AR `park`, which does not move
-                    // the drafter's state (only `park_window` does).
-                    if keeps_records && !live.invalidated && live.spec.is_none() {
-                        if let Some(lanes) = lanes_of(m) {
-                            keep_record(lanes, runner, gpus, live.tag, &live.history);
+                    if keeps_records && !live.invalidated {
+                        if let Some(lanes) = state.mesh_family().and_then(|f| f.mesh_lanes()) {
+                            keep_record(
+                                lanes,
+                                runner,
+                                gpus,
+                                live.tag,
+                                &live.history,
+                                speculator.as_deref_mut().filter(|_| live.spec.is_some()),
+                            );
                         }
                     }
                     self.core.release_resident();
@@ -998,24 +1005,73 @@ fn make_room(lanes: &mut dyn MeshLanes, records: &mut Vec<LaneRecord>) -> bool {
 
 /// Keep the resident conversation that just committed (`tokens`, live) as a
 /// lane record; without room it stays the resident live state alone.
+/// `drafter`: a speculative request's, whose state a window lane takes.
 fn keep_record(
     lanes: &mut dyn MeshLanes,
     runner: &mut MeshRunner,
     gpus: &mut Gpus,
     tag: u64,
     tokens: &[u32],
+    drafter: Option<&mut (dyn Speculator + 'static)>,
 ) {
-    if !make_room(lanes, &mut runner.records) {
+    if lanes.windows() != drafter.is_some() || !make_room(lanes, &mut runner.records) {
         return;
     }
-    // A record never decodes: its seed is never run.
-    match lanes.park(gpus, tag, tokens, &[], 0, 0) {
-        Ok(()) => runner.records.push(LaneRecord {
+    match park_record(lanes, gpus, tag, tokens, drafter) {
+        Ok(true) => runner.records.push(LaneRecord {
             tag,
             tokens: tokens.to_vec(),
         }),
+        Ok(false) => {}
         Err(error) => eprintln!("[engine] conversation not kept in a lane: {error}"),
     }
+}
+
+/// Move the resident state, which ran `ran`, into lane `tag` as a record: a
+/// record never decodes, so its seed is never run. A window (MTP) store takes
+/// the speculative request's `drafter` state with it ([`MeshLanes::park_window`]),
+/// then the drafter resets for the next request. `Ok(false)`: nothing moved
+/// (an AR request on a window store, a speculative one on an AR store, or a
+/// refused park); `Err`: the state moved, then the drafter reset failed (the
+/// lane is freed).
+fn park_record(
+    lanes: &mut dyn MeshLanes,
+    gpus: &mut Gpus,
+    tag: u64,
+    ran: &[u32],
+    drafter: Option<&mut (dyn Speculator + 'static)>,
+) -> Result<bool, String> {
+    // The park refuses a state that does not sit after `ran`, before it
+    // moves anything.
+    let parked = match drafter {
+        Some(drafter) if lanes.windows() => lanes
+            .park_window(gpus, tag, ran, &[0], &mut *drafter, 0)
+            .map(|()| Some(drafter)),
+        None if !lanes.windows() => lanes.park(gpus, tag, ran, &[], 0, 0).map(|()| None),
+        _ => return Ok(false),
+    };
+    match parked {
+        Ok(Some(drafter)) => reset_parked_drafter(&mut gpus.devices[0], drafter)
+            .map(|()| true)
+            .inspect_err(|_| lanes.free_lane(tag)),
+        Ok(None) => Ok(true),
+        Err(error) => {
+            eprintln!("[engine] conversation not kept in a lane: {error}");
+            Ok(false)
+        }
+    }
+}
+
+/// The drafter after its state moved into a lane: reset for the next
+/// request, the resident graphs re-captured (the legacy promotion's release).
+fn reset_parked_drafter(
+    gpu: &mut rdna_compute::Gpu,
+    drafter: &mut dyn Speculator,
+) -> Result<(), String> {
+    let reset = drafter.reset(gpu);
+    crate::common::fail_closed_invalidate_graphs_and_replay(gpu);
+    gpu.replay.rearm_after_layout_growth();
+    reset.map_err(|error| format!("drafter reset after its park: {error}"))
 }
 
 /// `engine_loop_ab.py --batch` reads this line to prove which path a cancel
@@ -1028,9 +1084,9 @@ fn log_resident_cancel(tag: u64) {
 /// one release for both, so the cancel keeps its own conversation at its
 /// turn's mark where it can and changes no other request. `history`: the
 /// tokens its turn committed (empty inside its prompt); `fed`: the rows its
-/// state ran. A speculative target that keeps sessions keeps what it ran
-/// past the prompt live, as the legacy cancel does; an AR request rewinds in
-/// a lane ([`park_cancelled`]); else the resident state rolls back.
+/// state ran. The state rewinds in a lane ([`park_cancelled`]); else a
+/// speculative target that keeps sessions keeps what it ran past the prompt
+/// live, as the legacy cancel does; else the resident state rolls back.
 #[allow(clippy::too_many_arguments)]
 fn release_cancelled(
     state: &mut dyn ArchModel,
@@ -1045,6 +1101,24 @@ fn release_cancelled(
     fed: usize,
     mut request: Option<MeshRequest>,
 ) -> Result<(), String> {
+    // Inside its prompt the state holds the prompt rows it ran. Past it, a
+    // speculative state sits at its window's seed (`fed`); an AR run counts
+    // no decode rows in `fed`, and its drained state holds its whole turn.
+    let ran = match (history.len() >= prompt.len(), spec) {
+        (true, true) => &history[..fed.min(history.len())],
+        (true, false) => history,
+        (false, _) => &prompt[..fed.min(prompt.len())],
+    };
+    let drafter = speculator.as_deref_mut().filter(|_| spec);
+    let parked = state
+        .mesh_family()
+        .and_then(|family| family.mesh_lanes())
+        .and_then(|lanes| {
+            park_cancelled(lanes, runner, gpus, tag, prompt, ran, &mut request, drafter)
+        });
+    if let Some(parked) = parked {
+        return parked;
+    }
     if spec {
         if super::spec::keep_fed(state, gpus, history, fed, prompt.len()) {
             return Ok(());
@@ -1054,19 +1128,6 @@ fn release_cancelled(
             None => return Err("the drafter did not come back".into()),
         }
     } else {
-        // Inside its prompt the state holds the prompt rows it ran.
-        let ran = if history.len() >= prompt.len() {
-            history
-        } else {
-            &prompt[..fed.min(prompt.len())]
-        };
-        let parked = state
-            .mesh_family()
-            .and_then(|family| family.mesh_lanes())
-            .and_then(|lanes| park_cancelled(lanes, runner, gpus, tag, prompt, ran, &mut request));
-        if let Some(parked) = parked {
-            return parked;
-        }
         // The turn's prompt snapshots stay published, as `reset_drafting`
         // keeps a speculative one's.
         state.session_commit_live_mesh(gpus, &[]);
@@ -1074,12 +1135,14 @@ fn release_cancelled(
     rollback(state, runner, gpus, spec_deferred_seed, request)
 }
 
-/// A resident AR request the client cancelled, its state drained after
-/// `ran` (its prompt's rows so far, or its whole turn): the state moves into
-/// a lane, which rewinds to its turn's mark as a cancelled lane request's
-/// does ([`cancel_lane`]), so another conversation's turn on the resident
-/// state does not drop it. `None`: the state did not move, and the caller
-/// rolls it back.
+/// A resident request the client cancelled, its state drained after `ran`
+/// (its prompt's rows so far, or its whole turn): the state (a speculative
+/// request's with its `drafter`'s, [`park_record`]) moves into a lane, which
+/// rewinds to its turn's mark as a cancelled lane request's does
+/// ([`cancel_lane`]), so another conversation's turn on the resident state
+/// does not drop it. `None`: the state did not move, and the caller rolls it
+/// back.
+#[allow(clippy::too_many_arguments)]
 fn park_cancelled(
     lanes: &mut dyn MeshLanes,
     runner: &mut MeshRunner,
@@ -1088,20 +1151,19 @@ fn park_cancelled(
     prompt: &[u32],
     ran: &[u32],
     request: &mut Option<MeshRequest>,
+    drafter: Option<&mut (dyn Speculator + 'static)>,
 ) -> Option<Result<(), String>> {
-    // A window (MTP) store parks no AR request: it rolls back.
     if !lanes.keeps_records()
-        || lanes.windows()
+        || lanes.windows() != drafter.is_some()
         || ran.is_empty()
         || !make_room(lanes, &mut runner.records)
     {
         return None;
     }
-    // A record never decodes: its seed is never run. The park refuses a state
-    // that does not sit after `ran`, before it moves anything.
-    if let Err(error) = lanes.park(gpus, tag, ran, &[], 0, 0) {
-        eprintln!("[engine] cancelled conversation not kept in a lane: {error}");
-        return None;
+    match park_record(lanes, gpus, tag, ran, drafter) {
+        Ok(true) => {}
+        Ok(false) => return None,
+        Err(error) => return Some(Err(error)),
     }
     if let Some(request) = request.take() {
         if let Err(error) = runner.end(request, gpus) {
@@ -1109,7 +1171,16 @@ fn park_cancelled(
             return Some(Err(error));
         }
     }
-    cancel_lane(lanes, &mut runner.records, tag, prompt);
+    if lanes.rewind_point(tag).is_none() && ran.len() < prompt.len() {
+        // No mark (no prompt row of this turn ran yet): the lane holds
+        // exactly `ran`, a prefix of the prompt, its conversation's record.
+        runner.records.push(LaneRecord {
+            tag,
+            tokens: ran.to_vec(),
+        });
+    } else {
+        cancel_lane(lanes, &mut runner.records, tag, prompt);
+    }
     Some(Ok(()))
 }
 
@@ -1761,10 +1832,7 @@ impl Batch for Ctx<'_> {
             stats: None,
             ..SpecDone::of(&d)
         });
-        let gpu = &mut self.gpus.devices[0];
-        let reset = d.drafter.reset(gpu);
-        crate::common::fail_closed_invalidate_graphs_and_replay(gpu);
-        gpu.replay.rearm_after_layout_growth();
+        let reset = reset_parked_drafter(&mut self.gpus.devices[0], &mut *d.drafter);
         *self.speculator = Some(d.drafter);
         if let Err(error) = reset {
             // The request fails from the resident state, which rolls back:
@@ -1776,7 +1844,7 @@ impl Batch for Ctx<'_> {
             {
                 lanes.free_lane(live.tag);
             }
-            return Err(format!("drafter reset after its park: {error}"));
+            return Err(error);
         }
         Ok(())
     }
