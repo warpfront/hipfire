@@ -1032,15 +1032,17 @@ def self_test():
     mixed = arm(loop="engine")
     mixed["cold"][0]["done"].pop("loop")
     assert not ok(mixed)
-    # HIPF-631: a verify-only load ack names every engine-arm fallback.
-    named = arm(loop="engine")
-    named["load"][0]["done"]["engine"] = {
-        "ar": {"engine": False}, "verify": {"engine": True, "drafter": "mtp"}}
-    assert ok(named)
-    named["cold"][0]["done"].update(loop="legacy", fallback=[{"kind": "engine_to_legacy", "reason": "x"}])
-    assert ok(named)
-    named["cold"][0]["done"].pop("fallback")
-    assert not ok(named)  # silent fallback
+    # Each engine route independently requires a reason for a legacy finish.
+    for caps in ({"ar": {"engine": True}, "verify": None},
+                 {"ar": {"engine": False}, "verify": {"engine": True, "drafter": "mtp"}}):
+        named = arm(loop="engine")
+        named["load"][0]["done"]["engine"] = caps
+        assert ok(named)
+        done = named["cold"][0]["done"]
+        done.update(loop="legacy", fallback=[{"kind": "engine_to_legacy", "reason": "x"}])
+        assert ok(named)
+        done.pop("fallback")
+        assert not ok(named)  # silent fallback
     aborted = arm()
     aborted["cold"][0]["done"].update(finish_reason="aborted", completion_tokens=0)
     named["cold"][0]["done"].update(finish_reason="aborted", completion_tokens=0)

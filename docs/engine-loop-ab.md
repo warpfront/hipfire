@@ -539,14 +539,15 @@ flock ~/.halo-gpu.lock python3 scripts/engine_loop_ab.py \
     --out ~/mesh-validation/HIPF-719/mtp-prefill --batch-only
 ```
 
-## Zero-token forced-fallback regression
+## Fallback regressions
 
 The generic `loop_checks` gate exempts an abort only when `completion_tokens`
 is the integer `0`; that count does not prove the request was unadmitted, and
 the generic gate does not verify fallback order or reasons. This focused live
 check requires the verify-only Qwen4 MTP load ack and the ordered `spec_to_ar`,
-`engine_to_legacy` steps with nonempty reasons. It saves the actual daemon wire
-as `<out>/<route>.jsonl` and stderr beside it.
+`engine_to_legacy` steps with nonempty reasons. It requires no `token`,
+`reasoning`, or `committed` events before the terminal. It saves the daemon
+wire as `<out>/<route>.jsonl` and stderr beside it.
 
 Run under the GPU lock:
 
@@ -556,6 +557,11 @@ flock ~/.halo-gpu.lock python3 scripts/check-engine-fallback.py \
     --route benchmarks/engine-loop-ab/qwen4-mq4xts-mtp.json \
     --out ~/mesh-validation/HIPF-706/zero-fallback
 ```
+
+Add `--glimmer ~/.hipfire/models/muse-glimmer-30b.mq4` to run the reload
+regression in the same daemon. The probe records a fallback on `(x, 1)`,
+reloads with Glimmer, and reuses `(x, 1)` as a fixed-lane batch arrival.
+It requires two active lanes and no inherited fallback on either terminal.
 
 ## Coverage gaps
 
