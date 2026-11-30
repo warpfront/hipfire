@@ -1652,12 +1652,21 @@ pub(crate) fn run() {
     // available without a new MoE GEMV kernel).
     let use_mtp_precise = format == "deepseek4-mtp-precise";
     let use_mq4g256 = format == "mq4v1" || format == "mq4g256" || format == "magnum";
-    let use_mq4v2 = format == "mq4v2" || format == "mq4" || format == "mq4g256v2";
+    // Experts-only Lloyd (Inkling-2 Lever 1): dense tensors stay qt44 (the
+    // dense dispatch checks use_mq4v2 first), routed experts go qt52 (the
+    // arch-24 expert ingest checks use_mq4v2_lloyd). Reuses both existing
+    // arms; no new quant math. The symmetric-base `-mq4` recipe (symmetric
+    // non-XT dense+experts for the XTS-vs-Lloyd head-to-head) hooks in here
+    // later as a separate `--format` arm — it is not this recipe.
+    let use_mq4l_experts_only = format == "mq4l-experts" || format == "mq4v2-lloyd-experts";
+    let use_mq4v2 =
+        format == "mq4v2" || format == "mq4" || format == "mq4g256v2" || use_mq4l_experts_only;
     let use_mq4v2_lloyd = format == "mq4v2-lloyd"
         || format == "mq4v2l"
         || format == "mq4l"
         || format == "mq4g256v2l"
-        || format == "mq4g256v2-lloyd";
+        || format == "mq4g256v2-lloyd"
+        || use_mq4l_experts_only;
     let use_hfq4g256 = format == "hfq4g256" || format == "hfq4" || format == "hf4";
     let use_hfq_mixed = format == "hfq-mixed"; // Q8 attn + HFQ4 FFN
     let use_mq6g256 = format == "mq6" || format == "mq6g256";
@@ -2528,6 +2537,11 @@ pub(crate) fn run() {
         );
     } else if inkling2_f16_router {
         eprintln!("Inkling-2: routers kept F16 from the source (A_R control)");
+    }
+    if inkling2_recipe.mq4l_experts {
+        eprintln!(
+            "Inkling-2 MQ4L-experts layout: dense qt44, routed experts qt52 + F32[16] lloyd_levels sidecars"
+        );
     }
 
     // Load the imatrix now that the checkpoint's config is available: the
@@ -3674,8 +3688,35 @@ pub(crate) fn run() {
                     }
                     f32_e = grouped;
                 }
-                let data = quantize_mq4g256(&f32_e, &signs1, &signs2);
                 let leaf = if is_w13 { "gate_up_proj" } else { "down_proj" };
+                let weight_name = format!("{base}.experts.{e}.{leaf}.weight");
+                if use_mq4v2_lloyd {
+                    // MQ4L experts-only (and full `mq4v2-lloyd`): byte-identical
+                    // 136 B V2 group container plus a per-tensor F32[16]
+                    // `lloyd_levels` sidecar, judged by the end-of-run ≥12%
+                    // family gate. Dense keeps the `use_mq4v2` arm above, so
+                    // `mq4l-experts` stays dense-qt44 by construction.
+                    let r = quantize_mq4g256v2_lloyd(&f32_e, rows, cols, &signs1, &signs2);
+                    lloyd_v2_stats_record(&weight_name, &r);
+                    hfq_tensors.push(HfqTensor {
+                        name: weight_name.clone(),
+                        quant_type: QuantType::MQ4G256V2L,
+                        shape: vec![rows as u32, cols as u32],
+                        group_size: 256,
+                        data: r.data,
+                        spilled_len: 0,
+                    });
+                    hfq_tensors.push(HfqTensor {
+                        name: lloyd_levels_sidecar_name(&weight_name),
+                        quant_type: QuantType::F32,
+                        shape: vec![16],
+                        group_size: 0,
+                        data: lloyd_levels_to_f32_bytes(&r.levels),
+                        spilled_len: 0,
+                    });
+                    continue;
+                }
+                let data = quantize_mq4g256(&f32_e, &signs1, &signs2);
                 hfq_tensors.push(HfqTensor {
                     name: format!("{base}.experts.{e}.{leaf}.weight"),
                     quant_type: QuantType::MQ4G256,

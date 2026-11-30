@@ -2768,10 +2768,7 @@ fn run_visit(
             ),
             "v cache write"
         );
-    } else if !matches!(
-        gs.kv_codec,
-        Inkling2KvCodec::F16 | Inkling2KvCodec::Q8
-    ) {
+    } else if !matches!(gs.kv_codec, Inkling2KvCodec::F16 | Inkling2KvCodec::Q8) {
         let row_bytes = gs.kv_codec.kv_row_bytes(hd);
         match gs.kv_codec {
             Inkling2KvCodec::Q4 => step!(
@@ -2841,7 +2838,6 @@ fn run_visit(
                 "v cache write"
             );
         }
-
     }
     gs.visit_cap[visit] = pos + 1;
     let attn_heads = step!(at(gpu, &mut tmp, &[eattn], "attn_heads"), "alloc");
@@ -3074,20 +3070,40 @@ fn run_visit(
             at(gpu, &mut tmp, &[cfg.n_expert_used, inter], "up_b"),
             "alloc"
         );
-        step!(
-            gpu.gemv_hfq4g256_moe_gate_up_k8_indexed_batched(
-                &tmp[ptr_gu],
-                &tmp[topk_idx],
-                &tmp[ffn_x_rot],
-                &tmp[gate_b],
-                &tmp[up_b],
-                2 * inter,
-                e,
-                cfg.n_expert_used,
-                1
-            ),
-            "gate_up"
-        );
+        // Lloyd-routed experts (mq4l artifact, qt52) take the centered-codebook
+        // twins; every other artifact keeps the exact uniform calls below.
+        if layer.experts[0].gate_up.gpu_dtype == DType::MQ4G256V2Lloyd {
+            step!(
+                gpu.gemv_mq4g256v2l_moe_gate_up_k8_indexed_batched(
+                    &tmp[ptr_gu],
+                    &tmp[topk_idx],
+                    &tmp[ffn_x_rot],
+                    &tmp[gate_b],
+                    &tmp[up_b],
+                    2 * inter,
+                    e,
+                    cfg.n_expert_used,
+                    1,
+                    layer.experts[0].gate_up.lloyd_lut_f16
+                ),
+                "gate_up"
+            );
+        } else {
+            step!(
+                gpu.gemv_hfq4g256_moe_gate_up_k8_indexed_batched(
+                    &tmp[ptr_gu],
+                    &tmp[topk_idx],
+                    &tmp[ffn_x_rot],
+                    &tmp[gate_b],
+                    &tmp[up_b],
+                    2 * inter,
+                    e,
+                    cfg.n_expert_used,
+                    1
+                ),
+                "gate_up"
+            );
+        }
         step!(cap_put(cap, gpu, "gate_b", &tmp[gate_b]), "capture");
         step!(cap_put(cap, gpu, "up_b", &tmp[up_b]), "capture");
         let act = step!(
@@ -3129,19 +3145,36 @@ fn run_visit(
             at(gpu, &mut tmp, &[cfg.n_expert_used, e], "down_exp"),
             "alloc"
         );
-        step!(
-            gpu.gemv_mq4g256v2_moe_down_k8_indexed_batched_expanded(
-                &tmp[ptr_dn],
-                &tmp[topk_idx],
-                &tmp[rot],
-                &tmp[down_exp],
-                e,
-                1280,
-                cfg.n_expert_used,
-                1
-            ),
-            "down"
-        );
+        if layer.experts[0].down.gpu_dtype == DType::MQ4G256V2Lloyd {
+            step!(
+                gpu.gemv_mq4g256v2l_moe_down_k8_indexed_batched_expanded(
+                    &tmp[ptr_dn],
+                    &tmp[topk_idx],
+                    &tmp[rot],
+                    &tmp[down_exp],
+                    e,
+                    1280,
+                    cfg.n_expert_used,
+                    1,
+                    layer.experts[0].down.lloyd_lut_f16
+                ),
+                "down"
+            );
+        } else {
+            step!(
+                gpu.gemv_mq4g256v2_moe_down_k8_indexed_batched_expanded(
+                    &tmp[ptr_dn],
+                    &tmp[topk_idx],
+                    &tmp[rot],
+                    &tmp[down_exp],
+                    e,
+                    1280,
+                    cfg.n_expert_used,
+                    1
+                ),
+                "down"
+            );
+        }
         step!(cap_put(cap, gpu, "down_exp", &tmp[down_exp]), "capture");
         step!(cap_put(cap, gpu, "rot_b", &tmp[rot]), "capture");
         down_exp
@@ -3732,7 +3765,7 @@ pub fn forward_token_gpu_capture(
 
 #[cfg(test)]
 mod tests {
-    use crate::gpu::{SWA_WINDOW_ROWS, swa_gather_map, swa_slot, swa_window_len};
+    use crate::gpu::{swa_gather_map, swa_slot, swa_window_len, SWA_WINDOW_ROWS};
 
     /// Simulate `n` sequential ring writes into a tag array, as `run_visit`
     /// does (`tags[slot] = pos`), then check the gather map at `pos`.
@@ -3822,9 +3855,8 @@ mod tests {
         fwht_lloyd_dequantize_row, fwht_lloyd_quantize_row_f32, head_view, launch_attn,
         launch_fwht_o_postinvert, launch_fwht_q_preconvert, launch_kv_write_fwht4_lloyd4_batched,
         launch_kv_write_fwht4_lloyd4_rows, launch_kv_write_fwht_lloyd_batched,
-        launch_kv_write_q4_batched, launch_kv_write_q4_rows,
-        packed_cache_rows, q4_quantize_row_f32, sub_buf, upload_pooled, view2, Inkling2GpuState,
-        Inkling2KvCodec,
+        launch_kv_write_q4_batched, launch_kv_write_q4_rows, packed_cache_rows,
+        q4_quantize_row_f32, sub_buf, upload_pooled, view2, Inkling2GpuState, Inkling2KvCodec,
     };
     use hip_bridge::DeviceBuffer;
     use hipfire_runtime::weight_backend::dequantize_weight_to_f32 as q4_decode;
@@ -5580,8 +5612,8 @@ mod tests {
     #[ignore = "requires gfx1100 or gfx1151 and the HIP toolchain (diagnostic timing)"]
     fn gpu_q4_fa2_three_arm_direct_timing() {
         use rdna_compute::inkling2_attention::{
-        inkling2_attn_fa2_long_splits, inkling2_attn_fa2_splits, Fa2Bias,
-    };
+            inkling2_attn_fa2_long_splits, inkling2_attn_fa2_splits, Fa2Bias,
+        };
 
         let mut gpu = Gpu::init().expect("GPU required");
         assert!(
@@ -5929,8 +5961,7 @@ mod tests {
         ensure_q4_kernels(&mut gpu).expect("q4 kernels");
         let cfg = crate::config::Inkling2Config::from_metadata_json(crate::TEST_METADATA).unwrap();
         let state =
-            Inkling2GpuState::new_with_max_seq(&mut gpu, &cfg, 2, Inkling2KvCodec::Q4)
-                .unwrap();
+            Inkling2GpuState::new_with_max_seq(&mut gpu, &cfg, 2, Inkling2KvCodec::Q4).unwrap();
         assert_eq!(state.kv_codec, Inkling2KvCodec::Q4);
         // Exact-gfx1100 Q4 loads admit the KT64 one-row decode FA2 route.
         assert!(state.attn_fa2);
@@ -6158,8 +6189,7 @@ mod tests {
             _ => unreachable!(),
         }
         let cfg = crate::config::Inkling2Config::from_metadata_json(crate::TEST_METADATA).unwrap();
-        let mut state =
-            Inkling2GpuState::new_with_max_seq(&mut gpu, &cfg, 1025, mode).unwrap();
+        let mut state = Inkling2GpuState::new_with_max_seq(&mut gpu, &cfg, 1025, mode).unwrap();
         assert_eq!(state.kv_codec, mode);
         assert!(!state.attn_fa2);
         let full_visit = (0..cfg.loop_cfg.n_slot())
@@ -6451,13 +6481,11 @@ mod tests {
         state.reset_session_state(&mut gpu).unwrap();
         assert_eq!(state.seq_pos, 0);
         assert!(state.visit_cap.iter().all(|&n| n == 0));
-        assert!(
-            state
-                .visit_pos_tags
-                .iter()
-                .flat_map(|tags| tags.iter())
-                .all(|&tag| tag == 0)
-        );
+        assert!(state
+            .visit_pos_tags
+            .iter()
+            .flat_map(|tags| tags.iter())
+            .all(|&tag| tag == 0));
         assert_eq!(state.kv_codec, mode);
         assert!(!state.attn_fa2);
         eprintln!(

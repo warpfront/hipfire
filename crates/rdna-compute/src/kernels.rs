@@ -3607,6 +3607,23 @@ pub const GEMV_MQ4G256V2_MOE_DOWN_K8_INDEXED_BATCHED_EXPANDED_SRC: &str = concat
     include_str!("../../../kernels/src/gemv_mq4g256v2_moe_down_k8_indexed_batched_expanded.hip")
 );
 
+/// MQ4G256V2-Lloyd (qt=52) sister of
+/// [`GEMV_MQ4G256V2_MOE_DOWN_K8_INDEXED_BATCHED_EXPANDED_SRC`]. Same tiling,
+/// expanded [N×K_TOP×M] contract and grid; nibbles decode through the
+/// per-tensor centered f16 codebook (8 LUT dwords in kernargs, staged to LDS).
+/// Headers must be centered at upload; uncentered bytes mis-decode.
+pub const GEMV_MQ4G256V2L_MOE_DOWN_K8_INDEXED_BATCHED_EXPANDED_SRC: &str = concat!(
+    "#define HIPFIRE_GFX12_WEIGHT_CACHE_ELIGIBLE 1\n",
+    include_str!("../../../kernels/src/gfx12_weight_cache_policy.inc"),
+    include_str!("../../../kernels/src/gemv_mq4g256v2l_moe_down_k8_indexed_batched_expanded.hip")
+);
+
+/// MQ4G256V2-Lloyd (qt=52) N-batched sister of
+/// [`GEMV_MQ4G256V2_MOE_GATE_UP_K8_INDEXED_BATCHED_SRC`]. Same grid/ABI/output
+/// split plus 8 LUT dwords; LUT decode only.
+pub const GEMV_MQ4G256V2L_MOE_GATE_UP_K8_INDEXED_BATCHED_SRC: &str =
+    include_str!("../../../kernels/src/gemv_mq4g256v2l_moe_gate_up_k8_indexed_batched.hip");
+
 /// MQ6G256V2 (qt=47) sister of
 /// [`GEMV_MQ4G256V2_MOE_DOWN_K8_INDEXED_BATCHED_EXPANDED_SRC`]. Same tiling,
 /// expanded [N×K_TOP×M] contract, and optional LAST_COMBINE tail; differs in
@@ -12020,6 +12037,23 @@ mod mqv2_moe {
         assert!(GEMV_MQ6G256V2_MOE_DOWN_K8_INDEXED_BATCHED_EXPANDED_SRC
             .contains("gemv_mq6g256v2_moe_down_k8_indexed_batched_expanded"));
         assert!(GEMV_MQ6G256V2_MOE_NINEPATH_D4_SRC.contains("void gemv_mq6g256v2_moe_ninepath_d4("));
+    }
+
+    #[test]
+    fn mq4v2l_moe_sources_expose_expected_symbols() {
+        assert!(GEMV_MQ4G256V2L_MOE_GATE_UP_K8_INDEXED_BATCHED_SRC
+            .contains("void gemv_mq4g256v2l_moe_gate_up_k8_indexed_batched("));
+        assert!(GEMV_MQ4G256V2L_MOE_DOWN_K8_INDEXED_BATCHED_EXPANDED_SRC
+            .contains("void gemv_mq4g256v2l_moe_down_k8_indexed_batched_expanded("));
+        // LUT decode present, uniform affine decode absent.
+        assert!(GEMV_MQ4G256V2L_MOE_GATE_UP_K8_INDEXED_BATCHED_SRC.contains("MQ4V2_LUT("));
+        assert!(GEMV_MQ4G256V2L_MOE_DOWN_K8_INDEXED_BATCHED_EXPANDED_SRC.contains("MQ4V2_LUT("));
+        // No shared V2 source gained LUT lines (new files only).
+        assert!(!GEMV_MQ4G256V2_MOE_GATE_UP_K8_INDEXED_BATCHED_SRC.contains("MQ4V2_LUT("));
+        assert!(!GEMV_MQ4G256V2_MOE_DOWN_K8_INDEXED_BATCHED_EXPANDED_SRC.contains("MQ4V2_LUT("));
+        // Lloyd down keeps the gfx12 weight-cache preamble contract.
+        assert!(GEMV_MQ4G256V2L_MOE_DOWN_K8_INDEXED_BATCHED_EXPANDED_SRC
+            .starts_with("#define HIPFIRE_GFX12_WEIGHT_CACHE_ELIGIBLE 1\n"));
     }
 
     #[test]

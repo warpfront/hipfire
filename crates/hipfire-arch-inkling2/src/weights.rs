@@ -33,6 +33,11 @@ pub struct Inkling2Weights {
     /// `Some` iff the file carries the typed `qt44-padded-awq-v1` layout and
     /// [`certify_xts`] accepted it; `None` for the legacy (shipped RTN) layout.
     pub xts: Option<XtsCertificate>,
+    /// `Some` iff the file is an MQ4L-experts artifact (dense qt44, routed
+    /// experts qt52 with per-tensor codebooks, F16 routers) and
+    /// [`certify_mq4l`] accepted it; `None` for every other file, including
+    /// the uniform RTN file (qt13 experts) and the symmetric XTS file.
+    pub mq4l: Option<Mq4lCertificate>,
 }
 
 impl WeightSource for Inkling2Weights {
@@ -105,11 +110,22 @@ impl Inkling2Weights {
         } else {
             None
         };
+        // MQ4L-experts (weight Lever 2 admission probe): a file whose layer-0
+        // expert-0 gate_up is qt52 wants the Lloyd route, so certify it hard —
+        // a half-Lloyd file fails here with the exact tensor, instead of
+        // loading into a mixed state the blocked prefill must then refuse.
+        // Every other legacy file (uniform qt13/qt44 experts) skips this.
+        let mq4l = if !cfg.mq4_layout.is_xts() && wants_mq4l(&tensors, cfg) {
+            Some(certify_mq4l(&tensors, cfg)?)
+        } else {
+            None
+        };
 
         Ok(Self {
             tensors,
             f32_cache: std::sync::Mutex::new(HashMap::new()),
             xts,
+            mq4l,
         })
     }
 
@@ -141,6 +157,28 @@ impl Inkling2Weights {
             .ok_or_else(|| format!("inkling2: tensor not found: {name}"))?;
         let shape: Vec<usize> = t.info.shape.iter().map(|&d| d as usize).collect();
         let n: usize = shape.iter().product();
+        // qt52 (MQ4L experts): per-tensor Lloyd codebook in the
+        // `<stem>.lloyd_levels.weight` sidecar (F32[16]); decode with the
+        // levels-parameterized arm — the generic decoder stays fail-closed.
+        if t.info.quant_type == 52 {
+            let levels = crate::gpu::load_lloyd_levels(self, name)?;
+            if shape.len() != 2 {
+                return Err(format!("inkling2: qt52 tensor not 2-D: {name}"));
+            }
+            let vals = crate::gpu::decode_mq4v2_lloyd_flat(&t.data, shape[0], shape[1], &levels)?;
+            if vals.len() != n {
+                return Err(format!(
+                    "inkling2: decoded {name} to {} values, expected {n}",
+                    vals.len()
+                ));
+            }
+            let result = (shape, vals);
+            self.f32_cache
+                .lock()
+                .unwrap()
+                .insert(name.to_string(), result.clone());
+            return Ok(result);
+        }
         let vals = hipfire_runtime::weight_backend::dequantize_weight_to_f32(
             t.info.quant_type,
             &t.data,
@@ -653,6 +691,342 @@ pub fn certify_xts(
         awq_sidecars: n_calibrated,
         down_k_logical: down_logical,
         down_k_physical: down_phys,
+    })
+}
+
+// ── MQ4L-experts admission (weight Lever 2) ────────────────────────────────
+//
+// The MQ4L-experts artifact is the uniform file with its routed experts
+// swapped to qt52 (+ per-tensor F32[16] `lloyd_levels` sidecars): dense
+// stays uniform qt44 (affine headers, no AWQ sidecars), routers stay F16.
+// Unlike `certify_xts` no symmetry is read anywhere — Lloyd codebooks have
+// no symmetric contract — and unlike the XTS census no AWQ sidecars exist.
+
+/// qt value of the Lloyd expert tensors.
+const QT_MQ4G256V2LLOYD: u8 = 52;
+
+/// What the MQ4L certifier established about one physical layer.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Mq4lLayerFacts {
+    /// Every attention projection is qt44 (uniform-file bytes; headers are
+    /// never read as symmetric).
+    pub dense_qt44: bool,
+    /// Every routed-expert gate_up / down is qt52 with a valid codebook.
+    pub experts_lloyd: bool,
+    /// Routed-expert codebook sidecars of the layer (`2 * n_experts`).
+    pub expert_sidecars: usize,
+}
+
+/// Result of [`certify_mq4l`]: host-side facts the blocked-prefill admission
+/// (`crate::gpu_prefill::prefill_supported`) is built from.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Mq4lCertificate {
+    pub layers: Vec<Mq4lLayerFacts>,
+    /// Stored K of the routed down projection (logical `inter`; the upload
+    /// pads it to `inter.next_multiple_of(256)`).
+    pub down_k_logical: usize,
+}
+
+/// Admission probe behind [`Inkling2Weights::load`]: a file whose layer-0
+/// expert-0 gate_up is qt52 wants the Lloyd route. Every other legacy file
+/// (uniform qt13/qt44 experts, dense-only Lloyd experiments) skips the MQ4L
+/// cert entirely.
+fn wants_mq4l(tensors: &HashMap<String, RawTensor>, _cfg: &crate::config::Inkling2Config) -> bool {
+    let name = "model.llm.layers.0.mlp.experts.0.gate_up_proj.weight";
+    tensors
+        .get(name)
+        .is_some_and(|t| t.info.quant_type == QT_MQ4G256V2LLOYD)
+}
+
+/// Validate one dense (attention) tensor of an MQ4L file: qt44 `[m, k]`,
+/// exact bytes. Headers are NOT read as symmetric (uniform-file affine grid).
+fn mq4l_check_dense(
+    tensors: &HashMap<String, RawTensor>,
+    name: &str,
+    m: usize,
+    k: usize,
+) -> Result<(), String> {
+    let t = tensors
+        .get(name)
+        .ok_or_else(|| format!("inkling2 mq4l: missing {name}"))?;
+    let shape: Vec<usize> = t.info.shape.iter().map(|&d| d as usize).collect();
+    if t.info.quant_type != QT_MQ4G256V2 || shape != [m, k] {
+        return Err(format!(
+            "inkling2 mq4l: {name}: qt {} shape {shape:?}, expected dense qt44 [{m}, {k}]",
+            t.info.quant_type
+        ));
+    }
+    if k % 256 != 0 {
+        return Err(format!(
+            "inkling2 mq4l: {name}: K {k} is not a multiple of 256"
+        ));
+    }
+    let want = m * (k / 256) * MQ4V2_GROUP_BYTES;
+    if t.data.len() != want {
+        return Err(format!(
+            "inkling2 mq4l: {name}: {} bytes, expected {m} rows x {} B = {want}",
+            t.data.len(),
+            (k / 256) * MQ4V2_GROUP_BYTES
+        ));
+    }
+    Ok(())
+}
+
+/// Validate one layer's routed experts are all qt52 with valid codebooks:
+/// `gate_up [2*inter, e]`, `down [e, down_logical]`, exact bytes, and a
+/// parseable F32[16] `<stem>.lloyd_levels.weight` sidecar each.
+fn mq4l_certify_experts(
+    tensors: &HashMap<String, RawTensor>,
+    p: &str,
+    e: usize,
+    inter: usize,
+    down_logical: usize,
+    n_experts: usize,
+) -> Result<(), String> {
+    use hipfire_runtime::lloyd_lut::{lloyd_levels_from_sidecar, lloyd_sidecar_name};
+    // One quant type per expert table: a mix is its own diagnostic.
+    let mut qts: Vec<(usize, &str, u8)> = Vec::new();
+    for ex in 0..n_experts {
+        for leaf in ["gate_up_proj", "down_proj"] {
+            let name = format!("{p}mlp.experts.{ex}.{leaf}.weight");
+            let t = tensors
+                .get(&name)
+                .ok_or_else(|| format!("inkling2 mq4l: missing {name}"))?;
+            qts.push((ex, leaf, t.info.quant_type));
+        }
+    }
+    if let Some(&(ex, leaf, qt)) = qts.iter().find(|x| x.2 != QT_MQ4G256V2LLOYD) {
+        let mixed = qts.iter().any(|x| x.2 != qt);
+        return Err(format!(
+            "inkling2 mq4l: routed-expert table {} (expert {ex} {leaf} is qt{qt}; the layout needs qt52 everywhere)",
+            if mixed {
+                "mixes quant types"
+            } else {
+                "is uniformly not qt52"
+            }
+        ));
+    }
+    for ex in 0..n_experts {
+        for (leaf, m, k) in [
+            ("gate_up_proj", 2 * inter, e),
+            ("down_proj", e, down_logical),
+        ] {
+            let name = format!("{p}mlp.experts.{ex}.{leaf}.weight");
+            let t = &tensors[&name];
+            let shape: Vec<usize> = t.info.shape.iter().map(|&d| d as usize).collect();
+            if shape != [m, k] {
+                return Err(format!(
+                    "inkling2 mq4l: {name}: shape {shape:?}, expected [{m}, {k}]"
+                ));
+            }
+            // Flat blocking like the loader (`repack_down_proj_lloyd`): the
+            // `m*k` stream is cut into `ceil(m*k/256)` 136 B groups, so the
+            // stored down (`[e, 1152]`, ragged K) and gate_up share one
+            // formula. The K%256 kernel constraint holds after the upload
+            // repack (gate_up K=e, down K=1280), not here.
+            let want = m
+                .checked_mul(k)
+                .and_then(|n| n.div_ceil(256).checked_mul(MQ4V2_GROUP_BYTES))
+                .ok_or_else(|| format!("inkling2 mq4l: {name}: flat extent overflows"))?;
+            if t.data.len() != want {
+                return Err(format!(
+                    "inkling2 mq4l: {name}: {} bytes, expected {m}x{k} flat stream ({want} B)",
+                    t.data.len()
+                ));
+            }
+            let side = lloyd_sidecar_name(&name);
+            let s = tensors.get(&side).ok_or_else(|| {
+                format!("inkling2 mq4l: {name}: codebook sidecar {side} is missing")
+            })?;
+            lloyd_levels_from_sidecar(s.info.quant_type, &s.info.shape, &s.data)
+                .map_err(|e2| format!("inkling2 mq4l: {side} invalid: {e2}"))?;
+        }
+    }
+    Ok(())
+}
+
+fn mq4l_certify_layer(
+    tensors: &HashMap<String, RawTensor>,
+    cfg: &crate::config::Inkling2Config,
+    down_logical: usize,
+    il: usize,
+) -> Result<Mq4lLayerFacts, String> {
+    let e = cfg.n_embd;
+    let eattn = cfg.n_head * cfg.head_dim;
+    let ekv = cfg.n_head_kv * cfg.head_dim;
+    let erel = cfg.n_head * cfg.n_rel;
+    let p = format!("model.llm.layers.{il}.");
+    for (suffix, m, k) in [
+        ("attn.wq_du.weight", eattn, e),
+        ("attn.wk_dv.weight", ekv, e),
+        ("attn.wv_dv.weight", ekv, e),
+        ("attn.wr_du.weight", erel, e),
+        ("attn.gate_attn.weight", eattn, e),
+        ("attn.wo_ud.weight", e, eattn),
+    ] {
+        mq4l_check_dense(tensors, &format!("{p}{suffix}"), m, k)?;
+    }
+
+    let router = format!("{p}mlp.gate.weight");
+    let rt = tensors
+        .get(&router)
+        .ok_or_else(|| format!("inkling2 mq4l: missing {router}"))?;
+    let rshape: Vec<usize> = rt.info.shape.iter().map(|&x| x as usize).collect();
+    if rshape != [cfg.n_experts, e] {
+        return Err(format!(
+            "inkling2 mq4l: {router}: shape {rshape:?}, expected [{}, {e}]",
+            cfg.n_experts
+        ));
+    }
+    if rt.info.quant_type == QT_F16 {
+        if rt.data.len() != 2 * cfg.n_experts * e {
+            return Err(format!(
+                "inkling2 mq4l: {router}: {} bytes, expected F16 [{}, {e}] ({} bytes)",
+                rt.data.len(),
+                cfg.n_experts,
+                2 * cfg.n_experts * e
+            ));
+        }
+    } else if rt.info.quant_type == 44 {
+        // Uniform-qt44 router (as shipped in the mq4l artifact): affine grid,
+        // no codebook; the loader decodes to F16 at upload.
+        let want = (cfg.n_experts * e / 256) * 136;
+        if rshape != [cfg.n_experts, e] || rt.data.len() != want {
+            return Err(format!(
+                "inkling2 mq4l: {router}: qt44 shape {rshape:?} {} bytes, want [{}, {e}] ({want} B)",
+                rt.data.len(),
+                cfg.n_experts
+            ));
+        }
+    } else if rt.info.quant_type == 52 {
+        // Lloyd-encoded router (as shipped in the mq4l artifact): the
+        // per-tensor codebook sidecar must be present; the loader decodes
+        // to F16 at upload, so forward math is unchanged.
+        use hipfire_runtime::lloyd_lut::lloyd_sidecar_name;
+        let side = tensors
+            .get(&lloyd_sidecar_name(&router))
+            .ok_or_else(|| format!("inkling2 mq4l: {router} qt52 without codebook sidecar"))?;
+        if side.info.quant_type != 2 || side.info.shape != [16] || side.data.len() != 64 {
+            return Err(format!(
+                "inkling2 mq4l: {router} codebook sidecar must be F32[16], got qt {} shape {:?}",
+                side.info.quant_type, side.info.shape
+            ));
+        }
+    } else {
+        return Err(format!(
+            "inkling2 mq4l: {router}: qt {} not admitted (F16 or qt52)",
+            rt.info.quant_type
+        ));
+    }
+
+    mq4l_certify_experts(tensors, &p, e, cfg.inter, down_logical, cfg.n_experts)?;
+    Ok(Mq4lLayerFacts {
+        dense_qt44: true,
+        experts_lloyd: true,
+        expert_sidecars: 2 * cfg.n_experts,
+    })
+}
+
+/// Certify the MQ4L-experts census, shapes/strides and codebook sidecars of
+/// `tensors` against `cfg` (host only, rayon). An XTS-tagged file never
+/// reaches this: its qt52 experts fail [`certify_xts`] at load, so a file
+/// that certifies here is a legacy-layout file by construction.
+pub fn certify_mq4l(
+    tensors: &HashMap<String, RawTensor>,
+    cfg: &crate::config::Inkling2Config,
+) -> Result<Mq4lCertificate, String> {
+    use hipfire_runtime::lloyd_lut::lloyd_sidecar_name;
+    use rayon::prelude::*;
+    use std::collections::BTreeSet;
+    let (down_logical, _) = xts_down_dims(cfg);
+    let layer_results: Vec<Result<Mq4lLayerFacts, String>> = (0..cfg.n_phys)
+        .into_par_iter()
+        .map(|il| mq4l_certify_layer(tensors, cfg, down_logical, il))
+        .collect();
+    let mut layers = Vec::with_capacity(cfg.n_phys);
+    for r in layer_results {
+        layers.push(r?);
+    }
+
+    // Token IO: embed + unembed qt44 (uniform-file bytes; the blocked head
+    // runs the tolerant `linear`, the embed staging packed-qt44 rows).
+    for name in ["model.llm.embed.weight", "model.llm.unembed.weight"] {
+        let t = tensors
+            .get(name)
+            .ok_or_else(|| format!("inkling2 mq4l: missing {name}"))?;
+        let shape: Vec<usize> = t.info.shape.iter().map(|&d| d as usize).collect();
+        let want = cfg.vocab_size * (cfg.n_embd / 256) * MQ4V2_GROUP_BYTES;
+        if t.info.quant_type != QT_MQ4G256V2
+            || shape != [cfg.vocab_size, cfg.n_embd]
+            || t.data.len() != want
+        {
+            return Err(format!(
+                "inkling2 mq4l: {name}: qt {} shape {shape:?} {} bytes, expected qt44 [{}, {}] ({want} bytes)",
+                t.info.quant_type,
+                t.data.len(),
+                cfg.vocab_size,
+                cfg.n_embd
+            ));
+        }
+    }
+
+    // Census: no qt13 anywhere (uniform experts are qt13), and the codebook
+    // sidecar set is exactly the expert stems (no missing, no extra).
+    let mut n_qt13 = 0usize;
+    let mut first_qt13: Option<&str> = None;
+    let mut actual_sidecars: BTreeSet<&str> = BTreeSet::new();
+    for (name, t) in tensors {
+        if name.ends_with(".lloyd_levels.weight") {
+            actual_sidecars.insert(name.as_str());
+        } else if t.info.quant_type == QT_MQ4G256 {
+            n_qt13 += 1;
+            first_qt13.get_or_insert(name.as_str());
+        }
+    }
+    if n_qt13 != 0 {
+        return Err(format!(
+            "inkling2 mq4l: {n_qt13} qt13 tensors present (first {}); the layout has none",
+            first_qt13.unwrap_or("?")
+        ));
+    }
+    let mut expected_sidecars: BTreeSet<String> = BTreeSet::new();
+    for il in 0..cfg.n_phys {
+        let p = format!("model.llm.layers.{il}.");
+        for ex in 0..cfg.n_experts {
+            for leaf in ["gate_up_proj", "down_proj"] {
+                expected_sidecars.insert(lloyd_sidecar_name(&format!(
+                    "{p}mlp.experts.{ex}.{leaf}.weight"
+                )));
+            }
+        }
+    }
+    let extra: Vec<&str> = actual_sidecars
+        .iter()
+        .copied()
+        .filter(|n| !expected_sidecars.contains(*n))
+        .collect();
+    if !extra.is_empty() {
+        return Err(format!(
+            "inkling2 mq4l: {} unexpected codebook sidecar tensor(s), first {}",
+            extra.len(),
+            extra[0]
+        ));
+    }
+    if actual_sidecars.len() != expected_sidecars.len() {
+        let missing = expected_sidecars
+            .iter()
+            .find(|n| !actual_sidecars.contains(n.as_str()))
+            .map(String::as_str)
+            .unwrap_or("?");
+        return Err(format!(
+            "inkling2 mq4l: {} codebook sidecars, expected {} (first missing {missing})",
+            actual_sidecars.len(),
+            expected_sidecars.len()
+        ));
+    }
+    Ok(Mq4lCertificate {
+        layers,
+        down_k_logical: down_logical,
     })
 }
 
@@ -1541,6 +1915,113 @@ pub(crate) mod xts_tests {
         assert!(err_of(&map, &cfg).contains("qt13"));
     }
 
+    /// One 256-wide qt52 group: unit scales, zero zeros, every nibble 5.
+    fn qt52_group() -> Vec<u8> {
+        let mut b = vec![0u8; 136];
+        for half in 0..2 {
+            b[half * 4..half * 4 + 2].copy_from_slice(&f16b(1.0).to_le_bytes());
+            b[half * 4 + 2..half * 4 + 4].copy_from_slice(&f16b(0.0).to_le_bytes());
+        }
+        for slot in b[8..].iter_mut() {
+            *slot = 0x55;
+        }
+        b
+    }
+
+    fn qt52_levels_bytes() -> Vec<u8> {
+        (0..16).flat_map(|i| (i as f32).to_le_bytes()).collect()
+    }
+
+    #[test]
+    fn qt52_f32_arm_decodes_and_stays_fail_closed() {
+        use hipfire_runtime::lloyd_lut::lloyd_sidecar_name;
+        use std::cell::RefCell;
+        // Success: levels sidecar present, rotated constant is
+        // sc*(L[5]-7.5)+zp' = 1*(5-7.5)+7.5 = 5.0 pre-inverse-FWHT.
+        let mut map = HashMap::new();
+        put(&mut map, GU, 52, &[1, 256], qt52_group());
+        put(
+            &mut map,
+            &lloyd_sidecar_name(GU),
+            2,
+            &[16],
+            qt52_levels_bytes(),
+        );
+        let w = Inkling2Weights {
+            tensors: map,
+            f32_cache: std::sync::Mutex::new(HashMap::new()),
+            xts: None,
+            mq4l: None,
+        };
+        let (shape, vals) = w.f32(GU).expect("qt52 decode");
+        assert_eq!(shape, vec![1, 256]);
+        assert_eq!(vals.len(), 256);
+        assert!(vals.iter().all(|v| v.is_finite()), "all finite");
+        assert!(
+            vals.iter().any(|&v| v != vals[0]),
+            "inverse-FWHT spreads the constant (decode reads the payload)"
+        );
+        // Cached second call returns the same values.
+        let (_, again) = w.f32(GU).expect("qt52 cached");
+        assert_eq!(vals, again);
+
+        // Fail-closed: no sidecar, wrong sidecar dtype, short blob, non-2D.
+        let mut map = HashMap::new();
+        put(&mut map, GU, 52, &[1, 256], qt52_group());
+        let w = Inkling2Weights {
+            tensors: map,
+            f32_cache: std::sync::Mutex::new(HashMap::new()),
+            xts: None,
+            mq4l: None,
+        };
+        assert!(w.f32(GU).unwrap_err().contains("codebook sidecar"));
+
+        let mut map = HashMap::new();
+        put(&mut map, GU, 52, &[1, 256], qt52_group());
+        put(&mut map, &lloyd_sidecar_name(GU), 1, &[16], vec![0u8; 32]);
+        let w = Inkling2Weights {
+            tensors: map,
+            f32_cache: std::sync::Mutex::new(HashMap::new()),
+            xts: None,
+            mq4l: None,
+        };
+        assert!(w.f32(GU).is_err());
+
+        let mut map = HashMap::new();
+        put(&mut map, GU, 52, &[1, 256], vec![0u8; 100]);
+        put(
+            &mut map,
+            &lloyd_sidecar_name(GU),
+            2,
+            &[16],
+            qt52_levels_bytes(),
+        );
+        let w = Inkling2Weights {
+            tensors: map,
+            f32_cache: std::sync::Mutex::new(HashMap::new()),
+            xts: None,
+            mq4l: None,
+        };
+        assert!(w.f32(GU).is_err());
+
+        let mut map = HashMap::new();
+        put(&mut map, DN, 52, &[256], qt52_group());
+        put(
+            &mut map,
+            &lloyd_sidecar_name(DN),
+            2,
+            &[16],
+            qt52_levels_bytes(),
+        );
+        let w = Inkling2Weights {
+            tensors: map,
+            f32_cache: std::sync::Mutex::new(HashMap::new()),
+            xts: None,
+            mq4l: None,
+        };
+        assert!(w.f32(DN).unwrap_err().contains("not 2-D"));
+    }
+
     #[test]
     fn wrong_shapes_strides_and_router_are_rejected() {
         let cfg = tiny_cfg();
@@ -1576,6 +2057,205 @@ pub(crate) mod xts_tests {
             .info
             .quant_type = 1;
         assert!(err_of(&map, &cfg).contains("model.llm.embed.weight"));
+    }
+
+    /// MQ4L-shaped tiny fixture: uniform-file bytes everywhere except the
+    /// routed experts (qt52 flat streams + F32[16] codebook sidecars). Dense
+    /// is deliberately AFFINE (`affine_qt44`, free zero point) — the cert
+    /// must accept it, proving no symmetry is read.
+    fn build_mq4l(cfg: &Inkling2Config) -> HashMap<String, RawTensor> {
+        use hipfire_runtime::lloyd_lut::lloyd_sidecar_name;
+        let (e, eattn, ekv, erel) = (
+            cfg.n_embd,
+            cfg.n_head * cfg.head_dim,
+            cfg.n_head_kv * cfg.head_dim,
+            cfg.n_head * cfg.n_rel,
+        );
+        let (logical, _) = xts_down_dims(cfg);
+        fn flat52(m: usize, k: usize) -> Vec<u8> {
+            // Flat `m*k` stream cut into `ceil(m*k/256)` groups, the same
+            // formula as the cert and `repack_down_proj_lloyd`: per-row groups
+            // would disagree for the ragged-K down (logical 128 < 256).
+            vec![0u8; m.checked_mul(k).expect("flat extent").div_ceil(256) * MQ4V2_GROUP_BYTES]
+        }
+        let mut map = HashMap::new();
+        for il in 0..cfg.n_phys {
+            let p = format!("model.llm.layers.{il}.");
+            for (s, m, k) in [
+                ("attn.wq_du", eattn, e),
+                ("attn.wk_dv", ekv, e),
+                ("attn.wv_dv", ekv, e),
+                ("attn.wr_du", erel, e),
+                ("attn.gate_attn", eattn, e),
+                ("attn.wo_ud", e, eattn),
+            ] {
+                put(
+                    &mut map,
+                    &format!("{p}{s}.weight"),
+                    44,
+                    &[m, k],
+                    affine_qt44(m, k),
+                );
+            }
+            put(
+                &mut map,
+                &format!("{p}mlp.gate.weight"),
+                1,
+                &[cfg.n_experts, e],
+                f16_vec(&vec![0.5; cfg.n_experts * e]),
+            );
+            for ex in 0..cfg.n_experts {
+                let gu = format!("{p}mlp.experts.{ex}.gate_up_proj.weight");
+                put(
+                    &mut map,
+                    &gu,
+                    52,
+                    &[2 * cfg.inter, e],
+                    flat52(2 * cfg.inter, e),
+                );
+                put(
+                    &mut map,
+                    &lloyd_sidecar_name(&gu),
+                    2,
+                    &[16],
+                    qt52_levels_bytes(),
+                );
+                let dn = format!("{p}mlp.experts.{ex}.down_proj.weight");
+                put(&mut map, &dn, 52, &[e, logical], flat52(e, logical));
+                put(
+                    &mut map,
+                    &lloyd_sidecar_name(&dn),
+                    2,
+                    &[16],
+                    qt52_levels_bytes(),
+                );
+            }
+        }
+        put(
+            &mut map,
+            "model.llm.embed.weight",
+            44,
+            &[cfg.vocab_size, e],
+            affine_qt44(cfg.vocab_size, e),
+        );
+        put(
+            &mut map,
+            "model.llm.unembed.weight",
+            44,
+            &[cfg.vocab_size, e],
+            affine_qt44(cfg.vocab_size, e),
+        );
+        map
+    }
+
+    #[track_caller]
+    fn err_of_mq4l(map: &HashMap<String, RawTensor>, cfg: &Inkling2Config) -> String {
+        certify_mq4l(map, cfg)
+            .err()
+            .expect("mq4l certification must fail")
+    }
+
+    #[test]
+    fn mq4l_tiny_layout_certifies_without_symmetry() {
+        let cfg = tiny_cfg();
+        // The probe fires on qt52 expert-0 and ignores XTS/uniform shapes.
+        assert!(wants_mq4l(&build_mq4l(&cfg), &cfg));
+        assert!(!wants_mq4l(&build(&cfg), &cfg));
+        let cert = certify_mq4l(&build_mq4l(&cfg), &cfg).expect("mq4l certifies");
+        assert_eq!(cert.layers.len(), 2);
+        assert!(cert.layers.iter().all(|l| l.dense_qt44 && l.experts_lloyd));
+        assert!(cert.layers.iter().all(|l| l.expert_sidecars == 4));
+        assert_eq!(cert.down_k_logical, 128);
+    }
+
+    #[test]
+    fn mq4l_refusals_are_specific_and_fail_closed() {
+        use hipfire_runtime::lloyd_lut::lloyd_sidecar_name;
+        let cfg = tiny_cfg();
+        // One uniform expert among Lloyd: mixed quant types.
+        let mut map = build_mq4l(&cfg);
+        map.get_mut(GU).unwrap().info.quant_type = 44;
+        let e = err_of_mq4l(&map, &cfg);
+        assert!(e.contains("mixes quant types"), "{e}");
+        // Uniform experts everywhere (qt44, no sidecars): uniformly not qt52.
+        // (The probe would also skip this file; the cert itself still refuses.)
+        let mut map = build_mq4l(&cfg);
+        for t in map.values_mut() {
+            if t.info.quant_type == 52 {
+                t.info.quant_type = 44;
+            }
+        }
+        let e = err_of_mq4l(&map, &cfg);
+        assert!(e.contains("uniformly not qt52"), "{e}");
+        assert!(!wants_mq4l(&map, &cfg));
+        // One legacy qt13 expert anywhere: the layout has none.
+        let mut map = build_mq4l(&cfg);
+        map.get_mut(GU).unwrap().info.quant_type = 13;
+        let e = err_of_mq4l(&map, &cfg);
+        assert!(e.contains("mixes quant types"), "{e}");
+        let mut map = build_mq4l(&cfg);
+        put(&mut map, "stray.keep", 13, &[4], vec![0u8; 128]);
+        assert!(err_of_mq4l(&map, &cfg).contains("the layout has none"));
+        // Missing / corrupt codebook sidecar.
+        let mut map = build_mq4l(&cfg);
+        map.remove(&lloyd_sidecar_name(GU));
+        let e = err_of_mq4l(&map, &cfg);
+        assert!(
+            e.contains("codebook sidecar") && e.contains("missing"),
+            "{e}"
+        );
+        let mut map = build_mq4l(&cfg);
+        map.get_mut(&lloyd_sidecar_name(GU)).unwrap().data = qt52_levels_bytes()[..32].to_vec();
+        assert!(err_of_mq4l(&map, &cfg).contains("invalid"));
+        let mut map = build_mq4l(&cfg);
+        map.insert(
+            "model.llm.layers.0.mlp.experts.9.gate_up_proj.lloyd_levels.weight".into(),
+            map[&lloyd_sidecar_name(GU)].clone(),
+        );
+        assert!(err_of_mq4l(&map, &cfg).contains("unexpected codebook"));
+        // Router: F16 (fixture default), uniform qt44 (the shipped mq4l shape,
+        // decoded to F16 at upload) and qt52 (with a codebook) certify; any
+        // other quant type refuses.
+        let mut map = build_mq4l(&cfg);
+        put(
+            &mut map,
+            "model.llm.layers.0.mlp.gate.weight",
+            44,
+            &[2, 256],
+            affine_qt44(2, 256),
+        );
+        certify_mq4l(&map, &cfg).expect("qt44 router (the shipped shape) certifies");
+        let mut map = build_mq4l(&cfg);
+        put(
+            &mut map,
+            "model.llm.layers.0.mlp.gate.weight",
+            13,
+            &[2, 256],
+            vec![0u8; 272],
+        );
+        assert!(err_of_mq4l(&map, &cfg).contains("mlp.gate.weight"));
+        // Dense must stay qt44 (experts-only Lloyd: no dense-Lloyd kernels).
+        let mut map = build_mq4l(&cfg);
+        map.get_mut("model.llm.layers.0.attn.wq_du.weight")
+            .unwrap()
+            .info
+            .quant_type = 52;
+        assert!(err_of_mq4l(&map, &cfg).contains("expected dense qt44"));
+        // Truncated expert stream.
+        let mut map = build_mq4l(&cfg);
+        map.get_mut(GU).unwrap().data.truncate(136 * 255);
+        assert!(err_of_mq4l(&map, &cfg).contains(GU));
+        // Ragged down shape.
+        let mut map = build_mq4l(&cfg);
+        map.get_mut(DN).unwrap().info.shape = vec![256, 64];
+        assert!(err_of_mq4l(&map, &cfg).contains(DN));
+        // Embed must stay qt44.
+        let mut map = build_mq4l(&cfg);
+        map.get_mut("model.llm.embed.weight")
+            .unwrap()
+            .info
+            .quant_type = 1;
+        assert!(err_of_mq4l(&map, &cfg).contains("model.llm.embed.weight"));
     }
 
     #[test]
@@ -1615,6 +2295,7 @@ pub(crate) mod xts_tests {
             tensors: map,
             f32_cache: std::sync::Mutex::new(HashMap::new()),
             xts,
+            mq4l: None,
         }
     }
 

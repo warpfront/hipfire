@@ -33,7 +33,12 @@
 
 use crate::config::Inkling2Config;
 use crate::weights::Inkling2Weights;
+use hipfire_dispatch::pipeline::PrefillActTier;
 use hipfire_runtime::llama::WeightTensor;
+use hipfire_runtime::lloyd_lut::{
+    apply_lloyd_centering, lloyd_levels_from_sidecar, lloyd_lut_c16_from_levels,
+    lloyd_luts_from_levels, lloyd_sidecar_name,
+};
 use rdna_compute::inkling2_attention::{
     INKLING2_ATTN_HEADS, INKLING2_ATTN_HEAD_DIM, INKLING2_ATTN_MAX_SPLITS,
 };
@@ -198,8 +203,6 @@ pub(crate) fn packed_codec_admission_error(
     None
 }
 
-
-
 /// Unified conv state width: `2*n_embd_kv + 2*n_embd` = 2*1024 + 2*2304.
 pub const INKLING2_CONV_WIDTH: usize = 6656;
 
@@ -285,6 +288,9 @@ fn dtype_for_quant_type(qt: u8) -> Result<DType, String> {
         30 => Ok(DType::MQ4G256Lloyd),
         44 => Ok(DType::MQ4G256V2),
         47 => Ok(DType::MQ6G256V2),
+        // qt52 (MQ4L-experts artifact): wire-identical to qt44 (136 B/group);
+        // the per-tensor codebook LUTs ride WeightTensor (wired at upload).
+        52 => Ok(DType::MQ4G256V2Lloyd),
         other => Err(format!("inkling2: unsupported quant_type {other}")),
     }
 }
@@ -306,7 +312,11 @@ fn encoded_row_bytes(dtype: DType, k: usize) -> Result<usize, String> {
         | DType::MQ2G256
         | DType::MQ2G256Lloyd
         | DType::MQ3G256Lloyd
-        | DType::MQ4G256Lloyd => 256,
+        | DType::MQ4G256Lloyd
+        // Lloyd V2 shares the V2 wire layout (136 B/G256). DType::row_bytes
+        // (dispatch.rs, not this file) has no Lloyd arm, so the stride below
+        // falls back to the V2 formula explicitly.
+        | DType::MQ4G256V2Lloyd => 256,
         other => return Err(format!("inkling2: no encoded row formula for {other:?}")),
     };
     if k % group_k != 0 {
@@ -314,9 +324,31 @@ fn encoded_row_bytes(dtype: DType, k: usize) -> Result<usize, String> {
             "{dtype:?} weights require K divisible by {group_k}, got K={k}"
         ));
     }
+    if dtype == DType::MQ4G256V2Lloyd {
+        return DType::MQ4G256V2
+            .row_bytes(k)
+            .ok_or_else(|| format!("{dtype:?} encoded row byte length for K={k} overflows"));
+    }
     dtype
         .row_bytes(k)
         .ok_or_else(|| format!("{dtype:?} encoded row byte length for K={k} overflows"))
+}
+
+/// Parse a qt52 tensor's per-tensor codebook from its `<stem>.lloyd_levels.weight`
+/// sidecar (F32[16]). Hard-fails when absent or malformed â€” a Lloyd tensor
+/// without its codebook must fail the load, never decode on the uniform grid.
+pub(crate) fn load_lloyd_levels(
+    weights: &Inkling2Weights,
+    name: &str,
+) -> Result<[f32; 16], String> {
+    let side = weights.get(&lloyd_sidecar_name(name)).ok_or_else(|| {
+        format!(
+            "inkling2: MQ4G256V2Lloyd weight {name} has no codebook sidecar {}",
+            lloyd_sidecar_name(name)
+        )
+    })?;
+    lloyd_levels_from_sidecar(side.info.quant_type, &side.info.shape, &side.data)
+        .map_err(|e| format!("inkling2: {name} sidecar invalid: {e}"))
 }
 
 /// Validate + upload one packed tensor. Returns the weight and the exact GPU
@@ -439,6 +471,91 @@ fn fwht256_forward(group: &mut [f32; 256], s1: &[f32; 256], s2: &[f32; 256]) {
     }
 }
 
+/// Inverse FWHT-256 (scalar Lloyd decode): pre-scale by `s2`, butterfly,
+/// post-scale by `1/16 * s1` â€” the mirror order of [`fwht256_forward`], which
+/// is what makes the two mutually inverse. Same convention as
+/// `weight_backend::fwht256_inplace` and `hipfire_cpu::quant::fwht256_inplace`.
+fn fwht256_inverse(group: &mut [f32; 256], s1: &[f32; 256], s2: &[f32; 256]) {
+    for i in 0..256 {
+        group[i] *= s2[i];
+    }
+    let mut stride = 1;
+    while stride < 256 {
+        let mut j = 0;
+        while j < 256 {
+            for k in 0..stride {
+                let a = group[j + k];
+                let b = group[j + k + stride];
+                group[j + k] = a + b;
+                group[j + k + stride] = a - b;
+            }
+            j += stride * 2;
+        }
+        stride <<= 1;
+    }
+    for i in 0..256 {
+        group[i] *= 0.0625 * s1[i];
+    }
+}
+
+/// Scalar (CPU) decode of one QT_MQ4_LLOYD (qt52) blob to F32 in the ORIGINAL
+/// (un-rotated) basis. Port of brief 06's `decode_mq4v2_lloyd_to_f32`
+/// (`c362f4119`, not in this tree's `lloyd_lut.rs`): per 136 B group the
+/// centered codebook math (`w = sc*(L[q]-7.5) + zp'`, mirroring
+/// [`apply_lloyd_centering`] bit-for-bit), then inverse-FWHT per group.
+/// Flat blocking matches the quantizer: `ceil(m*K/256)` groups over the flat
+/// `m*K` stream; a padded tail is decoded then DROPPED, so the output is
+/// exactly `m*K` f32s in row-major `[m, K]` order.
+pub(crate) fn decode_mq4v2_lloyd_flat(
+    data: &[u8],
+    m: usize,
+    k: usize,
+    levels: &[f32; 16],
+) -> Result<Vec<f32>, String> {
+    let n = m
+        .checked_mul(k)
+        .ok_or_else(|| format!("inkling2: MQ4G256V2Lloyd decode: m*k overflows ({m}*{k})"))?;
+    let groups = n.div_ceil(256);
+    let expected = groups
+        .checked_mul(136)
+        .ok_or_else(|| "inkling2: MQ4G256V2Lloyd decode: blob size overflows".to_string())?;
+    if data.len() != expected {
+        return Err(format!(
+            "inkling2: MQ4G256V2Lloyd decode blob length mismatch: expected {expected} \
+             (m={m} k={k}, {groups} groups), got {}",
+            data.len()
+        ));
+    }
+    let s1 = fwht_signs(42);
+    let s2 = fwht_signs(1042);
+    let rd = |grp: &[u8], o: usize| {
+        half::f16::from_bits(u16::from_le_bytes([grp[o], grp[o + 1]])).to_f32()
+    };
+    let mut out = vec![0.0f32; groups * 256];
+    for (g, chunk) in out.chunks_exact_mut(256).enumerate() {
+        let base = g * 136;
+        let grp: &[u8; 136] = data[base..base + 136]
+            .try_into()
+            .map_err(|_| "inkling2: MQ4G256V2Lloyd decode: group slice is not 136")?;
+        let (sc0, sc1) = (rd(grp, 0), rd(grp, 4));
+        // Mirror apply_lloyd_centering (including its f16 rounding of zp').
+        let zp0 = half::f16::from_f32(rd(grp, 2) + 7.5 * sc0).to_f32();
+        let zp1 = half::f16::from_f32(rd(grp, 6) + 7.5 * sc1).to_f32();
+        let slot: &mut [f32; 256] = chunk
+            .try_into()
+            .map_err(|_| "inkling2: MQ4G256V2Lloyd decode: group slice is not 256")?;
+        for i in 0..256 {
+            let (sc, zp) = if i < 128 { (sc0, zp0) } else { (sc1, zp1) };
+            let byte = grp[8 + i / 2];
+            let q = if i % 2 == 0 { byte & 0xF } else { byte >> 4 };
+            slot[i] = sc * (levels[q as usize] - 7.5) + zp;
+        }
+        fwht256_inverse(slot, &s1, &s2);
+    }
+    out.truncate(n);
+    Ok(out)
+}
+
 /// Repack one `1152`-wide F32 row to legal MQ4G256V2 bytes (`5 x 136` B):
 /// zero-pad to 1280, forward-rotate each 256-group, per-half min/max grid.
 fn repack_row_mq4g256v2(row1152: &[f32]) -> Vec<u8> {
@@ -486,6 +603,116 @@ fn repack_row_mq4g256v2(row1152: &[f32]) -> Vec<u8> {
         }
     }
     out
+}
+
+/// Repack one `1280`-wide natural-domain row to legal MQ4G256V2-Lloyd bytes
+/// (`5 x 136` B): zero tail is already in place, forward-rotate each 256-group
+/// like [`repack_row_mq4g256v2`], then per-half min/max grid with codes as the
+/// nearest scaled-codebook entry (the parity test's assignment:
+/// `argmin_q |v - (sc*(L[q]-7.5)+zp)|`, absolute domain == scaled domain
+/// ordering). Degenerate halves keep codes 0, exactly like the uniform twin.
+fn repack_row_mq4g256v2_lloyd(row1280: &[f32], levels: &[f32; 16]) -> Vec<u8> {
+    debug_assert_eq!(row1280.len(), DOWN_K_PADDED);
+    let s1 = fwht_signs(42);
+    let s2 = fwht_signs(1042);
+    let mut out = vec![0u8; 5 * 136];
+    for (g, chunk) in out.chunks_exact_mut(136).enumerate() {
+        let mut group = [0.0f32; 256];
+        group.copy_from_slice(&row1280[g * 256..(g + 1) * 256]);
+        fwht256_forward(&mut group, &s1, &s2);
+        let mut scales = [0u16; 2];
+        let mut zeros = [0u16; 2];
+        let mut codes = [0u8; 256];
+        for half in 0..2 {
+            let v = &group[half * 128..(half + 1) * 128];
+            let lo = v.iter().copied().fold(f32::INFINITY, f32::min);
+            let hi = v.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+            let step = if hi > lo { (hi - lo) / 15.0 } else { 0.0 };
+            scales[half] = if hi == lo {
+                0
+            } else {
+                half::f16::from_f32(step).to_bits()
+            };
+            zeros[half] = half::f16::from_f32(lo).to_bits();
+            let st = half::f16::from_bits(scales[half]).to_f32();
+            let z = half::f16::from_bits(zeros[half]).to_f32();
+            // Center BEFORE code assignment: the kernel (and the loader's
+            // apply_lloyd_centering) decode against zp' = fp16(z + 7.5*st),
+            // so nearest-level must minimize in that domain. Headers on disk
+            // stay UNcentered (the loader centers once at upload).
+            let zc = half::f16::from_f32(z + 7.5 * st).to_f32();
+            if hi != lo && step != 0.0 && st != 0.0 {
+                for i in 0..128 {
+                    let v = group[half * 128 + i];
+                    let mut best = 0u8;
+                    let mut bd = f32::INFINITY;
+                    for (qi, lv) in levels.iter().enumerate() {
+                        let d = (v - (st * (lv - 7.5) + zc)).abs();
+                        if d < bd {
+                            bd = d;
+                            best = qi as u8;
+                        }
+                    }
+                    codes[half * 128 + i] = best;
+                }
+            }
+        }
+        chunk[..2].copy_from_slice(&scales[0].to_le_bytes());
+        chunk[2..4].copy_from_slice(&zeros[0].to_le_bytes());
+        chunk[4..6].copy_from_slice(&scales[1].to_le_bytes());
+        chunk[6..8].copy_from_slice(&zeros[1].to_le_bytes());
+        for i in 0..128 {
+            chunk[8 + i] = codes[2 * i] | (codes[2 * i + 1] << 4);
+        }
+    }
+    out
+}
+
+/// Repack a full qt52 `down_proj` tensor (flat `m*1152` 1D stream) to legal
+/// `[m, 1280]` MQ4G256V2-Lloyd bytes: flat-decode with the per-tensor levels,
+/// reshape rows, zero-pad, re-encode per row with the same levels. Headers
+/// stay UNcentered here; the caller centers the blob once via
+/// [`apply_lloyd_centering`] before upload (K=1280 passes the guard).
+/// `pub` for the grouped-parity kill-test harness (same bytes as the loader
+/// path, no duplicated codec).
+pub fn repack_down_proj_lloyd(
+    data: &[u8],
+    m: usize,
+    levels: &[f32; 16],
+) -> Result<Vec<u8>, String> {
+    use rayon::prelude::*;
+    let n = m
+        .checked_mul(DOWN_K_LOGICAL)
+        .ok_or_else(|| "inkling2: down_proj element count overflows".to_string())?;
+    let groups = n.div_ceil(256);
+    if data.len() != groups * 136 {
+        return Err(format!(
+            "inkling2: down_proj flat qt52 bytes {} != {m}x{DOWN_K_LOGICAL} stream",
+            data.len()
+        ));
+    }
+    let vals = decode_mq4v2_lloyd_flat(data, m, DOWN_K_LOGICAL, levels)?;
+    if vals.len() != n {
+        return Err(format!(
+            "inkling2: down_proj decoded to {} values, expected {n}",
+            vals.len()
+        ));
+    }
+    let rows: Vec<Vec<u8>> = vals
+        .par_chunks_exact(DOWN_K_LOGICAL)
+        .map(|row| {
+            let mut padded = [0.0f32; DOWN_K_PADDED];
+            padded[..DOWN_K_LOGICAL].copy_from_slice(row);
+            repack_row_mq4g256v2_lloyd(&padded, levels)
+        })
+        .collect();
+    if rows.len() != m {
+        return Err(format!(
+            "inkling2: down_proj repacked {} rows, expected {m}",
+            rows.len()
+        ));
+    }
+    Ok(rows.concat())
 }
 
 /// Repack a full `down_proj` tensor (`[m, 1152]` flat 1D qt13 stream) to
@@ -1287,6 +1514,10 @@ pub struct Inkling2GpuWeights {
     pub summary: VramSummary,
     /// Route-capability record of a typed-XTS load (`None` for the legacy layout).
     pub xts_routes: Option<XtsRouteCapability>,
+    /// Every routed expert of every layer is qt52-Lloyd with its codebook
+    /// sidecar (host-certified by `weights.mq4l`); the blocked prefill's
+    /// Lloyd grouped tiers key on this, never on dtypes alone.
+    pub mq4l_experts: bool,
     /// `Some(previous)` when this typed-XTS load set the device flag
     /// `Gpu::mq4v2_symmetric` (after certifying every qt44 attention / expert /
     /// unembed header); `free_gpu` restores it. `None` for the legacy layout,
@@ -1443,8 +1674,7 @@ pub fn kv_state_bytes(cfg: &Inkling2Config, max_seq: usize, codec: Inkling2KvCod
                 }
                 Inkling2KvCodec::Q8 => 2 * device_alloc_bytes(rows * INKLING2_Q8_ROW_BYTES as u64),
                 packed => {
-                    let plane =
-                        device_alloc_bytes(rows * packed.kv_row_bytes(cfg.head_dim) as u64);
+                    let plane = device_alloc_bytes(rows * packed.kv_row_bytes(cfg.head_dim) as u64);
                     2 * cfg.n_head_kv as u64 * plane
                 }
             }
@@ -1959,6 +2189,37 @@ fn xts_sidecar_f32(
         .collect())
 }
 
+/// Attach an all-ones F32 `[k]` sidecar as `WeightTensor::awq_scale` (weight
+/// Lever 2): the MQ4L-experts file carries no AWQ sidecars, so its dense
+/// projections take the exact XTS code path (producers, `linear_rot`,
+/// `gemv_one_row`) over unit scales. Dividing by 1.0 is bitwise a no-op, so
+/// the asymmetric uniform dense decodes exactly and no downstream branch
+/// changes. The symmetric-gated quantized dense arms stay out: the device
+/// `mq4v2_symmetric` flag is only set for certified XTS loads.
+fn mq4l_attach_unit_awq(
+    tx: &mut LoadTx,
+    slot: usize,
+    k: usize,
+    bytes: &mut u64,
+    tensors: &mut usize,
+) -> Result<(), String> {
+    let g = unsafe { &mut *tx.gpu };
+    let t = g
+        .upload_f32(&vec![1.0f32; k], &[k])
+        .map_err(|e| format!("inkling2: upload mq4l unit sidecar: {e:?}"))?;
+    match tx.weight_mut(slot) {
+        Ok(w) => w.awq_scale = Some(t),
+        Err(e) => {
+            let g = unsafe { &mut *tx.gpu };
+            let _ = g.free_tensor(t);
+            return Err(e);
+        }
+    }
+    *bytes += (4 * k) as u64;
+    *tensors += 1;
+    Ok(())
+}
+
 /// Attach the weight's F32 `[k]` AWQ sidecar as `WeightTensor::awq_scale`, so
 /// `weight_gemv` divides x by it before the FWHT.
 fn xts_attach_awq(
@@ -2265,7 +2526,8 @@ pub fn upload(
             .filter(|_| !xts)
             .map(|ex| nm(&format!("mlp.experts.{ex}.down_proj.weight")))
             .collect();
-        let mut down_src: Vec<(String, u8, Vec<u8>)> = Vec::with_capacity(cfg.n_experts);
+        let mut down_src: Vec<(String, u8, Vec<u8>, Option<[f32; 16]>)> =
+            Vec::with_capacity(cfg.n_experts);
         for name in &down_names {
             let t = raw(weights, name)?;
             let shape: Vec<usize> = t.info.shape.iter().map(|&d| d as usize).collect();
@@ -2275,14 +2537,33 @@ pub fn upload(
                     cfg.inter
                 ));
             }
-            down_src.push((name.clone(), t.info.quant_type, t.data.clone()));
+            // qt52 experts carry their codebook in the per-tensor sidecar;
+            // parse it here (serial, fail fast) so the rayon stage stays pure.
+            let levels = if t.info.quant_type == 52 {
+                Some(load_lloyd_levels(weights, name)?)
+            } else {
+                None
+            };
+            down_src.push((name.clone(), t.info.quant_type, t.data.clone(), levels));
         }
-        let down_blobs: Vec<Vec<u8>> = down_src
+        let down_blobs: Vec<(Vec<u8>, Option<[f32; 16]>)> = down_src
             .par_iter()
-            .map(|(name, qt, data)| {
-                repack_down_proj(*qt, data, e).map_err(|e2| format!("{name}: {e2}"))
+            .map(|(name, qt, data, levels)| {
+                let blob = match qt {
+                    13 => repack_down_proj(*qt, data, e),
+                    52 => repack_down_proj_lloyd(
+                        data,
+                        e,
+                        levels
+                            .as_ref()
+                            .ok_or_else(|| format!("inkling2: {name} qt52 without levels"))?,
+                    ),
+                    _ => Err(format!("inkling2: down_proj qt={qt} not admitted")),
+                }
+                .map_err(|e2| format!("{name}: {e2}"))?;
+                Ok((blob, *levels))
             })
-            .collect::<Result<_, _>>()?;
+            .collect::<Result<Vec<_>, String>>()?;
 
         // Every upload lands in the tx immediately: a later failure frees it.
         let g = unsafe { &mut *tx.gpu };
@@ -2318,14 +2599,26 @@ pub fn upload(
                     &mut acc.tensors,
                 )?;
             }
+        } else if weights.mq4l.is_some() {
+            // MQ4L-experts (weight Lever 2): the dense projections are uniform
+            // qt44 with no file sidecars, so each takes an all-ones F32 AWQ
+            // sidecar and runs the exact XTS dense path (dividing by 1.0 is
+            // bitwise a no-op). Every other legacy file keeps no sidecar.
+            for (slot, k) in [(wq, e), (wk, e), (wv, e), (wr, e), (wgate, e), (wo, eattn)] {
+                mq4l_attach_unit_awq(&mut tx, slot, k, &mut acc.bytes, &mut acc.tensors)?;
+            }
         }
-        let qrg_awq_shared = xts && {
-            let side = |stem: &str| {
-                raw(weights, &crate::weights::awq_sidecar_name(&nm(stem))).map(|t| &t.data)
-            };
-            let q = side("attn.wq_du.weight")?;
-            q == side("attn.wr_du.weight")? && q == side("attn.gate_attn.weight")?
-        };
+        // MQ4L-experts: every dense unit sidecar above is byte-identical (all
+        // ones), so the three Q-producer inputs share one rotation exactly
+        // like an XTS load (whose sidecars the cert proved byte-identical).
+        let qrg_awq_shared = weights.mq4l.is_some()
+            || (xts && {
+                let side = |stem: &str| {
+                    raw(weights, &crate::weights::awq_sidecar_name(&nm(stem))).map(|t| &t.data)
+                };
+                let q = side("attn.wq_du.weight")?;
+                q == side("attn.wr_du.weight")? && q == side("attn.gate_attn.weight")?
+            });
         let g = unsafe { &mut *tx.gpu };
         let sink =
             tx.hold_tensor(acc.f32t(g, weights, &nm("attn.attn_sink_proj.weight"), &[nh, e])?);
@@ -2448,8 +2741,43 @@ pub fn upload(
         )?);
 
         let g = unsafe { &mut *tx.gpu };
-        let router =
-            tx.hold_weight(acc.wt(g, weights, &nm("mlp.gate.weight"), cfg.n_experts, e)?);
+        // Non-F16 router (uniform qt44 or Lloyd qt52, as shipped in the
+        // mq4l artifact): decode to F16 at upload so forward math (F16 GEMV +
+        // top-k) is unchanged.
+        let router = {
+            let t = raw(weights, &nm("mlp.gate.weight"))?;
+            if t.info.quant_type == 44 || t.info.quant_type == 52 {
+                use hipfire_runtime::weight_backend::dequantize_weight_to_f32;
+                let f32v = if t.info.quant_type == 52 {
+                    let levels = load_lloyd_levels(weights, &nm("mlp.gate.weight"))?;
+                    decode_mq4v2_lloyd_flat(&t.data, cfg.n_experts, e, &levels)?
+                } else {
+                    dequantize_weight_to_f32(44, &t.data, cfg.n_experts * e)
+                };
+                let mut f16bytes = Vec::with_capacity(f32v.len() * 2);
+                for v in &f32v {
+                    f16bytes.extend_from_slice(&half::f16::from_f32(*v).to_le_bytes());
+                }
+                let buf = g
+                    .upload_raw(&f16bytes, &[f16bytes.len()])
+                    .map_err(|e| format!("inkling2: upload router: {e:?}"))?;
+                acc.bytes += f16bytes.len() as u64;
+                acc.tensors += 1;
+                tx.hold_weight(WeightTensor {
+                    buf,
+                    gpu_dtype: DType::F16,
+                    m: cfg.n_experts,
+                    k: e,
+                    row_stride: e * 2,
+                    awq_scale: None,
+                    lloyd_lut_e4m3: None,
+                    lloyd_lut_f16: None,
+                    lloyd_lut_c16: None,
+                })
+            } else {
+                tx.hold_weight(acc.wt(g, weights, &nm("mlp.gate.weight"), cfg.n_experts, e)?)
+            }
+        };
         let router_bias = match weights.get(&nm("mlp.gate.bias")) {
             Some(_) => {
                 let g = unsafe { &mut *tx.gpu };
@@ -2472,36 +2800,88 @@ pub fn upload(
         } else {
             None
         };
-        for (ex, down_blob) in down_blobs.into_iter().enumerate() {
+        for (ex, (down_blob, down_levels)) in down_blobs.into_iter().enumerate() {
             let gname = nm(&format!("mlp.experts.{ex}.gate_up_proj.weight"));
             let gt = raw(weights, &gname)?;
             let gshape: Vec<usize> = gt.info.shape.iter().map(|&d| d as usize).collect();
             if gshape != [2 * cfg.inter, e] {
                 return Err(format!("inkling2: {gname} shape {gshape:?}"));
             }
+            let gqt = gt.info.quant_type;
+            // qt52 gate_up: center an owned copy of the headers BEFORE upload
+            // (verbatim bytes carry the uncentered zp) and attach the
+            // per-tensor codebook LUTs. Every other qt keeps the exact
+            // uniform path below.
+            let glevels = if gqt == 52 {
+                Some(load_lloyd_levels(weights, &gname)?)
+            } else {
+                None
+            };
             let g = unsafe { &mut *tx.gpu };
-            let (gate_up, gb) =
-                wt_from_raw(g, &gname, gt.info.quant_type, &gt.data, 2 * cfg.inter, e)?;
+            let (gate_up, gb) = if let Some(levels) = &glevels {
+                let mut centered = gt.data.clone();
+                apply_lloyd_centering(&mut centered, 2 * cfg.inter, e)
+                    .map_err(|e2| format!("{gname}: {e2}"))?;
+                let (mut w, b) = wt_from_raw(g, &gname, gqt, &centered, 2 * cfg.inter, e)?;
+                let (e4m3, f16) = lloyd_luts_from_levels(levels);
+                let c16 =
+                    lloyd_lut_c16_from_levels(levels).map_err(|e2| format!("{gname}: {e2}"))?;
+                w.lloyd_lut_e4m3 = Some(e4m3);
+                w.lloyd_lut_f16 = Some(f16);
+                w.lloyd_lut_c16 = Some(c16);
+                (w, b)
+            } else {
+                wt_from_raw(g, &gname, gqt, &gt.data, 2 * cfg.inter, e)?
+            };
             acc.bytes += gb;
             acc.tensors += 1;
             let gs = tx.hold_weight(gate_up);
             let g = unsafe { &mut *tx.gpu };
-            let buf = g
-                .upload_raw(&down_blob, &[down_blob.len()])
-                .map_err(|e| format!("inkling2: upload down expert {ex}: {e:?}"))?;
-            acc.bytes += down_blob.len() as u64;
-            acc.tensors += 1;
-            let ds = tx.hold_weight(WeightTensor {
-                buf,
-                gpu_dtype: DType::MQ4G256V2,
-                m: e,
-                k: DOWN_K_PADDED,
-                row_stride: 5 * 136,
-                awq_scale: None,
-                lloyd_lut_e4m3: None,
-                lloyd_lut_f16: None,
-                lloyd_lut_c16: None,
-            });
+            // qt52 down arrives repacked (K=1280 passes the centering guard):
+            // center once here and wire the per-tensor LUTs. Uniform keeps
+            // the exact path below.
+            let mut down_blob = down_blob;
+            let down_wt = if let Some(levels) = &down_levels {
+                apply_lloyd_centering(&mut down_blob, e, DOWN_K_PADDED)
+                    .map_err(|e2| format!("inkling2: upload down expert {ex}: {e2}"))?;
+                let (e4m3, f16) = lloyd_luts_from_levels(levels);
+                let c16 = lloyd_lut_c16_from_levels(levels)
+                    .map_err(|e2| format!("inkling2: upload down expert {ex}: {e2}"))?;
+                let buf = g
+                    .upload_raw(&down_blob, &[down_blob.len()])
+                    .map_err(|e| format!("inkling2: upload down expert {ex}: {e:?}"))?;
+                acc.bytes += down_blob.len() as u64;
+                acc.tensors += 1;
+                WeightTensor {
+                    buf,
+                    gpu_dtype: DType::MQ4G256V2Lloyd,
+                    m: e,
+                    k: DOWN_K_PADDED,
+                    row_stride: 5 * 136,
+                    awq_scale: None,
+                    lloyd_lut_e4m3: Some(e4m3),
+                    lloyd_lut_f16: Some(f16),
+                    lloyd_lut_c16: Some(c16),
+                }
+            } else {
+                let buf = g
+                    .upload_raw(&down_blob, &[down_blob.len()])
+                    .map_err(|e| format!("inkling2: upload down expert {ex}: {e:?}"))?;
+                acc.bytes += down_blob.len() as u64;
+                acc.tensors += 1;
+                WeightTensor {
+                    buf,
+                    gpu_dtype: DType::MQ4G256V2,
+                    m: e,
+                    k: DOWN_K_PADDED,
+                    row_stride: 5 * 136,
+                    awq_scale: None,
+                    lloyd_lut_e4m3: None,
+                    lloyd_lut_f16: None,
+                    lloyd_lut_c16: None,
+                }
+            };
+            let ds = tx.hold_weight(down_wt);
             experts.push((gs, ds));
         }
 
@@ -2748,6 +3128,7 @@ pub fn upload(
             embed_packed,
             summary,
             xts_routes,
+            mq4l_experts: weights.mq4l.is_some(),
             mq4v2_symmetric_prev,
         },
         state,
@@ -3106,21 +3487,9 @@ mod tests {
             (Inkling2KvCodec::F16, 256, kv),
             (Inkling2KvCodec::Q8, 136, per_visit(1088, 2)),
             (Inkling2KvCodec::Q4, 72, per_visit(72, 8 * 2)),
-            (
-                Inkling2KvCodec::Fwht4Lloyd4,
-                68,
-                per_visit(68, 8 * 2),
-            ),
-            (
-                Inkling2KvCodec::Fwht3Lloyd3,
-                52,
-                per_visit(52, 8 * 2),
-            ),
-            (
-                Inkling2KvCodec::Fwht2Lloyd2,
-                36,
-                per_visit(36, 8 * 2),
-            ),
+            (Inkling2KvCodec::Fwht4Lloyd4, 68, per_visit(68, 8 * 2)),
+            (Inkling2KvCodec::Fwht3Lloyd3, 52, per_visit(52, 8 * 2)),
+            (Inkling2KvCodec::Fwht2Lloyd2, 36, per_visit(36, 8 * 2)),
         ];
         // conv: 48 visits x 6656 x 3 taps x 4 B.
         assert_eq!(48 * INKLING2_CONV_WIDTH * 3 * 4, 3_833_856);
