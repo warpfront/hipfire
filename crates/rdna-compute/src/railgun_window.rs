@@ -1701,6 +1701,1116 @@ impl HostPoisonCell {
     }
 }
 
+#[cfg(feature = "lab")]
+pub use halo_pm_window::{
+    HaloPmConsumerError, HaloPmLease, HaloPmOutcome, HaloPmPhase, HaloPmPrepareReceipt,
+    HaloPmProducers, HaloPmReceipt, HaloPmRecipe, HaloPmTiming, HaloQuarantineRecord,
+    PreparedHaloPmWindow, HALO_PM_QUARANTINE_EXIT,
+};
+
+/// Lab-only transaction owner of the exact-gfx1151 PM-twin transport (I2
+/// ticket C). Nothing in this module exists without `feature = "lab"`.
+///
+/// The state machine ([`HaloCore`]) runs behind the private [`HaloIo`] trait
+/// (join HIP; publish + checked wait; consumer; quarantine marking); only
+/// `#[cfg(test)]` doubles implement it besides the real device implementation,
+/// and no runtime fault toggle exists.
+///
+/// Closed outcome table (I2 verdict 2):
+/// * `DeclinedUntouched`: only before arming (nothing joined, published or
+///   rung).
+/// * `Quarantined`: any HIP sync/event error at handoff or in a consumer, and
+///   any error the transport returns once publish was entered, whatever
+///   quiescence label it carries. No `wait_replay`/`quiesce`/`cancel_replay`/
+///   `replay_complete` is ever called to upgrade a failure.
+/// * `FailedRetired`: only a failure after the checked wait returned `Ok` and
+///   every HIP consumer sync succeeded.
+#[cfg(feature = "lab")]
+mod halo_pm_window {
+    use super::*;
+    use std::mem::ManuallyDrop;
+    use std::panic::{catch_unwind, AssertUnwindSafe};
+    use std::time::Instant;
+
+    use redline_dispatch::aql::PciBusId;
+
+    /// Process exit code of a quarantined lab run (distinct from any ordinary
+    /// failure code).
+    pub const HALO_PM_QUARANTINE_EXIT: i32 = 86;
+    /// Exit code when the quarantine record itself could not be persisted.
+    const HALO_PM_QUARANTINE_EXIT_UNRECORDED: i32 = 87;
+
+    /// Where in one invocation an outcome arose.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub enum HaloPmPhase {
+        /// Owner/device/lease/stream admission before the HIP handoff.
+        Admission,
+        /// The HIP producer join (declared stream + device synchronize).
+        Handoff,
+        /// The transport publish call and its checked completion wait.
+        Publish,
+        /// The HIP consumers after a successful checked wait.
+        Consumer,
+    }
+
+    /// How the caller's HIP producers reach the current stream.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub enum HaloPmProducers {
+        /// No join evidence: refused before arming.
+        Undeclared,
+        /// Every producer (fills, H2D staging, previous consumers of reused
+        /// storage) is queued on the current (or default) stream.
+        OnCurrentStream,
+        /// Producers on other streams were `event_record`ed and the current
+        /// stream waited on those events before this call.
+        EventJoinedToCurrent,
+    }
+
+    /// A HIP consumer's failure after the checked wait returned `Ok`.
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    pub enum HaloPmConsumerError {
+        /// The consumer refused or the oracle mismatched; every consumer sync
+        /// it issued had succeeded. Disposition `FailedRetired`.
+        Refused(String),
+        /// A HIP sync/event/copy error: consumer quiescence unknown.
+        /// Disposition `Quarantined`.
+        HipSync(String),
+    }
+
+    /// Durable record of the first quarantine reason.
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    pub struct HaloQuarantineRecord {
+        pub device_key: String,
+        pub phase: HaloPmPhase,
+        pub reason: String,
+        /// Completed invocations of this owner before the failing one.
+        pub completed_replays: u64,
+        pub ib_sha256: String,
+    }
+
+    impl HaloQuarantineRecord {
+        fn json(&self) -> serde_json::Value {
+            serde_json::json!({
+                "device_key": self.device_key,
+                "phase": format!("{:?}", self.phase),
+                "reason": self.reason,
+                "completed_replays": self.completed_replays,
+                "ib_sha256": self.ib_sha256,
+            })
+        }
+
+        /// Write the record and fsync both the file and its directory.
+        fn persist(&self, path: &Path) -> std::io::Result<()> {
+            use std::io::Write;
+            let mut file = std::fs::File::create(path)?;
+            file.write_all(self.json().to_string().as_bytes())?;
+            file.sync_all()?;
+            if let Some(dir) = path.parent().filter(|d| !d.as_os_str().is_empty()) {
+                std::fs::File::open(dir)?.sync_all()?;
+            }
+            Ok(())
+        }
+    }
+
+    /// Separately measured wall costs of one completed invocation.
+    #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+    pub struct HaloPmTiming {
+        /// The declared-stream join.
+        pub stream_join: Duration,
+        /// `hipDeviceSynchronize` right before arming (verdict change 1).
+        pub device_sync: Duration,
+        /// Publish + checked wait.
+        pub publish_wait: Duration,
+        pub consumer: Duration,
+    }
+
+    /// One successful invocation.
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    pub struct HaloPmReceipt {
+        /// 1-based count of completed invocations of this owner.
+        pub replay: u64,
+        pub timing: HaloPmTiming,
+    }
+
+    /// Disposition of one `replay_joined` (closed table above).
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    pub enum HaloPmOutcome {
+        DeclinedUntouched { phase: HaloPmPhase, reason: String },
+        Completed(HaloPmReceipt),
+        FailedRetired { phase: HaloPmPhase, reason: String },
+        Quarantined(HaloQuarantineRecord),
+    }
+
+    /// One original-owner lease: the allocation a program resource was
+    /// authored against and the caller's owner generation for it.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub struct HaloPmLease {
+        pub allocation: Binding,
+        pub generation: u64,
+    }
+
+    /// The frozen PM-native bound recipe: the authored program (resources are
+    /// bound allocations; every node a certified PM4 `kref` node) and one
+    /// lease per program resource, in resource order. The witness is rebuilt
+    /// from the live allocation ranges and the loaded owners' receipt
+    /// digests at prepare; no boolean or effects list is trusted.
+    pub struct HaloPmRecipe {
+        pub program: KernelProgram,
+        pub leases: Vec<HaloPmLease>,
+    }
+
+    /// Cold one-time evidence of a prepare.
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    pub struct HaloPmPrepareReceipt {
+        pub device_key: String,
+        pub pci: String,
+        pub ib_sha256: String,
+        pub ib_bytes: usize,
+        pub dispatches: usize,
+        pub partial_flushes: usize,
+        pub system_acquires: usize,
+        /// Independently computed boundary-before-node schedule.
+        pub boundaries: Vec<bool>,
+        pub symbols: Vec<String>,
+        pub artifact_sha256: Vec<String>,
+        pub kernarg_device_local: Vec<bool>,
+        pub lower_timing: LowerTiming,
+    }
+
+    /// Dynamic device facts the pre-arm admission needs, gathered by the real
+    /// device implementation and fabricated by the test doubles.
+    #[derive(Clone, Debug)]
+    pub(super) struct HaloGpuState {
+        pub device_id: i32,
+        pub key: DeviceKey,
+        pub exact_gfx1151: bool,
+        pub recording: bool,
+        pub capturing: bool,
+        pub plan_mode: bool,
+        pub bind: Result<(), String>,
+        /// Every lease's allocation is still exactly the live HIP allocation.
+        pub leases_live: Result<(), String>,
+    }
+
+    /// The HIP join's measured costs.
+    #[derive(Clone, Copy, Debug, Default)]
+    pub(super) struct HaloJoinTiming {
+        pub stream_join: Duration,
+        pub device_sync: Duration,
+    }
+
+    /// The transport seam. Real: HIP + the owned lowering. Tests: doubles.
+    pub(super) trait HaloIo<T> {
+        /// Declared-stream join then `device_synchronize` on the bound device.
+        fn join_hip(&mut self) -> Result<HaloJoinTiming, String>;
+
+        /// Publish the fixed images and wait for the checked completion.
+        ///
+        /// # Safety
+        /// As `OwnedWindowLowering::halo_submit_and_wait`.
+        unsafe fn publish_wait(&mut self, owner: &mut T) -> Result<(), String>;
+
+        /// The caller's HIP consumers (each synced by the consumer itself).
+        fn consume(&mut self) -> Result<(), HaloPmConsumerError>;
+
+        /// Sticky marking: PCI-keyed quarantine and the `Gpu`'s retained
+        /// replay owners. Called exactly once per owner, on its first
+        /// quarantine.
+        fn mark_quarantine(&mut self, key: &DeviceKey, reason: &str);
+    }
+
+    /// An owner that is leaked, never dropped, once its state is unknown.
+    struct Retained<T> {
+        inner: ManuallyDrop<T>,
+        retain: bool,
+    }
+
+    impl<T> Drop for Retained<T> {
+        fn drop(&mut self) {
+            if !self.retain {
+                // SAFETY: dropped exactly once, here, and only when no
+                // submission can still be using it.
+                unsafe { ManuallyDrop::drop(&mut self.inner) };
+            }
+        }
+    }
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    enum State {
+        /// Prepared, nothing in flight; replayable.
+        Ready,
+        /// Publish was entered and no retirement evidence has returned yet.
+        /// A panic through publish leaves exactly this state, so the owner
+        /// is retained on drop (the pre-arm guard).
+        PossiblySubmitted,
+        /// A failure after the checked wait; the owner is retired and
+        /// invalidated (never replayable again, safe to release).
+        Invalidated,
+        Quarantined,
+    }
+
+    pub(super) struct HaloCore<T> {
+        key: DeviceKey,
+        device_id: i32,
+        leases: Vec<HaloPmLease>,
+        ib_sha256: String,
+        state: State,
+        owner: Retained<T>,
+        replays: u64,
+        record: Option<HaloQuarantineRecord>,
+    }
+
+    impl<T> HaloCore<T> {
+        pub(super) fn new(
+            key: DeviceKey,
+            device_id: i32,
+            leases: Vec<HaloPmLease>,
+            ib_sha256: String,
+            owner: T,
+        ) -> Self {
+            Self {
+                key,
+                device_id,
+                leases,
+                ib_sha256,
+                state: State::Ready,
+                owner: Retained {
+                    inner: ManuallyDrop::new(owner),
+                    retain: false,
+                },
+                replays: 0,
+                record: None,
+            }
+        }
+
+        fn enter(&mut self, state: State) {
+            self.state = state;
+            self.owner.retain = matches!(state, State::PossiblySubmitted | State::Quarantined);
+        }
+
+        fn declined(phase: HaloPmPhase, reason: impl Into<String>) -> HaloPmOutcome {
+            HaloPmOutcome::DeclinedUntouched {
+                phase,
+                reason: reason.into(),
+            }
+        }
+
+        fn quarantine<I: HaloIo<T>>(
+            &mut self,
+            io: &mut I,
+            phase: HaloPmPhase,
+            reason: String,
+        ) -> HaloPmOutcome {
+            if self.record.is_none() {
+                io.mark_quarantine(&self.key, &reason);
+                self.record = Some(HaloQuarantineRecord {
+                    device_key: self.key.to_string(),
+                    phase,
+                    reason,
+                    completed_replays: self.replays,
+                    ib_sha256: self.ib_sha256.clone(),
+                });
+            }
+            self.enter(State::Quarantined);
+            HaloPmOutcome::Quarantined(self.record.clone().expect("record set above"))
+        }
+
+        /// Pre-arm admission: nothing here touches the device queue.
+        fn admit(
+            &self,
+            gs: &HaloGpuState,
+            generations: &[u64],
+            producers: HaloPmProducers,
+        ) -> Result<(), String> {
+            if gs.bind.is_err() || !gs.exact_gfx1151 {
+                return Err(format!(
+                    "not the bound exact gfx1151 device: {:?}",
+                    gs.bind.as_ref().err()
+                ));
+            }
+            if gs.device_id != self.device_id || gs.key != self.key {
+                return Err(format!(
+                    "prepared for device {} ({}), called with device {} ({})",
+                    self.device_id, self.key, gs.device_id, gs.key
+                ));
+            }
+            if let Some(reason) = quarantine_reason(&gs.key) {
+                return Err(format!("device {} is quarantined: {reason}", gs.key));
+            }
+            if gs.recording || gs.capturing || gs.plan_mode {
+                return Err(format!(
+                    "foreign execution owner (recording {}, capture {}, plan mode {})",
+                    gs.recording, gs.capturing, gs.plan_mode
+                ));
+            }
+            if generations.len() != self.leases.len() {
+                return Err(format!(
+                    "{} owner generations for {} leases",
+                    generations.len(),
+                    self.leases.len()
+                ));
+            }
+            if let Some(i) = generations
+                .iter()
+                .zip(&self.leases)
+                .position(|(now, lease)| *now != lease.generation)
+            {
+                return Err(format!(
+                    "owner generation of resource {i} is {}, leased {}",
+                    generations[i], self.leases[i].generation
+                ));
+            }
+            gs.leases_live.clone()?;
+            if producers == HaloPmProducers::Undeclared {
+                return Err("no declared HIP producer join".to_owned());
+            }
+            Ok(())
+        }
+
+        /// One blocking invocation.
+        ///
+        /// # Safety
+        /// As [`PreparedHaloPmWindow::replay_joined`].
+        pub(super) unsafe fn replay<I: HaloIo<T>>(
+            &mut self,
+            io: &mut I,
+            gs: &HaloGpuState,
+            generations: &[u64],
+            producers: HaloPmProducers,
+        ) -> HaloPmOutcome {
+            match self.state {
+                State::Quarantined => {
+                    return HaloPmOutcome::Quarantined(
+                        self.record.clone().expect("quarantined without a record"),
+                    )
+                }
+                State::PossiblySubmitted => {
+                    // A previous call never returned (unwound through publish).
+                    return self.quarantine(
+                        io,
+                        HaloPmPhase::Admission,
+                        "a previous invocation is possibly in flight".to_owned(),
+                    );
+                }
+                State::Invalidated => {
+                    return Self::declined(
+                        HaloPmPhase::Admission,
+                        "the prepared owner was invalidated by a retired failure; prepare anew",
+                    )
+                }
+                State::Ready => {}
+            }
+            if let Err(reason) = self.admit(gs, generations, producers) {
+                return Self::declined(HaloPmPhase::Admission, reason);
+            }
+
+            // Ready -> Joined: declared stream, then the whole device.
+            let joined = match io.join_hip() {
+                Ok(timing) => timing,
+                Err(error) => {
+                    return self.quarantine(
+                        io,
+                        HaloPmPhase::Handoff,
+                        format!("HIP producer handoff failed; no submission: {error}"),
+                    )
+                }
+            };
+
+            // Arm: the owner is retained BEFORE publish is entered, so an
+            // unwind through publish leaves it retained (see `State`).
+            self.enter(State::PossiblySubmitted);
+            let started = Instant::now();
+            // SAFETY: forwarded from this method's caller.
+            let published = catch_unwind(AssertUnwindSafe(|| unsafe {
+                io.publish_wait(&mut self.owner.inner)
+            }));
+            let publish_wait = started.elapsed();
+            match published {
+                Ok(Ok(())) => self.enter(State::Ready),
+                Ok(Err(error)) => {
+                    return self.quarantine(
+                        io,
+                        HaloPmPhase::Publish,
+                        format!("transport error after publish was entered: {error}"),
+                    )
+                }
+                Err(_) => {
+                    return self.quarantine(
+                        io,
+                        HaloPmPhase::Publish,
+                        "panic inside publish".to_owned(),
+                    )
+                }
+            }
+
+            let started = Instant::now();
+            let consumed = io.consume();
+            let consumer = started.elapsed();
+            match consumed {
+                Ok(()) => {
+                    self.replays += 1;
+                    HaloPmOutcome::Completed(HaloPmReceipt {
+                        replay: self.replays,
+                        timing: HaloPmTiming {
+                            stream_join: joined.stream_join,
+                            device_sync: joined.device_sync,
+                            publish_wait,
+                            consumer,
+                        },
+                    })
+                }
+                Err(HaloPmConsumerError::Refused(reason)) => {
+                    self.enter(State::Invalidated);
+                    HaloPmOutcome::FailedRetired {
+                        phase: HaloPmPhase::Consumer,
+                        reason,
+                    }
+                }
+                Err(HaloPmConsumerError::HipSync(reason)) => self.quarantine(
+                    io,
+                    HaloPmPhase::Consumer,
+                    format!("HIP consumer error: {reason}"),
+                ),
+            }
+        }
+    }
+
+    /// The prepared exact-gfx1151 PM-twin window: owns the queue, retained IB,
+    /// executables, kernarg pools and immutable images, and leases of every
+    /// original allocation the program names.
+    ///
+    /// Never dropped through unknown state: on `Quarantined` (or an unwound
+    /// publish) `Drop` leaks the lowering instead of freeing anything.
+    pub struct PreparedHaloPmWindow {
+        core: HaloCore<OwnedWindowLowering>,
+        receipt: HaloPmPrepareReceipt,
+    }
+
+    impl PreparedHaloPmWindow {
+        /// One-time evidence recorded at prepare.
+        pub fn receipt(&self) -> &HaloPmPrepareReceipt {
+            &self.receipt
+        }
+
+        /// Completed invocations so far.
+        pub fn replays(&self) -> u64 {
+            self.core.replays
+        }
+
+        /// Join HIP, submit the retained IB once, wait for the checked
+        /// completion, then run `consumer` (every HIP consumer sync it
+        /// issues must succeed for `Ok`). Blocking. `generations[i]` is the
+        /// live owner generation of program resource `i`.
+        ///
+        /// `Ready -> Joined` synchronizes the declared stream and then the
+        /// whole bound device, since producer provenance is caller-attested.
+        ///
+        /// # Safety
+        /// The prepare contract still holds: every original allocation the
+        /// program names stays live and unmoved, with no incompatible
+        /// concurrent host/GPU access, through this object's destruction;
+        /// after `Quarantined` it stays retained until process exit.
+        pub unsafe fn replay_joined(
+            &mut self,
+            gpu: &mut Gpu,
+            generations: &[u64],
+            producers: HaloPmProducers,
+            consumer: &mut dyn FnMut(&mut Gpu) -> Result<(), HaloPmConsumerError>,
+        ) -> HaloPmOutcome {
+            let state = gpu.halo_gpu_state(&self.core.leases);
+            let mut io = RealIo { gpu, consumer };
+            // SAFETY: forwarded from this method's caller.
+            unsafe { self.core.replay(&mut io, &state, generations, producers) }
+        }
+
+        /// The quarantined exit: persist and fsync the record, leak this
+        /// owner and the caller's whole allocation `bag` (no destructor runs,
+        /// no unwinding through owners) and exit the process with
+        /// [`HALO_PM_QUARANTINE_EXIT`]. Call it on a `Quarantined` outcome.
+        pub fn exit_quarantined(mut self, record_path: &Path, bag: Box<dyn std::any::Any>) -> ! {
+            self.core.enter(State::Quarantined);
+            let record = self.core.record.clone().unwrap_or(HaloQuarantineRecord {
+                device_key: self.core.key.to_string(),
+                phase: HaloPmPhase::Admission,
+                reason: "exit_quarantined without a recorded outcome".to_owned(),
+                completed_replays: self.core.replays,
+                ib_sha256: self.core.ib_sha256.clone(),
+            });
+            let code = match record.persist(record_path) {
+                Ok(()) => HALO_PM_QUARANTINE_EXIT,
+                Err(error) => {
+                    eprintln!("[halo-pm] quarantine record not persisted: {error}");
+                    HALO_PM_QUARANTINE_EXIT_UNRECORDED
+                }
+            };
+            std::mem::forget(self);
+            std::mem::forget(bag);
+            std::process::exit(code)
+        }
+    }
+
+    struct RealIo<'a, 'c> {
+        gpu: &'a mut Gpu,
+        consumer: &'c mut dyn FnMut(&mut Gpu) -> Result<(), HaloPmConsumerError>,
+    }
+
+    impl HaloIo<OwnedWindowLowering> for RealIo<'_, '_> {
+        fn join_hip(&mut self) -> Result<HaloJoinTiming, String> {
+            let started = Instant::now();
+            match self.gpu.stream_ref() {
+                Some(stream) => self.gpu.hip.stream_synchronize(stream),
+                None => self.gpu.hip.stream_synchronize_default(),
+            }
+            .map_err(|e| format!("stream join: {e}"))?;
+            let stream_join = started.elapsed();
+            let started = Instant::now();
+            self.gpu
+                .hip
+                .device_synchronize()
+                .map_err(|e| format!("device synchronize: {e}"))?;
+            Ok(HaloJoinTiming {
+                stream_join,
+                device_sync: started.elapsed(),
+            })
+        }
+
+        unsafe fn publish_wait(&mut self, owner: &mut OwnedWindowLowering) -> Result<(), String> {
+            // SAFETY: forwarded from `replay_joined`'s contract.
+            unsafe { owner.halo_submit_and_wait() }
+                // The quiescence label is deliberately not consulted.
+                .map_err(|failure| format!("{} ({:?})", failure.error, failure.quiescence))
+        }
+
+        fn consume(&mut self) -> Result<(), HaloPmConsumerError> {
+            (self.consumer)(self.gpu)
+        }
+
+        fn mark_quarantine(&mut self, key: &DeviceKey, reason: &str) {
+            quarantine(key, reason);
+            self.gpu.quarantine_retained_replay_owners(reason);
+        }
+    }
+
+    impl Gpu {
+        fn halo_gpu_state(&self, leases: &[HaloPmLease]) -> HaloGpuState {
+            let capturing = self.graphs.capture_mode
+                || match self.stream_ref() {
+                    // Fail closed on a query error.
+                    Some(stream) => self.hip.stream_is_capturing(stream).unwrap_or(true),
+                    None => false,
+                };
+            let leases_live = leases.iter().enumerate().try_for_each(|(i, lease)| {
+                match probe(&self.hip, lease.allocation.base) {
+                    Ok(live) if live == lease.allocation => Ok(()),
+                    Ok(live) => Err(format!(
+                        "resource {i}: {:#x}+{} is no longer the live allocation {:#x}+{}",
+                        lease.allocation.base, lease.allocation.bytes, live.base, live.bytes
+                    )),
+                    Err(e) => Err(format!("resource {i}: {e}")),
+                }
+            });
+            HaloGpuState {
+                device_id: self.device_id,
+                key: self.railgun_device_key(),
+                exact_gfx1151: self.arch == "gfx1151" && self.arch_caps.is_gfx1151(),
+                recording: self.replay.is_recording() || self.replay.is_g0_observing(),
+                capturing,
+                plan_mode: self.plan_mode_active(),
+                bind: self.bind_thread().map_err(|e| e.to_string()),
+                leases_live,
+            }
+        }
+
+        /// Lab only: prove and lower a frozen PM-twin recipe on this exact
+        /// gfx1151 device, retaining everything for blocking replays. The
+        /// HIP device's full BDF is the only selector (never an ordinal);
+        /// the plan, the independent stream check and the unmodified IB are
+        /// `lower_halo_pm`'s. No doorbell is rung and no model state changes.
+        ///
+        /// # Safety
+        /// Every allocation named by `recipe.leases` must be an ordinary
+        /// same-device HIP device allocation that stays live and unmoved,
+        /// with no incompatible concurrent access, until the returned owner
+        /// is destroyed; after a `Quarantined` outcome the caller retains
+        /// the whole load bag (weights, streams, staging, destinations)
+        /// until process exit. Tensor views are not owners.
+        pub unsafe fn prepare_halo_pm_window(
+            &mut self,
+            recipe: HaloPmRecipe,
+        ) -> Result<PreparedHaloPmWindow, String> {
+            let state = self.halo_gpu_state(&recipe.leases);
+            state.bind.clone()?;
+            if !state.exact_gfx1151 {
+                return Err(format!("device arch {} is not exact gfx1151", self.arch));
+            }
+            refuse_if_quarantined(&state.key)?;
+            if state.recording || state.capturing || state.plan_mode {
+                return Err("foreign recorder/capture/plan mode active".to_owned());
+            }
+            let program = &recipe.program;
+            if recipe.leases.len() != program.resources.len() {
+                return Err(format!(
+                    "{} leases for {} program resources",
+                    recipe.leases.len(),
+                    program.resources.len()
+                ));
+            }
+            if let Some(i) = recipe
+                .leases
+                .iter()
+                .zip(&program.resources)
+                .position(|(lease, bound)| lease.allocation != *bound)
+            {
+                return Err(format!(
+                    "lease {i} is not the allocation resource {i} binds"
+                ));
+            }
+            state.leases_live.clone()?;
+            let pci: PciBusId = self.railgun_device_pci()?;
+            let artifacts = self.railgun_resolve_artifacts(program)?;
+            let mut ctx = LoweringContext::new_halo_pm(pci)?;
+            let (lowering, lower_timing, evidence) =
+                ctx.lower_halo_pm(program, &artifacts.artifacts)?;
+            let hex = |bytes: &[u8]| bytes.iter().map(|b| format!("{b:02x}")).collect::<String>();
+            let ib_sha256 = hex(&evidence.ib_sha256);
+            let receipt = HaloPmPrepareReceipt {
+                device_key: state.key.to_string(),
+                pci: pci.to_string(),
+                ib_sha256: ib_sha256.clone(),
+                ib_bytes: evidence.ib_bytes,
+                dispatches: evidence.census.dispatches,
+                partial_flushes: evidence.census.partial_flushes,
+                system_acquires: evidence.census.system_acquires,
+                boundaries: evidence.boundaries.clone(),
+                symbols: program.nodes.iter().map(|n| n.symbol.clone()).collect(),
+                artifact_sha256: program
+                    .nodes
+                    .iter()
+                    .map(|n| {
+                        n.kref
+                            .as_ref()
+                            .map(|k| k.artifact_sha256.clone())
+                            .unwrap_or_default()
+                    })
+                    .collect(),
+                kernarg_device_local: evidence
+                    .dispatches
+                    .iter()
+                    .map(|d| d.kernarg_device_local)
+                    .collect(),
+                lower_timing,
+            };
+            Ok(PreparedHaloPmWindow {
+                core: HaloCore::new(
+                    state.key,
+                    self.device_id,
+                    recipe.leases,
+                    ib_sha256,
+                    lowering,
+                ),
+                receipt,
+            })
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) mod halo_pm_tests {
+        use super::*;
+        use std::cell::Cell;
+        use std::rc::Rc;
+
+        #[derive(Default)]
+        struct Counts {
+            joins: Cell<u32>,
+            submits: Cell<u32>,
+            commits: Cell<u32>,
+            marks: Cell<u32>,
+            drops: Cell<u32>,
+        }
+
+        struct Owner(Rc<Counts>);
+        impl Drop for Owner {
+            fn drop(&mut self) {
+                self.0.drops.set(self.0.drops.get() + 1);
+            }
+        }
+
+        enum Publish {
+            Ok,
+            Err(&'static str),
+            Panic,
+        }
+
+        struct Double {
+            counts: Rc<Counts>,
+            join: Result<(), &'static str>,
+            publish: Publish,
+            consume: Result<(), HaloPmConsumerError>,
+        }
+
+        impl HaloIo<Owner> for Double {
+            fn join_hip(&mut self) -> Result<HaloJoinTiming, String> {
+                self.counts.joins.set(self.counts.joins.get() + 1);
+                self.join
+                    .map(|()| HaloJoinTiming::default())
+                    .map_err(str::to_owned)
+            }
+            unsafe fn publish_wait(&mut self, _owner: &mut Owner) -> Result<(), String> {
+                self.counts.submits.set(self.counts.submits.get() + 1);
+                match self.publish {
+                    Publish::Ok => Ok(()),
+                    Publish::Err(e) => Err(e.to_owned()),
+                    Publish::Panic => panic!("injected publish panic"),
+                }
+            }
+            fn consume(&mut self) -> Result<(), HaloPmConsumerError> {
+                if self.consume.is_ok() {
+                    self.counts.commits.set(self.counts.commits.get() + 1);
+                }
+                self.consume.clone()
+            }
+            fn mark_quarantine(&mut self, key: &DeviceKey, reason: &str) {
+                self.counts.marks.set(self.counts.marks.get() + 1);
+                quarantine(key, reason);
+            }
+        }
+
+        fn gs(key: &DeviceKey) -> HaloGpuState {
+            HaloGpuState {
+                device_id: 0,
+                key: key.clone(),
+                exact_gfx1151: true,
+                recording: false,
+                capturing: false,
+                plan_mode: false,
+                bind: Ok(()),
+                leases_live: Ok(()),
+            }
+        }
+
+        fn lease(generation: u64) -> HaloPmLease {
+            HaloPmLease {
+                allocation: Binding {
+                    base: 0x1000,
+                    bytes: 256,
+                },
+                generation,
+            }
+        }
+
+        fn core(name: &str, counts: &Rc<Counts>) -> (HaloCore<Owner>, DeviceKey) {
+            let key = DeviceKey::from_pci(&format!("test:halo-pm-{name}"));
+            crate::railgun_quarantine::clear_for_test(&key);
+            (
+                HaloCore::new(
+                    key.clone(),
+                    0,
+                    vec![lease(7)],
+                    "ib".to_owned(),
+                    Owner(Rc::clone(counts)),
+                ),
+                key,
+            )
+        }
+
+        fn double(counts: &Rc<Counts>) -> Double {
+            Double {
+                counts: Rc::clone(counts),
+                join: Ok(()),
+                publish: Publish::Ok,
+                consume: Ok(()),
+            }
+        }
+
+        fn run(
+            core: &mut HaloCore<Owner>,
+            io: &mut Double,
+            state: &HaloGpuState,
+            generations: &[u64],
+            producers: HaloPmProducers,
+        ) -> HaloPmOutcome {
+            // SAFETY: the double touches no device.
+            unsafe { core.replay(io, state, generations, producers) }
+        }
+
+        const OK: HaloPmProducers = HaloPmProducers::OnCurrentStream;
+
+        fn assert_untouched(c: &Counts) {
+            assert_eq!((c.joins.get(), c.submits.get(), c.commits.get()), (0, 0, 0));
+        }
+
+        #[test]
+        fn halo_pm_completed_repeats_without_release() {
+            let c = Rc::new(Counts::default());
+            let (mut core, key) = core("ok", &c);
+            let mut io = double(&c);
+            for n in 1..=3u64 {
+                match run(&mut core, &mut io, &gs(&key), &[7], OK) {
+                    HaloPmOutcome::Completed(r) => assert_eq!(r.replay, n),
+                    other => panic!("{other:?}"),
+                }
+            }
+            assert_eq!((c.joins.get(), c.submits.get(), c.commits.get()), (3, 3, 3));
+            assert_eq!(c.drops.get(), 0);
+            drop(core);
+            assert_eq!(c.drops.get(), 1);
+        }
+
+        #[test]
+        fn halo_pm_declines_before_arming_leave_nothing_touched() {
+            let c = Rc::new(Counts::default());
+            let (mut core, key) = core("decline", &c);
+            let mut io = double(&c);
+            let cases: Vec<(HaloGpuState, Vec<u64>, HaloPmProducers)> = vec![
+                (
+                    HaloGpuState {
+                        device_id: 1,
+                        ..gs(&key)
+                    },
+                    vec![7],
+                    OK,
+                ),
+                (
+                    HaloGpuState {
+                        key: DeviceKey::from_pci("test:halo-pm-other"),
+                        ..gs(&key)
+                    },
+                    vec![7],
+                    OK,
+                ),
+                (gs(&key), vec![8], OK),
+                (gs(&key), vec![], OK),
+                (
+                    HaloGpuState {
+                        recording: true,
+                        ..gs(&key)
+                    },
+                    vec![7],
+                    OK,
+                ),
+                (
+                    HaloGpuState {
+                        capturing: true,
+                        ..gs(&key)
+                    },
+                    vec![7],
+                    OK,
+                ),
+                (
+                    HaloGpuState {
+                        plan_mode: true,
+                        ..gs(&key)
+                    },
+                    vec![7],
+                    OK,
+                ),
+                (
+                    HaloGpuState {
+                        exact_gfx1151: false,
+                        ..gs(&key)
+                    },
+                    vec![7],
+                    OK,
+                ),
+                (
+                    HaloGpuState {
+                        leases_live: Err("moved".into()),
+                        ..gs(&key)
+                    },
+                    vec![7],
+                    OK,
+                ),
+                (gs(&key), vec![7], HaloPmProducers::Undeclared),
+            ];
+            for (state, generations, producers) in cases {
+                let out = run(&mut core, &mut io, &state, &generations, producers);
+                assert!(
+                    matches!(
+                        out,
+                        HaloPmOutcome::DeclinedUntouched {
+                            phase: HaloPmPhase::Admission,
+                            ..
+                        }
+                    ),
+                    "{out:?}"
+                );
+            }
+            assert_untouched(&c);
+            assert_eq!(c.marks.get(), 0);
+            assert!(quarantine_reason(&key).is_none());
+            // Still replayable afterwards.
+            assert!(matches!(
+                run(&mut core, &mut io, &gs(&key), &[7], OK),
+                HaloPmOutcome::Completed(_)
+            ));
+        }
+
+        fn quarantined(out: &HaloPmOutcome, phase: HaloPmPhase) {
+            match out {
+                HaloPmOutcome::Quarantined(r) => assert_eq!(r.phase, phase, "{r:?}"),
+                other => panic!("expected Quarantined, got {other:?}"),
+            }
+        }
+
+        #[test]
+        fn halo_pm_publish_failures_all_quarantine_and_retain() {
+            for (name, publish) in [
+                ("error", Publish::Err("publish error")),
+                ("fault", Publish::Err("queue fault (Unknown)")),
+                ("timeout", Publish::Err("wait timed out (Unknown)")),
+                // Inactivation-only retirement labelled Proven is NOT proof.
+                ("inactivated-proven", Publish::Err("inactivated (Proven)")),
+                ("panic", Publish::Panic),
+            ] {
+                let c = Rc::new(Counts::default());
+                let (mut core, key) = core(name, &c);
+                let mut io = double(&c);
+                io.publish = publish;
+                let out = run(&mut core, &mut io, &gs(&key), &[7], OK);
+                quarantined(&out, HaloPmPhase::Publish);
+                assert_eq!((c.submits.get(), c.commits.get(), c.marks.get()), (1, 0, 1));
+                assert!(quarantine_reason(&key).is_some());
+                // Repeated call: sticky, no second submit, no second mark.
+                let again = run(&mut core, &mut io, &gs(&key), &[7], OK);
+                assert_eq!(again, out);
+                assert_eq!((c.submits.get(), c.marks.get()), (1, 1));
+                drop(core);
+                assert_eq!(c.drops.get(), 0, "{name}: owner freed while quarantined");
+            }
+        }
+
+        #[test]
+        fn halo_pm_possibly_in_flight_owner_is_retained_and_quarantined() {
+            let c = Rc::new(Counts::default());
+            let (mut core, key) = core("unwind", &c);
+            let mut io = double(&c);
+            // The state an unwind through publish would leave behind.
+            core.enter(State::PossiblySubmitted);
+            let out = run(&mut core, &mut io, &gs(&key), &[7], OK);
+            quarantined(&out, HaloPmPhase::Admission);
+            assert_untouched(&c);
+            drop(core);
+            assert_eq!(c.drops.get(), 0);
+
+            // Dropped while still armed (no further call): also retained.
+            let (mut armed, _key) = core_named("unwind-drop", &c);
+            armed.enter(State::PossiblySubmitted);
+            drop(armed);
+            assert_eq!(c.drops.get(), 0);
+        }
+
+        fn core_named(name: &str, counts: &Rc<Counts>) -> (HaloCore<Owner>, DeviceKey) {
+            core(name, counts)
+        }
+
+        #[test]
+        fn halo_pm_join_error_after_producers_quarantines_without_submit() {
+            let c = Rc::new(Counts::default());
+            let (mut core, key) = core("join", &c);
+            let mut io = double(&c);
+            io.join = Err("hipErrorLaunchFailure");
+            let out = run(&mut core, &mut io, &gs(&key), &[7], OK);
+            quarantined(&out, HaloPmPhase::Handoff);
+            assert_eq!((c.joins.get(), c.submits.get(), c.commits.get()), (1, 0, 0));
+            drop(core);
+            assert_eq!(c.drops.get(), 0);
+        }
+
+        #[test]
+        fn halo_pm_consumer_refusal_after_ok_wait_is_failed_retired() {
+            let c = Rc::new(Counts::default());
+            let (mut core, key) = core("consumer", &c);
+            let mut io = double(&c);
+            io.consume = Err(HaloPmConsumerError::Refused("oracle mismatch".into()));
+            let out = run(&mut core, &mut io, &gs(&key), &[7], OK);
+            assert!(
+                matches!(
+                    &out,
+                    HaloPmOutcome::FailedRetired {
+                        phase: HaloPmPhase::Consumer,
+                        ..
+                    }
+                ),
+                "{out:?}"
+            );
+            assert_eq!((c.submits.get(), c.commits.get(), c.marks.get()), (1, 0, 0));
+            assert!(quarantine_reason(&key).is_none());
+            // Invalidated: never replays; releasing is allowed (retired).
+            let again = run(&mut core, &mut io, &gs(&key), &[7], OK);
+            assert!(matches!(again, HaloPmOutcome::DeclinedUntouched { .. }));
+            assert_eq!(c.submits.get(), 1);
+            drop(core);
+            assert_eq!(c.drops.get(), 1);
+        }
+
+        #[test]
+        fn halo_pm_consumer_hip_error_quarantines() {
+            let c = Rc::new(Counts::default());
+            let (mut core, key) = core("consumer-hip", &c);
+            let mut io = double(&c);
+            io.consume = Err(HaloPmConsumerError::HipSync("sync".into()));
+            let out = run(&mut core, &mut io, &gs(&key), &[7], OK);
+            quarantined(&out, HaloPmPhase::Consumer);
+            drop(core);
+            assert_eq!(c.drops.get(), 0);
+        }
+
+        #[test]
+        fn halo_pm_quarantine_denies_reuse_across_same_pci_key() {
+            let c = Rc::new(Counts::default());
+            let (mut first, key) = core("reuse", &c);
+            let mut io = double(&c);
+            io.publish = Publish::Err("fault");
+            quarantined(
+                &run(&mut first, &mut io, &gs(&key), &[7], OK),
+                HaloPmPhase::Publish,
+            );
+            // A second prepared owner on the same PCI key is refused at
+            // admission, before anything is joined or submitted.
+            let mut second = HaloCore::new(
+                key.clone(),
+                0,
+                vec![lease(7)],
+                "ib2".to_owned(),
+                Owner(Rc::clone(&c)),
+            );
+            let mut io2 = double(&c);
+            let before = (c.joins.get(), c.submits.get());
+            let out = run(&mut second, &mut io2, &gs(&key), &[7], OK);
+            assert!(
+                matches!(out, HaloPmOutcome::DeclinedUntouched { .. }),
+                "{out:?}"
+            );
+            assert_eq!((c.joins.get(), c.submits.get()), before);
+            assert!(refuse_if_quarantined(&key).is_err());
+            drop(first);
+            drop(second);
+            assert_eq!(c.drops.get(), 1, "only the un-quarantined owner is freed");
+        }
+
+        #[test]
+        fn halo_pm_quarantine_record_persists_and_is_distinct_exit() {
+            let record = HaloQuarantineRecord {
+                device_key: "pci:test".into(),
+                phase: HaloPmPhase::Publish,
+                reason: "fault".into(),
+                completed_replays: 2,
+                ib_sha256: "ab".into(),
+            };
+            // Inside the worktree (never /tmp); removed straight after.
+            let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join(format!("halo-pm-q-{}.json", std::process::id()));
+            record.persist(&path).expect("persist");
+            let text = std::fs::read_to_string(&path).unwrap();
+            std::fs::remove_file(&path).unwrap();
+            assert!(text.contains("\"phase\":\"Publish\""), "{text}");
+            assert_ne!(HALO_PM_QUARANTINE_EXIT, 0);
+            assert_ne!(HALO_PM_QUARANTINE_EXIT, 1);
+            assert_ne!(HALO_PM_QUARANTINE_EXIT, HALO_PM_QUARANTINE_EXIT_UNRECORDED);
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
