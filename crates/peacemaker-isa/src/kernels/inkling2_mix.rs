@@ -264,10 +264,15 @@ impl Shape {
     /// segment within [`KERNARG_LIMIT`].
     pub fn validate(&self) -> Result<(), String> {
         if self.rows.is_empty() || self.rows.len() > MAX_QROWS {
-            return Err(format!("inkling2_mix: {} query rows (1..=4)", self.rows.len()));
+            return Err(format!(
+                "inkling2_mix: {} query rows (1..=4)",
+                self.rows.len()
+            ));
         }
         for r in &self.rows {
-            if r.targets.len() > MAX_TARGETS || r.targets.iter().any(|t| t.n_rot as usize > MAX_ROTS) {
+            if r.targets.len() > MAX_TARGETS
+                || r.targets.iter().any(|t| t.n_rot as usize > MAX_ROTS)
+            {
                 return Err("inkling2_mix: a row has more than 3 targets or 5 producers".into());
             }
         }
@@ -360,7 +365,10 @@ pub fn kernargs(shape: &Shape) -> KernargLayout {
     f.push((KA_QUERY, 8, "query".into(), Some(Access::ReadOnly)));
     f.push((KA_SIGNS1, 8, "signs1".into(), Some(Access::ReadOnly)));
     f.push((KA_SIGNS2, 8, "signs2".into(), Some(Access::ReadOnly)));
-    for (i, n) in ["rows", "n", "inv_sqrt_n", "mix_eps"].into_iter().enumerate() {
+    for (i, n) in ["rows", "n", "inv_sqrt_n", "mix_eps"]
+        .into_iter()
+        .enumerate()
+    {
         f.push((KA_ROWS + 4 * i as u32, 4, n.into(), None));
     }
     for (q, rl) in lay.rows.iter().enumerate() {
@@ -370,7 +378,12 @@ pub fn kernargs(shape: &Shape) -> KernargLayout {
         }
         for (t, tl) in rl.targets.iter().enumerate() {
             if tl.gamma != NO_OFF {
-                f.push((tl.gamma, 8, format!("q{q}t{t}_gamma"), Some(Access::ReadOnly)));
+                f.push((
+                    tl.gamma,
+                    8,
+                    format!("q{q}t{t}_gamma"),
+                    Some(Access::ReadOnly),
+                ));
             }
             if tl.out != NO_OFF {
                 f.push((tl.out, 8, format!("q{q}t{t}_out"), Some(Access::WriteOnly)));
@@ -1398,10 +1411,16 @@ fn mix(b: &mut Builder, lab: &mut Lab, mode: Mode, trees: [&Tree; 2]) -> R {
             let (xi, inv) = (xreg(st, j), V_INV0 + st);
             if mode == Mode::Q8 {
                 a(b, format!("v_mul_f32_e32 v{V_T0}, v{inv}, v{xi}"))?;
-                a(b, format!("v_fma_f32 v{acc}, v{}, v{V_T0}, v{acc}", V_Q0 + j))?;
+                a(
+                    b,
+                    format!("v_fma_f32 v{acc}, v{}, v{V_T0}, v{acc}", V_Q0 + j),
+                )?;
             } else {
                 a(b, format!("v_mul_f32_e32 v{V_T0}, v{xi}, v{inv}"))?;
-                a(b, format!("v_fma_f32 v{acc}, v{V_T0}, v{}, v{acc}", V_Q0 + j))?;
+                a(
+                    b,
+                    format!("v_fma_f32 v{acc}, v{V_T0}, v{}, v{acc}", V_Q0 + j),
+                )?;
             }
         }
     }
@@ -1615,15 +1634,9 @@ fn q8_tail(b: &mut Builder, x: [u8; 8]) -> R {
             format!("v_cndmask_b32_e64 v{0}, v{0}, 0, s{S_ZMASK}", q(e)),
         )?;
     }
-    a(
-        b,
-        format!("v_add_nc_u32_e32 v{V_SQ}, v{}, v{}", q(0), q(1)),
-    )?;
+    a(b, format!("v_add_nc_u32_e32 v{V_SQ}, v{}, v{}", q(0), q(1)))?;
     for e in 2..8usize {
-        a(
-            b,
-            format!("v_add_nc_u32_e32 v{V_SQ}, v{V_SQ}, v{}", q(e)),
-        )?;
+        a(b, format!("v_add_nc_u32_e32 v{V_SQ}, v{V_SQ}, v{}", q(e)))?;
     }
     for xor in [8u32, 4, 2, 1] {
         swz(b, t2, V_SQ, xor)?;
@@ -1636,7 +1649,10 @@ fn q8_tail(b: &mut Builder, x: [u8; 8]) -> R {
         a(b, format!("v_lshl_or_b32 v{dst}, v{t1}, 8, v{dst}"))?;
         a(b, format!("v_and_b32_e32 v{t1}, 0xff, v{}", q(base + 4)))?;
         a(b, format!("v_lshl_or_b32 v{dst}, v{t1}, 16, v{dst}"))?;
-        a(b, format!("v_lshl_or_b32 v{dst}, v{}, 24, v{dst}", q(base + 6)))?;
+        a(
+            b,
+            format!("v_lshl_or_b32 v{dst}, v{}, 24, v{dst}", q(base + 6)),
+        )?;
     }
     gst64(b, V_LO, V_QO1, S_ROT, 8)?;
     a(b, format!("s_and_saveexec_b32 s{S_SAVE}, s{S_LEAD}"))?;
@@ -1727,7 +1743,12 @@ fn producers(
         a(b, format!("v_cmp_eq_u32_e64 s{S_LEAD}, 0, v{t0}"))?;
         a(b, format!("v_lshlrev_b32_e32 v{t0}, 3, v{t0}"))?;
         a(b, format!("v_add_nc_u32_e32 v{V_QO1}, v{t0}, v{V_QO2}"))?;
-        sop(b, format!("s_mov_b32 s{S_C127}, 0x42fe0000"), &[S_C127], &[])?;
+        sop(
+            b,
+            format!("s_mov_b32 s{S_C127}, 0x42fe0000"),
+            &[S_C127],
+            &[],
+        )?;
         sop(
             b,
             format!("s_mov_b32 s{S_CM127}, 0xc2fe0000"),
@@ -1823,12 +1844,7 @@ fn producers(
             }
             Mode::Q8 => {
                 // record (2 g) * rows + b of the sidecar
-                sop(
-                    b,
-                    format!("s_lshl_b32 s{S_A}, s{S_G}, 1"),
-                    &[S_A],
-                    &[S_G],
-                )?;
+                sop(b, format!("s_lshl_b32 s{S_A}, s{S_G}, 1"), &[S_A], &[S_G])?;
                 sop(
                     b,
                     format!("s_mul_i32 s{S_A}, s{S_A}, s{S_ROWS}"),

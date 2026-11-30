@@ -38,13 +38,13 @@ use peacemaker_isa::kernels::inkling2_mix as pm;
 use peacemaker_isa::{native, Arch};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
+use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::ffi::c_void;
 use std::path::PathBuf;
 use std::process::Command;
-use std::sync::OnceLock;
-use std::cell::RefCell;
 use std::rc::Rc;
+use std::sync::OnceLock;
 
 // ───────────────────────── ABI of the kernels (from the C structs in `INKLING2_FUSE_HIP_SRC`) ─────────────────────────
 
@@ -1067,7 +1067,13 @@ impl Prepared {
                     tp.awq.push(awq);
                     let rot = if case.mode == pm::Mode::Q8 {
                         // sidecar `[n / 128, rows]` records of 136 B = 34 words: one region of `(n/128) * rows` rows
-                        p.output(card, format!("q{qi}.t{ti}.rot{ri}"), (n / 128) * rows, 34, 34)?
+                        p.output(
+                            card,
+                            format!("q{qi}.t{ti}.rot{ri}"),
+                            (n / 128) * rows,
+                            34,
+                            34,
+                        )?
                     } else {
                         p.output(card, format!("q{qi}.t{ti}.rot{ri}"), rows, n, n)?
                     };
@@ -1480,7 +1486,9 @@ fn hip_source() -> String {
 /// `INKLING2_FUSE_Q8_HIP_SRC`: the first raw string literal of `inkling2_fuse_q8.rs`.
 fn hip_source_q8() -> String {
     const SRC: &str = include_str!("../../rdna-compute/src/inkling2_fuse_q8.rs");
-    let i = SRC.find("r#\"").expect("inkling2_fuse_q8.rs: no raw string literal");
+    let i = SRC
+        .find("r#\"")
+        .expect("inkling2_fuse_q8.rs: no raw string literal");
     let after = &SRC[i + 3..];
     let j = after.find("\"#").expect("unterminated raw string literal");
     let src = after[..j].to_string();
@@ -1824,12 +1832,7 @@ fn pm_zs(z_hip: u32, z_pm: u32) -> Vec<u32> {
 }
 
 /// One PM run of the case (every query row in one launch when the shape fits).
-fn execute_pm(
-    card: &Card,
-    case: &Case,
-    cache: &PmCache,
-    z: u32,
-) -> Result<(Run, usize), String> {
+fn execute_pm(card: &Card, case: &Case, cache: &PmCache, z: u32) -> Result<(Run, usize), String> {
     let p = Prepared::new(card, case)?;
     let launches = p.launch_pm(card, case, cache, z)?;
     let outs = p.read_outputs(card)?;
@@ -2082,7 +2085,11 @@ fn run_controls(card: &Card, k: &Kernels, t: &mut Totals, allow_payload: bool) -
     let mut qflipped = qhip.outs.clone();
     qflipped[qrot][GUARD + 8 * 4 + 2] ^= 0x10;
     let qflip = compare("control-q8-flip", &qhip.metas, &qhip.outs, &qflipped);
-    assert_eq!(qflip.mismatches(), 1, "harness missed a flipped sidecar bit");
+    assert_eq!(
+        qflip.mismatches(),
+        1,
+        "harness missed a flipped sidecar bit"
+    );
     let qother = Case::build(&Spec {
         id: "control_q8_other".into(),
         cfg: cfg.clone(),
@@ -2146,9 +2153,7 @@ fn run_domain(card: &Card, k: &Kernels) -> (u64, u64) {
                     );
                 }
                 for pz in [1u32, 3] {
-                    let r = execute_pm(card, &case, &k.pm, pz)
-                        .expect("domain PM")
-                        .0;
+                    let r = execute_pm(card, &case, &k.pm, pz).expect("domain PM").0;
                     cases += 1;
                     let touched = r
                         .outs
@@ -2509,15 +2514,8 @@ fn inkling2_mix_fixtures() {
             json!({"manifest": set.tag, "bin_sha256": set.bin_sha, "launches": set.cases.len()}),
         );
         for (case, oracle) in &set.cases {
-            run_case(
-                &card,
-                k,
-                case,
-                &mut t,
-                env.allow_nan_payload,
-                Some(oracle),
-            )
-            .unwrap_or_else(|er| panic!("case '{}': {er}", case.id));
+            run_case(&card, k, case, &mut t, env.allow_nan_payload, Some(oracle))
+                .unwrap_or_else(|er| panic!("case '{}': {er}", case.id));
             if case
                 .q
                 .iter()
@@ -2643,7 +2641,8 @@ fn inkling2_mix_family() {
     let env = Env::read();
     let dir = fixture_dir();
     let first_pm = std::env::var("INK_MIX_ARM_FIRST").as_deref() == Ok("pm");
-    let tokens: usize = std::env::var("INK_MIX_FAMILY_TOKENS").map_or(200, |s| parse_u64(&s) as usize);
+    let tokens: usize =
+        std::env::var("INK_MIX_FAMILY_TOKENS").map_or(200, |s| parse_u64(&s) as usize);
     let warm: usize = std::env::var("INK_MIX_FAMILY_WARM").map_or(30, |s| parse_u64(&s) as usize);
     let card = Card {
         rt: HipRuntime::load().expect("HipRuntime::load"),
@@ -2695,7 +2694,12 @@ fn inkling2_mix_family() {
             mism += cmp.mismatches();
             viol += cmp.guard_viol_hip + cmp.guard_viol_pm;
         }
-        assert_eq!(mism + viol, 0, "{}: PM differs from hipcc before timing", set.tag);
+        assert_eq!(
+            mism + viol,
+            0,
+            "{}: PM differs from hipcc before timing",
+            set.tag
+        );
         let order: Vec<Value> = set
             .cases
             .iter()
@@ -2714,7 +2718,11 @@ fn inkling2_mix_family() {
             "M1A_FAM_ORDER {}",
             json!({"manifest": set.tag, "launches": n, "order": order})
         );
-        let arms: [&str; 2] = if first_pm { ["pm", "hip"] } else { ["hip", "pm"] };
+        let arms: [&str; 2] = if first_pm {
+            ["pm", "hip"]
+        } else {
+            ["hip", "pm"]
+        };
         for arm in arms {
             let us = if arm == "hip" {
                 let fs: Vec<&Function> = set.cases.iter().map(|(c, _)| k.hip_for(c)).collect();

@@ -2,6 +2,7 @@
 # regenerate: cargo xtask regen
 # extractor: scripts/flags-golden-extract.py (production crates/*/src, comments and cfg(test) mods removed)
 # columns: section<TAB>arch<TAB>NAME#fn=default (sorted, deduplicated)
+developer_callsite	*	?const:ENV#developer_bool=false
 developer_callsite	*	?family.env_var()#developer_bool=false
 developer_callsite	*	?name#developer_var=ok
 developer_callsite	*	?name#developer_var=ok.as_deref.==Some("1")
