@@ -2,14 +2,18 @@
 // Copyright (c) 2026 Kaden Schutt
 // hipfire — see LICENSE and NOTICE in the project root.
 
-//! M1a hardware oracle of the PeaceMaker twin `inkling2_fz_mix_norm_rot_pm_<arch>`
-//! (`peacemaker_isa::kernels::inkling2_mix`) against the hipcc kernels
-//! `inkling2_fz_mix_norm_rot_f32` / `inkling2_fz_mix_norm_rot_split_f32`
-//! (`rdna-compute/src/inkling2_fuse.rs`, `INKLING2_FUSE_HIP_SRC`).
+//! M1 hardware oracle of the PeaceMaker family `inkling2_fz_mix_norm_rot_<mode>_pm_<shape>_<arch>`
+//! (`peacemaker_isa::kernels::inkling2_mix`, one object per launch shape) against the hipcc kernels
+//! `inkling2_fz_mix_norm_rot_f32` / `inkling2_fz_mix_norm_rot_split_f32` (`rdna-compute/src/inkling2_fuse.rs`,
+//! `INKLING2_FUSE_HIP_SRC`) and, for the Q8 sidecar mode, `inkling2_fz_mix_norm_rot_q8_f32`
+//! (`inkling2_fuse_q8.rs`, `INKLING2_FUSE_Q8_HIP_SRC`).
 //!
-//! Both kernels get the byte-identical 1632-byte kernarg blob (built exactly like the host launcher) over
-//! identical inputs; every output buffer is poisoned (0xA5) with 256 guard bytes on both sides and unwritten
-//! stride gaps, and every output byte (guards and gaps included) must be bit-identical between the two runs.
+//! The hipcc kernel gets the 1632-byte kernarg blob (built exactly like the host launcher) over identical inputs; the
+//! PM object of the case's shape gets its own flat kernarg image (<= 512 B). **One PM launch replaces the hipcc launch**
+//! (every query row of the case in one grid); only an oracle config whose rows do not fit one 512-byte image is split
+//! into the fewest row groups (counted as `pm_multi_launch_cases`; none of the 23 decode cells is one). Every output
+//! buffer is poisoned (0xA5) with 256 guard bytes on both sides and unwritten stride gaps, and every output byte
+//! (guards and gaps included) must be bit-identical between the two runs.
 //!
 //! ```text
 //! INK_MIX_ARCH=gfx1201 INK_MIX_WORKDIR=<dir, not /tmp> \
@@ -25,6 +29,9 @@
 //!  * `INK_MIX_ALLOW_NAN_PAYLOAD=1` (optional): mismatches where both words are NaN (payload only) are reported
 //!    but do not fail the test. Default: every bit must match.
 //!  * `INK_MIX_HIPCC` (optional, default `hipcc`), `INK_MIX_HIPCC_FLAGS` (optional extra flags, whitespace split).
+//!  * `INK_MIX_FIXTURE_DIR` (fixtures / family tests): `receipts/i0/fixtures/<arch>`.
+//!  * family test: `INK_MIX_ARM_FIRST=hip|pm`, `INK_MIX_FAMILY_TOKENS` (timed tokens per pass, default 200),
+//!    `INK_MIX_FAMILY_WARM` (default 30).
 
 use hip_bridge::{DeviceBuffer, Event, Function, HipRuntime, KernargBlob};
 use peacemaker_isa::kernels::inkling2_mix as pm;
@@ -36,6 +43,8 @@ use std::ffi::c_void;
 use std::path::PathBuf;
 use std::process::Command;
 use std::sync::OnceLock;
+use std::cell::RefCell;
+use std::rc::Rc;
 
 // ───────────────────────── ABI of the kernels (from the C structs in `INKLING2_FUSE_HIP_SRC`) ─────────────────────────
 
@@ -65,9 +74,9 @@ const _: () = assert!(OFF_N_STATES == FZ_STATES * 8);
 const _: () = assert!(SZ_TARGET == 120 && SZ_QROW == 384);
 const _: () = assert!(OFF_SIGNS1 == 1600 && KERNARG_BYTES == 1632);
 
-static PM_FUNC: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 const SYM_HIP: &str = "inkling2_fz_mix_norm_rot_f32";
 const SYM_HIP_SPLIT: &str = "inkling2_fz_mix_norm_rot_split_f32";
+const SYM_HIP_Q8: &str = "inkling2_fz_mix_norm_rot_q8_f32";
 
 // ───────────────────────── Guarded buffers ─────────────────────────
 
@@ -555,19 +564,23 @@ struct Spec {
     cfg: Cfg,
     rows: usize,
     data_seed: u64,
+    mode: pm::Mode,
 }
 
+#[derive(Clone)]
 struct TCase {
     gamma: Option<Vec<u32>>,
     eps: f32,
     out_ld: Option<usize>,
     awq: Vec<Vec<u32>>,
 }
+#[derive(Clone)]
 struct QCase {
     raw_ld: Option<usize>,
     targets: Vec<TCase>,
 }
 
+#[derive(Clone)]
 struct Case {
     id: String,
     n: usize,
@@ -580,8 +593,11 @@ struct Case {
     query: Vec<u32>,
     signs: Option<(Vec<u32>, Vec<u32>)>,
     q: Vec<QCase>,
-    /// hipcc `grid.z` (> 1 selects the split symbol).
+    /// hipcc `grid.z` (> 1 selects the split symbol; the Q8 hipcc kernel has no split: 1).
     z: u32,
+    /// The production `grid.z` of the PM twin (the split twin's formula), whichever hipcc symbol runs.
+    z_pm: u32,
+    mode: pm::Mode,
 }
 
 impl Case {
@@ -635,7 +651,13 @@ impl Case {
             query,
             signs,
             q,
-            z: c.z_for(rows),
+            z: if spec.mode == pm::Mode::Q8 {
+                1
+            } else {
+                c.z_for(rows)
+            },
+            z_pm: c.z_for(rows),
+            mode: spec.mode,
         }
     }
 }
@@ -664,6 +686,7 @@ impl SpecList {
                 cfg: cfg.clone(),
                 rows,
                 data_seed,
+                mode: pm::Mode::F32,
             });
             self.next += 1;
         }
@@ -772,6 +795,27 @@ fn build_specs(seed: u64, random_groups: usize) -> Vec<Spec> {
         &[1, 2],
     );
     l.specs
+}
+
+/// The Q8-sidecar twins of the specs that have a rotation producer anywhere (the Q8 kernel is the blocked-prefill
+/// producer: same operands, each rot output replaced by its `block_i8_128` sidecar).
+fn q8_specs(specs: &[Spec]) -> Vec<Spec> {
+    specs
+        .iter()
+        .filter(|s| {
+            s.cfg
+                .q
+                .iter()
+                .any(|q| q.targets.iter().any(|t| !t.rots.is_empty()))
+        })
+        .map(|s| Spec {
+            id: format!("q8/{}", s.id),
+            cfg: s.cfg.clone(),
+            rows: s.rows,
+            data_seed: s.data_seed ^ 0x5138_5138,
+            mode: pm::Mode::Q8,
+        })
+        .collect()
 }
 
 // ───────────────────────── Device side ─────────────────────────
@@ -942,6 +986,7 @@ struct Prepared {
     blob: Vec<u8>,
     rows: u32,
     qr: u32,
+    ptrs: Ptrs,
 }
 
 impl Prepared {
@@ -984,6 +1029,7 @@ impl Prepared {
             blob: Vec::new(),
             rows: case.rows as u32,
             qr: case.qr as u32,
+            ptrs: Ptrs::default(),
         };
         let (rows, n) = (case.rows, case.n);
         let mut ptrs = Ptrs::default();
@@ -1019,7 +1065,12 @@ impl Prepared {
                 for (ri, a) in tc.awq.iter().enumerate() {
                     let awq = p.input(card, format!("q{qi}.t{ti}.awq{ri}"), a)?;
                     tp.awq.push(awq);
-                    let rot = p.output(card, format!("q{qi}.t{ti}.rot{ri}"), rows, n, n)?;
+                    let rot = if case.mode == pm::Mode::Q8 {
+                        // sidecar `[n / 128, rows]` records of 136 B = 34 words: one region of `(n/128) * rows` rows
+                        p.output(card, format!("q{qi}.t{ti}.rot{ri}"), (n / 128) * rows, 34, 34)?
+                    } else {
+                        p.output(card, format!("q{qi}.t{ti}.rot{ri}"), rows, n, n)?
+                    };
                     tp.rot.push(rot);
                 }
                 qp.targets.push(tp);
@@ -1027,51 +1078,13 @@ impl Prepared {
             ptrs.q.push(qp);
         }
         p.blob = build_blob(case, &ptrs);
+        p.ptrs = ptrs;
         Ok(p)
     }
 
     fn launch_async(&mut self, card: &Card, f: &Function, z: u32) -> Result<(), String> {
-        // SAFETY: `blob` is the kernel's full kernarg image (1632 B); every pointer in it is a live guarded
+        // SAFETY: `blob` is the hipcc kernel's full kernarg image (1632 B); every pointer in it is a live guarded
         // allocation of this `Prepared`, sized for `rows` rows of the case's `n`.
-        if f as *const Function as usize == PM_FUNC.load(std::sync::atomic::Ordering::Relaxed) {
-            // The PM twin takes one query row per launch in its own flat 484-byte explicit kernarg image.
-            for q in 0..self.qr as usize {
-                let h = &self.blob;
-                let mut pb = vec![0u8; pm::KERNARG_BYTES as usize];
-                let n_states = i32::from_le_bytes(h[48..52].try_into().unwrap());
-                pb[0..48].copy_from_slice(&h[0..48]);
-                if n_states == 0 {
-                    pb[0..8].copy_from_slice(&h[8 * q..8 * q + 8]);
-                    pb[8..48].fill(0);
-                }
-                pb[48..52].copy_from_slice(&h[48..52]);
-                let query = u64::from_le_bytes(h[56..64].try_into().unwrap());
-                let query = if query == 0 {
-                    0
-                } else {
-                    query + (q * N * 4) as u64
-                };
-                pb[56..64].copy_from_slice(&query.to_le_bytes());
-                pb[64..448]
-                    .copy_from_slice(&h[OFF_QROWS + q * SZ_QROW..OFF_QROWS + (q + 1) * SZ_QROW]);
-                pb[448..464].copy_from_slice(&h[1600..1616]);
-                pb[464..480].copy_from_slice(&h[1616..1632]);
-                pb[480..484].copy_from_slice(&z.to_le_bytes());
-                // SAFETY: `pb` is the twin's kernarg image over this `Prepared`'s live allocations.
-                unsafe {
-                    card.rt.launch_kernel_blob(
-                        f,
-                        [self.rows, 1, z],
-                        [BLOCK_THREADS, 1, 1],
-                        0,
-                        None,
-                        &mut pb,
-                    )
-                }
-                .map_err(|e| format!("launch: {e}"))?;
-            }
-            return Ok(());
-        }
         let blob = &mut self.blob;
         unsafe {
             card.rt.launch_kernel_blob(
@@ -1084,6 +1097,39 @@ impl Prepared {
             )
         }
         .map_err(|e| format!("launch: {e}"))
+    }
+
+    /// The PM launches of the case at `grid.z == z`: one per row group that fits the kernarg limit (the decode
+    /// family's 8 shapes are one launch each).
+    fn pm_launches(&self, card: &Card, case: &Case, cache: &PmCache, z: u32) -> Vec<PmLaunch> {
+        pm_groups(case)
+            .into_iter()
+            .map(|(r0, r1)| {
+                let shape = case_shape(case, r0, r1);
+                let obj = cache.get(card, &shape, case.mode);
+                let img = build_pm_image(case, &self.ptrs, &obj, r0, z);
+                PmLaunch {
+                    grid: [self.rows, (r1 - r0) as u32, z],
+                    obj,
+                    img,
+                }
+            })
+            .collect()
+    }
+
+    fn launch_pm(
+        &self,
+        card: &Card,
+        case: &Case,
+        cache: &PmCache,
+        z: u32,
+    ) -> Result<usize, String> {
+        let mut ls = self.pm_launches(card, case, cache, z);
+        for l in &mut ls {
+            l.launch(card)?;
+        }
+        card.sync()?;
+        Ok(ls.len())
     }
 
     fn launch(&mut self, card: &Card, f: &Function, z: u32) -> Result<(), String> {
@@ -1149,17 +1195,208 @@ fn execute(card: &Card, case: &Case, f: &Function, z: u32) -> Result<Run, String
 struct Kernels {
     hip: Function,
     hip_split: Function,
-    pm: Function,
+    hip_q8: Function,
+    pm: PmCache,
 }
 
 impl Kernels {
-    fn hip_for(&self, z: u32) -> &Function {
-        if z > 1 {
+    fn hip_for(&self, case: &Case) -> &Function {
+        if case.mode == pm::Mode::Q8 {
+            &self.hip_q8
+        } else if case.z > 1 {
             &self.hip_split
         } else {
             &self.hip
         }
     }
+}
+
+// ───────────────────────── PM objects: one per (shape, mode) ─────────────────────────
+
+struct PmObj {
+    func: Function,
+    shape: pm::Shape,
+    lay: pm::Layout,
+    symbol: String,
+    sha: String,
+}
+
+/// PM objects emitted + assembled in-process, loaded on first use (the shape is the object).
+struct PmCache {
+    arch: Arch,
+    workdir: PathBuf,
+    objs: RefCell<BTreeMap<(pm::Mode, String), Rc<PmObj>>>,
+}
+
+impl PmCache {
+    fn get(&self, card: &Card, shape: &pm::Shape, mode: pm::Mode) -> Rc<PmObj> {
+        let key = (mode, shape.code());
+        if let Some(o) = self.objs.borrow().get(&key) {
+            return o.clone();
+        }
+        let sym = pm::symbol(self.arch, shape, mode);
+        let e = pm::emit(self.arch, shape, mode).unwrap_or_else(|e| panic!("pm::emit {sym}: {e}"));
+        let elf = native::assemble(&e.s_text, self.arch)
+            .unwrap_or_else(|e| panic!("native::assemble {sym}: {e}"));
+        let base = self.workdir.join(&sym);
+        let _ = std::fs::write(base.with_extension("s"), &e.s_text);
+        let _ = std::fs::write(base.with_extension("elf"), &elf);
+        let func = card
+            .load(&elf, &[sym.as_str()])
+            .unwrap_or_else(|e| panic!("load PM ELF {sym}: {e}"))
+            .into_iter()
+            .next()
+            .unwrap();
+        let obj = Rc::new(PmObj {
+            func,
+            shape: shape.clone(),
+            lay: shape.layout(),
+            symbol: sym,
+            sha: format!("{:x}", Sha256::digest(&elf)),
+        });
+        self.objs.borrow_mut().insert(key, obj.clone());
+        obj
+    }
+
+    /// `(symbol, elf sha256)` of every object used so far.
+    fn report(&self) -> Vec<Value> {
+        self.objs
+            .borrow()
+            .values()
+            .map(|o| json!({"symbol": o.symbol, "elf_sha256": o.sha, "kernarg_bytes": o.lay.segment}))
+            .collect()
+    }
+}
+
+struct PmLaunch {
+    obj: Rc<PmObj>,
+    img: Vec<u8>,
+    grid: [u32; 3],
+}
+
+impl PmLaunch {
+    fn launch(&mut self, card: &Card) -> Result<(), String> {
+        // SAFETY: `img` is the object's kernarg image; every pointer in it is a live guarded allocation of the
+        // `Prepared` it was built from.
+        unsafe {
+            card.rt.launch_kernel_blob(
+                &self.obj.func,
+                self.grid,
+                [BLOCK_THREADS, 1, 1],
+                0,
+                None,
+                &mut self.img,
+            )
+        }
+        .map_err(|e| format!("launch: {e}"))
+    }
+}
+
+/// The shape of query rows `r0..r1` of the case.
+fn case_shape(case: &Case, r0: usize, r1: usize) -> pm::Shape {
+    pm::Shape {
+        rows: case.q[r0..r1]
+            .iter()
+            .map(|qc| pm::RowShape {
+                raw: qc.raw_ld.is_some(),
+                targets: qc
+                    .targets
+                    .iter()
+                    .map(|t| pm::TgtShape {
+                        gamma: t.gamma.is_some(),
+                        out: t.out_ld.is_some(),
+                        n_rot: t.awq.len() as u8,
+                    })
+                    .collect(),
+            })
+            .collect(),
+    }
+}
+
+/// Row groups of one PM launch each: all rows when the shape fits the kernarg limit (always for the 23 decode
+/// cells), else the greedy fewest groups.
+fn pm_groups(case: &Case) -> Vec<(usize, usize)> {
+    let mut v = Vec::new();
+    let mut r0 = 0;
+    while r0 < case.qr {
+        case_shape(case, r0, r0 + 1)
+            .validate()
+            .unwrap_or_else(|e| panic!("{}: one query row does not fit: {e}", case.id));
+        let mut r1 = r0 + 1;
+        while r1 < case.qr && case_shape(case, r0, r1 + 1).validate().is_ok() {
+            r1 += 1;
+        }
+        v.push((r0, r1));
+        r0 = r1;
+    }
+    v
+}
+
+fn put32(img: &mut [u8], off: u32, v: u32) {
+    img[off as usize..off as usize + 4].copy_from_slice(&v.to_le_bytes());
+}
+fn put64(img: &mut [u8], off: u32, v: u64) {
+    img[off as usize..off as usize + 8].copy_from_slice(&v.to_le_bytes());
+}
+
+/// The kernarg image of a PM object for query rows `r0..` of the case at `grid.z == z`.
+fn build_pm_image(case: &Case, p: &Ptrs, obj: &PmObj, r0: usize, z: u32) -> Vec<u8> {
+    let lay = &obj.lay;
+    let mut img = vec![0u8; lay.segment as usize];
+    let len = obj.shape.rows.len();
+    if case.n_states == 0 {
+        for k in 0..len {
+            put64(&mut img, 8 * k as u32, p.states[r0 + k]);
+        }
+    } else {
+        for (i, &s) in p.states.iter().enumerate().take(pm::MAX_STATES) {
+            put64(&mut img, 8 * i as u32, s);
+        }
+    }
+    put32(&mut img, pm::KA_NSTATES, case.n_states as u32);
+    put32(&mut img, pm::KA_BLOCKS_Z, z);
+    let query = if p.query == 0 {
+        0
+    } else {
+        p.query + (r0 * case.n * 4) as u64
+    };
+    put64(&mut img, pm::KA_QUERY, query);
+    put64(&mut img, pm::KA_SIGNS1, p.signs1);
+    put64(&mut img, pm::KA_SIGNS2, p.signs2);
+    put32(&mut img, pm::KA_ROWS, case.rows as u32);
+    put32(&mut img, pm::KA_ROWS + 4, case.n as u32);
+    put32(
+        &mut img,
+        pm::KA_ROWS + 8,
+        (1.0f32 / (case.n as f32).sqrt()).to_bits(),
+    );
+    put32(&mut img, pm::KA_ROWS + 12, case.mix_eps.to_bits());
+    for k in 0..len {
+        let qp = &p.q[r0 + k];
+        let rl = &lay.rows[k];
+        if rl.raw != pm::NO_OFF {
+            put64(&mut img, rl.raw, qp.raw);
+            put32(&mut img, rl.raw_ld, qp.raw_ld as u32);
+        }
+        for (ti, tl) in rl.targets.iter().enumerate() {
+            let tp = &qp.targets[ti];
+            if tl.gamma != pm::NO_OFF {
+                put64(&mut img, tl.gamma, tp.gamma);
+            }
+            if tl.out != pm::NO_OFF {
+                put64(&mut img, tl.out, tp.out);
+                put32(&mut img, tl.out_ld, tp.out_ld as u32);
+            }
+            put32(&mut img, tl.eps, tp.eps.to_bits());
+            for (r, &o) in tl.awq.iter().enumerate() {
+                put64(&mut img, o, tp.awq[r]);
+            }
+            for (r, &o) in tl.rot.iter().enumerate() {
+                put64(&mut img, o, tp.rot[r]);
+            }
+        }
+    }
+    img
 }
 
 // ───────────────────────── Environment, hipcc reference, PM emit ─────────────────────────
@@ -1240,15 +1477,22 @@ fn hip_source() -> String {
     src
 }
 
-fn compile_hipcc(env: &Env) -> Result<Vec<u8>, String> {
-    let stem = format!(
-        "inkling2_fz_mix_norm_rot_ref.{}.{}",
-        env.arch.name(),
-        std::process::id()
-    );
+/// `INKLING2_FUSE_Q8_HIP_SRC`: the first raw string literal of `inkling2_fuse_q8.rs`.
+fn hip_source_q8() -> String {
+    const SRC: &str = include_str!("../../rdna-compute/src/inkling2_fuse_q8.rs");
+    let i = SRC.find("r#\"").expect("inkling2_fuse_q8.rs: no raw string literal");
+    let after = &SRC[i + 3..];
+    let j = after.find("\"#").expect("unterminated raw string literal");
+    let src = after[..j].to_string();
+    assert!(src.contains(SYM_HIP_Q8) && src.contains("#include <hip/hip_runtime.h>"));
+    src
+}
+
+fn compile_hipcc_src(env: &Env, tag: &str, src: &str) -> Result<Vec<u8>, String> {
+    let stem = format!("{tag}.{}.{}", env.arch.name(), std::process::id());
     let hip = env.workdir.join(format!("{stem}.hip"));
     let co = env.workdir.join(format!("{stem}.co"));
-    std::fs::write(&hip, hip_source()).map_err(|e| format!("{}: {e}", hip.display()))?;
+    std::fs::write(&hip, src).map_err(|e| format!("{}: {e}", hip.display()))?;
     let hipcc = std::env::var("INK_MIX_HIPCC").unwrap_or_else(|_| "hipcc".into());
     let mut cmd = Command::new(&hipcc);
     cmd.args([
@@ -1274,40 +1518,40 @@ fn compile_hipcc(env: &Env) -> Result<Vec<u8>, String> {
     std::fs::read(&co).map_err(|e| format!("{}: {e}", co.display()))
 }
 
-/// The hipcc code object, built once per process (the oracle and timing tests share it).
+/// The hipcc code objects, built once per process (the oracle, fixtures and family tests share them).
 fn hipcc_co(env: &Env) -> &'static Vec<u8> {
     static CO: OnceLock<Vec<u8>> = OnceLock::new();
     CO.get_or_init(|| {
-        compile_hipcc(env).unwrap_or_else(|e| panic!("hipcc reference build failed: {e}"))
+        compile_hipcc_src(env, "inkling2_fz_mix_norm_rot_ref", &hip_source())
+            .unwrap_or_else(|e| panic!("hipcc reference build failed: {e}"))
+    })
+}
+fn hipcc_q8_co(env: &Env) -> &'static Vec<u8> {
+    static CO: OnceLock<Vec<u8>> = OnceLock::new();
+    CO.get_or_init(|| {
+        compile_hipcc_src(env, "inkling2_fz_mix_norm_rot_q8_ref", &hip_source_q8())
+            .unwrap_or_else(|e| panic!("hipcc q8 reference build failed: {e}"))
     })
 }
 
 struct Loaded {
     kernels: Kernels,
     hip_sha: String,
-    pm_sha: String,
-    pm_symbol: String,
+    hip_q8_sha: String,
 }
 
 fn load_kernels(card: &Card, env: &Env) -> Loaded {
     assert_eq!(pm::BLOCK, BLOCK_THREADS, "PM BLOCK");
-    assert_eq!(pm::KERNARG_BYTES, 484, "PM KERNARG_BYTES");
     let co = hipcc_co(env);
     let hip = card
         .load(co, &[SYM_HIP, SYM_HIP_SPLIT])
         .unwrap_or_else(|e| panic!("load hipcc reference: {e}"));
     let mut it = hip.into_iter();
     let (h, hs) = (it.next().unwrap(), it.next().unwrap());
-    let sym = pm::symbol(env.arch);
-    let e = pm::emit(env.arch).unwrap_or_else(|e| panic!("pm::emit({}): {e}", env.arch.name()));
-    let elf = native::assemble(&e.s_text, env.arch)
-        .unwrap_or_else(|e| panic!("native::assemble({}): {e}", env.arch.name()));
-    let base = env.workdir.join(&sym);
-    let _ = std::fs::write(base.with_extension("s"), &e.s_text);
-    let _ = std::fs::write(base.with_extension("elf"), &elf);
-    let p = card
-        .load(&elf, &[sym.as_str()])
-        .unwrap_or_else(|e| panic!("load PM ELF {sym}: {e}"))
+    let coq = hipcc_q8_co(env);
+    let hq = card
+        .load(coq, &[SYM_HIP_Q8])
+        .unwrap_or_else(|e| panic!("load hipcc q8 reference: {e}"))
         .into_iter()
         .next()
         .unwrap();
@@ -1315,11 +1559,15 @@ fn load_kernels(card: &Card, env: &Env) -> Loaded {
         kernels: Kernels {
             hip: h,
             hip_split: hs,
-            pm: p,
+            hip_q8: hq,
+            pm: PmCache {
+                arch: env.arch,
+                workdir: env.workdir.clone(),
+                objs: RefCell::new(BTreeMap::new()),
+            },
         },
         hip_sha: format!("{:x}", Sha256::digest(co)),
-        pm_sha: format!("{:x}", Sha256::digest(&elf)),
-        pm_symbol: sym,
+        hip_q8_sha: format!("{:x}", Sha256::digest(coq)),
     }
 }
 
@@ -1346,6 +1594,8 @@ struct Cmp {
     first: Option<String>,
     /// First mismatch that is not a NaN-payload-only difference.
     first_hard: Option<String>,
+    /// Mismatching words by output kind (`raw`, `out`, `rot`, and `rot.q8.d` / `.s` / `.qs` for sidecar records).
+    by_kind: BTreeMap<String, u64>,
 }
 
 impl Cmp {
@@ -1369,6 +1619,9 @@ impl Cmp {
         }
         if self.first.is_none() {
             self.first = o.first.clone();
+        }
+        for (k, v) in &o.by_kind {
+            *self.by_kind.entry(k.clone()).or_insert(0) += v;
         }
     }
 }
@@ -1441,6 +1694,19 @@ fn compare(id: &str, metas: &[OutMeta], hip: &[Vec<u8>], pmo: &[Vec<u8>]) -> Cmp
             } else {
                 c.mism_finite += 1;
             }
+            {
+                let mut kind: String = m.name.chars().filter(|ch| !ch.is_ascii_digit()).collect();
+                if let Loc::Elem(_, col) = loc {
+                    if m.n == 34 && m.ld == 34 {
+                        kind.push_str(match col {
+                            0 => ".q8.d",
+                            1 => ".q8.s",
+                            _ => ".q8.qs",
+                        });
+                    }
+                }
+                *c.by_kind.entry(kind).or_insert(0) += 1;
+            }
             if c.first.is_none() || (c.first_hard.is_none() && !(is_nan_w(hb) && is_nan_w(pb))) {
                 let place = match loc {
                     Loc::GuardLo => format!("guard-before byte {}", 4 * w),
@@ -1474,6 +1740,9 @@ fn compare(id: &str, metas: &[OutMeta], hip: &[Vec<u8>], pmo: &[Vec<u8>]) -> Cmp
 struct Totals {
     cases: u64,
     pm_runs: u64,
+    /// PM launches issued (one per hipcc launch unless a config's rows do not fit one 512-byte image).
+    pm_launches: u64,
+    pm_multi: u64,
     cmp: Cmp,
     input_modified: u64,
     fixture_oracle_ok: u64,
@@ -1543,14 +1812,38 @@ impl Totals {
     }
 }
 
-fn pm_zs(z_hip: u32) -> Vec<u32> {
-    let mut v = vec![z_hip];
-    for z in [1u32, 7] {
+/// `grid.z` of the PM runs: the production formula (`z_pm`), the hipcc `z`, 1 and 7.
+fn pm_zs(z_hip: u32, z_pm: u32) -> Vec<u32> {
+    let mut v = vec![z_pm];
+    for z in [z_hip, 1u32, 7] {
         if !v.contains(&z) {
             v.push(z);
         }
     }
     v
+}
+
+/// One PM run of the case (every query row in one launch when the shape fits).
+fn execute_pm(
+    card: &Card,
+    case: &Case,
+    cache: &PmCache,
+    z: u32,
+) -> Result<(Run, usize), String> {
+    let p = Prepared::new(card, case)?;
+    let launches = p.launch_pm(card, case, cache, z)?;
+    let outs = p.read_outputs(card)?;
+    let bad_inputs = p.modified_inputs(card)?;
+    let metas = p.metas();
+    p.free(card)?;
+    Ok((
+        Run {
+            metas,
+            outs,
+            bad_inputs,
+        },
+        launches,
+    ))
 }
 
 fn run_spec(
@@ -1567,6 +1860,7 @@ fn run_spec(
         }
     }
     t.coverage(spec, &case);
+    t.bump(format!("mode_{}", spec.mode.name()));
     run_case(card, k, &case, t, allow_payload, None)
 }
 
@@ -1580,7 +1874,7 @@ fn run_case(
     allow_payload: bool,
     oracle: Option<&[(String, Vec<u8>)]>,
 ) -> Result<(), String> {
-    let hip = execute(card, case, k.hip_for(case.z), case.z)?;
+    let hip = execute(card, case, k.hip_for(case), case.z)?;
     if !hip.bad_inputs.is_empty() {
         println!(
             "M1A_HARNESS hipcc modified inputs {:?} in {}",
@@ -1609,9 +1903,13 @@ fn run_case(
         }
     }
     t.cases += 1;
-    for pz in pm_zs(case.z) {
-        let r = execute(card, &case, &k.pm, pz)?;
+    for pz in pm_zs(case.z, case.z_pm) {
+        let (r, launches) = execute_pm(card, case, &k.pm, pz)?;
         t.pm_runs += 1;
+        t.pm_launches += launches as u64;
+        if launches > 1 {
+            t.pm_multi += 1;
+        }
         if !r.bad_inputs.is_empty() {
             println!(
                 "M1A_MISMATCH pm modified inputs {:?} in {} pm_z{pz}",
@@ -1702,6 +2000,7 @@ fn run_controls(card: &Card, k: &Kernels, t: &mut Totals, allow_payload: bool) -
         cfg: cfg.clone(),
         rows: 2,
         data_seed: 0xC0_FFEE,
+        mode: pm::Mode::F32,
     };
     run_spec(card, k, &spec, t, allow_payload).expect("control case");
 
@@ -1743,15 +2042,61 @@ fn run_controls(card: &Card, k: &Kernels, t: &mut Totals, allow_payload: bool) -
     // Cross-data: PM on different inputs must differ from the hipcc outputs of this case.
     let other = Case::build(&Spec {
         id: "control-other".into(),
-        cfg,
+        cfg: cfg.clone(),
         rows: 2,
         data_seed: 0xBAD5_EED,
+        mode: pm::Mode::F32,
     });
-    let pm_other = execute(card, &other, &k.pm, 1).expect("control PM on other data");
+    let pm_other = execute_pm(card, &other, &k.pm, 1)
+        .expect("control PM on other data")
+        .0;
     let cross = compare("control-cross", metas, &hip.outs, &pm_other.outs);
     assert!(
         cross.mismatches() > 0,
         "harness failed to see PM outputs computed from different inputs"
+    );
+
+    // Q8 sidecar controls: the same control case through the Q8 pair (a real hipcc-vs-PM comparison folded into the
+    // totals), a planted flip inside a sidecar record must be seen, and PM on other data must differ.
+    let qspec = Spec {
+        id: "control_q8".into(),
+        cfg: cfg.clone(),
+        rows: 2,
+        data_seed: 0xC0_FFEE,
+        mode: pm::Mode::Q8,
+    };
+    run_spec(card, k, &qspec, t, allow_payload).expect("q8 control case");
+    let qcase = Case::build(&qspec);
+    let qhip = execute(card, &qcase, &k.hip_q8, 1).expect("q8 control hipcc");
+    let qrot = qhip
+        .metas
+        .iter()
+        .position(|m| m.name.contains("rot"))
+        .expect("q8 control needs a rot region");
+    assert!(
+        qhip.outs[qrot][GUARD..GUARD + 136]
+            .iter()
+            .any(|&b| b != POISON_BYTE),
+        "q8 control: hipcc wrote no sidecar record"
+    );
+    let mut qflipped = qhip.outs.clone();
+    qflipped[qrot][GUARD + 8 * 4 + 2] ^= 0x10;
+    let qflip = compare("control-q8-flip", &qhip.metas, &qhip.outs, &qflipped);
+    assert_eq!(qflip.mismatches(), 1, "harness missed a flipped sidecar bit");
+    let qother = Case::build(&Spec {
+        id: "control_q8_other".into(),
+        cfg: cfg.clone(),
+        rows: 2,
+        data_seed: 0xBAD5_EED,
+        mode: pm::Mode::Q8,
+    });
+    let qpm_other = execute_pm(card, &qother, &k.pm, 1)
+        .expect("q8 control PM on other data")
+        .0;
+    let qcross = compare("control-q8-cross", &qhip.metas, &qhip.outs, &qpm_other.outs);
+    assert!(
+        qcross.mismatches() > 0,
+        "harness failed to see Q8 PM outputs computed from different inputs"
     );
     json!({
         "flip_body_detected": body.mismatches() == 1,
@@ -1759,6 +2104,8 @@ fn run_controls(card: &Card, k: &Kernels, t: &mut Totals, allow_payload: bool) -
         "flip_guard_after_detected": ghi.mism_guard == 1,
         "flip_gap_detected": gap.mism_guard == 1,
         "cross_data_mismatches": cross.mismatches(),
+        "q8_flip_detected": qflip.mismatches() == 1,
+        "q8_cross_data_mismatches": qcross.mismatches(),
     })
 }
 
@@ -1786,11 +2133,12 @@ fn run_domain(card: &Card, k: &Kernels) -> (u64, u64) {
                     cfg,
                     rows,
                     data_seed: splitmix(n as u64 * 131 + ns as u64 * 7 + rows as u64),
+                    mode: pm::Mode::F32,
                 };
                 let case = Case::build(&spec);
                 if matches!(n, 2048 | 1024 | 256) {
                     // Non-vacuity: hipcc does write at these widths.
-                    let h = execute(card, &case, k.hip_for(1), 1).expect("domain hipcc");
+                    let h = execute(card, &case, &k.hip, 1).expect("domain hipcc");
                     assert!(
                         h.outs.iter().any(|o| o.iter().any(|&b| b != POISON_BYTE)),
                         "{}: hipcc wrote nothing, domain case is vacuous",
@@ -1798,7 +2146,9 @@ fn run_domain(card: &Card, k: &Kernels) -> (u64, u64) {
                     );
                 }
                 for pz in [1u32, 3] {
-                    let r = execute(card, &case, &k.pm, pz).expect("domain PM");
+                    let r = execute_pm(card, &case, &k.pm, pz)
+                        .expect("domain PM")
+                        .0;
                     cases += 1;
                     let touched = r
                         .outs
@@ -1830,33 +2180,31 @@ fn inkling2_mix_oracle() {
     };
     let loaded = load_kernels(&card, &env);
     let k = &loaded.kernels;
-    PM_FUNC.store(
-        &k.pm as *const Function as usize,
-        std::sync::atomic::Ordering::Relaxed,
-    );
     println!(
-        "M1A_SETUP arch {} seed {:#x} random_groups {} pm_symbol {} pm_static_lds {} hipcc_co_sha256 {} pm_elf_sha256 {}",
+        "M1A_SETUP arch {} seed {:#x} random_groups {} pm_static_lds {} kernarg_limit {} hipcc_co_sha256 {} hipcc_q8_co_sha256 {}",
         env.arch.name(),
         env.seed,
         env.random_groups,
-        loaded.pm_symbol,
         pm::STATIC_LDS,
+        pm::KERNARG_LIMIT,
         loaded.hip_sha,
-        loaded.pm_sha
+        loaded.hip_q8_sha
     );
     let mut t = Totals::default();
     let controls = run_controls(&card, k, &mut t, env.allow_nan_payload);
     let specs = build_specs(env.seed, env.random_groups);
-    let total = specs.len();
-    for (i, spec) in specs.iter().enumerate() {
+    let q8 = q8_specs(&specs);
+    let total = specs.len() + q8.len();
+    for (i, spec) in specs.iter().chain(q8.iter()).enumerate() {
         run_spec(&card, k, spec, &mut t, env.allow_nan_payload)
             .unwrap_or_else(|e| panic!("case '{}': {e}", spec.id));
         if (i + 1) % 100 == 0 {
             println!(
-                "M1A_PROGRESS {}/{} mismatches so far {}",
+                "M1A_PROGRESS {}/{} mismatches so far {} pm objects {}",
                 i + 1,
                 total,
-                t.cmp.mismatches()
+                t.cmp.mismatches(),
+                k.pm.objs.borrow().len()
             );
         }
     }
@@ -1876,6 +2224,8 @@ fn inkling2_mix_oracle() {
         "seed": format!("{:#x}", env.seed),
         "cases": t.cases,
         "pm_runs": t.pm_runs,
+        "pm_launches": t.pm_launches,
+        "pm_multi_launch_cases": t.pm_multi,
         "outputs_compared": c.regions,
         "elements_compared": c.elems,
         "words_compared": c.words,
@@ -1884,6 +2234,7 @@ fn inkling2_mix_oracle() {
         "mismatch_nan_payload": c.mism_nan_payload,
         "mismatch_nan_class": c.mism_nan_class,
         "mismatch_guard_or_gap": c.mism_guard,
+        "mismatch_by_kind": c.by_kind,
         "guard_violations_hipcc": c.guard_viol_hip,
         "guard_violations_pm": c.guard_viol_pm,
         "inputs_modified": t.input_modified,
@@ -1895,7 +2246,8 @@ fn inkling2_mix_oracle() {
         "domain_violations": domain_violations,
         "coverage": t.cov,
         "hipcc_co_sha256": loaded.hip_sha,
-        "pm_elf_sha256": loaded.pm_sha,
+        "hipcc_q8_co_sha256": loaded.hip_q8_sha,
+        "pm_objects": k.pm.report(),
     });
     println!("M1A_RESULT {result}");
 
@@ -1945,36 +2297,17 @@ fn le_words(b: &[u8]) -> Vec<u32> {
         .collect()
 }
 
-/// Replays the I0 captured launches (`INK_MIX_FIXTURE_DIR` = `receipts/i0/fixtures/<arch>`; every `*/freeze-ctx*.json`
-/// manifest with its `.bin`): the captured inputs through the hipcc kernel (its output must equal the captured product
-/// bytes) and through the PM twin (every output byte bit-identical to hipcc).
-#[test]
-#[ignore]
-fn inkling2_mix_fixtures() {
-    let env = Env::read();
-    let dir = PathBuf::from(
-        std::env::var("INK_MIX_FIXTURE_DIR")
-            .expect("INK_MIX_FIXTURE_DIR (receipts/i0/fixtures/<arch>)"),
-    );
-    let card = Card {
-        rt: HipRuntime::load().expect("HipRuntime::load"),
-    };
-    let loaded = load_kernels(&card, &env);
-    let k = &loaded.kernels;
-    PM_FUNC.store(
-        &k.pm as *const Function as usize,
-        std::sync::atomic::Ordering::Relaxed,
-    );
-    println!(
-        "M1A_SETUP fixtures arch {} dir {} hipcc_co_sha256 {} pm_elf_sha256 {}",
-        env.arch.name(),
-        dir.display(),
-        loaded.hip_sha,
-        loaded.pm_sha
-    );
-    let mut t = Totals::default();
-    let mut manifests = Vec::new();
-    let mut subs: Vec<PathBuf> = std::fs::read_dir(&dir)
+/// One I0 manifest (`*/freeze-ctx*.json`): its ordered mix launches as cases, each with the captured product bytes of
+/// every output (by the harness output names).
+struct FixtureSet {
+    tag: String,
+    bin_sha: String,
+    cases: Vec<(Case, Vec<(String, Vec<u8>)>)>,
+}
+
+fn load_fixtures(env: &Env, dir: &PathBuf) -> Vec<FixtureSet> {
+    let mut sets = Vec::new();
+    let mut subs: Vec<PathBuf> = std::fs::read_dir(dir)
         .expect("read fixture dir")
         .map(|e| e.unwrap().path())
         .filter(|p| p.is_dir())
@@ -2021,7 +2354,7 @@ fn inkling2_mix_fixtures() {
             let s1 = le_words(fixture_blob(&bin, &statics, "static.mq_signs1"));
             let s2 = le_words(fixture_blob(&bin, &statics, "static.mq_signs2"));
             let mix = m["mix"].as_array().unwrap();
-            manifests.push(json!({"manifest": tag, "bin_sha256": bin_sha, "launches": mix.len()}));
+            let mut cases = Vec::new();
             for e in mix {
                 let files: Vec<(String, usize, usize)> = e["files"]
                     .as_array()
@@ -2118,90 +2451,174 @@ fn inkling2_mix_fixtures() {
                     signs: any_rot.then(|| (s1.clone(), s2.clone())),
                     q,
                     z,
+                    z_pm: z,
+                    mode: pm::Mode::F32,
                 };
                 if let Ok(f) = std::env::var("INK_MIX_FILTER") {
                     if !case.id.contains(&f) {
                         continue;
                     }
                 }
-                run_case(
-                    &card,
-                    k,
-                    &case,
-                    &mut t,
-                    env.allow_nan_payload,
-                    Some(&oracle),
-                )
-                .unwrap_or_else(|er| panic!("case '{}': {er}", case.id));
+                cases.push((case, oracle));
+            }
+            sets.push(FixtureSet {
+                tag,
+                bin_sha,
+                cases,
+            });
+        }
+    }
+    sets
+}
+
+fn fixture_dir() -> PathBuf {
+    PathBuf::from(
+        std::env::var("INK_MIX_FIXTURE_DIR")
+            .expect("INK_MIX_FIXTURE_DIR (receipts/i0/fixtures/<arch>)"),
+    )
+}
+
+/// Replays the I0 captured launches (`INK_MIX_FIXTURE_DIR` = `receipts/i0/fixtures/<arch>`; every `*/freeze-ctx*.json`
+/// manifest with its `.bin`, 169 ordered launches each): the captured inputs through the hipcc kernel (its output must
+/// equal the captured product bytes) and through ONE PM launch per hipcc launch (every output byte bit-identical to
+/// hipcc, guards and gaps included). Every launch with a rotation producer is also run through the Q8 sidecar pair
+/// (hipcc `_q8` vs the PM Q8 object): the packed bytes must be identical.
+#[test]
+#[ignore]
+fn inkling2_mix_fixtures() {
+    let env = Env::read();
+    let dir = fixture_dir();
+    let card = Card {
+        rt: HipRuntime::load().expect("HipRuntime::load"),
+    };
+    let loaded = load_kernels(&card, &env);
+    let k = &loaded.kernels;
+    println!(
+        "M1A_SETUP fixtures arch {} dir {} hipcc_co_sha256 {} hipcc_q8_co_sha256 {}",
+        env.arch.name(),
+        dir.display(),
+        loaded.hip_sha,
+        loaded.hip_q8_sha
+    );
+    let sets = load_fixtures(&env, &dir);
+    let mut t = Totals::default();
+    let mut tq = Totals::default();
+    let mut manifests = Vec::new();
+    for set in &sets {
+        manifests.push(
+            json!({"manifest": set.tag, "bin_sha256": set.bin_sha, "launches": set.cases.len()}),
+        );
+        for (case, oracle) in &set.cases {
+            run_case(
+                &card,
+                k,
+                case,
+                &mut t,
+                env.allow_nan_payload,
+                Some(oracle),
+            )
+            .unwrap_or_else(|er| panic!("case '{}': {er}", case.id));
+            if case
+                .q
+                .iter()
+                .any(|q| q.targets.iter().any(|t| !t.awq.is_empty()))
+            {
+                let mut qc = case.clone();
+                qc.mode = pm::Mode::Q8;
+                qc.z = 1;
+                qc.id = format!("q8/{}", case.id);
+                run_case(&card, k, &qc, &mut tq, env.allow_nan_payload, None)
+                    .unwrap_or_else(|er| panic!("case '{}': {er}", qc.id));
             }
         }
     }
-    let c = &t.cmp;
-    let strict = c.mism_finite
-        + c.mism_nan_class
-        + c.mism_guard
-        + if env.allow_nan_payload {
-            0
-        } else {
-            c.mism_nan_payload
-        };
+    let strict = |c: &Cmp| {
+        c.mism_finite
+            + c.mism_nan_class
+            + c.mism_guard
+            + if env.allow_nan_payload {
+                0
+            } else {
+                c.mism_nan_payload
+            }
+    };
+    let summary = |t: &Totals| {
+        json!({
+            "cases": t.cases,
+            "pm_runs": t.pm_runs,
+            "pm_launches": t.pm_launches,
+            "pm_multi_launch_cases": t.pm_multi,
+            "outputs_compared": t.cmp.regions,
+            "words_compared": t.cmp.words,
+            "mismatches": t.cmp.mismatches(),
+            "mismatch_finite": t.cmp.mism_finite,
+            "mismatch_nan_payload": t.cmp.mism_nan_payload,
+            "mismatch_nan_class": t.cmp.mism_nan_class,
+            "mismatch_guard_or_gap": t.cmp.mism_guard,
+            "mismatch_by_kind": t.cmp.by_kind,
+            "guard_violations_hipcc": t.cmp.guard_viol_hip,
+            "guard_violations_pm": t.cmp.guard_viol_pm,
+            "inputs_modified": t.input_modified,
+            "hipcc_vs_captured_ok": t.fixture_oracle_ok,
+            "hipcc_vs_captured_bad": t.fixture_oracle_bad,
+        })
+    };
     let result = json!({
         "arch": env.arch.name(),
         "manifests": manifests,
-        "cases": t.cases,
-        "pm_runs": t.pm_runs,
-        "outputs_compared": c.regions,
-        "words_compared": c.words,
-        "mismatches": c.mismatches(),
-        "mismatch_finite": c.mism_finite,
-        "mismatch_nan_payload": c.mism_nan_payload,
-        "mismatch_nan_class": c.mism_nan_class,
-        "mismatch_guard_or_gap": c.mism_guard,
-        "guard_violations_hipcc": c.guard_viol_hip,
-        "guard_violations_pm": c.guard_viol_pm,
-        "inputs_modified": t.input_modified,
-        "hipcc_vs_captured_ok": t.fixture_oracle_ok,
-        "hipcc_vs_captured_bad": t.fixture_oracle_bad,
+        "f32": summary(&t),
+        "q8": summary(&tq),
         "hipcc_co_sha256": loaded.hip_sha,
-        "pm_elf_sha256": loaded.pm_sha,
+        "hipcc_q8_co_sha256": loaded.hip_q8_sha,
+        "pm_objects": k.pm.report(),
     });
     println!("M1A_FIXTURE_RESULT {result}");
     assert!(t.cases > 0, "no fixture case ran");
-    assert!(
-        strict == 0
-            && c.guard_viol_hip == 0
-            && c.guard_viol_pm == 0
-            && t.input_modified == 0
-            && t.fixture_oracle_bad == 0,
-        "M1A fixtures FAILED: {strict} output mismatches, {} captured-oracle mismatches; first: {}",
-        t.fixture_oracle_bad,
-        c.first.clone().unwrap_or_default()
-    );
+    for (name, tt) in [("f32", &t), ("q8", &tq)] {
+        let c = &tt.cmp;
+        assert!(
+            strict(c) == 0
+                && c.guard_viol_hip == 0
+                && c.guard_viol_pm == 0
+                && tt.input_modified == 0
+                && tt.fixture_oracle_bad == 0
+                && tt.pm_multi == 0,
+            "M1A fixtures FAILED ({name}): {} output mismatches, {} captured-oracle mismatches, {} multi-launch cases; first: {}",
+            strict(c),
+            tt.fixture_oracle_bad,
+            tt.pm_multi,
+            c.first.clone().unwrap_or_default()
+        );
+    }
 }
 
-// ───────────────────────── Timing ─────────────────────────
+// ───────────────────────── Whole-family speed gate ─────────────────────────
 
-const WARMUP: usize = 50;
-const ITERS: usize = 2000;
-const REPEATS: usize = 7;
-
-fn time_block(
+/// `tokens` timed passes (after `warm` untimed ones) of the ordered launches; the wall time between two events over
+/// the timed passes, in microseconds per token (a launch-throughput view; the kernel durations come from the
+/// `rocprofv3 --kernel-trace` of the same process, which the receipts script aggregates).
+fn family_pass(
     card: &Card,
-    p: &mut Prepared,
-    f: &Function,
-    z: u32,
     start: &Event,
     stop: &Event,
+    n: usize,
+    warm: usize,
+    tokens: usize,
+    launch: &mut dyn FnMut(usize) -> Result<(), String>,
 ) -> Result<f64, String> {
-    for _ in 0..WARMUP {
-        p.launch_async(card, f, z)?;
+    for _ in 0..warm {
+        for i in 0..n {
+            launch(i)?;
+        }
     }
     card.sync()?;
     card.rt
         .event_record(start, None)
         .map_err(|e| format!("event_record: {e}"))?;
-    for _ in 0..ITERS {
-        p.launch_async(card, f, z)?;
+    for _ in 0..tokens {
+        for i in 0..n {
+            launch(i)?;
+        }
     }
     card.rt
         .event_record(stop, None)
@@ -2213,158 +2630,120 @@ fn time_block(
         .rt
         .event_elapsed_ms(start, stop)
         .map_err(|e| format!("event_elapsed_ms: {e}"))?;
-    Ok(ms as f64 * 1000.0 / ITERS as f64)
+    Ok(ms as f64 * 1000.0 / tokens as f64)
 }
 
-fn median(v: &[f64]) -> f64 {
-    let mut s = v.to_vec();
-    s.sort_by(|a, b| a.partial_cmp(b).unwrap());
-    s[s.len() / 2]
-}
-fn minimum(v: &[f64]) -> f64 {
-    v.iter().copied().fold(f64::INFINITY, f64::min)
-}
-
-fn timing_cells() -> Vec<(&'static str, &'static str, Cfg, u32)> {
-    // A: mix n_states 6, qr 1, raw, 1 gamma target + out + 5 rots (z = ceil(5*9/8) = 6, split symbol).
-    let a = simple_cfg(
-        6,
-        1,
-        1e-6,
-        vec![QCfg {
-            raw: Some(LdKind::N),
-            targets: vec![full_target(true, Some(LdKind::N), 5)],
-        }],
-    );
-    // B: plain qr 3, each 1 gamma target, no out, 2 rots (z = ceil(18/8) = 3).
-    let b = simple_cfg(
-        0,
-        3,
-        1e-6,
-        (0..3)
-            .map(|_| QCfg {
-                raw: None,
-                targets: vec![full_target(true, None, 2)],
-            })
-            .collect(),
-    );
-    // C: mix n_states 5, qr 4, raw each, 1 gamma-less target with out (ld 2n), no rots (z = 1, non-split symbol).
-    let c = simple_cfg(
-        5,
-        4,
-        1e-6,
-        (0..4)
-            .map(|_| QCfg {
-                raw: Some(LdKind::N),
-                targets: vec![full_target(false, Some(LdKind::TwoN), 0)],
-            })
-            .collect(),
-    );
-    vec![
-        ("A", "mix ns6 qr1 raw gamma+out+5rots", a, 6),
-        ("B", "plain qr3 gamma no-out 2rots", b, 3),
-        ("C", "mix ns5 qr4 raw gammaless out(2n) no-rots", c, 1),
-    ]
-}
-
+/// The registered M1 family timing process: for every I0 manifest (one decode token = its 169 ordered mix launches),
+/// verify the PM launches against hipcc bit for bit, then run `warm + tokens` tokens of the hipcc arm and of the PM
+/// arm (order `INK_MIX_ARM_FIRST=hip|pm`) and print one `M1A_FAM_PASS` line per pass plus the per-launch symbol order.
+/// Run under `rocprofv3 --kernel-trace` for the per-launch kernel durations.
 #[test]
 #[ignore]
-fn inkling2_mix_timing() {
+fn inkling2_mix_family() {
     let env = Env::read();
+    let dir = fixture_dir();
+    let first_pm = std::env::var("INK_MIX_ARM_FIRST").as_deref() == Ok("pm");
+    let tokens: usize = std::env::var("INK_MIX_FAMILY_TOKENS").map_or(200, |s| parse_u64(&s) as usize);
+    let warm: usize = std::env::var("INK_MIX_FAMILY_WARM").map_or(30, |s| parse_u64(&s) as usize);
     let card = Card {
         rt: HipRuntime::load().expect("HipRuntime::load"),
     };
     let loaded = load_kernels(&card, &env);
     let k = &loaded.kernels;
-    PM_FUNC.store(
-        &k.pm as *const Function as usize,
-        std::sync::atomic::Ordering::Relaxed,
-    );
     let start = card.rt.event_create().expect("event_create");
     let stop = card.rt.event_create().expect("event_create");
-    for (cell, desc, cfg, expect_z) in timing_cells() {
-        let spec = Spec {
-            id: format!("timing{cell}"),
-            cfg,
-            rows: 1,
-            data_seed: 0x7131_0000 + cell.as_bytes()[0] as u64,
-        };
-        let case = Case::build(&spec);
-        assert_eq!(case.z, expect_z, "cell {cell} z");
-        let z = case.z;
-        let mut hip = Prepared::new(&card, &case).expect("prepare hipcc");
-        let mut pmp = Prepared::new(&card, &case).expect("prepare PM");
-        hip.launch(&card, k.hip_for(z), z).expect("hipcc launch");
-        pmp.launch(&card, &k.pm, z).expect("PM launch");
-        let cmp = compare(
-            &format!("timing{cell}"),
-            &hip.metas(),
-            &hip.read_outputs(&card).expect("read hipcc"),
-            &pmp.read_outputs(&card).expect("read PM"),
-        );
-        assert_eq!(
-            cmp.mismatches(),
-            0,
-            "cell {cell}: PM differs from hipcc before timing: {:?}",
-            cmp.first
-        );
-        assert_eq!(cmp.guard_viol_pm + cmp.guard_viol_hip, 0);
-        let (mut hs, mut ps) = (Vec::new(), Vec::new());
-        for rep in 0..REPEATS {
-            let order: [bool; 2] = if rep % 2 == 0 {
-                [true, false]
-            } else {
-                [false, true]
-            };
-            for is_hip in order {
-                if is_hip {
-                    hs.push(
-                        time_block(&card, &mut hip, k.hip_for(z), z, &start, &stop)
-                            .expect("time hipcc"),
-                    );
-                } else {
-                    ps.push(time_block(&card, &mut pmp, &k.pm, z, &start, &stop).expect("time PM"));
-                }
-            }
+    println!(
+        "M1A_FAM_SETUP {}",
+        json!({
+            "arch": env.arch.name(), "first_arm": if first_pm { "pm" } else { "hip" },
+            "tokens": tokens, "warm": warm, "pid": std::process::id(),
+            "hipcc_co_sha256": loaded.hip_sha,
+        })
+    );
+    let sets = load_fixtures(&env, &dir);
+    for set in &sets {
+        let n = set.cases.len();
+        let mut hip: Vec<Prepared> = Vec::new();
+        let mut pmp: Vec<Prepared> = Vec::new();
+        let mut pml: Vec<PmLaunch> = Vec::new();
+        for (case, _) in &set.cases {
+            hip.push(Prepared::new(&card, case).expect("prepare hipcc"));
+            let p = Prepared::new(&card, case).expect("prepare PM");
+            let mut ls = p.pm_launches(&card, case, &k.pm, case.z_pm);
+            assert_eq!(ls.len(), 1, "{}: one PM launch per hipcc launch", case.id);
+            pml.push(ls.pop().unwrap());
+            pmp.push(p);
         }
-        let pm_z1 = if z > 1 {
-            let mut s = Vec::new();
-            for _ in 0..REPEATS {
-                s.push(time_block(&card, &mut pmp, &k.pm, 1, &start, &stop).expect("time PM z1"));
-            }
-            Some(s)
-        } else {
-            None
-        };
-        println!(
-            "M1A_TIMING {}",
-            json!({
-                "arch": env.arch.name(),
-                "cell": cell,
-                "desc": desc,
-                "rows": 1,
-                "n": N,
-                "z": z,
-                "hipcc_symbol": if z > 1 { SYM_HIP_SPLIT } else { SYM_HIP },
-                "pm_symbol": loaded.pm_symbol,
-                "warmup": WARMUP,
-                "iters": ITERS,
-                "repeats": REPEATS,
-                "verified_equal": true,
-                "hipcc_median_us": median(&hs),
-                "hipcc_min_us": minimum(&hs),
-                "pm_median_us": median(&ps),
-                "pm_min_us": minimum(&ps),
-                "pm_over_hipcc_median": median(&ps) / median(&hs),
-                "pm_z1_median_us": pm_z1.as_ref().map(|s| median(s)),
-                "pm_z1_min_us": pm_z1.as_ref().map(|s| minimum(s)),
-                "samples_hipcc_us": hs,
-                "samples_pm_us": ps,
+        // exactness of this very pairing before any timing
+        for i in 0..n {
+            let case = &set.cases[i].0;
+            hip[i]
+                .launch_async(&card, k.hip_for(case), case.z)
+                .expect("hipcc launch");
+            pml[i].launch(&card).expect("PM launch");
+        }
+        card.sync().expect("sync");
+        let mut mism = 0u64;
+        let mut viol = 0u64;
+        for i in 0..n {
+            let cmp = compare(
+                &set.cases[i].0.id,
+                &hip[i].metas(),
+                &hip[i].read_outputs(&card).expect("read hipcc"),
+                &pmp[i].read_outputs(&card).expect("read PM"),
+            );
+            mism += cmp.mismatches();
+            viol += cmp.guard_viol_hip + cmp.guard_viol_pm;
+        }
+        assert_eq!(mism + viol, 0, "{}: PM differs from hipcc before timing", set.tag);
+        let order: Vec<Value> = set
+            .cases
+            .iter()
+            .enumerate()
+            .map(|(i, (c, _))| {
+                json!({
+                    "idx": i,
+                    "launch_idx": c.id.rsplit("launch").next(),
+                    "hipcc_symbol": if c.z > 1 { SYM_HIP_SPLIT } else { SYM_HIP },
+                    "pm_symbol": pml[i].obj.symbol,
+                    "qr": c.qr, "n_states": c.n_states, "z": c.z,
+                })
             })
+            .collect();
+        println!(
+            "M1A_FAM_ORDER {}",
+            json!({"manifest": set.tag, "launches": n, "order": order})
         );
-        hip.free(&card).expect("free hipcc buffers");
-        pmp.free(&card).expect("free PM buffers");
+        let arms: [&str; 2] = if first_pm { ["pm", "hip"] } else { ["hip", "pm"] };
+        for arm in arms {
+            let us = if arm == "hip" {
+                let fs: Vec<&Function> = set.cases.iter().map(|(c, _)| k.hip_for(c)).collect();
+                let zs: Vec<u32> = set.cases.iter().map(|(c, _)| c.z).collect();
+                let mut launch = |i: usize| hip[i].launch_async(&card, fs[i], zs[i]);
+                family_pass(&card, &start, &stop, n, warm, tokens, &mut launch)
+            } else {
+                let mut launch = |i: usize| pml[i].launch(&card);
+                family_pass(&card, &start, &stop, n, warm, tokens, &mut launch)
+            }
+            .unwrap_or_else(|e| panic!("{arm} pass: {e}"));
+            println!(
+                "M1A_FAM_PASS {}",
+                json!({
+                    "arch": env.arch.name(), "manifest": set.tag, "arm": arm,
+                    "launches_per_token": n, "warm_tokens": warm, "timed_tokens": tokens,
+                    "dispatches": n * (warm + tokens), "event_us_per_token": us,
+                    "verified_equal": true,
+                })
+            );
+        }
+        for p in hip {
+            p.free(&card).expect("free hipcc buffers");
+        }
+        for p in pmp {
+            p.free(&card).expect("free PM buffers");
+        }
     }
+    println!("M1A_FAM_OBJECTS {}", json!(k.pm.report()));
     card.rt.event_destroy(start).expect("event_destroy");
     card.rt.event_destroy(stop).expect("event_destroy");
 }

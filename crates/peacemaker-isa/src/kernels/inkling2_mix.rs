@@ -3,31 +3,36 @@
 // hipfire — see LICENSE and NOTICE in the project root.
 
 //! Builder-emitted (PeaceMaker) gfx1201 / gfx1100 / gfx1151 twin of the Inkling-2 fused AttnRes
-//! mix / RMSNorm / AWQ+FWHT256 producer `inkling2_fz_mix_norm_rot_f32` and its one-row split twin
-//! `inkling2_fz_mix_norm_rot_split_f32` (`crates/rdna-compute/src/inkling2_fuse.rs`):
-//! `inkling2_fz_mix_norm_rot_pm_<arch>` in the module `inkling2_mix_pm_<arch>`.
+//! mix / RMSNorm / AWQ+FWHT256 producer family (`crates/rdna-compute/src/inkling2_fuse.rs`):
+//!
+//! * [`Mode::F32`] twins `inkling2_fz_mix_norm_rot_f32` and its split twin `inkling2_fz_mix_norm_rot_split_f32`;
+//! * [`Mode::Q8`] twins `inkling2_fz_mix_norm_rot_q8_f32` (`inkling2_fuse_q8.rs`): each rot output is the
+//!   `[n / 128, rows]` `block_i8_128` sidecar (`d`, `s`, 128 `i8`), bitwise `quantize_int8_mmq_ds128` over the F32 rows.
+//!
+//! One symbol per launch *shape* ([`Shape`]): the per-query-row presence of `raw`, and per target of `gamma`,
+//! `out` and the rotation count are compile-time facts of the object (`inkling2_fz_mix_norm_rot_<mode>_pm_<code>_<arch>`,
+//! module `inkling2_mix_pm_<mode>_<code>_<arch>`). The 23 decode cells of the Inkling-2-Mini family
+//! (query rows 1 / 3 / 4, banks 1..=6 or plain, rotation fan-outs 0 / 1 / 3, split entry, raw / absent outputs)
+//! are 8 shapes; `n_states` stays a launch scalar (0 = plain rows).
 //!
 //! ## Contract
 //!
-//! The observable operands are the hipcc kernels' (same tensors, same bits) but the kernarg image is the
-//! twin's own flat 484-byte explicit layout for ONE query row (`qr == 1`, grid `[rows, 1, z]`, block 256): the six
-//! state pointers @0, `n_states` @48, `query` @56, the 384-byte query-row record (`raw`, `raw_ld`, `n_t`, three
-//! 120-byte targets, as hipcc's `FzQRow`) @64, `signs1` @448, `signs2` @456, `rows` @464, `n` @468,
-//! `inv_sqrt_n` @472, `mix_eps` @476 and `z_blocks` = `gridDim.z` @480 (`kernarg_segment_size` 488).
-//! The host launches one grid per query row (`query` and plain-mode `st.p[0]` already point at that row). One
-//! PM kernel serves both hipcc symbols: it deals the `(rot, group)` producer tasks over `gridDim.z` blocks
-//! of eight waves like the split twin, and every output element is computed by the same instruction
-//! sequence whatever `gridDim.z` is, so the result is bitwise that of the non-split kernel at `z == 1`
-//! and of the split kernel at any `z`.
+//! The observable operands are the hipcc kernels' (same tensors, same bits). The kernarg image is the twin's own
+//! flat explicit layout ([`Shape::layout`], at most [`KERNARG_LIMIT`] bytes, every offset static): the six
+//! state pointers @0, `n_states` @48, `z_blocks` = `gridDim.z` @52, `query` @56, `signs1` @64, `signs2` @72,
+//! `rows` @80, `n` @84, `inv_sqrt_n` @88, `mix_eps` @92, then per query row the pointers and scalars of exactly the
+//! present operands. One launch covers every query row of the shape: grid `[rows, qr, z]`, block 256, and
+//! `blockIdx.y` picks the row's code. One PM kernel serves the plain, mix and split hipcc symbols: it deals the
+//! `(rot, group)` producer tasks over `gridDim.z` blocks of eight waves like the split twin, and every output element
+//! is computed by the same instruction sequence whatever `gridDim.z` is, so the result is bitwise that of the non-split
+//! kernel at `z == 1` and of the split kernel at any `z`.
 //!
 //! Domain (outside it the whole workgroup returns before any memory write):
-//! `n == 2304` (Inkling-2 `n_embd`, `FZ_THREADS * FZ_ELEMS`), `0 <= b < rows`, `blockIdx.y == 0`. `n_states` is
+//! `n == 2304` (Inkling-2 `n_embd`, `FZ_THREADS * FZ_ELEMS`), `0 <= b < rows`, `blockIdx.y < qr`. `n_states` is
 //! `0` (plain rows: query row `q` normalizes `st.p[q]` row `b`) or `1..=6` (AttnRes mix of the states,
-//! oldest first, against `query` row `q`). Row byte offsets (`b * n * 4`, `b * ld * 4`) stay below 2^32.
-//! Per query row: optional `raw` (row stride `raw_ld`), up to three targets, each with optional gamma
-//! (null: gamma-less norm), optional `out` (stride `out_ld`) and up to five `(awq, rot)` producers. Rot
-//! work needs `signs1` / `signs2`. A null optional pointer is absent; `raw` and `out` are written only by
-//! workgroups with `blockIdx.z == 0`.
+//! oldest first, against `query` row `q`). Row byte offsets (`b * n * 4`, `b * ld * 4`) stay below 2^32
+//! (the Q8 sidecar's record offsets too). A row's `raw` and each target's `out` are written only by
+//! workgroups with `blockIdx.z == 0`. Rot work needs `signs1` / `signs2`.
 //!
 //! ## Arithmetic (transcribed from the hipcc objects of all three arches; they share one DAG)
 //!
@@ -40,6 +45,10 @@
 //!   `z = (y * gamma) * rms`; gamma-less: `1 / sqrtf(ss / 2304 + eps)`, `z = y * inv`.
 //! * AWQ+FWHT256 per group of 256: `(x / awq) * signs1`, three in-lane butterflies, five wave butterflies
 //!   (`ds_swizzle` xor 1..16, `tid & str ? p - v : v + p`), `(v * 0.0625) * signs2`.
+//! * Q8 quantization of the lane's eight values `r` (lanes 0-15 = block `2g`, 16-31 = block `2g+1`): `amax` =
+//!   `max3(|r0|,|r1|,|r2|)`, `max3(|r4|,|r5|,|r6|)`, `max3(a, |r3|, b)`, `max(., |r7|)` then the xor 8/4/2/1 exchange with
+//!   `max(own, max(other, other))`; `d = amax == 0 ? 0 : amax / 127`; `q = clamp(rint(r / d), -127, 127)` (0 for a
+//!   zero block), `s = sum(q)` over the 16 lanes; record `(2g + half) * rows + row`.
 //!
 //! `/` is the correctly rounded `v_div_scale` / `v_rcp` / fma / `v_div_fmas` / `v_div_fixup` expansion,
 //! `sqrtf` the hipcc scaled `v_sqrt_f32` +-1 ulp fix-up, `rsqrtf` the scaled `v_rsq_f32`, `expf` the OCML
@@ -51,8 +60,9 @@
 //! state 0 so its loads are unconditional; its sums are computed and ignored). Cross-wave tree levels 128,
 //! 64 and 32 go through LDS (one barrier each, every position written once and read once), the in-wave
 //! levels 16..1 through `ds_swizzle`; wave 0 lane 0 publishes the total (one LDS broadcast barrier). The
-//! softmax runs redundantly and uniformly in every lane. The producer tasks run in a runtime loop per
-//! wave.
+//! softmax runs redundantly and uniformly in every lane. The target norm's sum of squares is computed once for
+//! the shape and each query row then runs its own code (`blockIdx.y` dispatch: raw store, targets, producers).
+//! The producer tasks run in a runtime loop per wave.
 use super::common::{lit, mem, op, s, smem, sop, sr, v, vr};
 use crate::insn::{Instruction, MemoryClass, Sop};
 use crate::lds::Transition;
@@ -64,89 +74,327 @@ type R = Result<(), String>;
 
 /// Threads per workgroup.
 pub const BLOCK: u32 = 256;
-/// Explicit kernarg bytes (the host blob).
-pub const KERNARG_BYTES: u32 = 484;
-/// `kernarg_segment_size` (explicit blob + the hidden block, as hipcc).
-pub const KERNARG_SEGMENT_BYTES: u32 = 488;
+/// Largest kernarg segment a launch may carry: a bigger image is not certifiable (hipcc's four-query-row blob is 1632 B).
+pub const KERNARG_LIMIT: u32 = 512;
 /// The one supported row width.
 pub const N_EMBD: u32 = 2304;
 /// Static LDS bytes (trees, broadcasts and the normed-row buffer).
 pub const STATIC_LDS: u32 = ROWBUF_BASE + 9216;
 /// The kernel-spec id (`peacemaker-isa emit --kernel`).
 pub const KERNEL_ID: &str = "inkling2_mix_pm";
+/// Query rows per launch, targets per row, rotation producers per target, bank states (hipcc `FZ_*`).
+pub const MAX_QROWS: usize = 4;
+pub const MAX_TARGETS: usize = 3;
+pub const MAX_ROTS: usize = 5;
+pub const MAX_STATES: usize = 6;
+/// Bytes of one `block_i8_128` record (`d`, `s`, 128 `i8`).
+pub const Q8_RECORD_BYTES: u32 = 136;
 
-pub fn symbol(arch: Arch) -> String {
-    format!("inkling2_fz_mix_norm_rot_pm_{}", arch.name())
-}
-pub fn module(arch: Arch) -> String {
-    format!("inkling2_mix_pm_{}", arch.name())
+/// What each rot output is.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub enum Mode {
+    /// F32 `[rows, n]` rows (`inkling2_fz_mix_norm_rot[_split]_f32`).
+    F32,
+    /// `block_i8_128` sidecar `[n / 128, rows]` (`inkling2_fz_mix_norm_rot_q8_f32`).
+    Q8,
 }
 
-/// The kernarg layout: flat, one query row (`qr == 1`), 484 explicit bytes (the last is `gridDim.z`, supplied by
-/// the launcher). Every pointer is its own `global_buffer` argument (explicit-pointer ABI, so the offline
-/// certifier sees each base): the six state pointers, `query`, the query-row record's `raw` and per target
-/// `gamma` / `out` / `awq[5]` / `rot[5]`, `signs1`, `signs2`. All kernarg reads are at static offsets.
-pub fn kernargs() -> KernargLayout {
-    let mut k = KernargLayout::new(KERNARG_SEGMENT_BYTES);
-    for i in 0..6u32 {
-        k = k.pointer_access(&format!("st{i}"), 8 * i, Access::ReadOnly);
-    }
-    k = k
-        .hidden("n_states", KA_NSTATES, 4, "by_value")
-        .pointer_access("query", KA_QUERY, Access::ReadOnly)
-        .pointer_access("raw", KA_QS + QR_RAW, Access::WriteOnly)
-        .hidden("raw_ld", KA_QS + QR_RAW_LD, 8, "by_value")
-        .hidden("n_t", KA_QS + QR_NT, 8, "by_value");
-    for t in 0..3u32 {
-        let base = KA_QS + QR_TGT + TG_BYTES * t;
-        k = k
-            .pointer_access(&format!("t{t}_gamma"), base, Access::ReadOnly)
-            .pointer_access(&format!("t{t}_out"), base + 8, Access::WriteOnly)
-            .hidden(&format!("t{t}_out_ld"), base + 16, 8, "by_value")
-            .hidden(&format!("t{t}_eps"), base + 24, 4, "by_value")
-            .hidden(&format!("t{t}_pad"), base + 28, 4, "by_value")
-            .hidden(&format!("t{t}_n_rot"), base + 32, 8, "by_value");
-        for r in 0..5u32 {
-            k = k.pointer_access(
-                &format!("t{t}_awq{r}"),
-                base + TG_AWQ + 8 * r,
-                Access::ReadOnly,
-            );
-        }
-        for r in 0..5u32 {
-            k = k.pointer_access(
-                &format!("t{t}_rot{r}"),
-                base + TG_ROT + 8 * r,
-                Access::WriteOnly,
-            );
+impl Mode {
+    pub fn name(self) -> &'static str {
+        match self {
+            Mode::F32 => "f32",
+            Mode::Q8 => "q8",
         }
     }
-    k.pointer_access("signs1", KA_SIGNS1, Access::ReadOnly)
-        .pointer_access("signs2", KA_SIGNS2, Access::ReadOnly)
-        .hidden("rows", KA_ROWS, 4, "by_value")
-        .hidden("n", KA_ROWS + 4, 4, "by_value")
-        .hidden("inv_sqrt_n", KA_ROWS + 8, 4, "by_value")
-        .hidden("mix_eps", KA_ROWS + 12, 4, "by_value")
-        .hidden("z_blocks", KA_BLOCKS_Z, 4, "by_value")
+    pub fn parse(s: &str) -> Result<Mode, String> {
+        match s {
+            "f32" => Ok(Mode::F32),
+            "q8" => Ok(Mode::Q8),
+            _ => Err(format!("inkling2_mix: unknown mode {s:?} (f32 | q8)")),
+        }
+    }
+}
+
+/// One norm target of a query row: which optional operands exist and how many producers it feeds.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct TgtShape {
+    pub gamma: bool,
+    pub out: bool,
+    pub n_rot: u8,
+}
+
+/// One query row: optional `raw` and its targets.
+#[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct RowShape {
+    pub raw: bool,
+    pub targets: Vec<TgtShape>,
+}
+
+/// The compile-time shape of a launch: its query rows.
+#[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct Shape {
+    pub rows: Vec<RowShape>,
+}
+
+/// Offset sentinel of an absent field.
+pub const NO_OFF: u32 = u32::MAX;
+
+/// Kernarg offsets of one target.
+#[derive(Clone, Debug)]
+pub struct TgtLayout {
+    pub gamma: u32,
+    pub out: u32,
+    pub out_ld: u32,
+    pub eps: u32,
+    pub awq: Vec<u32>,
+    pub rot: Vec<u32>,
+}
+
+/// Kernarg offsets of one query row.
+#[derive(Clone, Debug)]
+pub struct RowLayout {
+    pub raw: u32,
+    pub raw_ld: u32,
+    pub targets: Vec<TgtLayout>,
+}
+
+/// The kernarg image layout of a [`Shape`]. Pointers are 8-byte values, `*_ld` are `u32` element strides, `eps` is `f32`.
+#[derive(Clone, Debug)]
+pub struct Layout {
+    pub rows: Vec<RowLayout>,
+    /// `kernarg_segment_size` (the explicit image, rounded up to 8).
+    pub segment: u32,
 }
 
 // ---- kernarg offsets -------------------------------------------------------
-const KA_NSTATES: u32 = 0x30;
-const KA_QUERY: u32 = 0x38;
-const KA_QS: u32 = 64;
-const KA_SIGNS1: u32 = 448;
-const KA_SIGNS2: u32 = 456;
-const KA_ROWS: u32 = 464;
-const KA_BLOCKS_Z: u32 = 480;
-// Within a query row: raw @0, raw_ld @8, n_t @16, target k @24 + 120 k.
-const QR_RAW: u32 = 0;
-const QR_RAW_LD: u32 = 8;
-const QR_NT: u32 = 16;
-const QR_TGT: u32 = 24;
-const TG_BYTES: u32 = 120;
-// Within a target: gamma @0, out @8, out_ld @16, eps @24, n_rot @32, awq[5] @40, rot[5] @80.
-const TG_AWQ: u32 = 40;
-const TG_ROT: u32 = 80;
+// st[0..6] @0, then the fixed block below, then the per-row records.
+pub const KA_NSTATES: u32 = 48;
+pub const KA_BLOCKS_Z: u32 = 52;
+pub const KA_QUERY: u32 = 56;
+pub const KA_SIGNS1: u32 = 64;
+pub const KA_SIGNS2: u32 = 72;
+/// `rows` @80, `n` @84, `inv_sqrt_n` @88, `mix_eps` @92 (one b128).
+pub const KA_ROWS: u32 = 80;
+const KA_FIRST_ROW: u32 = 96;
+
+struct Alloc(u32);
+impl Alloc {
+    fn take(&mut self, size: u32, align: u32) -> u32 {
+        self.0 = self.0.div_ceil(align) * align;
+        let o = self.0;
+        self.0 += size;
+        o
+    }
+}
+
+impl Shape {
+    /// The canonical code of the shape: rows joined by `_`; a row is `e` (nothing) or `[R]` (raw) followed by its
+    /// targets as `<g|n><o|x><rots>` (gamma / gamma-less, out / no out, rotation producers).
+    pub fn code(&self) -> String {
+        self.rows
+            .iter()
+            .map(|r| {
+                let mut s = String::new();
+                if r.raw {
+                    s.push('R');
+                }
+                for t in &r.targets {
+                    s.push(if t.gamma { 'g' } else { 'n' });
+                    s.push(if t.out { 'o' } else { 'x' });
+                    s.push((b'0' + t.n_rot) as char);
+                }
+                if s.is_empty() {
+                    s.push('e');
+                }
+                s
+            })
+            .collect::<Vec<_>>()
+            .join("_")
+    }
+
+    /// Inverse of [`Shape::code`] (validated).
+    pub fn parse(code: &str) -> Result<Shape, String> {
+        let bad = || format!("inkling2_mix: bad shape code {code:?}");
+        let mut rows = Vec::new();
+        for tok in code.split('_') {
+            let mut row = RowShape {
+                raw: false,
+                targets: Vec::new(),
+            };
+            if tok != "e" {
+                let body = match tok.strip_prefix('R') {
+                    Some(rest) => {
+                        row.raw = true;
+                        rest
+                    }
+                    None => tok,
+                };
+                if body.len() % 3 != 0 || !body.is_ascii() {
+                    return Err(bad());
+                }
+                for c in body.as_bytes().chunks(3) {
+                    let gamma = match c[0] {
+                        b'g' => true,
+                        b'n' => false,
+                        _ => return Err(bad()),
+                    };
+                    let out = match c[1] {
+                        b'o' => true,
+                        b'x' => false,
+                        _ => return Err(bad()),
+                    };
+                    if !c[2].is_ascii_digit() {
+                        return Err(bad());
+                    }
+                    row.targets.push(TgtShape {
+                        gamma,
+                        out,
+                        n_rot: c[2] - b'0',
+                    });
+                }
+            }
+            rows.push(row);
+        }
+        let s = Shape { rows };
+        s.validate()?;
+        Ok(s)
+    }
+
+    /// Query rows 1..=4, at most three targets per row and five rotation producers per target, and a kernarg
+    /// segment within [`KERNARG_LIMIT`].
+    pub fn validate(&self) -> Result<(), String> {
+        if self.rows.is_empty() || self.rows.len() > MAX_QROWS {
+            return Err(format!("inkling2_mix: {} query rows (1..=4)", self.rows.len()));
+        }
+        for r in &self.rows {
+            if r.targets.len() > MAX_TARGETS || r.targets.iter().any(|t| t.n_rot as usize > MAX_ROTS) {
+                return Err("inkling2_mix: a row has more than 3 targets or 5 producers".into());
+            }
+        }
+        let seg = self.layout().segment;
+        if seg > KERNARG_LIMIT {
+            return Err(format!(
+                "inkling2_mix: shape {} needs a {seg}-byte kernarg image (limit {KERNARG_LIMIT})",
+                self.code()
+            ));
+        }
+        Ok(())
+    }
+
+    pub fn any_target(&self) -> bool {
+        self.rows.iter().any(|r| !r.targets.is_empty())
+    }
+
+    /// Whether any target feeds a rotation producer.
+    pub fn any_rot(&self) -> bool {
+        self.rows
+            .iter()
+            .any(|r| r.targets.iter().any(|t| t.n_rot > 0))
+    }
+
+    /// The static kernarg layout: only present operands occupy bytes.
+    pub fn layout(&self) -> Layout {
+        let mut al = Alloc(KA_FIRST_ROW);
+        let mut rows = Vec::new();
+        for r in &self.rows {
+            let raw = if r.raw { al.take(8, 8) } else { NO_OFF };
+            let mut targets = Vec::new();
+            for t in &r.targets {
+                let gamma = if t.gamma { al.take(8, 8) } else { NO_OFF };
+                let out = if t.out { al.take(8, 8) } else { NO_OFF };
+                let awq = (0..t.n_rot).map(|_| al.take(8, 8)).collect();
+                let rot = (0..t.n_rot).map(|_| al.take(8, 8)).collect();
+                let out_ld = if t.out { al.take(4, 4) } else { NO_OFF };
+                let eps = al.take(4, 4);
+                targets.push(TgtLayout {
+                    gamma,
+                    out,
+                    out_ld,
+                    eps,
+                    awq,
+                    rot,
+                });
+            }
+            let raw_ld = if r.raw { al.take(4, 4) } else { NO_OFF };
+            rows.push(RowLayout {
+                raw,
+                raw_ld,
+                targets,
+            });
+        }
+        Layout {
+            rows,
+            segment: al.0.div_ceil(8) * 8,
+        }
+    }
+}
+
+pub fn symbol(arch: Arch, shape: &Shape, mode: Mode) -> String {
+    format!(
+        "inkling2_fz_mix_norm_rot_{}_pm_{}_{}",
+        mode.name(),
+        shape.code(),
+        arch.name()
+    )
+}
+pub fn module(arch: Arch, shape: &Shape, mode: Mode) -> String {
+    format!(
+        "inkling2_mix_pm_{}_{}_{}",
+        mode.name(),
+        shape.code(),
+        arch.name()
+    )
+}
+
+/// The kernarg metadata of a shape (explicit-pointer ABI, so the offline certifier sees each base): every pointer
+/// is its own `global_buffer` argument. All kernarg reads are at static offsets.
+pub fn kernargs(shape: &Shape) -> KernargLayout {
+    let lay = shape.layout();
+    // (offset, size, name, pointer access (None = by-value scalar))
+    let mut f: Vec<(u32, u32, String, Option<Access>)> = Vec::new();
+    for i in 0..MAX_STATES as u32 {
+        f.push((8 * i, 8, format!("st{i}"), Some(Access::ReadOnly)));
+    }
+    f.push((KA_NSTATES, 4, "n_states".into(), None));
+    f.push((KA_BLOCKS_Z, 4, "z_blocks".into(), None));
+    f.push((KA_QUERY, 8, "query".into(), Some(Access::ReadOnly)));
+    f.push((KA_SIGNS1, 8, "signs1".into(), Some(Access::ReadOnly)));
+    f.push((KA_SIGNS2, 8, "signs2".into(), Some(Access::ReadOnly)));
+    for (i, n) in ["rows", "n", "inv_sqrt_n", "mix_eps"].into_iter().enumerate() {
+        f.push((KA_ROWS + 4 * i as u32, 4, n.into(), None));
+    }
+    for (q, rl) in lay.rows.iter().enumerate() {
+        if rl.raw != NO_OFF {
+            f.push((rl.raw, 8, format!("q{q}_raw"), Some(Access::WriteOnly)));
+            f.push((rl.raw_ld, 4, format!("q{q}_raw_ld"), None));
+        }
+        for (t, tl) in rl.targets.iter().enumerate() {
+            if tl.gamma != NO_OFF {
+                f.push((tl.gamma, 8, format!("q{q}t{t}_gamma"), Some(Access::ReadOnly)));
+            }
+            if tl.out != NO_OFF {
+                f.push((tl.out, 8, format!("q{q}t{t}_out"), Some(Access::WriteOnly)));
+                f.push((tl.out_ld, 4, format!("q{q}t{t}_out_ld"), None));
+            }
+            f.push((tl.eps, 4, format!("q{q}t{t}_eps"), None));
+            for (r, &o) in tl.awq.iter().enumerate() {
+                f.push((o, 8, format!("q{q}t{t}_awq{r}"), Some(Access::ReadOnly)));
+            }
+            for (r, &o) in tl.rot.iter().enumerate() {
+                f.push((o, 8, format!("q{q}t{t}_rot{r}"), Some(Access::WriteOnly)));
+            }
+        }
+    }
+    f.sort_by_key(|x| x.0);
+    let mut k = KernargLayout::new(lay.segment);
+    for (off, size, name, acc) in f {
+        k = match acc {
+            Some(a) => k.pointer_access(&name, off, a),
+            None => k.hidden(&name, off, size, "by_value"),
+        };
+    }
+    k
+}
 
 // ---- LDS --------------------------------------------------------------------
 // One tree set per reduction: levels 128 / 64 / 32 hold `nst * L` floats each (the lanes
@@ -201,16 +449,13 @@ const S_Z: u8 = 23;
 const S_ZN: u8 = 24;
 const S_WAVE: u8 = 25;
 const S_ROWB: u8 = 26; // b * 9216
-const S_QP: u8 = KARG; // the query-row record is read at kernarg + 64 (query row 0: blockIdx.y == 0)
 const S_P0: u8 = 32; // six state pointer pairs (32..43)
 const S_T0: u8 = 44; // pair scratch
 const S_T1: u8 = 46; // pair scratch
 const S_QRY: u8 = 48; // pair
 const S_RAW: u8 = 50; // pair
 const S_RAWLD: u8 = 52;
-const S_NT: u8 = 53;
 const S_TG: u8 = 56; // gamma(2) out(2) out_ld(2) eps pad (b256)
-const S_NROT: u8 = 64; // pair
 const S_S1: u8 = 66; // pair
 const S_S2: u8 = 68; // pair
 const S_TASK: u8 = 70;
@@ -226,6 +471,21 @@ const S_MASK: u8 = 82; // five lane masks 82..86
 const S_M0: u8 = 88;
 const S_M1: u8 = 89;
 const S_K: u8 = 90;
+// Q8 sidecar (dead-register reuse: gamma / scratch are dead while the producer loop runs).
+const S_C127: u8 = 91; // 127.0f
+const S_CM127: u8 = 92; // -127.0f
+const S_ZMASK: u8 = 93; // lane mask: amax == 0
+const S_LEAD: u8 = 94; // lane mask: lane & 15 == 0
+const S_SAVE: u8 = 95; // saved exec
+const S_Q8B: u8 = 96; // rows * 136
+const V_QO1: u8 = V_G0; // lane's `qs` store offset
+const V_QO2: u8 = V_G0 + 1; // lane's record base offset
+const V_AM: u8 = V_G0 + 2; // amax
+const V_D: u8 = V_G0 + 3; // amax / 127
+const V_DS: u8 = V_G0 + 4; // stored d (adjacent to V_SQ: one b64 store)
+const V_SQ: u8 = V_G0 + 5; // sum of the 16 lanes' q
+const V_LO: u8 = V_G0 + 6; // packed q0 q2 q4 q6 (adjacent to V_HI)
+const V_HI: u8 = V_G0 + 7; // packed q1 q3 q5 q7
 const S_END: u8 = 104;
 
 const NSTATES: u8 = 6;
@@ -363,6 +623,22 @@ fn gst(b: &mut Builder, data: u8, voff: u8, base: u8, imm: u32) -> R {
         ),
         &[],
         &[v(voff), v(data), sr(base, 2)],
+        MemoryClass::VmemStore,
+    )
+}
+
+/// `global_store_b64 v{voff}, v[data:data+1], s[base:base+1] offset:imm`.
+fn gst64(b: &mut Builder, data: u8, voff: u8, base: u8, imm: u32) -> R {
+    mem(
+        b,
+        format!(
+            "global_store_b64 v{voff}, v[{data}:{}], s[{base}:{}]{}",
+            data + 1,
+            base + 1,
+            off_text(imm)
+        ),
+        &[],
+        &[v(voff), vr(data, 2), sr(base, 2)],
         MemoryClass::VmemStore,
     )
 }
@@ -797,16 +1073,18 @@ fn plan(arch: Arch, ids: [u8; 3]) -> Result<RegPlan, String> {
     Ok(p)
 }
 
-pub fn emit(arch: Arch) -> Result<Emitted, String> {
+pub fn emit(arch: Arch, shape: &Shape, mode: Mode) -> Result<Emitted, String> {
     if !matches!(arch, Arch::Gfx1100 | Arch::Gfx1151 | Arch::Gfx1201) {
         return Err(format!("inkling2_mix: not built for {}", arch.name()));
     }
+    shape.validate()?;
+    let lay = shape.layout();
     let kspec = KernelSpec {
         kernel_id: KERNEL_ID.into(),
-        variant: "fz_mix_norm_rot".into(),
+        variant: format!("fz_mix_norm_rot_{}_{}", mode.name(), shape.code()),
         arch,
-        symbol: symbol(arch),
-        kernargs: kernargs(),
+        symbol: symbol(arch, shape, mode),
+        kernargs: kernargs(shape),
         user_sgpr_count: 2,
         system_sgpr_workgroup_id_y: true,
         workgroup_size: BLOCK as u16,
@@ -827,29 +1105,43 @@ pub fn emit(arch: Arch) -> Result<Emitted, String> {
     let t2 = declare_tree(&mut b, "t2", T2_BASE, NSTATES)?;
     let t3 = declare_tree(&mut b, "t3", T3_BASE, 1)?;
     let rowbuf = b.lds_slot("rowbuf", ROWBUF_BASE, 9216)?;
-    kernel(&mut b, arch, sgpr_ids, &mut lab, [&t1, &t2, &t3], rowbuf)?;
+    kernel(
+        &mut b,
+        arch,
+        sgpr_ids,
+        &mut lab,
+        [&t1, &t2, &t3],
+        rowbuf,
+        shape,
+        &lay,
+        mode,
+    )?;
     // The builder's linear ledger only follows the preceding instruction across raw branches (the z > 0 skips
-    // of the raw / out stores); the CFG verifier checks every use has its wait on every path.
+    // of the raw / out stores and the query-row dispatch); the CFG verifier checks every use has its wait on
+    // every path.
     b.verify_waits()
         .map_err(|e| format!("inkling2_mix {}: wait verification: {e}", arch.name()))?;
     b.finish()
 }
 
-/// The single-symbol module `inkling2_mix_pm_<arch>`.
+/// The single-symbol module `inkling2_mix_pm_<mode>_<code>_<arch>`.
 pub fn emit_module(
     arch: Arch,
+    shape: &Shape,
+    mode: Mode,
 ) -> Result<(Vec<Emitted>, String, super::iu4_gemm::ModuleProof), String> {
-    let emitted = vec![emit(arch)?];
-    let (text, proof) = super::iu4_gemm::module(&emitted, &module(arch))?;
+    let emitted = vec![emit(arch, shape, mode)?];
+    let (text, proof) = super::iu4_gemm::module(&emitted, &module(arch, shape, mode))?;
     Ok((emitted, text, proof))
 }
 
 /// The kernel as one assembled code object for `arch`.
-pub fn emit_elf(arch: Arch) -> Result<Vec<u8>, String> {
-    let e = emit(arch)?;
+pub fn emit_elf(arch: Arch, shape: &Shape, mode: Mode) -> Result<Vec<u8>, String> {
+    let e = emit(arch, shape, mode)?;
     crate::native::assemble(&e.s_text, arch)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn kernel(
     b: &mut Builder,
     arch: Arch,
@@ -857,7 +1149,11 @@ fn kernel(
     lab: &mut Lab,
     trees: [&Tree; 3],
     rowbuf: usize,
+    shape: &Shape,
+    lay: &Layout,
+    mode: Mode,
 ) -> R {
+    let qr = shape.rows.len() as u8;
     let [t1, t2, t3] = trees;
     let exit = lab.next("exit");
     // ---- prologue: scalars, guards, lane constants
@@ -892,9 +1188,9 @@ fn kernel(
     br(b, format!("s_cbranch_scc1 {exit}"))?;
     cmp(b, format!("s_cmp_lg_u32 s{S_N}, {}", lit(N_EMBD)), &[S_N])?;
     br(b, format!("s_cbranch_scc1 {exit}"))?;
-    cmp(b, format!("s_cmp_gt_u32 s{S_Q}, 0"), &[S_Q])?;
+    cmp(b, format!("s_cmp_ge_u32 s{S_Q}, {qr}"), &[S_Q])?;
     br(b, format!("s_cbranch_scc1 {exit}"))?;
-    // b * 9216 row bytes; kernarg + 384 q.
+    // b * 9216 row bytes.
     sop(
         b,
         format!("s_mul_i32 s{S_ROWB}, s{S_B}, {}", lit(9216)),
@@ -922,59 +1218,72 @@ fn kernel(
     let ydone = lab.next("ydone");
     cmp(b, format!("s_cmp_eq_u32 s{S_NST}, 0"), &[S_NST])?;
     br(b, format!("s_cbranch_scc1 {plain}"))?;
-    mix(b, lab, [t1, t2])?;
+    mix(b, lab, mode, [t1, t2])?;
     br(b, format!("s_branch {ydone}"))?;
     b.label(&plain)?;
     // plain: y = row b of st.p[q]
-    smem(b, S_P0, 2, KARG, 0)?;
-    padd(b, S_P0, S_P0, S_ROWB)?;
-    rows_load(b, S_P0, S_T0, |j| V_Y0 + j)?;
-    b.wait_all()?;
-    b.label(&ydone)?;
-    // ---- raw + targets
-    smem(b, S_RAW, 2, S_QP, KA_QS + QR_RAW)?;
-    smem(b, S_RAWLD, 1, S_QP, KA_QS + QR_RAW_LD)?;
-    smem(b, S_NT, 1, S_QP, KA_QS + QR_NT)?;
-    // The `noraw` skip below bypasses the z == 0 block's waits: n_t, raw and raw_ld must be in the SGPRs
-    // before any path reads them (a z > 0 workgroup otherwise read n_t unloaded and could skip all targets).
-    b.wait_all()?;
-    // raw (z == 0 only)
-    let noraw = lab.next("noraw");
-    cmp(b, format!("s_cmp_lg_u32 s{S_Z}, 0"), &[S_Z])?;
-    br(b, format!("s_cbranch_scc1 {noraw}"))?;
-    cmp(
+    for k in 0..qr {
+        smem(b, S_P0 + 2 * k, 2, KARG, 8 * u32::from(k))?;
+    }
+    sop(
         b,
-        format!("s_cmp_eq_u64 s[{S_RAW}:{}], 0", S_RAW + 1),
-        &[S_RAW, S_RAW + 1],
+        format!("s_mov_b64 s[{S_QRY}:{}], s[{S_P0}:{}]", S_QRY + 1, S_P0 + 1),
+        &[S_QRY, S_QRY + 1],
+        &[S_P0, S_P0 + 1],
     )?;
-    br(b, format!("s_cbranch_scc1 {noraw}"))?;
-    row_ptr(b, S_T1, S_RAW, S_RAWLD)?;
-    rows_store(b, S_T1, S_T0, |j| V_Y0 + j)?;
-    b.wait_all()?;
-    b.label(&noraw)?;
-    let done = lab.next("done");
-    cmp(b, format!("s_cmp_eq_u32 s{S_NT}, 0"), &[S_NT])?;
-    br(b, format!("s_cbranch_scc1 {done}"))?;
-    // ss of y -> tree3 -> ssn = ss / n
-    a(b, format!("v_mul_f32_e32 v{V_ACC0}, v{V_Y0}, v{V_Y0}"))?;
-    for j in 1..J {
-        a(
+    for k in 1..qr {
+        cmp(b, format!("s_cmp_eq_u32 s{S_Q}, {k}"), &[S_Q])?;
+        let p = S_P0 + 2 * k;
+        sop(
             b,
-            format!("v_fma_f32 v{0}, v{1}, v{1}, v{0}", V_ACC0, V_Y0 + j),
+            format!(
+                "s_cselect_b64 s[{S_QRY}:{}], s[{p}:{}], s[{S_QRY}:{}]",
+                S_QRY + 1,
+                p + 1,
+                S_QRY + 1
+            ),
+            &[S_QRY, S_QRY + 1],
+            &[p, p + 1, S_QRY, S_QRY + 1],
         )?;
     }
-    tree(b, lab, t3, |_| V_T0)?;
-    // V_T0 = ss; V_INV0 = ss / n (kept for every target)
-    fdiv_vv(
-        b,
-        V_INV0,
-        V_T0,
-        V_N,
-        [V_T0 + 1, V_T0 + 2, V_T0 + 3, V_T0 + 4, V_T0 + 5],
-    )?;
-    // The tree slots are final; retire them with the first target barrier below.
-    for k in 0..3u32 {
-        target(b, lab, k, rowbuf, [t1, t2, t3])?;
+    padd(b, S_QRY, S_QRY, S_ROWB)?;
+    rows_load(b, S_QRY, S_T0, |j| V_Y0 + j)?;
+    b.wait_all()?;
+    b.label(&ydone)?;
+    // ---- the target norm statistic (shared by the query rows)
+    if shape.any_target() {
+        // ss of y -> tree3 -> ssn = ss / n
+        a(b, format!("v_mul_f32_e32 v{V_ACC0}, v{V_Y0}, v{V_Y0}"))?;
+        for j in 1..J {
+            a(
+                b,
+                format!("v_fma_f32 v{0}, v{1}, v{1}, v{0}", V_ACC0, V_Y0 + j),
+            )?;
+        }
+        tree(b, lab, t3, |_| V_T0)?;
+        // V_T0 = ss; V_INV0 = ss / n (kept for every target)
+        fdiv_vv(
+            b,
+            V_INV0,
+            V_T0,
+            V_N,
+            [V_T0 + 1, V_T0 + 2, V_T0 + 3, V_T0 + 4, V_T0 + 5],
+        )?;
+    }
+    // ---- raw + targets: blockIdx.y picks the query row's code
+    let done = lab.next("done");
+    for (i, row) in shape.rows.iter().enumerate() {
+        let last = i + 1 == shape.rows.len();
+        let next = lab.next("qrow");
+        if !last {
+            cmp(b, format!("s_cmp_lg_u32 s{S_Q}, {i}"), &[S_Q])?;
+            br(b, format!("s_cbranch_scc1 {next}"))?;
+        }
+        row_tail(b, lab, mode, row, &lay.rows[i], rowbuf)?;
+        if !last {
+            br(b, format!("s_branch {done}"))?;
+            b.label(&next)?;
+        }
     }
     b.label(&done)?;
     b.wait_all()?;
@@ -983,15 +1292,52 @@ fn kernel(
     b.control(Sop::End.encode(arch)?)
 }
 
+/// One query row's tail: the optional `raw` store (z == 0), then its targets.
+fn row_tail(
+    b: &mut Builder,
+    lab: &mut Lab,
+    mode: Mode,
+    row: &RowShape,
+    rl: &RowLayout,
+    rowbuf: usize,
+) -> R {
+    if row.raw {
+        smem(b, S_RAW, 2, KARG, rl.raw)?;
+        smem(b, S_RAWLD, 1, KARG, rl.raw_ld)?;
+        // The `noraw` skip below bypasses the z == 0 block's waits: raw and raw_ld must be in the SGPRs before
+        // any path moves on.
+        b.wait_all()?;
+        let noraw = lab.next("noraw");
+        cmp(b, format!("s_cmp_lg_u32 s{S_Z}, 0"), &[S_Z])?;
+        br(b, format!("s_cbranch_scc1 {noraw}"))?;
+        row_ptr(b, S_T1, S_RAW, S_RAWLD)?;
+        rows_store(b, S_T1, S_T0, |j| V_Y0 + j)?;
+        b.wait_all()?;
+        b.label(&noraw)?;
+    }
+    for (k, t) in row.targets.iter().enumerate() {
+        target(b, lab, mode, t, &rl.targets[k], rowbuf)?;
+    }
+    b.wait_all()
+}
+
 /// The AttnRes mix: `y` (V_Y0..) from the states against the query row. States `>= n_states` read state 0
 /// (their sums are ignored).
-fn mix(b: &mut Builder, lab: &mut Lab, trees: [&Tree; 2]) -> R {
+fn mix(b: &mut Builder, lab: &mut Lab, mode: Mode, trees: [&Tree; 2]) -> R {
     let [t1, t2] = trees;
     // pointers: state s (row b), clamped to state 0 beyond n_states
     for st in 0..NSTATES {
         smem(b, S_P0 + 2 * st, 2, KARG, 8 * u32::from(st))?;
     }
     smem(b, S_QRY, 2, KARG, KA_QUERY)?;
+    // query row q: query + q * n * 4
+    sop(
+        b,
+        format!("s_mul_i32 s{S_T0}, s{S_Q}, {}", lit(9216)),
+        &[S_T0],
+        &[S_Q],
+    )?;
+    padd(b, S_QRY, S_QRY, S_T0)?;
     for st in 1..NSTATES {
         cmp(b, format!("s_cmp_le_u32 s{S_NST}, {st}"), &[S_NST])?;
         let p = S_P0 + 2 * st;
@@ -1047,14 +1393,16 @@ fn mix(b: &mut Builder, lab: &mut Lab, trees: [&Tree; 2]) -> R {
         let acc = V_ACC0 + st;
         vmov(b, acc, "0")?;
         for j in 0..J {
-            a(
-                b,
-                format!("v_mul_f32_e32 v{V_T0}, v{}, v{}", xreg(st, j), V_INV0 + st),
-            )?;
-            a(
-                b,
-                format!("v_fma_f32 v{acc}, v{V_T0}, v{}, v{acc}", V_Q0 + j),
-            )?;
+            // The Q8 hipcc object commutes the products (`inv * x`, `fma(q, ns, acc)`): the operand order decides
+            // which NaN payload survives, so it is transcribed per mode.
+            let (xi, inv) = (xreg(st, j), V_INV0 + st);
+            if mode == Mode::Q8 {
+                a(b, format!("v_mul_f32_e32 v{V_T0}, v{inv}, v{xi}"))?;
+                a(b, format!("v_fma_f32 v{acc}, v{}, v{V_T0}, v{acc}", V_Q0 + j))?;
+            } else {
+                a(b, format!("v_mul_f32_e32 v{V_T0}, v{xi}, v{inv}"))?;
+                a(b, format!("v_fma_f32 v{acc}, v{V_T0}, v{}, v{acc}", V_Q0 + j))?;
+            }
         }
     }
     tree(b, lab, t2, |st| V_W0 + st)?;
@@ -1116,11 +1464,14 @@ fn mix(b: &mut Builder, lab: &mut Lab, trees: [&Tree; 2]) -> R {
                 cmp(b, format!("s_cmp_le_u32 s{S_NST}, {st}"), &[S_NST])?;
                 br(b, format!("s_cbranch_scc1 {skip}"))?;
             }
-            a(
-                b,
-                format!("v_mul_f32_e32 v{V_T0}, v{}, v{}", xreg(st, j), V_INV0 + st),
-            )?;
-            a(b, format!("v_fma_f32 v{y}, v{V_T0}, v{}, v{y}", V_W0 + st))?;
+            let (xi, inv) = (xreg(st, j), V_INV0 + st);
+            if mode == Mode::Q8 {
+                a(b, format!("v_mul_f32_e32 v{V_T0}, v{inv}, v{xi}"))?;
+                a(b, format!("v_fma_f32 v{y}, v{}, v{V_T0}, v{y}", V_W0 + st))?;
+            } else {
+                a(b, format!("v_mul_f32_e32 v{V_T0}, v{xi}, v{inv}"))?;
+                a(b, format!("v_fma_f32 v{y}, v{V_T0}, v{}, v{y}", V_W0 + st))?;
+            }
             if st > 0 {
                 b.label(&skip)?;
             }
@@ -1129,93 +1480,183 @@ fn mix(b: &mut Builder, lab: &mut Lab, trees: [&Tree; 2]) -> R {
     Ok(())
 }
 
-/// Target `k` of the query row: norm, optional `out`, the AWQ/FWHT producers.
-fn target(b: &mut Builder, lab: &mut Lab, k: u32, rowbuf: usize, _trees: [&Tree; 3]) -> R {
-    let end = lab.next("tgt_end");
-    let toff = KA_QS + QR_TGT + TG_BYTES * k;
+/// One target of a query row: norm, optional `out`, the AWQ/FWHT producers.
+fn target(
+    b: &mut Builder,
+    lab: &mut Lab,
+    mode: Mode,
+    t: &TgtShape,
+    tl: &TgtLayout,
+    rowbuf: usize,
+) -> R {
     b.wait_all()?;
-    cmp(b, format!("s_cmp_le_u32 s{S_NT}, {k}"), &[S_NT])?;
-    br(b, format!("s_cbranch_scc1 {end}"))?;
-    smem(b, S_TG, 8, S_QP, toff)?;
-    smem(b, S_NROT, 2, S_QP, toff + 32)?;
+    if t.gamma {
+        smem(b, S_TG, 2, KARG, tl.gamma)?;
+    }
+    if t.out {
+        smem(b, S_TG + 2, 2, KARG, tl.out)?;
+        smem(b, S_TG + 4, 1, KARG, tl.out_ld)?;
+    }
+    smem(b, S_TG + 6, 1, KARG, tl.eps)?;
     // z = norm of y
-    let ng = lab.next("nogamma");
-    let zdone = lab.next("zdone");
     let tt = [V_T0, V_T0 + 1, V_T0 + 2, V_T0 + 3, V_T0 + 4];
-    cmp(
-        b,
-        format!("s_cmp_eq_u64 s[{S_TG}:{}], 0", S_TG + 1),
-        &[S_TG, S_TG + 1],
-    )?;
-    br(b, format!("s_cbranch_scc1 {ng}"))?;
-    // gamma: rms = rsqrtf(ssn + eps); z = (y * gamma) * rms
-    a(
-        b,
-        format!("v_add_f32_e32 v{}, s{}, v{V_INV0}", V_T0 + 8, S_TG + 6),
-    )?;
-    rsqrtf_rn(b, V_T0 + 8, V_T0 + 8, [V_T0 + 9, V_T0 + 10], S_M0)?;
-    rows_load(b, S_TG, S_T0, |j| V_G0 + j)?;
-    for j in 0..J {
+    if t.gamma {
+        // gamma: rms = rsqrtf(ssn + eps); z = (y * gamma) * rms
         a(
             b,
-            format!("v_mul_f32_e32 v{}, v{}, v{}", V_Q0 + j, V_Y0 + j, V_G0 + j),
+            format!("v_add_f32_e32 v{}, s{}, v{V_INV0}", V_T0 + 8, S_TG + 6),
         )?;
+        rsqrtf_rn(b, V_T0 + 8, V_T0 + 8, [V_T0 + 9, V_T0 + 10], S_M0)?;
+        rows_load(b, S_TG, S_T0, |j| V_G0 + j)?;
+        for j in 0..J {
+            a(
+                b,
+                format!("v_mul_f32_e32 v{}, v{}, v{}", V_Q0 + j, V_Y0 + j, V_G0 + j),
+            )?;
+            a(
+                b,
+                format!("v_mul_f32_e32 v{0}, v{1}, v{0}", V_Q0 + j, V_T0 + 8),
+            )?;
+        }
+        b.wait_all()?;
+    } else {
+        // gamma-less: inv = 1 / sqrtf(ssn + eps); z = y * inv
         a(
             b,
-            format!("v_mul_f32_e32 v{0}, v{1}, v{0}", V_Q0 + j, V_T0 + 8),
+            format!("v_add_f32_e32 v{}, s{}, v{V_INV0}", V_T0 + 8, S_TG + 6),
         )?;
+        sqrtf_rn(
+            b,
+            V_T0 + 8,
+            V_T0 + 8,
+            [V_T0, V_T0 + 1, V_T0 + 2, V_T0 + 3, V_T0 + 4, V_T0 + 5],
+            [S_M0, S_M1],
+        )?;
+        rcp_rn(b, V_T0 + 8, V_T0 + 8, tt)?;
+        for j in 0..J {
+            // The Q8 hipcc object multiplies `inv * y` (operand order decides the surviving NaN payload).
+            let (y, inv) = (V_Y0 + j, V_T0 + 8);
+            if mode == Mode::Q8 {
+                a(b, format!("v_mul_f32_e32 v{}, v{inv}, v{y}", V_Q0 + j))?;
+            } else {
+                a(b, format!("v_mul_f32_e32 v{}, v{y}, v{inv}", V_Q0 + j))?;
+            }
+        }
     }
-    b.wait_all()?;
-    br(b, format!("s_branch {zdone}"))?;
-    b.label(&ng)?;
-    // gamma-less: inv = 1 / sqrtf(ssn + eps); z = y * inv
-    a(
-        b,
-        format!("v_add_f32_e32 v{}, s{}, v{V_INV0}", V_T0 + 8, S_TG + 6),
-    )?;
-    sqrtf_rn(
-        b,
-        V_T0 + 8,
-        V_T0 + 8,
-        [V_T0, V_T0 + 1, V_T0 + 2, V_T0 + 3, V_T0 + 4, V_T0 + 5],
-        [S_M0, S_M1],
-    )?;
-    rcp_rn(b, V_T0 + 8, V_T0 + 8, tt)?;
-    for j in 0..J {
-        a(
-            b,
-            format!("v_mul_f32_e32 v{}, v{}, v{}", V_Q0 + j, V_Y0 + j, V_T0 + 8),
-        )?;
-    }
-    b.label(&zdone)?;
     // out (z == 0 only)
-    let noout = lab.next("noout");
-    cmp(b, format!("s_cmp_lg_u32 s{S_Z}, 0"), &[S_Z])?;
-    br(b, format!("s_cbranch_scc1 {noout}"))?;
-    cmp(
-        b,
-        format!("s_cmp_eq_u64 s[{}:{}], 0", S_TG + 2, S_TG + 3),
-        &[S_TG + 2, S_TG + 3],
-    )?;
-    br(b, format!("s_cbranch_scc1 {noout}"))?;
-    row_ptr(b, S_T1, S_TG + 2, S_TG + 4)?;
-    rows_store(b, S_T1, S_T0, |j| V_Q0 + j)?;
-    b.wait_all()?;
-    b.label(&noout)?;
+    if t.out {
+        let noout = lab.next("noout");
+        b.wait_all()?;
+        cmp(b, format!("s_cmp_lg_u32 s{S_Z}, 0"), &[S_Z])?;
+        br(b, format!("s_cbranch_scc1 {noout}"))?;
+        row_ptr(b, S_T1, S_TG + 2, S_TG + 4)?;
+        rows_store(b, S_T1, S_T0, |j| V_Q0 + j)?;
+        b.wait_all()?;
+        b.label(&noout)?;
+    }
     // producers
-    let norot = lab.next("norot");
-    cmp(b, format!("s_cmp_eq_u32 s{S_NROT}, 0"), &[S_NROT])?;
-    br(b, format!("s_cbranch_scc1 {norot}"))?;
-    producers(b, lab, k, rowbuf)?;
-    b.label(&norot)?;
-    b.wait_all()?;
-    b.label(&end)
+    if t.n_rot > 0 {
+        producers(b, lab, mode, t, tl, rowbuf)?;
+    }
+    b.wait_all()
+}
+
+/// The Q8 sidecar quantization of the lane's eight rotated values `x` (`fz_awq_fwht_q8`'s tail): block max,
+/// `d = amax / 127`, `q = clamp(rint(x / d), -127, 127)`, the integer sum over the 16 lanes of the block, the packed
+/// record stores (`qs` by every lane, `d` and `s` by lane 0 of each 16-lane half).
+fn q8_tail(b: &mut Builder, x: [u8; 8]) -> R {
+    let gfx12 = b.spec.arch.gfx12();
+    let (max3, max2, maxmin) = if gfx12 {
+        ("v_max3_num_f32", "v_max_num_f32", "v_maxmin_num_f32")
+    } else {
+        ("v_max3_f32", "v_max_f32", "v_maxmin_f32")
+    };
+    let (t1, t2) = (V_T0 + 5, V_T0 + 6);
+    let ft = [V_T0, V_T0 + 1, V_T0 + 2, V_T0 + 3, V_T0 + 4];
+    a(
+        b,
+        format!("{max3} v{t1}, |v{}|, |v{}|, |v{}|", x[0], x[1], x[2]),
+    )?;
+    a(
+        b,
+        format!("{max3} v{t2}, |v{}|, |v{}|, |v{}|", x[4], x[5], x[6]),
+    )?;
+    a(b, format!("{max3} v{t1}, v{t1}, |v{}|, v{t2}", x[3]))?;
+    a(b, format!("{max2}_e64 v{V_AM}, v{t1}, |v{}|", x[7]))?;
+    for xor in [8u32, 4, 2, 1] {
+        swz(b, t2, V_AM, xor)?;
+        a(b, format!("{max2}_e32 v{t2}, v{t2}, v{t2}"))?;
+        a(b, format!("{max2}_e32 v{V_AM}, v{V_AM}, v{t2}"))?;
+    }
+    a(b, format!("v_cmp_eq_f32_e64 s{S_ZMASK}, 0, v{V_AM}"))?;
+    fdiv(
+        b,
+        V_D,
+        &format!("v{V_AM}"),
+        &format!("s{S_C127}"),
+        &[v(V_AM), s(S_C127)],
+        ft,
+    )?;
+    a(
+        b,
+        format!("v_cndmask_b32_e64 v{V_DS}, v{V_D}, 0, s{S_ZMASK}"),
+    )?;
+    let q = |e: usize| V_P0 + e as u8;
+    for e in 0..8usize {
+        fdiv_vv(b, q(e), x[e], V_D, ft)?;
+        a(b, format!("v_rndne_f32_e32 v{0}, v{0}", q(e)))?;
+        a(
+            b,
+            format!("{maxmin} v{0}, v{0}, s{S_CM127}, s{S_C127}", q(e)),
+        )?;
+        a(b, format!("v_cvt_i32_f32_e32 v{0}, v{0}", q(e)))?;
+        a(
+            b,
+            format!("v_cndmask_b32_e64 v{0}, v{0}, 0, s{S_ZMASK}", q(e)),
+        )?;
+    }
+    a(
+        b,
+        format!("v_add_nc_u32_e32 v{V_SQ}, v{}, v{}", q(0), q(1)),
+    )?;
+    for e in 2..8usize {
+        a(
+            b,
+            format!("v_add_nc_u32_e32 v{V_SQ}, v{V_SQ}, v{}", q(e)),
+        )?;
+    }
+    for xor in [8u32, 4, 2, 1] {
+        swz(b, t2, V_SQ, xor)?;
+        a(b, format!("v_add_nc_u32_e32 v{V_SQ}, v{V_SQ}, v{t2}"))?;
+    }
+    // lo = q0 & 255 | (q2 & 255) << 8 | (q4 & 255) << 16 | q6 << 24; hi the odd elements.
+    for (dst, base) in [(V_LO, 0usize), (V_HI, 1)] {
+        a(b, format!("v_and_b32_e32 v{dst}, 0xff, v{}", q(base)))?;
+        a(b, format!("v_and_b32_e32 v{t1}, 0xff, v{}", q(base + 2)))?;
+        a(b, format!("v_lshl_or_b32 v{dst}, v{t1}, 8, v{dst}"))?;
+        a(b, format!("v_and_b32_e32 v{t1}, 0xff, v{}", q(base + 4)))?;
+        a(b, format!("v_lshl_or_b32 v{dst}, v{t1}, 16, v{dst}"))?;
+        a(b, format!("v_lshl_or_b32 v{dst}, v{}, 24, v{dst}", q(base + 6)))?;
+    }
+    gst64(b, V_LO, V_QO1, S_ROT, 8)?;
+    a(b, format!("s_and_saveexec_b32 s{S_SAVE}, s{S_LEAD}"))?;
+    gst64(b, V_DS, V_QO2, S_ROT, 0)?;
+    if gfx12 {
+        op(b, "s_wait_alu depctr_sa_sdst(0)", &[], &[])?;
+    }
+    a(b, format!("s_or_b32 exec_lo, exec_lo, s{S_SAVE}"))
 }
 
 /// The AWQ + FWHT256 producer tasks of one target (`z` rows in V_Q0..).
-fn producers(b: &mut Builder, lab: &mut Lab, k: u32, rowbuf: usize) -> R {
-    let toff = KA_QS + QR_TGT + TG_BYTES * k;
-    let _ = lab;
+fn producers(
+    b: &mut Builder,
+    lab: &mut Lab,
+    mode: Mode,
+    t: &TgtShape,
+    tl: &TgtLayout,
+    rowbuf: usize,
+) -> R {
+    let n_rot = usize::from(t.n_rot);
     // z -> rowbuf
     for j in 0..J {
         ds_st(b, rowbuf, V_T4, V_Q0 + j, ROWBUF_BASE + 1024 * u32::from(j))?;
@@ -1240,9 +1681,9 @@ fn producers(b: &mut Builder, lab: &mut Lab, k: u32, rowbuf: usize) -> R {
     // tasks of this wave: task = z + zn * wave + zn * 8 * i, task < n_rot * 9
     sop(
         b,
-        format!("s_mul_i32 s{S_TASKS}, s{S_NROT}, 9"),
+        format!("s_mov_b32 s{S_TASKS}, {}", lit(9 * u32::from(t.n_rot))),
         &[S_TASKS],
-        &[S_NROT],
+        &[],
     )?;
     sop(
         b,
@@ -1263,12 +1704,37 @@ fn producers(b: &mut Builder, lab: &mut Lab, k: u32, rowbuf: usize) -> R {
         &[S_STRIDE],
         &[S_ZN],
     )?;
-    // The producers' pointer tables: static kernarg loads (awq[0..5], rot[0..5] of this target), drained by the
+    // The producers' pointer tables: static kernarg loads (awq[r], rot[r] of this target), drained by the
     // waits below on every path.
-    smem(b, TBL_AWQ, 8, KARG, toff + TG_AWQ)?;
-    smem(b, TBL_AWQ4, 2, KARG, toff + TG_AWQ + 32)?;
-    smem(b, TBL_ROT, 8, KARG, toff + TG_ROT)?;
-    smem(b, TBL_ROT4, 2, KARG, toff + TG_ROT + 32)?;
+    for r in 0..n_rot {
+        smem(b, tbl_awq(r), 2, KARG, tl.awq[r])?;
+        smem(b, tbl_rot(r), 2, KARG, tl.rot[r])?;
+    }
+    if mode == Mode::Q8 {
+        // Per-lane sidecar record offsets: lane >> 4 selects the 128-block of the pair (`rows` records apart),
+        // lane & 15 the 8-byte slice of `qs`; lane & 15 == 0 stores `d` and `s`.
+        let t0 = V_T0 + 7;
+        sop(
+            b,
+            format!("s_mul_i32 s{S_Q8B}, s{S_ROWS}, {}", lit(Q8_RECORD_BYTES)),
+            &[S_Q8B],
+            &[S_ROWS],
+        )?;
+        a(b, format!("v_and_b32_e32 v{t0}, 31, v{V_TID}"))?;
+        a(b, format!("v_lshrrev_b32_e32 v{V_QO2}, 4, v{t0}"))?;
+        a(b, format!("v_mul_lo_u32 v{V_QO2}, s{S_Q8B}, v{V_QO2}"))?;
+        a(b, format!("v_and_b32_e32 v{t0}, 15, v{V_TID}"))?;
+        a(b, format!("v_cmp_eq_u32_e64 s{S_LEAD}, 0, v{t0}"))?;
+        a(b, format!("v_lshlrev_b32_e32 v{t0}, 3, v{t0}"))?;
+        a(b, format!("v_add_nc_u32_e32 v{V_QO1}, v{t0}, v{V_QO2}"))?;
+        sop(b, format!("s_mov_b32 s{S_C127}, 0x42fe0000"), &[S_C127], &[])?;
+        sop(
+            b,
+            format!("s_mov_b32 s{S_CM127}, 0xc2fe0000"),
+            &[S_CM127],
+            &[],
+        )?;
+    }
     // Waves with no task skip the loop: the signs loads (V_S1/V_S2, reloaded by the next target) must be drained
     // on that path too.
     b.wait_all()?;
@@ -1303,7 +1769,7 @@ fn producers(b: &mut Builder, lab: &mut Lab, k: u32, rowbuf: usize) -> R {
             &[S_G],
             &[S_TASK, S_A],
         )?;
-        // awq / rot pointers of producer r: the five table entries of this target are in SGPRs (static kernarg
+        // awq / rot pointers of producer r: the table entries of this target are in SGPRs (static kernarg
         // loads before the loop); pick entry r with scalar selects.
         sop(
             b,
@@ -1327,7 +1793,7 @@ fn producers(b: &mut Builder, lab: &mut Lab, k: u32, rowbuf: usize) -> R {
             &[S_ROT, S_ROT + 1],
             &[tbl_rot(0), tbl_rot(0) + 1],
         )?;
-        for rr in 1..5usize {
+        for rr in 1..n_rot {
             cmp(b, format!("s_cmp_eq_u32 s{S_R}, {rr}"), &[S_R])?;
             for (dst, src) in [(S_AWQ, tbl_awq(rr)), (S_ROT, tbl_rot(rr))] {
                 sop(
@@ -1350,8 +1816,40 @@ fn producers(b: &mut Builder, lab: &mut Lab, k: u32, rowbuf: usize) -> R {
             &[S_G],
         )?;
         padd(b, S_AWQ, S_AWQ, S_OFF)?;
-        padd(b, S_ROT, S_ROT, S_OFF)?;
-        padd(b, S_ROT, S_ROT, S_ROWB)?;
+        match mode {
+            Mode::F32 => {
+                padd(b, S_ROT, S_ROT, S_OFF)?;
+                padd(b, S_ROT, S_ROT, S_ROWB)?;
+            }
+            Mode::Q8 => {
+                // record (2 g) * rows + b of the sidecar
+                sop(
+                    b,
+                    format!("s_lshl_b32 s{S_A}, s{S_G}, 1"),
+                    &[S_A],
+                    &[S_G],
+                )?;
+                sop(
+                    b,
+                    format!("s_mul_i32 s{S_A}, s{S_A}, s{S_ROWS}"),
+                    &[S_A],
+                    &[S_A, S_ROWS],
+                )?;
+                sop(
+                    b,
+                    format!("{addu} s{S_A}, s{S_A}, s{S_B}"),
+                    &[S_A],
+                    &[S_A, S_B],
+                )?;
+                sop(
+                    b,
+                    format!("s_mul_i32 s{S_A}, s{S_A}, {}", lit(Q8_RECORD_BYTES)),
+                    &[S_A],
+                    &[S_A],
+                )?;
+                padd(b, S_ROT, S_ROT, S_A)?;
+            }
+        }
         // x = rowbuf[g * 256 + lane * 8 ..]
         a(
             b,
@@ -1373,28 +1871,29 @@ fn producers(b: &mut Builder, lab: &mut Lab, k: u32, rowbuf: usize) -> R {
         // (`m = s1 * q1`) and the even one fused: `a = fma(s0, q0, m)`, `b = fma(s0, q0, -m)`.
         for i0 in (0..8usize).step_by(2) {
             let i1 = i0 + 1;
-            a(
-                b,
-                format!("v_mul_f32_e32 v{0}, v{1}, v{0}", x[i1], V_S1 + i1 as u8),
-            )?;
-            a(
-                b,
-                format!(
-                    "v_fma_f32 v{spare}, v{}, v{}, v{}",
-                    V_S1 + i0 as u8,
-                    x[i0],
-                    x[i1]
-                ),
-            )?;
-            a(
-                b,
-                format!(
-                    "v_fma_f32 v{0}, v{1}, v{2}, -v{0}",
-                    x[i1],
-                    V_S1 + i0 as u8,
-                    x[i0]
-                ),
-            )?;
+            let (s1_0, s1_1) = (V_S1 + i0 as u8, V_S1 + i1 as u8);
+            if mode == Mode::Q8 {
+                // the Q8 hipcc object has the data operand first
+                a(b, format!("v_mul_f32_e32 v{0}, v{0}, v{s1_1}", x[i1]))?;
+                a(
+                    b,
+                    format!("v_fma_f32 v{spare}, v{}, v{s1_0}, v{}", x[i0], x[i1]),
+                )?;
+                a(
+                    b,
+                    format!("v_fma_f32 v{0}, v{1}, v{s1_0}, -v{0}", x[i1], x[i0]),
+                )?;
+            } else {
+                a(b, format!("v_mul_f32_e32 v{0}, v{s1_1}, v{0}", x[i1]))?;
+                a(
+                    b,
+                    format!("v_fma_f32 v{spare}, v{s1_0}, v{}, v{}", x[i0], x[i1]),
+                )?;
+                a(
+                    b,
+                    format!("v_fma_f32 v{0}, v{s1_0}, v{1}, -v{0}", x[i1], x[i0]),
+                )?;
+            }
             let old = x[i0];
             x[i0] = spare;
             spare = old;
@@ -1429,14 +1928,19 @@ fn producers(b: &mut Builder, lab: &mut Lab, k: u32, rowbuf: usize) -> R {
                 a(b, format!("v_add_f32_e32 v{0}, v{0}, v{p}", x[i]))?;
             }
         }
-        // (v * 0.0625) * signs2 -> rot
+        // (v * 0.0625) * signs2
         for i in 0..8usize {
             a(b, format!("v_mul_f32_e32 v{0}, 0x3d800000, v{0}", x[i]))?;
             a(
                 b,
                 format!("v_mul_f32_e32 v{0}, v{0}, v{1}", x[i], V_S2 + i as u8),
             )?;
-            gst(b, x[i], V_L32, S_ROT, 4 * i as u32)?;
+            if mode == Mode::F32 {
+                gst(b, x[i], V_L32, S_ROT, 4 * i as u32)?;
+            }
+        }
+        if mode == Mode::Q8 {
+            q8_tail(b, x)?;
         }
         sop(
             b,
@@ -1474,8 +1978,20 @@ const COUNTED: [&str; 14] = [
     "v_exp_f32",
 ];
 
+/// The 8 launch shapes of the 23 Inkling-2-Mini decode cells (I0 fixtures: 169 launches per token), by [`Shape::code`].
+pub const FAMILY_SHAPES: [&str; 8] = [
+    "go0",
+    "go3",
+    "go1_go1_go1",
+    "go1_gx1_gx1",
+    "Rno0",
+    "Rno0no0no0",
+    "Rno0_Rno0_Rno0",
+    "Rno0_Rno0_Rno0_Rno0",
+];
+
 /// Shape contract of the emitted kernel (`peacemaker-isa emit --co --shape`).
-pub fn contract(arch: Arch, e: &Emitted) -> serde_json::Value {
+pub fn contract(arch: Arch, e: &Emitted, shape: &Shape, mode: Mode) -> serde_json::Value {
     let mut counts = serde_json::Map::new();
     for name in COUNTED {
         let n = e
@@ -1486,7 +2002,7 @@ pub fn contract(arch: Arch, e: &Emitted) -> serde_json::Value {
         counts.insert(name.into(), n.into());
     }
     serde_json::json!({
-        "symbol": symbol(arch), "counts": counts,
+        "symbol": symbol(arch, shape, mode), "counts": counts,
         "forbidden": ["scratch_*", "flat_*", "buffer_atomic_*", "global_atomic_*", "ds_add_*", "ds_sub_*", "ds_rsub_*", "ds_inc_*",
                       "ds_dec_*", "ds_min_*", "ds_max_*", "ds_and_*", "ds_or_*", "ds_xor_*", "ds_mskor_*", "ds_cmpst*", "ds_cmpstore*",
                       "ds_wrxchg*", "ds_append", "ds_consume", "ds_gws_*", "ds_bpermute*", "ds_permute*", "s_setpc*", "s_swappc*"],
@@ -1502,10 +2018,18 @@ mod tests {
     use super::*;
 
     #[test]
-    fn emits_on_every_arch() {
+    fn emits_family_on_every_arch() {
         for arch in [Arch::Gfx1201, Arch::Gfx1100, Arch::Gfx1151] {
-            let e = emit(arch).unwrap_or_else(|e| panic!("{}: {e}", arch.name()));
-            assert!(e.s_text.contains(&symbol(arch)));
+            for code in FAMILY_SHAPES {
+                let shape = Shape::parse(code).unwrap();
+                assert_eq!(shape.code(), code);
+                assert!(shape.layout().segment <= KERNARG_LIMIT);
+                for mode in [Mode::F32, Mode::Q8] {
+                    let e = emit(arch, &shape, mode)
+                        .unwrap_or_else(|e| panic!("{} {code} {mode:?}: {e}", arch.name()));
+                    assert!(e.s_text.contains(&symbol(arch, &shape, mode)));
+                }
+            }
         }
     }
 }

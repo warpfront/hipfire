@@ -522,9 +522,28 @@ fn argmax_regrid(arch: Arch) -> Result<(String, Vec<u8>), String> {
         serde_json::to_vec_pretty(&proof).map_err(|e| e.to_string())?,
     ))
 }
-/// The PM twin of the Inkling-2 fused AttnRes mix / norm / AWQ+FWHT producer (`inkling2_fz_mix_norm_rot_pm_<arch>`).
-fn inkling2_mix(arch: Arch) -> Result<(String, Vec<u8>), String> {
-    let (_, text, proof) = peacemaker_isa::kernels::inkling2_mix::emit_module(arch)?;
+/// `--variant <f32|q8>:<shape code>` of `inkling2_mix_pm` (see `kernels::inkling2_mix::Shape::code`).
+fn mix_variant(
+    variant: Option<&str>,
+) -> Result<
+    (
+        peacemaker_isa::kernels::inkling2_mix::Mode,
+        peacemaker_isa::kernels::inkling2_mix::Shape,
+    ),
+    String,
+> {
+    use peacemaker_isa::kernels::inkling2_mix::{Mode, Shape};
+    let v = variant.ok_or("inkling2_mix_pm needs --variant <f32|q8>:<shape code>")?;
+    let (m, c) = v
+        .split_once(':')
+        .ok_or("inkling2_mix_pm --variant is <f32|q8>:<shape code>")?;
+    Ok((Mode::parse(m)?, Shape::parse(c)?))
+}
+/// The PM twin of the Inkling-2 fused AttnRes mix / norm / AWQ+FWHT producer family, one module per launch shape
+/// (`inkling2_fz_mix_norm_rot_<mode>_pm_<code>_<arch>`).
+fn inkling2_mix(arch: Arch, variant: Option<&str>) -> Result<(String, Vec<u8>), String> {
+    let (mode, shape) = mix_variant(variant)?;
+    let (_, text, proof) = peacemaker_isa::kernels::inkling2_mix::emit_module(arch, &shape, mode)?;
     Ok((
         text,
         serde_json::to_vec_pretty(&proof).map_err(|e| e.to_string())?,
@@ -1933,7 +1952,7 @@ fn run() -> Result<(), String> {
     } else {
         match kernel.as_str() {
             "fold_magic" => {
-                if let Some(var) = variant {
+                if let Some(var) = variant.as_deref() {
                     if var != "probe" {
                         return Err("fold_magic supports only variant probe".into());
                     }
@@ -1979,7 +1998,7 @@ fn run() -> Result<(), String> {
             "qwen4_ep_owner_assign_pm" => qwen4_ep_owner_assign(arch)?,
             "qwen4_ep_owner_assign_pinned_pm" => qwen4_ep_owner_assign_pinned(arch)?,
             "argmax_regrid_pm" => argmax_regrid(arch)?,
-            "inkling2_mix_pm" => inkling2_mix(arch)?,
+            "inkling2_mix_pm" => inkling2_mix(arch, variant.as_deref())?,
             "argmax_pair_merge_pm" => argmax_pair_merge(arch)?,
             "topk8_partial_blocks_pm" => topk8_partial_blocks(arch)?,
             "ep_tile_mask_pm" => ep_tile_mask(arch)?,
@@ -2381,10 +2400,11 @@ fn run() -> Result<(), String> {
                 peacemaker_isa::kernels::argmax_regrid_pm::contract(arch, &e),
             )
         } else if kernel == "inkling2_mix_pm" {
-            let e = peacemaker_isa::kernels::inkling2_mix::emit(arch)?;
+            let (mode, shape) = mix_variant(variant.as_deref())?;
+            let e = peacemaker_isa::kernels::inkling2_mix::emit(arch, &shape, mode)?;
             (
-                peacemaker_isa::kernels::inkling2_mix::symbol(arch),
-                peacemaker_isa::kernels::inkling2_mix::contract(arch, &e),
+                peacemaker_isa::kernels::inkling2_mix::symbol(arch, &shape, mode),
+                peacemaker_isa::kernels::inkling2_mix::contract(arch, &e, &shape, mode),
             )
         } else if kernel == "argmax_pair_merge_pm" {
             let e = peacemaker_isa::kernels::argmax_pair_merge_pm::emit(arch)?;
