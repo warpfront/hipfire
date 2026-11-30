@@ -199,27 +199,51 @@ pub fn retained_redline_default(
         && route == Some(RouteSku::Mq2r)
 }
 
+/// The retained-PM4 facts of an Inkling-2-Mini load, computed once from the
+/// loaded bundle (`hipfire_arch_inkling2::retained_facts`), never from a model
+/// or file name.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Inkling2Retained {
+    /// The plain-AR one-row tape is qualified on this load
+    /// (`hipfire_arch_inkling2::retained_default_qualified`: gfx1201 or gfx1100,
+    /// the Mini fixed schedule, the typed-XTS certificate, A8 experts with the
+    /// per-target producer recipe, F16 KV, FA2 attention, and the single
+    /// product switch `PM4_DEFAULT_ON`).
+    pub plain_ar: bool,
+    /// The tapped one-row tape (the DSpark taps captured inside the retained
+    /// body, a separate identity) is qualified on this load's card
+    /// (`hipfire_arch_inkling2::retained_tapped_qualified`): the coexistence
+    /// proof of an attached DSpark drafter with the retained default.
+    pub tapped_dspark: bool,
+}
+
 /// Automatic retained-Redline (PM4) default of Inkling-2-Mini (arch 24, the
-/// frozen one-row decode body). `qualified` is the load's own typed fact
-/// (`hipfire_arch_inkling2::retained_default_qualified`: gfx1201 or gfx1100, the Mini fixed
-/// schedule, the typed-XTS certificate, A8 experts with the per-target producer
-/// recipe, F16 KV, FA2 attention, and the single product switch
-/// `PM4_DEFAULT_ON`); this adds only the topology: one device (PP = TP = EP = 1)
-/// and no drafter. Every other model, tier or fixture stays on `retained_redline_default`.
+/// frozen one-row decode body). `facts` is the load's own typed fact; this
+/// adds only the topology (one device, PP = TP = EP = 1) and the drafter kind.
+/// No drafter: the plain tape. An attached drafter keeps the default only when
+/// the tapped identity is qualified for the card (`facts.tapped_dspark`): on
+/// arch 24 the only drafter the carrier admits is the paired DSpark head
+/// (`AttachedDraft::Other`; every other drafter is refused at admission), whose
+/// one-row rows then run on the tapped tape. Every other model, tier or fixture
+/// stays on `retained_redline_default`.
 pub fn inkling2_redline_default(
     gpu_arch: &str,
     pp: usize,
     tp: usize,
     ep: usize,
     draft: AttachedDraft,
-    qualified: bool,
+    facts: Inkling2Retained,
 ) -> bool {
-    qualified
+    let drafter_ok = match draft {
+        AttachedDraft::None => facts.plain_ar,
+        AttachedDraft::Other => facts.plain_ar && facts.tapped_dspark,
+        AttachedDraft::Dflash | AttachedDraft::NativeMtp => false,
+    };
+    drafter_ok
         && (gpu_arch.eq_ignore_ascii_case("gfx1201") || gpu_arch.eq_ignore_ascii_case("gfx1100"))
         && pp == 1
         && tp == 1
         && ep == 1
-        && draft == AttachedDraft::None
 }
 
 /// On-context (tokens) at or above which dense native MTP arms under `auto`

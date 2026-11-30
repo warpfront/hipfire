@@ -24,6 +24,7 @@ pub mod dflash_state_copy;
 mod dispatch;
 pub mod draft_lane_conv;
 pub mod draft_lane_rows;
+pub mod dspark_tower;
 pub mod e8p_moe_decode;
 pub mod embedding;
 pub mod emu;

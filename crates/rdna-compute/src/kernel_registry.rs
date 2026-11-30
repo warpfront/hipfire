@@ -225,6 +225,48 @@ pub fn entries(arch: &str, extra_flags: &str) -> Result<Vec<KernelEntry>, Regist
                 "indexed_attention_select_scores_rows32_bf16"
             ]
         );
+        // Inkling-2-Mini DSpark draft window (`dspark_tower.rs`).
+        add!(
+            "dspark_tower",
+            crate::dspark_tower::DSPARK_TOWER_HIP_SRC,
+            [
+                "dspark_gemm_o1_u4_x0",
+                "dspark_gemm_o1_u4_x1",
+                "dspark_gemm_o1_u8_x0",
+                "dspark_gemm_o1_u8_x1",
+                "dspark_gemm_o1_u16_x0",
+                "dspark_gemm_o1_u16_x1",
+                "dspark_gemm_o2_u4_x0",
+                "dspark_gemm_o2_u4_x1",
+                "dspark_gemm_o2_u8_x0",
+                "dspark_gemm_o2_u8_x1",
+                "dspark_gemm_o2_u16_x0",
+                "dspark_gemm_o2_u16_x1",
+                "dspark_gemm_o4_u4_x0",
+                "dspark_gemm_o4_u4_x1",
+                "dspark_gemm_o4_u8_x0",
+                "dspark_gemm_o4_u8_x1",
+                "dspark_gemm_o4_u16_x0",
+                "dspark_gemm_o4_u16_x1",
+                "dspark_gemm_o8_u4_x0",
+                "dspark_gemm_o8_u4_x1",
+                "dspark_gemm_o8_u8_x0",
+                "dspark_gemm_o8_u8_x1",
+                "dspark_qk_post",
+                "dspark_add_norm",
+                "dspark_mix_norm",
+                "dspark_tap_ring",
+                "dspark_markov_step",
+                "dspark_fold_o1",
+                "dspark_fold_o2",
+                "dspark_fold_o4",
+                "dspark_fold_o8",
+                "dspark_fold_pack",
+                "dspark_pick_bound",
+                "dspark_pick_cand",
+                "dspark_pick_eval"
+            ]
+        );
     }
 
     // Common Qwen3.5 kernels (historical whole-model precompile set).
@@ -12586,6 +12628,20 @@ mod tests {
                 "{module} must not be a P0 module"
             );
         }
+        // Inkling-2-Mini DSpark draft window (explicit `--spec` route only).
+        const DSPARK_TOWER_ADDED_MODULES: [&str; 1] = ["dspark_tower"];
+        for module in DSPARK_TOWER_ADDED_MODULES {
+            assert!(
+                by_name.contains_key(module),
+                "missing DSpark tower module {module}"
+            );
+            assert!(
+                !expected
+                    .lines()
+                    .any(|l| l.split('\t').next() == Some(module)),
+                "{module} must not be a P0 module"
+            );
+        }
         assert_eq!(
             registry.len(),
             count
@@ -12635,7 +12691,8 @@ mod tests {
                 + ARGMAX_PAIR_MERGE_ADDED_MODULES.len()
                 + TRUNK_REDUCTION_PARTITION_ADDED_MODULES.len()
                 + TOPK8_ROWS_ADDED_MODULES.len()
-                + PACK_FIX_ADDED_MODULES.len(),
+                + PACK_FIX_ADDED_MODULES.len()
+                + DSPARK_TOWER_ADDED_MODULES.len(),
             "unexpected gfx1201 inventory size"
         );
         let default_prefill = by_name

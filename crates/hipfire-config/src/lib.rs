@@ -2092,7 +2092,7 @@ pub static FIELDS: &[ConfigField] = &[
         true,
         false,
         Some("HIPFIRE_MTP_NGRAM_COPY"),
-        "Native Qwen4 MTP n-gram copy lane (verbatim-copy matcher, adaptive take of up to the row-exact verify rows minus one, row-0 confirmation only until the copy source is established, kept on floor-retired requests). on/1 arms it wherever the native Qwen4 n-gram source is armed (triple 5/1/63); off/0 keeps the 5/3/3 pool with row-0 confirmation on every takeover (kill switch); auto (default) arms it for native Qwen4 MTP (arch 16) on gfx1151 and gfx1201 and leaves every other GPU off."
+        "N-gram copy lane (verbatim-copy matcher, triple 5/1/63). Native Qwen4 MTP: adaptive take of up to the row-exact verify rows minus one, row-0 confirmation only until the copy source is established, kept on floor-retired requests; on/1 arms it wherever the native Qwen4 n-gram source is armed; off/0 keeps the 5/3/3 pool with row-0 confirmation on every takeover (kill switch). Inkling-2-Mini (arch 24), explicit route only (--spec mtp / --spec dspark; auto and off speculation never arm it): a copy hit takes the window (up to 8 rows) through the exact batched verify, point-mass proposal law on sampled requests, request-local index; --spec mtp without the DSpark sidecar runs the lane alone (copy-only, mechanism=copy); on/1 arms it, off/0 leaves DSpark-only windows. auto (default) arms Qwen4 on gfx1151 and gfx1201 and Inkling on gfx1201, gfx1100 and gfx1151 (INKLING2_COPY_AUTO_GPUS, per-card kill gate); every other GPU stays off."
     ),
     field!(
         "speculation.mode",
@@ -9188,15 +9188,34 @@ pub fn ngram_mod_triple() -> (usize, usize, usize) {
 }
 /// Arch-aware `(n_match, n_min, n_max)` triple. `5/3/3` is the approved
 /// arch-16 (native Qwen4 MTP) default on gfx1151 and gfx1201; with the copy
-/// lane armed ([`mtp_ngram_copy_enabled_for_arch`]) arch 16 resolves
+/// lane armed ([`mtp_ngram_copy_enabled_for_arch`]) arch 16 and arch 24
+/// (Inkling-2-Mini's explicit speculation route) resolve
 /// [`NGRAM_MOD_COPY_TRIPLE`] instead. Every other family keeps the
-/// production `24/48/64`. A `HIPFIRE_NGRAM_MOD_{N_MATCH,N_MIN,N_MAX}`
-/// override wins per component. Validation stays with the consumer.
+/// production `24/48/64` (which never proposes at a verify width of 8 or
+/// less: `n_min` 48 exceeds the cap, so an arch-24 route without the copy
+/// lane armed offers no n-gram candidate). A
+/// `HIPFIRE_NGRAM_MOD_{N_MATCH,N_MIN,N_MAX}` override wins per component.
+/// Validation stays with the consumer.
 pub fn ngram_mod_triple_for_arch(model_arch: u32, gpu_arch: &str) -> (usize, usize, usize) {
-    if model_arch == 16 && mtp_ngram_copy_enabled_for_arch(model_arch, gpu_arch) {
-        return ngram_mod_copy_triple();
-    }
-    ngram_mod_triple_with_defaults(ngram_mod_default_triple(model_arch, gpu_arch))
+    ngram_mod_triple_resolve_for_arch(
+        model_arch,
+        gpu_arch,
+        mtp_ngram_copy_enabled_for_arch(model_arch, gpu_arch),
+        |name| developer_var(name).ok(),
+    )
+}
+fn ngram_mod_triple_resolve_for_arch(
+    model_arch: u32,
+    gpu_arch: &str,
+    copy_armed: bool,
+    get: impl Fn(&str) -> Option<String>,
+) -> (usize, usize, usize) {
+    let defaults = if copy_lane_declared_arch(model_arch) && copy_armed {
+        NGRAM_MOD_COPY_TRIPLE
+    } else {
+        ngram_mod_default_triple(model_arch, gpu_arch)
+    };
+    ngram_mod_triple_resolve(defaults, get)
 }
 fn ngram_mod_default_triple(model_arch: u32, gpu_arch: &str) -> (usize, usize, usize) {
     if ngram_mod_arch_admitted(model_arch, gpu_arch) {
@@ -9216,19 +9235,33 @@ pub const NGRAM_MOD_COPY_TRIPLE: (usize, usize, usize) = (5, 1, 63);
 pub fn ngram_mod_copy_triple() -> (usize, usize, usize) {
     ngram_mod_triple_with_defaults(NGRAM_MOD_COPY_TRIPLE)
 }
-/// Native Qwen4 MTP n-gram copy lane arming (`speculation.mtp_ngram_copy`,
-/// env override `HIPFIRE_MTP_NGRAM_COPY`). `on`/`1` arms it wherever the
-/// native Qwen4 n-gram source is armed ([`mtp_ngram_enabled_for_arch`]),
-/// `off`/`0` keeps the 5/3/3 pool with row-0 confirmation on every takeover
-/// (the kill switch), and `auto` (the schema default; an unset key also
-/// resolves to `auto`) arms it for native Qwen4 MTP (`model_arch == 16`) on
-/// gfx1151 and gfx1201, the GPUs whose greedy-identity and timing receipts
-/// flipped it; every other GPU stays off until its own receipts say otherwise.
+/// N-gram copy lane arming (`speculation.mtp_ngram_copy`, env override
+/// `HIPFIRE_MTP_NGRAM_COPY`). `on`/`1` arms it wherever the lane exists: the
+/// native Qwen4 n-gram source ([`mtp_ngram_enabled_for_arch`]) and the
+/// Inkling-2-Mini explicit route (`--spec mtp` / `--spec dspark`; `auto` and
+/// `off` speculation never reach it). `off`/`0` keeps the 5/3/3 pool with
+/// row-0 confirmation on every takeover for Qwen4 and DSpark-only windows on
+/// Inkling (the kill switch), and `auto` (the schema default; an unset key
+/// also resolves to `auto`) arms it for native Qwen4 MTP (`model_arch == 16`)
+/// on gfx1151 and gfx1201 and for Inkling (`model_arch == 24`) on
+/// [`INKLING2_COPY_AUTO_GPUS`], the GPUs whose greedy-identity and timing
+/// receipts flipped it; every other GPU stays off until its own receipts say
+/// otherwise.
 pub fn mtp_ngram_copy_enabled_for_arch(model_arch: u32, gpu_arch: &str) -> bool {
     mtp_ngram_copy_enabled_for_arch_value(
         process_value("HIPFIRE_MTP_NGRAM_COPY").as_deref(),
         model_arch,
         gpu_arch,
+    )
+}
+/// Whether `speculation.mtp_ngram_copy` / `HIPFIRE_MTP_NGRAM_COPY` is an
+/// explicit `off`/`0`: the copy lane is disabled on every GPU (the kill
+/// switch). A GPU-blind admission uses it to tell "the lane may arm on some
+/// GPU" from "never".
+pub fn mtp_ngram_copy_off() -> bool {
+    matches!(
+        process_value("HIPFIRE_MTP_NGRAM_COPY").as_deref(),
+        Some("0" | "off")
     )
 }
 fn mtp_ngram_copy_enabled_for_arch_value(
@@ -9242,9 +9275,26 @@ fn mtp_ngram_copy_enabled_for_arch_value(
         _ => copy_lane_arch_admitted(model_arch, gpu_arch),
     }
 }
-/// Native Qwen4 MTP (model arch 16) on the GPUs the copy lane's `auto` arms.
+/// Model families that own an n-gram copy lane: native Qwen4 MTP (16) and the
+/// Inkling-2-Mini explicit speculation route (24).
+fn copy_lane_declared_arch(model_arch: u32) -> bool {
+    matches!(model_arch, 16 | 24)
+}
+/// GPUs on which `auto` arms the Inkling-2-Mini copy lane (`model_arch == 24`):
+/// those whose paired lower-95% served-gain bound against the PM4 AR default
+/// cleared 1.10 on the copy prompt class (`B4-REPORT`, VERDICT §3 experiment
+/// 1). Everywhere else the lane stays opt-in (`speculation.mtp_ngram_copy =
+/// on`).
+pub const INKLING2_COPY_AUTO_GPUS: &[&str] = &["gfx1201", "gfx1100", "gfx1151"];
+/// The GPUs the copy lane's `auto` arms: native Qwen4 MTP (model arch 16) on
+/// gfx1151 and gfx1201, Inkling-2-Mini (model arch 24) on
+/// [`INKLING2_COPY_AUTO_GPUS`].
 fn copy_lane_arch_admitted(model_arch: u32, gpu_arch: &str) -> bool {
-    model_arch == 16 && matches!(gpu_arch, "gfx1151" | "gfx1201")
+    match model_arch {
+        16 => matches!(gpu_arch, "gfx1151" | "gfx1201"),
+        24 => INKLING2_COPY_AUTO_GPUS.contains(&gpu_arch),
+        _ => false,
+    }
 }
 /// Dense Qwen3.5-class DFlash2 verbatim-copy lookup arming
 /// (`speculation.dflash_lookup`, env override `HIPFIRE_DFLASH_LOOKUP`).
@@ -12980,6 +13030,86 @@ mod tests {
             ngram_mod_triple_resolve(NGRAM_MOD_COPY_TRIPLE, none),
             (5, 1, 63)
         );
+    }
+
+    #[test]
+    fn inkling_copy_triple_is_declared_for_arch_24() {
+        let none = |_: &str| None;
+        // The production fallback (24/48/64) has `n_min` 48 above any verify
+        // width of 8 or less: arch 24 without an armed lane never proposes.
+        for gpu in ["gfx1201", "gfx1100", "gfx1151"] {
+            assert_eq!(
+                ngram_mod_triple_resolve_for_arch(24, gpu, false, none),
+                (24, 48, 64),
+                "{gpu}"
+            );
+            // Armed: the explicit copy triple, the same one Qwen4 resolves.
+            assert_eq!(
+                ngram_mod_triple_resolve_for_arch(24, gpu, true, none),
+                NGRAM_MOD_COPY_TRIPLE,
+                "{gpu}"
+            );
+            assert_eq!(
+                ngram_mod_triple_resolve_for_arch(24, gpu, true, none),
+                (5, 1, 63),
+                "{gpu}"
+            );
+            assert_eq!(
+                ngram_mod_triple_resolve_for_arch(16, gpu, true, none),
+                (5, 1, 63),
+                "{gpu}"
+            );
+        }
+        // A family without a copy lane never takes the copy triple.
+        assert_eq!(
+            ngram_mod_triple_resolve_for_arch(5, "gfx1201", true, none),
+            (24, 48, 64)
+        );
+        // The same per-component environment overrides apply.
+        let env = |name: &str| match name {
+            "HIPFIRE_NGRAM_MOD_N_MATCH" => Some("8".to_string()),
+            "HIPFIRE_NGRAM_MOD_N_MIN" => Some("2".to_string()),
+            "HIPFIRE_NGRAM_MOD_N_MAX" => Some("junk".to_string()),
+            _ => None,
+        };
+        assert_eq!(
+            ngram_mod_triple_resolve_for_arch(24, "gfx1201", true, env),
+            (8, 2, 63)
+        );
+        assert_eq!(
+            ngram_mod_triple_resolve_for_arch(24, "gfx1201", false, env),
+            (8, 2, 64)
+        );
+        // The copy lane is a valid proposal source at every verify width the
+        // exact window serves (2..=8 rows): n_min 1 <= caller cap 1..=7.
+        let (n_match, n_min, n_max) = NGRAM_MOD_COPY_TRIPLE;
+        assert!(n_match >= 1 && n_min == 1 && n_max >= 7);
+    }
+
+    #[test]
+    fn inkling_copy_lane_arming_follows_the_declared_gpus() {
+        // `on`/`1` arms every GPU, `off`/`0` none, `auto`/unset exactly the
+        // declared ones (and never an undeclared GPU).
+        for gpu in ["gfx1201", "gfx1100", "gfx1151", "gfx942"] {
+            let declared = INKLING2_COPY_AUTO_GPUS.contains(&gpu);
+            for (raw, expect) in [
+                (Some("on"), true),
+                (Some("1"), true),
+                (Some("off"), false),
+                (Some("0"), false),
+                (Some("auto"), declared),
+                (None, declared),
+            ] {
+                assert_eq!(
+                    mtp_ngram_copy_enabled_for_arch_value(raw, 24, gpu),
+                    expect,
+                    "{raw:?} gpu={gpu}"
+                );
+            }
+        }
+        // Qwen4's admission is unchanged by the Inkling declaration.
+        assert!(mtp_ngram_copy_enabled_for_arch_value(None, 16, "gfx1201"));
+        assert!(!mtp_ngram_copy_enabled_for_arch_value(None, 16, "gfx1100"));
     }
 
     #[test]

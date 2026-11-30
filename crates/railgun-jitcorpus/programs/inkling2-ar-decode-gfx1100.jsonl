@@ -1,0 +1,27 @@
+# checked program list for `railgun-jit-corpus from-cache --program inkling2-ar-decode-gfx1100`: the (symbol, module) node set of the Inkling-2-Mini frozen plain-AR decode body (`enqueue_decode_body`, untapped, F16 KV, A8 dense + A8 experts) on exact gfx1100, 24 distinct nodes / 1504 launches per step
+# pin origin/beta 14b9e97f59, hipx xtx (7900 XTX), census run hipx-j6496 (HIPFIRE_MODULE_LOAD_AUDIT=1, private kernel cache, decode_step_hw::frozen_launch_inventory_is_the_exact_target_set); launch order taken from the observed gfx1151 order run (the two bodies differ only in the gemv and grouped-expert symbol names); split-producer recipe, all hipcc
+# first launch of each distinct node in one frozen eager step, in launch order; `launches` is the node's per-step count, `sha256` the recorded run's loaded object digest (provenance, NOT required of a user's own objects; `native_embedded` nodes name the pinned pm_decode twin image digest)
+{"kind": "kernel", "symbol": "inkling2_embed_qt44_rows", "module": "inkling2_embed", "sha256": "05a6d1743a56460ee0e33f21c529de970784660be851448ff8046906bdbce8eb", "launches": 1}
+{"kind": "kernel", "symbol": "rmsnorm_f32", "module": "rmsnorm", "sha256": "2e3f68b7b5e6ec9c2dcd1a40fb034e9eb7d8341a1267be80bd02c33c6f5f4ca9", "launches": 1}
+{"kind": "kernel", "symbol": "inkling2_fz_mix_norm_rot_split_f32", "module": "inkling2_fuse", "sha256": "999514a85e4c84f584bbd2b145be62d25b1758dbbe89e7282cb18795d58d724c", "launches": 48}
+{"kind": "kernel", "symbol": "gemv_mq4g256v2", "module": "gemv_mq4g256v2_rdna3_mq4v2", "sha256": "30189165f8995537a765867cf897d0413f62e5003f26e66fff2f18794fa8becb", "launches": 289}
+{"kind": "kernel", "symbol": "inkling2_gemm_hilo_f32_r1_gfx11", "module": "inkling2_hilo_gemm_gfx11", "sha256": "61361e5419f905baaee79b85df5099bba4d976b1a0b5eabfbbd20cf59b7003c9", "launches": 104}
+{"kind": "kernel", "symbol": "inkling2_fz_attn_post_decode_f32", "module": "inkling2_fuse_post", "sha256": "a1fe1d2800c3886b5884b15ecea322e4b9a2c79f79196ee8b8bf5c115b9ad1a1", "launches": 48}
+{"kind": "kernel", "symbol": "inkling2_attn_fa2_partial_pos_gfx11", "module": "inkling2_attention_fa2_pos_gfx11", "sha256": "835c3c2a3cedf8d88456822e9ce67e67314dcd372b24e452cb442b5a6fd06619", "launches": 48}
+{"kind": "kernel", "symbol": "inkling2_attn_fa2_merge_pos_gfx11", "module": "inkling2_attention_fa2_pos_gfx11", "sha256": "835c3c2a3cedf8d88456822e9ce67e67314dcd372b24e452cb442b5a6fd06619", "launches": 48}
+{"kind": "kernel", "symbol": "inkling2_fz_gate_rot_f32", "module": "inkling2_fuse_post", "sha256": "a1fe1d2800c3886b5884b15ecea322e4b9a2c79f79196ee8b8bf5c115b9ad1a1", "launches": 48}
+{"kind": "kernel", "symbol": "copy_rows_strided_f32", "module": "copy_rows_strided_f32", "sha256": "8586acd33ee02fe93994e8350d56442358bc0894003706d685ee733b51f785e5", "launches": 26}
+{"kind": "kernel", "symbol": "inkling2_fz_conv_res_f32", "module": "inkling2_fuse_post", "sha256": "a1fe1d2800c3886b5884b15ecea322e4b9a2c79f79196ee8b8bf5c115b9ad1a1", "launches": 96}
+{"kind": "kernel", "symbol": "inkling2_fz_mix_norm_rot_f32", "module": "inkling2_fuse", "sha256": "999514a85e4c84f584bbd2b145be62d25b1758dbbe89e7282cb18795d58d724c", "launches": 121}
+{"kind": "kernel", "symbol": "convert_f32_to_f16", "module": "convert_f32_to_f16", "sha256": "30d2a29861bbc785003f509a144a7bcddf6d3e0e48abab777b0196a0a5679cf8", "launches": 48}
+{"kind": "kernel", "symbol": "gemm_mw16_set_wmma", "module": "gemm_mw16_residual_wmma", "sha256": "241d827fb5bafa53c8506785cb15757490b383ffcd9531190666664c4f6ac106", "launches": 48}
+{"kind": "kernel", "symbol": "ffn_moe_router_topk_f32", "module": "ffn_router_renorm", "sha256": "9342af70fb6906b8cdc6166c3d40e6a4aff5c726f4d616ce0b5287eb37db6aa9", "launches": 48}
+{"kind": "kernel", "symbol": "ink_pf_rotate_awq_slots", "module": "inkling2_gpu_prefill", "sha256": "3cdc04611c222841a0c6f7a7813208231d9f37ff8b49ae800d54a2d7e08b642c", "launches": 48}
+{"kind": "kernel", "symbol": "moe_scatter_fused_k8", "module": "moe_scatter_fused_k8", "sha256": "17855fbd43a6ff79045e960a63a060fe9e9b47facb728c444cf780c53142f873", "launches": 48}
+{"kind": "kernel", "symbol": "quantize_int8_mmq_ds128", "module": "gemm_mq4g256v2_residual_mmq_i8_gfx11", "sha256": "e2853f0ba63b99c98df7abf86ae6354933cfd4158bac7501afdba7bff27e4a50", "launches": 96}
+{"kind": "kernel", "symbol": "moe_grouped_qt44_a8_sym_gfx11_nt2r1", "module": "moe_grouped_qt44_a8_sym_gfx11", "sha256": "9293ebbc463d43800b132b970286b62cf4a82c297fef0ffebd1ccb00697dca9a", "launches": 96}
+{"kind": "kernel", "symbol": "ffn_situ_grouped_f32", "module": "ffn_grouped_activation_pad", "sha256": "7de0c4861b767d2c3d7402e75ff94cac48a3c483965fa42da3e21c34862d189b", "launches": 48}
+{"kind": "kernel", "symbol": "mq_rotate_x", "module": "mq_rotate_x", "sha256": "e346ad5686cfcd36711a330e4930b81e09b3f0c7b634fb07261f1688128f56af", "launches": 49}
+{"kind": "kernel", "symbol": "ffn_moe_combine_f32", "module": "ffn_moe_combine_policy", "sha256": "106d451be5e67c26d0e20bbb3262f07a916faa9a1df38fc6ba01abd11ea9415c", "launches": 48}
+{"kind": "kernel", "symbol": "inkling2_control_up_blend_hilo_gfx11", "module": "inkling2_hilo_gemm_gfx11", "sha256": "61361e5419f905baaee79b85df5099bba4d976b1a0b5eabfbbd20cf59b7003c9", "launches": 48}
+{"kind": "kernel", "symbol": "logit_softcap_f32", "module": "logit_softcap_f32", "sha256": "0a6a0402f28fda7b9055235b0894cfe89b0ff806efec6ec7bcb8b5dee02feb11", "launches": 1}

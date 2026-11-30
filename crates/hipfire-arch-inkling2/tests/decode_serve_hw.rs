@@ -114,7 +114,15 @@ fn load(gpu: &mut Gpu, max_seq: usize) -> Inkling2Bundle {
     let hfq = HfqFile::open(std::path::Path::new(&art)).expect("open artifact");
     let cfg = Inkling2Config::from_metadata_json(&hfq.metadata_json).expect("config");
     let weights = Inkling2Weights::load(&hfq, &cfg).expect("weights");
-    let (gw, gs) = upload(&weights, &cfg, gpu, max_seq).expect("upload");
+    // F16 only: the plane / census oracles below read F16 head planes.
+    let (gw, gs) = upload(
+        &weights,
+        &cfg,
+        gpu,
+        max_seq,
+        hipfire_arch_inkling2::Inkling2KvCodec::F16,
+    )
+    .expect("upload");
     Inkling2Bundle {
         config: cfg,
         weights,
@@ -969,7 +977,14 @@ fn gate3b_served(pm4: bool) {
         }
     }
     let mut gpu = if pm4 { init_gpu_pm4() } else { init_gpu() };
-    let (gw, gs) = upload(&weights, &cfg, &mut gpu, 64).expect("upload");
+    let (gw, gs) = upload(
+        &weights,
+        &cfg,
+        &mut gpu,
+        64,
+        hipfire_arch_inkling2::Inkling2KvCodec::F16,
+    )
+    .expect("upload");
     let mut b = Inkling2Bundle {
         config: cfg,
         weights,
@@ -1258,18 +1273,50 @@ fn admitted_row_and_pm4_default_per_exact_target() {
         gfx1201 || gpu.arch == "gfx1100",
         "the PM4 default is qualified for gfx1201 and gfx1100 only"
     );
+    let facts = hipfire_arch_inkling2::retained_facts(&b, &gpu);
+    let pm4_card = gfx1201 || gpu.arch == "gfx1100";
+    assert_eq!(
+        (facts.plain_ar, facts.tapped_dspark),
+        (pm4_card, pm4_card),
+        "plain and tapped PM4 identities are qualified for gfx1201 and gfx1100 only"
+    );
+    use hipfire_runtime::config::AttachedDraft;
+    for (draft, want) in [
+        (AttachedDraft::None, pm4_card),
+        // The paired DSpark drafter keeps the default on the cards whose
+        // tapped identity is qualified; no other drafter kind does.
+        (AttachedDraft::Other, pm4_card),
+        (AttachedDraft::Dflash, false),
+        (AttachedDraft::NativeMtp, false),
+    ] {
+        assert_eq!(
+            hipfire_runtime::config::inkling2_redline_default(&gpu.arch, 1, 1, 1, draft, facts),
+            want,
+            "the daemon's Inkling-2 PM4 default for drafter {draft:?}"
+        );
+    }
+    // An unqualified tapped identity withholds the default only with a drafter.
+    let mut no_tapped = facts;
+    no_tapped.tapped_dspark = false;
     assert_eq!(
         hipfire_runtime::config::inkling2_redline_default(
             &gpu.arch,
             1,
             1,
             1,
-            hipfire_runtime::config::AttachedDraft::None,
-            hipfire_arch_inkling2::retained_default_qualified(&b, &gpu),
+            AttachedDraft::None,
+            no_tapped
         ),
-        gfx1201 || gpu.arch == "gfx1100",
-        "the daemon's Inkling-2 PM4 default follows the load's qualification"
+        pm4_card
     );
+    assert!(!hipfire_runtime::config::inkling2_redline_default(
+        &gpu.arch,
+        1,
+        1,
+        1,
+        AttachedDraft::Other,
+        no_tapped
+    ));
     assert!(
         !gpu.replay.is_enabled(),
         "an unpinned load must not carry an active retained controller"
@@ -1391,6 +1438,127 @@ fn explicit_pm4_request_on_gfx1151_is_refused_by_name_and_runs_the_graph() {
         "no PM4 step may be reported on gfx11"
     );
     assert_eq!((s.pm4.nodes, s.pm4.recordings), (0, 0));
+    assert!(release_decode_graph(&mut b, &mut gpu));
+    Box::new(b).free_gpu(&mut gpu);
+}
+
+/// The explicit DSpark route's one-row rows through the serving entry
+/// (`forward_plain_ar_gpu_taps`): ten tapped steps, ten plain AR steps, ten
+/// tapped, ... on one load. Each is compared bit for bit (logits, whole
+/// post-state, and for tapped steps the DSpark taps) against the stock decode
+/// of its identity (`forward_decode_gpu_taps` / `forward_decode_gpu`) from the
+/// identical pre-state. Where PM4 is the load's route (gfx1201 / gfx1100 under
+/// `HIPFIRE_REPLAY_BACKEND=redline`) the tapped rows replay their own tape next
+/// to plain AR's; elsewhere (gfx1151, the HIP-graph backend) they run eager,
+/// never a PM4 route. Plain AR keeps its route and its launch census.
+#[test]
+#[ignore = "needs the typed-XTS artifact on a gfx1201 / gfx1100 / gfx1151 card"]
+fn served_tapped_rows_vs_stock_and_plain_ar_unchanged() {
+    use hipfire_arch_inkling2::dspark_body::TAP_ROW;
+    use hipfire_arch_inkling2::{forward_decode_gpu_taps, forward_plain_ar_gpu_taps};
+    let mut gpu = init_gpu_any();
+    let pm4 = pm4_dev_opt_in(&gpu);
+    let max_seq = 600;
+    let mut b = load(&mut gpu, max_seq);
+    admit_row(&b, &gpu).expect("the artifact must be in the admitted row");
+    let toks = tokens(max_seq + 16);
+    prewarm(&mut b, &mut gpu, &toks, max_seq);
+    reset(&mut b, &mut gpu);
+    prefill(&mut b, &mut gpu, &toks[..130]);
+    let dst = gpu
+        .alloc_tensor(&[TAP_ROW], rdna_compute::DType::F32)
+        .unwrap();
+    let mut tapped_steps = 0u64;
+    for (pos, &tok) in toks.iter().enumerate().take(190).skip(130) {
+        let tapped = ((pos - 130) / 10) % 2 == 0;
+        let pre = save_pre(&b, &gpu, pos);
+        gpu.fill_f32(&dst, f32::from_bits(0x7fc1_0001)).unwrap();
+        let l0 = if tapped {
+            forward_decode_gpu_taps(&mut b, &mut gpu, tok, pos, &dst).unwrap()
+        } else {
+            forward_decode_gpu(&mut b, &mut gpu, tok, pos).unwrap()
+        };
+        let p0 = post_state(&b, &gpu, pos, l0);
+        let t0 = gpu.download_raw_bytes(&dst).unwrap();
+        restore(&mut b, &gpu, &pre);
+        gpu.fill_f32(&dst, f32::from_bits(0x7fc1_0002)).unwrap();
+        let mut l1 = Vec::new();
+        let fx0 = memory_effects::snapshot();
+        if tapped {
+            forward_plain_ar_gpu_taps(&mut b, &mut gpu, tok, pos, &mut l1, &dst).unwrap();
+            tapped_steps += 1;
+        } else {
+            forward_plain_ar_gpu(&mut b, &mut gpu, tok, pos, &mut l1).unwrap();
+        }
+        let fx = memory_effects::snapshot().since(fx0);
+        let route = last_route(&b);
+        let p1 = post_state(&b, &gpu, pos, l1);
+        if let Some(d) = compare_post(&p0, &p1) {
+            panic!(
+                "MISMATCH pos {pos} ({}): served vs stock: {d}",
+                route_name(&route)
+            );
+        }
+        if tapped {
+            assert_eq!(
+                gpu.download_raw_bytes(&dst).unwrap(),
+                t0,
+                "pos {pos} ({}): served taps differ from the stock tapped decode",
+                route_name(&route)
+            );
+            match (&route, pm4) {
+                (ServeRoute::Pm4(_), true) | (ServeRoute::Eager(_), false) => {}
+                other => panic!("pos {pos}: tapped step took {other:?} (pm4 load {pm4})"),
+            }
+            if matches!(route, ServeRoute::Pm4(Pm4Route::Replay)) {
+                assert_eq!(
+                    fx.launches, 0,
+                    "pos {pos}: a tapped replay issues no HIP launch"
+                );
+                assert_eq!(
+                    (fx.htod, fx.dtoh, fx.dtod, fx.memset),
+                    (1, 1, 1, 0),
+                    "pos {pos}: tapped replay effects {fx:?}"
+                );
+            }
+        } else if pm4 {
+            assert!(
+                matches!(route, ServeRoute::Pm4(_)),
+                "pos {pos}: plain AR left the PM4 route: {route:?}"
+            );
+            if matches!(route, ServeRoute::Pm4(Pm4Route::Replay)) {
+                assert_eq!(
+                    fx.launches, 0,
+                    "pos {pos}: a plain replay issues no HIP launch"
+                );
+                assert_eq!(
+                    (fx.htod, fx.dtoh, fx.dtod, fx.memset),
+                    (1, 1, 0, 0),
+                    "pos {pos}: plain replay effects {fx:?} (no tap work added)"
+                );
+            }
+        }
+        eprintln!(
+            "  pos {pos:4} {} {:13} bitwise-equal to the stock decode{}",
+            if tapped { "tapped" } else { "plain " },
+            route_name(&route),
+            if tapped { " (taps included)" } else { "" }
+        );
+    }
+    let s = serve_stats(&b).unwrap();
+    assert_eq!(s.counts.tapped_steps, tapped_steps);
+    if pm4 {
+        assert!(s.counts.pm4_replays > 0 && s.pm4.tapped_replays > 0);
+        assert!(s.pm4.tapped_recordings >= 2 && s.pm4.recordings > s.pm4.tapped_recordings);
+        assert!(s.pm4_sticky.is_none() && !s.pm4_quarantined);
+        assert_eq!(s.counts.graph_replays + s.counts.graph_arm_steps, 0);
+    } else {
+        assert_eq!(
+            s.counts.pm4_replays + s.counts.pm4_warm_steps + s.counts.pm4_record_steps,
+            0
+        );
+    }
+    let _ = gpu.free_tensor(dst);
     assert!(release_decode_graph(&mut b, &mut gpu));
     Box::new(b).free_gpu(&mut gpu);
 }

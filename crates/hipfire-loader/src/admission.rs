@@ -3721,6 +3721,12 @@ pub fn admit_source_with_options(
         if pp > 1 {
             carrier.admit_pp_options(pp, draft_path, options)?;
         }
+        // Source-level refusals and any paired sidecar the request names are
+        // settled here, before the resident model is torn down (Inkling-2-Mini:
+        // `--spec mtp` / `--spec dspark` validate `<stem>-dspark.<ext>` against
+        // this trunk; `auto` / `off` open no file). The load re-runs the same
+        // checks before its first allocation.
+        carrier.admit_source(&source, path, draft_path, options)?;
     }
     // Qwen MoE on a discrete card keeps the prior 32768 CLI/config default:
     // automatic context there is not validated against expert placement. On

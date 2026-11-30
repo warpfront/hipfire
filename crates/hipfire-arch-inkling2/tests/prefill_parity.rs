@@ -102,7 +102,7 @@
 
 use hipfire_arch_inkling2::arch_model::{Inkling2Bundle, Inkling2State};
 use hipfire_arch_inkling2::config::Inkling2Config;
-use hipfire_arch_inkling2::gpu::{upload, Inkling2KvMode};
+use hipfire_arch_inkling2::gpu::{upload, Inkling2KvCodec};
 use hipfire_arch_inkling2::weights::Inkling2Weights;
 use hipfire_arch_inkling2::{
     forward_decode_gpu, forward_prefill_gpu_with, forward_token_gpu, forward_token_gpu_trace,
@@ -173,7 +173,15 @@ fn load(gpu: &mut Gpu, c: &Case) -> Inkling2Bundle {
     let hfq = HfqFile::open(std::path::Path::new(&art)).expect("open artifact");
     let cfg = Inkling2Config::from_metadata_json(&hfq.metadata_json).expect("config");
     let weights = Inkling2Weights::load(&hfq, &cfg).expect("weights");
-    let (gw, gs) = upload(&weights, &cfg, gpu, c.max_seq).expect("upload");
+    // F16 only: the plane oracles below read F16 head planes.
+    let (gw, gs) = upload(
+        &weights,
+        &cfg,
+        gpu,
+        c.max_seq,
+        hipfire_arch_inkling2::Inkling2KvCodec::F16,
+    )
+    .expect("upload");
     Inkling2Bundle {
         config: cfg,
         weights,
@@ -223,7 +231,7 @@ fn reset(b: &mut Inkling2Bundle, gpu: &mut Gpu) {
 
 fn snapshot(b: &Inkling2Bundle, gpu: &Gpu, arm: &mut Arm) {
     let gs = b.gpu_state.as_ref().unwrap();
-    let row_bytes = gs.kv_mode.kv_row_bytes(b.config.head_dim);
+    let row_bytes = gs.kv_codec.kv_row_bytes(b.config.head_dim);
     arm.kv_row_bytes = row_bytes;
     for v in 0..gs.k_cache.len() {
         let live = gs.visit_cap[v].min(gs.visit_rows[v]);
@@ -396,24 +404,6 @@ fn f16_bits_max_diff(a: &[u8], b: &[u8]) -> f32 {
         .fold(0.0f32, f32::max)
 }
 
-fn q8_bytes_max_diff(a: &[u8], b: &[u8]) -> f32 {
-    if a.len() != b.len() || a.len() % 136 != 0 {
-        return f32::INFINITY;
-    }
-    let mut worst = 0.0f32;
-    for (x, y) in a.chunks_exact(136).zip(b.chunks_exact(136)) {
-        for g in 0..4 {
-            let sx = half::f16::from_le_bytes([x[g * 34], x[g * 34 + 1]]).to_f32();
-            let sy = half::f16::from_le_bytes([y[g * 34], y[g * 34 + 1]]).to_f32();
-            for l in 0..32 {
-                let vx = sx * (x[g * 34 + 2 + l] as i8 as f32);
-                let vy = sy * (y[g * 34 + 2 + l] as i8 as f32);
-                worst = worst.max((vx - vy).abs());
-            }
-        }
-    }
-    worst
-}
 
 /// Dequantized elementwise max diff of two packed-HFQ4-G128 states via the
 /// canonical qt7 decoder (one 72-byte record per chunk).
@@ -557,9 +547,7 @@ fn report(
     if agree * 100 < n_tok * 95 {
         fails.push(format!("{label}: argmax agreement {agree}/{n_tok}"));
     }
-    let kv_diff = if scalar.kv_row_bytes == 136 {
-        q8_bytes_max_diff
-    } else if scalar.kv_row_bytes == 72 {
+    let kv_diff = if scalar.kv_row_bytes == 72 {
         q4_bytes_max_diff
     } else if scalar.kv_row_bytes == 68 {
         fwht4_bytes_max_diff
@@ -663,7 +651,7 @@ fn force_q4_state(gpu: &mut Gpu, b: &mut Inkling2Bundle) {
     let hd = b.config.head_dim;
     assert_eq!(hd, 128);
     let gs = b.gpu_state.as_mut().unwrap();
-    gs.kv_mode = Inkling2KvMode::Q4;
+    gs.kv_codec = Inkling2KvCodec::Q4;
     // Mirror production (`decode_fa2_admitted` on exact gfx1100): Q4 decode
     // runs the KT64 one-row FA2 route, not the scalar loop.
     gs.attn_fa2 = true;
@@ -683,31 +671,6 @@ fn force_q4_state(gpu: &mut Gpu, b: &mut Inkling2Bundle) {
     gs.kv_bytes = kv_bytes;
 }
 
-/// Crate-internal Q8 bring-up: flip the loaded F16 state to Q8 KV (explicit
-/// opt-in only, no default change) by reallocating every cache plane to
-/// 136-byte Raw records. Mirrors production (`decode_fa2_admitted` on
-/// exact gfx1100): Q8 decode runs the KT64 one-row FA2 route.
-fn force_q8_state(gpu: &mut Gpu, b: &mut Inkling2Bundle) {
-    let hd = b.config.head_dim;
-    assert_eq!(hd, 128);
-    let gs = b.gpu_state.as_mut().unwrap();
-    gs.kv_mode = Inkling2KvMode::Q8;
-    gs.attn_fa2 = true;
-    let mut kv_bytes = 0u64;
-    for planes in gs.k_cache.iter_mut().chain(gs.v_cache.iter_mut()) {
-        for t in planes.iter_mut() {
-            let rows = t.byte_size() / (hd * 2);
-            assert_eq!(rows * hd * 2, t.byte_size());
-            let new = gpu
-                .alloc_tensor(&[rows * 136], DType::Q8_0)
-                .expect("q8 plane");
-            kv_bytes += new.byte_size() as u64;
-            let old = std::mem::replace(t, new);
-            gpu.free_tensor(old).expect("free f16 plane");
-        }
-    }
-    gs.kv_bytes = kv_bytes;
-}
 
 /// [`setup`] on the crate-internal Q4 state.
 fn setup_q4(c: &Case) -> (Gpu, Inkling2Bundle, Vec<u32>, Arm, Vec<u32>) {
@@ -715,7 +678,7 @@ fn setup_q4(c: &Case) -> (Gpu, Inkling2Bundle, Vec<u32>, Arm, Vec<u32>) {
     let mut b = load(&mut gpu, c);
     assert_eq!(gpu.arch, "gfx1100");
     force_q4_state(&mut gpu, &mut b);
-    assert_eq!(b.gpu_state.as_ref().unwrap().kv_mode, Inkling2KvMode::Q4);
+    assert_eq!(b.gpu_state.as_ref().unwrap().kv_codec, Inkling2KvCodec::Q4);
     let (toks, scalar, cont) = finish_setup(c, &mut gpu, &mut b);
     (gpu, b, toks, scalar, cont)
 }
@@ -727,7 +690,7 @@ fn force_fwht4_state(gpu: &mut Gpu, b: &mut Inkling2Bundle) {
     let hd = b.config.head_dim;
     assert_eq!(hd, 128);
     let gs = b.gpu_state.as_mut().unwrap();
-    gs.kv_mode = Inkling2KvMode::Fwht4Lloyd4;
+    gs.kv_codec = Inkling2KvCodec::Fwht4Lloyd4;
     gs.attn_fa2 = false;
     let mut kv_bytes = 0u64;
     for planes in gs.k_cache.iter_mut().chain(gs.v_cache.iter_mut()) {
@@ -752,8 +715,8 @@ fn setup_fwht4(c: &Case) -> (Gpu, Inkling2Bundle, Vec<u32>, Arm, Vec<u32>) {
     assert_eq!(gpu.arch, "gfx1100");
     force_fwht4_state(&mut gpu, &mut b);
     assert_eq!(
-        b.gpu_state.as_ref().unwrap().kv_mode,
-        Inkling2KvMode::Fwht4Lloyd4
+        b.gpu_state.as_ref().unwrap().kv_codec,
+        Inkling2KvCodec::Fwht4Lloyd4
     );
     let (toks, scalar, cont) = finish_setup(c, &mut gpu, &mut b);
     (gpu, b, toks, scalar, cont)
@@ -1017,81 +980,18 @@ fn blocked_prefill_oracle_rungs() {
 }
 
 #[test]
-#[ignore = "needs exact gfx1100, HIPFIRE_INKLING2_KV_MODE=q8, and the typed-XTS artifact"]
-fn blocked_prefill_q8_oracle_rungs() {
-    let c = &RUNGS;
-    let (mut gpu, mut b, toks, scalar, cont) = setup(c);
-    assert_eq!(gpu.arch, "gfx1100");
-    assert_eq!(b.gpu_state.as_ref().unwrap().kv_mode, Inkling2KvMode::Q8);
-    let mut fails = Vec::new();
-    row_exact(
-        &mut b,
-        &mut gpu,
-        c,
-        &toks,
-        &cont,
-        &scalar,
-        EXACT_BLOCK,
-        0,
-        &mut fails,
-    );
-    let (_, grouped, _) = arm(
-        &mut b,
-        &mut gpu,
-        c,
-        &toks,
-        &cont,
-        &scalar,
-        ("grouped-only", only(false, true, false), 200, 0),
-        0.99,
-        0.995,
-    );
-    let mut blocked512: Option<Arm> = None;
-    for (block, split) in [(512, 0), (1024, SPLIT), (2048, SPLIT)] {
-        let label = format!("q8-blocked/{block}");
-        let (blk, rows, arm_fails) = arm(
-            &mut b,
-            &mut gpu,
-            c,
-            &toks,
-            &cont,
-            &scalar,
-            ("blocked", PrefillMode::BLOCKED, block, split),
-            0.99,
-            0.995,
-        );
-        fails.extend(arm_fails);
-        let r_ref: Vec<f64> = grouped.iter().map(|x| x.0).collect();
-        envelope(c, &label, &rows, &r_ref, &grouped, false, &mut fails);
-        match blocked512.as_ref() {
-            None => blocked512 = Some(blk),
-            Some(b512) => match exact_mismatch(c, b512, &blk) {
-                None => eprintln!("  {label}: BITWISE equal to q8-blocked/512"),
-                Some(m) => eprintln!("  {label}: differs from q8-blocked/512: {m}"),
-            },
-        }
-    }
-    finish(gpu, b, fails);
-}
-
-#[test]
 #[ignore = "needs exact gfx1100, crate-internal Q4 state, and the typed-XTS artifact"]
 fn blocked_prefill_q4_oracle_rungs() {
     let c = &RUNGS;
     let (mut gpu, mut b, toks, scalar, cont) = setup_q4(c);
     assert_eq!(gpu.arch, "gfx1100");
-    assert_eq!(b.gpu_state.as_ref().unwrap().kv_mode, Inkling2KvMode::Q4);
+    assert_eq!(
+        b.gpu_state.as_ref().unwrap().kv_codec,
+        Inkling2KvCodec::Q4
+    );
     let mut fails = Vec::new();
     row_exact(
-        &mut b,
-        &mut gpu,
-        c,
-        &toks,
-        &cont,
-        &scalar,
-        EXACT_BLOCK,
-        0,
-        &mut fails,
+        &mut b, &mut gpu, c, &toks, &cont, &scalar, EXACT_BLOCK, 0, &mut fails,
     );
     // Single-site references under Q4 (ungated): attn-only isolates the
     // blocked FA2 kernel, gemm-only the dense GEMMs, grouped-only the routed
@@ -1237,94 +1137,6 @@ fn q4_decode_route_parity() {
     eprintln!("q4 decode route: PASS");
 }
 
-/// Q8 decode trajectory through the new KT64 one-row FA2 route
-/// ([`forward_decode_gpu`]) against the scalar loop ([`forward_token_gpu`]):
-/// same 64-row scalar prefix, then 8 decode steps each way. Tags/cursors
-/// must match exactly; per-step logits use the oracle's correlation/KL lens
-/// (the blocked epilogue legitimately differs from the scalar one, as in
-/// prefill, so the trajectory must stay in the accepted class rather than
-/// match bitwise).
-#[test]
-#[ignore = "needs exact gfx1100, HIPFIRE_INKLING2_KV_MODE=q8, and the typed-XTS artifact"]
-fn q8_decode_route_parity() {
-    let c = &ORIGINAL;
-    let art = std::env::var("INKLING2_MQ4").expect("set INKLING2_MQ4 to the typed-XTS .hfq");
-    assert!(
-        std::path::Path::new(&art).exists(),
-        "missing artifact {art}"
-    );
-    let mut gpu = Gpu::init().expect("gpu init");
-    assert_eq!(gpu.arch, "gfx1100");
-    let mut b = load(&mut gpu, c);
-    force_q8_state(&mut gpu, &mut b);
-    assert_eq!(b.gpu_state.as_ref().unwrap().kv_mode, Inkling2KvMode::Q8);
-    // Mirror production (`decode_fa2_admitted` on exact gfx1100): Q8 decode
-    // runs the KT64 one-row FA2 route, not the scalar loop.
-    b.gpu_state.as_mut().unwrap().attn_fa2 = true;
-    assert!(b.gpu_state.as_ref().unwrap().attn_fa2);
-    let toks = tokens(c);
-    let (prefix, steps) = (64usize, 8usize);
-    assert!(c.n_tok > prefix + steps);
-    // Arm A: scalar loop throughout.
-    reset(&mut b, &mut gpu);
-    for (pos, &t) in toks[..prefix].iter().enumerate() {
-        forward_token_gpu(&mut b, &mut gpu, t, pos).expect("prefix");
-    }
-    let mut dec_a = Vec::new();
-    for d in 0..steps {
-        let l = forward_token_gpu(&mut b, &mut gpu, toks[prefix + d], prefix + d)
-            .expect("scalar decode");
-        dec_a.push(l);
-    }
-    let mut end_a = Arm::default();
-    snapshot(&b, &gpu, &mut end_a);
-    // Arm B: the one-row blocked FA2 body for the decode steps.
-    reset(&mut b, &mut gpu);
-    for (pos, &t) in toks[..prefix].iter().enumerate() {
-        forward_token_gpu(&mut b, &mut gpu, t, pos).expect("prefix");
-    }
-    let mut dec_b = Vec::new();
-    for d in 0..steps {
-        let l =
-            forward_decode_gpu(&mut b, &mut gpu, toks[prefix + d], prefix + d).expect("fa2 decode");
-        dec_b.push(l);
-    }
-    let mut end_b = Arm::default();
-    snapshot(&b, &gpu, &mut end_b);
-    assert_eq!(end_a.tags, end_b.tags, "end tags differ");
-    assert_eq!(end_a.caps, end_b.caps, "end caps differ");
-    assert_eq!(end_a.seq_pos, end_b.seq_pos, "end seq_pos differs");
-    let mut fails = Vec::new();
-    for (d, (s, g)) in dec_a.iter().zip(&dec_b).enumerate() {
-        let (r, k) = (pearson(s, g), kl(s, g));
-        let am = argmax(s) == argmax(g);
-        eprintln!(
-            "  q8 decode {d}: r={r:.7} KL={k:.3e} max|d|={:.3e} argmax {}",
-            max_abs(s, g),
-            if am { "=" } else { "DIFF" }
-        );
-        if !g.iter().all(|v| v.is_finite()) || r.is_nan() || r < 0.90 {
-            fails.push(format!("q8 decode {d}: r {r} (floor 0.90, finite)"));
-        }
-    }
-    let agree = dec_a
-        .iter()
-        .zip(&dec_b)
-        .filter(|(a, b)| argmax(a) == argmax(b))
-        .count();
-    eprintln!("  q8 decode argmax agreement {agree}/{steps}");
-    if agree * 100 < steps * 95 {
-        fails.push(format!("q8 decode argmax agreement {agree}/{steps}"));
-    }
-    assert!(fails.is_empty(), "q8 decode route: {}", fails.join("; "));
-    if let Some(gw) = b.gpu_weights.take() {
-        gw.free_gpu(&mut gpu);
-    }
-    if let Some(gs) = b.gpu_state.take() {
-        gs.free_gpu(&mut gpu);
-    }
-    eprintln!("q8 decode route: PASS");
-}
 
 /// FWHT4 decode trajectory through the new KT64 one-row FA2 route
 /// ([`forward_decode_gpu`]) against the scalar loop ([`forward_token_gpu`]):
@@ -1422,8 +1234,8 @@ fn blocked_prefill_fwht4_oracle_rungs() {
     let (mut gpu, mut b, toks, scalar, cont) = setup_fwht4(c);
     assert_eq!(gpu.arch, "gfx1100");
     assert_eq!(
-        b.gpu_state.as_ref().unwrap().kv_mode,
-        Inkling2KvMode::Fwht4Lloyd4
+        b.gpu_state.as_ref().unwrap().kv_codec,
+        Inkling2KvCodec::Fwht4Lloyd4
     );
     let mut fails = Vec::new();
     row_exact(

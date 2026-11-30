@@ -27,7 +27,7 @@
 //!   cargo test -p rdna-compute --release --test inkling2_attn_prefill_hw -- --ignored --nocapture --test-threads=1
 
 use rdna_compute::inkling2_attention::{
-    inkling2_attn_fa2_splits, Fa2Bias, INKLING2_ATTN_MAX_SPLITS,
+    inkling2_attn_fa2_long_splits, inkling2_attn_fa2_splits, Fa2Bias, INKLING2_ATTN_MAX_SPLITS,
 };
 use rdna_compute::inkling2_attention_prefill::Inkling2PrefillAttn;
 use rdna_compute::{DType, Gpu, GpuTensor};
@@ -1375,7 +1375,7 @@ fn prefill_fa2_beats_row_exact_gfx11() {
                     &oacc,
                     &ctrl_out,
                     n_kv,
-                    inkling2_attn_fa2_splits(n_kv),
+                    inkling2_attn_fa2_splits(n_kv, inkling2_attn_fa2_long_splits(&g.arch_caps)),
                 )
                 .unwrap();
                 temps.extend([d_slots, d_dists, bias]);

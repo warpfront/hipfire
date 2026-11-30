@@ -109,7 +109,14 @@ fn kaden_sequence_no_panic() {
         Gpu::init().expect("gpu init")
     };
     // Same session/pool for all three, like one daemon serving in order.
-    let (gw, gs) = upload(&weights, &cfg, &mut gpu, 4608).expect("gpu upload");
+    let (gw, gs) = upload(
+        &weights,
+        &cfg,
+        &mut gpu,
+        4608,
+        hipfire_arch_inkling2::Inkling2KvCodec::F16,
+    )
+    .expect("gpu upload");
     let mut bundle = make_bundle(cfg, weights, gw, gs);
     for (i, n) in [128usize, 128, 4096].iter().enumerate() {
         reset(&mut bundle, &mut gpu);
@@ -152,7 +159,14 @@ fn single_4096_no_panic() {
         ensure_home();
         Gpu::init().expect("gpu init")
     };
-    let (gw, gs) = upload(&weights, &cfg, &mut gpu, 4608).expect("gpu upload");
+    let (gw, gs) = upload(
+        &weights,
+        &cfg,
+        &mut gpu,
+        4608,
+        hipfire_arch_inkling2::Inkling2KvCodec::F16,
+    )
+    .expect("gpu upload");
     let mut bundle = make_bundle(cfg, weights, gw, gs);
     reset(&mut bundle, &mut gpu);
     let prompt = make_prompt(4096, vocab);
@@ -187,7 +201,14 @@ fn prefix_views_keep_loop_parity_128() {
         ensure_home();
         Gpu::init().expect("gpu init")
     };
-    let (gw, gs) = upload(&weights, &cfg, &mut gpu, 1024).expect("gpu upload");
+    let (gw, gs) = upload(
+        &weights,
+        &cfg,
+        &mut gpu,
+        1024,
+        hipfire_arch_inkling2::Inkling2KvCodec::F16,
+    )
+    .expect("gpu upload");
     let mut bundle = make_bundle(cfg, weights, gw, gs);
     let mut runs: Vec<Vec<f32>> = Vec::new();
     for _ in 0..2 {

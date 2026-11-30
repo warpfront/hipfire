@@ -27,7 +27,8 @@
 
 use crate::arch_model::Inkling2Bundle;
 use crate::config::Inkling2Config;
-use crate::gpu::{Inkling2GpuState, Inkling2GpuWeights, Inkling2KvMode};
+use crate::dspark_body::{TAP_ROW, TAP_VISITS};
+use crate::gpu::{Inkling2GpuState, Inkling2GpuWeights, Inkling2KvCodec};
 use crate::gpu_forward::ensure_kernels;
 use crate::gpu_prefill::{
     check_pre_block_tags, ensure_pf_kernels, frozen_copy, frozen_head, frozen_scope_enter,
@@ -36,7 +37,9 @@ use crate::gpu_prefill::{
 };
 use hipfire_dispatch::pipeline::PrefillActTier;
 use hipfire_runtime::llama::weight_gemv;
-use rdna_compute::inkling2_attention::{inkling2_attn_fa2_splits, INKLING2_ATTN_MAX_SPLITS};
+use rdna_compute::inkling2_attention::{
+    inkling2_attn_fa2_long_splits, inkling2_attn_fa2_splits, INKLING2_ATTN_MAX_SPLITS,
+};
 use rdna_compute::inkling2_fuse_row::FZ_ROUTE_MAX_K;
 use rdna_compute::{DType, Gpu, GpuTensor};
 use std::cell::RefCell;
@@ -50,12 +53,14 @@ pub const MAX_VISITS: usize = 48;
 
 /// Revision of the position-ABI / split policy / bank layout this body bakes;
 /// bump on any change a recorded tape would not survive. 2: the attention
-/// epilogue binds the load's read-only τ table.
-pub const DECODE_ABI_REV: u32 = 2;
+/// epilogue binds the load's read-only τ table. 3: past 8192 keys the FA2
+/// split count is the card's long-context count (32 on gfx1100 / gfx1151).
+pub const DECODE_ABI_REV: u32 = 3;
 
 /// Key-count cuts of the buckets (inclusive upper bounds); `max_seq` is
 /// appended as the final bound and every cut is clipped to it. Past 8192 every
-/// visit's split cap is the same fixed recipe, so one band covers the rest.
+/// visit's split cap is the card's fixed long-context count, so one band
+/// covers the rest.
 const BUCKET_CUTS: [usize; 5] = [128, 192, 2048, 4096, 8192];
 
 /// Bytes of the leading position word of the staged input record.
@@ -291,8 +296,13 @@ pub struct DecodeBucket {
     pub split_cap: [u16; MAX_VISITS],
 }
 
-/// All buckets of a load: cuts clipped to `max_seq`, deduplicated.
-fn build_buckets(max_seq: usize, visit_rows: &[usize]) -> Result<Vec<DecodeBucket>, String> {
+/// All buckets of a load: cuts clipped to `max_seq`, deduplicated. `long` is
+/// the arch's split cap for the long band (above `INKLING2_ATTN_LONG_FROM`).
+fn build_buckets(
+    max_seq: usize,
+    visit_rows: &[usize],
+    long: usize,
+) -> Result<Vec<DecodeBucket>, String> {
     let limit = max_seq;
     if limit == 0 {
         return Err("inkling2 decode: no executable position".into());
@@ -314,7 +324,7 @@ fn build_buckets(max_seq: usize, visit_rows: &[usize]) -> Result<Vec<DecodeBucke
                 Some(r) => r.1,
                 None => {
                     let c = (lo..=hi)
-                        .map(|n| inkling2_attn_fa2_splits(n.min(ring)))
+                        .map(|n| inkling2_attn_fa2_splits(n.min(ring), long))
                         .max()
                         .unwrap_or(0);
                     if c == 0 || c > INKLING2_ATTN_MAX_SPLITS {
@@ -348,12 +358,21 @@ pub struct DeviceIdentity {
 pub struct DecodeRecipe {
     pub arch_id: u32,
     pub abi_rev: u32,
+    /// The load's KV codec is F16 (`false`: the shared Q8_0 plane, whose body
+    /// adds the two Q8 row writers per visit and reads through the `_q8` FA2
+    /// kernels). Part of the key, so a tape recorded on one codec never
+    /// replays on the other.
     pub kv_f16: bool,
     pub dense_tier: u8,
     pub expert_tier: u8,
     pub attn_fa2: bool,
     pub fused_producer: bool,
     pub route_row: bool,
+    /// The tapped one-row identity: the body also copies the DSpark taps (the
+    /// streams entering visits 5 / 23 / 41 and the final normalized hidden)
+    /// into the arena's fixed tap row. A different tape from the untapped one
+    /// (four more launches), never selected for plain AR.
+    pub taps: bool,
 }
 
 /// Capacity half of the key.
@@ -553,6 +572,9 @@ pub struct DecodeArena {
     recipe: DecodeRecipe,
     load_generation: u64,
     vis_capacity: usize,
+    /// `[TAP_ROW]` F32 tap row the tapped body writes (allocated on the first
+    /// tapped step, [`ensure_decode_taps`]; stable for the arena's life).
+    taps: Option<GpuTensor>,
 }
 
 /// Entries of the three block banks of a schedule over `cfg`'s loop geometry.
@@ -617,7 +639,7 @@ impl DecodeArena {
         gs: &Inkling2GpuState,
         embed_row_bytes: usize,
     ) -> Result<Self, String> {
-        if gs.kv_mode != Inkling2KvMode::F16 {
+        if gs.kv_codec != Inkling2KvCodec::F16 {
             return Err("inkling2 decode: the frozen body requires F16 KV".into());
         }
         let e = cfg.n_embd;
@@ -633,7 +655,11 @@ impl DecodeArena {
             ));
         }
         let schedule = Arc::new(DecodeSchedule::build(cfg, &gs.visit_rows)?);
-        let buckets = build_buckets(gs.max_seq, &gs.visit_rows)?;
+        let buckets = build_buckets(
+            gs.max_seq,
+            &gs.visit_rows,
+            inkling2_attn_fa2_long_splits(&gpu.arch_caps),
+        )?;
         let (n_pre, n_prev, n_cur) = (
             schedule.n_pre as usize,
             schedule.n_prev as usize,
@@ -660,12 +686,13 @@ impl DecodeArena {
         let recipe = DecodeRecipe {
             arch_id: crate::config::ARCH_ID as u32,
             abi_rev: DECODE_ABI_REV,
-            kv_f16: gs.kv_mode == Inkling2KvMode::F16,
+            kv_f16: gs.kv_codec == Inkling2KvCodec::F16,
             dense_tier: tier_code(routes.dense),
             expert_tier: tier_code(routes.experts),
             attn_fa2: gs.attn_fa2,
             fused_producer: fused_producer_selected(gpu, routes),
             route_row: route_row_selected(gpu, cfg, routes),
+            taps: false,
         };
         let vis_cap = v.vis.buf.size();
         Ok(Self {
@@ -697,6 +724,7 @@ impl DecodeArena {
             recipe,
             load_generation: NEXT_LOAD_GENERATION.fetch_add(1, Ordering::Relaxed),
             vis_capacity: vis_cap,
+            taps: None,
         })
     }
 
@@ -902,7 +930,15 @@ impl DecodeArena {
 
     /// Release the allocation (the views alias it and die with the arena).
     pub fn free(self, gpu: &mut Gpu) {
+        if let Some(t) = self.taps {
+            let _ = gpu.free_tensor(t);
+        }
         let _ = gpu.free_tensor(self.slab);
+    }
+
+    /// The tap row of the tapped body (`None` until the first tapped step).
+    pub fn taps(&self) -> Option<&GpuTensor> {
+        self.taps.as_ref()
     }
 }
 
@@ -950,6 +986,26 @@ pub fn ensure_decode_arena(gpu: &mut Gpu, bundle: &mut Inkling2Bundle) -> Result
     Ok(())
 }
 
+/// Allocate the load's tap row (idempotent): the fixed destination the tapped
+/// one-row body copies its DSpark taps to, so a retained tape can name it.
+/// Plain AR never calls this (the plain arena is unchanged). Needs the arena
+/// ([`ensure_decode_arena`]).
+pub fn ensure_decode_taps(gpu: &mut Gpu, bundle: &mut Inkling2Bundle) -> Result<(), String> {
+    let arena = bundle
+        .gpu_state
+        .as_mut()
+        .and_then(|s| s.decode_arena.as_mut())
+        .ok_or("inkling2 decode taps: this load has no decode arena (ensure_decode_arena)")?;
+    if arena.taps.is_some() {
+        return Ok(());
+    }
+    let t = gpu
+        .alloc_tensor(&[TAP_ROW], DType::F32)
+        .map_err(|e| format!("inkling2 decode taps: tap row alloc: {e:?}"))?;
+    arena.taps = Some(t);
+    Ok(())
+}
+
 // ---------------------------------------------------------------------------
 // plan / stage / enqueue / finish
 // ---------------------------------------------------------------------------
@@ -962,6 +1018,18 @@ pub fn plan_decode_step(
     bundle: &Inkling2Bundle,
     gpu: &Gpu,
     pos: usize,
+) -> Result<DecodeStepPlan, String> {
+    plan_decode_step_with(bundle, gpu, pos, false)
+}
+
+/// [`plan_decode_step`] for the tapped identity (`taps == true`): the same
+/// validation, the key carries `recipe.taps`, and the load's tap row must
+/// exist ([`ensure_decode_taps`]).
+pub fn plan_decode_step_with(
+    bundle: &Inkling2Bundle,
+    gpu: &Gpu,
+    pos: usize,
+    taps: bool,
 ) -> Result<DecodeStepPlan, String> {
     let gs = bundle
         .gpu_state
@@ -1013,6 +1081,12 @@ pub fn plan_decode_step(
         .filter(|b| b.lo <= n_full)
         .ok_or_else(|| format!("inkling2 decode: no bucket for {n_full} keys"))?;
     let mut recipe = arena.recipe;
+    if taps && arena.taps.is_none() {
+        return Err(
+            "inkling2 decode: a tapped plan needs the load's tap row (ensure_decode_taps)".into(),
+        );
+    }
+    recipe.taps = taps;
     recipe.fused_producer = fused_producer_selected(gpu, gs.prefill_routes);
     recipe.route_row = route_row_selected(gpu, &bundle.config, gs.prefill_routes);
     Ok(DecodeStepPlan {
@@ -1093,9 +1167,21 @@ fn run_body(
     {
         return Err("inkling2 decode: stale step plan for this arena".into());
     }
+    let taps = if k.recipe.taps {
+        Some(
+            arena
+                .taps
+                .as_ref()
+                .ok_or("inkling2 decode: a tapped plan without the load's tap row")?,
+        )
+    } else {
+        None
+    };
     let routes = state.prefill_routes;
     let scope = frozen_scope_enter(gpu, routes);
-    let r = body(gpu, cfg, weights, state, arena, &k.bucket, routes, trace);
+    let r = body(
+        gpu, cfg, weights, state, arena, &k.bucket, routes, taps, trace,
+    );
     frozen_scope_exit(gpu, scope);
     r
 }
@@ -1109,6 +1195,7 @@ fn body(
     arena: &DecodeArena,
     bucket: &DecodeBucket,
     routes: crate::gpu_prefill::PrefillRoutes,
+    taps: Option<&GpuTensor>,
     mut trace: Option<&mut Vec<Vec<f32>>>,
 ) -> Result<(), String> {
     let e = cfg.n_embd;
@@ -1149,6 +1236,13 @@ fn body(
         let vi = d.visit as usize;
         for c in &d.before {
             frozen_copy(gpu, arena.slot(c.src), arena.slot(c.dst), e)?;
+        }
+        // Tap seam: the stream entering a tap visit (after the visit's bank
+        // copies), into the fixed tap row. Only the tapped identity runs it.
+        if let Some(t) = taps {
+            if let Some(slot) = TAP_VISITS[..3].iter().position(|&v| v == vi) {
+                tap_slot_copy(gpu, &arena.x[d.x_in as usize], t, slot, e)?;
+            }
         }
         let f = FrozenVisit {
             pos: &arena.pos,
@@ -1202,7 +1296,12 @@ fn body(
         &arena.x[arena.schedule.x_final as usize],
         &arena.hidden,
         &arena.logits,
-    )
+    )?;
+    // The fourth tap: the final normalized hidden the head just produced.
+    if let Some(t) = taps {
+        tap_slot_copy(gpu, &arena.hidden, t, 3, e)?;
+    }
+    Ok(())
 }
 
 /// Complete a step: read the unpadded logits back (the ONE D2H) and only then
@@ -1241,6 +1340,57 @@ pub fn finish_decode_step(
     Ok(())
 }
 
+/// One tap row of the tapped body: `src [e]` into slot `slot` of the tap row
+/// (the stock bank-copy kernel, the launch the retained tape records).
+fn tap_slot_copy(
+    gpu: &mut Gpu,
+    src: &GpuTensor,
+    taps: &GpuTensor,
+    slot: usize,
+    e: usize,
+) -> Result<(), String> {
+    if TAP_ROW != 4 * e {
+        return Err(format!("inkling2 decode taps: n_embd {e} != tap width"));
+    }
+    let dst = GpuTensor {
+        buf: taps.buf.byte_view(slot * e * 4, e * 4),
+        shape: vec![e],
+        dtype: DType::F32,
+    };
+    frozen_copy(gpu, src, &dst, e)
+}
+
+/// Refuse a tap destination the copy-out could not fill: an F32 tensor of at
+/// least `[TAP_ROW]` words. Checked before a step is submitted, so a bad
+/// destination never leaves a committed step without its taps.
+pub fn check_taps_dst(dst: &GpuTensor) -> Result<(), String> {
+    if dst.dtype != DType::F32 || dst.buf.size() < TAP_ROW * 4 {
+        return Err(format!(
+            "inkling2 decode taps: need an F32 destination of {TAP_ROW} words"
+        ));
+    }
+    Ok(())
+}
+
+/// Copy the load's tap row (just written by a tapped step) into the caller's
+/// `[TAP_ROW]` F32 destination. Outside any tape: the caller's address is not
+/// stable, so the retained tape names only the arena's own row.
+pub fn copy_decode_taps_out(
+    gpu: &mut Gpu,
+    bundle: &Inkling2Bundle,
+    dst: &GpuTensor,
+) -> Result<(), String> {
+    check_taps_dst(dst)?;
+    let src = bundle
+        .gpu_state
+        .as_ref()
+        .and_then(|s| s.decode_arena.as_ref())
+        .and_then(DecodeArena::taps)
+        .ok_or("inkling2 decode taps: no tap row")?;
+    gpu.memcpy_dtod_auto(&dst.buf, &src.buf, TAP_ROW * 4)
+        .map_err(|e| format!("inkling2 decode taps: copy out: {e:?}"))
+}
+
 /// The frozen eager decode: plan, stage, enqueue, finish on the ordinary
 /// stream. Bitwise the incumbent [`crate::forward_decode_gpu`] (the oracle),
 /// with its logits written into the caller's reusable `Vec`. Creates the load's
@@ -1252,8 +1402,41 @@ pub fn forward_decode_frozen(
     pos: usize,
     logits: &mut Vec<f32>,
 ) -> Result<(), String> {
+    forward_decode_frozen_impl(bundle, gpu, token_id, pos, logits, false)
+}
+
+/// [`forward_decode_frozen`] of the tapped identity: the same step with the
+/// DSpark taps captured into the load's tap row ([`ensure_decode_taps`]
+/// first) and then copied into `taps` (`[TAP_ROW]` F32). Bitwise the stock
+/// tapped one-row decode ([`crate::forward_decode_gpu_taps`]), logits and taps.
+pub fn forward_decode_frozen_taps(
+    bundle: &mut Inkling2Bundle,
+    gpu: &mut Gpu,
+    token_id: u32,
+    pos: usize,
+    logits: &mut Vec<f32>,
+    taps: &GpuTensor,
+) -> Result<(), String> {
+    check_taps_dst(taps)?;
+    forward_decode_frozen_impl(bundle, gpu, token_id, pos, logits, true)?;
+    copy_decode_taps_out(gpu, bundle, taps)
+}
+
+/// The frozen eager step of either identity; the tap row is left in the
+/// arena (no copy out).
+pub(crate) fn forward_decode_frozen_impl(
+    bundle: &mut Inkling2Bundle,
+    gpu: &mut Gpu,
+    token_id: u32,
+    pos: usize,
+    logits: &mut Vec<f32>,
+    tapped: bool,
+) -> Result<(), String> {
     ensure_decode_arena(gpu, bundle)?;
-    let plan = plan_decode_step(bundle, gpu, pos)?;
+    if tapped {
+        ensure_decode_taps(gpu, bundle)?;
+    }
+    let plan = plan_decode_step_with(bundle, gpu, pos, tapped)?;
     let pos32 = u32::try_from(pos).map_err(|_| "inkling2 decode: pos exceeds u32".to_string())?;
     let cfg = &bundle.config;
     let gw = bundle
@@ -1357,7 +1540,8 @@ mod tests {
 
     /// Buckets: cuts at 128 / 192 / 2048 / 4096 clipped to the position limit,
     /// the limit as the final bound; per-visit FA2 grid width from the actual
-    /// split rule (SWA clamps at the ring).
+    /// split rule (SWA clamps at the ring). The band above 8192 uses the
+    /// arch's long split cap (32 here) on full visits; SWA stays at its ring cap.
     #[test]
     fn buckets_follow_the_split_rule() {
         let c = cfg();
@@ -1368,7 +1552,7 @@ mod tests {
         let full = (0..48)
             .find(|&v| !c.swa_layers[c.loop_cfg.layer_phys(v)])
             .unwrap();
-        let b = build_buckets(8192, &r).unwrap();
+        let b = build_buckets(8192, &r, 32).unwrap();
         let shape: Vec<(u32, u32, u16, u16)> = b
             .iter()
             .map(|k| (k.lo, k.hi, k.split_cap[full], k.split_cap[swa]))
@@ -1385,7 +1569,7 @@ mod tests {
         );
         // Clipped capacity: the cuts clip, the limit closes the last bucket.
         let r = rings(&c, 2053);
-        let b = build_buckets(2053, &r).unwrap();
+        let b = build_buckets(2053, &r, 32).unwrap();
         let bounds: Vec<(u32, u32)> = b.iter().map(|k| (k.lo, k.hi)).collect();
         assert_eq!(
             bounds,
@@ -1393,19 +1577,21 @@ mod tests {
         );
         assert_eq!(b[3].split_cap[full], 16);
         // A cap on the 1024 ring break: SWA ring == full rows.
-        let b = build_buckets(1024, &rings(&c, 1024)).unwrap();
+        let b = build_buckets(1024, &rings(&c, 1024), 32).unwrap();
         assert_eq!(b.last().map(|k| (k.lo, k.hi)), Some((193, 1024)));
         // Smaller than the first cut.
-        let b = build_buckets(100, &rings(&c, 100)).unwrap();
+        let b = build_buckets(100, &rings(&c, 100), 32).unwrap();
         assert_eq!(b.len(), 1);
         assert_eq!((b[0].lo, b[0].hi, b[0].split_cap[full]), (1, 100, 2));
         // Past 8192 one band runs to the capacity (the τ epilogue is on-device).
-        let b = build_buckets(32768, &rings(&c, 32768)).unwrap();
+        let b = build_buckets(32768, &rings(&c, 32768), 32).unwrap();
         assert_eq!(
             b.iter().map(|k| (k.lo, k.hi)).collect::<Vec<_>>()[4..],
             [(4097, 8192), (8193, 32768)]
         );
-        assert_eq!(b[5].split_cap[full], 8);
+        assert_eq!(b[4].split_cap[full], 8);
+        assert_eq!(b[5].split_cap[full], 32);
+        assert_eq!(b[5].split_cap[swa], 8);
         // Every key count maps to exactly one bucket.
         for n in [1u32, 128, 129, 192, 193, 2048, 2049, 4096, 4097] {
             let hits = b.iter().filter(|k| k.lo <= n && n <= k.hi).count();

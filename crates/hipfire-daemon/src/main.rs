@@ -2588,7 +2588,7 @@ fn main() {
                             tp,
                             hipfire_loader::admission::effective_ep(m.arch_id),
                             attached,
-                            hipfire_generate::dense::inkling2_retained_default_qualified(&m, &gpu),
+                            hipfire_generate::dense::inkling2_retained_facts(&m, &gpu),
                         )) && hipfire_config::devices::redline_platform_refusal().map_or(true, |refusal| {
                             eprintln!("[redline] retained default refused: {refusal}; using the HIP graph");
                             false

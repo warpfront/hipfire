@@ -13,6 +13,7 @@ pub mod arch;
 pub mod arch_model;
 pub mod carrier;
 pub mod config;
+pub mod copy_body;
 pub mod decode_replay;
 pub mod decode_serve;
 pub mod decode_step;
@@ -26,33 +27,43 @@ pub mod oracle;
 pub mod spec_target;
 pub mod weights;
 
+/// Producer capability: the DSpark draft head (`spec_target::InklingSlotGuard`
+/// target, the paired `<stem>-dspark.<ext>` sidecar) has no measured
+/// autoregressive floor, and its explicit interleaved route is slower than
+/// plain AR (one shipped one-row forward per emitted token plus the draft), so
+/// `speculation.mtp = auto` keeps plain AR and opens no file; an explicit
+/// `--spec mtp` / `speculation.mtp = on` (or `--spec dspark`) attaches it.
+pub const MTP_MEASURED_AR_FLOOR: bool = false;
+
 pub use arch::Inkling2;
 pub use arch_model::{Inkling2Bundle, Inkling2State};
 pub use carrier::{load_inkling2_bundle, INKLING2_MAX_CONTEXT, INKLING2_NATIVE_CONTEXT};
 pub use config::{LoopConfig, ARCH_ID, MTP_SIDECAR_ARCH_ID};
 pub use decode_serve::{
-    admit_row, forward_plain_ar_gpu, gfx1151_unpinned_eager, release_decode_graph,
-    retained_default_qualified, serve_stats, DecodeBackend, DecodeServe, EagerReason, ServeCounts,
-    ServeRoute, ServeStats, PM4_DEFAULT_ON,
+    admit_row, forward_plain_ar_gpu, forward_plain_ar_gpu_taps, gfx1151_unpinned_eager,
+    release_decode_graph, retained_default_qualified, retained_facts, retained_tapped_qualified,
+    serve_stats, DecodeBackend, DecodeServe, EagerReason, ServeCounts, ServeRoute, ServeStats,
+    PM4_DEFAULT_ON, PM4_TAPPED_DEFAULT_ON,
 };
 pub use decode_step::{
-    enqueue_decode_body, enqueue_decode_body_trace, ensure_decode_arena, finish_decode_step,
-    forward_decode_frozen, plan_decode_step, stage_decode_input, DecodeArena, DecodeBucket,
+    copy_decode_taps_out, enqueue_decode_body, enqueue_decode_body_trace, ensure_decode_arena,
+    ensure_decode_taps, finish_decode_step, forward_decode_frozen, forward_decode_frozen_taps,
+    plan_decode_step, plan_decode_step_with, stage_decode_input, DecodeArena, DecodeBucket,
     DecodeSchedule, DecodeStepKey, DecodeStepPlan,
 };
 pub use dspark_weights::{
     InklingDsparkConfig, InklingDsparkSource, InklingDsparkTargetIdentity, InklingDsparkWeights,
 };
 pub use gpu::{
-    upload, EmbedPacked, Inkling2Controller, Inkling2Expert, Inkling2GpuLayer, Inkling2GpuState,
-    Inkling2GpuWeights, Inkling2KvMode, VramSummary, DOWN_K_LOGICAL, DOWN_K_PADDED,
-    INKLING2_CONV_WIDTH, INKLING2_KV_DTYPE, SWA_WINDOW_ROWS, VRAM_SLACK_BYTES,
+    kv_state_bytes, upload, EmbedPacked, Inkling2Controller, Inkling2Expert, Inkling2GpuLayer,
+    Inkling2GpuState, Inkling2GpuWeights, Inkling2KvCodec, VramSummary, DOWN_K_LOGICAL,
+    DOWN_K_PADDED, INKLING2_CONV_WIDTH, INKLING2_Q8_ROW_BYTES, SWA_WINDOW_ROWS, VRAM_SLACK_BYTES,
 };
 pub use gpu_forward::{forward_token_gpu, forward_token_gpu_capture, forward_token_gpu_trace};
 pub use gpu_prefill::{
-    forward_decode_gpu, forward_prefill_gpu, forward_prefill_gpu_with, prefill_chunk_rows,
-    prefill_supported, PrefillBlockPlan, PrefillLogits, PrefillMode, PrefillRoutes,
-    PREFILL_BLOCK_RUNGS,
+    forward_decode_gpu, forward_decode_gpu_taps, forward_prefill_gpu, forward_prefill_gpu_taps,
+    forward_prefill_gpu_with, prefill_chunk_rows, prefill_supported, PrefillBlockPlan,
+    PrefillLogits, PrefillMode, PrefillRoutes, PREFILL_BLOCK_RUNGS,
 };
 
 /// The verified Mini config.json metadata shape, shared by tests across modules.

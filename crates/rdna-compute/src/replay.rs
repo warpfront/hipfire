@@ -874,6 +874,8 @@ fn embeds_unnamed_pointers(kernel: &str) -> bool {
             | "inkling2_fz_mix_norm_rot_split_f32"
             | "inkling2_attn_fa2_partial_pos_gfx1201"
             | "inkling2_attn_fa2_partial_pos_gfx11"
+            | "inkling2_attn_fa2_partial_pos_gfx1201_q8"
+            | "inkling2_attn_fa2_partial_pos_gfx11_q8"
             | "inkling2_fz_attn_post_decode_f32"
     )
 }

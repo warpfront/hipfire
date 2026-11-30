@@ -34,7 +34,8 @@
 //!   inkling_kld pair     --base BASE.kldseq --cand CAND.kldseq [--output OUT.json]
 //!                        [--boot 20000] [--seed 1]
 //!   inkling_kld needle   --source MODEL.safetensors --model ARTIFACT.hfq
-//!                        --cases NEEDLE.jsonl --output OUT.jsonl [--max-len N]
+//!                        --cases NEEDLE.jsonl --output OUT.jsonl [--max-len N] [--only 3,9]
+//!                        (`--source` may be a `.hfq` artifact: the quantized CPU control)
 //!
 //! `ref` tokenizes the slice with the artifact's own tokenizer (the product
 //! tokenizer; the artifact also supplies the config), cuts plain `n_ctx`
@@ -129,14 +130,14 @@ const USAGE: &str = "usage:
   inkling_kld eval     --model CANDIDATE.hfq --ref REF.kldref --output OUT.kldseq
                        [--max-chunks N] [--chunks-per-process 1]
                        [--route ar|prefill|decode-scalar|decode-blocked]
-                       [--prefill-routes dense=f16|fp8|a8|a4,experts=f16|fp8|a8|a4]
+                       [--prefill-routes dense=f16|fp8|a8|a4,experts=f16|fp8|a8|a4] [--kv q8|f16]
   inkling_kld bench    --model CANDIDATE.hfq --ref REF.kldref --output OUT.json [--n 2048]
-                       [--reps 3] [--prefill-routes ...] [--block-rows N (dev)]
+                       [--reps 3] [--prefill-routes ...] [--block-rows N (dev)] [--kv q8|f16]
   inkling_kld bench-decode --model CANDIDATE.hfq --ref REF.kldref --output OUT.json
-                       [--ctx 128] [--steps 64] [--reps 3] [--body stock|scalar|frozen|frozen-stream|graph|pm4|pm4-stream|pm4-blob] [--prefill-routes ...]
+                       [--ctx 128] [--steps 64] [--reps 3] [--body stock|scalar|frozen|frozen-stream|graph|pm4|pm4-stream|pm4-blob] [--prefill-routes ...] [--kv q8|f16]
   inkling_kld pair     --base BASE.kldseq --cand CAND.kldseq [--output OUT.json] [--boot 20000] [--seed 1]
   inkling_kld needle   --source MODEL.safetensors --model ARTIFACT.hfq --cases NEEDLE.jsonl --output OUT.jsonl
-                       [--max-len N]";
+                       [--max-len N] [--only 3,9]   (--source X.hfq: quantized CPU control)";
 
 /// Receipt schema written beside every `.kldseq`.
 const RECEIPT_SCHEMA: &str = "hipfire.inkling2.kldseq_receipt.v1";
@@ -151,7 +152,12 @@ const RECEIPT_SCHEMA: &str = "hipfire.inkling2.kldseq_receipt.v1";
 /// with the quantizer's w13 `[g0,u0,g1,u1,..] -> [g..,u..]` regroup. Names are
 /// the checkpoint names, which are the HFQ names for everything but experts.
 struct SourceWeights {
-    st: SafetensorsFile,
+    /// The source checkpoint, or `None` for a quantized-artifact control.
+    st: Option<SafetensorsFile>,
+    /// A hipfire HFQ artifact decoded through the CPU reference's own decoder
+    /// (`Inkling2Weights::f32_uncached`): the same forward on the candidate's
+    /// dequantized weights, to separate quantization from GPU-path effects.
+    hfq: Option<hipfire_arch_inkling2::weights::Inkling2Weights>,
     dense: HashMap<String, (Vec<usize>, Vec<f32>)>,
 }
 
@@ -194,7 +200,43 @@ impl SourceWeights {
                 Ok((n.clone(), (meta.shape.clone(), v)))
             })
             .collect::<Result<HashMap<_, _>, String>>()?;
-        Ok(Self { st, dense })
+        Ok(Self {
+            st: Some(st),
+            hfq: None,
+            dense,
+        })
+    }
+
+    /// Dense tensors of an HFQ artifact decoded to F32 up front, experts
+    /// decoded on demand (uncached) per `(layer, expert)`.
+    fn open_hfq(path: &Path) -> Result<Self, String> {
+        let file = HfqFile::open(path).map_err(|e| format!("open {}: {e}", path.display()))?;
+        let cfg = Inkling2Config::from_metadata_json(&file.metadata_json)?;
+        let w = hipfire_arch_inkling2::weights::Inkling2Weights::load(&file, &cfg)?;
+        let names: Vec<String> = w
+            .tensors
+            .keys()
+            .filter(|n| n.starts_with("model.llm.") && parse_expert_name(n).is_none())
+            .cloned()
+            .collect();
+        let dense = names
+            .par_iter()
+            .map(|n| Ok((n.clone(), w.f32_uncached(n)?)))
+            .collect::<Result<HashMap<_, _>, String>>()?;
+        Ok(Self {
+            st: None,
+            hfq: Some(w),
+            dense,
+        })
+    }
+
+    /// `open` for a `.safetensors` source, `open_hfq` for a `.hfq` artifact.
+    fn open_any(path: &Path) -> Result<Self, String> {
+        if path.extension().is_some_and(|e| e == "hfq") {
+            Self::open_hfq(path)
+        } else {
+            Self::open(path)
+        }
     }
 
     fn dense(&self, name: &str) -> Result<&[f32], String> {
@@ -213,23 +255,23 @@ impl SourceWeights {
 
     /// One expert of a stacked `w13_weight`/`w2_weight`: `(rows, cols, F32)`.
     fn decode_stacked(&self, stem: &str, e: usize) -> Result<(usize, usize, Vec<f32>), String> {
-        let (wm, wb) = self
+        let st = self
             .st
+            .as_ref()
+            .ok_or_else(|| format!("source: {stem}: no checkpoint (HFQ control)"))?;
+        let (wm, wb) = st
             .tensor_data(stem)
             .ok_or_else(|| format!("source: missing {stem}"))?;
         let scale = format!("{stem}_scale");
-        let (sm, sb) = self
-            .st
+        let (sm, sb) = st
             .tensor_data(&scale)
             .ok_or_else(|| format!("source: missing {scale}"))?;
         if wm.shape.len() != 3 || sm.shape.len() != 3 || e >= wm.shape[0] {
             return Err(format!("{stem}: bad shape {:?} for expert {e}", wm.shape));
         }
         let rows = wm.shape[1];
-        let amax = self.st.tensor_data(&format!("{stem}_amax"));
-        let denom = self
-            .st
-            .tensor_data(&format!("{stem}_outer_scale_denominator"));
+        let amax = st.tensor_data(&format!("{stem}_amax"));
+        let denom = st.tensor_data(&format!("{stem}_outer_scale_denominator"));
         match (amax, denom) {
             (Some((_, ab)), Some((_, db))) => {
                 let cp = wm.shape[2];
@@ -268,6 +310,13 @@ impl SourceWeights {
     }
 
     fn gate_up(&self, phys: usize, e: usize) -> Result<(usize, usize, Vec<f32>), String> {
+        if let Some(w) = &self.hfq {
+            // The artifact already stores [gate..., up...] (the forward's order).
+            let (s, v) = w.f32_uncached(&format!(
+                "model.llm.layers.{phys}.mlp.experts.{e}.gate_up_proj.weight"
+            ))?;
+            return Ok((s[0], s[1], v));
+        }
         let (rows, cols, f) = self.decode_stacked(
             &format!("model.llm.layers.{phys}.mlp.experts.w13_weight"),
             e,
@@ -286,6 +335,12 @@ impl SourceWeights {
     }
 
     fn down(&self, phys: usize, e: usize) -> Result<(usize, usize, Vec<f32>), String> {
+        if let Some(w) = &self.hfq {
+            let (s, v) = w.f32_uncached(&format!(
+                "model.llm.layers.{phys}.mlp.experts.{e}.down_proj.weight"
+            ))?;
+            return Ok((s[0], s[1], v));
+        }
         self.decode_stacked(&format!("model.llm.layers.{phys}.mlp.experts.w2_weight"), e)
     }
 }
@@ -2486,14 +2541,26 @@ impl Route {
             Self::DecodeBlocked => "decode-blocked",
         }
     }
-    fn receipt(self) -> &'static str {
+    /// Receipt text of the route; `kv` names the loaded KV codec
+    /// (`Inkling2KvCodec` Debug spelling, `F16` by default).
+    fn receipt(self, kv: &str) -> String {
         match self {
-            Self::Ar => "hipfire_loader::load_model + reset_session_state + forward_token_gpu per position (product AR n=1, F16 KV)",
-            Self::Prefill => "hipfire_loader::load_model + reset_session_state + forward_prefill_gpu over [0, score_to), head on the scored rows (blocked prefill, F16 KV)",
-            Self::DecodeScalar => "hipfire_loader::load_model + reset_session_state + forward_prefill_gpu over [0, score_from), then forward_token_gpu per scored position (decode order, scalar body, F16 KV)",
-            Self::DecodeBlocked => "hipfire_loader::load_model + reset_session_state + forward_prefill_gpu over [0, score_from), then forward_decode_gpu per scored position (decode order, blocked body at one row, F16 KV)",
+            Self::Ar => format!("hipfire_loader::load_model + reset_session_state + forward_token_gpu per position (product AR n=1, {kv} KV)"),
+            Self::Prefill => format!("hipfire_loader::load_model + reset_session_state + forward_prefill_gpu over [0, score_to), head on the scored rows (blocked prefill, {kv} KV)"),
+            Self::DecodeScalar => format!("hipfire_loader::load_model + reset_session_state + forward_prefill_gpu over [0, score_from), then forward_token_gpu per scored position (decode order, scalar body, {kv} KV)"),
+            Self::DecodeBlocked => format!("hipfire_loader::load_model + reset_session_state + forward_prefill_gpu over [0, score_from), then forward_decode_gpu per scored position (decode order, blocked body at one row, {kv} KV)"),
         }
     }
+}
+
+/// `--kv q8|f16` (default: the loader's F16): the load's KV codec, refused by
+/// name like `--kv-mode`. Returns the raw override handed to the loader and
+/// the codec it names.
+fn kv_arg(a: &Args) -> Result<(Option<String>, hipfire_arch_inkling2::Inkling2KvCodec), String> {
+    let raw = a.0.get("kv").cloned();
+    let codec = hipfire_arch_inkling2::Inkling2KvCodec::from_kv_mode(raw.as_deref())
+        .map_err(|e| format!("--kv: {e}"))?;
+    Ok((raw, codec))
 }
 
 /// `--prefill-routes dense=<tier>,experts=<tier>`: the blocked prefill's activation
@@ -2513,18 +2580,31 @@ fn load_inkling(
     gpu: &mut rdna_compute::Gpu,
     routes: Option<hipfire_arch_inkling2::PrefillRoutes>,
     max_seq: usize,
+    kv: Option<&str>,
 ) -> Result<hipfire_loader::LoadedModel, String> {
+    let want_kv = hipfire_arch_inkling2::Inkling2KvCodec::from_kv_mode(kv)?;
     let mut m = hipfire_loader::load_model(
         &model.display().to_string(),
         max_seq,
         None,
-        None,
+        kv,
         None,
         None,
         1,
         hipfire_runtime::loader_api::SpecLoadCfg::default(),
         gpu,
     )?;
+    let loaded_kv = m
+        .inkling2_mut()
+        .and_then(|b| b.gpu_state.as_ref())
+        .map(|gs| gs.kv_codec);
+    if loaded_kv.is_some_and(|c| c != want_kv) {
+        return Err(format!(
+            "inkling_kld: requested KV codec {} but the load holds {}",
+            want_kv.name(),
+            loaded_kv.map_or("none", |c| c.name())
+        ));
+    }
     if m.arch_id != hipfire_arch_inkling2::ARCH_ID {
         return Err(format!(
             "model arch {} is not Inkling-2 ({})",
@@ -2971,7 +3051,8 @@ fn eval_worker(a: &Args) -> Result<(), String> {
     }
     // The default load, or the reference window when it is longer.
     let max_seq = h.n_ctx.max(hipfire_arch_inkling2::INKLING2_MAX_CONTEXT);
-    let mut m = load_inkling(&model, &mut gpu, routes, max_seq)?;
+    let (kv, _) = kv_arg(a)?;
+    let mut m = load_inkling(&model, &mut gpu, routes, max_seq, kv.as_deref())?;
     let mut results = Vec::new();
     for c in c0..c1 {
         let t0 = Instant::now();
@@ -3094,6 +3175,7 @@ fn eval(a: &Args) -> Result<(), String> {
     let per_process = a.num("chunks-per-process", 1)?.max(1);
     let (reference, _mmap) = open_ref(&ref_path)?;
     let h = reference.header.clone();
+    let (_, kv_codec) = kv_arg(a)?;
     let n_chunk = h.n_chunk.min(a.num("max-chunks", h.n_chunk)?);
     if h.arch_id != hipfire_arch_inkling2::ARCH_ID {
         return Err(format!("reference arch {} is not Inkling-2", h.arch_id));
@@ -3128,6 +3210,12 @@ fn eval(a: &Args) -> Result<(), String> {
             .args(
                 a.0.get("prefill-routes")
                     .map(|r| ["--prefill-routes", r.as_str()])
+                    .into_iter()
+                    .flatten(),
+            )
+            .args(
+                a.0.get("kv")
+                    .map(|r| ["--kv", r.as_str()])
                     .into_iter()
                     .flatten(),
             )
@@ -3200,8 +3288,8 @@ fn eval(a: &Args) -> Result<(), String> {
             "window": h.window, "oracle": h.oracle, "arch": h.arch, "engine_commit": h.engine_commit,
         },
         "evaluator": {"binary": exe_id, "engine_commit": engine_commit()},
-        "route": Route::parse(a)?.receipt(),
-        "kv_dtype": format!("{:?}", hipfire_arch_inkling2::INKLING2_KV_DTYPE),
+        "route": Route::parse(a)?.receipt(&format!("{kv_codec:?}")),
+        "kv_dtype": format!("{kv_codec:?}"),
         "prefill_routes": prefill_routes_arg(a)?.map(|r| format!("{r:?}")),
         "effective_route": effective,
         "max_seq": h.n_ctx.max(hipfire_arch_inkling2::INKLING2_MAX_CONTEXT),
@@ -3260,11 +3348,13 @@ fn bench(a: &Args) -> Result<(), String> {
     let routes = prefill_routes_arg(a)?;
     let mut gpu = rdna_compute::Gpu::init().map_err(|e| format!("gpu init: {e:?}"))?;
     let t_load = Instant::now();
+    let (kv, _) = kv_arg(a)?;
     let mut m = load_inkling(
         &model,
         &mut gpu,
         routes,
         hipfire_arch_inkling2::INKLING2_MAX_CONTEXT,
+        kv.as_deref(),
     )?;
     let load_s = t_load.elapsed().as_secs_f64();
     let b = m
@@ -3458,11 +3548,13 @@ fn bench_decode(a: &Args) -> Result<(), String> {
     let ids = &tokens[..ctx];
     let routes = prefill_routes_arg(a)?;
     let mut gpu = rdna_compute::Gpu::init().map_err(|e| format!("gpu init: {e:?}"))?;
+    let (kv, _) = kv_arg(a)?;
     let mut m = load_inkling(
         &model,
         &mut gpu,
         routes,
         hipfire_arch_inkling2::INKLING2_MAX_CONTEXT,
+        kv.as_deref(),
     )?;
     let b = m
         .inkling2_mut()
@@ -4101,6 +4193,8 @@ fn srcdump(a: &Args) -> Result<(), String> {
         let sha = format!("{:x}", hash.finalize());
         let kind = |stem: &str| {
             if w.st
+                .as_ref()
+                .expect("srcdump reads the source checkpoint")
                 .tensor_data(&format!("{pfx}mlp.experts.{stem}_amax"))
                 .is_some()
             {
@@ -4427,6 +4521,18 @@ fn needle(a: &Args) -> Result<(), String> {
     let cases = a.path("cases")?;
     let output = a.path("output")?;
     let max_len = a.num("max-len", usize::MAX)?;
+    let only: Option<BTreeSet<usize>> =
+        a.0.get("only")
+            .map(|s| {
+                s.split(',')
+                    .map(|x| {
+                        x.trim()
+                            .parse()
+                            .map_err(|_| format!("--only: bad case {x}"))
+                    })
+                    .collect()
+            })
+            .transpose()?;
     let hfq = HfqFile::open(&model).map_err(|e| format!("open {}: {e}", model.display()))?;
     let cfg = Inkling2Config::from_metadata_json(&hfq.metadata_json)?;
     let tok = hipfire_runtime::tokenizer::Tokenizer::from_hfq_metadata(&hfq.metadata_json)
@@ -4434,12 +4540,15 @@ fn needle(a: &Args) -> Result<(), String> {
     let text =
         std::fs::read_to_string(&cases).map_err(|e| format!("read {}: {e}", cases.display()))?;
     let teacher_id = artifact_id(&source)?;
-    let w = SourceWeights::open(&source)?;
+    let w = SourceWeights::open_any(&source)?;
     let teacher = Teacher { w: &w, cfg: &cfg };
     let uv = cfg.unpadded_vocab_size;
     let mut out =
         std::fs::File::create(&output).map_err(|e| format!("create {}: {e}", output.display()))?;
     for (n, line) in text.lines().enumerate() {
+        if only.as_ref().is_some_and(|o| !o.contains(&n)) {
+            continue;
+        }
         let v: serde_json::Value =
             serde_json::from_str(line).map_err(|e| format!("case {n}: {e}"))?;
         let ids = |k: &str| -> Result<Vec<u32>, String> {

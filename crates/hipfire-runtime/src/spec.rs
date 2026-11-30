@@ -346,6 +346,36 @@ pub trait SpecTarget {
         Err("verify_block_sampled: this target does not support sampled verify".into())
     }
 
+    /// Policy-row hook of the sampled interleaved verify: forward row `row`
+    /// of `block` (`block[row]` at `position + row`) and return its FULL
+    /// target logits in `logits` (replaced, allocation reused), so the caller
+    /// builds the target distribution `p_row` under the request's logit policy
+    /// (`apply_logit_policy_cpu`, top-k/top-p/min-p) and runs the rejection
+    /// walk. Rows are forwarded lazily and strictly in order from 0, only up
+    /// to the row the walk's verdict reads: a rejected draft is never
+    /// forwarded, so the target consumes exactly the committed rows. Row `i`'s
+    /// feature row goes to `capture` row `i`. The walk is then closed by
+    /// [`commit_prefix`](Self::commit_prefix) with `accept_len + 1` rows
+    /// forwarded; the same snapshot CONTRACT as `verify_block` applies, but a
+    /// target that never forwards a rejected row needs none.
+    ///
+    /// Default: `Err` — a target without a logits row must never fall back to
+    /// an argmax verify at temp>0.
+    #[allow(clippy::too_many_arguments)]
+    fn verify_row_logits(
+        &mut self,
+        gpu: &mut Gpu,
+        block: &[u32],
+        position: usize,
+        row: usize,
+        scratch: &mut dyn SpecScratch,
+        capture: &GpuTensor,
+        logits: &mut Vec<f32>,
+    ) -> Result<(), String> {
+        let _ = (gpu, block, position, row, scratch, capture, logits);
+        Err("verify_row_logits: this target does not expose per-row verify logits".into())
+    }
+
     /// Fix target state to reflect exactly the committed prefix
     /// `block[..accept_len + 1]` (after [`verify_block`](Self::verify_block)
     /// over-advanced it by `block.len()`). Cases:
@@ -696,6 +726,25 @@ pub trait SpecTarget {
     ) -> Result<SpecAdvance, String> {
         Err("spec_advance_taps_gpu: target does not stream DSpark taps".to_string())
     }
+
+    /// Rows the target needs [`SpecTapSink::rows_capacity`] to hold so that
+    /// [`spec_advance_taps_gpu`](Self::spec_advance_taps_gpu) can keep its own
+    /// forward partition (a blocked prefill whose rows must be forwarded in the
+    /// blocks the untapped path uses). The committed DSpark binding sizes its
+    /// tap chunk to at least this. Default `0`: no requirement.
+    fn spec_tap_chunk_rows(&self, _gpu: &Gpu) -> usize {
+        0
+    }
+
+    /// Verify-engine hint for the NEXT verify window(s), set by a drafter
+    /// whose candidates are expected to be accepted in long runs (a verbatim
+    /// copy window): `true` lets a target that owns an exact batched N-row
+    /// engine verify the whole block in one pass instead of walking it row by
+    /// row; `false` (the state every window starts from) is the target's own
+    /// default engine. The hint never changes which rows are verified or what
+    /// they compute (the engine must be bitwise the default's), only what the
+    /// window costs. Default: ignored (a target with one engine).
+    fn set_batched_verify(&mut self, _on: bool) {}
 }
 
 /// Device destination of [`SpecTarget::spec_advance_taps_gpu`].

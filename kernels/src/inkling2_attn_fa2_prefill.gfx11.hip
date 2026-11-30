@@ -80,15 +80,37 @@ __device__ __forceinline__ int ip_vfrag(int sub, int dc, int ml)
     return (sub * 8 + dc) * 16 + ml;
 }
 
+#ifdef INK_KV_Q8
+// Q8_0 plane row `slot` (1088 B rows, 4 x 34 B blocks per head: f16 scale + 32 int8),
+// channels c*8..c*8+7. Only 2-byte aligned: byte/short loads.
+__device__ __forceinline__ half8_t ip_q8x8(const unsigned short* plane, int slot, int c)
+{
+    const unsigned char* b = (const unsigned char*)plane + (size_t)slot * 1088 + (size_t)(c >> 2) * 34;
+    const float s = (float)__builtin_bit_cast(_Float16, *(const unsigned short*)b);
+    const signed char* q = (const signed char*)(b + 2 + (c & 3) * 8);
+    half8_t x;
+#pragma unroll
+    for (int i = 0; i < 8; ++i)
+        x[i] = (_Float16)(s * (float)q[i]);
+    return x;
+}
+#endif
+
 __device__ __forceinline__ half8_t ip_load(const unsigned short* sb, const unsigned short* cb,
     int j, int jhi, int c, int pos0, int ring_rows)
 {
     half8_t x = {0, 0, 0, 0, 0, 0, 0, 0};
     if (j <= jhi) {
         if (j >= pos0)
+#ifdef INK_KV_Q8
+            x = ip_q8x8(sb, j - pos0, c);
+        else
+            x = ip_q8x8(cb, j % ring_rows, c);
+#else
             x = *(const half8_t*)(sb + (size_t)(j - pos0) * ID + (size_t)c * 8);
         else
             x = *(const half8_t*)(cb + (size_t)(j % ring_rows) * ID + (size_t)c * 8);
+#endif
     }
     return x;
 }

@@ -73,6 +73,34 @@ struct KvPlanes {
     const unsigned short* p[8];
 };
 
+// With INK_KV_Q8 the K/V planes are the shared Q8_0 bytes (`[rows][8][4][34]`,
+// f16 scale + 32 int8 per block) and `KvPlanes.p[h]` is `plane_base + h * 136`;
+// kernel symbols gain a `_q8` suffix (module-global symbol namespace) and the
+// merge kernels are not emitted (the F16 module's merge is reused).
+#ifdef INK_KV_Q8
+#define INK_SYM(n) n##_q8
+#else
+#define INK_SYM(n) n
+#endif
+
+// Eight consecutive channels `c*8 .. c*8+7` of row `slot`, as halves.
+__device__ __forceinline__ half8_t ink_kv_load8(const unsigned short* plane, int slot, int c)
+{
+#ifdef INK_KV_Q8
+    const unsigned char* rb = (const unsigned char*)plane + (size_t)slot * 1088 + (size_t)(c >> 2) * 34;
+    const unsigned short sbits = (unsigned short)((unsigned)rb[0] | ((unsigned)rb[1] << 8));
+    const float sc = (float)__builtin_bit_cast(_Float16, sbits);
+    const signed char* qv = (const signed char*)(rb + 2 + (c & 3) * 8);
+    half8_t r;
+#pragma unroll
+    for (int i = 0; i < 8; ++i)
+        r[i] = (_Float16)(sc * (float)qv[i]);
+    return r;
+#else
+    return *(const half8_t*)(plane + (size_t)slot * ID + (size_t)c * 8);
+#endif
+}
+
 // lane = 16*kg + ml:
 //   Kfrag(sub,dc,lane)[j] = K[key=sub*16+ml][dim=dc*16+kg*8+j]
 //   Vfrag(sub,dc,lane)[j] = V[key=sub*16+kg*8+j][dim=dc*16+ml]
@@ -118,7 +146,7 @@ __device__ __forceinline__ int ink_fa2_splits(int n)
 // Device-position variant: no slot/dist maps, no host live length. Grid
 // (split_cap, 8); splits at or past the device split count return before any
 // LDS use.
-extern "C" __global__ __launch_bounds__(128, 1) void inkling2_attn_fa2_partial_pos_gfx1201(
+extern "C" __global__ __launch_bounds__(128, 1) void INK_SYM(inkling2_attn_fa2_partial_pos_gfx1201)(
     const float* __restrict__ q,
     KvPlanes kp,
     KvPlanes vp,
@@ -133,7 +161,7 @@ extern "C" __global__ __launch_bounds__(128, 1) void inkling2_attn_fa2_partial_p
     int n_extent,
     float inv_sqrt_d)
 #elif defined(INK_FA2_RELB)
-extern "C" __global__ __launch_bounds__(128, 1) void inkling2_attn_fa2_partial_relb_gfx1201(
+extern "C" __global__ __launch_bounds__(128, 1) void INK_SYM(inkling2_attn_fa2_partial_relb_gfx1201)(
     const float* __restrict__ q,
     KvPlanes kp,
     KvPlanes vp,
@@ -150,7 +178,7 @@ extern "C" __global__ __launch_bounds__(128, 1) void inkling2_attn_fa2_partial_r
     int n_splits,
     float inv_sqrt_d)
 #else
-extern "C" __global__ __launch_bounds__(128, 1) void inkling2_attn_fa2_partial_gfx1201(
+extern "C" __global__ __launch_bounds__(128, 1) void INK_SYM(inkling2_attn_fa2_partial_gfx1201)(
     const float* __restrict__ q,
     KvPlanes kp,
     KvPlanes vp,
@@ -241,13 +269,12 @@ extern "C" __global__ __launch_bounds__(128, 1) void inkling2_attn_fa2_partial_g
             half8_t vv = {0, 0, 0, 0, 0, 0, 0, 0};
             if (gk < key_end) {
 #ifdef INK_FA2_POS
-                const size_t row = (size_t)((unsigned)(win0 + gk) % (unsigned)ring) * ID
-                                   + (size_t)c * 8;
+                const int slot = (int)((unsigned)(win0 + gk) % (unsigned)ring);
 #else
-                const size_t row = (size_t)slots[gk] * ID + (size_t)c * 8;
+                const int slot = slots[gk];
 #endif
-                kv = *(const half8_t*)(kb + row);
-                vv = *(const half8_t*)(vb + row);
+                kv = ink_kv_load8(kb, slot, c);
+                vv = ink_kv_load8(vb, slot, c);
             }
             const int sub = k >> 4;
             KV8[ik_kfrag8(sub, c >> 1, 16 * (c & 1) + (k & 15))] = kv;
@@ -364,7 +391,7 @@ extern "C" __global__ __launch_bounds__(128, 1) void inkling2_attn_fa2_partial_g
     }
 }
 
-#if !defined(INK_FA2_RELB) || defined(INK_FA2_POS)
+#if !defined(INK_KV_Q8) && (!defined(INK_FA2_RELB) || defined(INK_FA2_POS))
 // Grid 24, block 128. The sink is one synthetic key, score 0 and value 0.
 // Built with INK_FA2_POS (module `inkling2_attention_fa2_pos`) the split count
 // is `ink_fa2_splits(min(pos + 1, ring))` from the device position.
@@ -445,6 +472,48 @@ pub const INKLING2_ATTN_FA2_GFX11_POS_HIP_SRC: &str = concat!(
     "#define INK_FA2_POS 1\n#define INK_FA2_RELB 1\n",
     include_str!("../../../kernels/src/inkling2_attn_fa2_decode.gfx11.hip")
 );
+
+/// Q8_0 KV builds (`INK_KV_Q8`): separate `_q8` modules and `_q8` partial
+/// symbols; the merge kernels are the F16 modules'.
+pub const INKLING2_ATTN_FA2_Q8_MODULE: &str = "inkling2_attention_fa2_q8";
+pub const INKLING2_ATTN_FA2_RELB_Q8_MODULE: &str = "inkling2_attention_fa2_relb_q8";
+pub const INKLING2_ATTN_FA2_POS_Q8_MODULE: &str = "inkling2_attention_fa2_pos_q8";
+pub const INKLING2_ATTN_FA2_GFX11_Q8_MODULE: &str = "inkling2_attention_fa2_gfx11_q8";
+pub const INKLING2_ATTN_FA2_GFX11_RELB_Q8_MODULE: &str = "inkling2_attention_fa2_relb_gfx11_q8";
+pub const INKLING2_ATTN_FA2_GFX11_POS_Q8_MODULE: &str = "inkling2_attention_fa2_pos_gfx11_q8";
+pub const INKLING2_ATTN_FA2_Q8_HIP_SRC: &str = concat!("#define INK_KV_Q8 1\n", fa2_src!());
+pub const INKLING2_ATTN_FA2_RELB_Q8_HIP_SRC: &str =
+    concat!("#define INK_KV_Q8 1\n#define INK_FA2_RELB 1\n", fa2_src!());
+pub const INKLING2_ATTN_FA2_POS_Q8_HIP_SRC: &str = concat!(
+    "#define INK_KV_Q8 1\n#define INK_FA2_POS 1\n#define INK_FA2_RELB 1\n",
+    fa2_src!()
+);
+pub const INKLING2_ATTN_FA2_GFX11_Q8_HIP_SRC: &str = concat!(
+    "#define INK_KV_Q8 1\n",
+    include_str!("../../../kernels/src/inkling2_attn_fa2_decode.gfx11.hip")
+);
+pub const INKLING2_ATTN_FA2_GFX11_RELB_Q8_HIP_SRC: &str = concat!(
+    "#define INK_KV_Q8 1\n#define INK_FA2_RELB 1\n",
+    include_str!("../../../kernels/src/inkling2_attn_fa2_decode.gfx11.hip")
+);
+pub const INKLING2_ATTN_FA2_GFX11_POS_Q8_HIP_SRC: &str = concat!(
+    "#define INK_KV_Q8 1\n#define INK_FA2_POS 1\n#define INK_FA2_RELB 1\n",
+    include_str!("../../../kernels/src/inkling2_attn_fa2_decode.gfx11.hip")
+);
+
+/// Q8 bytes per cache row (`8 heads * 4 blocks * 34`) and per head.
+pub const INKLING2_Q8_ROW_BYTES: usize = 1088;
+pub const INKLING2_Q8_HEAD_BYTES: usize = 136;
+
+/// Modules, sources and partial symbols of one target's Q8 KV builds.
+struct Fa2Q8Target {
+    plain: (&'static str, &'static str),
+    partial: &'static str,
+    relb: (&'static str, &'static str),
+    partial_relb: &'static str,
+    pos: (&'static str, &'static str),
+    partial_pos: &'static str,
+}
 
 /// gfx11 device-position partial kernel symbol (grid `[split_cap, 8, 1]`).
 pub const INKLING2_ATTN_FA2_PARTIAL_POS_GFX11: &str = "inkling2_attn_fa2_partial_pos_gfx11";
@@ -590,6 +659,7 @@ struct Fa2Target {
     pos: (&'static str, &'static str),
     partial_pos: &'static str,
     merge_pos: &'static str,
+    q8: Fa2Q8Target,
 }
 
 const FA2_GFX1201: Fa2Target = Fa2Target {
@@ -604,6 +674,20 @@ const FA2_GFX1201: Fa2Target = Fa2Target {
     pos: (INKLING2_ATTN_FA2_POS_MODULE, INKLING2_ATTN_FA2_POS_HIP_SRC),
     partial_pos: INKLING2_ATTN_FA2_PARTIAL_POS,
     merge_pos: INKLING2_ATTN_FA2_MERGE_POS,
+    q8: Fa2Q8Target {
+        plain: (INKLING2_ATTN_FA2_Q8_MODULE, INKLING2_ATTN_FA2_Q8_HIP_SRC),
+        partial: "inkling2_attn_fa2_partial_gfx1201_q8",
+        relb: (
+            INKLING2_ATTN_FA2_RELB_Q8_MODULE,
+            INKLING2_ATTN_FA2_RELB_Q8_HIP_SRC,
+        ),
+        partial_relb: "inkling2_attn_fa2_partial_relb_gfx1201_q8",
+        pos: (
+            INKLING2_ATTN_FA2_POS_Q8_MODULE,
+            INKLING2_ATTN_FA2_POS_Q8_HIP_SRC,
+        ),
+        partial_pos: "inkling2_attn_fa2_partial_pos_gfx1201_q8",
+    },
 };
 
 const FA2_GFX11: Fa2Target = Fa2Target {
@@ -624,6 +708,23 @@ const FA2_GFX11: Fa2Target = Fa2Target {
     ),
     partial_pos: INKLING2_ATTN_FA2_PARTIAL_POS_GFX11,
     merge_pos: INKLING2_ATTN_FA2_MERGE_POS_GFX11,
+    q8: Fa2Q8Target {
+        plain: (
+            INKLING2_ATTN_FA2_GFX11_Q8_MODULE,
+            INKLING2_ATTN_FA2_GFX11_Q8_HIP_SRC,
+        ),
+        partial: "inkling2_attn_fa2_partial_gfx11_q8",
+        relb: (
+            INKLING2_ATTN_FA2_GFX11_RELB_Q8_MODULE,
+            INKLING2_ATTN_FA2_GFX11_RELB_Q8_HIP_SRC,
+        ),
+        partial_relb: "inkling2_attn_fa2_partial_relb_gfx11_q8",
+        pos: (
+            INKLING2_ATTN_FA2_GFX11_POS_Q8_MODULE,
+            INKLING2_ATTN_FA2_GFX11_POS_Q8_HIP_SRC,
+        ),
+        partial_pos: "inkling2_attn_fa2_partial_pos_gfx11_q8",
+    },
 };
 
 /// The FA2 decode kernels of this exact target (`None` off gfx1201, gfx1100,
@@ -650,15 +751,36 @@ pub const INKLING2_ATTN_KV_HEADS: usize = 8;
 pub const INKLING2_ATTN_HEAD_DIM: usize = 128;
 pub const INKLING2_ATTN_MAX_SPLITS: usize = 32;
 
-/// Partition count measured fastest on R9700 per key count (replay receipts
-/// `attn-replay/out/receipts-v2.jsonl`).
-pub fn inkling2_attn_fa2_splits(n_kv: usize) -> usize {
+/// Key count past which the per-arch long-context partition count applies
+/// ([`inkling2_attn_fa2_long_splits`]); at or below it the rule is the one
+/// measured on R9700 (replay receipts `attn-replay/out/receipts-v2.jsonl`).
+pub const INKLING2_ATTN_LONG_FROM: usize = 8192;
+
+/// Partition count for `n_kv > INKLING2_ATTN_LONG_FROM` on this card: 32 on
+/// gfx1100 and gfx1151, 8 elsewhere. Kernel sweep (`inkling2_split_sweep_hw`,
+/// one full-attention visit, 8K..1M keys, 2026-11-29): gfx1100 runs 8 splits
+/// at about half the speed of 32. gfx1201 keeps 8: its kernel sweep favoured
+/// 32 by 5-25%, but the served decode ABBA was 1.7% slower at 524,288 keys
+/// (50.7 vs 49.8 ms/token) and 0.5% slower at 32,768. The gfx11 device twin
+/// `ink_fa2_splits` picks the same value from the compile target.
+pub fn inkling2_attn_fa2_long_splits(caps: &ArchCaps) -> usize {
+    if caps.is_gfx1100() || caps.is_gfx1151() {
+        32
+    } else {
+        8
+    }
+}
+
+/// Partition count per key count; `long` is the card's
+/// [`inkling2_attn_fa2_long_splits`].
+pub fn inkling2_attn_fa2_splits(n_kv: usize, long: usize) -> usize {
     match n_kv {
         0..=128 => 2,
         129..=192 => 4,
         193..=2048 => 8,
         2049..=4096 => 16,
-        _ => 8,
+        4097..=INKLING2_ATTN_LONG_FROM => 8,
+        _ => long,
     }
 }
 
@@ -1405,6 +1527,50 @@ impl Gpu {
         n_kv: usize,
         splits: usize,
     ) -> HipResult<()> {
+        self.inkling2_attn_decode_fa2_impl(
+            q, k_cache, v_cache, bias, slots, lse, oacc, out, n_kv, splits, false,
+        )
+    }
+
+    /// [`Gpu::inkling2_attn_decode_fa2`] over Q8_0 K/V: `k_cache` / `v_cache`
+    /// are ONE-element slices, each the visit's Q8 plane (shared Q8_0 bytes
+    /// `[rows][8][4][34]`, row stride 1088 B, head stride 136 B), each at least
+    /// one row and a whole number of rows. Bitwise the F16 launcher over the
+    /// planes dequantized as `(f16)(f32(scale) * f32(q))`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn inkling2_attn_decode_fa2_q8(
+        &mut self,
+        q: &GpuTensor,
+        k_cache: &[GpuTensor],
+        v_cache: &[GpuTensor],
+        bias: Fa2Bias<'_>,
+        slots: &GpuTensor,
+        lse: &GpuTensor,
+        oacc: &GpuTensor,
+        out: &GpuTensor,
+        n_kv: usize,
+        splits: usize,
+    ) -> HipResult<()> {
+        self.inkling2_attn_decode_fa2_impl(
+            q, k_cache, v_cache, bias, slots, lse, oacc, out, n_kv, splits, true,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn inkling2_attn_decode_fa2_impl(
+        &mut self,
+        q: &GpuTensor,
+        k_cache: &[GpuTensor],
+        v_cache: &[GpuTensor],
+        bias: Fa2Bias<'_>,
+        slots: &GpuTensor,
+        lse: &GpuTensor,
+        oacc: &GpuTensor,
+        out: &GpuTensor,
+        n_kv: usize,
+        splits: usize,
+        q8: bool,
+    ) -> HipResult<()> {
         self.bind_thread()?;
         let (h, kvh, d) = (
             INKLING2_ATTN_HEADS,
@@ -1420,7 +1586,21 @@ impl Gpu {
                 ),
             ));
         };
-        if k_cache.len() != kvh || v_cache.len() != kvh {
+        if q8 {
+            if k_cache.len() != 1
+                || v_cache.len() != 1
+                || k_cache.iter().chain(v_cache).any(|t| {
+                    t.buf.size() < INKLING2_Q8_ROW_BYTES
+                        || t.buf.size() % INKLING2_Q8_ROW_BYTES != 0
+                })
+            {
+                return Err(HipError::new(
+                    0,
+                    "inkling2_attn_decode_fa2_q8: need one Q8 K plane and one Q8 V plane \
+                     (whole rows of 1088 bytes)",
+                ));
+            }
+        } else if k_cache.len() != kvh || v_cache.len() != kvh {
             return Err(HipError::new(
                 0,
                 "inkling2_attn_decode_fa2: need 8 K and 8 V head planes",
@@ -1461,25 +1641,61 @@ impl Gpu {
                 "inkling2_attn_decode_fa2: operand too small",
             ));
         }
+        let (pm, ps, pk, rm, rs, rk, mm, ms, mk) = if q8 {
+            (
+                t.q8.plain.0,
+                t.q8.plain.1,
+                t.q8.partial,
+                t.q8.relb.0,
+                t.q8.relb.1,
+                t.q8.partial_relb,
+                t.plain.0,
+                t.plain.1,
+                t.merge,
+            )
+        } else {
+            (
+                t.plain.0,
+                t.plain.1,
+                t.partial,
+                t.relb.0,
+                t.relb.1,
+                t.partial_relb,
+                t.plain.0,
+                t.plain.1,
+                t.merge,
+            )
+        };
         let partial = match bias {
             Fa2Bias::Rows(_) => {
-                self.ensure_kernel(t.plain.0, t.plain.1, t.partial)?;
-                t.partial
+                self.ensure_kernel(pm, ps, pk)?;
+                pk
             }
             Fa2Bias::Rel { .. } => {
-                self.ensure_kernel(t.relb.0, t.relb.1, t.partial_relb)?;
-                t.partial_relb
+                self.ensure_kernel(rm, rs, rk)?;
+                rk
             }
         };
-        self.ensure_kernel(t.plain.0, t.plain.1, t.merge)?;
+        self.ensure_kernel(mm, ms, mk)?;
 
         let q_ptr = q.buf.as_ptr();
-        let kp = KvPlanes(std::array::from_fn(|i| {
-            k_cache[i].buf.as_ptr() as *const c_void
-        }));
-        let vp = KvPlanes(std::array::from_fn(|i| {
-            v_cache[i].buf.as_ptr() as *const c_void
-        }));
+        let (kp, vp) = if q8 {
+            let head = |t: &GpuTensor| {
+                KvPlanes(std::array::from_fn(|i| unsafe {
+                    (t.buf.as_ptr() as *const u8).add(i * INKLING2_Q8_HEAD_BYTES) as *const c_void
+                }))
+            };
+            (head(&k_cache[0]), head(&v_cache[0]))
+        } else {
+            (
+                KvPlanes(std::array::from_fn(|i| {
+                    k_cache[i].buf.as_ptr() as *const c_void
+                })),
+                KvPlanes(std::array::from_fn(|i| {
+                    v_cache[i].buf.as_ptr() as *const c_void
+                })),
+            )
+        };
         let slots_ptr = slots.buf.as_ptr();
         let lse_ptr = lse.buf.as_ptr();
         let oacc_ptr = oacc.buf.as_ptr();
@@ -2318,6 +2534,25 @@ impl Gpu {
     /// both derive the actual split count from the device position. Fails
     /// closed off gfx1201, gfx1100 and gfx1151.
     pub fn inkling2_attn_decode_fa2_pos(&mut self, a: &Inkling2Fa2DecodePos<'_>) -> HipResult<()> {
+        self.inkling2_attn_decode_fa2_pos_impl(a, false)
+    }
+
+    /// [`Gpu::inkling2_attn_decode_fa2_pos`] over Q8_0 K/V: `a.k_cache` /
+    /// `a.v_cache` are ONE-element slices, each the visit's Q8 plane of at
+    /// least `ring_rows * 1088` bytes (shared Q8_0 layout `[ring][8][4][34]`,
+    /// head stride 136 B). The merge kernel is the F16 module's.
+    pub fn inkling2_attn_decode_fa2_pos_q8(
+        &mut self,
+        a: &Inkling2Fa2DecodePos<'_>,
+    ) -> HipResult<()> {
+        self.inkling2_attn_decode_fa2_pos_impl(a, true)
+    }
+
+    fn inkling2_attn_decode_fa2_pos_impl(
+        &mut self,
+        a: &Inkling2Fa2DecodePos<'_>,
+        q8: bool,
+    ) -> HipResult<()> {
         self.bind_thread()?;
         let bad = |m: String| {
             Err(HipError::new(
@@ -2336,7 +2571,11 @@ impl Gpu {
                 self.arch
             ));
         };
-        if a.k_cache.len() != kvh || a.v_cache.len() != kvh {
+        if q8 {
+            if a.k_cache.len() != 1 || a.v_cache.len() != 1 {
+                return bad("q8: need one Q8 K plane and one Q8 V plane".into());
+            }
+        } else if a.k_cache.len() != kvh || a.v_cache.len() != kvh {
             return bad("need 8 K and 8 V head planes".into());
         }
         let ring = a.addr.ring_rows as usize;
@@ -2349,7 +2588,11 @@ impl Gpu {
             return bad(format!("n_rel {n_rel}, n_extent {n_extent}"));
         }
         let f32_len = |t: &GpuTensor| t.buf.size() / 4;
-        let plane_bytes = ring * d * 2;
+        let plane_bytes = if q8 {
+            ring * INKLING2_Q8_ROW_BYTES
+        } else {
+            ring * d * 2
+        };
         if f32_len(a.q) < h * d
             || f32_len(a.out) < h * d
             || f32_len(a.rel) < h * n_rel
@@ -2365,15 +2608,29 @@ impl Gpu {
         {
             return bad("operand too small".into());
         }
-        self.ensure_kernel(t.pos.0, t.pos.1, t.partial_pos)?;
+        let (pm, ps, pk) = if q8 {
+            (t.q8.pos.0, t.q8.pos.1, t.q8.partial_pos)
+        } else {
+            (t.pos.0, t.pos.1, t.partial_pos)
+        };
+        self.ensure_kernel(pm, ps, pk)?;
         self.ensure_kernel(t.pos.0, t.pos.1, t.merge_pos)?;
         let p = |t: &GpuTensor| t.buf.as_ptr() as *const c_void;
         let (lse_ptr, oacc_ptr, pos_ptr) = (p(a.lse), p(a.oacc), p(a.addr.pos));
         let isd = 1.0f32 / (d as f32).sqrt();
         let mut b = hip_bridge::KernargBlob::new();
         b.push_ptr(p(a.q));
-        for t in a.k_cache.iter().chain(a.v_cache) {
-            b.push_ptr(p(t));
+        for planes in [a.k_cache, a.v_cache] {
+            if q8 {
+                let base = p(&planes[0]) as *const u8;
+                for i in 0..kvh {
+                    b.push_ptr(unsafe { base.add(i * INKLING2_Q8_HEAD_BYTES) } as *const c_void);
+                }
+            } else {
+                for t in planes {
+                    b.push_ptr(p(t));
+                }
+            }
         }
         b.push_ptr(p(a.rel));
         b.push_ptr(p(a.table));
@@ -2387,7 +2644,7 @@ impl Gpu {
         b.push_f32(isd);
         b.pad_to(16);
         self.launch_blob_recorded(
-            t.partial_pos,
+            pk,
             [cap as u32, kvh as u32, 1],
             [128, 1, 1],
             0,

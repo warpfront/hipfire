@@ -43,14 +43,16 @@
 //!   `m = 0, l = 1`, `score = dot/sqrt(d) + bias[h,k]`.
 //!   Position-correct for any `pos >= 0`: logical row `k` reads physical
 //!   slot `slots[k]` (SWA ring; identity below the ring size), dist from
-//!   the position tags. F16 caches convert on write; the Q8 twin reads packed
-//!   Q8_0 rows and the Q4 twin reads packed HFQ4-G128 rows, dequantizing on load.
+//!   the position tags. K/V caches are the load's KV codec
+//!   ([`crate::gpu::Inkling2KvCodec`]): F16 planes (conversion on load),
+//!   one shared Q8_0 plane per visit and side (FA2 readers only), or
+//!   crate-internal packed raw planes for Q4/fwht bring-up.
 
 use crate::arch_model::Inkling2Bundle;
 use crate::config::Inkling2Config;
 use crate::gpu::{
     swa_gather_map, swa_slot, Inkling2Controller, Inkling2GpuLayer, Inkling2GpuState,
-    Inkling2GpuWeights, Inkling2KvMode, Inkling2XtsLayer, INKLING2_CONV_WIDTH,
+    Inkling2GpuWeights, Inkling2KvCodec, Inkling2XtsLayer, INKLING2_CONV_WIDTH,
 };
 use crate::gpu_prefill::mq_signs_ptrs;
 use hip_bridge::{DeviceBuffer, KernargBlob};
@@ -59,7 +61,9 @@ use hipfire_runtime::llama::{rotate_x_mq_for, weight_gemv};
 use rdna_compute::ffn_activation::{
     CombineOrder, FfnActivation, FfnActivationRows, FfnAwq, MoeCombine, MoeRouterTopK, RouterKind,
 };
-use rdna_compute::inkling2_attention::{inkling2_attn_fa2_splits, Fa2Bias};
+use rdna_compute::inkling2_attention::{
+    inkling2_attn_fa2_long_splits, inkling2_attn_fa2_splits, Fa2Bias,
+};
 use rdna_compute::{DType, Gpu, GpuTensor};
 use std::collections::HashMap;
 use std::ffi::c_void;
@@ -168,170 +172,6 @@ extern "C" __global__ void inkling2_gf_attn_decode_f32(
         __syncthreads();
     }
     out[(size_t)h * 128 + d] = o / l;
-}
-
-// Batched Q8_0 KV write: one block per (head, side), one wave per 32-value
-// group, one launch for K+V. Each group stores an f16 absmax scale + 32 int8.
-extern "C" __global__ void inkling2_gf_kv_write_q8_batched(
-    const float* __restrict__ k_conv,
-    const float* __restrict__ vc,
-    unsigned char* __restrict__ k0, unsigned char* __restrict__ k1,
-    unsigned char* __restrict__ k2, unsigned char* __restrict__ k3,
-    unsigned char* __restrict__ k4, unsigned char* __restrict__ k5,
-    unsigned char* __restrict__ k6, unsigned char* __restrict__ k7,
-    unsigned char* __restrict__ v0, unsigned char* __restrict__ v1,
-    unsigned char* __restrict__ v2, unsigned char* __restrict__ v3,
-    unsigned char* __restrict__ v4, unsigned char* __restrict__ v5,
-    unsigned char* __restrict__ v6, unsigned char* __restrict__ v7,
-    int row_base, int rows, int row_bytes)
-{
-    int h = (int)blockIdx.x;
-    int kv = (int)blockIdx.y;
-    int r = (int)blockIdx.z;
-    int d = (int)threadIdx.x;
-    if (h >= 8 || r >= rows || d >= 128) return;
-    int grp = d / 32, l = d % 32;
-    unsigned char* ks[8] = {k0, k1, k2, k3, k4, k5, k6, k7};
-    unsigned char* vs[8] = {v0, v1, v2, v3, v4, v5, v6, v7};
-    const float* src = (kv == 0 ? k_conv : vc) + ((size_t)r * 8 + h) * 128;
-    unsigned char* row = (kv == 0 ? ks[h] : vs[h]) + (size_t)(row_base + r) * (size_t)row_bytes;
-    float v = src[d];
-    __shared__ float sh[128];
-    sh[d] = fabsf(v);
-    __syncthreads();
-    for (int s = 16; s > 0; s >>= 1) {
-        if (l < s) sh[grp * 32 + l] = fmaxf(sh[grp * 32 + l], sh[grp * 32 + l + s]);
-        __syncthreads();
-    }
-    float amax = sh[grp * 32];
-    float inv = (amax > 0.0f) ? (127.0f / amax) : 0.0f;
-    float qf = roundf(v * inv);
-    qf = fminf(fmaxf(qf, -127.0f), 127.0f);
-    if (l == 0) {
-        float sc = (amax > 0.0f) ? (amax / 127.0f) : 1.0f;
-        ((unsigned short*)row)[grp * 17] = __half_as_ushort(__float2half(sc));
-    }
-    __syncthreads();
-    ((signed char*)row)[grp * 34 + 2 + l] = (signed char)qf;
-}
-
-// Q8_0 twin of the scalar decode attention. Bias is the same precomputed
-// [24,n_kv] rel-sink slab used by the F16 route. Hardware gate still owed:
-// slots [-1, cache_rows] must produce the valid-only reference without OOB reads.
-extern "C" __global__ void inkling2_gf_attn_decode_q8_f32(
-    const float* __restrict__ q,
-    const unsigned char* __restrict__ k0, const unsigned char* __restrict__ k1,
-    const unsigned char* __restrict__ k2, const unsigned char* __restrict__ k3,
-    const unsigned char* __restrict__ k4, const unsigned char* __restrict__ k5,
-    const unsigned char* __restrict__ k6, const unsigned char* __restrict__ k7,
-    const unsigned char* __restrict__ v0, const unsigned char* __restrict__ v1,
-    const unsigned char* __restrict__ v2, const unsigned char* __restrict__ v3,
-    const unsigned char* __restrict__ v4, const unsigned char* __restrict__ v5,
-    const unsigned char* __restrict__ v6, const unsigned char* __restrict__ v7,
-    const float* __restrict__ bias,
-    const int* __restrict__ slots,
-    float* __restrict__ out,
-    int row_stride, int cache_rows, int n_kv, float inv_sqrt_d)
-{
-    int h = (int)blockIdx.x;
-    int d = (int)threadIdx.x;
-    int grp = d / 32, l = d % 32;
-    const unsigned char* ks[8] = {k0, k1, k2, k3, k4, k5, k6, k7};
-    const unsigned char* vs[8] = {v0, v1, v2, v3, v4, v5, v6, v7};
-    const unsigned char* kb = ks[h / 3];
-    const unsigned char* vb = vs[h / 3];
-    const float* qh = q + (size_t)h * 128;
-    const float* bh = bias + (size_t)h * (size_t)n_kv;
-    float qd = qh[d];
-    float m = 0.0f, l_ = 1.0f, o = 0.0f;
-    __shared__ float sh[128];
-    for (int k = 0; k < n_kv; ++k) {
-        int kk = slots[k];
-        // A bad physical slot is an absent key, never an out-of-bounds read.
-        // Keep every barrier unconditional: valid is uniform across the block.
-        const bool valid = (kk >= 0 && kk < cache_rows);
-        float kd = 0.0f;
-        if (valid) {
-            const unsigned char* krow = kb + (size_t)kk * (size_t)row_stride;
-            const unsigned short* ksc = (const unsigned short*)krow;
-            const signed char* kq = (const signed char*)(krow + 2);
-            float ks_ = __half2float(__ushort_as_half(ksc[grp * 17]));
-            kd = ks_ * (float)kq[grp * 34 + l];
-        }
-        sh[d] = qd * kd;
-        __syncthreads();
-        for (int s = 64; s > 0; s >>= 1) {
-            if (d < s) sh[d] += sh[d + s];
-            __syncthreads();
-        }
-        float s = valid ? sh[0] * inv_sqrt_d + bh[k] : -INFINITY;
-        float m_new = fmaxf(m, s);
-        float a = expf(m - m_new);
-        float e = valid ? expf(s - m_new) : 0.0f;
-        l_ = l_ * a + e;
-        float vd = 0.0f;
-        if (valid) {
-            const unsigned char* vrow = vb + (size_t)kk * (size_t)row_stride;
-            const unsigned short* vsc = (const unsigned short*)vrow;
-            const signed char* vq = (const signed char*)(vrow + 2);
-            float vs_ = __half2float(__ushort_as_half(vsc[grp * 17]));
-            vd = vs_ * (float)vq[grp * 34 + l];
-        }
-        o = o * a + e * vd;
-        m = m_new;
-        __syncthreads();
-    }
-    out[(size_t)h * 128 + d] = o / l_;
-}
-
-// HFQ4-G128 twin of the batched writer. One 32-thread wave per (head, side,
-// row) reproduces the generic writer's min/max, round-to-nearest-even and
-// nibble order, but addresses Inkling2's head-major [slot][72 B] records.
-extern "C" __global__ void inkling2_gf_kv_write_q4_batched(
-    const float* __restrict__ k_conv,
-    const float* __restrict__ vc,
-    unsigned char* __restrict__ k0, unsigned char* __restrict__ k1,
-    unsigned char* __restrict__ k2, unsigned char* __restrict__ k3,
-    unsigned char* __restrict__ k4, unsigned char* __restrict__ k5,
-    unsigned char* __restrict__ k6, unsigned char* __restrict__ k7,
-    unsigned char* __restrict__ v0, unsigned char* __restrict__ v1,
-    unsigned char* __restrict__ v2, unsigned char* __restrict__ v3,
-    unsigned char* __restrict__ v4, unsigned char* __restrict__ v5,
-    unsigned char* __restrict__ v6, unsigned char* __restrict__ v7,
-    int row_base, int rows, int row_stride)
-{
-    int h = (int)blockIdx.x;
-    int kv = (int)blockIdx.y;
-    int r = (int)blockIdx.z;
-    int tid = (int)threadIdx.x;
-    if (h >= 8 || r >= rows || tid >= 32) return;
-    unsigned char* ks[8] = {k0, k1, k2, k3, k4, k5, k6, k7};
-    unsigned char* vs[8] = {v0, v1, v2, v3, v4, v5, v6, v7};
-    const float* src = (kv == 0 ? k_conv : vc) + ((size_t)r * 8 + h) * 128;
-    unsigned char* row = (kv == 0 ? ks[h] : vs[h]) + (size_t)(row_base + r) * (size_t)row_stride;
-    float x0 = src[tid * 4];
-    float x1 = src[tid * 4 + 1];
-    float x2 = src[tid * 4 + 2];
-    float x3 = src[tid * 4 + 3];
-    float local_min = fminf(fminf(x0, x1), fminf(x2, x3));
-    float local_max = fmaxf(fmaxf(x0, x1), fmaxf(x2, x3));
-    for (int offset = 16; offset > 0; offset >>= 1) {
-        local_min = fminf(local_min, __shfl_xor(local_min, offset));
-        local_max = fmaxf(local_max, __shfl_xor(local_max, offset));
-    }
-    float scale = (local_max - local_min) / 15.0f;
-    float zero = local_min;
-    float inv_scale = (scale > 0.0f) ? (1.0f / scale) : 0.0f;
-    if (tid == 0) {
-        *(float*)row = scale;
-        *(float*)(row + 4) = zero;
-    }
-    int q0 = __float2int_rn((x0 - zero) * inv_scale); q0 = max(0, min(15, q0));
-    int q1 = __float2int_rn((x1 - zero) * inv_scale); q1 = max(0, min(15, q1));
-    int q2 = __float2int_rn((x2 - zero) * inv_scale); q2 = max(0, min(15, q2));
-    int q3 = __float2int_rn((x3 - zero) * inv_scale); q3 = max(0, min(15, q3));
-    row[8 + tid * 2] = (unsigned char)((q1 << 4) | q0);
-    row[8 + tid * 2 + 1] = (unsigned char)((q3 << 4) | q2);
 }
 
 // HFQ4-G128 scalar decode attention. Dequantization matches the FA2 fill
@@ -901,23 +741,6 @@ pub(crate) fn ensure_kernels(gpu: &mut Gpu) -> Result<(), String> {
     .map_err(|e| format!("inkling2 gpu fwd: attn kernel: {e:?}"))?;
     Ok(())
 }
-
-pub(crate) fn ensure_q8_kernels(gpu: &mut Gpu) -> Result<(), String> {
-    gpu.ensure_kernel_public(
-        INKLING2_GF_MODULE,
-        INKLING2_GF_HIP_SRC,
-        "inkling2_gf_kv_write_q8_batched",
-    )
-    .map_err(|e| format!("inkling2 gpu fwd: q8 kv write kernel: {e:?}"))?;
-    gpu.ensure_kernel_public(
-        INKLING2_GF_MODULE,
-        INKLING2_GF_HIP_SRC,
-        "inkling2_gf_attn_decode_q8_f32",
-    )
-    .map_err(|e| format!("inkling2 gpu fwd: q8 attn kernel: {e:?}"))?;
-    Ok(())
-}
-
 pub(crate) fn ensure_q4_kernels(gpu: &mut Gpu) -> Result<(), String> {
     gpu.ensure_kernel_public(
         INKLING2_GF_MODULE,
@@ -1019,102 +842,7 @@ fn launch_conv(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn launch_kv_write_q8(
-    gpu: &mut Gpu,
-    k_conv: &GpuTensor,
-    vc: &GpuTensor,
-    k_cache: &[GpuTensor],
-    v_cache: &[GpuTensor],
-    row_base: usize,
-    rows: usize,
-    row_bytes: usize,
-) -> Result<(), String> {
-    if k_cache.len() != 8 || v_cache.len() != 8 {
-        return Err("inkling2 gpu fwd: q8 kv write needs 8 K and 8 V planes".into());
-    }
-    if row_bytes != 136 || rows == 0 {
-        return Err(format!(
-            "inkling2 gpu fwd: q8 row stride must be 136 and rows > 0, got {row_bytes}/{rows}"
-        ));
-    }
-    let src_bytes = rows
-        .checked_mul(8 * 128 * 4)
-        .ok_or("inkling2 gpu fwd: q8 source extent overflows")?;
-    if k_conv.dtype != DType::F32
-        || vc.dtype != DType::F32
-        || k_conv.byte_size() < src_bytes
-        || vc.byte_size() < src_bytes
-        || k_conv.buf.size() < src_bytes
-        || vc.buf.size() < src_bytes
-    {
-        return Err("inkling2 gpu fwd: q8 kv source bank must be F32 [rows,8,128]".into());
-    }
-    let end = row_base
-        .checked_add(rows)
-        .and_then(|v| v.checked_mul(row_bytes));
-    if i32::try_from(row_base).is_err()
-        || i32::try_from(rows).is_err()
-        || end.is_none_or(|v| {
-            k_cache.iter().chain(v_cache.iter()).any(|t| {
-                t.dtype != DType::Q8_0
-                    || t.byte_size() < v
-                    || t.byte_size() % row_bytes != 0
-                    || t.buf.size() < v
-            })
-        })
-    {
-        return Err("inkling2 gpu fwd: q8 plane extent or row range is invalid".into());
-    }
-    let mut blob = KernargBlob::new();
-    blob.push_ptr(k_conv.buf.as_ptr());
-    blob.push_ptr(vc.buf.as_ptr());
-    for t in k_cache {
-        blob.push_ptr(t.buf.as_ptr());
-    }
-    for t in v_cache {
-        blob.push_ptr(t.buf.as_ptr());
-    }
-    blob.push_i32(row_base as i32);
-    blob.push_i32(rows as i32);
-    blob.push_i32(row_bytes as i32);
-    blob.pad_to(16);
-    gpu.launch_kernel_blob(
-        "inkling2_gf_kv_write_q8_batched",
-        [8, 2, rows as u32],
-        [128, 1, 1],
-        128 * 4,
-        blob.as_mut_slice(),
-    )
-    .map_err(|e| format!("inkling2 gpu fwd: q8 kv write launch: {e:?}"))
-}
-
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn launch_kv_write_q8_batched(
-    gpu: &mut Gpu,
-    k_conv: &GpuTensor,
-    vc: &GpuTensor,
-    k_cache: &[GpuTensor],
-    v_cache: &[GpuTensor],
-    wpos: usize,
-    row_bytes: usize,
-) -> Result<(), String> {
-    launch_kv_write_q8(gpu, k_conv, vc, k_cache, v_cache, wpos, 1, row_bytes)
-}
-
-/// Quantize all rows of a blocked prefill into head-major Q8 staging planes.
-pub(crate) fn launch_kv_write_q8_rows(
-    gpu: &mut Gpu,
-    k_conv: &GpuTensor,
-    vc: &GpuTensor,
-    k_stage: &[GpuTensor],
-    v_stage: &[GpuTensor],
-    rows: usize,
-    row_bytes: usize,
-) -> Result<(), String> {
-    launch_kv_write_q8(gpu, k_conv, vc, k_stage, v_stage, 0, rows, row_bytes)
-}
-
-#[allow(clippy::too_many_arguments)]
+/// Quantize all rows of a blocked prefill into head-major Q4 staging planes.
 fn launch_kv_write_q4(
     gpu: &mut Gpu,
     k_conv: &GpuTensor,
@@ -1197,7 +925,6 @@ pub(crate) fn launch_kv_write_q4_batched(
     launch_kv_write_q4(gpu, k_conv, vc, k_cache, v_cache, wpos, 1, row_bytes)
 }
 
-/// Quantize all rows of a blocked prefill into head-major Q4 staging planes.
 pub(crate) fn launch_kv_write_q4_rows(
     gpu: &mut Gpu,
     k_conv: &GpuTensor,
@@ -1215,7 +942,7 @@ pub(crate) fn launch_kv_write_q4_rows(
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn launch_kv_write_packed_batched(
     gpu: &mut Gpu,
-    kv_mode: Inkling2KvMode,
+    kv_codec: Inkling2KvCodec,
     k_conv: &GpuTensor,
     vc: &GpuTensor,
     k_cache: &[GpuTensor],
@@ -1223,14 +950,11 @@ pub(crate) fn launch_kv_write_packed_batched(
     wpos: usize,
     row_bytes: usize,
 ) -> Result<(), String> {
-    match kv_mode {
-        Inkling2KvMode::Q8 => {
-            launch_kv_write_q8_batched(gpu, k_conv, vc, k_cache, v_cache, wpos, row_bytes)
-        }
-        Inkling2KvMode::Q4 => {
+    match kv_codec {
+        Inkling2KvCodec::Q4 => {
             launch_kv_write_q4_batched(gpu, k_conv, vc, k_cache, v_cache, wpos, row_bytes)
         }
-        Inkling2KvMode::Fwht4Lloyd4 => {
+        Inkling2KvCodec::Fwht4Lloyd4 => {
             launch_kv_write_fwht4_lloyd4_batched(gpu, k_conv, vc, k_cache, v_cache, wpos, row_bytes)
         }
         other => Err(format!(
@@ -1245,7 +969,7 @@ pub(crate) fn launch_kv_write_packed_batched(
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn launch_kv_write_packed_rows(
     gpu: &mut Gpu,
-    kv_mode: Inkling2KvMode,
+    kv_codec: Inkling2KvCodec,
     k_conv: &GpuTensor,
     vc: &GpuTensor,
     k_stage: &[GpuTensor],
@@ -1253,14 +977,11 @@ pub(crate) fn launch_kv_write_packed_rows(
     rows: usize,
     row_bytes: usize,
 ) -> Result<(), String> {
-    match kv_mode {
-        Inkling2KvMode::Q8 => {
-            launch_kv_write_q8_rows(gpu, k_conv, vc, k_stage, v_stage, rows, row_bytes)
-        }
-        Inkling2KvMode::Q4 => {
+    match kv_codec {
+        Inkling2KvCodec::Q4 => {
             launch_kv_write_q4_rows(gpu, k_conv, vc, k_stage, v_stage, rows, row_bytes)
         }
-        Inkling2KvMode::Fwht4Lloyd4 => {
+        Inkling2KvCodec::Fwht4Lloyd4 => {
             launch_kv_write_fwht4_lloyd4_rows(gpu, k_conv, vc, k_stage, v_stage, rows, row_bytes)
         }
         other => Err(format!(
@@ -1529,7 +1250,7 @@ pub(crate) fn launch_attn(
     n_kv: usize,
     n_head: usize,
     head_dim: usize,
-    kv_mode: Inkling2KvMode,
+    kv_codec: Inkling2KvCodec,
 ) -> Result<(), String> {
     if k_cache.len() != 8 || v_cache.len() != 8 {
         return Err("inkling2 gpu fwd: need exactly 8 K and 8 V caches".to_string());
@@ -1537,10 +1258,10 @@ pub(crate) fn launch_attn(
     if head_dim != 128 {
         return Err("inkling2 gpu fwd: attn kernel is head_dim=128".to_string());
     }
-    let row_bytes = kv_mode.kv_row_bytes(head_dim);
-    if kv_mode != Inkling2KvMode::F16
+    let row_bytes = kv_codec.kv_row_bytes(head_dim);
+    if kv_codec != Inkling2KvCodec::F16
         && k_cache.iter().chain(v_cache.iter()).any(|t| {
-            t.dtype != kv_mode.dtype()
+            t.dtype != kv_codec.dtype()
                 || t.byte_size() < row_bytes
                 || t.byte_size() % row_bytes != 0
                 || t.buf.size() < t.byte_size()
@@ -1559,18 +1280,14 @@ pub(crate) fn launch_attn(
     blob.push_ptr(bias.buf.as_ptr());
     blob.push_ptr(slots.buf.as_ptr());
     blob.push_ptr(out.buf.as_ptr());
-    let (func, block, shared) = match kv_mode {
-        Inkling2KvMode::F16 => ("inkling2_gf_attn_decode_f32", 128, 128 * 4),
-        Inkling2KvMode::Q8 => {
-            let cache_rows = packed_cache_rows(k_cache, v_cache, row_bytes)
-                .ok_or("inkling2 gpu fwd: q8 cache row capacity is unavailable")?;
-            let cache_rows = i32::try_from(cache_rows)
-                .map_err(|_| "inkling2 gpu fwd: q8 cache row capacity exceeds i32".to_string())?;
-            blob.push_i32(row_bytes as i32);
-            blob.push_i32(cache_rows);
-            ("inkling2_gf_attn_decode_q8_f32", 128, 128 * 4)
+    let (func, block, shared) = match kv_codec {
+        Inkling2KvCodec::F16 => ("inkling2_gf_attn_decode_f32", 128, 128 * 4),
+        Inkling2KvCodec::Q8 => {
+            return Err(kv_codec
+                .refuse_scalar_attention()
+                .expect_err("q8 scalar attention is refused"));
         }
-        Inkling2KvMode::Q4 => {
+        Inkling2KvCodec::Q4 => {
             let cache_rows = packed_cache_rows(k_cache, v_cache, row_bytes)
                 .ok_or("inkling2 gpu fwd: q4 cache row capacity is unavailable")?;
             let cache_rows = i32::try_from(cache_rows)
@@ -1579,7 +1296,7 @@ pub(crate) fn launch_attn(
             blob.push_i32(cache_rows);
             ("inkling2_gf_attn_decode_q4_f32", 128, 128 * 4)
         }
-        Inkling2KvMode::Fwht4Lloyd4 => {
+        Inkling2KvCodec::Fwht4Lloyd4 => {
             if row_bytes != 68 {
                 return Err(
                     "inkling2 gpu fwd: fwht4/lloyd4 attention requires 68-byte rows".into(),
@@ -1597,7 +1314,7 @@ pub(crate) fn launch_attn(
             blob.push_i32(cache_rows);
             ("inkling2_gf_attn_decode_fwht4_lloyd4_f32", 32, 0)
         }
-        Inkling2KvMode::Fwht3Lloyd3 => {
+        Inkling2KvCodec::Fwht3Lloyd3 => {
             if row_bytes != 52 {
                 return Err(
                     "inkling2 gpu fwd: fwht3/lloyd3 attention requires 52-byte rows".into(),
@@ -1615,7 +1332,7 @@ pub(crate) fn launch_attn(
             blob.push_i32(cache_rows);
             ("inkling2_gf_attn_decode_fwht3_lloyd3_f32", 32, 0)
         }
-        Inkling2KvMode::Fwht2Lloyd2 => {
+        Inkling2KvCodec::Fwht2Lloyd2 => {
             if row_bytes != 36 {
                 return Err(
                     "inkling2 gpu fwd: fwht2/lloyd2 attention requires 36-byte rows".into(),
@@ -1664,41 +1381,7 @@ fn packed_cache_rows(
         .min()
 }
 
-// Host Q8_0 codec: pins the writer/reader byte contract without a GPU.
-fn q8_quantize_row_f32(x: &[f32]) -> Vec<u8> {
-    assert!(!x.is_empty() && x.len().is_multiple_of(32));
-    assert!(x.iter().all(|v| v.is_finite()));
-    let mut out = vec![0u8; Inkling2KvMode::Q8.kv_row_bytes(x.len())];
-    for (g, blk) in x.chunks_exact(32).enumerate() {
-        let amax = blk.iter().fold(0.0f32, |m, &v| m.max(v.abs()));
-        let scale = if amax > 0.0 { amax / 127.0 } else { 1.0 };
-        let bits = half::f16::from_f32(scale).to_bits().to_le_bytes();
-        out[g * 34] = bits[0];
-        out[g * 34 + 1] = bits[1];
-        let inv = if amax > 0.0 { 127.0 / amax } else { 0.0 };
-        for (l, &v) in blk.iter().enumerate() {
-            out[g * 34 + 2 + l] = (v * inv).round().clamp(-127.0, 127.0) as i8 as u8;
-        }
-    }
-    out
-}
-
-fn q8_dequantize_row(q: &[u8], hd: usize) -> Vec<f32> {
-    assert_eq!(q.len(), Inkling2KvMode::Q8.kv_row_bytes(hd));
-    let mut out = vec![0.0f32; hd];
-    for g in 0..hd / 32 {
-        let bits = u16::from_le_bytes([q[g * 34], q[g * 34 + 1]]);
-        let scale = half::f16::from_bits(bits).to_f32();
-        for l in 0..32 {
-            out[g * 32 + l] = scale * (q[g * 34 + 2 + l] as i8 as f32);
-        }
-    }
-    out
-}
-
-// Host HFQ4-G128 codec: same 72-byte record and round-to-nearest-even nibble
-// contract as kv_cache_write_hfq4. Dequantization stays F32 here; the scalar
-// kernel applies the separate F16 fill-precision cast.
+// Host Q4 codec: pins the writer/reader byte contract without a GPU.
 fn q4_quantize_row_f32(x: &[f32]) -> Vec<u8> {
     assert_eq!(x.len(), 128);
     assert!(x.iter().all(|v| v.is_finite()));
@@ -1706,7 +1389,7 @@ fn q4_quantize_row_f32(x: &[f32]) -> Vec<u8> {
     let max = x.iter().fold(f32::NEG_INFINITY, |m, &v| m.max(v));
     let scale = (max - min) / 15.0;
     let inv_scale = if scale > 0.0 { 1.0 / scale } else { 0.0 };
-    let mut out = vec![0u8; Inkling2KvMode::Q4.kv_row_bytes(x.len())];
+    let mut out = vec![0u8; Inkling2KvCodec::Q4.kv_row_bytes(x.len())];
     out[..4].copy_from_slice(&scale.to_le_bytes());
     out[4..8].copy_from_slice(&min.to_le_bytes());
     for i in 0..x.len() / 2 {
@@ -1817,7 +1500,7 @@ fn fwht4_lloyd4_quantize_row_f32(x: &[f32]) -> Vec<u8> {
     } else {
         orig_norm
     };
-    let mut out = vec![0u8; Inkling2KvMode::Fwht4Lloyd4.kv_row_bytes(128)];
+    let mut out = vec![0u8; Inkling2KvCodec::Fwht4Lloyd4.kv_row_bytes(128)];
     out[..4].copy_from_slice(&cnorm.to_le_bytes());
     for i in 0..64 {
         out[4 + i] = (codes[2 * i + 1] << 4) | codes[2 * i];
@@ -2073,6 +1756,57 @@ fn fwht_lloyd_attention_reference(
         }
     }
     out
+}
+
+/// Write one F32 K or V row (`[n_kv_heads * head_dim]`) into a visit's Q8_0
+/// plane with the shared writers: global visits at row `*pos`, SWA visits at
+/// ring slot `*pos % ring_rows` (`swa_slot`). `pos` is a device i32 holding
+/// the absolute position.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn write_q8_row(
+    gpu: &mut Gpu,
+    plane: &GpuTensor,
+    src: &GpuTensor,
+    pos: &DeviceBuffer,
+    swa: bool,
+    ring_rows: usize,
+    n_kv_heads: usize,
+    head_dim: usize,
+) -> Result<(), String> {
+    let r = if swa {
+        gpu.kv_cache_write_q8_0_ring(plane, src, pos, n_kv_heads, head_dim, ring_rows)
+    } else {
+        gpu.kv_cache_write_q8_0(plane, src, pos, n_kv_heads, head_dim)
+    };
+    r.map_err(|e| format!("inkling2: Q8 KV row write: {e:?}"))
+}
+
+/// The split-KV FA2 decode attention over the load's KV codec: the F16 head
+/// planes, or the one-element Q8_0 plane slices of the visit.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn fa2_decode(
+    gpu: &mut Gpu,
+    codec: Inkling2KvCodec,
+    q: &GpuTensor,
+    k_cache: &[GpuTensor],
+    v_cache: &[GpuTensor],
+    bias: Fa2Bias<'_>,
+    slots: &GpuTensor,
+    lse: &GpuTensor,
+    oacc: &GpuTensor,
+    out: &GpuTensor,
+    n_kv: usize,
+    splits: usize,
+) -> Result<(), hip_bridge::HipError> {
+    if codec.is_q8() {
+        gpu.inkling2_attn_decode_fa2_q8(
+            q, k_cache, v_cache, bias, slots, lse, oacc, out, n_kv, splits,
+        )
+    } else {
+        gpu.inkling2_attn_decode_fa2(
+            q, k_cache, v_cache, bias, slots, lse, oacc, out, n_kv, splits,
+        )
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -2946,99 +2680,133 @@ fn run_visit(
     step!(cap_put(cap, gpu, "rc", &tmp[r]), "capture");
     step!(cap_put(cap, gpu, "sinks", &tmp[sinks]), "capture");
     step!(cap_put(cap, gpu, "rel_bias", &tmp[rel_bias]), "capture");
-    // KV write, then decode attention over 0..n_kv.
-    match gs.kv_mode {
-        Inkling2KvMode::F16 => {
-            for h in 0..nkv {
-                let src_k = step!(head_view(&tmp[k_conv], h, hd), "view");
-                let dst_k = gs.k_cache[visit][h].sub_offset(wpos * hd, hd);
-                step!(
-                    gpu.convert_f32_to_f16_into(&src_k, &dst_k, hd),
-                    "k cache write"
-                );
-                let src_v = step!(head_view(&tmp[vc], h, hd), "view");
-                let dst_v = gs.v_cache[visit][h].sub_offset(wpos * hd, hd);
-                step!(
-                    gpu.convert_f32_to_f16_into(&src_v, &dst_v, hd),
-                    "v cache write"
-                );
-            }
+    // KV write (F32 -> the load's codec rows), then decode attention over 0..n_kv.
+    // Q8 takes the shared writers; packed bring-up codecs take their per-head
+    // raw writers; F16 converts per row.
+    if gs.kv_codec.is_q8() {
+        // Shared Q8_0 writers over the F32 K / V rows: global visits write row
+        // `pos`, SWA visits ring slot `pos % rows` (= `wpos`).
+        let pos_t = step!(
+            upload_pooled(gpu, &(pos as i32).to_le_bytes(), &[4], DType::Raw, "kv pos"),
+            "kv pos"
+        );
+        tmp.push(pos_t);
+        let pi = tmp.len() - 1;
+        step!(
+            write_q8_row(
+                gpu,
+                &gs.k_cache[visit][0],
+                &tmp[k_conv],
+                &tmp[pi].buf,
+                swa,
+                rows,
+                nkv,
+                hd
+            ),
+            "k cache write"
+        );
+        step!(
+            write_q8_row(
+                gpu,
+                &gs.v_cache[visit][0],
+                &tmp[vc],
+                &tmp[pi].buf,
+                swa,
+                rows,
+                nkv,
+                hd
+            ),
+            "v cache write"
+        );
+    } else if !matches!(
+        gs.kv_codec,
+        Inkling2KvCodec::F16 | Inkling2KvCodec::Q8
+    ) {
+        let row_bytes = gs.kv_codec.kv_row_bytes(hd);
+        match gs.kv_codec {
+            Inkling2KvCodec::Q4 => step!(
+                launch_kv_write_q4_batched(
+                    gpu,
+                    &tmp[k_conv],
+                    &tmp[vc],
+                    &gs.k_cache[visit],
+                    &gs.v_cache[visit],
+                    wpos,
+                    row_bytes,
+                ),
+                "q4 kv write"
+            ),
+            Inkling2KvCodec::Fwht4Lloyd4 => step!(
+                launch_kv_write_fwht4_lloyd4_batched(
+                    gpu,
+                    &tmp[k_conv],
+                    &tmp[vc],
+                    &gs.k_cache[visit],
+                    &gs.v_cache[visit],
+                    wpos,
+                    row_bytes,
+                ),
+                "fwht4/lloyd4 kv write"
+            ),
+            Inkling2KvCodec::Fwht3Lloyd3 => step!(
+                launch_kv_write_fwht_lloyd_batched(
+                    gpu,
+                    &tmp[k_conv],
+                    &tmp[vc],
+                    &gs.k_cache[visit],
+                    &gs.v_cache[visit],
+                    wpos,
+                    row_bytes,
+                    3,
+                ),
+                "fwht3/lloyd3 kv write"
+            ),
+            Inkling2KvCodec::Fwht2Lloyd2 => step!(
+                launch_kv_write_fwht_lloyd_batched(
+                    gpu,
+                    &tmp[k_conv],
+                    &tmp[vc],
+                    &gs.k_cache[visit],
+                    &gs.v_cache[visit],
+                    wpos,
+                    row_bytes,
+                    2,
+                ),
+                "fwht2/lloyd2 kv write"
+            ),
+            _ => unreachable!("packed branch holds only packed codecs"),
         }
-        Inkling2KvMode::Q8 => step!(
-            launch_kv_write_q8_batched(
-                gpu,
-                &tmp[k_conv],
-                &tmp[vc],
-                &gs.k_cache[visit],
-                &gs.v_cache[visit],
-                wpos,
-                gs.kv_mode.kv_row_bytes(hd),
-            ),
-            "q8 kv write"
-        ),
-        Inkling2KvMode::Q4 => step!(
-            launch_kv_write_q4_batched(
-                gpu,
-                &tmp[k_conv],
-                &tmp[vc],
-                &gs.k_cache[visit],
-                &gs.v_cache[visit],
-                wpos,
-                gs.kv_mode.kv_row_bytes(hd),
-            ),
-            "q4 kv write"
-        ),
-        Inkling2KvMode::Fwht4Lloyd4 => step!(
-            launch_kv_write_fwht4_lloyd4_batched(
-                gpu,
-                &tmp[k_conv],
-                &tmp[vc],
-                &gs.k_cache[visit],
-                &gs.v_cache[visit],
-                wpos,
-                gs.kv_mode.kv_row_bytes(hd),
-            ),
-            "fwht4/lloyd4 kv write"
-        ),
-        Inkling2KvMode::Fwht3Lloyd3 => step!(
-            launch_kv_write_fwht_lloyd_batched(
-                gpu,
-                &tmp[k_conv],
-                &tmp[vc],
-                &gs.k_cache[visit],
-                &gs.v_cache[visit],
-                wpos,
-                gs.kv_mode.kv_row_bytes(hd),
-                3,
-            ),
-            "fwht3/lloyd3 kv write"
-        ),
-        Inkling2KvMode::Fwht2Lloyd2 => step!(
-            launch_kv_write_fwht_lloyd_batched(
-                gpu,
-                &tmp[k_conv],
-                &tmp[vc],
-                &gs.k_cache[visit],
-                &gs.v_cache[visit],
-                wpos,
-                gs.kv_mode.kv_row_bytes(hd),
-                2,
-            ),
-            "fwht2/lloyd2 kv write"
-        ),
+    } else {
+        for h in 0..nkv {
+            let src_k = step!(head_view(&tmp[k_conv], h, hd), "view");
+            let dst_k = gs.k_cache[visit][h].sub_offset(wpos * hd, hd);
+            step!(
+                gpu.convert_f32_to_f16_into(&src_k, &dst_k, hd),
+                "k cache write"
+            );
+            let src_v = step!(head_view(&tmp[vc], h, hd), "view");
+            let dst_v = gs.v_cache[visit][h].sub_offset(wpos * hd, hd);
+            step!(
+                gpu.convert_f32_to_f16_into(&src_v, &dst_v, hd),
+                "v cache write"
+            );
+        }
+
     }
     gs.visit_cap[visit] = pos + 1;
     let attn_heads = step!(at(gpu, &mut tmp, &[eattn], "attn_heads"), "alloc");
-    if gs.attn_fa2 && gs.kv_mode.supports_fa2() {
-        // F16 split-KV FA2 (gfx1201): same q / KV / biased scores / ring slots;
+    if gs.attn_fa2 && gs.kv_codec.supports_fa2() {
+        // F16 split-KV FA2: same q / KV / biased scores / ring slots;
         // partition scratch is the state's persistent `fa2_lse` / `fa2_oacc`.
-        // Packed modes keep the scalar kernel here; Q4 decode FA2 lives in
+        // Packed modes keep the scalar kernel here; packed decode FA2 lives in
         // the one-row blocked path.
-        let splits = inkling2_attn_fa2_splits(n_kv);
+        let splits = inkling2_attn_fa2_splits(n_kv, inkling2_attn_fa2_long_splits(&gpu.arch_caps));
         let qv = step!(view2(&tmp[q], nh, hd), "view");
         step!(
             hip(
-                gpu.inkling2_attn_decode_fa2(
+                fa2_decode(
+                    gpu,
+                    gs.kv_codec,
                     &qv,
                     &gs.k_cache[visit],
                     &gs.v_cache[visit],
@@ -3055,6 +2823,7 @@ fn run_visit(
             "attn"
         );
     } else {
+        step!(gs.kv_codec.refuse_scalar_attention(), "attn");
         let qv = step!(view2(&tmp[q], nh, hd), "view");
         step!(
             launch_attn(
@@ -3068,7 +2837,7 @@ fn run_visit(
                 n_kv,
                 nh,
                 hd,
-                gs.kv_mode,
+                gs.kv_codec,
             ),
             "attn"
         );
@@ -3458,6 +3227,9 @@ fn drive(
             cfg.n_phys
         ));
     }
+    if gs.verify_open {
+        return Err("inkling2 gpu fwd: a verify window is open on this state".into());
+    }
     if pos != gs.seq_pos {
         return Err(format!(
             "inkling2 gpu fwd: pos {pos} != seq_pos {} (out-of-order)",
@@ -3465,13 +3237,15 @@ fn drive(
         ));
     }
     ensure_kernels(gpu)?;
-    match gs.kv_mode {
-        Inkling2KvMode::F16 => {}
-        Inkling2KvMode::Q8 => ensure_q8_kernels(gpu)?,
-        Inkling2KvMode::Q4 => ensure_q4_kernels(gpu)?,
-        Inkling2KvMode::Fwht4Lloyd4 => ensure_fwht4_lloyd4_kernels(gpu)?,
-        Inkling2KvMode::Fwht3Lloyd3 => ensure_fwht3_lloyd3_kernels(gpu)?,
-        Inkling2KvMode::Fwht2Lloyd2 => ensure_fwht2_lloyd2_kernels(gpu)?,
+    match gs.kv_codec {
+        Inkling2KvCodec::F16 => {}
+        // Q8 scalar is refused at the attention dispatch; ensure the base
+        // kernels only (beta's Q8 FA2 kernels are ensured at its call sites).
+        Inkling2KvCodec::Q8 => ensure_kernels(gpu)?,
+        Inkling2KvCodec::Q4 => ensure_q4_kernels(gpu)?,
+        Inkling2KvCodec::Fwht4Lloyd4 => ensure_fwht4_lloyd4_kernels(gpu)?,
+        Inkling2KvCodec::Fwht3Lloyd3 => ensure_fwht3_lloyd3_kernels(gpu)?,
+        Inkling2KvCodec::Fwht2Lloyd2 => ensure_fwht2_lloyd2_kernels(gpu)?,
     }
     let mut o = Owned::default();
     let r = drive_body(
@@ -3993,14 +3767,14 @@ mod tests {
     // pointer arithmetic + size checks, no kernel launch.
     use super::{
         ensure_fwht2_lloyd2_kernels, ensure_fwht3_lloyd3_kernels, ensure_fwht4_lloyd4_kernels,
-        ensure_q4_kernels, ensure_q8_kernels, fwht128_cpu, fwht4_lloyd4_attention_reference,
+        ensure_q4_kernels, fwht128_cpu, fwht4_lloyd4_attention_reference,
         fwht4_lloyd4_dequantize_row, fwht4_lloyd4_quantize_row_f32, fwht_lloyd_attention_reference,
         fwht_lloyd_dequantize_row, fwht_lloyd_quantize_row_f32, head_view, launch_attn,
         launch_fwht_o_postinvert, launch_fwht_q_preconvert, launch_kv_write_fwht4_lloyd4_batched,
         launch_kv_write_fwht4_lloyd4_rows, launch_kv_write_fwht_lloyd_batched,
-        launch_kv_write_q4_batched, launch_kv_write_q4_rows, launch_kv_write_q8_batched,
-        launch_kv_write_q8_rows, packed_cache_rows, q4_quantize_row_f32, q8_dequantize_row,
-        q8_quantize_row_f32, sub_buf, upload_pooled, view2, Inkling2GpuState, Inkling2KvMode,
+        launch_kv_write_q4_batched, launch_kv_write_q4_rows,
+        packed_cache_rows, q4_quantize_row_f32, sub_buf, upload_pooled, view2, Inkling2GpuState,
+        Inkling2KvCodec,
     };
     use hip_bridge::DeviceBuffer;
     use hipfire_runtime::weight_backend::dequantize_weight_to_f32 as q4_decode;
@@ -4079,32 +3853,6 @@ mod tests {
         assert!(sub_buf(&t, 0, 101, "t").is_err());
         assert!(sub_buf(&t, 37, 64, "t").is_err());
         assert!(sub_buf(&t, usize::MAX, 1, "t").is_err());
-    }
-
-    #[test]
-    fn q8_codec_zero_group_and_roundtrip() {
-        let zero = vec![0.0f32; 128];
-        let z = q8_quantize_row_f32(&zero);
-        assert_eq!(z.len(), 136);
-        for g in 0..4 {
-            assert_eq!(
-                &z[g * 34..g * 34 + 2],
-                &half::f16::from_f32(1.0).to_bits().to_le_bytes()
-            );
-            assert!(z[g * 34 + 2..g * 34 + 34].iter().all(|&b| b == 0));
-        }
-        assert_eq!(q8_dequantize_row(&z, 128), zero);
-
-        let mut x = vec![0.0f32; 128];
-        x[0] = -1.0;
-        x[31] = 1.0;
-        let q = q8_quantize_row_f32(&x);
-        assert_eq!(q[2] as i8, -127);
-        assert_eq!(q[33] as i8, 127);
-        let back = q8_dequantize_row(&q, 128);
-        let scale = half::f16::from_bits(u16::from_le_bytes([q[0], q[1]])).to_f32();
-        assert!((back[0] + 1.0).abs() <= scale);
-        assert!((back[31] - 1.0).abs() <= scale);
     }
 
     #[test]
@@ -4700,7 +4448,7 @@ mod tests {
             n,
             Q4_FA2_HEADS,
             Q4_FA2_DIM,
-            Inkling2KvMode::Q4,
+            Inkling2KvCodec::Q4,
         )
         .expect("scalar Q4 attention");
         get_f32(gpu, out)
@@ -4874,7 +4622,9 @@ mod tests {
     #[test]
     #[ignore = "requires gfx1100 or gfx1151 and the HIP toolchain"]
     fn gpu_q4_fa2_kt64_matches_scalar_q4_maps_wrap_bad_slots_and_empty_splits() {
-        use rdna_compute::inkling2_attention::inkling2_attn_fa2_splits;
+        use rdna_compute::inkling2_attention::{
+            inkling2_attn_fa2_long_splits, inkling2_attn_fa2_splits,
+        };
 
         let mut gpu = Gpu::init().expect("GPU required");
         assert!(
@@ -5032,7 +4782,7 @@ mod tests {
             );
             let case_worst = q4_fa2_assert_close("POS", &pos.0, &scalar);
             worst = worst.max(case_worst);
-            let live = inkling2_attn_fa2_splits(n);
+            let live = inkling2_attn_fa2_splits(n, inkling2_attn_fa2_long_splits(&gpu.arch_caps));
             assert_eq!(
                 pos.1[live * Q4_FA2_HEADS..]
                     .iter()
@@ -5217,7 +4967,7 @@ mod tests {
             n,
             FWHT4_FA2_HEADS,
             FWHT4_FA2_DIM,
-            Inkling2KvMode::Fwht4Lloyd4,
+            Inkling2KvCodec::Fwht4Lloyd4,
         )
         .expect("scalar FWHT4 attention");
         get_f32(gpu, out)
@@ -5416,7 +5166,9 @@ mod tests {
     #[test]
     #[ignore = "requires exact gfx1100 and the HIP toolchain"]
     fn gpu_fwht4_fa2_kt64_matches_scalar_fwht4_maps_wrap_bad_slots_and_empty_splits() {
-        use rdna_compute::inkling2_attention::inkling2_attn_fa2_splits;
+        use rdna_compute::inkling2_attention::{
+            inkling2_attn_fa2_long_splits, inkling2_attn_fa2_splits,
+        };
 
         let mut gpu = Gpu::init().expect("GPU required");
         assert_eq!(
@@ -5586,7 +5338,7 @@ mod tests {
             );
             let case_worst = fwht4_fa2_assert_close("POS", &pos.0, &scalar);
             worst = worst.max(case_worst);
-            let live = inkling2_attn_fa2_splits(n);
+            let live = inkling2_attn_fa2_splits(n, inkling2_attn_fa2_long_splits(&gpu.arch_caps));
             assert_eq!(
                 pos.1[live * FWHT4_FA2_HEADS..]
                     .iter()
@@ -5615,517 +5367,6 @@ mod tests {
         eprintln!("FWHT4 FA2 vs scalar FWHT4: PASS worst={worst:.3e} bar={FWHT4_FA2_BAR:.3e}");
 
         for t in [scalar_out, q, q_rot, rel, table, sink] {
-            gpu.free_tensor(t).unwrap();
-        }
-        scratch.free(&mut gpu);
-        planes.free(&mut gpu);
-    }
-
-    const Q8_FA2_HEADS: usize = 24;
-    const Q8_FA2_KV_HEADS: usize = 8;
-    const Q8_FA2_DIM: usize = 128;
-    const Q8_FA2_ROW_BYTES: usize = 136;
-    const Q8_FA2_NREL: usize = 16;
-    const Q8_FA2_EXTENT: usize = 1024;
-    const Q8_FA2_MAX_SPLITS: usize = 32;
-    const Q8_FA2_BAR: f32 = 1e-5;
-
-    struct Q8Fa2Planes {
-        k: Vec<GpuTensor>,
-        v: Vec<GpuTensor>,
-    }
-
-    impl Q8Fa2Planes {
-        fn new(gpu: &mut Gpu, rows: usize) -> Self {
-            let row = |h: usize, slot: usize, side: usize| {
-                (0..Q8_FA2_DIM)
-                    .map(|d| {
-                        ((h * 131 + slot * 17 + side * 977 + d * 13) % 2003) as f32 / 1001.0 - 1.0
-                    })
-                    .collect::<Vec<_>>()
-            };
-            let mut k = Vec::with_capacity(Q8_FA2_KV_HEADS);
-            let mut v = Vec::with_capacity(Q8_FA2_KV_HEADS);
-            for h in 0..Q8_FA2_KV_HEADS {
-                let mut kb = Vec::with_capacity(rows * Q8_FA2_ROW_BYTES);
-                let mut vb = Vec::with_capacity(rows * Q8_FA2_ROW_BYTES);
-                for slot in 0..rows {
-                    kb.extend(q8_quantize_row_f32(&row(h, slot, 0)));
-                    vb.extend(q8_quantize_row_f32(&row(h, slot, 1)));
-                }
-                k.push(
-                    upload_pooled(gpu, &kb, &[kb.len()], DType::Raw, "Q8 FA2 K plane")
-                        .expect("Q8 FA2 K plane"),
-                );
-                v.push(
-                    upload_pooled(gpu, &vb, &[vb.len()], DType::Raw, "Q8 FA2 V plane")
-                        .expect("Q8 FA2 V plane"),
-                );
-            }
-            Self { k, v }
-        }
-
-        fn free(self, gpu: &mut Gpu) {
-            for t in self.k.into_iter().chain(self.v) {
-                gpu.free_tensor(t).expect("free Q8 FA2 plane");
-            }
-        }
-    }
-
-    struct Q8Fa2Scratch {
-        lse: GpuTensor,
-        oacc: GpuTensor,
-        out: GpuTensor,
-    }
-
-    impl Q8Fa2Scratch {
-        fn new(gpu: &mut Gpu) -> Self {
-            Self {
-                lse: gpu
-                    .alloc_tensor(&[Q8_FA2_MAX_SPLITS * Q8_FA2_HEADS], DType::F32)
-                    .unwrap(),
-                oacc: gpu
-                    .alloc_tensor(&[Q8_FA2_MAX_SPLITS * Q8_FA2_HEADS * Q8_FA2_DIM], DType::F32)
-                    .unwrap(),
-                out: gpu
-                    .alloc_tensor(&[Q8_FA2_HEADS, Q8_FA2_DIM], DType::F32)
-                    .unwrap(),
-            }
-        }
-
-        fn poison(&self, gpu: &Gpu, tag: u32) -> (Vec<f32>, Vec<f32>) {
-            let poison = |len: usize, salt: u32| {
-                (0..len)
-                    .map(|i| {
-                        f32::from_bits(
-                            0x7fc0_0000u32
-                                | ((i as u32).wrapping_mul(2_654_435_761) ^ tag ^ salt)
-                                    & 0x003f_ffff,
-                        )
-                    })
-                    .collect::<Vec<_>>()
-            };
-            let lse = poison(Q8_FA2_MAX_SPLITS * Q8_FA2_HEADS, 0x5555_5555);
-            let oacc = poison(Q8_FA2_MAX_SPLITS * Q8_FA2_HEADS * Q8_FA2_DIM, 0xaaaa_aaaa);
-            put_f32(gpu, &self.lse, &lse);
-            put_f32(gpu, &self.oacc, &oacc);
-            (lse, oacc)
-        }
-
-        fn free(self, gpu: &mut Gpu) {
-            for t in [self.lse, self.oacc, self.out] {
-                gpu.free_tensor(t).expect("free Q8 FA2 scratch");
-            }
-        }
-    }
-
-    fn q8_fa2_bias(
-        gpu: &mut Gpu,
-        rel: &GpuTensor,
-        table: &GpuTensor,
-        sink: &GpuTensor,
-        dists: &GpuTensor,
-        n: usize,
-    ) -> GpuTensor {
-        let bias = gpu
-            .alloc_tensor(&[Q8_FA2_HEADS, n], DType::F32)
-            .expect("alloc Q8 FA2 bias");
-        gpu.inkling2_rel_bias_gather_f32(
-            rel,
-            table,
-            sink,
-            dists,
-            &bias,
-            Q8_FA2_NREL,
-            Q8_FA2_HEADS,
-            Q8_FA2_EXTENT,
-            n,
-        )
-        .expect("gather Q8 FA2 bias");
-        bias
-    }
-
-    fn q8_fa2_scalar(
-        gpu: &mut Gpu,
-        planes: &Q8Fa2Planes,
-        q: &GpuTensor,
-        bias: &GpuTensor,
-        slots: &GpuTensor,
-        out: &GpuTensor,
-        n: usize,
-    ) -> Vec<f32> {
-        launch_attn(
-            gpu,
-            q,
-            &planes.k,
-            &planes.v,
-            bias,
-            slots,
-            out,
-            n,
-            Q8_FA2_HEADS,
-            Q8_FA2_DIM,
-            Inkling2KvMode::Q8,
-        )
-        .expect("scalar Q8 attention");
-        get_f32(gpu, out)
-    }
-
-    fn q8_fa2_rows(
-        gpu: &mut Gpu,
-        planes: &Q8Fa2Planes,
-        q: &GpuTensor,
-        bias: &GpuTensor,
-        slots: &GpuTensor,
-        scratch: &Q8Fa2Scratch,
-        n: usize,
-        splits: usize,
-        tag: u32,
-    ) -> (Vec<f32>, Vec<f32>, Vec<f32>) {
-        use rdna_compute::inkling2_attention::Fa2Bias;
-
-        scratch.poison(gpu, tag);
-        gpu.inkling2_attn_decode_fa2_q8_kt64(
-            q,
-            &planes.k,
-            &planes.v,
-            Fa2Bias::Rows(bias),
-            slots,
-            &scratch.lse,
-            &scratch.oacc,
-            &scratch.out,
-            n,
-            splits,
-        )
-        .expect("Q8 KT64 Rows");
-        let lse = get_f32(gpu, &scratch.lse);
-        let oacc = get_f32(gpu, &scratch.oacc);
-        (
-            get_f32(gpu, &scratch.out),
-            lse[..splits * Q8_FA2_HEADS].to_vec(),
-            oacc[..splits * Q8_FA2_HEADS * Q8_FA2_DIM].to_vec(),
-        )
-    }
-
-    fn q8_fa2_relb(
-        gpu: &mut Gpu,
-        planes: &Q8Fa2Planes,
-        q: &GpuTensor,
-        rel: &GpuTensor,
-        table: &GpuTensor,
-        sink: &GpuTensor,
-        dists: &GpuTensor,
-        slots: &GpuTensor,
-        scratch: &Q8Fa2Scratch,
-        n: usize,
-        splits: usize,
-        tag: u32,
-    ) -> (Vec<f32>, Vec<f32>, Vec<f32>) {
-        use rdna_compute::inkling2_attention::Fa2Bias;
-
-        scratch.poison(gpu, tag);
-        gpu.inkling2_attn_decode_fa2_q8_kt64(
-            q,
-            &planes.k,
-            &planes.v,
-            Fa2Bias::Rel {
-                rel,
-                table,
-                sink,
-                dists,
-                n_rel: Q8_FA2_NREL,
-                n_extent: Q8_FA2_EXTENT,
-            },
-            slots,
-            &scratch.lse,
-            &scratch.oacc,
-            &scratch.out,
-            n,
-            splits,
-        )
-        .expect("Q8 KT64 RELB");
-        let lse = get_f32(gpu, &scratch.lse);
-        let oacc = get_f32(gpu, &scratch.oacc);
-        (
-            get_f32(gpu, &scratch.out),
-            lse[..splits * Q8_FA2_HEADS].to_vec(),
-            oacc[..splits * Q8_FA2_HEADS * Q8_FA2_DIM].to_vec(),
-        )
-    }
-
-    fn q8_fa2_pos(
-        gpu: &mut Gpu,
-        planes: &Q8Fa2Planes,
-        q: &GpuTensor,
-        rel: &GpuTensor,
-        table: &GpuTensor,
-        sink: &GpuTensor,
-        pos: &GpuTensor,
-        scratch: &Q8Fa2Scratch,
-        cap: usize,
-        tag: u32,
-    ) -> (Vec<f32>, Vec<f32>, Vec<f32>, Vec<f32>, Vec<f32>) {
-        use rdna_compute::inkling2_attention::Inkling2Fa2DecodePos;
-        use rdna_compute::inkling2_fuse_post::Inkling2DecodeAddr;
-
-        let poison = scratch.poison(gpu, tag);
-        gpu.inkling2_attn_decode_fa2_q8_kt64_pos(&Inkling2Fa2DecodePos {
-            q,
-            k_cache: &planes.k,
-            v_cache: &planes.v,
-            rel,
-            table,
-            sink,
-            lse: &scratch.lse,
-            oacc: &scratch.oacc,
-            out: &scratch.out,
-            addr: Inkling2DecodeAddr {
-                pos,
-                ring_rows: 1024u32,
-            },
-            n_rel: Q8_FA2_NREL,
-            n_extent: Q8_FA2_EXTENT,
-            split_cap: cap,
-        })
-        .expect("Q8 KT64 POS");
-        (
-            get_f32(gpu, &scratch.out),
-            get_f32(gpu, &scratch.lse),
-            get_f32(gpu, &scratch.oacc),
-            poison.0,
-            poison.1,
-        )
-    }
-
-    fn q8_fa2_assert_close(what: &str, got: &[f32], scalar: &[f32]) -> f32 {
-        assert_eq!(got.len(), scalar.len(), "{what}: length");
-        assert!(got.iter().all(|v| v.is_finite()), "{what}: FA2 non-finite");
-        assert!(
-            scalar.iter().all(|v| v.is_finite()),
-            "{what}: scalar Q8 non-finite"
-        );
-        let worst = got
-            .iter()
-            .zip(scalar)
-            .map(|(g, s)| (g - s).abs())
-            .fold(0.0f32, f32::max);
-        assert!(
-            worst <= Q8_FA2_BAR,
-            "{what}: max |FA2-scalar Q8| {worst:.3e}"
-        );
-        worst
-    }
-
-    fn q8_fa2_check_neutral_record(what: &str, split: usize, lse: &[f32], oacc: &[f32]) {
-        for h in 0..Q8_FA2_HEADS {
-            let rec = split * Q8_FA2_HEADS + h;
-            assert_eq!(lse[rec], f32::NEG_INFINITY, "{what}: split {split} h {h}");
-            let row = &oacc[rec * Q8_FA2_DIM..(rec + 1) * Q8_FA2_DIM];
-            assert!(row.iter().all(|&v| v == 0.0), "{what}: split {split} h {h}");
-        }
-    }
-
-    fn q8_fa2_check_empty_splits(what: &str, n: usize, splits: usize, lse: &[f32], oacc: &[f32]) {
-        let tiles = n.div_ceil(64);
-        let per = tiles.div_ceil(splits);
-        for split in 0..splits {
-            if split * per < tiles {
-                continue;
-            }
-            q8_fa2_check_neutral_record(what, split, lse, oacc);
-        }
-    }
-
-    #[test]
-    #[ignore = "requires exact gfx1100 and the HIP toolchain"]
-    fn gpu_q8_fa2_kt64_matches_scalar_q8_maps_wrap_bad_slots_and_empty_splits() {
-        use rdna_compute::inkling2_attention::inkling2_attn_fa2_splits;
-
-        let mut gpu = Gpu::init().expect("GPU required");
-        assert!(
-            gpu.arch.as_str() == "gfx1100",
-            "Q8 FA2 oracle requires exact gfx1100, got {}",
-            gpu.arch
-        );
-        ensure_q8_kernels(&mut gpu).expect("scalar Q8 kernels");
-        let planes = Q8Fa2Planes::new(&mut gpu, 1024);
-        let scratch = Q8Fa2Scratch::new(&mut gpu);
-        let scalar_out = gpu
-            .alloc_tensor(&[Q8_FA2_HEADS, Q8_FA2_DIM], DType::F32)
-            .unwrap();
-        let host_q = (0..Q8_FA2_HEADS * Q8_FA2_DIM)
-            .map(|i| ((i * 613 + 31) % 1021) as f32 / 510.5 - 1.0)
-            .collect::<Vec<_>>();
-        let host_rel = (0..Q8_FA2_HEADS * Q8_FA2_NREL)
-            .map(|i| ((i * 37 + 11) % 101) as f32 / 50.0 - 1.0)
-            .collect::<Vec<_>>();
-        let host_table = (0..Q8_FA2_NREL * Q8_FA2_EXTENT)
-            .map(|i| ((i * 17 + 7) % 127) as f32 / 127.0 - 0.5)
-            .collect::<Vec<_>>();
-        let host_sink = (0..Q8_FA2_HEADS)
-            .map(|h| ((h * 29 + 3) % 101) as f32 / 50.0 - 1.0)
-            .collect::<Vec<_>>();
-        let q = gpu
-            .upload_f32(&host_q, &[Q8_FA2_HEADS, Q8_FA2_DIM])
-            .unwrap();
-        let rel = gpu
-            .upload_f32(&host_rel, &[Q8_FA2_HEADS, Q8_FA2_NREL])
-            .unwrap();
-        let table = gpu
-            .upload_f32(&host_table, &[Q8_FA2_NREL, Q8_FA2_EXTENT])
-            .unwrap();
-        let sink = gpu.upload_f32(&host_sink, &[Q8_FA2_HEADS]).unwrap();
-
-        let mut cases = vec![
-            (
-                "kt-tail",
-                65usize,
-                2usize,
-                (0..65).map(|v| v as i32).collect::<Vec<_>>(),
-            ),
-            (
-                "reversed",
-                257,
-                8,
-                (0..257).rev().map(|v| v as i32).collect::<Vec<_>>(),
-            ),
-            (
-                "pre-wrap-1023",
-                1023,
-                8,
-                (0..1023).map(|v| v as i32).collect::<Vec<_>>(),
-            ),
-            (
-                "wrap-1024",
-                1024,
-                8,
-                (0..1024).map(|v| v as i32).collect::<Vec<_>>(),
-            ),
-            (
-                "post-wrap-1024",
-                1024,
-                8,
-                (1..=1024).map(|v| (v % 1024) as i32).collect::<Vec<_>>(),
-            ),
-        ];
-        let mut bad = (0..65).map(|v| v as i32).collect::<Vec<_>>();
-        bad[0] = -1;
-        bad[31] = 1024;
-        bad[32] = i32::MAX;
-        bad[64] = -7;
-        cases.push(("bad-slots", 65, 2, bad));
-        cases.push(("all-invalid", 33, 2, vec![-1; 33]));
-        cases.push(("empty-splits", 1, 32, vec![0]));
-
-        let mut worst = 0.0f32;
-        for (i, (name, n, splits, slots)) in cases.iter().enumerate() {
-            let dists = (0..*n).rev().map(|v| v as i32).collect::<Vec<_>>();
-            let d_slots = raw_i32(&gpu, slots);
-            let d_dists = raw_i32(&gpu, &dists);
-            let bias = q8_fa2_bias(&mut gpu, &rel, &table, &sink, &d_dists, *n);
-            let scalar = q8_fa2_scalar(&mut gpu, &planes, &q, &bias, &d_slots, &scalar_out, *n);
-            let rows = q8_fa2_rows(
-                &mut gpu,
-                &planes,
-                &q,
-                &bias,
-                &d_slots,
-                &scratch,
-                *n,
-                *splits,
-                0x9400_0000 + i as u32 * 2,
-            );
-            let relb = q8_fa2_relb(
-                &mut gpu,
-                &planes,
-                &q,
-                &rel,
-                &table,
-                &sink,
-                &d_dists,
-                &d_slots,
-                &scratch,
-                *n,
-                *splits,
-                0x9400_0001 + i as u32 * 2,
-            );
-            assert_eq!(rows.0, relb.0, "{name}: Rows vs RELB out");
-            assert_eq!(rows.1, relb.1, "{name}: Rows vs RELB lse");
-            assert_eq!(rows.2, relb.2, "{name}: Rows vs RELB oacc");
-            let case_worst = q8_fa2_assert_close(name, &rows.0, &scalar);
-            worst = worst.max(case_worst);
-            q8_fa2_check_empty_splits(name, *n, *splits, &rows.1, &rows.2);
-            if *name == "bad-slots" {
-                q8_fa2_check_neutral_record("bad-slot all-invalid partition", 1, &rows.1, &rows.2);
-            }
-            if *name == "all-invalid" {
-                q8_fa2_check_neutral_record("all-invalid live partition", 0, &rows.1, &rows.2);
-                assert!(rows.0.iter().all(|&v| v == 0.0), "all-invalid sink");
-            }
-            eprintln!("Q8 FA2 map {name}: n={n} splits={splits} worst={case_worst:.3e}");
-            for t in [d_slots, d_dists, bias] {
-                gpu.free_tensor(t).unwrap();
-            }
-        }
-
-        for pos_value in [1022usize, 1023, 1024, 2047] {
-            let n = (pos_value + 1).min(1024);
-            let start = pos_value + 1 - n;
-            let slots = (0..n)
-                .map(|j| ((start + j) % 1024) as i32)
-                .collect::<Vec<_>>();
-            let dists = (0..n).rev().map(|v| v as i32).collect::<Vec<_>>();
-            let d_slots = raw_i32(&gpu, &slots);
-            let d_dists = raw_i32(&gpu, &dists);
-            let bias = q8_fa2_bias(&mut gpu, &rel, &table, &sink, &d_dists, n);
-            let scalar = q8_fa2_scalar(&mut gpu, &planes, &q, &bias, &d_slots, &scalar_out, n);
-            let mut pos_bytes = vec![0xabu8; 16];
-            pos_bytes[..4].copy_from_slice(&(pos_value as u32).to_le_bytes());
-            let d_pos = gpu.upload_raw(&pos_bytes, &[pos_bytes.len()]).unwrap();
-            let cap = Q8_FA2_MAX_SPLITS;
-            let pos = q8_fa2_pos(
-                &mut gpu,
-                &planes,
-                &q,
-                &rel,
-                &table,
-                &sink,
-                &d_pos,
-                &scratch,
-                cap,
-                0x9500_0000 + pos_value as u32,
-            );
-            let case_worst = q8_fa2_assert_close("POS", &pos.0, &scalar);
-            worst = worst.max(case_worst);
-            let live = inkling2_attn_fa2_splits(n);
-            assert_eq!(
-                pos.1[live * Q8_FA2_HEADS..]
-                    .iter()
-                    .map(|v| v.to_bits())
-                    .collect::<Vec<_>>(),
-                pos.3[live * Q8_FA2_HEADS..]
-                    .iter()
-                    .map(|v| v.to_bits())
-                    .collect::<Vec<_>>()
-            );
-            assert_eq!(
-                pos.2[live * Q8_FA2_HEADS * Q8_FA2_DIM..]
-                    .iter()
-                    .map(|v| v.to_bits())
-                    .collect::<Vec<_>>(),
-                pos.4[live * Q8_FA2_HEADS * Q8_FA2_DIM..]
-                    .iter()
-                    .map(|v| v.to_bits())
-                    .collect::<Vec<_>>()
-            );
-            eprintln!("Q8 FA2 POS pos={pos_value} n={n} live={live} worst={case_worst:.3e}");
-            for t in [d_slots, d_dists, bias, d_pos] {
-                gpu.free_tensor(t).unwrap();
-            }
-        }
-        eprintln!("Q8 FA2 vs scalar Q8: PASS worst={worst:.3e} bar={Q8_FA2_BAR:.3e}");
-
-        for t in [scalar_out, q, rel, table, sink] {
             gpu.free_tensor(t).unwrap();
         }
         scratch.free(&mut gpu);
@@ -6288,7 +5529,9 @@ mod tests {
     #[test]
     #[ignore = "requires gfx1100 or gfx1151 and the HIP toolchain (diagnostic timing)"]
     fn gpu_q4_fa2_three_arm_direct_timing() {
-        use rdna_compute::inkling2_attention::{inkling2_attn_fa2_splits, Fa2Bias};
+        use rdna_compute::inkling2_attention::{
+        inkling2_attn_fa2_long_splits, inkling2_attn_fa2_splits, Fa2Bias,
+    };
 
         let mut gpu = Gpu::init().expect("GPU required");
         assert!(
@@ -6310,7 +5553,7 @@ mod tests {
             .unwrap();
 
         for n in [256usize, 512, 1024, 4096] {
-            let splits = inkling2_attn_fa2_splits(n);
+            let splits = inkling2_attn_fa2_splits(n, inkling2_attn_fa2_long_splits(&gpu.arch_caps));
             let slots = raw_i32(&gpu, &(0..n).map(|v| v as i32).collect::<Vec<_>>());
             let host_bias = (0..Q4_FA2_HEADS * n)
                 .map(|i| ((i * 17 + 7) % 101) as f32 / 50.0 - 1.0)
@@ -6344,7 +5587,7 @@ mod tests {
                         n,
                         Q4_FA2_HEADS,
                         Q4_FA2_DIM,
-                        Inkling2KvMode::Q4,
+                        Inkling2KvCodec::Q4,
                     )
                 }),
                 Box::new(|g: &mut Gpu| {
@@ -6429,65 +5672,6 @@ mod tests {
             gpu.free_tensor(t).unwrap();
         }
         planes.free(&mut gpu);
-    }
-
-    #[test]
-    #[ignore = "requires gfx1100 and the HIP toolchain"]
-    fn gpu_q8_rows_writer_matches_reference_and_preserves_canaries() {
-        let mut gpu = Gpu::init().expect("GPU required");
-        assert_eq!(gpu.arch, "gfx1100");
-        ensure_q8_kernels(&mut gpu).expect("q8 kernels");
-
-        let rows = 37usize;
-        let row_bytes = 136usize;
-        let mut k_src = vec![0.0f32; rows * 8 * 128];
-        let mut v_src = vec![0.0f32; rows * 8 * 128];
-        for r in 0..rows {
-            for i in 0..8 * 128 {
-                k_src[r * 8 * 128 + i] =
-                    (((r * 8 * 128 + i) * 7919 + 17) % 2003) as f32 / 1001.0 - 1.0;
-                v_src[r * 8 * 128 + i] =
-                    (((r * 8 * 128 + i) * 3571 + 29) % 2017) as f32 / 1008.5 - 1.0;
-            }
-        }
-        let kb = gpu.upload_f32(&k_src, &[rows, 8 * 128]).unwrap();
-        let vb = gpu.upload_f32(&v_src, &[rows, 8 * 128]).unwrap();
-        let mut k_stage = Vec::new();
-        let mut v_stage = Vec::new();
-        for _ in 0..8 {
-            let poison = vec![0xa5u8; (rows + 1) * row_bytes];
-            k_stage.push(gpu.upload_raw(&poison, &[poison.len()]).unwrap());
-            v_stage.push(gpu.upload_raw(&poison, &[poison.len()]).unwrap());
-        }
-        // upload_raw is Raw; the writer validates the packed dtype.
-        for t in k_stage.iter_mut().chain(v_stage.iter_mut()) {
-            t.dtype = DType::Q8_0;
-        }
-        launch_kv_write_q8_rows(&mut gpu, &kb, &vb, &k_stage, &v_stage, rows, row_bytes)
-            .expect("multi-row q8 writer");
-        for h in 0..8 {
-            let kout = gpu.download_raw_bytes(&k_stage[h]).unwrap();
-            let vout = gpu.download_raw_bytes(&v_stage[h]).unwrap();
-            for r in 0..rows {
-                let ke = q8_quantize_row_f32(&k_src[(r * 8 + h) * 128..(r * 8 + h + 1) * 128]);
-                let ve = q8_quantize_row_f32(&v_src[(r * 8 + h) * 128..(r * 8 + h + 1) * 128]);
-                assert_eq!(
-                    &kout[r * row_bytes..(r + 1) * row_bytes],
-                    ke,
-                    "Q8 K head {h} row {r}"
-                );
-                assert_eq!(
-                    &vout[r * row_bytes..(r + 1) * row_bytes],
-                    ve,
-                    "Q8 V head {h} row {r}"
-                );
-            }
-            assert!(kout[rows * row_bytes..].iter().all(|&b| b == 0xa5));
-            assert!(vout[rows * row_bytes..].iter().all(|&b| b == 0xa5));
-        }
-        for t in [kb, vb].into_iter().chain(k_stage).chain(v_stage) {
-            gpu.free_tensor(t).unwrap();
-        }
     }
 
     #[test]
@@ -6689,201 +5873,15 @@ mod tests {
 
     #[test]
     #[ignore = "requires gfx1100 and the HIP toolchain"]
-    fn gpu_q8_codec_and_scalar_attention_match_reference() {
-        let mut gpu = Gpu::init().expect("GPU required");
-        assert_eq!(gpu.arch, "gfx1100");
-        ensure_q8_kernels(&mut gpu).expect("q8 kernels");
-
-        let rows = 2usize;
-        let row_bytes = 136usize;
-        let mut k_src = vec![0.0f32; 8 * 128];
-        let mut v_src = vec![0.0f32; 8 * 128];
-        for h in 0..8 {
-            for d in 0..128 {
-                let i = h * 128 + d;
-                k_src[i] = if h == 0 {
-                    0.0
-                } else {
-                    (((i * 7919 + 17) % 2003) as f32 / 1001.0) - 1.0
-                };
-                v_src[i] = if h == 1 {
-                    2.5
-                } else {
-                    (((i * 3571 + 29) % 2017) as f32 / 1008.5) - 1.0
-                };
-            }
-        }
-        let mut k_src2 = vec![0.0f32; 8 * 128];
-        let mut v_src2 = vec![0.0f32; 8 * 128];
-        for h in 0..8 {
-            for d in 0..128 {
-                let i = h * 128 + d;
-                k_src2[i] = (((i * 4441 + 103) % 2029) as f32 / 1014.5) - 1.0;
-                v_src2[i] = (((i * 6151 + 107) % 2039) as f32 / 1019.5) - 1.0;
-            }
-        }
-        let k_bank = gpu.upload_f32(&k_src, &[8 * 128]).unwrap();
-        let v_bank = gpu.upload_f32(&v_src, &[8 * 128]).unwrap();
-        let k_bank2 = gpu.upload_f32(&k_src2, &[8 * 128]).unwrap();
-        let v_bank2 = gpu.upload_f32(&v_src2, &[8 * 128]).unwrap();
-        let mut k_cache = Vec::new();
-        let mut v_cache = Vec::new();
-        for _ in 0..8 {
-            k_cache.push(gpu.alloc_tensor(&[rows * row_bytes], DType::Q8_0).unwrap());
-            v_cache.push(gpu.alloc_tensor(&[rows * row_bytes], DType::Q8_0).unwrap());
-        }
-        assert_eq!(packed_cache_rows(&k_cache, &v_cache, row_bytes), Some(rows));
-        for (wpos, (kb, vb)) in [(&k_bank, &v_bank), (&k_bank2, &v_bank2)]
-            .into_iter()
-            .enumerate()
-        {
-            launch_kv_write_q8_batched(&mut gpu, kb, vb, &k_cache, &v_cache, wpos, row_bytes)
-                .unwrap();
-        }
-        for h in 0..8 {
-            let kb = gpu.download_raw_bytes(&k_cache[h]).unwrap();
-            let vb = gpu.download_raw_bytes(&v_cache[h]).unwrap();
-            let ke = [
-                q8_quantize_row_f32(&k_src[h * 128..(h + 1) * 128]),
-                q8_quantize_row_f32(&k_src2[h * 128..(h + 1) * 128]),
-            ];
-            let ve = [
-                q8_quantize_row_f32(&v_src[h * 128..(h + 1) * 128]),
-                q8_quantize_row_f32(&v_src2[h * 128..(h + 1) * 128]),
-            ];
-            for p in 0..rows {
-                assert_eq!(
-                    &kb[p * row_bytes..(p + 1) * row_bytes],
-                    &ke[p],
-                    "Q8 K head {h} row {p}"
-                );
-                assert_eq!(
-                    &vb[p * row_bytes..(p + 1) * row_bytes],
-                    &ve[p],
-                    "Q8 V head {h} row {p}"
-                );
-            }
-        }
-
-        // Interleave valid rows with every bad-slot class. The kernel must not
-        // read K/V for -1, cache_rows, or i32::MAX; each has zero softmax weight.
-        let physical = [Some(1usize), None, Some(0), None, None];
-        let slot_values = [1i32, -1, 0, rows as i32, i32::MAX];
-        let n_slots = slot_values.len();
-        let mut q = vec![0.0f32; 24 * 128];
-        let mut bias = vec![0.0f32; 24 * n_slots];
-        for h in 0..24 {
-            for d in 0..128 {
-                q[h * 128 + d] = (((h * 128 + d) * 613 + 31) % 1021) as f32 / 510.5 - 1.0;
-            }
-            for k in 0..n_slots {
-                bias[h * n_slots + k] = (((h * 17 + k * 13) % 101) as f32 / 50.0) - 1.0;
-            }
-        }
-        let q_dev = gpu.upload_f32(&q, &[24 * 128]).unwrap();
-        let bias_dev = gpu.upload_f32(&bias, &[24 * n_slots]).unwrap();
-        let slot_bytes: Vec<u8> = slot_values.iter().flat_map(|v| v.to_le_bytes()).collect();
-        let slots = gpu.upload_raw(&slot_bytes, &[slot_bytes.len()]).unwrap();
-        let out = gpu.alloc_tensor(&[24 * 128], DType::F32).unwrap();
-        launch_attn(
-            &mut gpu,
-            &q_dev,
-            &k_cache,
-            &v_cache,
-            &bias_dev,
-            &slots,
-            &out,
-            n_slots,
-            24,
-            128,
-            Inkling2KvMode::Q8,
-        )
-        .unwrap();
-        let got = gpu.download_f32(&out).unwrap();
-
-        let mut want = vec![0.0f32; 24 * 128];
-        let inv_sqrt_d = 1.0f32 / 128.0f32.sqrt();
-        for h in 0..24 {
-            let kvh = h / 3;
-            let krows = [
-                q8_dequantize_row(
-                    &q8_quantize_row_f32(&k_src[kvh * 128..(kvh + 1) * 128]),
-                    128,
-                ),
-                q8_dequantize_row(
-                    &q8_quantize_row_f32(&k_src2[kvh * 128..(kvh + 1) * 128]),
-                    128,
-                ),
-            ];
-            let vrows = [
-                q8_dequantize_row(
-                    &q8_quantize_row_f32(&v_src[kvh * 128..(kvh + 1) * 128]),
-                    128,
-                ),
-                q8_dequantize_row(
-                    &q8_quantize_row_f32(&v_src2[kvh * 128..(kvh + 1) * 128]),
-                    128,
-                ),
-            ];
-            for d in 0..128 {
-                let mut m = 0.0f32;
-                let mut l = 1.0f32;
-                let mut o = 0.0f32;
-                for k in 0..n_slots {
-                    // Absent keys leave the online-softmax sink state unchanged.
-                    let Some(row) = physical[k] else {
-                        continue;
-                    };
-                    let mut sh = [0.0f32; 128];
-                    for dim in 0..128 {
-                        sh[dim] = q[h * 128 + dim] * krows[row][dim];
-                    }
-                    for s in [64, 32, 16, 8, 4, 2, 1] {
-                        for dim in 0..s {
-                            sh[dim] += sh[dim + s];
-                        }
-                    }
-                    let score = sh[0] * inv_sqrt_d + bias[h * n_slots + k];
-                    let m_new = m.max(score);
-                    let a = (m - m_new).exp();
-                    let e = (score - m_new).exp();
-                    l = l * a + e;
-                    o = o * a + e * vrows[row][d];
-                    m = m_new;
-                }
-                want[h * 128 + d] = o / l;
-            }
-        }
-        let mut max_diff = 0.0f32;
-        for (g, w) in got.iter().zip(&want) {
-            assert!(g.is_finite());
-            max_diff = max_diff.max((g - w).abs());
-        }
-        assert!(max_diff <= 1e-4, "q8 scalar attention max diff {max_diff}");
-        eprintln!("q8 codec + scalar attention + bad slots: PASS max_diff={max_diff:.3e}");
-
-        for t in [
-            k_bank, v_bank, k_bank2, v_bank2, q_dev, bias_dev, slots, out,
-        ]
-        .into_iter()
-        .chain(k_cache)
-        .chain(v_cache)
-        {
-            gpu.free_tensor(t).unwrap();
-        }
-    }
-
-    #[test]
-    #[ignore = "requires gfx1100 and the HIP toolchain"]
     fn gpu_q4_codec_allocation_and_scalar_attention_match_reference() {
         let mut gpu = Gpu::init().expect("GPU required");
         assert_eq!(gpu.arch, "gfx1100");
         ensure_q4_kernels(&mut gpu).expect("q4 kernels");
         let cfg = crate::config::Inkling2Config::from_metadata_json(crate::TEST_METADATA).unwrap();
         let state =
-            Inkling2GpuState::new_with_max_seq_and_mode(&mut gpu, &cfg, 2, Inkling2KvMode::Q4)
+            Inkling2GpuState::new_with_max_seq(&mut gpu, &cfg, 2, Inkling2KvCodec::Q4)
                 .unwrap();
-        assert_eq!(state.kv_mode, Inkling2KvMode::Q4);
+        assert_eq!(state.kv_codec, Inkling2KvCodec::Q4);
         // Exact-gfx1100 Q4 loads admit the KT64 one-row decode FA2 route.
         assert!(state.attn_fa2);
         let rows = 2usize;
@@ -7008,7 +6006,7 @@ mod tests {
             n_slots,
             24,
             128,
-            Inkling2KvMode::Q4,
+            Inkling2KvCodec::Q4,
         )
         .unwrap();
         let got = gpu.download_f32(&out).unwrap();
@@ -7095,9 +6093,9 @@ mod tests {
 
     fn run_fwht_lloyd_hardware_oracle(bits: usize) {
         let (mode, row_bytes) = match bits {
-            4 => (Inkling2KvMode::Fwht4Lloyd4, 68),
-            3 => (Inkling2KvMode::Fwht3Lloyd3, 52),
-            2 => (Inkling2KvMode::Fwht2Lloyd2, 36),
+            4 => (Inkling2KvCodec::Fwht4Lloyd4, 68),
+            3 => (Inkling2KvCodec::Fwht3Lloyd3, 52),
+            2 => (Inkling2KvCodec::Fwht2Lloyd2, 36),
             _ => panic!("unsupported hardware oracle width {bits}"),
         };
         let label = format!("fwht{bits}/lloyd{bits}");
@@ -7111,8 +6109,8 @@ mod tests {
         }
         let cfg = crate::config::Inkling2Config::from_metadata_json(crate::TEST_METADATA).unwrap();
         let mut state =
-            Inkling2GpuState::new_with_max_seq_and_mode(&mut gpu, &cfg, 1025, mode).unwrap();
-        assert_eq!(state.kv_mode, mode);
+            Inkling2GpuState::new_with_max_seq(&mut gpu, &cfg, 1025, mode).unwrap();
+        assert_eq!(state.kv_codec, mode);
         assert!(!state.attn_fa2);
         let full_visit = (0..cfg.loop_cfg.n_slot())
             .find(|&visit| !cfg.swa_layers[cfg.loop_cfg.layer_phys(visit)])
@@ -7410,7 +6408,7 @@ mod tests {
                 .flat_map(|tags| tags.iter())
                 .all(|&tag| tag == 0)
         );
-        assert_eq!(state.kv_mode, mode);
+        assert_eq!(state.kv_codec, mode);
         assert!(!state.attn_fa2);
         eprintln!(
             "{label} codec + reversed/wrap/bad slots + reset: PASS full_diff={full_diff:.3e} wrap_diff={wrap_diff:.3e}"
@@ -7421,8 +6419,8 @@ mod tests {
             gpu.free_tensor(v).unwrap();
         }
         state.free_gpu(&mut gpu);
-        let swapped = Inkling2GpuState::new_with_max_seq_and_mode(&mut gpu, &cfg, 2, mode).unwrap();
-        assert_eq!(swapped.kv_mode, mode);
+        let swapped = Inkling2GpuState::new_with_max_seq(&mut gpu, &cfg, 2, mode).unwrap();
+        assert_eq!(swapped.kv_codec, mode);
         assert!(!swapped.attn_fa2);
         assert_eq!(swapped.k_cache[0][0].shape, vec![2 * row_bytes]);
         swapped.free_gpu(&mut gpu);

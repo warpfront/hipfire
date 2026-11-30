@@ -75,6 +75,34 @@ __device__ __forceinline__ half16_t ik_p16(half8_t own, int kg)
     return __builtin_bit_cast(half16_t, r);
 }
 
+// With INK_KV_Q8 the K/V planes are the shared Q8_0 bytes (`[rows][8][4][34]`,
+// f16 scale + 32 int8 per block) and `KvPlanes.p[h]` is `plane_base + h * 136`;
+// kernel symbols gain a `_q8` suffix (module-global symbol namespace) and the
+// merge kernels are not emitted (the F16 module's merge is reused).
+#ifdef INK_KV_Q8
+#define INK_SYM(n) n##_q8
+#else
+#define INK_SYM(n) n
+#endif
+
+// Eight consecutive channels `c*8 .. c*8+7` of row `slot`, as halves.
+__device__ __forceinline__ half8_t ink_kv_load8(const unsigned short* plane, int slot, int c)
+{
+#ifdef INK_KV_Q8
+    const unsigned char* rb = (const unsigned char*)plane + (size_t)slot * 1088 + (size_t)(c >> 2) * 34;
+    const unsigned short sbits = (unsigned short)((unsigned)rb[0] | ((unsigned)rb[1] << 8));
+    const float sc = (float)__builtin_bit_cast(_Float16, sbits);
+    const signed char* qv = (const signed char*)(rb + 2 + (c & 3) * 8);
+    half8_t r;
+#pragma unroll
+    for (int i = 0; i < 8; ++i)
+        r[i] = (_Float16)(sc * (float)qv[i]);
+    return r;
+#else
+    return *(const half8_t*)(plane + (size_t)slot * ID + (size_t)c * 8);
+#endif
+}
+
 #ifdef INK_FA2_RELB
 // `inkling2_rel_bias_gather_f32`'s element (h, key) at distance `d0`.
 __device__ __forceinline__ float ink_fa2_relb(
@@ -92,11 +120,17 @@ __device__ __forceinline__ float ink_fa2_relb(
 #endif
 
 #ifdef INK_FA2_POS
-// `inkling2_attn_fa2_splits` (rdna-compute/src/inkling2_attention.rs); the
-// two MUST stay identical.
+// `inkling2_attn_fa2_splits` with `inkling2_attn_fa2_long_splits`
+// (rdna-compute/src/inkling2_attention.rs); the two MUST stay identical.
+#if defined(__gfx1100__) || defined(__gfx1151__)
+#define INK_FA2_LONG_SPLITS 32
+#else
+#define INK_FA2_LONG_SPLITS 8
+#endif
 __device__ __forceinline__ int ink_fa2_splits(int n)
 {
-    return n <= 128 ? 2 : n <= 192 ? 4 : n <= 2048 ? 8 : n <= 4096 ? 16 : 8;
+    return n <= 128 ? 2 : n <= 192 ? 4 : n <= 2048 ? 8 : n <= 4096 ? 16
+         : n <= 8192 ? 8 : INK_FA2_LONG_SPLITS;
 }
 #endif
 
@@ -106,7 +140,7 @@ __device__ __forceinline__ int ink_fa2_splits(int n)
 // Device-position variant: no slot/dist maps, no host live length. Grid
 // (split_cap, 8); splits at or past the device split count return before any
 // LDS use.
-extern "C" __global__ __launch_bounds__(128, 1) void inkling2_attn_fa2_partial_pos_gfx11(
+extern "C" __global__ __launch_bounds__(128, 1) void INK_SYM(inkling2_attn_fa2_partial_pos_gfx11)(
     const float* __restrict__ q,
     KvPlanes kp,
     KvPlanes vp,
@@ -121,7 +155,7 @@ extern "C" __global__ __launch_bounds__(128, 1) void inkling2_attn_fa2_partial_p
     int n_extent,
     float inv_sqrt_d)
 #elif defined(INK_FA2_RELB)
-extern "C" __global__ __launch_bounds__(128, 1) void inkling2_attn_fa2_partial_relb_gfx11(
+extern "C" __global__ __launch_bounds__(128, 1) void INK_SYM(inkling2_attn_fa2_partial_relb_gfx11)(
     const float* __restrict__ q,
     KvPlanes kp,
     KvPlanes vp,
@@ -138,7 +172,7 @@ extern "C" __global__ __launch_bounds__(128, 1) void inkling2_attn_fa2_partial_r
     int n_splits,
     float inv_sqrt_d)
 #else
-extern "C" __global__ __launch_bounds__(128, 1) void inkling2_attn_fa2_partial_gfx11(
+extern "C" __global__ __launch_bounds__(128, 1) void INK_SYM(inkling2_attn_fa2_partial_gfx11)(
     const float* __restrict__ q,
     KvPlanes kp,
     KvPlanes vp,
@@ -229,13 +263,12 @@ extern "C" __global__ __launch_bounds__(128, 1) void inkling2_attn_fa2_partial_g
             half8_t vv = {0, 0, 0, 0, 0, 0, 0, 0};
             if (gk < key_end) {
 #ifdef INK_FA2_POS
-                const size_t row = (size_t)((unsigned)(win0 + gk) % (unsigned)ring) * ID
-                                   + (size_t)c * 8;
+                const int slot = (int)((unsigned)(win0 + gk) % (unsigned)ring);
 #else
-                const size_t row = (size_t)slots[gk] * ID + (size_t)c * 8;
+                const int slot = slots[gk];
 #endif
-                kv = *(const half8_t*)(kb + row);
-                vv = *(const half8_t*)(vb + row);
+                kv = ink_kv_load8(kb, slot, c);
+                vv = ink_kv_load8(vb, slot, c);
             }
             const int sub = k >> 4;
             ((half8_t*)(KV16 + ik_kfrag(sub, c >> 1, ik_inv(k & 15))))[c & 1] = kv;
@@ -352,7 +385,7 @@ extern "C" __global__ __launch_bounds__(128, 1) void inkling2_attn_fa2_partial_g
     }
 }
 
-#if !defined(INK_FA2_RELB) || defined(INK_FA2_POS)
+#if !defined(INK_KV_Q8) && (!defined(INK_FA2_RELB) || defined(INK_FA2_POS))
 // Grid 24, block 128. The sink is one synthetic key, score 0 and value 0.
 // Built with INK_FA2_POS (module `inkling2_attention_fa2_pos_gfx11`) the split
 // count is `ink_fa2_splits(min(pos + 1, ring))` from the device position.

@@ -1563,6 +1563,21 @@ pub const DECISIONS: &[Decision] = &[
         reaches: &[],
     },
     Decision {
+        id: "qwen4-qsa-rows8-recorded",
+        predicates: &[IsRecording, CaptureMode],
+        condition: "indexed_attention_select_batch_impl (tensor_ops.rs): the score/select pair is admitted under a recorder on exact gfx1151 only (`!is_recording() || is_gfx1151()`; hipGraph capture keeps the fused selector). qsa_rows8_extent: under a recorder the pair's score stride, score grid ceil(shape_blocks/256) and PM-fit check read `shape_blocks`, not the live block count. indexed_attention_select_rows8_core: block_count (PositionDivU32 {rows, compress}) and position_start (PositionPlusU32 {group row offset}) of the score and select launches are declared, the score grid declares PositionCeilDiv {axis 0, rows, 256 * compress} under HIPFIRE_REPLAY_PM4_DYNAMIC_GRID, the BF16 pooled mirror is never read (its converter does not run under a recorder), and scores live in the qsa_select_scores slot reserved at load (reserve_qsa_bf16_split_scratch), never the shared fp16_x scratch",
+        effect: LaunchShape,
+        switches: "recorded (gfx1151): PM rows16 F32/BF16 score + PM select at the shape bound (hipcc rows8/16 F32 score + select above QSA_SELECT_PM_MAX_BLOCKS); eager: the same pair at the live count (BF16 mirror, filter trio above the PM crossover); captured (hipGraph) and recorded on other archs: fused",
+        kernels: &[
+            "indexed_attention_select_scores_rows16_f32_pm_gfx1151",
+            "indexed_attention_select_scores_rows16_bf16_pm_gfx1151",
+            "indexed_attention_select_from_scores_pm_gfx1151",
+        ],
+        verdict: ByteExact,
+        evidence: "rdna-compute lib test qsa_rows8_recorded_replays_eager_bytes_at_every_position_gfx1151 on gfx1151: F32 (+ BF16 mirror) and BF16 pooled arenas, compress 2/4, rows 1/3/8/16; each tape replayed PM4-style (declared kernargs re-derived, score grid narrowed by its binding, score slot poisoned) equals the eager selected rows and mirror bytes at no-live-block, tile-edge, budget-edge and last positions, and the recording grows no scratch (HIPF-289; HIPF-661 review)",
+        reaches: &[],
+    },
+    Decision {
         id: "packed-mq4-prefill",
         predicates: &[IsRecording, CaptureMode],
         condition: "packed_mq4_admitted: packed_mq4_prefill && gfx1100 && !(capture_mode || is_recording()) && n % 256 == 0 && listed (m, k) (packed_mq4.rs:16-42)",
@@ -4366,7 +4381,19 @@ pub const SITES: &[Site] = &[
         file: "rdna-compute/src/tensor_ops.rs",
         function: "indexed_attention_select_batch_impl",
         occurrences: 2,
-        decisions: &["qwen4-opt-in-eager-fusions"],
+        decisions: &["qwen4-opt-in-eager-fusions", "qwen4-qsa-rows8-recorded"],
+    },
+    Site {
+        file: "rdna-compute/src/tensor_ops.rs",
+        function: "qsa_rows8_extent",
+        occurrences: 1,
+        decisions: &["qwen4-qsa-rows8-recorded"],
+    },
+    Site {
+        file: "rdna-compute/src/tensor_ops.rs",
+        function: "indexed_attention_select_rows8_core",
+        occurrences: 3,
+        decisions: &["qwen4-qsa-rows8-recorded"],
     },
     Site {
         file: "rdna-compute/src/tensor_ops.rs",
