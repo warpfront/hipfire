@@ -3788,6 +3788,12 @@ done
         // then parks in the hook, so nothing after the sender drop has run.
         let result = engine.generate_with_rx("req-eof-exited", 1, &rx, None, &mut |_| Ok(()));
         let exited = engine.exited();
+        // The daemon can still read stdin, but EOF is already published.
+        let submit = engine.submit_streaming(&serde_json::json!({
+            "type": "generate",
+            "id": "req-after-eof",
+            "attempt_id": 1,
+        }));
         let child_running = engine
             .inner
             .child
@@ -3809,6 +3815,10 @@ done
 
         let err = result.unwrap_err();
         assert!(matches!(err, ClientError::Closed { .. }), "{err}");
+        assert!(
+            matches!(submit, Err(ClientError::Closed { .. })),
+            "{submit:?}"
+        );
         assert!(child_running, "child must still be alive for this test");
         assert!(
             exited,
