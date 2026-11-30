@@ -10,7 +10,7 @@
 //! ## Contract
 //!
 //! The observable operands are the hipcc kernels' (same tensors, same bits) but the kernarg image is the
-//! twin's own flat 480-byte layout for ONE query row (`qr == 1`, grid `[rows, 1, z]`, block 256): the six
+//! twin's own flat 484-byte explicit layout for ONE query row (`qr == 1`, grid `[rows, 1, z]`, block 256): the six
 //! state pointers @0, `n_states` @48, `query` @56, the 384-byte query-row record (`raw`, `raw_ld`, `n_t`, three
 //! 120-byte targets, as hipcc's `FzQRow`) @64, `signs1` @448, `signs2` @456, `rows` @464, `n` @468,
 //! `inv_sqrt_n` @472, `mix_eps` @476 and `z_blocks` = `gridDim.z` @480 (`kernarg_segment_size` 488).
@@ -82,27 +82,58 @@ pub fn module(arch: Arch) -> String {
     format!("inkling2_mix_pm_{}", arch.name())
 }
 
-/// The kernarg layout: flat, one query row (`qr == 1`), 484 explicit bytes (the last is `gridDim.z`, supplied by the launcher).
+/// The kernarg layout: flat, one query row (`qr == 1`), 484 explicit bytes (the last is `gridDim.z`, supplied by
+/// the launcher). Every pointer is its own `global_buffer` argument (explicit-pointer ABI, so the offline
+/// certifier sees each base): the six state pointers, `query`, the query-row record's `raw` and per target
+/// `gamma` / `out` / `awq[5]` / `rot[5]`, `signs1`, `signs2`. All kernarg reads are at static offsets.
 pub fn kernargs() -> KernargLayout {
-    KernargLayout::new(KERNARG_SEGMENT_BYTES)
-        .hidden("st", 0, 48, "by_value")
-        .hidden("n_states", 48, 4, "by_value")
-        .pointer_access("query", 56, Access::ReadOnly)
-        .hidden("qrow", 64, 384, "by_value")
-        .pointer_access("signs1", 448, Access::ReadOnly)
-        .pointer_access("signs2", 456, Access::ReadOnly)
-        .hidden("rows", 464, 4, "by_value")
-        .hidden("n", 468, 4, "by_value")
-        .hidden("inv_sqrt_n", 472, 4, "by_value")
-        .hidden("mix_eps", 476, 4, "by_value")
-        .hidden("z_blocks", 480, 4, "by_value")
+    let mut k = KernargLayout::new(KERNARG_SEGMENT_BYTES);
+    for i in 0..6u32 {
+        k = k.pointer_access(&format!("st{i}"), 8 * i, Access::ReadOnly);
+    }
+    k = k
+        .hidden("n_states", KA_NSTATES, 4, "by_value")
+        .pointer_access("query", KA_QUERY, Access::ReadOnly)
+        .pointer_access("raw", KA_QS + QR_RAW, Access::WriteOnly)
+        .hidden("raw_ld", KA_QS + QR_RAW_LD, 8, "by_value")
+        .hidden("n_t", KA_QS + QR_NT, 8, "by_value");
+    for t in 0..3u32 {
+        let base = KA_QS + QR_TGT + TG_BYTES * t;
+        k = k
+            .pointer_access(&format!("t{t}_gamma"), base, Access::ReadOnly)
+            .pointer_access(&format!("t{t}_out"), base + 8, Access::WriteOnly)
+            .hidden(&format!("t{t}_out_ld"), base + 16, 8, "by_value")
+            .hidden(&format!("t{t}_eps"), base + 24, 4, "by_value")
+            .hidden(&format!("t{t}_pad"), base + 28, 4, "by_value")
+            .hidden(&format!("t{t}_n_rot"), base + 32, 8, "by_value");
+        for r in 0..5u32 {
+            k = k.pointer_access(
+                &format!("t{t}_awq{r}"),
+                base + TG_AWQ + 8 * r,
+                Access::ReadOnly,
+            );
+        }
+        for r in 0..5u32 {
+            k = k.pointer_access(
+                &format!("t{t}_rot{r}"),
+                base + TG_ROT + 8 * r,
+                Access::WriteOnly,
+            );
+        }
+    }
+    k.pointer_access("signs1", KA_SIGNS1, Access::ReadOnly)
+        .pointer_access("signs2", KA_SIGNS2, Access::ReadOnly)
+        .hidden("rows", KA_ROWS, 4, "by_value")
+        .hidden("n", KA_ROWS + 4, 4, "by_value")
+        .hidden("inv_sqrt_n", KA_ROWS + 8, 4, "by_value")
+        .hidden("mix_eps", KA_ROWS + 12, 4, "by_value")
+        .hidden("z_blocks", KA_BLOCKS_Z, 4, "by_value")
 }
 
 // ---- kernarg offsets -------------------------------------------------------
 const KA_NSTATES: u32 = 0x30;
 const KA_QUERY: u32 = 0x38;
 const KA_QS: u32 = 64;
-const KA_ROW_BYTES: u32 = 384;
 const KA_SIGNS1: u32 = 448;
 const KA_SIGNS2: u32 = 456;
 const KA_ROWS: u32 = 464;
@@ -170,7 +201,7 @@ const S_Z: u8 = 23;
 const S_ZN: u8 = 24;
 const S_WAVE: u8 = 25;
 const S_ROWB: u8 = 26; // b * 9216
-const S_QP: u8 = 28; // kernarg + 384 q (pair)
+const S_QP: u8 = KARG; // the query-row record is read at kernarg + 64 (query row 0: blockIdx.y == 0)
 const S_P0: u8 = 32; // six state pointer pairs (32..43)
 const S_T0: u8 = 44; // pair scratch
 const S_T1: u8 = 46; // pair scratch
@@ -188,7 +219,6 @@ const S_STRIDE: u8 = 72;
 const S_R: u8 = 73;
 const S_G: u8 = 74;
 const S_A: u8 = 75;
-const S_B2: u8 = 76;
 const S_OFF: u8 = 77;
 const S_AWQ: u8 = 78; // pair
 const S_ROT: u8 = 80; // pair
@@ -393,21 +423,27 @@ fn padd_imm(b: &mut Builder, dst: u8, src: u8, imm: u32) -> R {
     )
 }
 
-/// `s_load_b64 s[dst:dst+1], s[KARG:KARG+1] or s[base:base+1], s{off}` (register offset).
-fn smem_reg(b: &mut Builder, dst: u8, base: u8, off: u8) -> R {
-    mem(
-        b,
-        format!(
-            "s_load_b64 s[{dst}:{}], s[{base}:{}], s{off}",
-            dst + 1,
-            base + 1
-        ),
-        &[sr(dst, 2)],
-        &[sr(base, 2), s(off)],
-        MemoryClass::SmemLoad,
-    )
+/// The producers' pointer tables of a target in SGPRs (loaded with static kernarg offsets, inside the plan's
+/// 8-SGPR blocks): `awq[0..4]` at 32..40 (b256), `rot[0..4]` at 40..48 (b256), `awq[4]` at 48, `rot[4]` at 50. The
+/// state pointers, query pointer and `raw` they overlay are dead once the targets start (s52/s53 stay intact).
+const TBL_AWQ: u8 = 32;
+const TBL_ROT: u8 = 40;
+const TBL_AWQ4: u8 = 48;
+const TBL_ROT4: u8 = 50;
+const fn tbl_awq(r: usize) -> u8 {
+    if r < 4 {
+        TBL_AWQ + 2 * r as u8
+    } else {
+        TBL_AWQ4
+    }
 }
-
+const fn tbl_rot(r: usize) -> u8 {
+    if r < 4 {
+        TBL_ROT + 2 * r as u8
+    } else {
+        TBL_ROT4
+    }
+}
 fn ds_st(b: &mut Builder, slot: usize, addr: u8, data: u8, imm: u32) -> R {
     b.ds_store(
         slot,
@@ -792,6 +828,10 @@ pub fn emit(arch: Arch) -> Result<Emitted, String> {
     let t3 = declare_tree(&mut b, "t3", T3_BASE, 1)?;
     let rowbuf = b.lds_slot("rowbuf", ROWBUF_BASE, 9216)?;
     kernel(&mut b, arch, sgpr_ids, &mut lab, [&t1, &t2, &t3], rowbuf)?;
+    // The builder's linear ledger only follows the preceding instruction across raw branches (the z > 0 skips
+    // of the raw / out stores); the CFG verifier checks every use has its wait on every path.
+    b.verify_waits()
+        .map_err(|e| format!("inkling2_mix {}: wait verification: {e}", arch.name()))?;
     b.finish()
 }
 
@@ -861,13 +901,6 @@ fn kernel(
         &[S_ROWB],
         &[S_B],
     )?;
-    sop(
-        b,
-        format!("s_mul_i32 s{S_A}, s{S_Q}, {}", lit(KA_ROW_BYTES)),
-        &[S_A],
-        &[S_Q],
-    )?;
-    padd(b, S_QP, KARG, S_A)?;
     a(b, format!("v_lshlrev_b32_e32 v{V_T4}, 2, v{V_TID}"))?;
     a(b, format!("v_and_b32_e32 v{V_L32}, 31, v{V_TID}"))?;
     a(b, format!("v_lshlrev_b32_e32 v{V_L32}, 5, v{V_L32}"))?;
@@ -893,8 +926,7 @@ fn kernel(
     br(b, format!("s_branch {ydone}"))?;
     b.label(&plain)?;
     // plain: y = row b of st.p[q]
-    sop(b, format!("s_lshl_b32 s{S_A}, s{S_Q}, 3"), &[S_A], &[S_Q])?;
-    smem_reg(b, S_P0, KARG, S_A)?;
+    smem(b, S_P0, 2, KARG, 0)?;
     padd(b, S_P0, S_P0, S_ROWB)?;
     rows_load(b, S_P0, S_T0, |j| V_Y0 + j)?;
     b.wait_all()?;
@@ -903,6 +935,9 @@ fn kernel(
     smem(b, S_RAW, 2, S_QP, KA_QS + QR_RAW)?;
     smem(b, S_RAWLD, 1, S_QP, KA_QS + QR_RAW_LD)?;
     smem(b, S_NT, 1, S_QP, KA_QS + QR_NT)?;
+    // The `noraw` skip below bypasses the z == 0 block's waits: n_t, raw and raw_ld must be in the SGPRs
+    // before any path reads them (a z > 0 workgroup otherwise read n_t unloaded and could skip all targets).
+    b.wait_all()?;
     // raw (z == 0 only)
     let noraw = lab.next("noraw");
     cmp(b, format!("s_cmp_lg_u32 s{S_Z}, 0"), &[S_Z])?;
@@ -976,14 +1011,6 @@ fn mix(b: &mut Builder, lab: &mut Lab, trees: [&Tree; 2]) -> R {
         let p = S_P0 + 2 * st;
         padd(b, p, p, S_ROWB)?;
     }
-    // query row q
-    sop(
-        b,
-        format!("s_mul_i32 s{S_A}, s{S_Q}, {}", lit(9216)),
-        &[S_A],
-        &[S_Q],
-    )?;
-    padd(b, S_QRY, S_QRY, S_A)?;
     for st in 0..NSTATES {
         rows_load(b, S_P0 + 2 * st, S_T0, |j| xreg(st, j))?;
     }
@@ -1236,6 +1263,15 @@ fn producers(b: &mut Builder, lab: &mut Lab, k: u32, rowbuf: usize) -> R {
         &[S_STRIDE],
         &[S_ZN],
     )?;
+    // The producers' pointer tables: static kernarg loads (awq[0..5], rot[0..5] of this target), drained by the
+    // waits below on every path.
+    smem(b, TBL_AWQ, 8, KARG, toff + TG_AWQ)?;
+    smem(b, TBL_AWQ4, 2, KARG, toff + TG_AWQ + 32)?;
+    smem(b, TBL_ROT, 8, KARG, toff + TG_ROT)?;
+    smem(b, TBL_ROT4, 2, KARG, toff + TG_ROT + 32)?;
+    // Waves with no task skip the loop: the signs loads (V_S1/V_S2, reloaded by the next target) must be drained
+    // on that path too.
+    b.wait_all()?;
     let after = lab.next("tasks_done");
     cmp(
         b,
@@ -1245,8 +1281,6 @@ fn producers(b: &mut Builder, lab: &mut Lab, k: u32, rowbuf: usize) -> R {
     br(b, format!("s_cbranch_scc1 {after}"))?;
     let head = lab.next("task");
     b.wait_all()?;
-    let toff_awq = toff + TG_AWQ;
-    let toff_rot = toff + TG_ROT;
     b.loop_(&head, |b| {
         let addu = super::common::s_add_u32(b.spec.arch);
         let subu = if b.spec.arch.gfx12() {
@@ -1269,27 +1303,46 @@ fn producers(b: &mut Builder, lab: &mut Lab, k: u32, rowbuf: usize) -> R {
             &[S_G],
             &[S_TASK, S_A],
         )?;
-        // awq / rot pointers of producer r
+        // awq / rot pointers of producer r: the five table entries of this target are in SGPRs (static kernarg
+        // loads before the loop); pick entry r with scalar selects.
         sop(
             b,
-            format!("s_lshl_b32 s{S_OFF}, s{S_R}, 3"),
-            &[S_OFF],
-            &[S_R],
+            format!(
+                "s_mov_b64 s[{S_AWQ}:{}], s[{}:{}]",
+                S_AWQ + 1,
+                tbl_awq(0),
+                tbl_awq(0) + 1
+            ),
+            &[S_AWQ, S_AWQ + 1],
+            &[tbl_awq(0), tbl_awq(0) + 1],
         )?;
         sop(
             b,
-            format!("{addu} s{S_A}, s{S_OFF}, {}", lit(toff_awq)),
-            &[S_A],
-            &[S_OFF],
+            format!(
+                "s_mov_b64 s[{S_ROT}:{}], s[{}:{}]",
+                S_ROT + 1,
+                tbl_rot(0),
+                tbl_rot(0) + 1
+            ),
+            &[S_ROT, S_ROT + 1],
+            &[tbl_rot(0), tbl_rot(0) + 1],
         )?;
-        sop(
-            b,
-            format!("{addu} s{S_B2}, s{S_OFF}, {}", lit(toff_rot)),
-            &[S_B2],
-            &[S_OFF],
-        )?;
-        smem_reg(b, S_AWQ, S_QP, S_A)?;
-        smem_reg(b, S_ROT, S_QP, S_B2)?;
+        for rr in 1..5usize {
+            cmp(b, format!("s_cmp_eq_u32 s{S_R}, {rr}"), &[S_R])?;
+            for (dst, src) in [(S_AWQ, tbl_awq(rr)), (S_ROT, tbl_rot(rr))] {
+                sop(
+                    b,
+                    format!(
+                        "s_cselect_b64 s[{dst}:{}], s[{src}:{}], s[{dst}:{}]",
+                        dst + 1,
+                        src + 1,
+                        dst + 1
+                    ),
+                    &[dst, dst + 1],
+                    &[src, src + 1, dst, dst + 1],
+                )?;
+            }
+        }
         sop(
             b,
             format!("s_lshl_b32 s{S_OFF}, s{S_G}, 10"),

@@ -1034,7 +1034,7 @@ impl Prepared {
         // SAFETY: `blob` is the kernel's full kernarg image (1632 B); every pointer in it is a live guarded
         // allocation of this `Prepared`, sized for `rows` rows of the case's `n`.
         if f as *const Function as usize == PM_FUNC.load(std::sync::atomic::Ordering::Relaxed) {
-            // The PM twin takes one query row per launch in its own flat 480-byte kernarg image.
+            // The PM twin takes one query row per launch in its own flat 484-byte explicit kernarg image.
             for q in 0..self.qr as usize {
                 let h = &self.blob;
                 let mut pb = vec![0u8; pm::KERNARG_BYTES as usize];
@@ -1476,6 +1476,8 @@ struct Totals {
     pm_runs: u64,
     cmp: Cmp,
     input_modified: u64,
+    fixture_oracle_ok: u64,
+    fixture_oracle_bad: u64,
     reported: u64,
     cov: BTreeMap<String, u64>,
 }
@@ -1565,13 +1567,46 @@ fn run_spec(
         }
     }
     t.coverage(spec, &case);
-    let hip = execute(card, &case, k.hip_for(case.z), case.z)?;
+    run_case(card, k, &case, t, allow_payload, None)
+}
+
+/// One case: hipcc once, the PM twin at every `pm_zs`, bitwise comparison of every output byte. `oracle` (captured
+/// product-kernel output bytes by output name) is additionally checked against the hipcc outputs' data region.
+fn run_case(
+    card: &Card,
+    k: &Kernels,
+    case: &Case,
+    t: &mut Totals,
+    allow_payload: bool,
+    oracle: Option<&[(String, Vec<u8>)]>,
+) -> Result<(), String> {
+    let hip = execute(card, case, k.hip_for(case.z), case.z)?;
     if !hip.bad_inputs.is_empty() {
         println!(
             "M1A_HARNESS hipcc modified inputs {:?} in {}",
             hip.bad_inputs, case.id
         );
         t.input_modified += 1;
+    }
+    if let Some(orc) = oracle {
+        for (name, bytes) in orc {
+            match hip.metas.iter().position(|m| &m.name == name) {
+                Some(i) if hip.outs[i][GUARD..GUARD + bytes.len()] == bytes[..] => {
+                    t.fixture_oracle_ok += 1
+                }
+                Some(_) => {
+                    t.fixture_oracle_bad += 1;
+                    println!(
+                        "M1A_FIXTURE_ORACLE hipcc output {name} differs from the captured product bytes in {}",
+                        case.id
+                    );
+                }
+                None => {
+                    t.fixture_oracle_bad += 1;
+                    println!("M1A_FIXTURE_ORACLE no output {name} in {}", case.id);
+                }
+            }
+        }
     }
     t.cases += 1;
     for pz in pm_zs(case.z) {
@@ -1892,6 +1927,256 @@ fn inkling2_mix_oracle() {
         ));
     }
     assert!(failures.is_empty(), "M1A FAILED: {}", failures.join("; "));
+}
+
+// ───────────────────────── I0 captured fixtures ─────────────────────────
+
+fn fixture_blob<'a>(bin: &'a [u8], files: &[(String, usize, usize)], name: &str) -> &'a [u8] {
+    let (_, off, len) = files
+        .iter()
+        .find(|f| f.0 == name)
+        .unwrap_or_else(|| panic!("fixture file {name} missing"));
+    &bin[*off..*off + *len]
+}
+
+fn le_words(b: &[u8]) -> Vec<u32> {
+    b.chunks_exact(4)
+        .map(|c| u32::from_le_bytes(c.try_into().unwrap()))
+        .collect()
+}
+
+/// Replays the I0 captured launches (`INK_MIX_FIXTURE_DIR` = `receipts/i0/fixtures/<arch>`; every `*/freeze-ctx*.json`
+/// manifest with its `.bin`): the captured inputs through the hipcc kernel (its output must equal the captured product
+/// bytes) and through the PM twin (every output byte bit-identical to hipcc).
+#[test]
+#[ignore]
+fn inkling2_mix_fixtures() {
+    let env = Env::read();
+    let dir = PathBuf::from(
+        std::env::var("INK_MIX_FIXTURE_DIR")
+            .expect("INK_MIX_FIXTURE_DIR (receipts/i0/fixtures/<arch>)"),
+    );
+    let card = Card {
+        rt: HipRuntime::load().expect("HipRuntime::load"),
+    };
+    let loaded = load_kernels(&card, &env);
+    let k = &loaded.kernels;
+    PM_FUNC.store(
+        &k.pm as *const Function as usize,
+        std::sync::atomic::Ordering::Relaxed,
+    );
+    println!(
+        "M1A_SETUP fixtures arch {} dir {} hipcc_co_sha256 {} pm_elf_sha256 {}",
+        env.arch.name(),
+        dir.display(),
+        loaded.hip_sha,
+        loaded.pm_sha
+    );
+    let mut t = Totals::default();
+    let mut manifests = Vec::new();
+    let mut subs: Vec<PathBuf> = std::fs::read_dir(&dir)
+        .expect("read fixture dir")
+        .map(|e| e.unwrap().path())
+        .filter(|p| p.is_dir())
+        .collect();
+    subs.sort();
+    for sub in subs {
+        let mut jsons: Vec<PathBuf> = std::fs::read_dir(&sub)
+            .unwrap()
+            .map(|e| e.unwrap().path())
+            .filter(|p| {
+                p.file_name()
+                    .and_then(|n| n.to_str())
+                    .is_some_and(|n| n.starts_with("freeze-ctx") && n.ends_with(".json"))
+            })
+            .collect();
+        jsons.sort();
+        for jp in jsons {
+            let m: Value = serde_json::from_slice(&std::fs::read(&jp).unwrap()).unwrap();
+            assert_eq!(m["arch"].as_str(), Some(env.arch.name()), "fixture arch");
+            let bin = std::fs::read(sub.join(m["bin"].as_str().unwrap())).unwrap();
+            let bin_sha = format!("{:x}", Sha256::digest(&bin));
+            assert_eq!(
+                Some(bin_sha.as_str()),
+                m["bin_sha256"].as_str(),
+                "fixture bin sha256"
+            );
+            let tag = format!(
+                "{}/{}",
+                sub.file_name().unwrap().to_string_lossy(),
+                jp.file_stem().unwrap().to_string_lossy()
+            );
+            let statics: Vec<(String, usize, usize)> = m["static"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|f| {
+                    (
+                        f["name"].as_str().unwrap().to_string(),
+                        f["off"].as_u64().unwrap() as usize,
+                        f["len"].as_u64().unwrap() as usize,
+                    )
+                })
+                .collect();
+            let s1 = le_words(fixture_blob(&bin, &statics, "static.mq_signs1"));
+            let s2 = le_words(fixture_blob(&bin, &statics, "static.mq_signs2"));
+            let mix = m["mix"].as_array().unwrap();
+            manifests.push(json!({"manifest": tag, "bin_sha256": bin_sha, "launches": mix.len()}));
+            for e in mix {
+                let files: Vec<(String, usize, usize)> = e["files"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .map(|f| {
+                        (
+                            f["name"].as_str().unwrap().to_string(),
+                            f["off"].as_u64().unwrap() as usize,
+                            f["len"].as_u64().unwrap() as usize,
+                        )
+                    })
+                    .collect();
+                let (n, rows) = (
+                    e["n"].as_u64().unwrap() as usize,
+                    e["rows"].as_u64().unwrap() as usize,
+                );
+                assert_eq!((n, rows), (N, 1), "fixture rows are one-row decode cells");
+                let n_states = e["n_states"].as_u64().unwrap() as usize;
+                let qr = e["qr"].as_u64().unwrap() as usize;
+                let z = e["z"].as_u64().unwrap() as u32;
+                let n_in = if n_states == 0 { qr } else { n_states };
+                let states: Vec<Vec<u32>> = (0..n_in)
+                    .map(|i| le_words(fixture_blob(&bin, &files, &format!("in.state{i}"))))
+                    .collect();
+                let query = if n_states > 0 {
+                    le_words(fixture_blob(&bin, &files, "in.query"))
+                } else {
+                    Vec::new()
+                };
+                let mut oracle: Vec<(String, Vec<u8>)> = Vec::new();
+                let mut any_rot = false;
+                let mut q = Vec::new();
+                for (qi, qe) in e["q"].as_array().unwrap().iter().enumerate() {
+                    let raw_ld = qe["raw"]
+                        .as_bool()
+                        .unwrap()
+                        .then(|| qe["raw_ld"].as_u64().unwrap() as usize);
+                    if raw_ld.is_some() {
+                        oracle.push((
+                            format!("q{qi}.raw"),
+                            fixture_blob(&bin, &files, &format!("out.q{qi}.raw")).to_vec(),
+                        ));
+                    }
+                    let mut targets = Vec::new();
+                    for (ti, te) in qe["targets"].as_array().unwrap().iter().enumerate() {
+                        let gamma = te["gamma"].as_bool().unwrap().then(|| {
+                            le_words(fixture_blob(&bin, &files, &format!("in.q{qi}.t{ti}.gamma")))
+                        });
+                        let out_ld = te["out"]
+                            .as_bool()
+                            .unwrap()
+                            .then(|| te["out_ld"].as_u64().unwrap() as usize);
+                        if out_ld.is_some() {
+                            oracle.push((
+                                format!("q{qi}.t{ti}.out"),
+                                fixture_blob(&bin, &files, &format!("out.q{qi}.t{ti}.norm"))
+                                    .to_vec(),
+                            ));
+                        }
+                        let nrot = te["rots"].as_u64().unwrap() as usize;
+                        any_rot |= nrot > 0;
+                        let mut awq = Vec::new();
+                        for r in 0..nrot {
+                            awq.push(le_words(fixture_blob(
+                                &bin,
+                                &files,
+                                &format!("in.q{qi}.t{ti}.r{r}.awq"),
+                            )));
+                            oracle.push((
+                                format!("q{qi}.t{ti}.rot{r}"),
+                                fixture_blob(&bin, &files, &format!("out.q{qi}.t{ti}.r{r}.xrot"))
+                                    .to_vec(),
+                            ));
+                        }
+                        targets.push(TCase {
+                            gamma,
+                            eps: te["eps"].as_f64().unwrap() as f32,
+                            out_ld,
+                            awq,
+                        });
+                    }
+                    q.push(QCase { raw_ld, targets });
+                }
+                let case = Case {
+                    id: format!("{tag}/launch{}", e["launch_idx"].as_u64().unwrap()),
+                    n,
+                    rows,
+                    qr,
+                    n_states,
+                    mix_eps: e["mix_eps"].as_f64().unwrap() as f32,
+                    states,
+                    query,
+                    signs: any_rot.then(|| (s1.clone(), s2.clone())),
+                    q,
+                    z,
+                };
+                if let Ok(f) = std::env::var("INK_MIX_FILTER") {
+                    if !case.id.contains(&f) {
+                        continue;
+                    }
+                }
+                run_case(
+                    &card,
+                    k,
+                    &case,
+                    &mut t,
+                    env.allow_nan_payload,
+                    Some(&oracle),
+                )
+                .unwrap_or_else(|er| panic!("case '{}': {er}", case.id));
+            }
+        }
+    }
+    let c = &t.cmp;
+    let strict = c.mism_finite
+        + c.mism_nan_class
+        + c.mism_guard
+        + if env.allow_nan_payload {
+            0
+        } else {
+            c.mism_nan_payload
+        };
+    let result = json!({
+        "arch": env.arch.name(),
+        "manifests": manifests,
+        "cases": t.cases,
+        "pm_runs": t.pm_runs,
+        "outputs_compared": c.regions,
+        "words_compared": c.words,
+        "mismatches": c.mismatches(),
+        "mismatch_finite": c.mism_finite,
+        "mismatch_nan_payload": c.mism_nan_payload,
+        "mismatch_nan_class": c.mism_nan_class,
+        "mismatch_guard_or_gap": c.mism_guard,
+        "guard_violations_hipcc": c.guard_viol_hip,
+        "guard_violations_pm": c.guard_viol_pm,
+        "inputs_modified": t.input_modified,
+        "hipcc_vs_captured_ok": t.fixture_oracle_ok,
+        "hipcc_vs_captured_bad": t.fixture_oracle_bad,
+        "hipcc_co_sha256": loaded.hip_sha,
+        "pm_elf_sha256": loaded.pm_sha,
+    });
+    println!("M1A_FIXTURE_RESULT {result}");
+    assert!(t.cases > 0, "no fixture case ran");
+    assert!(
+        strict == 0
+            && c.guard_viol_hip == 0
+            && c.guard_viol_pm == 0
+            && t.input_modified == 0
+            && t.fixture_oracle_bad == 0,
+        "M1A fixtures FAILED: {strict} output mismatches, {} captured-oracle mismatches; first: {}",
+        t.fixture_oracle_bad,
+        c.first.clone().unwrap_or_default()
+    );
 }
 
 // ───────────────────────── Timing ─────────────────────────
