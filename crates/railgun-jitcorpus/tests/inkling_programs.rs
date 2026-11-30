@@ -48,7 +48,7 @@ fn every_inkling_program_parses_and_matches_the_census_launch_count() {
     // gfx1151 (those plus the one-row projections and the folded o GEMV).
     for (arch, distinct, launches) in [
         ("gfx1201", 22, 976),
-        ("gfx1100", 21, 1264),
+        ("gfx1100", 22, 1264),
         ("gfx1151", 23, 1024),
     ] {
         let p = program(arch);
@@ -86,7 +86,11 @@ fn the_arch_variants_differ_exactly_where_the_body_selects() {
     // `segs` / `conv_res` are not bitwise the split leaf, so its body keeps the split GEMVs).
     assert_eq!(
         diff(&a, &h),
-        ["gemv_mq4g256v2", "moe_grouped_qt44_a8_sym_gfx11_nt2r1"]
+        [
+            "gemv_mq4g256v2",
+            "moe_grouped_qt44_a8_sym_m1_down",
+            "moe_grouped_qt44_a8_sym_m1_gu"
+        ]
     );
     assert_eq!(
         diff(&h, &a),
@@ -145,7 +149,7 @@ const REGISTRY_GAP: &[(&str, &[&str])] = &[
             "inkling2_fuse_row",
             "inkling2_hilo_gemm_gfx11",
             "logit_softcap_f32",
-            "moe_grouped_qt44_a8_sym_gfx11",
+            "moe_grouped_qt44_a8_sym_m1",
         ],
     ),
     (

@@ -381,11 +381,21 @@ impl Gpu {
         } else {
             None
         };
+        // Product (exact gfx1100, load attested `experts_symmetric`) and lab `on` (any gfx11) bind the
+        // one-row twin; lab `shadow` keeps the incumbent in the real Y and compares the twin beside it.
+        let m1_bound = matches!(act, SymAct::A8)
+            && expert_m1::product_binds(
+                self.arch_caps.is_gfx1100(),
+                self.expert_m1_attested == Some(true),
+                (m, k, m_total, x_src_rows, x_row_div),
+            );
         #[cfg(feature = "lab")]
-        if lab_mode == Some(lab_m1::Mode::On) {
-            let sym = lab_m1::symbol(k, 0).expect("admitted K");
-            self.ensure_kernel(lab_m1::MODULE, lab_m1::SRC, sym)?;
-            return self.lab_m1_raw_launch(
+        let m1_bound = (m1_bound && lab_mode != Some(lab_m1::Mode::Shadow)) || lab_mode == Some(lab_m1::Mode::On);
+        if m1_bound {
+            let sym = expert_m1::symbol(k, 0).expect("admitted K");
+            self.ensure_kernel(expert_m1::MODULE, expert_m1::SRC, sym)?;
+            expert_m1::count_bound(k);
+            return self.expert_m1_raw_launch(
                 sym,
                 [(m / 16) as u32, (m_total / 16) as u32, 1],
                 128,
@@ -480,10 +490,9 @@ impl Gpu {
         result
     }
 
-    /// Lab-only (EXPERT-M1): launch one kernel of the grouped-sym 12-argument ABI with an arbitrary `y`.
-    #[cfg(feature = "lab")]
+    /// EXPERT-M1: launch one kernel of the grouped-sym 12-argument ABI with an arbitrary `y`.
     #[allow(clippy::too_many_arguments)]
-    fn lab_m1_raw_launch(
+    fn expert_m1_raw_launch(
         &mut self,
         func: &'static str,
         grid: [u32; 3],
@@ -535,19 +544,19 @@ impl Gpu {
     }
 }
 
-/// EXPERT-M1 (lab only, default off): the one-row decode expert twin `moe_grouped_qt44_a8_sym_m1.hip`, a
-/// selector at `grouped_sym_launch` and its shadow-compare harness. Armed explicitly by a lab harness after it
-/// has attested `experts_symmetric` on the load; binds only the exact shape
+/// EXPERT-M1: the one-row decode expert twin `moe_grouped_qt44_a8_sym_m1.hip` (same 72-byte ABI as the
+/// incumbent `moe_grouped_qt44_a8_sym_gfx11_*`). Product default on exact gfx1100 when the load attested
+/// `experts_symmetric` ([`Gpu::note_experts_symmetric`]); binds only the exact Inkling one-row decode shape
 /// `(M, K, m_total, x_src_rows, x_row_div) = (2304, {2304 | 1280}, 128, 8, 1)` of the W4A8 gfx11 launch.
-#[cfg(feature = "lab")]
-pub mod lab_m1 {
-    use std::sync::Mutex;
+/// Every other arch and shape runs the incumbent.
+pub mod expert_m1 {
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
     pub const SRC: &str = include_str!("../../../kernels/src/moe_grouped_qt44_a8_sym_m1.hip");
     pub const MODULE: &str = "moe_grouped_qt44_a8_sym_m1";
 
     /// Symbol of the `K` (2304 gate/up, 1280 down) entry; `plant` 0 is the product twin, 1..=7 the planted
-    /// defects of the kernel header.
+    /// defects of the kernel header (never launched by the product selector).
     pub fn symbol(k: usize, plant: u8) -> Option<&'static str> {
         const GU: [&str; 8] = [
             "moe_grouped_qt44_a8_sym_m1_gu",
@@ -575,6 +584,51 @@ pub mod lab_m1 {
             _ => None,
         }
     }
+
+    /// The one registered tuple.
+    pub const fn bound_shape(t: (usize, usize, usize, usize, usize)) -> bool {
+        let (m, k, m_total, x_src_rows, x_row_div) = t;
+        m == 2304 && (k == 2304 || k == 1280) && m_total == 128 && x_src_rows == 8 && x_row_div == 1
+    }
+
+    static BOUND: [AtomicU64; 2] = [AtomicU64::new(0), AtomicU64::new(0)];
+    static FORCED_OFF: AtomicBool = AtomicBool::new(false);
+
+    /// Product selector decision: exact gfx1100, `experts_symmetric` attested, registered tuple, not
+    /// forced off by the test hook.
+    pub(super) fn product_binds(exact_gfx1100: bool, attested: bool, t: (usize, usize, usize, usize, usize)) -> bool {
+        exact_gfx1100 && attested && bound_shape(t) && !FORCED_OFF.load(Ordering::Relaxed)
+    }
+
+    pub(super) fn count_bound(k: usize) {
+        BOUND[usize::from(k == 1280)].fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Launches the selector bound to the twin, `[gate/up, down]`, since the last [`reset_bound`].
+    pub fn bound_counts() -> [u64; 2] {
+        [BOUND[0].load(Ordering::Relaxed), BOUND[1].load(Ordering::Relaxed)]
+    }
+
+    pub fn reset_bound() {
+        BOUND[0].store(0, Ordering::Relaxed);
+        BOUND[1].store(0, Ordering::Relaxed);
+    }
+
+    /// Test/lab hook: force the product selector off (the incumbent runs everywhere), to build an
+    /// "old stock" arm from the same binary. Not an env knob; compiled only with `lab`.
+    #[cfg(feature = "lab")]
+    pub fn lab_force_off(off: bool) {
+        FORCED_OFF.store(off, Ordering::Relaxed);
+    }
+}
+
+/// EXPERT-M1 lab harness (feature `lab`): explicit arming (`on` binds on any gfx11, `shadow` compares the
+/// twin beside the incumbent on exact gfx1100 / gfx1151) and its shadow-compare state.
+#[cfg(feature = "lab")]
+pub mod lab_m1 {
+    use std::sync::Mutex;
+
+    pub use super::expert_m1::{symbol, MODULE, SRC};
 
     #[derive(Clone, Copy, PartialEq, Eq, Debug)]
     pub enum Mode {
@@ -644,7 +698,7 @@ pub mod lab_m1 {
             if s.mode == Mode::Off || !s.symmetric {
                 return None;
             }
-            if !(m == 2304 && (k == 2304 || k == 1280) && m_total == 128 && x_src_rows == 8 && x_row_div == 1) {
+            if !super::expert_m1::bound_shape((m, k, m_total, x_src_rows, x_row_div)) {
                 s.c.not_bound += 1;
                 return None;
             }
@@ -701,6 +755,15 @@ pub mod lab_m1 {
     pub(super) static BUFS: Mutex<Option<Bufs>> = Mutex::new(None);
     pub(super) const GUARD: usize = 1 << 20;
     pub(super) const POISON: u8 = 0xFF;
+}
+
+impl Gpu {
+    /// Record one load's `experts_symmetric` attestation (every layer's routed-expert halves symmetric).
+    /// Sticky AND across loads on this device: the EXPERT-M1 product selector binds only while every load
+    /// noted so far attested.
+    pub fn note_experts_symmetric(&mut self, all_layers_symmetric: bool) {
+        self.expert_m1_attested = Some(self.expert_m1_attested.unwrap_or(true) && all_layers_symmetric);
+    }
 }
 
 #[cfg(feature = "lab")]
@@ -835,8 +898,8 @@ impl Gpu {
         let ya = (bufs.y_a.as_ptr() as *mut u8).wrapping_add(GUARD) as *mut c_void;
         let yb = (bufs.y_b.as_ptr() as *mut u8).wrapping_add(GUARD) as *mut c_void;
         let grid = [(m / 16) as u32, n_tiles as u32, 1];
-        self.lab_m1_raw_launch(sym, grid, 128, 0, tabs, xq, ya, ints)?;
-        self.lab_m1_raw_launch(inc.0, inc.1, inc.2, inc.3, tabs, xq, yb, ints)?;
+        self.expert_m1_raw_launch(sym, grid, 128, 0, tabs, xq, ya, ints)?;
+        self.expert_m1_raw_launch(inc.0, inc.1, inc.2, inc.3, tabs, xq, yb, ints)?;
         self.hip.device_synchronize()?;
         // SAFETY: as above.
         unsafe {

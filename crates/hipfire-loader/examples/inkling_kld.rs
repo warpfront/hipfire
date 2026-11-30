@@ -3565,8 +3565,15 @@ fn bench_decode(a: &Args) -> Result<(), String> {
     #[cfg(feature = "lab")]
     let lab_m1_mode = {
         use rdna_compute::moe_grouped_qt44_iu4::lab_m1::Mode;
+        // `off` forces the gfx1100 product selector off (old-stock arm of the same binary); unset keeps
+        // the product default.
+        rdna_compute::moe_grouped_qt44_iu4::expert_m1::lab_force_off(false);
         let mode = match std::env::var("HIPFIRE_LAB_EXPERT_M1").ok().as_deref() {
-            None | Some("") | Some("off") => None,
+            None | Some("") => None,
+            Some("off") => {
+                rdna_compute::moe_grouped_qt44_iu4::expert_m1::lab_force_off(true);
+                None
+            }
             Some("on") => Some(Mode::On),
             Some("shadow") => Some(Mode::Shadow),
             Some(o) => return Err(format!("HIPFIRE_LAB_EXPERT_M1: expected off|on|shadow, got {o}")),
@@ -3851,6 +3858,11 @@ fn bench_decode(a: &Args) -> Result<(), String> {
         "inkling_kld bench-decode: {} ctx {ctx} median {median:.2} tok/s -> {}",
         body,
         output.display()
+    );
+    #[cfg(feature = "lab")]
+    eprintln!(
+        "expert_m1: product bound launches (gate/up, down) = {:?}",
+        rdna_compute::moe_grouped_qt44_iu4::expert_m1::bound_counts()
     );
     #[cfg(feature = "lab")]
     if lab_m1_mode.is_some() {

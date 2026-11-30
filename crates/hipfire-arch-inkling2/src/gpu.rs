@@ -2463,6 +2463,12 @@ pub fn upload(
         .xts
         .as_ref()
         .map(|cert| xts_route_capability(cert, cfg, &*g));
+    // EXPERT-M1 product selector attestation: every layer's routed-expert halves symmetric.
+    g.note_experts_symmetric(
+        xts_routes
+            .as_ref()
+            .is_some_and(|c| c.n_layers > 0 && c.expert_symmetric_layers == c.n_layers),
+    );
     let mut state = Inkling2GpuState::new_with_max_seq(g, cfg, max_seq, kv_codec)?;
     let mut prefill_plan = None;
     if let Some(r) = xts_routes.as_ref().and_then(|c| c.prefill) {

@@ -3,8 +3,9 @@
 // hipfire — see LICENSE and NOTICE in the project root.
 //
 // Grouped symmetric MQ4G256V2 (qt44) experts x int8 activations, ONE-ROW decode twin (gfx1100, gfx1151;
-// gfx1201 sign convention kept in the same source, unpriced: gfx1201 is dropped). Lab-only: bound by
-// `Gpu::lab_expert_m1_*` (crates/rdna-compute/src/moe_grouped_qt44_iu4.rs) for exactly
+// gfx1201 sign convention kept in the same source, unpriced: gfx1201 is dropped). Product default on exact
+// gfx1100 (selector `expert_m1` in crates/rdna-compute/src/moe_grouped_qt44_iu4.rs, load attests
+// `experts_symmetric`; lab arming `Gpu::lab_expert_m1_*` for the shadow harness) for exactly
 // (M, K, m_total, x_src_rows, x_row_div) = (2304, {2304 | 1280}, 128, 8, 1) on the Inkling one-row decode
 // recipe. Design: inkling/pmrg/EXPERT-M1-DESIGN.md section 3 (verdict EXPERT-M1-VERDICT.md wins).
 //
@@ -90,8 +91,10 @@ __device__ __forceinline__ void m1_body(const unsigned long long* __restrict__ e
     float* ytile = Y + (size_t)(16 * t) * M + blockIdx.x * 16;
 
     if (!live) {
-        // valid all-pad tile: visible rows are +0, X is never read
-        for (int a = tid; a < 256; a += 128) ytile[(size_t)(a >> 4) * M + (a & 15)] = 0.0f;
+        // valid all-pad tile: visible rows are +0, X is never read. 256 outputs over 128 threads: two stores
+        // per thread, no loop (a loop before the pointer-table read makes railgun-cert refuse the sealed table).
+        ytile[(size_t)(tid >> 4) * M + (tid & 15)] = 0.0f;
+        ytile[(size_t)((tid >> 4) + 8) * M + (tid & 15)] = 0.0f;
         return;
     }
 

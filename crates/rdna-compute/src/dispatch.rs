@@ -1742,6 +1742,9 @@ pub struct Gpu {
     /// measured post-load fit so optional per-request allocations (DeltaNet
     /// checkpoints beyond the charged one) yield to it. `None` = no floor.
     pub kv_fit_floor: Option<KvFitFloor>,
+    /// EXPERT-M1 attestation: `Some(true)` iff every Inkling load on this device attested
+    /// `experts_symmetric` on all layers (sticky AND across loads); `None` until a load notes it.
+    pub(crate) expert_m1_attested: Option<bool>,
     /// Monotonic aggregate-MoE launch census ([`Gpu::moe_route_launch_census`]); plain adds,
     /// no locking, bumped after a successful launch submission.
     pub(crate) moe_route_census: crate::gemm::MoeRouteLaunchCensus,
@@ -3402,6 +3405,7 @@ impl Gpu {
             functions: HashMap::new(),
             pool: crate::pool::GpuPool::new(),
             kv_fit_floor: None,
+            expert_m1_attested: None,
             dflash_gdn_replay_scratch: HashMap::new(),
             vmm_arenas: HashMap::new(),
             vmm_generations: HashMap::new(),
