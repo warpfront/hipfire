@@ -407,6 +407,12 @@ pub(crate) struct OwnedWindowLowering {
     /// of one program compare by IB bytes.
     #[cfg(feature = "lab")]
     normalized: Vec<u32>,
+    /// Cold evidence of a Halo lowering; its presence also fixes the images.
+    #[cfg(feature = "lab")]
+    halo: Option<halo_pm::HaloPmEvidence>,
+    /// The fixed Halo images were published by the first submit.
+    #[cfg(feature = "lab")]
+    halo_published: bool,
 }
 
 /// Lower `program` (one segment spanning every node, every node PM4) through
@@ -424,6 +430,8 @@ fn lower_owned(
     transport: &Transport<'_>,
     graph_pool: &KernargPool,
     device: &GpuDevice,
+    wrap: IbWrap,
+    mode: LowerMode,
 ) -> Result<OwnedWindowLowering, String> {
     let nodes = program.nodes.len();
     if !plan.is_single_segment(nodes) {
@@ -453,8 +461,16 @@ fn lower_owned(
             kernels.len()
         ));
     }
+    #[cfg(feature = "lab")]
+    if mode == LowerMode::Halo
+        && (architecture != Pm4Architecture::Gfx11 || wrap != IbWrap::Unmodified)
+    {
+        return Err("the Halo lowering is a gfx11 stream wrapped unmodified".to_owned());
+    }
     let words = program.authored_words();
     let mut buffers: Vec<Option<KernargBuffer>> = (0..nodes).map(|_| None).collect();
+    #[cfg(feature = "lab")]
+    let mut halo_nodes: Vec<Option<halo_pm::HaloNodeExpect>> = (0..nodes).map(|_| None).collect();
     let commands = emit_segment(
         plan,
         &plan.segments[0],
@@ -481,6 +497,14 @@ fn lower_owned(
             device
                 .validate_geometry(geometry)
                 .map_err(|e| format!("{}: {e}", node.symbol))?;
+            #[cfg(feature = "lab")]
+            if mode == LowerMode::Halo {
+                halo_nodes[i] = Some(halo_pm::HaloNodeExpect::new(
+                    node,
+                    &kernels[i],
+                    buffer.address() as usize as u64,
+                )?);
+            }
             commands
                 .dispatch(&kernels[i], geometry, node.dynamic_lds, buffer.address())
                 .map_err(|e| format!("{}: {e}", node.symbol))?;
@@ -497,6 +521,8 @@ fn lower_owned(
             commands.architecture()
         ));
     }
+    #[cfg(feature = "lab")]
+    let mut halo_check: Option<(Vec<halo_pm::HaloNodeExpect>, halo_pm::HaloCensus)> = None;
     match architecture {
         Pm4Architecture::Gfx12 => {
             if commands.gfx12_dwords().is_none() {
@@ -507,8 +533,26 @@ fn lower_owned(
             let dwords = commands
                 .gfx11_dwords()
                 .ok_or("an owned gfx11 window lowers gfx11 command buffers only")?;
-            check_gfx11_stream(dwords)
-                .map_err(|reason| format!("owned gfx1100 command stream refused: {reason}"))?;
+            match mode {
+                LowerMode::Existing => {
+                    check_gfx11_stream(dwords).map_err(|reason| {
+                        format!("owned gfx1100 command stream refused: {reason}")
+                    })?;
+                }
+                #[cfg(feature = "lab")]
+                LowerMode::Halo => {
+                    let checked = halo_nodes
+                        .iter()
+                        .cloned()
+                        .collect::<Option<Vec<_>>>()
+                        .ok_or("a gfx1151 node was never dispatched")?;
+                    let census =
+                        halo_pm::check_halo_stream(dwords, &checked).map_err(|reason| {
+                            format!("owned gfx1151 command stream refused: {reason}")
+                        })?;
+                    halo_check = Some((checked, census));
+                }
+            }
         }
         Pm4Architecture::Gfx10 => return Err("an owned window never lowers gfx10".to_owned()),
     }
@@ -574,7 +618,20 @@ fn lower_owned(
         }
         d
     };
-    let graph = commands.create_graph(device, graph_pool, None, false)?;
+    #[cfg_attr(not(feature = "lab"), allow(unused_mut))]
+    let mut graph = wrap.create(&commands, device, graph_pool)?;
+    #[cfg(feature = "lab")]
+    let halo = match halo_check {
+        Some((checked, census)) => {
+            halo_pm::verify_retained_ib(&mut graph, &checked)?;
+            let local: Vec<bool> = kernargs.iter().map(|k| k.is_device_local()).collect();
+            let dwords = commands
+                .gfx11_dwords()
+                .ok_or("an owned gfx11 window lowers gfx11 command buffers only")?;
+            Some(halo_pm::evidence(dwords, census, &checked, &local))
+        }
+        None => None,
+    };
     let publish = kernargs
         .iter()
         .rposition(|kernarg| kernarg.is_device_local() && !kernarg.is_empty());
@@ -588,7 +645,56 @@ fn lower_owned(
         architecture,
         #[cfg(feature = "lab")]
         normalized,
+        #[cfg(feature = "lab")]
+        halo,
+        #[cfg(feature = "lab")]
+        halo_published: false,
     })
+}
+
+/// Which owned-lowering stream gate and command-buffer encoding a context
+/// uses. The Halo mode exists in lab builds only.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum LowerMode {
+    Existing,
+    #[cfg(feature = "lab")]
+    Halo,
+}
+
+/// How the checked command stream becomes the retained indirect buffer. A
+/// pure function of the device selector ([`DeviceSelect::ib_wrap`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum IbWrap {
+    /// `Pm4Commands::create_graph(.., None, false)`, unchanged: gfx11 gets
+    /// the GPU-timestamp-wrapped IB, gfx12 its profiled constructor.
+    Existing,
+    /// `SingleQueuePm4Ib::create_gfx11` on the checked bytes: the submitted IB
+    /// is exactly the validated stream.
+    #[cfg(feature = "lab")]
+    Unmodified,
+}
+
+impl IbWrap {
+    fn create(
+        self,
+        commands: &Pm4Commands,
+        device: &GpuDevice,
+        pool: &KernargPool,
+    ) -> Result<SingleQueuePm4Ib, String> {
+        match self {
+            IbWrap::Existing => commands.create_graph(device, pool, None, false),
+            #[cfg(feature = "lab")]
+            IbWrap::Unmodified => match commands {
+                Pm4Commands::Legacy {
+                    architecture: Pm4Architecture::Gfx11,
+                    commands,
+                    ..
+                } => SingleQueuePm4Ib::create_gfx11(device, pool, commands)
+                    .map_err(|error| error.to_string()),
+                _ => Err("an unmodified IB is a gfx11 legacy stream".to_owned()),
+            },
+        }
+    }
 }
 
 /// How [`LoweringContext::new`] picks the ROCr device.
@@ -601,6 +707,22 @@ pub(crate) enum DeviceSelect {
     /// BDF). Required for gfx1100: the 7900 XTX hosts are multi-GPU and
     /// ordinals are not a device identity.
     Pci(PciBusId),
+    /// The one ROCr GPU agent named exactly `gfx1151` at this full normalized
+    /// BDF (lab builds; produced only by [`LoweringContext::new_halo_pm`],
+    /// never by the ordinal/PCI paths, never an ordinal fallback).
+    #[cfg(feature = "lab")]
+    HaloPm(PciBusId),
+}
+
+impl DeviceSelect {
+    /// The IB wrap this selector lowers with.
+    pub(crate) fn ib_wrap(self) -> IbWrap {
+        match self {
+            DeviceSelect::Ordinal(_) | DeviceSelect::Pci(_) => IbWrap::Existing,
+            #[cfg(feature = "lab")]
+            DeviceSelect::HaloPm(_) => IbWrap::Unmodified,
+        }
+    }
 }
 
 /// Everything an owned lowering needs that does not depend on one window,
@@ -619,6 +741,7 @@ pub(crate) struct LoweringContext {
     kernarg_pool: KernargPool,
     host_pool: KernargPool,
     device: GpuDevice,
+    select: DeviceSelect,
     architecture: Pm4Architecture,
     register_policy: Pm4RegisterPolicy,
     dispatch_initiator_policy: super::Gfx10DispatchInitiatorPolicy,
@@ -630,14 +753,26 @@ pub(crate) struct LoweringContext {
 
 /// Why an owned lowering refuses the ROCr device named `name` on PM4
 /// architecture `architecture` and selector `select`, or `None` when it is a
-/// certified target: any gfx12 device by ordinal or PCI address, and EXACT
-/// `gfx1100` identified by PCI address. Every other gfx11 part (gfx1151
-/// first) and gfx10 are refused.
+/// certified target: any gfx12 device by ordinal or PCI address, EXACT
+/// `gfx1100` identified by PCI address, and (lab builds) EXACT `gfx1151`
+/// through [`DeviceSelect::HaloPm`] only. Every other gfx11 part and gfx10
+/// are refused.
 fn device_refusal(
     architecture: Pm4Architecture,
     name: &str,
     select: DeviceSelect,
 ) -> Option<String> {
+    #[cfg(feature = "lab")]
+    if let DeviceSelect::HaloPm(_) = select {
+        return if architecture == Pm4Architecture::Gfx11 && name == "gfx1151" {
+            None
+        } else {
+            Some(format!(
+                "the owned gfx1151 Halo lowering needs a gfx11 device named exactly gfx1151; \
+                 {architecture:?} device {name} is refused"
+            ))
+        };
+    }
     match architecture {
         Pm4Architecture::Gfx12 => None,
         Pm4Architecture::Gfx11 if name == "gfx1100" => match select {
@@ -646,6 +781,8 @@ fn device_refusal(
                 "an owned gfx1100 window needs the device's PCI identity; ordinal {ordinal} \
                  does not identify a card on a multi-GPU host"
             )),
+            #[cfg(feature = "lab")]
+            DeviceSelect::HaloPm(_) => unreachable!("handled above"),
         },
         Pm4Architecture::Gfx11 => Some(format!(
             "an owned window lowers gfx12 or exact gfx1100 command buffers; gfx11 device {name} \
@@ -655,6 +792,22 @@ fn device_refusal(
             "an owned window lowers gfx12 or exact gfx1100 command buffers; device {name} is gfx10"
         )),
     }
+}
+
+/// The one ROCr GPU agent at `pci`.
+fn unique_gpu_at(runtime: &Runtime, pci: PciBusId) -> Result<GpuDevice, String> {
+    let mut matches = runtime
+        .gpu_devices()
+        .map_err(|error| error.to_string())?
+        .into_iter()
+        .filter(|device| device.pci_bus_id() == pci);
+    let device = matches
+        .next()
+        .ok_or_else(|| format!("no ROCr GPU agent at PCI {pci}"))?;
+    if matches.next().is_some() {
+        return Err(format!("more than one ROCr GPU agent at PCI {pci}"));
+    }
+    Ok(device)
 }
 
 impl LoweringContext {
@@ -670,6 +823,8 @@ impl LoweringContext {
     /// policy WITHOUT reading the gfx1151 experiment knobs
     /// (`HIPFIRE_GFX1151_PM4_*`, `HIPFIRE_GFX1100_PM4_EXPERIMENTS`): the
     /// lowering railgun certifies on gfx1100 is the byte-for-byte legacy one.
+    /// The Halo selector takes the same legacy defaults and additionally pins
+    /// `Pm4RegisterPolicy::Legacy` without reading configuration.
     pub(crate) fn new(select: DeviceSelect) -> Result<Self, String> {
         let runtime = Runtime::initialize(load_symbols().map_err(|error| error.to_string())?)
             .map_err(|error| error.to_string())?;
@@ -677,20 +832,9 @@ impl LoweringContext {
             DeviceSelect::Ordinal(ordinal) => runtime
                 .select_gpu(GpuSelector::Ordinal(ordinal))
                 .map_err(|error| error.to_string())?,
-            DeviceSelect::Pci(pci) => {
-                let mut matches = runtime
-                    .gpu_devices()
-                    .map_err(|error| error.to_string())?
-                    .into_iter()
-                    .filter(|device| device.pci_bus_id() == pci);
-                let device = matches
-                    .next()
-                    .ok_or_else(|| format!("no ROCr GPU agent at PCI {pci}"))?;
-                if matches.next().is_some() {
-                    return Err(format!("more than one ROCr GPU agent at PCI {pci}"));
-                }
-                device
-            }
+            DeviceSelect::Pci(pci) => unique_gpu_at(&runtime, pci)?,
+            #[cfg(feature = "lab")]
+            DeviceSelect::HaloPm(pci) => unique_gpu_at(&runtime, pci)?,
         };
         let architecture = Pm4Architecture::from_device(&device)?;
         if let Some(reason) = device_refusal(architecture, device.name(), select) {
@@ -712,15 +856,20 @@ impl LoweringContext {
                     gfx1151_entry_acquire_policy(architecture, device.name()),
                 )
             };
+        let register_policy = match select {
+            #[cfg(feature = "lab")]
+            DeviceSelect::HaloPm(_) => halo_pm::halo_register_policy()?,
+            _ => Pm4RegisterPolicy::from_config(),
+        };
         let host_pool = KernargPool::discover(&device).map_err(|error| error.to_string())?;
         let kernarg_pool = retained_kernarg_pool(&device, &host_pool, entry_policy);
-        let register_policy = Pm4RegisterPolicy::from_config();
         Ok(Self {
             executables: BTreeMap::new(),
             resolved: BTreeMap::new(),
             kernarg_pool,
             host_pool,
             device,
+            select,
             architecture,
             register_policy,
             dispatch_initiator_policy,
@@ -729,6 +878,13 @@ impl LoweringContext {
             entry_policy,
             _runtime: runtime,
         })
+    }
+
+    /// The Halo context of the HIP device whose full normalized BDF is `pci`:
+    /// the sole producer of [`DeviceSelect::HaloPm`].
+    #[cfg(feature = "lab")]
+    pub(crate) fn new_halo_pm(pci: PciBusId) -> Result<Self, String> {
+        Self::new(DeviceSelect::HaloPm(pci))
     }
 
     /// Distinct code objects loaded so far (each is loaded once per context).
@@ -747,6 +903,57 @@ impl LoweringContext {
         arch_lowering: rp::ArchLowering,
         artifacts: &[RecordedArtifact],
     ) -> Result<(OwnedWindowLowering, LowerTiming), String> {
+        self.lower_with(program, plan, arch_lowering, artifacts, LowerMode::Existing)
+    }
+
+    /// Lower a Halo PM-twin program on a [`DeviceSelect::HaloPm`] context:
+    /// plans it itself (`plan_gfx1151_pm_twins`, no caller plan), emits through
+    /// the shared loop, checks the dwords against an independent schedule and
+    /// retains the UNMODIFIED checked IB. Returns the lowering with its cold
+    /// evidence. Nothing is submitted.
+    #[cfg(feature = "lab")]
+    pub(crate) fn lower_halo_pm(
+        &mut self,
+        program: &rk::KernelProgram,
+        artifacts: &[RecordedArtifact],
+    ) -> Result<(OwnedWindowLowering, LowerTiming, halo_pm::HaloPmEvidence), String> {
+        if !matches!(self.select, DeviceSelect::HaloPm(_)) {
+            return Err("lower_halo_pm needs a DeviceSelect::HaloPm context".to_owned());
+        }
+        halo_pm::admit_program(program)?;
+        let plan = rp::plan_gfx1151_pm_twins(program)?;
+        halo_pm::admit_plan(&plan, program.nodes.len())?;
+        let (lowering, timing) = self.lower_with(
+            program,
+            &plan,
+            rp::ArchLowering {
+                post_dispatch_nop: 0,
+            },
+            artifacts,
+            LowerMode::Halo,
+        )?;
+        let evidence = lowering
+            .halo_evidence()
+            .cloned()
+            .ok_or("the gfx1151 lowering produced no evidence")?;
+        Ok((lowering, timing, evidence))
+    }
+
+    fn lower_with(
+        &mut self,
+        program: &rk::KernelProgram,
+        plan: &rp::Pm4Plan,
+        arch_lowering: rp::ArchLowering,
+        artifacts: &[RecordedArtifact],
+        mode: LowerMode,
+    ) -> Result<(OwnedWindowLowering, LowerTiming), String> {
+        #[cfg(feature = "lab")]
+        if matches!(self.select, DeviceSelect::HaloPm(_)) != (mode == LowerMode::Halo) {
+            return Err(
+                "a Halo context lowers only through lower_halo_pm, and only a Halo context may"
+                    .to_owned(),
+            );
+        }
         let started = std::time::Instant::now();
         let loaded_before = self.executables.len();
         if artifacts.len() != program.nodes.len() {
@@ -795,6 +1002,10 @@ impl LoweringContext {
             self.resource_limits_policy,
         );
         let new_commands = || {
+            #[cfg(feature = "lab")]
+            if mode == LowerMode::Halo {
+                return halo_pm::halo_new_commands();
+            }
             Pm4Commands::new_with_dependency(
                 architecture,
                 register_policy,
@@ -819,6 +1030,8 @@ impl LoweringContext {
             &transport,
             &self.host_pool,
             &self.device,
+            self.select.ib_wrap(),
+            mode,
         )?;
         Ok((
             lowering,
@@ -858,6 +1071,10 @@ impl OwnedWindowLowering {
     /// `KernelProgram::encode_kernarg_into` image). Only valid while the
     /// queue is quiescent.
     pub(crate) fn write_kernarg(&mut self, node: usize, image: &[u8]) -> Result<(), String> {
+        #[cfg(feature = "lab")]
+        if self.halo.is_some() {
+            return Err("a gfx1151 Halo lowering has fixed images; no kernarg write".to_owned());
+        }
         self.kernargs
             .get_mut(node)
             .ok_or_else(|| format!("no node {node}"))?
@@ -871,6 +1088,10 @@ impl OwnedWindowLowering {
     /// `DISPATCH_DIRECT` counts workgroups and takes the grid as is. Only
     /// valid while the queue is quiescent.
     pub(crate) fn patch_grid(&mut self, node: usize, grid: [u32; 3]) -> Result<(), String> {
+        #[cfg(feature = "lab")]
+        if self.halo.is_some() {
+            return Err("a gfx1151 Halo lowering has fixed images; no grid patch".to_owned());
+        }
         let block = *self
             .blocks
             .get(node)
@@ -1102,6 +1323,1054 @@ impl OwnedWindowLowering {
                 redline_dispatch::aql::Quiescence::Proven => ReplayQuiescence::Proven,
                 redline_dispatch::aql::Quiescence::Unknown => ReplayQuiescence::Unknown,
             },
+        }
+    }
+}
+
+#[cfg(feature = "lab")]
+impl OwnedWindowLowering {
+    /// Cold evidence of a Halo lowering (`None` for every other lowering).
+    pub(crate) fn halo_evidence(&self) -> Option<&halo_pm::HaloPmEvidence> {
+        self.halo.as_ref()
+    }
+
+    /// Halo's one submit: publish the fixed kernarg images on first use after
+    /// the lowering, then submit the retained IB once and wait for the checked
+    /// completion. The images are fixed (see `write_kernarg`/`patch_grid`).
+    ///
+    /// # Safety
+    ///
+    /// As [`Self::replay_and_wait`].
+    pub(crate) unsafe fn halo_submit_and_wait(&mut self) -> Result<(), OwnedReplayFailure> {
+        if self.halo.is_none() {
+            return Err(OwnedReplayFailure {
+                error: "not a gfx1151 Halo lowering".to_owned(),
+                quiescence: ReplayQuiescence::Proven,
+            });
+        }
+        if !self.halo_published {
+            self.publish_host_writes();
+            self.halo_published = true;
+        }
+        // SAFETY: forwarded from this method's caller.
+        unsafe { self.replay_and_wait() }
+    }
+}
+
+/// Exact-gfx1151 (Strix Halo) PeaceMaker-twin lowering (I2 ticket B). Lab
+/// builds only: nothing here is reachable from a product build. The Halo
+/// stream is checked dword by dword against a schedule computed here from the
+/// nodes' effects, never against the plan the emitter followed.
+#[cfg(feature = "lab")]
+pub(super) mod halo_pm {
+    use super::*;
+    use crate::replay::gfx11_cwsr_priv;
+    use railgun::kernel::RegionEffect;
+    use redline_dispatch::aql::Gfx10KernelImage;
+    use sha2::{Digest, Sha256};
+
+    const SET_SH_REG: u32 = 0x76;
+    const DISPATCH_DIRECT: u32 = 0x15;
+    const EVENT_WRITE: u32 = 0x46;
+    const CS_PARTIAL_FLUSH: u32 = 0x407;
+    /// `GCR_CNTL` of ROCr's gfx10+ system acquire (the last packet dword).
+    const SYSTEM_ACQUIRE_GCR: u32 = 0x1c3f1;
+
+    const COMPUTE_NUM_THREAD_X: u32 = 0x207;
+    const COMPUTE_PGM_LO: u32 = 0x20c;
+    const COMPUTE_PGM_RSRC1: u32 = 0x212;
+    const COMPUTE_RESOURCE_LIMITS: u32 = 0x215;
+    const COMPUTE_TMPRING_SIZE: u32 = 0x218;
+    const COMPUTE_PGM_RSRC3: u32 = 0x228;
+    const COMPUTE_USER_DATA_0: u32 = 0x240;
+
+    const RSRC1_PRIV: u32 = 1 << 20;
+    const RSRC2_SCRATCH_EN: u32 = 1;
+    const RSRC2_USER_SGPR_SHIFT: u32 = 1;
+    const RSRC2_USER_SGPR_MASK: u32 = 0x1f;
+    const LDS_SIZE_MASK: u32 = 0x00ff_8000;
+    const LDS_SIZE_SHIFT: u32 = 15;
+    const LDS_GRANULE: u32 = 512;
+    const PROP_PRIVATE_SEGMENT_BUFFER: u16 = 1 << 0;
+    const PROP_KERNARG_SEGMENT_PTR: u16 = 1 << 3;
+    const PROP_WAVEFRONT_SIZE32: u16 = 1 << 10;
+    /// `COMPUTE_SHADER_EN | FORCE_START_AT_000 | ORDERED_APPEND_ENBL | CS_W32_EN`.
+    const LEGACY_WAVE32_INITIATOR: u32 = 1 | (1 << 2) | (1 << 3) | (1 << 15);
+
+    pub(super) fn packet_header(opcode: u32, body_dwords: u32, compute: bool) -> u32 {
+        (3 << 30) | ((body_dwords - 1) << 16) | (opcode << 8) | if compute { 1 << 1 } else { 0 }
+    }
+
+    /// The register encoding of the Halo leg: full legacy register programming,
+    /// pinned here and never read from configuration. Refuses when the CWSR
+    /// `PRIV` bit would be cleared.
+    pub(super) fn halo_register_policy_with(cwsr_priv: bool) -> Result<Pm4RegisterPolicy, String> {
+        if !cwsr_priv {
+            return Err(
+                "an owned gfx1151 window needs COMPUTE_PGM_RSRC1.PRIV on every dispatch (gfx11 \
+                 CWSR); the PRIV control is cleared"
+                    .to_owned(),
+            );
+        }
+        Ok(Pm4RegisterPolicy::Legacy)
+    }
+
+    pub(super) fn halo_register_policy() -> Result<Pm4RegisterPolicy, String> {
+        halo_register_policy_with(gfx11_cwsr_priv(Pm4Architecture::Gfx11))
+    }
+
+    /// A fresh Halo command buffer: every policy pinned, no configuration read.
+    pub(super) fn halo_new_commands() -> Pm4Commands {
+        Pm4Commands::new_with_dependency(
+            Pm4Architecture::Gfx11,
+            Pm4RegisterPolicy::Legacy,
+            Gfx10DispatchInitiatorPolicy::Legacy,
+            None,
+            Gfx11ComputeResourceLimitsPolicy::Legacy,
+            LegacyDependencyMode::CsPartialFlush,
+        )
+    }
+
+    /// What the whole program must be before any lowering work.
+    pub(super) fn admit_program(program: &rk::KernelProgram) -> Result<(), String> {
+        if program.arch != "gfx1151" {
+            return Err(format!("program arch {} is not gfx1151", program.arch));
+        }
+        if program.nodes.is_empty() {
+            return Err("an owned gfx1151 window needs at least one node".to_owned());
+        }
+        if !program.conditionals.is_empty() || !program.groups.is_empty() {
+            return Err("an owned gfx1151 window admits no conditionals or groups".to_owned());
+        }
+        if let Some((i, node)) = program
+            .nodes
+            .iter()
+            .enumerate()
+            .find(|(_, node)| !node.lowering.is_pm4())
+        {
+            return Err(format!(
+                "node {i} {} is not certified PM4 (no lab-pending lowering on gfx1151): {:?}",
+                node.symbol, node.lowering
+            ));
+        }
+        Ok(())
+    }
+
+    pub(super) fn admit_plan(plan: &rp::Pm4Plan, nodes: usize) -> Result<(), String> {
+        if !plan.skips.is_empty() || !plan.groups.is_empty() || !plan.pending.is_empty() {
+            return Err("the gfx1151 plan holds skips, groups or pending admissions".to_owned());
+        }
+        if !plan.is_single_segment(nodes) {
+            return Err(format!(
+                "an owned gfx1151 window lowers exactly one segment over {nodes} nodes"
+            ));
+        }
+        Ok(())
+    }
+
+    /// One node's frozen launch: the loaded descriptor, geometry, kernarg VA
+    /// and effects.
+    #[derive(Clone, Debug)]
+    pub(super) struct HaloNodeExpect {
+        pub(super) symbol: String,
+        pub(super) image: Gfx10KernelImage,
+        pub(super) grid: [u32; 3],
+        pub(super) block: [u32; 3],
+        pub(super) dynamic_lds: u32,
+        pub(super) kernarg_address: u64,
+        pub(super) effects: Vec<RegionEffect>,
+    }
+
+    /// The registers one dispatch must program, derived from the descriptor.
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    pub(super) struct HaloResolved {
+        pub(super) rsrc1: u32,
+        pub(super) rsrc2: u32,
+        pub(super) user_sgprs: Vec<u32>,
+    }
+
+    impl HaloNodeExpect {
+        pub(super) fn new(
+            node: &rk::KernelNode,
+            kernel: &Kernel,
+            kernarg_address: u64,
+        ) -> Result<Self, String> {
+            let image = Gfx10KernelImage::from_hsa(kernel)
+                .map_err(|e| format!("{}: kernel descriptor: {e:?}", node.symbol))?;
+            let expect = Self {
+                symbol: node.symbol.clone(),
+                image,
+                grid: node.grid,
+                block: node.block,
+                dynamic_lds: node.dynamic_lds,
+                kernarg_address,
+                effects: node.effects.clone(),
+            };
+            expect.resolve()?;
+            Ok(expect)
+        }
+
+        /// The scratch / PRIV / block / SGPR / LDS gates. Any failure refuses
+        /// the whole window before an IB exists.
+        pub(super) fn resolve(&self) -> Result<HaloResolved, String> {
+            let name = &self.symbol;
+            let image = &self.image;
+            if !image.wave32 || image.kernel_code_properties & PROP_WAVEFRONT_SIZE32 == 0 {
+                return Err(format!("{name}: gfx1151 PM twins are wave32"));
+            }
+            if image.dynamic_callstack {
+                return Err(format!("{name}: dynamic callstack (scratch) is refused"));
+            }
+            if image.private_segment_size != 0 {
+                return Err(format!(
+                    "{name}: private segment {} bytes (scratch) is refused",
+                    image.private_segment_size
+                ));
+            }
+            if image.compute_pgm_rsrc2 & RSRC2_SCRATCH_EN != 0 {
+                return Err(format!(
+                    "{name}: RSRC2.SCRATCH_EN is set (scratch) and refused"
+                ));
+            }
+            let allowed =
+                PROP_PRIVATE_SEGMENT_BUFFER | PROP_KERNARG_SEGMENT_PTR | PROP_WAVEFRONT_SIZE32;
+            let unsupported = image.kernel_code_properties & !allowed;
+            if unsupported != 0 {
+                return Err(format!(
+                    "{name}: kernel code properties {unsupported:#x} need user state the \
+                     owned path cannot populate"
+                ));
+            }
+            if image.kernel_code_properties & PROP_KERNARG_SEGMENT_PTR == 0 {
+                return Err(format!("{name}: no kernarg segment pointer SGPR"));
+            }
+            if self.kernarg_address == 0 {
+                return Err(format!("{name}: null kernarg address"));
+            }
+            if image.code_entry == 0 || image.code_entry & 0xff != 0 {
+                return Err(format!(
+                    "{name}: code entry {:#x} is not 256-byte aligned",
+                    image.code_entry
+                ));
+            }
+            let mut user_sgprs = Vec::with_capacity(6);
+            if image.kernel_code_properties & PROP_PRIVATE_SEGMENT_BUFFER != 0 {
+                user_sgprs.extend_from_slice(&[0; 4]);
+            }
+            user_sgprs.push(self.kernarg_address as u32);
+            user_sgprs.push((self.kernarg_address >> 32) as u32);
+            let declared =
+                (image.compute_pgm_rsrc2 >> RSRC2_USER_SGPR_SHIFT) & RSRC2_USER_SGPR_MASK;
+            if declared as usize != user_sgprs.len() {
+                return Err(format!(
+                    "{name}: RSRC2 declares {declared} user SGPRs, the descriptor's properties \
+                     load {}",
+                    user_sgprs.len()
+                ));
+            }
+            let mut threads = 1u64;
+            for axis in 0..3 {
+                if self.block[axis] == 0 || self.block[axis] > u32::from(u16::MAX) {
+                    return Err(format!(
+                        "{name}: block {:?} axis {axis} out of range",
+                        self.block
+                    ));
+                }
+                if self.grid[axis] == 0 {
+                    return Err(format!("{name}: grid {:?} axis {axis} is zero", self.grid));
+                }
+                threads *= u64::from(self.block[axis]);
+            }
+            if threads > 1024 {
+                return Err(format!(
+                    "{name}: block {:?} is {threads} threads (> 1024)",
+                    self.block
+                ));
+            }
+            let group = image
+                .group_segment_size
+                .checked_add(self.dynamic_lds)
+                .ok_or_else(|| format!("{name}: LDS bytes overflow"))?;
+            let blocks = group.div_ceil(LDS_GRANULE);
+            if blocks > LDS_SIZE_MASK >> LDS_SIZE_SHIFT {
+                return Err(format!(
+                    "{name}: {group} LDS bytes exceed the legacy encoding"
+                ));
+            }
+            Ok(HaloResolved {
+                rsrc1: image.compute_pgm_rsrc1 | RSRC1_PRIV,
+                rsrc2: (image.compute_pgm_rsrc2 & !LDS_SIZE_MASK) | (blocks << LDS_SIZE_SHIFT),
+                user_sgprs,
+            })
+        }
+    }
+
+    fn conflicts(a: &[RegionEffect], b: &[RegionEffect]) -> bool {
+        a.iter().any(|x| {
+            b.iter()
+                .any(|y| x.resource == y.resource && (x.writes() || y.writes()))
+        })
+    }
+
+    /// `required[j]`: a boundary is needed before node `j` iff it shares a
+    /// resource with any node since the last boundary (the entry before node
+    /// 0 counts) and one of the two effects writes. `required[0]` is false.
+    pub(super) fn boundary_schedule(effects: &[&[RegionEffect]]) -> Vec<bool> {
+        let mut required = vec![false; effects.len()];
+        let mut epoch = 0usize;
+        for j in 1..effects.len() {
+            if (epoch..j).any(|i| conflicts(effects[i], effects[j])) {
+                required[j] = true;
+                epoch = j;
+            }
+        }
+        required
+    }
+
+    #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+    pub(crate) struct HaloCensus {
+        pub(crate) dispatches: usize,
+        pub(crate) partial_flushes: usize,
+        pub(crate) system_acquires: usize,
+        pub(crate) register_runs: usize,
+    }
+
+    struct Packet<'a> {
+        at: usize,
+        opcode: u32,
+        dwords: &'a [u32],
+    }
+
+    fn decode(dwords: &[u32]) -> Result<Vec<Packet<'_>>, String> {
+        let mut out = Vec::new();
+        let mut at = 0usize;
+        while at < dwords.len() {
+            let header = dwords[at];
+            if header >> 30 != 3 {
+                return Err(format!("dword {at} {header:#010x} is not a type-3 packet"));
+            }
+            let next = at + 2 + ((header >> 16) & 0x3fff) as usize;
+            if next > dwords.len() {
+                return Err(format!("dword {at}: packet overruns the stream"));
+            }
+            out.push(Packet {
+                at,
+                opcode: (header >> 8) & 0xff,
+                dwords: &dwords[at..next],
+            });
+            at = next;
+        }
+        Ok(out)
+    }
+
+    struct Walk<'a> {
+        packets: Vec<Packet<'a>>,
+        next: usize,
+    }
+
+    impl Walk<'_> {
+        fn expect(&mut self, what: &str, want: &[u32]) -> Result<(), String> {
+            let Some(packet) = self.packets.get(self.next) else {
+                return Err(format!("stream ends before {what}"));
+            };
+            if packet.dwords == want {
+                self.next += 1;
+                return Ok(());
+            }
+            let kind = match packet.opcode {
+                0x10 => " (NOP)",
+                0x22 => " (COND_EXEC)",
+                0x49 => " (RELEASE_MEM)",
+                0x3c => " (WAIT_REG_MEM)",
+                _ => "",
+            };
+            Err(format!(
+                "dword {}: expected {what} {want:#x?}, found opcode {:#x}{kind} {:#x?}",
+                packet.at, packet.opcode, packet.dwords
+            ))
+        }
+    }
+
+    fn system_acquire_dwords() -> Vec<u32> {
+        let mut reference = Gfx10Pm4CommandBuffer::new();
+        reference.acquire_system();
+        reference.dwords().to_vec()
+    }
+
+    /// The Halo semantic stream check: the actual dwords against the schedule
+    /// computed here from `nodes`' effects and descriptors. Exact entry system
+    /// acquire; before each required node boundary `CS_PARTIAL_FLUSH` then
+    /// the full system acquire; per dispatch exactly the legacy register set
+    /// (PRIV on, scratch off) and a `DISPATCH_DIRECT` in workgroup counts;
+    /// exit partial flush + system acquire; nothing else.
+    pub(super) fn check_halo_stream(
+        dwords: &[u32],
+        nodes: &[HaloNodeExpect],
+    ) -> Result<HaloCensus, String> {
+        if nodes.is_empty() {
+            return Err("no nodes".to_owned());
+        }
+        let resolved = nodes
+            .iter()
+            .map(HaloNodeExpect::resolve)
+            .collect::<Result<Vec<_>, _>>()?;
+        let effects: Vec<&[RegionEffect]> = nodes.iter().map(|n| n.effects.as_slice()).collect();
+        let required = boundary_schedule(&effects);
+        let acquire = system_acquire_dwords();
+        if acquire.last() != Some(&SYSTEM_ACQUIRE_GCR) {
+            return Err(format!(
+                "the system acquire GCR is {:#x}, not {SYSTEM_ACQUIRE_GCR:#x}",
+                acquire.last().copied().unwrap_or(0)
+            ));
+        }
+        let flush = [packet_header(EVENT_WRITE, 1, false), CS_PARTIAL_FLUSH];
+        let mut walk = Walk {
+            packets: decode(dwords)?,
+            next: 0,
+        };
+        let mut census = HaloCensus::default();
+        walk.expect("entry ACQUIRE_MEM (system)", &acquire)?;
+        census.system_acquires += 1;
+        for (j, node) in nodes.iter().enumerate() {
+            if required[j] {
+                walk.expect(
+                    &format!("node {j} boundary CS_PARTIAL_FLUSH (shared-resource write hazard)"),
+                    &flush,
+                )?;
+                walk.expect(&format!("node {j} boundary ACQUIRE_MEM (system)"), &acquire)?;
+                census.partial_flushes += 1;
+                census.system_acquires += 1;
+            }
+            let want = &resolved[j];
+            let runs: Vec<(u32, Vec<u32>)> = vec![
+                (
+                    COMPUTE_PGM_LO,
+                    vec![
+                        (node.image.code_entry >> 8) as u32,
+                        (node.image.code_entry >> 40) as u32,
+                    ],
+                ),
+                (COMPUTE_PGM_RSRC1, vec![want.rsrc1, want.rsrc2]),
+                (COMPUTE_PGM_RSRC3, vec![node.image.compute_pgm_rsrc3]),
+                (COMPUTE_TMPRING_SIZE, vec![0]),
+                (COMPUTE_NUM_THREAD_X, node.block.to_vec()),
+                (COMPUTE_RESOURCE_LIMITS, vec![0]),
+                (COMPUTE_USER_DATA_0, want.user_sgprs.clone()),
+            ];
+            for (first, values) in runs {
+                let mut packet = vec![
+                    packet_header(SET_SH_REG, 1 + values.len() as u32, true),
+                    first,
+                ];
+                packet.extend_from_slice(&values);
+                walk.expect(&format!("node {j} SET_SH_REG {first:#x}"), &packet)?;
+                census.register_runs += 1;
+            }
+            let dispatch = [
+                packet_header(DISPATCH_DIRECT, 4, true),
+                node.grid[0],
+                node.grid[1],
+                node.grid[2],
+                LEGACY_WAVE32_INITIATOR,
+            ];
+            walk.expect(
+                &format!("node {j} DISPATCH_DIRECT (workgroup counts)"),
+                &dispatch,
+            )?;
+            census.dispatches += 1;
+        }
+        walk.expect("exit CS_PARTIAL_FLUSH", &flush)?;
+        walk.expect("exit ACQUIRE_MEM (system)", &acquire)?;
+        census.partial_flushes += 1;
+        census.system_acquires += 1;
+        if let Some(extra) = walk.packets.get(walk.next) {
+            return Err(format!(
+                "dword {}: trailing packet opcode {:#x} after the exit acquire",
+                extra.at, extra.opcode
+            ));
+        }
+        Ok(census)
+    }
+
+    /// Cold evidence of one Halo lowering: the identity of the bytes handed
+    /// to the queue and what they were validated against.
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    pub(crate) struct HaloPmEvidence {
+        /// SHA-256 and length of the exact (unmodified) IB bytes submitted.
+        pub(crate) ib_sha256: [u8; 32],
+        pub(crate) ib_bytes: usize,
+        pub(crate) census: HaloCensus,
+        /// Independently computed boundary-before-node schedule.
+        pub(crate) boundaries: Vec<bool>,
+        /// Per node: geometry, kernarg VA and the pool that holds it.
+        pub(crate) dispatches: Vec<HaloDispatchEvidence>,
+    }
+
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    pub(crate) struct HaloDispatchEvidence {
+        pub(crate) symbol: String,
+        pub(crate) grid: [u32; 3],
+        pub(crate) block: [u32; 3],
+        pub(crate) kernarg_address: u64,
+        /// The kernarg buffer is in a GPU-local pool (else the CPU-agent host pool).
+        pub(crate) kernarg_device_local: bool,
+    }
+
+    pub(super) fn evidence(
+        dwords: &[u32],
+        census: HaloCensus,
+        nodes: &[HaloNodeExpect],
+        kernarg_device_local: &[bool],
+    ) -> HaloPmEvidence {
+        let bytes: Vec<u8> = dwords.iter().flat_map(|w| w.to_le_bytes()).collect();
+        let effects: Vec<&[RegionEffect]> = nodes.iter().map(|n| n.effects.as_slice()).collect();
+        HaloPmEvidence {
+            ib_sha256: Sha256::digest(&bytes).into(),
+            ib_bytes: bytes.len(),
+            census,
+            boundaries: boundary_schedule(&effects),
+            dispatches: nodes
+                .iter()
+                .zip(kernarg_device_local)
+                .map(|(n, local)| HaloDispatchEvidence {
+                    symbol: n.symbol.clone(),
+                    grid: n.grid,
+                    block: n.block,
+                    kernarg_address: n.kernarg_address,
+                    kernarg_device_local: *local,
+                })
+                .collect(),
+        }
+    }
+
+    /// Read the retained IB back from the queue's own memory and check each
+    /// dispatch's workgroup counts and block.
+    pub(super) fn verify_retained_ib(
+        graph: &mut SingleQueuePm4Ib,
+        nodes: &[HaloNodeExpect],
+    ) -> Result<(), String> {
+        let decoded = graph.decode_dispatches().map_err(|e| e.to_string())?;
+        if decoded.len() != nodes.len() {
+            return Err(format!(
+                "the retained IB holds {} dispatches for {} nodes",
+                decoded.len(),
+                nodes.len()
+            ));
+        }
+        for (i, (d, n)) in decoded.iter().zip(nodes).enumerate() {
+            if d.dimensions != n.grid || d.workgroup != Some(n.block) {
+                return Err(format!(
+                    "node {i} {}: retained IB dispatch {:?}/{:?} expected {:?}/{:?}",
+                    n.symbol, d.dimensions, d.workgroup, n.grid, n.block
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+        use railgun::plan::{Boundary, Segment, Visibility};
+        use railgun::{kernel::MemClass, ResourceId};
+
+        const ACQUIRE_MEM: u32 = 0x58;
+        const RES_W: [u32; 4] = [1, 2, 3, 4];
+        const RES_X: u32 = 5;
+        const RES_T: u32 = 6;
+        const RES_Y: u32 = 7;
+        const RES_U: u32 = 8;
+        const RES_V: u32 = 9;
+
+        fn eff(resource: u32, class: MemClass) -> RegionEffect {
+            RegionEffect {
+                arg_offset: 0,
+                resource: ResourceId(resource),
+                classes: vec![class],
+            }
+        }
+
+        fn read(resource: u32) -> RegionEffect {
+            eff(resource, MemClass::VmemLoad)
+        }
+
+        fn write(resource: u32) -> RegionEffect {
+            eff(resource, MemClass::VmemStore)
+        }
+
+        fn image() -> Gfx10KernelImage {
+            Gfx10KernelImage {
+                code_entry: 0x1_0000_0100,
+                compute_pgm_rsrc1: 0x60af_0000,
+                compute_pgm_rsrc2: 6 << 1,
+                compute_pgm_rsrc3: 0,
+                group_segment_size: 0,
+                private_segment_size: 0,
+                dynamic_callstack: false,
+                wave32: true,
+                kernel_code_properties: PROP_PRIVATE_SEGMENT_BUFFER
+                    | PROP_KERNARG_SEGMENT_PTR
+                    | PROP_WAVEFRONT_SIZE32,
+            }
+        }
+
+        fn node(i: usize, grid: u32, effects: Vec<RegionEffect>) -> HaloNodeExpect {
+            HaloNodeExpect {
+                symbol: format!("gemv_{i}"),
+                image: image(),
+                grid: [grid, 1, 1],
+                block: [32, 1, 1],
+                dynamic_lds: 0,
+                kernarg_address: 0x2000 + 0x100 * i as u64,
+                effects,
+            }
+        }
+
+        /// The I2 §4 fixture: RAW(T), WAR(T), WAW(T).
+        fn fixture() -> Vec<HaloNodeExpect> {
+            vec![
+                node(0, 64, vec![read(RES_W[0]), read(RES_X), write(RES_T)]),
+                node(1, 5, vec![read(RES_W[1]), read(RES_T), write(RES_Y)]),
+                node(2, 64, vec![read(RES_W[2]), read(RES_U), write(RES_T)]),
+                node(3, 64, vec![read(RES_W[3]), read(RES_V), write(RES_T)]),
+            ]
+        }
+
+        fn plan_of(required: &[bool]) -> rp::Pm4Plan {
+            const STRICT: Visibility = Visibility {
+                wait_idle: true,
+                acquire: Rung::System,
+                pre_writer: false,
+            };
+            const NONE: Visibility = Visibility {
+                wait_idle: false,
+                acquire: Rung::None,
+                pre_writer: false,
+            };
+            let boundaries = required
+                .iter()
+                .enumerate()
+                .map(|(j, need)| Boundary {
+                    visibility: if j == 0 {
+                        rp::ENTRY
+                    } else if *need {
+                        STRICT
+                    } else {
+                        NONE
+                    },
+                    edges: Vec::new(),
+                    split: false,
+                })
+                .collect();
+            rp::Pm4Plan {
+                policy: rp::RowPolicy::UnreceiptedSystem,
+                segments: vec![Segment {
+                    first: 0,
+                    end: required.len(),
+                }],
+                boundaries,
+                rows_used: BTreeMap::new(),
+                skips: Vec::new(),
+                groups: Vec::new(),
+                pending: Vec::new(),
+                g4_admission: None,
+            }
+        }
+
+        fn emit_with(
+            plan: &rp::Pm4Plan,
+            nodes: &[HaloNodeExpect],
+            make: &dyn Fn() -> Pm4Commands,
+        ) -> Vec<u32> {
+            let commands = emit_segment_with(
+                plan,
+                &plan.segments[0],
+                rp::ArchLowering {
+                    post_dispatch_nop: 0,
+                },
+                make,
+                Gfx11EntryAcquirePolicy::System,
+                |commands, i| {
+                    let Pm4Commands::Legacy { commands, .. } = commands else {
+                        return Err("not a legacy stream".into());
+                    };
+                    let n = &nodes[i];
+                    let geometry = LaunchGeometry::from_hip_workgroups(
+                        n.grid,
+                        [n.block[0] as u16, n.block[1] as u16, n.block[2] as u16],
+                    )
+                    .unwrap();
+                    let user = n.resolve()?.user_sgprs;
+                    commands
+                        .dispatch_image(&n.image, geometry, n.dynamic_lds, &user)
+                        .map_err(|e| e.to_string())
+                },
+            )
+            .unwrap();
+            commands.gfx11_dwords().unwrap().to_vec()
+        }
+
+        fn schedule_of(nodes: &[HaloNodeExpect]) -> Vec<bool> {
+            let effects: Vec<&[RegionEffect]> =
+                nodes.iter().map(|n| n.effects.as_slice()).collect();
+            boundary_schedule(&effects)
+        }
+
+        fn good(nodes: &[HaloNodeExpect]) -> Vec<u32> {
+            emit_with(&plan_of(&schedule_of(nodes)), nodes, &halo_new_commands)
+        }
+
+        fn split(dwords: &[u32]) -> Vec<Vec<u32>> {
+            decode(dwords)
+                .unwrap()
+                .into_iter()
+                .map(|p| p.dwords.to_vec())
+                .collect()
+        }
+
+        fn join(packets: &[Vec<u32>]) -> Vec<u32> {
+            packets.iter().flatten().copied().collect()
+        }
+
+        #[test]
+        fn halo_pm_schedule_is_independent_of_the_plan() {
+            let nodes = fixture();
+            assert_eq!(schedule_of(&nodes), [false, true, true, true]);
+            // Read-only sharing needs no boundary; a boundary covers the
+            // epoch before it.
+            let shared = [
+                node(0, 1, vec![read(1), write(2)]),
+                node(1, 1, vec![read(1), read(2)]),
+                node(2, 1, vec![read(1), read(2)]),
+                node(3, 1, vec![read(3), write(4)]),
+            ];
+            assert_eq!(schedule_of(&shared), [false, true, false, false]);
+        }
+
+        #[test]
+        fn halo_pm_legacy_encoder_decodes_to_the_certified_census() {
+            let nodes = fixture();
+            let dwords = good(&nodes);
+            let census = check_halo_stream(&dwords, &nodes).unwrap();
+            assert_eq!(
+                census,
+                HaloCensus {
+                    dispatches: 4,
+                    partial_flushes: 4,
+                    system_acquires: 5,
+                    register_runs: 28,
+                }
+            );
+            let packets = decode(&dwords).unwrap();
+            // Entry is the exact system acquire: GCR 0x1c3f1.
+            assert_eq!(packets[0].opcode, ACQUIRE_MEM);
+            assert_eq!(*packets[0].dwords.last().unwrap(), 0x1c3f1);
+            let dispatches: Vec<[u32; 3]> = packets
+                .iter()
+                .filter(|p| p.opcode == DISPATCH_DIRECT)
+                .map(|p| [p.dwords[1], p.dwords[2], p.dwords[3]])
+                .collect();
+            // Workgroup counts, never grid x block (5 groups, not 160).
+            assert_eq!(dispatches, [[64, 1, 1], [5, 1, 1], [64, 1, 1], [64, 1, 1]]);
+            for p in &packets {
+                assert!(
+                    matches!(
+                        p.opcode,
+                        SET_SH_REG | DISPATCH_DIRECT | EVENT_WRITE | ACQUIRE_MEM
+                    ),
+                    "opcode {:#x}",
+                    p.opcode
+                );
+            }
+            // No same-agent acquire (GCR 0x380); every mid/exit acquire
+            // follows its partial flush.
+            assert!(!dwords.contains(&0x380));
+            let mut previous = None;
+            for p in &packets {
+                if p.opcode == ACQUIRE_MEM && p.at > 0 {
+                    assert_eq!(previous, Some(EVENT_WRITE));
+                }
+                previous = Some(p.opcode);
+            }
+        }
+
+        #[test]
+        fn halo_pm_mutations_at_entry_mid_and_exit_are_refused() {
+            let nodes = fixture();
+            let base = split(&good(&nodes));
+            let acquire_idx: Vec<usize> = base
+                .iter()
+                .enumerate()
+                .filter(|(_, p)| (p[0] >> 8) & 0xff == ACQUIRE_MEM)
+                .map(|(i, _)| i)
+                .collect();
+            let flush_idx: Vec<usize> = base
+                .iter()
+                .enumerate()
+                .filter(|(_, p)| (p[0] >> 8) & 0xff == EVENT_WRITE)
+                .map(|(i, _)| i)
+                .collect();
+            assert_eq!(acquire_idx.len(), 5);
+            assert_eq!(flush_idx.len(), 4);
+            let mut weaker = Gfx10Pm4CommandBuffer::new();
+            weaker.acquire_inter_node_same_agent();
+            let weaker = weaker.dwords().to_vec();
+            let mut vmem = Gfx10Pm4CommandBuffer::new();
+            vmem.acquire_inter_node_vmem();
+            let vmem = vmem.dwords().to_vec();
+            let nop = vec![packet_header(0x10, 1, false), 0];
+            let cond = vec![packet_header(0x22, 4, false), 0, 0, 0, 1];
+            // Entry, mid and exit acquire positions.
+            for at in [acquire_idx[0], acquire_idx[2], acquire_idx[4]] {
+                let mut dropped = base.clone();
+                dropped.remove(at);
+                assert!(
+                    check_halo_stream(&join(&dropped), &nodes).is_err(),
+                    "dropped {at}"
+                );
+                for replacement in [&weaker, &vmem] {
+                    let mut weak = base.clone();
+                    weak[at] = replacement.clone();
+                    assert!(
+                        check_halo_stream(&join(&weak), &nodes).is_err(),
+                        "weaker {at}"
+                    );
+                }
+                for filler in [&nop, &cond] {
+                    let mut before = base.clone();
+                    before.insert(at, filler.clone());
+                    assert!(
+                        check_halo_stream(&join(&before), &nodes).is_err(),
+                        "before {at}"
+                    );
+                    let mut after = base.clone();
+                    after.insert(at + 1, filler.clone());
+                    assert!(
+                        check_halo_stream(&join(&after), &nodes).is_err(),
+                        "after {at}"
+                    );
+                }
+            }
+            // Reordered (acquire before its flush) and dropped flushes, mid
+            // and exit.
+            for flush in [flush_idx[1], flush_idx[3]] {
+                let mut swapped = base.clone();
+                swapped.swap(flush, flush + 1);
+                assert!(
+                    check_halo_stream(&join(&swapped), &nodes).is_err(),
+                    "swap {flush}"
+                );
+                let mut dropped = base.clone();
+                dropped.remove(flush);
+                assert!(
+                    check_halo_stream(&join(&dropped), &nodes).is_err(),
+                    "drop flush {flush}"
+                );
+            }
+            // A surplus boundary and trailing packets.
+            let mut surplus = base.clone();
+            surplus.insert(acquire_idx[0] + 1, base[flush_idx[0]].clone());
+            assert!(check_halo_stream(&join(&surplus), &nodes).is_err());
+            let mut trailing = join(&base);
+            trailing.extend_from_slice(&nop);
+            assert!(check_halo_stream(&trailing, &nodes).is_err());
+            // Named refusals.
+            let mut named = base.clone();
+            named.insert(0, cond.clone());
+            assert!(check_halo_stream(&join(&named), &nodes)
+                .unwrap_err()
+                .contains("COND_EXEC"));
+            let mut named = base.clone();
+            named.insert(0, nop.clone());
+            assert!(check_halo_stream(&join(&named), &nodes)
+                .unwrap_err()
+                .contains("NOP"));
+        }
+
+        #[test]
+        fn halo_pm_forged_plan_missing_edge_fails() {
+            let nodes = fixture();
+            // A plan that claims no boundary anywhere, over nodes whose
+            // effects require three. The stream follows the forged plan and
+            // the independent schedule refuses it.
+            let forged = emit_with(&plan_of(&[false; 4]), &nodes, &halo_new_commands);
+            let err = check_halo_stream(&forged, &nodes).unwrap_err();
+            assert!(err.contains("node 1 boundary CS_PARTIAL_FLUSH"), "{err}");
+            // One missing edge (the WAW before node 3).
+            let forged = emit_with(
+                &plan_of(&[false, true, true, false]),
+                &nodes,
+                &halo_new_commands,
+            );
+            let err = check_halo_stream(&forged, &nodes).unwrap_err();
+            assert!(err.contains("node 3 boundary"), "{err}");
+            // A surplus boundary also refuses.
+            let independent = [
+                node(0, 1, vec![read(1), write(2)]),
+                node(1, 1, vec![read(3), write(4)]),
+            ];
+            let surplus = emit_with(&plan_of(&[false, true]), &independent, &halo_new_commands);
+            assert!(check_halo_stream(&surplus, &independent).is_err());
+            assert!(check_halo_stream(&good(&independent), &independent).is_ok());
+        }
+
+        #[test]
+        fn halo_pm_scratch_priv_block_sgpr_lds_gates() {
+            let refuse = |mutate: &dyn Fn(&mut HaloNodeExpect), want: &str| {
+                let mut n = fixture();
+                mutate(&mut n[1]);
+                let err = n[1].resolve().unwrap_err();
+                assert!(err.contains(want), "{err}");
+                // The stream check refuses the same node.
+                let dwords = good(&fixture());
+                assert!(check_halo_stream(&dwords, &n).is_err());
+            };
+            refuse(&|n| n.image.private_segment_size = 16, "private segment");
+            refuse(
+                &|n| n.image.compute_pgm_rsrc2 |= RSRC2_SCRATCH_EN,
+                "SCRATCH_EN",
+            );
+            refuse(&|n| n.image.dynamic_callstack = true, "callstack");
+            refuse(&|n| n.image.wave32 = false, "wave32");
+            refuse(&|n| n.image.kernel_code_properties |= 1 << 5, "user state");
+            refuse(&|n| n.image.kernel_code_properties |= 1 << 6, "user state");
+            refuse(&|n| n.image.compute_pgm_rsrc2 = 4 << 1, "user SGPRs");
+            refuse(&|n| n.block = [2048, 1, 1], "block");
+            refuse(&|n| n.block = [64, 32, 1], "threads");
+            refuse(&|n| n.block = [0, 1, 1], "block");
+            refuse(&|n| n.block = [70_000, 1, 1], "block");
+            refuse(&|n| n.grid = [0, 1, 1], "grid");
+            refuse(&|n| n.dynamic_lds = u32::MAX, "LDS");
+            refuse(&|n| n.dynamic_lds = 0x1ff * 512 + 1, "LDS");
+            refuse(&|n| n.kernarg_address = 0, "kernarg");
+            refuse(&|n| n.image.code_entry = 0x1_0000_0001, "aligned");
+            // Nonzero in-range LDS is encoded into RSRC2, not refused.
+            let mut lds = fixture();
+            lds[0].dynamic_lds = 1025;
+            let census = check_halo_stream(&good(&lds), &lds).unwrap();
+            assert_eq!(census.dispatches, 4);
+            assert_eq!(
+                (lds[0].resolve().unwrap().rsrc2 >> LDS_SIZE_SHIFT) & 0x1ff,
+                3
+            );
+            // PRIV missing on a dispatch (the encoder with the control
+            // cleared) is refused; PRIV is on in the good stream.
+            let nodes = fixture();
+            let no_priv = || match halo_new_commands() {
+                Pm4Commands::Legacy {
+                    architecture,
+                    commands,
+                    dependency_mode,
+                } => Pm4Commands::Legacy {
+                    architecture,
+                    commands: commands.with_gfx11_cwsr_priv(false),
+                    dependency_mode,
+                },
+                other => other,
+            };
+            let stream = emit_with(&plan_of(&schedule_of(&nodes)), &nodes, &no_priv);
+            let err = check_halo_stream(&stream, &nodes).unwrap_err();
+            assert!(err.contains("SET_SH_REG 0x212"), "{err}");
+            assert!(halo_register_policy_with(false).is_err());
+            assert_eq!(
+                halo_register_policy_with(true),
+                Ok(Pm4RegisterPolicy::Legacy)
+            );
+            // Scratch registers cannot be smuggled into the stream.
+            let base = split(&good(&nodes));
+            let mut tmpring = base.clone();
+            let at = tmpring
+                .iter()
+                .position(|p| p.len() == 3 && p[1] == COMPUTE_TMPRING_SIZE)
+                .unwrap();
+            tmpring[at][2] = 0x1000;
+            assert!(check_halo_stream(&join(&tmpring), &nodes).is_err());
+            let mut base_reg = base.clone();
+            base_reg.insert(at, vec![packet_header(SET_SH_REG, 3, true), 0x210, 0, 0]);
+            assert!(check_halo_stream(&join(&base_reg), &nodes).is_err());
+            // The interleave register is unknown.
+            let mut interleave = base;
+            interleave.insert(at, vec![packet_header(SET_SH_REG, 2, true), 0x22f, 1]);
+            assert!(check_halo_stream(&join(&interleave), &nodes).is_err());
+        }
+
+        #[test]
+        fn halo_pm_env_cannot_change_halo_bytes() {
+            let nodes = fixture();
+            let before = good(&nodes);
+            // The policy the env var selects elides repeated register values:
+            // the Halo stream is not that stream.
+            let stateful = Pm4RegisterPolicy::from_value("1").unwrap();
+            assert_eq!(stateful, Pm4RegisterPolicy::Stateful);
+            let make_stateful = move || {
+                Pm4Commands::new_with_dependency(
+                    Pm4Architecture::Gfx11,
+                    stateful,
+                    Gfx10DispatchInitiatorPolicy::Legacy,
+                    None,
+                    Gfx11ComputeResourceLimitsPolicy::Legacy,
+                    LegacyDependencyMode::CsPartialFlush,
+                )
+            };
+            let elided = emit_with(&plan_of(&schedule_of(&nodes)), &nodes, &make_stateful);
+            assert_ne!(elided, before);
+            assert!(check_halo_stream(&elided, &nodes).is_err());
+            static ENV: std::sync::Mutex<()> = std::sync::Mutex::new(());
+            let _guard = ENV.lock().unwrap_or_else(|e| e.into_inner());
+            let saved = std::env::var_os("HIPFIRE_REPLAY_PM4_STATEFUL");
+            for value in ["1", "static", "0", "stateful"] {
+                std::env::set_var("HIPFIRE_REPLAY_PM4_STATEFUL", value);
+                assert_eq!(good(&nodes), before, "HIPFIRE_REPLAY_PM4_STATEFUL={value}");
+                assert_eq!(
+                    halo_register_policy_with(true),
+                    Ok(Pm4RegisterPolicy::Legacy)
+                );
+            }
+            match saved {
+                Some(v) => std::env::set_var("HIPFIRE_REPLAY_PM4_STATEFUL", v),
+                None => std::env::remove_var("HIPFIRE_REPLAY_PM4_STATEFUL"),
+            }
+        }
+
+        #[test]
+        fn halo_pm_ib_wrap_is_keyed_on_the_selector() {
+            let pci: PciBusId = "0000:c5:00.0".parse().unwrap();
+            assert_eq!(DeviceSelect::Ordinal(0).ib_wrap(), IbWrap::Existing);
+            assert_eq!(DeviceSelect::Pci(pci).ib_wrap(), IbWrap::Existing);
+            assert_eq!(DeviceSelect::HaloPm(pci).ib_wrap(), IbWrap::Unmodified);
+        }
+
+        #[test]
+        fn halo_pm_device_refusal_matrix() {
+            let pci: PciBusId = "0000:c5:00.0".parse().unwrap();
+            let halo = DeviceSelect::HaloPm(pci);
+            assert_eq!(
+                device_refusal(Pm4Architecture::Gfx11, "gfx1151", halo),
+                None
+            );
+            for (architecture, name) in [
+                (Pm4Architecture::Gfx12, "gfx1201"),
+                (Pm4Architecture::Gfx12, "gfx1200"),
+                (Pm4Architecture::Gfx11, "gfx1100"),
+                (Pm4Architecture::Gfx11, "gfx1150"),
+                (Pm4Architecture::Gfx11, "gfx1152"),
+                (Pm4Architecture::Gfx11, "GFX1151"),
+                (Pm4Architecture::Gfx11, "gfx1151x"),
+                (Pm4Architecture::Gfx10, "gfx1030"),
+            ] {
+                assert!(
+                    device_refusal(architecture, name, halo).is_some(),
+                    "{architecture:?} {name}"
+                );
+            }
+            // Ordinal and PCI still refuse gfx1151.
+            for select in [DeviceSelect::Ordinal(0), DeviceSelect::Pci(pci)] {
+                let reason = device_refusal(Pm4Architecture::Gfx11, "gfx1151", select).unwrap();
+                assert!(
+                    reason.contains("gfx1151") && reason.contains("refused"),
+                    "{reason}"
+                );
+            }
         }
     }
 }
