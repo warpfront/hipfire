@@ -104,8 +104,9 @@ fn run_one(gpu: &mut Gpu, g: &Golden, plant: u8) -> Run {
     Run { y: raw.chunks_exact(4).map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect(), m }
 }
 
-/// Mismatching words against the oracle (gfx11 convention) over the whole grouped Y.
-fn diff(g: &Golden, r: &Run) -> (usize, Option<String>) {
+/// Mismatching words against the oracle (gfx11 convention, or gfx12 on gfx1201) over the whole grouped Y.
+fn diff(g: &Golden, r: &Run, gfx12: bool) -> (usize, Option<String>) {
+    let yw = if gfx12 { &g.y12 } else { &g.y11 };
     let mut bad = 0usize;
     let mut first = None;
     for pos in 0..M_TOTAL {
@@ -115,10 +116,10 @@ fn diff(g: &Golden, r: &Run) -> (usize, Option<String>) {
             } else if pos % 16 != 0 {
                 0
             } else if c < g.rows {
-                g.y11[c]
+                yw[c]
             } else {
                 // padded rows replicate row 0
-                g.y11[0]
+                yw[0]
             };
             let got = r.y[pos * r.m + c];
             if got != want {
@@ -133,17 +134,18 @@ fn diff(g: &Golden, r: &Run) -> (usize, Option<String>) {
 }
 
 #[test]
-#[ignore = "needs a gfx1100 / gfx1151 GPU and hipcc"]
+#[ignore = "needs a gfx1100 / gfx1151 / gfx1201 GPU and hipcc"]
 fn s1_goldens_bitwise_and_planted_defects() {
     let mut gpu = Gpu::init().expect("gpu init");
     let arch = gpu.arch.clone();
-    assert!(arch == "gfx1100" || arch == "gfx1151", "needs gfx1100 / gfx1151, got {arch}");
+    assert!(matches!(arch.as_str(), "gfx1100" | "gfx1151" | "gfx1201"), "needs gfx1100 / gfx1151 / gfx1201, got {arch}");
+    let gfx12 = arch == "gfx1201";
     let goldens = load_goldens(&golden_path()).expect("goldens");
     assert!(!goldens.is_empty());
     let mut total_bad = 0usize;
     for g in &goldens {
         let r = run_one(&mut gpu, g, 0);
-        let (bad, first) = diff(g, &r);
+        let (bad, first) = diff(g, &r, gfx12);
         eprintln!("GOLDEN {arch} {:<22} kind={:?} rows={:<3} words={} mismatches={bad}", g.name, g.kind, g.rows, M_TOTAL * r.m);
         if let Some(f) = first {
             eprintln!("  first: {f}");
@@ -162,7 +164,7 @@ fn s1_goldens_bitwise_and_planted_defects() {
         for &k in &[2304usize, 1280] {
             let mut caught = 0usize;
             for g in goldens.iter().filter(|g| g.k == k) {
-                let (bad, _) = diff(g, &run_one(&mut gpu, g, plant));
+                let (bad, _) = diff(g, &run_one(&mut gpu, g, plant), gfx12);
                 caught += usize::from(bad > 0);
             }
             eprintln!("PLANT {arch} defect {plant} K={k}: caught on {caught} goldens");

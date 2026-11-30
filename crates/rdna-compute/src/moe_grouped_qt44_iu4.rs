@@ -376,7 +376,7 @@ impl Gpu {
             ));
         }
         #[cfg(feature = "lab")]
-        let lab_mode = if matches!(act, SymAct::A8) && gfx11 {
+        let lab_mode = if matches!(act, SymAct::A8) && (gfx11 || self.arch == "gfx1201") {
             lab_m1::admit(m, k, m_total, x_src_rows, x_row_div)
         } else {
             None
@@ -770,15 +770,15 @@ impl Gpu {
 impl Gpu {
     /// Arm the EXPERT-M1 lab selector. `experts_symmetric` must be the load's attested
     /// `XtsCertificate` result (every layer's experts symmetric); without it nothing binds. `plant` selects a
-    /// planted-defect entry (0 = the twin) for the gate-3 controls. gfx1100 / gfx1151 only.
+    /// planted-defect entry (0 = the twin) for the gate-3 controls. gfx1100 / gfx1151 / gfx1201 only.
     pub fn lab_expert_m1_arm(
         &mut self,
         mode: lab_m1::Mode,
         experts_symmetric: bool,
         plant: u8,
     ) -> HipResult<()> {
-        if !matches!(self.arch.as_str(), "gfx1100" | "gfx1151") {
-            return Err(hip_bridge::HipError::new(0, "lab_expert_m1_arm: gfx1100 / gfx1151 only"));
+        if !matches!(self.arch.as_str(), "gfx1100" | "gfx1151" | "gfx1201") {
+            return Err(hip_bridge::HipError::new(0, "lab_expert_m1_arm: gfx1100 / gfx1151 / gfx1201 only"));
         }
         for k in [2304usize, 1280] {
             let sym = lab_m1::symbol(k, plant)

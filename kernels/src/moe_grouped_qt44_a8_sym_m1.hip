@@ -3,9 +3,9 @@
 // hipfire — see LICENSE and NOTICE in the project root.
 //
 // Grouped symmetric MQ4G256V2 (qt44) experts x int8 activations, ONE-ROW decode twin (gfx1100, gfx1151;
-// gfx1201 sign convention kept in the same source, unpriced: gfx1201 is dropped). Product default on exact
-// gfx1100 (selector `expert_m1` in crates/rdna-compute/src/moe_grouped_qt44_iu4.rs, load attests
-// `experts_symmetric`; lab arming `Gpu::lab_expert_m1_*` for the shadow harness) for exactly
+// gfx1201 sign convention in the same source). Product default on exact gfx1100 and gfx1201 (selector
+// `expert_m1` in crates/rdna-compute/src/moe_grouped_qt44_iu4.rs, load attests `experts_symmetric`; lab
+// arming `Gpu::lab_expert_m1_*` for the shadow harness; gfx1201 receipt receipts/expert/s2/S2-gfx1201.md) for exactly
 // (M, K, m_total, x_src_rows, x_row_div) = (2304, {2304 | 1280}, 128, 8, 1) on the Inkling one-row decode
 // recipe. Design: inkling/pmrg/EXPERT-M1-DESIGN.md section 3 (verdict EXPERT-M1-VERDICT.md wins).
 //
@@ -27,7 +27,7 @@
 //
 // Lab planted-defect entries (`_p<N>`, never selected by the product route; the design gate-3 controls):
 //  1 swapped nibble sign (Hn plane treated unsigned)   2 swapped half-epoch scales
-//  3 lost -8 s seed                                     4 the two epochs of a K256 group folded in swapped order
+//  3 lost -8 s seed (gfx1201: lost u ^ 8 recentering)                                     4 the two epochs of a K256 group folded in swapped order
 //  5 pad stores omitted                                 6 slot = t (rank) instead of sorted[16 t]
 //  7 last K128 epoch omitted
 
@@ -138,12 +138,19 @@ __device__ __forceinline__ void m1_body(const unsigned long long* __restrict__ e
             unsigned w1 = f ? cur.p[1].y : cur.p[0].y;
             int lo, hi;
 #if defined(__gfx1201__)
-            w0 ^= 0x88888888u;
-            w1 ^= 0x88888888u;
+            if (PL != 3) {  // planted 3 on gfx1201: the signed recentering (u ^ 8) is lost
+                w0 ^= 0x88888888u;
+                w1 ^= 0x88888888u;
+            }
             lo = m1_dot8<true, false>(w0, xl.x, 0);
             lo = m1_dot8<true, false>(w1, xl.z, lo);
-            hi = m1_dot8<true, true>(w0, xl.y, 0);
-            hi = m1_dot8<true, true>(w1, xl.w, hi);
+            if (PL == 1) {  // planted 1: the Hn plane treated unsigned
+                hi = m1_dot8<true, false>(w0, xl.y, 0);
+                hi = m1_dot8<true, false>(w1, xl.w, hi);
+            } else {
+                hi = m1_dot8<true, true>(w0, xl.y, 0);
+                hi = m1_dot8<true, true>(w1, xl.w, hi);
+            }
 #else
             lo = m1_dot8<false, false>(w0, xl.x, 0);
             lo = m1_dot8<false, false>(w1, xl.z, lo);

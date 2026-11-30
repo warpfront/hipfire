@@ -9,7 +9,7 @@
 //!
 //!   cargo test -p rdna-compute --features lab --release --test expert_m1_dot8_probe -- --ignored --nocapture
 //!
-//! Needs a gfx1100 / gfx1151 GPU and `hipcc` on PATH at run time. Probe work dir: `$EXPERT_M1_PROBE_DIR`
+//! Needs a gfx1100 / gfx1151 / gfx1201 GPU and `hipcc` on PATH at run time. Probe work dir: `$EXPERT_M1_PROBE_DIR`
 //! or the current directory.
 #![cfg(feature = "lab")]
 
@@ -59,11 +59,11 @@ fn cases() -> Vec<(u32, u32, i32, String)> {
 }
 
 #[test]
-#[ignore = "needs a gfx1100 / gfx1151 GPU and hipcc"]
+#[ignore = "needs a gfx1100 / gfx1151 / gfx1201 GPU and hipcc"]
 fn dot8_iu4_signedness_matches_cpu_oracle() {
     let gpu = Gpu::init().expect("gpu init");
     let arch = gpu.arch.clone();
-    assert!(arch == "gfx1100" || arch == "gfx1151", "needs gfx1100 / gfx1151, got {arch}");
+    assert!(matches!(arch.as_str(), "gfx1100" | "gfx1151" | "gfx1201"), "needs gfx1100 / gfx1151 / gfx1201, got {arch}");
     let dir = std::path::PathBuf::from(std::env::var("EXPERT_M1_PROBE_DIR").unwrap_or_else(|_| ".".into()))
         .join(format!("em1_probe_{}_{}", arch, std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
