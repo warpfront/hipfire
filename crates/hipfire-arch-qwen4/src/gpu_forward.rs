@@ -53,8 +53,7 @@ use hipfire_dispatch::pipeline::gated_mlp::{
     Activation, GatedMlpOp, GatedMlpScratch, MlpLadder, MlpOutput, MlpStorage,
 };
 use hipfire_dispatch::pipeline::sealed_moe::{
-    retained_body_action, specialized_sealed_moe_retained_admission, RetainedBodyAction,
-    SealedMoeCall, SpecializedRouteAdmission,
+    specialized_sealed_moe_retained_admission, SealedMoeCall, SpecializedRouteAdmission,
 };
 use hipfire_dispatch::pipeline::{
     execute_embedding, execute_validated_steps, execute_validated_steps_with_moe_hooks,
@@ -63,13 +62,16 @@ use hipfire_dispatch::pipeline::{
     GroupedDepthwiseOp, HyperReadOp, HyperWriteOp, IndexedAttentionMode, IndexedAttentionOp,
     IndexedAttentionState, MixerPhase, MoeStepHooks, QsaSpSelect, RowGatherOp, Step,
 };
+use hipfire_dispatch::retained_bodies::{
+    qwen4_retained_admission, BodyKey, BodyReplay, RetainedBodies,
+};
 use hipfire_dispatch::types::dtype_rotation_plan;
 use hipfire_dispatch::types::DispatchError;
 use hipfire_runtime::external_rows::{RowFetch, RowTicket};
 use hipfire_runtime::multi_gpu::executor::MeshRoute;
 use hipfire_runtime::weight_manifest::ExpertSourceLayout;
 use rdna_compute::moe::{qwen4_ep_owner_pins_check, Qwen4EpOwnerTables};
-use rdna_compute::replay::{ReplayState, ShadowBodyRoute};
+use rdna_compute::replay::ReplayState;
 use rdna_compute::tensor_ops::{argmax_f32, ArgmaxF32};
 use rdna_compute::{DType, Gpu, GpuTensor, TrunkFamily};
 use smallvec::SmallVec;
@@ -327,10 +329,6 @@ pub(crate) fn qwen4_prefill_chunk_rungs(requested: usize) -> impl Iterator<Item 
 /// final row only. Actual admission also requires allocated forward scratch.
 pub(crate) const QWEN4_SPEC_VERIFY_ROWS: usize = hipfire_config::QWEN4_VERIFY_MAX_ROWS;
 
-/// Route-identity key under which a retained tape latches the GDN recurrent
-/// slot it was recorded at (an ASCII tag; MoE keys are table addresses).
-const QWEN4_GDN_SLOT_IDENTITY_KEY: u64 = u64::from_be_bytes(*b"qwen4gdn");
-
 /// Rows a verify forward on this GPU runs row-exact (each row bitwise the
 /// sequential single-row decode): the per-arch value of
 /// [`rdna_compute::prefill_invariant::qwen4_row_exact_verify_rows`] (the
@@ -352,9 +350,8 @@ pub(crate) fn qwen4_row_exact_verify_rows(gpu: &Gpu) -> usize {
 /// is closed in it and in its replays. No Qwen4 production path opens a
 /// hipGraph capture (`graphs.capture_mode` is set only by oracle examples);
 /// it is folded into [`Self::Recorded`] because it closes the same routes.
-/// A verify forward (2+ rows) is never a retained candidate
-/// (`n == 1` in the `eligible` predicate of `forward_chunk_scoped`), so it
-/// always launches eager.
+/// Verify uses the same arithmetic reference as AR. It launches eagerly unless
+/// an admitted verify key records or replays its body.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Qwen4ArLaunch {
     /// Eager HIP launches (retained backend off or poisoned, or the bundle is
@@ -395,35 +392,6 @@ pub(crate) fn qwen4_ar_launch(
     }
     Qwen4ArLaunch::Recorded
 }
-
-/// Admission of the Qwen4 retained body on this controller and arch: `admission`
-/// unless the transport is known not to prepare the tape, which refuses before
-/// anything records. The measurement-only diagnostic capture never prepares, so
-/// it is not refused. One answer for the boundary and `ar_launch_reference`.
-pub(crate) fn qwen4_retained_admission(
-    replay: &rdna_compute::replay::ReplayController,
-    arch: &str,
-    admission: SpecializedRouteAdmission,
-) -> SpecializedRouteAdmission {
-    // The GDN conv carries a position kernarg; the gfx1151 MQ6 LM-head GEMV
-    // (gemv_mq6g256v2_k2560_u2) uses scratch, and gfx11 PM4 decode parity is HIPF-254.
-    const NEEDS: rdna_compute::replay::RetainedTapeNeeds =
-        rdna_compute::replay::RetainedTapeNeeds {
-            position_kernargs: true,
-            gfx10_11_pm4_unvalidated: true,
-        };
-    match (admission, replay.transport_refusal(arch, NEEDS)) {
-        (SpecializedRouteAdmission::Admitted, Some(reason)) => {
-            SpecializedRouteAdmission::Refused { reason }
-        }
-        (admission, _) => admission,
-    }
-}
-
-/// Appended to every Qwen4 fallback after a recording forward.
-const RECORDED_FORWARD_NOTE: &str = "the forward that recorded the tape ran on the recorded \
-     route, so its output (and the state it wrote) may not be byte-identical to plain HIP; \
-     later forwards are plain HIP";
 
 /// The QSA arithmetic reference a non-prefill tile latches, at every row
 /// count: a multi-row verify launches eagerly but must reproduce the AR
@@ -11504,10 +11472,7 @@ pub struct Qwen4GpuForward {
     /// the duration of one prompt tile: [`Self::tile_moe`] then reads
     /// `moe_borrow[borrow_view]`.
     pub(crate) borrow_runtimes_active: bool,
-    /// Verify-body keys (`HIPFIRE_QWEN4_VERIFY_TAPE_ROWS`, HIPF-297).
-    pub(crate) verify_tape: Option<rdna_compute::retained_keys::RetainedKeys>,
-    /// The forward in flight runs on a `verify_tape` key's controller.
-    pub(crate) verify_tape_active: bool,
+    retained: RetainedBodies,
     /// The class view of the running prompt tile.
     pub(crate) borrow_view: usize,
     /// `Some` on an `HIPFIRE_EP_RESERVE_DECOUPLE=1` load: the 4096-row prompt plan,
@@ -13912,8 +13877,7 @@ impl Qwen4GpuForward {
             cache_replay_quiescent: Cell::new(true),
             borrow_class_rows,
             borrow_runtimes_active: false,
-            verify_tape: qwen4_verify_tapes_from_env(),
-            verify_tape_active: false,
+            retained: RetainedBodies::new(qwen4_verify_tapes_from_env()),
             borrow_view: 0,
             decode_q8,
             route_trace,
@@ -17498,7 +17462,7 @@ impl Qwen4GpuForward {
         // the recorded arithmetic its tape bakes in, so replayed and eager
         // windows agree (as Redline+MTP does through the AR tape).
         let verify_reference = qwen4_tile_verify_reference(self.prefill_scope, || {
-            if self.verify_tape.is_some() {
+            if self.retained.verify_armed() {
                 Qwen4ArLaunch::Recorded
             } else {
                 self.ar_launch_reference(bundle, gpu)
@@ -17524,25 +17488,20 @@ impl Qwen4GpuForward {
         let prior_rows_scope = gpu.lane_rows_scope;
         gpu.lane_rows_scope |= wide_verify > 0;
         let prior_verify_reference = gpu.set_qwen4_verify_reference(verify_reference);
-        // HIPF-297: an admitted verify forward runs on its key's
-        // controller; the AR controller is parked in the key meanwhile.
-        let slot = bundle
-            .state
-            .gdn
-            .first()
-            .map(|layer| layer.recurrent.buf.as_ptr() as usize);
-        let position = bundle.state.position;
-        let admitted = match (self.verify_tape.as_mut(), slot) {
-            (Some(tapes), Some(slot))
-                if !self.prefill_scope
-                    && wide_hidden_capture.is_some()
-                    && self.mesh_segment.is_none() =>
-            {
-                tapes.admit(gpu, tokens.len(), slot, position)
-            }
-            _ => false,
-        };
-        self.verify_tape_active = admitted;
+        if !self.prefill_scope && wide_hidden_capture.is_some() && self.mesh_segment.is_none() {
+            self.retained.admit_verify(
+                gpu,
+                BodyKey {
+                    rows: tokens.len(),
+                    live_slot: bundle
+                        .state
+                        .gdn
+                        .first()
+                        .map(|layer| layer.recurrent.buf.as_ptr() as usize),
+                },
+                bundle.state.position,
+            );
+        }
         let result = self.forward_chunk_scoped(
             bundle,
             gpu,
@@ -17553,12 +17512,7 @@ impl Qwen4GpuForward {
             wide_hidden_capture,
             output_policy,
         );
-        if admitted {
-            self.verify_tape_active = false;
-            if let Some(tapes) = self.verify_tape.as_mut() {
-                tapes.release(gpu);
-            }
-        }
+        self.retained.release(gpu);
         Self::leave_tile_scopes(gpu, scopes);
         gpu.set_wide_verify_rows(prior_wide_verify);
         gpu.lane_rows_scope = prior_rows_scope;
@@ -17623,12 +17577,13 @@ impl Qwen4GpuForward {
                 self.scratch.max_chunk
             )));
         }
+        let verify = self.retained.verify_active();
         self.scratch.note_forward_rows(n);
         // The router fault row is the absolute token position for a prefill / verify
         // chunk. A one-token decode forward may be captured or retained, which bakes
         // the launch's row base in, so it reports row 0 (position = decode step).
         // A recorded verify key replays at every position: its fault row is 0 too.
-        gpu.set_router_row_base(if n > 1 && !self.verify_tape_active {
+        gpu.set_router_row_base(if n > 1 && !verify {
             bundle.state.position
         } else {
             0
@@ -18688,7 +18643,7 @@ impl Qwen4GpuForward {
             let ple_split = steps
                 .iter()
                 .position(|step| matches!(step, Step::GroupedDepthwise(_)))
-                .filter(|_| (n > 1 && !self.verify_tape_active) || device_token.is_some());
+                .filter(|_| (n > 1 && !verify) || device_token.is_some());
             let deferred = ple_split.is_some();
             let mut readback = self.token_readback.as_mut();
             let history = &bundle.state.ple_history;
@@ -18757,44 +18712,15 @@ impl Qwen4GpuForward {
                 stage_ple(gpu)?;
             }
 
-            // ── Retained-body boundary ────────────────────────────────────────
-            // Everything above materialises this forward's inputs — token ids,
-            // embeddings, HC stream init, and the PLE staging/upload/gather — and
-            // stays outside a retained tape, so it runs on both the HIP path and a
-            // replay. Everything below is the body the tape covers, and this
-            // boundary owns the whole per-forward retained-body lifecycle (arm,
-            // route, close, prepare) so any driver — the generation loop, a
-            // benchmark carrier — leaves the controller in a defined state.
-            //
-            // Eligible only for a plain single-token continuation: the wide-hidden
-            // capture is the speculative-verify shape and must never enter the tape.
-            // Developer profiles never record: their dense FFN's `silu_f32`
-            // launch bypasses the Redline recorder (census 82 launched / 80
-            // recorded on tiny-dense-dev-gpu, card B) and the per-row GDN conv
-            // carries a position kernarg linear AQL cannot rebind.
-            //
-            // MTP verify windows move every GDN layer's recurrent state between
-            // capture-ring slots (`set_gdn_live`), and a tape bakes the slot it
-            // was recorded at: a forward whose live slot differs runs on HIP.
-            let gdn_slot = gpu
-                .replay
-                .is_enabled()
-                .then(|| bundle.state.gdn.first())
-                .flatten()
-                .map(|layer| format!("{:#x}", layer.recurrent.buf.as_ptr() as usize));
+            // Inputs and PLE staging above execute before either retained body.
             let eligible = bundle.image_context.is_none()
-                && (n == 1 || self.verify_tape_active)
-                && gpu
-                    .replay
-                    .route_identity(QWEN4_GDN_SLOT_IDENTITY_KEY)
-                    .is_none_or(|latched| gdn_slot.as_deref() == Some(latched))
                 && (self.expert_cache.is_none() || self.cache_active)
                 && self.ep.is_none()
                 && !cpu_deferred_experts
                 && config.profile.is_flash_next()
                 && !self.lane_scope
                 && !gpu.prefill_invariant_scope
-                && (wide_hidden_capture.is_none() || self.verify_tape_active)
+                && (wide_hidden_capture.is_none() || verify)
                 && self.qsa_tap.is_none()
                 && !mesh_run
                 && self.cut_layers.is_none()
@@ -18826,181 +18752,45 @@ impl Qwen4GpuForward {
                     )));
                 }
             }
-            gpu.replay.set_forward_eligible(eligible);
-            // A manual shadow controller states the executor directly: one prepared
-            // tape is compared across the exact-kernarg HIP oracle, the retained
-            // transport, and ordinary HIP. The shadow arms never record, so they do
-            // not run the production lifecycle below.
-            let shadow_route = if eligible {
-                gpu.replay.shadow_body_route()
-            } else {
-                None
-            };
-            if shadow_route.is_none() {
-                // HIPF-297: a verify key skips the unvalidated-gfx11 refusal of the
-                // AR tape. Its gate is offline: the M4 binding proof and the
-                // keys-armed eager digest equality (EVIDENCE), plus the
-                // zero-binding comparator check at every prepare.
-                let admission = if self.verify_tape_active {
-                    specialized_sealed_moe_retained_admission()
-                } else {
-                    qwen4_retained_admission(
-                        &gpu.replay,
-                        &gpu.arch,
-                        specialized_sealed_moe_retained_admission(),
-                    )
-                };
-                match retained_body_action(eligible, gpu.replay.state(), admission) {
-                    RetainedBodyAction::Ineligible => {}
-                    RetainedBodyAction::Refuse { reason } => {
-                        // The route cannot be retained: poison before the body so this
-                        // and every later forward runs on HIP.
-                        gpu.replay.poison(reason);
-                        eprintln!(
-                            "[redline] qwen4: retained body not armed on {} ({} transport): \
-                             {reason}; running plain HIP, output is byte-identical to \
-                             HIPFIRE_REPLAY_BACKEND=hip",
-                            gpu.arch,
-                            gpu.replay.transport_name()
-                        );
-                    }
-                    RetainedBodyAction::Arm { diagnostic } => {
-                        diagnostic_capture = diagnostic;
-                        // The fused GDN rotation's arrival counters are zeroed once,
-                        // on first use; materialize them before the window opens so
-                        // that memset is not state the tape would have to replay.
-                        rdna_compute::tensor_ops::ensure_gdn_pair_counters(gpu)?;
-                        gpu.replay
-                            .begin_auto_capture_if_armed()
-                            .map_err(|reason| invalid(reason))?;
-                        if let Some(slot) = gdn_slot.as_deref() {
-                            if gpu.replay.is_recording() {
-                                gpu.replay
-                                    .note_route_identity(QWEN4_GDN_SLOT_IDENTITY_KEY, slot)
-                                    .map_err(invalid)?;
-                            }
-                        }
-                    }
-                    RetainedBodyAction::Route => {}
-                }
-            }
-            let pm4_route = match shadow_route {
-                Some(ShadowBodyRoute::Plan) => gpu.replay.prepared_pm4_plan_ready(),
-                Some(_) => false,
-                // A verify key never replays across a scratch growth since its
-                // admit: release checks the tape first; this forward runs eager.
-                None => {
-                    gpu.replay.should_route_pm4()
-                        && !(self.verify_tape_active
-                            && self
-                                .verify_tape
-                                .as_ref()
-                                .is_some_and(|tapes| !tapes.replay_allowed()))
-                }
-            };
-            let aql_route = match shadow_route {
-                Some(ShadowBodyRoute::Plan) => gpu.replay.prepared_aql_plan_ready(),
-                Some(_) => false,
-                None => gpu.replay.should_route_aql(),
-            };
-            if ple_split.is_some() && (pm4_route || aql_route || shadow_route.is_some()) {
-                return Err(invalid("Qwen4 retained body with deferred PLE staging"));
-            }
-            if pm4_route || aql_route || shadow_route == Some(ShadowBodyRoute::HipOracle) {
-                // The replayed tape (retained transport or the recorded-HIP
-                // oracle) never runs the HIP body's per-call identity notes:
-                // validate the complete captured binding (tables, codec digests,
-                // arena generations) here, before any retained submit.
-                let moe = tile_moe;
-                for layer in moe.iter().flatten() {
-                    layer.validate_cache_replay_binding()?;
-                }
-                if let Err(reason) = gpu.replay.validate_route_identities(|key| {
-                    if key == QWEN4_GDN_SLOT_IDENTITY_KEY {
-                        return gdn_slot.as_deref();
-                    }
-                    moe.iter().flatten()
-                        .flat_map(|layer| layer.retained_identities.iter())
-                        .find(|(bound, _)| *bound == key)
-                        .map(|(_, identity)| identity.as_str())
-                }) {
-                    gpu.replay.poison(format!("Qwen4 retained route binding changed: {reason}"));
-                    return Err(invalid(format!("Qwen4 retained replay refused: {reason}")));
-                }
-            }
-            // A retained replay never runs while the donor tail is borrowed:
-            // `share_require_resident` ran at `forward_chunk_inner` entry for
-            // every call that is not a borrowed prompt tile, and a borrowed
-            // tile (>= 512 rows) is never retained-eligible.
-            debug_assert!(
-                !(pm4_route || aql_route || shadow_route == Some(ShadowBodyRoute::HipOracle))
-                    || donor_resident,
-                "a retained replay was submitted while the donor tail is not resident"
-            );
-            if pm4_route || (self.expert_cache.is_some() && aql_route) {
-                // Preserve beta's PM4 staging wait. Cache route-ID reset also
-                // requires the wait before AQL; cache-off AQL adds no wait.
-                // Drain only staging so expert fills can continue to overlap.
-                let staging_sync = match gpu.active_stream.as_ref() {
-                    Some(stream) => gpu.hip.stream_synchronize(stream),
-                    None => gpu.hip.stream_synchronize_default(),
-                };
-                if let Err(error) = staging_sync {
-                    gpu.replay
-                        .poison(format!("Qwen4 retained staging-stream sync failed: {error}"));
-                    return Err(invalid(format!(
-                        "Qwen4 retained replay refused: staging-stream sync before retained replay failed: {error}"
-                    )));
-                }
-            }
-            let routed = if pm4_route {
-                // SAFETY: the boundary above staged every host input the tape's
-                // recorded launches read, and every pointer in the tape is owned by
-                // this bundle for the plan's lifetime. `replay_pm4_routed` is the
-                // plain PM4 replay unless railgun check mode
-                // (`HIPFIRE_RAILGUN_CHECK`) is on.
-                self.cache_replay_quiescent.set(false);
-                match unsafe { gpu.replay_pm4_routed_checked(next_position) } {
-                    Ok(_) => {
-                        self.cache_replay_quiescent.set(true);
-                        if self.verify_tape_active {
-                            eprintln!("[qwen4-verify-tape] replay rows={n} position={next_position}");
-                        }
-                        true
+            // SAFETY: inputs are staged above. The bundle owns the live tape
+            // allocations, and the binding checks below verify the MoE tables.
+            let routed = unsafe {
+                self.retained.try_replay(
+                    gpu,
+                    BodyKey {
+                        rows: n,
+                        live_slot: bundle
+                            .state
+                            .gdn
+                            .first()
+                            .map(|layer| layer.recurrent.buf.as_ptr() as usize),
                     },
-                    Err(failure) => {
-                        self.cache_replay_quiescent.set(failure.quiescence == rdna_compute::replay::ReplayQuiescence::Proven);
-                        let reason = failure.error;
-                        gpu.replay.poison(format!("Qwen4 PM4 replay failed: {reason}"));
-                        return Err(invalid(format!("Qwen4 retained replay failed: {reason}")));
-                    }
-                }
-            } else if shadow_route == Some(ShadowBodyRoute::HipOracle) {
-                // The exact-kernarg oracle: re-execute the recorded HIP launch
-                // sequence. This is the arm that proves the tape names the dispatches
-                // ordinary HIP issues, not merely that some retained transport runs.
-                let launches = gpu.replay.retained_body_launches();
-                match gpu.replay_recorded_hip_prefix_at(launches, next_position) {
-                    Ok(_) => true,
-                    Err(reason) => {
-                        return Err(invalid(format!(
-                            "Qwen4 recorded-HIP oracle failed: {reason}"
-                        )));
-                    }
-                }
-            } else if aql_route {
-                // SAFETY: same contract as the PM4 route above.
-                self.cache_replay_quiescent.set(false);
-                match unsafe { gpu.replay.replay_linear_aql(next_position) } {
-                    Ok(_) => { self.cache_replay_quiescent.set(true); true },
-                    Err(reason) => {
-                        gpu.replay.poison(format!("Qwen4 AQL replay failed: {reason}"));
-                        return Err(invalid(format!("Qwen4 retained replay failed: {reason}")));
-                    }
-                }
-            } else {
-                false
-            };
+                    BodyReplay {
+                        position: next_position,
+                        eligible,
+                        deferred_ple: ple_split.is_some(),
+                        donor_resident,
+                        wait_aql: self.expert_cache.is_some(),
+                    },
+                    &mut diagnostic_capture,
+                    &self.cache_replay_quiescent,
+                    invalid,
+                    || {
+                        for layer in tile_moe.iter().flatten() {
+                            layer.validate_cache_replay_binding()?;
+                        }
+                        Ok(())
+                    },
+                    |key| {
+                        tile_moe
+                            .iter()
+                            .flatten()
+                            .flat_map(|layer| layer.retained_identities.iter())
+                            .find(|(bound, _)| *bound == key)
+                            .map(|(_, identity)| identity.as_str())
+                    },
+                )
+            }?;
 
             if !routed {
                 // Parity harness only: a QSA projection hook counts slots from
@@ -19282,7 +19072,7 @@ impl Qwen4GpuForward {
                         &destination,
                         wide_elements,
                     )?;
-                } else if self.verify_tape_active {
+                } else if verify {
                     // A device copy cannot enter the tape: a recorded kernel
                     // copy, which a replay already ran.
                     if !routed {
@@ -19428,20 +19218,7 @@ impl Qwen4GpuForward {
                 bundle.state.position = next_position
                     .checked_add(n)
                     .ok_or_else(|| invalid("Qwen4 forward position overflows at commit"))?;
-                // Close the retained window this forward opened, report the census
-                // and install (or refuse) the prepared plan. This is the only place
-                // that knows both ends of one recorded body, so the window can never
-                // outlive the forward that opened it.
-                if gpu.replay.should_auto_finalize_capture() {
-                    match self
-                        .verify_tape
-                        .as_mut()
-                        .filter(|_| self.verify_tape_active)
-                    {
-                        Some(tapes) => tapes.finish_capture(gpu, next_position),
-                        None => finish_qwen4_capture(gpu, diagnostic_capture),
-                    }
-                }
+                self.retained.finish(gpu, next_position, diagnostic_capture);
                 if traced {
                     self.write_route_trace(gpu, next_position)?;
                 }
@@ -19461,13 +19238,7 @@ impl Qwen4GpuForward {
                     )),
                     _ => error,
                 };
-                if gpu.replay.is_recording() {
-                    // A capture window that failed inside the body must not keep
-                    // failing every later forward.
-                    gpu.replay
-                        .poison("qwen4 capture failed; later forwards fall back to HIP");
-                    eprintln!("[redline] qwen4 capture failed; later forwards fall back to HIP");
-                }
+                self.retained.abort(gpu);
                 let aborted = match ple.as_mut() {
                     Some(ple) => ple.abort(),
                     None => Ok(0),
@@ -19479,81 +19250,6 @@ impl Qwen4GpuForward {
                     ))),
                 }
             }
-        }
-    }
-}
-
-/// Close a recorded Qwen4 body: census, then install the prepared plan, or refuse
-/// it for a measurement-only capture.
-///
-/// Prepare failure after a successful HIP warmup poisons the route (sticky
-/// fallback) rather than failing the request that already produced output; a
-/// window that launched more kernels than it recorded is one such failure.
-/// The plan covers the retained body only (`mark_body_end`): the head runs on
-/// HIP after every replay.
-fn finish_qwen4_capture(gpu: &mut Gpu, diagnostic_capture: bool) {
-    let effects = gpu.replay.capture_window_effects();
-    let summary = gpu.replay.capture_summary();
-    eprintln!(
-        "[redline] qwen4 capture census: computed={} recorded={} \
-         unique_kernels={} sequence_hash={:016x}",
-        effects.launches, summary.launch_count, summary.unique_kernel_count, summary.sequence_hash
-    );
-    eprintln!(
-        "[redline] qwen4 capture census: effects inside window — htod={} dtod={} dtoh={} memset={}",
-        effects.htod, effects.dtod, effects.dtoh, effects.memset
-    );
-    if !effects.replayable() {
-        eprintln!(
-            "[redline] qwen4 capture census: effect-incomplete — {} device copy(ies), {} readback(s) \
-             and {} memset(s) inside the window are state the tape cannot replay; prepare refuses it",
-            effects.dtod, effects.dtoh, effects.memset
-        );
-    }
-    if diagnostic_capture {
-        let reason =
-            "diagnostic specialized-MoE capture only; no plan installed (the model runs on \
-                      HIP)";
-        gpu.replay.poison(reason);
-        eprintln!("[redline] qwen4: {reason}");
-        return;
-    }
-    if let Err(reason) = gpu.hip.device_synchronize() {
-        let reason = format!("qwen4 capture sync failed: {reason:?}");
-        gpu.replay.poison(reason.clone());
-        eprintln!(
-            "[redline] qwen4 capture could not be closed or prepared: {reason}; \
-             {RECORDED_FORWARD_NOTE}"
-        );
-        return;
-    }
-    if let Err(reason) = gpu.replay.finish_capture() {
-        gpu.replay.poison(reason.clone());
-        eprintln!(
-            "[redline] qwen4 capture could not be closed or prepared: {reason}; \
-             {RECORDED_FORWARD_NOTE}"
-        );
-        return;
-    }
-    let launches = gpu.replay.retained_body_launches();
-    let prepared = if gpu.replay.uses_pm4_transport() {
-        gpu.replay
-            .prepare_pm4_prefix(gpu.device_id as usize, launches)
-            .map(|_| ())
-    } else {
-        gpu.replay
-            .prepare_linear_aql_prefix(gpu.device_id as usize, launches)
-            .map(|_| ())
-    };
-    match prepared {
-        Ok(()) => eprintln!(
-            "[redline] qwen4 retained body prepared: transport={} dispatches={launches}",
-            gpu.replay.transport_name()
-        ),
-        Err(reason) => {
-            let reason = format!("Redline prepare after warmup failed: {reason}");
-            gpu.replay.poison(reason.clone());
-            eprintln!("[redline] falling back to HIP: {reason}; {RECORDED_FORWARD_NOTE}");
         }
     }
 }

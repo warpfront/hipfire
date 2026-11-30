@@ -1801,7 +1801,7 @@ pub const DECISIONS: &[Decision] = &[
     Decision {
         id: "qwen4-gdn-slot-retained-identity",
         predicates: &[ReplayEnabled, IsRecording],
-        condition: "hipfire-arch-qwen4 forward_chunk_scoped (gpu_forward.rs): with a replay backend enabled (`gpu.replay.is_enabled()`) the forward reads the live GDN recurrent ring slot; a recording tape latches it as route identity QWEN4_GDN_SLOT_IDENTITY_KEY (only while `is_recording()`), and a plain-AR forward whose live slot differs from the latched one is not retained-eligible and runs on HIP (MTP verify windows move the slot via set_gdn_live; HIPF-294)",
+        condition: "hipfire-dispatch RetainedBodies (retained_bodies.rs): Qwen4 supplies the live GDN ring slot; with a replay backend enabled (`gpu.replay.is_enabled()`) a recording latches it as QWEN4_GDN_SLOT_IDENTITY_KEY (only while `is_recording()`), and a plain-AR forward with a different live slot is not retained-eligible and runs on HIP (HIPF-294)",
         effect: Lifecycle,
         switches: "retained replay vs HIP for one AR forward; the tape stays prepared",
         kernels: &[],
@@ -2629,7 +2629,7 @@ pub const SITES: &[Site] = &[
     Site {
         file: "hipfire-arch-qwen4/src/gpu_forward.rs",
         function: "forward_chunk_scoped",
-        occurrences: 15,
+        occurrences: 10,
         decisions: &[
             "replay-recorder-lifecycle",
             "qwen4-g2-expert-stage",
@@ -2637,8 +2637,28 @@ pub const SITES: &[Site] = &[
             "qwen4-ple-async-upload",
             "qwen4-wide-verify-recorded-ar-guard",
             "qwen4-ep-seq-parallel-recorded-guard",
+        ],
+    },
+    Site {
+        file: "hipfire-dispatch/src/retained_bodies.rs",
+        function: "try_replay",
+        occurrences: 3,
+        decisions: &[
+            "replay-recorder-lifecycle",
             "qwen4-gdn-slot-retained-identity",
         ],
+    },
+    Site {
+        file: "hipfire-dispatch/src/retained_bodies.rs",
+        function: "finish",
+        occurrences: 1,
+        decisions: &["replay-recorder-lifecycle"],
+    },
+    Site {
+        file: "hipfire-dispatch/src/retained_bodies.rs",
+        function: "abort",
+        occurrences: 1,
+        decisions: &["replay-recorder-lifecycle"],
     },
     Site {
         file: "hipfire-arch-qwen4/src/decode_share_loan.rs",
