@@ -46,7 +46,11 @@ pub enum Conv {
 #[inline]
 fn nib(w: u32, i: u32, signed: bool) -> i32 {
     let v = ((w >> (4 * i)) & 0xf) as i32;
-    if signed && v >= 8 { v - 16 } else { v }
+    if signed && v >= 8 {
+        v - 16
+    } else {
+        v
+    }
 }
 
 /// `v_dot8_i32_iu4` with clamp off: `acc + sum_i a_i * b_i`, per-source signedness, wrapping.
@@ -126,7 +130,11 @@ pub fn epoch_lane_partials(conv: Conv, payload: &[u8], x: &[i8], defect: Defect)
                 Conv::Gfx12 => (u ^ 0x8888_8888, true),
                 Conv::Gfx11 => (u, false),
             };
-            let (ls, hs) = if defect == Defect::SwappedNibbleSign { (true, false) } else { (false, true) };
+            let (ls, hs) = if defect == Defect::SwappedNibbleSign {
+                (true, false)
+            } else {
+                (false, true)
+            };
             lo = dot8_ref(wsign, w, ls, l, lo);
             hi = dot8_ref(wsign, w, hs, hn, hi);
         }
@@ -171,7 +179,14 @@ pub struct RowResult {
 
 /// Oracle for one output row against one live slot. `w_row` = `K/256` groups of 136 B; `xs` = `K/128`
 /// X records of 136 B for the slot.
-pub fn fold_row_ex(conv: Conv, w_row: &[u8], xs: &[u8], k: usize, bdef: Defect, fdef: FoldDefect) -> RowResult {
+pub fn fold_row_ex(
+    conv: Conv,
+    w_row: &[u8],
+    xs: &[u8],
+    k: usize,
+    bdef: Defect,
+    fdef: FoldDefect,
+) -> RowResult {
     let ne = k / 128;
     let mut c = vec![0i32; ne];
     let mut terms: Vec<(f32, i32)> = Vec::new();
@@ -184,7 +199,11 @@ pub fn fold_row_ex(conv: Conv, w_row: &[u8], xs: &[u8], k: usize, bdef: Defect, 
         let s_h = rd32(rec, 4) as i32;
         let x: Vec<i8> = rec[8..136].iter().map(|&b| b as i8).collect();
         c[h] = epoch_c(conv, payload, &x, s_h, bdef);
-        let sc_idx = if fdef == FoldDefect::HalfOrderSwap { 1 - f } else { f };
+        let sc_idx = if fdef == FoldDefect::HalfOrderSwap {
+            1 - f
+        } else {
+            f
+        };
         let sc = f16::from_bits((rd32(grp, 4 * sc_idx) & 0xffff) as u16).to_f32();
         terms.push((sc * d, c[h]));
     }
@@ -198,7 +217,11 @@ pub fn fold_row_ex(conv: Conv, w_row: &[u8], xs: &[u8], k: usize, bdef: Defect, 
     let mut sum = 0.0f32;
     for h in order {
         let (p, ch) = terms[h];
-        sum = if fdef == FoldDefect::NonFused { p * (ch as f32) + sum } else { p.mul_add(ch as f32, sum) };
+        sum = if fdef == FoldDefect::NonFused {
+            p * (ch as f32) + sum
+        } else {
+            p.mul_add(ch as f32, sum)
+        };
     }
     RowResult { c, y: sum }
 }
@@ -232,7 +255,11 @@ pub const SCALES_EXTREME: [u16; 6] = [
     0x3c00, // 1.0
 ];
 
-pub fn make_w_row(k: usize, mut byte: impl FnMut(usize, usize) -> u8, mut scale_bits: impl FnMut(usize) -> u16) -> Vec<u8> {
+pub fn make_w_row(
+    k: usize,
+    mut byte: impl FnMut(usize, usize) -> u8,
+    mut scale_bits: impl FnMut(usize) -> u16,
+) -> Vec<u8> {
     let ng = k / 256;
     let mut w = vec![0u8; ng * BLOCK];
     for g in 0..ng {
@@ -249,7 +276,11 @@ pub fn make_w_row(k: usize, mut byte: impl FnMut(usize, usize) -> u8, mut scale_
     w
 }
 
-pub fn make_x(k: usize, mut val: impl FnMut(usize, usize) -> i8, mut d: impl FnMut(usize) -> f32) -> Vec<u8> {
+pub fn make_x(
+    k: usize,
+    mut val: impl FnMut(usize, usize) -> i8,
+    mut d: impl FnMut(usize) -> f32,
+) -> Vec<u8> {
     let ne = k / 128;
     let mut x = vec![0u8; ne * BLOCK];
     for h in 0..ne {
@@ -330,11 +361,31 @@ fn build(name: &str, kind: Kind, k: usize, w_rows: Vec<Vec<u8>>, x: Vec<u8>) -> 
             }
         }
     }
-    Golden { name: name.into(), kind, k, rows, w: w_rows.concat(), x, c12, c11, y12, y11 }
+    Golden {
+        name: name.into(),
+        kind,
+        k,
+        rows,
+        w: w_rows.concat(),
+        x,
+        c12,
+        c11,
+        y12,
+        y11,
+    }
 }
 
 fn pattern_x(k: usize, pat: usize, rng: &mut Rng) -> Vec<u8> {
-    let dvals = [1.0f32, 0.5, 3.7e-3, 1.1920929e-7, f32::from_bits(0x0040_0000), 1.0e18, 6.0e-8, 2.5];
+    let dvals = [
+        1.0f32,
+        0.5,
+        3.7e-3,
+        1.1920929e-7,
+        f32::from_bits(0x0040_0000),
+        1.0e18,
+        6.0e-8,
+        2.5,
+    ];
     let d = |h: usize| dvals[h % dvals.len()];
     match pat {
         0 => make_x(k, |_, _| -128, d),
@@ -345,7 +396,11 @@ fn pattern_x(k: usize, pat: usize, rng: &mut Rng) -> Vec<u8> {
         // near-cancelling folds: alternating sign epochs, identical d
         5 => make_x(k, |h, _| if h % 2 == 0 { 127 } else { -127 }, |_| 1.0),
         // every int8 value (all low/high nibble combinations)
-        6 => make_x(k, |h, i| ((h * 128 + i) as u32).wrapping_mul(37) as u8 as i8, d),
+        6 => make_x(
+            k,
+            |h, i| ((h * 128 + i) as u32).wrapping_mul(37) as u8 as i8,
+            d,
+        ),
         _ => {
             let mut v = vec![0i8; k];
             for e in v.iter_mut() {
@@ -356,7 +411,9 @@ fn pattern_x(k: usize, pat: usize, rng: &mut Rng) -> Vec<u8> {
     }
 }
 
-const PAT_NAMES: [&str; 8] = ["m128", "m1", "p127", "zero", "alt", "cancel", "allint8", "rand"];
+const PAT_NAMES: [&str; 8] = [
+    "m128", "m1", "p127", "zero", "alt", "cancel", "allint8", "rand",
+];
 
 fn weight_rows(k: usize, rng: &mut Rng) -> Vec<Vec<u8>> {
     let mut rows = Vec::new();
@@ -366,15 +423,32 @@ fn weight_rows(k: usize, rng: &mut Rng) -> Vec<Vec<u8>> {
         rows.push(make_w_row(k, |_, _| n | n << 4, one));
     }
     // alternate nibble positions: (lo, hi) pairs
-    for (lo, hi) in [(0u8, 7u8), (7, 0), (8, 15), (15, 8), (0, 15), (15, 0), (7, 8), (8, 7)] {
+    for (lo, hi) in [
+        (0u8, 7u8),
+        (7, 0),
+        (8, 15),
+        (15, 8),
+        (0, 15),
+        (15, 0),
+        (7, 8),
+        (8, 7),
+    ] {
         rows.push(make_w_row(k, |_, _| lo | hi << 4, one));
     }
     // extreme scales on nibble 15 and nibble 0, independent epoch halves
     for (i, &s) in SCALES_EXTREME.iter().enumerate() {
         let alt = SCALES_EXTREME[(i + 3) % SCALES_EXTREME.len()];
-        rows.push(make_w_row(k, |_, _| 0xff, |e| if e % 2 == 0 { s } else { alt }));
+        rows.push(make_w_row(
+            k,
+            |_, _| 0xff,
+            |e| if e % 2 == 0 { s } else { alt },
+        ));
     }
-    rows.push(make_w_row(k, |_, _| 0x00, |e| if e % 2 == 0 { 0x7bff } else { 0x0001 }));
+    rows.push(make_w_row(
+        k,
+        |_, _| 0x00,
+        |e| if e % 2 == 0 { 0x7bff } else { 0x0001 },
+    ));
     // random nibbles, random finite scales
     for _ in 0..6 {
         let bytes: Vec<u8> = (0..k / 2).map(|_| rng.u32() as u8).collect();
@@ -383,7 +457,11 @@ fn weight_rows(k: usize, rng: &mut Rng) -> Vec<Vec<u8>> {
             |g, i| bytes[g * 128 + i],
             |e| {
                 let s = (rng.u32() & 0x7bff) as u16; // finite, sign clear
-                if e == 0 { 0x3c00 } else { s }
+                if e == 0 {
+                    0x3c00
+                } else {
+                    s
+                }
             },
         ));
     }
@@ -398,20 +476,44 @@ pub fn generate_goldens() -> Vec<Golden> {
         let rows = weight_rows(k, &mut rng);
         for pat in 0..8 {
             let x = pattern_x(k, pat, &mut rng);
-            out.push(build(&format!("k{k}_{}", PAT_NAMES[pat]), Kind::Live, k, rows.clone(), x));
+            out.push(build(
+                &format!("k{k}_{}", PAT_NAMES[pat]),
+                Kind::Live,
+                k,
+                rows.clone(),
+                x,
+            ));
         }
         // all-pad tile: X = 0, d = +0, s = 0 (the producer's pad slots)
         let zero = make_x(k, |_, _| 0, |_| 0.0);
-        out.push(build(&format!("k{k}_allpad"), Kind::AllPad, k, rows.clone(), zero));
+        out.push(build(
+            &format!("k{k}_allpad"),
+            Kind::AllPad,
+            k,
+            rows.clone(),
+            zero,
+        ));
         // sentinel tile: nothing computed, nothing written
-        out.push(build(&format!("k{k}_sentinel"), Kind::Sentinel, k, rows[..4].to_vec(), vec![0u8; k / 128 * BLOCK]));
+        out.push(build(
+            &format!("k{k}_sentinel"),
+            Kind::Sentinel,
+            k,
+            rows[..4].to_vec(),
+            vec![0u8; k / 128 * BLOCK],
+        ));
         // altered small s_h on a live X (diagnostic gfx11 seed vs gfx12 ignoring it)
         let mut x = pattern_x(k, 7, &mut rng);
         for h in 0..k / 128 {
             let s = rd32(&x, h * BLOCK + 4) as i32 + 3;
             x[h * BLOCK + 4..h * BLOCK + 8].copy_from_slice(&s.to_le_bytes());
         }
-        out.push(build(&format!("k{k}_altered_s"), Kind::AlteredS, k, rows.clone(), x));
+        out.push(build(
+            &format!("k{k}_altered_s"),
+            Kind::AlteredS,
+            k,
+            rows.clone(),
+            x,
+        ));
     }
     out
 }
@@ -480,11 +582,28 @@ pub fn parse(b: &[u8]) -> Result<Vec<Golden>, String> {
             let s = take(p, 4 * cnt)?;
             Ok((0..cnt).map(|i| rd32(s, 4 * i)).collect())
         };
-        let c12 = ri(&mut p, rows * ne)?.into_iter().map(|v| v as i32).collect();
-        let c11 = ri(&mut p, rows * ne)?.into_iter().map(|v| v as i32).collect();
+        let c12 = ri(&mut p, rows * ne)?
+            .into_iter()
+            .map(|v| v as i32)
+            .collect();
+        let c11 = ri(&mut p, rows * ne)?
+            .into_iter()
+            .map(|v| v as i32)
+            .collect();
         let y12 = ri(&mut p, rows)?;
         let y11 = ri(&mut p, rows)?;
-        out.push(Golden { name, kind, k, rows, w, x, c12, c11, y12, y11 });
+        out.push(Golden {
+            name,
+            kind,
+            k,
+            rows,
+            w,
+            x,
+            c12,
+            c11,
+            y12,
+            y11,
+        });
     }
     Ok(out)
 }

@@ -48,21 +48,49 @@ fn run_one(gpu: &mut Gpu, g: &Golden, plant: u8) -> Run {
     gpu.hip.memcpy_htod(&dt, &table).unwrap();
     // tile ids: tile TILE -> expert (or a sentinel for the sentinel golden), the rest sentinels
     let mut tiles = vec![-1i32; M_TOTAL / 16];
-    tiles[TILE] = if g.kind == Kind::Sentinel { 200 } else { e_used };
+    tiles[TILE] = if g.kind == Kind::Sentinel {
+        200
+    } else {
+        e_used
+    };
     let dtiles = gpu.hip.malloc(tiles.len() * 4).unwrap();
-    gpu.hip.memcpy_htod(&dtiles, &tiles.iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<_>>()).unwrap();
+    gpu.hip
+        .memcpy_htod(
+            &dtiles,
+            &tiles
+                .iter()
+                .flat_map(|v| v.to_le_bytes())
+                .collect::<Vec<_>>(),
+        )
+        .unwrap();
     // offsets [E + 1]
     let mut offs = vec![0i32; 129];
     offs[e_used as usize] = (16 * TILE) as i32;
     let doffs = gpu.hip.malloc(offs.len() * 4).unwrap();
-    gpu.hip.memcpy_htod(&doffs, &offs.iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<_>>()).unwrap();
+    gpu.hip
+        .memcpy_htod(
+            &doffs,
+            &offs
+                .iter()
+                .flat_map(|v| v.to_le_bytes())
+                .collect::<Vec<_>>(),
+        )
+        .unwrap();
     // sorted slots: live slot at 16 * TILE (all-pad: -1), pads -1
     let mut sorted = vec![-1i32; M_TOTAL];
     if g.kind != Kind::AllPad {
         sorted[16 * TILE] = SLOT;
     }
     let dsorted = gpu.hip.malloc(sorted.len() * 4).unwrap();
-    gpu.hip.memcpy_htod(&dsorted, &sorted.iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<_>>()).unwrap();
+    gpu.hip
+        .memcpy_htod(
+            &dsorted,
+            &sorted
+                .iter()
+                .flat_map(|v| v.to_le_bytes())
+                .collect::<Vec<_>>(),
+        )
+        .unwrap();
     // Xq [K/128][8 slots] x 136 B: the golden's X in slot SLOT, deterministic garbage in every other slot
     let mut rng = Rng(0xA5A5_1234 ^ k as u64);
     let mut xq = vec![0u8; ne * X_SRC_ROWS * BLOCK];
@@ -81,7 +109,8 @@ fn run_one(gpu: &mut Gpu, g: &Golden, plant: u8) -> Run {
     gpu.hip.memcpy_htod(&dy, &vec![0xFFu8; ybytes]).unwrap();
 
     let sym = lab_m1::symbol(k, plant).unwrap();
-    gpu.ensure_kernel_public(lab_m1::MODULE, lab_m1::SRC, sym).unwrap();
+    gpu.ensure_kernel_public(lab_m1::MODULE, lab_m1::SRC, sym)
+        .unwrap();
     let mut b = hip_bridge::KernargBlob::new();
     b.push_ptr(dt.as_ptr());
     b.push_ptr(dtiles.as_ptr());
@@ -89,19 +118,38 @@ fn run_one(gpu: &mut Gpu, g: &Golden, plant: u8) -> Run {
     b.push_ptr(dsorted.as_ptr());
     b.push_ptr(dxq.as_ptr());
     b.push_ptr(dy.as_ptr());
-    for v in [m as i32, k as i32, 1, M_TOTAL as i32, X_SRC_ROWS as i32, 128] {
+    for v in [
+        m as i32,
+        k as i32,
+        1,
+        M_TOTAL as i32,
+        X_SRC_ROWS as i32,
+        128,
+    ] {
         b.push_i32(v);
     }
     assert_eq!(b.len(), 72);
-    gpu.launch_kernel_blob(sym, [(m / 16) as u32, (M_TOTAL / 16) as u32, 1], [128, 1, 1], 0, b.as_mut_slice())
-        .unwrap();
+    gpu.launch_kernel_blob(
+        sym,
+        [(m / 16) as u32, (M_TOTAL / 16) as u32, 1],
+        [128, 1, 1],
+        0,
+        b.as_mut_slice(),
+    )
+    .unwrap();
     gpu.hip.device_synchronize().unwrap();
     let mut raw = vec![0u8; ybytes];
     gpu.hip.memcpy_dtoh(&mut raw, &dy).unwrap();
     for buf in [dw, dt, dtiles, doffs, dsorted, dxq, dy] {
         gpu.hip.free(buf).unwrap();
     }
-    Run { y: raw.chunks_exact(4).map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect(), m }
+    Run {
+        y: raw
+            .chunks_exact(4)
+            .map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+            .collect(),
+        m,
+    }
 }
 
 /// Mismatching words against the oracle (gfx11 convention, or gfx12 on gfx1201) over the whole grouped Y.
@@ -125,7 +173,10 @@ fn diff(g: &Golden, r: &Run, gfx12: bool) -> (usize, Option<String>) {
             if got != want {
                 bad += 1;
                 if first.is_none() {
-                    first = Some(format!("{} row {pos} col {c}: got {got:#010x} want {want:#010x}", g.name));
+                    first = Some(format!(
+                        "{} row {pos} col {c}: got {got:#010x} want {want:#010x}",
+                        g.name
+                    ));
                 }
             }
         }
@@ -138,7 +189,10 @@ fn diff(g: &Golden, r: &Run, gfx12: bool) -> (usize, Option<String>) {
 fn s1_goldens_bitwise_and_planted_defects() {
     let mut gpu = Gpu::init().expect("gpu init");
     let arch = gpu.arch.clone();
-    assert!(matches!(arch.as_str(), "gfx1100" | "gfx1151" | "gfx1201"), "needs gfx1100 / gfx1151 / gfx1201, got {arch}");
+    assert!(
+        matches!(arch.as_str(), "gfx1100" | "gfx1151" | "gfx1201"),
+        "needs gfx1100 / gfx1151 / gfx1201, got {arch}"
+    );
     let gfx12 = arch == "gfx1201";
     let goldens = load_goldens(&golden_path()).expect("goldens");
     assert!(!goldens.is_empty());
@@ -146,17 +200,30 @@ fn s1_goldens_bitwise_and_planted_defects() {
     for g in &goldens {
         let r = run_one(&mut gpu, g, 0);
         let (bad, first) = diff(g, &r, gfx12);
-        eprintln!("GOLDEN {arch} {:<22} kind={:?} rows={:<3} words={} mismatches={bad}", g.name, g.kind, g.rows, M_TOTAL * r.m);
+        eprintln!(
+            "GOLDEN {arch} {:<22} kind={:?} rows={:<3} words={} mismatches={bad}",
+            g.name,
+            g.kind,
+            g.rows,
+            M_TOTAL * r.m
+        );
         if let Some(f) = first {
             eprintln!("  first: {f}");
         }
         total_bad += bad;
     }
     // altered s_h separates gfx11 (the twin follows the header) from gfx12 (ignores it)
-    let altered: Vec<&Golden> = goldens.iter().filter(|g| g.kind == Kind::AlteredS).collect();
+    let altered: Vec<&Golden> = goldens
+        .iter()
+        .filter(|g| g.kind == Kind::AlteredS)
+        .collect();
     assert!(!altered.is_empty());
     for g in &altered {
-        assert_ne!(g.y11, g.y12, "{}: the altered header sum must separate the conventions", g.name);
+        assert_ne!(
+            g.y11, g.y12,
+            "{}: the altered header sum must separate the conventions",
+            g.name
+        );
     }
     // planted defects: each entry must disagree with the oracle on at least one golden of each K
     let mut missed = Vec::new();

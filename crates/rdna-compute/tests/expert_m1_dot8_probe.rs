@@ -51,8 +51,18 @@ fn cases() -> Vec<(u32, u32, i32, String)> {
         }
         // single-nibble position sweep: W nibble 15 at position p against X nibble 8 at position p
         for p in 0..8 {
-            v.push((15 << (4 * p), 8 << (4 * p), acc, format!("pos {p} w=15 x=8 acc={acc}")));
-            v.push((8 << (4 * p), 15 << (4 * p), acc, format!("pos {p} w=8 x=15 acc={acc}")));
+            v.push((
+                15 << (4 * p),
+                8 << (4 * p),
+                acc,
+                format!("pos {p} w=15 x=8 acc={acc}"),
+            ));
+            v.push((
+                8 << (4 * p),
+                15 << (4 * p),
+                acc,
+                format!("pos {p} w=8 x=15 acc={acc}"),
+            ));
         }
     }
     v
@@ -63,26 +73,44 @@ fn cases() -> Vec<(u32, u32, i32, String)> {
 fn dot8_iu4_signedness_matches_cpu_oracle() {
     let gpu = Gpu::init().expect("gpu init");
     let arch = gpu.arch.clone();
-    assert!(matches!(arch.as_str(), "gfx1100" | "gfx1151" | "gfx1201"), "needs gfx1100 / gfx1151 / gfx1201, got {arch}");
-    let dir = std::path::PathBuf::from(std::env::var("EXPERT_M1_PROBE_DIR").unwrap_or_else(|_| ".".into()))
-        .join(format!("em1_probe_{}_{}", arch, std::process::id()));
+    assert!(
+        matches!(arch.as_str(), "gfx1100" | "gfx1151" | "gfx1201"),
+        "needs gfx1100 / gfx1151 / gfx1201, got {arch}"
+    );
+    let dir = std::path::PathBuf::from(
+        std::env::var("EXPERT_M1_PROBE_DIR").unwrap_or_else(|_| ".".into()),
+    )
+    .join(format!("em1_probe_{}_{}", arch, std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     let src = dir.join("probe.hip");
     let obj = dir.join("probe.hsaco");
     std::fs::write(&src, SRC).unwrap();
     let st = std::process::Command::new("hipcc")
-        .args(["--genco", &format!("--offload-arch={arch}"), "-O3", "--no-offload-compress", "-fuse-cuid=none", "-mcode-object-version=6", "-o"])
+        .args([
+            "--genco",
+            &format!("--offload-arch={arch}"),
+            "-O3",
+            "--no-offload-compress",
+            "-fuse-cuid=none",
+            "-mcode-object-version=6",
+            "-o",
+        ])
         .arg(&obj)
         .arg(&src)
         .status()
         .expect("hipcc");
     assert!(st.success(), "hipcc failed");
     let module = gpu.hip.module_load(obj.to_str().unwrap()).expect("module");
-    let func = gpu.hip.module_get_function(&module, "em1_dot8_probe").expect("function");
+    let func = gpu
+        .hip
+        .module_get_function(&module, "em1_dot8_probe")
+        .expect("function");
 
     let cs = cases();
     let n = cs.len();
-    let bytes = |f: &dyn Fn(&(u32, u32, i32, String)) -> [u8; 4]| -> Vec<u8> { cs.iter().flat_map(|c| f(c)).collect() };
+    let bytes = |f: &dyn Fn(&(u32, u32, i32, String)) -> [u8; 4]| -> Vec<u8> {
+        cs.iter().flat_map(|c| f(c)).collect()
+    };
     let wb = bytes(&|c| c.0.to_le_bytes());
     let xb = bytes(&|c| c.1.to_le_bytes());
     let ab = bytes(&|c| c.2.to_le_bytes());
@@ -94,7 +122,13 @@ fn dot8_iu4_signedness_matches_cpu_oracle() {
     gpu.hip.memcpy_htod(&dx, &xb).unwrap();
     gpu.hip.memcpy_htod(&da, &ab).unwrap();
     gpu.hip.memcpy_htod(&dout, &vec![0xA5u8; 16 * n]).unwrap();
-    let (mut pw, mut px, mut pa, mut po, mut pn) = (dw.as_ptr(), dx.as_ptr(), da.as_ptr(), dout.as_ptr(), n as i32);
+    let (mut pw, mut px, mut pa, mut po, mut pn) = (
+        dw.as_ptr(),
+        dx.as_ptr(),
+        da.as_ptr(),
+        dout.as_ptr(),
+        n as i32,
+    );
     let mut params: Vec<*mut std::ffi::c_void> = vec![
         &mut pw as *mut _ as *mut _,
         &mut px as *mut _ as *mut _,
@@ -105,7 +139,14 @@ fn dot8_iu4_signedness_matches_cpu_oracle() {
     // SAFETY: signature (const u32*, const u32*, const i32*, i32*, int); all buffers live and sized.
     unsafe {
         gpu.hip
-            .launch_kernel(&func, [(n as u32).div_ceil(64), 1, 1], [64, 1, 1], 0, None, &mut params)
+            .launch_kernel(
+                &func,
+                [(n as u32).div_ceil(64), 1, 1],
+                [64, 1, 1],
+                0,
+                None,
+                &mut params,
+            )
             .expect("launch");
     }
     gpu.hip.device_synchronize().unwrap();
@@ -115,7 +156,8 @@ fn dot8_iu4_signedness_matches_cpu_oracle() {
     let mut bad = 0usize;
     for (i, c) in cs.iter().enumerate() {
         for (p, &(ws, xs)) in PAIR.iter().enumerate() {
-            let got = i32::from_le_bytes(raw[16 * i + 4 * p..16 * i + 4 * p + 4].try_into().unwrap());
+            let got =
+                i32::from_le_bytes(raw[16 * i + 4 * p..16 * i + 4 * p + 4].try_into().unwrap());
             let want = dot8_ref(ws, c.0, xs, c.1, c.2);
             if got != want {
                 bad += 1;

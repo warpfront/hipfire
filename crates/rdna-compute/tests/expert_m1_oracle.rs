@@ -10,7 +10,10 @@ mod expert_m1_oracle;
 use expert_m1_oracle::*;
 
 fn xs_i8(x: &[u8], h: usize) -> Vec<i8> {
-    x[h * BLOCK + 8..(h + 1) * BLOCK].iter().map(|&b| b as i8).collect()
+    x[h * BLOCK + 8..(h + 1) * BLOCK]
+        .iter()
+        .map(|&b| b as i8)
+        .collect()
 }
 
 #[test]
@@ -43,17 +46,30 @@ fn split_matches_exact_integer_all_goldens() {
                 let s_true: i64 = x.iter().map(|&v| i64::from(v)).sum();
                 let ex = epoch_exact_signed(payload, &x);
                 assert!(ex.abs() <= 131_072);
-                assert_eq!(i64::from(g.c12[r * ne + h]), ex, "{} r{r} h{h} gfx12", g.name);
+                assert_eq!(
+                    i64::from(g.c12[r * ne + h]),
+                    ex,
+                    "{} r{r} h{h} gfx12",
+                    g.name
+                );
                 // gfx11 with the stored header s_h: unsigned dot minus 8 s_h
-                let s_hdr = i32::from_le_bytes(g.x[h * BLOCK + 4..h * BLOCK + 8].try_into().unwrap());
+                let s_hdr =
+                    i32::from_le_bytes(g.x[h * BLOCK + 4..h * BLOCK + 8].try_into().unwrap());
                 let un = epoch_exact_unsigned(payload, &x);
-                assert_eq!(i64::from(g.c11[r * ne + h]), un - 8 * i64::from(s_hdr), "{} r{r} h{h} gfx11", g.name);
+                assert_eq!(
+                    i64::from(g.c11[r * ne + h]),
+                    un - 8 * i64::from(s_hdr),
+                    "{} r{r} h{h} gfx11",
+                    g.name
+                );
                 if g.kind != Kind::AlteredS {
                     assert_eq!(i64::from(s_hdr), s_true);
                     assert_eq!(g.c11[r * ne + h], g.c12[r * ne + h]);
                 }
                 // 8 lane partials sum to C (no seed) for gfx12
-                let lanes: i32 = epoch_lane_partials(Conv::Gfx12, payload, &x, Defect::None).iter().sum();
+                let lanes: i32 = epoch_lane_partials(Conv::Gfx12, payload, &x, Defect::None)
+                    .iter()
+                    .sum();
                 assert_eq!(i64::from(lanes), ex);
             }
         }
@@ -69,11 +85,19 @@ fn live_pad_sentinel_expectations() {
                 assert_eq!(g.y12, g.y11, "{}: live gfx11 == gfx12 bits", g.name);
             }
             Kind::AllPad => {
-                assert!(g.y12.iter().chain(&g.y11).all(|&b| b == PAD_BITS), "{}: all-pad Y must be +0", g.name);
+                assert!(
+                    g.y12.iter().chain(&g.y11).all(|&b| b == PAD_BITS),
+                    "{}: all-pad Y must be +0",
+                    g.name
+                );
             }
             Kind::Sentinel => assert!(g.y12.iter().chain(&g.y11).all(|&b| b == POISON)),
             Kind::AlteredS => {
-                assert_ne!(g.y12, g.y11, "{}: altered s_h must separate gfx11 from gfx12", g.name);
+                assert_ne!(
+                    g.y12, g.y11,
+                    "{}: altered s_h must separate gfx11 from gfx12",
+                    g.name
+                );
             }
         }
         // pad slot of a live tile: X=0, d=+0, s=0 gives +0 for every finite scale
@@ -108,26 +132,46 @@ fn hand_checked_extreme_vectors() {
             let x = vec![v; 128];
             let expect = 128 * (i32::from(n) - 8) * i32::from(v);
             let s: i32 = 128 * i32::from(v);
-            assert_eq!(epoch_c(Conv::Gfx12, &payload, &x, s, Defect::None), expect, "gfx12 n={n} v={v}");
-            assert_eq!(epoch_c(Conv::Gfx11, &payload, &x, s, Defect::None), expect, "gfx11 n={n} v={v}");
+            assert_eq!(
+                epoch_c(Conv::Gfx12, &payload, &x, s, Defect::None),
+                expect,
+                "gfx12 n={n} v={v}"
+            );
+            assert_eq!(
+                epoch_c(Conv::Gfx11, &payload, &x, s, Defect::None),
+                expect,
+                "gfx11 n={n} v={v}"
+            );
             assert_eq!(epoch_exact_signed(&payload, &x), i64::from(expect));
             eprintln!("HAND n={n:2} x={v:4} C_h={expect:8} (128*({n}-8)*{v})");
         }
     }
     // extremum |C_h| = 131072 reached at n=0,x=-128 and n=0... (128*8*128)
     let p0 = vec![0u8; 64];
-    assert_eq!(epoch_c(Conv::Gfx12, &p0, &vec![-128i8; 128], -16384, Defect::None), 131_072);
+    assert_eq!(
+        epoch_c(Conv::Gfx12, &p0, &vec![-128i8; 128], -16384, Defect::None),
+        131_072
+    );
     // mixed nibble positions: bytes 0x70 => low nibble 0 (w=-8), high nibble 7 (w=-1).
     // low nibbles pair with X[8n+j], high with X[8n+4+j]: x low-half = 2, high-half = 3.
     let payload = vec![0x70u8; 64];
     let x: Vec<i8> = (0..128).map(|i| if i % 8 < 4 { 2 } else { 3 }).collect();
     let expect = 64 * (-8 * 2) + 64 * (-1 * 3);
     assert_eq!(epoch_exact_signed(&payload, &x), i64::from(expect));
-    assert_eq!(epoch_c(Conv::Gfx12, &payload, &x, 320, Defect::None), expect);
-    assert_eq!(epoch_c(Conv::Gfx11, &payload, &x, 320, Defect::None), expect);
+    assert_eq!(
+        epoch_c(Conv::Gfx12, &payload, &x, 320, Defect::None),
+        expect
+    );
+    assert_eq!(
+        epoch_c(Conv::Gfx11, &payload, &x, 320, Defect::None),
+        expect
+    );
     // same payload against the swapped half assignment would differ
     let xs: Vec<i8> = (0..128).map(|i| if i % 8 < 4 { 3 } else { 2 }).collect();
-    assert_ne!(epoch_c(Conv::Gfx12, &payload, &xs, 320, Defect::None), expect);
+    assert_ne!(
+        epoch_c(Conv::Gfx12, &payload, &xs, 320, Defect::None),
+        expect
+    );
     // eight lanes, one lane carries signal: all 8 partials individually exact
     let mut x1 = vec![0i8; 128];
     for i in 0..8 {
@@ -158,12 +202,88 @@ fn planted_defects_are_caught() {
         assert!(hit > 0, "{name} escaped every golden");
     };
     let both = [Conv::Gfx12, Conv::Gfx11];
-    caught("swapped_nibble_sign", &|g, r, c| fold_row_ex(c, g.w_row(r), &g.x, g.k, Defect::SwappedNibbleSign, FoldDefect::None).y.to_bits(), &both);
-    caught("lost_seed_gfx11", &|g, r, c| fold_row_ex(c, g.w_row(r), &g.x, g.k, Defect::LostSeed, FoldDefect::None).y.to_bits(), &[Conv::Gfx11]);
-    caught("half_order_swap", &|g, r, c| fold_row_ex(c, g.w_row(r), &g.x, g.k, Defect::None, FoldDefect::HalfOrderSwap).y.to_bits(), &both);
-    caught("non_fused_fma", &|g, r, c| fold_row_ex(c, g.w_row(r), &g.x, g.k, Defect::None, FoldDefect::NonFused).y.to_bits(), &both);
-    caught("epoch_order_reversed", &|g, r, c| fold_row_ex(c, g.w_row(r), &g.x, g.k, Defect::None, FoldDefect::EpochOrderReversed).y.to_bits(), &both);
-    caught("drop_last_epoch", &|g, r, c| fold_row_ex(c, g.w_row(r), &g.x, g.k, Defect::None, FoldDefect::DropLastEpoch).y.to_bits(), &both);
+    caught(
+        "swapped_nibble_sign",
+        &|g, r, c| {
+            fold_row_ex(
+                c,
+                g.w_row(r),
+                &g.x,
+                g.k,
+                Defect::SwappedNibbleSign,
+                FoldDefect::None,
+            )
+            .y
+            .to_bits()
+        },
+        &both,
+    );
+    caught(
+        "lost_seed_gfx11",
+        &|g, r, c| {
+            fold_row_ex(c, g.w_row(r), &g.x, g.k, Defect::LostSeed, FoldDefect::None)
+                .y
+                .to_bits()
+        },
+        &[Conv::Gfx11],
+    );
+    caught(
+        "half_order_swap",
+        &|g, r, c| {
+            fold_row_ex(
+                c,
+                g.w_row(r),
+                &g.x,
+                g.k,
+                Defect::None,
+                FoldDefect::HalfOrderSwap,
+            )
+            .y
+            .to_bits()
+        },
+        &both,
+    );
+    caught(
+        "non_fused_fma",
+        &|g, r, c| {
+            fold_row_ex(c, g.w_row(r), &g.x, g.k, Defect::None, FoldDefect::NonFused)
+                .y
+                .to_bits()
+        },
+        &both,
+    );
+    caught(
+        "epoch_order_reversed",
+        &|g, r, c| {
+            fold_row_ex(
+                c,
+                g.w_row(r),
+                &g.x,
+                g.k,
+                Defect::None,
+                FoldDefect::EpochOrderReversed,
+            )
+            .y
+            .to_bits()
+        },
+        &both,
+    );
+    caught(
+        "drop_last_epoch",
+        &|g, r, c| {
+            fold_row_ex(
+                c,
+                g.w_row(r),
+                &g.x,
+                g.k,
+                Defect::None,
+                FoldDefect::DropLastEpoch,
+            )
+            .y
+            .to_bits()
+        },
+        &both,
+    );
 }
 
 #[test]
