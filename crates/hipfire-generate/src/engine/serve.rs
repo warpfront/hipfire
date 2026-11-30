@@ -1104,13 +1104,13 @@ fn log_resident_cancel(tag: u64) {
 
 /// A resident request the client cancelled, while it ran or at its terminal:
 /// one release for both, so the cancel keeps its own conversation at its
-/// turn's mark where it can and changes no other request. `history`: the
+/// turn's mark where it can. `history`: the
 /// tokens its turn committed (empty inside its prompt); `fed`: the rows its
 /// state ran. The state rewinds in a lane ([`park_cancelled`]); else a
 /// speculative target that keeps sessions keeps what it ran past the prompt
-/// live, as the legacy cancel does (the drafter is not reset there, so its
-/// AR-floor timing carries into the next request: draft efficiency only, ids
-/// unchanged); else the resident state rolls back.
+/// live, as the legacy cancel does; else the resident state rolls back.
+/// After `keep_fed`, the next MTP request can run fewer AR-floor windows
+/// without a change in reuse or token IDs (HIPF-687).
 #[allow(clippy::too_many_arguments)]
 fn release_cancelled(
     state: &mut dyn ArchModel,
@@ -1164,11 +1164,10 @@ fn release_cancelled(
 /// request's with its `drafter`'s, [`park_record`]) moves into a lane, which
 /// rewinds to its turn's mark as a cancelled lane request's does
 /// ([`cancel_lane`]), so another conversation's turn on the resident state
-/// does not drop it. `None`: the park would keep nothing (no mark short of
-/// the prompt; checked before a record gives its lane up) or the state did
-/// not move, and the caller rolls it back. A park the family refuses after
-/// `make_room` (its position check) has already freed the oldest record;
-/// no such refusal was observed (Loki HIPF-687 N2).
+/// does not drop it. `None`: the request did not move to a lane. The caller
+/// tries `keep_fed` for speculative requests, then rolls back if it cannot
+/// keep the state. If all lanes were full, a park refused after `make_room`
+/// can still cost the oldest record.
 #[allow(clippy::too_many_arguments)]
 fn park_cancelled(
     lanes: &mut dyn MeshLanes,

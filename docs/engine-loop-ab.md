@@ -415,7 +415,7 @@ its terminal at turn 3; in the prompt on the resident state at turn 4).
 | 7a | turn 4 of D alone (a ~3k-token user turn: it runs its prompt on the resident state); P's turn 4 is sent right behind D4's abort | D on its `gen_start` |
 | 7b | turn 4 of D~ alone (`D~4`), then of D again alone (`D4r`). The twins' turn-3 records hold equal tokens and `continued_record` takes the last of equal records, so D~4 continues the lane D4's cancel rewound and D4r D3r's record; both must reuse turn 3 | – |
 | 7c | turn 0 of a new conversation C (a ~3k-token user turn, cold: no record) alone; P's turn 5 is sent right behind C0's abort. C0 keeps nothing, so its cancel rolls the resident state back | C on its `gen_start` |
-| 7d | turn 0 of a cold conversation C1 (4× budget) alone, then P~'s turn 2 alone. C1 has no mark, so its lane would keep nothing; its cancel must not free the oldest record (P~1) | C1 after 8 token events |
+| 7d | turn 0 of a cold conversation C1 (4× budget) alone, then P~'s turn 2 alone. With four Qwen4 record lanes, the cancel must not free the oldest record (P~1) | C1 after 8 token or reasoning events |
 | 8 | turn 0 of D alone (`S0c`), then turn 0 of P alone (`S1c`): the controls | – |
 | 9 | turn 0 of D (`S0`); turn 0 of P (`S1`) is sent after S0's 8th token event, so S0 moves into a lane mid-decode | – |
 
@@ -450,6 +450,7 @@ keep no records):
   least the legacy arm's reuse of the same request (`reuse[turn] = [cached,
   committed previous turn, legacy cached]`). HIPF-598 head `a3a1f4354` passes
   it; its base `3f0594c3c` fails P~1, D~1, D1r, D~2, D2r and D3r (0 reused).
+  P~2 tests snapshot reuse in this mode, not lane record survival.
 - every retry (P1r, D1r, D2r, D3r, D4r) reuses at least its control (P~1, D~1,
   D~2, D~3, D~4): the abort lost nothing a twin without an abort kept. With the
   control's reuse it has the control's tokens and ids (identical prompts);
@@ -470,9 +471,12 @@ continued (`refused`, tag N = the N-th `gen_start` on the daemon's stdout), so
 a reuse failure caused by a known refusal (e.g. a retired MTP lane) is
 attributable. Such a failure still fails the gate.
 
-Unexercised (`pass-partial`): an abort that did not land, P1's, D4's or C0's abort after
-decode tokens, D1's, D2's or C1's past half its budget, or a finished request that did not
-run batched (`continuous_batch.executed`).
+Unexercised (`pass-partial`): an abort that did not land, P1, D4 or C0 after
+decode events, D1, D2 or C1 past half its budget, C1 before eight token or
+reasoning events, or a finished request that did not run batched
+(`continuous_batch.executed`). In `"turn"` mode with `expect_engine`, C1's
+eviction check also needs a Qwen4 load that reports exactly four record lanes.
+The P~2 reuse floor still applies when the eviction check is unexercised.
 
 ### Warm native Qwen4 MTP prefill abort
 

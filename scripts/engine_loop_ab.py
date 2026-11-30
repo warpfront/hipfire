@@ -275,6 +275,7 @@ def run_arm(args, route, arm, out, eos_n=None):
 # Plain `generate` requests run the singleton route, which keeps one session
 # record; the N records live behind the continuous-batch route (`serve.vmm_batch`).
 BATCH_LOAD = {"continuous_batch_size": 4, "serve_vmm_batch": {}}
+C1_ABORT_EVENTS = 8
 # Twin conversation pairs (identical messages): P aborts its second turn in the
 # prompt, D in decode; the twin's second turn is the control the retry must match.
 # D's third turn is aborted in decode on the resident state, P's third turn right behind it.
@@ -360,7 +361,7 @@ def run_batch(args, route, arm, out):
         hist["P~"] += [{"role": "assistant", "content": res["P~1"]["text"]},
                        {"role": "user", "content": BATCH_TURNS["P"][2]}]
         res.update(d.generate_many([("C1", batch_req(chat_start(route, "C") + [{"role": "user", "content": "Once more. " + LONG}],
-                                                     4 * mt), 8)]))
+                                                     4 * mt), C1_ABORT_EVENTS)]))
         res.update(d.generate_many([("P~2", batch_req(hist["P~"], mt), None)]))
         res.update(d.generate_many([("S0c", first["D"], None)]))
         res.update(d.generate_many([("S1c", first["P"], None)]))
@@ -506,11 +507,11 @@ def batch_checks(rows, expect_engine, reuse_mode="turn", ref=None, eos_ids=(), e
       P2, D~2 and D2r (after D2's resident abort and P2's turn) their committed
       turn 1; P3, D~3, D3r their committed turn 2; P4 (behind D4's prompt abort), D~4
       and D4r their committed turn 3; P5 (behind cold C0's prompt abort, a rollback) its
-      committed turn 4; P~2 (after cold C1's decode abort, which keeps nothing) its
-      committed turn 1: the oldest record was not evicted
+      committed turn 4; P~2 (after a cold decode abort) its committed turn 1.
+      P~2 tests record eviction only with four Qwen4 record lanes and a decode abort.
     - reuse_mode "prompt" (a template that re-renders earlier replies, Gemma 4): the
       reply is never reusable, so every follow-up reuses more than 0 and at least
-      the `ref` arm's (legacy) reuse of the same request
+      the `ref` arm's (legacy) reuse of the same request. P~2 tests snapshot reuse.
     - a retry reuses at least its control (the abort lost nothing), and with the
       control's reuse gives the control's tokens and ids
     - expect_engine: the engine logged the D2, D3, D4, C0 and C1 aborts on the resident state
@@ -541,10 +542,18 @@ def batch_checks(rows, expect_engine, reuse_mode="turn", ref=None, eos_ids=(), e
     for name in ("D1", "D2", "C1"):
         if len(rows[name]["events"]) > rows[name]["max_tokens"] // 2:
             unex.append(f"{name}: the abort landed at {len(rows[name]['events'])}/{rows[name]['max_tokens']} events")
+    c1_events = len(rows["C1"]["events"])
+    if c1_events < C1_ABORT_EVENTS:
+        unex.append(f"C1: the abort landed after {c1_events} decode events, before the {C1_ABORT_EVENTS}-event trigger")
     if expect_engine:
         for name in ("D2", "D3", "D4", "C0", "C1"):
             if name not in rows.get("resident_cancels", []):
                 fails.append(f"{name}: the abort did not land on the resident state (engine log)")
+        if reuse_mode == "turn":
+            loaded = rows.get("loaded") or {}
+            lanes = (loaded.get("engine") or {}).get("lanes") or {}
+            if loaded.get("arch") != "qwen4" or lanes.get("capacity") != 4 or not lanes.get("records"):
+                unex.append("C1: eviction needs four Qwen4 record lanes")
     for a, b in (("P0", "P~0"), ("D0", "D~0")):
         if not same(rows[a], rows[b]):
             fails.append(f"twins {a}/{b} differ at turn 0")
@@ -1389,12 +1398,25 @@ def batch_self_test():
                 "C0": row("", finish="aborted"), "P5": row("st", cached=35), "daemon_rc": 0,
                 "C1": row("x" * 8, finish="aborted", mt=256), "P~2": row("uv", cached=14),
                 "resident_cancels": ["D2", "D3", "D4", "C0", "C1"],
+                "loaded": {"arch": "qwen4", "engine": {"lanes": {"capacity": 4, "records": True}}},
                 "S0": row(), "S1": row(), "S0c": row(), "S1c": row()}
         base["S0"]["done"]["continuous_batch"]["max_active_lanes"] = 2
         return {**base, **over}
     good = batch_checks(rows(), True)
     assert good["ok"] and not good["unexercised"] and not good["notes"], good
     assert good["reuse"]["P1r"] == [7, 7]
+    # Spare or unreported record slots cannot prove that C1 would evict a record (HIPF-708).
+    for loaded in ({"arch": "qwen4", "engine": {"lanes": {"capacity": 5, "records": True}}},
+                   {"arch": "qwen4", "engine": {"lanes": {"capacity": 4, "records": False}}},
+                   {"arch": "qwen4"}):
+        partial = batch_checks(rows(loaded=loaded), True)
+        assert partial["ok"] and partial["unexercised"] == [
+            "C1: eviction needs four Qwen4 record lanes"], partial
+    # A prompt abort never reached the no-mark park decision (HIPF-708).
+    for n in (0, 7):
+        partial = batch_checks(rows(C1=row("x" * n, finish="aborted", mt=256)), True)
+        assert partial["ok"] and partial["unexercised"] == [
+            f"C1: the abort landed after {n} decode events, before the 8-event trigger"], partial
     # a lane that a peer's arrival moved mid-decode equals its twin, also in windows (HIPF-642)
     assert batch_checks(rows(S0=row("aX")), True)["fails"] == ["S0 differs from S0c at the same reuse"]
     assert batch_checks(rows(S0=row()), True)["unexercised"] == ["S0: S1 did not overlap it"]
@@ -1443,8 +1465,9 @@ def batch_self_test():
     leg = rows(**{"P~1": row("cd", cached=3), "D~1": row("ef", cached=2), "P1r": row("cd", cached=3)})
     assert batch_checks(gem, True)["fails"] == ["P~1 reused 3 < 7 (its committed turn 0)",
                                                 "P1r reused 3 < 7 (its committed turn 0)"]
+    gem["loaded"] = {"arch": "gemma4"}
     ok_g = batch_checks(gem, True, "prompt", leg)
-    assert ok_g["ok"] and ok_g["reuse"]["D~1"] == [7, 7, 2], ok_g
+    assert ok_g["ok"] and not ok_g["unexercised"] and ok_g["reuse"]["D~1"] == [7, 7, 2], ok_g
     assert batch_checks(rows(**{"D~1": row("ef", cached=1), "D1r": row("ef", cached=1)}), True, "prompt", leg
                         )["fails"] == ["D~1 reused 1 < legacy 2", "D1r reused 1 < legacy 7"]
     assert batch_checks(rows(**{"P~1": row("cd", cached=0)}), True, "prompt")["fails"] == ["P~1 reused no prefix"]
