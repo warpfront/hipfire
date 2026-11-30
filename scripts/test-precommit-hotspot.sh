@@ -15,15 +15,18 @@ done
 printf "pass\n" > scripts/check-crate-maps.py; printf ":\n" > scripts/leanup-ratchets.sh
 fail=0
 run() { # name expect(gates|none) paths...
-    local name=$1 expect=$2; shift 2
+    local name=$1 expect=$2 rc reason; shift 2
     : > "$T/calls"; git reset -q; mkdir -p benchmarks/engine-loop-ab crates/x/src
     for f in "$@"; do mkdir -p "$(dirname "$f")"; echo "$RANDOM" > "$f"; git add -f "$f"; done
     SKIP_REGEN=1 SKIP_FMT_CHECK=1 HIPFIRE_SKIP_AGENTIC_GATE=0 bash .githooks/pre-commit >"$T/out" 2>&1
     rc=$?
-    if [ "$rc" -ne 0 ]; then echo "FAIL $name: hook exit $rc"; sed 's/^/    /' "$T/out"; fail=1
-    elif [ "$expect" = none ] && [ -s "$T/calls" ]; then echo "FAIL $name: gates ran"; fail=1
-    elif [ "$expect" = gates ] && ! grep -q gate "$T/calls"; then echo "FAIL $name: no gate"; fail=1
-    else echo "ok   $name"; fi
+    if [ "$rc" -ne 0 ]; then reason="hook exit $rc"
+    elif [ "$expect" = none ] && [ -s "$T/calls" ]; then reason="gates ran"
+    elif [ "$expect" = gates ] && ! grep -q gate "$T/calls"; then reason="no gate"
+    else echo "ok   $name"; return; fi
+    echo "FAIL $name: $reason"
+    sed 's/^/    /' "$T/out"
+    fail=1
 }
 run json-only none benchmarks/engine-loop-ab/qwen4-mq4xts-mtp.lane-tau.json
 run json-nonascii none "benchmarks/engine-loop-ab/mq4-café.json"
