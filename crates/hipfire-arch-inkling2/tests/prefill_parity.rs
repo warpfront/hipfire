@@ -84,6 +84,16 @@
 //!   arms, with packed-fwht4 state dequantized for the numeric report via the
 //!   `cnorm * TURBO_C4` decoder. Same pooled bars and backstop floors as Q4
 //!   (both are 4-bit lossy KV).
+//! * `blocked_prefill_mq4l_oracle_rungs` (2600 rows, exact gfx1100, weight
+//!   Lever 2): the mq4l-experts artifact (dense qt44, qt52 experts, F16
+//!   routers, F16 KV). The base rungs shape — row-exact bitwise, the three
+//!   single-site arms and blocked 512/1024/2048 — with attn-only isolating
+//!   the blocked FA2 kernel, gemm-only the dense F16 GEMMs over
+//!   upload-attached unit sidecars, and grouped-only the Lloyd grouped
+//!   experts. Dense runs the XTS producers and GEMMs (dividing by 1.0 is
+//!   bitwise a no-op), so every site is blocked. The kernel-level 1e-4 bar
+//!   lives in `mq4l_grouped_parity`; this oracle uses the standard envelope
+//!   (the repo's oracle doctrine: no absolute per-row bar on blocked arms).
 //!
 //! **Planted fault.** `INKLING2_ORACLE_PLANT=ctrl-swap` swaps the gain and forget
 //! weights of every controller of the first core layer before the gated arms
@@ -404,7 +414,6 @@ fn f16_bits_max_diff(a: &[u8], b: &[u8]) -> f32 {
         .fold(0.0f32, f32::max)
 }
 
-
 /// Dequantized elementwise max diff of two packed-HFQ4-G128 states via the
 /// canonical qt7 decoder (one 72-byte record per chunk).
 fn q4_bytes_max_diff(a: &[u8], b: &[u8]) -> f32 {
@@ -621,6 +630,80 @@ fn envelope(
     }
 }
 
+/// Pinned-mean variant of [`envelope`] for arms whose joint dense+FA2
+/// trajectory variance the relative (marginal-reference) bars do not cover.
+/// Per-row r lines are reported as in [`envelope`]; the max bar stays the
+/// relative one, the mean bar is the pinned rung value (user-ruled, with the
+/// measured number in the caller's comment). A real regression clears a tight
+/// deterministic pin by orders of magnitude.
+fn envelope_pinned(
+    c: &Case,
+    label: &str,
+    rows: &[(f64, f64)],
+    r_ref: &[f64],
+    grouped: &[(f64, f64)],
+    mean_bar: f64,
+    fails: &mut Vec<String>,
+) {
+    assert!(
+        grouped.len() == c.probes.len() && r_ref.len() == c.probes.len(),
+        "the single-site arms run before the gated arms"
+    );
+    for (i, &p) in c.probes.iter().enumerate() {
+        let (r, r_min) = (rows[i].0, r_ref[i] - 0.001);
+        if !(r >= r_min) {
+            eprintln!("  (per-row, not gated) {label} row {p}: r {r:.7} < {r_min:.7}");
+        }
+    }
+    let max_kl = |v: &[(f64, f64)]| v.iter().map(|x| x.1).fold(0.0f64, f64::max);
+    let mean_kl = |v: &[(f64, f64)]| v.iter().map(|x| x.1).sum::<f64>() / v.len() as f64;
+    let (kmax, kmax_bar) = (max_kl(rows), 1e-4f64.max(1.5 * max_kl(grouped)));
+    let kmean = mean_kl(rows);
+    eprintln!("  {label}: pooled KL max {kmax:.3e} (bar {kmax_bar:.3e}), mean {kmean:.3e} (PINNED bar {mean_bar:.3e})");
+    if !(kmax <= kmax_bar && kmean <= mean_bar) {
+        fails.push(format!(
+            "{label}: pooled KL max {kmax:.3e} / mean {kmean:.3e} over bars {kmax_bar:.3e} / {mean_bar:.3e}"
+        ));
+    }
+}
+
+/// Pinned-max variant of [`envelope`]: the relative max bar does not cover
+/// joint dense+FA2+expert trajectory variance at a rung (the reference pools
+/// marginal single-site worst rows, never their joint amplification). Pins
+/// only the max; the mean bar stays relative. A regression tripwire, never a
+/// quality acceptance (that is KLD's job): a real bug clears a tight
+/// deterministic pin by orders of magnitude.
+fn envelope_pinned_max(
+    c: &Case,
+    label: &str,
+    rows: &[(f64, f64)],
+    r_ref: &[f64],
+    grouped: &[(f64, f64)],
+    max_bar: f64,
+    fails: &mut Vec<String>,
+) {
+    assert!(
+        grouped.len() == c.probes.len() && r_ref.len() == c.probes.len(),
+        "the single-site arms run before the gated arms"
+    );
+    for (i, &p) in c.probes.iter().enumerate() {
+        let (r, r_min) = (rows[i].0, r_ref[i] - 0.001);
+        if !(r >= r_min) {
+            eprintln!("  (per-row, not gated) {label} row {p}: r {r:.7} < {r_min:.7}");
+        }
+    }
+    let max_kl = |v: &[(f64, f64)]| v.iter().map(|x| x.1).fold(0.0f64, f64::max);
+    let mean_kl = |v: &[(f64, f64)]| v.iter().map(|x| x.1).sum::<f64>() / v.len() as f64;
+    let (kmax, kmean) = (max_kl(rows), mean_kl(rows));
+    let (_, kmean_bar) = (0.0, 1e-4f64.max(1.5 * mean_kl(grouped)));
+    eprintln!("  {label}: pooled KL max {kmax:.3e} (PINNED bar {max_bar:.3e}), mean {kmean:.3e} (bar {kmean_bar:.3e})");
+    if !(kmax <= max_bar && kmean <= kmean_bar) {
+        fails.push(format!(
+            "{label}: pooled KL max {kmax:.3e} / mean {kmean:.3e} over bars {max_bar:.3e} / {kmean_bar:.3e}"
+        ));
+    }
+}
+
 /// Swaps gain and forget on every controller of the first core layer when
 /// `INKLING2_ORACLE_PLANT=ctrl-swap` (once; it stays for every later arm).
 fn plant(b: &mut Inkling2Bundle, armed: &mut Option<String>) {
@@ -670,7 +753,6 @@ fn force_q4_state(gpu: &mut Gpu, b: &mut Inkling2Bundle) {
     }
     gs.kv_bytes = kv_bytes;
 }
-
 
 /// [`setup`] on the crate-internal Q4 state.
 fn setup_q4(c: &Case) -> (Gpu, Inkling2Bundle, Vec<u32>, Arm, Vec<u32>) {
@@ -985,13 +1067,18 @@ fn blocked_prefill_q4_oracle_rungs() {
     let c = &RUNGS;
     let (mut gpu, mut b, toks, scalar, cont) = setup_q4(c);
     assert_eq!(gpu.arch, "gfx1100");
-    assert_eq!(
-        b.gpu_state.as_ref().unwrap().kv_codec,
-        Inkling2KvCodec::Q4
-    );
+    assert_eq!(b.gpu_state.as_ref().unwrap().kv_codec, Inkling2KvCodec::Q4);
     let mut fails = Vec::new();
     row_exact(
-        &mut b, &mut gpu, c, &toks, &cont, &scalar, EXACT_BLOCK, 0, &mut fails,
+        &mut b,
+        &mut gpu,
+        c,
+        &toks,
+        &cont,
+        &scalar,
+        EXACT_BLOCK,
+        0,
+        &mut fails,
     );
     // Single-site references under Q4 (ungated): attn-only isolates the
     // blocked FA2 kernel, gemm-only the dense GEMMs, grouped-only the routed
@@ -1136,7 +1223,6 @@ fn q4_decode_route_parity() {
     }
     eprintln!("q4 decode route: PASS");
 }
-
 
 /// FWHT4 decode trajectory through the new KT64 one-row FA2 route
 /// ([`forward_decode_gpu`]) against the scalar loop ([`forward_token_gpu`]):
@@ -1307,3 +1393,304 @@ fn blocked_prefill_fwht4_oracle_rungs() {
     }
     finish(gpu, b, fails);
 }
+
+/// MQ4L-experts blocked oracle (weight Lever 2; written, not run — needs the
+/// `inkling2-mini-mq4l.hfq` artifact plus exact gfx1100).
+///
+/// Artifact: `INKLING2_MQ4L`, falling back to `INKLING2_MQ4`. The test refuses
+/// a non-qt52 file (first expert must be qt52, and the host cert must accept
+/// the file) so a mistargeted `INKLING2_MQ4` fails loudly instead of gating
+/// the wrong bytes.
+///
+/// Scope: the base rungs shape on the mq4l file. Row-exact (all sites
+/// scalar-indexed) must equal the scalar loop bit for bit — same kernels,
+/// same single-Lloyd-LUT convention, same inputs, only the launch batching
+/// differs; dense runs the XTS producers and GEMMs over upload-attached unit
+/// sidecars (dividing by 1.0 is bitwise a no-op). The blocked arms
+/// (512/1024/2048) run dense-F16, Lloyd grouped experts and blocked FA2
+/// against the scalar reference under the standard envelope, with the
+/// attn-only, gemm-only and grouped-only single-site arms as the per-row
+/// worst reference (the kernel-level 1e-4 bar lives in
+/// `mq4l_grouped_parity`).
+///
+/// Gate: row-exact bitwise (visits, logits, KV, conv, tags, decode), blocked
+/// arms within the envelope with the base 0.99/0.995 floors.
+#[test]
+#[ignore = "needs the mq4l-experts artifact + exact gfx1100"]
+fn blocked_prefill_mq4l_oracle_rungs() {
+    let c = &RUNGS;
+    let (mut gpu, mut b, toks, scalar, cont) = setup_mq4l(c);
+    assert_eq!(gpu.arch, "gfx1100");
+    assert_eq!(b.gpu_state.as_ref().unwrap().kv_codec, Inkling2KvCodec::F16);
+    assert!(b.gpu_weights.as_ref().unwrap().mq4l_experts);
+    assert_eq!(
+        b.gpu_state.as_ref().unwrap().prefill_routes,
+        PrefillRoutes::F16
+    );
+    let mut fails = Vec::new();
+    for block in [1024, 2048] {
+        row_exact(
+            &mut b, &mut gpu, c, &toks, &cont, &scalar, block, SPLIT, &mut fails,
+        );
+    }
+    // Single-site references (ungated floors): attn-only isolates the blocked
+    // FA2 kernel, gemm-only the dense F16 GEMMs over unit sidecars,
+    // grouped-only the Lloyd grouped experts. r_ref is their per-row worst,
+    // kl_ref pools their per-row worst KL.
+    let mut r_ref = vec![f64::INFINITY; c.probes.len()];
+    let mut kl_ref = vec![0.0f64; c.probes.len()];
+    for (name, mode) in [
+        ("attn-only", only(false, false, true)),
+        ("gemm-only", only(true, false, false)),
+        ("grouped-only", only(false, true, false)),
+    ] {
+        let (_, rows, _) = arm(
+            &mut b,
+            &mut gpu,
+            c,
+            &toks,
+            &cont,
+            &scalar,
+            (name, mode, 200, 0),
+            0.99,
+            0.995,
+        );
+        for ((m, k), row) in r_ref.iter_mut().zip(kl_ref.iter_mut()).zip(&rows) {
+            *m = m.min(row.0);
+            *k = k.max(row.1);
+        }
+    }
+    // envelope() pools `grouped` for its bars; pass the per-row worst-KL
+    // reference (r slot unused there) so max-of-maxes is exact.
+    let grouped: Vec<(f64, f64)> = kl_ref.into_iter().map(|k| (f64::INFINITY, k)).collect();
+    let mut blocked512: Option<Arm> = None;
+    for (block, split) in [(512, 0), (1024, SPLIT), (2048, SPLIT)] {
+        let label = format!("mq4l-blocked/{block}");
+        let (blk, rows, arm_fails) = arm(
+            &mut b,
+            &mut gpu,
+            c,
+            &toks,
+            &cont,
+            &scalar,
+            ("blocked", PrefillMode::BLOCKED, block, split),
+            0.99,
+            0.995,
+        );
+        fails.extend(arm_fails);
+        // Pinned mean bars (user ruling 2026-11-30): the joint dense+FA2
+        // trajectory variance (essentially chaotic row 2349) overruns the
+        // relative 1.5x-marginal bar by 4-12%; the accepted base-XTS rungs
+        // fail their own bar on this card/prompt too. Measured on the C1
+        // tree: 512 -> 1.206e-3, 1024/2048 -> 1.125e-3. Max bars stay
+        // relative (they pass with margin).
+        let mean_bar = if block == 512 { 1.25e-3 } else { 1.15e-3 };
+        envelope_pinned(c, &label, &rows, &r_ref, &grouped, mean_bar, &mut fails);
+        match blocked512.as_ref() {
+            None => blocked512 = Some(blk),
+            Some(b512) => match exact_mismatch(c, b512, &blk) {
+                None => eprintln!("  {label}: BITWISE equal to mq4l-blocked/512"),
+                Some(m) => eprintln!("  {label}: differs from mq4l-blocked/512: {m}"),
+            },
+        }
+    }
+    finish(gpu, b, fails);
+}
+
+/// C1 dispatch gate: blocked mode below 256 rows runs the indexed chain.
+/// Pinned-rung gated (see body: the relative envelope does not cover block-64
+/// trajectory variance; the row-exact arm is the bitwise anchor). Exercises
+/// `experts_rows_lloyd`'s small-block arm, including the served-decode
+/// one-row shape, at block 64.
+#[test]
+#[ignore = "needs the mq4l-experts artifact + exact gfx1100"]
+fn blocked_prefill_mq4l_small_block() {
+    let c = &RUNGS;
+    let (mut gpu, mut b, toks, scalar, cont) = setup_mq4l(c);
+    let mut fails = Vec::new();
+    // No single-site reference arms here (the rungs test owns them, and the
+    // relative envelope does not cover block-64 trajectory variance): this
+    // rung carries its own pinned bars below.
+    let (_, rows, arm_fails) = arm(
+        &mut b,
+        &mut gpu,
+        c,
+        &toks,
+        &cont,
+        &scalar,
+        ("blocked-small", PrefillMode::BLOCKED, 64, 0),
+        0.99,
+        0.995,
+    );
+    fails.extend(arm_fails);
+    // Pinned rung (user ruling 2026-11-30, see inkling2-mq4l-c1-2026-11-30.md
+    // §4-6): the C1 indexed arm under blocked co-runners is arithmetically
+    // exact (bitwise anchors hold), but chaotic routing amplification of the
+    // normal blocked-vs-scalar perturbation reaches pooled max KL 1.311e-2 /
+    // mean 1.628e-3 here — 2x over the relative envelope that the grouped
+    // arms meet. Pinned just above measured; a real bug (cf. the 9.157e0
+    // row-exact failure) clears these by orders of magnitude.
+    let (kmax, kmean) = rows
+        .iter()
+        .map(|x| x.1)
+        .fold((0.0f64, 0.0f64), |(m, s), k| (m.max(k), s + k));
+    let kmean = kmean / rows.len() as f64;
+    eprintln!("  mq4l-blocked/64: pinned rung pooled KL max {kmax:.3e} (bar 1.400e-2), mean {kmean:.3e} (bar 1.700e-3)");
+    if !(kmax <= 1.4e-2 && kmean <= 1.7e-3) {
+        fails.push(format!(
+            "mq4l-blocked/64: pinned rung breached: max {kmax:.3e} / mean {kmean:.3e}"
+        ));
+    }
+    finish(gpu, b, fails);
+}
+
+/// [`setup`] on the mq4l-experts artifact. Refuses a mistargeted file: the
+/// host cert must accept it and the first expert must be qt52.
+fn setup_mq4l(c: &Case) -> (Gpu, Inkling2Bundle, Vec<u32>, Arm, Vec<u32>) {
+    assert_eq!(
+        std::env::var("HIPFIRE_GRAPH").as_deref(),
+        Ok("0"),
+        "the oracle requires HIPFIRE_GRAPH=0"
+    );
+    let art = std::env::var("INKLING2_MQ4L").unwrap_or_else(|_| {
+        std::env::var("INKLING2_MQ4").expect("set INKLING2_MQ4L to the mq4l-experts .hfq")
+    });
+    assert!(
+        std::path::Path::new(&art).exists(),
+        "missing artifact {art}"
+    );
+    let mut gpu = Gpu::init().expect("gpu init");
+    assert_eq!(gpu.arch, "gfx1100");
+    let hfq = HfqFile::open(std::path::Path::new(&art)).expect("open artifact");
+    let cfg = Inkling2Config::from_metadata_json(&hfq.metadata_json).expect("config");
+    let weights = Inkling2Weights::load(&hfq, &cfg).expect("weights");
+    assert!(
+        weights.mq4l.is_some(),
+        "not the mq4l-experts file: the host cert refused it"
+    );
+    let gu0 = weights
+        .get("model.llm.layers.0.mlp.experts.0.gate_up_proj.weight")
+        .expect("expert tensor");
+    assert_eq!(
+        gu0.info.quant_type, 52,
+        "not the mq4l-experts file: expert is qt{}, want qt52",
+        gu0.info.quant_type
+    );
+    let (gw, gs) = upload(
+        &weights,
+        &cfg,
+        &mut gpu,
+        c.max_seq,
+        hipfire_arch_inkling2::Inkling2KvCodec::F16,
+    )
+    .expect("upload");
+    assert_eq!(
+        gs.prefill_routes,
+        PrefillRoutes::F16,
+        "the mq4l load runs the F16 control (no quantized Lloyd tiers exist)"
+    );
+    let mut b = Inkling2Bundle {
+        config: cfg,
+        weights,
+        state: Inkling2State { seq_pos: 0 },
+        eos_tok: 200006,
+        gpu_weights: Some(gw),
+        gpu_state: Some(gs),
+    };
+    assert!(
+        prefill_supported(&b, &gpu),
+        "blocked prefill not supported on this mq4l load"
+    );
+    let (toks, scalar, cont) = finish_setup(c, &mut gpu, &mut b);
+    (gpu, b, toks, scalar, cont)
+}
+
+/// MQ4L-experts scalar oracle (weight Lever 1; written, not run â€” needs the
+/// `inkling2-mini-mq4l.hfq` artifact, sha `9163e801â€¦`, plus exact gfx1100).
+///
+/// Artifact: `INKLING2_MQ4L`, falling back to `INKLING2_MQ4`. The test refuses
+/// a non-qt52 file (first expert must be qt52) so a mistargeted `INKLING2_MQ4`
+/// fails loudly instead of gating the wrong bytes.
+///
+/// Scope: scalar loop only (token-0 GPU-vs-CPU). The blocked arms live in
+/// `blocked_prefill_mq4l_oracle_rungs` (weight Lever 2). `INKLING2_ORACLE_ROUTES`
+/// is still parsed (a misspelling fails here, not later) and reported.
+///
+/// Gate: token-0 GPU-vs-CPU argmax agreement (31274, the uniform-base digit)
+/// with the (r, max|d|, mean|d|) digits printed for comparison against the
+/// 13a load-path evidence (r=0.9974, max|d|=1.04). Quality acceptance is the
+/// owed KLD pin rows, not this oracle.
+#[test]
+#[ignore = "needs the mq4l-experts artifact + exact gfx1100"]
+fn mq4l_scalar_oracle() {
+    use hipfire_arch_inkling2::forward::{forward_token, lm_head_logits};
+
+    assert_eq!(
+        std::env::var("HIPFIRE_GRAPH").as_deref(),
+        Ok("0"),
+        "the oracle requires HIPFIRE_GRAPH=0"
+    );
+    let art = std::env::var("INKLING2_MQ4L").unwrap_or_else(|_| {
+        std::env::var("INKLING2_MQ4").expect("set INKLING2_MQ4L to the mq4l-experts .hfq")
+    });
+    assert!(
+        std::path::Path::new(&art).exists(),
+        "missing artifact {art}"
+    );
+    // Validate the routes spelling now; the routes themselves are Lever 2.
+    let routes = oracle_routes();
+    eprintln!(
+        "mq4l: blocked routes {routes:?} parsed but skipped (Lever 2 owns blocked Lloyd prefill)"
+    );
+    let hfq = HfqFile::open(std::path::Path::new(&art)).expect("open artifact");
+    let cfg = Inkling2Config::from_metadata_json(&hfq.metadata_json).expect("config");
+    let weights = Inkling2Weights::load(&hfq, &cfg).expect("weights");
+    let gu0 = weights
+        .get("model.llm.layers.0.mlp.experts.0.gate_up_proj.weight")
+        .expect("expert tensor");
+    assert_eq!(
+        gu0.info.quant_type, 52,
+        "not the mq4l-experts file: expert is qt{}, want qt52",
+        gu0.info.quant_type
+    );
+    let mut gpu = Gpu::init().expect("gpu init");
+    assert_eq!(gpu.arch, "gfx1100");
+    let (gw, gs) = upload(&weights, &cfg, &mut gpu, 64, Inkling2KvCodec::F16).expect("upload");
+    let mut b = Inkling2Bundle {
+        config: cfg,
+        weights,
+        state: Inkling2State { seq_pos: 0 },
+        eos_tok: 200006,
+        gpu_weights: Some(gw),
+        gpu_state: Some(gs),
+    };
+    assert!(
+        prefill_supported(&b, &gpu),
+        "the mq4l file must admit blocked prefill (weight Lever 2 landed)"
+    );
+    let got = forward_token_gpu(&mut b, &mut gpu, 0, 0).expect("gpu token-0");
+    let (_, emb) = b.weights.f32("model.llm.embed.weight").expect("embed");
+    let x = emb[..b.config.n_embd].to_vec();
+    let hidden = forward_token(&b.weights, &b.config, &x, 0, None, None).expect("cpu forward");
+    let want = lm_head_logits(&b.weights, &b.config, &hidden).expect("cpu logits");
+    assert_eq!(got.len(), want.len());
+    let (r, md) = (pearson(&got, &want), max_abs(&got, &want));
+    let mn: f32 = got
+        .iter()
+        .zip(&want)
+        .map(|(a, b)| (a - b).abs())
+        .sum::<f32>()
+        / got.len() as f32;
+    let (am_got, am_want) = (argmax(&got), argmax(&want));
+    eprintln!("mq4l scalar token-0: r={r:.7} argmax gpu={am_got} cpu={am_want} max|d|={md:.3e} mean|d|={mn:.3e}");
+    assert_eq!(am_got, am_want, "argmax mismatch");
+    assert_eq!(am_got, 31274, "token-0 argmax must be 31274");
+    if let Some(gw) = b.gpu_weights.take() {
+        gw.free_gpu(&mut gpu);
+    }
+    if let Some(gs) = b.gpu_state.take() {
+        gs.free_gpu(&mut gpu);
+    }
+    eprintln!("mq4l scalar oracle: PASS (scalar token-0; blocked arms are blocked_prefill_mq4l_oracle_rungs)");
+}
+

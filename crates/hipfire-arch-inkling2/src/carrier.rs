@@ -87,6 +87,19 @@ pub fn load_inkling2_bundle(src: ModelSource, ctx: &mut LoadCtx) -> Result<Inkli
             if let Some(routes) = gpu_weights.xts_route_capability() {
                 eprintln!("  {}", routes.load_line());
             }
+            // MQ4L-experts only: one admission line (every other layout prints
+            // nothing new). The blocked prefill runs the XTS dense producers
+            // over upload-attached unit sidecars plus the Lloyd grouped experts.
+            if gpu_weights.mq4l_experts {
+                eprintln!(
+                    "  inkling2 mq4l: Lloyd-experts load ({} layers, qt52 experts + F16 routers); \
+                     executing: blocked prefill dense={:?} experts={:?}, scalar decode; \
+                     retained serve stays refused (experts are non-symmetric)",
+                    gpu_weights.layers.len(),
+                    gpu_state.prefill_routes.dense,
+                    gpu_state.prefill_routes.experts,
+                );
+            }
             Ok(Inkling2Bundle {
                 eos_tok: config.eos_token,
                 config,

@@ -122,6 +122,7 @@ pub mod moe_grouped_qt44_iu4;
 pub mod moe_rotate_i4_pm;
 pub mod moe_slot_ops;
 pub mod mq4v2l_moe;
+pub mod mq4v2l_moe_grouped;
 pub mod norm_fold;
 pub mod ple_lanes;
 pub mod qwen4_moe_ep_a8;

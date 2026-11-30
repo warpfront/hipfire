@@ -2975,9 +2975,17 @@ pub fn upload(
         .as_ref()
         .map(|cert| xts_route_capability(cert, cfg, &*g));
     let mut state = Inkling2GpuState::new_with_max_seq(g, cfg, max_seq, kv_codec)?;
+    // MQ4L-experts (weight Lever 2): the F16 control — weight-only F32
+    // Lloyd grouped experts; the dense sites stay scalar on this file
+    // (no AWQ). Exact gfx1100 + F16 KV only; every other combo keeps the
+    // scalar loop.
+    let mq4l_prefill = (weights.mq4l.is_some()
+        && g.arch_caps.is_gfx1100()
+        && state.kv_codec == Inkling2KvCodec::F16)
+        .then_some(crate::gpu_prefill::PrefillRoutes::F16);
     let mut prefill_plan = None;
     if crate::gpu_prefill::blocked_prefill_kv_supported(state.kv_codec, g) {
-        if let Some(r) = xts_routes.as_ref().and_then(|c| c.prefill) {
+        if let Some(r) = xts_routes.as_ref().and_then(|c| c.prefill).or(mq4l_prefill) {
             state.prefill_routes = r;
             // The blocked prefill's persistent scratch, sized for the widest block
             // rung the VRAM left after the weights, KV and conv admits (parked

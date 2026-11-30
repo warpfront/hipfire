@@ -8398,6 +8398,80 @@ pub fn grouped_qt44_gemm_prepared(
     )
 }
 
+/// Expert tables of one grouped Lloyd (qt52) routed-expert GEMM site, laid
+/// out by [`rdna_compute::Gpu::moe_scatter_fused_k8`]. The F16 Lloyd core reads
+/// F32 activation rows and one per-launch centered codebook (the scalar
+/// loop's `experts[0]` LUT), so unlike [`GroupedQt44Tables`] there is no
+/// weight-offset table and no per-expert LUT table. The A8 (MMQ-i8) Lloyd
+/// core additionally reads the expert offsets (same grouped contract as the
+/// qt44 A8 core) and the per-launch C16 codebook.
+#[derive(Clone, Copy)]
+pub struct GroupedMq4lTables<'a> {
+    /// `[n_experts]` u64 device pointers to the centered qt52 expert weights.
+    pub expert_weight_ptrs: &'a GpuTensor,
+    /// i32 `[m_total / 16]`.
+    pub expert_tile_ids: &'a GpuTensor,
+    /// i32 `[m_total]`, -1 on pad rows.
+    pub sorted_slot_index: &'a GpuTensor,
+    /// i32 `[n_experts + 1]`, 16-aligned (A8 core only; F16 ignores it).
+    pub expert_offsets: Option<&'a GpuTensor>,
+}
+
+/// Pure tier admission of the grouped Lloyd core (weight Lever 2 + option A,
+/// CPU-testable): Lloyd experts have no symmetric grid, so only the exact
+/// datapaths admit them — F16 (weight-only, F32 activations, the Lever-2 F32
+/// core) and A8 (int8 activations, the option-A MMQ-i8 Lloyd core, exact
+/// gfx1100). A4/FP8 stay refused, never silently requantized. A8 on the
+/// expert input is a quality change (KLD-gated), not a numerics bar change.
+pub fn mq4l_grouped_tier_admitted(tier: PrefillActTier) -> bool {
+    matches!(tier, PrefillActTier::F16 | PrefillActTier::A8)
+}
+
+/// One grouped Lloyd routed-expert GEMM over F32 activation rows at an
+/// explicit activation tier, for a caller that owns its own MoE program
+/// (scatter, producers, activation and combine): `F16` runs the F32-datapath
+/// Lloyd core on the F32 rows. `A8` is refused here — it runs through
+/// [`grouped_mq4l_gemm_prepared`] over a caller-prepared `block_i8_128`
+/// sidecar (the fused slot producer owns the slot gather); any other
+/// quantized tier is refused (there is no other exact int8/f16 matrix form
+/// for an arbitrary per-tensor codebook). Output `y_grouped [m_total, m]`
+/// F32 in grouped order.
+#[allow(clippy::too_many_arguments)]
+pub fn grouped_mq4l_gemm_tier(
+    gpu: &mut Gpu,
+    tier: PrefillActTier,
+    t: &GroupedMq4lTables<'_>,
+    x: &GpuTensor,
+    y_grouped: &GpuTensor,
+    m: usize,
+    k: usize,
+    x_row_div: usize,
+    m_total: usize,
+    lut_f16: Option<[u32; 8]>,
+) -> Result<(), DispatchError> {
+    if tier != PrefillActTier::F16 || !mq4l_grouped_tier_admitted(tier) {
+        return Err(grouped_refusal(
+            "grouped-mq4l-tier",
+            "lloyd-needs-f16-or-a8-prepared",
+        ));
+    }
+    let hip = |result: hip_bridge::HipResult<()>| {
+        result.map_err(|error| DispatchError::Hip(error.to_string()))
+    };
+    hip(gpu.gemm_mq4g256v2l_moe_grouped_f32(
+        t.expert_weight_ptrs,
+        t.expert_tile_ids,
+        t.sorted_slot_index,
+        x,
+        y_grouped,
+        m,
+        k,
+        x_row_div,
+        m_total,
+        lut_f16,
+    ))
+}
+
 /// Execute one grouped MoE layer: FP32 router linear and device-resident
 /// top-k, shared rotated input basis, routed experts on the indexed or the
 /// grouped core, the optional ungated shared expert, and the policy combine.
@@ -8723,6 +8797,19 @@ mod grouped_moe_tests {
             down_k: 1280,
             shared_mi: 1088,
             shared_down_k: 1280,
+        }
+    }
+
+    /// Weight Lever 2 + option A: the grouped Lloyd core admits F16
+    /// (weight-only, F32 activations) and A8 (int8 activations, exact
+    /// MMQ-i8 Lloyd core) — and nothing else. A8 on the expert input is a
+    /// quality change (KLD-gated), not a numerics-bar change.
+    #[test]
+    fn mq4l_grouped_tier_admits_f16_and_a8() {
+        assert!(mq4l_grouped_tier_admitted(PrefillActTier::F16));
+        assert!(mq4l_grouped_tier_admitted(PrefillActTier::A8));
+        for tier in [PrefillActTier::A4, PrefillActTier::Fp8] {
+            assert!(!mq4l_grouped_tier_admitted(tier), "{tier:?}");
         }
     }
 

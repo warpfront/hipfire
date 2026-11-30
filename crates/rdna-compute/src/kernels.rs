@@ -3624,6 +3624,15 @@ pub const GEMV_MQ4G256V2L_MOE_DOWN_K8_INDEXED_BATCHED_EXPANDED_SRC: &str = conca
 pub const GEMV_MQ4G256V2L_MOE_GATE_UP_K8_INDEXED_BATCHED_SRC: &str =
     include_str!("../../../kernels/src/gemv_mq4g256v2l_moe_gate_up_k8_indexed_batched.hip");
 
+/// MQ4G256V2-Lloyd (qt=52) grouped sister of the indexed Lloyd launchers
+/// (weight Lever 2): the gather/tiling/output contract of
+/// `gemm_mq4g256v2_moe_grouped_wmma_k2` over an F32 datapath (F32 X rows, F32
+/// SIMT accumulation over an LDS-staged dequantized weight tile), one
+/// per-launch centered codebook in kernargs. No int8/f16 matrix form can
+/// carry an arbitrary per-tensor LUT exactly, so there is no WMMA twin.
+pub const GEMM_MQ4G256V2L_MOE_GROUPED_F32_SRC: &str =
+    include_str!("../../../kernels/src/gemm_mq4g256v2l_moe_grouped_f32.hip");
+
 /// MQ6G256V2 (qt=47) sister of
 /// [`GEMV_MQ4G256V2_MOE_DOWN_K8_INDEXED_BATCHED_EXPANDED_SRC`]. Same tiling,
 /// expanded [N×K_TOP×M] contract, and optional LAST_COMBINE tail; differs in
@@ -12054,6 +12063,24 @@ mod mqv2_moe {
         // Lloyd down keeps the gfx12 weight-cache preamble contract.
         assert!(GEMV_MQ4G256V2L_MOE_DOWN_K8_INDEXED_BATCHED_EXPANDED_SRC
             .starts_with("#define HIPFIRE_GFX12_WEIGHT_CACHE_ELIGIBLE 1\n"));
+    }
+
+    #[test]
+    fn mq4v2l_grouped_f32_source_exposes_expected_symbol() {
+        // Grouped Lloyd core: the uniform kernel's entry renamed, LUT decode
+        // present, no matrix-core intrinsic (F32 SIMT datapath).
+        assert!(
+            GEMM_MQ4G256V2L_MOE_GROUPED_F32_SRC.contains("void gemm_mq4g256v2l_moe_grouped_f32(")
+        );
+        assert!(GEMM_MQ4G256V2L_MOE_GROUPED_F32_SRC.contains("MQ4V2L_LUT(q)"));
+        assert!(GEMM_MQ4G256V2L_MOE_GROUPED_F32_SRC.contains("LUT_SMEM"));
+        assert!(!GEMM_MQ4G256V2L_MOE_GROUPED_F32_SRC.contains("amdgcn_wmma"));
+        assert!(!GEMM_MQ4G256V2L_MOE_GROUPED_F32_SRC.contains("amdgcn_mfma"));
+        assert!(GEMM_MQ4G256V2L_MOE_GROUPED_F32_SRC.contains("expert_weight_ptrs"));
+        assert!(GEMM_MQ4G256V2L_MOE_GROUPED_F32_SRC.contains("sorted_slot_index"));
+        // The uniform grouped kernel it was transcribed from keeps its own
+        // decode (no LUT lines leak back into the shared sources).
+        assert!(!GEMM_MQ4G256V2_MOE_GROUPED_WMMA_K2_SRC.contains("MQ4V2L_LUT("));
     }
 
     #[test]

@@ -35,11 +35,13 @@ pub mod slowlink_prefill;
 pub mod sp_layer;
 pub use moe_program::{
     execute_gated_ffn, execute_grouped_moe, grouped_moe_iu4_shape_admits, grouped_moe_site_tiers,
-    grouped_qt44_gemm_prepared, grouped_qt44_gemm_tier, CastPolicy, CombineOrder, FfnActivation,
-    GatedFfnOp, GroupedMoeGroupedScratch, GroupedMoeIndexedScratch, GroupedMoeOp, GroupedMoePolicy,
+    grouped_mq4l_gemm_tier, grouped_qt44_gemm_prepared, grouped_qt44_gemm_tier,
+    mq4l_grouped_tier_admitted, CastPolicy,
+    CombineOrder, FfnActivation, GatedFfnOp, GroupedMoeGroupedScratch, GroupedMoeIndexedScratch,
+    GroupedMoeOp, GroupedMoePolicy,
     GroupedMoeProtocol, GroupedMoeRouted, GroupedMoeRouter, GroupedMoeScratch,
     GroupedMoeScratchPlan, GroupedMoeShared, GroupedMoeSharedScratch, GroupedMoeSiteTiers,
-    GroupedQt44Tables, RouterKind, SharedExpertPolicy, SingleExpertTableCache,
+    GroupedMq4lTables, GroupedQt44Tables, RouterKind, SharedExpertPolicy, SingleExpertTableCache,
     GROUPED_MOE_IU4_MIN_ROWS,
 };
 pub use moe_program::{MoeStage, SealedMoeOp};
