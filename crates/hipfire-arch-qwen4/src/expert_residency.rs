@@ -4952,12 +4952,14 @@ fn placement_inputs_charged(
         f16_shadows,
         shared_i8_shadows,
         workspace,
-        // The split QSA selector's score/filter scratch (0 unless its route
-        // can run).
+        // The QSA selector's score/filter scratch at the pooled bound (0
+        // unless a route that records into it can run).
         qsa_selector: rdna_compute::tensor_ops::qsa_bf16_split_scratch_bytes(
             gpu,
             state_format.layout().index_dtype(),
-        ) as u64,
+            max_seq.div_ceil(config.indexer_compress_ratio.max(1)),
+        )
+        .map_err(|error| error.to_string())? as u64,
         mtp: mtp_for(&census_context, local.config.as_ref())?.unwrap_or(0),
         gather: gather_for(&census_context)?.unwrap_or(0),
         runtime: runtime.unwrap_or(0),

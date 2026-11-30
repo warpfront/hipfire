@@ -173,6 +173,8 @@ pub struct Qwen4Bundle {
     pub config: Qwen4Config,
     pub weights: Qwen4Weights,
     pub state: Qwen4State,
+    selector_compress: usize,
+    selector_context_limit: Option<usize>,
     /// Resident image tower; absent when vision is disabled or no sidecar was admitted.
     pub vision: Option<(
         crate::vision::Qwen4VisionConfig,
@@ -1030,10 +1032,13 @@ impl Qwen4Bundle {
             }
         };
         state.bind_transaction_generation(transaction.inventory_len() as u64);
+        let selector_compress = state.qsa_compress();
         Ok(Self {
             config,
             weights,
             state,
+            selector_compress,
+            selector_context_limit: None,
             vision: None,
             image_context: None,
             ple,
@@ -1835,6 +1840,7 @@ impl Qwen4Bundle {
                 "Qwen4 forward chunk capacity is zero".to_string(),
             ));
         }
+        self.require_selector_compression()?;
         // A chunk's PLE prefetch is one row-store request: the staging sized
         // at assembly bounds it.  A profile without PLE has no row store.
         let ple_rows_cap = match (&self.ple, &self.config.ple) {
@@ -1906,24 +1912,7 @@ impl Qwen4Bundle {
                 );
             }
         }
-        // The gfx1201 / gfx1100 BF16 split selector
-        // keeps its score / filter scratch in the selector slot. Reserve the
-        // route's constant upper bound now, before any capture or record, so
-        // no retained decode tape ever sees that slot grow or move. A no-op
-        // unless the route can run (gfx1201 / gfx1100, BF16 pooled keys).
-        if let Some(qsa) = self.state.qsa.first() {
-            let reserved = rdna_compute::tensor_ops::reserve_qsa_bf16_split_scratch(
-                gpu,
-                qsa.pooled_keys.dtype,
-            )
-            .map_err(BundleError::Hip)?;
-            if reserved > 0 {
-                eprintln!(
-                    "  qwen4 QSA BF16 split selector: {} MiB score/filter scratch reserved",
-                    reserved >> 20
-                );
-            }
-        }
+        let selector_context_limit = self.reserve_selector_scratch(gpu)?;
         // Admitted NPU numerics read stock MQ6, including z/a/b, before the
         // overlay swap. Effective off does no downloads, allocation or logging.
         #[cfg(target_os = "linux")]
@@ -2163,6 +2152,7 @@ impl Qwen4Bundle {
                 return Err(BundleError::Hip(error));
             }
         };
+        self.selector_context_limit = Some(selector_context_limit);
         self.execution = Some(forward);
         self.spec_logits = Some(spec_logits);
         self.spec_top1 = Some(spec_top1);
@@ -2170,6 +2160,7 @@ impl Qwen4Bundle {
         Ok(())
     }
     /// Attach the reusable native MTP head and its bounded GPU state.
+    /// `max_seq` must not exceed the trunk's allocated capacity.
     pub fn attach_mtp(&mut self, gpu: &mut Gpu, max_seq: usize) -> Result<(), BundleError> {
         self.ep_refuse("native MTP")?;
         Self::require_mtp_head(self.config.profile.id(), self.weights.mtp.is_some())?;
@@ -2178,6 +2169,10 @@ impl Qwen4Bundle {
                 "Qwen4 MTP resources are already attached".to_string(),
             ));
         }
+        self.require_selector_compression()?;
+        let state_limit = self.state.allocated_max_seq();
+        let trunk_limit = state_limit.min(self.selector_context_limit.unwrap_or(state_limit));
+        Self::require_mtp_context_fits(max_seq, trunk_limit)?;
         // Read once per load, like the other D2 knobs. The head follows the
         // trunk's D2 verdict (`split_layers` is the trunk's armed set only:
         // the head executor never enters `forward.moe`).
@@ -2422,6 +2417,52 @@ impl Qwen4Bundle {
                 profile: profile.to_string(),
             })
         }
+    }
+
+    fn require_selector_compression(&self) -> Result<(), BundleError> {
+        // The token limit bounds pooled blocks only at the load's compression.
+        let state_compress = self.state.qsa_compress();
+        let expected = self.selector_compress;
+        let config_compress = self.config.indexer_compress_ratio;
+        let head_compress = self.config.mtp_geometry().indexer_compress_ratio;
+        if state_compress != expected || config_compress != expected || head_compress != expected {
+            return Err(BundleError::Config(format!(
+                "QSA compression must stay at {expected} (state {state_compress}, trunk {config_compress}, head {head_compress})"
+            )));
+        }
+        Ok(())
+    }
+
+    fn reserve_selector_scratch(&self, gpu: &mut Gpu) -> Result<usize, BundleError> {
+        let limit = self.state.allocated_max_seq();
+        if let Some(mtp) = &self.mtp {
+            Self::require_mtp_context_fits(mtp.context_capacity(), limit)?;
+        }
+        if let Some(qsa) = self.state.qsa.first() {
+            let bytes = rdna_compute::tensor_ops::reserve_qsa_bf16_split_scratch(
+                gpu,
+                qsa.pooled_keys.dtype,
+                self.state.allocated_pooled_capacity(),
+            )
+            .map_err(BundleError::Hip)?;
+            if bytes > 0 {
+                eprintln!(
+                    "  qwen4 QSA selector: {} MiB score/filter scratch reserved",
+                    bytes >> 20
+                );
+            }
+        }
+        Ok(limit)
+    }
+
+    fn require_mtp_context_fits(max_seq: usize, trunk_capacity: usize) -> Result<(), BundleError> {
+        // The head shares the trunk's selector scratch reserve.
+        if max_seq > trunk_capacity {
+            return Err(BundleError::Config(format!(
+                "MTP max_seq {max_seq} exceeds trunk capacity {trunk_capacity}"
+            )));
+        }
+        Ok(())
     }
 
     pub(crate) fn ensure_spec_hidden(
@@ -7632,6 +7673,7 @@ impl Qwen4Bundle {
         mode: Qwen4ForwardScratchMode,
         plan: std::sync::Arc<crate::ep_reserve::EpReservePlan>,
     ) -> Result<(), BundleError> {
+        self.require_selector_compression()?;
         let fail = |message: String| BundleError::Forward(format!("EP reserve attach: {message}"));
         // A trunk-shard rank builds its scratch from its rank-local config while the shared
         // plan is the root-wise maximum of the ranks' own plans: this rank's roots must fit
@@ -7699,10 +7741,7 @@ impl Qwen4Bundle {
             }
             .map_err(BundleError::Hip)?;
         }
-        if let Some(qsa) = self.state.qsa.first() {
-            rdna_compute::tensor_ops::reserve_qsa_bf16_split_scratch(gpu, qsa.pooled_keys.dtype)
-                .map_err(BundleError::Hip)?;
-        }
+        let selector_context_limit = self.reserve_selector_scratch(gpu)?;
         // The overlay and requantization the ordinary attach applies before the forward is built.
         let _overlay_route = self.apply_pending_trunk_overlay(gpu)?;
         self.apply_pending_hc8_sidecar(gpu)?;
@@ -7746,6 +7785,7 @@ impl Qwen4Bundle {
                 return Err(BundleError::Hip(error));
             }
         };
+        self.selector_context_limit = Some(selector_context_limit);
         self.execution = Some(forward);
         self.spec_logits = Some(spec_logits);
         self.spec_top1 = Some(spec_top1);
@@ -8181,6 +8221,17 @@ mod tests {
             }
             other => panic!("expected NoMtpHead, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn mtp_attach_rejects_context_larger_than_trunk() {
+        let trunk_capacity = 32_768;
+        for max_seq in [1, trunk_capacity] {
+            Qwen4Bundle::require_mtp_context_fits(max_seq, trunk_capacity).unwrap();
+        }
+        let error = Qwen4Bundle::require_mtp_context_fits(trunk_capacity + 1, trunk_capacity)
+            .expect_err("head must fit the trunk reserve");
+        assert!(matches!(error, BundleError::Config(_)));
     }
 
     #[test]
