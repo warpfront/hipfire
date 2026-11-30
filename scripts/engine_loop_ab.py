@@ -1467,23 +1467,27 @@ def batch_self_test():
         partial = batch_checks(rows(C1=row("x" * n, finish="aborted", mt=256)), True)
         assert partial["ok"] and partial["unexercised"] == [
             f"C1: the abort landed after {n} decode events, before the 8-event trigger"], partial
-    # Four DFlash2 record lanes do not park a resident speculative cancel (HIPF-730).
+    # Window support alone does not distinguish native MTP from DFlash2 (HIPF-735).
     w = rows()
-    w["loaded"]["engine"].update(ar={"engine": False, "route": "qwen4_ar"},
-                                 verify={"engine": True, "route": "qwen4_spec", "drafter": "dflash2"})
+    engine = w["loaded"]["engine"]
+    engine["lanes"]["windows"] = True
+    engine.update(ar={"engine": False, "route": "qwen4_ar"},
+                  verify={"engine": True, "route": "qwen4_spec", "drafter": "mtp"})
+    full = batch_checks(w, True)
+    assert full["ok"] and not full["unexercised"], full
+    engine["verify"]["drafter"] = "dflash2"
     partial = batch_checks(w, True)
     assert partial["ok"] and partial["unexercised"] == [
         "C1: eviction needs Qwen4 AR or native MTP"], partial
     # No cancel is sent when C1 stops before the trigger. Reuse is still mandatory.
-    w = rows(C1=row("", finish="stop", mt=256), resident_cancels=["D2", "D3", "D4", "C0"])
-    partial = batch_checks(w, True)
-    assert partial["ok"] and partial["unexercised"] == [
-        "C1: finished after 0 decode events, before the 8-event abort trigger"], partial
-    w["P~2"] = row("uv", cached=0)
-    lost = batch_checks(w, True)
-    assert not lost["ok"] and lost["fails"] == ["P~2 reused 0 < 14 (its committed turn 1)"]
-    assert lost["unexercised"] == partial["unexercised"], lost
-    w["P~2"] = row("uv", cached=14)
+    for finish in ("stop", "length"):
+        w = rows(C1=row("", finish=finish, mt=256), resident_cancels=["D2", "D3", "D4", "C0"])
+        partial = batch_checks(w, True)
+        assert partial["ok"] and partial["unexercised"] == [
+            "C1: finished after 0 decode events, before the 8-event abort trigger"], partial
+        lost = batch_checks({**w, "P~2": row("uv", cached=0)}, True)
+        assert not lost["ok"] and lost["fails"] == ["P~2 reused 0 < 14 (its committed turn 1)"]
+        assert lost["unexercised"] == partial["unexercised"], lost
     w["C1"]["done"]["finish_reason"] = "aborted"
     assert batch_checks(w, True)["fails"] == [
         "C1: the abort did not land on the resident state (engine log)"]
