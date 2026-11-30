@@ -92,6 +92,26 @@ pub const EMBEDDED_PROGRAMS: &[EmbeddedProgram] = &[
         arch: "gfx1100",
         jsonl: include_str!("../programs/raon-ar-decode-a8attn-gfx1100.jsonl"),
     },
+    // The Inkling-2-Mini frozen plain-AR decode body (`enqueue_decode_body`, untapped), per exact
+    // arch: the hipcc symbols the product default launches, from a census of the loaded objects.
+    // gfx1201 runs the fused route_row / producer recipe, gfx1100 / gfx1151 the split-producer one.
+    // Their modules are not all in the registry yet (see tests/inkling_programs.rs), so
+    // `from-cache` refuses with the first unresolved module until they are registered.
+    EmbeddedProgram {
+        id: "inkling2-ar-decode-gfx1201",
+        arch: "gfx1201",
+        jsonl: include_str!("../programs/inkling2-ar-decode-gfx1201.jsonl"),
+    },
+    EmbeddedProgram {
+        id: "inkling2-ar-decode-gfx1100",
+        arch: "gfx1100",
+        jsonl: include_str!("../programs/inkling2-ar-decode-gfx1100.jsonl"),
+    },
+    EmbeddedProgram {
+        id: "inkling2-ar-decode-gfx1151",
+        arch: "gfx1151",
+        jsonl: include_str!("../programs/inkling2-ar-decode-gfx1151.jsonl"),
+    },
 ];
 
 pub struct FromCacheOptions {
