@@ -26,7 +26,7 @@
 //
 // Lab planted-defect entries (`_p<N>`, never selected by the product route; the design gate-3 controls):
 //  1 swapped nibble sign (Hn plane treated unsigned)   2 swapped half-epoch scales
-//  3 lost -8 s seed                                     4 p * C rounded separately (no fma)
+//  3 lost -8 s seed                                     4 the two epochs of a K256 group folded in swapped order
 //  5 pad stores omitted                                 6 slot = t (rank) instead of sorted[16 t]
 //  7 last K128 epoch omitted
 
@@ -60,11 +60,11 @@ struct m1_pkt {
     uint2 p[2];
 };
 
-__device__ __forceinline__ void m1_load(m1_pkt& o, const unsigned char* row, int g) {
+__device__ __forceinline__ void m1_load(m1_pkt& o, const unsigned char* row, int g, int q) {
     const unsigned char* b = row + (size_t)g * M1_BLOCK_BYTES;
     o.hdr = *(const uint2*)b;
-    o.p[0] = *(const uint2*)(b + 8);
-    o.p[1] = *(const uint2*)(b + 8 + 64);
+    o.p[0] = *(const uint2*)(b + 8 + 8 * q);
+    o.p[1] = *(const uint2*)(b + 8 + 64 + 8 * q);
 }
 
 template <int K, int PL>
@@ -99,8 +99,8 @@ __device__ __forceinline__ void m1_body(const unsigned long long* __restrict__ e
     const unsigned char* row = W + (size_t)r * (G * M1_BLOCK_BYTES);
 
     m1_pkt pk[2];
-    m1_load(pk[0], row, 0);
-    if (G > 1) m1_load(pk[1], row, 1);
+    m1_load(pk[0], row, 0, q);
+    if (G > 1) m1_load(pk[1], row, 1, q);
 
     // CTA prologue: split the slot's X into the two nibble planes + publish d and the code sum.
     const unsigned char* xs = Xq + (size_t)(slot / x_row_div) * M1_BLOCK_BYTES;
@@ -124,6 +124,8 @@ __device__ __forceinline__ void m1_body(const unsigned long long* __restrict__ e
 #pragma unroll
     for (int g = 0; g < G; ++g) {
         const m1_pkt cur = pk[g & 1];
+        float pv[2] = {0.0f, 0.0f};
+        int cv[2] = {0, 0};
 #pragma unroll
         for (int f = 0; f < 2; ++f) {
             const int h = 2 * g + f;
@@ -160,12 +162,18 @@ __device__ __forceinline__ void m1_body(const unsigned long long* __restrict__ e
             const float d = *(const float*)(lds + PAY + h * 4);
             const unsigned sw = ((PL == 2) ? !f : f) ? cur.hdr.y : cur.hdr.x;
             const float p = __fmul_rn(m1_f16_lo(sw), d);
-            if (PL == 4)
-                sum = __fadd_rn(sum, __fmul_rn(p, (float)c));
-            else
-                sum = __fmaf_rn(p, (float)c, sum);
+            pv[f] = p;
+            cv[f] = c;
         }
-        if (g + 2 < G) m1_load(pk[g & 1], row, g + 2);
+        if (PL == 4) {
+            // planted defect: the two epochs of the group are folded in swapped order
+            sum = __fmaf_rn(pv[1], (float)cv[1], sum);
+            sum = __fmaf_rn(pv[0], (float)cv[0], sum);
+        } else {
+            sum = __fmaf_rn(pv[0], (float)cv[0], sum);
+            sum = __fmaf_rn(pv[1], (float)cv[1], sum);
+        }
+        if (g + 2 < G) m1_load(pk[g & 1], row, g + 2, q);
     }
 
     if (q == 0) ytile[r - blockIdx.x * 16] = sum;
