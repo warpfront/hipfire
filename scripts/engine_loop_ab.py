@@ -1098,11 +1098,11 @@ def conc_self_test():
     assert cj(eng=conc_arm("engine", "noslots", cached=9), c={})["ok"]
     unex = cj(eng=conc_arm("engine", "noslots", cached=0), leg=conc_arm("legacy", "noslots", cached=0), c={})
     assert unex["ok"] and unex["unexercised"]
+    rr = {"require_reuse": True, "k": "1,4", "runs": 1, "args": ["--num-prompts", "1"]}
     zero = cj(eng=conc_arm("engine", "noslots", cached=0), leg=conc_arm("legacy", "noslots", cached=0),
-              c={"require_reuse": True, "k": "1,4", "runs": 1})
+              c=rr)
     assert zero["fails"] == ["engine-noslots: follow-up reused 0 4"], zero["fails"]
     # require_reuse is strict on each request and on ref too, never exempts (Loki HIPF-639 S2)
-    rr = {"require_reuse": True, "k": "1,4", "runs": 1}
     assert cj(c=rr)["ok"], cj(c=rr)
     one = conc_arm("engine", "noslots")
     one["reqs"]["multiturn/4/1/0/1"] = req("cd", cached=0)
@@ -1128,8 +1128,17 @@ def conc_self_test():
     assert cj(eng=ref_, c={"k": "1,4"})["ok"]  # without require_reuse the refusal exempts it
     # expected keys come from the route, not from what is present (Loki HIPF-688 N1, N2)
     assert cj(c={**rr, "runs": 2})["fails"] == ["engine-noslots: expected requests missing 6"]  # round 2 absent
-    assert cj(c={**rr, "args": ["--num-prompts", "2"]})["fails"] == [
-        "engine-noslots: expected requests missing 6"]  # conversation 1 absent at every k
+    for count in (["--num-prompts", "2"], ["--num-prompts=2"]):
+        assert cj(c={**rr, "args": count})["fails"] == [
+            "engine-noslots: expected requests missing 6"]  # conversation 1 absent at every k
+    assert cj(c={**rr, "args": []})["fails"] == ["require_reuse needs an explicit --num-prompts"]
+    failed = {**conc_arm("engine", "noslots"), "rc": 2, "cells": {}, "reqs": {}}
+    for count in (["--num-prompts", "bad"], ["--num-prompts"], ["--num-prompts=0"]):
+        verdict = cj(eng=failed, c={**rr, "args": count})
+        assert not verdict["ok"] and "--num-prompts must be a positive integer" in verdict["fails"]
+        assert "engine-noslots: bench rc 2, 0 cells, 0 requests" in verdict["fails"]
+    overflow = cj(eng=failed, c={**rr, "args": ["--num-prompts=18446744073709551616"]})
+    assert not overflow["ok"] and "engine-noslots: bench rc 2, 0 cells, 0 requests" in overflow["fails"]
     nofollow = [conc_arm("engine", "noslots"), conc_arm("legacy", "noslots")]
     for a in nofollow:  # a follow-up missing at every k on both arms
         a["reqs"] = {k: x for k, x in a["reqs"].items() if not (k.startswith("multiturn/") and k.endswith("/1"))}
@@ -1768,14 +1777,24 @@ def bench_rc(rc, log, cells, c, loop, backend):
     return rc, None
 
 
-def conc_expected(c, keys):
+def conc_prompt_count(args):
+    args = iter(args)
+    for arg in args:
+        name, eq, value = arg.partition("=")
+        if name == "--num-prompts":
+            n = int(value if eq else next(args, ""))
+            if n < 1:
+                raise ValueError
+            return n
+    return None
+
+
+def conc_expected(c, keys, n):
     """Every request key (`workload/k/round/conv/turn`) a conc route asks for: each route k,
-    round 1..runs, conversation 0..--num-prompts-1 (else the conversations seen in `keys`),
+    round 1..runs, conversation 0..n-1 (else the conversations seen in `keys`),
     turn 0 and, on multiturn, turn 1 plus any later turn seen (Loki HIPF-688 N1)."""
     pts = sorted({int(x) for x in str(c.get("k", "1,2,4")).split(",")})
-    args = c.get("args", [])
-    n = int(args[args.index("--num-prompts") + 1]) if "--num-prompts" in args else None
-    convs = [str(i) for i in range(n)] if n else sorted({k.split("/")[3] for k in keys})
+    convs = range(n) if n is not None else sorted({k.split("/")[3] for k in keys})
     out = set()
     for wl in (w for w in WORKLOADS if w in c.get("workloads", WORKLOADS)):
         turns = {"0", "1"} if wl == "multiturn" else {"0"}
@@ -1870,6 +1889,15 @@ def judge_conc(arms, c, expect_engine, eos_ids=()):
     ref = arms.get("-".join(c.get("ref", ["legacy", "noslots"])))
     target = arms.get("-".join(c["target"])) if c.get("target") else None
     fails, unexercised, report = [], [], {}
+    strict = c.get("require_reuse")
+    n = None
+    try:
+        n = conc_prompt_count(c.get("args", []))
+    except ValueError:
+        fails.append("--num-prompts must be a positive integer")
+    else:
+        if strict and n is None:
+            fails.append("require_reuse needs an explicit --num-prompts")
     if ref is None or (c.get("target") and target is None):
         fails.append("ref or target arm missing")
     if c.get("require_overlap") and not any(a["loop"] == "engine" and a["backend"] == "batch"
@@ -1910,7 +1938,6 @@ def judge_conc(arms, c, expect_engine, eos_ids=()):
                     or (expect_engine and any(v != "engine" for v in loops)))
         # `require_reuse` (a route whose follow-ups share a long prefix with their own first
         # turn, HIPF-632): refusals and earlier-turn reuse are reported, never exempt
-        strict = c.get("require_reuse")
         refused = set() if strict else set(a.get("refused", []))
         r["c1_ne_cn"], r["c1_ne_cn_exempt"] = [], {}
         for k in c1_ne_cn(reqs):
@@ -1966,7 +1993,10 @@ def judge_conc(arms, c, expect_engine, eos_ids=()):
         r["key_mismatch"] = sorted(set(reqs) ^ set(rr))
         # every request the route asks for (each k, round, conversation, turn), on both arms
         # (a request missing from both arms passes key_mismatch, Loki HIPF-672 S1, HIPF-688 N1)
-        want = conc_expected(c, set(reqs) | set(rr))
+        want = set()
+        # A rejected count can be too large to enumerate. Keep the bench failure instead.
+        if not (a["rc"] or (ref and ref["rc"])) and (n is not None or not strict):
+            want = conc_expected(c, set(reqs) | set(rr), n)
         r["key_missing"] = sorted((want - set(reqs)) | (want - set(rr)))
         if strict and not follow:
             fails.append(f"{tag}: require_reuse without multi-turn follow-ups")

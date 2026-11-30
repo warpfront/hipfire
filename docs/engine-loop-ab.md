@@ -275,6 +275,9 @@ still hold it after its bench returned.
   earlier-turn reuse is reported but exempts nothing. The gate asks for a
   reuse above 0, not a stated boundary: follow-ups that all reuse 256 instead
   of 512 on both loops pass (only a k>1 drop below its C1 request fails).
+  Set a positive `--num-prompts N` or `--num-prompts=N` in `conc.args`.
+  A strict route without this option fails. The gate does not infer the count
+  from the received requests.
   Without the key, zero prefix hits only mark the run `pass-partial`. Use it
   on a route whose conversations open with a long prefix of their own, e.g. a
   `--bench-shape betterbench --bb-corpus` corpus whose system messages are
