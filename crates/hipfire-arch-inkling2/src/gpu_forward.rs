@@ -174,6 +174,56 @@ extern "C" __global__ void inkling2_gf_attn_decode_f32(
     out[(size_t)h * 128 + d] = o / l;
 }
 
+// HFQ4-G128 twin of the batched writer. One 32-thread wave per (head, side,
+// row) reproduces the generic writer's min/max, round-to-nearest-even and
+// nibble order, but addresses Inkling2's head-major [slot][72 B] records.
+extern "C" __global__ void inkling2_gf_kv_write_q4_batched(
+    const float* __restrict__ k_conv,
+    const float* __restrict__ vc,
+    unsigned char* __restrict__ k0, unsigned char* __restrict__ k1,
+    unsigned char* __restrict__ k2, unsigned char* __restrict__ k3,
+    unsigned char* __restrict__ k4, unsigned char* __restrict__ k5,
+    unsigned char* __restrict__ k6, unsigned char* __restrict__ k7,
+    unsigned char* __restrict__ v0, unsigned char* __restrict__ v1,
+    unsigned char* __restrict__ v2, unsigned char* __restrict__ v3,
+    unsigned char* __restrict__ v4, unsigned char* __restrict__ v5,
+    unsigned char* __restrict__ v6, unsigned char* __restrict__ v7,
+    int row_base, int rows, int row_stride)
+{
+    int h = (int)blockIdx.x;
+    int kv = (int)blockIdx.y;
+    int r = (int)blockIdx.z;
+    int tid = (int)threadIdx.x;
+    if (h >= 8 || r >= rows || tid >= 32) return;
+    unsigned char* ks[8] = {k0, k1, k2, k3, k4, k5, k6, k7};
+    unsigned char* vs[8] = {v0, v1, v2, v3, v4, v5, v6, v7};
+    const float* src = (kv == 0 ? k_conv : vc) + ((size_t)r * 8 + h) * 128;
+    unsigned char* row = (kv == 0 ? ks[h] : vs[h]) + (size_t)(row_base + r) * (size_t)row_stride;
+    float x0 = src[tid * 4];
+    float x1 = src[tid * 4 + 1];
+    float x2 = src[tid * 4 + 2];
+    float x3 = src[tid * 4 + 3];
+    float local_min = fminf(fminf(x0, x1), fminf(x2, x3));
+    float local_max = fmaxf(fmaxf(x0, x1), fmaxf(x2, x3));
+    for (int offset = 16; offset > 0; offset >>= 1) {
+        local_min = fminf(local_min, __shfl_xor(local_min, offset));
+        local_max = fmaxf(local_max, __shfl_xor(local_max, offset));
+    }
+    float scale = (local_max - local_min) / 15.0f;
+    float zero = local_min;
+    float inv_scale = (scale > 0.0f) ? (1.0f / scale) : 0.0f;
+    if (tid == 0) {
+        *(float*)row = scale;
+        *(float*)(row + 4) = zero;
+    }
+    int q0 = __float2int_rn((x0 - zero) * inv_scale); q0 = max(0, min(15, q0));
+    int q1 = __float2int_rn((x1 - zero) * inv_scale); q1 = max(0, min(15, q1));
+    int q2 = __float2int_rn((x2 - zero) * inv_scale); q2 = max(0, min(15, q2));
+    int q3 = __float2int_rn((x3 - zero) * inv_scale); q3 = max(0, min(15, q3));
+    row[8 + tid * 2] = (unsigned char)((q1 << 4) | q0);
+    row[8 + tid * 2 + 1] = (unsigned char)((q3 << 4) | q2);
+}
+
 // HFQ4-G128 scalar decode attention. Dequantization matches the FA2 fill
 // precision: affine F32 value, cast to F16, then widened back to F32.
 extern "C" __global__ void inkling2_gf_attn_decode_q4_f32(
