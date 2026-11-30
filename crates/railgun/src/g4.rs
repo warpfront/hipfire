@@ -34,12 +34,16 @@
 //! Redline-parity rung (`WaitIdle + InterNode`, or the bare `WaitIdle`
 //! pre-writer row), byte-identical to [`crate::plan::RowPolicy::TierD`].
 
+use std::collections::{BTreeMap, BTreeSet};
+
 use base64::Engine;
 use serde::Serialize;
+use serde_json::Value;
 use sha2::{Digest, Sha256, Sha512};
 
 use crate::kernel::KernelProgram;
 use crate::plan::{plan, CacheTable, G4Table, Hazard, Pm4Plan, RowPolicy, Rung};
+use crate::Binding;
 
 /// SHA-256 of the pinned gfx1100 G4 table.
 pub const G4_GFX1100_SHA256: &str =
@@ -49,28 +53,53 @@ pub const G4_MIN_TRIALS: u64 = 1 << 20;
 
 const GFX1100_TABLE: &[u8] = include_bytes!("../receipts/g4/gfx1100/cache-table.gfx1100.json");
 const GFX1100_SIG: &str = include_str!("../receipts/g4/gfx1100/cache-table.gfx1100.json.sig");
+/// The invocation receipts the pinned table's `merged_from` names.
+const GFX1100_INVOCATIONS: &[&[u8]] = &[];
 const ALLOWED_SIGNERS: &str = include_str!("../receipts/g4/gfx1100/allowed_signers");
 const NAMESPACE: &str = "railgun-g4";
 const PRINCIPAL: &str = "railgun-g4";
 
-/// The identity a G4 table was probed under, or a host's live identity.
+/// Loaded firmware compared at attach (`fw_version/<name>_fw_version`).
+const FIRMWARE: [&str; 8] = ["me", "mec", "mec2", "pfp", "rlc", "mes", "mes_kiq", "imu"];
+/// amdgpu module parameters that set the queue / scheduling mode.
+const AMDGPU_PARAMS: [&str; 5] = [
+    "mes",
+    "sched_policy",
+    "hws_max_conc_proc",
+    "cwsr_enable",
+    "mcbp",
+];
+/// Process environment that changes ROCr queue creation or the engines used.
+const QUEUE_ENV: [&str; 4] = [
+    "GPU_MAX_HW_QUEUES",
+    "HSA_ENABLE_SDMA",
+    "HSA_CU_MASK",
+    "HSA_ENABLE_INTERRUPT",
+];
+
+/// The live execution stack a G4 table was probed under, or a host's live
+/// stack: device (KFD unique id, PCI address and ids), kernel, amdgpu build,
+/// ROCm, loaded CP/MEC/MES/RLC firmware, queue-mode module parameters and
+/// queue environment. Every field is compared at attach.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, serde::Deserialize)]
 pub struct G4HostIdentity {
     pub arch: String,
     pub kfd_unique_id: String,
     pub bus: String,
+    pub pci_device: String,
+    pub pci_revision: String,
+    pub pci_subsystem_device: String,
     pub kernel: String,
     pub amdgpu_module_version: String,
     pub rocm_version: String,
-    /// `(name, version)` of the live CP firmware (`fw_version/*_fw_version`);
-    /// recorded, not compared (the probe table has none).
-    #[serde(default)]
-    pub firmware: Vec<(String, String)>,
+    pub firmware: BTreeMap<String, String>,
+    pub amdgpu_params: BTreeMap<String, String>,
+    pub queue_env: BTreeMap<String, String>,
 }
 
 impl G4HostIdentity {
-    /// The live identity of the `arch` device at PCI address `bus`
-    /// (`dddd:bb:dd.f`), read from sysfs and procfs the way `g4_probe` did.
+    /// The live stack of the `arch` device at PCI address `bus`
+    /// (`dddd:bb:dd.f`), from sysfs, procfs and the process environment.
     pub fn read_live(arch: &str, bus: &str) -> Result<Self, String> {
         let read = |p: &str| {
             std::fs::read_to_string(p)
@@ -79,50 +108,82 @@ impl G4HostIdentity {
         };
         let first = |paths: &[&str]| paths.iter().find_map(|p| read(p).ok());
         let device = format!("/sys/bus/pci/devices/{bus}");
-        let unique = read(&format!("{device}/unique_id"))?;
         let driver = match first(&["/sys/module/amdgpu/version"]) {
             Some(v) if !v.is_empty() => v,
             _ => format!("srcversion:{}", read("/sys/module/amdgpu/srcversion")?),
         };
         let rocm = first(&["/opt/rocm/.info/version", "/opt/rocm/core/.info/version"])
             .ok_or("no ROCm version file under /opt/rocm")?;
-        let mut firmware = Vec::new();
-        for name in ["me", "mec", "mec2", "pfp", "rlc"] {
-            if let Ok(v) = read(&format!("{device}/fw_version/{name}_fw_version")) {
-                firmware.push((name.to_owned(), v));
-            }
-        }
+        let absent = || "absent".to_owned();
+        let firmware = FIRMWARE
+            .iter()
+            .map(|n| {
+                let v = read(&format!("{device}/fw_version/{n}_fw_version"))
+                    .unwrap_or_else(|_| absent());
+                (n.to_string(), v)
+            })
+            .collect();
+        let amdgpu_params = AMDGPU_PARAMS
+            .iter()
+            .map(|n| {
+                let v = read(&format!("/sys/module/amdgpu/parameters/{n}"))
+                    .unwrap_or_else(|_| absent());
+                (n.to_string(), v)
+            })
+            .collect();
+        let queue_env = QUEUE_ENV
+            .iter()
+            .map(|n| {
+                (
+                    n.to_string(),
+                    std::env::var(n).unwrap_or_else(|_| "unset".into()),
+                )
+            })
+            .collect();
         Ok(Self {
             arch: arch.to_owned(),
-            kfd_unique_id: format!("GPU-{unique}"),
+            kfd_unique_id: format!("GPU-{}", read(&format!("{device}/unique_id"))?),
             bus: bus.to_owned(),
+            pci_device: read(&format!("{device}/device"))?,
+            pci_revision: read(&format!("{device}/revision"))?,
+            pci_subsystem_device: read(&format!("{device}/subsystem_device"))?,
             kernel: read("/proc/sys/kernel/osrelease")?,
             amdgpu_module_version: driver,
             rocm_version: rocm,
             firmware,
+            amdgpu_params,
+            queue_env,
         })
     }
 
-    /// Fields of `self` that differ from `probed` (firmware excluded).
+    /// Fields of `self` that differ from `probed`.
     fn mismatches(&self, probed: &Self) -> Vec<String> {
-        let fields = [
-            ("arch", &self.arch, &probed.arch),
-            ("kfd_unique_id", &self.kfd_unique_id, &probed.kfd_unique_id),
-            ("bus", &self.bus, &probed.bus),
-            ("kernel", &self.kernel, &probed.kernel),
-            (
-                "amdgpu_module_version",
-                &self.amdgpu_module_version,
-                &probed.amdgpu_module_version,
-            ),
-            ("rocm_version", &self.rocm_version, &probed.rocm_version),
-        ];
-        fields
-            .iter()
-            .filter(|(_, live, table)| live != table)
-            .map(|(name, live, table)| format!("{name}: host {live:?}, table {table:?}"))
+        let (Ok(Value::Object(live)), Ok(Value::Object(table))) =
+            (serde_json::to_value(self), serde_json::to_value(probed))
+        else {
+            return vec!["identity does not serialize".into()];
+        };
+        live.iter()
+            .filter(|(k, v)| table.get(*k) != Some(*v))
+            .map(|(k, v)| {
+                format!(
+                    "{k}: host {v}, table {}",
+                    table.get(k).unwrap_or(&Value::Null)
+                )
+            })
             .collect()
     }
+}
+
+/// The backing class of one program resource, as its live owner reports
+/// it. Only ordinary local `hipMalloc` VRAM is in the G4 domain.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub enum G4Backing {
+    /// `hipMalloc` (default flags) device-local VRAM on the probed device.
+    HipMallocDeviceLocal,
+    /// Anything else, or unknown: host/GTT, managed, fine-grained, imported,
+    /// VMM, another device. The attach refuses.
+    Other(String),
 }
 
 /// What a verified attach admitted.
@@ -132,86 +193,286 @@ pub struct G4Attach {
     pub signer: String,
     pub rows: usize,
     pub host: G4HostIdentity,
+    /// Per backing probe row: rung, trials, stale, the invocation receipt
+    /// (sha256, start) that ran it, and its discriminating control.
+    pub evidence: Vec<String>,
+    /// `rung -> normalized packet dwords` the probe ran.
+    pub rung_dwords: BTreeMap<String, Vec<u32>>,
+    /// Mutable hazard resources bound to `HipMallocDeviceLocal`.
+    pub domain_resources: usize,
 }
 
-#[derive(serde::Deserialize)]
-struct PinnedTable {
-    identity: G4HostIdentity,
+/// A G4 table that passed [`authenticate`].
+#[derive(Clone, Debug)]
+pub struct Authenticated {
+    pub sha256: String,
+    pub probed: G4HostIdentity,
+    pub table: G4Table,
+    pub evidence: Vec<String>,
+    pub rung_dwords: BTreeMap<String, Vec<u32>>,
 }
 
-/// The identity block of the pinned gfx1100 table (the host it was probed on).
-pub fn pinned_gfx1100_identity() -> G4HostIdentity {
-    serde_json::from_slice::<PinnedTable>(GFX1100_TABLE)
-        .expect("the pinned gfx1100 G4 table parses")
-        .identity
+/// Backing rows, the rung each must be clean at (>= 2^20 trials, 0 stale)
+/// and the discriminating control rung that must be stale.
+const BACKING: [(&str, &str, &str); 5] = [
+    ("raw_vmem", "wait_inter_node", "wait"),
+    ("raw_smem", "wait_inter_node", "wait_vmem"),
+    ("war", "wait_inter_node", "none"),
+    ("waw", "wait_inter_node", "none"),
+    ("war_pre_writer", "wait", "none"),
+];
+
+/// One probe rung as an invocation ran it.
+struct Ran {
+    trials: u64,
+    stale: u64,
+    invocation: String,
+    started: String,
+    dwords: Vec<u32>,
 }
 
-impl CacheTable {
-    /// Attach the pinned gfx1100 G4 table after verifying its digest, its
-    /// signature and that `host` is the identity it was probed under. Every
-    /// failure leaves `self` unreceipted (strict lowering) and is an error.
-    pub(crate) fn attach_pinned_g4(&mut self, host: &G4HostIdentity) -> Result<G4Attach, String> {
-        if self.arch != "gfx1100" {
-            return Err(format!("no pinned G4 table for {}", self.arch));
-        }
-        verify_pinned(GFX1100_TABLE, GFX1100_SIG, ALLOWED_SIGNERS)?;
-        let probed = pinned_gfx1100_identity();
-        let differ = host.mismatches(&probed);
-        if !differ.is_empty() {
-            return Err(format!(
-                "host is not the G4 probe identity: {}",
-                differ.join("; ")
-            ));
-        }
-        let probe: G4Table = serde_json::from_slice(GFX1100_TABLE).map_err(|e| e.to_string())?;
-        let mut attached = self.clone();
-        let source = format!("railgun/receipts/g4/gfx1100 sha256={G4_GFX1100_SHA256}");
-        let rows = attached.attach_receipts(&probe, &source, G4_MIN_TRIALS)?;
-        if rows != attached.rows.len() {
-            return Err(format!(
-                "pinned G4 table backs {rows}/{} rows",
-                attached.rows.len()
-            ));
-        }
-        *self = attached;
-        Ok(G4Attach {
-            table_sha256: G4_GFX1100_SHA256.to_owned(),
-            signer: PRINCIPAL.to_owned(),
-            rows,
-            host: host.clone(),
-        })
+/// Authenticate a G4 table and attribute its evidence per invocation: the
+/// digest is `pin`; the SSHSIG over exactly these bytes verifies under the
+/// pinned trust root; the verified bytes parse as
+/// `railgun.g4.cache_table.v1` with a live-stack identity; every
+/// `merged_from` entry is one of `invocations` by sha256, ran under that same
+/// stack and agrees with the table's counts; every backing row ran its
+/// admitted rung for >= 2^20 trials with 0 stale, and its discriminating
+/// control rung was stale.
+pub fn authenticate(
+    table: &[u8],
+    pin: &str,
+    armored: &str,
+    allowed: &str,
+    invocations: &[&[u8]],
+) -> Result<Authenticated, String> {
+    verify_signed(table, pin, armored, allowed)?;
+    let doc: Value = serde_json::from_slice(table).map_err(|e| format!("G4 table: {e}"))?;
+    if doc["schema"] != "railgun.g4.cache_table.v1" {
+        return Err(format!("G4 table schema {}", doc["schema"]));
     }
+    let probed: G4HostIdentity = serde_json::from_value(doc["identity"]["stack"].clone())
+        .map_err(|e| format!("G4 table has no live-stack identity (loaded firmware): {e}"))?;
+    let parsed: G4Table = serde_json::from_value(doc.clone()).map_err(|e| e.to_string())?;
+    if parsed.identity.arch != probed.arch {
+        return Err("G4 table arch differs from its stack".into());
+    }
+    let mut by_sha = BTreeMap::new();
+    for b in invocations {
+        let v: Value = serde_json::from_slice(b).map_err(|e| e.to_string())?;
+        by_sha.insert(hex(&Sha256::digest(b)), v);
+    }
+    let mut ran: BTreeMap<(String, String), Ran> = BTreeMap::new();
+    let merged = doc["merged_from"]
+        .as_array()
+        .ok_or("G4 table has no merged_from")?;
+    for m in merged {
+        let sha = m["sha256"]
+            .as_str()
+            .ok_or("merged_from entry without sha256")?;
+        let inv = by_sha
+            .get(sha)
+            .ok_or_else(|| format!("merged_from invocation {sha} is not pinned"))?;
+        if inv["schema"] != "railgun.g4.receipt.v1" || inv["row"]["row"] != m["row"] {
+            return Err(format!("invocation {sha}: schema or row mismatch"));
+        }
+        let stack: G4HostIdentity = serde_json::from_value(inv["identity"]["stack"].clone())
+            .map_err(|e| format!("invocation {sha} has no live-stack identity: {e}"))?;
+        if stack != probed {
+            return Err(format!("invocation {sha} ran under another stack"));
+        }
+        let row = m["row"].as_str().unwrap_or_default();
+        let rungs = inv["row"]["rungs"]
+            .as_array()
+            .ok_or("invocation without rungs")?;
+        for r in rungs {
+            let rung = r["rung"].as_str().unwrap_or_default();
+            let dwords = r["emits_dwords"]
+                .as_array()
+                .ok_or_else(|| format!("invocation {sha}: {rung} without emits_dwords"))?
+                .iter()
+                .map(|d| {
+                    u32::from_str_radix(d.as_str().unwrap_or("x"), 16).map_err(|e| e.to_string())
+                })
+                .collect::<Result<Vec<_>, _>>()?;
+            let entry = Ran {
+                trials: r["trials"].as_u64().ok_or("rung without trials")?,
+                stale: r["stale_trials"]
+                    .as_u64()
+                    .ok_or("rung without stale_trials")?,
+                invocation: sha.to_owned(),
+                started: inv["identity"]["started_at"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .to_owned(),
+                dwords,
+            };
+            if ran
+                .insert((row.to_owned(), rung.to_owned()), entry)
+                .is_some()
+            {
+                return Err(format!("{row}@{rung} ran in two invocations"));
+            }
+        }
+    }
+    for row in &parsed.rows {
+        for t in &row.trials {
+            let got = ran
+                .get(&(row.row.clone(), t.rung.clone()))
+                .map(|g| (g.trials, g.stale));
+            if got != Some((t.trials, t.stale_trials)) {
+                return Err(format!(
+                    "{}@{}: table counts are not its invocation's",
+                    row.row, t.rung
+                ));
+            }
+        }
+    }
+    let mut evidence = Vec::new();
+    let mut rung_dwords = BTreeMap::new();
+    for (row, rung, control) in BACKING {
+        let a = ran
+            .get(&(row.to_owned(), rung.to_owned()))
+            .ok_or_else(|| format!("{row}@{rung} was not run"))?;
+        if a.stale != 0 || a.trials < G4_MIN_TRIALS {
+            return Err(format!(
+                "{row}@{rung}: {} stale in {} trials",
+                a.stale, a.trials
+            ));
+        }
+        let c = ran
+            .get(&(row.to_owned(), control.to_owned()))
+            .ok_or_else(|| format!("{row}: discriminating control {control} was not run"))?;
+        if c.stale == 0 {
+            return Err(format!(
+                "{row}: control {control} was not stale ({} trials)",
+                c.trials
+            ));
+        }
+        evidence.push(format!(
+            "{row}@{rung}: {} trials, 0 stale (invocation {}, {}); control {control}: {}/{} stale (invocation {})",
+            a.trials, a.invocation, a.started, c.stale, c.trials, c.invocation
+        ));
+        rung_dwords.insert(rung.to_owned(), a.dwords.clone());
+    }
+    Ok(Authenticated {
+        sha256: pin.to_owned(),
+        probed,
+        table: parsed,
+        evidence,
+        rung_dwords,
+    })
+}
+
+/// The pinned gfx1100 table, authenticated.
+pub fn pinned_gfx1100() -> Result<Authenticated, String> {
+    authenticate(
+        GFX1100_TABLE,
+        G4_GFX1100_SHA256,
+        GFX1100_SIG,
+        ALLOWED_SIGNERS,
+        GFX1100_INVOCATIONS,
+    )
+}
+
+/// A FRESH copy of `bare` (the unreceipted gfx1100 table) with the pinned
+/// receipts attached, after authentication and the live-stack check. Only
+/// a verified `Ok(4)` yields it; a partial or failed attach is discarded.
+fn attached_gfx1100(
+    bare: &CacheTable,
+    host: &G4HostIdentity,
+) -> Result<(CacheTable, G4Attach), String> {
+    if bare.arch != "gfx1100" || bare.rows.iter().any(|r| r.g4_receipt.is_some()) {
+        return Err("the base table must be gfx1100's unreceipted table".into());
+    }
+    let auth = pinned_gfx1100()?;
+    let differ = host.mismatches(&auth.probed);
+    if !differ.is_empty() {
+        return Err(format!(
+            "live stack is not the G4 probe stack: {}",
+            differ.join("; ")
+        ));
+    }
+    let mut fresh = bare.clone();
+    let source = format!("railgun/receipts/g4/gfx1100 sha256={}", auth.sha256);
+    let rows = fresh.attach_receipts(&auth.table, &source, G4_MIN_TRIALS)?;
+    if rows != 4 || fresh.rows.len() != 4 {
+        return Err(format!(
+            "pinned G4 table backs {rows}/{} rows",
+            fresh.rows.len()
+        ));
+    }
+    let attach = G4Attach {
+        table_sha256: auth.sha256,
+        signer: PRINCIPAL.to_owned(),
+        rows,
+        host: host.clone(),
+        evidence: auth.evidence,
+        rung_dwords: auth.rung_dwords,
+        domain_resources: 0,
+    };
+    Ok((fresh, attach))
 }
 
 /// Plan `program` under the unreceipted table `bare` with the pinned G4
-/// receipts, admitted only for a **full dependent trace**: the receipted
-/// strict plan must equal the [`RowPolicy::TierD`] (Redline-equivalent) plan
-/// boundary by boundary (visibility and edges, hence the emitted op stream),
-/// in one segment, with a RAW edge at every non-entry boundary and every one
-/// of them `WaitIdle + InterNode`. A bare pre-writer `WaitIdle` orders but
-/// does not invalidate, so a plan with any boundary decided without a RAW
-/// edge is outside what the receipt admits. Any refusal (arch, digest,
-/// signature, host identity, plan shape) returns the
-/// [`RowPolicy::UnreceiptedSystem`] plan and the reason.
+/// receipts. Admitted only when:
+/// * the table authenticates and `host` is its probe stack ([`authenticate`]);
+/// * every mutable hazard resource (on an edge, or written by a node) is
+///   `HipMallocDeviceLocal` by `backing`;
+/// * the plan is a **full dependent trace**: equal to the
+///   [`RowPolicy::TierD`] (Redline-equivalent) plan boundary by boundary
+///   (visibility, edges, op stream), one segment, a RAW edge and
+///   `WaitIdle + InterNode` at every non-entry boundary. A bare pre-writer
+///   `WaitIdle` orders but does not invalidate, so no boundary may be
+///   decided without a RAW edge.
+///
+/// Otherwise the [`RowPolicy::UnreceiptedSystem`] plan of `bare` and the
+/// reason; the receipted table is never published.
 pub fn plan_with_pinned_g4(
     program: &KernelProgram,
     bare: &CacheTable,
     host: &G4HostIdentity,
+    backing: &dyn Fn(&Binding) -> G4Backing,
 ) -> (Pm4Plan, Result<G4Attach, String>) {
     let strict = || plan(program, bare, RowPolicy::UnreceiptedSystem);
-    if bare.rows.iter().any(|r| r.g4_receipt.is_some()) || bare.arch != program.arch {
-        return (
-            strict(),
-            Err("the base table must be the program arch's unreceipted table".into()),
-        );
+    if bare.arch != program.arch {
+        return (strict(), Err("table arch is not the program arch".into()));
     }
-    let mut receipted = bare.clone();
-    let attach = match receipted.attach_pinned_g4(host) {
+    let (receipted, mut attach) = match attached_gfx1100(bare, host) {
         Ok(a) => a,
         Err(e) => return (strict(), Err(e)),
     };
+    let tier_d = plan(program, bare, RowPolicy::TierD);
+    let mut hazard: BTreeSet<usize> = tier_d
+        .boundaries
+        .iter()
+        .flat_map(|b| b.edges.iter().map(|e| e.resource as usize))
+        .collect();
+    for node in &program.nodes {
+        hazard.extend(
+            node.effects
+                .iter()
+                .filter(|e| e.writes())
+                .map(|e| e.resource.0 as usize),
+        );
+    }
+    for &r in &hazard {
+        let Some(binding) = program.resources.get(r) else {
+            return (strict(), Err(format!("resource {r} has no binding")));
+        };
+        if let G4Backing::Other(why) = backing(binding) {
+            return (
+                strict(),
+                Err(format!(
+                    "resource {r} ({:#x}+{}) is outside the G4 domain: {why}",
+                    binding.base, binding.bytes
+                )),
+            );
+        }
+    }
+    attach.domain_resources = hazard.len();
     let candidate = plan(program, &receipted, RowPolicy::UnreceiptedSystem);
-    match full_dependent_trace(&candidate, &plan(program, bare, RowPolicy::TierD)) {
+    match full_dependent_trace(&candidate, &tier_d) {
         Ok(()) => (candidate, Ok(attach)),
         Err(e) => (strict(), Err(format!("G4 attach refused: {e}"))),
     }
@@ -251,16 +512,25 @@ fn full_dependent_trace(candidate: &Pm4Plan, tier_d: &Pm4Plan) -> Result<(), Str
     Ok(())
 }
 
-/// `table` hashes to the pin and `armored` is a valid SSHSIG over it by the
-/// `allowed` signer in the `railgun-g4` namespace.
-fn verify_pinned(table: &[u8], armored: &str, allowed: &str) -> Result<(), String> {
+/// The base64 SHA-256 of the trust-root key (`ssh-keygen -l`), pinned
+/// independently of the compiled `allowed_signers` file.
+const SIGNER_KEY_SHA256_B64: &str = "sO7Ea7CF6roq9V0WVEj72/XgAtBCKNOXwCNrEc+c+do";
+
+/// `table` hashes to `pin` and `armored` is a valid SSHSIG over exactly
+/// those bytes by the pinned signer key in the `railgun-g4` namespace.
+fn verify_signed(table: &[u8], pin: &str, armored: &str, allowed: &str) -> Result<(), String> {
     let digest = hex(&Sha256::digest(table));
-    if digest != G4_GFX1100_SHA256 {
-        return Err(format!(
-            "G4 table sha256 {digest} is not the pin {G4_GFX1100_SHA256}"
-        ));
+    if digest != pin {
+        return Err(format!("G4 table sha256 {digest} is not the pin {pin}"));
     }
     let signer_key = allowed_key(allowed)?;
+    let fingerprint =
+        base64::engine::general_purpose::STANDARD_NO_PAD.encode(Sha256::digest(&signer_key));
+    if fingerprint != SIGNER_KEY_SHA256_B64 {
+        return Err(format!(
+            "allowed_signers key SHA256:{fingerprint} is not the trust root"
+        ));
+    }
     let sig = sshsig_blob(armored)?;
     let mut r = Reader(&sig);
     if r.take(6)? != b"SSHSIG" || r.u32()? != 1 {

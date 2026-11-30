@@ -1038,6 +1038,9 @@ fn run() -> R<()> {
         "amdgpu_module_version": driver, "rocm_version": rocm, "kernel": kernel_release,
         "rocr_visible_devices": std::env::var("ROCR_VISIBLE_DEVICES").ok(),
         "git_commit": std::env::var("G4_GIT_COMMIT").ok(), "started_at": started_at,
+        // The live stack the attach compares (`railgun::g4::G4HostIdentity`):
+        // loaded CP/MEC/MES/RLC firmware, PCI ids, queue-mode settings.
+        "stack": railgun::g4::G4HostIdentity::read_live(&name, &bus)?,
     });
     let cells_per = (args.footprints.len() * args.layouts.len()) as u64;
     let per_cell =
@@ -1080,8 +1083,18 @@ fn run() -> R<()> {
                     }));
                 }
             }
+            // The exact packet dwords of the rung under test (normalized rung
+            // bytes: no addresses), compared by the owned-lowering attach.
+            let mut emitted = Cmd::new(family);
+            emitted.rung(rung);
+            let emits_dwords: Vec<String> = emitted
+                .bytes()
+                .chunks_exact(4)
+                .map(|d| format!("{:08x}", u32::from_le_bytes(d.try_into().unwrap())))
+                .collect();
             rungs_out.push(json!({
-                "rung": rung.name(), "emits": rung.describe(family), "trials": totals.trials,
+                "rung": rung.name(), "emits": rung.describe(family), "emits_dwords": emits_dwords,
+                "trials": totals.trials,
                 "stale_trials": totals.stale_trials, "stale": totals.stale_trials > 0,
                 "words": {"old": totals.words[OLD], "future": totals.words[FUTURE], "first_writer": totals.words[FIRSTV],
                           "other": totals.words[OTHER], "checked": totals.words[CHECKED]},

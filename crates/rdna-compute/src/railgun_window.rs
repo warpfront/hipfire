@@ -561,14 +561,17 @@ impl Gpu {
     }
 
     /// The owned plan of `program` on exact gfx1100 with the pinned G4 table
-    /// attached ([`railgun::g4::plan_with_pinned_g4`]): this device's live
-    /// identity (by PCI address) must be the probe's, and the plan must be a
-    /// full dependent trace equal to the `TierD` plan. Otherwise the strict
-    /// `UnreceiptedSystem` plan and the refusal reason. Opt-in: no product
-    /// path calls it.
+    /// attached ([`railgun::g4::plan_with_pinned_g4`]): the table must
+    /// authenticate, this device's live stack (read by PCI address) must be
+    /// the probe's, `backing` (the caller's allocation ledger) must place
+    /// every mutable hazard resource in local `hipMalloc` VRAM, and the plan
+    /// must be a full dependent trace equal to the `TierD` plan. Otherwise
+    /// the strict `UnreceiptedSystem` plan and the refusal reason. Opt-in:
+    /// no product path calls it.
     pub fn railgun_plan_with_pinned_g4(
         &self,
         program: &KernelProgram,
+        backing: &dyn Fn(&railgun::Binding) -> railgun::g4::G4Backing,
     ) -> Result<(Pm4Plan, Result<railgun::g4::G4Attach, String>), String> {
         let table = railgun::plan::CacheTable::for_arch(&program.arch)
             .ok_or_else(|| format!("railgun has no cache table for {}", program.arch))?;
@@ -576,7 +579,7 @@ impl Gpu {
             .railgun_device_pci_address()
             .and_then(|bus| railgun::g4::G4HostIdentity::read_live(&self.arch, &bus));
         Ok(match host {
-            Ok(host) => railgun::g4::plan_with_pinned_g4(program, &table, &host),
+            Ok(host) => railgun::g4::plan_with_pinned_g4(program, &table, &host, backing),
             Err(e) => (
                 railgun::plan::plan(program, &table, railgun::plan::RowPolicy::UnreceiptedSystem),
                 Err(format!("live G4 host identity: {e}")),
