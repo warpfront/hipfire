@@ -1301,6 +1301,11 @@ required-features = ["lab"]
 name = "mq6_railgun_oracle"
 required-features = ["lab"]
 
+# I2 / D1: exact gfx1151 RAW/WAR/WAW eager oracle (no executor); `--features lab`.
+[[example]]
+name = "railgun_gfx1151_owned"
+required-features = ["lab"]
+
 [[example]]
 name = "bench_vit_gemm_shapes"
 required-features = ["lab"]
