@@ -13,8 +13,8 @@
 //!
 //! # Binding
 //!
-//! [`Gpu::inkling2_mix_pm_bind`] (lab, default off; `hipfire-arch-inkling2` calls it once at model load when the
-//! developer variable `HIPFIRE_INKLING2_MIX_PM` is on) registers every object through
+//! [`Gpu::inkling2_mix_pm_bind`] (default on exact gfx1151; `hipfire-arch-inkling2` calls it once at model load
+//! unless the developer variable `HIPFIRE_INKLING2_MIX_PM=0` kills it; an explicit `=1` off gfx1151 is refused) registers every object through
 //! [`Gpu::railgun_register_pinned_object`]: the receipt is admitted against the object's bytes and the pin, the
 //! module is loaded, and the loaded symbol owner is proven to be exactly those bytes. The result is an immutable
 //! [`Binding`] (exact `gfx1151`, 11 digests); nothing mutates it afterwards and there is no per-kernel flag.
@@ -264,8 +264,19 @@ pub(crate) mod shape {
 pub const ARCH: &str = "gfx1151";
 /// The only row width the twin supports (`n_embd`).
 pub const N_EMBD: usize = pm::N_EMBD as usize;
-/// Developer variable (default off) the Inkling-2 loader reads once at load.
+/// Developer variable the Inkling-2 loader reads once at load: the kill switch of the exact-gfx1151 default
+/// (`=0` leaves the family unbound and hipcc runs; unset or `=1` binds on gfx1151).
 pub const ENV: &str = "HIPFIRE_INKLING2_MIX_PM";
+
+/// Whether a load binds the family: `arch` is the device arch, `var` the once-read variable (`Some(true)` for
+/// `=1`, `Some(false)` for `=0`, `None` for unset; the loader refuses any other spelling). Unset binds only on exact
+/// [`ARCH`]; an explicit `=1` always attempts the bind, which [`Gpu::inkling2_mix_pm_bind`] refuses off [`ARCH`].
+pub fn load_binds(arch: &str, var: Option<bool>) -> bool {
+    match var {
+        Some(v) => v,
+        None => arch == ARCH,
+    }
+}
 
 /// One embedded, pinned object of the family.
 pub struct PinnedMixObject {
@@ -577,7 +588,7 @@ fn refuse<T>(what: String) -> HipResult<T> {
 }
 
 impl Gpu {
-    /// Bind the certified gfx1151 mix family for this load (lab, default off; see the module docs): every object is
+    /// Bind the certified gfx1151 mix family for this load (default on exact gfx1151, `=0` kill; see the module docs): every object is
     /// registered through [`Gpu::railgun_register_pinned_object`] (receipt admitted against the bytes and the pin,
     /// loaded symbol owner proven). Idempotent for the same objects; refused off exact `gfx1151`, inside plan
     /// mode, or on any digest/receipt/ABI mismatch, with nothing bound.
@@ -1156,6 +1167,21 @@ mod tests {
         );
         // Wrong architecture.
         assert!(PinnedReceipt::admit(o.module, "gfx1100", o.image, o.sha256, o.receipt).is_err());
+    }
+
+    #[test]
+    fn the_load_default_binds_on_exact_gfx1151_only_and_zero_is_the_kill() {
+        assert!(load_binds("gfx1151", None));
+        assert!(load_binds("gfx1151", Some(true)));
+        assert!(!load_binds("gfx1151", Some(false)));
+        for arch in ["gfx1100", "gfx1201", "gfx1150", "gfx1151x", "gfx900", ""] {
+            assert!(!load_binds(arch, None), "{arch}: nothing binds by default");
+            assert!(!load_binds(arch, Some(false)), "{arch}: =0");
+            assert!(
+                load_binds(arch, Some(true)),
+                "{arch}: =1 still attempts, and bind refuses"
+            );
+        }
     }
 
     #[test]

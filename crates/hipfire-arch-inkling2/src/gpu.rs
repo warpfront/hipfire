@@ -1978,13 +1978,22 @@ pub fn upload(
     max_seq: usize,
     kv_codec: Inkling2KvCodec,
 ) -> Result<(Inkling2GpuWeights, Inkling2GpuState), String> {
-    // Lab, default off: bind the certified gfx1151 mix/norm/rotate PM family for this load. The developer
-    // variable is read once here (the process snapshot) and the binding is immutable afterwards.
-    if hipfire_config::developer_bool(rdna_compute::inkling2_mix_pm::ENV, false) {
+    // Default on exact gfx1151 (`HIPFIRE_INKLING2_MIX_PM=0` is the kill): bind the certified mix/norm/rotate PM
+    // family for this load. The developer variable is read once here (the process snapshot) and the binding is
+    // immutable afterwards; an explicit `=1` off gfx1151 is refused by the bind. Any spelling other than `0`/`1`
+    // is refused, so a mistyped kill (`off`, `false`) cannot silently leave the family bound.
+    let mix_pm_env = rdna_compute::inkling2_mix_pm::ENV;
+    let mix_pm_var = match hipfire_config::developer_var(mix_pm_env).as_deref() {
+        Ok("1") => Some(true),
+        Ok("0") => Some(false),
+        Ok(other) => return Err(format!("{mix_pm_env}={other:?}: expected 0 (kill) or 1")),
+        Err(_) => None,
+    };
+    if rdna_compute::inkling2_mix_pm::load_binds(&gpu.arch, mix_pm_var) {
         gpu.inkling2_mix_pm_bind()?;
         let d = gpu.inkling2_mix_pm_digests();
         eprintln!(
-            "  inkling2 mix PM (lab {}): bound {} objects on {}, loaded owners proven: {}",
+            "  inkling2 mix PM ({}): bound {} objects on {}, loaded owners proven: {}",
             rdna_compute::inkling2_mix_pm::ENV,
             d.len(),
             gpu.arch,
