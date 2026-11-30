@@ -353,8 +353,22 @@ impl Driver {
                     "engine mesh quarantined; process restart required: {reason}"
                 ));
             }
-            self.settle_terminals(sched, m, runner, gpus, stdout)?;
-            self.arrivals(sched, m, stdout, inbox)?;
+            let window_lane_committed = self.settle_terminals(sched, m, runner, gpus, stdout)?;
+            let admitted = self.arrivals(sched, m, stdout, inbox)?;
+            // A client can refill the freed slot as soon as it reads `done`.
+            // Give it one inbox wait before the next long DFlash2 window.
+            if window_lane_committed
+                && !admitted
+                && sched.inbox.is_empty()
+                && sched.active_count() < sched.max_batch
+                && self.core.waits_for_refill()
+                && m.speculator.as_ref().is_some_and(|d| d.name() == "dflash2")
+            {
+                if let Ok(msg) = inbox.recv_timeout(Duration::from_millis(1)) {
+                    inbox.push_front(msg);
+                    self.arrivals(sched, m, stdout, inbox)?;
+                }
+            }
             if sched.active_count() == 0 && sched.inbox.is_empty() {
                 return Ok(());
             }
@@ -684,7 +698,8 @@ impl Driver {
         runner: &mut MeshRunner,
         gpus: &mut Gpus,
         stdout: &mut Stdout,
-    ) -> Result<(), String> {
+    ) -> Result<bool, String> {
+        let mut window_lane_committed = false;
         for idx in 0..sched.max_batch {
             let BatchLane::AwaitingClient(t) = &sched.lanes[idx] else {
                 continue;
@@ -833,8 +848,9 @@ impl Driver {
                 .commit_turn(tokenizer, &live.streamed, &mut m.asst_turn_cache);
             emit_generation_done_value(self.route, stdout, &done);
             batch_clear_terminal_at_generation(&key.id, key.attempt_id, admission);
+            window_lane_committed |= live.held == Some(Place::Lane) && live.spec.is_some();
         }
-        Ok(())
+        Ok(window_lane_committed)
     }
 
     /// A driver-level failure: every request it holds gets its terminal.

@@ -306,6 +306,11 @@ impl Scheduler {
         self.resident.is_none() && !self.held
     }
 
+    /// A new prompt can start before the next lane epoch; no prompt is ready.
+    pub(super) fn waits_for_refill(&self) -> bool {
+        self.takes_arrivals() && self.queue.is_empty() && self.lanes().next().is_some()
+    }
+
     /// The lane epoch that ends a tick.
     pub fn lanes_step(&mut self, b: &mut impl Batch) -> Vec<Ended> {
         let mut ended = Vec::new();
@@ -1461,14 +1466,17 @@ mod tests {
         b.spec = vec![0, 1, 2, 3];
         b.windows = true;
         let mut s = Scheduler::default();
+        assert!(!s.waits_for_refill(), "no peer is decoding");
         s.admit(0);
         s.admit(1);
         s.prompts(&mut b);
         // Both moved into their lanes: the resident state is free, so the
         // next arrivals prefill in this tick and stream with them.
         assert!(s.takes_arrivals());
+        assert!(s.waits_for_refill(), "the resident state is free");
         s.admit(2);
         s.admit(3);
+        assert!(!s.waits_for_refill(), "the newly queued prompts can run");
         s.prompts(&mut b);
         s.lanes_step(&mut b);
         assert_eq!(
@@ -1497,6 +1505,7 @@ mod tests {
         s.admit(0);
         s.prompts(&mut b);
         assert!(!s.takes_arrivals());
+        assert!(!s.waits_for_refill(), "the resident state is occupied");
     }
 
     #[test]
