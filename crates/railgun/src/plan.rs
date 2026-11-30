@@ -7,16 +7,16 @@
 //!
 //! Edges are derived from A1 effects at allocation granularity over the open
 //! queue epoch (§1.4 rules 1, 3, 5): between a node and every earlier node of
-//! its segment since the last completion wait. The gfx12 writer-side
-//! retained-vector-line hazard that Redline encodes by name
+//! its segment a boundary has not yet answered for ([`Retired`]: a wait
+//! answers WAR/WAW; RAW needs a wait followed by the row's acquire). The
+//! gfx12 writer-side retained-vector-line hazard that Redline encodes by name
 //! (`requires_gfx12_pre_dispatch_vmem_acquire`, `mq_rotate_x` and
 //! `fused_silu_mul_mq_rotate`) is the derived [`Hazard::WarPreWriter`] rule of
 //! §1.3: a VMEM store into an allocation that an earlier node of the same
 //! segment loaded through VMEM, with no system acquire in between.
 //!
 //! Each edge takes its row's visibility; a boundary emits the join of its
-//! uncovered edges. An edge is covered by an earlier boundary of the segment
-//! that already carries at least its visibility after the producer.
+//! uncovered edges.
 
 use std::collections::{BTreeMap, HashMap};
 
@@ -71,6 +71,61 @@ impl Visibility {
     /// `self` orders and invalidates at least what `need` asks for.
     pub fn covers(&self, need: &Self) -> bool {
         (self.wait_idle || !need.wait_idle) && self.acquire >= need.acquire
+    }
+}
+
+/// What the boundaries issued after an earlier node have done for it: a wait
+/// that retired it (ordering) and the strongest acquire at or after that wait
+/// (invalidation; a boundary lowers its wait before its acquire, and an
+/// acquire before the node completes invalidates nothing it wrote).
+///
+/// The planner and the plan guard both decide from this alone whether an
+/// earlier node still needs a boundary, so the two cannot drift.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Retired {
+    pub ordered: bool,
+    pub acquired: Rung,
+}
+
+impl Retired {
+    /// The state after one more `boundary`.
+    pub fn after(self, boundary: Visibility) -> Self {
+        let ordered = self.ordered || boundary.wait_idle;
+        Self {
+            ordered,
+            acquired: if ordered {
+                self.acquired.max(boundary.acquire)
+            } else {
+                Rung::None
+            },
+        }
+    }
+
+    /// The state of a node reached by two control paths: what both did.
+    pub fn meet(self, other: Self) -> Self {
+        Self {
+            ordered: self.ordered && other.ordered,
+            acquired: self.acquired.min(other.acquired),
+        }
+    }
+
+    /// An edge of `hazard` from this node, whose row is `need`, is already
+    /// answered. WAR and WAW only order the two accesses, so a wait answers
+    /// them. RAW (and the writer-side hazard) is about stale cache lines: a
+    /// wait makes the producer complete, not its data visible, so it is
+    /// answered only once an acquire of at least the row's rung followed that
+    /// wait.
+    pub fn discharges(self, hazard: Hazard, need: Visibility) -> bool {
+        match hazard {
+            Hazard::War | Hazard::Waw => self.ordered,
+            Hazard::Raw | Hazard::WarPreWriter => self.ordered && self.acquired >= need.acquire,
+        }
+    }
+
+    /// Nothing later can need a boundary for the node any more: it is
+    /// ordered and, if it `writes`, its RAW row (`raw`) is answered too.
+    pub fn settled(self, writes: bool, raw: Visibility) -> bool {
+        self.ordered && (!writes || self.discharges(Hazard::Raw, raw))
     }
 }
 
@@ -456,7 +511,18 @@ pub fn plan(program: &KernelProgram, table: &CacheTable, policy: RowPolicy) -> P
     let mut boundaries = Vec::with_capacity(n);
     let mut segments = Vec::new();
     let mut rows_used = BTreeMap::new();
-    let mut open: Vec<usize> = Vec::new();
+    // Nodes of the segment a later edge may still need a boundary for, with
+    // what the boundaries since have done for each ([`Retired`]): a node
+    // leaves once ordered and, if it writes, once its RAW row's acquire
+    // followed that wait.
+    let mut open: Vec<(usize, Retired)> = Vec::new();
+    let raw_need = visibility_of(Hazard::Raw);
+    let settled = |i: usize, r: Retired| {
+        r.settled(
+            program.nodes[i].effects.iter().any(|e| e.writes()),
+            raw_need,
+        )
+    };
     let mut last_vmem_load: HashMap<ResourceId, usize> = HashMap::new();
     // Boundary position (node index) of the latest system acquire in the
     // segment: readers before it are covered for WarPreWriter.
@@ -472,7 +538,7 @@ pub fn plan(program: &KernelProgram, table: &CacheTable, policy: RowPolicy) -> P
     // provide must not outlive the body. The epoch state at the body's
     // entry is kept and joined back at its end (a skipped body is treated as
     // executed: its own effects stay open).
-    let mut entry_state: Option<(Vec<usize>, HashMap<ResourceId, usize>, usize)> = None;
+    let mut entry_state: Option<(Vec<(usize, Retired)>, HashMap<ResourceId, usize>, usize)> = None;
     let mut open_group: Option<usize> = None;
     let group_plans: Vec<GroupPlan> = program
         .groups
@@ -497,9 +563,14 @@ pub fn plan(program: &KernelProgram, table: &CacheTable, policy: RowPolicy) -> P
     for (j, node) in program.nodes.iter().enumerate() {
         if skips.iter().any(|c| c.body.end == j) {
             if let Some((was_open, loads, system)) = entry_state.take() {
-                open.extend(was_open);
-                open.sort_unstable();
-                open.dedup();
+                // A node open on both paths keeps what both did for it.
+                for (i, r) in was_open {
+                    match open.iter_mut().find(|(o, _)| *o == i) {
+                        Some((_, now)) => *now = now.meet(r),
+                        None => open.push((i, r)),
+                    }
+                }
+                open.sort_unstable_by_key(|&(i, _)| i);
                 for (resource, i) in loads {
                     last_vmem_load.entry(resource).or_insert(i);
                 }
@@ -537,7 +608,7 @@ pub fn plan(program: &KernelProgram, table: &CacheTable, policy: RowPolicy) -> P
                     edges: Vec::new(),
                     split: false,
                 });
-                open.push(j);
+                open.push((j, Retired::default()));
                 note_loads(program, j, &mut last_vmem_load);
                 continue;
             }
@@ -546,7 +617,7 @@ pub fn plan(program: &KernelProgram, table: &CacheTable, policy: RowPolicy) -> P
         let Some(first) = segment_start else {
             segment_start = Some(j);
             open.clear();
-            open.push(j);
+            open.push((j, Retired::default()));
             last_vmem_load.clear();
             last_system = j;
             open_group = group_start;
@@ -571,18 +642,20 @@ pub fn plan(program: &KernelProgram, table: &CacheTable, policy: RowPolicy) -> P
         let mut edges = Vec::new();
         for m in consumers {
             for effect in &program.nodes[m].effects {
-                for &i in &open {
+                for &(i, retired) in &open {
                     for earlier in &program.nodes[i].effects {
                         if earlier.resource != effect.resource {
                             continue;
                         }
                         let mut push = |hazard| {
-                            edges.push(Edge {
-                                producer: i,
-                                consumer: m,
-                                hazard,
-                                resource: effect.resource.0,
-                            })
+                            if !retired.discharges(hazard, visibility_of(hazard)) {
+                                edges.push(Edge {
+                                    producer: i,
+                                    consumer: m,
+                                    hazard,
+                                    resource: effect.resource.0,
+                                })
+                            }
                         };
                         if earlier.writes() && effect.reads() {
                             push(Hazard::Raw);
@@ -621,10 +694,11 @@ pub fn plan(program: &KernelProgram, table: &CacheTable, policy: RowPolicy) -> P
         {
             *rows_used.entry(hazard).or_insert(0usize) += 1;
         }
-        if visibility.wait_idle {
-            open.clear();
+        for (_, r) in &mut open {
+            *r = r.after(visibility);
         }
-        open.push(j);
+        open.retain(|&(i, r)| !settled(i, r));
+        open.push((j, Retired::default()));
         if visibility.acquire == Rung::System {
             last_system = j;
         }
@@ -1055,6 +1129,63 @@ mod tests {
             .unwrap()
             .stale_trials = 5;
         assert!(t.attach_receipts(&stale, "p", M).is_err());
+    }
+
+    /// G4Soundness repro: on a gfx1100 table whose pre-writer row is a bare
+    /// `WaitIdle` (tier D, or every row G4-receipted under the strict
+    /// policy), n0 loads R and writes T, n1 reads T and writes A, n2 stores R
+    /// (a pre-writer-only boundary: a wait that invalidates nothing), n3
+    /// reads A. n1 is complete after n2's wait but its data is not visible
+    /// to n3 until an acquire: the RAW 1→3 needs a wait AND the RAW row's
+    /// acquire before n3.
+    #[test]
+    fn a_bare_wait_does_not_discharge_a_raw_writer() {
+        let (r, t, a) = (0x7000_0000u64, 0x7100_0000u64, 0x7200_0000u64);
+        let launches = vec![
+            launch(
+                &[(0, r), (8, t)],
+                16,
+                vec![ptr(0, &[VmemLoad]), ptr(8, &[VmemStore])],
+            ),
+            launch(
+                &[(0, t), (8, a)],
+                16,
+                vec![ptr(0, &[VmemLoad]), ptr(8, &[VmemStore])],
+            ),
+            launch(&[(8, r)], 16, vec![ptr(8, &[VmemStore])]),
+            launch(&[(0, a)], 16, vec![ptr(0, &[VmemLoad])]),
+        ];
+        let program = author("gfx1100", &launches);
+        let mut receipted = CacheTable::for_arch("gfx1100").unwrap();
+        for row in &mut receipted.rows {
+            row.g4_receipt = Some("receipt".into());
+        }
+        for (table, policy) in [
+            (CacheTable::for_arch("gfx1100").unwrap(), RowPolicy::TierD),
+            (receipted, RowPolicy::UnreceiptedSystem),
+        ] {
+            let p = plan(&program, &table, policy);
+            let bare_wait = Visibility {
+                wait_idle: true,
+                acquire: Rung::None,
+                pre_writer: true,
+            };
+            assert_eq!(p.boundaries[2].visibility, bare_wait, "{policy:?}");
+            let b = &p.boundaries[3];
+            assert!(
+                b.visibility.covers(&table.row(Hazard::Raw).visibility),
+                "{policy:?}: the read of A after a bare wait has {:?}",
+                b.visibility
+            );
+            assert_eq!(
+                b.edges
+                    .iter()
+                    .map(|e| (e.hazard, e.producer, e.resource))
+                    .collect::<Vec<_>>(),
+                [(Hazard::Raw, 1, program.nodes[3].effects[0].resource.0)],
+                "{policy:?}"
+            );
+        }
     }
 
     #[test]

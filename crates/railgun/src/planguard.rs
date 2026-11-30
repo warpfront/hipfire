@@ -13,19 +13,24 @@
 //! a plan below it.
 //!
 //! The derivation is independent of [`crate::plan::plan`]: a boundary is
-//! required before node `j` iff `j` shares a resource with a node issued since
-//! the last waiting boundary and at least one of the two effects writes it
-//! (RAW, WAR, WAW), or `j` stores into a resource an earlier node loaded
-//! through VMEM with no system acquire since (the gfx12 writer-side hazard).
+//! required before node `j` iff `j` shares a resource with an earlier node of
+//! the segment that the plan's boundaries have not yet answered for and at
+//! least one of the two effects writes it (RAW, WAR, WAW), or `j` stores
+//! into a resource an earlier node loaded through VMEM with no system acquire
+//! since (the gfx12 writer-side hazard).
 //! A required boundary must [`cover`](Visibility::covers) the arch
 //! [`CacheTable`] row of every hazard it answers. The table row is the floor
 //! whether or not a G4 receipt is attached: receipts never change a row's
 //! visibility, so a receipted tier-D plan and a strict plan both pass, and a
 //! plan below the row is refused. A stronger plan is always legal.
 //!
-//! "Since the last waiting boundary" is read off the plan under test (a
-//! boundary that waits retires everything before it); a dropped wait therefore
-//! keeps earlier writers open and shows up as a missing boundary later.
+//! "Answered" is read off the plan under test by the rule the planner uses
+//! ([`Retired`]): a waiting boundary answers the WAR and WAW edges of every
+//! node before it, but a RAW edge only once an acquire of at least the RAW
+//! row's rung follows that wait. A bare wait makes a writer complete, not its
+//! data visible, so a plan cannot trade the RAW acquire before a read for a
+//! wait earlier on; a dropped wait keeps earlier nodes open and shows up as a
+//! missing boundary later.
 //! The owned lowering refuses `CpSkip` bodies, so the derivation treats every
 //! body as executed, which is the stronger reading.
 
@@ -33,7 +38,7 @@ use std::collections::HashMap;
 use std::fmt;
 
 use crate::kernel::{KernelProgram, MemClass};
-use crate::plan::{CacheTable, Hazard, Pm4Plan, Rung, Visibility};
+use crate::plan::{CacheTable, Hazard, Pm4Plan, Retired, Rung, Visibility};
 use crate::ResourceId;
 
 /// Why a plan was refused. Raised before any device work.
@@ -128,8 +133,11 @@ pub fn check_plan_floor(
             boundaries: plan.boundaries.len(),
         });
     }
-    // Nodes issued since the last boundary of the plan that waits.
-    let mut open: Vec<usize> = Vec::new();
+    // Nodes a later edge may still need a boundary for, with what the plan's
+    // boundaries since have done for each (the same [`Retired`] rule as the
+    // planner, against the table rows).
+    let mut open: Vec<(usize, Retired)> = Vec::new();
+    let raw_need = table.row(Hazard::Raw).visibility;
     let mut last_vmem_load: HashMap<ResourceId, usize> = HashMap::new();
     // Node index of the latest system-acquire boundary (readers before it are
     // covered for the writer-side hazard).
@@ -145,7 +153,7 @@ pub fn check_plan_floor(
     for j in 0..n {
         let group_member = program.groups.iter().position(|g| g.nodes.contains(&j));
         if j == 0 {
-            open.push(0);
+            open.push((0, Retired::default()));
             open_group = group_member.filter(|&g| program.groups[g].nodes.start == 0);
             note_loads(0, &mut last_vmem_load);
             continue;
@@ -154,7 +162,7 @@ pub fn check_plan_floor(
         // boundary answers for every member (members run concurrently).
         if let (Some(g), Some(open_g)) = (group_member, open_group) {
             if g == open_g {
-                open.push(j);
+                open.push((j, Retired::default()));
                 note_loads(j, &mut last_vmem_load);
                 continue;
             }
@@ -167,20 +175,25 @@ pub fn check_plan_floor(
         let mut why: Vec<(Hazard, usize, u32)> = Vec::new();
         for m in consumers {
             for effect in &program.nodes[m].effects {
-                for &i in &open {
+                for &(i, retired) in &open {
                     for earlier in &program.nodes[i].effects {
                         if earlier.resource != effect.resource {
                             continue;
                         }
                         let resource = effect.resource.0;
+                        let mut push = |hazard: Hazard| {
+                            if !retired.discharges(hazard, table.row(hazard).visibility) {
+                                why.push((hazard, i, resource));
+                            }
+                        };
                         if earlier.writes() && effect.reads() {
-                            why.push((Hazard::Raw, i, resource));
+                            push(Hazard::Raw);
                         }
                         if earlier.reads() && effect.writes() {
-                            why.push((Hazard::War, i, resource));
+                            push(Hazard::War);
                         }
                         if earlier.writes() && effect.writes() {
-                            why.push((Hazard::Waw, i, resource));
+                            push(Hazard::Waw);
                         }
                     }
                 }
@@ -207,10 +220,16 @@ pub fn check_plan_floor(
                 actual,
             });
         }
-        if actual.wait_idle {
-            open.clear();
+        for (_, r) in &mut open {
+            *r = r.after(actual);
         }
-        open.push(j);
+        open.retain(|&(i, r)| {
+            !r.settled(
+                program.nodes[i].effects.iter().any(|e| e.writes()),
+                raw_need,
+            )
+        });
+        open.push((j, Retired::default()));
         if actual.acquire == Rung::System {
             last_system = j;
         }
@@ -380,6 +399,58 @@ mod tests {
             let pl = plan(&p, &table(arch), RowPolicy::TierD);
             assert!(pl.boundaries[1].visibility.is_empty());
             check_plan_floor(&p, &pl, &table(arch)).unwrap();
+        }
+    }
+
+    /// G4Soundness repro: n0 writes A, n1 is independent, n2 reads A. A bare
+    /// `WaitIdle` before n1 orders n0 but invalidates nothing, so dropping
+    /// the RAW boundary before n2 leaves the read stale. Refused on every
+    /// floor, receipted or not; the same plan with the read's boundary kept
+    /// is legal.
+    #[test]
+    fn a_bare_wait_does_not_stand_in_for_the_raw_acquire() {
+        for arch in ["gfx1200", "gfx1201", "gfx1100"] {
+            let launches = vec![
+                launch(&[(8, A)], 16, vec![ptr(8, &[VmemStore])]),
+                launch(
+                    &[(0, B), (8, C)],
+                    16,
+                    vec![ptr(0, &[VmemLoad]), ptr(8, &[VmemStore])],
+                ),
+                launch(&[(0, A)], 16, vec![ptr(0, &[VmemLoad])]),
+            ];
+            let p = author(arch, &launches);
+            let mut receipted = table(arch);
+            for row in &mut receipted.rows {
+                row.g4_receipt = Some("receipt".into());
+            }
+            for floor in [table(arch), receipted] {
+                let mut pl = plan(&p, &floor, RowPolicy::TierD);
+                assert!(pl.boundaries[1].visibility.is_empty(), "{arch}");
+                pl.boundaries[1].visibility = Visibility {
+                    wait_idle: true,
+                    acquire: Rung::None,
+                    pre_writer: false,
+                };
+                check_plan_floor(&p, &pl, &floor)
+                    .unwrap_or_else(|e| panic!("{arch}: a stronger plan is legal: {e}"));
+                pl.boundaries[2].visibility = Visibility::default();
+                match check_plan_floor(&p, &pl, &floor) {
+                    Err(PlanGuardError::Weaker {
+                        node: 2,
+                        hazards,
+                        required,
+                        ..
+                    }) => {
+                        assert_eq!(
+                            hazards,
+                            [(Hazard::Raw, 0, p.nodes[2].effects[0].resource.0)]
+                        );
+                        assert_eq!(required, floor.row(Hazard::Raw).visibility);
+                    }
+                    other => panic!("{arch}: {other:?}"),
+                }
+            }
         }
     }
 
