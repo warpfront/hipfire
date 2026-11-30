@@ -32,6 +32,8 @@ use crate::types::{
     TileImpl,
 };
 use hip_bridge::DeviceBuffer;
+use rdna_compute::gemv::Q8_0_DECODE_WIDE_MAX_K;
+use rdna_compute::prefill_invariant::FEW_ROW_ROUTE_ROWS;
 use rdna_compute::{DType, Gpu, GpuTensor};
 use std::sync::LazyLock;
 
@@ -96,11 +98,9 @@ fn need_projection_scratch(
 }
 
 /// Greedy EAGLE (`HIPFIRE_GEMMA4_EAGLE=1`) turns off the fusions that are not
-/// byte-identical to their unfused form and sends batched Q8 GEMMs to
-/// `gemm_q8_0_batched_f32_chunked` (decode GEMVs over the rows on gfx1151's
-/// few-row verify, else the scalar kernel), so batched verify and single-row
-/// decode share one arithmetic. The scalar kernel is decode's only for
-/// K > 1536; the Gemma 4 EAGLE targets (12B, 26B-A4B) have no smaller K.
+/// byte-identical to their unfused form and keeps batched Q8 projections in
+/// F32. On gfx1151, large-K prefill uses groups of decode-exact rows instead
+/// of the scalar GEMM. Small K retains the scalar prefill arithmetic.
 static EAGLE_STRICT: LazyLock<bool> = LazyLock::new(|| {
     hipfire_config::developer_var("HIPFIRE_GEMMA4_EAGLE")
         .ok()
@@ -183,9 +183,8 @@ fn rotate_x_mq_rows(
 /// Kernel ladder of [`gemm_rows`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Ladder {
-    /// gfx1151 Q8 takes the 4-warp 64x64 WMMA tile from 64 rows (the scalar
-    /// kernel under greedy EAGLE); every arch's other formats take their
-    /// batched GEMMs.
+    /// gfx1151 Q8 takes the 4-warp 64x64 WMMA tile from 64 rows outside
+    /// greedy EAGLE. Other formats take their batched GEMMs.
     Wide,
     /// Q8 takes the chunked GEMM at every row count; on gfx12 a prefill chunk
     /// of more than one row takes the residual WMMA GEMMs for MQ4/HFQ4. A
@@ -267,6 +266,20 @@ pub fn gemm_rows(
         DType::F32 => gpu
             .gemm_f32_batched(w.buf, x, y, w.m, w.k, rows)
             .map_err(hip),
+        // The narrow tile preserves the scalar GEMM's one FMA chain per lane.
+        // Small-K decode uses a different summation order.
+        DType::Q8_0
+            if strict
+                && gpu.arch_caps.is_gfx1151()
+                && rows > FEW_ROW_ROUTE_ROWS
+                && gpu.route_rows(rows) > gpu.few_row_limit()
+                && w.k > Q8_0_DECODE_WIDE_MAX_K
+                && w.k.is_multiple_of(64)
+                && (w.buf.buf.as_ptr() as usize).is_multiple_of(4) =>
+        {
+            gpu.gemv_q8_0_rows_exact(w.buf, x, y, w.m, w.k, rows)
+                .map_err(hip)
+        }
         DType::Q8_0 if strict => gpu
             .gemm_q8_0_batched_f32_chunked(w.buf, x, y, w.m, w.k, rows)
             .map_err(hip),
@@ -2951,6 +2964,57 @@ mod tests {
             lloyd_lut_e4m3: None,
             lloyd_lut_f16: None,
             lloyd_lut_c16: None,
+        }
+    }
+
+    #[test]
+    #[ignore = "needs gfx1151 and HIPFIRE_GEMMA4_EAGLE=1"]
+    fn strict_q8_prefill_matches_scalar_bits() {
+        let mut gpu = Gpu::init().unwrap();
+        assert!(gpu.arch_caps.is_gfx1151());
+        assert!(*EAGLE_STRICT, "set HIPFIRE_GEMMA4_EAGLE=1");
+        let ctx = DispatchCtx::new(&gpu);
+        const M: usize = 13;
+        let capacity = 65;
+        for k in [1536, 2816] {
+            let bytes: Vec<u8> = (0..M * (k / 32) * 34)
+                .map(|i| match i % 34 {
+                    0 => (i * 13) as u8,
+                    1 => 0x28,
+                    _ => (i * 7919 % 251) as u8,
+                })
+                .collect();
+            let xf: Vec<f32> = (0..capacity * k)
+                .map(|i| (i * 23 % 97) as f32 / 97.0 - 0.5)
+                .collect();
+            let w = gpu.upload_raw(&bytes, &[bytes.len()]).unwrap();
+            let x = gpu.upload_f32(&xf, &[capacity * k]).unwrap();
+            let scalar = gpu.zeros(&[capacity * M], DType::F32).unwrap();
+            let out = gpu.zeros(&[(capacity + 1) * M], DType::F32).unwrap();
+            for rows in [9, 15, 16, capacity] {
+                gpu.gemm_q8_0_batched(&w, &x, &scalar, M, k, rows).unwrap();
+                gemm_rows(
+                    &mut gpu,
+                    &ctx,
+                    &weight(&w, M, k),
+                    GemvInput::Raw(&x),
+                    &out,
+                    &x,
+                    None,
+                    rows,
+                    Ladder::Wide,
+                )
+                .unwrap();
+                let expected = gpu.download_f32(&scalar).unwrap();
+                let got = gpu.download_f32(&out).unwrap();
+                for (i, (&a, &b)) in expected.iter().zip(&got).take(rows * M).enumerate() {
+                    assert_eq!(a.to_bits(), b.to_bits(), "K={k} rows={rows} cell={i}");
+                }
+                assert!(got[rows * M..].iter().all(|v| v.to_bits() == 0));
+            }
+            for t in [w, x, scalar, out] {
+                gpu.free_tensor(t).unwrap();
+            }
         }
     }
 
