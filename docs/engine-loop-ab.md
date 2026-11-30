@@ -568,10 +568,12 @@ flock ~/.halo-gpu.lock python3 scripts/check-engine-fallback.py \
     --out ~/mesh-validation/HIPF-706/zero-fallback
 ```
 
-Add `--glimmer ~/.hipfire/models/muse-glimmer-30b.mq4` to run the reload
-regression in the same daemon. The probe records a fallback on `(x, 1)`,
-reloads with Glimmer, and reuses `(x, 1)` as a fixed-lane batch arrival.
-It requires two active lanes and no inherited fallback on either terminal.
+Add `--glimmer ~/.hipfire/models/muse-glimmer-30b.mq4` to check both
+reload cases in one daemon. Before each reload, a Qwen4 `done` for `(x, 1)`
+must carry the two fallback steps. The Glimmer completion must use two
+active lanes and have no fallback on either terminal. The cancel sends
+generate and abort together during peer decode. It must finish at zero
+tokens with no `commit_ready` or fallback, before the peer stops decoding.
 
 ## Coverage gaps
 

@@ -14,47 +14,96 @@ import engine_loop_ab as h
 DECLINE_STEPS = ["spec_to_ar", "engine_to_legacy"]
 
 
-def check_glimmer_reload(d, model):
-    """Seed the slot on Qwen4, then reuse (x, 1) as a Glimmer batch arrival."""
-    first = d.generate("x", h.greedy("Say yes.", 4, repeat_penalty=1.1, thinking_enabled=False))
-    if (first["type"] != "done" or first["done"].get("loop") != "legacy"
-            or [step["kind"] for step in first["done"].get("fallback", [])] != DECLINE_STEPS):
-        return [f"Qwen4 request did not take the required fallback: {first['done']}"]
+def wire_since(d, offset):
+    d.log.flush()
+    with Path(d.log.name).open() as wire:
+        wire.seek(offset)
+        return [json.loads(line) for line in wire]
 
+
+def reload_model(d, model, params):
     d.send({"type": "unload"})
     while (event := d.recv())["type"] not in ("unloaded", "error"):
         pass
     if event["type"] != "unloaded":
-        return [f"Qwen4 unload failed: {event}"]
-    ack = d.load(model, {"max_seq": 512, "continuous_batch_size": 2})
+        raise RuntimeError(f"unload failed: {event}")
+    return d.load(model, params)
+
+
+def cancel_during_peer(d, peer, request):
+    d.send({"type": "generate", "id": "other", "attempt_id": 1, **peer})
+    pending = {"other"}
+    tokens = 0
+    while pending:
+        row = d.recv()
+        kind, rid = row["type"], row.get("id")
+        if kind == "error":
+            raise RuntimeError(f"Glimmer batch failed: {row}")
+        if rid not in pending:
+            continue
+        if rid == "other" and kind in ("token", "reasoning"):
+            tokens += 1
+            if tokens == 2:
+                key = {"id": "x", "attempt_id": 1}
+                burst = ({"type": "generate", **key, **request}, {"type": "abort", **key})
+                # Send both frames together so the inbox sees the abort at admission.
+                d.p.stdin.write("".join(json.dumps(msg) + "\n" for msg in burst))
+                d.p.stdin.flush()
+                pending.add("x")
+        elif kind == "commit_ready":
+            d.send({"type": "commit", "id": rid, "attempt_id": 1})
+        elif kind == "done":
+            pending.remove(rid)
+
+
+def check_glimmer_reload(d, model, *, cancel):
+    """Reuse the Qwen4 fallback key on a Glimmer batch arrival after reload."""
+    start = d.log.tell()
+    d.generate("x", h.greedy("Say yes.", 4, repeat_penalty=1.1, thinking_enabled=False))
+    seeds = [row for row in wire_since(d, start) if row["type"] == "done"]
+    if (len(seeds) != 1 or (seeds[0].get("id"), seeds[0].get("attempt_id")) != ("x", 1)
+            or seeds[0].get("loop") != "legacy"
+            or [step["kind"] for step in seeds[0].get("fallback", [])] != DECLINE_STEPS):
+        return [f"Qwen4 seed (x, 1) did not take the required fallback: {seeds}"]
+
+    ack = reload_model(d, model, {"max_seq": 512, "continuous_batch_size": 2})
     if ack.get("arch") != "muse_glimmer" or ack.get("continuous_batch_capable") is not True:
         return [f"load did not stage Glimmer fixed lanes: {ack}"]
 
-    other = h.batch_req([{"role": "user", "content": h.COUNT}], 64)
+    start = d.log.tell()
+    peer = h.batch_req([{"role": "user", "content": h.COUNT}], 64)
     short = h.batch_req([{"role": "user", "content": "Name two planets."}], 4)
-    d.generate_many([("other", other, None)], after={"other": (2, "x", short)})
-
-    terminals = []
-    d.log.flush()
-    for line in Path(d.log.name).read_text().splitlines():
-        row = json.loads(line)
-        if row["type"] == "loaded":
-            terminals.clear()
-        elif row.get("id") == "x" and row["type"] in ("commit_ready", "done"):
-            terminals.append(row)
-    if [row["type"] for row in terminals] != ["commit_ready", "done"]:
+    if cancel:
+        cancel_during_peer(d, peer, short)
+    else:
+        d.generate_many([("other", peer, None)], after={"other": (2, "x", short)})
+    wire = wire_since(d, start)
+    reused = [row for row in wire if row.get("id") == "x"]
+    terminals = [row for row in reused if row["type"] in ("commit_ready", "done")]
+    if cancel:
+        if [row["type"] for row in reused] != ["gen_start", "aborted", "done"]:
+            return [f"Glimmer cancel did not finish before admission: {reused}"]
+        done = terminals[0]
+        count = done.get("completion_tokens")
+        if (done.get("finish_reason") != "aborted" or type(count) is not int or count != 0
+                or not any(row.get("id") == "other" and row["type"] in ("token", "reasoning")
+                           for row in wire[wire.index(done) + 1:])):
+            return [f"Glimmer reused key did not abort at zero during peer decode: {done}"]
+    elif [row["type"] for row in terminals] != ["commit_ready", "done"]:
         return [f"Glimmer reused key did not produce both terminals: {terminals}"]
+
     failures = []
     for row in terminals:
-        batch = row.get("continuous_batch") or {}
-        if (row.get("attempt_id") != 1 or row.get("loop") != "legacy"
-                or row.get("tokens") != 4 or batch.get("executed") is not True
-                or batch.get("max_active_lanes") != 2):
-            failures.append(f"Glimmer reused key did not finish in a two-lane batch: {row}")
+        if row.get("attempt_id") != 1 or row.get("loop") != "legacy":
+            failures.append(f"Glimmer terminal has the wrong attempt or loop: {row}")
+        if not cancel:
+            batch = row.get("continuous_batch") or {}
+            if row.get("tokens") != 4 or batch.get("executed") is not True or batch.get("max_active_lanes") != 2:
+                failures.append(f"Glimmer reused key did not finish in a two-lane batch: {row}")
         if "fallback" in row:
             failures.append(f"Glimmer {row['type']} inherited fallback: {row['fallback']}")
     if not failures:
-        print("Glimmer reload regression passed")
+        print(f"Glimmer reload {'pre-admission cancel' if cancel else 'completion'} passed")
     return failures
 
 
@@ -104,7 +153,10 @@ def main():
                        or not step["reason"].strip() for step in fallback):
                     failures.append("fallback step has an empty or missing reason")
         if args.glimmer and not failures:
-            failures.extend(check_glimmer_reload(d, os.path.expanduser(args.glimmer)))
+            model = os.path.expanduser(args.glimmer)
+            failures.extend(check_glimmer_reload(d, model, cancel=False))
+            reload_model(d, route["model"], route.get("load", {}))
+            failures.extend(check_glimmer_reload(d, model, cancel=True))
     finally:
         daemon_rc = d.close()
 
