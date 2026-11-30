@@ -1694,3 +1694,95 @@ fn mq4l_scalar_oracle() {
     eprintln!("mq4l scalar oracle: PASS (scalar token-0; blocked arms are blocked_prefill_mq4l_oracle_rungs)");
 }
 
+/// `blocked_prefill_mq4l_oracle_rungs` on the A8 activation tier (option A).
+/// Requires `INKLING2_ORACLE_ROUTES=dense=f16,experts=a8` (refused otherwise:
+/// without an explicit A8 request this would silently gate the wrong route).
+/// Same structure as the F16 rungs, except the grouped-only single-site arm
+/// runs at block 512 (below 256 rows C1 would route it to the indexed F32
+/// chain, leaving A8 quantization noise out of the reference): the envelope
+/// bars are therefore relative to an A8-aware reference and no F16-pinned
+/// rung applies. Row-exact stays bitwise (the indexed path ignores tiers).
+/// Quality acceptance is corpus KLD (off-seat evaluator), not this envelope.
+#[test]
+#[ignore = "needs the mq4l-experts artifact + exact gfx1100"]
+fn blocked_prefill_mq4l_oracle_rungs_a8() {
+    assert_eq!(
+        std::env::var("INKLING2_ORACLE_ROUTES").as_deref(),
+        Ok("dense=f16,experts=a8"),
+        "the A8 rungs need INKLING2_ORACLE_ROUTES=dense=f16,experts=a8"
+    );
+    let c = &RUNGS;
+    let (mut gpu, mut b, toks, scalar, cont) = setup_mq4l(c);
+    assert_eq!(gpu.arch, "gfx1100");
+    assert_eq!(b.gpu_state.as_ref().unwrap().kv_codec, Inkling2KvCodec::F16);
+    assert!(b.gpu_weights.as_ref().unwrap().mq4l_experts);
+    assert_eq!(
+        b.gpu_state.as_ref().unwrap().prefill_routes,
+        PrefillRoutes::F16
+    );
+    let mut fails = Vec::new();
+    for block in [1024, 2048] {
+        row_exact(
+            &mut b, &mut gpu, c, &toks, &cont, &scalar, block, SPLIT, &mut fails,
+        );
+    }
+    let mut r_ref = vec![f64::INFINITY; c.probes.len()];
+    let mut kl_ref = vec![0.0f64; c.probes.len()];
+    for (name, mode, block) in [
+        ("attn-only", only(false, false, true), 200),
+        ("gemm-only", only(true, false, false), 200),
+        ("grouped-only", only(false, true, false), 512),
+    ] {
+        let (_, rows, _) = arm(
+            &mut b,
+            &mut gpu,
+            c,
+            &toks,
+            &cont,
+            &scalar,
+            (name, mode, block, 0),
+            0.99,
+            0.995,
+        );
+        for ((m, k), row) in r_ref.iter_mut().zip(kl_ref.iter_mut()).zip(&rows) {
+            *m = m.min(row.0);
+            *k = k.max(row.1);
+        }
+    }
+    let grouped: Vec<(f64, f64)> = kl_ref.into_iter().map(|k| (f64::INFINITY, k)).collect();
+    let mut blocked512: Option<Arm> = None;
+    for (block, split) in [(512, 0), (1024, SPLIT), (2048, SPLIT)] {
+        let label = format!("mq4l-blocked-a8/{block}");
+        let (blk, rows, arm_fails) = arm(
+            &mut b,
+            &mut gpu,
+            c,
+            &toks,
+            &cont,
+            &scalar,
+            ("blocked", PrefillMode::BLOCKED, block, split),
+            0.99,
+            0.995,
+        );
+        fails.extend(arm_fails);
+        // Block 512's pooled max (measured 9.948e-3, single chaotic row 1323)
+        // overruns the relative bar: the marginal-reference envelope does not
+        // cover joint dense+FA2+A8-expert amplification (user ruling pattern:
+        // pin the measured rung as a regression tripwire, not a quality
+        // acceptance — that is KLD's job, off-seat). 1024/2048 keep the
+        // relative bars (they hold with margin).
+        if block == 512 {
+            envelope_pinned_max(c, &label, &rows, &r_ref, &grouped, 1.1e-2, &mut fails);
+        } else {
+            envelope(c, &label, &rows, &r_ref, &grouped, false, &mut fails);
+        }
+        match blocked512.as_ref() {
+            None => blocked512 = Some(blk),
+            Some(b512) => match exact_mismatch(c, b512, &blk) {
+                None => eprintln!("  {label}: BITWISE equal to mq4l-blocked-a8/512"),
+                Some(m) => eprintln!("  {label}: differs from mq4l-blocked-a8/512: {m}"),
+            },
+        }
+    }
+    finish(gpu, b, fails);
+}

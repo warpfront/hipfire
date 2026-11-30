@@ -8472,6 +8472,54 @@ pub fn grouped_mq4l_gemm_tier(
     ))
 }
 
+/// One grouped Lloyd routed-expert GEMM over an already prepared int8
+/// `block_i8_128` sidecar (option A; e.g. the fused Lloyd producer's rows) —
+/// the `grouped_qt44_gemm_prepared` analogue for qt52. `tier` must be A8
+/// (the only quantized Lloyd tier); the per-launch C16 codebook is the
+/// scalar loop's `experts[0]` LUT as packed i8 codes. Fail-closed on every
+/// other tier and on a missing codebook.
+#[allow(clippy::too_many_arguments)]
+pub fn grouped_mq4l_gemm_prepared(
+    gpu: &mut Gpu,
+    tier: PrefillActTier,
+    t: &GroupedMq4lTables<'_>,
+    xq: *mut std::ffi::c_void,
+    y_grouped: &GpuTensor,
+    m: usize,
+    k: usize,
+    x_row_div: usize,
+    m_total: usize,
+    x_src_rows: usize,
+    c16: Option<[u32; 4]>,
+) -> Result<(), DispatchError> {
+    if tier != PrefillActTier::A8 || !mq4l_grouped_tier_admitted(tier) {
+        return Err(grouped_refusal(
+            "grouped-mq4l-tier",
+            "lloyd-needs-f16-or-a8",
+        ));
+    }
+    let offsets = t
+        .expert_offsets
+        .ok_or_else(|| grouped_refusal("grouped-mq4l-a8", "missing expert offsets table"))?;
+    let hip = |result: hip_bridge::HipResult<()>| {
+        result.map_err(|error| DispatchError::Hip(error.to_string()))
+    };
+    hip(gpu.gemm_mq4g256v2l_moe_grouped_mmq_i8(
+        t.expert_weight_ptrs,
+        t.expert_tile_ids,
+        offsets,
+        t.sorted_slot_index,
+        xq,
+        y_grouped,
+        m,
+        k,
+        x_row_div,
+        m_total,
+        x_src_rows,
+        c16,
+    ))
+}
+
 /// Execute one grouped MoE layer: FP32 router linear and device-resident
 /// top-k, shared rotated input basis, routed experts on the indexed or the
 /// grouped core, the optional ungated shared expert, and the policy combine.

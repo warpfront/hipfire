@@ -57,7 +57,7 @@ use hipfire_dispatch::families::gemm::{GemmFamily, GemmParams};
 use hipfire_dispatch::families::gemv::WeightRef;
 use hipfire_dispatch::families::moe::{grouped_moe_m_total_bound, MOE_GROUPED_BLOCK_M};
 use hipfire_dispatch::pipeline::{
-    grouped_mq4l_gemm_tier, grouped_qt44_gemm_prepared,
+    grouped_mq4l_gemm_prepared, grouped_mq4l_gemm_tier, grouped_qt44_gemm_prepared,
     grouped_qt44_gemm_tier, mq4l_grouped_tier_admitted, run_uniform_moe_down_expanded,
     GroupedMq4lTables, GroupedQt44Tables, PrefillActTier,
 };
@@ -466,9 +466,118 @@ __global__ void ink_pf_rotate_lloyd_slots(
     x_out_b[base + 7] = v7 * s * signs2[d0 + 7];
 }
 
+// `ink_pf_rotate_awq_slots_i8` without the AWQ divide: per-slot FWHT256
+// rotation for Lloyd (qt52) experts, fused with `quantize_int8_mmq_ds128`.
+// The producer's final f32 values never leave registers; the sidecar layout
+// is byte-identical to the AWQ twin's (block_i8_128 record
+// (2*group + half) * n_slots + slot). Invalid expert ids zero the row, as in
+// the AWQ producer.
+extern "C" __launch_bounds__(32, 16)
+__global__ void ink_pf_rotate_lloyd_slots_i8(
+    const float* __restrict__ x_in,
+    block_i8_128* __restrict__ y,
+    const int* __restrict__ expert_ids,
+    const float* __restrict__ signs1,
+    const float* __restrict__ signs2,
+    int K, int n_exp, int top_k, int n_slots)
+{
+    const int tid = threadIdx.x;
+    const int groups_total = K / 256;
+    if (groups_total <= 0) return;
+    const unsigned bx = blockIdx.x;
+    const int slot = (int)(bx / (unsigned)groups_total);
+    const int group = (int)(bx - (unsigned)slot * (unsigned)groups_total);
+    const int expert_id = expert_ids[slot];
+    const float* __restrict__ xr = x_in + (long long)(slot / top_k) * K;
+    const int d0 = tid * 8;
+    const int base = group * 256 + d0;
+    float v0 = 0.0f, v1 = 0.0f, v2 = 0.0f, v3 = 0.0f, v4 = 0.0f, v5 = 0.0f, v6 = 0.0f, v7 = 0.0f;
+    // expert_id is wave-uniform; an invalid id leaves the zero row (zero block: d = 0, q = 0).
+    // Lloyd weights carry no AWQ sidecar: the slot row is its token's FWHT256 row, bitwise the
+    // scalar loop's `rotate_x_mq` rows.
+    if (expert_id >= 0 && expert_id < n_exp) {
+        v0 = xr[base    ] * signs1[d0    ];
+        v1 = xr[base + 1] * signs1[d0 + 1];
+        v2 = xr[base + 2] * signs1[d0 + 2];
+        v3 = xr[base + 3] * signs1[d0 + 3];
+        v4 = xr[base + 4] * signs1[d0 + 4];
+        v5 = xr[base + 5] * signs1[d0 + 5];
+        v6 = xr[base + 6] * signs1[d0 + 6];
+        v7 = xr[base + 7] * signs1[d0 + 7];
+        float t;
+        t = v0; v0 = v0 + v1; v1 = t - v1;
+        t = v2; v2 = v2 + v3; v3 = t - v3;
+        t = v4; v4 = v4 + v5; v5 = t - v5;
+        t = v6; v6 = v6 + v7; v7 = t - v7;
+        t = v0; v0 = v0 + v2; v2 = t - v2;
+        t = v1; v1 = v1 + v3; v3 = t - v3;
+        t = v4; v4 = v4 + v6; v6 = t - v6;
+        t = v5; v5 = v5 + v7; v7 = t - v7;
+        t = v0; v0 = v0 + v4; v4 = t - v4;
+        t = v1; v1 = v1 + v5; v5 = t - v5;
+        t = v2; v2 = v2 + v6; v6 = t - v6;
+        t = v3; v3 = v3 + v7; v7 = t - v7;
+        #define HBFLY(v, pat, str) do { \
+            float _p = __int_as_float(__builtin_amdgcn_ds_swizzle(__float_as_int(v), (pat))); \
+            if (tid & (str)) { (v) = _p - (v); } else { (v) = (v) + _p; } \
+        } while(0)
+        #define HBFLY8(pat, str) \
+            HBFLY(v0,pat,str); HBFLY(v1,pat,str); HBFLY(v2,pat,str); HBFLY(v3,pat,str); \
+            HBFLY(v4,pat,str); HBFLY(v5,pat,str); HBFLY(v6,pat,str); HBFLY(v7,pat,str)
+        HBFLY8(0x041F, 1);
+        HBFLY8(0x081F, 2);
+        HBFLY8(0x101F, 4);
+        HBFLY8(0x201F, 8);
+        HBFLY8(0x401F, 16);
+        #undef HBFLY8
+        #undef HBFLY
+        const float s = 0.0625f;
+        v0 = v0 * s * signs2[d0    ];
+        v1 = v1 * s * signs2[d0 + 1];
+        v2 = v2 * s * signs2[d0 + 2];
+        v3 = v3 * s * signs2[d0 + 3];
+        v4 = v4 * s * signs2[d0 + 4];
+        v5 = v5 * s * signs2[d0 + 5];
+        v6 = v6 * s * signs2[d0 + 6];
+        v7 = v7 * s * signs2[d0 + 7];
+    }
+    // block_i8_128 quantizer (block_i8_128_quant.hip contract): amax over the 16-lane
+    // half (max is order-free), d = RN(amax/127), q = clamp(rintf(RN(x/d)), +-127).
+    const float x[8] = {v0, v1, v2, v3, v4, v5, v6, v7};
+    float amax = fmaxf(fmaxf(fmaxf(fabsf(x[0]), fabsf(x[1])), fmaxf(fabsf(x[2]), fabsf(x[3]))),
+                       fmaxf(fmaxf(fabsf(x[4]), fabsf(x[5])), fmaxf(fabsf(x[6]), fabsf(x[7]))));
+    amax = fmaxf(amax, __shfl_xor(amax, 8, 32));
+    amax = fmaxf(amax, __shfl_xor(amax, 4, 32));
+    amax = fmaxf(amax, __shfl_xor(amax, 2, 32));
+    amax = fmaxf(amax, __shfl_xor(amax, 1, 32));
+    const bool zero = amax == 0.0f;
+    const float d = zero ? 0.0f : __fdiv_rn(amax, 127.0f);
+    int q[8];
+    int sq = 0;
+#pragma unroll
+    for (int e = 0; e < 8; ++e) {
+        const float qf = zero ? 0.0f : fminf(fmaxf(rintf(__fdiv_rn(x[e], d)), -127.0f), 127.0f);
+        q[e] = (int)qf;
+        sq += q[e];
+    }
+    sq += __shfl_xor(sq, 8, 32);
+    sq += __shfl_xor(sq, 4, 32);
+    sq += __shfl_xor(sq, 2, 32);
+    sq += __shfl_xor(sq, 1, 32);
+    const unsigned lo = ((unsigned)q[0] & 255u) | (((unsigned)q[2] & 255u) << 8)
+                      | (((unsigned)q[4] & 255u) << 16) | ((unsigned)q[6] << 24);
+    const unsigned hi = ((unsigned)q[1] & 255u) | (((unsigned)q[3] & 255u) << 8)
+                      | (((unsigned)q[5] & 255u) << 16) | ((unsigned)q[7] << 24);
+    block_i8_128* out = y + (long long)(2 * group + (tid >> 4)) * n_slots + slot;
+    const int j = tid & 15;
+    reinterpret_cast<uint2*>(out->qs)[j] = make_uint2(lo, hi);
+    if (j == 0) {
+        *reinterpret_cast<uint2*>(out) = make_uint2(__float_as_uint(d), (unsigned)sq);
+    }
+}
 "#;
 
-const PF_SYMBOLS: [&str; 7] = [
+const PF_SYMBOLS: [&str; 8] = [
     "ink_pf_gemv_f32_rows",
     "ink_pf_kv_commit_f16",
     "ink_pf_kv_commit_packed",
@@ -476,6 +585,7 @@ const PF_SYMBOLS: [&str; 7] = [
     "ink_pf_rotate_awq_slots",
     "ink_pf_rotate_awq_slots_i8",
     "ink_pf_rotate_lloyd_slots",
+    "ink_pf_rotate_lloyd_slots_i8",
 ];
 
 pub(crate) fn ensure_pf_kernels(gpu: &mut Gpu) -> Result<(), String> {
@@ -3967,6 +4077,11 @@ fn experts_rows_lloyd(
                     c.routes.experts
                 ));
             }
+            if c.routes.experts == PrefillActTier::A8 {
+                return experts_rows_lloyd_grouped_a8(
+                    gpu, c, layer, ar, ffn_normed, route, moe_raw,
+                );
+            }
             let m_total = grouped_moe_m_total_bound(slots, n_exp);
             let counts = ar.f32(gpu, n_exp, "moe_counts")?;
             let offsets = ar.f32(gpu, n_exp + 1, "moe_offsets")?;
@@ -4061,6 +4176,186 @@ fn experts_rows_lloyd(
             combine(gpu, cfg, ar, y_dn, Some(inv), topk_idx, topk_w, moe_raw, n)
         }
     }
+}
+
+/// Routed Lloyd experts over the block at the A8 tier (option A): the grouped
+/// i8-MMQ Lloyd core on the fused slot producer's `block_i8_128` rows.
+/// Same call skeleton as the F16 grouped arm (router top-k, scatter,
+/// grouped gate_up, SiTU, grouped down, rank-order combine) with integer
+/// activations throughout: the gate_up rows come from
+/// `ink_pf_rotate_lloyd_slots_i8` (per-slot FWHT, no AWQ divide, quantized
+/// in-register), the down rows from the F32 SiTU output rotated and
+/// re-quantized via the generic path. A8 on the expert input is a quality
+/// change (KLD-gated), not a numerics-bar change; the envelope gate for it is
+/// the small-block and blocked rungs, never a kernel-vs-scalar tolerance.
+#[allow(clippy::too_many_arguments)]
+fn experts_rows_lloyd_grouped_a8(
+    gpu: &mut Gpu,
+    c: &BlockCtx<'_>,
+    layer: &Inkling2GpuLayer,
+    ar: &mut Arena,
+    ffn_normed: T,
+    route: Route,
+    moe_raw: T,
+) -> Result<(), String> {
+    let cfg = c.cfg;
+    let n = c.rows;
+    let e = cfg.n_embd;
+    let inter = cfg.inter;
+    let phys = crate::weights::xts_down_dims(cfg).1;
+    let k_top = cfg.n_expert_used;
+    let n_exp = cfg.n_experts;
+    let slots = n * k_top;
+    let (topk_idx, topk_w) = (route.idx, route.w);
+    hip(
+        gpu.ffn_moe_router_topk_f32(&MoeRouterTopK {
+            kind: RouterKind::SigmoidBiasRenorm {
+                eps: INKLING2_ROUTE_EPS,
+                scale: cfg.route_scale,
+            },
+            logits: ar.get(route.logits),
+            correction_bias: layer.router_bias.as_ref(),
+            topk_indices: ar.get(topk_idx),
+            topk_weights: ar.get(topk_w),
+            rows: n,
+            n_experts: n_exp,
+            top_k: k_top,
+        }),
+        "router topk",
+    )?;
+    if !mq4l_grouped_tier_admitted(PrefillActTier::A8) {
+        return Err("inkling2 prefill: grouped Lloyd A8 refused on this device".into());
+    }
+    let m_total = grouped_moe_m_total_bound(slots, n_exp);
+    let counts = ar.f32(gpu, n_exp, "moe_counts")?;
+    let offsets = ar.f32(gpu, n_exp + 1, "moe_offsets")?;
+    let sorted = ar.f32(gpu, m_total, "moe_sorted")?;
+    let tiles = ar.f32(gpu, m_total / MOE_GROUPED_BLOCK_M, "moe_tiles")?;
+    let inv = ar.f32(gpu, slots, "moe_inv")?;
+    hip(
+        gpu.moe_scatter_fused_k8(
+            ar.get(topk_idx),
+            ar.get(counts),
+            ar.get(offsets),
+            ar.get(sorted),
+            ar.get(tiles),
+            ar.get(inv),
+            slots,
+            n_exp,
+            m_total,
+            MOE_GROUPED_BLOCK_M,
+        ),
+        "moe scatter",
+    )?;
+    let ptrs_gu = transient_expert_ptrs(gpu, ar, layer, true, "lloyd gu ptrs")?;
+    let y_gu = ar.push(view(&c.scratch.y_gu, 0, &[m_total * 2 * inter])?);
+    let gu_tables = GroupedMq4lTables {
+        expert_weight_ptrs: ar.get(ptrs_gu),
+        expert_tile_ids: ar.get(tiles),
+        sorted_slot_index: ar.get(sorted),
+        expert_offsets: Some(ar.get(offsets)),
+    };
+    let c16_gu = layer.experts[0].gate_up.lloyd_lut_c16.ok_or_else(|| {
+        "inkling2 prefill: Lloyd gate_up arrived with no lloyd_lut_c16 (missing <weight>.lloyd_levels.weight sidecar?)".to_string()
+    })?;
+    let reservation = hip(gpu.reserve_int8_mmq(e, slots), "int8 reserve gu")?;
+    {
+        let (s1, s2) = mq_signs_ptrs(gpu)?;
+        let mut b = KernargBlob::new();
+        b.push_ptr(ptr(ar.get(ffn_normed)));
+        b.push_ptr(reservation.ptr() as *const c_void);
+        b.push_ptr(ptr(ar.get(topk_idx)));
+        b.push_ptr(s1);
+        b.push_ptr(s2);
+        b.push_i32(e as i32);
+        b.push_i32(n_exp as i32);
+        b.push_i32(k_top as i32);
+        b.push_i32(slots as i32);
+        launch(
+            gpu,
+            "ink_pf_rotate_lloyd_slots_i8",
+            [grid_u32((e / 256) * slots, "lloyd slots i8")?, 1, 1],
+            [32, 1, 1],
+            0,
+            b,
+        )?;
+    }
+    let prepared = Int8MmqPrepared::from_reservation(reservation);
+    let xq_gu = hip(
+        gpu.int8_mmq_prepared_ptr(&prepared, e, slots),
+        "int8 prepared gu",
+    )?;
+    grouped_mq4l_gemm_prepared(
+        gpu,
+        PrefillActTier::A8,
+        &gu_tables,
+        xq_gu,
+        ar.get(y_gu),
+        2 * inter,
+        e,
+        1,
+        m_total,
+        slots,
+        Some(c16_gu),
+    )
+    .map_err(|e2| format!("inkling2 prefill: grouped Lloyd A8 gate_up: {e2}"))?;
+    let situ = FfnActivation::Situ {
+        gate_beta: cfg.situ_beta,
+        value_beta: cfg.situ_linear_beta,
+    };
+    let y_dn = ar.push(view(&c.scratch.y_dn, 0, &[m_total * e])?);
+    let act = ar.f32(gpu, slots * phys, "lloyd_act")?;
+    hip(
+        gpu.ffn_activation_grouped_f32(&FfnActivationGrouped {
+            activation: situ,
+            y_grouped: ar.get(y_gu),
+            sorted_slot_index: ar.get(sorted),
+            expert_tile_ids: ar.get(tiles),
+            out: ar.get(act),
+            m_total,
+            block_m: MOE_GROUPED_BLOCK_M,
+            logical_n: inter,
+            phys_n: phys,
+            round_inputs: false,
+            round_output: false,
+            awq_table: None,
+            n_experts: n_exp,
+        }),
+        "grouped situ",
+    )?;
+    let rot = ar.f32(gpu, slots * phys, "lloyd_rot")?;
+    hip(
+        gpu.rotate_x_mq_batched(ar.get(act), ar.get(rot), phys, slots),
+        "act rotate",
+    )?;
+    gpu.scratch
+        .invalidate_x_caches_for(ar.get(rot).buf.as_ptr());
+    let xq_dn = hip(gpu.ensure_int8_mmq_x(ar.get(rot), slots, phys), "int8 down")?;
+    let ptrs_dn = transient_expert_ptrs(gpu, ar, layer, false, "lloyd dn ptrs")?;
+    let dn_tables = GroupedMq4lTables {
+        expert_weight_ptrs: ar.get(ptrs_dn),
+        expert_tile_ids: ar.get(tiles),
+        sorted_slot_index: ar.get(sorted),
+        expert_offsets: Some(ar.get(offsets)),
+    };
+    let c16_dn = layer.experts[0].down.lloyd_lut_c16.ok_or_else(|| {
+        "inkling2 prefill: Lloyd down arrived with no lloyd_lut_c16 (missing <weight>.lloyd_levels.weight sidecar?)".to_string()
+    })?;
+    grouped_mq4l_gemm_prepared(
+        gpu,
+        PrefillActTier::A8,
+        &dn_tables,
+        xq_dn,
+        ar.get(y_dn),
+        e,
+        phys,
+        1,
+        m_total,
+        slots,
+        Some(c16_dn),
+    )
+    .map_err(|e2| format!("inkling2 prefill: grouped Lloyd A8 down: {e2}"))?;
+    combine(gpu, cfg, ar, y_dn, Some(inv), topk_idx, topk_w, moe_raw, n)
 }
 
 /// Routed experts over the block: top-k, per-slot AWQ+FWHT producer, then the

@@ -30,7 +30,7 @@
 
 use hipfire_arch_inkling2::config::Inkling2Config;
 use hipfire_arch_inkling2::weights::Inkling2Weights;
-use hipfire_dispatch::pipeline::{grouped_mq4l_gemm_tier, GroupedMq4lTables, PrefillActTier};
+use hipfire_dispatch::pipeline::{grouped_mq4l_gemm_prepared, grouped_mq4l_gemm_tier, GroupedMq4lTables, PrefillActTier};
 use hipfire_runtime::lloyd_lut::lloyd_lut_c16_from_levels;
 use hipfire_runtime::hfq::HfqFile;
 use hipfire_runtime::lloyd_lut::{
@@ -452,3 +452,209 @@ fn pearson(a: &[f32], b: &[f32]) -> f64 {
     sab / (saa * sbb).sqrt()
 }
 
+/// Option-A core gate: the grouped i8-MMQ Lloyd core on real mq4l expert
+/// bytes vs the CPU scalar Lloyd reference (exact F32 decode of the centered
+/// stream). X rows are rotated on-device and quantized through the same
+/// `block_i8_128` path production uses, so the gap is the A8 quantization
+/// noise plus any core error. Bar is r >= 0.999 per slot-block (quantization
+/// noise is ~1e-4; a codebook/decode bug blows through by orders of
+/// magnitude) — an envelope bar, never a kernel-vs-scalar bitwise one.
+/// Covers gate_up (M=64 rows, K=2304) and down (M=64 rows, K=1280): same
+/// kernel, different K-loop trip counts.
+#[test]
+#[ignore = "needs the mq4l-experts artifact + gfx1100"]
+fn mq4l_grouped_a8_mmq_parity() {
+    use hipfire_runtime::lloyd_lut::apply_lloyd_centering;
+    ensure_home();
+    let mut gpu = match Gpu::init() {
+        Ok(g) => g,
+        Err(e) => {
+            eprintln!("SKIP — no GPU ({e:?}).");
+            return;
+        }
+    };
+    if !gpu.arch_caps.is_gfx1100() {
+        eprintln!("SKIP — the A8 Lloyd core admits exact gfx1100 only.");
+        return;
+    }
+    let (_cfg, weights) = open_weights();
+    const SLOTS: usize = 64;
+    const ROWS: usize = 64;
+    for (tag, name, k) in [
+        ("gate_up", "model.llm.layers.0.mlp.experts.0.gate_up_proj.weight", 2304usize),
+        ("down", "model.llm.layers.0.mlp.experts.0.down_proj.weight", 1280usize),
+    ] {
+        let t = weights.get(name).expect("expert tensor");
+        assert_eq!(t.info.quant_type, 52, "experts must be qt52");
+        let levels = expert_levels(&weights, name);
+        let c16 = lloyd_lut_c16_from_levels(&levels).expect("C16 codebook");
+        // First ROWS rows, centered exactly like the loader.
+        let stride = (k / 256) * 136;
+        let mut centered = t.data[..ROWS * stride].to_vec();
+        apply_lloyd_centering(&mut centered, ROWS, k).expect("center headers");
+        let expert = upload_bytes(&mut gpu, &centered);
+        let ptrs = upload_u64(&mut gpu, &[expert.buf.as_ptr() as u64]);
+        let tiles = upload_i32(&mut gpu, &[0, 0, 0, 0]);
+        let sorted: Vec<i32> = (0..SLOTS as i32).collect();
+        let sorted_buf = upload_i32(&mut gpu, &sorted);
+        let offsets = upload_i32(&mut gpu, &[0, SLOTS as i32]);
+        let tables = GroupedMq4lTables {
+            expert_weight_ptrs: &ptrs,
+            expert_tile_ids: &tiles,
+            sorted_slot_index: &sorted_buf,
+            expert_offsets: Some(&offsets),
+        };
+        let mut st = 0x9e3779b97f4a7c15u64.wrapping_add(k as u64);
+        let x: Vec<f32> = (0..SLOTS * k)
+            .map(|_| {
+                st = st
+                    .wrapping_mul(6364136223846793005)
+                    .wrapping_add(1442695040888963407);
+                ((st >> 40) as f32 / (1u64 << 24) as f32) - 0.5
+            })
+            .collect();
+        let x_buf = upload_f32(&mut gpu, &x);
+        let xr = alloc_f32_zeros(&mut gpu, SLOTS * k);
+        gpu.rotate_x_mq_batched(&x_buf, &xr, k, SLOTS)
+            .expect("rotate_x_mq_batched");
+        gpu.hip.device_synchronize().expect("rot sync");
+        let x_ref = download_f32(&gpu, &xr, SLOTS * k);
+        let xq = gpu
+            .ensure_int8_mmq_x(&xr, SLOTS, k)
+            .expect("int8 quantize");
+        let y = alloc_f32_zeros(&mut gpu, SLOTS * ROWS);
+        grouped_mq4l_gemm_prepared(
+            &mut gpu,
+            PrefillActTier::A8,
+            &tables,
+            xq,
+            &y,
+            ROWS,
+            k,
+            1,
+            SLOTS,
+            SLOTS,
+            Some(c16),
+        )
+        .expect("lloyd grouped A8 launch");
+        gpu.hip.device_synchronize().expect("launch sync");
+        let got = download_f32(&gpu, &y, SLOTS * ROWS);
+        let groups = k / 256;
+        let mut worst_r = 1f64;
+        let mut worst_d = 0f32;
+        for s in 0..SLOTS {
+            let want_block: Vec<f32> = (0..ROWS)
+                .map(|row| {
+                    dot(
+                        &deq_lloyd_row(&centered, row, groups, &levels),
+                        &x_ref[s * k..(s + 1) * k],
+                    )
+                })
+                .collect();
+            for row in 0..ROWS {
+                worst_d = worst_d.max((got[s * ROWS + row] - want_block[row]).abs());
+            }
+            let r = pearson(&got[s * ROWS..(s + 1) * ROWS], &want_block);
+            worst_r = worst_r.min(r);
+        }
+        println!("mq4l grouped A8 {tag} K={k}: worst slot r={worst_r:.7}, max|d|={worst_d:e}");
+        assert!(
+            worst_r >= 0.999,
+            "grouped A8 {tag}: r {worst_r:.7} < 0.999 (codebook/decode bug?)"
+        );
+    }
+}
+
+#[test]
+#[ignore = "needs a gfx1100 GPU (fail-closed probes, no artifact)"]
+fn mq4l_grouped_launchers_fail_closed() {
+    ensure_home();
+    let mut gpu = match Gpu::init() {
+        Ok(g) => g,
+        Err(e) => {
+            eprintln!("SKIP — no GPU ({e:?}).");
+            return;
+        }
+    };
+    let dummy = alloc_f32_zeros(&mut gpu, 8);
+    let tables = GroupedMq4lTables {
+        expert_weight_ptrs: &dummy,
+        expert_tile_ids: &dummy,
+        sorted_slot_index: &dummy,
+        expert_offsets: None,
+    };
+    let lut = Some([0u32; 8]);
+    // A8 runs only through the prepared sidecar entry (the fused slot
+    // producer owns the slot gather); A4/FP8 have no Lloyd core at all.
+    for tier in [PrefillActTier::A8, PrefillActTier::A4, PrefillActTier::Fp8] {
+        let err = grouped_mq4l_gemm_tier(
+            &mut gpu, tier, &tables, &dummy, &dummy, 64, 2304, 1, 16, lut,
+        )
+        .expect_err("non-F16 tier must fail");
+        println!("grouped tier {tier:?} refusal: {err:?}");
+    }
+    // The prepared A8 entry fails closed without offsets, without a C16
+    // codebook, and on a non-A8 tier.
+    let xq = std::ptr::null_mut();
+    for (tier, msg) in [
+        (PrefillActTier::A8, "missing offsets"),
+        (PrefillActTier::F16, "non-A8 tier"),
+    ] {
+        let err = grouped_mq4l_gemm_prepared(
+            &mut gpu, tier, &tables, xq, &dummy, 2304, 2304, 1, 512, 64, Some([0u32; 4]),
+        )
+        .expect_err("prepared misuse must fail");
+        println!("grouped prepared {msg} refusal: {err:?}");
+    }
+    let tables_off = GroupedMq4lTables {
+        expert_weight_ptrs: &dummy,
+        expert_tile_ids: &dummy,
+        sorted_slot_index: &dummy,
+        expert_offsets: Some(&dummy),
+    };
+    let err = grouped_mq4l_gemm_prepared(
+        &mut gpu,
+        PrefillActTier::A8,
+        &tables_off,
+        xq,
+        &dummy,
+        2304,
+        2304,
+        1,
+        512,
+        64,
+        None,
+    )
+    .expect_err("missing C16 must fail");
+    println!("grouped prepared missing-C16 refusal: {err:?}");
+    // Ragged K is refused, never silently truncated.
+    let err = grouped_mq4l_gemm_tier(
+        &mut gpu,
+        PrefillActTier::F16,
+        &tables,
+        &dummy,
+        &dummy,
+        64,
+        1152,
+        1,
+        16,
+        lut,
+    )
+    .expect_err("K=1152 must fail");
+    println!("grouped K=1152 refusal: {err:?}");
+    // Missing LUT is refused, never decoded on the uniform grid.
+    let err = grouped_mq4l_gemm_tier(
+        &mut gpu,
+        PrefillActTier::F16,
+        &tables,
+        &dummy,
+        &dummy,
+        64,
+        2304,
+        1,
+        16,
+        None,
+    )
+    .expect_err("None LUT must fail");
+    println!("grouped None-LUT refusal: {err:?}");
+}

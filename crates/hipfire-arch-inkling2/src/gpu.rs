@@ -2975,14 +2975,24 @@ pub fn upload(
         .as_ref()
         .map(|cert| xts_route_capability(cert, cfg, &*g));
     let mut state = Inkling2GpuState::new_with_max_seq(g, cfg, max_seq, kv_codec)?;
-    // MQ4L-experts (weight Lever 2): the F16 control — weight-only F32
-    // Lloyd grouped experts; the dense sites stay scalar on this file
-    // (no AWQ). Exact gfx1100 + F16 KV only; every other combo keeps the
-    // scalar loop.
+    // MQ4L-experts (weight Lever 2 + option A): the F16 control is the
+    // default — weight-only F32 Lloyd grouped experts; the dense sites stay
+    // scalar on this file (no AWQ). An explicit A8 opt-in
+    // (`kernel.gfx11_a8_prefill` / HIPFIRE_GFX11_A8_PREFILL) selects the A8
+    // Lloyd grouped experts instead (dense stays F16); the A8 activation
+    // tier is a quality change and stays KLD-gated, never the default.
+    // Exact gfx1100 + F16 KV only; every other combo keeps the scalar loop.
     let mq4l_prefill = (weights.mq4l.is_some()
         && g.arch_caps.is_gfx1100()
         && state.kv_codec == Inkling2KvCodec::F16)
-        .then_some(crate::gpu_prefill::PrefillRoutes::F16);
+        .then_some(if g.flags.gfx11_a8_prefill {
+            crate::gpu_prefill::PrefillRoutes {
+                dense: PrefillActTier::F16,
+                experts: PrefillActTier::A8,
+            }
+        } else {
+            crate::gpu_prefill::PrefillRoutes::F16
+        });
     let mut prefill_plan = None;
     if crate::gpu_prefill::blocked_prefill_kv_supported(state.kv_codec, g) {
         if let Some(r) = xts_routes.as_ref().and_then(|c| c.prefill).or(mq4l_prefill) {
