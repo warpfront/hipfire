@@ -3434,6 +3434,7 @@ impl Gpu {
             kernel_timing_replay_baseline: crate::replay::ReplayObservation::default(),
             gdn_lanes_f32_tables: Default::default(),
             scratch: crate::scratch::ScratchState {
+                inkling2_mix_pm: None,
                 mq_signs1: None,
                 mq_signs2: None,
                 mq_signs1_128: None,

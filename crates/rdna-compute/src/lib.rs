@@ -90,6 +90,7 @@ pub mod inkling2_fuse_q8;
 pub mod inkling2_fuse_row;
 pub mod inkling2_hilo;
 pub mod inkling2_mix;
+pub mod inkling2_mix_pm;
 pub mod inkling2_rel_bias;
 pub mod iu4_c8_pm;
 mod kernel_abi;

@@ -24,6 +24,7 @@
 use std::ffi::c_void;
 
 use crate::dispatch::{Gpu, GpuTensor, ReplayLaunchBindings};
+use crate::inkling2_mix_pm::{MixPmRoute, Mode};
 use hip_bridge::{HipError, HipResult, KernargBlob};
 
 /// Module of the fused glue kernels.
@@ -517,6 +518,13 @@ impl Gpu {
         } else {
             INKLING2_FZ_MIX_NORM_ROT
         };
+        // Exact-gfx1151 lab binding (frozen at load, default off): a call inside the certified PM domain runs its
+        // PM object through the typed launcher; every other call runs the hipcc kernel below, unchanged.
+        let route = self.inkling2_mix_pm_route(Mode::F32, a);
+        if let MixPmRoute::Pm(idx) = route {
+            self.inkling2_mix_pm_launch_entry(idx, Mode::F32, a, s1, s2, z as u32)?;
+            return self.inkling2_mix_finish(Mode::F32, a, route);
+        }
         self.ensure_kernel(INKLING2_FUSE_MODULE, INKLING2_FUSE_HIP_SRC, sym)?;
         let p = |t: &GpuTensor| t.buf.as_ptr() as *const c_void;
         let null = std::ptr::null::<c_void>();
@@ -569,13 +577,6 @@ impl Gpu {
             b.as_mut_slice(),
             ReplayLaunchBindings::NONE,
         )?;
-        for o in a.out {
-            for tg in &o.targets {
-                for (_, x) in &tg.rots {
-                    self.scratch.invalidate_x_caches_for(x.buf.as_ptr());
-                }
-            }
-        }
-        Ok(())
+        self.inkling2_mix_finish(Mode::F32, a, route)
     }
 }

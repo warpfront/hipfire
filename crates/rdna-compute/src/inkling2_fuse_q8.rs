@@ -39,6 +39,7 @@ use crate::dispatch::{Gpu, GpuTensor, ReplayLaunchBindings};
 use crate::inkling2_fuse::{
     Inkling2FzMixNormRot, FZ_ELEMS, FZ_QROWS, FZ_ROTS, FZ_STATES, FZ_TARGETS, FZ_THREADS,
 };
+use crate::inkling2_mix_pm::{MixPmRoute, Mode};
 use hip_bridge::{HipError, HipResult, KernargBlob};
 
 /// Module of the sidecar-emitting producers.
@@ -549,6 +550,12 @@ impl Gpu {
             (Some(a), Some(b)) => (a as *const c_void, b as *const c_void),
             _ => return bad("no mq signs".into()),
         };
+        // Exact-gfx1151 lab binding (frozen at load, default off): see `Gpu::inkling2_fz_mix_norm_rot`.
+        let route = self.inkling2_mix_pm_route(Mode::Q8, a);
+        if let MixPmRoute::Pm(idx) = route {
+            self.inkling2_mix_pm_launch_entry(idx, Mode::Q8, a, s1, s2, 1)?;
+            return self.inkling2_mix_finish(Mode::Q8, a, route);
+        }
         self.ensure_kernel(
             INKLING2_FUSE_Q8_MODULE,
             INKLING2_FUSE_Q8_HIP_SRC,
@@ -606,14 +613,7 @@ impl Gpu {
             b.as_mut_slice(),
             ReplayLaunchBindings::NONE,
         )?;
-        for o in a.out {
-            for tg in &o.targets {
-                for (_, x) in &tg.rots {
-                    self.scratch.invalidate_x_caches_for(x.buf.as_ptr());
-                }
-            }
-        }
-        Ok(())
+        self.inkling2_mix_finish(Mode::Q8, a, route)
     }
 
     /// [`Gpu::inkling2_fz_gate_rot`](crate::inkling2_fuse_post) writing the A8

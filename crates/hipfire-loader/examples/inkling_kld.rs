@@ -3812,6 +3812,13 @@ fn bench_decode(a: &Args) -> Result<(), String> {
         "pm4": pm4_stats,
         "generated_ids": warm_gen,
         "decode_logits_sha256": warm_sha,
+        // The lab mix PM binding (`HIPFIRE_INKLING2_MIX_PM`): null when this load is not bound.
+        "inkling2_mix_pm": gpu.inkling2_mix_pm_stats().map(|s| serde_json::json!({
+            "pm_launches": s.pm_total(),
+            "pm_by_object": s.pm_by_object,
+            "hipcc_at_bound_seams": s.hipcc_total(),
+            "digests": gpu.inkling2_mix_pm_digests().iter().map(|d| serde_json::json!({"shape": d.0, "artifact_sha256": d.1, "receipt_sha256": d.2, "tier": d.3})).collect::<Vec<_>>(),
+        })),
     });
     std::fs::write(
         &output,

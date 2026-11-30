@@ -328,6 +328,8 @@ impl Int8MmqPrepared {
 }
 
 pub struct ScratchState {
+    /// The Inkling-2 gfx1151 mix PM family binding of this load (lab, default off; set once at model load).
+    pub(crate) inkling2_mix_pm: Option<crate::inkling2_mix_pm::Binding>,
     pub mq_signs1: Option<GpuTensor>,
     pub mq_signs2: Option<GpuTensor>,
     pub mq_signs1_128: Option<GpuTensor>,

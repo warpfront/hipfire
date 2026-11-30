@@ -1978,6 +1978,22 @@ pub fn upload(
     max_seq: usize,
     kv_codec: Inkling2KvCodec,
 ) -> Result<(Inkling2GpuWeights, Inkling2GpuState), String> {
+    // Lab, default off: bind the certified gfx1151 mix/norm/rotate PM family for this load. The developer
+    // variable is read once here (the process snapshot) and the binding is immutable afterwards.
+    if hipfire_config::developer_bool(rdna_compute::inkling2_mix_pm::ENV, false) {
+        gpu.inkling2_mix_pm_bind()?;
+        let d = gpu.inkling2_mix_pm_digests();
+        eprintln!(
+            "  inkling2 mix PM (lab {}): bound {} objects on {}, loaded owners proven: {}",
+            rdna_compute::inkling2_mix_pm::ENV,
+            d.len(),
+            gpu.arch,
+            d.iter()
+                .map(|(c, a, _, _)| format!("{c}={}", &a[..12]))
+                .collect::<Vec<_>>()
+                .join(" ")
+        );
+    }
     use rayon::prelude::*;
     let e = cfg.n_embd;
     let nh = cfg.n_head;

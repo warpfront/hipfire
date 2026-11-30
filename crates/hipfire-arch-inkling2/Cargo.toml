@@ -5,6 +5,10 @@ edition.workspace = true
 license.workspace = true
 description = "Inkling-2-Mini looped MoE architecture: Phase-0 visit schedule and CPU oracle"
 
+[features]
+# Lab harness surface: the rdna-compute `lab` hooks the mix PM state oracle (`tests/mix_pm_state_hw.rs`) drives.
+lab = ["rdna-compute/lab"]
+
 [dependencies]
 serde_json.workspace = true
 safetensors.workspace = true
