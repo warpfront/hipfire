@@ -22,6 +22,8 @@
 
 #[path = "railgun_gfx1151_owned/domain.rs"]
 mod domain;
+#[path = "railgun_gfx1151_owned/owned.rs"]
+mod owned;
 
 use hip_bridge::KernargBlob;
 use railgun::mq6::{self, Mq6Facts, Mq6Op, Mq6Part, Mq6Span};
@@ -1481,11 +1483,18 @@ struct Args {
     seed: u64,
     ballast: Option<String>,
     source_head: Option<String>,
+    candidate: Option<String>,
+    arm: Option<String>,
+    iters: usize,
+    rounds: usize,
+    warm: usize,
 }
 
 fn parse_args() -> Result<Args> {
     let (mut corpus, mut bdf, mut uuid, mut out, mut mode, mut seed, mut ballast, mut head) =
         (None, None, None, None, None, 0u64, None, None);
+    let (mut candidate, mut arm, mut iters, mut rounds, mut warm) =
+        (None, None, 250usize, 8usize, 100usize);
     let mut args = std::env::args().skip(1);
     while let Some(key) = args.next() {
         let value = args.next().ok_or_else(|| format!("{key} needs a value"))?;
@@ -1498,6 +1507,11 @@ fn parse_args() -> Result<Args> {
             "--seed" => seed = value.parse().map_err(err)?,
             "--ballast" => ballast = Some(value),
             "--source-head" => head = Some(value),
+            "--candidate" => candidate = Some(value),
+            "--arm" => arm = Some(value),
+            "--iters" => iters = value.parse().map_err(err)?,
+            "--rounds" => rounds = value.parse().map_err(err)?,
+            "--warm" => warm = value.parse().map_err(err)?,
             _ => return Err(format!("unknown argument {key}")),
         }
     }
@@ -1506,10 +1520,15 @@ fn parse_args() -> Result<Args> {
         expect_bdf: bdf.ok_or("--expect-bdf required (domain:bus:device.function)")?,
         expect_uuid: uuid,
         out: out.ok_or("--out required (must not exist)")?,
-        mode: mode.ok_or("--mode required (oracle)")?,
+        mode: mode.ok_or("--mode required (oracle|time)")?,
         seed,
         ballast,
         source_head: head,
+        candidate,
+        arm,
+        iters,
+        rounds,
+        warm,
     })
 }
 
@@ -1527,13 +1546,13 @@ fn canonical_bdf(s: &str) -> bool {
 
 fn run_main() -> Result<()> {
     let args = parse_args()?;
-    if args.mode != "oracle" {
-        eprintln!(
-            "railgun_gfx1151_owned: --mode {} refused: needs ticket C (the owned gfx1151 executor / candidate arm); \
-             only --mode oracle (eager PM vs HIP anchor) exists in D1",
-            args.mode
-        );
-        std::process::exit(EXIT_REFUSED);
+    check(
+        args.mode == "oracle" || args.mode == "time",
+        "--mode must be oracle|time",
+    )?;
+    if let Some(c) = &args.candidate {
+        check(c == "owned", "--candidate accepts only `owned`")?;
+        check(args.mode == "oracle", "--candidate is an oracle-mode option")?;
     }
     if let Some(b) = &args.ballast {
         check(b == "carveout", "--ballast accepts only `carveout`")?;
@@ -1661,7 +1680,7 @@ fn run_main() -> Result<()> {
         "kernel":fs::read_to_string("/proc/version").unwrap_or_default().trim(),
         "env":env_rows,
         "stream":"one designated stream (Gpu::ensure_capture_stream); all staging/poison/launch/consumers on it",
-        "candidate":{"status":"refused","reason":"needs ticket C (owned executor); not part of D1"}}))?;
+        "candidate":{"status":if args.candidate.is_some() || args.mode == "time" {"owned C->B"} else {"refused: eager-only D1 run"}}}))?;
     log.emit(
         json!({"kind":"domain_limits","limits":limits,"snapshot_at_start":start_snap.json()}),
     )?;
@@ -1716,7 +1735,11 @@ fn run_main() -> Result<()> {
         host_w.windows(2).all(|p| p[0] != p[1]),
         "W0..W3 must be distinct",
     )?;
-    let fx = Fx {
+    // Deliberate retention (I2 design §3, `PreparedHaloPmWindow` safety
+    // contract): the original owners must stay live and unmoved to process
+    // exit and are never freed on an unknown-quiescence outcome. A
+    // `Quarantined` outcome exits the process without destructors.
+    let fx: &'static Fx = Box::leak(Box::new(Fx {
         w,
         host_w,
         x: alloc.tensor(&mut gpu, "X", MAX_B * K)?,
@@ -1731,7 +1754,7 @@ fn run_main() -> Result<()> {
         wrong,
         scratch_x: alloc.tensor(&mut gpu, "scratch_X", MAX_B * K)?,
         scratch_y: alloc.tensor(&mut gpu, "scratch_Y", MAX_B * MY)?,
-    };
+    }));
     let mut domain_table = alloc.table;
     let fixture_total = domain::finalize(&mut domain_table, &alloc.start, &domain::snap(&bdf));
     // Distinct original allocations, none overlapping.
@@ -1767,18 +1790,70 @@ fn run_main() -> Result<()> {
     // ---- program authored from the verified facts must mirror the eager launches.
     let mut bindings = Vec::new();
     for n in [1usize, 2, 8] {
-        bindings.push(author_binding(&gpu, &facts, &fx, n)?);
+        bindings.push(author_binding(&gpu, &facts, fx, n)?);
     }
     log.emit(json!({"kind":"authored_binding","bindings":bindings}))?;
 
-    // ---- the oracle.
+    // ---- D2: the owned candidate arm (C -> B only) and the timing mode.
+    let cx = owned::Ctx {
+        facts: &facts,
+        corpus: &corpus,
+        qpath: args.out.join("quarantine.json"),
+        seed: args.seed,
+    };
+    if args.mode == "time" {
+        let cfg = owned::TimeCfg {
+            arm: args.arm.clone().ok_or("--arm owned|eager required")?,
+            iters: args.iters,
+            rounds: args.rounds,
+            warm: args.warm,
+        };
+        return owned::time(&mut gpu, fx, &cx, &cfg, &mut log, &args.out);
+    }
+    if args.candidate.is_some() {
+        let mut tally = Tally::default();
+        let mut controls = Vec::new();
+        let mut distinct = Vec::new();
+        for n in [2usize, 1, 8] {
+            owned::ladder(
+                &mut gpu,
+                fx,
+                &cx,
+                n,
+                &mut log,
+                &mut tally,
+                &mut controls,
+                &mut distinct,
+            )?;
+        }
+        let summary = json!({"status":"PASS","mode":"oracle","candidate":"owned (C->B: prepare_halo_pm_window/replay_joined)",
+            "bdf":bdf,"pid":std::process::id(),"seed":args.seed,"batches":[2,1,8],
+            "phases":["p0","p01","p012","full"],
+            "kernarg_pool_env":std::env::var("HIPFIRE_PM4_KERNARG_POOL").ok(),
+            "owned_equals_eager_same_object_and_hip_anchor_bitwise":true,
+            "comparisons":tally.comparisons,"f32_words_compared":tally.words,
+            "distinctness_asserted":distinct.len(),"controls_fired":controls.len(),"controls":controls,
+            "domain":{"limits":domain::limits(&bdf),"table":domain_table,"fixture_total":fixture_total,
+                "snapshot_start":start_snap.json(),"snapshot_end":domain::snap(&bdf).json()},
+            "scope":"owned vs eager same-object vs independent HIP anchor, restored snapshot, one designated stream, GTT-only data operands"});
+        fs::write(
+            args.out.join("summary.json"),
+            serde_json::to_vec_pretty(&summary).map_err(err)?,
+        )
+        .map_err(err)?;
+        log.emit(json!({"kind":"summary","status":"PASS","mode":"oracle","candidate":"owned",
+            "comparisons":tally.comparisons,"f32_words_compared":tally.words,"controls_fired":controls.len()}))?;
+        return Ok(());
+    }
+
+    // ---- the oracle (eager side, D1).
     let mut tally = Tally::default();
     let mut controls = Vec::new();
     let mut distinct = Vec::new();
     for n in [2usize, 1, 8] {
         run_batch(
             &mut gpu,
-            &fx,
+            fx,
             n,
             &mut log,
             &mut tally,
