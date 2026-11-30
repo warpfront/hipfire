@@ -572,8 +572,10 @@ Add `--glimmer ~/.hipfire/models/muse-glimmer-30b.mq4` to check both
 reload cases in one daemon. Before each reload, a Qwen4 `done` for `(x, 1)`
 must carry the two fallback steps. The Glimmer completion must use two
 active lanes and have no fallback on either terminal. The cancel sends
-generate and abort together during peer decode. It must finish at zero
-tokens with no `commit_ready` or fallback, before the peer stops decoding.
+generate with `seed: -1` and abort together during peer decode. The invalid
+seed would fail validation if the request reached admission. The cancel must
+finish at zero tokens with no `commit_ready` or fallback. Its events must
+match `(x, 1)`, and `(other, 1)` must emit more tokens afterward.
 
 ## Coverage gaps
 

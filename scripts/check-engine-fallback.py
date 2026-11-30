@@ -41,11 +41,15 @@ def cancel_during_peer(d, peer, request):
             raise RuntimeError(f"Glimmer batch failed: {row}")
         if rid not in pending:
             continue
+        if row.get("attempt_id") != 1:
+            raise RuntimeError(f"Glimmer batch returned the wrong attempt: {row}")
         if rid == "other" and kind in ("token", "reasoning"):
             tokens += 1
             if tokens == 2:
                 key = {"id": "x", "attempt_id": 1}
-                burst = ({"type": "generate", **key, **request}, {"type": "abort", **key})
+                # Seed validation must fail if x reaches admission before the abort.
+                burst = ({"type": "generate", **key, **request, "seed": -1},
+                         {"type": "abort", **key})
                 # Send both frames together so the inbox sees the abort at admission.
                 d.p.stdin.write("".join(json.dumps(msg) + "\n" for msg in burst))
                 d.p.stdin.flush()
@@ -81,12 +85,14 @@ def check_glimmer_reload(d, model, *, cancel):
     reused = [row for row in wire if row.get("id") == "x"]
     terminals = [row for row in reused if row["type"] in ("commit_ready", "done")]
     if cancel:
-        if [row["type"] for row in reused] != ["gen_start", "aborted", "done"]:
-            return [f"Glimmer cancel did not finish before admission: {reused}"]
+        if (any(row.get("attempt_id") != 1 for row in reused)
+                or [row["type"] for row in reused] != ["gen_start", "aborted", "done"]):
+            return [f"Glimmer cancel did not return the expected (x, 1) events: {reused}"]
         done = terminals[0]
         count = done.get("completion_tokens")
         if (done.get("finish_reason") != "aborted" or type(count) is not int or count != 0
-                or not any(row.get("id") == "other" and row["type"] in ("token", "reasoning")
+                or not any((row.get("id"), row.get("attempt_id")) == ("other", 1)
+                           and row["type"] in ("token", "reasoning")
                            for row in wire[wire.index(done) + 1:])):
             return [f"Glimmer reused key did not abort at zero during peer decode: {done}"]
     elif [row["type"] for row in terminals] != ["commit_ready", "done"]:
