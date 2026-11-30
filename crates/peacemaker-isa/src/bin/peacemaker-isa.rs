@@ -522,6 +522,14 @@ fn argmax_regrid(arch: Arch) -> Result<(String, Vec<u8>), String> {
         serde_json::to_vec_pretty(&proof).map_err(|e| e.to_string())?,
     ))
 }
+/// The PM twin of the Inkling-2 fused AttnRes mix / norm / AWQ+FWHT producer (`inkling2_fz_mix_norm_rot_pm_<arch>`).
+fn inkling2_mix(arch: Arch) -> Result<(String, Vec<u8>), String> {
+    let (_, text, proof) = peacemaker_isa::kernels::inkling2_mix::emit_module(arch)?;
+    Ok((
+        text,
+        serde_json::to_vec_pretty(&proof).map_err(|e| e.to_string())?,
+    ))
+}
 /// The PM finite-value argmax merge for two vocabulary shards.
 fn argmax_pair_merge(arch: Arch) -> Result<(String, Vec<u8>), String> {
     let (_, text, proof) = peacemaker_isa::kernels::argmax_pair_merge_pm::emit_module(arch)?;
@@ -1971,6 +1979,7 @@ fn run() -> Result<(), String> {
             "qwen4_ep_owner_assign_pm" => qwen4_ep_owner_assign(arch)?,
             "qwen4_ep_owner_assign_pinned_pm" => qwen4_ep_owner_assign_pinned(arch)?,
             "argmax_regrid_pm" => argmax_regrid(arch)?,
+            "inkling2_mix_pm" => inkling2_mix(arch)?,
             "argmax_pair_merge_pm" => argmax_pair_merge(arch)?,
             "topk8_partial_blocks_pm" => topk8_partial_blocks(arch)?,
             "ep_tile_mask_pm" => ep_tile_mask(arch)?,
@@ -2069,6 +2078,7 @@ fn run() -> Result<(), String> {
         || kernel == "qwen4_ep_owner_assign_pinned_pm"
         || kernel == "ep_tile_mask_pm"
         || kernel == "argmax_regrid_pm"
+        || kernel == "inkling2_mix_pm"
         || kernel == "argmax_pair_merge_pm"
         || kernel == "topk8_partial_blocks_pm"
         || kernel == "ep_gather_grouped_rows_by_tile_owner_pm"
@@ -2369,6 +2379,12 @@ fn run() -> Result<(), String> {
             (
                 peacemaker_isa::kernels::argmax_regrid_pm::symbol(arch),
                 peacemaker_isa::kernels::argmax_regrid_pm::contract(arch, &e),
+            )
+        } else if kernel == "inkling2_mix_pm" {
+            let e = peacemaker_isa::kernels::inkling2_mix::emit(arch)?;
+            (
+                peacemaker_isa::kernels::inkling2_mix::symbol(arch),
+                peacemaker_isa::kernels::inkling2_mix::contract(arch, &e),
             )
         } else if kernel == "argmax_pair_merge_pm" {
             let e = peacemaker_isa::kernels::argmax_pair_merge_pm::emit(arch)?;
