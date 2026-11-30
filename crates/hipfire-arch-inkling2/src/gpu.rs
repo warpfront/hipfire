@@ -3714,29 +3714,38 @@ pub fn upload(
             .is_some_and(|c| c.n_layers > 0 && c.expert_symmetric_layers == c.n_layers),
     );
     let mut state = Inkling2GpuState::new_with_max_seq(g, cfg, max_seq, kv_codec)?;
+    // MQ4L-experts (weight Lever 2): the F16 control — weight-only F32
+    // Lloyd grouped experts; the dense sites stay scalar on this file
+    // (no AWQ). Exact gfx1100 + F16 KV only; every other combo keeps the
+    // scalar loop.
+    let mq4l_prefill = (weights.mq4l.is_some()
+        && g.arch_caps.is_gfx1100()
+        && state.kv_codec == Inkling2KvCodec::F16)
+        .then_some(crate::gpu_prefill::PrefillRoutes::F16);
     let mut prefill_plan = None;
-    if let Some(r) = xts_routes.as_ref().and_then(|c| c.prefill) {
-        state.prefill_routes = r;
-        // The blocked prefill's persistent scratch, sized for the widest block
-        // rung the VRAM left after the weights, KV and conv admits (parked
-        // pool buffers count as free: an allocation drains them first).
-        if crate::gpu_prefill::prefill_geometry_supported(cfg, g) {
-            let budget = g
-                .device_mem_info()
-                .ok()
-                .map(|(free, _)| (free + g.pool_parked_bytes()) as u64);
-            let plan = crate::gpu_prefill::PrefillBlockPlan::choose(cfg, budget);
-            // gfx1100 / gfx1151 fail closed: a certified XTS load there either
-            // gets a rung its known free VRAM admits or fails here with the
-            // bytes, never a prefill that cannot hold its working set
-            // (gfx1201 keeps the floor and lets the scratch allocation decide).
-            if !g.arch_caps.is_gfx1201() {
-                if let Some(why) = plan.unfit(cfg) {
-                    state.free_gpu(g);
-                    return Err(why);
+    if crate::gpu_prefill::blocked_prefill_kv_supported(state.kv_codec, g) {
+        if let Some(r) = xts_routes.as_ref().and_then(|c| c.prefill).or(mq4l_prefill) {
+            state.prefill_routes = r;
+            // The blocked prefill's persistent scratch, sized for the widest block
+            // rung the VRAM left after the weights, KV and conv admits (parked
+            // pool buffers count as free: an allocation drains them first).
+            if crate::gpu_prefill::prefill_geometry_supported(cfg, g) {
+                let budget = g
+                    .device_mem_info()
+                    .ok()
+                    .map(|(free, _)| (free + g.pool_parked_bytes()) as u64);
+                let plan = crate::gpu_prefill::PrefillBlockPlan::choose(cfg, budget);
+                // gfx1100 / gfx1151 fail closed: a certified XTS load there either
+                // gets a rung its known free VRAM admits or fails here with the
+                // bytes, never a prefill that cannot hold its working set
+                // (gfx1201 keeps the floor and lets the scratch allocation decide).
+                if !g.arch_caps.is_gfx1201() {
+                    if let Some(why) = plan.unfit(cfg) {
+                        state.free_gpu(g);
+                        return Err(why);
+                    }
                 }
-            }
-            match crate::gpu_prefill::PrefillScratch::new(g, cfg, plan.rows) {
+                match crate::gpu_prefill::PrefillScratch::new(g, cfg, plan.rows) {
                 Ok(s) => state.prefill_scratch = Some(s),
                 Err(e) => {
                     state.free_gpu(g);
@@ -3744,6 +3753,7 @@ pub fn upload(
                 }
             }
             prefill_plan = Some(plan);
+            }
         }
     }
 

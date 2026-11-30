@@ -1009,6 +1009,12 @@ pub(crate) fn launch_kv_write_packed_batched(
         Inkling2KvCodec::Fwht4Lloyd4 => {
             launch_kv_write_fwht4_lloyd4_batched(gpu, k_conv, vc, k_cache, v_cache, wpos, row_bytes)
         }
+        Inkling2KvCodec::Fwht3Lloyd3 => launch_kv_write_fwht_lloyd_batched(
+            gpu, k_conv, vc, k_cache, v_cache, wpos, row_bytes, 3,
+        ),
+        Inkling2KvCodec::Fwht2Lloyd2 => launch_kv_write_fwht_lloyd_batched(
+            gpu, k_conv, vc, k_cache, v_cache, wpos, row_bytes, 2,
+        ),
         other => Err(format!(
             "inkling2 gpu fwd: no packed one-row kv writer for {}",
             other.name()
