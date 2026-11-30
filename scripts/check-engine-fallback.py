@@ -30,6 +30,11 @@ def reload_model(d, model, params):
     return d.load(model, params)
 
 
+def is_first_attempt(row):
+    attempt = row.get("attempt_id")
+    return type(attempt) is int and attempt == 1
+
+
 def cancel_during_peer(d, peer, request):
     d.send({"type": "generate", "id": "other", "attempt_id": 1, **peer})
     pending = {"other"}
@@ -41,7 +46,7 @@ def cancel_during_peer(d, peer, request):
             raise RuntimeError(f"Glimmer batch failed: {row}")
         if rid not in pending:
             continue
-        if row.get("attempt_id") != 1:
+        if not is_first_attempt(row):
             raise RuntimeError(f"Glimmer batch returned the wrong attempt: {row}")
         if rid == "other" and kind in ("token", "reasoning"):
             tokens += 1
@@ -65,7 +70,7 @@ def check_glimmer_reload(d, model, *, cancel):
     start = d.log.tell()
     d.generate("x", h.greedy("Say yes.", 4, repeat_penalty=1.1, thinking_enabled=False))
     seeds = [row for row in wire_since(d, start) if row["type"] == "done"]
-    if (len(seeds) != 1 or (seeds[0].get("id"), seeds[0].get("attempt_id")) != ("x", 1)
+    if (len(seeds) != 1 or seeds[0].get("id") != "x" or not is_first_attempt(seeds[0])
             or seeds[0].get("loop") != "legacy"
             or [step["kind"] for step in seeds[0].get("fallback", [])] != DECLINE_STEPS):
         return [f"Qwen4 seed (x, 1) did not take the required fallback: {seeds}"]
@@ -85,13 +90,13 @@ def check_glimmer_reload(d, model, *, cancel):
     reused = [row for row in wire if row.get("id") == "x"]
     terminals = [row for row in reused if row["type"] in ("commit_ready", "done")]
     if cancel:
-        if (any(row.get("attempt_id") != 1 for row in reused)
+        if (not all(is_first_attempt(row) for row in reused)
                 or [row["type"] for row in reused] != ["gen_start", "aborted", "done"]):
             return [f"Glimmer cancel did not return the expected (x, 1) events: {reused}"]
         done = terminals[0]
         count = done.get("completion_tokens")
         if (done.get("finish_reason") != "aborted" or type(count) is not int or count != 0
-                or not any((row.get("id"), row.get("attempt_id")) == ("other", 1)
+                or not any(row.get("id") == "other" and is_first_attempt(row)
                            and row["type"] in ("token", "reasoning")
                            for row in wire[wire.index(done) + 1:])):
             return [f"Glimmer reused key did not abort at zero during peer decode: {done}"]
@@ -100,7 +105,7 @@ def check_glimmer_reload(d, model, *, cancel):
 
     failures = []
     for row in terminals:
-        if row.get("attempt_id") != 1 or row.get("loop") != "legacy":
+        if not is_first_attempt(row) or row.get("loop") != "legacy":
             failures.append(f"Glimmer terminal has the wrong attempt or loop: {row}")
         if not cancel:
             batch = row.get("continuous_batch") or {}

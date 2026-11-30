@@ -575,7 +575,8 @@ active lanes and have no fallback on either terminal. The cancel sends
 generate with `seed: -1` and abort together during peer decode. The invalid
 seed would fail validation if the request reached admission. The cancel must
 finish at zero tokens with no `commit_ready` or fallback. Its events must
-match `(x, 1)`, and `(other, 1)` must emit more tokens afterward.
+match `(x, 1)`, and `(other, 1)` must emit more tokens afterward. The probe
+requires an integer `attempt_id`; booleans and floats do not match.
 
 ## Coverage gaps
 
