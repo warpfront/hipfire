@@ -471,6 +471,60 @@ Unexercised (`pass-partial`): an abort that did not land, P1's, D4's or C0's abo
 decode tokens, D1's, D2's or C1's past half its budget, or a finished request that did not
 run batched (`continuous_batch.executed`).
 
+### Warm native Qwen4 MTP prefill abort
+
+`--batch` selects this strict subcase from the existing engine batch load ack:
+`arch: "qwen4"`, `engine.verify: {engine: true, drafter: "mtp", route:
+"qwen4_spec"}` and `engine.lanes.windows` / `engine.lanes.records` true. An
+active Qwen4 MTP ack also selects it when mode was `auto`. If a Qwen4 route
+explicitly requests `load.mtp_mode: "on"` without an explicit different
+`draft`/`drafter`, the subcase still runs and fails closed if the expected
+MTP/window ack is missing. Explicit MTP on another architecture and explicit
+other drafters are unchanged. The canonical `qwen4-mq4xts-mtp.json` route
+remains explicitly `mtp_mode: "on"`.
+
+The check uses two independent fresh engine daemons, so the control has no
+shared cache or exact-prompt twin:
+
+1. **Abort arm:** commit A0; send A1 with the existing `LONG` user turn; abort
+   on A1's first correlated `prefill_progress` where `0 < done < total`; wait
+   for its terminal event; finish a distinct B turn; retry the same A1.
+2. **Control arm:** on a separate load, run A0, the same B turn, and A1 without
+   cancellation.
+
+Both isolated loads set `HIPFIRE_PREFILL_CHUNK_ROWS=512`, making the existing
+LONG (2936 suffix rows on the route fixture) reports intermediate progress
+without changing the prompt.
+
+The two isolated load acks must identify the same native-MTP route, and A0's
+token IDs must match across loads. A1 abort must finish with `loop: "engine"`,
+`finish_reason: "aborted"`, `done.completion_tokens: 0`, no token/reasoning
+events and no committed IDs. It must carry the engine stderr phase witness
+`[engine] request <tag> cancelled inside speculative prefill` mapped to A1 by
+`gen_start` order. Its progress `total` must equal the no-cancel A1's
+`prefill_tokens`, proving it started with the same warm suffix. Both retry and
+control must reuse the full committed A0 turn, and their nonempty token-ID
+sequences must match exactly. A missing phase witness and lost A0 reuse fail
+independently.
+
+The receipt stores `batch.native_mtp_prefill` (`ok`, `fails`, `reuse`,
+`checks`, `test`, `control`); it is `null` outside native Qwen4 MTP selection,
+but present and failing if an explicitly enabled Qwen4 route lacks the expected
+MTP/window ack. Each run includes its load ack, daemon status, request
+results and mapped `prefill_abort_witnesses`; A1 abort also records
+`abort_sent` and the triggering `prefill_progress`. `--self-test` includes
+missing-witness plus reuse-loss, late-cancel, wrong-attempt and token-ID
+mismatch cases.
+
+Run the canonical route with:
+
+```sh
+flock ~/.halo-gpu.lock python3 scripts/engine_loop_ab.py \
+    --daemon target/release/daemon \
+    --route benchmarks/engine-loop-ab/qwen4-mq4xts-mtp.json \
+    --out ~/mesh-validation/HIPF-719/mtp-prefill --batch-only
+```
+
 ## Coverage gaps
 
 - Gemma 4 EAGLE has no concurrency arm: `hipfire bench` cannot pass a

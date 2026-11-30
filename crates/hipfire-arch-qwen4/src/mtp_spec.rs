@@ -3768,6 +3768,7 @@ pub struct Qwen4MtpDrafter {
     /// Prompt rows one chunked prefill call may capture; mirrors the attached
     /// forward's chunk capacity and sizes the spec hidden capture buffer.
     prefill_rows: usize,
+    prefill_rewind: Option<usize>,
     /// Recent agreement per draft depth as decayed (accepted, compared)
     /// counts (see `observe_agreement`); picks the verify route and draft
     /// depth when `HIPFIRE_MTP_INCREMENTAL` is unset.
@@ -5510,6 +5511,7 @@ impl Qwen4MtpDrafter {
             pending_hidden: None,
             row_hidden: None,
             prefill_rows: 0,
+            prefill_rewind: None,
             agreement: vec![AGREEMENT_PRIOR; capacity],
             sampled_enabled: true,
             sampled_mode: SampledMode::from_env(),
@@ -5622,6 +5624,11 @@ impl Qwen4MtpDrafter {
     pub fn with_sampled_allowed(mut self, allowed: bool) -> Self {
         self.sampled_enabled &= allowed;
         self
+    }
+
+    /// Only the resident batch prompt has a lane to park the rewound state.
+    pub fn set_prefill_rewind(&mut self, start: Option<usize>) {
+        self.prefill_rewind = start;
     }
 
     /// `HIPFIRE_MTP_SAMPLED_MODE=naive` resolved at construction. Under
@@ -7949,8 +7956,7 @@ pub(crate) fn lane_fill_split_take() -> Option<(f64, f64)> {
 /// leaving `pending` on the chunk's last
 /// row. Returns the trunk pick when `needs_pick`. The boundary, session and
 /// pick bookkeeping stay with the caller; `abort` is polled before every
-/// sub-chunk (or row) and a hit resets the target and breaks. Every rows pass is
-/// [`MtpFillContext::PromptFill`].
+/// sub-chunk (or row); a hit breaks so the caller can rewind or reset.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn mtp_prefill_chunk(
     bundle: &mut Qwen4Bundle,
@@ -8149,7 +8155,6 @@ pub(crate) fn mtp_append_prefill_chunk(
         let mut off = 1;
         while off < chunk.len() {
             if abort() {
-                bundle.ops_reset(ops)?;
                 return Ok(ControlFlow::Break(()));
             }
             let n = (chunk.len() - off).min(sub_rows);
@@ -8201,7 +8206,6 @@ pub(crate) fn mtp_append_prefill_chunk(
     } else {
         for (index, &token) in chunk.iter().enumerate() {
             if abort() {
-                bundle.ops_reset(ops)?;
                 return Ok(ControlFlow::Break(()));
             }
             let position = pos
@@ -9765,12 +9769,31 @@ impl Qwen4MtpDrafter {
                 .session_restore_boundary_hidden(ops.gpu()?, pending)
                 .map_err(|error| error.to_string())?;
         }
+        let rewind = !ops.is_mesh()
+            && start_pos > 0
+            && self.prefill_rewind == Some(start_pos)
+            && Self::bundle(target)?.session_hold_mtp_prefill_start(&prompt_tokens[..start_pos]);
         // Field borrows (not `pending_hidden()`): the batched fill below also
         // borrows `append_scratch` mutably.
         let pending = self
             .pending_hidden
             .as_ref()
             .ok_or_else(|| "Qwen4 MTP pending hidden is not allocated".to_string())?;
+        let cancel = |ops: &mut Qwen4Ops<'_>,
+                      target: &mut dyn SpecTarget|
+         -> Result<PrefillOutcome, String> {
+            let bundle = Self::bundle(target)?;
+            if rewind {
+                bundle.session_rewind_mtp_prefill(
+                    ops.gpu()?,
+                    &prompt_tokens[..start_pos],
+                    pending,
+                )?;
+            } else {
+                bundle.ops_reset(ops)?;
+            }
+            Ok(PrefillOutcome::Aborted)
+        };
         // Unfiltered: `mtp_prefill_chunk` decides per chunk whether the
         // scratch is used (batched fill, or the DET prompt fill).
         let mut batched_scratch = self.append_scratch.as_mut();
@@ -9886,8 +9909,7 @@ impl Qwen4MtpDrafter {
                 Ok(None) => {}
                 Err(error) => {
                     if aborted.get() {
-                        Self::bundle(target)?.ops_reset(ops)?;
-                        return Ok(PrefillOutcome::Aborted);
+                        return cancel(ops, target);
                     }
                     // The transaction restored target and head to the entry
                     // state; put the entry `pending` hidden back with them,
@@ -9910,8 +9932,7 @@ impl Qwen4MtpDrafter {
         }
         while pos < prompt_tokens.len() {
             if abort() {
-                Self::bundle(target)?.ops_reset(ops)?;
-                return Ok(PrefillOutcome::Aborted);
+                return cancel(ops, target);
             }
             // A chunk ends at the session cache's next snapshot boundary when
             // one lies inside the natural chunk, else at the natural chunk end.
@@ -9953,7 +9974,7 @@ impl Qwen4MtpDrafter {
                 abort,
             )?
             else {
-                return Ok(PrefillOutcome::Aborted);
+                return cancel(ops, target);
             };
             // Target and head both hold the exact state at `end` only now: a
             // due snapshot boundary is reported here, after the forward and the

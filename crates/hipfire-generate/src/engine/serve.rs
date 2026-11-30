@@ -2016,7 +2016,7 @@ impl Batch for Ctx<'_> {
             budget: live.budget,
             temperature: live.sampler.temperature,
             prompt_done: &mut live.prompt_done,
-            attempt: Some(live.key.attempt_id),
+            batch: Some((live.key.attempt_id, live.tag)),
         })
     }
 }

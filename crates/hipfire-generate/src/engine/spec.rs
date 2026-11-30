@@ -226,9 +226,17 @@ pub struct DraftForwards<'a> {
     pub temperature: f32,
     /// When the prompt finished (the prefill/decode split).
     pub prompt_done: &'a mut Option<Instant>,
-    /// A batch request's attempt, whose scope the prompt's progress reports
-    /// to; `None`: the daemon's request scope.
-    pub attempt: Option<u64>,
+    /// The attempt and scheduler tag of a resident batch request.
+    pub batch: Option<(u64, u64)>,
+}
+
+fn set_prefill_rewind(d: &mut dyn Speculator, start: Option<usize>) {
+    if let Some(native) = d
+        .drafter_any_mut()
+        .and_then(|any| any.downcast_mut::<hipfire_arch_qwen4::mtp_spec::Qwen4MtpDrafter>())
+    {
+        native.set_prefill_rewind(start);
+    }
 }
 
 impl Forwards for DraftForwards<'_> {
@@ -247,8 +255,8 @@ impl Forwards for DraftForwards<'_> {
     ) -> Result<Option<u32>, String> {
         let id = self.id;
         let _progress = self
-            .attempt
-            .map(|attempt| hipfire_runtime::prefill_progress::scope(id, Some(attempt)));
+            .batch
+            .map(|(attempt, _)| hipfire_runtime::prefill_progress::scope(id, Some(attempt)));
         let prompt = self.prompt;
         // The request writes the prompt, its budget and one window past the
         // last seed (one-shot advisory for the session begin inside prefill).
@@ -261,6 +269,9 @@ impl Forwards for DraftForwards<'_> {
         // Two-stage prefill: the first token returns before the drafter's
         // last head fill ([`Forwards::finish_prefill`]).
         d.defer_prefill_tail(true);
+        if self.batch.is_some() && start > 0 {
+            set_prefill_rewind(d, Some(start));
+        }
         let outcome = spec_prefill(
             None,
             self.gpu,
@@ -275,6 +286,9 @@ impl Forwards for DraftForwards<'_> {
             &|| check_abort(id),
         );
         d.defer_prefill_tail(false);
+        if self.batch.is_some() && start > 0 {
+            set_prefill_rewind(d, None);
+        }
         match outcome? {
             PrefillOutcome::Ready { first_token } => {
                 self.target.map_ahead_for_decode(
@@ -286,7 +300,12 @@ impl Forwards for DraftForwards<'_> {
                 *self.prompt_done = Some(Instant::now());
                 Ok(Some(first_token))
             }
-            PrefillOutcome::Aborted => Ok(None),
+            PrefillOutcome::Aborted => {
+                if let Some((_, tag)) = self.batch {
+                    eprintln!("[engine] request {tag} cancelled inside speculative prefill");
+                }
+                Ok(None)
+            }
         }
     }
 

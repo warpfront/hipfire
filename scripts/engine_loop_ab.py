@@ -115,23 +115,20 @@ class Daemon:
 
     def generate(self, rid, req, abort_at_token=None, abort_now=False):
         """Run one request to its terminal event. abort_now sends the abort right
-        behind the request (lands before or during prefill); abort_at_token sends
-        it after that many token or reasoning events (mid-decode)."""
+        behind it (lands before or during prefill); `abort_at_token` sends after N
+        token/reasoning events, or `"prefill"` at the first correlated progress event."""
         return self.generate_many([(rid, req, "now" if abort_now else abort_at_token)])[rid]
 
     def generate_many(self, specs, then=None, after=None):
         """Run several requests at once to their terminal events; returns {rid: result}.
-        specs: [(rid, req, abort)]; abort is None, "now" (sent right behind the
-        request), "start" (sent on its `gen_start`: admitted, so it lands in the
-        prompt) or N (sent after N token or reasoning events: mid-decode).
-        then: {rid: (rid2, req2)} sends rid2's `generate` right behind rid's abort.
-        after: {rid: (N, rid2, req2)} sends rid2's `generate` after rid's N-th token or
-        reasoning event (a peer that arrives while rid decodes)."""
+        specs: [(rid, req, abort)]; abort is None, "now", "start", "prefill"
+        (first correlated intermediate prefill_progress), or N (after N token events).
+        then sends a request after an abort; after sends one after N token events."""
         live = {}
 
         def generate(rid, req, abort):
             self.send({"type": "generate", "id": rid, "attempt_id": 1, **req})
-            live[rid] = {"req": req, "abort": abort, "events": [], "ids": []}
+            live[rid] = {"req": req, "abort": abort, "events": [], "ids": [], "prefill_progress": None}
             if abort == "now":
                 abort_(rid)
 
@@ -151,6 +148,12 @@ class Daemon:
                 continue
             if t == "gen_start" and s["abort"] == "start":
                 abort_(rid)
+            elif (t == "prefill_progress" and s["abort"] == "prefill"
+                  and e.get("attempt_id") == 1 and s["prefill_progress"] is None):
+                done, total = e.get("done"), e.get("total")
+                if type(done) is int and type(total) is int and 0 < done < total:
+                    s["prefill_progress"] = {k: e.get(k) for k in ("id", "attempt_id", "done", "total")}
+                    abort_(rid)
             elif t in ("token", "reasoning"):
                 s["events"].append([t[0], e.get("text", "")])
                 if isinstance(s["abort"], int) and len(s["events"]) == s["abort"]:
@@ -165,8 +168,12 @@ class Daemon:
                 else:
                     self.send({"type": "commit", "id": rid, "attempt_id": 1})
             elif t in ("done", "error"):
-                out[rid] = result(t, s["events"], s["ids"], s["req"].get("max_tokens"),
-                                  {k: v for k, v in e.items() if k not in ("type", "id", "attempt_id")})
+                r = result(t, s["events"], s["ids"], s["req"].get("max_tokens"),
+                           {k: v for k, v in e.items() if k not in ("type", "id", "attempt_id")})
+                if s["abort"] == "prefill":
+                    r.update(abort_sent=s["prefill_progress"] is not None,
+                             prefill_progress=s["prefill_progress"])
+                out[rid] = r
         return out
 
     def close(self):
@@ -273,6 +280,10 @@ BATCH_LOAD = {"continuous_batch_size": 4, "serve_vmm_batch": {}}
 # D's third turn is aborted in decode on the resident state, P's third turn right behind it.
 BATCH_TURNS = {"P": ("Explain how a hash map resolves collisions.", LONG, COLD),
                "D": ("Name five rivers in Europe.", COUNT, COUNT)}
+MTP_PREFILL_TURN0 = "For this conversation, reply with exactly: amber."
+MTP_PREFILL_B = "For a different conversation, reply with exactly: cobalt."
+MTP_PREFILL_LONG = LONG
+
 
 
 def batch_req(messages, max_tokens):
@@ -361,6 +372,119 @@ def run_batch(args, route, arm, out):
     res["refused"] = refused_records(lines, log)
     res["resident_cancels"] = refused_records(lines, log, RESIDENT_CANCEL)
     return res
+
+def native_mtp_batch_loaded(loaded):
+    engine = loaded.get("engine") or {}
+    verify, lanes = engine.get("verify") or {}, engine.get("lanes") or {}
+    return (loaded.get("arch") == "qwen4" and verify.get("engine") is True
+            and verify.get("drafter") == "mtp" and verify.get("route") == "qwen4_spec"
+            and lanes.get("windows") is True and lanes.get("records") is True)
+
+def native_mtp_batch_candidate(route, loaded):
+    load = route.get("load", {})
+    other_drafter = any(route.get(k) or load.get(k) for k in ("draft", "drafter"))
+    return (not other_drafter and loaded.get("arch") == "qwen4"
+            and (load.get("mtp_mode") == "on" or native_mtp_batch_loaded(loaded)))
+
+
+def native_mtp_batch_identity(loaded):
+    engine = loaded.get("engine") or {}
+    return loaded.get("arch"), engine.get("verify"), engine.get("lanes")
+
+
+def run_native_mtp_prefill_sequence(args, route, out, name, abort):
+    prefix = f"{out}/{route['name']}.batch.mtp-prefill.{name}"
+    wait_gpu_released()
+    env = {**arm_env(route, "engine"), "HIPFIRE_PREFILL_CHUNK_ROWS": "512"}
+    d = Daemon(args.daemon, env, prefix, args.timeout)
+    res = {}
+    try:
+        res["loaded"] = d.load(route["model"], {**route.get("load", {}),
+                                                **route.get("batch_load", BATCH_LOAD)})
+        res["native_mtp_loaded"] = native_mtp_batch_loaded(res["loaded"])
+        if res["native_mtp_loaded"]:
+            mt = route.get("max_tokens", 64)
+            a = chat_start(route, "MTP-A") + [{"role": "user", "content": MTP_PREFILL_TURN0}]
+            res["A0"] = d.generate("A0", batch_req(a, mt))
+            a += [{"role": "assistant", "content": res["A0"]["text"]},
+                  {"role": "user", "content": MTP_PREFILL_LONG}]
+            a1 = batch_req(a, mt)
+            if abort:
+                res["A1_abort"] = d.generate("A1", a1, abort_at_token="prefill")
+            b = chat_start(route, "MTP-B") + [{"role": "user", "content": MTP_PREFILL_B}]
+            res["B0"] = d.generate("B0", batch_req(b, mt))
+            res["A1_retry" if abort else "A1_control"] = d.generate(
+                "A1r" if abort else "A1", a1)
+    finally:
+        res["daemon_rc"] = d.close()
+    lines = Path(f"{prefix}.jsonl").read_text().splitlines()
+    log = Path(f"{prefix}.stderr").read_text(errors="replace")
+    res["prefill_abort_witnesses"] = refused_records(lines, log, MTP_PREFILL_CANCEL)
+    return res
+
+
+def native_mtp_prefill_checks(batch_loaded, test, control):
+    fails, reuse = [], {}
+    if not native_mtp_batch_loaded(batch_loaded):
+        fails.append("engine batch load ack is not Qwen4 native MTP")
+    for label, run in (("test", test), ("control", control)):
+        if not run or not native_mtp_batch_loaded(run.get("loaded", {})):
+            fails.append(f"{label} load ack is not Qwen4 native MTP")
+        if not run or run.get("daemon_rc") != 0:
+            fails.append(f"{label} daemon did not exit 0")
+        if run:
+            names = ("A0", "B0", "A1_retry") if label == "test" else ("A0", "B0", "A1_control")
+            for name in names:
+                r = run.get(name)
+                if not r or r["type"] != "done" or r["done"].get("loop") != "engine":
+                    fails.append(f"{label} {name} did not finish on engine")
+    if test and control and native_mtp_batch_identity(test["loaded"]) != native_mtp_batch_identity(control["loaded"]):
+        fails.append("independent test/control load acks differ")
+    a0, b0 = (toks(test.get("A0")) if test else [], toks(control.get("A0")) if control else [])
+    if not a0 or a0 != b0:
+        fails.append("test/control A0 token ids differ")
+
+    abort = test.get("A1_abort") if test else None
+    p = abort.get("prefill_progress") if abort else None
+    if not abort or abort["type"] != "done" or abort["done"].get("finish_reason") != "aborted":
+        fails.append("A1_abort did not finish aborted")
+    elif (abort["done"].get("loop") != "engine" or abort["done"].get("completion_tokens") != 0
+          or abort["events"] or abort["ids"]):
+        fails.append("A1_abort was not a zero-token engine abort")
+    if not (p and p.get("id") == "A1" and p.get("attempt_id") == 1
+            and type(p.get("done")) is int and type(p.get("total")) is int
+            and 0 < p["done"] < p["total"] and abort.get("abort_sent") is True):
+        fails.append("A1_abort missed its first correlated intermediate prefill_progress")
+    control_a1 = control.get("A1_control") if control else None
+    if not (p and control_a1 and control_a1["type"] == "done"
+            and p.get("total") == control_a1["done"].get("prefill_tokens")):
+        fails.append("A1_abort progress total differs from warm control A1 prefill_tokens")
+    if not test or "A1" not in test.get("prefill_abort_witnesses", []):
+        fails.append("A1_abort missing speculative-prefill phase witness")
+
+    for label, run, name in (("test", test, "A1_retry"), ("control", control, "A1_control")):
+        if run:
+            prev, retry = run.get("A0"), run.get(name)
+            required = hist_len(prev) if prev and prev["type"] == "done" else 0
+            cached = retry["done"].get("cached_tokens") or 0 if retry and retry["type"] == "done" else 0
+            reuse[label] = {"cached": cached, "required": required}
+            if not required or cached < required:
+                fails.append(f"{label} {name} reused {cached} < full A0 turn {required}")
+    a = toks(test.get("A1_retry")) if test else []
+    b = toks(control.get("A1_control")) if control else []
+    ids_exact = bool(a and b and all(type(t) is int for t in a + b) and a == b)
+    if not ids_exact:
+        fails.append("A1 retry/control token ids are empty or differ")
+    return {"ok": not fails, "fails": fails, "reuse": reuse,
+            "checks": {"retry_control_ids_exact": ids_exact,
+                       "phase_witness": bool(test and "A1" in test.get("prefill_abort_witnesses", []))}}
+
+
+def run_native_mtp_prefill(args, route, out, batch_loaded):
+    test = run_native_mtp_prefill_sequence(args, route, out, "abort", True)
+    control = run_native_mtp_prefill_sequence(args, route, out, "control", False)
+    return {**native_mtp_prefill_checks(batch_loaded, test, control), "test": test, "control": control}
+
 
 
 def hist_len(r):
@@ -475,7 +599,6 @@ def batch_checks(rows, expect_engine, reuse_mode="turn", ref=None, eos_ids=(), e
     if rows.get("refused"):  # the engine's own reason for a cold turn (e.g. a retired MTP lane)
         notes.append(f"lane records not continued (engine log): {', '.join(rows['refused'])}")
     return {"ok": not fails, "fails": fails, "unexercised": unex, "notes": notes, "reuse": reuse}
-
 
 def refused_records(lines, log_text, pattern=None):
     """The requests whose lane record the engine logged as not continued (or the
@@ -1340,6 +1463,52 @@ def batch_self_test():
     assert refused_records(starts, "[engine] lane record 2 not continued: x\n[engine] lane record 7 not continued: y\n"
                            ) == ["P~0", "tag 7"]
     assert refused_records(starts, "[engine] request 3 cancelled on the resident state\n", RESIDENT_CANCEL) == ["D0"]
+    loaded = {"arch": "qwen4", "engine": {"verify": {"engine": True, "drafter": "mtp",
+                                                       "route": "qwen4_spec"},
+                                          "lanes": {"windows": True, "records": True}}}
+    def mtp_rows():
+        a0 = row("warm", prefill=10)
+        a1 = row("retry", cached=hist_len(a0), prefill=12)
+        abort = row("", finish="aborted")
+        abort["done"]["completion_tokens"] = 0
+        abort.update(abort_sent=True, prefill_progress={"id": "A1", "attempt_id": 1,
+                                                         "done": 4, "total": 12})
+        return ({"loaded": loaded, "native_mtp_loaded": True, "daemon_rc": 0, "A0": a0,
+                 "B0": row("other"), "A1_abort": abort, "A1_retry": a1,
+                 "prefill_abort_witnesses": ["A1"]},
+                {"loaded": loaded, "native_mtp_loaded": True, "daemon_rc": 0, "A0": a0,
+                 "B0": row("other"), "A1_control": a1})
+    test, control = mtp_rows()
+    assert native_mtp_prefill_checks(loaded, test, control)["ok"]
+    test["prefill_abort_witnesses"] = []
+    test["A1_retry"]["done"]["cached_tokens"] = 0
+    red = native_mtp_prefill_checks(loaded, test, control)
+    assert any("phase witness" in f for f in red["fails"]) and any("full A0 turn" in f for f in red["fails"])
+    test, control = mtp_rows()
+    test["A1_abort"]["events"] = [["t", "late"]]
+    test["A1_abort"]["done"]["completion_tokens"] = 1
+    assert not native_mtp_prefill_checks(loaded, test, control)["ok"]
+    test, control = mtp_rows()
+    test["A1_retry"] = row("different", cached=hist_len(test["A0"]))
+    assert any("token ids" in f for f in native_mtp_prefill_checks(loaded, test, control)["fails"])
+    test, control = mtp_rows()
+    control["A0"] = row("cold")
+    assert any("A0 token ids" in f for f in native_mtp_prefill_checks(loaded, test, control)["fails"])
+    test, control = mtp_rows()
+    test["A1_abort"]["prefill_progress"]["total"] = 11
+    assert any("warm control A1" in f for f in native_mtp_prefill_checks(loaded, test, control)["fails"])
+    test, control = mtp_rows()
+    test["A1_abort"]["prefill_progress"]["attempt_id"] = 2
+    assert any("prefill_progress" in f for f in native_mtp_prefill_checks(loaded, test, control)["fails"])
+    assert not native_mtp_batch_loaded({"arch": "gemma4", "engine": loaded["engine"]})
+    assert native_mtp_batch_candidate({"load": {"mtp_mode": "on"}}, {"arch": "qwen4"})
+    assert native_mtp_batch_candidate({"load": {"mtp_mode": "auto"}}, loaded)
+    assert not native_mtp_batch_candidate({"load": {"mtp_mode": "on"}},
+                                          {"arch": "gemma4", "engine": loaded["engine"]})
+    assert not native_mtp_batch_candidate({"load": {"mtp_mode": "on", "drafter": "other"}},
+                                          {"arch": "qwen4"})
+    test, control = mtp_rows()
+    assert not native_mtp_prefill_checks({"arch": "qwen4"}, test, control)["ok"]
 
 
 def host_state(own_pid=None):
@@ -1483,6 +1652,7 @@ def wire_requests(lines, order):
 
 REFUSAL = re.compile(r"\[engine\] lane record (\d+) not continued")
 RESIDENT_CANCEL = re.compile(r"\[engine\] request (\d+) cancelled on the resident state")
+MTP_PREFILL_CANCEL = re.compile(r"\[engine\] request (\d+) cancelled inside speculative prefill")
 
 
 def refused_followups(lines, log_text, order):
@@ -2017,10 +2187,18 @@ def main():
         batch = {"engine": batch_checks(brows["engine"], route.get("expect_engine", False), mode, brows["legacy"],
                                         route.get("eos_ids", ()), route.get("conc", {}).get("exact_rounds", False)),
                  "legacy_reference": batch_checks(brows["legacy"], False, mode), "arms": brows}
+        loaded = brows["engine"]["loaded"]
+        batch["native_mtp_prefill"] = (run_native_mtp_prefill(args, route, out, loaded)
+                                       if native_mtp_batch_candidate(route, loaded) else None)
         unex += [f"batch: {u}" for u in batch["engine"]["unexercised"]]
         summary.append(f"batch reuse={batch['engine']['reuse']} "
                        + ("pass" if batch["engine"]["ok"] else "FAIL: " + "; ".join(batch["engine"]["fails"])))
-    ok = j["ok"] and (conc is None or conc["ok"]) and (batch is None or batch["engine"]["ok"])
+        if batch["native_mtp_prefill"] is not None:
+            mtp = batch["native_mtp_prefill"]
+            summary.append("native MTP prefill=" + ("pass" if mtp["ok"] else "FAIL: " + "; ".join(mtp["fails"])))
+    ok = (j["ok"] and (conc is None or conc["ok"])
+          and (batch is None or (batch["engine"]["ok"] and
+                                 (batch["native_mtp_prefill"] is None or batch["native_mtp_prefill"]["ok"]))))
     verdict = ("pass-partial" if unex else "pass") if ok else "fail"
     summary = ", ".join(summary)
 

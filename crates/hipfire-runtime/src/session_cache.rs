@@ -4380,6 +4380,65 @@ impl SessionDriver {
         });
     }
 
+    /// Keep the exact prefill start in the resident slot. Later prompt
+    /// boundaries can replace the pending slot before a cancel arrives.
+    pub fn retain_prefill_start(&mut self, state: &dyn SessionState, prefix: &[u32]) -> bool {
+        let Some(route) = self.turn_route() else {
+            return false;
+        };
+        let Some(scope) = state.snapshot_scope(route) else {
+            return false;
+        };
+        let key = (
+            self.cache.domain.scoped(&scope),
+            prefix.len() as u64,
+            prefix_fingerprint(prefix),
+        );
+        if self
+            .cache
+            .resident_pending
+            .as_ref()
+            .is_some_and(|r| r.key == key)
+        {
+            let pending = self.cache.resident_pending.take().unwrap();
+            if let Some(old) = self.cache.resident.replace(pending) {
+                self.cache.release_bufs.push(old.buf);
+            }
+        }
+        self.cache.resident.as_ref().is_some_and(|r| r.key == key)
+    }
+
+    /// Rewind to the retained start without disarming the turn's lane mark.
+    /// The row streams must still hold the prefix; only the fixed parts
+    /// changed in the appended suffix.
+    pub fn rewind_prefill_start(
+        &mut self,
+        gpu: &mut Gpu,
+        state: &mut dyn SessionState,
+        prefix: &[u32],
+    ) -> Result<(), String> {
+        let route = self.turn_route().ok_or("prefill rewind has no turn")?;
+        let resident = self
+            .cache
+            .resident
+            .as_ref()
+            .ok_or("prefill rewind lost its mark")?;
+        if resident.key.1 != prefix.len() as u64 || resident.key.2 != prefix_fingerprint(prefix) {
+            return Err("prefill rewind mark does not match the start".into());
+        }
+        restore_resident(
+            gpu,
+            state,
+            route,
+            resident,
+            &mut self.cache.host_restores_total,
+        )?;
+        if state.live_position(route) != Some(prefix.len()) {
+            return Err("prefill rewind did not restore all owners to the start".into());
+        }
+        Ok(())
+    }
+
     /// Take the request in flight's deepest resident snapshot of a prefix of
     /// its `prompt` out of the cache, before its state moves elsewhere (a
     /// lane): the rows that back it move along, so [`Self::restore_mark`] can

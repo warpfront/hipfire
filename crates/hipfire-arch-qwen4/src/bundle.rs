@@ -5201,6 +5201,32 @@ impl Qwen4Bundle {
         result
     }
 
+    /// Retain the prefill start on a native MTP lane store that can park it.
+    pub(crate) fn session_hold_mtp_prefill_start(&mut self, prefix: &[u32]) -> bool {
+        self.lane_topology() == "single"
+            && self.lanes().is_some_and(|store| store.spec().is_some())
+            && self
+                .with_session(|session, bundle| session.retain_prefill_start(bundle, prefix))
+                .unwrap_or(false)
+    }
+
+    pub(crate) fn session_rewind_mtp_prefill(
+        &mut self,
+        gpu: &mut Gpu,
+        prefix: &[u32],
+        pending: &GpuTensor,
+    ) -> Result<(), String> {
+        self.with_session(|session, bundle| session.rewind_prefill_start(gpu, bundle, prefix))
+            .ok_or("MTP prefill rewind has no session")??;
+        if !self
+            .session_restore_boundary_hidden(gpu, pending)
+            .map_err(|err| err.to_string())?
+        {
+            return Err("MTP prefill rewind did not restore the pending hidden row".into());
+        }
+        Ok(())
+    }
+
     /// Next absolute position the running prefill must stop at and report.
     pub(crate) fn session_next_boundary(&self) -> Option<usize> {
         self.session.as_ref()?.next_boundary()
