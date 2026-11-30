@@ -1135,6 +1135,14 @@ impl RailgunWindowQueue {
         self.lowering.command_dwords()
     }
 
+    /// Lab: the retained IB's gfx11 command dwords with each node's kernarg
+    /// address replaced by its owner (`0xca00_0000 | node`, `0xca`): two
+    /// lowerings of one program in one process compare by these bytes.
+    #[cfg(feature = "lab")]
+    pub fn normalized_command_dwords(&self) -> &[u32] {
+        self.lowering.normalized_dwords()
+    }
+
     /// Where lowering this queue spent its time (code objects loaded vs
     /// kernarg allocation / IB emission / graph creation).
     pub fn lowering_timing(&self) -> LowerTiming {

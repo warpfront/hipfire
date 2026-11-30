@@ -5,34 +5,37 @@
 //! Pinned G4 silicon receipts (design §5 G4) and their verified attach.
 //!
 //! The one pinned table is exact gfx1100's: `receipts/g4/gfx1100/
-//! cache-table.gfx1100.json`, written by `examples/g4_probe` on a 7900 XTX
-//! on 2026-11-02 from probe
-//! commit `edf212340b`, 2^20 trials per (row, rung), merged from 17 probe
-//! invocations, signed SSHSIG `railgun-g4` by `railgun-g4`. Every row
-//! the gfx1100 [`CacheTable`] uses is backed at its own rung (RAW ←
-//! `raw_vmem`+`raw_smem`, WAR ← `war`, WAW ← `waw` at `wait_inter_node`;
-//! WAR pre-writer ← `war_pre_writer` at `wait`), 0 stale; the next-weaker
-//! rung is stale for both RAW rows.
+//! cache-table.gfx1100.json`, a requalification written by
+//! `examples/g4_probe` on a 7900 XTX
+//! on 2026-11-30 under the live stack it
+//! records (loaded CP/MEC/MES/RLC/IMU firmware included), signed SSHSIG
+//! `railgun-g4` by `railgun-g4`, with its invocation receipts in
+//! `receipts/g4/gfx1100/invocations/`. The 2026-11-02 table (sha
+//! `a313f28b…`) recorded no loaded firmware, so it cannot be matched to a
+//! live stack and is not pinned.
 //!
-//! [`plan_with_pinned_g4`] attaches it only when, at attach:
-//! * the compiled-in bytes hash to [`G4_GFX1100_SHA256`];
-//! * the SSHSIG signature verifies (Ed25519 over the `railgun-g4` namespace,
-//!   SHA-512 message hash) under the pinned `allowed_signers` key;
-//! * the running host's identity equals the table's: arch, KFD unique id,
-//!   PCI bus, kernel release, amdgpu module version, ROCm version;
-//! * all four rows attach;
+//! [`plan_with_pinned_g4`] admits it only when:
+//! * [`authenticate`]: the compiled-in bytes hash to [`G4_GFX1100_SHA256`];
+//!   the SSHSIG over exactly those bytes verifies (Ed25519, `railgun-g4`,
+//!   SHA-512) under a key whose fingerprint is the pinned trust root; every
+//!   `merged_from` invocation is compiled in by sha256, ran under the
+//!   table's stack and agrees with its counts; each backing row (RAW ←
+//!   `raw_vmem` + `raw_smem`, WAR ← `war`, WAW ← `waw` at
+//!   `wait_inter_node`; pre-writer ← `war_pre_writer` at `wait`) ran >= 2^20
+//!   trials with 0 stale, and its discriminating control was stale;
+//! * the live stack ([`G4HostIdentity`]) equals the probed one field by
+//!   field;
+//! * a FRESH copy of the unreceipted table attaches exactly 4 rows (a
+//!   partial or failed attach is discarded, never published);
+//! * every mutable hazard resource is local `hipMalloc` VRAM
+//!   ([`G4Backing`], from the caller's allocation ledger);
 //! * the plan is a full dependent trace: identical (boundaries, edges, op
 //!   stream) to the `TierD` plan, one segment, a RAW edge and
-//!   `WaitIdle + InterNode` at every non-entry boundary. Every other plan
-//!   shape stays on the strict `UnreceiptedSystem` lowering.
+//!   `WaitIdle + InterNode` at every non-entry boundary.
 //!
-//! The table carries no CP firmware identity (the probe did not record it).
-//! [`G4HostIdentity::firmware`] records the live ME/MEC/PFP/RLC versions with
-//! every attach so a receipt names the firmware it ran under; it is not
-//! compared. A receipt never lowers the plan-guard floor: it moves a gfx1100
-//! row from the strict lowering (`WaitIdle + System`) to the row's own
-//! Redline-parity rung (`WaitIdle + InterNode`, or the bare `WaitIdle`
-//! pre-writer row), byte-identical to [`crate::plan::RowPolicy::TierD`].
+//! Every other case keeps the strict `UnreceiptedSystem` lowering. A receipt
+//! never lowers the plan-guard floor; an admitted plan is byte-identical to
+//! [`crate::plan::RowPolicy::TierD`] (Redline parity).
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -45,16 +48,23 @@ use crate::kernel::KernelProgram;
 use crate::plan::{plan, CacheTable, G4Table, Hazard, Pm4Plan, RowPolicy, Rung};
 use crate::Binding;
 
-/// SHA-256 of the pinned gfx1100 G4 table.
+/// SHA-256 of the pinned gfx1100 G4 table (requalification, 2026-11-30).
 pub const G4_GFX1100_SHA256: &str =
-    "a313f28bc483b468118f43d3a951f28ef3db8caf8f47b4286ed55249f484ab25";
+    "da2cf3b480fed8cdc280f2719ceb62c7a565b48768a3b8723e48cc0a5a58ba1a";
 /// Trials a probe row needs at the table rung to back a row.
 pub const G4_MIN_TRIALS: u64 = 1 << 20;
 
 const GFX1100_TABLE: &[u8] = include_bytes!("../receipts/g4/gfx1100/cache-table.gfx1100.json");
 const GFX1100_SIG: &str = include_str!("../receipts/g4/gfx1100/cache-table.gfx1100.json.sig");
 /// The invocation receipts the pinned table's `merged_from` names.
-const GFX1100_INVOCATIONS: &[&[u8]] = &[];
+const GFX1100_INVOCATIONS: &[&[u8]] = &[
+    include_bytes!("../receipts/g4/gfx1100/invocations/q-raw_vmem.raw_vmem.json"),
+    include_bytes!("../receipts/g4/gfx1100/invocations/q-raw_smem-inter.raw_smem.json"),
+    include_bytes!("../receipts/g4/gfx1100/invocations/q-raw_smem-vmem.raw_smem.json"),
+    include_bytes!("../receipts/g4/gfx1100/invocations/q-war-waw-pw.war.json"),
+    include_bytes!("../receipts/g4/gfx1100/invocations/q-war-waw-pw.waw.json"),
+    include_bytes!("../receipts/g4/gfx1100/invocations/q-war-waw-pw.war_pre_writer.json"),
+];
 const ALLOWED_SIGNERS: &str = include_str!("../receipts/g4/gfx1100/allowed_signers");
 const NAMESPACE: &str = "railgun-g4";
 const PRINCIPAL: &str = "railgun-g4";
@@ -246,7 +256,25 @@ pub fn authenticate(
     allowed: &str,
     invocations: &[&[u8]],
 ) -> Result<Authenticated, String> {
-    verify_signed(table, pin, armored, allowed)?;
+    authenticate_rooted(
+        table,
+        pin,
+        armored,
+        allowed,
+        invocations,
+        SIGNER_KEY_SHA256_B64,
+    )
+}
+
+fn authenticate_rooted(
+    table: &[u8],
+    pin: &str,
+    armored: &str,
+    allowed: &str,
+    invocations: &[&[u8]],
+    root: &str,
+) -> Result<Authenticated, String> {
+    verify_signed(table, pin, armored, allowed, root)?;
     let doc: Value = serde_json::from_slice(table).map_err(|e| format!("G4 table: {e}"))?;
     if doc["schema"] != "railgun.g4.cache_table.v1" {
         return Err(format!("G4 table schema {}", doc["schema"]));
@@ -517,8 +545,15 @@ fn full_dependent_trace(candidate: &Pm4Plan, tier_d: &Pm4Plan) -> Result<(), Str
 const SIGNER_KEY_SHA256_B64: &str = "sO7Ea7CF6roq9V0WVEj72/XgAtBCKNOXwCNrEc+c+do";
 
 /// `table` hashes to `pin` and `armored` is a valid SSHSIG over exactly
-/// those bytes by the pinned signer key in the `railgun-g4` namespace.
-fn verify_signed(table: &[u8], pin: &str, armored: &str, allowed: &str) -> Result<(), String> {
+/// those bytes by the signer key whose fingerprint is `root`, in the
+/// `railgun-g4` namespace.
+fn verify_signed(
+    table: &[u8],
+    pin: &str,
+    armored: &str,
+    allowed: &str,
+    root: &str,
+) -> Result<(), String> {
     let digest = hex(&Sha256::digest(table));
     if digest != pin {
         return Err(format!("G4 table sha256 {digest} is not the pin {pin}"));
@@ -526,7 +561,7 @@ fn verify_signed(table: &[u8], pin: &str, armored: &str, allowed: &str) -> Resul
     let signer_key = allowed_key(allowed)?;
     let fingerprint =
         base64::engine::general_purpose::STANDARD_NO_PAD.encode(Sha256::digest(&signer_key));
-    if fingerprint != SIGNER_KEY_SHA256_B64 {
+    if fingerprint != root {
         return Err(format!(
             "allowed_signers key SHA256:{fingerprint} is not the trust root"
         ));
@@ -628,112 +663,286 @@ fn hex(bytes: &[u8]) -> String {
 mod tests {
     use super::*;
     use crate::plan::{plan, RowPolicy};
+    use ring::signature::{Ed25519KeyPair, KeyPair};
+    use serde_json::json;
 
-    #[test]
-    fn the_pinned_table_verifies_and_tampering_refuses() {
-        verify_pinned(GFX1100_TABLE, GFX1100_SIG, ALLOWED_SIGNERS).unwrap();
-        let mut bad = GFX1100_TABLE.to_vec();
-        let at = bad.len() / 2;
-        bad[at] ^= 1;
-        assert!(verify_pinned(&bad, GFX1100_SIG, ALLOWED_SIGNERS)
-            .unwrap_err()
-            .contains("is not the pin"));
-        // A valid-looking signature by another key refuses.
-        let other = ALLOWED_SIGNERS.replacen("AAAAIDFQ", "AAAAIDFR", 1);
-        assert!(verify_pinned(GFX1100_TABLE, GFX1100_SIG, &other).is_err());
-        // A flipped signature byte refuses.
-        let mut blob = sshsig_blob(GFX1100_SIG).unwrap();
-        let last = blob.len() - 1;
-        blob[last] ^= 1;
-        let armored = format!(
+    /// An SSHSIG (`railgun-g4`, sha512) over `data` by `key`, armored.
+    fn sign(key: &Ed25519KeyPair, data: &[u8]) -> String {
+        let string = |out: &mut Vec<u8>, s: &[u8]| {
+            out.extend_from_slice(&(s.len() as u32).to_be_bytes());
+            out.extend_from_slice(s);
+        };
+        let mut public = Vec::new();
+        string(&mut public, b"ssh-ed25519");
+        string(&mut public, key.public_key().as_ref());
+        let mut signed = b"SSHSIG".to_vec();
+        for f in [NAMESPACE.as_bytes(), b"", b"sha512", &Sha512::digest(data)] {
+            string(&mut signed, f);
+        }
+        let mut sig = Vec::new();
+        string(&mut sig, b"ssh-ed25519");
+        string(&mut sig, key.sign(&signed).as_ref());
+        let mut blob = b"SSHSIG".to_vec();
+        blob.extend_from_slice(&1u32.to_be_bytes());
+        for f in [&public[..], NAMESPACE.as_bytes(), b"", b"sha512", &sig] {
+            string(&mut blob, f);
+        }
+        format!(
             "-----BEGIN SSH SIGNATURE-----\n{}\n-----END SSH SIGNATURE-----\n",
-            base64::engine::general_purpose::STANDARD.encode(&blob)
-        );
-        assert!(verify_pinned(GFX1100_TABLE, &armored, ALLOWED_SIGNERS)
-            .unwrap_err()
-            .contains("does not verify"));
+            base64::engine::general_purpose::STANDARD.encode(blob)
+        )
+    }
+
+    struct Fixture {
+        key: Ed25519KeyPair,
+        allowed: String,
+        root: String,
+        stack: G4HostIdentity,
+    }
+
+    impl Fixture {
+        fn new() -> Self {
+            let rng = ring::rand::SystemRandom::new();
+            let pkcs8 = Ed25519KeyPair::generate_pkcs8(&rng).unwrap();
+            let key = Ed25519KeyPair::from_pkcs8(pkcs8.as_ref()).unwrap();
+            let mut blob = Vec::new();
+            for s in [&b"ssh-ed25519"[..], key.public_key().as_ref()] {
+                blob.extend_from_slice(&(s.len() as u32).to_be_bytes());
+                blob.extend_from_slice(s);
+            }
+            let b64 = base64::engine::general_purpose::STANDARD;
+            let allowed = format!(
+                "{PRINCIPAL} namespaces=\"{NAMESPACE}\" ssh-ed25519 {}\n",
+                b64.encode(&blob)
+            );
+            let root =
+                base64::engine::general_purpose::STANDARD_NO_PAD.encode(Sha256::digest(&blob));
+            let mut stack = G4HostIdentity {
+                arch: "gfx1100".into(),
+                kfd_unique_id: "GPU-test".into(),
+                ..Default::default()
+            };
+            stack.firmware.insert("mec".into(), "0x00000a78".into());
+            Self {
+                key,
+                allowed,
+                root,
+                stack,
+            }
+        }
+
+        /// One invocation per backing row: its control rung (stale) and its
+        /// admitted rung (2^20, 0 stale), then the merged table.
+        fn build(&self, edit: impl Fn(&mut Vec<Value>, &mut Value)) -> (Vec<u8>, Vec<Vec<u8>>) {
+            let mut invs: Vec<Value> = BACKING
+                .iter()
+                .map(|(row, rung, control)| {
+                    json!({"schema": "railgun.g4.receipt.v1",
+                        "identity": {"arch": "gfx1100", "started_at": "t", "stack": self.stack},
+                        "row": {"row": row, "rungs": [
+                            {"rung": control, "trials": 245760, "stale_trials": 1000, "emits_dwords": []},
+                            {"rung": rung, "trials": 1u64 << 20, "stale_trials": 0, "emits_dwords": ["c0004600", "00000407"]},
+                        ]}})
+                })
+                .collect();
+            let mut table = json!({});
+            edit(&mut invs, &mut table);
+            let bytes: Vec<Vec<u8>> = invs
+                .iter()
+                .map(|v| serde_json::to_vec(v).unwrap())
+                .collect();
+            let rows: Vec<Value> = invs
+                .iter()
+                .map(|v| json!({"row": v["row"]["row"], "weakest_safe_rung": null,
+                    "trials": v["row"]["rungs"].as_array().unwrap().iter()
+                        .map(|r| json!({"rung": r["rung"], "trials": r["trials"], "stale_trials": r["stale_trials"]}))
+                        .collect::<Vec<_>>()}))
+                .collect();
+            let merged: Vec<Value> = invs
+                .iter()
+                .zip(&bytes)
+                .map(|(v, b)| json!({"row": v["row"]["row"], "sha256": hex(&Sha256::digest(b))}))
+                .collect();
+            let mut doc = json!({"schema": "railgun.g4.cache_table.v1",
+                "identity": {"arch": "gfx1100", "stack": self.stack}, "merged_from": merged, "rows": rows});
+            if let Some(t) = table.as_object() {
+                for (k, v) in t {
+                    doc[k] = v.clone();
+                }
+            }
+            (serde_json::to_vec(&doc).unwrap(), bytes)
+        }
+
+        fn check(&self, table: &[u8], invs: &[Vec<u8>]) -> Result<Authenticated, String> {
+            let sig = sign(&self.key, table);
+            let refs: Vec<&[u8]> = invs.iter().map(Vec::as_slice).collect();
+            let pin = hex(&Sha256::digest(table));
+            authenticate_rooted(table, &pin, &sig, &self.allowed, &refs, &self.root)
+        }
     }
 
     #[test]
-    fn the_probe_identity_attaches_four_rows_and_any_other_host_refuses() {
-        let host = pinned_gfx1100_identity();
+    fn a_signed_table_authenticates_with_per_invocation_evidence() {
+        let f = Fixture::new();
+        let (table, invs) = f.build(|_, _| {});
+        let a = f.check(&table, &invs).unwrap();
+        assert_eq!(a.evidence.len(), 5);
+        assert!(a.evidence[0].contains(&hex(&Sha256::digest(&invs[0]))));
+        assert_eq!(a.rung_dwords["wait_inter_node"], vec![0xc000_4600, 0x407]);
+        assert_eq!(a.probed, f.stack);
+    }
+
+    #[test]
+    fn authentication_refuses_every_broken_link() {
+        let f = Fixture::new();
+        let (table, invs) = f.build(|_, _| {});
+        let refs: Vec<&[u8]> = invs.iter().map(Vec::as_slice).collect();
+        let sig = sign(&f.key, &table);
+        let pin = hex(&Sha256::digest(&table));
+        let err = |r: Result<Authenticated, String>| r.unwrap_err();
+        // Wrong pin, wrong trust root, the production root, a signature
+        // over other bytes.
+        assert!(err(authenticate_rooted(
+            &table,
+            &"0".repeat(64),
+            &sig,
+            &f.allowed,
+            &refs,
+            &f.root
+        ))
+        .contains("pin"));
+        assert!(err(authenticate_rooted(
+            &table, &pin, &sig, &f.allowed, &refs, "x"
+        ))
+        .contains("trust root"));
+        assert!(err(authenticate(&table, &pin, &sig, &f.allowed, &refs)).contains("trust root"));
+        let other = sign(&f.key, b"other bytes");
+        assert!(err(authenticate_rooted(
+            &table, &pin, &other, &f.allowed, &refs, &f.root
+        ))
+        .contains("does not verify"));
+        // A missing invocation receipt.
+        assert!(err(f.check(&table, &invs[1..])).contains("not pinned"));
+        // No live-stack identity (the 2026-11-02 table's shape).
+        let (t, i) = f.build(|_, t| t["identity"] = json!({"arch": "gfx1100"}));
+        assert!(err(f.check(&t, &i)).contains("live-stack"));
+        // An invocation under another stack (firmware).
+        let (t, i) = f.build(|v, _| v[2]["identity"]["stack"]["firmware"]["mec"] = json!("0x1"));
+        assert!(err(f.check(&t, &i)).contains("another stack"));
+        // An admitted rung stale, short, or a control that did not fire.
+        let (t, i) = f.build(|v, _| v[0]["row"]["rungs"][1]["stale_trials"] = json!(1));
+        assert!(err(f.check(&t, &i)).contains("stale in"));
+        let (t, i) = f.build(|v, _| v[3]["row"]["rungs"][1]["trials"] = json!(1000));
+        assert!(err(f.check(&t, &i)).contains("stale in"));
+        let (t, i) = f.build(|v, _| v[1]["row"]["rungs"][0]["stale_trials"] = json!(0));
+        assert!(err(f.check(&t, &i)).contains("control"));
+        // Table counts that are not the invocation's.
+        let (mut t, i) = f.build(|_, _| {});
+        let mut doc: Value = serde_json::from_slice(&t).unwrap();
+        doc["rows"][0]["trials"][1]["trials"] = json!(1u64 << 21);
+        t = serde_json::to_vec(&doc).unwrap();
+        assert!(err(f.check(&t, &i)).contains("table counts"));
+    }
+
+    #[test]
+    fn the_pinned_table_authenticates_and_its_stack_is_compared_in_full() {
+        let auth = pinned_gfx1100().unwrap();
+        assert_eq!(auth.evidence.len(), 5);
+        let host = auth.probed.clone();
         assert!(!host.kfd_unique_id.is_empty());
-        let mut table = CacheTable::for_arch("gfx1100").unwrap();
-        let attach = table.attach_pinned_g4(&host).unwrap();
+        let bare = CacheTable::for_arch("gfx1100").unwrap();
+        let (fresh, attach) = attached_gfx1100(&bare, &host).unwrap();
         assert_eq!(attach.rows, 4);
-        assert!(table.rows.iter().all(|r| r
-            .g4_receipt
-            .as_deref()
-            .is_some_and(|s| s.contains(G4_GFX1100_SHA256))));
-        for (field, edit) in [
-            (
-                "kernel",
-                (|h: &mut G4HostIdentity| h.kernel.push('x')) as fn(&mut _),
-            ),
+        assert!(fresh.rows.iter().all(|r| r.g4_receipt.is_some()));
+        assert!(bare.rows.iter().all(|r| r.g4_receipt.is_none()));
+        let edits: [(&str, fn(&mut G4HostIdentity)); 6] = [
+            ("kernel", |h| h.kernel.push('x')),
             ("amdgpu_module_version", |h| {
                 h.amdgpu_module_version.push('x')
             }),
             ("kfd_unique_id", |h| h.kfd_unique_id.push('x')),
             ("bus", |h| h.bus = "0000:66:00.0".into()),
-            ("rocm_version", |h| h.rocm_version = "7.2.0".into()),
-        ] {
+            ("firmware", |h| {
+                h.firmware.insert("mec".into(), "0x1".into());
+            }),
+            ("queue_env", |h| {
+                h.queue_env.insert("GPU_MAX_HW_QUEUES".into(), "1".into());
+            }),
+        ];
+        for (field, edit) in edits {
             let mut other = host.clone();
             edit(&mut other);
-            let mut t = CacheTable::for_arch("gfx1100").unwrap();
-            let e = t.attach_pinned_g4(&other).unwrap_err();
+            let e = attached_gfx1100(&bare, &other).unwrap_err();
             assert!(e.contains(field), "{field}: {e}");
-            assert!(t.rows.iter().all(|r| r.g4_receipt.is_none()), "{field}");
         }
-        // Firmware is recorded, never compared.
-        let mut fw = host.clone();
-        fw.firmware = vec![("mec".into(), "0x000001f0".into())];
-        CacheTable::for_arch("gfx1100")
-            .unwrap()
-            .attach_pinned_g4(&fw)
-            .unwrap();
-        // No pinned table for another arch.
-        assert!(CacheTable::for_arch("gfx1201")
-            .unwrap()
-            .attach_pinned_g4(&host)
-            .is_err());
+        // Not the gfx1100 table, or an already receipted one.
+        assert!(attached_gfx1100(&CacheTable::for_arch("gfx1201").unwrap(), &host).is_err());
+        assert!(attached_gfx1100(&fresh, &host).is_err());
     }
 
     fn program(launches: &[crate::kernel::LaunchRecord]) -> KernelProgram {
         crate::kernel::author("gfx1100", launches)
     }
 
+    fn vram(_: &Binding) -> G4Backing {
+        G4Backing::HipMallocDeviceLocal
+    }
+
     /// n_k loads X_k stores X_{k+1}: RAW at every boundary.
-    #[test]
-    fn a_full_dependent_trace_attaches_and_equals_the_tier_d_plan() {
+    fn chain() -> KernelProgram {
         use crate::kernel::tests::{launch, ptr};
         use crate::kernel::MemClass::*;
         let two = vec![ptr(0, &[VmemLoad]), ptr(8, &[VmemStore])];
         let x = |k: u64| 0x7000_0000 + (k << 24);
-        let p = program(
+        program(
             &(0..6)
                 .map(|k| launch(&[(0, x(k)), (8, x(k + 1))], 16, two.clone()))
                 .collect::<Vec<_>>(),
-        );
+        )
+    }
+
+    #[test]
+    fn a_full_dependent_trace_attaches_and_equals_the_tier_d_plan() {
+        let p = chain();
+        let host = pinned_gfx1100().unwrap().probed;
         let bare = CacheTable::for_arch("gfx1100").unwrap();
-        let (pl, attach) = plan_with_pinned_g4(&p, &bare, &pinned_gfx1100_identity());
-        assert_eq!(attach.unwrap().rows, 4);
+        let (pl, attach) = plan_with_pinned_g4(&p, &bare, &host, &vram);
+        let attach = attach.unwrap();
+        // X_1..X_6 are written; X_0 is only read.
+        assert_eq!((attach.rows, attach.domain_resources), (4, 6));
         let tier_d = plan(&p, &bare, RowPolicy::TierD);
         let ops = |p: &Pm4Plan| p.segment_ops(&p.segments[0]);
         assert_eq!(ops(&pl), ops(&tier_d));
         assert_eq!(pl.rows_used, tier_d.rows_used);
         // Positive control: the unreceipted strict plan differs.
-        assert_ne!(
-            ops(&plan(&p, &bare, RowPolicy::UnreceiptedSystem)),
-            ops(&tier_d)
-        );
-        // Another host refuses and stays strict.
-        let mut other = pinned_gfx1100_identity();
+        let strict = plan(&p, &bare, RowPolicy::UnreceiptedSystem);
+        assert_ne!(ops(&strict), ops(&tier_d));
+        // Another stack refuses and stays strict.
+        let mut other = host.clone();
         other.kernel.push('x');
-        let (pl, attach) = plan_with_pinned_g4(&p, &bare, &other);
+        let (pl, attach) = plan_with_pinned_g4(&p, &bare, &other, &vram);
         assert!(attach.is_err());
+        assert_eq!(ops(&pl), ops(&strict));
+    }
+
+    #[test]
+    fn a_resource_outside_local_vram_refuses_and_stays_strict() {
+        let p = chain();
+        let host = pinned_gfx1100().unwrap().probed;
+        let bare = CacheTable::for_arch("gfx1100").unwrap();
+        let gtt = |b: &Binding| {
+            if b.base == 0x7300_0000 {
+                G4Backing::Other("host-visible GTT".into())
+            } else {
+                G4Backing::HipMallocDeviceLocal
+            }
+        };
+        let (pl, attach) = plan_with_pinned_g4(&p, &bare, &host, &gtt);
+        assert!(attach.unwrap_err().contains("outside the G4 domain"));
+        let strict = plan(&p, &bare, RowPolicy::UnreceiptedSystem);
         assert_eq!(
-            ops(&pl),
-            ops(&plan(&p, &bare, RowPolicy::UnreceiptedSystem))
+            pl.segment_ops(&pl.segments[0]),
+            strict.segment_ops(&strict.segments[0])
         );
     }
 
@@ -750,10 +959,10 @@ mod tests {
             launch(&[(0, b), (8, c)], 16, two),
             launch(&[(8, a)], 16, vec![ptr(8, &[VmemStore])]),
         ]);
+        let host = pinned_gfx1100().unwrap().probed;
         let bare = CacheTable::for_arch("gfx1100").unwrap();
-        let (pl, attach) = plan_with_pinned_g4(&p, &bare, &pinned_gfx1100_identity());
-        let e = attach.unwrap_err();
-        assert!(e.contains("refused"), "{e}");
+        let (pl, attach) = plan_with_pinned_g4(&p, &bare, &host, &vram);
+        assert!(attach.unwrap_err().contains("refused"));
         let strict = plan(&p, &bare, RowPolicy::UnreceiptedSystem);
         assert_eq!(
             pl.segment_ops(&pl.segments[0]),

@@ -389,6 +389,11 @@ pub(crate) struct OwnedWindowLowering {
     /// The stream's PM4 architecture: decides the dispatch packet's native
     /// dimension unit (gfx12 work-items, gfx11 workgroups).
     architecture: Pm4Architecture,
+    /// Lab: the gfx11 command dwords with every node's kernarg address
+    /// replaced by its owner (`0xca00_0000 | node`, `0xca`), so two lowerings
+    /// of one program compare by IB bytes.
+    #[cfg(feature = "lab")]
+    normalized: Vec<u32>,
 }
 
 /// Lower `program` (one segment spanning every node, every node PM4) through
@@ -500,6 +505,62 @@ fn lower_owned(
         .map(|(i, b)| b.ok_or_else(|| format!("node {i} was never dispatched")))
         .collect::<Result<_, _>>()?;
     let command_dwords = commands.len_dwords();
+    // The lowering's SET_SH_REG writes skip values the SH state already holds,
+    // so a kernarg high dword is only emitted where it changes: two lowerings
+    // of one trace into different kernarg addresses differ in packet shape,
+    // not in meaning. Normalize to the effective state instead: every packet
+    // but SET_SH_REG verbatim, each DISPATCH_DIRECT preceded by the full SH
+    // state it executes under (register, value pairs in register order), with
+    // each kernarg address pair in COMPUTE_USER_DATA replaced by its owner node.
+    #[cfg(feature = "lab")]
+    let normalized = {
+        const SET_SH_REG: u32 = 0x76;
+        const DISPATCH_DIRECT: u32 = 0x15;
+        const COMPUTE_USER_DATA_0: u32 = 0x240;
+        let owners: std::collections::HashMap<u64, u32> = kernargs
+            .iter()
+            .enumerate()
+            .map(|(i, k)| (k.address() as u64, i as u32))
+            .collect();
+        let dwords = commands.gfx11_dwords().unwrap_or_default();
+        let mut state = std::collections::BTreeMap::<u32, u32>::new();
+        let mut d = Vec::with_capacity(dwords.len());
+        let mut cursor = 0usize;
+        while cursor < dwords.len() {
+            let header = dwords[cursor];
+            let opcode = (header >> 8) & 0xff;
+            let next = (cursor + 2 + ((header >> 16) & 0x3fff) as usize).min(dwords.len());
+            let body = &dwords[cursor + 1..next];
+            if opcode == SET_SH_REG && !body.is_empty() {
+                for (k, v) in body[1..].iter().enumerate() {
+                    state.insert(body[0] + k as u32, *v);
+                }
+                cursor = next;
+                continue;
+            }
+            if opcode == DISPATCH_DIRECT {
+                let mut snapshot: Vec<(u32, u32)> = state.iter().map(|(r, v)| (*r, *v)).collect();
+                let mut j = 0;
+                while j + 1 < snapshot.len() {
+                    let (r, lo) = snapshot[j];
+                    let (r1, hi) = snapshot[j + 1];
+                    let user = (COMPUTE_USER_DATA_0..COMPUTE_USER_DATA_0 + 16).contains(&r);
+                    match owners.get(&(u64::from(hi) << 32 | u64::from(lo))) {
+                        Some(owner) if user && r1 == r + 1 => {
+                            snapshot[j].1 = 0xca00_0000 | owner;
+                            snapshot[j + 1].1 = 0xca;
+                            j += 2;
+                        }
+                        _ => j += 1,
+                    }
+                }
+                d.extend(snapshot.into_iter().flat_map(|(r, v)| [r, v]));
+            }
+            d.extend_from_slice(&dwords[cursor..next]);
+            cursor = next;
+        }
+        d
+    };
     let graph = commands.create_graph(device, graph_pool, None, false)?;
     let publish = kernargs
         .iter()
@@ -512,6 +573,8 @@ fn lower_owned(
         publish,
         command_dwords,
         architecture,
+        #[cfg(feature = "lab")]
+        normalized,
     })
 }
 
@@ -770,6 +833,12 @@ impl OwnedWindowLowering {
     /// Command dwords of the retained indirect buffer.
     pub(crate) fn command_dwords(&self) -> u32 {
         self.command_dwords
+    }
+
+    /// Lab: the command dwords with kernarg addresses replaced by owners.
+    #[cfg(feature = "lab")]
+    pub(crate) fn normalized_dwords(&self) -> &[u32] {
+        &self.normalized
     }
 
     /// Replace node `node`'s whole kernarg segment (one

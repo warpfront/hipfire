@@ -23,7 +23,7 @@ protocol, certification list, estimate).
 
 ## Left
 - Never run on a device: PCI/ROCr match, kernarg pool, IB creation, geometry patch, self-check, replay on the XTX.
-- G4 receipt: done (RaonG4X 2026-11-02, 4/4 rows, pinned and verified by `railgun::g4`, sha `a313f28b…`); products stay on `RowPolicy::UnreceiptedSystem` except a full dependent trace planned through `railgun::g4::plan_with_pinned_g4` on the probed host.
+- G4 receipt: done. The XTX requalification of 2026-11-30 (sha `da2cf3b4…`, 4/4 rows, live stack incl. loaded firmware) is pinned and authenticated by `railgun::g4`; the 2026-11-02 table recorded no firmware and is not pinned. Products stay on `RowPolicy::UnreceiptedSystem` except a full dependent trace in local hipMalloc VRAM admitted by `railgun::g4::plan_with_pinned_g4` on the probed stack.
 - `railgun-cert coverage` for the exact gfx1100 Raon objects (peacemaker gfx1100 table lift gaps unknown).
 - Owner wiring in `hipfire-arch-raon/src/railgun_decode.rs` (`ARCH = "gfx1201"` on raon-railgun-stack-045).
 - Byte oracle + perf gate on the XTX. M1/M2 shadow diff for gfx1100 not ported (stays gfx12-only, refuses).
