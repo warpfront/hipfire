@@ -508,21 +508,24 @@ def batch_checks(rows, expect_engine, reuse_mode="turn", ref=None, eos_ids=(), e
       turn 1; P3, D~3, D3r their committed turn 2; P4 (behind D4's prompt abort), D~4
       and D4r their committed turn 3; P5 (behind cold C0's prompt abort, a rollback) its
       committed turn 4; P~2 (after a cold decode abort) its committed turn 1.
-      P~2 tests record eviction only with four Qwen4 record lanes and a decode abort.
+      P~2 tests eviction only with four Qwen4 AR or native MTP record lanes and a decode abort.
     - reuse_mode "prompt" (a template that re-renders earlier replies, Gemma 4): the
       reply is never reusable, so every follow-up reuses more than 0 and at least
       the `ref` arm's (legacy) reuse of the same request. P~2 tests snapshot reuse.
     - a retry reuses at least its control (the abort lost nothing), and with the
       control's reuse gives the control's tokens and ids
-    - expect_engine: the engine logged the D2, D3, D4, C0 and C1 aborts on the resident state
-      (`resident_cancels`); a lane cancel passes the reuse gates but tests another path;
-      and every finished request counts its ids minus a terminal EOS (`eos_ids`)
+    - expect_engine: D2, D3, D4, C0 and C1 need a resident cancel log, except when
+      C1 finishes before the abort trigger. Finished requests count their IDs minus a terminal EOS.
     - expect_engine: S0, which moved into a lane mid-decode, and S1 equal their
       controls S0c and S1c (each run alone) at the same reuse; with `exact_rounds`
       (`conc.exact_rounds`) they and the twins also ran as many spec windows"""
     fails, unex, notes = [], [], []
     cached = lambda r: r["done"].get("cached_tokens") or 0
     same = lambda a, b: (a["events"], a["ids"]) == (b["events"], b["ids"])
+    c1 = rows["C1"]
+    c1_events = len(c1["events"])
+    c1_finished_early = (c1_events < C1_ABORT_EVENTS and c1["type"] == "done"
+                         and c1["done"].get("finish_reason") in ("stop", "length"))
     for name in ("P0", "P~0", "D0", "D~0", "P1", "P~1", "D1", "D~1", "P1r", "D1r", "D2", "P2", "D2r", "D~2",
                  "D3", "P3", "D3r", "D~3", "D4", "P4", "D4r", "D~4", "C0", "P5", "C1", "P~2",
                  "S0c", "S1c", "S0", "S1"):
@@ -532,7 +535,7 @@ def batch_checks(rows, expect_engine, reuse_mode="turn", ref=None, eos_ids=(), e
             continue
         if expect_engine and r["done"].get("loop") != "engine":
             fails.append(f"{name} loop {r['done'].get('loop')!r}")
-        if aborted and r["done"].get("finish_reason") != "aborted":
+        if aborted and r["done"].get("finish_reason") != "aborted" and not (name == "C1" and c1_finished_early):
             unex.append(f"{name}: the abort did not land (finish_reason {r['done'].get('finish_reason')})")
         if not aborted and not (r["done"].get("continuous_batch") or {}).get("executed"):
             unex.append(f"{name} ran on the singleton route, not batched")
@@ -542,18 +545,27 @@ def batch_checks(rows, expect_engine, reuse_mode="turn", ref=None, eos_ids=(), e
     for name in ("D1", "D2", "C1"):
         if len(rows[name]["events"]) > rows[name]["max_tokens"] // 2:
             unex.append(f"{name}: the abort landed at {len(rows[name]['events'])}/{rows[name]['max_tokens']} events")
-    c1_events = len(rows["C1"]["events"])
-    if c1_events < C1_ABORT_EVENTS:
+    if c1_finished_early:
+        unex.append(f"C1: finished after {c1_events} decode events, before the {C1_ABORT_EVENTS}-event abort trigger")
+    elif c1_events < C1_ABORT_EVENTS:
         unex.append(f"C1: the abort landed after {c1_events} decode events, before the {C1_ABORT_EVENTS}-event trigger")
     if expect_engine:
         for name in ("D2", "D3", "D4", "C0", "C1"):
+            if name == "C1" and c1_finished_early:
+                continue
             if name not in rows.get("resident_cancels", []):
                 fails.append(f"{name}: the abort did not land on the resident state (engine log)")
         if reuse_mode == "turn":
             loaded = rows.get("loaded") or {}
-            lanes = (loaded.get("engine") or {}).get("lanes") or {}
+            engine = loaded.get("engine") or {}
+            lanes = engine.get("lanes") or {}
+            ar = engine.get("ar") or {}
+            plain_ar = (ar.get("engine") is True and ar.get("route") == "qwen4_ar"
+                        and engine.get("verify") is None and lanes.get("windows") is False)
             if loaded.get("arch") != "qwen4" or lanes.get("capacity") != 4 or not lanes.get("records"):
                 unex.append("C1: eviction needs four Qwen4 record lanes")
+            elif not (plain_ar or native_mtp_batch_loaded(loaded)):
+                unex.append("C1: eviction needs Qwen4 AR or native MTP")
     for a, b in (("P0", "P~0"), ("D0", "D~0")):
         if not same(rows[a], rows[b]):
             fails.append(f"twins {a}/{b} differ at turn 0")
@@ -1410,7 +1422,9 @@ def batch_self_test():
                 "C0": row("", finish="aborted"), "P5": row("st", cached=35), "daemon_rc": 0,
                 "C1": row("x" * 8, finish="aborted", mt=256), "P~2": row("uv", cached=14),
                 "resident_cancels": ["D2", "D3", "D4", "C0", "C1"],
-                "loaded": {"arch": "qwen4", "engine": {"lanes": {"capacity": 4, "records": True}}},
+                "loaded": {"arch": "qwen4", "engine": {
+                    "ar": {"engine": True, "route": "qwen4_ar"}, "verify": None,
+                    "lanes": {"capacity": 4, "records": True, "windows": False}}},
                 "S0": row(), "S1": row(), "S0c": row(), "S1c": row()}
         base["S0"]["done"]["continuous_batch"]["max_active_lanes"] = 2
         return {**base, **over}
@@ -1429,6 +1443,31 @@ def batch_self_test():
         partial = batch_checks(rows(C1=row("x" * n, finish="aborted", mt=256)), True)
         assert partial["ok"] and partial["unexercised"] == [
             f"C1: the abort landed after {n} decode events, before the 8-event trigger"], partial
+    # Four DFlash2 record lanes do not park a resident speculative cancel (HIPF-730).
+    w = rows()
+    w["loaded"]["engine"].update(ar={"engine": False, "route": "qwen4_ar"},
+                                 verify={"engine": True, "route": "qwen4_spec", "drafter": "dflash2"})
+    partial = batch_checks(w, True)
+    assert partial["ok"] and partial["unexercised"] == [
+        "C1: eviction needs Qwen4 AR or native MTP"], partial
+    # No cancel is sent when C1 stops before the trigger. Reuse is still mandatory.
+    w = rows(C1=row("", finish="stop", mt=256), resident_cancels=["D2", "D3", "D4", "C0"])
+    partial = batch_checks(w, True)
+    assert partial["ok"] and partial["unexercised"] == [
+        "C1: finished after 0 decode events, before the 8-event abort trigger"], partial
+    w["P~2"] = row("uv", cached=0)
+    lost = batch_checks(w, True)
+    assert not lost["ok"] and lost["fails"] == ["P~2 reused 0 < 14 (its committed turn 1)"]
+    assert lost["unexercised"] == partial["unexercised"], lost
+    w["P~2"] = row("uv", cached=14)
+    w["C1"]["done"]["finish_reason"] = "aborted"
+    assert batch_checks(w, True)["fails"] == [
+        "C1: the abort did not land on the resident state (engine log)"]
+    w = rows(**{"P~2": row("uv", cached=0)})
+    w["loaded"]["engine"]["lanes"]["capacity"] = 5
+    lost = batch_checks(w, True)
+    assert not lost["ok"] and lost["fails"] == ["P~2 reused 0 < 14 (its committed turn 1)"]
+    assert lost["unexercised"] == ["C1: eviction needs four Qwen4 record lanes"], lost
     # a lane that a peer's arrival moved mid-decode equals its twin, also in windows (HIPF-642)
     assert batch_checks(rows(S0=row("aX")), True)["fails"] == ["S0 differs from S0c at the same reuse"]
     assert batch_checks(rows(S0=row()), True)["unexercised"] == ["S0: S1 did not overlap it"]
