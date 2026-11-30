@@ -376,7 +376,7 @@ impl Gpu {
             ));
         }
         #[cfg(feature = "lab")]
-        let lab_mode = if matches!(act, SymAct::A8) && (gfx11 || self.arch == "gfx1201") {
+        let lab_mode = if matches!(act, SymAct::A8) && (gfx11 || self.arch_caps.is_gfx1201()) {
             lab_m1::admit(m, k, m_total, x_src_rows, x_row_div)
         } else {
             None
@@ -792,7 +792,10 @@ impl Gpu {
         experts_symmetric: bool,
         plant: u8,
     ) -> HipResult<()> {
-        if !matches!(self.arch.as_str(), "gfx1100" | "gfx1151" | "gfx1201") {
+        if !(self.arch_caps.is_gfx1100()
+            || self.arch_caps.is_gfx1151()
+            || self.arch_caps.is_gfx1201())
+        {
             return Err(hip_bridge::HipError::new(
                 0,
                 "lab_expert_m1_arm: gfx1100 / gfx1151 / gfx1201 only",
