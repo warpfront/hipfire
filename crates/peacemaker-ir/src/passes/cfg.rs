@@ -62,7 +62,15 @@ pub fn base_dwords(form: Form, arch: crate::inst::Arch) -> usize {
 
 /// Dword width of a decoded instruction, including any literal.
 pub fn dwords_of(inst: &Inst, arch: crate::inst::Arch) -> usize {
-    base_dwords(inst.form, arch) + usize::from(inst.literal.is_some())
+    base_dwords(inst.form, arch) + usize::from(dpp_extension(inst)) + usize::from(inst.literal.is_some())
+}
+
+/// The DPP control dword of an encoding-variant DPP instruction. The gfx11 XML table keeps the base
+/// [`Form`] (`Vop1`/`Vop2`/`Vopc`/`Vop3`/`Vop3p`) for its `*_DPP16` / `*_DPP8` variants (the form-tabled
+/// `Vop1Dpp`/`Vop2Dpp` rows already count it), so the variant's encoding name carries the extra dword.
+fn dpp_extension(inst: &Inst) -> bool {
+    !matches!(inst.form, Form::Vop1Dpp | Form::Vop1Dpp8 | Form::Vop2Dpp)
+        && inst.variant.is_some_and(|v| v.encoding.contains("DPP"))
 }
 
 /// Dword PCs per layout position plus per-instruction widths, as computed by
@@ -687,6 +695,16 @@ mod tests {
     use crate::effects::{Effects, MemClass, MemEffect, OrderType, SrcRead};
     use crate::inst::{Arch, Opcode};
     use crate::isa;
+
+    /// A gfx11 DPP16 `v_add_nc_u32` keeps `Form::Vop2` but is two dwords (word 1 is the DPP control): counted
+    /// as one it shortened the kernel and put every later branch target outside it (EXPERT-M1 gate/up).
+    #[test]
+    fn gfx11_dpp_variant_instructions_count_their_control_dword() {
+        let (dpp, n) = crate::codec::gfx11::decode(Arch::Gfx1100, &[0x4a24_36fa, 0xff09_621b]).unwrap();
+        assert_eq!((n, dwords_of(&dpp, Arch::Gfx1100)), (2, 2));
+        let (plain, n) = crate::codec::gfx11::decode(Arch::Gfx1100, &[0x4a24_3602]).unwrap();
+        assert_eq!((n, dwords_of(&plain, Arch::Gfx1100)), (1, 1));
+    }
 
     /// gfx1200 shares gfx1201's instruction widths: a 3-dword gfx12 VMEM word counted as 2 shifts
     /// every later PC and turns valid backward branches into mid-instruction targets.
