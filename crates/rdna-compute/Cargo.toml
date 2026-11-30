@@ -1322,6 +1322,12 @@ required-features = ["lab"]
 name = "railgun_persistent_cancel_smoke"
 required-features = ["lab"]
 
+# Owned-lowering plan guard on one gfx1201 or exact gfx1100 card: refusal of
+# weakened plans before submit, planner plans equal eager; `--features lab`.
+[[example]]
+name = "railgun_planguard_smoke"
+required-features = ["lab"]
+
 
 # TP4 bf16 peer-push collective chain on four gfx1201 cards; `--features lab`.
 [[example]]

@@ -639,7 +639,7 @@ pub fn plan(program: &KernelProgram, table: &CacheTable, policy: RowPolicy) -> P
     if let Some(first) = segment_start {
         segments.push(Segment { first, end: n });
     }
-    Pm4Plan {
+    let planned = Pm4Plan {
         policy,
         segments,
         boundaries,
@@ -647,7 +647,16 @@ pub fn plan(program: &KernelProgram, table: &CacheTable, policy: RowPolicy) -> P
         skips,
         groups: group_plans,
         pending: crate::admission::program_pending(program),
+    };
+    // Every plan any unit test derives must pass the independent owned-lowering
+    // guard (`crate::planguard`): the two derivations agree on the whole
+    // existing test corpus (single-segment plans over the table's own arch).
+    #[cfg(test)]
+    if planned.is_single_segment(n) && table.arch == program.arch {
+        crate::planguard::check_plan_floor(program, &planned, table)
+            .unwrap_or_else(|e| panic!("planner/guard disagree: {e}"));
     }
+    planned
 }
 
 fn note_loads(

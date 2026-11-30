@@ -295,6 +295,25 @@ pub(crate) enum OwnedBoundedWait {
     Failed(OwnedReplayFailure),
 }
 
+/// The plan guard of every owned lowering ([`LoweringContext::lower`]): the
+/// plan must carry, at every boundary, at least the visibility of the
+/// program arch's [`rp::CacheTable`] rows for the hazards the program's own
+/// effects create ([`railgun::planguard::check_plan_floor`]). Pure host work;
+/// a refusal precedes every load, allocation and submit. A stronger plan is
+/// legal; receipted rows are the table's rows, so a planner-derived plan
+/// (either policy) always passes.
+pub(crate) fn guard_plan(
+    program: &rk::KernelProgram,
+    plan: &rp::Pm4Plan,
+) -> Result<(), railgun::planguard::PlanGuardError> {
+    let table = rp::CacheTable::for_arch(&program.arch).ok_or_else(|| {
+        railgun::planguard::PlanGuardError::NoTable {
+            arch: program.arch.clone(),
+        }
+    })?;
+    railgun::planguard::check_plan_floor(program, plan, &table)
+}
+
 /// railgun's lowering of a directly authored program, with every object the
 /// queue reads owned. Field order is drop order: the indirect buffer first,
 /// then the kernels it dispatches, then the kernarg buffers it points at
@@ -600,6 +619,10 @@ impl LoweringContext {
                 program.nodes.len()
             ));
         }
+        // The caller's plan is not trusted: re-derive the least boundary set
+        // the program's effects need and refuse a weaker plan before any
+        // code object is loaded or kernarg buffer allocated.
+        guard_plan(program, plan).map_err(|error| error.to_string())?;
         // Exact-device identity (gfx1100): the program must have been authored
         // for the very architecture of the device this context lowers for.
         if self.architecture == Pm4Architecture::Gfx11 && program.arch != self.device.name() {
@@ -1272,4 +1295,294 @@ mod tests {
         reference.acquire_system();
         assert_eq!(commands.gfx11_dwords().unwrap(), reference.dwords());
     }
+
+    // ---- plan guard + IB identity fixtures --------------------------------
+
+    use railgun::kernel::{
+        ArgFact, ArgRole, FactStatus, KernelFacts, KernelProgram, KernelRef, LaunchRecord,
+        MemClass, NodeFacts, ReadCache,
+    };
+    use std::sync::Arc;
+
+    const RES_A: u64 = 0x7000_0000;
+    const RES_B: u64 = 0x7100_0000;
+    const RES_C: u64 = 0x7200_0000;
+    const RES_D: u64 = 0x7300_0000;
+
+    fn ptr_arg(offset: u32, classes: &[MemClass]) -> ArgFact {
+        ArgFact {
+            offset,
+            size: 8,
+            role: ArgRole::Pointer {
+                classes: classes.to_vec(),
+                read_cache: ReadCache::VmemOnly,
+                atomic_ops: Vec::new(),
+            },
+        }
+    }
+
+    fn launch_record(pointers: &[(u32, u64)], args: Vec<ArgFact>, grid: [u32; 3]) -> LaunchRecord {
+        let explicit = 16u32;
+        let mut kernarg = vec![0u8; explicit as usize];
+        let mut allocations = Vec::new();
+        for &(offset, value) in pointers {
+            kernarg[offset as usize..offset as usize + 8].copy_from_slice(&value.to_le_bytes());
+            allocations.push((
+                offset,
+                Ok(railgun::Binding {
+                    base: value & !0xfff,
+                    bytes: 0x10000,
+                }),
+            ));
+        }
+        LaunchRecord {
+            symbol: "k".into(),
+            grid,
+            block: [64, 1, 1],
+            dynamic_lds: 0,
+            kernarg,
+            declared: Vec::new(),
+            facts: Ok(Arc::new(NodeFacts {
+                kref: KernelRef {
+                    module: "m".into(),
+                    symbol: "k".into(),
+                    artifact_sha256: "00".repeat(32),
+                    kd_sha256: String::new(),
+                    receipt_sha256: String::new(),
+                    tier: "D".into(),
+                    obligations: vec!["InBoundsNoAlias".into()],
+                },
+                facts: KernelFacts {
+                    status: FactStatus::Proven,
+                    explicit_bytes: args.last().map_or(0, |a| a.offset + a.size),
+                    segment_bytes: explicit,
+                    read_cache: ReadCache::VmemOnly,
+                    args,
+                    hidden: Vec::new(),
+                    hidden_grid_live: Vec::new(),
+                    differential: "pass".into(),
+                    guard_flag: None,
+                },
+            })),
+            allocations,
+        }
+    }
+
+    fn ld_st() -> Vec<ArgFact> {
+        vec![
+            ptr_arg(0, &[MemClass::VmemLoad]),
+            ptr_arg(8, &[MemClass::VmemStore]),
+        ]
+    }
+
+    /// The hilo shape of e8d9508e60: `down` loads W stores Y, `blend` loads Y
+    /// (RAW) stores OUT.
+    fn down_blend(arch: &str) -> KernelProgram {
+        railgun::kernel::author(
+            arch,
+            &[
+                launch_record(&[(0, RES_A), (8, RES_B)], ld_st(), [4, 1, 3]),
+                launch_record(&[(0, RES_B), (8, RES_C)], ld_st(), [144, 1, 3]),
+            ],
+        )
+    }
+
+    /// RAW (n1), writer-after-load + WAR (n2), an independent node (n3).
+    fn chain4(arch: &str) -> KernelProgram {
+        railgun::kernel::author(
+            arch,
+            &[
+                launch_record(&[(0, RES_A), (8, RES_B)], ld_st(), [4, 1, 1]),
+                launch_record(&[(0, RES_B), (8, RES_C)], ld_st(), [5, 1, 1]),
+                launch_record(
+                    &[(8, RES_A)],
+                    vec![ptr_arg(8, &[MemClass::VmemStore])],
+                    [6, 1, 1],
+                ),
+                launch_record(
+                    &[(0, RES_D)],
+                    vec![ptr_arg(0, &[MemClass::VmemLoad])],
+                    [7, 1, 1],
+                ),
+            ],
+        )
+    }
+
+    const FIXTURE_ARCHES: [&str; 2] = ["gfx1201", "gfx1100"];
+
+    fn fixtures(arch: &str) -> [(&'static str, KernelProgram); 2] {
+        [("down_blend", down_blend(arch)), ("chain4", chain4(arch))]
+    }
+
+    fn table_for(arch: &str) -> rp::CacheTable {
+        rp::CacheTable::for_arch(arch).unwrap()
+    }
+
+    #[test]
+    fn the_guard_refuses_a_dropped_down_to_blend_boundary_on_both_arches() {
+        use railgun::planguard::PlanGuardError;
+        for arch in FIXTURE_ARCHES {
+            let program = down_blend(arch);
+            assert!(program.nodes.iter().all(|n| n.lowering.is_pm4()), "{arch}");
+            let mut plan = rp::plan(&program, &table_for(arch), rp::RowPolicy::UnreceiptedSystem);
+            guard_plan(&program, &plan).unwrap_or_else(|e| panic!("{arch}: {e}"));
+            // e8d9508e60 variant 2: the dependent boundary replaced by
+            // {wait_idle:false, acquire:None} with no edges.
+            plan.boundaries[1] = Boundary {
+                visibility: Visibility::default(),
+                edges: Vec::new(),
+                split: false,
+            };
+            let error = guard_plan(&program, &plan).unwrap_err();
+            assert!(
+                matches!(error, PlanGuardError::Weaker { node: 1, .. }),
+                "{arch}: {error:?}"
+            );
+            assert!(error.to_string().contains("weaker"), "{arch}: {error}");
+        }
+    }
+
+    #[test]
+    fn the_guard_refuses_weaker_rows_and_reordered_plans_and_admits_stronger_ones() {
+        for arch in FIXTURE_ARCHES {
+            let program = chain4(arch);
+            let planned = rp::plan(&program, &table_for(arch), rp::RowPolicy::TierD);
+            guard_plan(&program, &planned).unwrap();
+            // A boundary below the table row (wait without the acquire).
+            let mut weaker = planned.clone();
+            weaker.boundaries[1].visibility = Visibility {
+                wait_idle: true,
+                acquire: Rung::None,
+                pre_writer: false,
+            };
+            assert!(guard_plan(&program, &weaker).is_err(), "{arch} weaker row");
+            // The same plan with boundaries 1 (the RAW wait) and 3 (empty: n3
+            // is independent) swapped (reordered).
+            let mut reordered = planned.clone();
+            reordered.boundaries.swap(1, 3);
+            assert!(
+                guard_plan(&program, &reordered).is_err(),
+                "{arch} reordered"
+            );
+            // A stronger plan is legal.
+            let mut stronger = planned;
+            for b in stronger.boundaries.iter_mut().skip(1) {
+                b.visibility = STRICT;
+            }
+            guard_plan(&program, &stronger).unwrap();
+        }
+    }
+
+    #[test]
+    fn the_guard_has_no_floor_for_an_arch_without_a_table() {
+        let program = down_blend("gfx1201");
+        let plan = rp::plan(&program, &table_for("gfx1201"), rp::RowPolicy::TierD);
+        let mut other = program;
+        other.arch = "gfx1151".into();
+        assert!(matches!(
+            guard_plan(&other, &plan),
+            Err(railgun::planguard::PlanGuardError::NoTable { .. })
+        ));
+    }
+
+    #[test]
+    fn planner_derived_plans_of_every_fixture_pass_the_guard() {
+        for arch in FIXTURE_ARCHES {
+            for (name, program) in fixtures(arch) {
+                for policy in [rp::RowPolicy::TierD, rp::RowPolicy::UnreceiptedSystem] {
+                    let plan = rp::plan(&program, &table_for(arch), policy);
+                    guard_plan(&program, &plan)
+                        .unwrap_or_else(|e| panic!("{arch} {name} {policy:?}: {e}"));
+                }
+            }
+        }
+    }
+
+    /// FNV-1a 64 over the stream's little-endian bytes.
+    fn fnv64(dwords: &[u32]) -> u64 {
+        let mut hash = 0xcbf2_9ce4_8422_2325u64;
+        for byte in dwords.iter().flat_map(|d| d.to_le_bytes()) {
+            hash = (hash ^ u64::from(byte)).wrapping_mul(0x0000_0100_0000_01b3);
+        }
+        hash
+    }
+
+    /// The emitted dwords of `program` under `plan`: gfx11 with a synthetic
+    /// per-node dispatch (the program's own grid and a fixed kernel image),
+    /// gfx12 as the boundary stream (a gfx12 dispatch needs a loaded kernel).
+    fn emitted_dwords(program: &KernelProgram, plan: &rp::Pm4Plan, arch: &str) -> Vec<u32> {
+        let lowering = rp::ArchLowering::for_arch(arch);
+        let architecture = if arch == "gfx1100" {
+            Pm4Architecture::Gfx11
+        } else {
+            Pm4Architecture::Gfx12
+        };
+        let make = || new_commands(architecture);
+        let commands = emit_segment_with(
+            plan,
+            &plan.segments[0],
+            lowering,
+            &make,
+            Gfx11EntryAcquirePolicy::System,
+            |commands, i| {
+                let Pm4Commands::Legacy { commands, .. } = commands else {
+                    return Ok(());
+                };
+                let node = &program.nodes[i];
+                let geometry = LaunchGeometry::from_hip_workgroups(node.grid, [64, 1, 1]).unwrap();
+                commands
+                    .dispatch_image(&image(), geometry, 0, &[0x1000 + i as u32, 0])
+                    .map_err(|e| e.to_string())
+            },
+        )
+        .unwrap();
+        match architecture {
+            Pm4Architecture::Gfx11 => commands.gfx11_dwords().unwrap().to_vec(),
+            _ => commands.gfx12_dwords().unwrap().to_vec(),
+        }
+    }
+
+    /// `arch/fixture/policy dwords fnv64` of every planner-derived stream.
+    /// Captured on `origin/beta-candidate 7dae3e3c5c` (before the guard) with
+    /// this same test body; the guard takes the plan by reference and sits
+    /// ahead of emission, so equality here is the byte-identity statement of
+    /// the change (`receipts/planguard/IB-IDENTITY.md`).
+    #[test]
+    fn planner_derived_streams_are_byte_identical_to_the_pre_guard_capture() {
+        let mut lines = Vec::new();
+        for arch in FIXTURE_ARCHES {
+            for (name, program) in fixtures(arch) {
+                for policy in [rp::RowPolicy::TierD, rp::RowPolicy::UnreceiptedSystem] {
+                    let plan = rp::plan(&program, &table_for(arch), policy);
+                    let dwords = emitted_dwords(&program, &plan, arch);
+                    // The plan-level input of emission: the op sequence.
+                    let ops = format!("{:?}", plan.segment_ops(&plan.segments[0]));
+                    let ops_hash = ops.bytes().fold(0xcbf2_9ce4_8422_2325u64, |h, b| {
+                        (h ^ u64::from(b)).wrapping_mul(0x0000_0100_0000_01b3)
+                    });
+                    lines.push(format!(
+                        "{arch}/{name}/{policy:?} {} {:016x} ops {:016x}",
+                        dwords.len(),
+                        fnv64(&dwords),
+                        ops_hash
+                    ));
+                }
+            }
+        }
+        for line in &lines {
+            eprintln!("IBDUMP {line}");
+        }
+        assert_eq!(lines, PRE_GUARD_STREAMS);
+    }
+
+    const PRE_GUARD_STREAMS: [&str; 8] = [
+        "gfx1201/down_blend/TierD 28 15ca71204d289a42 ops f66e592224c3272b",
+        "gfx1201/down_blend/UnreceiptedSystem 28 1c5a117d973a3270 ops b45e02fbdeb06df0",
+        "gfx1201/chain4/TierD 38 1c74608b452a2c26 ops f4709ae2e445e477",
+        "gfx1201/chain4/UnreceiptedSystem 28 1c5a117d973a3270 ops 3da13fc51c8ff035",
+        "gfx1100/down_blend/TierD 67 244e8598de666d45 ops f66e592224c3272b",
+        "gfx1100/down_blend/UnreceiptedSystem 67 6b1e90c838bd0025 ops b45e02fbdeb06df0",
+        "gfx1100/chain4/TierD 85 4e5dee2ab03ce245 ops 6389441e1929e300",
+        "gfx1100/chain4/UnreceiptedSystem 83 938e578dfec16998 ops 3da13fc51c8ff035",
+    ];
 }
