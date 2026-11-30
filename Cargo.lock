@@ -3170,6 +3170,7 @@ dependencies = [
 name = "railgun"
 version = "0.4.6"
 dependencies = [
+ "base64 0.22.1",
  "hip-bridge",
  "hipfire-config",
  "hipfire-kernel-abi",
@@ -3178,6 +3179,7 @@ dependencies = [
  "railgun-corpus",
  "rdna-compute",
  "redline-rocr",
+ "ring",
  "serde",
  "serde_json",
  "sha2",

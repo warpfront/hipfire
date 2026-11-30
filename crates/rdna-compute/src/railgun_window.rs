@@ -560,6 +560,42 @@ impl Gpu {
         })
     }
 
+    /// The owned plan of `program` on exact gfx1100 with the pinned G4 table
+    /// attached ([`railgun::g4::plan_with_pinned_g4`]): this device's live
+    /// identity (by PCI address) must be the probe's, and the plan must be a
+    /// full dependent trace equal to the `TierD` plan. Otherwise the strict
+    /// `UnreceiptedSystem` plan and the refusal reason. Opt-in: no product
+    /// path calls it.
+    pub fn railgun_plan_with_pinned_g4(
+        &self,
+        program: &KernelProgram,
+    ) -> Result<(Pm4Plan, Result<railgun::g4::G4Attach, String>), String> {
+        let table = railgun::plan::CacheTable::for_arch(&program.arch)
+            .ok_or_else(|| format!("railgun has no cache table for {}", program.arch))?;
+        let host = self
+            .railgun_device_pci_address()
+            .and_then(|bus| railgun::g4::G4HostIdentity::read_live(&self.arch, &bus));
+        Ok(match host {
+            Ok(host) => railgun::g4::plan_with_pinned_g4(program, &table, &host),
+            Err(e) => (
+                railgun::plan::plan(program, &table, railgun::plan::RowPolicy::UnreceiptedSystem),
+                Err(format!("live G4 host identity: {e}")),
+            ),
+        })
+    }
+
+    /// The gfx11 command dwords railgun emits for `plan` (host only; every
+    /// dispatch is a synthetic packet with the node's grid, identical for any
+    /// two plans of `program`), so two plans of one program compare by IB
+    /// bytes without a device.
+    #[cfg(feature = "lab")]
+    pub fn railgun_host_gfx11_dwords(
+        program: &KernelProgram,
+        plan: &Pm4Plan,
+    ) -> Result<Vec<u32>, String> {
+        crate::replay::railgun_lower::host_gfx11_dwords(program, plan)
+    }
+
     /// The quarantine key of this device: `pci:<address>` when the PCI
     /// address resolves, else `hip:<ordinal>`.
     pub fn railgun_device_key(&self) -> DeviceKey {

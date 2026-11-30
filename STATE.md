@@ -23,13 +23,13 @@ protocol, certification list, estimate).
 
 ## Left
 - Never run on a device: PCI/ROCr match, kernarg pool, IB creation, geometry patch, self-check, replay on the XTX.
-- G4 probe on the XTX (>= 2^20 trials/rung) and receipts; until then products must use `RowPolicy::UnreceiptedSystem`.
+- G4 receipt: done (RaonG4X 2026-11-02, 4/4 rows, pinned and verified by `railgun::g4`, sha `a313f28b…`); products stay on `RowPolicy::UnreceiptedSystem` except a full dependent trace planned through `railgun::g4::plan_with_pinned_g4` on the probed host.
 - `railgun-cert coverage` for the exact gfx1100 Raon objects (peacemaker gfx1100 table lift gaps unknown).
 - Owner wiring in `hipfire-arch-raon/src/railgun_decode.rs` (`ARCH = "gfx1201"` on raon-railgun-stack-045).
 - Byte oracle + perf gate on the XTX. M1/M2 shadow diff for gfx1100 not ported (stays gfx12-only, refuses).
 - Rebase onto beta ecbf8bc274 (MQ8 landed) before any land-gate; full (not filtered) test suites.
 
 ## Risks
-- The gfx11 pre-writer row (bare WaitIdle) is tier-D only; whether gfx1100 needs a stronger writer-side acquire is a G4 question (live XTX G4 run: RaonG4X, `raon-railgun/g4-gfx1100/`).
+- The gfx11 pre-writer row (bare WaitIdle) is receipted (`war_pre_writer@wait`, 2^20, 0 stale), but a bare wait orders without invalidating: the pinned attach is admitted only for full dependent traces (a RAW edge at every boundary), not plans where a pre-writer wait decides a boundary.
 - Certification effort is the unknown: 1-5 days. Estimate for the whole remainder: ~5-10 working days.
 - `replay.rs` is touched (3 small methods); expect merge friction with other branches editing it.

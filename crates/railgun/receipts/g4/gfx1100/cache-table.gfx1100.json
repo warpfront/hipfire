@@ -1,0 +1,432 @@
+{
+  "schema": "railgun.g4.cache_table.v1",
+  "identity": {
+    "amdgpu_module_version": "srcversion:8EC61E2947554B49F1026F9",
+    "arch": "gfx1100",
+    "bus": "0000:67:00.0",
+    "compute_units": 96,
+    "git_commit": "edf212340b",
+    "host": "hipx",
+    "kernel": "7.3.0-rc7-perfopt+",
+    "kfd_unique_id": "GPU-43390a851e296ee5",
+    "rocm_version": "10.1.0",
+    "rocr_visible_devices": "GPU-43390a851e296ee5",
+    "started_at": "2026-11-02T05:00:43Z"
+  },
+  "compile": {
+    "argv": [
+      "--genco",
+      "--offload-arch=gfx1100",
+      "-O3",
+      "-o"
+    ],
+    "code_object": "/home/kaden/qcal/release-0.4.5/raon-railgun-x/g4/runs/a-pre_writer_after_barrier/probe/obj/g4_probe.gfx1100.co",
+    "code_object_sha256": "d3518b486dbebc47dfebd723ccc35cf57dbfc08efebe326028963db5b120050b",
+    "hipcc": "/opt/rocm/bin/hipcc",
+    "hipcc_version": "HIP version: 7.16.26385-0000000 | AMD clang version 24.0.0git (https://github.com/ROCm/llvm-project.git d6f6cb691863e9258034ab48c1dfce21689d5606) | Target: x86_64-unknown-linux-gnu",
+    "source_sha256": "eb3eeed36737d57c79ccb120d9556af5f3b58390806ec7dcdf801df0aadcfec1"
+  },
+  "merged_from": [
+    {
+      "row": "pre_writer_after_barrier",
+      "receipt": "/home/kaden/qcal/release-0.4.5/raon-railgun/g4-gfx1100/hipx-runs/a-pre_writer_after_barrier/probe/receipt.gfx1100.pre_writer_after_barrier.json",
+      "sha256": "df7212cf04b1011a98f1b623926d6ce651c48d41ca2d6065f138a58512837c56"
+    },
+    {
+      "row": "pre_writer_after_barrier",
+      "receipt": "/home/kaden/qcal/release-0.4.5/raon-railgun/g4-gfx1100/hipx-runs/b-pre_writer_after_barrier/probe/receipt.gfx1100.pre_writer_after_barrier.json",
+      "sha256": "fee2e5b45bf36be92095454dfb5d72304be696309263df54955f79c258d12338"
+    },
+    {
+      "row": "raw_smem",
+      "receipt": "/home/kaden/qcal/release-0.4.5/raon-railgun/g4-gfx1100/hipx-runs/x-raw_smem-partial/probe/receipt.gfx1100.raw_smem.json",
+      "sha256": "9f645ebc819466719b731825e51fb63c1721a7d557fcb922921e4df338fcc3b1"
+    },
+    {
+      "row": "raw_smem",
+      "receipt": "/home/kaden/qcal/release-0.4.5/raon-railgun/g4-gfx1100/hipx-runs/s-raw_smem-global/probe/receipt.gfx1100.raw_smem.json",
+      "sha256": "f904c3603e35f4b94045cdc6e0e53f85a573b8d32214057fea3ad59adc55ea19"
+    },
+    {
+      "row": "raw_smem",
+      "receipt": "/home/kaden/qcal/release-0.4.5/raon-railgun/g4-gfx1100/hipx-runs/s-raw_smem-inter/probe/receipt.gfx1100.raw_smem.json",
+      "sha256": "8c5cf8b9e43d5e9b5c0eaf552b92a01df6b6924428479492e1d0e7c00291aed0"
+    },
+    {
+      "row": "raw_smem",
+      "receipt": "/home/kaden/qcal/release-0.4.5/raon-railgun/g4-gfx1100/hipx-runs/s-raw_smem-l1/probe/receipt.gfx1100.raw_smem.json",
+      "sha256": "d4ed4b6e449f9b9830949472a5e5b1422279b7dd26059036292350277784c5ae"
+    },
+    {
+      "row": "raw_smem",
+      "receipt": "/home/kaden/qcal/release-0.4.5/raon-railgun/g4-gfx1100/hipx-runs/s-raw_smem-system/probe/receipt.gfx1100.raw_smem.json",
+      "sha256": "af434ff91afc8dd3294fe0492dec3a5db6d09326ad51682981e841751f56761e"
+    },
+    {
+      "row": "raw_vmem",
+      "receipt": "/home/kaden/qcal/release-0.4.5/raon-railgun/g4-gfx1100/hipx-runs/a-raw_vmem/probe/receipt.gfx1100.raw_vmem.json",
+      "sha256": "14246a9e23c2a76e7b166410e28471750f3cbf6ce8c7743e759f361909d47163"
+    },
+    {
+      "row": "raw_vmem",
+      "receipt": "/home/kaden/qcal/release-0.4.5/raon-railgun/g4-gfx1100/hipx-runs/b-raw_vmem/probe/receipt.gfx1100.raw_vmem.json",
+      "sha256": "113e7f6825d37ad1ef462fec023773a1be2bbf7009c7c9123910942700d9821d"
+    },
+    {
+      "row": "war",
+      "receipt": "/home/kaden/qcal/release-0.4.5/raon-railgun/g4-gfx1100/hipx-runs/a-war/probe/receipt.gfx1100.war.json",
+      "sha256": "c4f31b391e5c46d14930892172fe33a5c0c0e9bc0bb03c68f063c8e6b487d53f"
+    },
+    {
+      "row": "war",
+      "receipt": "/home/kaden/qcal/release-0.4.5/raon-railgun/g4-gfx1100/hipx-runs/b-war/probe/receipt.gfx1100.war.json",
+      "sha256": "45331b5e4085071c0a7c5c1353d18ad5344f4fe16c885380e4bc74f9efd761c7"
+    },
+    {
+      "row": "war_pre_writer",
+      "receipt": "/home/kaden/qcal/release-0.4.5/raon-railgun/g4-gfx1100/hipx-runs/a-war_pre_writer/probe/receipt.gfx1100.war_pre_writer.json",
+      "sha256": "d8f33d3957223f4fca769225e4cd97fc4c80abc2786a5fa59e8c4324267c52ac"
+    },
+    {
+      "row": "war_pre_writer",
+      "receipt": "/home/kaden/qcal/release-0.4.5/raon-railgun/g4-gfx1100/hipx-runs/b-war_pre_writer/probe/receipt.gfx1100.war_pre_writer.json",
+      "sha256": "4424d9be9cd372a690b37d1bcc88699582d6e75bf1447d003c35740b2202e1a7"
+    },
+    {
+      "row": "waw",
+      "receipt": "/home/kaden/qcal/release-0.4.5/raon-railgun/g4-gfx1100/hipx-runs/a-waw/probe/receipt.gfx1100.waw.json",
+      "sha256": "22e54f0b57d220d50041b18539195c5e80007cd7a407dda1164852d9d2d7ff20"
+    },
+    {
+      "row": "waw",
+      "receipt": "/home/kaden/qcal/release-0.4.5/raon-railgun/g4-gfx1100/hipx-runs/b-waw/probe/receipt.gfx1100.waw.json",
+      "sha256": "824d12406528adfe16912e602ed3becb573d10b568ce6f9c6663b1ab03bdf066"
+    }
+  ],
+  "ladder": [
+    {
+      "rung": "none",
+      "emits": "no packet"
+    },
+    {
+      "rung": "wait",
+      "emits": "CS_PARTIAL_FLUSH"
+    },
+    {
+      "rung": "wait_vmem",
+      "emits": "CS_PARTIAL_FLUSH + ACQUIRE_MEM GCR 0x300 (acquire_inter_node_vmem)"
+    },
+    {
+      "rung": "wait_inter_node",
+      "emits": "CS_PARTIAL_FLUSH + ACQUIRE_MEM GCR 0x380 (acquire_inter_node_same_agent)"
+    },
+    {
+      "rung": "wait_l1",
+      "emits": "CS_PARTIAL_FLUSH + ACQUIRE_MEM GCR 0x380 (acquire_inter_node_same_agent)"
+    },
+    {
+      "rung": "wait_global",
+      "emits": "CS_PARTIAL_FLUSH + ACQUIRE_MEM GCR 0xc380 (dependency_rmw_global)"
+    },
+    {
+      "rung": "wait_system",
+      "emits": "CS_PARTIAL_FLUSH + ACQUIRE_MEM ROCr system ACQUIRE_MEM (acquire_system)"
+    }
+  ],
+  "rows": [
+    {
+      "row": "pre_writer_after_barrier",
+      "weakest_safe_rung": "none",
+      "next_weaker_rung_shown_stale": false,
+      "trials": [
+        {
+          "rung": "none",
+          "trials": 1048576,
+          "stale_trials": 0
+        },
+        {
+          "rung": "wait",
+          "trials": 1048576,
+          "stale_trials": 0
+        },
+        {
+          "rung": "wait_vmem",
+          "trials": 1048576,
+          "stale_trials": 0
+        },
+        {
+          "rung": "wait_inter_node",
+          "trials": 1048576,
+          "stale_trials": 0
+        },
+        {
+          "rung": "wait_l1",
+          "trials": 1048576,
+          "stale_trials": 0
+        },
+        {
+          "rung": "wait_global",
+          "trials": 1048576,
+          "stale_trials": 0
+        },
+        {
+          "rung": "wait_system",
+          "trials": 1048576,
+          "stale_trials": 0
+        }
+      ]
+    },
+    {
+      "row": "raw_smem",
+      "weakest_safe_rung": "wait_inter_node",
+      "next_weaker_rung_shown_stale": true,
+      "trials": [
+        {
+          "rung": "none",
+          "trials": 245760,
+          "stale_trials": 245760
+        },
+        {
+          "rung": "wait",
+          "trials": 245760,
+          "stale_trials": 183111
+        },
+        {
+          "rung": "wait_vmem",
+          "trials": 245760,
+          "stale_trials": 147456
+        },
+        {
+          "rung": "wait_inter_node",
+          "trials": 1048576,
+          "stale_trials": 0
+        },
+        {
+          "rung": "wait_l1",
+          "trials": 1048576,
+          "stale_trials": 0
+        },
+        {
+          "rung": "wait_global",
+          "trials": 1048576,
+          "stale_trials": 0
+        },
+        {
+          "rung": "wait_system",
+          "trials": 1048576,
+          "stale_trials": 0
+        }
+      ]
+    },
+    {
+      "row": "raw_vmem",
+      "weakest_safe_rung": "wait_vmem",
+      "next_weaker_rung_shown_stale": true,
+      "trials": [
+        {
+          "rung": "none",
+          "trials": 245760,
+          "stale_trials": 245760
+        },
+        {
+          "rung": "wait",
+          "trials": 245760,
+          "stale_trials": 182920
+        },
+        {
+          "rung": "wait_vmem",
+          "trials": 1048576,
+          "stale_trials": 0
+        },
+        {
+          "rung": "wait_inter_node",
+          "trials": 1048576,
+          "stale_trials": 0
+        },
+        {
+          "rung": "wait_l1",
+          "trials": 1048576,
+          "stale_trials": 0
+        },
+        {
+          "rung": "wait_global",
+          "trials": 1048576,
+          "stale_trials": 0
+        },
+        {
+          "rung": "wait_system",
+          "trials": 1048576,
+          "stale_trials": 0
+        }
+      ]
+    },
+    {
+      "row": "war",
+      "weakest_safe_rung": "wait",
+      "next_weaker_rung_shown_stale": true,
+      "trials": [
+        {
+          "rung": "none",
+          "trials": 245760,
+          "stale_trials": 245760
+        },
+        {
+          "rung": "wait",
+          "trials": 1048576,
+          "stale_trials": 0
+        },
+        {
+          "rung": "wait_vmem",
+          "trials": 1048576,
+          "stale_trials": 0
+        },
+        {
+          "rung": "wait_inter_node",
+          "trials": 1048576,
+          "stale_trials": 0
+        },
+        {
+          "rung": "wait_l1",
+          "trials": 1048576,
+          "stale_trials": 0
+        },
+        {
+          "rung": "wait_global",
+          "trials": 1048576,
+          "stale_trials": 0
+        },
+        {
+          "rung": "wait_system",
+          "trials": 1048576,
+          "stale_trials": 0
+        }
+      ]
+    },
+    {
+      "row": "war_pre_writer",
+      "weakest_safe_rung": "wait",
+      "next_weaker_rung_shown_stale": true,
+      "trials": [
+        {
+          "rung": "none",
+          "trials": 245760,
+          "stale_trials": 245760
+        },
+        {
+          "rung": "wait",
+          "trials": 1048576,
+          "stale_trials": 0
+        },
+        {
+          "rung": "wait_vmem",
+          "trials": 1048576,
+          "stale_trials": 0
+        },
+        {
+          "rung": "wait_inter_node",
+          "trials": 1048576,
+          "stale_trials": 0
+        },
+        {
+          "rung": "wait_l1",
+          "trials": 1048576,
+          "stale_trials": 0
+        },
+        {
+          "rung": "wait_global",
+          "trials": 1048576,
+          "stale_trials": 0
+        },
+        {
+          "rung": "wait_system",
+          "trials": 1048576,
+          "stale_trials": 0
+        }
+      ]
+    },
+    {
+      "row": "waw",
+      "weakest_safe_rung": "wait",
+      "next_weaker_rung_shown_stale": true,
+      "trials": [
+        {
+          "rung": "none",
+          "trials": 245760,
+          "stale_trials": 245760
+        },
+        {
+          "rung": "wait",
+          "trials": 1048576,
+          "stale_trials": 0
+        },
+        {
+          "rung": "wait_vmem",
+          "trials": 1048576,
+          "stale_trials": 0
+        },
+        {
+          "rung": "wait_inter_node",
+          "trials": 1048576,
+          "stale_trials": 0
+        },
+        {
+          "rung": "wait_l1",
+          "trials": 1048576,
+          "stale_trials": 0
+        },
+        {
+          "rung": "wait_global",
+          "trials": 1048576,
+          "stale_trials": 0
+        },
+        {
+          "rung": "wait_system",
+          "trials": 1048576,
+          "stale_trials": 0
+        }
+      ]
+    }
+  ],
+  "soak": {
+    "g4_consume_s": {
+      "dispatches": 374336,
+      "ibs": 5849,
+      "seconds": 15.000417531
+    },
+    "g4_consume_v": {
+      "dispatches": 2605312,
+      "ibs": 40708,
+      "seconds": 15.000224148
+    },
+    "g4_indep": {
+      "dispatches": 6168960,
+      "ibs": 96390,
+      "seconds": 15.000067124
+    },
+    "g4_init": {
+      "dispatches": 3089536,
+      "ibs": 48274,
+      "seconds": 15.000227956
+    },
+    "g4_produce": {
+      "dispatches": 2802176,
+      "ibs": 43784,
+      "seconds": 15.00026746
+    },
+    "g4_read_s": {
+      "dispatches": 2184000,
+      "ibs": 34125,
+      "seconds": 15.00021419
+    },
+    "g4_read_v": {
+      "dispatches": 2815936,
+      "ibs": 43999,
+      "seconds": 15.000206816
+    },
+    "g4_zero": {
+      "dispatches": 2741312,
+      "ibs": 42833,
+      "seconds": 15.000073787
+    }
+  }
+}

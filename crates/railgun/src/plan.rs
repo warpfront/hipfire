@@ -167,10 +167,10 @@ const GFX12_PRE_WRITER: &str = "Redline's name-keyed writer-side system acquire 
      (replay.rs:2987-2989, 5343-5376: a retained GC12 vector-cache line of the reused rotate destination), parity as above";
 const GFX1100_PARITY: &str = "Redline gfx1100 retained PM4 (prepare_pm4_prefix_inner): CS_PARTIAL_FLUSH + acquire_inter_node_same_agent (GCR 0x380) \
      on every resource-dependent boundary (the HIPFIRE_REPLAY_PM4_GFX11_VMEM_ACQUIRE rung is opt-in, default off and not modelled); \
-     tier-D evidence class only: no railgun G4 silicon receipt exists for gfx1100";
+     tier-D evidence class; G4 silicon receipt: the pinned XTX table (railgun::g4, sha a313f28b…, 2026-11-02, 4/4 rows)";
 const GFX1100_PRE_WRITER: &str = "Redline gfx11 has NO writer-side pre-dispatch acquire (requires_gfx12_pre_dispatch_vmem_acquire is gfx12-only); \
-     the tier-D row is a bare WaitIdle (G4 probe rung `wait`, the weakest rung that is safe for war_pre_writer on gfx1100 in the September run), \
-     so a boundary joined with the dependent row is byte-identical to Redline's. Until it is receipted the strict policy \
+     the tier-D row is a bare WaitIdle (G4 probe rung `wait`, clean for war_pre_writer on gfx1100 in the September and November runs), \
+     so a boundary joined with the dependent row is byte-identical to Redline's. Without an admitted receipt the strict policy \
      (RowPolicy::UnreceiptedSystem) lowers this hazard WaitIdle + System";
 
 impl CacheTable {
@@ -222,8 +222,9 @@ impl CacheTable {
     /// removes the WAR wait itself and is stale by construction): Redline
     /// gfx11 has no counterpart of the gfx12 pre-dispatch acquire. Joined
     /// with a WAR/WAW/RAW row it lowers byte-identically to Redline. A
-    /// product MUST lower under [`RowPolicy::UnreceiptedSystem`] until
-    /// [`Self::attach_receipts`] has attached a gfx1100 G4 probe table.
+    /// product MUST lower under [`RowPolicy::UnreceiptedSystem`] unless
+    /// [`crate::g4::plan_with_pinned_g4`] admitted the pinned gfx1100 G4
+    /// table for the plan (full dependent traces on the probed host only).
     fn gfx1100() -> Self {
         let dependent = Visibility {
             wait_idle: true,

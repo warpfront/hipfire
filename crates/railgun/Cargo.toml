@@ -15,6 +15,10 @@ railgun-corpus = { path = "../railgun-corpus" }
 serde = { workspace = true, features = ["derive"] }
 sha2.workspace = true
 thiserror.workspace = true
+# `railgun::g4`: the pinned G4 table (JSON) and its SSHSIG Ed25519 signature.
+serde_json.workspace = true
+base64.workspace = true
+ring = "0.17"
 parking_lot = { version = "0.12", optional = true }
 # `railgun::npu` HIP interop resolves libamdhip64 through the shared ROCm candidate list (layer 0).
 hipfire-config = { path = "../hipfire-config", optional = true }
@@ -28,7 +32,6 @@ rdna-compute = { path = "../rdna-compute" }
 redline-rocr = { path = "../redline-rocr" }
 # `tests/kernel_abi_contract.rs` certifies the committed PM objects (offline; dev edge only).
 railgun-cert = { path = "../railgun-cert" }
-serde_json.workspace = true
 sha2.workspace = true
 
 [features]

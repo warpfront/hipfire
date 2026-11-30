@@ -41,6 +41,7 @@ pub mod contract;
 pub mod copy;
 pub mod coresident;
 pub mod descriptor;
+pub mod g4;
 pub mod index_bind;
 pub mod kernel;
 pub mod mesh;

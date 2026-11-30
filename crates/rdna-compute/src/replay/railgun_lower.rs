@@ -234,6 +234,67 @@ pub(crate) fn check_gfx11_stream(dwords: &[u32]) -> Result<Gfx11StreamCensus, St
     Ok(census)
 }
 
+/// The exact-gfx1100 owned command stream of `plan` emitted on the host:
+/// the owned lowering's own emission loop and builder policies, with each
+/// dispatch a synthetic packet (fixed kernel image, the node's grid, its
+/// index as the kernarg address). Two plans of one program therefore differ
+/// in these dwords exactly where their boundaries do. Checked as an owned
+/// gfx11 stream.
+#[cfg(feature = "lab")]
+pub(crate) fn host_gfx11_dwords(
+    program: &rk::KernelProgram,
+    plan: &rp::Pm4Plan,
+) -> Result<Vec<u32>, String> {
+    use redline_dispatch::aql::Gfx10KernelImage;
+    if program.arch != "gfx1100" || !plan.is_single_segment(program.nodes.len()) {
+        return Err("host emission covers one exact-gfx1100 segment".into());
+    }
+    let image = Gfx10KernelImage {
+        code_entry: 0x1_0000_0000,
+        compute_pgm_rsrc1: 0x60af_0000,
+        compute_pgm_rsrc2: 0x0000_0084,
+        compute_pgm_rsrc3: 0,
+        group_segment_size: 0,
+        private_segment_size: 0,
+        dynamic_callstack: false,
+        wave32: true,
+        kernel_code_properties: 1 << 10,
+    };
+    let make = || {
+        Pm4Commands::new_with_dependency(
+            Pm4Architecture::Gfx11,
+            Pm4RegisterPolicy::Static,
+            Gfx10DispatchInitiatorPolicy::Legacy,
+            None,
+            Gfx11ComputeResourceLimitsPolicy::Legacy,
+            LegacyDependencyMode::CsPartialFlush,
+        )
+    };
+    let commands = emit_segment_with(
+        plan,
+        &plan.segments[0],
+        rp::ArchLowering::for_arch("gfx1100"),
+        &make,
+        Gfx11EntryAcquirePolicy::System,
+        |commands, i| {
+            let Pm4Commands::Legacy { commands, .. } = commands else {
+                return Err("not a gfx11 stream".into());
+            };
+            let geometry = LaunchGeometry::from_hip_workgroups(program.nodes[i].grid, [64, 1, 1])
+                .map_err(|e| e.to_string())?;
+            commands
+                .dispatch_image(&image, geometry, 0, &[0x1000 + i as u32, 0])
+                .map_err(|e| e.to_string())
+        },
+    )?;
+    let dwords = commands
+        .gfx11_dwords()
+        .ok_or("not a gfx11 stream")?
+        .to_vec();
+    check_gfx11_stream(&dwords)?;
+    Ok(dwords)
+}
+
 /// A dispatch packet's native dimensions for a HIP grid of `grid` workgroups
 /// of `block` threads: gfx12 `USE_THREAD_DIMENSIONS` counts work-items
 /// (`Err(axis)` on `u32` overflow); the gfx10/gfx11 packet counts
