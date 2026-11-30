@@ -462,16 +462,19 @@ pub fn wire_aborted_done(id: &str, completion_tokens: usize, attempt_id: u64) ->
 }
 
 thread_local! {
-    /// G12: the engine fallbacks of this thread's current request (`id`,
-    /// attempt), in the order they happened. [`begin_fallback`] clears it
-    /// when a request starts, so a reused `(id, attempt)` inherits nothing.
+    /// G12: fallback steps of the request that owns the slot (`id`, `attempt`).
     static FALLBACK: std::cell::RefCell<Option<(String, u64, Vec<serde_json::Value>)>> =
         const { std::cell::RefCell::new(None) };
 }
 
-/// A request starts on this thread: it has left no route yet.
-pub fn begin_fallback() {
-    FALLBACK.with(|cell| *cell.borrow_mut() = None);
+/// Clear old steps for a reused key without touching a distinct live request.
+pub fn begin_fallback(id: &str, attempt_id: u64) {
+    FALLBACK.with(|cell| {
+        let mut slot = cell.borrow_mut();
+        if matches!(&*slot, Some((owner, attempt, _)) if owner == id && *attempt == attempt_id) {
+            *slot = None;
+        }
+    });
 }
 
 /// Request `id` (`attempt_id`) left the route it asked for (`kind`, e.g.
@@ -522,7 +525,7 @@ mod tests {
     /// request's fallbacks, and a reused `(id, attempt)` inherits none.
     #[test]
     fn fallback_belongs_to_one_request() {
-        begin_fallback();
+        begin_fallback("a", 1);
         note_fallback("a", 1, "spec_to_ar", "r1");
         note_fallback("a", 1, "engine_to_legacy", "r2");
         let kinds = |v: serde_json::Value| -> Vec<String> {
@@ -539,6 +542,13 @@ mod tests {
         // Another request or attempt sees nothing.
         assert_eq!(stamped("b", 1), None);
         assert_eq!(stamped("a", 2), None);
+        for (id, attempt) in [("b", 1), ("a", 2)] {
+            begin_fallback(id, attempt);
+            assert_eq!(
+                kinds(stamped("a", 1).unwrap()),
+                ["spec_to_ar", "engine_to_legacy"]
+            );
+        }
         // The terminal's own field wins.
         let mut own = serde_json::Map::new();
         own.insert("id".into(), "a".into());
@@ -547,7 +557,7 @@ mod tests {
         assert_eq!(own["fallback"], json!([]));
         // The same (id, attempt) again, as a new request: no inherited step,
         // and its own steps do not merge with the earlier ones.
-        begin_fallback();
+        begin_fallback("a", 1);
         assert_eq!(stamped("a", 1), None);
         note_fallback("a", 1, "spec_to_ar", "r3");
         assert_eq!(kinds(stamped("a", 1).unwrap()), ["spec_to_ar"]);

@@ -200,8 +200,9 @@ A run passes when all of these hold:
   engine-arm done envelope is `engine`. A pre-engine binary emits no `loop`
   and passes. When the engine arm's load ack declares an engine route
   (`engine.ar` or `engine.verify` with `engine: true`), every engine-arm
-  `legacy` done must carry `fallback`; a pre-admission cancel (aborted, 0
-  completion tokens) is exempt.
+  `legacy` done must carry `fallback`; only an aborted done with an explicit
+  integer `completion_tokens: 0` is exempt. This count does not establish whether
+  the request was admitted.
 - **Isolation:** within each arm, `isolation` gives `cold`'s tokens and ids
   when it prefilled cold or restored the whole prompt. A partial prefix reuse
   is not token-exact with a cold prefill (see Concurrency), so it is
@@ -530,6 +531,24 @@ flock ~/.halo-gpu.lock python3 scripts/engine_loop_ab.py \
     --daemon target/release/daemon \
     --route benchmarks/engine-loop-ab/qwen4-mq4xts-mtp.json \
     --out ~/mesh-validation/HIPF-719/mtp-prefill --batch-only
+```
+
+## Zero-token forced-fallback regression
+
+The generic `loop_checks` gate exempts an abort only when `completion_tokens`
+is the integer `0`; that count does not prove the request was unadmitted, and
+the generic gate does not verify fallback order or reasons. This focused live
+check requires the verify-only Qwen4 MTP load ack and the ordered `spec_to_ar`,
+`engine_to_legacy` steps with nonempty reasons. It saves the actual daemon wire
+as `<out>/<route>.jsonl` and stderr beside it.
+
+Run under the GPU lock:
+
+```sh
+flock ~/.halo-gpu.lock python3 scripts/check-engine-fallback.py \
+    --daemon target/release/daemon \
+    --route benchmarks/engine-loop-ab/qwen4-mq4xts-mtp.json \
+    --out ~/mesh-validation/HIPF-706/zero-fallback
 ```
 
 ## Coverage gaps

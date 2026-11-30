@@ -776,8 +776,12 @@ def loop_checks(res, expect_engine):
     `legacy` or the arm's own; with expect_engine, every engine-arm done is `engine`
     (catches an engine arm that silently fell back to legacy). A load whose ack declares
     an engine route (HIPF-631: `engine.ar` or `engine.verify` with `engine: true`) names
-    every engine-arm fallback: a legacy done there must carry `fallback`, unless it is a
-    pre-admission cancel (aborted, 0 completion tokens)."""
+    every engine-arm fallback: a legacy done there must carry `fallback`, unless it is
+    an abort with an explicit integer zero `completion_tokens`."""
+    def zero_token_abort(d):
+        return (d.get("finish_reason") == "aborted"
+                and type(d.get("completion_tokens")) is int
+                and d["completion_tokens"] == 0)
     out, ok = {}, True
     for arm in ARMS:
         dones = [r["done"] for sc, rows in res[arm].items() if sc not in ("load", "daemon_rc")
@@ -789,13 +793,13 @@ def loop_checks(res, expect_engine):
         fell_back = arm == "engine" and expect_engine and any(v != "engine" for v in vals)
         eng = ((res[arm].get("load") or [{}])[0].get("done") or {}).get("engine") or {}
         declares = any((eng.get(k) or {}).get("engine") for k in ("ar", "verify"))
-        unadmitted = lambda d: d.get("finish_reason") == "aborted" and not d.get("completion_tokens")  # noqa: E731
         silent = arm == "engine" and declares and any(
-            d.get("loop") == "legacy" and not unadmitted(d) and not d.get("fallback") for d in dones)
+            d.get("loop") == "legacy" and not zero_token_abort(d) and not d.get("fallback") for d in dones)
         if silent:
             out[arm]["silent_fallback"] = True
         ok = ok and not bad and not missing and not fell_back and not silent
     return ok, out
+
 
 
 def judge(res, route, tvd_max, perf=None):
@@ -992,21 +996,25 @@ def self_test():
     mixed = arm(loop="engine")
     mixed["cold"][0]["done"].pop("loop")
     assert not ok(mixed)
-    # HIPF-631: a load whose ack declares an engine route names every engine-arm fallback.
+    # HIPF-631: a verify-only load ack names every engine-arm fallback.
     named = arm(loop="engine")
-    named["load"][0]["done"]["engine"] = {"ar": {"engine": True}, "verify": None}
+    named["load"][0]["done"]["engine"] = {
+        "ar": {"engine": False}, "verify": {"engine": True, "drafter": "mtp"}}
     assert ok(named)
     named["cold"][0]["done"].update(loop="legacy", fallback=[{"kind": "engine_to_legacy", "reason": "x"}])
     assert ok(named)
     named["cold"][0]["done"].pop("fallback")
     assert not ok(named)  # silent fallback
     aborted = arm()
-    aborted["cold"][0]["done"]["finish_reason"] = "aborted"
-    named["cold"][0]["done"]["finish_reason"] = "aborted"
-    assert ok(named, leg=aborted)  # a cancel before admission is no fallback
+    aborted["cold"][0]["done"].update(finish_reason="aborted", completion_tokens=0)
+    named["cold"][0]["done"].update(finish_reason="aborted", completion_tokens=0)
+    assert ok(named, leg=aborted)  # explicit zero-token abort is exempt
+    named["cold"][0]["done"].pop("completion_tokens")
+    aborted["cold"][0]["done"].pop("completion_tokens")
+    assert not ok(named, leg=aborted)  # missing count is not an exemption
     named["cold"][0]["done"]["completion_tokens"] = 5
     aborted["cold"][0]["done"]["completion_tokens"] = 5
-    assert not ok(named, leg=aborted)  # an admitted request aborted after a silent fallback
+    assert not ok(named, leg=aborted)  # a positive count is not an exemption
     # A load with no engine route (ack `engine: false`) or no ack runs legacy without fallback.
     for ack in ({"engine": {"ar": {"engine": False, "reason": "route lfm_ar has no engine loop"}}}, {}):
         off = arm(loop="legacy")

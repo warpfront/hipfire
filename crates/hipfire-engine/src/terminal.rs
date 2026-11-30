@@ -1533,7 +1533,7 @@ mod tests {
     #[test]
     fn commit_ready_names_the_request_fallback() {
         use hipfire_runtime::semantic::{begin_fallback, note_fallback};
-        begin_fallback();
+        begin_fallback("r", 3);
         note_fallback("r", 3, "engine_to_legacy", "a speculator is attached");
         let staged = serde_json::json!({"type": "done", "id": "r", "attempt_id": 3});
         let ready = commit_ready_envelope(&staged).unwrap();
@@ -1545,7 +1545,7 @@ mod tests {
             .unwrap()
             .get("fallback")
             .is_none());
-        begin_fallback();
+        begin_fallback("r", 3);
     }
 
     #[test]
