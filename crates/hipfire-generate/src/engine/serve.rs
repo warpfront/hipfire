@@ -354,11 +354,10 @@ impl Driver {
                 ));
             }
             let window_lane_committed = self.settle_terminals(sched, m, runner, gpus, stdout)?;
-            let admitted = self.arrivals(sched, m, stdout, inbox)?;
+            self.arrivals(sched, m, stdout, inbox)?;
             // A client can refill the freed slot as soon as it reads `done`.
             // Give it one inbox wait before the next long DFlash2 window.
             if window_lane_committed
-                && !admitted
                 && sched.inbox.is_empty()
                 && sched.active_count() < sched.max_batch
                 && self.core.waits_for_refill()
