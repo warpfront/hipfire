@@ -44,11 +44,12 @@ fn symbols(arch: &str) -> BTreeSet<String> {
 
 #[test]
 fn every_inkling_program_parses_and_matches_the_census_launch_count() {
-    // 976 body launches on gfx1201 (route_row + fused producer), 1504 on the split-producer cards.
+    // 976 body launches on gfx1201, 1264 on gfx1100 (route_row + fused down producer) and 1024 on
+    // gfx1151 (those plus the one-row projections and the folded o GEMV).
     for (arch, distinct, launches) in [
         ("gfx1201", 22, 976),
-        ("gfx1100", 24, 1504),
-        ("gfx1151", 24, 1504),
+        ("gfx1100", 21, 1264),
+        ("gfx1151", 23, 1024),
     ] {
         let p = program(arch);
         assert_eq!(p.arch, arch);
@@ -80,7 +81,9 @@ fn the_arch_variants_differ_exactly_where_the_body_selects() {
     let diff = |p: &BTreeSet<String>, q: &BTreeSet<String>| -> Vec<String> {
         p.difference(q).cloned().collect()
     };
-    // The two gfx11 bodies differ in the plain GEMV entry and the grouped-expert tile only.
+    // The two gfx11 bodies differ in the plain GEMV entry and the grouped-expert tile, and
+    // gfx1151 alone runs the one-row projections and the folded o GEMV (gfx1100's fused
+    // `segs` / `conv_res` are not bitwise the split leaf, so its body keeps the split GEMVs).
     assert_eq!(
         diff(&a, &h),
         ["gemv_mq4g256v2", "moe_grouped_qt44_a8_sym_gfx11_nt2r1"]
@@ -89,15 +92,27 @@ fn the_arch_variants_differ_exactly_where_the_body_selects() {
         diff(&h, &a),
         [
             "gemv_mq4g256v2_multirow_r2",
+            "inkling2_fz_gemv_conv_res",
+            "inkling2_fz_gemv_mq4v2_segs",
             "moe_grouped_qt44_a8_sym_gfx11_nt4r1"
         ]
     );
-    // gfx1201 runs the fused route / producer recipe: no split chain, no scatter.
-    for s in ["inkling2_fz_route_row_f32", "inkling2_fz_gemv_mq4v2_segs"] {
-        assert!(x.contains(s) && !a.contains(s) && !h.contains(s), "{s}");
+    // Every exact card runs the fused route row: no split top-k / scatter / slot producer.
+    for s in [
+        "inkling2_fz_route_row_f32",
+        "ffn_situ_grouped_rotate_i8_gfx1201",
+    ] {
+        assert!(x.contains(s) && a.contains(s) && h.contains(s), "{s}");
     }
-    for s in ["ink_pf_rotate_awq_slots", "moe_scatter_fused_k8"] {
-        assert!(!x.contains(s) && a.contains(s) && h.contains(s), "{s}");
+    for s in [
+        "ffn_moe_router_topk_f32",
+        "ink_pf_rotate_awq_slots",
+        "moe_scatter_fused_k8",
+    ] {
+        assert!(!x.contains(s) && !a.contains(s) && !h.contains(s), "{s}");
+    }
+    for s in ["inkling2_fz_gemv_mq4v2_segs", "inkling2_fz_gemv_conv_res"] {
+        assert!(x.contains(s) && !a.contains(s) && h.contains(s), "{s}");
     }
 }
 
@@ -122,13 +137,12 @@ const REGISTRY_GAP: &[(&str, &[&str])] = &[
     (
         "gfx1100",
         &[
-            "ffn_grouped_activation_pad",
-            "gemm_mq4g256v2_residual_mmq_i8_gfx11",
+            "ffn_grouped_activation_rotate_i8_gfx1201",
             "inkling2_attention_fa2_pos_gfx11",
             "inkling2_embed",
             "inkling2_fuse",
             "inkling2_fuse_post",
-            "inkling2_gpu_prefill",
+            "inkling2_fuse_row",
             "inkling2_hilo_gemm_gfx11",
             "logit_softcap_f32",
             "moe_grouped_qt44_a8_sym_gfx11",
@@ -137,15 +151,13 @@ const REGISTRY_GAP: &[(&str, &[&str])] = &[
     (
         "gfx1151",
         &[
-            "ffn_grouped_activation_pad",
+            "ffn_grouped_activation_rotate_i8_gfx1201",
             "ffn_moe_combine_policy",
-            "ffn_router_renorm",
-            "gemm_mq4g256v2_residual_mmq_i8_gfx11",
             "inkling2_attention_fa2_pos_gfx11",
             "inkling2_embed",
             "inkling2_fuse",
             "inkling2_fuse_post",
-            "inkling2_gpu_prefill",
+            "inkling2_fuse_row",
             "inkling2_hilo_gemm_gfx11",
             "logit_softcap_f32",
             "moe_grouped_qt44_a8_sym_gfx11",

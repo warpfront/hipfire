@@ -94,7 +94,8 @@ pub const EMBEDDED_PROGRAMS: &[EmbeddedProgram] = &[
     },
     // The Inkling-2-Mini frozen plain-AR decode body (`enqueue_decode_body`, untapped), per exact
     // arch: the hipcc symbols the product default launches, from a census of the loaded objects.
-    // gfx1201 runs the fused route_row / producer recipe, gfx1100 / gfx1151 the split-producer one.
+    // gfx1201 / gfx1100 / gfx1151 all run the fused route_row and down producer; gfx1201 and
+    // gfx1151 also the one-row projections and the folded o GEMV.
     // Their modules are not all in the registry yet (see tests/inkling_programs.rs), so
     // `from-cache` refuses with the first unresolved module until they are registered.
     EmbeddedProgram {

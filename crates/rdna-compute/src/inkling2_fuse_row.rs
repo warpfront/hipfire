@@ -451,8 +451,8 @@ impl Gpu {
 
     /// Cards the one-row routing fusion launches on: the exact cards of the Inkling-2 blocked body.
     /// gfx1201 is the certified one; gfx1100 / gfx1151 are the same HIP source recompiled for the
-    /// exact target, admitted here only for the byte micro-gate (`inkling_xts_routes gates`) and
-    /// selected by no product path until that gate and the end-to-end timing qualify them.
+    /// exact target, gated by the byte micro-gate (`inkling_xts_routes gates`) and selected by the
+    /// Inkling-2 blocked body on all three (`hipfire_arch_inkling2::gpu_prefill::one_row_glue`).
     pub fn inkling2_fz_route_row_arch_admitted(&self) -> bool {
         self.arch_caps.is_gfx1201() || self.arch_caps.is_gfx1100() || self.arch_caps.is_gfx1151()
     }

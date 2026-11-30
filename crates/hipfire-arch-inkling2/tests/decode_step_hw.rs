@@ -1144,14 +1144,23 @@ fn added_vram_on_fresh_load() {
 pub(crate) fn expect_nodes(gpu: &Gpu) -> usize {
     match gpu.arch.as_str() {
         "gfx1201" => 976,
-        "gfx1100" | "gfx1151" => EXPECT_NODES_GFX11,
+        "gfx1100" => EXPECT_NODES_GFX1100,
+        "gfx1151" => EXPECT_NODES_GFX1151,
         other => panic!("no frozen-body inventory for {other}"),
     }
 }
 
-/// Split-producer recipe of gfx1100 / gfx1151 (no route_row / fused-producer
-/// fusion): the measured frozen-body launch count.
-pub(crate) const EXPECT_NODES_GFX11: usize = 1504;
+/// The split chain's frozen-body launch count on gfx11 (the pre-fusion
+/// census: 1504 launches).
+const SPLIT_NODES_GFX11: usize = 1504;
+
+/// gfx1100 runs `route_row` (-3 launches per visit) and the fused down
+/// producer (-2 per visit) over the 48 visits.
+pub(crate) const EXPECT_NODES_GFX1100: usize = SPLIT_NODES_GFX11 - 48 * (3 + 2);
+
+/// gfx1151 additionally runs the one-row `segs` (-4 per visit) and the folded
+/// o GEMV + conv/residual (-1 per visit).
+pub(crate) const EXPECT_NODES_GFX1151: usize = EXPECT_NODES_GFX1100 - 48 * (4 + 1);
 
 /// `(partial_pos, merge_pos)` FA2 decode symbols of the exact target.
 pub(crate) fn fa2_pos_symbols(gpu: &Gpu) -> (&'static str, &'static str) {
@@ -1198,6 +1207,20 @@ fn frozen_launch_inventory_is_the_exact_target_set() {
     let mut names: BTreeMap<&str, usize> = BTreeMap::new();
     for l in &seen {
         *names.entry(l.kernel.as_str()).or_default() += 1;
+    }
+    if let Ok(path) = std::env::var("INKLING2_INVENTORY_ORDER") {
+        // First-launch order of the distinct symbols (the program-list corpus input).
+        let mut order: Vec<&str> = Vec::new();
+        for l in &seen {
+            if !order.contains(&l.kernel.as_str()) {
+                order.push(l.kernel.as_str());
+            }
+        }
+        let body: String = order
+            .iter()
+            .map(|s| format!("{{\"symbol\":\"{s}\"}}\n"))
+            .collect();
+        std::fs::write(path, body).expect("order dump");
     }
     eprintln!(
         "frozen inventory on {}: {} launches, {} unique symbols, recipe {:?}",
@@ -1247,10 +1270,21 @@ fn frozen_launch_inventory_is_the_exact_target_set() {
         !(recipe.route_row || recipe.fused_producer),
         "the split slot producer runs exactly when neither fusion is selected"
     );
-    if gpu.arch != "gfx1201" {
-        assert!(
-            !recipe.route_row && !recipe.fused_producer,
-            "gfx1100 / gfx1151 run the split-producer recipe"
+    // Every exact card of the row runs `route_row` and the fused down producer;
+    // the one-row segs and the folded o GEMV are gfx1201 and gfx1151 (gfx1100's
+    // are not bitwise the split gfx11 leaf).
+    assert!(
+        recipe.route_row && recipe.fused_producer,
+        "{} runs route_row and the fused down producer",
+        gpu.arch
+    );
+    let segs_conv = gpu.arch != "gfx1100";
+    for sym in ["inkling2_fz_gemv_mq4v2_segs", "inkling2_fz_gemv_conv_res"] {
+        assert_eq!(
+            names.get(sym),
+            segs_conv.then_some(&48),
+            "{} {sym}: one per visit on gfx1201 / gfx1151, none on gfx1100",
+            gpu.arch
         );
     }
 }

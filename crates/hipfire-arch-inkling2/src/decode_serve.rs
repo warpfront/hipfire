@@ -31,9 +31,11 @@
 //! decode key), the FA2 decode attention, one device, and
 //! no foreign capture / retained controller. gfx1201 additionally needs the
 //! fused producer recipe (its checks are unchanged); gfx1100 / gfx1151 run the
-//! split-producer recipe (top-k, scatter, per-slot producer and quantize as
-//! separate launches), so the graph does not require the gfx12 fusion flag
-//! there. The retained PM4 route runs on exact gfx1201 or gfx1100 only, as the
+//! exact-arch one-row glue of [`crate::gpu_prefill::one_row_glue`] (the fused
+//! route row and down producer on both, plus the one-row projections and the
+//! folded o GEMV on gfx1151) with their own HIP kernels, so the graph does not
+//! require the gfx12 fusion flag there. The retained PM4 route runs on exact
+//! gfx1201 or gfx1100 only, as the
 //! product default or on an explicit request
 //! (`HIPFIRE_REPLAY_BACKEND=redline HIPFIRE_REPLAY_TRANSPORT=pm4`); the product
 //! default is PM4 on gfx1201 and gfx1100

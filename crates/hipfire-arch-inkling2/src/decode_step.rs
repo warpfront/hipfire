@@ -32,8 +32,8 @@ use crate::gpu::{Inkling2GpuState, Inkling2GpuWeights, Inkling2KvCodec};
 use crate::gpu_forward::ensure_kernels;
 use crate::gpu_prefill::{
     check_pre_block_tags, ensure_pf_kernels, frozen_copy, frozen_head, frozen_scope_enter,
-    frozen_scope_exit, frozen_visit, prefill_supported, FrozenScratch, FrozenVisit, Msgs,
-    PrefillRoutes, PrefillScratch,
+    frozen_scope_exit, frozen_visit, one_row_glue, prefill_supported, FrozenScratch, FrozenVisit,
+    Msgs, PrefillRoutes, PrefillScratch,
 };
 use hipfire_dispatch::pipeline::PrefillActTier;
 use hipfire_runtime::llama::weight_gemv;
@@ -407,23 +407,28 @@ pub struct DecodeStepPlan {
 /// Whether the frozen one-row visit runs the fused `inkling2_fz_route_row_f32`
 /// launch (top-k + scatter + per-slot producer + gate/up quantization in one
 /// launch). Mirrors the launch predicate of `gpu_prefill::experts_rows` at one
-/// row on the blocked body (grouped A8 experts, exact gfx1201, the fused
-/// kernel's rank bound); the key records the selection that actually runs, so
-/// no other card or tier can carry a tape that was recorded for the fusion.
+/// row on the blocked body (grouped A8 experts, the exact card's
+/// [`one_row_glue`], the fused kernel's rank bound); the key records the
+/// selection that actually runs, so no other card or tier can carry a tape
+/// that was recorded for the fusion.
 /// The hardware tests check this fact against the recorded launch inventory.
 pub fn route_row_selected(gpu: &Gpu, cfg: &Inkling2Config, routes: PrefillRoutes) -> bool {
     routes.experts == PrefillActTier::A8
-        && gpu.arch_caps.is_gfx1201()
+        && one_row_glue(&gpu.arch_caps).route_row
         && cfg.n_expert_used <= FZ_ROUTE_MAX_K
 }
 
 /// Whether the A8 expert producers run their fused-quantization twins (the
 /// `ink_pf_rotate_awq_slots_i8` gate/up launch when `route_row` is not taken,
 /// and the down producer): the exact-gfx1201 producer-quant flag at the A8
-/// tier. Always false on gfx1100 / gfx1151, whose body is the split
-/// top-k / scatter / producer / quantize chain.
+/// tier, or the exact card's one-row down producer ([`one_row_glue`]: gfx1100
+/// and gfx1151, whose gate/up producer is `route_row`'s). Always false on any
+/// other card, whose body is the split top-k / scatter / producer / quantize
+/// chain.
 pub fn fused_producer_selected(gpu: &Gpu, routes: PrefillRoutes) -> bool {
-    routes.experts == PrefillActTier::A8 && gpu.flags.gfx12_producer_quant_fused_enabled()
+    routes.experts == PrefillActTier::A8
+        && (gpu.flags.gfx12_producer_quant_fused_enabled()
+            || one_row_glue(&gpu.arch_caps).down_producer)
 }
 
 fn tier_code(t: PrefillActTier) -> u8 {

@@ -658,6 +658,51 @@ pub fn blocked_prefill_arch(caps: &rdna_compute::arch_caps::ArchCaps) -> bool {
     caps.is_gfx1201() || caps.is_gfx1100() || caps.is_gfx1151()
 }
 
+/// The one-row (decode) glue fusions of the blocked body that an exact card
+/// runs, a fact of the exact arch (never a family and never a knob):
+///
+/// * `route_row`: top-k, scatter, per-slot producer and gate/up A8
+///   quantization as one launch ([`Gpu::inkling2_fz_route_row`]);
+/// * `down_producer`: SiTU + down AWQ + pad + FWHT + A8 quantization as one
+///   launch (`ffn_activation_grouped_rotate_i8_f32`), taken at one row;
+/// * `segs`: q, k, v, rel and the output gate as one launch
+///   ([`Gpu::inkling2_fz_gemv_segs`]);
+/// * `conv_res`: the o GEMV folded with the post conv + residual
+///   ([`Gpu::inkling2_fz_gemv_conv_res`], the frozen decode only).
+///
+/// gfx1201 runs all four. gfx1151 runs all four (bitwise the split chain,
+/// PMRG glue sweep). gfx1100 runs `route_row` and `down_producer` only: its
+/// fused `segs` and `conv_res` launches are not bitwise the split gfx11 leaf.
+/// Every other card runs the split chain.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct OneRowGlue {
+    pub route_row: bool,
+    pub down_producer: bool,
+    pub segs: bool,
+    pub conv_res: bool,
+}
+
+/// [`OneRowGlue`] of an exact card.
+pub fn one_row_glue(caps: &rdna_compute::arch_caps::ArchCaps) -> OneRowGlue {
+    let all = |on| OneRowGlue {
+        route_row: on,
+        down_producer: on,
+        segs: on,
+        conv_res: on,
+    };
+    if caps.is_gfx1201() || caps.is_gfx1151() {
+        all(true)
+    } else if caps.is_gfx1100() {
+        OneRowGlue {
+            segs: false,
+            conv_res: false,
+            ..all(true)
+        }
+    } else {
+        all(false)
+    }
+}
+
 /// Whether `routes` name activation tiers the blocked prefill executes on this
 /// device, as a pure check (no state is touched): gfx1201 runs every tier; on
 /// gfx1100/gfx1151 the dense projections run A8, A4 or F16 and the grouped
@@ -2279,7 +2324,7 @@ fn visit_body(
         (&layer.wr, rot_r, r),
         (&layer.wgate, rot_g, gate),
     ];
-    let one_row_proj = n == 1 && gpu.arch_caps.is_gfx1201() && c.win.is_none();
+    let one_row_proj = n == 1 && one_row_glue(&gpu.arch_caps).segs && c.win.is_none();
     if let Some(w) = c.win {
         let ps: Vec<_> = projs
             .iter()
@@ -2620,9 +2665,10 @@ fn visit_body(
     }
     let wo_out = ar.f32(gpu, ne, "wo_out")?;
     // The frozen decode folds the post conv + residual into the o GEMV
-    // (`inkling2_fz_gemv_conv_res`, bitwise the two launches below).
+    // (`inkling2_fz_gemv_conv_res`, bitwise the two launches below) on the
+    // exact cards whose [`one_row_glue`] selects it.
     // `q8` needs n > 1 and no frozen state, so it never meets `fold_o`.
-    let fold_o = c.frozen.is_some() && one_row_proj;
+    let fold_o = c.frozen.is_some() && one_row_proj && one_row_glue(&gpu.arch_caps).conv_res;
     if q8 {
         linear_q8(gpu, &layer.wo, ar.get(rot_o), ar.get(wo_out), n)?;
     } else if let Some(w) = c.win {
@@ -3348,7 +3394,8 @@ fn mq_signs_ptrs(gpu: &mut Gpu) -> Result<(*const c_void, *const c_void), String
 /// Routed experts over the block: top-k, per-slot AWQ+FWHT producer, then the
 /// grouped GEMMs at the route's tier (blocked) or the indexed decode chain
 /// batched over rows (row-exact), SiTU with the per-expert down AWQ,
-/// rank-order combine. A one-row grouped A8 visit on gfx1201 runs top-k,
+/// rank-order combine. A one-row grouped A8 visit on a card whose
+/// [`one_row_glue`] selects it (gfx1201, gfx1100, gfx1151) runs top-k,
 /// scatter, producer and gate/up quantization as one launch
 /// ([`Gpu::inkling2_fz_route_row`]), bitwise the four launches. A blocked grouped
 /// A8 visit with producer-quant fusion on runs top-k, scatter, then one launch
@@ -3380,7 +3427,7 @@ fn experts_rows(
     let route_row = n == 1
         && c.mode.grouped
         && c.routes.experts == PrefillActTier::A8
-        && gpu.arch_caps.is_gfx1201()
+        && one_row_glue(&gpu.arch_caps).route_row
         && k_top <= FZ_ROUTE_MAX_K;
     // Top-k, then (unless the producer fuses the A8 quantization) the f32 per-slot
     // producer: row s = FWHT256(ffn_normed[s / 8] / S_gu[ids[s]]).
@@ -3630,8 +3677,9 @@ fn experts_rows(
             }
             .map_err(|e2| format!("inkling2 prefill: grouped gate_up: {e2}"))?;
             let y_dn = ar.push(view(&c.scratch.y_dn, 0, &[m_total * e])?);
-            let fused =
-                tier == PrefillActTier::A8 && gpu.flags.gfx12_producer_quant_fused_enabled();
+            let fused = tier == PrefillActTier::A8
+                && (gpu.flags.gfx12_producer_quant_fused_enabled()
+                    || (n == 1 && one_row_glue(&gpu.arch_caps).down_producer));
             let planes = if fused {
                 None
             } else {
@@ -4419,5 +4467,37 @@ mod tests {
         assert!(pick(Some(need(512))).unfit(&cfg).is_none());
         assert!(pick(None).unfit(&cfg).is_none());
         assert!(pick(Some(32 << 30)).unfit(&cfg).is_none());
+    }
+
+    #[test]
+    fn one_row_glue_is_a_fact_of_the_exact_arch() {
+        use rdna_compute::arch_caps::ArchCaps;
+        use rdna_compute::FeatureFlags;
+        use std::sync::Arc;
+        let glue =
+            |arch: &str| one_row_glue(&ArchCaps::new(arch, Arc::new(FeatureFlags::for_test(arch))));
+        let all = |on| OneRowGlue {
+            route_row: on,
+            down_producer: on,
+            segs: on,
+            conv_res: on,
+        };
+        assert_eq!(glue("gfx1201"), all(true));
+        assert_eq!(glue("gfx1151"), all(true));
+        // gfx1100: its fused segs / conv_res are not bitwise the split gfx11 leaf.
+        assert_eq!(
+            glue("gfx1100"),
+            OneRowGlue {
+                segs: false,
+                conv_res: false,
+                ..all(true)
+            }
+        );
+        // Never an arch family: neighbours of the three exact cards keep the split chain.
+        for other in [
+            "gfx1101", "gfx1102", "gfx1150", "gfx1200", "gfx1030", "gfx942",
+        ] {
+            assert_eq!(glue(other), all(false), "{other}");
+        }
     }
 }
