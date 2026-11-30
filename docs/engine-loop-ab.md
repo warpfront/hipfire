@@ -464,8 +464,18 @@ keep no records):
   pass every reuse gate, but it does not test the resident cancel, so it fails
   here (HIPF-616)
 - with `expect_engine`, S0 equals S0c and S1 equals S1c (tokens and ids) when
-  each pair reuses the same prefix (otherwise only noted). S0 must report
-  `max_active_lanes` >= 2, else the step is unexercised (HIPF-642)
+  each pair reuses the same prefix (otherwise only noted). For routes other than
+  native Qwen4 MTP, the step is unexercised if S0 reports `max_active_lanes` below 2
+  (HIPF-642).
+
+For native Qwen4 MTP, the `batch.occupancy` receipt checks S0/S1 on both loops
+(HIPF-736). A `committed` event from either request between two commits from the
+other proves overlap. Each terminal must then report `max_active_lanes` of at least 2.
+If the wire does not show overlap, the pair is unexercised, not an occupancy failure.
+The isolated controls S0c and S1c must each report 1 on the engine loop.
+On the legacy singleton path, they must omit `continuous_batch`.
+This check is separate from `conc.require_overlap`. Neither occupancy nor `executed`
+measures the number of rows in one forward pass.
 
 The notes also list the requests whose lane record the engine logged as not
 continued (`refused`, tag N = the N-th `gen_start` on the daemon's stdout), so

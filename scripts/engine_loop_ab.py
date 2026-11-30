@@ -375,6 +375,42 @@ def run_batch(args, route, arm, out):
     res["resident_cancels"] = refused_records(lines, log, RESIDENT_CANCEL)
     return res
 
+def batch_occupancy_checks(lines, arm):
+    """Check the staggered S0/S1 pair and its isolated controls on one MTP arm."""
+    pair, controls = ("S0", "S1"), ("S0c", "S1c")
+    done, seen = {}, set()
+    previous, overlap = None, False
+    for line in lines:
+        if '"committed"' not in line and '"done"' not in line:
+            continue
+        event = json.loads(line)
+        rid, kind = event.get("id"), event.get("type")
+        if event.get("attempt_id") != 1 or rid in done:
+            continue
+        if kind == "committed" and rid in pair:
+            # A commit from one request between two commits from the other proves overlap.
+            overlap |= rid != previous and rid in seen
+            seen.add(rid)
+            previous = rid
+        elif kind == "done" and rid in pair + controls:
+            done[rid] = event
+
+    fails = [f"{rid}: missing done" for rid in pair + controls if rid not in done]
+    for rid in pair + controls:
+        if rid not in done:
+            continue
+        peak = (done[rid].get("continuous_batch") or {}).get("max_active_lanes")
+        if rid in pair:
+            if overlap and (type(peak) is not int or peak < 2):
+                fails.append(f"{rid}: max_active_lanes {peak!r}, expected >= 2")
+        elif arm == "engine":
+            if type(peak) is not int or peak != 1:
+                fails.append(f"{rid}: max_active_lanes {peak!r}, expected 1")
+        elif "continuous_batch" in done[rid]:
+            fails.append(f"{rid}: legacy singleton reported continuous_batch")
+    return {"ok": not fails, "fails": fails, "overlap": overlap}
+
+
 def native_mtp_batch_loaded(loaded):
     engine = loaded.get("engine") or {}
     verify, lanes = engine.get("verify") or {}, engine.get("lanes") or {}
@@ -596,7 +632,8 @@ def batch_checks(rows, expect_engine, reuse_mode="turn", ref=None, eos_ids=(), e
     # S0 moved into a lane mid-decode (S1 arrived after its 8th token): the engine's
     # lanes are row-exact, so it equals its control run alone at the same reuse (HIPF-642)
     if expect_engine:
-        if ((rows["S0"]["done"].get("continuous_batch") or {}).get("max_active_lanes") or 0) < 2:
+        if (not native_mtp_batch_loaded(rows.get("loaded", {}))
+                and ((rows["S0"]["done"].get("continuous_batch") or {}).get("max_active_lanes") or 0) < 2):
             unex.append("S0: S1 did not overlap it")
         for a, b in (("S0", "S0c"), ("S1", "S1c")):
             if cached(rows[a]) != cached(rows[b]):
@@ -1078,6 +1115,7 @@ def self_test():
     assert isolation_check(part) is False
     tap_self_test()
     conc_self_test()
+    batch_occupancy_self_test()
     print("self-test ok")
 
 
@@ -1424,6 +1462,37 @@ def conc_self_test():
     assert refused_followups(singleton, log, order) == ([], [2, 3, 1, 99])  # no tag order to trust
 
     batch_self_test()
+
+
+def batch_occupancy_self_test():
+    def event(kind, rid, **fields):
+        return {"type": kind, "id": rid, "attempt_id": 1, **fields}
+
+    a, b = (event("committed", rid, tok_id=17, pos=0) for rid in ("S0", "S1"))
+    a2 = {**a, "pos": 1}
+    for arm in ARMS:
+        singleton = {"continuous_batch": {"max_active_lanes": 1}} if arm == "engine" else {}
+        controls = [event("done", rid, **singleton) for rid in ("S0c", "S1c")]
+        a_done, b_done = (event("done", rid, continuous_batch={"max_active_lanes": 2})
+                          for rid in ("S0", "S1"))
+        wire = [*controls, a, b, b_done, a2, a_done]
+
+        def judge(trace):
+            return batch_occupancy_checks(map(json.dumps, trace), arm)
+
+        assert judge(wire) == {"ok": True, "fails": [], "overlap": True}
+        for terminal in (a_done, b_done):
+            bad = {**terminal, "continuous_batch": {"max_active_lanes": 1}}
+            result = judge(bad if e is terminal else e for e in wire)
+            assert not result["ok"] and result["overlap"]
+            assert result["fails"] == [f"{terminal['id']}: max_active_lanes 1, expected >= 2"]
+        low = {"continuous_batch": {"max_active_lanes": 1}}
+        serialized = [*controls, a, a2, {**a_done, **low}, b, {**b_done, **low}]
+        assert judge(serialized) == {"ok": True, "fails": [], "overlap": False}
+        bad_control = {**controls[0], "continuous_batch": {"max_active_lanes": 2}}
+        assert not judge([bad_control, *wire[1:]])["ok"]
+        # A peer's commit for a different attempt does not prove overlap.
+        assert not judge({**b, "attempt_id": 2} if e is b else e for e in wire)["overlap"]
 
 
 def batch_self_test():
@@ -2347,8 +2416,21 @@ def main():
                                         route.get("eos_ids", ()), route.get("conc", {}).get("exact_rounds", False)),
                  "legacy_reference": batch_checks(brows["legacy"], False, mode), "arms": brows}
         loaded = brows["engine"]["loaded"]
-        batch["native_mtp_prefill"] = (run_native_mtp_prefill(args, route, out, loaded)
-                                       if native_mtp_batch_candidate(route, loaded) else None)
+        native_mtp = native_mtp_batch_candidate(route, loaded)
+        if native_mtp:
+            batch["occupancy"] = occupancy = {
+                arm: batch_occupancy_checks(
+                    (out / f"{route['name']}.batch.{arm}.jsonl").read_text().splitlines(), arm)
+                for arm in ARMS
+            }
+            for arm, check in occupancy.items():
+                if not check["overlap"]:
+                    unex.append(f"batch: {arm} S0/S1 commits did not overlap")
+                state = "pass" if check["overlap"] else "unexercised"
+                if not check["ok"]:
+                    state = "FAIL: " + "; ".join(check["fails"])
+                summary.append(f"{arm} batch occupancy={state}")
+        batch["native_mtp_prefill"] = run_native_mtp_prefill(args, route, out, loaded) if native_mtp else None
         unex += [f"batch: {u}" for u in batch["engine"]["unexercised"]]
         summary.append(f"batch reuse={batch['engine']['reuse']} "
                        + ("pass" if batch["engine"]["ok"] else "FAIL: " + "; ".join(batch["engine"]["fails"])))
@@ -2356,8 +2438,9 @@ def main():
             mtp = batch["native_mtp_prefill"]
             summary.append("native MTP prefill=" + ("pass" if mtp["ok"] else "FAIL: " + "; ".join(mtp["fails"])))
     ok = (j["ok"] and (conc is None or conc["ok"])
-          and (batch is None or (batch["engine"]["ok"] and
-                                 (batch["native_mtp_prefill"] is None or batch["native_mtp_prefill"]["ok"]))))
+          and (batch is None or (batch["engine"]["ok"]
+                                 and all(check["ok"] for check in batch.get("occupancy", {}).values())
+                                 and (batch["native_mtp_prefill"] is None or batch["native_mtp_prefill"]["ok"]))))
     verdict = ("pass-partial" if unex else "pass") if ok else "fail"
     summary = ", ".join(summary)
 
