@@ -133,16 +133,21 @@ pub struct Plan {
 }
 
 impl Plan {
-    /// The drafter takes the request's configuration; the plan is the
-    /// deepest session point it resumes (a target without a speculative
-    /// session plan resumes the drafter's `Mtp` snapshots) and the spec → AR
-    /// count line (greedy, or an AR step that samples, on a drafter with an
-    /// AR step; a producer-owned floor decides inside its own step). `Err`:
-    /// the engine cannot serve this drafter (nothing changed).
+    pub(super) fn reuse(model: &dyn ArchModel, drafter: &dyn Speculator, prompt: &[u32]) -> usize {
+        if model.spec_session_reuse() {
+            crate::qwen::plan_spec_session(model, drafter, prompt).map_or(0, |(_, start)| start)
+        } else {
+            model.session_plan(prompt, drafter.session_route().unwrap_or(SessionRoute::Mtp))
+        }
+    }
+
+    /// The drafter takes the request's configuration; `reused` is the session
+    /// point it can resume. The count line is enabled for greedy or sampled AR
+    /// steps the drafter supports; a producer-owned floor decides inside its
+    /// own step. `Err`: the engine cannot serve this drafter (nothing changed).
     pub fn new(
-        model: &dyn ArchModel,
         drafter: &mut dyn Speculator,
-        prompt: &[u32],
+        reused: usize,
         config: &SpecRequestConfig,
         temperature: f32,
     ) -> Result<Self, String> {
@@ -154,11 +159,6 @@ impl Plan {
             FloorControl::Unsupported => false,
         };
         let route = drafter.session_route();
-        let reused = if model.spec_session_reuse() {
-            crate::qwen::plan_spec_session(model, &*drafter, prompt).map_or(0, |(_, start)| start)
-        } else {
-            model.session_plan(prompt, route.unwrap_or(SessionRoute::Mtp))
-        };
         drafter.configure_request(*config);
         let retire = (!producer_floor
             && (temperature <= 1e-6 || drafter.supports_sampled_ar_step())

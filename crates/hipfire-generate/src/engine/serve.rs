@@ -1596,24 +1596,33 @@ impl Batch for Ctx<'_> {
             .as_mut()
             .ok_or("begin of a missing request")?;
         let (prompt, budget) = (&live.prompt, live.budget);
-        // A lane record this prompt continues becomes the live state, as the
-        // conversation's own committed turn would have left it.
+        // A parked lane must not displace a longer resident continuation.
+        let mut resident_reuse = None;
         if let Some(at) = continued_record(&self.runner.records, prompt) {
-            let record = self.runner.records.remove(at);
-            if let Some(lanes) = self
-                .state
-                .mesh_family()
-                .and_then(|family| family.mesh_lanes())
-            {
-                // A speculative turn continues a window lane with its drafter.
-                let drafter: Option<&mut dyn Speculator> =
-                    match (&live.spec, self.speculator.as_mut()) {
-                        (Some(_), Some(drafter)) => Some(&mut **drafter),
-                        _ => None,
-                    };
-                if let Err(error) = lanes.unpark(self.gpus, record.tag, &record.tokens, drafter) {
-                    eprintln!("[engine] lane record {} not continued: {error}", record.tag);
-                    lanes.free_lane(record.tag);
+            let reused = match (live.spec.as_ref(), self.speculator.as_deref()) {
+                (Some(_), Some(drafter)) => Plan::reuse(&*self.state, drafter, prompt),
+                (Some(_), None) => 0,
+                (None, _) => self.state.session_plan(prompt, SessionRoute::Ar),
+            };
+            if reused > self.runner.records[at].tokens.len() {
+                resident_reuse = Some(reused);
+            } else {
+                let record = self.runner.records.remove(at);
+                if let Some(lanes) = self
+                    .state
+                    .mesh_family()
+                    .and_then(|family| family.mesh_lanes())
+                {
+                    let drafter: Option<&mut dyn Speculator> =
+                        match (&live.spec, self.speculator.as_mut()) {
+                            (Some(_), Some(drafter)) => Some(&mut **drafter),
+                            _ => None,
+                        };
+                    if let Err(error) = lanes.unpark(self.gpus, record.tag, &record.tokens, drafter)
+                    {
+                        eprintln!("[engine] lane record {} not continued: {error}", record.tag);
+                        lanes.free_lane(record.tag);
+                    }
                 }
             }
         }
@@ -1629,13 +1638,9 @@ impl Batch for Ctx<'_> {
                 .speculator
                 .as_deref_mut()
                 .ok_or("the load's drafter is held by another request")?;
-            let plan = Plan::new(
-                &*self.state,
-                drafter,
-                prompt,
-                &spec.config,
-                live.sampler.temperature,
-            )?;
+            let reused =
+                resident_reuse.unwrap_or_else(|| Plan::reuse(&*self.state, drafter, prompt));
+            let plan = Plan::new(drafter, reused, &spec.config, live.sampler.temperature)?;
             let drafter = self.speculator.take().expect("checked above");
             live.reused = plan.reused;
             live.spec_route = plan.route;
@@ -1650,7 +1655,8 @@ impl Batch for Ctx<'_> {
         }
         self.state
             .session_request_write_limit(prompt.len().saturating_add(budget).saturating_add(1));
-        let reused = self.state.session_plan(prompt, SessionRoute::Ar);
+        let reused =
+            resident_reuse.unwrap_or_else(|| self.state.session_plan(prompt, SessionRoute::Ar));
         let family = self
             .state
             .mesh_family()

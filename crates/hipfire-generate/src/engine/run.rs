@@ -485,7 +485,8 @@ impl Job<'_> {
             ));
         }
         let temperature = request.sampler.temperature;
-        let plan = match Plan::new(&*model, &mut **drafter, prompt, &spec.config, temperature) {
+        let reused = Plan::reuse(&*model, &**drafter, prompt);
+        let plan = match Plan::new(&mut **drafter, reused, &spec.config, temperature) {
             Ok(plan) => plan,
             Err(reason) => return Outcome::Declined(reason),
         };

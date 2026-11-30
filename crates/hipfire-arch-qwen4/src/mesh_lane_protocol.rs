@@ -5776,6 +5776,18 @@ mod tests {
             Ok(s)
         }
 
+        fn s_plan_external(
+            &mut self,
+            prior: Option<&MergedCostEvidence>,
+            reqs: &[LaneRequest],
+            external: &[(RequestEpoch, Vec<u32>)],
+            b: &WindowBudgets,
+        ) -> Result<WindowStart, ProtocolError> {
+            let s = self.root.plan_window_external(prior, reqs, external, b)?;
+            self.start = Some(s.clone());
+            Ok(s)
+        }
+
         fn s_ready(&mut self) -> Result<(), ProtocolError> {
             let start = self.start.clone().unwrap();
             self.ready = self
@@ -5907,6 +5919,120 @@ mod tests {
             .iter()
             .find(|l| l.key.request_epoch.request_tag == tag)
             .unwrap()
+    }
+
+    #[test]
+    fn mesh_lane_protocol_external_row_room_rejects_without_consuming_step() {
+        let mut m = Mesh::new(MeshKind::Ep, false);
+        let e = m.admit(1, 100, 7, None, None);
+        let mut context_limited = req(1, 99);
+        context_limited.context_left = 2;
+        let cases = [
+            (req(1, 99), 2, vec![10, 11, 12]),
+            (req(1, 2), 4, vec![10, 11]),
+            (context_limited, 4, vec![10, 11]),
+        ];
+        for (request, k, drafts) in cases {
+            let b = budgets(LabRoutes::Batched, k);
+            let external = [(e, drafts)];
+            assert!(matches!(
+                m.s_plan_external(None, &[request], &external, &b),
+                Err(ProtocolError::Budget(_))
+            ));
+            assert_eq!(m.root.phase(), StepPhase::Idle);
+        }
+
+        let b = budgets(LabRoutes::Batched, 2);
+        let start = m
+            .s_plan_external(None, &[req(1, 99)], &[(e, vec![10, 11])], &b)
+            .unwrap();
+        assert_eq!(start.key.step_seq, 1);
+        assert_eq!(start.lanes[0].copy_drafts, [10, 11]);
+    }
+
+    #[test]
+    fn mesh_lane_protocol_external_rejects_policy_forced_and_sampled_requests() {
+        let b = budgets(LabRoutes::Batched, 3);
+        let mut policy_mesh = Mesh::new(MeshKind::Ep, false);
+        let policy_epoch = policy_mesh.admit(1, 100, 7, None, Some(2));
+        let policy_request = req(1, 99);
+        assert!(matches!(
+            policy_mesh.s_plan_external(
+                None,
+                &[policy_request.clone()],
+                &[(policy_epoch, vec![10])],
+                &b
+            ),
+            Err(ProtocolError::Config(_))
+        ));
+        assert_eq!(policy_mesh.root.phase(), StepPhase::Idle);
+        let start = policy_mesh
+            .root
+            .plan_window(None, &[policy_request], &b)
+            .unwrap();
+        assert_eq!(start.key.step_seq, 1);
+
+        let mut m = Mesh::new(MeshKind::Ep, false);
+        let e = m.admit(2, 100, 7, None, None);
+        let mut forced = req(2, 99);
+        forced.forced = Some(vec![8]);
+        assert!(matches!(
+            m.s_plan_external(None, &[forced], &[(e, vec![10])], &b),
+            Err(ProtocolError::Config(_))
+        ));
+        assert_eq!(m.root.phase(), StepPhase::Idle);
+
+        let mut sampled = req(2, 99);
+        sampled.sampling = SamplingMode::NaiveSampled;
+        assert!(matches!(
+            m.s_plan_external(None, &[sampled], &[(e, vec![10])], &b),
+            Err(ProtocolError::Config(_))
+        ));
+        assert_eq!(m.root.phase(), StepPhase::Idle);
+        let start = m
+            .s_plan_external(None, &[req(2, 99)], &[(e, vec![10])], &b)
+            .unwrap();
+        assert_eq!(start.key.step_seq, 1);
+    }
+
+    #[test]
+    fn mesh_lane_protocol_external_eos_truncates_and_commits_without_policy_observation() {
+        let mut m = Mesh::new(MeshKind::Ep, false);
+        let e = m.admit(1, 100, 7, Some(20), None);
+        let b = budgets(LabRoutes::Batched, 4);
+        let external = [(e, vec![10, 20, 30, 40])];
+        m.script_window(1, 0, &[], &[10, 20, 30, 40, 50]);
+
+        let start = m
+            .s_plan_external(None, &[req(1, 99)], &external, &b)
+            .unwrap();
+        assert_eq!(start.lanes[0].source, ProposalSource::Copy);
+        assert_eq!(start.lanes[0].copy_drafts, [10, 20]);
+        assert_eq!(start.lanes[0].max_depth, 2);
+        m.s_ready().unwrap();
+        m.s_draft().unwrap();
+        let verify = m.s_verify().unwrap();
+        assert_eq!(verify.lanes[0].rows, [7, 10, 20]);
+
+        let decision = m.s_decide(&mut GreedyRule).unwrap();
+        assert_eq!(decision.lanes[0].emitted, [10, 20]);
+        assert_eq!(decision.lanes[0].accepted, 2);
+        assert!(decision.lanes[0].hit_eos);
+        // EOS is the next seed, not a row in the committed target state.
+        assert_eq!(decision.lanes[0].consumed_rows, 2);
+        assert_eq!(decision.lanes[0].next_seed, 20);
+        assert_eq!(decision.lanes[0].source.offered, 2);
+        assert_eq!(decision.lanes[0].source.accepted, 2);
+        m.s_prepare().unwrap();
+        let out = m.s_publish();
+
+        let lane = lane_out(&out, 1);
+        assert_eq!(lane.emitted, [10, 20]);
+        assert!(lane.terminal);
+        assert_eq!(lane.consumed_rows, 2);
+        assert_eq!(m.root.generated(e), Some(&[10, 20][..]));
+        assert!(!m.root.pending_prices_copy());
+        assert_eq!(m.root.counters().observations_applied, 0);
     }
 
     /// A rule that draws from the staged request RNG (test stand-in for the
