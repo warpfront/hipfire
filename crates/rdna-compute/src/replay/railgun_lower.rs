@@ -246,8 +246,8 @@ pub(crate) fn host_gfx11_dwords(
     plan: &rp::Pm4Plan,
 ) -> Result<Vec<u32>, String> {
     use redline_dispatch::aql::Gfx10KernelImage;
-    if program.arch != "gfx1100" || !plan.is_single_segment(program.nodes.len()) {
-        return Err("host emission covers one exact-gfx1100 segment".into());
+    if !plan.is_single_segment(program.nodes.len()) {
+        return Err("host emission covers one segment".into());
     }
     let image = Gfx10KernelImage {
         code_entry: 0x1_0000_0000,
@@ -273,7 +273,7 @@ pub(crate) fn host_gfx11_dwords(
     let commands = emit_segment_with(
         plan,
         &plan.segments[0],
-        rp::ArchLowering::for_arch("gfx1100"),
+        rp::ArchLowering::for_arch(&program.arch),
         &make,
         Gfx11EntryAcquirePolicy::System,
         |commands, i| {
