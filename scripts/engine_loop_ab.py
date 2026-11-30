@@ -1141,6 +1141,10 @@ def conc_self_test():
         assert cj(c={**rr, "args": count})["fails"] == [
             "engine-noslots: expected requests missing 6"]  # conversation 1 absent at every k
     assert cj(c={**rr, "args": []})["fails"] == ["require_reuse needs an explicit --num-prompts"]
+    assert cj(c={**rr, "args": ["--", "--num-prompts=1"]})["fails"] == [
+        "require_reuse needs an explicit --num-prompts"]
+    assert cj(c={**rr, "args": ["--num-prompts=1_0"]})["fails"] == [
+        "--num-prompts must be a positive integer"]
     failed = {**conc_arm("engine", "noslots"), "rc": 2, "cells": {}, "reqs": {}}
     for count in (["--num-prompts", "bad"], ["--num-prompts"], ["--num-prompts=0"]):
         verdict = cj(eng=failed, c={**rr, "args": count})
@@ -1803,9 +1807,14 @@ def bench_rc(rc, log, cells, c, loop, backend):
 def conc_prompt_count(args):
     args = iter(args)
     for arg in args:
+        if arg == "--":
+            break
         name, eq, value = arg.partition("=")
         if name == "--num-prompts":
-            n = int(value if eq else next(args, ""))
+            value = value if eq else next(args, "")
+            if not re.fullmatch(r"\+?[0-9]+", value):
+                raise ValueError
+            n = int(value)
             if n < 1:
                 raise ValueError
             return n
