@@ -381,16 +381,17 @@ impl Gpu {
         } else {
             None
         };
-        // Product (exact gfx1100, load attested `experts_symmetric`) and lab `on` (any gfx11) bind the
+        // Product (exact gfx1100 / gfx1201, load attested `experts_symmetric`) and lab `on` (any gfx11) bind the
         // one-row twin; lab `shadow` keeps the incumbent in the real Y and compares the twin beside it.
         let m1_bound = matches!(act, SymAct::A8)
             && expert_m1::product_binds(
-                self.arch_caps.is_gfx1100(),
+                self.arch_caps.is_gfx1100() || self.arch_caps.is_gfx1201(),
                 self.expert_m1_attested == Some(true),
                 (m, k, m_total, x_src_rows, x_row_div),
             );
         #[cfg(feature = "lab")]
-        let m1_bound = (m1_bound && lab_mode != Some(lab_m1::Mode::Shadow)) || lab_mode == Some(lab_m1::Mode::On);
+        let m1_bound = (m1_bound && lab_mode != Some(lab_m1::Mode::Shadow))
+            || lab_mode == Some(lab_m1::Mode::On);
         if m1_bound {
             let sym = expert_m1::symbol(k, 0).expect("admitted K");
             self.ensure_kernel(expert_m1::MODULE, expert_m1::SRC, sym)?;
@@ -545,7 +546,7 @@ impl Gpu {
 }
 
 /// EXPERT-M1: the one-row decode expert twin `moe_grouped_qt44_a8_sym_m1.hip` (same 72-byte ABI as the
-/// incumbent `moe_grouped_qt44_a8_sym_gfx11_*`). Product default on exact gfx1100 when the load attested
+/// incumbent `moe_grouped_qt44_a8_sym_gfx11_*` / `_gfx1201_*`). Product default on exact gfx1100 and exact gfx1201 when the load attested
 /// `experts_symmetric` ([`Gpu::note_experts_symmetric`]); binds only the exact Inkling one-row decode shape
 /// `(M, K, m_total, x_src_rows, x_row_div) = (2304, {2304 | 1280}, 128, 8, 1)` of the W4A8 gfx11 launch.
 /// Every other arch and shape runs the incumbent.
@@ -594,10 +595,14 @@ pub mod expert_m1 {
     static BOUND: [AtomicU64; 2] = [AtomicU64::new(0), AtomicU64::new(0)];
     static FORCED_OFF: AtomicBool = AtomicBool::new(false);
 
-    /// Product selector decision: exact gfx1100, `experts_symmetric` attested, registered tuple, not
+    /// Product selector decision: exact gfx1100 or gfx1201, `experts_symmetric` attested, registered tuple, not
     /// forced off by the test hook.
-    pub(super) fn product_binds(exact_gfx1100: bool, attested: bool, t: (usize, usize, usize, usize, usize)) -> bool {
-        exact_gfx1100 && attested && bound_shape(t) && !FORCED_OFF.load(Ordering::Relaxed)
+    pub(super) fn product_binds(
+        exact_arch: bool,
+        attested: bool,
+        t: (usize, usize, usize, usize, usize),
+    ) -> bool {
+        exact_arch && attested && bound_shape(t) && !FORCED_OFF.load(Ordering::Relaxed)
     }
 
     pub(super) fn count_bound(k: usize) {
@@ -606,7 +611,10 @@ pub mod expert_m1 {
 
     /// Launches the selector bound to the twin, `[gate/up, down]`, since the last [`reset_bound`].
     pub fn bound_counts() -> [u64; 2] {
-        [BOUND[0].load(Ordering::Relaxed), BOUND[1].load(Ordering::Relaxed)]
+        [
+            BOUND[0].load(Ordering::Relaxed),
+            BOUND[1].load(Ordering::Relaxed),
+        ]
     }
 
     pub fn reset_bound() {
@@ -693,7 +701,13 @@ pub mod lab_m1 {
 
     /// The mode a launch of this shape runs in: `None` unless armed with `experts_symmetric` attested and
     /// the shape is exactly the Inkling one-row decode shape.
-    pub fn admit(m: usize, k: usize, m_total: usize, x_src_rows: usize, x_row_div: usize) -> Option<Mode> {
+    pub fn admit(
+        m: usize,
+        k: usize,
+        m_total: usize,
+        x_src_rows: usize,
+        x_row_div: usize,
+    ) -> Option<Mode> {
         with(|s| {
             if s.mode == Mode::Off || !s.symmetric {
                 return None;
@@ -762,7 +776,8 @@ impl Gpu {
     /// Sticky AND across loads on this device: the EXPERT-M1 product selector binds only while every load
     /// noted so far attested.
     pub fn note_experts_symmetric(&mut self, all_layers_symmetric: bool) {
-        self.expert_m1_attested = Some(self.expert_m1_attested.unwrap_or(true) && all_layers_symmetric);
+        self.expert_m1_attested =
+            Some(self.expert_m1_attested.unwrap_or(true) && all_layers_symmetric);
     }
 }
 
@@ -778,7 +793,10 @@ impl Gpu {
         plant: u8,
     ) -> HipResult<()> {
         if !matches!(self.arch.as_str(), "gfx1100" | "gfx1151" | "gfx1201") {
-            return Err(hip_bridge::HipError::new(0, "lab_expert_m1_arm: gfx1100 / gfx1151 / gfx1201 only"));
+            return Err(hip_bridge::HipError::new(
+                0,
+                "lab_expert_m1_arm: gfx1100 / gfx1151 / gfx1201 only",
+            ));
         }
         for k in [2304usize, 1280] {
             let sym = lab_m1::symbol(k, plant)
@@ -825,14 +843,19 @@ impl Gpu {
 
         let rd = |g: &Gpu, t: &GpuTensor, nbytes: usize| -> HipResult<Vec<u8>> {
             if t.buf.size() < nbytes {
-                return Err(hip_bridge::HipError::new(0, "lab_m1_shadow: operand smaller than its contract"));
+                return Err(hip_bridge::HipError::new(
+                    0,
+                    "lab_m1_shadow: operand smaller than its contract",
+                ));
             }
             let mut b = vec![0u8; nbytes];
             g.hip.memcpy_dtoh(&mut b, &t.buf)?;
             Ok(b)
         };
         let i32s = |b: &[u8]| -> Vec<i32> {
-            b.chunks_exact(4).map(|c| i32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect()
+            b.chunks_exact(4)
+                .map(|c| i32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+                .collect()
         };
         let pre_tiles = rd(self, tiles, n_tiles * 4)?;
         let pre_offs = rd(self, offs, nevu * 4)?;
@@ -856,7 +879,10 @@ impl Gpu {
                 notes.push(format!("contract: duplicate expert {e} at tile {t}"));
             }
             if of[e as usize] != (16 * t) as i32 {
-                notes.push(format!("contract: offsets[{e}]={} != 16*{t}", of[e as usize]));
+                notes.push(format!(
+                    "contract: offsets[{e}]={} != 16*{t}",
+                    of[e as usize]
+                ));
             }
             if so[16 * t + 1..16 * t + 16].iter().any(|&v| v != -1) {
                 notes.push(format!("contract: sorted[16*{t}+1..+15] not all -1"));
@@ -884,17 +910,32 @@ impl Gpu {
         }
         let bufs = guard.as_ref().unwrap();
         if bufs.ybytes != ybytes || xbytes > (1 << 16) {
-            return Err(err("lab_m1_shadow: shape differs from the first shadow launch".into()));
+            return Err(err(
+                "lab_m1_shadow: shape differs from the first shadow launch".into(),
+            ));
         }
         let tot = GUARD * 2 + ybytes;
         self.hip.memset(&bufs.y_a, POISON as i32, tot)?;
         self.hip.memset(&bufs.y_b, POISON as i32, tot)?;
         // SAFETY: both sizes are within the allocations and `xq` is the launch's live Xq of `xbytes`.
         unsafe {
-            self.hip.memcpy_dtod_raw(bufs.xq_pre.as_ptr(), xq as *const c_void, xbytes)?;
+            self.hip
+                .memcpy_dtod_raw(bufs.xq_pre.as_ptr(), xq as *const c_void, xbytes)?;
         }
-        let tabs = [ptrs.buf.as_ptr(), tiles.buf.as_ptr(), offs.buf.as_ptr(), sorted.buf.as_ptr()];
-        let ints = [m as i32, k as i32, x_row_div as i32, m_total as i32, x_src_rows as i32, nev];
+        let tabs = [
+            ptrs.buf.as_ptr(),
+            tiles.buf.as_ptr(),
+            offs.buf.as_ptr(),
+            sorted.buf.as_ptr(),
+        ];
+        let ints = [
+            m as i32,
+            k as i32,
+            x_row_div as i32,
+            m_total as i32,
+            x_src_rows as i32,
+            nev,
+        ];
         let ya = (bufs.y_a.as_ptr() as *mut u8).wrapping_add(GUARD) as *mut c_void;
         let yb = (bufs.y_b.as_ptr() as *mut u8).wrapping_add(GUARD) as *mut c_void;
         let grid = [(m / 16) as u32, n_tiles as u32, 1];
@@ -903,7 +944,8 @@ impl Gpu {
         self.hip.device_synchronize()?;
         // SAFETY: as above.
         unsafe {
-            self.hip.memcpy_dtod_raw(bufs.xq_post.as_ptr(), xq as *const c_void, xbytes)?;
+            self.hip
+                .memcpy_dtod_raw(bufs.xq_post.as_ptr(), xq as *const c_void, xbytes)?;
         }
 
         let mut real = vec![0u8; ybytes];
@@ -932,8 +974,11 @@ impl Gpu {
             || pre_ptrs != post_ptrs
             || xpre != xpost;
 
-        let word = |b: &[u8], i: usize| u32::from_le_bytes([b[4 * i], b[4 * i + 1], b[4 * i + 2], b[4 * i + 3]]);
-        let (mut mism, mut pad_mism, mut rerun, mut sent_viol, mut compared) = (0u64, 0u64, 0u64, 0u64, 0u64);
+        let word = |b: &[u8], i: usize| {
+            u32::from_le_bytes([b[4 * i], b[4 * i + 1], b[4 * i + 2], b[4 * i + 3]])
+        };
+        let (mut mism, mut pad_mism, mut rerun, mut sent_viol, mut compared) =
+            (0u64, 0u64, 0u64, 0u64, 0u64);
         let mut first_mism: Option<String> = None;
         for pos in 0..m_total {
             for c in 0..m {
@@ -971,7 +1016,10 @@ impl Gpu {
         let mut guard_viol = 0u64;
         for buf in [&sa, &sb] {
             for off in [0, GUARD + ybytes] {
-                guard_viol += buf[off..off + GUARD].iter().filter(|&&v| v != POISON).count() as u64;
+                guard_viol += buf[off..off + GUARD]
+                    .iter()
+                    .filter(|&&v| v != POISON)
+                    .count() as u64;
             }
         }
         let bad = !notes.is_empty()

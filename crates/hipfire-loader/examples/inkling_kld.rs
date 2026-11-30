@@ -3576,10 +3576,17 @@ fn bench_decode(a: &Args) -> Result<(), String> {
             }
             Some("on") => Some(Mode::On),
             Some("shadow") => Some(Mode::Shadow),
-            Some(o) => return Err(format!("HIPFIRE_LAB_EXPERT_M1: expected off|on|shadow, got {o}")),
+            Some(o) => {
+                return Err(format!(
+                    "HIPFIRE_LAB_EXPERT_M1: expected off|on|shadow, got {o}"
+                ))
+            }
         };
         if let Some(mode) = mode {
-            let plant = std::env::var("HIPFIRE_LAB_EXPERT_M1_PLANT").ok().and_then(|v| v.parse::<u8>().ok()).unwrap_or(0);
+            let plant = std::env::var("HIPFIRE_LAB_EXPERT_M1_PLANT")
+                .ok()
+                .and_then(|v| v.parse::<u8>().ok())
+                .unwrap_or(0);
             // `experts_symmetric` on THIS load: every layer's routed-expert qt44 halves are symmetric.
             let sym = b
                 .gpu_weights
@@ -3587,7 +3594,8 @@ fn bench_decode(a: &Args) -> Result<(), String> {
                 .and_then(|g| g.xts_route_capability())
                 .is_some_and(|c| c.n_layers > 0 && c.expert_symmetric_layers == c.n_layers);
             eprintln!("lab_m1: mode {mode:?} plant {plant} experts_symmetric {sym}");
-            gpu.lab_expert_m1_arm(mode, sym, plant).map_err(|e| format!("lab_m1 arm: {e:?}"))?;
+            gpu.lab_expert_m1_arm(mode, sym, plant)
+                .map_err(|e| format!("lab_m1 arm: {e:?}"))?;
         }
         mode
     };
@@ -3869,7 +3877,10 @@ fn bench_decode(a: &Args) -> Result<(), String> {
         let rep = gpu.lab_expert_m1_report();
         eprintln!("{rep}");
         let c = rdna_compute::moe_grouped_qt44_iu4::lab_m1::counters();
-        let plant = std::env::var("HIPFIRE_LAB_EXPERT_M1_PLANT").ok().and_then(|v| v.parse::<u8>().ok()).unwrap_or(0);
+        let plant = std::env::var("HIPFIRE_LAB_EXPERT_M1_PLANT")
+            .ok()
+            .and_then(|v| v.parse::<u8>().ok())
+            .unwrap_or(0);
         if lab_m1_mode == Some(rdna_compute::moe_grouped_qt44_iu4::lab_m1::Mode::Shadow) {
             let bad = c.bad_launches != 0 || c.contract_fail != 0;
             if plant == 0 && (bad || c.shadow[0] + c.shadow[1] == 0) {

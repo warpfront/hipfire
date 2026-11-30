@@ -47,7 +47,7 @@ fn every_inkling_program_parses_and_matches_the_census_launch_count() {
     // 976 body launches on gfx1201, 1264 on gfx1100 (route_row + fused down producer) and 1024 on
     // gfx1151 (those plus the one-row projections and the folded o GEMV).
     for (arch, distinct, launches) in [
-        ("gfx1201", 22, 976),
+        ("gfx1201", 23, 976),
         ("gfx1100", 22, 1264),
         ("gfx1151", 23, 1024),
     ] {
@@ -135,7 +135,7 @@ const REGISTRY_GAP: &[(&str, &[&str])] = &[
             "inkling2_fuse_row",
             "inkling2_hilo_gemm",
             "logit_softcap_f32",
-            "moe_grouped_qt44_a8_sym_gfx12",
+            "moe_grouped_qt44_a8_sym_m1",
         ],
     ),
     (

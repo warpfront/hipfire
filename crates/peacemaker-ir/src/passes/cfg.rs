@@ -62,7 +62,9 @@ pub fn base_dwords(form: Form, arch: crate::inst::Arch) -> usize {
 
 /// Dword width of a decoded instruction, including any literal.
 pub fn dwords_of(inst: &Inst, arch: crate::inst::Arch) -> usize {
-    base_dwords(inst.form, arch) + usize::from(dpp_extension(inst)) + usize::from(inst.literal.is_some())
+    base_dwords(inst.form, arch)
+        + usize::from(dpp_extension(inst))
+        + usize::from(inst.literal.is_some())
 }
 
 /// The DPP control dword of an encoding-variant DPP instruction. The gfx11 XML table keeps the base
@@ -700,7 +702,8 @@ mod tests {
     /// as one it shortened the kernel and put every later branch target outside it (EXPERT-M1 gate/up).
     #[test]
     fn gfx11_dpp_variant_instructions_count_their_control_dword() {
-        let (dpp, n) = crate::codec::gfx11::decode(Arch::Gfx1100, &[0x4a24_36fa, 0xff09_621b]).unwrap();
+        let (dpp, n) =
+            crate::codec::gfx11::decode(Arch::Gfx1100, &[0x4a24_36fa, 0xff09_621b]).unwrap();
         assert_eq!((n, dwords_of(&dpp, Arch::Gfx1100)), (2, 2));
         let (plain, n) = crate::codec::gfx11::decode(Arch::Gfx1100, &[0x4a24_3602]).unwrap();
         assert_eq!((n, dwords_of(&plain, Arch::Gfx1100)), (1, 1));

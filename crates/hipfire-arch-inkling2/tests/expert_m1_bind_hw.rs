@@ -2,13 +2,13 @@
 // Copyright (c) 2026 Kaden Schutt
 // hipfire — see LICENSE and NOTICE in the project root.
 
-//! EXPERT-M1 product bind count (exact gfx1100): the one-row expert twin
+//! EXPERT-M1 product bind count (exact gfx1100 and gfx1201): the one-row expert twin
 //! `moe_grouped_qt44_a8_sym_m1` must be selected for EVERY expert launch of a decode step, 96 per step
-//! (48 gate/up + 48 down), with zero silent fallbacks to the incumbent `moe_grouped_qt44_a8_sym_gfx11_*`.
+//! (48 gate/up + 48 down), with zero silent fallbacks to the incumbent `moe_grouped_qt44_a8_sym_gfx11_*` / `_gfx1201_*`.
 //! The selector counts each launch it binds (`expert_m1::bound_counts`); the test decodes at ctx128 and
 //! ctx2048 on both eager bodies (`forward_decode_gpu`, the stock body, and `forward_decode_frozen`, the
 //! body Redline records) and asserts the per-step delta is exactly `[48, 48]`. Counts only, no timing.
-//! Any other architecture skips: the selector is exact-gfx1100.
+//! Any other architecture skips: the selector is exact gfx1100 / gfx1201.
 //!
 //! ```sh
 //! INKLING2_MQ4=.../inkling2-mini-xts-c.hfq HIPFIRE_GRAPH=0 \
@@ -30,11 +30,14 @@ use oracle::{load, prefill, reset, tokens};
 const PER_STEP: [u64; 2] = [48, 48];
 
 #[test]
-#[ignore = "needs the typed-XTS artifact on a gfx1100 card"]
+#[ignore = "needs the typed-XTS artifact on a gfx1100 or gfx1201 card"]
 fn product_selector_binds_every_expert_launch_at_ctx128_and_ctx2048() {
     let mut gpu = Gpu::init().expect("gpu");
-    if !gpu.arch_caps.is_gfx1100() {
-        eprintln!("expert_m1_bind_hw: {} is not exact gfx1100, skipped", gpu.arch);
+    if !(gpu.arch_caps.is_gfx1100() || gpu.arch_caps.is_gfx1201()) {
+        eprintln!(
+            "expert_m1_bind_hw: {} is not exact gfx1100 / gfx1201, skipped",
+            gpu.arch
+        );
         return;
     }
     let max_seq = 2112;
