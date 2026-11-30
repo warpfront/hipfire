@@ -3562,6 +3562,28 @@ fn bench_decode(a: &Args) -> Result<(), String> {
     if !hipfire_arch_inkling2::prefill_supported(b, &gpu) {
         return Err("bench-decode: blocked prefill not supported on this load".into());
     }
+    #[cfg(feature = "lab")]
+    let lab_m1_mode = {
+        use rdna_compute::moe_grouped_qt44_iu4::lab_m1::Mode;
+        let mode = match std::env::var("HIPFIRE_LAB_EXPERT_M1").ok().as_deref() {
+            None | Some("") | Some("off") => None,
+            Some("on") => Some(Mode::On),
+            Some("shadow") => Some(Mode::Shadow),
+            Some(o) => return Err(format!("HIPFIRE_LAB_EXPERT_M1: expected off|on|shadow, got {o}")),
+        };
+        if let Some(mode) = mode {
+            let plant = std::env::var("HIPFIRE_LAB_EXPERT_M1_PLANT").ok().and_then(|v| v.parse::<u8>().ok()).unwrap_or(0);
+            // `experts_symmetric` on THIS load: every layer's routed-expert qt44 halves are symmetric.
+            let sym = b
+                .gpu_weights
+                .as_ref()
+                .and_then(|g| g.xts_route_capability())
+                .is_some_and(|c| c.n_layers > 0 && c.expert_symmetric_layers == c.n_layers);
+            eprintln!("lab_m1: mode {mode:?} plant {plant} experts_symmetric {sym}");
+            gpu.lab_expert_m1_arm(mode, sym, plant).map_err(|e| format!("lab_m1 arm: {e:?}"))?;
+        }
+        mode
+    };
     let argmax = |row: &[f32]| {
         row.iter()
             .enumerate()
@@ -3830,6 +3852,22 @@ fn bench_decode(a: &Args) -> Result<(), String> {
         body,
         output.display()
     );
+    #[cfg(feature = "lab")]
+    if lab_m1_mode.is_some() {
+        let rep = gpu.lab_expert_m1_report();
+        eprintln!("{rep}");
+        let c = rdna_compute::moe_grouped_qt44_iu4::lab_m1::counters();
+        let plant = std::env::var("HIPFIRE_LAB_EXPERT_M1_PLANT").ok().and_then(|v| v.parse::<u8>().ok()).unwrap_or(0);
+        if lab_m1_mode == Some(rdna_compute::moe_grouped_qt44_iu4::lab_m1::Mode::Shadow) {
+            let bad = c.bad_launches != 0 || c.contract_fail != 0;
+            if plant == 0 && (bad || c.shadow[0] + c.shadow[1] == 0) {
+                return Err("lab_m1 shadow compare FAILED (see report above)".into());
+            }
+            if plant != 0 && c.bad_launches == 0 {
+                return Err(format!("lab_m1 planted defect {plant} was NOT caught"));
+            }
+        }
+    }
     Ok(())
 }
 

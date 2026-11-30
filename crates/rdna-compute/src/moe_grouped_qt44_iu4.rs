@@ -375,6 +375,39 @@ impl Gpu {
                 "grouped qt44 symmetric GEMM: extent exceeds 32-bit slot indices",
             ));
         }
+        #[cfg(feature = "lab")]
+        let lab_mode = if matches!(act, SymAct::A8) && gfx11 {
+            lab_m1::admit(m, k, m_total, x_src_rows, x_row_div)
+        } else {
+            None
+        };
+        #[cfg(feature = "lab")]
+        if lab_mode == Some(lab_m1::Mode::On) {
+            let sym = lab_m1::symbol(k, 0).expect("admitted K");
+            self.ensure_kernel(lab_m1::MODULE, lab_m1::SRC, sym)?;
+            return self.lab_m1_raw_launch(
+                sym,
+                [(m / 16) as u32, (m_total / 16) as u32, 1],
+                128,
+                0,
+                [
+                    expert_weight_ptrs.buf.as_ptr(),
+                    expert_tile_ids.buf.as_ptr(),
+                    expert_offsets.buf.as_ptr(),
+                    sorted_slot_index.buf.as_ptr(),
+                ],
+                xq,
+                y_grouped.buf.as_ptr(),
+                [
+                    m as i32,
+                    k as i32,
+                    x_row_div as i32,
+                    m_total as i32,
+                    x_src_rows as i32,
+                    moe_expert_table_len(expert_weight_ptrs),
+                ],
+            );
+        }
         self.ensure_kernel(module, src, func)?;
         let ep = expert_weight_ptrs.buf.as_ptr();
         let tp = expert_tile_ids.buf.as_ptr();
@@ -431,7 +464,487 @@ impl Gpu {
         if let Some(t) = timer {
             t.finish(&self.hip);
         }
+        #[cfg(feature = "lab")]
+        if lab_mode == Some(lab_m1::Mode::Shadow) && result.is_ok() {
+            self.lab_m1_shadow(
+                expert_weight_ptrs,
+                expert_tile_ids,
+                expert_offsets,
+                sorted_slot_index,
+                xq,
+                y_grouped,
+                (m, k, x_row_div, m_total, x_src_rows),
+                (func, grid, block, lds),
+            )?;
+        }
         result
+    }
+
+    /// Lab-only (EXPERT-M1): launch one kernel of the grouped-sym 12-argument ABI with an arbitrary `y`.
+    #[cfg(feature = "lab")]
+    #[allow(clippy::too_many_arguments)]
+    fn lab_m1_raw_launch(
+        &mut self,
+        func: &'static str,
+        grid: [u32; 3],
+        block: u32,
+        lds: u32,
+        tabs: [*mut c_void; 4],
+        xq: *mut c_void,
+        yp: *mut c_void,
+        ints: [i32; 6],
+    ) -> HipResult<()> {
+        let [ep, tp, op, sp] = tabs;
+        let [mv, kv, dv, mt, xs, nev] = ints;
+        let mut params: Vec<*mut c_void> = vec![
+            &ep as *const _ as *mut c_void,
+            &tp as *const _ as *mut c_void,
+            &op as *const _ as *mut c_void,
+            &sp as *const _ as *mut c_void,
+            &xq as *const _ as *mut c_void,
+            &yp as *const _ as *mut c_void,
+            &mv as *const _ as *mut c_void,
+            &kv as *const _ as *mut c_void,
+            &dv as *const _ as *mut c_void,
+            &mt as *const _ as *mut c_void,
+            &xs as *const _ as *mut c_void,
+            &nev as *const _ as *mut c_void,
+        ];
+        let bytes = mt as usize * (kv as usize / 2 + mv as usize * 4);
+        let timer = crate::profile::begin_timer(&self.hip, "gemm", func, bytes);
+        let result = self.launch_maybe_blob(func, grid, [block, 1, 1], lds, &mut params, || {
+            let mut b = hip_bridge::KernargBlob::new();
+            b.push_ptr(ep);
+            b.push_ptr(tp);
+            b.push_ptr(op);
+            b.push_ptr(sp);
+            b.push_ptr(xq);
+            b.push_ptr(yp);
+            b.push_i32(mv);
+            b.push_i32(kv);
+            b.push_i32(dv);
+            b.push_i32(mt);
+            b.push_i32(xs);
+            b.push_i32(nev);
+            b
+        });
+        if let Some(t) = timer {
+            t.finish(&self.hip);
+        }
+        result
+    }
+}
+
+/// EXPERT-M1 (lab only, default off): the one-row decode expert twin `moe_grouped_qt44_a8_sym_m1.hip`, a
+/// selector at `grouped_sym_launch` and its shadow-compare harness. Armed explicitly by a lab harness after it
+/// has attested `experts_symmetric` on the load; binds only the exact shape
+/// `(M, K, m_total, x_src_rows, x_row_div) = (2304, {2304 | 1280}, 128, 8, 1)` of the W4A8 gfx11 launch.
+#[cfg(feature = "lab")]
+pub mod lab_m1 {
+    use std::sync::Mutex;
+
+    pub const SRC: &str = include_str!("../../../kernels/src/moe_grouped_qt44_a8_sym_m1.hip");
+    pub const MODULE: &str = "moe_grouped_qt44_a8_sym_m1";
+
+    /// Symbol of the `K` (2304 gate/up, 1280 down) entry; `plant` 0 is the product twin, 1..=7 the planted
+    /// defects of the kernel header.
+    pub fn symbol(k: usize, plant: u8) -> Option<&'static str> {
+        const GU: [&str; 8] = [
+            "moe_grouped_qt44_a8_sym_m1_gu",
+            "moe_grouped_qt44_a8_sym_m1_gu_p1",
+            "moe_grouped_qt44_a8_sym_m1_gu_p2",
+            "moe_grouped_qt44_a8_sym_m1_gu_p3",
+            "moe_grouped_qt44_a8_sym_m1_gu_p4",
+            "moe_grouped_qt44_a8_sym_m1_gu_p5",
+            "moe_grouped_qt44_a8_sym_m1_gu_p6",
+            "moe_grouped_qt44_a8_sym_m1_gu_p7",
+        ];
+        const DN: [&str; 8] = [
+            "moe_grouped_qt44_a8_sym_m1_down",
+            "moe_grouped_qt44_a8_sym_m1_down_p1",
+            "moe_grouped_qt44_a8_sym_m1_down_p2",
+            "moe_grouped_qt44_a8_sym_m1_down_p3",
+            "moe_grouped_qt44_a8_sym_m1_down_p4",
+            "moe_grouped_qt44_a8_sym_m1_down_p5",
+            "moe_grouped_qt44_a8_sym_m1_down_p6",
+            "moe_grouped_qt44_a8_sym_m1_down_p7",
+        ];
+        match k {
+            2304 => GU.get(plant as usize).copied(),
+            1280 => DN.get(plant as usize).copied(),
+            _ => None,
+        }
+    }
+
+    #[derive(Clone, Copy, PartialEq, Eq, Debug)]
+    pub enum Mode {
+        Off,
+        /// The twin replaces the incumbent on bound launches.
+        On,
+        /// The incumbent runs; the twin also runs into a poisoned shadow Y and is compared bit for bit.
+        Shadow,
+    }
+
+    #[derive(Default, Clone, Debug)]
+    pub struct Counters {
+        /// Bound launches `[gate/up, down]` (mode On).
+        pub bound: [u64; 2],
+        /// Admitted-mode launches whose shape was not the bound one.
+        pub not_bound: u64,
+        /// Shadow-compared launches `[gate/up, down]`.
+        pub shadow: [u64; 2],
+        pub contract_fail: u64,
+        pub tiles_live: u64,
+        pub tiles_allpad: u64,
+        pub tiles_sentinel: u64,
+        pub bad_launches: u64,
+        pub words_compared: u64,
+        pub mismatch_words: u64,
+        pub pad_mismatch_words: u64,
+        pub guard_violations: u64,
+        pub sentinel_violations: u64,
+        pub rerun_mismatch_words: u64,
+        pub operand_changed: u64,
+        pub first: Vec<String>,
+    }
+
+    pub(super) struct State {
+        pub mode: Mode,
+        pub symmetric: bool,
+        pub plant: u8,
+        pub c: Counters,
+    }
+
+    impl Default for State {
+        fn default() -> Self {
+            Self {
+                mode: Mode::Off,
+                symmetric: false,
+                plant: 0,
+                c: Counters::default(),
+            }
+        }
+    }
+
+    static STATE: Mutex<Option<State>> = Mutex::new(None);
+
+    pub(super) fn with<R>(f: impl FnOnce(&mut State) -> R) -> R {
+        let mut g = STATE.lock().unwrap();
+        f(g.get_or_insert_with(State::default))
+    }
+
+    pub fn counters() -> Counters {
+        with(|s| s.c.clone())
+    }
+
+    /// The mode a launch of this shape runs in: `None` unless armed with `experts_symmetric` attested and
+    /// the shape is exactly the Inkling one-row decode shape.
+    pub fn admit(m: usize, k: usize, m_total: usize, x_src_rows: usize, x_row_div: usize) -> Option<Mode> {
+        with(|s| {
+            if s.mode == Mode::Off || !s.symmetric {
+                return None;
+            }
+            if !(m == 2304 && (k == 2304 || k == 1280) && m_total == 128 && x_src_rows == 8 && x_row_div == 1) {
+                s.c.not_bound += 1;
+                return None;
+            }
+            if s.mode == Mode::On {
+                s.c.bound[usize::from(k == 1280)] += 1;
+            }
+            Some(s.mode)
+        })
+    }
+
+    pub fn plant() -> u8 {
+        with(|s| s.plant)
+    }
+
+    pub fn report() -> String {
+        with(|s| {
+            let c = &s.c;
+            format!(
+                "lab_m1 mode={:?} plant={} bound(gu,down)={:?} not_bound={} shadow(gu,down)={:?} tiles(live,allpad,sentinel)=({},{},{}) \
+                 contract_fail={} bad_launches={} words_compared={} mismatch_words={} pad_mismatch_words={} guard_violations={} \
+                 sentinel_violations={} rerun_mismatch_words={} operand_changed={}\n{}",
+                s.mode,
+                s.plant,
+                c.bound,
+                c.not_bound,
+                c.shadow,
+                c.tiles_live,
+                c.tiles_allpad,
+                c.tiles_sentinel,
+                c.contract_fail,
+                c.bad_launches,
+                c.words_compared,
+                c.mismatch_words,
+                c.pad_mismatch_words,
+                c.guard_violations,
+                c.sentinel_violations,
+                c.rerun_mismatch_words,
+                c.operand_changed,
+                c.first.join("\n"),
+            )
+        })
+    }
+
+    /// Poisoned shadow outputs (guard slab + Y + guard slab, twice) and Xq snapshots.
+    pub(super) struct Bufs {
+        pub y_a: hip_bridge::DeviceBuffer,
+        pub y_b: hip_bridge::DeviceBuffer,
+        pub xq_pre: hip_bridge::DeviceBuffer,
+        pub xq_post: hip_bridge::DeviceBuffer,
+        pub ybytes: usize,
+    }
+    // The lab harness drives one GPU from one thread at a time.
+    unsafe impl Send for Bufs {}
+    pub(super) static BUFS: Mutex<Option<Bufs>> = Mutex::new(None);
+    pub(super) const GUARD: usize = 1 << 20;
+    pub(super) const POISON: u8 = 0xFF;
+}
+
+#[cfg(feature = "lab")]
+impl Gpu {
+    /// Arm the EXPERT-M1 lab selector. `experts_symmetric` must be the load's attested
+    /// `XtsCertificate` result (every layer's experts symmetric); without it nothing binds. `plant` selects a
+    /// planted-defect entry (0 = the twin) for the gate-3 controls. gfx1100 / gfx1151 only.
+    pub fn lab_expert_m1_arm(
+        &mut self,
+        mode: lab_m1::Mode,
+        experts_symmetric: bool,
+        plant: u8,
+    ) -> HipResult<()> {
+        if !matches!(self.arch.as_str(), "gfx1100" | "gfx1151") {
+            return Err(hip_bridge::HipError::new(0, "lab_expert_m1_arm: gfx1100 / gfx1151 only"));
+        }
+        for k in [2304usize, 1280] {
+            let sym = lab_m1::symbol(k, plant)
+                .ok_or_else(|| hip_bridge::HipError::new(0, "lab_expert_m1_arm: bad plant"))?;
+            self.ensure_kernel(lab_m1::MODULE, lab_m1::SRC, sym)?;
+        }
+        lab_m1::with(|s| {
+            s.mode = mode;
+            s.symmetric = experts_symmetric;
+            s.plant = plant;
+        });
+        Ok(())
+    }
+
+    pub fn lab_expert_m1_report(&self) -> String {
+        lab_m1::report()
+    }
+
+    /// Shadow compare of one admitted launch (the incumbent has just been enqueued into the real Y).
+    #[allow(clippy::too_many_arguments)]
+    fn lab_m1_shadow(
+        &mut self,
+        ptrs: &GpuTensor,
+        tiles: &GpuTensor,
+        offs: &GpuTensor,
+        sorted: &GpuTensor,
+        xq: *mut c_void,
+        y: &GpuTensor,
+        shape: (usize, usize, usize, usize, usize),
+        inc: (&'static str, [u32; 3], u32, u32),
+    ) -> HipResult<()> {
+        use lab_m1::{BUFS, GUARD, POISON};
+        let (m, k, x_row_div, m_total, x_src_rows) = shape;
+        let err = |what: String| hip_bridge::HipError::new(0, &what);
+        let kind = usize::from(k == 1280);
+        let plant = lab_m1::plant();
+        let sym = lab_m1::symbol(k, plant).expect("admitted K");
+        let nev = moe_expert_table_len(ptrs);
+        let nevu = nev as usize;
+        let n_tiles = m_total / 16;
+        let ybytes = m_total * m * 4;
+        let xbytes = (k / 128) * x_src_rows * 136;
+        self.hip.device_synchronize()?;
+
+        let rd = |g: &Gpu, t: &GpuTensor, nbytes: usize| -> HipResult<Vec<u8>> {
+            if t.buf.size() < nbytes {
+                return Err(hip_bridge::HipError::new(0, "lab_m1_shadow: operand smaller than its contract"));
+            }
+            let mut b = vec![0u8; nbytes];
+            g.hip.memcpy_dtoh(&mut b, &t.buf)?;
+            Ok(b)
+        };
+        let i32s = |b: &[u8]| -> Vec<i32> {
+            b.chunks_exact(4).map(|c| i32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect()
+        };
+        let pre_tiles = rd(self, tiles, n_tiles * 4)?;
+        let pre_offs = rd(self, offs, nevu * 4)?;
+        let pre_sorted = rd(self, sorted, m_total * 4)?;
+        let pre_ptrs = rd(self, ptrs, nevu * 8)?;
+
+        // Route contract, every launch.
+        let (tl, of, so) = (i32s(&pre_tiles), i32s(&pre_offs), i32s(&pre_sorted));
+        let mut valid = vec![false; n_tiles];
+        let mut notes: Vec<String> = Vec::new();
+        let (mut live, mut allpad, mut sentinel) = (0u64, 0u64, 0u64);
+        let mut seen = std::collections::HashSet::new();
+        for t in 0..n_tiles {
+            let e = tl[t];
+            if e < 0 || e as usize >= nevu {
+                sentinel += 1;
+                continue;
+            }
+            valid[t] = true;
+            if !seen.insert(e) {
+                notes.push(format!("contract: duplicate expert {e} at tile {t}"));
+            }
+            if of[e as usize] != (16 * t) as i32 {
+                notes.push(format!("contract: offsets[{e}]={} != 16*{t}", of[e as usize]));
+            }
+            if so[16 * t + 1..16 * t + 16].iter().any(|&v| v != -1) {
+                notes.push(format!("contract: sorted[16*{t}+1..+15] not all -1"));
+            }
+            let s0 = so[16 * t];
+            if s0 < 0 {
+                allpad += 1;
+            } else if (s0 as usize) < x_src_rows {
+                live += 1;
+            } else {
+                notes.push(format!("contract: tile {t} slot {s0} >= x_src_rows"));
+            }
+        }
+
+        let mut guard = BUFS.lock().unwrap();
+        if guard.is_none() {
+            let tot = GUARD * 2 + ybytes;
+            *guard = Some(lab_m1::Bufs {
+                y_a: self.hip.malloc(tot)?,
+                y_b: self.hip.malloc(tot)?,
+                xq_pre: self.hip.malloc(1 << 16)?,
+                xq_post: self.hip.malloc(1 << 16)?,
+                ybytes,
+            });
+        }
+        let bufs = guard.as_ref().unwrap();
+        if bufs.ybytes != ybytes || xbytes > (1 << 16) {
+            return Err(err("lab_m1_shadow: shape differs from the first shadow launch".into()));
+        }
+        let tot = GUARD * 2 + ybytes;
+        self.hip.memset(&bufs.y_a, POISON as i32, tot)?;
+        self.hip.memset(&bufs.y_b, POISON as i32, tot)?;
+        // SAFETY: both sizes are within the allocations and `xq` is the launch's live Xq of `xbytes`.
+        unsafe {
+            self.hip.memcpy_dtod_raw(bufs.xq_pre.as_ptr(), xq as *const c_void, xbytes)?;
+        }
+        let tabs = [ptrs.buf.as_ptr(), tiles.buf.as_ptr(), offs.buf.as_ptr(), sorted.buf.as_ptr()];
+        let ints = [m as i32, k as i32, x_row_div as i32, m_total as i32, x_src_rows as i32, nev];
+        let ya = (bufs.y_a.as_ptr() as *mut u8).wrapping_add(GUARD) as *mut c_void;
+        let yb = (bufs.y_b.as_ptr() as *mut u8).wrapping_add(GUARD) as *mut c_void;
+        let grid = [(m / 16) as u32, n_tiles as u32, 1];
+        self.lab_m1_raw_launch(sym, grid, 128, 0, tabs, xq, ya, ints)?;
+        self.lab_m1_raw_launch(inc.0, inc.1, inc.2, inc.3, tabs, xq, yb, ints)?;
+        self.hip.device_synchronize()?;
+        // SAFETY: as above.
+        unsafe {
+            self.hip.memcpy_dtod_raw(bufs.xq_post.as_ptr(), xq as *const c_void, xbytes)?;
+        }
+
+        let mut real = vec![0u8; ybytes];
+        self.hip.memcpy_dtoh(&mut real, &y.buf)?;
+        let mut sa = vec![0u8; GUARD * 2 + ybytes];
+        let mut sb = vec![0u8; GUARD * 2 + ybytes];
+        self.hip.memcpy_dtoh(&mut sa, &bufs.y_a)?;
+        self.hip.memcpy_dtoh(&mut sb, &bufs.y_b)?;
+        let mut xpre = vec![0u8; xbytes];
+        let mut xpost = vec![0u8; xbytes];
+        {
+            let mut tmp = vec![0u8; 1 << 16];
+            self.hip.memcpy_dtoh(&mut tmp, &bufs.xq_pre)?;
+            xpre.copy_from_slice(&tmp[..xbytes]);
+            self.hip.memcpy_dtoh(&mut tmp, &bufs.xq_post)?;
+            xpost.copy_from_slice(&tmp[..xbytes]);
+        }
+        drop(guard);
+        let post_tiles = rd(self, tiles, n_tiles * 4)?;
+        let post_offs = rd(self, offs, nevu * 4)?;
+        let post_sorted = rd(self, sorted, m_total * 4)?;
+        let post_ptrs = rd(self, ptrs, nevu * 8)?;
+        let operand_changed = pre_tiles != post_tiles
+            || pre_offs != post_offs
+            || pre_sorted != post_sorted
+            || pre_ptrs != post_ptrs
+            || xpre != xpost;
+
+        let word = |b: &[u8], i: usize| u32::from_le_bytes([b[4 * i], b[4 * i + 1], b[4 * i + 2], b[4 * i + 3]]);
+        let (mut mism, mut pad_mism, mut rerun, mut sent_viol, mut compared) = (0u64, 0u64, 0u64, 0u64, 0u64);
+        let mut first_mism: Option<String> = None;
+        for pos in 0..m_total {
+            for c in 0..m {
+                let i = pos * m + c;
+                let cand = word(&sa[GUARD..GUARD + ybytes], i);
+                if !valid[pos / 16] {
+                    if cand != 0xFFFF_FFFF {
+                        sent_viol += 1;
+                    }
+                    if word(&sb[GUARD..GUARD + ybytes], i) != 0xFFFF_FFFF {
+                        sent_viol += 1;
+                    }
+                    continue;
+                }
+                compared += 1;
+                let inc_bits = word(&real, i);
+                if cand != inc_bits {
+                    mism += 1;
+                    if pos % 16 != 0 {
+                        pad_mism += 1;
+                    }
+                    if first_mism.is_none() {
+                        first_mism = Some(format!(
+                            "mismatch row {pos} (tile {} row {}) col {c}: twin {cand:#010x} incumbent {inc_bits:#010x}",
+                            pos / 16,
+                            pos % 16
+                        ));
+                    }
+                }
+                if word(&sb[GUARD..GUARD + ybytes], i) != inc_bits {
+                    rerun += 1;
+                }
+            }
+        }
+        let mut guard_viol = 0u64;
+        for buf in [&sa, &sb] {
+            for off in [0, GUARD + ybytes] {
+                guard_viol += buf[off..off + GUARD].iter().filter(|&&v| v != POISON).count() as u64;
+            }
+        }
+        let bad = !notes.is_empty()
+            || mism != 0
+            || rerun != 0
+            || sent_viol != 0
+            || guard_viol != 0
+            || operand_changed;
+        lab_m1::with(|s| {
+            let c = &mut s.c;
+            c.shadow[kind] += 1;
+            c.tiles_live += live;
+            c.tiles_allpad += allpad;
+            c.tiles_sentinel += sentinel;
+            c.contract_fail += notes.len() as u64;
+            c.words_compared += compared;
+            c.mismatch_words += mism;
+            c.pad_mismatch_words += pad_mism;
+            c.guard_violations += guard_viol;
+            c.sentinel_violations += sent_viol;
+            c.rerun_mismatch_words += rerun;
+            c.operand_changed += u64::from(operand_changed);
+            if bad {
+                c.bad_launches += 1;
+                if c.first.len() < 12 {
+                    let n = c.shadow[0] + c.shadow[1];
+                    for s in notes.iter().take(2) {
+                        c.first.push(format!("launch {n} K={k}: {s}"));
+                    }
+                    if let Some(f) = first_mism {
+                        c.first.push(format!("launch {n} K={k}: {f}"));
+                    }
+                }
+            }
+        });
+        Ok(())
     }
 }
 
