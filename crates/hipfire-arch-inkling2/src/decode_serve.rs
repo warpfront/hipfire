@@ -20,7 +20,8 @@
 //!         gfx1201 / gfx1100 default to PM4, gfx1151 to eager), and the
 //!         fail-closed fallback of PM4 (a refused record / prepare leaves the
 //!         step's token committed, then the load stays on the graph)
-//! Eager   the incumbent blocked one-row decode ([`crate::forward_decode_gpu`])
+//! Eager   the incumbent decode ([`crate::forward_decode_gpu`]): blocked F16
+//!         when admitted, otherwise the packed-KV scalar forward
 //! ```
 //!
 //! Admission (§4 of the redline plan): gfx1201, gfx1100 or gfx1151, the Mini
@@ -76,6 +77,7 @@ use crate::arch_model::Inkling2Bundle;
 use crate::decode_replay::{
     pm4_dev_opt_in, pm4_refusal, DecodeGraph, DecodePm4, GraphStats, Pm4Route, Pm4Stats, StepRoute,
 };
+use crate::Inkling2KvCodec;
 use crate::decode_step::ensure_decode_arena;
 use crate::gpu::DOWN_K_PADDED;
 use crate::gpu_prefill::{forward_decode_gpu, forward_decode_gpu_taps, prefill_supported};
@@ -597,12 +599,15 @@ pub fn admit_row(bundle: &Inkling2Bundle, gpu: &Gpu) -> Result<(), String> {
             cfg.n_phys
         ));
     }
-    if !prefill_supported(bundle, gpu) {
-        return Err("the blocked one-row body is unsupported on this load".into());
-    }
     let (Some(gw), Some(gs)) = (bundle.gpu_weights.as_ref(), bundle.gpu_state.as_ref()) else {
         return Err("no gpu weights / state".into());
     };
+    if gs.kv_codec != Inkling2KvCodec::F16 {
+        return Err("packed KV is not admitted to the F16 frozen/graph/PM4 row".into());
+    }
+    if !prefill_supported(bundle, gpu) {
+        return Err("the blocked one-row body is unsupported on this load".into());
+    }
     let Some(cap) = gw.xts_routes.as_ref() else {
         return Err("not a typed-XTS load".into());
     };

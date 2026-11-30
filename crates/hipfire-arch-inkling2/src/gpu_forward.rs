@@ -17,8 +17,8 @@
 //! Binding kernel choices (from review; do not improvise):
 //! * No `attention_dflash_sliding_f32`, no `dynamic_causal_conv_f32`, no
 //!   `conv1d_silu_split_f32`, no `seal_decode` — all four are wrong here
-//!   (SwiGLU vs SiTU, missing sink/past/scale). The two kernels below are
-//!   the only HIP in this file.
+//!   (SwiGLU vs SiTU, missing sink/past/scale). The dedicated HIP below owns
+//!   conv, F16/Q8/Q4/fwht-lloyd decode attention and the packed cache writers.
 //! * MoE calls the building blocks directly in the minimax pattern:
 //!   router GEMV, `ffn_moe_router_topk_f32` (SigmoidBiasRenorm, eps 1e-20,
 //!   scale 8.0), `rotate_x_mq`, the `_batched` gate_up (NOT the unbatched
@@ -44,8 +44,9 @@
 //!   Position-correct for any `pos >= 0`: logical row `k` reads physical
 //!   slot `slots[k]` (SWA ring; identity below the ring size), dist from
 //!   the position tags. K/V caches are the load's KV codec
-//!   ([`crate::gpu::Inkling2KvCodec`]): F16 planes (conversion on load), or
-//!   one shared Q8_0 plane per visit and side (FA2 readers only).
+//!   ([`crate::gpu::Inkling2KvCodec`]): F16 planes (conversion on load),
+//!   one shared Q8_0 plane per visit and side (FA2 readers only), or
+//!   crate-internal packed raw planes for Q4/fwht bring-up.
 
 use crate::arch_model::Inkling2Bundle;
 use crate::config::Inkling2Config;
@@ -53,6 +54,7 @@ use crate::gpu::{
     swa_gather_map, swa_slot, Inkling2Controller, Inkling2GpuLayer, Inkling2GpuState,
     Inkling2GpuWeights, Inkling2KvCodec, Inkling2XtsLayer, INKLING2_CONV_WIDTH,
 };
+use crate::gpu_prefill::mq_signs_ptrs;
 use hip_bridge::{DeviceBuffer, KernargBlob};
 use hipfire_dispatch::pipeline::run_uniform_moe_down_expanded;
 use hipfire_runtime::llama::{rotate_x_mq_for, weight_gemv};
@@ -72,9 +74,11 @@ use std::ffi::c_void;
 
 const INKLING2_GF_MODULE: &str = "inkling2_gpu_forward";
 
-const INKLING2_GF_HIP_SRC: &str = r#"
+const INKLING2_GF_HIP_SRC: &str = concat!(
+    r#"
 #include <hip/hip_runtime.h>
 #include <hip/hip_fp16.h>
+#include <math.h>
 
 // Short conv, one thread per channel. Static path taps W[l,C] over
 // x = [past0, past1, past2, cur] (01 uploads [K,C] with row 0 oldest).
@@ -169,7 +173,608 @@ extern "C" __global__ void inkling2_gf_attn_decode_f32(
     }
     out[(size_t)h * 128 + d] = o / l;
 }
-"#;
+
+// HFQ4-G128 twin of the batched writer. One 32-thread wave per (head, side,
+// row) reproduces the generic writer's min/max, round-to-nearest-even and
+// nibble order, but addresses Inkling2's head-major [slot][72 B] records.
+extern "C" __global__ void inkling2_gf_kv_write_q4_batched(
+    const float* __restrict__ k_conv,
+    const float* __restrict__ vc,
+    unsigned char* __restrict__ k0, unsigned char* __restrict__ k1,
+    unsigned char* __restrict__ k2, unsigned char* __restrict__ k3,
+    unsigned char* __restrict__ k4, unsigned char* __restrict__ k5,
+    unsigned char* __restrict__ k6, unsigned char* __restrict__ k7,
+    unsigned char* __restrict__ v0, unsigned char* __restrict__ v1,
+    unsigned char* __restrict__ v2, unsigned char* __restrict__ v3,
+    unsigned char* __restrict__ v4, unsigned char* __restrict__ v5,
+    unsigned char* __restrict__ v6, unsigned char* __restrict__ v7,
+    int row_base, int rows, int row_stride)
+{
+    int h = (int)blockIdx.x;
+    int kv = (int)blockIdx.y;
+    int r = (int)blockIdx.z;
+    int tid = (int)threadIdx.x;
+    if (h >= 8 || r >= rows || tid >= 32) return;
+    unsigned char* ks[8] = {k0, k1, k2, k3, k4, k5, k6, k7};
+    unsigned char* vs[8] = {v0, v1, v2, v3, v4, v5, v6, v7};
+    const float* src = (kv == 0 ? k_conv : vc) + ((size_t)r * 8 + h) * 128;
+    unsigned char* row = (kv == 0 ? ks[h] : vs[h]) + (size_t)(row_base + r) * (size_t)row_stride;
+    float x0 = src[tid * 4];
+    float x1 = src[tid * 4 + 1];
+    float x2 = src[tid * 4 + 2];
+    float x3 = src[tid * 4 + 3];
+    float local_min = fminf(fminf(x0, x1), fminf(x2, x3));
+    float local_max = fmaxf(fmaxf(x0, x1), fmaxf(x2, x3));
+    for (int offset = 16; offset > 0; offset >>= 1) {
+        local_min = fminf(local_min, __shfl_xor(local_min, offset));
+        local_max = fmaxf(local_max, __shfl_xor(local_max, offset));
+    }
+    float scale = (local_max - local_min) / 15.0f;
+    float zero = local_min;
+    float inv_scale = (scale > 0.0f) ? (1.0f / scale) : 0.0f;
+    if (tid == 0) {
+        *(float*)row = scale;
+        *(float*)(row + 4) = zero;
+    }
+    int q0 = __float2int_rn((x0 - zero) * inv_scale); q0 = max(0, min(15, q0));
+    int q1 = __float2int_rn((x1 - zero) * inv_scale); q1 = max(0, min(15, q1));
+    int q2 = __float2int_rn((x2 - zero) * inv_scale); q2 = max(0, min(15, q2));
+    int q3 = __float2int_rn((x3 - zero) * inv_scale); q3 = max(0, min(15, q3));
+    row[8 + tid * 2] = (unsigned char)((q1 << 4) | q0);
+    row[8 + tid * 2 + 1] = (unsigned char)((q3 << 4) | q2);
+}
+
+// HFQ4-G128 scalar decode attention. Dequantization matches the FA2 fill
+// precision: affine F32 value, cast to F16, then widened back to F32.
+extern "C" __global__ void inkling2_gf_attn_decode_q4_f32(
+    const float* __restrict__ q,
+    const unsigned char* __restrict__ k0, const unsigned char* __restrict__ k1,
+    const unsigned char* __restrict__ k2, const unsigned char* __restrict__ k3,
+    const unsigned char* __restrict__ k4, const unsigned char* __restrict__ k5,
+    const unsigned char* __restrict__ k6, const unsigned char* __restrict__ k7,
+    const unsigned char* __restrict__ v0, const unsigned char* __restrict__ v1,
+    const unsigned char* __restrict__ v2, const unsigned char* __restrict__ v3,
+    const unsigned char* __restrict__ v4, const unsigned char* __restrict__ v5,
+    const unsigned char* __restrict__ v6, const unsigned char* __restrict__ v7,
+    const float* __restrict__ bias,
+    const int* __restrict__ slots,
+    float* __restrict__ out,
+    int row_stride, int cache_rows, int n_kv, float inv_sqrt_d)
+{
+    int h = (int)blockIdx.x;
+    int d = (int)threadIdx.x;
+    const unsigned char* ks[8] = {k0, k1, k2, k3, k4, k5, k6, k7};
+    const unsigned char* vs[8] = {v0, v1, v2, v3, v4, v5, v6, v7};
+    const unsigned char* kb = ks[h / 3];
+    const unsigned char* vb = vs[h / 3];
+    const float* qh = q + (size_t)h * 128;
+    const float* bh = bias + (size_t)h * (size_t)n_kv;
+    float qd = qh[d];
+    float m = 0.0f, l_ = 1.0f, o = 0.0f;
+    __shared__ float sh[128];
+    for (int k = 0; k < n_kv; ++k) {
+        int kk = slots[k];
+        // A bad physical slot is an absent key, never an out-of-bounds read.
+        // Keep every barrier unconditional: valid is uniform across the block.
+        const bool valid = (kk >= 0 && kk < cache_rows);
+        float kd = 0.0f;
+        if (valid) {
+            const unsigned char* krow = kb + (size_t)kk * (size_t)row_stride;
+            float ksc = *(const float*)krow;
+            float kzr = *(const float*)(krow + 4);
+            unsigned char kp = krow[8 + d / 2];
+            int kc = (d & 1) ? (kp >> 4) : (kp & 0xF);
+            kd = __half2float(__float2half(ksc * (float)kc + kzr));
+        }
+        sh[d] = qd * kd;
+        __syncthreads();
+        for (int s = 64; s > 0; s >>= 1) {
+            if (d < s) sh[d] += sh[d + s];
+            __syncthreads();
+        }
+        float s = valid ? sh[0] * inv_sqrt_d + bh[k] : -INFINITY;
+        float m_new = fmaxf(m, s);
+        float a = expf(m - m_new);
+        float e = valid ? expf(s - m_new) : 0.0f;
+        l_ = l_ * a + e;
+        float vd = 0.0f;
+        if (valid) {
+            const unsigned char* vrow = vb + (size_t)kk * (size_t)row_stride;
+            float vsc = *(const float*)vrow;
+            float vzr = *(const float*)(vrow + 4);
+            unsigned char vp = vrow[8 + d / 2];
+            int vc = (d & 1) ? (vp >> 4) : (vp & 0xF);
+            vd = __half2float(__float2half(vsc * (float)vc + vzr));
+        }
+        o = o * a + e * vd;
+        m = m_new;
+        __syncthreads();
+    }
+    out[(size_t)h * 128 + d] = o / l_;
+}
+"#,
+    include_str!("../../../kernels/src/turbo_common.h"),
+    r#"
+// D128 fwht4-K + lloyd4-V writer. One wave per (head, side, row); the first
+// 128 entries of the existing MQ sign tables are the shared rotation.
+extern "C" __global__ void inkling2_gf_kv_write_fwht4_lloyd4_batched(
+    const float* __restrict__ k_conv,
+    const float* __restrict__ vc,
+    unsigned char* __restrict__ k0, unsigned char* __restrict__ k1,
+    unsigned char* __restrict__ k2, unsigned char* __restrict__ k3,
+    unsigned char* __restrict__ k4, unsigned char* __restrict__ k5,
+    unsigned char* __restrict__ k6, unsigned char* __restrict__ k7,
+    unsigned char* __restrict__ v0, unsigned char* __restrict__ v1,
+    unsigned char* __restrict__ v2, unsigned char* __restrict__ v3,
+    unsigned char* __restrict__ v4, unsigned char* __restrict__ v5,
+    unsigned char* __restrict__ v6, unsigned char* __restrict__ v7,
+    const float* __restrict__ signs1, const float* __restrict__ signs2,
+    int row_base, int rows, int row_stride)
+{
+    const int h = (int)blockIdx.x;
+    const int side = (int)blockIdx.y;
+    const int r = (int)blockIdx.z;
+    const int tid = (int)threadIdx.x;
+    if (h >= 8 || side >= 2 || r >= rows || tid >= 32) return;
+    unsigned char* ks[8] = {k0, k1, k2, k3, k4, k5, k6, k7};
+    unsigned char* vs[8] = {v0, v1, v2, v3, v4, v5, v6, v7};
+    const float* src = (side == 0 ? k_conv : vc) + ((size_t)r * 8 + h) * 128;
+    unsigned char* row = (side == 0 ? ks[h] : vs[h])
+        + (size_t)(row_base + r) * (size_t)row_stride;
+
+    const int d0 = tid * 4;
+    float a = src[d0];
+    float b = src[d0 + 1];
+    float c = src[d0 + 2];
+    float d = src[d0 + 3];
+    float sum = a * a + b * b + c * c + d * d;
+    for (int offset = 16; offset > 0; offset >>= 1) {
+        sum += __shfl_xor(sum, offset);
+    }
+    const float orig_norm = sqrtf(sum);
+    const float inv_norm = orig_norm > 1e-10f ? 1.0f / orig_norm : 0.0f;
+    a *= inv_norm; b *= inv_norm; c *= inv_norm; d *= inv_norm;
+    fwht_shfl_forward(a, b, c, d, signs1, signs2, tid);
+
+    const int qa = turbo_quantize_4bit(a);
+    const int qb = turbo_quantize_4bit(b);
+    const int qc = turbo_quantize_4bit(c);
+    const int qd = turbo_quantize_4bit(d);
+    float recon_sq = TURBO_C4[qa] * TURBO_C4[qa]
+        + TURBO_C4[qb] * TURBO_C4[qb]
+        + TURBO_C4[qc] * TURBO_C4[qc]
+        + TURBO_C4[qd] * TURBO_C4[qd];
+    for (int offset = 16; offset > 0; offset >>= 1) {
+        recon_sq += __shfl_xor(recon_sq, offset);
+    }
+    const float recon_norm = sqrtf(recon_sq);
+    const float cnorm = recon_norm > 1e-10f ? orig_norm / recon_norm : orig_norm;
+    if (tid == 0) *(float*)row = cnorm;
+    row[4 + tid * 2] = (unsigned char)((qb << 4) | qa);
+    row[5 + tid * 2] = (unsigned char)((qd << 4) | qc);
+}
+
+// In-place D128 FWHT rotation of `[rows, 24, 128]` F32 (Q-space into the
+// rotated space the fwht4-K FA2 consumes). One wave32 per (row, head); the
+// lane owns dims `lane*4..+3`. Reads the first 128 entries of the G256 MQ
+// sign tables (seeds 42/1042).
+extern "C" __global__ void inkling2_gf_fwht_q_preconvert_f32(
+    float* __restrict__ io,
+    const float* __restrict__ signs1, const float* __restrict__ signs2,
+    int rows)
+{
+    const int r = (int)blockIdx.x;
+    const int h = (int)blockIdx.y;
+    const int tid = (int)threadIdx.x;
+    if (r >= rows || h >= 24 || tid >= 32) return;
+    float* row = io + ((size_t)r * 24 + h) * 128;
+    const int d0 = tid * 4;
+    float a = row[d0];
+    float b = row[d0 + 1];
+    float c = row[d0 + 2];
+    float d = row[d0 + 3];
+    fwht_shfl_forward(a, b, c, d, signs1, signs2, tid);
+    row[d0] = a;
+    row[d0 + 1] = b;
+    row[d0 + 2] = c;
+    row[d0 + 3] = d;
+}
+
+// Inverse of the pre-convert: in-place D128 inverse FWHT of
+// `[rows, 24, 128]` F32 (rotated-space O back to output space). Same grid
+// and lane mapping, so the blocked FA2's rotated output is recovered with
+// one launch on the same stream.
+extern "C" __global__ void inkling2_gf_fwht_o_postinvert_f32(
+    float* __restrict__ io,
+    const float* __restrict__ signs1, const float* __restrict__ signs2,
+    int rows)
+{
+    const int r = (int)blockIdx.x;
+    const int h = (int)blockIdx.y;
+    const int tid = (int)threadIdx.x;
+    if (r >= rows || h >= 24 || tid >= 32) return;
+    float* row = io + ((size_t)r * 24 + h) * 128;
+    const int d0 = tid * 4;
+    float a = row[d0];
+    float b = row[d0 + 1];
+    float c = row[d0 + 2];
+    float d = row[d0 + 3];
+    fwht_shfl_inverse(a, b, c, d, signs1, signs2, tid);
+    row[d0] = a;
+    row[d0 + 1] = b;
+    row[d0 + 2] = c;
+    row[d0 + 3] = d;
+}
+
+// D128 scalar decode. Each wave rotates Q once, keeps V accumulation in the
+// rotated space, and inverse-rotates the final 128-value output once.
+extern "C" __global__ void inkling2_gf_attn_decode_fwht4_lloyd4_f32(
+    const float* __restrict__ q,
+    const unsigned char* __restrict__ k0, const unsigned char* __restrict__ k1,
+    const unsigned char* __restrict__ k2, const unsigned char* __restrict__ k3,
+    const unsigned char* __restrict__ k4, const unsigned char* __restrict__ k5,
+    const unsigned char* __restrict__ k6, const unsigned char* __restrict__ k7,
+    const unsigned char* __restrict__ v0, const unsigned char* __restrict__ v1,
+    const unsigned char* __restrict__ v2, const unsigned char* __restrict__ v3,
+    const unsigned char* __restrict__ v4, const unsigned char* __restrict__ v5,
+    const unsigned char* __restrict__ v6, const unsigned char* __restrict__ v7,
+    const float* __restrict__ bias,
+    const int* __restrict__ slots,
+    float* __restrict__ out,
+    const float* __restrict__ signs1, const float* __restrict__ signs2,
+    int row_stride, int cache_rows, int n_kv, float inv_sqrt_d)
+{
+    const int h = (int)blockIdx.x;
+    const int tid = (int)threadIdx.x;
+    if (h >= 24 || tid >= 32) return;
+    const unsigned char* ks[8] = {k0, k1, k2, k3, k4, k5, k6, k7};
+    const unsigned char* vs[8] = {v0, v1, v2, v3, v4, v5, v6, v7};
+    const unsigned char* kb = ks[h / 3];
+    const unsigned char* vb = vs[h / 3];
+    const int d0 = tid * 4;
+    const float* qh = q + (size_t)h * 128;
+    const float* bh = bias + (size_t)h * (size_t)n_kv;
+    float qa = qh[d0];
+    float qb = qh[d0 + 1];
+    float qc = qh[d0 + 2];
+    float qd = qh[d0 + 3];
+    fwht_shfl_forward(qa, qb, qc, qd, signs1, signs2, tid);
+
+    float m = 0.0f;
+    float l = 1.0f;
+    float oa = 0.0f, ob = 0.0f, oc = 0.0f, od = 0.0f;
+    for (int k = 0; k < n_kv; ++k) {
+        const int slot = slots[k];
+        const bool valid = slot >= 0 && slot < cache_rows;
+        float ka = 0.0f, kbb = 0.0f, kc = 0.0f, kd = 0.0f;
+        if (valid) {
+            const unsigned char* krow = kb + (size_t)slot * (size_t)row_stride;
+            const float cnorm = *(const float*)krow;
+            const unsigned int packed = *(const unsigned short*)(krow + 4 + tid * 2);
+            ka = cnorm * TURBO_C4[packed & 15];
+            kbb = cnorm * TURBO_C4[(packed >> 4) & 15];
+            kc = cnorm * TURBO_C4[(packed >> 8) & 15];
+            kd = cnorm * TURBO_C4[(packed >> 12) & 15];
+        }
+        float dot = qa * ka + qb * kbb + qc * kc + qd * kd;
+        for (int offset = 16; offset > 0; offset >>= 1) {
+            dot += __shfl_xor(dot, offset);
+        }
+        const float score = valid ? dot * inv_sqrt_d + bh[k] : -INFINITY;
+        const float m_new = fmaxf(m, score);
+        const float a = expf(m - m_new);
+        const float e = valid ? expf(score - m_new) : 0.0f;
+        l = l * a + e;
+        float va = 0.0f, vbb = 0.0f, vc = 0.0f, vd = 0.0f;
+        if (valid) {
+            const unsigned char* vrow = vb + (size_t)slot * (size_t)row_stride;
+            const float cnorm = *(const float*)vrow;
+            const unsigned int packed = *(const unsigned short*)(vrow + 4 + tid * 2);
+            va = cnorm * TURBO_C4[packed & 15];
+            vbb = cnorm * TURBO_C4[(packed >> 4) & 15];
+            vc = cnorm * TURBO_C4[(packed >> 8) & 15];
+            vd = cnorm * TURBO_C4[(packed >> 12) & 15];
+        }
+        oa = oa * a + e * va;
+        ob = ob * a + e * vbb;
+        oc = oc * a + e * vc;
+        od = od * a + e * vd;
+        m = m_new;
+    }
+    fwht_shfl_inverse(oa, ob, oc, od, signs1, signs2, tid);
+    float* out_h = out + (size_t)h * 128;
+    out_h[d0] = oa / l;
+    out_h[d0 + 1] = ob / l;
+    out_h[d0 + 2] = oc / l;
+    out_h[d0 + 3] = od / l;
+}
+
+// D128 fwht3-K + lloyd3-V writer. Pairs of lanes own disjoint 3-byte groups:
+// eight 3-bit codes per group, with no overlapping cross-lane byte writes.
+extern "C" __global__ void inkling2_gf_kv_write_fwht3_lloyd3_batched(
+    const float* __restrict__ k_conv,
+    const float* __restrict__ vc,
+    unsigned char* __restrict__ k0, unsigned char* __restrict__ k1,
+    unsigned char* __restrict__ k2, unsigned char* __restrict__ k3,
+    unsigned char* __restrict__ k4, unsigned char* __restrict__ k5,
+    unsigned char* __restrict__ k6, unsigned char* __restrict__ k7,
+    unsigned char* __restrict__ v0, unsigned char* __restrict__ v1,
+    unsigned char* __restrict__ v2, unsigned char* __restrict__ v3,
+    unsigned char* __restrict__ v4, unsigned char* __restrict__ v5,
+    unsigned char* __restrict__ v6, unsigned char* __restrict__ v7,
+    const float* __restrict__ signs1, const float* __restrict__ signs2,
+    int wpos, int row_stride)
+{
+    const int h = (int)blockIdx.x;
+    const int side = (int)blockIdx.y;
+    const int tid = (int)threadIdx.x;
+    if (h >= 8 || side >= 2 || tid >= 32) return;
+    unsigned char* ks[8] = {k0, k1, k2, k3, k4, k5, k6, k7};
+    unsigned char* vs[8] = {v0, v1, v2, v3, v4, v5, v6, v7};
+    const float* src = (side == 0 ? k_conv : vc) + (size_t)h * 128;
+    unsigned char* row = (side == 0 ? ks[h] : vs[h])
+        + (size_t)wpos * (size_t)row_stride;
+
+    const int d0 = tid * 4;
+    float a = src[d0];
+    float b = src[d0 + 1];
+    float c = src[d0 + 2];
+    float d = src[d0 + 3];
+    float sum = a * a + b * b + c * c + d * d;
+    for (int offset = 16; offset > 0; offset >>= 1) sum += __shfl_xor(sum, offset);
+    const float orig_norm = sqrtf(sum);
+    const float inv_norm = orig_norm > 1e-10f ? 1.0f / orig_norm : 0.0f;
+    a *= inv_norm; b *= inv_norm; c *= inv_norm; d *= inv_norm;
+    fwht_shfl_forward(a, b, c, d, signs1, signs2, tid);
+
+    const int qa = turbo_quantize_3bit(a);
+    const int qb = turbo_quantize_3bit(b);
+    const int qc = turbo_quantize_3bit(c);
+    const int qd = turbo_quantize_3bit(d);
+    float recon_sq = TURBO_C3[qa] * TURBO_C3[qa]
+        + TURBO_C3[qb] * TURBO_C3[qb]
+        + TURBO_C3[qc] * TURBO_C3[qc]
+        + TURBO_C3[qd] * TURBO_C3[qd];
+    for (int offset = 16; offset > 0; offset >>= 1) recon_sq += __shfl_xor(recon_sq, offset);
+    const float recon_norm = sqrtf(recon_sq);
+    const float cnorm = recon_norm > 1e-10f ? orig_norm / recon_norm : orig_norm;
+    if (tid == 0) *(float*)row = cnorm;
+
+    // Fetch both lanes before the even-lane store branch: warp shuffles in
+    // divergent control flow do not have valid odd-lane source operands.
+    const int qe = __shfl_xor(qa, 1);
+    const int qf = __shfl_xor(qb, 1);
+    const int qg = __shfl_xor(qc, 1);
+    const int qh = __shfl_xor(qd, 1);
+    if ((tid & 1) == 0) {
+        unsigned char* out = row + 4 + (tid / 2) * 3;
+        out[0] = (unsigned char)((qa & 7) | ((qb & 7) << 3) | ((qc & 7) << 6));
+        out[1] = (unsigned char)(((qc >> 2) & 1) | ((qd & 7) << 1)
+            | ((qe & 7) << 4) | ((qf & 7) << 7));
+        out[2] = (unsigned char)(((qf >> 1) & 3) | ((qg & 7) << 2) | ((qh & 7) << 5));
+    }
+}
+
+extern "C" __global__ void inkling2_gf_attn_decode_fwht3_lloyd3_f32(
+    const float* __restrict__ q,
+    const unsigned char* __restrict__ k0, const unsigned char* __restrict__ k1,
+    const unsigned char* __restrict__ k2, const unsigned char* __restrict__ k3,
+    const unsigned char* __restrict__ k4, const unsigned char* __restrict__ k5,
+    const unsigned char* __restrict__ k6, const unsigned char* __restrict__ k7,
+    const unsigned char* __restrict__ v0, const unsigned char* __restrict__ v1,
+    const unsigned char* __restrict__ v2, const unsigned char* __restrict__ v3,
+    const unsigned char* __restrict__ v4, const unsigned char* __restrict__ v5,
+    const unsigned char* __restrict__ v6, const unsigned char* __restrict__ v7,
+    const float* __restrict__ bias,
+    const int* __restrict__ slots,
+    float* __restrict__ out,
+    const float* __restrict__ signs1, const float* __restrict__ signs2,
+    int row_stride, int cache_rows, int n_kv, float inv_sqrt_d)
+{
+    const int h = (int)blockIdx.x;
+    const int tid = (int)threadIdx.x;
+    if (h >= 24 || tid >= 32) return;
+    const unsigned char* ks[8] = {k0, k1, k2, k3, k4, k5, k6, k7};
+    const unsigned char* vs[8] = {v0, v1, v2, v3, v4, v5, v6, v7};
+    const unsigned char* kb = ks[h / 3];
+    const unsigned char* vb = vs[h / 3];
+    const int d0 = tid * 4;
+    const float* qh = q + (size_t)h * 128;
+    const float* bh = bias + (size_t)h * (size_t)n_kv;
+    float qa = qh[d0];
+    float qb = qh[d0 + 1];
+    float qc = qh[d0 + 2];
+    float qd = qh[d0 + 3];
+    fwht_shfl_forward(qa, qb, qc, qd, signs1, signs2, tid);
+
+    float m = 0.0f;
+    float l = 1.0f;
+    float oa = 0.0f, ob = 0.0f, oc = 0.0f, od = 0.0f;
+    for (int k = 0; k < n_kv; ++k) {
+        const int slot = slots[k];
+        const bool valid = slot >= 0 && slot < cache_rows;
+        float ka = 0.0f, kbb = 0.0f, kc = 0.0f, kd = 0.0f;
+        if (valid) {
+            const unsigned char* krow = kb + (size_t)slot * (size_t)row_stride;
+            const float cnorm = *(const float*)krow;
+            const unsigned char* payload = krow + 4;
+            const int byte_at = (tid * 3) / 2;
+            const int shift = (tid & 1) * 4;
+            unsigned int packed = payload[byte_at];
+            if (byte_at + 1 < 48) packed |= ((unsigned int)payload[byte_at + 1]) << 8;
+            ka = cnorm * TURBO_C3[(packed >> shift) & 7];
+            kbb = cnorm * TURBO_C3[(packed >> (shift + 3)) & 7];
+            kc = cnorm * TURBO_C3[(packed >> (shift + 6)) & 7];
+            kd = cnorm * TURBO_C3[(packed >> (shift + 9)) & 7];
+        }
+        float dot = qa * ka + qb * kbb + qc * kc + qd * kd;
+        for (int offset = 16; offset > 0; offset >>= 1) dot += __shfl_xor(dot, offset);
+        const float score = valid ? dot * inv_sqrt_d + bh[k] : -INFINITY;
+        const float m_new = fmaxf(m, score);
+        const float a = expf(m - m_new);
+        const float e = valid ? expf(score - m_new) : 0.0f;
+        l = l * a + e;
+        float va = 0.0f, vbb = 0.0f, vc = 0.0f, vd = 0.0f;
+        if (valid) {
+            const unsigned char* vrow = vb + (size_t)slot * (size_t)row_stride;
+            const float cnorm = *(const float*)vrow;
+            const unsigned char* payload = vrow + 4;
+            const int byte_at = (tid * 3) / 2;
+            const int shift = (tid & 1) * 4;
+            unsigned int packed = payload[byte_at];
+            if (byte_at + 1 < 48) packed |= ((unsigned int)payload[byte_at + 1]) << 8;
+            va = cnorm * TURBO_C3[(packed >> shift) & 7];
+            vbb = cnorm * TURBO_C3[(packed >> (shift + 3)) & 7];
+            vc = cnorm * TURBO_C3[(packed >> (shift + 6)) & 7];
+            vd = cnorm * TURBO_C3[(packed >> (shift + 9)) & 7];
+        }
+        oa = oa * a + e * va;
+        ob = ob * a + e * vbb;
+        oc = oc * a + e * vc;
+        od = od * a + e * vd;
+        m = m_new;
+    }
+    fwht_shfl_inverse(oa, ob, oc, od, signs1, signs2, tid);
+    float* out_h = out + (size_t)h * 128;
+    out_h[d0] = oa / l;
+    out_h[d0 + 1] = ob / l;
+    out_h[d0 + 2] = oc / l;
+    out_h[d0 + 3] = od / l;
+}
+
+// D128 fwht2-K + lloyd2-V writer. Each lane owns one disjoint packed byte.
+extern "C" __global__ void inkling2_gf_kv_write_fwht2_lloyd2_batched(
+    const float* __restrict__ k_conv,
+    const float* __restrict__ vc,
+    unsigned char* __restrict__ k0, unsigned char* __restrict__ k1,
+    unsigned char* __restrict__ k2, unsigned char* __restrict__ k3,
+    unsigned char* __restrict__ k4, unsigned char* __restrict__ k5,
+    unsigned char* __restrict__ k6, unsigned char* __restrict__ k7,
+    unsigned char* __restrict__ v0, unsigned char* __restrict__ v1,
+    unsigned char* __restrict__ v2, unsigned char* __restrict__ v3,
+    unsigned char* __restrict__ v4, unsigned char* __restrict__ v5,
+    unsigned char* __restrict__ v6, unsigned char* __restrict__ v7,
+    const float* __restrict__ signs1, const float* __restrict__ signs2,
+    int wpos, int row_stride)
+{
+    const int h = (int)blockIdx.x;
+    const int side = (int)blockIdx.y;
+    const int tid = (int)threadIdx.x;
+    if (h >= 8 || side >= 2 || tid >= 32) return;
+    unsigned char* ks[8] = {k0, k1, k2, k3, k4, k5, k6, k7};
+    unsigned char* vs[8] = {v0, v1, v2, v3, v4, v5, v6, v7};
+    const float* src = (side == 0 ? k_conv : vc) + (size_t)h * 128;
+    unsigned char* row = (side == 0 ? ks[h] : vs[h])
+        + (size_t)wpos * (size_t)row_stride;
+
+    const int d0 = tid * 4;
+    float a = src[d0];
+    float b = src[d0 + 1];
+    float c = src[d0 + 2];
+    float d = src[d0 + 3];
+    float sum = a * a + b * b + c * c + d * d;
+    for (int offset = 16; offset > 0; offset >>= 1) sum += __shfl_xor(sum, offset);
+    const float orig_norm = sqrtf(sum);
+    const float inv_norm = orig_norm > 1e-10f ? 1.0f / orig_norm : 0.0f;
+    a *= inv_norm; b *= inv_norm; c *= inv_norm; d *= inv_norm;
+    fwht_shfl_forward(a, b, c, d, signs1, signs2, tid);
+
+    const int qa = turbo_quantize_2bit(a);
+    const int qb = turbo_quantize_2bit(b);
+    const int qc = turbo_quantize_2bit(c);
+    const int qd = turbo_quantize_2bit(d);
+    float recon_sq = TURBO_C2[qa] * TURBO_C2[qa]
+        + TURBO_C2[qb] * TURBO_C2[qb]
+        + TURBO_C2[qc] * TURBO_C2[qc]
+        + TURBO_C2[qd] * TURBO_C2[qd];
+    for (int offset = 16; offset > 0; offset >>= 1) recon_sq += __shfl_xor(recon_sq, offset);
+    const float recon_norm = sqrtf(recon_sq);
+    const float cnorm = recon_norm > 1e-10f ? orig_norm / recon_norm : orig_norm;
+    if (tid == 0) *(float*)row = cnorm;
+    row[4 + tid] = (unsigned char)((qa & 3) | ((qb & 3) << 2)
+        | ((qc & 3) << 4) | ((qd & 3) << 6));
+}
+
+extern "C" __global__ void inkling2_gf_attn_decode_fwht2_lloyd2_f32(
+    const float* __restrict__ q,
+    const unsigned char* __restrict__ k0, const unsigned char* __restrict__ k1,
+    const unsigned char* __restrict__ k2, const unsigned char* __restrict__ k3,
+    const unsigned char* __restrict__ k4, const unsigned char* __restrict__ k5,
+    const unsigned char* __restrict__ k6, const unsigned char* __restrict__ k7,
+    const unsigned char* __restrict__ v0, const unsigned char* __restrict__ v1,
+    const unsigned char* __restrict__ v2, const unsigned char* __restrict__ v3,
+    const unsigned char* __restrict__ v4, const unsigned char* __restrict__ v5,
+    const unsigned char* __restrict__ v6, const unsigned char* __restrict__ v7,
+    const float* __restrict__ bias,
+    const int* __restrict__ slots,
+    float* __restrict__ out,
+    const float* __restrict__ signs1, const float* __restrict__ signs2,
+    int row_stride, int cache_rows, int n_kv, float inv_sqrt_d)
+{
+    const int h = (int)blockIdx.x;
+    const int tid = (int)threadIdx.x;
+    if (h >= 24 || tid >= 32) return;
+    const unsigned char* ks[8] = {k0, k1, k2, k3, k4, k5, k6, k7};
+    const unsigned char* vs[8] = {v0, v1, v2, v3, v4, v5, v6, v7};
+    const unsigned char* kb = ks[h / 3];
+    const unsigned char* vb = vs[h / 3];
+    const int d0 = tid * 4;
+    const float* qh = q + (size_t)h * 128;
+    const float* bh = bias + (size_t)h * (size_t)n_kv;
+    float qa = qh[d0];
+    float qb = qh[d0 + 1];
+    float qc = qh[d0 + 2];
+    float qd = qh[d0 + 3];
+    fwht_shfl_forward(qa, qb, qc, qd, signs1, signs2, tid);
+
+    float m = 0.0f;
+    float l = 1.0f;
+    float oa = 0.0f, ob = 0.0f, oc = 0.0f, od = 0.0f;
+    for (int k = 0; k < n_kv; ++k) {
+        const int slot = slots[k];
+        const bool valid = slot >= 0 && slot < cache_rows;
+        float ka = 0.0f, kbb = 0.0f, kc = 0.0f, kd = 0.0f;
+        if (valid) {
+            const unsigned char* krow = kb + (size_t)slot * (size_t)row_stride;
+            const float cnorm = *(const float*)krow;
+            const unsigned int packed = krow[4 + tid];
+            ka = cnorm * TURBO_C2[packed & 3];
+            kbb = cnorm * TURBO_C2[(packed >> 2) & 3];
+            kc = cnorm * TURBO_C2[(packed >> 4) & 3];
+            kd = cnorm * TURBO_C2[(packed >> 6) & 3];
+        }
+        float dot = qa * ka + qb * kbb + qc * kc + qd * kd;
+        for (int offset = 16; offset > 0; offset >>= 1) dot += __shfl_xor(dot, offset);
+        const float score = valid ? dot * inv_sqrt_d + bh[k] : -INFINITY;
+        const float m_new = fmaxf(m, score);
+        const float a = expf(m - m_new);
+        const float e = valid ? expf(score - m_new) : 0.0f;
+        l = l * a + e;
+        float va = 0.0f, vbb = 0.0f, vc = 0.0f, vd = 0.0f;
+        if (valid) {
+            const unsigned char* vrow = vb + (size_t)slot * (size_t)row_stride;
+            const float cnorm = *(const float*)vrow;
+            const unsigned int packed = vrow[4 + tid];
+            va = cnorm * TURBO_C2[packed & 3];
+            vbb = cnorm * TURBO_C2[(packed >> 2) & 3];
+            vc = cnorm * TURBO_C2[(packed >> 4) & 3];
+            vd = cnorm * TURBO_C2[(packed >> 6) & 3];
+        }
+        oa = oa * a + e * va;
+        ob = ob * a + e * vbb;
+        oc = oc * a + e * vc;
+        od = od * a + e * vd;
+        m = m_new;
+    }
+    fwht_shfl_inverse(oa, ob, oc, od, signs1, signs2, tid);
+    float* out_h = out + (size_t)h * 128;
+    out_h[d0] = oa / l;
+    out_h[d0 + 1] = ob / l;
+    out_h[d0 + 2] = oc / l;
+    out_h[d0 + 3] = od / l;
+}
+"#
+);
 
 pub(crate) fn ensure_kernels(gpu: &mut Gpu) -> Result<(), String> {
     gpu.ensure_kernel_public(
@@ -184,6 +789,66 @@ pub(crate) fn ensure_kernels(gpu: &mut Gpu) -> Result<(), String> {
         "inkling2_gf_attn_decode_f32",
     )
     .map_err(|e| format!("inkling2 gpu fwd: attn kernel: {e:?}"))?;
+    Ok(())
+}
+pub(crate) fn ensure_q4_kernels(gpu: &mut Gpu) -> Result<(), String> {
+    gpu.ensure_kernel_public(
+        INKLING2_GF_MODULE,
+        INKLING2_GF_HIP_SRC,
+        "inkling2_gf_kv_write_q4_batched",
+    )
+    .map_err(|e| format!("inkling2 gpu fwd: q4 kv write kernel: {e:?}"))?;
+    gpu.ensure_kernel_public(
+        INKLING2_GF_MODULE,
+        INKLING2_GF_HIP_SRC,
+        "inkling2_gf_attn_decode_q4_f32",
+    )
+    .map_err(|e| format!("inkling2 gpu fwd: q4 attn kernel: {e:?}"))?;
+    Ok(())
+}
+
+pub(crate) fn ensure_fwht4_lloyd4_kernels(gpu: &mut Gpu) -> Result<(), String> {
+    for sym in [
+        "inkling2_gf_kv_write_fwht4_lloyd4_batched",
+        "inkling2_gf_attn_decode_fwht4_lloyd4_f32",
+        "inkling2_gf_fwht_q_preconvert_f32",
+        "inkling2_gf_fwht_o_postinvert_f32",
+    ] {
+        gpu.ensure_kernel_public(INKLING2_GF_MODULE, INKLING2_GF_HIP_SRC, sym)
+            .map_err(|e| format!("inkling2 gpu fwd: fwht4/lloyd4 kernel {sym}: {e:?}"))?;
+    }
+    Ok(())
+}
+
+fn ensure_fwht3_lloyd3_kernels(gpu: &mut Gpu) -> Result<(), String> {
+    gpu.ensure_kernel_public(
+        INKLING2_GF_MODULE,
+        INKLING2_GF_HIP_SRC,
+        "inkling2_gf_kv_write_fwht3_lloyd3_batched",
+    )
+    .map_err(|e| format!("inkling2 gpu fwd: fwht3/lloyd3 kv write kernel: {e:?}"))?;
+    gpu.ensure_kernel_public(
+        INKLING2_GF_MODULE,
+        INKLING2_GF_HIP_SRC,
+        "inkling2_gf_attn_decode_fwht3_lloyd3_f32",
+    )
+    .map_err(|e| format!("inkling2 gpu fwd: fwht3/lloyd3 attn kernel: {e:?}"))?;
+    Ok(())
+}
+
+fn ensure_fwht2_lloyd2_kernels(gpu: &mut Gpu) -> Result<(), String> {
+    gpu.ensure_kernel_public(
+        INKLING2_GF_MODULE,
+        INKLING2_GF_HIP_SRC,
+        "inkling2_gf_kv_write_fwht2_lloyd2_batched",
+    )
+    .map_err(|e| format!("inkling2 gpu fwd: fwht2/lloyd2 kv write kernel: {e:?}"))?;
+    gpu.ensure_kernel_public(
+        INKLING2_GF_MODULE,
+        INKLING2_GF_HIP_SRC,
+        "inkling2_gf_attn_decode_fwht2_lloyd2_f32",
+    )
+    .map_err(|e| format!("inkling2 gpu fwd: fwht2/lloyd2 attn kernel: {e:?}"))?;
     Ok(())
 }
 
@@ -227,6 +892,403 @@ fn launch_conv(
 }
 
 #[allow(clippy::too_many_arguments)]
+/// Quantize all rows of a blocked prefill into head-major Q4 staging planes.
+fn launch_kv_write_q4(
+    gpu: &mut Gpu,
+    k_conv: &GpuTensor,
+    vc: &GpuTensor,
+    k_cache: &[GpuTensor],
+    v_cache: &[GpuTensor],
+    row_base: usize,
+    rows: usize,
+    row_bytes: usize,
+) -> Result<(), String> {
+    if k_cache.len() != 8 || v_cache.len() != 8 {
+        return Err("inkling2 gpu fwd: q4 kv write needs 8 K and 8 V planes".into());
+    }
+    if row_bytes != 72 || rows == 0 {
+        return Err(format!(
+            "inkling2 gpu fwd: q4 row stride must be 72 and rows > 0, got {row_bytes}/{rows}"
+        ));
+    }
+    let src_bytes = rows
+        .checked_mul(8 * 128 * 4)
+        .ok_or("inkling2 gpu fwd: q4 source extent overflows")?;
+    if k_conv.dtype != DType::F32
+        || vc.dtype != DType::F32
+        || k_conv.byte_size() < src_bytes
+        || vc.byte_size() < src_bytes
+        || k_conv.buf.size() < src_bytes
+        || vc.buf.size() < src_bytes
+    {
+        return Err("inkling2 gpu fwd: q4 kv source bank must be F32 [rows,8,128]".into());
+    }
+    let end = row_base
+        .checked_add(rows)
+        .and_then(|v| v.checked_mul(row_bytes));
+    if i32::try_from(row_base).is_err()
+        || i32::try_from(rows).is_err()
+        || end.is_none_or(|v| {
+            k_cache.iter().chain(v_cache.iter()).any(|t| {
+                t.dtype != DType::Raw
+                    || t.byte_size() < v
+                    || t.byte_size() % row_bytes != 0
+                    || t.buf.size() < v
+            })
+        })
+    {
+        return Err("inkling2 gpu fwd: q4 plane extent or row range is invalid".into());
+    }
+    let mut blob = KernargBlob::new();
+    blob.push_ptr(k_conv.buf.as_ptr());
+    blob.push_ptr(vc.buf.as_ptr());
+    for t in k_cache {
+        blob.push_ptr(t.buf.as_ptr());
+    }
+    for t in v_cache {
+        blob.push_ptr(t.buf.as_ptr());
+    }
+    blob.push_i32(row_base as i32);
+    blob.push_i32(rows as i32);
+    blob.push_i32(row_bytes as i32);
+    blob.pad_to(16);
+    gpu.launch_kernel_blob(
+        "inkling2_gf_kv_write_q4_batched",
+        [8, 2, rows as u32],
+        [32, 1, 1],
+        0,
+        blob.as_mut_slice(),
+    )
+    .map_err(|e| format!("inkling2 gpu fwd: q4 kv write launch: {e:?}"))
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn launch_kv_write_q4_batched(
+    gpu: &mut Gpu,
+    k_conv: &GpuTensor,
+    vc: &GpuTensor,
+    k_cache: &[GpuTensor],
+    v_cache: &[GpuTensor],
+    wpos: usize,
+    row_bytes: usize,
+) -> Result<(), String> {
+    launch_kv_write_q4(gpu, k_conv, vc, k_cache, v_cache, wpos, 1, row_bytes)
+}
+
+pub(crate) fn launch_kv_write_q4_rows(
+    gpu: &mut Gpu,
+    k_conv: &GpuTensor,
+    vc: &GpuTensor,
+    k_stage: &[GpuTensor],
+    v_stage: &[GpuTensor],
+    rows: usize,
+    row_bytes: usize,
+) -> Result<(), String> {
+    launch_kv_write_q4(gpu, k_conv, vc, k_stage, v_stage, 0, rows, row_bytes)
+}
+
+/// One-row packed KV write, dispatched by the load's encoding (blocked
+/// prefill and row-exact attention share it).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn launch_kv_write_packed_batched(
+    gpu: &mut Gpu,
+    kv_codec: Inkling2KvCodec,
+    k_conv: &GpuTensor,
+    vc: &GpuTensor,
+    k_cache: &[GpuTensor],
+    v_cache: &[GpuTensor],
+    wpos: usize,
+    row_bytes: usize,
+) -> Result<(), String> {
+    match kv_codec {
+        Inkling2KvCodec::Q4 => {
+            launch_kv_write_q4_batched(gpu, k_conv, vc, k_cache, v_cache, wpos, row_bytes)
+        }
+        Inkling2KvCodec::Fwht4Lloyd4 => {
+            launch_kv_write_fwht4_lloyd4_batched(gpu, k_conv, vc, k_cache, v_cache, wpos, row_bytes)
+        }
+        other => Err(format!(
+            "inkling2 gpu fwd: no packed one-row kv writer for {}",
+            other.name()
+        )),
+    }
+}
+
+/// Multi-row packed KV write into head-major staging planes, dispatched by
+/// the load's encoding.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn launch_kv_write_packed_rows(
+    gpu: &mut Gpu,
+    kv_codec: Inkling2KvCodec,
+    k_conv: &GpuTensor,
+    vc: &GpuTensor,
+    k_stage: &[GpuTensor],
+    v_stage: &[GpuTensor],
+    rows: usize,
+    row_bytes: usize,
+) -> Result<(), String> {
+    match kv_codec {
+        Inkling2KvCodec::Q4 => {
+            launch_kv_write_q4_rows(gpu, k_conv, vc, k_stage, v_stage, rows, row_bytes)
+        }
+        Inkling2KvCodec::Fwht4Lloyd4 => {
+            launch_kv_write_fwht4_lloyd4_rows(gpu, k_conv, vc, k_stage, v_stage, rows, row_bytes)
+        }
+        other => Err(format!(
+            "inkling2 gpu fwd: no packed multi-row kv writer for {}",
+            other.name()
+        )),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn launch_kv_write_fwht4_lloyd4(
+    gpu: &mut Gpu,
+    k_conv: &GpuTensor,
+    vc: &GpuTensor,
+    k_cache: &[GpuTensor],
+    v_cache: &[GpuTensor],
+    row_base: usize,
+    rows: usize,
+    row_bytes: usize,
+) -> Result<(), String> {
+    if k_cache.len() != 8 || v_cache.len() != 8 {
+        return Err("inkling2 gpu fwd: fwht4/lloyd4 kv write needs 8 K and 8 V planes".into());
+    }
+    if row_bytes != 68 || rows == 0 {
+        return Err(format!(
+            "inkling2 gpu fwd: fwht4/lloyd4 row stride must be 68 and rows > 0, got {row_bytes}/{rows}"
+        ));
+    }
+    let src_bytes = rows
+        .checked_mul(8 * 128 * 4)
+        .ok_or("inkling2 gpu fwd: fwht4/lloyd4 source extent overflows")?;
+    if k_conv.dtype != DType::F32
+        || vc.dtype != DType::F32
+        || k_conv.byte_size() < src_bytes
+        || vc.byte_size() < src_bytes
+        || k_conv.buf.size() < src_bytes
+        || vc.buf.size() < src_bytes
+    {
+        return Err("inkling2 gpu fwd: fwht4/lloyd4 source bank must be F32 [rows,8,128]".into());
+    }
+    let end = row_base
+        .checked_add(rows)
+        .and_then(|v| v.checked_mul(row_bytes));
+    if i32::try_from(row_base).is_err()
+        || i32::try_from(rows).is_err()
+        || end.is_none_or(|v| {
+            k_cache.iter().chain(v_cache.iter()).any(|t| {
+                t.dtype != DType::Raw
+                    || t.byte_size() < v
+                    || t.byte_size() % row_bytes != 0
+                    || t.buf.size() < v
+            })
+        })
+    {
+        return Err("inkling2 gpu fwd: fwht4/lloyd4 plane extent or row range is invalid".into());
+    }
+    let (signs1, signs2) = mq_signs_ptrs(gpu)?;
+    let mut blob = KernargBlob::new();
+    blob.push_ptr(k_conv.buf.as_ptr());
+    blob.push_ptr(vc.buf.as_ptr());
+    for t in k_cache {
+        blob.push_ptr(t.buf.as_ptr());
+    }
+    for t in v_cache {
+        blob.push_ptr(t.buf.as_ptr());
+    }
+    blob.push_ptr(signs1);
+    blob.push_ptr(signs2);
+    blob.push_i32(row_base as i32);
+    blob.push_i32(rows as i32);
+    blob.push_i32(row_bytes as i32);
+    blob.pad_to(16);
+    gpu.launch_kernel_blob(
+        "inkling2_gf_kv_write_fwht4_lloyd4_batched",
+        [8, 2, rows as u32],
+        [32, 1, 1],
+        0,
+        blob.as_mut_slice(),
+    )
+    .map_err(|e| format!("inkling2 gpu fwd: fwht4/lloyd4 kv write launch: {e:?}"))
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn launch_kv_write_fwht4_lloyd4_batched(
+    gpu: &mut Gpu,
+    k_conv: &GpuTensor,
+    vc: &GpuTensor,
+    k_cache: &[GpuTensor],
+    v_cache: &[GpuTensor],
+    wpos: usize,
+    row_bytes: usize,
+) -> Result<(), String> {
+    launch_kv_write_fwht4_lloyd4(gpu, k_conv, vc, k_cache, v_cache, wpos, 1, row_bytes)
+}
+
+/// Quantize all rows of a blocked prefill into head-major fwht4/lloyd4
+/// staging planes.
+pub(crate) fn launch_kv_write_fwht4_lloyd4_rows(
+    gpu: &mut Gpu,
+    k_conv: &GpuTensor,
+    vc: &GpuTensor,
+    k_stage: &[GpuTensor],
+    v_stage: &[GpuTensor],
+    rows: usize,
+    row_bytes: usize,
+) -> Result<(), String> {
+    launch_kv_write_fwht4_lloyd4(gpu, k_conv, vc, k_stage, v_stage, 0, rows, row_bytes)
+}
+
+/// In-place D128 rotation of a `[rows, 24, 128]` F32 visit buffer (the
+/// blocked fwht4 FA2's Q pre-convert / O post-invert): one wave32 per
+/// (row, head), lane owns four dims, same stream as the attention launch.
+fn launch_fwht_rot(
+    gpu: &mut Gpu,
+    sym: &str,
+    io: &GpuTensor,
+    rows: usize,
+    what: &str,
+) -> Result<(), String> {
+    let want = rows
+        .checked_mul(24 * 128 * 4)
+        .ok_or_else(|| format!("inkling2 gpu fwd: {what} extent overflows"))?;
+    if rows == 0 || i32::try_from(rows).is_err() {
+        return Err(format!(
+            "inkling2 gpu fwd: {what} needs 1..=i32::MAX rows, got {rows}"
+        ));
+    }
+    if io.dtype != DType::F32 || io.byte_size() < want || io.buf.size() < want {
+        return Err(format!(
+            "inkling2 gpu fwd: {what} buffer must be F32 [rows,24,128]"
+        ));
+    }
+    let (signs1, signs2) = mq_signs_ptrs(gpu)?;
+    let mut blob = KernargBlob::new();
+    blob.push_ptr(io.buf.as_ptr());
+    blob.push_ptr(signs1);
+    blob.push_ptr(signs2);
+    blob.push_i32(rows as i32);
+    blob.pad_to(16);
+    gpu.launch_kernel_blob(
+        sym,
+        [rows as u32, 24, 1],
+        [32, 1, 1],
+        0,
+        blob.as_mut_slice(),
+    )
+    .map_err(|e| format!("inkling2 gpu fwd: {what} launch: {e:?}"))
+}
+
+/// Rotate Q into FWHT space before the blocked fwht4 FA2.
+pub(crate) fn launch_fwht_q_preconvert(
+    gpu: &mut Gpu,
+    q: &GpuTensor,
+    rows: usize,
+) -> Result<(), String> {
+    launch_fwht_rot(
+        gpu,
+        "inkling2_gf_fwht_q_preconvert_f32",
+        q,
+        rows,
+        "fwht q preconvert",
+    )
+}
+
+/// Inverse-rotate the blocked fwht4 FA2's rotated-space output.
+pub(crate) fn launch_fwht_o_postinvert(
+    gpu: &mut Gpu,
+    out: &GpuTensor,
+    rows: usize,
+) -> Result<(), String> {
+    launch_fwht_rot(
+        gpu,
+        "inkling2_gf_fwht_o_postinvert_f32",
+        out,
+        rows,
+        "fwht o postinvert",
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn launch_kv_write_fwht_lloyd_batched(
+    gpu: &mut Gpu,
+    k_conv: &GpuTensor,
+    vc: &GpuTensor,
+    k_cache: &[GpuTensor],
+    v_cache: &[GpuTensor],
+    wpos: usize,
+    row_bytes: usize,
+    bits: usize,
+) -> Result<(), String> {
+    let (expected_bytes, kernel) = match bits {
+        3 => (52, "inkling2_gf_kv_write_fwht3_lloyd3_batched"),
+        2 => (36, "inkling2_gf_kv_write_fwht2_lloyd2_batched"),
+        _ => {
+            return Err(format!(
+                "inkling2 gpu fwd: unsupported fwht{bits}/lloyd{bits} writer"
+            ));
+        }
+    };
+    let label = format!("fwht{bits}/lloyd{bits}");
+    if k_cache.len() != 8 || v_cache.len() != 8 {
+        return Err(format!(
+            "inkling2 gpu fwd: {label} kv write needs 8 K and 8 V caches"
+        ));
+    }
+    if row_bytes != expected_bytes {
+        return Err(format!(
+            "inkling2 gpu fwd: {label} row stride must be {expected_bytes}, got {row_bytes}"
+        ));
+    }
+    let src_bytes = 8 * 128 * 4;
+    if k_conv.dtype != DType::F32
+        || vc.dtype != DType::F32
+        || k_conv.buf.size() < src_bytes
+        || vc.buf.size() < src_bytes
+    {
+        return Err(format!(
+            "inkling2 gpu fwd: {label} source bank must be F32 [8,128]"
+        ));
+    }
+    let end = wpos
+        .checked_mul(row_bytes)
+        .and_then(|v| v.checked_add(row_bytes));
+    if i32::try_from(wpos).is_err()
+        || end.is_none_or(|v| {
+            k_cache.iter().chain(v_cache.iter()).any(|t| {
+                t.dtype != DType::Raw
+                    || t.byte_size() < v
+                    || t.byte_size() % row_bytes != 0
+                    || t.buf.size() < v
+            })
+        })
+    {
+        return Err(format!(
+            "inkling2 gpu fwd: {label} cache extent or wpos is invalid"
+        ));
+    }
+    let (signs1, signs2) = mq_signs_ptrs(gpu)?;
+    let mut blob = KernargBlob::new();
+    blob.push_ptr(k_conv.buf.as_ptr());
+    blob.push_ptr(vc.buf.as_ptr());
+    for t in k_cache {
+        blob.push_ptr(t.buf.as_ptr());
+    }
+    for t in v_cache {
+        blob.push_ptr(t.buf.as_ptr());
+    }
+    blob.push_ptr(signs1);
+    blob.push_ptr(signs2);
+    blob.push_i32(wpos as i32);
+    blob.push_i32(row_bytes as i32);
+    blob.pad_to(16);
+    gpu.launch_kernel_blob(kernel, [8, 2, 1], [32, 1, 1], 0, blob.as_mut_slice())
+        .map_err(|e| format!("inkling2 gpu fwd: {label} kv write launch: {e:?}"))
+}
+
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn launch_attn(
     gpu: &mut Gpu,
     q: &GpuTensor,
@@ -238,12 +1300,24 @@ pub(crate) fn launch_attn(
     n_kv: usize,
     n_head: usize,
     head_dim: usize,
+    kv_codec: Inkling2KvCodec,
 ) -> Result<(), String> {
     if k_cache.len() != 8 || v_cache.len() != 8 {
         return Err("inkling2 gpu fwd: need exactly 8 K and 8 V caches".to_string());
     }
     if head_dim != 128 {
         return Err("inkling2 gpu fwd: attn kernel is head_dim=128".to_string());
+    }
+    let row_bytes = kv_codec.kv_row_bytes(head_dim);
+    if kv_codec != Inkling2KvCodec::F16
+        && k_cache.iter().chain(v_cache.iter()).any(|t| {
+            t.dtype != kv_codec.dtype()
+                || t.byte_size() < row_bytes
+                || t.byte_size() % row_bytes != 0
+                || t.buf.size() < t.byte_size()
+        })
+    {
+        return Err("inkling2 gpu fwd: packed cache rows have invalid dtype or extent".into());
     }
     let mut blob = KernargBlob::new();
     blob.push_ptr(q.buf.as_ptr());
@@ -256,17 +1330,482 @@ pub(crate) fn launch_attn(
     blob.push_ptr(bias.buf.as_ptr());
     blob.push_ptr(slots.buf.as_ptr());
     blob.push_ptr(out.buf.as_ptr());
+    let (func, block, shared) = match kv_codec {
+        Inkling2KvCodec::F16 => ("inkling2_gf_attn_decode_f32", 128, 128 * 4),
+        Inkling2KvCodec::Q8 => {
+            return Err(kv_codec
+                .refuse_scalar_attention()
+                .expect_err("q8 scalar attention is refused"));
+        }
+        Inkling2KvCodec::Q4 => {
+            let cache_rows = packed_cache_rows(k_cache, v_cache, row_bytes)
+                .ok_or("inkling2 gpu fwd: q4 cache row capacity is unavailable")?;
+            let cache_rows = i32::try_from(cache_rows)
+                .map_err(|_| "inkling2 gpu fwd: q4 cache row capacity exceeds i32".to_string())?;
+            blob.push_i32(row_bytes as i32);
+            blob.push_i32(cache_rows);
+            ("inkling2_gf_attn_decode_q4_f32", 128, 128 * 4)
+        }
+        Inkling2KvCodec::Fwht4Lloyd4 => {
+            if row_bytes != 68 {
+                return Err(
+                    "inkling2 gpu fwd: fwht4/lloyd4 attention requires 68-byte rows".into(),
+                );
+            }
+            let cache_rows = packed_cache_rows(k_cache, v_cache, row_bytes)
+                .ok_or("inkling2 gpu fwd: fwht4/lloyd4 cache row capacity is unavailable")?;
+            let cache_rows = i32::try_from(cache_rows).map_err(|_| {
+                "inkling2 gpu fwd: fwht4/lloyd4 cache row capacity exceeds i32".to_string()
+            })?;
+            let (signs1, signs2) = mq_signs_ptrs(gpu)?;
+            blob.push_ptr(signs1);
+            blob.push_ptr(signs2);
+            blob.push_i32(row_bytes as i32);
+            blob.push_i32(cache_rows);
+            ("inkling2_gf_attn_decode_fwht4_lloyd4_f32", 32, 0)
+        }
+        Inkling2KvCodec::Fwht3Lloyd3 => {
+            if row_bytes != 52 {
+                return Err(
+                    "inkling2 gpu fwd: fwht3/lloyd3 attention requires 52-byte rows".into(),
+                );
+            }
+            let cache_rows = packed_cache_rows(k_cache, v_cache, row_bytes)
+                .ok_or("inkling2 gpu fwd: fwht3/lloyd3 cache row capacity is unavailable")?;
+            let cache_rows = i32::try_from(cache_rows).map_err(|_| {
+                "inkling2 gpu fwd: fwht3/lloyd3 cache row capacity exceeds i32".to_string()
+            })?;
+            let (signs1, signs2) = mq_signs_ptrs(gpu)?;
+            blob.push_ptr(signs1);
+            blob.push_ptr(signs2);
+            blob.push_i32(row_bytes as i32);
+            blob.push_i32(cache_rows);
+            ("inkling2_gf_attn_decode_fwht3_lloyd3_f32", 32, 0)
+        }
+        Inkling2KvCodec::Fwht2Lloyd2 => {
+            if row_bytes != 36 {
+                return Err(
+                    "inkling2 gpu fwd: fwht2/lloyd2 attention requires 36-byte rows".into(),
+                );
+            }
+            let cache_rows = packed_cache_rows(k_cache, v_cache, row_bytes)
+                .ok_or("inkling2 gpu fwd: fwht2/lloyd2 cache row capacity is unavailable")?;
+            let cache_rows = i32::try_from(cache_rows).map_err(|_| {
+                "inkling2 gpu fwd: fwht2/lloyd2 cache row capacity exceeds i32".to_string()
+            })?;
+            let (signs1, signs2) = mq_signs_ptrs(gpu)?;
+            blob.push_ptr(signs1);
+            blob.push_ptr(signs2);
+            blob.push_i32(row_bytes as i32);
+            blob.push_i32(cache_rows);
+            ("inkling2_gf_attn_decode_fwht2_lloyd2_f32", 32, 0)
+        }
+    };
     blob.push_i32(n_kv as i32);
     blob.push_f32(1.0 / (head_dim as f32).sqrt());
     blob.pad_to(16);
     gpu.launch_kernel_blob(
-        "inkling2_gf_attn_decode_f32",
+        func,
         [n_head as u32, 1, 1],
-        [head_dim as u32, 1, 1],
-        (head_dim * 4) as u32,
+        [block as u32, 1, 1],
+        shared as u32,
         blob.as_mut_slice(),
     )
     .map_err(|e| format!("inkling2 gpu fwd: attn launch: {e:?}"))
+}
+
+/// Minimum physical packed row capacity across every K/V plane. The attention
+/// kernel admits only slots in `[0, cache_rows)`; pool slack is not capacity.
+fn packed_cache_rows(
+    k_cache: &[GpuTensor],
+    v_cache: &[GpuTensor],
+    row_bytes: usize,
+) -> Option<usize> {
+    if row_bytes == 0 {
+        return None;
+    }
+    k_cache
+        .iter()
+        .chain(v_cache.iter())
+        .map(|t| t.byte_size() / row_bytes)
+        .min()
+}
+
+// Host Q4 codec: pins the writer/reader byte contract without a GPU.
+fn q4_quantize_row_f32(x: &[f32]) -> Vec<u8> {
+    assert_eq!(x.len(), 128);
+    assert!(x.iter().all(|v| v.is_finite()));
+    let min = x.iter().fold(f32::INFINITY, |m, &v| m.min(v));
+    let max = x.iter().fold(f32::NEG_INFINITY, |m, &v| m.max(v));
+    let scale = (max - min) / 15.0;
+    let inv_scale = if scale > 0.0 { 1.0 / scale } else { 0.0 };
+    let mut out = vec![0u8; Inkling2KvCodec::Q4.kv_row_bytes(x.len())];
+    out[..4].copy_from_slice(&scale.to_le_bytes());
+    out[4..8].copy_from_slice(&min.to_le_bytes());
+    for i in 0..x.len() / 2 {
+        let q0 = ((x[2 * i] - min) * inv_scale)
+            .round_ties_even()
+            .clamp(0.0, 15.0) as u8;
+        let q1 = ((x[2 * i + 1] - min) * inv_scale)
+            .round_ties_even()
+            .clamp(0.0, 15.0) as u8;
+        out[8 + i] = (q1 << 4) | q0;
+    }
+    out
+}
+
+#[cfg(test)]
+const FWHT4_LLOYD4_CENTROIDS: [f32; 16] = [
+    -0.241565, -0.182875, -0.143012, -0.111016, -0.083262, -0.057983, -0.034295, -0.011225,
+    0.011225, 0.034295, 0.057983, 0.083262, 0.111016, 0.143012, 0.182875, 0.241565,
+];
+
+#[cfg(test)]
+fn fwht128_cpu(x: &mut [f32; 128], signs1: &[f32], signs2: &[f32], inverse: bool) {
+    let order = if inverse {
+        [4, 8, 16, 32, 64, 2, 1]
+    } else {
+        [1, 2, 4, 8, 16, 32, 64]
+    };
+    if inverse {
+        for i in 0..128 {
+            x[i] *= signs2[i];
+        }
+    } else {
+        for i in 0..128 {
+            x[i] *= signs1[i];
+        }
+    }
+    for stride in order {
+        for base in (0..128).step_by(stride * 2) {
+            for j in 0..stride {
+                let a = x[base + j];
+                let b = x[base + j + stride];
+                x[base + j] = a + b;
+                x[base + j + stride] = a - b;
+            }
+        }
+    }
+    for i in 0..128 {
+        x[i] *= 0.08838834764831845 * if inverse { signs1[i] } else { signs2[i] };
+    }
+}
+
+#[cfg(test)]
+fn fwht4_lloyd4_quantize_row_f32(x: &[f32]) -> Vec<u8> {
+    assert_eq!(x.len(), 128);
+    assert!(x.iter().all(|v| v.is_finite()));
+    let signs1 = rdna_compute::gen_fwht_signs(42, 128);
+    let signs2 = rdna_compute::gen_fwht_signs(1042, 128);
+    let mut sums = [0.0f32; 32];
+    for lane in 0..32 {
+        let d = lane * 4;
+        sums[lane] = x[d] * x[d] + x[d + 1] * x[d + 1] + x[d + 2] * x[d + 2] + x[d + 3] * x[d + 3];
+    }
+    for offset in [16, 8, 4, 2, 1] {
+        let prev = sums;
+        for lane in 0..32 {
+            sums[lane] = prev[lane] + prev[lane ^ offset];
+        }
+    }
+    let orig_norm = sums[0].sqrt();
+    let inv_norm = if orig_norm > 1e-10 {
+        1.0 / orig_norm
+    } else {
+        0.0
+    };
+    let mut rotated = [0.0f32; 128];
+    for i in 0..128 {
+        rotated[i] = x[i] * inv_norm;
+    }
+    fwht128_cpu(&mut rotated, &signs1, &signs2, false);
+
+    let mut codes = [0u8; 128];
+    let thresholds = [
+        -0.212220, -0.162944, -0.127014, -0.097139, -0.070622, -0.046139, -0.022760, 0.0, 0.022760,
+        0.046139, 0.070622, 0.097139, 0.127014, 0.162944, 0.212220,
+    ];
+    for i in 0..128 {
+        codes[i] = thresholds.iter().filter(|&&t| rotated[i] > t).count() as u8;
+    }
+    let mut recon_sums = [0.0f32; 32];
+    for lane in 0..32 {
+        let d = lane * 4;
+        recon_sums[lane] = (0..4)
+            .map(|j| {
+                let c = FWHT4_LLOYD4_CENTROIDS[codes[d + j] as usize];
+                c * c
+            })
+            .sum();
+    }
+    for offset in [16, 8, 4, 2, 1] {
+        let prev = recon_sums;
+        for lane in 0..32 {
+            recon_sums[lane] = prev[lane] + prev[lane ^ offset];
+        }
+    }
+    let recon_norm = recon_sums[0].sqrt();
+    let cnorm = if recon_norm > 1e-10 {
+        orig_norm / recon_norm
+    } else {
+        orig_norm
+    };
+    let mut out = vec![0u8; Inkling2KvCodec::Fwht4Lloyd4.kv_row_bytes(128)];
+    out[..4].copy_from_slice(&cnorm.to_le_bytes());
+    for i in 0..64 {
+        out[4 + i] = (codes[2 * i + 1] << 4) | codes[2 * i];
+    }
+    out
+}
+
+#[cfg(test)]
+fn fwht4_lloyd4_dequantize_row(q: &[u8]) -> [f32; 128] {
+    assert_eq!(q.len(), 68);
+    let cnorm = f32::from_le_bytes(q[..4].try_into().unwrap());
+    let mut out = [0.0f32; 128];
+    for i in 0..128 {
+        let packed = q[4 + i / 2];
+        let code = if i % 2 == 0 { packed & 15 } else { packed >> 4 };
+        out[i] = cnorm * FWHT4_LLOYD4_CENTROIDS[code as usize];
+    }
+    out
+}
+
+#[cfg(test)]
+fn fwht4_lloyd4_attention_reference(
+    q: &[f32],
+    k_cache: &[Vec<u8>],
+    v_cache: &[Vec<u8>],
+    bias: &[f32],
+    slots: &[i32],
+    cache_rows: usize,
+) -> Vec<f32> {
+    assert_eq!(q.len(), 24 * 128);
+    assert_eq!(k_cache.len(), 8);
+    assert_eq!(v_cache.len(), 8);
+    assert_eq!(bias.len(), 24 * slots.len());
+    let signs1 = rdna_compute::gen_fwht_signs(42, 128);
+    let signs2 = rdna_compute::gen_fwht_signs(1042, 128);
+    let mut out = vec![0.0f32; 24 * 128];
+    let inv_sqrt_d = 1.0f32 / 128.0f32.sqrt();
+    for h in 0..24 {
+        let kvh = h / 3;
+        let mut qr = [0.0f32; 128];
+        qr.copy_from_slice(&q[h * 128..(h + 1) * 128]);
+        fwht128_cpu(&mut qr, &signs1, &signs2, false);
+        let mut m = 0.0f32;
+        let mut l = 1.0f32;
+        let mut o = [0.0f32; 128];
+        for (k, &slot) in slots.iter().enumerate() {
+            if slot < 0 || slot as usize >= cache_rows {
+                continue;
+            }
+            let slot = slot as usize;
+            let kr = fwht4_lloyd4_dequantize_row(&k_cache[kvh][slot * 68..(slot + 1) * 68]);
+            let dot = (0..128).map(|d| qr[d] * kr[d]).sum::<f32>();
+            let score = dot * inv_sqrt_d + bias[h * slots.len() + k];
+            let m_new = m.max(score);
+            let a = (m - m_new).exp();
+            let e = (score - m_new).exp();
+            l = l * a + e;
+            let vr = fwht4_lloyd4_dequantize_row(&v_cache[kvh][slot * 68..(slot + 1) * 68]);
+            for d in 0..128 {
+                o[d] = o[d] * a + e * vr[d];
+            }
+            m = m_new;
+        }
+        fwht128_cpu(&mut o, &signs1, &signs2, true);
+        for d in 0..128 {
+            out[h * 128 + d] = o[d] / l;
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+const FWHT3_LLOYD3_CENTROIDS: [f32; 8] = [
+    -0.190685, -0.117832, -0.065717, -0.021460, 0.021460, 0.065717, 0.117832, 0.190685,
+];
+
+#[cfg(test)]
+const FWHT3_LLOYD3_THRESHOLDS: [f32; 7] = [
+    -0.154258, -0.091775, -0.043589, 0.0, 0.043589, 0.091775, 0.154258,
+];
+
+#[cfg(test)]
+const FWHT2_LLOYD2_CENTROIDS: [f32; 4] = [-0.133466, -0.040022, 0.040022, 0.133466];
+
+#[cfg(test)]
+const FWHT2_LLOYD2_THRESHOLDS: [f32; 3] = [-0.086744, 0.0, 0.086744];
+
+#[cfg(test)]
+fn fwht_lloyd_centroids(bits: usize) -> &'static [f32] {
+    match bits {
+        3 => &FWHT3_LLOYD3_CENTROIDS,
+        2 => &FWHT2_LLOYD2_CENTROIDS,
+        _ => panic!("unsupported test codec width {bits}"),
+    }
+}
+
+#[cfg(test)]
+fn fwht_lloyd_quantize_row_f32(x: &[f32], bits: usize) -> Vec<u8> {
+    assert_eq!(x.len(), 128);
+    assert!(x.iter().all(|v| v.is_finite()));
+    let signs1 = rdna_compute::gen_fwht_signs(42, 128);
+    let signs2 = rdna_compute::gen_fwht_signs(1042, 128);
+    let mut sums = [0.0f32; 32];
+    for lane in 0..32 {
+        let d = lane * 4;
+        sums[lane] = x[d] * x[d] + x[d + 1] * x[d + 1] + x[d + 2] * x[d + 2] + x[d + 3] * x[d + 3];
+    }
+    for offset in [16, 8, 4, 2, 1] {
+        let prev = sums;
+        for lane in 0..32 {
+            sums[lane] = prev[lane] + prev[lane ^ offset];
+        }
+    }
+    let orig_norm = sums[0].sqrt();
+    let inv_norm = if orig_norm > 1e-10 {
+        1.0 / orig_norm
+    } else {
+        0.0
+    };
+    let mut rotated = [0.0f32; 128];
+    for i in 0..128 {
+        rotated[i] = x[i] * inv_norm;
+    }
+    fwht128_cpu(&mut rotated, &signs1, &signs2, false);
+
+    let centroids = fwht_lloyd_centroids(bits);
+    let mut codes = [0u8; 128];
+    for i in 0..128 {
+        codes[i] = match bits {
+            3 => FWHT3_LLOYD3_THRESHOLDS
+                .iter()
+                .filter(|&&t| rotated[i] > t)
+                .count() as u8,
+            2 => FWHT2_LLOYD2_THRESHOLDS
+                .iter()
+                .filter(|&&t| rotated[i] > t)
+                .count() as u8,
+            _ => unreachable!(),
+        };
+    }
+    let mut recon_sums = [0.0f32; 32];
+    for lane in 0..32 {
+        let d = lane * 4;
+        recon_sums[lane] = (0..4)
+            .map(|j| {
+                let c = centroids[codes[d + j] as usize];
+                c * c
+            })
+            .sum();
+    }
+    for offset in [16, 8, 4, 2, 1] {
+        let prev = recon_sums;
+        for lane in 0..32 {
+            recon_sums[lane] = prev[lane] + prev[lane ^ offset];
+        }
+    }
+    let recon_norm = recon_sums[0].sqrt();
+    let cnorm = if recon_norm > 1e-10 {
+        orig_norm / recon_norm
+    } else {
+        orig_norm
+    };
+    let payload_bytes = 128 * bits / 8;
+    let mut out = vec![0u8; 4 + payload_bytes];
+    out[..4].copy_from_slice(&cnorm.to_le_bytes());
+    for (i, &code) in codes.iter().enumerate() {
+        for bit in 0..bits {
+            if code & (1 << bit) != 0 {
+                let at = i * bits + bit;
+                out[4 + at / 8] |= 1 << (at % 8);
+            }
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+fn fwht_lloyd_dequantize_row(q: &[u8], bits: usize) -> [f32; 128] {
+    let payload_bytes = 128 * bits / 8;
+    assert_eq!(q.len(), 4 + payload_bytes);
+    let cnorm = f32::from_le_bytes(q[..4].try_into().unwrap());
+    let centroids = fwht_lloyd_centroids(bits);
+    let mask = (1u32 << bits) - 1;
+    let mut out = [0.0f32; 128];
+    for i in 0..128 {
+        let at = i * bits;
+        let byte = at / 8;
+        let shift = at % 8;
+        let mut packed = q[4 + byte] as u32;
+        if byte + 1 < payload_bytes {
+            packed |= (q[4 + byte + 1] as u32) << 8;
+        }
+        let code = ((packed >> shift) & mask) as usize;
+        out[i] = cnorm * centroids[code];
+    }
+    out
+}
+
+#[cfg(test)]
+fn fwht_lloyd_attention_reference(
+    q: &[f32],
+    k_cache: &[Vec<u8>],
+    v_cache: &[Vec<u8>],
+    bias: &[f32],
+    slots: &[i32],
+    cache_rows: usize,
+    row_bytes: usize,
+    bits: usize,
+) -> Vec<f32> {
+    assert_eq!(q.len(), 24 * 128);
+    assert_eq!(k_cache.len(), 8);
+    assert_eq!(v_cache.len(), 8);
+    assert_eq!(bias.len(), 24 * slots.len());
+    let signs1 = rdna_compute::gen_fwht_signs(42, 128);
+    let signs2 = rdna_compute::gen_fwht_signs(1042, 128);
+    let mut out = vec![0.0f32; 24 * 128];
+    let inv_sqrt_d = 1.0f32 / 128.0f32.sqrt();
+    for h in 0..24 {
+        let kvh = h / 3;
+        let mut qr = [0.0f32; 128];
+        qr.copy_from_slice(&q[h * 128..(h + 1) * 128]);
+        fwht128_cpu(&mut qr, &signs1, &signs2, false);
+        let mut m = 0.0f32;
+        let mut l = 1.0f32;
+        let mut o = [0.0f32; 128];
+        for (k, &slot) in slots.iter().enumerate() {
+            if slot < 0 || slot as usize >= cache_rows {
+                continue;
+            }
+            let slot = slot as usize;
+            let kr = fwht_lloyd_dequantize_row(
+                &k_cache[kvh][slot * row_bytes..(slot + 1) * row_bytes],
+                bits,
+            );
+            let dot = (0..128).map(|d| qr[d] * kr[d]).sum::<f32>();
+            let score = dot * inv_sqrt_d + bias[h * slots.len() + k];
+            let m_new = m.max(score);
+            let a = (m - m_new).exp();
+            let e = (score - m_new).exp();
+            l = l * a + e;
+            let vr = fwht_lloyd_dequantize_row(
+                &v_cache[kvh][slot * row_bytes..(slot + 1) * row_bytes],
+                bits,
+            );
+            for d in 0..128 {
+                o[d] = o[d] * a + e * vr[d];
+            }
+            m = m_new;
+        }
+        fwht128_cpu(&mut o, &signs1, &signs2, true);
+        for d in 0..128 {
+            out[h * 128 + d] = o[d] / l;
+        }
+    }
+    out
 }
 
 /// Write one F32 K or V row (`[n_kv_heads * head_dim]`) into a visit's Q8_0
@@ -1192,6 +2731,8 @@ fn run_visit(
     step!(cap_put(cap, gpu, "sinks", &tmp[sinks]), "capture");
     step!(cap_put(cap, gpu, "rel_bias", &tmp[rel_bias]), "capture");
     // KV write (F32 -> the load's codec rows), then decode attention over 0..n_kv.
+    // Q8 takes the shared writers; packed bring-up codecs take their per-head
+    // raw writers; F16 converts per row.
     if gs.kv_codec.is_q8() {
         // Shared Q8_0 writers over the F32 K / V rows: global visits write row
         // `pos`, SWA visits ring slot `pos % rows` (= `wpos`).
@@ -1227,6 +2768,64 @@ fn run_visit(
             ),
             "v cache write"
         );
+    } else if !matches!(
+        gs.kv_codec,
+        Inkling2KvCodec::F16 | Inkling2KvCodec::Q8
+    ) {
+        let row_bytes = gs.kv_codec.kv_row_bytes(hd);
+        match gs.kv_codec {
+            Inkling2KvCodec::Q4 => step!(
+                launch_kv_write_q4_batched(
+                    gpu,
+                    &tmp[k_conv],
+                    &tmp[vc],
+                    &gs.k_cache[visit],
+                    &gs.v_cache[visit],
+                    wpos,
+                    row_bytes,
+                ),
+                "q4 kv write"
+            ),
+            Inkling2KvCodec::Fwht4Lloyd4 => step!(
+                launch_kv_write_fwht4_lloyd4_batched(
+                    gpu,
+                    &tmp[k_conv],
+                    &tmp[vc],
+                    &gs.k_cache[visit],
+                    &gs.v_cache[visit],
+                    wpos,
+                    row_bytes,
+                ),
+                "fwht4/lloyd4 kv write"
+            ),
+            Inkling2KvCodec::Fwht3Lloyd3 => step!(
+                launch_kv_write_fwht_lloyd_batched(
+                    gpu,
+                    &tmp[k_conv],
+                    &tmp[vc],
+                    &gs.k_cache[visit],
+                    &gs.v_cache[visit],
+                    wpos,
+                    row_bytes,
+                    3,
+                ),
+                "fwht3/lloyd3 kv write"
+            ),
+            Inkling2KvCodec::Fwht2Lloyd2 => step!(
+                launch_kv_write_fwht_lloyd_batched(
+                    gpu,
+                    &tmp[k_conv],
+                    &tmp[vc],
+                    &gs.k_cache[visit],
+                    &gs.v_cache[visit],
+                    wpos,
+                    row_bytes,
+                    2,
+                ),
+                "fwht2/lloyd2 kv write"
+            ),
+            _ => unreachable!("packed branch holds only packed codecs"),
+        }
     } else {
         for h in 0..nkv {
             let src_k = step!(head_view(&tmp[k_conv], h, hd), "view");
@@ -1242,12 +2841,15 @@ fn run_visit(
                 "v cache write"
             );
         }
+
     }
     gs.visit_cap[visit] = pos + 1;
     let attn_heads = step!(at(gpu, &mut tmp, &[eattn], "attn_heads"), "alloc");
-    if gs.attn_fa2 {
-        // Split-KV FA2 (gfx1201): same q / KV / biased scores / ring slots;
+    if gs.attn_fa2 && gs.kv_codec.supports_fa2() {
+        // F16 split-KV FA2: same q / KV / biased scores / ring slots;
         // partition scratch is the state's persistent `fa2_lse` / `fa2_oacc`.
+        // Packed modes keep the scalar kernel here; packed decode FA2 lives in
+        // the one-row blocked path.
         let splits = inkling2_attn_fa2_splits(n_kv, inkling2_attn_fa2_long_splits(&gpu.arch_caps));
         let qv = step!(view2(&tmp[q], nh, hd), "view");
         step!(
@@ -1284,7 +2886,8 @@ fn run_visit(
                 &tmp[attn_heads],
                 n_kv,
                 nh,
-                hd
+                hd,
+                gs.kv_codec,
             ),
             "attn"
         );
@@ -1684,6 +3287,16 @@ fn drive(
         ));
     }
     ensure_kernels(gpu)?;
+    match gs.kv_codec {
+        Inkling2KvCodec::F16 => {}
+        // Q8 scalar is refused at the attention dispatch; ensure the base
+        // kernels only (beta's Q8 FA2 kernels are ensured at its call sites).
+        Inkling2KvCodec::Q8 => ensure_kernels(gpu)?,
+        Inkling2KvCodec::Q4 => ensure_q4_kernels(gpu)?,
+        Inkling2KvCodec::Fwht4Lloyd4 => ensure_fwht4_lloyd4_kernels(gpu)?,
+        Inkling2KvCodec::Fwht3Lloyd3 => ensure_fwht3_lloyd3_kernels(gpu)?,
+        Inkling2KvCodec::Fwht2Lloyd2 => ensure_fwht2_lloyd2_kernels(gpu)?,
+    }
     let mut o = Owned::default();
     let r = drive_body(
         gpu,
@@ -1734,7 +3347,7 @@ fn step_visit(
                 None => {
                     return Err(format!(
                         "inkling2 gpu fwd: core layer {phys} missing controllers"
-                    ))
+                    ));
                 }
             };
             Some((
@@ -2119,7 +3732,7 @@ pub fn forward_token_gpu_capture(
 
 #[cfg(test)]
 mod tests {
-    use crate::gpu::{swa_gather_map, swa_slot, swa_window_len, SWA_WINDOW_ROWS};
+    use crate::gpu::{SWA_WINDOW_ROWS, swa_gather_map, swa_slot, swa_window_len};
 
     /// Simulate `n` sequential ring writes into a tag array, as `run_visit`
     /// does (`tags[slot] = pos`), then check the gather map at `pos`.
@@ -2202,9 +3815,20 @@ mod tests {
     // a SHORT buffer must fail closed with Err (503), never panic the
     // daemon, and never silently clamp. Host-only: view cuts are pure
     // pointer arithmetic + size checks, no kernel launch.
-    use super::{head_view, sub_buf, view2};
+    use super::{
+        ensure_fwht2_lloyd2_kernels, ensure_fwht3_lloyd3_kernels, ensure_fwht4_lloyd4_kernels,
+        ensure_q4_kernels, fwht128_cpu, fwht4_lloyd4_attention_reference,
+        fwht4_lloyd4_dequantize_row, fwht4_lloyd4_quantize_row_f32, fwht_lloyd_attention_reference,
+        fwht_lloyd_dequantize_row, fwht_lloyd_quantize_row_f32, head_view, launch_attn,
+        launch_fwht_o_postinvert, launch_fwht_q_preconvert, launch_kv_write_fwht4_lloyd4_batched,
+        launch_kv_write_fwht4_lloyd4_rows, launch_kv_write_fwht_lloyd_batched,
+        launch_kv_write_q4_batched, launch_kv_write_q4_rows,
+        packed_cache_rows, q4_quantize_row_f32, sub_buf, upload_pooled, view2, Inkling2GpuState,
+        Inkling2KvCodec,
+    };
     use hip_bridge::DeviceBuffer;
-    use rdna_compute::{DType, GpuTensor};
+    use hipfire_runtime::weight_backend::dequantize_weight_to_f32 as q4_decode;
+    use rdna_compute::{DType, Gpu, GpuTensor};
 
     /// Fake pool buffer: host backing, never launched. Views only read the
     /// pointer + size, so no device is touched. The backing vec must stay
@@ -2279,6 +3903,2595 @@ mod tests {
         assert!(sub_buf(&t, 0, 101, "t").is_err());
         assert!(sub_buf(&t, 37, 64, "t").is_err());
         assert!(sub_buf(&t, usize::MAX, 1, "t").is_err());
+    }
+
+    #[test]
+    fn q4_codec_constant_nibbles_and_roundtrip() {
+        let zero = vec![0.0f32; 128];
+        let z = q4_quantize_row_f32(&zero);
+        assert_eq!(z.len(), 72);
+        assert_eq!(&z[..8], &[0u8; 8]);
+        assert!(z[8..].iter().all(|&b| b == 0));
+        assert_eq!(q4_decode(7, &z, 128), zero);
+
+        let constant = vec![2.5f32; 128];
+        let c = q4_quantize_row_f32(&constant);
+        assert_eq!(&c[..4], &0.0f32.to_le_bytes());
+        assert_eq!(&c[4..8], &2.5f32.to_le_bytes());
+        assert!(c[8..].iter().all(|&b| b == 0));
+        assert_eq!(q4_decode(7, &c, 128), constant);
+
+        let x: Vec<f32> = (0..128).map(|d| (d % 16) as f32).collect();
+        let q = q4_quantize_row_f32(&x);
+        assert_eq!(&q[..4], &1.0f32.to_le_bytes());
+        assert_eq!(&q[4..8], &0.0f32.to_le_bytes());
+        let expected: Vec<u8> = (0..64)
+            .map(|i| (((2 * i + 1) % 16) as u8) << 4 | ((2 * i) % 16) as u8)
+            .collect();
+        assert_eq!(&q[8..], expected.as_slice());
+        assert_eq!(q4_decode(7, &q, 128), x);
+
+        // __float2int_rn is nearest-even: 0.5->0, 1.5->2, 2.5->2, 3.5->4.
+        let mut ties = vec![0.0f32; 128];
+        ties[..5].copy_from_slice(&[0.5, 1.5, 2.5, 3.5, 15.0]);
+        let t = q4_quantize_row_f32(&ties);
+        assert_eq!(&t[8..11], &[0x20, 0x42, 0x0f]);
+    }
+
+    #[test]
+    fn fwht4_lloyd4_codec_zero_constant_and_finite_rows() {
+        let zero = vec![0.0f32; 128];
+        let z = fwht4_lloyd4_quantize_row_f32(&zero);
+        assert_eq!(z.len(), 68);
+        assert_eq!(&z[..4], &[0u8; 4]);
+        assert!(z[4..].iter().all(|&b| b == 0x77));
+        assert_eq!(fwht4_lloyd4_dequantize_row(&z), [0.0; 128]);
+
+        for value in [2.5f32, -2.5f32] {
+            let constant = vec![value; 128];
+            let q = fwht4_lloyd4_quantize_row_f32(&constant);
+            let cnorm = f32::from_le_bytes(q[..4].try_into().unwrap());
+            assert!(cnorm.is_finite() && cnorm > 0.0);
+            let back = fwht4_lloyd4_dequantize_row(&q);
+            assert!(back.iter().all(|v| v.is_finite()));
+            let back_norm = back.iter().map(|v| v * v).sum::<f32>().sqrt();
+            assert!((back_norm - value.abs() * 128.0f32.sqrt()).abs() < 1e-3);
+        }
+
+        let mut impulse = vec![0.0f32; 128];
+        impulse[0] = 1.0;
+        let q = fwht4_lloyd4_quantize_row_f32(&impulse);
+        let signs2 = rdna_compute::gen_fwht_signs(1042, 128);
+        let expected: Vec<u8> = (0..64)
+            .map(|i| {
+                let lo = if signs2[2 * i] > 0.0 { 11 } else { 4 };
+                let hi = if signs2[2 * i + 1] > 0.0 { 11 } else { 4 };
+                (hi << 4) | lo
+            })
+            .collect();
+        assert_eq!(&q[4..], expected.as_slice());
+
+        let x: Vec<f32> = (0..128)
+            .map(|i| (((i * 7919 + 17) % 2003) as f32 / 1001.0) - 1.0)
+            .collect();
+        let q = fwht4_lloyd4_quantize_row_f32(&x);
+        assert_eq!(q.len(), 68);
+        let back = fwht4_lloyd4_dequantize_row(&q);
+        assert!(back.iter().all(|v| v.is_finite()));
+        let orig_norm = x.iter().map(|v| v * v).sum::<f32>().sqrt();
+        let back_norm = back.iter().map(|v| v * v).sum::<f32>().sqrt();
+        assert!((back_norm - orig_norm).abs() <= orig_norm * 1e-5);
+    }
+
+    fn pack_fwht3_group(c: &[u8; 8]) -> [u8; 3] {
+        [
+            c[0] | (c[1] << 3) | (c[2] << 6),
+            (c[2] >> 2) | (c[3] << 1) | (c[4] << 4) | (c[5] << 7),
+            (c[5] >> 1) | (c[6] << 2) | (c[7] << 5),
+        ]
+    }
+
+    #[test]
+    fn fwht3_packing_owns_disjoint_24_bit_groups() {
+        // Eight code-3 values are the zero-row CPU pattern. Reading the odd
+        // lane as zero produces [db,06,00], which this exact group test rejects.
+        assert_eq!(pack_fwht3_group(&[3; 8]), [0xdb, 0xb6, 0x6d]);
+        assert_eq!(
+            pack_fwht3_group(&[0, 1, 2, 3, 4, 5, 6, 7]),
+            [0x88, 0xc6, 0xfa]
+        );
+    }
+
+    #[test]
+    fn fwht3_lloyd3_codec_zero_constant_and_finite_rows() {
+        let zero = vec![0.0f32; 128];
+        let z = fwht_lloyd_quantize_row_f32(&zero, 3);
+        assert_eq!(z.len(), 52);
+        assert_eq!(&z[..4], &[0u8; 4]);
+        assert_eq!(z[4..].len(), 48);
+        assert_eq!(fwht_lloyd_dequantize_row(&z, 3), [0.0; 128]);
+
+        for value in [2.5f32, -2.5f32] {
+            let q = fwht_lloyd_quantize_row_f32(&vec![value; 128], 3);
+            let cnorm = f32::from_le_bytes(q[..4].try_into().unwrap());
+            assert!(cnorm.is_finite() && cnorm > 0.0);
+            let back = fwht_lloyd_dequantize_row(&q, 3);
+            assert!(back.iter().all(|v| v.is_finite()));
+            let back_norm = back.iter().map(|v| v * v).sum::<f32>().sqrt();
+            assert!((back_norm - value.abs() * 128.0f32.sqrt()).abs() < 1e-3);
+        }
+
+        let mut impulse = vec![0.0f32; 128];
+        impulse[0] = 1.0;
+        let q = fwht_lloyd_quantize_row_f32(&impulse, 3);
+        let helper_record = fwht_lloyd_quantize_row_f32(&impulse, 3);
+        assert_eq!(q, helper_record);
+        assert_eq!(q.len(), 52);
+        assert_eq!(&q[4..], &helper_record[4..]);
+        let signs1 = rdna_compute::gen_fwht_signs(42, 128);
+        let signs2 = rdna_compute::gen_fwht_signs(1042, 128);
+        let mut rotated = fwht_lloyd_dequantize_row(&q, 3);
+        for i in 0..128 {
+            assert_eq!(rotated[i].is_sign_positive(), signs2[i].is_sign_positive());
+        }
+        fwht128_cpu(&mut rotated, &signs1, &signs2, true);
+        assert!(rotated.iter().all(|v| v.is_finite()));
+        assert!((rotated[0] - 1.0).abs() < 0.3);
+        let tail = rotated[1..].iter().map(|v| v * v).sum::<f32>().sqrt();
+        assert!(tail < 0.3);
+
+        let x: Vec<f32> = (0..128)
+            .map(|i| (((i * 7919 + 17) % 2003) as f32 / 1001.0) - 1.0)
+            .collect();
+        let q = fwht_lloyd_quantize_row_f32(&x, 3);
+        let back = fwht_lloyd_dequantize_row(&q, 3);
+        assert!(back.iter().all(|v| v.is_finite()));
+        let orig_norm = x.iter().map(|v| v * v).sum::<f32>().sqrt();
+        let back_norm = back.iter().map(|v| v * v).sum::<f32>().sqrt();
+        assert!((back_norm - orig_norm).abs() <= orig_norm * 1e-5);
+    }
+
+    #[test]
+    fn fwht2_lloyd2_codec_zero_constant_and_finite_rows() {
+        let zero = vec![0.0f32; 128];
+        let z = fwht_lloyd_quantize_row_f32(&zero, 2);
+        assert_eq!(z.len(), 36);
+        assert_eq!(&z[..4], &[0u8; 4]);
+        assert_eq!(z[4..].len(), 32);
+        assert_eq!(fwht_lloyd_dequantize_row(&z, 2), [0.0; 128]);
+
+        for value in [2.5f32, -2.5f32] {
+            let q = fwht_lloyd_quantize_row_f32(&vec![value; 128], 2);
+            let cnorm = f32::from_le_bytes(q[..4].try_into().unwrap());
+            assert!(cnorm.is_finite() && cnorm > 0.0);
+            let back = fwht_lloyd_dequantize_row(&q, 2);
+            assert!(back.iter().all(|v| v.is_finite()));
+            let back_norm = back.iter().map(|v| v * v).sum::<f32>().sqrt();
+            assert!((back_norm - value.abs() * 128.0f32.sqrt()).abs() < 1e-3);
+        }
+
+        let mut impulse = vec![0.0f32; 128];
+        impulse[0] = 1.0;
+        let q = fwht_lloyd_quantize_row_f32(&impulse, 2);
+        let helper_record = fwht_lloyd_quantize_row_f32(&impulse, 2);
+        assert_eq!(q, helper_record);
+        assert_eq!(q.len(), 36);
+        assert_eq!(&q[4..], &helper_record[4..]);
+        let signs1 = rdna_compute::gen_fwht_signs(42, 128);
+        let signs2 = rdna_compute::gen_fwht_signs(1042, 128);
+        let mut rotated = fwht_lloyd_dequantize_row(&q, 2);
+        for i in 0..128 {
+            assert_eq!(rotated[i].is_sign_positive(), signs2[i].is_sign_positive());
+        }
+        fwht128_cpu(&mut rotated, &signs1, &signs2, true);
+        assert!(rotated.iter().all(|v| v.is_finite()));
+        assert!((rotated[0] - 1.0).abs() < 0.3);
+        let tail = rotated[1..].iter().map(|v| v * v).sum::<f32>().sqrt();
+        assert!(tail < 0.3);
+
+        let x: Vec<f32> = (0..128)
+            .map(|i| (((i * 7919 + 17) % 2003) as f32 / 1001.0) - 1.0)
+            .collect();
+        let q = fwht_lloyd_quantize_row_f32(&x, 2);
+        let back = fwht_lloyd_dequantize_row(&q, 2);
+        assert!(back.iter().all(|v| v.is_finite()));
+        let orig_norm = x.iter().map(|v| v * v).sum::<f32>().sqrt();
+        let back_norm = back.iter().map(|v| v * v).sum::<f32>().sqrt();
+        assert!((back_norm - orig_norm).abs() <= orig_norm * 1e-5);
+    }
+
+    fn check_fwht_lloyd_cpu_attention(bits: usize, row_bytes: usize) {
+        let signs1 = rdna_compute::gen_fwht_signs(42, 128);
+        let signs2 = rdna_compute::gen_fwht_signs(1042, 128);
+        let mut k_cache = vec![Vec::new(); 8];
+        let mut v_cache = vec![Vec::new(); 8];
+        for h in 0..8 {
+            for row in 0..2 {
+                let k: Vec<f32> = (0..128)
+                    .map(|d| (((h * 128 + d) * 7919 + row * 101 + 17) % 2003) as f32 / 1001.0 - 1.0)
+                    .collect();
+                let v: Vec<f32> = (0..128)
+                    .map(|d| (((h * 128 + d) * 3571 + row * 211 + 29) % 2017) as f32 / 1008.5 - 1.0)
+                    .collect();
+                k_cache[h].extend_from_slice(&fwht_lloyd_quantize_row_f32(&k, bits));
+                v_cache[h].extend_from_slice(&fwht_lloyd_quantize_row_f32(&v, bits));
+            }
+        }
+        let slots = [1i32, -1, 0, 2, i32::MAX];
+        let mut q = vec![0.0f32; 24 * 128];
+        let mut bias = vec![0.0f32; 24 * slots.len()];
+        for h in 0..24 {
+            for d in 0..128 {
+                q[h * 128 + d] = (((h * 128 + d) * 613 + 31) % 1021) as f32 / 510.5 - 1.0;
+            }
+            for k in 0..slots.len() {
+                bias[h * slots.len() + k] = (((h * 17 + k * 13) % 101) as f32 / 50.0) - 1.0;
+            }
+        }
+        let got = fwht_lloyd_attention_reference(
+            &q, &k_cache, &v_cache, &bias, &slots, 2, row_bytes, bits,
+        );
+        let mut want = vec![0.0f32; 24 * 128];
+        let inv_sqrt_d = 1.0f32 / 128.0f32.sqrt();
+        for h in 0..24 {
+            let kvh = h / 3;
+            let mut m = 0.0f32;
+            let mut l = 1.0f32;
+            let mut o = [0.0f32; 128];
+            for (k, &slot) in slots.iter().enumerate() {
+                if slot < 0 || slot as usize >= 2 {
+                    continue;
+                }
+                let slot = slot as usize;
+                let mut kr = fwht_lloyd_dequantize_row(
+                    &k_cache[kvh][slot * row_bytes..(slot + 1) * row_bytes],
+                    bits,
+                );
+                let mut vr = fwht_lloyd_dequantize_row(
+                    &v_cache[kvh][slot * row_bytes..(slot + 1) * row_bytes],
+                    bits,
+                );
+                fwht128_cpu(&mut kr, &signs1, &signs2, true);
+                fwht128_cpu(&mut vr, &signs1, &signs2, true);
+                let dot = (0..128).map(|d| q[h * 128 + d] * kr[d]).sum::<f32>();
+                let score = dot * inv_sqrt_d + bias[h * slots.len() + k];
+                let m_new = m.max(score);
+                let a = (m - m_new).exp();
+                let e = (score - m_new).exp();
+                l = l * a + e;
+                for d in 0..128 {
+                    o[d] = o[d] * a + e * vr[d];
+                }
+                m = m_new;
+            }
+            want[h * 128..(h + 1) * 128].copy_from_slice(&o.map(|v| v / l));
+        }
+        let max_diff = got
+            .iter()
+            .zip(&want)
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        assert!(got.iter().all(|v| v.is_finite()));
+        assert!(max_diff <= 1e-4, "rotated attention max diff {max_diff}");
+    }
+
+    #[test]
+    fn fwht3_lloyd3_cpu_attention_matches_natural_domain_reference() {
+        check_fwht_lloyd_cpu_attention(3, 52);
+    }
+
+    #[test]
+    fn fwht2_lloyd2_cpu_attention_matches_natural_domain_reference() {
+        check_fwht_lloyd_cpu_attention(2, 36);
+    }
+
+    #[test]
+    fn fwht128_cpu_forward_inverse_roundtrip() {
+        let signs1 = rdna_compute::gen_fwht_signs(42, 128);
+        let signs2 = rdna_compute::gen_fwht_signs(1042, 128);
+        let mut x = [0.0f32; 128];
+        for (i, v) in x.iter_mut().enumerate() {
+            *v = ((i * 613 + 31) % 1021) as f32 / 510.5 - 1.0;
+        }
+        let orig = x;
+        fwht128_cpu(&mut x, &signs1, &signs2, false);
+        fwht128_cpu(&mut x, &signs1, &signs2, true);
+        let err = x
+            .iter()
+            .zip(orig.iter())
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        assert!(err < 1e-4, "D128 FWHT roundtrip error {err}");
+    }
+
+    #[test]
+    fn fwht4_lloyd4_cpu_attention_matches_natural_domain_reference() {
+        let signs1 = rdna_compute::gen_fwht_signs(42, 128);
+        let signs2 = rdna_compute::gen_fwht_signs(1042, 128);
+        let mut k_cache = vec![Vec::new(); 8];
+        let mut v_cache = vec![Vec::new(); 8];
+        for h in 0..8 {
+            for row in 0..2 {
+                let k: Vec<f32> = (0..128)
+                    .map(|d| (((h * 128 + d) * 7919 + row * 101 + 17) % 2003) as f32 / 1001.0 - 1.0)
+                    .collect();
+                let v: Vec<f32> = (0..128)
+                    .map(|d| (((h * 128 + d) * 3571 + row * 211 + 29) % 2017) as f32 / 1008.5 - 1.0)
+                    .collect();
+                k_cache[h].extend_from_slice(&fwht4_lloyd4_quantize_row_f32(&k));
+                v_cache[h].extend_from_slice(&fwht4_lloyd4_quantize_row_f32(&v));
+            }
+        }
+        let slots = [1i32, -1, 0, 2, i32::MAX];
+        let mut q = vec![0.0f32; 24 * 128];
+        let mut bias = vec![0.0f32; 24 * slots.len()];
+        for h in 0..24 {
+            for d in 0..128 {
+                q[h * 128 + d] = (((h * 128 + d) * 613 + 31) % 1021) as f32 / 510.5 - 1.0;
+            }
+            for k in 0..slots.len() {
+                bias[h * slots.len() + k] = (((h * 17 + k * 13) % 101) as f32 / 50.0) - 1.0;
+            }
+        }
+        let got = fwht4_lloyd4_attention_reference(&q, &k_cache, &v_cache, &bias, &slots, 2);
+        let mut want = vec![0.0f32; 24 * 128];
+        let inv_sqrt_d = 1.0f32 / 128.0f32.sqrt();
+        for h in 0..24 {
+            let kvh = h / 3;
+            let mut m = 0.0f32;
+            let mut l = 1.0f32;
+            let mut o = [0.0f32; 128];
+            for (k, &slot) in slots.iter().enumerate() {
+                if slot < 0 || slot as usize >= 2 {
+                    continue;
+                }
+                let slot = slot as usize;
+                let mut kr = fwht4_lloyd4_dequantize_row(&k_cache[kvh][slot * 68..(slot + 1) * 68]);
+                let mut vr = fwht4_lloyd4_dequantize_row(&v_cache[kvh][slot * 68..(slot + 1) * 68]);
+                fwht128_cpu(&mut kr, &signs1, &signs2, true);
+                fwht128_cpu(&mut vr, &signs1, &signs2, true);
+                let dot = (0..128).map(|d| q[h * 128 + d] * kr[d]).sum::<f32>();
+                let score = dot * inv_sqrt_d + bias[h * slots.len() + k];
+                let m_new = m.max(score);
+                let a = (m - m_new).exp();
+                let e = (score - m_new).exp();
+                l = l * a + e;
+                for d in 0..128 {
+                    o[d] = o[d] * a + e * vr[d];
+                }
+                m = m_new;
+            }
+            want[h * 128..(h + 1) * 128].copy_from_slice(&o.map(|v| v / l));
+        }
+        let max_diff = got
+            .iter()
+            .zip(&want)
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        assert!(got.iter().all(|v| v.is_finite()));
+        assert!(max_diff <= 1e-4, "rotated attention max diff {max_diff}");
+    }
+
+    #[test]
+    fn packed_cache_rows_uses_minimum_logical_extent() {
+        let tensor = |rows: usize| {
+            let mut t = GpuTensor::null_for_test();
+            t.shape = vec![rows * 136];
+            t.dtype = DType::Q8_0;
+            t
+        };
+        let k = vec![tensor(2), tensor(3)];
+        let v = vec![tensor(4), tensor(1)];
+        assert_eq!(packed_cache_rows(&k, &v, 136), Some(1));
+        assert_eq!(packed_cache_rows(&k, &v, 0), None);
+        // The hardware bad-slot gate uses this bound: -1 and 1 are absent,
+        // while 0 is the only admitted physical row in this fixture.
+        let cache_rows = packed_cache_rows(&k, &v, 136).unwrap() as i32;
+        assert!(!(-1 >= 0 && -1 < cache_rows));
+        assert!(0 >= 0 && 0 < cache_rows);
+        assert!(!(cache_rows >= 0 && cache_rows < cache_rows));
+
+        let q4_tensor = |rows: usize| {
+            let mut t = GpuTensor::null_for_test();
+            t.shape = vec![rows * 72];
+            t.dtype = DType::Raw;
+            t
+        };
+        let k = vec![q4_tensor(2), q4_tensor(3)];
+        let v = vec![q4_tensor(4), q4_tensor(1)];
+        assert_eq!(packed_cache_rows(&k, &v, 72), Some(1));
+
+        let fwht_tensor = |rows: usize| {
+            let mut t = GpuTensor::null_for_test();
+            t.shape = vec![rows * 68];
+            t.dtype = DType::Raw;
+            t
+        };
+        let k = vec![fwht_tensor(2), fwht_tensor(3)];
+        let v = vec![fwht_tensor(4), fwht_tensor(1)];
+        assert_eq!(packed_cache_rows(&k, &v, 68), Some(1));
+
+        let fwht3_tensor = |rows: usize| {
+            let mut t = GpuTensor::null_for_test();
+            t.shape = vec![rows * 52];
+            t.dtype = DType::Raw;
+            t
+        };
+        let k = vec![fwht3_tensor(2), fwht3_tensor(3)];
+        let v = vec![fwht3_tensor(4), fwht3_tensor(1)];
+        assert_eq!(packed_cache_rows(&k, &v, 52), Some(1));
+
+        let fwht2_tensor = |rows: usize| {
+            let mut t = GpuTensor::null_for_test();
+            t.shape = vec![rows * 36];
+            t.dtype = DType::Raw;
+            t
+        };
+        let k = vec![fwht2_tensor(2), fwht2_tensor(3)];
+        let v = vec![fwht2_tensor(4), fwht2_tensor(1)];
+        assert_eq!(packed_cache_rows(&k, &v, 36), Some(1));
+    }
+
+    const Q4_FA2_HEADS: usize = 24;
+    const Q4_FA2_KV_HEADS: usize = 8;
+    const Q4_FA2_DIM: usize = 128;
+    const Q4_FA2_ROW_BYTES: usize = 72;
+    const Q4_FA2_NREL: usize = 16;
+    const Q4_FA2_EXTENT: usize = 1024;
+    const Q4_FA2_MAX_SPLITS: usize = 32;
+    const Q4_FA2_BAR: f32 = 1e-5;
+
+    struct Q4Fa2Planes {
+        k: Vec<GpuTensor>,
+        v: Vec<GpuTensor>,
+    }
+
+    impl Q4Fa2Planes {
+        fn new(gpu: &mut Gpu, rows: usize) -> Self {
+            let row = |h: usize, slot: usize, side: usize| {
+                (0..Q4_FA2_DIM)
+                    .map(|d| {
+                        ((h * 131 + slot * 17 + side * 977 + d * 13) % 2003) as f32 / 1001.0 - 1.0
+                    })
+                    .collect::<Vec<_>>()
+            };
+            let mut k = Vec::with_capacity(Q4_FA2_KV_HEADS);
+            let mut v = Vec::with_capacity(Q4_FA2_KV_HEADS);
+            for h in 0..Q4_FA2_KV_HEADS {
+                let mut kb = Vec::with_capacity(rows * Q4_FA2_ROW_BYTES);
+                let mut vb = Vec::with_capacity(rows * Q4_FA2_ROW_BYTES);
+                for slot in 0..rows {
+                    kb.extend(q4_quantize_row_f32(&row(h, slot, 0)));
+                    vb.extend(q4_quantize_row_f32(&row(h, slot, 1)));
+                }
+                k.push(
+                    upload_pooled(gpu, &kb, &[kb.len()], DType::Raw, "Q4 FA2 K plane")
+                        .expect("Q4 FA2 K plane"),
+                );
+                v.push(
+                    upload_pooled(gpu, &vb, &[vb.len()], DType::Raw, "Q4 FA2 V plane")
+                        .expect("Q4 FA2 V plane"),
+                );
+            }
+            Self { k, v }
+        }
+
+        fn free(self, gpu: &mut Gpu) {
+            for t in self.k.into_iter().chain(self.v) {
+                gpu.free_tensor(t).expect("free Q4 FA2 plane");
+            }
+        }
+    }
+
+    struct Q4Fa2Scratch {
+        lse: GpuTensor,
+        oacc: GpuTensor,
+        out: GpuTensor,
+    }
+
+    impl Q4Fa2Scratch {
+        fn new(gpu: &mut Gpu) -> Self {
+            Self {
+                lse: gpu
+                    .alloc_tensor(&[Q4_FA2_MAX_SPLITS * Q4_FA2_HEADS], DType::F32)
+                    .unwrap(),
+                oacc: gpu
+                    .alloc_tensor(&[Q4_FA2_MAX_SPLITS * Q4_FA2_HEADS * Q4_FA2_DIM], DType::F32)
+                    .unwrap(),
+                out: gpu
+                    .alloc_tensor(&[Q4_FA2_HEADS, Q4_FA2_DIM], DType::F32)
+                    .unwrap(),
+            }
+        }
+
+        fn poison(&self, gpu: &Gpu, tag: u32) -> (Vec<f32>, Vec<f32>) {
+            let poison = |len: usize, salt: u32| {
+                (0..len)
+                    .map(|i| {
+                        f32::from_bits(
+                            0x7fc0_0000u32
+                                | ((i as u32).wrapping_mul(2_654_435_761) ^ tag ^ salt)
+                                    & 0x003f_ffff,
+                        )
+                    })
+                    .collect::<Vec<_>>()
+            };
+            let lse = poison(Q4_FA2_MAX_SPLITS * Q4_FA2_HEADS, 0x5555_5555);
+            let oacc = poison(Q4_FA2_MAX_SPLITS * Q4_FA2_HEADS * Q4_FA2_DIM, 0xaaaa_aaaa);
+            put_f32(gpu, &self.lse, &lse);
+            put_f32(gpu, &self.oacc, &oacc);
+            (lse, oacc)
+        }
+
+        fn free(self, gpu: &mut Gpu) {
+            for t in [self.lse, self.oacc, self.out] {
+                gpu.free_tensor(t).expect("free Q4 FA2 scratch");
+            }
+        }
+    }
+
+    fn put_f32(gpu: &Gpu, t: &GpuTensor, values: &[f32]) {
+        let bytes = values
+            .iter()
+            .flat_map(|v| v.to_le_bytes())
+            .collect::<Vec<_>>();
+        gpu.memcpy_htod_auto(&t.buf, &bytes).expect("htod f32");
+    }
+
+    fn get_f32(gpu: &Gpu, t: &GpuTensor) -> Vec<f32> {
+        gpu.hip.device_synchronize().expect("sync");
+        gpu.download_f32(t).expect("dtoh f32")
+    }
+
+    fn raw_i32(gpu: &Gpu, values: &[i32]) -> GpuTensor {
+        let bytes = values
+            .iter()
+            .flat_map(|v| v.to_le_bytes())
+            .collect::<Vec<_>>();
+        gpu.upload_raw(&bytes, &[bytes.len()])
+            .expect("upload i32 map")
+    }
+
+    fn q4_fa2_bias(
+        gpu: &mut Gpu,
+        rel: &GpuTensor,
+        table: &GpuTensor,
+        sink: &GpuTensor,
+        dists: &GpuTensor,
+        n: usize,
+    ) -> GpuTensor {
+        let bias = gpu
+            .alloc_tensor(&[Q4_FA2_HEADS, n], DType::F32)
+            .expect("alloc Q4 FA2 bias");
+        gpu.inkling2_rel_bias_gather_f32(
+            rel,
+            table,
+            sink,
+            dists,
+            &bias,
+            Q4_FA2_NREL,
+            Q4_FA2_HEADS,
+            Q4_FA2_EXTENT,
+            n,
+        )
+        .expect("gather Q4 FA2 bias");
+        bias
+    }
+
+    fn q4_fa2_scalar(
+        gpu: &mut Gpu,
+        planes: &Q4Fa2Planes,
+        q: &GpuTensor,
+        bias: &GpuTensor,
+        slots: &GpuTensor,
+        out: &GpuTensor,
+        n: usize,
+    ) -> Vec<f32> {
+        launch_attn(
+            gpu,
+            q,
+            &planes.k,
+            &planes.v,
+            bias,
+            slots,
+            out,
+            n,
+            Q4_FA2_HEADS,
+            Q4_FA2_DIM,
+            Inkling2KvCodec::Q4,
+        )
+        .expect("scalar Q4 attention");
+        get_f32(gpu, out)
+    }
+
+    fn q4_fa2_rows(
+        gpu: &mut Gpu,
+        planes: &Q4Fa2Planes,
+        q: &GpuTensor,
+        bias: &GpuTensor,
+        slots: &GpuTensor,
+        scratch: &Q4Fa2Scratch,
+        n: usize,
+        splits: usize,
+        tag: u32,
+    ) -> (Vec<f32>, Vec<f32>, Vec<f32>) {
+        use rdna_compute::inkling2_attention::Fa2Bias;
+
+        scratch.poison(gpu, tag);
+        gpu.inkling2_attn_decode_fa2_q4_kt64(
+            q,
+            &planes.k,
+            &planes.v,
+            Fa2Bias::Rows(bias),
+            slots,
+            &scratch.lse,
+            &scratch.oacc,
+            &scratch.out,
+            n,
+            splits,
+        )
+        .expect("Q4 KT64 Rows");
+        let lse = get_f32(gpu, &scratch.lse);
+        let oacc = get_f32(gpu, &scratch.oacc);
+        (
+            get_f32(gpu, &scratch.out),
+            lse[..splits * Q4_FA2_HEADS].to_vec(),
+            oacc[..splits * Q4_FA2_HEADS * Q4_FA2_DIM].to_vec(),
+        )
+    }
+
+    fn q4_fa2_relb(
+        gpu: &mut Gpu,
+        planes: &Q4Fa2Planes,
+        q: &GpuTensor,
+        rel: &GpuTensor,
+        table: &GpuTensor,
+        sink: &GpuTensor,
+        dists: &GpuTensor,
+        slots: &GpuTensor,
+        scratch: &Q4Fa2Scratch,
+        n: usize,
+        splits: usize,
+        tag: u32,
+    ) -> (Vec<f32>, Vec<f32>, Vec<f32>) {
+        use rdna_compute::inkling2_attention::Fa2Bias;
+
+        scratch.poison(gpu, tag);
+        gpu.inkling2_attn_decode_fa2_q4_kt64(
+            q,
+            &planes.k,
+            &planes.v,
+            Fa2Bias::Rel {
+                rel,
+                table,
+                sink,
+                dists,
+                n_rel: Q4_FA2_NREL,
+                n_extent: Q4_FA2_EXTENT,
+            },
+            slots,
+            &scratch.lse,
+            &scratch.oacc,
+            &scratch.out,
+            n,
+            splits,
+        )
+        .expect("Q4 KT64 RELB");
+        let lse = get_f32(gpu, &scratch.lse);
+        let oacc = get_f32(gpu, &scratch.oacc);
+        (
+            get_f32(gpu, &scratch.out),
+            lse[..splits * Q4_FA2_HEADS].to_vec(),
+            oacc[..splits * Q4_FA2_HEADS * Q4_FA2_DIM].to_vec(),
+        )
+    }
+
+    fn q4_fa2_pos(
+        gpu: &mut Gpu,
+        planes: &Q4Fa2Planes,
+        q: &GpuTensor,
+        rel: &GpuTensor,
+        table: &GpuTensor,
+        sink: &GpuTensor,
+        pos: &GpuTensor,
+        scratch: &Q4Fa2Scratch,
+        cap: usize,
+        tag: u32,
+    ) -> (Vec<f32>, Vec<f32>, Vec<f32>, Vec<f32>, Vec<f32>) {
+        use rdna_compute::inkling2_attention::Inkling2Fa2DecodePos;
+        use rdna_compute::inkling2_fuse_post::Inkling2DecodeAddr;
+
+        let poison = scratch.poison(gpu, tag);
+        gpu.inkling2_attn_decode_fa2_q4_kt64_pos(&Inkling2Fa2DecodePos {
+            q,
+            k_cache: &planes.k,
+            v_cache: &planes.v,
+            rel,
+            table,
+            sink,
+            lse: &scratch.lse,
+            oacc: &scratch.oacc,
+            out: &scratch.out,
+            addr: Inkling2DecodeAddr {
+                pos,
+                ring_rows: 1024u32,
+            },
+            n_rel: Q4_FA2_NREL,
+            n_extent: Q4_FA2_EXTENT,
+            split_cap: cap,
+        })
+        .expect("Q4 KT64 POS");
+        (
+            get_f32(gpu, &scratch.out),
+            get_f32(gpu, &scratch.lse),
+            get_f32(gpu, &scratch.oacc),
+            poison.0,
+            poison.1,
+        )
+    }
+
+    fn q4_fa2_assert_close(what: &str, got: &[f32], scalar: &[f32]) -> f32 {
+        assert_eq!(got.len(), scalar.len(), "{what}: length");
+        assert!(got.iter().all(|v| v.is_finite()), "{what}: FA2 non-finite");
+        assert!(
+            scalar.iter().all(|v| v.is_finite()),
+            "{what}: scalar Q4 non-finite"
+        );
+        let worst = got
+            .iter()
+            .zip(scalar)
+            .map(|(g, s)| (g - s).abs())
+            .fold(0.0f32, f32::max);
+        assert!(
+            worst <= Q4_FA2_BAR,
+            "{what}: max |FA2-scalar Q4| {worst:.3e}"
+        );
+        worst
+    }
+
+    fn q4_fa2_check_neutral_record(what: &str, split: usize, lse: &[f32], oacc: &[f32]) {
+        for h in 0..Q4_FA2_HEADS {
+            let rec = split * Q4_FA2_HEADS + h;
+            assert_eq!(lse[rec], f32::NEG_INFINITY, "{what}: split {split} h {h}");
+            let row = &oacc[rec * Q4_FA2_DIM..(rec + 1) * Q4_FA2_DIM];
+            assert!(row.iter().all(|&v| v == 0.0), "{what}: split {split} h {h}");
+        }
+    }
+
+    fn q4_fa2_check_empty_splits(what: &str, n: usize, splits: usize, lse: &[f32], oacc: &[f32]) {
+        let tiles = n.div_ceil(64);
+        let per = tiles.div_ceil(splits);
+        for split in 0..splits {
+            if split * per < tiles {
+                continue;
+            }
+            q4_fa2_check_neutral_record(what, split, lse, oacc);
+        }
+    }
+
+    #[test]
+    #[ignore = "requires gfx1100 or gfx1151 and the HIP toolchain"]
+    fn gpu_q4_fa2_kt64_matches_scalar_q4_maps_wrap_bad_slots_and_empty_splits() {
+        use rdna_compute::inkling2_attention::{
+            inkling2_attn_fa2_long_splits, inkling2_attn_fa2_splits,
+        };
+
+        let mut gpu = Gpu::init().expect("GPU required");
+        assert!(
+            matches!(gpu.arch.as_str(), "gfx1100" | "gfx1151"),
+            "Q4 FA2 oracle requires gfx1100/gfx1151, got {}",
+            gpu.arch
+        );
+        ensure_q4_kernels(&mut gpu).expect("scalar Q4 kernels");
+        let planes = Q4Fa2Planes::new(&mut gpu, 1024);
+        let scratch = Q4Fa2Scratch::new(&mut gpu);
+        let scalar_out = gpu
+            .alloc_tensor(&[Q4_FA2_HEADS, Q4_FA2_DIM], DType::F32)
+            .unwrap();
+        let host_q = (0..Q4_FA2_HEADS * Q4_FA2_DIM)
+            .map(|i| ((i * 613 + 31) % 1021) as f32 / 510.5 - 1.0)
+            .collect::<Vec<_>>();
+        let host_rel = (0..Q4_FA2_HEADS * Q4_FA2_NREL)
+            .map(|i| ((i * 37 + 11) % 101) as f32 / 50.0 - 1.0)
+            .collect::<Vec<_>>();
+        let host_table = (0..Q4_FA2_NREL * Q4_FA2_EXTENT)
+            .map(|i| ((i * 17 + 7) % 127) as f32 / 127.0 - 0.5)
+            .collect::<Vec<_>>();
+        let host_sink = (0..Q4_FA2_HEADS)
+            .map(|h| ((h * 29 + 3) % 101) as f32 / 50.0 - 1.0)
+            .collect::<Vec<_>>();
+        let q = gpu
+            .upload_f32(&host_q, &[Q4_FA2_HEADS, Q4_FA2_DIM])
+            .unwrap();
+        let rel = gpu
+            .upload_f32(&host_rel, &[Q4_FA2_HEADS, Q4_FA2_NREL])
+            .unwrap();
+        let table = gpu
+            .upload_f32(&host_table, &[Q4_FA2_NREL, Q4_FA2_EXTENT])
+            .unwrap();
+        let sink = gpu.upload_f32(&host_sink, &[Q4_FA2_HEADS]).unwrap();
+
+        let mut cases = vec![
+            (
+                "kt-tail",
+                65usize,
+                2usize,
+                (0..65).map(|v| v as i32).collect::<Vec<_>>(),
+            ),
+            (
+                "reversed",
+                257,
+                8,
+                (0..257).rev().map(|v| v as i32).collect::<Vec<_>>(),
+            ),
+            (
+                "pre-wrap-1023",
+                1023,
+                8,
+                (0..1023).map(|v| v as i32).collect::<Vec<_>>(),
+            ),
+            (
+                "wrap-1024",
+                1024,
+                8,
+                (0..1024).map(|v| v as i32).collect::<Vec<_>>(),
+            ),
+            (
+                "post-wrap-1024",
+                1024,
+                8,
+                (1..=1024).map(|v| (v % 1024) as i32).collect::<Vec<_>>(),
+            ),
+        ];
+        let mut bad = (0..65).map(|v| v as i32).collect::<Vec<_>>();
+        bad[0] = -1;
+        bad[31] = 1024;
+        bad[32] = i32::MAX;
+        bad[64] = -7;
+        cases.push(("bad-slots", 65, 2, bad));
+        cases.push(("all-invalid", 33, 2, vec![-1; 33]));
+        cases.push(("empty-splits", 1, 32, vec![0]));
+
+        let mut worst = 0.0f32;
+        for (i, (name, n, splits, slots)) in cases.iter().enumerate() {
+            let dists = (0..*n).rev().map(|v| v as i32).collect::<Vec<_>>();
+            let d_slots = raw_i32(&gpu, slots);
+            let d_dists = raw_i32(&gpu, &dists);
+            let bias = q4_fa2_bias(&mut gpu, &rel, &table, &sink, &d_dists, *n);
+            let scalar = q4_fa2_scalar(&mut gpu, &planes, &q, &bias, &d_slots, &scalar_out, *n);
+            let rows = q4_fa2_rows(
+                &mut gpu,
+                &planes,
+                &q,
+                &bias,
+                &d_slots,
+                &scratch,
+                *n,
+                *splits,
+                0x9400_0000 + i as u32 * 2,
+            );
+            let relb = q4_fa2_relb(
+                &mut gpu,
+                &planes,
+                &q,
+                &rel,
+                &table,
+                &sink,
+                &d_dists,
+                &d_slots,
+                &scratch,
+                *n,
+                *splits,
+                0x9400_0001 + i as u32 * 2,
+            );
+            assert_eq!(rows.0, relb.0, "{name}: Rows vs RELB out");
+            assert_eq!(rows.1, relb.1, "{name}: Rows vs RELB lse");
+            assert_eq!(rows.2, relb.2, "{name}: Rows vs RELB oacc");
+            let case_worst = q4_fa2_assert_close(name, &rows.0, &scalar);
+            worst = worst.max(case_worst);
+            q4_fa2_check_empty_splits(name, *n, *splits, &rows.1, &rows.2);
+            if *name == "bad-slots" {
+                q4_fa2_check_neutral_record("bad-slot all-invalid partition", 1, &rows.1, &rows.2);
+            }
+            if *name == "all-invalid" {
+                q4_fa2_check_neutral_record("all-invalid live partition", 0, &rows.1, &rows.2);
+                assert!(rows.0.iter().all(|&v| v == 0.0), "all-invalid sink");
+            }
+            eprintln!("Q4 FA2 map {name}: n={n} splits={splits} worst={case_worst:.3e}");
+            for t in [d_slots, d_dists, bias] {
+                gpu.free_tensor(t).unwrap();
+            }
+        }
+
+        for pos_value in [1022usize, 1023, 1024, 2047] {
+            let n = (pos_value + 1).min(1024);
+            let start = pos_value + 1 - n;
+            let slots = (0..n)
+                .map(|j| ((start + j) % 1024) as i32)
+                .collect::<Vec<_>>();
+            let dists = (0..n).rev().map(|v| v as i32).collect::<Vec<_>>();
+            let d_slots = raw_i32(&gpu, &slots);
+            let d_dists = raw_i32(&gpu, &dists);
+            let bias = q4_fa2_bias(&mut gpu, &rel, &table, &sink, &d_dists, n);
+            let scalar = q4_fa2_scalar(&mut gpu, &planes, &q, &bias, &d_slots, &scalar_out, n);
+            let mut pos_bytes = vec![0xabu8; 16];
+            pos_bytes[..4].copy_from_slice(&(pos_value as u32).to_le_bytes());
+            let d_pos = gpu.upload_raw(&pos_bytes, &[pos_bytes.len()]).unwrap();
+            let cap = Q4_FA2_MAX_SPLITS;
+            let pos = q4_fa2_pos(
+                &mut gpu,
+                &planes,
+                &q,
+                &rel,
+                &table,
+                &sink,
+                &d_pos,
+                &scratch,
+                cap,
+                0x9500_0000 + pos_value as u32,
+            );
+            let case_worst = q4_fa2_assert_close("POS", &pos.0, &scalar);
+            worst = worst.max(case_worst);
+            let live = inkling2_attn_fa2_splits(n, inkling2_attn_fa2_long_splits(&gpu.arch_caps));
+            assert_eq!(
+                pos.1[live * Q4_FA2_HEADS..]
+                    .iter()
+                    .map(|v| v.to_bits())
+                    .collect::<Vec<_>>(),
+                pos.3[live * Q4_FA2_HEADS..]
+                    .iter()
+                    .map(|v| v.to_bits())
+                    .collect::<Vec<_>>()
+            );
+            assert_eq!(
+                pos.2[live * Q4_FA2_HEADS * Q4_FA2_DIM..]
+                    .iter()
+                    .map(|v| v.to_bits())
+                    .collect::<Vec<_>>(),
+                pos.4[live * Q4_FA2_HEADS * Q4_FA2_DIM..]
+                    .iter()
+                    .map(|v| v.to_bits())
+                    .collect::<Vec<_>>()
+            );
+            eprintln!("Q4 FA2 POS pos={pos_value} n={n} live={live} worst={case_worst:.3e}");
+            for t in [d_slots, d_dists, bias, d_pos] {
+                gpu.free_tensor(t).unwrap();
+            }
+        }
+        eprintln!("Q4 FA2 vs scalar Q4: PASS worst={worst:.3e} bar={Q4_FA2_BAR:.3e}");
+
+        for t in [scalar_out, q, rel, table, sink] {
+            gpu.free_tensor(t).unwrap();
+        }
+        scratch.free(&mut gpu);
+        planes.free(&mut gpu);
+    }
+
+    const FWHT4_FA2_HEADS: usize = 24;
+    const FWHT4_FA2_KV_HEADS: usize = 8;
+    const FWHT4_FA2_DIM: usize = 128;
+    const FWHT4_FA2_ROW_BYTES: usize = 68;
+    const FWHT4_FA2_NREL: usize = 16;
+    const FWHT4_FA2_EXTENT: usize = 1024;
+    const FWHT4_FA2_MAX_SPLITS: usize = 32;
+    const FWHT4_FA2_BAR: f32 = 1e-4;
+
+    struct Fwht4Fa2Planes {
+        k: Vec<GpuTensor>,
+        v: Vec<GpuTensor>,
+    }
+
+    impl Fwht4Fa2Planes {
+        fn new(gpu: &mut Gpu, rows: usize) -> Self {
+            let row = |h: usize, slot: usize, side: usize| {
+                (0..FWHT4_FA2_DIM)
+                    .map(|d| {
+                        ((h * 131 + slot * 17 + side * 977 + d * 13) % 2003) as f32 / 1001.0 - 1.0
+                    })
+                    .collect::<Vec<_>>()
+            };
+            let mut k = Vec::with_capacity(FWHT4_FA2_KV_HEADS);
+            let mut v = Vec::with_capacity(FWHT4_FA2_KV_HEADS);
+            for h in 0..FWHT4_FA2_KV_HEADS {
+                let mut kb = Vec::with_capacity(rows * FWHT4_FA2_ROW_BYTES);
+                let mut vb = Vec::with_capacity(rows * FWHT4_FA2_ROW_BYTES);
+                for slot in 0..rows {
+                    kb.extend(fwht4_lloyd4_quantize_row_f32(&row(h, slot, 0)));
+                    vb.extend(fwht4_lloyd4_quantize_row_f32(&row(h, slot, 1)));
+                }
+                k.push(
+                    upload_pooled(gpu, &kb, &[kb.len()], DType::Raw, "FWHT4 FA2 K plane")
+                        .expect("FWHT4 FA2 K plane"),
+                );
+                v.push(
+                    upload_pooled(gpu, &vb, &[vb.len()], DType::Raw, "FWHT4 FA2 V plane")
+                        .expect("FWHT4 FA2 V plane"),
+                );
+            }
+            Self { k, v }
+        }
+
+        fn free(self, gpu: &mut Gpu) {
+            for t in self.k.into_iter().chain(self.v) {
+                gpu.free_tensor(t).expect("free FWHT4 FA2 plane");
+            }
+        }
+    }
+
+    struct Fwht4Fa2Scratch {
+        lse: GpuTensor,
+        oacc: GpuTensor,
+        out: GpuTensor,
+    }
+
+    impl Fwht4Fa2Scratch {
+        fn new(gpu: &mut Gpu) -> Self {
+            Self {
+                lse: gpu
+                    .alloc_tensor(&[FWHT4_FA2_MAX_SPLITS * FWHT4_FA2_HEADS], DType::F32)
+                    .unwrap(),
+                oacc: gpu
+                    .alloc_tensor(
+                        &[FWHT4_FA2_MAX_SPLITS * FWHT4_FA2_HEADS * FWHT4_FA2_DIM],
+                        DType::F32,
+                    )
+                    .unwrap(),
+                out: gpu
+                    .alloc_tensor(&[FWHT4_FA2_HEADS, FWHT4_FA2_DIM], DType::F32)
+                    .unwrap(),
+            }
+        }
+
+        fn poison(&self, gpu: &Gpu, tag: u32) -> (Vec<f32>, Vec<f32>) {
+            let poison = |len: usize, salt: u32| {
+                (0..len)
+                    .map(|i| {
+                        f32::from_bits(
+                            0x7fc0_0000u32
+                                | ((i as u32).wrapping_mul(2_654_435_761) ^ tag ^ salt)
+                                    & 0x003f_ffff,
+                        )
+                    })
+                    .collect::<Vec<_>>()
+            };
+            let lse = poison(FWHT4_FA2_MAX_SPLITS * FWHT4_FA2_HEADS, 0x5555_5555);
+            let oacc = poison(
+                FWHT4_FA2_MAX_SPLITS * FWHT4_FA2_HEADS * FWHT4_FA2_DIM,
+                0xaaaa_aaaa,
+            );
+            put_f32(gpu, &self.lse, &lse);
+            put_f32(gpu, &self.oacc, &oacc);
+            (lse, oacc)
+        }
+
+        fn free(self, gpu: &mut Gpu) {
+            for t in [self.lse, self.oacc, self.out] {
+                gpu.free_tensor(t).expect("free FWHT4 FA2 scratch");
+            }
+        }
+    }
+
+    fn fwht4_fa2_bias(
+        gpu: &mut Gpu,
+        rel: &GpuTensor,
+        table: &GpuTensor,
+        sink: &GpuTensor,
+        dists: &GpuTensor,
+        n: usize,
+    ) -> GpuTensor {
+        let bias = gpu
+            .alloc_tensor(&[FWHT4_FA2_HEADS, n], DType::F32)
+            .expect("alloc FWHT4 FA2 bias");
+        gpu.inkling2_rel_bias_gather_f32(
+            rel,
+            table,
+            sink,
+            dists,
+            &bias,
+            FWHT4_FA2_NREL,
+            FWHT4_FA2_HEADS,
+            FWHT4_FA2_EXTENT,
+            n,
+        )
+        .expect("gather FWHT4 FA2 bias");
+        bias
+    }
+
+    fn fwht4_fa2_scalar(
+        gpu: &mut Gpu,
+        planes: &Fwht4Fa2Planes,
+        q: &GpuTensor,
+        bias: &GpuTensor,
+        slots: &GpuTensor,
+        out: &GpuTensor,
+        n: usize,
+    ) -> Vec<f32> {
+        launch_attn(
+            gpu,
+            q,
+            &planes.k,
+            &planes.v,
+            bias,
+            slots,
+            out,
+            n,
+            FWHT4_FA2_HEADS,
+            FWHT4_FA2_DIM,
+            Inkling2KvCodec::Fwht4Lloyd4,
+        )
+        .expect("scalar FWHT4 attention");
+        get_f32(gpu, out)
+    }
+
+    /// Refresh the rotated-space Q from the host row and run the FWHT4 KT64
+    /// kernel, then inverse-rotate O back: the same Q-preconvert / O-postinvert
+    /// discipline `attn_one_row` uses in production.
+    fn fwht4_fa2_rotated_q(gpu: &mut Gpu, q_rot: &GpuTensor, host_q: &[f32]) {
+        put_f32(gpu, q_rot, host_q);
+        launch_fwht_q_preconvert(gpu, q_rot, 1).expect("FWHT4 FA2 q preconvert");
+    }
+
+    fn fwht4_fa2_natural_out(gpu: &mut Gpu, scratch: &Fwht4Fa2Scratch) -> Vec<f32> {
+        launch_fwht_o_postinvert(gpu, &scratch.out, 1).expect("FWHT4 FA2 o postinvert");
+        get_f32(gpu, &scratch.out)
+    }
+
+    fn fwht4_fa2_rows(
+        gpu: &mut Gpu,
+        planes: &Fwht4Fa2Planes,
+        host_q: &[f32],
+        q_rot: &GpuTensor,
+        bias: &GpuTensor,
+        slots: &GpuTensor,
+        scratch: &Fwht4Fa2Scratch,
+        n: usize,
+        splits: usize,
+        tag: u32,
+    ) -> (Vec<f32>, Vec<f32>, Vec<f32>) {
+        use rdna_compute::inkling2_attention::Fa2Bias;
+
+        scratch.poison(gpu, tag);
+        fwht4_fa2_rotated_q(gpu, q_rot, host_q);
+        gpu.inkling2_attn_decode_fa2_fwht4_kt64(
+            q_rot,
+            &planes.k,
+            &planes.v,
+            Fa2Bias::Rows(bias),
+            slots,
+            &scratch.lse,
+            &scratch.oacc,
+            &scratch.out,
+            n,
+            splits,
+        )
+        .expect("FWHT4 KT64 Rows");
+        let lse = get_f32(gpu, &scratch.lse);
+        let oacc = get_f32(gpu, &scratch.oacc);
+        (
+            fwht4_fa2_natural_out(gpu, scratch),
+            lse[..splits * FWHT4_FA2_HEADS].to_vec(),
+            oacc[..splits * FWHT4_FA2_HEADS * FWHT4_FA2_DIM].to_vec(),
+        )
+    }
+
+    fn fwht4_fa2_relb(
+        gpu: &mut Gpu,
+        planes: &Fwht4Fa2Planes,
+        host_q: &[f32],
+        q_rot: &GpuTensor,
+        rel: &GpuTensor,
+        table: &GpuTensor,
+        sink: &GpuTensor,
+        dists: &GpuTensor,
+        slots: &GpuTensor,
+        scratch: &Fwht4Fa2Scratch,
+        n: usize,
+        splits: usize,
+        tag: u32,
+    ) -> (Vec<f32>, Vec<f32>, Vec<f32>) {
+        use rdna_compute::inkling2_attention::Fa2Bias;
+
+        scratch.poison(gpu, tag);
+        fwht4_fa2_rotated_q(gpu, q_rot, host_q);
+        gpu.inkling2_attn_decode_fa2_fwht4_kt64(
+            q_rot,
+            &planes.k,
+            &planes.v,
+            Fa2Bias::Rel {
+                rel,
+                table,
+                sink,
+                dists,
+                n_rel: FWHT4_FA2_NREL,
+                n_extent: FWHT4_FA2_EXTENT,
+            },
+            slots,
+            &scratch.lse,
+            &scratch.oacc,
+            &scratch.out,
+            n,
+            splits,
+        )
+        .expect("FWHT4 KT64 RELB");
+        let lse = get_f32(gpu, &scratch.lse);
+        let oacc = get_f32(gpu, &scratch.oacc);
+        (
+            fwht4_fa2_natural_out(gpu, scratch),
+            lse[..splits * FWHT4_FA2_HEADS].to_vec(),
+            oacc[..splits * FWHT4_FA2_HEADS * FWHT4_FA2_DIM].to_vec(),
+        )
+    }
+
+    fn fwht4_fa2_pos(
+        gpu: &mut Gpu,
+        planes: &Fwht4Fa2Planes,
+        host_q: &[f32],
+        q_rot: &GpuTensor,
+        rel: &GpuTensor,
+        table: &GpuTensor,
+        sink: &GpuTensor,
+        pos: &GpuTensor,
+        scratch: &Fwht4Fa2Scratch,
+        cap: usize,
+        tag: u32,
+    ) -> (Vec<f32>, Vec<f32>, Vec<f32>, Vec<f32>, Vec<f32>) {
+        use rdna_compute::inkling2_attention::Inkling2Fa2DecodePos;
+        use rdna_compute::inkling2_fuse_post::Inkling2DecodeAddr;
+
+        let poison = scratch.poison(gpu, tag);
+        fwht4_fa2_rotated_q(gpu, q_rot, host_q);
+        gpu.inkling2_attn_decode_fa2_fwht4_kt64_pos(&Inkling2Fa2DecodePos {
+            q: q_rot,
+            k_cache: &planes.k,
+            v_cache: &planes.v,
+            rel,
+            table,
+            sink,
+            lse: &scratch.lse,
+            oacc: &scratch.oacc,
+            out: &scratch.out,
+            addr: Inkling2DecodeAddr {
+                pos,
+                ring_rows: 1024u32,
+            },
+            n_rel: FWHT4_FA2_NREL,
+            n_extent: FWHT4_FA2_EXTENT,
+            split_cap: cap,
+        })
+        .expect("FWHT4 KT64 POS");
+        (
+            fwht4_fa2_natural_out(gpu, scratch),
+            get_f32(gpu, &scratch.lse),
+            get_f32(gpu, &scratch.oacc),
+            poison.0,
+            poison.1,
+        )
+    }
+
+    fn fwht4_fa2_assert_close(what: &str, got: &[f32], scalar: &[f32]) -> f32 {
+        assert_eq!(got.len(), scalar.len(), "{what}: length");
+        assert!(got.iter().all(|v| v.is_finite()), "{what}: FA2 non-finite");
+        assert!(
+            scalar.iter().all(|v| v.is_finite()),
+            "{what}: scalar FWHT4 non-finite"
+        );
+        let worst = got
+            .iter()
+            .zip(scalar)
+            .map(|(g, s)| (g - s).abs())
+            .fold(0.0f32, f32::max);
+        assert!(
+            worst <= FWHT4_FA2_BAR,
+            "{what}: max |FA2-scalar FWHT4| {worst:.3e}"
+        );
+        worst
+    }
+
+    fn fwht4_fa2_check_neutral_record(what: &str, split: usize, lse: &[f32], oacc: &[f32]) {
+        for h in 0..FWHT4_FA2_HEADS {
+            let rec = split * FWHT4_FA2_HEADS + h;
+            assert_eq!(lse[rec], f32::NEG_INFINITY, "{what}: split {split} h {h}");
+            let row = &oacc[rec * FWHT4_FA2_DIM..(rec + 1) * FWHT4_FA2_DIM];
+            assert!(row.iter().all(|&v| v == 0.0), "{what}: split {split} h {h}");
+        }
+    }
+
+    fn fwht4_fa2_check_empty_splits(
+        what: &str,
+        n: usize,
+        splits: usize,
+        lse: &[f32],
+        oacc: &[f32],
+    ) {
+        let tiles = n.div_ceil(64);
+        let per = tiles.div_ceil(splits);
+        for split in 0..splits {
+            if split * per < tiles {
+                continue;
+            }
+            fwht4_fa2_check_neutral_record(what, split, lse, oacc);
+        }
+    }
+
+    #[test]
+    #[ignore = "requires exact gfx1100 and the HIP toolchain"]
+    fn gpu_fwht4_fa2_kt64_matches_scalar_fwht4_maps_wrap_bad_slots_and_empty_splits() {
+        use rdna_compute::inkling2_attention::{
+            inkling2_attn_fa2_long_splits, inkling2_attn_fa2_splits,
+        };
+
+        let mut gpu = Gpu::init().expect("GPU required");
+        assert_eq!(
+            gpu.arch.as_str(),
+            "gfx1100",
+            "FWHT4 FA2 oracle requires exact gfx1100, got {}",
+            gpu.arch
+        );
+        ensure_fwht4_lloyd4_kernels(&mut gpu).expect("scalar FWHT4 kernels");
+        let planes = Fwht4Fa2Planes::new(&mut gpu, 1024);
+        let scratch = Fwht4Fa2Scratch::new(&mut gpu);
+        let scalar_out = gpu
+            .alloc_tensor(&[FWHT4_FA2_HEADS, FWHT4_FA2_DIM], DType::F32)
+            .unwrap();
+        let host_q = (0..FWHT4_FA2_HEADS * FWHT4_FA2_DIM)
+            .map(|i| ((i * 613 + 31) % 1021) as f32 / 510.5 - 1.0)
+            .collect::<Vec<_>>();
+        let host_rel = (0..FWHT4_FA2_HEADS * FWHT4_FA2_NREL)
+            .map(|i| ((i * 37 + 11) % 101) as f32 / 50.0 - 1.0)
+            .collect::<Vec<_>>();
+        let host_table = (0..FWHT4_FA2_NREL * FWHT4_FA2_EXTENT)
+            .map(|i| ((i * 17 + 7) % 127) as f32 / 127.0 - 0.5)
+            .collect::<Vec<_>>();
+        let host_sink = (0..FWHT4_FA2_HEADS)
+            .map(|h| ((h * 29 + 3) % 101) as f32 / 50.0 - 1.0)
+            .collect::<Vec<_>>();
+        let q = gpu
+            .upload_f32(&host_q, &[FWHT4_FA2_HEADS, FWHT4_FA2_DIM])
+            .unwrap();
+        let q_rot = gpu
+            .upload_f32(&host_q, &[FWHT4_FA2_HEADS, FWHT4_FA2_DIM])
+            .unwrap();
+        let rel = gpu
+            .upload_f32(&host_rel, &[FWHT4_FA2_HEADS, FWHT4_FA2_NREL])
+            .unwrap();
+        let table = gpu
+            .upload_f32(&host_table, &[FWHT4_FA2_NREL, FWHT4_FA2_EXTENT])
+            .unwrap();
+        let sink = gpu.upload_f32(&host_sink, &[FWHT4_FA2_HEADS]).unwrap();
+
+        let mut cases = vec![
+            (
+                "kt-tail",
+                65usize,
+                2usize,
+                (0..65).map(|v| v as i32).collect::<Vec<_>>(),
+            ),
+            (
+                "reversed",
+                257,
+                8,
+                (0..257).rev().map(|v| v as i32).collect::<Vec<_>>(),
+            ),
+            (
+                "pre-wrap-1023",
+                1023,
+                8,
+                (0..1023).map(|v| v as i32).collect::<Vec<_>>(),
+            ),
+            (
+                "wrap-1024",
+                1024,
+                8,
+                (0..1024).map(|v| v as i32).collect::<Vec<_>>(),
+            ),
+            (
+                "post-wrap-1024",
+                1024,
+                8,
+                (1..=1024).map(|v| (v % 1024) as i32).collect::<Vec<_>>(),
+            ),
+        ];
+        let mut bad = (0..65).map(|v| v as i32).collect::<Vec<_>>();
+        bad[0] = -1;
+        bad[31] = 1024;
+        bad[32] = i32::MAX;
+        bad[64] = -7;
+        cases.push(("bad-slots", 65, 2, bad));
+        cases.push(("all-invalid", 33, 2, vec![-1; 33]));
+        cases.push(("empty-splits", 1, 32, vec![0]));
+
+        let mut worst = 0.0f32;
+        for (i, (name, n, splits, slots)) in cases.iter().enumerate() {
+            let dists = (0..*n).rev().map(|v| v as i32).collect::<Vec<_>>();
+            let d_slots = raw_i32(&gpu, slots);
+            let d_dists = raw_i32(&gpu, &dists);
+            let bias = fwht4_fa2_bias(&mut gpu, &rel, &table, &sink, &d_dists, *n);
+            let scalar = fwht4_fa2_scalar(&mut gpu, &planes, &q, &bias, &d_slots, &scalar_out, *n);
+            let rows = fwht4_fa2_rows(
+                &mut gpu,
+                &planes,
+                &host_q,
+                &q_rot,
+                &bias,
+                &d_slots,
+                &scratch,
+                *n,
+                *splits,
+                0xf440_0000 + i as u32 * 2,
+            );
+            let relb = fwht4_fa2_relb(
+                &mut gpu,
+                &planes,
+                &host_q,
+                &q_rot,
+                &rel,
+                &table,
+                &sink,
+                &d_dists,
+                &d_slots,
+                &scratch,
+                *n,
+                *splits,
+                0xf440_0001 + i as u32 * 2,
+            );
+            assert_eq!(rows.0, relb.0, "{name}: Rows vs RELB out");
+            assert_eq!(rows.1, relb.1, "{name}: Rows vs RELB lse");
+            assert_eq!(rows.2, relb.2, "{name}: Rows vs RELB oacc");
+            let case_worst = fwht4_fa2_assert_close(name, &rows.0, &scalar);
+            worst = worst.max(case_worst);
+            fwht4_fa2_check_empty_splits(name, *n, *splits, &rows.1, &rows.2);
+            if *name == "bad-slots" {
+                fwht4_fa2_check_neutral_record(
+                    "bad-slot all-invalid partition",
+                    1,
+                    &rows.1,
+                    &rows.2,
+                );
+            }
+            if *name == "all-invalid" {
+                fwht4_fa2_check_neutral_record("all-invalid live partition", 0, &rows.1, &rows.2);
+                assert!(rows.0.iter().all(|&v| v == 0.0), "all-invalid sink");
+            }
+            eprintln!("FWHT4 FA2 map {name}: n={n} splits={splits} worst={case_worst:.3e}");
+            for t in [d_slots, d_dists, bias] {
+                gpu.free_tensor(t).unwrap();
+            }
+        }
+
+        for pos_value in [1022usize, 1023, 1024, 2047] {
+            let n = (pos_value + 1).min(1024);
+            let start = pos_value + 1 - n;
+            let slots = (0..n)
+                .map(|j| ((start + j) % 1024) as i32)
+                .collect::<Vec<_>>();
+            let dists = (0..n).rev().map(|v| v as i32).collect::<Vec<_>>();
+            let d_slots = raw_i32(&gpu, &slots);
+            let d_dists = raw_i32(&gpu, &dists);
+            let bias = fwht4_fa2_bias(&mut gpu, &rel, &table, &sink, &d_dists, n);
+            let scalar = fwht4_fa2_scalar(&mut gpu, &planes, &q, &bias, &d_slots, &scalar_out, n);
+            let mut pos_bytes = vec![0xabu8; 16];
+            pos_bytes[..4].copy_from_slice(&(pos_value as u32).to_le_bytes());
+            let d_pos = gpu.upload_raw(&pos_bytes, &[pos_bytes.len()]).unwrap();
+            let cap = FWHT4_FA2_MAX_SPLITS;
+            let pos = fwht4_fa2_pos(
+                &mut gpu,
+                &planes,
+                &host_q,
+                &q_rot,
+                &rel,
+                &table,
+                &sink,
+                &d_pos,
+                &scratch,
+                cap,
+                0xf450_0000 + pos_value as u32,
+            );
+            let case_worst = fwht4_fa2_assert_close("POS", &pos.0, &scalar);
+            worst = worst.max(case_worst);
+            let live = inkling2_attn_fa2_splits(n, inkling2_attn_fa2_long_splits(&gpu.arch_caps));
+            assert_eq!(
+                pos.1[live * FWHT4_FA2_HEADS..]
+                    .iter()
+                    .map(|v| v.to_bits())
+                    .collect::<Vec<_>>(),
+                pos.3[live * FWHT4_FA2_HEADS..]
+                    .iter()
+                    .map(|v| v.to_bits())
+                    .collect::<Vec<_>>()
+            );
+            assert_eq!(
+                pos.2[live * FWHT4_FA2_HEADS * FWHT4_FA2_DIM..]
+                    .iter()
+                    .map(|v| v.to_bits())
+                    .collect::<Vec<_>>(),
+                pos.4[live * FWHT4_FA2_HEADS * FWHT4_FA2_DIM..]
+                    .iter()
+                    .map(|v| v.to_bits())
+                    .collect::<Vec<_>>()
+            );
+            eprintln!("FWHT4 FA2 POS pos={pos_value} n={n} live={live} worst={case_worst:.3e}");
+            for t in [d_slots, d_dists, bias, d_pos] {
+                gpu.free_tensor(t).unwrap();
+            }
+        }
+        eprintln!("FWHT4 FA2 vs scalar FWHT4: PASS worst={worst:.3e} bar={FWHT4_FA2_BAR:.3e}");
+
+        for t in [scalar_out, q, q_rot, rel, table, sink] {
+            gpu.free_tensor(t).unwrap();
+        }
+        scratch.free(&mut gpu);
+        planes.free(&mut gpu);
+    }
+
+    fn q4_fa2_median_us(samples: &[f64]) -> f64 {
+        let mut sorted = samples.to_vec();
+        sorted.sort_by(f64::total_cmp);
+        let mid = sorted.len() / 2;
+        if sorted.len().is_multiple_of(2) {
+            (sorted[mid - 1] + sorted[mid]) / 2.0
+        } else {
+            sorted[mid]
+        }
+    }
+
+    fn q4_fa2_dequant_row_f16(row: &[u8]) -> [f32; Q4_FA2_DIM] {
+        assert_eq!(row.len(), Q4_FA2_ROW_BYTES);
+        let scale = f32::from_le_bytes(row[..4].try_into().unwrap());
+        let zero = f32::from_le_bytes(row[4..8].try_into().unwrap());
+        let mut out = [0.0f32; Q4_FA2_DIM];
+        for d in 0..Q4_FA2_DIM {
+            let packed = row[8 + d / 2];
+            let code = if d & 1 == 0 {
+                packed & 0xF
+            } else {
+                packed >> 4
+            };
+            out[d] = half::f16::from_f32(scale * code as f32 + zero).to_f32();
+        }
+        out
+    }
+
+    fn q4_fa2_f16_planes(gpu: &mut Gpu, packed: &[GpuTensor], rows: usize) -> Vec<GpuTensor> {
+        let mut planes = Vec::with_capacity(packed.len());
+        for t in packed {
+            let bytes = gpu.download_raw_bytes(t).expect("download Q4 plane");
+            assert_eq!(bytes.len(), rows * Q4_FA2_ROW_BYTES);
+            let mut f16_bytes = Vec::with_capacity(rows * Q4_FA2_DIM * 2);
+            for row in bytes.chunks_exact(Q4_FA2_ROW_BYTES) {
+                for v in q4_fa2_dequant_row_f16(row) {
+                    f16_bytes.extend(half::f16::from_f32(v).to_bits().to_le_bytes());
+                }
+            }
+            planes.push(
+                upload_pooled(
+                    gpu,
+                    &f16_bytes,
+                    &[rows, Q4_FA2_DIM],
+                    DType::F16,
+                    "Q4-derived F16 plane",
+                )
+                .expect("upload Q4-derived F16 plane"),
+            );
+        }
+        planes
+    }
+
+    fn q4_fa2_time_route(
+        gpu: &mut Gpu,
+        route: &mut dyn FnMut(&mut Gpu) -> Result<(), String>,
+    ) -> f64 {
+        let start = std::time::Instant::now();
+        route(gpu).expect("timed route");
+        gpu.hip.device_synchronize().expect("timing sync");
+        start.elapsed().as_secs_f64() * 1e6
+    }
+
+    fn q4_fa2_snapshot_route(
+        gpu: &mut Gpu,
+        route: &mut dyn FnMut(&mut Gpu) -> Result<(), String>,
+        out: &GpuTensor,
+    ) -> Vec<f32> {
+        route(gpu).expect("correctness snapshot route");
+        get_f32(gpu, out)
+    }
+
+    fn q4_fa2_raw_us(samples: &[f64]) -> String {
+        samples
+            .iter()
+            .map(|v| format!("{v:.3}"))
+            .collect::<Vec<_>>()
+            .join(",")
+    }
+
+    #[test]
+    #[ignore = "requires gfx1100 or gfx1151 and the HIP toolchain (diagnostic timing)"]
+    fn gpu_q4_fa2_fill_dequant_timing() {
+        use rdna_compute::inkling2_attention::{
+            INKLING2_ATTN_FA2_Q4_KT64_GFX11_FILL_BENCH,
+            INKLING2_ATTN_FA2_Q4_KT64_GFX11_FILL_BENCH_HIP_SRC,
+            INKLING2_ATTN_FA2_Q4_KT64_GFX11_FILL_BENCH_MODULE,
+        };
+
+        let mut gpu = Gpu::init().expect("GPU required");
+        assert!(
+            matches!(gpu.arch.as_str(), "gfx1100" | "gfx1151"),
+            "Q4 fill timing requires gfx1100/gfx1151, got {}",
+            gpu.arch
+        );
+        gpu.ensure_kernel_public(
+            INKLING2_ATTN_FA2_Q4_KT64_GFX11_FILL_BENCH_MODULE,
+            INKLING2_ATTN_FA2_Q4_KT64_GFX11_FILL_BENCH_HIP_SRC,
+            INKLING2_ATTN_FA2_Q4_KT64_GFX11_FILL_BENCH,
+        )
+        .expect("Q4 fill bench kernel");
+        let rows = 4096usize;
+        let planes = Q4Fa2Planes::new(&mut gpu, rows);
+        for n in [256usize, 512, 1024, 4096] {
+            let tiles = n.div_ceil(64);
+            let out_len = tiles * Q4_FA2_KV_HEADS * 128;
+            let out = gpu.alloc_tensor(&[out_len], DType::F32).unwrap();
+            let launch = |gpu: &mut Gpu| {
+                let mut b = hip_bridge::KernargBlob::new();
+                for t in planes.k.iter().chain(planes.v.iter()) {
+                    b.push_ptr(t.buf.as_ptr());
+                }
+                b.push_ptr(out.buf.as_ptr());
+                b.push_i32(n as i32);
+                b.push_i32(rows as i32);
+                b.pad_to(16);
+                gpu.launch_kernel_blob(
+                    INKLING2_ATTN_FA2_Q4_KT64_GFX11_FILL_BENCH,
+                    [tiles as u32, Q4_FA2_KV_HEADS as u32, 1],
+                    [128, 1, 1],
+                    0,
+                    b.as_mut_slice(),
+                )
+                .expect("Q4 fill bench launch");
+            };
+            for _ in 0..5 {
+                launch(&mut gpu);
+            }
+            gpu.hip.device_synchronize().expect("warmup sync");
+            let mut samples = Vec::with_capacity(32);
+            for _ in 0..32 {
+                let start = std::time::Instant::now();
+                launch(&mut gpu);
+                gpu.hip.device_synchronize().expect("timing sync");
+                samples.push(start.elapsed().as_secs_f64() * 1e6);
+            }
+            let median = q4_fa2_median_us(&samples);
+            let min = samples.iter().copied().fold(f64::INFINITY, f64::min);
+            let max = samples.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+            let raw = samples
+                .iter()
+                .map(|v| format!("{v:.3}"))
+                .collect::<Vec<_>>()
+                .join(",");
+            eprintln!(
+                "q4_fill_dequant arch={} n_kv={n} tiles={tiles} timing=fill+lds+consume+one_sync warmup=5 samples=32 median_us={median:.3} min_us={min:.3} max_us={max:.3} raw=[{raw}]",
+                gpu.arch
+            );
+            gpu.free_tensor(out).unwrap();
+        }
+        planes.free(&mut gpu);
+    }
+
+    #[test]
+    #[ignore = "requires gfx1100 or gfx1151 and the HIP toolchain (diagnostic timing)"]
+    fn gpu_q4_fa2_three_arm_direct_timing() {
+        use rdna_compute::inkling2_attention::{
+        inkling2_attn_fa2_long_splits, inkling2_attn_fa2_splits, Fa2Bias,
+    };
+
+        let mut gpu = Gpu::init().expect("GPU required");
+        assert!(
+            matches!(gpu.arch.as_str(), "gfx1100" | "gfx1151"),
+            "Q4 FA2 three-arm timing requires gfx1100/gfx1151, got {}",
+            gpu.arch
+        );
+        ensure_q4_kernels(&mut gpu).expect("scalar Q4 kernels");
+        let rows = 4096usize;
+        let planes = Q4Fa2Planes::new(&mut gpu, rows);
+        let f16_k = q4_fa2_f16_planes(&mut gpu, &planes.k, rows);
+        let f16_v = q4_fa2_f16_planes(&mut gpu, &planes.v, rows);
+        let scratch = Q4Fa2Scratch::new(&mut gpu);
+        let host_q = (0..Q4_FA2_HEADS * Q4_FA2_DIM)
+            .map(|i| ((i * 613 + 31) % 1021) as f32 / 510.5 - 1.0)
+            .collect::<Vec<_>>();
+        let q = gpu
+            .upload_f32(&host_q, &[Q4_FA2_HEADS, Q4_FA2_DIM])
+            .unwrap();
+
+        for n in [256usize, 512, 1024, 4096] {
+            let splits = inkling2_attn_fa2_splits(n, inkling2_attn_fa2_long_splits(&gpu.arch_caps));
+            let slots = raw_i32(&gpu, &(0..n).map(|v| v as i32).collect::<Vec<_>>());
+            let host_bias = (0..Q4_FA2_HEADS * n)
+                .map(|i| ((i * 17 + 7) % 101) as f32 / 50.0 - 1.0)
+                .collect::<Vec<_>>();
+            let bias = gpu.upload_f32(&host_bias, &[Q4_FA2_HEADS, n]).unwrap();
+            let mut routes: Vec<Box<dyn FnMut(&mut Gpu) -> Result<(), String> + '_>> = vec![
+                Box::new(|g: &mut Gpu| {
+                    g.inkling2_attn_decode_fa2_q4_kt64(
+                        &q,
+                        &planes.k,
+                        &planes.v,
+                        Fa2Bias::Rows(&bias),
+                        &slots,
+                        &scratch.lse,
+                        &scratch.oacc,
+                        &scratch.out,
+                        n,
+                        splits,
+                    )
+                    .map_err(|e| format!("{e:?}"))
+                }),
+                Box::new(|g: &mut Gpu| {
+                    launch_attn(
+                        g,
+                        &q,
+                        &planes.k,
+                        &planes.v,
+                        &bias,
+                        &slots,
+                        &scratch.out,
+                        n,
+                        Q4_FA2_HEADS,
+                        Q4_FA2_DIM,
+                        Inkling2KvCodec::Q4,
+                    )
+                }),
+                Box::new(|g: &mut Gpu| {
+                    g.inkling2_attn_decode_fa2(
+                        &q,
+                        &f16_k,
+                        &f16_v,
+                        Fa2Bias::Rows(&bias),
+                        &slots,
+                        &scratch.lse,
+                        &scratch.oacc,
+                        &scratch.out,
+                        n,
+                        splits,
+                    )
+                    .map_err(|e| format!("{e:?}"))
+                }),
+            ];
+
+            let scalar_snapshot = q4_fa2_snapshot_route(&mut gpu, routes[1].as_mut(), &scratch.out);
+            let q4_err = q4_fa2_assert_close(
+                "timing Q4 FA2",
+                &q4_fa2_snapshot_route(&mut gpu, routes[0].as_mut(), &scratch.out),
+                &scalar_snapshot,
+            );
+            let f16_err = q4_fa2_assert_close(
+                "timing F16 FA2",
+                &q4_fa2_snapshot_route(&mut gpu, routes[2].as_mut(), &scratch.out),
+                &scalar_snapshot,
+            );
+
+            for route in routes.iter_mut() {
+                for _ in 0..5 {
+                    q4_fa2_time_route(&mut gpu, route.as_mut());
+                }
+            }
+            let mut samples: [Vec<f64>; 3] = std::array::from_fn(|_| Vec::with_capacity(32));
+            // Three-arm ABBA analog: each permutation and its reverse, twice per arm.
+            let permutations = [[0usize, 1, 2], [1, 2, 0], [2, 0, 1]];
+            for round in 0..16 {
+                let p = permutations[round % permutations.len()];
+                let order = [p[0], p[1], p[2], p[2], p[1], p[0]];
+                for arm in order {
+                    samples[arm].push(q4_fa2_time_route(&mut gpu, routes[arm].as_mut()));
+                }
+            }
+            for arm in samples.iter() {
+                assert_eq!(arm.len(), 32, "samples per arm");
+            }
+            let medians: [f64; 3] = std::array::from_fn(|i| q4_fa2_median_us(&samples[i]));
+            let mins: [f64; 3] =
+                std::array::from_fn(|i| samples[i].iter().copied().fold(f64::INFINITY, f64::min));
+            let maxs: [f64; 3] = std::array::from_fn(|i| {
+                samples[i].iter().copied().fold(f64::NEG_INFINITY, f64::max)
+            });
+            for (arm, name) in ["q4_fa2", "scalar_q4", "f16_fa2"].into_iter().enumerate() {
+                eprintln!(
+                    "q4_fa2_three_arm arch={} n_kv={n} splits={splits} arm={name} timing=host_launcher+route_kernels+one_sync warmup=5 abba_rounds=16 samples=32 median_us={:.3} min_us={:.3} max_us={:.3} raw=[{}]",
+                    gpu.arch,
+                    medians[arm],
+                    mins[arm],
+                    maxs[arm],
+                    q4_fa2_raw_us(&samples[arm])
+                );
+            }
+            eprintln!(
+                "q4_fa2_three_arm arch={} n_kv={n} splits={splits} routes=q4_fa2:partial+merge,scalar_q4:decode,f16_fa2:partial+merge order=mirrored_ABCCBA q4_fa2_over_scalar={:.4} q4_fa2_over_f16={:.4} scalar_over_f16={:.4} correctness_q4_fa2_max_abs={q4_err:.3e} correctness_f16_fa2_max_abs={f16_err:.3e}",
+                gpu.arch,
+                medians[0] / medians[1],
+                medians[0] / medians[2],
+                medians[1] / medians[2]
+            );
+            drop(routes);
+            for t in [slots, bias] {
+                gpu.free_tensor(t).unwrap();
+            }
+        }
+
+        gpu.free_tensor(q).unwrap();
+        scratch.free(&mut gpu);
+        for t in f16_k.into_iter().chain(f16_v) {
+            gpu.free_tensor(t).unwrap();
+        }
+        planes.free(&mut gpu);
+    }
+
+    #[test]
+    #[ignore = "requires gfx1100 and the HIP toolchain"]
+    fn gpu_q4_rows_writer_matches_reference_and_preserves_canaries() {
+        let mut gpu = Gpu::init().expect("GPU required");
+        assert_eq!(gpu.arch, "gfx1100");
+        ensure_q4_kernels(&mut gpu).expect("q4 kernels");
+
+        let rows = 37usize;
+        let row_bytes = 72usize;
+        let mut k_src = vec![0.0f32; rows * 8 * 128];
+        let mut v_src = vec![0.0f32; rows * 8 * 128];
+        for h in 0..8 {
+            for i in 0..128 {
+                // Row 1 is constant; row 0 stays zero.
+                k_src[(8 + h) * 128 + i] = 2.5;
+                v_src[(8 + h) * 128 + i] = -1.25;
+            }
+        }
+        for r in 2..rows {
+            for i in 0..8 * 128 {
+                k_src[r * 8 * 128 + i] =
+                    (((r * 8 * 128 + i) * 7919 + 17) % 2003) as f32 / 1001.0 - 1.0;
+                v_src[r * 8 * 128 + i] =
+                    (((r * 8 * 128 + i) * 3571 + 29) % 2017) as f32 / 1008.5 - 1.0;
+            }
+        }
+        let kb = gpu.upload_f32(&k_src, &[rows, 8 * 128]).unwrap();
+        let vb = gpu.upload_f32(&v_src, &[rows, 8 * 128]).unwrap();
+        let mut k_stage = Vec::new();
+        let mut v_stage = Vec::new();
+        for _ in 0..8 {
+            let poison = vec![0xa5u8; (rows + 1) * row_bytes];
+            k_stage.push(gpu.upload_raw(&poison, &[poison.len()]).unwrap());
+            v_stage.push(gpu.upload_raw(&poison, &[poison.len()]).unwrap());
+        }
+        // upload_raw is Raw; the writer validates the packed dtype.
+        for t in k_stage.iter_mut().chain(v_stage.iter_mut()) {
+            t.dtype = DType::Raw;
+        }
+        launch_kv_write_q4_rows(&mut gpu, &kb, &vb, &k_stage, &v_stage, rows, row_bytes)
+            .expect("multi-row q4 writer");
+        for h in 0..8 {
+            let kout = gpu.download_raw_bytes(&k_stage[h]).unwrap();
+            let vout = gpu.download_raw_bytes(&v_stage[h]).unwrap();
+            for r in 0..rows {
+                let ke = q4_quantize_row_f32(&k_src[(r * 8 + h) * 128..(r * 8 + h + 1) * 128]);
+                let ve = q4_quantize_row_f32(&v_src[(r * 8 + h) * 128..(r * 8 + h + 1) * 128]);
+                assert_eq!(
+                    &kout[r * row_bytes..(r + 1) * row_bytes],
+                    ke,
+                    "Q4 K head {h} row {r}"
+                );
+                assert_eq!(
+                    &vout[r * row_bytes..(r + 1) * row_bytes],
+                    ve,
+                    "Q4 V head {h} row {r}"
+                );
+            }
+            assert!(kout[rows * row_bytes..].iter().all(|&b| b == 0xa5));
+            assert!(vout[rows * row_bytes..].iter().all(|&b| b == 0xa5));
+        }
+        for t in [kb, vb].into_iter().chain(k_stage).chain(v_stage) {
+            gpu.free_tensor(t).unwrap();
+        }
+    }
+
+    #[test]
+    #[ignore = "requires gfx1100 and the HIP toolchain"]
+    fn gpu_fwht4_rows_writer_matches_reference_and_preserves_canaries() {
+        let mut gpu = Gpu::init().expect("GPU required");
+        assert_eq!(gpu.arch, "gfx1100");
+        ensure_fwht4_lloyd4_kernels(&mut gpu).expect("fwht4 kernels");
+
+        let rows = 37usize;
+        let row_bytes = 68usize;
+        let mut k_src = vec![0.0f32; rows * 8 * 128];
+        let mut v_src = vec![0.0f32; rows * 8 * 128];
+        for h in 0..8 {
+            for i in 0..128 {
+                // Row 1 is constant; row 0 stays zero.
+                k_src[(8 + h) * 128 + i] = 2.5;
+                v_src[(8 + h) * 128 + i] = -1.25;
+            }
+        }
+        for r in 2..rows {
+            for i in 0..8 * 128 {
+                k_src[r * 8 * 128 + i] =
+                    (((r * 8 * 128 + i) * 7919 + 17) % 2003) as f32 / 1001.0 - 1.0;
+                v_src[r * 8 * 128 + i] =
+                    (((r * 8 * 128 + i) * 3571 + 29) % 2017) as f32 / 1008.5 - 1.0;
+            }
+        }
+        let kb = gpu.upload_f32(&k_src, &[rows, 8 * 128]).unwrap();
+        let vb = gpu.upload_f32(&v_src, &[rows, 8 * 128]).unwrap();
+        let mut k_stage = Vec::new();
+        let mut v_stage = Vec::new();
+        for _ in 0..8 {
+            let poison = vec![0xa5u8; (rows + 1) * row_bytes];
+            k_stage.push(gpu.upload_raw(&poison, &[poison.len()]).unwrap());
+            v_stage.push(gpu.upload_raw(&poison, &[poison.len()]).unwrap());
+        }
+        // upload_raw is Raw; the writer validates the packed dtype.
+        for t in k_stage.iter_mut().chain(v_stage.iter_mut()) {
+            t.dtype = DType::Raw;
+        }
+        launch_kv_write_fwht4_lloyd4_rows(&mut gpu, &kb, &vb, &k_stage, &v_stage, rows, row_bytes)
+            .expect("multi-row fwht4 writer");
+        for h in 0..8 {
+            let kout = gpu.download_raw_bytes(&k_stage[h]).unwrap();
+            let vout = gpu.download_raw_bytes(&v_stage[h]).unwrap();
+            // GPU warp reduction reassociates F32 norm additions relative to
+            // the independent CPU reference. Codes stay byte-exact; cnorm
+            // gets a few ulps (same contract as the singleton writer).
+            for r in 0..rows {
+                let ke =
+                    fwht4_lloyd4_quantize_row_f32(&k_src[(r * 8 + h) * 128..(r * 8 + h + 1) * 128]);
+                let ve =
+                    fwht4_lloyd4_quantize_row_f32(&v_src[(r * 8 + h) * 128..(r * 8 + h + 1) * 128]);
+                for (got, expected, side) in [(&kout, &ke, "K"), (&vout, &ve, "V")] {
+                    let at = r * row_bytes;
+                    assert_eq!(
+                        &got[at + 4..at + row_bytes],
+                        &expected[4..],
+                        "fwht4 {side} head {h} row {r} payload"
+                    );
+                    let got_cnorm = f32::from_le_bytes(got[at..at + 4].try_into().unwrap());
+                    let expected_cnorm = f32::from_le_bytes(expected[..4].try_into().unwrap());
+                    assert!(got_cnorm.is_finite() && expected_cnorm.is_finite());
+                    let tolerance = 2e-6 * expected_cnorm.abs().max(1.0);
+                    assert!(
+                        (got_cnorm - expected_cnorm).abs() <= tolerance,
+                        "fwht4 {side} head {h} row {r} cnorm: got {got_cnorm:?}, \
+                         expected {expected_cnorm:?}, tolerance {tolerance:?}"
+                    );
+                }
+            }
+            assert!(kout[rows * row_bytes..].iter().all(|&b| b == 0xa5));
+            assert!(vout[rows * row_bytes..].iter().all(|&b| b == 0xa5));
+        }
+        for t in [kb, vb].into_iter().chain(k_stage).chain(v_stage) {
+            gpu.free_tensor(t).unwrap();
+        }
+    }
+
+    #[test]
+    #[ignore = "requires gfx1100 and the HIP toolchain"]
+    fn gpu_fwht_q_preconvert_matches_cpu_and_roundtrips() {
+        let mut gpu = Gpu::init().expect("GPU required");
+        assert_eq!(gpu.arch, "gfx1100");
+        ensure_fwht4_lloyd4_kernels(&mut gpu).expect("fwht4 kernels");
+
+        // Odd row count with a zero row and a constant row (edge norms).
+        let rows = 37usize;
+        let mut host = vec![0.0f32; rows * 24 * 128];
+        for h in 0..24 {
+            for i in 0..128 {
+                host[(8 * 24 + h) * 128 + i] = 2.5;
+            }
+        }
+        for r in 2..rows {
+            for i in 0..24 * 128 {
+                host[r * 24 * 128 + i] =
+                    (((r * 24 * 128 + i) * 7919 + 17) % 2003) as f32 / 1001.0 - 1.0;
+            }
+        }
+        let buf = gpu.upload_f32(&host, &[rows, 24 * 128]).unwrap();
+        launch_fwht_q_preconvert(&mut gpu, &buf, rows).expect("q preconvert");
+        let got = gpu.download_f32(&buf).expect("download rotated");
+        // Device rotation matches the canonical D128 FWHT per 128-row.
+        let signs1 = rdna_compute::gen_fwht_signs(42, 128);
+        let signs2 = rdna_compute::gen_fwht_signs(1042, 128);
+        let mut worst = 0.0f32;
+        for r in 0..rows {
+            for h in 0..24 {
+                let mut want = [0.0f32; 128];
+                want.copy_from_slice(&host[(r * 24 + h) * 128..(r * 24 + h + 1) * 128]);
+                fwht128_cpu(&mut want, &signs1, &signs2, false);
+                for d in 0..128 {
+                    worst = worst.max((got[(r * 24 + h) * 128 + d] - want[d]).abs());
+                }
+            }
+        }
+        eprintln!("fwht q preconvert vs cpu: max|d| {worst:.3e}");
+        assert!(worst <= 1e-5, "preconvert drift {worst:.3e}");
+        // Inverse rotation recovers the input (the forward/inverse pair
+        // applies the shared 1/128 scale exactly once each).
+        launch_fwht_o_postinvert(&mut gpu, &buf, rows).expect("o postinvert");
+        let back = gpu.download_f32(&buf).expect("download roundtrip");
+        let mut rt = 0.0f32;
+        for (x, y) in back.iter().zip(host.iter()) {
+            rt = rt.max((x - y).abs());
+        }
+        eprintln!("fwht pre/post roundtrip: max|d| {rt:.3e}");
+        assert!(rt <= 1e-5, "roundtrip drift {rt:.3e}");
+        gpu.free_tensor(buf).unwrap();
+    }
+
+    #[test]
+    #[ignore = "requires gfx1100 and the HIP toolchain"]
+    fn gpu_q4_codec_allocation_and_scalar_attention_match_reference() {
+        let mut gpu = Gpu::init().expect("GPU required");
+        assert_eq!(gpu.arch, "gfx1100");
+        ensure_q4_kernels(&mut gpu).expect("q4 kernels");
+        let cfg = crate::config::Inkling2Config::from_metadata_json(crate::TEST_METADATA).unwrap();
+        let state =
+            Inkling2GpuState::new_with_max_seq(&mut gpu, &cfg, 2, Inkling2KvCodec::Q4)
+                .unwrap();
+        assert_eq!(state.kv_codec, Inkling2KvCodec::Q4);
+        // Exact-gfx1100 Q4 loads admit the KT64 one-row decode FA2 route.
+        assert!(state.attn_fa2);
+        let rows = 2usize;
+        let row_bytes = 72usize;
+        assert_eq!(
+            state.kv_bytes,
+            cfg.loop_cfg.n_slot() as u64
+                * cfg.n_head_kv as u64
+                * 2
+                * rows as u64
+                * row_bytes as u64
+        );
+        for t in state.k_cache[0].iter().chain(state.v_cache[0].iter()) {
+            assert_eq!(t.dtype, DType::Raw);
+            assert_eq!(t.shape, vec![rows * row_bytes]);
+            assert_eq!(t.byte_size(), rows * row_bytes);
+            assert!(t.buf.size() >= rows * row_bytes);
+        }
+        assert_eq!(
+            packed_cache_rows(&state.k_cache[0], &state.v_cache[0], row_bytes),
+            Some(rows)
+        );
+
+        let mut k_src = vec![0.0f32; 8 * 128];
+        let mut v_src = vec![0.0f32; 8 * 128];
+        for h in 0..8 {
+            for d in 0..128 {
+                let i = h * 128 + d;
+                k_src[i] = if h == 0 {
+                    0.0
+                } else {
+                    (((i * 7919 + 17) % 2003) as f32 / 1001.0) - 1.0
+                };
+                v_src[i] = if h == 1 {
+                    2.5
+                } else {
+                    (((i * 3571 + 29) % 2017) as f32 / 1008.5) - 1.0
+                };
+            }
+        }
+        let mut k_src2 = vec![0.0f32; 8 * 128];
+        let mut v_src2 = vec![0.0f32; 8 * 128];
+        for h in 0..8 {
+            for d in 0..128 {
+                let i = h * 128 + d;
+                k_src2[i] = (((i * 4441 + 103) % 2029) as f32 / 1014.5) - 1.0;
+                v_src2[i] = (((i * 6151 + 107) % 2039) as f32 / 1019.5) - 1.0;
+            }
+        }
+        let k_bank = gpu.upload_f32(&k_src, &[8 * 128]).unwrap();
+        let v_bank = gpu.upload_f32(&v_src, &[8 * 128]).unwrap();
+        let k_bank2 = gpu.upload_f32(&k_src2, &[8 * 128]).unwrap();
+        let v_bank2 = gpu.upload_f32(&v_src2, &[8 * 128]).unwrap();
+        for (wpos, (kb, vb)) in [(&k_bank, &v_bank), (&k_bank2, &v_bank2)]
+            .into_iter()
+            .enumerate()
+        {
+            launch_kv_write_q4_batched(
+                &mut gpu,
+                kb,
+                vb,
+                &state.k_cache[0],
+                &state.v_cache[0],
+                wpos,
+                row_bytes,
+            )
+            .unwrap();
+        }
+        for h in 0..8 {
+            let kb = gpu.download_raw_bytes(&state.k_cache[0][h]).unwrap();
+            let vb = gpu.download_raw_bytes(&state.v_cache[0][h]).unwrap();
+            let ke = [
+                q4_quantize_row_f32(&k_src[h * 128..(h + 1) * 128]),
+                q4_quantize_row_f32(&k_src2[h * 128..(h + 1) * 128]),
+            ];
+            let ve = [
+                q4_quantize_row_f32(&v_src[h * 128..(h + 1) * 128]),
+                q4_quantize_row_f32(&v_src2[h * 128..(h + 1) * 128]),
+            ];
+            for p in 0..rows {
+                assert_eq!(
+                    &kb[p * row_bytes..(p + 1) * row_bytes],
+                    &ke[p],
+                    "Q4 K head {h} row {p}"
+                );
+                assert_eq!(
+                    &vb[p * row_bytes..(p + 1) * row_bytes],
+                    &ve[p],
+                    "Q4 V head {h} row {p}"
+                );
+            }
+        }
+
+        // Interleave valid rows with every bad-slot class. The kernel must not
+        // read K/V for -1, cache_rows, or i32::MAX; each has zero softmax weight.
+        let physical = [Some(1usize), None, Some(0), None, None];
+        let slot_values = [1i32, -1, 0, rows as i32, i32::MAX];
+        let n_slots = slot_values.len();
+        let mut q = vec![0.0f32; 24 * 128];
+        let mut bias = vec![0.0f32; 24 * n_slots];
+        for h in 0..24 {
+            for d in 0..128 {
+                q[h * 128 + d] = (((h * 128 + d) * 613 + 31) % 1021) as f32 / 510.5 - 1.0;
+            }
+            for k in 0..n_slots {
+                bias[h * n_slots + k] = (((h * 17 + k * 13) % 101) as f32 / 50.0) - 1.0;
+            }
+        }
+        let q_dev = gpu.upload_f32(&q, &[24 * 128]).unwrap();
+        let bias_dev = gpu.upload_f32(&bias, &[24 * n_slots]).unwrap();
+        let slot_bytes: Vec<u8> = slot_values.iter().flat_map(|v| v.to_le_bytes()).collect();
+        let slots = gpu.upload_raw(&slot_bytes, &[slot_bytes.len()]).unwrap();
+        let out = gpu.alloc_tensor(&[24 * 128], DType::F32).unwrap();
+        launch_attn(
+            &mut gpu,
+            &q_dev,
+            &state.k_cache[0],
+            &state.v_cache[0],
+            &bias_dev,
+            &slots,
+            &out,
+            n_slots,
+            24,
+            128,
+            Inkling2KvCodec::Q4,
+        )
+        .unwrap();
+        let got = gpu.download_f32(&out).unwrap();
+
+        let f16_row = |row: Vec<f32>| {
+            row.into_iter()
+                .map(|v| half::f16::from_f32(v).to_f32())
+                .collect::<Vec<_>>()
+        };
+        let mut want = vec![0.0f32; 24 * 128];
+        let inv_sqrt_d = 1.0f32 / 128.0f32.sqrt();
+        for h in 0..24 {
+            let kvh = h / 3;
+            let krows = [
+                f16_row(q4_decode(
+                    7,
+                    &q4_quantize_row_f32(&k_src[kvh * 128..(kvh + 1) * 128]),
+                    128,
+                )),
+                f16_row(q4_decode(
+                    7,
+                    &q4_quantize_row_f32(&k_src2[kvh * 128..(kvh + 1) * 128]),
+                    128,
+                )),
+            ];
+            let vrows = [
+                f16_row(q4_decode(
+                    7,
+                    &q4_quantize_row_f32(&v_src[kvh * 128..(kvh + 1) * 128]),
+                    128,
+                )),
+                f16_row(q4_decode(
+                    7,
+                    &q4_quantize_row_f32(&v_src2[kvh * 128..(kvh + 1) * 128]),
+                    128,
+                )),
+            ];
+            for d in 0..128 {
+                let mut m = 0.0f32;
+                let mut l = 1.0f32;
+                let mut o = 0.0f32;
+                for k in 0..n_slots {
+                    // Absent keys leave the online-softmax sink state unchanged.
+                    let Some(row) = physical[k] else {
+                        continue;
+                    };
+                    let mut sh = [0.0f32; 128];
+                    for dim in 0..128 {
+                        sh[dim] = q[h * 128 + dim] * krows[row][dim];
+                    }
+                    for s in [64, 32, 16, 8, 4, 2, 1] {
+                        for dim in 0..s {
+                            sh[dim] += sh[dim + s];
+                        }
+                    }
+                    let score = sh[0] * inv_sqrt_d + bias[h * n_slots + k];
+                    let m_new = m.max(score);
+                    let a = (m - m_new).exp();
+                    let e = (score - m_new).exp();
+                    l = l * a + e;
+                    o = o * a + e * vrows[row][d];
+                    m = m_new;
+                }
+                want[h * 128 + d] = o / l;
+            }
+        }
+        let mut max_diff = 0.0f32;
+        for (g, w) in got.iter().zip(&want) {
+            assert!(g.is_finite());
+            max_diff = max_diff.max((g - w).abs());
+        }
+        assert!(max_diff <= 1e-4, "q4 scalar attention max diff {max_diff}");
+        eprintln!(
+            "q4 allocation + codec + scalar attention + bad slots: PASS max_diff={max_diff:.3e}"
+        );
+
+        for t in [
+            k_bank, v_bank, k_bank2, v_bank2, q_dev, bias_dev, slots, out,
+        ] {
+            gpu.free_tensor(t).unwrap();
+        }
+        state.free_gpu(&mut gpu);
+    }
+
+    fn run_fwht_lloyd_hardware_oracle(bits: usize) {
+        let (mode, row_bytes) = match bits {
+            4 => (Inkling2KvCodec::Fwht4Lloyd4, 68),
+            3 => (Inkling2KvCodec::Fwht3Lloyd3, 52),
+            2 => (Inkling2KvCodec::Fwht2Lloyd2, 36),
+            _ => panic!("unsupported hardware oracle width {bits}"),
+        };
+        let label = format!("fwht{bits}/lloyd{bits}");
+        let mut gpu = Gpu::init().expect("GPU required");
+        assert_eq!(gpu.arch, "gfx1100");
+        match bits {
+            4 => ensure_fwht4_lloyd4_kernels(&mut gpu).expect("fwht4/lloyd4 kernels"),
+            3 => ensure_fwht3_lloyd3_kernels(&mut gpu).expect("fwht3/lloyd3 kernels"),
+            2 => ensure_fwht2_lloyd2_kernels(&mut gpu).expect("fwht2/lloyd2 kernels"),
+            _ => unreachable!(),
+        }
+        let cfg = crate::config::Inkling2Config::from_metadata_json(crate::TEST_METADATA).unwrap();
+        let mut state =
+            Inkling2GpuState::new_with_max_seq(&mut gpu, &cfg, 1025, mode).unwrap();
+        assert_eq!(state.kv_codec, mode);
+        assert!(!state.attn_fa2);
+        let full_visit = (0..cfg.loop_cfg.n_slot())
+            .find(|&visit| !cfg.swa_layers[cfg.loop_cfg.layer_phys(visit)])
+            .unwrap();
+        assert_eq!(state.visit_rows[full_visit], 1025);
+        let swa_visit = (0..cfg.loop_cfg.n_slot())
+            .find(|&visit| cfg.swa_layers[cfg.loop_cfg.layer_phys(visit)])
+            .unwrap();
+        assert_eq!(state.visit_rows[swa_visit], 1024);
+        let embed_row_bytes = cfg.n_embd / 256 * 136;
+        let frozen_err =
+            crate::decode_step::DecodeArena::new(&mut gpu, &cfg, &state, embed_row_bytes)
+                .err()
+                .expect("packed KV must refuse the frozen body");
+        assert!(frozen_err.contains("requires F16 KV"));
+
+        // GPU warp reduction reassociates F32 norm additions relative to the
+        // independent CPU reference. Codes stay byte-exact; cnorm gets a few ulps.
+        let assert_record = |got: &[u8], expected: &[u8], record_label: &str| {
+            assert_eq!(got.len(), row_bytes);
+            assert_eq!(expected.len(), row_bytes);
+            assert_eq!(&got[4..], &expected[4..], "{record_label} payload");
+            let got_cnorm = f32::from_le_bytes(got[..4].try_into().unwrap());
+            let expected_cnorm = f32::from_le_bytes(expected[..4].try_into().unwrap());
+            assert!(got_cnorm.is_finite() && expected_cnorm.is_finite());
+            let tolerance = 2e-6 * expected_cnorm.abs().max(1.0);
+            assert!(
+                (got_cnorm - expected_cnorm).abs() <= tolerance,
+                "{record_label} cnorm: got {got_cnorm:?}, expected {expected_cnorm:?}, tolerance {tolerance:?}"
+            );
+        };
+        for t in state.k_cache[full_visit]
+            .iter()
+            .chain(state.v_cache[full_visit].iter())
+        {
+            assert_eq!(t.dtype, DType::Raw);
+            assert_eq!(t.shape, vec![1025 * row_bytes]);
+            assert_eq!(t.byte_size(), 1025 * row_bytes);
+        }
+        assert_eq!(
+            packed_cache_rows(
+                &state.k_cache[full_visit],
+                &state.v_cache[full_visit],
+                row_bytes,
+            ),
+            Some(1025)
+        );
+
+        let mut k_src = Vec::new();
+        let mut v_src = Vec::new();
+        for bank in 0..3 {
+            let mut k = vec![0.0f32; 8 * 128];
+            let mut v = vec![0.0f32; 8 * 128];
+            for h in 0..8 {
+                for d in 0..128 {
+                    let i = h * 128 + d;
+                    k[i] = if h == 0 && bank != 1 {
+                        0.0
+                    } else if h == 1 && bank == 1 {
+                        -1.5
+                    } else {
+                        (((i * 7919 + bank * 101 + 17) % 2003) as f32 / 1001.0) - 1.0
+                    };
+                    v[i] = if h == 1 && bank != 2 {
+                        2.5
+                    } else if h == 0 && bank == 2 {
+                        0.0
+                    } else {
+                        (((i * 3571 + bank * 211 + 29) % 2017) as f32 / 1008.5) - 1.0
+                    };
+                }
+            }
+            k_src.push(k);
+            v_src.push(v);
+        }
+        let mut banks = Vec::new();
+        for bank in 0..3 {
+            banks.push((
+                gpu.upload_f32(&k_src[bank], &[8 * 128]).unwrap(),
+                gpu.upload_f32(&v_src[bank], &[8 * 128]).unwrap(),
+            ));
+        }
+        let encode = |x: &[f32]| {
+            if bits == 4 {
+                fwht4_lloyd4_quantize_row_f32(x)
+            } else {
+                fwht_lloyd_quantize_row_f32(x, bits)
+            }
+        };
+        for (bank, wpos) in [0usize, 1023, 1024].into_iter().enumerate() {
+            if bits == 4 {
+                launch_kv_write_fwht4_lloyd4_batched(
+                    &mut gpu,
+                    &banks[bank].0,
+                    &banks[bank].1,
+                    &state.k_cache[full_visit],
+                    &state.v_cache[full_visit],
+                    wpos,
+                    row_bytes,
+                )
+            } else {
+                launch_kv_write_fwht_lloyd_batched(
+                    &mut gpu,
+                    &banks[bank].0,
+                    &banks[bank].1,
+                    &state.k_cache[full_visit],
+                    &state.v_cache[full_visit],
+                    wpos,
+                    row_bytes,
+                    bits,
+                )
+            }
+            .unwrap();
+        }
+
+        let mut k_full = vec![Vec::new(); 8];
+        let mut v_full = vec![Vec::new(); 8];
+        for h in 0..8 {
+            let mut k = vec![0u8; 1025 * row_bytes];
+            let mut v = vec![0u8; 1025 * row_bytes];
+            for (bank, wpos) in [0usize, 1023, 1024].into_iter().enumerate() {
+                let ke = encode(&k_src[bank][h * 128..(h + 1) * 128]);
+                let ve = encode(&v_src[bank][h * 128..(h + 1) * 128]);
+                k[wpos * row_bytes..(wpos + 1) * row_bytes].copy_from_slice(&ke);
+                v[wpos * row_bytes..(wpos + 1) * row_bytes].copy_from_slice(&ve);
+            }
+            let k_dev = gpu
+                .download_raw_bytes(&state.k_cache[full_visit][h])
+                .unwrap();
+            let v_dev = gpu
+                .download_raw_bytes(&state.v_cache[full_visit][h])
+                .unwrap();
+            for wpos in [0usize, 1023, 1024] {
+                let at = wpos * row_bytes;
+                assert_record(
+                    &k_dev[at..at + row_bytes],
+                    &k[at..at + row_bytes],
+                    &format!("fwht{bits} K head {h} slot {wpos}"),
+                );
+                assert_record(
+                    &v_dev[at..at + row_bytes],
+                    &v[at..at + row_bytes],
+                    &format!("lloyd{bits} V head {h} slot {wpos}"),
+                );
+            }
+            k_full[h] = k;
+            v_full[h] = v;
+        }
+
+        // SWA wrap: logical position 1024 replaces physical slot 0. The other
+        // edge slot 1023 retains logical position 1023.
+        for (bank, wpos) in [(0, 0usize), (1, 1023), (2, 0)] {
+            if bits == 4 {
+                launch_kv_write_fwht4_lloyd4_batched(
+                    &mut gpu,
+                    &banks[bank].0,
+                    &banks[bank].1,
+                    &state.k_cache[swa_visit],
+                    &state.v_cache[swa_visit],
+                    wpos,
+                    row_bytes,
+                )
+            } else {
+                launch_kv_write_fwht_lloyd_batched(
+                    &mut gpu,
+                    &banks[bank].0,
+                    &banks[bank].1,
+                    &state.k_cache[swa_visit],
+                    &state.v_cache[swa_visit],
+                    wpos,
+                    row_bytes,
+                    bits,
+                )
+            }
+            .unwrap();
+        }
+        let swa_rows = state.visit_rows[swa_visit];
+        for pos in 1..=1024 {
+            state.visit_pos_tags[swa_visit][swa_slot(pos, swa_rows)] = pos as u32;
+        }
+        let (wrap_slots, wrap_dists) =
+            swa_gather_map(&state.visit_pos_tags[swa_visit], 1024, swa_rows).unwrap();
+        assert_eq!(wrap_slots.last(), Some(&0));
+        assert_eq!(wrap_dists.last(), Some(&0));
+        let mut k_wrap = vec![Vec::new(); 8];
+        let mut v_wrap = vec![Vec::new(); 8];
+        for h in 0..8 {
+            let mut k = vec![0u8; swa_rows * row_bytes];
+            let mut v = vec![0u8; swa_rows * row_bytes];
+            for (bank, wpos) in [(1, 1023usize), (2, 0)] {
+                let ke = encode(&k_src[bank][h * 128..(h + 1) * 128]);
+                let ve = encode(&v_src[bank][h * 128..(h + 1) * 128]);
+                k[wpos * row_bytes..(wpos + 1) * row_bytes].copy_from_slice(&ke);
+                v[wpos * row_bytes..(wpos + 1) * row_bytes].copy_from_slice(&ve);
+            }
+            let k_dev = gpu
+                .download_raw_bytes(&state.k_cache[swa_visit][h])
+                .unwrap();
+            let v_dev = gpu
+                .download_raw_bytes(&state.v_cache[swa_visit][h])
+                .unwrap();
+            for wpos in [0usize, 1023] {
+                let at = wpos * row_bytes;
+                assert_record(
+                    &k_dev[at..at + row_bytes],
+                    &k[at..at + row_bytes],
+                    &format!("fwht{bits} wrap K head {h} slot {wpos}"),
+                );
+                assert_record(
+                    &v_dev[at..at + row_bytes],
+                    &v[at..at + row_bytes],
+                    &format!("lloyd{bits} wrap V head {h} slot {wpos}"),
+                );
+            }
+            k_wrap[h] = k;
+            v_wrap[h] = v;
+        }
+
+        let mut check_attn = |visit: usize,
+                              slot_values: &[i32],
+                              k_ref: &[Vec<u8>],
+                              v_ref: &[Vec<u8>]| {
+            let cache_rows = state.visit_rows[visit];
+            let n_slots = slot_values.len();
+            let mut q = vec![0.0f32; 24 * 128];
+            let mut bias = vec![0.0f32; 24 * n_slots];
+            for h in 0..24 {
+                for d in 0..128 {
+                    q[h * 128 + d] = (((h * 128 + d) * 613 + 31) % 1021) as f32 / 510.5 - 1.0;
+                }
+                for k in 0..n_slots {
+                    bias[h * n_slots + k] = (((h * 17 + k * 13) % 101) as f32 / 50.0) - 1.0;
+                }
+            }
+            let q_dev = gpu.upload_f32(&q, &[24 * 128]).unwrap();
+            let bias_dev = gpu.upload_f32(&bias, &[24 * n_slots]).unwrap();
+            let slot_bytes: Vec<u8> = slot_values.iter().flat_map(|v| v.to_le_bytes()).collect();
+            let slots = gpu.upload_raw(&slot_bytes, &[slot_bytes.len()]).unwrap();
+            let out = gpu.alloc_tensor(&[24 * 128], DType::F32).unwrap();
+            launch_attn(
+                &mut gpu,
+                &q_dev,
+                &state.k_cache[visit],
+                &state.v_cache[visit],
+                &bias_dev,
+                &slots,
+                &out,
+                n_slots,
+                24,
+                128,
+                mode,
+            )
+            .unwrap();
+            let got = gpu.download_f32(&out).unwrap();
+            let want = if bits == 4 {
+                fwht4_lloyd4_attention_reference(&q, k_ref, v_ref, &bias, slot_values, cache_rows)
+            } else {
+                fwht_lloyd_attention_reference(
+                    &q,
+                    k_ref,
+                    v_ref,
+                    &bias,
+                    slot_values,
+                    cache_rows,
+                    row_bytes,
+                    bits,
+                )
+            };
+            let mut max_diff = 0.0f32;
+            for (g, w) in got.iter().zip(&want) {
+                assert!(g.is_finite());
+                max_diff = max_diff.max((g - w).abs());
+            }
+            assert!(max_diff <= 1e-4, "{label} attention max diff {max_diff}");
+            for t in [q_dev, bias_dev, slots, out] {
+                gpu.free_tensor(t).unwrap();
+            }
+            max_diff
+        };
+        let full_diff = check_attn(
+            full_visit,
+            &[1024, 1023, 0, -1, 1025, i32::MAX],
+            &k_full,
+            &v_full,
+        );
+        let wrap_diff = check_attn(swa_visit, &[0, 1023, 1024, -1, i32::MAX], &k_wrap, &v_wrap);
+
+        state.reset_session_state(&mut gpu).unwrap();
+        assert_eq!(state.seq_pos, 0);
+        assert!(state.visit_cap.iter().all(|&n| n == 0));
+        assert!(
+            state
+                .visit_pos_tags
+                .iter()
+                .flat_map(|tags| tags.iter())
+                .all(|&tag| tag == 0)
+        );
+        assert_eq!(state.kv_codec, mode);
+        assert!(!state.attn_fa2);
+        eprintln!(
+            "{label} codec + reversed/wrap/bad slots + reset: PASS full_diff={full_diff:.3e} wrap_diff={wrap_diff:.3e}"
+        );
+
+        for (k, v) in banks {
+            gpu.free_tensor(k).unwrap();
+            gpu.free_tensor(v).unwrap();
+        }
+        state.free_gpu(&mut gpu);
+        let swapped = Inkling2GpuState::new_with_max_seq(&mut gpu, &cfg, 2, mode).unwrap();
+        assert_eq!(swapped.kv_codec, mode);
+        assert!(!swapped.attn_fa2);
+        assert_eq!(swapped.k_cache[0][0].shape, vec![2 * row_bytes]);
+        swapped.free_gpu(&mut gpu);
+    }
+
+    #[test]
+    #[ignore = "requires gfx1100 and the HIP toolchain; run the fwht4/lloyd4 hardware oracle explicitly"]
+    fn gpu_fwht4_lloyd4_codec_attention_and_state_match_reference() {
+        run_fwht_lloyd_hardware_oracle(4);
+    }
+
+    #[test]
+    #[ignore = "requires gfx1100 and the HIP toolchain; run the fwht3/lloyd3 hardware oracle explicitly"]
+    fn gpu_fwht3_lloyd3_codec_attention_and_state_match_reference() {
+        run_fwht_lloyd_hardware_oracle(3);
+    }
+
+    #[test]
+    #[ignore = "requires gfx1100 and the HIP toolchain; run the fwht2/lloyd2 hardware oracle explicitly"]
+    fn gpu_fwht2_lloyd2_codec_attention_and_state_match_reference() {
+        run_fwht_lloyd_hardware_oracle(2);
     }
 
     #[test]

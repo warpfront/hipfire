@@ -510,6 +510,24 @@ pub struct Inkling2PrefillAttn<'a> {
 const INKLING2_Q8_ROW_BYTES: usize = 1088;
 const INKLING2_Q8_HEAD_STRIDE: usize = 136;
 
+/// Developer-only packed-Q4 (HFQ4-G128) gfx1100 module, source and symbol.
+pub const INKLING2_ATTN_PREFILL_Q4_GFX1100_MODULE: &str = "inkling2_attention_prefill_q4_gfx1100";
+pub const INKLING2_ATTN_PREFILL_Q4_GFX1100_HIP_SRC: &str =
+    include_str!("../../../kernels/src/inkling2_attn_fa2_prefill_q4.gfx1100.hip");
+pub const INKLING2_ATTN_PREFILL_Q4_GFX1100_SYMBOL: &str = "inkling2_attn_fa2_prefill_q4_gfx1100";
+/// Developer-only packed fwht4/lloyd4 gfx1100 module, source and symbol. The
+/// kernel file uses `TURBO_C4` without including it (the runtime hipcc has no
+/// `-I kernels/src`); the launcher prepends `turbo_common.h`, the
+/// `kernels.rs` concat pattern for turbo-family sources.
+pub const INKLING2_ATTN_PREFILL_FWHT4_GFX1100_MODULE: &str =
+    "inkling2_attention_prefill_fwht4_gfx1100";
+pub const INKLING2_ATTN_PREFILL_FWHT4_GFX1100_HIP_SRC: &str = concat!(
+    include_str!("../../../kernels/src/turbo_common.h"),
+    include_str!("../../../kernels/src/inkling2_attn_fa2_prefill_fwht4.gfx1100.hip"),
+);
+pub const INKLING2_ATTN_PREFILL_FWHT4_GFX1100_SYMBOL: &str =
+    "inkling2_attn_fa2_prefill_fwht4_gfx1100";
+
 impl Gpu {
     /// Blocked causal FA2 prefill attention for `rows` consecutive Inkling-2
     /// query rows starting at logical position `pos0`. Fails closed off
@@ -651,6 +669,206 @@ impl Gpu {
             let base = t.buf.as_ptr() as *const u8;
             KvPlanes(std::array::from_fn(|i| {
                 base.wrapping_add(i * stage_stride) as *const c_void
+            }))
+        };
+        let kc = planes(a.k_cache);
+        let vc = planes(a.v_cache);
+        let ks = stage(a.k_stage);
+        let vs = stage(a.v_stage);
+        let q_ptr = a.q.buf.as_ptr();
+        let rel_ptr = a.rel.buf.as_ptr();
+        let sink_ptr = a.sinks.buf.as_ptr();
+        let table_ptr = a.table.buf.as_ptr();
+        let out_ptr = a.out.buf.as_ptr();
+        let rows = a.rows as i32;
+        let pos0 = a.pos0 as i32;
+        let window = a.window as i32;
+        let ring = a.ring_rows as i32;
+        let ext = a.n_extent as i32;
+        let isd = 1.0f32 / (d as f32).sqrt();
+        let mut params: Vec<*mut c_void> = vec![
+            &q_ptr as *const _ as *mut c_void,
+            &rel_ptr as *const _ as *mut c_void,
+            &sink_ptr as *const _ as *mut c_void,
+            &table_ptr as *const _ as *mut c_void,
+            &kc as *const _ as *mut c_void,
+            &vc as *const _ as *mut c_void,
+            &ks as *const _ as *mut c_void,
+            &vs as *const _ as *mut c_void,
+            &out_ptr as *const _ as *mut c_void,
+            &rows as *const _ as *mut c_void,
+            &pos0 as *const _ as *mut c_void,
+            &window as *const _ as *mut c_void,
+            &ring as *const _ as *mut c_void,
+            &ext as *const _ as *mut c_void,
+            &isd as *const _ as *mut c_void,
+        ];
+        let grid_x = a.rows.div_ceil(INKLING2_ATTN_PREFILL_QROWS) as u32;
+        self.launch_maybe_blob(
+            symbol,
+            [grid_x, kvh as u32, 1],
+            [INKLING2_ATTN_PREFILL_THREADS, 1, 1],
+            0,
+            &mut params,
+            || {
+                let mut b = hip_bridge::KernargBlob::new();
+                b.push_ptr(q_ptr);
+                b.push_ptr(rel_ptr);
+                b.push_ptr(sink_ptr);
+                b.push_ptr(table_ptr);
+                for p in
+                    kc.0.iter()
+                        .chain(vc.0.iter())
+                        .chain(ks.0.iter())
+                        .chain(vs.0.iter())
+                {
+                    b.push_ptr(*p);
+                }
+                b.push_ptr(out_ptr);
+                b.push_i32(rows);
+                b.push_i32(pos0);
+                b.push_i32(window);
+                b.push_i32(ring);
+                b.push_i32(ext);
+                b.push_f32(isd);
+                b
+            },
+        )
+    }
+
+    /// Developer-only packed-Q4 blocked prefill attention on exact gfx1100.
+    pub fn inkling2_attn_prefill_fa2_q4(&mut self, a: &Inkling2PrefillAttn<'_>) -> HipResult<()> {
+        if !self.arch_caps.is_gfx1100() {
+            return Err(HipError::new(
+                0,
+                &format!(
+                    "inkling2_attn_prefill_fa2_q4: gfx1100 only, not {}",
+                    self.arch
+                ),
+            ));
+        }
+        self.inkling2_attn_prefill_fa2_packed_impl(
+            a,
+            INKLING2_ATTN_PREFILL_Q4_GFX1100_MODULE,
+            INKLING2_ATTN_PREFILL_Q4_GFX1100_HIP_SRC,
+            INKLING2_ATTN_PREFILL_Q4_GFX1100_SYMBOL,
+            72,
+            crate::DType::Raw,
+            "inkling2_attn_prefill_fa2_q4",
+        )
+    }
+
+    /// Developer-only packed-fwht4 blocked prefill attention on exact gfx1100.
+    /// K/V hold 68-byte records (`cnorm` + 64 nibbles); Q arrives already
+    /// FWHT-rotated and the output stays in rotated space (the caller runs
+    /// the Q pre-convert / O post-invert around this launch).
+    pub fn inkling2_attn_prefill_fa2_fwht4(
+        &mut self,
+        a: &Inkling2PrefillAttn<'_>,
+    ) -> HipResult<()> {
+        if !self.arch_caps.is_gfx1100() {
+            return Err(HipError::new(
+                0,
+                &format!(
+                    "inkling2_attn_prefill_fa2_fwht4: gfx1100 only, not {}",
+                    self.arch
+                ),
+            ));
+        }
+        self.inkling2_attn_prefill_fa2_packed_impl(
+            a,
+            INKLING2_ATTN_PREFILL_FWHT4_GFX1100_MODULE,
+            INKLING2_ATTN_PREFILL_FWHT4_GFX1100_HIP_SRC,
+            INKLING2_ATTN_PREFILL_FWHT4_GFX1100_SYMBOL,
+            68,
+            crate::DType::Raw,
+            "inkling2_attn_prefill_fa2_fwht4",
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn inkling2_attn_prefill_fa2_packed_impl(
+        &mut self,
+        a: &Inkling2PrefillAttn<'_>,
+        module: &'static str,
+        src: &'static str,
+        symbol: &'static str,
+        row_bytes: usize,
+        dtype: crate::DType,
+        name: &'static str,
+    ) -> HipResult<()> {
+        self.bind_thread()?;
+        let (h, kvh, d, nrel) = (
+            INKLING2_ATTN_HEADS,
+            INKLING2_ATTN_KV_HEADS,
+            INKLING2_ATTN_HEAD_DIM,
+            INKLING2_ATTN_PREFILL_REL,
+        );
+        let bad = |m: String| Err(HipError::new(0, &format!("{name}: {m}")));
+        if a.k_cache.len() != kvh || a.v_cache.len() != kvh {
+            return bad("need 8 K and 8 V head planes".into());
+        }
+        if a.rows == 0 || a.ring_rows == 0 || a.n_extent == 0 {
+            return bad(format!(
+                "rows {}, ring_rows {}, n_extent {}",
+                a.rows, a.ring_rows, a.n_extent
+            ));
+        }
+        let last = a.pos0 + a.rows - 1;
+        if i32::try_from(last).is_err()
+            || i32::try_from(a.ring_rows).is_err()
+            || i32::try_from(a.window).is_err()
+            || i32::try_from(a.n_extent).is_err()
+        {
+            return bad("extent exceeds i32".into());
+        }
+        // Pre-block keys come from the cache: a full-causal block must fit the
+        // cache rows (slot == key) and a sliding window must fit the ring.
+        if (a.window == 0 && last >= a.ring_rows) || a.window > a.ring_rows {
+            return bad(format!(
+                "window {} / last key {last} does not fit ring rows {}",
+                a.window, a.ring_rows
+            ));
+        }
+        let f32_len = |t: &GpuTensor| t.byte_size() / 4;
+        let plane = a
+            .rows
+            .checked_mul(row_bytes)
+            .ok_or_else(|| HipError::new(0, &format!("{name}: stage extent overflows")))?;
+        let cache_bytes = a
+            .ring_rows
+            .checked_mul(row_bytes)
+            .ok_or_else(|| HipError::new(0, &format!("{name}: cache extent overflows")))?;
+        if a.q.dtype != crate::DType::F32
+            || a.out.dtype != crate::DType::F32
+            || a.rel.dtype != crate::DType::F32
+            || a.sinks.dtype != crate::DType::F32
+            || a.table.dtype != crate::DType::F32
+            || f32_len(a.q) < a.rows * h * d
+            || f32_len(a.out) < a.rows * h * d
+            || f32_len(a.rel) < a.rows * h * nrel
+            || f32_len(a.sinks) < a.rows * h
+            || f32_len(a.table) < nrel * a.n_extent
+            || a.k_stage.dtype != dtype
+            || a.v_stage.dtype != dtype
+            || a.k_stage.byte_size() < kvh * plane
+            || a.v_stage.byte_size() < kvh * plane
+            || a.k_stage.buf.size() < kvh * plane
+            || a.v_stage.buf.size() < kvh * plane
+            || a.k_cache.iter().chain(a.v_cache.iter()).any(|t| {
+                t.dtype != dtype || t.byte_size() < cache_bytes || t.buf.size() < cache_bytes
+            })
+        {
+            return bad("operand dtype or extent is invalid".into());
+        }
+        self.ensure_kernel(module, src, symbol)?;
+        let planes = |ts: &[GpuTensor]| {
+            KvPlanes(std::array::from_fn(|i| ts[i].buf.as_ptr() as *const c_void))
+        };
+        let stage = |t: &GpuTensor| {
+            let base = t.buf.as_ptr() as *const u8;
+            KvPlanes(std::array::from_fn(|i| {
+                base.wrapping_add(i * plane) as *const c_void
             }))
         };
         let kc = planes(a.k_cache);

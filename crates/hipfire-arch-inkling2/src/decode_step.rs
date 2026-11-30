@@ -639,6 +639,9 @@ impl DecodeArena {
         gs: &Inkling2GpuState,
         embed_row_bytes: usize,
     ) -> Result<Self, String> {
+        if gs.kv_codec != Inkling2KvCodec::F16 {
+            return Err("inkling2 decode: the frozen body requires F16 KV".into());
+        }
         let e = cfg.n_embd;
         if embed_row_bytes != e / 256 * 136 {
             return Err(format!(
