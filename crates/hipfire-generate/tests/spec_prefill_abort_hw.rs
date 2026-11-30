@@ -11,16 +11,23 @@
 //! `class=validation` error terminal. A real failure (an empty prompt) must
 //! stay an `Err`.
 //!
-//! `#[ignore]`d: each test needs a real HIP GPU and its model under
-//! `~/.hipfire/models` (skipped when missing):
+//! These ignored tests need a real HIP GPU and a model under `~/.hipfire/models`.
+//! Run the singleton cases with:
 //!
 //! ```text
-//! cargo test --release -p hipfire-generate --test spec_prefill_abort_hw -- --ignored --test-threads=1
+//! cargo test --release -p hipfire-generate --test spec_prefill_abort_hw -- --ignored --skip qwen4_resident_prefill_abort_restores_pending_hidden --test-threads=1
 //! ```
 //!
 //! - DSpark: `qwen3-8b.mq4` with its `-dspark` sidecar;
 //! - Qwen4 native MTP: `qwen3.8-flash-next-gptq3.mq4`;
 //! - Qwen3.5 MTP: `qwen3.8-27b.mq4-xt` with its `.mtp` sidecar.
+//!
+//! The resident lane case requires `qwen3.8-flash-next-base.mq4-xts` and its
+//! PLE sidecar. Pin the chunk width to make the abort reach an intermediate tile:
+//!
+//! ```text
+//! HIPFIRE_PREFILL_CHUNK_ROWS=512 HIPFIRE_PLE_FORMAT=q4 cargo test --release -p hipfire-generate --test spec_prefill_abort_hw -- qwen4_resident_prefill_abort_restores_pending_hidden --ignored --exact
+//! ```
 
 use hipfire_runtime::loader_api::SpecLoadCfg;
 use hipfire_runtime::spec::PrefillOutcome;
@@ -129,6 +136,114 @@ fn qwen4_native_mtp_prefill_abort_is_a_cancel() {
         ..SpecLoadCfg::default()
     };
     check(&path, spec, "mtp", true);
+}
+
+#[test]
+#[ignore = "needs a HIP GPU, qwen3.8-flash-next-base.mq4-xts, and HIPFIRE_PREFILL_CHUNK_ROWS=512"]
+fn qwen4_resident_prefill_abort_restores_pending_hidden() {
+    use hipfire_arch_qwen4::{lane::LaneSpecConfig, mtp_spec::Qwen4MtpDrafter};
+    use hipfire_runtime::{
+        arch_model::ArchModel,
+        prefill_progress::{prompt_phase, scope_with_sink},
+        session_cache::SessionRoute,
+        spec::Speculator,
+    };
+    use std::rc::Rc;
+
+    let path = model("qwen3.8-flash-next-base.mq4-xts").expect("Flash-Next MTP fixture");
+    let mut gpu = rdna_compute::Gpu::init().expect("Gpu::init");
+    let mut m = hipfire_loader::load_model(
+        &path,
+        PROMPT_LEN + 512,
+        None,
+        None,
+        None,
+        None,
+        1,
+        SpecLoadCfg {
+            mtp: Some(true),
+            dspark: Some(false),
+            dflash: Some(false),
+            ..SpecLoadCfg::default()
+        },
+        &mut gpu,
+    )
+    .expect("load");
+    let mut spec = m.speculator.take().expect("native MTP speculator");
+    let target = m.qwen4_mut().expect("Qwen4 target");
+    target
+        .stage_lanes(
+            &mut gpu,
+            2,
+            2,
+            Some(LaneSpecConfig {
+                k: 3,
+                end_of_turn: None,
+                spec_lanes: None,
+            }),
+        )
+        .expect("stage native MTP lanes");
+    let tokens = prompt();
+    let start = 24;
+    let entry = &tokens[..start];
+    let seed = spec
+        .prefill(&mut gpu, target, entry, entry, 0, false, None, &|| false)
+        .expect("prefill previous turn")
+        .into_first_token()
+        .expect("previous turn seed");
+    assert!(spec
+        .on_forced_advance(&mut gpu, target, &[seed], start, &|| false)
+        .expect("commit previous turn seed"));
+    let mut tokens = tokens;
+    tokens.insert(start, seed);
+    let start = start + 1;
+    target.session_commit_live(&tokens[..start]);
+    assert_eq!(target.session_plan(&tokens, SessionRoute::Mtp), start);
+
+    fn native(s: &mut dyn Speculator) -> &mut Qwen4MtpDrafter {
+        s.drafter_any_mut()
+            .and_then(|any| any.downcast_mut())
+            .expect("Qwen4 MTP drafter")
+    }
+    let read_pending = |gpu: &rdna_compute::Gpu, s: &mut dyn Speculator| {
+        gpu.hip.device_synchronize().expect("drain pending row");
+        gpu.download_raw_bytes(native(s).promotion_parts().unwrap().pending_hidden)
+            .expect("read pending row")
+    };
+    let before = read_pending(&gpu, &mut *spec);
+    native(&mut *spec).set_prefill_rewind(Some(start));
+
+    let progress = Rc::new(Cell::new(0));
+    let done = progress.clone();
+    let _scope = scope_with_sink(
+        "warm",
+        Some(1),
+        Box::new(move |line| {
+            let event: serde_json::Value = serde_json::from_slice(line).unwrap();
+            done.set(event["done"].as_u64().unwrap());
+        }),
+    );
+    let _phase = prompt_phase();
+    assert_eq!(
+        spec.prefill(
+            &mut gpu,
+            target,
+            &tokens,
+            &tokens[start..],
+            start,
+            true,
+            None,
+            &|| progress.get() > 0,
+        ),
+        Ok(PrefillOutcome::Aborted)
+    );
+    assert_eq!(progress.get(), 512, "abort after the first full tile");
+    assert_eq!(target.state.position, start);
+    let after = read_pending(&gpu, &mut *spec);
+    assert!(
+        after == before,
+        "cancel must restore every byte of the pending row before park"
+    );
 }
 
 #[test]

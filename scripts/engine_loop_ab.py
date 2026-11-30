@@ -284,6 +284,7 @@ BATCH_TURNS = {"P": ("Explain how a hash map resolves collisions.", LONG, COLD),
 MTP_PREFILL_TURN0 = "For this conversation, reply with exactly: amber."
 MTP_PREFILL_B = "For a different conversation, reply with exactly: cobalt."
 MTP_PREFILL_LONG = LONG
+MTP_PREFILL_ABORT_PREFIX = "[engine] speculative prefill abort: "
 
 
 
@@ -393,6 +394,22 @@ def native_mtp_batch_identity(loaded):
     return loaded.get("arch"), engine.get("verify"), engine.get("lanes")
 
 
+def parse_prefill_abort_witnesses(log_text):
+    """Read phase witnesses carrying their exact request ID and attempt."""
+    witnesses = []
+    for line in log_text.splitlines():
+        if not line.startswith(MTP_PREFILL_ABORT_PREFIX):
+            continue
+        try:
+            witness = json.loads(line[len(MTP_PREFILL_ABORT_PREFIX):])
+        except json.JSONDecodeError:
+            continue
+        if (isinstance(witness, dict) and set(witness) == {"id", "attempt_id"}
+                and type(witness["id"]) is str and type(witness["attempt_id"]) is int):
+            witnesses.append(witness)
+    return witnesses
+
+
 def run_native_mtp_prefill_sequence(args, route, out, name, abort):
     prefix = f"{out}/{route['name']}.batch.mtp-prefill.{name}"
     wait_gpu_released()
@@ -418,9 +435,8 @@ def run_native_mtp_prefill_sequence(args, route, out, name, abort):
                 "A1r" if abort else "A1", a1)
     finally:
         res["daemon_rc"] = d.close()
-    lines = Path(f"{prefix}.jsonl").read_text().splitlines()
     log = Path(f"{prefix}.stderr").read_text(errors="replace")
-    res["prefill_abort_witnesses"] = refused_records(lines, log, MTP_PREFILL_CANCEL)
+    res["prefill_abort_witnesses"] = parse_prefill_abort_witnesses(log)
     return res
 
 
@@ -439,6 +455,12 @@ def native_mtp_prefill_checks(batch_loaded, test, control):
                 r = run.get(name)
                 if not r or r["type"] != "done" or r["done"].get("loop") != "engine":
                     fails.append(f"{label} {name} did not finish on engine")
+                if name == "B0" and r:
+                    if r["done"].get("finish_reason") not in ("stop", "length", "tool_calls"):
+                        fails.append(f"{label} B0 did not finish normally")
+                    b0_ids = toks(r)
+                    if not b0_ids or any(type(token) is not int for token in b0_ids):
+                        fails.append(f"{label} B0 has no committed token IDs")
     if test and control and native_mtp_batch_identity(test["loaded"]) != native_mtp_batch_identity(control["loaded"]):
         fails.append("independent test/control load acks differ")
     a0, b0 = (toks(test.get("A0")) if test else [], toks(control.get("A0")) if control else [])
@@ -460,7 +482,9 @@ def native_mtp_prefill_checks(batch_loaded, test, control):
     if not (p and control_a1 and control_a1["type"] == "done"
             and p.get("total") == control_a1["done"].get("prefill_tokens")):
         fails.append("A1_abort progress total differs from warm control A1 prefill_tokens")
-    if not test or "A1" not in test.get("prefill_abort_witnesses", []):
+    phase_witness = bool(test and {"id": "A1", "attempt_id": 1}
+                         in test.get("prefill_abort_witnesses", []))
+    if not phase_witness:
         fails.append("A1_abort missing speculative-prefill phase witness")
 
     for label, run, name in (("test", test, "A1_retry"), ("control", control, "A1_control")):
@@ -478,7 +502,7 @@ def native_mtp_prefill_checks(batch_loaded, test, control):
         fails.append("A1 retry/control token ids are empty or differ")
     return {"ok": not fails, "fails": fails, "reuse": reuse,
             "checks": {"retry_control_ids_exact": ids_exact,
-                       "phase_witness": bool(test and "A1" in test.get("prefill_abort_witnesses", []))}}
+                       "phase_witness": phase_witness}}
 
 
 def run_native_mtp_prefill(args, route, out, batch_loaded):
@@ -1558,15 +1582,36 @@ def batch_self_test():
                                                          "done": 4, "total": 12})
         return ({"loaded": loaded, "native_mtp_loaded": True, "daemon_rc": 0, "A0": a0,
                  "B0": row("other"), "A1_abort": abort, "A1_retry": a1,
-                 "prefill_abort_witnesses": ["A1"]},
+                 "prefill_abort_witnesses": [{"id": "A1", "attempt_id": 1}]},
                 {"loaded": loaded, "native_mtp_loaded": True, "daemon_rc": 0, "A0": a0,
                  "B0": row("other"), "A1_control": a1})
     test, control = mtp_rows()
     assert native_mtp_prefill_checks(loaded, test, control)["ok"]
+    for label in ("test", "control"):
+        test, control = mtp_rows()
+        run = test if label == "test" else control
+        run["B0"]["done"]["finish_reason"] = "aborted"
+        assert f"{label} B0 did not finish normally" in native_mtp_prefill_checks(
+            loaded, test, control)["fails"]
+    for label in ("test", "control"):
+        test, control = mtp_rows()
+        run = test if label == "test" else control
+        run["B0"]["ids"] = []
+        assert f"{label} B0 has no committed token IDs" in native_mtp_prefill_checks(
+            loaded, test, control)["fails"]
+    assert parse_prefill_abort_witnesses(
+        '[engine] speculative prefill abort: {"id":"A1","attempt_id":1}\n'
+    ) == [{"id": "A1", "attempt_id": 1}]
+    test, control = mtp_rows()
     test["prefill_abort_witnesses"] = []
     test["A1_retry"]["done"]["cached_tokens"] = 0
     red = native_mtp_prefill_checks(loaded, test, control)
     assert any("phase witness" in f for f in red["fails"]) and any("full A0 turn" in f for f in red["fails"])
+    for witness in ({"id": "A1", "attempt_id": 2}, {"id": "other", "attempt_id": 1}):
+        test, control = mtp_rows()
+        test["prefill_abort_witnesses"] = [witness]
+        assert any("phase witness" in f for f in native_mtp_prefill_checks(
+            loaded, test, control)["fails"])
     test, control = mtp_rows()
     test["A1_abort"]["events"] = [["t", "late"]]
     test["A1_abort"]["done"]["completion_tokens"] = 1
@@ -1735,7 +1780,6 @@ def wire_requests(lines, order):
 
 REFUSAL = re.compile(r"\[engine\] lane record (\d+) not continued")
 RESIDENT_CANCEL = re.compile(r"\[engine\] request (\d+) cancelled on the resident state")
-MTP_PREFILL_CANCEL = re.compile(r"\[engine\] request (\d+) cancelled inside speculative prefill")
 
 
 def refused_followups(lines, log_text, order):

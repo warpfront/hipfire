@@ -226,8 +226,8 @@ pub struct DraftForwards<'a> {
     pub temperature: f32,
     /// When the prompt finished (the prefill/decode split).
     pub prompt_done: &'a mut Option<Instant>,
-    /// The attempt and scheduler tag of a resident batch request.
-    pub batch: Option<(u64, u64)>,
+    /// The attempt of a resident batch request.
+    pub attempt_id: Option<u64>,
 }
 
 fn set_prefill_rewind(d: &mut dyn Speculator, start: Option<usize>) {
@@ -255,8 +255,8 @@ impl Forwards for DraftForwards<'_> {
     ) -> Result<Option<u32>, String> {
         let id = self.id;
         let _progress = self
-            .batch
-            .map(|(attempt, _)| hipfire_runtime::prefill_progress::scope(id, Some(attempt)));
+            .attempt_id
+            .map(|attempt| hipfire_runtime::prefill_progress::scope(id, Some(attempt)));
         let prompt = self.prompt;
         // The request writes the prompt, its budget and one window past the
         // last seed (one-shot advisory for the session begin inside prefill).
@@ -269,7 +269,7 @@ impl Forwards for DraftForwards<'_> {
         // Two-stage prefill: the first token returns before the drafter's
         // last head fill ([`Forwards::finish_prefill`]).
         d.defer_prefill_tail(true);
-        if self.batch.is_some() && start > 0 {
+        if self.attempt_id.is_some() && start > 0 {
             set_prefill_rewind(d, Some(start));
         }
         let outcome = spec_prefill(
@@ -286,7 +286,7 @@ impl Forwards for DraftForwards<'_> {
             &|| check_abort(id),
         );
         d.defer_prefill_tail(false);
-        if self.batch.is_some() && start > 0 {
+        if self.attempt_id.is_some() && start > 0 {
             set_prefill_rewind(d, None);
         }
         match outcome? {
@@ -301,8 +301,11 @@ impl Forwards for DraftForwards<'_> {
                 Ok(Some(first_token))
             }
             PrefillOutcome::Aborted => {
-                if let Some((_, tag)) = self.batch {
-                    eprintln!("[engine] request {tag} cancelled inside speculative prefill");
+                if let Some(attempt_id) = self.attempt_id {
+                    eprintln!(
+                        "[engine] speculative prefill abort: {}",
+                        serde_json::json!({"id": self.id, "attempt_id": attempt_id})
+                    );
                 }
                 Ok(None)
             }

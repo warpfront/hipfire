@@ -507,24 +507,28 @@ LONG (2936 suffix rows on the route fixture) reports intermediate progress
 without changing the prompt.
 
 The two isolated load acks must identify the same native-MTP route, and A0's
-token IDs must match across loads. A1 abort must finish with `loop: "engine"`,
+token IDs must match across loads. In both arms, B0 must finish with a normal
+success reason (`stop`, `length` or `tool_calls`) and have nonempty committed
+token IDs. A1 abort must finish with `loop: "engine"`,
 `finish_reason: "aborted"`, `done.completion_tokens: 0`, no token/reasoning
 events and no committed IDs. It must carry the engine stderr phase witness
-`[engine] request <tag> cancelled inside speculative prefill` mapped to A1 by
-`gen_start` order. Its progress `total` must equal the no-cancel A1's
-`prefill_tokens`, proving it started with the same warm suffix. Both retry and
-control must reuse the full committed A0 turn, and their nonempty token-ID
-sequences must match exactly. A missing phase witness and lost A0 reuse fail
-independently.
+`[engine] speculative prefill abort: {"id":"A1","attempt_id":1}`. The witness's
+JSON carries the exact `(id, attempt_id)` pair, so the check does not infer
+request identity from `gen_start` order. Its progress `total` must equal the
+no-cancel A1's `prefill_tokens`, proving it started with the same warm suffix.
+Both retry and control must reuse the full committed A0 turn, and their
+nonempty token-ID sequences must match exactly. A missing or mis-correlated
+phase witness and lost A0 reuse fail independently.
 
 The receipt stores `batch.native_mtp_prefill` (`ok`, `fails`, `reuse`,
 `checks`, `test`, `control`); it is `null` outside native Qwen4 MTP selection,
 but present and failing if an explicitly enabled Qwen4 route lacks the expected
-MTP/window ack. Each run includes its load ack, daemon status, request
-results and mapped `prefill_abort_witnesses`; A1 abort also records
-`abort_sent` and the triggering `prefill_progress`. `--self-test` includes
-missing-witness plus reuse-loss, late-cancel, wrong-attempt and token-ID
-mismatch cases.
+MTP/window ack. Each run includes its load ack, daemon status, request results
+and parsed `prefill_abort_witnesses` as JSON objects containing `id` and
+`attempt_id`; A1 abort also records `abort_sent` and the triggering `prefill_progress`.
+`--self-test` includes cancelled B0 and missing B0 IDs on both isolated arms,
+missing/mis-correlated phase witnesses, reuse-loss, late-cancel, wrong-attempt
+and token-ID mismatch cases.
 
 Run the canonical route with:
 

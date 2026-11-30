@@ -521,7 +521,7 @@ impl Job<'_> {
                 budget,
                 temperature,
                 prompt_done: &mut prompt_done,
-                batch: None,
+                attempt_id: None,
             },
             &mut *emitter,
         );
