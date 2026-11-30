@@ -247,6 +247,11 @@ fn run_codec(codec: Inkling2KvCodec, out: &mut std::fs::File, cases: &[String]) 
 #[ignore = "needs the typed-XTS artifact on a gfx1201 / gfx1100 / gfx1151 card"]
 fn glue_state_digest() {
     let path = std::env::var("INKLING2_STATE_OUT").expect("INKLING2_STATE_OUT");
+    // Old-stock arm of the EXPERT-M1 oracle: the same binary with the product expert selector forced
+    // off (test-only hook; the incumbent expert kernel runs everywhere).
+    if std::env::var("INKLING2_EXPERT_M1_OFF").as_deref() == Ok("1") {
+        rdna_compute::moe_grouped_qt44_iu4::expert_m1::lab_force_off(true);
+    }
     let codec = match std::env::var("INKLING2_KV").as_deref() {
         Ok("q8") => Inkling2KvCodec::Q8,
         Ok("f16") | Err(_) => Inkling2KvCodec::F16,
