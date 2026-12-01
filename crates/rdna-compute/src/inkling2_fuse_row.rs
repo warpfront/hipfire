@@ -23,6 +23,11 @@
 //!   are deterministic), and the per-slot AWQ+FWHT producer
 //!   (`ink_pf_rotate_awq_slots`) quantized into the A8 MMQ sidecar
 //!   (`quantize_int8_mmq_ds128`) the grouped gate/up GEMM reads.
+//! * [`INKLING2_FZ_ROUTE_TOPK_OWN`] + [`INKLING2_FZ_ROUTE_PROD_OWN`]
+//!   ([`Gpu::inkling2_fz_route_row_owned`], gfx1100): the same routing as two
+//!   separately named launches so the AWQ-table reads of the producer are a
+//!   certifiable sealed-table access (expert id by scalar load, bound
+//!   `n_experts`); only the owned whole-step program launches them.
 
 use std::ffi::c_void;
 
@@ -283,6 +288,210 @@ extern "C" __global__ __launch_bounds__(FZR_THREADS) void inkling2_fz_route_row_
 "#
 );
 
+/// Module of the exact-object gfx1100 owned route-row pair ([`Gpu::inkling2_fz_route_row_owned`]).
+pub const INKLING2_FUSE_ROW_ROUTE_OWN_MODULE: &str = "inkling2_fuse_row_route_own_gfx11";
+
+/// Owned route row, launch 1 of 2: sigmoid + bias top-k, renormalized weights, scatter tables.
+pub const INKLING2_FZ_ROUTE_TOPK_OWN: &str = "inkling2_fz_route_topk_own_gfx11";
+
+/// Owned route row, launch 2 of 2: per-slot AWQ + FWHT producer quantized into the A8 sidecar.
+pub const INKLING2_FZ_ROUTE_PROD_OWN: &str = "inkling2_fz_route_prod_own_gfx11";
+
+/// HIP source of the owned route-row pair (gfx1100). The incumbent
+/// [`INKLING2_FZ_ROUTE_ROW`] is one launch whose phase 3 takes the chosen expert ids from LDS;
+/// railgun-cert's sealed-table analysis only accepts a table index that is a scalar load
+/// (`s_load_b32`) or a kernarg scalar, so that kernel's AWQ-table reads stay `Unknown`. Here the
+/// same arithmetic is two launches: [`INKLING2_FZ_ROUTE_TOPK_OWN`] (the incumbent's phases 1 and 2,
+/// one block) writes the ids, and [`INKLING2_FZ_ROUTE_PROD_OWN`] (phase 3, one wave per
+/// (slot, 256-group) task) reads them back with a uniform scalar load, guards `id < n_experts`
+/// before the table entry load, and quantizes with the incumbent's own `fz_awq_fwht` and
+/// `quantize_block_i8_128_wave`. An id outside `[0, n_experts)` (never produced by the top-k)
+/// writes the all-zero A8 block instead of reading outside the table.
+pub const INKLING2_FUSE_ROW_ROUTE_OWN_GFX11_HIP_SRC: &str = concat!(
+    "#define HIPFIRE_BLOCK_I8_128_QUANT_NO_STANDALONE 1\n",
+    include_str!("../../../kernels/src/block_i8_128_quant.hip"),
+    fz_awq_fwht_hip!(),
+    r#"
+
+#define FZR_THREADS 1024
+#define FZR_WAVES (FZR_THREADS / 32)
+#define FZR_MAX_E 1024
+#define FZR_MAX_K 8
+#define FZR_LOWEST (-3.4028234663852886e38f)  /* -FLT_MAX */
+
+// (v, i) beats (mv, mi): higher selection score, the lower expert id on a tie.
+__device__ __forceinline__ void fzr_best(float& v, int& i, float ov, int oi)
+{
+    if (ov > v || (ov == v && oi < i)) {
+        v = ov;
+        i = oi;
+    }
+}
+
+__device__ __forceinline__ void fzr_wave_sync()
+{
+    __builtin_amdgcn_fence(__ATOMIC_RELEASE, "wavefront");
+    __builtin_amdgcn_wave_barrier();
+    __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "wavefront");
+}
+
+// Phases 1 and 2 of `inkling2_fz_route_row_f32`, one block of 1024: top-k with the incumbent's
+// scores, tie order and non-finite repair, rank-order weights, the grouped scatter tables.
+extern "C" __global__ __launch_bounds__(FZR_THREADS) void inkling2_fz_route_topk_own_gfx11(
+    const float* __restrict__ logits,
+    const float* __restrict__ bias,
+    int* __restrict__ idx_out,
+    float* __restrict__ w_out,
+    int* __restrict__ counts,
+    int* __restrict__ offsets,
+    int* __restrict__ sorted_slot,
+    int* __restrict__ tile_ids,
+    int* __restrict__ inverse_perm,
+    int n_experts,
+    int top_k,
+    float eps,
+    float scale,
+    int m_total_max,
+    int block_m)
+{
+    __shared__ float scores[FZR_MAX_E];
+    __shared__ float sel[FZR_MAX_E];
+    __shared__ float red_val[FZR_WAVES];
+    __shared__ int red_idx[FZR_WAVES];
+    __shared__ int chosen_idx[FZR_MAX_K];
+    __shared__ float chosen_score[FZR_MAX_K];
+    __shared__ float chosen_w[FZR_MAX_K];
+
+    const int tid = threadIdx.x;
+    const int wave = tid >> 5;
+    const int lane = tid & 31;
+
+    for (int e = tid; e < n_experts; e += FZR_THREADS) {
+        const float sg = 1.0f / (1.0f + expf(-logits[e]));
+        scores[e] = sg;
+        sel[e] = (bias != nullptr) ? (sg + bias[e]) : sg;
+    }
+    __syncthreads();
+    for (int e = tid; e < n_experts; e += FZR_THREADS) {
+        const float v = sel[e];
+        sel[e] = (v >= FZR_LOWEST) ? v : FZR_LOWEST;
+    }
+    __syncthreads();
+    for (int r = 0; r < top_k; ++r) {
+        float best_v = -INFINITY;
+        int best_i = 0x7fffffff;
+        for (int e = tid; e < n_experts; e += FZR_THREADS) {
+            const float v = sel[e];
+            if (v > best_v) {
+                best_v = v;
+                best_i = e;
+            }
+        }
+        for (int off = 16; off > 0; off >>= 1) {
+            const float ov = __shfl_xor(best_v, off, 32);
+            const int oi = __shfl_xor(best_i, off, 32);
+            fzr_best(best_v, best_i, ov, oi);
+        }
+        if (lane == 0) {
+            red_val[wave] = best_v;
+            red_idx[wave] = best_i;
+        }
+        __syncthreads();
+        if (wave == 0) {
+            best_v = red_val[lane];
+            best_i = red_idx[lane];
+            for (int off = 16; off > 0; off >>= 1) {
+                const float ov = __shfl_xor(best_v, off, 32);
+                const int oi = __shfl_xor(best_i, off, 32);
+                fzr_best(best_v, best_i, ov, oi);
+            }
+            if (lane == 0) {
+                chosen_idx[r] = best_i;
+                chosen_score[r] = scores[best_i];
+                sel[best_i] = -INFINITY;
+            }
+        }
+        __syncthreads();
+    }
+    if (tid == 0) {
+        float sum = 0.0f;
+        for (int r = 0; r < top_k; ++r) sum += chosen_score[r];
+        const float denom = sum + eps;
+        for (int r = 0; r < top_k; ++r) chosen_w[r] = (chosen_score[r] / denom) * scale;
+    }
+    __syncthreads();
+    if (tid < top_k) {
+        idx_out[tid] = chosen_idx[tid];
+        w_out[tid] = chosen_w[tid];
+    }
+
+    for (int i = tid; i < m_total_max; i += FZR_THREADS) sorted_slot[i] = -1;
+    for (int i = tid; i < m_total_max / block_m; i += FZR_THREADS) tile_ids[i] = -1;
+    for (int e = tid; e < n_experts; e += FZR_THREADS) {
+        int below = 0;
+        bool hit = false;
+        for (int r = 0; r < top_k; ++r) {
+            below += chosen_idx[r] < e ? 1 : 0;
+            hit = hit || chosen_idx[r] == e;
+        }
+        offsets[e] = below * block_m;
+        counts[e] = hit ? block_m : 0;
+    }
+    if (tid == 0) offsets[n_experts] = top_k * block_m;
+    __syncthreads();
+    if (tid < top_k) {
+        const int e = chosen_idx[tid];
+        int rank = 0;
+        for (int r = 0; r < top_k; ++r) rank += chosen_idx[r] < e ? 1 : 0;
+        sorted_slot[rank * block_m] = tid;
+        inverse_perm[tid] = rank * block_m;
+        tile_ids[rank] = e;
+    }
+}
+
+// Phase 3 of `inkling2_fz_route_row_f32`: block t is the task (slot s, 256-group g) of the
+// incumbent's wave t. The expert id is a uniform scalar load of `expert_ids[s]`; the unsigned
+// compare against `n_experts` dominates the table entry load, so the AWQ pointer is read only
+// from `scale_ptrs[0, n_experts)`.
+extern "C" __global__ __launch_bounds__(32) void inkling2_fz_route_prod_own_gfx11(
+    const int* __restrict__ expert_ids,
+    const float* __restrict__ x_in,
+    const unsigned long long* __restrict__ scale_ptrs,
+    const float* __restrict__ signs1,
+    const float* __restrict__ signs2,
+    block_i8_128* __restrict__ xq,
+    int n_experts,
+    int top_k,
+    int K)
+{
+    __shared__ float rot[256];
+    const int lane = threadIdx.x;
+    const int groups = K / 256;
+    const int t = (int)blockIdx.x;
+    if (t >= top_k * groups) return;
+    const int s = t / groups;
+    const int g = t - s * groups;
+    const int e = expert_ids[s];
+    if ((unsigned)e < (unsigned)n_experts) {
+        const float* __restrict__ awq = reinterpret_cast<const float*>(scale_ptrs[e]);
+        const float* xr = x_in + g * 256 + lane * 8;
+        const float xv[8] = {xr[0], xr[1], xr[2], xr[3], xr[4], xr[5], xr[6], xr[7]};
+        fz_awq_fwht(xv, awq + g * 256, rot, signs1, signs2, 0, lane);
+    } else {
+#pragma unroll
+        for (int i = 0; i < 8; ++i) rot[lane * 8 + i] = 0.0f;
+    }
+    fzr_wave_sync();
+#pragma unroll
+    for (int b = 0; b < 2; ++b) {
+        const float* src = rot + b * 128 + lane * 4;
+        const float qv[4] = {src[0], src[1], src[2], src[3]};
+        quantize_block_i8_128_wave(qv, xq + (size_t)(2 * g + b) * top_k + s, lane);
+    }
+}
+"#
+);
+
 /// One segment of [`Gpu::inkling2_fz_gemv_segs`]: `y [m] = W [m, k] . x_rot [k]`
 /// for an MQ4-G256-v2 `w` and an already AWQ+FWHT-rotated `x_rot`.
 pub struct FzGemvSeg<'a> {
@@ -465,6 +674,9 @@ impl Gpu {
         &mut self,
         a: &Inkling2FzRouteRow<'_>,
     ) -> HipResult<Int8MmqPrepared> {
+        if crate::owned_subst::active(crate::owned_subst::Subst::RouteRow) {
+            return self.inkling2_fz_route_row_owned(a);
+        }
         self.bind_thread()?;
         if !self.inkling2_fz_route_row_arch_admitted() {
             return Err(HipError::new(
@@ -541,6 +753,131 @@ impl Gpu {
             INKLING2_FZ_ROUTE_ROW,
             [blocks, 1, 1],
             [1024, 1, 1],
+            0,
+            b.as_mut_slice(),
+            ReplayLaunchBindings::NONE,
+        )?;
+        Ok(Int8MmqPrepared::from_reservation(res))
+    }
+}
+
+impl Gpu {
+    /// The exact card of the owned route-row pair: the gfx1100 object is the certified one.
+    pub fn inkling2_fz_route_row_owned_arch_admitted(&self) -> bool {
+        self.arch_caps.is_gfx1100()
+    }
+
+    /// [`Gpu::inkling2_fz_route_row`]'s operands and A8 sidecar through the owned pair
+    /// ([`INKLING2_FUSE_ROW_ROUTE_OWN_GFX11_HIP_SRC`]): `topk` (one block: routing outputs and
+    /// scatter tables) then `prod` (one wave per (slot, 256-group) task: AWQ + FWHT + A8 quantize,
+    /// reading the ids `topk` wrote to `topk_idx`). Every output byte is the incumbent's.
+    /// Reserves the sidecar exactly as the incumbent does and returns it prepared.
+    pub fn inkling2_fz_route_row_owned(
+        &mut self,
+        a: &Inkling2FzRouteRow<'_>,
+    ) -> HipResult<Int8MmqPrepared> {
+        self.bind_thread()?;
+        if !self.inkling2_fz_route_row_owned_arch_admitted() {
+            return Err(HipError::new(
+                0,
+                "inkling2_fz_route_row_owned: exact gfx1100 only",
+            ));
+        }
+        let f32_len = |t: &GpuTensor| t.buf.size() / 4;
+        let (ne, tk, k) = (a.n_experts, a.top_k, a.k);
+        if ne == 0
+            || ne > FZ_ROUTE_MAX_E
+            || tk == 0
+            || tk > FZ_ROUTE_MAX_K
+            || tk > ne
+            || k == 0
+            || k % 256 != 0
+            || a.block_m == 0
+            || a.m_total_max < tk * a.block_m
+            || a.m_total_max % a.block_m != 0
+            || f32_len(a.logits) < ne
+            || a.correction_bias.is_some_and(|b| f32_len(b) < ne)
+            || f32_len(a.topk_idx) < tk
+            || f32_len(a.topk_w) < tk
+            || f32_len(a.counts) < ne
+            || f32_len(a.offsets) < ne + 1
+            || f32_len(a.sorted) < a.m_total_max
+            || f32_len(a.tiles) < a.m_total_max / a.block_m
+            || f32_len(a.inverse) < tk
+            || f32_len(a.x) < k
+            || a.awq_ptrs.buf.size() < ne * 8
+        {
+            return Err(HipError::new(
+                0,
+                "inkling2_fz_route_row_owned: operand shape",
+            ));
+        }
+        self.ensure_mq_signs()?;
+        let (s1, s2) = match (
+            self.scratch.mq_signs1.as_ref(),
+            self.scratch.mq_signs2.as_ref(),
+        ) {
+            (Some(x), Some(y)) => (
+                x.buf.as_ptr() as *const c_void,
+                y.buf.as_ptr() as *const c_void,
+            ),
+            _ => return Err(HipError::new(0, "inkling2_fz_route_row_owned: no mq signs")),
+        };
+        let res: Int8MmqReservation = self.reserve_int8_mmq(k, tk)?;
+        self.ensure_kernel(
+            INKLING2_FUSE_ROW_ROUTE_OWN_MODULE,
+            INKLING2_FUSE_ROW_ROUTE_OWN_GFX11_HIP_SRC,
+            INKLING2_FZ_ROUTE_TOPK_OWN,
+        )?;
+        self.ensure_kernel(
+            INKLING2_FUSE_ROW_ROUTE_OWN_MODULE,
+            INKLING2_FUSE_ROW_ROUTE_OWN_GFX11_HIP_SRC,
+            INKLING2_FZ_ROUTE_PROD_OWN,
+        )?;
+        let p = |t: &GpuTensor| t.buf.as_ptr() as *const c_void;
+        let mut b = KernargBlob::new();
+        b.push_ptr(p(a.logits));
+        b.push_ptr(a.correction_bias.map_or(std::ptr::null(), p));
+        b.push_ptr(p(a.topk_idx));
+        b.push_ptr(p(a.topk_w));
+        b.push_ptr(p(a.counts));
+        b.push_ptr(p(a.offsets));
+        b.push_ptr(p(a.sorted));
+        b.push_ptr(p(a.tiles));
+        b.push_ptr(p(a.inverse));
+        b.push_i32(ne as i32);
+        b.push_i32(tk as i32);
+        b.push_f32(a.eps);
+        b.push_f32(a.scale);
+        b.push_i32(a.m_total_max as i32);
+        b.push_i32(a.block_m as i32);
+        b.pad_to(16);
+        self.launch_blob_recorded(
+            INKLING2_FZ_ROUTE_TOPK_OWN,
+            [1, 1, 1],
+            [1024, 1, 1],
+            0,
+            b.as_mut_slice(),
+            ReplayLaunchBindings::NONE,
+        )?;
+        let mut b = KernargBlob::new();
+        b.push_ptr(p(a.topk_idx));
+        b.push_ptr(p(a.x));
+        b.push_ptr(p(a.awq_ptrs));
+        b.push_ptr(s1);
+        b.push_ptr(s2);
+        b.push_ptr(res.ptr() as *const c_void);
+        b.push_i32(ne as i32);
+        b.push_i32(tk as i32);
+        b.push_i32(k as i32);
+        b.pad_to(16);
+        // One (slot, 256-group) task per block of one wave.
+        let tasks = u32::try_from(tk * (k / 256))
+            .map_err(|_| HipError::new(0, "inkling2_fz_route_row_owned: grid"))?;
+        self.launch_blob_recorded(
+            INKLING2_FZ_ROUTE_PROD_OWN,
+            [tasks, 1, 1],
+            [32, 1, 1],
             0,
             b.as_mut_slice(),
             ReplayLaunchBindings::NONE,
