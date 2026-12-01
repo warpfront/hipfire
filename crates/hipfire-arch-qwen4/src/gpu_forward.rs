@@ -1847,7 +1847,7 @@ impl Qwen4MoeLayerRuntime {
                 &self.expert_gate_up_ptrs,
                 &self.expert_down_ptrs,
                 None,
-                None,
+                self.slab.as_ref().and_then(|slab| slab.codec_tags.as_ref()),
                 entries,
             )
         } else {
@@ -17538,8 +17538,8 @@ impl Qwen4GpuForward {
                 },
                 bundle.state.position,
                 hipfire_dispatch::retained_bodies::RetainedStorageLayout {
-                    // This capacity only increases on successful ring replacement.
-                    ring_generation: bundle.state.row_capture_rows(),
+                    state_id: bundle.state.retained_state_id(),
+                    ring_rows: bundle.state.row_capture_rows(),
                     output_generation: bundle.spec_hidden_generation,
                     output_base: hidden.buf.as_ptr() as usize,
                 },

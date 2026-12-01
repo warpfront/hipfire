@@ -6914,7 +6914,9 @@ impl Qwen4MtpDrafter {
 
     /// Report one finished external window: `drafts` offered, `emitted`
     /// tokens committed, `wall_us` of its whole window (drafting, verify and
-    /// commit).  Counts toward the shared probe budget, prices external
+    /// commit).  A window that records or prepares a retained verify body is
+    /// observed unpriced; its later replay is priced normally.
+    /// Counts toward the shared probe budget, prices external
     /// windows separately from the native agreement, and feeds the realized
     /// mixture of all windows.  A request stays alive on a losing native
     /// route only while external windows are measured and unblocked and the
@@ -6928,6 +6930,7 @@ impl Qwen4MtpDrafter {
         emitted: usize,
         wall_us: f32,
         drafts: usize,
+        recorded: bool,
     ) -> bool {
         // With the copy lane, the first takeover of a candidate count binds
         // that row count's specialised verify symbols, as the first native
@@ -6945,21 +6948,30 @@ impl Qwen4MtpDrafter {
         if !self.floor_enabled || self.follower {
             return false;
         }
+        let priced_us = if first_use || recorded {
+            f32::NAN
+        } else {
+            wall_us
+        };
         let stop = if self.copy_lane {
-            let priced_us = if first_use { f32::NAN } else { wall_us };
             self.floor
                 .observe_external_copy(emitted, priced_us, drafts, &self.agreement)
         } else {
             self.floor
-                .observe_external(emitted, wall_us, drafts, &self.agreement)
+                .observe_external(emitted, priced_us, drafts, &self.agreement)
         };
         if floor_trace_enabled() {
+            let event = if recorded {
+                "external_record"
+            } else {
+                "external"
+            };
             eprintln!(
                 "{}",
                 self.floor.trace_line(
                     FLOOR_TRACE_PREFIX,
                     &self.agreement,
-                    "external",
+                    event,
                     wall_us,
                     emitted,
                     drafts
@@ -7350,6 +7362,10 @@ impl Qwen4MtpDrafter {
         let wall_start = probe
             .as_ref()
             .map_or_else(Instant::now, |probe| probe.start);
+        let record_serial_before = Self::bundle(target)?
+            .execution
+            .as_ref()
+            .map_or(0, |forward| forward.retained_record_serial());
         let candidates = std::mem::take(&mut self.ngram_candidates);
         let window = self.takeover_window(
             gpu,
@@ -7363,12 +7379,17 @@ impl Qwen4MtpDrafter {
         );
         self.ngram_candidates = candidates;
         let window = window?;
+        let recorded = Self::bundle(target)?
+            .execution
+            .as_ref()
+            .map_or(0, |forward| forward.retained_record_serial())
+            != record_serial_before;
         let wall_us = if self.floor_enabled && !Self::floor_forced() {
             synced_elapsed_us(gpu, wall_start)?
         } else {
             f32::NAN
         };
-        self.finish_takeover(&window, wall_us);
+        self.finish_takeover(&window, wall_us, recorded);
         Ok(window)
     }
 
@@ -7378,7 +7399,7 @@ impl Qwen4MtpDrafter {
     /// takeovers for the rest of the request. Without the copy lane it also
     /// updates the takeover yield (`ngram_yield`) and feeds the pool's
     /// low-acceptance clear (`observe_result`).
-    fn finish_takeover(&mut self, window: &MtpWindow, wall_us: f32) {
+    fn finish_takeover(&mut self, window: &MtpWindow, wall_us: f32, recorded: bool) {
         if !self.copy_lane {
             let decay = self.agreement_decay;
             self.ngram_yield.0 = self.ngram_yield.0 * decay + window.committed.len() as f32;
@@ -7398,6 +7419,7 @@ impl Qwen4MtpDrafter {
                 window.committed.len(),
                 wall_us,
                 window.drafts_generated,
+                recorded,
             )
         {
             self.ngram_active = false;
@@ -12833,7 +12855,7 @@ mod tests {
         for drafter in [&mut leader, &mut replica] {
             drafter.floor.seed_calibrated(1_000_000.0);
             drafter.floor_observe_native(false, NativeWindow::Interleaved, &window, 10.0, 1);
-            assert!(!drafter.floor_observe_external_window(2, 10.0, 1));
+            assert!(!drafter.floor_observe_external_window(2, 10.0, 1, false));
         }
         assert_eq!(leader.floor.diagnostics().observed, 2);
         assert_eq!(replica.floor.diagnostics().observed, 0);
@@ -13416,8 +13438,8 @@ mod tests {
     fn floor_optout_external_windows_never_stop_takeover_or_retire() {
         let mut drafter = floor_drafter(false);
         for _ in 0..(4 * FLOOR_PROBE_WINDOWS) {
-            assert!(!drafter.floor_observe_external_window(0, f32::INFINITY, 4));
-            assert!(!drafter.floor_observe_external_window(1, 1.0e9, 4));
+            assert!(!drafter.floor_observe_external_window(0, f32::INFINITY, 4, false));
+            assert!(!drafter.floor_observe_external_window(1, 1.0e9, 4, false));
         }
         assert!(!drafter.floor.retired());
         assert_eq!(drafter.floor.diagnostics().probes, 0);
@@ -13498,7 +13520,7 @@ mod tests {
         drafter.floor.observe_calibration(30.0, &bad);
         let mut stopped = false;
         for _ in 0..30 {
-            if drafter.floor_observe_external_window(1, 1.0e9, 4) {
+            if drafter.floor_observe_external_window(1, 1.0e9, 4, false) {
                 stopped = true;
                 break;
             }
@@ -14639,7 +14661,7 @@ mod tests {
                     drafts_generated: candidates.len(),
                 };
                 let us = halo_takeover_us(candidates.len());
-                drafter.finish_takeover(&window, us);
+                drafter.finish_takeover(&window, us, false);
                 let take = candidates.len();
                 (
                     CopyWindow::Takeover {
@@ -15097,13 +15119,49 @@ mod tests {
         drafter.copy_lane = true;
         drafter.floor.observe_calibration(ar, &drafter.agreement);
         for _ in 0..3 {
-            drafter.floor_observe_external_window(8, 90_000.0, 7);
+            drafter.floor_observe_external_window(8, 90_000.0, 7, false);
         }
         let decay = drafter.floor.diagnostics().decay;
         let (sum, windows) = drafter.floor.diagnostics().external_depth[7];
         assert!((windows - (1.0 + decay)).abs() < 1e-5, "{windows}");
         assert!((sum - 90_000.0 * (1.0 + decay)).abs() < 1.0, "{sum}");
         assert_eq!(drafter.ngram_warm_depths, 1 << 7);
+    }
+
+    #[test]
+    fn takeover_record_or_prepare_at_a_depth_is_unpriced_but_replay_is_priced() {
+        let window = window(1, 3);
+        for copy_lane in [false, true] {
+            let mut drafter = floor_drafter(true).with_copy_lane(copy_lane);
+            drafter.floor.seed_calibrated(1_000_000.0);
+
+            // The first use keeps its existing price/warm-depth behavior.
+            drafter.finish_takeover(&window, 100_000.0, false);
+            let first = drafter.floor.diagnostics();
+            if copy_lane {
+                assert_eq!(first.external, (0.0, 0.0));
+                assert_eq!(drafter.ngram_warm_depths, 1 << 3);
+            } else {
+                assert_eq!(first.external, (100_000.0, 2.0));
+            }
+
+            // Preparing a retained record at the same depth spends a probe
+            // but must not contaminate the steady-state price.
+            drafter.finish_takeover(&window, 900_000.0, true);
+            let recorded = drafter.floor.diagnostics();
+            assert_eq!(recorded.external, first.external);
+            assert_eq!(recorded.probes, first.probes + 1);
+
+            // The same-depth replay is an ordinary priced external window.
+            drafter.finish_takeover(&window, 80_000.0, false);
+            let replay = drafter.floor.diagnostics();
+            assert!(replay.external.0 > recorded.external.0);
+            assert!(replay.external.1 > recorded.external.1);
+            assert_eq!(replay.probes, recorded.probes + 1);
+            assert_eq!(drafter.request_stats().ngram_mod_windows, 3);
+            assert_eq!(drafter.request_stats().ngram_mod_drafts, 9);
+            assert_eq!(drafter.request_stats().ngram_mod_accepted, 3);
+        }
     }
 
     /// A prompt holding `span`, and for every five-token window of
@@ -15252,12 +15310,12 @@ mod tests {
             accepted: 0,
             drafts_generated: 4,
         };
-        drafter.finish_takeover(&wasted, halo_takeover_us(4));
+        drafter.finish_takeover(&wasted, halo_takeover_us(4), false);
         assert!(
             drafter.ngram_active,
             "an unpriced takeover cannot block the lane"
         );
-        drafter.finish_takeover(&wasted, halo_takeover_us(4));
+        drafter.finish_takeover(&wasted, halo_takeover_us(4), false);
         assert!(!drafter.ngram_active && drafter.floor.retired());
         assert_eq!(drafter.request_stats().ngram_mod_windows, 2);
         assert!(drafter.request_stats().mtp_retired);
