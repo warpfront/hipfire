@@ -656,7 +656,11 @@ fn recorded_tapes_incumbent_one_launch_owned_two() {
     assert_eq!((own[1].grid, own[1].block), ([8 * 9, 1, 1], [32, 1, 1]));
     // The guarded fused kernel: one launch, the incumbent's 144 B blob, and the pinned grid (it has
     // no task loop, so the grid is part of the contract).
-    assert_eq!(kernels(&fused), [INKLING2_FZ_ROUTE_ROW_FUSED_OWN], "fused tape");
+    assert_eq!(
+        kernels(&fused),
+        [INKLING2_FZ_ROUTE_ROW_FUSED_OWN],
+        "fused tape"
+    );
     assert_eq!(fused[0].kernarg.len(), 144, "fused blob");
     assert_eq!(fused[0].grid, [fz_route_row_fused_blocks(8, 2304), 1, 1]);
     assert_eq!(fused[0].grid, inc[0].grid, "fused grid == incumbent grid");

@@ -24,7 +24,7 @@
 //!   (`ink_pf_rotate_awq_slots`) quantized into the A8 MMQ sidecar
 //!   (`quantize_int8_mmq_ds128`) the grouped gate/up GEMM reads.
 //! * [`INKLING2_FZ_ROUTE_TOPK_OWN`] + [`INKLING2_FZ_ROUTE_PROD_OWN`]
-//!   ([`Gpu::inkling2_fz_route_row_owned`], gfx1100): the same routing as two
+//!   ([`Gpu::inkling2_fz_route_row_owned`], gfx1100 and gfx1201): the same routing as two
 //!   separately named launches so the AWQ-table reads of the producer are a
 //!   certifiable sealed-table access (expert id by scalar load, bound
 //!   `n_experts`); only the owned whole-step program launches them.
@@ -766,9 +766,10 @@ impl Gpu {
 }
 
 impl Gpu {
-    /// The exact card of the owned route-row pair: the gfx1100 object is the certified one.
+    /// The exact cards of the owned route-row pair: gfx1100 (certified object) and gfx1201 (the same
+    /// HIP source recompiled for the exact target; hardware oracle and timing gate on the R9700).
     pub fn inkling2_fz_route_row_owned_arch_admitted(&self) -> bool {
-        self.arch_caps.is_gfx1100()
+        self.arch_caps.is_gfx1100() || self.arch_caps.is_gfx1201()
     }
 
     /// [`Gpu::inkling2_fz_route_row`]'s operands and A8 sidecar through the owned pair
@@ -784,7 +785,7 @@ impl Gpu {
         if !self.inkling2_fz_route_row_owned_arch_admitted() {
             return Err(HipError::new(
                 0,
-                "inkling2_fz_route_row_owned: exact gfx1100 only",
+                "inkling2_fz_route_row_owned: exact gfx1100 / gfx1201 only",
             ));
         }
         let f32_len = |t: &GpuTensor| t.buf.size() / 4;
@@ -1226,7 +1227,10 @@ mod fused_grid_tests {
                 let blocks = fz_route_row_fused_blocks(tk, k) as usize;
                 assert!(blocks >= 1, "tk={tk} k={k}");
                 assert!(32 * blocks >= tk * (k / 256), "tk={tk} k={k}");
-                assert!(32 * (blocks - 1) < tk * (k / 256), "tk={tk} k={k}: not minimal");
+                assert!(
+                    32 * (blocks - 1) < tk * (k / 256),
+                    "tk={tk} k={k}: not minimal"
+                );
             }
         }
     }
