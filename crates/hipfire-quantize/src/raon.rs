@@ -793,6 +793,41 @@ pub(crate) fn verify_symmetric_headers(name: &str, data: &[u8]) -> Result<usize,
     Ok(halves)
 }
 
+/// Every half header of a packed qt48 (MQ5V2, 168 B) buffer must be
+/// symmetric: `z_bits == f16(-16 * d)` bit-for-bit (signed zero included)
+/// and `d` finite. The 5-bit code payload is not read here: the encoder's
+/// own tests pin the `<= 31` bound and the mid-16 degenerate fill.
+pub(crate) fn verify_symmetric_headers_mq5(name: &str, data: &[u8]) -> Result<usize, String> {
+    const MQ5V2_GROUP_BYTES: usize = 168;
+    if data.len() % MQ5V2_GROUP_BYTES != 0 {
+        return Err(format!(
+            "{name}: qt48 byte count {} not a multiple of {MQ5V2_GROUP_BYTES}",
+            data.len()
+        ));
+    }
+    let mut halves = 0usize;
+    for (g, group) in data.chunks_exact(MQ5V2_GROUP_BYTES).enumerate() {
+        for half in 0..2 {
+            let d = u16::from_le_bytes([group[4 * half], group[4 * half + 1]]);
+            let z = u16::from_le_bytes([group[4 * half + 2], group[4 * half + 3]]);
+            let df = f16_to_f32(d);
+            if !df.is_finite() {
+                return Err(format!(
+                    "{name}: group {g} half {half} has non-finite scale 0x{d:04x}"
+                ));
+            }
+            let want = f32_to_f16(-16.0 * df);
+            if z != want {
+                return Err(format!(
+                    "{name}: group {g} half {half} header not symmetric: d=0x{d:04x} z=0x{z:04x} expected 0x{want:04x}"
+                ));
+            }
+            halves += 1;
+        }
+    }
+    Ok(halves)
+}
+
 fn quantize_qt44(
     name: &str,
     data: &[f32],
