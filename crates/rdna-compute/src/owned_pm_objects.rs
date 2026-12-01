@@ -348,4 +348,35 @@ mod tests {
             );
         }
     }
+
+    /// The receipt kernarg segment of every gfx1201 mix twin equals the explicit-pointer layout of its shape (the
+    /// check `inkling2_mix_pm_register_gfx1201` runs at register time), and the 11 shape keys are distinct.
+    #[test]
+    fn gfx1201_receipt_segments_equal_shape_layouts() {
+        let mut keys = std::collections::BTreeSet::new();
+        for m in MIX_GFX1201.iter() {
+            let shape = Shape::parse(m.code).unwrap();
+            let pinned = PinnedReceipt::admit(
+                m.object.module,
+                ARCH_GFX1201,
+                m.object.image,
+                m.object.sha256,
+                m.object.receipt,
+            )
+            .unwrap();
+            let facts = NodeFacts::from_pinned(&pinned, m.object.symbol).unwrap();
+            assert_eq!(
+                facts.facts.segment_bytes,
+                shape.layout().segment,
+                "{}",
+                m.object.symbol
+            );
+            assert!(
+                keys.insert((m.mode, crate::inkling2_mix_pm::shape_key(&shape))),
+                "{}",
+                m.code
+            );
+        }
+        assert_eq!(keys.len(), 11);
+    }
 }

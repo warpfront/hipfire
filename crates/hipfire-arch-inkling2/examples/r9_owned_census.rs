@@ -235,10 +235,10 @@ fn status_of(f: &NodeFacts) -> (String, Vec<String>) {
 
 /// The closure of every open family, as a CPU projection: each row keeps its ordinal, grid, block and kernarg bytes
 /// where the closure object has the incumbent's kernarg layout (by-value root flattening keeps every byte), and is
-/// re-laid-out where it differs (the split route pair). `split` selects the route-row closure: the topk + prod pair
-/// (+48 launches) or the fused one-launch guarded object (the wave-read sealed-index rule, same kernarg as the
-/// incumbent). The mix rows are STATUS-ONLY: the PM mix family is certified Proven per object by the M1 family gate and
-/// is not re-laid-out per shape here, so a mix row becomes one row of the one-row PM twin with a zero 488-byte image.
+/// re-laid-out where it differs (the split route pair, the mix rows). `split` selects the route-row closure: the
+/// topk + prod pair (+48 launches) or the fused one-launch guarded object (the wave-read sealed-index rule, same
+/// kernarg as the incumbent). A mix row is re-laid-out from its real hipcc call key onto its PM family object
+/// ([`mix_pm_row`]).
 fn close_rows(rows: &[Row], split: bool) -> Result<Vec<Row>, String> {
     let u64_at = |ka: &[u8], at: usize| -> Result<[u8; 8], String> {
         ka.get(at..at + 8)
@@ -291,13 +291,7 @@ fn close_rows(rows: &[Row], split: bool) -> Result<Vec<Row>, String> {
                 });
             }
             "inkling2_fz_mix_norm_rot_f32" | "inkling2_fz_mix_norm_rot_split_f32" => {
-                out.push(Row {
-                    symbol: "inkling2_fz_mix_norm_rot_pm_gfx1201".into(),
-                    grid: r.grid,
-                    block: [32, 1, 1],
-                    lds: 0,
-                    kernarg: vec![0u8; 488],
-                })
+                out.push(mix_pm_row(r)?)
             }
             "inkling2_fz_route_row_f32" if !split => {
                 let ka = &r.kernarg;
@@ -568,5 +562,196 @@ fn main() {
     if let Err(e) = r {
         eprintln!("r9_owned_census: {e}");
         std::process::exit(1);
+    }
+}
+
+/// hipcc `inkling2_fz_mix_norm_rot` kernarg (1632 B, `inkling2_fuse.rs` push order): 6 state pointers, `n_states`
+/// i32 at 48, query pointer at 56, then 4 query rows from 64 of `{raw ptr, raw ld u64, n_targets u64, 3 x target}` (384 B),
+/// a target being `{gamma ptr, out ptr, out ld u64, eps f32, 0 i32, n_rots u64, 5 AWQ-sign ptrs, 5 x ptrs}` (120 B),
+/// then `signs1`, `signs2`, `rows`, `n`, `1/sqrt(n)`, `mix_eps`.
+const MIX_ROW0: usize = 64;
+const MIX_ROW: usize = 384;
+const MIX_TGT0: usize = 24;
+const MIX_TGT: usize = 120;
+const MIX_TAIL: usize = MIX_ROW0 + 4 * MIX_ROW;
+
+/// One hipcc mix launch re-laid-out onto its PM family object: the shape code is read from the real call (rows
+/// present, raw / gamma / out presence, rotation counts), the object is the exact-gfx1201 PM twin of that shape
+/// (`inkling2_fz_mix_norm_rot_f32_pm_<code>_gfx1201`), and the kernarg is the object's explicit-pointer image in the
+/// layout of `peacemaker_isa::kernels::inkling2_mix::Shape::layout` (`KA_*`, only present operands occupy bytes), grid
+/// `[1, query rows, z]`, 256 threads. A call outside one row / n = 2304 is an error, as at the typed launcher.
+fn mix_pm_row(r: &Row) -> Result<Row, String> {
+    let ka = &r.kernarg;
+    if ka.len() != MIX_TAIL + 32 {
+        return Err(format!("mix kernarg is {} B, not {}", ka.len(), MIX_TAIL + 32));
+    }
+    let u32_at = |at: usize| u32::from_le_bytes(ka[at..at + 4].try_into().expect("4 bytes"));
+    let u64_at = |at: usize| u64::from_le_bytes(ka[at..at + 8].try_into().expect("8 bytes"));
+    let (rows, n) = (u32_at(MIX_TAIL + 16), u32_at(MIX_TAIL + 20));
+    if r.grid[0] != 1 || rows != 1 || n != 2304 {
+        return Err(format!("mix call rows {rows} n {n} grid {:?} is outside the certified domain", r.grid));
+    }
+    let qr = r.grid[1] as usize;
+    if qr == 0 || qr > 4 {
+        return Err(format!("mix query rows {qr}"));
+    }
+    let (z, nstates) = (r.grid[2], u32_at(48));
+    // Static layout allocator (`Alloc` of the shape module): rows start at 96.
+    let mut at = 96usize;
+    let mut take = |size: usize, align: usize| {
+        at = at.div_ceil(align) * align;
+        let o = at;
+        at += size;
+        o
+    };
+    let mut img = vec![0u8; 512];
+    let mut code = Vec::new();
+    for q in 0..qr {
+        let row = MIX_ROW0 + q * MIX_ROW;
+        let raw = u64_at(row);
+        let nt = u64_at(row + 16) as usize;
+        if nt > 3 {
+            return Err(format!("mix row {q}: {nt} targets"));
+        }
+        let mut tok = String::new();
+        if raw != 0 {
+            tok.push('R');
+            let o = take(8, 8);
+            img[o..o + 8].copy_from_slice(&raw.to_le_bytes());
+        }
+        // The raw ld slot follows the row's targets in the layout; it is filled after them.
+        for t in 0..nt {
+            let tg = row + MIX_TGT0 + t * MIX_TGT;
+            let (gamma, out, nrot) = (u64_at(tg), u64_at(tg + 8), u64_at(tg + 32) as usize);
+            if nrot > 5 {
+                return Err(format!("mix row {q} target {t}: {nrot} rotations"));
+            }
+            tok.push(if gamma != 0 { 'g' } else { 'n' });
+            tok.push(if out != 0 { 'o' } else { 'x' });
+            tok.push((b'0' + nrot as u8) as char);
+            if gamma != 0 {
+                let o = take(8, 8);
+                img[o..o + 8].copy_from_slice(&gamma.to_le_bytes());
+            }
+            if out != 0 {
+                let o = take(8, 8);
+                img[o..o + 8].copy_from_slice(&out.to_le_bytes());
+            }
+            let awq: Vec<usize> = (0..nrot).map(|_| take(8, 8)).collect();
+            let rot: Vec<usize> = (0..nrot).map(|_| take(8, 8)).collect();
+            for i in 0..nrot {
+                img[awq[i]..awq[i] + 8].copy_from_slice(&u64_at(tg + 40 + 8 * i).to_le_bytes());
+                img[rot[i]..rot[i] + 8].copy_from_slice(&u64_at(tg + 80 + 8 * i).to_le_bytes());
+            }
+            if out != 0 {
+                let o = take(4, 4);
+                img[o..o + 4].copy_from_slice(&(u64_at(tg + 16) as u32).to_le_bytes());
+            }
+            let o = take(4, 4);
+            img[o..o + 4].copy_from_slice(&ka[tg + 24..tg + 28]);
+        }
+        if raw != 0 {
+            let o = take(4, 4);
+            img[o..o + 4].copy_from_slice(&(u64_at(row + 8) as u32).to_le_bytes());
+        }
+        code.push(if tok.is_empty() { "e".to_owned() } else { tok });
+    }
+    let segment = at.div_ceil(8) * 8;
+    if segment > 512 {
+        return Err(format!("mix image {segment} B exceeds the kernarg limit"));
+    }
+    img[..48].copy_from_slice(&ka[..48]);
+    img[48..52].copy_from_slice(&nstates.to_le_bytes());
+    img[52..56].copy_from_slice(&z.to_le_bytes());
+    img[56..64].copy_from_slice(&ka[56..64]);
+    img[64..72].copy_from_slice(&ka[MIX_TAIL..MIX_TAIL + 8]);
+    img[72..80].copy_from_slice(&ka[MIX_TAIL + 8..MIX_TAIL + 16]);
+    img[80..84].copy_from_slice(&1u32.to_le_bytes());
+    img[84..88].copy_from_slice(&2304u32.to_le_bytes());
+    img[88..92].copy_from_slice(&(1.0f32 / 2304.0f32.sqrt()).to_bits().to_le_bytes());
+    img[92..96].copy_from_slice(&ka[MIX_TAIL + 28..MIX_TAIL + 32]);
+    img.truncate(segment);
+    Ok(Row {
+        symbol: format!(
+            "inkling2_fz_mix_norm_rot_f32_pm_{}_gfx1201",
+            code.join("_")
+        ),
+        grid: [1, qr as u32, z],
+        block: [256, 1, 1],
+        lds: 0,
+        kernarg: img,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn put64(ka: &mut [u8], at: usize, v: u64) {
+        ka[at..at + 8].copy_from_slice(&v.to_le_bytes());
+    }
+
+    /// A hipcc `go3` call (one query row, one gamma + out target with 3 rotations) lands on the `go3` twin with the
+    /// explicit-pointer image of `Shape::layout` (gamma 96, out 104, AWQ 112.., rot 136.., out ld 160, eps 164).
+    #[test]
+    fn a_go3_call_is_laid_out_on_the_go3_twin() {
+        let mut ka = vec![0u8; MIX_TAIL + 32];
+        put64(&mut ka, 0, 0x1000);
+        ka[48..52].copy_from_slice(&1u32.to_le_bytes());
+        put64(&mut ka, 56, 0x2000);
+        let row = MIX_ROW0;
+        put64(&mut ka, row + 16, 1);
+        let tg = row + MIX_TGT0;
+        put64(&mut ka, tg, 0x3000);
+        put64(&mut ka, tg + 8, 0x4000);
+        put64(&mut ka, tg + 16, 2304);
+        ka[tg + 24..tg + 28].copy_from_slice(&1e-6f32.to_le_bytes());
+        put64(&mut ka, tg + 32, 3);
+        for i in 0..3 {
+            put64(&mut ka, tg + 40 + 8 * i, 0x5000 + i as u64);
+            put64(&mut ka, tg + 80 + 8 * i, 0x6000 + i as u64);
+        }
+        put64(&mut ka, MIX_TAIL, 0x7000);
+        put64(&mut ka, MIX_TAIL + 8, 0x7100);
+        ka[MIX_TAIL + 16..MIX_TAIL + 20].copy_from_slice(&1u32.to_le_bytes());
+        ka[MIX_TAIL + 20..MIX_TAIL + 24].copy_from_slice(&2304u32.to_le_bytes());
+        ka[MIX_TAIL + 28..MIX_TAIL + 32].copy_from_slice(&1e-5f32.to_le_bytes());
+        let r = Row {
+            symbol: "inkling2_fz_mix_norm_rot_f32".into(),
+            grid: [1, 1, 2],
+            block: [256, 1, 1],
+            lds: 0,
+            kernarg: ka,
+        };
+        let m = mix_pm_row(&r).unwrap();
+        assert_eq!(m.symbol, "inkling2_fz_mix_norm_rot_f32_pm_go3_gfx1201");
+        assert_eq!((m.grid, m.block), ([1, 1, 2], [256, 1, 1]));
+        let k = &m.kernarg;
+        assert_eq!(k.len(), 168);
+        let at64 = |o: usize| u64::from_le_bytes(k[o..o + 8].try_into().unwrap());
+        assert_eq!(at64(0), 0x1000);
+        assert_eq!(u32::from_le_bytes(k[48..52].try_into().unwrap()), 1);
+        assert_eq!(u32::from_le_bytes(k[52..56].try_into().unwrap()), 2);
+        assert_eq!((at64(56), at64(64), at64(72)), (0x2000, 0x7000, 0x7100));
+        assert_eq!((at64(96), at64(104)), (0x3000, 0x4000));
+        assert_eq!((at64(112), at64(136)), (0x5000, 0x6000));
+        assert_eq!(u32::from_le_bytes(k[160..164].try_into().unwrap()), 2304);
+        assert_eq!(&k[164..168], &1e-6f32.to_le_bytes());
+        assert_eq!(&k[92..96], &1e-5f32.to_le_bytes());
+    }
+
+    #[test]
+    fn a_two_row_call_is_refused() {
+        let mut ka = vec![0u8; MIX_TAIL + 32];
+        ka[MIX_TAIL + 16..MIX_TAIL + 20].copy_from_slice(&2u32.to_le_bytes());
+        ka[MIX_TAIL + 20..MIX_TAIL + 24].copy_from_slice(&2304u32.to_le_bytes());
+        let r = Row {
+            symbol: "inkling2_fz_mix_norm_rot_f32".into(),
+            grid: [1, 1, 1],
+            block: [256, 1, 1],
+            lds: 0,
+            kernarg: ka,
+        };
+        assert!(mix_pm_row(&r).is_err());
     }
 }

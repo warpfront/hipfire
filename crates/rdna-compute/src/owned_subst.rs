@@ -221,7 +221,7 @@ impl OwnedSubstSet {
     /// [`Self::HALO`] on this one. Only the route-row pair (admitted on gfx1201 by `railgun-cert`) is a seam
     /// today; each closed family adds its seam here and its object to [`R9_PINNED_OBJECTS`] /
     /// [`R9_HIPCC_OBJECTS`]. The expert seam stays out: gfx1201 binds the M1 twin as its product default.
-    pub const R9: Self = Self(R9_TAG | (1 << Subst::RouteRow as u8));
+    pub const R9: Self = Self(R9_TAG | (1 << Subst::RouteRow as u8) | (1 << Subst::Mix as u8));
 
     fn bit(s: Subst) -> u16 {
         1 << (s as u8)
@@ -434,14 +434,17 @@ pub const HALO_HIPCC_OBJECTS: &[HipccObject] = &[
 /// Whether `symbol` (or, when known, the loaded object digest) is an owned object of exact gfx1201: an entry
 /// of [`R9_PINNED_OBJECTS`] / [`R9_HIPCC_OBJECTS`].
 pub fn is_r9_owned_object(symbol: &str, digest_hex: Option<&str>) -> bool {
-    R9_PINNED_OBJECTS.iter().any(|o| o.symbol == symbol)
+    obj::MIX_GFX1201
+        .iter()
+        .any(|m| m.object.symbol == symbol || digest_hex == Some(m.object.sha256))
+        || R9_PINNED_OBJECTS.iter().any(|o| o.symbol == symbol)
         || R9_HIPCC_OBJECTS.iter().any(|o| o.symbol == symbol)
         || digest_hex.is_some_and(|d| R9_PINNED_OBJECTS.iter().any(|o| o.sha256 == d))
 }
 
-/// Pinned, receipt-carrying PM objects the exact-gfx1201 scope registers. Hook: W2 (the mix family,
-/// [`obj::MIX_GFX1201`]) and any later family closed with a pinned object adds its [`obj::PinnedObject`] here.
-/// Empty today.
+/// Pinned, receipt-carrying PM objects the exact-gfx1201 scope registers besides the mix family
+/// ([`obj::MIX_GFX1201`], registered by `inkling2_mix_pm_register_gfx1201`). Hook: any later family closed with
+/// a pinned object adds its [`obj::PinnedObject`] here. Empty today.
 pub const R9_PINNED_OBJECTS: &[&obj::PinnedObject] = &[];
 
 /// hipcc objects the exact-gfx1201 scope loads before collection. Hook: a work item that closes a family with
@@ -461,8 +464,8 @@ pub const R9_HIPCC_OBJECTS: &[HipccObject] = &[
 ];
 
 impl Gpu {
-    /// [`Gpu::owned_subst_register`] on exact gfx1201: [`R9_PINNED_OBJECTS`] (pin + receipt admitted, owner
-    /// proven), then [`R9_HIPCC_OBJECTS`]. There is no mix family table until W2 binds it.
+    /// [`Gpu::owned_subst_register`] on exact gfx1201: the 11 mix twins ([`obj::MIX_GFX1201`]), then
+    /// [`R9_PINNED_OBJECTS`] (pin + receipt admitted, owner proven), then [`R9_HIPCC_OBJECTS`].
     fn owned_subst_register_r9(&mut self) -> Result<Arc<OwnedTables>, String> {
         let mut pinned = Vec::new();
         for o in R9_PINNED_OBJECTS {
@@ -481,7 +484,8 @@ impl Gpu {
             self.ensure_kernel(h.module, h.src, h.symbol)
                 .map_err(|e| format!("owned substitution: load {}: {e:?}", h.symbol))?;
         }
-        let mix: Arc<[MixEntry]> = Arc::from(Vec::new());
+        let (mix, mix_pinned) = self.inkling2_mix_pm_register_gfx1201()?;
+        pinned.extend(mix_pinned);
         Ok(Arc::new(OwnedTables { mix, pinned }))
     }
 
@@ -1051,10 +1055,10 @@ mod tests {
         ] {
             assert!(OwnedArch::admit_scope(Some(arch), name, OwnedSubstSet::R9).is_err());
         }
-        // Today's R9 members: the route-row pair only; nothing of the other families before its work item.
+        // Today's R9 members: the route-row pair and the mix family; nothing of the other families before its work item.
         assert!(OwnedSubstSet::R9.contains(Subst::RouteRow));
+        assert!(OwnedSubstSet::R9.contains(Subst::Mix));
         for sub in [
-            Subst::Mix,
             Subst::Hilo,
             Subst::AttnPartial,
             Subst::AttnPost,
@@ -1069,6 +1073,14 @@ mod tests {
         assert!(OwnedArch::Gfx1201.is_owned_object(INKLING2_FZ_ROUTE_PROD_OWN, None));
         assert!(!OwnedArch::Gfx1201.is_owned_object("inkling2_fz_route_row_f32", None));
         assert!(!OwnedArch::Gfx1100.is_owned_object("moe_grouped_qt44_a8_sym_m1_gu", None));
+        // The 11 gfx1201 mix twins are owned objects of gfx1201 by symbol and by digest, and of no other arch.
+        for m in &obj::MIX_GFX1201 {
+            assert!(OwnedArch::Gfx1201.is_owned_object(m.object.symbol, None), "{}", m.code);
+            assert!(OwnedArch::Gfx1201.is_owned_object("x", Some(m.object.sha256)), "{}", m.code);
+            assert!(!OwnedArch::Gfx1100.is_owned_object(m.object.symbol, None));
+            assert!(!OwnedArch::Gfx1151.is_owned_object(m.object.symbol, None));
+        }
+        assert!(!OwnedArch::Gfx1201.is_owned_object("inkling2_fz_mix_norm_rot_f32", None));
     }
 
     #[test]

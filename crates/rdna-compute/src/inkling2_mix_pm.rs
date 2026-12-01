@@ -876,16 +876,52 @@ impl Gpu {
         ),
         String,
     > {
-        let arch = crate::owned_pm_objects::ARCH;
+        self.inkling2_mix_pm_register_exact(
+            crate::owned_pm_objects::ARCH,
+            &crate::owned_pm_objects::MIX_GFX1100,
+        )
+    }
+
+    /// Register the 11 pinned gfx1201 family objects ([`crate::owned_pm_objects::MIX_GFX1201`]) for the exact-gfx1201
+    /// (R9700) lab owned scope; same checks as the gfx1100 table. Binds nothing on the `Gpu`: the eager
+    /// load binding ([`Gpu::inkling2_mix_pm_bind`]) stays exact gfx1151.
+    #[allow(clippy::type_complexity)]
+    pub(crate) fn inkling2_mix_pm_register_gfx1201(
+        &mut self,
+    ) -> Result<
+        (
+            Arc<[Entry]>,
+            Vec<(String, String, Arc<railgun::kernel::NodeFacts>)>,
+        ),
+        String,
+    > {
+        self.inkling2_mix_pm_register_exact(
+            crate::owned_pm_objects::ARCH_GFX1201,
+            &crate::owned_pm_objects::MIX_GFX1201,
+        )
+    }
+
+    #[allow(clippy::type_complexity)]
+    fn inkling2_mix_pm_register_exact(
+        &mut self,
+        arch: &str,
+        objects: &[crate::owned_pm_objects::PinnedMixObject],
+    ) -> Result<
+        (
+            Arc<[Entry]>,
+            Vec<(String, String, Arc<railgun::kernel::NodeFacts>)>,
+        ),
+        String,
+    > {
         if self.arch != arch {
             return Err(format!(
                 "inkling2_mix_pm: the owned family is certified for exact {arch}, this device is {}",
                 self.arch
             ));
         }
-        let mut entries = Vec::with_capacity(crate::owned_pm_objects::MIX_GFX1100.len());
+        let mut entries = Vec::with_capacity(objects.len());
         let mut pinned = Vec::with_capacity(entries.capacity());
-        for o in &crate::owned_pm_objects::MIX_GFX1100 {
+        for o in objects {
             let shape = pm::Shape::parse(o.code)?;
             let mode = match o.mode {
                 "f32" => pm::Mode::F32,

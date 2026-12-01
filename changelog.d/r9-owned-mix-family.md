@@ -1,0 +1,3 @@
+### Changes
+
+- **Inkling-2 owned decode (lab opt-in, exact gfx1201): the 11 mix/norm/rotate PeaceMaker twins are registered in the R9 owned scope.** The owned scope on gfx1201 now carries the mix family table (`MIX_GFX1201`, receipt- and pin-admitted, loaded owner proven, kernarg segment checked against each shape's layout) and substitutes the mix seam inside the scope only; calls outside the certified domain still run hipcc. The eager load binding stays exact gfx1151 and no product path, Redline tape or default changes. The R9 census example now lays each of the 169 mix launches out from its real call key onto its twin (8 shapes, all Proven, kernarg bytes equal to the receipts).
