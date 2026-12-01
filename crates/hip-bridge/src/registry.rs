@@ -16,11 +16,11 @@
 //!
 //! The registry records only while railgun check mode or the G2 state digest
 //! is configured (`HIPFIRE_RAILGUN_CHECK` other than `off`, or
-//! `HIPFIRE_RAILGUN_DIGEST=1`); otherwise every allocation path returns
-//! before taking the lock.
+//! `HIPFIRE_RAILGUN_DIGEST=1`), or [`enable_programmatic`] was called;
+//! otherwise every allocation path returns before taking the lock.
 
 use std::collections::BTreeMap;
-use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
 use std::sync::{LazyLock, Mutex};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -103,9 +103,30 @@ static ENABLED: LazyLock<bool> = LazyLock::new(|| {
         || var("HIPFIRE_RAILGUN_DIGEST").as_deref() == Some("1")
 });
 
-/// Whether allocations are being recorded (latched at first use).
+/// Set by [`enable_programmatic`]; OR-ed with the environment latch.
+static PROGRAMMATIC: AtomicBool = AtomicBool::new(false);
+
+/// Process-wide count of `forget` calls that removed an entry.
+static FREE_COUNT: AtomicU64 = AtomicU64::new(0);
+
+/// Idempotent programmatic enable, OR-ed with the environment latch
+/// ([`enabled`] is true if either is set). The lab launcher calls it before
+/// the first device allocation of the process: a call after the first
+/// allocation does not retroactively record it.
+pub fn enable_programmatic() {
+    PROGRAMMATIC.store(true, Ordering::SeqCst);
+}
+
+/// Process-wide count of `forget` calls that removed a live entry. Monotone;
+/// a grant that stored it is stale once it changes.
+pub fn free_count() -> u64 {
+    FREE_COUNT.load(Ordering::SeqCst)
+}
+
+/// Whether allocations are being recorded (the environment latch is read at
+/// first use; the programmatic enable may be set at any time).
 pub fn enabled() -> bool {
-    *ENABLED
+    *ENABLED || PROGRAMMATIC.load(Ordering::SeqCst)
 }
 
 pub(crate) fn record(base: usize, bytes: usize, kind: AllocationKind) {
@@ -140,9 +161,12 @@ fn insert(base: usize, bytes: usize, kind: AllocationKind) {
     );
 }
 
+/// Remove the live entry at `base`; counts a free only if one was removed.
 fn remove(base: usize) {
     let mut registry = REGISTRY.lock().unwrap_or_else(|e| e.into_inner());
-    registry.live.remove(&base);
+    if registry.live.remove(&base).is_some() {
+        FREE_COUNT.fetch_add(1, Ordering::SeqCst);
+    }
 }
 
 /// Every live allocation, in address order.
@@ -165,8 +189,11 @@ pub fn live_allocations_with_role(role: AllocationRole) -> Vec<LiveAllocation> {
 mod tests {
     use super::*;
 
+    static TEST_LOCK: Mutex<()> = Mutex::new(());
+
     #[test]
     fn roles_scope_and_pairing_order() {
+        let _l = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let _g = role_scope(AllocationRole::Weights);
         insert(0x7000_0000, 64, AllocationKind::Malloc);
         {
@@ -192,5 +219,35 @@ mod tests {
         assert!(!live_allocations()
             .iter()
             .any(|a| (0x7000_0000..0x7000_3000).contains(&a.base)));
+    }
+
+    #[test]
+    fn registry_free_count_increments_in_forget() {
+        let _l = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        enable_programmatic();
+        insert(0x7100_0000, 64, AllocationKind::Malloc);
+        let before = free_count();
+        forget(0); // base 0: never recorded
+        forget(0x7100_1000); // unknown
+        assert_eq!(free_count(), before);
+        forget(0x7100_0000);
+        assert_eq!(free_count(), before + 1);
+        forget(0x7100_0000); // already gone
+        assert_eq!(free_count(), before + 1);
+    }
+
+    #[test]
+    fn registry_enable_programmatic_is_idempotent() {
+        let _l = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        enable_programmatic();
+        enable_programmatic();
+        assert!(enabled());
+        assert!(PROGRAMMATIC.load(Ordering::SeqCst));
+        // The programmatic latch alone is enough: `*ENABLED` is false unless
+        // the developer environment asks for it.
+        assert_eq!(enabled(), *ENABLED || PROGRAMMATIC.load(Ordering::SeqCst));
+        record(0x7200_1000, 64, AllocationKind::Malloc);
+        assert!(live_allocations().iter().any(|a| a.base == 0x7200_1000));
+        forget(0x7200_1000);
     }
 }
