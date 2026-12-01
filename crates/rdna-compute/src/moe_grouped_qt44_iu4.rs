@@ -384,9 +384,10 @@ impl Gpu {
         } else {
             None
         };
-        // Product (exact gfx1100 / gfx1201, load attested `experts_symmetric`), exact gfx1151 inside an owned-decode
-        // scope that substitutes the experts seam, and lab `on` (any gfx11) bind the one-row twin; lab `shadow`
-        // keeps the incumbent in the real Y and compares the twin beside it.
+        // Product (exact gfx1100 / gfx1201, load attested `experts_symmetric`; on gfx1201 the owned scope names the
+        // seam too and changes nothing), exact gfx1151 inside an owned-decode scope that substitutes the experts
+        // seam, and lab `on` (any gfx11) bind the one-row twin; lab `shadow` keeps the incumbent in the real Y and
+        // compares the twin beside it.
         let m1_bound = matches!(act, SymAct::A8)
             && expert_m1::product_binds(
                 expert_m1::arch_binds(
@@ -608,10 +609,11 @@ pub mod expert_m1 {
     static BOUND: [AtomicU64; 2] = [AtomicU64::new(0), AtomicU64::new(0)];
     static FORCED_OFF: AtomicBool = AtomicBool::new(false);
 
-    /// Arch gate of the selector. Exact gfx1100 and gfx1201: always (the product default). Exact gfx1151: only
-    /// while an owned-decode scope substitutes the experts seam (`owned_experts`); outside it gfx1151 keeps the
-    /// incumbent. Every other arch: never.
-    pub(super) fn arch_binds(caps: &ArchCaps, owned_experts: bool) -> bool {
+    /// Arch gate of the selector. Exact gfx1100 and gfx1201: always, inside an owned scope (the gfx1201 R9 set
+    /// names the experts seam) as outside it (the product default). Exact gfx1151: only while an owned-decode
+    /// scope substitutes the experts seam (`owned_experts`); outside it gfx1151 keeps the incumbent. Every other
+    /// arch: never.
+    pub(crate) fn arch_binds(caps: &ArchCaps, owned_experts: bool) -> bool {
         caps.is_gfx1100() || caps.is_gfx1201() || (caps.is_gfx1151() && owned_experts)
     }
 

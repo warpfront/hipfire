@@ -225,10 +225,11 @@ impl OwnedSubstSet {
     /// The seams the exact-gfx1201 (R9700) owned program substitutes. The R9 tag bit marks the set as the
     /// R9700's, so [`OwnedArch::admit_scope`] refuses it on any other card and refuses [`Self::M4B`] and
     /// [`Self::HALO`] on this one. The route-row pair (admitted on gfx1201 by `railgun-cert`), the mix family,
-    /// the flat FA2 partial, the owned attention epilogue, the hi/lo flat objects ([`r9_hilo_down_engine`])
-    /// and the flat segs GEMV
-    /// are the seams today; each closed family adds its seam here and its object to [`R9_PINNED_OBJECTS`] /
-    /// [`R9_HIPCC_OBJECTS`]. The expert seam stays out: gfx1201 binds the M1 twin as its product default.
+    /// the flat FA2 partial, the owned attention epilogue, the hi/lo flat objects ([`r9_hilo_down_engine`]),
+    /// the flat segs GEMV and the experts are the seams today; each closed family adds its seam here and its
+    /// object to [`R9_PINNED_OBJECTS`] / [`R9_HIPCC_OBJECTS`]. The experts seam changes no object on this card:
+    /// gfx1201 binds the EXPERT-M1 twin as its product default, the scope only names the seam and registers the
+    /// two M1 entries.
     pub const R9: Self = Self(
         R9_TAG
             | (1 << Subst::RouteRow as u8)
@@ -236,7 +237,8 @@ impl OwnedSubstSet {
             | (1 << Subst::AttnPartial as u8)
             | (1 << Subst::AttnPost as u8)
             | (1 << Subst::Hilo as u8)
-            | (1 << Subst::Segs as u8),
+            | (1 << Subst::Segs as u8)
+            | (1 << Subst::Experts as u8),
     );
 
     fn bit(s: Subst) -> u16 {
@@ -466,7 +468,9 @@ pub const R9_PINNED_OBJECTS: &[&obj::PinnedObject] = &[];
 /// hipcc objects the exact-gfx1201 scope loads before collection. Hook: a work item that closes a family with
 /// a hipcc object (flat FA2 partial, own post, flat hi/lo, flat segs, the fused route row) adds its
 /// [`HipccObject`] here and its seam to [`OwnedSubstSet::R9`]. Today: the flat hi/lo r1 and up+blend objects
-/// (one module), the flat FA2 partials (F16 and Q8) and the owned route-row pair.
+/// (one module), the flat FA2 partials (F16 and Q8), the owned route-row pair, the owned attention epilogue
+/// and the flat segs. The experts' two EXPERT-M1 entries (gate/up and down of one module) are the product
+/// default object.
 pub const R9_HIPCC_OBJECTS: &[HipccObject] = &[
     HipccObject {
         module: crate::inkling2_hilo::INKLING2_HILO_FLAT_GFX12_MODULE,
@@ -507,6 +511,16 @@ pub const R9_HIPCC_OBJECTS: &[HipccObject] = &[
         module: INKLING2_FUSE_ROW_SEGS_FLAT_GFX12_MODULE,
         src: INKLING2_FUSE_ROW_SEGS_FLAT_GFX12_HIP_SRC,
         symbol: INKLING2_FZ_GEMV_SEGS_FLAT,
+    },
+    HipccObject {
+        module: expert_m1::MODULE,
+        src: expert_m1::SRC,
+        symbol: expert_m1::SYMBOL_GU,
+    },
+    HipccObject {
+        module: expert_m1::MODULE,
+        src: expert_m1::SRC,
+        symbol: expert_m1::SYMBOL_DOWN,
     },
 ];
 
@@ -1116,18 +1130,15 @@ mod tests {
             assert!(OwnedArch::admit_scope(Some(arch), name, OwnedSubstSet::R9).is_err());
         }
         // Today's R9 members: the route-row pair, the mix family, the flat FA2 partial, the owned attention
-        // epilogue, the hi/lo flat objects and the flat segs; nothing of the other families before its work item.
+        // epilogue, the hi/lo flat objects, the flat segs and the experts; only the sink stays out.
         assert!(OwnedSubstSet::R9.contains(Subst::RouteRow));
         assert!(OwnedSubstSet::R9.contains(Subst::Mix));
         assert!(OwnedSubstSet::R9.contains(Subst::AttnPartial));
         assert!(OwnedSubstSet::R9.contains(Subst::Hilo));
         assert!(OwnedSubstSet::R9.contains(Subst::Segs));
-        for sub in [
-            Subst::Sink,
-            Subst::Experts,
-        ] {
-            assert!(!OwnedSubstSet::R9.contains(sub));
-        }
+        assert!(OwnedSubstSet::R9.contains(Subst::Experts));
+        // The sink is the one seam still outside the R9 set.
+        assert!(!OwnedSubstSet::R9.contains(Subst::Sink));
         assert_eq!(OwnedArch::Gfx1201.substs(), OwnedSubstSet::R9);
         assert!(OwnedSubstSet::R9.contains(Subst::AttnPost));
         assert!(OwnedArch::Gfx1201.is_owned_object(INKLING2_FZ_ATTN_POST_DECODE_OWN, None));
@@ -1153,6 +1164,52 @@ mod tests {
             assert!(!OwnedArch::Gfx1151.is_owned_object(m.object.symbol, None));
         }
         assert!(!OwnedArch::Gfx1201.is_owned_object("inkling2_fz_mix_norm_rot_f32", None));
+    }
+
+    /// The experts seam in the R9 set (W7): no new object, the two registered entries are the EXPERT-M1 twin
+    /// that gfx1201 binds as its product default. Naming the seam changes no arch decision: the selector binds
+    /// on exact gfx1201 inside the scope exactly as outside it, and the seam stays Halo-tagged / M4b-free.
+    #[test]
+    fn the_experts_seam_is_in_the_r9_set_over_the_product_m1_object() {
+        use crate::arch_caps::ArchCaps;
+        use crate::feature_flags::FeatureFlags;
+        let a1201 = Some(OwnedArch::Gfx1201);
+        assert!(OwnedArch::admit_scope(a1201, "gfx1201", OwnedSubstSet::R9).is_ok());
+        // A set carrying only the experts seam, untagged, enters no card.
+        let solo = OwnedSubstSet::NONE.with(Subst::Experts);
+        assert!(OwnedArch::admit_scope(a1201, "gfx1201", solo).is_err());
+        assert!(OwnedArch::admit_scope(Some(OwnedArch::Gfx1151), "gfx1151", solo).is_err());
+        assert!(OwnedArch::admit_scope(Some(OwnedArch::Gfx1100), "gfx1100", solo).is_err());
+        // M4b stays free of the seam (gfx1100 binds M1 as its product default too).
+        assert!(!OwnedSubstSet::M4B.contains(Subst::Experts));
+        // The seam is on only inside the R9 scope.
+        assert!(!active(Subst::Experts));
+        let g = enter_scope(OwnedSubstSet::R9, empty_tables()).unwrap();
+        assert!(active(Subst::Experts) && active(Subst::RouteRow));
+        // The arch decision is the product's with the seam on and off.
+        let caps = ArchCaps::new("gfx1201", Arc::new(FeatureFlags::for_test("gfx1201")));
+        assert!(expert_m1::arch_binds(&caps, active(Subst::Experts)));
+        drop(g);
+        assert!(!active(Subst::Experts));
+        assert!(expert_m1::arch_binds(&caps, active(Subst::Experts)));
+        // The two registered objects are the M1 gate/up and down entries of one module, recognised as
+        // gfx1201-owned and not as M4b-owned.
+        let m1: Vec<&HipccObject> = R9_HIPCC_OBJECTS
+            .iter()
+            .filter(|h| h.module == expert_m1::MODULE)
+            .collect();
+        let syms: Vec<&str> = m1.iter().map(|h| h.symbol).collect();
+        assert_eq!(syms, [expert_m1::SYMBOL_GU, expert_m1::SYMBOL_DOWN]);
+        for h in m1 {
+            assert_eq!(h.src, expert_m1::SRC);
+            assert!(is_r9_owned_object(h.symbol, None));
+            assert!(OwnedArch::Gfx1201.is_owned_object(h.symbol, None));
+            assert!(!is_m4b_owned_object(h.symbol, None));
+        }
+        // The object is not pinned: it is the product default hipcc object, no PinnedObject row.
+        assert!(R9_PINNED_OBJECTS
+            .iter()
+            .all(|o| !o.symbol.starts_with("moe_grouped_qt44_a8_sym_m1_")));
     }
 
     #[test]
