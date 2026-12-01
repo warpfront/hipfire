@@ -2,9 +2,11 @@
 # Routing test for the HOTSPOT early exit in .githooks/pre-commit (HIPF-630).
 # Runs the real hook in a scratch repo. Gate scripts are stubs that record calls.
 set -u
+# Env config overrides the repo-local core.quotePath pin below.
+unset GIT_CONFIG_PARAMETERS GIT_CONFIG_COUNT
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
 T=$(mktemp -d); trap 'rm -rf "$T"' EXIT
-cd "$T" && git init -q . && mkdir -p .githooks scripts
+cd "$T" && git init -q . && git config core.quotePath true && mkdir -p .githooks scripts
 cp "$ROOT/.githooks/pre-commit" .githooks/
 for g in "$ROOT"/scripts/*gate*.sh "$ROOT"/scripts/verify-bind-thread.sh "$ROOT"/scripts/check-fmt-bomb.sh; do
     [ -e "$g" ] && case "$g" in *gate*) b="echo \"\$0\" >> \"$T/calls\"";; *) b=:;; esac && printf "#!/bin/sh\n%s\n" "$b" > "scripts/$(basename "$g")" \
@@ -13,16 +15,24 @@ done
 printf "pass\n" > scripts/check-crate-maps.py; printf ":\n" > scripts/leanup-ratchets.sh
 fail=0
 run() { # name expect(gates|none) paths...
-    local name=$1 expect=$2; shift 2
+    local name=$1 expect=$2 rc reason; shift 2
     : > "$T/calls"; git reset -q; mkdir -p benchmarks/engine-loop-ab crates/x/src
     for f in "$@"; do mkdir -p "$(dirname "$f")"; echo "$RANDOM" > "$f"; git add -f "$f"; done
     SKIP_REGEN=1 SKIP_FMT_CHECK=1 HIPFIRE_SKIP_AGENTIC_GATE=0 bash .githooks/pre-commit >"$T/out" 2>&1
-    if [ "$expect" = none ] && [ -s "$T/calls" ]; then echo "FAIL $name: gates ran"; fail=1
-    elif [ "$expect" = gates ] && ! grep -q gate "$T/calls"; then echo "FAIL $name: no gate"; fail=1
-    else echo "ok   $name"; fi
+    rc=$?
+    if [ "$rc" -ne 0 ]; then reason="hook exit $rc"
+    elif [ "$expect" = none ] && [ -s "$T/calls" ]; then reason="gates ran"
+    elif [ "$expect" = gates ] && ! grep -q gate "$T/calls"; then reason="no gate"
+    else echo "ok   $name"; return; fi
+    echo "FAIL $name: $reason"
+    sed 's/^/    /' "$T/out"
+    fail=1
 }
 run json-only none benchmarks/engine-loop-ab/qwen4-mq4xts-mtp.lane-tau.json
 run json-nonascii none "benchmarks/engine-loop-ab/mq4-café.json"
+run bench-txt none benchmarks/mq4.txt
+run fixture-json none fixtures/mq4.json
 run code gates crates/x/src/forward.rs
+run quoted-path gates "kernels/ü.hip"
 run mixed gates crates/x/src/forward.rs benchmarks/engine-loop-ab/mq4-a.json
 exit $fail
