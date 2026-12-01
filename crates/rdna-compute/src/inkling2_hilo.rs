@@ -587,6 +587,22 @@ pub const INKLING2_HILO_SINK_KS: usize = 8;
 /// gfx11 sink kernel (`(M, K) = (24, 2304)`, one row): the incumbent r1 arithmetic behind explicit pointers.
 pub const INKLING2_HILO_SINK_GFX11_HIP_SRC: &str = include_str!("inkling2_hilo_sink_gfx11.hip");
 
+/// Runtime module name of [`INKLING2_HILO_FLAT_GFX11_HIP_SRC`].
+pub const INKLING2_HILO_FLAT_GFX11_MODULE: &str = "inkling2_hilo_flat_gfx11";
+
+/// The exact-gfx1151 flat one-row projection: the incumbent `inkling2_gemm_hilo_f32_r1_gfx11` arithmetic with
+/// every root a separate 8-byte kernel parameter at the incumbent's table-slot offset.
+pub const INKLING2_GEMM_HILO_F32_R1_FLAT_GFX11: &str = "inkling2_gemm_hilo_f32_r1_flat_gfx11";
+
+/// The exact-gfx1151 flat controller up+blend, the same flattening of `inkling2_control_up_blend_hilo_gfx11`.
+pub const INKLING2_CONTROL_UP_BLEND_HILO_FLAT_GFX11: &str =
+    "inkling2_control_up_blend_hilo_flat_gfx11";
+
+/// gfx1151 owned kernels of the controller `down` / dynamic-tap projection and the controller up+blend:
+/// by-value root flattening of the incumbent r1 and blend kernels (see the source header). Kernarg image,
+/// grid, block and dynamic LDS of every launch are byte-identical to the incumbent's.
+pub const INKLING2_HILO_FLAT_GFX11_HIP_SRC: &str = include_str!("inkling2_hilo_flat_gfx11.hip");
+
 /// One problem of [`Gpu::inkling2_gemm_hilo_f32`]: `y [n, m] = x [n, k] . w [m, k]^T`.
 pub struct Inkling2HiloGemm<'a> {
     /// F32 `[m, k]` weight.
@@ -636,6 +652,62 @@ fn split_k(k: usize) -> usize {
 /// accumulator floats per lane (`NW * TM * TN * 8` of the kernel's tile).
 fn red_bytes(ks: usize, accs: usize) -> u32 {
     ((ks - 1) * accs * 32 * 4) as u32
+}
+
+/// Kernarg image of one one-row projection launch: the W, X and Y four-pointer tables, then M, K, N (108 B,
+/// padded to 16 by the launch funnel). The incumbent r1 launch and the flat launch share it, so the two
+/// kernarg images are the same bytes by construction.
+fn hl_gemm_blob(
+    w: &HlPtrs,
+    x: &HlPtrs,
+    y: &HlPtrs,
+    m: i32,
+    k: i32,
+    n: i32,
+) -> hip_bridge::KernargBlob {
+    let mut b = hip_bridge::KernargBlob::new();
+    for set in [w, x, y] {
+        for p in set.0 {
+            b.push_ptr(p);
+        }
+    }
+    b.push_i32(m);
+    b.push_i32(k);
+    b.push_i32(n);
+    b
+}
+
+/// Kernarg image of one controller up+blend launch: the G, F, X, CUR, MSG and OUT four-pointer tables, then
+/// M, K, N (204 B). Shared by the incumbent and flat launches.
+fn hl_blend_blob(sets: [&HlPtrs; 6], m: i32, k: i32, n: i32) -> hip_bridge::KernargBlob {
+    let mut b = hip_bridge::KernargBlob::new();
+    for set in sets {
+        for p in set.0 {
+            b.push_ptr(p);
+        }
+    }
+    b.push_i32(m);
+    b.push_i32(k);
+    b.push_i32(n);
+    b
+}
+
+/// The explicit kernel-parameter pointers of a flat launch: every pointer slot of every table in order, then
+/// M, K, N (the HIP `kernelParams` view of the image [`hl_gemm_blob`] / [`hl_blend_blob`] builds).
+fn hl_flat_params(sets: &[&HlPtrs], m: &i32, k: &i32, n: &i32) -> Vec<*mut c_void> {
+    let mut params: Vec<*mut c_void> =
+        Vec::with_capacity(sets.len() * INKLING2_HILO_MAX_PROBLEMS + 3);
+    for set in sets {
+        for p in &set.0 {
+            params.push(p as *const _ as *mut c_void);
+        }
+    }
+    params.extend([
+        m as *const _ as *mut c_void,
+        k as *const _ as *mut c_void,
+        n as *const _ as *mut c_void,
+    ]);
+    params
 }
 
 impl Gpu {
@@ -757,18 +829,7 @@ impl Gpu {
             [32, ks as u32, 1],
             red_bytes(ks, accs),
             &mut params,
-            || {
-                let mut b = hip_bridge::KernargBlob::new();
-                for set in [&w, &x, &y] {
-                    for p in set.0 {
-                        b.push_ptr(p);
-                    }
-                }
-                b.push_i32(mi);
-                b.push_i32(ki);
-                b.push_i32(ni);
-                b
-            },
+            || hl_gemm_blob(&w, &x, &y, mi, ki, ni),
         )
     }
 
@@ -843,6 +904,63 @@ impl Gpu {
         )
     }
 
+    /// Exact-gfx1151 flat form of the one-row [`Self::inkling2_gemm_hilo_f32`] (`n == 1`): the
+    /// [`INKLING2_GEMM_HILO_F32_R1_FLAT_GFX11`] kernel, the incumbent r1 arithmetic with every root a separate
+    /// kernel parameter. Same grid, block, dynamic LDS and kernarg bytes as the incumbent r1 launch; any other
+    /// card or row count is an error, never a fallback. The incumbent launcher and symbol are untouched.
+    pub fn inkling2_gemm_hilo_f32_r1_flat(
+        &mut self,
+        problems: &[Inkling2HiloGemm<'_>],
+        m: usize,
+        k: usize,
+        n: usize,
+    ) -> HipResult<()> {
+        const WHAT: &str = "inkling2_gemm_hilo_f32_r1_flat";
+        self.inkling2_hilo_flat_arch_check(WHAT)?;
+        if n != 1 {
+            return Err(HipError::new(
+                0,
+                &format!("{WHAT}: one activation row only, n={n}"),
+            ));
+        }
+        let mut ext = Vec::with_capacity(problems.len() * 3);
+        for p in problems {
+            ext.extend([(p.w, m * k, true), (p.x, n * k, true), (p.y, n * m, false)]);
+        }
+        self.inkling2_hilo_check(WHAT, problems.len(), m, k, n, &ext)?;
+        self.bind_thread()?;
+        self.ensure_kernel(
+            INKLING2_HILO_FLAT_GFX11_MODULE,
+            INKLING2_HILO_FLAT_GFX11_HIP_SRC,
+            INKLING2_GEMM_HILO_F32_R1_FLAT_GFX11,
+        )?;
+        let w = HlPtrs::of(problems.iter().map(|p| p.w));
+        let x = HlPtrs::of(problems.iter().map(|p| p.x));
+        let y = HlPtrs::of(problems.iter().map(|p| p.y));
+        let (mi, ki, ni) = (m as i32, k as i32, n as i32);
+        let ks = split_k(k);
+        let mut params = hl_flat_params(&[&w, &x, &y], &mi, &ki, &ni);
+        self.launch_maybe_blob(
+            INKLING2_GEMM_HILO_F32_R1_FLAT_GFX11,
+            [m.div_ceil(16) as u32, 1, problems.len() as u32],
+            [32, ks as u32, 1],
+            red_bytes(ks, 8),
+            &mut params,
+            || hl_gemm_blob(&w, &x, &y, mi, ki, ni),
+        )
+    }
+
+    /// The card check of the flat launchers: exact gfx1151 only.
+    fn inkling2_hilo_flat_arch_check(&self, what: &str) -> HipResult<()> {
+        if !self.arch_caps.is_gfx1151() {
+            return Err(HipError::new(
+                0,
+                &format!("{what}: exact gfx1151 only, not {}", self.arch),
+            ));
+        }
+        Ok(())
+    }
+
     /// Controller tail for every problem `z` over `n` rows: `a = G g`,
     /// `f = F g` (`G`, `F` F32 `[m, k]`, `g` F32 `[n, k]`), then
     /// `out = cur - tanh(f) cur + tanh(a) msg` (`[n, m]`). hi/lo F16 WMMA (see
@@ -910,18 +1028,61 @@ impl Gpu {
             [32, ks as u32, 1],
             red_bytes(ks, 16),
             &mut params,
-            || {
-                let mut b = hip_bridge::KernargBlob::new();
-                for set in [&gw, &fw, &g, &cur, &msg, &out] {
-                    for p in set.0 {
-                        b.push_ptr(p);
-                    }
-                }
-                b.push_i32(mi);
-                b.push_i32(ki);
-                b.push_i32(ni);
-                b
-            },
+            || hl_blend_blob([&gw, &fw, &g, &cur, &msg, &out], mi, ki, ni),
+        )
+    }
+
+    /// Exact-gfx1151 flat form of [`Self::inkling2_control_up_blend_hilo`]: the
+    /// [`INKLING2_CONTROL_UP_BLEND_HILO_FLAT_GFX11`] kernel, the incumbent arithmetic with every root a
+    /// separate kernel parameter. Same grid, block, dynamic LDS and kernarg bytes as the incumbent launch; any
+    /// other card is an error, never a fallback.
+    pub fn inkling2_control_up_blend_hilo_flat(
+        &mut self,
+        problems: &[Inkling2HiloBlend<'_>],
+        m: usize,
+        k: usize,
+        n: usize,
+    ) -> HipResult<()> {
+        const WHAT: &str = "inkling2_control_up_blend_hilo_flat";
+        self.inkling2_hilo_flat_arch_check(WHAT)?;
+        let mut ext = Vec::with_capacity(problems.len() * 6);
+        for p in problems {
+            ext.extend([
+                (p.gain_w, m * k, true),
+                (p.forget_w, m * k, true),
+                (p.g, n * k, true),
+                (p.cur, n * m, false),
+                (p.msg, n * m, false),
+                (p.out, n * m, false),
+            ]);
+        }
+        self.inkling2_hilo_check(WHAT, problems.len(), m, k, n, &ext)?;
+        self.bind_thread()?;
+        self.ensure_kernel(
+            INKLING2_HILO_FLAT_GFX11_MODULE,
+            INKLING2_HILO_FLAT_GFX11_HIP_SRC,
+            INKLING2_CONTROL_UP_BLEND_HILO_FLAT_GFX11,
+        )?;
+        let gw = HlPtrs::of(problems.iter().map(|p| p.gain_w));
+        let fw = HlPtrs::of(problems.iter().map(|p| p.forget_w));
+        let g = HlPtrs::of(problems.iter().map(|p| p.g));
+        let cur = HlPtrs::of(problems.iter().map(|p| p.cur));
+        let msg = HlPtrs::of(problems.iter().map(|p| p.msg));
+        let out = HlPtrs::of(problems.iter().map(|p| p.out));
+        let (mi, ki, ni) = (m as i32, k as i32, n as i32);
+        let ks = split_k(k);
+        let mut params = hl_flat_params(&[&gw, &fw, &g, &cur, &msg, &out], &mi, &ki, &ni);
+        self.launch_maybe_blob(
+            INKLING2_CONTROL_UP_BLEND_HILO_FLAT_GFX11,
+            [
+                m.div_ceil(16) as u32,
+                n.div_ceil(16) as u32,
+                problems.len() as u32,
+            ],
+            [32, ks as u32, 1],
+            red_bytes(ks, 16),
+            &mut params,
+            || hl_blend_blob([&gw, &fw, &g, &cur, &msg, &out], mi, ki, ni),
         )
     }
 }
@@ -947,5 +1108,208 @@ mod tests {
     fn reduction_fits_lds() {
         assert_eq!(red_bytes(1, 32), 0);
         assert!(red_bytes(8, 32) <= 64 * 1024);
+    }
+
+    fn table(base: usize) -> HlPtrs {
+        let mut p = [std::ptr::null::<c_void>(); INKLING2_HILO_MAX_PROBLEMS];
+        for (z, slot) in p.iter_mut().enumerate() {
+            *slot = (base + 0x1000 * z) as *const c_void;
+        }
+        HlPtrs(p)
+    }
+
+    fn le64(b: &[u8], at: usize) -> u64 {
+        u64::from_le_bytes(b[at..at + 8].try_into().unwrap())
+    }
+
+    fn le32(b: &[u8], at: usize) -> i32 {
+        i32::from_le_bytes(b[at..at + 4].try_into().unwrap())
+    }
+
+    /// The shared kernarg builders emit the incumbent's byte layout (three / six four-pointer tables at 32 B
+    /// strides, then M, K, N), which is what the flat kernels' separate parameters sit at.
+    #[test]
+    fn kernarg_images_are_the_incumbent_table_layout() {
+        let (w, x, y) = (table(0x1_0000), table(0x2_0000), table(0x3_0000));
+        let blob = hl_gemm_blob(&w, &x, &y, 64, 4608, 1);
+        let b = blob.as_bytes();
+        assert_eq!(b.len(), 108);
+        for (s, set) in [&w, &x, &y].into_iter().enumerate() {
+            for z in 0..INKLING2_HILO_MAX_PROBLEMS {
+                assert_eq!(le64(b, 32 * s + 8 * z), set.0[z] as u64, "set {s} slot {z}");
+            }
+        }
+        assert_eq!([le32(b, 96), le32(b, 100), le32(b, 104)], [64, 4608, 1]);
+
+        let sets = [
+            table(0x1_0000),
+            table(0x2_0000),
+            table(0x3_0000),
+            table(0x4_0000),
+            table(0x5_0000),
+            table(0x6_0000),
+        ];
+        let blob = hl_blend_blob(
+            [&sets[0], &sets[1], &sets[2], &sets[3], &sets[4], &sets[5]],
+            2304,
+            64,
+            1,
+        );
+        let b = blob.as_bytes();
+        assert_eq!(b.len(), 204);
+        for (s, set) in sets.iter().enumerate() {
+            for z in 0..INKLING2_HILO_MAX_PROBLEMS {
+                assert_eq!(le64(b, 32 * s + 8 * z), set.0[z] as u64, "set {s} slot {z}");
+            }
+        }
+        assert_eq!([le32(b, 192), le32(b, 196), le32(b, 200)], [2304, 64, 1]);
+    }
+
+    /// The kernelParams view of a flat launch dereferences, parameter by parameter, to the very bytes of the
+    /// kernarg image (pointer slot `i` at `8 i`, M / K / N after the tables).
+    #[test]
+    fn flat_params_dereference_to_the_kernarg_image() {
+        let (w, x, y) = (table(0x1_0000), table(0x2_0000), table(0x3_0000));
+        let (m, k, n) = (32i32, 2304i32, 1i32);
+        let params = hl_flat_params(&[&w, &x, &y], &m, &k, &n);
+        assert_eq!(params.len(), 15);
+        let blob = hl_gemm_blob(&w, &x, &y, m, k, n);
+        let b = blob.as_bytes();
+        for (i, p) in params.iter().enumerate().take(12) {
+            // SAFETY: every parameter points at a live `*const c_void` slot of a table above.
+            assert_eq!(unsafe { *(*p as *const u64) }, le64(b, 8 * i), "param {i}");
+        }
+        for (i, (p, off)) in params[12..].iter().zip([96, 100, 104]).enumerate() {
+            // SAFETY: the last three parameters point at the live i32s above.
+            assert_eq!(unsafe { *(*p as *const i32) }, le32(b, off), "int {i}");
+        }
+        let sets = [
+            table(0x1_0000),
+            table(0x2_0000),
+            table(0x3_0000),
+            table(0x4_0000),
+            table(0x5_0000),
+            table(0x6_0000),
+        ];
+        let refs = [&sets[0], &sets[1], &sets[2], &sets[3], &sets[4], &sets[5]];
+        let params = hl_flat_params(&refs, &2304, &64, &1);
+        assert_eq!(params.len(), 27);
+        let blob = hl_blend_blob(refs, 2304, 64, 1);
+        let b = blob.as_bytes();
+        for (i, p) in params.iter().enumerate().take(24) {
+            // SAFETY: as above.
+            assert_eq!(
+                unsafe { *(*p as *const u64) },
+                le64(b, 8 * i),
+                "blend param {i}"
+            );
+        }
+    }
+
+    /// Explicit parameters of `kernel` in `src` with their C ABI byte offsets (pointer: 8 B aligned, int: 4 B).
+    fn kernel_params(src: &str, kernel: &str) -> Vec<(String, usize)> {
+        let at = src
+            .find(&format!("void {kernel}("))
+            .expect("kernel in source");
+        let rest = &src[at + "void ".len() + kernel.len() + 1..];
+        let decl = &rest[..rest.find(')').unwrap()];
+        let mut off = 0usize;
+        let mut out = Vec::new();
+        for p in decl.split(',') {
+            let p = p.trim();
+            let name = p.rsplit([' ', '*']).next().unwrap().to_owned();
+            let size = if p.contains('*') { 8 } else { 4 };
+            off = off.next_multiple_of(size);
+            out.push((name, off));
+            off += size;
+        }
+        out
+    }
+
+    /// The flat kernels declare the incumbent table slots as separate parameters at the incumbent's offsets.
+    #[test]
+    fn flat_kernel_signatures_sit_at_the_incumbent_offsets() {
+        let gemm = kernel_params(
+            INKLING2_HILO_FLAT_GFX11_HIP_SRC,
+            INKLING2_GEMM_HILO_F32_R1_FLAT_GFX11,
+        );
+        let want: Vec<(String, usize)> = ["W", "X", "Y"]
+            .iter()
+            .flat_map(|t| (0..4).map(move |z| format!("{t}{z}")))
+            .chain(["M", "K", "N"].map(String::from))
+            .zip((0..12).map(|i| 8 * i).chain([96, 100, 104]))
+            .collect();
+        assert_eq!(gemm, want);
+
+        let blend = kernel_params(
+            INKLING2_HILO_FLAT_GFX11_HIP_SRC,
+            INKLING2_CONTROL_UP_BLEND_HILO_FLAT_GFX11,
+        );
+        let want: Vec<(String, usize)> = ["G", "F", "X", "C", "S", "O"]
+            .iter()
+            .flat_map(|t| (0..4).map(move |z| format!("{t}{z}")))
+            .chain(["M", "K", "N"].map(String::from))
+            .zip((0..24).map(|i| 8 * i).chain([192, 196, 200]))
+            .collect();
+        assert_eq!(blend, want);
+
+        // The incumbent's by-value tables occupy exactly those slots: G, F, X, CUR, MSG, OUT.
+        let inc = INKLING2_HILO_GFX11_HIP_SRC;
+        assert!(inc.contains(
+            "inkling2_gemm_hilo_f32_r1_gfx11(HlPtrs W, HlPtrs X, HlPtrs Y, int M, int K, int N)"
+        ));
+        assert!(inc.contains("HlPtrs G, HlPtrs F, HlPtrs X, HlPtrs CUR, HlPtrs MSG, HlPtrs OUT, int M, int K, int N)"));
+    }
+
+    /// `hl_split` and `hl_tile` of the flat source are a literal copy of the incumbent gfx11 source.
+    #[test]
+    fn flat_arithmetic_source_is_the_incumbent_copy() {
+        let span = |src: &str, end: &str| -> String {
+            let a = src
+                .find("// v = hi + lo / 2048, hi = f16(v)")
+                .expect("hl_split");
+            let b = src.find(end).expect("end marker");
+            src[a..b].trim().to_owned()
+        };
+        let inc = span(
+            INKLING2_HILO_GFX11_HIP_SRC,
+            "// Y_z [N, M] = X_z [N, K] . W_z [M, K]^T, z = blockIdx.z",
+        );
+        let flat = span(INKLING2_HILO_FLAT_GFX11_HIP_SRC, "// Scalar-kept root");
+        assert!(
+            inc.contains("hl_tile") && inc.contains("__builtin_amdgcn_wmma_f32_16x16x16_f16_w32")
+        );
+        assert_eq!(inc, flat);
+    }
+
+    /// Tile parameters, epilogues and launch bounds of the flat kernels are the incumbent's.
+    #[test]
+    fn flat_kernels_instantiate_the_incumbent_tiles() {
+        let flat = INKLING2_HILO_FLAT_GFX11_HIP_SRC;
+        assert!(flat.contains(
+            "hl_tile<1, 1, 1, 4>(w, ink_pick4(X0, X1, X2, X3, z), M, K, N, row0, col0, acc, red)"
+        ));
+        assert!(flat.contains(
+            "hl_tile<1, 1, 2, 2>(w, ink_pick4(X0, X1, X2, X3, z), M, K, N, row0, col0, acc, red)"
+        ));
+        assert_eq!(flat.matches("__launch_bounds__(256)").count(), 2);
+        let inc = INKLING2_HILO_GFX11_HIP_SRC;
+        assert!(inc.contains("hl_gemm<1, 1, 4>(W, X, Y, M, K, N, red)"));
+        assert!(inc.contains("hl_tile<1, 1, 2, 2>(w, X.p[z], M, K, N, row0, col0, acc, red)"));
+        // The blend epilogue is the incumbent's text; the r1 store is the incumbent's `hl_gemm` store at
+        // `TM = TN = 1`.
+        for line in [
+            "out[i] = c - f * c + a * msg[i];",
+            "const float f = tanhf(acc[1][0][0][j]);",
+            "const float a = tanhf(acc[0][0][0][j]);",
+        ] {
+            assert!(flat.contains(line) && inc.contains(line), "{line}");
+        }
+        assert!(flat.contains("if (n < N) y[(size_t)n * M + m] = acc[0][0][0][j];"));
+        assert!(inc.contains("if (n < N) y[(size_t)n * M + m] = acc[0][tm][tn][j];"));
+        // Dynamic LDS: ks - 1 waves of NW * TM * TN * 8 accumulators per lane.
+        assert_eq!(red_bytes(split_k(4608), 8), 7 * 8 * 32 * 4);
+        assert_eq!(red_bytes(split_k(2304), 8), 7 * 8 * 32 * 4);
+        assert_eq!(red_bytes(split_k(64), 16), 0);
     }
 }

@@ -176,12 +176,16 @@ impl OwnedSubstSet {
     pub const NONE: Self = Self(0);
     /// Every seam of the M4b owned program (exact gfx1100).
     pub const M4B: Self = Self(0b11_1111);
-    /// The seams the exact-gfx1151 (Halo) owned program substitutes: the mix family. The Halo tag bit marks
-    /// the set as Halo's, so [`OwnedArch::admit_scope`] refuses it on any other card and refuses
-    /// [`Self::M4B`] on this one. Each closed family adds its seam here (see [`HALO_HIPCC_OBJECTS`]).
+    /// The seams the exact-gfx1151 (Halo) owned program substitutes: the mix family, the owned FA2 partial,
+    /// the owned attention epilogue, the owned sink and the hi/lo flat down and up+blend objects. The Halo tag
+    /// bit marks the set as Halo's, so [`OwnedArch::admit_scope`] refuses it on any other card and refuses
+    /// [`Self::M4B`] on this one. Each closed family adds its seam here (see [`HALO_HIPCC_OBJECTS`]). On Halo
+    /// `Subst::Hilo` is the by-value-flattened hipcc down and up+blend objects ([`halo_hilo_down_engine`]),
+    /// not the gfx1100 PM twins.
     pub const HALO: Self = Self(
         HALO_TAG
             | (1 << Subst::Mix as u8)
+            | (1 << Subst::Hilo as u8)
             | (1 << Subst::AttnPartial as u8)
             | (1 << Subst::AttnPost as u8)
             | (1 << Subst::Sink as u8)
@@ -362,6 +366,16 @@ pub const HALO_HIPCC_OBJECTS: &[HipccObject] = &[
         src: INKLING2_FUSE_ROW_SEGS_FLAT_GFX11_HIP_SRC,
         symbol: INKLING2_FZ_GEMV_SEGS_FLAT,
     },
+    HipccObject {
+        module: crate::inkling2_hilo::INKLING2_HILO_FLAT_GFX11_MODULE,
+        src: crate::inkling2_hilo::INKLING2_HILO_FLAT_GFX11_HIP_SRC,
+        symbol: crate::inkling2_hilo::INKLING2_GEMM_HILO_F32_R1_FLAT_GFX11,
+    },
+    HipccObject {
+        module: crate::inkling2_hilo::INKLING2_HILO_FLAT_GFX11_MODULE,
+        src: crate::inkling2_hilo::INKLING2_HILO_FLAT_GFX11_HIP_SRC,
+        symbol: crate::inkling2_hilo::INKLING2_CONTROL_UP_BLEND_HILO_FLAT_GFX11,
+    },
 ];
 
 impl Gpu {
@@ -523,11 +537,14 @@ pub(crate) fn enter_scope(
 /// Which engine runs a controller-side hi/lo launch of a decode step, by shape: mirrors
 /// `peacemaker_isa::kernels::inkling2_hilo::classify` over the decode step's occurrences (unit-tested
 /// equal). One row (`n == 1`) only; every shape outside the three decode occurrences stays `Hipcc`.
+/// `Pm` is the gfx1100 PM twin; on exact gfx1151 the same shapes are `HipccFlat` ([`halo_hilo_down_engine`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum HiloEngine {
     Pm,
     Hipcc,
     HipccSinkOwned,
+    /// The exact-gfx1151 by-value-flattened hipcc object of the incumbent r1 / up+blend kernel.
+    HipccFlat,
 }
 
 /// `down` shapes `(M, K)` the hardware oracle covers (`peacemaker_isa::kernels::inkling2_hilo::ORACLE_DOWN_SHAPES`).
@@ -602,6 +619,24 @@ pub fn hilo_blend_engine(m: usize, k: usize, p: usize) -> HiloEngine {
     }
 }
 
+/// [`hilo_down_engine`] on exact gfx1151: the decode shapes the gfx1100 program runs on the PM twin run on the
+/// flat hipcc r1 object instead (same domain: `(64, 4608)` and `(32, 2304)`, `P` in 1..=4); the sink and every
+/// other shape classify as on gfx1100.
+pub fn halo_hilo_down_engine(m: usize, k: usize, p: usize) -> HiloEngine {
+    match hilo_down_engine(m, k, p) {
+        HiloEngine::Pm => HiloEngine::HipccFlat,
+        e => e,
+    }
+}
+
+/// [`hilo_blend_engine`] on exact gfx1151: the `(2304, 64)` blend runs on the flat hipcc object.
+pub fn halo_hilo_blend_engine(m: usize, k: usize, p: usize) -> HiloEngine {
+    match hilo_blend_engine(m, k, p) {
+        HiloEngine::Pm => HiloEngine::HipccFlat,
+        e => e,
+    }
+}
+
 fn put_ptrs(img: &mut [u8], set: usize, ptrs: &[u64]) {
     for (z, p) in ptrs.iter().enumerate() {
         let at = 32 * set + 8 * z;
@@ -622,13 +657,26 @@ impl Gpu {
         if n != 1 || !(active(Subst::Hilo) || active(Subst::Sink)) {
             return None;
         }
-        match hilo_down_engine(m, k, problems.len()) {
+        let engine = if self.owned_arch_is_halo() {
+            halo_hilo_down_engine(m, k, problems.len())
+        } else {
+            hilo_down_engine(m, k, problems.len())
+        };
+        match engine {
             HiloEngine::HipccSinkOwned if active(Subst::Sink) => {
                 Some(self.inkling2_gemm_hilo_f32_r1_owned(&problems[0], m, k, n))
             }
             HiloEngine::Pm if active(Subst::Hilo) => Some(self.owned_hilo_down(problems, m, k)),
+            HiloEngine::HipccFlat if active(Subst::Hilo) => {
+                Some(self.inkling2_gemm_hilo_f32_r1_flat(problems, m, k, n))
+            }
             _ => None,
         }
+    }
+
+    /// Whether this card runs the Halo (exact gfx1151) owned program.
+    fn owned_arch_is_halo(&self) -> bool {
+        OwnedArch::of(&self.arch_caps) == Some(OwnedArch::Gfx1151)
     }
 
     /// The substituted form of [`Gpu::inkling2_control_up_blend_hilo`] inside an owned scope.
@@ -642,8 +690,16 @@ impl Gpu {
         if n != 1 || !active(Subst::Hilo) {
             return None;
         }
-        match hilo_blend_engine(m, k, problems.len()) {
+        let engine = if self.owned_arch_is_halo() {
+            halo_hilo_blend_engine(m, k, problems.len())
+        } else {
+            hilo_blend_engine(m, k, problems.len())
+        };
+        match engine {
             HiloEngine::Pm => Some(self.owned_hilo_blend_pm(problems, m, k)),
+            HiloEngine::HipccFlat => {
+                Some(self.inkling2_control_up_blend_hilo_flat(problems, m, k, n))
+            }
             _ => None,
         }
     }
@@ -874,26 +930,35 @@ mod tests {
         let part = OwnedSubstSet::NONE.with(Subst::Sink);
         assert!(OwnedArch::admit_scope(a1100, "gfx1100", part).is_ok());
         assert!(OwnedArch::admit_scope(a1151, "gfx1151", part).is_err());
-        // A Halo set naming a seam outside HALO is refused on Halo.
-        assert!(
-            OwnedArch::admit_scope(a1151, "gfx1151", OwnedSubstSet::HALO.with(Subst::Hilo))
-                .is_err()
-        );
+        // A Halo set naming a seam outside HALO is refused on Halo (every seam not yet closed on Halo).
+        for s in [
+            Subst::Mix,
+            Subst::Hilo,
+            Subst::AttnPartial,
+            Subst::AttnPost,
+            Subst::RouteRow,
+            Subst::Sink,
+            Subst::Segs,
+        ] {
+            if !OwnedSubstSet::HALO.contains(s) {
+                assert!(
+                    OwnedArch::admit_scope(a1151, "gfx1151", OwnedSubstSet::HALO.with(s)).is_err(),
+                    "{s:?}"
+                );
+            }
+        }
         assert_eq!(OwnedArch::Gfx1100.substs(), OwnedSubstSet::M4B);
         assert_eq!(OwnedArch::Gfx1151.substs(), OwnedSubstSet::HALO);
         assert!(OwnedSubstSet::HALO.contains(Subst::Mix));
         assert!(OwnedSubstSet::HALO.contains(Subst::AttnPartial));
-        assert!(!OwnedSubstSet::HALO.contains(Subst::Hilo));
-        // W4: the sink seam is Halo's; Hilo down/blend stay out.
+        assert!(OwnedSubstSet::HALO.contains(Subst::Hilo));
+        // W4: the sink seam is Halo's.
         assert!(OwnedSubstSet::HALO.contains(Subst::Sink));
         assert!(is_halo_owned_object(INKLING2_HILO_SINK_GFX11_SYMBOL, None));
         assert!(HALO_HIPCC_OBJECTS
             .iter()
             .any(|h| h.symbol == INKLING2_HILO_SINK_GFX11_SYMBOL));
-        assert_eq!(
-            hilo_down_engine(24, 2304, 1),
-            HiloEngine::HipccSinkOwned
-        );
+        assert_eq!(hilo_down_engine(24, 2304, 1), HiloEngine::HipccSinkOwned);
     }
 
     #[test]
@@ -937,6 +1002,93 @@ mod tests {
         assert!(!is_m4b_owned_object(INKLING2_FZ_GEMV_SEGS_FLAT, None));
         // The incumbent symbol is not an owned object on either card.
         assert!(!is_halo_owned_object("inkling2_fz_gemv_mq4v2_segs", None));
+    }
+
+    /// On Halo the decode shapes the gfx1100 program runs on the PM twin run on the flat hipcc objects, over
+    /// exactly the same domain; nothing is ever a PM launch there, and the sink and every other shape
+    /// classify as on gfx1100.
+    #[test]
+    fn halo_hilo_decode_shapes_run_on_the_flat_objects_over_the_pm_domain() {
+        for o in isa::DECODE_STEP {
+            let want = match isa_engine(isa::classify(&o)) {
+                HiloEngine::Pm => HiloEngine::HipccFlat,
+                e => e,
+            };
+            assert_eq!(halo_hilo_down_engine(o.m, o.k, o.p), want, "{o:?}");
+            if o.kind == isa::LaunchKind::Controller {
+                assert_eq!(
+                    halo_hilo_blend_engine(2304, 64, o.p),
+                    HiloEngine::HipccFlat,
+                    "{o:?}"
+                );
+            }
+        }
+        for m in [0, 8, 16, 24, 32, 48, 64, 80, 128, 2304] {
+            for k in [0, 64, 1152, 2304, 3456, 4608, 5760] {
+                for p in 0..=5 {
+                    let (down, blend) = (hilo_down_engine(m, k, p), hilo_blend_engine(m, k, p));
+                    let (hd, hb) = (
+                        halo_hilo_down_engine(m, k, p),
+                        halo_hilo_blend_engine(m, k, p),
+                    );
+                    assert_ne!(hd, HiloEngine::Pm, "{m} {k} {p}");
+                    assert_ne!(hb, HiloEngine::Pm, "{m} {k} {p}");
+                    assert_eq!(
+                        hd == HiloEngine::HipccFlat,
+                        down == HiloEngine::Pm,
+                        "{m} {k} {p}"
+                    );
+                    assert_eq!(
+                        hb == HiloEngine::HipccFlat,
+                        blend == HiloEngine::Pm,
+                        "{m} {k} {p}"
+                    );
+                    if down != HiloEngine::Pm {
+                        assert_eq!(hd, down, "{m} {k} {p}");
+                    }
+                    if blend != HiloEngine::Pm {
+                        assert_eq!(hb, blend, "{m} {k} {p}");
+                    }
+                }
+            }
+        }
+        // The three decode occurrences, spelled out: down P=1 / P=3, dyn-tap P=2, blend P=1 / P=3.
+        for (m, k, p) in [(64, 4608, 1), (64, 4608, 3), (32, 2304, 2)] {
+            assert_eq!(halo_hilo_down_engine(m, k, p), HiloEngine::HipccFlat);
+        }
+        for p in [1, 3] {
+            assert_eq!(halo_hilo_blend_engine(2304, 64, p), HiloEngine::HipccFlat);
+        }
+        assert_eq!(
+            halo_hilo_down_engine(24, 2304, 1),
+            HiloEngine::HipccSinkOwned
+        );
+        assert_eq!(halo_hilo_down_engine(16, 2304, 1), HiloEngine::Hipcc);
+        assert_eq!(halo_hilo_down_engine(64, 2304, 1), HiloEngine::Hipcc);
+        assert_eq!(halo_hilo_blend_engine(2304, 128, 1), HiloEngine::Hipcc);
+    }
+
+    /// The two flat symbols are Halo hipcc objects of one module, owned on Halo and not on gfx1100.
+    #[test]
+    fn halo_flat_hilo_objects_are_registered_and_halo_only() {
+        use crate::inkling2_hilo as hl;
+        for sym in [
+            hl::INKLING2_GEMM_HILO_F32_R1_FLAT_GFX11,
+            hl::INKLING2_CONTROL_UP_BLEND_HILO_FLAT_GFX11,
+        ] {
+            let h = HALO_HIPCC_OBJECTS
+                .iter()
+                .find(|h| h.symbol == sym)
+                .unwrap_or_else(|| panic!("{sym} registered"));
+            assert_eq!(h.module, hl::INKLING2_HILO_FLAT_GFX11_MODULE);
+            assert!(h.src.contains(&format!("void {sym}(")), "{sym}");
+            assert!(is_halo_owned_object(sym, None));
+            assert!(OwnedArch::Gfx1151.is_owned_object(sym, None));
+            assert!(!is_m4b_owned_object(sym, None));
+            assert!(!OwnedArch::Gfx1100.is_owned_object(sym, None));
+        }
+        assert!(OwnedSubstSet::HALO.contains(Subst::Hilo));
+        assert_eq!(OwnedSubstSet::M4B.raw() & HALO_TAG, 0);
     }
 
     #[test]
