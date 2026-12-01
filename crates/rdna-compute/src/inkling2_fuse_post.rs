@@ -589,13 +589,17 @@ impl Gpu {
                 &format!("inkling2_fz_attn_post_decode_owned: {m}"),
             ))
         };
-        // The gfx11 own object: exact gfx1100 / gfx1151 only (the gfx1201 object is its own work item).
+        // The gfx11 own object: exact gfx1100, gfx1151 or gfx1201 only (the same source, recompiled per target).
         if !matches!(
             crate::owned_subst::OwnedArch::of(&self.arch_caps),
-            Some(crate::owned_subst::OwnedArch::Gfx1100 | crate::owned_subst::OwnedArch::Gfx1151)
+            Some(
+                crate::owned_subst::OwnedArch::Gfx1100
+                    | crate::owned_subst::OwnedArch::Gfx1151
+                    | crate::owned_subst::OwnedArch::Gfx1201
+            )
         ) {
             return bad(&format!(
-                "the owned object is certified for exact gfx1100 or gfx1151 only, not {}",
+                "the owned object is certified for exact gfx1100, gfx1151 or gfx1201 only, not {}",
                 self.arch
             ));
         }

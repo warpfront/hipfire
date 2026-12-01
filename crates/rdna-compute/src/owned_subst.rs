@@ -228,7 +228,8 @@ impl OwnedSubstSet {
         R9_TAG
             | (1 << Subst::RouteRow as u8)
             | (1 << Subst::Mix as u8)
-            | (1 << Subst::AttnPartial as u8),
+            | (1 << Subst::AttnPartial as u8)
+            | (1 << Subst::AttnPost as u8),
     );
 
     fn bit(s: Subst) -> u16 {
@@ -479,6 +480,11 @@ pub const R9_HIPCC_OBJECTS: &[HipccObject] = &[
         module: INKLING2_FUSE_ROW_ROUTE_OWN_MODULE,
         src: INKLING2_FUSE_ROW_ROUTE_OWN_GFX11_HIP_SRC,
         symbol: INKLING2_FZ_ROUTE_PROD_OWN,
+    },
+    HipccObject {
+        module: INKLING2_FUSE_POST_OWN_MODULE,
+        src: INKLING2_FUSE_POST_OWN_HIP_SRC,
+        symbol: INKLING2_FZ_ATTN_POST_DECODE_OWN,
     },
 ];
 
@@ -1081,7 +1087,6 @@ mod tests {
         assert!(OwnedSubstSet::R9.contains(Subst::AttnPartial));
         for sub in [
             Subst::Hilo,
-            Subst::AttnPost,
             Subst::Sink,
             Subst::Segs,
             Subst::Experts,
@@ -1089,6 +1094,8 @@ mod tests {
             assert!(!OwnedSubstSet::R9.contains(sub));
         }
         assert_eq!(OwnedArch::Gfx1201.substs(), OwnedSubstSet::R9);
+        assert!(OwnedSubstSet::R9.contains(Subst::AttnPost));
+        assert!(OwnedArch::Gfx1201.is_owned_object(INKLING2_FZ_ATTN_POST_DECODE_OWN, None));
         assert!(OwnedArch::Gfx1201.is_owned_object(INKLING2_FZ_ROUTE_TOPK_OWN, None));
         assert!(OwnedArch::Gfx1201.is_owned_object(INKLING2_FZ_ROUTE_PROD_OWN, None));
         assert!(!OwnedArch::Gfx1201.is_owned_object("inkling2_fz_route_row_f32", None));
