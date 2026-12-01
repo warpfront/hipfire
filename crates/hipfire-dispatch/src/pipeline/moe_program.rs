@@ -8482,7 +8482,11 @@ pub fn grouped_qt48_gemm_prepared(
     use rdna_compute::moe_grouped_qt48_a8 as g48;
     match tier {
         PrefillActTier::A8 => {
-            let (nt, rf) = g48::select_entry(m_total, m);
+            let (nt, rf) = if gpu.arch.as_str() == "gfx1100" {
+                g48::select_entry_a8_gfx11(&gpu.arch, m_total, m)
+            } else {
+                g48::select_entry(m_total, m)
+            };
             hip!(gpu.gemm_mq5g256v2_moe_grouped_a8_sym(
                 t.expert_weight_ptrs,
                 t.expert_tile_ids,
