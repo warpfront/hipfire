@@ -1306,6 +1306,11 @@ required-features = ["lab"]
 name = "railgun_gfx1151_owned"
 required-features = ["lab"]
 
+# Halo slice 0a: owned one-IB-per-token falsifier on exact gfx1151; `--features lab`.
+[[example]]
+name = "halo0a_transport"
+required-features = ["lab"]
+
 [[example]]
 name = "bench_vit_gemm_shapes"
 required-features = ["lab"]
