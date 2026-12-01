@@ -58,7 +58,7 @@ use crate::config::Inkling2Config;
 use crate::decode_replay::latch_after_stage_failure;
 use crate::dspark_body::{TAP_ROW, TAP_VISITS};
 use crate::gpu::{
-    swa_gather_map, swa_slot, swa_window_len, Inkling2Controller, Inkling2GpuLayer,
+    swa_gather_map, swa_slot, swa_window_len, Inkling2Controller, Inkling2Expert, Inkling2GpuLayer,
     Inkling2GpuState, Inkling2GpuWeights, INKLING2_CONV_WIDTH, INKLING2_Q8_ROW_BYTES,
 };
 use crate::gpu_forward::{ensure_kernels, fa2_decode, launch_attn, write_q8_row};
@@ -1223,6 +1223,20 @@ fn prefill_impl(
     if gw.layers.iter().any(|l| l.xts.is_none()) {
         return Err("inkling2 prefill: needs the typed-XTS layout".into());
     }
+    // The D5 slow rung (qt48 body) executes F16-control only: no grouped,
+    // A4, A8 or FP8 kernel exists for 168 B groups. A quantized route pinned
+    // on top (e.g. the harness `--prefill-routes`) is refused by name, never
+    // silently downgraded — the fast grouped core is a required follow-up,
+    // not this rung (ruling 2).
+    let body_qt = gw.xts_routes.as_ref().map(|c| c.body_qt).unwrap_or(44);
+    if body_qt == 48
+        && (routes.dense != PrefillActTier::F16 || routes.experts != PrefillActTier::F16)
+    {
+        return Err(format!(
+            "inkling2 prefill: qt48 slow rung runs F16-control only (requested {routes:?} \
+             has no qt48 kernel; fast grouped core deferred)"
+        ));
+    }
     if start_pos != gs.seq_pos {
         return Err(format!(
             "inkling2 prefill: start_pos {start_pos} != seq_pos {} (out-of-order)",
@@ -1765,9 +1779,11 @@ fn linear(
     Ok(())
 }
 
-/// [`linear`] of a typed-XTS (MQ4G256V2 + AWQ) weight over rows whose AWQ
+/// [`linear`] of a typed-XTS (body-qt + AWQ) weight over rows whose AWQ
 /// divide + FWHT256 producer already ran (`x_rot [rows, K]`): the GEMM /
-/// GEMV `weight_gemm` / `weight_gemv` run after their own producer.
+/// GEMV `weight_gemm` / `weight_gemv` run after their own producer. The
+/// pre-rotated batched key follows the weight width (44/48); the per-row
+/// GEMV is width-generic through the dispatch family.
 fn linear_rot(
     gpu: &mut Gpu,
     w: &WeightTensor,
@@ -1776,9 +1792,18 @@ fn linear_rot(
     rows: usize,
     gemm: bool,
 ) -> Result<(), String> {
-    if w.gpu_dtype != DType::MQ4G256V2 || w.awq_scale.is_none() {
+    let key = match w.gpu_dtype {
+        DType::MQ4G256V2 => KernelKey::GemmMq4G256V2BatchedLmhead,
+        DType::MQ5G256V2 => KernelKey::GemmMq5G256V2BatchedLmhead,
+        other => {
+            return Err(format!(
+                "inkling2 prefill: pre-rotated linear needs body-qt + AWQ, got {other:?}"
+            ));
+        }
+    };
+    if w.awq_scale.is_none() {
         return Err(format!(
-            "inkling2 prefill: pre-rotated linear needs MQ4G256V2 + AWQ, got {:?}",
+            "inkling2 prefill: pre-rotated linear needs {:?} + AWQ, got no sidecar",
             w.gpu_dtype
         ));
     }
@@ -1801,7 +1826,7 @@ fn linear_rot(
         };
         return GEMM_FAMILY
             .run_key(
-                KernelKey::GemmMq4G256V2BatchedLmhead,
+                key,
                 &ctx,
                 gpu,
                 &GemmParams {
@@ -2417,13 +2442,20 @@ fn visit_body(
         (&layer.wgate, rot_g, gate),
     ];
     let one_row_proj = n == 1 && one_row_glue(&gpu.arch_caps).segs && c.win.is_none();
+    // The fused one-row projections launch reads 136 B groups (qt44-only
+    // kernel): a qt48 body takes the generic per-row path instead (explicit
+    // slow rung, same arithmetic as the scalar decode).
+    let one_row_typed = one_row_proj
+        && projs
+            .iter()
+            .all(|(w, _, _)| w.gpu_dtype == DType::MQ4G256V2);
     if let Some(w) = c.win {
         let ps: Vec<_> = projs
             .iter()
             .map(|&(wt, x, y)| (wt, ar.get(x), ar.get(y)))
             .collect();
         window::dense_group(gpu, w.sites.dense, &ps, n)?;
-    } else if one_row_proj {
+    } else if one_row_typed {
         let ps: Vec<_> = projs
             .iter()
             .map(|&(w, x, y)| (w, ar.get(x), ar.get(y)))
@@ -3496,6 +3528,131 @@ fn mq_signs_ptrs(gpu: &mut Gpu) -> Result<(*const c_void, *const c_void), String
     }
 }
 
+/// Width-switched routed-expert GEMV over per-slot rows: the indexed kernel
+/// on qt44 bodies, the explicit per-slot loop ([`slow_prefill_gemv_slots`])
+/// on qt48 bodies (no indexed qt48 kernel exists; ruling 2). `gate_up`
+/// selects the gate_up vs down WeightTensor of each routed expert.
+#[allow(clippy::too_many_arguments)]
+fn expanded_gemv_qt(
+    gpu: &mut Gpu,
+    experts: &[Inkling2Expert],
+    ptrs: &GpuTensor,
+    topk_idx: &GpuTensor,
+    x: &GpuTensor,
+    y: &GpuTensor,
+    m: usize,
+    k: usize,
+    k_top: usize,
+    n: usize,
+    gate_up: bool,
+) -> Result<(), String> {
+    let slow = experts
+        .first()
+        .is_some_and(|x| x.gate_up.gpu_dtype == DType::MQ5G256V2);
+    if !slow {
+        return run_uniform_moe_down_expanded(
+            gpu,
+            DType::MQ4G256V2,
+            ptrs,
+            topk_idx,
+            x,
+            y,
+            m,
+            k,
+            k_top,
+            n,
+        )
+        .map_err(|e2| format!("inkling2 prefill: indexed experts: {e2:?}"));
+    }
+    slow_prefill_gemv_slots(gpu, experts, gate_up, topk_idx, x, y)
+}
+
+/// qt48 slow rung: per-slot plain GEMVs over the per-expert packed buffers,
+/// the blocked-prefill twin of the scalar [`crate::gpu_forward`] loop.
+/// `x` rows are already AWQ-divided + FWHT-rotated by the producer, hence
+/// the prerotated GEMV. Invalid slots keep the pre-zeroed output row. One
+/// tiny D2H (the route ids) per layer per block: the only host sync here.
+fn slow_prefill_gemv_slots(
+    gpu: &mut Gpu,
+    experts: &[Inkling2Expert],
+    gate_up: bool,
+    topk_idx: &GpuTensor,
+    x: &GpuTensor,
+    y: &GpuTensor,
+) -> Result<(), String> {
+    let slots = y.shape[0];
+    let m = y.shape.iter().product::<usize>() / slots;
+    let k = x.shape.iter().product::<usize>() / slots;
+    hip(
+        gpu.hip.memset(&y.buf, 0, slots * m * 4),
+        "slow prefill experts zero",
+    )?;
+    let mut bytes = vec![0u8; slots * 4];
+    hip(
+        gpu.hip.memcpy_dtoh(&mut bytes, &topk_idx.buf),
+        "slow prefill experts route ids",
+    )?;
+    for (r, id) in bytes
+        .chunks_exact(4)
+        .map(|c| i32::from_ne_bytes(c.try_into().unwrap()))
+        .enumerate()
+    {
+        if id < 0 {
+            continue;
+        }
+        let ex = experts.get(id as usize).ok_or_else(|| {
+            format!(
+                "inkling2 prefill: slow experts: route id {id} outside {} experts",
+                experts.len()
+            )
+        })?;
+        let w = if gate_up { &ex.gate_up } else { &ex.down };
+        if w.gpu_dtype != DType::MQ5G256V2 {
+            return Err(format!(
+                "inkling2 prefill: slow experts: expert {id} is {:?}, not qt48",
+                w.gpu_dtype
+            ));
+        }
+        let xr = GpuTensor {
+            buf: sub_buf_range(x, r * k * 4, k * 4, "slow prefill experts x")?,
+            shape: vec![k],
+            dtype: DType::F32,
+        };
+        let yr = GpuTensor {
+            buf: sub_buf_range(y, r * m * 4, m * 4, "slow prefill experts y")?,
+            shape: vec![m],
+            dtype: DType::F32,
+        };
+        // `x` feeds only the calibration tap (the compute reads pre-rotated
+        // `xr`); no collector is armed on the serve/KLD paths that run this.
+        hip(
+            weight_gemv_prerotated(gpu, w, &xr, Some(&xr), &yr),
+            "slow prefill experts gemv",
+        )?;
+    }
+    Ok(())
+}
+
+/// Checked non-owning byte-range view into a pool-served buffer (arena twin
+/// of the scalar path's `sub_buf`: short fails closed, never truncated).
+fn sub_buf_range(
+    t: &GpuTensor,
+    byte_offset: usize,
+    byte_len: usize,
+    what: &str,
+) -> Result<hip_bridge::DeviceBuffer, String> {
+    let end = byte_offset.checked_add(byte_len).ok_or_else(|| {
+        format!("inkling2 prefill: {what}: offset {byte_offset}+len {byte_len} overflows")
+    })?;
+    if end > t.buf.size() {
+        return Err(format!(
+            "inkling2 prefill: {what}: need [{byte_offset},{end}) of {} buffer bytes",
+            t.buf.size()
+        ));
+    }
+    Ok(t.buf.byte_view(byte_offset, byte_len))
+}
+
 /// Routed experts over the block: top-k, per-slot AWQ+FWHT producer, then the
 /// grouped GEMMs at the route's tier (blocked) or the indexed decode chain
 /// batched over rows (row-exact), SiTU with the per-expert down AWQ,
@@ -3541,6 +3698,13 @@ fn experts_rows(
     let n_exp = cfg.n_experts;
     let slots = n * k_top;
     let (topk_idx, topk_w) = (route.idx, route.w);
+    // The D5 slow rung has no grouped/indexed qt48 kernel: its expert stage
+    // runs the row-exact structure with per-slot GEMVs (`expanded_gemv_qt`
+    // switches on the uploaded width), in blocked and row-exact modes alike.
+    let slow_qt48 = layer
+        .experts
+        .first()
+        .is_some_and(|x| x.gate_up.gpu_dtype == DType::MQ5G256V2);
     let route_row = n == 1
         && c.mode.grouped
         && c.routes.experts == PrefillActTier::A8
@@ -3646,13 +3810,13 @@ fn experts_rows(
         gate_beta: cfg.situ_beta,
         value_beta: cfg.situ_linear_beta,
     };
-    match c.mode.grouped {
+    match c.mode.grouped && !slow_qt48 {
         false => {
             let x_rot = x_rot.ok_or("inkling2 prefill: no slot producer")?;
             let gu = ar.f32(gpu, slots * 2 * inter, "xts_gate_up")?;
-            run_uniform_moe_down_expanded(
+            expanded_gemv_qt(
                 gpu,
-                DType::MQ4G256V2,
+                &layer.experts,
                 &xl.gu_ptrs,
                 ar.get(topk_idx),
                 ar.get(x_rot),
@@ -3661,8 +3825,8 @@ fn experts_rows(
                 e,
                 k_top,
                 n,
-            )
-            .map_err(|e2| format!("inkling2 prefill: indexed gate_up: {e2:?}"))?;
+                true,
+            )?;
             let act = ar.f32(gpu, slots * phys, "xts_act")?;
             hip(
                 gpu.ffn_activation_rows_f32(&FfnActivationRows {
@@ -3693,9 +3857,9 @@ fn experts_rows(
                 "act rotate",
             )?;
             let down = ar.f32(gpu, slots * e, "xts_down")?;
-            run_uniform_moe_down_expanded(
+            expanded_gemv_qt(
                 gpu,
-                DType::MQ4G256V2,
+                &layer.experts,
                 &xl.down_ptrs,
                 ar.get(topk_idx),
                 ar.get(rot),
@@ -3704,8 +3868,8 @@ fn experts_rows(
                 phys,
                 k_top,
                 n,
-            )
-            .map_err(|e2| format!("inkling2 prefill: indexed down: {e2:?}"))?;
+                false,
+            )?;
             combine(gpu, cfg, ar, down, None, topk_idx, topk_w, moe_raw, n)
         }
         true => {
@@ -4202,19 +4366,35 @@ fn drive_block(
         ));
     }
     // Embed: the rows' packed bytes gathered on the host (no host decode), one
-    // upload into the scratch staging, the qt44 decode on the device (bitwise
-    // the host decoder) into `x_rot`'s head, batched token RMSNorm.
-    let mut packed = Vec::new();
-    gw.embed_packed.gather_rows(ids, &mut packed)?;
-    hip(
-        gpu.upload_stream_ordered(&c.scratch.embed.buf, &packed),
-        "embed upload",
-    )?;
+    // upload into the scratch staging, the body-width decode on the device
+    // (bitwise the host decoder) into `x_rot`'s head, batched token RMSNorm.
+    // The device kernel reads 136 B groups (qt44); a qt48 body decodes rows
+    // on the host and uploads F32 instead (explicit slow rung, same values).
     let emb = view(&c.scratch.x_rot, 0, &[n, e])?;
-    hip(
-        gpu.inkling2_embed_qt44_rows(&c.scratch.embed, &emb, n, e),
-        "embed decode",
-    )?;
+    if gw.embed_packed.quant_type == 48 {
+        // qt48 has no device row decoder: decode rows on the host (the same
+        // `row_f32` the scalar path uses) and upload F32 directly into the
+        // producer's head view.
+        let mut rows = Vec::with_capacity(ne);
+        for &tok in ids {
+            rows.extend_from_slice(&gw.embed_packed.row_f32(tok)?);
+        }
+        let bytes: &[u8] = unsafe {
+            std::slice::from_raw_parts(rows.as_ptr() as *const u8, rows.len() * 4)
+        };
+        hip(gpu.memcpy_htod_auto(&emb.buf, bytes), "slow embed upload")?;
+    } else {
+        let mut packed = Vec::new();
+        gw.embed_packed.gather_rows(ids, &mut packed)?;
+        hip(
+            gpu.upload_stream_ordered(&c.scratch.embed.buf, &packed),
+            "embed upload",
+        )?;
+        hip(
+            gpu.inkling2_embed_qt44_rows(&c.scratch.embed, &emb, n, e),
+            "embed decode",
+        )?;
+    }
     let tok = hip(gpu.alloc_tensor(&[ne], DType::F32), "tok alloc")?;
     let r = gpu.rmsnorm_batched(&emb, &gw.embed_norm, &tok, n, e, cfg.rms_norm_eps);
     o.x = Some(tok);

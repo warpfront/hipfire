@@ -13,10 +13,16 @@ pub const MTP_SIDECAR_ARCH_ID: u32 = 25;
 /// Upstream `LLAMA_MAX_LAYERS` (llama-hparams.h at the merge commit).
 pub const LLAMA_MAX_LAYERS: usize = 512;
 
-/// Top-level HFQ metadata key carrying the typed MQ4 layout hint.
+/// Top-level HFQ metadata key carrying the typed MQ layout hint (the key name
+/// predates the qt48 body; the value names the container).
 pub const MQ4_LAYOUT_KEY: &str = "hipfire_inkling2_mq4_layout";
-/// The only non-legacy layout value: symmetric qt44 + F16 AWQ sidecars + padded routed down.
+/// The D1 layout value: symmetric qt44 + F16 AWQ sidecars + padded routed down.
 pub const MQ4_LAYOUT_XTS: &str = "qt44-padded-awq-v1";
+/// The D5 layout value: symmetric qt48 + F16 AWQ sidecars + padded routed
+/// down (same census shape, 168 B container, mid-16 grid). The fast grouped
+/// core does not exist for this width: the rung rides the explicit F16-control
+/// path, and retained serve stays refused until the fast core lands.
+pub const MQ5_LAYOUT_XTS: &str = "qt48-padded-awq-v1";
 
 /// Typed weight layout of an Inkling-2-Mini HFQ. The metadata value is a hint
 /// that the loader certifies against the exact tensor census; it is never
@@ -27,24 +33,31 @@ pub enum Mq4Layout {
     Legacy,
     /// `qt44-padded-awq-v1`: see `xts/CONTRACT.md`.
     Qt44PaddedAwqV1,
+    /// `qt48-padded-awq-v1`: the D5 slow rung (certified by the tier-aware
+    /// census in `weights::certify_xts`, executed on the F16-control path).
+    Qt48PaddedAwqV1,
 }
 
 impl Mq4Layout {
     /// Read the typed hint from the top level of the HFQ metadata JSON: absent
-    /// is [`Mq4Layout::Legacy`], the known tag is the XTS layout, anything else
+    /// is [`Mq4Layout::Legacy`], a known tag is its layout, anything else
     /// (unknown string, non-string value) is a clean load error.
     pub fn from_metadata(meta: &serde_json::Value) -> Result<Self, String> {
         match meta.get(MQ4_LAYOUT_KEY) {
             None => Ok(Self::Legacy),
             Some(serde_json::Value::String(s)) if s == MQ4_LAYOUT_XTS => Ok(Self::Qt44PaddedAwqV1),
+            Some(serde_json::Value::String(s)) if s == MQ5_LAYOUT_XTS => Ok(Self::Qt48PaddedAwqV1),
             Some(other) => Err(format!(
-                "inkling2: unknown {MQ4_LAYOUT_KEY} {other} (supported: absent, \"{MQ4_LAYOUT_XTS}\")"
+                "inkling2: unknown {MQ4_LAYOUT_KEY} {other} (supported: absent, \"{MQ4_LAYOUT_XTS}\", \"{MQ5_LAYOUT_XTS}\")"
             )),
         }
     }
 
     pub fn is_xts(self) -> bool {
-        self == Self::Qt44PaddedAwqV1
+        matches!(
+            self,
+            Self::Qt44PaddedAwqV1 | Self::Qt48PaddedAwqV1
+        )
     }
 }
 
@@ -538,5 +551,25 @@ mod tests {
             .unwrap()
             .qt49
             .is_empty());
+    #[test]
+    fn mq4_layout_admits_both_typed_bodies() {
+        let meta = |v: Option<&str>| match v {
+            Some(s) => serde_json::json!({ MQ4_LAYOUT_KEY: s }),
+            None => serde_json::json!({}),
+        };
+        assert_eq!(Mq4Layout::from_metadata(&meta(None)).unwrap(), Mq4Layout::Legacy);
+        assert_eq!(
+            Mq4Layout::from_metadata(&meta(Some(MQ4_LAYOUT_XTS))).unwrap(),
+            Mq4Layout::Qt44PaddedAwqV1
+        );
+        assert_eq!(
+            Mq4Layout::from_metadata(&meta(Some(MQ5_LAYOUT_XTS))).unwrap(),
+            Mq4Layout::Qt48PaddedAwqV1
+        );
+        assert!(Mq4Layout::from_metadata(&meta(Some("qt99"))).is_err());
+        assert!(Mq4Layout::Qt44PaddedAwqV1.is_xts());
+        assert!(Mq4Layout::Qt48PaddedAwqV1.is_xts());
+        assert!(!Mq4Layout::Legacy.is_xts());
+
     }
 }
