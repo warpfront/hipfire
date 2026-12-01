@@ -91,6 +91,9 @@ fn init_gpu_pm4() -> Gpu {
 }
 
 fn init_gpu_any() -> Gpu {
+    // The lab owned route's registry (the ledger's provenance) must record from before the first allocation.
+    #[cfg(feature = "lab")]
+    hipfire_arch_inkling2::decode_serve::lab_owned_prelude();
     for var in ["HIPFIRE_GRAPH", "HIPFIRE_AR_GRAPH"] {
         assert_ne!(
             std::env::var(var).as_deref(),
@@ -206,9 +209,86 @@ fn route_name(r: &ServeRoute) -> &'static str {
         ServeRoute::Pm4(Pm4Route::Recorded) => "pm4-record",
         ServeRoute::Pm4(Pm4Route::Warm) => "pm4-warm",
         ServeRoute::Pm4(Pm4Route::Eager(_)) => "pm4-eager",
+        #[cfg(feature = "lab")]
+        ServeRoute::Owned => "owned",
         ServeRoute::Eager(EagerReason::Killed) => "eager(killed)",
         ServeRoute::Eager(_) => "eager",
     }
+}
+
+/// M4b S4 (STATUS gate 3): `HIPFIRE_LAB_INKLING2_OWNED=1` (a lab build) puts every load of this process on the
+/// owned whole-step program wherever the PM4 route runs. The PM4 tests then prove the same served-vs-eager
+/// bitwise oracle with the owned program as the executor; what they assert about R's own route evidence
+/// (record / replay) becomes the owned counters instead.
+fn owned_on() -> bool {
+    #[cfg(feature = "lab")]
+    {
+        hipfire_arch_inkling2::decode_serve::lab_owned_requested()
+    }
+    #[cfg(not(feature = "lab"))]
+    {
+        false
+    }
+}
+
+/// The owned route's counters of a load (all zero without the lab policy).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+struct Oc {
+    owned: u64,
+    g4: u64,
+    submits: u64,
+    retired: u64,
+    commits: u64,
+    fallback: u64,
+    prepares: u64,
+    sticky: u64,
+}
+
+fn owned_ctr(b: &Inkling2Bundle) -> Oc {
+    #[cfg(feature = "lab")]
+    if let Some(s) = hipfire_arch_inkling2::decode_serve::owned_stats(b) {
+        let c = s.counters;
+        return Oc {
+            owned: c.owned_steps,
+            g4: c.g4_admitted_steps,
+            submits: c.submits,
+            retired: c.retired,
+            commits: c.commits,
+            fallback: c.fallback_tokens,
+            prepares: c.prepares,
+            sticky: c.sticky_hits,
+        };
+    }
+    let _ = b;
+    Oc::default()
+}
+
+/// STATUS gate 6: owned_steps == g4_admitted_steps == submits (== retired == commits), no fallback, no decline,
+/// no failure, for the load of `b`.
+fn assert_owned_clean(b: &Inkling2Bundle, what: &str) -> Oc {
+    let o = owned_ctr(b);
+    assert_eq!(
+        (o.owned, o.g4, o.submits, o.retired, o.commits),
+        (o.owned, o.owned, o.owned, o.owned, o.owned),
+        "{what}: owned_steps == g4_admitted_steps == submits == retired == commits: {o:?}"
+    );
+    assert_eq!(o.fallback, 0, "{what}: no fallback: {o:?}");
+    #[cfg(feature = "lab")]
+    {
+        let s = hipfire_arch_inkling2::decode_serve::owned_stats(b).expect("owned stats");
+        assert!(
+            s.first_decline.is_none(),
+            "{what}: declined: {:?}",
+            s.first_decline
+        );
+        assert!(
+            s.first_failure.is_none(),
+            "{what}: failed: {:?}",
+            s.first_failure
+        );
+    }
+    eprintln!("owned ledger [{what}]: {o:?}");
+    o
 }
 
 /// One compared step at `pos`; leaves the state post-step (the graph arm's).
@@ -256,6 +336,7 @@ fn step(
     rig.salt += 1;
     poison(b, gpu, rig.salt);
     let s0 = serve_stats(b).unwrap();
+    let o0 = owned_ctr(b);
     let g0 = launch_counters::graph_launch::count();
     let obs0 = gpu.replay.replay_observation();
     let fx0 = memory_effects::snapshot();
@@ -265,7 +346,70 @@ fn step(
     let glaunch = launch_counters::graph_launch::count() - g0;
     let s1 = serve_stats(b).unwrap();
     let route = last_route(b);
-    if rig.pm4 {
+    if rig.pm4 && owned_on() {
+        let o1 = owned_ctr(b);
+        assert_eq!(glaunch, 0, "pos {pos}: the owned route launches no graph");
+        assert_eq!(
+            s1.counts.pm4_replays, s0.counts.pm4_replays,
+            "pos {pos}: R untouched"
+        );
+        assert_eq!(
+            s1.pm4.recordings, s0.pm4.recordings,
+            "pos {pos}: R recorded nothing"
+        );
+        if !rig.warmed {
+            assert_eq!(
+                route,
+                ServeRoute::Pm4(Pm4Route::Warm),
+                "pos {pos}: the load's first step is R's eager warm token (a per-call bypass of a cold load)"
+            );
+            assert_eq!(s1.counts.pm4_warm_steps, s0.counts.pm4_warm_steps + 1);
+            assert_eq!(o1, o0, "pos {pos}: a bypass counts nothing");
+            rig.warmed = true;
+        } else {
+            assert!(
+                is_owned(&route),
+                "pos {pos} bucket {bucket:?}: expected the owned whole-step program, got {route:?}"
+            );
+            assert_eq!(route.backend(), DecodeBackend::Pm4);
+            assert_eq!(
+                fxg.launches, 0,
+                "pos {pos}: an owned step issues no HIP module launch"
+            );
+            assert_eq!(
+                (
+                    o1.owned - o0.owned,
+                    o1.g4 - o0.g4,
+                    o1.submits - o0.submits,
+                    o1.retired - o0.retired,
+                    o1.commits - o0.commits,
+                    o1.fallback - o0.fallback
+                ),
+                (1, 1, 1, 1, 1, 0),
+                "pos {pos}: one G4-admitted submit that retired and committed"
+            );
+            if want_replay {
+                assert_eq!(
+                    o1.prepares, o0.prepares,
+                    "pos {pos}: same key, no re-prepare"
+                );
+                assert_eq!(
+                    (fxg.htod, fxg.dtoh, fxg.dtod, fxg.memset),
+                    (1, 1, 0, 0),
+                    "pos {pos}: owned step effects {fxg:?}"
+                );
+            } else {
+                assert_eq!(
+                    o1.prepares,
+                    o0.prepares + 1,
+                    "pos {pos}: a new key prepares once"
+                );
+                rig.key = Some(plan.key.clone());
+                rig.captured += 1;
+            }
+            rig.replays += 1;
+        }
+    } else if rig.pm4 {
         let obs = gpu.replay.replay_observation();
         assert_eq!(glaunch, 0, "pos {pos}: the PM4 route launches no graph");
         if want_replay {
@@ -461,7 +605,17 @@ fn run_matrix(max_seq: usize, segments: &[(usize, usize, Expect)], name: &str, p
         st.graph.graph_launches,
         st.counts.eager,
     );
-    if pm4 {
+    if pm4 && owned_on() {
+        // The owned program was the executor: R replayed / recorded nothing; the ledger is clean.
+        assert_eq!(st.counts.pm4_replays + st.counts.pm4_record_steps, 0);
+        assert_eq!(st.pm4.recordings, 0);
+        let o = assert_owned_clean(&b, name);
+        assert_eq!(o.owned as usize, rig.replays);
+        assert_eq!(o.prepares as usize, rig.captured);
+        assert_eq!(st.counts.graph_replays + st.counts.graph_arm_steps, 0);
+        assert!(st.pm4_sticky.is_none() && !st.pm4_quarantined);
+        assert!(release_decode_graph(&mut b, &mut gpu));
+    } else if pm4 {
         assert_eq!(st.counts.pm4_replays as usize, rig.replays);
         assert_eq!(st.pm4.recordings as usize, rig.captured);
         assert_eq!(st.counts.graph_replays + st.counts.graph_arm_steps, 0);
@@ -1014,7 +1168,24 @@ fn gate3b_served(pm4: bool) {
         }
     }
     let st = serve_stats(&b).unwrap();
-    if pm4 {
+    if pm4 && owned_on() {
+        // The owned program ran the replays: R warmed once and recorded / replayed nothing.
+        assert_eq!(
+            (
+                st.counts.pm4_warm_steps,
+                st.counts.pm4_record_steps,
+                st.counts.pm4_replays
+            ),
+            (1, 0, 0),
+            "the gate must exercise the owned route: R warm token only"
+        );
+        let o = assert_owned_clean(&b, "gate3b");
+        assert_eq!(
+            (o.owned, o.prepares),
+            (3, 1),
+            "positions 1..3 are owned steps of one prepared program"
+        );
+    } else if pm4 {
         assert_eq!(
             (
                 st.counts.pm4_warm_steps,
@@ -1171,7 +1342,11 @@ fn pm4_prefill_one_row_tail_never_selects_the_route() {
     );
     let s0 = serve_stats(&b).unwrap();
     let obs0 = gpu.replay.replay_observation();
-    assert!(s0.counts.pm4_replays >= 3);
+    if owned_on() {
+        assert!(owned_ctr(&b).owned >= 3, "the owned route ran the segment");
+    } else {
+        assert!(s0.counts.pm4_replays >= 3);
+    }
     reset(&mut b, &mut gpu);
     forward_prefill_gpu(&mut b, &mut gpu, &toks[..60], 0, PrefillLogits::None).unwrap();
     let mut tail = Vec::new();
@@ -1229,7 +1404,14 @@ fn pm4_reload_releases_the_tape_and_starts_fresh() {
         &toks,
         (150, 155, Expect::Captured),
     );
-    assert!(gpu.replay.prepared_pm4_plan_ready(), "a PM4 tape is held");
+    if owned_on() {
+        assert!(
+            owned_ctr(&b).owned >= 5,
+            "the owned program ran the segment"
+        );
+    } else {
+        assert!(gpu.replay.prepared_pm4_plan_ready(), "a PM4 tape is held");
+    }
     Box::new(b).free_gpu(&mut gpu);
     assert!(
         !gpu.replay.prepared_pm4_plan_ready(),
@@ -1442,6 +1624,19 @@ fn explicit_pm4_request_on_gfx1151_is_refused_by_name_and_runs_the_graph() {
     Box::new(b).free_gpu(&mut gpu);
 }
 
+/// Whether a route is the lab owned program's.
+fn is_owned(r: &ServeRoute) -> bool {
+    #[cfg(feature = "lab")]
+    {
+        matches!(r, ServeRoute::Owned)
+    }
+    #[cfg(not(feature = "lab"))]
+    {
+        let _ = r;
+        false
+    }
+}
+
 /// The explicit DSpark route's one-row rows through the serving entry
 /// (`forward_plain_ar_gpu_taps`): ten tapped steps, ten plain AR steps, ten
 /// tapped, ... on one load. Each is compared bit for bit (logits, whole
@@ -1523,7 +1718,7 @@ fn served_tapped_rows_vs_stock_and_plain_ar_unchanged() {
             }
         } else if pm4 {
             assert!(
-                matches!(route, ServeRoute::Pm4(_)),
+                matches!(route, ServeRoute::Pm4(_)) || (owned_on() && is_owned(&route)),
                 "pos {pos}: plain AR left the PM4 route: {route:?}"
             );
             if matches!(route, ServeRoute::Pm4(Pm4Route::Replay)) {
@@ -1549,7 +1744,14 @@ fn served_tapped_rows_vs_stock_and_plain_ar_unchanged() {
     assert_eq!(s.counts.tapped_steps, tapped_steps);
     if pm4 {
         assert!(s.counts.pm4_replays > 0 && s.pm4.tapped_replays > 0);
-        assert!(s.pm4.tapped_recordings >= 2 && s.pm4.recordings > s.pm4.tapped_recordings);
+        if owned_on() {
+            // Plain rows ran owned (nothing recorded for them); the tapped identity stayed on R's tape.
+            assert!(s.pm4.tapped_recordings >= 2 && s.pm4.recordings == s.pm4.tapped_recordings);
+            let o = assert_owned_clean(&b, "tapped-and-plain rows");
+            assert!(o.owned > 0, "plain rows ran owned");
+        } else {
+            assert!(s.pm4.tapped_recordings >= 2 && s.pm4.recordings > s.pm4.tapped_recordings);
+        }
         assert!(s.pm4_sticky.is_none() && !s.pm4_quarantined);
         assert_eq!(s.counts.graph_replays + s.counts.graph_arm_steps, 0);
     } else {
@@ -1586,6 +1788,12 @@ fn pm4_planted_replay_failure_refuses_the_retry_on_the_serve_path() {
     let mut b = load(&mut gpu, 400);
     let toks = tokens(420);
     prewarm(&mut b, &mut gpu, &toks, 400);
+    // This test is about R's own failure handling: with the owned opt-in on, the lab schedule asks R for these
+    // tokens (the per-call bypass of the taxonomy). The owned route's failure handling is `m4b_serve_hw`'s.
+    #[cfg(feature = "lab")]
+    if owned_on() {
+        hipfire_arch_inkling2::decode_serve::set_lab_route_to_r(&mut b, true).unwrap();
+    }
     let (p0, f) = (140usize, 146usize);
 
     // (4) control, seam off.

@@ -1,0 +1,895 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright (c) 2026 Kaden Schutt
+// hipfire — see LICENSE and NOTICE in the project root.
+
+//! M4b slice 4 hardware proofs (exact gfx1100, lab): STATUS gate 7 (fail-closed refusal, Redline purity) and the
+//! per-load counters of gate 6. One cell per process (`--exact`), driven by `S4_NEG` / `S4_POLICY`.
+//!
+//! * `m4b_s4_negative` (`S4_NEG=<kind>`): a refusal cell. Every kind routes the WHOLE token to the retained PM4
+//!   route R before any owned stage: the owned counters show no owned step, no submit, no failure, health stays
+//!   `Usable`, the logits are bitwise R's, the decline is sticky per load or per bucket with the sticky counter.
+//!   Kinds: `arch`, `tampered`, `unpinned`, `drift_kernel`, `drift_rocm`, `nonlocal`, `unadmitted_bucket`,
+//!   `unadmitted_codec`, `prepare_error`, `no_registry`, `late_registry`.
+//! * `m4b_s4_fault` (`S4_FAULT=stage|submit|wait|readback`): after a possible submit the token aborts (lab host
+//!   fault seam, mechanism (c)): health per the verdict table, no retry on any backend, nothing staged, and
+//!   (NeedsReset) one reset restores bitwise R rows.
+//! * `m4b_s4_purity` (`S4_POLICY=off|on`): the retained PM4 tape and its IB, normalized (owner + offset), recorded
+//!   with the owned route off, on, and after a refusal.
+//!
+//! Environment: `INKLING2_MQ4`, `INKLING2_KV`, `INKLING2_CASES` (`c2053|c4100|c8200`), `S4_OUT` (receipt dir),
+//! `HIPFIRE_LAB_INKLING2_OWNED_CORPUS` (the receipt corpus), `HIPFIRE_REPLAY_BACKEND=redline
+//! HIPFIRE_REPLAY_TRANSPORT=pm4`, `HIPFIRE_GRAPH` unset.
+#![cfg(feature = "lab")]
+
+#[path = "decode_step_hw.rs"]
+#[allow(dead_code)]
+mod oracle;
+
+use hip_bridge::memory_effects;
+use hipfire_arch_inkling2::arch_model::Inkling2State;
+use hipfire_arch_inkling2::config::Inkling2Config;
+use hipfire_arch_inkling2::decode_serve::{
+    install_owned_policy, owned_stats, serve_stats, set_lab_route_to_r,
+};
+use hipfire_arch_inkling2::gpu::{upload, DecodeHealth};
+use hipfire_arch_inkling2::railgun_decode::lab::{
+    self, AdmitFault, AdmittedSet, RunFault, StackField,
+};
+use hipfire_arch_inkling2::railgun_decode::{DeclineReason, DeclineScope};
+use hipfire_arch_inkling2::weights::Inkling2Weights;
+use hipfire_arch_inkling2::{
+    ensure_decode_arena, forward_plain_ar_gpu, forward_prefill_gpu, Inkling2Bundle,
+    Inkling2KvCodec, OwnedDecodePolicy, PrefillLogits,
+};
+use hipfire_runtime::hfq::HfqFile;
+use oracle::{reset, tokens};
+use rdna_compute::{Gpu, GpuTensor};
+use serde_json::json;
+use sha2::{Digest, Sha256};
+use std::collections::BTreeMap;
+use std::io::Write;
+
+// ------------------------------------------------------------------ harness
+
+fn cap() -> usize {
+    match std::env::var("INKLING2_CASES").as_deref() {
+        Ok("c4100") => 4100,
+        Ok("c8200") => 8200,
+        Ok("c2053") | Err(_) => 2053,
+        Ok(o) => panic!("INKLING2_CASES {o}"),
+    }
+}
+
+fn codec() -> Inkling2KvCodec {
+    match std::env::var("INKLING2_KV").as_deref() {
+        Ok("q8") => Inkling2KvCodec::Q8,
+        Ok("f16") | Err(_) => Inkling2KvCodec::F16,
+        Ok(o) => panic!("INKLING2_KV {o}"),
+    }
+}
+
+fn gpu(registry_first: bool) -> Gpu {
+    if registry_first {
+        // The ledger's provenance: recording must be on before the first model allocation.
+        hip_bridge::registry::enable_programmatic();
+    }
+    Gpu::init().expect("gpu")
+}
+
+fn load_kv(gpu: &mut Gpu, max_seq: usize, codec: Inkling2KvCodec) -> Inkling2Bundle {
+    let art = std::env::var("INKLING2_MQ4").expect("set INKLING2_MQ4 to the typed-XTS .hfq");
+    let hfq = HfqFile::open(std::path::Path::new(&art)).expect("open artifact");
+    let cfg = Inkling2Config::from_metadata_json(&hfq.metadata_json).expect("config");
+    let weights = Inkling2Weights::load(&hfq, &cfg).expect("weights");
+    let (gw, gs) = upload(&weights, &cfg, gpu, max_seq, codec).expect("upload");
+    Inkling2Bundle {
+        config: cfg,
+        weights,
+        state: Inkling2State { seq_pos: 0 },
+        eos_tok: 200006,
+        gpu_weights: Some(gw),
+        gpu_state: Some(gs),
+    }
+}
+
+fn bits(v: &[f32]) -> Vec<u32> {
+    v.iter().map(|x| x.to_bits()).collect()
+}
+
+fn out_file(name: &str) -> std::fs::File {
+    let dir = std::env::var("S4_OUT").expect("S4_OUT");
+    std::fs::create_dir_all(&dir).expect("out dir");
+    std::fs::File::create(format!("{dir}/{name}.jsonl")).expect("out file")
+}
+
+/// `pre_enable_bytes`: allocate that many bytes BEFORE the registry is switched on (an allocation with no
+/// provenance); the registry is then enabled before the model's first allocation.
+fn setup_ex(
+    registry_first: bool,
+    policy_on: bool,
+    pre_enable_bytes: Option<usize>,
+) -> (
+    Gpu,
+    Inkling2Bundle,
+    Vec<u32>,
+    Option<hip_bridge::DeviceBuffer>,
+) {
+    assert!(
+        std::env::var("HIPFIRE_GRAPH").is_err(),
+        "the serve route needs HIPFIRE_GRAPH unset"
+    );
+    let mut gpu = gpu(registry_first && pre_enable_bytes.is_none());
+    let pre = pre_enable_bytes.map(|n| {
+        let buf = gpu.hip.malloc(n).expect("pre-enable allocation");
+        hip_bridge::registry::enable_programmatic();
+        buf
+    });
+    assert!(
+        hipfire_arch_inkling2::decode_replay::pm4_dev_opt_in(&gpu),
+        "run with HIPFIRE_REPLAY_BACKEND=redline HIPFIRE_REPLAY_TRANSPORT=pm4"
+    );
+    let max_seq = cap();
+    let mut b = load_kv(&mut gpu, max_seq, codec());
+    if policy_on {
+        install_owned_policy(&mut b, OwnedDecodePolicy::TryQualifiedGfx1100).expect("policy");
+    }
+    ensure_decode_arena(&mut gpu, &mut b).expect("arena");
+    (gpu, b, tokens(max_seq + 16), pre)
+}
+
+fn setup(registry_first: bool, policy_on: bool) -> (Gpu, Inkling2Bundle, Vec<u32>) {
+    let (gpu, b, toks, _) = setup_ex(registry_first, policy_on, None);
+    (gpu, b, toks)
+}
+
+/// The load's warm token (R's eager token; the owned program needs every module resolved), then a reset.
+fn warm(b: &mut Inkling2Bundle, gpu: &mut Gpu, toks: &[u32]) {
+    reset(b, gpu);
+    let mut l = Vec::new();
+    forward_plain_ar_gpu(b, gpu, toks[0], 0, &mut l).expect("warm token");
+    reset(b, gpu);
+}
+
+/// `(first position, tokens)` of a visit and whether it starts from a reset.
+type Visit = (usize, usize, bool);
+
+/// The deciding schedule: three tokens of bucket A, two of bucket B (the next bucket), then a reset and two more
+/// of A (a return to a bucket that has already been decided).
+fn schedule(b: &Inkling2Bundle) -> Vec<Visit> {
+    let bk = b
+        .gpu_state
+        .as_ref()
+        .unwrap()
+        .decode_arena
+        .as_ref()
+        .unwrap()
+        .buckets()
+        .to_vec();
+    assert!(bk.len() >= 3, "need three buckets, have {}", bk.len());
+    let a = bk[1].lo as usize - 1;
+    let c = bk[2].lo as usize - 1;
+    assert!(a + 3 <= bk[1].hi as usize && c + 2 <= bk[2].hi as usize);
+    vec![(a, 3, true), (c, 2, false), (a, 2, true)]
+}
+
+fn advance(b: &mut Inkling2Bundle, gpu: &mut Gpu, toks: &[u32], first: usize) {
+    let seq = b.gpu_state.as_ref().unwrap().seq_pos;
+    if first > seq {
+        forward_prefill_gpu(b, gpu, &toks[seq..first], seq, PrefillLogits::None)
+            .expect("advance prefill");
+    }
+}
+
+fn run_schedule(
+    b: &mut Inkling2Bundle,
+    gpu: &mut Gpu,
+    toks: &[u32],
+    sch: &[Visit],
+) -> Vec<Vec<u32>> {
+    let mut rows = Vec::new();
+    for &(first, n, fresh) in sch {
+        if fresh {
+            reset(b, gpu);
+        }
+        advance(b, gpu, toks, first);
+        for i in 0..n {
+            let p = first + i;
+            let mut l = Vec::new();
+            forward_plain_ar_gpu(b, gpu, toks[p], p, &mut l)
+                .unwrap_or_else(|e| panic!("token at {p}: {e}"));
+            rows.push(bits(&l));
+        }
+    }
+    rows
+}
+
+fn mismatches(a: &[Vec<u32>], r: &[Vec<u32>]) -> usize {
+    assert_eq!(a.len(), r.len());
+    a.iter()
+        .zip(r)
+        .map(|(x, y)| {
+            assert_eq!(x.len(), y.len());
+            x.iter().zip(y).filter(|(p, q)| p != q).count()
+        })
+        .sum()
+}
+
+// ------------------------------------------------------------- negatives
+
+struct Want {
+    owned_steps: u64,
+    prepares: u64,
+    sticky_hits: u64,
+    fallback: u64,
+    scope: DeclineScope,
+    /// Prefix of the `Debug` of the first decline's reason.
+    reason: &'static str,
+}
+
+fn want_load(prepares: u64, reason: &'static str) -> Want {
+    // 7 tokens: the first one decides (prepare or admission check), the other six are sticky hits.
+    Want {
+        owned_steps: 0,
+        prepares,
+        sticky_hits: 6,
+        fallback: 7,
+        scope: DeclineScope::LoadSticky,
+        reason,
+    }
+}
+
+/// Replace a hazard resource of the program (the FA2 LSE plane) with fine-grained device VRAM: a real
+/// non-local allocation in the ledger.
+fn swap_in_fine_grained_lse(gpu: &mut Gpu, b: &mut Inkling2Bundle) {
+    let gs = b.gpu_state.as_mut().unwrap();
+    let old = &gs.fa2_lse;
+    let buf = gpu
+        .hip
+        .malloc_peer_finegrained(old.buf.size())
+        .expect("fine-grained VRAM (hipExtMallocWithFlags)");
+    let new = GpuTensor {
+        buf,
+        shape: old.shape.clone(),
+        dtype: old.dtype,
+    };
+    let old = std::mem::replace(&mut gs.fa2_lse, new);
+    gpu.free_tensor(old).expect("free the replaced plane");
+}
+
+#[test]
+#[ignore = "needs the typed-XTS artifact, a receipt corpus and a gfx1100 card"]
+fn m4b_s4_negative() {
+    let kind = std::env::var("S4_NEG").expect("S4_NEG");
+    let registry_first = !matches!(
+        kind.as_str(),
+        "no_registry" | "no_registry_slab" | "late_registry"
+    );
+    let pre_bytes = (kind == "no_provenance").then_some(256usize << 20);
+    let (mut gpu, mut b, toks, pre) = setup_ex(registry_first, true, pre_bytes);
+    let mut out = out_file(&format!("s4-neg-{kind}-{:?}-{}", codec(), cap()));
+    let mut line = |v: serde_json::Value| writeln!(out, "{v}").expect("write");
+    if kind == "nonlocal" {
+        swap_in_fine_grained_lse(&mut gpu, &mut b);
+    }
+    if let Some(buf) = pre {
+        // The program's FA2 LSE plane becomes an allocation made before the registry was enabled: no entry.
+        let gs = b.gpu_state.as_mut().unwrap();
+        assert!(
+            buf.size() >= gs.fa2_lse.buf.size(),
+            "the pre-enable buffer is large enough"
+        );
+        let new = GpuTensor {
+            buf,
+            shape: gs.fa2_lse.shape.clone(),
+            dtype: gs.fa2_lse.dtype,
+        };
+        let old = std::mem::replace(&mut gs.fa2_lse, new);
+        gpu.free_tensor(old).expect("free the replaced plane");
+    }
+    warm(&mut b, &mut gpu, &toks);
+    let sch = schedule(&b);
+    // The reference: the same schedule through R alone (a per-call bypass, nothing latched).
+    set_lab_route_to_r(&mut b, true).unwrap();
+    let ref_rows = run_schedule(&mut b, &mut gpu, &toks, &sch);
+    set_lab_route_to_r(&mut b, false).unwrap();
+    reset(&mut b, &mut gpu);
+    let base = owned_stats(&b).expect("owned stats").counters;
+    assert_eq!(base.owned_steps, 0, "the reference chain ran no owned step");
+
+    let a_bucket = {
+        let bk = b
+            .gpu_state
+            .as_ref()
+            .unwrap()
+            .decode_arena
+            .as_ref()
+            .unwrap()
+            .buckets()[1]
+            .clone();
+        (bk.lo, bk.hi)
+    };
+    let want = match kind.as_str() {
+        "arch" => {
+            lab::set_admit_fault(Some(AdmitFault::Arch("gfx1201".into())));
+            want_load(1, "NotQualifiedDevice")
+        }
+        "tampered" => {
+            lab::set_admit_fault(Some(AdmitFault::TamperedTable));
+            want_load(1, "TableDrift")
+        }
+        "unpinned" => {
+            lab::set_admit_fault(Some(AdmitFault::UnpinnedTable));
+            want_load(1, "TableDrift")
+        }
+        "drift_kernel" => {
+            lab::set_admit_fault(Some(AdmitFault::StackDrift(StackField::Kernel)));
+            want_load(1, "TableDrift")
+        }
+        "drift_rocm" => {
+            lab::set_admit_fault(Some(AdmitFault::StackDrift(StackField::RocmVersion)));
+            want_load(1, "TableDrift")
+        }
+        "nonlocal" => want_load(1, "LedgerWrongKind(FineGrained)"),
+        "no_registry" => want_load(1, "RegistryNotEnabled"),
+        // The registry never came on, so the weights were slab-packed: a pointer table that is not an
+        // allocation of its own is refused while the program is built (still the load's condition).
+        "no_registry_slab" => want_load(1, "Other(\"node "),
+        "no_provenance" => want_load(1, "LedgerMissingEntry"),
+        "late_registry" => {
+            // The registry comes on only after the load: nothing the load allocated has provenance.
+            hip_bridge::registry::enable_programmatic();
+            want_load(1, "LedgerMissingEntry")
+        }
+        "unadmitted_codec" => {
+            lab::set_admitted(AdmittedSet {
+                codec_f16_only: Some(codec() != Inkling2KvCodec::F16),
+                buckets: None,
+            });
+            want_load(0, "UnadmittedCodec")
+        }
+        "unadmitted_bucket" => {
+            lab::set_admitted(AdmittedSet {
+                codec_f16_only: None,
+                buckets: Some(vec![a_bucket]),
+            });
+            // A runs owned (3 + 2 tokens), B is declined bucket-sticky without a prepare.
+            Want {
+                owned_steps: 5,
+                prepares: 1,
+                sticky_hits: 1,
+                fallback: 2,
+                scope: DeclineScope::BucketSticky,
+                reason: "UnadmittedBucket",
+            }
+        }
+        "prepare_error" => {
+            lab::set_prepare_error(true);
+            // A and B each prepare once and decline; every other token is a sticky hit.
+            Want {
+                owned_steps: 0,
+                prepares: 2,
+                sticky_hits: 5,
+                fallback: 7,
+                scope: DeclineScope::BucketSticky,
+                reason: "Other(\"lab-forced owned prepare error\")",
+            }
+        }
+        o => panic!("S4_NEG {o}"),
+    };
+
+    let fx0 = memory_effects::snapshot();
+    let rows = run_schedule(&mut b, &mut gpu, &toks, &sch);
+    let fx = memory_effects::snapshot().since(fx0);
+    lab::clear();
+    let s = owned_stats(&b).expect("owned stats");
+    let c = s.counters;
+    let mm = mismatches(&rows, &ref_rows);
+    let d = |a: u64, z: u64| a - z;
+    line(json!({
+        "kind": kind, "codec": format!("{:?}", codec()), "cap": cap(), "tokens": rows.len(),
+        "delta": {"owned_steps": d(c.owned_steps, base.owned_steps),
+                  "g4_admitted_steps": d(c.g4_admitted_steps, base.g4_admitted_steps),
+                  "submits": d(c.submits, base.submits), "retired": d(c.retired, base.retired),
+                  "commits": d(c.commits, base.commits),
+                  "fallback_tokens": d(c.fallback_tokens, base.fallback_tokens),
+                  "sticky_hits": d(c.sticky_hits, base.sticky_hits),
+                  "prepares": d(c.prepares, base.prepares)},
+        "first_decline": format!("{:?}", s.first_decline), "load_sticky": format!("{:?}", s.load_sticky),
+        "first_failure": format!("{:?}", s.first_failure), "quarantined": s.quarantined,
+        "health": format!("{:?}", b.decode_health()),
+        "logits_words": rows.iter().map(Vec::len).sum::<usize>(), "mismatched_words": mm,
+        "hip_effects": format!("{fx:?}"),
+    }));
+    // The whole token went to R: its logits are bitwise R's.
+    assert!(rows.iter().map(Vec::len).sum::<usize>() > 0);
+    assert_eq!(mm, 0, "{kind}: a refused token must produce R's logits");
+    assert_eq!(
+        b.decode_health(),
+        DecodeHealth::Usable,
+        "{kind}: a refusal latches nothing"
+    );
+    assert!(
+        s.first_failure.is_none() && !s.quarantined,
+        "{kind}: no failure"
+    );
+    let (scope, reason, _) = s
+        .first_decline
+        .clone()
+        .unwrap_or_else(|| panic!("{kind}: no decline"));
+    assert_eq!(scope, want.scope, "{kind}: decline scope");
+    assert!(
+        format!("{reason:?}").starts_with(want.reason),
+        "{kind}: decline reason {reason:?} (want {})",
+        want.reason
+    );
+    assert_eq!(
+        (
+            d(c.owned_steps, base.owned_steps),
+            d(c.prepares, base.prepares),
+            d(c.sticky_hits, base.sticky_hits),
+            d(c.fallback_tokens, base.fallback_tokens)
+        ),
+        (
+            want.owned_steps,
+            want.prepares,
+            want.sticky_hits,
+            want.fallback
+        ),
+        "{kind}: counters (owned, prepares, sticky, fallback)"
+    );
+    // Before stage: every owned step that ran is a full commit, a refused token never counted a submit.
+    let owned = d(c.owned_steps, base.owned_steps);
+    assert_eq!(
+        (
+            d(c.g4_admitted_steps, base.g4_admitted_steps),
+            d(c.submits, base.submits),
+            d(c.retired, base.retired),
+            d(c.commits, base.commits)
+        ),
+        (owned, owned, owned, owned),
+        "{kind}: owned_steps == g4_admitted == submits == retired == commits (no refused token staged)"
+    );
+    match want.scope {
+        DeclineScope::LoadSticky => assert!(s.load_sticky.is_some(), "{kind}: load-sticky"),
+        _ => assert!(s.load_sticky.is_none(), "{kind}: bucket scope only"),
+    }
+    let _ = DeclineReason::TableDrift;
+    eprintln!("m4b_s4_negative {kind}: PASS");
+}
+
+// ------------------------------------------------------- post-submit faults
+
+#[test]
+#[ignore = "needs the typed-XTS artifact, a receipt corpus and a gfx1100 card"]
+fn m4b_s4_fault() {
+    let which = std::env::var("S4_FAULT").expect("S4_FAULT");
+    let step = match which.as_str() {
+        "stage" => RunFault::Stage,
+        "submit" => RunFault::Submit,
+        "wait" => RunFault::Wait,
+        "readback" => RunFault::Readback,
+        o => panic!("S4_FAULT {o}"),
+    };
+    let (mut gpu, mut b, toks) = setup(true, true);
+    let mut out = out_file(&format!("s4-fault-{which}-{:?}-{}", codec(), cap()));
+    let mut line = |v: serde_json::Value| writeln!(out, "{v}").expect("write");
+    warm(&mut b, &mut gpu, &toks);
+    let sch = schedule(&b);
+    let first = sch[0].0;
+    let chain = |b: &mut Inkling2Bundle, gpu: &mut Gpu, n: usize| -> Vec<Vec<u32>> {
+        reset(b, gpu);
+        advance(b, gpu, &toks, first);
+        (0..n)
+            .map(|i| {
+                let mut l = Vec::new();
+                forward_plain_ar_gpu(b, gpu, toks[first + i], first + i, &mut l)
+                    .unwrap_or_else(|e| panic!("token {i}: {e}"));
+                bits(&l)
+            })
+            .collect()
+    };
+    set_lab_route_to_r(&mut b, true).unwrap();
+    let ref_rows = chain(&mut b, &mut gpu, 4);
+    set_lab_route_to_r(&mut b, false).unwrap();
+    reset(&mut b, &mut gpu);
+    let base = owned_stats(&b).unwrap().counters;
+
+    // Two clean owned commits, then the planted fault on the third token.
+    reset(&mut b, &mut gpu);
+    advance(&mut b, &mut gpu, &toks, first);
+    let mut rows = Vec::new();
+    for i in 0..2 {
+        let mut l = Vec::new();
+        forward_plain_ar_gpu(&mut b, &mut gpu, toks[first + i], first + i, &mut l).expect("owned");
+        rows.push(bits(&l));
+    }
+    assert_eq!(
+        rows[..],
+        ref_rows[..2],
+        "the owned rows before the fault are R's"
+    );
+    let p = first + 2;
+    lab::plant_run_fault(step, p as u32);
+    let mut l = vec![7.0f32];
+    let err = forward_plain_ar_gpu(&mut b, &mut gpu, toks[p], p, &mut l)
+        .expect_err("a faulted token aborts");
+    lab::clear();
+    assert_eq!(l, vec![7.0f32], "no row exposed to the caller");
+    let s = owned_stats(&b).unwrap();
+    let c = s.counters;
+    let d = |a: u64, z: u64| a - z;
+    let health = b.decode_health();
+    line(
+        json!({"fault": which, "token_error": err, "health": format!("{health:?}"),
+        "delta": {"owned_steps": d(c.owned_steps, base.owned_steps),
+                  "g4_admitted_steps": d(c.g4_admitted_steps, base.g4_admitted_steps),
+                  "submits": d(c.submits, base.submits), "retired": d(c.retired, base.retired),
+                  "commits": d(c.commits, base.commits),
+                  "fallback_tokens": d(c.fallback_tokens, base.fallback_tokens),
+                  "sticky_hits": d(c.sticky_hits, base.sticky_hits)},
+        "first_failure": format!("{:?}", s.first_failure), "first_decline": format!("{:?}", s.first_decline),
+        "quarantined": s.quarantined}),
+    );
+    let want_health = if step == RunFault::Wait {
+        DecodeHealth::Quarantined
+    } else {
+        DecodeHealth::NeedsReset
+    };
+    assert_eq!(
+        health, want_health,
+        "{which}: health row of the verdict table"
+    );
+    let (submits, retired) = match step {
+        RunFault::Stage | RunFault::Submit => (2, 2),
+        RunFault::Wait => (3, 2),
+        RunFault::Readback => (3, 3),
+    };
+    assert_eq!(
+        (
+            d(c.owned_steps, base.owned_steps),
+            d(c.g4_admitted_steps, base.g4_admitted_steps),
+            d(c.submits, base.submits),
+            d(c.retired, base.retired),
+            d(c.commits, base.commits)
+        ),
+        (3, 3, submits, retired, 2),
+        "{which}: counters (owned, g4, submits, retired, commits)"
+    );
+    assert_eq!(
+        (
+            d(c.fallback_tokens, base.fallback_tokens),
+            d(c.sticky_hits, base.sticky_hits)
+        ),
+        (0, 0),
+        "{which}: after a possible submit nothing is retried on any backend"
+    );
+    let f = s.first_failure.clone().expect("first failure recorded");
+    assert_eq!(f.record.position, p as u32);
+    assert!(s.first_decline.is_none());
+    // No retry: the very same call again is refused by the health latch with nothing staged or launched.
+    let seq = b.gpu_state.as_ref().unwrap().seq_pos;
+    assert_eq!(seq, p, "the cursor stayed at the last committed position");
+    let fx0 = memory_effects::snapshot();
+    let r0 = serve_stats(&b).map(|s| (s.counts.clone(), s.pm4.replays, s.pm4.recordings));
+    let again = forward_plain_ar_gpu(&mut b, &mut gpu, toks[p], p, &mut l).expect_err("no retry");
+    let fx = memory_effects::snapshot().since(fx0);
+    assert_eq!(
+        (fx.launches, fx.htod, fx.dtoh, fx.dtod, fx.memset),
+        (0, 0, 0, 0, 0),
+        "the refused retry staged / launched nothing: {fx:?}"
+    );
+    let r1 = serve_stats(&b).map(|s| (s.counts.clone(), s.pm4.replays, s.pm4.recordings));
+    assert_eq!(r0, r1, "the retry touched no executor");
+    assert_eq!(
+        owned_stats(&b).unwrap().counters,
+        c,
+        "the retry counted nothing"
+    );
+    assert_eq!(b.gpu_state.as_ref().unwrap().seq_pos, p);
+    line(json!({"retry_error": again, "retry_hip_effects": format!("{fx:?}")}));
+    if step == RunFault::Wait {
+        // Quarantined: a reset is refused and the health never clears.
+        let gs = b.gpu_state.as_mut().unwrap();
+        assert!(
+            gs.reset_session_state(&mut gpu).is_err(),
+            "Quarantined is not resettable"
+        );
+        assert_eq!(b.decode_health(), DecodeHealth::Quarantined);
+        line(json!({"reset_refused": true}));
+    } else {
+        // NeedsReset: one reset restores service, and the rows are bitwise R's again.
+        let p0 = owned_stats(&b).unwrap().counters.prepares;
+        let after = chain(&mut b, &mut gpu, 4);
+        assert_eq!(b.decode_health(), DecodeHealth::Usable);
+        let mm = mismatches(&after, &ref_rows);
+        let c2 = owned_stats(&b).unwrap().counters;
+        line(json!({"after_reset": true, "mismatched_words": mm,
+            "owned_steps_after": c2.owned_steps - c.owned_steps, "reprepares": c2.prepares - p0}));
+        assert_eq!(mm, 0, "{which}: after the reset the owned rows are R's");
+        assert_eq!(c2.owned_steps - c.owned_steps, 4);
+        assert_eq!(
+            c2.prepares - p0,
+            1,
+            "the executable identity was invalidated: one re-prepare"
+        );
+        assert_eq!(c2.fallback_tokens, 0);
+    }
+    eprintln!("m4b_s4_fault {which}: PASS");
+}
+
+// ------------------------------------------------------------------- purity
+
+/// Alpha-renames the device addresses of a process: the first allocation seen is 0, the next 1, ... A value is
+/// an address iff it lies inside an allocation the HIP runtime tracks. The normalized form of an address is
+/// `(allocation ordinal, offset)`: owner + offset.
+struct Owners<'g> {
+    gpu: &'g Gpu,
+    /// base -> (bytes, ordinal)
+    known: BTreeMap<u64, (u64, usize)>,
+    probes: usize,
+}
+
+impl<'g> Owners<'g> {
+    fn new(gpu: &'g Gpu) -> Self {
+        Self {
+            gpu,
+            known: BTreeMap::new(),
+            probes: 0,
+        }
+    }
+
+    fn resolve(&mut self, v: u64) -> Option<(usize, u64)> {
+        if !(0x1000_0000_0000..0x8000_0000_0000).contains(&v) {
+            return None;
+        }
+        if let Some((&base, &(bytes, id))) = self.known.range(..=v).next_back() {
+            if v < base + bytes {
+                return Some((id, v - base));
+            }
+        }
+        self.probes += 1;
+        let b = self.gpu.railgun_probe_allocation(v).ok()?;
+        let id = self.known.len();
+        self.known.insert(b.base, (b.bytes, id));
+        Some((id, v - b.base))
+    }
+}
+
+/// The normalized digest of a retained tape's launch list: kernel, grid, block, LDS and the kernarg bytes with
+/// every 8-byte word that is a device address replaced by (owner ordinal, offset).
+fn tape_norm(gpu: &Gpu) -> (String, usize, usize, usize) {
+    let mut owners = Owners::new(gpu);
+    let mut h = Sha256::new();
+    let mut addrs = 0usize;
+    let launches = gpu.replay.recorded_launches();
+    let mut symbols = std::collections::BTreeSet::new();
+    for l in launches {
+        symbols.insert(l.kernel.clone());
+        h.update((l.kernel.len() as u64).to_le_bytes());
+        h.update(l.kernel.as_bytes());
+        for v in l.grid.into_iter().chain(l.block).chain([l.shared_mem]) {
+            h.update(v.to_le_bytes());
+        }
+        h.update((l.kernarg.len() as u64).to_le_bytes());
+        let mut i = 0;
+        while i < l.kernarg.len() {
+            if i % 8 == 0 && i + 8 <= l.kernarg.len() {
+                let w = u64::from_le_bytes(l.kernarg[i..i + 8].try_into().unwrap());
+                if let Some((id, off)) = owners.resolve(w) {
+                    h.update([0xA1]);
+                    h.update((id as u64).to_le_bytes());
+                    h.update(off.to_le_bytes());
+                    addrs += 1;
+                    i += 8;
+                    continue;
+                }
+            }
+            h.update([l.kernarg[i]]);
+            i += 1;
+        }
+    }
+    (
+        format!("{:x}", h.finalize()),
+        launches.len(),
+        symbols.len(),
+        addrs,
+    )
+}
+
+fn raw_tape_digest(gpu: &Gpu) -> String {
+    hipfire_arch_inkling2::decode_replay::recorded_tape_digest(gpu)
+}
+
+/// The normalized digest of a gfx11 PM4 indirect buffer: the effective compute register file at every
+/// `DISPATCH_DIRECT` (independent of which `SET_SH_REG` writes the encoder elided), with the address registers
+/// (code address, user-data kernarg pointers, scratch base) alpha-renamed by first appearance, and every other
+/// packet kept as (opcode, length).
+fn ib_norm(dw: &[u32]) -> (String, usize, usize) {
+    const SET_SH_REG: u32 = 0x76;
+    const DISPATCH_DIRECT: u32 = 0x15;
+    const SH_BASE: u32 = 0x2c00;
+    // Code address (PGM_LO/HI), the scratch base (0x2e10..=0x2e12) and the user-data kernarg pointers.
+    let is_addr = |r: u32| matches!(r, 0x2e0c | 0x2e0d | 0x2e10..=0x2e12 | 0x2e40..=0x2e4f);
+    let mut regs: BTreeMap<u32, u32> = BTreeMap::new();
+    let mut names: BTreeMap<(u32, u32), u64> = BTreeMap::new();
+    let mut h = Sha256::new();
+    let (mut dispatches, mut other) = (0usize, 0usize);
+    let mut i = 0usize;
+    while i < dw.len() {
+        let hd = dw[i];
+        if hd >> 30 != 3 {
+            // type-2 filler / anything else: one dword.
+            h.update([0x02]);
+            h.update(hd.to_le_bytes());
+            i += 1;
+            continue;
+        }
+        let total = (((hd >> 16) & 0x3fff) + 2) as usize;
+        let op = (hd >> 8) & 0xff;
+        let body = &dw[(i + 1).min(dw.len())..(i + total).min(dw.len())];
+        match op {
+            SET_SH_REG if !body.is_empty() => {
+                let first = SH_BASE + body[0];
+                for (k, v) in body[1..].iter().enumerate() {
+                    regs.insert(first + k as u32, *v);
+                }
+            }
+            DISPATCH_DIRECT => {
+                dispatches += 1;
+                h.update([0xD1]);
+                for (&r, &v) in &regs {
+                    h.update(r.to_le_bytes());
+                    if is_addr(r) {
+                        let n = names.len() as u64;
+                        let id = *names.entry((r, v)).or_insert(n);
+                        h.update([0xAD]);
+                        h.update(id.to_le_bytes());
+                    } else {
+                        h.update(v.to_le_bytes());
+                    }
+                }
+                for v in body {
+                    h.update(v.to_le_bytes());
+                }
+            }
+            _ => {
+                other += 1;
+                h.update([0x0E]);
+                h.update(op.to_le_bytes());
+                h.update((total as u32).to_le_bytes());
+            }
+        }
+        i += total;
+    }
+    (format!("{:x}", h.finalize()), dispatches, other)
+}
+
+fn sha_words(w: &[u32]) -> String {
+    let mut h = Sha256::new();
+    for v in w {
+        h.update(v.to_le_bytes());
+    }
+    format!("{:x}", h.finalize())
+}
+
+/// A snapshot of the active retained tape: normalized and raw.
+fn snap(name: &str, gpu: &Gpu, b: &Inkling2Bundle) -> serde_json::Value {
+    let (tn, nodes, symbols, addrs) = tape_norm(gpu);
+    let ib = gpu
+        .lab_retained_pm4_gfx11_dwords()
+        .expect("the retained IB (a gfx11 single-queue tape)");
+    let (ibn, dispatches, other) = ib_norm(&ib);
+    // The raw IB words, kept beside the receipt so a normalization difference can be localized offline.
+    {
+        let dir = std::env::var("S4_OUT").expect("S4_OUT");
+        let arm = std::env::var("S4_POLICY").unwrap_or_else(|_| "on".into());
+        let bytes: Vec<u8> = ib.iter().flat_map(|w| w.to_le_bytes()).collect();
+        std::fs::write(
+            format!("{dir}/ib-{name}-{arm}-{:?}-{}.u32", codec(), cap()),
+            bytes,
+        )
+        .expect("ib dump");
+    }
+    // Redline purity: the retained tape holds no M4b owned object (symbol or pinned digest).
+    let owned_in_tape = gpu
+        .replay
+        .recorded_launches()
+        .iter()
+        .filter(|l| rdna_compute::owned_subst::is_m4b_owned_object(&l.kernel, None))
+        .count();
+    assert_eq!(
+        owned_in_tape, 0,
+        "an owned object entered R's recorded tape"
+    );
+    let st = serve_stats(b).expect("serve stats");
+    json!({"snap": name, "tape_norm": tn, "nodes": nodes, "symbols": symbols, "address_words": addrs,
+           "tape_raw": raw_tape_digest(gpu), "ib_norm": ibn, "ib_dispatches": dispatches,
+           "ib_other_packets": other, "ib_dwords": ib.len(), "ib_raw": sha_words(&ib),
+           "pm4_command_dwords": st.pm4.command_dwords, "pm4_nodes": st.pm4.nodes,
+           "pm4_unique_symbols": st.pm4.unique_symbols,
+           "pm4_route": format!("{:?}", st.last_route)})
+}
+
+#[test]
+#[ignore = "needs the typed-XTS artifact, a receipt corpus and a gfx1100 card"]
+fn m4b_s4_purity() {
+    let policy_on = std::env::var("S4_POLICY").as_deref() != Ok("off");
+    // Both arms run with the allocation registry on: it turns weight-slab packing off, so both arms share one
+    // allocation layout and the (owner, offset) normalization compares the owned route alone. (Registry on vs off
+    // is a layout difference, reported separately by the load / RSS deltas of the bench.)
+    let (mut gpu, mut b, toks) = setup(true, policy_on);
+    let mut out = out_file(&format!(
+        "s4-purity-{}-{:?}-{}",
+        if policy_on { "on" } else { "off" },
+        codec(),
+        cap()
+    ));
+    let mut line = |v: serde_json::Value| writeln!(out, "{v}").expect("write");
+    warm(&mut b, &mut gpu, &toks);
+    let sch = schedule(&b);
+    let (a, bq) = (sch[0], sch[1]);
+    let visit = |b: &mut Inkling2Bundle, gpu: &mut Gpu, v: Visit| {
+        reset(b, gpu);
+        advance(b, gpu, &toks, v.0);
+        for i in 0..v.1 {
+            let mut l = Vec::new();
+            forward_plain_ar_gpu(b, gpu, toks[v.0 + i], v.0 + i, &mut l)
+                .unwrap_or_else(|e| panic!("token {}: {e}", v.0 + i));
+        }
+    };
+    line(
+        json!({"arm": if policy_on { "on" } else { "off" }, "codec": format!("{:?}", codec()),
+        "cap": cap(), "registry": hip_bridge::registry::enabled()}),
+    );
+    if !policy_on {
+        visit(&mut b, &mut gpu, a);
+        line(snap("A_R", &gpu, &b));
+        visit(&mut b, &mut gpu, bq);
+        line(snap("B_R", &gpu, &b));
+        eprintln!("m4b_s4_purity off: recorded");
+        return;
+    }
+    // On: A through R (the reference tape), A through the owned route (the dormant tape must not move),
+    // then B refused (a lab-forced prepare error) so R records B.
+    set_lab_route_to_r(&mut b, true).unwrap();
+    visit(&mut b, &mut gpu, a);
+    let before = snap("A_R", &gpu, &b);
+    line(before.clone());
+    set_lab_route_to_r(&mut b, false).unwrap();
+    let c0 = owned_stats(&b).unwrap().counters;
+    visit(&mut b, &mut gpu, a);
+    let c1 = owned_stats(&b).unwrap().counters;
+    assert_eq!(
+        (
+            c1.owned_steps - c0.owned_steps,
+            c1.fallback_tokens - c0.fallback_tokens
+        ),
+        (3, 0),
+        "bucket A ran owned"
+    );
+    let after_owned = snap("A_after_owned", &gpu, &b);
+    line(after_owned.clone());
+    lab::set_prepare_error(true);
+    visit(&mut b, &mut gpu, bq);
+    lab::clear();
+    let c2 = owned_stats(&b).unwrap();
+    assert!(c2.first_decline.is_some(), "B was refused");
+    assert_eq!(
+        c2.counters.owned_steps, c1.owned_steps,
+        "B ran no owned step"
+    );
+    let after_decline = snap("B_after_decline", &gpu, &b);
+    line(after_decline);
+    // In this process the retained tape and its IB are the very same bytes before and after the owned chain.
+    for k in [
+        "tape_raw",
+        "ib_raw",
+        "tape_norm",
+        "ib_norm",
+        "ib_dwords",
+        "pm4_command_dwords",
+    ] {
+        assert_eq!(before[k], after_owned[k], "the owned chain moved R's {k}");
+    }
+    eprintln!("m4b_s4_purity on: recorded");
+}
