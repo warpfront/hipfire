@@ -1807,7 +1807,10 @@ fn linear_rot(
             w.gpu_dtype
         ));
     }
-    if gemm && rows > 1 && gfx11_dense_f16(gpu) {
+    // The gfx11 weight-only F16 WMMA residual GEMM reads 136 B groups
+    // (qt44-only kernel): a qt48 body falls through to the width-selected
+    // batched key below (explicit slow rung, same contract).
+    if gemm && rows > 1 && w.gpu_dtype == DType::MQ4G256V2 && gfx11_dense_f16(gpu) {
         return dense_f16_gfx11(gpu, w, x_rot, y, rows);
     }
     if gemm && rows > 1 {
@@ -2787,9 +2790,14 @@ fn visit_body(
     let wo_out = ar.f32(gpu, ne, "wo_out")?;
     // The frozen decode folds the post conv + residual into the o GEMV
     // (`inkling2_fz_gemv_conv_res`, bitwise the two launches below) on the
-    // exact cards whose [`one_row_glue`] selects it.
+    // exact cards whose [`one_row_glue`] selects it. The fused kernel reads
+    // 136 B groups: a qt48 body takes the generic path instead (explicit
+    // slow rung, same arithmetic).
     // `q8` needs n > 1 and no frozen state, so it never meets `fold_o`.
-    let fold_o = c.frozen.is_some() && one_row_proj && one_row_glue(&gpu.arch_caps).conv_res;
+    let fold_o = c.frozen.is_some()
+        && one_row_proj
+        && one_row_glue(&gpu.arch_caps).conv_res
+        && layer.wo.gpu_dtype == DType::MQ4G256V2;
     if q8 {
         linear_q8(gpu, &layer.wo, ar.get(rot_o), ar.get(wo_out), n)?;
     } else if let Some(w) = c.win {
@@ -3564,7 +3572,7 @@ fn expanded_gemv_qt(
         )
         .map_err(|e2| format!("inkling2 prefill: indexed experts: {e2:?}"));
     }
-    slow_prefill_gemv_slots(gpu, experts, gate_up, topk_idx, x, y)
+    slow_prefill_gemv_slots(gpu, experts, gate_up, topk_idx, x, y, n * k_top)
 }
 
 /// qt48 slow rung: per-slot plain GEMVs over the per-expert packed buffers,
@@ -3572,6 +3580,10 @@ fn expanded_gemv_qt(
 /// `x` rows are already AWQ-divided + FWHT-rotated by the producer, hence
 /// the prerotated GEMV. Invalid slots keep the pre-zeroed output row. One
 /// tiny D2H (the route ids) per layer per block: the only host sync here.
+///
+/// `x`/`y` are flat `[slots*k]` / `[slots*m]` arenas (row `r` is a
+/// contiguous `k`/`m` run); `slots` is passed explicitly because the arena
+/// shape is 1-D.
 fn slow_prefill_gemv_slots(
     gpu: &mut Gpu,
     experts: &[Inkling2Expert],
@@ -3579,8 +3591,8 @@ fn slow_prefill_gemv_slots(
     topk_idx: &GpuTensor,
     x: &GpuTensor,
     y: &GpuTensor,
+    slots: usize,
 ) -> Result<(), String> {
-    let slots = y.shape[0];
     let m = y.shape.iter().product::<usize>() / slots;
     let k = x.shape.iter().product::<usize>() / slots;
     hip(

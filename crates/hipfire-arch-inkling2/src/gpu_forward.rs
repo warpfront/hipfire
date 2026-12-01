@@ -590,7 +590,7 @@ pub(crate) fn xts_expert_stage(
     .map_err(|e2| format!("inkling2 gpu fwd: xts producer: {e2:?}"))?;
     let gu = at(gpu, tmp, &[k_top, 2 * inter], "xts_gate_up")?;
     if slow_qt48 {
-        slow_moe_gemv_slots(gpu, experts, true, &tmp[topk_idx], &tmp[rows], &tmp[gu])?;
+        slow_moe_gemv_slots(gpu, experts, true, &tmp[topk_idx], &tmp[rows], &tmp[gu], k_top)?;
     } else {
         run_uniform_moe_down_expanded(
             gpu,
@@ -638,7 +638,7 @@ pub(crate) fn xts_expert_stage(
         .map_err(|e2| format!("inkling2 gpu fwd: xts act rotate: {e2:?}"))?;
     let down_exp = at(gpu, tmp, &[k_top, e], "xts_down_exp")?;
     if slow_qt48 {
-        slow_moe_gemv_slots(gpu, experts, false, &tmp[topk_idx], &tmp[rot], &tmp[down_exp])?;
+        slow_moe_gemv_slots(gpu, experts, false, &tmp[topk_idx], &tmp[rot], &tmp[down_exp], k_top)?;
     } else {
         run_uniform_moe_down_expanded(
             gpu,
@@ -676,10 +676,10 @@ fn slow_moe_gemv_slots(
     topk_idx: &GpuTensor,
     x_rows: &GpuTensor,
     y_rows: &GpuTensor,
+    slots: usize,
 ) -> Result<(), String> {
-    let k = x_rows.shape.iter().product::<usize>() / y_rows.shape[0];
-    let m = y_rows.shape.iter().product::<usize>() / y_rows.shape[0];
-    let slots = y_rows.shape[0];
+    let k = x_rows.shape.iter().product::<usize>() / slots;
+    let m = y_rows.shape.iter().product::<usize>() / slots;
     hip(
         gpu.hip.memset(&y_rows.buf, 0, slots * m * 4),
         "slow experts zero",
