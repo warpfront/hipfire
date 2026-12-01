@@ -17,23 +17,24 @@
 //! | `embed.weight` | 44 affine (xt) / 44 symmetric (base), never a sidecar | `[vocab, hidden]` | none |
 //! | `unembed.weight` | 44 symmetric RTN | `[vocab, hidden]` | none |
 //!
-//! The D5 slow rungs (`--tier {xt,base} --mq5v2-symmetric --format mq5v2`)
-//! keep this table's shape with the body at qt48 (`qt48-padded-awq-v1`,
-//! 168 B container, mid-16 symmetric grid): dense/attn + routed experts as
-//! qt48 symmetric + AWQ sidecars, routers F16, embed qt48 symmetric at every
-//! rung. The rung delta is the unembed width: `xt` retains the qt44 symmetric
-//! RTN (the embed-only lift), `base` lifts it to qt48 symmetric
-//! (`embed+lm_head`). Both ride the explicit F16-control path (no new grouped
+//! The D5 slow rung (`--tier base --mq5v2-symmetric --format mq5v2`) keeps
+//! this table's shape with the body at qt48 (`qt48-padded-awq-v1`, 168 B
+//! container, mid-16 symmetric grid): dense/attn + routed experts as qt48
+//! symmetric + AWQ sidecars, routers F16, embed and unembed qt48 symmetric
+//! (`embed+lm_head`). It rides the explicit F16-control path (no new grouped
 //! GEMM; the fast grouped core is a required follow-up, not this rung).
+//! There is no D5 `xt` rung: the keeper rule (head = max(body, 44)) refuses
+//! the below-width-head shape at write time, so only `base` mints at qt48.
 //!
-//! The D6 slow rungs (`--tier {xt,base} --mq3v2-symmetric --format mq3v2`)
-//! keep the same shape with the body at qt49 (`qt49-padded-awq-v1`, 104 B
+//! The D6 slow rung (`--tier base --mq3v2-symmetric --format mq3v2`) keeps
+//! the same shape with the body at qt49 (`qt49-padded-awq-v1`, 104 B
 //! container, mid-4 symmetric grid): dense/attn + routed experts as qt49
-//! symmetric + AWQ sidecars, routers F16, embed qt49 symmetric at every rung.
-//! The rung delta is the unembed width: `xt` retains the qt44 symmetric RTN
-//! (the embed-only lift), `base` lifts it to qt49 symmetric (`embed+lm_head`).
+//! symmetric + AWQ sidecars, routers F16, embed and unembed qt49 symmetric.
 //! Same F16-control execution contract as D5 (functional slow rung
 //! explicit/non-default, gate deferred, fast grouped core follow-up).
+//! There is no D6 `xt` rung either (same keeper rule; the on-disk `mq3-xt`
+//! grandfathered artifact still loads under the loader cert, but no new
+//! below-width-head file mints).
 //!
 //! The sidecars are all-ones F16 in B (a real S=1 RTN control) and H2's `S` in
 //! C. Every other tensor is whatever the legacy arch-24 path emits.
@@ -47,9 +48,9 @@
 //! |---|---|---|---|---|
 //! | `xt` | `--tier xt` | qt44 **affine** (incumbent encoder) | qt44 symmetric | qt44 symmetric + AWQ sidecars | F16 |
 //! | `base` | `--tier base` | qt44 **symmetric** | qt44 symmetric | qt44 symmetric + AWQ sidecars | F16 |
-//! | `xt-mq5` (D5) | `--tier xt --mq5v2-symmetric --format mq5v2` | qt48 **symmetric** | qt44 symmetric (retained) | qt48 symmetric + AWQ sidecars | F16 |
+//! | `xt-mq5` (D5) | n/a (refused) | — | — | — | — |
 //! | `base-mq5` (D5) | `--tier base --mq5v2-symmetric --format mq5v2` | qt48 **symmetric** | qt48 symmetric | qt48 symmetric + AWQ sidecars | F16 |
-//! | `xt-mq3` (D6) | `--tier xt --mq3v2-symmetric --format mq3v2` | qt49 **symmetric** | qt44 symmetric (retained) | qt49 symmetric + AWQ sidecars | F16 |
+//! | `xt-mq3` (D6) | n/a (refused) | — | — | — | — |
 //! | `base-mq3` (D6) | `--tier base --mq3v2-symmetric --format mq3v2` | qt49 **symmetric** | qt49 symmetric | qt49 symmetric + AWQ sidecars | F16 |
 //! | `pro` | `--tier pro` | **refused** (stubbed): the MoE `pro` role is a maintainer decision (tiers plan §5.4 draft PR) |
 //!
@@ -82,10 +83,10 @@ use crate::quant_mq::{quantize_mq3g256v2_symmetric, MQ3V2_GROUP_BYTES};
 pub(crate) const ARCH_ID: u32 = 24;
 /// Layout name of the qt44 body (D1 `xt`/`base` rungs; the H2 final-code path).
 pub(crate) const LAYOUT_NAME: &str = "qt44-padded-awq-v1";
-/// Layout name of the qt48 body (D5 `xt`/`base` slow rungs: same census and
+/// Layout name of the qt48 body (D5 `base` slow rung: same census and
 /// role map shape, 168 B container, mid-16 symmetric grid).
 pub(crate) const LAYOUT_NAME_MQ5: &str = "qt48-padded-awq-v1";
-/// Layout name of the qt49 body (D6 `xt`/`base` slow rungs: same census and
+/// Layout name of the qt49 body (D6 `base` slow rung: same census and
 /// role map shape, 104 B container, mid-4 symmetric grid).
 pub(crate) const LAYOUT_NAME_MQ3: &str = "qt49-padded-awq-v1";
 pub(crate) const LAYOUT_KEY: &str = "hipfire_inkling2_mq4_layout";
@@ -392,7 +393,8 @@ pub(crate) fn encode_embed(
 }
 
 /// Unembedding: symmetric RTN at `qt` (the rung's unembed width: 44 on D1
-/// rungs and the D5/D6 `xt` rungs, 48/49 on the `base` rungs), no sidecar.
+/// rungs, 48/49 on the D5/D6 `base` rungs — the keeper rule refuses a
+/// below-width head, so no lifted `xt` width mints), no sidecar.
 pub(crate) fn encode_unembed(
     name: &str,
     data: &[f32],
@@ -561,20 +563,16 @@ impl<'a> From<&'a HfqTensor> for Entry<'a> {
 /// rung's embed/unembed without sidecars, F16 routers, and nothing else
 /// quantized (no qt13 / stray body tensor / orphan sidecar).
 ///
-/// The `xt` rungs at a lifted width retain the qt44 symmetric unembed
-/// (`unembed_qt` 44 while the body is 48/49); every other rung has the
-/// unembed at the body width.
+/// Keeper rule: the head rides at least the body width (`unembed_qt` is
+/// `max(body_qt, 44)`, so the D5/D6 `xt` below-width-head shape is refused
+/// at write time — mint `base`, not `xt`, at a lifted width).
 pub(crate) fn check_template(
     layout: &Layout,
     entries: &[Entry<'_>],
-    base: bool,
+    _base: bool,
 ) -> Result<(), String> {
     let body_qt = layout.qt;
-    let unembed_qt = if (body_qt == 48 || body_qt == 49) && !base {
-        44
-    } else {
-        body_qt
-    };
+    let unembed_qt = body_qt.max(44);
     let mut by_name: HashMap<&str, &Entry<'_>> = HashMap::with_capacity(entries.len());
     for e in entries {
         if by_name.insert(e.name, e).is_some() {
@@ -612,7 +610,8 @@ pub(crate) fn check_template(
     }
     let hidden = layout.hidden as u32;
     // Token IO: the embed rides the body width at every rung; the unembed
-    // rides the rung width (retained qt44 on the D5 `xt` rung).
+    // rides the keeper width (head = max(body, 44), so the body width at
+    // every minted rung).
     for (name, label, want_qt) in [
         ("model.llm.embed.weight", "embed", body_qt),
         ("model.llm.unembed.weight", "unembed", unembed_qt),
@@ -660,25 +659,12 @@ pub(crate) fn check_template(
                 }
             }
             1 => {}
-            // An `xt` rung at a lifted width (D5 qt48, D6 qt49) retains the
-            // qt44 unembed: the only tensor allowed off the body width.
-            44 if (body_qt == 48 || body_qt == 49) && unembed_qt == 44 => {
-                if e.name != "model.llm.unembed.weight" {
-                    return Err(format!(
-                        "XTS type map has unexpected qt44 tensor `{}` (only the retained unembed may be qt44)",
-                        e.name
-                    ));
-                }
-            }
+            // Keeper rule: nothing rides off the body width (a below-width
+            // head is refused at write time — mint `base`, not `xt`).
             other => {
                 return Err(format!(
-                    "XTS type map: `{}` has qt={other}; only qt{body_qt}, F16{} are allowed",
+                    "XTS type map: `{}` has qt={other}; only qt{body_qt}, F16 are allowed",
                     e.name,
-                    if (body_qt == 48 || body_qt == 49) && unembed_qt == 44 {
-                        " and the retained qt44 unembed"
-                    } else {
-                        ""
-                    }
                 ));
             }
         }
@@ -1008,15 +994,19 @@ pub(crate) struct Recipe {
     /// `--tier base --mq4v2-symmetric --format mq4v2`: the symmetric base
     /// rung — same qt44 body as `xts`, embed symmetric instead of affine.
     pub(crate) base: bool,
-    /// `--tier {xt,base} --mq5v2-symmetric --format mq5v2`: the D5 slow rung
-    /// — the qt48 symmetric+AWQ body (`xt`: retained qt44 unembed,
-    /// `base`: qt48 unembed). Functional width only: the fast grouped core
+    /// `--tier base --mq5v2-symmetric --format mq5v2`: the D5 slow rung
+    /// — the qt48 symmetric+AWQ body with the qt48 unembed. `--tier xt`
+    /// with the flag encodes but the keeper census refuses the
+    /// below-width head at write time (mint `base`, not `xt`).
+    /// Functional width only: the fast grouped core
     /// is a required follow-up, and the rung rides the explicit F16-control
     /// path until it lands.
     pub(crate) mq5: bool,
-    /// `--tier {xt,base} --mq3v2-symmetric --format mq3v2`: the D6 slow rung
-    /// — the qt49 symmetric+AWQ body (`xt`: retained qt44 unembed,
-    /// `base`: qt49 unembed). Same execution contract as D5 (functional slow
+    /// `--tier base --mq3v2-symmetric --format mq3v2`: the D6 slow rung
+    /// — the qt49 symmetric+AWQ body with the qt49 unembed. `--tier xt`
+    /// with the flag encodes but the keeper census refuses the
+    /// below-width head at write time (mint `base`, not `xt`).
+    /// Same execution contract as D5 (functional slow
     /// rung explicit/non-default, gate deferred, fast grouped core follow-up).
     pub(crate) mq3: bool,
     /// Routers kept F16 from the source (implied by `xts`/`base`/`mq5`, or `--inkling2-f16-router`).
@@ -1583,7 +1573,8 @@ mod tests {
     #[test]
     fn inkling2_mq5_census_xt_and_base() {
         let l = tiny_mq5();
-        // `xt`: embed 48 symmetric, unembed retained 44.
+        // Keeper rule: no below-width head mints. The old `xt` shape (embed
+        // 48 symmetric, unembed retained 44) is refused on both flags.
         let t = tiny_tensors_io(&l, true, 44);
         let n48 = t.iter().filter(|x| x.quant_type as u8 == 48).count();
         assert_eq!(n48, l.sidecars() + 1, "calibrated + embed at qt48");
@@ -1592,18 +1583,19 @@ mod tests {
             1,
             "only the retained unembed stays qt44"
         );
-        check_rung(&l, &t, false).unwrap();
+        let e = check_rung(&l, &t, false).unwrap_err();
+        assert!(e.contains("unembed") && e.contains("qt=48"), "{e}");
         let e = check_rung(&l, &t, true).unwrap_err();
         assert!(e.contains("unembed") && e.contains("qt=48"), "{e}");
         // `base`: embed + unembed at qt48.
         let t = tiny_tensors_io(&l, true, 48);
         assert!(t.iter().all(|x| x.quant_type as u8 != 44));
         check_rung(&l, &t, true).unwrap();
-        let e = check_rung(&l, &t, false).unwrap_err();
-        assert!(e.contains("unembed") && e.contains("qt=44"), "{e}");
-        // A stray qt44 tensor that is NOT the retained unembed is refused.
-        // On `base` nothing may be qt44 at all; on `xt` the retained unembed
-        // is the only exception.
+        // The keeper census no longer keys on the flag: the base shape
+        // passes on both.
+        check_rung(&l, &t, false).unwrap();
+        // A stray qt44 tensor is refused on both flags: the keeper rule
+        // admits nothing off the body width.
         let mut bad_base = tiny_tensors_io(&l, true, 48);
         bad_base.push(HfqTensor {
             name: "model.llm.layers.0.attn.extra.weight".into(),
@@ -1625,7 +1617,7 @@ mod tests {
             spilled_len: 0,
         });
         let e = check_rung(&l, &bad_xt, false).unwrap_err();
-        assert!(e.contains("only the retained unembed may be qt44"), "{e}");
+        assert!(e.contains("unembed") && e.contains("qt=48"), "{e}");
         // A qt44 body never admits a qt48 tensor.
         let l44 = tiny();
         let mut bad44 = tiny_tensors(&l44);
@@ -1728,7 +1720,8 @@ mod tests {
     #[test]
     fn inkling2_mq3_census_xt_and_base() {
         let l = tiny_mq3();
-        // `xt`: embed 49 symmetric, unembed retained 44.
+        // Keeper rule: no below-width head mints. The old `xt` shape (embed
+        // 49 symmetric, unembed retained 44) is refused on both flags.
         let t = tiny_tensors_io(&l, true, 44);
         let n49 = t.iter().filter(|x| x.quant_type as u8 == 49).count();
         assert_eq!(n49, l.sidecars() + 1, "calibrated + embed at qt49");
@@ -1737,18 +1730,19 @@ mod tests {
             1,
             "only the retained unembed stays qt44"
         );
-        check_rung(&l, &t, false).unwrap();
+        let e = check_rung(&l, &t, false).unwrap_err();
+        assert!(e.contains("unembed") && e.contains("qt=49"), "{e}");
         let e = check_rung(&l, &t, true).unwrap_err();
         assert!(e.contains("unembed") && e.contains("qt=49"), "{e}");
         // `base`: embed + unembed at qt49.
         let t = tiny_tensors_io(&l, true, 49);
         assert!(t.iter().all(|x| x.quant_type as u8 != 44));
         check_rung(&l, &t, true).unwrap();
-        let e = check_rung(&l, &t, false).unwrap_err();
-        assert!(e.contains("unembed") && e.contains("qt=44"), "{e}");
-        // A stray qt44 tensor that is NOT the retained unembed is refused.
-        // On `base` nothing may be qt44 at all; on `xt` the retained unembed
-        // is the only exception.
+        // The keeper census no longer keys on the flag: the base shape
+        // passes on both.
+        check_rung(&l, &t, false).unwrap();
+        // A stray qt44 tensor is refused on both flags: the keeper rule
+        // admits nothing off the body width.
         let mut bad_base = tiny_tensors_io(&l, true, 49);
         bad_base.push(HfqTensor {
             name: "model.llm.layers.0.attn.extra.weight".into(),
@@ -1770,7 +1764,7 @@ mod tests {
             spilled_len: 0,
         });
         let e = check_rung(&l, &bad_xt, false).unwrap_err();
-        assert!(e.contains("only the retained unembed may be qt44"), "{e}");
+        assert!(e.contains("unembed") && e.contains("qt=49"), "{e}");
         // A qt44 body never admits a qt49 tensor.
         let l44 = tiny();
         let mut bad44 = tiny_tensors(&l44);
@@ -2111,7 +2105,8 @@ mod tests {
 
     /// Full tiny census with explicit IO containers: `embed_symmetric`
     /// selects the embed encoder arm, `unembed_qt` the unembed width (44 on
-    /// the D1 rungs and the D5/D6 `xt` rungs, 48/49 on the `base` rungs).
+    /// the D1 rungs, 48/49 on the D5/D6 `base` rungs; a 44 unembed under a
+    /// lifted body is census-refused by the keeper rule).
     fn tiny_tensors_io(l: &Layout, embed_symmetric: bool, unembed_qt: u8) -> Vec<HfqTensor> {
         let mut t = Vec::new();
         for layer in 0..l.layers {

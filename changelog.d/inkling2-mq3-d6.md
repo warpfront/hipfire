@@ -11,6 +11,9 @@
   (embed+lm_head). Stamped `hipfire_product_tier={xt,base}`,
   `hipfire_base_format=mq3v2`, `mq3v2.symmetric=1`; the loader cert enforces
   the per-rung census (104 B groups, `-4*d` headers, down tail 1.0).
+  Keeper rule (D1 slice 1, shared census): no new below-width-head file
+  mints — `base` is the only mintable rung going forward; the on-disk
+  `mq3-xt` grandfathered artifact still loads and its admitted proofs stand.
   `--tier pro` with the flag is refused (waits on the MoE `pro` decision,
   #1251).
 - **F16-control execution only (ruling 2).** A qt49 load resolves every
