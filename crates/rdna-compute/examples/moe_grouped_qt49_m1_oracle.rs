@@ -9,7 +9,6 @@
 //! groups, symmetric headers `zp == -4 sc`).
 //!
 //! Usage: `moe_grouped_qt49_m1_oracle [--reps 15] [--warm 100]`
-//! with `HIPFIRE_INKLING2_QT49_M1=1` (the twin only binds under the flag).
 //!
 //! Per projection it reports median/min device time of the twin and of the
 //! incumbent grouped entry at the same shape; the bitwise identity of the
@@ -214,11 +213,6 @@ fn main() {
         gpu.arch.as_str(),
         "gfx1100",
         "qt49 M1 oracle runs on gfx1100 only (this box)"
-    );
-    assert_eq!(
-        std::env::var("HIPFIRE_INKLING2_QT49_M1").as_deref(),
-        Ok("1"),
-        "run with HIPFIRE_INKLING2_QT49_M1=1 (the twin only binds under the flag)"
     );
     // Synthetic weights are symmetric by construction.
     gpu.note_experts_symmetric(true);
