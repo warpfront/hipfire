@@ -169,8 +169,9 @@ pub const VRAM_SLACK_BYTES: u64 = 128 << 20;
 
 /// Quant type -> GPU dtype. cohere2moe's table plus `44 => MQ4G256V2` (every
 /// dense tensor in `inkling2-mini-mq4.hfq`), `47 => MQ6G256V2` (admitted,
-/// unused by this artifact) and `48 => MQ5G256V2` (the D5 slow rung: only
-/// the F16-control path executes it, never the grouped cores).
+/// unused by this artifact), `48 => MQ5G256V2` (the D5 slow rung) and
+/// `49 => MQ3G256V2` (the D6 slow rung: both only the F16-control path
+/// executes, never the grouped cores).
 fn dtype_for_quant_type(qt: u8) -> Result<DType, String> {
     match qt {
         1 => Ok(DType::F16),
@@ -189,6 +190,7 @@ fn dtype_for_quant_type(qt: u8) -> Result<DType, String> {
         44 => Ok(DType::MQ4G256V2),
         47 => Ok(DType::MQ6G256V2),
         48 => Ok(DType::MQ5G256V2),
+        49 => Ok(DType::MQ3G256V2),
         other => Err(format!("inkling2: unsupported quant_type {other}")),
     }
 }
@@ -204,6 +206,7 @@ fn encoded_row_bytes(dtype: DType, k: usize) -> Result<usize, String> {
         | DType::MQ4G256
         | DType::MQ4G256V2
         | DType::MQ5G256V2
+        | DType::MQ3G256V2
         | DType::HFQ6G256
         | DType::MQ6G256
         | DType::MQ6G256V2
@@ -718,7 +721,7 @@ impl Inkling2GpuLayer {
 
 /// Packed `embed.weight` retained on the host (row-lookup side is HOST):
 /// 246 MB qt44 (1.85 GiB widened to F32 would blow the weight budget; qt48
-/// is proportionally larger). One row decodes per token on demand.
+/// is proportionally larger, qt49 smaller). One row decodes per token on demand.
 pub struct EmbedPacked {
     pub quant_type: u8,
     pub rows: usize,
@@ -727,15 +730,16 @@ pub struct EmbedPacked {
 }
 
 impl EmbedPacked {
-    /// Packed bytes of one body-width row: `cols / 256` groups of 136 (qt44)
-    /// or 168 (qt48) bytes.
+    /// Packed bytes of one body-width row: `cols / 256` groups of 136 (qt44),
+    /// 168 (qt48) or 104 (qt49) bytes.
     fn packed_row(&self, token: u32) -> Result<&[u8], String> {
         let group_bytes = match self.quant_type {
             44 => 136usize,
             48 => 168usize,
+            49 => 104usize,
             qt => {
                 return Err(format!(
-                    "inkling2: embed row decode expects qt44/qt48, got qt={qt}"
+                    "inkling2: embed row decode expects qt44/qt48/qt49, got qt={qt}"
                 ));
             }
         };
@@ -765,16 +769,17 @@ impl EmbedPacked {
 
     /// Packed rows of `tokens`, back to back into `out` (cleared first): the
     /// staging bytes [`rdna_compute::Gpu::inkling2_embed_qt44_rows`] decodes on
-    /// the device (qt44 only; qt48 takes the host [`Self::row_f32`] loop),
+    /// the device (qt44 only; qt48/qt49 take the host [`Self::row_f32`] loop),
     /// bitwise [`Self::row_f32`] per row. No host decode on the qt44 path.
     pub fn gather_rows(&self, tokens: &[u32], out: &mut Vec<u8>) -> Result<(), String> {
         out.clear();
         let group_bytes = match self.quant_type {
             44 => 136usize,
             48 => 168usize,
+            49 => 104usize,
             qt => {
                 return Err(format!(
-                    "inkling2: embed row decode expects qt44/qt48, got qt={qt}"
+                    "inkling2: embed row decode expects qt44/qt48/qt49, got qt={qt}"
                 ));
             }
         };
@@ -785,10 +790,11 @@ impl EmbedPacked {
         Ok(())
     }
 
-    /// Packed bytes of one body-width row (`cols / 256` groups of 136/168 bytes).
+    /// Packed bytes of one body-width row (`cols / 256` groups of 136/168/104 bytes).
     pub fn row_bytes(&self) -> usize {
         let group_bytes = match self.quant_type {
             48 => 168usize,
+            49 => 104usize,
             _ => 136usize,
         };
         self.cols / 256 * group_bytes
@@ -1017,10 +1023,10 @@ pub struct XtsRouteCapability {
     pub awq_sidecars: usize,
     pub down_k_logical: usize,
     pub down_k_physical: usize,
-    /// Body width of the certified file (44 or 48). A qt48 load resolves
-    /// every activation route to F16 (the explicit F16-control slow rung:
-    /// no grouped/A4/A8 kernel exists for 168 B groups) and stays out of
-    /// the retained-serve admission until the fast grouped core lands.
+    /// Body width of the certified file (44, 48 or 49). A qt48/qt49 load
+    /// resolves every activation route to F16 (the explicit F16-control slow
+    /// rung: no grouped/A4/A8 kernel exists for 168/104 B groups) and stays
+    /// out of the retained-serve admission until the fast grouped core lands.
     pub body_qt: u8,
     /// `kernel.iu4_prefill` W4A4 dense/expert prefill.
     pub iu4_prefill: XtsRouteState,
@@ -1037,7 +1043,7 @@ pub struct XtsRouteCapability {
 impl XtsRouteCapability {
     /// The one load line (stderr). Routes are listed as admitted by capability;
     /// an explicitly forced route that cannot run is reported as refused.
-    /// A qt48 body always executes the F16-control pair and says so.
+    /// A qt48/qt49 body always executes the F16-control pair and says so.
     pub fn load_line(&self) -> String {
         let routes = [
             ("iu4_prefill", &self.iu4_prefill),
@@ -1070,7 +1076,7 @@ impl XtsRouteCapability {
             self.n_layers,
             self.awq_sidecars,
             self.body_qt,
-            if self.body_qt == 48 {
+            if self.body_qt == 48 || self.body_qt == 49 {
                 "F16-control slow rung, fast grouped core deferred"
             } else {
                 "fast path"
@@ -1179,25 +1185,27 @@ fn xts_route_capability(
     let experts = cert.layers.iter().filter(|l| l.experts_symmetric).count();
     let n = cert.layers.len();
     let geometry_ok = cfg.n_expert_used <= 8 && cfg.n_embd % 256 == 0 && cfg.inter % 128 == 0;
-    // The D5 slow rung has no grouped/A4/A8 fast kernel for its 168 B
-    // groups: every activation route resolves to F16 explicitly (the
-    // F16-control path), and the retained-serve admission stays refused
+    // The D5/D6 slow rungs have no grouped/A4/A8 fast kernel for their
+    // 168/104 B groups: every activation route resolves to F16 explicitly
+    // (the F16-control path), and the retained-serve admission stays refused
     // downstream until the fast grouped core lands (ruling 2).
-    let f16_control = cert.body_qt == 48;
+    let f16_control = cert.body_qt == 48 || cert.body_qt == 49;
     let not_admitted = |why: &str| {
         if f16_control {
             XtsRouteState::NotAdmitted(format!(
-                "qt48 slow rung (F16-control): {why}; fast grouped core deferred"
+                "qt{} slow rung (F16-control): {why}; fast grouped core deferred",
+                cert.body_qt
             ))
         } else {
             XtsRouteState::NotAdmitted(why.to_string())
         }
     };
     let (iu4_prefill, moe_sym_iu4, moe_a8) = if f16_control {
+        let groups = if cert.body_qt == 48 { "168" } else { "104" };
         (
-            not_admitted("no W4A4 dense consumer for 168 B groups"),
-            not_admitted("no grouped W4A4 experts for 168 B groups"),
-            not_admitted("no grouped W4A8 experts for 168 B groups"),
+            not_admitted(&format!("no W4A4 dense consumer for {groups} B groups")),
+            not_admitted(&format!("no grouped W4A4 experts for {groups} B groups")),
+            not_admitted(&format!("no grouped W4A8 experts for {groups} B groups")),
         )
     } else {
         resolve_xts_routes(dense == n, experts == n, geometry_ok, &inputs)
@@ -2520,9 +2528,9 @@ pub fn upload(
     if eshape != [cfg.vocab_size, e] {
         return Err(format!("inkling2: embed shape {eshape:?}"));
     }
-    if et.info.quant_type != 44 && et.info.quant_type != 48 {
+    if et.info.quant_type != 44 && et.info.quant_type != 48 && et.info.quant_type != 49 {
         return Err(format!(
-            "inkling2: embed must be packed body-qt (44/48), got qt={}",
+            "inkling2: embed must be packed body-qt (44/48/49), got qt={}",
             et.info.quant_type
         ));
     }
@@ -2587,6 +2595,12 @@ pub fn upload(
         .is_some_and(|cert| cert.body_qt == 48)
     {
         168usize
+    } else if weights
+        .xts
+        .as_ref()
+        .is_some_and(|cert| cert.body_qt == 49)
+    {
+        104usize
     } else {
         136usize
     };
@@ -3033,6 +3047,42 @@ mod tests {
         }
     }
 
+    #[test]
+    fn embed_row_stride_is_width_aware_qt49() {
+        // qt49 row stride is 9 x 104 B: row 1 must start exactly there, and a
+        // mid-4 zero grid (d=1, z=-4, all codes 4) decodes to exact zeros.
+        let mut row0 = vec![0x11u8; 9 * 104];
+        let mut row1 = vec![0x22u8; 9 * 104];
+        for grp in row0.chunks_exact_mut(104).chain(row1.chunks_exact_mut(104)) {
+            for half in 0..2 {
+                grp[4 * half..4 * half + 2].copy_from_slice(&0x3C00u16.to_le_bytes());
+                grp[4 * half + 2..4 * half + 4]
+                    .copy_from_slice(&0xC400u16.to_le_bytes());
+            }
+            // All-4 codes: b0 = q0|(q1<<3)|(q2[0:2]<<6), b1 = q2[2]|(q3<<1)|
+            // (q4<<4)|(q5[0]<<7), b2 = q5[1:3]|(q6<<2)|(q7<<5) at qN = 4.
+            for chunk in grp[8..].chunks_exact_mut(3) {
+                chunk.copy_from_slice(&[0x24, 0x49, 0x92]);
+            }
+        }
+        let mut bytes = row0.clone();
+        bytes.extend_from_slice(&row1);
+        let packed = EmbedPacked {
+            quant_type: 49,
+            rows: 2,
+            cols: 2304,
+            bytes,
+        };
+        assert_eq!(packed.packed_row(0).unwrap(), &row0[..]);
+        assert_eq!(packed.packed_row(1).unwrap(), &row1[..]);
+        assert!(packed.packed_row(2).is_err());
+        for tok in [0u32, 1] {
+            let got = packed.row_f32(tok).unwrap();
+            assert_eq!(got.len(), 2304);
+            assert!(got.iter().all(|&v| v == 0.0), "token {tok} must decode exact 0");
+        }
+    }
+
     /// Test-only: encode a 2304-wide row to qt44 (9 groups, same header/code
     /// layout as [`repack_row_mq4g256v2`], no padding).
     fn repack_row_to_2304qt44(row: &[f32]) -> Vec<u8> {
@@ -3163,7 +3213,10 @@ mod tests {
 #[cfg(test)]
 mod xts_gpu_tests {
     use super::*;
-    use crate::weights::xts_tests::{build, build_mq5_xt, build_qt, f16_vec, put, sym_qt44, sym_qt48, tiny_cfg, weights_with};
+    use crate::weights::xts_tests::{
+        build, build_mq3_xt, build_mq5_xt, build_qt, f16_vec, put, sym_qt44, sym_qt48, sym_qt49,
+        tiny_cfg, weights_with,
+    };
     use crate::weights::{certify_xts, AWQ_SIDECAR_SUFFIX, XtsTier};
 
     fn inputs(arch: &str) -> XtsRouteInputs {
@@ -3366,6 +3419,22 @@ mod xts_gpu_tests {
             slow.contains("body qt48 (F16-control slow rung, fast grouped core deferred)"),
             "{slow}"
         );
+        // The qt49 slow rung names the same deferral at its own width.
+        let slow3 = cap_qt(
+            NotAdmitted("qt49 slow rung (F16-control)".into()),
+            NotAdmitted("qt49 slow rung (F16-control)".into()),
+            NotAdmitted("qt49 slow rung (F16-control)".into()),
+            49,
+        )
+        .load_line();
+        assert!(
+            slow3.contains("body qt49 (F16-control slow rung, fast grouped core deferred)"),
+            "{slow3}"
+        );
+        assert!(
+            slow3.contains("executing: blocked prefill dense=F16 experts=F16, scalar decode"),
+            "{slow3}"
+        );
         assert!(
             slow.contains("executing: blocked prefill dense=F16 experts=F16, scalar decode"),
             "{slow}"
@@ -3446,6 +3515,17 @@ mod xts_gpu_tests {
         stage_matches_cpu_qt(cfg, XtsTier::Xt);
     }
 
+    /// The qt49 slow rung runs the same stage through the per-slot loop on
+    /// 104 B groups (same contract, same CPU reference as qt48).
+    #[test]
+    #[ignore = "needs a GPU"]
+    fn xts_expert_stage_matches_cpu_f32_reference_qt49_hw() {
+        use crate::config::Mq4Layout;
+        let mut cfg = tiny_cfg();
+        cfg.mq4_layout = Mq4Layout::Qt49PaddedAwqV1;
+        stage_matches_cpu_qt(cfg, XtsTier::Xt);
+    }
+
     /// Production widths: hidden 2304 (gate_up K), SiTU 1152 -> physical 1280 (down K).
     #[test]
     #[ignore = "needs a GPU"]
@@ -3467,6 +3547,10 @@ mod xts_gpu_tests {
                 build_mq5_xt(&cfg)
             }
             crate::config::Mq4Layout::Qt48PaddedAwqV1 => build_qt(&cfg, 48, false),
+            crate::config::Mq4Layout::Qt49PaddedAwqV1 if tier == XtsTier::Xt => {
+                build_mq3_xt(&cfg)
+            }
+            crate::config::Mq4Layout::Qt49PaddedAwqV1 => build_qt(&cfg, 49, false),
             _ => build(&cfg),
         };
         vary_expert_sidecars(&mut map, cfg.inter);
@@ -3804,6 +3888,104 @@ mod xts_gpu_tests {
             let _ = gpu.free_tensor(yr);
         }
         eprintln!("dense qt48 awq gemv: worst {worst} peak {peak}");
+        assert!(
+            peak > 0.0 && worst <= 2e-3 * peak,
+            "awq gemv: worst {worst} peak {peak}"
+        );
+        wt.free_all(&mut gpu);
+        let _ = gpu.free_tensor(yb);
+        let _ = gpu.free_tensor(xt);
+    }
+
+    /// qt49 slow rung: the dense weight + sidecar through the GEMV (scalar
+    /// path) and the batched GEMM (blocked prefill `linear_rot` path) equal
+    /// the CPU `deq(W) / S` matvec. Same gates as the qt48 twin, on 104 B
+    /// groups (the existing `gemm_mq3g256v2_batched_lmhead` kernel).
+    #[test]
+    #[ignore = "needs a GPU"]
+    fn xts_dense_awq_qt49_gemv_and_batched_gemm_match_cpu_hw() {
+        use hipfire_runtime::llama::{weight_gemm, weight_gemv};
+        let (m, k) = (128usize, 2304usize);
+        let name = "model.llm.layers.0.attn.wk_dv.weight";
+        let w_bytes = sym_qt49(m, k, 5);
+        let s: Vec<f32> = (0..k).map(|i| 0.5 + (i % 9) as f32 * 0.375).collect();
+        let mut map = std::collections::HashMap::new();
+        put(&mut map, name, 49, &[m, k], w_bytes.clone());
+        put(
+            &mut map,
+            &crate::weights::awq_sidecar_name(name),
+            1,
+            &[k],
+            f16_vec(&s),
+        );
+        let w = weights_with(map, None);
+        let mut gpu = Gpu::init().expect("GPU required");
+
+        let mut x_state = 0x9e37_79b9u32;
+        let mut rnd = move || {
+            x_state = x_state.wrapping_mul(1664525).wrapping_add(1013904223);
+            (x_state >> 8) as f32 / (1u32 << 23) as f32 - 1.0
+        };
+        let batch = 4usize;
+        let x: Vec<f32> = (0..batch * k).map(|_| rnd()).collect();
+        let xt = gpu.upload_f32(&x, &[batch, k]).unwrap();
+
+        let mut tx = LoadTx::new(&mut gpu);
+        let t = raw(&w, name).unwrap();
+        let (wt, _) = wt_from_raw(&mut gpu, name, 49, &t.data, m, k).unwrap();
+        assert_eq!(wt.gpu_dtype, DType::MQ3G256V2);
+        let slot = tx.hold_weight(wt);
+        let (mut b, mut n) = (0u64, 0usize);
+        xts_attach_awq(&mut tx, &w, slot, name, k, &mut b, &mut n).unwrap();
+        let wt = tx.take_weight(slot).unwrap();
+        tx.commit();
+        let base = hipfire_runtime::weight_backend::dequantize_weight_to_f32(49, &w_bytes, m * k);
+        assert!(base.iter().all(|v| v.is_finite()), "fixture dequant must be finite");
+        let want: Vec<f32> = (0..batch)
+            .flat_map(|r| {
+                (0..m)
+                    .map(|rr| {
+                        (0..k).map(|c| base[rr * k + c] / s[c] * x[r * k + c]).sum()
+                    })
+                    .collect::<Vec<f32>>()
+            })
+            .collect();
+        let peak = want.iter().fold(0.0f32, |a, v| a.max(v.abs()));
+        // Batched GEMM first (the blocked path): one call over all rows.
+        let yb = gpu.alloc_tensor(&[batch, m], DType::F32).unwrap();
+        weight_gemm(&mut gpu, &wt, &xt, &yb, batch).unwrap();
+        let got_b = gpu.download_f32(&yb).unwrap();
+        let worst_b = got_b
+            .iter()
+            .zip(&want)
+            .fold(0.0f32, |a, (g, r)| a.max((g - r).abs()));
+        eprintln!("dense qt49 awq gemm x{batch}: worst {worst_b} peak {peak}");
+        assert!(
+            peak > 0.0 && worst_b <= 2e-3 * peak,
+            "awq gemm: worst {worst_b} peak {peak}"
+        );
+        assert!(
+            got_b.iter().all(|v| v.is_finite()),
+            "batched qt49 output must be finite"
+        );
+        // Then the GEMV row by row (the scalar path).
+        let mut worst = 0.0f32;
+        for r in 0..batch {
+            let xr = gpu.upload_f32(&x[r * k..(r + 1) * k], &[k]).unwrap();
+            let yr = gpu.alloc_tensor(&[m], DType::F32).unwrap();
+            weight_gemv(&mut gpu, &wt, &xr, &yr).unwrap();
+            let got = gpu.download_f32(&yr).unwrap();
+            assert!(
+                got.iter().all(|v| v.is_finite()),
+                "row {r}: qt49 gemv output must be finite"
+            );
+            for (g, wv) in got.iter().zip(&want[r * m..(r + 1) * m]) {
+                worst = worst.max((g - wv).abs());
+            }
+            let _ = gpu.free_tensor(xr);
+            let _ = gpu.free_tensor(yr);
+        }
+        eprintln!("dense qt49 awq gemv: worst {worst} peak {peak}");
         assert!(
             peak > 0.0 && worst <= 2e-3 * peak,
             "awq gemv: worst {worst} peak {peak}"

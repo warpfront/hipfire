@@ -645,11 +645,15 @@ impl DecodeArena {
         embed_row_bytes: usize,
     ) -> Result<Self, String> {
         let e = cfg.n_embd;
-        if embed_row_bytes != e / 256 * 136 && embed_row_bytes != e / 256 * 168 {
+        if embed_row_bytes != e / 256 * 136
+            && embed_row_bytes != e / 256 * 168
+            && embed_row_bytes != e / 256 * 104
+        {
             return Err(format!(
-                "inkling2 decode: embed row {embed_row_bytes} B is not a body-width row ({} or {})",
+                "inkling2 decode: embed row {embed_row_bytes} B is not a body-width row ({} or {} or {})",
                 e / 256 * 136,
-                e / 256 * 168
+                e / 256 * 168,
+                e / 256 * 104
             ));
         }
         if (e * 4) % ALIGN != 0 {
@@ -1216,17 +1220,18 @@ fn body(
         return Err("inkling2 decode: cross_pass length != core_len".into());
     }
     // Embed unpack and token RMSNorm into x[0]: the device kernel reads
-    // 136 B groups (qt44). A qt48 body decodes its staged packed row on the
-    // host and uploads F32 instead (explicit slow rung; the graph/retained
-    // paths never reach this branch — admit_row refuses qt48 — so the H2D
-    // never lands inside a capture).
-    if weights.embed_packed.quant_type == 48 {
+    // 136 B groups (qt44). A qt48/qt49 body decodes its staged packed row on
+    // the host and uploads F32 instead (explicit slow rung; the
+    // graph/retained paths never reach this branch — admit_row refuses
+    // qt48/qt49 — so the H2D never lands inside a capture).
+    if weights.embed_packed.quant_type == 48 || weights.embed_packed.quant_type == 49 {
+        let qt = weights.embed_packed.quant_type;
         let row_bytes = weights.embed_packed.row_bytes();
         let staged = arena
             .host_rec
             .get(REC_HEAD..REC_HEAD + row_bytes)
             .ok_or_else(|| "inkling2 decode: staged embed row truncated".to_string())?;
-        let row = hipfire_runtime::weight_backend::dequantize_weight_to_f32(48, staged, e);
+        let row = hipfire_runtime::weight_backend::dequantize_weight_to_f32(qt, staged, e);
         if row.len() != e {
             return Err(format!(
                 "inkling2 decode: slow embed decoded {} values, expected {e}",

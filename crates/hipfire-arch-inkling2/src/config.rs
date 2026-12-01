@@ -23,6 +23,11 @@ pub const MQ4_LAYOUT_XTS: &str = "qt44-padded-awq-v1";
 /// core does not exist for this width: the rung rides the explicit F16-control
 /// path, and retained serve stays refused until the fast core lands.
 pub const MQ5_LAYOUT_XTS: &str = "qt48-padded-awq-v1";
+/// The D6 layout value: symmetric qt49 + F16 AWQ sidecars + padded routed
+/// down (same census shape, 104 B container, mid-4 grid). Same execution
+/// contract as D5: explicit F16-control path, fast grouped core deferred,
+/// retained serve refused until the fast core lands.
+pub const MQ3_LAYOUT_XTS: &str = "qt49-padded-awq-v1";
 
 /// Typed weight layout of an Inkling-2-Mini HFQ. The metadata value is a hint
 /// that the loader certifies against the exact tensor census; it is never
@@ -36,6 +41,9 @@ pub enum Mq4Layout {
     /// `qt48-padded-awq-v1`: the D5 slow rung (certified by the tier-aware
     /// census in `weights::certify_xts`, executed on the F16-control path).
     Qt48PaddedAwqV1,
+    /// `qt49-padded-awq-v1`: the D6 slow rung (same certification and
+    /// execution contract as D5, 104 B container, mid-4 grid).
+    Qt49PaddedAwqV1,
 }
 
 impl Mq4Layout {
@@ -47,8 +55,9 @@ impl Mq4Layout {
             None => Ok(Self::Legacy),
             Some(serde_json::Value::String(s)) if s == MQ4_LAYOUT_XTS => Ok(Self::Qt44PaddedAwqV1),
             Some(serde_json::Value::String(s)) if s == MQ5_LAYOUT_XTS => Ok(Self::Qt48PaddedAwqV1),
+            Some(serde_json::Value::String(s)) if s == MQ3_LAYOUT_XTS => Ok(Self::Qt49PaddedAwqV1),
             Some(other) => Err(format!(
-                "inkling2: unknown {MQ4_LAYOUT_KEY} {other} (supported: absent, \"{MQ4_LAYOUT_XTS}\", \"{MQ5_LAYOUT_XTS}\")"
+                "inkling2: unknown {MQ4_LAYOUT_KEY} {other} (supported: absent, \"{MQ4_LAYOUT_XTS}\", \"{MQ5_LAYOUT_XTS}\", \"{MQ3_LAYOUT_XTS}\")"
             )),
         }
     }
@@ -56,7 +65,7 @@ impl Mq4Layout {
     pub fn is_xts(self) -> bool {
         matches!(
             self,
-            Self::Qt44PaddedAwqV1 | Self::Qt48PaddedAwqV1
+            Self::Qt44PaddedAwqV1 | Self::Qt48PaddedAwqV1 | Self::Qt49PaddedAwqV1
         )
     }
 }
@@ -437,9 +446,14 @@ mod tests {
             Mq4Layout::from_metadata(&meta(Some(MQ5_LAYOUT_XTS))).unwrap(),
             Mq4Layout::Qt48PaddedAwqV1
         );
+        assert_eq!(
+            Mq4Layout::from_metadata(&meta(Some(MQ3_LAYOUT_XTS))).unwrap(),
+            Mq4Layout::Qt49PaddedAwqV1
+        );
         assert!(Mq4Layout::from_metadata(&meta(Some("qt99"))).is_err());
         assert!(Mq4Layout::Qt44PaddedAwqV1.is_xts());
         assert!(Mq4Layout::Qt48PaddedAwqV1.is_xts());
+        assert!(Mq4Layout::Qt49PaddedAwqV1.is_xts());
         assert!(!Mq4Layout::Legacy.is_xts());
     }
 }
