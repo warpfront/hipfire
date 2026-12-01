@@ -363,15 +363,28 @@ pub(crate) enum OwnedBoundedWait {
 /// a refusal precedes every load, allocation and submit. A stronger plan is
 /// legal; receipted rows are the table's rows, so a planner-derived plan
 /// (either policy) always passes.
+///
+/// The floor is the arch's product table, unchanged, except for a plan that
+/// carries an authenticated G4 attach ([`railgun::g4::G4Admission`], minted
+/// only by [`railgun::g4::plan_with_pinned_g4`]): its floor is that policy's
+/// admission table (exact gfx1201: the writer-side row at `WaitIdle +
+/// InterNode`), re-derived here by [`railgun::g4::admission_floor_table`]
+/// from the compiled-in, re-authenticated policy and bound to this program
+/// (never a caller-supplied table). A witness that does not authenticate for
+/// this program refuses the plan.
 pub(crate) fn guard_plan(
     program: &rk::KernelProgram,
     plan: &rp::Pm4Plan,
 ) -> Result<(), railgun::planguard::PlanGuardError> {
-    let table = rp::CacheTable::for_arch(&program.arch).ok_or_else(|| {
-        railgun::planguard::PlanGuardError::NoTable {
-            arch: program.arch.clone(),
-        }
-    })?;
+    let table = match railgun::g4::admission_floor_table(program, plan) {
+        Ok(Some(admission)) => admission,
+        Ok(None) => rp::CacheTable::for_arch(&program.arch).ok_or_else(|| {
+            railgun::planguard::PlanGuardError::NoTable {
+                arch: program.arch.clone(),
+            }
+        })?,
+        Err(why) => return Err(railgun::planguard::PlanGuardError::G4Admission(why)),
+    };
     railgun::planguard::check_plan_floor(program, plan, &table)
 }
 
@@ -1143,6 +1156,7 @@ mod tests {
             rows_used: BTreeMap::new(),
             skips: Vec::new(),
             groups: Vec::new(),
+            g4_admission: None,
             pending: Vec::new(),
         }
     }
@@ -1626,6 +1640,279 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// n0 loads A stores B; n1 stores A (WAR + the writer-side pre-writer
+    /// hazard: strict plans put a System acquire before it); n2 loads A (RAW).
+    fn war_pre_writer(arch: &str, a: u64, b: u64) -> KernelProgram {
+        railgun::kernel::author(
+            arch,
+            &[
+                launch_record(&[(0, a), (8, b)], ld_st(), [4, 1, 1]),
+                launch_record(
+                    &[(8, a)],
+                    vec![ptr_arg(8, &[MemClass::VmemStore])],
+                    [5, 1, 1],
+                ),
+                launch_record(
+                    &[(0, a)],
+                    vec![ptr_arg(0, &[MemClass::VmemLoad])],
+                    [6, 1, 1],
+                ),
+            ],
+        )
+    }
+
+    /// RAW at every non-entry boundary: the gfx1100 attach trace.
+    fn raw_chain(arch: &str) -> KernelProgram {
+        railgun::kernel::author(
+            arch,
+            &[
+                launch_record(&[(0, RES_A), (8, RES_B)], ld_st(), [4, 1, 1]),
+                launch_record(&[(0, RES_B), (8, RES_C)], ld_st(), [5, 1, 1]),
+                launch_record(&[(0, RES_C), (8, RES_D)], ld_st(), [6, 1, 1]),
+            ],
+        )
+    }
+
+    /// `program` planned with the pinned G4 receipts of its exact arch on the
+    /// probe stack, every resource device-local `hipMalloc`.
+    fn attached(program: &KernelProgram) -> rp::Pm4Plan {
+        let host = match program.arch.as_str() {
+            "gfx1201" => railgun::g4::pinned_gfx1201().unwrap().probed,
+            "gfx1100" => railgun::g4::pinned_gfx1100().unwrap().probed,
+            other => panic!("no pinned policy for {other}"),
+        };
+        let (planned, attach) =
+            railgun::g4::plan_with_pinned_g4(program, &table_for(&program.arch), &host, &|_| {
+                railgun::g4::G4Backing::HipMallocDeviceLocal
+            });
+        attach.unwrap_or_else(|e| panic!("{}: attach refused: {e}", program.arch));
+        assert!(planned.g4_admission.is_some());
+        planned
+    }
+
+    fn pre_writer_boundaries(plan: &rp::Pm4Plan) -> Vec<usize> {
+        plan.boundaries
+            .iter()
+            .enumerate()
+            .filter(|(_, b)| b.edges.iter().any(|e| e.hazard == rp::Hazard::WarPreWriter))
+            .map(|(j, _)| j)
+            .collect()
+    }
+
+    #[test]
+    fn an_authenticated_gfx1201_attach_is_floored_at_the_admission_table() {
+        let program = war_pre_writer("gfx1201", RES_A, RES_B);
+        let strict = rp::plan(
+            &program,
+            &table_for("gfx1201"),
+            rp::RowPolicy::UnreceiptedSystem,
+        );
+        let n_system = strict
+            .boundaries
+            .iter()
+            .filter(|b| {
+                b.visibility.acquire == Rung::System
+                    && b.edges.iter().any(|e| e.hazard == rp::Hazard::WarPreWriter)
+            })
+            .count();
+        assert!(n_system > 0);
+        // The strict plan passes the product floor and carries no witness.
+        assert!(strict.g4_admission.is_none());
+        guard_plan(&program, &strict).unwrap();
+
+        let planned = attached(&program);
+        let pre_writer = pre_writer_boundaries(&planned);
+        assert!(!pre_writer.is_empty());
+        for &j in &pre_writer {
+            assert_eq!(
+                planned.boundaries[j].visibility.acquire,
+                Rung::InterNode,
+                "boundary {j}"
+            );
+        }
+        // The attached plan is weaker than the product floor and passes only
+        // through its witness.
+        guard_plan(&program, &planned).unwrap();
+        let table = table_for("gfx1201");
+        assert!(railgun::planguard::check_plan_floor(&program, &planned, &table).is_err());
+
+        // The re-derived floor is the admission table, with the writer-side
+        // row relaxed to InterNode and every other row the product's.
+        let floor = railgun::g4::admission_floor_table(&program, &planned)
+            .unwrap()
+            .unwrap();
+        for row in &table.rows {
+            let admitted = floor.row(row.hazard).visibility;
+            if row.hazard == rp::Hazard::WarPreWriter {
+                assert_eq!(admitted.acquire, Rung::InterNode);
+                assert!(admitted.wait_idle);
+            } else {
+                assert_eq!(admitted, row.visibility, "{:?}", row.hazard);
+            }
+        }
+    }
+
+    #[test]
+    fn the_same_gfx1201_plan_without_its_witness_is_refused() {
+        use railgun::planguard::PlanGuardError;
+        let program = war_pre_writer("gfx1201", RES_A, RES_B);
+        let mut planned = attached(&program);
+        guard_plan(&program, &planned).unwrap();
+        planned.g4_admission = None;
+        let pre_writer = pre_writer_boundaries(&planned);
+        assert!(pre_writer
+            .iter()
+            .all(|&j| planned.boundaries[j].visibility.acquire == Rung::InterNode));
+        match guard_plan(&program, &planned).unwrap_err() {
+            PlanGuardError::Weaker { node, .. } => assert!(pre_writer.contains(&node)),
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_witness_for_one_program_does_not_floor_another() {
+        use railgun::planguard::PlanGuardError;
+        let a = war_pre_writer("gfx1201", RES_A, RES_B);
+        // Same nodes and effects, other allocations.
+        let b = war_pre_writer("gfx1201", RES_C, RES_D);
+        let plan_a = attached(&a);
+        guard_plan(&a, &plan_a).unwrap();
+        let plan_b = attached(&b);
+        guard_plan(&b, &plan_b).unwrap();
+        // A's witness on B's own (equally strong) plan, and A's whole plan
+        // against B, both refuse.
+        let mut swapped = plan_b.clone();
+        swapped.g4_admission = plan_a.g4_admission.clone();
+        assert_ne!(plan_a.g4_admission, plan_b.g4_admission);
+        for (program, plan) in [(&b, &swapped), (&b, &plan_a), (&a, &plan_b)] {
+            assert!(
+                matches!(
+                    guard_plan(program, plan),
+                    Err(PlanGuardError::G4Admission(_))
+                ),
+                "{:?}",
+                guard_plan(program, plan)
+            );
+        }
+        // Another program with other effects (a dropped last node).
+        let mut shorter = a.clone();
+        shorter.nodes.pop();
+        let mut truncated = plan_a.clone();
+        truncated.boundaries.pop();
+        truncated.segments[0].end -= 1;
+        assert!(matches!(
+            guard_plan(&shorter, &truncated),
+            Err(PlanGuardError::G4Admission(_))
+        ));
+        // A witness never crosses arches.
+        let mut other = a.clone();
+        other.arch = "gfx1100".into();
+        assert!(matches!(
+            guard_plan(&other, &plan_a),
+            Err(PlanGuardError::G4Admission(_))
+        ));
+        let mut unknown = a;
+        unknown.arch = "gfx1151".into();
+        assert!(matches!(
+            guard_plan(&unknown, &plan_a),
+            Err(PlanGuardError::G4Admission(_))
+        ));
+    }
+
+    #[test]
+    fn the_admission_floor_still_refuses_a_weaker_plan_and_strict_gfx1201_passes() {
+        use railgun::planguard::PlanGuardError;
+        let program = war_pre_writer("gfx1201", RES_A, RES_B);
+        // The strict gfx1201 plan keeps its product floor and passes.
+        let strict = rp::plan(
+            &program,
+            &table_for("gfx1201"),
+            rp::RowPolicy::UnreceiptedSystem,
+        );
+        guard_plan(&program, &strict).unwrap();
+        let planned = attached(&program);
+        guard_plan(&program, &planned).unwrap();
+        // A stronger attached plan is legal.
+        let mut stronger = planned.clone();
+        for b in stronger.boundaries.iter_mut().skip(1) {
+            b.visibility = STRICT;
+        }
+        guard_plan(&program, &stronger).unwrap();
+        // A dropped boundary, with the witness, is refused.
+        let mut dropped = planned.clone();
+        dropped.boundaries[1] = Boundary {
+            visibility: Visibility::default(),
+            edges: Vec::new(),
+            split: false,
+        };
+        assert!(matches!(
+            guard_plan(&program, &dropped),
+            Err(PlanGuardError::Weaker { node: 1, .. })
+        ));
+        // The RAW row weakened below the admission table, with the witness.
+        for weak in [
+            Visibility {
+                wait_idle: true,
+                acquire: Rung::None,
+                pre_writer: false,
+            },
+            Visibility {
+                wait_idle: false,
+                acquire: Rung::InterNode,
+                pre_writer: false,
+            },
+        ] {
+            let mut weaker = planned.clone();
+            weaker.boundaries[2].visibility = weak;
+            assert!(
+                matches!(
+                    guard_plan(&program, &weaker),
+                    Err(PlanGuardError::Weaker { node: 2, .. })
+                ),
+                "{weak:?}"
+            );
+        }
+        // The writer-side row below InterNode, with the witness.
+        let mut no_acquire = planned;
+        no_acquire.boundaries[1].visibility.acquire = Rung::None;
+        assert!(matches!(
+            guard_plan(&program, &no_acquire),
+            Err(PlanGuardError::Weaker { node: 1, .. })
+        ));
+    }
+
+    #[test]
+    fn an_attached_gfx1100_plan_keeps_the_product_floor() {
+        use railgun::planguard::PlanGuardError;
+        let program = raw_chain("gfx1100");
+        let planned = attached(&program);
+        // The admission table of gfx1100 is the product table.
+        let floor = railgun::g4::admission_floor_table(&program, &planned)
+            .unwrap()
+            .unwrap();
+        let product = table_for("gfx1100");
+        for row in &product.rows {
+            assert_eq!(
+                floor.row(row.hazard).visibility,
+                row.visibility,
+                "{:?}",
+                row.hazard
+            );
+        }
+        guard_plan(&program, &planned).unwrap();
+        railgun::planguard::check_plan_floor(&program, &planned, &product).unwrap();
+        // Weakening it is refused exactly as without the witness.
+        let mut weaker = planned.clone();
+        weaker.boundaries[1].visibility.acquire = Rung::None;
+        assert!(matches!(
+            guard_plan(&program, &weaker),
+            Err(PlanGuardError::Weaker { node: 1, .. })
+        ));
+        let mut bare = planned;
+        bare.g4_admission = None;
+        guard_plan(&program, &bare).unwrap();
     }
 
     /// FNV-1a 64 over the stream's little-endian bytes.

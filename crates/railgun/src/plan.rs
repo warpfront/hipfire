@@ -457,6 +457,11 @@ pub struct Pm4Plan {
     /// order, with their member-member classification and, once admitted,
     /// their residency proof.
     pub groups: Vec<GroupPlan>,
+    /// Set only by [`crate::g4::plan_with_pinned_g4`] on a verified G4 attach:
+    /// the unforgeable witness a plan guard reads to floor the plan at the
+    /// policy's admission table instead of the product table
+    /// ([`crate::g4::admission_floor_table`]). `None` everywhere else.
+    pub g4_admission: Option<crate::g4::G4Admission>,
     /// Why the program is not certified: its `LabPending` nodes and
     /// uncertified group orderings ([`Pm4Plan::admission`]; empty in a
     /// product build).
@@ -721,6 +726,7 @@ pub fn plan(program: &KernelProgram, table: &CacheTable, policy: RowPolicy) -> P
         rows_used,
         skips,
         groups: group_plans,
+        g4_admission: None,
         pending: crate::admission::program_pending(program),
     };
     // Every plan any unit test derives must pass the independent owned-lowering

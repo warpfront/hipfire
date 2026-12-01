@@ -64,6 +64,9 @@ pub enum PlanGuardError {
         required: Visibility,
         actual: Visibility,
     },
+    /// The plan carries a G4 admission that does not authenticate against
+    /// the program ([`crate::g4::admission_floor_table`]).
+    G4Admission(String),
 }
 
 impl fmt::Display for PlanGuardError {
@@ -73,6 +76,7 @@ impl fmt::Display for PlanGuardError {
                 write!(f, "plan guard: program arch {program}, cache table {table}")
             }
             Self::NoTable { arch } => write!(f, "plan guard: no cache table for arch {arch}"),
+            Self::G4Admission(why) => write!(f, "plan guard: G4 admission refused: {why}"),
             Self::Shape {
                 nodes,
                 segments,

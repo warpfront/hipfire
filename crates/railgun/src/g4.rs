@@ -848,6 +848,122 @@ fn attach_policy(
     })
 }
 
+/// Proof that [`plan_with_pinned_g4`] attached the pinned G4 receipts of one
+/// exact arch to a plan of one program. It is the only thing that lets a
+/// plan guard floor the plan at the policy's admission table instead of the
+/// arch's product table ([`admission_floor_table`]).
+///
+/// The fields and the constructor are private to this module and the
+/// constructor is called only on the verified-attach path of
+/// [`plan_with_pinned_g4`], so no code outside it (railgun or otherwise) can
+/// mint one. It carries no table: the guard re-derives the admission table
+/// from the compiled-in policy, and the witness only names the arch, the
+/// policy's pinned table digest and the program it was minted for, so one
+/// program's witness never floors another program.
+#[derive(Clone, Debug, Serialize, PartialEq, Eq)]
+pub struct G4Admission {
+    arch: String,
+    table_sha256: String,
+    program: String,
+}
+
+impl G4Admission {
+    fn new(policy: &G4Policy, program: &KernelProgram) -> Self {
+        Self {
+            arch: policy.arch.to_owned(),
+            table_sha256: policy.sha256.to_owned(),
+            program: program_binding_digest(program),
+        }
+    }
+
+    /// The exact arch the attach was made for.
+    pub fn arch(&self) -> &str {
+        &self.arch
+    }
+
+    /// The pinned table digest of the policy the attach was made under.
+    pub fn table_sha256(&self) -> &str {
+        &self.table_sha256
+    }
+}
+
+/// sha256 over what a plan's visibility floor is a function of: the
+/// program's arch, its resource bindings (base, bytes), every node's symbol
+/// and effects (resource id and access classes), and the co-resident group
+/// extents. Length-prefixed, so no two programs share an encoding.
+fn program_binding_digest(program: &KernelProgram) -> String {
+    let mut h = Sha256::new();
+    let mut field = |bytes: &[u8]| {
+        h.update((bytes.len() as u64).to_le_bytes());
+        h.update(bytes);
+    };
+    field(program.arch.as_bytes());
+    field(&(program.resources.len() as u64).to_le_bytes());
+    for b in &program.resources {
+        field(&b.base.to_le_bytes());
+        field(&b.bytes.to_le_bytes());
+    }
+    field(&(program.nodes.len() as u64).to_le_bytes());
+    for node in &program.nodes {
+        field(node.symbol.as_bytes());
+        field(&(node.effects.len() as u64).to_le_bytes());
+        for e in &node.effects {
+            field(&e.resource.0.to_le_bytes());
+            field(&(e.classes.len() as u64).to_le_bytes());
+            for c in &e.classes {
+                field(format!("{c:?}").as_bytes());
+            }
+        }
+    }
+    field(&(program.groups.len() as u64).to_le_bytes());
+    for g in &program.groups {
+        field(&(g.nodes.start as u64).to_le_bytes());
+        field(&(g.nodes.end as u64).to_le_bytes());
+    }
+    hex(&h.finalize())
+}
+
+/// The table a plan guard floors `plan` at when `plan` carries a G4
+/// admission: `Ok(None)` for a plan without one (the caller keeps the arch's
+/// product floor), otherwise the policy's admission table.
+///
+/// The table is RE-DERIVED here and never accepted from the caller: the
+/// witness must name `program`'s exact arch, that arch's pinned table
+/// digest, and the binding digest of `program` itself; the policy's table is
+/// re-authenticated (SSHSIG, invocations, packet dwords: host-only, from
+/// the compiled-in bytes); and the table is the policy's admission
+/// function of the arch's product table. Any mismatch is an error, which a
+/// guard turns into a refusal.
+pub fn admission_floor_table(
+    program: &KernelProgram,
+    plan: &Pm4Plan,
+) -> Result<Option<CacheTable>, String> {
+    let Some(w) = &plan.g4_admission else {
+        return Ok(None);
+    };
+    let policy = policy_for(&program.arch)
+        .ok_or_else(|| format!("no pinned G4 policy for {}", program.arch))?;
+    if w.arch != program.arch || w.arch != policy.arch {
+        return Err(format!(
+            "G4 admission is for {}, the program is {}",
+            w.arch, program.arch
+        ));
+    }
+    if w.table_sha256 != policy.sha256 {
+        return Err("G4 admission names another table than the arch's pinned one".into());
+    }
+    if w.program != program_binding_digest(program) {
+        return Err("G4 admission was minted for another program".into());
+    }
+    let auth = authenticate_policy(policy)?;
+    if auth.sha256 != policy.sha256 {
+        return Err("pinned G4 table does not authenticate to its digest".into());
+    }
+    let product = CacheTable::for_arch(&program.arch)
+        .ok_or_else(|| format!("no product table for {}", program.arch))?;
+    (policy.admission_table)(&product).map(Some)
+}
+
 /// A FRESH copy of `bare` (the unreceipted gfx1100 table) with the pinned
 /// receipts attached, after authentication and the live-stack check. Only
 /// a verified `Ok(4)` yields it; a partial or failed attach is discarded.
@@ -941,7 +1057,7 @@ pub fn plan_with_pinned_g4(
         }
     }
     attach.domain_resources = hazard.len();
-    let candidate = plan(program, &receipted, RowPolicy::UnreceiptedSystem);
+    let mut candidate = plan(program, &receipted, RowPolicy::UnreceiptedSystem);
     // The unrelaxed product plan: what the arch requires without the
     // receipts. Equal to the comparator where no row is relaxed.
     let product = match policy.trace {
@@ -954,7 +1070,10 @@ pub fn plan_with_pinned_g4(
         product.as_ref().unwrap_or(&tier_d),
         policy.trace,
     ) {
-        Ok(()) => (candidate, Ok(attach)),
+        Ok(()) => {
+            candidate.g4_admission = Some(G4Admission::new(policy, program));
+            (candidate, Ok(attach))
+        }
         Err(e) => (strict(), Err(format!("G4 attach refused: {e}"))),
     }
 }
@@ -1931,5 +2050,83 @@ mod tests {
         // The candidate must equal its comparator.
         let e = full_dependent_trace(&cand, &product, &product, any).unwrap_err();
         assert!(e.contains("differs from the TierD plan"), "{e}");
+    }
+
+    #[test]
+    fn only_a_verified_attach_carries_an_admission_and_the_floor_is_rederived() {
+        let p = war_pre_writer_for("gfx1201");
+        let host = gfx1201_host();
+        let bare = CacheTable::for_arch("gfx1201").unwrap();
+        let (attached, attach) = plan_with_pinned_g4(&p, &bare, &host, &vram);
+        attach.unwrap();
+        let w = attached.g4_admission.clone().unwrap();
+        assert_eq!((w.arch(), w.table_sha256()), ("gfx1201", G4_GFX1201_SHA256));
+        // Every refusal path returns the strict plan with no admission.
+        let mut other = host.clone();
+        other.kernel.push('x');
+        let (strict, attach) = plan_with_pinned_g4(&p, &bare, &other, &vram);
+        assert!(attach.is_err() && strict.g4_admission.is_none());
+        let gtt = |_: &Binding| G4Backing::Other("host-visible GTT".into());
+        let (strict, attach) = plan_with_pinned_g4(&p, &bare, &host, &gtt);
+        assert!(attach.is_err() && strict.g4_admission.is_none());
+        let (strict, attach) = plan_with_pinned_g4(&chain_for("gfx1100"), &bare, &host, &vram);
+        assert!(attach.is_err() && strict.g4_admission.is_none());
+        // A plan without an admission has no special floor.
+        assert!(admission_floor_table(&p, &strict).unwrap().is_none());
+        // The floor is the policy's admission table, derived from the product.
+        let floor = admission_floor_table(&p, &attached).unwrap().unwrap();
+        let admission = gfx1201_admission_table(&bare).unwrap();
+        assert_eq!(floor.arch, "gfx1201");
+        for (a, b) in floor.rows.iter().zip(&admission.rows) {
+            assert_eq!((a.hazard, a.visibility), (b.hazard, b.visibility));
+            assert!(a.g4_receipt.is_none());
+        }
+        assert_eq!(
+            floor.row(Hazard::WarPreWriter).visibility.acquire,
+            Rung::InterNode
+        );
+        // The witness is bound to its program, arch and table.
+        let mut moved = p.clone();
+        moved.resources[0].base += 0x1000;
+        assert!(admission_floor_table(&moved, &attached)
+            .unwrap_err()
+            .contains("another program"));
+        let mut other_effect = p.clone();
+        other_effect.nodes[2].effects[0].classes = vec![crate::kernel::MemClass::VmemStore];
+        assert!(admission_floor_table(&other_effect, &attached).is_err());
+        let mut renamed = p.clone();
+        renamed.nodes[0].symbol.push('x');
+        assert!(admission_floor_table(&renamed, &attached).is_err());
+        let mut arch = attached.clone();
+        arch.g4_admission.as_mut().unwrap().arch = "gfx1100".into();
+        assert!(admission_floor_table(&p, &arch).is_err());
+        let mut sha = attached.clone();
+        sha.g4_admission.as_mut().unwrap().table_sha256 = G4_GFX1100_SHA256.into();
+        assert!(admission_floor_table(&p, &sha)
+            .unwrap_err()
+            .contains("another table"));
+        let mut gfx1100 = p.clone();
+        gfx1100.arch = "gfx1100".into();
+        assert!(admission_floor_table(&gfx1100, &attached).is_err());
+        let mut unknown = p.clone();
+        unknown.arch = "gfx1151".into();
+        assert!(admission_floor_table(&unknown, &attached).is_err());
+    }
+
+    #[test]
+    fn the_gfx1100_admission_floor_is_the_product_table() {
+        let p = chain_for("gfx1100");
+        let host = pinned_gfx1100().unwrap().probed;
+        let bare = CacheTable::for_arch("gfx1100").unwrap();
+        let (attached, attach) = plan_with_pinned_g4(&p, &bare, &host, &vram);
+        attach.unwrap();
+        assert!(attached.g4_admission.is_some());
+        let floor = admission_floor_table(&p, &attached).unwrap().unwrap();
+        assert_eq!(floor.arch, "gfx1100");
+        assert_eq!(floor.rows.len(), bare.rows.len());
+        for (a, b) in floor.rows.iter().zip(&bare.rows) {
+            assert_eq!((a.hazard, a.visibility), (b.hazard, b.visibility));
+            assert!(a.g4_receipt.is_none());
+        }
     }
 }
