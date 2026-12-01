@@ -1,0 +1,377 @@
+{
+  "arch": "gfx1100",
+  "results": [
+    {
+      "default": [
+        2,
+        1
+      ],
+      "default_us": 536.9625000000001,
+      "entries": [
+        {
+          "exact_cpu": [
+            128,
+            128
+          ],
+          "fnv": "e9eef59cce3f232f",
+          "identical_to_first": true,
+          "med_us": 549.9749999999999,
+          "min_us": 546.1374999999999,
+          "nt": 1,
+          "rf": 1
+        },
+        {
+          "exact_cpu": [
+            128,
+            128
+          ],
+          "fnv": "e9eef59cce3f232f",
+          "identical_to_first": true,
+          "med_us": 536.9625000000001,
+          "min_us": 533.6875,
+          "nt": 2,
+          "rf": 1
+        },
+        {
+          "exact_cpu": [
+            128,
+            128
+          ],
+          "fnv": "e9eef59cce3f232f",
+          "identical_to_first": true,
+          "med_us": 560.3125,
+          "min_us": 552.9875,
+          "nt": 1,
+          "rf": 2
+        },
+        {
+          "exact_cpu": [
+            128,
+            128
+          ],
+          "fnv": "e9eef59cce3f232f",
+          "identical_to_first": true,
+          "med_us": 1213.775,
+          "min_us": 1207.3,
+          "nt": 2,
+          "rf": 2
+        }
+      ],
+      "k": 2560,
+      "m": 2176,
+      "m_total": 2032,
+      "proj": "gate_up",
+      "tokens": 128
+    },
+    {
+      "default": [
+        2,
+        1
+      ],
+      "default_us": 370.175,
+      "entries": [
+        {
+          "exact_cpu": [
+            128,
+            128
+          ],
+          "fnv": "471b8749e11047e0",
+          "identical_to_first": true,
+          "med_us": 374.01250000000005,
+          "min_us": 361.275,
+          "nt": 1,
+          "rf": 1
+        },
+        {
+          "exact_cpu": [
+            128,
+            128
+          ],
+          "fnv": "471b8749e11047e0",
+          "identical_to_first": true,
+          "med_us": 370.175,
+          "min_us": 356.4875,
+          "nt": 2,
+          "rf": 1
+        },
+        {
+          "exact_cpu": [
+            128,
+            128
+          ],
+          "fnv": "471b8749e11047e0",
+          "identical_to_first": true,
+          "med_us": 362.4375,
+          "min_us": 358.175,
+          "nt": 1,
+          "rf": 2
+        },
+        {
+          "exact_cpu": [
+            128,
+            128
+          ],
+          "fnv": "471b8749e11047e0",
+          "identical_to_first": true,
+          "med_us": 785.325,
+          "min_us": 767.6375,
+          "nt": 2,
+          "rf": 2
+        }
+      ],
+      "k": 1280,
+      "m": 2560,
+      "m_total": 2032,
+      "proj": "down",
+      "tokens": 128
+    },
+    {
+      "default": [
+        2,
+        1
+      ],
+      "default_us": 877.4125,
+      "entries": [
+        {
+          "exact_cpu": [
+            128,
+            128
+          ],
+          "fnv": "d69bcb1a4715ba0a",
+          "identical_to_first": true,
+          "med_us": 1023.2875,
+          "min_us": 1020.9374999999999,
+          "nt": 1,
+          "rf": 1
+        },
+        {
+          "exact_cpu": [
+            128,
+            128
+          ],
+          "fnv": "d69bcb1a4715ba0a",
+          "identical_to_first": true,
+          "med_us": 877.4125,
+          "min_us": 872.15,
+          "nt": 2,
+          "rf": 1
+        },
+        {
+          "exact_cpu": [
+            128,
+            128
+          ],
+          "fnv": "d69bcb1a4715ba0a",
+          "identical_to_first": true,
+          "med_us": 1020.4875,
+          "min_us": 1016.2125,
+          "nt": 1,
+          "rf": 2
+        },
+        {
+          "exact_cpu": [
+            128,
+            128
+          ],
+          "fnv": "d69bcb1a4715ba0a",
+          "identical_to_first": true,
+          "med_us": 2210.025,
+          "min_us": 2200.1875,
+          "nt": 2,
+          "rf": 2
+        }
+      ],
+      "k": 2560,
+      "m": 2176,
+      "m_total": 4048,
+      "proj": "gate_up",
+      "tokens": 512
+    },
+    {
+      "default": [
+        2,
+        1
+      ],
+      "default_us": 554.8125,
+      "entries": [
+        {
+          "exact_cpu": [
+            128,
+            128
+          ],
+          "fnv": "96106994c71298df",
+          "identical_to_first": true,
+          "med_us": 636.45,
+          "min_us": 633.6624999999999,
+          "nt": 1,
+          "rf": 1
+        },
+        {
+          "exact_cpu": [
+            128,
+            128
+          ],
+          "fnv": "96106994c71298df",
+          "identical_to_first": true,
+          "med_us": 554.8125,
+          "min_us": 552.1,
+          "nt": 2,
+          "rf": 1
+        },
+        {
+          "exact_cpu": [
+            128,
+            128
+          ],
+          "fnv": "96106994c71298df",
+          "identical_to_first": true,
+          "med_us": 628.4875,
+          "min_us": 624.8875,
+          "nt": 1,
+          "rf": 2
+        },
+        {
+          "exact_cpu": [
+            128,
+            128
+          ],
+          "fnv": "96106994c71298df",
+          "identical_to_first": true,
+          "med_us": 1368.125,
+          "min_us": 1359.9125,
+          "nt": 2,
+          "rf": 2
+        }
+      ],
+      "k": 1280,
+      "m": 2560,
+      "m_total": 4048,
+      "proj": "down",
+      "tokens": 512
+    },
+    {
+      "default": [
+        2,
+        1
+      ],
+      "default_us": 2525.75,
+      "entries": [
+        {
+          "exact_cpu": [
+            128,
+            128
+          ],
+          "fnv": "c4c2c3b0e7d68f13",
+          "identical_to_first": true,
+          "med_us": 3219.4625,
+          "min_us": 3202.325,
+          "nt": 1,
+          "rf": 1
+        },
+        {
+          "exact_cpu": [
+            128,
+            128
+          ],
+          "fnv": "c4c2c3b0e7d68f13",
+          "identical_to_first": true,
+          "med_us": 2525.75,
+          "min_us": 2517.875,
+          "nt": 2,
+          "rf": 1
+        },
+        {
+          "exact_cpu": [
+            128,
+            128
+          ],
+          "fnv": "c4c2c3b0e7d68f13",
+          "identical_to_first": true,
+          "med_us": 3188.4625,
+          "min_us": 3180.7375,
+          "nt": 1,
+          "rf": 2
+        },
+        {
+          "exact_cpu": [
+            128,
+            128
+          ],
+          "fnv": "c4c2c3b0e7d68f13",
+          "identical_to_first": true,
+          "med_us": 6972.400000000001,
+          "min_us": 6919.9125,
+          "nt": 2,
+          "rf": 2
+        }
+      ],
+      "k": 2560,
+      "m": 2176,
+      "m_total": 13232,
+      "proj": "gate_up",
+      "tokens": 2048
+    },
+    {
+      "default": [
+        2,
+        1
+      ],
+      "default_us": 1548.8875,
+      "entries": [
+        {
+          "exact_cpu": [
+            128,
+            128
+          ],
+          "fnv": "255fc72a1e3ac712",
+          "identical_to_first": true,
+          "med_us": 1946.325,
+          "min_us": 1937.3625,
+          "nt": 1,
+          "rf": 1
+        },
+        {
+          "exact_cpu": [
+            128,
+            128
+          ],
+          "fnv": "255fc72a1e3ac712",
+          "identical_to_first": true,
+          "med_us": 1548.8875,
+          "min_us": 1542.075,
+          "nt": 2,
+          "rf": 1
+        },
+        {
+          "exact_cpu": [
+            128,
+            128
+          ],
+          "fnv": "255fc72a1e3ac712",
+          "identical_to_first": true,
+          "med_us": 1925.2625,
+          "min_us": 1911.7375,
+          "nt": 1,
+          "rf": 2
+        },
+        {
+          "exact_cpu": [
+            128,
+            128
+          ],
+          "fnv": "255fc72a1e3ac712",
+          "identical_to_first": true,
+          "med_us": 4142.7375,
+          "min_us": 4057.1,
+          "nt": 2,
+          "rf": 2
+        }
+      ],
+      "k": 1280,
+      "m": 2560,
+      "m_total": 13232,
+      "proj": "down",
+      "tokens": 2048
+    }
+  ]
+}
