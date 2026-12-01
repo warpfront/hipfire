@@ -99,9 +99,11 @@ pub use window::{
 /// (`HIPFIRE_INKLING2_QT48_GROUPED=1`, default off). The kernel, its entry
 /// selector and the admission have no on-hardware proof yet: the default keeps
 /// the F16-control slow rung byte-identical, and the opt-in is a bench-only
-/// lever for the GPU owner (never enable in a served receipt). The F16-control
-/// route regimen is unchanged under the opt-in (routes stay F16/F16; only the
-/// expert GEMM at the end of the F32-producer path switches to the A8 core).
+/// lever for the GPU owner (never enable in a served receipt). The twin runs
+/// on gfx1201 and gfx1100 (gfx1151 stays on the slow path — unprovable on
+/// this box). The F16-control route regimen is unchanged under the opt-in
+/// (routes stay F16/F16; only the expert GEMM at the end of the F32-producer
+/// path switches to the A8 core).
 // shortcut: unmeasured kernel + safe-default selector, remove the gate when the node sweep re-pins entries and the KLD re-pin lands.
 static QT48_GROUPED_OPT_IN: LazyLock<bool> =
     LazyLock::new(|| std::env::var("HIPFIRE_INKLING2_QT48_GROUPED").as_deref() == Ok("1"));
@@ -3737,26 +3739,29 @@ fn experts_rows(
     // The D5/D6 slow rungs have no grouped/indexed kernel at their width:
     // the expert stage runs the row-exact structure with per-slot GEMVs
     // (`expanded_gemv_qt` switches on the uploaded width), in blocked and
-    // row-exact modes alike. The UNMEASURED qt48/qt49 exceptions: under
-    // `HIPFIRE_INKLING2_QT48_GROUPED=1` a symmetric-AWQ qt48 body on gfx1201
-    // runs the grouped A8 core at the end of the F32-producer path, and under
+    // row-exact modes alike. The UNMEASURED qt48 and the measured qt49
+    // exceptions: under `HIPFIRE_INKLING2_QT48_GROUPED=1` a symmetric-AWQ
+    // qt48 body on gfx1201 or gfx1100 runs the grouped A8 core at the end
+    // of the F32-producer path, and under
     // `HIPFIRE_INKLING2_QT49_GROUPED=1` a symmetric-AWQ qt49 body on gfx1201
     // or gfx1100 does the same at its own width (the fused
     // producer arms stay unreachable: routes stay F16/F16, so the qt44-only
     // prepared path can never see 168/104 B groups).
+    // (`awq_scale` is never set on expert weights, so gating on it would
+    // dead-route the opt-in; both arms gate on the width plus the loader's
+    // symmetric-experts attestation, and the launcher re-checks
+    // `expert_m1_attested` fail-closed.)
     let slow_body = layer.experts.first().is_some_and(|x| {
         x.gate_up.gpu_dtype == DType::MQ5G256V2 || x.gate_up.gpu_dtype == DType::MQ3G256V2
     });
     let qt48_grouped = *QT48_GROUPED_OPT_IN
         && layer.experts.first().is_some_and(|x| {
-            x.gate_up.gpu_dtype == DType::MQ5G256V2 && x.gate_up.awq_scale.is_some()
+            x.gate_up.gpu_dtype == DType::MQ5G256V2
         })
-        && gpu.arch_caps.is_gfx1201();
-    // `awq_scale` is never set on expert weights (`wt_from_raw` leaves it
-    // `None`; expert AWQ rides in the `gu_awq_ptrs` sidecar tables), so
-    // gating on it dead-routed this opt-in. Gate on the width plus the
-    // loader's prefill admission instead; the launcher re-checks
-    // `expert_m1_attested` fail-closed.
+        && c.gw.xts_routes.as_ref().is_some_and(|cap| {
+            cap.body_qt == 48 && cap.n_layers > 0 && cap.expert_symmetric_layers == cap.n_layers
+        })
+        && (gpu.arch_caps.is_gfx1201() || gpu.arch_caps.is_gfx1100());
     let qt49_grouped = *QT49_GROUPED_OPT_IN
         && layer.experts.first().is_some_and(|x| {
             x.gate_up.gpu_dtype == DType::MQ3G256V2
