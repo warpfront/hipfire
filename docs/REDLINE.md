@@ -180,6 +180,8 @@ name and runs the graph. `HIPFIRE_GRAPH=0` / `HIPFIRE_AR_GRAPH=0` force eager on
 every card. Evidence and the oracle commands are in the Inkling-2-Mini row of
 [`VALIDATION.md`](VALIDATION.md).
 
+The lab-only owned gfx1100 decode program (`HIPFIRE_LAB_INKLING2_OWNED=1`, default off, never part of the default above) loads with the allocation registry on. The registry no longer turns weight-slab packing off: the packing override follows the environment latch (and an active plan tape) only, the 96 pointer tables the program seals are standalone exact-size allocations, and admission checks the provenance of every weight parent it reads (registry entry, kind, probed range, a live sealed slab containing the tensor) and re-checks it when an allocation is freed. A failed check routes the whole load to the retained PM4 tape above. Its capacity gate (the `slabcap` row of [`VALIDATION.md`](VALIDATION.md)) requires the same maximum full prompt as the incumbent layout. Nothing in it qualifies gfx1201 or gfx1151.
+
 An attached DSpark drafter (the explicit `--spec mtp` / `--spec dspark` route; the
 only drafter the arch-24 carrier admits) keeps that default through a **tapped
 one-row retained tape**, a separate identity of the same frozen C1 body

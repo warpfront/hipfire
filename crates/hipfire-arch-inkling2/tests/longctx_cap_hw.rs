@@ -21,15 +21,31 @@
 //! Env: `INKLING2_MQ4` (typed-XTS artifact), `INKLING2_CAP_MAX_SEQ` (optional
 //! request, default `INKLING2_NATIVE_CONTEXT`), `INKLING2_KV` (`q8` | `f16`,
 //! default F16: the KV codec whose state is admitted); the full-prompt proof
-//! also takes `INKLING2_NEEDLE_FILLER` (UTF-8 filler text) and
-//! `INKLING2_CAP_DECODE` (`S`, default 64).
+//! also takes `INKLING2_NEEDLE_FILLER` (UTF-8 filler text),
+//! `INKLING2_CAP_DECODE` (`S`, default 64), `INKLING2_CAP_EXPECT` (`N`: the
+//! proven `max_seq` must equal it, checked as soon as the load names it) and
+//! `INKLING2_CAP_ADMIT_ONLY=1` (stop after the admitted load, which prints
+//! `cap: <arch> ADMITTED_MAX_SEQ N`: no prefill and no decode, then the N + 1
+//! capacity refusal as usual).
 //!
 //! Lab layout: with the `lab` feature and `HIPFIRE_LAB_INKLING2_OWNED=1` the
 //! loader's lab prelude runs before `Gpu::init`, so the allocation registry
-//! records from the first allocation and weight-slab packing is off: every
-//! weight is its own `hipMalloc` and the card admits less context (the
-//! `cap: allocation registry enabled:` line says which layout ran). Without
-//! the opt-in the prelude is a no-op and the packed incumbent layout runs.
+//! records from the first allocation (the `cap: allocation registry enabled:`
+//! line says which layout ran); weight-slab packing stays on under the
+//! registry (the pointer tables are standalone allocations), so the card must
+//! admit what the incumbent admits. Without the opt-in the prelude is a no-op
+//! and the incumbent layout runs.
+//!
+//! Slab gate (owned arm: lab opt-in plus the corpus env
+//! `HIPFIRE_LAB_INKLING2_OWNED_CORPUS`): the pinned lines are `cap: allocation
+//! registry enabled: <bool>`, `cap: slab summary (request max_seq R): T tensors
+//! (P MiB) packed into S slabs (B MiB)` for every upload, `cap: oversized-request
+//! budget: ...`, `cap: PROVEN_MAX_SEQ`, `cap: owned counters at ...` (the first
+//! step and the step at `N - 1`). On the owned arm every decode step must be
+//! the owned route: at `N - 1` `owned_steps == g4_admitted_steps == submits ==
+//! retired == commits > 0` and `fallback_tokens == 0`, a decline to Redline is
+//! a failure. Position `N` must be refused with the typed `pos N beyond
+//! max_seq N` error and a load at `N + 1` with the capacity message.
 //!
 //!   cargo test -p hipfire-arch-inkling2 --features lab --release --test longctx_cap_hw -- --ignored --nocapture --test-threads=1
 //!
@@ -258,12 +274,135 @@ impl Peaks {
     }
 }
 
+/// Whether the process asked for the lab owned route. Without the `lab`
+/// feature the opt-in cannot take effect, so asking for it is an error rather
+/// than a silent incumbent run.
+fn owned_arm() -> bool {
+    #[cfg(feature = "lab")]
+    {
+        hipfire_arch_inkling2::decode_serve::lab_owned_requested()
+    }
+    #[cfg(not(feature = "lab"))]
+    {
+        assert!(
+            std::env::var("HIPFIRE_LAB_INKLING2_OWNED").as_deref() != Ok("1"),
+            "HIPFIRE_LAB_INKLING2_OWNED=1 needs --features lab"
+        );
+        false
+    }
+}
+
+/// The weight-slab scope the loader just closed, as the book's counter delta
+/// over one `upload` (the loader's own `weight-slab[..]` line is printed, not
+/// queryable): tensors, payload, slabs and slab bytes created.
+fn slab_line(gpu: &Gpu, before: hip_bridge::SlabStats, request: usize) {
+    let a = gpu.hip.slab_stats();
+    let mib = |b: usize| b as f64 / (1024.0 * 1024.0);
+    eprintln!(
+        "cap: slab summary (request max_seq {request}): {} tensors ({:.1} MiB) packed into {} slabs ({:.1} MiB)",
+        a.views_created - before.views_created,
+        mib(a.payload_bytes - before.payload_bytes),
+        a.slabs_created - before.slabs_created,
+        mib(a.slab_bytes_created - before.slab_bytes_created)
+    );
+}
+
+/// The first unsigned integer after `key` in `s`.
+fn number_after(s: &str, key: &str) -> u64 {
+    let rest = s
+        .split_once(key)
+        .unwrap_or_else(|| panic!("refusal lacks `{key}`: {s}"))
+        .1;
+    let end = rest
+        .find(|c: char| !c.is_ascii_digit())
+        .unwrap_or(rest.len());
+    rest[..end]
+        .parse()
+        .unwrap_or_else(|_| panic!("no number after `{key}`: {s}"))
+}
+
+/// The oversized request's budget, from the load refusal (`KvRefusal::message`):
+/// the KV bytes it needs, the budget (free after the weights, less the working
+/// reserve) and the reserve, all in MiB.
+fn budget_line(request: usize, e: &str) {
+    eprintln!(
+        "cap: oversized-request budget: request max_seq {request} needs {} MiB of KV state, budget {} MiB (free after weights less the {} MiB working reserve), admits max_seq <= {}",
+        number_after(e, " needs "),
+        number_after(e, "over the "),
+        number_after(e, "less the "),
+        reachable(e)
+    );
+}
+
+/// The owned route's counters of the load (lab), printed in the pinned form.
+/// `strict`: they must be the clean deciding cell, all five equal and above
+/// zero with no fallback token (a decline to Redline is a failure).
+#[cfg(feature = "lab")]
+fn owned_counters(b: &Inkling2Bundle, at: &str, steps_run: usize, strict: bool) {
+    let s = hipfire_arch_inkling2::decode_serve::owned_stats(b)
+        .unwrap_or_else(|| panic!("owned counters at {at}: the load has no owned route state"));
+    let c = s.counters;
+    eprintln!(
+        "cap: owned counters at {at}: owned_steps {} g4_admitted_steps {} submits {} retired {} commits {} fallback_tokens {} (steps run {steps_run}; first_decline {:?}; first_failure {:?}; load_sticky {:?})",
+        c.owned_steps,
+        c.g4_admitted_steps,
+        c.submits,
+        c.retired,
+        c.commits,
+        c.fallback_tokens,
+        s.first_decline,
+        s.first_failure,
+        s.load_sticky
+    );
+    if strict {
+        assert!(
+            c.owned_steps > 0
+                && c.owned_steps == c.g4_admitted_steps
+                && c.g4_admitted_steps == c.submits
+                && c.submits == c.retired
+                && c.retired == c.commits,
+            "owned counters at {at} are not equal and above zero: {c:?}"
+        );
+        assert_eq!(
+            c.fallback_tokens, 0,
+            "owned counters at {at}: a token fell back to Redline: {c:?} first_decline {:?} load_sticky {:?}",
+            s.first_decline, s.load_sticky
+        );
+    }
+}
+
 fn argmax(v: &[f32]) -> u32 {
     v.iter()
         .enumerate()
         .max_by(|a, b| a.1.partial_cmp(b.1).unwrap())
         .unwrap()
         .0 as u32
+}
+
+/// Load side of N + 1 (when the card, not the native range, set N): it must be
+/// refused with the capacity message that names N, not with any error.
+fn refuse_past(hfq: &HfqFile, gpu: &mut Gpu, kv: Inkling2KvCodec, n: usize) {
+    let cfg = Inkling2Config::from_metadata_json(&hfq.metadata_json).expect("config");
+    let weights = Inkling2Weights::load(hfq, &cfg).expect("weights");
+    let mark = gpu.hip.slab_stats();
+    match upload(&weights, &cfg, gpu, n + 1, kv) {
+        Ok((gw, gs)) => {
+            gs.free_gpu(gpu);
+            gw.free_gpu(gpu);
+            panic!("load max_seq {} past the admitted {n} was accepted", n + 1);
+        }
+        Err(e) => {
+            slab_line(gpu, mark, n + 1);
+            eprintln!("cap: load max_seq {} refused: {e}", n + 1);
+            assert!(
+                e.contains(&format!("max_seq {} needs ", n + 1))
+                    && e.contains("MiB of KV state")
+                    && e.ends_with(&format!("this device admits max_seq <= {n}")),
+                "load max_seq {} was not refused with the capacity message naming {n}: {e}",
+                n + 1
+            );
+        }
+    }
 }
 
 #[test]
@@ -278,6 +417,8 @@ fn admitted_max_full_prompt() {
         .map(|s| s.parse().expect("INKLING2_CAP_DECODE"))
         .unwrap_or(64);
     assert!(steps >= 4, "INKLING2_CAP_DECODE below 4");
+    // Admit only: stop after the admitted load (no prefill, no decode), then the N + 1 refusal.
+    let admit_only = std::env::var("INKLING2_CAP_ADMIT_ONLY").as_deref() == Ok("1");
     let mib = |b: u64| b >> 20;
     let t_load = Instant::now();
     let hfq = HfqFile::open(std::path::Path::new(&art)).expect("open artifact");
@@ -287,17 +428,39 @@ fn admitted_max_full_prompt() {
     let kv = Inkling2KvCodec::from_kv_mode(std::env::var("INKLING2_KV").ok().as_deref())
         .expect("INKLING2_KV");
     let mut gpu = init_gpu();
+    let owned = owned_arm();
+    if owned {
+        assert!(
+            hip_bridge::registry::enabled(),
+            "the owned arm runs with the allocation registry enabled"
+        );
+        assert!(
+            std::env::var_os("HIPFIRE_LAB_INKLING2_OWNED_CORPUS").is_some(),
+            "the owned arm needs HIPFIRE_LAB_INKLING2_OWNED_CORPUS"
+        );
+    }
+    let expect: Option<usize> = std::env::var("INKLING2_CAP_EXPECT")
+        .ok()
+        .map(|s| s.parse().expect("INKLING2_CAP_EXPECT"));
     let peaks = Peaks::start();
     let free_init = free_mib(&gpu);
     // Cold load at the request; a refusal names the reachable N, which is
     // loaded instead (a few rows of pool drift between loads re-resolve).
     let mut req = want;
     let mut card_capped = false;
+    let mut oversized = false;
     let (gw, gs) = loop {
+        let mark = gpu.hip.slab_stats();
         match upload(&weights, &cfg, &mut gpu, req, kv) {
-            Ok(x) => break x,
+            Ok(x) => {
+                slab_line(&gpu, mark, req);
+                break x;
+            }
             Err(e) => {
                 eprintln!("cap: load max_seq {req} refused: {e}");
+                slab_line(&gpu, mark, req);
+                budget_line(req, &e);
+                oversized = true;
                 let n = reachable(&e);
                 assert!(
                     n >= steps + 4096 && n < req,
@@ -309,6 +472,16 @@ fn admitted_max_full_prompt() {
         }
     };
     let n = req;
+    if !oversized {
+        eprintln!("cap: oversized-request budget: none, request max_seq {want} admitted");
+    }
+    if let Some(x) = expect {
+        assert_eq!(
+            n, x,
+            "the admitted max_seq {n} differs from INKLING2_CAP_EXPECT {x}"
+        );
+        eprintln!("cap: INKLING2_CAP_EXPECT {x}: the admitted max_seq {n} matches");
+    }
     eprintln!(
         "cap: {} load max_seq {n} ADMITTED in {:.1}s ({} MiB KV state), free {free_init} MiB at init, {} MiB after the load; {}",
         gpu.arch,
@@ -317,6 +490,20 @@ fn admitted_max_full_prompt() {
         free_mib(&gpu),
         gw.summary.text()
     );
+    if admit_only {
+        eprintln!(
+            "cap: {} ADMITTED_MAX_SEQ {n} (admit only: no prefill, no decode)",
+            gpu.arch
+        );
+        gs.free_gpu(&mut gpu);
+        gw.free_gpu(&mut gpu);
+        gpu.drain_pool();
+        if card_capped {
+            refuse_past(&hfq, &mut gpu, kv, n);
+        }
+        peaks.finish();
+        return;
+    }
     let mut b = Inkling2Bundle {
         config: cfg,
         weights,
@@ -363,6 +550,10 @@ fn admitted_max_full_prompt() {
         forward_plain_ar_gpu(&mut b, &mut gpu, t, pos, &mut last)
             .unwrap_or_else(|e| panic!("decode at pos {pos} (max_seq {n}): {e}"));
         ms.push(ts.elapsed().as_secs_f64() * 1e3);
+        #[cfg(feature = "lab")]
+        if owned && pos == p - 1 {
+            owned_counters(&b, &format!("the first step (row {pos})"), 1, false);
+        }
         assert!(
             last.iter().all(|x| x.is_finite()),
             "non-finite logits at pos {pos}"
@@ -371,6 +562,15 @@ fn admitted_max_full_prompt() {
         gen.push(t);
     }
     let route = serve_stats(&b).and_then(|s| s.last_route);
+    #[cfg(feature = "lab")]
+    if owned {
+        owned_counters(&b, &format!("N - 1 (row {})", n - 1), ms.len(), true);
+        assert!(
+            matches!(route, Some(hipfire_arch_inkling2::ServeRoute::Owned)),
+            "the step at row {} did not run the owned route: {route:?}",
+            n - 1
+        );
+    }
     let mut steady = ms[2..].to_vec();
     steady.sort_by(|a, b| a.partial_cmp(b).unwrap());
     let pct = |q: f64| steady[((steady.len() - 1) as f64 * q).round() as usize];
@@ -403,7 +603,10 @@ fn admitted_max_full_prompt() {
     let e = forward_plain_ar_gpu(&mut b, &mut gpu, t, n, &mut last)
         .err()
         .unwrap_or_else(|| panic!("decode at pos {n} past max_seq {n} was accepted"));
-    assert!(e.contains("max_seq"), "refusal does not name max_seq: {e}");
+    assert!(
+        e.contains(&format!("pos {n} beyond max_seq {n}")),
+        "refusal is not the typed position refusal `pos {n} beyond max_seq {n}`: {e}"
+    );
     eprintln!("cap: pos {n} refused: {e}");
 
     // Unload as the product does: free the bundle, then return the pool and
@@ -411,18 +614,8 @@ fn admitted_max_full_prompt() {
     Box::new(b).free_gpu(&mut gpu);
     gpu.drain_pool();
     let free_end = free_mib(&gpu);
-    // Load side of N + 1 (when the card, not the native range, set N).
     if card_capped {
-        let cfg = Inkling2Config::from_metadata_json(&hfq.metadata_json).expect("config");
-        let weights = Inkling2Weights::load(&hfq, &cfg).expect("weights");
-        match upload(&weights, &cfg, &mut gpu, n + 1, kv) {
-            Ok((gw, gs)) => {
-                gs.free_gpu(&mut gpu);
-                gw.free_gpu(&mut gpu);
-                panic!("load max_seq {} past the admitted {n} was accepted", n + 1);
-            }
-            Err(e) => eprintln!("cap: load max_seq {} refused: {e}", n + 1),
-        }
+        refuse_past(&hfq, &mut gpu, kv, n);
     }
     let [proc_vram, dev_vram, dev_gtt, rss] = peaks.finish();
     eprintln!(
