@@ -43,6 +43,31 @@
 //! producer and the stale-line holder vary over WGPs; placement recorded from
 //! HW_ID1) and `il32` (partitions interleaved at 32 bytes, so every cache
 //! line has several writers on different WGPs).
+//!
+//! gfx1201 requalification (owned-program reopen) additions:
+//!
+//! * `--data-class rocr_pool|hip_malloc`: where the data operand lives. `rocr_pool` is the
+//!   historical probe (a ROCr device-pool allocation); `hip_malloc` allocates it as the Inkling
+//!   HIP ledger does (`hipMalloc`, default flags: `GpuPool::alloc` for the decode-arena path,
+//!   `hip.malloc(int8_mmq_x_needed(k, n))` for the A8 scratch path) and records the provenance
+//!   (pointer attributes, address range, VRAM/GTT deltas). Transport buffers (kernargs, IB,
+//!   result rows, placement keys, the independent node's `aux`) are always separate ROCr
+//!   allocations, never the data. The class is a field of the receipt identity.
+//! * The live stack is validated, not just recorded: a field that is blank, `absent`, or not
+//!   the KFD value is an error, except firmware a gfx12 kernel does not expose (`mec2`), which
+//!   is recorded as inapplicable after checking the sysfs file does not exist.
+//! * `--plan 'row:rung,rung;row:rung'` runs per-row rung lists in one invocation.
+//!   `--dry-plan` validates the stack, compiles the code object and prints the plan with no GPU
+//!   or HIP initialisation.
+//! * Row `pw_motif` (audit GFX12-WAR-AUDIT §4): chains of `MOTIF_REPS` motifs, no System between
+//!   motifs, on the A8 sidecar store shape (136 B `block_i8_128`, b64 stores, adjacent tokens on
+//!   different waves) with neighbour canaries sharing the first and last lines, rotated
+//!   producer/reader placement and one result row per motif:
+//!   canary; RAW; read(e-1, delayed, checked); X; produce(e); RAW; consume(e, checked).
+//!   `X` is the rung under test (`none` is plant (i): FUTURE required).
+//!   `pw_motif_plant_raw` keeps X but replaces the downstream RAW by a bare wait behind a warm
+//!   read (plant ii: OLD required); `pw_motif_plant_epoch` and `raw_vmem_plant_epoch` write one
+//!   wrong word with synchronization intact (plant iii: OTHER required, never a cache control).
 use std::collections::BTreeMap;
 use std::ffi::c_void;
 use std::io::Write as _;
@@ -51,6 +76,9 @@ use std::process::Command;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use hip_bridge::{DeviceBuffer, HipRuntime};
+use railgun::g4::G4HostIdentity;
+use rdna_compute::pool::GpuPool;
 use redline_rocr::packet::PacketImage;
 use redline_rocr::{
     load_symbols, CompletionSignal, Executable, Gfx10Pm4CommandBuffer, Gfx12Pm4CommandBuffer,
@@ -68,7 +96,7 @@ fn err<E: std::fmt::Display>(x: E) -> String {
 
 const HIP_SOURCE: &str = include_str!("g4_probe.hip");
 const WG: u32 = 256;
-const SLOTS: usize = 8;
+const SLOTS: usize = 16;
 const KA_STRIDE: usize = 256;
 const FIRST_WRITER: u32 = 1;
 const RECORD_KEYS: u32 = 2;
@@ -79,6 +107,29 @@ const FUTURE: usize = 2;
 const FIRSTV: usize = 3;
 const OTHER: usize = 4;
 const CHECKED: usize = 5;
+const CANARY_BAD: usize = 8;
+const CANARY_CHECKED: usize = 9;
+// A8 motif geometry (g4_probe.hip `MCL`/`MCH`/`BLK`, `struct M`).
+const MCL: u32 = 12;
+const MCH: u32 = 32;
+const BLK: u32 = 34;
+const MOTIF_REPS: u32 = 8;
+const MOTIF_DELAY: u32 = 4;
+/// (tokens, 256-column groups). The real decode launch of `ffn_situ_grouped_rotate_i8_gfx1201`
+/// is (8, 5): 80 blocks of 136 B = 10880 B (ledger kernarg: total_slots 8, phys_n 1280). The two
+/// larger cells keep the store shape and add blocks.
+const MOTIF_CELLS: [(u32, u32); 3] = [(8, 5), (64, 5), (512, 5)];
+const M_CLASSIFY: u32 = 1;
+const M_RECORD: u32 = 2;
+const M_PLANT: u32 = 4;
+/// Trials of a plant row (the plants must fail, so they need no 2^20 budget).
+const PLANT_TRIALS: u64 = 16384;
+/// The A8 scratch as `ScratchState::reserve_int8_mmq_down(k, n)` sizes it:
+/// `ceil(k / 128) * n * 136` bytes (`scratch.rs int8_mmq_x_needed`). n is the smallest that holds
+/// the largest motif cell (512 tokens, 5 groups) plus its canaries.
+const A8_K: usize = 1280;
+const A8_N: usize = 520;
+const A8_BYTES: usize = A8_K.div_ceil(128) * A8_N * 136;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Family {
@@ -153,6 +204,14 @@ enum Row {
     Waw,
     WarPreWriter,
     PreWriterAfterBarrier,
+    /// Audit §4 row falsifier on the A8 sidecar store shape, repeated motifs.
+    PwMotif,
+    /// `PwMotif`, downstream RAW reduced to a bare wait behind a warm read (plant ii).
+    PwMotifPlantRaw,
+    /// `PwMotif` with one wrong epoch word, synchronization intact (plant iii).
+    PwMotifPlantEpoch,
+    /// `RawVmem` with one wrong epoch word, synchronization intact (checker plant).
+    RawVmemPlantEpoch,
 }
 
 impl Row {
@@ -164,6 +223,10 @@ impl Row {
             "waw" => Self::Waw,
             "war_pre_writer" => Self::WarPreWriter,
             "pre_writer_after_barrier" => Self::PreWriterAfterBarrier,
+            "pw_motif" => Self::PwMotif,
+            "pw_motif_plant_raw" => Self::PwMotifPlantRaw,
+            "pw_motif_plant_epoch" => Self::PwMotifPlantEpoch,
+            "raw_vmem_plant_epoch" => Self::RawVmemPlantEpoch,
             _ => return Err(format!("unknown row {s}")),
         })
     }
@@ -176,6 +239,10 @@ impl Row {
             Self::Waw => "waw",
             Self::WarPreWriter => "war_pre_writer",
             Self::PreWriterAfterBarrier => "pre_writer_after_barrier",
+            Self::PwMotif => "pw_motif",
+            Self::PwMotifPlantRaw => "pw_motif_plant_raw",
+            Self::PwMotifPlantEpoch => "pw_motif_plant_epoch",
+            Self::RawVmemPlantEpoch => "raw_vmem_plant_epoch",
         }
     }
 
@@ -189,16 +256,60 @@ impl Row {
             Self::PreWriterAfterBarrier => {
                 "sys; read_v(checked); sys; indep; RUNG; produce; RAW; consume_v"
             }
+            Self::PwMotif => {
+                "chain(sys; 8 x [wait; canary; RAW; read_a8(e-1, checked, delay); RUNG; produce_a8(e); RAW; consume_a8(e, checked)])"
+            }
+            Self::PwMotifPlantRaw => {
+                "chain(sys; 8 x [wait; canary; RAW; read_a8(e-1, checked, delay); RUNG; read_a8(warm); wait; produce_a8(e); wait; consume_a8(e, checked)])"
+            }
+            Self::PwMotifPlantEpoch => {
+                "chain(sys; 8 x [wait; canary; RAW; read_a8(e-1, checked, delay); RUNG; produce_a8(e, one wrong word); RAW; consume_a8(e, checked)])"
+            }
+            Self::RawVmemPlantEpoch => {
+                "sys; read_v(warm); wait; produce(one wrong word); RUNG; consume_v"
+            }
         }
     }
 
     /// Which counters make a trial stale for this row.
     fn stale_slots(self) -> &'static [usize] {
         match self {
-            Self::RawVmem | Self::RawSmem => &[OLD, FIRSTV, OTHER],
+            Self::RawVmem | Self::RawSmem | Self::RawVmemPlantEpoch => &[OLD, FIRSTV, OTHER],
             Self::War => &[FUTURE, OTHER],
             Self::Waw => &[FIRSTV, OLD, OTHER],
             Self::WarPreWriter | Self::PreWriterAfterBarrier => &[OLD, FUTURE, FIRSTV, OTHER],
+            Self::PwMotif | Self::PwMotifPlantRaw | Self::PwMotifPlantEpoch => {
+                &[OLD, FUTURE, FIRSTV, OTHER, CANARY_BAD]
+            }
+        }
+    }
+
+    fn is_motif(self) -> bool {
+        matches!(
+            self,
+            Self::PwMotif | Self::PwMotifPlantRaw | Self::PwMotifPlantEpoch
+        )
+    }
+
+    fn is_plant(self) -> bool {
+        matches!(
+            self,
+            Self::PwMotifPlantRaw | Self::PwMotifPlantEpoch | Self::RawVmemPlantEpoch
+        )
+    }
+
+    /// Dispatches per trial (per motif for the motif rows).
+    fn dispatches_per_trial(self) -> u32 {
+        match self {
+            Self::War => 2,
+            Self::RawVmem
+            | Self::RawSmem
+            | Self::Waw
+            | Self::WarPreWriter
+            | Self::RawVmemPlantEpoch => 3,
+            Self::PreWriterAfterBarrier => 4,
+            Self::PwMotif | Self::PwMotifPlantEpoch => 5,
+            Self::PwMotifPlantRaw => 6,
         }
     }
 }
@@ -212,9 +323,16 @@ struct Kernels {
     read_s: Kernel,
     consume_s: Kernel,
     indep: Kernel,
+    produce_plant: Kernel,
+    m_init: Kernel,
+    m_canary: Kernel,
+    m_read: Kernel,
+    m_consume: Kernel,
+    m_produce: Kernel,
 }
 
 impl Kernels {
+    /// The eight single-hop kernels (the soak's set; the motif kernels take `M`, not `P`).
     fn all(&self) -> [(&'static str, &Kernel); 8] {
         [
             ("g4_zero", &self.zero),
@@ -270,6 +388,68 @@ impl Params {
         }
         b
     }
+}
+
+/// The by-value kernel argument of the motif kernels (`M` in g4_probe.hip), 80 bytes.
+#[derive(Clone, Copy, Default)]
+struct MParams {
+    data: u64,
+    result: u64,
+    keys: u64,
+    nblk: u32,
+    ntok: u32,
+    groups: u32,
+    epoch: u32,
+    rot: u32,
+    rrot: u32,
+    flags: u32,
+    delay: u32,
+    nrd: u32,
+    total: u32,
+    cover: u32,
+}
+
+impl MParams {
+    fn bytes(&self) -> [u8; 80] {
+        let mut b = [0u8; 80];
+        b[0..8].copy_from_slice(&self.data.to_le_bytes());
+        b[8..16].copy_from_slice(&self.result.to_le_bytes());
+        b[16..24].copy_from_slice(&self.keys.to_le_bytes());
+        // [24..32] spare pointer and [76..80] pad stay zero.
+        for (k, v) in [
+            self.nblk,
+            self.ntok,
+            self.groups,
+            self.epoch,
+            self.rot,
+            self.rrot,
+            self.flags,
+            self.delay,
+            self.nrd,
+            self.total,
+            self.cover,
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            b[32 + 4 * k..36 + 4 * k].copy_from_slice(&v.to_le_bytes());
+        }
+        b
+    }
+}
+
+/// What a motif kernarg slot is patched with per batch.
+#[derive(Clone, Copy)]
+enum MRole {
+    Fixed,
+    Init,
+    Motif(u32),
+}
+
+#[derive(Clone, Copy)]
+enum MArg {
+    P(Params),
+    M(MParams),
 }
 
 /// One arch's command encoder.
@@ -337,6 +517,22 @@ impl Cmd {
         }
     }
 
+    /// `dispatch` with an explicit workgroup size (the A8 writer is one wave per group).
+    fn dispatch_wg(
+        &mut self,
+        kernel: &Kernel,
+        workgroups: u32,
+        wg: u32,
+        kernarg: *mut c_void,
+    ) -> R<()> {
+        let geometry =
+            LaunchGeometry::new([workgroups * wg, 1, 1], [wg as u16, 1, 1]).map_err(err)?;
+        match self {
+            Self::G12(c) => c.dispatch(kernel, geometry, 0, kernarg).map_err(err),
+            Self::G11(c) => c.dispatch(kernel, geometry, 0, kernarg).map_err(err),
+        }
+    }
+
     fn bytes(&self) -> Vec<u8> {
         match self {
             Self::G12(c) => c.as_bytes(),
@@ -367,6 +563,10 @@ struct Args {
     diag_trials: u64,
     nwg: u32,
     stop_on_stale: bool,
+    plan: Vec<(Row, Vec<Rung>)>,
+    data_class: DataClass,
+    plant_trials: u64,
+    dry_plan: bool,
 }
 
 fn parse_args() -> R<Args> {
@@ -385,6 +585,10 @@ fn parse_args() -> R<Args> {
         diag_trials: 16384,
         nwg: 128,
         stop_on_stale: true,
+        plan: vec![],
+        data_class: DataClass::RocrPool,
+        plant_trials: PLANT_TRIALS,
+        dry_plan: false,
     };
     let argv: Vec<String> = std::env::args().skip(1).collect();
     let mut i = 0;
@@ -425,6 +629,14 @@ fn parse_args() -> R<Args> {
                 i += 1;
                 continue;
             }
+            "--plan" => a.plan = parse_plan(&v)?,
+            "--data-class" => a.data_class = DataClass::parse(&v)?,
+            "--plant-trials" => a.plant_trials = v.parse().map_err(err)?,
+            "--dry-plan" => {
+                a.dry_plan = true;
+                i += 1;
+                continue;
+            }
             _ => return Err(format!("unknown argument {k}")),
         }
         i += 2;
@@ -432,8 +644,14 @@ fn parse_args() -> R<Args> {
     if a.out.as_os_str().is_empty() || a.arch.is_empty() || a.bus.is_empty() {
         return Err("--out, --arch and --bus are required".into());
     }
-    if a.rows.is_empty() || a.rungs.is_empty() {
-        return Err("--rows and --rungs are required".into());
+    if a.plan.is_empty() {
+        if a.rows.is_empty() || a.rungs.is_empty() {
+            return Err("--plan, or --rows and --rungs, are required".into());
+        }
+        let plan = a.rows.iter().map(|&r| (r, a.rungs.clone())).collect();
+        a.plan = plan;
+    } else if !a.rows.is_empty() || !a.rungs.is_empty() {
+        return Err("--plan excludes --rows/--rungs".into());
     }
     Ok(a)
 }
@@ -463,6 +681,448 @@ fn kfd_uuid(bus: &str) -> R<Option<String>> {
         }
     }
     Ok(None)
+}
+
+/// Where the data operand lives (see the module docs).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DataClass {
+    RocrPool,
+    HipMalloc,
+}
+
+impl DataClass {
+    fn parse(s: &str) -> R<Self> {
+        match s {
+            "rocr_pool" => Ok(Self::RocrPool),
+            "hip_malloc" => Ok(Self::HipMalloc),
+            _ => Err(format!("unknown data class {s} (rocr_pool|hip_malloc)")),
+        }
+    }
+
+    fn name(self) -> &'static str {
+        match self {
+            Self::RocrPool => "rocr_pool",
+            Self::HipMalloc => "hip_malloc",
+        }
+    }
+}
+
+/// `row:rung,rung;row:rung`
+fn parse_plan(s: &str) -> R<Vec<(Row, Vec<Rung>)>> {
+    let mut plan = Vec::new();
+    for part in s.split(';').filter(|p| !p.trim().is_empty()) {
+        let (row, rungs) = part
+            .split_once(':')
+            .ok_or_else(|| format!("plan entry {part}: expected row:rung[,rung]"))?;
+        let row = Row::parse(row.trim())?;
+        let rungs = rungs
+            .split(',')
+            .map(|r| Rung::parse(r.trim()))
+            .collect::<R<Vec<_>>>()?;
+        if plan.iter().any(|(r, _)| *r == row) {
+            return Err(format!("plan names row {} twice", row.name()));
+        }
+        plan.push((row, rungs));
+    }
+    if plan.is_empty() {
+        return Err("empty --plan".into());
+    }
+    Ok(plan)
+}
+
+fn sysfs(path: &str) -> R<String> {
+    std::fs::read_to_string(path)
+        .map(|s| s.trim().to_owned())
+        .map_err(|e| format!("{path}: {e}"))
+}
+
+fn sysfs_u64(path: &str) -> R<u64> {
+    sysfs(path)?.parse().map_err(|e| format!("{path}: {e}"))
+}
+
+/// Numeric KFD topology properties of the node at `bus`, plus its `gpu_id`.
+fn kfd_node_props(bus: &str) -> R<BTreeMap<String, u64>> {
+    let (dom, rest) = bus.split_once(':').ok_or("bus")?;
+    let parts: Vec<&str> = rest.split([':', '.']).collect();
+    let domain = u64::from_str_radix(dom, 16).map_err(err)?;
+    let b = u64::from_str_radix(parts[0], 16).map_err(err)?;
+    let d = u64::from_str_radix(parts[1], 16).map_err(err)?;
+    let f = u64::from_str_radix(parts[2], 16).map_err(err)?;
+    let location = (b << 8) | (d << 3) | f;
+    for entry in std::fs::read_dir("/sys/class/kfd/kfd/topology/nodes").map_err(err)? {
+        let node = entry.map_err(err)?.path();
+        let props = std::fs::read_to_string(node.join("properties")).unwrap_or_default();
+        let mut map: BTreeMap<String, u64> = props
+            .lines()
+            .filter_map(|l| {
+                let (k, v) = l.split_once(' ')?;
+                Some((k.to_owned(), v.trim().parse().ok()?))
+            })
+            .collect();
+        if map.get("location_id") == Some(&location) && map.get("domain") == Some(&domain) {
+            let gpu_id = sysfs(&node.join("gpu_id").display().to_string())?;
+            map.insert("gpu_id".into(), gpu_id.parse().map_err(err)?);
+            return Ok(map);
+        }
+    }
+    Err(format!("no KFD node at {bus}"))
+}
+
+const FW_NAMES: [&str; 8] = ["me", "mec", "mec2", "pfp", "rlc", "mes", "mes_kiq", "imu"];
+const PARAM_NAMES: [&str; 5] = [
+    "mes",
+    "sched_policy",
+    "hws_max_conc_proc",
+    "cwsr_enable",
+    "mcbp",
+];
+const ENV_NAMES: [&str; 4] = [
+    "GPU_MAX_HW_QUEUES",
+    "HSA_ENABLE_SDMA",
+    "HSA_CU_MASK",
+    "HSA_ENABLE_INTERRUPT",
+];
+/// Firmware a gfx12 kernel does not expose (single MEC); only accepted when the sysfs file does
+/// not exist, and recorded as inapplicable.
+const GFX12_FW_INAPPLICABLE: [&str; 1] = ["mec2"];
+
+/// A missing stack field is an error, not a blank: every identity string is non-empty and not
+/// `absent`, the PCI ids are hex, the KFD id equals the one read from the topology, all eight
+/// firmware / five amdgpu parameters / four queue environment keys are present.
+fn validate_stack(
+    stack: &G4HostIdentity,
+    arch: &str,
+    family: Family,
+    kfd: &Option<String>,
+) -> R<Value> {
+    let mut problems: Vec<String> = Vec::new();
+    let mut inapplicable = Vec::new();
+    for (k, v) in [
+        ("arch", &stack.arch),
+        ("kfd_unique_id", &stack.kfd_unique_id),
+        ("bus", &stack.bus),
+        ("pci_device", &stack.pci_device),
+        ("pci_revision", &stack.pci_revision),
+        ("pci_subsystem_device", &stack.pci_subsystem_device),
+        ("kernel", &stack.kernel),
+        ("amdgpu_module_version", &stack.amdgpu_module_version),
+        ("rocm_version", &stack.rocm_version),
+    ] {
+        if v.is_empty() || v == "absent" {
+            problems.push(format!("{k} is blank"));
+        }
+    }
+    for (k, v) in [
+        ("pci_device", &stack.pci_device),
+        ("pci_revision", &stack.pci_revision),
+        ("pci_subsystem_device", &stack.pci_subsystem_device),
+    ] {
+        if !v.starts_with("0x") {
+            problems.push(format!("{k} {v} is not a hex id"));
+        }
+    }
+    if stack.arch != arch {
+        problems.push(format!("arch {} != {arch}", stack.arch));
+    }
+    if kfd.as_deref() != Some(stack.kfd_unique_id.as_str()) {
+        problems.push(format!(
+            "KFD unique id {kfd:?} != sysfs {}",
+            stack.kfd_unique_id
+        ));
+    }
+    if stack.firmware.len() != FW_NAMES.len() {
+        problems.push(format!("{} firmware entries", stack.firmware.len()));
+    }
+    for n in FW_NAMES {
+        match stack.firmware.get(n).map(String::as_str) {
+            None => problems.push(format!("firmware {n} missing")),
+            Some("absent") => {
+                let file = format!(
+                    "/sys/bus/pci/devices/{}/fw_version/{n}_fw_version",
+                    stack.bus
+                );
+                if family == Family::Gfx12
+                    && GFX12_FW_INAPPLICABLE.contains(&n)
+                    && !Path::new(&file).exists()
+                {
+                    inapplicable.push(format!(
+                        "firmware.{n}: {file} does not exist on this kernel"
+                    ));
+                } else {
+                    problems.push(format!("firmware {n} absent or unreadable"));
+                }
+            }
+            Some(v) if !v.starts_with("0x") => problems.push(format!("firmware {n} = {v}")),
+            Some(_) => {}
+        }
+    }
+    if stack.amdgpu_params.len() != PARAM_NAMES.len() {
+        problems.push(format!("{} amdgpu params", stack.amdgpu_params.len()));
+    }
+    for n in PARAM_NAMES {
+        match stack.amdgpu_params.get(n).map(String::as_str) {
+            None | Some("absent") | Some("") => problems.push(format!("amdgpu param {n} missing")),
+            Some(_) => {}
+        }
+    }
+    if stack.queue_env.len() != ENV_NAMES.len() {
+        problems.push(format!("{} queue env entries", stack.queue_env.len()));
+    }
+    for n in ENV_NAMES {
+        if !stack.queue_env.contains_key(n) {
+            problems.push(format!("queue env {n} missing"));
+        }
+    }
+    if problems.is_empty() {
+        Ok(json!({"complete": true, "inapplicable": inapplicable}))
+    } else {
+        Err(format!("live stack incomplete: {}", problems.join("; ")))
+    }
+}
+
+/// Identity beyond `G4HostIdentity`: PCI vendor/subsystem vendor, memory sizes, performance level,
+/// PCIe link, KFD topology node. Any unreadable field is an error.
+fn stack_extra(bus: &str) -> R<Value> {
+    let d = format!("/sys/bus/pci/devices/{bus}");
+    Ok(json!({
+        "pci_vendor": sysfs(&format!("{d}/vendor"))?,
+        "pci_subsystem_vendor": sysfs(&format!("{d}/subsystem_vendor"))?,
+        "mem_info_vram_total": sysfs_u64(&format!("{d}/mem_info_vram_total"))?,
+        "mem_info_vis_vram_total": sysfs_u64(&format!("{d}/mem_info_vis_vram_total"))?,
+        "mem_info_gtt_total": sysfs_u64(&format!("{d}/mem_info_gtt_total"))?,
+        "power_dpm_force_performance_level": sysfs(&format!("{d}/power_dpm_force_performance_level"))?,
+        "link": {
+            "current_width": sysfs(&format!("{d}/current_link_width"))?,
+            "current_speed": sysfs(&format!("{d}/current_link_speed"))?,
+            "max_width": sysfs(&format!("{d}/max_link_width"))?,
+            "max_speed": sysfs(&format!("{d}/max_link_speed"))?,
+        },
+        "kfd_node": kfd_node_props(bus)?,
+    }))
+}
+
+fn herr(e: hip_bridge::HipError) -> String {
+    format!("{e:?}")
+}
+
+fn mem_used(bus: &str) -> R<(u64, u64)> {
+    let d = format!("/sys/bus/pci/devices/{bus}");
+    Ok((
+        sysfs_u64(&format!("{d}/mem_info_vram_used"))?,
+        sysfs_u64(&format!("{d}/mem_info_gtt_used"))?,
+    ))
+}
+
+/// The `hip_malloc` data class: the HIP runtime, its two allocations (arena path and A8 scratch
+/// path) and their provenance.
+struct HipData {
+    hip: HipRuntime,
+    arena: DeviceBuffer,
+    a8: DeviceBuffer,
+    provenance: Value,
+}
+
+impl HipData {
+    /// Allocate exactly as the Inkling HIP ledger does: the decode arena is one
+    /// `Gpu::alloc_tensor` (`GpuPool::alloc` -> `HipRuntime::malloc`, `decode_step.rs`
+    /// `DecodeArena::new`); the A8 scratch is `grow_scratch_buffer` -> `hip.malloc(needed)`
+    /// (`scratch.rs`). Both are `hipMalloc` with default flags. Bound to the one visible device.
+    fn allocate(bus: &str, arena_bytes: usize) -> R<Self> {
+        let hip = HipRuntime::load().map_err(herr)?;
+        let count = hip.device_count().map_err(herr)?;
+        if count != 1 {
+            return Err(format!("HIP sees {count} devices, expected exactly 1"));
+        }
+        hip.set_device(0).map_err(herr)?;
+        let hip_bus = hip.device_pci_bus_id(0).map_err(herr)?;
+        if !hip_bus.eq_ignore_ascii_case(bus) {
+            return Err(format!("HIP device 0 is {hip_bus}, expected {bus}"));
+        }
+        let (vmaj, vmin) = hip.runtime_version().map_err(herr)?;
+        let mut pool = GpuPool::new();
+        let before = mem_used(bus)?;
+        let arena = pool.alloc(&hip, arena_bytes).map_err(herr)?;
+        let mid = mem_used(bus)?;
+        let a8 = hip.malloc(A8_BYTES).map_err(herr)?;
+        let after = mem_used(bus)?;
+        let describe = |role: &str,
+                        path: &str,
+                        requested: usize,
+                        buf: &DeviceBuffer,
+                        from: (u64, u64),
+                        to: (u64, u64)|
+         -> R<Value> {
+            let attr = hip.pointer_get_attributes(buf).map_err(herr)?;
+            let (base, size) = hip.mem_get_address_range(buf.as_ptr()).map_err(herr)?;
+            let addr = buf.as_ptr() as usize;
+            let vram_delta = to.0 as i64 - from.0 as i64;
+            let gtt_delta = to.1 as i64 - from.1 as i64;
+            let mut bad = Vec::new();
+            // What the kernels need is 16-byte alignment; the cache-line phase is whatever the
+            // allocator returned, which is recorded below, not normalised.
+            if addr % 16 != 0 {
+                bad.push(format!("base {addr:#x} not 16-byte aligned"));
+            }
+            if base != buf.as_ptr() || size < requested {
+                bad.push(format!(
+                    "address range {:#x}+{size} does not start at the allocation / hold {requested}",
+                    base as usize
+                ));
+            }
+            if attr.is_managed != 0 {
+                bad.push("pointer is managed memory".into());
+            }
+            if !attr.host_pointer.is_null() {
+                bad.push("pointer has a host mapping".into());
+            }
+            if attr.device != 0 {
+                bad.push(format!("pointer device {}", attr.device));
+            }
+            // Device-local evidence: the GTT must not grow by the allocation, and VRAM must grow by
+            // it. ROCr serves requests under 2 MiB from 2 MiB buffers it may already hold, so a
+            // small allocation may grow VRAM by less (never negative, never into GTT).
+            let small = requested < (2 << 20);
+            let vram_ok = vram_delta >= requested as i64 || (small && vram_delta >= 0);
+            if !vram_ok || gtt_delta >= requested as i64 {
+                bad.push(format!(
+                    "not device-local: VRAM used +{vram_delta}, GTT used +{gtt_delta}, requested {requested}"
+                ));
+            }
+            if !bad.is_empty() {
+                return Err(format!("{role}: {}", bad.join("; ")));
+            }
+            let mem_type = match attr.mem_type {
+                0 => "unregistered",
+                1 => "host",
+                2 => "device",
+                3 => "managed",
+                10 => "array",
+                11 => "unified",
+                _ => "unknown",
+            };
+            Ok(json!({
+                "role": role, "allocator_path": path, "requested_bytes": requested,
+                "base": format!("{addr:#x}"), "align_mod_4096": addr % 4096, "align_mod_128": addr % 128,
+                "suballocated_in_existing_bo": vram_delta < requested as i64,
+                "address_range": {"base": format!("{:#x}", base as usize), "bytes": size},
+                "pointer_attributes": {
+                    "mem_type": attr.mem_type, "mem_type_name": mem_type, "device": attr.device,
+                    "is_managed": attr.is_managed, "allocation_flags": attr.allocation_flags,
+                    "host_pointer_null": attr.host_pointer.is_null(),
+                },
+                "sysfs_delta_bytes": {"vram_used": vram_delta, "gtt_used": gtt_delta},
+            }))
+        };
+        let allocations = vec![
+            describe(
+                "arena_equivalent",
+                "rdna_compute::pool::GpuPool::alloc -> HipRuntime::malloc (hipMalloc, default flags); the Gpu::alloc_tensor path of DecodeArena::new",
+                arena_bytes,
+                &arena,
+                before,
+                mid,
+            )?,
+            describe(
+                "a8_scratch_equivalent",
+                "HipRuntime::malloc(ceil(k/128) * n * 136) (hipMalloc, default flags); the ScratchState::reserve_int8_mmq_down -> grow_scratch_buffer path",
+                A8_BYTES,
+                &a8,
+                mid,
+                after,
+            )?,
+        ];
+        let provenance = json!({
+            "class": "hip_malloc",
+            "api": "hipMalloc, default flags, device-local VRAM on the one visible device",
+            "hip_runtime": {"major": vmaj, "minor": vmin, "device_pci_bus_id": hip_bus},
+            "a8_scratch": {"k": A8_K, "n": A8_N, "bytes": A8_BYTES},
+            "allocations": allocations,
+            "sources": [
+                "crates/hipfire-arch-inkling2/src/decode_step.rs DecodeArena::new (alloc_tensor)",
+                "crates/rdna-compute/src/pool.rs GpuPool::alloc",
+                "crates/rdna-compute/src/scratch.rs grow_scratch_buffer, int8_mmq_x_needed",
+                "crates/hip-bridge/src/ffi.rs HipRuntime::malloc",
+            ],
+        });
+        Ok(Self {
+            hip,
+            arena,
+            a8,
+            provenance,
+        })
+    }
+
+    fn release(self) -> R<()> {
+        self.hip.free(self.arena).map_err(herr)?;
+        self.hip.free(self.a8).map_err(herr)
+    }
+}
+
+/// One measured cell of a row.
+#[derive(Clone, Copy)]
+enum CellSpec {
+    Base { footprint: u64, layout: u32 },
+    Motif { ntok: u32, groups: u32 },
+}
+
+fn row_cells(args: &Args, row: Row) -> Vec<CellSpec> {
+    if row.is_motif() {
+        return MOTIF_CELLS
+            .iter()
+            .map(|&(ntok, groups)| CellSpec::Motif { ntok, groups })
+            .collect();
+    }
+    let mut cells = Vec::new();
+    for &footprint in &args.footprints {
+        for &layout in &args.layouts {
+            cells.push(CellSpec::Base { footprint, layout });
+        }
+    }
+    cells
+}
+
+fn row_trials(args: &Args, row: Row) -> u64 {
+    if row.is_plant() {
+        args.plant_trials
+    } else {
+        args.trials
+    }
+}
+
+fn per_cell_quota(args: &Args, row: Row, cells: usize) -> u64 {
+    row_trials(args, row)
+        .div_ceil(cells as u64)
+        .div_ceil(args.per_ib as u64)
+        * args.per_ib as u64
+}
+
+/// The rung's normalized packet dwords (no addresses).
+fn rung_dwords(family: Family, rung: Rung) -> Vec<u32> {
+    let mut c = Cmd::new(family);
+    c.rung(rung);
+    c.bytes()
+        .chunks_exact(4)
+        .map(|d| u32::from_le_bytes(d.try_into().unwrap()))
+        .collect()
+}
+
+fn hex_dwords(d: &[u32]) -> Vec<String> {
+    d.iter().map(|x| format!("{x:08x}")).collect()
+}
+
+/// The X pair of the motif row: wait + InterNode vs wait + System must differ only in the last
+/// GCR dword (the audit's "change only the last GCR dword").
+fn x_pair_check(family: Family) -> Value {
+    let a = rung_dwords(family, Rung::WaitInterNode);
+    let b = rung_dwords(family, Rung::WaitSystem);
+    let differing: Vec<usize> = (0..a.len().min(b.len()))
+        .filter(|&i| a[i] != b[i])
+        .collect();
+    let only_last = a.len() == b.len() && differing == [a.len() - 1];
+    json!({
+        "wait_inter_node": hex_dwords(&a), "wait_system": hex_dwords(&b),
+        "differing_dword_indices": differing, "only_last_dword_differs": only_last,
+    })
 }
 
 fn sha256_hex(bytes: &[u8]) -> String {
@@ -516,7 +1176,10 @@ struct Gpu {
     completion: CompletionSignal,
     host_pool: KernargPool,
     kernels: Kernels,
-    data: KernargBuffer,
+    data_addr: u64,
+    motif_addr: u64,
+    _data_owner: Option<KernargBuffer>,
+    _hip: Option<HipData>,
     aux: KernargBuffer,
     result: KernargBuffer,
     keys: KernargBuffer,
@@ -561,7 +1224,7 @@ impl Gpu {
 
     fn base(&self, n: u32, cover: u32, layout: u32) -> Params {
         Params {
-            data: self.data.address() as u64,
+            data: self.data_addr,
             result: self.result.address() as u64,
             keys: 0,
             aux: self.aux.address() as u64,
@@ -617,15 +1280,20 @@ impl Gpu {
             let tr = Some(t);
             sys(&mut cmd);
             match row {
-                Row::RawVmem | Row::RawSmem => {
-                    let (warm, consume) = if row == Row::RawVmem {
-                        (&k.read_v, &k.consume_v)
-                    } else {
+                Row::RawVmem | Row::RawSmem | Row::RawVmemPlantEpoch => {
+                    let (warm, consume) = if row == Row::RawSmem {
                         (&k.read_s, &k.consume_s)
+                    } else {
+                        (&k.read_v, &k.consume_v)
+                    };
+                    let produce = if row == Row::RawVmemPlantEpoch {
+                        &k.produce_plant
+                    } else {
+                        &k.produce
                     };
                     push(&mut cmd, warm, self.nwg, tr, p)?;
                     cmd.wait();
-                    push(&mut cmd, &k.produce, self.nwg, tr, p)?;
+                    push(&mut cmd, produce, self.nwg, tr, p)?;
                     cmd.rung(rung);
                     push(&mut cmd, consume, self.nwg, tr, p)?;
                 }
@@ -695,6 +1363,9 @@ impl Gpu {
                     cmd.raw_default(family);
                     push(&mut cmd, &k.consume_v, self.nwg, tr, p)?;
                 }
+                Row::PwMotif | Row::PwMotifPlantRaw | Row::PwMotifPlantEpoch => {
+                    return Err(format!("{} is built by build_motif", row.name()));
+                }
             }
         }
         cmd.wait();
@@ -733,6 +1404,165 @@ impl Gpu {
         (0..count)
             .map(|i| unsafe { std::ptr::read_volatile(bytes.as_ptr().add(4 * i).cast::<u32>()) })
             .collect()
+    }
+
+    fn mbase(&self, ntok: u32, groups: u32) -> MParams {
+        let nblk = 2 * groups * ntok;
+        let total = MCL + BLK * nblk + MCH;
+        // ≤L1-sized regions: every reader workgroup reads the whole region (every WGP holds every
+        // stale line); larger: one slice per workgroup.
+        let cover = if (total as u64) * 4 <= (128 << 10) {
+            total
+        } else {
+            total.div_ceil(4).div_ceil(self.nwg) * 4
+        };
+        MParams {
+            data: self.motif_addr,
+            result: self.result.address() as u64,
+            keys: 0,
+            nblk,
+            ntok,
+            groups,
+            epoch: 0,
+            rot: 0,
+            rrot: 0,
+            flags: 0,
+            delay: 0,
+            nrd: self.nwg,
+            total,
+            cover,
+        }
+    }
+
+    /// The IB of one motif batch: zero the counter rows and the placement keys, re-init the hot
+    /// region to `epoch0 - 1`, then `per_ib / MOTIF_REPS` chains (one System each) of
+    /// `MOTIF_REPS` motifs of `row` with `x` as the disputed boundary.
+    fn build_motif(
+        &self,
+        row: Row,
+        x: Rung,
+        ntok: u32,
+        groups: u32,
+        kernargs: &mut KernargBuffer,
+    ) -> R<(Cmd, Vec<(usize, MRole, MArg)>)> {
+        if self.per_ib % MOTIF_REPS != 0 {
+            return Err(format!("--per-ib must be a multiple of {MOTIF_REPS}"));
+        }
+        let family = self.family;
+        let mut cmd = Cmd::new(family);
+        let k = &self.kernels;
+        let base = kernargs.address() as usize;
+        let mut slots: Vec<(usize, MRole, MArg)> = Vec::new();
+        let mut push =
+            |cmd: &mut Cmd, kernel: &Kernel, wgs: u32, wg: u32, role: MRole, a: MArg| -> R<()> {
+                let offset = slots.len() * KA_STRIDE;
+                slots.push((offset, role, a));
+                cmd.dispatch_wg(kernel, wgs, wg, (base + offset) as *mut c_void)
+            };
+        let nrd = self.nwg;
+        let nw = ntok * groups;
+        cmd.rung(Rung::WaitSystem);
+        let mut zero = self.base(self.per_ib * SLOTS as u32, 0, 0);
+        zero.data = 0;
+        push(&mut cmd, &k.zero, nrd, WG, MRole::Fixed, MArg::P(zero))?;
+        let mut zero_keys = self.base(3 * nrd, 0, 0);
+        zero_keys.data = 0;
+        zero_keys.result = self.keys.address() as u64;
+        push(&mut cmd, &k.zero, nrd, WG, MRole::Fixed, MArg::P(zero_keys))?;
+        push(
+            &mut cmd,
+            &k.m_init,
+            nrd,
+            WG,
+            MRole::Init,
+            MArg::M(self.mbase(ntok, groups)),
+        )?; // epoch0 - 1
+        for chain in 0..self.per_ib / MOTIF_REPS {
+            cmd.rung(Rung::WaitSystem);
+            for r in 0..MOTIF_REPS {
+                let t = chain * MOTIF_REPS + r;
+                let mut p = self.mbase(ntok, groups);
+                p.result = self.result.address() as u64 + (t as u64) * (SLOTS as u64) * 4;
+                if t == 0 {
+                    p.keys = self.keys.address() as u64;
+                    p.flags |= M_RECORD;
+                }
+                let role = MRole::Motif(t);
+                if r > 0 {
+                    // The previous consumer read the canary words the next motif rewrites.
+                    cmd.wait();
+                }
+                push(&mut cmd, &k.m_canary, nrd, WG, role, MArg::M(p))?;
+                cmd.raw_default(family);
+                let checked = MParams {
+                    flags: p.flags | M_CLASSIFY,
+                    delay: MOTIF_DELAY,
+                    ..p
+                };
+                push(&mut cmd, &k.m_read, nrd, WG, role, MArg::M(checked))?;
+                cmd.rung(x);
+                if row == Row::PwMotifPlantRaw {
+                    // Warm the lines the consumer will read, then remove the invalidate behind
+                    // the downstream RAW but keep its wait.
+                    push(&mut cmd, &k.m_read, nrd, WG, role, MArg::M(p))?;
+                    cmd.wait();
+                }
+                let produce = MParams {
+                    flags: if row == Row::PwMotifPlantEpoch {
+                        p.flags | M_PLANT
+                    } else {
+                        p.flags
+                    },
+                    ..p
+                };
+                push(&mut cmd, &k.m_produce, nw, 32, role, MArg::M(produce))?;
+                if row == Row::PwMotifPlantRaw {
+                    cmd.rung(Rung::Wait);
+                } else {
+                    cmd.raw_default(family);
+                }
+                let consume = MParams {
+                    flags: p.flags | M_CLASSIFY,
+                    ..p
+                };
+                push(&mut cmd, &k.m_consume, nrd, WG, role, MArg::M(consume))?;
+            }
+        }
+        cmd.wait();
+        if slots.len() * KA_STRIDE > kernargs.len() {
+            return Err("kernarg slots overflow".into());
+        }
+        Ok((cmd, slots))
+    }
+
+    fn write_kernargs_motif(
+        &mut self,
+        kernargs: &mut KernargBuffer,
+        slots: &[(usize, MRole, MArg)],
+        rots: &[u32],
+        rrots: &[u32],
+    ) {
+        let epoch0 = self.epoch;
+        let bytes = kernargs.as_mut_bytes();
+        for (offset, role, arg) in slots {
+            let raw: Vec<u8> = match *arg {
+                MArg::P(p) => p.bytes().to_vec(),
+                MArg::M(mut m) => {
+                    match role {
+                        MRole::Fixed => {}
+                        MRole::Init => m.epoch = epoch0.wrapping_sub(1),
+                        MRole::Motif(t) => {
+                            m.epoch = epoch0.wrapping_add(*t);
+                            m.rot = rots[*t as usize];
+                            m.rrot = rrots[*t as usize];
+                        }
+                    }
+                    m.bytes().to_vec()
+                }
+            };
+            bytes[*offset..*offset + raw.len()].copy_from_slice(&raw);
+        }
+        self.epoch = epoch0.wrapping_add(self.per_ib).wrapping_add(1);
     }
 }
 
@@ -856,6 +1686,99 @@ fn run_cell(
     Ok(cell)
 }
 
+/// One cell of a motif row: `trials` motifs, `per_ib` per IB.
+fn run_motif_cell(
+    gpu: &mut Gpu,
+    row: Row,
+    x: Rung,
+    ntok: u32,
+    groups: u32,
+    trials: u64,
+    rng: &mut u64,
+) -> R<Cell> {
+    let nrd = gpu.nwg as usize;
+    let mut kernargs = gpu
+        .host_pool
+        .allocate_fine_grained_bytes((gpu.per_ib as usize * 8 + 4) * KA_STRIDE, 256)
+        .map_err(err)?;
+    let (cmd, slots) = gpu.build_motif(row, x, ntok, groups, &mut kernargs)?;
+    let ib = gpu.upload_ib(&cmd)?;
+    let dwords = cmd.len_dwords();
+    let mut cell = Cell::default();
+    let started = Instant::now();
+    let mut next = || {
+        *rng ^= *rng << 13;
+        *rng ^= *rng >> 7;
+        *rng ^= *rng << 17;
+        *rng
+    };
+    while cell.trials < trials {
+        let rots: Vec<u32> = (0..gpu.per_ib).map(|_| (next() >> 11) as u32).collect();
+        let rrots: Vec<u32> = (0..gpu.per_ib)
+            .map(|_| (next() % gpu.nwg as u64) as u32)
+            .collect();
+        gpu.write_kernargs_motif(&mut kernargs, &slots, &rots, &rrots);
+        gpu.submit(&ib, dwords)?;
+        let counts = Gpu::read_u32(&mut gpu.result, gpu.per_ib as usize * SLOTS);
+        for t in 0..gpu.per_ib as usize {
+            let c = &counts[t * SLOTS..(t + 1) * SLOTS];
+            for s in 0..SLOTS {
+                cell.words[s] += c[s] as u64;
+            }
+            if c[CHECKED] == 0 {
+                return Err(format!(
+                    "{} {} motif {t}: nothing checked",
+                    row.name(),
+                    x.name()
+                ));
+            }
+            if c[CANARY_CHECKED] == 0 {
+                return Err(format!(
+                    "{} {} motif {t}: no canary coverage",
+                    row.name(),
+                    x.name()
+                ));
+            }
+            if row.stale_slots().iter().any(|&s| c[s] != 0) {
+                cell.stale_trials += 1;
+                cell.first_stale_trial.get_or_insert(cell.trials + t as u64);
+            }
+        }
+        // Placement recorded on motif 0 of the IB: 0 = no wave wrote the entry.
+        let keys = Gpu::read_u32(&mut gpu.keys, 3 * nrd);
+        let roles: Vec<std::collections::BTreeSet<u32>> = (0..3)
+            .map(|r| {
+                keys[r * nrd..(r + 1) * nrd]
+                    .iter()
+                    .copied()
+                    .filter(|&k| k != 0)
+                    .collect()
+            })
+            .collect();
+        let mut bump = |key: String, v: u64| {
+            let e = cell.placement.entry(key).or_default();
+            *e = (*e).max(v);
+        };
+        for (r, label) in ["reader", "producer", "consumer"].iter().enumerate() {
+            bump(format!("{label}_distinct_wgps_max"), roles[r].len() as u64);
+        }
+        for (a, b, label) in [
+            (0, 1, "reader_producer"),
+            (1, 2, "producer_consumer"),
+            (0, 2, "reader_consumer"),
+        ] {
+            bump(
+                format!("{label}_shared_wgps_max"),
+                roles[a].intersection(&roles[b]).count() as u64,
+            );
+        }
+        cell.trials += gpu.per_ib as u64;
+        cell.ibs += 1;
+    }
+    cell.seconds = started.elapsed().as_secs_f64();
+    Ok(cell)
+}
+
 fn soak(gpu: &mut Gpu, secs: u64) -> R<Value> {
     let mut report = serde_json::Map::new();
     let n = (1u32 << 20) / 4;
@@ -913,9 +1836,119 @@ fn main() {
     }
 }
 
+/// Sorted, de-duplicated rungs of a plan (the table's ladder).
+fn plan_ladder(plan: &[(Row, Vec<Rung>)]) -> Vec<Rung> {
+    let mut ladder: Vec<Rung> = plan.iter().flat_map(|(_, r)| r.iter().copied()).collect();
+    ladder.sort();
+    ladder.dedup();
+    ladder
+}
+
+fn words_json(w: &[u64; SLOTS]) -> Value {
+    json!({"old": w[OLD], "future": w[FUTURE], "first_writer": w[FIRSTV], "other": w[OTHER],
+           "checked": w[CHECKED], "canary_bad": w[CANARY_BAD], "canary_checked": w[CANARY_CHECKED]})
+}
+
+fn motif_total_dwords(ntok: u32, groups: u32) -> u32 {
+    MCL + BLK * 2 * groups * ntok + MCH
+}
+
+fn arch_family(arch: &str) -> R<Family> {
+    match arch {
+        "gfx1200" | "gfx1201" => Ok(Family::Gfx12),
+        "gfx1100" | "gfx1101" | "gfx1102" | "gfx1150" | "gfx1151" => Ok(Family::Gfx11),
+        other => Err(format!("unsupported arch {other}")),
+    }
+}
+
+/// Checks shared by the dry plan and the real run: motif rows need gfx12 and the X pair that
+/// differs only in the last GCR dword; every non-`none` rung emits packet dwords.
+fn check_plan(args: &Args, family: Family) -> R<Value> {
+    let x_pair = x_pair_check(family);
+    if args.plan.iter().any(|(r, _)| r.is_motif()) {
+        if family != Family::Gfx12 {
+            return Err("the motif rows are gfx12 only".into());
+        }
+        if x_pair["only_last_dword_differs"] != json!(true) {
+            return Err(format!(
+                "wait_inter_node and wait_system differ in more than the last dword: {x_pair}"
+            ));
+        }
+    }
+    for (row, rungs) in &args.plan {
+        for &rung in rungs {
+            if rung != Rung::None && rung_dwords(family, rung).is_empty() {
+                return Err(format!(
+                    "{} {}: the rung emits no packet dwords",
+                    row.name(),
+                    rung.name()
+                ));
+            }
+        }
+        if row.is_motif() && args.per_ib % MOTIF_REPS != 0 {
+            return Err(format!("--per-ib must be a multiple of {MOTIF_REPS}"));
+        }
+    }
+    Ok(x_pair)
+}
+
+/// `--dry-plan`: validate the live stack, compile the code object and print the plan. No ROCr,
+/// HIP or GPU initialisation.
+fn dry_plan(args: &Args) -> R<()> {
+    let family = arch_family(&args.arch)?;
+    let kfd = kfd_uuid(&args.bus)?;
+    if let Some(want) = &args.uuid {
+        if kfd.as_deref() != Some(want.as_str()) {
+            return Err(format!("uuid mismatch: KFD {kfd:?} expected {want}"));
+        }
+    }
+    let stack = G4HostIdentity::read_live(&args.arch, &args.bus)?;
+    let stack_checks = validate_stack(&stack, &args.arch, family, &kfd)?;
+    let extra = stack_extra(&args.bus)?;
+    let x_pair = check_plan(args, family)?;
+    let (co, compile_info) = compile(&args.out, &args.arch)?;
+    let mut rows = Vec::new();
+    let mut dispatches = 0u64;
+    for (row, rungs) in &args.plan {
+        let cells = row_cells(args, *row);
+        let quota = per_cell_quota(args, *row, cells.len());
+        let fixed = if row.is_motif() { 3 } else { 2 };
+        let per_ib = args.per_ib as u64 * row.dispatches_per_trial() as u64 + fixed;
+        for &rung in rungs {
+            let dw = rung_dwords(family, rung);
+            let ibs = quota / args.per_ib as u64 * cells.len() as u64;
+            dispatches += ibs * per_ib;
+            rows.push(json!({
+                "row": row.name(), "rung": rung.name(), "body": row.body(),
+                "emits": rung.describe(family), "emits_dwords": hex_dwords(&dw), "dword_count": dw.len(),
+                "trials_target": row_trials(args, *row), "cells": cells.len(),
+                "trials_per_cell": quota, "ibs_at_full_budget": ibs, "dispatches_per_ib": per_ib,
+                "stale_means": if row.is_plant() { "plant: stale is the required outcome" } else { "stale disqualifies the rung" },
+            }));
+        }
+    }
+    let doc = json!({
+        "dry_plan": true, "arch": args.arch, "bus": args.bus, "kfd_unique_id": kfd,
+        "data_class": args.data_class.name(), "per_ib": args.per_ib, "workgroups": args.nwg,
+        "footprints_bytes": args.footprints, "motif_cells": MOTIF_CELLS.iter().map(|&(t, g)| json!({
+            "tokens": t, "groups": g, "blocks": 2 * g * t, "hot_bytes": 136 * 2 * g * t,
+            "total_bytes": 4 * motif_total_dwords(t, g)})).collect::<Vec<_>>(),
+        "a8_scratch_bytes": A8_BYTES, "stack": stack, "stack_checks": stack_checks, "stack_extra": extra,
+        "x_pair": x_pair, "compile": compile_info, "code_object_bytes": co.len(),
+        "rows": rows, "dispatches_at_full_budget": dispatches,
+    });
+    let text = serde_json::to_vec_pretty(&doc).map_err(err)?;
+    std::fs::write(args.out.join("dry-plan.json"), &text).map_err(err)?;
+    println!("{}", String::from_utf8_lossy(&text));
+    Ok(())
+}
+
 fn run() -> R<()> {
     let args = parse_args()?;
     std::fs::create_dir_all(&args.out).map_err(err)?;
+    if args.dry_plan {
+        return dry_plan(&args);
+    }
     let runtime = Runtime::initialize(load_symbols().map_err(err)?).map_err(err)?;
     let devices = runtime.gpu_devices().map_err(err)?;
     if devices.len() != 1 {
@@ -944,11 +1977,11 @@ fn run() -> R<()> {
         "[g4] asserted {name} {bus} {} cus={cus}",
         kfd.as_deref().unwrap_or("-")
     );
-    let family = match name.as_str() {
-        "gfx1200" | "gfx1201" => Family::Gfx12,
-        "gfx1100" | "gfx1101" | "gfx1102" | "gfx1150" | "gfx1151" => Family::Gfx11,
-        other => return Err(format!("unsupported arch {other}")),
-    };
+    let family = arch_family(&name)?;
+    let stack = G4HostIdentity::read_live(&name, &bus)?;
+    let stack_checks = validate_stack(&stack, &name, family, &kfd)?;
+    let extra = stack_extra(&bus)?;
+    let x_pair = check_plan(&args, family)?;
     let (co, compile_info) = compile(&args.out, &name)?;
     let exe = Executable::load(&device, Arc::from(co.into_boxed_slice())).map_err(err)?;
     let kernel = |s: &str| exe.kernel(&format!("{s}.kd")).map_err(err);
@@ -961,13 +1994,27 @@ fn run() -> R<()> {
         read_s: kernel("g4_read_s")?,
         consume_s: kernel("g4_consume_s")?,
         indep: kernel("g4_indep")?,
+        produce_plant: kernel("g4_produce_plant")?,
+        m_init: kernel("g4_m_init")?,
+        m_canary: kernel("g4_m_canary")?,
+        m_read: kernel("g4_m_read")?,
+        m_consume: kernel("g4_m_consume")?,
+        m_produce: kernel("g4_m_produce")?,
     };
     let host_pool = KernargPool::discover(&device).map_err(err)?;
     let dev_pool = KernargPool::discover_device_local(&device).map_err(err)?;
     let max_fp = *args.footprints.iter().max().ok_or("no footprints")?;
-    let data = dev_pool
-        .allocate_fine_grained_bytes(max_fp as usize, 1 << 16)
-        .map_err(err)?;
+    let motif_need = MOTIF_CELLS
+        .iter()
+        .map(|&(t, g)| motif_total_dwords(t, g) as u64 * 4)
+        .max()
+        .unwrap_or(0);
+    if args.plan.iter().any(|(r, _)| r.is_motif()) && motif_need > max_fp {
+        return Err(format!(
+            "the data region ({max_fp} B) is smaller than the largest motif cell ({motif_need} B)"
+        ));
+    }
+    // Transport buffers: always ROCr device-pool allocations, never the data.
     let aux = dev_pool
         .allocate_fine_grained_bytes(1 << 16, 4096)
         .map_err(err)?;
@@ -977,6 +2024,67 @@ fn run() -> R<()> {
     let keys = dev_pool
         .allocate_fine_grained_bytes(3 * args.nwg as usize * 4, 4096)
         .map_err(err)?;
+    // The data operand, per class.
+    let (data_addr, motif_addr, data_owner, hip_data, data_ranges, data_provenance) = match args
+        .data_class
+    {
+        DataClass::RocrPool => {
+            let data = dev_pool
+                .allocate_fine_grained_bytes(max_fp as usize, 1 << 16)
+                .map_err(err)?;
+            let addr = data.address() as u64;
+            let provenance = json!({
+                "class": "rocr_pool",
+                "api": "redline_rocr KernargPool::discover_device_local + allocate_fine_grained_bytes (HSA standard-flag allocation in the discovered GPU-agent pool, 64 KiB aligned)",
+                "bytes": max_fp, "base": format!("{addr:#x}"),
+                "note": "the historical probe's data class; not the HIP operand domain",
+            });
+            let ranges = vec![("data", addr, max_fp)];
+            (addr, addr, Some(data), None, ranges, provenance)
+        }
+        DataClass::HipMalloc => {
+            let h = HipData::allocate(&bus, max_fp as usize)?;
+            let arena = h.arena.as_ptr() as u64;
+            let a8 = h.a8.as_ptr() as u64;
+            if args.plan.iter().any(|(r, _)| r.is_motif()) && motif_need > A8_BYTES as u64 {
+                return Err(format!(
+                        "A8 scratch ({A8_BYTES} B) is smaller than the largest motif cell ({motif_need} B)"
+                    ));
+            }
+            let prov = h.provenance.clone();
+            let ranges = vec![
+                ("arena", arena, max_fp),
+                ("a8_scratch", a8, A8_BYTES as u64),
+            ];
+            (arena, a8, None, Some(h), ranges, prov)
+        }
+    };
+    let transport = [
+        ("aux", aux.address() as u64, 1u64 << 16),
+        (
+            "result",
+            result.address() as u64,
+            (args.per_ib as usize * SLOTS * 4) as u64,
+        ),
+        (
+            "keys",
+            keys.address() as u64,
+            (3 * args.nwg as usize * 4) as u64,
+        ),
+    ];
+    for (dn, da, dl) in &data_ranges {
+        for (tn, ta, tl) in &transport {
+            if *da < ta + tl && *ta < da + dl {
+                return Err(format!("data buffer {dn} overlaps transport buffer {tn}"));
+            }
+        }
+    }
+    let transport_json = json!({
+        "kernargs_and_ib": "redline_rocr KernargPool::discover (host pool; kernargs fine-grained, IB executable)",
+        "aux_result_keys": "redline_rocr KernargPool::discover_device_local, three separate allocations",
+        "disjoint_from_data": true,
+        "buffers": transport.iter().map(|(n, a, l)| json!({"name": n, "base": format!("{a:#x}"), "bytes": l})).collect::<Vec<_>>(),
+    });
     let completion = CompletionSignal::new(&device).map_err(err)?;
     let queue_size = *device.queue_size_range().start();
     let queues = QueueSet::create(&device, 1, queue_size).map_err(err)?;
@@ -986,7 +2094,10 @@ fn run() -> R<()> {
         completion,
         host_pool,
         kernels,
-        data,
+        data_addr,
+        motif_addr,
+        _data_owner: data_owner,
+        _hip: hip_data,
         aux,
         result,
         keys,
@@ -1039,65 +2150,85 @@ fn run() -> R<()> {
         "rocr_visible_devices": std::env::var("ROCR_VISIBLE_DEVICES").ok(),
         "git_commit": std::env::var("G4_GIT_COMMIT").ok(), "started_at": started_at,
         // The live stack the attach compares (`railgun::g4::G4HostIdentity`):
-        // loaded CP/MEC/MES/RLC firmware, PCI ids, queue-mode settings.
-        "stack": railgun::g4::G4HostIdentity::read_live(&name, &bus)?,
+        // loaded CP/MEC/MES/RLC firmware, PCI ids, queue-mode settings. Validated complete.
+        "stack": stack, "stack_checks": stack_checks, "stack_extra": extra,
+        "data_class": args.data_class.name(), "data_provenance": data_provenance,
+        "transport": transport_json, "x_pair": x_pair,
+        "plan": args.plan.iter().map(|(r, g)| json!({"row": r.name(), "rungs": g.iter().map(|x| x.name()).collect::<Vec<_>>()})).collect::<Vec<_>>(),
     });
-    let cells_per = (args.footprints.len() * args.layouts.len()) as u64;
-    let per_cell =
-        args.trials.div_ceil(cells_per).div_ceil(args.per_ib as u64) * args.per_ib as u64;
     let mut rng = 0x9E37_79B9_7F4A_7C15u64;
     let mut rows_out = Vec::new();
-    for &row in &args.rows {
+    for (row, rungs) in &args.plan {
+        let row = *row;
+        let cell_specs = row_cells(&args, row);
+        let per_cell = per_cell_quota(&args, row, cell_specs.len());
         let mut rungs_out = Vec::new();
-        for &rung in &args.rungs {
+        for &rung in rungs {
             let mut disqualified = false;
             let mut cells = Vec::new();
             let mut totals = Cell::default();
-            for &fp in &args.footprints {
-                for &layout in &args.layouts {
-                    let quota = if disqualified && args.stop_on_stale {
-                        args.diag_trials.min(per_cell)
-                    } else {
-                        per_cell
-                    };
-                    let cell = run_cell(&mut gpu, row, rung, fp, layout, quota, &mut rng)?;
-                    eprintln!(
-                        "[g4] {} {} fp={} layout={} trials={} stale_trials={} old={} future={} first={} other={} checked={} {:.1}s",
-                        row.name(), rung.name(), fp, layout, cell.trials, cell.stale_trials, cell.words[OLD], cell.words[FUTURE],
-                        cell.words[FIRSTV], cell.words[OTHER], cell.words[CHECKED], cell.seconds
-                    );
-                    disqualified |= cell.stale_trials > 0;
-                    totals.trials += cell.trials;
-                    totals.stale_trials += cell.stale_trials;
-                    for s in 0..SLOTS {
-                        totals.words[s] += cell.words[s];
+            for spec in &cell_specs {
+                let quota = if disqualified && args.stop_on_stale {
+                    args.diag_trials.min(per_cell)
+                } else {
+                    per_cell
+                };
+                let (cell, mut head) = match *spec {
+                    CellSpec::Base { footprint, layout } => (
+                        run_cell(&mut gpu, row, rung, footprint, layout, quota, &mut rng)?,
+                        json!({
+                            "footprint_bytes": footprint, "layout": if layout == 0 { "contig" } else { "il32" },
+                            "reader_cover_dwords": if footprint <= (128 << 10) { footprint / 4 } else { footprint / 4 / args.nwg as u64 },
+                        }),
+                    ),
+                    CellSpec::Motif { ntok, groups } => {
+                        let total = motif_total_dwords(ntok, groups);
+                        let whole = (total as u64) * 4 <= (128 << 10);
+                        (
+                            run_motif_cell(&mut gpu, row, rung, ntok, groups, quota, &mut rng)?,
+                            json!({
+                                "footprint_bytes": total as u64 * 4, "layout": "a8",
+                                "reader_cover_dwords": if whole { total } else { total.div_ceil(4).div_ceil(args.nwg) * 4 },
+                                "motif": {"tokens": ntok, "groups": groups, "blocks": 2 * groups * ntok,
+                                          "hot_bytes": 136 * 2 * groups * ntok, "canary_lo_bytes": MCL * 4,
+                                          "canary_hi_bytes": MCH * 4, "reps_per_chain": MOTIF_REPS,
+                                          "reader_delay": MOTIF_DELAY},
+                            }),
+                        )
                     }
-                    totals.seconds += cell.seconds;
-                    cells.push(json!({
-                        "footprint_bytes": fp, "layout": if layout == 0 { "contig" } else { "il32" },
-                        "reader_cover_dwords": if fp <= (128 << 10) { fp / 4 } else { fp / 4 / args.nwg as u64 },
-                        "trials": cell.trials, "stale_trials": cell.stale_trials, "first_stale_trial": cell.first_stale_trial,
-                        "words": {"old": cell.words[OLD], "future": cell.words[FUTURE], "first_writer": cell.words[FIRSTV],
-                                  "other": cell.words[OTHER], "checked": cell.words[CHECKED]},
-                        "ibs": cell.ibs, "seconds": cell.seconds, "placement": cell.placement,
-                    }));
+                };
+                eprintln!(
+                    "[g4] {} {} {} trials={} stale_trials={} old={} future={} first={} other={} checked={} canary_bad={} canary_checked={} {:.1}s",
+                    row.name(), rung.name(), head["footprint_bytes"], cell.trials, cell.stale_trials, cell.words[OLD],
+                    cell.words[FUTURE], cell.words[FIRSTV], cell.words[OTHER], cell.words[CHECKED],
+                    cell.words[CANARY_BAD], cell.words[CANARY_CHECKED], cell.seconds
+                );
+                disqualified |= cell.stale_trials > 0;
+                totals.trials += cell.trials;
+                totals.stale_trials += cell.stale_trials;
+                for s in 0..SLOTS {
+                    totals.words[s] += cell.words[s];
                 }
+                totals.seconds += cell.seconds;
+                let map = head.as_object_mut().expect("cell head is an object");
+                map.insert("trials".into(), json!(cell.trials));
+                map.insert("stale_trials".into(), json!(cell.stale_trials));
+                map.insert("first_stale_trial".into(), json!(cell.first_stale_trial));
+                map.insert("words".into(), words_json(&cell.words));
+                map.insert("ibs".into(), json!(cell.ibs));
+                map.insert("seconds".into(), json!(cell.seconds));
+                map.insert("placement".into(), json!(cell.placement));
+                cells.push(head);
             }
             // The exact packet dwords of the rung under test (normalized rung
             // bytes: no addresses), compared by the owned-lowering attach.
-            let mut emitted = Cmd::new(family);
-            emitted.rung(rung);
-            let emits_dwords: Vec<String> = emitted
-                .bytes()
-                .chunks_exact(4)
-                .map(|d| format!("{:08x}", u32::from_le_bytes(d.try_into().unwrap())))
-                .collect();
+            let dwords = rung_dwords(family, rung);
             rungs_out.push(json!({
-                "rung": rung.name(), "emits": rung.describe(family), "emits_dwords": emits_dwords,
+                "rung": rung.name(), "emits": rung.describe(family), "emits_dwords": hex_dwords(&dwords),
+                "dword_count": dwords.len(),
                 "trials": totals.trials,
                 "stale_trials": totals.stale_trials, "stale": totals.stale_trials > 0,
-                "words": {"old": totals.words[OLD], "future": totals.words[FUTURE], "first_writer": totals.words[FIRSTV],
-                          "other": totals.words[OTHER], "checked": totals.words[CHECKED]},
+                "words": words_json(&totals.words),
                 "seconds": totals.seconds, "cells": cells,
             }));
             let snapshot =
@@ -1127,8 +2258,14 @@ fn run() -> R<()> {
         }));
         let receipt = json!({
             "schema": "railgun.g4.receipt.v1", "identity": identity, "compile": compile_info,
-            "trials_per_rung_target": args.trials, "per_ib": args.per_ib, "workgroups": args.nwg,
-            "footprints_bytes": args.footprints, "row": rows_out.last().unwrap(),
+            "trials_per_rung_target": row_trials(&args, row), "plant": row.is_plant(),
+            "per_ib": args.per_ib, "workgroups": args.nwg,
+            "footprints_bytes": if row.is_motif() {
+                MOTIF_CELLS.iter().map(|&(t, g)| motif_total_dwords(t, g) as u64 * 4).collect::<Vec<_>>()
+            } else {
+                args.footprints.clone()
+            },
+            "row": rows_out.last().unwrap(),
         });
         let path = args
             .out
@@ -1138,7 +2275,7 @@ fn run() -> R<()> {
     }
     let table = json!({
         "schema": "railgun.g4.cache_table.v1", "identity": identity, "compile": compile_info, "soak": soak_report,
-        "ladder": args.rungs.iter().map(|r| json!({"rung": r.name(), "emits": r.describe(family)})).collect::<Vec<_>>(),
+        "ladder": plan_ladder(&args.plan).iter().map(|r| json!({"rung": r.name(), "emits": r.describe(family)})).collect::<Vec<_>>(),
         "rows": rows_out.iter().map(|r| json!({"row": r["row"], "weakest_safe_rung": r["weakest_safe_rung"],
             "next_weaker_rung_shown_stale": r["next_weaker_rung_shown_stale"],
             "trials": r["rungs"].as_array().map(|a| a.iter().map(|x| json!({"rung": x["rung"], "trials": x["trials"], "stale_trials": x["stale_trials"]})).collect::<Vec<_>>())})).collect::<Vec<_>>(),
@@ -1147,5 +2284,166 @@ fn run() -> R<()> {
         std::fs::File::create(args.out.join(format!("cache-table.{name}.json"))).map_err(err)?;
     f.write_all(&serde_json::to_vec_pretty(&table).map_err(err)?)
         .map_err(err)?;
+    if let Some(h) = gpu._hip.take() {
+        h.release()?;
+    }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn plan_parses_rows_and_rungs_and_rejects_duplicates() {
+        let p = parse_plan("raw_vmem:wait,wait_inter_node; pw_motif:none").unwrap();
+        assert_eq!(p.len(), 2);
+        assert_eq!(p[0].0, Row::RawVmem);
+        assert_eq!(p[0].1, vec![Rung::Wait, Rung::WaitInterNode]);
+        assert!(parse_plan("war:none;war:wait").is_err());
+        assert!(parse_plan("war").is_err());
+        assert!(parse_plan("nope:none").is_err());
+        assert!(parse_plan("war:nope").is_err());
+        assert!(parse_plan("").is_err());
+    }
+
+    #[test]
+    fn motif_kernarg_layout_matches_the_hip_struct() {
+        let m = MParams {
+            data: 0x1111,
+            result: 0x2222,
+            keys: 0x3333,
+            nblk: 1,
+            ntok: 2,
+            groups: 3,
+            epoch: 4,
+            rot: 5,
+            rrot: 6,
+            flags: 7,
+            delay: 8,
+            nrd: 9,
+            total: 10,
+            cover: 11,
+        };
+        let b = m.bytes();
+        let dw = |o: usize| u32::from_le_bytes(b[o..o + 4].try_into().unwrap());
+        // g4_probe.hip `struct M`: 4 pointers (the 4th spare), then 12 u32.
+        assert_eq!(b.len(), 80);
+        assert_eq!(dw(24), 0);
+        for (k, want) in (1..=11u32).enumerate() {
+            assert_eq!(dw(32 + 4 * k), want, "u32 field {k}");
+        }
+        assert_eq!(dw(76), 0);
+    }
+
+    #[test]
+    fn real_decode_a8_launch_is_the_first_motif_cell() {
+        // ledger kernarg of ffn_situ_grouped_rotate_i8_gfx1201: total_slots 8, phys_n 1280.
+        let (ntok, groups) = MOTIF_CELLS[0];
+        assert_eq!((ntok, groups), (8, 1280 / 256));
+        assert_eq!(2 * groups * ntok, 80);
+        assert_eq!(136 * 2 * groups * ntok, 10880);
+        assert_eq!(BLK, 34);
+        // The A8 scratch holds the largest cell with its canaries and is sized as
+        // `ScratchState::reserve_int8_mmq_down` sizes it.
+        let need = MOTIF_CELLS
+            .iter()
+            .map(|&(t, g)| motif_total_dwords(t, g) as usize * 4)
+            .max()
+            .unwrap();
+        assert!(A8_BYTES >= need && A8_BYTES == 10 * A8_N * 136);
+        assert_eq!(motif_total_dwords(8, 5) % 4, 0);
+        assert!(MOTIF_CELLS
+            .iter()
+            .all(|&(t, g)| motif_total_dwords(t, g) % 4 == 0));
+    }
+
+    #[test]
+    fn gfx12_x_pair_differs_only_in_the_last_gcr_dword() {
+        let x = x_pair_check(Family::Gfx12);
+        assert_eq!(x["only_last_dword_differs"], json!(true), "{x}");
+        let inter = rung_dwords(Family::Gfx12, Rung::WaitInterNode);
+        let sys = rung_dwords(Family::Gfx12, Rung::WaitSystem);
+        assert_eq!(inter.last(), Some(&0x10180));
+        assert_eq!(sys.last(), Some(&0xc3b1));
+        assert!(rung_dwords(Family::Gfx12, Rung::None).is_empty());
+    }
+
+    #[test]
+    fn plant_rows_use_the_plant_budget_and_motif_rows_their_own_cells() {
+        let mut a = Args {
+            out: PathBuf::new(),
+            arch: "gfx1201".into(),
+            bus: String::new(),
+            uuid: None,
+            rows: vec![],
+            rungs: vec![],
+            trials: 1 << 20,
+            per_ib: 64,
+            soak_secs: 0,
+            footprints: vec![16 << 10, 128 << 10, 1 << 20, 16 << 20],
+            layouts: vec![0, 1],
+            diag_trials: 16384,
+            nwg: 128,
+            stop_on_stale: true,
+            plan: vec![],
+            data_class: DataClass::HipMalloc,
+            plant_trials: PLANT_TRIALS,
+            dry_plan: false,
+        };
+        assert_eq!(row_trials(&a, Row::RawVmem), 1 << 20);
+        assert_eq!(row_trials(&a, Row::RawVmemPlantEpoch), PLANT_TRIALS);
+        assert_eq!(row_cells(&a, Row::RawVmem).len(), 8);
+        assert_eq!(row_cells(&a, Row::PwMotif).len(), MOTIF_CELLS.len());
+        assert_eq!(per_cell_quota(&a, Row::RawVmem, 8), 131072);
+        a.plant_trials = 100;
+        assert_eq!(per_cell_quota(&a, Row::PwMotifPlantEpoch, 3), 64);
+    }
+
+    #[test]
+    fn stack_validation_refuses_blank_and_absent_fields() {
+        let mut s = G4HostIdentity {
+            arch: "gfx1201".into(),
+            kfd_unique_id: "GPU-1".into(),
+            bus: "0000:03:00.0".into(),
+            pci_device: "0x7551".into(),
+            pci_revision: "0xc0".into(),
+            pci_subsystem_device: "0x5413".into(),
+            kernel: "7.0.0".into(),
+            amdgpu_module_version: "srcversion:AB".into(),
+            rocm_version: "10.1.0".into(),
+            ..Default::default()
+        };
+        for n in FW_NAMES {
+            s.firmware.insert(n.into(), "0x1".into());
+        }
+        for n in PARAM_NAMES {
+            s.amdgpu_params.insert(n.into(), "0".into());
+        }
+        for n in ENV_NAMES {
+            s.queue_env.insert(n.into(), "unset".into());
+        }
+        let kfd = Some("GPU-1".to_owned());
+        assert!(validate_stack(&s, "gfx1201", Family::Gfx12, &kfd).is_ok());
+        let mut t = s.clone();
+        t.rocm_version.clear();
+        assert!(validate_stack(&t, "gfx1201", Family::Gfx12, &kfd).is_err());
+        let mut t = s.clone();
+        t.firmware.insert("pfp".into(), "absent".into());
+        assert!(validate_stack(&t, "gfx1201", Family::Gfx12, &kfd).is_err());
+        let mut t = s.clone();
+        t.amdgpu_params.insert("mes".into(), "absent".into());
+        assert!(validate_stack(&t, "gfx1201", Family::Gfx12, &kfd).is_err());
+        let mut t = s.clone();
+        t.queue_env.remove("HSA_CU_MASK");
+        assert!(validate_stack(&t, "gfx1201", Family::Gfx12, &kfd).is_err());
+        assert!(validate_stack(&s, "gfx1201", Family::Gfx12, &Some("GPU-2".into())).is_err());
+        assert!(validate_stack(&s, "gfx1201", Family::Gfx12, &None).is_err());
+        // mec2 absent is only inapplicable when the sysfs file does not exist; this fake bus has none.
+        let mut t = s.clone();
+        t.firmware.insert("mec2".into(), "absent".into());
+        let ok = validate_stack(&t, "gfx1201", Family::Gfx12, &kfd).unwrap();
+        assert_eq!(ok["inapplicable"].as_array().unwrap().len(), 1);
+        assert!(validate_stack(&t, "gfx1100", Family::Gfx11, &kfd).is_err());
+    }
 }
