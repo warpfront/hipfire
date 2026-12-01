@@ -645,10 +645,11 @@ impl DecodeArena {
         embed_row_bytes: usize,
     ) -> Result<Self, String> {
         let e = cfg.n_embd;
-        if embed_row_bytes != e / 256 * 136 {
+        if embed_row_bytes != e / 256 * 136 && embed_row_bytes != e / 256 * 168 {
             return Err(format!(
-                "inkling2 decode: embed row {embed_row_bytes} B != {}",
-                e / 256 * 136
+                "inkling2 decode: embed row {embed_row_bytes} B is not a body-width row ({} or {})",
+                e / 256 * 136,
+                e / 256 * 168
             ));
         }
         if (e * 4) % ALIGN != 0 {
@@ -1280,11 +1281,37 @@ fn body(
     if weights.cross_pass.len() != cfg.loop_cfg.core_end - cfg.loop_cfg.core_start {
         return Err("inkling2 decode: cross_pass length != core_len".into());
     }
-    // Embed unpack (device) and token RMSNorm into x[0].
-    hip(
-        "embed decode",
-        gpu.inkling2_embed_qt44_rows(&arena.packed, &arena.emb, 1, e),
-    )?;
+    // Embed unpack and token RMSNorm into x[0]: the device kernel reads
+    // 136 B groups (qt44). A qt48 body decodes its staged packed row on the
+    // host and uploads F32 instead (explicit slow rung; the graph/retained
+    // paths never reach this branch — admit_row refuses qt48 — so the H2D
+    // never lands inside a capture).
+    if weights.embed_packed.quant_type == 48 {
+        let row_bytes = weights.embed_packed.row_bytes();
+        let staged = arena
+            .host_rec
+            .get(REC_HEAD..REC_HEAD + row_bytes)
+            .ok_or_else(|| "inkling2 decode: staged embed row truncated".to_string())?;
+        let row = hipfire_runtime::weight_backend::dequantize_weight_to_f32(48, staged, e);
+        if row.len() != e {
+            return Err(format!(
+                "inkling2 decode: slow embed decoded {} values, expected {e}",
+                row.len()
+            ));
+        }
+        let bytes: &[u8] = unsafe {
+            std::slice::from_raw_parts(row.as_ptr() as *const u8, row.len() * 4)
+        };
+        hip(
+            "slow embed upload",
+            gpu.memcpy_htod_auto(&arena.emb.buf, bytes),
+        )?;
+    } else {
+        hip(
+            "embed decode",
+            gpu.inkling2_embed_qt44_rows(&arena.packed, &arena.emb, 1, e),
+        )?;
+    }
     hip(
         "embed norm",
         gpu.rmsnorm_batched(
