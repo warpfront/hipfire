@@ -5015,6 +5015,11 @@ impl Qwen4State {
         self.row_capture_rows
     }
 
+    /// Identity of this state allocation. It follows the ring on promotion.
+    pub(crate) fn retained_state_id(&self) -> u64 {
+        self.model_id
+    }
+
     /// First ring slot an armed verify writes: the half without the live slot.
     fn capture_base(&self, live: usize) -> usize {
         if live < self.row_capture_rows {
