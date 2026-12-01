@@ -1033,7 +1033,7 @@ impl Qwen4Bundle {
     /// Physical CPU-owned verify storage, including the seed. A legacy load
     /// retains its default window; an admitted+prewarmed load uses its actual
     /// reserved extent. Qualification remains a separate per-call bound.
-    pub(crate) fn spec_verify_rows_cap(&self) -> usize {
+    pub fn spec_verify_rows_cap(&self) -> usize {
         let storage = self.cpu_storage_capacity_rows();
         let cpu = self.has_cpu_deferred_experts() || storage > 0;
         let default = spec_verify_rows_cap(cpu);
@@ -3747,6 +3747,8 @@ pub struct Qwen4MtpDrafter {
     /// remains the incumbent chooser's starting point.
     explicit_mtp_k: Option<usize>,
     ctx_capacity: usize,
+    /// Row-exact and physical verify limits of the placed load, for admission only.
+    admission_rows: (usize, usize),
     /// Rows a 2+ row verify forward of the target runs row-exact on this GPU
     /// ([`Qwen4Bundle::row_exact_verify_rows`]); the copy lane's n-gram take
     /// cap is one below it. Starts at the few-row limit and, with
@@ -5496,6 +5498,10 @@ pub(crate) fn naive_promoted_sampling(cfg: &SpecRequestConfig) -> crate::lane::L
 }
 
 impl Qwen4MtpDrafter {
+    fn derived_requested() -> bool {
+        hipfire_config::developer_var("HIPFIRE_QWEN4_MTP_DERIVED_K").as_deref() == Ok("1")
+    }
+
     pub fn new(max_k: usize, ctx_capacity: usize, end_of_turn: Option<u32>) -> Self {
         let max_k = max_k.clamp(1, DERIVED_MAX_DRAFTS);
         let capacity =
@@ -5506,6 +5512,10 @@ impl Qwen4MtpDrafter {
             max_k,
             explicit_mtp_k: None,
             ctx_capacity,
+            admission_rows: (
+                rdna_compute::prefill_invariant::FEW_ROW_ROUTE_ROWS,
+                usize::MAX,
+            ),
             request: SpecRequestConfig::default(),
             scratch: None,
             pending_hidden: None,
@@ -10816,6 +10826,26 @@ impl MtpDrafter for Qwen4MtpDrafter {
         capacity.min(self.draft_rows_cap())
     }
 
+    fn request_proposal_capacity(&self, cfg: &SpecRequestConfig) -> usize {
+        let (row_exact, physical) = self.admission_rows;
+        let exact_drafts = row_exact.min(physical).saturating_sub(1);
+        let limit = self.explicit_mtp_k.unwrap_or(DERIVED_MAX_DRAFTS);
+        let mut width = self.max_k.min(limit).min(exact_drafts);
+        // A derived request can fall back to the incumbent after identity binding.
+        if Self::derived_requested() && !self.follower && cfg.temp.is_finite() && cfg.temp <= 1e-6 {
+            width = width.max(limit.min(exact_drafts));
+        }
+        if let (true, Some(config)) = (cfg.allow_ngram_modifier, self.ngram_config) {
+            let ngram = if self.copy_lane {
+                qwen4_ngram_take_cap(&config, row_exact)
+            } else {
+                config.n_max
+            };
+            width = width.max(ngram.min(physical.saturating_sub(1)));
+        }
+        width
+    }
+
     fn ctx_capacity(&self) -> usize {
         self.ctx_capacity
     }
@@ -10895,12 +10925,10 @@ impl MtpDrafter for Qwen4MtpDrafter {
         }
         self.stats.mtp_ngram = self.ngram_active;
         self.trace_request(&cfg);
-        let derived =
-            hipfire_config::developer_var("HIPFIRE_QWEN4_MTP_DERIVED_K").as_deref() == Ok("1");
         if let Some(scratch) = self.derived_margins.as_mut() {
             scratch.clear();
         }
-        self.derived_configure(&cfg, derived);
+        self.derived_configure(&cfg, Self::derived_requested());
         self.refresh_chooser_capacity();
         self.push_replay(ReplayOp::Configure(cfg));
     }
@@ -10937,6 +10965,7 @@ pub fn build_qwen4_mtp_speculator(
     think_close: Option<u32>,
     ngram: Option<NgramModConfig>,
     copy_lane: bool,
+    admission_rows: (usize, usize),
     gdn: crate::GdnStateFormat,
     measured_load_identity: Option<
         std::sync::Arc<crate::measured_identity::Qwen4MeasuredLoadIdentity>,
@@ -10948,6 +10977,9 @@ pub fn build_qwen4_mtp_speculator(
         .with_copy_lane(copy_lane)
         .with_sampled_allowed(qwen4_mtp_sampled_allowed(gdn))
         .with_measured_load_identity(measured_load_identity);
+    drafter.admission_rows = admission_rows;
+    (drafter.row_exact_rows, drafter.spec_rows_cap) = admission_rows;
+    drafter.verify_row_limit = drafter.row_exact_rows;
     drafter.think_close = think_close;
     Box::new(MtpSpeculator::new(drafter))
 }
@@ -12845,6 +12877,7 @@ mod tests {
             None,
             None,
             false,
+            (8, usize::MAX),
             GdnStateFormat::Q8Ef,
             None,
         );
@@ -12867,14 +12900,47 @@ mod tests {
         let plain = Qwen4MtpDrafter::new(3, 4096, None);
         assert!(plain.sampled_enabled);
         for gdn in [GdnStateFormat::Q8, GdnStateFormat::F32] {
-            let speculator =
-                build_qwen4_mtp_speculator(3, None, 4096, None, None, None, false, gdn, None);
+            let speculator = build_qwen4_mtp_speculator(
+                3,
+                None,
+                4096,
+                None,
+                None,
+                None,
+                false,
+                (8, usize::MAX),
+                gdn,
+                None,
+            );
             assert!(speculator.supports_temp_verify(), "{gdn:?}");
             assert!(!speculator.requires_greedy(), "{gdn:?}");
             let gated = Qwen4MtpDrafter::new(3, 4096, None)
                 .with_sampled_allowed(qwen4_mtp_sampled_allowed(gdn));
             assert_eq!(gated.sampled_enabled, plain.sampled_enabled, "{gdn:?}");
         }
+    }
+
+    #[test]
+    fn admission_width_belongs_to_the_incoming_request() {
+        let mut drafter = Qwen4MtpDrafter::new(2, 512, None)
+            .with_ngram(Some(qwen4_ngram_mod_config((2, 2, 7)).unwrap()))
+            .with_copy_lane(true);
+        let native = SpecRequestConfig {
+            temp: 0.8,
+            ..SpecRequestConfig::default()
+        };
+        let ngram = SpecRequestConfig {
+            allow_ngram_modifier: true,
+            ..native
+        };
+        assert_eq!(drafter.request_proposal_capacity(&ngram), 7);
+        drafter.configure_request(ngram);
+        assert_eq!(drafter.proposal_capacity(), 7);
+        assert_eq!(drafter.request_proposal_capacity(&native), 2);
+        assert_eq!(drafter.proposal_capacity(), 7);
+        drafter.configure_request(native);
+        assert_eq!(drafter.proposal_capacity(), 2);
+        assert_eq!(drafter.request_proposal_capacity(&ngram), 7);
     }
 
     #[test]

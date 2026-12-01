@@ -3641,7 +3641,6 @@ pub fn generate_dflash(
         .as_ref()
         .map_or(usize::MAX, |s| s.ctx_capacity())
         .min(admitted);
-    let spec_block_size = m.speculator.as_ref().map(|s| s.block_size()).unwrap_or(0);
 
     // Prompt-cache plan (native DFlash reuse). Decide whether this turn is a
     // pure extension of the cached conversation. On a HIT we reuse target KV
@@ -3783,6 +3782,37 @@ pub fn generate_dflash(
         let _ = stdout.flush();
         return true;
     }
+    let sampler = SamplerConfig {
+        temperature: temp,
+        top_p,
+        repeat_penalty,
+        repeat_window,
+        presence_penalty,
+        frequency_penalty,
+        blocked_tokens: Vec::new(),
+        top_k,
+        min_p: Some(min_p),
+    };
+    // `None` only without a speculator (the spec route requires one).
+    let (spec_config, spec_block_size) = m.speculator.as_deref().map_or((None, 0), |drafter| {
+        let config = qwen_spec_config(
+            m.arch_id,
+            pp_mesh,
+            !is_qwen4 && m.raon().is_some(),
+            drafter,
+            &gpu.arch,
+            &sampler,
+            request_seed,
+            !stop.is_empty(),
+            cactus_delta,
+        );
+        let width = if is_qwen4 {
+            drafter.request_block_size(&config)
+        } else {
+            drafter.block_size()
+        };
+        (Some(config), width)
+    });
     // Shared margin with the `generate_spec` hard guard below: prompt +
     // budget + one draft block must fit, so any request the loop would refuse
     // falls back to AR here instead of erroring after `gen_start`.
@@ -3822,31 +3852,6 @@ pub fn generate_dflash(
             !cache_disabled && prompt_end_exact(conversation_tokens, &prompt_tokens, prompt_end)
         }
     };
-    let sampler = SamplerConfig {
-        temperature: temp,
-        top_p,
-        repeat_penalty,
-        repeat_window,
-        presence_penalty,
-        frequency_penalty,
-        blocked_tokens: Vec::new(),
-        top_k,
-        min_p: Some(min_p),
-    };
-    // `None` only without a speculator (the spec route requires one).
-    let spec_config = m.speculator.as_deref().map(|drafter| {
-        qwen_spec_config(
-            m.arch_id,
-            pp_mesh,
-            !is_qwen4 && m.raon().is_some(),
-            drafter,
-            &gpu.arch,
-            &sampler,
-            request_seed,
-            !stop.is_empty(),
-            cactus_delta,
-        )
-    });
     // G12: native Qwen4 MTP / DFlash2 on the engine loop when the flag is set
     // and the load admits it; a decline (nothing emitted) keeps the loop below.
     if let Some(config) = spec_config.filter(|_| {

@@ -782,13 +782,17 @@ pub fn batch_apply_terminal_control(kind: &str, id: &str, attempt_id: u64) {
 }
 
 pub fn batch_check_abort(id: &str, attempt_id: u64, generation: BatchGeneration) -> bool {
+    batch_check_abort_key(&AttemptKey::new(id, attempt_id), generation)
+}
+
+/// Poll an active admission without rebuilding its request key.
+pub fn batch_check_abort_key(key: &AttemptKey, generation: BatchGeneration) -> bool {
     let cell = batch_terminal_control();
     let g = cell.mu.lock().unwrap();
-    let key = AttemptKey::new(id, attempt_id);
-    if let Some(entry) = g.entries.get(&key) {
+    if let Some(entry) = g.entries.get(key) {
         return entry.generation == generation && entry.abort_latched;
     }
-    g.handoffs.get(&key).is_some_and(|handoff| {
+    g.handoffs.get(key).is_some_and(|handoff| {
         handoff.admission == generation && !handoff.adopted && handoff.abort_latched
     })
 }

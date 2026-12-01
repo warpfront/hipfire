@@ -985,23 +985,9 @@ fn speculative(
     }
     let inputs = crate::batch::batch_route_inputs(&req.original_msg, m, Some(drafter));
     match select_generation_route(&inputs) {
-        GenerationRoute::Qwen4Spec
-            if !crate::common::spec_ctx_request_fits(
-                prompt_len,
-                budget,
-                drafter.block_size(),
-                drafter.ctx_capacity().min(m.physical_cap),
-            ) =>
-        {
-            Err(Some(
-                "prompt + budget + one draft block exceed the drafter's context".into(),
-            ))
-        }
-        GenerationRoute::Qwen4Spec => Ok(SpecRequest {
-            // Engine lanes stage only on a single-card load, and the engine
-            // drives no pipeline mesh; only Raon penalizes generated tokens
-            // alone.
-            config: crate::qwen::qwen_spec_config(
+        GenerationRoute::Qwen4Spec => {
+            // Engine lanes stage on one card. Only Raon penalizes generated tokens alone.
+            let config = crate::qwen::qwen_spec_config(
                 m.arch_id,
                 false,
                 false,
@@ -1011,9 +997,22 @@ fn speculative(
                 u64::from(seed),
                 stops,
                 0.0,
-            ),
-            stamp: crate::qwen::qwen_spec_engine_done,
-        }),
+            );
+            if !crate::common::spec_ctx_request_fits(
+                prompt_len,
+                budget,
+                drafter.request_block_size(&config),
+                drafter.ctx_capacity().min(m.physical_cap),
+            ) {
+                return Err(Some(
+                    "prompt + budget + one draft block exceed the drafter's context".into(),
+                ));
+            }
+            Ok(SpecRequest {
+                config,
+                stamp: crate::qwen::qwen_spec_engine_done,
+            })
+        }
         other => Err(Some(qwen4_spec_declines(&inputs).map_or_else(
             || format!("route {} does not verify drafts", other.name()),
             str::to_string,
@@ -2096,7 +2095,7 @@ impl Batch for Ctx<'_> {
             budget: live.budget,
             temperature: live.sampler.temperature,
             prompt_done: &mut live.prompt_done,
-            attempt_id: Some(live.key.attempt_id),
+            batch_admission: Some((&live.key, live.admission)),
         })
     }
 }

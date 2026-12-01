@@ -711,6 +711,20 @@ impl MeshLanes for Qwen4Bundle {
             )
         };
         let dflash = self.dflash_lanes.iter().any(|(t, _)| *t == tag);
+        // A native MTP record needs its drafter even when rewinding; refuse
+        // before a forced row, owed flush, or swap can mutate the record.
+        let mtp_drafter = if head.is_some() {
+            Some(
+                drafter
+                    .as_deref_mut()
+                    .and_then(|d| d.drafter_any_mut())
+                    .and_then(|any| any.downcast_mut::<crate::mtp_spec::Qwen4MtpDrafter>())
+                    .ok_or("an MTP lane record continues with a native Qwen4 MTP drafter")?,
+            )
+        } else {
+            None
+        };
+
         // A DFlash2 record's unrun pick runs on the resident state after the
         // swap, through the drafter's forced advance: the singleton's terminal
         // flush, row for row (a lane row is not that forward).
@@ -776,16 +790,9 @@ impl MeshLanes for Qwen4Bundle {
                         ),
                     ));
                 }
-                let drafter = drafter
-                    .as_deref_mut()
-                    .and_then(|d| d.drafter_any_mut())
-                    .and_then(|any| any.downcast_mut::<crate::mtp_spec::Qwen4MtpDrafter>())
-                    .ok_or_else(|| {
-                        lane_error(
-                            owners_may_be_mutated,
-                            "an MTP lane record continues with a native Qwen4 MTP drafter",
-                        )
-                    })?;
+                let drafter = mtp_drafter.ok_or_else(|| {
+                    lane_error(owners_may_be_mutated, "the lane's MTP state changed")
+                })?;
                 owners_may_be_mutated = true;
                 drafter
                     .adopt_pending_hidden(gpu, &spec.pending_hidden)

@@ -476,7 +476,7 @@ impl Job<'_> {
         if !crate::common::spec_ctx_request_fits(
             prompt.len(),
             budget,
-            drafter.block_size(),
+            drafter.request_block_size(&spec.config),
             ctx_capacity,
         ) {
             return Outcome::Declined(format!(
@@ -521,7 +521,7 @@ impl Job<'_> {
                 budget,
                 temperature,
                 prompt_done: &mut prompt_done,
-                attempt_id: None,
+                batch_admission: None,
             },
             &mut *emitter,
         );

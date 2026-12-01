@@ -22,7 +22,7 @@ use super::Forwards;
 use crate::qwen::{
     spec_forced_advance, spec_prefill, spec_repair_terminal_prefix, spec_reset_for_realign,
 };
-use hipfire_engine::terminal::check_abort;
+use hipfire_engine::terminal::{batch_check_abort_key, check_abort, AttemptKey, BatchGeneration};
 use hipfire_runtime::arch_model::ArchModel;
 use hipfire_runtime::session_cache::SessionRoute;
 use hipfire_runtime::spec::{
@@ -226,8 +226,15 @@ pub struct DraftForwards<'a> {
     pub temperature: f32,
     /// When the prompt finished (the prefill/decode split).
     pub prompt_done: &'a mut Option<Instant>,
-    /// The attempt of a resident batch request.
-    pub attempt_id: Option<u64>,
+    /// The exact owner when this request is in the resident batch.
+    pub batch_admission: Option<(&'a AttemptKey, BatchGeneration)>,
+}
+
+fn abort_requested(id: &str, batch_admission: Option<(&AttemptKey, BatchGeneration)>) -> bool {
+    match batch_admission {
+        Some((key, generation)) => batch_check_abort_key(key, generation),
+        None => check_abort(id),
+    }
 }
 
 fn set_prefill_rewind(d: &mut dyn Speculator, start: Option<usize>) {
@@ -254,9 +261,9 @@ impl Forwards for DraftForwards<'_> {
         start: usize,
     ) -> Result<Option<u32>, String> {
         let id = self.id;
-        let _progress = self
-            .attempt_id
-            .map(|attempt| hipfire_runtime::prefill_progress::scope(id, Some(attempt)));
+        let batch_admission = self.batch_admission;
+        let _progress = batch_admission
+            .map(|(key, _)| hipfire_runtime::prefill_progress::scope(id, Some(key.attempt_id)));
         let prompt = self.prompt;
         // The request writes the prompt, its budget and one window past the
         // last seed (one-shot advisory for the session begin inside prefill).
@@ -269,9 +276,10 @@ impl Forwards for DraftForwards<'_> {
         // Two-stage prefill: the first token returns before the drafter's
         // last head fill ([`Forwards::finish_prefill`]).
         d.defer_prefill_tail(true);
-        if self.attempt_id.is_some() && start > 0 {
+        if batch_admission.is_some() && start > 0 {
             set_prefill_rewind(d, Some(start));
         }
+        let abort = || abort_requested(id, batch_admission);
         let outcome = spec_prefill(
             None,
             self.gpu,
@@ -283,10 +291,10 @@ impl Forwards for DraftForwards<'_> {
             start,
             start > 0,
             None,
-            &|| check_abort(id),
+            &abort,
         );
         d.defer_prefill_tail(false);
-        if self.attempt_id.is_some() && start > 0 {
+        if batch_admission.is_some() && start > 0 {
             set_prefill_rewind(d, None);
         }
         match outcome? {
@@ -301,10 +309,10 @@ impl Forwards for DraftForwards<'_> {
                 Ok(Some(first_token))
             }
             PrefillOutcome::Aborted => {
-                if let Some(attempt_id) = self.attempt_id {
+                if let Some((key, _)) = batch_admission {
                     eprintln!(
                         "[engine] speculative prefill abort: {}",
-                        serde_json::json!({"id": self.id, "attempt_id": attempt_id})
+                        serde_json::json!({"id": key.id, "attempt_id": key.attempt_id})
                     );
                 }
                 Ok(None)
@@ -349,13 +357,13 @@ impl Forwards for DraftForwards<'_> {
         position: usize,
     ) -> Result<bool, String> {
         let id = self.id;
-        let abort = || check_abort(id);
-        // Every shipped drafter handles the advance and returns `true` even
-        // when an abort stopped it; the part-run state is not kept live (on
-        // Qwen4 MTP the `commit_live` position gate refuses it). `false` only
-        // from the target fallback.
+        let batch_admission = self.batch_admission;
+        let abort = || abort_requested(id, batch_admission);
+        // Some drafters report "handled" after an abort interrupted their
+        // partial advance. The driver treats true as complete, so report the
+        // abort and let it roll back instead of committing every forced token.
         if spec_forced_advance(None, self.gpu, d, self.target, tokens, position, &abort)? {
-            return Ok(true);
+            return Ok(!abort());
         }
         match self
             .target
@@ -392,7 +400,9 @@ impl Forwards for DraftForwards<'_> {
         history.extend_from_slice(self.prompt);
         history.extend_from_slice(tail);
         let id = self.id;
+        let batch_admission = self.batch_admission;
         // The prefill's pick is not history.
+        let abort = || abort_requested(id, batch_admission);
         let outcome = spec_prefill(
             None,
             self.gpu,
@@ -404,7 +414,7 @@ impl Forwards for DraftForwards<'_> {
             0,
             false,
             None,
-            &|| check_abort(id),
+            &abort,
         )
         .map_err(|error| format!("spec_prefix_realign: {error}"))?;
         Ok(match outcome {
@@ -894,5 +904,24 @@ mod tests {
         assert!(!fed_keepable(9, 4, 5), "a part-run prompt is not kept");
         assert!(!fed_keepable(9, 0, 5), "an aborted advance or realign");
         assert!(!fed_keepable(9, 10, 5), "past the committed history");
+    }
+
+    #[test]
+    fn batch_abort_poll_matches_the_exact_admission_generation() {
+        let id = format!("spec-abort-generation-{}", std::process::id());
+        let attempt_id = 1;
+        let old = hipfire_engine::terminal::batch_announce_terminal(&id, attempt_id)
+            .expect("first batch admission");
+        assert!(hipfire_engine::terminal::batch_clear_terminal_at_generation(&id, attempt_id, old));
+        let current = hipfire_engine::terminal::batch_announce_terminal(&id, attempt_id)
+            .expect("replacement batch admission");
+        hipfire_engine::terminal::batch_apply_terminal_control("abort", &id, attempt_id);
+
+        let key = AttemptKey::new(&id, attempt_id);
+        assert!(!abort_requested(&id, Some((&key, old))));
+        assert!(abort_requested(&id, Some((&key, current))));
+        assert!(
+            hipfire_engine::terminal::batch_clear_terminal_at_generation(&id, attempt_id, current)
+        );
     }
 }
