@@ -14,7 +14,7 @@
 //! | `inkling2_gemm_hilo_f32` / `inkling2_control_up_blend_hilo` | the hi/lo PM twins through the fail-closed host classification ([`hilo_engine`]), the sink through `inkling2_gemm_hilo_f32_r1_own_gfx11` |
 //! | `inkling2_attn_decode_fa2_pos[_q8]` | the owned FA2 partial |
 //! | `inkling2_fz_attn_post_decode` | the owned attention epilogue |
-//! | `inkling2_fz_route_row` | the owned top-k + producer pair |
+//! | `inkling2_fz_route_row` | the owned top-k + producer pair (exact gfx1201: or, behind the lab switch [`RouteRowMode::Fused`], the guarded one-launch owned row) |
 //! | `inkling2_fz_gemv_segs` | (Halo only) the by-value-flattened `inkling2_fz_gemv_mq4v2_segs_flat` |
 //!
 //! The set lives in a thread-local scope guarded by an RAII value ([`OwnedSubstGuard`]): it is cleared on
@@ -258,11 +258,39 @@ impl OwnedSubstSet {
     }
 }
 
+/// Which route-row closure the owned program of exact gfx1201 launches. [`Self::Split`] (the default) is the
+/// owned top-k + producer pair, whose producer is the sealed-table `Conditional` (+48 launches per token);
+/// [`Self::Fused`] is the guarded one-launch row (`inkling2_fz_route_row_f32_own_gfx11`, the same table seal
+/// at kernarg +80), selected by the lab switch of the route-row seam
+/// ([`crate::inkling2_fuse_row::route_row_fused_selected`], `HIPFIRE_LAB_INKLING2_ROUTE_ROW_FUSED=1`: the one
+/// switch of every owned scope). The mode is fixed when the gfx1201 tables are registered
+/// ([`OwnedTables::route_row_mode`]) and the census of the collected body follows it; the other arches'
+/// registrations are always [`Self::Split`] (the gfx1100 scope reads the switch itself).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum RouteRowMode {
+    #[default]
+    Split,
+    Fused,
+}
+
+impl RouteRowMode {
+    /// The mode `arch` runs when the lab switch is `requested`: fused on exact gfx1201 only.
+    pub const fn of(arch: OwnedArch, requested: bool) -> Self {
+        if requested && matches!(arch, OwnedArch::Gfx1201) {
+            Self::Fused
+        } else {
+            Self::Split
+        }
+    }
+}
+
 /// The registered PM objects of the scope: the mix family entries and the facts of every pinned object.
 pub struct OwnedTables {
     mix: Arc<[MixEntry]>,
     /// `(artifact sha256, symbol, facts)` of every pinned PM object, in registration order.
     pinned: Vec<(String, String, Arc<NodeFacts>)>,
+    /// The route-row closure the scope launches (gfx1201 only is ever [`RouteRowMode::Fused`]).
+    route: RouteRowMode,
 }
 
 impl OwnedTables {
@@ -280,6 +308,12 @@ impl OwnedTables {
             .iter()
             .map(|(s, y, _)| (s.clone(), y.clone()))
             .collect()
+    }
+
+    /// The route-row closure of this registration; the census of a body collected under these tables is the
+    /// one of this mode.
+    pub fn route_row_mode(&self) -> RouteRowMode {
+        self.route
     }
 
     pub(crate) fn mix(&self) -> &Arc<[MixEntry]> {
@@ -469,8 +503,9 @@ pub const R9_PINNED_OBJECTS: &[&obj::PinnedObject] = &[];
 /// a hipcc object (flat FA2 partial, own post, flat hi/lo, flat segs, the fused route row) adds its
 /// [`HipccObject`] here and its seam to [`OwnedSubstSet::R9`]. Today: the flat hi/lo r1 and up+blend objects
 /// (one module), the flat FA2 partials (F16 and Q8), the owned route-row pair, the owned attention epilogue
-/// and the flat segs. The experts' two EXPERT-M1 entries (gate/up and down of one module) are the product
-/// default object.
+/// and the flat segs, and the guarded fused route row (launched only under [`RouteRowMode::Fused`], see
+/// [`r9_object_registered`]). The experts' two EXPERT-M1 entries (gate/up and down of one module) are the
+/// product default object.
 pub const R9_HIPCC_OBJECTS: &[HipccObject] = &[
     HipccObject {
         module: crate::inkling2_hilo::INKLING2_HILO_FLAT_GFX12_MODULE,
@@ -522,7 +557,23 @@ pub const R9_HIPCC_OBJECTS: &[HipccObject] = &[
         src: expert_m1::SRC,
         symbol: expert_m1::SYMBOL_DOWN,
     },
+    HipccObject {
+        module: INKLING2_FUSE_ROW_ROUTE_FUSED_OWN_MODULE,
+        src: INKLING2_FUSE_ROW_ROUTE_FUSED_OWN_HIP_SRC,
+        symbol: INKLING2_FZ_ROUTE_ROW_FUSED_OWN,
+    },
 ];
+
+/// Whether `h` is loaded for the route-row closure `route`: the pair under [`RouteRowMode::Split`], the fused
+/// row under [`RouteRowMode::Fused`]; every other object is closure-independent. Recognition as an owned
+/// object ([`is_r9_owned_object`]) covers every entry regardless of the mode.
+pub fn r9_object_registered(h: &HipccObject, route: RouteRowMode) -> bool {
+    match h.symbol {
+        INKLING2_FZ_ROUTE_TOPK_OWN | INKLING2_FZ_ROUTE_PROD_OWN => route == RouteRowMode::Split,
+        INKLING2_FZ_ROUTE_ROW_FUSED_OWN => route == RouteRowMode::Fused,
+        _ => true,
+    }
+}
 
 impl Gpu {
     /// [`Gpu::owned_subst_register`] on exact gfx1201: the 11 mix twins ([`obj::MIX_GFX1201`]), then
@@ -541,13 +592,20 @@ impl Gpu {
                 .remove(0);
             pinned.push((o.sha256.to_owned(), o.symbol.to_owned(), facts));
         }
-        for h in R9_HIPCC_OBJECTS {
+        let route = RouteRowMode::of(
+            OwnedArch::Gfx1201,
+            crate::inkling2_fuse_row::route_row_fused_selected(),
+        );
+        for h in R9_HIPCC_OBJECTS
+            .iter()
+            .filter(|h| r9_object_registered(h, route))
+        {
             self.ensure_kernel(h.module, h.src, h.symbol)
                 .map_err(|e| format!("owned substitution: load {}: {e:?}", h.symbol))?;
         }
         let (mix, mix_pinned) = self.inkling2_mix_pm_register_gfx1201()?;
         pinned.extend(mix_pinned);
-        Ok(Arc::new(OwnedTables { mix, pinned }))
+        Ok(Arc::new(OwnedTables { mix, pinned, route }))
     }
 
     /// [`Gpu::owned_subst_register`] on exact gfx1151: the 11 Halo mix twins, then [`HALO_PINNED_OBJECTS`]
@@ -570,7 +628,11 @@ impl Gpu {
             self.ensure_kernel(h.module, h.src, h.symbol)
                 .map_err(|e| format!("owned substitution: load {}: {e:?}", h.symbol))?;
         }
-        Ok(Arc::new(OwnedTables { mix, pinned }))
+        Ok(Arc::new(OwnedTables {
+            mix,
+            pinned,
+            route: RouteRowMode::Split,
+        }))
     }
 }
 
@@ -654,7 +716,11 @@ impl Gpu {
             INKLING2_HILO_SINK_GFX11_SYMBOL,
         )
         .map_err(|e| load_err(INKLING2_HILO_SINK_GFX11_SYMBOL, e))?;
-        Ok(Arc::new(OwnedTables { mix, pinned }))
+        Ok(Arc::new(OwnedTables {
+            mix,
+            pinned,
+            route: RouteRowMode::Split,
+        }))
     }
 
     /// Enter the substitution scope. Errors: not an [`OwnedArch`] (exact gfx1100, gfx1151 or gfx1201), a set the
@@ -1213,6 +1279,63 @@ mod tests {
     }
 
     #[test]
+    fn the_route_row_mode_is_fused_on_gfx1201_only_and_only_on_request() {
+        for arch in OwnedArch::ALL {
+            assert_eq!(
+                RouteRowMode::of(arch, false),
+                RouteRowMode::Split,
+                "{arch:?}"
+            );
+            let want = if arch == OwnedArch::Gfx1201 {
+                RouteRowMode::Fused
+            } else {
+                RouteRowMode::Split
+            };
+            assert_eq!(RouteRowMode::of(arch, true), want, "{arch:?}");
+        }
+        assert_eq!(RouteRowMode::default(), RouteRowMode::Split);
+    }
+
+    #[test]
+    fn the_gfx1201_route_objects_follow_the_mode_and_are_all_owned() {
+        let by = |route: RouteRowMode| -> Vec<&'static str> {
+            R9_HIPCC_OBJECTS
+                .iter()
+                .filter(|h| r9_object_registered(h, route))
+                .map(|h| h.symbol)
+                .collect()
+        };
+        assert_eq!(
+            by(RouteRowMode::Split),
+            [INKLING2_FZ_ROUTE_TOPK_OWN, INKLING2_FZ_ROUTE_PROD_OWN]
+        );
+        assert_eq!(by(RouteRowMode::Fused), [INKLING2_FZ_ROUTE_ROW_FUSED_OWN]);
+        // The fused entry is its own module and source, and the owned-object recognition covers it in both
+        // modes (a Redline recorder never records it); the incumbent symbol is still not owned.
+        let fused = R9_HIPCC_OBJECTS
+            .iter()
+            .find(|h| h.symbol == INKLING2_FZ_ROUTE_ROW_FUSED_OWN)
+            .expect("fused route row registered");
+        assert_eq!(fused.module, INKLING2_FUSE_ROW_ROUTE_FUSED_OWN_MODULE);
+        assert!(fused.src == INKLING2_FUSE_ROW_ROUTE_FUSED_OWN_HIP_SRC);
+        assert!(OwnedArch::Gfx1201.is_owned_object(INKLING2_FZ_ROUTE_ROW_FUSED_OWN, None));
+        assert!(!OwnedArch::Gfx1100.is_owned_object(INKLING2_FZ_ROUTE_ROW_FUSED_OWN, None));
+        assert!(!OwnedArch::Gfx1201.is_owned_object("inkling2_fz_route_row_f32", None));
+    }
+
+    #[test]
+    fn the_tables_record_their_route_row_mode() {
+        for route in [RouteRowMode::Split, RouteRowMode::Fused] {
+            let t = OwnedTables {
+                mix: Arc::from(Vec::<MixEntry>::new()),
+                pinned: Vec::new(),
+                route,
+            };
+            assert_eq!(t.route_row_mode(), route);
+        }
+    }
+
+    #[test]
     fn each_arch_enters_only_its_own_set() {
         let a1100 = Some(OwnedArch::Gfx1100);
         let a1151 = Some(OwnedArch::Gfx1151);
@@ -1619,6 +1742,7 @@ mod tests {
         Arc::new(OwnedTables {
             mix: Arc::from(Vec::<MixEntry>::new()),
             pinned: Vec::new(),
+            route: RouteRowMode::Split,
         })
     }
 
