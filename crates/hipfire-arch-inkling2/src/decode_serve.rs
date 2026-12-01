@@ -321,7 +321,7 @@ impl DecodeServe {
     /// a quarantined program is retained, never dropped) and the dormant R tape. `false` = unproven.
     #[cfg(feature = "lab")]
     fn owned_release(&mut self, gpu: &mut Gpu) -> bool {
-        let safe = self.owned.release();
+        let safe = self.owned.release(gpu);
         if !safe {
             gpu.quarantine_retained_replay_owners("the owned program's retirement is unproven");
         }
@@ -1003,12 +1003,30 @@ pub mod owned_glue {
     use std::sync::Arc;
 
     /// An admitted program with what its witness rests on: the sealed tables stay registered, and the PM
-    /// objects stay registered, for the program's life.
+    /// objects stay registered, for the program's life. The order token is a device allocation the program
+    /// owns: a `GpuTensor` has no `Drop`, so [`OwnedProgram::retire`] (not a plain drop) returns it.
     pub struct OwnedProgram {
         pub(super) admitted: AdmittedProgram,
         _registry: SealedTableRegistry,
-        _order_token: Option<GpuTensor>,
+        order_token: Option<GpuTensor>,
         _tables: Arc<OwnedTables>,
+    }
+
+    impl OwnedProgram {
+        /// Tear the program down against the device: its queue first (idle: every owned step blocks to
+        /// retirement), then the order token goes back to the pool.
+        fn retire(self, gpu: &mut Gpu) {
+            let OwnedProgram {
+                admitted,
+                _registry,
+                order_token,
+                _tables,
+            } = self;
+            drop(admitted);
+            if let Some(token) = order_token {
+                let _ = gpu.free_tensor(token);
+            }
+        }
     }
 
     /// The per-load owned route state: the controller and the registered PM objects.
@@ -1043,7 +1061,12 @@ pub mod owned_glue {
             self.ctl.counters()
         }
 
-        pub(super) fn release(&mut self) -> bool {
+        /// Release the held program: its queue and its order token (idle: every owned step blocks to
+        /// retirement). `false` when a quarantined program is retained instead.
+        pub(super) fn release(&mut self, gpu: &mut Gpu) -> bool {
+            if let Some(program) = self.ctl.take_program() {
+                program.retire(gpu);
+            }
             self.ctl.release()
         }
 
@@ -1103,6 +1126,10 @@ pub mod owned_glue {
     impl OwnedHost for GpuHost<'_> {
         type Program = OwnedProgram;
         type Key = DecodeStepKey;
+
+        fn retire(&mut self, program: OwnedProgram) {
+            program.retire(self.gpu);
+        }
 
         fn warmed(&self) -> bool {
             self.warmed
@@ -1182,7 +1209,7 @@ pub mod owned_glue {
             let plan = DecodeStepPlan { key: key.clone() };
             let out = match build_program(self.gpu, cfg, gw, gs, &arena, &plan, &tables) {
                 Err(e) => decline_bucket(e),
-                Ok(authored) => {
+                Ok(mut authored) => {
                     let bindings = OwnedBindings {
                         weights: gw,
                         arena: &mut arena,
@@ -1194,10 +1221,16 @@ pub mod owned_glue {
                         Prepared::Ready(admitted) => HostPrepared::Ready(OwnedProgram {
                             admitted,
                             _registry: authored.registry,
-                            _order_token: authored.order_token,
+                            order_token: authored.order_token,
                             _tables: tables,
                         }),
-                        Prepared::Declined(d) => HostPrepared::Declined(d),
+                        Prepared::Declined(d) => {
+                            // Nothing was submitted: the order token goes back to the pool.
+                            if let Some(token) = authored.order_token.take() {
+                                let _ = self.gpu.free_tensor(token);
+                            }
+                            HostPrepared::Declined(d)
+                        }
                         Prepared::Fatal { reason } => HostPrepared::Fatal(reason),
                     }
                 }

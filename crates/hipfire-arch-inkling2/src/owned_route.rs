@@ -122,6 +122,12 @@ pub trait OwnedHost {
     /// Latch the load's health (and, for `Quarantined`, quarantine the device owners). Called at most once per
     /// failed token.
     fn latch(&mut self, health: DecodeHealth, reason: &str);
+    /// A program the controller no longer holds (its key changed, its grant could not be revalidated, or a
+    /// refused step left its queue idle): hand back whatever device memory it owns outside its queue. The
+    /// queue is idle here (every owned step blocks to retirement). The default drops the program.
+    fn retire(&mut self, program: Self::Program) {
+        drop(program);
+    }
 }
 
 struct Slot<P, K> {
@@ -187,6 +193,12 @@ impl<P, K: Clone + PartialEq> OwnedController<P, K> {
     /// Whether a program is held (idle).
     pub fn holds_program(&self) -> bool {
         self.slot.is_some()
+    }
+
+    /// Take the held program (idle) out of the controller, so the caller can return its device memory before
+    /// it drops ([`OwnedHost::retire`] does the same for a program the controller drops itself).
+    pub fn take_program(&mut self) -> Option<P> {
+        self.slot.take().map(|s| s.program)
     }
 
     /// Drop the held program (idle: every step blocks to retirement). `false` when a quarantined program is
@@ -266,7 +278,9 @@ impl<P, K: Clone + PartialEq> OwnedController<P, K> {
         }
         if self.slot.as_ref().is_none_or(|s| s.key != key) {
             // One active program per load: idle and destroy the old one before the new one exists.
-            self.slot = None;
+            if let Some(old) = self.slot.take() {
+                h.retire(old.program);
+            }
             self.counters.prepares += 1;
             match h.prepare(&key) {
                 HostPrepared::Ready(program) => {
@@ -296,7 +310,9 @@ impl<P, K: Clone + PartialEq> OwnedController<P, K> {
             if let Err(d) = h.revalidate(&mut slot.program) {
                 // A grant that cannot be revalidated: the program is dropped (idle) and the decline latches
                 // at its scope (a second revalidation at one free-counter value is bucket-sticky).
-                self.slot = None;
+                if let Some(old) = self.slot.take() {
+                    h.retire(old.program);
+                }
                 self.record_decline(Some(bucket), d);
                 self.counters.fallback_tokens += 1;
                 return OwnedStep::ToR;
@@ -339,7 +355,9 @@ impl<P, K: Clone + PartialEq> OwnedController<P, K> {
                     }
                 } else {
                     // NeedsReset: invalidate the executable identity (the queue is idle: proven by the join).
-                    self.slot = None;
+                    if let Some(old) = self.slot.take() {
+                        h.retire(old.program);
+                    }
                 }
                 self.fail(h, rec, health)
             }
