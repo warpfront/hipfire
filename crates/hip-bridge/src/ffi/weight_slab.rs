@@ -419,6 +419,44 @@ impl SlabBook {
         Ok(Released::Held)
     }
 
+    /// The `(base, bytes)` of the live, sealed, non-retired slab that holds
+    /// the view `[start, start + len)` entirely in placed bytes. Refuses an
+    /// empty range, an unlocated address, an open slab (holes still reusable),
+    /// a retired slab, a range past the placement cursor, and a range that
+    /// overlaps a recorded free hole.
+    pub(crate) fn sealed_parent(&self, start: usize, len: usize) -> Result<(usize, usize), String> {
+        let end = start
+            .checked_add(len)
+            .filter(|_| len > 0)
+            .ok_or_else(|| format!("slab view 0x{start:x}+{len} is empty or overflows"))?;
+        let base = self
+            .locate(start)
+            .ok_or_else(|| format!("slab view 0x{start:x} belongs to no live slab"))?;
+        let slab = &self.slabs[&base];
+        if !slab.sealed {
+            return Err(format!("slab 0x{base:x} is still open"));
+        }
+        if slab.retired || slab.live == 0 {
+            return Err(format!("slab 0x{base:x} is retired"));
+        }
+        let (off, off_end) = (start - base, end - base);
+        if off_end > slab.size || off_end > slab.cursor {
+            return Err(format!(
+                "slab view 0x{start:x}+{len} lies beyond slab 0x{base:x}'s placed bytes"
+            ));
+        }
+        if slab
+            .holes
+            .iter()
+            .any(|(&h, &hl)| off < h + hl && h < off_end)
+        {
+            return Err(format!(
+                "slab view 0x{start:x}+{len} overlaps a freed hole of slab 0x{base:x}"
+            ));
+        }
+        Ok((base, slab.size))
+    }
+
     /// Forget a retired slab (its `hipFree` was issued).
     pub(crate) fn remove(&mut self, base: usize) {
         self.slabs.remove(&base);
@@ -499,6 +537,13 @@ impl SlabInner {
     }
 }
 
+/// A weight scope packs unless allocations are paired one to one: the
+/// check/digest environment latch or an active plan tape. Pairing wins over
+/// the programmatic latch.
+fn scope_must_stay_unpacked(pairing_latch: bool, plan_active: bool) -> bool {
+    pairing_latch || plan_active
+}
+
 fn view(ptr: usize, size: usize) -> DeviceBuffer {
     DeviceBuffer {
         ptr: ptr as *mut std::ffi::c_void,
@@ -542,8 +587,15 @@ impl HipRuntime {
     /// scope's mode (`default` is ignored).
     pub fn slab_scope_begin_with(&self, default: Option<SlabMode>) {
         let mut inner = self.slabs.lock();
-        if inner.depth == 0 && (crate::registry::enabled() || self.plan.active()) {
-            // Recording modes pair allocations one to one; stay out of them.
+        if inner.depth == 0
+            && scope_must_stay_unpacked(
+                crate::registry::requires_individual_allocations(),
+                self.plan.active(),
+            )
+        {
+            // Pairing modes (check/digest latch, plan tape) match allocations
+            // one to one; stay out of them. The programmatic registry latch
+            // records provenance only and does not unpack.
             inner.mode = Some(SlabMode::Off);
         }
         if inner.depth == 0 {
@@ -798,6 +850,28 @@ impl HipRuntime {
         freed
     }
 
+    /// Parent `(base, bytes)` of a packed weight view: `Ok(None)` when `buf`
+    /// is not a slab view at all, `Ok(Some(..))` when a live, sealed,
+    /// non-retired slab whose owner matches contains the whole view, and an
+    /// error for an open slab, a reused hole or a retired/rolled-back slab.
+    pub fn sealed_weight_parent(&self, buf: &DeviceBuffer) -> HipResult<Option<(usize, usize)>> {
+        if buf.ownership != DeviceBufferOwnership::SlabView {
+            return Ok(None);
+        }
+        let inner = self.slabs.lock();
+        let (base, bytes) = inner
+            .book
+            .sealed_parent(buf.ptr as usize, buf.size)
+            .map_err(|e| HipError::new(0, &e))?;
+        match inner.owners.get(&base) {
+            Some(owner) if owner.size() == bytes => Ok(Some((base, bytes))),
+            _ => Err(HipError::new(
+                0,
+                &format!("slab 0x{base:x} has no live owner of {bytes} bytes"),
+            )),
+        }
+    }
+
     /// Counters of this runtime's slabs.
     pub fn slab_stats(&self) -> SlabStats {
         self.slabs.lock().book.snapshot()
@@ -992,5 +1066,92 @@ mod tests {
         for pair in spans.windows(2) {
             assert!(pair[0].0 + pair[0].1 <= pair[1].0);
         }
+    }
+
+    #[test]
+    fn programmatic_latch_alone_packs() {
+        crate::registry::enable_programmatic();
+        assert!(crate::registry::enabled());
+        // Clean control: with no pairing latch and no plan the scope packs.
+        assert!(!scope_must_stay_unpacked(false, false));
+        if !crate::registry::requires_individual_allocations() {
+            assert!(!scope_must_stay_unpacked(
+                crate::registry::requires_individual_allocations(),
+                false
+            ));
+        }
+    }
+
+    #[test]
+    fn pairing_latch_plan_or_both_never_pack() {
+        // check/digest latch, with and without the programmatic latch set.
+        assert!(scope_must_stay_unpacked(true, false));
+        // Both latches: pairing wins (the predicate ignores the programmatic one).
+        crate::registry::enable_programmatic();
+        assert!(scope_must_stay_unpacked(true, false));
+        // Plan tape active.
+        assert!(scope_must_stay_unpacked(false, true));
+        assert!(scope_must_stay_unpacked(true, true));
+    }
+
+    fn sealed_book() -> (SlabBook, usize, usize, usize) {
+        let mut book = SlabBook::default();
+        book.open_slab(0x10_0000, 8 * MIB);
+        let (a, _) = book.place(MIB).unwrap();
+        let (b, _) = book.place(MIB).unwrap();
+        let (c, _) = book.place(MIB).unwrap();
+        (book, a, b, c)
+    }
+
+    #[test]
+    fn sealed_parent_positive_control() {
+        let (mut book, a, b, c) = sealed_book();
+        book.seal_all();
+        for p in [a, b, c] {
+            assert_eq!(book.sealed_parent(p, MIB), Ok((0x10_0000, 8 * MIB)));
+        }
+        // Interior sub-range is contained; the whole view stays legal.
+        assert_eq!(book.sealed_parent(b + 64, 128), Ok((0x10_0000, 8 * MIB)));
+    }
+
+    #[test]
+    fn sealed_parent_refuses_open_slab() {
+        let (book, a, _, _) = sealed_book();
+        assert!(book.sealed_parent(a, MIB).unwrap_err().contains("open"));
+    }
+
+    #[test]
+    fn sealed_parent_refuses_reused_hole() {
+        let (mut book, a, b, c) = sealed_book();
+        book.release(b, MIB).unwrap();
+        // A new view reuses the hole while the slab is still open.
+        let (d, stale) = book.place(MIB / 2).unwrap();
+        assert!(stale && d == b);
+        book.seal_all();
+        // The tail of the old hole is free: the stale range no longer holds b.
+        assert!(book.sealed_parent(b, MIB).is_err());
+        assert!(book.sealed_parent(b + MIB / 2, MIB / 2).is_err());
+        // Neighbours and the new view are intact.
+        assert!(book.sealed_parent(a, MIB).is_ok());
+        assert!(book.sealed_parent(c, MIB).is_ok());
+        assert!(book.sealed_parent(d, MIB / 2).is_ok());
+        // Past the placement cursor is refused too.
+        assert!(book.sealed_parent(c + MIB, 4096).is_err());
+    }
+
+    #[test]
+    fn sealed_parent_refuses_after_rolled_back_load() {
+        let (mut book, a, b, c) = sealed_book();
+        book.seal_all();
+        assert!(book.sealed_parent(a, MIB).is_ok());
+        for p in [a, b, c] {
+            book.release(p, MIB).unwrap();
+        }
+        assert!(book.sealed_parent(a, MIB).unwrap_err().contains("retired"));
+        book.remove(0x10_0000);
+        assert!(book
+            .sealed_parent(a, MIB)
+            .unwrap_err()
+            .contains("no live slab"));
     }
 }

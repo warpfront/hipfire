@@ -129,6 +129,14 @@ pub fn enabled() -> bool {
     *ENABLED || PROGRAMMATIC.load(Ordering::SeqCst)
 }
 
+/// Whether allocations must pair one to one with the checker/digest
+/// diagnostics: the environment latch alone. The programmatic latch records
+/// provenance only and never forces individual allocations, so a weight-slab
+/// scope may keep packing while it is set.
+pub fn requires_individual_allocations() -> bool {
+    *ENABLED
+}
+
 pub(crate) fn record(base: usize, bytes: usize, kind: AllocationKind) {
     if enabled() {
         insert(base, bytes, kind);
