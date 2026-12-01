@@ -18701,6 +18701,10 @@ impl Qwen4GpuForward {
                 .map(|layer| format!("{:#x}", layer.recurrent.buf.as_ptr() as usize));
             let eligible = bundle.image_context.is_none()
                 && n == 1
+                && !self.prefill_scope
+                // ponytail: keep zero-block QSA forwards on HIP until the tape
+                // can record and replay pooling with zero complete blocks.
+                && next_position >= config.indexer_compress_ratio - 1
                 && gpu
                     .replay
                     .route_identity(QWEN4_GDN_SLOT_IDENTITY_KEY)
