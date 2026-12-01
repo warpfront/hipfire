@@ -23,6 +23,8 @@ import engine_loop_ab as h
 
 BATCH = 4
 TIMEOUT = 180
+LAUNCH_LIMIT = 100_000
+LANE_WRITES = {"kv_cache_write_q8_0_independent", "kv_cache_write_q8_0_independent_masked"}
 
 
 def make_request(text, max_tokens, *, temperature=0.0, seed=None, repeat_penalty=None):
@@ -88,15 +90,18 @@ def run_group(d, group, results, order):
             order.append((typ, rid))
 
 
-def run_case(args, label, mode, requests, concurrent):
-    env = h.arm_env({"env": {"HIPFIRE_QWEN4_LANE_ROW_EXACT": mode}}, "engine")
+def run_case(args, label, mode, requests, concurrent, *, row_budget=4096, trace=False):
+    flags = {"HIPFIRE_QWEN4_LANE_ROW_EXACT": mode}
+    if trace:
+        flags["HIPFIRE_LAUNCH_DUMP"] = str(LAUNCH_LIMIT)
+    env = h.arm_env({"env": flags}, "engine")
     d = h.Daemon(str(args.daemon), env, str(args.out / label), args.timeout)
     results, order = {}, []
     try:
         ack = d.load(str(args.fixture), {
             "max_seq": 4096,
             "continuous_batch_size": BATCH,
-            "serve_vmm_batch": {"sampled": True},
+            "serve_vmm_batch": {"sampled": True, "max_batch_tokens": row_budget},
         })
         if concurrent:
             for i in range(0, len(requests), BATCH):
@@ -191,10 +196,44 @@ def check_sparse_pair(requests, results, order, failures):
 
 
 def check_ack(label, ack, expected):
-    got = ack.get("continuous_batch_exact")
-    if type(got) is not bool or got is not expected:
-        raise AssertionError(f"{label}: continuous_batch_exact must be bool {expected}, got {got!r} "
-                             f"({type(got).__name__})")
+    for key, want in (("continuous_batch_exact", expected),
+                      ("continuous_batch_nonexact", not expected)):
+        if ack.get(key) is not want:
+            raise AssertionError(f"{label}: {key} must be {want}, got {ack.get(key)!r}")
+
+
+def check_dispatch(args, requests):
+    short = [(rid, {**req, "max_tokens": 4 if i < 2 else 12})
+             for i, (rid, req) in enumerate(requests)]
+    for budget in (1, 2):
+        label = f"budget-{budget}"
+        ack, _, _ = run_case(args, label, "off", [], concurrent=False, row_budget=budget)
+        assert ack.get("continuous_batch_row_budget") == budget, (label, ack)
+        check_ack(label, ack, budget == 1)
+
+    for permutation, expected_slots in (
+        ((2, 3, 0, 1), (0, 1)),
+        ((2, 0, 3, 1), (0, 2)),
+        ((0, 1, 2, 3), (2, 3)),
+    ):
+        label = f"dispatch-{expected_slots[0]}-{expected_slots[1]}"
+        group = [short[i] for i in permutation]
+        _, results, order = run_case(args, label, "greedy", group, concurrent=True, trace=True)
+        failures = []
+        check_c4_overlap(label, group, results, order, failures)
+        assert not failures, failures
+        slots = tuple(results[rid]["done"]["continuous_batch"]["lane"] for rid in ("S0", "T0"))
+        assert slots == expected_slots, (label, slots)
+        # Only the mixed forward scatters per-lane KV on this Gemma route.
+        launches = writes = 0
+        with (args.out / f"{label}.stderr").open() as log:
+            for line in log:
+                if line.startswith("[launch-dump] "):
+                    launches += 1
+                    writes += line.split(maxsplit=3)[2] in LANE_WRITES
+        assert 0 < launches < LAUNCH_LIMIT, (label, "missing or truncated launch dump", launches)
+        assert (writes > 0) == (slots == (0, 1)), (label, "mixed KV writes", writes)
+        print(f"{label}: {writes} mixed KV writes")
 
 
 def main():
@@ -231,7 +270,8 @@ def main():
     check_ack("C1 seeded + sampled lanes", c1_ack, True)
     check_ack("C4 off + sampled lanes", off_ack, False)
     check_ack("C4 greedy + sampled lanes", greedy_ack, False)
-    print("PASS: Gemma 4 greedy C1/C4 ids+positions, completions, overlap, sparse slots 2/3, and exact acks")
+    check_dispatch(args, sparse)
+    print("PASS: Gemma 4 C1/C4 parity, exact acks, and dense/sparse pair dispatch")
 
 
 if __name__ == "__main__":
