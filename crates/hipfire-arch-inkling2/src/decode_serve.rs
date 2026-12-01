@@ -1027,17 +1027,23 @@ pub fn admit_row(bundle: &Inkling2Bundle, gpu: &Gpu) -> Result<(), String> {
     }
     // The D5/D6 slow rungs (qt48/qt49 bodies) are functionally served through
     // the eager F16-control path, but the retained/graph row stays refused
-    // until the fast decode lands (ruling 2: required follow-up,
+    // until the fast core lands (ruling 2: required follow-up,
     // recorded here as a deferred gate — never silently lowered by the F16
     // fallback). The qt49 blocked PREFILL with the fast grouped core is
     // admitted separately (D1: KLD + served TTFT proven,
-    // `XtsRouteCapability::qt49_prefill_core_admitted`); this refusal is the
-    // decode-serve (retained/graph) row only.
+    // `XtsRouteCapability::qt49_prefill_core_admitted`); the qt49 DECODE serve
+    // (retained/graph) is admitted on exact gfx1100 only (D1 step 4: M1 oracle
+    // + served decode A/B + eyeballed battery+chain,
+    // `XtsRouteCapability::qt49_decode_core_admitted`). qt48 and non-gfx1100
+    // qt49 stay on this refusal.
     let slow_body = bundle
         .gpu_weights
         .as_ref()
         .and_then(|w| w.xts_routes.as_ref())
-        .is_some_and(|cap| cap.body_qt == 48 || cap.body_qt == 49);
+        .is_some_and(|cap| {
+            cap.body_qt == 48
+                || (cap.body_qt == 49 && !cap.qt49_decode_core_admitted(gpu.arch_caps.is_gfx1100()))
+        });
     if slow_body {
         let qt = bundle
             .gpu_weights

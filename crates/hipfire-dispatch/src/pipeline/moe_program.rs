@@ -8554,8 +8554,7 @@ pub fn grouped_qt49_gemm_prepared(
     match tier {
         PrefillActTier::A8 => {
             // EXPERT-M1-qt49 one-row twin: exact gfx1100, attested, registered
-            // tuple, `HIPFIRE_INKLING2_QT49_M1=1`. Off (default) the incumbent
-            // entry below runs (gate-inert).
+            // tuple (product-default; the incumbent entry below runs on miss).
             if hip!(gpu.m1_qt49_bind(
                 t.expert_weight_ptrs,
                 t.expert_tile_ids,
