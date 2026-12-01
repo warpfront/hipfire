@@ -2519,15 +2519,24 @@ pub(crate) fn run() {
     let inkling2_xts = inkling2_recipe.xts;
     let inkling2_base = inkling2_recipe.base;
     let inkling2_mq5 = inkling2_recipe.mq5;
-    let inkling2_rung = inkling2_xts || inkling2_base || inkling2_mq5;
+    let inkling2_mq3 = inkling2_recipe.mq3;
+    let inkling2_rung = inkling2_xts || inkling2_base || inkling2_mq5 || inkling2_mq3;
     let inkling2_f16_router = inkling2_recipe.f16_router;
     let inkling2_layout = if inkling2_mq5 {
         crate::inkling2_xts::Layout::mini_mq5()
+    } else if inkling2_mq3 {
+        crate::inkling2_xts::Layout::mini_mq3()
     } else {
         crate::inkling2_xts::Layout::mini()
     };
     if inkling2_rung {
-        let width = if inkling2_mq5 { "qt48" } else { "qt44" };
+        let width = if inkling2_mq5 {
+            "qt48"
+        } else if inkling2_mq3 {
+            "qt49"
+        } else {
+            "qt44"
+        };
         eprintln!(
             "Inkling-2 {} layout {}: symmetric {} attention/experts, padded down {}->{}, \
              unit AWQ sidecars, F16 routers, {} embed{}",
@@ -2536,12 +2545,12 @@ pub(crate) fn run() {
             width,
             inkling2_layout.inter,
             inkling2_layout.down_k_phys,
-            if inkling2_base || inkling2_mq5 {
+            if inkling2_base || inkling2_mq5 || inkling2_mq3 {
                 "symmetric"
             } else {
                 "affine"
             },
-            if inkling2_mq5 && !inkling2_base {
+            if (inkling2_mq5 || inkling2_mq3) && !inkling2_base {
                 " (retained qt44 unembed)"
             } else {
                 ""
@@ -3653,7 +3662,7 @@ pub(crate) fn run() {
                 .or_else(|| name.strip_suffix(".experts.w2_weight"))
                 .unwrap_or_else(|| panic!("unexpected inkling2 expert name {name}"));
             if inkling2_rung {
-                // XTS/base/mq5 layout: symmetric body-qt experts, down zero-padded 1152->1280
+                // XTS/base/mq5/mq3 layout: symmetric body-qt experts, down zero-padded 1152->1280
                 // before the FWHT, one all-ones F16 sidecar per tensor.
                 let tensors = crate::inkling2_xts::encode_experts(
                     &inkling2_layout,
@@ -3676,7 +3685,13 @@ pub(crate) fn run() {
                     if is_nvfp4 { "NVFP4" } else { "MXFP8" },
                     name,
                     experts,
-                    if inkling2_mq5 { "qt48" } else { "qt44" },
+                    if inkling2_mq5 {
+                        "qt48"
+                    } else if inkling2_mq3 {
+                        "qt49"
+                    } else {
+                        "qt44"
+                    },
                     if is_w13 { "" } else { " (padded K 1152->1280)" }
                 );
                 st_files[*file_idx].drop_tensor_pages(name);
@@ -3725,11 +3740,11 @@ pub(crate) fn run() {
             continue;
         }
 
-        // ── Inkling-2 XTS/base/mq5 (arch 24): calibrated attention + token IO ──────
+        // ── Inkling-2 XTS/base/mq5/mq3 (arch 24): calibrated attention + token IO ──────
         // Attention: symmetric body-qt + unit sidecar. Embed: the incumbent affine
         // encoder on `xt`, symmetric body-qt everywhere else (the D1 rung's only
-        // delta; the D5 rung's embed is always symmetric). Unembed: symmetric RTN
-        // at the rung width (retained qt44 on the D5 `xt` rung).
+        // delta; the D5/D6 rungs' embed is always symmetric). Unembed: symmetric RTN
+        // at the rung width (retained qt44 on the D5/D6 `xt` rungs).
         if inkling2_rung {
             let attn_k = crate::inkling2_xts::attn_site_k(&inkling2_layout, name);
             let embed = crate::inkling2_xts::is_embed(name);
@@ -3747,7 +3762,7 @@ pub(crate) fn run() {
                     &fp8_scale_for,
                     &st_files,
                 );
-                let unembed_qt = if inkling2_mq5 && !inkling2_base {
+                let unembed_qt = if (inkling2_mq5 || inkling2_mq3) && !inkling2_base {
                     44u8
                 } else {
                     inkling2_layout.qt
@@ -3761,7 +3776,7 @@ pub(crate) fn run() {
                         &f32_data,
                         rows,
                         k,
-                        inkling2_base || inkling2_mq5,
+                        inkling2_base || inkling2_mq5 || inkling2_mq3,
                     )
                 } else {
                     crate::inkling2_xts::encode_unembed(name, &f32_data, rows, k, unembed_qt)
@@ -3773,6 +3788,8 @@ pub(crate) fn run() {
                 quantized_params += n_elements as u64;
                 let tag = if inkling2_mq5 {
                     if inkling2_base { "BASE-qt48" } else { "XTS-qt48" }
+                } else if inkling2_mq3 {
+                    if inkling2_base { "BASE-qt49" } else { "XTS-qt49" }
                 } else if inkling2_base {
                     "BASE-qt44"
                 } else {
@@ -3785,12 +3802,12 @@ pub(crate) fn run() {
                     meta.shape,
                     n_elements,
                     if embed {
-                        if inkling2_base || inkling2_mq5 {
+                        if inkling2_base || inkling2_mq5 || inkling2_mq3 {
                             " [symmetric rung]"
                         } else {
                             " [affine, copied encoder]"
                         }
-                    } else if unembed && inkling2_mq5 && !inkling2_base {
+                    } else if unembed && (inkling2_mq5 || inkling2_mq3) && !inkling2_base {
                         " [retained qt44 unembed]"
                     } else {
                         ""
