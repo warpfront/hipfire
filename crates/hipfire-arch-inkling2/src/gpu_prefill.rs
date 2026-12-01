@@ -3753,20 +3753,19 @@ fn experts_rows(
         })
         && gpu.arch_caps.is_gfx1201();
     // `awq_scale` is never set on expert weights (`wt_from_raw` leaves it
-    // `None`; expert AWQ rides in the `gu_awq_ptrs` sidecar tables), so the
-    // earlier `awq_scale.is_some()` conjunct below dead-routed this opt-in:
-    // the core never fired (bit-identical KLD, no grouped kernel in the
-    // inventory). Gate on the width plus the loader's symmetric-experts
-    // attestation instead; the launcher re-checks `expert_m1_attested`
-    // fail-closed.
+    // `None`; expert AWQ rides in the `gu_awq_ptrs` sidecar tables), so
+    // gating on it dead-routed this opt-in. Gate on the width plus the
+    // loader's prefill admission instead; the launcher re-checks
+    // `expert_m1_attested` fail-closed.
     let qt49_grouped = *QT49_GROUPED_OPT_IN
         && layer.experts.first().is_some_and(|x| {
             x.gate_up.gpu_dtype == DType::MQ3G256V2
         })
         && c.gw.xts_routes.as_ref().is_some_and(|cap| {
-            cap.body_qt == 49 && cap.n_layers > 0 && cap.expert_symmetric_layers == cap.n_layers
-        })
-        && (gpu.arch_caps.is_gfx1201() || gpu.arch_caps.is_gfx1100());
+            cap.qt49_prefill_core_admitted(
+                gpu.arch_caps.is_gfx1201() || gpu.arch_caps.is_gfx1100(),
+            )
+        });
     let route_row = n == 1
         && c.mode.grouped
         && c.routes.experts == PrefillActTier::A8

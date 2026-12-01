@@ -1175,6 +1175,20 @@ impl XtsRouteCapability {
             },
         )
     }
+
+    /// Prefill-only admission of the fast grouped core for a qt49 body (D1):
+    /// the width is qt49, every layer's experts symmetric, on exact gfx1100
+    /// or gfx1201. The KLD re-pin (ON 0.107422 vs OFF 0.107450, delta CI
+    /// contains 0) and the served TTFT A/B (11.6x at 689 tokens, 11.8x at
+    /// 5302) proved this prefill route; the decode serve (retained/graph)
+    /// stays on the refused row until EXPERT-M1 lands
+    /// ([`crate::decode_serve::admit_row`]).
+    pub fn qt49_prefill_core_admitted(&self, gfx1100_or_gfx1201: bool) -> bool {
+        self.body_qt == 49
+            && self.n_layers > 0
+            && self.expert_symmetric_layers == self.n_layers
+            && gfx1100_or_gfx1201
+    }
 }
 
 /// Pure route resolution behind [`XtsRouteCapability`]. `dense_all` / `experts_all`:
@@ -4161,6 +4175,42 @@ mod xts_gpu_tests {
             none.contains("routes admitted by capability: none; executing"),
             "{none}"
         );
+    }
+
+    #[test]
+    fn qt49_prefill_core_admitted_pins_width_symmetry_and_arch() {
+        use XtsRouteState::*;
+        let qt49 = || {
+            cap_qt(
+                NotAdmitted("qt49 slow rung (F16-control)".into()),
+                NotAdmitted("qt49 slow rung (F16-control)".into()),
+                NotAdmitted("qt49 slow rung (F16-control)".into()),
+                49,
+            )
+        };
+        // The D1 proof shape: qt49, 24/24 symmetric experts, exact gfx1100/1201.
+        assert!(qt49().qt49_prefill_core_admitted(true));
+        // Any other width is not this admission.
+        for qt in [44u8, 48] {
+            assert!(
+                !cap_qt(
+                    NotAdmitted("x".into()),
+                    NotAdmitted("x".into()),
+                    NotAdmitted("x".into()),
+                    qt,
+                )
+                .qt49_prefill_core_admitted(true)
+            );
+        }
+        // Asymmetric experts, an empty load, or any other arch: refused.
+        let mut asym = qt49();
+        asym.expert_symmetric_layers = 23;
+        assert!(!asym.qt49_prefill_core_admitted(true));
+        let mut empty = qt49();
+        empty.n_layers = 0;
+        empty.expert_symmetric_layers = 0;
+        assert!(!empty.qt49_prefill_core_admitted(true));
+        assert!(!qt49().qt49_prefill_core_admitted(false));
     }
 
     /// Non-unit, per-(expert, column) sidecars so a wrong table / wrong divide shows.
