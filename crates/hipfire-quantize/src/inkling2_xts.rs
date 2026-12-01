@@ -17,6 +17,15 @@
 //! | `embed.weight` | 44 affine (xt) / 44 symmetric (base), never a sidecar | `[vocab, hidden]` | none |
 //! | `unembed.weight` | 44 symmetric RTN | `[vocab, hidden]` | none |
 //!
+//! The D5 slow rungs (`--tier {xt,base} --mq5v2-symmetric --format mq5v2`)
+//! keep this table's shape with the body at qt48 (`qt48-padded-awq-v1`,
+//! 168 B container, mid-16 symmetric grid): dense/attn + routed experts as
+//! qt48 symmetric + AWQ sidecars, routers F16, embed qt48 symmetric at every
+//! rung. The rung delta is the unembed width: `xt` retains the qt44 symmetric
+//! RTN (the embed-only lift), `base` lifts it to qt48 symmetric
+//! (`embed+lm_head`). Both ride the explicit F16-control path (no new grouped
+//! GEMM; the fast grouped core is a required follow-up, not this rung).
+//!
 //! The sidecars are all-ones F16 in B (a real S=1 RTN control) and H2's `S` in
 //! C. Every other tensor is whatever the legacy arch-24 path emits.
 //!
@@ -29,6 +38,8 @@
 //! |---|---|---|---|---|
 //! | `xt` | `--tier xt` | qt44 **affine** (incumbent encoder) | qt44 symmetric | qt44 symmetric + AWQ sidecars | F16 |
 //! | `base` | `--tier base` | qt44 **symmetric** | qt44 symmetric | qt44 symmetric + AWQ sidecars | F16 |
+//! | `xt-mq5` (D5) | `--tier xt --mq5v2-symmetric --format mq5v2` | qt48 **symmetric** | qt44 symmetric (retained) | qt48 symmetric + AWQ sidecars | F16 |
+//! | `base-mq5` (D5) | `--tier base --mq5v2-symmetric --format mq5v2` | qt48 **symmetric** | qt48 symmetric | qt48 symmetric + AWQ sidecars | F16 |
 //! | `pro` | `--tier pro` | **refused** (stubbed): the MoE `pro` role is a maintainer decision (tiers plan §5.4 draft PR) |
 //!
 //! `base` is the matched-tier symmetric control for the Lloyd-vs-symmetric
@@ -52,11 +63,16 @@ use rayon::prelude::*;
 
 use crate::hfq::{HfqTensor, QuantType};
 use crate::quant_fwht::{
-    gen_fwht_signs, quantize_mq4g256v2, quantize_mq4g256v2_symmetric, MQ4V2_GROUP_BYTES,
+    gen_fwht_signs, quantize_mq4g256v2, quantize_mq4g256v2_symmetric,
+    quantize_mq5g256v2_symmetric, MQ4V2_GROUP_BYTES, MQ5V2_GROUP_BYTES,
 };
 
 pub(crate) const ARCH_ID: u32 = 24;
+/// Layout name of the qt44 body (D1 `xt`/`base` rungs; the H2 final-code path).
 pub(crate) const LAYOUT_NAME: &str = "qt44-padded-awq-v1";
+/// Layout name of the qt48 body (D5 `xt`/`base` slow rungs: same census and
+/// role map shape, 168 B container, mid-16 symmetric grid).
+pub(crate) const LAYOUT_NAME_MQ5: &str = "qt48-padded-awq-v1";
 pub(crate) const LAYOUT_KEY: &str = "hipfire_inkling2_mq4_layout";
 pub(crate) const MANIFEST_KEY: &str = "hipfire_inkling2_quant_manifest";
 pub(crate) const CALIBRATION_RTN: &str = "rtn-s1";
@@ -67,7 +83,8 @@ const ONE_F16: u16 = 0x3C00;
 const ROWS_PER_UNIT: usize = 32;
 
 /// Geometry of one XTS artifact. `Layout::mini()` is the real model; tests use
-/// a miniature with the same structure.
+/// a miniature with the same structure. `qt` is the body width: 44 (D1, 136 B
+/// groups) or 48 (D5, 168 B groups).
 #[derive(Clone, Debug)]
 pub(crate) struct Layout {
     pub(crate) layers: usize,
@@ -78,11 +95,14 @@ pub(crate) struct Layout {
     /// Physical (padded) K of `down_proj`.
     pub(crate) down_k_phys: usize,
     pub(crate) vocab: usize,
+    /// Body quant type of the calibrated tensors (44 or 48).
+    pub(crate) qt: u8,
     /// `(leaf, M, K)` of the six calibrated attention projections.
     pub(crate) attn: [(&'static str, usize, usize); 6],
 }
 
 impl Layout {
+    /// Real-model geometry with the qt44 body (D1 rungs).
     pub(crate) fn mini() -> Self {
         Self {
             layers: 24,
@@ -91,6 +111,7 @@ impl Layout {
             inter: 1152,
             down_k_phys: 1280,
             vocab: 201_024,
+            qt: 44,
             attn: [
                 ("wq_du", 3072, 2304),
                 ("wk_dv", 1024, 2304),
@@ -99,6 +120,41 @@ impl Layout {
                 ("gate_attn", 3072, 2304),
                 ("wo_ud", 2304, 3072),
             ],
+        }
+    }
+
+    /// Real-model geometry with the qt48 body (D5 slow rungs).
+    pub(crate) fn mini_mq5() -> Self {
+        Self {
+            qt: 48,
+            ..Self::mini()
+        }
+    }
+
+    /// Layout (metadata) name of this width's body.
+    pub(crate) fn layout_name(&self) -> &'static str {
+        if self.qt == 48 {
+            LAYOUT_NAME_MQ5
+        } else {
+            LAYOUT_NAME
+        }
+    }
+
+    /// Wire group bytes of this width's container (136 or 168).
+    pub(crate) fn group_bytes(&self) -> usize {
+        if self.qt == 48 {
+            MQ5V2_GROUP_BYTES
+        } else {
+            MQ4V2_GROUP_BYTES
+        }
+    }
+
+    /// Wire quant type of this width's body.
+    pub(crate) fn body_quant(&self) -> QuantType {
+        if self.qt == 48 {
+            QuantType::MQ5G256V2
+        } else {
+            QuantType::MQ4G256V2
         }
     }
 
@@ -195,26 +251,32 @@ fn sidecar_tensor(weight_name: &str, k: usize) -> HfqTensor {
     }
 }
 
-/// Quantize `rows x k` (zero-padded on the right to `phys`) onto qt44. The
-/// padding is applied to the F32 row **before** the FWHT, so the last 256-group
-/// of a padded row mixes real and zero coordinates. `symmetric = false` is the
-/// incumbent affine encoder.
+/// Quantize `rows x k` (zero-padded on the right to `phys`) onto the body's
+/// width (`qt` 44 or 48). The padding is applied to the F32 row **before**
+/// the FWHT, so the last 256-group of a padded row mixes real and zero
+/// coordinates. `symmetric = false` is the incumbent affine encoder (qt44
+/// `xt` embed only; no affine qt48 rung exists).
 pub(crate) fn quantize_padded_rows(
     data: &[f32],
     rows: usize,
     k: usize,
     phys: usize,
     symmetric: bool,
+    qt: u8,
 ) -> Vec<u8> {
     assert!(phys >= k && phys % 256 == 0, "bad padded K {k} -> {phys}");
     assert_eq!(data.len(), rows * k);
     let s1 = gen_fwht_signs(42, 256);
     let s2 = gen_fwht_signs(1042, 256);
     let encode = |unit: &[f32], unit_rows: usize| -> Vec<u8> {
-        if symmetric {
-            quantize_mq4g256v2_symmetric(unit, unit_rows, phys, &s1, &s2)
-        } else {
-            quantize_mq4g256v2(unit, unit_rows, phys, &s1, &s2)
+        match (qt, symmetric) {
+            (44, true) => quantize_mq4g256v2_symmetric(unit, unit_rows, phys, &s1, &s2),
+            (44, false) => quantize_mq4g256v2(unit, unit_rows, phys, &s1, &s2),
+            (48, true) => quantize_mq5g256v2_symmetric(unit, unit_rows, phys, &s1, &s2),
+            (48, false) => {
+                panic!("inkling2: no affine qt48 encoder rung (qt48 is symmetric-only)")
+            }
+            _ => panic!("inkling2: body width qt={qt} is not a rung width (44/48)"),
         }
     };
     let units = rows.div_ceil(ROWS_PER_UNIT);
@@ -237,10 +299,10 @@ pub(crate) fn quantize_padded_rows(
     parts.concat()
 }
 
-fn qt44_tensor(name: &str, rows: usize, phys: usize, data: Vec<u8>) -> HfqTensor {
+fn qt_tensor(name: &str, rows: usize, phys: usize, data: Vec<u8>, qt: QuantType) -> HfqTensor {
     HfqTensor {
         name: name.to_string(),
-        quant_type: QuantType::MQ4G256V2,
+        quant_type: qt,
         shape: vec![rows as u32, phys as u32],
         group_size: 256,
         data,
@@ -248,53 +310,76 @@ fn qt44_tensor(name: &str, rows: usize, phys: usize, data: Vec<u8>) -> HfqTensor
     }
 }
 
-/// Calibrated attention projection: symmetric qt44 + all-ones sidecar.
+/// Verify the symmetric headers of an encoded body tensor for its width.
+fn verify_body(name: &str, data: &[u8], qt: u8) -> Result<(), String> {
+    if qt == 48 {
+        crate::raon::verify_symmetric_headers_mq5(name, data)?;
+    } else {
+        crate::raon::verify_symmetric_headers(name, data)?;
+    }
+    Ok(())
+}
+
+/// Calibrated attention projection: symmetric body-qt + all-ones sidecar.
 pub(crate) fn encode_attn(
+    layout: &Layout,
     name: &str,
     data: &[f32],
     rows: usize,
     k: usize,
 ) -> Result<Vec<HfqTensor>, String> {
-    let q = quantize_padded_rows(data, rows, k, k, true);
-    crate::raon::verify_symmetric_headers(name, &q)?;
-    Ok(vec![qt44_tensor(name, rows, k, q), sidecar_tensor(name, k)])
+    let q = quantize_padded_rows(data, rows, k, k, true, layout.qt);
+    verify_body(name, &q, layout.qt)?;
+    Ok(vec![
+        qt_tensor(name, rows, k, q, layout.body_quant()),
+        sidecar_tensor(name, k),
+    ])
 }
 
-/// Embedding: qt44 with no sidecar. `xt` keeps the incumbent affine encoder
-/// (bytes equal A's); `base` encodes symmetric so the rung carries the
-/// symmetric body on every weight role. The global symmetric request must not
-/// reach the `xt` tensor, and the symmetric arm is verified at encode time.
+/// Embedding: body-qt with no sidecar. `xt` keeps the incumbent affine
+/// encoder (bytes equal A's, qt44 only); `base` (and every D5 rung) encodes
+/// symmetric so the rung carries the symmetric body on every weight role.
+/// The global symmetric request must not reach the affine `xt` tensor, and
+/// the symmetric arm is verified at encode time.
 pub(crate) fn encode_embed(
+    layout: &Layout,
     name: &str,
     data: &[f32],
     rows: usize,
     k: usize,
     symmetric: bool,
 ) -> Result<Vec<HfqTensor>, String> {
-    let q = quantize_padded_rows(data, rows, k, k, symmetric);
+    let q = quantize_padded_rows(data, rows, k, k, symmetric, layout.qt);
     if symmetric {
-        crate::raon::verify_symmetric_headers(name, &q)?;
+        verify_body(name, &q, layout.qt)?;
     }
-    Ok(vec![qt44_tensor(name, rows, k, q)])
+    Ok(vec![qt_tensor(name, rows, k, q, layout.body_quant())])
 }
 
-/// Unembedding: symmetric qt44 RTN, no sidecar.
+/// Unembedding: symmetric RTN at `qt` (the rung's unembed width: 44 on D1
+/// rungs and the D5 `xt` rung, 48 on the D5 `base` rung), no sidecar.
 pub(crate) fn encode_unembed(
     name: &str,
     data: &[f32],
     rows: usize,
     k: usize,
+    qt: u8,
 ) -> Result<Vec<HfqTensor>, String> {
-    let q = quantize_padded_rows(data, rows, k, k, true);
-    crate::raon::verify_symmetric_headers(name, &q)?;
-    Ok(vec![qt44_tensor(name, rows, k, q)])
+    let body = quantize_padded_rows(data, rows, k, k, true, qt);
+    verify_body(name, &body, qt)?;
+    let quant = if qt == 48 {
+        QuantType::MQ5G256V2
+    } else {
+        QuantType::MQ4G256V2
+    };
+    Ok(vec![qt_tensor(name, rows, k, body, quant)])
 }
 
 /// All routed experts of one stacked tensor. For `w13`, `f32_all` is the
 /// converter's `[gate0, up0, gate1, up1, ...]` row order per expert and is
 /// regrouped here to `[gate..., up...]`; `w2` is zero-padded to the physical K.
 ///
-/// Emits, per expert, the symmetric qt44 weight followed by its sidecar.
+/// Emits, per expert, the symmetric body-qt weight followed by its sidecar.
 pub(crate) fn encode_experts(
     layout: &Layout,
     base: &str,
@@ -328,6 +413,7 @@ pub(crate) fn encode_experts(
     let phys = if is_w13 { cols } else { layout.down_k_phys };
     let s1 = gen_fwht_signs(42, 256);
     let s2 = gen_fwht_signs(1042, 256);
+    let body_qt = layout.body_quant();
     let per: Vec<[HfqTensor; 2]> = (0..experts)
         .into_par_iter()
         .map(|e| {
@@ -344,23 +430,31 @@ pub(crate) fn encode_experts(
                     grouped[(inter + j) * cols..(inter + j + 1) * cols]
                         .copy_from_slice(&src[(2 * j + 1) * cols..(2 * j + 2) * cols]);
                 }
-                quantize_mq4g256v2_symmetric(&grouped, rows, cols, &s1, &s2)
+                if layout.qt == 48 {
+                    quantize_mq5g256v2_symmetric(&grouped, rows, cols, &s1, &s2)
+                } else {
+                    quantize_mq4g256v2_symmetric(&grouped, rows, cols, &s1, &s2)
+                }
             } else {
                 let mut padded = vec![0.0f32; rows * phys];
                 for r in 0..rows {
                     padded[r * phys..r * phys + cols]
                         .copy_from_slice(&src[r * cols..(r + 1) * cols]);
                 }
-                quantize_mq4g256v2_symmetric(&padded, rows, phys, &s1, &s2)
+                if layout.qt == 48 {
+                    quantize_mq5g256v2_symmetric(&padded, rows, phys, &s1, &s2)
+                } else {
+                    quantize_mq4g256v2_symmetric(&padded, rows, phys, &s1, &s2)
+                }
             };
             [
-                qt44_tensor(&name, rows, phys, q),
+                qt_tensor(&name, rows, phys, q, body_qt),
                 sidecar_tensor(&name, phys),
             ]
         })
         .collect();
     for pair in &per {
-        crate::raon::verify_symmetric_headers(&pair[0].name, &pair[0].data)?;
+        verify_body(&pair[0].name, &pair[0].data, layout.qt)?;
     }
     Ok(per.into_iter().flatten().collect())
 }
@@ -377,11 +471,12 @@ pub(crate) fn manifest_value(layout: &Layout, calibration: &str) -> serde_json::
 }
 
 /// Stamp the typed layout hint and quant manifest for a freshly written B.
+/// The layout name rides the width (`qt44-padded-awq-v1` / `qt48-padded-awq-v1`).
 pub(crate) fn stamp_metadata(
     obj: &mut serde_json::Map<String, serde_json::Value>,
     layout: &Layout,
 ) {
-    obj.insert(LAYOUT_KEY.to_string(), LAYOUT_NAME.into());
+    obj.insert(LAYOUT_KEY.to_string(), layout.layout_name().into());
     obj.insert(
         MANIFEST_KEY.to_string(),
         manifest_value(layout, CALIBRATION_RTN),
@@ -420,10 +515,19 @@ impl<'a> From<&'a HfqTensor> for Entry<'a> {
     }
 }
 
-/// Certify the qt44-padded-awq-v1 census: exactly the calibrated qt44+sidecar
-/// pairs, qt44 embed/unembed without sidecar, F16 routers, and nothing else
-/// quantized (no qt13 / stray qt44 / orphan sidecar).
-pub(crate) fn check_template(layout: &Layout, entries: &[Entry<'_>]) -> Result<(), String> {
+/// Certify the body census: exactly the calibrated body-qt+sidecar pairs, the
+/// rung's embed/unembed without sidecars, F16 routers, and nothing else
+/// quantized (no qt13 / stray body tensor / orphan sidecar).
+///
+/// The D5 `xt` rung retains the qt44 symmetric unembed (`unembed_qt` 44 while
+/// the body is 48); every other rung has the unembed at the body width.
+pub(crate) fn check_template(
+    layout: &Layout,
+    entries: &[Entry<'_>],
+    base: bool,
+) -> Result<(), String> {
+    let body_qt = layout.qt;
+    let unembed_qt = if body_qt == 48 && !base { 44 } else { body_qt };
     let mut by_name: HashMap<&str, &Entry<'_>> = HashMap::with_capacity(entries.len());
     for e in entries {
         if by_name.insert(e.name, e).is_some() {
@@ -436,17 +540,17 @@ pub(crate) fn check_template(layout: &Layout, entries: &[Entry<'_>]) -> Result<(
             e.name, e.qt, e.shape, e.group
         )
     };
-    let mut qt44_expected = BTreeSet::new();
+    let mut body_expected = BTreeSet::new();
     let mut sidecar_expected = BTreeSet::new();
     for (name, m, k) in layout.calibrated() {
         let e = by_name
             .get(name.as_str())
             .ok_or_else(|| format!("XTS type map is missing calibrated tensor `{name}`"))?;
-        if e.qt != 44 || e.group != 256 || e.shape != [m as u32, k as u32] {
+        if e.qt != body_qt || e.group != 256 || e.shape != [m as u32, k as u32] {
             return Err(mismatch(
                 "tensor",
                 e,
-                &format!("qt=44 [{m},{k}] group_size=256"),
+                &format!("qt={body_qt} [{m},{k}] group_size=256"),
             ));
         }
         let sc = crate::pipeline::awq_sidecar_name(&name);
@@ -456,29 +560,34 @@ pub(crate) fn check_template(layout: &Layout, entries: &[Entry<'_>]) -> Result<(
         if s.qt != QuantType::F16 as u8 || s.group != 0 || s.shape != [k as u32] {
             return Err(mismatch("sidecar", s, &format!("qt=1 [{k}] group_size=0")));
         }
-        qt44_expected.insert(name);
+        body_expected.insert(name);
         sidecar_expected.insert(sc);
     }
     let hidden = layout.hidden as u32;
-    for (name, label) in [
-        ("model.llm.embed.weight", "embed"),
-        ("model.llm.unembed.weight", "unembed"),
+    // Token IO: the embed rides the body width at every rung; the unembed
+    // rides the rung width (retained qt44 on the D5 `xt` rung).
+    for (name, label, want_qt) in [
+        ("model.llm.embed.weight", "embed", body_qt),
+        ("model.llm.unembed.weight", "unembed", unembed_qt),
     ] {
         let e = by_name
             .get(name)
             .ok_or_else(|| format!("XTS type map is missing `{name}`"))?;
-        if e.qt != 44 || e.group != 256 || e.shape != [layout.vocab as u32, hidden] {
+        if e.qt != want_qt || e.group != 256 || e.shape != [layout.vocab as u32, hidden] {
             return Err(mismatch(
                 label,
                 e,
-                &format!("qt=44 [{},{}] group_size=256", layout.vocab, layout.hidden),
+                &format!(
+                    "qt={want_qt} [{},{}] group_size=256",
+                    layout.vocab, layout.hidden
+                ),
             ));
         }
         let sc = crate::pipeline::awq_sidecar_name(name);
         if by_name.contains_key(sc.as_str()) {
             return Err(format!("XTS type map: `{name}` must not carry a sidecar"));
         }
-        qt44_expected.insert(name.to_string());
+        body_expected.insert(name.to_string());
     }
     for l in 0..layout.layers {
         let name = layout.router_name(l);
@@ -495,19 +604,34 @@ pub(crate) fn check_template(layout: &Layout, entries: &[Entry<'_>]) -> Result<(
     }
     for e in entries {
         match e.qt {
-            44 => {
-                if !qt44_expected.contains(e.name) {
+            qt if qt == body_qt => {
+                if !body_expected.contains(e.name) {
                     return Err(format!(
-                        "XTS type map has unexpected qt44 tensor `{}`",
+                        "XTS type map has unexpected qt{body_qt} tensor `{}`",
                         e.name
                     ));
                 }
             }
             1 => {}
+            // The D5 `xt` rung's retained qt44 unembed is the only tensor
+            // allowed off the body width.
+            44 if body_qt == 48 && unembed_qt == 44 => {
+                if e.name != "model.llm.unembed.weight" {
+                    return Err(format!(
+                        "XTS type map has unexpected qt44 tensor `{}` (only the retained unembed may be qt44)",
+                        e.name
+                    ));
+                }
+            }
             other => {
                 return Err(format!(
-                    "XTS type map: `{}` has qt={other}; only qt44 and F16 are allowed",
-                    e.name
+                    "XTS type map: `{}` has qt={other}; only qt{body_qt}, F16{} are allowed",
+                    e.name,
+                    if body_qt == 48 && unembed_qt == 44 {
+                        " and the retained qt44 unembed"
+                    } else {
+                        ""
+                    }
                 ));
             }
         }
@@ -579,7 +703,10 @@ pub(crate) fn validate_template(
         ));
     }
     let entries: Vec<Entry<'_>> = tensors.iter().map(Entry::from).collect();
-    check_template(layout, &entries)
+    // The H2 import admits qt44 bodies only (D5 files never reach it: they
+    // fail the `mq4v2` base-format gate above). Both qt44 rungs share one
+    // census, so the rung flag is cosmetic here.
+    check_template(layout, &entries, tier == "base")
 }
 
 // ── record validation ───────────────────────────────────────────────────────
@@ -834,14 +961,20 @@ pub(crate) struct Recipe {
     /// `--tier base --mq4v2-symmetric --format mq4v2`: the symmetric base
     /// rung — same qt44 body as `xts`, embed symmetric instead of affine.
     pub(crate) base: bool,
-    /// Routers kept F16 from the source (implied by `xts`/`base`, or `--inkling2-f16-router`).
+    /// `--tier {xt,base} --mq5v2-symmetric --format mq5v2`: the D5 slow rung
+    /// — the qt48 symmetric+AWQ body (`xt`: retained qt44 unembed,
+    /// `base`: qt48 unembed). Functional width only: the fast grouped core
+    /// is a required follow-up, and the rung rides the explicit F16-control
+    /// path until it lands.
+    pub(crate) mq5: bool,
+    /// Routers kept F16 from the source (implied by `xts`/`base`/`mq5`, or `--inkling2-f16-router`).
     pub(crate) f16_router: bool,
 }
 
 /// Resolve and validate the arch-24 recipe. Other architectures and arch 24
-/// without `--tier {xt,base} --mq4v2-symmetric` keep their legacy output;
-/// every flag the XTS writer would silently ignore is refused instead.
-/// `--tier pro` with `--mq4v2-symmetric` is refused outright: the MoE `pro`
+/// without `--tier {xt,base} --mq*v2-symmetric` keep their legacy output;
+/// every flag the writer would silently ignore is refused instead.
+/// `--tier pro` with a symmetric flag is refused outright: the MoE `pro`
 /// role is a maintainer decision (tiers plan §5.4 draft PR), not baked here.
 pub(crate) fn resolve_recipe(
     args: &crate::cli::QuantizeArgs,
@@ -855,24 +988,38 @@ pub(crate) fn resolve_recipe(
                 "--inkling2-f16-router only applies to Inkling-2-Mini (--arch-id 24)".into(),
             );
         }
+        if args.mq5v2_symmetric {
+            return Err("--mq5v2-symmetric only applies to Inkling-2-Mini (--arch-id 24)".into());
+        }
         return Ok(Recipe {
             xts: false,
             base: false,
+            mq5: false,
             f16_router: false,
         });
     }
     let tier_is_xt = tier == Some(Xt);
     let tier_is_base = tier == Some(Base);
-    if tier == Some(Pro) && args.mq4v2_symmetric {
+    if tier == Some(Pro) && (args.mq4v2_symmetric || args.mq5v2_symmetric) {
         return Err(
-            "--tier pro --mq4v2-symmetric is not defined: the Inkling-2 MoE `pro` role \
+            "--tier pro with a symmetric flag is not defined: the Inkling-2 MoE `pro` role \
              is a maintainer decision (tiers plan §5.4 draft PR); refusing instead of guessing"
                 .into(),
         );
     }
+    if args.mq4v2_symmetric && args.mq5v2_symmetric {
+        return Err(
+            "--mq4v2-symmetric and --mq5v2-symmetric select different body widths; pass exactly one"
+                .into(),
+        );
+    }
     let xts = tier_is_xt && args.mq4v2_symmetric;
-    let base = tier_is_base && args.mq4v2_symmetric;
-    if xts || base {
+    // `base` names the tier, not the width: the D5 `base` rung (qt48 body) is
+    // a base rung with `mq5` set, so every rung-tier branch below Just Works.
+    let base = tier_is_base && (args.mq4v2_symmetric || args.mq5v2_symmetric);
+    let mq5 = (tier_is_xt || tier_is_base) && args.mq5v2_symmetric;
+    let d1_rung = xts || (base && args.mq4v2_symmetric);
+    if d1_rung {
         let rung = if xts { "xt" } else { "base" };
         if args.format != "mq4v2" {
             return Err(format!(
@@ -880,7 +1027,7 @@ pub(crate) fn resolve_recipe(
                 args.format
             ));
         }
-        let refused: [(&str, bool); 15] = [
+        let refused: [(&str, bool); 16] = [
             (
                 "--inkling2-f16-router (already implied by the rung layout)",
                 args.inkling2_f16_router,
@@ -904,6 +1051,7 @@ pub(crate) fn resolve_recipe(
             ("--vision-only", args.vision_only),
             ("--include-prefix", args.include_prefix.is_some()),
             ("--mq3v2-symmetric", args.mq3v2_symmetric),
+            ("--mq5v2-symmetric (different body width)", args.mq5v2_symmetric),
             ("--moe-expert-down", args.moe_expert_down.is_some()),
         ];
         if let Some((flag, _)) = refused.iter().find(|(_, set)| *set) {
@@ -912,10 +1060,52 @@ pub(crate) fn resolve_recipe(
             ));
         }
     }
+    if mq5 {
+        let rung = if tier_is_xt { "xt" } else { "base" };
+        if args.format != "mq5v2" {
+            return Err(format!(
+                "the Inkling-2 {rung}-mq5 layout (--tier {rung} --mq5v2-symmetric) requires --format mq5v2, got {}",
+                args.format
+            ));
+        }
+        let refused: [(&str, bool); 16] = [
+            (
+                "--inkling2-f16-router (already implied by the rung layout)",
+                args.inkling2_f16_router,
+            ),
+            ("--awq", args.awq),
+            ("--awq-alpha", args.awq_alpha.is_some()),
+            ("--imatrix", args.imatrix.is_some()),
+            ("--hessian-dir", args.hessian_dir.is_some()),
+            ("--awq-a4-aware", args.awq_a4_aware),
+            ("--awq-a4-route-c2", args.awq_a4_route_c2),
+            (
+                "--awq-a4-signed-capture",
+                args.awq_a4_signed_capture.is_some(),
+            ),
+            ("--fixed-tier", args.fixed_tier.is_some()),
+            (
+                "--reap-overlay/--reap-bake",
+                args.reap_overlay.is_some() || args.reap_bake.is_some(),
+            ),
+            ("--include-vision", args.include_vision),
+            ("--vision-only", args.vision_only),
+            ("--include-prefix", args.include_prefix.is_some()),
+            ("--mq3v2-symmetric", args.mq3v2_symmetric),
+            ("--mq4v2-symmetric (different body width)", args.mq4v2_symmetric),
+            ("--moe-expert-down", args.moe_expert_down.is_some()),
+        ];
+        if let Some((flag, _)) = refused.iter().find(|(_, set)| *set) {
+            return Err(format!(
+                "{flag} cannot be combined with the Inkling-2 {rung}-mq5 layout (qt48-padded-awq-v1)"
+            ));
+        }
+    }
     Ok(Recipe {
         xts,
         base,
-        f16_router: xts || base || args.inkling2_f16_router,
+        mq5,
+        f16_router: xts || base || mq5 || args.inkling2_f16_router,
     })
 }
 
@@ -987,6 +1177,7 @@ mod tests {
             inter: 128,
             down_k_phys: 256,
             vocab: 256,
+            qt: 44,
             attn: [
                 ("wq_du", 8, 256),
                 ("wk_dv", 4, 256),
@@ -995,6 +1186,14 @@ mod tests {
                 ("gate_attn", 8, 256),
                 ("wo_ud", 8, 512),
             ],
+        }
+    }
+
+    /// `tiny()` with the qt48 body (D5 rung geometry).
+    fn tiny_mq5() -> Layout {
+        Layout {
+            qt: 48,
+            ..tiny()
         }
     }
 
@@ -1028,7 +1227,7 @@ mod tests {
     fn inkling2_xts_padding_zero_tail_before_fwht() {
         let (rows, k, phys) = (3usize, 128usize, 256usize);
         let data = rand_f32(rows * k, 7);
-        let got = quantize_padded_rows(&data, rows, k, phys, true);
+        let got = quantize_padded_rows(&data, rows, k, phys, true, 44);
         assert_eq!(got.len(), rows * MQ4V2_GROUP_BYTES);
 
         // Reference: pad the F32 row with zeros, then the stock symmetric encoder.
@@ -1123,7 +1322,7 @@ mod tests {
     #[test]
     fn inkling2_xts_symmetric_header_invariant() {
         let data = rand_f32(4 * 512, 3);
-        let q = quantize_padded_rows(&data, 4, 512, 512, true);
+        let q = quantize_padded_rows(&data, 4, 512, 512, true, 44);
         let halves = crate::raon::verify_symmetric_headers("t", &q).unwrap();
         assert_eq!(halves, 4 * 2 * 2);
         for g in q.chunks_exact(MQ4V2_GROUP_BYTES) {
@@ -1134,7 +1333,7 @@ mod tests {
             assert_eq!(h[3], f32_to_f16(-8.0 * f16_to_f32(h[2])));
         }
         // All-zero halves: d = 0, z = 0x8000 (-0.0), code 8.
-        let z = quantize_padded_rows(&vec![0.0; 2 * 256], 2, 256, 256, true);
+        let z = quantize_padded_rows(&vec![0.0; 2 * 256], 2, 256, 256, true, 44);
         for g in z.chunks_exact(MQ4V2_GROUP_BYTES) {
             let h = header_bits(g);
             assert_eq!([h[0], h[1], h[2], h[3]], [0, 0x8000, 0, 0x8000]);
@@ -1147,7 +1346,7 @@ mod tests {
     fn inkling2_xts_embed_is_the_affine_encoder_not_symmetric() {
         let l = tiny();
         let data = rand_f32(l.vocab * l.hidden, 5);
-        let e = encode_embed("model.llm.embed.weight", &data, l.vocab, l.hidden, false).unwrap();
+        let e = encode_embed(&l, "model.llm.embed.weight", &data, l.vocab, l.hidden, false).unwrap();
         assert_eq!(e.len(), 1, "embed carries no sidecar");
         let s1 = gen_fwht_signs(42, 256);
         let s2 = gen_fwht_signs(1042, 256);
@@ -1162,7 +1361,7 @@ mod tests {
         assert!(crate::raon::verify_symmetric_headers("embed", &e[0].data).is_err());
         assert_eq!(e[0].quant_type as u8, 44);
         // Unembed is symmetric RTN, also without a sidecar.
-        let u = encode_unembed("model.llm.unembed.weight", &data, l.vocab, l.hidden).unwrap();
+        let u = encode_unembed("model.llm.unembed.weight", &data, l.vocab, l.hidden, 44).unwrap();
         assert_eq!(u.len(), 1);
         assert_eq!(
             u[0].data,
@@ -1174,7 +1373,7 @@ mod tests {
     fn inkling2_base_embed_is_symmetric_qt44() {
         let l = tiny();
         let data = rand_f32(l.vocab * l.hidden, 5);
-        let e = encode_embed("model.llm.embed.weight", &data, l.vocab, l.hidden, true).unwrap();
+        let e = encode_embed(&l, "model.llm.embed.weight", &data, l.vocab, l.hidden, true).unwrap();
         assert_eq!(e.len(), 1, "embed carries no sidecar");
         let s1 = gen_fwht_signs(42, 256);
         let s2 = gen_fwht_signs(1042, 256);
@@ -1183,6 +1382,151 @@ mod tests {
             quantize_mq4g256v2_symmetric(&data, l.vocab, l.hidden, &s1, &s2)
         );
         assert_eq!(e[0].quant_type as u8, 44);
+    }
+
+    #[test]
+    fn inkling2_mq5_experts_encode_168b_symmetric() {
+        let l = tiny_mq5();
+        let (rows, cols) = (l.hidden, l.inter);
+        let all = rand_f32(l.experts * rows * cols, 11);
+        let t = encode_experts(
+            &l,
+            "model.llm.layers.0.mlp",
+            &all,
+            l.experts,
+            rows,
+            cols,
+            false,
+        )
+        .unwrap();
+        assert_eq!(t.len(), 2 * l.experts);
+        assert_eq!(t[0].quant_type as u8, 48);
+        assert_eq!(t[0].shape, vec![l.hidden as u32, l.down_k_phys as u32]);
+        assert_eq!(
+            t[0].data.len(),
+            l.hidden * (l.down_k_phys / 256) * MQ5V2_GROUP_BYTES
+        );
+        // Encode-time verification already ran; the loader-side predicate
+        // agrees (mid-16 grid, 168 B container).
+        crate::raon::verify_symmetric_headers_mq5(&t[0].name, &t[0].data).unwrap();
+        // w13 regrouping is width-independent: same reference bytes, new width.
+        let (rows13, cols13) = (2 * l.inter, l.hidden);
+        let all13 = rand_f32(l.experts * rows13 * cols13, 13);
+        let t13 = encode_experts(
+            &l,
+            "model.llm.layers.0.mlp",
+            &all13,
+            l.experts,
+            rows13,
+            cols13,
+            true,
+        )
+        .unwrap();
+        let mut grouped = vec![0.0f32; rows13 * cols13];
+        for j in 0..l.inter {
+            grouped[j * cols13..(j + 1) * cols13]
+                .copy_from_slice(&all13[(2 * j) * cols13..(2 * j + 1) * cols13]);
+            grouped[(l.inter + j) * cols13..(l.inter + j + 1) * cols13]
+                .copy_from_slice(&all13[(2 * j + 1) * cols13..(2 * j + 2) * cols13]);
+        }
+        let s1 = gen_fwht_signs(42, 256);
+        let s2 = gen_fwht_signs(1042, 256);
+        assert_eq!(
+            t13[0].data,
+            quantize_mq5g256v2_symmetric(&grouped, rows13, cols13, &s1, &s2)
+        );
+    }
+
+    #[test]
+    fn inkling2_mq5_rung_io_widths() {
+        let l = tiny_mq5();
+        let data = rand_f32(l.vocab * l.hidden, 5);
+        // Embed is qt48 symmetric at every D5 rung (the affine container is
+        // a D1-xt-only shape).
+        let e = encode_embed(&l, "model.llm.embed.weight", &data, l.vocab, l.hidden, true)
+            .unwrap();
+        assert_eq!(e[0].quant_type as u8, 48);
+        assert_eq!(e[0].data.len(), l.vocab * (l.hidden / 256) * MQ5V2_GROUP_BYTES);
+        crate::raon::verify_symmetric_headers_mq5("embed", &e[0].data).unwrap();
+        // The rung delta is the unembed width: retained qt44 on `xt`, qt48 on `base`.
+        for (unembed_qt, group_bytes) in [(44u8, MQ4V2_GROUP_BYTES), (48u8, MQ5V2_GROUP_BYTES)] {
+            let u = encode_unembed(
+                "model.llm.unembed.weight",
+                &data,
+                l.vocab,
+                l.hidden,
+                unembed_qt,
+            )
+            .unwrap();
+            assert_eq!(u[0].quant_type as u8, unembed_qt);
+            assert_eq!(u[0].data.len(), l.vocab * (l.hidden / 256) * group_bytes);
+        }
+        // No affine qt48 rung exists.
+        let affine = std::panic::catch_unwind(|| {
+            quantize_padded_rows(&data, l.vocab, l.hidden, l.hidden, false, 48)
+        });
+        assert!(affine.is_err(), "affine qt48 must panic, not silently encode");
+    }
+
+    #[test]
+    fn inkling2_mq5_census_xt_and_base() {
+        let l = tiny_mq5();
+        // `xt`: embed 48 symmetric, unembed retained 44.
+        let t = tiny_tensors_io(&l, true, 44);
+        let n48 = t.iter().filter(|x| x.quant_type as u8 == 48).count();
+        assert_eq!(n48, l.sidecars() + 1, "calibrated + embed at qt48");
+        assert_eq!(
+            t.iter().filter(|x| x.quant_type as u8 == 44).count(),
+            1,
+            "only the retained unembed stays qt44"
+        );
+        check_rung(&l, &t, false).unwrap();
+        let e = check_rung(&l, &t, true).unwrap_err();
+        assert!(e.contains("unembed") && e.contains("qt=48"), "{e}");
+        // `base`: embed + unembed at qt48.
+        let t = tiny_tensors_io(&l, true, 48);
+        assert!(t.iter().all(|x| x.quant_type as u8 != 44));
+        check_rung(&l, &t, true).unwrap();
+        let e = check_rung(&l, &t, false).unwrap_err();
+        assert!(e.contains("unembed") && e.contains("qt=44"), "{e}");
+        // A stray qt44 tensor that is NOT the retained unembed is refused.
+        // On `base` nothing may be qt44 at all; on `xt` the retained unembed
+        // is the only exception.
+        let mut bad_base = tiny_tensors_io(&l, true, 48);
+        bad_base.push(HfqTensor {
+            name: "model.llm.layers.0.attn.extra.weight".into(),
+            quant_type: QuantType::MQ4G256V2,
+            shape: vec![4, 256],
+            group_size: 256,
+            data: vec![0u8; 4 * MQ4V2_GROUP_BYTES],
+            spilled_len: 0,
+        });
+        let e = check_rung(&l, &bad_base, true).unwrap_err();
+        assert!(e.contains("only qt48, F16"), "{e}");
+        let mut bad_xt = tiny_tensors_io(&l, true, 44);
+        bad_xt.push(HfqTensor {
+            name: "model.llm.layers.0.attn.extra.weight".into(),
+            quant_type: QuantType::MQ4G256V2,
+            shape: vec![4, 256],
+            group_size: 256,
+            data: vec![0u8; 4 * MQ4V2_GROUP_BYTES],
+            spilled_len: 0,
+        });
+        let e = check_rung(&l, &bad_xt, false).unwrap_err();
+        assert!(e.contains("only the retained unembed may be qt44"), "{e}");
+        // A qt44 body never admits a qt48 tensor.
+        let l44 = tiny();
+        let mut bad44 = tiny_tensors(&l44);
+        bad44.push(HfqTensor {
+            name: "model.llm.layers.0.attn.extra.weight".into(),
+            quant_type: QuantType::MQ5G256V2,
+            shape: vec![4, 256],
+            group_size: 256,
+            data: vec![0u8; 4 * MQ5V2_GROUP_BYTES],
+            spilled_len: 0,
+        });
+        let e = check_rung(&l44, &bad44, false).unwrap_err();
+        assert!(e.contains("only qt44, F16"), "{e}");
     }
 
     // ── router keep and recipe resolution ───────────────────────────────────
@@ -1248,6 +1592,7 @@ mod tests {
             Recipe {
                 xts: true,
                 base: false,
+                mq5: false,
                 f16_router: true
             }
         );
@@ -1266,6 +1611,7 @@ mod tests {
             Recipe {
                 xts: false,
                 base: true,
+                mq5: false,
                 f16_router: true
             }
         );
@@ -1298,6 +1644,7 @@ mod tests {
                 Recipe {
                     xts: false,
                     base: false,
+                    mq5: false,
                     f16_router: false
                 },
                 "{legacy:?}"
@@ -1316,6 +1663,7 @@ mod tests {
             Recipe {
                 xts: false,
                 base: false,
+                mq5: false,
                 f16_router: true
             }
         );
@@ -1334,6 +1682,7 @@ mod tests {
             Recipe {
                 xts: false,
                 base: false,
+                mq5: false,
                 f16_router: false
             }
         );
@@ -1358,6 +1707,68 @@ mod tests {
         let mut b = base.to_vec();
         b[3] = "mq4";
         assert!(recipe(&b).unwrap_err().contains("--format mq4v2"));
+        // D5 slow rungs: xt/base at qt48 via --mq5v2-symmetric --format mq5v2.
+        let xt5 = [
+            "--arch-id",
+            "24",
+            "--format",
+            "mq5v2",
+            "--tier",
+            "xt",
+            "--mq5v2-symmetric",
+        ];
+        let base5 = [
+            "--arch-id",
+            "24",
+            "--format",
+            "mq5v2",
+            "--tier",
+            "base",
+            "--mq5v2-symmetric",
+        ];
+        for (flags, want_base) in [(&xt5[..], false), (&base5[..], true)] {
+            assert_eq!(
+                recipe(flags).unwrap(),
+                Recipe {
+                    xts: false,
+                    base: want_base,
+                    mq5: true,
+                    f16_router: true
+                },
+                "{flags:?}"
+            );
+        }
+        // The two symmetric flags select different widths: never both.
+        let mut both = xt5.to_vec();
+        both.push("--mq4v2-symmetric");
+        assert!(recipe(&both).unwrap_err().contains("exactly one"));
+        // D5 needs --format mq5v2, and the mq4 format never admits it.
+        let mut wrong = xt5.to_vec();
+        wrong[3] = "mq4v2";
+        assert!(recipe(&wrong).unwrap_err().contains("--format mq5v2"));
+        // Pro with the mq5 flag is refused like the mq4 one (tiers plan §5.4).
+        let pro5_err = recipe(&[
+            "--arch-id",
+            "24",
+            "--format",
+            "mq5v2",
+            "--tier",
+            "pro",
+            "--mq5v2-symmetric",
+        ])
+        .unwrap_err();
+        assert!(
+            pro5_err.contains("maintainer decision"),
+            "unexpected: {pro5_err}"
+        );
+        // Non-arch-24 refuses the flag outright (no silent no-op).
+        assert!(recipe(&["--arch-id", "6", "--mq5v2-symmetric"]).is_err());
+        // D5 inherits the ignored-flag refusals.
+        for extra in [["--awq"].as_slice(), &["--mq3v2-symmetric"]] {
+            let mut q = xt5.to_vec();
+            q.extend_from_slice(extra);
+            assert!(recipe(&q).is_err(), "{extra:?}");
+        }
     }
 
     // ── census ──────────────────────────────────────────────────────────────
@@ -1367,12 +1778,19 @@ mod tests {
     /// `embed` goes last so the unchanged runtime reader's symmetric sampler
     /// (first four qt44 tensors) sees symmetric headers.
     fn tiny_tensors(l: &Layout) -> Vec<HfqTensor> {
+        tiny_tensors_io(l, false, 44)
+    }
+
+    /// Full tiny census with explicit IO containers: `embed_symmetric`
+    /// selects the embed encoder arm, `unembed_qt` the unembed width (44 on
+    /// the D1 rungs and the D5 `xt` rung, 48 on the D5 `base` rung).
+    fn tiny_tensors_io(l: &Layout, embed_symmetric: bool, unembed_qt: u8) -> Vec<HfqTensor> {
         let mut t = Vec::new();
         for layer in 0..l.layers {
             let base = format!("model.llm.layers.{layer}.mlp");
             for (i, &(leaf, m, k)) in l.attn.iter().enumerate() {
                 let name = l.attn_name(layer, leaf);
-                t.extend(encode_attn(&name, &rand_f32(m * k, 100 + i as u32), m, k).unwrap());
+                t.extend(encode_attn(l, &name, &rand_f32(m * k, 100 + i as u32), m, k).unwrap());
             }
             let (r13, c13) = (2 * l.inter, l.hidden);
             t.extend(
@@ -1423,16 +1841,18 @@ mod tests {
                 &rand_f32(l.vocab * l.hidden, 31),
                 l.vocab,
                 l.hidden,
+                unembed_qt,
             )
             .unwrap(),
         );
         t.extend(
             encode_embed(
+                l,
                 "model.llm.embed.weight",
                 &rand_f32(l.vocab * l.hidden, 32),
                 l.vocab,
                 l.hidden,
-                false,
+                embed_symmetric,
             )
             .unwrap(),
         );
@@ -1440,8 +1860,12 @@ mod tests {
     }
 
     fn check(l: &Layout, t: &[HfqTensor]) -> Result<(), String> {
+        check_rung(l, t, false)
+    }
+
+    fn check_rung(l: &Layout, t: &[HfqTensor], base: bool) -> Result<(), String> {
         let entries: Vec<Entry<'_>> = t.iter().map(Entry::from).collect();
-        check_template(l, &entries)
+        check_template(l, &entries, base)
     }
 
     #[test]
@@ -1573,6 +1997,15 @@ mod tests {
         assert_eq!(m["down_k_physical"], 1280);
         assert_eq!(m["awq_sidecars"], 6288);
         assert_eq!(m["calibration"], "rtn-s1");
+        // The D5 body stamps its own layout name under the same key; the
+        // manifest shape is width-independent.
+        let l5 = Layout::mini_mq5();
+        assert_eq!(l5.layout_name(), "qt48-padded-awq-v1");
+        assert_eq!(l5.group_bytes(), 168);
+        let mut obj5 = serde_json::Map::new();
+        stamp_metadata(&mut obj5, &l5);
+        assert_eq!(obj5[LAYOUT_KEY], "qt48-padded-awq-v1");
+        assert_eq!(obj5[MANIFEST_KEY]["awq_sidecars"], 6288);
 
         // reserve_front_slack always leaves room for the import's metadata.
         let t = tiny_tensors(&tiny());
