@@ -136,9 +136,13 @@ fn setup_ex(
     );
     let max_seq = cap();
     let mut b = load_kv(&mut gpu, max_seq, codec());
-    if policy_on {
-        install_owned_policy(&mut b, OwnedDecodePolicy::TryQualifiedGfx1100).expect("policy");
-    }
+    // The owned route is the gfx1100 default: the off arm installs the incumbent policy explicitly.
+    let policy = if policy_on {
+        OwnedDecodePolicy::TryQualifiedGfx1100
+    } else {
+        OwnedDecodePolicy::Incumbent
+    };
+    install_owned_policy(&mut b, policy).expect("policy");
     ensure_decode_arena(&mut gpu, &mut b).expect("arena");
     (gpu, b, tokens(max_seq + 16), pre)
 }
