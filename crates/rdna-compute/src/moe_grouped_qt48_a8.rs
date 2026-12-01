@@ -14,15 +14,14 @@
 //! the zero point in the `-16 * s` chain seed on gfx11, and as signed `u - 16`
 //! on gfx1201. Both folds equal `sum (u - 16) * x` exactly.
 //!
-//! Status: UNMEASURED. The entry set mirrors the qt44 A8 gfx12 set minus
-//! `nt4r1` (higher VGPR pressure at 168 B groups) and `select_entry` stays
-//! on the safe `(2, 1)` default until the per-width node sweep runs on
-//! gfx1201 (never reuse the qt44 4096-row or 12288-row constants here). The
-//! gfx11 twin's selector is MEASURED (`select_entry_a8_gfx11`, receipt
-//! `receipts/selectors/qt48_gfx11_a8_default.json`); the gfx1201 selector,
-//! A4/FP8 tiers, xlds analogue and the EXPERT-M1 one-row twin are not
-//! written yet (each needs its width-derived dataflow + on-hardware proof,
-//! not a copy).
+//! Status: the gfx11 twin's selector is MEASURED (`select_entry_a8_gfx11`,
+//! receipt `receipts/selectors/qt48_gfx11_a8_default.json`) and the EXPERT-M1
+//! one-row decode twin is admitted on exact gfx1100 (`expert_m1_qt48`, oracle
+//! `moe_grouped_qt48_m1_oracle`, served decode A/B + harness); the gfx1201
+//! selector, A4/FP8 tiers and the xlds analogue are not written yet (each
+//! needs its width-derived dataflow + on-hardware proof, not a copy). The
+//! fast grouped PREFILL stays opt-in (`HIPFIRE_INKLING2_QT48_GROUPED=1`)
+//! until its own KLD + served A/B + harness land.
 
 use crate::dispatch::{Gpu, GpuTensor};
 use crate::gemm::moe_expert_table_len;
@@ -114,6 +113,87 @@ pub fn unpack5(b: [u8; 5]) -> [i32; 8] {
 }
 
 impl Gpu {
+    /// EXPERT-M1-qt48: run the one-row twin when the product selector admits
+    /// this launch (exact gfx1100, symmetric-qt48 decode attested, registered
+    /// decode tuple). `Ok(true)` = the twin ran; `Ok(false)` = not bound,
+    /// the caller runs the incumbent entry.
+    #[allow(clippy::too_many_arguments)]
+    pub fn m1_qt48_bind(
+        &mut self,
+        expert_weight_ptrs: &GpuTensor,
+        expert_tile_ids: &GpuTensor,
+        expert_offsets: &GpuTensor,
+        sorted_slot_index: &GpuTensor,
+        xq: *mut c_void,
+        y_grouped: &GpuTensor,
+        m: usize,
+        k: usize,
+        x_row_div: usize,
+        m_total: usize,
+        x_src_rows: usize,
+    ) -> HipResult<bool> {
+        if !expert_m1_qt48::product_binds(
+            self.arch_caps.is_gfx1100(),
+            self.expert_m1_qt48_attested == Some(true),
+            (m, k, m_total, x_src_rows, x_row_div),
+        ) {
+            return Ok(false);
+        }
+        let sym = expert_m1_qt48::symbol(k, 0).expect("admitted K");
+        self.ensure_kernel(expert_m1_qt48::MODULE, expert_m1_qt48::SRC, sym)?;
+        expert_m1_qt48::count_bound(k);
+        let ep = expert_weight_ptrs.buf.as_ptr();
+        let tp = expert_tile_ids.buf.as_ptr();
+        let op = expert_offsets.buf.as_ptr();
+        let sp = sorted_slot_index.buf.as_ptr();
+        let yp = y_grouped.buf.as_ptr();
+        let nev = moe_expert_table_len(expert_weight_ptrs);
+        let (mv, kv, dv, mt, xs) = (
+            m as i32,
+            k as i32,
+            x_row_div as i32,
+            m_total as i32,
+            x_src_rows as i32,
+        );
+        let mut params: Vec<*mut c_void> = vec![
+            &ep as *const _ as *mut c_void,
+            &tp as *const _ as *mut c_void,
+            &op as *const _ as *mut c_void,
+            &sp as *const _ as *mut c_void,
+            &xq as *const _ as *mut c_void,
+            &yp as *const _ as *mut c_void,
+            &mv as *const _ as *mut c_void,
+            &kv as *const _ as *mut c_void,
+            &dv as *const _ as *mut c_void,
+            &mt as *const _ as *mut c_void,
+            &xs as *const _ as *mut c_void,
+            &nev as *const _ as *mut c_void,
+        ];
+        let grid = [(m / 16) as u32, (m_total / 16) as u32, 1];
+        let bytes = m_total * (k / 2 + m * 4);
+        let timer = crate::profile::begin_timer(&self.hip, "gemm", sym, bytes);
+        let result = self.launch_maybe_blob(sym, grid, [128, 1, 1], 0, &mut params, || {
+            let mut b = hip_bridge::KernargBlob::new();
+            b.push_ptr(ep);
+            b.push_ptr(tp);
+            b.push_ptr(op);
+            b.push_ptr(sp);
+            b.push_ptr(xq);
+            b.push_ptr(yp);
+            b.push_i32(mv);
+            b.push_i32(kv);
+            b.push_i32(dv);
+            b.push_i32(mt);
+            b.push_i32(xs);
+            b.push_i32(nev);
+            b
+        });
+        if let Some(t) = timer {
+            t.finish(&self.hip);
+        }
+        result.map(|_| true)
+    }
+
     /// Grouped symmetric qt48 expert GEMM over the int8 `block_i8_128` sidecar
     /// of [`Gpu::ensure_int8_mmq_x`] (W4A8, `wmma_i32_16x16x16_iu8`): same ABI,
     /// shapes and F32 output as the qt44 A8 core. `m % (64 * rf) == 0`,
@@ -228,10 +308,91 @@ impl Gpu {
     }
 }
 
+/// EXPERT-M1 for qt48: the one-row decode expert twin
+/// `moe_grouped_qt48_a8_sym_m1.hip` (same 72-byte ABI as the incumbent
+/// `moe_grouped_qt48_a8_sym_gfx11` entry). Product-default on exact gfx1100:
+/// binds the exact Inkling one-row decode shape `(M, K, m_total, x_src_rows,
+/// x_row_div)` = `(2304, {2304 | 1280}, 128, 8, 1)` when the load attested
+/// symmetric qt48 experts; every other shape runs the incumbent grouped entry.
+/// Never reuse qt44/qt49 dequant/thresholds across widths; gfx1201 is out of scope
+/// (its signed-code twin is not written).
+pub mod expert_m1_qt48 {
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    pub const SRC: &str = include_str!("../../../kernels/src/moe_grouped_qt48_a8_sym_m1.hip");
+    pub const MODULE: &str = "moe_grouped_qt48_a8_sym_m1";
+
+    /// Symbol of the `K` (2304 gate/up, 1280 down) entry; `plant` 0 is the
+    /// product twin, 1..=7 the planted defects of the kernel header (never
+    /// launched by the product selector).
+    pub fn symbol(k: usize, plant: u8) -> Option<&'static str> {
+        const GU: [&str; 8] = [
+            "moe_grouped_qt48_a8_sym_m1_gu",
+            "moe_grouped_qt48_a8_sym_m1_gu_p1",
+            "moe_grouped_qt48_a8_sym_m1_gu_p2",
+            "moe_grouped_qt48_a8_sym_m1_gu_p3",
+            "moe_grouped_qt48_a8_sym_m1_gu_p4",
+            "moe_grouped_qt48_a8_sym_m1_gu_p5",
+            "moe_grouped_qt48_a8_sym_m1_gu_p6",
+            "moe_grouped_qt48_a8_sym_m1_gu_p7",
+        ];
+        const DN: [&str; 8] = [
+            "moe_grouped_qt48_a8_sym_m1_down",
+            "moe_grouped_qt48_a8_sym_m1_down_p1",
+            "moe_grouped_qt48_a8_sym_m1_down_p2",
+            "moe_grouped_qt48_a8_sym_m1_down_p3",
+            "moe_grouped_qt48_a8_sym_m1_down_p4",
+            "moe_grouped_qt48_a8_sym_m1_down_p5",
+            "moe_grouped_qt48_a8_sym_m1_down_p6",
+            "moe_grouped_qt48_a8_sym_m1_down_p7",
+        ];
+        match k {
+            2304 => GU.get(plant as usize).copied(),
+            1280 => DN.get(plant as usize).copied(),
+            _ => None,
+        }
+    }
+
+    /// The one registered tuple (width-free: the decode shape, not the group width).
+    pub const fn bound_shape(t: (usize, usize, usize, usize, usize)) -> bool {
+        let (m, k, m_total, x_src_rows, x_row_div) = t;
+        m == 2304 && (k == 2304 || k == 1280) && m_total == 128 && x_src_rows == 8 && x_row_div == 1
+    }
+
+    static BOUND: [AtomicU64; 2] = [AtomicU64::new(0), AtomicU64::new(0)];
+
+    /// Product selector decision: exact gfx1100, symmetric-qt48 decode
+    /// attested, registered tuple. Off-tuple the incumbent grouped entry runs
+    /// everywhere (fail-closed by construction).
+    pub(super) fn product_binds(
+        exact_arch: bool,
+        attested: bool,
+        t: (usize, usize, usize, usize, usize),
+    ) -> bool {
+        exact_arch && attested && bound_shape(t)
+    }
+
+    pub(super) fn count_bound(k: usize) {
+        BOUND[usize::from(k == 1280)].fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Launches the selector bound to the twin, `[gate/up, down]`, since the last [`reset_bound`].
+    pub fn bound_counts() -> [u64; 2] {
+        [
+            BOUND[0].load(Ordering::Relaxed),
+            BOUND[1].load(Ordering::Relaxed),
+        ]
+    }
+
+    pub fn reset_bound() {
+        BOUND[0].store(0, Ordering::Relaxed);
+        BOUND[1].store(0, Ordering::Relaxed);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::unpack5;
-
     /// The DOG5 pack is LSB-first 5-bit: pack 8 codes, unpack, expect identity
     /// (recentred). Exhaustive over boundary codes, sampled over the rest.
     fn pack5(v: [u32; 8]) -> [u8; 5] {
@@ -279,6 +440,27 @@ mod tests {
     /// width takes the safe `(2, 1)` until the on-hardware sweep re-pins the
     /// thresholds; gfx1151 refuses before any kernel is touched. gfx1151 stays
     /// refused: unprovable on this box.
+    #[test]
+    fn qt48_m1_binds_only_the_decode_tuple() {
+        use super::expert_m1_qt48::{bound_shape, symbol};
+        assert!(bound_shape((2304, 2304, 128, 8, 1)));
+        assert!(bound_shape((2304, 1280, 128, 8, 1)));
+        for t in [
+            (2304, 2304, 128, 8, 2),
+            (2304, 2304, 128, 9, 1),
+            (2304, 2304, 144, 8, 1),
+            (2304, 2560, 128, 8, 1),
+            (2176, 2560, 128, 8, 1),
+        ] {
+            assert!(!bound_shape(t), "{t:?} must not bind the twin");
+        }
+        assert_eq!(symbol(2304, 0), Some("moe_grouped_qt48_a8_sym_m1_gu"));
+        assert_eq!(symbol(1280, 0), Some("moe_grouped_qt48_a8_sym_m1_down"));
+        assert_eq!(symbol(2304, 7), Some("moe_grouped_qt48_a8_sym_m1_gu_p7"));
+        assert_eq!(symbol(1280, 7), Some("moe_grouped_qt48_a8_sym_m1_down_p7"));
+        assert_eq!(symbol(2560, 0), None);
+    }
+
     #[test]
     fn qt48_grouped_gate_and_default_entry() {
         use super::{

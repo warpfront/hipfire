@@ -51,11 +51,12 @@
 // every entry against a CPU recompute, and the node sweep pins `(2, 1)` at
 // every width (`receipts/selectors/qt48_gfx11_a8_default.json`; `nt2r2` is
 // 3.7-4.3x slower everywhere so RF=2 is never selected, no xlds analogue
-// admitted, no `nt4r1`). Never reuse the qt44 4096/12288-row constants here.
-// Still owed before any admission or KLD claim: KLD re-pin, served A/B with
-// CIs + eyeball, serve_harness battery+chain, then the `admit_row` lift
-// (prefill only; decode stays refused with the M1 twin owed). gfx1201
-// selector, A4/FP8 tiers, EXPERT-M1 twin untouched.
+// admitted, no `nt4r1`). The EXPERT-M1 one-row decode twin is admitted on
+// exact gfx1100 (`moe_grouped_qt48_a8_sym_m1.hip`, oracle + served decode A/B
+// + harness). Never reuse the qt44 4096/12288-row constants here.
+// Still owed before the prefill lift or any KLD claim: KLD re-pin, served
+// TTFT A/B with CIs + eyeball, serve_harness battery+chain, then the prefill
+// `admit_row`/opt-in lift. gfx1201 selector, A4/FP8 tiers untouched.
 
 #include <hip/hip_runtime.h>
 #include <stdint.h>

@@ -1,0 +1,35 @@
+#!/usr/bin/env bash
+# D1 decode A/B (mq5-base): fast route ON vs slow-rung OFF.
+# Fresh-process ABBA (throwaway first, then 4 OFF + 4 ON interleaved) per
+# prompt file. Each load is one standard `hipfire bench` process with
+# --reasoning-on --max-tokens 512 (think closes; decode phase dominates).
+# ON sets HIPFIRE_INKLING2_QT48_GROUPED=1 (fast prefill core + M1 decode twin);
+# OFF unsets it (F16-control slow rung, gate-inert). Backend/workload pinned
+# per playbook. Scored metric: per-load median decode_tok_s; samples pooled
+# per arm and scored by d1-xt-decode-ci.py (seeded bootstrap 95% CI of ON-OFF).
+# Usage: ./scripts/d1-mq5-decode-ab.sh <prompt-file> <out-dir> [runs] [warmups]
+set -u
+PROMPT="$1"; OUT="$2"; RUNS="${3:-3}"; WARMUPS="${4:-2}"
+MODEL="D:/hipfire-models/inkling2-mini-mq5-base.hfq"
+BIN="target/release/hipfire.exe"
+mkdir -p "$OUT"
+{
+  echo "model_md5=$(md5sum "$MODEL" | cut -d' ' -f1)"
+  echo "hipfire_md5=$(md5sum "$BIN" | cut -d' ' -f1)"
+  echo "daemon_md5=$(md5sum target/release/daemon.exe | cut -d' ' -f1)"
+  echo "prompt_md5=$(md5sum "$PROMPT" | cut -d' ' -f1)"
+  echo "runs=$RUNS warmups=$WARMUPS max_tokens=512 reasoning_on=1 backend=noslots workload=stateless grouped=1_ON_only"
+} > "$OUT/manifest.txt"
+
+# throwaway (ON) + ABBA: OFF ON | ON OFF | ON OFF | OFF ON
+declare -a SEQ=("ON:throwaway" "OFF:a1" "ON:b1" "ON:b2" "OFF:a2" "ON:b3" "OFF:a3" "OFF:a4" "ON:b4")
+for cell in "${SEQ[@]}"; do
+  arm="${cell%%:*}"; tag="${cell##*:}"
+  if [ "$arm" = "ON" ]; then export HIPFIRE_INKLING2_QT48_GROUPED=1; else unset HIPFIRE_INKLING2_QT48_GROUPED; fi
+  echo "=== load $tag arm=$arm"
+  "$BIN" bench "$MODEL" --prompt-file "$PROMPT" \
+    --runs "$RUNS" --warmups "$WARMUPS" --max-tokens 512 --reasoning-on \
+    --backend noslots --workload stateless --json \
+    > "$OUT/${tag}.json" 2> "$OUT/${tag}.stderr" || echo "LOAD $tag FAILED exit=$?"
+done
+python3 scripts/d1-xt-decode-ci.py "$OUT"
