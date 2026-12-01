@@ -9,8 +9,9 @@
 use railgun::kernel::{CondLowering, Conditional, KernelProgram, Lowering};
 use railgun::mq6::{self, Mq6Facts, Mq6Op, Mq6Part, Mq6Span};
 use railgun::plan::{
+    gfx1151_pm_twins_kill_table, gfx1151_pm_twins_table, plan_gfx1151_kill_sizing,
     plan_gfx1151_pm_twins, CacheTable, Edge, Hazard, Pm4Op, Rung, Visibility,
-    GFX1151_PM_TWINS_EVIDENCE,
+    GFX1151_KILL_SIZING_EVIDENCE, GFX1151_PM_TWINS_EVIDENCE,
 };
 use railgun::{Binding, ResourceId};
 use railgun_corpus::Hit;
@@ -312,4 +313,113 @@ fn evidence_label_names_the_missing_receipt() {
         GFX1151_PM_TWINS_EVIDENCE,
         "conservative, no Halo G4 receipt"
     );
+}
+
+fn chain(n: usize) -> KernelProgram {
+    let ops: Vec<Mq6Op> = (0..n)
+        .map(|i| {
+            let x = if i == 0 {
+                activations(0)
+            } else {
+                output(i as u64 - 1, 256)
+            };
+            single(weight(i as u64, 256), x, output(i as u64, 256), 256)
+        })
+        .collect();
+    mq6::author(&facts(), &ops).unwrap()
+}
+
+#[test]
+fn kill_plan_has_the_strict_boundary_set_and_differs_only_in_internal_acquire() {
+    let Fixture { program, .. } = four_node();
+    let strict = plan_gfx1151_pm_twins(&program).unwrap();
+    let kill = plan_gfx1151_kill_sizing(&program).unwrap();
+    assert!(kill.is_single_segment(4));
+    assert!(kill.skips.is_empty() && kill.groups.is_empty() && kill.pending.is_empty());
+    assert_eq!(kill.rows_used, strict.rows_used);
+    assert_eq!(kill.boundaries.len(), strict.boundaries.len());
+    // Entry boundary unchanged: the System entry acquire.
+    assert_eq!(
+        kill.boundaries[0].visibility,
+        strict.boundaries[0].visibility
+    );
+    assert_eq!(kill.boundaries[0].visibility.acquire, Rung::System);
+    assert_eq!(kill.boundaries[0].split, strict.boundaries[0].split);
+    for (i, (k, s)) in kill.boundaries.iter().zip(&strict.boundaries).enumerate() {
+        assert_eq!(k.edges, s.edges, "edges {i}");
+        assert_eq!(k.split, s.split, "split {i}");
+        assert_eq!(k.visibility.wait_idle, s.visibility.wait_idle, "wait {i}");
+        assert_eq!(k.visibility.pre_writer, s.visibility.pre_writer, "pre {i}");
+        if i > 0 && !s.visibility.is_empty() {
+            assert_eq!(s.visibility.acquire, Rung::System);
+            assert_eq!(k.visibility.acquire, Rung::InterNode, "internal {i}");
+        } else {
+            assert_eq!(k.visibility, s.visibility, "unchanged {i}");
+        }
+    }
+    let counts = kill.counts();
+    assert_eq!((counts.system, counts.inter_node), (0, 3));
+    let table = gfx1151_pm_twins_kill_table();
+    assert_eq!(table.arch, "gfx1151");
+    assert!(table
+        .rows
+        .iter()
+        .all(|r| r.evidence == GFX1151_KILL_SIZING_EVIDENCE && r.g4_receipt.is_none()));
+    assert!(gfx1151_pm_twins_table()
+        .rows
+        .iter()
+        .all(|r| r.visibility.acquire == Rung::System));
+}
+
+#[test]
+fn dependent_chain_of_n_nodes_has_n_minus_one_inter_node_boundaries() {
+    for n in [2usize, 3, 8] {
+        let program = chain(n);
+        let strict = plan_gfx1151_pm_twins(&program).unwrap();
+        let kill = plan_gfx1151_kill_sizing(&program).unwrap();
+        let internal = |plan: &railgun::plan::Pm4Plan, rung: Rung| {
+            plan.boundaries
+                .iter()
+                .skip(1)
+                .filter(|b| b.visibility.wait_idle && b.visibility.acquire == rung)
+                .count()
+        };
+        assert_eq!(internal(&strict, Rung::System), n - 1, "n={n}");
+        assert_eq!(internal(&kill, Rung::InterNode), n - 1, "n={n}");
+        assert_eq!(internal(&kill, Rung::System), 0, "n={n}");
+    }
+}
+
+#[test]
+fn kill_plan_refuses_what_the_strict_plan_refuses() {
+    let Fixture { mut program, .. } = four_node();
+    program.arch = "gfx1100".to_owned();
+    assert!(plan_gfx1151_kill_sizing(&program).is_err());
+}
+
+#[test]
+fn each_variant_is_floored_by_its_own_table() {
+    use railgun::planguard::check_plan_floor;
+    let Fixture { program, .. } = four_node();
+    let strict_table = gfx1151_pm_twins_table();
+    let kill_table = gfx1151_pm_twins_kill_table();
+    let strict = plan_gfx1151_pm_twins(&program).unwrap();
+    let kill = plan_gfx1151_kill_sizing(&program).unwrap();
+    assert!(check_plan_floor(&program, &strict, &strict_table).is_ok());
+    assert!(check_plan_floor(&program, &kill, &kill_table).is_ok());
+    // A stronger plan is legal against the weaker floor.
+    assert!(check_plan_floor(&program, &strict, &kill_table).is_ok());
+    // The inter-node plan is below the strict floor.
+    assert!(check_plan_floor(&program, &kill, &strict_table).is_err());
+    // A dropped wait or boundary is below both floors.
+    for plan in [&strict, &kill] {
+        let mut no_wait = plan.clone();
+        no_wait.boundaries[1].visibility.wait_idle = false;
+        let mut dropped = plan.clone();
+        dropped.boundaries[1].visibility = Visibility::default();
+        for weak in [&no_wait, &dropped] {
+            assert!(check_plan_floor(&program, weak, &kill_table).is_err());
+            assert!(check_plan_floor(&program, weak, &strict_table).is_err());
+        }
+    }
 }

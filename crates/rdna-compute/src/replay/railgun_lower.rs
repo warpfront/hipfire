@@ -388,6 +388,17 @@ pub(crate) fn guard_plan(
     railgun::planguard::check_plan_floor(program, plan, &table)
 }
 
+/// [`guard_plan`] against an explicit floor table (the lab Halo lowering,
+/// whose gfx1151 variants carry their own table).
+#[cfg(feature = "lab")]
+pub(crate) fn guard_plan_with(
+    program: &rk::KernelProgram,
+    plan: &rp::Pm4Plan,
+    table: &rp::CacheTable,
+) -> Result<(), railgun::planguard::PlanGuardError> {
+    railgun::planguard::check_plan_floor(program, plan, table)
+}
+
 /// railgun's lowering of a directly authored program, with every object the
 /// queue reads owned. Field order is drop order: the indirect buffer first,
 /// then the kernels it dispatches, then the kernarg buffers it points at
@@ -462,7 +473,7 @@ fn lower_owned(
         ));
     }
     #[cfg(feature = "lab")]
-    if mode == LowerMode::Halo
+    if matches!(mode, LowerMode::Halo(_))
         && (architecture != Pm4Architecture::Gfx11 || wrap != IbWrap::Unmodified)
     {
         return Err("the Halo lowering is a gfx11 stream wrapped unmodified".to_owned());
@@ -498,7 +509,7 @@ fn lower_owned(
                 .validate_geometry(geometry)
                 .map_err(|e| format!("{}: {e}", node.symbol))?;
             #[cfg(feature = "lab")]
-            if mode == LowerMode::Halo {
+            if matches!(mode, LowerMode::Halo(_)) {
                 halo_nodes[i] = Some(halo_pm::HaloNodeExpect::new(
                     node,
                     &kernels[i],
@@ -540,16 +551,15 @@ fn lower_owned(
                     })?;
                 }
                 #[cfg(feature = "lab")]
-                LowerMode::Halo => {
+                LowerMode::Halo(variant) => {
                     let checked = halo_nodes
                         .iter()
                         .cloned()
                         .collect::<Option<Vec<_>>>()
                         .ok_or("a gfx1151 node was never dispatched")?;
-                    let census =
-                        halo_pm::check_halo_stream(dwords, &checked).map_err(|reason| {
-                            format!("owned gfx1151 command stream refused: {reason}")
-                        })?;
+                    let census = halo_pm::check_halo_stream(dwords, &checked, variant).map_err(
+                        |reason| format!("owned gfx1151 command stream refused: {reason}"),
+                    )?;
                     halo_check = Some((checked, census));
                 }
             }
@@ -628,7 +638,17 @@ fn lower_owned(
             let dwords = commands
                 .gfx11_dwords()
                 .ok_or("an owned gfx11 window lowers gfx11 command buffers only")?;
-            Some(halo_pm::evidence(dwords, census, &checked, &local))
+            let LowerMode::Halo(variant) = mode else {
+                return Err("a Halo check outside the Halo mode".to_owned());
+            };
+            Some(halo_pm::evidence(
+                dwords,
+                census,
+                &checked,
+                &local,
+                variant,
+                &normalized,
+            ))
         }
         None => None,
     };
@@ -658,7 +678,18 @@ fn lower_owned(
 enum LowerMode {
     Existing,
     #[cfg(feature = "lab")]
-    Halo,
+    Halo(HaloVariant),
+}
+
+/// Lab only: which Halo lowering. `Strict` is the product-candidate
+/// `WaitIdle + System` boundary plan. `InterNodeKill` lowers every internal
+/// boundary with the inter-node same-agent acquire: never admitted, never
+/// reported as a result, kill-sizing only.
+#[cfg(feature = "lab")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HaloVariant {
+    Strict,
+    InterNodeKill,
 }
 
 /// How the checked command stream becomes the retained indirect buffer. A
@@ -916,12 +947,16 @@ impl LoweringContext {
         &mut self,
         program: &rk::KernelProgram,
         artifacts: &[RecordedArtifact],
+        variant: HaloVariant,
     ) -> Result<(OwnedWindowLowering, LowerTiming, halo_pm::HaloPmEvidence), String> {
         if !matches!(self.select, DeviceSelect::HaloPm(_)) {
             return Err("lower_halo_pm needs a DeviceSelect::HaloPm context".to_owned());
         }
         halo_pm::admit_program(program)?;
-        let plan = rp::plan_gfx1151_pm_twins(program)?;
+        let plan = match variant {
+            HaloVariant::Strict => rp::plan_gfx1151_pm_twins(program)?,
+            HaloVariant::InterNodeKill => rp::plan_gfx1151_kill_sizing(program)?,
+        };
         halo_pm::admit_plan(&plan, program.nodes.len())?;
         let (lowering, timing) = self.lower_with(
             program,
@@ -930,7 +965,7 @@ impl LoweringContext {
                 post_dispatch_nop: 0,
             },
             artifacts,
-            LowerMode::Halo,
+            LowerMode::Halo(variant),
         )?;
         let evidence = lowering
             .halo_evidence()
@@ -948,7 +983,7 @@ impl LoweringContext {
         mode: LowerMode,
     ) -> Result<(OwnedWindowLowering, LowerTiming), String> {
         #[cfg(feature = "lab")]
-        if matches!(self.select, DeviceSelect::HaloPm(_)) != (mode == LowerMode::Halo) {
+        if matches!(self.select, DeviceSelect::HaloPm(_)) != matches!(mode, LowerMode::Halo(_)) {
             return Err(
                 "a Halo context lowers only through lower_halo_pm, and only a Halo context may"
                     .to_owned(),
@@ -966,6 +1001,14 @@ impl LoweringContext {
         // The caller's plan is not trusted: re-derive the least boundary set
         // the program's effects need and refuse a weaker plan before any
         // code object is loaded or kernarg buffer allocated.
+        #[cfg(feature = "lab")]
+        if let LowerMode::Halo(variant) = mode {
+            guard_plan_with(program, plan, &halo_pm::floor_table(variant))
+                .map_err(|error| error.to_string())?;
+        } else {
+            guard_plan(program, plan).map_err(|error| error.to_string())?;
+        }
+        #[cfg(not(feature = "lab"))]
         guard_plan(program, plan).map_err(|error| error.to_string())?;
         // Exact-device identity (gfx1100): the program must have been authored
         // for the very architecture of the device this context lowers for.
@@ -1003,7 +1046,7 @@ impl LoweringContext {
         );
         let new_commands = || {
             #[cfg(feature = "lab")]
-            if mode == LowerMode::Halo {
+            if matches!(mode, LowerMode::Halo(_)) {
                 return halo_pm::halo_new_commands();
             }
             Pm4Commands::new_with_dependency(
@@ -1375,6 +1418,8 @@ pub(super) mod halo_pm {
     const CS_PARTIAL_FLUSH: u32 = 0x407;
     /// `GCR_CNTL` of ROCr's gfx10+ system acquire (the last packet dword).
     const SYSTEM_ACQUIRE_GCR: u32 = 0x1c3f1;
+    /// `GCR_CNTL` of the same-agent inter-node acquire (the last packet dword).
+    const INTER_NODE_ACQUIRE_GCR: u32 = 0x380;
 
     const COMPUTE_NUM_THREAD_X: u32 = 0x207;
     const COMPUTE_PGM_LO: u32 = 0x20c;
@@ -1632,6 +1677,7 @@ pub(super) mod halo_pm {
         pub(crate) dispatches: usize,
         pub(crate) partial_flushes: usize,
         pub(crate) system_acquires: usize,
+        pub(crate) inter_node_acquires: usize,
         pub(crate) register_runs: usize,
     }
 
@@ -1697,6 +1743,20 @@ pub(super) mod halo_pm {
         reference.dwords().to_vec()
     }
 
+    fn inter_node_acquire_dwords() -> Vec<u32> {
+        let mut reference = Gfx10Pm4CommandBuffer::new();
+        reference.acquire_inter_node_same_agent();
+        reference.dwords().to_vec()
+    }
+
+    /// The plan-guard floor of a Halo variant: that variant's own table.
+    pub(super) fn floor_table(variant: HaloVariant) -> rp::CacheTable {
+        match variant {
+            HaloVariant::Strict => rp::gfx1151_pm_twins_table(),
+            HaloVariant::InterNodeKill => rp::gfx1151_pm_twins_kill_table(),
+        }
+    }
+
     /// The Halo semantic stream check: the actual dwords against the schedule
     /// computed here from `nodes`' effects and descriptors. Exact entry system
     /// acquire; before each required node boundary `CS_PARTIAL_FLUSH` then
@@ -1706,6 +1766,7 @@ pub(super) mod halo_pm {
     pub(super) fn check_halo_stream(
         dwords: &[u32],
         nodes: &[HaloNodeExpect],
+        variant: HaloVariant,
     ) -> Result<HaloCensus, String> {
         if nodes.is_empty() {
             return Err("no nodes".to_owned());
@@ -1716,11 +1777,22 @@ pub(super) mod halo_pm {
             .collect::<Result<Vec<_>, _>>()?;
         let effects: Vec<&[RegionEffect]> = nodes.iter().map(|n| n.effects.as_slice()).collect();
         let required = boundary_schedule(&effects);
-        let acquire = system_acquire_dwords();
-        if acquire.last() != Some(&SYSTEM_ACQUIRE_GCR) {
+        let system = system_acquire_dwords();
+        let inter_node = inter_node_acquire_dwords();
+        if inter_node.last() != Some(&INTER_NODE_ACQUIRE_GCR) {
+            return Err(format!(
+                "the inter-node acquire GCR is {:#x}, not {INTER_NODE_ACQUIRE_GCR:#x}",
+                inter_node.last().copied().unwrap_or(0)
+            ));
+        }
+        let (internal, internal_what) = match variant {
+            HaloVariant::Strict => (&system, "system"),
+            HaloVariant::InterNodeKill => (&inter_node, "inter-node same-agent"),
+        };
+        if system.last() != Some(&SYSTEM_ACQUIRE_GCR) {
             return Err(format!(
                 "the system acquire GCR is {:#x}, not {SYSTEM_ACQUIRE_GCR:#x}",
-                acquire.last().copied().unwrap_or(0)
+                system.last().copied().unwrap_or(0)
             ));
         }
         let flush = [packet_header(EVENT_WRITE, 1, false), CS_PARTIAL_FLUSH];
@@ -1729,7 +1801,7 @@ pub(super) mod halo_pm {
             next: 0,
         };
         let mut census = HaloCensus::default();
-        walk.expect("entry ACQUIRE_MEM (system)", &acquire)?;
+        walk.expect("entry ACQUIRE_MEM (system)", &system)?;
         census.system_acquires += 1;
         for (j, node) in nodes.iter().enumerate() {
             if required[j] {
@@ -1737,9 +1809,15 @@ pub(super) mod halo_pm {
                     &format!("node {j} boundary CS_PARTIAL_FLUSH (shared-resource write hazard)"),
                     &flush,
                 )?;
-                walk.expect(&format!("node {j} boundary ACQUIRE_MEM (system)"), &acquire)?;
+                walk.expect(
+                    &format!("node {j} boundary ACQUIRE_MEM ({internal_what})"),
+                    internal,
+                )?;
                 census.partial_flushes += 1;
-                census.system_acquires += 1;
+                match variant {
+                    HaloVariant::Strict => census.system_acquires += 1,
+                    HaloVariant::InterNodeKill => census.inter_node_acquires += 1,
+                }
             }
             let want = &resolved[j];
             let runs: Vec<(u32, Vec<u32>)> = vec![
@@ -1780,7 +1858,7 @@ pub(super) mod halo_pm {
             census.dispatches += 1;
         }
         walk.expect("exit CS_PARTIAL_FLUSH", &flush)?;
-        walk.expect("exit ACQUIRE_MEM (system)", &acquire)?;
+        walk.expect("exit ACQUIRE_MEM (system)", &system)?;
         census.partial_flushes += 1;
         census.system_acquires += 1;
         if let Some(extra) = walk.packets.get(walk.next) {
@@ -1802,6 +1880,14 @@ pub(super) mod halo_pm {
         pub(crate) census: HaloCensus,
         /// Independently computed boundary-before-node schedule.
         pub(crate) boundaries: Vec<bool>,
+        /// SHA-256 of the normalized IB (little-endian dwords, kernarg
+        /// addresses replaced by their owners): two lowerings of one program
+        /// compare by IB shape.
+        pub(crate) normalized_ib_sha256: [u8; 32],
+        /// The full normalized IB dwords (for position-by-position diffs).
+        pub(crate) normalized_ib: Vec<u32>,
+        /// Per boundary class: rung name, the exact packet dwords, count.
+        pub(crate) rung_dwords: Vec<(String, Vec<u32>, usize)>,
         /// Per node: geometry, kernarg VA and the pool that holds it.
         pub(crate) dispatches: Vec<HaloDispatchEvidence>,
     }
@@ -1821,14 +1907,37 @@ pub(super) mod halo_pm {
         census: HaloCensus,
         nodes: &[HaloNodeExpect],
         kernarg_device_local: &[bool],
+        variant: HaloVariant,
+        normalized: &[u32],
     ) -> HaloPmEvidence {
         let bytes: Vec<u8> = dwords.iter().flat_map(|w| w.to_le_bytes()).collect();
+        let normalized_bytes: Vec<u8> = normalized.iter().flat_map(|w| w.to_le_bytes()).collect();
         let effects: Vec<&[RegionEffect]> = nodes.iter().map(|n| n.effects.as_slice()).collect();
+        let system = system_acquire_dwords();
+        let (internal_name, internal_dwords, internal_count) = match variant {
+            HaloVariant::Strict => (
+                "internal_system",
+                system.clone(),
+                census.system_acquires.saturating_sub(2),
+            ),
+            HaloVariant::InterNodeKill => (
+                "internal_inter_node",
+                inter_node_acquire_dwords(),
+                census.inter_node_acquires,
+            ),
+        };
         HaloPmEvidence {
             ib_sha256: Sha256::digest(&bytes).into(),
             ib_bytes: bytes.len(),
+            normalized_ib_sha256: Sha256::digest(&normalized_bytes).into(),
+            normalized_ib: normalized.to_vec(),
             census,
             boundaries: boundary_schedule(&effects),
+            rung_dwords: vec![
+                ("entry_system".to_owned(), system.clone(), 1),
+                (internal_name.to_owned(), internal_dwords, internal_count),
+                ("exit_system".to_owned(), system, 1),
+            ],
             dispatches: nodes
                 .iter()
                 .zip(kernarg_device_local)
@@ -1937,9 +2046,13 @@ pub(super) mod halo_pm {
         }
 
         fn plan_of(required: &[bool]) -> rp::Pm4Plan {
-            const STRICT: Visibility = Visibility {
+            plan_rung(required, Rung::System)
+        }
+
+        fn plan_rung(required: &[bool], rung: Rung) -> rp::Pm4Plan {
+            let strict = Visibility {
                 wait_idle: true,
-                acquire: Rung::System,
+                acquire: rung,
                 pre_writer: false,
             };
             const NONE: Visibility = Visibility {
@@ -1954,7 +2067,7 @@ pub(super) mod halo_pm {
                     visibility: if j == 0 {
                         rp::ENTRY
                     } else if *need {
-                        STRICT
+                        strict
                     } else {
                         NONE
                     },
@@ -1975,6 +2088,144 @@ pub(super) mod halo_pm {
                 pending: Vec::new(),
                 g4_admission: None,
             }
+        }
+
+        /// The strict checker, for the strict-stream tests below.
+        fn check_halo_stream(
+            dwords: &[u32],
+            nodes: &[HaloNodeExpect],
+        ) -> Result<HaloCensus, String> {
+            super::check_halo_stream(dwords, nodes, HaloVariant::Strict)
+        }
+
+        fn check_kill(dwords: &[u32], nodes: &[HaloNodeExpect]) -> Result<HaloCensus, String> {
+            super::check_halo_stream(dwords, nodes, HaloVariant::InterNodeKill)
+        }
+
+        /// `n` nodes, each reading the previous node's output.
+        fn chain(n: usize) -> Vec<HaloNodeExpect> {
+            (0..n as u32)
+                .map(|i| {
+                    node(
+                        i as usize,
+                        8,
+                        vec![read(100 + i), read(200 + i), write(201 + i)],
+                    )
+                })
+                .collect()
+        }
+
+        fn emit_rung(nodes: &[HaloNodeExpect], rung: Rung) -> Vec<u32> {
+            emit_with(
+                &plan_rung(&schedule_of(nodes), rung),
+                nodes,
+                &halo_new_commands,
+            )
+        }
+
+        #[test]
+        fn halo_pm_kill_variant_counts_for_a_dependent_chain() {
+            for n in [2usize, 3, 6] {
+                let nodes = chain(n);
+                let strict = check_halo_stream(&emit_rung(&nodes, Rung::System), &nodes).unwrap();
+                assert_eq!(
+                    strict,
+                    HaloCensus {
+                        dispatches: n,
+                        partial_flushes: n,
+                        system_acquires: n + 1,
+                        inter_node_acquires: 0,
+                        register_runs: 7 * n,
+                    }
+                );
+                let kill = check_kill(&emit_rung(&nodes, Rung::InterNode), &nodes).unwrap();
+                assert_eq!(
+                    kill,
+                    HaloCensus {
+                        dispatches: n,
+                        partial_flushes: n,
+                        system_acquires: 2,
+                        inter_node_acquires: n - 1,
+                        register_runs: 7 * n,
+                    }
+                );
+                // Each variant refuses the other's stream.
+                assert!(check_kill(&emit_rung(&nodes, Rung::System), &nodes).is_err());
+                assert!(check_halo_stream(&emit_rung(&nodes, Rung::InterNode), &nodes).is_err());
+            }
+        }
+
+        #[test]
+        fn halo_pm_kill_variant_mutations_are_refused() {
+            let nodes = chain(4);
+            let base = split(&emit_rung(&nodes, Rung::InterNode));
+            let inter = inter_node_acquire_dwords();
+            let system = system_acquire_dwords();
+            let internal: Vec<usize> = base
+                .iter()
+                .enumerate()
+                .filter(|(_, p)| **p == inter)
+                .map(|(i, _)| i)
+                .collect();
+            assert_eq!(internal.len(), 3);
+            assert!(check_kill(&join(&base), &nodes).is_ok());
+            for &at in &internal {
+                // System acquire where inter-node is expected.
+                let mut m = base.clone();
+                m[at] = system.clone();
+                assert!(check_kill(&join(&m), &nodes).is_err(), "system {at}");
+                // Dropped boundary acquire.
+                let mut m = base.clone();
+                m.remove(at);
+                assert!(check_kill(&join(&m), &nodes).is_err(), "drop {at}");
+                // Wrong GCR.
+                let mut m = base.clone();
+                *m[at].last_mut().unwrap() = 0x381;
+                assert!(check_kill(&join(&m), &nodes).is_err(), "gcr {at}");
+            }
+            // Inter-node at entry.
+            let mut m = base.clone();
+            m[0] = inter.clone();
+            assert!(check_kill(&join(&m), &nodes).is_err(), "entry");
+            // Inter-node at exit.
+            let mut m = base.clone();
+            *m.last_mut().unwrap() = inter;
+            assert!(check_kill(&join(&m), &nodes).is_err(), "exit");
+        }
+
+        #[test]
+        fn halo_pm_kill_variant_forged_plan_missing_edge_fails() {
+            let nodes = fixture();
+            let forged = emit_rung(&nodes, Rung::InterNode);
+            assert!(check_kill(&forged, &nodes).is_ok());
+            let none = emit_with(
+                &plan_rung(&[false; 4], Rung::InterNode),
+                &nodes,
+                &halo_new_commands,
+            );
+            let err = check_kill(&none, &nodes).unwrap_err();
+            assert!(err.contains("node 1 boundary CS_PARTIAL_FLUSH"), "{err}");
+            let one = emit_with(
+                &plan_rung(&[false, true, true, false], Rung::InterNode),
+                &nodes,
+                &halo_new_commands,
+            );
+            let err = check_kill(&one, &nodes).unwrap_err();
+            assert!(err.contains("node 3 boundary"), "{err}");
+        }
+
+        #[test]
+        fn halo_pm_floor_table_is_the_variants_own() {
+            let strict = floor_table(HaloVariant::Strict);
+            let kill = floor_table(HaloVariant::InterNodeKill);
+            assert!(strict
+                .rows
+                .iter()
+                .all(|r| r.visibility.acquire == Rung::System));
+            assert!(kill
+                .rows
+                .iter()
+                .all(|r| r.visibility.acquire == Rung::InterNode));
         }
 
         fn emit_with(
@@ -2058,6 +2309,7 @@ pub(super) mod halo_pm {
                     dispatches: 4,
                     partial_flushes: 4,
                     system_acquires: 5,
+                    inter_node_acquires: 0,
                     register_runs: 28,
                 }
             );

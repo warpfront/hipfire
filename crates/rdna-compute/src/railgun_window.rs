@@ -1702,6 +1702,8 @@ impl HostPoisonCell {
 }
 
 #[cfg(feature = "lab")]
+pub use crate::replay::railgun_lower::HaloVariant;
+#[cfg(feature = "lab")]
 pub use halo_pm_window::{
     HaloPmConsumerError, HaloPmLease, HaloPmOutcome, HaloPmPhase, HaloPmPrepareReceipt,
     HaloPmProducers, HaloPmReceipt, HaloPmRecipe, HaloPmTiming, HaloQuarantineRecord,
@@ -1869,6 +1871,15 @@ mod halo_pm_window {
         pub dispatches: usize,
         pub partial_flushes: usize,
         pub system_acquires: usize,
+        pub inter_node_acquires: usize,
+        pub variant: HaloVariant,
+        pub ib_dwords: usize,
+        pub normalized_ib_sha256: String,
+        /// The full lab-normalized IB dwords (position-by-position diffs).
+        pub normalized_ib: Vec<u32>,
+        /// Per boundary class: rung name, exact packet dwords, count.
+        pub rung_dwords: Vec<(String, Vec<u32>, usize)>,
+        pub register_runs: usize,
         /// Independently computed boundary-before-node schedule.
         pub boundaries: Vec<bool>,
         pub symbols: Vec<String>,
@@ -2338,6 +2349,23 @@ mod halo_pm_window {
             &mut self,
             recipe: HaloPmRecipe,
         ) -> Result<PreparedHaloPmWindow, String> {
+            self.prepare_halo_pm_window_variant(recipe, HaloVariant::Strict)
+        }
+
+        /// Lab only: [`Self::prepare_halo_pm_window`] with an explicit
+        /// [`HaloVariant`]. `InterNodeKill` is the kill-sizing constructor:
+        /// never admitted, never reported as a result, kill-sizing only. The
+        /// owner is otherwise the same `PreparedHaloPmWindow` (same closed
+        /// outcome table, same device-wide HIP join).
+        ///
+        /// # Safety
+        ///
+        /// As [`Self::prepare_halo_pm_window`].
+        pub unsafe fn prepare_halo_pm_window_variant(
+            &mut self,
+            recipe: HaloPmRecipe,
+            variant: HaloVariant,
+        ) -> Result<PreparedHaloPmWindow, String> {
             let state = self.halo_gpu_state(&recipe.leases);
             state.bind.clone()?;
             if !state.exact_gfx1151 {
@@ -2370,7 +2398,7 @@ mod halo_pm_window {
             let artifacts = self.railgun_resolve_artifacts(program)?;
             let mut ctx = LoweringContext::new_halo_pm(pci)?;
             let (lowering, lower_timing, evidence) =
-                ctx.lower_halo_pm(program, &artifacts.artifacts)?;
+                ctx.lower_halo_pm(program, &artifacts.artifacts, variant)?;
             let hex = |bytes: &[u8]| bytes.iter().map(|b| format!("{b:02x}")).collect::<String>();
             let ib_sha256 = hex(&evidence.ib_sha256);
             let receipt = HaloPmPrepareReceipt {
@@ -2381,6 +2409,13 @@ mod halo_pm_window {
                 dispatches: evidence.census.dispatches,
                 partial_flushes: evidence.census.partial_flushes,
                 system_acquires: evidence.census.system_acquires,
+                inter_node_acquires: evidence.census.inter_node_acquires,
+                variant,
+                ib_dwords: evidence.ib_bytes / 4,
+                normalized_ib_sha256: hex(&evidence.normalized_ib_sha256),
+                normalized_ib: evidence.normalized_ib.clone(),
+                rung_dwords: evidence.rung_dwords.clone(),
+                register_runs: evidence.census.register_runs,
                 boundaries: evidence.boundaries.clone(),
                 symbols: program.nodes.iter().map(|n| n.symbol.clone()).collect(),
                 artifact_sha256: program

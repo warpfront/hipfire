@@ -755,11 +755,11 @@ fn note_loads(
 /// Evidence label of every row of the exact-gfx1151 PM twin table.
 pub const GFX1151_PM_TWINS_EVIDENCE: &str = "conservative, no Halo G4 receipt";
 
-/// The exact-gfx1151 PM twin table, private to [`plan_gfx1151_pm_twins`]:
+/// The exact-gfx1151 PM twin table of [`plan_gfx1151_pm_twins`]:
 /// every hazard row is `WaitIdle + System` (the `WarPreWriter` row also marks
 /// `pre_writer`). It is deliberately not reachable through
 /// [`CacheTable::for_arch`], which keeps no rows for gfx1151.
-fn gfx1151_pm_twins_table() -> CacheTable {
+pub fn gfx1151_pm_twins_table() -> CacheTable {
     let row = |hazard| CacheRow {
         hazard,
         visibility: Visibility {
@@ -836,6 +836,48 @@ pub fn plan_gfx1151_pm_twins(program: &KernelProgram) -> Result<Pm4Plan, String>
     );
     if !plan.skips.is_empty() || !plan.is_single_segment(program.nodes.len()) {
         return Err("gfx1151 PM twin plan needs one segment of every node".to_owned());
+    }
+    Ok(plan)
+}
+
+/// Evidence label of every row of the kill-sizing table.
+pub const GFX1151_KILL_SIZING_EVIDENCE: &str =
+    "kill-sizing only, no Halo G4 receipt, never admitted";
+
+/// The kill-sizing table: [`gfx1151_pm_twins_table`] with every internal
+/// boundary's acquire at [`Rung::InterNode`] instead of [`Rung::System`].
+/// Kill-sizing only: no G4 receipt backs it and it is never admitted.
+pub fn gfx1151_pm_twins_kill_table() -> CacheTable {
+    let row = |hazard| CacheRow {
+        hazard,
+        visibility: Visibility {
+            wait_idle: true,
+            acquire: Rung::InterNode,
+            pre_writer: hazard == Hazard::WarPreWriter,
+        },
+        evidence: GFX1151_KILL_SIZING_EVIDENCE,
+        g4_receipt: None,
+    };
+    CacheTable {
+        arch: "gfx1151".to_owned(),
+        rows: [Hazard::Raw, Hazard::War, Hazard::Waw, Hazard::WarPreWriter]
+            .into_iter()
+            .map(row)
+            .collect(),
+    }
+}
+
+/// Kill-sizing plan: exactly [`plan_gfx1151_pm_twins`] (same admission, same
+/// boundary set, same edges and row counts), with every INTERNAL boundary's
+/// `System` acquire lowered to `InterNode`; `wait_idle` and `pre_writer` are
+/// kept and the segment-entry boundary stays the System entry acquire.
+/// Kill-sizing only: never admitted, never reported as a result.
+pub fn plan_gfx1151_kill_sizing(program: &KernelProgram) -> Result<Pm4Plan, String> {
+    let mut plan = plan_gfx1151_pm_twins(program)?;
+    for boundary in plan.boundaries.iter_mut().skip(1) {
+        if boundary.visibility.acquire == Rung::System {
+            boundary.visibility.acquire = Rung::InterNode;
+        }
     }
     Ok(plan)
 }

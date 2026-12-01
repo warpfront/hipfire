@@ -4500,6 +4500,60 @@ impl Gpu {
         )
     }
 
+    /// Lab only: launch through the product funnel ([`Self::launch_maybe_blob`])
+    /// from a pre-built kernarg image. `args` lists `(offset, size)` of exactly
+    /// the explicit kernel arguments in offset order (the HIP kernelParams
+    /// path); at most 32. No heap allocation on the launch path: the parameter
+    /// pointers live in a stack array and point into `kernarg`, which is only
+    /// copied inside the blob closure (run when recording/observing).
+    #[cfg(feature = "lab")]
+    pub fn lab_launch_funnel(
+        &mut self,
+        func_name: &str,
+        grid: [u32; 3],
+        block: [u32; 3],
+        shared_mem: u32,
+        kernarg: &[u8],
+        args: &[(u32, u32)],
+    ) -> HipResult<()> {
+        const MAX_ARGS: usize = 32;
+        if args.len() > MAX_ARGS {
+            return Err(HipError::new(
+                1,
+                "lab_launch_funnel: more than 32 explicit kernel arguments",
+            ));
+        }
+        let mut params = [std::ptr::null_mut::<std::ffi::c_void>(); MAX_ARGS];
+        for (slot, &(offset, size)) in params.iter_mut().zip(args) {
+            let end = offset as usize + size as usize;
+            if end > kernarg.len() {
+                return Err(HipError::new(
+                    1,
+                    "lab_launch_funnel: kernel argument range outside the kernarg image",
+                ));
+            }
+            // SAFETY: `offset` is inside `kernarg` (checked above); HIP only
+            // reads through kernelParams.
+            *slot = unsafe { kernarg.as_ptr().add(offset as usize) } as *mut std::ffi::c_void;
+        }
+        self.launch_maybe_blob(
+            func_name,
+            grid,
+            block,
+            shared_mem,
+            &mut params[..args.len()],
+            || {
+                let mut blob = hip_bridge::KernargBlob::with_capacity(kernarg.len());
+                for chunk in kernarg.chunks(4) {
+                    let mut word = [0u8; 4];
+                    word[..chunk.len()].copy_from_slice(chunk);
+                    blob.push_u32(u32::from_le_bytes(word));
+                }
+                blob
+            },
+        )
+    }
+
     /// [`Self::launch_maybe_blob`] for a launch whose kernarg carries dynamic
     /// words (railgun design §1.6: words are declared by the composer at the
     /// launch site). The declaration reaches the railgun shadow observer only;
