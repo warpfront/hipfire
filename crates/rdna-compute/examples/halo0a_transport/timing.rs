@@ -627,16 +627,59 @@ pub fn calibrate_mode(data: &Data, out: &str) -> Result<(Value, bool), String> {
             );
             tried.push((*s, med, avg));
         }
-        // least-squares line through the tried scales, solve for the served median
-        let n = tried.len() as f64;
-        let (sx, sy): (f64, f64) = tried.iter().fold((0.0, 0.0), |a, r| (a.0 + r.0, a.1 + r.1));
-        let sxx: f64 = tried.iter().map(|r| r.0 * r.0).sum();
-        let sxy: f64 = tried.iter().map(|r| r.0 * r.1).sum();
-        let slope = (n * sxy - sx * sy) / (n * sxx - sx * sx);
-        let icpt = (sy - slope * sx) / n;
-        let s_star = ((served_ms - icpt) / slope).clamp(0.05, 8.0);
-        let fx = load((s_star * 1000.0).round() / 1000.0)?;
-        let (med, avg, fams) = measure_b(&mut gpu, &fx, &facts, serve_gap, 1)?;
+        // secant / regula-falsi probes on scale (at most 6), aiming for the served median +-1%;
+        // the frozen scale is the best probe measured (initial scales count as probes).
+        let mut probes: Vec<(f64, f64)> = tried.iter().map(|r| (r.0, r.1)).collect();
+        let mut best: Option<(f64, f64, f64, Vec<_>)> = None;
+        let mut extra = 0;
+        loop {
+            let (s_try, last) = if best.is_none() {
+                // the initial scale points have no family tables; remeasure the closest one
+                let c = probes
+                    .iter()
+                    .min_by(|a, b| (a.1 - served_ms).abs().total_cmp(&(b.1 - served_ms).abs()))
+                    .unwrap();
+                (c.0, false)
+            } else {
+                let b = best.as_ref().unwrap();
+                if ((b.1 - served_ms) / served_ms).abs() <= 0.01 || extra >= 6 {
+                    break;
+                }
+                let lo = probes.iter().filter(|p| p.1 < served_ms).max_by(|a, b| a.0.total_cmp(&b.0)).copied();
+                let hi = probes.iter().filter(|p| p.1 >= served_ms).min_by(|a, b| a.0.total_cmp(&b.0)).copied();
+                let s_next = match (lo, hi) {
+                    (Some(l), Some(h)) if l.0 < h.0 => {
+                        let t = ((served_ms - l.1) / (h.1 - l.1)).clamp(0.1, 0.9);
+                        l.0 + t * (h.0 - l.0)
+                    }
+                    _ => {
+                        let mut v = probes.clone();
+                        v.sort_by(|a, b| (a.1 - served_ms).abs().total_cmp(&(b.1 - served_ms).abs()));
+                        let (p, q) = (v[0], v[1]);
+                        if (p.1 - q.1).abs() < 1e-9 || p.0 == q.0 {
+                            p.0 * 1.25
+                        } else {
+                            p.0 + (served_ms - p.1) * (q.0 - p.0) / (q.1 - p.1)
+                        }
+                    }
+                };
+                extra += 1;
+                (((s_next.clamp(0.05, 8.0)) * 1000.0).round() / 1000.0, true)
+            };
+            let fx = load(s_try)?;
+            let (med, avg, fams) = measure_b(&mut gpu, &fx, &facts, serve_gap, 1)?;
+            println!("ctx{ctx} probe scale {s_try:.3}: B median {med:.4} ms (served {served_ms}){}", if last { "" } else { " [closest initial remeasured]" });
+            if last {
+                probes.push((s_try, med));
+                tried.push((s_try, med, avg));
+            }
+            let better = best.as_ref().map_or(true, |b| (med - served_ms).abs() < (b.1 - served_ms).abs());
+            if better {
+                best = Some((s_try, med, avg, fams));
+            }
+        }
+        let (s_best, med, avg, fams) = best.unwrap();
+        let fx = load(s_best)?;
         let within = ((med - served_ms) / served_ms).abs() <= 0.02;
         ok &= within;
         println!("ctx{ctx} frozen scale {:.3}: B median {med:.4} ms vs served {served_ms}: within +-2% {within}", fx.si.scale);
@@ -647,7 +690,7 @@ pub fn calibrate_mode(data: &Data, out: &str) -> Result<(Value, bool), String> {
         )
         .map_err(|e| format!("{}: {e}", frozen_path.display()))?;
         ctxs.push(json!({"ctx": ctx, "served_ms": served_ms, "window_ms": [served_ms * 0.98, served_ms * 1.02],
-            "fit": {"slope_ms_per_scale": slope, "intercept_ms": icpt}, "tried": tried.iter()
+            "tried": tried.iter()
                 .map(|(s, m, a)| json!({"scale": s, "B_median_ms": m, "B_mean_ms": a})).collect::<Vec<_>>(),
             "frozen": {"scale": fx.si.scale, "B_median_ms": med, "B_mean_ms": avg, "within_2pct": within},
             "families": fams.iter().map(|(f, meas, bytes, target, launches)| json!({"family": f,
