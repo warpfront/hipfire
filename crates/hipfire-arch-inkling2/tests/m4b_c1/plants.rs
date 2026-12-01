@@ -20,6 +20,12 @@
 //!   owned lowering and the independent floor check must refuse, with exact node coordinates, before any
 //!   packet is built or submitted.
 //!
+//! On exact gfx1151 (Halo) the program-mutation plants and the staged-record plants run unchanged through the
+//! arch-generic lab host (the node symbols are shared). The plan plants take the strict `plan_gfx1151_pm_twins`
+//! plan and the strict Halo table and refuse through `check_plan_floor` only: the Halo window owner re-plans
+//! internally, so a mutated plan can not reach its lowering (the stream gate is pinned by the rdna-compute
+//! `halo_pm_*` CPU tests). The G4-attach plant (`weakened_boundary_admission`) is not run there.
+//!
 //! Detail of the injected defects (all on the step at [`PLANT_POS`] = 1024, the SWA ring wrap, so visit 0 writes
 //! ring slot 0 and the full visits write row 1024):
 //!
@@ -38,13 +44,15 @@
 use std::collections::BTreeMap;
 
 use hip_bridge::memory_effects;
+use hipfire_arch_inkling2::owned_program::strict_table;
 use hipfire_arch_inkling2::owned_route::HostPrepared;
 use hipfire_arch_inkling2::plan_decode_step;
 use hipfire_arch_inkling2::railgun_decode::RunOutcome;
 use hipfire_arch_inkling2::Inkling2KvCodec;
 use railgun::kernel::{Arg, KernelProgram};
-use railgun::plan::{plan, CacheTable, RowPolicy, Rung, Visibility};
+use railgun::plan::{plan, plan_gfx1151_pm_twins, CacheTable, RowPolicy, Rung, Visibility};
 use railgun::planguard::{check_plan_floor, PlanGuardError};
+use rdna_compute::owned_subst::OwnedArch;
 use serde_json::{json, Value};
 
 use super::host::{self, LabHost, Mutation, Probe};
@@ -721,6 +729,9 @@ fn run_one(cell: &mut Cell, s0: &Snap, e_snap: &Snap, ws: &WriteSet, pl: &Plant)
 // ---------------------------------------------------------------------------
 
 fn plan_plants(cell: &mut Cell, s0: &Snap, p: usize) -> Vec<Value> {
+    if cell.halo {
+        return plan_plants_halo(cell, s0, p);
+    }
     // The cursor must be `p` for the program build and the plan: restore the plant pre-state.
     restore(&mut cell.b, &cell.gpu, s0);
     let tables = host::tables(&mut cell.book.borrow_mut(), &mut cell.gpu);
@@ -748,25 +759,7 @@ fn plan_plants(cell: &mut Cell, s0: &Snap, p: usize) -> Vec<Value> {
         "floor_check": format!("{ctl_floor:?}"), "control": {"clean": control_clean}, "ok": control_clean,
     })];
     let picks = [1usize, n / 3, n / 2, n - 2];
-    let kinds: [(&str, Visibility); 3] = [
-        ("dropped_boundary", Visibility::default()),
-        (
-            "weakened_boundary_wait_without_acquire",
-            Visibility {
-                wait_idle: true,
-                acquire: Rung::None,
-                pre_writer: false,
-            },
-        ),
-        (
-            "weakened_boundary_acquire_without_wait",
-            Visibility {
-                wait_idle: false,
-                acquire: Rung::System,
-                pre_writer: false,
-            },
-        ),
-    ];
+    let kinds = boundary_kinds();
     for (kind, vis) in kinds {
         let mut refused = 0usize;
         let mut sites = Vec::new();
@@ -832,6 +825,88 @@ fn plan_plants(cell: &mut Cell, s0: &Snap, p: usize) -> Vec<Value> {
         "stripped_node": strip, "declined_before_stage": declined, "reason": reason,
         "control": {"clean": control_clean}, "caught": declined, "ok": control_clean && declined,
     }));
+    out
+}
+
+/// The three boundary mutations: the boundary dropped, `WaitIdle` without an acquire, an acquire without
+/// `WaitIdle`.
+fn boundary_kinds() -> [(&'static str, Visibility); 3] {
+    [
+        ("dropped_boundary", Visibility::default()),
+        (
+            "weakened_boundary_wait_without_acquire",
+            Visibility {
+                wait_idle: true,
+                acquire: Rung::None,
+                pre_writer: false,
+            },
+        ),
+        (
+            "weakened_boundary_acquire_without_wait",
+            Visibility {
+                wait_idle: false,
+                acquire: Rung::System,
+                pre_writer: false,
+            },
+        ),
+    ]
+}
+
+/// Exact gfx1151: the plan plants against the strict `plan_gfx1151_pm_twins` plan (the plan admission uses) and
+/// the strict Halo table. The control is the intact plan passing the floor check; each of the three boundary
+/// kinds at the same four picks must be refused by `check_plan_floor` at exactly the mutated boundary. There is
+/// no lowering gate here (the Halo window owner re-plans internally) and no G4-attach plant.
+fn plan_plants_halo(cell: &mut Cell, s0: &Snap, p: usize) -> Vec<Value> {
+    // The cursor must be `p` for the program build and the plan: restore the plant pre-state.
+    restore(&mut cell.b, &cell.gpu, s0);
+    let tables = host::tables(&mut cell.book.borrow_mut(), &mut cell.gpu);
+    let (authored, _key) = host::build(&mut cell.b, &mut cell.gpu, &tables, p)
+        .unwrap_or_else(|e| panic!("plan plants: build at {p}: {e}"));
+    let program = &authored.program;
+    let arch = OwnedArch::from_name(&program.arch).expect("an owned-decode arch");
+    let table = strict_table(arch).unwrap_or_else(|e| panic!("plan plants: strict table: {e}"));
+    let strict = plan_gfx1151_pm_twins(program)
+        .unwrap_or_else(|e| panic!("plan plants: the strict gfx1151 plan: {e}"));
+    let n = program.nodes.len();
+    assert!(
+        strict.is_single_segment(n),
+        "the strict plan is one segment"
+    );
+    // CONTROL: the intact strict plan passes the floor check (nothing is lowered on Halo).
+    let ctl_floor = check_plan_floor(program, &strict, &table);
+    let control_clean = ctl_floor.is_ok();
+    let mut out = vec![json!({
+        "plant": "boundary_plan_control", "mechanism": "a: strict gfx1151 plan, nothing mutated",
+        "floor_check": format!("{ctl_floor:?}"), "control": {"clean": control_clean}, "ok": control_clean,
+    })];
+    let picks = [1usize, n / 3, n / 2, n - 2];
+    for (kind, vis) in boundary_kinds() {
+        let mut refused = 0usize;
+        let mut sites = Vec::new();
+        for &j in &picks {
+            let mut bad = strict.clone();
+            bad.boundaries[j].visibility = vis;
+            let floor = check_plan_floor(program, &bad, &table);
+            let at = match &floor {
+                Err(PlanGuardError::Weaker { node, .. }) => Some(*node),
+                _ => None,
+            };
+            if at == Some(j) {
+                refused += 1;
+            }
+            sites.push(json!({"boundary": j, "floor_refused_at": at}));
+        }
+        let caught = refused == picks.len();
+        out.push(json!({
+            "plant": kind, "mechanism": "a: mutated plan boundary (program intact)",
+            "mutated_boundaries": picks, "planguard_floor_refusals": refused,
+            "lowering_refusals": Value::Null,
+            "refusal_counts": {"expected": picks.len(), "floor": refused, "lowering": Value::Null},
+            "note": "Halo window owner re-plans internally; stream gate pinned by the rdna-compute halo_pm_* CPU tests",
+            "sites": sites, "control": {"clean": control_clean}, "caught": caught, "ok": control_clean && caught,
+        }));
+    }
+    cell.book.borrow_mut().graveyard.push(authored);
     out
 }
 

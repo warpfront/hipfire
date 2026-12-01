@@ -53,6 +53,7 @@ use oracle::{
     sha, tokens, witness, Receipt,
 };
 use rdna_compute::Gpu;
+use std::collections::BTreeSet;
 
 /// `HIPFIRE_AR_GRAPH` / `HIPFIRE_GRAPH` as the product resolves them, replaced
 /// on the device's shared flag set.
@@ -112,6 +113,36 @@ fn init_gpu_any() -> Gpu {
         "the product default must not be killed: graph_ar {} graph_forward {:?}",
         gpu.flags.graph_ar,
         gpu.flags.graph_forward
+    );
+    gpu
+}
+
+/// The Halo owned-route tests: exact gfx1151, unpinned `HIPFIRE_REPLAY_BACKEND`, the product default not
+/// killed, and the lab Halo opt-in (`HIPFIRE_LAB_INKLING2_OWNED_HALO=1`) ON. The opt-in is asserted so these
+/// tests can never silently run the eager route; `HIPFIRE_LAB_INKLING2_OWNED_CORPUS` names the receipt corpus.
+fn init_gpu_halo() -> Gpu {
+    for var in [
+        "HIPFIRE_REPLAY_BACKEND",
+        "HIPFIRE_GRAPH",
+        "HIPFIRE_AR_GRAPH",
+    ] {
+        assert!(
+            std::env::var(var).is_err(),
+            "the Halo owned tests need {var} unset (the unpinned Halo route)"
+        );
+    }
+    let gpu = init_gpu_any();
+    assert!(
+        gpu.arch_caps.is_gfx1151(),
+        "the Halo owned tests need exact gfx1151"
+    );
+    assert!(
+        hipfire_arch_inkling2::gfx1151_unpinned_eager(&gpu).is_some(),
+        "the Halo owned route runs only on an unpinned gfx1151 load"
+    );
+    assert!(
+        halo_owned_on(),
+        "the Halo owned tests need HIPFIRE_LAB_INKLING2_OWNED_HALO=1 (a --features lab build)"
     );
     gpu
 }
@@ -181,6 +212,10 @@ struct Rig {
     pm4: bool,
     /// The PM4 executor's eager warm token ran.
     warmed: bool,
+    /// The Halo owned route is under test (per-bucket warm token, then owned steps).
+    halo: bool,
+    /// Buckets `(lo, hi)` of this load whose frozen warm token already ran (reset with the load).
+    halo_warm: BTreeSet<(u32, u32)>,
 }
 
 impl Rig {
@@ -193,12 +228,21 @@ impl Rig {
             captured: 0,
             pm4: false,
             warmed: false,
+            halo: false,
+            halo_warm: BTreeSet::new(),
         }
     }
 
     fn new_pm4(name: &str) -> Self {
         Self {
             pm4: true,
+            ..Self::new(name)
+        }
+    }
+
+    fn new_halo(name: &str) -> Self {
+        Self {
+            halo: true,
             ..Self::new(name)
         }
     }
@@ -230,6 +274,42 @@ fn owned_on() -> bool {
 
 /// Set by `init_gpu_any` from the card's default owned policy.
 static OWNED_ON: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// The Halo lab opt-in (`HIPFIRE_LAB_INKLING2_OWNED_HALO=1`, a lab build): every load of the process is on
+/// the Halo owned program when it runs unpinned on exact gfx1151.
+fn halo_owned_on() -> bool {
+    #[cfg(feature = "lab")]
+    {
+        hipfire_arch_inkling2::decode_serve::lab_owned_halo_requested()
+    }
+    #[cfg(not(feature = "lab"))]
+    {
+        false
+    }
+}
+
+/// The Halo owned route's frozen warm tokens of a load (zero without the lab policy).
+fn halo_warm_steps(b: &Inkling2Bundle) -> u64 {
+    #[cfg(feature = "lab")]
+    if let Some(s) = hipfire_arch_inkling2::decode_serve::owned_stats(b) {
+        return s.warm_steps;
+    }
+    let _ = b;
+    0
+}
+
+/// Whether a route is the Halo owned route's frozen eager warm token.
+fn is_owned_warm(r: &ServeRoute) -> bool {
+    #[cfg(feature = "lab")]
+    {
+        *r == ServeRoute::Eager(EagerReason::OwnedWarm)
+    }
+    #[cfg(not(feature = "lab"))]
+    {
+        let _ = r;
+        false
+    }
+}
 
 /// The owned route's counters of a load (all zero without the lab policy).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
@@ -335,6 +415,7 @@ fn step(
     poison(b, gpu, rig.salt);
     let s0 = serve_stats(b).unwrap();
     let o0 = owned_ctr(b);
+    let ws0 = halo_warm_steps(b);
     let g0 = launch_counters::graph_launch::count();
     let obs0 = gpu.replay.replay_observation();
     let fx0 = memory_effects::snapshot();
@@ -344,7 +425,84 @@ fn step(
     let glaunch = launch_counters::graph_launch::count() - g0;
     let s1 = serve_stats(b).unwrap();
     let route = last_route(b);
-    if rig.pm4 && owned_on() {
+    if rig.halo {
+        // Halo owned route: the first token of every bucket of the load is the frozen eager warm token (a
+        // bypass: owned counters unchanged); every later token is one owned step (no PM4 tape, no R).
+        let o1 = owned_ctr(b);
+        let ws1 = halo_warm_steps(b);
+        assert_eq!(glaunch, 0, "pos {pos}: the owned route launches no graph");
+        assert_eq!(
+            (
+                s1.counts.pm4_replays,
+                s1.counts.pm4_record_steps,
+                s1.counts.pm4_warm_steps
+            ),
+            (
+                s0.counts.pm4_replays,
+                s0.counts.pm4_record_steps,
+                s0.counts.pm4_warm_steps
+            ),
+            "pos {pos}: R untouched (there is no R on Halo)"
+        );
+        assert_eq!(
+            (s1.counts.graph_replays, s1.counts.graph_arm_steps),
+            (s0.counts.graph_replays, s0.counts.graph_arm_steps),
+            "pos {pos}: no graph step"
+        );
+        if rig.halo_warm.insert(bucket) {
+            assert!(
+                is_owned_warm(&route),
+                "pos {pos} bucket {bucket:?}: the first token of a bucket is the frozen warm token, got {route:?}"
+            );
+            assert_eq!(ws1, ws0 + 1, "pos {pos}: warm_steps +1");
+            assert_eq!(o1, o0, "pos {pos}: a bypass counts nothing");
+        } else {
+            assert!(
+                is_owned(&route),
+                "pos {pos} bucket {bucket:?}: expected the owned whole-step program, got {route:?}"
+            );
+            // The owned route reports the backend of the program's submit (`ServeRoute::Owned`), not Eager.
+            assert_eq!(route.backend(), DecodeBackend::Pm4);
+            assert_eq!(ws1, ws0, "pos {pos}: a hot step is not a warm token");
+            assert_eq!(
+                fxg.launches, 0,
+                "pos {pos}: an owned step issues no HIP module launch"
+            );
+            assert_eq!(
+                (
+                    o1.owned - o0.owned,
+                    o1.g4 - o0.g4,
+                    o1.submits - o0.submits,
+                    o1.retired - o0.retired,
+                    o1.commits - o0.commits,
+                    o1.fallback - o0.fallback,
+                    o1.sticky - o0.sticky
+                ),
+                (1, 1, 1, 1, 1, 0, 0),
+                "pos {pos}: one admitted submit that retired and committed"
+            );
+            if want_replay {
+                assert_eq!(
+                    o1.prepares, o0.prepares,
+                    "pos {pos}: same key, no re-prepare"
+                );
+                assert_eq!(
+                    (fxg.htod, fxg.dtoh, fxg.dtod, fxg.memset),
+                    (1, 1, 0, 0),
+                    "pos {pos}: owned step effects {fxg:?}"
+                );
+            } else {
+                assert_eq!(
+                    o1.prepares,
+                    o0.prepares + 1,
+                    "pos {pos}: a new key prepares once"
+                );
+                rig.key = Some(plan.key.clone());
+                rig.captured += 1;
+            }
+            rig.replays += 1;
+        }
+    } else if rig.pm4 && owned_on() {
         let o1 = owned_ctr(b);
         assert_eq!(glaunch, 0, "pos {pos}: the owned route launches no graph");
         assert_eq!(
@@ -571,12 +729,31 @@ fn prewarm(b: &mut Inkling2Bundle, gpu: &mut Gpu, toks: &[u32], max_seq: usize) 
 }
 
 fn run_matrix(max_seq: usize, segments: &[(usize, usize, Expect)], name: &str, pm4: bool) {
-    let mut gpu = if pm4 { init_gpu_pm4() } else { init_gpu() };
+    run_matrix_rig(max_seq, segments, name, pm4, false);
+}
+
+/// `run_matrix` for the graph (`pm4 == false`), the PM4 route (`pm4`) or the Halo owned route (`halo`).
+fn run_matrix_rig(
+    max_seq: usize,
+    segments: &[(usize, usize, Expect)],
+    name: &str,
+    pm4: bool,
+    halo: bool,
+) {
+    let mut gpu = if halo {
+        init_gpu_halo()
+    } else if pm4 {
+        init_gpu_pm4()
+    } else {
+        init_gpu()
+    };
     let mut b = load(&mut gpu, max_seq);
     admit_row(&b, &gpu).expect("the artifact must be in the admitted row");
     let toks = tokens(max_seq + 16);
     prewarm(&mut b, &mut gpu, &toks, max_seq);
-    let mut rig = if pm4 {
+    let mut rig = if halo {
+        Rig::new_halo(name)
+    } else if pm4 {
         Rig::new_pm4(name)
     } else {
         Rig::new(name)
@@ -603,7 +780,22 @@ fn run_matrix(max_seq: usize, segments: &[(usize, usize, Expect)], name: &str, p
         st.graph.graph_launches,
         st.counts.eager,
     );
-    if pm4 && owned_on() {
+    if halo {
+        // The Halo owned program was the executor: no R, no graph; the ledger is clean; one frozen warm
+        // token per bucket entered, one prepare per key change.
+        assert_eq!(
+            st.counts.pm4_replays + st.counts.pm4_record_steps + st.counts.pm4_warm_steps,
+            0
+        );
+        assert_eq!(st.pm4.recordings, 0);
+        let o = assert_owned_clean(&b, name);
+        assert_eq!(o.owned as usize, rig.replays);
+        assert_eq!(o.prepares as usize, rig.captured);
+        assert_eq!(o.sticky, 0);
+        assert_eq!(halo_warm_steps(&b) as usize, rig.halo_warm.len());
+        assert_eq!(st.counts.graph_replays + st.counts.graph_arm_steps, 0);
+        assert!(release_decode_graph(&mut b, &mut gpu));
+    } else if pm4 && owned_on() {
         // The owned program was the executor: R replayed / recorded nothing; the ledger is clean.
         assert_eq!(st.counts.pm4_replays + st.counts.pm4_record_steps, 0);
         assert_eq!(st.pm4.recordings, 0);
@@ -1108,6 +1300,12 @@ fn argmax(v: &[f32]) -> usize {
 /// the product default: position 0 arms the graph (eager warm token + capture),
 /// positions 1..3 are graph replays, and every one must clear the same bars.
 fn gate3b_served(pm4: bool) {
+    gate3b_served_rig(pm4, false);
+}
+
+/// `gate3b_served` for the graph, the PM4 route, or (`halo`) the Halo owned route: position 0 is the
+/// bucket's frozen warm token, positions 1..3 are owned steps of one prepared program.
+fn gate3b_served_rig(pm4: bool, halo: bool) {
     const TOKENS: [u32; 4] = [5000, 12345, 777, 31274];
     const R_MIN: f32 = 0.99;
     let art = std::env::var("INKLING2_MQ4").expect("set INKLING2_MQ4");
@@ -1128,7 +1326,13 @@ fn gate3b_served(pm4: bool) {
             want.push(l[..vocab].to_vec());
         }
     }
-    let mut gpu = if pm4 { init_gpu_pm4() } else { init_gpu() };
+    let mut gpu = if halo {
+        init_gpu_halo()
+    } else if pm4 {
+        init_gpu_pm4()
+    } else {
+        init_gpu()
+    };
     let (gw, gs) = upload(
         &weights,
         &cfg,
@@ -1166,7 +1370,30 @@ fn gate3b_served(pm4: bool) {
         }
     }
     let st = serve_stats(&b).unwrap();
-    if pm4 && owned_on() {
+    if halo {
+        assert_eq!(
+            (
+                st.counts.pm4_warm_steps,
+                st.counts.pm4_record_steps,
+                st.counts.pm4_replays,
+                st.counts.graph_arm_steps,
+                st.counts.graph_replays
+            ),
+            (0, 0, 0, 0, 0),
+            "the gate must exercise the Halo owned route: no R, no graph"
+        );
+        let o = assert_owned_clean(&b, "gate3b-halo");
+        assert_eq!(
+            (o.owned, o.prepares, o.sticky),
+            (3, 1, 0),
+            "positions 1..3 are owned steps of one prepared program"
+        );
+        assert_eq!(
+            halo_warm_steps(&b),
+            1,
+            "position 0 is the bucket's warm token"
+        );
+    } else if pm4 && owned_on() {
         // The owned program ran the replays: R warmed once and recorded / replayed nothing.
         assert_eq!(
             (
@@ -1218,6 +1445,13 @@ fn gate3b_multi_token_logits_served_pm4() {
     gate3b_served(true);
 }
 
+#[cfg(feature = "lab")]
+#[test]
+#[ignore = "needs the typed-XTS artifact + exact gfx1151 + HIPFIRE_LAB_INKLING2_OWNED_HALO=1 (--features lab), HIPFIRE_REPLAY_BACKEND unset; slow CPU reference"]
+fn gate3b_multi_token_logits_served_halo_owned() {
+    gate3b_served_rig(false, true);
+}
+
 /// The served PM4 route through the same lockstep oracle: warm token, recording
 /// token, retained PM4 replays (bucket crossings, wraps, resets), against the
 /// incumbent eager decode.
@@ -1259,6 +1493,56 @@ fn served_pm4_vs_eager_1024() {
         1024,
         &[(1010, 1023, Expect::Captured), (0, 30, Expect::Captured)],
         "serve-pm4-cap1024.jsonl",
+        true,
+    );
+}
+
+/// The served Halo owned route through the same lockstep oracle: a frozen warm token per bucket, then owned
+/// steps (bucket crossings, wraps, resets), against the incumbent eager decode.
+#[cfg(feature = "lab")]
+#[test]
+#[ignore = "needs the typed-XTS artifact + exact gfx1151 + HIPFIRE_LAB_INKLING2_OWNED_HALO=1 (--features lab), HIPFIRE_REPLAY_BACKEND unset"]
+fn served_halo_owned_vs_eager_clipped_2053() {
+    use Expect::*;
+    run_matrix_rig(
+        2053,
+        &[
+            (128, 191, Captured),
+            (190, 194, Replay),
+            (300, 380, Replay),
+            (1022, 1026, Replay),
+            (2046, 2052, Replay),
+            (96, 134, Captured),
+            (186, 198, Replay),
+        ],
+        "serve-halo-owned-clipped2053.jsonl",
+        false,
+        true,
+    );
+}
+
+#[cfg(feature = "lab")]
+#[test]
+#[ignore = "needs the typed-XTS artifact + exact gfx1151 + HIPFIRE_LAB_INKLING2_OWNED_HALO=1 (--features lab), HIPFIRE_REPLAY_BACKEND unset"]
+fn served_halo_owned_vs_eager_4100() {
+    run_matrix_rig(
+        4100,
+        &[(4090, 4099, Expect::Captured)],
+        "serve-halo-owned-cap4100.jsonl",
+        false,
+        true,
+    );
+}
+
+#[cfg(feature = "lab")]
+#[test]
+#[ignore = "needs the typed-XTS artifact + exact gfx1151 + HIPFIRE_LAB_INKLING2_OWNED_HALO=1 (--features lab), HIPFIRE_REPLAY_BACKEND unset"]
+fn served_halo_owned_vs_eager_1024() {
+    run_matrix_rig(
+        1024,
+        &[(1010, 1023, Expect::Captured), (0, 30, Expect::Captured)],
+        "serve-halo-owned-cap1024.jsonl",
+        false,
         true,
     );
 }
@@ -1431,6 +1715,108 @@ fn pm4_reload_releases_the_tape_and_starts_fresh() {
     );
     assert!(release_decode_graph(&mut b2, &mut gpu));
     Box::new(b2).free_gpu(&mut gpu);
+}
+
+/// Freeing the load drops its owned program and warm set; a fresh load starts a fresh serving state: its
+/// first token is a frozen warm token again, its counters start at zero, and every step is bitwise eager.
+#[cfg(feature = "lab")]
+#[test]
+#[ignore = "needs the typed-XTS artifact + exact gfx1151 + HIPFIRE_LAB_INKLING2_OWNED_HALO=1 (--features lab), HIPFIRE_REPLAY_BACKEND unset"]
+fn halo_owned_reload_starts_fresh() {
+    let mut gpu = init_gpu_halo();
+    let mut b = load(&mut gpu, 400);
+    let toks = tokens(420);
+    prewarm(&mut b, &mut gpu, &toks, 400);
+    let mut rig = Rig::new_halo("serve-halo-owned-reload.jsonl");
+    segment(
+        &mut b,
+        &mut gpu,
+        &mut rig,
+        &toks,
+        (150, 155, Expect::Captured),
+    );
+    let o = assert_owned_clean(&b, "halo reload first load");
+    assert_eq!(
+        (o.owned, o.prepares, halo_warm_steps(&b)),
+        (5, 1, 1),
+        "one warm token, then five owned steps of one prepared program"
+    );
+    Box::new(b).free_gpu(&mut gpu);
+    // Unload drains the pool once (as the product unload does).
+    gpu.drain_pool();
+    let mut b2 = load(&mut gpu, 400);
+    assert!(serve_stats(&b2).is_none(), "no inherited serving state");
+    assert!(
+        hipfire_arch_inkling2::decode_serve::owned_stats(&b2).is_none(),
+        "no inherited owned state"
+    );
+    prewarm(&mut b2, &mut gpu, &toks, 400);
+    let mut rig2 = Rig::new_halo("serve-halo-owned-reload2.jsonl");
+    segment(
+        &mut b2,
+        &mut gpu,
+        &mut rig2,
+        &toks,
+        (150, 155, Expect::Captured),
+    );
+    let o2 = assert_owned_clean(&b2, "halo reload fresh load");
+    assert_eq!(
+        (o2.owned, o2.prepares, halo_warm_steps(&b2)),
+        (5, 1, 1),
+        "the fresh load warms its bucket again and counts from zero"
+    );
+    assert!(release_decode_graph(&mut b2, &mut gpu));
+    Box::new(b2).free_gpu(&mut gpu);
+}
+
+/// With the Halo opt-in ON, the kill switches (`HIPFIRE_GRAPH=0`, `HIPFIRE_AR_GRAPH=0`) still select the
+/// incumbent eager decode: `Eager(Killed)`, the owned counters and the warm count unmoved; lifting them
+/// re-admits the owned route.
+#[cfg(feature = "lab")]
+#[test]
+#[ignore = "needs the typed-XTS artifact + exact gfx1151 + HIPFIRE_LAB_INKLING2_OWNED_HALO=1 (--features lab), HIPFIRE_REPLAY_BACKEND unset"]
+fn halo_owned_ineligible_rows_and_kill_switch_stay_eager() {
+    let mut gpu = init_gpu_halo();
+    let mut b = load(&mut gpu, 400);
+    let toks = tokens(420);
+    prewarm(&mut b, &mut gpu, &toks, 400);
+    reset(&mut b, &mut gpu);
+    prefill(&mut b, &mut gpu, &toks[..140]);
+    let mut pos = 140;
+    let mut l = Vec::new();
+
+    // The bucket's warm token, then one owned step.
+    served(&mut b, &mut gpu, toks[pos], pos, true).unwrap();
+    pos += 1;
+    assert!(is_owned_warm(&last_route(&b)), "{:?}", last_route(&b));
+    served(&mut b, &mut gpu, toks[pos], pos, true).unwrap();
+    pos += 1;
+    assert!(is_owned(&last_route(&b)), "{:?}", last_route(&b));
+    let o0 = owned_ctr(&b);
+    let w0 = halo_warm_steps(&b);
+    assert_eq!((o0.owned, w0), (1, 1));
+
+    // HIPFIRE_GRAPH=0 (flags.graph_forward = Some(false)).
+    served(&mut b, &mut gpu, toks[pos], pos, false).unwrap();
+    pos += 1;
+    assert_eq!(last_route(&b), ServeRoute::Eager(EagerReason::Killed));
+    // HIPFIRE_AR_GRAPH=0 (flags.graph_ar = false).
+    set_graph_flags(&mut gpu, false, None);
+    forward_plain_ar_gpu(&mut b, &mut gpu, toks[pos], pos, &mut l).unwrap();
+    set_graph_flags(&mut gpu, true, None);
+    pos += 1;
+    assert_eq!(last_route(&b), ServeRoute::Eager(EagerReason::Killed));
+    assert_eq!(owned_ctr(&b), o0, "a killed step moves no owned counter");
+    assert_eq!(halo_warm_steps(&b), w0, "a killed step is not a warm token");
+
+    // Lifted: the owned route takes the next token of the warmed bucket again.
+    served(&mut b, &mut gpu, toks[pos], pos, true).unwrap();
+    assert!(is_owned(&last_route(&b)), "{:?}", last_route(&b));
+    let o1 = owned_ctr(&b);
+    assert_eq!(o1.owned, o0.owned + 1, "re-admitted: one owned step");
+    assert_eq!(halo_warm_steps(&b), w0);
+    assert_owned_clean(&b, "halo kill switch");
+    assert!(release_decode_graph(&mut b, &mut gpu));
 }
 
 /// The admitted row per exact target: gfx1100 / gfx1151 run the split-producer

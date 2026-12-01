@@ -15,6 +15,20 @@
 //!   submission at exactly this position and `replays` up by one. `Warm` and `Recorded` are real HIP tokens,
 //!   asserted as such and reported as cold.
 //!
+//! Exact gfx1151 (Halo, `Book::halo`): there is no PM4 tape and no retained replay, so the two arms are
+//! different things there (the arm ids and the `R_*` keys of the receipts are shared with the gfx1100 cell):
+//!
+//! * R is the SERVING-STATE EAGER ROUTE, the incumbent: the lab per-call selector forces the product eager
+//!   return (PM mix loaded), counting nothing. Its evidence rule is that the route is exactly
+//!   `ServeRoute::Eager(r)` with `Some(r) == gfx1151_unpinned_eager(gpu)`, the owned counters and the warm
+//!   count did not move, and the step is a real HIP token (launches > 0). `replay` reports "ran the requested
+//!   route hot".
+//! * O: the first token of every bucket (per load) is the owned hook's committed frozen eager warm token
+//!   (`EagerReason::OwnedWarm`, a controller bypass: the owned counters do not move, `warm_steps` rises by
+//!   one); every later token of a warmed bucket is a controller step with the rules above and the route
+//!   `ServeRoute::Owned`. The book tracks the warmed buckets independently, so the warm token is never
+//!   mistaken for (or censused as) an owned step.
+//!
 //! Both arms share one [`Book`].
 
 use std::cell::RefCell;
@@ -30,7 +44,8 @@ use hipfire_arch_inkling2::decode_serve::{
 };
 use hipfire_arch_inkling2::owned_program::Authored;
 use hipfire_arch_inkling2::{
-    ensure_decode_arena, forward_plain_ar_gpu, plan_decode_step, DecodeStepKey,
+    ensure_decode_arena, forward_plain_ar_gpu, gfx1151_unpinned_eager, plan_decode_step,
+    DecodeStepKey, EagerReason,
 };
 use rdna_compute::owned_subst::OwnedTables;
 use rdna_compute::Gpu;
@@ -53,10 +68,15 @@ pub struct Book {
     pub tables: Option<Arc<OwnedTables>>,
     /// Programs built for the census, kept alive for the whole cell.
     pub graveyard: Vec<Authored>,
+    /// Exact gfx1151 (Halo): the cell runs the Halo variant of both arms.
+    pub halo: bool,
+    /// Halo: the buckets `(lo, hi)` whose frozen eager warm token the O arm has run (one cell is one load,
+    /// so `(lo, hi)` is unique), tracked independently of the product's own warm set.
+    pub halo_warm: HashSet<(u32, u32)>,
 }
 
 impl Book {
-    pub fn new() -> Self {
+    pub fn new(halo: bool) -> Self {
         Self {
             measuring: true,
             last_o_key: None,
@@ -67,6 +87,8 @@ impl Book {
             census: Vec::new(),
             tables: None,
             graveyard: Vec::new(),
+            halo,
+            halo_warm: HashSet::new(),
         }
     }
 
@@ -108,6 +130,13 @@ impl ServedArm {
         let key = plan_decode_step(b, gpu, pos)
             .unwrap_or_else(|e| panic!("pos {pos}: plan: {e}"))
             .key;
+        // Exact gfx1151: the first token of a bucket is the owned hook's frozen eager warm token (a controller
+        // bypass), not an owned step: it is never censused and never touches `last_o_key`.
+        let halo = self.book.borrow().halo;
+        let bucket = (key.bucket.lo, key.bucket.hi);
+        if halo && !self.book.borrow().halo_warm.contains(&bucket) {
+            return self.o_warm_step_halo(b, gpu, tok, pos, logits, bucket);
+        }
         if !self.book.borrow().censused.contains(&key) {
             host::census_key(&mut self.book.borrow_mut(), b, gpu, pos, &key);
         }
@@ -161,6 +190,13 @@ impl ServedArm {
         );
         b.check_decode_health()
             .unwrap_or_else(|e| panic!("pos {pos}: health after an owned step: {e}"));
+        if halo {
+            assert_eq!(
+                serve_stats(b).expect("serving state").last_route,
+                Some(ServeRoute::Owned),
+                "pos {pos}: a warmed Halo bucket must take the owned route"
+            );
+        }
         let mut book = self.book.borrow_mut();
         if !prepared {
             assert_eq!(
@@ -186,6 +222,109 @@ impl ServedArm {
         }
     }
 
+    /// Halo: the warm token of a not-yet-warmed bucket, through the owned hook (the lab selector is on O).
+    fn o_warm_step_halo(
+        &mut self,
+        b: &mut Inkling2Bundle,
+        gpu: &mut Gpu,
+        tok: u32,
+        pos: usize,
+        logits: &mut Vec<f32>,
+        bucket: (u32, u32),
+    ) -> StepEv {
+        let o0 = owned_stats(b).expect("the owned policy is installed");
+        let fx = memory_effects::snapshot();
+        forward_plain_ar_gpu(b, gpu, tok, pos, logits)
+            .unwrap_or_else(|e| panic!("pos {pos}: halo warm token failed: {e}"));
+        let d = memory_effects::snapshot().since(fx);
+        let st = owned_stats(b).expect("owned stats");
+        assert_eq!(
+            serve_stats(b).expect("serving state").last_route,
+            Some(ServeRoute::Eager(EagerReason::OwnedWarm)),
+            "pos {pos}: the first token of bucket {bucket:?} must be the frozen eager warm token"
+        );
+        assert_eq!(
+            st.counters, o0.counters,
+            "pos {pos}: the warm token is a controller bypass: owned / fallback / sticky / prepares must not move"
+        );
+        assert_eq!(
+            st.warm_steps,
+            o0.warm_steps + 1,
+            "pos {pos}: warm_steps must rise by one"
+        );
+        assert!(
+            st.first_decline.is_none() && st.first_failure.is_none() && !st.quarantined,
+            "pos {pos}: decline {:?} failure {:?} quarantined {}",
+            st.first_decline,
+            st.first_failure,
+            st.quarantined
+        );
+        assert!(
+            d.launches > 0,
+            "pos {pos}: the warm token is a real HIP token"
+        );
+        b.check_decode_health()
+            .unwrap_or_else(|e| panic!("pos {pos}: health after the warm token: {e}"));
+        let mut book = self.book.borrow_mut();
+        book.halo_warm.insert(bucket);
+        book.bump("o.warm");
+        StepEv {
+            arm: ArmId::Owned,
+            route: "eager(warm)",
+            replay: false,
+            launches: d.launches,
+        }
+    }
+
+    /// Halo: R is the serving-state eager route (the incumbent: product eager, PM mix on).
+    fn r_step_halo(
+        &mut self,
+        b: &mut Inkling2Bundle,
+        gpu: &mut Gpu,
+        tok: u32,
+        pos: usize,
+        logits: &mut Vec<f32>,
+    ) -> StepEv {
+        set_lab_route_to_r(b, true).expect("route to R");
+        ensure_decode_arena(gpu, b).expect("arena");
+        let _key = plan_decode_step(b, gpu, pos)
+            .unwrap_or_else(|e| panic!("pos {pos}: plan: {e}"))
+            .key;
+        let want = gfx1151_unpinned_eager(gpu)
+            .expect("an unpinned exact-gfx1151 load has the unpinned-eager reason");
+        let o0 = owned_stats(b).expect("the owned policy is installed");
+        let fx = memory_effects::snapshot();
+        forward_plain_ar_gpu(b, gpu, tok, pos, logits)
+            .unwrap_or_else(|e| panic!("pos {pos}: R (serving-state eager) step failed: {e}"));
+        let d = memory_effects::snapshot().since(fx);
+        let s1 = serve_stats(b).expect("serving state");
+        assert_eq!(
+            s1.last_route,
+            Some(ServeRoute::Eager(want)),
+            "pos {pos}: the Halo R step must be the product eager return"
+        );
+        let st = owned_stats(b).expect("owned stats");
+        assert_eq!(
+            st.counters, o0.counters,
+            "pos {pos}: an R step must not move the owned counters (the lab selector is a per-call bypass)"
+        );
+        assert_eq!(
+            st.warm_steps, o0.warm_steps,
+            "pos {pos}: an R step must not run a warm token"
+        );
+        assert!(
+            d.launches > 0,
+            "pos {pos}: the product eager token is a real HIP token"
+        );
+        self.book.borrow_mut().bump("r.replay");
+        StepEv {
+            arm: ArmId::ServedR,
+            route: "eager",
+            replay: true,
+            launches: d.launches,
+        }
+    }
+
     fn r_step(
         &mut self,
         b: &mut Inkling2Bundle,
@@ -194,6 +333,9 @@ impl ServedArm {
         pos: usize,
         logits: &mut Vec<f32>,
     ) -> StepEv {
+        if self.book.borrow().halo {
+            return self.r_step_halo(b, gpu, tok, pos, logits);
+        }
         set_lab_route_to_r(b, true).expect("route to R");
         ensure_decode_arena(gpu, b).expect("arena");
         let key = plan_decode_step(b, gpu, pos)

@@ -2,28 +2,37 @@
 // Copyright (c) 2026 Kaden Schutt
 // hipfire — see LICENSE and NOTICE in the project root.
 
-//! M4b slice 4 hardware proofs (exact gfx1100, lab): STATUS gate 7 (fail-closed refusal, Redline purity) and the
-//! per-load counters of gate 6. One cell per process (`--exact`), driven by `S4_NEG` / `S4_POLICY`.
+//! M4b slice 4 hardware proofs (exact gfx1100 or exact gfx1151, lab): STATUS gate 7 (fail-closed refusal, Redline
+//! purity) and the per-load counters of gate 6. One cell per process (`--exact`), driven by `S4_NEG` / `S4_POLICY`.
+//! The card is told apart at runtime (`gpu.arch_caps.is_gfx1151()`); every gfx1100 path is unchanged.
 //!
-//! * `m4b_s4_negative` (`S4_NEG=<kind>`): a refusal cell. Every kind routes the WHOLE token to the retained PM4
-//!   route R before any owned stage: the owned counters show no owned step, no submit, no failure, health stays
-//!   `Usable`, the logits are bitwise R's, the decline is sticky per load or per bucket with the sticky counter.
-//!   Kinds: `arch`, `tampered`, `unpinned`, `drift_kernel`, `drift_rocm`, `nonlocal`, `unadmitted_bucket`,
-//!   `unadmitted_codec`, `prepare_error`, `no_registry`, `late_registry`.
+//! * `m4b_s4_negative` (`S4_NEG=<kind>`): a refusal cell. Every kind routes the WHOLE token to the incumbent
+//!   route before any owned stage: the owned counters show no owned step, no submit, no failure, health stays
+//!   `Usable`, the logits are bitwise the incumbent's, the decline is sticky per load or per bucket with the
+//!   sticky counter. The incumbent is the retained PM4 route R on gfx1100 and the product eager route (PM mix
+//!   loaded) on gfx1151.
+//!   Kinds (both cards): `arch`, `nonlocal`, `unadmitted_bucket`, `unadmitted_codec`, `prepare_error`,
+//!   `no_registry`, `no_registry_slab`, `late_registry`, `no_provenance`. gfx1100 only (G4): `tampered`, `unpinned`,
+//!   `drift_kernel`, `drift_rocm`.
+//!   gfx1151 has no R warm token: the first token of every bucket is a frozen-eager warm token (a controller
+//!   bypass; only `OwnedStats.warm_steps` moves), so the load-sticky kinds count 5 sticky hits and 6 fallbacks.
 //! * `m4b_s4_fault` (`S4_FAULT=stage|submit|wait|readback`): after a possible submit the token aborts (lab host
 //!   fault seam, mechanism (c)): health per the verdict table, no retry on any backend, nothing staged, and
-//!   (NeedsReset) one reset restores bitwise R rows.
-//! * `m4b_s4_purity` (`S4_POLICY=off|on`): the retained PM4 tape and its IB, normalized (owner + offset), recorded
-//!   with the owned route off, on, and after a refusal.
-//! * `load_unload_cycles` (`S4_CYCLES`, default 6; the arm is the card's default policy: owned on exact gfx1100 with
-//!   the corpus, `HIPFIRE_INKLING2_OWNED_DECODE=0` for the kill arm): that many full load -> three decoded tokens -> drop
-//!   cycles in ONE process, printing `cycles: <i> free_mib <x>` (hipMemGetInfo after the drop and the pool drain; `i`
-//!   is `baseline` before the first load) with the process's device-byte ledger and its own VRAM beside it.
+//!   (NeedsReset) one reset restores bitwise incumbent rows.
+//! * `m4b_s4_purity` (`S4_POLICY=off|on`, gfx1100 only): the retained PM4 tape and its IB, normalized (owner +
+//!   offset), recorded with the owned route off, on, and after a refusal.
+//! * `load_unload_cycles` (`S4_CYCLES`, default 6; gfx1100 only; the arm is the card's default policy: owned on
+//!   exact gfx1100 with the corpus, `HIPFIRE_INKLING2_OWNED_DECODE=0` for the kill arm): that many full
+//!   load -> three decoded tokens -> drop cycles in ONE process, printing `cycles: <i> free_mib <x>` (hipMemGetInfo
+//!   after the drop and the pool drain; `i` is `baseline` before the first load) with the process's device-byte
+//!   ledger and its own VRAM beside it.
+//! * `halo_tables` (CPU, not ignored): the Halo counter tables of `m4b_s4_negative`, reproduced with the real
+//!   `OwnedController` over a mock host.
 //!
 //! Environment: `INKLING2_MQ4`, `INKLING2_KV`, `INKLING2_CASES` (`c2053|c4100|c8200`), `S4_OUT` (receipt dir),
-//! `HIPFIRE_LAB_INKLING2_OWNED_CORPUS` (the receipt corpus), `HIPFIRE_REPLAY_BACKEND=redline
-//! HIPFIRE_REPLAY_TRANSPORT=pm4`, `HIPFIRE_GRAPH` unset.
-//! `load_unload_cycles` takes no `S4_OUT`.
+//! `HIPFIRE_LAB_INKLING2_OWNED_CORPUS` (the receipt corpus). gfx1100: `HIPFIRE_REPLAY_BACKEND=redline
+//! HIPFIRE_REPLAY_TRANSPORT=pm4`, `HIPFIRE_GRAPH` unset. gfx1151: no PM4 env; `HIPFIRE_GRAPH`, `HIPFIRE_AR_GRAPH`
+//! and `HIPFIRE_REPLAY_BACKEND` unset (an explicit pin keeps its own route). `load_unload_cycles` takes no `S4_OUT`.
 #![cfg(feature = "lab")]
 
 #[path = "decode_step_hw.rs"]
@@ -130,17 +139,30 @@ fn setup_ex(
         hip_bridge::registry::enable_programmatic();
         buf
     });
-    assert!(
-        hipfire_arch_inkling2::decode_replay::pm4_dev_opt_in(&gpu),
-        "run with HIPFIRE_REPLAY_BACKEND=redline HIPFIRE_REPLAY_TRANSPORT=pm4"
-    );
+    let halo = gpu.arch_caps.is_gfx1151();
+    if halo {
+        // Exact gfx1151: no PM4 tape and no R. The owned hook runs only on the unpinned-Halo eager reason.
+        for var in ["HIPFIRE_AR_GRAPH", "HIPFIRE_REPLAY_BACKEND"] {
+            assert!(
+                std::env::var(var).is_err(),
+                "the Halo owned route needs {var} unset"
+            );
+        }
+    } else {
+        assert!(
+            hipfire_arch_inkling2::decode_replay::pm4_dev_opt_in(&gpu),
+            "run with HIPFIRE_REPLAY_BACKEND=redline HIPFIRE_REPLAY_TRANSPORT=pm4"
+        );
+    }
     let max_seq = cap();
     let mut b = load_kv(&mut gpu, max_seq, codec());
     // The owned route is the gfx1100 default: the off arm installs the incumbent policy explicitly.
-    let policy = if policy_on {
-        OwnedDecodePolicy::TryQualifiedGfx1100
-    } else {
+    let policy = if !policy_on {
         OwnedDecodePolicy::Incumbent
+    } else if halo {
+        OwnedDecodePolicy::TryQualifiedGfx1151
+    } else {
+        OwnedDecodePolicy::TryQualifiedGfx1100
     };
     install_owned_policy(&mut b, policy).expect("policy");
     ensure_decode_arena(&mut gpu, &mut b).expect("arena");
@@ -152,9 +174,14 @@ fn setup(registry_first: bool, policy_on: bool) -> (Gpu, Inkling2Bundle, Vec<u32
     (gpu, b, toks)
 }
 
-/// The load's warm token (R's eager token; the owned program needs every module resolved), then a reset.
+/// The load's warm token (R's eager token on gfx1100; the owned program needs every module resolved), then a
+/// reset. On gfx1151 there is no R warm token: the first token of every bucket is the frozen-eager warm token,
+/// taken inside the owned schedule, so this only resets.
 fn warm(b: &mut Inkling2Bundle, gpu: &mut Gpu, toks: &[u32]) {
     reset(b, gpu);
+    if gpu.arch_caps.is_gfx1151() {
+        return;
+    }
     let mut l = Vec::new();
     forward_plain_ar_gpu(b, gpu, toks[0], 0, &mut l).expect("warm token");
     reset(b, gpu);
@@ -231,18 +258,23 @@ struct Want {
     prepares: u64,
     sticky_hits: u64,
     fallback: u64,
+    /// gfx1151 only (0 and unchecked on gfx1100): frozen-eager warm tokens.
+    warm_steps: u64,
     scope: DeclineScope,
     /// Prefix of the `Debug` of the first decline's reason.
     reason: &'static str,
 }
 
-fn want_load(prepares: u64, reason: &'static str) -> Want {
-    // 7 tokens: the first one decides (prepare or admission check), the other six are sticky hits.
+fn want_load_on(halo: bool, prepares: u64, reason: &'static str) -> Want {
+    // gfx1100: 7 tokens, the first one decides (prepare or admission check), the other six are sticky hits.
+    // gfx1151: the first token of A is the warm bypass, the second decides, the other five are sticky hits.
+    let (sticky_hits, fallback, warm_steps) = if halo { (5, 6, 1) } else { (6, 7, 0) };
     Want {
         owned_steps: 0,
         prepares,
-        sticky_hits: 6,
-        fallback: 7,
+        sticky_hits,
+        fallback,
+        warm_steps,
         scope: DeclineScope::LoadSticky,
         reason,
     }
@@ -267,7 +299,7 @@ fn swap_in_fine_grained_lse(gpu: &mut Gpu, b: &mut Inkling2Bundle) {
 }
 
 #[test]
-#[ignore = "needs the typed-XTS artifact, a receipt corpus and a gfx1100 card"]
+#[ignore = "needs the typed-XTS artifact, a receipt corpus and a gfx1100 or gfx1151 card"]
 fn m4b_s4_negative() {
     let kind = std::env::var("S4_NEG").expect("S4_NEG");
     let registry_first = !matches!(
@@ -276,6 +308,8 @@ fn m4b_s4_negative() {
     );
     let pre_bytes = (kind == "no_provenance").then_some(256usize << 20);
     let (mut gpu, mut b, toks, pre) = setup_ex(registry_first, true, pre_bytes);
+    let halo = gpu.arch_caps.is_gfx1151();
+    let want_load = move |prepares: u64, reason: &'static str| want_load_on(halo, prepares, reason);
     let mut out = out_file(&format!("s4-neg-{kind}-{:?}-{}", codec(), cap()));
     let mut line = |v: serde_json::Value| writeln!(out, "{v}").expect("write");
     if kind == "nonlocal" {
@@ -298,13 +332,23 @@ fn m4b_s4_negative() {
     }
     warm(&mut b, &mut gpu, &toks);
     let sch = schedule(&b);
-    // The reference: the same schedule through R alone (a per-call bypass, nothing latched).
+    // The reference: the same schedule through the incumbent alone (a per-call bypass, nothing latched): R on
+    // gfx1100, the product eager route on gfx1151.
     set_lab_route_to_r(&mut b, true).unwrap();
     let ref_rows = run_schedule(&mut b, &mut gpu, &toks, &sch);
     set_lab_route_to_r(&mut b, false).unwrap();
     reset(&mut b, &mut gpu);
-    let base = owned_stats(&b).expect("owned stats").counters;
-    assert_eq!(base.owned_steps, 0, "the reference chain ran no owned step");
+    let s0 = owned_stats(&b).expect("owned stats");
+    let base = s0.counters;
+    if halo {
+        assert_eq!(
+            (base, s0.warm_steps),
+            (Default::default(), 0),
+            "the eager reference chain moved no owned counter and no warm step"
+        );
+    } else {
+        assert_eq!(base.owned_steps, 0, "the reference chain ran no owned step");
+    }
 
     let a_bucket = {
         let bk = b
@@ -319,8 +363,13 @@ fn m4b_s4_negative() {
         (bk.lo, bk.hi)
     };
     let want = match kind.as_str() {
+        "tampered" | "unpinned" | "drift_kernel" | "drift_rocm" if halo => {
+            panic!("S4_NEG {kind}: G4 only: not applicable on Halo")
+        }
         "arch" => {
-            lab::set_admit_fault(Some(AdmitFault::Arch("gfx1201".into())));
+            // On Halo the forced name must differ from the program's arch (gfx1151).
+            let forced = if halo { "gfx1100" } else { "gfx1201" };
+            lab::set_admit_fault(Some(AdmitFault::Arch(forced.into())));
             want_load(1, "NotQualifiedDevice")
         }
         "tampered" => {
@@ -363,26 +412,56 @@ fn m4b_s4_negative() {
                 codec_f16_only: None,
                 buckets: Some(vec![a_bucket]),
             });
-            // A runs owned (3 + 2 tokens), B is declined bucket-sticky without a prepare.
-            Want {
-                owned_steps: 5,
-                prepares: 1,
-                sticky_hits: 1,
-                fallback: 2,
-                scope: DeclineScope::BucketSticky,
-                reason: "UnadmittedBucket",
+            if halo {
+                // A: warm bypass, then two owned steps (one prepare); B: warm bypass, then a bucket decline
+                // without a prepare; after the reset A's two tokens run owned again (program held).
+                Want {
+                    owned_steps: 4,
+                    prepares: 1,
+                    sticky_hits: 0,
+                    fallback: 1,
+                    warm_steps: 2,
+                    scope: DeclineScope::BucketSticky,
+                    reason: "UnadmittedBucket",
+                }
+            } else {
+                // A runs owned (3 + 2 tokens), B is declined bucket-sticky without a prepare.
+                Want {
+                    owned_steps: 5,
+                    prepares: 1,
+                    sticky_hits: 1,
+                    fallback: 2,
+                    warm_steps: 0,
+                    scope: DeclineScope::BucketSticky,
+                    reason: "UnadmittedBucket",
+                }
             }
         }
         "prepare_error" => {
             lab::set_prepare_error(true);
-            // A and B each prepare once and decline; every other token is a sticky hit.
-            Want {
-                owned_steps: 0,
-                prepares: 2,
-                sticky_hits: 5,
-                fallback: 7,
-                scope: DeclineScope::BucketSticky,
-                reason: "Other(\"lab-forced owned prepare error\")",
+            if halo {
+                // A: warm, prepare + decline, one sticky hit; B: warm, prepare + decline; after the reset A's
+                // two tokens are sticky hits.
+                Want {
+                    owned_steps: 0,
+                    prepares: 2,
+                    sticky_hits: 3,
+                    fallback: 5,
+                    warm_steps: 2,
+                    scope: DeclineScope::BucketSticky,
+                    reason: "Other(\"lab-forced owned prepare error\")",
+                }
+            } else {
+                // A and B each prepare once and decline; every other token is a sticky hit.
+                Want {
+                    owned_steps: 0,
+                    prepares: 2,
+                    sticky_hits: 5,
+                    fallback: 7,
+                    warm_steps: 0,
+                    scope: DeclineScope::BucketSticky,
+                    reason: "Other(\"lab-forced owned prepare error\")",
+                }
             }
         }
         o => panic!("S4_NEG {o}"),
@@ -448,6 +527,12 @@ fn m4b_s4_negative() {
         ),
         "{kind}: counters (owned, prepares, sticky, fallback)"
     );
+    if halo {
+        assert_eq!(
+            s.warm_steps, want.warm_steps,
+            "{kind}: frozen-eager warm tokens"
+        );
+    }
     // Before stage: every owned step that ran is a full commit, a refused token never counted a submit.
     let owned = d(c.owned_steps, base.owned_steps);
     assert_eq!(
@@ -471,7 +556,7 @@ fn m4b_s4_negative() {
 // ------------------------------------------------------- post-submit faults
 
 #[test]
-#[ignore = "needs the typed-XTS artifact, a receipt corpus and a gfx1100 card"]
+#[ignore = "needs the typed-XTS artifact, a receipt corpus and a gfx1100 or gfx1151 card"]
 fn m4b_s4_fault() {
     let which = std::env::var("S4_FAULT").expect("S4_FAULT");
     let step = match which.as_str() {
@@ -482,6 +567,9 @@ fn m4b_s4_fault() {
         o => panic!("S4_FAULT {o}"),
     };
     let (mut gpu, mut b, toks) = setup(true, true);
+    let halo = gpu.arch_caps.is_gfx1151();
+    // gfx1151: the first token of the chain's bucket is the frozen-eager warm token (not an owned step).
+    let lead = usize::from(halo);
     let mut out = out_file(&format!("s4-fault-{which}-{:?}-{}", codec(), cap()));
     let mut line = |v: serde_json::Value| writeln!(out, "{v}").expect("write");
     warm(&mut b, &mut gpu, &toks);
@@ -503,23 +591,38 @@ fn m4b_s4_fault() {
     let ref_rows = chain(&mut b, &mut gpu, 4);
     set_lab_route_to_r(&mut b, false).unwrap();
     reset(&mut b, &mut gpu);
-    let base = owned_stats(&b).unwrap().counters;
+    let s0 = owned_stats(&b).unwrap();
+    let base = s0.counters;
+    if halo {
+        assert_eq!(
+            (base, s0.warm_steps),
+            (Default::default(), 0),
+            "the eager reference chain moved no owned counter and no warm step"
+        );
+    }
 
     // Two clean owned commits, then the planted fault on the third token.
     reset(&mut b, &mut gpu);
     advance(&mut b, &mut gpu, &toks, first);
     let mut rows = Vec::new();
-    for i in 0..2 {
+    for i in 0..2 + lead {
         let mut l = Vec::new();
         forward_plain_ar_gpu(&mut b, &mut gpu, toks[first + i], first + i, &mut l).expect("owned");
         rows.push(bits(&l));
     }
     assert_eq!(
         rows[..],
-        ref_rows[..2],
+        ref_rows[..2 + lead],
         "the owned rows before the fault are R's"
     );
-    let p = first + 2;
+    let p = first + 2 + lead;
+    if halo {
+        assert_eq!(
+            owned_stats(&b).unwrap().warm_steps,
+            1,
+            "one frozen-eager warm token before the owned commits"
+        );
+    }
     lab::plant_run_fault(step, p as u32);
     let mut l = vec![7.0f32];
     let err = forward_plain_ar_gpu(&mut b, &mut gpu, toks[p], p, &mut l)
@@ -618,6 +721,13 @@ fn m4b_s4_fault() {
             "owned_steps_after": c2.owned_steps - c.owned_steps, "reprepares": c2.prepares - p0}));
         assert_eq!(mm, 0, "{which}: after the reset the owned rows are R's");
         assert_eq!(c2.owned_steps - c.owned_steps, 4);
+        if halo {
+            assert_eq!(
+                owned_stats(&b).unwrap().warm_steps,
+                1,
+                "the bucket stays warm across the reset"
+            );
+        }
         assert_eq!(
             c2.prepares - p0,
             1,
@@ -827,6 +937,10 @@ fn m4b_s4_purity() {
     // (owner, offset) normalization compares the owned route alone. (Registry on vs off is a layout difference,
     // reported separately by the load / RSS deltas of the bench.)
     let (mut gpu, mut b, toks) = setup(true, policy_on);
+    assert!(
+        !gpu.arch_caps.is_gfx1151(),
+        "m4b_s4_purity is gfx1100 only: the retained PM4 tape does not exist on Halo"
+    );
     let mut out = out_file(&format!(
         "s4-purity-{}-{:?}-{}",
         if policy_on { "on" } else { "off" },
@@ -1058,4 +1172,190 @@ fn load_unload_cycles() {
         last as i64 - first as i64,
         first as i64 - baseline as i64
     );
+}
+
+// ------------------------------------------------------------ Halo tables
+
+/// The Halo counter tables of `m4b_s4_negative`, reproduced on the CPU with the real `OwnedController` over a
+/// mock host. The host's `warmed()` models `OwnedRoute::warmed_for` exactly: a bucket decides once its frozen
+/// warm token ran, or a decline of that scope exists; a bypassed token is the warm token (`warm_steps`).
+#[cfg(test)]
+mod halo_tables {
+    use hipfire_arch_inkling2::gpu::DecodeHealth;
+    use hipfire_arch_inkling2::owned_route::{
+        BucketKey, HostPrepared, OwnedController, OwnedHost, OwnedStep,
+    };
+    use hipfire_arch_inkling2::railgun_decode::{
+        DeclineReason, DeclineScope, Declined, OwnedCounters, RunOutcome,
+    };
+    use std::collections::BTreeSet;
+
+    /// Fake bucket table (sequence lengths): [0..127], [128..1023], [1024..].
+    const BUCKETS: [(u32, u32); 3] = [(0, 127), (128, 1023), (1024, 2053)];
+
+    fn bucket_of(pos: usize) -> usize {
+        let len = pos as u32 + 1;
+        BUCKETS
+            .iter()
+            .position(|&(lo, hi)| (lo..=hi).contains(&len))
+            .expect("bucket")
+    }
+
+    fn bucket_key(i: usize) -> BucketKey {
+        BucketKey {
+            load_generation: 1,
+            kv_f16: true,
+            max_seq: 2053,
+            lo: BUCKETS[i].0,
+            hi: BUCKETS[i].1,
+        }
+    }
+
+    #[derive(Clone, Copy)]
+    enum Mode {
+        /// A load-sticky decline at prepare (arch, nonlocal, registry, provenance kinds).
+        LoadAtPrepare,
+        /// `admitted()` declines the codec (load-sticky) before any prepare.
+        CodecUnadmitted,
+        /// `admitted()` declines every bucket but A (bucket-sticky) before any prepare.
+        BucketUnadmitted,
+        /// A bucket-sticky prepare error.
+        PrepareError,
+    }
+
+    struct Prog;
+
+    struct Host {
+        mode: Mode,
+        warmed: bool,
+    }
+
+    impl OwnedHost for Host {
+        type Program = Prog;
+        type Key = usize;
+
+        fn warmed(&self) -> bool {
+            self.warmed
+        }
+        fn free_count(&self) -> u64 {
+            0
+        }
+        fn plan(&mut self, _token: u32, pos: usize) -> Result<(usize, BucketKey), String> {
+            let i = bucket_of(pos);
+            Ok((i, bucket_key(i)))
+        }
+        fn admitted(&self, key: &usize) -> Result<(), Declined> {
+            match self.mode {
+                Mode::CodecUnadmitted => Err(Declined {
+                    scope: DeclineScope::LoadSticky,
+                    reason: DeclineReason::UnadmittedCodec,
+                }),
+                Mode::BucketUnadmitted if *key != 1 => Err(Declined {
+                    scope: DeclineScope::BucketSticky,
+                    reason: DeclineReason::UnadmittedBucket,
+                }),
+                _ => Ok(()),
+            }
+        }
+        fn prepare(&mut self, _key: &usize) -> HostPrepared<Prog> {
+            match self.mode {
+                Mode::LoadAtPrepare => HostPrepared::Declined(Declined {
+                    scope: DeclineScope::LoadSticky,
+                    reason: DeclineReason::NotQualifiedDevice,
+                }),
+                Mode::PrepareError => HostPrepared::Declined(Declined {
+                    scope: DeclineScope::BucketSticky,
+                    reason: DeclineReason::Other("lab-forced owned prepare error".into()),
+                }),
+                _ => HostPrepared::Ready(Prog),
+            }
+        }
+        fn current(&self, _program: &Prog) -> bool {
+            true
+        }
+        fn revalidate(&mut self, _program: &mut Prog) -> Result<(), Declined> {
+            Ok(())
+        }
+        fn run(
+            &mut self,
+            _p: &mut Prog,
+            _token: u32,
+            pos: u32,
+            logits: &mut Vec<f32>,
+        ) -> RunOutcome {
+            logits.clear();
+            logits.push(pos as f32);
+            RunOutcome::Committed
+        }
+        fn latch(&mut self, health: DecodeHealth, reason: &str) {
+            panic!("no failure expected: {health:?} {reason}");
+        }
+    }
+
+    /// The schedule of `m4b_s4_negative` over the fake bucket table: A x3, B x2, reset (nothing for the
+    /// controller: the warm set and the sticky masks survive it), A x2.
+    fn run(mode: Mode) -> (OwnedCounters, u64) {
+        let mut ctl = OwnedController::<Prog, usize>::default();
+        let mut warm = BTreeSet::new();
+        let mut warm_steps = 0u64;
+        for &(first, n) in &[(127usize, 3usize), (1023, 2), (127, 2)] {
+            for i in 0..n {
+                let pos = first + i;
+                let bk = bucket_key(bucket_of(pos));
+                let warmed = warm.contains(&bk)
+                    || ctl.load_sticky().is_some()
+                    || ctl.bucket_sticky(&bk).is_some();
+                let mut host = Host { mode, warmed };
+                let mut logits = Vec::new();
+                match ctl.step(&mut host, 1, pos, &mut logits) {
+                    OwnedStep::Committed => assert!(warmed),
+                    OwnedStep::ToR if !warmed => {
+                        warm.insert(bk);
+                        warm_steps += 1;
+                    }
+                    OwnedStep::ToR => {}
+                    OwnedStep::Failed { message, .. } => panic!("{message}"),
+                }
+            }
+        }
+        (ctl.counters(), warm_steps)
+    }
+
+    /// (owned, prepares, sticky, fallback, warm_steps); and the owned counters agree (no refused token staged).
+    fn table(mode: Mode) -> (u64, u64, u64, u64, u64) {
+        let (c, w) = run(mode);
+        assert_eq!(
+            (c.g4_admitted_steps, c.submits, c.retired, c.commits),
+            (c.owned_steps, c.owned_steps, c.owned_steps, c.owned_steps)
+        );
+        (
+            c.owned_steps,
+            c.prepares,
+            c.sticky_hits,
+            c.fallback_tokens,
+            w,
+        )
+    }
+
+    #[test]
+    fn load_sticky_kinds() {
+        // A warm bypass, the second token decides (one prepare, one fallback), five sticky hits.
+        assert_eq!(table(Mode::LoadAtPrepare), (0, 1, 5, 6, 1));
+    }
+
+    #[test]
+    fn unadmitted_codec() {
+        // Declined in `admitted()` before any prepare, but only after the warm bypass.
+        assert_eq!(table(Mode::CodecUnadmitted), (0, 0, 5, 6, 1));
+    }
+
+    #[test]
+    fn unadmitted_bucket() {
+        assert_eq!(table(Mode::BucketUnadmitted), (4, 1, 0, 1, 2));
+    }
+
+    #[test]
+    fn prepare_error() {
+        assert_eq!(table(Mode::PrepareError), (0, 2, 3, 5, 2));
+    }
 }

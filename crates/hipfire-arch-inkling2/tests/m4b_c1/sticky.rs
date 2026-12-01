@@ -19,6 +19,9 @@
 //! Every R token executed exactly once (one serving-state PM4 event per token, none staged by O), every
 //! token's logits and the final state are bitwise the stock reference's, and the owned counters are exactly
 //! those of the schedule above.
+//!
+//! This test is gfx1100 only (its decline is a G4-attach refusal): on exact gfx1151, which has no G4 attach,
+//! `run` returns early; the Halo sticky / decline cells are the gate-5 negative cells of `m4b_serve_hw`.
 
 use hipfire_arch_inkling2::decode_serve::serve_stats;
 use hipfire_arch_inkling2::owned_route::{OwnedController, OwnedStep};
@@ -38,6 +41,19 @@ const BAND_B: usize = 200;
 
 pub fn run() {
     let mut cell = Cell::new(Inkling2KvCodec::F16, 2053);
+    if super::is_halo(&cell.gpu) {
+        // The G4-attach-based decline of this test exists on gfx1100 only (no G4 attach on Halo); the Halo
+        // sticky / decline cells are the gate-5 negative cells of `m4b_serve_hw`.
+        eprintln!(
+            "m4b_c1_sticky_decline_production: gfx1151 has no G4 attach; the sticky / decline cells are the gate-5 negative cells of m4b_serve_hw"
+        );
+        if let Some(gs) = cell.b.gpu_state.as_mut() {
+            if let Some(mut serve) = gs.decode_serve.take() {
+                assert!(serve.release(&mut cell.gpu), "release of both executors");
+            }
+        }
+        return;
+    }
     cell.cold_chain();
     let tables = host::tables(&mut cell.book.borrow_mut(), &mut cell.gpu);
     let mut ctl: OwnedController<LabProgram, DecodeStepKey> = OwnedController::default();

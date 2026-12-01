@@ -4,7 +4,8 @@
 
 //! M4b slice 3 / packet C1 (gate 2 of `STATUS.md`): the full-state oracle with the owned whole-step program O.
 //!
-//! O (the lab hook of the serving state, `OwnedDecodePolicy::TryQualifiedGfx1100`) is compared bitwise against
+//! O (the lab hook of the serving state, `OwnedDecodePolicy::TryQualifiedGfx1100`, or `TryQualifiedGfx1151` on
+//! exact gfx1151) is compared bitwise against
 //! the stock decode E, the frozen eager body F and the retained Redline PM4 tape R, on the C0 chains
 //! (same masks, same comparator, same coverage accounting), A/B/A/B with different dirty-scratch seeds, on
 //! F16 and Q8_0 at caps 2053 / 4100 / 8200. R here is the load's own PM4 executor (`DecodeServe`'s dormant
@@ -39,6 +40,29 @@
 //!   INKLING2_MQ4=... cargo test --features lab --test m4b_handover_hw -- --ignored --nocapture --exact m4b_c1_cell_f16_2053
 //! ```
 //! (`HIPFIRE_GRAPH` must be unset: it is the serve route's kill switch.)
+//!
+//! # Exact gfx1151 (Halo)
+//!
+//! The same cell runs on exact gfx1151, selected at runtime by the device arch (`is_halo`); every gfx1100
+//! behaviour above is unchanged. There is no PM4 tape and no retained replay on Halo, so:
+//!
+//! * `R` (`ArmId::ServedR`, the `R_a` / `R_b` / ... keys of the receipts) is the SERVING-STATE EAGER ROUTE: the
+//!   incumbent (product eager, PM mix loaded), selected per call by the lab route selector. It is a real HIP
+//!   token and counts as hot (`replay: true`) for the shared coverage rules. It runs the stock body, which does
+//!   not write the frozen arena rows, so the pairs that compare R, M and H trajectories use the state classes
+//!   only (no named-row / full-slab / FA2 compare); O vs O and O vs F keep their slab classes.
+//! * O is the owned program under `OwnedDecodePolicy::TryQualifiedGfx1151` (the strict `UnreceiptedSystem` plan
+//!   on the Halo window owner, no G4). The first token of EVERY bucket of a load is a committed frozen eager warm
+//!   token (`EagerReason::OwnedWarm`, a controller bypass). `warm_all_buckets` runs every bucket's warm token
+//!   before any compared trajectory; the production cold edge is `eager(warm), owned(prepare), owned, eager,
+//!   eager, owned, eager`.
+//! * `host::census_key` is the coverage / certificate gate: the closed Halo body, the 192 discharged
+//!   conditionals, and every node's artifact in the corpus index (`M4BC1_CORPUS/index.json`).
+//! * The plants run through the same arch-generic lab host; the plan plants check the strict
+//!   `plan_gfx1151_pm_twins` plan against `check_plan_floor`. The G4-attach plants and the sticky-decline cell
+//!   are gfx1100-only (the Halo decline cells are the gate-5 negative cells of `m4b_serve_hw`).
+//! * `HIPFIRE_REPLAY_BACKEND`, `HIPFIRE_GRAPH` and `HIPFIRE_AR_GRAPH` must be unset; `M4BC1_CORPUS` names the
+//!   Halo receipt corpus; `prime` is a no-op.
 
 mod guards;
 mod host;
@@ -100,6 +124,65 @@ pub fn split_plan(n: usize, split: usize, first: ArmId, then: ArmId) -> Plan {
     (0..n)
         .map(|i| if i < split { first } else { then })
         .collect()
+}
+
+/// Exact gfx1151 (Halo): the cell runs the Halo variant (no PM4 tape; R is the serving-state eager route).
+pub(crate) fn is_halo(gpu: &Gpu) -> bool {
+    gpu.arch_caps.is_gfx1151()
+}
+
+fn arch_name(halo: bool) -> &'static str {
+    if halo {
+        "gfx1151"
+    } else {
+        "gfx1100"
+    }
+}
+
+/// The comparator class of a pair that has an R / M / H trajectory. On gfx1100 R is the frozen body's PM4 tape,
+/// which writes the arena rows the slab classes compare; on Halo R is the stock eager route, which does not, so
+/// the pair is compared on state only.
+pub fn pair_class(halo: bool, gfx1100: Classes) -> Classes {
+    if halo {
+        PAIR_STATE
+    } else {
+        gfx1100
+    }
+}
+
+/// Halo cold edge: the load's first token is the bucket's warm token, the second prepares, then the
+/// serving-state eager route (R) runs twice around a hot owned step. `(plan, wanted routes)`.
+pub fn halo_cold_plan() -> (Plan, Vec<&'static str>) {
+    (
+        vec![
+            ArmId::Owned,
+            ArmId::Owned,
+            ArmId::Owned,
+            ArmId::ServedR,
+            ArmId::ServedR,
+            ArmId::Owned,
+            ArmId::ServedR,
+        ],
+        vec![
+            "eager(warm)",
+            "owned(prepare)",
+            "owned",
+            "eager",
+            "eager",
+            "owned",
+            "eager",
+        ],
+    )
+}
+
+/// The position whose step is the first token of bucket `[lo, hi]` (key counts `n = pos + 1`): `lo` itself when
+/// the bucket has a second count, else the position of its only count.
+pub fn halo_warm_pos(lo: usize, hi: usize) -> usize {
+    if hi > lo {
+        lo
+    } else {
+        lo - 1
+    }
 }
 
 /// Dedicated hot-handover chains: for each reachable bucket edge `b`, positions `b-2 ..= b+2` (clipped to
@@ -185,6 +268,19 @@ fn gpu_for_c1() -> Gpu {
     // The ledger's provenance source: recording must be on before the first device allocation.
     hip_bridge::registry::enable_programmatic();
     let gpu = Gpu::init().expect("gpu");
+    if is_halo(&gpu) {
+        // Exact gfx1151: no PM4 backend exists, so there is no PM4 opt-in to require. The owned hook sits
+        // beside the unpinned eager return, which an explicit backend pin or a graph switch would replace.
+        assert!(
+            std::env::var_os("HIPFIRE_REPLAY_BACKEND").is_none(),
+            "the Halo cell needs HIPFIRE_REPLAY_BACKEND unset (an explicit pin keeps its own route)"
+        );
+        assert!(
+            std::env::var("HIPFIRE_GRAPH").is_err() && std::env::var("HIPFIRE_AR_GRAPH").is_err(),
+            "the Halo cell needs HIPFIRE_GRAPH and HIPFIRE_AR_GRAPH unset"
+        );
+        return gpu;
+    }
     assert!(
         pm4_dev_opt_in(&gpu),
         "run with HIPFIRE_REPLAY_BACKEND=redline HIPFIRE_REPLAY_TRANSPORT=pm4 on gfx1100"
@@ -256,12 +352,16 @@ struct Acc {
     guard_checks: u64,
     guard_bytes: u64,
     flips: usize,
+    /// Halo: slab / FA2 scratch-strength pair mismatches. Recorded in the receipt and failed at the END of
+    /// the cell (a mismatch there is scratch only, so the state pairs and plants still run and report).
+    soft: Vec<String>,
 }
 
 struct Cell {
     tag: String,
     cap: usize,
     codec: Inkling2KvCodec,
+    halo: bool,
     gpu: Gpu,
     b: Inkling2Bundle,
     lay: Rc<Layout>,
@@ -278,12 +378,18 @@ impl Cell {
         let tag = format!("{}_{cap}", codec_tag(codec));
         let rec = Rec::in_dir("M4BC1_OUT", &format!("c1-{tag}.jsonl"));
         let mut gpu = gpu_for_c1();
+        let halo = is_halo(&gpu);
         set_corpus_dir(
             std::env::var("M4BC1_CORPUS").expect("M4BC1_CORPUS: the receipt corpus dir"),
         );
         let mut b = load_serve_route(&mut gpu, cap, codec);
         let guards = GuardSet::install(&mut b, &mut gpu);
-        install_owned_policy(&mut b, OwnedDecodePolicy::TryQualifiedGfx1100).expect("policy");
+        let policy = if halo {
+            OwnedDecodePolicy::TryQualifiedGfx1151
+        } else {
+            OwnedDecodePolicy::TryQualifiedGfx1100
+        };
+        install_owned_policy(&mut b, policy).expect("policy");
         ensure_decode_arena(&mut gpu, &mut b).expect("arena");
         let toks = tokens(cap + 16);
         // Prime the shared scratch to its prefill high-water and the stock body's modules; later growth
@@ -302,12 +408,13 @@ impl Cell {
             guards::GUARD * 2,
             lay.spec.slab_len
         );
-        let book: SharedBook = Rc::new(RefCell::new(Book::new()));
+        let book: SharedBook = Rc::new(RefCell::new(Book::new(halo)));
         let arms = C1Arms::new(&book);
         let mut cell = Cell {
             tag,
             cap,
             codec,
+            halo,
             gpu,
             b,
             lay,
@@ -321,6 +428,7 @@ impl Cell {
         cell.acc.cov = Cov::new(cell.lay.spec.n_visits);
         let header = json!({
             "cell": cell.tag, "cap": cap, "codec": format!("{codec:?}"),
+            "arch": arch_name(halo),
             "layout_digest": cell.lay.digest, "n_kv_planes": cell.lay.spec.kv.len(),
             "guarded_allocations": cell.guards.guards.len(), "guard_bytes_each_end": guards::GUARD,
             "guard_bytes_checked_per_verify": cell.guards.guard_bytes(),
@@ -358,6 +466,8 @@ impl Cell {
     /// Restore `s0`, run the arming steps (not evidence), restore again. R is armed for the key of position `r`
     /// (real tokens until the tape holds it), O for the key of position `o` (one owned step there).
     fn arm(&mut self, s0: &Snap, s: usize, r: Option<usize>, o: Option<usize>) {
+        // Halo has no tape to arm: R (the serving-state eager route) needs nothing.
+        let r = if self.halo { None } else { r };
         if r.is_none() && o.is_none() {
             return;
         }
@@ -376,6 +486,30 @@ impl Cell {
                 );
             }
             ensure_decode_arena(&mut self.gpu, &mut self.b).expect("arena");
+            if self.halo {
+                // Up to two O steps: an unwarmed bucket costs one extra (warm) token, a warmed one prepares on
+                // the first. The warm token is a bypass: it moves no owned counter and holds no program.
+                let mut owned = false;
+                for pos in q..q + 2 {
+                    let mut l = Vec::new();
+                    let ev = self.arms.get(ArmId::Owned).step(
+                        &mut self.b,
+                        &mut self.gpu,
+                        self.toks[pos],
+                        pos,
+                        &mut l,
+                    );
+                    if ev.route.starts_with("owned") {
+                        owned = true;
+                        break;
+                    }
+                }
+                assert!(
+                    owned,
+                    "could not arm O for the key of position {q} (no owned step within two tokens)"
+                );
+                continue;
+            }
             let key = hipfire_arch_inkling2::plan_decode_step(&self.b, &mut self.gpu, q)
                 .expect("plan at the arming position")
                 .key;
@@ -438,6 +572,38 @@ impl Cell {
     fn cmp(&mut self, what: &str, w: &Snap, g: &Snap, cl: &Classes, ws: &WriteSet) -> Value {
         let mut cov = Cov::new(self.lay.spec.n_visits);
         let r = compare_checked(&self.lay, w, g, cl, ws, &mut cov);
+        // Halo: a pair whose classes reach the frozen arena slab or the FA2 scratch compares scratch the closed
+        // body's substituted objects (route pair, flat hi/lo) may legitimately lay out differently from the
+        // frozen eager body's. Such a pair is recorded and failed at the end of the cell, so the state pairs
+        // (logits, KV, conv, host, read-only) and the plants of the same cell still run and report. Every
+        // other pair, and every gfx1100 pair, is a hard failure on the spot.
+        if self.halo && (cl.slab != SlabMode::Off || cl.fa2) {
+            let (rep, err) = match &r {
+                Ok(rep) => (Some(rep.clone()), None),
+                Err(e) => (None, Some(e.clone())),
+            };
+            let clean = rep.as_ref().is_some_and(|x| x.ok());
+            let j = match (&rep, &err) {
+                (Some(x), _) => x.json(),
+                (_, Some(e)) => json!({"error": e}),
+                _ => unreachable!("a result is Ok or Err"),
+            };
+            self.rec
+                .line(json!({"soft_pair": what, "clean": clean, "report": j}));
+            if !clean {
+                self.acc.soft.push(format!(
+                    "slab/FA2-strength pair {what}: {}",
+                    err.unwrap_or_else(|| format!(
+                        "{} differing values; first: {:?}",
+                        rep.as_ref().map_or(0, |x| x.total),
+                        rep.as_ref().map(|x| x.json())
+                    ))
+                ));
+            }
+            self.cov().merge(&cov);
+            self.acc.compares += 1;
+            return j;
+        }
         let rep = require(&mut self.rec, what, &r);
         self.cov().merge(&cov);
         self.acc.compares += 1;
@@ -461,7 +627,7 @@ impl Cell {
             }
         }
         for (i, ev) in o_evs.iter().enumerate() {
-            if ev.arm == ArmId::Owned {
+            if ev.arm == ArmId::Owned && ev.route.starts_with("owned") {
                 self.acc.owned_pos[k].insert(s + i);
             }
         }
@@ -496,24 +662,32 @@ impl Cell {
         // The load's first serving-state step is R's eager warm token (the owned program can only collect a
         // warmed load); O follows; the first R token after O finds no tape (`Recorded`), then `Replay`;
         // then both hot edges.
-        let plan: Plan = vec![
-            ArmId::ServedR,
-            ArmId::Owned,
-            ArmId::Owned,
-            ArmId::ServedR,
-            ArmId::ServedR,
-            ArmId::Owned,
-            ArmId::ServedR,
-        ];
-        let want = [
-            "eager(warm)",
-            "owned(prepare)",
-            "owned",
-            "eager+record",
-            "pm4-replay",
-            "owned",
-            "pm4-replay",
-        ];
+        let (plan, want): (Plan, Vec<&str>) = if self.halo {
+            // Halo: no tape. Position 3 is the load's first token, so it is the warm token of bucket 0; the
+            // owned program prepares on the next token; R is the serving-state eager route.
+            halo_cold_plan()
+        } else {
+            (
+                vec![
+                    ArmId::ServedR,
+                    ArmId::Owned,
+                    ArmId::Owned,
+                    ArmId::ServedR,
+                    ArmId::ServedR,
+                    ArmId::Owned,
+                    ArmId::ServedR,
+                ],
+                vec![
+                    "eager(warm)",
+                    "owned(prepare)",
+                    "owned",
+                    "eager+record",
+                    "pm4-replay",
+                    "owned",
+                    "pm4-replay",
+                ],
+            )
+        };
         let (snap, evs) = self.traj("cold", &plan, SEED_FR_A, &s0, (s, e), None, None, true);
         let got: Vec<&str> = evs.iter().map(|ev| ev.route).collect();
         assert_eq!(
@@ -529,15 +703,63 @@ impl Cell {
         );
         let r2 = self.pre("cold: sequence vs pre-state", &s0, &snap, &ws);
         let edges = edges_of("cold", s, &evs);
+        let note = if self.halo {
+            "Halo: O requires a warmed bucket, so the production sequence is O(frozen eager warm token) -> O(prepare) -> O -> R(serving-state eager) -> R -> O -> R"
+        } else {
+            "O requires a warmed load, so the production sequence is R(Warm) -> O -> (R tape absent) R(Recorded) -> R(Replay) -> O -> R"
+        };
         self.rec.line(json!({
             "section": "cold_edge", "chain": [s, e],
             "routes": evidence(&evs, s),
-            "note": "O requires a warmed load, so the production sequence is R(Warm) -> O -> (R tape absent) R(Recorded) -> R(Replay) -> O -> R",
+            "note": note,
             "edges": edges.iter().map(|x| json!([x.pos, format!("{:?}->{:?}", x.from, x.to), x.hot])).collect::<Vec<_>>(),
             "compare_e_vs_cold": r1, "pre_state": r2,
             "owned_counters": format!("{:?}", owned_stats(&self.b).map(|s| s.counters)),
             "serve_counts": format!("{:?}", serve_stats(&self.b).map(|s| s.counts)),
         }));
+    }
+
+    /// Halo: run the warm token of every bucket (one owned step at its first position, from a fresh prefix) so
+    /// that no compared trajectory meets a warm token (the first token of each bucket of a load is the owned
+    /// hook's frozen eager warm token, not an owned step). The cold edge already warmed bucket 0.
+    fn warm_all_buckets(&mut self) {
+        let buckets: Vec<(u32, u32)> = self
+            .b
+            .gpu_state
+            .as_ref()
+            .and_then(|gs| gs.decode_arena.as_ref())
+            .expect("decode arena")
+            .buckets()
+            .iter()
+            .map(|k| (k.lo, k.hi))
+            .collect();
+        self.book.borrow_mut().measuring = false;
+        for (i, &(lo, hi)) in buckets.iter().enumerate() {
+            if lo as usize >= self.cap || self.book.borrow().halo_warm.contains(&(lo, hi)) {
+                continue;
+            }
+            let pos = halo_warm_pos(lo as usize, hi as usize);
+            let _ = self.fresh_prefix(9100 + i as u64, pos);
+            let mut l = Vec::new();
+            let ev = self.arms.get(ArmId::Owned).step(
+                &mut self.b,
+                &mut self.gpu,
+                self.toks[pos],
+                pos,
+                &mut l,
+            );
+            assert_eq!(
+                ev.route, "eager(warm)",
+                "bucket [{lo}, {hi}]: the first token of the bucket must be its warm token"
+            );
+        }
+        self.book.borrow_mut().measuring = true;
+        for &(lo, hi) in &buckets {
+            assert!(
+                lo as usize >= self.cap || self.book.borrow().halo_warm.contains(&(lo, hi)),
+                "bucket [{lo}, {hi}] was not warmed"
+            );
+        }
     }
 
     // -------------------------------------------------------------------
@@ -604,12 +826,17 @@ impl Cell {
             ("E_a vs R_a", &e_a, &r_a, PAIR_STATE),
             ("E_b vs R_b", &e_b, &r_b, PAIR_STATE),
             ("E_a vs E_b", &e_a, &e_b, PAIR_STATE),
-            ("R_a vs R_b (named arena rows)", &r_a, &r_b, PAIR_SEEDS),
+            (
+                "R_a vs R_b (named arena rows)",
+                &r_a,
+                &r_b,
+                pair_class(self.halo, PAIR_SEEDS),
+            ),
             (
                 "F vs R_a (equal seed, full slab + FA2)",
                 &f,
                 &r_a,
-                PAIR_EQSEED,
+                pair_class(self.halo, PAIR_EQSEED),
             ),
             ("E_a vs O_a", &e_a, &o_a, PAIR_STATE),
             ("E_b vs O_b", &e_b, &o_b, PAIR_STATE),
@@ -624,16 +851,21 @@ impl Cell {
                 "R_b vs O_b (equal seed, full slab + FA2)",
                 &r_b,
                 &o_b,
-                PAIR_EQSEED,
+                pair_class(self.halo, PAIR_EQSEED),
             ),
             ("E_a vs M_a (alternating O,R)", &e_a, &m_a, PAIR_STATE),
             ("E_b vs M_b (alternating R,O)", &e_b, &m_b, PAIR_STATE),
-            ("M_a vs M_b (named arena rows)", &m_a, &m_b, PAIR_SEEDS),
+            (
+                "M_a vs M_b (named arena rows)",
+                &m_a,
+                &m_b,
+                pair_class(self.halo, PAIR_SEEDS),
+            ),
             (
                 "F vs M_a (equal seed, full slab + FA2)",
                 &f,
                 &m_a,
-                PAIR_EQSEED,
+                pair_class(self.halo, PAIR_EQSEED),
             ),
         ];
         for (name, w, g, cl) in pairs {
@@ -744,12 +976,17 @@ impl Cell {
         let pairs: Vec<(&str, &Snap, &Snap, Classes)> = vec![
             ("E_a vs H_a", &e_a, &h_a, PAIR_STATE),
             ("E_b vs H_b", &e_b, &h_b, PAIR_STATE),
-            ("H_a vs H_b (named arena rows)", &h_a, &h_b, PAIR_SEEDS),
+            (
+                "H_a vs H_b (named arena rows)",
+                &h_a,
+                &h_b,
+                pair_class(self.halo, PAIR_SEEDS),
+            ),
             (
                 "F vs H_a (equal seed, full slab + FA2)",
                 &f,
                 &h_a,
-                PAIR_EQSEED,
+                pair_class(self.halo, PAIR_EQSEED),
             ),
         ];
         for (name, w, g, cl) in pairs {
@@ -903,6 +1140,9 @@ impl Cell {
 
     fn run(mut self) {
         self.cold_chain();
+        if self.halo {
+            self.warm_all_buckets();
+        }
         let base = owned_stats(&self.b).expect("owned stats").counters;
         let chain_list = chains(self.cap);
         let mut last = None;
@@ -970,6 +1210,7 @@ impl Cell {
         let c = st.counters;
         let sv = serve_stats(&self.b).expect("serving state");
         let mut problems: Vec<String> = self.book.borrow().problems.clone();
+        problems.extend(self.acc.soft.iter().cloned());
         let cov = self.cov().clone();
         for k in [
             "logits",
@@ -1007,7 +1248,7 @@ impl Cell {
             for p in required_replay_positions(self.cap) {
                 if !set.contains(&p) {
                     problems.push(format!(
-                        "required position {p} never measured as Pm4Route::Replay in R run {k}"
+                        "required position {p} never measured as a hot R step (PM4 replay; the serving-state eager route on gfx1151) in R run {k}"
                     ));
                 }
             }
@@ -1096,14 +1337,29 @@ impl Cell {
                 problems.push("a serving-state arm measured nothing hot".into());
             }
         }
+        if self.halo {
+            let n = self.book.borrow().halo_warm.len() as u64;
+            if st.warm_steps != n {
+                problems.push(format!(
+                    "warm_steps {} != the {n} bucket warm token(s) the harness ran",
+                    st.warm_steps
+                ));
+            }
+        }
         for pl in &plants {
             if pl.get("ok").and_then(Value::as_bool) != Some(true) {
                 problems.push(format!("plant not caught with a clean control: {pl}"));
             }
         }
+        let warm_steps_json = if self.halo {
+            json!(st.warm_steps)
+        } else {
+            Value::Null
+        };
         let bk = self.book.borrow();
         let summary = json!({
             "summary": self.tag, "cap": self.cap, "codec": format!("{:?}", self.codec),
+            "arch": arch_name(self.halo), "warm_steps": warm_steps_json,
             "chains": self.acc.chains, "trajectories": self.acc.trajs, "compares": self.acc.compares,
             "flips_localised": self.acc.flips,
             "owned_counters": {"owned_steps": c.owned_steps, "g4_admitted_steps": c.g4_admitted_steps,
@@ -1152,7 +1408,7 @@ fn run_cell(codec: Inkling2KvCodec, cap: usize) {
 macro_rules! c1_cells {
     ($($name:ident: $codec:expr, $cap:expr;)*) => {$(
         #[test]
-        #[ignore = "needs the typed-XTS artifact, a receipt corpus and a gfx1100 card, PM4 opt-in, HIPFIRE_GRAPH unset"]
+        #[ignore = "needs the typed-XTS artifact, a receipt corpus and a gfx1100 or gfx1151 card (gfx1100: PM4 opt-in; gfx1151: HIPFIRE_REPLAY_BACKEND unset), HIPFIRE_GRAPH unset"]
         fn $name() { run_cell($codec, $cap); }
     )*};
 }
@@ -1169,6 +1425,12 @@ c1_cells! {
 /// Compile every module the owned program needs into the kernel cache (the corpus is built from it).
 fn prime(codec: Inkling2KvCodec) {
     let mut gpu = gpu_for_c1();
+    if is_halo(&gpu) {
+        eprintln!(
+            "m4b_c1 prime: nothing to prime on gfx1151 (the receipt corpus is a fixed directory)"
+        );
+        return;
+    }
     let mut b = load_serve_route(&mut gpu, 2053, codec);
     reset(&mut b, &mut gpu);
     let mut l = Vec::new();
@@ -1181,31 +1443,31 @@ fn prime(codec: Inkling2KvCodec) {
 }
 
 #[test]
-#[ignore = "needs the typed-XTS artifact on a gfx1100 card"]
+#[ignore = "needs the typed-XTS artifact on a gfx1100 or gfx1151 card"]
 fn m4b_c1_prime_f16() {
     prime(Inkling2KvCodec::F16);
 }
 
 #[test]
-#[ignore = "needs the typed-XTS artifact on a gfx1100 card"]
+#[ignore = "needs the typed-XTS artifact on a gfx1100 or gfx1151 card"]
 fn m4b_c1_prime_q8() {
     prime(Inkling2KvCodec::Q8);
 }
 
 #[test]
-#[ignore = "needs the typed-XTS artifact, a receipt corpus and a gfx1100 card"]
+#[ignore = "needs the typed-XTS artifact, a receipt corpus and a gfx1100 or gfx1151 card"]
 fn m4b_c1_discover_f16() {
     plants::discover(Inkling2KvCodec::F16);
 }
 
 #[test]
-#[ignore = "needs the typed-XTS artifact, a receipt corpus and a gfx1100 card"]
+#[ignore = "needs the typed-XTS artifact, a receipt corpus and a gfx1100 or gfx1151 card"]
 fn m4b_c1_discover_q8() {
     plants::discover(Inkling2KvCodec::Q8);
 }
 
 #[test]
-#[ignore = "needs the typed-XTS artifact, a receipt corpus and a gfx1100 card"]
+#[ignore = "needs the typed-XTS artifact, a receipt corpus and a gfx1100 or gfx1151 card (returns early on gfx1151)"]
 fn m4b_c1_sticky_decline_production() {
     sticky::run();
 }
@@ -1287,5 +1549,50 @@ mod cpu {
             "O prepared in the step: cold"
         );
         assert_eq!((e[2].pos, e[2].hot), (13, false), "R recorded: cold");
+    }
+
+    #[test]
+    fn halo_cold_plan_is_warm_prepare_hot_then_eager_r() {
+        let (plan, want) = halo_cold_plan();
+        assert_eq!(plan.len(), 7);
+        assert_eq!(plan.len(), want.len());
+        for (arm, route) in plan.iter().zip(&want) {
+            match arm {
+                ArmId::ServedR => assert_eq!(*route, "eager"),
+                ArmId::Owned => assert!(route.starts_with("owned") || *route == "eager(warm)"),
+                other => panic!("unexpected arm {other:?}"),
+            }
+        }
+        assert_eq!(
+            want[0], "eager(warm)",
+            "the load's first token is a warm token"
+        );
+        assert_eq!(want[1], "owned(prepare)", "the next token prepares");
+    }
+
+    #[test]
+    fn halo_warm_position_lies_in_its_bucket() {
+        // Key counts are `pos + 1`: `lo` has the count `lo + 1`, inside `[lo, hi]` whenever `hi > lo`.
+        assert_eq!(halo_warm_pos(1, 128), 1);
+        assert_eq!(halo_warm_pos(129, 192), 129);
+        assert_eq!(halo_warm_pos(8193, 8200), 8193);
+        // A one-count bucket: the position whose count is `lo`.
+        assert_eq!(halo_warm_pos(2050, 2050), 2049);
+        for (lo, hi) in [(1usize, 128usize), (129, 192), (2049, 2053), (4097, 4100)] {
+            let n = halo_warm_pos(lo, hi) + 1;
+            assert!((lo..=hi).contains(&n));
+        }
+    }
+
+    #[test]
+    fn pair_class_drops_the_slab_classes_on_halo_only() {
+        let x = pair_class(false, PAIR_EQSEED);
+        assert!(matches!(x.slab, SlabMode::Full) && x.fa2);
+        let h = pair_class(true, PAIR_EQSEED);
+        assert!(matches!(h.slab, SlabMode::Off) && !h.fa2);
+        assert!(matches!(
+            pair_class(false, PAIR_SEEDS).slab,
+            SlabMode::Named
+        ));
     }
 }
