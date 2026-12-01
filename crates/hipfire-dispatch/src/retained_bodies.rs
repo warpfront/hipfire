@@ -10,6 +10,7 @@ use crate::pipeline::sealed_moe::{
 };
 use rdna_compute::replay::{ReplayController, ShadowBodyRoute};
 use rdna_compute::retained_keys::RetainedKeys;
+pub use rdna_compute::retained_keys::RetainedStorageLayout;
 use rdna_compute::Gpu;
 use std::cell::Cell;
 
@@ -33,6 +34,7 @@ pub struct BodyReplay {
 /// Owns optional verify-body keys; the canonical row-one AR controller stays in `Gpu::replay`.
 pub struct RetainedBodies {
     verify: Option<RetainedKeys>,
+    record_serial: u64,
 }
 
 /// Route-identity key under which a retained tape latches the GDN recurrent slot.
@@ -45,7 +47,10 @@ const RECORDED_FORWARD_NOTE: &str = "the forward that recorded the tape ran on t
 
 impl RetainedBodies {
     pub fn new(verify: Option<RetainedKeys>) -> Self {
-        Self { verify }
+        Self {
+            verify,
+            record_serial: 0,
+        }
     }
 
     pub fn verify_armed(&self) -> bool {
@@ -56,12 +61,23 @@ impl RetainedBodies {
         self.verify.as_ref().is_some_and(RetainedKeys::active)
     }
 
+    /// Changes when a verify window pays to open a recording.
+    pub fn record_serial(&self) -> u64 {
+        self.record_serial
+    }
+
     /// Install a verify controller for this forward and park the row-one controller.
-    pub fn admit_verify(&mut self, gpu: &mut Gpu, key: BodyKey, position: usize) {
+    pub fn admit_verify(
+        &mut self,
+        gpu: &mut Gpu,
+        key: BodyKey,
+        position: usize,
+        layout: RetainedStorageLayout,
+    ) {
         let (Some(verify), Some(live_slot)) = (self.verify.as_mut(), key.live_slot) else {
             return;
         };
-        verify.admit(gpu, key.rows, live_slot, position);
+        verify.admit(gpu, key.rows, live_slot, position, layout);
     }
 
     /// Return an admitted verify key's controller to the key store.
@@ -76,20 +92,21 @@ impl RetainedBodies {
     /// # Safety
     /// The caller must stage every host input read by the retained tape, keep every
     /// captured allocation and pointee live in the same layout, and make `validate`
-    /// and `binding` prove the complete current model binding before replay.
-    pub unsafe fn try_replay<'a, E>(
-        &self,
+    /// and `bindings` prove the complete current model binding before replay.
+    pub unsafe fn try_replay<'a, E, I>(
+        &mut self,
         gpu: &mut Gpu,
         key: BodyKey,
         replay: BodyReplay,
         diagnostic_capture: &mut bool,
         quiescent: &Cell<bool>,
         invalid: impl Fn(String) -> E,
-        validate: impl FnOnce() -> Result<(), E>,
-        binding: impl Fn(u64) -> Option<&'a str>,
+        validate: impl Fn() -> Result<(), E>,
+        bindings: impl Fn() -> I,
     ) -> Result<bool, E>
     where
         E: From<hip_bridge::HipError>,
+        I: Iterator<Item = (u64, &'a str)>,
     {
         let verify = self.verify.as_ref().filter(|keys| keys.active());
         let gdn_slot = if gpu.replay.is_enabled() {
@@ -133,6 +150,9 @@ impl RetainedBodies {
                     );
                 }
                 RetainedBodyAction::Arm { diagnostic } => {
+                    if verify.is_some() {
+                        validate()?;
+                    }
                     *diagnostic_capture = diagnostic;
                     // Materialize the GDN counters before the retained window opens.
                     rdna_compute::tensor_ops::ensure_gdn_pair_counters(gpu)?;
@@ -141,6 +161,14 @@ impl RetainedBodies {
                         .map_err(|reason| invalid(reason.to_owned()))?;
                     if let Some(slot) = gdn_slot.as_deref() {
                         if gpu.replay.is_recording() {
+                            if verify.is_some() {
+                                self.record_serial = self.record_serial.wrapping_add(1);
+                                for (key, identity) in bindings() {
+                                    gpu.replay
+                                        .note_route_identity(key, identity)
+                                        .map_err(&invalid)?;
+                                }
+                            }
                             gpu.replay
                                 .note_route_identity(QWEN4_GDN_SLOT_IDENTITY_KEY, slot)
                                 .map_err(&invalid)?;
@@ -174,7 +202,9 @@ impl RetainedBodies {
                 if identity_key == QWEN4_GDN_SLOT_IDENTITY_KEY {
                     return gdn_slot.as_deref();
                 }
-                binding(identity_key)
+                bindings()
+                    .find(|(key, _)| *key == identity_key)
+                    .map(|(_, identity)| identity)
             }) {
                 gpu.replay
                     .poison(format!("Qwen4 retained route binding changed: {reason}"));

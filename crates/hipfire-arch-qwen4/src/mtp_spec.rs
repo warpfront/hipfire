@@ -4205,6 +4205,8 @@ struct FloorPending {
     k: usize,
     /// The drafter's first batched window at this drafted depth.
     first_use: bool,
+    /// This verify opened a retained-body recording.
+    recorded: bool,
 }
 
 /// What [`Qwen4MtpDrafter::ngram_hit`] decided for one window that had a pool
@@ -6756,6 +6758,8 @@ impl Qwen4MtpDrafter {
     /// binds, `HIPFIRE_MODULE_LOAD_AUDIT`) and would otherwise price its
     /// depth out for the whole request; a later first use of a row count
     /// binds five row-specialised symbols (~0-2 ms).
+    /// A verify that opens a retained-body recording is also observed
+    /// unpriced because setup time cannot price steady-state replays.
     fn finish_floor_window(
         &mut self,
         bypass: bool,
@@ -6763,6 +6767,7 @@ impl Qwen4MtpDrafter {
         window: WindowStats,
         k: usize,
         start: Instant,
+        recorded: bool,
     ) {
         self.stats.mtp_windows += 1;
         let first_use = route == NativeWindow::Batched && {
@@ -6782,6 +6787,7 @@ impl Qwen4MtpDrafter {
             window,
             k,
             first_use,
+            recorded,
         });
     }
 
@@ -6798,7 +6804,11 @@ impl Qwen4MtpDrafter {
         let Some(pending) = self.floor_pending.take() else {
             return;
         };
-        let priced_us = if pending.first_use { f32::NAN } else { us };
+        let priced_us = if pending.first_use || pending.recorded {
+            f32::NAN
+        } else {
+            us
+        };
         self.floor.observe_window(
             pending.route,
             pending.window,
@@ -6809,6 +6819,7 @@ impl Qwen4MtpDrafter {
         if floor_trace_enabled() {
             let event = match pending.route {
                 NativeWindow::Interleaved => "native_interleaved",
+                NativeWindow::Batched if pending.recorded => "native_batched_record",
                 NativeWindow::Batched if pending.first_use => "native_batched_first_use",
                 NativeWindow::Batched => "native_batched",
             };
@@ -6839,7 +6850,7 @@ impl Qwen4MtpDrafter {
         k: usize,
     ) {
         let stats = WindowStats::of(window, window.drafts_generated);
-        self.finish_floor_window(bypass, route, stats, k, Instant::now());
+        self.finish_floor_window(bypass, route, stats, k, Instant::now(), false);
         self.price_floor_window(us);
     }
 
@@ -9168,6 +9179,7 @@ impl Qwen4MtpDrafter {
                 stats,
                 k,
                 window_start,
+                false,
             );
             return Ok(window);
         }
@@ -9224,6 +9236,7 @@ impl Qwen4MtpDrafter {
         let mut accepted_drafts = 0usize;
         let mut drafts_verified = 0usize;
         let mut emitted_len = 0usize;
+        let mut verify_recorded = false;
         let mut sampled = self.sampled.take();
         let result = (|| -> Result<NativeOutcome, String> {
             if self.derived_margins_active() {
@@ -9291,6 +9304,8 @@ impl Qwen4MtpDrafter {
                 }
                 margins.push(margin);
                 drafts.push(input);
+                known.push(input);
+                Self::bundle(target)?.warm_ple_rows(&known);
                 let drafted = drafts.len();
                 // The actual head-step margin is causal evidence the moment it
                 // is read: store it before any prune or re-solve, so the lab
@@ -9309,10 +9324,6 @@ impl Qwen4MtpDrafter {
                 }
                 if self.derived_loop_active() && !self.derived_resolve(drafted) {
                     break;
-                }
-                if index + 1 < k_max {
-                    known.push(input);
-                    Self::bundle(target)?.warm_ple_rows(&known);
                 }
             }
             let k = drafts.len();
@@ -9336,6 +9347,10 @@ impl Qwen4MtpDrafter {
                 .scratch
                 .as_mut()
                 .ok_or_else(|| "Qwen4 native MTP verify scratch is not allocated".to_string())?;
+            let verify_serial_before = picks
+                .execution
+                .as_ref()
+                .map_or(0, |forward| forward.retained_record_serial());
             let mut target_picks = if skip_picks {
                 // Resident acceptance reads this window's logits on the
                 // device: no argmax pick is downloaded or consulted.
@@ -9355,6 +9370,11 @@ impl Qwen4MtpDrafter {
                 }
                 target_picks
             };
+            verify_recorded = picks
+                .execution
+                .as_ref()
+                .map_or(0, |forward| forward.retained_record_serial())
+                != verify_serial_before;
             // `accept`: the target-row work (penalty prepass, row downloads,
             // host distributions) apart from the verify forward.
             timers.mark(ops.gpu()?, "accept");
@@ -9497,7 +9517,14 @@ impl Qwen4MtpDrafter {
                 k_max
             };
             let stats = WindowStats::of(window, cap);
-            self.finish_floor_window(!floor_active, NativeWindow::Batched, stats, k, window_start);
+            self.finish_floor_window(
+                !floor_active,
+                NativeWindow::Batched,
+                stats,
+                k,
+                window_start,
+                verify_recorded,
+            );
         }
         if timers.enabled() {
             let window_us = synced_wall_us(ops.gpu()?, window_start);
@@ -13428,6 +13455,18 @@ mod tests {
         assert_eq!(drafter.floor.diagnostics().batched[3], (0.0, 0.0));
         assert_eq!(drafter.floor.diagnostics().fit, [0.0; 5]);
         assert_eq!(drafter.floor.diagnostics().probes, 1);
+        let recorded = window(3, 3);
+        drafter.finish_floor_window(
+            false,
+            NativeWindow::Batched,
+            WindowStats::of(&recorded, 3),
+            7,
+            Instant::now(),
+            true,
+        );
+        drafter.price_floor_window(60_000.0);
+        assert_eq!(drafter.floor.diagnostics().batched[3], (0.0, 0.0));
+        assert_eq!(drafter.floor.diagnostics().probes, 2);
         drafter.floor_observe_native(false, NativeWindow::Batched, &window(3, 3), 75_000.0, 7);
         assert_eq!(drafter.floor.diagnostics().batched[3], (75_000.0, 1.0));
         drafter.floor_observe_native(false, NativeWindow::Interleaved, &window(1, 2), 40_000.0, 7);
