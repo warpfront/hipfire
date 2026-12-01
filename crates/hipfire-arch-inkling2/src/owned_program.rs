@@ -1534,6 +1534,52 @@ mod tests {
         }
     }
 
+    /// The route-prod AWQ scale-pointer table (`scale_ptrs[e]`, kernarg +16 bound +48 of the split route
+    /// pair, 8-byte entries): sealed from the loader's matrix rows only after the live read equals them, and
+    /// a swap between two legal rows, a row one over, or a row outside the probed allocation is refused.
+    #[test]
+    fn an_awq_table_swap_is_refused_and_a_clean_table_seals() {
+        let matrix = TableTarget {
+            start: SLAB + 0x2000,
+            len: 256,
+        };
+        let et = awq_table("gu awq", table_binding(), matrix, 4, 64).expect("expected");
+        let seal = |live: &[u8]| {
+            let registry = SealedTableRegistry::new();
+            seal_expected_table(&registry, table_binding(), 4, &et, &dev(live))?;
+            Ok::<usize, String>(registry.len())
+        };
+        // Control: the live table equals the loader's rows.
+        assert_eq!(seal(&et.bytes), Ok(1));
+        // Two legal rows swapped in the live table.
+        let mut live = et.bytes.clone();
+        let (a, b) = (live[0..8].to_vec(), live[8..16].to_vec());
+        live[0..8].copy_from_slice(&b);
+        live[8..16].copy_from_slice(&a);
+        let e = seal(&live).expect_err("swapped rows");
+        assert!(e.starts_with(WEIGHT_TABLES) && e.contains("entry 0"), "{e}");
+        // An entry one row over (names the next row's start as its own).
+        let mut live = et.bytes.clone();
+        live[16..24].copy_from_slice(&(matrix.start + 3 * 64).to_le_bytes());
+        let e = seal(&live).expect_err("one row over");
+        assert!(e.contains("entry 2"), "{e}");
+        // A foreign AWQ matrix (another layer's table) is not this table.
+        let mut live = et.bytes.clone();
+        live[24..32].copy_from_slice(&(SLAB + 0x8000).to_le_bytes());
+        assert!(seal(&live).is_err());
+        // A matrix whose last row ends outside its probed allocation is refused when sealing.
+        let far = TableTarget {
+            start: SLAB + SLAB_BYTES - 224,
+            len: 256,
+        };
+        let et = awq_table("dn awq", table_binding(), far, 4, 64).expect("expected");
+        let registry = SealedTableRegistry::new();
+        let e = seal_expected_table(&registry, table_binding(), 4, &et, &dev(&et.bytes))
+            .expect_err("outside");
+        assert!(e.contains("outside"), "{e}");
+        assert!(registry.is_empty());
+    }
+
     #[test]
     fn a_table_entry_swapped_between_two_legal_experts_is_refused() {
         let et = expert(&owners()).expect("expected");

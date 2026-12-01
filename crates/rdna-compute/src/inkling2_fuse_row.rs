@@ -24,7 +24,7 @@
 //!   (`ink_pf_rotate_awq_slots`) quantized into the A8 MMQ sidecar
 //!   (`quantize_int8_mmq_ds128`) the grouped gate/up GEMM reads.
 //! * [`INKLING2_FZ_ROUTE_TOPK_OWN`] + [`INKLING2_FZ_ROUTE_PROD_OWN`]
-//!   ([`Gpu::inkling2_fz_route_row_owned`], gfx1100 and gfx1201): the same routing as two
+//!   ([`Gpu::inkling2_fz_route_row_owned`], gfx1100 and gfx1201, and exact gfx1151): the same routing as two
 //!   separately named launches so the AWQ-table reads of the producer are a
 //!   certifiable sealed-table access (expert id by scalar load, bound
 //!   `n_experts`); only the owned whole-step program launches them.
@@ -389,7 +389,7 @@ fn fz_gemv_segs_kernarg(
     b
 }
 
-/// Module of the exact-object gfx1100 owned route-row pair ([`Gpu::inkling2_fz_route_row_owned`]).
+/// Module of the exact-object owned route-row pair ([`Gpu::inkling2_fz_route_row_owned`]).
 pub const INKLING2_FUSE_ROW_ROUTE_OWN_MODULE: &str = "inkling2_fuse_row_route_own_gfx11";
 
 /// Owned route row, launch 1 of 2: sigmoid + bias top-k, renormalized weights, scatter tables.
@@ -398,7 +398,7 @@ pub const INKLING2_FZ_ROUTE_TOPK_OWN: &str = "inkling2_fz_route_topk_own_gfx11";
 /// Owned route row, launch 2 of 2: per-slot AWQ + FWHT producer quantized into the A8 sidecar.
 pub const INKLING2_FZ_ROUTE_PROD_OWN: &str = "inkling2_fz_route_prod_own_gfx11";
 
-/// HIP source of the owned route-row pair (gfx1100). The incumbent
+/// HIP source of the owned route-row pair (exact gfx1100 and gfx1151). The incumbent
 /// [`INKLING2_FZ_ROUTE_ROW`] is one launch whose phase 3 takes the chosen expert ids from LDS;
 /// railgun-cert's sealed-table analysis only accepts a table index that is a scalar load
 /// (`s_load_b32`) or a kernarg scalar, so that kernel's AWQ-table reads stay `Unknown`. Here the

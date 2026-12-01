@@ -193,6 +193,7 @@ impl OwnedSubstSet {
             | (1 << Subst::Hilo as u8)
             | (1 << Subst::AttnPartial as u8)
             | (1 << Subst::AttnPost as u8)
+            | (1 << Subst::RouteRow as u8)
             | (1 << Subst::Sink as u8)
             | (1 << Subst::Segs as u8)
             | (1 << Subst::Experts as u8),
@@ -393,6 +394,16 @@ pub const HALO_HIPCC_OBJECTS: &[HipccObject] = &[
         module: expert_m1::MODULE,
         src: expert_m1::SRC,
         symbol: expert_m1::SYMBOL_DOWN,
+    },
+    HipccObject {
+        module: INKLING2_FUSE_ROW_ROUTE_OWN_MODULE,
+        src: INKLING2_FUSE_ROW_ROUTE_OWN_GFX11_HIP_SRC,
+        symbol: INKLING2_FZ_ROUTE_TOPK_OWN,
+    },
+    HipccObject {
+        module: INKLING2_FUSE_ROW_ROUTE_OWN_MODULE,
+        src: INKLING2_FUSE_ROW_ROUTE_OWN_GFX11_HIP_SRC,
+        symbol: INKLING2_FZ_ROUTE_PROD_OWN,
     },
 ];
 
@@ -1150,6 +1161,47 @@ mod tests {
         }
         assert!(OwnedSubstSet::HALO.contains(Subst::Hilo));
         assert_eq!(OwnedSubstSet::M4B.raw() & HALO_TAG, 0);
+    }
+
+    #[test]
+    fn halo_substitutes_the_route_row_pair_with_the_shared_object() {
+        // The seam, and the two hipcc symbols of the split pair (one module, one source: the exact
+        // object the XTX program loads, built for gfx1151 by the Halo toolchain).
+        assert!(OwnedSubstSet::HALO.contains(Subst::RouteRow));
+        assert!(OwnedArch::admit_scope(
+            Some(OwnedArch::Gfx1151),
+            "gfx1151",
+            OwnedSubstSet::HALO
+        )
+        .is_ok());
+        let pair: Vec<&str> = HALO_HIPCC_OBJECTS
+            .iter()
+            .filter(|o| o.module == INKLING2_FUSE_ROW_ROUTE_OWN_MODULE)
+            .map(|o| o.symbol)
+            .collect();
+        assert_eq!(
+            pair,
+            [INKLING2_FZ_ROUTE_TOPK_OWN, INKLING2_FZ_ROUTE_PROD_OWN]
+        );
+        for o in HALO_HIPCC_OBJECTS
+            .iter()
+            .filter(|o| o.module == INKLING2_FUSE_ROW_ROUTE_OWN_MODULE)
+        {
+            assert!(o.src == INKLING2_FUSE_ROW_ROUTE_OWN_GFX11_HIP_SRC);
+            assert!(is_halo_owned_object(o.symbol, None), "{}", o.symbol);
+            assert!(OwnedArch::Gfx1151.is_owned_object(o.symbol, None));
+        }
+        // The incumbent fused route row is not an owned object.
+        assert!(!is_halo_owned_object("inkling2_fz_route_row_f32", None));
+        assert!(!OwnedArch::Gfx1151.is_owned_object("inkling2_fz_route_row_f32", None));
+        // The XTX set still carries the pair and is refused on Halo.
+        assert!(OwnedSubstSet::M4B.contains(Subst::RouteRow));
+        assert!(OwnedArch::admit_scope(
+            Some(OwnedArch::Gfx1151),
+            "gfx1151",
+            OwnedSubstSet::M4B
+        )
+        .is_err());
     }
 
     #[test]
