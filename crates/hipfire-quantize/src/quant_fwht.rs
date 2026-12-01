@@ -791,12 +791,11 @@ fn quantize_mq5g256v2_impl(
         for h in 0..2 {
             let off = h * 128;
             if symmetric {
-                let (sc_bits, z_bits) =
-                    hipfire_quantize::mq_symmetric::quantize_symmetric_half(
-                        &group[off..off + 128],
-                        31,
-                        &mut q[off..off + 128],
-                    );
+                let (sc_bits, z_bits) = hipfire_quantize::mq_symmetric::quantize_symmetric_half(
+                    &group[off..off + 128],
+                    31,
+                    &mut q[off..off + 128],
+                );
                 scales[h] = sc_bits;
                 zeros[h] = z_bits;
                 sts[h] = f16_to_f32(sc_bits);
@@ -2307,12 +2306,13 @@ mod tests {
         assert_eq!(MQ5V2_GROUP_BYTES, 168);
         for (g, group) in blob.chunks_exact(MQ5V2_GROUP_BYTES).enumerate() {
             for half in 0..2 {
-                let d_bits =
-                    u16::from_le_bytes([group[4 * half], group[4 * half + 1]]);
-                let z_bits =
-                    u16::from_le_bytes([group[4 * half + 2], group[4 * half + 3]]);
+                let d_bits = u16::from_le_bytes([group[4 * half], group[4 * half + 1]]);
+                let z_bits = u16::from_le_bytes([group[4 * half + 2], group[4 * half + 3]]);
                 let d = f16_to_f32(d_bits);
-                assert!(d_bits & 0x8000 == 0 && d.is_finite(), "g={g} h={half}: d must be >= +0 finite");
+                assert!(
+                    d_bits & 0x8000 == 0 && d.is_finite(),
+                    "g={g} h={half}: d must be >= +0 finite"
+                );
                 assert_eq!(
                     z_bits,
                     f32_to_f16(-16.0 * d),

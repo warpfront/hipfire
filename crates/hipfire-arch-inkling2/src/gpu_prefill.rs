@@ -95,31 +95,6 @@ pub use window::{
     forward_window_rows, forward_window_rows_traced, WindowHead, WindowJournal, WindowSites,
 };
 
-/// Whether the UNMEASURED qt48 grouped A8 core takes the expert stage
-/// (`HIPFIRE_INKLING2_QT48_GROUPED=1`, default off). The kernel, its entry
-/// selector and the admission have no on-hardware proof yet: the default keeps
-/// the F16-control slow rung byte-identical, and the opt-in is a bench-only
-/// lever for the GPU owner (never enable in a served receipt). The twin runs
-/// on gfx1201 and gfx1100 (gfx1151 stays on the slow path — unprovable on
-/// this box). The F16-control route regimen is unchanged under the opt-in
-/// (routes stay F16/F16; only the expert GEMM at the end of the F32-producer
-/// path switches to the A8 core).
-// shortcut: unmeasured kernel + safe-default selector, remove the gate when the node sweep re-pins entries and the KLD re-pin lands.
-static QT48_GROUPED_OPT_IN: LazyLock<bool> =
-    LazyLock::new(|| std::env::var("HIPFIRE_INKLING2_QT48_GROUPED").as_deref() == Ok("1"));
-
-/// Whether the UNMEASURED qt49 grouped A8 core takes the expert stage
-/// (`HIPFIRE_INKLING2_QT49_GROUPED=1`, default off). Same contract as the
-/// qt48 twin: the kernel, its entry selector and the admission have no
-/// on-hardware proof yet; the default keeps the F16-control slow rung
-/// byte-identical, and the opt-in is a bench-only lever for the GPU owner
-/// (never enable in a served receipt). The F16-control route regimen is
-/// unchanged under the opt-in (routes stay F16/F16; only the expert GEMM at
-/// the end of the F32-producer path switches to the A8 core).
-// shortcut: unmeasured kernel + safe-default selector, remove the gate when the node sweep re-pins entries and the KLD re-pin lands.
-static QT49_GROUPED_OPT_IN: LazyLock<bool> =
-    LazyLock::new(|| std::env::var("HIPFIRE_INKLING2_QT49_GROUPED").as_deref() == Ok("1"));
-
 /// Renormalization epsilon of the sigmoid + bias router.
 const INKLING2_ROUTE_EPS: f32 = 1e-20;
 
@@ -3631,8 +3606,10 @@ fn slow_prefill_gemv_slots(
         "slow prefill experts route ids",
     )?;
     for (r, id) in bytes
-        .chunks_exact(4)
-        .map(|c| i32::from_ne_bytes(c.try_into().unwrap()))
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|c| i32::from_ne_bytes(*c))
         .enumerate()
     {
         if id < 0 {
@@ -3754,22 +3731,22 @@ fn experts_rows(
     let slow_body = layer.experts.first().is_some_and(|x| {
         x.gate_up.gpu_dtype == DType::MQ5G256V2 || x.gate_up.gpu_dtype == DType::MQ3G256V2
     });
-    let qt48_grouped = *QT48_GROUPED_OPT_IN
-        && layer.experts.first().is_some_and(|x| {
-            x.gate_up.gpu_dtype == DType::MQ5G256V2
-        })
+    let qt48_grouped = gpu.flags.inkling2_qt48_grouped
+        && layer
+            .experts
+            .first()
+            .is_some_and(|x| x.gate_up.gpu_dtype == DType::MQ5G256V2)
         && c.gw.xts_routes.as_ref().is_some_and(|cap| {
             cap.body_qt == 48 && cap.n_layers > 0 && cap.expert_symmetric_layers == cap.n_layers
         })
         && (gpu.arch_caps.is_gfx1201() || gpu.arch_caps.is_gfx1100());
-    let qt49_grouped = *QT49_GROUPED_OPT_IN
-        && layer.experts.first().is_some_and(|x| {
-            x.gate_up.gpu_dtype == DType::MQ3G256V2
-        })
+    let qt49_grouped = gpu.flags.inkling2_qt49_grouped
+        && layer
+            .experts
+            .first()
+            .is_some_and(|x| x.gate_up.gpu_dtype == DType::MQ3G256V2)
         && c.gw.xts_routes.as_ref().is_some_and(|cap| {
-            cap.qt49_prefill_core_admitted(
-                gpu.arch_caps.is_gfx1201() || gpu.arch_caps.is_gfx1100(),
-            )
+            cap.qt49_prefill_core_admitted(gpu.arch_caps.is_gfx1201() || gpu.arch_caps.is_gfx1100())
         });
     let route_row = n == 1
         && c.mode.grouped
@@ -4508,9 +4485,8 @@ fn drive_block(
         for &tok in ids {
             rows.extend_from_slice(&gw.embed_packed.row_f32(tok)?);
         }
-        let bytes: &[u8] = unsafe {
-            std::slice::from_raw_parts(rows.as_ptr() as *const u8, rows.len() * 4)
-        };
+        let bytes: &[u8] =
+            unsafe { std::slice::from_raw_parts(rows.as_ptr() as *const u8, rows.len() * 4) };
         hip(gpu.memcpy_htod_auto(&emb.buf, bytes), "slow embed upload")?;
     } else {
         let mut packed = Vec::new();

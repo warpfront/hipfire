@@ -591,7 +591,15 @@ pub(crate) fn xts_expert_stage(
     .map_err(|e2| format!("inkling2 gpu fwd: xts producer: {e2:?}"))?;
     let gu = at(gpu, tmp, &[k_top, 2 * inter], "xts_gate_up")?;
     if slow_body {
-        slow_moe_gemv_slots(gpu, experts, true, &tmp[topk_idx], &tmp[rows], &tmp[gu], k_top)?;
+        slow_moe_gemv_slots(
+            gpu,
+            experts,
+            true,
+            &tmp[topk_idx],
+            &tmp[rows],
+            &tmp[gu],
+            k_top,
+        )?;
     } else {
         run_uniform_moe_down_expanded(
             gpu,
@@ -639,7 +647,15 @@ pub(crate) fn xts_expert_stage(
         .map_err(|e2| format!("inkling2 gpu fwd: xts act rotate: {e2:?}"))?;
     let down_exp = at(gpu, tmp, &[k_top, e], "xts_down_exp")?;
     if slow_body {
-        slow_moe_gemv_slots(gpu, experts, false, &tmp[topk_idx], &tmp[rot], &tmp[down_exp], k_top)?;
+        slow_moe_gemv_slots(
+            gpu,
+            experts,
+            false,
+            &tmp[topk_idx],
+            &tmp[rot],
+            &tmp[down_exp],
+            k_top,
+        )?;
     } else {
         run_uniform_moe_down_expanded(
             gpu,
@@ -691,15 +707,20 @@ fn slow_moe_gemv_slots(
         "slow experts route ids",
     )?;
     for (r, id) in bytes
-        .chunks_exact(4)
-        .map(|c| i32::from_ne_bytes(c.try_into().unwrap()))
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|c| i32::from_ne_bytes(*c))
         .enumerate()
     {
         if id < 0 {
             continue;
         }
         let ex = experts.get(id as usize).ok_or_else(|| {
-            format!("inkling2 gpu fwd: slow experts: route id {id} outside {} experts", experts.len())
+            format!(
+                "inkling2 gpu fwd: slow experts: route id {id} outside {} experts",
+                experts.len()
+            )
         })?;
         let w = if gate_up { &ex.gate_up } else { &ex.down };
         if w.gpu_dtype != DType::MQ5G256V2 && w.gpu_dtype != DType::MQ3G256V2 {

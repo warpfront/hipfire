@@ -75,6 +75,20 @@ pub struct FeatureFlags {
     /// `HIPFIRE_GFX11_A8_PREFILL`); opt-in, default off. Takes precedence over
     /// the IU4 W4A4 projections wherever it is admitted.
     pub gfx11_a8_prefill: bool,
+    /// Inkling-2-Mini UNMEASURED qt48 grouped A8 expert core
+    /// (`HIPFIRE_INKLING2_QT48_GROUPED`); opt-in, default off. The kernel,
+    /// its entry selector and the admission have no on-hardware proof yet:
+    /// the default keeps the F16-control slow rung byte-identical, and the
+    /// opt-in is a bench-only lever for the GPU owner (never enable in a
+    /// served receipt). The twin runs on gfx1201 and gfx1100 (gfx1151 stays
+    /// on the slow path — unprovable on this box).
+    // shortcut: unmeasured kernel + safe-default selector, remove the gate when the node sweep re-pins entries and the KLD re-pin lands.
+    pub inkling2_qt48_grouped: bool,
+    /// Inkling-2-Mini UNMEASURED qt49 grouped A8 expert core
+    /// (`HIPFIRE_INKLING2_QT49_GROUPED`); opt-in, default off. Same contract
+    /// as [`Self::inkling2_qt48_grouped`] at the qt49 width.
+    // shortcut: unmeasured kernel + safe-default selector, remove the gate when the node sweep re-pins entries and the KLD re-pin lands.
+    pub inkling2_qt49_grouped: bool,
     /// lloyd-V FA2 Q16 + warp-specialized FILL for gfx11 KMODE4/VMODE4
     /// (`kernel.fa2_lloydv_q16`, `HIPFIRE_FA2_LLOYDV_Q16`); opt-in, default
     /// off. Restores the pre-split perf arms without touching the default
@@ -1205,6 +1219,8 @@ impl FeatureFlags {
             pm_decode: parse_bool("HIPFIRE_PM_DECODE").unwrap_or(arch == "gfx1201"),
             a8_prefill: parse_bool("HIPFIRE_A8_PREFILL").unwrap_or(false),
             gfx11_a8_prefill: parse_bool("HIPFIRE_GFX11_A8_PREFILL").unwrap_or(false),
+            inkling2_qt48_grouped: parse_bool("HIPFIRE_INKLING2_QT48_GROUPED").unwrap_or(false),
+            inkling2_qt49_grouped: parse_bool("HIPFIRE_INKLING2_QT49_GROUPED").unwrap_or(false),
             fa2_lloydv_q16: parse_bool("HIPFIRE_FA2_LLOYDV_Q16").unwrap_or(false),
             qwen4_gdn_conv_qknorm: parse_bool("HIPFIRE_QWEN4_GDN_CONV_QKNORM")
                 .unwrap_or(halo_hyper_default),
@@ -2281,6 +2297,8 @@ impl FeatureFlags {
             pm_decode: false,
             a8_prefill: false,
             gfx11_a8_prefill: false,
+            inkling2_qt48_grouped: false,
+            inkling2_qt49_grouped: false,
             fa2_lloydv_q16: false,
             qwen4_gdn_conv_qknorm: false,
             qwen4_gdn_q8_inline: false,

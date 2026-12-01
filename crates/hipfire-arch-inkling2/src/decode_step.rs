@@ -1304,9 +1304,8 @@ fn body(
                 row.len()
             ));
         }
-        let bytes: &[u8] = unsafe {
-            std::slice::from_raw_parts(row.as_ptr() as *const u8, row.len() * 4)
-        };
+        let bytes: &[u8] =
+            unsafe { std::slice::from_raw_parts(row.as_ptr() as *const u8, row.len() * 4) };
         hip(
             "slow embed upload",
             gpu.memcpy_htod_auto(&arena.emb.buf, bytes),

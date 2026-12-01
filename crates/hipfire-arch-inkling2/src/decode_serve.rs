@@ -1046,8 +1046,7 @@ pub fn admit_row(bundle: &Inkling2Bundle, gpu: &Gpu) -> Result<(), String> {
         .and_then(|w| w.xts_routes.as_ref())
         .is_some_and(|cap| {
             (cap.body_qt == 48 && !cap.qt48_decode_core_admitted(gpu.arch_caps.is_gfx1100()))
-                || (cap.body_qt == 49
-                    && !cap.qt49_decode_core_admitted(gpu.arch_caps.is_gfx1100()))
+                || (cap.body_qt == 49 && !cap.qt49_decode_core_admitted(gpu.arch_caps.is_gfx1100()))
         });
     if slow_body {
         let qt = bundle

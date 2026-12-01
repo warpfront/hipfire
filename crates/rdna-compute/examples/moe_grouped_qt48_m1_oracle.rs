@@ -82,7 +82,7 @@ fn f16_to_f32(h: u16) -> f32 {
     let man = (h & 0x3ff) as u32;
     let bits = if exp == 0 {
         if man == 0 {
-            (sign << 31) as u32
+            sign << 31
         } else {
             let mut e = exp;
             let mut m = man;
@@ -91,12 +91,12 @@ fn f16_to_f32(h: u16) -> f32 {
                 e -= 1;
             }
             m &= 0x3ff;
-            ((sign << 31) | (((e + 127) as u32) << 23) | (m << 13)) as u32
+            (sign << 31) | (((e + 127) as u32) << 23) | (m << 13)
         }
     } else if exp == 31 {
-        ((sign << 31) | (0xff << 23) | (man << 13)) as u32
+        (sign << 31) | (0xff << 23) | (man << 13)
     } else {
-        ((sign << 31) | (((exp + 127 - 15) as u32) << 23) | (man << 13)) as u32
+        (sign << 31) | (((exp + 127 - 15) as u32) << 23) | (man << 13)
     };
     f32::from_bits(bits)
 }
@@ -117,7 +117,7 @@ fn build_qt48(rows: usize, k: usize, rng: &mut Rng) -> Vec<u8> {
             // 8 codes per five-byte group, uniform 0..32.
             let mut acc: u64 = 0;
             for i in 0..8 {
-                acc |= (rng.next() as u64 & 31) << (5 * i);
+                acc |= (rng.next() & 31) << (5 * i);
             }
             out[o + 8 + 5 * t..o + 8 + 5 * t + 5].copy_from_slice(&[
                 (acc & 0xff) as u8,
@@ -159,8 +159,10 @@ fn i32s(v: &[i32]) -> Vec<u8> {
 fn dl_i32(gpu: &Gpu, t: &rdna_compute::GpuTensor) -> Vec<i32> {
     gpu.download_raw_bytes(t)
         .unwrap()
-        .chunks_exact(4)
-        .map(|c| i32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|c| i32::from_le_bytes(*c))
         .collect()
 }
 
@@ -172,7 +174,13 @@ fn pair_order(i: usize) -> usize {
 
 /// One five-byte group -> the 8 UNSIGNED codes (0..31).
 fn expand_5(b: &[u8]) -> [u32; 8] {
-    let (b0, b1, b2, b3, b4) = (b[0] as u32, b[1] as u32, b[2] as u32, b[3] as u32, b[4] as u32);
+    let (b0, b1, b2, b3, b4) = (
+        b[0] as u32,
+        b[1] as u32,
+        b[2] as u32,
+        b[3] as u32,
+        b[4] as u32,
+    );
     [
         b0 & 0x1f,
         ((b0 >> 5) & 0x07) | ((b1 & 0x03) << 3),
@@ -242,7 +250,10 @@ fn main() {
     let tiles = dl_i32(&gpu, &tiles_t);
     let offs = dl_i32(&gpu, &offsets);
     let m_total = offs[e_n] as usize;
-    assert_eq!(m_total, bound, "decode tuple must fill all 8 tiles (got {m_total})");
+    assert_eq!(
+        m_total, bound,
+        "decode tuple must fill all 8 tiles (got {m_total})"
+    );
 
     // Two weight sets (> the 96 MB LLC so every timed call streams).
     let mut wrng = Rng(0x1234_5678_9abc_def1);
@@ -255,9 +266,9 @@ fn main() {
         for p in 0..2 {
             let k = projs[p].2;
             let g = build_qt48(m, k, &mut wrng);
-            for set in 0..NSET {
+            for slot in wp[p].iter_mut() {
                 let t = gpu.upload_raw(&g, &[g.len()]).unwrap();
-                wp[p][set].extend_from_slice(&(t.buf.as_ptr() as u64).to_le_bytes());
+                slot.extend_from_slice(&(t.buf.as_ptr() as u64).to_le_bytes());
                 wt.push(t);
             }
             whost[p].push(g);
@@ -265,8 +276,8 @@ fn main() {
     }
     let mut ptr_t: Vec<Vec<rdna_compute::GpuTensor>> = vec![Vec::new(), Vec::new()];
     for p in 0..2 {
-        for set in 0..NSET {
-            ptr_t[p].push(gpu.upload_raw(&wp[p][set], &[wp[p][set].len()]).unwrap());
+        for slot in wp[p].iter() {
+            ptr_t[p].push(gpu.upload_raw(slot, &[slot.len()]).unwrap());
         }
     }
 
@@ -289,7 +300,7 @@ fn main() {
         // Product twin through the product hook (flag on, attested, exact tuple).
         let y_twin = gpu.zeros(&[bound, m], DType::F32).unwrap();
         rdna_compute::moe_grouped_qt48_a8::expert_m1_qt48::reset_bound();
-        let mut launch_twin = |gpu: &mut Gpu, set: usize| {
+        let launch_twin = |gpu: &mut Gpu, set: usize| {
             assert!(
                 gpu.m1_qt48_bind(
                     &ptr_t[p][set % NSET],
@@ -327,7 +338,11 @@ fn main() {
         // Every timed launch bound the twin exactly once (warm + measured).
         // Counts reset per projection above, so each arm expects only its own.
         let n_launch = warm + reps.max(3) * 8;
-        let want = if p == 0 { [n_launch as u64, 0] } else { [0, n_launch as u64] };
+        let want = if p == 0 {
+            [n_launch as u64, 0]
+        } else {
+            [0, n_launch as u64]
+        };
         assert_eq!(
             rdna_compute::moe_grouped_qt48_a8::expert_m1_qt48::bound_counts(),
             want,
@@ -336,7 +351,7 @@ fn main() {
 
         // Incumbent grouped entry at the same shape.
         let y_inc = gpu.zeros(&[bound, m], DType::F32).unwrap();
-        let mut launch_inc = |gpu: &mut Gpu, set: usize| {
+        let launch_inc = |gpu: &mut Gpu, set: usize| {
             gpu.gemm_mq5g256v2_moe_grouped_a8_sym(
                 &ptr_t[p][set % NSET],
                 &tiles_t,
@@ -381,8 +396,18 @@ fn main() {
         // Table census first: a wedged scatter (no live slots) turns the
         // sampler below into an infinite skip-loop, so fail loud here.
         let live: Vec<usize> = (0..m_total).filter(|&p| sorted[p] >= 0).collect();
-        p!("  {proj}: table census live={} m_total={} tiles={:?} offs_head={:?}", live.len(), m_total, &tiles[..8.min(tiles.len())], &offs[..9.min(offs.len())]);
-        p!("  {proj}: live_pos={:?} sorted_head={:?}", live, &sorted[..32.min(sorted.len())]);
+        p!(
+            "  {proj}: table census live={} m_total={} tiles={:?} offs_head={:?}",
+            live.len(),
+            m_total,
+            &tiles[..8.min(tiles.len())],
+            &offs[..9.min(offs.len())]
+        );
+        p!(
+            "  {proj}: live_pos={:?} sorted_head={:?}",
+            live,
+            &sorted[..32.min(sorted.len())]
+        );
         if live.is_empty() {
             p!("  FAIL: {proj} no live slots in the scatter table");
             std::process::exit(1);
@@ -396,7 +421,10 @@ fn main() {
             if sorted[pos] < 0 {
                 spins += 1;
                 if spins > 50_000_000 {
-                    p!("  FAIL: {proj} sampler spun 50M times ({checked}/128 sampled, live={})", live.len());
+                    p!(
+                        "  FAIL: {proj} sampler spun 50M times ({checked}/128 sampled, live={})",
+                        live.len()
+                    );
                     std::process::exit(1);
                 }
                 continue;
@@ -428,7 +456,6 @@ fn main() {
         p!("  {proj}: exact CPU {exact}/{checked}");
         if exact != checked {
             p!("  FAIL: {proj} twin != CPU recompute");
-            std::process::exit(1);
             std::process::exit(1);
         }
 
