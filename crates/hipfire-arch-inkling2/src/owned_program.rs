@@ -13,9 +13,10 @@
 //!           receipt corpus) and the probed pointer allocations; any copy / fill / declared word refuses
 //! manifest  the ordered occurrence census must equal the approved one for the codec (symbol counts)
 //! author    `railgun::kernel::author`; every node must be PM4 or a Conditional this owner can witness
-//! bind      expert M1 gu / down (table @0, bound +68), situ rotate (@24, +80) and route prod (@16, +48; the 48
-//!           per-layer AWQ tables; the lab fused route row: @80, +112) are sealed from the loader's owners (the live
-//!           read must equal them) and bound with `bind_sealed_table`
+//! bind      expert M1 gu / down (table @0, bound +68), situ rotate (@24, +80) and route prod (@16, +48; or, in
+//!           the lab fused route closure, the one-launch row @80, +112; the 48 per-layer AWQ tables either way)
+//!           are sealed from the loader's owners (the live read must equal them) and bound with
+//!           `bind_sealed_table`
 //! ```
 //!
 //! Lowering and the G4 attach are `crate::railgun_decode::prepare_owned`'s: this module returns the witnessed
@@ -38,7 +39,7 @@ use railgun::sealed_table::{
 use railgun::window::AllocationIdentity;
 use railgun::{Binding, ResourceId};
 use railgun_corpus::provision::{self as corpus_provision, ProvisionSpec};
-use rdna_compute::owned_subst::{OwnedArch, OwnedTables};
+use rdna_compute::owned_subst::{OwnedArch, OwnedTables, RouteRowMode};
 use rdna_compute::plan_sink::{take_declared_words, PlanSink, PlannedOp};
 use rdna_compute::railgun_window::{local_corpus_dir, WindowCorpus};
 use rdna_compute::{Gpu, GpuTensor};
@@ -400,9 +401,22 @@ pub fn approved_census_gfx1201(kv_f16: bool, fused_route: bool) -> BTreeMap<Stri
 /// own objects; hi/lo down+blend and segs are the by-value flattened objects), the route row split into
 /// topk + prod. A collected body that still holds a stock hipcc symbol of an open family fails this check.
 pub fn approved_census_on(arch: OwnedArch, kv_f16: bool) -> BTreeMap<String, usize> {
+    approved_census_route(arch, kv_f16, RouteRowMode::Split)
+}
+
+/// [`approved_census_on`] for the route-row closure `route` (the registered tables' mode,
+/// [`OwnedTables::route_row_mode`]): exact gfx1201 under [`RouteRowMode::Fused`] counts the one-launch guarded
+/// row instead of the topk + prod pair ([`approved_census_gfx1201`] with `fused_route`); gfx1100's census
+/// follows the route-row switch itself ([`approved_census`]) and gfx1151 has no fused closure, so `route` does
+/// not change either.
+pub fn approved_census_route(
+    arch: OwnedArch,
+    kv_f16: bool,
+    route: RouteRowMode,
+) -> BTreeMap<String, usize> {
     match arch {
         OwnedArch::Gfx1100 => return approved_census(kv_f16),
-        OwnedArch::Gfx1201 => return approved_census_gfx1201(kv_f16, false),
+        OwnedArch::Gfx1201 => return approved_census_gfx1201(kv_f16, route == RouteRowMode::Fused),
         OwnedArch::Gfx1151 => {}
     }
     let mut m: BTreeMap<String, usize> = BTreeMap::new();
@@ -523,8 +537,19 @@ pub fn check_census_for<'a>(
     symbols: impl IntoIterator<Item = &'a str>,
     kv_f16: bool,
 ) -> Result<(), String> {
+    check_census_route(arch, RouteRowMode::Split, symbols, kv_f16)
+}
+
+/// [`check_census_for`] against the census of the route-row closure `route` ([`approved_census_route`]); the
+/// mode is the registered tables' ([`OwnedTables::route_row_mode`]).
+pub fn check_census_route<'a>(
+    arch: OwnedArch,
+    route: RouteRowMode,
+    symbols: impl IntoIterator<Item = &'a str>,
+    kv_f16: bool,
+) -> Result<(), String> {
     let got = census_of_for(arch, symbols);
-    let want = approved_census_on(arch, kv_f16);
+    let want = approved_census_route(arch, kv_f16, route);
     if got == want {
         return Ok(());
     }
@@ -1281,8 +1306,9 @@ pub fn build_program(
     let arch = owned_arch(gpu)?;
     let kv_f16 = plan.key.recipe.kv_f16;
     let ops = collect_body(gpu, cfg, weights, state, arena, plan, Arc::clone(tables))?;
-    check_census_for(
+    check_census_route(
         arch,
+        tables.route_row_mode(),
         ops.iter().filter_map(|o| match o {
             PlannedOp::Kernel(k) => Some(k.symbol.as_str()),
             _ => None,
@@ -2339,6 +2365,55 @@ mod tests {
         assert!(
             check_census_for(OwnedArch::Gfx1201, stock.iter().map(String::as_str), true).is_err()
         );
+    }
+
+    /// The route-row switch moves the exact-gfx1201 census between the pair (default) and the fused row, and
+    /// each census refuses the other's body; the other arches are not moved by it.
+    #[test]
+    fn the_gfx1201_census_follows_the_route_row_mode() {
+        let a = OwnedArch::Gfx1201;
+        for kv_f16 in [true, false] {
+            // The default and the explicit split mode are the pair.
+            let split = approved_census_route(a, kv_f16, RouteRowMode::Split);
+            assert_eq!(split, approved_census_for(a, kv_f16));
+            assert_eq!(split, approved_census_gfx1201(kv_f16, false));
+            let fused = approved_census_route(a, kv_f16, RouteRowMode::Fused);
+            assert_eq!(fused, approved_census_gfx1201(kv_f16, true));
+            assert_eq!(fused["inkling2_fz_route_row_f32_own_gfx11"], 48);
+            assert!(!fused.contains_key("inkling2_fz_route_topk_own_gfx11"));
+            assert!(!fused.contains_key("inkling2_fz_route_prod_own_gfx11"));
+            // The fused closure is exactly the 48 launches the pair needs one more of per layer.
+            let sum = |m: &BTreeMap<String, usize>| m.values().sum::<usize>();
+            assert_eq!(sum(&split) - sum(&fused), 48);
+            for (route, body, other) in [
+                (RouteRowMode::Split, &split, &fused),
+                (RouteRowMode::Fused, &fused, &split),
+            ] {
+                let syms = expand_for(a, body);
+                let it = || syms.iter().map(String::as_str);
+                assert!(
+                    check_census_route(a, route, it(), kv_f16).is_ok(),
+                    "{route:?}"
+                );
+                assert!(check_census_route(a, route, it(), !kv_f16).is_err());
+                let wrong = expand_for(a, other);
+                let e = check_census_route(a, route, wrong.iter().map(String::as_str), kv_f16)
+                    .expect_err("the other closure's body");
+                assert!(e.contains("inkling2_fz_route_"), "{e}");
+            }
+            // check_census_for stays the split census.
+            let syms = expand_for(a, &split);
+            assert!(check_census_for(a, syms.iter().map(String::as_str), kv_f16).is_ok());
+            let syms = expand_for(a, &fused);
+            assert!(check_census_for(a, syms.iter().map(String::as_str), kv_f16).is_err());
+        }
+        // No other arch has a fused closure: its census does not move.
+        for arch in [OwnedArch::Gfx1100, OwnedArch::Gfx1151] {
+            assert_eq!(
+                approved_census_route(arch, true, RouteRowMode::Fused),
+                approved_census_for(arch, true)
+            );
+        }
     }
 
     #[test]
