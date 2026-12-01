@@ -562,7 +562,7 @@ wire as `<out>/<route>.jsonl` and stderr beside it.
 Run under the GPU lock:
 
 ```sh
-flock ~/.halo-gpu.lock python3 scripts/check-engine-fallback.py \
+flock ~/.halo-gpu.lock python3 scripts/tests/check-engine-fallback.py \
     --daemon target/release/daemon \
     --route benchmarks/engine-loop-ab/qwen4-mq4xts-mtp.json \
     --out ~/mesh-validation/HIPF-706/zero-fallback

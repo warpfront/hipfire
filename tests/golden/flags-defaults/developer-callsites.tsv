@@ -232,6 +232,7 @@ developer_callsite	*	HIPFIRE_GDN_SCAN_OUT#developer_var=ok.as_deref
 developer_callsite	*	HIPFIRE_GDN_SCAN_OUT_EMU#developer_var=is_err
 developer_callsite	*	HIPFIRE_GDN_SCAN_OUT_EMU#developer_var=is_ok
 developer_callsite	*	HIPFIRE_GDN_SCAN_OUT_EMU#developer_var=ok
+developer_callsite	*	HIPFIRE_GEMMA4_EAGLE#developer_var=ok.as_deref.!=Some("1")
 developer_callsite	*	HIPFIRE_GEMMA4_EAGLE#developer_var=ok.as_deref.==Some("1")
 developer_callsite	*	HIPFIRE_GEMMA4_LOGIT_TRACE_DIR#developer_var_os=-
 developer_callsite	*	HIPFIRE_GEMMA4_LOGIT_TRACE_FULL_STEPS#developer_var=unwrap_or_default
@@ -605,6 +606,7 @@ developer_callsite	*	HIPFIRE_SLOTS_PAGED_PAGES#developer_var=ok.and_then
 developer_callsite	*	HIPFIRE_SPEC_PHASES#developer_var=ok.as_deref.==Some("1")
 developer_callsite	*	HIPFIRE_SPEC_RETIRE#developer_var=is_ok
 developer_callsite	*	HIPFIRE_SPEC_RETIRE#developer_var=ok
+developer_callsite	*	HIPFIRE_SPEC_RETIRE#developer_var=ok.as_deref
 developer_callsite	*	HIPFIRE_STATE_QUANT#developer_var=unwrap_or_default
 developer_callsite	*	HIPFIRE_STEADY_READBACK_PINNED#developer_bool=true
 developer_callsite	*	HIPFIRE_TARGET_ARCH#developer_var=ok.filter.unwrap_or(detected_arch)

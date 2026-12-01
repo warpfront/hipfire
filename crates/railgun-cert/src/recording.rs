@@ -2400,7 +2400,7 @@ pub const SITES: &[Site] = &[
     },
     Site {
         file: "hipfire-arch-gemma4/src/forward.rs",
-        function: "decode_step_with_graph",
+        function: "decode_step_with_graph_device",
         occurrences: 1,
         decisions: &["graph-capture-lifecycle"],
     },

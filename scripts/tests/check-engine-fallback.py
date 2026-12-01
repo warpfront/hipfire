@@ -9,6 +9,7 @@ import os
 import sys
 from pathlib import Path
 
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import engine_loop_ab as h
 
 DECLINE_STEPS = ["spec_to_ar", "engine_to_legacy"]

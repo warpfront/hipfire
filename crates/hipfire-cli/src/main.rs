@@ -7363,8 +7363,7 @@ fn bench_concurrency_command(paths: &Paths, args: &BenchArgs, spec: &str) -> Res
     if args.seed.is_some() {
         workload.sampling.seed = args.seed;
     }
-    // The load-time knobs `hipfire serve` reads from the same configuration:
-    // its default system prompt and the VMM batch route parameters.
+    // Resolve `prompt.system` and the VMM batch settings the same way as `serve`.
     let registry = load_registry(&paths.registry).registry;
     let (tag, entry) = registry_entry_for_path(paths, &registry, &args.model)
         .map(|(tag, entry)| (Some(tag.to_owned()), Some(entry.clone())))
