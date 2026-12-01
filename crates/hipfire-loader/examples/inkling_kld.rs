@@ -109,11 +109,81 @@ use saddle_quant::format::kldseq;
 use saddle_quant::{ArtifactId, Estimator, OracleStats, TeacherVerdict, WindowSpec};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
-use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
 use std::time::Instant;
+
+/// Positional exact-length file IO, portable across unix and Windows.
+///
+/// The example predates the Windows bring-up and used
+/// `std::os::unix::fs::FileExt::{read_exact_at, write_all_at}` directly.
+/// Same semantics on both platforms: transfer exactly `buf.len()` bytes at
+/// `off`, or fail.
+trait PosIo {
+    fn pread_exact(&self, buf: &mut [u8], off: u64) -> std::io::Result<()>;
+    fn pwrite_all(&self, buf: &[u8], off: u64) -> std::io::Result<()>;
+}
+
+#[cfg(unix)]
+impl PosIo for std::fs::File {
+    fn pread_exact(&self, buf: &mut [u8], off: u64) -> std::io::Result<()> {
+        use std::os::unix::fs::FileExt;
+        self.read_exact_at(buf, off)
+    }
+    fn pwrite_all(&self, buf: &[u8], off: u64) -> std::io::Result<()> {
+        use std::os::unix::fs::FileExt;
+        self.write_all_at(buf, off)
+    }
+}
+
+#[cfg(windows)]
+impl PosIo for std::fs::File {
+    fn pread_exact(&self, buf: &mut [u8], off: u64) -> std::io::Result<()> {
+        use std::os::windows::fs::FileExt;
+        let mut got = 0;
+        while got < buf.len() {
+            let n = self.seek_read(&mut buf[got..], off + got as u64)?;
+            if n == 0 {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::UnexpectedEof,
+                    "short positional read",
+                ));
+            }
+            got += n;
+        }
+        Ok(())
+    }
+    fn pwrite_all(&self, buf: &[u8], off: u64) -> std::io::Result<()> {
+        use std::os::windows::fs::FileExt;
+        let mut done = 0;
+        while done < buf.len() {
+            let n = self.seek_write(&buf[done..], off + done as u64)?;
+            if n == 0 {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::WriteZero,
+                    "short positional write",
+                ));
+            }
+            done += n;
+        }
+        Ok(())
+    }
+}
+
+/// Allocated bytes for one file: block count on unix (sparse-aware), byte
+/// length elsewhere (the Windows side of `disk_bytes`).
+fn file_bytes(md: &std::fs::Metadata) -> u64 {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        file_bytes(&md)
+    }
+    #[cfg(not(unix))]
+    {
+        md.len()
+    }
+}
 
 const USAGE: &str = "usage:
   inkling_kld ref      --source MODEL.safetensors --model ARTIFACT.hfq --slice TEXT --output REF.kldref
@@ -1914,7 +1984,7 @@ impl GramObserver {
                 let slot = self.layout.slot(key)?;
                 let t = Instant::now();
                 let mut tri = vec![0.0f64; slot.elems];
-                file.read_exact_at(f64_bytes_mut(&mut tri), slot.off)
+                file.pread_exact(f64_bytes_mut(&mut tri), slot.off)
                     .map_err(|e| format!("read accumulator {key}: {e}"))?;
                 io_s += t.elapsed().as_secs_f64();
                 let h = hessian_from_tri(&tri, *k, n);
@@ -2107,12 +2177,12 @@ impl CalibObserver for GramObserver {
         }
         let t0 = Instant::now();
         let mut buf = vec![0.0f64; slot.elems];
-        file.read_exact_at(f64_bytes_mut(&mut buf), slot.off)
+        file.pread_exact(f64_bytes_mut(&mut buf), slot.off)
             .map_err(|e| format!("read accumulator {key}: {e}"))?;
         let t1 = Instant::now();
         gram_add(&mut buf, rows, n, k);
         let t2 = Instant::now();
-        file.write_all_at(f64_bytes_mut(&mut buf), slot.off)
+        file.pwrite_all(f64_bytes_mut(&mut buf), slot.off)
             .map_err(|e| format!("write accumulator {key}: {e}"))?;
         let t3 = Instant::now();
         let gram = if expert.is_some() {
@@ -2349,7 +2419,6 @@ fn rss_kib() -> (u64, u64) {
 
 /// Bytes actually allocated under `dir` (sparse files count their blocks).
 fn disk_bytes(dir: &Path) -> u64 {
-    use std::os::unix::fs::MetadataExt;
     let mut total = 0u64;
     let Ok(rd) = std::fs::read_dir(dir) else {
         return 0;
@@ -2359,7 +2428,7 @@ fn disk_bytes(dir: &Path) -> u64 {
         total += if md.is_dir() {
             disk_bytes(&ent.path())
         } else {
-            md.blocks() * 512
+            file_bytes(&md)
         };
     }
     total
