@@ -181,8 +181,16 @@ fn poisoned(gpu: &mut Gpu, words: usize) -> GpuTensor {
         .expect("poisoned tensor")
 }
 
+/// Which route-row implementation `clone_run` launches.
+#[derive(Clone, Copy)]
+enum Mode {
+    Incumbent,
+    Split,
+    Fused,
+}
+
 /// One launcher run on clones of the real operands with poisoned outputs.
-fn clone_run(gpu: &mut Gpu, o: &Operands, owned: bool) -> Out {
+fn clone_run(gpu: &mut Gpu, o: &Operands, mode: Mode) -> Out {
     let logits = gpu.upload_raw(&o.logits, &[o.logits.len()]).unwrap();
     let bias = o
         .bias
@@ -225,10 +233,10 @@ fn clone_run(gpu: &mut Gpu, o: &Operands, owned: bool) -> Out {
         m_total_max: o.mt,
         block_m: o.bm,
     };
-    let prepared = if owned {
-        gpu.inkling2_fz_route_row_owned(&args).expect("owned")
-    } else {
-        gpu.inkling2_fz_route_row(&args).expect("incumbent")
+    let prepared = match mode {
+        Mode::Split => gpu.inkling2_fz_route_row_owned(&args).expect("owned"),
+        Mode::Fused => gpu.inkling2_fz_route_row_owned_fused(&args).expect("fused"),
+        Mode::Incumbent => gpu.inkling2_fz_route_row(&args).expect("incumbent"),
     };
     gpu.hip.device_synchronize().expect("sync");
     let p = gpu
@@ -291,8 +299,9 @@ fn replay_step(
         };
         if k.symbol == INKLING2_FZ_ROUTE_ROW {
             let o = read_operands(gpu, k);
-            let inc = clone_run(gpu, &o, false);
-            let own = clone_run(gpu, &o, true);
+            let inc = clone_run(gpu, &o, Mode::Incumbent);
+            let own = clone_run(gpu, &o, Mode::Split);
+            let fused = clone_run(gpu, &o, Mode::Fused);
             // The real launch (its own kernarg, its own buffers), then its outputs.
             gpu.launch_kernel_blob(
                 &k.symbol,
@@ -310,6 +319,16 @@ fn replay_step(
                     .mismatches
                     .push(format!("{ctx}: owned != incumbent clone: {d}"));
             }
+            if let Some(d) = first_diff(&inc, &fused) {
+                stats
+                    .mismatches
+                    .push(format!("{ctx}: fused != incumbent clone: {d}"));
+            }
+            if let Some(d) = first_diff(&real, &fused) {
+                stats
+                    .mismatches
+                    .push(format!("{ctx}: fused != real launch: {d}"));
+            }
             if let Some(d) = first_diff(&real, &own) {
                 stats
                     .mismatches
@@ -321,8 +340,9 @@ fn replay_step(
                     .push(format!("{ctx}: incumbent clone != real launch: {d}"));
             }
             if let Some(p) = &prev_inc {
-                stats.control_total += 1;
+                stats.control_total += 2;
                 stats.control_detected += usize::from(first_diff(p, &own).is_some());
+                stats.control_detected += usize::from(first_diff(p, &fused).is_some());
             }
             prev_inc = Some(inc);
             stats.occurrences += 1;

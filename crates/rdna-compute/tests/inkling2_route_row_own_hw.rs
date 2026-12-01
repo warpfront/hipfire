@@ -25,9 +25,9 @@
 use std::ffi::c_void;
 
 use rdna_compute::inkling2_fuse_row::{
-    Inkling2FzRouteRow, INKLING2_FUSE_ROW_ROUTE_OWN_GFX11_HIP_SRC,
+    fz_route_row_fused_blocks, Inkling2FzRouteRow, INKLING2_FUSE_ROW_ROUTE_OWN_GFX11_HIP_SRC,
     INKLING2_FUSE_ROW_ROUTE_OWN_MODULE, INKLING2_FZ_ROUTE_PROD_OWN, INKLING2_FZ_ROUTE_ROW,
-    INKLING2_FZ_ROUTE_TOPK_OWN,
+    INKLING2_FZ_ROUTE_ROW_FUSED_OWN, INKLING2_FZ_ROUTE_TOPK_OWN,
 };
 use rdna_compute::replay::{ReplayBackendRequest, ReplayController};
 use rdna_compute::{Gpu, GpuTensor};
@@ -59,6 +59,26 @@ fn gfx1100() -> Option<Gpu> {
         return None;
     }
     Some(gpu)
+}
+
+fn gfx1201() -> Option<Gpu> {
+    let gpu = Gpu::init().expect("GPU required");
+    if gpu.arch != "gfx1201" {
+        eprintln!("skip: {} is not gfx1201", gpu.arch);
+        return None;
+    }
+    Some(gpu)
+}
+
+/// Which route-row implementation `run` launches.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Mode {
+    /// `Gpu::inkling2_fz_route_row`: the shipped one-launch kernel.
+    Incumbent,
+    /// `Gpu::inkling2_fz_route_row_owned`: the owned two-launch pair (gfx1100).
+    Split,
+    /// `Gpu::inkling2_fz_route_row_owned_fused`: the guarded owned one-launch kernel.
+    Fused,
 }
 
 fn f32_bytes(v: &[f32]) -> Vec<u8> {
@@ -181,7 +201,7 @@ fn poisoned(gpu: &mut Gpu, words: usize) -> GpuTensor {
     t
 }
 
-fn run(gpu: &mut Gpu, c: &Case, fx: &Fx, owned: bool) -> Out {
+fn run(gpu: &mut Gpu, c: &Case, fx: &Fx, mode: Mode) -> Out {
     let idx = poisoned(gpu, c.tk);
     let w = poisoned(gpu, c.tk);
     let counts = poisoned(gpu, c.ne);
@@ -214,12 +234,16 @@ fn run(gpu: &mut Gpu, c: &Case, fx: &Fx, owned: bool) -> Out {
         m_total_max: c.mt,
         block_m: c.bm,
     };
-    let prepared = if owned {
-        gpu.inkling2_fz_route_row_owned(&args)
-            .expect("owned route row")
-    } else {
-        gpu.inkling2_fz_route_row(&args)
-            .expect("incumbent route row")
+    let prepared = match mode {
+        Mode::Split => gpu
+            .inkling2_fz_route_row_owned(&args)
+            .expect("owned route row"),
+        Mode::Fused => gpu
+            .inkling2_fz_route_row_owned_fused(&args)
+            .expect("fused route row"),
+        Mode::Incumbent => gpu
+            .inkling2_fz_route_row(&args)
+            .expect("incumbent route row"),
     };
     gpu.hip.device_synchronize().expect("sync");
     let xq_ptr = gpu
@@ -469,27 +493,21 @@ fn compare_flip_selftest(out: &Out) {
     }
 }
 
-#[test]
-#[ignore = "requires gfx1100"]
-fn owned_route_row_is_bitwise_the_incumbent_gfx1100() {
-    let Some(mut gpu) = gfx1100() else { return };
+/// Every candidate in `candidates` against the incumbent, bytewise, over the whole case set.
+fn check_against_incumbent(gpu: &mut Gpu, candidates: &[Mode]) {
     let all = cases();
     let mut checked_bytes = 0usize;
     for (i, c) in all.iter().enumerate() {
-        let fx = upload(&mut gpu, c);
-        let a = run(&mut gpu, c, &fx, false);
-        let b = run(&mut gpu, c, &fx, true);
+        let fx = upload(gpu, c);
+        let a = run(gpu, c, &fx, Mode::Incumbent);
         // The incumbent twice must agree with itself (deterministic), else the oracle is void.
-        let a2 = run(&mut gpu, c, &fx, false);
+        let a2 = run(gpu, c, &fx, Mode::Incumbent);
         assert_eq!(
             a, a2,
             "incumbent is not run-to-run deterministic [{}]",
             c.name
         );
-        if let Some(d) = first_diff(&a, &b) {
-            panic!("case {i} [{}] owned != incumbent: {d}", c.name);
-        }
-        // The top-k is a valid selection (distinct in-range ids) and every poison tail survived.
+        // The top-k is a valid selection (distinct in-range ids).
         let ids: Vec<i32> = a.idx[..c.tk * 4]
             .chunks_exact(4)
             .map(|b| i32::from_le_bytes([b[0], b[1], b[2], b[3]]))
@@ -499,25 +517,48 @@ fn owned_route_row_is_bitwise_the_incumbent_gfx1100() {
             "[{}] ids {ids:?}",
             c.name
         );
-        for (n, p) in b.parts().into_iter().take(7) {
-            assert!(
-                p[p.len() - TAIL_WORDS * 4..].iter().all(|&x| x == POISON),
-                "[{}] {n}: a poisoned tail was written",
-                c.name
-            );
+        for &mode in candidates {
+            let b = run(gpu, c, &fx, mode);
+            if let Some(d) = first_diff(&a, &b) {
+                panic!("case {i} [{}] {mode:?} != incumbent: {d}", c.name);
+            }
+            // Every poison tail survived.
+            for (n, p) in b.parts().into_iter().take(7) {
+                assert!(
+                    p[p.len() - TAIL_WORDS * 4..].iter().all(|&x| x == POISON),
+                    "[{}] {mode:?} {n}: a poisoned tail was written",
+                    c.name
+                );
+            }
+            // Every A8 block is written (the sidecar poison is gone) and the extent is exact.
+            assert_eq!(b.xq.len(), (c.k / 128) * c.tk * 136);
+            if i == 0 {
+                compare_flip_selftest(&b);
+            }
+            checked_bytes += b.parts().iter().map(|(_, p)| p.len()).sum::<usize>();
         }
-        // Every A8 block is written (the sidecar poison is gone) and the extent is exact.
-        assert_eq!(b.xq.len(), (c.k / 128) * c.tk * 136);
-        if i == 0 {
-            compare_flip_selftest(&b);
-        }
-        checked_bytes += b.parts().iter().map(|(_, p)| p.len()).sum::<usize>();
     }
     println!(
-        "owned route row == incumbent: {} cases, {} output bytes compared, 0 mismatches",
+        "{candidates:?} == incumbent: {} cases, {} output bytes compared, 0 mismatches",
         all.len(),
         checked_bytes
     );
+}
+
+/// Incumbent / split pair / guarded fused, three-way bytewise (RR:48-52 coverage).
+#[test]
+#[ignore = "requires gfx1100"]
+fn owned_route_row_is_bitwise_the_incumbent_gfx1100() {
+    let Some(mut gpu) = gfx1100() else { return };
+    check_against_incumbent(&mut gpu, &[Mode::Split, Mode::Fused]);
+}
+
+/// The guarded fused kernel against the incumbent on gfx1201 (no split object exists there).
+#[test]
+#[ignore = "requires gfx1201"]
+fn fused_route_row_is_bitwise_the_incumbent_gfx1201() {
+    let Some(mut gpu) = gfx1201() else { return };
+    check_against_incumbent(&mut gpu, &[Mode::Fused]);
 }
 
 struct Rec {
@@ -561,16 +602,18 @@ fn recorded_tapes_incumbent_one_launch_owned_two_gfx1100() {
         77,
     );
     let fx = upload(&mut gpu, &c);
-    // Warm both paths (modules, signs, sidecar scratch) outside the recording window.
-    let _ = run(&mut gpu, &c, &fx, false);
-    let _ = run(&mut gpu, &c, &fx, true);
-    let tape = |gpu: &mut Gpu, owned: bool| {
+    // Warm all paths (modules, signs, sidecar scratch) outside the recording window.
+    let _ = run(&mut gpu, &c, &fx, Mode::Incumbent);
+    let _ = run(&mut gpu, &c, &fx, Mode::Split);
+    let _ = run(&mut gpu, &c, &fx, Mode::Fused);
+    let tape = |gpu: &mut Gpu, mode: Mode| {
         record(gpu, |g| {
-            let _ = run(g, &c, &fx, owned);
+            let _ = run(g, &c, &fx, mode);
         })
     };
-    let inc = tape(&mut gpu, false);
-    let own = tape(&mut gpu, true);
+    let inc = tape(&mut gpu, Mode::Incumbent);
+    let own = tape(&mut gpu, Mode::Split);
+    let fused = tape(&mut gpu, Mode::Fused);
     let kernels = |t: &[Rec]| t.iter().map(|r| r.kernel.clone()).collect::<Vec<_>>();
     assert_eq!(kernels(&inc), [INKLING2_FZ_ROUTE_ROW], "incumbent tape");
     assert_eq!(inc[0].kernarg.len(), 144, "incumbent blob");
@@ -585,16 +628,26 @@ fn recorded_tapes_incumbent_one_launch_owned_two_gfx1100() {
     assert_eq!(own[1].kernarg.len(), 64, "prod blob");
     assert_eq!((own[0].grid, own[0].block), ([1, 1, 1], [1024, 1, 1]));
     assert_eq!((own[1].grid, own[1].block), ([8 * 9, 1, 1], [32, 1, 1]));
-    for r in inc.iter().chain(own.iter()) {
+    // The guarded fused kernel: one launch, the incumbent's 144 B blob, and the pinned grid (it has
+    // no task loop, so the grid is part of the contract).
+    assert_eq!(kernels(&fused), [INKLING2_FZ_ROUTE_ROW_FUSED_OWN], "fused tape");
+    assert_eq!(fused[0].kernarg.len(), 144, "fused blob");
+    assert_eq!(fused[0].grid, [fz_route_row_fused_blocks(8, 2304), 1, 1]);
+    assert_eq!(fused[0].grid, inc[0].grid, "fused grid == incumbent grid");
+    assert_eq!(fused[0].block, [1024, 1, 1]);
+    for r in inc.iter().chain(own.iter()).chain(fused.iter()) {
         assert_eq!(r.kernarg.len() % 16, 0, "{} kernarg 16B padded", r.kernel);
     }
     println!(
-        "tapes: incumbent {:?} ({} B blob); owned {:?} ({} B / {} B blobs)",
+        "tapes: incumbent {:?} ({} B blob); owned {:?} ({} B / {} B blobs); fused {:?} ({} B blob, grid {:?})",
         kernels(&inc),
         inc[0].kernarg.len(),
         kernels(&own),
         own[0].kernarg.len(),
-        own[1].kernarg.len()
+        own[1].kernarg.len(),
+        kernels(&fused),
+        fused[0].kernarg.len(),
+        fused[0].grid
     );
 }
 
@@ -757,21 +810,27 @@ fn route_row_kernel_us_info_gfx1100() {
         5,
     );
     let fx = upload(&mut gpu, &c);
-    let _ = run(&mut gpu, &c, &fx, false);
-    let _ = run(&mut gpu, &c, &fx, true);
+    let _ = run(&mut gpu, &c, &fx, Mode::Incumbent);
+    let _ = run(&mut gpu, &c, &fx, Mode::Split);
+    let _ = run(&mut gpu, &c, &fx, Mode::Fused);
     let inc = record(&mut gpu, |g| {
-        let _ = run(g, &c, &fx, false);
+        let _ = run(g, &c, &fx, Mode::Incumbent);
     });
     let own = record(&mut gpu, |g| {
-        let _ = run(g, &c, &fx, true);
+        let _ = run(g, &c, &fx, Mode::Split);
+    });
+    let fused = record(&mut gpu, |g| {
+        let _ = run(g, &c, &fx, Mode::Fused);
     });
     assert_eq!(inc.len(), 1);
     assert_eq!(own.len(), 2);
+    assert_eq!(fused.len(), 1);
     let t_inc = pass_us(&mut gpu, &inc);
     let t_own = pass_us(&mut gpu, &own);
+    let t_fused = pass_us(&mut gpu, &fused);
     let t_topk = pass_us(&mut gpu, &own[..1]);
     let t_prod = pass_us(&mut gpu, &own[1..]);
     println!(
-        "route_row kernel us (median of 40 x 64 back-to-back, product shape): incumbent {t_inc:.2} | owned pair {t_own:.2} (topk {t_topk:.2} + prod {t_prod:.2})"
+        "route_row kernel us (median of 40 x 64 back-to-back, product shape): incumbent {t_inc:.2} | owned pair {t_own:.2} (topk {t_topk:.2} + prod {t_prod:.2}) | guarded fused {t_fused:.2}"
     );
 }
