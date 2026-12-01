@@ -116,24 +116,28 @@ fn reference(s: &Shape, q: &[f32], k: &[u8], v: &[u8], pos: usize) -> Vec<f32> {
     out
 }
 
-fn max_abs_diff(got: &[f32], want: &[f32]) -> (f32, bool) {
-    got.iter()
+fn attention_check(got: &[f32], want: &[f32]) -> (bool, f32, bool) {
+    let (mad, finite) = got
+        .iter()
         .zip(want)
-        .fold((0.0, true), |(max, finite), (&a, &b)| {
+        .fold((0.0f32, true), |(max, finite), (&a, &b)| {
             let diff = (a - b).abs();
             (max.max(diff), finite && diff.is_finite())
-        })
+        });
+    (finite && mad < 1e-4, mad, finite)
 }
 
 #[cfg(test)]
 mod tests {
-    use super::max_abs_diff;
+    use super::attention_check;
 
     #[test]
     fn non_finite_difference_fails_and_keeps_max_diagnostic() {
-        let (max, finite) = max_abs_diff(&[3.0, f32::NAN], &[0.0, 0.0]);
-        assert_eq!(max, 3.0);
+        let (ok, max, finite) = attention_check(&[1e-5, f32::NAN], &[0.0, 0.0]);
+        assert_eq!(max, 1e-5);
         assert!(!finite);
+        assert!(!ok);
+        assert!(attention_check(&[1e-5, 0.0], &[0.0, 0.0]).0);
     }
 }
 
@@ -229,10 +233,9 @@ fn check(gpu: &mut Gpu, s: &Shape, mask: u64) -> bool {
         let write_eq = k_lanes[region.clone()] == k_one[..] && v_lanes[region.clone()] == v_one[..];
         let want = reference(s, &q[row.clone()], &k_one, &v_one, p);
         let got = &out[row];
-        let (mad, finite) = max_abs_diff(got, &want);
-        let attn_ok = finite && mad < 1e-4;
+        let (attn_ok, mad, finite) = attention_check(got, &want);
         println!(
-            "  {} {} lane {lane} pos {p}: write byte-equal={write_eq} attention max_abs={mad:.3e}",
+            "  {} {} lane {lane} pos {p}: write byte-equal={write_eq} attention max_abs={mad:.3e} finite={finite}",
             if write_eq && attn_ok { "PASS" } else { "FAIL" },
             s.name
         );
