@@ -34,7 +34,8 @@ use hipfire_engine::terminal::*;
 use hipfire_loader::{AsstTurnCache, LoadedModel};
 use hipfire_runtime::arch_model::ArchModel;
 use hipfire_runtime::mesh_family::{
-    DecodeOut, LaneRecord, LaneTransferError, MeshFamily, MeshLanes, MeshRequest, MeshRunner,
+    DecodeOut, LanePick, LaneRecord, LaneTransferError, MeshFamily, MeshLanes, MeshRequest,
+    MeshRunner,
 };
 use hipfire_runtime::multi_gpu::Gpus;
 use hipfire_runtime::sampler::SamplerConfig;
@@ -2033,9 +2034,19 @@ impl Batch for Ctx<'_> {
     }
 
     fn step_lanes(&mut self, rows: &[(usize, u32, bool)]) -> Result<Vec<Next>, String> {
-        let tagged: Vec<(u64, u32, bool)> = rows
+        let tagged: Vec<_> = rows
             .iter()
-            .map(|&(idx, token, logits)| (self.live(idx).tag, token, logits))
+            .map(|&(idx, token, logits)| {
+                let live = self.live(idx);
+                let pick = if !logits {
+                    LanePick::Top1
+                } else if live.sampler.temperature <= 0.0 {
+                    LanePick::GreedyLogits
+                } else {
+                    LanePick::SampledLogits
+                };
+                (live.tag, token, pick)
+            })
             .collect();
         let gpus = &mut *self.gpus;
         let outs = self

@@ -116,6 +116,27 @@ fn reference(s: &Shape, q: &[f32], k: &[u8], v: &[u8], pos: usize) -> Vec<f32> {
     out
 }
 
+fn max_abs_diff(got: &[f32], want: &[f32]) -> (f32, bool) {
+    got.iter()
+        .zip(want)
+        .fold((0.0, true), |(max, finite), (&a, &b)| {
+            let diff = (a - b).abs();
+            (max.max(diff), finite && diff.is_finite())
+        })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::max_abs_diff;
+
+    #[test]
+    fn non_finite_difference_fails_and_keeps_max_diagnostic() {
+        let (max, finite) = max_abs_diff(&[3.0, f32::NAN], &[0.0, 0.0]);
+        assert_eq!(max, 3.0);
+        assert!(!finite);
+    }
+}
+
 fn upload_i32(gpu: &mut Gpu, data: &[i32]) -> GpuTensor {
     let bytes: Vec<u8> = data.iter().flat_map(|x| x.to_le_bytes()).collect();
     gpu.upload_raw(&bytes, &[data.len()]).expect("upload i32")
@@ -208,12 +229,8 @@ fn check(gpu: &mut Gpu, s: &Shape, mask: u64) -> bool {
         let write_eq = k_lanes[region.clone()] == k_one[..] && v_lanes[region.clone()] == v_one[..];
         let want = reference(s, &q[row.clone()], &k_one, &v_one, p);
         let got = &out[row];
-        let mad = got
-            .iter()
-            .zip(&want)
-            .map(|(a, b)| (a - b).abs())
-            .fold(0f32, f32::max);
-        let attn_ok = mad < 1e-4;
+        let (mad, finite) = max_abs_diff(got, &want);
+        let attn_ok = finite && mad < 1e-4;
         println!(
             "  {} {} lane {lane} pos {p}: write byte-equal={write_eq} attention max_abs={mad:.3e}",
             if write_eq && attn_ok { "PASS" } else { "FAIL" },
