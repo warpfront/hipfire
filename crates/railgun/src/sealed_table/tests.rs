@@ -1538,3 +1538,41 @@ fn a_vacuous_witness_is_void_once_its_bound_image_changes() {
         Err(SealedTableError::Node { node: 1, .. })
     ));
 }
+
+/// The index form of an entry is receipt-side evidence (`readfirstlane@<pc>`
+/// next to `load@<pc>` and `karg32:<off>`): the binder never parses it. A
+/// receipt of the wave-read form binds, is bounded and refused exactly like
+/// the others, and its case digest is its own.
+#[test]
+fn a_wave_read_index_receipt_binds_like_any_other_index_form() {
+    let with_index = |index: &str| {
+        let mut t = sealed_record(receipt::SEALED_BOUND_KERNARG, 16);
+        t.entries[0].index_expr = index.into();
+        record_with(vec![t])
+    };
+    let wave = with_index("readfirstlane@12");
+    assert_ne!(wave.case_digest, with_index("karg32:20").case_digest);
+    assert_ne!(wave.case_digest, with_index("readfirstlane@13").case_digest);
+    for (n, ok) in [(0, true), (3, true), (4, true), (5, false)] {
+        let fx = Fixture::with(&wave, n, Vec::new(), true);
+        match (fx.bind(), ok) {
+            (Ok(w), true) if n == 0 => assert_eq!(w.nodes()[0].vacuous, vec![0]),
+            (Ok(w), true) => assert_eq!(w.nodes()[0].tables[0].bound, n),
+            (Err(SealedTableError::BoundExceedsEntries { node: 0, .. }), false) => {}
+            (other, _) => panic!("n={n}: {other:?}"),
+        }
+    }
+    // The same refusals as the legacy forms: an unsealed table and a table
+    // whose live bytes changed since the seal.
+    let fx = Fixture::with(&wave, 4, Vec::new(), false);
+    assert!(matches!(fx.bind(), Err(SealedTableError::NotSealed(_))));
+    let fx = Fixture::with(&wave, 4, Vec::new(), true);
+    *fx.content.bytes.lock().unwrap() = table_bytes(&[W0, W0 + 8, W1 + 8, W1]);
+    assert!(fx.bind().is_err());
+    for (c, ok) in [(4, true), (5, false)] {
+        let mut t = sealed_record(receipt::SEALED_BOUND_CONST, c);
+        t.entries[0].index_expr = "readfirstlane@12".into();
+        let fx = Fixture::with(&record_with(vec![t]), 999, Vec::new(), true);
+        assert_eq!(fx.bind().is_ok(), ok, "const {c}");
+    }
+}
