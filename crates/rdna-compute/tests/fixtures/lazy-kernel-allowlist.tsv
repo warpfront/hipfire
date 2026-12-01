@@ -166,7 +166,6 @@ module	embedding_scatter_ext_f32	config-opt-in	Non-default configuration: vision
 module	emu_validate	developer-opt-in	Non-default developer override: HIPFIRE_EMU; rdna-compute/src/emu_validate.rs:1202
 module	ep_boundary_signal_wait	developer-opt-in	Non-default developer override: HIPFIRE_EP_BOUNDARY=kernel (Flash-Next EP); rdna-compute/src/dispatch.rs:9345-9353
 module	ffn_grouped_activation_pad	non-core-family	Generic GroupedMoeOp lowering is built only by Raon MoE (Qwen3.5/qwen4 do not construct GroupedMoeOp); hipfire-arch-raon/src/moe.rs:507
-module	ffn_moe_combine_policy	non-core-family	Generic GroupedMoeOp combine/bf16-round stage; only Raon builds GroupedMoeOp; hipfire-arch-raon/src/moe.rs:507
 module	ffn_moe_combine_policy_w2	non-core-family	Generic GroupedMoeOp combine stage; only Raon builds GroupedMoeOp; hipfire-arch-raon/src/moe.rs:507
 module	ffn_router_renorm	non-core-family	Generic GroupedMoeOp router (SigmoidBiasRenorm); only Raon builds GroupedMoeOp; hipfire-arch-raon/src/moe.rs:106
 module	ffn_situ	non-core-family	SiTU activation, Raon MoE only (FfnActivation::Situ); hipfire-arch-raon/src/moe.rs:97

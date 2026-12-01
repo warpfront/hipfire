@@ -18,6 +18,9 @@ use std::ffi::c_void;
 
 pub const SRC: &str = include_str!("../../../kernels/src/moe_grouped_qt44_iu4_sym.gfx12.hip");
 pub const MODULE: &str = "moe_grouped_qt44_iu4_sym_gfx12";
+/// Module of the one-row EXPERT-M1 twin ([`expert_m1`]); a uniquely named item so the registry coverage scan
+/// resolves it (a path-qualified `MODULE` is ambiguous across the crate).
+pub const EXPERT_M1_MODULE: &str = "moe_grouped_qt44_a8_sym_m1";
 
 /// Row fragments per wave and tile-run widths built into the module (`nt`, `rf`).
 pub const ENTRIES: [(usize, usize); 5] = [(1, 1), (2, 1), (4, 1), (1, 2), (2, 2)];
@@ -561,7 +564,7 @@ pub mod expert_m1 {
     use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
     pub const SRC: &str = include_str!("../../../kernels/src/moe_grouped_qt44_a8_sym_m1.hip");
-    pub const MODULE: &str = "moe_grouped_qt44_a8_sym_m1";
+    pub const MODULE: &str = super::EXPERT_M1_MODULE;
     /// Product symbols of the gate/up (K = 2304) and down (K = 1280) entries.
     pub const SYMBOL_GU: &str = "moe_grouped_qt44_a8_sym_m1_gu";
     pub const SYMBOL_DOWN: &str = "moe_grouped_qt44_a8_sym_m1_down";

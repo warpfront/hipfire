@@ -386,12 +386,12 @@ pub const HALO_HIPCC_OBJECTS: &[HipccObject] = &[
         symbol: crate::inkling2_hilo::INKLING2_CONTROL_UP_BLEND_HILO_FLAT_GFX11,
     },
     HipccObject {
-        module: expert_m1::MODULE,
+        module: crate::moe_grouped_qt44_iu4::EXPERT_M1_MODULE,
         src: expert_m1::SRC,
         symbol: expert_m1::SYMBOL_GU,
     },
     HipccObject {
-        module: expert_m1::MODULE,
+        module: crate::moe_grouped_qt44_iu4::EXPERT_M1_MODULE,
         src: expert_m1::SRC,
         symbol: expert_m1::SYMBOL_DOWN,
     },
