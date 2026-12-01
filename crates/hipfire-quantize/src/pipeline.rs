@@ -2504,27 +2504,32 @@ pub(crate) fn run() {
         eprintln!("Architecture: {arch_str} (id={arch_id})");
     }
     let is_moe = arch_id == 6;
-    // Inkling-2-Mini recipes: the XTS layout (B) and the F16-router control (A_R).
-    // Both are no-ops for every other invocation.
-    let inkling2_recipe = crate::inkling2_xts::resolve_recipe(
-        &args,
-        arch_id,
-        product_tier == Some(crate::model_filter::ProductTier::Xt),
-    )
-    .unwrap_or_else(|error| {
-        eprintln!("error: {error}");
-        std::process::exit(2);
-    });
+    // Inkling-2-Mini recipes: the XTS layout (B), the symmetric base rung,
+    // and the F16-router control (A_R). All three are no-ops for every other
+    // invocation.
+    let inkling2_recipe =
+        crate::inkling2_xts::resolve_recipe(&args, arch_id, product_tier).unwrap_or_else(|error| {
+            eprintln!("error: {error}");
+            std::process::exit(2);
+        });
     let inkling2_xts = inkling2_recipe.xts;
+    let inkling2_base = inkling2_recipe.base;
+    let inkling2_rung = inkling2_xts || inkling2_base;
     let inkling2_f16_router = inkling2_recipe.f16_router;
     let inkling2_layout = crate::inkling2_xts::Layout::mini();
-    if inkling2_xts {
+    if inkling2_rung {
         eprintln!(
-            "Inkling-2 XTS layout {}: symmetric qt44 attention/experts, padded down {}->{}, \
-             unit AWQ sidecars, F16 routers, affine embed",
+            "Inkling-2 {} layout {}: symmetric qt44 attention/experts, padded down {}->{}, \
+             unit AWQ sidecars, F16 routers, {} embed",
+            if inkling2_base { "base" } else { "XTS" },
             crate::inkling2_xts::LAYOUT_NAME,
             inkling2_layout.inter,
-            inkling2_layout.down_k_phys
+            inkling2_layout.down_k_phys,
+            if inkling2_base {
+                "symmetric"
+            } else {
+                "affine"
+            }
         );
     } else if inkling2_f16_router {
         eprintln!("Inkling-2: routers kept F16 from the source (A_R control)");
@@ -3628,8 +3633,8 @@ pub(crate) fn run() {
                 .strip_suffix(".experts.w13_weight")
                 .or_else(|| name.strip_suffix(".experts.w2_weight"))
                 .unwrap_or_else(|| panic!("unexpected inkling2 expert name {name}"));
-            if inkling2_xts {
-                // XTS layout: symmetric qt44 experts, down zero-padded 1152->1280
+            if inkling2_rung {
+                // XTS/base layout: symmetric qt44 experts, down zero-padded 1152->1280
                 // before the FWHT, one all-ones F16 sidecar per tensor.
                 let tensors = crate::inkling2_xts::encode_experts(
                     &inkling2_layout,
@@ -3700,11 +3705,11 @@ pub(crate) fn run() {
             continue;
         }
 
-        // ── Inkling-2 XTS (arch 24): calibrated attention + token IO ─────────────
+        // ── Inkling-2 XTS/base (arch 24): calibrated attention + token IO ──────
         // Attention: symmetric qt44 + unit sidecar. Embed: the incumbent affine
-        // encoder (the global symmetric flag and the xt tier's embed lift must
-        // not touch it). Unembed: symmetric qt44 RTN, no sidecar.
-        if inkling2_xts {
+        // encoder on `xt`, symmetric qt44 on `base` (the rung's only delta).
+        // Unembed: symmetric qt44 RTN, no sidecar.
+        if inkling2_rung {
             let attn_k = crate::inkling2_xts::attn_site_k(&inkling2_layout, name);
             let embed = crate::inkling2_xts::is_embed(name);
             let unembed = crate::inkling2_xts::is_unembed(name);
@@ -3724,7 +3729,7 @@ pub(crate) fn run() {
                 let tensors = if attn_k.is_some() {
                     crate::inkling2_xts::encode_attn(name, &f32_data, rows, k)
                 } else if embed {
-                    Ok(crate::inkling2_xts::encode_embed(name, &f32_data, rows, k))
+                    crate::inkling2_xts::encode_embed(name, &f32_data, rows, k, inkling2_base)
                 } else {
                     crate::inkling2_xts::encode_unembed(name, &f32_data, rows, k)
                 }
@@ -3735,12 +3740,16 @@ pub(crate) fn run() {
                 quantized_params += n_elements as u64;
                 eprintln!(
                     "  {:>8}: {} {:?} ({} elements){}",
-                    "XTS-qt44",
+                    if inkling2_base { "BASE-qt44" } else { "XTS-qt44" },
                     name,
                     meta.shape,
                     n_elements,
                     if embed {
-                        " [affine, copied encoder]"
+                        if inkling2_base {
+                            " [symmetric base rung]"
+                        } else {
+                            " [affine, copied encoder]"
+                        }
                     } else {
                         ""
                     }
@@ -4785,27 +4794,32 @@ pub(crate) fn run() {
         }
     }
 
-    // Inkling-2 XTS: certify the exact census before anything is written
+    // Inkling-2 XTS/base: certify the exact census before anything is written
     // (6,288 qt44+sidecar pairs, qt44 embed/unembed, F16 routers, 13,078 tensors).
-    if inkling2_xts {
+    if inkling2_rung {
         let entries: Vec<crate::inkling2_xts::Entry<'_>> = hfq_tensors
             .iter()
             .map(crate::inkling2_xts::Entry::from)
             .collect();
         if let Err(error) = crate::inkling2_xts::check_template(&inkling2_layout, &entries) {
-            eprintln!("error: inkling2 xts census: {error}; refusing to write");
+            eprintln!(
+                "error: inkling2 {} census: {error}; refusing to write",
+                if inkling2_base { "base" } else { "xts" }
+            );
             std::process::exit(2);
         }
         if hfq_tensors.len() != crate::inkling2_xts::MINI_TOTAL_TENSORS {
             eprintln!(
-                "error: inkling2 xts census: {} tensors, expected {}; refusing to write",
+                "error: inkling2 {} census: {} tensors, expected {}; refusing to write",
+                if inkling2_base { "base" } else { "xts" },
                 hfq_tensors.len(),
                 crate::inkling2_xts::MINI_TOTAL_TENSORS
             );
             std::process::exit(2);
         }
         eprintln!(
-            "  Inkling-2 XTS census OK: {} tensors, {} AWQ sidecars",
+            "  Inkling-2 {} census OK: {} tensors, {} AWQ sidecars",
+            if inkling2_base { "base" } else { "XTS" },
             hfq_tensors.len(),
             inkling2_layout.sidecars()
         );
@@ -4853,7 +4867,7 @@ pub(crate) fn run() {
                 );
             }
             obj.insert("hipfire_base_format".to_string(), format.to_string().into());
-            if inkling2_xts {
+            if inkling2_rung {
                 crate::inkling2_xts::stamp_metadata(obj, &inkling2_layout);
             }
             // Explicit route identity: the runtime selects the MQ4R / MQ4RS
@@ -4967,7 +4981,7 @@ pub(crate) fn run() {
         }
     }
 
-    if inkling2_xts {
+    if inkling2_rung {
         // Room for the final-code import's longer manifest (see reserve_front_slack).
         metadata_json = crate::inkling2_xts::reserve_front_slack(&metadata_json, &hfq_tensors)
             .unwrap_or_else(|error| {
