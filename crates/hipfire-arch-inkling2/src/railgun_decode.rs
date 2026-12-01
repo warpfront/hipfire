@@ -253,10 +253,9 @@ pub trait AdmitEnv {
     fn device_ordinal(&self) -> i32;
     /// Exact gfx1100 (the only card the pinned G4 table covers).
     fn is_gfx1100(&self) -> bool;
-    /// The exact owned-decode arch of the device (gfx1100 or gfx1151), `None` for every other card. Default:
-    /// gfx1100 iff [`Self::is_gfx1100`]. Only gfx1100 has a pinned G4 table; [`admit`] looks the table up
-    /// by the program's arch, so a gfx1151 program passes the process gate and then declines
-    /// `NotQualifiedDevice` (no table, never an attach).
+    /// The exact owned-decode arch of the device (gfx1100, gfx1151 or gfx1201), `None` for every other card.
+    /// Default: gfx1100 iff [`Self::is_gfx1100`]. gfx1100 and gfx1201 have a pinned G4 table ([`admit`] looks
+    /// the table up by the program's arch and attaches it); gfx1151 has none and plans strict, never an attach.
     fn owned_arch(&self) -> Option<OwnedArch> {
         self.is_gfx1100().then_some(OwnedArch::Gfx1100)
     }
@@ -859,7 +858,7 @@ pub fn admit(
     // between makes the grant stale, never silently current.
     let free_count = env.free_count();
     let halo = is_halo_program(program);
-    // The program is admitted on the device of its own exact arch only (the process gate above accepts either
+    // The program is admitted on the device of its own exact arch only (the process gate above accepts any
     // owned arch): a gfx1151 program on a gfx1100 device, or the reverse, is not this device's.
     if env.owned_arch() != OwnedArch::from_name(&program.arch) {
         return Err(Declined::load(DeclineReason::NotQualifiedDevice));
@@ -2014,6 +2013,8 @@ mod tests {
         inventory: RefCell<WeightInventory>,
         /// The device is exact gfx1151 (Halo): its owned arch is gfx1151 whatever `gfx1100` says.
         halo: bool,
+        /// The device is exact gfx1201 (R9700): its owned arch is gfx1201 whatever `gfx1100` says.
+        r9: bool,
     }
 
     fn alloc(base: u64, bytes: u64, kind: AllocationKind, seq: u64) -> LiveAllocation {
@@ -2077,6 +2078,7 @@ mod tests {
             planned: Cell::new(0),
             inventory: RefCell::new(WeightInventory::default()),
             halo: false,
+            r9: false,
         }
     }
 
@@ -2096,6 +2098,8 @@ mod tests {
         fn owned_arch(&self) -> Option<OwnedArch> {
             if self.halo {
                 Some(OwnedArch::Gfx1151)
+            } else if self.r9 {
+                Some(OwnedArch::Gfx1201)
             } else {
                 self.gfx1100.then_some(OwnedArch::Gfx1100)
             }
@@ -2643,6 +2647,60 @@ mod tests {
 
     fn halo_declined(m: &Mock) -> Declined {
         admit(m, &halo_fixture(), &owners()).expect_err("must decline")
+    }
+
+    fn r9_fixture() -> KernelProgram {
+        KernelProgram {
+            arch: "gfx1201".into(),
+            ..fixture()
+        }
+    }
+
+    fn r9_mock() -> Mock {
+        Mock {
+            r9: true,
+            gfx1100: false,
+            ..mock()
+        }
+    }
+
+    /// gfx1201 rides the attached arm: the program is planned under the exact gfx1201 table (not the strict
+    /// Halo table), the hazard resources come from that table and the attach goes through `plan_g4`.
+    #[test]
+    fn gfx1201_passes_the_process_gate_and_takes_the_g4_attach_arm() {
+        let m = r9_mock();
+        assert_eq!(admit_process(&m), Ok(0));
+        assert!(!is_halo_program(&r9_fixture()));
+        let a = admit(&m, &r9_fixture(), &owners()).expect("admitted");
+        assert_eq!(m.planned.get(), 1, "the attach arm plans once through G4");
+        assert_eq!(a.ledger.len(), 2);
+        assert_eq!(
+            hazard_table(&r9_fixture()).unwrap().arch,
+            "gfx1201",
+            "the exact gfx1201 table"
+        );
+    }
+
+    #[test]
+    fn gfx1201_and_the_other_owned_arches_never_cross() {
+        // A gfx1100 or gfx1151 program on a gfx1201 device, and a gfx1201 program elsewhere, is not that
+        // device's: load-sticky NotQualifiedDevice before any plan.
+        let r9 = r9_mock();
+        for program in [fixture(), halo_fixture()] {
+            let d = admit(&r9, &program, &owners()).expect_err("must decline");
+            assert_eq!(
+                d,
+                Declined {
+                    scope: DeclineScope::LoadSticky,
+                    reason: DeclineReason::NotQualifiedDevice
+                }
+            );
+        }
+        for m in [mock(), halo_mock()] {
+            let d = admit(&m, &r9_fixture(), &owners()).expect_err("must decline");
+            assert_eq!(d.reason, DeclineReason::NotQualifiedDevice);
+        }
+        assert_eq!(r9.planned.get(), 0);
     }
 
     #[test]

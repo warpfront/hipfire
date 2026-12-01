@@ -80,26 +80,33 @@ pub enum Subst {
 /// The bit of an [`OwnedSubstSet`] that marks it as a Halo (exact gfx1151) set.
 const HALO_TAG: u16 = 1 << 15;
 
+/// The bit of an [`OwnedSubstSet`] that marks it as an R9700 (exact gfx1201) set.
+const R9_TAG: u16 = 1 << 14;
+
 /// The exact cards the owned decode program is built for. Everything else is refused.
 ///
 /// * `Gfx1100`: the M4b program (lab, G4 attach with the pinned gfx1100 table).
 /// * `Gfx1151`: the Halo program (lab only, strict `UnreceiptedSystem` plan with the I2 Halo lowerer; no G4
 ///   table exists and none is attached).
+/// * `Gfx1201`: the R9700 program (lab only; strict `UnreceiptedSystem` on the exact-gfx1201 product table, or
+///   the G4 attach with the pinned gfx1201 table, which keeps every System the plan derives).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum OwnedArch {
     Gfx1100,
     Gfx1151,
+    Gfx1201,
 }
 
 impl OwnedArch {
     /// Every admitted card.
-    pub const ALL: [Self; 2] = [Self::Gfx1100, Self::Gfx1151];
+    pub const ALL: [Self; 3] = [Self::Gfx1100, Self::Gfx1151, Self::Gfx1201];
 
-    /// Exact arch name only (`gfx1151x`, `gfx1150`, `gfx1201`, ... are `None`).
+    /// Exact arch name only (`gfx1151x`, `gfx1150`, `gfx1200`, ... are `None`).
     pub fn from_name(name: &str) -> Option<Self> {
         match name {
             "gfx1100" => Some(Self::Gfx1100),
             "gfx1151" => Some(Self::Gfx1151),
+            "gfx1201" => Some(Self::Gfx1201),
             _ => None,
         }
     }
@@ -109,6 +116,8 @@ impl OwnedArch {
             Some(Self::Gfx1100)
         } else if caps.is_gfx1151() {
             Some(Self::Gfx1151)
+        } else if caps.is_gfx1201() {
+            Some(Self::Gfx1201)
         } else {
             None
         }
@@ -118,6 +127,7 @@ impl OwnedArch {
         match self {
             Self::Gfx1100 => "gfx1100",
             Self::Gfx1151 => "gfx1151",
+            Self::Gfx1201 => "gfx1201",
         }
     }
 
@@ -126,21 +136,27 @@ impl OwnedArch {
         match self {
             Self::Gfx1100 => OwnedSubstSet::M4B,
             Self::Gfx1151 => OwnedSubstSet::HALO,
+            Self::Gfx1201 => OwnedSubstSet::R9,
         }
     }
 
-    /// Whether the owned program of this arch attaches a G4 table. Only gfx1100 has one pinned; gfx1151 is
-    /// strict `UnreceiptedSystem` and never attaches.
+    /// Whether the owned program of this arch attaches a G4 table. gfx1100 and gfx1201 have one pinned
+    /// (`railgun::g4`); gfx1151 is strict `UnreceiptedSystem` and never attaches.
     pub const fn attaches_g4(self) -> bool {
-        matches!(self, Self::Gfx1100)
+        matches!(self, Self::Gfx1100 | Self::Gfx1201)
     }
 
     /// Whether `set` may be entered on this arch: a Halo-tagged subset of [`OwnedSubstSet::HALO`] on gfx1151
-    /// only; an untagged subset of [`OwnedSubstSet::M4B`] on gfx1100 only.
+    /// only; an R9-tagged subset of [`OwnedSubstSet::R9`] on gfx1201 only; an untagged subset of
+    /// [`OwnedSubstSet::M4B`] on gfx1100 only.
     pub fn admits(self, set: OwnedSubstSet) -> bool {
         let own = self.substs().raw();
-        let tagged = set.raw() & HALO_TAG != 0;
-        tagged == (self == Self::Gfx1151) && set.raw() & !own == 0
+        let tag = match self {
+            Self::Gfx1100 => 0,
+            Self::Gfx1151 => HALO_TAG,
+            Self::Gfx1201 => R9_TAG,
+        };
+        set.raw() & (HALO_TAG | R9_TAG) == tag && set.raw() & !own == 0
     }
 
     /// The scope check of [`Gpu::owned_subst_enter`] without a device: `arch` is the device's
@@ -152,7 +168,7 @@ impl OwnedArch {
     ) -> Result<Self, String> {
         let Some(arch) = arch else {
             return Err(format!(
-                "owned substitution: exact gfx1100 or gfx1151 only, this device is {device}"
+                "owned substitution: exact gfx1100, gfx1151 or gfx1201 only, this device is {device}"
             ));
         };
         if !arch.admits(set) {
@@ -169,6 +185,7 @@ impl OwnedArch {
         match self {
             Self::Gfx1100 => is_m4b_owned_object(symbol, digest_hex),
             Self::Gfx1151 => is_halo_owned_object(symbol, digest_hex),
+            Self::Gfx1201 => is_r9_owned_object(symbol, digest_hex),
         }
     }
 }
@@ -198,6 +215,13 @@ impl OwnedSubstSet {
             | (1 << Subst::Segs as u8)
             | (1 << Subst::Experts as u8),
     );
+
+    /// The seams the exact-gfx1201 (R9700) owned program substitutes. The R9 tag bit marks the set as the
+    /// R9700's, so [`OwnedArch::admit_scope`] refuses it on any other card and refuses [`Self::M4B`] and
+    /// [`Self::HALO`] on this one. Only the route-row pair (admitted on gfx1201 by `railgun-cert`) is a seam
+    /// today; each closed family adds its seam here and its object to [`R9_PINNED_OBJECTS`] /
+    /// [`R9_HIPCC_OBJECTS`]. The expert seam stays out: gfx1201 binds the M1 twin as its product default.
+    pub const R9: Self = Self(R9_TAG | (1 << Subst::RouteRow as u8));
 
     fn bit(s: Subst) -> u16 {
         1 << (s as u8)
@@ -407,7 +431,60 @@ pub const HALO_HIPCC_OBJECTS: &[HipccObject] = &[
     },
 ];
 
+/// Whether `symbol` (or, when known, the loaded object digest) is an owned object of exact gfx1201: an entry
+/// of [`R9_PINNED_OBJECTS`] / [`R9_HIPCC_OBJECTS`].
+pub fn is_r9_owned_object(symbol: &str, digest_hex: Option<&str>) -> bool {
+    R9_PINNED_OBJECTS.iter().any(|o| o.symbol == symbol)
+        || R9_HIPCC_OBJECTS.iter().any(|o| o.symbol == symbol)
+        || digest_hex.is_some_and(|d| R9_PINNED_OBJECTS.iter().any(|o| o.sha256 == d))
+}
+
+/// Pinned, receipt-carrying PM objects the exact-gfx1201 scope registers. Hook: W2 (the mix family,
+/// [`obj::MIX_GFX1201`]) and any later family closed with a pinned object adds its [`obj::PinnedObject`] here.
+/// Empty today.
+pub const R9_PINNED_OBJECTS: &[&obj::PinnedObject] = &[];
+
+/// hipcc objects the exact-gfx1201 scope loads before collection. Hook: a work item that closes a family with
+/// a hipcc object (flat FA2 partial, own post, flat hi/lo, flat segs, the fused route row) adds its
+/// [`HipccObject`] here and its seam to [`OwnedSubstSet::R9`]. Today: the owned route-row pair.
+pub const R9_HIPCC_OBJECTS: &[HipccObject] = &[
+    HipccObject {
+        module: INKLING2_FUSE_ROW_ROUTE_OWN_MODULE,
+        src: INKLING2_FUSE_ROW_ROUTE_OWN_GFX11_HIP_SRC,
+        symbol: INKLING2_FZ_ROUTE_TOPK_OWN,
+    },
+    HipccObject {
+        module: INKLING2_FUSE_ROW_ROUTE_OWN_MODULE,
+        src: INKLING2_FUSE_ROW_ROUTE_OWN_GFX11_HIP_SRC,
+        symbol: INKLING2_FZ_ROUTE_PROD_OWN,
+    },
+];
+
 impl Gpu {
+    /// [`Gpu::owned_subst_register`] on exact gfx1201: [`R9_PINNED_OBJECTS`] (pin + receipt admitted, owner
+    /// proven), then [`R9_HIPCC_OBJECTS`]. There is no mix family table until W2 binds it.
+    fn owned_subst_register_r9(&mut self) -> Result<Arc<OwnedTables>, String> {
+        let mut pinned = Vec::new();
+        for o in R9_PINNED_OBJECTS {
+            let facts = self
+                .railgun_register_pinned_object(
+                    o.module,
+                    Arc::from(o.image),
+                    o.sha256,
+                    o.receipt,
+                    &[o.symbol],
+                )?
+                .remove(0);
+            pinned.push((o.sha256.to_owned(), o.symbol.to_owned(), facts));
+        }
+        for h in R9_HIPCC_OBJECTS {
+            self.ensure_kernel(h.module, h.src, h.symbol)
+                .map_err(|e| format!("owned substitution: load {}: {e:?}", h.symbol))?;
+        }
+        let mix: Arc<[MixEntry]> = Arc::from(Vec::new());
+        Ok(Arc::new(OwnedTables { mix, pinned }))
+    }
+
     /// [`Gpu::owned_subst_register`] on exact gfx1151: the 11 Halo mix twins, then [`HALO_PINNED_OBJECTS`]
     /// (pin + receipt admitted, owner proven), then [`HALO_HIPCC_OBJECTS`].
     fn owned_subst_register_halo(&mut self) -> Result<Arc<OwnedTables>, String> {
@@ -440,7 +517,7 @@ impl Gpu {
     pub fn owned_subst_register(&mut self) -> Result<Arc<OwnedTables>, String> {
         let arch = OwnedArch::of(&self.arch_caps).ok_or_else(|| {
             format!(
-                "owned substitution: exact gfx1100 or gfx1151 only, this device is {}",
+                "owned substitution: exact gfx1100, gfx1151 or gfx1201 only, this device is {}",
                 self.arch
             )
         })?;
@@ -449,6 +526,9 @@ impl Gpu {
         }
         if arch == OwnedArch::Gfx1151 {
             return self.owned_subst_register_halo();
+        }
+        if arch == OwnedArch::Gfx1201 {
+            return self.owned_subst_register_r9();
         }
         let (mix, mut pinned) = self.inkling2_mix_pm_register_gfx1100()?;
         for o in [&obj::HILO_DOWN_GFX1100, &obj::HILO_BLEND_GFX1100] {
@@ -512,7 +592,7 @@ impl Gpu {
         Ok(Arc::new(OwnedTables { mix, pinned }))
     }
 
-    /// Enter the substitution scope. Errors: not an [`OwnedArch`] (exact gfx1100 or gfx1151), a set the
+    /// Enter the substitution scope. Errors: not an [`OwnedArch`] (exact gfx1100, gfx1151 or gfx1201), a set the
     /// device's arch does not admit ([`OwnedArch::admit_scope`]), a scope already active (nested), a Redline
     /// recorder window or a HIP-graph capture open. The scope ends when the guard drops.
     pub fn owned_subst_enter(
@@ -925,25 +1005,70 @@ mod tests {
     }
 
     #[test]
-    fn only_exact_gfx1100_and_gfx1151_are_owned_arches() {
+    fn only_exact_gfx1100_gfx1151_and_gfx1201_are_owned_arches() {
         assert_eq!(OwnedArch::from_name("gfx1100"), Some(OwnedArch::Gfx1100));
         assert_eq!(OwnedArch::from_name("gfx1151"), Some(OwnedArch::Gfx1151));
+        assert_eq!(OwnedArch::from_name("gfx1201"), Some(OwnedArch::Gfx1201));
         for other in [
-            "gfx1201", "gfx1200", "gfx1101", "gfx1150", "gfx1152", "gfx942", "gfx900", "gfx1151x",
-            "gfx1100x", "",
+            "gfx1200", "gfx1101", "gfx1150", "gfx1152", "gfx942", "gfx900", "gfx1151x", "gfx1100x",
+            "gfx1201x", "",
         ] {
             assert_eq!(OwnedArch::from_name(other), None, "{other}");
             let e = OwnedArch::admit_scope(OwnedArch::from_name(other), other, OwnedSubstSet::M4B)
                 .unwrap_err();
-            assert!(e.contains("exact gfx1100 or gfx1151 only"), "{e}");
+            assert!(e.contains("exact gfx1100, gfx1151 or gfx1201 only"), "{e}");
             assert!(OwnedArch::admit_scope(
                 OwnedArch::from_name(other),
                 other,
                 OwnedSubstSet::HALO
             )
             .is_err());
+            assert!(
+                OwnedArch::admit_scope(OwnedArch::from_name(other), other, OwnedSubstSet::R9)
+                    .is_err()
+            );
         }
         assert!(OwnedArch::Gfx1100.attaches_g4() && !OwnedArch::Gfx1151.attaches_g4());
+        assert!(OwnedArch::Gfx1201.attaches_g4());
+        assert_eq!(
+            OwnedArch::ALL.map(OwnedArch::name),
+            ["gfx1100", "gfx1151", "gfx1201"]
+        );
+    }
+
+    #[test]
+    fn the_r9_set_enters_only_on_gfx1201() {
+        let a1201 = Some(OwnedArch::Gfx1201);
+        assert!(OwnedArch::admit_scope(a1201, "gfx1201", OwnedSubstSet::R9).is_ok());
+        assert!(OwnedArch::admit_scope(a1201, "gfx1201", OwnedSubstSet::M4B).is_err());
+        assert!(OwnedArch::admit_scope(a1201, "gfx1201", OwnedSubstSet::HALO).is_err());
+        // An untagged partial set never enters gfx1201; the R9 set never enters the other cards.
+        let part = OwnedSubstSet::NONE.with(Subst::RouteRow);
+        assert!(OwnedArch::admit_scope(a1201, "gfx1201", part).is_err());
+        for (arch, name) in [
+            (OwnedArch::Gfx1100, "gfx1100"),
+            (OwnedArch::Gfx1151, "gfx1151"),
+        ] {
+            assert!(OwnedArch::admit_scope(Some(arch), name, OwnedSubstSet::R9).is_err());
+        }
+        // Today's R9 members: the route-row pair only; nothing of the other families before its work item.
+        assert!(OwnedSubstSet::R9.contains(Subst::RouteRow));
+        for sub in [
+            Subst::Mix,
+            Subst::Hilo,
+            Subst::AttnPartial,
+            Subst::AttnPost,
+            Subst::Sink,
+            Subst::Segs,
+            Subst::Experts,
+        ] {
+            assert!(!OwnedSubstSet::R9.contains(sub));
+        }
+        assert_eq!(OwnedArch::Gfx1201.substs(), OwnedSubstSet::R9);
+        assert!(OwnedArch::Gfx1201.is_owned_object(INKLING2_FZ_ROUTE_TOPK_OWN, None));
+        assert!(OwnedArch::Gfx1201.is_owned_object(INKLING2_FZ_ROUTE_PROD_OWN, None));
+        assert!(!OwnedArch::Gfx1201.is_owned_object("inkling2_fz_route_row_f32", None));
+        assert!(!OwnedArch::Gfx1100.is_owned_object("moe_grouped_qt44_a8_sym_m1_gu", None));
     }
 
     #[test]

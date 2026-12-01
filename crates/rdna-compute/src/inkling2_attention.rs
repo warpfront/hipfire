@@ -1088,7 +1088,15 @@ impl Gpu {
                 self.arch
             ));
         };
-        if owned && crate::owned_subst::OwnedArch::of(&self.arch_caps).is_none() {
+        // The gfx11 own object: exact gfx1100 / gfx1151 only (the gfx1201 flat object is its own work item).
+        if owned
+            && !matches!(
+                crate::owned_subst::OwnedArch::of(&self.arch_caps),
+                Some(
+                    crate::owned_subst::OwnedArch::Gfx1100 | crate::owned_subst::OwnedArch::Gfx1151
+                )
+            )
+        {
             return bad(format!(
                 "owned partial: exact gfx1100 or gfx1151 only, not {}",
                 self.arch

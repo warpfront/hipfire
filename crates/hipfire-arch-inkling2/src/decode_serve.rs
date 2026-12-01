@@ -135,6 +135,11 @@ pub enum OwnedDecodePolicy {
     /// incumbent.
     #[cfg(feature = "lab")]
     TryQualifiedGfx1151,
+    /// Exact gfx1201 (R9700): the owned program through the retained PM4 route like gfx1100, G4-admitted on
+    /// the authenticated pinned gfx1201 table, which keeps every System the plan derives
+    /// (`HIPFIRE_LAB_INKLING2_OWNED_GFX1201=1`). On any other card it is the incumbent.
+    #[cfg(feature = "lab")]
+    TryQualifiedGfx1201,
 }
 
 /// The decode backends of a load.
@@ -816,7 +821,13 @@ impl DecodeServe {
         let lab_route_r = self.lab_route_r;
         #[cfg(not(feature = "lab"))]
         let lab_route_r = false;
-        if gfx1100_owned_applies(backend, policy, lab_route_r) {
+        #[cfg(feature = "lab")]
+        let owned_applies = (gfx1100_owned_applies(backend, policy, lab_route_r)
+            && !gpu.arch_caps.is_gfx1201())
+            || (gfx1201_owned_applies(backend, policy, lab_route_r) && gpu.arch_caps.is_gfx1201());
+        #[cfg(not(feature = "lab"))]
+        let owned_applies = gfx1100_owned_applies(backend, policy, lab_route_r);
+        if owned_applies {
             match self.owned_step(bundle, gpu, token_id, pos, logits) {
                 OwnedStep::Committed => {
                     self.announce("owned whole-step railgun program");
@@ -1566,12 +1577,17 @@ fn policy_for(caps: &ArchCaps, env_enabled: bool) -> OwnedDecodePolicy {
 }
 
 /// The default policy of a load on `caps`: [`policy_for`], and under `lab` the exact-gfx1151 opt-in
-/// ([`LAB_OWNED_HALO_ENV`]) where that gives the incumbent.
+/// ([`LAB_OWNED_HALO_ENV`]) and the exact-gfx1201 opt-in ([`LAB_OWNED_GFX1201_ENV`]) where that gives the
+/// incumbent.
 pub fn owned_default_policy(caps: &ArchCaps) -> OwnedDecodePolicy {
     let env_enabled = owned_env_enabled() == Ok(true);
     #[cfg(feature = "lab")]
     {
-        policy_with_lab_halo(caps, env_enabled, lab_owned_halo_requested())
+        policy_with_lab_gfx1201(
+            caps,
+            policy_with_lab_halo(caps, env_enabled, lab_owned_halo_requested()),
+            lab_owned_gfx1201_requested(),
+        )
     }
     #[cfg(not(feature = "lab"))]
     {
@@ -1594,6 +1610,21 @@ pub fn lab_owned_halo_requested() -> bool {
     *REQUESTED
 }
 
+/// The lab opt-in environment variable of the exact-gfx1201 (R9700) owned route: exactly `1` asks for
+/// [`OwnedDecodePolicy::TryQualifiedGfx1201`] on every load of the process (read once; immutable per load).
+/// Default off. Anything else is off. It selects nothing on any other card.
+#[cfg(feature = "lab")]
+pub const LAB_OWNED_GFX1201_ENV: &str = "HIPFIRE_LAB_INKLING2_OWNED_GFX1201";
+
+/// Whether the process asked for the R9700 owned route (lab; `HIPFIRE_LAB_INKLING2_OWNED_GFX1201=1`).
+#[cfg(feature = "lab")]
+pub fn lab_owned_gfx1201_requested() -> bool {
+    static REQUESTED: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| {
+        hipfire_config::developer_var(LAB_OWNED_GFX1201_ENV).as_deref() == Ok("1")
+    });
+    *REQUESTED
+}
+
 /// [`policy_for`] plus the lab Halo opt-in: on exact gfx1151 `halo` selects the Halo policy. The gfx1100
 /// default is [`policy_for`]'s alone: a card is one or the other.
 #[cfg(feature = "lab")]
@@ -1603,6 +1634,22 @@ fn policy_with_lab_halo(caps: &ArchCaps, env_enabled: bool, halo: bool) -> Owned
             OwnedDecodePolicy::TryQualifiedGfx1151
         }
         p => p,
+    }
+}
+
+/// `base` (a [`policy_with_lab_halo`] result) plus the lab gfx1201 opt-in: on exact gfx1201 `gfx1201` selects
+/// the R9700 policy where `base` is the incumbent. A card is one or the other, so the gfx1100 default and the
+/// Halo opt-in are never touched.
+#[cfg(feature = "lab")]
+fn policy_with_lab_gfx1201(
+    caps: &ArchCaps,
+    base: OwnedDecodePolicy,
+    gfx1201: bool,
+) -> OwnedDecodePolicy {
+    if base == OwnedDecodePolicy::Incumbent && gfx1201 && caps.is_gfx1201() {
+        OwnedDecodePolicy::TryQualifiedGfx1201
+    } else {
+        base
     }
 }
 
@@ -1646,6 +1693,11 @@ pub fn owned_registry_prelude(gpu: &Gpu) -> Result<(), String> {
         if gpu.arch_caps.is_gfx1151() && lab_owned_halo_requested() {
             hip_bridge::registry::enable_programmatic();
         }
+        // Lab: the gfx1201 opt-in needs the same provenance (the pinned-table route; no corpus gate: lab only).
+        #[cfg(feature = "lab")]
+        if gpu.arch_caps.is_gfx1201() && lab_owned_gfx1201_requested() {
+            hip_bridge::registry::enable_programmatic();
+        }
         return Ok(());
     }
     if registry_enabled(&gpu.arch_caps, owned_env_enabled()?, || {
@@ -1668,6 +1720,13 @@ fn owned_ledger_log() -> bool {
 /// the gfx1100 policy, no lab bypass.
 fn gfx1100_owned_applies(backend: DecodeBackend, policy: OwnedDecodePolicy, route_r: bool) -> bool {
     backend == DecodeBackend::Pm4 && policy == OwnedDecodePolicy::TryQualifiedGfx1100 && !route_r
+}
+
+/// Whether the owned program of exact gfx1201 takes this token: the PM4-eligible branch of the step under the
+/// gfx1201 policy, no lab bypass (the caller adds the exact-device check).
+#[cfg(feature = "lab")]
+fn gfx1201_owned_applies(backend: DecodeBackend, policy: OwnedDecodePolicy, route_r: bool) -> bool {
+    backend == DecodeBackend::Pm4 && policy == OwnedDecodePolicy::TryQualifiedGfx1201 && !route_r
 }
 
 /// Whether the Halo owned program takes a token the step's pick routed to eager with `why`: the Halo policy
@@ -2867,6 +2926,72 @@ mod halo_route_tests {
             DecodeBackend::Pm4,
             OwnedDecodePolicy::TryQualifiedGfx1151,
             false
+        ));
+    }
+
+    /// The gfx1201 opt-in selects its policy only on exact gfx1201 (where the default is the incumbent), no
+    /// other card moves, the hook is the PM4-eligible branch under that policy alone, and no other policy
+    /// reaches it.
+    #[test]
+    fn the_gfx1201_opt_in_selects_gfx1201_only_and_its_hook_is_its_own() {
+        let r9 = caps("gfx1201");
+        let base = policy_with_lab_halo(&r9, true, true);
+        assert_eq!(base, OwnedDecodePolicy::Incumbent);
+        assert_eq!(
+            policy_with_lab_gfx1201(&r9, base, false),
+            OwnedDecodePolicy::Incumbent
+        );
+        assert_eq!(
+            policy_with_lab_gfx1201(&r9, base, true),
+            OwnedDecodePolicy::TryQualifiedGfx1201
+        );
+        // The gfx1100 default and the Halo opt-in are never moved by it; every other card ignores it.
+        for (arch, kill_on, halo) in [
+            ("gfx1100", true, false),
+            ("gfx1100", false, false),
+            ("gfx1151", true, true),
+            ("gfx1151", true, false),
+            ("gfx1200", true, false),
+            ("gfx942", true, false),
+            ("", true, false),
+        ] {
+            let c = caps(arch);
+            let base = policy_with_lab_halo(&c, kill_on, halo);
+            for opt in [false, true] {
+                assert_eq!(policy_with_lab_gfx1201(&c, base, opt), base, "{arch:?}");
+            }
+        }
+        assert_ne!(LAB_OWNED_GFX1201_ENV, LAB_OWNED_HALO_ENV);
+        for policy in ALL_POLICIES
+            .into_iter()
+            .chain([OwnedDecodePolicy::TryQualifiedGfx1201])
+        {
+            for backend in [
+                DecodeBackend::Eager,
+                DecodeBackend::Graph,
+                DecodeBackend::Pm4,
+            ] {
+                for route_r in [false, true] {
+                    let want = backend == DecodeBackend::Pm4
+                        && policy == OwnedDecodePolicy::TryQualifiedGfx1201
+                        && !route_r;
+                    assert_eq!(gfx1201_owned_applies(backend, policy, route_r), want);
+                }
+            }
+        }
+        assert!(!gfx1100_owned_applies(
+            DecodeBackend::Pm4,
+            OwnedDecodePolicy::TryQualifiedGfx1201,
+            false
+        ));
+        // The Halo hook never takes a gfx1201 token either.
+        let u = unpinned();
+        assert!(!halo_owned_selected(
+            OwnedDecodePolicy::TryQualifiedGfx1201,
+            true,
+            false,
+            &u,
+            Some(&u)
         ));
     }
 
