@@ -3919,7 +3919,7 @@ mod tests {
 mod xts_gpu_tests {
     use super::*;
     use crate::weights::xts_tests::{build, f16_vec, put, sym_qt44, tiny_cfg, weights_with};
-    use crate::weights::{certify_xts, AWQ_SIDECAR_SUFFIX};
+    use crate::weights::{certify_xts, AWQ_SIDECAR_SUFFIX, XtsTier};
 
     fn inputs(arch: &str) -> XtsRouteInputs {
         XtsRouteInputs {
@@ -4207,7 +4207,7 @@ mod xts_gpu_tests {
     fn stage_matches_cpu(cfg: Inkling2Config) {
         let mut map = build(&cfg);
         vary_expert_sidecars(&mut map, cfg.inter);
-        let cert = certify_xts(&map, &cfg).unwrap();
+        let cert = certify_xts(&map, &cfg, XtsTier::Xt).unwrap();
         let w = weights_with(map, Some(cert));
         let e = cfg.n_embd;
         let inter = cfg.inter;
