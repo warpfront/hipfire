@@ -29,7 +29,7 @@ use rdna_compute::inkling2_fuse_row::{
     INKLING2_FUSE_ROW_ROUTE_OWN_MODULE, INKLING2_FZ_ROUTE_PROD_OWN, INKLING2_FZ_ROUTE_ROW,
     INKLING2_FZ_ROUTE_ROW_FUSED_OWN, INKLING2_FZ_ROUTE_TOPK_OWN,
 };
-use rdna_compute::replay::{ReplayBackendRequest, ReplayController};
+use rdna_compute::plan_sink::{PlanSink, PlannedOp};
 use rdna_compute::{Gpu, GpuTensor};
 
 const POISON: u8 = 0xA5;
@@ -52,19 +52,11 @@ impl Lcg {
     }
 }
 
-fn gfx1100() -> Option<Gpu> {
+/// The card of the owned route row: gfx1100 or gfx1201 (the same HIP source, recompiled per target).
+fn owned_card() -> Option<Gpu> {
     let gpu = Gpu::init().expect("GPU required");
-    if gpu.arch != "gfx1100" {
-        eprintln!("skip: {} is not gfx1100", gpu.arch);
-        return None;
-    }
-    Some(gpu)
-}
-
-fn gfx1201() -> Option<Gpu> {
-    let gpu = Gpu::init().expect("GPU required");
-    if gpu.arch != "gfx1201" {
-        eprintln!("skip: {} is not gfx1201", gpu.arch);
+    if gpu.arch != "gfx1100" && gpu.arch != "gfx1201" {
+        eprintln!("skip: {} is neither gfx1100 nor gfx1201", gpu.arch);
         return None;
     }
     Some(gpu)
@@ -547,18 +539,11 @@ fn check_against_incumbent(gpu: &mut Gpu, candidates: &[Mode]) {
 
 /// Incumbent / split pair / guarded fused, three-way bytewise (RR:48-52 coverage).
 #[test]
-#[ignore = "requires gfx1100"]
-fn owned_route_row_is_bitwise_the_incumbent_gfx1100() {
-    let Some(mut gpu) = gfx1100() else { return };
+#[ignore = "requires gfx1100 or gfx1201"]
+fn owned_route_row_is_bitwise_the_incumbent() {
+    let Some(mut gpu) = owned_card() else { return };
+    println!("arch {}", gpu.arch);
     check_against_incumbent(&mut gpu, &[Mode::Split, Mode::Fused]);
-}
-
-/// The guarded fused kernel against the incumbent on gfx1201 (no split object exists there).
-#[test]
-#[ignore = "requires gfx1201"]
-fn fused_route_row_is_bitwise_the_incumbent_gfx1201() {
-    let Some(mut gpu) = gfx1201() else { return };
-    check_against_incumbent(&mut gpu, &[Mode::Fused]);
 }
 
 struct Rec {
@@ -566,29 +551,74 @@ struct Rec {
     grid: [u32; 3],
     block: [u32; 3],
     kernarg: Vec<u8>,
+    /// SHA-256 (hex) of the code object the launch was planned against (the loaded object).
+    digest: String,
 }
 
-fn record(gpu: &mut Gpu, body: impl FnOnce(&mut Gpu)) -> Vec<Rec> {
-    gpu.replay = ReplayController::new_armed(ReplayBackendRequest::Auto);
-    gpu.replay.begin_capture().expect("open recording window");
-    body(gpu);
-    gpu.replay.finish_capture().expect("close recording window");
-    gpu.replay
-        .recorded_launches()
+/// The launches one `mode` run issues, collected by the plan sink (nothing executes). The replay
+/// recorder is not used: it refuses the owned pair's symbols by design.
+fn record(gpu: &mut Gpu, c: &Case, fx: &Fx, mode: Mode) -> Vec<Rec> {
+    let idx = poisoned(gpu, c.tk);
+    let w = poisoned(gpu, c.tk);
+    let counts = poisoned(gpu, c.ne);
+    let offsets = poisoned(gpu, c.ne + 1);
+    let sorted = poisoned(gpu, c.mt);
+    let tiles = poisoned(gpu, c.mt / c.bm);
+    let inverse = poisoned(gpu, c.tk);
+    let mut sink = PlanSink::default();
+    gpu.with_plan_sink(&mut sink, |g| {
+        let args = Inkling2FzRouteRow {
+            logits: &fx.logits,
+            correction_bias: fx.bias.as_ref(),
+            eps: c.eps,
+            scale: c.scale,
+            topk_idx: &idx,
+            topk_w: &w,
+            counts: &counts,
+            offsets: &offsets,
+            sorted: &sorted,
+            tiles: &tiles,
+            inverse: &inverse,
+            x: &fx.x,
+            awq_ptrs: &fx.awq_ptrs,
+            n_experts: c.ne,
+            top_k: c.tk,
+            k: c.k,
+            m_total_max: c.mt,
+            block_m: c.bm,
+        };
+        match mode {
+            Mode::Split => g.inkling2_fz_route_row_owned(&args).map(|_| ()),
+            Mode::Fused => g.inkling2_fz_route_row_owned_fused(&args).map(|_| ()),
+            Mode::Incumbent => g.inkling2_fz_route_row(&args).map(|_| ()),
+        }
+    })
+    .expect("plan collection");
+    sink.ops
         .iter()
-        .map(|l| Rec {
-            kernel: l.kernel.clone(),
-            grid: l.grid,
-            block: l.block,
-            kernarg: l.kernarg.clone(),
+        .map(|op| {
+            let PlannedOp::Kernel(k) = op else {
+                panic!("route row planned a copy/fill")
+            };
+            Rec {
+                kernel: k.symbol.clone(),
+                grid: k.grid,
+                block: k.block,
+                kernarg: k.kernarg.clone(),
+                digest: k
+                    .code_object_digest
+                    .iter()
+                    .map(|b| format!("{b:02x}"))
+                    .collect(),
+            }
         })
         .collect()
 }
 
 #[test]
-#[ignore = "requires gfx1100"]
-fn recorded_tapes_incumbent_one_launch_owned_two_gfx1100() {
-    let Some(mut gpu) = gfx1100() else { return };
+#[ignore = "requires gfx1100 or gfx1201"]
+fn recorded_tapes_incumbent_one_launch_owned_two() {
+    let Some(mut gpu) = owned_card() else { return };
     let c = build(
         "tape",
         128,
@@ -606,11 +636,7 @@ fn recorded_tapes_incumbent_one_launch_owned_two_gfx1100() {
     let _ = run(&mut gpu, &c, &fx, Mode::Incumbent);
     let _ = run(&mut gpu, &c, &fx, Mode::Split);
     let _ = run(&mut gpu, &c, &fx, Mode::Fused);
-    let tape = |gpu: &mut Gpu, mode: Mode| {
-        record(gpu, |g| {
-            let _ = run(g, &c, &fx, mode);
-        })
-    };
+    let tape = |gpu: &mut Gpu, mode: Mode| record(gpu, &c, &fx, mode);
     let inc = tape(&mut gpu, Mode::Incumbent);
     let own = tape(&mut gpu, Mode::Split);
     let fused = tape(&mut gpu, Mode::Fused);
@@ -635,6 +661,17 @@ fn recorded_tapes_incumbent_one_launch_owned_two_gfx1100() {
     assert_eq!(fused[0].grid, [fz_route_row_fused_blocks(8, 2304), 1, 1]);
     assert_eq!(fused[0].grid, inc[0].grid, "fused grid == incumbent grid");
     assert_eq!(fused[0].block, [1024, 1, 1]);
+    // The object the loader actually bound to the fused launch (the plan's code-object digest).
+    println!(
+        "loaded fused object digest {} ({})",
+        fused[0].digest, gpu.arch
+    );
+    if gpu.arch == "gfx1201" {
+        assert_eq!(
+            fused[0].digest, "1eea98c5d920f8b99baea5200c6ddb0edea8c794994e2fd1455f450775fafa14",
+            "the loaded gfx1201 fused object is the pinned probe object"
+        );
+    }
     for r in inc.iter().chain(own.iter()).chain(fused.iter()) {
         assert_eq!(r.kernarg.len() % 16, 0, "{} kernarg 16B padded", r.kernel);
     }
@@ -655,9 +692,9 @@ fn recorded_tapes_incumbent_one_launch_owned_two_gfx1100() {
 /// all-zero A8 block for that slot and the table is not read for it; a valid id's block does not
 /// depend on the slot it sits in.
 #[test]
-#[ignore = "requires gfx1100"]
-fn producer_guard_zero_block_and_slot_independence_gfx1100() {
-    let Some(mut gpu) = gfx1100() else { return };
+#[ignore = "requires gfx1100 or gfx1201"]
+fn producer_guard_zero_block_and_slot_independence() {
+    let Some(mut gpu) = owned_card() else { return };
     let (ne, tk, k) = (16usize, 8usize, 512usize);
     let mut rng = Lcg(0x51a7);
     let groups = k / 256;
@@ -794,9 +831,9 @@ fn pass_us(gpu: &mut Gpu, launches: &[Rec]) -> f64 {
 /// product shape. Information only (the M4b slice-2 closure has no timing gate); run in three fresh
 /// processes.
 #[test]
-#[ignore = "requires gfx1100 (timing, info only)"]
-fn route_row_kernel_us_info_gfx1100() {
-    let Some(mut gpu) = gfx1100() else { return };
+#[ignore = "requires gfx1100 or gfx1201 (timing, info only)"]
+fn route_row_kernel_us_info() {
+    let Some(mut gpu) = owned_card() else { return };
     let c = build(
         "time",
         128,
@@ -813,15 +850,9 @@ fn route_row_kernel_us_info_gfx1100() {
     let _ = run(&mut gpu, &c, &fx, Mode::Incumbent);
     let _ = run(&mut gpu, &c, &fx, Mode::Split);
     let _ = run(&mut gpu, &c, &fx, Mode::Fused);
-    let inc = record(&mut gpu, |g| {
-        let _ = run(g, &c, &fx, Mode::Incumbent);
-    });
-    let own = record(&mut gpu, |g| {
-        let _ = run(g, &c, &fx, Mode::Split);
-    });
-    let fused = record(&mut gpu, |g| {
-        let _ = run(g, &c, &fx, Mode::Fused);
-    });
+    let inc = record(&mut gpu, &c, &fx, Mode::Incumbent);
+    let own = record(&mut gpu, &c, &fx, Mode::Split);
+    let fused = record(&mut gpu, &c, &fx, Mode::Fused);
     assert_eq!(inc.len(), 1);
     assert_eq!(own.len(), 2);
     assert_eq!(fused.len(), 1);

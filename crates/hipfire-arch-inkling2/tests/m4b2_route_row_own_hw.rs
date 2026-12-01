@@ -377,7 +377,7 @@ fn cases() -> Vec<(String, usize, usize)> {
 }
 
 #[test]
-#[ignore = "needs the typed-XTS artifact on a gfx1100 card"]
+#[ignore = "needs the typed-XTS artifact on a gfx1100 or gfx1201 card"]
 fn route_row_owned_on_real_decode_operands() {
     let codec = match std::env::var("INKLING2_KV").as_deref() {
         Ok("q8") => Inkling2KvCodec::Q8,
@@ -389,10 +389,12 @@ fn route_row_owned_on_real_decode_operands() {
         .map(|s| s.parse().expect("M4B2_STEPS"))
         .unwrap_or(2);
     let mut gpu = Gpu::init().expect("gpu");
-    assert_eq!(
-        gpu.arch, "gfx1100",
-        "the owned route row is the gfx1100 object"
+    assert!(
+        gpu.arch == "gfx1100" || gpu.arch == "gfx1201",
+        "the owned route row objects are gfx1100 / gfx1201 only, got {}",
+        gpu.arch
     );
+    println!("arch {}", gpu.arch);
     let mut stats = Stats::default();
     let mut by_cap: Vec<(String, usize, usize)> = cases();
     by_cap.sort_by_key(|c| c.1);
