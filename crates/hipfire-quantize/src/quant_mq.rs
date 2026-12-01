@@ -2571,6 +2571,52 @@ mod mqv2_symmetric_tests {
     }
 
     #[test]
+    fn mq3v2_symmetric_cpu_roundtrip() {
+        let s1 = gen_fwht_signs(42, 256);
+        let s2 = gen_fwht_signs(1042, 256);
+        let (m, k) = (4usize, 512usize);
+        let w: Vec<f32> = (0..m * k)
+            .map(|i| (i as f32 * 0.013).sin() * 1.7 + ((i % 13) as f32 - 6.0) * 0.05)
+            .collect();
+        let blob = quantize_mq3g256v2_symmetric(&w, m, k, &s1, &s2);
+        let deq = hipfire_runtime::weight_backend::dequantize_weight_to_f32(49, &blob, m * k);
+        assert_eq!(deq.len(), m * k);
+        // Same contract as the qt48 `mq5g256v2_symmetric_cpu_roundtrip`: the
+        // CPU decoder inverse-rotates, so `deq` compares against `w`, and the
+        // error is bounded against the rotated amplitude (the grid's own
+        // scale). The 3-bit grid's half-step is ~4.4x the 5-bit one's, so the
+        // bounds are looser (worst <= 200%, mean <= 10% vs 60% / 2% at qt48).
+        let mut rotated = w.clone();
+        for chunk in rotated.chunks_exact_mut(256) {
+            let mut g = [0.0f32; 256];
+            g.copy_from_slice(chunk);
+            cpu_fwht_256(&mut g, &s1, &s2);
+            chunk.copy_from_slice(&g);
+        }
+        let amax = rotated.iter().fold(0.0f32, |a, &v| a.max(v.abs()));
+        let mut worst = 0.0f32;
+        let mut sum = 0.0f64;
+        for (d, o) in deq.iter().zip(&w) {
+            let e = (d - o).abs();
+            worst = worst.max(e);
+            sum += e as f64;
+        }
+        let mean = sum / (m * k) as f64;
+        assert!(
+            worst <= 2.0 * amax,
+            "worst {worst} > 200% of rotated amax {amax}"
+        );
+        assert!(
+            mean <= 0.10 * amax as f64,
+            "mean {mean} > 10% of rotated amax {amax}"
+        );
+        // The zero grid point is exact: an all-zero input decodes to all zeros.
+        let blob0 = quantize_mq3g256v2_symmetric(&vec![0.0; 256], 1, 256, &s1, &s2);
+        let deq0 = hipfire_runtime::weight_backend::dequantize_weight_to_f32(49, &blob0, 256);
+        assert!(deq0.iter().all(|&v| v == 0.0));
+    }
+
+    #[test]
     fn mq2v2_symmetric_all_zero_group() {
         let s1 = gen_fwht_signs(42, 256);
         let s2 = gen_fwht_signs(1042, 256);
