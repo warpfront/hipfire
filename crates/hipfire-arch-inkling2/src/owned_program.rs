@@ -14,8 +14,8 @@
 //! manifest  the ordered occurrence census must equal the approved one for the codec (symbol counts)
 //! author    `railgun::kernel::author`; every node must be PM4 or a Conditional this owner can witness
 //! bind      expert M1 gu / down (table @0, bound +68), situ rotate (@24, +80) and route prod (@16, +48; the 48
-//!           per-layer AWQ tables) are sealed from the loader's owners (the live read must equal them) and
-//!           bound with `bind_sealed_table`
+//!           per-layer AWQ tables; the lab fused route row: @80, +112) are sealed from the loader's owners (the live
+//!           read must equal them) and bound with `bind_sealed_table`
 //! ```
 //!
 //! Lowering and the G4 attach are `crate::railgun_decode::prepare_owned`'s: this module returns the witnessed
@@ -265,6 +265,15 @@ fn hex(b: &[u8]) -> String {
 pub const MIX_FAMILY: &str = "inkling2_fz_mix_norm_rot_*_pm_*_gfx1100";
 
 pub fn approved_census(kv_f16: bool) -> BTreeMap<String, usize> {
+    approved_census_for(
+        kv_f16,
+        rdna_compute::inkling2_fuse_row::route_row_fused_selected(),
+    )
+}
+
+/// [`approved_census`] with the route-row seam explicit: `route_row_fused` swaps the owned pair
+/// (`topk` + `prod`, 48 each) for the one guarded fused node (48): F16 1264, Q8 1360.
+pub fn approved_census_for(kv_f16: bool, route_row_fused: bool) -> BTreeMap<String, usize> {
     let mut m: BTreeMap<String, usize> = BTreeMap::new();
     let mut put = |s: &str, n: usize| {
         m.insert(s.to_owned(), n);
@@ -290,8 +299,12 @@ pub fn approved_census(kv_f16: bool) -> BTreeMap<String, usize> {
     );
     put("inkling2_fz_attn_post_decode_f32_own_gfx11", 48);
     put("inkling2_fz_gate_rot_f32", 48);
-    put("inkling2_fz_route_topk_own_gfx11", 48);
-    put("inkling2_fz_route_prod_own_gfx11", 48);
+    if route_row_fused {
+        put("inkling2_fz_route_row_f32_own_gfx11", 48);
+    } else {
+        put("inkling2_fz_route_topk_own_gfx11", 48);
+        put("inkling2_fz_route_prod_own_gfx11", 48);
+    }
     put("moe_grouped_qt44_a8_sym_m1_down", 48);
     put("moe_grouped_qt44_a8_sym_m1_gu", 48);
     put("copy_rows_strided_f32", 26);
@@ -1140,6 +1153,38 @@ mod tests {
         assert_eq!((f16, q8), (1312, 1408));
         assert!(approved_census(false).contains_key("kv_cache_write_q8_0_ring"));
         assert!(!approved_census(true).contains_key("kv_cache_write_q8_0_ring"));
+    }
+
+    /// The lab route-row A/B census: the route-row pair (2 x 48) becomes the one guarded fused node (48),
+    /// -48 per token for both codecs; nothing else moves.
+    #[test]
+    fn the_fused_route_row_census_swaps_the_pair_for_the_fused_node() {
+        let (pair_a, pair_b) = (
+            "inkling2_fz_route_topk_own_gfx11",
+            "inkling2_fz_route_prod_own_gfx11",
+        );
+        let fused = "inkling2_fz_route_row_f32_own_gfx11";
+        for (kv_f16, total) in [(true, 1264usize), (false, 1360)] {
+            let c = approved_census_for(kv_f16, true);
+            assert_eq!(c.values().sum::<usize>(), total);
+            assert_eq!(c.get(fused), Some(&48));
+            assert!(!c.contains_key(pair_a) && !c.contains_key(pair_b));
+            let split = approved_census_for(kv_f16, false);
+            assert_eq!(split.values().sum::<usize>(), total + 48);
+            assert_eq!(split.get(pair_a), Some(&48));
+            assert_eq!(split.get(pair_b), Some(&48));
+            let rest = |m: &BTreeMap<String, usize>| {
+                m.iter()
+                    .filter(|(k, _)| ![fused, pair_a, pair_b].contains(&k.as_str()))
+                    .map(|(k, v)| (k.clone(), *v))
+                    .collect::<BTreeMap<_, _>>()
+            };
+            assert_eq!(rest(&c), rest(&split));
+            // A collected fused body matches the fused census and not the split one.
+            let body = expand(&c);
+            assert_eq!(census_of(body.iter().map(String::as_str)), c);
+            assert_ne!(census_of(body.iter().map(String::as_str)), split);
+        }
     }
 
     #[test]

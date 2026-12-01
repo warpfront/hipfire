@@ -126,6 +126,18 @@ pub const EMBEDDED_PROGRAMS: &[EmbeddedProgram] = &[
         arch: "gfx1100",
         jsonl: include_str!("../programs/inkling2-owned-decode-q8-gfx1100.jsonl"),
     },
+    // The lab route-row A/B programs: the owned lists with the route-row pair replaced by the
+    // guarded one-launch fused node (`HIPFIRE_LAB_INKLING2_ROUTE_ROW_FUSED=1`).
+    EmbeddedProgram {
+        id: "inkling2-owned-decode-f16-fused-gfx1100",
+        arch: "gfx1100",
+        jsonl: include_str!("../programs/inkling2-owned-decode-f16-fused-gfx1100.jsonl"),
+    },
+    EmbeddedProgram {
+        id: "inkling2-owned-decode-q8-fused-gfx1100",
+        arch: "gfx1100",
+        jsonl: include_str!("../programs/inkling2-owned-decode-q8-fused-gfx1100.jsonl"),
+    },
 ];
 
 pub struct FromCacheOptions {

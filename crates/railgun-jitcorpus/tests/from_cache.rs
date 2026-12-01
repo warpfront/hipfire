@@ -728,7 +728,7 @@ fn the_cli_prints_one_json_status_line_and_exits_2_on_refusal_and_1_on_error() {
     assert_eq!(v["status"], "refused");
     assert_eq!(
         v["reason"],
-        "unknown program id `nope` (known: raon-ar-decode-gfx1201, raon-ar-decode-a8attn-gfx1201, raon-ar-decode-gfx1100, raon-ar-decode-a8attn-gfx1100, inkling2-ar-decode-gfx1201, inkling2-ar-decode-gfx1100, inkling2-ar-decode-gfx1151, inkling2-owned-decode-f16-gfx1100, inkling2-owned-decode-q8-gfx1100)"
+        "unknown program id `nope` (known: raon-ar-decode-gfx1201, raon-ar-decode-a8attn-gfx1201, raon-ar-decode-gfx1100, raon-ar-decode-a8attn-gfx1100, inkling2-ar-decode-gfx1201, inkling2-ar-decode-gfx1100, inkling2-ar-decode-gfx1151, inkling2-owned-decode-f16-gfx1100, inkling2-owned-decode-q8-gfx1100, inkling2-owned-decode-f16-fused-gfx1100, inkling2-owned-decode-q8-fused-gfx1100)"
     );
     assert_eq!(v["missing"], serde_json::json!([]));
     assert!(v["out"].is_null());

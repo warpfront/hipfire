@@ -6728,6 +6728,11 @@ pub fn entries(arch: &str, extra_flags: &str) -> Result<Vec<KernelEntry>, Regist
             ]
         );
         add!(
+            "inkling2_fuse_row_route_fused_own",
+            crate::inkling2_fuse_row::INKLING2_FUSE_ROW_ROUTE_FUSED_OWN_HIP_SRC,
+            ["inkling2_fz_route_row_f32_own_gfx11"]
+        );
+        add!(
             "inkling2_hilo_sink_gfx11",
             crate::inkling2_hilo::INKLING2_HILO_SINK_GFX11_HIP_SRC,
             ["inkling2_gemm_hilo_f32_r1_own_gfx11"]

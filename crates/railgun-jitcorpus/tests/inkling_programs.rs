@@ -189,7 +189,11 @@ fn the_registry_gap_of_each_program_is_exactly_the_known_modules() {
     }
     // The owned gfx1100 programs name only registered modules (the owned twins and every
     // incumbent module they keep).
-    for id in OWNED_PROGRAMS.map(|(id, ..)| id) {
+    for id in OWNED_PROGRAMS
+        .map(|(id, ..)| id)
+        .into_iter()
+        .chain(OWNED_FUSED_PROGRAMS.map(|(id, ..)| id))
+    {
         let missing = unregistered(owned_program(id), "gfx1100");
         if !missing.is_empty() {
             wrong.push(format!("{id}: unregistered {missing:?}"));
@@ -311,5 +315,81 @@ fn the_owned_gfx1100_programs_are_the_incumbent_minus_the_substituted_nodes_plus
             .filter(|x| !DROPPED.contains(&x.0.as_str()))
             .count();
         assert_eq!(kept.len(), expect_kept, "{id}: incumbent nodes kept");
+    }
+}
+
+/// The lab route-row A/B programs: `(id, the owned program it derives from, distinct hipcc nodes,
+/// listed launches per step, launches per token)`. Each is its owned list with the route-row pair
+/// (`route_topk_own` + `route_prod_own`, 48 each) replaced by the one guarded fused node (48):
+/// one distinct node and 48 launches fewer per list, 48 launches fewer per token.
+const OWNED_FUSED_PROGRAMS: [(&str, &str, usize, usize, usize); 2] = [
+    (
+        "inkling2-owned-decode-f16-fused-gfx1100",
+        "inkling2-owned-decode-f16-gfx1100",
+        19,
+        991,
+        1264,
+    ),
+    (
+        "inkling2-owned-decode-q8-fused-gfx1100",
+        "inkling2-owned-decode-q8-gfx1100",
+        21,
+        1087,
+        1360,
+    ),
+];
+
+#[test]
+fn the_fused_owned_programs_are_the_owned_lists_with_the_route_pair_fused() {
+    const PAIR: [&str; 2] = [
+        "inkling2_fz_route_topk_own_gfx11",
+        "inkling2_fz_route_prod_own_gfx11",
+    ];
+    const FUSED: &str = "inkling2_fz_route_row_f32_own_gfx11";
+    for (id, base, distinct, listed, per_token) in OWNED_FUSED_PROGRAMS {
+        let p = owned_program(id);
+        assert_eq!(p.arch, "gfx1100", "{id}");
+        let n = nodes(p);
+        assert_eq!(n.len(), distinct, "{id} distinct nodes");
+        assert_eq!(
+            n.iter().map(|x| x.2).sum::<usize>(),
+            listed,
+            "{id} listed launches"
+        );
+        assert_eq!(
+            listed + OWNED_PM_LAUNCHES,
+            per_token,
+            "{id} per-token launches"
+        );
+        let mut inv = inventory().unwrap();
+        inv.add_program_nodes(p.id, "gfx1100", p.jsonl).unwrap();
+        assert_eq!(inv.sequence_sets[0].nodes.len(), distinct, "{id}");
+        // The fused node, and nothing of the pair.
+        let fused: Vec<_> = n.iter().filter(|x| x.0 == FUSED).collect();
+        assert_eq!(
+            fused,
+            [&(
+                FUSED.to_owned(),
+                "inkling2_fuse_row_route_fused_own".to_owned(),
+                48
+            )],
+            "{id}"
+        );
+        assert!(n.iter().all(|x| !PAIR.contains(&x.0.as_str())), "{id}");
+        // Every other node, count and the launch order is the owned list's.
+        let strip = |v: Vec<(String, String, usize)>, drop: &[&str]| {
+            v.into_iter()
+                .filter(|x| !drop.contains(&x.0.as_str()))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            strip(n.clone(), &[FUSED]),
+            strip(nodes(owned_program(base)), &PAIR),
+            "{id}: nodes other than the route row are {base}'s"
+        );
+        // The fused row takes the pair's place in the first-launch order.
+        let at = |v: &[(String, String, usize)], s: &str| v.iter().position(|x| x.0 == s);
+        let base_nodes = nodes(owned_program(base));
+        assert_eq!(at(&n, FUSED), at(&base_nodes, PAIR[0]), "{id}: position");
     }
 }
