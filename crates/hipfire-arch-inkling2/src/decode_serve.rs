@@ -817,6 +817,20 @@ pub fn gfx1151_unpinned_eager(gpu: &Gpu) -> Option<EagerReason> {
     ))
 }
 
+/// Lab fault seam of the served path ([`DecodePm4::lab_plant_fault_after_stage`]):
+/// the next retained PM4 replay at `pos` of this load fails after its input was
+/// staged. One-shot; creates the load's serving state if it has none. Compiled
+/// only under `cfg(test)` / the `lab` feature.
+#[cfg(any(test, feature = "lab"))]
+pub fn lab_plant_pm4_fault_after_stage(bundle: &mut Inkling2Bundle, pos: usize) {
+    if let Some(gs) = bundle.gpu_state.as_mut() {
+        gs.decode_serve
+            .get_or_insert_with(DecodeServe::new)
+            .pm4
+            .lab_plant_fault_after_stage(pos);
+    }
+}
+
 #[cfg(test)]
 mod health_tests {
     use super::*;

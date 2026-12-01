@@ -1589,3 +1589,150 @@ fn pm4_gpu_side_timing_breakdown() {
     }
     p.release(&mut gpu).unwrap();
 }
+
+/// L3 / verdict change 4, on the real PM4 replay path: a host fault planted
+/// after the stage of a retained replay (verdict mechanism (c); the `lab` seam
+/// `DecodePm4::lab_plant_fault_after_stage`, absent from the product build).
+///
+/// Same job, same loads, F16, caps 400:
+/// (4) the control (seam off): warm, record, replays to position `F`, health
+///     `Usable`, logits at `F` kept;
+/// (1) the planted run: replays up to `F - 1`, the fault at `F` -> the step errors, the
+///     health is `NeedsReset`, no commit (`seq_pos` stays `F`);
+/// (2) a second step at `F`: the typed health error, zero launches / copies /
+///     syncing effects and no graph launch, the executor's counters unmoved (no
+///     eager step, no replay);
+/// (3) `reset_session_state` + re-prefill: the state is `Usable` again and the
+///     logits at `F` are bitwise the control's.
+///
+/// ```sh
+/// INKLING2_MQ4=.../inkling2-mini-xts-c.hfq HIPFIRE_GRAPH=0 \
+///   HIPFIRE_REPLAY_BACKEND=redline HIPFIRE_REPLAY_TRANSPORT=pm4 \
+///   cargo test --release -p hipfire-arch-inkling2 --features lab --test decode_replay_hw -- \
+///   --ignored --nocapture --test-threads=1 --exact pm4_planted_replay_failure_latches_and_refuses_the_retry
+/// ```
+#[cfg(feature = "lab")]
+#[test]
+#[ignore = "needs the typed-XTS artifact on a gfx1201 or gfx1100 card, --features lab"]
+fn pm4_planted_replay_failure_latches_and_refuses_the_retry() {
+    use hipfire_arch_inkling2::gpu::DecodeHealth;
+    let mut gpu = Gpu::init().expect("gpu");
+    assert!(
+        pm4_dev_opt_in(&gpu),
+        "run with HIPFIRE_REPLAY_BACKEND=redline HIPFIRE_REPLAY_TRANSPORT=pm4 on gfx1201 or gfx1100"
+    );
+    assert!(!graph_dev_opt_in(&gpu), "run with HIPFIRE_GRAPH=0");
+    let mut b = load(&mut gpu, 400);
+    let toks = tokens(420);
+    prewarm(&mut b, &mut gpu, &toks, 400);
+    let (p0, f) = (140usize, 146usize);
+    let mut p = DecodePm4::new(true, false);
+    let mut l = Vec::new();
+
+    // (4) control, seam off.
+    reset(&mut b, &mut gpu);
+    prefill(&mut b, &mut gpu, &toks[..p0]);
+    let mut last = None;
+    for q in p0..=f {
+        last = Some(
+            p.forward(&mut b, &mut gpu, toks[q], q, &mut l)
+                .unwrap_or_else(|e| panic!("control step {q}: {e}")),
+        );
+    }
+    assert_eq!(
+        last.unwrap().route,
+        Pm4Route::Replay,
+        "control ends on a replay"
+    );
+    assert_eq!(b.decode_health(), DecodeHealth::Usable);
+    assert!(p.sticky_reason().is_none());
+    let clean = l.clone();
+    let clean_sha = sha(f32_bytes(&clean));
+    eprintln!(
+        "  control: {} pm4 replays, logits@{f} {clean_sha}",
+        p.stats().replays
+    );
+
+    // (1) planted run: the same retained tape, replays to F-1, then the fault.
+    reset(&mut b, &mut gpu);
+    prefill(&mut b, &mut gpu, &toks[..p0]);
+    let mut last = None;
+    for q in p0..f {
+        last = Some(
+            p.forward(&mut b, &mut gpu, toks[q], q, &mut l)
+                .unwrap_or_else(|e| panic!("pre-fault step {q}: {e}")),
+        );
+    }
+    assert_eq!(
+        last.unwrap().route,
+        Pm4Route::Replay,
+        "the fault lands on a retained replay"
+    );
+    p.lab_plant_fault_after_stage(f);
+    let e = p
+        .forward(&mut b, &mut gpu, toks[f], f, &mut l)
+        .expect_err("the planted fault fails the replay");
+    eprintln!("  planted: {e}");
+    assert!(e.contains("planted host fault after stage"), "{e}");
+    assert_eq!(b.decode_health(), DecodeHealth::NeedsReset);
+    assert_eq!(
+        b.gpu_state.as_ref().unwrap().seq_pos,
+        f,
+        "nothing committed"
+    );
+    assert!(p.sticky_reason().is_some());
+    assert!(!p.quarantined(), "R's Proven classification is unchanged");
+
+    // (2) the second step at F: refused at the gate, nothing runs.
+    let st0 = p.stats().clone();
+    let fx0 = memory_effects::snapshot();
+    let g0 = launch_counters::graph_launch::count();
+    let e2 = p
+        .forward(&mut b, &mut gpu, toks[f], f, &mut l)
+        .expect_err("a second step at the same position");
+    let fx = memory_effects::snapshot().since(fx0);
+    eprintln!("  second step: {e2}");
+    assert!(e2.contains("needs a session reset"), "{e2}");
+    assert_eq!(
+        (fx.launches, fx.htod, fx.dtod, fx.dtoh, fx.memset),
+        (0, 0, 0, 0, 0),
+        "the refused step touched the device: {fx:?}"
+    );
+    assert_eq!(
+        launch_counters::graph_launch::count(),
+        g0,
+        "no graph launch"
+    );
+    let st1 = p.stats().clone();
+    assert_eq!(
+        (st1.replays, st1.eager_steps, st1.warm_steps, st1.recordings),
+        (st0.replays, st0.eager_steps, st0.warm_steps, st0.recordings),
+        "no replay, no eager step, no recording"
+    );
+    assert_eq!(b.gpu_state.as_ref().unwrap().seq_pos, f);
+    assert_eq!(b.decode_health(), DecodeHealth::NeedsReset);
+
+    // (3) reset + re-prefill clears it; the logits at F equal the control's.
+    reset(&mut b, &mut gpu);
+    assert_eq!(b.decode_health(), DecodeHealth::Usable);
+    prefill(&mut b, &mut gpu, &toks[..p0]);
+    for q in p0..=f {
+        p.forward(&mut b, &mut gpu, toks[q], q, &mut l)
+            .unwrap_or_else(|e| panic!("post-reset step {q}: {e}"));
+    }
+    assert_eq!(
+        sha(f32_bytes(&l)),
+        clean_sha,
+        "logits at {f} after reset == the clean run"
+    );
+    assert!(
+        l.iter()
+            .zip(&clean)
+            .all(|(x, y)| x.to_bits() == y.to_bits()),
+        "bitwise"
+    );
+    assert_eq!(b.gpu_state.as_ref().unwrap().seq_pos, f + 1);
+    assert_eq!(b.decode_health(), DecodeHealth::Usable);
+    let _ = p.release(&mut gpu);
+    eprintln!("decode_replay_hw pm4_planted_replay_failure: control ok, fault -> NeedsReset, retry refused with zero effects, reset -> logits bitwise the clean run");
+}

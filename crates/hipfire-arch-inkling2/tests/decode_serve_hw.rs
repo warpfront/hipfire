@@ -1562,3 +1562,124 @@ fn served_tapped_rows_vs_stock_and_plain_ar_unchanged() {
     assert!(release_decode_graph(&mut b, &mut gpu));
     Box::new(b).free_gpu(&mut gpu);
 }
+
+/// L3 / verdict change 4, through the product serving wrapper (the path where
+/// `pick` used to leave a failed PM4 route for the HIP graph or the eager
+/// decode on the same prefix): a host fault planted after the stage of a
+/// retained PM4 replay (the `lab` seam
+/// `decode_serve::lab_plant_pm4_fault_after_stage`, absent from the product
+/// build). F16, caps 400, one job:
+/// (4) the control, seam off: warm, record, replays to `F`, health `Usable`;
+/// (1) the planted run: the step at `F` errors, health `NeedsReset`, no commit;
+/// (2) a second `forward_plain_ar_gpu` at `F`: the typed health error, zero
+///     launches / copies, no graph launch, every route counter unmoved (no graph
+///     arm, no eager step, the PM4 route not left);
+/// (3) `reset_session_state` + re-prefill: `Usable`, the logits at `F` are
+///     bitwise the control's.
+#[cfg(feature = "lab")]
+#[test]
+#[ignore = "needs the typed-XTS artifact + gfx1201 or gfx1100 + HIPFIRE_REPLAY_BACKEND=redline, --features lab"]
+fn pm4_planted_replay_failure_refuses_the_retry_on_the_serve_path() {
+    use hipfire_arch_inkling2::decode_serve::lab_plant_pm4_fault_after_stage;
+    use hipfire_arch_inkling2::gpu::DecodeHealth;
+    let mut gpu = init_gpu_pm4();
+    let mut b = load(&mut gpu, 400);
+    let toks = tokens(420);
+    prewarm(&mut b, &mut gpu, &toks, 400);
+    let (p0, f) = (140usize, 146usize);
+
+    // (4) control, seam off.
+    reset(&mut b, &mut gpu);
+    prefill(&mut b, &mut gpu, &toks[..p0]);
+    let mut clean = Vec::new();
+    for q in p0..=f {
+        clean = served(&mut b, &mut gpu, toks[q], q, true)
+            .unwrap_or_else(|e| panic!("control step {q}: {e}"));
+    }
+    assert_eq!(last_route(&b), ServeRoute::Pm4(Pm4Route::Replay));
+    assert_eq!(b.decode_health(), DecodeHealth::Usable);
+    let st = serve_stats(&b).unwrap();
+    assert!(st.pm4_sticky.is_none() && !st.pm4_quarantined);
+    let clean_sha = sha(f32_bytes(&clean));
+    eprintln!(
+        "  control: {} pm4 replays, logits@{f} {clean_sha}",
+        st.counts.pm4_replays
+    );
+
+    // (1) planted run over the retained tape.
+    reset(&mut b, &mut gpu);
+    prefill(&mut b, &mut gpu, &toks[..p0]);
+    for q in p0..f {
+        served(&mut b, &mut gpu, toks[q], q, true)
+            .unwrap_or_else(|e| panic!("pre-fault step {q}: {e}"));
+    }
+    assert_eq!(last_route(&b), ServeRoute::Pm4(Pm4Route::Replay));
+    lab_plant_pm4_fault_after_stage(&mut b, f);
+    let e = served(&mut b, &mut gpu, toks[f], f, true).expect_err("the planted fault");
+    eprintln!("  planted: {e}");
+    assert!(e.contains("planted host fault after stage"), "{e}");
+    assert_eq!(b.decode_health(), DecodeHealth::NeedsReset);
+    assert_eq!(
+        b.gpu_state.as_ref().unwrap().seq_pos,
+        f,
+        "nothing committed"
+    );
+
+    // (2) the second step at F.
+    let s0 = serve_stats(&b).unwrap();
+    let r0 = last_route(&b);
+    let fx0 = memory_effects::snapshot();
+    let g0 = launch_counters::graph_launch::count();
+    let e2 =
+        served(&mut b, &mut gpu, toks[f], f, true).expect_err("a second step at the same position");
+    let fx = memory_effects::snapshot().since(fx0);
+    eprintln!("  second step: {e2}");
+    assert!(e2.contains("needs a session reset"), "{e2}");
+    assert_eq!(
+        (fx.launches, fx.htod, fx.dtod, fx.dtoh, fx.memset),
+        (0, 0, 0, 0, 0),
+        "the refused step touched the device: {fx:?}"
+    );
+    assert_eq!(
+        launch_counters::graph_launch::count(),
+        g0,
+        "no graph launch"
+    );
+    let s1 = serve_stats(&b).unwrap();
+    assert_eq!(
+        s1.counts, s0.counts,
+        "no route counter moved: no graph arm, no eager step"
+    );
+    assert_eq!(last_route(&b), r0, "no new route");
+    assert_eq!(s1.counts.eager, s0.counts.eager);
+    assert_eq!(
+        s1.counts.graph_arm_steps, 0,
+        "the PM4 route was not left for the graph"
+    );
+    assert_eq!(b.gpu_state.as_ref().unwrap().seq_pos, f);
+    assert_eq!(b.decode_health(), DecodeHealth::NeedsReset);
+
+    // (3) reset + re-prefill.
+    reset(&mut b, &mut gpu);
+    assert_eq!(b.decode_health(), DecodeHealth::Usable);
+    prefill(&mut b, &mut gpu, &toks[..p0]);
+    let mut l = Vec::new();
+    for q in p0..=f {
+        l = served(&mut b, &mut gpu, toks[q], q, true)
+            .unwrap_or_else(|e| panic!("post-reset step {q}: {e}"));
+    }
+    assert_eq!(
+        sha(f32_bytes(&l)),
+        clean_sha,
+        "logits at {f} after reset == the clean run"
+    );
+    assert!(
+        l.iter()
+            .zip(&clean)
+            .all(|(x, y)| x.to_bits() == y.to_bits()),
+        "bitwise"
+    );
+    assert_eq!(b.decode_health(), DecodeHealth::Usable);
+    assert!(release_decode_graph(&mut b, &mut gpu));
+    eprintln!("decode_serve_hw pm4_planted_replay_failure: control ok, fault -> NeedsReset, retry refused with zero effects and no route, reset -> logits bitwise the clean run");
+}

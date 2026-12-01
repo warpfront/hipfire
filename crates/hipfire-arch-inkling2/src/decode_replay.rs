@@ -613,6 +613,9 @@ pub struct DecodePm4 {
     quarantined: bool,
     stats: Pm4Stats,
     symbols: Vec<String>,
+    /// Lab fault seam ([`Self::lab_plant_fault_after_stage`]).
+    #[cfg(any(test, feature = "lab"))]
+    planted_fault: Option<usize>,
 }
 
 impl DecodePm4 {
@@ -626,6 +629,26 @@ impl DecodePm4 {
             quarantined: false,
             stats: Pm4Stats::default(),
             symbols: Vec::new(),
+            #[cfg(any(test, feature = "lab"))]
+            planted_fault: None,
+        }
+    }
+
+    /// Lab fault seam: the next retained replay at `pos` fails after its input
+    /// was staged (a wait error with `Proven` quiescence; nothing is
+    /// submitted). One-shot. Not part of the product build.
+    #[cfg(any(test, feature = "lab"))]
+    pub fn lab_plant_fault_after_stage(&mut self, pos: usize) {
+        self.planted_fault = Some(pos);
+    }
+
+    #[cfg(any(test, feature = "lab"))]
+    fn take_planted_fault(&mut self, pos: usize) -> bool {
+        if self.planted_fault == Some(pos) {
+            self.planted_fault = None;
+            true
+        } else {
+            false
         }
     }
 
@@ -938,7 +961,20 @@ impl DecodePm4 {
             latch_after_stage_failure(gpu, gs, &format!("pm4 stage failed: {e}"));
             return Err(e);
         }
-        let submitted: Result<(), (String, ReplayQuiescence)> = if blob {
+        // Verdict mechanism (c), host fault seam (compiled only under
+        // `cfg(test)` / the `lab` feature; the product build has none): the
+        // stage above ran and the replay fails as a wait error with `Proven`
+        // quiescence, exactly as R reports a failed wait. Nothing is submitted.
+        #[cfg(any(test, feature = "lab"))]
+        let planted = self.take_planted_fault(pos);
+        #[cfg(not(any(test, feature = "lab")))]
+        let planted = false;
+        let submitted: Result<(), (String, ReplayQuiescence)> = if planted {
+            Err((
+                format!("planted host fault after stage at pos {pos}"),
+                ReplayQuiescence::Proven,
+            ))
+        } else if blob {
             gpu.replay_recorded_hip_prefix_at(count, pos).map_err(|e| {
                 (
                     format!("recorded-blob replay: {e:?}"),
