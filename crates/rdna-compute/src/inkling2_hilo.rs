@@ -603,6 +603,32 @@ pub const INKLING2_CONTROL_UP_BLEND_HILO_FLAT_GFX11: &str =
 /// grid, block and dynamic LDS of every launch are byte-identical to the incumbent's.
 pub const INKLING2_HILO_FLAT_GFX11_HIP_SRC: &str = include_str!("inkling2_hilo_flat_gfx11.hip");
 
+/// Runtime module name of [`INKLING2_HILO_FLAT_GFX12_HIP_SRC`].
+pub const INKLING2_HILO_FLAT_GFX12_MODULE: &str = "inkling2_hilo_gemm_flat_gfx12";
+
+/// The exact-gfx1201 flat one-row projection (sink, controller down, dynamic tap): the stock gfx12 hi/lo
+/// `hl_tile` arithmetic with the W / X / Y roots as 4 + 4 + 4 separate 8-byte kernel parameters at the
+/// incumbent's table-slot offsets.
+pub const INKLING2_GEMM_HILO_F32_R1_FLAT_GFX12: &str = "inkling2_gemm_hilo_f32_r1_flat_gfx12";
+
+/// The exact-gfx1201 flat controller up+blend, the same flattening of `inkling2_control_up_blend_hilo`.
+pub const INKLING2_CONTROL_UP_BLEND_HILO_FLAT_GFX12: &str =
+    "inkling2_control_up_blend_hilo_flat_gfx12";
+
+/// gfx12 owned kernels of the one-row projection and the controller up+blend: [`INKLING2_HILO_HIP_SRC`]
+/// verbatim (every incumbent kernel stays in the object) with the two flat kernels appended. Kernarg image,
+/// grid, block and dynamic LDS of every launch equal the incumbent's. Pinned object `b51f95c5…` (census
+/// closure object `hilo_flat_gfx12`).
+pub const INKLING2_HILO_FLAT_GFX12_HIP_SRC: &str = include_str!("inkling2_hilo_flat_gfx12.hip");
+
+/// The flat object of one owned card: module, source and the two flat symbols.
+struct HiloFlatObject {
+    module: &'static str,
+    src: &'static str,
+    r1: &'static str,
+    blend: &'static str,
+}
+
 /// One problem of [`Gpu::inkling2_gemm_hilo_f32`]: `y [n, m] = x [n, k] . w [m, k]^T`.
 pub struct Inkling2HiloGemm<'a> {
     /// F32 `[m, k]` weight.
@@ -904,7 +930,7 @@ impl Gpu {
         )
     }
 
-    /// Exact-gfx1151 flat form of the one-row [`Self::inkling2_gemm_hilo_f32`] (`n == 1`): the
+    /// Exact-gfx1151 / gfx1201 flat form of the one-row [`Self::inkling2_gemm_hilo_f32`] (`n == 1`): the
     /// [`INKLING2_GEMM_HILO_F32_R1_FLAT_GFX11`] kernel, the incumbent r1 arithmetic with every root a separate
     /// kernel parameter. Same grid, block, dynamic LDS and kernarg bytes as the incumbent r1 launch; any other
     /// card or row count is an error, never a fallback. The incumbent launcher and symbol are untouched.
@@ -916,7 +942,7 @@ impl Gpu {
         n: usize,
     ) -> HipResult<()> {
         const WHAT: &str = "inkling2_gemm_hilo_f32_r1_flat";
-        self.inkling2_hilo_flat_arch_check(WHAT)?;
+        let obj = self.inkling2_hilo_flat_object(WHAT)?;
         if n != 1 {
             return Err(HipError::new(
                 0,
@@ -929,11 +955,7 @@ impl Gpu {
         }
         self.inkling2_hilo_check(WHAT, problems.len(), m, k, n, &ext)?;
         self.bind_thread()?;
-        self.ensure_kernel(
-            INKLING2_HILO_FLAT_GFX11_MODULE,
-            INKLING2_HILO_FLAT_GFX11_HIP_SRC,
-            INKLING2_GEMM_HILO_F32_R1_FLAT_GFX11,
-        )?;
+        self.ensure_kernel(obj.module, obj.src, obj.r1)?;
         let w = HlPtrs::of(problems.iter().map(|p| p.w));
         let x = HlPtrs::of(problems.iter().map(|p| p.x));
         let y = HlPtrs::of(problems.iter().map(|p| p.y));
@@ -941,7 +963,7 @@ impl Gpu {
         let ks = split_k(k);
         let mut params = hl_flat_params(&[&w, &x, &y], &mi, &ki, &ni);
         self.launch_maybe_blob(
-            INKLING2_GEMM_HILO_F32_R1_FLAT_GFX11,
+            obj.r1,
             [m.div_ceil(16) as u32, 1, problems.len() as u32],
             [32, ks as u32, 1],
             red_bytes(ks, 8),
@@ -950,15 +972,28 @@ impl Gpu {
         )
     }
 
-    /// The card check of the flat launchers: exact gfx1151 only.
-    fn inkling2_hilo_flat_arch_check(&self, what: &str) -> HipResult<()> {
-        if !self.arch_caps.is_gfx1151() {
-            return Err(HipError::new(
+    /// The flat object of this card: exact gfx1151 or exact gfx1201 only.
+    fn inkling2_hilo_flat_object(&self, what: &str) -> HipResult<HiloFlatObject> {
+        if self.arch_caps.is_gfx1151() {
+            Ok(HiloFlatObject {
+                module: INKLING2_HILO_FLAT_GFX11_MODULE,
+                src: INKLING2_HILO_FLAT_GFX11_HIP_SRC,
+                r1: INKLING2_GEMM_HILO_F32_R1_FLAT_GFX11,
+                blend: INKLING2_CONTROL_UP_BLEND_HILO_FLAT_GFX11,
+            })
+        } else if self.arch_caps.is_gfx1201() {
+            Ok(HiloFlatObject {
+                module: INKLING2_HILO_FLAT_GFX12_MODULE,
+                src: INKLING2_HILO_FLAT_GFX12_HIP_SRC,
+                r1: INKLING2_GEMM_HILO_F32_R1_FLAT_GFX12,
+                blend: INKLING2_CONTROL_UP_BLEND_HILO_FLAT_GFX12,
+            })
+        } else {
+            Err(HipError::new(
                 0,
-                &format!("{what}: exact gfx1151 only, not {}", self.arch),
-            ));
+                &format!("{what}: exact gfx1151 or gfx1201 only, not {}", self.arch),
+            ))
         }
-        Ok(())
     }
 
     /// Controller tail for every problem `z` over `n` rows: `a = G g`,
@@ -1032,7 +1067,7 @@ impl Gpu {
         )
     }
 
-    /// Exact-gfx1151 flat form of [`Self::inkling2_control_up_blend_hilo`]: the
+    /// Exact-gfx1151 / gfx1201 flat form of [`Self::inkling2_control_up_blend_hilo`]: the
     /// [`INKLING2_CONTROL_UP_BLEND_HILO_FLAT_GFX11`] kernel, the incumbent arithmetic with every root a
     /// separate kernel parameter. Same grid, block, dynamic LDS and kernarg bytes as the incumbent launch; any
     /// other card is an error, never a fallback.
@@ -1044,7 +1079,7 @@ impl Gpu {
         n: usize,
     ) -> HipResult<()> {
         const WHAT: &str = "inkling2_control_up_blend_hilo_flat";
-        self.inkling2_hilo_flat_arch_check(WHAT)?;
+        let obj = self.inkling2_hilo_flat_object(WHAT)?;
         let mut ext = Vec::with_capacity(problems.len() * 6);
         for p in problems {
             ext.extend([
@@ -1058,11 +1093,7 @@ impl Gpu {
         }
         self.inkling2_hilo_check(WHAT, problems.len(), m, k, n, &ext)?;
         self.bind_thread()?;
-        self.ensure_kernel(
-            INKLING2_HILO_FLAT_GFX11_MODULE,
-            INKLING2_HILO_FLAT_GFX11_HIP_SRC,
-            INKLING2_CONTROL_UP_BLEND_HILO_FLAT_GFX11,
-        )?;
+        self.ensure_kernel(obj.module, obj.src, obj.blend)?;
         let gw = HlPtrs::of(problems.iter().map(|p| p.gain_w));
         let fw = HlPtrs::of(problems.iter().map(|p| p.forget_w));
         let g = HlPtrs::of(problems.iter().map(|p| p.g));
@@ -1073,7 +1104,7 @@ impl Gpu {
         let ks = split_k(k);
         let mut params = hl_flat_params(&[&gw, &fw, &g, &cur, &msg, &out], &mi, &ki, &ni);
         self.launch_maybe_blob(
-            INKLING2_CONTROL_UP_BLEND_HILO_FLAT_GFX11,
+            obj.blend,
             [
                 m.div_ceil(16) as u32,
                 n.div_ceil(16) as u32,
@@ -1311,5 +1342,82 @@ mod tests {
         assert_eq!(red_bytes(split_k(4608), 8), 7 * 8 * 32 * 4);
         assert_eq!(red_bytes(split_k(2304), 8), 7 * 8 * 32 * 4);
         assert_eq!(red_bytes(split_k(64), 16), 0);
+    }
+
+    /// The gfx12 flat object is the stock gfx12 hi/lo source byte for byte with the two flat kernels
+    /// appended (the incumbent kernels stay in the object, so the incumbent text is the prefix).
+    #[test]
+    fn gfx12_flat_source_is_the_stock_source_plus_the_flat_kernels() {
+        let flat = INKLING2_HILO_FLAT_GFX12_HIP_SRC;
+        assert!(flat.starts_with(INKLING2_HILO_HIP_SRC));
+        let tail = &flat[INKLING2_HILO_HIP_SRC.len()..];
+        for sym in [
+            INKLING2_GEMM_HILO_F32_R1_FLAT_GFX12,
+            INKLING2_CONTROL_UP_BLEND_HILO_FLAT_GFX12,
+        ] {
+            assert_eq!(tail.matches(&format!("void {sym}(")).count(), 1, "{sym}");
+        }
+        assert!(!INKLING2_HILO_HIP_SRC.contains("_flat_gfx12"));
+        assert_eq!(tail.matches("__launch_bounds__(256)").count(), 2);
+        // Tile parameters and epilogues of the incumbent kernels.
+        let inc = INKLING2_HILO_HIP_SRC;
+        assert!(tail.contains("hl_tile<1, 1, 1, 4>("));
+        assert!(tail.contains("hl_tile<1, 1, 2, 4>("));
+        assert!(
+            inc.contains("hl_gemm<1, 1, 4>(W, X, Y, M, K, N, red)")
+                && inc.contains("hl_tile<1, 1, 2, 4>(")
+        );
+        for line in [
+            "out[i] = c - f * c + a * msg[i];",
+            "const float f = tanhf(acc[1][0][0][j]);",
+            "const float a = tanhf(acc[0][0][0][j]);",
+        ] {
+            assert!(tail.contains(line) && inc.contains(line), "{line}");
+        }
+    }
+
+    /// The source text is pinned: a change moves the loaded object away from the certified `b51f95c5…`.
+    #[test]
+    fn gfx12_flat_source_digest_is_pinned() {
+        use sha2::{Digest, Sha256};
+        let d = Sha256::digest(INKLING2_HILO_FLAT_GFX12_HIP_SRC.as_bytes());
+        let hex: String = d.iter().map(|b| format!("{b:02x}")).collect();
+        assert_eq!(
+            hex,
+            "79843d10d013ffddf794f2341a092c5c9002f850acd44b563ca787abc182a9a2"
+        );
+    }
+
+    /// The gfx12 flat kernels declare the incumbent table slots as separate parameters at the incumbent's
+    /// offsets (kernarg 108 B and 204 B, the same images the shared blob builders emit).
+    #[test]
+    fn gfx12_flat_kernel_signatures_sit_at_the_incumbent_offsets() {
+        let gemm = kernel_params(
+            INKLING2_HILO_FLAT_GFX12_HIP_SRC,
+            INKLING2_GEMM_HILO_F32_R1_FLAT_GFX12,
+        );
+        let want: Vec<(String, usize)> = ["W", "X", "Y"]
+            .iter()
+            .flat_map(|t| (0..4).map(move |z| format!("{t}{z}")))
+            .chain(["M", "K", "N"].map(String::from))
+            .zip((0..12).map(|i| 8 * i).chain([96, 100, 104]))
+            .collect();
+        assert_eq!(gemm, want);
+        let blend = kernel_params(
+            INKLING2_HILO_FLAT_GFX12_HIP_SRC,
+            INKLING2_CONTROL_UP_BLEND_HILO_FLAT_GFX12,
+        );
+        let want: Vec<(String, usize)> = ["G", "F", "X", "C", "S", "O"]
+            .iter()
+            .flat_map(|t| (0..4).map(move |z| format!("{t}{z}")))
+            .chain(["M", "K", "N"].map(String::from))
+            .zip((0..24).map(|i| 8 * i).chain([192, 196, 200]))
+            .collect();
+        assert_eq!(blend, want);
+        let inc = INKLING2_HILO_HIP_SRC;
+        assert!(inc.contains(
+            "inkling2_gemm_hilo_f32_r1(HlPtrs W, HlPtrs X, HlPtrs Y, int M, int K, int N)"
+        ));
+        assert!(inc.contains("HlPtrs G, HlPtrs F, HlPtrs X, HlPtrs CUR, HlPtrs MSG, HlPtrs OUT, int M, int K, int N)"));
     }
 }

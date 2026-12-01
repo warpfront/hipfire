@@ -221,15 +221,17 @@ impl OwnedSubstSet {
 
     /// The seams the exact-gfx1201 (R9700) owned program substitutes. The R9 tag bit marks the set as the
     /// R9700's, so [`OwnedArch::admit_scope`] refuses it on any other card and refuses [`Self::M4B`] and
-    /// [`Self::HALO`] on this one. The route-row pair (admitted on gfx1201 by `railgun-cert`) and the flat FA2
-    /// partial are the seams today; each closed family adds its seam here and its object to [`R9_PINNED_OBJECTS`] /
+    /// [`Self::HALO`] on this one. The route-row pair (admitted on gfx1201 by `railgun-cert`), the mix family,
+    /// the flat FA2 partial, the owned attention epilogue and the hi/lo flat objects ([`r9_hilo_down_engine`])
+    /// are the seams today; each closed family adds its seam here and its object to [`R9_PINNED_OBJECTS`] /
     /// [`R9_HIPCC_OBJECTS`]. The expert seam stays out: gfx1201 binds the M1 twin as its product default.
     pub const R9: Self = Self(
         R9_TAG
             | (1 << Subst::RouteRow as u8)
             | (1 << Subst::Mix as u8)
             | (1 << Subst::AttnPartial as u8)
-            | (1 << Subst::AttnPost as u8),
+            | (1 << Subst::AttnPost as u8)
+            | (1 << Subst::Hilo as u8),
     );
 
     fn bit(s: Subst) -> u16 {
@@ -458,9 +460,19 @@ pub const R9_PINNED_OBJECTS: &[&obj::PinnedObject] = &[];
 
 /// hipcc objects the exact-gfx1201 scope loads before collection. Hook: a work item that closes a family with
 /// a hipcc object (flat FA2 partial, own post, flat hi/lo, flat segs, the fused route row) adds its
-/// [`HipccObject`] here and its seam to [`OwnedSubstSet::R9`]. Today: the flat FA2 partials (F16 and Q8)
-/// and the owned route-row pair.
+/// [`HipccObject`] here and its seam to [`OwnedSubstSet::R9`]. Today: the flat hi/lo r1 and up+blend objects
+/// (one module), the flat FA2 partials (F16 and Q8) and the owned route-row pair.
 pub const R9_HIPCC_OBJECTS: &[HipccObject] = &[
+    HipccObject {
+        module: crate::inkling2_hilo::INKLING2_HILO_FLAT_GFX12_MODULE,
+        src: crate::inkling2_hilo::INKLING2_HILO_FLAT_GFX12_HIP_SRC,
+        symbol: crate::inkling2_hilo::INKLING2_GEMM_HILO_F32_R1_FLAT_GFX12,
+    },
+    HipccObject {
+        module: crate::inkling2_hilo::INKLING2_HILO_FLAT_GFX12_MODULE,
+        src: crate::inkling2_hilo::INKLING2_HILO_FLAT_GFX12_HIP_SRC,
+        symbol: crate::inkling2_hilo::INKLING2_CONTROL_UP_BLEND_HILO_FLAT_GFX12,
+    },
     HipccObject {
         module: INKLING2_ATTN_FA2_POS_FLAT_GFX1201_MODULE,
         src: INKLING2_ATTN_FA2_POS_FLAT_GFX1201_HIP_SRC,
@@ -775,6 +787,24 @@ pub fn halo_hilo_blend_engine(m: usize, k: usize, p: usize) -> HiloEngine {
     }
 }
 
+/// [`hilo_down_engine`] on exact gfx1201: the three decode shapes (and the sink, which the gfx12 flat r1 object
+/// also runs, there being no gfx12 sink twin) run on the flat hipcc r1 object; every other shape stays the
+/// incumbent `Hipcc`.
+pub fn r9_hilo_down_engine(m: usize, k: usize, p: usize) -> HiloEngine {
+    match hilo_down_engine(m, k, p) {
+        HiloEngine::Pm | HiloEngine::HipccSinkOwned => HiloEngine::HipccFlat,
+        e => e,
+    }
+}
+
+/// [`hilo_blend_engine`] on exact gfx1201: the `(2304, 64)` blend runs on the flat hipcc object.
+pub fn r9_hilo_blend_engine(m: usize, k: usize, p: usize) -> HiloEngine {
+    match hilo_blend_engine(m, k, p) {
+        HiloEngine::Pm => HiloEngine::HipccFlat,
+        e => e,
+    }
+}
+
 fn put_ptrs(img: &mut [u8], set: usize, ptrs: &[u64]) {
     for (z, p) in ptrs.iter().enumerate() {
         let at = 32 * set + 8 * z;
@@ -795,10 +825,10 @@ impl Gpu {
         if n != 1 || !(active(Subst::Hilo) || active(Subst::Sink)) {
             return None;
         }
-        let engine = if self.owned_arch_is_halo() {
-            halo_hilo_down_engine(m, k, problems.len())
-        } else {
-            hilo_down_engine(m, k, problems.len())
+        let engine = match OwnedArch::of(&self.arch_caps) {
+            Some(OwnedArch::Gfx1151) => halo_hilo_down_engine(m, k, problems.len()),
+            Some(OwnedArch::Gfx1201) => r9_hilo_down_engine(m, k, problems.len()),
+            _ => hilo_down_engine(m, k, problems.len()),
         };
         match engine {
             HiloEngine::HipccSinkOwned if active(Subst::Sink) => {
@@ -812,11 +842,6 @@ impl Gpu {
         }
     }
 
-    /// Whether this card runs the Halo (exact gfx1151) owned program.
-    fn owned_arch_is_halo(&self) -> bool {
-        OwnedArch::of(&self.arch_caps) == Some(OwnedArch::Gfx1151)
-    }
-
     /// The substituted form of [`Gpu::inkling2_control_up_blend_hilo`] inside an owned scope.
     pub(crate) fn owned_hilo_blend(
         &mut self,
@@ -828,10 +853,10 @@ impl Gpu {
         if n != 1 || !active(Subst::Hilo) {
             return None;
         }
-        let engine = if self.owned_arch_is_halo() {
-            halo_hilo_blend_engine(m, k, problems.len())
-        } else {
-            hilo_blend_engine(m, k, problems.len())
+        let engine = match OwnedArch::of(&self.arch_caps) {
+            Some(OwnedArch::Gfx1151) => halo_hilo_blend_engine(m, k, problems.len()),
+            Some(OwnedArch::Gfx1201) => r9_hilo_blend_engine(m, k, problems.len()),
+            _ => hilo_blend_engine(m, k, problems.len()),
         };
         match engine {
             HiloEngine::Pm => Some(self.owned_hilo_blend_pm(problems, m, k)),
@@ -850,11 +875,11 @@ impl Gpu {
         k: usize,
         ext: &[(&GpuTensor, usize, bool)],
     ) -> HipResult<()> {
-        let hilo = OwnedArch::of(&self.arch_caps).is_some_and(|a| a.substs().contains(Subst::Hilo));
-        if !hilo {
+        // The PM twins are gfx1100 objects; gfx1151 and gfx1201 run the flat hipcc objects, never a twin.
+        if OwnedArch::of(&self.arch_caps) != Some(OwnedArch::Gfx1100) {
             return Err(HipError::new(
                 0,
-                &format!("{what}: no owned hi/lo object for {}", self.arch),
+                &format!("{what}: no owned hi/lo PM twin for {}", self.arch),
             ));
         }
         self.inkling2_hilo_check(what, problems, m, k, 1, ext)
@@ -1080,13 +1105,13 @@ mod tests {
         ] {
             assert!(OwnedArch::admit_scope(Some(arch), name, OwnedSubstSet::R9).is_err());
         }
-        // Today's R9 members: the route-row pair, the mix family and the flat FA2 partial; nothing of the other
-        // families before its work item.
+        // Today's R9 members: the route-row pair, the mix family, the flat FA2 partial, the owned attention
+        // epilogue and the hi/lo flat objects; nothing of the other families before its work item.
         assert!(OwnedSubstSet::R9.contains(Subst::RouteRow));
         assert!(OwnedSubstSet::R9.contains(Subst::Mix));
         assert!(OwnedSubstSet::R9.contains(Subst::AttnPartial));
+        assert!(OwnedSubstSet::R9.contains(Subst::Hilo));
         for sub in [
-            Subst::Hilo,
             Subst::Sink,
             Subst::Segs,
             Subst::Experts,
@@ -1372,6 +1397,84 @@ mod tests {
             OwnedArch::admit_scope(Some(OwnedArch::Gfx1151), "gfx1151", OwnedSubstSet::M4B)
                 .is_err()
         );
+    }
+
+    /// On gfx1201 the decode shapes and the sink run on the flat gfx12 objects over the gfx1100 PM domain plus the
+    /// sink; every other shape stays the incumbent, and nothing is ever a PM or gfx11 sink launch there.
+    #[test]
+    fn r9_hilo_decode_shapes_run_on_the_flat_objects() {
+        for o in isa::DECODE_STEP {
+            let want = match isa_engine(isa::classify(&o)) {
+                HiloEngine::Pm | HiloEngine::HipccSinkOwned => HiloEngine::HipccFlat,
+                e => e,
+            };
+            assert_eq!(r9_hilo_down_engine(o.m, o.k, o.p), want, "{o:?}");
+            if o.kind == isa::LaunchKind::Controller {
+                assert_eq!(
+                    r9_hilo_blend_engine(2304, 64, o.p),
+                    HiloEngine::HipccFlat,
+                    "{o:?}"
+                );
+            }
+        }
+        for m in [0, 8, 16, 24, 32, 48, 64, 80, 128, 2304] {
+            for k in [0, 64, 1152, 2304, 3456, 4608, 5760] {
+                for p in 0..=5 {
+                    let (down, blend) = (hilo_down_engine(m, k, p), hilo_blend_engine(m, k, p));
+                    let (rd, rb) = (r9_hilo_down_engine(m, k, p), r9_hilo_blend_engine(m, k, p));
+                    assert!(rd != HiloEngine::Pm && rd != HiloEngine::HipccSinkOwned);
+                    assert_ne!(rb, HiloEngine::Pm);
+                    assert_eq!(
+                        rd == HiloEngine::HipccFlat,
+                        matches!(down, HiloEngine::Pm | HiloEngine::HipccSinkOwned),
+                        "{m} {k} {p}"
+                    );
+                    assert_eq!(rb == HiloEngine::HipccFlat, blend == HiloEngine::Pm);
+                    if rd != HiloEngine::HipccFlat {
+                        assert_eq!(rd, down);
+                    }
+                    if rb != HiloEngine::HipccFlat {
+                        assert_eq!(rb, blend);
+                    }
+                }
+            }
+        }
+        for (m, k, p) in [(64, 4608, 1), (64, 4608, 3), (32, 2304, 2), (24, 2304, 1)] {
+            assert_eq!(
+                r9_hilo_down_engine(m, k, p),
+                HiloEngine::HipccFlat,
+                "{m} {k} {p}"
+            );
+        }
+        for p in [1, 3] {
+            assert_eq!(r9_hilo_blend_engine(2304, 64, p), HiloEngine::HipccFlat);
+        }
+        assert_eq!(r9_hilo_down_engine(24, 2304, 2), HiloEngine::Hipcc);
+        assert_eq!(r9_hilo_down_engine(16, 2304, 1), HiloEngine::Hipcc);
+        assert_eq!(r9_hilo_blend_engine(2304, 128, 1), HiloEngine::Hipcc);
+    }
+
+    /// The two gfx12 flat symbols are R9 hipcc objects of one module, owned on gfx1201 and nowhere else.
+    #[test]
+    fn r9_flat_hilo_objects_are_registered_and_r9_only() {
+        use crate::inkling2_hilo as hl;
+        for sym in [
+            hl::INKLING2_GEMM_HILO_F32_R1_FLAT_GFX12,
+            hl::INKLING2_CONTROL_UP_BLEND_HILO_FLAT_GFX12,
+        ] {
+            let h = R9_HIPCC_OBJECTS
+                .iter()
+                .find(|h| h.symbol == sym)
+                .unwrap_or_else(|| panic!("{sym} registered"));
+            assert_eq!(h.module, hl::INKLING2_HILO_FLAT_GFX12_MODULE);
+            assert!(h.src.contains(&format!("void {sym}(")), "{sym}");
+            assert!(is_r9_owned_object(sym, None));
+            assert!(OwnedArch::Gfx1201.is_owned_object(sym, None));
+            assert!(!OwnedArch::Gfx1151.is_owned_object(sym, None));
+            assert!(!OwnedArch::Gfx1100.is_owned_object(sym, None));
+        }
+        assert_eq!(OwnedSubstSet::M4B.raw() & R9_TAG, 0);
+        assert_eq!(OwnedSubstSet::HALO.raw() & R9_TAG, 0);
     }
 
     #[test]
