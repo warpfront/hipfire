@@ -6594,11 +6594,13 @@ pub fn entries(arch: &str, extra_flags: &str) -> Result<Vec<KernelEntry>, Regist
                 "gemm_mq4g256v2_residual_wmma_gfx11_bt8"
             ]
         );
-        // Inkling-2-Mini exact-gfx1100 plain-AR decode body (frozen eager step) and the M4b owned
-        // whole-step program's hipcc nodes: each row is the module/source const the launcher passes to
-        // `ensure_kernel`, with every kernel the source defines; the recipe is the one `entry` derives
-        // from (arch, module, source), the same the runtime compiles with. gfx1100 only: the owned
-        // objects are certified for exact gfx1100, and the gfx1151/gfx1201 bodies are not planned here.
+    }
+    if matches!(arch, "gfx1100" | "gfx1151") {
+        // Inkling-2-Mini exact-gfx1100 / exact-gfx1151 plain-AR decode body (frozen eager step) and the
+        // owned whole-step programs' hipcc nodes: each row is the module/source const the launcher passes
+        // to `ensure_kernel`, with every kernel the source defines; the recipe is the one `entry` derives
+        // from (arch, module, source), the same the runtime compiles with. The owned objects are certified
+        // for exact gfx1100 and exact gfx1151; the gfx1201 body is not planned here.
         add!(
             "inkling2_embed",
             crate::inkling2_embed::INKLING2_EMBED_HIP_SRC,
@@ -6739,6 +6741,31 @@ pub fn entries(arch: &str, extra_flags: &str) -> Result<Vec<KernelEntry>, Regist
         );
     }
     if arch == "gfx1151" {
+        // Halo (gfx1151) owned whole-step program, closure objects with no gfx1100 counterpart: the
+        // by-value-flattened segs GEMV, the flattened hi/lo down / dynamic-tap and up+blend kernels
+        // (`Gpu::*_flat`), and the combine kernel the closed body keeps (registered for gfx1100 by
+        // `raon_entries`). Symbols are every kernel each source defines.
+        add!(
+            "inkling2_fuse_row_segs_flat_gfx11",
+            crate::inkling2_fuse_row::INKLING2_FUSE_ROW_SEGS_FLAT_GFX11_HIP_SRC,
+            [
+                "gemv_mq4g256v2_multirow_r2_lanes",
+                "inkling2_fz_gemv_mq4v2_segs_flat"
+            ]
+        );
+        add!(
+            "inkling2_hilo_flat_gfx11",
+            crate::inkling2_hilo::INKLING2_HILO_FLAT_GFX11_HIP_SRC,
+            [
+                "inkling2_gemm_hilo_f32_r1_flat_gfx11",
+                "inkling2_control_up_blend_hilo_flat_gfx11"
+            ]
+        );
+        add!(
+            "ffn_moe_combine_policy",
+            crate::ffn_activation::COMBINE_SRC,
+            ["ffn_moe_combine_f32", "ffn_round_bf16_f32"]
+        );
         add!(
             "gemm_qkvza_mq4g256v2_wmma_gfx1151_bt",
             kernels::GEMM_QKVZA_MQ4G256V2_WMMA_GFX11_BT_SRC,

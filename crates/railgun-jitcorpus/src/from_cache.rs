@@ -138,6 +138,19 @@ pub const EMBEDDED_PROGRAMS: &[EmbeddedProgram] = &[
         arch: "gfx1100",
         jsonl: include_str!("../programs/inkling2-owned-decode-q8-fused-gfx1100.jsonl"),
     },
+    // The Halo (exact gfx1151) owned whole-step programs: the frozen body with every open family
+    // replaced by its closure object (hipcc/JIT nodes only; the mix twins are pinned objects and are
+    // not listed). F16 KV and Q8_0 KV.
+    EmbeddedProgram {
+        id: "inkling2-owned-decode-f16-gfx1151",
+        arch: "gfx1151",
+        jsonl: include_str!("../programs/inkling2-owned-decode-f16-gfx1151.jsonl"),
+    },
+    EmbeddedProgram {
+        id: "inkling2-owned-decode-q8-gfx1151",
+        arch: "gfx1151",
+        jsonl: include_str!("../programs/inkling2-owned-decode-q8-gfx1151.jsonl"),
+    },
 ];
 
 pub struct FromCacheOptions {

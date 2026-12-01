@@ -141,18 +141,9 @@ const REGISTRY_GAP: &[(&str, &[&str])] = &[
     ("gfx1100", &[]),
     (
         "gfx1151",
-        &[
-            "ffn_grouped_activation_rotate_i8_gfx1201",
-            "ffn_moe_combine_policy",
-            "inkling2_attention_fa2_pos_gfx11",
-            "inkling2_embed",
-            "inkling2_fuse",
-            "inkling2_fuse_post",
-            "inkling2_fuse_row",
-            "inkling2_hilo_gemm_gfx11",
-            "logit_softcap_f32",
-            "moe_grouped_qt44_a8_sym_gfx11",
-        ],
+        // The frozen stock body still names the incumbent nt4r1 expert module, which the owned
+        // Halo program replaces (the M1 module is registered).
+        &["moe_grouped_qt44_a8_sym_gfx11"],
     ),
 ];
 
@@ -195,6 +186,12 @@ fn the_registry_gap_of_each_program_is_exactly_the_known_modules() {
         .chain(OWNED_FUSED_PROGRAMS.map(|(id, ..)| id))
     {
         let missing = unregistered(owned_program(id), "gfx1100");
+        if !missing.is_empty() {
+            wrong.push(format!("{id}: unregistered {missing:?}"));
+        }
+    }
+    for id in OWNED_HALO_PROGRAMS.map(|(id, ..)| id) {
+        let missing = unregistered(owned_program(id), "gfx1151");
         if !missing.is_empty() {
             wrong.push(format!("{id}: unregistered {missing:?}"));
         }
@@ -391,5 +388,148 @@ fn the_fused_owned_programs_are_the_owned_lists_with_the_route_pair_fused() {
         let at = |v: &[(String, String, usize)], s: &str| v.iter().position(|x| x.0 == s);
         let base_nodes = nodes(owned_program(base));
         assert_eq!(at(&n, FUSED), at(&base_nodes, PAIR[0]), "{id}: position");
+    }
+}
+
+/// The Halo (exact gfx1151) owned whole-step programs: `(id, distinct hipcc nodes, listed
+/// launches per step, launches per token of the whole owned program)`. The listed nodes are the
+/// hipcc/JIT ones only; the 169 mix launches (121 + 48) are pinned PM twin objects and not corpus
+/// nodes. The closed census of receipts/halod/CENSUS.md: F16 903 listed + 169 = 1072; Q8 999
+/// listed (F16 plus the 96 KV-write launches) + 169 = 1168.
+const OWNED_HALO_PROGRAMS: [(&str, usize, usize, usize); 2] = [
+    ("inkling2-owned-decode-f16-gfx1151", 24, 903, 1072),
+    ("inkling2-owned-decode-q8-gfx1151", 26, 999, 1168),
+];
+const OWNED_HALO_PM_LAUNCHES: usize = 169;
+
+#[test]
+fn the_owned_gfx1151_programs_are_the_stock_body_with_every_open_family_closed() {
+    // Incumbent nodes of the stock Halo body that are open (Unknown) or merged into a closure
+    // object, or are the hipcc mix the pinned twins replace.
+    const DROPPED: [&str; 9] = [
+        "inkling2_fz_mix_norm_rot_split_f32",
+        "inkling2_fz_mix_norm_rot_f32",
+        "inkling2_fz_gemv_mq4v2_segs",
+        "inkling2_gemm_hilo_f32_r1_gfx11",
+        "inkling2_control_up_blend_hilo_gfx11",
+        "inkling2_fz_route_row_f32",
+        "moe_grouped_qt44_a8_sym_gfx11_nt4r1",
+        "inkling2_attn_fa2_partial_pos_gfx11",
+        "inkling2_fz_attn_post_decode_f32",
+    ];
+    // `(symbol, module, launches)` of each closure object; the partial differs per KV codec.
+    const CLOSED: [(&str, &str, usize); 10] = [
+        (
+            "inkling2_fz_gemv_mq4v2_segs_flat",
+            "inkling2_fuse_row_segs_flat_gfx11",
+            48,
+        ),
+        (
+            "inkling2_gemm_hilo_f32_r1_flat_gfx11",
+            "inkling2_hilo_flat_gfx11",
+            56,
+        ),
+        (
+            "inkling2_control_up_blend_hilo_flat_gfx11",
+            "inkling2_hilo_flat_gfx11",
+            48,
+        ),
+        (
+            "inkling2_gemm_hilo_f32_r1_own_gfx11",
+            "inkling2_hilo_sink_gfx11",
+            48,
+        ),
+        (
+            "inkling2_fz_attn_post_decode_f32_own_gfx11",
+            "inkling2_fuse_post_own_gfx11",
+            48,
+        ),
+        (
+            "inkling2_fz_route_topk_own_gfx11",
+            "inkling2_fuse_row_route_own_gfx11",
+            48,
+        ),
+        (
+            "inkling2_fz_route_prod_own_gfx11",
+            "inkling2_fuse_row_route_own_gfx11",
+            48,
+        ),
+        (
+            "moe_grouped_qt44_a8_sym_m1_gu",
+            "moe_grouped_qt44_a8_sym_m1",
+            48,
+        ),
+        (
+            "moe_grouped_qt44_a8_sym_m1_down",
+            "moe_grouped_qt44_a8_sym_m1",
+            48,
+        ),
+        (
+            "ffn_situ_grouped_rotate_i8_gfx1201",
+            "ffn_grouped_activation_rotate_i8_gfx1201",
+            48,
+        ),
+    ];
+    let incumbent = nodes(program("gfx1151"));
+    for (id, distinct, listed, per_token) in OWNED_HALO_PROGRAMS {
+        let q8 = id.contains("-q8-");
+        let p = owned_program(id);
+        assert_eq!(p.arch, "gfx1151", "{id}");
+        let n = nodes(p);
+        assert_eq!(n.len(), distinct, "{id} distinct nodes");
+        assert_eq!(
+            n.iter().map(|x| x.2).sum::<usize>(),
+            listed,
+            "{id} listed launches"
+        );
+        assert_eq!(
+            listed + OWNED_HALO_PM_LAUNCHES,
+            per_token,
+            "{id} per-token launches"
+        );
+        let mut inv = inventory().unwrap();
+        inv.add_program_nodes(p.id, "gfx1151", p.jsonl).unwrap();
+        assert_eq!(inv.sequence_sets[0].nodes.len(), distinct, "{id}");
+        let by: BTreeMap<&str, (&str, usize)> = n
+            .iter()
+            .map(|(s, m, c)| (s.as_str(), (m.as_str(), *c)))
+            .collect();
+        for s in DROPPED {
+            assert!(!by.contains_key(s), "{id}: {s} is closed");
+        }
+        for (s, m, c) in CLOSED {
+            assert_eq!(by[s], (m, c), "{id}: {s}");
+        }
+        let (partial, module) = if q8 {
+            (
+                "inkling2_attn_fa2_partial_pos_own_gfx11_q8",
+                "inkling2_attention_fa2_pos_own_gfx11_q8",
+            )
+        } else {
+            (
+                "inkling2_attn_fa2_partial_pos_own_gfx11",
+                "inkling2_attention_fa2_pos_own_gfx11",
+            )
+        };
+        assert_eq!(by[partial], (module, 48), "{id}");
+        assert_eq!(
+            by.contains_key("kv_cache_write_q8_0_ring"),
+            q8,
+            "{id}: Q8 writers"
+        );
+        if q8 {
+            assert_eq!(
+                by["kv_cache_write_q8_0_ring"],
+                ("kv_cache_write_q8_0", 80)
+            );
+            assert_eq!(by["kv_cache_write_q8_0"], ("kv_cache_write_q8_0", 16));
+        }
+        // Every other node is the incumbent's, unchanged.
+        let kept = n.iter().filter(|x| incumbent.contains(x)).count();
+        let expect_kept = incumbent
+            .iter()
+            .filter(|x| !DROPPED.contains(&x.0.as_str()))
+            .count();
+        assert_eq!(kept, expect_kept, "{id}: incumbent nodes kept");
     }
 }
