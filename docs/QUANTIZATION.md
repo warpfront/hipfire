@@ -65,7 +65,7 @@ and adds a per-tensor F32[16] `lloyd_levels` sidecar (see
 | `mq5v2` | **48** | `MQ5G256V2` | 168 | 5.25 | Dense product candidate (ladder) |
 | `mq3v2` | **49** | `MQ3G256V2` | 104 | 3.25 | Dense product candidate (ladder) |
 | `mq2v2` | **50** | `MQ2G256V2` | 72 | 2.25 | **Wire + runtime supported; product quality-rejected** |
-| `mq4v2-lloyd` / tiers `mq4l-xt` · `mq4l` · `mq4l-pro` | **52** | `MQ4G256V2Lloyd` (`QuantType::MQ4G256V2L`) | 136 + `lloyd_levels` | 4.25 + per-tensor 64 B codebook | V2 wire + per-tensor 16-level Lloyd codebook; product tiers vs AWQ'd uniform |
+| `mq4v2-lloyd` | **52** | `MQ4G256V2Lloyd` (`QuantType::MQ4G256V2L`) | 136 + `lloyd_levels` | 4.25 + per-tensor 64 B codebook | V2 wire + per-tensor 16-level Lloyd codebook; a calibration recipe, not a rung (ladder §2) — no `mq4l-*` product tiers |
 | *(Qwen4 producer; no thin-CLI `--format`)* | **53** | `MQ4G128V2` | 68 per 128 | 4.25 | Row-local per-128 group (`ceil(K/128)` groups per row, 68 B each: fp16 scale, fp16 zero, 64 B nibbles; final partial group zero-padded before the FWHT). FWHT-128 rotation, sign seeds 43 / 1043. Written by the Flash-Next producer for routed-expert `down_proj` (K = 640, which a 256-wide group cannot tile); never interpret it as qt 44 |
 
 Stored bpw counts the group header only. Qwen4 routed experts therefore store at
@@ -414,7 +414,7 @@ Source of truth: [`quant-formats/qt-register.txt`](quant-formats/qt-register.txt
 | 49 | MQ3G256V2 | Magnum 3-bit V2 — 104 B |
 | 50 | MQ2G256V2 | Magnum 2-bit V2 — 72 B; **wire OK, product rejected** |
 | 51 | MQ2G256LloydU | Maple native-ternary: unrotated MQ2-Lloyd, same 72 B layout as qt 19 — passthrough |
-| 52 | MQ4G256V2L | **MQ4 V2 + per-tensor Lloyd codebook** — 136 B group + `lloyd_levels` F32[16] sidecar; product tiers `mq4l-xt` / `mq4l` / `mq4l-pro` |
+| 52 | MQ4G256V2L | **MQ4 V2 + per-tensor Lloyd codebook** — 136 B group + `lloyd_levels` F32[16] sidecar; calibration recipe, not a rung (no `mq4l-*` product tiers) |
 | 53 | MQ4G128V2 | Row-local MQ4 V2, per-128 groups of 68 B (4.25 bpw) — passthrough; Qwen4 routed-expert `down_proj` |
 | 54 | QwenI64 | **Reserved in the register; not a quantized weight and no `QuantType` variant.** Raw signed-I64 metadata record (the three PLE hash arrays: multipliers, vocab sizes, prefix offsets) written by the Qwen4 producer |
 | 131 | MQ3I4G128R256 | MQ3-I4 gate/up — planar `[M·K·3/8 B codes][M·K/128 f16 scales]`, R256 FWHT (seeds 42/1042); **typed-qwen4 expert-slab only, gfx1151/gfx1201** |

@@ -1,0 +1,3 @@
+### Changes
+
+- **Docs: no tiers for Inkling2-mini (arch 24), Lloyd closed out.** `--tier xt|base|pro` names a rung only on arches with a defined rung table (today: Qwen3.8 via `docs/quant-formats/ladder.md`); arch 24 has none, so the flag names no rung there. The qt52 Lloyd codec (`mq4v2-lloyd`) is a calibration recipe, not a rung — the `mq4l-xt`/`mq4l`/`mq4l-pro` names are dropped (`docs/QUANTIZATION.md`, no artifact changes). Matched-tier KLD kept symmetric base (0.029148) over Lloyd base (0.029498); the seat MQ4L vertical stays unmerged and §10 is dropped. Verdicts: `docs/plans/local/inkling2-tier-verdicts-2026-12-01.md`; next build: `docs/plans/local/inkling2-next-build-2026-12-01.md` (both local-only notes).

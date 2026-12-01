@@ -153,7 +153,7 @@ Full alias set and product-ladder controls. Common extras:
 |---|---|
 | `--input` / `--output` | Paths |
 | `--format` | Full set: `mq4`/`mq4v2` → qt44; `mq4v1`/`mq4g256`/`magnum` → qt13; `mq{6,5,3}v2`; `mq4l` (qt52); `mq3`/`mq5`/`mq6`; `hf4`/`hf6`; `hfp4`/`mfp4e8`/`mfp4e8soa`; `mq8`; Lloyd; … |
-| `--tier <xt\|base\|pro>` | Product rung (Qwen3.8 ladder): `xt` keeps lm_head at base codec; `base` lifts embed+lm_head; `pro` also lifts `ssm_out`. embed/conv1d stay Q8; structural tensors stay F16. See [ladder.md](quant-formats/ladder.md). |
+| `--tier <xt\|base\|pro>` | Product rung (Qwen3.8 ladder): `xt` keeps lm_head at base codec; `base` lifts embed+lm_head; `pro` also lifts `ssm_out`. Applies only to arches with a defined rung table (today: Qwen3.8 via [ladder.md](quant-formats/ladder.md)) — on other arches (notably arch 24, which has no rung table) it names no rung. embed/conv1d stay Q8; structural tensors stay F16. |
 | `--fixed-tier <spec>` | Per-class codec overrides, e.g. `lm_head:mq6v2,ssm_out:mq6v2`. Classes: `lm_head,embed,router,attn,ssm_out` (plus `attn_full` where applicable). Dtypes: `q8,mq2v2,mq3v2,mq4v2,mq5v2,mq6v2` (+ limited legacy). Env: `HIPFIRE_FIXED_TIER`. |
 | `--imatrix <gguf>` | GGUF-format imatrix for activation-aware recipes |
 | `--hessian-dir <dir>` | GPTQ-E8 Hessians |
