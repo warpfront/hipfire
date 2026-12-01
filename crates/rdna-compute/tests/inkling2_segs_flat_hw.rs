@@ -384,6 +384,8 @@ struct Rec {
 
 fn plan(gpu: &mut Gpu, tables: &Arc<OwnedTables>, owned: bool, segs: &[Seg], k: usize) -> Vec<Rec> {
     let order: Vec<usize> = (0..segs.len()).collect();
+    // Load the module outside plan mode (a module load is refused inside it).
+    launch(gpu, tables, owned, segs, &order, &order, k);
     let mut sink = PlanSink::default();
     let _scope = owned.then(|| {
         gpu.owned_subst_enter(OwnedSubstSet::HALO, Arc::clone(tables))

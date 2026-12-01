@@ -249,6 +249,11 @@ fn down_case(
         gpu.inkling2_gemm_hilo_f32(&swapped, m, k, 1)
             .expect("plant");
         let sw = download(gpu, &probs[0].ybuf);
+        // A swapped plant is observable only where the two problems' correct outputs differ (identical outputs,
+        // e.g. all NaN, make the swap a no-op by construction).
+        if (0..m).all(|i| outs[1][0][GUARD + i] == outs[1][1][GUARD + i]) {
+            return;
+        }
         t.plant_cases += 1;
         if (0..m).any(|i| sw[GUARD + i] != outs[1][0][GUARD + i]) {
             t.plant_diff += 1;
@@ -444,6 +449,9 @@ fn blend_case(
         gpu.inkling2_control_up_blend_hilo(&swapped, m, k, 1)
             .expect("plant");
         let sw = download(gpu, &probs[0].obuf);
+        if (0..m).all(|i| outs[1][0][GUARD + i] == outs[1][1][GUARD + i]) {
+            return;
+        }
         t.plant_cases += 1;
         if (0..m).any(|i| sw[GUARD + i] != outs[1][0][GUARD + i]) {
             t.plant_diff += 1;

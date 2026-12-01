@@ -38,7 +38,7 @@ use rdna_compute::inkling2_attention::{
     INKLING2_ATTN_FA2_PARTIAL_POS_OWN_GFX11, INKLING2_ATTN_FA2_PARTIAL_POS_OWN_GFX11_Q8,
 };
 use rdna_compute::inkling2_fuse_post::Inkling2DecodeAddr;
-use rdna_compute::replay::{ReplayBackendRequest, ReplayController};
+use rdna_compute::plan_sink::{PlanSink, PlannedOp};
 use rdna_compute::{Gpu, GpuTensor};
 
 const H: usize = 24;
@@ -891,20 +891,26 @@ struct Rec {
     kernarg: Vec<u8>,
 }
 
+/// The launches the launcher issues, collected through the plan sink (the Redline recorder is not a Halo
+/// facility); nothing runs.
 fn record(gpu: &mut Gpu, body: impl FnOnce(&mut Gpu)) -> Vec<Rec> {
-    gpu.replay = ReplayController::new_armed(ReplayBackendRequest::Auto);
-    gpu.replay.begin_capture().expect("open recording window");
-    body(gpu);
-    gpu.replay.finish_capture().expect("close recording window");
-    gpu.replay
-        .recorded_launches()
+    let mut sink = PlanSink::default();
+    gpu.with_plan_sink(&mut sink, |g| {
+        body(g);
+        Ok(())
+    })
+    .expect("plan collection");
+    sink.ops
         .iter()
-        .map(|l| Rec {
-            kernel: l.kernel.clone(),
-            grid: l.grid,
-            block: l.block,
-            shared: l.shared_mem,
-            kernarg: l.kernarg.clone(),
+        .map(|op| match op {
+            PlannedOp::Kernel(k) => Rec {
+                kernel: k.symbol.clone(),
+                grid: k.grid,
+                block: k.block,
+                shared: k.dynamic_lds,
+                kernarg: k.kernarg.clone(),
+            },
+            other => panic!("planned a non-kernel op: {other:?}"),
         })
         .collect()
 }

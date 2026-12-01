@@ -277,6 +277,9 @@ fn close_rows(rows: &[Row]) -> Result<Vec<Row>, String> {
             "inkling2_attn_fa2_partial_pos_gfx11" => {
                 out.push(keep("inkling2_attn_fa2_partial_pos_own_gfx11"))
             }
+            "inkling2_attn_fa2_partial_pos_gfx11_q8" => {
+                out.push(keep("inkling2_attn_fa2_partial_pos_own_gfx11_q8"))
+            }
             "inkling2_fz_attn_post_decode_f32" => {
                 out.push(keep("inkling2_fz_attn_post_decode_f32_own_gfx11"))
             }
