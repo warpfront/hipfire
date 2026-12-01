@@ -168,8 +168,9 @@ pub const VRAM_SLACK_BYTES: u64 = 128 << 20;
 // ── Load helpers (cohere2moe shape) ───────────────────────────────────────
 
 /// Quant type -> GPU dtype. cohere2moe's table plus `44 => MQ4G256V2` (every
-/// dense tensor in `inkling2-mini-mq4.hfq`) and `47 => MQ6G256V2` (admitted,
-/// unused by this artifact).
+/// dense tensor in `inkling2-mini-mq4.hfq`), `47 => MQ6G256V2` (admitted,
+/// unused by this artifact) and `48 => MQ5G256V2` (the D5 slow rung: only
+/// the F16-control path executes it, never the grouped cores).
 fn dtype_for_quant_type(qt: u8) -> Result<DType, String> {
     match qt {
         1 => Ok(DType::F16),
@@ -187,6 +188,7 @@ fn dtype_for_quant_type(qt: u8) -> Result<DType, String> {
         30 => Ok(DType::MQ4G256Lloyd),
         44 => Ok(DType::MQ4G256V2),
         47 => Ok(DType::MQ6G256V2),
+        48 => Ok(DType::MQ5G256V2),
         other => Err(format!("inkling2: unsupported quant_type {other}")),
     }
 }
@@ -201,6 +203,7 @@ fn encoded_row_bytes(dtype: DType, k: usize) -> Result<usize, String> {
         DType::HFQ4G256
         | DType::MQ4G256
         | DType::MQ4G256V2
+        | DType::MQ5G256V2
         | DType::HFQ6G256
         | DType::MQ6G256
         | DType::MQ6G256V2
@@ -575,8 +578,8 @@ impl Inkling2Controller {
 }
 
 pub struct Inkling2Expert {
-    pub gate_up: WeightTensor, // [2*inter, n_embd], original qt
-    pub down: WeightTensor,    // [n_embd, 1280] MQ4G256V2 (repacked)
+    pub gate_up: WeightTensor, // [2*inter, n_embd], body qt (44/48)
+    pub down: WeightTensor,    // [n_embd, 1280] body qt (repacked on legacy, padded in-file on XTS)
 }
 
 impl Inkling2Expert {
@@ -586,7 +589,7 @@ impl Inkling2Expert {
     }
 }
 
-/// Typed-layout (`qt44-padded-awq-v1`) decode tables of one physical layer,
+/// Typed-layout (body-qt + AWQ) decode tables of one physical layer,
 /// built ONCE at load and owned by the layer (freed with it, on unload and on
 /// a failed load). Legacy layers carry `None`.
 ///
@@ -597,9 +600,9 @@ impl Inkling2Expert {
 pub struct Inkling2XtsLayer {
     pub gu_awq: GpuTensor,
     pub down_awq: GpuTensor,
-    /// entry e -> expert e's `[2*inter, n_embd]` qt44 gate_up buffer.
+    /// entry e -> expert e's `[2*inter, n_embd]` body-qt gate_up buffer.
     pub gu_ptrs: GpuTensor,
-    /// entry e -> expert e's `[n_embd, down_k_physical]` qt44 down buffer.
+    /// entry e -> expert e's `[n_embd, down_k_physical]` body-qt down buffer.
     pub down_ptrs: GpuTensor,
     /// entry e -> row e of `gu_awq` (`F32[n_embd]`).
     pub gu_awq_ptrs: GpuTensor,
@@ -714,7 +717,8 @@ impl Inkling2GpuLayer {
 }
 
 /// Packed `embed.weight` retained on the host (row-lookup side is HOST):
-/// 246 MB qt44, never widened to F32 (1.85 GiB would blow the weight budget).
+/// 246 MB qt44 (1.85 GiB widened to F32 would blow the weight budget; qt48
+/// is proportionally larger). One row decodes per token on demand.
 pub struct EmbedPacked {
     pub quant_type: u8,
     pub rows: usize,
@@ -723,14 +727,18 @@ pub struct EmbedPacked {
 }
 
 impl EmbedPacked {
-    /// Packed bytes of one qt44 row: `cols / 256` groups of 136 bytes.
+    /// Packed bytes of one body-width row: `cols / 256` groups of 136 (qt44)
+    /// or 168 (qt48) bytes.
     fn packed_row(&self, token: u32) -> Result<&[u8], String> {
-        if self.quant_type != 44 {
-            return Err(format!(
-                "inkling2: embed row decode expects qt44, got qt={}",
-                self.quant_type
-            ));
-        }
+        let group_bytes = match self.quant_type {
+            44 => 136usize,
+            48 => 168usize,
+            qt => {
+                return Err(format!(
+                    "inkling2: embed row decode expects qt44/qt48, got qt={qt}"
+                ));
+            }
+        };
         let row = token as usize;
         if row >= self.rows {
             return Err(format!(
@@ -739,7 +747,7 @@ impl EmbedPacked {
             ));
         }
         // K = 2304 = 9 x 256 groups, rows are group-aligned.
-        let stride = self.cols / 256 * 136;
+        let stride = self.cols / 256 * group_bytes;
         let off = row * stride;
         self.bytes
             .get(off..off + stride)
@@ -757,10 +765,20 @@ impl EmbedPacked {
 
     /// Packed rows of `tokens`, back to back into `out` (cleared first): the
     /// staging bytes [`rdna_compute::Gpu::inkling2_embed_qt44_rows`] decodes on
-    /// the device, bitwise [`Self::row_f32`] per row. No host decode.
+    /// the device (qt44 only; qt48 takes the host [`Self::row_f32`] loop),
+    /// bitwise [`Self::row_f32`] per row. No host decode on the qt44 path.
     pub fn gather_rows(&self, tokens: &[u32], out: &mut Vec<u8>) -> Result<(), String> {
         out.clear();
-        out.reserve(tokens.len() * self.cols / 256 * 136);
+        let group_bytes = match self.quant_type {
+            44 => 136usize,
+            48 => 168usize,
+            qt => {
+                return Err(format!(
+                    "inkling2: embed row decode expects qt44/qt48, got qt={qt}"
+                ));
+            }
+        };
+        out.reserve(tokens.len() * self.cols / 256 * group_bytes);
         for &t in tokens {
             out.extend_from_slice(self.packed_row(t)?);
         }
@@ -977,7 +995,7 @@ pub fn resolve_prefill_routes(
     Some(crate::gpu_prefill::PrefillRoutes { dense, experts })
 }
 
-/// Route-capability record of a typed-XTS load, exposed on
+/// Route-capability record of a certified typed-XTS load, exposed on
 /// [`Inkling2GpuWeights::xts_route_capability`]. The scalar decode executes
 /// none of the activation routes; the blocked prefill
 /// ([`crate::gpu_prefill::forward_prefill_gpu`]) executes [`Self::prefill`].
@@ -995,6 +1013,11 @@ pub struct XtsRouteCapability {
     pub awq_sidecars: usize,
     pub down_k_logical: usize,
     pub down_k_physical: usize,
+    /// Body width of the certified file (44 or 48). A qt48 load resolves
+    /// every activation route to F16 (the explicit F16-control slow rung:
+    /// no grouped/A4/A8 kernel exists for 168 B groups) and stays out of
+    /// the retained-serve admission until the fast grouped core lands.
+    pub body_qt: u8,
     /// `kernel.iu4_prefill` W4A4 dense/expert prefill.
     pub iu4_prefill: XtsRouteState,
     /// `developer.moe_sym_iu4` symmetric IU4 grouped routed-expert prefill.
@@ -1010,6 +1033,7 @@ pub struct XtsRouteCapability {
 impl XtsRouteCapability {
     /// The one load line (stderr). Routes are listed as admitted by capability;
     /// an explicitly forced route that cannot run is reported as refused.
+    /// A qt48 body always executes the F16-control pair and says so.
     pub fn load_line(&self) -> String {
         let routes = [
             ("iu4_prefill", &self.iu4_prefill),
@@ -1037,10 +1061,16 @@ impl XtsRouteCapability {
         };
         format!(
             "inkling2 xts: symmetric {}/{} layers (dense+experts), awq {} sidecars; \
-             routes admitted by capability: {}; {}executing: {executing}",
+             body qt{} ({}); routes admitted by capability: {}; {}executing: {executing}",
             self.symmetric_layers,
             self.n_layers,
             self.awq_sidecars,
+            self.body_qt,
+            if self.body_qt == 48 {
+                "F16-control slow rung, fast grouped core deferred"
+            } else {
+                "fast path"
+            },
             if admitted.is_empty() {
                 "none".to_string()
             } else {
@@ -1145,8 +1175,29 @@ fn xts_route_capability(
     let experts = cert.layers.iter().filter(|l| l.experts_symmetric).count();
     let n = cert.layers.len();
     let geometry_ok = cfg.n_expert_used <= 8 && cfg.n_embd % 256 == 0 && cfg.inter % 128 == 0;
-    let (iu4_prefill, moe_sym_iu4, moe_a8) =
-        resolve_xts_routes(dense == n, experts == n, geometry_ok, &inputs);
+    // The D5 slow rung has no grouped/A4/A8 fast kernel for its 168 B
+    // groups: every activation route resolves to F16 explicitly (the
+    // F16-control path), and the retained-serve admission stays refused
+    // downstream until the fast grouped core lands (ruling 2).
+    let f16_control = cert.body_qt == 48;
+    let not_admitted = |why: &str| {
+        if f16_control {
+            XtsRouteState::NotAdmitted(format!(
+                "qt48 slow rung (F16-control): {why}; fast grouped core deferred"
+            ))
+        } else {
+            XtsRouteState::NotAdmitted(why.to_string())
+        }
+    };
+    let (iu4_prefill, moe_sym_iu4, moe_a8) = if f16_control {
+        (
+            not_admitted("no W4A4 dense consumer for 168 B groups"),
+            not_admitted("no grouped W4A4 experts for 168 B groups"),
+            not_admitted("no grouped W4A8 experts for 168 B groups"),
+        )
+    } else {
+        resolve_xts_routes(dense == n, experts == n, geometry_ok, &inputs)
+    };
     XtsRouteCapability {
         n_layers: n,
         dense_symmetric_layers: dense,
@@ -1156,15 +1207,23 @@ fn xts_route_capability(
         awq_sidecars: cert.awq_sidecars,
         down_k_logical: cert.down_k_logical,
         down_k_physical: cert.down_k_physical,
+        body_qt: cert.body_qt,
         iu4_prefill,
         moe_sym_iu4,
         moe_a8,
         prefill: resolve_prefill_routes(
-            dense == n,
-            experts == n && geometry_ok,
+            dense == n && !f16_control,
+            experts == n && geometry_ok && !f16_control,
             &inputs,
             crate::gpu_prefill::PREFILL_ROUTES_DEFAULT,
-        ),
+        )
+        .map(|routes| {
+            if f16_control {
+                crate::gpu_prefill::PrefillRoutes::F16
+            } else {
+                routes
+            }
+        }),
     }
 }
 
@@ -1832,15 +1891,16 @@ fn xts_attach_awq(
     Ok(())
 }
 
-/// Upload one XTS layer's routed experts directly (qt44 gate_up `[2*inter, e]`,
-/// qt44 down `[e, phys]` row stride 680 B, NO repack) plus the per-expert F32
-/// AWQ vectors and the four device pointer tables, all held by `tx`.
-/// Returns the `(gate_up, down)` weight slots and the table slots.
+/// Upload one XTS layer's routed experts directly (body-qt gate_up
+/// `[2*inter, e]`, body-qt down `[e, phys]` row stride, NO repack) plus the
+/// per-expert F32 AWQ vectors and the four device pointer tables, all held by
+/// `tx`. Returns the `(gate_up, down)` weight slots and the table slots.
 fn xts_upload_layer(
     tx: &mut LoadTx,
     weights: &Inkling2Weights,
     cfg: &Inkling2Config,
     il: usize,
+    body_qt: u8,
     bytes: &mut u64,
     tensors: &mut usize,
 ) -> Result<(Vec<(usize, usize)>, XtsTableSlots), String> {
@@ -1859,23 +1919,23 @@ fn xts_upload_layer(
         for (name, m, k) in [(&gname, 2 * cfg.inter, e), (&dname, e, phys)] {
             let t = raw(weights, name)?;
             let shape: Vec<usize> = t.info.shape.iter().map(|&d| d as usize).collect();
-            if t.info.quant_type != 44 || shape != [m, k] {
+            if t.info.quant_type != body_qt || shape != [m, k] {
                 return Err(format!(
-                    "inkling2 xts: {name} must be qt44 [{m}, {k}], got qt={} {shape:?}",
+                    "inkling2 xts: {name} must be qt{body_qt} [{m}, {k}], got qt={} {shape:?}",
                     t.info.quant_type
                 ));
             }
         }
         let gt = raw(weights, &gname)?;
         let g = unsafe { &mut *tx.gpu };
-        let (gate_up, gb) = wt_from_raw(g, &gname, 44, &gt.data, 2 * cfg.inter, e)?;
+        let (gate_up, gb) = wt_from_raw(g, &gname, body_qt, &gt.data, 2 * cfg.inter, e)?;
         *bytes += gb;
         *tensors += 1;
         gu_ptrs.extend_from_slice(&(gate_up.buf.buf.as_ptr() as u64).to_ne_bytes());
         let gs = tx.hold_weight(gate_up);
         let dt = raw(weights, &dname)?;
         let g = unsafe { &mut *tx.gpu };
-        let (down, db) = wt_from_raw(g, &dname, 44, &dt.data, e, phys)?;
+        let (down, db) = wt_from_raw(g, &dname, body_qt, &dt.data, e, phys)?;
         *bytes += db;
         *tensors += 1;
         dn_ptrs.extend_from_slice(&(down.buf.buf.as_ptr() as u64).to_ne_bytes());
@@ -2333,9 +2393,21 @@ pub fn upload(
         };
 
         let mut experts = Vec::with_capacity(cfg.n_experts);
+        let body_qt = weights
+            .xts
+            .as_ref()
+            .map(|cert| cert.body_qt)
+            .unwrap_or(44);
         let xts_slots = if xts {
-            let (slots, tables) =
-                xts_upload_layer(&mut tx, weights, cfg, il, &mut acc.bytes, &mut acc.tensors)?;
+            let (slots, tables) = xts_upload_layer(
+                &mut tx,
+                weights,
+                cfg,
+                il,
+                body_qt,
+                &mut acc.bytes,
+                &mut acc.tensors,
+            )?;
             experts.extend(slots);
             Some(tables)
         } else {
@@ -2444,9 +2516,9 @@ pub fn upload(
     if eshape != [cfg.vocab_size, e] {
         return Err(format!("inkling2: embed shape {eshape:?}"));
     }
-    if et.info.quant_type != 44 {
+    if et.info.quant_type != 44 && et.info.quant_type != 48 {
         return Err(format!(
-            "inkling2: embed must be packed qt44, got qt={}",
+            "inkling2: embed must be packed body-qt (44/48), got qt={}",
             et.info.quant_type
         ));
     }
@@ -2505,8 +2577,18 @@ pub fn upload(
 
     let full_visits = state.visit_rows.iter().filter(|&&r| r == max_seq).count();
     let swa_visits = state.visit_rows.len() - full_visits;
+    let down_pad_group = if weights
+        .xts
+        .as_ref()
+        .is_some_and(|cert| cert.body_qt == 48)
+    {
+        168usize
+    } else {
+        136usize
+    };
     let down_pad_extra_bytes =
-        (cfg.n_phys * cfg.n_experts * e * (DOWN_K_PADDED - DOWN_K_LOGICAL) / 256 * 136) as u64;
+        (cfg.n_phys * cfg.n_experts * e * (DOWN_K_PADDED - DOWN_K_LOGICAL) / 256
+            * down_pad_group) as u64;
 
     // Materialize: move everything out of the transaction, then commit.
     let take_w = |tx: &mut LoadTx, slot: usize| tx.take_weight(slot);
@@ -2891,7 +2973,7 @@ mod tests {
             quant_type: 44,
             rows: 2,
             cols: 2304,
-            bytes,
+            bytes: bytes.clone(),
         };
         let got0 = packed.row_f32(0).unwrap();
         assert_eq!(got0.len(), 2304);
@@ -2900,6 +2982,51 @@ mod tests {
         assert!((got1[100] - 5.0).abs() < 0.35, "spike {}", got1[100]);
         assert!((got1[2000] + 3.0).abs() < 0.35, "spike {}", got1[2000]);
         assert!(packed.row_f32(2).is_err());
+        // A foreign width is refused, not mis-sliced.
+        let bad = EmbedPacked {
+            quant_type: 13,
+            rows: 2,
+            cols: 2304,
+            bytes: bytes.clone(),
+        };
+        assert!(bad.packed_row(0).is_err());
+    }
+
+    #[test]
+    fn embed_row_stride_is_width_aware() {
+        // qt48 row stride is 9 x 168 B: row 1 must start exactly there, and a
+        // mid-16 zero grid (d=1, z=-16, all codes 16) decodes to exact zeros.
+        let mut row0 = vec![0x11u8; 9 * 168];
+        let mut row1 = vec![0x22u8; 9 * 168];
+        for grp in row0.chunks_exact_mut(168).chain(row1.chunks_exact_mut(168)) {
+            for half in 0..2 {
+                grp[4 * half..4 * half + 2].copy_from_slice(&0x3C00u16.to_le_bytes());
+                grp[4 * half + 2..4 * half + 4]
+                    .copy_from_slice(&0xCC00u16.to_le_bytes());
+            }
+            // All-16 codes: b0 = q0|(q1<<5), b1 = (q1>>3)|(q2<<2)|(q3<<7),
+            // b2 = (q3>>1)|(q4<<4), b3 = (q4>>4)|(q5<<1)|(q6<<6),
+            // b4 = (q6>>2)|(q7<<3) at qN = 16.
+            for chunk in grp[8..].chunks_exact_mut(5) {
+                chunk.copy_from_slice(&[0x10, 0x42, 0x08, 0x21, 0x84]);
+            }
+        }
+        let mut bytes = row0.clone();
+        bytes.extend_from_slice(&row1);
+        let packed = EmbedPacked {
+            quant_type: 48,
+            rows: 2,
+            cols: 2304,
+            bytes,
+        };
+        assert_eq!(packed.packed_row(0).unwrap(), &row0[..]);
+        assert_eq!(packed.packed_row(1).unwrap(), &row1[..]);
+        assert!(packed.packed_row(2).is_err());
+        for tok in [0u32, 1] {
+            let got = packed.row_f32(tok).unwrap();
+            assert_eq!(got.len(), 2304);
+            assert!(got.iter().all(|&v| v == 0.0), "token {tok} must decode exact 0");
+        }
     }
 
     /// Test-only: encode a 2304-wide row to qt44 (9 groups, same header/code
@@ -3187,6 +3314,15 @@ mod xts_gpu_tests {
     }
 
     fn cap(iu4: XtsRouteState, sym: XtsRouteState, a8: XtsRouteState) -> XtsRouteCapability {
+        cap_qt(iu4, sym, a8, 44)
+    }
+
+    fn cap_qt(
+        iu4: XtsRouteState,
+        sym: XtsRouteState,
+        a8: XtsRouteState,
+        body_qt: u8,
+    ) -> XtsRouteCapability {
         XtsRouteCapability {
             n_layers: 24,
             dense_symmetric_layers: 24,
@@ -3196,6 +3332,7 @@ mod xts_gpu_tests {
             awq_sidecars: 6288,
             down_k_logical: 1152,
             down_k_physical: 1280,
+            body_qt,
             iu4_prefill: iu4,
             moe_sym_iu4: sym,
             moe_a8: a8,
@@ -3210,8 +3347,24 @@ mod xts_gpu_tests {
         assert_eq!(
             all,
             "inkling2 xts: symmetric 24/24 layers (dense+experts), awq 6288 sidecars; \
-             routes admitted by capability: iu4_prefill, moe_sym_iu4, moe_a8; \
+             body qt44 (fast path); routes admitted by capability: iu4_prefill, moe_sym_iu4, moe_a8; \
              executing: blocked prefill dense=F16 experts=F16, scalar decode"
+        );
+        // The qt48 slow rung names its deferred fast core on the load line.
+        let slow = cap_qt(
+            NotAdmitted("qt48 slow rung (F16-control)".into()),
+            NotAdmitted("qt48 slow rung (F16-control)".into()),
+            NotAdmitted("qt48 slow rung (F16-control)".into()),
+            48,
+        )
+        .load_line();
+        assert!(
+            slow.contains("body qt48 (F16-control slow rung, fast grouped core deferred)"),
+            "{slow}"
+        );
+        assert!(
+            slow.contains("executing: blocked prefill dense=F16 experts=F16, scalar decode"),
+            "{slow}"
         );
         let mut some = cap(
             Admitted,
@@ -3299,11 +3452,18 @@ mod xts_gpu_tests {
         let mut tx = LoadTx::new(&mut gpu);
         let (mut bytes, mut nt) = (0u64, 0usize);
         let (slots, tabs) =
-            xts_upload_layer(&mut tx, &w, &cfg, 0, &mut bytes, &mut nt).expect("xts upload");
+            xts_upload_layer(&mut tx, &w, &cfg, 0, 44, &mut bytes, &mut nt).expect("xts upload");
         let mut weights_held = Vec::new();
         for (g, d) in slots {
             weights_held.push(tx.take_weight(g).unwrap());
             weights_held.push(tx.take_weight(d).unwrap());
+        }
+        // The scalar stage reads per-expert WeightTensors for the qt48 slow
+        // loop; pair the held buffers the same way `upload` builds layers.
+        let mut held = weights_held.into_iter();
+        let mut experts_held = Vec::new();
+        while let (Some(gate_up), Some(down)) = (held.next(), held.next()) {
+            experts_held.push(Inkling2Expert { gate_up, down });
         }
         let xl = Inkling2XtsLayer {
             gu_awq: tx.take_tensor(tabs.gu_awq).unwrap(),
@@ -3332,7 +3492,7 @@ mod xts_gpu_tests {
         let mut tmp = vec![xt, idt];
         let mut capture = None;
         let di =
-            crate::gpu_forward::xts_expert_stage(&mut gpu, &cfg, &xl, &mut tmp, 0, 1, &mut capture)
+            crate::gpu_forward::xts_expert_stage(&mut gpu, &cfg, &xl, &experts_held, &mut tmp, 0, 1, &mut capture)
                 .expect("xts stage");
         let got = gpu.download_f32(&tmp[di]).unwrap();
         assert_eq!(got.len(), 8 * e);
@@ -3388,8 +3548,8 @@ mod xts_gpu_tests {
             let _ = gpu.free_tensor(t);
         }
         xl.free_gpu(&mut gpu);
-        for wt in weights_held {
-            wt.free_all(&mut gpu);
+        for ex in experts_held {
+            ex.free_gpu(&mut gpu);
         }
     }
 
@@ -3407,7 +3567,7 @@ mod xts_gpu_tests {
         {
             let mut tx = LoadTx::new(&mut gpu);
             let (mut bytes, mut nt) = (0u64, 0usize);
-            let err = xts_upload_layer(&mut tx, &w, &cfg, 0, &mut bytes, &mut nt)
+            let err = xts_upload_layer(&mut tx, &w, &cfg, 0, 44, &mut bytes, &mut nt)
                 .err()
                 .expect("must fail");
             assert!(
