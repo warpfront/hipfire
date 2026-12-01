@@ -118,16 +118,23 @@ pub const PM4_DEFAULT_ON: bool = true;
 /// own tape. Plain-AR serving is independent of this switch.
 pub const PM4_TAPPED_DEFAULT_ON: bool = true;
 
-/// The per-load route policy of the owned gfx1100 decode program. Resolved once per load, at its first
+/// The per-load route policy of the owned decode programs. Resolved once per load, at its first
 /// served step ([`owned_default_policy`]: `TryQualifiedGfx1100` only on exact gfx1100 with the kill switch
 /// [`OWNED_ENV`] not set to `0`), or installed explicitly by a lab harness ([`install_owned_policy`]).
-/// `PM4_DEFAULT_ON` is unchanged: the owned program is attempted only where the retained PM4 route runs,
-/// and every refusal routes the token to it.
+/// `PM4_DEFAULT_ON` is unchanged: the owned gfx1100 program is attempted only where the retained PM4 route
+/// runs, and every refusal routes the token to it. The exact-gfx1151 variant exists only under `lab`.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum OwnedDecodePolicy {
     #[default]
     Incumbent,
+    /// Exact gfx1100: the owned program through the retained PM4 route (G4-admitted): the default there
+    /// ([`owned_default_policy`]), or installed by a lab harness.
     TryQualifiedGfx1100,
+    /// Exact gfx1151 (Halo): the owned whole-step program on the I2 Halo window owner, strict
+    /// `UnreceiptedSystem`, no G4 attach (`HIPFIRE_LAB_INKLING2_OWNED_HALO=1`). On any other card it is the
+    /// incumbent.
+    #[cfg(feature = "lab")]
+    TryQualifiedGfx1151,
 }
 
 /// The decode backends of a load.
@@ -149,6 +156,11 @@ pub enum EagerReason {
     ArenaRefused(String),
     /// An earlier capture or graph launch of this load failed.
     Sticky(String),
+    /// Lab, exact gfx1151 owned route: the frozen eager warm token of a bucket (committed normally). It
+    /// resolves every lazily built module and scratch the plan sink needs before the first owned collection
+    /// of the bucket; there is no PM4 tape and hence no R warm token on Halo.
+    #[cfg(feature = "lab")]
+    OwnedWarm,
 }
 
 impl std::fmt::Display for EagerReason {
@@ -158,6 +170,8 @@ impl std::fmt::Display for EagerReason {
             Self::Ineligible(r) => write!(f, "not admitted: {r}"),
             Self::ArenaRefused(r) => write!(f, "decode arena refused: {r}"),
             Self::Sticky(r) => write!(f, "sticky eager: {r}"),
+            #[cfg(feature = "lab")]
+            Self::OwnedWarm => write!(f, "halo owned route: frozen eager warm token"),
         }
     }
 }
@@ -173,7 +187,8 @@ pub enum ServeRoute {
     /// The PM4 executor's own report (warm, record, replay, or its in-executor
     /// eager step after a refused record / prepare).
     Pm4(Pm4Route),
-    /// The owned whole-step program: one G4-admitted submit that retired and committed.
+    /// The owned whole-step program: one admitted submit that retired and committed (gfx1100 G4-admitted;
+    /// the lab gfx1151 route strict on the Halo window owner).
     Owned,
 }
 
@@ -354,7 +369,7 @@ impl DecodeServe {
         let warmed = self.pm4.warmed(false);
         let declined_before = self.owned.first_decline_seen();
         let r = {
-            let owned_glue::OwnedRoute { ctl, tables } = &mut self.owned;
+            let owned_glue::OwnedRoute { ctl, tables, .. } = &mut self.owned;
             let mut host = owned_glue::GpuHost {
                 bundle: &mut *bundle,
                 gpu: &mut *gpu,
@@ -405,6 +420,102 @@ impl DecodeServe {
                 OwnedStep::Failed { health, message }
             }
             other => other,
+        }
+    }
+
+    /// One token on the lab Halo owned route: exact gfx1151 with [`OwnedDecodePolicy::TryQualifiedGfx1151`],
+    /// reached from [`Self::step`] in place of the unpinned-Halo eager return. The controller
+    /// ([`crate::owned_route::OwnedController::step`]) decides everything the XTX route's controller decides;
+    /// this method only supplies the Halo halves of its host:
+    ///
+    /// * warm: there is no PM4 tape and no R warm token on Halo, so the first token of every bucket runs the
+    ///   frozen eager step (committed normally; it resolves every lazily built module and scratch of the
+    ///   frozen body the plan sink collects) and the controller sees `warmed == false` for it (a bypass:
+    ///   nothing latched, no fallback counted);
+    /// * refusal (`ToR`): the whole token runs the unchanged stock eager step with the PM mix still bound,
+    ///   before anything is staged; the controller's sticky masks make a load or bucket refusal stick, with
+    ///   `sticky_hits` / `fallback_tokens` counted;
+    /// * failure at or after stage: the health is latched through the host and the error returned, never
+    ///   retried on any backend.
+    #[cfg(feature = "lab")]
+    fn halo_owned_step(
+        &mut self,
+        bundle: &mut Inkling2Bundle,
+        gpu: &mut Gpu,
+        token_id: u32,
+        pos: usize,
+        logits: &mut Vec<f32>,
+        why: EagerReason,
+    ) -> Result<(), String> {
+        // The conflicts `eligibility` did not reach (it returns at the unpinned-gfx1151 reason before its
+        // foreign-capture check): never share the stream with a capture or a recorder.
+        let capturing = gpu
+            .active_stream
+            .as_ref()
+            .map(|s| gpu.hip.stream_is_capturing(s).unwrap_or(true));
+        if let Some(conflict) = foreign_capture(gpu.graphs.capture_mode, capturing) {
+            return self.eager_step(bundle, gpu, token_id, pos, logits, conflict);
+        }
+        if gpu.replay.is_recording() || gpu.replay.is_g0_observing() {
+            let conflict = EagerReason::Ineligible("a retained replay recorder is active".into());
+            return self.eager_step(bundle, gpu, token_id, pos, logits, conflict);
+        }
+        if let Err(e) = ensure_decode_arena(gpu, bundle) {
+            self.arena_refusal = Some(e.clone());
+            let why = EagerReason::ArenaRefused(e);
+            return self.eager_step(bundle, gpu, token_id, pos, logits, why);
+        }
+        let bucket = match crate::decode_step::plan_decode_step_with(bundle, gpu, pos, false) {
+            Ok(plan) => owned_glue::bucket_of(&plan.key),
+            // Invalid for any transport: the eager step refuses it with its own error; nothing is counted.
+            Err(_) => return self.eager_step(bundle, gpu, token_id, pos, logits, why),
+        };
+        let warmed = self.owned.warmed_for(&bucket);
+        let declined_before = self.owned.first_decline_seen();
+        let r = {
+            let owned_glue::OwnedRoute { ctl, tables, .. } = &mut self.owned;
+            let mut host = owned_glue::GpuHost {
+                bundle: &mut *bundle,
+                gpu: &mut *gpu,
+                tables,
+                warmed,
+            };
+            ctl.step(&mut host, token_id, pos, logits)
+        };
+        if !declined_before {
+            if let Some((scope, reason, bucket)) = self.owned.stats().first_decline {
+                eprintln!(
+                    "[inkling2] halo owned decode declined ({scope:?}, {reason:?}, bucket {bucket:?}); the token runs on the eager path"
+                );
+            }
+        }
+        if owned_ledger_log() {
+            let st = self.owned.stats();
+            eprintln!(
+                "[inkling2] halo owned ledger pos={pos} {:?} warm_steps={} first_decline={:?} first_failure={:?} quarantined={}",
+                st.counters, st.warm_steps, st.first_decline, st.first_failure, st.quarantined
+            );
+        }
+        match r {
+            OwnedStep::Committed => {
+                self.last = Some(ServeRoute::Owned);
+                Ok(())
+            }
+            OwnedStep::ToR if !warmed => {
+                self.announce(
+                    "halo owned (frozen eager warm token; strict UnreceiptedSystem, no G4)",
+                );
+                crate::decode_step::forward_decode_frozen(bundle, gpu, token_id, pos, logits)?;
+                self.owned.mark_warm(bucket);
+                self.counts.eager += 1;
+                self.last = Some(ServeRoute::Eager(EagerReason::OwnedWarm));
+                Ok(())
+            }
+            OwnedStep::ToR => self.eager_step(bundle, gpu, token_id, pos, logits, why),
+            OwnedStep::Failed { message, .. } => Err(bundle
+                .check_decode_health()
+                .err()
+                .map_or(message, String::from)),
         }
     }
 
@@ -634,11 +745,27 @@ impl DecodeServe {
         pos: usize,
         logits: &mut Vec<f32>,
     ) -> Result<(), String> {
+        let policy = *self
+            .policy
+            .get_or_insert_with(|| owned_default_policy(&gpu.arch_caps));
         let backend = match route_of_pick(self.pick(bundle, gpu)) {
             PickRoute::Backend(b) => b,
             PickRoute::Refuse(why) => return Err(Self::unproven(bundle, why)),
             PickRoute::Eager(why) => {
-                return self.eager_step(bundle, gpu, token_id, pos, logits, why)
+                // Lab, exact gfx1151 with the Halo opt-in: the owned program takes the token the unpinned-Halo
+                // eager return would have taken (after the health, kill, arena, admitted-row and, below,
+                // conflict checks; before that return).
+                #[cfg(feature = "lab")]
+                if halo_owned_selected(
+                    policy,
+                    gpu.arch_caps.is_gfx1151(),
+                    self.lab_route_r,
+                    &why,
+                    gfx1151_unpinned_eager(gpu).as_ref(),
+                ) {
+                    return self.halo_owned_step(bundle, gpu, token_id, pos, logits, why);
+                }
+                return self.eager_step(bundle, gpu, token_id, pos, logits, why);
             }
         };
         // Something else (a fail-closed rollback, the daemon) destroyed the
@@ -660,17 +787,11 @@ impl DecodeServe {
                 EagerReason::ArenaRefused(e),
             );
         }
-        let policy = *self
-            .policy
-            .get_or_insert_with(|| owned_default_policy(&gpu.arch_caps));
         #[cfg(feature = "lab")]
         let lab_route_r = self.lab_route_r;
         #[cfg(not(feature = "lab"))]
         let lab_route_r = false;
-        if backend == DecodeBackend::Pm4
-            && policy == OwnedDecodePolicy::TryQualifiedGfx1100
-            && !lab_route_r
-        {
+        if gfx1100_owned_applies(backend, policy, lab_route_r) {
             match self.owned_step(bundle, gpu, token_id, pos, logits) {
                 OwnedStep::Committed => {
                     self.announce("owned whole-step railgun program");
@@ -1018,6 +1139,7 @@ pub mod owned_glue {
     };
     use railgun::sealed_table::SealedTableRegistry;
     use rdna_compute::owned_subst::OwnedTables;
+    use std::collections::BTreeSet;
     use std::sync::Arc;
 
     /// An admitted program with what its witness rests on: the sealed tables stay registered, and the PM
@@ -1047,11 +1169,16 @@ pub mod owned_glue {
         }
     }
 
-    /// The per-load owned route state: the controller and the registered PM objects.
+    /// The per-load owned route state: the controller and the registered PM objects. On exact gfx1151 it also
+    /// holds the buckets whose frozen warm token has run (no PM4 tape, hence no R warm token, exists there).
     #[derive(Default)]
     pub struct OwnedRoute {
         pub(super) ctl: OwnedController<OwnedProgram, DecodeStepKey>,
         pub(super) tables: Option<Arc<OwnedTables>>,
+        /// Halo: buckets whose frozen eager warm token has run.
+        halo_warm: BTreeSet<BucketKey>,
+        /// Halo: frozen eager warm tokens run (committed normally, never a fallback).
+        halo_warm_steps: u64,
     }
 
     /// A snapshot of the owned route for logs, the bench ledger and the tests (verdict change 9).
@@ -1062,6 +1189,19 @@ pub mod owned_glue {
         pub first_decline: Option<(DeclineScope, DeclineReason, Option<BucketKey>)>,
         pub load_sticky: Option<DeclineReason>,
         pub quarantined: bool,
+        /// Exact gfx1151: frozen eager warm tokens run (0 on gfx1100, whose warm token is R's).
+        pub warm_steps: u64,
+    }
+
+    /// The sticky-decline and counter granularity of a step key.
+    pub(super) fn bucket_of(k: &DecodeStepKey) -> BucketKey {
+        BucketKey {
+            load_generation: k.load_generation,
+            kv_f16: k.recipe.kv_f16,
+            max_seq: k.capacity.max_seq,
+            lo: k.bucket.lo,
+            hi: k.bucket.hi,
+        }
     }
 
     impl OwnedRoute {
@@ -1072,6 +1212,7 @@ pub mod owned_glue {
                 first_decline: self.ctl.first_decline().cloned(),
                 load_sticky: self.ctl.load_sticky().cloned(),
                 quarantined: self.ctl.is_quarantined(),
+                warm_steps: self.halo_warm_steps,
             }
         }
 
@@ -1085,6 +1226,7 @@ pub mod owned_glue {
             if let Some(program) = self.ctl.take_program() {
                 program.retire(gpu);
             }
+            self.halo_warm.clear();
             self.ctl.release()
         }
 
@@ -1094,6 +1236,23 @@ pub mod owned_glue {
 
         pub(super) fn first_decline_seen(&self) -> bool {
             self.ctl.first_decline().is_some()
+        }
+
+        /// Halo: whether the controller may decide this bucket's token: its frozen warm token has run, or
+        /// the load or the bucket is already declined (a sticky refusal is the controller's to count, and
+        /// the eager fallback needs no warm body).
+        #[cfg(feature = "lab")]
+        pub(super) fn warmed_for(&self, bucket: &BucketKey) -> bool {
+            self.halo_warm.contains(bucket)
+                || self.ctl.load_sticky().is_some()
+                || self.ctl.bucket_sticky(bucket).is_some()
+        }
+
+        /// Halo: the bucket's frozen eager warm token ran and committed.
+        #[cfg(feature = "lab")]
+        pub(super) fn mark_warm(&mut self, bucket: BucketKey) {
+            self.halo_warm.insert(bucket);
+            self.halo_warm_steps += 1;
         }
     }
 
@@ -1166,14 +1325,7 @@ pub mod owned_glue {
                 .ok_or("inkling2 owned: no gpu weights")?
                 .embed_packed
                 .check_token(token)?;
-            let k = &plan.key;
-            let bucket = BucketKey {
-                load_generation: k.load_generation,
-                kv_f16: k.recipe.kv_f16,
-                max_seq: k.capacity.max_seq,
-                lo: k.bucket.lo,
-                hi: k.bucket.hi,
-            };
+            let bucket = bucket_of(&plan.key);
             Ok((plan.key, bucket))
         }
 
@@ -1367,9 +1519,45 @@ fn policy_for(caps: &ArchCaps, env_enabled: bool) -> OwnedDecodePolicy {
     }
 }
 
-/// The default policy of a load on `caps`.
+/// The default policy of a load on `caps`: [`policy_for`], and under `lab` the exact-gfx1151 opt-in
+/// ([`LAB_OWNED_HALO_ENV`]) where that gives the incumbent.
 pub fn owned_default_policy(caps: &ArchCaps) -> OwnedDecodePolicy {
-    policy_for(caps, owned_env_enabled() == Ok(true))
+    let env_enabled = owned_env_enabled() == Ok(true);
+    #[cfg(feature = "lab")]
+    {
+        policy_with_lab_halo(caps, env_enabled, lab_owned_halo_requested())
+    }
+    #[cfg(not(feature = "lab"))]
+    {
+        policy_for(caps, env_enabled)
+    }
+}
+
+/// The lab opt-in environment variable of the exact-gfx1151 (Halo) owned route: exactly `1` asks for
+/// [`OwnedDecodePolicy::TryQualifiedGfx1151`] on every load of the process (read once; immutable per load).
+/// Default off. Anything else is off. It selects nothing on any other card.
+#[cfg(feature = "lab")]
+pub const LAB_OWNED_HALO_ENV: &str = "HIPFIRE_LAB_INKLING2_OWNED_HALO";
+
+/// Whether the process asked for the Halo owned route (lab; `HIPFIRE_LAB_INKLING2_OWNED_HALO=1`).
+#[cfg(feature = "lab")]
+pub fn lab_owned_halo_requested() -> bool {
+    static REQUESTED: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| {
+        hipfire_config::developer_var(LAB_OWNED_HALO_ENV).as_deref() == Ok("1")
+    });
+    *REQUESTED
+}
+
+/// [`policy_for`] plus the lab Halo opt-in: on exact gfx1151 `halo` selects the Halo policy. The gfx1100
+/// default is [`policy_for`]'s alone: a card is one or the other.
+#[cfg(feature = "lab")]
+fn policy_with_lab_halo(caps: &ArchCaps, env_enabled: bool, halo: bool) -> OwnedDecodePolicy {
+    match policy_for(caps, env_enabled) {
+        OwnedDecodePolicy::Incumbent if halo && caps.is_gfx1151() => {
+            OwnedDecodePolicy::TryQualifiedGfx1151
+        }
+        p => p,
+    }
 }
 
 /// The allocation registry is wanted exactly while the owned default is active: exact gfx1100, kill switch off.
@@ -1407,6 +1595,11 @@ fn registry_declined(registry_on: bool) -> Option<crate::railgun_decode::Decline
 /// An unrecognised [`OWNED_ENV`] spelling on gfx1100 refuses the load.
 pub fn owned_registry_prelude(gpu: &Gpu) -> Result<(), String> {
     if !gpu.arch_caps.is_gfx1100() {
+        // Lab: the Halo opt-in needs the same provenance (strict route; no corpus gate: it is lab only).
+        #[cfg(feature = "lab")]
+        if gpu.arch_caps.is_gfx1151() && lab_owned_halo_requested() {
+            hip_bridge::registry::enable_programmatic();
+        }
         return Ok(());
     }
     if registry_enabled(&gpu.arch_caps, owned_env_enabled()?, || {
@@ -1423,6 +1616,31 @@ fn owned_ledger_log() -> bool {
         hipfire_config::developer_var("HIPFIRE_LAB_INKLING2_OWNED_LEDGER").as_deref() == Ok("1")
     });
     *ON
+}
+
+/// Whether the owned program of exact gfx1100 takes this token: the PM4-eligible branch of the step under
+/// the gfx1100 policy, no lab bypass.
+fn gfx1100_owned_applies(backend: DecodeBackend, policy: OwnedDecodePolicy, route_r: bool) -> bool {
+    backend == DecodeBackend::Pm4 && policy == OwnedDecodePolicy::TryQualifiedGfx1100 && !route_r
+}
+
+/// Whether the Halo owned program takes a token the step's pick routed to eager with `why`: the Halo policy
+/// on exact gfx1151, no lab bypass, and `why` is exactly the unpinned-gfx1151 reason (`unpinned`, what
+/// [`gfx1151_unpinned_eager`] answers), so the kill switch, a refused arena, an unadmitted row and every
+/// other eager reason keep their eager route. The foreign-capture and recorder conflicts are checked by the
+/// step itself, after this selection and before anything else.
+#[cfg(feature = "lab")]
+fn halo_owned_selected(
+    policy: OwnedDecodePolicy,
+    exact_gfx1151: bool,
+    route_r: bool,
+    why: &EagerReason,
+    unpinned: Option<&EagerReason>,
+) -> bool {
+    policy == OwnedDecodePolicy::TryQualifiedGfx1151
+        && exact_gfx1151
+        && !route_r
+        && unpinned == Some(why)
 }
 
 /// Install the lab owned-route policy of a load. Immutable per load: the policy is fixed when the load's
@@ -2198,6 +2416,127 @@ mod owned_tests {
             PickRoute::Backend(DecodeBackend::Pm4)
         );
     }
+
+    /// The Halo route's refusal taxonomy through the real controller: wrong arch, unadmitted shape / codec /
+    /// bucket, missing provenance and a prepare error each send the WHOLE token to eager before anything is
+    /// staged (zero stage, health stays Usable, nothing exposed), once; a load condition then sticks for every
+    /// bucket and a bucket condition for that bucket only, each later token counted as a sticky hit.
+    #[test]
+    fn halo_refusals_go_to_eager_before_stage_and_stick_per_load_or_bucket() {
+        let load = |reason| Declined {
+            scope: DeclineScope::LoadSticky,
+            reason,
+        };
+        let bucket_decline = |reason| Declined {
+            scope: DeclineScope::BucketSticky,
+            reason,
+        };
+        let load_conditions = [
+            load(DeclineReason::NotQualifiedDevice),
+            load(DeclineReason::MultipleHipDevices),
+            load(DeclineReason::RegistryNotEnabled),
+            load(DeclineReason::LedgerMissingEntry),
+            load(DeclineReason::WeightProvenance("open slab".into())),
+            load(DeclineReason::HazardOnWeightSlab),
+            load(DeclineReason::UnadmittedCodec),
+        ];
+        for d in load_conditions {
+            let mut ctl = Ctl::default();
+            let mut m = Mock::new();
+            m.prepare_declines.push_back(Some(d.clone()));
+            let mut logits = vec![1.0];
+            assert_eq!(ctl.step(&mut m, 1, 4, &mut logits), OwnedStep::ToR, "{d:?}");
+            assert!(m.latches.is_empty(), "health stays Usable: {d:?}");
+            assert_eq!((m.stages, m.r_touched, m.prepares), (0, 0, 1), "{d:?}");
+            assert_eq!(logits, vec![1.0], "nothing exposed");
+            assert_eq!(ctl.load_sticky(), Some(&d.reason));
+            // Every bucket of the load is refused alike, without another prepare.
+            m.key = 1;
+            assert_eq!(ctl.step(&mut m, 1, 130, &mut logits), OwnedStep::ToR);
+            assert_eq!(m.prepares, 1, "no second prepare: {d:?}");
+            let c = ctl.counters();
+            assert_eq!((c.fallback_tokens, c.sticky_hits), (2, 1), "{d:?}");
+            assert_eq!((c.owned_steps, c.submits, c.commits), (0, 0, 0));
+            assert!(ctl.first_failure().is_none());
+        }
+        let bucket_conditions = [
+            bucket_decline(DeclineReason::UnadmittedBucket),
+            bucket_decline(DeclineReason::PartialAttach),
+            bucket_decline(DeclineReason::Other(
+                "gfx1151 strict plan: zero grid".into(),
+            )),
+            bucket_decline(DeclineReason::Other("halo window prepare: x".into())),
+            // A prepare error (the lab-forced one) is the same row.
+            bucket_decline(DeclineReason::Other(
+                "lab-forced owned prepare error".into(),
+            )),
+        ];
+        for d in bucket_conditions {
+            let mut ctl = Ctl::default();
+            let mut m = Mock::new();
+            m.prepare_declines.push_back(Some(d.clone()));
+            let mut logits = vec![1.0];
+            assert_eq!(ctl.step(&mut m, 1, 4, &mut logits), OwnedStep::ToR, "{d:?}");
+            assert!(m.latches.is_empty() && m.stages == 0, "{d:?}");
+            assert!(ctl.load_sticky().is_none());
+            assert_eq!(ctl.bucket_sticky(&bucket(1, 128)), Some(&d.reason));
+            // The same bucket sticks; another bucket still prepares and runs owned.
+            assert_eq!(ctl.step(&mut m, 1, 5, &mut logits), OwnedStep::ToR);
+            assert_eq!(m.prepares, 1, "{d:?}");
+            m.key = 1;
+            assert_eq!(ctl.step(&mut m, 1, 130, &mut logits), OwnedStep::Committed);
+            assert_eq!(m.prepares, 2);
+            let c = ctl.counters();
+            assert_eq!((c.fallback_tokens, c.sticky_hits, c.owned_steps), (2, 1, 1));
+        }
+    }
+
+    /// A failure after the doorbell may have rung aborts: Failed, health latched, never `ToR`, never run
+    /// again on any backend (the program is retained or retired, no second stage).
+    #[test]
+    fn a_halo_failure_after_publish_aborts_and_is_never_retried() {
+        for (step, want) in [
+            (FailStep::Wait, DecodeHealth::Quarantined),
+            (FailStep::HipJoin, DecodeHealth::Quarantined),
+            (FailStep::Readback, DecodeHealth::NeedsReset),
+            (FailStep::Submit, DecodeHealth::NeedsReset),
+            (FailStep::StageH2d, DecodeHealth::NeedsReset),
+        ] {
+            let phase = if matches!(
+                step,
+                FailStep::Wait | FailStep::HipJoin | FailStep::Readback
+            ) {
+                Phase::Published
+            } else {
+                Phase::Staged
+            };
+            let (mut ctl, mut m, r, logits) = run_failure(fail(phase, step, None));
+            assert_failed(&r, want);
+            assert_eq!(
+                logits,
+                vec![42.0],
+                "no logits of a failed token are exposed"
+            );
+            assert_eq!(
+                m.stages, 2,
+                "{step:?}: one committed token and the failed one"
+            );
+            // The failed token is never retried and the load takes no further step on any backend
+            // (quarantined: the controller refuses; reset: the next token would prepare anew).
+            if want == DecodeHealth::Quarantined {
+                assert!(ctl.is_quarantined());
+                assert!(matches!(
+                    ctl.step(&mut m, 1, 5, &mut vec![]),
+                    OwnedStep::Failed {
+                        health: DecodeHealth::Quarantined,
+                        ..
+                    }
+                ));
+                assert_eq!(m.stages, 2, "no second submit after a quarantine");
+            }
+            assert!(ctl.first_failure().is_some());
+        }
+    }
 }
 
 /// Lab fault seam of the served path ([`DecodePm4::lab_plant_fault_after_stage`]):
@@ -2268,5 +2607,191 @@ mod health_tests {
         assert!(b
             .check_decode_health()
             .is_err_and(|e| e.health == DecodeHealth::Quarantined));
+    }
+}
+
+/// The CPU decisions of the exact-gfx1151 (Halo) owned route's seam in [`DecodeServe::step`]: which policy
+/// each opt-in selects, which tokens the Halo hook takes, and that every other route stays the incumbent's.
+#[cfg(all(test, feature = "lab"))]
+mod halo_route_tests {
+    use super::*;
+    use crate::owned_route::BucketKey;
+
+    const ALL_POLICIES: [OwnedDecodePolicy; 3] = [
+        OwnedDecodePolicy::Incumbent,
+        OwnedDecodePolicy::TryQualifiedGfx1100,
+        OwnedDecodePolicy::TryQualifiedGfx1151,
+    ];
+
+    fn unpinned() -> EagerReason {
+        EagerReason::Ineligible(
+            "gfx1151: HIP graph not the default (no measured win; HIPFIRE_REPLAY_BACKEND=hip arms it)"
+                .into(),
+        )
+    }
+
+    fn caps(arch: &str) -> ArchCaps {
+        ArchCaps::new(
+            arch,
+            std::sync::Arc::new(rdna_compute::feature_flags::FeatureFlags::for_test(arch)),
+        )
+    }
+
+    #[test]
+    fn the_default_policy_is_the_incumbent_and_the_halo_opt_in_selects_gfx1151_only() {
+        assert_eq!(OwnedDecodePolicy::default(), OwnedDecodePolicy::Incumbent);
+        let (halo, g1100) = (caps("gfx1151"), caps("gfx1100"));
+        // Without the opt-in Halo is the incumbent; with it, the Halo policy (the gfx1100 kill switch is
+        // not its switch).
+        assert_eq!(
+            policy_with_lab_halo(&halo, true, false),
+            OwnedDecodePolicy::Incumbent
+        );
+        for kill_off in [true, false] {
+            assert_eq!(
+                policy_with_lab_halo(&halo, kill_off, true),
+                OwnedDecodePolicy::TryQualifiedGfx1151
+            );
+        }
+        // gfx1100 keeps its default and is never moved by the Halo opt-in; killed it stays the incumbent.
+        for h in [false, true] {
+            assert_eq!(
+                policy_with_lab_halo(&g1100, true, h),
+                OwnedDecodePolicy::TryQualifiedGfx1100
+            );
+            assert_eq!(
+                policy_with_lab_halo(&g1100, false, h),
+                OwnedDecodePolicy::Incumbent
+            );
+        }
+        // Every other card ignores the opt-in.
+        for arch in ["gfx1201", "gfx1150", "gfx1151x", "gfx942", ""] {
+            assert_eq!(
+                policy_with_lab_halo(&caps(arch), true, true),
+                OwnedDecodePolicy::Incumbent,
+                "{arch:?}"
+            );
+        }
+    }
+
+    /// Opt-in off, or any other policy: Halo keeps the incumbent eager return exactly.
+    #[test]
+    fn only_the_halo_policy_on_exact_gfx1151_takes_the_unpinned_eager_token() {
+        let u = unpinned();
+        for policy in ALL_POLICIES {
+            for exact in [false, true] {
+                for route_r in [false, true] {
+                    let want =
+                        policy == OwnedDecodePolicy::TryQualifiedGfx1151 && exact && !route_r;
+                    assert_eq!(
+                        halo_owned_selected(policy, exact, route_r, &u, Some(&u)),
+                        want,
+                        "{policy:?} exact_gfx1151 {exact} route_r {route_r}"
+                    );
+                }
+            }
+        }
+        // The Halo opt-in on gfx1100 or any other card is the incumbent.
+        assert!(!halo_owned_selected(
+            OwnedDecodePolicy::TryQualifiedGfx1151,
+            false,
+            false,
+            &u,
+            None
+        ));
+    }
+
+    /// Only the unpinned-gfx1151 reason is the Halo hook's: the kill switch, a refused arena, an unadmitted
+    /// row, a sticky reason and an explicit `HIPFIRE_REPLAY_BACKEND` pin (no unpinned reason at all) keep
+    /// their eager or graph route.
+    #[test]
+    fn every_other_eager_reason_keeps_its_route() {
+        let u = unpinned();
+        let halo = OwnedDecodePolicy::TryQualifiedGfx1151;
+        for why in [
+            EagerReason::Killed,
+            EagerReason::ArenaRefused("no arena".into()),
+            EagerReason::Sticky("capture failed".into()),
+            EagerReason::Ineligible("inside a foreign graph capture".into()),
+            EagerReason::Ineligible("the owned stream is capturing".into()),
+            EagerReason::Ineligible("not admitted: wrong codec".into()),
+        ] {
+            assert!(
+                !halo_owned_selected(halo, true, false, &why, Some(&u)),
+                "{why:?}"
+            );
+        }
+        // An explicit backend pin: the unpinned reason does not exist, so nothing is selected.
+        assert!(!halo_owned_selected(halo, true, false, &u, None));
+        assert!(halo_owned_selected(halo, true, false, &u, Some(&u)));
+    }
+
+    /// The exact gfx1100 hook is unchanged: the PM4-eligible branch under the gfx1100 policy, no bypass.
+    #[test]
+    fn the_gfx1100_hook_condition_is_unchanged_and_never_the_halo_policy() {
+        for policy in ALL_POLICIES {
+            for backend in [
+                DecodeBackend::Eager,
+                DecodeBackend::Graph,
+                DecodeBackend::Pm4,
+            ] {
+                for route_r in [false, true] {
+                    let want = backend == DecodeBackend::Pm4
+                        && policy == OwnedDecodePolicy::TryQualifiedGfx1100
+                        && !route_r;
+                    assert_eq!(
+                        gfx1100_owned_applies(backend, policy, route_r),
+                        want,
+                        "{backend:?} {policy:?} route_r {route_r}"
+                    );
+                }
+            }
+        }
+        // The Halo policy never reaches the gfx1100 hook (a Halo load has no PM4 backend either).
+        assert!(!gfx1100_owned_applies(
+            DecodeBackend::Pm4,
+            OwnedDecodePolicy::TryQualifiedGfx1151,
+            false
+        ));
+    }
+
+    #[test]
+    fn the_owned_route_serves_through_the_owned_and_the_warm_backend() {
+        assert_eq!(ServeRoute::Owned.backend(), DecodeBackend::Pm4);
+        assert_eq!(
+            ServeRoute::Eager(EagerReason::OwnedWarm).backend(),
+            DecodeBackend::Eager
+        );
+    }
+
+    /// The Halo warm set is per bucket: a warm token marks its bucket only, is counted once, and every
+    /// other bucket (another codec, capacity or key band) is still cold.
+    #[test]
+    fn the_halo_warm_set_is_per_bucket_and_counted() {
+        let b = |lo, hi| BucketKey {
+            load_generation: 1,
+            kv_f16: true,
+            max_seq: 2053,
+            lo,
+            hi,
+        };
+        let mut route = owned_glue::OwnedRoute::default();
+        assert!(!route.warmed_for(&b(1, 128)));
+        assert_eq!(route.stats().warm_steps, 0);
+        route.mark_warm(b(1, 128));
+        assert!(route.warmed_for(&b(1, 128)));
+        assert!(!route.warmed_for(&b(129, 192)));
+        assert!(!route.warmed_for(&BucketKey {
+            kv_f16: false,
+            ..b(1, 128)
+        }));
+        assert!(!route.warmed_for(&BucketKey {
+            max_seq: 4100,
+            ..b(1, 128)
+        }));
+        assert_eq!(route.stats().warm_steps, 1);
+        // A warm token is a bypass, never a fallback or a prepare.
+        assert_eq!(route.counters().fallback_tokens, 0);
+        assert_eq!(route.counters().prepares, 0);
     }
 }

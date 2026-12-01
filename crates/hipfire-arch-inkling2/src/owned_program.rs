@@ -49,17 +49,22 @@ use crate::gpu::{Inkling2GpuState, Inkling2GpuWeights};
 
 static CORPUS_DIR: Mutex<Option<PathBuf>> = Mutex::new(None);
 
-/// The corpus program of the F16-KV owned program (`railgun-jit-corpus from-cache --program`).
+/// The corpus program of the F16-KV owned program of exact gfx1100 (`railgun-jit-corpus from-cache --program`).
 pub const PROGRAM_F16: &str = "inkling2-owned-decode-f16-gfx1100";
-/// The corpus program of the Q8_0-KV owned program.
+/// The corpus program of the Q8_0-KV owned program of exact gfx1100.
 pub const PROGRAM_Q8: &str = "inkling2-owned-decode-q8-gfx1100";
+/// The corpus program of the F16-KV owned program of exact gfx1151 (lab).
+pub const PROGRAM_F16_GFX1151: &str = "inkling2-owned-decode-f16-gfx1151";
+/// The corpus program of the Q8_0-KV owned program of exact gfx1151 (lab).
+pub const PROGRAM_Q8_GFX1151: &str = "inkling2-owned-decode-q8-gfx1151";
 
-/// The corpus program of a load's KV codec.
-pub fn program_id(kv_f16: bool) -> &'static str {
-    if kv_f16 {
-        PROGRAM_F16
-    } else {
-        PROGRAM_Q8
+/// The corpus program of a load's KV codec on `arch`.
+pub fn program_id(arch: OwnedArch, kv_f16: bool) -> &'static str {
+    match (arch, kv_f16) {
+        (OwnedArch::Gfx1100, true) => PROGRAM_F16,
+        (OwnedArch::Gfx1100, false) => PROGRAM_Q8,
+        (OwnedArch::Gfx1151, true) => PROGRAM_F16_GFX1151,
+        (OwnedArch::Gfx1151, false) => PROGRAM_Q8_GFX1151,
     }
 }
 
@@ -150,11 +155,11 @@ fn locate_corpus_tool() -> Option<PathBuf> {
     corpus_provision::locate_default_binary(home_bin.as_deref())
 }
 
-/// The per-user corpus directory of a codec program: `<cache root>/railgun-corpus/<program id>`. Named by
-/// program, not arch: a publication replaces its directory wholesale, so the two codec programs and the
+/// The per-user corpus directory of a codec program of `arch`: `<cache root>/railgun-corpus/<program id>`.
+/// Named by program, not arch: a publication replaces its directory wholesale, so the codec programs and the
 /// Raon decode program (which owns `<cache root>/railgun-corpus/<arch>`) must not share one.
-fn local_dir(hot_dir: &Path, kv_f16: bool) -> PathBuf {
-    local_corpus_dir(hot_dir, program_id(kv_f16))
+fn local_dir(hot_dir: &Path, arch: OwnedArch, kv_f16: bool) -> PathBuf {
+    local_corpus_dir(hot_dir, program_id(arch, kv_f16))
 }
 
 /// Where this process's owned program corpus comes from. `kv_f16` is the load's codec; `None` (the registry
@@ -167,12 +172,16 @@ pub fn corpus_source(gpu: &Gpu, kv_f16: Option<bool>) -> CorpusSource {
 
 /// [`corpus_source`] with the corpus tool's lookup result (`binary`) supplied by the caller.
 pub fn corpus_source_with(gpu: &Gpu, kv_f16: Option<bool>, binary: bool) -> CorpusSource {
+    let arch = match owned_arch(gpu) {
+        Ok(a) => a,
+        Err(why) => return CorpusSource::Absent(why),
+    };
     let ctx = gpu.railgun_provision_context();
     let local: Vec<PathBuf> = match kv_f16 {
-        Some(f16) => vec![local_dir(&ctx.hot_dir, f16)],
+        Some(f16) => vec![local_dir(&ctx.hot_dir, arch, f16)],
         None => vec![
-            local_dir(&ctx.hot_dir, true),
-            local_dir(&ctx.hot_dir, false),
+            local_dir(&ctx.hot_dir, arch, true),
+            local_dir(&ctx.hot_dir, arch, false),
         ],
     };
     let explicit = explicit_corpus_dir();
@@ -233,11 +242,12 @@ pub fn ensure_corpus_with(
 /// kernels into the hot cache first). `Err` is the load-sticky decline reason (a failure, timeout or missing
 /// tool): the retained PM4 route serves, never an error.
 pub fn ensure_corpus(gpu: &mut Gpu, kv_f16: bool) -> Result<PathBuf, String> {
+    let arch = owned_arch(gpu)?;
     let ctx = gpu.railgun_provision_context();
-    let out_dir = local_dir(&ctx.hot_dir, kv_f16);
+    let out_dir = local_dir(&ctx.hot_dir, arch, kv_f16);
     let spec = ProvisionSpec {
         arch: ctx.arch,
-        program: program_id(kv_f16).to_owned(),
+        program: program_id(arch, kv_f16).to_owned(),
         toolchain_id: ctx.toolchain_id,
         hot_dir: ctx.hot_dir,
         pack_dir: ctx.installed_pack_dir,
@@ -1748,7 +1758,10 @@ mod tests {
     #[test]
     fn each_codec_program_has_its_own_local_directory_apart_from_raons() {
         let hot = Path::new("/cache/gfx1100");
-        let (f16, q8) = (local_dir(hot, true), local_dir(hot, false));
+        let (f16, q8) = (
+            local_dir(hot, OwnedArch::Gfx1100, true),
+            local_dir(hot, OwnedArch::Gfx1100, false),
+        );
         assert_eq!(
             f16,
             p("/cache/railgun-corpus/inkling2-owned-decode-f16-gfx1100")
@@ -1761,6 +1774,32 @@ mod tests {
         // wholesale, so no owned program may share it.
         let raon = local_corpus_dir(hot, "gfx1100");
         assert!(f16 != raon && q8 != raon && f16 != q8);
+    }
+
+    /// The Halo programs have their own directories and ids: a gfx1151 load never reads, builds or
+    /// publishes the gfx1100 corpus.
+    #[test]
+    fn the_halo_programs_have_their_own_ids_and_local_directories() {
+        let hot = Path::new("/cache/gfx1151");
+        for kv_f16 in [true, false] {
+            let codec = if kv_f16 { "f16" } else { "q8" };
+            assert_eq!(
+                program_id(OwnedArch::Gfx1151, kv_f16),
+                format!("inkling2-owned-decode-{codec}-gfx1151")
+            );
+            assert_eq!(
+                local_dir(hot, OwnedArch::Gfx1151, kv_f16),
+                p(&format!(
+                    "/cache/railgun-corpus/inkling2-owned-decode-{codec}-gfx1151"
+                ))
+            );
+            assert_ne!(
+                program_id(OwnedArch::Gfx1151, kv_f16),
+                program_id(OwnedArch::Gfx1100, kv_f16)
+            );
+        }
+        assert_eq!(program_id(OwnedArch::Gfx1100, true), PROGRAM_F16);
+        assert_eq!(program_id(OwnedArch::Gfx1100, false), PROGRAM_Q8);
     }
 
     // The fake-`from-cache` tests spawn shell scripts, so they are unix-only.
@@ -1788,7 +1827,7 @@ mod tests {
                     arch: "gfx1100".into(),
                     program: PROGRAM_F16.into(),
                     toolchain_id: "AMD clang version test".into(),
-                    out_dir: local_dir(&hot, true),
+                    out_dir: local_dir(&hot, OwnedArch::Gfx1100, true),
                     hot_dir: hot,
                     pack_dir: None,
                 };

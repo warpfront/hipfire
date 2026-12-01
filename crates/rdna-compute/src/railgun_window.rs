@@ -2184,6 +2184,29 @@ mod halo_pm_window {
                 ),
             }
         }
+
+        /// The pre-arm admission of [`Self::replay`] as a pure check: `Ok` iff a `replay` called now with the
+        /// same arguments would pass its own admission. Nothing is joined, published or rung and no state
+        /// changes, so a host that stages inputs before the replay can refuse BEFORE staging (the clean
+        /// refusal) instead of after it.
+        pub(super) fn preflight(
+            &self,
+            gs: &HaloGpuState,
+            generations: &[u64],
+            producers: HaloPmProducers,
+        ) -> Result<(), String> {
+            match self.state {
+                State::Ready => self.admit(gs, generations, producers),
+                State::Quarantined => Err("the prepared owner is quarantined".to_owned()),
+                State::PossiblySubmitted => {
+                    Err("a previous invocation is possibly in flight".to_owned())
+                }
+                State::Invalidated => Err(
+                    "the prepared owner was invalidated by a retired failure; prepare anew"
+                        .to_owned(),
+                ),
+            }
+        }
     }
 
     /// The prepared exact-gfx1151 PM-twin window: owns the queue, retained IB,
@@ -2197,6 +2220,13 @@ mod halo_pm_window {
         receipt: HaloPmPrepareReceipt,
     }
 
+    // SAFETY: as `RailgunWindowQueue`: the window wraps the same `OwnedWindowLowering` (HSA queue and kernarg
+    // handles this value exclusively owns, no thread-affine state) and is only ever driven through `&mut self`
+    // (`replay_joined`), one thread at a time; the per-device thread binding lives on the `Gpu` argument, not
+    // in the window. Moving it between threads is all `Send` asks, which a load holding a prepared window in
+    // its serving state needs (`ArchModel: Send`).
+    unsafe impl Send for PreparedHaloPmWindow {}
+
     impl PreparedHaloPmWindow {
         /// One-time evidence recorded at prepare.
         pub fn receipt(&self) -> &HaloPmPrepareReceipt {
@@ -2206,6 +2236,21 @@ mod halo_pm_window {
         /// Completed invocations so far.
         pub fn replays(&self) -> u64 {
             self.core.replays
+        }
+
+        /// Pre-stage admission: whether [`Self::replay_joined`] called now with these `generations` and
+        /// `producers` would pass its own pre-arm admission (owner state, exact bound gfx1151 device, device
+        /// quarantine, no foreign recorder / capture / plan mode, leased generations, a declared producer
+        /// join). Pure: nothing is joined, published or rung. The per-lease liveness probe is not repeated
+        /// here (the replay's own admission still runs it): a host holds a grant over the same allocations.
+        pub fn preflight(
+            &self,
+            gpu: &Gpu,
+            generations: &[u64],
+            producers: HaloPmProducers,
+        ) -> Result<(), String> {
+            let state = gpu.halo_gpu_state(&[]);
+            self.core.preflight(&state, generations, producers)
         }
 
         /// Join HIP, submit the retained IB once, wait for the checked
@@ -2589,6 +2634,50 @@ mod halo_pm_window {
             assert_eq!(c.drops.get(), 0);
             drop(core);
             assert_eq!(c.drops.get(), 1);
+        }
+
+        #[test]
+        fn halo_pm_preflight_is_the_replays_admission_without_arming() {
+            let c = Rc::new(Counts::default());
+            let (mut owner, key) = core("preflight", &c);
+            // Ready and admissible: Ok, and nothing was joined, published or committed.
+            assert_eq!(owner.preflight(&gs(&key), &[7], OK), Ok(()));
+            // The same refusals the replay's own admission takes, as strings, without touching the owner.
+            assert!(owner.preflight(&gs(&key), &[8], OK).is_err());
+            assert!(owner.preflight(&gs(&key), &[], OK).is_err());
+            assert!(owner
+                .preflight(&gs(&key), &[7], HaloPmProducers::Undeclared)
+                .is_err());
+            assert!(owner
+                .preflight(
+                    &HaloGpuState {
+                        plan_mode: true,
+                        ..gs(&key)
+                    },
+                    &[7],
+                    OK
+                )
+                .is_err());
+            assert_untouched(&c);
+            assert_eq!(c.marks.get(), 0);
+            // A quarantined owner never passes it again.
+            let mut io = double(&c);
+            io.publish = Publish::Err("queue fault (Unknown)");
+            quarantined(
+                &run(&mut owner, &mut io, &gs(&key), &[7], OK),
+                HaloPmPhase::Publish,
+            );
+            assert!(owner.preflight(&gs(&key), &[7], OK).is_err());
+            // An owner invalidated by a retired failure does not pass it either.
+            let c2 = Rc::new(Counts::default());
+            let (mut core2, key2) = core("preflight-retired", &c2);
+            let mut io2 = double(&c2);
+            io2.consume = Err(HaloPmConsumerError::Refused("oracle mismatch".to_owned()));
+            assert!(matches!(
+                run(&mut core2, &mut io2, &gs(&key2), &[7], OK),
+                HaloPmOutcome::FailedRetired { .. }
+            ));
+            assert!(core2.preflight(&gs(&key2), &[7], OK).is_err());
         }
 
         #[test]

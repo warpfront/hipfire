@@ -29,6 +29,13 @@
 //!    ledger above, both result layers inspected;
 //! 6. lowering to the owned queue.
 //!
+//! Exact gfx1151 (Halo) runs steps 1-4 unchanged and then replaces 5-6: there is NO G4 attach (the table is the
+//! strict `UnreceiptedSystem` table of [`crate::owned_program::strict_table`], `WaitIdle + System` on every
+//! hazard, no receipt), and the program lowers through the I2 Halo window owner (`IbWrap` unmodified, Legacy
+//! register policy, device-wide HIP join before the doorbell, closed outcome table). [`run_admitted`] stages,
+//! replays the owner (its consumer is the readback + commit) and maps the owner's closed outcome table onto the
+//! same [`RunOutcome`] rows the controller already classifies.
+//!
 //! # Lifetime rule (change 5)
 //!
 //! A grant is valid while
@@ -57,11 +64,16 @@ use hip_bridge::DeviceBuffer;
 use hipfire_runtime::llama::WeightTensor;
 use railgun::g4::{G4Attach, G4Backing};
 use railgun::kernel::KernelProgram;
-use railgun::plan::{plan, CacheTable, Pm4Plan, RowPolicy};
+use railgun::plan::{plan, plan_gfx1151_pm_twins, CacheTable, Pm4Plan, RowPolicy};
 use railgun::window::{NodeImage, Quiescence, WindowQueue};
 use railgun::Binding;
 use rdna_compute::owned_subst::OwnedArch;
 use rdna_compute::railgun_window::RailgunWindowQueue;
+#[cfg(feature = "lab")]
+use rdna_compute::railgun_window::{
+    HaloPmConsumerError, HaloPmLease, HaloPmOutcome, HaloPmPhase, HaloPmProducers, HaloPmRecipe,
+    PreparedHaloPmWindow,
+};
 use rdna_compute::{Gpu, GpuTensor};
 
 use crate::decode_step::{finish_decode_step, stage_decode_input, DecodeArena, DecodeStepKey};
@@ -69,6 +81,7 @@ use crate::gpu::{
     Inkling2Controller, Inkling2Expert, Inkling2GpuLayer, Inkling2GpuState, Inkling2GpuWeights,
     Inkling2XtsLayer,
 };
+use crate::owned_program::strict_table;
 
 /// The decline reason text of a hazard resource no known owner holds.
 pub const UNOWNED: &str = "unowned hazard resource";
@@ -814,7 +827,25 @@ pub struct Admission {
     pub grant: GrantStamp,
 }
 
-/// Steps 1-5 of the module doc. Pure over `env`; stages nothing.
+/// Whether `program` is the exact-gfx1151 (Halo) owned program: its admission has no G4 attach and its lowering
+/// is the I2 Halo window owner.
+pub(crate) fn is_halo_program(program: &KernelProgram) -> bool {
+    OwnedArch::from_name(&program.arch) == Some(OwnedArch::Gfx1151)
+}
+
+/// The hazard table `program` is planned under: gfx1151 the strict `UnreceiptedSystem` table (no G4 receipt),
+/// every other arch the pinned `for_arch` table. `NotQualifiedDevice` (load-sticky) when there is none.
+fn hazard_table(program: &KernelProgram) -> Result<CacheTable, Declined> {
+    if is_halo_program(program) {
+        return strict_table(OwnedArch::Gfx1151)
+            .map_err(|e| Declined::load(DeclineReason::Other(e)));
+    }
+    CacheTable::for_arch(&program.arch)
+        .ok_or_else(|| Declined::load(DeclineReason::NotQualifiedDevice))
+}
+
+/// Steps 1-5 of the module doc (exact gfx1151: steps 1-4, then the strict plan with no attach). Pure over
+/// `env`; stages nothing.
 pub fn admit(
     env: &dyn AdmitEnv,
     program: &KernelProgram,
@@ -824,13 +855,42 @@ pub fn admit(
     // Read the counter before the registry snapshot: a free that lands in
     // between makes the grant stale, never silently current.
     let free_count = env.free_count();
-    let table = CacheTable::for_arch(&program.arch)
-        .ok_or_else(|| Declined::load(DeclineReason::NotQualifiedDevice))?;
+    let halo = is_halo_program(program);
+    // The program is admitted on the device of its own exact arch only (the process gate above accepts either
+    // owned arch): a gfx1151 program on a gfx1100 device, or the reverse, is not this device's.
+    if env.owned_arch() != OwnedArch::from_name(&program.arch) {
+        return Err(Declined::load(DeclineReason::NotQualifiedDevice));
+    }
+    let table = hazard_table(program)?;
     let hazard = hazard_resources(program, &table);
     // Read-only provenance first: a hazard resource inside a weight slab is a `Malloc` the ledger would admit,
     // so it must be refused before the ledger sees it.
     let weight_parents = admit_weight_parents(env, program, &hazard)?;
     let ledger = admit_ledger(env, program, &hazard, owners)?;
+    if halo {
+        // No G4 attach on Halo (no receipt, qualification deferred): the strict `UnreceiptedSystem` plan over
+        // the same table the hazard set was derived from, never a weakened or attached one.
+        let plan = plan_gfx1151_pm_twins(program).map_err(|e| {
+            Declined::bucket(DeclineReason::Other(format!("gfx1151 strict plan: {e}")))
+        })?;
+        if plan.policy != RowPolicy::UnreceiptedSystem {
+            return Err(Declined::bucket(DeclineReason::Other(
+                "gfx1151 plan is not UnreceiptedSystem".into(),
+            )));
+        }
+        let generations = ledger.iter().map(|e| (e.role, e.seq)).collect();
+        return Ok(Admission {
+            plan,
+            ledger,
+            grant: GrantStamp {
+                free_count,
+                generations,
+                weight_parents,
+                device_ordinal,
+                revalidations: 0,
+            },
+        });
+    }
     let admitted: BTreeSet<(u64, u64)> = ledger
         .iter()
         .map(|e| (e.parent.base + e.offset, e.bytes))
@@ -924,8 +984,10 @@ pub fn revalidate_grant(
     if device_ordinal != grant.device_ordinal {
         return Err(Declined::load(DeclineReason::NotQualifiedDevice));
     }
-    let table = CacheTable::for_arch(&program.arch)
-        .ok_or_else(|| Declined::load(DeclineReason::NotQualifiedDevice))?;
+    if env.owned_arch() != OwnedArch::from_name(&program.arch) {
+        return Err(Declined::load(DeclineReason::NotQualifiedDevice));
+    }
+    let table = hazard_table(program)?;
     let hazard = hazard_resources(program, &table);
     // The stored ledger names each interval's owner by its base.
     let owners: Vec<(u64, OwnerRole)> = ledger
@@ -964,16 +1026,32 @@ pub struct OwnedBindings<'a> {
     pub order_token: Option<u64>,
 }
 
+/// How an admitted program reaches the device.
+enum Transport {
+    /// Exact gfx1100: the owned queue, submitted with the fixed per-node kernarg images and grids.
+    Queue {
+        queue: RailgunWindowQueue,
+        images: Vec<Vec<u8>>,
+        grids: Vec<[u32; 3]>,
+    },
+    /// Exact gfx1151: the I2 Halo window owner (the images are fixed inside it). `generations[i]` is the
+    /// registry generation of program resource `i`: the leased owner generation, current for as long as the
+    /// grant is (every resource is a ledger interval or a reached weight parent, both revalidated).
+    #[cfg(feature = "lab")]
+    Halo {
+        window: PreparedHaloPmWindow,
+        generations: Vec<u64>,
+    },
+}
+
 /// A prepared, admitted program for ONE load/codec/bucket.
 pub struct AdmittedProgram {
     key: DecodeStepKey,
     plan: Pm4Plan,
-    queue: RailgunWindowQueue,
+    transport: Transport,
     grant: GrantStamp,
     ledger: Vec<LedgerEntry>,
     program: KernelProgram,
-    images: Vec<Vec<u8>>,
-    grids: Vec<[u32; 3]>,
     /// The free-counter value a revalidation was last attempted for.
     attempted: Option<u64>,
 }
@@ -1088,6 +1166,16 @@ pub fn prepare_owned(gpu: &mut Gpu, key: &DecodeStepKey, bindings: OwnedBindings
         Ok(a) => a,
         Err(d) => return Prepared::Declined(d),
     };
+    if is_halo_program(program) {
+        // The Halo window owner is lab-only: without `lab` a Halo program (which no policy can build outside
+        // it) is refused whole.
+        #[cfg(feature = "lab")]
+        return prepare_halo(gpu, key, program, admission);
+        #[cfg(not(feature = "lab"))]
+        return Prepared::Declined(Declined::load(DeclineReason::Other(
+            "the exact-gfx1151 owned route needs the lab build".into(),
+        )));
+    }
     let mut images = Vec::with_capacity(program.nodes.len());
     let mut grids = Vec::with_capacity(program.nodes.len());
     let words = program.authored_words();
@@ -1120,12 +1208,90 @@ pub fn prepare_owned(gpu: &mut Gpu, key: &DecodeStepKey, bindings: OwnedBindings
     Prepared::Ready(AdmittedProgram {
         key: key.clone(),
         plan: admission.plan,
-        queue,
+        transport: Transport::Queue {
+            queue,
+            images,
+            grids,
+        },
         grant: admission.grant,
         ledger: admission.ledger,
         program: program.clone(),
-        images,
-        grids,
+        attempted: None,
+    })
+}
+
+/// The Halo half of [`prepare_owned`], after the strict admission: lease every program resource (the whole HIP
+/// allocation it binds, with its registry generation) and lower the program through the I2 Halo window owner
+/// (`prepare_halo_pm_window`: the owner plans it again under the same strict table, checks the stream against
+/// an independent schedule and retains the unmodified IB). No doorbell is rung and nothing is staged: every
+/// failure is a typed decline of the whole token.
+#[cfg(feature = "lab")]
+fn prepare_halo(
+    gpu: &mut Gpu,
+    key: &DecodeStepKey,
+    program: &KernelProgram,
+    admission: Admission,
+) -> Prepared {
+    let live: BTreeMap<u64, LiveAllocation> = registry::live_allocations()
+        .into_iter()
+        .map(|a| (a.base as u64, a))
+        .collect();
+    let mut bound_program = program.clone();
+    let mut leases = Vec::with_capacity(program.resources.len());
+    let mut generations = Vec::with_capacity(program.resources.len());
+    for (i, bound) in bound_program.resources.iter_mut().enumerate() {
+        let probe = match gpu.railgun_probe_allocation(bound.base) {
+            Ok(p) => p,
+            Err(e) => {
+                return Prepared::Declined(Declined::load(DeclineReason::Other(format!(
+                    "resource {i}: allocation probe: {e}"
+                ))))
+            }
+        };
+        if probe.base != bound.base || probe.bytes < bound.bytes {
+            return Prepared::Declined(Declined::bucket(DeclineReason::Other(format!(
+                "resource {i} {:#x}+{} is not inside the whole allocation it names ({:#x}+{})",
+                bound.base, bound.bytes, probe.base, probe.bytes
+            ))));
+        }
+        let Some(entry) = live.get(&probe.base) else {
+            return Prepared::Declined(Declined::load(DeclineReason::LedgerMissingEntry));
+        };
+        // The lease is the whole allocation: a resource hand-bound at its buffer's size (the order token)
+        // is normalised to it, the base and every interior offset unchanged.
+        *bound = probe;
+        leases.push(HaloPmLease {
+            allocation: probe,
+            generation: entry.seq,
+        });
+        generations.push(entry.seq);
+    }
+    let recipe = HaloPmRecipe {
+        program: bound_program,
+        leases,
+    };
+    // SAFETY: every leased allocation is a same-device HIP allocation of the load (weights, KV state, decode
+    // arena, scratch, order token), admitted just above as a ledger interval or a reached weight parent. The
+    // glue retires the program (and with it this owner) before any of them is freed, and a quarantined owner
+    // is retained, never dropped, so they stay live and unmoved for its life.
+    let window = match unsafe { gpu.prepare_halo_pm_window(recipe) } {
+        Ok(w) => w,
+        Err(e) => {
+            return Prepared::Declined(Declined::bucket(DeclineReason::Other(format!(
+                "halo window prepare: {e}"
+            ))))
+        }
+    };
+    Prepared::Ready(AdmittedProgram {
+        key: key.clone(),
+        plan: admission.plan,
+        transport: Transport::Halo {
+            window,
+            generations,
+        },
+        grant: admission.grant,
+        ledger: admission.ledger,
+        program: program.clone(),
         attempted: None,
     })
 }
@@ -1277,6 +1443,32 @@ pub fn run_admitted(
     }
     #[cfg(feature = "lab")]
     let fault = lab::take_run_fault(p);
+    let (queue, images, grids) = match &mut ready.transport {
+        Transport::Queue {
+            queue,
+            images,
+            grids,
+        } => (queue, &*images, &*grids),
+        #[cfg(feature = "lab")]
+        Transport::Halo {
+            window,
+            generations,
+        } => {
+            return run_halo(
+                gpu,
+                state,
+                window,
+                generations,
+                arena,
+                weights,
+                token,
+                p,
+                private_logits,
+                #[cfg(feature = "lab")]
+                fault,
+            )
+        }
+    };
     if let Err(e) = stage_decode_input(gpu, weights, arena, token, p) {
         return joined(gpu, Phase::Staged, FailStep::StageH2d, e, p);
     }
@@ -1290,10 +1482,9 @@ pub fn run_admitted(
             p,
         );
     }
-    let nodes: Vec<NodeImage<'_>> = ready
-        .images
+    let nodes: Vec<NodeImage<'_>> = images
         .iter()
-        .zip(&ready.grids)
+        .zip(grids)
         .map(|(k, g)| NodeImage {
             kernarg: k,
             grid: *g,
@@ -1311,7 +1502,7 @@ pub fn run_admitted(
         );
     }
     // A submit error is sound evidence this attempt never published.
-    if let Err(f) = ready.queue.submit_nowait(&nodes, &[]) {
+    if let Err(f) = queue.submit_nowait(&nodes, &[]) {
         return failed(
             Phase::Staged,
             FailStep::Submit,
@@ -1321,7 +1512,7 @@ pub fn run_admitted(
         );
     }
     // Any wait error is Published, whatever its Quiescence.
-    if let Err(f) = ready.queue.wait() {
+    if let Err(f) = queue.wait() {
         return failed(
             Phase::Published,
             FailStep::Wait,
@@ -1358,6 +1549,162 @@ pub fn run_admitted(
         return joined(gpu, Phase::Published, FailStep::Readback, e, p);
     }
     RunOutcome::Committed
+}
+
+/// The Halo owner's closed outcome table onto the rows of the change-1 table (the controller classifies them
+/// with [`crate::owned_route::classify`]). `join` is the explicit device join that follows an untouched decline
+/// (the token was already staged on the stream). The owner's quiescence labels are never consulted.
+///
+/// * `Completed` (stage, device-wide join, checked wait, readback + commit all succeeded): `Committed`.
+/// * `DeclinedUntouched` (refused before arming, after the stage): `Staged` / `Submit` (`NeedsReset`), or
+///   `HipJoin` (`Quarantined`) when the join fails.
+/// * `FailedRetired` (the consumer refused after the checked wait, every sync succeeded): `Published` /
+///   `Readback` (`NeedsReset`).
+/// * `Quarantined`: by phase, `Handoff` / `Admission` before the publish (`Staged` / `HipJoin`), `Publish`
+///   (`Published` / `Wait`) and `Consumer` (`Published` / `HipJoin`), all `Quarantined`.
+#[cfg(feature = "lab")]
+fn map_halo_outcome(
+    outcome: HaloPmOutcome,
+    p: u32,
+    join: impl FnOnce() -> Result<(), String>,
+) -> RunOutcome {
+    match outcome {
+        HaloPmOutcome::Completed(_) => RunOutcome::Committed,
+        HaloPmOutcome::DeclinedUntouched { phase, reason } => {
+            let reason = format!("halo window declined at {phase:?}: {reason}");
+            match join() {
+                Ok(()) => failed(Phase::Staged, FailStep::Submit, None, reason, p),
+                Err(e) => failed(
+                    Phase::Staged,
+                    FailStep::HipJoin,
+                    None,
+                    format!("{reason}; HIP join: {e}"),
+                    p,
+                ),
+            }
+        }
+        HaloPmOutcome::FailedRetired { phase, reason } => failed(
+            Phase::Published,
+            FailStep::Readback,
+            None,
+            format!("halo window consumer failed at {phase:?} after retirement: {reason}"),
+            p,
+        ),
+        HaloPmOutcome::Quarantined(record) => {
+            let (phase, step) = match record.phase {
+                HaloPmPhase::Admission | HaloPmPhase::Handoff => (Phase::Staged, FailStep::HipJoin),
+                HaloPmPhase::Publish => (Phase::Published, FailStep::Wait),
+                HaloPmPhase::Consumer => (Phase::Published, FailStep::HipJoin),
+            };
+            failed(
+                phase,
+                step,
+                None,
+                format!(
+                    "halo window quarantined at {:?} (completed replays {}, ib {}): {}",
+                    record.phase, record.completed_replays, record.ib_sha256, record.reason
+                ),
+                p,
+            )
+        }
+    }
+}
+
+/// ONE token on the Halo window owner. Sequence (fixed): the owner's pre-arm admission as a pure check (the
+/// clean pre-stage refusal) -> `stage_decode_input` -> `replay_joined` (declared-stream join, device-wide HIP
+/// join, publish and checked wait, then the consumer: `finish_decode_step`, the one D2H and the one commit) ->
+/// the closed outcome mapped by [`map_halo_outcome`]. Never retried. A consumer error is joined (device
+/// synchronize) here: a proven join is a retired failure (`FailedRetired`, `NeedsReset`), a failed join is
+/// unknown quiescence (`HipSync`, `Quarantined`).
+#[allow(clippy::too_many_arguments)]
+#[cfg(feature = "lab")]
+fn run_halo(
+    gpu: &mut Gpu,
+    state: &mut Inkling2GpuState,
+    window: &mut PreparedHaloPmWindow,
+    generations: &[u64],
+    arena: &mut DecodeArena,
+    weights: &Inkling2GpuWeights,
+    token: u32,
+    p: u32,
+    private_logits: &mut Vec<f32>,
+    #[cfg(feature = "lab")] fault: Option<lab::RunFault>,
+) -> RunOutcome {
+    // The stage H2D is queued on the current stream and joined by the owner's handoff.
+    let producers = HaloPmProducers::OnCurrentStream;
+    if let Err(reason) = window.preflight(gpu, generations, producers) {
+        return failed(
+            Phase::PreStage,
+            FailStep::Refusal,
+            None,
+            format!("halo window refused before stage: {reason}"),
+            p,
+        );
+    }
+    if let Err(e) = stage_decode_input(gpu, weights, arena, token, p) {
+        return joined(gpu, Phase::Staged, FailStep::StageH2d, e, p);
+    }
+    #[cfg(feature = "lab")]
+    if fault == Some(lab::RunFault::Stage) {
+        return joined(
+            gpu,
+            Phase::Staged,
+            FailStep::StageH2d,
+            "lab host-fault seam: stage".into(),
+            p,
+        );
+    }
+    #[cfg(feature = "lab")]
+    if fault == Some(lab::RunFault::Submit) {
+        // The doorbell is never rung: nothing is published.
+        return joined(
+            gpu,
+            Phase::Staged,
+            FailStep::Submit,
+            "lab host-fault seam: submit".into(),
+            p,
+        );
+    }
+    let mut consumer = |g: &mut Gpu| -> Result<(), HaloPmConsumerError> {
+        #[cfg(feature = "lab")]
+        match fault {
+            // The real wait retired the submission: the seam then reports a failed wait (below).
+            Some(lab::RunFault::Wait) => return Ok(()),
+            Some(lab::RunFault::Readback) => {
+                return Err(match g.hip.device_synchronize() {
+                    Ok(()) => HaloPmConsumerError::Refused("lab host-fault seam: readback".into()),
+                    Err(e) => HaloPmConsumerError::HipSync(format!(
+                        "lab host-fault seam: readback; HIP join: {e:?}"
+                    )),
+                });
+            }
+            _ => {}
+        }
+        finish_decode_step(g, state, arena, p as usize, private_logits).map_err(|e| {
+            match g.hip.device_synchronize() {
+                Ok(()) => HaloPmConsumerError::Refused(e),
+                Err(j) => HaloPmConsumerError::HipSync(format!("{e}; HIP join: {j:?}")),
+            }
+        })
+    };
+    // SAFETY: the prepare contract holds: every leased allocation is live and unmoved (the grant is current:
+    // `run_admitted` checked it, and the controller revalidated a stale one before this call), nothing else
+    // touches them while the owner replays (one queue owns the mutable state), and a quarantined outcome
+    // leaves the owner retained by the controller.
+    let outcome = unsafe { window.replay_joined(gpu, generations, producers, &mut consumer) };
+    #[cfg(feature = "lab")]
+    if fault == Some(lab::RunFault::Wait) && matches!(outcome, HaloPmOutcome::Completed(_)) {
+        return failed(
+            Phase::Published,
+            FailStep::Wait,
+            Some(Quiescence::Proven),
+            "lab host-fault seam: wait".into(),
+            p,
+        );
+    }
+    map_halo_outcome(outcome, p, || {
+        gpu.hip.device_synchronize().map_err(|e| format!("{e:?}"))
+    })
 }
 
 /// Whether a G4 attach refusal is the table not authenticating or the live stack not being the probe stack
@@ -1658,6 +2005,8 @@ mod tests {
         attach: RefCell<Result<(Pm4Plan, Result<G4Attach, String>), String>>,
         planned: Cell<u32>,
         inventory: RefCell<WeightInventory>,
+        /// The device is exact gfx1151 (Halo): its owned arch is gfx1151 whatever `gfx1100` says.
+        halo: bool,
     }
 
     fn alloc(base: u64, bytes: u64, kind: AllocationKind, seq: u64) -> LiveAllocation {
@@ -1720,6 +2069,7 @@ mod tests {
             attach: RefCell::new(Ok((strict_plan(&prog), attach_ok(4, 2)))),
             planned: Cell::new(0),
             inventory: RefCell::new(WeightInventory::default()),
+            halo: false,
         }
     }
 
@@ -1735,6 +2085,13 @@ mod tests {
         }
         fn is_gfx1100(&self) -> bool {
             self.gfx1100
+        }
+        fn owned_arch(&self) -> Option<OwnedArch> {
+            if self.halo {
+                Some(OwnedArch::Gfx1151)
+            } else {
+                self.gfx1100.then_some(OwnedArch::Gfx1100)
+            }
         }
         fn live(&self) -> Vec<LiveAllocation> {
             self.live.borrow().clone()
@@ -2255,6 +2612,250 @@ mod tests {
         assert!(c.is_clean());
         c.fallback_tokens = 1;
         assert!(!c.is_clean());
+    }
+
+    // ---------------------------------------------------- exact gfx1151 (Halo)
+
+    fn halo_fixture() -> KernelProgram {
+        KernelProgram {
+            arch: "gfx1151".into(),
+            ..fixture()
+        }
+    }
+
+    fn halo_mock() -> Mock {
+        Mock {
+            halo: true,
+            gfx1100: false,
+            ..mock()
+        }
+    }
+
+    fn halo_declined(m: &Mock) -> Declined {
+        admit(m, &halo_fixture(), &owners()).expect_err("must decline")
+    }
+
+    #[test]
+    fn halo_admits_the_strict_unreceipted_plan_and_never_attaches_g4() {
+        let m = halo_mock();
+        let a = admit(&m, &halo_fixture(), &owners()).expect("admitted");
+        assert_eq!(m.planned.get(), 0, "Halo never plans or attaches G4");
+        assert_eq!(a.plan.policy, RowPolicy::UnreceiptedSystem);
+        // The plan is the strict table's, exactly.
+        let table = strict_table(OwnedArch::Gfx1151).expect("strict table");
+        let strict = plan(&halo_fixture(), &table, RowPolicy::UnreceiptedSystem);
+        assert_eq!(
+            format!("{:?}", a.plan.boundaries),
+            format!("{:?}", strict.boundaries)
+        );
+        assert!(a.plan.is_single_segment(2));
+        // The same ledger and grant the XTX admission records.
+        assert_eq!(a.ledger.len(), 2);
+        assert!(a
+            .ledger
+            .iter()
+            .all(|e| e.kind == AllocationKind::Malloc && e.mutable));
+        assert_eq!(
+            a.grant.generations,
+            vec![(AllocationRole::State, 7), (AllocationRole::State, 8)]
+        );
+        assert_eq!((a.grant.free_count, a.grant.revalidations), (3, 0));
+    }
+
+    #[test]
+    fn halo_declines_missing_provenance_load_sticky_before_any_plan() {
+        // A registry that is not recording, an unregistered allocation and a wrong-kind one are the load's
+        // condition: every bucket would refuse alike.
+        let m = Mock {
+            enabled: false,
+            ..halo_mock()
+        };
+        assert_eq!(
+            halo_declined(&m),
+            Declined {
+                scope: DeclineScope::LoadSticky,
+                reason: DeclineReason::RegistryNotEnabled
+            }
+        );
+        let m = halo_mock();
+        m.live.borrow_mut().remove(1);
+        assert_eq!(
+            halo_declined(&m),
+            Declined {
+                scope: DeclineScope::LoadSticky,
+                reason: DeclineReason::LedgerMissingEntry
+            }
+        );
+        let m = halo_mock();
+        m.live.borrow_mut()[0].kind = AllocationKind::FineGrained;
+        assert_eq!(
+            halo_declined(&m),
+            Declined {
+                scope: DeclineScope::LoadSticky,
+                reason: DeclineReason::LedgerWrongKind(AllocationKind::FineGrained)
+            }
+        );
+        let m = Mock {
+            devices: Ok(2),
+            ..halo_mock()
+        };
+        assert_eq!(halo_declined(&m).reason, DeclineReason::MultipleHipDevices);
+        assert_eq!(m.planned.get(), 0);
+    }
+
+    #[test]
+    fn halo_program_is_admitted_on_exact_gfx1151_only() {
+        // A gfx1100 device (and every other card) is not the Halo program's device.
+        for m in [
+            mock(),
+            Mock {
+                gfx1100: false,
+                ..mock()
+            },
+        ] {
+            assert_eq!(
+                halo_declined(&m),
+                Declined {
+                    scope: DeclineScope::LoadSticky,
+                    reason: DeclineReason::NotQualifiedDevice
+                }
+            );
+            assert_eq!(m.planned.get(), 0);
+        }
+        // And the reverse: the gfx1100 program is not the Halo device's.
+        let m = halo_mock();
+        assert_eq!(declined(&m).reason, DeclineReason::NotQualifiedDevice);
+        assert_eq!(m.planned.get(), 0, "no G4 plan was asked on a Halo device");
+    }
+
+    #[test]
+    fn halo_strict_plan_refusal_is_a_bucket_decline() {
+        let mut p = halo_fixture();
+        p.nodes[0].grid = [0, 1, 1];
+        let m = halo_mock();
+        let d = admit(&m, &p, &owners()).expect_err("zero grid");
+        assert_eq!(d.scope, DeclineScope::BucketSticky);
+        assert!(
+            matches!(&d.reason, DeclineReason::Other(why) if why.starts_with("gfx1151 strict plan")),
+            "{d:?}"
+        );
+        assert_eq!(m.planned.get(), 0);
+    }
+
+    #[test]
+    fn halo_grant_revalidates_under_the_strict_table_and_refuses_a_stale_generation() {
+        let m = halo_mock();
+        let a = admit(&m, &halo_fixture(), &owners()).expect("admitted");
+        let (mut grant, mut attempted) = (a.grant.clone(), None);
+        revalidate_grant(&m, &halo_fixture(), &a.ledger, &mut grant, &mut attempted).unwrap();
+        assert_eq!(attempted, None, "an unchanged counter revalidates nothing");
+        m.free.set(4);
+        revalidate_grant(&m, &halo_fixture(), &a.ledger, &mut grant, &mut attempted).unwrap();
+        assert_eq!((grant.free_count, grant.revalidations), (4, 1));
+        // The same counter again: at most one revalidation per value.
+        assert_eq!(attempted, Some(4));
+        // A re-made allocation at the same base is stale, load-sticky.
+        m.live.borrow_mut()[0].seq = 99;
+        m.free.set(5);
+        let d = revalidate_grant(&m, &halo_fixture(), &a.ledger, &mut grant, &mut attempted)
+            .expect_err("stale");
+        assert_eq!(d.reason, DeclineReason::LedgerStaleGeneration);
+        // The device changing arch under the grant is not the program's device.
+        let other = Mock {
+            halo: false,
+            gfx1100: true,
+            ..halo_mock()
+        };
+        other.free.set(6);
+        let d = revalidate_grant(
+            &other,
+            &halo_fixture(),
+            &a.ledger,
+            &mut grant,
+            &mut attempted,
+        )
+        .expect_err("wrong arch");
+        assert_eq!(d.reason, DeclineReason::NotQualifiedDevice);
+    }
+
+    #[test]
+    fn halo_owner_outcomes_map_to_the_controllers_rows_and_none_is_retryable() {
+        use crate::gpu::DecodeHealth::{NeedsReset, Quarantined};
+        use rdna_compute::railgun_window::{HaloPmReceipt, HaloPmTiming, HaloQuarantineRecord};
+        let quarantine = |phase| {
+            HaloPmOutcome::Quarantined(HaloQuarantineRecord {
+                device_key: "k".into(),
+                phase,
+                reason: "r".into(),
+                completed_replays: 3,
+                ib_sha256: "ib".into(),
+            })
+        };
+        let row = |o: RunOutcome| match o {
+            RunOutcome::Failed(f) => {
+                let (_, health) = crate::owned_route::classify(f.step, f.step != FailStep::HipJoin);
+                (f.phase, f.step, health)
+            }
+            RunOutcome::Committed => panic!("not a failure"),
+        };
+        let ok = || Ok(());
+        assert!(matches!(
+            map_halo_outcome(
+                HaloPmOutcome::Completed(HaloPmReceipt {
+                    replay: 1,
+                    timing: HaloPmTiming::default()
+                }),
+                9,
+                ok
+            ),
+            RunOutcome::Committed
+        ));
+        // Refused before arming, after the stage: reset (never a same-token retry); a failed join is unproven.
+        let declined = || HaloPmOutcome::DeclinedUntouched {
+            phase: HaloPmPhase::Admission,
+            reason: "x".into(),
+        };
+        assert_eq!(
+            row(map_halo_outcome(declined(), 9, ok)),
+            (Phase::Staged, FailStep::Submit, NeedsReset)
+        );
+        assert_eq!(
+            row(map_halo_outcome(declined(), 9, || Err("sync".into()))),
+            (Phase::Staged, FailStep::HipJoin, Quarantined)
+        );
+        // A consumer refusal after the checked wait, every sync proven: retired, reset.
+        assert_eq!(
+            row(map_halo_outcome(
+                HaloPmOutcome::FailedRetired {
+                    phase: HaloPmPhase::Consumer,
+                    reason: "readback".into()
+                },
+                9,
+                ok
+            )),
+            (Phase::Published, FailStep::Readback, NeedsReset)
+        );
+        // Everything the owner quarantines is quarantined, by phase.
+        for (phase, want) in [
+            (HaloPmPhase::Admission, (Phase::Staged, FailStep::HipJoin)),
+            (HaloPmPhase::Handoff, (Phase::Staged, FailStep::HipJoin)),
+            (HaloPmPhase::Publish, (Phase::Published, FailStep::Wait)),
+            (HaloPmPhase::Consumer, (Phase::Published, FailStep::HipJoin)),
+        ] {
+            assert_eq!(
+                row(map_halo_outcome(quarantine(phase), 9, ok)),
+                (want.0, want.1, Quarantined),
+                "{phase:?}"
+            );
+        }
+        // The record is carried into the reason.
+        match map_halo_outcome(quarantine(HaloPmPhase::Publish), 9, ok) {
+            RunOutcome::Failed(f) => {
+                assert!(f.reason.contains("completed replays 3") && f.reason.contains("ib"));
+                assert_eq!((f.position, f.quiescence), (9, None));
+            }
+            RunOutcome::Committed => panic!("quarantine is a failure"),
+        }
     }
 
     #[test]
