@@ -13,6 +13,10 @@ lab = ["rdna-compute/lab"]
 name = "halo_owned_census"
 required-features = ["lab"]
 
+[[example]]
+name = "r9_owned_census"
+required-features = ["lab"]
+
 [dependencies]
 serde_json.workspace = true
 safetensors.workspace = true
