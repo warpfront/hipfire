@@ -1984,7 +1984,7 @@ Presence in the inventory means the token appears in source; it does **not** mea
 | `HIPFIRE_HIPCC` | crates/hipfire-cli/src/main.rs, crates/hipfire-cli/src/setup.rs | developer |
 | `HIPFIRE_HIPCC_EXTRA_FLAGS` | .agents/skills/hipfire-autoheal/triage.sh, benchmarks/scripts/mq4v2_k5120_gfx1201_validate.sh | experimental |
 | `HIPFIRE_HIP_WAIT` | crates/rdna-compute/src/dispatch.rs | developer |
-| `HIPFIRE_HOME` | benchmarks/scripts/mq4v2_k5120_gfx1201_validate.sh, crates/hipfire-arch-inkling2/tests/gpu_parity.rs | stable |
+| `HIPFIRE_HOME` | benchmarks/scripts/mq4v2_k5120_gfx1201_validate.sh, crates/hipfire-arch-inkling2/src/owned_program.rs | stable |
 | `HIPFIRE_HOST` | crates/hipfire-config/src/lib.rs | stable |
 | `HIPFIRE_HOST_SITE_LEDGER` | crates/hip-bridge/src/site_ledger.rs | developer |
 | `HIPFIRE_HOST_TIMING` | crates/hipfire-generate/src/qwen.rs, crates/hipfire-runtime/examples/dflash_spec_demo.rs | developer |
@@ -2022,7 +2022,7 @@ Presence in the inventory means the token appears in source; it does **not** mea
 | `HIPFIRE_LABEL` | docs/investigations/evidence/ds4-mi300x-cdna-test-fail/raw/a1-m0/04-profile-feed.py, docs/investigations/evidence/ds4-mi300x-cdna-test-fail/raw/a1-m0/04-run-profile-direct.sh | harness |
 | `HIPFIRE_LAB_EXPERT_M1` | crates/hipfire-loader/examples/inkling_kld.rs | harness |
 | `HIPFIRE_LAB_EXPERT_M1_PLANT` | crates/hipfire-loader/examples/inkling_kld.rs | harness |
-| `HIPFIRE_LAB_INKLING2_OWNED_CORPUS` | crates/hipfire-arch-inkling2/src/owned_program.rs, crates/hipfire-arch-inkling2/tests/m4b_serve_hw.rs | developer |
+| `HIPFIRE_LAB_INKLING2_OWNED_CORPUS` | crates/hipfire-arch-inkling2/src/owned_program.rs, crates/hipfire-arch-inkling2/tests/longctx_cap_hw.rs | developer |
 | `HIPFIRE_LAB_INKLING2_OWNED_LEDGER` | crates/hipfire-arch-inkling2/src/decode_serve.rs | developer |
 | `HIPFIRE_LAB_MTP_DRAFT_TRACE` | crates/hipfire-arch-qwen4/src/ep_mesh_lanes.rs | developer |
 | `HIPFIRE_LAB_MTP_EXPERT_TRACE` | crates/hipfire-arch-qwen4/src/mtp_gpu/lab_expert_trace.rs | developer |
