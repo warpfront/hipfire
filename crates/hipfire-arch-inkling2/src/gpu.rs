@@ -545,6 +545,7 @@ impl Drop for LoadTx {
             return;
         }
         let gpu = unsafe { &mut *self.gpu };
+        let parked_before = gpu.pool_parked_bytes();
         for owner in self.owners.drain(..).rev().flatten() {
             match owner {
                 PendingOwner::Tensor(t) => {
@@ -552,6 +553,22 @@ impl Drop for LoadTx {
                 }
                 PendingOwner::Weight(w) => w.free_all(gpu),
             }
+        }
+        // The quantized weight uploads (`Gpu::upload_raw`) are direct
+        // `hipMalloc`s that never reclaim the pool (the F32 keeps go through
+        // `alloc_tensor`, which does). A load whose weights are not
+        // slab-packed (allocation registry on, `HIPFIRE_WEIGHT_SLAB=off`, a
+        // plan tape) owns each tensor as its own allocation, and
+        // `free_tensor` parks every one of at most `MAX_PARKED_BYTES` in the
+        // pool instead of returning it to HIP: a rolled-back load (a refused
+        // KV admission, a failed prefill floor) would leave all of its
+        // weights parked, and an in-process retry then could not allocate its
+        // own weights beside them (gfx1100 lab arm: 19,069 MiB parked, the
+        // retry's `hipMalloc` failed in layer 6). A packed load's slab views
+        // are released by the scope close that follows this drop. Return what
+        // the rollback parked to HIP now.
+        if gpu.pool_parked_bytes() > parked_before {
+            gpu.drain_pool();
         }
     }
 }
@@ -1465,6 +1482,91 @@ pub fn kv_state_bytes(cfg: &Inkling2Config, max_seq: usize, codec: Inkling2KvCod
     planes + conv + tau
 }
 
+/// Outcome of [`plan_kv_admission`].
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum KvAdmission {
+    /// The state fits the device's free memory as HIP reports it.
+    Fits,
+    /// The state fits only when the pool-parked bytes are counted free. The
+    /// planes of a Q8 state ([`alloc_q8_plane`]: an exact `hipMalloc`) do not
+    /// reclaim the pool (the F16 planes and the τ table go through the pool
+    /// allocator, which drains on out-of-memory), so the caller returns the
+    /// pool to HIP before the first allocation and re-plans against what HIP
+    /// then reports (see [`plan_kv_admission`] with nothing parked).
+    FitsAfterDrain,
+    /// Over the budget: the largest `max_seq` the same budget admits.
+    Refused(KvRefusal),
+}
+
+/// A refused KV admission (the figures of the load refusal message).
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct KvRefusal {
+    /// State bytes the request needs.
+    pub need: u64,
+    /// Free device bytes less the working reserve.
+    pub budget: u64,
+    /// The working reserve ([`state_reserve_bytes`]).
+    pub reserve: u64,
+    /// Largest `max_seq` whose state fits the budget (0 when none does).
+    pub reachable: usize,
+}
+
+impl KvRefusal {
+    /// The load refusal. The tail `this device admits max_seq <= N` is parsed
+    /// by the capacity harness (`tests/longctx_cap_hw.rs`).
+    pub(crate) fn message(&self, max_seq: usize) -> String {
+        format!(
+            "inkling2: max_seq {max_seq} needs {} MiB of KV state, over the {} MiB free after weights less the {} MiB working reserve; this device admits max_seq <= {}",
+            self.need >> 20,
+            self.budget >> 20,
+            self.reserve >> 20,
+            self.reachable
+        )
+    }
+}
+
+/// KV admission of `max_seq` rows against `device_free` bytes (HIP's free
+/// figure after the weights are resident, whatever their layout: a packed
+/// load and an unpacked one, e.g. with the allocation registry on, leave
+/// different free memory and are priced by what HIP reports) and
+/// `pool_parked` bytes parked in the pool, with `reserve` kept free for the
+/// prefill scratch, the decode arena and the pool. `state_bytes(rows)` is the
+/// state's device bytes at `rows`; it grows with `rows`.
+pub(crate) fn plan_kv_admission(
+    max_seq: usize,
+    device_free: u64,
+    pool_parked: u64,
+    reserve: u64,
+    state_bytes: impl Fn(usize) -> u64,
+) -> KvAdmission {
+    let need = state_bytes(max_seq);
+    if need <= device_free.saturating_sub(reserve) {
+        return KvAdmission::Fits;
+    }
+    let budget = device_free
+        .saturating_add(pool_parked)
+        .saturating_sub(reserve);
+    if need <= budget {
+        return KvAdmission::FitsAfterDrain;
+    }
+    // Bytes grow with rows: binary search the largest fit.
+    let (mut lo, mut hi) = (0usize, max_seq);
+    while lo < hi {
+        let mid = lo + (hi - lo).div_ceil(2);
+        if state_bytes(mid) <= budget {
+            lo = mid;
+        } else {
+            hi = mid - 1;
+        }
+    }
+    KvAdmission::Refused(KvRefusal {
+        need,
+        budget,
+        reserve,
+        reachable: lo,
+    })
+}
+
 /// One Q8_0 KV plane of exactly `bytes` (a whole number of 1088 B rows: the Q8
 /// readers check the buffer size, so an oversized pool reuse is not allowed),
 /// zeroed like the F16 planes' first use.
@@ -1524,30 +1626,32 @@ impl Inkling2GpuState {
         // must fit the device's free memory with the working reserve left for
         // prefill scratch, the decode arena and the pool. Refused with the
         // requested and reachable rows instead of failing mid-allocation.
-        let need = kv_state_bytes(cfg, max_seq, kv_codec);
+        let reserve = state_reserve_bytes(cfg);
         if let Ok((free, _)) = gpu.device_mem_info() {
-            // Pool-parked buffers count as used to HIP but are returned to
-            // it before any allocation fails: they are free for this state.
-            let free = free as u64 + gpu.pool_parked_bytes() as u64;
-            let reserve = state_reserve_bytes(cfg);
-            let budget = free.saturating_sub(reserve);
-            if need > budget {
-                // Bytes grow with rows: binary search the largest fit.
-                let (mut lo, mut hi) = (0usize, max_seq);
-                while lo < hi {
-                    let mid = lo + (hi - lo).div_ceil(2);
-                    if kv_state_bytes(cfg, mid, kv_codec) <= budget {
-                        lo = mid;
-                    } else {
-                        hi = mid - 1;
+            let state_bytes = |rows: usize| kv_state_bytes(cfg, rows, kv_codec);
+            let mut plan = plan_kv_admission(
+                max_seq,
+                free as u64,
+                gpu.pool_parked_bytes() as u64,
+                reserve,
+                &state_bytes,
+            );
+            if plan == KvAdmission::FitsAfterDrain {
+                // Admitted on the pool-parked bytes: return them to HIP
+                // before the first allocation (the exact Q8 planes allocate
+                // straight from HIP and cannot reclaim the pool; the pooled
+                // F16 planes and the τ table could), then admit against what
+                // HIP reports with nothing parked.
+                gpu.drain_pool();
+                plan = match gpu.device_mem_info() {
+                    Ok((free, _)) => {
+                        plan_kv_admission(max_seq, free as u64, 0, reserve, &state_bytes)
                     }
-                }
-                return Err(format!(
-                    "inkling2: max_seq {max_seq} needs {} MiB of KV state, over the {} MiB free after weights less the {} MiB working reserve; this device admits max_seq <= {lo}",
-                    need >> 20,
-                    budget >> 20,
-                    reserve >> 20
-                ));
+                    Err(_) => KvAdmission::Fits,
+                };
+            }
+            if let KvAdmission::Refused(refusal) = plan {
+                return Err(refusal.message(max_seq));
             }
         }
         let mut k_cache = Vec::with_capacity(n_slot);
@@ -3060,6 +3164,175 @@ mod tests {
         assert_eq!(device_alloc_bytes(1 << 20), 1 << 20);
     }
 
+    /// Plan `max_seq` rows of `codec` on a card whose KV budget (HIP free
+    /// after the weights, less the working reserve) is `budget_mib`.
+    fn plan_on_budget(
+        cfg: &Inkling2Config,
+        codec: Inkling2KvCodec,
+        max_seq: usize,
+        budget_mib: u64,
+        parked: u64,
+    ) -> KvAdmission {
+        let reserve = state_reserve_bytes(cfg);
+        plan_kv_admission(
+            max_seq,
+            (budget_mib << 20) + reserve,
+            parked,
+            reserve,
+            |rows| kv_state_bytes(cfg, rows, codec),
+        )
+    }
+
+    #[test]
+    fn kv_admission_prices_what_hip_reports_after_the_weights() {
+        // gfx1100 24 GiB receipts (job j6749, `longctx_cap_hw`, request
+        // 1,048,576): the budget is what HIP reports free after the weights,
+        // less the working reserve. Packed weights (64m slabs) leave 8,979
+        // MiB, the unpacked layout of the lab arm (allocation registry on:
+        // one `hipMalloc` per tensor) leaves 3,567 MiB. The planner is
+        // layout-blind: it prices the memory that is left, so the lab arm is
+        // admitted at what it really has.
+        let cfg = Inkling2Config::from_metadata_json(crate::TEST_METADATA).unwrap();
+        assert_eq!(state_reserve_bytes(&cfg) >> 20, 1592);
+        for (codec, budget_mib, reachable) in [
+            (Inkling2KvCodec::F16, 8979u64, 278_528usize),
+            (Inkling2KvCodec::Q8, 8979, 530_070),
+            (Inkling2KvCodec::F16, 3567, 106_496),
+            (Inkling2KvCodec::Q8, 3567, 204_318),
+        ] {
+            let KvAdmission::Refused(r) =
+                plan_on_budget(&cfg, codec, crate::INKLING2_NATIVE_CONTEXT, budget_mib, 0)
+            else {
+                panic!("{codec:?} {budget_mib}: the native context must not fit");
+            };
+            assert_eq!(r.budget >> 20, budget_mib);
+            assert_eq!(r.reachable, reachable, "{codec:?} budget {budget_mib} MiB");
+            assert!(r
+                .message(crate::INKLING2_NATIVE_CONTEXT)
+                .ends_with(&format!("this device admits max_seq <= {reachable}")));
+            // The named rows are the boundary: they fit, one more does not,
+            // and the planner agrees on both.
+            let budget = r.budget;
+            assert!(kv_state_bytes(&cfg, reachable, codec) <= budget);
+            assert!(kv_state_bytes(&cfg, reachable + 1, codec) > budget);
+            assert_eq!(
+                plan_on_budget(&cfg, codec, reachable, budget_mib, 0),
+                KvAdmission::Fits
+            );
+            assert!(matches!(
+                plan_on_budget(&cfg, codec, reachable + 1, budget_mib, 0),
+                KvAdmission::Refused(_)
+            ));
+        }
+    }
+
+    #[test]
+    fn kv_admission_counts_parked_bytes_only_through_a_drain() {
+        // One byte per row of state, a 1,000,000 B working reserve.
+        let state = |rows: usize| rows as u64;
+        let reserve = 1_000_000u64;
+        let plan = |max_seq: usize, free: u64, parked: u64| {
+            plan_kv_admission(max_seq, free, parked, reserve, state)
+        };
+        // Fits what HIP reports: no drain, parked bytes irrelevant.
+        assert_eq!(plan(500_000, 1_500_000, 0), KvAdmission::Fits);
+        assert_eq!(plan(500_000, 1_500_000, 9_000_000), KvAdmission::Fits);
+        assert_eq!(plan(500_000, 1_500_001, 0), KvAdmission::Fits);
+        // One byte over HIP's free: admitted only on the parked bytes, so
+        // the caller must return them to HIP first.
+        assert_eq!(plan(500_001, 1_500_000, 1), KvAdmission::FitsAfterDrain);
+        assert_eq!(
+            plan(1_500_000, 1_500_000, 1_000_000),
+            KvAdmission::FitsAfterDrain
+        );
+        // After the drain nothing is parked and HIP reports the freed bytes:
+        // the same request is `Fits` when the drain returned them, and an
+        // explicit refusal when it did not.
+        assert_eq!(plan(1_500_000, 2_500_000, 0), KvAdmission::Fits);
+        assert_eq!(
+            plan(1_500_000, 1_500_000, 0),
+            KvAdmission::Refused(KvRefusal {
+                need: 1_500_000,
+                budget: 500_000,
+                reserve,
+                reachable: 500_000,
+            })
+        );
+        // A refusal names the credited budget (parked bytes included) and
+        // the rows that budget holds.
+        assert_eq!(
+            plan(2_000_000, 1_500_000, 400_000),
+            KvAdmission::Refused(KvRefusal {
+                need: 2_000_000,
+                budget: 900_000,
+                reserve,
+                reachable: 900_000,
+            })
+        );
+        // Free memory below the reserve admits no rows at all.
+        assert_eq!(
+            plan(10, 999_999, 0),
+            KvAdmission::Refused(KvRefusal {
+                need: 10,
+                budget: 0,
+                reserve,
+                reachable: 0,
+            })
+        );
+    }
+
+    #[test]
+    fn kv_admission_after_a_rolled_back_unpacked_load_needs_the_weights_returned() {
+        // The lab arm's retry: a refused load at the native context rolls its
+        // 13 GiB of unpacked weights back into the pool (19,069 MiB charged,
+        // all of it parked) and HIP reports only the unrelated remainder
+        // free. Admission on the parked bytes is not an admission: it asks
+        // for the drain, and refuses once the drain returned nothing.
+        let cfg = Inkling2Config::from_metadata_json(crate::TEST_METADATA).unwrap();
+        let reserve = state_reserve_bytes(&cfg);
+        let parked = 19_069u64 << 20;
+        for codec in [Inkling2KvCodec::F16, Inkling2KvCodec::Q8] {
+            let need = kv_state_bytes(&cfg, 106_496, codec);
+            let free = 1u64 << 30; // below the reserve: nothing fits unparked
+            let state = |rows: usize| kv_state_bytes(&cfg, rows, codec);
+            assert_eq!(
+                plan_kv_admission(106_496, free, parked, reserve, state),
+                KvAdmission::FitsAfterDrain,
+                "{codec:?}"
+            );
+            assert!(matches!(
+                plan_kv_admission(106_496, free, 0, reserve, state),
+                KvAdmission::Refused(_)
+            ));
+            assert_eq!(
+                plan_kv_admission(106_496, free + parked, 0, reserve, state),
+                KvAdmission::Fits,
+                "{codec:?} need {} MiB",
+                need >> 20
+            );
+        }
+    }
+
+    #[test]
+    fn unpacked_expert_tensors_cost_a_granule_each() {
+        // Why the registry-on (unpacked) load leaves 5.4 GiB less free than
+        // the packed one: every routed-expert tensor is its own `hipMalloc`,
+        // and ROCr charges one above 1 MiB in whole 2 MiB granules. Mini
+        // typed-XTS: gate_up `[2 * inter, n_embd]` qt44 (136 B per 256
+        // weights) and down `[n_embd, 1280]` qt44, 24 layers x 128 experts.
+        let cfg = Inkling2Config::from_metadata_json(crate::TEST_METADATA).unwrap();
+        let (_, phys) = crate::weights::xts_down_dims(&cfg);
+        let gate_up = 2 * cfg.inter * (cfg.n_embd / 256) * 136;
+        let down = cfg.n_embd * (phys / 256) * 136;
+        assert_eq!((gate_up, down), (2_820_096, 1_566_720));
+        let charge = hip_bridge::device_alloc_charge;
+        assert_eq!(charge(gate_up), 4 << 20);
+        assert_eq!(charge(down), 2 << 20);
+        let tensors = cfg.n_phys * cfg.n_experts;
+        let waste = tensors * ((charge(gate_up) - gate_up) + (charge(down) - down));
+        assert_eq!(waste, 5580 << 20);
+    }
+
     #[test]
     fn embed_row_slices_group_aligned_rows() {
         // Slicing proof with distinctive impulses: row 0 is zeros, row 1
@@ -3600,6 +3873,14 @@ mod xts_gpu_tests {
             );
             // tx drops here uncommitted and frees everything it held.
         }
+        // The rollback freed unpacked weights (no slab scope is open here):
+        // `free_tensor` parks them, so the rollback must have returned them
+        // to HIP (`LoadTx::drop`), not left them in the pool.
+        assert_eq!(
+            gpu.pool_parked_bytes(),
+            0,
+            "a rolled-back unpacked load left its weights parked in the pool"
+        );
         let t = gpu
             .alloc_tensor(&[16], DType::F32)
             .expect("device still usable");

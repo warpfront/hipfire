@@ -24,6 +24,15 @@
 //! also takes `INKLING2_NEEDLE_FILLER` (UTF-8 filler text) and
 //! `INKLING2_CAP_DECODE` (`S`, default 64).
 //!
+//! Lab layout: with the `lab` feature and `HIPFIRE_LAB_INKLING2_OWNED=1` the
+//! loader's lab prelude runs before `Gpu::init`, so the allocation registry
+//! records from the first allocation and weight-slab packing is off: every
+//! weight is its own `hipMalloc` and the card admits less context (the
+//! `cap: allocation registry enabled:` line says which layout ran). Without
+//! the opt-in the prelude is a no-op and the packed incumbent layout runs.
+//!
+//!   cargo test -p hipfire-arch-inkling2 --features lab --release --test longctx_cap_hw -- --ignored --nocapture --test-threads=1
+//!
 //!   cargo test -p hipfire-arch-inkling2 --release --test longctx_cap_hw -- --ignored --nocapture --test-threads=1
 
 use hipfire_arch_inkling2::arch_model::{Inkling2Bundle, Inkling2State};
@@ -49,6 +58,20 @@ fn free_mib(gpu: &Gpu) -> usize {
         .unwrap_or(0)
 }
 
+/// `Gpu::init` after the lab owned route's prelude, as the loader runs it: the
+/// allocation registry records from before the first allocation, which turns
+/// weight-slab packing off for this process. A no-op without the lab feature
+/// or without `HIPFIRE_LAB_INKLING2_OWNED=1`. Reports the layout it selected.
+fn init_gpu() -> Gpu {
+    #[cfg(feature = "lab")]
+    hipfire_arch_inkling2::decode_serve::lab_owned_prelude();
+    eprintln!(
+        "cap: allocation registry enabled: {}",
+        hip_bridge::registry::enabled()
+    );
+    Gpu::init().expect("gpu")
+}
+
 #[test]
 #[ignore = "needs the typed-XTS artifact on a gfx1201 / gfx1100 / gfx1151 card"]
 fn admission_boundary() {
@@ -59,7 +82,7 @@ fn admission_boundary() {
     let hfq = HfqFile::open(std::path::Path::new(&art)).expect("open artifact");
     let cfg = Inkling2Config::from_metadata_json(&hfq.metadata_json).expect("config");
     let weights = Inkling2Weights::load(&hfq, &cfg).expect("weights");
-    let mut gpu = Gpu::init().expect("gpu");
+    let mut gpu = init_gpu();
     let kv = Inkling2KvCodec::from_kv_mode(std::env::var("INKLING2_KV").ok().as_deref())
         .expect("INKLING2_KV");
     let free_init = free_mib(&gpu);
@@ -263,7 +286,7 @@ fn admitted_max_full_prompt() {
     let weights = Inkling2Weights::load(&hfq, &cfg).expect("weights");
     let kv = Inkling2KvCodec::from_kv_mode(std::env::var("INKLING2_KV").ok().as_deref())
         .expect("INKLING2_KV");
-    let mut gpu = Gpu::init().expect("gpu");
+    let mut gpu = init_gpu();
     let peaks = Peaks::start();
     let free_init = free_mib(&gpu);
     // Cold load at the request; a refusal names the reachable N, which is
