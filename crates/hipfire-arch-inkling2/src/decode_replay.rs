@@ -54,7 +54,7 @@ use crate::decode_step::{
     plan_decode_step, plan_decode_step_with, stage_decode_input, DecodeArena, DecodeStepKey,
     DecodeStepPlan,
 };
-use crate::gpu::{Inkling2GpuState, Inkling2GpuWeights};
+use crate::gpu::{DecodeHealth, Inkling2GpuState, Inkling2GpuWeights};
 use hip_bridge::memory_effects;
 use rdna_compute::replay::{ReplayBackendRequest, ReplayQuiescence, ReplayState};
 use rdna_compute::{Gpu, GpuTensor};
@@ -420,6 +420,17 @@ fn latch_after_stage_failure(gpu: &Gpu, gs: &mut Inkling2GpuState, why: &str) {
     match quiesce(gpu) {
         Ok(()) => gs.latch_decode_needs_reset(why),
         Err(e) => gs.latch_decode_quarantined(format!("{why}; join failed: {e}")),
+    }
+}
+
+/// The decode health a failed retained replay leaves, from R's own quiescence
+/// verdict. Only `Proven` (retirement observed) is recoverable by a reset;
+/// every unproven value (`Unknown`, which also carries `RetirementUnobserved`)
+/// is `Quarantined`. Exhaustive on purpose: a new variant must be classified.
+pub(crate) fn health_after_replay_failure(q: ReplayQuiescence) -> DecodeHealth {
+    match q {
+        ReplayQuiescence::Proven => DecodeHealth::NeedsReset,
+        ReplayQuiescence::Unknown => DecodeHealth::Quarantined,
     }
 }
 
@@ -1015,13 +1026,12 @@ impl DecodePm4 {
                     self.quarantined = true;
                 }
                 let msg = format!("inkling2 pm4: replay at pos {pos} failed ({q:?}): {e}");
-                // The state latches whatever R's `Quiescence` says (that
-                // classification is R's own and stays as it is): no second
-                // step may run on this prefix. Unknown: no HIP call at all.
-                if q == ReplayQuiescence::Unknown {
-                    gs.latch_decode_quarantined(msg.clone());
-                } else {
-                    latch_after_stage_failure(gpu, gs, &msg);
+                // The state latches from R's `Quiescence` (that classification
+                // is R's own and stays as it is): no second step may run on
+                // this prefix. Unproven: no HIP call at all.
+                match health_after_replay_failure(q) {
+                    DecodeHealth::Quarantined => gs.latch_decode_quarantined(msg.clone()),
+                    _ => latch_after_stage_failure(gpu, gs, &msg),
                 }
                 Err(msg)
             }
@@ -1270,4 +1280,41 @@ fn route_identity(key: &DecodeStepKey, layout: u64) -> String {
         key.bucket.hi,
         key.schedule.digest(),
     )
+}
+
+#[cfg(test)]
+mod health_mapping_tests {
+    use super::*;
+
+    /// `Proven` (the completion signal was observed; R's own wait-failure
+    /// classification, unchanged) stays a recoverable `NeedsReset`.
+    #[test]
+    fn a_proven_quiescence_latches_needs_reset() {
+        assert_eq!(
+            health_after_replay_failure(ReplayQuiescence::Proven),
+            DecodeHealth::NeedsReset
+        );
+    }
+
+    /// Every unproven quiescence latches `Quarantined`. R reports
+    /// `ReplayError::RetirementUnobserved` (queues inactivated, completion
+    /// signal never reached zero) as `Quiescence::Unknown`, which the
+    /// rdna-compute boundary carries as `ReplayQuiescence::Unknown`: that is the
+    /// value that reaches this mapping for both an unobserved wait failure and
+    /// an unobserved `quiesce()`.
+    #[test]
+    fn unknown_quiescence_including_retirement_unobserved_latches_quarantined() {
+        assert_eq!(
+            health_after_replay_failure(ReplayQuiescence::Unknown),
+            DecodeHealth::Quarantined
+        );
+        // The latch built from it is terminal and no reset clears it.
+        let mut gs = Inkling2GpuState::cpu_stub();
+        gs.latch_decode_quarantined(
+            "queues inactivated but the completion signal did not reach zero",
+        );
+        gs.latch_decode_needs_reset("late");
+        assert_eq!(gs.decode_health(), DecodeHealth::Quarantined);
+        assert!(gs.check_decode_health().is_err());
+    }
 }
