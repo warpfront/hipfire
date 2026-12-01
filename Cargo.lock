@@ -1409,6 +1409,7 @@ dependencies = [
  "hipfire-dispatch",
  "hipfire-runtime",
  "memmap2",
+ "railgun",
  "rayon",
  "rdna-compute",
  "safetensors",

@@ -1,0 +1,1620 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright (c) 2026 Kaden Schutt
+// hipfire — see LICENSE and NOTICE in the project root.
+
+//! M4b slice 3, packet A: the allocation ledger, G4 admission and the
+//! immutable submit of the whole-step owned decode program `O` (lab only).
+//!
+//! Types follow `M4B-S3-TYPES.md` (§1, §3–§6). Two deliberate omissions, both
+//! by ruling: nothing here names `DecodeHealth` (mapping a [`FailureRecord`]
+//! or a [`Declined`] to health is the hook's job, B1), and there is no
+//! `classify` (it returns a `DecodeHealth`; B1 owns it with the table).
+//!
+//! `prepare_owned` admits a program in this order, each step a typed decline
+//! with no stage:
+//!
+//! 1. the registry is recording (`hip_bridge::registry::enabled`);
+//! 2. the arch is exact gfx1100 and the process bound exactly one HIP device;
+//! 3. every mutable hazard interval of the program has a registry entry of
+//!    kind `Malloc` that equals the `hipMemGetAddressRange` probe; its
+//!    `(role, seq)` is the generation (ledger);
+//! 4. the G4 attach on a fresh table: published only on `Ok(4)` plus the
+//!    ledger above, both result layers inspected;
+//! 5. lowering to the owned queue.
+//!
+//! The grant stores the process-wide registry free counter. A step compares
+//! that one integer ([`grant_current`]); a mismatch means revalidate before
+//! stage ([`revalidate`]), at most once per free-counter value.
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use hip_bridge::registry::{self, AllocationKind, AllocationRole, LiveAllocation};
+use railgun::g4::{G4Attach, G4Backing};
+use railgun::kernel::KernelProgram;
+use railgun::plan::{plan, CacheTable, Pm4Plan, RowPolicy};
+use railgun::window::{NodeImage, Quiescence, WindowQueue};
+use railgun::Binding;
+use rdna_compute::railgun_window::RailgunWindowQueue;
+use rdna_compute::Gpu;
+
+use crate::decode_step::{finish_decode_step, stage_decode_input, DecodeArena, DecodeStepKey};
+use crate::gpu::{Inkling2GpuState, Inkling2GpuWeights};
+
+/// The decline reason text of a hazard resource no known owner holds.
+pub const UNOWNED: &str = "unowned hazard resource";
+
+/// Rows the pinned gfx1100 G4 table must back (`Ok(4)`).
+const G4_ROWS: usize = 4;
+
+// ---------------------------------------------------------------- phases
+
+/// Where the original token was when it failed. `PreStage` is returned only
+/// by `prepare_owned` / policy; `run_admitted` never reports it (its one
+/// defensive refusal of a stale grant is the single exception, see there).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Phase {
+    /// Before `stage_decode_input`.
+    PreStage,
+    /// `stage_decode_input` ran or began; the doorbell was never rung.
+    Staged,
+    /// A `submit_nowait` returned Ok (the queue was published), or the
+    /// failure is one that follows it (`wait`, D2H).
+    Published,
+}
+
+/// Which transport step failed (selects the row of the ch-1 table).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FailStep {
+    Refusal,
+    StageH2d,
+    Submit,
+    Wait,
+    Readback,
+    HipJoin,
+    Release,
+}
+
+// -------------------------------------------------------------- declines
+
+/// How long a decline lasts.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DeclineScope {
+    /// Bypass this call only. Nothing latched.
+    PerCall,
+    /// `(load_generation, recipe/codec, capacity, bucket)` sticky.
+    BucketSticky,
+    /// Whole load sticky, also across sessions.
+    LoadSticky,
+}
+
+/// Machine-readable decline reasons; enumerated, never parsed from text.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum DeclineReason {
+    NotQualifiedDevice,
+    MultipleHipDevices,
+    RegistryNotEnabled,
+    LedgerMissingEntry,
+    LedgerWrongKind(AllocationKind),
+    LedgerShortRange,
+    LedgerStaleGeneration,
+    PartialAttach,
+    G4InnerErr(String),
+    TraceNotFullyDependent,
+    UnadmittedBucket,
+    UnadmittedCodec,
+    TableDrift,
+    ReprepareDeclined,
+    Other(String),
+}
+
+/// What `prepare_owned` returns on the non-Ready, non-Fatal outcome.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Declined {
+    pub scope: DeclineScope,
+    pub reason: DeclineReason,
+}
+
+impl Declined {
+    fn load(reason: DeclineReason) -> Self {
+        Self {
+            scope: DeclineScope::LoadSticky,
+            reason,
+        }
+    }
+
+    fn bucket(reason: DeclineReason) -> Self {
+        Self {
+            scope: DeclineScope::BucketSticky,
+            reason,
+        }
+    }
+}
+
+/// Rows 4 and 5 of the taxonomy (hard error, terminal). Not routable.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NonRoutable {
+    Hard,
+    Terminal,
+}
+
+// ---------------------------------------------------------------- ledger
+
+/// Typed owner roles of the ledger (closed set for S3).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum OwnerRole {
+    KCache { visit: u8, head: u8 },
+    VCache { visit: u8, head: u8 },
+    Conv { visit: u8 },
+    Fa2Lse,
+    Fa2Oacc,
+    ArenaSlab,
+    LogitsRow,
+    ScratchSlot(u16),
+    TableRoot(u16),
+    TableTarget { table: u16, entry: u32 },
+    WeightsRoot,
+}
+
+/// One admitted interval of the owner ledger. Admitted only if the registry
+/// entry exists, `kind == AllocationKind::Malloc`, and it equals the
+/// `hipMemGetAddressRange` probe.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LedgerEntry {
+    pub owner: OwnerRole,
+    /// Logical span inside the parent allocation.
+    pub offset: u64,
+    pub bytes: u64,
+    /// Parent allocation as probed.
+    pub parent: Binding,
+    pub kind: AllocationKind,
+    pub role: AllocationRole,
+    /// `(role, seq)` is the generation.
+    pub seq: u64,
+    pub mutable: bool,
+}
+
+/// The stored grant. A step compares `free_count` to the live registry
+/// counter: ONE integer. Mismatch => revalidate BEFORE stage, not a decline.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct GrantStamp {
+    /// `hip_bridge::registry::free_count()` at admission.
+    pub free_count: u64,
+    /// Ledger generations at admission, one per entry, in ledger order.
+    pub generations: Vec<(AllocationRole, u64)>,
+    /// The one HIP device this process bound.
+    pub device_ordinal: i32,
+    /// Revalidations spent for this `free_count` value (at most 1).
+    pub revalidations: u8,
+}
+
+// ------------------------------------------------------------ environment
+
+/// Everything admission reads from the process and the device. The real
+/// implementation is [`GpuEnv`]; the CPU tests drive the same code through a
+/// mock, so each decline is exercised without a device.
+pub trait AdmitEnv {
+    /// Whether the allocation registry is recording.
+    fn registry_enabled(&self) -> bool;
+    /// HIP devices the process can bind (`hipGetDeviceCount`).
+    fn device_count(&self) -> Result<i32, String>;
+    /// The ordinal of the device this `Gpu` is bound to.
+    fn device_ordinal(&self) -> i32;
+    /// Exact gfx1100 (the only card the pinned G4 table covers).
+    fn is_gfx1100(&self) -> bool;
+    /// `hip_bridge::registry::live_allocations()`.
+    fn live(&self) -> Vec<LiveAllocation>;
+    /// `hip_bridge::registry::free_count()`.
+    fn free_count(&self) -> u64;
+    /// `hipMemGetAddressRange`.
+    fn probe(&self, addr: u64) -> Result<Binding, String>;
+    /// `Gpu::railgun_plan_with_pinned_g4`, both result layers.
+    #[allow(clippy::type_complexity)]
+    fn plan_g4(
+        &self,
+        program: &KernelProgram,
+        backing: &dyn Fn(&Binding) -> G4Backing,
+    ) -> Result<(Pm4Plan, Result<G4Attach, String>), String>;
+}
+
+/// [`AdmitEnv`] over a live `Gpu`.
+pub struct GpuEnv<'a>(pub &'a Gpu);
+
+impl AdmitEnv for GpuEnv<'_> {
+    fn registry_enabled(&self) -> bool {
+        registry::enabled()
+    }
+
+    fn device_count(&self) -> Result<i32, String> {
+        self.0
+            .hip
+            .device_count()
+            .map_err(|e| format!("hipGetDeviceCount: {e:?}"))
+    }
+
+    fn device_ordinal(&self) -> i32 {
+        self.0.device_id
+    }
+
+    fn is_gfx1100(&self) -> bool {
+        #[cfg(feature = "lab")]
+        if let Some(lab::AdmitFault::Arch(forced)) = lab::admit_fault() {
+            // Lab: a forced wrong arch (gate-7 negative, mechanism (a)): the qualification is asked about
+            // the forced name, the program and the device stay as they are.
+            return rdna_compute::arch_caps::ArchCaps::new(&forced, self.0.flags.clone())
+                .is_gfx1100();
+        }
+        self.0.arch_caps.is_gfx1100()
+    }
+
+    fn live(&self) -> Vec<LiveAllocation> {
+        registry::live_allocations()
+    }
+
+    fn free_count(&self) -> u64 {
+        registry::free_count()
+    }
+
+    fn probe(&self, addr: u64) -> Result<Binding, String> {
+        self.0.railgun_probe_allocation(addr)
+    }
+
+    fn plan_g4(
+        &self,
+        program: &KernelProgram,
+        backing: &dyn Fn(&Binding) -> G4Backing,
+    ) -> Result<(Pm4Plan, Result<G4Attach, String>), String> {
+        #[cfg(feature = "lab")]
+        if let Some(f) = lab::admit_fault() {
+            if let Some(r) = lab::plan_g4_with_fault(self.0, program, backing, &f) {
+                return r;
+            }
+        }
+        self.0.railgun_plan_with_pinned_g4(program, backing)
+    }
+}
+
+// -------------------------------------------------------------- admission
+
+/// The mutable hazard resources of `program`: every resource on a TierD edge
+/// or written by a node (the set `railgun::g4::plan_with_pinned_g4` decides
+/// its domain over).
+fn hazard_resources(program: &KernelProgram, table: &CacheTable) -> BTreeSet<usize> {
+    let tier_d = plan(program, table, RowPolicy::TierD);
+    let mut hazard: BTreeSet<usize> = tier_d
+        .boundaries
+        .iter()
+        .flat_map(|b| b.edges.iter().map(|e| e.resource as usize))
+        .collect();
+    for node in &program.nodes {
+        hazard.extend(
+            node.effects
+                .iter()
+                .filter(|e| e.writes())
+                .map(|e| e.resource.0 as usize),
+        );
+    }
+    hazard
+}
+
+/// Admit one hazard interval: registry entry exists, is `Malloc`, and equals
+/// the probe of the interval's base.
+fn admit_interval(
+    env: &dyn AdmitEnv,
+    live: &BTreeMap<u64, LiveAllocation>,
+    resource: usize,
+    binding: Binding,
+    owners: &[(u64, OwnerRole)],
+) -> Result<LedgerEntry, Declined> {
+    let probe = env.probe(binding.base).map_err(|e| {
+        Declined::load(DeclineReason::Other(format!(
+            "resource {resource}: allocation probe: {e}"
+        )))
+    })?;
+    let Some(entry) = live.get(&probe.base) else {
+        return Err(Declined::load(DeclineReason::LedgerMissingEntry));
+    };
+    if entry.kind != AllocationKind::Malloc {
+        return Err(Declined::load(DeclineReason::LedgerWrongKind(entry.kind)));
+    }
+    let end = binding.base.checked_add(binding.bytes);
+    let inside = binding.base >= probe.base
+        && end.is_some_and(|e| e <= probe.base.saturating_add(probe.bytes));
+    if entry.bytes as u64 != probe.bytes || !inside {
+        return Err(Declined::load(DeclineReason::LedgerShortRange));
+    }
+    // The owner is the role whose base lies inside this resource (a view of
+    // exactly that tensor), else the role whose allocation is its parent. A
+    // resource no known owner holds fails closed, never defaulting.
+    let in_binding = |base: u64| {
+        base >= binding.base && base < binding.base.saturating_add(binding.bytes.max(1))
+    };
+    let in_parent = |base: u64| base >= probe.base && base < probe.base.saturating_add(probe.bytes);
+    let owner = owners
+        .iter()
+        .find(|(b, _)| in_binding(*b))
+        .or_else(|| owners.iter().find(|(b, _)| in_parent(*b)))
+        .map(|&(_, role)| role)
+        .ok_or_else(|| Declined::load(DeclineReason::Other(UNOWNED.into())))?;
+    Ok(LedgerEntry {
+        owner,
+        offset: binding.base - probe.base,
+        bytes: binding.bytes,
+        parent: probe,
+        kind: entry.kind,
+        role: entry.role,
+        seq: entry.seq,
+        mutable: true,
+    })
+}
+
+/// The device/process half of admission (steps 1-2), shared by the first
+/// admission and every revalidation.
+fn admit_process(env: &dyn AdmitEnv) -> Result<i32, Declined> {
+    if !env.registry_enabled() {
+        return Err(Declined::load(DeclineReason::RegistryNotEnabled));
+    }
+    if !env.is_gfx1100() {
+        return Err(Declined::load(DeclineReason::NotQualifiedDevice));
+    }
+    match env.device_count() {
+        Ok(1) => Ok(env.device_ordinal()),
+        Ok(0) => Err(Declined::load(DeclineReason::NotQualifiedDevice)),
+        Ok(_) => Err(Declined::load(DeclineReason::MultipleHipDevices)),
+        Err(e) => Err(Declined::load(DeclineReason::Other(e))),
+    }
+}
+
+/// The ledger of `program`: one entry per mutable hazard resource, in
+/// resource order, owners from `owners` (by parent allocation).
+fn admit_ledger(
+    env: &dyn AdmitEnv,
+    program: &KernelProgram,
+    hazard: &BTreeSet<usize>,
+    owners: &[(u64, OwnerRole)],
+) -> Result<Vec<LedgerEntry>, Declined> {
+    let live: BTreeMap<u64, LiveAllocation> =
+        env.live().into_iter().map(|a| (a.base as u64, a)).collect();
+    let mut ledger = Vec::with_capacity(hazard.len());
+    for &r in hazard {
+        let Some(&binding) = program.resources.get(r) else {
+            return Err(Declined::load(DeclineReason::Other(format!(
+                "resource {r} has no binding"
+            ))));
+        };
+        ledger.push(admit_interval(env, &live, r, binding, owners)?);
+    }
+    Ok(ledger)
+}
+
+/// An admission with no queue: the plan, the ledger and the grant.
+#[derive(Debug)]
+pub struct Admission {
+    pub plan: Pm4Plan,
+    pub ledger: Vec<LedgerEntry>,
+    pub grant: GrantStamp,
+}
+
+/// Steps 1-4 of the module doc. Pure over `env`; stages nothing.
+pub fn admit(
+    env: &dyn AdmitEnv,
+    program: &KernelProgram,
+    owners: &[(u64, OwnerRole)],
+) -> Result<Admission, Declined> {
+    let device_ordinal = admit_process(env)?;
+    // Read the counter before the registry snapshot: a free that lands in
+    // between makes the grant stale, never silently current.
+    let free_count = env.free_count();
+    let table = CacheTable::for_arch(&program.arch)
+        .ok_or_else(|| Declined::load(DeclineReason::NotQualifiedDevice))?;
+    let hazard = hazard_resources(program, &table);
+    let ledger = admit_ledger(env, program, &hazard, owners)?;
+    let admitted: BTreeSet<(u64, u64)> = ledger
+        .iter()
+        .map(|e| (e.parent.base + e.offset, e.bytes))
+        .collect();
+    let backing = |b: &Binding| {
+        if admitted.contains(&(b.base, b.bytes)) {
+            G4Backing::HipMallocDeviceLocal
+        } else {
+            G4Backing::Other(format!(
+                "{:#x}+{} is not an admitted ledger interval",
+                b.base, b.bytes
+            ))
+        }
+    };
+    // Both layers: outer Err (no table / no live identity path at all) and
+    // the inner Result (the attach itself). A partial attach is discarded.
+    let (g4_plan, attach) = env
+        .plan_g4(program, &backing)
+        .map_err(|_| Declined::load(DeclineReason::NotQualifiedDevice))?;
+    let attach = attach.map_err(|e| {
+        // Per-load attach refusals are logged with their reason (STATUS gate 6).
+        eprintln!("[inkling2] owned G4 attach refused: {e}");
+        // A table that does not authenticate, or a live stack that is not the probe stack, is the load's
+        // condition (every bucket would refuse the same way): load-sticky.
+        if is_table_or_stack_drift(&e) {
+            return Declined::load(DeclineReason::TableDrift);
+        }
+        // Name the nodes on either side of the refused boundary (boundary `i` precedes node `i`).
+        let trace = e
+            .split("boundary ")
+            .nth(1)
+            .and_then(|r| r.split(|c: char| !c.is_ascii_digit()).next())
+            .and_then(|n| n.parse::<usize>().ok())
+            .filter(|&i| i >= 1 && i < program.nodes.len())
+            .map(|i| {
+                format!(
+                    "; nodes {}={} -> {}={}",
+                    i - 1,
+                    program.nodes[i - 1].symbol,
+                    i,
+                    program.nodes[i].symbol
+                )
+            })
+            .unwrap_or_default();
+        Declined::bucket(DeclineReason::G4InnerErr(format!("{e}{trace}")))
+    })?;
+    if attach.rows != G4_ROWS || attach.domain_resources != hazard.len() {
+        return Err(Declined::bucket(DeclineReason::PartialAttach));
+    }
+    if !g4_plan.is_single_segment(program.nodes.len()) {
+        return Err(Declined::bucket(DeclineReason::TraceNotFullyDependent));
+    }
+    let generations = ledger.iter().map(|e| (e.role, e.seq)).collect();
+    Ok(Admission {
+        plan: g4_plan,
+        ledger,
+        grant: GrantStamp {
+            free_count,
+            generations,
+            device_ordinal,
+            revalidations: 0,
+        },
+    })
+}
+
+/// Revalidation of a stale grant (the free counter moved): re-run steps 1-3
+/// against the stored ledger and compare generations. Allowed at most once
+/// per free-counter value: `attempted` is the value the last attempt (ok or
+/// not) was made for; a second attempt for it is `ReprepareDeclined`.
+/// On success the grant is current for the new value. A same-base entry with
+/// a different `(role, seq)` is `LedgerStaleGeneration`.
+pub fn revalidate_grant(
+    env: &dyn AdmitEnv,
+    program: &KernelProgram,
+    ledger: &[LedgerEntry],
+    grant: &mut GrantStamp,
+    attempted: &mut Option<u64>,
+) -> Result<(), Declined> {
+    let now = env.free_count();
+    if now == grant.free_count {
+        return Ok(());
+    }
+    if *attempted == Some(now) {
+        return Err(Declined::bucket(DeclineReason::ReprepareDeclined));
+    }
+    *attempted = Some(now);
+    let device_ordinal = admit_process(env)?;
+    if device_ordinal != grant.device_ordinal {
+        return Err(Declined::load(DeclineReason::NotQualifiedDevice));
+    }
+    let table = CacheTable::for_arch(&program.arch)
+        .ok_or_else(|| Declined::load(DeclineReason::NotQualifiedDevice))?;
+    let hazard = hazard_resources(program, &table);
+    // The stored ledger names each interval's owner by its base.
+    let owners: Vec<(u64, OwnerRole)> = ledger
+        .iter()
+        .map(|e| (e.parent.base + e.offset, e.owner))
+        .collect();
+    let fresh = admit_ledger(env, program, &hazard, &owners)?;
+    if fresh.len() != ledger.len() {
+        return Err(Declined::load(DeclineReason::LedgerMissingEntry));
+    }
+    for (new, old) in fresh.iter().zip(ledger) {
+        if new.parent != old.parent || new.offset != old.offset || new.bytes != old.bytes {
+            return Err(Declined::load(DeclineReason::LedgerShortRange));
+        }
+        if (new.role, new.seq) != (old.role, old.seq) {
+            return Err(Declined::load(DeclineReason::LedgerStaleGeneration));
+        }
+    }
+    grant.free_count = now;
+    grant.revalidations = 1;
+    Ok(())
+}
+
+// ------------------------------------------------------- prepare / grant
+
+/// Everything `prepare_owned` reads. Borrowed; no ownership transfer.
+pub struct OwnedBindings<'a> {
+    pub weights: &'a Inkling2GpuWeights,
+    pub arena: &'a mut DecodeArena,
+    pub state: &'a Inkling2GpuState,
+    /// Witnessed S1/S2 output; never a caller-supplied plan.
+    pub program: &'a KernelProgram,
+    /// Base of the order token allocation the program was sequenced with, if any.
+    pub order_token: Option<u64>,
+}
+
+/// A prepared, admitted program for ONE load/codec/bucket.
+pub struct AdmittedProgram {
+    key: DecodeStepKey,
+    plan: Pm4Plan,
+    queue: RailgunWindowQueue,
+    grant: GrantStamp,
+    ledger: Vec<LedgerEntry>,
+    program: KernelProgram,
+    images: Vec<Vec<u8>>,
+    grids: Vec<[u32; 3]>,
+    /// The free-counter value a revalidation was last attempted for.
+    attempted: Option<u64>,
+}
+
+impl AdmittedProgram {
+    pub fn key(&self) -> &DecodeStepKey {
+        &self.key
+    }
+
+    pub fn plan(&self) -> &Pm4Plan {
+        &self.plan
+    }
+
+    pub fn grant(&self) -> &GrantStamp {
+        &self.grant
+    }
+
+    pub fn ledger(&self) -> &[LedgerEntry] {
+        &self.ledger
+    }
+}
+
+/// Returned by `prepare_owned`.
+pub enum Prepared {
+    Ready(AdmittedProgram),
+    /// Authorizes alternative routing for the original token, once.
+    Declined(Declined),
+    /// Setup error with unknown work outstanding, or damaged state. The hook
+    /// (B1) maps it to health; this packet never builds it (nothing is
+    /// submitted before `run_admitted`).
+    Fatal {
+        reason: String,
+    },
+}
+
+/// The ledger owner of each device allocation the state, arena and weights
+/// name, as `(base address, role)`.
+fn owners_of(
+    gpu: &Gpu,
+    weights: &Inkling2GpuWeights,
+    arena: &DecodeArena,
+    state: &Inkling2GpuState,
+) -> Vec<(u64, OwnerRole)> {
+    let mut v: Vec<(u64, OwnerRole)> = Vec::new();
+    let ptr = |t: &rdna_compute::GpuTensor| t.buf.as_ptr() as u64;
+    for (visit, heads) in state.k_cache.iter().enumerate() {
+        for (head, t) in heads.iter().enumerate() {
+            v.push((
+                ptr(t),
+                OwnerRole::KCache {
+                    visit: visit as u8,
+                    head: head as u8,
+                },
+            ));
+        }
+    }
+    for (visit, heads) in state.v_cache.iter().enumerate() {
+        for (head, t) in heads.iter().enumerate() {
+            v.push((
+                ptr(t),
+                OwnerRole::VCache {
+                    visit: visit as u8,
+                    head: head as u8,
+                },
+            ));
+        }
+    }
+    for (visit, t) in state.conv.iter().enumerate() {
+        v.push((ptr(t), OwnerRole::Conv { visit: visit as u8 }));
+    }
+    v.push((ptr(&state.fa2_lse), OwnerRole::Fa2Lse));
+    v.push((ptr(&state.fa2_oacc), OwnerRole::Fa2Oacc));
+    v.push((arena.base_ptr() as u64, OwnerRole::ArenaSlab));
+    for (name, t) in arena.named_tensors() {
+        if name == "logits" {
+            v.push((ptr(t), OwnerRole::LogitsRow));
+        }
+    }
+    for (i, layer) in weights.layers.iter().enumerate() {
+        if let Some(x) = &layer.xts {
+            for t in [&x.gu_ptrs, &x.down_ptrs, &x.gu_awq_ptrs, &x.down_awq_ptrs] {
+                v.push((ptr(t), OwnerRole::TableRoot(i as u16)));
+            }
+        }
+    }
+    // The shared `Gpu::scratch` slots are the only off-slab scratch a decode
+    // program may write; each is named explicitly by its slot index.
+    for (i, (_, base, _)) in gpu.railgun_scratch_slots().into_iter().enumerate() {
+        v.push((base, OwnerRole::ScratchSlot(i as u16)));
+    }
+    v
+}
+
+/// Idle `P(p)` -> Prepared. No stage, no model body, no host commit, no
+/// cursor, KV, history or output change. Declines keep the prefix untouched.
+pub fn prepare_owned(gpu: &mut Gpu, key: &DecodeStepKey, bindings: OwnedBindings<'_>) -> Prepared {
+    if key.device.arch != gpu.arch || key.device.device_id != gpu.device_id {
+        return Prepared::Declined(Declined::load(DeclineReason::NotQualifiedDevice));
+    }
+    let program = bindings.program;
+    let mut owners = owners_of(gpu, bindings.weights, bindings.arena, bindings.state);
+    // The owned-only order token (see `owned_program::add_order_token`) is a one-slot scratch of this route.
+    if let Some(base) = bindings.order_token {
+        owners.push((base, OwnerRole::ScratchSlot(u16::MAX)));
+    }
+    let admission = match admit(&GpuEnv(gpu), program, &owners) {
+        Ok(a) => a,
+        Err(d) => return Prepared::Declined(d),
+    };
+    let mut images = Vec::with_capacity(program.nodes.len());
+    let mut grids = Vec::with_capacity(program.nodes.len());
+    let words = program.authored_words();
+    for (i, n) in program.nodes.iter().enumerate() {
+        let Some(seg) = n.segment_bytes else {
+            return Prepared::Declined(Declined::bucket(DeclineReason::Other(format!(
+                "node {i} {}: no certified kernarg segment",
+                n.symbol
+            ))));
+        };
+        match program.kernarg_image(i, seg as usize, &words) {
+            Ok(img) => images.push(img),
+            Err(e) => {
+                return Prepared::Declined(Declined::bucket(DeclineReason::Other(format!(
+                    "node {i} {}: kernarg image: {e}",
+                    n.symbol
+                ))))
+            }
+        }
+        grids.push(n.grid);
+    }
+    let mut ctx = match gpu.railgun_lowering_context() {
+        Ok(c) => c,
+        Err(e) => return Prepared::Declined(Declined::load(DeclineReason::Other(e))),
+    };
+    let queue = match gpu.lower_railgun_window(&mut ctx, program, &admission.plan) {
+        Ok(q) => q,
+        Err(e) => return Prepared::Declined(Declined::bucket(DeclineReason::Other(e))),
+    };
+    Prepared::Ready(AdmittedProgram {
+        key: key.clone(),
+        plan: admission.plan,
+        queue,
+        grant: admission.grant,
+        ledger: admission.ledger,
+        program: program.clone(),
+        images,
+        grids,
+        attempted: None,
+    })
+}
+
+/// Cheap per-step check: ONE integer compare of the grant's free counter
+/// against the live registry counter. `true` = go. `false` = call
+/// [`revalidate`] BEFORE stage; the mismatch alone never declines the step.
+pub fn grant_current(ready: &AdmittedProgram) -> bool {
+    ready.grant.free_count == registry::free_count()
+}
+
+/// Revalidate a stale grant before stage (at most once per free-counter
+/// value, else `ReprepareDeclined`, bucket-sticky). `Ok` leaves the grant
+/// current. The program and queue are unchanged: only the ledger and the
+/// process facts are re-proved.
+pub fn revalidate(gpu: &Gpu, ready: &mut AdmittedProgram) -> Result<(), Declined> {
+    revalidate_grant(
+        &GpuEnv(gpu),
+        &ready.program,
+        &ready.ledger,
+        &mut ready.grant,
+        &mut ready.attempted,
+    )
+}
+
+// ------------------------------------------------------------------ run
+
+/// Exactly the ch-9 set.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct OwnedCounters {
+    pub owned_steps: u64,
+    pub g4_admitted_steps: u64,
+    pub submits: u64,
+    pub retired: u64,
+    pub commits: u64,
+    pub fallback_tokens: u64,
+    pub sticky_hits: u64,
+    pub prepares: u64,
+}
+
+impl OwnedCounters {
+    /// Clean deciding cell: the first five equal AND `fallback_tokens == 0`.
+    pub fn is_clean(&self) -> bool {
+        self.owned_steps == self.g4_admitted_steps
+            && self.g4_admitted_steps == self.submits
+            && self.submits == self.retired
+            && self.retired == self.commits
+            && self.fallback_tokens == 0
+    }
+}
+
+/// The first failure of a token: where it was and which step failed. No
+/// health: mapping it through the ch-1 table is the hook's job (B1).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FailureRecord {
+    pub phase: Phase,
+    pub step: FailStep,
+    /// `Some` only for a `wait` failure: what the queue reported (the proof
+    /// is recorded, never consulted: every `wait` error is the same row).
+    pub quiescence: Option<Quiescence>,
+    pub reason: String,
+    /// The position being run when it failed (`p`).
+    pub position: u32,
+}
+
+/// Result of one admitted token.
+pub enum RunOutcome {
+    /// stage + submit_nowait + wait + finish_decode_step all succeeded; host
+    /// cursors committed exactly once; `private_logits` holds the row.
+    Committed,
+    /// There is no `Declined` variant.
+    Failed(FailureRecord),
+}
+
+fn failed(
+    phase: Phase,
+    step: FailStep,
+    quiescence: Option<Quiescence>,
+    reason: String,
+    position: u32,
+) -> RunOutcome {
+    RunOutcome::Failed(FailureRecord {
+        phase,
+        step,
+        quiescence,
+        reason,
+        position,
+    })
+}
+
+/// A failure that needs the explicit HIP device join (stage and readback):
+/// a join error replaces the step with `HipJoin`, keeping the phase.
+fn joined(gpu: &Gpu, phase: Phase, step: FailStep, reason: String, p: u32) -> RunOutcome {
+    match gpu.hip.device_synchronize() {
+        Ok(()) => failed(phase, step, None, reason, p),
+        Err(e) => failed(
+            phase,
+            FailStep::HipJoin,
+            None,
+            format!("{reason}; HIP join: {e:?}"),
+            p,
+        ),
+    }
+}
+
+/// ONE token. Sequence (fixed): `stage_decode_input` ->
+/// `WindowQueue::submit_nowait` -> `WindowQueue::wait` ->
+/// `finish_decode_step`. Never retried; never followed by another transport
+/// on the same `p`. Returns the phase and step of the first failure without
+/// interpreting health.
+///
+/// `arena` is `&mut` (the type sheet says `&`): `stage_decode_input` writes
+/// the arena's host record.
+///
+/// One defensive refusal, before anything is staged: a stale grant
+/// (`!grant_current`) is `Failed { PreStage, Refusal }`. The caller is
+/// contracted to revalidate first, so this fires only on a caller bug; it
+/// exists because a stale grant means the program's pointers may name freed
+/// memory the GPU would write.
+#[allow(clippy::too_many_arguments)]
+pub fn run_admitted(
+    gpu: &mut Gpu,
+    state: &mut Inkling2GpuState,
+    ready: &mut AdmittedProgram,
+    arena: &mut DecodeArena,
+    weights: &Inkling2GpuWeights,
+    token: u32,
+    p: u32,
+    private_logits: &mut Vec<f32>,
+) -> RunOutcome {
+    if !grant_current(ready) {
+        return failed(
+            Phase::PreStage,
+            FailStep::Refusal,
+            None,
+            "grant is stale: registry free counter moved".into(),
+            p,
+        );
+    }
+    #[cfg(feature = "lab")]
+    let fault = lab::take_run_fault(p);
+    if let Err(e) = stage_decode_input(gpu, weights, arena, token, p) {
+        return joined(gpu, Phase::Staged, FailStep::StageH2d, e, p);
+    }
+    #[cfg(feature = "lab")]
+    if fault == Some(lab::RunFault::Stage) {
+        return joined(
+            gpu,
+            Phase::Staged,
+            FailStep::StageH2d,
+            "lab host-fault seam: stage".into(),
+            p,
+        );
+    }
+    let nodes: Vec<NodeImage<'_>> = ready
+        .images
+        .iter()
+        .zip(&ready.grids)
+        .map(|(k, g)| NodeImage {
+            kernarg: k,
+            grid: *g,
+        })
+        .collect();
+    #[cfg(feature = "lab")]
+    if fault == Some(lab::RunFault::Submit) {
+        // The doorbell is never rung: nothing is published.
+        return failed(
+            Phase::Staged,
+            FailStep::Submit,
+            Some(Quiescence::Unknown),
+            "lab host-fault seam: submit".into(),
+            p,
+        );
+    }
+    // A submit error is sound evidence this attempt never published.
+    if let Err(f) = ready.queue.submit_nowait(&nodes, &[]) {
+        return failed(
+            Phase::Staged,
+            FailStep::Submit,
+            Some(f.quiescence),
+            f.message,
+            p,
+        );
+    }
+    // Any wait error is Published, whatever its Quiescence.
+    if let Err(f) = ready.queue.wait() {
+        return failed(
+            Phase::Published,
+            FailStep::Wait,
+            Some(f.quiescence),
+            f.message,
+            p,
+        );
+    }
+    #[cfg(feature = "lab")]
+    match fault {
+        // The real wait above retired the submission; the seam then reports it as a failed wait whose
+        // quiescence was proven by inactivation alone (the kept plant).
+        Some(lab::RunFault::Wait) => {
+            return failed(
+                Phase::Published,
+                FailStep::Wait,
+                Some(Quiescence::Proven),
+                "lab host-fault seam: wait".into(),
+                p,
+            );
+        }
+        Some(lab::RunFault::Readback) => {
+            return joined(
+                gpu,
+                Phase::Published,
+                FailStep::Readback,
+                "lab host-fault seam: readback".into(),
+                p,
+            );
+        }
+        _ => {}
+    }
+    if let Err(e) = finish_decode_step(gpu, state, arena, p as usize, private_logits) {
+        return joined(gpu, Phase::Published, FailStep::Readback, e, p);
+    }
+    RunOutcome::Committed
+}
+
+/// Whether a G4 attach refusal is the table not authenticating or the live stack not being the probe stack
+/// (the load-wide drift class), as opposed to a domain or trace refusal of one program.
+fn is_table_or_stack_drift(e: &str) -> bool {
+    e.starts_with("G4 table")
+        || e.starts_with("G4 signature")
+        || e.starts_with("allowed_signers")
+        || e.starts_with("not an SSHSIG")
+        || e.starts_with("invocation ")
+        || e.starts_with("pinned G4 table backs")
+        || e.starts_with("live G4 host identity")
+        || e.contains("live stack is not the G4 probe stack")
+        || e.contains("is not pinned")
+}
+
+/// Lab-only fault seams of the owned route (default empty, process-wide, set by the hardware tests only): the
+/// gate-7 negatives that need a forced condition. Every seam acts on the REAL code path: a forced arch name, a
+/// tampered or unpinned table fed to the real `railgun::g4::authenticate`, one forced field of the live stack
+/// handed to the real `railgun::g4::plan_with_pinned_g4`, and (mechanism (c)) a host fault at one step of one
+/// admitted token. Nothing here can be set without the `lab` feature.
+#[cfg(feature = "lab")]
+pub mod lab {
+    use super::*;
+    use railgun::g4::{authenticate, plan_with_pinned_g4, G4HostIdentity, G4_GFX1100_SHA256};
+    use std::sync::Mutex;
+
+    const TABLE: &[u8] =
+        include_bytes!("../../railgun/receipts/g4/gfx1100/cache-table.gfx1100.json");
+    const SIG: &str =
+        include_str!("../../railgun/receipts/g4/gfx1100/cache-table.gfx1100.json.sig");
+    const SIGNERS: &str = include_str!("../../railgun/receipts/g4/gfx1100/allowed_signers");
+    const INVOCATIONS: &[&[u8]] = &[
+        include_bytes!("../../railgun/receipts/g4/gfx1100/invocations/q-raw_vmem.raw_vmem.json"),
+        include_bytes!(
+            "../../railgun/receipts/g4/gfx1100/invocations/q-raw_smem-inter.raw_smem.json"
+        ),
+        include_bytes!(
+            "../../railgun/receipts/g4/gfx1100/invocations/q-raw_smem-vmem.raw_smem.json"
+        ),
+        include_bytes!("../../railgun/receipts/g4/gfx1100/invocations/q-war-waw-pw.war.json"),
+        include_bytes!("../../railgun/receipts/g4/gfx1100/invocations/q-war-waw-pw.waw.json"),
+        include_bytes!(
+            "../../railgun/receipts/g4/gfx1100/invocations/q-war-waw-pw.war_pre_writer.json"
+        ),
+    ];
+
+    /// One live-stack field forced before the real comparison.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub enum StackField {
+        Kernel,
+        RocmVersion,
+        KfdUniqueId,
+    }
+
+    /// An admission-time forced condition.
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    pub enum AdmitFault {
+        /// The arch name the qualification is asked about.
+        Arch(String),
+        /// One byte of the pinned table flipped, then the real `authenticate`.
+        TamperedTable,
+        /// The intact table against a pin that is not its digest, then the real `authenticate`.
+        UnpinnedTable,
+        /// One field of the live stack altered, then the real `plan_with_pinned_g4`.
+        StackDrift(StackField),
+    }
+
+    /// The step of one admitted token a host fault is injected at (mechanism (c)).
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub enum RunFault {
+        /// After the real stage H2D.
+        Stage,
+        /// Instead of `submit_nowait`: the doorbell is never rung.
+        Submit,
+        /// After the real `submit_nowait` and `wait` retired it: reported as a failed wait (quiescence
+        /// `Proven` by inactivation alone).
+        Wait,
+        /// After the real wait, instead of the readback + commit.
+        Readback,
+    }
+
+    /// The admitted set of the owned route a lab run narrows (production: both KV codecs, every bucket whose
+    /// census is approved). `None` fields admit everything.
+    #[derive(Clone, Debug, Default, PartialEq, Eq)]
+    pub struct AdmittedSet {
+        /// `Some(f16)`: only this codec is admitted (`UnadmittedCodec` otherwise).
+        pub codec_f16_only: Option<bool>,
+        /// `Some(list)`: only these `(lo, hi)` buckets are admitted (`UnadmittedBucket` otherwise).
+        pub buckets: Option<Vec<(u32, u32)>>,
+    }
+
+    #[derive(Default)]
+    struct Seams {
+        admit: Option<AdmitFault>,
+        run: Option<(RunFault, u32)>,
+        admitted: AdmittedSet,
+        prepare_error: bool,
+    }
+
+    static SEAMS: Mutex<Seams> = Mutex::new(Seams {
+        admit: None,
+        run: None,
+        admitted: AdmittedSet {
+            codec_f16_only: None,
+            buckets: None,
+        },
+        prepare_error: false,
+    });
+
+    fn seams() -> std::sync::MutexGuard<'static, Seams> {
+        SEAMS.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Narrow the admitted set (gate-7 "unadmitted codec / bucket").
+    pub fn set_admitted(a: AdmittedSet) {
+        seams().admitted = a;
+    }
+
+    pub fn admitted_set() -> AdmittedSet {
+        seams().admitted.clone()
+    }
+
+    /// Force the owned prepare to fail with an error (gate-7 "owned prepare error"), before any stage.
+    pub fn set_prepare_error(on: bool) {
+        seams().prepare_error = on;
+    }
+
+    pub fn prepare_error() -> bool {
+        seams().prepare_error
+    }
+
+    /// Force (or clear) the admission-time condition.
+    pub fn set_admit_fault(f: Option<AdmitFault>) {
+        seams().admit = f;
+    }
+
+    pub fn admit_fault() -> Option<AdmitFault> {
+        seams().admit.clone()
+    }
+
+    /// Plant a one-shot host fault at `step` of the admitted token at position `pos`.
+    pub fn plant_run_fault(step: RunFault, pos: u32) {
+        seams().run = Some((step, pos));
+    }
+
+    /// Consume the planted fault if it is for `pos`.
+    pub(super) fn take_run_fault(pos: u32) -> Option<RunFault> {
+        let mut s = seams();
+        match s.run {
+            Some((f, at)) if at == pos => {
+                s.run = None;
+                Some(f)
+            }
+            _ => None,
+        }
+    }
+
+    pub fn clear() {
+        *seams() = Seams::default();
+    }
+
+    /// The real `authenticate` over the pinned bytes with the forced tamper / pin applied. `Err` is the real
+    /// refusal.
+    pub fn authenticate_forced(f: &AdmitFault) -> Result<(), String> {
+        let (bytes, pin) = match f {
+            AdmitFault::TamperedTable => {
+                let mut b = TABLE.to_vec();
+                let mid = b.len() / 2;
+                b[mid] ^= 1;
+                (b, G4_GFX1100_SHA256.to_owned())
+            }
+            AdmitFault::UnpinnedTable => (TABLE.to_vec(), "0".repeat(64)),
+            _ => return Err("not a table fault".into()),
+        };
+        authenticate(&bytes, &pin, SIG, SIGNERS, INVOCATIONS).map(|_| ())
+    }
+
+    /// `Some` when the fault replaces the pinned planning path (`None`: nothing forced for it).
+    #[allow(clippy::type_complexity)]
+    pub fn plan_g4_with_fault(
+        gpu: &Gpu,
+        program: &KernelProgram,
+        backing: &dyn Fn(&Binding) -> G4Backing,
+        f: &AdmitFault,
+    ) -> Option<Result<(Pm4Plan, Result<G4Attach, String>), String>> {
+        let table = match CacheTable::for_arch(&program.arch) {
+            Some(t) => t,
+            None => return Some(Err(format!("no cache table for {}", program.arch))),
+        };
+        match f {
+            AdmitFault::Arch(_) => None,
+            AdmitFault::TamperedTable | AdmitFault::UnpinnedTable => {
+                let strict = plan(program, &table, RowPolicy::UnreceiptedSystem);
+                match authenticate_forced(f) {
+                    Err(e) => Some(Ok((strict, Err(e)))),
+                    Ok(()) => panic!("lab seam: a tampered or unpinned G4 table authenticated"),
+                }
+            }
+            AdmitFault::StackDrift(field) => {
+                let host = gpu
+                    .railgun_device_pci_address()
+                    .and_then(|bus| G4HostIdentity::read_live(&gpu.arch, &bus));
+                let mut host = match host {
+                    Ok(h) => h,
+                    Err(e) => return Some(Err(format!("live G4 host identity: {e}"))),
+                };
+                match field {
+                    StackField::Kernel => host.kernel.push_str("-forced-drift"),
+                    StackField::RocmVersion => host.rocm_version.push_str("-forced-drift"),
+                    StackField::KfdUniqueId => host.kfd_unique_id.push_str("0"),
+                }
+                Some(Ok(plan_with_pinned_g4(program, &table, &host, backing)))
+            }
+        }
+    }
+}
+
+// ----------------------------------------------------------------- tests
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use railgun::kernel::{Arg, KernelNode};
+    use railgun::kernel::{Lowering, MemClass, ReadCache, RegionEffect};
+    use railgun::ResourceId;
+    use std::cell::{Cell, RefCell};
+
+    const BASE: u64 = 0x1_0000_0000;
+    const SIZE: u64 = 0x10_0000;
+
+    fn node(symbol: &str, effects: Vec<(u32, MemClass)>) -> KernelNode {
+        KernelNode {
+            symbol: symbol.into(),
+            kref: None,
+            grid: [1, 1, 1],
+            block: [64, 1, 1],
+            dynamic_lds: 0,
+            explicit_bytes: 16,
+            segment_bytes: Some(16),
+            args: Vec::<(u32, Arg)>::new(),
+            hidden: Vec::new(),
+            effects: effects
+                .into_iter()
+                .enumerate()
+                .map(|(i, (r, c))| RegionEffect {
+                    arg_offset: 8 * i as u32,
+                    resource: ResourceId(r),
+                    classes: vec![c],
+                })
+                .collect(),
+            atomic_ops: Vec::new(),
+            read_cache: ReadCache::NotRead,
+            lowering: Lowering::Pm4,
+            indexed: None,
+            table: None,
+            guard: None,
+            arena: None,
+        }
+    }
+
+    /// The slice-0b shape in miniature: node 0 writes r0, node 1 reads r0 and
+    /// writes r1 (a RAW edge), so both resources are mutable hazards.
+    fn fixture() -> KernelProgram {
+        KernelProgram {
+            arch: "gfx1100".into(),
+            resources: vec![
+                Binding {
+                    base: BASE,
+                    bytes: SIZE,
+                },
+                Binding {
+                    base: BASE + SIZE,
+                    bytes: SIZE,
+                },
+            ],
+            words: Vec::new(),
+            nodes: vec![
+                node("w", vec![(0, MemClass::VmemStore)]),
+                node(
+                    "rw",
+                    vec![(0, MemClass::VmemLoad), (1, MemClass::VmemStore)],
+                ),
+            ],
+            conditionals: Vec::new(),
+            kinds: Default::default(),
+            groups: Vec::new(),
+        }
+    }
+
+    struct Mock {
+        enabled: bool,
+        gfx1100: bool,
+        devices: Result<i32, String>,
+        live: RefCell<Vec<LiveAllocation>>,
+        probes: RefCell<BTreeMap<u64, Binding>>,
+        free: Cell<u64>,
+        attach: RefCell<Result<(Pm4Plan, Result<G4Attach, String>), String>>,
+        planned: Cell<u32>,
+    }
+
+    fn alloc(base: u64, bytes: u64, kind: AllocationKind, seq: u64) -> LiveAllocation {
+        LiveAllocation {
+            base: base as usize,
+            bytes: bytes as usize,
+            kind,
+            role: AllocationRole::State,
+            seq,
+        }
+    }
+
+    fn attach_ok(rows: usize, domain: usize) -> Result<G4Attach, String> {
+        Ok(G4Attach {
+            table_sha256: String::new(),
+            signer: String::new(),
+            rows,
+            host: Default::default(),
+            evidence: Vec::new(),
+            rung_dwords: Default::default(),
+            domain_resources: domain,
+        })
+    }
+
+    fn strict_plan(p: &KernelProgram) -> Pm4Plan {
+        plan(
+            p,
+            &CacheTable::for_arch("gfx1100").unwrap(),
+            RowPolicy::UnreceiptedSystem,
+        )
+    }
+
+    fn mock() -> Mock {
+        let prog = fixture();
+        Mock {
+            enabled: true,
+            gfx1100: true,
+            devices: Ok(1),
+            live: RefCell::new(vec![
+                alloc(BASE, SIZE, AllocationKind::Malloc, 7),
+                alloc(BASE + SIZE, SIZE, AllocationKind::Malloc, 8),
+            ]),
+            probes: RefCell::new(BTreeMap::from([
+                (
+                    BASE,
+                    Binding {
+                        base: BASE,
+                        bytes: SIZE,
+                    },
+                ),
+                (
+                    BASE + SIZE,
+                    Binding {
+                        base: BASE + SIZE,
+                        bytes: SIZE,
+                    },
+                ),
+            ])),
+            free: Cell::new(3),
+            attach: RefCell::new(Ok((strict_plan(&prog), attach_ok(4, 2)))),
+            planned: Cell::new(0),
+        }
+    }
+
+    impl AdmitEnv for Mock {
+        fn registry_enabled(&self) -> bool {
+            self.enabled
+        }
+        fn device_count(&self) -> Result<i32, String> {
+            self.devices.clone()
+        }
+        fn device_ordinal(&self) -> i32 {
+            0
+        }
+        fn is_gfx1100(&self) -> bool {
+            self.gfx1100
+        }
+        fn live(&self) -> Vec<LiveAllocation> {
+            self.live.borrow().clone()
+        }
+        fn free_count(&self) -> u64 {
+            self.free.get()
+        }
+        fn probe(&self, addr: u64) -> Result<Binding, String> {
+            self.probes
+                .borrow()
+                .get(&addr)
+                .copied()
+                .ok_or_else(|| format!("no allocation at {addr:#x}"))
+        }
+        fn plan_g4(
+            &self,
+            _program: &KernelProgram,
+            backing: &dyn Fn(&Binding) -> G4Backing,
+        ) -> Result<(Pm4Plan, Result<G4Attach, String>), String> {
+            self.planned.set(self.planned.get() + 1);
+            // The real planner asks `backing` of every hazard resource.
+            for b in &fixture().resources {
+                assert_eq!(backing(b), G4Backing::HipMallocDeviceLocal);
+            }
+            self.attach.borrow().clone()
+        }
+    }
+
+    /// Real-shaped owners: a K plane for r0, the decode arena slab holding r1.
+    fn owners() -> Vec<(u64, OwnerRole)> {
+        vec![
+            (BASE, OwnerRole::KCache { visit: 3, head: 1 }),
+            (BASE + SIZE, OwnerRole::ArenaSlab),
+        ]
+    }
+
+    fn declined(m: &Mock) -> Declined {
+        admit(m, &fixture(), &owners()).expect_err("must decline")
+    }
+
+    #[test]
+    fn admit_accepts_the_fixture_and_records_generations() {
+        let m = mock();
+        let a = admit(&m, &fixture(), &owners()).expect("admitted");
+        assert_eq!(a.ledger.len(), 2);
+        assert!(a
+            .ledger
+            .iter()
+            .all(|e| e.kind == AllocationKind::Malloc && e.mutable));
+        assert_eq!(
+            a.grant.generations,
+            vec![(AllocationRole::State, 7), (AllocationRole::State, 8)]
+        );
+        assert_eq!(a.grant.free_count, 3);
+        assert_eq!(m.planned.get(), 1);
+    }
+
+    #[test]
+    fn admit_declines_missing_registry_entry() {
+        let m = mock();
+        m.live.borrow_mut().remove(1);
+        assert_eq!(
+            declined(&m),
+            Declined {
+                scope: DeclineScope::LoadSticky,
+                reason: DeclineReason::LedgerMissingEntry
+            }
+        );
+        assert_eq!(m.planned.get(), 0, "no plan, hence no stage");
+        let m = Mock {
+            enabled: false,
+            ..mock()
+        };
+        assert_eq!(declined(&m).reason, DeclineReason::RegistryNotEnabled);
+    }
+
+    #[test]
+    fn admit_declines_wrong_kind() {
+        for kind in [
+            AllocationKind::Signal,
+            AllocationKind::FineGrained,
+            AllocationKind::VmmChunk,
+        ] {
+            let m = mock();
+            m.live.borrow_mut()[0].kind = kind;
+            assert_eq!(declined(&m).reason, DeclineReason::LedgerWrongKind(kind));
+            assert_eq!(m.planned.get(), 0);
+        }
+    }
+
+    #[test]
+    fn admit_declines_short_range() {
+        let m = mock();
+        // The registry entry is shorter than the allocation the probe reports.
+        m.live.borrow_mut()[0].bytes = (SIZE / 2) as usize;
+        assert_eq!(declined(&m).reason, DeclineReason::LedgerShortRange);
+        // The interval runs past the probed allocation.
+        let m = mock();
+        m.probes.borrow_mut().insert(
+            BASE,
+            Binding {
+                base: BASE,
+                bytes: SIZE / 2,
+            },
+        );
+        m.live.borrow_mut()[0].bytes = (SIZE / 2) as usize;
+        assert_eq!(declined(&m).reason, DeclineReason::LedgerShortRange);
+        assert_eq!(m.planned.get(), 0);
+    }
+
+    #[test]
+    fn admit_declines_stale_generation() {
+        let m = mock();
+        let a = admit(&m, &fixture(), &owners()).expect("admitted");
+        // The allocation at the same base was freed and re-made: newer seq.
+        m.live.borrow_mut()[0].seq = 99;
+        m.free.set(4);
+        let (mut grant, mut attempted) = (a.grant.clone(), None);
+        let d = revalidate_grant(&m, &fixture(), &a.ledger, &mut grant, &mut attempted)
+            .expect_err("stale");
+        assert_eq!(d.reason, DeclineReason::LedgerStaleGeneration);
+        assert_eq!(grant.free_count, 3, "a declined grant is not renewed");
+    }
+
+    #[test]
+    fn admit_declines_two_bound_devices() {
+        let m = Mock {
+            devices: Ok(2),
+            ..mock()
+        };
+        assert_eq!(
+            declined(&m),
+            Declined {
+                scope: DeclineScope::LoadSticky,
+                reason: DeclineReason::MultipleHipDevices
+            }
+        );
+        assert_eq!(m.planned.get(), 0);
+        let m = Mock {
+            gfx1100: false,
+            ..mock()
+        };
+        assert_eq!(declined(&m).reason, DeclineReason::NotQualifiedDevice);
+    }
+
+    #[test]
+    fn admit_declines_partial_attach() {
+        let prog = fixture();
+        for (rows, domain) in [(3, 2), (4, 1)] {
+            let m = mock();
+            *m.attach.borrow_mut() = Ok((strict_plan(&prog), attach_ok(rows, domain)));
+            assert_eq!(declined(&m).reason, DeclineReason::PartialAttach);
+        }
+    }
+
+    #[test]
+    fn admit_declines_g4_inner_err() {
+        let prog = fixture();
+        let m = mock();
+        *m.attach.borrow_mut() = Ok((strict_plan(&prog), Err("live stack differs".into())));
+        assert_eq!(
+            declined(&m).reason,
+            DeclineReason::G4InnerErr("live stack differs".into())
+        );
+        // Outer Err is the other layer.
+        let m = mock();
+        *m.attach.borrow_mut() = Err("no cache table".into());
+        assert_eq!(declined(&m).reason, DeclineReason::NotQualifiedDevice);
+    }
+
+    #[test]
+    fn grant_revalidates_on_free_count_change() {
+        let m = mock();
+        let a = admit(&m, &fixture(), &owners()).expect("admitted");
+        let (mut grant, mut attempted) = (a.grant.clone(), None);
+        // Unchanged counter: one integer compare, nothing to do.
+        revalidate_grant(&m, &fixture(), &a.ledger, &mut grant, &mut attempted).unwrap();
+        assert_eq!(attempted, None);
+        // A free elsewhere: revalidate, not decline.
+        m.free.set(4);
+        revalidate_grant(&m, &fixture(), &a.ledger, &mut grant, &mut attempted).unwrap();
+        assert_eq!(grant.free_count, 4);
+        assert_eq!(grant.revalidations, 1);
+        // The next change is a new value: allowed again.
+        m.free.set(5);
+        revalidate_grant(&m, &fixture(), &a.ledger, &mut grant, &mut attempted).unwrap();
+        assert_eq!(grant.free_count, 5);
+        // A failed attempt at 6, then a second attempt at the SAME value.
+        m.free.set(6);
+        m.live.borrow_mut().remove(0);
+        let first = revalidate_grant(&m, &fixture(), &a.ledger, &mut grant, &mut attempted)
+            .expect_err("entry gone");
+        assert_eq!(first.reason, DeclineReason::LedgerMissingEntry);
+        let second = revalidate_grant(&m, &fixture(), &a.ledger, &mut grant, &mut attempted)
+            .expect_err("second at the same value");
+        assert_eq!(
+            second,
+            Declined {
+                scope: DeclineScope::BucketSticky,
+                reason: DeclineReason::ReprepareDeclined
+            }
+        );
+    }
+
+    #[test]
+    fn counters_clean_cell() {
+        let mut c = OwnedCounters {
+            owned_steps: 2,
+            g4_admitted_steps: 2,
+            submits: 2,
+            retired: 2,
+            commits: 2,
+            ..Default::default()
+        };
+        assert!(c.is_clean());
+        c.fallback_tokens = 1;
+        assert!(!c.is_clean());
+    }
+
+    #[test]
+    fn every_resource_maps_to_its_expected_owner_role() {
+        let m = mock();
+        let a = admit(&m, &fixture(), &owners()).expect("admitted");
+        assert_eq!(
+            a.ledger.iter().map(|e| e.owner).collect::<Vec<_>>(),
+            vec![
+                OwnerRole::KCache { visit: 3, head: 1 },
+                OwnerRole::ArenaSlab
+            ]
+        );
+        // A view inside the slab with its own owner (the logits row) wins
+        // over the slab; an explicitly named scratch slot maps by index.
+        let mut o = owners();
+        o[1] = (BASE + SIZE + 0x100, OwnerRole::LogitsRow);
+        let a = admit(&m, &fixture(), &o).expect("admitted");
+        assert_eq!(a.ledger[1].owner, OwnerRole::LogitsRow);
+        let o = vec![
+            (BASE, OwnerRole::Conv { visit: 7 }),
+            (BASE + SIZE, OwnerRole::ScratchSlot(2)),
+        ];
+        let a = admit(&m, &fixture(), &o).expect("admitted");
+        assert_eq!(
+            a.ledger.iter().map(|e| e.owner).collect::<Vec<_>>(),
+            vec![OwnerRole::Conv { visit: 7 }, OwnerRole::ScratchSlot(2)]
+        );
+    }
+
+    #[test]
+    fn admit_declines_unowned_hazard_resource() {
+        let m = mock();
+        // A foreign pointer: no known owner lies in r1's allocation.
+        let o = vec![
+            (BASE, OwnerRole::KCache { visit: 3, head: 1 }),
+            (0xdead_0000, OwnerRole::ArenaSlab),
+        ];
+        assert_eq!(
+            admit(&m, &fixture(), &o).expect_err("unowned"),
+            Declined {
+                scope: DeclineScope::LoadSticky,
+                reason: DeclineReason::Other(UNOWNED.into())
+            }
+        );
+        assert_eq!(
+            m.planned.get(),
+            0,
+            "declined before any plan, hence no stage"
+        );
+        assert!(admit(&m, &fixture(), &[]).is_err());
+    }
+
+    #[test]
+    fn admit_declines_table_and_stack_drift_load_sticky() {
+        let prog = fixture();
+        for e in [
+            "G4 table sha256 00 is not the pin 11",
+            "G4 table signature does not verify",
+            "live stack is not the G4 probe stack: kernel: a != b",
+            "live G4 host identity: no ROCm version file under /opt/rocm",
+            "merged_from invocation 00 is not pinned",
+        ] {
+            let m = mock();
+            *m.attach.borrow_mut() = Ok((strict_plan(&prog), Err(e.into())));
+            assert_eq!(
+                declined(&m),
+                Declined {
+                    scope: DeclineScope::LoadSticky,
+                    reason: DeclineReason::TableDrift
+                },
+                "{e}"
+            );
+            assert_eq!(m.planned.get(), 1);
+        }
+        // A domain or trace refusal of one program stays bucket-sticky.
+        for e in [
+            "resource 3 (0x1000+16) is outside the G4 domain: host",
+            "G4 attach refused: boundary 10 differs from the TierD plan",
+        ] {
+            let m = mock();
+            *m.attach.borrow_mut() = Ok((strict_plan(&prog), Err(e.into())));
+            assert_eq!(declined(&m).scope, DeclineScope::BucketSticky, "{e}");
+        }
+    }
+
+    #[cfg(feature = "lab")]
+    #[test]
+    fn lab_tampered_and_unpinned_tables_are_refused_by_the_real_authenticate() {
+        // Control: the intact table authenticates.
+        railgun::g4::pinned_gfx1100().expect("the pinned table authenticates");
+        for f in [
+            lab::AdmitFault::TamperedTable,
+            lab::AdmitFault::UnpinnedTable,
+        ] {
+            let e = lab::authenticate_forced(&f).expect_err("must refuse");
+            assert!(is_table_or_stack_drift(&e), "{f:?}: {e}");
+        }
+    }
+
+    #[cfg(feature = "lab")]
+    #[test]
+    fn lab_run_fault_is_one_shot_and_position_exact() {
+        lab::clear();
+        lab::plant_run_fault(lab::RunFault::Wait, 7);
+        assert_eq!(lab::take_run_fault(6), None);
+        assert_eq!(lab::take_run_fault(7), Some(lab::RunFault::Wait));
+        assert_eq!(lab::take_run_fault(7), None);
+        lab::clear();
+    }
+}
