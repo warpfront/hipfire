@@ -37,7 +37,10 @@ use railgun::kernel::NodeFacts;
 use crate::arch_caps::ArchCaps;
 use crate::dispatch::{Gpu, GpuTensor, ReplayLaunchBindings};
 use crate::inkling2_attention::{
+    INKLING2_ATTN_FA2_PARTIAL_POS_FLAT_GFX1201, INKLING2_ATTN_FA2_PARTIAL_POS_FLAT_GFX1201_Q8,
     INKLING2_ATTN_FA2_PARTIAL_POS_OWN_GFX11, INKLING2_ATTN_FA2_PARTIAL_POS_OWN_GFX11_Q8,
+    INKLING2_ATTN_FA2_POS_FLAT_GFX1201_HIP_SRC, INKLING2_ATTN_FA2_POS_FLAT_GFX1201_MODULE,
+    INKLING2_ATTN_FA2_POS_FLAT_GFX1201_Q8_HIP_SRC, INKLING2_ATTN_FA2_POS_FLAT_GFX1201_Q8_MODULE,
     INKLING2_ATTN_FA2_POS_OWN_GFX11_HIP_SRC, INKLING2_ATTN_FA2_POS_OWN_GFX11_MODULE,
     INKLING2_ATTN_FA2_POS_OWN_GFX11_Q8_HIP_SRC, INKLING2_ATTN_FA2_POS_OWN_GFX11_Q8_MODULE,
 };
@@ -218,10 +221,15 @@ impl OwnedSubstSet {
 
     /// The seams the exact-gfx1201 (R9700) owned program substitutes. The R9 tag bit marks the set as the
     /// R9700's, so [`OwnedArch::admit_scope`] refuses it on any other card and refuses [`Self::M4B`] and
-    /// [`Self::HALO`] on this one. Only the route-row pair (admitted on gfx1201 by `railgun-cert`) is a seam
-    /// today; each closed family adds its seam here and its object to [`R9_PINNED_OBJECTS`] /
+    /// [`Self::HALO`] on this one. The route-row pair (admitted on gfx1201 by `railgun-cert`) and the flat FA2
+    /// partial are the seams today; each closed family adds its seam here and its object to [`R9_PINNED_OBJECTS`] /
     /// [`R9_HIPCC_OBJECTS`]. The expert seam stays out: gfx1201 binds the M1 twin as its product default.
-    pub const R9: Self = Self(R9_TAG | (1 << Subst::RouteRow as u8) | (1 << Subst::Mix as u8));
+    pub const R9: Self = Self(
+        R9_TAG
+            | (1 << Subst::RouteRow as u8)
+            | (1 << Subst::Mix as u8)
+            | (1 << Subst::AttnPartial as u8),
+    );
 
     fn bit(s: Subst) -> u16 {
         1 << (s as u8)
@@ -449,8 +457,19 @@ pub const R9_PINNED_OBJECTS: &[&obj::PinnedObject] = &[];
 
 /// hipcc objects the exact-gfx1201 scope loads before collection. Hook: a work item that closes a family with
 /// a hipcc object (flat FA2 partial, own post, flat hi/lo, flat segs, the fused route row) adds its
-/// [`HipccObject`] here and its seam to [`OwnedSubstSet::R9`]. Today: the owned route-row pair.
+/// [`HipccObject`] here and its seam to [`OwnedSubstSet::R9`]. Today: the flat FA2 partials (F16 and Q8)
+/// and the owned route-row pair.
 pub const R9_HIPCC_OBJECTS: &[HipccObject] = &[
+    HipccObject {
+        module: INKLING2_ATTN_FA2_POS_FLAT_GFX1201_MODULE,
+        src: INKLING2_ATTN_FA2_POS_FLAT_GFX1201_HIP_SRC,
+        symbol: INKLING2_ATTN_FA2_PARTIAL_POS_FLAT_GFX1201,
+    },
+    HipccObject {
+        module: INKLING2_ATTN_FA2_POS_FLAT_GFX1201_Q8_MODULE,
+        src: INKLING2_ATTN_FA2_POS_FLAT_GFX1201_Q8_HIP_SRC,
+        symbol: INKLING2_ATTN_FA2_PARTIAL_POS_FLAT_GFX1201_Q8,
+    },
     HipccObject {
         module: INKLING2_FUSE_ROW_ROUTE_OWN_MODULE,
         src: INKLING2_FUSE_ROW_ROUTE_OWN_GFX11_HIP_SRC,
@@ -1055,12 +1074,13 @@ mod tests {
         ] {
             assert!(OwnedArch::admit_scope(Some(arch), name, OwnedSubstSet::R9).is_err());
         }
-        // Today's R9 members: the route-row pair and the mix family; nothing of the other families before its work item.
+        // Today's R9 members: the route-row pair, the mix family and the flat FA2 partial; nothing of the other
+        // families before its work item.
         assert!(OwnedSubstSet::R9.contains(Subst::RouteRow));
         assert!(OwnedSubstSet::R9.contains(Subst::Mix));
+        assert!(OwnedSubstSet::R9.contains(Subst::AttnPartial));
         for sub in [
             Subst::Hilo,
-            Subst::AttnPartial,
             Subst::AttnPost,
             Subst::Sink,
             Subst::Segs,
@@ -1072,6 +1092,16 @@ mod tests {
         assert!(OwnedArch::Gfx1201.is_owned_object(INKLING2_FZ_ROUTE_TOPK_OWN, None));
         assert!(OwnedArch::Gfx1201.is_owned_object(INKLING2_FZ_ROUTE_PROD_OWN, None));
         assert!(!OwnedArch::Gfx1201.is_owned_object("inkling2_fz_route_row_f32", None));
+        assert!(
+            OwnedArch::Gfx1201.is_owned_object(INKLING2_ATTN_FA2_PARTIAL_POS_FLAT_GFX1201, None)
+        );
+        assert!(
+            OwnedArch::Gfx1201.is_owned_object(INKLING2_ATTN_FA2_PARTIAL_POS_FLAT_GFX1201_Q8, None)
+        );
+        assert!(!OwnedArch::Gfx1201.is_owned_object(INKLING2_ATTN_FA2_PARTIAL_POS_OWN_GFX11, None));
+        assert!(
+            !OwnedArch::Gfx1100.is_owned_object(INKLING2_ATTN_FA2_PARTIAL_POS_FLAT_GFX1201, None)
+        );
         assert!(!OwnedArch::Gfx1100.is_owned_object("moe_grouped_qt44_a8_sym_m1_gu", None));
         // The 11 gfx1201 mix twins are owned objects of gfx1201 by symbol and by digest, and of no other arch.
         for m in &obj::MIX_GFX1201 {

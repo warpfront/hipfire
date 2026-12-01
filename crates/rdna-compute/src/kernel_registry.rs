@@ -6753,6 +6753,24 @@ pub fn entries(arch: &str, extra_flags: &str) -> Result<Vec<KernelEntry>, Regist
             ["inkling2_gemm_hilo_f32_r1_own_gfx11"]
         );
     }
+    if arch == "gfx1201" {
+        // R9700 (gfx1201) owned whole-step program, flat FA2 device-position partials (by-value `KvPlanes`
+        // replaced by 16 root parameters, `Gpu::inkling2_attn_decode_fa2_pos[_q8]_owned`). Symbols are
+        // every kernel each source defines.
+        add!(
+            "inkling2_attention_fa2_pos_flat_gfx1201",
+            crate::inkling2_attention::INKLING2_ATTN_FA2_POS_FLAT_GFX1201_HIP_SRC,
+            [
+                "inkling2_attn_fa2_partial_pos_flat_gfx1201",
+                "inkling2_attn_fa2_merge_pos_gfx1201"
+            ]
+        );
+        add!(
+            "inkling2_attention_fa2_pos_flat_gfx1201_q8",
+            crate::inkling2_attention::INKLING2_ATTN_FA2_POS_FLAT_GFX1201_Q8_HIP_SRC,
+            ["inkling2_attn_fa2_partial_pos_flat_gfx1201_q8"]
+        );
+    }
     if arch == "gfx1151" {
         // Halo (gfx1151) owned whole-step program, closure objects with no gfx1100 counterpart: the
         // by-value-flattened segs GEMV, the flattened hi/lo down / dynamic-tap and up+blend kernels
@@ -12853,6 +12871,23 @@ mod tests {
                 "{module} must not be a P0 module"
             );
         }
+        // R9700 owned decode: the flat FA2 device-position partials (exact gfx1201 owned scope only).
+        const R9_FA2_FLAT_ADDED_MODULES: [&str; 2] = [
+            "inkling2_attention_fa2_pos_flat_gfx1201",
+            "inkling2_attention_fa2_pos_flat_gfx1201_q8",
+        ];
+        for module in R9_FA2_FLAT_ADDED_MODULES {
+            assert!(
+                by_name.contains_key(module),
+                "missing R9 flat FA2 module {module}"
+            );
+            assert!(
+                !expected
+                    .lines()
+                    .any(|l| l.split('\t').next() == Some(module)),
+                "{module} must not be a P0 module"
+            );
+        }
         assert_eq!(
             registry.len(),
             count
@@ -12905,7 +12940,8 @@ mod tests {
                 + PACK_FIX_ADDED_MODULES.len()
                 + DSPARK_TOWER_ADDED_MODULES.len()
                 + INK_ROUTER_FUSED_ADDED_MODULES.len()
-                + INK_PF_PRODUCERS_ADDED_MODULES.len(),
+                + INK_PF_PRODUCERS_ADDED_MODULES.len()
+                + R9_FA2_FLAT_ADDED_MODULES.len(),
             "unexpected gfx1201 inventory size"
         );
         let default_prefill = by_name
