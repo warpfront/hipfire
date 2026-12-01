@@ -721,19 +721,21 @@ fn stage_qwen4_lanes(
     let spec_on_k = spec.as_ref().map(|s| s.k);
     // A single card on the engine loop under the DFlash2 drafter stages AR
     // lanes that also verify its drafts: one draft block per lane window.
-    let external_rows =
-        (spec.is_none() && topology == "single" && hipfire_runtime::config::get().engine_loop)
-            .then(|| {
-                m.speculator
-                    .as_ref()
-                    .filter(|s| s.name() == "dflash2")
-                    .map(|s| {
-                        s.block_size()
-                            .min(hipfire_arch_qwen4::gpu_forward_lanes::LANE_MAX_ROWS)
-                    })
-            })
-            .flatten()
-            .filter(|&rows| rows > 1);
+    let external_rows = (req.spec
+        && spec.is_none()
+        && topology == "single"
+        && hipfire_runtime::config::get().engine_loop)
+        .then(|| {
+            m.speculator
+                .as_ref()
+                .filter(|s| s.name() == "dflash2")
+                .map(|s| {
+                    s.block_size()
+                        .min(hipfire_arch_qwen4::gpu_forward_lanes::LANE_MAX_ROWS)
+                })
+        })
+        .flatten()
+        .filter(|&rows| rows > 1);
     if bundle.state.qsa_backend() != Qwen4KvBackend::Vmm {
         return refuse("QSA context backend is not VMM");
     }

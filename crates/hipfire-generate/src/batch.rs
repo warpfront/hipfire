@@ -400,7 +400,10 @@ pub(crate) fn batch_route_inputs(
         nonneutral_penalties: sampling.repeat_penalty != 1.0
             || sampling.presence_penalty != 0.0
             || sampling.frequency_penalty != 0.0,
-        force_ar_chat: false,
+        force_ar_chat: hipfire_config::developer_var("HIPFIRE_DFLASH_CHAT")
+            .ok()
+            .as_deref()
+            == Some("0"),
         supports_temp_verify,
         supports_chain_nucleus_verify,
         kv_adaptive: m.kv_adaptive.is_some(),
