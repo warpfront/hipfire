@@ -448,8 +448,11 @@ fn admitted_max_full_prompt() {
             "the owned arm runs with the allocation registry enabled"
         );
         assert!(
-            std::env::var_os("HIPFIRE_LAB_INKLING2_OWNED_CORPUS").is_some(),
-            "the owned arm needs HIPFIRE_LAB_INKLING2_OWNED_CORPUS"
+            !matches!(
+                hipfire_arch_inkling2::owned_program::corpus_source(&gpu, None),
+                hipfire_arch_inkling2::owned_program::CorpusSource::Absent(_)
+            ),
+            "the owned arm needs a receipt corpus that resolves or can be built on first load"
         );
     }
     let expect: Option<usize> = std::env::var("INKLING2_CAP_EXPECT")
