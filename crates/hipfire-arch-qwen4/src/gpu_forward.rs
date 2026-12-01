@@ -402,17 +402,16 @@ pub(crate) fn qwen4_ar_launch(
 /// it is not refused. One answer for the boundary and `ar_launch_reference`.
 pub(crate) fn qwen4_retained_admission(
     replay: &rdna_compute::replay::ReplayController,
-    arch: &str,
+    caps: &rdna_compute::arch_caps::ArchCaps,
     admission: SpecializedRouteAdmission,
 ) -> SpecializedRouteAdmission {
-    // The GDN conv carries a position kernarg; the gfx1151 MQ6 LM-head GEMV
-    // (gemv_mq6g256v2_k2560_u2) uses scratch, and gfx11 PM4 decode parity is HIPF-254.
-    const NEEDS: rdna_compute::replay::RetainedTapeNeeds =
-        rdna_compute::replay::RetainedTapeNeeds {
-            position_kernargs: true,
-            gfx10_11_pm4_unvalidated: true,
-        };
-    match (admission, replay.transport_refusal(arch, NEEDS)) {
+    // The GDN conv carries a position kernarg. Exact gfx1151 PM4 decode equals the
+    // recorded-HIP route byte for byte (HIPF-663); other gfx10/gfx11 parts are unvalidated.
+    let needs = rdna_compute::replay::RetainedTapeNeeds {
+        position_kernargs: true,
+        gfx10_11_pm4_unvalidated: !caps.is_gfx1151(),
+    };
+    match (admission, replay.transport_refusal(caps.arch(), needs)) {
         (SpecializedRouteAdmission::Admitted, Some(reason)) => {
             SpecializedRouteAdmission::Refused { reason }
         }
@@ -16366,7 +16365,7 @@ impl Qwen4GpuForward {
             && !matches!(
                 qwen4_retained_admission(
                     &gpu.replay,
-                    &gpu.arch,
+                    &gpu.arch_caps,
                     specialized_sealed_moe_retained_admission(),
                 ),
                 SpecializedRouteAdmission::Refused { .. }
@@ -18757,7 +18756,7 @@ impl Qwen4GpuForward {
             if shadow_route.is_none() {
                 let admission = qwen4_retained_admission(
                     &gpu.replay,
-                    &gpu.arch,
+                    &gpu.arch_caps,
                     specialized_sealed_moe_retained_admission(),
                 );
                 match retained_body_action(eligible, gpu.replay.state(), admission) {
@@ -19456,9 +19455,15 @@ mod wide_verify_guard_tests {
     /// before recording; the diagnostic census still records.
     #[test]
     fn retained_admission_refuses_unpreparable_transports() {
+        let caps = |arch: &str| {
+            rdna_compute::arch_caps::ArchCaps::new(
+                arch,
+                std::sync::Arc::new(rdna_compute::feature_flags::FeatureFlags::for_test(arch)),
+            )
+        };
         let refused = |c: &ReplayController, arch| {
             matches!(
-                qwen4_retained_admission(c, arch, Admission::Admitted),
+                qwen4_retained_admission(c, &caps(arch), Admission::Admitted),
                 Admission::Refused { .. }
             )
         };
@@ -19467,10 +19472,10 @@ mod wide_verify_guard_tests {
             ReplayController::new_manual_pm4(),
         );
         assert!(refused(&aql, "gfx1151") && refused(&aql, "gfx1201"));
-        assert!(refused(&pm4, "gfx1151") && refused(&pm4, "gfx1100"));
-        assert!(!refused(&pm4, "gfx1201"));
+        assert!(refused(&pm4, "gfx1100") && refused(&pm4, "gfx1150"));
+        assert!(!refused(&pm4, "gfx1151") && !refused(&pm4, "gfx1201"));
         assert_eq!(
-            qwen4_retained_admission(&aql, "gfx1151", Admission::DiagnosticCapture),
+            qwen4_retained_admission(&aql, &caps("gfx1151"), Admission::DiagnosticCapture),
             Admission::DiagnosticCapture
         );
     }
