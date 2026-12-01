@@ -128,6 +128,97 @@ pub const HILO_BLEND_GFX1100: PinnedObject = PinnedObject {
     receipt: include_bytes!("../../../kernels/inkling2_hilo_pm_gfx1100/blend.receipt.json"),
 };
 
+/// The only architecture the gfx1201 mix objects are certified for (lab-only: nothing binds them in the
+/// product path, the eager decode body or a Redline tape).
+pub const ARCH_GFX1201: &str = "gfx1201";
+
+macro_rules! object1201 {
+    ($m:literal, $code:literal, $sha:literal) => {
+        PinnedMixObject {
+            mode: $m,
+            code: $code,
+            object: PinnedObject {
+                module: concat!("inkling2_mix_pm_", $m, "_", $code, "_gfx1201"),
+                symbol: concat!("inkling2_fz_mix_norm_rot_", $m, "_pm_", $code, "_gfx1201"),
+                sha256: $sha,
+                image: include_bytes!(concat!(
+                    "../../../kernels/inkling2_mix_pm_gfx1201/",
+                    $m,
+                    "_",
+                    $code,
+                    ".co"
+                )),
+                receipt: include_bytes!(concat!(
+                    "../../../kernels/inkling2_mix_pm_gfx1201/",
+                    $m,
+                    "_",
+                    $code,
+                    ".receipt.json"
+                )),
+            },
+        }
+    };
+}
+
+/// The eight F32 shapes then the three Q8 shapes, gfx1201 (lab-only pins; Proven on the M1 family certs).
+pub const MIX_GFX1201: [PinnedMixObject; 11] = [
+    object1201!(
+        "f32",
+        "go0",
+        "b9f4c9e83c39dcda4a9f44a593af83e39bd43d3462c9ef47349b19046b77feec"
+    ),
+    object1201!(
+        "f32",
+        "go3",
+        "b6643b149bbcff810e50310cf27ada5e0b0984ee033af935532c28fe6f77fa79"
+    ),
+    object1201!(
+        "f32",
+        "go1_go1_go1",
+        "3516a7e793785c71ad1b73ec413e1b23dbe023fc7ce44771b81312f7eb5c9570"
+    ),
+    object1201!(
+        "f32",
+        "go1_gx1_gx1",
+        "c4a5020d36aef3f08b8f52600a73e75fe8bd2b1c0f3e9244f7fa6d99724807e8"
+    ),
+    object1201!(
+        "f32",
+        "Rno0",
+        "ecefc4e8238dff92d029475996f1c29dd412d36fc22f5498a27b79d559866827"
+    ),
+    object1201!(
+        "f32",
+        "Rno0no0no0",
+        "66aefc620d9eb147312a12846e6c348398260236ce6447e6de6ac093b0888632"
+    ),
+    object1201!(
+        "f32",
+        "Rno0_Rno0_Rno0",
+        "df8e61ca5c92e60daeb0df8908868054ab5567172eb00596488eb083f9c02cd7"
+    ),
+    object1201!(
+        "f32",
+        "Rno0_Rno0_Rno0_Rno0",
+        "fc04290a52b549ee34ddb05e8f8a247174c982740a1bd03f2c10567ef0533391"
+    ),
+    object1201!(
+        "q8",
+        "go3",
+        "aacb0eb0b521ff32c42908eb366aa7183ba11c26399ef7cc10e0f4bd3f4e894c"
+    ),
+    object1201!(
+        "q8",
+        "go1_go1_go1",
+        "b10088f124a56eefc22ef61a1ba7c59e9077f039433a7c787e235ebc018357a3"
+    ),
+    object1201!(
+        "q8",
+        "go1_gx1_gx1",
+        "8e7a7261276e6fe28f2b1963327c8b69e4a07c0e2a09bfd6590f12e250f79c55"
+    ),
+];
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -141,6 +232,10 @@ mod tests {
         v.push(&HILO_DOWN_GFX1100);
         v.push(&HILO_BLEND_GFX1100);
         v
+    }
+
+    fn all1201() -> Vec<&'static PinnedObject> {
+        MIX_GFX1201.iter().map(|m| &m.object).collect()
     }
 
     fn hex(b: &[u8]) -> String {
@@ -197,6 +292,60 @@ mod tests {
             let want_mod = module(&shape, mode).replace("gfx1151", tail);
             assert_eq!(m.object.symbol, want_sym);
             assert_eq!(m.object.module, want_mod);
+        }
+    }
+
+    #[test]
+    fn gfx1201_pins_match_images() {
+        for o in all1201() {
+            assert_eq!(o.sha256, hex(o.image), "{}", o.module);
+        }
+    }
+
+    #[test]
+    fn gfx1201_receipts_admit_and_certify_symbol() {
+        for o in all1201() {
+            let pinned = PinnedReceipt::admit(o.module, ARCH_GFX1201, o.image, o.sha256, o.receipt)
+                .unwrap_or_else(|e| panic!("{}: {e}", o.module));
+            NodeFacts::from_pinned(&pinned, o.symbol)
+                .unwrap_or_else(|e| panic!("{}: {e}", o.symbol));
+            // An object certified for gfx1201 is refused as gfx1100.
+            assert!(PinnedReceipt::admit(o.module, ARCH, o.image, o.sha256, o.receipt).is_err());
+        }
+    }
+
+    #[test]
+    fn gfx1201_flipped_pin_is_refused() {
+        for o in all1201() {
+            let mut bad = o.sha256.to_string();
+            let flipped = if bad.starts_with('0') { "1" } else { "0" };
+            bad.replace_range(0..1, flipped);
+            assert!(
+                PinnedReceipt::admit(o.module, ARCH_GFX1201, o.image, &bad, o.receipt).is_err(),
+                "{}",
+                o.module
+            );
+        }
+    }
+
+    #[test]
+    fn gfx1201_mix_names_follow_shape_codes() {
+        for (m, g) in MIX_GFX1201.iter().zip(MIX_GFX1100.iter()) {
+            assert_eq!((m.mode, m.code), (g.mode, g.code));
+            let shape = Shape::parse(m.code).unwrap();
+            let mode = match m.mode {
+                "f32" => Mode::F32,
+                "q8" => Mode::Q8,
+                other => panic!("{other}"),
+            };
+            assert_eq!(
+                m.object.symbol,
+                symbol(&shape, mode).replace("gfx1151", "gfx1201")
+            );
+            assert_eq!(
+                m.object.module,
+                module(&shape, mode).replace("gfx1151", "gfx1201")
+            );
         }
     }
 }

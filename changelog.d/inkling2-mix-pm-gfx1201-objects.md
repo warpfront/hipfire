@@ -1,0 +1,3 @@
+### Changes
+
+- **Added (lab only, nothing bound): the eleven certified Inkling-2 mix/norm/rotate PeaceMaker twin objects for gfx1201 (eight F32 launch shapes, three Q8-sidecar shapes) are embedded with SHA-256 pins and `railgun-cert` receipts** (`kernels/inkling2_mix_pm_gfx1201/`, `rdna-compute/src/owned_pm_objects.rs`), next to the existing gfx1100 family. Each object is Proven by `railgun-cert` and was bitwise-identical to the hipcc kernel on gfx1201 hardware (oracle grid and captured decode fixtures). Pin, receipt, symbol and wrong-arch refusal are checked by unit tests. No product binding changes: gfx1201 has no default route change, the eager decode body does not load them, and no Redline tape gains a PeaceMaker object.
