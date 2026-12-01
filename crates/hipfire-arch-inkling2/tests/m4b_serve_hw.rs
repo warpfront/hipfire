@@ -712,9 +712,11 @@ fn raw_tape_digest(gpu: &Gpu) -> String {
 }
 
 /// The normalized digest of a gfx11 PM4 indirect buffer: the effective compute register file at every
-/// `DISPATCH_DIRECT` (independent of which `SET_SH_REG` writes the encoder elided), with the address registers
-/// (code address, user-data kernarg pointers, scratch base) alpha-renamed by first appearance, and every other
-/// packet kept as (opcode, length).
+/// `DISPATCH_DIRECT` (independent of which `SET_SH_REG` writes the encoder elided), with the values of the
+/// address registers (code address, user-data kernarg pointers, scratch base) erased, and every other packet
+/// kept as (opcode, length). Address values are erased, not alpha-renamed: which allocations alias depends
+/// on the process's allocator, so renaming does not compare across processes. Address identity is covered
+/// in-process by the raw IB digest (`ib_raw`), which must not move across the owned chain.
 fn ib_norm(dw: &[u32]) -> (String, usize, usize) {
     const SET_SH_REG: u32 = 0x76;
     const DISPATCH_DIRECT: u32 = 0x15;
@@ -722,7 +724,6 @@ fn ib_norm(dw: &[u32]) -> (String, usize, usize) {
     // Code address (PGM_LO/HI), the scratch base (0x2e10..=0x2e12) and the user-data kernarg pointers.
     let is_addr = |r: u32| matches!(r, 0x2e0c | 0x2e0d | 0x2e10..=0x2e12 | 0x2e40..=0x2e4f);
     let mut regs: BTreeMap<u32, u32> = BTreeMap::new();
-    let mut names: BTreeMap<(u32, u32), u64> = BTreeMap::new();
     let mut h = Sha256::new();
     let (mut dispatches, mut other) = (0usize, 0usize);
     let mut i = 0usize;
@@ -751,10 +752,7 @@ fn ib_norm(dw: &[u32]) -> (String, usize, usize) {
                 for (&r, &v) in &regs {
                     h.update(r.to_le_bytes());
                     if is_addr(r) {
-                        let n = names.len() as u64;
-                        let id = *names.entry((r, v)).or_insert(n);
                         h.update([0xAD]);
-                        h.update(id.to_le_bytes());
                     } else {
                         h.update(v.to_le_bytes());
                     }
