@@ -292,6 +292,103 @@ extern "C" __global__ __launch_bounds__(FZR_THREADS) void inkling2_fz_route_row_
 "#
 );
 
+/// Module of the exact-gfx1151 flat segs object ([`INKLING2_FZ_GEMV_SEGS_FLAT`]).
+pub const INKLING2_FUSE_ROW_SEGS_FLAT_MODULE: &str = "inkling2_fuse_row_segs_flat_gfx11";
+
+/// Owned (Halo) twin of [`INKLING2_FZ_GEMV_SEGS`] with the by-value segment table flattened into separate
+/// kernel parameters.
+pub const INKLING2_FZ_GEMV_SEGS_FLAT: &str = "inkling2_fz_gemv_mq4v2_segs_flat";
+
+/// HIP source of [`INKLING2_FZ_GEMV_SEGS_FLAT`] (exact gfx1151, owned whole-step program only).
+///
+/// The incumbent takes `FzGemvSegs {a[8], x[8], y[8], m[8]}` by value and indexes it with `blockIdx.z`,
+/// which lowers to a kernarg load at a computed offset: every weight/input/output root of the launch is
+/// then derived from a data-dependent kernarg read, which railgun-cert cannot bound (`Unknown`). Here
+/// each root is its own kernel parameter at the incumbent's byte offset (`a` @0, `x` @64, `y` @128,
+/// `m` @192, `K` @224; kernarg 228 B, identical bytes), so every root is a constant-offset kernarg load,
+/// and `blockIdx.z` only selects among the already loaded scalars with a select chain. The compute is
+/// the incumbent's, the same `gemv_mq4g256v2_multirow_r2_lanes_body` on the selected segment, with the
+/// same prefix (global weight loads on gfx1151) and launch bounds. `ink_root8` / `ink_kv` (an empty `asm`
+/// with a scalar-register constraint, the roots cast to the global address space first) keep the loaded
+/// roots in SGPRs so the select chain stays scalar and every access stays a `global_load` /
+/// `global_store` as in the incumbent; the program-order sequence of floating-point and memory opcodes
+/// of the compiled kernel equals the incumbent's (`tests/inkling2_segs_flat_cert.rs`, receipt).
+pub const INKLING2_FUSE_ROW_SEGS_FLAT_GFX11_HIP_SRC: &str = concat!(
+    "#define HIPFIRE_GFX12_WEIGHT_CACHE_ELIGIBLE 1\n",
+    include_str!("../../../kernels/src/gfx12_weight_cache_policy.inc"),
+    include_str!("../../../kernels/src/gemv_mq4g256v2_multirow_r2_lanes.hip"),
+    r#"
+
+template <class T>
+__device__ __forceinline__ T ink_kv(T v) { asm("" : "+s"(v)); return v; }
+// Pointer roots stay in the global address space (the cast is what the compiler's kernel-argument
+// promotion would do) through the scalar-register barrier, so the loads below remain `global_load`.
+template <class T>
+__device__ __forceinline__ T* ink_root8(T* p0, T* p1, T* p2, T* p3, T* p4, T* p5, T* p6, T* p7, int z)
+{
+    typedef __attribute__((address_space(1))) T* G;
+    G g0 = (G)p0; G g1 = (G)p1; G g2 = (G)p2; G g3 = (G)p3;
+    G g4 = (G)p4; G g5 = (G)p5; G g6 = (G)p6; G g7 = (G)p7;
+    asm("" : "+s"(g0)); asm("" : "+s"(g1)); asm("" : "+s"(g2)); asm("" : "+s"(g3));
+    asm("" : "+s"(g4)); asm("" : "+s"(g5)); asm("" : "+s"(g6)); asm("" : "+s"(g7));
+    G r = g7;
+    r = (z == 6) ? g6 : r; r = (z == 5) ? g5 : r; r = (z == 4) ? g4 : r; r = (z == 3) ? g3 : r;
+    r = (z == 2) ? g2 : r; r = (z == 1) ? g1 : r; r = (z == 0) ? g0 : r;
+    return (T*)r;
+}
+__device__ __forceinline__ int ink_pick8(int p0, int p1, int p2, int p3, int p4, int p5, int p6, int p7, int z)
+{
+    p0 = ink_kv(p0); p1 = ink_kv(p1); p2 = ink_kv(p2); p3 = ink_kv(p3);
+    p4 = ink_kv(p4); p5 = ink_kv(p5); p6 = ink_kv(p6); p7 = ink_kv(p7);
+    int r = p7;
+    r = (z == 6) ? p6 : r; r = (z == 5) ? p5 : r; r = (z == 4) ? p4 : r; r = (z == 3) ? p3 : r;
+    r = (z == 2) ? p2 : r; r = (z == 1) ? p1 : r; r = (z == 0) ? p0 : r;
+    return r;
+}
+
+// Grid [max ceil(m/2), 1, segments], block 32: segment z is the lanes twin's body on (a[z], x[z], y[z],
+// m[z]); blocks past a short segment's rows return.
+__launch_bounds__(32, 18)
+extern "C" __global__ void inkling2_fz_gemv_mq4v2_segs_flat(
+    const char* a0, const char* a1, const char* a2, const char* a3, const char* a4, const char* a5, const char* a6, const char* a7,
+    const float* x0, const float* x1, const float* x2, const float* x3, const float* x4, const float* x5, const float* x6, const float* x7,
+    float* y0, float* y1, float* y2, float* y3, float* y4, float* y5, float* y6, float* y7,
+    int m0, int m1, int m2, int m3, int m4, int m5, int m6, int m7, int K)
+{
+    const int z = (int)blockIdx.z;
+    gemv_mq4g256v2_multirow_r2_lanes_body(
+        ink_root8(a0, a1, a2, a3, a4, a5, a6, a7, z), ink_root8(x0, x1, x2, x3, x4, x5, x6, x7, z),
+        ink_root8(y0, y1, y2, y3, y4, y5, y6, y7, z), ink_pick8(m0, m1, m2, m3, m4, m5, m6, m7, z), K);
+}
+"#
+);
+
+/// The kernarg image of a segs launch, shared by the incumbent and the flat twin (they differ only in
+/// how the kernel declares it): `a[8]` @0, `x[8]` @64, `y[8]` @128 (null past `roots.len()`), `m[8]`
+/// @192 (0 past), `K` @224, padded to 16.
+fn fz_gemv_segs_kernarg(
+    roots: &[(*const c_void, *const c_void, *const c_void, usize)],
+    k: usize,
+) -> KernargBlob {
+    let null = std::ptr::null::<c_void>();
+    let mut b = KernargBlob::new();
+    for i in 0..FZ_GEMV_SEGS {
+        b.push_ptr(roots.get(i).map_or(null, |r| r.0));
+    }
+    for i in 0..FZ_GEMV_SEGS {
+        b.push_ptr(roots.get(i).map_or(null, |r| r.1));
+    }
+    for i in 0..FZ_GEMV_SEGS {
+        b.push_ptr(roots.get(i).map_or(null, |r| r.2));
+    }
+    for i in 0..FZ_GEMV_SEGS {
+        b.push_i32(roots.get(i).map_or(0, |r| r.3 as i32));
+    }
+    b.push_i32(k as i32);
+    b.pad_to(16);
+    b
+}
+
 /// Module of the exact-object gfx1100 owned route-row pair ([`Gpu::inkling2_fz_route_row_owned`]).
 pub const INKLING2_FUSE_ROW_ROUTE_OWN_MODULE: &str = "inkling2_fuse_row_route_own_gfx11";
 
@@ -559,37 +656,38 @@ impl Gpu {
         {
             return Err(HipError::new(0, "inkling2_fz_gemv_segs: operand shape"));
         }
-        self.fz_row_ensure(INKLING2_FZ_GEMV_SEGS)?;
-        let null = std::ptr::null::<c_void>();
-        let mut b = KernargBlob::new();
-        for i in 0..FZ_GEMV_SEGS {
-            b.push_ptr(
-                segs.get(i)
-                    .map_or(null, |s| s.w.buf.as_ptr() as *const c_void),
-            );
+        if crate::owned_subst::active(crate::owned_subst::Subst::Segs) {
+            self.ensure_kernel(
+                INKLING2_FUSE_ROW_SEGS_FLAT_MODULE,
+                INKLING2_FUSE_ROW_SEGS_FLAT_GFX11_HIP_SRC,
+                INKLING2_FZ_GEMV_SEGS_FLAT,
+            )?;
+        } else {
+            self.fz_row_ensure(INKLING2_FZ_GEMV_SEGS)?;
         }
-        for i in 0..FZ_GEMV_SEGS {
-            b.push_ptr(
-                segs.get(i)
-                    .map_or(null, |s| s.x_rot.buf.as_ptr() as *const c_void),
-            );
-        }
-        for i in 0..FZ_GEMV_SEGS {
-            b.push_ptr(
-                segs.get(i)
-                    .map_or(null, |s| s.y.buf.as_ptr() as *const c_void),
-            );
-        }
-        for i in 0..FZ_GEMV_SEGS {
-            b.push_i32(segs.get(i).map_or(0, |s| s.m as i32));
-        }
-        b.push_i32(k as i32);
-        b.pad_to(16);
+        let roots: Vec<_> = segs
+            .iter()
+            .map(|s| {
+                (
+                    s.w.buf.as_ptr() as *const c_void,
+                    s.x_rot.buf.as_ptr() as *const c_void,
+                    s.y.buf.as_ptr() as *const c_void,
+                    s.m,
+                )
+            })
+            .collect();
+        let mut b = fz_gemv_segs_kernarg(&roots, k);
         let blocks = segs.iter().map(|s| s.m.div_ceil(2)).max().unwrap_or(0);
         let blocks =
             u32::try_from(blocks).map_err(|_| HipError::new(0, "inkling2_fz_gemv_segs: grid"))?;
+        // Owned Halo scope: the by-value-flattened twin, same kernarg bytes, grid and block.
+        let symbol = if crate::owned_subst::active(crate::owned_subst::Subst::Segs) {
+            INKLING2_FZ_GEMV_SEGS_FLAT
+        } else {
+            INKLING2_FZ_GEMV_SEGS
+        };
         self.launch_blob_recorded(
-            INKLING2_FZ_GEMV_SEGS,
+            symbol,
             [blocks, 1, segs.len() as u32],
             [32, 1, 1],
             0,
@@ -1276,5 +1374,95 @@ mod fused_grid_tests {
                 );
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The by-value `FzGemvSegs {a[8], x[8], y[8], m[8]}` + `K` of the incumbent kernel, written the way the
+    /// pre-flatten launcher wrote it: the reference the shared image builder must reproduce byte for byte.
+    fn legacy_image(
+        roots: &[(*const c_void, *const c_void, *const c_void, usize)],
+        k: usize,
+    ) -> Vec<u8> {
+        let mut b = KernargBlob::new();
+        for r in roots {
+            b.push_ptr(r.0);
+        }
+        for _ in roots.len()..FZ_GEMV_SEGS {
+            b.push_ptr(std::ptr::null());
+        }
+        for r in roots {
+            b.push_ptr(r.1);
+        }
+        for _ in roots.len()..FZ_GEMV_SEGS {
+            b.push_ptr(std::ptr::null());
+        }
+        for r in roots {
+            b.push_ptr(r.2);
+        }
+        for _ in roots.len()..FZ_GEMV_SEGS {
+            b.push_ptr(std::ptr::null());
+        }
+        for r in roots {
+            b.push_i32(r.3 as i32);
+        }
+        for _ in roots.len()..FZ_GEMV_SEGS {
+            b.push_i32(0);
+        }
+        b.push_i32(k as i32);
+        b.pad_to(16);
+        b.into_vec()
+    }
+
+    fn roots(n: usize) -> Vec<(*const c_void, *const c_void, *const c_void, usize)> {
+        let rows = [3072usize, 1024, 1024, 384, 3072, 96, 64, 32];
+        (0..n)
+            .map(|i| {
+                let p = |g: usize| {
+                    (0x7000_0000_0000usize + (g * 8 + i) * 0x1000_0000 + 0x40) as *const c_void
+                };
+                (p(0), p(1), p(2), rows[i])
+            })
+            .collect()
+    }
+
+    /// The image both the incumbent and the flat kernel read: `a` @0, `x` @64, `y` @128, `m` @192, `K` @224,
+    /// 240 B padded (the kernel's explicit arguments end at 228); a launch of fewer segments leaves the rest
+    /// null / zero.
+    #[test]
+    fn segs_kernarg_image_is_the_incumbents_abi() {
+        for n in 1..=FZ_GEMV_SEGS {
+            let r = roots(n);
+            let img = fz_gemv_segs_kernarg(&r, 2304);
+            let bytes = img.as_bytes();
+            assert_eq!(bytes, legacy_image(&r, 2304).as_slice(), "{n} segments");
+            assert_eq!(bytes.len(), 240);
+            let word = |at: usize| u64::from_ne_bytes(bytes[at..at + 8].try_into().unwrap());
+            let int = |at: usize| i32::from_ne_bytes(bytes[at..at + 4].try_into().unwrap());
+            for s in 0..FZ_GEMV_SEGS {
+                let live = s < n;
+                let want = |p: *const c_void| if live { p as u64 } else { 0 };
+                let at = |g: usize| g * 64 + s * 8;
+                assert_eq!(word(at(0)), r.get(s).map_or(0, |x| want(x.0)));
+                assert_eq!(word(at(1)), r.get(s).map_or(0, |x| want(x.1)));
+                assert_eq!(word(at(2)), r.get(s).map_or(0, |x| want(x.2)));
+                assert_eq!(int(192 + s * 4), r.get(s).map_or(0, |x| x.3 as i32));
+            }
+            assert_eq!(int(224), 2304);
+            assert!(bytes[228..].iter().all(|b| *b == 0));
+        }
+    }
+
+    /// The flat object is a Halo-only owned object: its module is not the incumbent's, and its symbol is a
+    /// different launch (the incumbent keeps the by-value kernel outside an owned scope).
+    #[test]
+    fn flat_segs_names_are_distinct_from_the_incumbent() {
+        assert_ne!(INKLING2_FZ_GEMV_SEGS_FLAT, INKLING2_FZ_GEMV_SEGS);
+        assert_ne!(INKLING2_FUSE_ROW_SEGS_FLAT_MODULE, INKLING2_FUSE_ROW_MODULE);
+        assert!(INKLING2_FUSE_ROW_SEGS_FLAT_GFX11_HIP_SRC.contains(INKLING2_FZ_GEMV_SEGS_FLAT));
+        assert!(!INKLING2_FUSE_ROW_HIP_SRC.contains(INKLING2_FZ_GEMV_SEGS_FLAT));
     }
 }

@@ -5,7 +5,7 @@
 //! Call-scoped substitution set of the owned Inkling-2 decode program (exact gfx1100 M4b, and exact gfx1151
 //! Halo, lab; see [`OwnedArch`]).
 //!
-//! The owned program is collected from the real frozen decode body through the plan sink, with six
+//! The owned program is collected from the real frozen decode body through the plan sink, with these
 //! launch seams answering with their owned variant instead of the incumbent kernel:
 //!
 //! | seam | owned variant |
@@ -15,6 +15,7 @@
 //! | `inkling2_attn_decode_fa2_pos[_q8]` | the owned FA2 partial |
 //! | `inkling2_fz_attn_post_decode` | the owned attention epilogue |
 //! | `inkling2_fz_route_row` | the owned top-k + producer pair |
+//! | `inkling2_fz_gemv_segs` | (Halo only) the by-value-flattened `inkling2_fz_gemv_mq4v2_segs_flat` |
 //!
 //! The set lives in a thread-local scope guarded by an RAII value ([`OwnedSubstGuard`]): it is cleared on
 //! drop and on unwind, a nested scope is refused, and nothing is written to the `Gpu` or to a load. With
@@ -46,7 +47,9 @@ use crate::inkling2_fuse_post::{
 use crate::inkling2_fuse_row::{
     INKLING2_FUSE_ROW_ROUTE_FUSED_OWN_HIP_SRC, INKLING2_FUSE_ROW_ROUTE_FUSED_OWN_MODULE,
     INKLING2_FUSE_ROW_ROUTE_OWN_GFX11_HIP_SRC, INKLING2_FUSE_ROW_ROUTE_OWN_MODULE,
-    INKLING2_FZ_ROUTE_PROD_OWN, INKLING2_FZ_ROUTE_ROW_FUSED_OWN, INKLING2_FZ_ROUTE_TOPK_OWN,
+    INKLING2_FUSE_ROW_SEGS_FLAT_GFX11_HIP_SRC, INKLING2_FUSE_ROW_SEGS_FLAT_MODULE,
+    INKLING2_FZ_GEMV_SEGS_FLAT, INKLING2_FZ_ROUTE_PROD_OWN, INKLING2_FZ_ROUTE_ROW_FUSED_OWN,
+    INKLING2_FZ_ROUTE_TOPK_OWN,
 };
 use crate::inkling2_hilo::{
     Inkling2HiloBlend, Inkling2HiloGemm, INKLING2_HILO_MAX_PROBLEMS,
@@ -65,10 +68,12 @@ pub enum Subst {
     AttnPost,
     RouteRow,
     Sink,
+    /// The one-row projections' multi-segment GEMV (`inkling2_fz_gemv_segs`): the flat twin. Halo only.
+    Segs,
 }
 
 /// The bit of an [`OwnedSubstSet`] that marks it as a Halo (exact gfx1151) set.
-const HALO_TAG: u8 = 0b100_0000;
+const HALO_TAG: u8 = 0b1000_0000;
 
 /// The exact cards the owned decode program is built for. Everything else is refused.
 ///
@@ -179,7 +184,8 @@ impl OwnedSubstSet {
             | (1 << Subst::Mix as u8)
             | (1 << Subst::AttnPartial as u8)
             | (1 << Subst::AttnPost as u8)
-            | (1 << Subst::Sink as u8),
+            | (1 << Subst::Sink as u8)
+            | (1 << Subst::Segs as u8),
     );
 
     fn bit(s: Subst) -> u8 {
@@ -329,7 +335,7 @@ pub const HALO_PINNED_OBJECTS: &[&obj::PinnedObject] = &[];
 
 /// hipcc objects the exact-gfx1151 scope loads before collection. Hook: a work item that closes a family
 /// with a hipcc object (own partial, post, route pair, sink, flat hi/lo, flat segs) adds its
-/// [`HipccObject`] here and its seam to [`OwnedSubstSet::HALO`]. Empty today.
+/// [`HipccObject`] here and its seam to [`OwnedSubstSet::HALO`].
 pub const HALO_HIPCC_OBJECTS: &[HipccObject] = &[
     HipccObject {
         module: INKLING2_ATTN_FA2_POS_OWN_GFX11_MODULE,
@@ -350,6 +356,11 @@ pub const HALO_HIPCC_OBJECTS: &[HipccObject] = &[
         module: INKLING2_HILO_SINK_GFX11_MODULE,
         src: INKLING2_HILO_SINK_GFX11_HIP_SRC,
         symbol: INKLING2_HILO_SINK_GFX11_SYMBOL,
+    },
+    HipccObject {
+        module: INKLING2_FUSE_ROW_SEGS_FLAT_MODULE,
+        src: INKLING2_FUSE_ROW_SEGS_FLAT_GFX11_HIP_SRC,
+        symbol: INKLING2_FZ_GEMV_SEGS_FLAT,
     },
 ];
 
@@ -900,6 +911,34 @@ mod tests {
         assert!(!is_halo_owned_object("inkling2_fz_mix_norm_rot_f32", None));
     }
 
+    /// The flat segs seam is Halo's alone: in the Halo set, absent from the XTX set, an untagged set naming
+    /// it never enters either card, and its object is a Halo owned object (not an M4b one).
+    #[test]
+    fn the_flat_segs_seam_is_halo_only() {
+        let a1100 = Some(OwnedArch::Gfx1100);
+        let a1151 = Some(OwnedArch::Gfx1151);
+        assert!(OwnedSubstSet::HALO.contains(Subst::Segs));
+        assert!(!OwnedSubstSet::M4B.contains(Subst::Segs));
+        let only = OwnedSubstSet::NONE.with(Subst::Segs);
+        assert!(OwnedArch::admit_scope(a1100, "gfx1100", only).is_err());
+        assert!(OwnedArch::admit_scope(a1151, "gfx1151", only).is_err());
+        assert!(
+            OwnedArch::admit_scope(a1100, "gfx1100", OwnedSubstSet::M4B.with(Subst::Segs)).is_err()
+        );
+        let halo_segs = OwnedSubstSet::HALO;
+        assert!(OwnedArch::admit_scope(a1151, "gfx1151", halo_segs).is_ok());
+        assert!(HALO_HIPCC_OBJECTS
+            .iter()
+            .any(|o| o.symbol == INKLING2_FZ_GEMV_SEGS_FLAT
+                && o.module == INKLING2_FUSE_ROW_SEGS_FLAT_MODULE
+                && o.src == INKLING2_FUSE_ROW_SEGS_FLAT_GFX11_HIP_SRC));
+        assert!(is_halo_owned_object(INKLING2_FZ_GEMV_SEGS_FLAT, None));
+        assert!(OwnedArch::Gfx1151.is_owned_object(INKLING2_FZ_GEMV_SEGS_FLAT, None));
+        assert!(!is_m4b_owned_object(INKLING2_FZ_GEMV_SEGS_FLAT, None));
+        // The incumbent symbol is not an owned object on either card.
+        assert!(!is_halo_owned_object("inkling2_fz_gemv_mq4v2_segs", None));
+    }
+
     #[test]
     fn no_scope_substitutes_nothing() {
         assert!(!scope_active());
@@ -910,6 +949,7 @@ mod tests {
             Subst::AttnPost,
             Subst::RouteRow,
             Subst::Sink,
+            Subst::Segs,
         ] {
             assert!(!active(s));
         }
