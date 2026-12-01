@@ -3902,6 +3902,7 @@ fn bench_decode(a: &Args) -> Result<(), String> {
             serde_json::json!({
                 "route_pm4_replays": r, "route_owned_commits": o, "route_owned_fallback_tokens": f,
                 "owned": owned_json(b),
+                "route_row_fused_launches": rdna_compute::inkling2_fuse_row::inkling2_route_row_fused_launches(),
                 "registry_enabled": hip_bridge::registry::enabled(),
                 "max_seq": max_seq,
                 "load_ms": load_ms,

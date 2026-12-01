@@ -679,6 +679,9 @@ impl Gpu {
         a: &Inkling2FzRouteRow<'_>,
     ) -> HipResult<Int8MmqPrepared> {
         if crate::owned_subst::active(crate::owned_subst::Subst::RouteRow) {
+            if route_row_fused_selected() {
+                return self.inkling2_fz_route_row_owned_fused(a);
+            }
             return self.inkling2_fz_route_row_owned(a);
         }
         self.bind_thread()?;
@@ -1100,6 +1103,34 @@ extern "C" __global__ __launch_bounds__(FZR_THREADS) void inkling2_fz_route_row_
 "#
 );
 
+/// Lab A/B switch of the owned route-row seam: `HIPFIRE_LAB_INKLING2_ROUTE_ROW_FUSED=1` (default
+/// off, read once per process) makes the owned scope's route-row seam launch the guarded fused
+/// kernel ([`Gpu::inkling2_fz_route_row_owned_fused`]) instead of the owned pair
+/// ([`Gpu::inkling2_fz_route_row_owned`]). Without it the seam is byte-for-byte the pair.
+pub fn route_row_fused_selected() -> bool {
+    static SELECTED: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| {
+        route_row_fused_flag(
+            hipfire_config::developer_var("HIPFIRE_LAB_INKLING2_ROUTE_ROW_FUSED")
+                .ok()
+                .as_deref(),
+        )
+    });
+    *SELECTED
+}
+
+fn route_row_fused_flag(v: Option<&str>) -> bool {
+    v == Some("1")
+}
+
+static ROUTE_ROW_FUSED_LAUNCHES: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+
+/// Launches of [`Gpu::inkling2_fz_route_row_owned_fused`] issued by this process (a planned launch
+/// counts when it is collected). Lab receipts read it to prove which arm ran.
+pub fn inkling2_route_row_fused_launches() -> u64 {
+    ROUTE_ROW_FUSED_LAUNCHES.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 /// Grid of [`Gpu::inkling2_fz_route_row_owned_fused`]: one (slot, 256-group) task per wave, 32
 /// waves per block. The kernel has no task loop, so a smaller grid silently drops tasks; the plan
 /// pins this value.
@@ -1210,6 +1241,7 @@ impl Gpu {
             b.as_mut_slice(),
             ReplayLaunchBindings::NONE,
         )?;
+        ROUTE_ROW_FUSED_LAUNCHES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         Ok(Int8MmqPrepared::from_reservation(res))
     }
 }
@@ -1217,6 +1249,16 @@ impl Gpu {
 #[cfg(test)]
 mod fused_grid_tests {
     use super::*;
+
+    /// The lab flag selects the fused launcher only for the exact value `1`.
+    #[test]
+    fn route_row_fused_flag_is_exactly_one() {
+        assert!(!route_row_fused_flag(None));
+        assert!(!route_row_fused_flag(Some("")));
+        assert!(!route_row_fused_flag(Some("0")));
+        assert!(!route_row_fused_flag(Some("on")));
+        assert!(route_row_fused_flag(Some("1")));
+    }
 
     /// The kernel has no task loop: `32 * blocks` waves must cover every (slot, group) task over
     /// the parity sweep's shapes (`top_k` 1..=8, K in {256, 512, 2304} and the real widths).

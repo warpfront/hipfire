@@ -2024,6 +2024,7 @@ Presence in the inventory means the token appears in source; it does **not** mea
 | `HIPFIRE_LAB_EXPERT_M1_PLANT` | crates/hipfire-loader/examples/inkling_kld.rs | harness |
 | `HIPFIRE_LAB_INKLING2_OWNED_CORPUS` | crates/hipfire-arch-inkling2/src/owned_program.rs, crates/hipfire-arch-inkling2/tests/longctx_cap_hw.rs | developer |
 | `HIPFIRE_LAB_INKLING2_OWNED_LEDGER` | crates/hipfire-arch-inkling2/src/decode_serve.rs | developer |
+| `HIPFIRE_LAB_INKLING2_ROUTE_ROW_FUSED` | crates/rdna-compute/src/inkling2_fuse_row.rs | developer |
 | `HIPFIRE_LAB_MTP_DRAFT_TRACE` | crates/hipfire-arch-qwen4/src/ep_mesh_lanes.rs | developer |
 | `HIPFIRE_LAB_MTP_EXPERT_TRACE` | crates/hipfire-arch-qwen4/src/mtp_gpu/lab_expert_trace.rs | developer |
 | `HIPFIRE_LAB_MTP_ROUNDS_PROBE_DIR` | crates/hipfire-arch-qwen4/src/lab_draft_rounds.rs | developer |

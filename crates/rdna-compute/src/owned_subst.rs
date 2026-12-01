@@ -42,8 +42,9 @@ use crate::inkling2_fuse_post::{
     INKLING2_FUSE_POST_OWN_HIP_SRC, INKLING2_FUSE_POST_OWN_MODULE, INKLING2_FZ_ATTN_POST_DECODE_OWN,
 };
 use crate::inkling2_fuse_row::{
+    INKLING2_FUSE_ROW_ROUTE_FUSED_OWN_HIP_SRC, INKLING2_FUSE_ROW_ROUTE_FUSED_OWN_MODULE,
     INKLING2_FUSE_ROW_ROUTE_OWN_GFX11_HIP_SRC, INKLING2_FUSE_ROW_ROUTE_OWN_MODULE,
-    INKLING2_FZ_ROUTE_PROD_OWN, INKLING2_FZ_ROUTE_TOPK_OWN,
+    INKLING2_FZ_ROUTE_PROD_OWN, INKLING2_FZ_ROUTE_ROW_FUSED_OWN, INKLING2_FZ_ROUTE_TOPK_OWN,
 };
 use crate::inkling2_hilo::{
     Inkling2HiloBlend, Inkling2HiloGemm, INKLING2_HILO_MAX_PROBLEMS,
@@ -168,6 +169,7 @@ const OWNED_SYMBOLS: &[&str] = &[
     INKLING2_FZ_ATTN_POST_DECODE_OWN,
     INKLING2_FZ_ROUTE_TOPK_OWN,
     INKLING2_FZ_ROUTE_PROD_OWN,
+    INKLING2_FZ_ROUTE_ROW_FUSED_OWN,
     INKLING2_HILO_SINK_GFX11_SYMBOL,
     obj::HILO_DOWN_GFX1100.symbol,
     obj::HILO_BLEND_GFX1100.symbol,
@@ -245,6 +247,14 @@ impl Gpu {
             INKLING2_FZ_ROUTE_PROD_OWN,
         )
         .map_err(|e| load_err(INKLING2_FZ_ROUTE_PROD_OWN, e))?;
+        if crate::inkling2_fuse_row::route_row_fused_selected() {
+            self.ensure_kernel(
+                INKLING2_FUSE_ROW_ROUTE_FUSED_OWN_MODULE,
+                INKLING2_FUSE_ROW_ROUTE_FUSED_OWN_HIP_SRC,
+                INKLING2_FZ_ROUTE_ROW_FUSED_OWN,
+            )
+            .map_err(|e| load_err(INKLING2_FZ_ROUTE_ROW_FUSED_OWN, e))?;
+        }
         self.ensure_kernel(
             INKLING2_HILO_SINK_GFX11_MODULE,
             INKLING2_HILO_SINK_GFX11_HIP_SRC,
@@ -647,6 +657,10 @@ mod tests {
     fn owned_object_recognition_covers_symbols_and_digests() {
         assert!(is_m4b_owned_object(
             "inkling2_fz_route_prod_own_gfx11",
+            None
+        ));
+        assert!(is_m4b_owned_object(
+            "inkling2_fz_route_row_f32_own_gfx11",
             None
         ));
         assert!(is_m4b_owned_object("inkling2_hilo_down_pm_gfx1100", None));

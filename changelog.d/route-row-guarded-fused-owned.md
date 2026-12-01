@@ -1,3 +1,4 @@
 ### Internal: owned route row
 
 - **Added: a guarded one-launch owned route-row kernel for Inkling-2 (gfx1100, gfx1201).** `Gpu::inkling2_fz_route_row_owned_fused` runs the incumbent's routing, scatter tables and A8 producer as one launch restructured so the AWQ-table load is a wave-uniform, bound-checked entry read that railgun-cert can certify as a sealed table. The launch grid is pinned by `fz_route_row_fused_blocks`. The incumbent kernel and the two-launch owned pair are unchanged; the hardware oracles now compare all three bytewise.
+- **Added (lab only, default off): `HIPFIRE_LAB_INKLING2_ROUTE_ROW_FUSED=1` makes the owned decode scope's route-row seam launch the guarded fused kernel instead of the owned two-launch pair.** Read once per process; with it unset the seam is unchanged. `inkling_kld bench-decode` reports `route_row_fused_launches` so a timing run can show which arm ran.
