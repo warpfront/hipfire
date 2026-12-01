@@ -331,9 +331,10 @@ fn m4b_s4_negative() {
         }
         "nonlocal" => want_load(1, "LedgerWrongKind(FineGrained)"),
         "no_registry" => want_load(1, "RegistryNotEnabled"),
-        // The registry never came on, so the weights were slab-packed: a pointer table that is not an
-        // allocation of its own is refused while the program is built (still the load's condition).
-        "no_registry_slab" => want_load(1, "Other(\"node "),
+        // The registry never came on but the weights stay slab-packed (the default): the pointer tables are
+        // standalone allocations either way, so the program builds and the load declines at the registry check,
+        // exactly as `no_registry` (that cell switches the slabs off; this one proves the slabs change nothing).
+        "no_registry_slab" => want_load(1, "RegistryNotEnabled"),
         "no_provenance" => want_load(1, "LedgerMissingEntry"),
         "late_registry" => {
             // The registry comes on only after the load: nothing the load allocated has provenance.

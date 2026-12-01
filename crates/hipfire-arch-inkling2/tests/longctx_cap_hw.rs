@@ -11,22 +11,29 @@
 //! Reports free device memory around each step and the planned KV bytes.
 //!
 //! `admitted_max_full_prompt` (run side): a cold load at the card's admitted
-//! `N` (the request, or the reachable `N` its load refusal names; `N + 1` is
-//! then refused at load), a full `N - S` token prompt through the product
-//! blocked prefill, `S` steady served decode steps whose last one writes row
-//! `N - 1` (the boundary step), and a typed refusal of position `N`. Samples
-//! the process VRAM (KFD), the device VRAM / GTT and the host RSS while it
-//! runs and reports their peaks and the free memory after teardown.
+//! `N` (the request, or the reachable `N` its load refusal names), a full
+//! `N - S` token prompt through the product blocked prefill, `S` steady served
+//! decode steps whose last one writes row `N - 1` (the boundary step), and a
+//! typed refusal of position `N`. Samples the process VRAM (KFD), the device
+//! VRAM / GTT and the host RSS while it runs and reports their peaks and the
+//! free memory after teardown. The load refusal of `N + 1` is not part of this
+//! run: a second load in a process that already ran a full load sees less free
+//! device memory than the first (the kernel modules and queues the run left
+//! resident), so the exact capacity check runs in a process of its own
+//! (`INKLING2_CAP_N1_ONLY=1`).
 //!
 //! Env: `INKLING2_MQ4` (typed-XTS artifact), `INKLING2_CAP_MAX_SEQ` (optional
 //! request, default `INKLING2_NATIVE_CONTEXT`), `INKLING2_KV` (`q8` | `f16`,
 //! default F16: the KV codec whose state is admitted); the full-prompt proof
 //! also takes `INKLING2_NEEDLE_FILLER` (UTF-8 filler text),
 //! `INKLING2_CAP_DECODE` (`S`, default 64), `INKLING2_CAP_EXPECT` (`N`: the
-//! proven `max_seq` must equal it, checked as soon as the load names it) and
+//! proven `max_seq` must equal it, checked as soon as the load names it),
 //! `INKLING2_CAP_ADMIT_ONLY=1` (stop after the admitted load, which prints
-//! `cap: <arch> ADMITTED_MAX_SEQ N`: no prefill and no decode, then the N + 1
-//! capacity refusal as usual).
+//! `cap: <arch> ADMITTED_MAX_SEQ N`: no prefill and no decode) and
+//! `INKLING2_CAP_N1_ONLY=1` (a fresh process, no prior load: no admitted load
+//! and no prefill, only the load at `N + 1`, which must be refused with the
+//! capacity message naming exactly `N`, the required `INKLING2_CAP_EXPECT`;
+//! it prints `cap: <arch> N1_REFUSAL names N`; exclusive with ADMIT_ONLY).
 //!
 //! Lab layout: with the `lab` feature and `HIPFIRE_LAB_INKLING2_OWNED=1` the
 //! loader's lab prelude runs before `Gpu::init`, so the allocation registry
@@ -45,7 +52,8 @@
 //! the owned route: at `N - 1` `owned_steps == g4_admitted_steps == submits ==
 //! retired == commits > 0` and `fallback_tokens == 0`, a decline to Redline is
 //! a failure. Position `N` must be refused with the typed `pos N beyond
-//! max_seq N` error and a load at `N + 1` with the capacity message.
+//! max_seq N` error; the load at `N + 1` must be refused with the capacity
+//! message naming `N`, in the separate `INKLING2_CAP_N1_ONLY=1` process.
 //!
 //!   cargo test -p hipfire-arch-inkling2 --features lab --release --test longctx_cap_hw -- --ignored --nocapture --test-threads=1
 //!
@@ -380,7 +388,11 @@ fn argmax(v: &[f32]) -> u32 {
 }
 
 /// Load side of N + 1 (when the card, not the native range, set N): it must be
-/// refused with the capacity message that names N, not with any error.
+/// refused with the capacity message that names N, not with any error. Run it
+/// only in a process that made no load before (`INKLING2_CAP_N1_ONLY=1`): a
+/// reload after a full run sees less free memory than the first load did, so
+/// the budget it names drifts below N. Prints the pinned line
+/// `cap: <arch> N1_REFUSAL names N` once the refusal is proven exact.
 fn refuse_past(hfq: &HfqFile, gpu: &mut Gpu, kv: Inkling2KvCodec, n: usize) {
     let cfg = Inkling2Config::from_metadata_json(&hfq.metadata_json).expect("config");
     let weights = Inkling2Weights::load(hfq, &cfg).expect("weights");
@@ -401,6 +413,11 @@ fn refuse_past(hfq: &HfqFile, gpu: &mut Gpu, kv: Inkling2KvCodec, n: usize) {
                 "load max_seq {} was not refused with the capacity message naming {n}: {e}",
                 n + 1
             );
+            eprintln!(
+                "cap: {} N1_REFUSAL names {n} (load max_seq {} refused with the capacity message)",
+                gpu.arch,
+                n + 1
+            );
         }
     }
 }
@@ -409,7 +426,10 @@ fn refuse_past(hfq: &HfqFile, gpu: &mut Gpu, kv: Inkling2KvCodec, n: usize) {
 #[ignore = "needs the typed-XTS artifact, a filler text and a gfx1201 / gfx1100 / gfx1151 card (minutes to hours)"]
 fn admitted_max_full_prompt() {
     let art = std::env::var("INKLING2_MQ4").expect("set INKLING2_MQ4");
-    let filler = std::env::var("INKLING2_NEEDLE_FILLER").expect("set INKLING2_NEEDLE_FILLER");
+    // The N + 1 only mode makes no admitted load and no prefill, so it needs no filler.
+    let n1_only = std::env::var("INKLING2_CAP_N1_ONLY").as_deref() == Ok("1");
+    let filler = (!n1_only)
+        .then(|| std::env::var("INKLING2_NEEDLE_FILLER").expect("set INKLING2_NEEDLE_FILLER"));
     let want: usize = std::env::var("INKLING2_CAP_MAX_SEQ")
         .map(|s| s.parse().expect("INKLING2_CAP_MAX_SEQ"))
         .unwrap_or(INKLING2_NATIVE_CONTEXT);
@@ -417,8 +437,12 @@ fn admitted_max_full_prompt() {
         .map(|s| s.parse().expect("INKLING2_CAP_DECODE"))
         .unwrap_or(64);
     assert!(steps >= 4, "INKLING2_CAP_DECODE below 4");
-    // Admit only: stop after the admitted load (no prefill, no decode), then the N + 1 refusal.
+    // Admit only: stop after the admitted load (no prefill, no decode).
     let admit_only = std::env::var("INKLING2_CAP_ADMIT_ONLY").as_deref() == Ok("1");
+    assert!(
+        !(admit_only && n1_only),
+        "INKLING2_CAP_ADMIT_ONLY and INKLING2_CAP_N1_ONLY are exclusive"
+    );
     let mib = |b: u64| b >> 20;
     let t_load = Instant::now();
     let hfq = HfqFile::open(std::path::Path::new(&art)).expect("open artifact");
@@ -442,12 +466,29 @@ fn admitted_max_full_prompt() {
     let expect: Option<usize> = std::env::var("INKLING2_CAP_EXPECT")
         .ok()
         .map(|s| s.parse().expect("INKLING2_CAP_EXPECT"));
+    if n1_only {
+        // A fresh process, no admitted load before this one: the N + 1 load sees the budget the first load of a
+        // process sees, so the capacity refusal must name exactly N.
+        let n = expect
+            .expect("INKLING2_CAP_N1_ONLY=1 needs INKLING2_CAP_EXPECT (the admitted max_seq N)");
+        assert!(
+            n < INKLING2_NATIVE_CONTEXT,
+            "INKLING2_CAP_EXPECT {n} is the native range, not a card cap: N + 1 is not a capacity refusal"
+        );
+        eprintln!(
+            "cap: {} N1_ONLY: no admitted load in this process, free {} MiB at init",
+            gpu.arch,
+            free_mib(&gpu)
+        );
+        refuse_past(&hfq, &mut gpu, kv, n);
+        gpu.drain_pool();
+        return;
+    }
     let peaks = Peaks::start();
     let free_init = free_mib(&gpu);
     // Cold load at the request; a refusal names the reachable N, which is
     // loaded instead (a few rows of pool drift between loads re-resolve).
     let mut req = want;
-    let mut card_capped = false;
     let mut oversized = false;
     let (gw, gs) = loop {
         let mark = gpu.hip.slab_stats();
@@ -466,7 +507,6 @@ fn admitted_max_full_prompt() {
                     n >= steps + 4096 && n < req,
                     "reachable {n} vs request {req}"
                 );
-                card_capped = true;
                 req = n;
             }
         }
@@ -498,9 +538,6 @@ fn admitted_max_full_prompt() {
         gs.free_gpu(&mut gpu);
         gw.free_gpu(&mut gpu);
         gpu.drain_pool();
-        if card_capped {
-            refuse_past(&hfq, &mut gpu, kv, n);
-        }
         peaks.finish();
         return;
     }
@@ -515,7 +552,10 @@ fn admitted_max_full_prompt() {
 
     // Full prompt: filler, a needle at half depth, the question at the end.
     let p = n - steps;
-    let fill_ids = tok.encode(&std::fs::read_to_string(&filler).expect("filler"));
+    let fill_ids = tok.encode(
+        &std::fs::read_to_string(filler.as_deref().expect("INKLING2_NEEDLE_FILLER"))
+            .expect("filler"),
+    );
     assert!(fill_ids.len() > 1000, "filler too short");
     let secret = "VK7Q-2XNM-8RTD";
     let needle = tok.encode(&format!(
@@ -614,9 +654,6 @@ fn admitted_max_full_prompt() {
     Box::new(b).free_gpu(&mut gpu);
     gpu.drain_pool();
     let free_end = free_mib(&gpu);
-    if card_capped {
-        refuse_past(&hfq, &mut gpu, kv, n);
-    }
     let [proc_vram, dev_vram, dev_gtt, rss] = peaks.finish();
     eprintln!(
         "cap: {} PROVEN_MAX_SEQ {n}: peak process VRAM {} MiB, device VRAM used {} MiB, device GTT used {} MiB, host RSS {} MiB (VmHWM {} MiB); free {free_end} MiB after teardown vs {free_init} MiB at init",
