@@ -1,0 +1,18 @@
+{
+  "arch": "gfx1100",
+  "card": "RX 7900 XTX (this box, therock hipcc, HIP 7.16)",
+  "constant": "select_entry_a8_gfx11 qt49 (2, 1) at all widths",
+  "covers": true,
+  "records": [
+    {
+      "path": "receipts/selectors/evidence/qt49_gfx11_oracle_sweep.json",
+      "sha256": "111283a2c84d8061eef8c0e13bc88c5329b0f641bc0039ff004fb99026a93996"
+    }
+  ],
+  "schema": "pm.selector_receipt.v1",
+  "summary": "Node bench moe_grouped_qt49_gfx11_oracle (examples/moe_grouped_qt49_gfx11_oracle.rs), routed experts E128/top6, gate/up [2176,2560] and down [2560,1280], grouped-row bound (the selector input) 2032..13232. nt2r1 wins outright at bound >= 4048 (gate/up -14% at 4048, -21% at 13232 vs nt1r1; down -13%/-20%) and is tied-best at bound 2032 (gate/up best, down -2% vs nt1r2, inside run-to-run noise). nt2r2 (direct weights, RF=2) is 2.1-2.8x slower than nt2r1 in every cell (gate_up 1214 vs 537 us at bound 2032, 6972 vs 2526 us at 13232), so RF=2 is never selected: no rf2 threshold exists at 104 B groups on gfx1100 (contrast qt44, where nt2r2 wins >= 4096 rows). No nt4r1 is built (no VGPR headroom proof) and no xlds analogue is admitted (the wide-entry class has no evidence basis here). Every entry of every cell is bit-identical to the first (order-independent FNV-64 over every live output row) and to a CPU recompute of 128 sampled outputs (same fold order and rounding).",
+  "value": [
+    2,
+    1
+  ]
+}

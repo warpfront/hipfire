@@ -3741,7 +3741,7 @@ fn experts_rows(
     // `HIPFIRE_INKLING2_QT48_GROUPED=1` a symmetric-AWQ qt48 body on gfx1201
     // runs the grouped A8 core at the end of the F32-producer path, and under
     // `HIPFIRE_INKLING2_QT49_GROUPED=1` a symmetric-AWQ qt49 body on gfx1201
-    // does the same at its own width (the fused
+    // or gfx1100 does the same at its own width (the fused
     // producer arms stay unreachable: routes stay F16/F16, so the qt44-only
     // prepared path can never see 168/104 B groups).
     let slow_body = layer.experts.first().is_some_and(|x| {
@@ -3756,7 +3756,7 @@ fn experts_rows(
         && layer.experts.first().is_some_and(|x| {
             x.gate_up.gpu_dtype == DType::MQ3G256V2 && x.gate_up.awq_scale.is_some()
         })
-        && gpu.arch_caps.is_gfx1201();
+        && (gpu.arch_caps.is_gfx1201() || gpu.arch_caps.is_gfx1100());
     let route_row = n == 1
         && c.mode.grouped
         && c.routes.experts == PrefillActTier::A8
