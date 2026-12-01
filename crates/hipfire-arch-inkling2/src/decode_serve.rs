@@ -1213,6 +1213,12 @@ pub mod owned_glue {
             if crate::railgun_decode::lab::prepare_error() {
                 return decline_bucket("lab-forced owned prepare error".into());
             }
+            // With the allocation registry off (the load-start gate found no corpus and no tool) admission could
+            // only decline `RegistryNotEnabled`: say that, once, before any corpus work that would decline with
+            // a different, misleading reason.
+            if let Some(d) = registry_declined(hip_bridge::registry::enabled()) {
+                return HostPrepared::Declined(d);
+            }
             if self.tables.is_none() {
                 match self.gpu.owned_subst_register() {
                     Ok(t) => *self.tables = Some(t),
@@ -1384,6 +1390,16 @@ fn registry_enabled(
         && !matches!(corpus(), crate::owned_program::CorpusSource::Absent(_))
 }
 
+/// The decline of an owned attempt while the allocation registry is off: load-sticky `RegistryNotEnabled`.
+/// Checked first in the host's prepare, before any corpus work, so that a load whose gate found no corpus and
+/// no tool ([`registry_enabled`]) logs the registry as the reason instead of the corpus lookup's own message.
+fn registry_declined(registry_on: bool) -> Option<crate::railgun_decode::Declined> {
+    (!registry_on).then_some(crate::railgun_decode::Declined {
+        scope: crate::railgun_decode::DeclineScope::LoadSticky,
+        reason: crate::railgun_decode::DeclineReason::RegistryNotEnabled,
+    })
+}
+
 /// The load-start half of the owned default: turn the allocation registry on (the ledger's provenance; it records
 /// from this call on, so it runs before the first model allocation of the load). A no-op off exact gfx1100, under
 /// the kill switch, and when no receipt corpus resolves and none can be built ([`registry_enabled`]); the owned
@@ -1516,6 +1532,50 @@ mod owned_default_tests {
         assert!(!registry_enabled(&caps("gfx1201"), true, || Found(
             "corpus".into()
         )));
+    }
+
+    /// The absent-tool arm end to end over the pure halves: with no corpus and no tool the gate leaves the
+    /// registry off, and the first owned attempt then declines `RegistryNotEnabled` (load-sticky) before any
+    /// corpus work, never the corpus-absent reason. With the registry on nothing is declined here.
+    #[test]
+    fn an_absent_tool_with_no_corpus_declines_registry_not_enabled() {
+        use crate::owned_program::{resolve_corpus, CorpusCandidates};
+        let none = std::path::PathBuf::from("local");
+        let source = || {
+            resolve_corpus(
+                &CorpusCandidates {
+                    explicit: None,
+                    pack: None,
+                    local: std::slice::from_ref(&none),
+                    binary: false,
+                },
+                &|_| false,
+            )
+        };
+        let registry_on = registry_enabled(&caps("gfx1100"), true, source);
+        assert!(
+            !registry_on,
+            "no corpus and no tool: the registry stays off"
+        );
+        let d = registry_declined(registry_on).expect("a registry-off prepare declines");
+        assert_eq!(d.scope, crate::railgun_decode::DeclineScope::LoadSticky);
+        assert_eq!(
+            d.reason,
+            crate::railgun_decode::DeclineReason::RegistryNotEnabled
+        );
+        // A locatable tool turns the registry on: no decline here, the corpus build follows.
+        let with_tool = || {
+            resolve_corpus(
+                &CorpusCandidates {
+                    explicit: None,
+                    pack: None,
+                    local: std::slice::from_ref(&none),
+                    binary: true,
+                },
+                &|_| false,
+            )
+        };
+        assert!(registry_declined(registry_enabled(&caps("gfx1100"), true, with_tool)).is_none());
     }
 
     #[test]

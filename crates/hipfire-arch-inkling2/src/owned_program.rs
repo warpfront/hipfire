@@ -158,8 +158,15 @@ fn local_dir(hot_dir: &Path, kv_f16: bool) -> PathBuf {
 }
 
 /// Where this process's owned program corpus comes from. `kv_f16` is the load's codec; `None` (the registry
-/// prelude, which runs before the codec is read) looks in both codecs' per-user directories.
+/// prelude, which runs before the codec is read) looks in both codecs' per-user directories. The corpus tool
+/// is looked up here; a caller that also runs it ([`ensure_corpus`]) locates it once and uses
+/// [`corpus_source_with`], so what it decided on and what it spawns can never differ.
 pub fn corpus_source(gpu: &Gpu, kv_f16: Option<bool>) -> CorpusSource {
+    corpus_source_with(gpu, kv_f16, locate_corpus_tool().is_some())
+}
+
+/// [`corpus_source`] with the corpus tool's lookup result (`binary`) supplied by the caller.
+pub fn corpus_source_with(gpu: &Gpu, kv_f16: Option<bool>, binary: bool) -> CorpusSource {
     let ctx = gpu.railgun_provision_context();
     let local: Vec<PathBuf> = match kv_f16 {
         Some(f16) => vec![local_dir(&ctx.hot_dir, f16)],
@@ -175,26 +182,33 @@ pub fn corpus_source(gpu: &Gpu, kv_f16: Option<bool>) -> CorpusSource {
             explicit: explicit.as_deref(),
             pack: pack.as_deref(),
             local: &local,
-            binary: locate_corpus_tool().is_some(),
+            binary,
         },
         &has_index,
     )
 }
 
 /// Make the corpus of `source` exist: a found directory is returned as it is, an absent one is its reason,
-/// and a provisionable one runs `railgun-jit-corpus from-cache` for `spec` (blocking, at most `timeout`; the
-/// outcome is recorded per cache fingerprint, so a refusal is not re-run by the next process). The caller has
-/// warmed the hot cache.
+/// and a provisionable one first runs `prepare`, then `railgun-jit-corpus from-cache` for `spec` (blocking,
+/// at most `timeout`; the outcome is recorded per cache fingerprint, so a refusal is not re-run by the next
+/// process). The caller has warmed the hot cache; `prepare` loads what the warm token never does: the
+/// program's copy and fill nodes name railgun's transport modules, which exist in the hot cache only once
+/// something compiled them, and the subcommand refuses a program with any node whose module has no hot cache
+/// entry. A failing `prepare` is the decline reason; nothing is spawned or recorded.
 pub fn ensure_corpus_with(
     source: CorpusSource,
     spec: &ProvisionSpec,
     binary: Option<&Path>,
     timeout: std::time::Duration,
+    prepare: &mut dyn FnMut() -> Result<(), String>,
 ) -> Result<PathBuf, String> {
     match source {
         CorpusSource::Found(dir) => Ok(dir),
         CorpusSource::Absent(why) => Err(why),
         CorpusSource::Provisionable => {
+            prepare().map_err(|e| {
+                format!("no receipt corpus: the railgun transport kernels could not be loaded: {e}")
+            })?;
             eprintln!(
                 "[inkling2-owned] building the local receipt corpus for this install (first load, once): {}",
                 spec.out_dir.display()
@@ -215,9 +229,10 @@ pub fn ensure_corpus_with(
 }
 
 /// The first-owned-attempt half of the corpus: after the retained-PM4 warm token has warmed the hot cache and
-/// the owned modules are loaded, build the per-user corpus when none resolves. `Err` is the load-sticky
-/// decline reason (a failure, timeout or missing tool): the retained PM4 route serves, never an error.
-pub fn ensure_corpus(gpu: &Gpu, kv_f16: bool) -> Result<PathBuf, String> {
+/// the owned modules are loaded, build the per-user corpus when none resolves (loading railgun's transport
+/// kernels into the hot cache first). `Err` is the load-sticky decline reason (a failure, timeout or missing
+/// tool): the retained PM4 route serves, never an error.
+pub fn ensure_corpus(gpu: &mut Gpu, kv_f16: bool) -> Result<PathBuf, String> {
     let ctx = gpu.railgun_provision_context();
     let out_dir = local_dir(&ctx.hot_dir, kv_f16);
     let spec = ProvisionSpec {
@@ -228,9 +243,15 @@ pub fn ensure_corpus(gpu: &Gpu, kv_f16: bool) -> Result<PathBuf, String> {
         pack_dir: ctx.installed_pack_dir,
         out_dir,
     };
-    let source = corpus_source(gpu, Some(kv_f16));
     let binary = locate_corpus_tool();
-    ensure_corpus_with(source, &spec, binary.as_deref(), corpus_provision::TIMEOUT)
+    let source = corpus_source_with(gpu, Some(kv_f16), binary.is_some());
+    ensure_corpus_with(
+        source,
+        &spec,
+        binary.as_deref(),
+        corpus_provision::TIMEOUT,
+        &mut || gpu.railgun_transport_digests().map(|_| ()),
+    )
 }
 
 fn hex(b: &[u8]) -> String {
@@ -1583,7 +1604,7 @@ mod tests {
                 let path = self.root.join(name);
                 let text = format!(
                     "#!/bin/sh\necho \"$@\" >> '{calls}'\n\
-                     OUT=\"\"\nwhile [ $# -gt 0 ]; do [ \"$1\" = --out ] && OUT=\"$2\"; shift; done\n{body}\n",
+                     OUT=\"\"\nCACHE=\"\"\nwhile [ $# -gt 0 ]; do [ \"$1\" = --out ] && OUT=\"$2\"; [ \"$1\" = --cache ] && CACHE=\"$2\"; shift; done\n{body}\n",
                     calls = self.root.join("calls").display()
                 );
                 write_executable(&path, &text);
@@ -1600,7 +1621,13 @@ mod tests {
                 binary: Option<&Path>,
             ) -> Result<PathBuf, String> {
                 let _g = spawn_lock();
-                ensure_corpus_with(source, &self.spec, binary, Duration::from_secs(20))
+                ensure_corpus_with(
+                    source,
+                    &self.spec,
+                    binary,
+                    Duration::from_secs(20),
+                    &mut || Ok(()),
+                )
             }
         }
 
@@ -1696,10 +1723,117 @@ mod tests {
                     &rig.spec,
                     Some(&bin),
                     Duration::from_millis(150),
+                    &mut || Ok(()),
                 )
                 .expect_err("timeout")
             };
             assert!(e.contains("was killed"), "{e}");
+        }
+
+        /// A `from-cache` that, like the real subcommand, refuses (exit 2, `missing` named, nothing
+        /// published) unless railgun's two transport modules are in the hot cache directory it is given.
+        const NEEDS_TRANSPORT: &str = "\
+            if [ -f \"$CACHE/railgun_copy.hsaco\" ] && [ -f \"$CACHE/railgun_fill.hsaco\" ]; then\n\
+              mkdir -p \"$OUT.tmp\" && echo '{}' > \"$OUT.tmp/index.json\" && rm -rf \"$OUT\" && mv \"$OUT.tmp\" \"$OUT\"\n\
+              echo '{\"status\":\"ok\"}'\n\
+            else\n\
+              echo '{\"status\":\"refused\",\"reason\":\"node railgun_copy (module railgun_copy): no hot cache entry\",\"missing\":[{\"module\":\"railgun_copy\"},{\"module\":\"railgun_fill\"}]}'\n\
+              exit 2\n\
+            fi";
+
+        fn load_transport(hot: &Path) -> Result<(), String> {
+            std::fs::write(hot.join("railgun_copy.hsaco"), b"obj").map_err(|e| e.to_string())?;
+            std::fs::write(hot.join("railgun_fill.hsaco"), b"obj").map_err(|e| e.to_string())
+        }
+
+        /// The clean-install bug: the owned warm token never compiles railgun's copy/fill modules, so the
+        /// subcommand refused the program. The transport kernels are now loaded before it is spawned, in the
+        /// same process, so the first load builds the corpus.
+        #[test]
+        fn the_transport_kernels_are_loaded_before_the_subcommand_is_spawned() {
+            let rig = Rig::new("transport");
+            let bin = rig.script("fc-needs-transport", NEEDS_TRANSPORT);
+            let hot = rig.spec.hot_dir.clone();
+            let loaded = std::cell::Cell::new(0);
+            let dir = {
+                let _g = spawn_lock();
+                ensure_corpus_with(
+                    CorpusSource::Provisionable,
+                    &rig.spec,
+                    Some(&bin),
+                    Duration::from_secs(20),
+                    &mut || {
+                        loaded.set(loaded.get() + 1);
+                        load_transport(&hot)
+                    },
+                )
+            }
+            .expect("built on the first load");
+            assert_eq!(loaded.get(), 1);
+            assert_eq!(dir, rig.spec.out_dir);
+            assert!(dir.join("index.json").is_file());
+            // The next process (a fresh resolve) finds the built corpus and neither loads nor spawns.
+            let calls = rig.calls();
+            let again = {
+                let _g = spawn_lock();
+                ensure_corpus_with(
+                    CorpusSource::Found(dir.clone()),
+                    &rig.spec,
+                    Some(&bin),
+                    Duration::from_secs(20),
+                    &mut || panic!("a found corpus must not load or build anything"),
+                )
+            };
+            assert_eq!(again, Ok(dir));
+            assert_eq!(rig.calls(), calls, "a built corpus is never rebuilt");
+        }
+
+        /// Without the pre-spawn load the refusal names the missing modules, so it is not recorded (a later
+        /// process must retry); with it the same cache then builds.
+        #[test]
+        fn without_the_pre_spawn_load_the_missing_module_refusal_is_not_persisted() {
+            let rig = Rig::new("noload");
+            let bin = rig.script("fc-needs-transport", NEEDS_TRANSPORT);
+            let e = rig
+                .ensure(CorpusSource::Provisionable, Some(&bin))
+                .expect_err("refused: nothing loaded the transport modules");
+            assert!(e.contains("no hot cache entry"), "{e}");
+            assert!(
+                !rig.spec.hot_dir.join(corpus_provision::MARKER).exists(),
+                "a missing-module refusal must not be recorded"
+            );
+            let hot = rig.spec.hot_dir.clone();
+            let _g = spawn_lock();
+            let dir = ensure_corpus_with(
+                CorpusSource::Provisionable,
+                &rig.spec,
+                Some(&bin),
+                Duration::from_secs(20),
+                &mut || load_transport(&hot),
+            )
+            .expect("builds once the modules are loaded");
+            assert!(dir.join("index.json").is_file());
+        }
+
+        #[test]
+        fn a_failing_transport_load_is_the_decline_reason_and_spawns_nothing() {
+            let rig = Rig::new("prepfail");
+            let bin = rig.script("fc-unused", PUBLISH);
+            let e = {
+                let _g = spawn_lock();
+                ensure_corpus_with(
+                    CorpusSource::Provisionable,
+                    &rig.spec,
+                    Some(&bin),
+                    Duration::from_secs(20),
+                    &mut || Err("hipcc failed".into()),
+                )
+            }
+            .expect_err("declined");
+            assert!(e.starts_with("no receipt corpus"), "{e}");
+            assert!(e.contains("hipcc failed"), "{e}");
+            assert_eq!(rig.calls(), "", "nothing may be spawned");
+            assert!(!rig.spec.hot_dir.join(corpus_provision::MARKER).exists());
         }
     }
 }
