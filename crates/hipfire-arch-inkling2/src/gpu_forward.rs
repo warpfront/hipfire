@@ -572,7 +572,7 @@ pub(crate) fn xts_expert_stage(
     let phys = crate::weights::xts_down_dims(cfg).1;
     let k_top = cfg.n_expert_used;
     let n_exp = cfg.n_experts;
-    // Width of the uploaded expert buffers: the layers's per-expert
+    // Width of the uploaded expert buffers: the layer's per-expert
     // WeightTensors name it, the pointer tables do not.
     let slow_qt48 = experts
         .first()
