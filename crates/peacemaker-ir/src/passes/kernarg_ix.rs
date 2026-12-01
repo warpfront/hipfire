@@ -155,6 +155,14 @@ pub(super) enum Node {
     /// workgroup-uniform).
     FirstLane(Ix),
     LaneMask(u32),
+    /// The scalar result of the wave32 `v_readfirstlane_b32` at one static
+    /// site outside every CFG cycle (sealed-table analysis, second stage
+    /// only): one 32-bit value of unknown bits, written once per wave. It is
+    /// not [`Node::FirstLane`] (no expression for its source, no EXEC
+    /// precondition), not dispatch-uniform, never an address or index-bind
+    /// witness, and the sole leaf `table_entry` admits besides loads and
+    /// kernarg scalars. Two sites are two tokens even with one source.
+    WaveRead32(InstId),
 }
 impl Node {
     fn bits(self) -> u8 {
@@ -225,6 +233,7 @@ impl Interner {
             | Node::Ent(_)
             | Node::Carry { .. }
             | Node::FirstLane(_)
+            | Node::WaveRead32(_)
             | Node::LaneMask(_) => {
                 self.uni.insert(ix, false);
                 return false;
@@ -313,6 +322,10 @@ impl Interner {
     }
     pub fn load(&mut self, inst: InstId) -> Ix {
         self.mk(Node::Load(inst), &[])
+    }
+    /// The token of the `v_readfirstlane_b32` definition site `inst`.
+    pub fn wave_read32(&mut self, inst: InstId) -> Ix {
+        self.mk(Node::WaveRead32(inst), &[])
     }
     /// A 64-bit constant from a signed immediate (two's complement).
     pub fn imm64(&mut self, v: i64) -> Ix {
@@ -845,7 +858,11 @@ impl Interner {
             Node::K32(_) | Node::K64(_) | Node::Opaque(..) => LEAF_ATOM,
             Node::Entry(EntryReg::WorkitemIdPacked) => LEAF_LANE,
             Node::Entry(_) => LEAF_WG,
-            Node::Load(_) | Node::Ent(_) | Node::Carry { .. } | Node::LaneMask(_) => LEAF_OTHER,
+            Node::Load(_)
+            | Node::Ent(_)
+            | Node::Carry { .. }
+            | Node::LaneMask(_)
+            | Node::WaveRead32(_) => LEAF_OTHER,
             Node::FirstLane(a)
             | Node::Lo(a)
             | Node::Hi(a)
@@ -1071,6 +1088,7 @@ fn to_expr(
         | Node::Sel(..)
         | Node::MulSU24(..)
         | Node::FirstLane(_)
+        | Node::WaveRead32(_)
         | Node::LaneMask(_) => return Err("witness-unsupported-op"),
         Node::Lo(_) | Node::Hi(_) | Node::Sra31(_) | Node::Carry { .. } => {
             return Err("witness-unmatched-half")
@@ -1173,6 +1191,7 @@ pub(super) fn table_entry(
     };
     match it.node(index) {
         Some(Node::Load(_)) => {}
+        Some(Node::WaveRead32(_)) => {}
         Some(Node::K32(o)) if classify(o) == KargKind::Scalar => {}
         _ => return Err("sealed-entry-index"),
     }

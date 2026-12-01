@@ -92,7 +92,7 @@ use crate::kernarg::{
     SealedTableUse, SideReads, Sinks, Unresolved, HIDDEN_GRID_KINDS,
 };
 use crate::metadata::Kernarg;
-use crate::operand::{ImmField, InlineConst, Operand, Special};
+use crate::operand::{ImmField, InlineConst, Modifiers, Operand, Special};
 use crate::reg::Kind;
 use crate::wait::Counter;
 
@@ -1178,10 +1178,10 @@ struct SealedCand {
     inst: InstId,
     pos: usize,
     table_arg_offset: u32,
-    /// The 32-bit index value (`Load(_)` or `K32(_)` node).
+    /// The 32-bit index value (`Load(_)`, `K32(_)` or `WaveRead32(_)` node).
     index: Ix,
-    index_inst: Option<InstId>,
-    index_kernarg: Option<u32>,
+    /// The receipt descriptor of that index.
+    source: SealedIndex,
 }
 
 /// A qualified entry load: its table, bound and guard compares.
@@ -1331,6 +1331,11 @@ struct Analyzer<'k> {
     /// The workgroup-footprint analysis: branch edges add compare facts and
     /// EXEC predicates are tracked ([`State::facts`], [`State::lane_facts`]).
     wgf: bool,
+    /// Second-stage sealed analysis only ([`analyze_sealed_budgeted`]): a
+    /// wave32 `v_readfirstlane_b32` outside every CFG cycle names a
+    /// [`Node::WaveRead32`] token, which `table_entry` admits as a sealed
+    /// entry index guarded by an exclusive passing corridor.
+    wave_read: bool,
 }
 
 /// A1/A3/A4 facts for `kernel`. Never fails: an unsupported arch or ABI, or
@@ -1419,13 +1424,48 @@ pub fn analyze_guarded_budgeted(
 /// resolves, else `Unknown` with the exact rule; unqualifiable entry loads add
 /// `sealed-*` rules. The result is void without a matching `sealed_table`
 /// runtime witness.
+///
+/// Two stages. The analysis above runs unchanged first. Only when it ends
+/// `Unknown`, on a kernel with a `v_readfirstlane_b32`, it is rerun once with
+/// the wave-read index leaf enabled (see [`SealedIndex::ReadFirstLane`]); the
+/// rerun is adopted only when it is `Conditional` with nothing unresolved and
+/// at least one sealed table. Otherwise the first result is returned
+/// unchanged, so no kernel that is `Proven`, `Conditional` or `Unknown` today
+/// changes its facts, reasons or receipt unless the rerun fully certifies it.
+/// The leaf is never enabled in the plain, guarded or workgroup-footprint
+/// analyses.
 pub fn analyze_sealed(kernel: &Kernel, arch: Arch) -> KernargFacts {
     analyze_sealed_budgeted(kernel, arch, &A1Budget::default())
 }
 
 /// [`analyze_sealed`] under an explicit work bound.
 pub fn analyze_sealed_budgeted(kernel: &Kernel, arch: Arch, budget: &A1Budget) -> KernargFacts {
-    analyze_impl(kernel, arch, None, true, &[], budget)
+    let first = analyze_core(kernel, arch, None, true, &[], false, false, budget).0;
+    let has_read = kernel.body.layout.iter().any(|&id| {
+        kernel
+            .body
+            .insts
+            .get(id)
+            .is_some_and(|i| i.name(arch) == Some("v_readfirstlane_b32"))
+    });
+    if first.status != KernelStatus::Unknown
+        || !has_read
+        || first
+            .unresolved
+            .iter()
+            .any(|u| u.rule == RULE_FIXPOINT_BUDGET)
+    {
+        return first;
+    }
+    let second = analyze_core(kernel, arch, None, true, &[], false, true, budget).0;
+    if second.status == KernelStatus::Conditional
+        && second.unresolved.is_empty()
+        && !second.sealed.is_empty()
+    {
+        second
+    } else {
+        first
+    }
 }
 
 fn analyze_impl(
@@ -1436,7 +1476,7 @@ fn analyze_impl(
     excluded: &[(u32, u32)],
     budget: &A1Budget,
 ) -> KernargFacts {
-    analyze_core(kernel, arch, guards, sealed, excluded, false, budget).0
+    analyze_core(kernel, arch, guards, sealed, excluded, false, false, budget).0
 }
 
 /// The unguarded analysis (`sealed` = [`analyze_sealed`]) together with the
@@ -1448,7 +1488,7 @@ pub(super) fn analyze_for_wg(
     sealed: bool,
     budget: &A1Budget,
 ) -> (KernargFacts, Option<WgInput>) {
-    analyze_core(kernel, arch, None, sealed, &[], true, budget)
+    analyze_core(kernel, arch, None, sealed, &[], true, false, budget)
 }
 
 /// One write access attributed to an argument and its exact address witness.
@@ -1478,6 +1518,7 @@ fn analyze_core(
     sealed: bool,
     excluded: &[(u32, u32)],
     wg: bool,
+    wave_read: bool,
     budget: &A1Budget,
 ) -> (KernargFacts, Option<WgInput>) {
     let (args, size) = match &kernel.abi {
@@ -1613,6 +1654,7 @@ fn analyze_core(
         probe: RefCell::new((None, 0)),
         flags: sealed || wg,
         wgf: wg,
+        wave_read,
     };
     let ins = match an.fixpoint(budget) {
         Ok(ins) => ins,
@@ -1629,7 +1671,7 @@ fn analyze_core(
             .into_values()
             .collect();
         cands.sort_by_key(|c| c.pos);
-        let (qualified, rej) = an.qualify(cands);
+        let (qualified, rej) = an.qualify(cands, &ins);
         rejected = rej;
         if !qualified.is_empty() {
             if let Some(ctx) = an.sealed.as_mut() {
@@ -1647,6 +1689,7 @@ fn analyze_core(
             rec = Rec::new(entry_loaded);
             an.record(&ins, &mut rec);
             sealed_uses = an.assemble_sealed(&rec);
+            an.check_wave_read_tables(&mut rec);
         }
     }
     if wg {
@@ -1680,7 +1723,7 @@ fn analyze_core(
     };
     let mut out = finish(facts, &layout, Some(rec), &supplied, sealed_uses);
     if probe_null && out.status != KernelStatus::Unknown {
-        let (replay, _) = analyze_core(kernel, arch, None, false, excluded, true, budget);
+        let (replay, _) = analyze_core(kernel, arch, None, false, excluded, true, false, budget);
         for a in &mut out.args {
             a.null_guarded = replay.args.iter().any(|b| {
                 b.null_guarded
@@ -2874,8 +2917,17 @@ impl<'k> Analyzer<'k> {
             if matches!(name.as_str(), "v_readfirstlane_b32" | "v_mov_b32_dpp") {
                 if let Some(d) = part.fields.iter().find(|f| f.def) {
                     // Under the entry EXEC lane 0 of the wave is active: the
-                    // result is the source's lane-0 value.
+                    // result is the source's lane-0 value. The second-stage
+                    // sealed analysis names an eligible site's result by its
+                    // definition site instead, whatever EXEC is: it stands for
+                    // one scalar value of unknown bits, not for any lane.
+                    let token = if name == "v_readfirstlane_b32" {
+                        self.wave_read_token(pos)
+                    } else {
+                        Ix::NONE
+                    };
                     let x = match srcs.first() {
+                        _ if !token.is_none() => token,
                         Some(&s) if name == "v_readfirstlane_b32" && st.exec_exact == Some(0) => {
                             let mut it = self.ix.borrow_mut();
                             let src = ixof(
@@ -4677,9 +4729,14 @@ impl<'k> Analyzer<'k> {
         {
             return None;
         }
-        let (index_inst, index_kernarg) = match it.node(shape.index) {
-            Some(Node::Load(i)) => (Some(i), None),
-            Some(Node::K32(o)) => (None, Some(o)),
+        // The wave-read leaf is an `s_load_b64` entry only (v1): a vector
+        // load indexed by the token stays an ordinary, refused read.
+        let source = match it.node(shape.index) {
+            Some(Node::Load(i)) => SealedIndex::Load { pc: self.pos_of(i) },
+            Some(Node::K32(o)) => SealedIndex::Kernarg { offset: o },
+            Some(Node::WaveRead32(i)) if path == MemPath::Smem => {
+                SealedIndex::ReadFirstLane { pc: self.pos_of(i) }
+            }
             _ => return None,
         };
         ctx.cands.borrow_mut().insert(
@@ -4689,8 +4746,7 @@ impl<'k> Analyzer<'k> {
                 pos: dec.pos,
                 table_arg_offset: shape.table_arg_offset,
                 index: shape.index,
-                index_inst,
-                index_kernarg,
+                source,
             },
         );
         None
@@ -4717,7 +4773,11 @@ impl<'k> Analyzer<'k> {
     }
 
     /// Prove the guard of every candidate entry load (see [`analyze_sealed`]).
-    fn qualify(&self, cands: Vec<SealedCand>) -> (BTreeMap<InstId, SealedSite>, Vec<Unresolved>) {
+    fn qualify(
+        &self,
+        cands: Vec<SealedCand>,
+        ins: &[Option<State>],
+    ) -> (BTreeMap<InstId, SealedSite>, Vec<Unresolved>) {
         let mut out: BTreeMap<InstId, SealedSite> = BTreeMap::new();
         let mut rejected = Vec::new();
         for c in cands {
@@ -4733,13 +4793,13 @@ impl<'k> Analyzer<'k> {
                 });
                 continue;
             }
-            match self.table_guard(&c) {
+            let proof = match c.source {
+                SealedIndex::ReadFirstLane { .. } => self.corridor_guard(&c, ins),
+                _ => self.table_guard(&c),
+            };
+            match proof {
                 Ok((bound, guard_pcs)) => {
-                    let index = match (c.index_inst, c.index_kernarg) {
-                        (Some(i), _) => SealedIndex::Load { pc: self.pos_of(i) },
-                        (None, Some(offset)) => SealedIndex::Kernarg { offset },
-                        (None, None) => unreachable!("a candidate has an index"),
-                    };
+                    let index = c.source;
                     let bit = 1u8 << out.len();
                     out.insert(
                         c.inst,
@@ -4760,6 +4820,270 @@ impl<'k> Analyzer<'k> {
             }
         }
         (out, rejected)
+    }
+
+    /// The wave-read token of the instruction at layout position `pos`
+    /// (second-stage sealed analysis only): minted for a plain VOP1
+    /// `v_readfirstlane_b32 sD, vS` (one ordinary SGPR dword, one VGPR dword,
+    /// no modifiers, no literal) on wave32, outside every CFG cycle, so the
+    /// site writes one value at most once per wave. `Ix::NONE` for anything
+    /// else, which leaves the result unwitnessed.
+    fn wave_read_token(&self, pos: usize) -> Ix {
+        if !self.wave_read || self.wave != Wave::Wave32 || self.pos_cyclic[pos] {
+            return Ix::NONE;
+        }
+        let Some(dec) = &self.decoded[pos] else {
+            return Ix::NONE;
+        };
+        let inst = dec.inst;
+        let plain_fields = match &inst.fields {
+            FormFields::None => true,
+            FormFields::Bits { honored, .. } => honored.is_empty(),
+            _ => false,
+        };
+        let plain = dec.parts.len() == 1
+            && inst.form == Form::Vop1
+            && plain_fields
+            && inst.mods == Modifiers::default()
+            && inst.literal.is_none()
+            && matches!(
+                inst.operands[..],
+                [Operand::Reg(d), Operand::Reg(s)]
+                    if d.kind == Kind::S && d.len == 1 && s.kind == Kind::V && s.len == 1
+            );
+        if !plain {
+            return Ix::NONE;
+        }
+        self.ix.borrow_mut().wave_read32(dec.id)
+    }
+
+    /// The guard of an entry load indexed by a wave-read token: one direct
+    /// scalar branch whose passing edge is the load's only way in. Walking
+    /// back from the load's block through unique predecessors (every block
+    /// between is unconditional with one predecessor, outside every cycle)
+    /// must reach a distinct-successor `s_cbranch_scc0/1` through its passing
+    /// edge. The branch's SCC, replayed from the block-entry state that joins
+    /// every path in (so the token and the bound are the same values on all
+    /// of them) and defined inside the branch block, must be exactly the
+    /// strict unsigned compare `token <u bound` (an `s_cmp_*_u32` and its
+    /// negation only), holding on the passing edge. The bound is a constant
+    /// or a 4-aligned scalar kernarg. The signed pair `0 <=s i <s n` of the
+    /// legacy proof is not accepted here, and neither is any compare whose
+    /// roles are swapped or whose bound is another token.
+    fn corridor_guard(
+        &self,
+        c: &SealedCand,
+        ins: &[Option<State>],
+    ) -> Result<(SealedBound, Vec<u32>), &'static str> {
+        use crate::cfg::Cond;
+        let (site, _) = self.walk_setup(c.pos)?;
+        let blocks = &self.body.blocks;
+        let mut cur = site;
+        let (branch, cond, passing_taken) = 'back: {
+            for _ in 0..blocks.len() {
+                let [pred] = blocks[cur].preds[..] else {
+                    return Err("sealed-index-unguarded");
+                };
+                let p = pred.0;
+                match &blocks[p].term {
+                    Terminator::Branch {
+                        cond,
+                        taken,
+                        fallthrough,
+                    } => {
+                        if taken == fallthrough {
+                            return Err("sealed-guard-corridor");
+                        }
+                        let passing_taken = if taken.0 == cur {
+                            true
+                        } else if fallthrough.0 == cur {
+                            false
+                        } else {
+                            return Err("sealed-guard-corridor");
+                        };
+                        break 'back (p, *cond, passing_taken);
+                    }
+                    Terminator::FallThrough | Terminator::Jump(_) => {
+                        if blocks[p].succs.len() != 1 || blocks[p].succs[0].0 != cur {
+                            return Err("sealed-guard-corridor");
+                        }
+                        cur = p;
+                    }
+                    Terminator::EndPgm | Terminator::Unreachable => {
+                        return Err("sealed-guard-corridor");
+                    }
+                }
+            }
+            return Err("sealed-guard-corridor");
+        };
+        if !matches!(cond, Cond::Scc0 | Cond::Scc1) {
+            return Err("sealed-index-unguarded");
+        }
+        // The SCC value on the passing edge.
+        let pass_scc = (cond == Cond::Scc1) == passing_taken;
+        let Some(mut st) = ins[branch].clone() else {
+            return Err("sealed-site-unreachable");
+        };
+        // Only a compare inside the branch block counts.
+        st.scc = Val::default();
+        let mut def = None;
+        let mut prev = Ix::NONE;
+        for pos in blocks[branch].range.0..blocks[branch].range.1 {
+            if self.decoded[pos].is_none() {
+                return Err("sealed-guard-undecoded");
+            }
+            self.step(&mut st, pos, None, false);
+            if st.scc.ix != prev {
+                def = Some(pos);
+                prev = st.scc.ix;
+            }
+        }
+        let Some(def) = def else {
+            return Err("sealed-index-unguarded");
+        };
+        let compare = self.decoded[def]
+            .as_ref()
+            .map(|d| norm_name(d.parts[0].name))
+            .is_some_and(|n| n.starts_with("s_cmp_") && n.ends_with("_u32"));
+        if !compare {
+            return Err("sealed-index-unguarded");
+        }
+        let (b, negated) = {
+            let it = self.ix.borrow();
+            let (mut atom, mut negated) = (st.scc.ix.live(), false);
+            while let Some(Node::Not(g)) = it.node(atom) {
+                atom = g;
+                negated = !negated;
+            }
+            match it.node(atom) {
+                Some(Node::Ltu { a, b }) if a == c.index => (b, negated),
+                _ => return Err("sealed-index-unguarded"),
+            }
+        };
+        // `token <u bound` holds on the passing edge exactly when SCC differs
+        // from the compare's negation there.
+        if pass_scc == negated {
+            return Err("sealed-index-unguarded");
+        }
+        let bound = self.bound_of(b).ok_or("sealed-index-unguarded")?;
+        Ok((bound, vec![def as u32]))
+    }
+
+    /// Second-stage sealed analysis: a table that has an entry indexed by a
+    /// wave-read token must be accessed on its argument only by qualified
+    /// entry fetches (every other access of the argument is refused), and
+    /// every read whose base derives from such an entry must be dominated by
+    /// that entry's load (a pointer register never written on some path into
+    /// the read, or written by another entry, is not the entry the guard
+    /// protects).
+    fn check_wave_read_tables(&self, rec: &mut Rec) {
+        let Some(qualified) = self.sealed.as_ref().and_then(|s| s.qualified.as_ref()) else {
+            return;
+        };
+        let tables: BTreeSet<u32> = qualified
+            .values()
+            .filter(|s| matches!(s.index, SealedIndex::ReadFirstLane { .. }))
+            .map(|s| s.table_arg_offset)
+            .collect();
+        for offset in tables {
+            let Some(i) = self.layout.args.iter().position(|a| a.offset == offset) else {
+                continue;
+            };
+            let Some(accesses) = rec.accesses.get(&Target::Declared(i)) else {
+                continue;
+            };
+            let stray: Vec<InstId> = accesses
+                .iter()
+                .map(|a| a.inst)
+                .filter(|inst| !qualified.contains_key(inst))
+                .collect();
+            for inst in stray {
+                let detail = self
+                    .body
+                    .layout
+                    .iter()
+                    .position(|&id| id == inst)
+                    .and_then(|pos| self.decoded[pos].as_ref())
+                    .and_then(|d| d.inst.text(self.arch).ok())
+                    .unwrap_or_default();
+                rec.unresolved.push(Unresolved {
+                    inst: Some(inst),
+                    rule: "sealed-table-other-access",
+                    detail,
+                });
+            }
+        }
+        let entries: Vec<(u8, usize)> = qualified
+            .iter()
+            .filter(|(_, s)| matches!(s.index, SealedIndex::ReadFirstLane { .. }))
+            .filter_map(|(inst, s)| rec.sealed_entries.get(inst).map(|e| (s.bit, e.pc as usize)))
+            .collect();
+        if entries.is_empty() {
+            return;
+        }
+        let block_of = |pos: usize| {
+            self.body
+                .blocks
+                .iter()
+                .position(|b| b.range.0 <= pos && pos < b.range.1)
+        };
+        let dom = self.dominators();
+        let mut loose: Vec<(InstId, usize)> = Vec::new();
+        for a in &rec.sealed_accesses {
+            for &(bit, entry) in &entries {
+                if a.mask & bit == 0 {
+                    continue;
+                }
+                let at = a.pc as usize;
+                let dominated = match (block_of(entry), block_of(at)) {
+                    (Some(be), Some(ba)) if be == ba => entry < at,
+                    (Some(be), Some(ba)) => dom[ba][be],
+                    _ => false,
+                };
+                if !dominated {
+                    loose.push((a.inst, at));
+                }
+            }
+        }
+        for (inst, at) in loose {
+            let detail = self.decoded[at]
+                .as_ref()
+                .and_then(|d| d.inst.text(self.arch).ok())
+                .unwrap_or_default();
+            rec.unresolved.push(Unresolved {
+                inst: Some(inst),
+                rule: "sealed-table-use-not-dominated",
+                detail,
+            });
+        }
+    }
+
+    /// `dom[b][a]`: block `a` dominates block `b` on the structural CFG (every
+    /// edge counts, including those the replay prunes; a block with no path
+    /// from the entry is dominated by everything).
+    fn dominators(&self) -> Vec<Vec<bool>> {
+        let blocks = &self.body.blocks;
+        let n = blocks.len();
+        let mut dom = vec![vec![true; n]; n];
+        dom[0] = (0..n).map(|a| a == 0).collect();
+        let mut changed = true;
+        while changed {
+            changed = false;
+            for b in 1..n {
+                let mut new = vec![true; n];
+                for p in &blocks[b].preds {
+                    for (x, &d) in new.iter_mut().zip(&dom[p.0]) {
+                        *x &= d;
+                    }
+                }
+                new[b] = true;
+                if new != dom[b] {
+                    dom[b] = new;
+                    changed = true;
+                }
+            }
+        }
+        dom
     }
 
     /// The blocks that can reach the block of layout position `pos` (all
@@ -5546,7 +5870,7 @@ mod tests {
 
     /// A gfx1201 wave32 HSA kernel from llvm-mc words (kernarg pointer in
     /// s[0:1]) with the given `.args` (name, offset, size, value kind).
-    fn kernel(words: &[u32], args: &[(&str, u32, u32, &str)]) -> Kernel {
+    pub(super) fn kernel(words: &[u32], args: &[(&str, u32, u32, &str)]) -> Kernel {
         let mut body = Body::default();
         let mut at = 0;
         while at < words.len() {
@@ -6315,7 +6639,7 @@ mod tests {
             "nested P[Q[i]] indexing",
         );
     }
-    const POSITIVE: &[u32] = &[
+    pub(super) const POSITIVE: &[u32] = &[
         0xf4004100, 0xf8000000, 0xf4002200, 0xf8000010, 0xf4000280, 0xf8000018, 0xf4000400,
         0xf800001c, 0xbfc70000, 0xf40002c3, 0xf8000000, 0xf4000443, 0xf8000004, 0xbfc70000,
         0xbf0a0a0b, 0xbfa1000f, 0xbe8c000b, 0x860d9f0b, 0x848c830c, 0xa9920c04, 0xf4002389,
@@ -6933,3 +7257,7 @@ mod tests {
         assert_eq!(ops(&ng(&[&add, &NG_STORE])), [None, None]);
     }
 }
+
+#[cfg(test)]
+#[path = "kernargs_wave_read_tests.rs"]
+mod wave_read_tests;
