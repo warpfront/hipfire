@@ -174,7 +174,8 @@ impl OwnedSubstSet {
     /// The seams the exact-gfx1151 (Halo) owned program substitutes: the mix family. The Halo tag bit marks
     /// the set as Halo's, so [`OwnedArch::admit_scope`] refuses it on any other card and refuses
     /// [`Self::M4B`] on this one. Each closed family adds its seam here (see [`HALO_HIPCC_OBJECTS`]).
-    pub const HALO: Self = Self(HALO_TAG | (1 << Subst::Mix as u8));
+    pub const HALO: Self =
+        Self(HALO_TAG | (1 << Subst::Mix as u8) | (1 << Subst::AttnPartial as u8));
 
     fn bit(s: Subst) -> u8 {
         1 << (s as u8)
@@ -324,7 +325,18 @@ pub const HALO_PINNED_OBJECTS: &[&obj::PinnedObject] = &[];
 /// hipcc objects the exact-gfx1151 scope loads before collection. Hook: a work item that closes a family
 /// with a hipcc object (own partial, post, route pair, sink, flat hi/lo, flat segs) adds its
 /// [`HipccObject`] here and its seam to [`OwnedSubstSet::HALO`]. Empty today.
-pub const HALO_HIPCC_OBJECTS: &[HipccObject] = &[];
+pub const HALO_HIPCC_OBJECTS: &[HipccObject] = &[
+    HipccObject {
+        module: INKLING2_ATTN_FA2_POS_OWN_GFX11_MODULE,
+        src: INKLING2_ATTN_FA2_POS_OWN_GFX11_HIP_SRC,
+        symbol: INKLING2_ATTN_FA2_PARTIAL_POS_OWN_GFX11,
+    },
+    HipccObject {
+        module: INKLING2_ATTN_FA2_POS_OWN_GFX11_Q8_MODULE,
+        src: INKLING2_ATTN_FA2_POS_OWN_GFX11_Q8_HIP_SRC,
+        symbol: INKLING2_ATTN_FA2_PARTIAL_POS_OWN_GFX11_Q8,
+    },
+];
 
 impl Gpu {
     /// [`Gpu::owned_subst_register`] on exact gfx1151: the 11 Halo mix twins, then [`HALO_PINNED_OBJECTS`]
@@ -844,6 +856,7 @@ mod tests {
         assert_eq!(OwnedArch::Gfx1100.substs(), OwnedSubstSet::M4B);
         assert_eq!(OwnedArch::Gfx1151.substs(), OwnedSubstSet::HALO);
         assert!(OwnedSubstSet::HALO.contains(Subst::Mix));
+        assert!(OwnedSubstSet::HALO.contains(Subst::AttnPartial));
         assert!(!OwnedSubstSet::HALO.contains(Subst::Hilo));
     }
 
