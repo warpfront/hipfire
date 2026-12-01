@@ -158,7 +158,7 @@ developer_callsite	*	HIPFIRE_EMBED_ENGINE_TRACE#developer_var=ok.as_deref.==Some
 developer_callsite	*	HIPFIRE_EMBED_GEMM#developer_var=ok.as_deref
 developer_callsite	*	HIPFIRE_EMBED_GEMM#developer_var=ok.is_some_and
 developer_callsite	*	HIPFIRE_EMBED_PHASE#developer_var=ok.as_deref.==Some("1")
-developer_callsite	*	HIPFIRE_EMBED_VISION_OFFLOAD#developer_var=-
+developer_callsite	*	HIPFIRE_EMBED_VISION_OFFLOAD#developer_var=ok
 developer_callsite	*	HIPFIRE_EMIT_TOKEN_IDS#developer_bool=false
 developer_callsite	*	HIPFIRE_EMIT_TOKEN_IDS#developer_var=ok.as_deref.==Some("1")
 developer_callsite	*	HIPFIRE_EMU_BF16_H#developer_bool=false

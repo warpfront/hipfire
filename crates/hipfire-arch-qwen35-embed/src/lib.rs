@@ -68,13 +68,13 @@
 //!   saves disk, not VRAM — it serves the same f16-GEMM path as the dir. Use
 //!   `examples/compare_tensor --features lab` to check a build's per-tensor
 //!   error sits at its format's bit-width level.
-//! - **The vision tower can live in host RAM.** It is ~250 MB of the model's
-//!   ~740 MB and only an image request touches it, so when the card cannot
-//!   hold everything (`HIPFIRE_EMBED_VISION_OFFLOAD`, unset = auto) the
-//!   tower's weights are host-mapped and read over PCIe, leaving the trunk
-//!   resident. Text-only embedding then runs on a card whose desktop is
-//!   holding most of it, instead of failing to load; image requests pay PCIe
-//!   reads. `examples/vision_smoke --features lab` exercises the tower alone.
+//! - **The vision tower streams by default.** `vision.mode=auto/on` keeps
+//!   its large matrices in host RAM after the same FP16 conversion as the
+//!   resident route, using two bounded VRAM staging slots during images.
+//!   `resident` uploads the whole tower; `off` skips it. Under auto/on,
+//!   `HIPFIRE_EMBED_VISION_OFFLOAD=1` retains the direct host-mapped route
+//!   and `=0` forces resident placement for comparisons.
+//!   `examples/vision_smoke --features lab` exercises the tower alone.
 
 pub mod bundle;
 pub mod carrier;

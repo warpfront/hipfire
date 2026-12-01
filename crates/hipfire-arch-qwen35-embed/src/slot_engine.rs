@@ -30,7 +30,7 @@
 //! traffic does not.
 
 use crate::bundle::EmbedBundle;
-use crate::carrier::{assemble_input, load_qwen35_embed_from_source};
+use crate::carrier::{assemble_input, load_qwen35_embed_from_source_with_vision_mode};
 use crate::config::InputKind;
 use crate::forward::{encode_embeddings_batch, EncodeInput};
 use hipfire_runtime::loader_api::ModelSource;
@@ -61,6 +61,7 @@ const DEFAULT_BATCH_ROWS: usize = 4096;
 #[derive(Clone, Debug)]
 pub struct EmbedEngineConfig {
     pub model_path: std::path::PathBuf,
+    pub vision_mode: String,
     /// Requests per forward. The daemon's slot count, which is the
     /// concurrency the operator asked to be able to serve at once.
     pub max_batch_requests: usize,
@@ -81,6 +82,7 @@ impl EmbedEngineConfig {
     pub fn from_slot_config(cfg: &SlotEngineConfig) -> Self {
         Self {
             model_path: cfg.model_path.clone(),
+            vision_mode: cfg.vision_mode.clone(),
             max_batch_requests: cfg.n_slots.max(1),
             max_batch_rows: if cfg.max_batch_tokens == 0 {
                 DEFAULT_BATCH_ROWS
@@ -162,7 +164,11 @@ impl EmbedSlotEngine {
                         return Err(e);
                     }
                 };
-                let bundle = match load_qwen35_embed_from_source(&mut gpu, src) {
+                let bundle = match load_qwen35_embed_from_source_with_vision_mode(
+                    &mut gpu,
+                    src,
+                    &cfg.vision_mode,
+                ) {
                     Ok(b) => b,
                     Err(e) => {
                         let _ = ready_tx.send(Err(e.clone()));
@@ -597,6 +603,7 @@ mod tests {
     fn the_slot_configs_two_concurrency_knobs_map_onto_requests_and_rows() {
         let cfg = EmbedEngineConfig::from_slot_config(&config());
         assert_eq!(cfg.model_path, PathBuf::from("/models/embed"));
+        assert_eq!(cfg.vision_mode, "off");
         // `n_slots` is how many requests may share one forward.
         assert_eq!(cfg.max_batch_requests, 6);
         // `max_batch_tokens` bounds the rows in it.

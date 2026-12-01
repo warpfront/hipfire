@@ -100,16 +100,23 @@ pub fn load_qwen35_embed_bundle(
     src: ModelSource,
     ctx: &mut LoadCtx<'_>,
 ) -> Result<EmbedBundle, String> {
-    load_qwen35_embed_from_source(ctx.gpu, src)
+    load_qwen35_embed_from_source_with_vision_mode(ctx.gpu, src, &ctx.vision_mode)
 }
 
-/// The loader body without [`LoadCtx`]. This arch reads nothing else off the
-/// context — no KV mode, no sequence hint, no sidecar paths (the tower is
-/// either in the trunk or nowhere) — so the slot engine, which owns its own
-/// GPU and has no load context to hand over, calls this directly.
+/// Load without [`LoadCtx`], using the schema's default vision mode.
 pub fn load_qwen35_embed_from_source(
     gpu: &mut rdna_compute::Gpu,
     src: ModelSource,
+) -> Result<EmbedBundle, String> {
+    load_qwen35_embed_from_source_with_vision_mode(gpu, src, hipfire_config::vision_mode_default())
+}
+
+/// The slot engine owns its GPU, so it carries the resolved mode rather than
+/// constructing a generation load context (no KV, sequence or sidecar).
+pub(crate) fn load_qwen35_embed_from_source_with_vision_mode(
+    gpu: &mut rdna_compute::Gpu,
+    src: ModelSource,
+    vision_mode: &str,
 ) -> Result<EmbedBundle, String> {
     let st: &dyn ModelSourceTrait = match &src {
         ModelSource::Hfq(h) => h,
@@ -155,7 +162,7 @@ pub fn load_qwen35_embed_from_source(
 
     let skiplist_ids = skiplist_token_ids(&BundleVocab(&tokenizer), &config.skiplist_words);
 
-    let weights = load_weights(gpu, &src, &config)?;
+    let weights = load_weights(gpu, &src, &config, vision_mode)?;
     let state = GdnEncodeState::new(gpu, &config)?;
 
     eprintln!(
