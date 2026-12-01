@@ -1325,6 +1325,22 @@ impl Qwen4Bundle {
                 self.state.max_seq_len
             ));
         }
+        // A staged DFlash2 continuation retains the session turn's reused
+        // prefix so cancellation can restore both lane owners to that mark.
+        let prefill_rewind = !reset
+            && capture
+            && start_pos > 0
+            && self.session_hold_dflash_prefill_start(start_pos, end_pos);
+        let prefix_len = if prefill_rewind {
+            hidden_out.as_deref().map_or(0, |out| out.len())
+        } else {
+            0
+        };
+        let prefix_rows = if prefill_rewind {
+            prefix_len / self.dflash_row_width()
+        } else {
+            0
+        };
         let max_chunk = self
             .execution
             .as_ref()
@@ -1347,9 +1363,17 @@ impl Qwen4Bundle {
         }
         let mut offset = 0usize;
         let mut last_argmax = None;
+        let mut trimmed_protected_suffix = false;
         while offset < tokens.len() {
             if abort() {
-                self.reset_recurrent(gpu)?;
+                if prefill_rewind {
+                    if offset > 0 {
+                        self.session_rewind_dflash_prefill_start(gpu, start_pos, end_pos)
+                            .map_err(|error| error.to_string())?;
+                    }
+                } else {
+                    self.reset_recurrent(gpu)?;
+                }
                 return Ok(SpecAdvance::Aborted);
             }
             self.poll_npu_trunk(gpu)
@@ -1374,13 +1398,16 @@ impl Qwen4Bundle {
                 self.read_dflash_capture(gpu, rows, out)
                     .map_err(|error| error.to_string())?;
                 // A long prompt keeps only the rows the draft reads.
-                self.trim_dflash_rows(out);
+                trimmed_protected_suffix |= self.trim_dflash_rows(out, prefix_rows);
             }
             if self.session_next_boundary() == Some(start_pos + end) {
                 self.spec_advance_session_boundary(gpu, start_pos + end)
                     .map_err(|e| e.to_string())?;
             }
             offset = end;
+            if prefill_rewind {
+                hipfire_runtime::prefill_progress::report(offset, tokens.len());
+            }
         }
         if self.state.position != end_pos {
             return Err(format!(
@@ -1396,6 +1423,13 @@ impl Qwen4Bundle {
         } else {
             None
         };
+        if trimmed_protected_suffix {
+            // Middle suffix rows were dropped, so the protected prefix is no
+            // longer contiguous with the captured tail.
+            if let Some(out) = hidden_out.as_deref_mut() {
+                out.drain(..prefix_len);
+            }
+        }
         Ok(SpecAdvance::Ready {
             last_argmax: last_argmax.expect("non-empty spec advance produced no argmax"),
             last_logits,

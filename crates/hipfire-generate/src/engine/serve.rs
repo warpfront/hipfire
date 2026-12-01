@@ -1068,10 +1068,7 @@ fn keep_record(
     tokens: &[u32],
     drafter: Option<&mut (dyn Speculator + 'static)>,
 ) -> Result<(), String> {
-    if lanes.window_records() != drafter.is_some() || !make_room(lanes, &mut runner.records) {
-        return Ok(());
-    }
-    if park_record(lanes, gpus, tag, tokens, drafter)? {
+    if park_record(lanes, gpus, &mut runner.records, tag, tokens, drafter)? {
         runner.records.push(LaneRecord {
             tag,
             tokens: tokens.to_vec(),
@@ -1080,28 +1077,25 @@ fn keep_record(
     Ok(())
 }
 
-/// Move the resident state, which ran `ran`, into lane `tag` as a record: a
-/// record never decodes, so its seed is never run. A window (MTP) store takes
-/// the speculative request's `drafter` state with it ([`MeshLanes::park_window`]),
-/// then the drafter resets for the next request. `Ok(false)`: nothing moved
-/// (an AR request on a window store, a speculative one on an AR store, or a
-/// refused park); `Err`: ownership or reset is not attested. The caller
-/// must quarantine the load.
+/// Move the drained resident state into a conversation record. The record
+/// never decodes, so its seed is never run. The caller must quarantine the load
+/// after an unattested transfer or drafter reset.
 fn park_record(
     lanes: &mut dyn MeshLanes,
     gpus: &mut Gpus,
+    records: &mut Vec<LaneRecord>,
     tag: u64,
     ran: &[u32],
-    drafter: Option<&mut (dyn Speculator + 'static)>,
+    mut drafter: Option<&mut (dyn Speculator + 'static)>,
 ) -> Result<bool, String> {
-    // The park refuses a state that does not sit after `ran`, before it
-    // moves anything.
+    if !lanes.can_park_record(ran.len(), drafter.as_deref_mut()) || !make_room(lanes, records) {
+        return Ok(false);
+    }
     let parked = match drafter {
-        Some(drafter) if lanes.window_records() => lanes
+        Some(drafter) => lanes
             .park_window(gpus, tag, ran, &[0], &mut *drafter, 0)
             .map(|()| Some(drafter)),
-        None if !lanes.window_records() => lanes.park(gpus, tag, ran, &[], 0, 0).map(|()| None),
-        _ => return Ok(false),
+        None => lanes.park(gpus, tag, ran, &[], 0, 0).map(|()| None),
     };
     match parked {
         Ok(Some(drafter)) => reset_parked_drafter(&mut gpus.devices[0], drafter)
@@ -1271,15 +1265,10 @@ fn park_cancelled(
         Some(at) => at < prompt.len(),
         None => ran.len() < prompt.len(),
     };
-    if !lanes.keeps_records()
-        || lanes.window_records() != drafter.is_some()
-        || ran.is_empty()
-        || !keeps
-        || !make_room(lanes, &mut runner.records)
-    {
+    if !lanes.keeps_records() || ran.is_empty() || !keeps {
         return None;
     }
-    match park_record(lanes, gpus, tag, ran, drafter) {
+    match park_record(lanes, gpus, &mut runner.records, tag, ran, drafter) {
         Ok(true) => {}
         Ok(false) => return None,
         Err(error) => return Some(Err(error)),

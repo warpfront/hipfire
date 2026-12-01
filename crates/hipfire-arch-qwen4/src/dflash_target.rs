@@ -72,10 +72,25 @@ impl Qwen4Bundle {
         }
     }
 
-    /// Drop leading rows of the drafter's feature sink past its window.
-    pub(crate) fn trim_dflash_rows(&self, out: &mut Vec<f32>) {
-        if let Some(window) = self.dflash.as_ref().and_then(|target| target.window) {
-            hipfire_runtime::dflash2_spec::trim_feature_rows(out, self.dflash_row_width(), window);
+    /// Drop leading rows of the drafter's feature sink past its window,
+    /// preserving `prefix_rows` while a staged prefill can still rewind there.
+    pub(crate) fn trim_dflash_rows(&self, out: &mut Vec<f32>, prefix_rows: usize) -> bool {
+        let Some(window) = self.dflash.as_ref().and_then(|target| target.window) else {
+            return false;
+        };
+        let row_elems = self.dflash_row_width();
+        if prefix_rows == 0 {
+            hipfire_runtime::dflash2_spec::trim_feature_rows(out, row_elems, window);
+            return false;
+        }
+        let held = out.len() / row_elems;
+        let suffix_rows = held.saturating_sub(prefix_rows);
+        if suffix_rows > 2 * window {
+            let drop = suffix_rows - window;
+            out.drain(prefix_rows * row_elems..(prefix_rows + drop) * row_elems);
+            true
+        } else {
+            false
         }
     }
 

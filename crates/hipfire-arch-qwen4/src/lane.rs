@@ -1353,6 +1353,7 @@ fn new_payload(
     slot: usize,
     ring_rows: usize,
     spec_cfg: Option<SpecAlloc>,
+    retain_stream: bool,
 ) -> Result<(Qwen4State, Option<LaneSpec>), String> {
     // Every lane with a capture ring (MTP or external-verify) rolls back to a snapshot.
     let mirror = if ring_rows > 0 || spec_cfg.is_some() {
@@ -1361,7 +1362,7 @@ fn new_payload(
         census::AR_LANE_MIRROR
     };
     let mut state = bundle
-        .new_lane_state(gpu, mirror)
+        .new_lane_state(gpu, mirror, retain_stream)
         .map_err(|e| format!("admit: allocate lane {slot}: {e}"))?;
     if ring_rows > 0 {
         if let Err(error) =
@@ -2698,6 +2699,7 @@ impl Qwen4LaneStore {
     fn preallocate_payloads(&mut self, gpu: &mut Gpu, bundle: &Qwen4Bundle) -> Result<(), String> {
         let store_ring_rows = self.ring_rows;
         let (narrow_ring_rows, wide_lanes) = self.ring_split();
+        let retain_stream = self.external_rows > 1;
         let store_spec_cfg = self
             .spec
             .as_ref()
@@ -2716,7 +2718,8 @@ impl Qwen4LaneStore {
                 narrow_ring_rows,
                 store_spec_cfg,
             );
-            let (mut state, mut spec) = new_payload(gpu, bundle, slot, ring_rows, spec_cfg)?;
+            let (mut state, mut spec) =
+                new_payload(gpu, bundle, slot, ring_rows, spec_cfg, retain_stream)?;
             // The first provision of a short prompt then finds its context mapped and
             // zeroed ([`map_first_chunk`]) instead of paying one blocking fill per arena.
             if let Err(error) = map_first_chunk(gpu, &mut state, spec.as_mut()) {
@@ -2991,6 +2994,7 @@ impl Qwen4LaneStore {
             .as_ref()
             .and_then(|s| s.config.spec_lanes)
             .unwrap_or(usize::MAX);
+        let retain_stream = self.external_rows > 1;
         self.table
             .admit_in(epoch, prompt, preferred, |slot, existing, pristine| {
                 let (ring_rows, spec_cfg) = slot_payload_shape(
@@ -3019,7 +3023,9 @@ impl Qwen4LaneStore {
                         synced?;
                         Ok(None)
                     }
-                    None => new_payload(gpu, bundle, slot, ring_rows, spec_cfg).map(Some),
+                    None => {
+                        new_payload(gpu, bundle, slot, ring_rows, spec_cfg, retain_stream).map(Some)
+                    }
                 }
             })
     }
@@ -3048,6 +3054,7 @@ impl Qwen4LaneStore {
         }
         let (narrow_ring_rows, wide_lanes) = self.ring_split();
         let wide_ring_rows = self.ring_rows;
+        let retain_stream = self.external_rows > 1;
         let spec_cfg = self
             .spec
             .as_ref()
@@ -3094,7 +3101,8 @@ impl Qwen4LaneStore {
                     } else {
                         narrow_ring_rows
                     };
-                    let (state, mut spec) = new_payload(gpu, bundle, slot, ring_rows, spec_cfg)?;
+                    let (state, mut spec) =
+                        new_payload(gpu, bundle, slot, ring_rows, spec_cfg, retain_stream)?;
                     let seeded = match (spec_cfg, spec.as_mut(), parts.as_ref()) {
                         (Some(_), Some(spec), Some(parts)) => spec.promote(gpu, parts),
                         _ => Ok(()),

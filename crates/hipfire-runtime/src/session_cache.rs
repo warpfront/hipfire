@@ -4394,6 +4394,41 @@ impl SessionDriver {
             prefix.len() as u64,
             prefix_fingerprint(prefix),
         );
+        self.retain_prefill_start_key(key)
+    }
+
+    /// Keep an AR turn's prefill-start mark without needing the caller to own
+    /// the request prompt. Forced advances start at or beyond its end.
+    pub fn retain_turn_prefill_start(
+        &mut self,
+        state: &dyn SessionState,
+        start: usize,
+        end: usize,
+    ) -> bool {
+        let Some((prompt, turn_route)) = self.turn.as_ref() else {
+            return false;
+        };
+        let route = *turn_route;
+        if route != SessionRoute::Ar
+            || start == 0
+            || start >= prompt.len()
+            || end <= start
+            || end > prompt.len()
+        {
+            return false;
+        }
+        let Some(scope) = state.snapshot_scope(route) else {
+            return false;
+        };
+        let key = (
+            self.cache.domain.scoped(&scope),
+            start as u64,
+            prefix_fingerprint(&prompt[..start]),
+        );
+        self.retain_prefill_start_key(key)
+    }
+
+    fn retain_prefill_start_key(&mut self, key: Key) -> bool {
         if self
             .cache
             .resident_pending
@@ -4418,12 +4453,48 @@ impl SessionDriver {
         prefix: &[u32],
     ) -> Result<(), String> {
         let route = self.turn_route().ok_or("prefill rewind has no turn")?;
+        self.rewind_prefill_start_key(gpu, state, route, prefix.len(), prefix_fingerprint(prefix))
+    }
+
+    /// Rewind the current AR prefill to its reused prefix, leaving the
+    /// resident turn mark available for a later lane transfer.
+    pub fn rewind_turn_prefill_start(
+        &mut self,
+        gpu: &mut Gpu,
+        state: &mut dyn SessionState,
+        start: usize,
+        end: usize,
+    ) -> Result<(), String> {
+        let Some((prompt, turn_route)) = self.turn.as_ref() else {
+            return Err("prefill rewind has no turn".into());
+        };
+        let route = *turn_route;
+        if route != SessionRoute::Ar
+            || start == 0
+            || start >= prompt.len()
+            || end <= start
+            || end > prompt.len()
+        {
+            return Err("prefill rewind is outside the AR turn's prefill".into());
+        }
+        let fingerprint = prefix_fingerprint(&prompt[..start]);
+        self.rewind_prefill_start_key(gpu, state, route, start, fingerprint)
+    }
+
+    fn rewind_prefill_start_key(
+        &mut self,
+        gpu: &mut Gpu,
+        state: &mut dyn SessionState,
+        route: SessionRoute,
+        position: usize,
+        fingerprint: u64,
+    ) -> Result<(), String> {
         let resident = self
             .cache
             .resident
             .as_ref()
             .ok_or("prefill rewind lost its mark")?;
-        if resident.key.1 != prefix.len() as u64 || resident.key.2 != prefix_fingerprint(prefix) {
+        if resident.key.1 != position as u64 || resident.key.2 != fingerprint {
             return Err("prefill rewind mark does not match the start".into());
         }
         restore_resident(
@@ -4433,7 +4504,7 @@ impl SessionDriver {
             resident,
             &mut self.cache.host_restores_total,
         )?;
-        if state.live_position(route) != Some(prefix.len()) {
+        if state.live_position(route) != Some(position) {
             return Err("prefill rewind did not restore all owners to the start".into());
         }
         Ok(())

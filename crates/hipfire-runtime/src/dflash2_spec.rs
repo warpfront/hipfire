@@ -464,6 +464,25 @@ impl Speculator for Dflash2Speculator {
         if let Some(vs) = self.verify_scratch.as_mut() {
             vs.clear();
         }
+        // A long retry can prefill without the old rows, but an abort must
+        // leave those rows available if the next retry is shorter.
+        let mut saved_rows = None;
+        if cache_hit && prefill_start > 0 {
+            let first_read = self
+                .feature_window
+                .map_or(0, |window| prompt_tokens.len().saturating_sub(window));
+            if prefill_start <= first_read
+                && self.check_host_rows(self.host_tokens.len()).is_ok()
+                && self.can_resume_at(&prompt_tokens[..prefill_start], prefill_start)
+            {
+                let old_base = self.host_base;
+                if old_base <= prefill_start {
+                    let mut rows = std::mem::take(&mut self.target_hidden_host);
+                    rows.truncate((prefill_start - old_base) * self.row_elems());
+                    saved_rows = Some((rows, old_base));
+                }
+            }
+        }
         let (fill, start) = if cache_hit {
             self.reuse_host(prompt_tokens, prefill_start)?;
             (prefill_tokens, prefill_start)
@@ -472,6 +491,8 @@ impl Speculator for Dflash2Speculator {
             (prompt_tokens, 0)
         };
         self.check_host_rows(start)?;
+        let prefix_len = self.target_hidden_host.len();
+        let prefix_base = self.host_base;
         let advance = target.spec_advance(
             gpu,
             fill,
@@ -479,14 +500,23 @@ impl Speculator for Dflash2Speculator {
             !cache_hit,
             abort,
             Some(&mut self.target_hidden_host),
-        )?;
-        let (last_argmax, last_logits) = match advance {
+        );
+        if cache_hit && start > 0 && !matches!(advance.as_ref(), Ok(SpecAdvance::Ready { .. })) {
+            self.target_hidden_host.truncate(prefix_len);
+            self.host_base = prefix_base;
+            if let Some((rows, base)) = saved_rows.take() {
+                self.target_hidden_host = rows;
+                self.host_base = base;
+            }
+        }
+        let (last_argmax, last_logits) = match advance? {
             SpecAdvance::Aborted => return Ok(PrefillOutcome::Aborted),
             SpecAdvance::Ready {
                 last_argmax,
                 last_logits,
             } => (last_argmax, last_logits),
         };
+        drop(saved_rows);
         self.rebase_host(start + fill.len())?;
         self.host_tokens.extend_from_slice(fill);
         self.check_host_rows(start + fill.len())?;
@@ -1257,6 +1287,12 @@ impl Dflash2Speculator {
             return Err("Dflash2Speculator: only a greedy neutral request drafts in a lane".into());
         }
         self.check_host_rows(position)?;
+        if self.host_tokens.len() != position {
+            return Err(format!(
+                "Dflash2Speculator: {} draft tokens, expected {position}",
+                self.host_tokens.len()
+            ));
+        }
         let mut scratch = match spare {
             Some(spare) => {
                 let mut scratch = spare.scratch;
@@ -1300,6 +1336,38 @@ impl Dflash2Speculator {
             vs.clear();
         }
         lane
+    }
+}
+
+fn lane_context_is_parkable(
+    sampled: bool,
+    penalized: bool,
+    row_elems: usize,
+    rows_len: usize,
+    host_base: usize,
+    tokens_len: usize,
+    position: usize,
+) -> bool {
+    !sampled
+        && !penalized
+        && row_elems > 0
+        && rows_len % row_elems == 0
+        && host_base.checked_add(rows_len / row_elems) == Some(position)
+        && tokens_len == position
+}
+
+impl Dflash2Speculator {
+    /// Whether this greedy, neutral context is aligned for a lane at `position`.
+    pub fn can_park_lane(&self, position: usize) -> bool {
+        lane_context_is_parkable(
+            self.sampled(),
+            self.request.penalties_active(),
+            self.row_elems(),
+            self.target_hidden_host.len(),
+            self.host_base,
+            self.host_tokens.len(),
+            position,
+        )
     }
 }
 
@@ -1581,6 +1649,15 @@ mod tests {
             0,
             "keep 0 never trims"
         );
+    }
+    #[test]
+    fn lane_parking_requires_a_greedy_neutral_aligned_context() {
+        assert!(lane_context_is_parkable(false, false, 4, 0, 20, 20, 20));
+        assert!(lane_context_is_parkable(false, false, 4, 12, 17, 20, 20));
+        assert!(!lane_context_is_parkable(true, false, 4, 12, 17, 20, 20));
+        assert!(!lane_context_is_parkable(false, true, 4, 12, 17, 20, 20));
+        assert!(!lane_context_is_parkable(false, false, 4, 11, 17, 20, 20));
+        assert!(!lane_context_is_parkable(false, false, 4, 12, 17, 19, 20));
     }
 
     /// A session reuse keeps the host rows only when they were committed for

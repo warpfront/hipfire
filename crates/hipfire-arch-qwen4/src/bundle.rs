@@ -5227,6 +5227,27 @@ impl Qwen4Bundle {
         Ok(())
     }
 
+    pub(crate) fn session_hold_dflash_prefill_start(&mut self, start: usize, end: usize) -> bool {
+        self.dflash_windows()
+            && self
+                .with_session(|session, bundle| {
+                    session.retain_turn_prefill_start(bundle, start, end)
+                })
+                .unwrap_or(false)
+    }
+
+    pub(crate) fn session_rewind_dflash_prefill_start(
+        &mut self,
+        gpu: &mut Gpu,
+        start: usize,
+        end: usize,
+    ) -> Result<(), String> {
+        self.with_session(|session, bundle| {
+            session.rewind_turn_prefill_start(gpu, bundle, start, end)
+        })
+        .ok_or("DFlash2 prefill rewind has no session")?
+    }
+
     /// Next absolute position the running prefill must stop at and report.
     pub(crate) fn session_next_boundary(&self) -> Option<usize> {
         self.session.as_ref()?.next_boundary()
@@ -6203,7 +6224,7 @@ impl Qwen4Bundle {
         if self.ep.is_some() {
             return self.ep_commit_promotion(gpu, epoch);
         }
-        match self.commit_promotion_local_swap(gpu, epoch) {
+        match self.commit_promotion_local_swap(gpu, epoch, false) {
             Ok(()) => self.reset(gpu),
             Err(error) => Err(error.into_bundle_error()),
         }
@@ -6216,6 +6237,7 @@ impl Qwen4Bundle {
         &mut self,
         gpu: &mut Gpu,
         epoch: &hipfire_runtime::slot_batch::RequestEpoch,
+        keep_stream: bool,
     ) -> std::result::Result<(), PromotionFailure> {
         let mut sealing = false;
         let result = self.with_lanes(|store, bundle| {
@@ -6247,12 +6269,17 @@ impl Qwen4Bundle {
                     ));
                 }
             }
-            // Sealing can commit earlier GDN layers before a later launch
-            // fails, so a failed seal is not an intact refusal.
-            sealing = true;
-            bundle
-                .seal_gdn_streams(gpu)
-                .map_err(|error| error.to_string())?;
+            if keep_stream {
+                if bundle.state.gdn_stream_plan() != lane.state.gdn_stream_plan() {
+                    return Err("promotion: lane record has a different GDN stream".to_string());
+                }
+            } else {
+                // A failed seal can leave earlier layers committed.
+                sealing = true;
+                bundle
+                    .seal_gdn_streams(gpu)
+                    .map_err(|error| error.to_string())?;
+            }
             bundle.state.clamp_f16_valid();
             lane.state.clamp_f16_valid();
             bundle.state.swap_requests(&mut lane.state);
@@ -6281,6 +6308,7 @@ impl Qwen4Bundle {
         &self,
         gpu: &mut Gpu,
         mirror: StateMirror,
+        retain_stream: bool,
     ) -> Result<Qwen4State, BundleError> {
         // Attached roots need the mesh owner; detached band/rank calls
         // allocate the state local to their weight scope.
@@ -6291,12 +6319,31 @@ impl Qwen4Bundle {
             gpu,
             &self.config,
             self.state.max_seq_len,
-            self.state_format.lane(),
+            if retain_stream {
+                self.state_format
+            } else {
+                self.state_format.lane()
+            },
             self.state.qsa_backend(),
             self.weights.band_scope(),
             mirror,
         )
         .map_err(BundleError::State)
+    }
+
+    /// Carry bytes external lanes need beyond the native-MTP admission estimate.
+    pub fn external_lane_carry_bytes(&self, lanes: usize) -> Option<u64> {
+        let kind = self.state_format.gdn_stream;
+        if self.state_format.lane().gdn_stream == kind {
+            return Some(0);
+        }
+        let per_lane = Qwen4State::gdn_stream_device_bytes(
+            &self.config,
+            kind,
+            self.weights.band_scope(),
+            StateMirror::Snapshot,
+        )?;
+        u64::try_from(per_lane.checked_mul(lanes)?).ok()
     }
 
     pub(crate) fn lane_vocab(&self) -> usize {
@@ -6464,7 +6511,7 @@ impl Qwen4Bundle {
     /// store's states (the resident state's formats, QSA backend and context
     /// bound), snapshot-capable like the resident state.
     pub fn new_wave_state(&self, gpu: &mut Gpu) -> Result<Qwen4State, BundleError> {
-        self.new_lane_state(gpu, StateMirror::Snapshot)
+        self.new_lane_state(gpu, StateMirror::Snapshot, false)
     }
 
     /// One prefill wave: every lane's rows forwarded together

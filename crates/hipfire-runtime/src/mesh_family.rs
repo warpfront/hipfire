@@ -271,12 +271,14 @@ pub trait MeshLanes {
     fn ar_lanes(&self) -> bool {
         !self.windows()
     }
-    /// Whether a speculative request that finished (or was cancelled) on the
-    /// resident state is kept as a window record ([`Self::park_window`]);
-    /// otherwise an AR one is kept as an AR record ([`Self::park`]) and a
-    /// speculative one stays the resident live state.
-    fn window_records(&self) -> bool {
-        self.windows()
+    /// Whether a drained resident request can move to a conversation record.
+    /// Refuse before the engine gives up another record to make room.
+    fn can_park_record(
+        &self,
+        _position: usize,
+        drafter: Option<&mut (dyn crate::spec::Speculator + 'static)>,
+    ) -> bool {
+        self.windows() == drafter.is_some()
     }
     /// Whether a sampled speculative request may park into a window lane
     /// (the lane continues its seeded stream).

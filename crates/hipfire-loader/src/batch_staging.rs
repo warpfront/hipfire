@@ -764,6 +764,19 @@ fn stage_qwen4_lanes(
         ) else {
             return refuse("lane store device bytes overflow");
         };
+        // The native-MTP estimate does not charge the carry unless batch_exact
+        // is on. External lanes keep it for dormant resident records.
+        let need = if external_rows.is_some() {
+            let Some(need) = bundle
+                .external_lane_carry_bytes(requested)
+                .and_then(|carry| need.checked_add(carry))
+            else {
+                return refuse("lane store device bytes overflow");
+            };
+            need
+        } else {
+            need
+        };
         let free = match gpu.device_mem_info() {
             Ok((free, _)) => free as u64,
             Err(e) => return refuse(&format!("device memory query failed: {e}")),

@@ -115,7 +115,10 @@ impl Qwen4Bundle {
         if let Some(session) = self.session.as_mut() {
             session.mark_lane(tag, prompt, &held);
         }
-        match self.commit_promotion_local_swap(gpu, &epoch) {
+        // A dormant record never verifies in its lane. Keep its open GDN
+        // tile so the next resident prefill extends the same stream.
+        let keep_stream = remaining == 0 && self.dflash_windows();
+        match self.commit_promotion_local_swap(gpu, &epoch, keep_stream) {
             Ok(()) => {}
             Err(PromotionFailure::Refused(error)) => {
                 let _ = self.release_lane(&epoch);
@@ -298,7 +301,7 @@ impl Qwen4Bundle {
 
     /// Whether the engine lanes run DFlash2 windows: an external-verify store
     /// ([`Self::stage_lanes_external`]) under an armed DFlash2 drafter.
-    fn dflash_windows(&self) -> bool {
+    pub(super) fn dflash_windows(&self) -> bool {
         self.dflash.is_some() && self.lanes().is_some_and(|store| store.external_rows() > 1)
     }
 
@@ -596,11 +599,23 @@ impl MeshLanes for Qwen4Bundle {
     fn ar_lanes(&self) -> bool {
         self.lanes().is_some_and(|store| store.spec().is_none())
     }
-    /// A DFlash2 turn that ran on the resident state stays live there, as on
-    /// an AR store: a record round trip of that state is not the singleton's
-    /// continuation (HIPF-587). Native-MTP records park as windows.
-    fn window_records(&self) -> bool {
-        self.lanes().is_some_and(|store| store.spec().is_some())
+    fn can_park_record(
+        &self,
+        position: usize,
+        drafter: Option<&mut (dyn hipfire_runtime::spec::Speculator + 'static)>,
+    ) -> bool {
+        if self.state.position != position {
+            return false;
+        }
+        let native_mtp = self.lanes().is_some_and(|store| store.spec().is_some());
+        match drafter {
+            None => !native_mtp,
+            Some(drafter) if self.dflash_windows() => drafter
+                .drafter_any_mut()
+                .and_then(|any| any.downcast_mut::<Dflash2Speculator>())
+                .is_some_and(|drafter| drafter.can_park_lane(position)),
+            Some(_) => native_mtp,
+        }
     }
 
     fn park_window(
