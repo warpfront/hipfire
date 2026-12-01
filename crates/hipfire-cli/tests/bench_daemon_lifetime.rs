@@ -333,7 +333,7 @@ fn stdout_eof_during_generate_fails_the_sweep_without_another_request() {
 /// EOF after `done` must fail the sweep without a stall. A second request can
 /// reach the daemon if the bench handles `done` before the reader sees EOF.
 #[test]
-fn stdout_eof_behind_a_token_backlog_fails_the_next_submit() {
+fn stdout_eof_after_done_fails_the_sweep_without_stalling() {
     let (status, gens) = bench_after_stdout_eof("stdout-eof-backlog", 1000);
     assert!(!status.success(), "a lost daemon stream fails the sweep");
     assert!(gens > 0, "the daemon received a generate request");

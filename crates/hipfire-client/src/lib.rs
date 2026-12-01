@@ -3736,6 +3736,8 @@ done
     #[cfg(unix)]
     #[test]
     fn generate_closed_implies_exited_before_reader_resumes() {
+        use std::time::{Duration, Instant};
+
         let root = env::temp_dir().join(format!(
             "hipfire-client-eof-exited-{}-{}",
             std::process::id(),
@@ -3749,11 +3751,15 @@ while IFS= read -r line; do
     *'"close_stdout"'*)
       exec 1>&-
       ;;
-    *'"unload"'*)
+    *'"generate"'*)
+      exit 42
+      ;;
+    finish-eof-test)
       exit 0
       ;;
   esac
 done
+exit 1
 "#,
         );
         let gate = Arc::new((Mutex::new(false), std::sync::Condvar::new()));
@@ -3788,12 +3794,6 @@ done
         // then parks in the hook, so nothing after the sender drop has run.
         let result = engine.generate_with_rx("req-eof-exited", 1, &rx, None, &mut |_| Ok(()));
         let exited = engine.exited();
-        // The daemon can still read stdin, but EOF is already published.
-        let submit = engine.submit_streaming(&serde_json::json!({
-            "type": "generate",
-            "id": "req-after-eof",
-            "attempt_id": 1,
-        }));
         let child_running = engine
             .inner
             .child
@@ -3802,6 +3802,26 @@ done
             .try_wait()
             .unwrap()
             .is_none();
+        let submit = engine.submit_streaming(&serde_json::json!({
+            "type": "generate",
+            "id": "req-after-eof",
+            "attempt_id": 1,
+        }));
+        // The marker follows any bytes from submit on the same pipe.
+        let marker = engine
+            .inner
+            .stdin
+            .lock()
+            .unwrap()
+            .write_all(b"finish-eof-test\n");
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let daemon_exit = loop {
+            let status = engine.inner.child.lock().unwrap().try_wait();
+            match status {
+                Ok(None) if Instant::now() < deadline => thread::sleep(Duration::from_millis(10)),
+                status => break status,
+            }
+        };
 
         // Release the parked reader and reap the child before asserting so a
         // failure cannot leak either.
@@ -3823,6 +3843,13 @@ done
         assert!(
             exited,
             "Closed reached the waiter before the engine published stdout EOF"
+        );
+        let status = daemon_exit
+            .unwrap()
+            .expect("daemon did not exit after the stdin marker");
+        assert!(
+            status.success(),
+            "daemon rejected input after stdout EOF: {status}; marker write: {marker:?}"
         );
     }
 
