@@ -443,13 +443,13 @@ impl MixPmStats {
     }
 }
 
-struct Entry {
-    mode: pm::Mode,
-    key: u128,
-    code: &'static str,
-    symbol: &'static str,
-    layout: pm::Layout,
-    qr: usize,
+pub(crate) struct Entry {
+    pub(crate) mode: pm::Mode,
+    pub(crate) key: u128,
+    pub(crate) code: &'static str,
+    pub(crate) symbol: &'static str,
+    pub(crate) layout: pm::Layout,
+    pub(crate) qr: usize,
 }
 
 /// The immutable load-time binding: exact gfx1151, 11 objects whose loaded owner was proven.
@@ -506,7 +506,7 @@ impl KeyBuilder {
     }
 }
 
-fn shape_key(shape: &pm::Shape) -> u128 {
+pub(crate) fn shape_key(shape: &pm::Shape) -> u128 {
     let mut k = KeyBuilder::default();
     for r in &shape.rows {
         k.row(r.raw, r.targets.len());
@@ -519,7 +519,7 @@ fn shape_key(shape: &pm::Shape) -> u128 {
 
 /// The key of a call's shape; `None` when a row has more than 3 targets or a target more than 5 rotations (outside
 /// every certified shape; the key could not represent it).
-fn call_key(a: &Inkling2FzMixNormRot<'_>) -> Option<u128> {
+pub(crate) fn call_key(a: &Inkling2FzMixNormRot<'_>) -> Option<u128> {
     let mut k = KeyBuilder::default();
     for o in a.out {
         if o.targets.len() > pm::MAX_TARGETS {
@@ -681,6 +681,9 @@ impl Gpu {
         mode: pm::Mode,
         a: &Inkling2FzMixNormRot<'_>,
     ) -> MixPmRoute {
+        if let Some(entries) = crate::owned_subst::mix_entries() {
+            return route_in(&entries, mode, a);
+        }
         match self.scratch.inkling2_mix_pm.as_mut() {
             Some(b) => b.route(mode, a),
             None => MixPmRoute::Unbound,
@@ -699,10 +702,16 @@ impl Gpu {
         signs2: *const c_void,
         z: u32,
     ) -> HipResult<()> {
-        let Some(b) = self.scratch.inkling2_mix_pm.as_mut() else {
-            return refuse("no binding".into());
+        let scoped = crate::owned_subst::mix_entries();
+        let entries = match &scoped {
+            Some(e) => Arc::clone(e),
+            None => {
+                let Some(b) = self.scratch.inkling2_mix_pm.as_mut() else {
+                    return refuse("no binding".into());
+                };
+                Arc::clone(&b.entries)
+            }
         };
-        let entries = Arc::clone(&b.entries);
         let Some(e) = entries.get(idx) else {
             return refuse(format!("entry {idx} is not in the table"));
         };
@@ -787,8 +796,10 @@ impl Gpu {
             ReplayLaunchBindings::NONE,
         )?;
         // Entries are in `OBJECTS` order, so the entry index is the counter slot.
-        if let Some(b) = self.scratch.inkling2_mix_pm.as_mut() {
-            b.stats.pm_by_object[idx] += 1;
+        if scoped.is_none() {
+            if let Some(b) = self.scratch.inkling2_mix_pm.as_mut() {
+                b.stats.pm_by_object[idx] += 1;
+            }
         }
         Ok(())
     }
@@ -830,6 +841,90 @@ impl Gpu {
 }
 
 const _: () = assert!(FZ_ELEMS * FZ_THREADS == N_EMBD);
+
+/// Route of a call over an explicit entry table (the owned scope's gfx1100 family): the same domain rules as the
+/// load binding, uncounted. A call outside the certified domain answers [`MixPmRoute::Unbound`] (the unchanged
+/// hipcc path).
+pub(crate) fn route_in(
+    entries: &[Entry],
+    mode: pm::Mode,
+    a: &Inkling2FzMixNormRot<'_>,
+) -> MixPmRoute {
+    if a.rows != 1 || a.n != N_EMBD {
+        return MixPmRoute::Unbound;
+    }
+    let Some(key) = call_key(a) else {
+        return MixPmRoute::Unbound;
+    };
+    match entries.iter().position(|e| e.mode == mode && e.key == key) {
+        Some(i) => MixPmRoute::Pm(i),
+        None => MixPmRoute::Unbound,
+    }
+}
+
+impl Gpu {
+    /// Register the 11 pinned gfx1100 family objects ([`crate::owned_pm_objects::MIX_GFX1100`]) for the owned
+    /// scope: each is admitted against its receipt and pin and its loaded owner proven. Returns the entry table
+    /// and `(artifact sha256, symbol, facts)` per object. Binds nothing on the `Gpu`.
+    #[allow(clippy::type_complexity)]
+    pub(crate) fn inkling2_mix_pm_register_gfx1100(
+        &mut self,
+    ) -> Result<
+        (
+            Arc<[Entry]>,
+            Vec<(String, String, Arc<railgun::kernel::NodeFacts>)>,
+        ),
+        String,
+    > {
+        let arch = crate::owned_pm_objects::ARCH;
+        if self.arch != arch {
+            return Err(format!(
+                "inkling2_mix_pm: the owned family is certified for exact {arch}, this device is {}",
+                self.arch
+            ));
+        }
+        let mut entries = Vec::with_capacity(crate::owned_pm_objects::MIX_GFX1100.len());
+        let mut pinned = Vec::with_capacity(entries.capacity());
+        for o in &crate::owned_pm_objects::MIX_GFX1100 {
+            let shape = pm::Shape::parse(o.code)?;
+            let mode = match o.mode {
+                "f32" => pm::Mode::F32,
+                "q8" => pm::Mode::Q8,
+                other => return Err(format!("inkling2_mix_pm: unknown mode {other}")),
+            };
+            let layout = shape.layout();
+            let facts = self
+                .railgun_register_pinned_object(
+                    o.object.module,
+                    Arc::from(o.object.image),
+                    o.object.sha256,
+                    o.object.receipt,
+                    &[o.object.symbol],
+                )?
+                .remove(0);
+            if facts.facts.segment_bytes != layout.segment {
+                return Err(format!(
+                    "inkling2_mix_pm: {} receipt kernarg segment {} != layout {}",
+                    o.object.symbol, facts.facts.segment_bytes, layout.segment
+                ));
+            }
+            pinned.push((
+                o.object.sha256.to_owned(),
+                o.object.symbol.to_owned(),
+                facts,
+            ));
+            entries.push(Entry {
+                mode,
+                key: shape_key(&shape),
+                code: o.code,
+                symbol: o.object.symbol,
+                layout,
+                qr: shape.rows.len(),
+            });
+        }
+        Ok((entries.into(), pinned))
+    }
+}
 
 // ---- lab harness ------------------------------------------------------------------------------------------------
 

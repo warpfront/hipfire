@@ -66,6 +66,7 @@ pub mod kernels {
     pub mod gemm_uk;
     pub mod gemv_mq2_xbatch_pm_gfx1201;
     pub mod hc8_wmma_gfx1201;
+    pub mod inkling2_hilo;
     pub mod inkling2_mix;
     pub mod iu4_c8_producer;
     pub mod iu4_fold;

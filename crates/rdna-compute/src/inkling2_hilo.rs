@@ -573,6 +573,20 @@ extern "C" __global__ void inkling2_control_up_blend_hilo_gfx11(
 }
 "#;
 
+/// Runtime module name of [`INKLING2_HILO_SINK_GFX11_HIP_SRC`].
+pub const INKLING2_HILO_SINK_GFX11_MODULE: &str = "inkling2_hilo_sink_gfx11";
+
+/// The owned sink kernel's symbol; its kernarg is `(w, x, y)`, three device pointers.
+pub const INKLING2_HILO_SINK_GFX11_SYMBOL: &str = "inkling2_gemm_hilo_f32_r1_own_gfx11";
+
+/// Sink projection rows / depth / K waves baked into the owned kernel.
+pub const INKLING2_HILO_SINK_M: usize = 24;
+pub const INKLING2_HILO_SINK_K: usize = 2304;
+pub const INKLING2_HILO_SINK_KS: usize = 8;
+
+/// gfx11 sink kernel (`(M, K) = (24, 2304)`, one row): the incumbent r1 arithmetic behind explicit pointers.
+pub const INKLING2_HILO_SINK_GFX11_HIP_SRC: &str = include_str!("inkling2_hilo_sink_gfx11.hip");
+
 /// One problem of [`Gpu::inkling2_gemm_hilo_f32`]: `y [n, m] = x [n, k] . w [m, k]^T`.
 pub struct Inkling2HiloGemm<'a> {
     /// F32 `[m, k]` weight.
@@ -640,7 +654,7 @@ impl Gpu {
         }
     }
 
-    fn inkling2_hilo_check(
+    pub(crate) fn inkling2_hilo_check(
         &self,
         what: &str,
         problems: usize,
@@ -696,6 +710,9 @@ impl Gpu {
         k: usize,
         n: usize,
     ) -> HipResult<()> {
+        if let Some(r) = self.owned_hilo_gemm(problems, m, k, n) {
+            return r;
+        }
         let mut ext = Vec::with_capacity(problems.len() * 3);
         for p in problems {
             ext.extend([(p.w, m * k, true), (p.x, n * k, true), (p.y, n * m, false)]);
@@ -755,6 +772,77 @@ impl Gpu {
         )
     }
 
+    /// Owned form of the attention-sink projection: `y [1, 24] = x [1, 2304] . w [24, 2304]^T`
+    /// through [`INKLING2_HILO_SINK_GFX11_SYMBOL`], bitwise the `P = 1` row of
+    /// [`Self::inkling2_gemm_hilo_f32`] at that shape. Explicit pointers, constant shape: any
+    /// other `(m, k, n)`, a non-gfx11 card or a missing operand extent is an error, never a
+    /// fallback. The incumbent launcher and symbol are untouched.
+    pub fn inkling2_gemm_hilo_f32_r1_owned(
+        &mut self,
+        problem: &Inkling2HiloGemm<'_>,
+        m: usize,
+        k: usize,
+        n: usize,
+    ) -> HipResult<()> {
+        if (m, k, n) != (INKLING2_HILO_SINK_M, INKLING2_HILO_SINK_K, 1) {
+            return Err(HipError::new(
+                0,
+                &format!(
+                    "inkling2_gemm_hilo_f32_r1_owned: shape m={m} k={k} n={n} is not the sink ({INKLING2_HILO_SINK_M}, {INKLING2_HILO_SINK_K}, 1)"
+                ),
+            ));
+        }
+        if self.arch_caps.has_wmma_w32_gfx12() || !self.arch_caps.has_wmma_w32() {
+            return Err(HipError::new(
+                0,
+                &format!(
+                    "inkling2_gemm_hilo_f32_r1_owned: gfx11 wave32 WMMA only, not {}",
+                    self.arch
+                ),
+            ));
+        }
+        self.inkling2_hilo_check(
+            "inkling2_gemm_hilo_f32_r1_owned",
+            1,
+            m,
+            k,
+            n,
+            &[
+                (problem.w, m * k, true),
+                (problem.x, n * k, true),
+                (problem.y, n * m, false),
+            ],
+        )?;
+        self.bind_thread()?;
+        self.ensure_kernel(
+            INKLING2_HILO_SINK_GFX11_MODULE,
+            INKLING2_HILO_SINK_GFX11_HIP_SRC,
+            INKLING2_HILO_SINK_GFX11_SYMBOL,
+        )?;
+        let w = problem.w.buf.as_ptr() as *const c_void;
+        let x = problem.x.buf.as_ptr() as *const c_void;
+        let y = problem.y.buf.as_ptr() as *const c_void;
+        let mut params: Vec<*mut c_void> = vec![
+            &w as *const _ as *mut c_void,
+            &x as *const _ as *mut c_void,
+            &y as *const _ as *mut c_void,
+        ];
+        self.launch_maybe_blob(
+            INKLING2_HILO_SINK_GFX11_SYMBOL,
+            [(INKLING2_HILO_SINK_M.div_ceil(16)) as u32, 1, 1],
+            [32, INKLING2_HILO_SINK_KS as u32, 1],
+            0,
+            &mut params,
+            || {
+                let mut b = hip_bridge::KernargBlob::new();
+                b.push_ptr(w);
+                b.push_ptr(x);
+                b.push_ptr(y);
+                b
+            },
+        )
+    }
+
     /// Controller tail for every problem `z` over `n` rows: `a = G g`,
     /// `f = F g` (`G`, `F` F32 `[m, k]`, `g` F32 `[n, k]`), then
     /// `out = cur - tanh(f) cur + tanh(a) msg` (`[n, m]`). hi/lo F16 WMMA (see
@@ -767,6 +855,9 @@ impl Gpu {
         k: usize,
         n: usize,
     ) -> HipResult<()> {
+        if let Some(r) = self.owned_hilo_blend(problems, m, k, n) {
+            return r;
+        }
         let mut ext = Vec::with_capacity(problems.len() * 6);
         for p in problems {
             ext.extend([
