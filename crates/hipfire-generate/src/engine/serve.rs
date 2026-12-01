@@ -976,6 +976,18 @@ fn speculative(
     }
     let inputs = crate::batch::batch_route_inputs(&req.original_msg, m, Some(drafter));
     match select_generation_route(&inputs) {
+        GenerationRoute::Qwen4Spec
+            if !crate::common::spec_ctx_request_fits(
+                prompt_len,
+                budget,
+                drafter.block_size(),
+                drafter.ctx_capacity().min(m.physical_cap),
+            ) =>
+        {
+            Err(Some(
+                "prompt + budget + one draft block exceed the drafter's context".into(),
+            ))
+        }
         GenerationRoute::Qwen4Spec => Ok(SpecRequest {
             // Engine lanes stage only on a single-card load, and the engine
             // drives no pipeline mesh; only Raon penalizes generated tokens
