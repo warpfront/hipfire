@@ -1322,6 +1322,17 @@ pub const DECISIONS: &[Decision] = &[
         reaches: &[],
     },
     Decision {
+        id: "halo-pm-window-foreign-owner-refusal",
+        predicates: &[CaptureMode, IsRecording, G0Observing],
+        condition: "rdna-compute railgun_window.rs Gpu::halo_gpu_state / prepare_halo_pm_window_variant / HaloPmWindow::admit (lab, exact gfx1151 only): a foreign HIP graph capture (`graphs.capture_mode` or a capturing stream), an open recorder window (`replay.is_recording()`), or the G0 eager observation arm (`is_g0_observing()`) refuses preparing and admitting a Halo PM window; the HaloGpuState `recording` field carries that state into admission",
+        effect: Refusal,
+        switches: "capture / recorder / G0 observation active: the window is not prepared or the replay is declined before any submission (typed phase and reason); otherwise the window is prepared or admitted",
+        kernels: &[],
+        verdict: Invariant,
+        evidence: "the refusal returns before any launch or state change (a Declined outcome consumes nothing), and the caller then runs the unchanged eager path; the lab-only Halo window is never entered by a product decode route",
+        reaches: &[],
+    },
+    Decision {
         id: "dspark-capture-safe-verify-body",
         predicates: &[DeclaredCaptureBody, IsRecording, CaptureMode],
         condition: "DS4 DSpark verify body parameter `capture_safe` (spec_impl.rs:155-230; forward.rs forward_prefill_batch_chunk_impl, carried by rows_program.rs RowsWindow into push_attention / compressed_attention_rows and the hipfire-dispatch pipeline/mla/{rows,attention}.rs operations) and dspark_requires_typed_device_copy = is_recording() || capture_mode || force_blob_path (forward.rs)",
@@ -2184,6 +2195,30 @@ pub const SITES: &[Site] = &[
         function: "owned_subst_enter",
         occurrences: 2,
         decisions: &["inkling2-owned-subst-scope-refusal"],
+    },
+    Site {
+        file: "rdna-compute/src/railgun_window.rs",
+        function: "<item>",
+        occurrences: 1,
+        decisions: &["halo-pm-window-foreign-owner-refusal"],
+    },
+    Site {
+        file: "rdna-compute/src/railgun_window.rs",
+        function: "admit",
+        occurrences: 2,
+        decisions: &["halo-pm-window-foreign-owner-refusal"],
+    },
+    Site {
+        file: "rdna-compute/src/railgun_window.rs",
+        function: "halo_gpu_state",
+        occurrences: 5,
+        decisions: &["halo-pm-window-foreign-owner-refusal"],
+    },
+    Site {
+        file: "rdna-compute/src/railgun_window.rs",
+        function: "prepare_halo_pm_window_variant",
+        occurrences: 1,
+        decisions: &["halo-pm-window-foreign-owner-refusal"],
     },
     Site {
         file: "hipfire-arch-raon/src/verify_graph.rs",
