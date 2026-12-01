@@ -2,7 +2,8 @@
 // Copyright (c) 2026 Kaden Schutt
 // hipfire — see LICENSE and NOTICE in the project root.
 
-//! Call-scoped substitution set of the M4b owned Inkling-2 decode program (exact gfx1100, lab).
+//! Call-scoped substitution set of the owned Inkling-2 decode program (exact gfx1100 M4b, and exact gfx1151
+//! Halo, lab; see [`OwnedArch`]).
 //!
 //! The owned program is collected from the real frozen decode body through the plan sink, with six
 //! launch seams answering with their owned variant instead of the incumbent kernel:
@@ -32,6 +33,7 @@ use std::sync::Arc;
 use hip_bridge::{HipError, HipResult};
 use railgun::kernel::NodeFacts;
 
+use crate::arch_caps::ArchCaps;
 use crate::dispatch::{Gpu, GpuTensor, ReplayLaunchBindings};
 use crate::inkling2_attention::{
     INKLING2_ATTN_FA2_PARTIAL_POS_OWN_GFX11, INKLING2_ATTN_FA2_PARTIAL_POS_OWN_GFX11_Q8,
@@ -65,14 +67,114 @@ pub enum Subst {
     Sink,
 }
 
+/// The bit of an [`OwnedSubstSet`] that marks it as a Halo (exact gfx1151) set.
+const HALO_TAG: u8 = 0b100_0000;
+
+/// The exact cards the owned decode program is built for. Everything else is refused.
+///
+/// * `Gfx1100`: the M4b program (lab, G4 attach with the pinned gfx1100 table).
+/// * `Gfx1151`: the Halo program (lab only, strict `UnreceiptedSystem` plan with the I2 Halo lowerer; no G4
+///   table exists and none is attached).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum OwnedArch {
+    Gfx1100,
+    Gfx1151,
+}
+
+impl OwnedArch {
+    /// Every admitted card.
+    pub const ALL: [Self; 2] = [Self::Gfx1100, Self::Gfx1151];
+
+    /// Exact arch name only (`gfx1151x`, `gfx1150`, `gfx1201`, ... are `None`).
+    pub fn from_name(name: &str) -> Option<Self> {
+        match name {
+            "gfx1100" => Some(Self::Gfx1100),
+            "gfx1151" => Some(Self::Gfx1151),
+            _ => None,
+        }
+    }
+
+    pub fn of(caps: &ArchCaps) -> Option<Self> {
+        if caps.is_gfx1100() {
+            Some(Self::Gfx1100)
+        } else if caps.is_gfx1151() {
+            Some(Self::Gfx1151)
+        } else {
+            None
+        }
+    }
+
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::Gfx1100 => "gfx1100",
+            Self::Gfx1151 => "gfx1151",
+        }
+    }
+
+    /// The seams this arch's owned program substitutes.
+    pub const fn substs(self) -> OwnedSubstSet {
+        match self {
+            Self::Gfx1100 => OwnedSubstSet::M4B,
+            Self::Gfx1151 => OwnedSubstSet::HALO,
+        }
+    }
+
+    /// Whether the owned program of this arch attaches a G4 table. Only gfx1100 has one pinned; gfx1151 is
+    /// strict `UnreceiptedSystem` and never attaches.
+    pub const fn attaches_g4(self) -> bool {
+        matches!(self, Self::Gfx1100)
+    }
+
+    /// Whether `set` may be entered on this arch: a Halo-tagged subset of [`OwnedSubstSet::HALO`] on gfx1151
+    /// only; an untagged subset of [`OwnedSubstSet::M4B`] on gfx1100 only.
+    pub fn admits(self, set: OwnedSubstSet) -> bool {
+        let own = self.substs().raw();
+        let tagged = set.raw() & HALO_TAG != 0;
+        tagged == (self == Self::Gfx1151) && set.raw() & !own == 0
+    }
+
+    /// The scope check of [`Gpu::owned_subst_enter`] without a device: `arch` is the device's
+    /// [`OwnedArch::of`], `device` its name for the message.
+    pub fn admit_scope(
+        arch: Option<Self>,
+        device: &str,
+        set: OwnedSubstSet,
+    ) -> Result<Self, String> {
+        let Some(arch) = arch else {
+            return Err(format!(
+                "owned substitution: exact gfx1100 or gfx1151 only, this device is {device}"
+            ));
+        };
+        if !arch.admits(set) {
+            return Err(format!(
+                "owned substitution: this substitution set is not the {} owned set",
+                arch.name()
+            ));
+        }
+        Ok(arch)
+    }
+
+    /// Whether `symbol` (or the loaded object digest) is an owned object of this arch.
+    pub fn is_owned_object(self, symbol: &str, digest_hex: Option<&str>) -> bool {
+        match self {
+            Self::Gfx1100 => is_m4b_owned_object(symbol, digest_hex),
+            Self::Gfx1151 => is_halo_owned_object(symbol, digest_hex),
+        }
+    }
+}
+
 /// A set of [`Subst`]s.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct OwnedSubstSet(u8);
 
 impl OwnedSubstSet {
     pub const NONE: Self = Self(0);
-    /// Every seam of the M4b owned program.
+    /// Every seam of the M4b owned program (exact gfx1100).
     pub const M4B: Self = Self(0b11_1111);
+    /// The seams the exact-gfx1151 (Halo) owned program substitutes: the mix family. The Halo tag bit marks
+    /// the set as Halo's, so [`OwnedArch::admit_scope`] refuses it on any other card and refuses
+    /// [`Self::M4B`] on this one. Each closed family adds its seam here (see [`HALO_HIPCC_OBJECTS`]).
+    pub const HALO: Self = Self(HALO_TAG | (1 << Subst::Mix as u8));
 
     fn bit(s: Subst) -> u8 {
         1 << (s as u8)
@@ -80,6 +182,10 @@ impl OwnedSubstSet {
 
     pub fn with(self, s: Subst) -> Self {
         Self(self.0 | Self::bit(s))
+    }
+
+    pub(crate) fn raw(self) -> u8 {
+        self.0
     }
 
     pub fn contains(self, s: Subst) -> bool {
@@ -187,20 +293,81 @@ pub fn is_m4b_owned_object(symbol: &str, digest_hex: Option<&str>) -> bool {
         })
 }
 
+/// Whether `symbol` (or, when known, the loaded object digest) is an owned object of exact gfx1151: one of
+/// the Halo mix twin symbols or digests, or an entry of [`HALO_PINNED_OBJECTS`] / [`HALO_HIPCC_OBJECTS`].
+pub fn is_halo_owned_object(symbol: &str, digest_hex: Option<&str>) -> bool {
+    crate::inkling2_mix_pm::OBJECTS
+        .iter()
+        .any(|m| m.symbol == symbol)
+        || HALO_PINNED_OBJECTS.iter().any(|o| o.symbol == symbol)
+        || HALO_HIPCC_OBJECTS.iter().any(|o| o.symbol == symbol)
+        || digest_hex.is_some_and(|d| {
+            crate::inkling2_mix_pm::OBJECTS
+                .iter()
+                .any(|m| m.sha256 == d)
+                || HALO_PINNED_OBJECTS.iter().any(|o| o.sha256 == d)
+        })
+}
+
+/// A hipcc-built owned object of [`OwnedArch::Gfx1151`], loaded by [`Gpu::owned_subst_register`].
+pub struct HipccObject {
+    pub module: &'static str,
+    pub src: &'static str,
+    pub symbol: &'static str,
+}
+
+/// Pinned, receipt-carrying PM objects the exact-gfx1151 scope registers besides the mix twin family
+/// (`inkling2_mix_pm::OBJECTS`). Hook: a work item that closes a family with a pinned object adds its
+/// [`obj::PinnedObject`] here. Empty: the Halo scope today carries the mix family only.
+pub const HALO_PINNED_OBJECTS: &[&obj::PinnedObject] = &[];
+
+/// hipcc objects the exact-gfx1151 scope loads before collection. Hook: a work item that closes a family
+/// with a hipcc object (own partial, post, route pair, sink, flat hi/lo, flat segs) adds its
+/// [`HipccObject`] here and its seam to [`OwnedSubstSet::HALO`]. Empty today.
+pub const HALO_HIPCC_OBJECTS: &[HipccObject] = &[];
+
+impl Gpu {
+    /// [`Gpu::owned_subst_register`] on exact gfx1151: the 11 Halo mix twins, then [`HALO_PINNED_OBJECTS`]
+    /// (pin + receipt admitted, owner proven), then [`HALO_HIPCC_OBJECTS`].
+    fn owned_subst_register_halo(&mut self) -> Result<Arc<OwnedTables>, String> {
+        let (mix, mut pinned) = self.inkling2_mix_pm_register_gfx1151()?;
+        for o in HALO_PINNED_OBJECTS {
+            let facts = self
+                .railgun_register_pinned_object(
+                    o.module,
+                    Arc::from(o.image),
+                    o.sha256,
+                    o.receipt,
+                    &[o.symbol],
+                )?
+                .remove(0);
+            pinned.push((o.sha256.to_owned(), o.symbol.to_owned(), facts));
+        }
+        for h in HALO_HIPCC_OBJECTS {
+            self.ensure_kernel(h.module, h.src, h.symbol)
+                .map_err(|e| format!("owned substitution: load {}: {e:?}", h.symbol))?;
+        }
+        Ok(Arc::new(OwnedTables { mix, pinned }))
+    }
+}
+
 impl Gpu {
     /// Register the PM twin objects (mix family, hi/lo down and blend) of the exact gfx1100 and load the
     /// owned hipcc modules, outside any plan. Each pinned object is admitted against its receipt and pin and
     /// its loaded owner is proven. Nothing is bound on the `Gpu` or the load: the result is the table a scope
     /// carries.
     pub fn owned_subst_register(&mut self) -> Result<Arc<OwnedTables>, String> {
-        if !self.arch_caps.is_gfx1100() {
-            return Err(format!(
-                "owned substitution: exact gfx1100 only, this device is {}",
+        let arch = OwnedArch::of(&self.arch_caps).ok_or_else(|| {
+            format!(
+                "owned substitution: exact gfx1100 or gfx1151 only, this device is {}",
                 self.arch
-            ));
-        }
+            )
+        })?;
         if self.plan_mode_active() {
             return Err("owned substitution: cannot register inside plan mode".into());
+        }
+        if arch == OwnedArch::Gfx1151 {
+            return self.owned_subst_register_halo();
         }
         let (mix, mut pinned) = self.inkling2_mix_pm_register_gfx1100()?;
         for o in [&obj::HILO_DOWN_GFX1100, &obj::HILO_BLEND_GFX1100] {
@@ -264,19 +431,15 @@ impl Gpu {
         Ok(Arc::new(OwnedTables { mix, pinned }))
     }
 
-    /// Enter the substitution scope. Errors: not exact gfx1100, a scope already active (nested), a Redline
+    /// Enter the substitution scope. Errors: not an [`OwnedArch`] (exact gfx1100 or gfx1151), a set the
+    /// device's arch does not admit ([`OwnedArch::admit_scope`]), a scope already active (nested), a Redline
     /// recorder window or a HIP-graph capture open. The scope ends when the guard drops.
     pub fn owned_subst_enter(
         &self,
         set: OwnedSubstSet,
         tables: Arc<OwnedTables>,
     ) -> Result<OwnedSubstGuard, String> {
-        if !self.arch_caps.is_gfx1100() {
-            return Err(format!(
-                "owned substitution: exact gfx1100 only, this device is {}",
-                self.arch
-            ));
-        }
+        OwnedArch::admit_scope(OwnedArch::of(&self.arch_caps), &self.arch, set)?;
         if self.graphs.capture_mode {
             return Err("owned substitution: refused inside a graph capture".into());
         }
@@ -455,10 +618,11 @@ impl Gpu {
         k: usize,
         ext: &[(&GpuTensor, usize, bool)],
     ) -> HipResult<()> {
-        if !self.arch_caps.is_gfx1100() {
+        let hilo = OwnedArch::of(&self.arch_caps).is_some_and(|a| a.substs().contains(Subst::Hilo));
+        if !hilo {
             return Err(HipError::new(
                 0,
-                &format!("{what}: exact gfx1100 only, not {}", self.arch),
+                &format!("{what}: no owned hi/lo object for {}", self.arch),
             ));
         }
         self.inkling2_hilo_check(what, problems, m, k, 1, ext)
@@ -635,6 +799,67 @@ mod tests {
         ] {
             assert!(OwnedSubstSet::M4B.contains(sub));
         }
+    }
+
+    #[test]
+    fn only_exact_gfx1100_and_gfx1151_are_owned_arches() {
+        assert_eq!(OwnedArch::from_name("gfx1100"), Some(OwnedArch::Gfx1100));
+        assert_eq!(OwnedArch::from_name("gfx1151"), Some(OwnedArch::Gfx1151));
+        for other in [
+            "gfx1201", "gfx1200", "gfx1101", "gfx1150", "gfx1152", "gfx942", "gfx900", "gfx1151x",
+            "gfx1100x", "",
+        ] {
+            assert_eq!(OwnedArch::from_name(other), None, "{other}");
+            let e = OwnedArch::admit_scope(OwnedArch::from_name(other), other, OwnedSubstSet::M4B)
+                .unwrap_err();
+            assert!(e.contains("exact gfx1100 or gfx1151 only"), "{e}");
+            assert!(OwnedArch::admit_scope(
+                OwnedArch::from_name(other),
+                other,
+                OwnedSubstSet::HALO
+            )
+            .is_err());
+        }
+        assert!(OwnedArch::Gfx1100.attaches_g4() && !OwnedArch::Gfx1151.attaches_g4());
+    }
+
+    #[test]
+    fn each_arch_enters_only_its_own_set() {
+        let a1100 = Some(OwnedArch::Gfx1100);
+        let a1151 = Some(OwnedArch::Gfx1151);
+        assert!(OwnedArch::admit_scope(a1100, "gfx1100", OwnedSubstSet::M4B).is_ok());
+        assert!(OwnedArch::admit_scope(a1151, "gfx1151", OwnedSubstSet::HALO).is_ok());
+        // The XTX set is refused off gfx1100, the Halo set off gfx1151.
+        assert!(OwnedArch::admit_scope(a1151, "gfx1151", OwnedSubstSet::M4B).is_err());
+        assert!(OwnedArch::admit_scope(a1100, "gfx1100", OwnedSubstSet::HALO).is_err());
+        // A partial gfx1100 set stays admitted there; an untagged set never enters Halo.
+        let part = OwnedSubstSet::NONE.with(Subst::Sink);
+        assert!(OwnedArch::admit_scope(a1100, "gfx1100", part).is_ok());
+        assert!(OwnedArch::admit_scope(a1151, "gfx1151", part).is_err());
+        // A Halo set naming a seam outside HALO is refused on Halo.
+        assert!(
+            OwnedArch::admit_scope(a1151, "gfx1151", OwnedSubstSet::HALO.with(Subst::Hilo))
+                .is_err()
+        );
+        assert_eq!(OwnedArch::Gfx1100.substs(), OwnedSubstSet::M4B);
+        assert_eq!(OwnedArch::Gfx1151.substs(), OwnedSubstSet::HALO);
+        assert!(OwnedSubstSet::HALO.contains(Subst::Mix));
+        assert!(!OwnedSubstSet::HALO.contains(Subst::Hilo));
+    }
+
+    #[test]
+    fn halo_object_recognition_is_the_gfx1151_family_only() {
+        for m in &crate::inkling2_mix_pm::OBJECTS {
+            assert!(is_halo_owned_object(m.symbol, None), "{}", m.symbol);
+            assert!(OwnedArch::Gfx1151.is_owned_object("renamed", Some(m.sha256)));
+            assert!(!is_m4b_owned_object(m.symbol, None));
+            assert!(!is_m4b_owned_object("renamed", Some(m.sha256)));
+        }
+        for m in &obj::MIX_GFX1100 {
+            assert!(!is_halo_owned_object(m.object.symbol, None));
+            assert!(OwnedArch::Gfx1100.is_owned_object(m.object.symbol, None));
+        }
+        assert!(!is_halo_owned_object("inkling2_fz_mix_norm_rot_f32", None));
     }
 
     #[test]

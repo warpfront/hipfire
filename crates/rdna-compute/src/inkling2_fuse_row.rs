@@ -769,10 +769,11 @@ impl Gpu {
 }
 
 impl Gpu {
-    /// The exact cards of the owned route-row pair: gfx1100 (certified object) and gfx1201 (the same
-    /// HIP source recompiled for the exact target; hardware oracle and timing gate on the R9700).
+    /// The exact cards of the owned route-row pair: gfx1100 (certified object), gfx1201 (the same
+    /// HIP source recompiled for the exact target; hardware oracle and timing gate on the R9700) and
+    /// gfx1151 ([`crate::owned_subst::OwnedArch`]).
     pub fn inkling2_fz_route_row_owned_arch_admitted(&self) -> bool {
-        self.arch_caps.is_gfx1100() || self.arch_caps.is_gfx1201()
+        crate::owned_subst::OwnedArch::of(&self.arch_caps).is_some() || self.arch_caps.is_gfx1201()
     }
 
     /// [`Gpu::inkling2_fz_route_row`]'s operands and A8 sidecar through the owned pair
@@ -788,7 +789,7 @@ impl Gpu {
         if !self.inkling2_fz_route_row_owned_arch_admitted() {
             return Err(HipError::new(
                 0,
-                "inkling2_fz_route_row_owned: exact gfx1100 / gfx1201 only",
+                "inkling2_fz_route_row_owned: exact gfx1100 / gfx1151 / gfx1201 only",
             ));
         }
         let f32_len = |t: &GpuTensor| t.buf.size() / 4;

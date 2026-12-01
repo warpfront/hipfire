@@ -589,9 +589,9 @@ impl Gpu {
                 &format!("inkling2_fz_attn_post_decode_owned: {m}"),
             ))
         };
-        if !self.arch_caps.is_gfx1100() {
+        if crate::owned_subst::OwnedArch::of(&self.arch_caps).is_none() {
             return bad(&format!(
-                "the owned object is certified for gfx1100 only, not {}",
+                "the owned object is certified for exact gfx1100 or gfx1151 only, not {}",
                 self.arch
             ));
         }

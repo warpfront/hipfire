@@ -1088,8 +1088,11 @@ impl Gpu {
                 self.arch
             ));
         };
-        if owned && !self.arch_caps.is_gfx1100() {
-            return bad(format!("owned partial: gfx1100 only, not {}", self.arch));
+        if owned && crate::owned_subst::OwnedArch::of(&self.arch_caps).is_none() {
+            return bad(format!(
+                "owned partial: exact gfx1100 or gfx1151 only, not {}",
+                self.arch
+            ));
         }
         if q8 {
             if a.k_cache.len() != 1 || a.v_cache.len() != 1 {

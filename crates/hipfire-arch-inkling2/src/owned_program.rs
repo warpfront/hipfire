@@ -38,7 +38,7 @@ use railgun::sealed_table::{
 use railgun::window::AllocationIdentity;
 use railgun::{Binding, ResourceId};
 use railgun_corpus::provision::{self as corpus_provision, ProvisionSpec};
-use rdna_compute::owned_subst::{OwnedSubstSet, OwnedTables};
+use rdna_compute::owned_subst::{OwnedArch, OwnedTables};
 use rdna_compute::plan_sink::{take_declared_words, PlanSink, PlannedOp};
 use rdna_compute::railgun_window::{local_corpus_dir, WindowCorpus};
 use rdna_compute::{Gpu, GpuTensor};
@@ -319,17 +319,109 @@ pub fn approved_census_for(kv_f16: bool, route_row_fused: bool) -> BTreeMap<Stri
     m
 }
 
-fn is_mix_family(symbol: &str) -> bool {
+/// The mix family key of the exact-gfx1151 census (the 11 Halo PM twins).
+pub const MIX_FAMILY_GFX1151: &str = "inkling2_fz_mix_norm_rot_*_pm_*_gfx1151";
+
+/// The approved per-token census of the program `arch` owns. gfx1100: [`approved_census`]. gfx1151: the
+/// CLOSED Halo body of the halod census (F16 1,072 launches, Q8 1,168): every family that is Unknown on the
+/// stock Halo body replaced by its closure object (partial / post / sink / route pair / experts M1 are the
+/// own objects; hi/lo down+blend and segs are the by-value flattened objects), the route row split into
+/// topk + prod. A collected body that still holds a stock hipcc symbol of an open family fails this check.
+pub fn approved_census_on(arch: OwnedArch, kv_f16: bool) -> BTreeMap<String, usize> {
+    if arch == OwnedArch::Gfx1100 {
+        return approved_census(kv_f16);
+    }
+    let mut m: BTreeMap<String, usize> = BTreeMap::new();
+    let mut put = |s: &str, n: usize| {
+        m.insert(s.to_owned(), n);
+    };
+    put(MIX_FAMILY_GFX1151, 169);
+    put("inkling2_attn_fa2_merge_pos_gfx11", 48);
+    put("ffn_moe_combine_f32", 48);
+    put("inkling2_fz_gemv_conv_res", 48);
+    put("inkling2_fz_gate_rot_f32", 48);
+    put("inkling2_fz_conv_res_f32", 48);
+    put("convert_f32_to_f16", 48);
+    put("gemm_mw16_set_wmma", 48);
+    put("ffn_situ_grouped_rotate_i8_gfx1201", 48);
+    put("copy_rows_strided_f32", 26);
+    put("inkling2_embed_qt44_rows", 1);
+    put("rmsnorm_f32", 1);
+    put("mq_rotate_x", 1);
+    put("gemv_mq4g256v2_multirow_r2", 1);
+    put("logit_softcap_f32", 1);
+    put(
+        if kv_f16 {
+            "inkling2_attn_fa2_partial_pos_own_gfx11"
+        } else {
+            "inkling2_attn_fa2_partial_pos_own_gfx11_q8"
+        },
+        48,
+    );
+    put("inkling2_fz_attn_post_decode_f32_own_gfx11", 48);
+    put("inkling2_gemm_hilo_f32_r1_own_gfx11", 48);
+    put("inkling2_gemm_hilo_f32_r1_flat_gfx11", 56);
+    put("inkling2_control_up_blend_hilo_flat_gfx11", 48);
+    put("inkling2_fz_gemv_mq4v2_segs_flat", 48);
+    put("inkling2_fz_route_topk_own_gfx11", 48);
+    put("inkling2_fz_route_prod_own_gfx11", 48);
+    put("moe_grouped_qt44_a8_sym_m1_gu", 48);
+    put("moe_grouped_qt44_a8_sym_m1_down", 48);
+    if !kv_f16 {
+        put("kv_cache_write_q8_0_ring", 80);
+        put("kv_cache_write_q8_0", 16);
+    }
+    m
+}
+
+/// The owned-decode arch of `gpu` (exact gfx1100 or gfx1151); every other card is a decline of the build.
+fn owned_arch(gpu: &Gpu) -> Result<OwnedArch, String> {
+    OwnedArch::of(&gpu.arch_caps).ok_or_else(|| {
+        format!(
+            "owned program: exact gfx1100 or gfx1151 only, this device is {}",
+            gpu.arch
+        )
+    })
+}
+
+/// The hazard table the program of `arch` is planned under. gfx1100: the pinned G4 table (the attach
+/// qualifies it). gfx1151: the strict `UnreceiptedSystem` table (`WaitIdle + System` on every hazard, no
+/// G4 receipt; it is deliberately absent from `CacheTable::for_arch`), never attached.
+pub fn strict_table(arch: OwnedArch) -> Result<CacheTable, String> {
+    match arch {
+        OwnedArch::Gfx1100 => {
+            CacheTable::for_arch("gfx1100").ok_or_else(|| "no gfx1100 cache table".to_string())
+        }
+        OwnedArch::Gfx1151 => Ok(railgun::plan::gfx1151_pm_twins_table()),
+    }
+}
+
+fn is_mix_family(arch: OwnedArch, symbol: &str) -> bool {
     symbol.starts_with("inkling2_fz_mix_norm_rot_")
-        && symbol.ends_with("_gfx1100")
+        && symbol.ends_with(match arch {
+            OwnedArch::Gfx1100 => "_gfx1100",
+            OwnedArch::Gfx1151 => "_gfx1151",
+        })
         && symbol.contains("_pm_")
 }
 
 /// The census of a symbol sequence in [`approved_census`] form.
 pub fn census_of<'a>(symbols: impl IntoIterator<Item = &'a str>) -> BTreeMap<String, usize> {
+    census_of_for(OwnedArch::Gfx1100, symbols)
+}
+
+/// The census of a symbol sequence in [`approved_census_on`] form (the mix family of `arch` collapsed to its key).
+pub fn census_of_for<'a>(
+    arch: OwnedArch,
+    symbols: impl IntoIterator<Item = &'a str>,
+) -> BTreeMap<String, usize> {
+    let key_of = match arch {
+        OwnedArch::Gfx1100 => MIX_FAMILY,
+        OwnedArch::Gfx1151 => MIX_FAMILY_GFX1151,
+    };
     let mut m: BTreeMap<String, usize> = BTreeMap::new();
     for s in symbols {
-        let key = if is_mix_family(s) { MIX_FAMILY } else { s };
+        let key = if is_mix_family(arch, s) { key_of } else { s };
         *m.entry(key.to_owned()).or_default() += 1;
     }
     m
@@ -341,8 +433,17 @@ pub fn check_census<'a>(
     symbols: impl IntoIterator<Item = &'a str>,
     kv_f16: bool,
 ) -> Result<(), String> {
-    let got = census_of(symbols);
-    let want = approved_census(kv_f16);
+    check_census_for(OwnedArch::Gfx1100, symbols, kv_f16)
+}
+
+/// [`check_census`] against the approved census of `arch` ([`approved_census_on`]).
+pub fn check_census_for<'a>(
+    arch: OwnedArch,
+    symbols: impl IntoIterator<Item = &'a str>,
+    kv_f16: bool,
+) -> Result<(), String> {
+    let got = census_of_for(arch, symbols);
+    let want = approved_census_on(arch, kv_f16);
     if got == want {
         return Ok(());
     }
@@ -406,7 +507,8 @@ pub fn collect_body(
     plan: &DecodeStepPlan,
     tables: Arc<OwnedTables>,
 ) -> Result<Vec<PlannedOp>, String> {
-    let guard = gpu.owned_subst_enter(OwnedSubstSet::M4B, tables)?;
+    let arch = owned_arch(gpu)?;
+    let guard = gpu.owned_subst_enter(arch.substs(), tables)?;
     let fx0 = memory_effects::snapshot();
     let mut sink = PlanSink::default();
     let r = gpu.with_plan_sink(&mut sink, |g| {
@@ -1095,9 +1197,11 @@ pub fn build_program(
     plan: &DecodeStepPlan,
     tables: &Arc<OwnedTables>,
 ) -> Result<Authored, String> {
+    let arch = owned_arch(gpu)?;
     let kv_f16 = plan.key.recipe.kv_f16;
     let ops = collect_body(gpu, cfg, weights, state, arena, plan, Arc::clone(tables))?;
-    check_census(
+    check_census_for(
+        arch,
         ops.iter().filter_map(|o| match o {
             PlannedOp::Kernel(k) => Some(k.symbol.as_str()),
             _ => None,
@@ -1109,7 +1213,7 @@ pub fn build_program(
     let records = launch_records(&ops, &mut |sha, sym| src.facts(sha, sym), &|addr| {
         view.probe(addr)
     })?;
-    let table = CacheTable::for_arch("gfx1100").ok_or("no gfx1100 cache table")?;
+    let table = strict_table(arch)?;
     let expected = expected_tables(cfg, weights)?;
     let mut authored = author_program(&records, &table, &view, &expected)?;
     // Sequence the trace the way Redline does: one real device word every node reads and writes.
@@ -1880,5 +1984,140 @@ mod tests {
             assert_eq!(rig.calls(), "", "nothing may be spawned");
             assert!(!rig.spec.hot_dir.join(corpus_provision::MARKER).exists());
         }
+    }
+
+    // ------------------------------------------------------------ exact gfx1151 (Halo) target
+
+    fn expand_for(arch: OwnedArch, c: &BTreeMap<String, usize>) -> Vec<String> {
+        let tail = arch.name();
+        let key = match arch {
+            OwnedArch::Gfx1100 => MIX_FAMILY,
+            OwnedArch::Gfx1151 => MIX_FAMILY_GFX1151,
+        };
+        let mut v = Vec::new();
+        for (k, n) in c {
+            for i in 0..*n {
+                v.push(if k == key {
+                    format!("inkling2_fz_mix_norm_rot_f32_pm_go{}_{tail}", i % 2)
+                } else {
+                    k.clone()
+                });
+            }
+        }
+        v
+    }
+
+    #[test]
+    fn the_halo_census_is_the_closed_halod_body() {
+        let f16: usize = approved_census_on(OwnedArch::Gfx1151, true).values().sum();
+        let q8: usize = approved_census_on(OwnedArch::Gfx1151, false).values().sum();
+        // 1,024 frozen launches + 48 route-prod; Q8 adds 96 KV writers.
+        assert_eq!((f16, q8), (1072, 1168));
+        assert!(
+            approved_census_on(OwnedArch::Gfx1151, false).contains_key("kv_cache_write_q8_0_ring")
+        );
+        assert!(
+            !approved_census_on(OwnedArch::Gfx1151, true).contains_key("kv_cache_write_q8_0_ring")
+        );
+        // The XTX census is the same map as before.
+        for kv in [true, false] {
+            assert_eq!(
+                approved_census_on(OwnedArch::Gfx1100, kv),
+                approved_census(kv)
+            );
+        }
+    }
+
+    #[test]
+    fn the_halo_census_check_accepts_the_closed_set_and_refuses_everything_else() {
+        let a = OwnedArch::Gfx1151;
+        let ok = expand_for(a, &approved_census_on(a, true));
+        assert_eq!(ok.len(), 1072);
+        assert!(check_census_for(a, ok.iter().map(String::as_str), true).is_ok());
+        // Wrong codec.
+        assert!(check_census_for(a, ok.iter().map(String::as_str), false).is_err());
+        // An un-substituted hipcc occurrence of an open family (the stock route row) is refused.
+        let mut bad = ok.clone();
+        bad.pop();
+        bad.push("inkling2_fz_route_row_f32".into());
+        let e = check_census_for(a, bad.iter().map(String::as_str), true).unwrap_err();
+        assert!(
+            e.contains("inkling2_fz_route_row_f32: approved 0, collected 1"),
+            "{e}"
+        );
+        // A missing launch.
+        let mut short = ok.clone();
+        short.pop();
+        assert!(check_census_for(a, short.iter().map(String::as_str), true).is_err());
+        // The two arches' censuses are not interchangeable (mix family key, closed objects).
+        let x = expand_for(
+            OwnedArch::Gfx1100,
+            &approved_census_on(OwnedArch::Gfx1100, true),
+        );
+        assert!(check_census_for(a, x.iter().map(String::as_str), true).is_err());
+        assert!(check_census_for(OwnedArch::Gfx1100, ok.iter().map(String::as_str), true).is_err());
+        // The gfx1100 wrappers still answer for gfx1100.
+        assert!(check_census(x.iter().map(String::as_str), true).is_ok());
+    }
+
+    #[test]
+    fn the_strict_table_is_g4_on_gfx1100_and_unreceipted_system_on_gfx1151() {
+        let t = strict_table(OwnedArch::Gfx1100).unwrap();
+        assert_eq!(t.arch, "gfx1100");
+        let h = strict_table(OwnedArch::Gfx1151).unwrap();
+        assert_eq!(h.arch, "gfx1151");
+        assert!(h.rows.iter().all(|r| r.g4_receipt.is_none()));
+        assert!(
+            CacheTable::for_arch("gfx1151").is_none(),
+            "no G4 table for Halo"
+        );
+    }
+
+    /// A launch record of a real pinned gfx1151 object, its A1 status optionally forced `Unknown`.
+    fn halo_record(unknown: bool) -> railgun::kernel::LaunchRecord {
+        use railgun::kernel::{FactStatus, LaunchRecord};
+        let o = &rdna_compute::inkling2_mix_pm::OBJECTS[0];
+        let pinned =
+            railgun_corpus::PinnedReceipt::admit(o.module, "gfx1151", o.image, o.sha256, o.receipt)
+                .expect("pinned receipt");
+        let mut f = NodeFacts::from_pinned(&pinned, o.symbol).expect("facts");
+        if unknown {
+            f.facts.status = FactStatus::Unknown(vec!["base-memory-derived".into()]);
+        }
+        let seg = f.facts.segment_bytes as usize;
+        LaunchRecord {
+            symbol: o.symbol.into(),
+            grid: [1, 1, 1],
+            block: [64, 1, 1],
+            dynamic_lds: 0,
+            kernarg: vec![0; seg],
+            declared: Vec::new(),
+            facts: Ok(Arc::new(f)),
+            allocations: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn gfx1151_is_admitted_and_refuses_while_a_family_is_unknown() {
+        // The target admits exactly gfx1100 and gfx1151 ...
+        assert_eq!(OwnedArch::from_name("gfx1151"), Some(OwnedArch::Gfx1151));
+        for other in ["gfx1201", "gfx1150", "gfx942", "gfx1151x"] {
+            assert_eq!(OwnedArch::from_name(other), None, "{other}");
+        }
+        let table = strict_table(OwnedArch::Gfx1151).unwrap();
+        let expected = BTreeMap::new();
+        let d = dev(&[]);
+        // ... and the authoring path refuses an Unknown family with the node, the symbol and the rule.
+        let sym = rdna_compute::inkling2_mix_pm::OBJECTS[0].symbol;
+        let e = author_program(&[halo_record(true)], &table, &d, &expected)
+            .err()
+            .expect("an Unknown family is refused");
+        assert_eq!(
+            e,
+            format!(
+                "node 0 {sym} is not Proven or a witnessable Conditional: \
+                 hip_direct: A1 Unknown (base-memory-derived)"
+            )
+        );
     }
 }

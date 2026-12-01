@@ -926,6 +926,67 @@ impl Gpu {
     }
 }
 
+impl Gpu {
+    /// Register the 11 pinned gfx1151 family objects ([`OBJECTS`]) for the exact-gfx1151 owned scope (the
+    /// same objects [`Gpu::inkling2_mix_pm_bind`] binds for the eager load): each is admitted against its
+    /// receipt and pin and its loaded owner proven. Returns the entry table and
+    /// `(artifact sha256, symbol, facts)` per object. Binds nothing on the `Gpu`.
+    #[allow(clippy::type_complexity)]
+    pub(crate) fn inkling2_mix_pm_register_gfx1151(
+        &mut self,
+    ) -> Result<
+        (
+            Arc<[Entry]>,
+            Vec<(String, String, Arc<railgun::kernel::NodeFacts>)>,
+        ),
+        String,
+    > {
+        if self.arch != ARCH {
+            return Err(format!(
+                "inkling2_mix_pm: the owned Halo family is certified for exact {ARCH}, this device is {}",
+                self.arch
+            ));
+        }
+        let mut entries = Vec::with_capacity(OBJECTS.len());
+        let mut pinned = Vec::with_capacity(entries.capacity());
+        for o in &OBJECTS {
+            let shape = pm::Shape::parse(o.code)?;
+            if pm::symbol(&shape, o.mode) != o.symbol || pm::module(&shape, o.mode) != o.module {
+                return Err(format!(
+                    "inkling2_mix_pm: {} names do not match the emitter",
+                    o.code
+                ));
+            }
+            let layout = shape.layout();
+            let facts = self
+                .railgun_register_pinned_object(
+                    o.module,
+                    Arc::from(o.image),
+                    o.sha256,
+                    o.receipt,
+                    &[o.symbol],
+                )?
+                .remove(0);
+            if facts.facts.segment_bytes != layout.segment {
+                return Err(format!(
+                    "inkling2_mix_pm: {} receipt kernarg segment {} != layout {}",
+                    o.symbol, facts.facts.segment_bytes, layout.segment
+                ));
+            }
+            pinned.push((o.sha256.to_owned(), o.symbol.to_owned(), facts));
+            entries.push(Entry {
+                mode: o.mode,
+                key: shape_key(&shape),
+                code: o.code,
+                symbol: o.symbol,
+                layout,
+                qr: shape.rows.len(),
+            });
+        }
+        Ok((entries.into(), pinned))
+    }
+}
+
 // ---- lab harness ------------------------------------------------------------------------------------------------
 
 #[cfg(feature = "lab")]

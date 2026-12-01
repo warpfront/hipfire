@@ -60,6 +60,7 @@ use railgun::kernel::KernelProgram;
 use railgun::plan::{plan, CacheTable, Pm4Plan, RowPolicy};
 use railgun::window::{NodeImage, Quiescence, WindowQueue};
 use railgun::Binding;
+use rdna_compute::owned_subst::OwnedArch;
 use rdna_compute::railgun_window::RailgunWindowQueue;
 use rdna_compute::{Gpu, GpuTensor};
 
@@ -236,6 +237,13 @@ pub trait AdmitEnv {
     fn device_ordinal(&self) -> i32;
     /// Exact gfx1100 (the only card the pinned G4 table covers).
     fn is_gfx1100(&self) -> bool;
+    /// The exact owned-decode arch of the device (gfx1100 or gfx1151), `None` for every other card. Default:
+    /// gfx1100 iff [`Self::is_gfx1100`]. Only gfx1100 has a pinned G4 table; [`admit`] looks the table up
+    /// by the program's arch, so a gfx1151 program passes the process gate and then declines
+    /// `NotQualifiedDevice` (no table, never an attach).
+    fn owned_arch(&self) -> Option<OwnedArch> {
+        self.is_gfx1100().then_some(OwnedArch::Gfx1100)
+    }
     /// `hip_bridge::registry::live_allocations()`.
     fn live(&self) -> Vec<LiveAllocation>;
     /// `hip_bridge::registry::free_count()`.
@@ -285,6 +293,15 @@ impl AdmitEnv for GpuEnv<'_> {
                 .is_gfx1100();
         }
         self.gpu.arch_caps.is_gfx1100()
+    }
+
+    fn owned_arch(&self) -> Option<OwnedArch> {
+        #[cfg(feature = "lab")]
+        if let Some(lab::AdmitFault::Arch(forced)) = lab::admit_fault() {
+            // Lab forced wrong arch (see `is_gfx1100`): the exact owned arch of the forced name.
+            return OwnedArch::from_name(&forced);
+        }
+        OwnedArch::of(&self.gpu.arch_caps)
     }
 
     fn live(&self) -> Vec<LiveAllocation> {
@@ -553,7 +570,7 @@ fn admit_process(env: &dyn AdmitEnv) -> Result<i32, Declined> {
     if !env.registry_enabled() {
         return Err(Declined::load(DeclineReason::RegistryNotEnabled));
     }
-    if !env.is_gfx1100() {
+    if env.owned_arch().is_none() {
         return Err(Declined::load(DeclineReason::NotQualifiedDevice));
     }
     match env.device_count() {
