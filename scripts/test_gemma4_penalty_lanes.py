@@ -64,8 +64,8 @@ def sparse_requests():
 
 def run_group(d, group, results, order):
     pending = {rid for rid, _ in group}
-    if len(group) != BATCH or len(pending) != BATCH:
-        raise ValueError(f"C4 groups must contain {BATCH} unique requests")
+    if not 2 <= len(group) <= BATCH or len(pending) != len(group):
+        raise ValueError(f"Concurrent groups must contain 2 to {BATCH} unique requests")
     for rid, req in group:
         results[rid] = {"type": None, "ids": [], "text": "", "done": {}, "max_tokens": req["max_tokens"]}
         d.send({"type": "generate", "id": rid, "attempt_id": 1, **req})
@@ -208,11 +208,12 @@ def check_dispatch(args, requests):
     for budget in (1, 2):
         label = f"budget-{budget}"
         ack, _, _ = run_case(args, label, "off", [], concurrent=False, row_budget=budget)
-        assert ack.get("continuous_batch_row_budget") == budget, (label, ack)
+        if ack.get("continuous_batch_row_budget") != budget:
+            raise AssertionError(f"{label}: wrong row budget in load receipt: {ack}")
         check_ack(label, ack, budget == 1)
 
     for permutation, expected_slots in (
-        ((2, 3, 0, 1), (0, 1)),
+        ((2, 3), (0, 1)),
         ((2, 0, 3, 1), (0, 2)),
         ((0, 1, 2, 3), (2, 3)),
     ):
@@ -221,9 +222,11 @@ def check_dispatch(args, requests):
         _, results, order = run_case(args, label, "greedy", group, concurrent=True, trace=True)
         failures = []
         check_c4_overlap(label, group, results, order, failures)
-        assert not failures, failures
+        if failures:
+            raise AssertionError("\n".join(failures))
         slots = tuple(results[rid]["done"]["continuous_batch"]["lane"] for rid in ("S0", "T0"))
-        assert slots == expected_slots, (label, slots)
+        if slots != expected_slots:
+            raise AssertionError(f"{label}: expected slots {expected_slots}, got {slots}")
         # Only the mixed forward scatters per-lane KV on this Gemma route.
         launches = writes = 0
         with (args.out / f"{label}.stderr").open() as log:
@@ -231,8 +234,10 @@ def check_dispatch(args, requests):
                 if line.startswith("[launch-dump] "):
                     launches += 1
                     writes += line.split(maxsplit=3)[2] in LANE_WRITES
-        assert 0 < launches < LAUNCH_LIMIT, (label, "missing or truncated launch dump", launches)
-        assert (writes > 0) == (slots == (0, 1)), (label, "mixed KV writes", writes)
+        if not 0 < launches < LAUNCH_LIMIT:
+            raise AssertionError(f"{label}: missing or truncated launch dump ({launches} launches)")
+        if (writes > 0) != (slots == (0, 1)):
+            raise AssertionError(f"{label}: unexpected mixed KV write count {writes}")
         print(f"{label}: {writes} mixed KV writes")
 
 
