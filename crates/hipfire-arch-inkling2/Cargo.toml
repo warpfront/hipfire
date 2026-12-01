@@ -34,3 +34,5 @@ rdna-compute = { path = "../rdna-compute", features = ["lab"] }
 # `provision::test_support`: the spawn lock of the fake `from-cache` tests.
 # `halo_owned_census`: admits the railgun-cert receipts the way a pinned object is admitted.
 railgun-corpus = { path = "../railgun-corpus", features = ["test-support"] }
+# `tests/halo_expert_m1_seal.rs` certifies the committed gfx1151 EXPERT-M1 object (offline; dev edge only).
+railgun-cert = { path = "../railgun-cert" }

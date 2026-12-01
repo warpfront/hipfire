@@ -381,11 +381,15 @@ impl Gpu {
         } else {
             None
         };
-        // Product (exact gfx1100 / gfx1201, load attested `experts_symmetric`) and lab `on` (any gfx11) bind the
-        // one-row twin; lab `shadow` keeps the incumbent in the real Y and compares the twin beside it.
+        // Product (exact gfx1100 / gfx1201, load attested `experts_symmetric`), exact gfx1151 inside an owned-decode
+        // scope that substitutes the experts seam, and lab `on` (any gfx11) bind the one-row twin; lab `shadow`
+        // keeps the incumbent in the real Y and compares the twin beside it.
         let m1_bound = matches!(act, SymAct::A8)
             && expert_m1::product_binds(
-                self.arch_caps.is_gfx1100() || self.arch_caps.is_gfx1201(),
+                expert_m1::arch_binds(
+                    &self.arch_caps,
+                    crate::owned_subst::active(crate::owned_subst::Subst::Experts),
+                ),
                 self.expert_m1_attested == Some(true),
                 (m, k, m_total, x_src_rows, x_row_div),
             );
@@ -547,20 +551,26 @@ impl Gpu {
 
 /// EXPERT-M1: the one-row decode expert twin `moe_grouped_qt44_a8_sym_m1.hip` (same 72-byte ABI as the
 /// incumbent `moe_grouped_qt44_a8_sym_gfx11_*` / `_gfx1201_*`). Product default on exact gfx1100 and exact gfx1201 when the load attested
-/// `experts_symmetric` ([`Gpu::note_experts_symmetric`]); binds only the exact Inkling one-row decode shape
+/// `experts_symmetric` ([`Gpu::note_experts_symmetric`]); on exact gfx1151 it binds only inside an owned-decode
+/// scope that substitutes [`crate::owned_subst::Subst::Experts`] (the product default there stays the eager `nt4r1`);
+/// binds only the exact Inkling one-row decode shape
 /// `(M, K, m_total, x_src_rows, x_row_div) = (2304, {2304 | 1280}, 128, 8, 1)` of the W4A8 gfx11 launch.
 /// Every other arch and shape runs the incumbent.
 pub mod expert_m1 {
+    use crate::arch_caps::ArchCaps;
     use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
     pub const SRC: &str = include_str!("../../../kernels/src/moe_grouped_qt44_a8_sym_m1.hip");
     pub const MODULE: &str = "moe_grouped_qt44_a8_sym_m1";
+    /// Product symbols of the gate/up (K = 2304) and down (K = 1280) entries.
+    pub const SYMBOL_GU: &str = "moe_grouped_qt44_a8_sym_m1_gu";
+    pub const SYMBOL_DOWN: &str = "moe_grouped_qt44_a8_sym_m1_down";
 
     /// Symbol of the `K` (2304 gate/up, 1280 down) entry; `plant` 0 is the product twin, 1..=7 the planted
     /// defects of the kernel header (never launched by the product selector).
     pub fn symbol(k: usize, plant: u8) -> Option<&'static str> {
         const GU: [&str; 8] = [
-            "moe_grouped_qt44_a8_sym_m1_gu",
+            SYMBOL_GU,
             "moe_grouped_qt44_a8_sym_m1_gu_p1",
             "moe_grouped_qt44_a8_sym_m1_gu_p2",
             "moe_grouped_qt44_a8_sym_m1_gu_p3",
@@ -570,7 +580,7 @@ pub mod expert_m1 {
             "moe_grouped_qt44_a8_sym_m1_gu_p7",
         ];
         const DN: [&str; 8] = [
-            "moe_grouped_qt44_a8_sym_m1_down",
+            SYMBOL_DOWN,
             "moe_grouped_qt44_a8_sym_m1_down_p1",
             "moe_grouped_qt44_a8_sym_m1_down_p2",
             "moe_grouped_qt44_a8_sym_m1_down_p3",
@@ -595,7 +605,14 @@ pub mod expert_m1 {
     static BOUND: [AtomicU64; 2] = [AtomicU64::new(0), AtomicU64::new(0)];
     static FORCED_OFF: AtomicBool = AtomicBool::new(false);
 
-    /// Product selector decision: exact gfx1100 or gfx1201, `experts_symmetric` attested, registered tuple, not
+    /// Arch gate of the selector. Exact gfx1100 and gfx1201: always (the product default). Exact gfx1151: only
+    /// while an owned-decode scope substitutes the experts seam (`owned_experts`); outside it gfx1151 keeps the
+    /// incumbent. Every other arch: never.
+    pub(super) fn arch_binds(caps: &ArchCaps, owned_experts: bool) -> bool {
+        caps.is_gfx1100() || caps.is_gfx1201() || (caps.is_gfx1151() && owned_experts)
+    }
+
+    /// Product selector decision: [`arch_binds`] passed, `experts_symmetric` attested, registered tuple, not
     /// forced off by the test hook.
     pub(super) fn product_binds(
         exact_arch: bool,
@@ -1191,5 +1208,66 @@ mod tests {
         assert!(!A8_XLDS_SRC.contains("hip_loop"));
         // the incumbent module's source must not carry the new entry (separate module, code untouched)
         assert!(!A8_SRC.contains("xlds"));
+    }
+
+    /// The M1 selector's arch gate: gfx1100 / gfx1201 always (product default), gfx1151 only inside an owned
+    /// scope that substitutes the experts seam, no other arch ever. Outside the scope gfx1151 stays on the
+    /// incumbent `nt4r1`.
+    #[test]
+    fn m1_binds_on_gfx1151_only_inside_the_owned_experts_scope() {
+        use crate::arch_caps::ArchCaps;
+        use crate::feature_flags::FeatureFlags;
+        use std::sync::Arc;
+        let caps = |a: &str| ArchCaps::new(a, Arc::new(FeatureFlags::for_test(a)));
+        for (arch, outside, inside) in [
+            ("gfx1100", true, true),
+            ("gfx1201", true, true),
+            ("gfx1151", false, true),
+            ("gfx1150", false, false),
+            ("gfx1152", false, false),
+            ("gfx1101", false, false),
+            ("gfx1200", false, false),
+            ("gfx942", false, false),
+        ] {
+            assert_eq!(expert_m1::arch_binds(&caps(arch), false), outside, "{arch}");
+            assert_eq!(expert_m1::arch_binds(&caps(arch), true), inside, "{arch}");
+        }
+        // The full decision on the owned scope: attested, the one registered tuple, both K.
+        let g = expert_m1::arch_binds(&caps("gfx1151"), true);
+        for k in [2304usize, 1280] {
+            assert!(
+                expert_m1::product_binds(g, true, (2304, k, 128, 8, 1)),
+                "K={k}"
+            );
+            assert!(
+                !expert_m1::product_binds(g, false, (2304, k, 128, 8, 1)),
+                "unattested K={k}"
+            );
+            assert!(
+                !expert_m1::product_binds(g, true, (2304, k, 4096, 8, 1)),
+                "prefill K={k}"
+            );
+            assert!(
+                !expert_m1::product_binds(g, true, (2176, k, 128, 8, 1)),
+                "M K={k}"
+            );
+        }
+        assert!(!expert_m1::product_binds(g, true, (2304, 2048, 128, 8, 1)));
+        // The incumbent the scope replaces on gfx1151 at the decode shape is nt4r1 (grid 36 x 8, 128 threads).
+        assert_eq!(select_entry_a8_gfx11("gfx1151", 128, 2304), (4, 1));
+        assert_eq!(
+            symbol_a8_gfx11(4, 1),
+            Some("moe_grouped_qt44_a8_sym_gfx11_nt4r1")
+        );
+    }
+
+    #[test]
+    fn m1_product_symbols_are_the_plant_zero_entries() {
+        assert_eq!(expert_m1::symbol(2304, 0), Some(expert_m1::SYMBOL_GU));
+        assert_eq!(expert_m1::symbol(1280, 0), Some(expert_m1::SYMBOL_DOWN));
+        // The entries are pasted by `M1_ENTRY(gu, 2304, 0)` / `M1_ENTRY(down, 1280, 0)`.
+        assert!(expert_m1::SRC.contains("M1_ENTRY(gu, 2304, 0)"));
+        assert!(expert_m1::SRC.contains("M1_ENTRY(down, 1280, 0)"));
+        assert!(expert_m1::SRC.contains("void moe_grouped_qt44_a8_sym_m1_##NAME("));
     }
 }

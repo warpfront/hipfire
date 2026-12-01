@@ -1,0 +1,3 @@
+### Internal: Inkling-2 owned decode on exact gfx1151 binds the one-row expert twin (lab)
+
+- **Inside the owned-decode scope only, exact gfx1151 now replaces the eager `nt4r1` expert launches with the certified EXPERT-M1 one-row object (gate/up and down, same ABI), whose two per-layer expert pointer tables are sealed from the loader's owners.** The experts seam (`Subst::Experts`) belongs to the Halo substitution set alone; outside the scope gfx1151 keeps `nt4r1`, and gfx1100 / gfx1201 behaviour is unchanged. The object is committed as a certified fixture (Conditional, `sealed_table`), with CPU gates for the certification, the sealed bind and its refusals.

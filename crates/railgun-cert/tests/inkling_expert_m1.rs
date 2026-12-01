@@ -2,7 +2,7 @@
 // Copyright (c) 2026 Kaden Schutt
 // hipfire — see LICENSE and NOTICE in the project root.
 
-//! Certification of the exact gfx1100 (7900 XTX) and gfx1201 (R9700) EXPERT-M1 one-row expert object
+//! Certification of the exact gfx1100 (7900 XTX), gfx1201 (R9700) and gfx1151 (Halo, owned-scope bind only) EXPERT-M1 one-row expert object
 //! `moe_grouped_qt44_a8_sym_m1` that the Inkling-2-Mini decode launches (gate/up `_gu`, down `_down`) in place
 //! of the incumbent `moe_grouped_qt44_a8_sym_gfx11_nt2r1`. The fixture is the hipcc object plus its radiowave
 //! sidecar (`KernelCompiler::compile_to_paths` + `certify_radiowave`, offline; sha256 pinned below).
@@ -16,7 +16,7 @@ use railgun_cert::{
 };
 
 /// (arch, object, sidecar, object SHA-256) of the hipcc `moe_grouped_qt44_a8_sym_m1` per exact arch.
-const OBJECTS: [(&str, &[u8], &str, &str); 2] = [
+const OBJECTS: [(&str, &[u8], &str, &str); 3] = [
     (
         "gfx1100",
         include_bytes!("fixtures/inkling_moe_grouped_qt44_a8_sym_m1.gfx1100.hsaco"),
@@ -28,6 +28,12 @@ const OBJECTS: [(&str, &[u8], &str, &str); 2] = [
         include_bytes!("fixtures/inkling_moe_grouped_qt44_a8_sym_m1.gfx1201.hsaco"),
         include_str!("fixtures/inkling_moe_grouped_qt44_a8_sym_m1.gfx1201.radiowave.json"),
         "3a8be91aba880e187121d20dba6621aa4dfb82591d4f66ddbc97ad8fd9b47898",
+    ),
+    (
+        "gfx1151",
+        include_bytes!("fixtures/inkling_moe_grouped_qt44_a8_sym_m1.gfx1151.hsaco"),
+        include_str!("fixtures/inkling_moe_grouped_qt44_a8_sym_m1.gfx1151.radiowave.json"),
+        "32f5b3cbaed3fe4537aad7627bc751a9cf0756f66cac51b508ed6d2fbe62c532",
     ),
 ];
 

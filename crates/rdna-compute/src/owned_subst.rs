@@ -57,6 +57,7 @@ use crate::inkling2_hilo::{
     INKLING2_HILO_SINK_GFX11_SYMBOL, INKLING2_HILO_SINK_K, INKLING2_HILO_SINK_M,
 };
 use crate::inkling2_mix_pm::Entry as MixEntry;
+use crate::moe_grouped_qt44_iu4::expert_m1;
 use crate::owned_pm_objects as obj;
 
 /// One substitutable seam.
@@ -70,10 +71,14 @@ pub enum Subst {
     Sink,
     /// The one-row projections' multi-segment GEMV (`inkling2_fz_gemv_segs`): the flat twin. Halo only.
     Segs,
+    /// The routed-expert launches `moe_grouped_qt44_a8_sym_*`: the one-row EXPERT-M1 twin replaces the
+    /// incumbent inside the scope (exact gfx1151 only: gfx1100 and gfx1201 bind it as a product default, and
+    /// the M4b set does not name this seam).
+    Experts,
 }
 
 /// The bit of an [`OwnedSubstSet`] that marks it as a Halo (exact gfx1151) set.
-const HALO_TAG: u8 = 0b1000_0000;
+const HALO_TAG: u16 = 1 << 15;
 
 /// The exact cards the owned decode program is built for. Everything else is refused.
 ///
@@ -170,18 +175,18 @@ impl OwnedArch {
 
 /// A set of [`Subst`]s.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct OwnedSubstSet(u8);
+pub struct OwnedSubstSet(u16);
 
 impl OwnedSubstSet {
     pub const NONE: Self = Self(0);
     /// Every seam of the M4b owned program (exact gfx1100).
     pub const M4B: Self = Self(0b11_1111);
     /// The seams the exact-gfx1151 (Halo) owned program substitutes: the mix family, the owned FA2 partial,
-    /// the owned attention epilogue, the owned sink and the hi/lo flat down and up+blend objects. The Halo tag
-    /// bit marks the set as Halo's, so [`OwnedArch::admit_scope`] refuses it on any other card and refuses
-    /// [`Self::M4B`] on this one. Each closed family adds its seam here (see [`HALO_HIPCC_OBJECTS`]). On Halo
-    /// `Subst::Hilo` is the by-value-flattened hipcc down and up+blend objects ([`halo_hilo_down_engine`]),
-    /// not the gfx1100 PM twins.
+    /// the owned attention epilogue, the owned sink, the hi/lo flat down and up+blend objects, and the experts
+    /// (the one-row M1 twin). The Halo tag bit marks the set as Halo's, so [`OwnedArch::admit_scope`] refuses
+    /// it on any other card and refuses [`Self::M4B`] on this one. Each closed family adds its seam here (see
+    /// [`HALO_HIPCC_OBJECTS`]). On Halo `Subst::Hilo` is the by-value-flattened hipcc down and up+blend objects
+    /// ([`halo_hilo_down_engine`]), not the gfx1100 PM twins.
     pub const HALO: Self = Self(
         HALO_TAG
             | (1 << Subst::Mix as u8)
@@ -189,10 +194,11 @@ impl OwnedSubstSet {
             | (1 << Subst::AttnPartial as u8)
             | (1 << Subst::AttnPost as u8)
             | (1 << Subst::Sink as u8)
-            | (1 << Subst::Segs as u8),
+            | (1 << Subst::Segs as u8)
+            | (1 << Subst::Experts as u8),
     );
 
-    fn bit(s: Subst) -> u8 {
+    fn bit(s: Subst) -> u16 {
         1 << (s as u8)
     }
 
@@ -200,7 +206,7 @@ impl OwnedSubstSet {
         Self(self.0 | Self::bit(s))
     }
 
-    pub(crate) fn raw(self) -> u8 {
+    pub(crate) fn raw(self) -> u16 {
         self.0
     }
 
@@ -339,7 +345,9 @@ pub const HALO_PINNED_OBJECTS: &[&obj::PinnedObject] = &[];
 
 /// hipcc objects the exact-gfx1151 scope loads before collection. Hook: a work item that closes a family
 /// with a hipcc object (own partial, post, route pair, sink, flat hi/lo, flat segs) adds its
-/// [`HipccObject`] here and its seam to [`OwnedSubstSet::HALO`].
+/// [`HipccObject`] here and its seam to [`OwnedSubstSet::HALO`]. Today: the owned FA2 partials, the owned
+/// attention post, the hi/lo sink, the flat segs, and the two EXPERT-M1 entries (gate/up and down of one
+/// module), bound by the experts seam instead of the incumbent `nt4r1`.
 pub const HALO_HIPCC_OBJECTS: &[HipccObject] = &[
     HipccObject {
         module: INKLING2_ATTN_FA2_POS_OWN_GFX11_MODULE,
@@ -375,6 +383,16 @@ pub const HALO_HIPCC_OBJECTS: &[HipccObject] = &[
         module: crate::inkling2_hilo::INKLING2_HILO_FLAT_GFX11_MODULE,
         src: crate::inkling2_hilo::INKLING2_HILO_FLAT_GFX11_HIP_SRC,
         symbol: crate::inkling2_hilo::INKLING2_CONTROL_UP_BLEND_HILO_FLAT_GFX11,
+    },
+    HipccObject {
+        module: expert_m1::MODULE,
+        src: expert_m1::SRC,
+        symbol: expert_m1::SYMBOL_GU,
+    },
+    HipccObject {
+        module: expert_m1::MODULE,
+        src: expert_m1::SRC,
+        symbol: expert_m1::SYMBOL_DOWN,
     },
 ];
 
@@ -961,6 +979,49 @@ mod tests {
         assert_eq!(hilo_down_engine(24, 2304, 1), HiloEngine::HipccSinkOwned);
     }
 
+    /// The experts seam is Halo's alone: the Halo set carries it, the M4b set does not (gfx1100 binds M1 as a
+    /// product default), and each arch refuses the other's set. Its two M1 objects are loaded by the Halo
+    /// register step and recognised as Halo-owned.
+    #[test]
+    fn the_experts_seam_is_halos_and_its_m1_objects_are_registered() {
+        assert!(OwnedSubstSet::HALO.contains(Subst::Experts));
+        assert!(!OwnedSubstSet::M4B.contains(Subst::Experts));
+        let a1100 = Some(OwnedArch::Gfx1100);
+        let a1151 = Some(OwnedArch::Gfx1151);
+        assert!(OwnedArch::admit_scope(a1151, "gfx1151", OwnedSubstSet::HALO).is_ok());
+        // Experts alone, untagged, enters neither arch; with the M4b set it is refused on gfx1100.
+        let solo = OwnedSubstSet::NONE.with(Subst::Experts);
+        assert!(OwnedArch::admit_scope(a1100, "gfx1100", solo).is_err());
+        assert!(OwnedArch::admit_scope(a1151, "gfx1151", solo).is_err());
+        assert!(
+            OwnedArch::admit_scope(a1100, "gfx1100", OwnedSubstSet::M4B.with(Subst::Experts))
+                .is_err()
+        );
+        assert!(OwnedArch::admit_scope(a1100, "gfx1100", OwnedSubstSet::HALO).is_err());
+        // The seam is on only inside the Halo scope.
+        assert!(!active(Subst::Experts));
+        let g = enter_scope(OwnedSubstSet::HALO, empty_tables()).unwrap();
+        assert!(active(Subst::Experts) && active(Subst::Mix));
+        drop(g);
+        assert!(!active(Subst::Experts));
+        let g = enter_scope(OwnedSubstSet::M4B, empty_tables()).unwrap();
+        assert!(!active(Subst::Experts));
+        drop(g);
+        // The two registered hipcc objects are the M1 gate/up and down entries of one module.
+        let syms: Vec<&str> = HALO_HIPCC_OBJECTS.iter().map(|h| h.symbol).collect();
+        assert!(syms.contains(&expert_m1::SYMBOL_GU) && syms.contains(&expert_m1::SYMBOL_DOWN));
+        for h in HALO_HIPCC_OBJECTS
+            .iter()
+            .filter(|h| h.module == expert_m1::MODULE)
+        {
+            assert_eq!(h.src, expert_m1::SRC);
+            assert!(h.symbol.starts_with("moe_grouped_qt44_a8_sym_m1_"));
+            assert!(is_halo_owned_object(h.symbol, None));
+            assert!(OwnedArch::Gfx1151.is_owned_object(h.symbol, None));
+            assert!(!is_m4b_owned_object(h.symbol, None));
+        }
+    }
+
     #[test]
     fn halo_object_recognition_is_the_gfx1151_family_only() {
         for m in &crate::inkling2_mix_pm::OBJECTS {
@@ -1102,6 +1163,7 @@ mod tests {
             Subst::RouteRow,
             Subst::Sink,
             Subst::Segs,
+            Subst::Experts,
         ] {
             assert!(!active(s));
         }
