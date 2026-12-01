@@ -1223,18 +1223,18 @@ fn prefill_impl(
     if gw.layers.iter().any(|l| l.xts.is_none()) {
         return Err("inkling2 prefill: needs the typed-XTS layout".into());
     }
-    // The D5 slow rung (qt48 body) executes F16-control only: no grouped,
-    // A4, A8 or FP8 kernel exists for 168 B groups. A quantized route pinned
-    // on top (e.g. the harness `--prefill-routes`) is refused by name, never
-    // silently downgraded — the fast grouped core is a required follow-up,
-    // not this rung (ruling 2).
+    // The D5/D6 slow rungs (qt48/qt49 bodies) execute F16-control only: no
+    // grouped, A4, A8 or FP8 kernel exists for 168/104 B groups. A quantized
+    // route pinned on top (e.g. the harness `--prefill-routes`) is refused by
+    // name, never silently downgraded — the fast grouped core is a required
+    // follow-up, not this rung (ruling 2).
     let body_qt = gw.xts_routes.as_ref().map(|c| c.body_qt).unwrap_or(44);
-    if body_qt == 48
+    if (body_qt == 48 || body_qt == 49)
         && (routes.dense != PrefillActTier::F16 || routes.experts != PrefillActTier::F16)
     {
         return Err(format!(
-            "inkling2 prefill: qt48 slow rung runs F16-control only (requested {routes:?} \
-             has no qt48 kernel; fast grouped core deferred)"
+            "inkling2 prefill: qt{body_qt} slow rung runs F16-control only (requested {routes:?} \
+             has no qt{body_qt} kernel; fast grouped core deferred)"
         ));
     }
     if start_pos != gs.seq_pos {
@@ -1782,7 +1782,7 @@ fn linear(
 /// [`linear`] of a typed-XTS (body-qt + AWQ) weight over rows whose AWQ
 /// divide + FWHT256 producer already ran (`x_rot [rows, K]`): the GEMM /
 /// GEMV `weight_gemm` / `weight_gemv` run after their own producer. The
-/// pre-rotated batched key follows the weight width (44/48); the per-row
+/// pre-rotated batched key follows the weight width (44/48/49); the per-row
 /// GEMV is width-generic through the dispatch family.
 fn linear_rot(
     gpu: &mut Gpu,
@@ -1795,6 +1795,7 @@ fn linear_rot(
     let key = match w.gpu_dtype {
         DType::MQ4G256V2 => KernelKey::GemmMq4G256V2BatchedLmhead,
         DType::MQ5G256V2 => KernelKey::GemmMq5G256V2BatchedLmhead,
+        DType::MQ3G256V2 => KernelKey::GemmMq3G256V2BatchedLmhead,
         other => {
             return Err(format!(
                 "inkling2 prefill: pre-rotated linear needs body-qt + AWQ, got {other:?}"
@@ -1808,8 +1809,8 @@ fn linear_rot(
         ));
     }
     // The gfx11 weight-only F16 WMMA residual GEMM reads 136 B groups
-    // (qt44-only kernel): a qt48 body falls through to the width-selected
-    // batched key below (explicit slow rung, same contract).
+    // (qt44-only kernel): a qt48/qt49 body falls through to the
+    // width-selected batched key below (explicit slow rung, same contract).
     if gemm && rows > 1 && w.gpu_dtype == DType::MQ4G256V2 && gfx11_dense_f16(gpu) {
         return dense_f16_gfx11(gpu, w, x_rot, y, rows);
     }
@@ -2446,8 +2447,8 @@ fn visit_body(
     ];
     let one_row_proj = n == 1 && one_row_glue(&gpu.arch_caps).segs && c.win.is_none();
     // The fused one-row projections launch reads 136 B groups (qt44-only
-    // kernel): a qt48 body takes the generic per-row path instead (explicit
-    // slow rung, same arithmetic as the scalar decode).
+    // kernel): a qt48/qt49 body takes the generic per-row path instead
+    // (explicit slow rung, same arithmetic as the scalar decode).
     let one_row_typed = one_row_proj
         && projs
             .iter()
@@ -2791,7 +2792,7 @@ fn visit_body(
     // The frozen decode folds the post conv + residual into the o GEMV
     // (`inkling2_fz_gemv_conv_res`, bitwise the two launches below) on the
     // exact cards whose [`one_row_glue`] selects it. The fused kernel reads
-    // 136 B groups: a qt48 body takes the generic path instead (explicit
+    // 136 B groups: a qt48/qt49 body takes the generic path instead (explicit
     // slow rung, same arithmetic).
     // `q8` needs n > 1 and no frozen state, so it never meets `fold_o`.
     let fold_o = c.frozen.is_some()
@@ -3538,7 +3539,7 @@ fn mq_signs_ptrs(gpu: &mut Gpu) -> Result<(*const c_void, *const c_void), String
 
 /// Width-switched routed-expert GEMV over per-slot rows: the indexed kernel
 /// on qt44 bodies, the explicit per-slot loop ([`slow_prefill_gemv_slots`])
-/// on qt48 bodies (no indexed qt48 kernel exists; ruling 2). `gate_up`
+/// on qt48/qt49 bodies (no indexed kernel exists at those widths; ruling 2). `gate_up`
 /// selects the gate_up vs down WeightTensor of each routed expert.
 #[allow(clippy::too_many_arguments)]
 fn expanded_gemv_qt(
@@ -3554,9 +3555,9 @@ fn expanded_gemv_qt(
     n: usize,
     gate_up: bool,
 ) -> Result<(), String> {
-    let slow = experts
-        .first()
-        .is_some_and(|x| x.gate_up.gpu_dtype == DType::MQ5G256V2);
+    let slow = experts.first().is_some_and(|x| {
+        x.gate_up.gpu_dtype == DType::MQ5G256V2 || x.gate_up.gpu_dtype == DType::MQ3G256V2
+    });
     if !slow {
         return run_uniform_moe_down_expanded(
             gpu,
@@ -3575,7 +3576,7 @@ fn expanded_gemv_qt(
     slow_prefill_gemv_slots(gpu, experts, gate_up, topk_idx, x, y, n * k_top)
 }
 
-/// qt48 slow rung: per-slot plain GEMVs over the per-expert packed buffers,
+/// qt48/qt49 slow rungs: per-slot plain GEMVs over the per-expert packed buffers,
 /// the blocked-prefill twin of the scalar [`crate::gpu_forward`] loop.
 /// `x` rows are already AWQ-divided + FWHT-rotated by the producer, hence
 /// the prerotated GEMV. Invalid slots keep the pre-zeroed output row. One
@@ -3619,9 +3620,9 @@ fn slow_prefill_gemv_slots(
             )
         })?;
         let w = if gate_up { &ex.gate_up } else { &ex.down };
-        if w.gpu_dtype != DType::MQ5G256V2 {
+        if w.gpu_dtype != DType::MQ5G256V2 && w.gpu_dtype != DType::MQ3G256V2 {
             return Err(format!(
-                "inkling2 prefill: slow experts: expert {id} is {:?}, not qt48",
+                "inkling2 prefill: slow experts: expert {id} is {:?}, not qt48/qt49",
                 w.gpu_dtype
             ));
         }
@@ -3710,13 +3711,13 @@ fn experts_rows(
     let n_exp = cfg.n_experts;
     let slots = n * k_top;
     let (topk_idx, topk_w) = (route.idx, route.w);
-    // The D5 slow rung has no grouped/indexed qt48 kernel: its expert stage
-    // runs the row-exact structure with per-slot GEMVs (`expanded_gemv_qt`
-    // switches on the uploaded width), in blocked and row-exact modes alike.
-    let slow_qt48 = layer
-        .experts
-        .first()
-        .is_some_and(|x| x.gate_up.gpu_dtype == DType::MQ5G256V2);
+    // The D5/D6 slow rungs have no grouped/indexed kernel at their width:
+    // the expert stage runs the row-exact structure with per-slot GEMVs
+    // (`expanded_gemv_qt` switches on the uploaded width), in blocked and
+    // row-exact modes alike.
+    let slow_body = layer.experts.first().is_some_and(|x| {
+        x.gate_up.gpu_dtype == DType::MQ5G256V2 || x.gate_up.gpu_dtype == DType::MQ3G256V2
+    });
     let route_row = n == 1
         && c.mode.grouped
         && c.routes.experts == PrefillActTier::A8
@@ -3822,7 +3823,7 @@ fn experts_rows(
         gate_beta: cfg.situ_beta,
         value_beta: cfg.situ_linear_beta,
     };
-    match c.mode.grouped && !slow_qt48 {
+    match c.mode.grouped && !slow_body {
         false => {
             let x_rot = x_rot.ok_or("inkling2 prefill: no slot producer")?;
             let gu = ar.f32(gpu, slots * 2 * inter, "xts_gate_up")?;
@@ -4380,13 +4381,13 @@ fn drive_block(
     // Embed: the rows' packed bytes gathered on the host (no host decode), one
     // upload into the scratch staging, the body-width decode on the device
     // (bitwise the host decoder) into `x_rot`'s head, batched token RMSNorm.
-    // The device kernel reads 136 B groups (qt44); a qt48 body decodes rows
-    // on the host and uploads F32 instead (explicit slow rung, same values).
+    // The device kernel reads 136 B groups (qt44); a qt48/qt49 body decodes
+    // rows on the host and uploads F32 instead (explicit slow rung, same values).
     let emb = view(&c.scratch.x_rot, 0, &[n, e])?;
-    if gw.embed_packed.quant_type == 48 {
-        // qt48 has no device row decoder: decode rows on the host (the same
-        // `row_f32` the scalar path uses) and upload F32 directly into the
-        // producer's head view.
+    if gw.embed_packed.quant_type == 48 || gw.embed_packed.quant_type == 49 {
+        // qt48/qt49 have no device row decoder: decode rows on the host (the
+        // same `row_f32` the scalar path uses) and upload F32 directly into
+        // the producer's head view.
         let mut rows = Vec::with_capacity(ne);
         for &tok in ids {
             rows.extend_from_slice(&gw.embed_packed.row_f32(tok)?);
