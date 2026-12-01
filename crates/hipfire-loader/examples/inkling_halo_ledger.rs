@@ -360,12 +360,22 @@ fn main() -> Result<(), String> {
         .map_err(|e| e.to_string())?;
     }
 
+    let frozen_steps = match arg(&args, "body").as_deref() {
+        None | Some("stock") => false,
+        Some("frozen") => true,
+        Some(other) => return Err(format!("--body: stock | frozen, got {other}")),
+    };
+    let mut frow: Vec<f32> = Vec::new();
     for s in 0..steps {
         let t = std::time::Instant::now();
-        let row = hipfire_arch_inkling2::forward_decode_gpu(b, &mut gpu, next, pos)?;
+        if frozen_steps {
+            hipfire_arch_inkling2::forward_decode_frozen(b, &mut gpu, next, pos, &mut frow)?;
+        } else {
+            frow = hipfire_arch_inkling2::forward_decode_gpu(b, &mut gpu, next, pos)?;
+        }
         let ms = t.elapsed().as_secs_f64() * 1e3;
         eprintln!("step {s} pos {pos}: {ms:.3} ms");
-        next = argmax(&row);
+        next = argmax(&frow);
         pos += 1;
     }
     Ok(())
