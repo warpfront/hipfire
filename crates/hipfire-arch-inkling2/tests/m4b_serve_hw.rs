@@ -15,10 +15,15 @@
 //!   (NeedsReset) one reset restores bitwise R rows.
 //! * `m4b_s4_purity` (`S4_POLICY=off|on`): the retained PM4 tape and its IB, normalized (owner + offset), recorded
 //!   with the owned route off, on, and after a refusal.
+//! * `load_unload_cycles` (`S4_CYCLES`, default 6; the arm is the process opt-in alone, `HIPFIRE_LAB_INKLING2_OWNED=1`
+//!   plus the corpus for the owned arm, neither for the kill arm): that many full load -> three decoded tokens -> drop
+//!   cycles in ONE process, printing `cycles: <i> free_mib <x>` (hipMemGetInfo after the drop and the pool drain; `i`
+//!   is `baseline` before the first load) with the process's device-byte ledger and its own VRAM beside it.
 //!
 //! Environment: `INKLING2_MQ4`, `INKLING2_KV`, `INKLING2_CASES` (`c2053|c4100|c8200`), `S4_OUT` (receipt dir),
 //! `HIPFIRE_LAB_INKLING2_OWNED_CORPUS` (the receipt corpus), `HIPFIRE_REPLAY_BACKEND=redline
 //! HIPFIRE_REPLAY_TRANSPORT=pm4`, `HIPFIRE_GRAPH` unset.
+//! `load_unload_cycles` takes no `S4_OUT`.
 #![cfg(feature = "lab")]
 
 #[path = "decode_step_hw.rs"]
@@ -41,6 +46,7 @@ use hipfire_arch_inkling2::{
     ensure_decode_arena, forward_plain_ar_gpu, forward_prefill_gpu, Inkling2Bundle,
     Inkling2KvCodec, OwnedDecodePolicy, PrefillLogits,
 };
+use hipfire_runtime::arch_model::ArchModel;
 use hipfire_runtime::hfq::HfqFile;
 use oracle::{reset, tokens};
 use rdna_compute::{Gpu, GpuTensor};
@@ -893,4 +899,157 @@ fn m4b_s4_purity() {
         assert_eq!(before[k], after_owned[k], "the owned chain moved R's {k}");
     }
     eprintln!("m4b_s4_purity on: recorded");
+}
+
+// --------------------------------------------------- load / unload cycles
+
+/// This process's VRAM on the device at PCI address `bdf`, in KiB: `drm-memory-vram` summed over its distinct DRM
+/// clients (`/proc/self/fdinfo`), ledgered or not. The runtime's capacity planner reads it the same way.
+fn own_vram_kib(bdf: &str) -> Option<u64> {
+    let mut clients: BTreeMap<String, u64> = BTreeMap::new();
+    for entry in std::fs::read_dir("/proc/self/fdinfo").ok()?.flatten() {
+        let Ok(text) = std::fs::read_to_string(entry.path()) else {
+            continue;
+        };
+        let (mut pdev, mut id, mut vram) = (None, None, None);
+        for line in text.lines() {
+            let Some((key, value)) = line.split_once(':') else {
+                continue;
+            };
+            let value = value.trim();
+            match key {
+                "drm-pdev" => pdev = Some(value.to_string()),
+                "drm-client-id" => id = Some(value.to_string()),
+                "drm-memory-vram" => {
+                    vram = value
+                        .split_whitespace()
+                        .next()
+                        .and_then(|v| v.parse::<u64>().ok())
+                }
+                _ => {}
+            }
+        }
+        if let (Some(p), Some(i), Some(v)) = (pdev, id, vram) {
+            if p.eq_ignore_ascii_case(bdf) {
+                clients.insert(i, v);
+            }
+        }
+    }
+    (!clients.is_empty()).then(|| clients.values().sum())
+}
+
+/// What a load leaves behind. `S4_CYCLES` (default 6) full cycles of load -> a short decode (one warm token, then
+/// three tokens of bucket A) -> drop (`Inkling2Bundle::free_gpu`, then the pool drain, as the daemon unloads) in ONE
+/// process, owned arm or kill arm by the process opt-in alone (the owned arm asserts three owned steps, no fallback
+/// and one prepare per load; the kill arm asserts it has no owned route).
+///
+/// Lines (stderr): `cycles: baseline free_mib X ...` before the first load, `cycles-phase: <i> loaded|decoded
+/// free_mib ...` inside a cycle, `cycles: <i> free_mib X ledger_kib L own_vram_kib V` after each drop and
+/// `cycles: summary ...`. `free_mib` is hipMemGetInfo; `ledger_kib` is the runtime's own allocation ledger (a
+/// leaked allocation stays in it); `own_vram_kib` is the process's whole VRAM from the kernel's accounting (the
+/// ledger plus code objects, queues and their save areas). Reading: a one-time cost is a step between the baseline
+/// and cycle 1 (or cycle 2) and flat after; a per-load leak is a slope; a leaked allocation moves `ledger_kib`.
+#[test]
+#[ignore = "needs the typed-XTS artifact, a receipt corpus (owned arm) and a gfx1100 card"]
+fn load_unload_cycles() {
+    assert!(
+        std::env::var("HIPFIRE_GRAPH").is_err(),
+        "the serve route needs HIPFIRE_GRAPH unset"
+    );
+    let cycles: usize = std::env::var("S4_CYCLES")
+        .map(|s| s.parse().expect("S4_CYCLES"))
+        .unwrap_or(6);
+    assert!(
+        cycles >= 2,
+        "S4_CYCLES below 2 cannot tell a one-time cost from a per-load one"
+    );
+    // The loader's prelude, as the daemon runs it: with the lab opt-in the allocation registry records from the
+    // first allocation. The decode policy then comes from the same opt-in when the load's serving state is created.
+    hipfire_arch_inkling2::decode_serve::lab_owned_prelude();
+    let owned = hipfire_arch_inkling2::decode_serve::lab_owned_requested();
+    let mut gpu = gpu(false);
+    if owned {
+        assert!(
+            hip_bridge::registry::enabled(),
+            "the owned arm runs with the allocation registry enabled"
+        );
+        assert!(
+            std::env::var_os("HIPFIRE_LAB_INKLING2_OWNED_CORPUS").is_some(),
+            "the owned arm needs HIPFIRE_LAB_INKLING2_OWNED_CORPUS"
+        );
+    }
+    assert!(
+        hipfire_arch_inkling2::decode_replay::pm4_dev_opt_in(&gpu),
+        "run with HIPFIRE_REPLAY_BACKEND=redline HIPFIRE_REPLAY_TRANSPORT=pm4"
+    );
+    let max_seq = cap();
+    let toks = tokens(max_seq + 16);
+    let arm = if owned { "owned" } else { "kill" };
+    let bdf = gpu.hip.device_pci_bus_id(gpu.device_id).ok();
+    let free_mib = |gpu: &Gpu| gpu.device_mem_info().map_or(0, |(f, _)| f >> 20);
+    let stat = |gpu: &Gpu| -> String {
+        let vram = bdf
+            .as_deref()
+            .and_then(own_vram_kib)
+            .map_or_else(|| "na".to_string(), |k| k.to_string());
+        format!(
+            "free_mib {} ledger_kib {} own_vram_kib {vram}",
+            free_mib(gpu),
+            gpu.hip.own_device_bytes() >> 10
+        )
+    };
+    let baseline = free_mib(&gpu);
+    eprintln!(
+        "cycles: baseline {} (arm {arm}, {:?} KV, max_seq {max_seq}, registry {})",
+        stat(&gpu),
+        codec(),
+        hip_bridge::registry::enabled()
+    );
+    let mut after_drop: Vec<usize> = Vec::with_capacity(cycles);
+    for i in 1..=cycles {
+        let mut b = load_kv(&mut gpu, max_seq, codec());
+        ensure_decode_arena(&mut gpu, &mut b).expect("arena");
+        eprintln!("cycles-phase: {i} loaded {}", stat(&gpu));
+        warm(&mut b, &mut gpu, &toks);
+        let sch = schedule(&b);
+        let rows = run_schedule(&mut b, &mut gpu, &toks, &sch[..1]);
+        assert_eq!(rows.len(), 3, "the short decode is three tokens");
+        match owned_stats(&b) {
+            Some(s) => {
+                assert!(owned, "the kill arm has no owned route");
+                let c = s.counters;
+                assert_eq!(
+                    (c.owned_steps, c.fallback_tokens, c.prepares),
+                    (3, 0, 1),
+                    "cycle {i}: the owned arm must run the three tokens on the owned route with one prepare ({s:?})"
+                );
+                assert!(
+                    s.first_failure.is_none() && !s.quarantined,
+                    "cycle {i}: owned failure ({s:?})"
+                );
+            }
+            None => assert!(!owned, "cycle {i}: the owned arm has owned counters"),
+        }
+        eprintln!(
+            "cycles-phase: {i} decoded {} route {:?}",
+            stat(&gpu),
+            serve_stats(&b).and_then(|s| s.last_route)
+        );
+        // Unload as the product does: free the bundle (its decode state and owned program first), then return the
+        // pool and the weight slabs to HIP.
+        Box::new(b).free_gpu(&mut gpu);
+        gpu.drain_pool();
+        assert!(
+            gpu.railgun_device_quarantine().is_none(),
+            "cycle {i}: the device is quarantined after the drop"
+        );
+        eprintln!("cycles: {i} {}", stat(&gpu));
+        after_drop.push(free_mib(&gpu));
+    }
+    let (first, last) = (after_drop[0], after_drop[cycles - 1]);
+    eprintln!(
+        "cycles: summary arm {arm} cycles {cycles} baseline_free_mib {baseline} first_free_mib {first} last_free_mib {last} first_to_last_mib {} baseline_to_first_mib {}",
+        last as i64 - first as i64,
+        first as i64 - baseline as i64
+    );
 }
