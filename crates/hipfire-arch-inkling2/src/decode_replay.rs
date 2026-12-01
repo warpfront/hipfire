@@ -663,6 +663,12 @@ impl DecodePm4 {
         }
     }
 
+    /// The load's eager warm token of this identity has run (`tapped`: the tapped identity): every lazily
+    /// built module and scratch exists, so a plan can be collected without a module load.
+    pub fn warmed(&self, tapped: bool) -> bool {
+        self.warmed[usize::from(tapped)]
+    }
+
     pub fn stats(&self) -> &Pm4Stats {
         &self.stats
     }
@@ -1280,6 +1286,136 @@ fn route_identity(key: &DecodeStepKey, layout: u64) -> String {
         key.bucket.hi,
         key.schedule.digest(),
     )
+}
+
+/// SHA-256 (lowercase hex) of a retained tape's launch list: per launch the kernel symbol, grid, block,
+/// dynamic LDS and the exact kernarg bytes. The Redline purity guard compares it, with the route identity and
+/// the prepared IB's dword count, with the owned route off, on and after a decline.
+pub fn tape_digest<'a>(
+    rows: impl IntoIterator<Item = (&'a str, [u32; 3], [u32; 3], u32, &'a [u8])>,
+) -> String {
+    use sha2::{Digest, Sha256};
+    let mut h = Sha256::new();
+    for (kernel, grid, block, lds, kernarg) in rows {
+        h.update((kernel.len() as u64).to_le_bytes());
+        h.update(kernel.as_bytes());
+        for v in grid.into_iter().chain(block).chain([lds]) {
+            h.update(v.to_le_bytes());
+        }
+        h.update((kernarg.len() as u64).to_le_bytes());
+        h.update(kernarg);
+    }
+    h.finalize().iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// [`tape_digest`] of the active retained recording of `gpu` (the launches the Redline tape was prepared
+/// from).
+pub fn recorded_tape_digest(gpu: &Gpu) -> String {
+    tape_digest(gpu.replay.recorded_launches().iter().map(|l| {
+        (
+            l.kernel.as_str(),
+            l.grid,
+            l.block,
+            l.shared_mem,
+            l.kernarg.as_slice(),
+        )
+    }))
+}
+
+#[cfg(test)]
+mod owned_purity_tests {
+    use super::*;
+    use rdna_compute::owned_pm_objects as pinned;
+    use rdna_compute::owned_subst::is_m4b_owned_object;
+
+    /// The 22 symbols of the incumbent F16 retained tape (M4B1 census) and the 2 Q8 writers.
+    const R_SYMBOLS: [&str; 24] = [
+        "gemv_mq4g256v2",
+        "inkling2_fz_mix_norm_rot_f32",
+        "inkling2_gemm_hilo_f32_r1_gfx11",
+        "inkling2_fz_conv_res_f32",
+        "convert_f32_to_f16",
+        "ffn_moe_combine_f32",
+        "ffn_situ_grouped_rotate_i8_gfx1201",
+        "gemm_mw16_set_wmma",
+        "inkling2_attn_fa2_merge_pos_gfx11",
+        "inkling2_attn_fa2_partial_pos_gfx11",
+        "inkling2_attn_fa2_partial_pos_gfx11_q8",
+        "inkling2_control_up_blend_hilo_gfx11",
+        "inkling2_fz_attn_post_decode_f32",
+        "inkling2_fz_gate_rot_f32",
+        "inkling2_fz_mix_norm_rot_split_f32",
+        "inkling2_fz_route_row_f32",
+        "moe_grouped_qt44_a8_sym_m1_down",
+        "moe_grouped_qt44_a8_sym_m1_gu",
+        "copy_rows_strided_f32",
+        "inkling2_embed_qt44_rows",
+        "logit_softcap_f32",
+        "mq_rotate_x",
+        "rmsnorm_f32",
+        "kv_cache_write_q8_0_ring",
+    ];
+
+    /// The recorder's ingress predicate: every owned symbol and every pinned PM twin digest is refused, and
+    /// not one symbol of the incumbent retained tape is (the default tape is byte-for-byte unaffected).
+    #[test]
+    fn recorder_rejects_m4b_twin_digest() {
+        for s in [
+            "inkling2_attn_fa2_partial_pos_own_gfx11",
+            "inkling2_attn_fa2_partial_pos_own_gfx11_q8",
+            "inkling2_fz_attn_post_decode_f32_own_gfx11",
+            "inkling2_fz_route_topk_own_gfx11",
+            "inkling2_fz_route_prod_own_gfx11",
+            "inkling2_gemm_hilo_f32_r1_own_gfx11",
+            "inkling2_hilo_down_pm_gfx1100",
+            "inkling2_hilo_blend_pm_gfx1100",
+        ] {
+            assert!(is_m4b_owned_object(s, None), "{s}");
+        }
+        for m in &pinned::MIX_GFX1100 {
+            assert!(
+                is_m4b_owned_object(m.object.symbol, None),
+                "{}",
+                m.object.symbol
+            );
+            // A renamed symbol over a pinned digest is still refused.
+            assert!(
+                is_m4b_owned_object("renamed", Some(m.object.sha256)),
+                "{}",
+                m.code
+            );
+        }
+        for o in [&pinned::HILO_DOWN_GFX1100, &pinned::HILO_BLEND_GFX1100] {
+            assert!(is_m4b_owned_object("renamed", Some(o.sha256)));
+        }
+        for s in R_SYMBOLS {
+            assert!(!is_m4b_owned_object(s, None), "incumbent symbol {s}");
+        }
+        // A scope that is not entered leaves the recorder open.
+        assert!(!rdna_compute::owned_subst::scope_active());
+    }
+
+    /// The tape digest is a pure function of the launch list: equal inputs, equal digest; any kernarg byte,
+    /// grid or symbol change moves it. (The hardware guard compares the recorded tape of a real load with the
+    /// owned route off, on and after a decline.)
+    #[test]
+    fn purity_digests_equal_policy_off_on_decline() {
+        let rows = [
+            ("a", [1, 1, 1], [64, 1, 1], 0u32, &[1u8, 2, 3][..]),
+            ("b", [8, 1, 1], [128, 1, 1], 16, &[9u8; 16][..]),
+        ];
+        let off = tape_digest(rows);
+        let on = tape_digest(rows);
+        let after_decline = tape_digest(rows);
+        assert_eq!(off, on);
+        assert_eq!(on, after_decline);
+        let mut moved = rows;
+        moved[1].4 = &[9u8; 17][..];
+        assert_ne!(off, tape_digest(moved));
+        let mut other = rows;
+        other[0].0 = "c";
+        assert_ne!(off, tape_digest(other));
+    }
 }
 
 #[cfg(test)]

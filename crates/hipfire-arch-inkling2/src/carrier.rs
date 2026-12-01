@@ -24,6 +24,10 @@ pub const INKLING2_NATIVE_CONTEXT: usize = 1 << 20;
 
 /// Build the Inkling-2-Mini bundle from an HFQ source.
 pub fn load_inkling2_bundle(src: ModelSource, ctx: &mut LoadCtx) -> Result<Inkling2Bundle, String> {
+    // Lab owned route (`HIPFIRE_LAB_INKLING2_OWNED=1`): the allocation registry (the ledger's provenance) must
+    // be recording before the first model allocation of this load. Default off; a no-op without the request.
+    #[cfg(feature = "lab")]
+    crate::decode_serve::lab_owned_prelude();
     if ctx.pp > 1 {
         return Err(match &src {
             ModelSource::Hfq(_) => "inkling2: pipeline-parallel (pp>1) unsupported",

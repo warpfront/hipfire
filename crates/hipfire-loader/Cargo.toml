@@ -6,8 +6,9 @@ license.workspace = true
 description = "Top-of-DAG model loader / carrier registry for hipfire"
 
 [features]
-# Archived research probes; see the note by the [[example]] blocks.
-lab = []
+# Archived research probes; see the note by the [[example]] blocks. Also arms the Inkling-2 lab surface
+# (the owned decode route's opt-in and counters that `inkling_kld bench-decode --body serve` reads).
+lab = ["hipfire-arch-inkling2/lab"]
 default = [
     "arch-qwen35", "arch-qwen35-vl", "arch-llama", "arch-qwen2",
     "arch-deepseek4",

@@ -1291,7 +1291,7 @@ pub const DECISIONS: &[Decision] = &[
     Decision {
         id: "inkling2-decode-foreign-recorder-refusal",
         predicates: &[CaptureMode, IsRecording, ReplayEnabled],
-        condition: "hipfire-arch-inkling2 decode_replay.rs refuse_foreign / DecodePm4::preflight and decode_serve.rs eligibility: a foreign HIP graph capture (`gpu.graphs.capture_mode`), an open foreign recorder window (`is_recording()`), or (graph executor only) an enabled retained-replay controller refuses the step before anything is submitted; the served wrapper then runs the incumbent eager decode",
+        condition: "hipfire-arch-inkling2 decode_replay.rs refuse_foreign / DecodePm4::preflight and decode_serve.rs eligibility / foreign_capture: a foreign HIP graph capture (`gpu.graphs.capture_mode`), an open foreign recorder window (`is_recording()`), or (graph executor only) an enabled retained-replay controller refuses the step before anything is submitted; the served wrapper then runs the incumbent eager decode",
         effect: Refusal,
         switches: "foreign capture / recorder / controller present: no retained submission, the step is the incumbent eager decode (typed reason); absent: the retained route runs",
         kernels: &[],
@@ -2146,7 +2146,13 @@ pub const SITES: &[Site] = &[
     Site {
         file: "hipfire-arch-inkling2/src/decode_serve.rs",
         function: "eligibility",
-        occurrences: 1,
+        occurrences: 3,
+        decisions: &["inkling2-decode-foreign-recorder-refusal"],
+    },
+    Site {
+        file: "hipfire-arch-inkling2/src/decode_serve.rs",
+        function: "foreign_capture",
+        occurrences: 4,
         decisions: &["inkling2-decode-foreign-recorder-refusal"],
     },
     Site {

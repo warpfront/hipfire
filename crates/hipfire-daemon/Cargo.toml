@@ -30,6 +30,9 @@ qwen4-dev-profiles = [
     "hipfire-loader/qwen4-dev-profiles",
     "hipfire-generate/qwen4-dev-profiles",
 ]
+# Lab: arms the Inkling-2 owned decode route's opt-in (`HIPFIRE_LAB_INKLING2_OWNED=1`, default off) in the
+# served path. Not built by default.
+lab = ["hipfire-loader/lab"]
 # VCN JPEG decode for VL images (`image.decode = vcn|auto`): pooled libva
 # decode straight to device patches. Compiled into the normal product build
 # (default) so `cargo build --release -p hipfire-daemon` serves it; the

@@ -24,6 +24,12 @@ pub mod gpu;
 pub mod gpu_forward;
 pub mod gpu_prefill;
 pub mod oracle;
+#[cfg(feature = "lab")]
+pub mod owned_program;
+#[cfg(feature = "lab")]
+pub mod owned_route;
+#[cfg(feature = "lab")]
+pub mod railgun_decode;
 pub mod spec_target;
 pub mod weights;
 
@@ -42,8 +48,8 @@ pub use config::{LoopConfig, ARCH_ID, MTP_SIDECAR_ARCH_ID};
 pub use decode_serve::{
     admit_row, forward_plain_ar_gpu, forward_plain_ar_gpu_taps, gfx1151_unpinned_eager,
     release_decode_graph, retained_default_qualified, retained_facts, retained_tapped_qualified,
-    serve_stats, DecodeBackend, DecodeServe, EagerReason, ServeCounts, ServeRoute, ServeStats,
-    PM4_DEFAULT_ON, PM4_TAPPED_DEFAULT_ON,
+    serve_stats, DecodeBackend, DecodeServe, EagerReason, OwnedDecodePolicy, ServeCounts,
+    ServeRoute, ServeStats, PM4_DEFAULT_ON, PM4_TAPPED_DEFAULT_ON,
 };
 pub use decode_step::{
     copy_decode_taps_out, enqueue_decode_body, enqueue_decode_body_trace, ensure_decode_arena,

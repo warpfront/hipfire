@@ -4615,6 +4615,11 @@ pub fn load_admitted_with_gemma4_drafter(
         batch_request,
         ep_ar_wire,
     };
+    // Lab owned route (`HIPFIRE_LAB_INKLING2_OWNED=1`): the allocation registry must be recording before this
+    // load's first allocation, and it turns weight-slab packing off for the scope opened just below. A no-op
+    // without the request.
+    #[cfg(feature = "lab")]
+    hipfire_arch_inkling2::decode_serve::lab_owned_prelude();
     // Weight uploads of this load are packed into slabs per
     // `HIPFIRE_WEIGHT_SLAB`, else the carrier's default (a no-op when off); the
     // scope closes — sealing every slab — whether or not the carrier succeeds.

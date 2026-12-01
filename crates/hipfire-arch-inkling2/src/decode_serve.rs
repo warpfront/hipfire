@@ -81,6 +81,8 @@ use crate::decode_replay::{
 use crate::decode_step::ensure_decode_arena;
 use crate::gpu::{DecodeHealth, DecodeHealthError, DOWN_K_PADDED};
 use crate::gpu_prefill::{forward_decode_gpu, forward_decode_gpu_taps, prefill_supported};
+#[cfg(feature = "lab")]
+use crate::owned_route::OwnedStep;
 use hipfire_dispatch::pipeline::PrefillActTier;
 use rdna_compute::replay::{ReplayBackendRequest, ReplayState};
 use rdna_compute::{Gpu, GpuTensor};
@@ -98,6 +100,16 @@ pub const PM4_DEFAULT_ON: bool = true;
 /// `false` withholds it (the tapped rows run eager) while plain AR keeps its
 /// own tape. Plain-AR serving is independent of this switch.
 pub const PM4_TAPPED_DEFAULT_ON: bool = true;
+
+/// The per-load route policy of the owned gfx1100 decode program, installed once at load
+/// ([`install_owned_policy`]). `PM4_DEFAULT_ON` is unchanged; the second variant exists only under `lab`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum OwnedDecodePolicy {
+    #[default]
+    Incumbent,
+    #[cfg(feature = "lab")]
+    TryQualifiedGfx1100,
+}
 
 /// The decode backends of a load.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -142,6 +154,9 @@ pub enum ServeRoute {
     /// The PM4 executor's own report (warm, record, replay, or its in-executor
     /// eager step after a refused record / prepare).
     Pm4(Pm4Route),
+    /// The lab owned whole-step program: one G4-admitted submit that retired and committed.
+    #[cfg(feature = "lab")]
+    Owned,
 }
 
 impl ServeRoute {
@@ -150,6 +165,8 @@ impl ServeRoute {
         match self {
             Self::Graph(StepRoute::Replay) => DecodeBackend::Graph,
             Self::Pm4(Pm4Route::Replay) => DecodeBackend::Pm4,
+            #[cfg(feature = "lab")]
+            Self::Owned => DecodeBackend::Pm4,
             _ => DecodeBackend::Eager,
         }
     }
@@ -209,6 +226,40 @@ impl From<EagerReason> for Pick {
     }
 }
 
+/// What a step does with the result of [`DecodeServe::pick`]. A `pick` error is the incumbent's routing: an
+/// eager step with its typed reason (a foreign graph capture included), never a hard error; only an unproven
+/// release refuses, and the health latch refuses before any of this runs.
+#[derive(Debug, PartialEq, Eq)]
+enum PickRoute {
+    Backend(DecodeBackend),
+    Eager(EagerReason),
+    Refuse(String),
+}
+
+fn route_of_pick(p: Result<DecodeBackend, Pick>) -> PickRoute {
+    match p {
+        Ok(b) => PickRoute::Backend(b),
+        Err(Pick::Unproven(why)) => PickRoute::Refuse(why),
+        Err(Pick::Eager(why)) => PickRoute::Eager(why),
+    }
+}
+
+/// The eager reason of somebody else's graph capture (the graph state, or the owned stream capturing; an
+/// unreadable stream status counts as capturing). `capturing` is `None` when the Gpu has no owned stream.
+fn foreign_capture(capture_mode: bool, capturing: Option<bool>) -> Option<EagerReason> {
+    if capture_mode {
+        return Some(EagerReason::Ineligible(
+            "inside a foreign graph capture".into(),
+        ));
+    }
+    if capturing == Some(true) {
+        return Some(EagerReason::Ineligible(
+            "the owned stream is capturing".into(),
+        ));
+    }
+    None
+}
+
 /// The per-load serving state (one graph executor and one PM4 executor per load).
 pub struct DecodeServe {
     graph: DecodeGraph,
@@ -221,6 +272,14 @@ pub struct DecodeServe {
     arena_refusal: Option<String>,
     /// The first eager reason / graph arm was reported on stderr.
     announced: bool,
+    /// The per-load owned-route policy, fixed when the serving state is created.
+    policy: OwnedDecodePolicy,
+    /// The owned route's controller and registered objects (lab).
+    #[cfg(feature = "lab")]
+    owned: owned_glue::OwnedRoute,
+    /// Lab: the schedule asks R for these tokens (per-call bypass).
+    #[cfg(feature = "lab")]
+    lab_route_r: bool,
 }
 
 impl Default for DecodeServe {
@@ -239,6 +298,99 @@ impl DecodeServe {
             last: None,
             arena_refusal: None,
             announced: false,
+            policy: env_policy(),
+            #[cfg(feature = "lab")]
+            owned: owned_glue::OwnedRoute::default(),
+            #[cfg(feature = "lab")]
+            lab_route_r: false,
+        }
+    }
+
+    /// The owned route's snapshot (lab).
+    #[cfg(feature = "lab")]
+    pub fn owned_stats(&self) -> owned_glue::OwnedStats {
+        self.owned.stats()
+    }
+
+    /// The load's owned-route policy (immutable per load).
+    pub fn owned_policy(&self) -> OwnedDecodePolicy {
+        self.policy
+    }
+
+    /// Release both executors (change 7): the owned program (idle: every owned step blocks to retirement;
+    /// a quarantined program is retained, never dropped) and the dormant R tape. `false` = unproven.
+    #[cfg(feature = "lab")]
+    fn owned_release(&mut self, gpu: &mut Gpu) -> bool {
+        let safe = self.owned.release();
+        if !safe {
+            gpu.quarantine_retained_replay_owners("the owned program's retirement is unproven");
+        }
+        safe
+    }
+
+    /// One token through the owned route (the PM4-eligible branch of [`Self::step`] only).
+    #[cfg(feature = "lab")]
+    fn owned_step(
+        &mut self,
+        bundle: &mut Inkling2Bundle,
+        gpu: &mut Gpu,
+        token_id: u32,
+        pos: usize,
+        logits: &mut Vec<f32>,
+    ) -> OwnedStep {
+        let warmed = self.pm4.warmed(false);
+        let declined_before = self.owned.first_decline_seen();
+        let r = {
+            let owned_glue::OwnedRoute { ctl, tables } = &mut self.owned;
+            let mut host = owned_glue::GpuHost {
+                bundle: &mut *bundle,
+                gpu: &mut *gpu,
+                tables,
+                warmed,
+            };
+            ctl.step(&mut host, token_id, pos, logits)
+        };
+        if !declined_before {
+            if let Some((scope, reason, bucket)) = self.owned.stats().first_decline {
+                eprintln!(
+                    "[inkling2] owned decode declined ({scope:?}, {reason:?}, bucket {bucket:?}); the token runs on retained PM4"
+                );
+            }
+        }
+        // Lab: the cumulative route ledger after every owned decision (`HIPFIRE_LAB_INKLING2_OWNED_LEDGER=1`),
+        // so the daemon's serve log carries the final counters of a battery (STATUS gates 4 and 6).
+        if owned_ledger_log() {
+            let st = self.owned.stats();
+            eprintln!(
+                "[inkling2] owned ledger pos={pos} {:?} first_decline={:?} first_failure={:?} quarantined={}",
+                st.counters, st.first_decline, st.first_failure, st.quarantined
+            );
+        }
+        match r {
+            OwnedStep::Failed { health, message } => {
+                let message = if health == DecodeHealth::NeedsReset {
+                    // Invalidate both executable identities: the dormant R tape goes too.
+                    match self.pm4.release(gpu) {
+                        Ok(()) => bundle
+                            .check_decode_health()
+                            .err()
+                            .map_or(message, String::from),
+                        Err(e) => {
+                            if self.pm4.quarantined() {
+                                gpu.quarantine_retained_replay_owners(e.clone());
+                            }
+                            Self::unproven(bundle, e)
+                        }
+                    }
+                } else {
+                    bundle
+                        .check_decode_health()
+                        .err()
+                        .map_or(message, String::from)
+                };
+                OwnedStep::Failed { health, message }
+            }
+            other => other,
         }
     }
 
@@ -268,6 +420,10 @@ impl DecodeServe {
     /// Whether retirement of a PM4 submission could not be proven: the load's
     /// owners must not be freed or reused.
     pub fn quarantined(&self) -> bool {
+        #[cfg(feature = "lab")]
+        if self.owned.is_quarantined() {
+            return true;
+        }
         self.pm4.quarantined()
     }
 
@@ -280,6 +436,10 @@ impl DecodeServe {
     #[must_use]
     pub fn release(&mut self, gpu: &mut Gpu) -> bool {
         let mut safe = true;
+        #[cfg(feature = "lab")]
+        if !self.owned_release(gpu) {
+            safe = false;
+        }
         if let Err(e) = self.pm4.release(gpu) {
             eprintln!("[inkling2] decode pm4 release: {e}");
             if self.pm4.quarantined() {
@@ -315,17 +475,12 @@ impl DecodeServe {
             return Err(r);
         }
         // Foreign capture: never share the stream with it.
-        if gpu.graphs.capture_mode {
-            return Err(EagerReason::Ineligible(
-                "inside a foreign graph capture".into(),
-            ));
-        }
-        if let Some(s) = gpu.active_stream.as_ref() {
-            if gpu.hip.stream_is_capturing(s).unwrap_or(true) {
-                return Err(EagerReason::Ineligible(
-                    "the owned stream is capturing".into(),
-                ));
-            }
+        let capturing = gpu
+            .active_stream
+            .as_ref()
+            .map(|s| gpu.hip.stream_is_capturing(s).unwrap_or(true));
+        if let Some(why) = foreign_capture(gpu.graphs.capture_mode, capturing) {
+            return Err(why);
         }
         Ok(())
     }
@@ -467,10 +622,10 @@ impl DecodeServe {
         pos: usize,
         logits: &mut Vec<f32>,
     ) -> Result<(), String> {
-        let backend = match self.pick(bundle, gpu) {
-            Ok(b) => b,
-            Err(Pick::Unproven(why)) => return Err(Self::unproven(bundle, why)),
-            Err(Pick::Eager(why)) => {
+        let backend = match route_of_pick(self.pick(bundle, gpu)) {
+            PickRoute::Backend(b) => b,
+            PickRoute::Refuse(why) => return Err(Self::unproven(bundle, why)),
+            PickRoute::Eager(why) => {
                 return self.eager_step(bundle, gpu, token_id, pos, logits, why)
             }
         };
@@ -492,6 +647,20 @@ impl DecodeServe {
                 logits,
                 EagerReason::ArenaRefused(e),
             );
+        }
+        #[cfg(feature = "lab")]
+        if backend == DecodeBackend::Pm4
+            && self.policy == OwnedDecodePolicy::TryQualifiedGfx1100
+            && !self.lab_route_r
+        {
+            match self.owned_step(bundle, gpu, token_id, pos, logits) {
+                OwnedStep::Committed => {
+                    self.last = Some(ServeRoute::Owned);
+                    return Ok(());
+                }
+                OwnedStep::ToR => {}
+                OwnedStep::Failed { message, .. } => return Err(message),
+            }
         }
         match backend {
             DecodeBackend::Pm4 => self.pm4_step(bundle, gpu, token_id, pos, logits, None),
@@ -815,6 +984,943 @@ pub fn gfx1151_unpinned_eager(gpu: &Gpu) -> Option<EagerReason> {
         "gfx1151: HIP graph not the default (no measured win; HIPFIRE_REPLAY_BACKEND=hip arms it)"
             .into(),
     ))
+}
+
+/// The lab glue of the owned route: the device host the routing controller drives, and the per-load state.
+#[cfg(feature = "lab")]
+pub mod owned_glue {
+    use super::*;
+    use crate::decode_step::{plan_decode_step_with, DecodeStepKey, DecodeStepPlan};
+    use crate::owned_program::build_program;
+    use crate::owned_route::{BucketKey, HostPrepared, OwnedController, OwnedFailure, OwnedHost};
+    use crate::railgun_decode::{
+        grant_current, prepare_owned, revalidate, run_admitted, AdmittedProgram, DeclineReason,
+        DeclineScope, Declined, FailStep, FailureRecord, OwnedBindings, OwnedCounters, Phase,
+        Prepared, RunOutcome,
+    };
+    use railgun::sealed_table::SealedTableRegistry;
+    use rdna_compute::owned_subst::OwnedTables;
+    use std::sync::Arc;
+
+    /// An admitted program with what its witness rests on: the sealed tables stay registered, and the PM
+    /// objects stay registered, for the program's life.
+    pub struct OwnedProgram {
+        pub(super) admitted: AdmittedProgram,
+        _registry: SealedTableRegistry,
+        _order_token: Option<GpuTensor>,
+        _tables: Arc<OwnedTables>,
+    }
+
+    /// The per-load owned route state: the controller and the registered PM objects.
+    #[derive(Default)]
+    pub struct OwnedRoute {
+        pub(super) ctl: OwnedController<OwnedProgram, DecodeStepKey>,
+        pub(super) tables: Option<Arc<OwnedTables>>,
+    }
+
+    /// A snapshot of the owned route for logs, the bench ledger and the tests (verdict change 9).
+    #[derive(Clone, Debug)]
+    pub struct OwnedStats {
+        pub counters: OwnedCounters,
+        pub first_failure: Option<OwnedFailure>,
+        pub first_decline: Option<(DeclineScope, DeclineReason, Option<BucketKey>)>,
+        pub load_sticky: Option<DeclineReason>,
+        pub quarantined: bool,
+    }
+
+    impl OwnedRoute {
+        pub fn stats(&self) -> OwnedStats {
+            OwnedStats {
+                counters: self.ctl.counters(),
+                first_failure: self.ctl.first_failure().cloned(),
+                first_decline: self.ctl.first_decline().cloned(),
+                load_sticky: self.ctl.load_sticky().cloned(),
+                quarantined: self.ctl.is_quarantined(),
+            }
+        }
+
+        pub fn counters(&self) -> OwnedCounters {
+            self.ctl.counters()
+        }
+
+        pub(super) fn release(&mut self) -> bool {
+            self.ctl.release()
+        }
+
+        pub(super) fn is_quarantined(&self) -> bool {
+            self.ctl.is_quarantined()
+        }
+
+        pub(super) fn first_decline_seen(&self) -> bool {
+            self.ctl.first_decline().is_some()
+        }
+    }
+
+    /// The device half of the routing controller.
+    pub(super) struct GpuHost<'a> {
+        pub bundle: &'a mut Inkling2Bundle,
+        pub gpu: &'a mut Gpu,
+        pub tables: &'a mut Option<Arc<OwnedTables>>,
+        pub warmed: bool,
+    }
+
+    fn decline_load(why: String) -> HostPrepared<OwnedProgram> {
+        HostPrepared::Declined(Declined {
+            scope: DeclineScope::LoadSticky,
+            reason: DeclineReason::Other(why),
+        })
+    }
+
+    fn decline_bucket(why: String) -> HostPrepared<OwnedProgram> {
+        // No corpus anywhere, or a pointer table that is not an allocation of its own (a slab-packed load:
+        // the allocation registry was off when the weights were uploaded), is the load's condition, not the
+        // bucket's: every bucket refuses it alike.
+        if why.starts_with("no receipt corpus") || why.contains("bytes into its allocation") {
+            return decline_load(why);
+        }
+        HostPrepared::Declined(Declined {
+            scope: DeclineScope::BucketSticky,
+            reason: DeclineReason::Other(why),
+        })
+    }
+
+    fn pre_stage_failure(why: &str, pos: u32) -> RunOutcome {
+        RunOutcome::Failed(FailureRecord {
+            phase: Phase::PreStage,
+            step: FailStep::Refusal,
+            quiescence: None,
+            reason: why.into(),
+            position: pos,
+        })
+    }
+
+    impl OwnedHost for GpuHost<'_> {
+        type Program = OwnedProgram;
+        type Key = DecodeStepKey;
+
+        fn warmed(&self) -> bool {
+            self.warmed
+        }
+
+        fn free_count(&self) -> u64 {
+            hip_bridge::registry::free_count()
+        }
+
+        fn plan(&mut self, token: u32, pos: usize) -> Result<(DecodeStepKey, BucketKey), String> {
+            let plan = plan_decode_step_with(self.bundle, self.gpu, pos, false)?;
+            u32::try_from(pos).map_err(|_| "inkling2 owned: pos exceeds u32".to_string())?;
+            self.bundle
+                .gpu_weights
+                .as_ref()
+                .ok_or("inkling2 owned: no gpu weights")?
+                .embed_packed
+                .check_token(token)?;
+            let k = &plan.key;
+            let bucket = BucketKey {
+                load_generation: k.load_generation,
+                kv_f16: k.recipe.kv_f16,
+                max_seq: k.capacity.max_seq,
+                lo: k.bucket.lo,
+                hi: k.bucket.hi,
+            };
+            Ok((plan.key, bucket))
+        }
+
+        fn admitted(&self, key: &DecodeStepKey) -> Result<(), Declined> {
+            // Production admits both KV codecs and every bucket the approved census covers; a lab run may
+            // narrow the set (gate-7 negatives). The codec is the load's, so its decline is load-sticky.
+            let set = crate::railgun_decode::lab::admitted_set();
+            if set
+                .codec_f16_only
+                .is_some_and(|f16| f16 != key.recipe.kv_f16)
+            {
+                return Err(Declined {
+                    scope: DeclineScope::LoadSticky,
+                    reason: DeclineReason::UnadmittedCodec,
+                });
+            }
+            if set
+                .buckets
+                .as_ref()
+                .is_some_and(|b| !b.contains(&(key.bucket.lo, key.bucket.hi)))
+            {
+                return Err(Declined {
+                    scope: DeclineScope::BucketSticky,
+                    reason: DeclineReason::UnadmittedBucket,
+                });
+            }
+            Ok(())
+        }
+
+        fn prepare(&mut self, key: &DecodeStepKey) -> HostPrepared<OwnedProgram> {
+            if crate::railgun_decode::lab::prepare_error() {
+                return decline_bucket("lab-forced owned prepare error".into());
+            }
+            if self.tables.is_none() {
+                match self.gpu.owned_subst_register() {
+                    Ok(t) => *self.tables = Some(t),
+                    Err(e) => return decline_load(e),
+                }
+            }
+            let tables = Arc::clone(self.tables.as_ref().expect("registered above"));
+            let cfg = &self.bundle.config;
+            let Some(gw) = self.bundle.gpu_weights.as_ref() else {
+                return decline_load("inkling2 owned: no gpu weights".into());
+            };
+            let Some(gs) = self.bundle.gpu_state.as_mut() else {
+                return decline_load("inkling2 owned: no gpu state".into());
+            };
+            let Some(mut arena) = gs.decode_arena.take() else {
+                return decline_load("inkling2 owned: no decode arena".into());
+            };
+            let plan = DecodeStepPlan { key: key.clone() };
+            let out = match build_program(self.gpu, cfg, gw, gs, &arena, &plan, &tables) {
+                Err(e) => decline_bucket(e),
+                Ok(authored) => {
+                    let bindings = OwnedBindings {
+                        weights: gw,
+                        arena: &mut arena,
+                        state: &*gs,
+                        program: &authored.program,
+                        order_token: authored.order_token.as_ref().map(|t| t.buf.as_ptr() as u64),
+                    };
+                    match prepare_owned(self.gpu, key, bindings) {
+                        Prepared::Ready(admitted) => HostPrepared::Ready(OwnedProgram {
+                            admitted,
+                            _registry: authored.registry,
+                            _order_token: authored.order_token,
+                            _tables: tables,
+                        }),
+                        Prepared::Declined(d) => HostPrepared::Declined(d),
+                        Prepared::Fatal { reason } => HostPrepared::Fatal(reason),
+                    }
+                }
+            };
+            gs.decode_arena = Some(arena);
+            out
+        }
+
+        fn current(&self, program: &OwnedProgram) -> bool {
+            grant_current(&program.admitted)
+        }
+
+        fn revalidate(&mut self, program: &mut OwnedProgram) -> Result<(), Declined> {
+            revalidate(self.gpu, &mut program.admitted)
+        }
+
+        fn run(
+            &mut self,
+            program: &mut OwnedProgram,
+            token: u32,
+            pos: u32,
+            logits: &mut Vec<f32>,
+        ) -> RunOutcome {
+            let Some(gw) = self.bundle.gpu_weights.as_ref() else {
+                return pre_stage_failure("inkling2 owned: no gpu weights", pos);
+            };
+            let Some(gs) = self.bundle.gpu_state.as_mut() else {
+                return pre_stage_failure("inkling2 owned: no gpu state", pos);
+            };
+            let Some(mut arena) = gs.decode_arena.take() else {
+                return pre_stage_failure("inkling2 owned: no decode arena", pos);
+            };
+            let r = run_admitted(
+                self.gpu,
+                gs,
+                &mut program.admitted,
+                &mut arena,
+                gw,
+                token,
+                pos,
+                logits,
+            );
+            gs.decode_arena = Some(arena);
+            r
+        }
+
+        fn latch(&mut self, health: DecodeHealth, reason: &str) {
+            if let Some(gs) = self.bundle.gpu_state.as_mut() {
+                match health {
+                    DecodeHealth::Usable => {}
+                    DecodeHealth::NeedsReset => gs.latch_decode_needs_reset(reason),
+                    DecodeHealth::Quarantined => gs.latch_decode_quarantined(reason),
+                }
+            }
+            if health == DecodeHealth::Quarantined {
+                self.gpu
+                    .quarantine_retained_replay_owners(reason.to_string());
+            }
+        }
+    }
+}
+
+/// The lab opt-in environment variable of the owned route: exactly `1` asks for [`OwnedDecodePolicy::TryQualifiedGfx1100`]
+/// on every load of the process (read once; immutable per load). Default off. Anything else is off.
+#[cfg(feature = "lab")]
+pub const LAB_OWNED_ENV: &str = "HIPFIRE_LAB_INKLING2_OWNED";
+
+/// Whether the process asked for the owned route (lab; `HIPFIRE_LAB_INKLING2_OWNED=1`).
+#[cfg(feature = "lab")]
+pub fn lab_owned_requested() -> bool {
+    static REQUESTED: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| {
+        hipfire_config::developer_var(LAB_OWNED_ENV).as_deref() == Ok("1")
+    });
+    *REQUESTED
+}
+
+/// The process-start half of the opt-in: when the owned route is requested, turn the allocation registry on
+/// (the ledger's provenance; it records from this call on, so it must run before the first model allocation).
+/// Idempotent; a no-op without the request. Launchers call it before `Gpu::init`.
+#[cfg(feature = "lab")]
+pub fn lab_owned_prelude() {
+    if lab_owned_requested() {
+        hip_bridge::registry::enable_programmatic();
+    }
+}
+
+#[cfg(feature = "lab")]
+fn owned_ledger_log() -> bool {
+    static ON: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| {
+        hipfire_config::developer_var("HIPFIRE_LAB_INKLING2_OWNED_LEDGER").as_deref() == Ok("1")
+    });
+    *ON
+}
+
+fn env_policy() -> OwnedDecodePolicy {
+    #[cfg(feature = "lab")]
+    if lab_owned_requested() {
+        return OwnedDecodePolicy::TryQualifiedGfx1100;
+    }
+    OwnedDecodePolicy::Incumbent
+}
+
+/// Install the lab owned-route policy of a load. Immutable per load: the policy is fixed when the load's
+/// serving state is created, so this is refused once any step has run (or a policy was installed).
+#[cfg(feature = "lab")]
+pub fn install_owned_policy(
+    bundle: &mut Inkling2Bundle,
+    policy: OwnedDecodePolicy,
+) -> Result<(), String> {
+    let gs = bundle
+        .gpu_state
+        .as_mut()
+        .ok_or("inkling2: no gpu state to install a decode policy on")?;
+    if gs.decode_serve.is_some() {
+        return Err(
+            "inkling2: the owned decode policy is immutable per load; the serving state already exists"
+                .into(),
+        );
+    }
+    let mut serve = DecodeServe::new();
+    serve.policy = policy;
+    gs.decode_serve = Some(serve);
+    Ok(())
+}
+
+/// The owned route's counters of a load (`None` before its first served step or without the lab policy).
+#[cfg(feature = "lab")]
+pub fn owned_stats(bundle: &Inkling2Bundle) -> Option<owned_glue::OwnedStats> {
+    bundle
+        .gpu_state
+        .as_ref()
+        .and_then(|gs| gs.decode_serve.as_ref())
+        .filter(|s| s.policy != OwnedDecodePolicy::Incumbent)
+        .map(|s| s.owned.stats())
+}
+
+/// Lab: ask R for the following tokens (`true`) or let the owned route take them again (`false`): the per-call
+/// bypass of the taxonomy ("lab schedule asks R for this position"), never a failed attach, nothing latched and
+/// no fallback counted. The serving state is created if the load has none yet (its policy then comes from the
+/// process opt-in, exactly as at its first step).
+#[cfg(feature = "lab")]
+pub fn set_lab_route_to_r(bundle: &mut Inkling2Bundle, on: bool) -> Result<(), String> {
+    if let Some(gs) = bundle.gpu_state.as_mut() {
+        gs.decode_serve
+            .get_or_insert_with(DecodeServe::new)
+            .lab_route_r = on;
+    }
+    Ok(())
+}
+
+/// The CPU transition matrix of the owned route (M4b slice 3, B1): every row of the change-1 table, the sticky
+/// declines, the counters and the purity of the incumbent side, through the real controller over a mock host.
+#[cfg(all(test, feature = "lab"))]
+mod owned_tests {
+    use super::*;
+    use crate::owned_route::{BucketKey, HostPrepared, OwnedController, OwnedHost, OwnedStep};
+    use crate::railgun_decode::{
+        DeclineReason, DeclineScope, Declined, FailStep, FailureRecord, OwnedCounters, Phase,
+        RunOutcome,
+    };
+    use railgun::window::Quiescence;
+    use std::cell::Cell;
+    use std::collections::BTreeMap;
+    use std::collections::VecDeque;
+    use std::rc::Rc;
+
+    /// A program that counts its drops: a quarantined program must never be dropped.
+    struct Prog {
+        drops: Rc<Cell<u32>>,
+    }
+
+    impl Drop for Prog {
+        fn drop(&mut self) {
+            self.drops.set(self.drops.get() + 1);
+        }
+    }
+
+    const FREE: u64 = 7;
+
+    fn bucket(lo: u32, hi: u32) -> BucketKey {
+        BucketKey {
+            load_generation: 1,
+            kv_f16: true,
+            max_seq: 2053,
+            lo,
+            hi,
+        }
+    }
+
+    struct Mock {
+        warmed: bool,
+        plan_err: bool,
+        /// The key (== bucket id) the next `plan` returns.
+        key: u32,
+        buckets: BTreeMap<u32, BucketKey>,
+        /// Scripted `prepare` results by call; `None` = Ready.
+        prepare_declines: VecDeque<Option<Declined>>,
+        prepares: u32,
+        /// Scripted `run` results by call; `None` = Committed.
+        script: VecDeque<Option<FailureRecord>>,
+        /// Stage calls (a run that got past the pre-stage refusals).
+        stages: u32,
+        current: bool,
+        revalidate: VecDeque<Result<(), Declined>>,
+        revalidations: u32,
+        latches: Vec<(DecodeHealth, String)>,
+        drops: Rc<Cell<u32>>,
+        /// What the incumbent side saw from the controller (it must stay 0: R is the caller's).
+        r_touched: u32,
+        /// `admitted` answers this for the keys listed (key -> decline).
+        unadmitted: BTreeMap<u32, Declined>,
+    }
+
+    impl Mock {
+        fn new() -> Self {
+            let mut buckets = BTreeMap::new();
+            buckets.insert(0, bucket(1, 128));
+            buckets.insert(1, bucket(129, 192));
+            Self {
+                warmed: true,
+                plan_err: false,
+                key: 0,
+                buckets,
+                prepare_declines: VecDeque::new(),
+                prepares: 0,
+                script: VecDeque::new(),
+                stages: 0,
+                current: true,
+                revalidate: VecDeque::new(),
+                revalidations: 0,
+                latches: Vec::new(),
+                drops: Rc::new(Cell::new(0)),
+                r_touched: 0,
+                unadmitted: BTreeMap::new(),
+            }
+        }
+    }
+
+    impl OwnedHost for Mock {
+        type Program = Prog;
+        type Key = u32;
+
+        fn warmed(&self) -> bool {
+            self.warmed
+        }
+        fn free_count(&self) -> u64 {
+            FREE
+        }
+        fn plan(&mut self, _token: u32, _pos: usize) -> Result<(u32, BucketKey), String> {
+            if self.plan_err {
+                return Err("invalid input".into());
+            }
+            Ok((self.key, self.buckets[&self.key]))
+        }
+        fn admitted(&self, key: &u32) -> Result<(), Declined> {
+            self.unadmitted.get(key).cloned().map_or(Ok(()), Err)
+        }
+        fn prepare(&mut self, _key: &u32) -> HostPrepared<Prog> {
+            self.prepares += 1;
+            match self.prepare_declines.pop_front().flatten() {
+                Some(d) => HostPrepared::Declined(d),
+                None => HostPrepared::Ready(Prog {
+                    drops: Rc::clone(&self.drops),
+                }),
+            }
+        }
+        fn current(&self, _p: &Prog) -> bool {
+            self.current
+        }
+        fn revalidate(&mut self, _p: &mut Prog) -> Result<(), Declined> {
+            self.revalidations += 1;
+            self.revalidate.pop_front().unwrap_or(Ok(()))
+        }
+        fn run(
+            &mut self,
+            _p: &mut Prog,
+            _token: u32,
+            pos: u32,
+            logits: &mut Vec<f32>,
+        ) -> RunOutcome {
+            match self.script.pop_front().flatten() {
+                None => {
+                    self.stages += 1;
+                    logits.clear();
+                    logits.push(pos as f32);
+                    RunOutcome::Committed
+                }
+                Some(f) => {
+                    if f.phase != Phase::PreStage {
+                        self.stages += 1;
+                    }
+                    // The failed attempt may have left rows in the private vector.
+                    logits.clear();
+                    logits.push(-1.0);
+                    RunOutcome::Failed(f)
+                }
+            }
+        }
+        fn latch(&mut self, health: DecodeHealth, reason: &str) {
+            self.latches.push((health, reason.to_owned()));
+        }
+    }
+
+    fn fail(phase: Phase, step: FailStep, q: Option<Quiescence>) -> Option<FailureRecord> {
+        Some(FailureRecord {
+            phase,
+            step,
+            quiescence: q,
+            reason: format!("{step:?} failed"),
+            position: 5,
+        })
+    }
+
+    type Ctl = OwnedController<Prog, u32>;
+
+    /// One failed token: returns the controller, the mock, the step result and the caller's untouched
+    /// logits. `warm_steps` committed tokens run first (the program is prepared and held).
+    fn run_failure(f: Option<FailureRecord>) -> (Ctl, Mock, OwnedStep, Vec<f32>) {
+        let mut ctl = Ctl::default();
+        let mut m = Mock::new();
+        let mut logits = vec![42.0f32];
+        assert_eq!(ctl.step(&mut m, 1, 4, &mut logits), OwnedStep::Committed);
+        logits = vec![42.0];
+        m.script.push_back(f);
+        let r = ctl.step(&mut m, 1, 5, &mut logits);
+        (ctl, m, r, logits)
+    }
+
+    #[test]
+    fn transition_prestage_refusal() {
+        // A decline before stage (the prepare says no): the token goes to R once, health stays Usable.
+        let mut ctl = Ctl::default();
+        let mut m = Mock::new();
+        m.prepare_declines.push_back(Some(Declined {
+            scope: DeclineScope::BucketSticky,
+            reason: DeclineReason::UnadmittedBucket,
+        }));
+        let mut logits = vec![1.0];
+        assert_eq!(ctl.step(&mut m, 1, 4, &mut logits), OwnedStep::ToR);
+        assert!(m.latches.is_empty(), "health stays Usable");
+        assert_eq!(m.stages, 0, "zero stage");
+        assert_eq!(m.r_touched, 0);
+        assert_eq!(logits, vec![1.0], "nothing exposed");
+        let c = ctl.counters();
+        assert_eq!((c.fallback_tokens, c.prepares), (1, 1));
+        assert_eq!((c.owned_steps, c.submits, c.commits), (0, 0, 0));
+        assert!(ctl.first_failure().is_none());
+        // The stale-grant refusal inside the run is the same row (PreStage, Usable): R once, no stage.
+        let (ctl, m, r, _) = run_failure(fail(Phase::PreStage, FailStep::Refusal, None));
+        assert_eq!(r, OwnedStep::ToR);
+        assert!(m.latches.is_empty());
+        assert_eq!(m.stages, 1, "only the first committed token staged");
+        let c = ctl.counters();
+        assert_eq!((c.fallback_tokens, c.owned_steps, c.commits), (1, 1, 1));
+        // An invalid input (plan error) is R's to refuse, nothing counted.
+        let mut ctl = Ctl::default();
+        let mut m = Mock::new();
+        m.plan_err = true;
+        assert_eq!(ctl.step(&mut m, 1, 4, &mut vec![]), OwnedStep::ToR);
+        assert_eq!(ctl.counters(), OwnedCounters::default());
+        // A cold load (no warm token yet) bypasses for this call only: a per-call bypass (taxonomy row 1),
+        // not a failed attach, so no fallback is counted and nothing is latched.
+        let mut m = Mock::new();
+        m.warmed = false;
+        assert_eq!(ctl.step(&mut m, 1, 0, &mut vec![]), OwnedStep::ToR);
+        assert_eq!(ctl.counters(), OwnedCounters::default());
+        assert!(ctl.load_sticky().is_none() && ctl.bucket_sticky(&bucket(1, 128)).is_none());
+    }
+
+    #[test]
+    fn unadmitted_codec_and_bucket_decline_before_any_prepare() {
+        // Bucket 1 is outside the admitted set: bucket-sticky, the other bucket keeps running owned.
+        let mut ctl = Ctl::default();
+        let mut m = Mock::new();
+        m.unadmitted.insert(
+            1,
+            Declined {
+                scope: DeclineScope::BucketSticky,
+                reason: DeclineReason::UnadmittedBucket,
+            },
+        );
+        let mut l = vec![];
+        assert_eq!(ctl.step(&mut m, 1, 4, &mut l), OwnedStep::Committed);
+        m.key = 1;
+        assert_eq!(ctl.step(&mut m, 1, 130, &mut l), OwnedStep::ToR);
+        assert_eq!(ctl.step(&mut m, 1, 131, &mut l), OwnedStep::ToR);
+        let c = ctl.counters();
+        assert_eq!(
+            (c.prepares, c.sticky_hits, c.fallback_tokens, m.prepares),
+            (1, 1, 2, 1),
+            "no prepare for the unadmitted bucket; the second token is a sticky hit"
+        );
+        assert!(matches!(
+            ctl.first_decline(),
+            Some((
+                DeclineScope::BucketSticky,
+                DeclineReason::UnadmittedBucket,
+                Some(_)
+            ))
+        ));
+        m.key = 0;
+        assert_eq!(ctl.step(&mut m, 1, 5, &mut l), OwnedStep::Committed);
+        // An unadmitted codec is the load's: every bucket is sticky-declined.
+        let mut ctl = Ctl::default();
+        let mut m = Mock::new();
+        for k in [0, 1] {
+            m.unadmitted.insert(
+                k,
+                Declined {
+                    scope: DeclineScope::LoadSticky,
+                    reason: DeclineReason::UnadmittedCodec,
+                },
+            );
+        }
+        assert_eq!(ctl.step(&mut m, 1, 4, &mut l), OwnedStep::ToR);
+        m.key = 1;
+        assert_eq!(ctl.step(&mut m, 1, 130, &mut l), OwnedStep::ToR);
+        let c = ctl.counters();
+        assert_eq!((c.prepares, c.sticky_hits, c.fallback_tokens), (0, 1, 2));
+        assert_eq!(m.stages, 0);
+    }
+
+    fn assert_failed(r: &OwnedStep, want: DecodeHealth) {
+        match r {
+            OwnedStep::Failed { health, .. } => assert_eq!(*health, want),
+            other => panic!("expected a terminal failure, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn transition_stage_h2d_error() {
+        let (ctl, m, r, logits) = run_failure(fail(Phase::Staged, FailStep::StageH2d, None));
+        assert_failed(&r, DecodeHealth::NeedsReset);
+        assert_eq!(m.latches.len(), 1);
+        assert_eq!(m.latches[0].0, DecodeHealth::NeedsReset);
+        assert_eq!(ctl.first_failure().unwrap().record.phase, Phase::Staged);
+        assert_eq!(logits, vec![42.0], "no row exposed");
+        let c = ctl.counters();
+        assert_eq!(
+            (c.owned_steps, c.submits, c.retired, c.commits),
+            (2, 1, 1, 1)
+        );
+        assert_eq!(c.fallback_tokens, 0, "never a second route");
+        // Idle program dropped (NeedsReset invalidates the identity).
+        assert_eq!(m.drops.get(), 1);
+    }
+
+    #[test]
+    fn transition_submit_nowait_error() {
+        let (ctl, m, r, _) = run_failure(fail(Phase::Staged, FailStep::Submit, None));
+        assert_failed(&r, DecodeHealth::NeedsReset);
+        assert_eq!(ctl.first_failure().unwrap().record.phase, Phase::Staged);
+        let c = ctl.counters();
+        // Two owned tokens, ONE publication (the first, committed one): the failed submit is not counted.
+        assert_eq!(
+            (c.owned_steps, c.submits, c.retired, c.commits),
+            (2, 1, 1, 1)
+        );
+        assert_eq!(m.stages, 2);
+    }
+
+    #[test]
+    fn transition_wait_error_proven() {
+        // The kept plant: a timeout whose Quiescence is Proven from inactivation alone is Quarantined.
+        let (mut ctl, m, r, logits) = run_failure(fail(
+            Phase::Published,
+            FailStep::Wait,
+            Some(Quiescence::Proven),
+        ));
+        assert_failed(&r, DecodeHealth::Quarantined);
+        assert_eq!(ctl.first_failure().unwrap().record.phase, Phase::Published);
+        assert_eq!(m.latches[0].0, DecodeHealth::Quarantined);
+        assert_eq!(logits, vec![42.0]);
+        let c = ctl.counters();
+        assert_eq!(
+            (c.owned_steps, c.submits, c.retired, c.commits),
+            (2, 2, 1, 1)
+        );
+        // The program is retained as a unit: neither a release nor the controller's drop runs its destructor.
+        assert!(ctl.is_quarantined());
+        assert!(!ctl.release());
+        assert_eq!(m.drops.get(), 0);
+        drop(ctl);
+        assert_eq!(m.drops.get(), 0);
+    }
+
+    #[test]
+    fn transition_wait_error_unknown() {
+        let (mut ctl, m, r, _) = run_failure(fail(
+            Phase::Published,
+            FailStep::Wait,
+            Some(Quiescence::Unknown),
+        ));
+        assert_failed(&r, DecodeHealth::Quarantined);
+        assert_eq!(
+            ctl.first_failure().unwrap().health,
+            DecodeHealth::Quarantined
+        );
+        assert!(ctl.is_quarantined() && !ctl.release());
+        assert_eq!(m.drops.get(), 0);
+        // A later token is refused outright (no stage on any backend).
+        let stages = m.stages;
+        let mut m = m;
+        let again = ctl.step(&mut m, 1, 5, &mut vec![]);
+        assert_failed(&again, DecodeHealth::Quarantined);
+        assert_eq!(m.stages, stages, "zero second stage");
+    }
+
+    #[test]
+    fn transition_d2h_error_join_ok() {
+        let (ctl, m, r, logits) = run_failure(fail(Phase::Published, FailStep::Readback, None));
+        assert_failed(&r, DecodeHealth::NeedsReset);
+        assert_eq!(ctl.first_failure().unwrap().record.phase, Phase::Published);
+        assert_eq!(logits, vec![42.0], "no new logits row exposed");
+        let c = ctl.counters();
+        // Published and retired, but not committed.
+        assert_eq!(
+            (c.owned_steps, c.submits, c.retired, c.commits),
+            (2, 2, 2, 1)
+        );
+        assert_eq!(m.stages, 2);
+    }
+
+    #[test]
+    fn transition_hip_join_error() {
+        let (mut ctl, m, r, _) = run_failure(fail(Phase::Staged, FailStep::HipJoin, None));
+        assert_failed(&r, DecodeHealth::Quarantined);
+        assert_eq!(
+            ctl.first_failure().unwrap().health,
+            DecodeHealth::Quarantined
+        );
+        assert!(ctl.is_quarantined() && !ctl.release());
+        assert_eq!(m.drops.get(), 0);
+    }
+
+    #[test]
+    fn transition_release_error() {
+        let (mut ctl, m, r, _) = run_failure(fail(Phase::Published, FailStep::Release, None));
+        assert_failed(&r, DecodeHealth::Quarantined);
+        assert!(ctl.is_quarantined() && !ctl.release());
+        assert_eq!(m.drops.get(), 0);
+    }
+
+    #[test]
+    fn first_failure_is_preserved() {
+        let (ctl, _, _, _) = run_failure(fail(Phase::Staged, FailStep::StageH2d, None));
+        let first = ctl.first_failure().unwrap().clone();
+        assert_eq!(first.record.step, FailStep::StageH2d);
+        assert_eq!(first.record.position, 5);
+    }
+
+    #[test]
+    fn sticky_bucket_decline_survives_return() {
+        let mut ctl = Ctl::default();
+        let mut m = Mock::new();
+        let mut logits = vec![];
+        // Bucket 0 declines at p (bucket-sticky): R this token.
+        m.prepare_declines.push_back(Some(Declined {
+            scope: DeclineScope::BucketSticky,
+            reason: DeclineReason::TraceNotFullyDependent,
+        }));
+        assert_eq!(ctl.step(&mut m, 1, 4, &mut logits), OwnedStep::ToR);
+        assert_eq!(ctl.counters().prepares, 1);
+        // Leave the bucket for an admitted one: it prepares and runs owned.
+        m.key = 1;
+        assert_eq!(ctl.step(&mut m, 1, 128, &mut logits), OwnedStep::Committed);
+        assert_eq!(ctl.counters().prepares, 2);
+        // Return to bucket 0: no second prepare, one sticky hit, R once more.
+        m.key = 0;
+        let prepares = m.prepares;
+        assert_eq!(ctl.step(&mut m, 1, 6, &mut logits), OwnedStep::ToR);
+        assert_eq!(m.prepares, prepares, "no second prepare");
+        let c = ctl.counters();
+        assert_eq!((c.prepares, c.sticky_hits, c.fallback_tokens), (2, 1, 2));
+        assert_eq!(c.owned_steps, 1);
+        assert!(ctl.bucket_sticky(&bucket(1, 128)).is_some());
+        assert!(ctl.bucket_sticky(&bucket(129, 192)).is_none());
+    }
+
+    #[test]
+    fn sticky_load_decline_never_reenters() {
+        let mut ctl = Ctl::default();
+        let mut m = Mock::new();
+        m.prepare_declines.push_back(Some(Declined {
+            scope: DeclineScope::LoadSticky,
+            reason: DeclineReason::MultipleHipDevices,
+        }));
+        assert_eq!(ctl.step(&mut m, 1, 4, &mut vec![]), OwnedStep::ToR);
+        m.key = 1;
+        assert_eq!(ctl.step(&mut m, 1, 128, &mut vec![]), OwnedStep::ToR);
+        assert_eq!(m.prepares, 1, "a load-sticky decline never prepares again");
+        assert_eq!(ctl.counters().sticky_hits, 1);
+        // A per-call decline latches nothing.
+        let mut ctl = Ctl::default();
+        let mut m = Mock::new();
+        m.prepare_declines.push_back(Some(Declined {
+            scope: DeclineScope::PerCall,
+            reason: DeclineReason::Other("bypass".into()),
+        }));
+        assert_eq!(ctl.step(&mut m, 1, 4, &mut vec![]), OwnedStep::ToR);
+        assert_eq!(ctl.step(&mut m, 1, 4, &mut vec![]), OwnedStep::Committed);
+        assert_eq!(ctl.counters().sticky_hits, 0);
+    }
+
+    #[test]
+    fn sticky_bucket_reprepare_once_per_free_count() {
+        // A clean cell: prepares == buckets entered (0 -> 1 -> 0 re-enters bucket 0 once more).
+        let mut ctl = Ctl::default();
+        let mut m = Mock::new();
+        let mut logits = vec![];
+        // Buckets entered: 0, then 1, then 0 again (the one active program is re-prepared on each entry).
+        let entered = 3;
+        for (i, key) in [0u32, 0, 1, 1, 0].into_iter().enumerate() {
+            m.key = key;
+            assert_eq!(
+                ctl.step(&mut m, 1, 4 + i, &mut logits),
+                OwnedStep::Committed
+            );
+        }
+        let c = ctl.counters();
+        assert_eq!(c.prepares, entered, "prepares == buckets entered: {c:?}");
+        assert_eq!(c.owned_steps, 5);
+        assert!(c.is_clean());
+        // A stale grant revalidates once per free-counter value; a second failure at that value is a
+        // bucket-sticky ReprepareDeclined, and the grant is never asked again.
+        let mut ctl = Ctl::default();
+        let mut m = Mock::new();
+        assert_eq!(ctl.step(&mut m, 1, 4, &mut logits), OwnedStep::Committed);
+        m.current = false;
+        m.revalidate.push_back(Ok(()));
+        assert_eq!(ctl.step(&mut m, 1, 5, &mut logits), OwnedStep::Committed);
+        assert_eq!(m.revalidations, 1);
+        m.revalidate.push_back(Err(Declined {
+            scope: DeclineScope::BucketSticky,
+            reason: DeclineReason::ReprepareDeclined,
+        }));
+        assert_eq!(ctl.step(&mut m, 1, 6, &mut logits), OwnedStep::ToR);
+        assert_eq!(m.stages, 2, "the declined token never staged on O");
+        assert!(matches!(
+            ctl.bucket_sticky(&bucket(1, 128)),
+            Some(DeclineReason::ReprepareDeclined)
+        ));
+        let prepares = m.prepares;
+        assert_eq!(ctl.step(&mut m, 1, 6, &mut logits), OwnedStep::ToR);
+        assert_eq!((m.prepares, m.revalidations), (prepares, 2));
+        assert_eq!(ctl.counters().sticky_hits, 1);
+    }
+
+    #[test]
+    fn counters_clean_cell() {
+        let mut ctl = Ctl::default();
+        let mut m = Mock::new();
+        let mut logits = vec![];
+        for p in 4..9 {
+            assert_eq!(ctl.step(&mut m, 1, p, &mut logits), OwnedStep::Committed);
+            // The committed row is the one the caller sees (swapped from the private vector).
+            assert_eq!(logits, vec![p as f32]);
+        }
+        let c = ctl.counters();
+        assert_eq!(
+            (
+                c.owned_steps,
+                c.g4_admitted_steps,
+                c.submits,
+                c.retired,
+                c.commits
+            ),
+            (5, 5, 5, 5, 5)
+        );
+        assert_eq!((c.fallback_tokens, c.prepares), (0, 1));
+        assert!(c.is_clean());
+        let mut dirty = c;
+        dirty.fallback_tokens = 1;
+        assert!(!dirty.is_clean());
+        let mut torn = c;
+        torn.retired -= 1;
+        assert!(!torn.is_clean());
+        // The incumbent side is the caller's: the controller never reaches it.
+        assert_eq!(m.r_touched, 0);
+    }
+
+    /// The incumbent tape is untouched by the controller: with the route off (never called), on (committing)
+    /// and after a decline (R runs), the host's incumbent-side counter stays zero and the controller's only
+    /// effects are its own counters.
+    #[test]
+    fn purity_controller_never_touches_the_incumbent_side() {
+        let mut m = Mock::new();
+        let off = (m.r_touched, m.latches.len());
+        let mut ctl = Ctl::default();
+        let mut logits = vec![];
+        assert_eq!(ctl.step(&mut m, 1, 4, &mut logits), OwnedStep::Committed);
+        let on = (m.r_touched, m.latches.len());
+        m.prepare_declines.push_back(Some(Declined {
+            scope: DeclineScope::BucketSticky,
+            reason: DeclineReason::UnadmittedCodec,
+        }));
+        m.key = 1;
+        assert_eq!(ctl.step(&mut m, 1, 128, &mut logits), OwnedStep::ToR);
+        let after_decline = (m.r_touched, m.latches.len());
+        assert_eq!(off, on);
+        assert_eq!(on, after_decline);
+    }
+
+    /// A foreign graph capture is the incumbent's eager route, never a hard error, whatever the policy.
+    #[test]
+    fn pick_error_still_routes_to_eager() {
+        let why = foreign_capture(true, None).expect("capture_mode is a foreign capture");
+        assert_eq!(
+            route_of_pick(Err(Pick::from(why.clone()))),
+            PickRoute::Eager(why)
+        );
+        let why = foreign_capture(false, Some(true)).expect("the owned stream is capturing");
+        assert!(matches!(
+            route_of_pick(Err(Pick::from(why))),
+            PickRoute::Eager(EagerReason::Ineligible(_))
+        ));
+        // An unreadable stream status counts as capturing; no stream and no capture is no reason.
+        assert!(foreign_capture(false, None).is_none());
+        assert!(foreign_capture(false, Some(false)).is_none());
+        // Only an unproven release refuses; a backend passes through.
+        assert_eq!(
+            route_of_pick(Err(Pick::Unproven("x".into()))),
+            PickRoute::Refuse("x".into())
+        );
+        assert_eq!(
+            route_of_pick(Ok(DecodeBackend::Pm4)),
+            PickRoute::Backend(DecodeBackend::Pm4)
+        );
+    }
 }
 
 /// Lab fault seam of the served path ([`DecodePm4::lab_plant_fault_after_stage`]):
