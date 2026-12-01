@@ -1992,6 +1992,7 @@ Presence in the inventory means the token appears in source; it does **not** mea
 | `HIPFIRE_IMAGE_DECODE` | crates/hipfire-arch-qwen35-vl/src/image.rs, crates/hipfire-config/src/lib.rs | stable |
 | `HIPFIRE_IMG_PROFILE` | crates/hipfire-arch-diffusion/src/flux_gpu.rs, crates/hipfire-arch-diffusion/src/pipeline.rs | developer |
 | `HIPFIRE_INKLING2_MIX_PM` | crates/hipfire-arch-inkling2/src/gpu.rs, crates/hipfire-arch-inkling2/tests/mix_pm_served_hw.rs | developer |
+| `HIPFIRE_INKLING2_QT48_GROUPED` | crates/hipfire-arch-inkling2/src/gpu_prefill.rs | developer |
 | `HIPFIRE_INSTALL_REF` | scripts/install.sh, scripts/test_install_revision.py | harness |
 | `HIPFIRE_ISA_MODULE` | crates/hipfire-runtime/examples/tmp_iu4_gfx12_v3_oracle.rs | harness |
 | `HIPFIRE_ISA_SYMBOL_SUFFIX` | crates/hipfire-runtime/examples/tmp_iu4_gfx12_v3_oracle.rs | harness |
