@@ -313,32 +313,51 @@ impl MeshStepBindings for Gemma4MeshBindings<'_> {
             config,
             weights,
             state,
+            prefill_rows,
             ..
         } = &mut *self.bundle;
         let position = epoch.start_position;
-        match (epoch.route, self.tokens) {
-            (MeshRoute::Decode, &[token]) => {
-                forward::decode_step_with_graph_device(
+        let short_ar_prefill = epoch.route == MeshRoute::Prefill
+            && self.head.is_some()
+            && forward::try_short_ar_prefill_device(
+                config,
+                weights,
+                state,
+                gpu,
+                self.tokens,
+                position,
+                *prefill_rows,
+            )?;
+        if !short_ar_prefill {
+            match (epoch.route, self.tokens) {
+                (MeshRoute::Decode, &[token]) => {
+                    forward::decode_step_with_graph_device(
+                        config,
+                        weights,
+                        state,
+                        gpu,
+                        token,
+                        position as u32,
+                    )?;
+                }
+                (_, &[token]) => forward::decode_step_device(
                     config,
                     weights,
                     state,
                     gpu,
                     token,
                     position as u32,
-                )?;
+                )?,
+                (_, tokens) => forward::forward_rows_device(
+                    config,
+                    weights,
+                    state,
+                    gpu,
+                    tokens,
+                    position,
+                    self.head.is_some(),
+                )?,
             }
-            (_, &[token]) => {
-                forward::decode_step_device(config, weights, state, gpu, token, position as u32)?
-            }
-            (_, tokens) => forward::forward_rows_device(
-                config,
-                weights,
-                state,
-                gpu,
-                tokens,
-                position,
-                self.head.is_some(),
-            )?,
         }
         if let Some(head) = self.head {
             let vocab = config.vocab_size;

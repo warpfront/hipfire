@@ -801,6 +801,38 @@ pub fn forward_rows_device(
     )
 }
 
+/// Run a final AR prefill within the first, incomplete default chunk on
+/// gfx1151. An admitted prefix must come from this same route, never decode.
+/// A refusal leaves the state untouched.
+pub fn try_short_ar_prefill_device(
+    cfg: &Gemma4Config,
+    weights: &Gemma4Weights,
+    state: &mut Gemma4State,
+    gpu: &mut Gpu,
+    tokens: &[u32],
+    start_pos: usize,
+    width: usize,
+) -> Result<bool, String> {
+    if !gpu.arch_caps.is_gfx1151()
+        || width != GEMMA4_FORWARD_BATCH_MAX
+        || !weights.grouped_moe_prefill
+        || cfg.hidden_size_per_layer_input != 0
+        || tokens.is_empty()
+        || !start_pos
+            .checked_add(tokens.len())
+            .is_some_and(|end| end < width && end <= cfg.sliding_window)
+        || !state.kv_sliding.quant_q8
+        || !state.kv_full.quant_q8
+    {
+        return Ok(false);
+    }
+
+    let prior = gpu.ordinary_prefill_enter();
+    let result = forward_rows_device(cfg, weights, state, gpu, tokens, start_pos, true);
+    gpu.ordinary_prefill_exit(prior);
+    result.map(|()| true)
+}
+
 /// Prefill `tokens` from `start_pos` through the batched program in chunks of
 /// [`GEMMA4_FORWARD_BATCH_MAX`] rows, writing both KV caches and computing no
 /// logits. A calibration collector, when armed, sees every projection input.
@@ -850,6 +882,7 @@ fn forward_rows(
             "gemma4 forward_batch: B={b} exceeds kernel cap {GEMMA4_FORWARD_BATCH_MAX}"
         ));
     }
+    let batched = b > 1 || gpu.ordinary_prefill_active();
     let dim = cfg.dim;
     let eps = cfg.norm_eps;
     let ffn_hd = cfg.max_ffn_hidden_dim();
@@ -882,7 +915,7 @@ fn forward_rows(
 
     let batched_embedding_requested = supports_gemma4_batched_prefill_arch(&gpu.arch)
         && gpu.flags.gemma4_batched_embedding_prefill
-        && b > 1
+        && batched
         && (has_batched_embedding_lookup(weights.embd_format)
             || weights
                 .per_layer_input
@@ -961,7 +994,7 @@ fn forward_rows(
     // Grouped routed-expert scratch for the batched rows (index buffers are
     // i32 in F32-sized slots).
     let routed_batch = match state.moe.as_ref() {
-        Some(_) if b > 1 => {
+        Some(_) if batched => {
             let (k, ne, mi) = (
                 cfg.top_k_experts,
                 cfg.num_experts,
@@ -1017,7 +1050,7 @@ fn forward_rows(
         resident: eager_resident(state),
         rows: b,
         position: start_pos,
-        positions: Some(&acts.positions),
+        positions: batched.then_some(&acts.positions),
         scratch: acts.scratch(ple, routed),
     };
     let mut steps = Vec::with_capacity(4 * cfg.n_layers);

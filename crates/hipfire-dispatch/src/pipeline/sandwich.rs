@@ -1628,10 +1628,13 @@ impl SandwichAttentionOp<'_> {
             gpu.kv_cache_write_q8_0_batched(kv.v_cache, self.v, positions, n_kv, hd, rows)
                 .map_err(hip)?;
         }
-        // Prefill is not tree verification: the native causal kernels, and the
-        // windowed tile kernel for sliding layers. gfx1151 takes the
-        // GQA-shared WMMA flash kernel for every layer.
-        if gpu.attention_q8_0_prefill_gqa_wmma_admitted(n_heads, n_kv, hd) {
+        // A shared WMMA tile can depend numerically on a later query's keys.
+        // Inside the sliding window the per-row causal kernel needs no window mask.
+        let causal = gpu.arch_caps.is_gfx1151()
+            && gpu.ordinary_prefill_active()
+            && (kv.window == 0 || seq_len <= kv.window);
+        // Outside the short recipe, gfx1151 prefers the GQA-shared WMMA kernel.
+        if !causal && gpu.attention_q8_0_prefill_gqa_wmma_admitted(n_heads, n_kv, hd) {
             gpu.attention_q8_0_prefill_gqa_wmma(
                 self.q,
                 kv.k_cache,
@@ -1644,7 +1647,7 @@ impl SandwichAttentionOp<'_> {
                 rows,
                 kv.window as i32,
             )
-        } else if kv.window > 0 {
+        } else if !causal && kv.window > 0 {
             gpu.attention_flash_q8_0_batched_masked_windowed(
                 self.q,
                 kv.k_cache,
@@ -1663,7 +1666,7 @@ impl SandwichAttentionOp<'_> {
                 0,
                 kv.window as i32,
             )
-        } else if seq_len > 8_192 {
+        } else if !causal && seq_len > 8_192 {
             gpu.attention_flash_q8_0_batched_masked(
                 self.q,
                 kv.k_cache,
@@ -2987,7 +2990,7 @@ mod tests {
                 activation: Activation::GeluTanh,
                 storage: MlpStorage::F32,
                 output: MlpOutput::Write(t),
-                ladder: MlpLadder::SandwichWide,
+                ladder: MlpLadder::SandwichWide(RowsRoute::Prefill),
                 scratch: GatedMlpScratch {
                     gate: t,
                     up: t,
