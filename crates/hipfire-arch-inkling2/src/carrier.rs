@@ -26,7 +26,8 @@ pub const INKLING2_NATIVE_CONTEXT: usize = 1 << 20;
 pub fn load_inkling2_bundle(src: ModelSource, ctx: &mut LoadCtx) -> Result<Inkling2Bundle, String> {
     // Owned decode default (exact gfx1100, kill switch `HIPFIRE_INKLING2_OWNED_DECODE=0`): the allocation
     // registry (the ledger's provenance) must be recording before the first model allocation of this load.
-    // A no-op off exact gfx1100, under the kill switch, and without a receipt corpus.
+    // A no-op off exact gfx1100, under the kill switch, and when no receipt corpus resolves and none can be
+    // built on first load (the corpus tool is not locatable).
     crate::decode_serve::owned_registry_prelude(ctx.gpu)?;
     if ctx.pp > 1 {
         return Err(match &src {

@@ -20,7 +20,6 @@ pub mod prefill;
 mod program;
 pub mod projection;
 pub mod railgun_decode;
-pub mod railgun_provision;
 pub mod rollback;
 pub mod session;
 pub mod spec_impl;

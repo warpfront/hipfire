@@ -13444,7 +13444,7 @@ impl Carrier for Inkling2Carrier {
         Some(hip_bridge::SlabMode::Up64M)
     }
     fn prepare_load(&self, gpu: &rdna_compute::Gpu) -> Result<(), String> {
-        // Exact gfx1100 with the kill switch off and a receipt corpus present: the registry records from here
+        // Exact gfx1100 with the kill switch off and a receipt corpus present or buildable: the registry records from here
         // (before the slab scope and the first model allocation; slab packing stays on). A no-op elsewhere.
         hipfire_arch_inkling2::decode_serve::owned_registry_prelude(gpu)
     }

@@ -37,9 +37,10 @@ use railgun::sealed_table::{
 };
 use railgun::window::AllocationIdentity;
 use railgun::{Binding, ResourceId};
+use railgun_corpus::provision::{self as corpus_provision, ProvisionSpec};
 use rdna_compute::owned_subst::{OwnedSubstSet, OwnedTables};
 use rdna_compute::plan_sink::{take_declared_words, PlanSink, PlannedOp};
-use rdna_compute::railgun_window::WindowCorpus;
+use rdna_compute::railgun_window::{local_corpus_dir, WindowCorpus};
 use rdna_compute::{Gpu, GpuTensor};
 
 use crate::config::Inkling2Config;
@@ -48,32 +49,188 @@ use crate::gpu::{Inkling2GpuState, Inkling2GpuWeights};
 
 static CORPUS_DIR: Mutex<Option<PathBuf>> = Mutex::new(None);
 
+/// The corpus program of the F16-KV owned program (`railgun-jit-corpus from-cache --program`).
+pub const PROGRAM_F16: &str = "inkling2-owned-decode-f16-gfx1100";
+/// The corpus program of the Q8_0-KV owned program.
+pub const PROGRAM_Q8: &str = "inkling2-owned-decode-q8-gfx1100";
+
+/// The corpus program of a load's KV codec.
+pub fn program_id(kv_f16: bool) -> &'static str {
+    if kv_f16 {
+        PROGRAM_F16
+    } else {
+        PROGRAM_Q8
+    }
+}
+
 /// Lab: the receipt corpus directory the owned program's hipcc nodes resolve their facts from (a
 /// `railgun-jit-corpus from-cache --program inkling2-owned-decode-{f16,q8}-gfx1100` build). Without it the
-/// directory beside the installed kernel pack is used.
+/// installed pack's, then the per-user one ([`CorpusCandidates`]) is used.
 pub fn set_corpus_dir(dir: impl Into<PathBuf>) {
     *CORPUS_DIR.lock().unwrap_or_else(|e| e.into_inner()) = Some(dir.into());
 }
 
-/// Lab: `HIPFIRE_LAB_INKLING2_OWNED_CORPUS` names the corpus directory for a process whose launcher (the daemon,
-/// `inkling_kld`) cannot call [`set_corpus_dir`]; read after the explicit setting, before the installed pack's.
-/// Product builds read only the explicit setting and the installed pack.
-fn corpus_dir(gpu: &Gpu) -> Option<PathBuf> {
-    let explicit = CORPUS_DIR.lock().unwrap_or_else(|e| e.into_inner()).clone();
+/// The explicitly named corpus directory (lab only): `HIPFIRE_LAB_INKLING2_OWNED_CORPUS` (for a process whose
+/// launcher, the daemon or `inkling_kld`, cannot call [`set_corpus_dir`]), else [`set_corpus_dir`]'s. Product
+/// builds have neither: they read the installed pack's corpus and the per-user one.
+fn explicit_corpus_dir() -> Option<PathBuf> {
     #[cfg(feature = "lab")]
-    let explicit = explicit.or_else(|| {
-        hipfire_config::developer_var_os("HIPFIRE_LAB_INKLING2_OWNED_CORPUS")
-            .filter(|v| !v.is_empty())
-            .map(PathBuf::from)
-    });
-    explicit.or_else(|| gpu.railgun_pack_corpus_dir())
+    if let Some(env) = hipfire_config::developer_var_os("HIPFIRE_LAB_INKLING2_OWNED_CORPUS")
+        .filter(|v| !v.is_empty())
+    {
+        return Some(PathBuf::from(env));
+    }
+    CORPUS_DIR.lock().unwrap_or_else(|e| e.into_inner()).clone()
 }
 
-/// Whether a receipt corpus resolves for this process (an `index.json` in the explicitly set, lab-named or
-/// installed-pack-adjacent directory). Without one every owned load declines, so the owned default does not
-/// turn the allocation registry on.
-pub fn corpus_available(gpu: &Gpu) -> bool {
-    corpus_dir(gpu).is_some_and(|d| d.join("index.json").is_file())
+/// The places the owned program's receipt corpus can come from, in Raon's discovery order.
+#[derive(Clone, Copy, Debug)]
+pub struct CorpusCandidates<'a> {
+    /// The lab environment variable, else [`set_corpus_dir`]. When set it is the only candidate: it must
+    /// hold a corpus (a named directory without one is never papered over by another source).
+    pub explicit: Option<&'a Path>,
+    /// The directory beside the installed kernel pack.
+    pub pack: Option<&'a Path>,
+    /// The per-user directories a first-load build publishes to (one per codec program).
+    pub local: &'a [PathBuf],
+    /// Whether `railgun-jit-corpus` is locatable: a corpus can be built on first load.
+    pub binary: bool,
+}
+
+/// What [`resolve_corpus`] decided.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum CorpusSource {
+    /// This directory holds a corpus (`index.json`).
+    Found(PathBuf),
+    /// No directory holds one, but the corpus tool is locatable: the first load builds the per-user one.
+    Provisionable,
+    /// No corpus and none can be built: every owned load would decline.
+    Absent(String),
+}
+
+/// The decision behind the owned program's corpus: the explicit directory when named (it must hold a
+/// corpus), else the first of the installed pack's and the per-user directories that holds one, else
+/// [`CorpusSource::Provisionable`] when the tool is locatable. Pure over `has_index`.
+pub fn resolve_corpus(c: &CorpusCandidates<'_>, has_index: &dyn Fn(&Path) -> bool) -> CorpusSource {
+    if let Some(d) = c.explicit {
+        return if has_index(d) {
+            CorpusSource::Found(d.to_path_buf())
+        } else {
+            CorpusSource::Absent(format!(
+                "no receipt corpus: the explicitly named directory {} holds no {}",
+                d.display(),
+                railgun_corpus::CORPUS_INDEX
+            ))
+        };
+    }
+    if let Some(d) = c
+        .pack
+        .into_iter()
+        .chain(c.local.iter().map(PathBuf::as_path))
+        .find(|d| has_index(d))
+    {
+        return CorpusSource::Found(d.to_path_buf());
+    }
+    if c.binary {
+        return CorpusSource::Provisionable;
+    }
+    CorpusSource::Absent(format!(
+        "no receipt corpus: none beside the installed kernel pack or in the per-user cache, and {} was not \
+         found beside the executable, in $HIPFIRE_HOME/bin or on PATH",
+        corpus_provision::BINARY
+    ))
+}
+
+fn has_index(dir: &Path) -> bool {
+    dir.join(railgun_corpus::CORPUS_INDEX).is_file()
+}
+
+fn locate_corpus_tool() -> Option<PathBuf> {
+    let home_bin = hipfire_config::hipfire_home().ok().map(|h| h.join("bin"));
+    corpus_provision::locate_default_binary(home_bin.as_deref())
+}
+
+/// The per-user corpus directory of a codec program: `<cache root>/railgun-corpus/<program id>`. Named by
+/// program, not arch: a publication replaces its directory wholesale, so the two codec programs and the
+/// Raon decode program (which owns `<cache root>/railgun-corpus/<arch>`) must not share one.
+fn local_dir(hot_dir: &Path, kv_f16: bool) -> PathBuf {
+    local_corpus_dir(hot_dir, program_id(kv_f16))
+}
+
+/// Where this process's owned program corpus comes from. `kv_f16` is the load's codec; `None` (the registry
+/// prelude, which runs before the codec is read) looks in both codecs' per-user directories.
+pub fn corpus_source(gpu: &Gpu, kv_f16: Option<bool>) -> CorpusSource {
+    let ctx = gpu.railgun_provision_context();
+    let local: Vec<PathBuf> = match kv_f16 {
+        Some(f16) => vec![local_dir(&ctx.hot_dir, f16)],
+        None => vec![
+            local_dir(&ctx.hot_dir, true),
+            local_dir(&ctx.hot_dir, false),
+        ],
+    };
+    let explicit = explicit_corpus_dir();
+    let pack = gpu.railgun_pack_corpus_dir();
+    resolve_corpus(
+        &CorpusCandidates {
+            explicit: explicit.as_deref(),
+            pack: pack.as_deref(),
+            local: &local,
+            binary: locate_corpus_tool().is_some(),
+        },
+        &has_index,
+    )
+}
+
+/// Make the corpus of `source` exist: a found directory is returned as it is, an absent one is its reason,
+/// and a provisionable one runs `railgun-jit-corpus from-cache` for `spec` (blocking, at most `timeout`; the
+/// outcome is recorded per cache fingerprint, so a refusal is not re-run by the next process). The caller has
+/// warmed the hot cache.
+pub fn ensure_corpus_with(
+    source: CorpusSource,
+    spec: &ProvisionSpec,
+    binary: Option<&Path>,
+    timeout: std::time::Duration,
+) -> Result<PathBuf, String> {
+    match source {
+        CorpusSource::Found(dir) => Ok(dir),
+        CorpusSource::Absent(why) => Err(why),
+        CorpusSource::Provisionable => {
+            eprintln!(
+                "[inkling2-owned] building the local receipt corpus for this install (first load, once): {}",
+                spec.out_dir.display()
+            );
+            match corpus_provision::provision(spec, binary, timeout) {
+                Ok(done) => {
+                    eprintln!(
+                        "[inkling2-owned] local receipt corpus built in {} ms: {}",
+                        done.millis,
+                        done.out_dir.display()
+                    );
+                    Ok(done.out_dir)
+                }
+                Err(why) => Err(format!("no receipt corpus: the local build failed: {why}")),
+            }
+        }
+    }
+}
+
+/// The first-owned-attempt half of the corpus: after the retained-PM4 warm token has warmed the hot cache and
+/// the owned modules are loaded, build the per-user corpus when none resolves. `Err` is the load-sticky
+/// decline reason (a failure, timeout or missing tool): the retained PM4 route serves, never an error.
+pub fn ensure_corpus(gpu: &Gpu, kv_f16: bool) -> Result<PathBuf, String> {
+    let ctx = gpu.railgun_provision_context();
+    let out_dir = local_dir(&ctx.hot_dir, kv_f16);
+    let spec = ProvisionSpec {
+        arch: ctx.arch,
+        program: program_id(kv_f16).to_owned(),
+        toolchain_id: ctx.toolchain_id,
+        hot_dir: ctx.hot_dir,
+        pack_dir: ctx.installed_pack_dir,
+        out_dir,
+    };
+    let source = corpus_source(gpu, Some(kv_f16));
+    let binary = locate_corpus_tool();
+    ensure_corpus_with(source, &spec, binary.as_deref(), corpus_provision::TIMEOUT)
 }
 
 fn hex(b: &[u8]) -> String {
@@ -259,11 +416,17 @@ pub struct FactsSource<'a> {
 }
 
 impl<'a> FactsSource<'a> {
-    pub fn open(gpu: &Gpu, tables: &'a OwnedTables) -> Result<Self, String> {
-        let dir = corpus_dir(gpu).ok_or_else(|| {
-            "no receipt corpus: set one with `owned_program::set_corpus_dir` or install the kernel pack".to_string()
-        })?;
-        let corpus = WindowCorpus::open(gpu, Path::new(&dir))?;
+    pub fn open(gpu: &Gpu, tables: &'a OwnedTables, kv_f16: bool) -> Result<Self, String> {
+        let dir =
+            match corpus_source(gpu, Some(kv_f16)) {
+                CorpusSource::Found(dir) => dir,
+                CorpusSource::Provisionable => return Err(
+                    "no receipt corpus: the per-user corpus has not been built for this install"
+                        .into(),
+                ),
+                CorpusSource::Absent(why) => return Err(why),
+            };
+        let corpus = WindowCorpus::open(gpu, &dir)?;
         Ok(Self {
             tables,
             corpus: Some(corpus),
@@ -907,7 +1070,7 @@ pub fn build_program(
         }),
         kv_f16,
     )?;
-    let mut src = FactsSource::open(gpu, tables)?;
+    let mut src = FactsSource::open(gpu, tables, kv_f16)?;
     let view = GpuView(gpu);
     let records = launch_records(&ops, &mut |sha, sym| src.facts(sha, sym), &|addr| {
         view.probe(addr)
@@ -1265,5 +1428,278 @@ mod tests {
             .expect_err("past");
         assert!(e.contains("5 entries"), "{e}");
         assert!(registry.is_empty());
+    }
+
+    // ------------------------------------------------------------ corpus resolution and first-load build
+
+    fn p(s: &str) -> PathBuf {
+        PathBuf::from(s)
+    }
+
+    /// `has_index` over a fixed set of directories.
+    fn holding<'a>(dirs: &'a [&'a str]) -> impl Fn(&Path) -> bool + 'a {
+        move |d| dirs.iter().any(|h| Path::new(h) == d)
+    }
+
+    fn resolve(
+        explicit: Option<&str>,
+        pack: Option<&str>,
+        local: &[&str],
+        binary: bool,
+        holds: &[&str],
+    ) -> CorpusSource {
+        let explicit = explicit.map(PathBuf::from);
+        let pack = pack.map(PathBuf::from);
+        let local: Vec<PathBuf> = local.iter().map(|s| p(s)).collect();
+        resolve_corpus(
+            &CorpusCandidates {
+                explicit: explicit.as_deref(),
+                pack: pack.as_deref(),
+                local: &local,
+                binary,
+            },
+            &holding(holds),
+        )
+    }
+
+    #[test]
+    fn the_corpus_resolves_explicit_then_pack_then_local() {
+        let all = ["env", "pack", "local"];
+        // The explicit directory wins over every other source.
+        assert_eq!(
+            resolve(Some("env"), Some("pack"), &["local"], true, &all),
+            CorpusSource::Found(p("env"))
+        );
+        // Without one, the installed pack's corpus wins over the per-user one.
+        assert_eq!(
+            resolve(None, Some("pack"), &["local"], true, &all),
+            CorpusSource::Found(p("pack"))
+        );
+        // A pack directory with no corpus falls through to the per-user one.
+        assert_eq!(
+            resolve(None, Some("pack"), &["local"], true, &["local"]),
+            CorpusSource::Found(p("local"))
+        );
+        // No pack at all (a source build) reads the per-user one.
+        assert_eq!(
+            resolve(None, None, &["local"], false, &["local"]),
+            CorpusSource::Found(p("local"))
+        );
+        // Both codecs' per-user directories are candidates for a load whose codec is not yet known.
+        assert_eq!(
+            resolve(None, None, &["f16", "q8"], false, &["q8"]),
+            CorpusSource::Found(p("q8"))
+        );
+    }
+
+    #[test]
+    fn a_named_directory_without_a_corpus_is_never_papered_over() {
+        // Raon's rule: the explicit directory must hold the corpus; the pack's and the per-user one do not
+        // stand in for it, and nothing is built.
+        let got = resolve(
+            Some("env"),
+            Some("pack"),
+            &["local"],
+            true,
+            &["pack", "local"],
+        );
+        match got {
+            CorpusSource::Absent(why) => assert!(why.starts_with("no receipt corpus"), "{why}"),
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn with_no_corpus_the_tool_decides_between_provisionable_and_absent() {
+        assert_eq!(
+            resolve(None, Some("pack"), &["local"], true, &[]),
+            CorpusSource::Provisionable
+        );
+        match resolve(None, Some("pack"), &["local"], false, &[]) {
+            CorpusSource::Absent(why) => {
+                assert!(why.starts_with("no receipt corpus"), "{why}");
+                assert!(why.contains(corpus_provision::BINARY), "{why}");
+            }
+            other => panic!("{other:?}"),
+        }
+        // A corpus that is present never depends on the tool.
+        assert_eq!(
+            resolve(None, None, &["local"], false, &["local"]),
+            CorpusSource::Found(p("local"))
+        );
+    }
+
+    #[test]
+    fn each_codec_program_has_its_own_local_directory_apart_from_raons() {
+        let hot = Path::new("/cache/gfx1100");
+        let (f16, q8) = (local_dir(hot, true), local_dir(hot, false));
+        assert_eq!(
+            f16,
+            p("/cache/railgun-corpus/inkling2-owned-decode-f16-gfx1100")
+        );
+        assert_eq!(
+            q8,
+            p("/cache/railgun-corpus/inkling2-owned-decode-q8-gfx1100")
+        );
+        // Raon's decode corpus is `<cache root>/railgun-corpus/<arch>`: a publication replaces its directory
+        // wholesale, so no owned program may share it.
+        let raon = local_corpus_dir(hot, "gfx1100");
+        assert!(f16 != raon && q8 != raon && f16 != q8);
+    }
+
+    // The fake-`from-cache` tests spawn shell scripts, so they are unix-only.
+    #[cfg(unix)]
+    mod provisioning {
+        use super::*;
+        use railgun_corpus::provision::test_support::{spawn_lock, write_executable};
+        use std::time::Duration;
+
+        struct Rig {
+            root: PathBuf,
+            spec: ProvisionSpec,
+        }
+
+        impl Rig {
+            fn new(tag: &str) -> Self {
+                let root = Path::new(env!("CARGO_MANIFEST_DIR"))
+                    .join("../../target/inkling2-owned-corpus-tests")
+                    .join(format!("{}-{tag}", std::process::id()));
+                let _ = std::fs::remove_dir_all(&root);
+                let hot = root.join("cache/gfx1100");
+                std::fs::create_dir_all(&hot).expect("hot dir");
+                std::fs::write(hot.join("mod_a.hsaco"), b"obj").expect("object");
+                let spec = ProvisionSpec {
+                    arch: "gfx1100".into(),
+                    program: PROGRAM_F16.into(),
+                    toolchain_id: "AMD clang version test".into(),
+                    out_dir: local_dir(&hot, true),
+                    hot_dir: hot,
+                    pack_dir: None,
+                };
+                Self { root, spec }
+            }
+
+            fn script(&self, name: &str, body: &str) -> PathBuf {
+                let path = self.root.join(name);
+                let text = format!(
+                    "#!/bin/sh\necho \"$@\" >> '{calls}'\n\
+                     OUT=\"\"\nwhile [ $# -gt 0 ]; do [ \"$1\" = --out ] && OUT=\"$2\"; shift; done\n{body}\n",
+                    calls = self.root.join("calls").display()
+                );
+                write_executable(&path, &text);
+                path
+            }
+
+            fn calls(&self) -> String {
+                std::fs::read_to_string(self.root.join("calls")).unwrap_or_default()
+            }
+
+            fn ensure(
+                &self,
+                source: CorpusSource,
+                binary: Option<&Path>,
+            ) -> Result<PathBuf, String> {
+                let _g = spawn_lock();
+                ensure_corpus_with(source, &self.spec, binary, Duration::from_secs(20))
+            }
+        }
+
+        impl Drop for Rig {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.root);
+            }
+        }
+
+        const PUBLISH: &str = "mkdir -p \"$OUT.tmp\" && echo '{}' > \"$OUT.tmp/index.json\" \
+            && rm -rf \"$OUT\" && mv \"$OUT.tmp\" \"$OUT\"\n\
+            echo '{\"status\":\"ok\"}'";
+
+        #[test]
+        fn a_provisionable_corpus_is_built_for_the_codec_program_and_then_resolves() {
+            let rig = Rig::new("build");
+            let bin = rig.script("fc-ok", PUBLISH);
+            let dir = rig
+                .ensure(CorpusSource::Provisionable, Some(&bin))
+                .expect("built");
+            assert_eq!(dir, rig.spec.out_dir);
+            assert!(dir.join("index.json").is_file());
+            let args = rig.calls();
+            assert!(
+                args.contains(
+                    "from-cache --arch gfx1100 --program inkling2-owned-decode-f16-gfx1100 --cache"
+                ),
+                "{args}"
+            );
+            // The built directory is what the resolver finds next, with the tool no longer needed.
+            assert_eq!(
+                resolve_corpus(
+                    &CorpusCandidates {
+                        explicit: None,
+                        pack: None,
+                        local: std::slice::from_ref(&rig.spec.out_dir),
+                        binary: false,
+                    },
+                    &has_index
+                ),
+                CorpusSource::Found(rig.spec.out_dir.clone())
+            );
+        }
+
+        #[test]
+        fn a_found_corpus_never_spawns_and_an_absent_one_is_its_reason() {
+            let rig = Rig::new("found");
+            let bin = rig.script("fc-unused", PUBLISH);
+            assert_eq!(
+                rig.ensure(CorpusSource::Found(p("dir")), Some(&bin)),
+                Ok(p("dir"))
+            );
+            assert_eq!(
+                rig.ensure(
+                    CorpusSource::Absent("no receipt corpus: x".into()),
+                    Some(&bin)
+                ),
+                Err("no receipt corpus: x".to_owned())
+            );
+            assert_eq!(rig.calls(), "", "nothing may be spawned");
+        }
+
+        #[test]
+        fn a_failed_refused_or_missing_build_is_a_decline_reason_never_a_panic() {
+            let rig = Rig::new("fail");
+            // A refusal (exit 2 with a reason): the reason is quoted.
+            let bin = rig.script(
+                "fc-refuse",
+                "echo '{\"status\":\"refused\",\"reason\":\"node 7: no object in the cache\"}'\nexit 2",
+            );
+            let e = rig
+                .ensure(CorpusSource::Provisionable, Some(&bin))
+                .expect_err("refused");
+            assert!(e.starts_with("no receipt corpus"), "{e}");
+            assert!(e.contains("node 7: no object in the cache"), "{e}");
+            assert!(!rig.spec.out_dir.exists(), "nothing published on a refusal");
+            // A missing tool.
+            let rig = Rig::new("missing");
+            let e = rig
+                .ensure(CorpusSource::Provisionable, None)
+                .expect_err("no tool");
+            assert!(e.contains(corpus_provision::BINARY), "{e}");
+        }
+
+        #[test]
+        fn a_hung_build_is_killed_at_the_timeout() {
+            let rig = Rig::new("hang");
+            let bin = rig.script("fc-hang", "sleep 30");
+            let e = {
+                let _g = spawn_lock();
+                ensure_corpus_with(
+                    CorpusSource::Provisionable,
+                    &rig.spec,
+                    Some(&bin),
+                    Duration::from_millis(150),
+                )
+                .expect_err("timeout")
+            };
+            assert!(e.contains("was killed"), "{e}");
+        }
     }
 }

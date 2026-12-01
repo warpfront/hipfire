@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (c) 2026 Kaden Schutt
-//! First-load receipt corpus for the Raon railgun owner.
+//! First-load receipt corpus for a railgun owner (Raon decode, Inkling-2 owned decode).
 //!
 //! `auto` finds a receipt corpus beside the installed pack or in the per-user
 //! corpus directory; a source build on a fresh home has neither. This module
@@ -27,6 +27,10 @@
 //! persisted in the hot cache directory keyed by a fingerprint of everything the
 //! outcome depends on, so a fresh process with the same cache and binary reads
 //! the recorded reason instead of re-running it.
+//!
+//! Publication replaces `--out` wholesale, so two programs must never share one
+//! `--out`: each owner names its own directory (Raon by arch, the Inkling-2 owned
+//! program by program id).
 
 use std::ffi::OsStr;
 use std::fs;
@@ -34,7 +38,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant, UNIX_EPOCH};
 
-use railgun_corpus::sha256_hex;
+use crate::sha256_hex;
 
 /// The shipped subcommand binary.
 pub const BINARY: &str = "railgun-jit-corpus";
@@ -51,7 +55,7 @@ const TAIL_BYTES: usize = 400;
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ProvisionSpec {
     pub arch: String,
-    /// `raon-ar-decode-<arch>`.
+    /// The `railgun-jit-corpus` program id (`from-cache --program`).
     pub program: String,
     /// The compiler's toolchain id (part of the fingerprint: the corpus pin is
     /// its SHA-256).
@@ -111,6 +115,24 @@ pub fn locate_binary(l: &BinaryLookup<'_>, name: &str) -> Option<PathBuf> {
         .chain(from_path)
         .map(|d| d.join(name))
         .find(|c| is_executable(c))
+}
+
+/// [`locate_binary`] for [`BINARY`] from the running process: beside the executable, in `home_bin`
+/// (`<hipfire home>/bin`, resolved by the caller: this crate does not read the hipfire config), then
+/// on `PATH`.
+pub fn locate_default_binary(home_bin: Option<&Path>) -> Option<PathBuf> {
+    let exe_dir = std::env::current_exe()
+        .ok()
+        .and_then(|e| e.parent().map(Path::to_path_buf));
+    let path = std::env::var_os("PATH");
+    locate_binary(
+        &BinaryLookup {
+            exe_dir: exe_dir.as_deref(),
+            home_bin,
+            path: path.as_deref(),
+        },
+        BINARY,
+    )
 }
 
 fn stamp(p: &Path) -> String {
@@ -346,11 +368,11 @@ fn run(
         )
         .into());
     }
-    if !spec.out_dir.join(railgun_corpus::CORPUS_INDEX).is_file() {
+    if !spec.out_dir.join(crate::CORPUS_INDEX).is_file() {
         return Err(format!(
             "{BINARY} from-cache reported ok but {} holds no {}",
             spec.out_dir.display(),
-            railgun_corpus::CORPUS_INDEX
+            crate::CORPUS_INDEX
         )
         .into());
     }
@@ -362,7 +384,36 @@ fn run(
 }
 
 // The tests drive fake `from-cache` shell scripts, so they are unix-only.
-// `pub(crate)`: `railgun_decode`'s tests spawn fake binaries too and must hold
-// the same spawn lock (`tests::spawn_lock`).
+#[cfg(all(any(test, feature = "test-support"), unix))]
+pub mod test_support {
+    //! Spawn serialization for tests that run fake `from-cache` scripts (here and in the owners'
+    //! test binaries).
+    use std::fs;
+    use std::os::unix::fs::PermissionsExt;
+    use std::path::Path;
+    use std::sync::{Mutex, MutexGuard};
+
+    /// Exec of a script fails with `ETXTBSY` while any process holds it open for
+    /// writing, and a fork inherits every open descriptor until its exec. So
+    /// writing an executable and spawning both hold this lock: no test forks while
+    /// another has a script open for writing. It is one lock for a whole test
+    /// binary: two modules with a lock each would not exclude each other.
+    static SPAWN: Mutex<()> = Mutex::new(());
+
+    /// Hold this across every spawn of a fake binary (directly or through
+    /// `provision`) and across every write of one.
+    pub fn spawn_lock() -> MutexGuard<'static, ()> {
+        SPAWN.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Write `text` to `path` and make it executable, holding the spawn lock for
+    /// the whole write (the descriptor is open only inside the lock).
+    pub fn write_executable(path: &Path, text: &str) {
+        let _g = spawn_lock();
+        fs::write(path, text).expect("script");
+        fs::set_permissions(path, fs::Permissions::from_mode(0o755)).expect("chmod");
+    }
+}
+
 #[cfg(all(test, unix))]
-pub(crate) mod tests;
+mod tests;

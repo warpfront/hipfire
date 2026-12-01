@@ -330,6 +330,16 @@ pub(crate) fn setup_command(paths: &crate::Paths, args: crate::SetupArgs) -> Res
         "hipfire-quantize",
     );
     ensure_not_interrupted()?;
+    // The first-load receipt corpus tool of the railgun decode owners (Inkling-2 owned decode, Raon): found
+    // beside the executable or in `$HIPFIRE_HOME/bin`. Optional: without it the owners decline and the
+    // incumbent route serves.
+    let corpus_tool_built = run_cargo_optional(
+        &source,
+        &rocm_root,
+        &["build", "--release", "-p", "railgun-jitcorpus"],
+        "railgun-jit-corpus",
+    );
+    ensure_not_interrupted()?;
 
     fs::create_dir_all(&bin_dir)
         .with_context(|| format!("failed to create {}", bin_dir.display()))?;
@@ -375,6 +385,12 @@ pub(crate) fn setup_command(paths: &crate::Paths, args: crate::SetupArgs) -> Res
         let src = release.join("hipfire-quantize");
         if src.is_file() {
             install_one(&src, &bin_dir.join("hipfire-quantize"), &mut replacements)?;
+        }
+    }
+    if corpus_tool_built {
+        let src = release.join("railgun-jit-corpus");
+        if src.is_file() {
+            install_one(&src, &bin_dir.join("railgun-jit-corpus"), &mut replacements)?;
         }
     }
     ensure_not_interrupted().map_err(|err| {

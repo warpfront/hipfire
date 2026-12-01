@@ -22,7 +22,10 @@ hipfire-dispatch = { path = "../hipfire-dispatch" }
 hipfire-runtime = { path = "../hipfire-runtime" }
 rdna-compute = { path = "../rdna-compute" }
 railgun = { path = "../railgun" }
+railgun-corpus = { path = "../railgun-corpus" }
 
 [dev-dependencies]
 # `expert_m1::lab_force_off`: the old-stock arm of the EXPERT-M1 state oracle.
 rdna-compute = { path = "../rdna-compute", features = ["lab"] }
+# `provision::test_support`: the spawn lock of the fake `from-cache` tests.
+railgun-corpus = { path = "../railgun-corpus", features = ["test-support"] }

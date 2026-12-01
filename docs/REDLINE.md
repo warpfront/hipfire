@@ -185,13 +185,19 @@ frozen decode body collected under an owned-only, call-scoped substitution set i
 program (one retained IB, one blocking publication per token) in place of the retained PM4 tape. A token runs it
 only after the pinned signed G4 table authenticates, the live stack matches the probe stack, every allocation the
 program names has provenance in the allocation registry (enabled before the load's first model allocation, only
-while the owned default is active and a receipt corpus resolves), and the codec and bucket are in the
+while the owned default is active and a receipt corpus resolves or can be built on first load), and the codec and bucket are in the
 approved census. Any refusal routes the whole token to the retained PM4 route above before anything is staged,
 sticky per load or bucket and logged once as `[inkling2] owned decode declined (...)`; the Redline recorder
 refuses every owned object, so the PM4 tape and its IB are unchanged. A failure after a possible submit aborts
 the token (decode health `NeedsReset` or `Quarantined`), never a retry. The decision is made by `ArchCaps`
 (exact gfx1100; gfx1201 and gfx1151 never enable it) and the single switch `HIPFIRE_INKLING2_OWNED_DECODE=0`
-turns the owned default and its registry off together, leaving the retained PM4 route with no registry. Evidence
+turns the owned default and its registry off together, leaving the retained PM4 route with no registry. The
+program's receipt corpus resolves from the lab-named directory, the one beside the installed kernel pack, then the
+per-user `<cache root>/railgun-corpus/inkling2-owned-decode-{f16,q8}-gfx1100`; with none, the first owned attempt
+(after the retained-PM4 warm token has warmed the hot cache) builds the per-user one once with the shipped
+`railgun-jit-corpus from-cache` (the Raon first-load mechanism, `railgun_corpus::provision`) and prepares on the
+same load. A missing tool, refusal, failure or timeout is that load's sticky decline, logged once, and the retained
+PM4 route serves. Evidence
 is in the owned-decode row of [`VALIDATION.md`](VALIDATION.md).
 
 

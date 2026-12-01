@@ -6,8 +6,8 @@
 # hipfire — see LICENSE and NOTICE in the project root.
 
 # Build prebuilt Linux binary archives from one exact commit: the hipfire CLI,
-# its GPU daemon and the kernel pack for one architecture, for hosts that
-# already have ROCm (the HIP runtime is not bundled).
+# its GPU daemon, the railgun receipt corpus tool and the kernel pack for one
+# architecture, for hosts that already have ROCm (the HIP runtime is not bundled).
 #
 # Outputs, per arch, in --out:
 #   hipfire-<tag>-linux-rocm-<arch>-x64.tar.gz         the archive
@@ -17,6 +17,10 @@
 # kernels/compiled/<arch> beside itself):
 #   bin/hipfire
 #   bin/daemon
+#   bin/railgun-jit-corpus         the first-load receipt corpus tool the
+#                                  daemon runs beside itself (Inkling-2 owned
+#                                  decode, Raon); without it those routes
+#                                  decline and the incumbent route serves
 #   bin/kernels/compiled/<arch>/   indexed kernel objects for <arch> only
 #   LICENSE
 #   NOTICE
@@ -43,7 +47,8 @@
 # Usage: scripts/build-binary-archive.sh --tag TAG [--commit REV] [--out DIR]
 #            [--target-dir DIR] [--packs DIR] [arch ...]
 #   --commit defaults to the local tag TAG; archs default to gfx1151 gfx1201
-#   gfx1100 gfx1030. The CLI and daemon are built once and shared by every arch.
+#   gfx1100 gfx1030. The CLI, daemon and corpus tool are built once and shared by
+#   every arch.
 #   --packs DIR takes an arch's kernels from DIR/hipfire-kernels-TAG-ARCH.tar.gz
 #   (scripts/build-kernel-pack.sh output, SHA-256 checked) instead of compiling
 #   them again; an arch with no pack there is compiled.
@@ -166,12 +171,13 @@ RUSTC_HOST="$(sed -n 's/^host: //p' <<<"$RUSTC_VV")"
 
 cd "$SRC"
 echo "=== hipfire binary archives: $TAG @ $COMMIT (${ARCHS[*]}) with $RUSTC_VERSION ==="
-"${BUILD_ENV[@]}" cargo +"$TOOLCHAIN" build --release --locked -p hipfire-daemon -p hipfire-cli
+"${BUILD_ENV[@]}" cargo +"$TOOLCHAIN" build --release --locked -p hipfire-daemon -p hipfire-cli -p railgun-jitcorpus
 [ -x "$TARGET_DIR/release/hipfire" ] && [ -x "$TARGET_DIR/release/daemon" ] \
-    || { echo "ERROR: hipfire or daemon missing after build" >&2; exit 1; }
+    && [ -x "$TARGET_DIR/release/railgun-jit-corpus" ] \
+    || { echo "ERROR: hipfire, daemon or railgun-jit-corpus missing after build" >&2; exit 1; }
 # std's panic locations embed /rustc/<commit-hash>/; any other hash means
 # part of the binary came from another compiler.
-for bin in hipfire daemon; do
+for bin in hipfire daemon railgun-jit-corpus; do
     hashes="$(grep -aoE '/rustc/[0-9a-f]{40}/' "$TARGET_DIR/release/$bin" | sort -u | tr '\n' ' ')"
     [ "$hashes" = "/rustc/$RUSTC_HASH/ " ] \
         || { echo "ERROR: $bin embeds rustc hashes '$hashes', expected /rustc/$RUSTC_HASH/ ($RUSTC_VERSION)" >&2; exit 1; }
@@ -195,10 +201,11 @@ for arch in "${ARCHS[@]}"; do
     stage="$WORK/stage/$arch"
     rm -rf "$stage"
     mkdir -p "$stage/bin/kernels/compiled"
-    cp "$TARGET_DIR/release/hipfire" "$TARGET_DIR/release/daemon" "$stage/bin/"
+    cp "$TARGET_DIR/release/hipfire" "$TARGET_DIR/release/daemon" \
+        "$TARGET_DIR/release/railgun-jit-corpus" "$stage/bin/"
     # The release binaries carry ~100 MB of symbols; the staged copies (not the
     # cargo target dir) are stripped.
-    strip --strip-unneeded "$stage/bin/hipfire" "$stage/bin/daemon"
+    strip --strip-unneeded "$stage/bin/hipfire" "$stage/bin/daemon" "$stage/bin/railgun-jit-corpus"
     cp -a "$compiled" "$stage/bin/kernels/compiled/$arch"
     cp "$SRC/LICENSE" "$SRC/NOTICE" "$stage/"
 

@@ -1619,7 +1619,7 @@ const NEEDS_TRANSPORT: &str = "#!/bin/sh\n\
 #[cfg(unix)]
 fn fake_binary(root: &Path, text: &str) -> PathBuf {
     let path = root.join("from-cache-fake");
-    crate::railgun_provision::tests::write_executable(&path, text);
+    railgun_corpus::provision::test_support::write_executable(&path, text);
     path
 }
 
@@ -1661,9 +1661,9 @@ fn the_transport_kernels_are_loaded_before_the_subcommand_is_spawned() {
     let hot = spec.hot_dir.clone();
     let script = fake_binary(&root, NEEDS_TRANSPORT);
     // The subcommand is spawned under the crate-wide spawn lock (see
-    // `railgun_provision::tests::spawn_lock`): a fork elsewhere in this test
+    // `railgun_corpus::provision::test_support::spawn_lock`): a fork elsewhere in this test
     // binary must not hold a write descriptor of any script while it execs.
-    let _spawn = crate::railgun_provision::tests::spawn_lock();
+    let _spawn = railgun_corpus::provision::test_support::spawn_lock();
     let mut o = pending_owner(spec);
     let prepared = Cell::new(0);
     // The load puts the module in the hot cache, as `railgun_transport_digests`
@@ -1686,9 +1686,9 @@ fn the_transport_kernels_are_loaded_before_the_subcommand_is_spawned() {
 #[test]
 fn without_the_pre_spawn_load_the_missing_entry_refusal_is_not_persisted() {
     let (spec, root) = ordered_spec("missing");
-    let marker = spec.hot_dir.join(crate::railgun_provision::MARKER);
+    let marker = spec.hot_dir.join(railgun_corpus::provision::MARKER);
     let script = fake_binary(&root, NEEDS_TRANSPORT);
-    let _spawn = crate::railgun_provision::tests::spawn_lock();
+    let _spawn = railgun_corpus::provision::test_support::spawn_lock();
     let mut o = pending_owner(spec.clone());
     o.run_provision(&mut || Ok(()), &|| Some(script.clone()));
     assert!(
@@ -1711,7 +1711,7 @@ fn without_the_pre_spawn_load_the_missing_entry_refusal_is_not_persisted() {
 #[test]
 fn a_failing_pre_spawn_load_fails_the_build_without_spawning_or_recording() {
     let (spec, root) = ordered_spec("prepfail");
-    let marker = spec.hot_dir.join(crate::railgun_provision::MARKER);
+    let marker = spec.hot_dir.join(railgun_corpus::provision::MARKER);
     let mut o = pending_owner(spec);
     let spawned = Cell::new(false);
     o.run_provision(&mut || Err("hipcc failed".into()), &|| {

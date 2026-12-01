@@ -61,6 +61,13 @@
 //! allocation registry ([`owned_registry_prelude`]) the admission rests on; with it set to `0` the load takes
 //! the retained PM4 route with no registry.
 //!
+//! The program's receipt corpus resolves explicit (lab) -> installed pack -> per-user directory
+//! ([`crate::owned_program::resolve_corpus`]). With none, the first owned attempt (after the retained-PM4 warm
+//! token has warmed the hot cache) builds the per-user one by running the shipped `railgun-jit-corpus
+//! from-cache` for the load's codec program, then prepares on the same load; a missing tool, failure or timeout
+//! is that load's sticky decline and the retained PM4 route serves. The registry follows: it is enabled only
+//! when a corpus resolves or the tool is locatable ([`registry_enabled`]).
+//!
 //! Kill switch: the existing graph switches. `HIPFIRE_GRAPH=0` or
 //! `HIPFIRE_AR_GRAPH=0` (the process-config spelling `experimental.graph.*`)
 //! make every step eager (PM4 included). `HIPFIRE_REPLAY_BACKEND=hip` keeps the
@@ -1212,6 +1219,13 @@ pub mod owned_glue {
                     Err(e) => return decline_load(e),
                 }
             }
+            // The first owned attempt: the retained-PM4 warm token has warmed the hot cache and the owned
+            // modules are loaded above, so with no corpus anywhere the per-user one is built here, once
+            // (`railgun-jit-corpus from-cache`), and this same prepare goes on with it. A failure, timeout or
+            // missing tool is this load's sticky decline (logged once by the controller): retained PM4 serves.
+            if let Err(e) = crate::owned_program::ensure_corpus(self.gpu, key.recipe.kv_f16) {
+                return decline_load(e);
+            }
             let tables = Arc::clone(self.tables.as_ref().expect("registered above"));
             let cfg = &self.bundle.config;
             let Some(gw) = self.bundle.gpu_weights.as_ref() else {
@@ -1357,18 +1371,31 @@ fn registry_wanted(caps: &ArchCaps, env_enabled: bool) -> bool {
     policy_for(caps, env_enabled) == OwnedDecodePolicy::TryQualifiedGfx1100
 }
 
+/// The registry decision of a load: the owned default is active AND an owned load can succeed, i.e. a receipt
+/// corpus resolves or the first load can build one (the corpus tool is locatable). Without either the owned
+/// route would decline every load, so the registry would be a pure loss. `corpus` is only evaluated while the
+/// default is active (the kill switch looks at nothing).
+fn registry_enabled(
+    caps: &ArchCaps,
+    env_enabled: bool,
+    corpus: impl FnOnce() -> crate::owned_program::CorpusSource,
+) -> bool {
+    registry_wanted(caps, env_enabled)
+        && !matches!(corpus(), crate::owned_program::CorpusSource::Absent(_))
+}
+
 /// The load-start half of the owned default: turn the allocation registry on (the ledger's provenance; it records
 /// from this call on, so it runs before the first model allocation of the load). A no-op off exact gfx1100, under
-/// the kill switch, and when no receipt corpus resolves (the owned route would decline every load, so the
-/// registry would be a pure loss). Idempotent. An unrecognised
-/// [`OWNED_ENV`] spelling on gfx1100 refuses the load.
+/// the kill switch, and when no receipt corpus resolves and none can be built ([`registry_enabled`]); the owned
+/// route would decline every such load, so the registry would be a pure loss. Idempotent.
+/// An unrecognised [`OWNED_ENV`] spelling on gfx1100 refuses the load.
 pub fn owned_registry_prelude(gpu: &Gpu) -> Result<(), String> {
     if !gpu.arch_caps.is_gfx1100() {
         return Ok(());
     }
-    if registry_wanted(&gpu.arch_caps, owned_env_enabled()?)
-        && crate::owned_program::corpus_available(gpu)
-    {
+    if registry_enabled(&gpu.arch_caps, owned_env_enabled()?, || {
+        crate::owned_program::corpus_source(gpu, None)
+    }) {
         hip_bridge::registry::enable_programmatic();
     }
     Ok(())
@@ -1467,6 +1494,28 @@ mod owned_default_tests {
         assert!(registry_wanted(&c, true));
         assert_eq!(policy_for(&c, false), OwnedDecodePolicy::Incumbent);
         assert!(!registry_wanted(&c, false));
+    }
+
+    /// The registry gate: on only while the default is active AND a corpus resolves or can be built on first
+    /// load; otherwise slab packing stays on. The kill switch decides before the corpus is looked at.
+    #[test]
+    fn the_registry_gate_follows_the_corpus_and_the_kill_switch() {
+        use crate::owned_program::CorpusSource::{Absent, Found, Provisionable};
+        let g = caps("gfx1100");
+        // A corpus resolves.
+        assert!(registry_enabled(&g, true, || Found("corpus".into())));
+        // None resolves, but the first load can build one.
+        assert!(registry_enabled(&g, true, || Provisionable));
+        // Neither: slab packing stays on.
+        assert!(!registry_enabled(&g, true, || Absent("none".into())));
+        // The kill switch disables everything and never looks for a corpus.
+        assert!(!registry_enabled(&g, false, || panic!(
+            "the kill switch must not resolve a corpus"
+        )));
+        // Another arch never enables it, whatever the corpus.
+        assert!(!registry_enabled(&caps("gfx1201"), true, || Found(
+            "corpus".into()
+        )));
     }
 
     #[test]
