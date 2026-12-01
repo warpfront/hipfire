@@ -3,7 +3,7 @@
 // product eager path) and ONE frozen/arena step (`forward_decode_frozen`), with every
 // kernarg word that is a live device allocation pointer resolved to its allocation.
 //
-//   inkling_halo_ledger --model M --ref R --ctx N --out DIR [--kv f16] [--steps K] [--no-ledger]
+//   inkling_halo_ledger --model M --ref R --ctx N --out DIR [--kv f16|q8] [--steps K] [--no-ledger] [--registry]
 //
 // Writes DIR/ledger-{stock,frozen}-ctxN.jsonl (one line per launch: i, k, g, b, lds, ka,
 // ptrs[{off,val,base,bytes}]), DIR/ledger-meta-ctxN.json (counts, digests, the decode
@@ -12,6 +12,8 @@
 // skipped above 64 MiB). `--steps K` then runs K further timed eager steps (per-step
 // ms on stderr, no digest work between steps; for a kernel-trace run). `--no-ledger`
 // skips the observed steps and their files.
+// `--registry` turns the programmatic allocation registry on before the first device allocation (the
+// slab-provenance load the owned decode program is built on); the ledger content does not depend on it.
 use hipfire_runtime::arch_model::ArchModel;
 
 use sha2::{Digest, Sha256};
@@ -126,6 +128,9 @@ fn main() -> Result<(), String> {
         None => 0,
     };
     let no_ledger = flag(&args, "no-ledger");
+    if flag(&args, "registry") {
+        hip_bridge::registry::enable_programmatic();
+    }
     std::fs::create_dir_all(&out).map_err(|e| e.to_string())?;
 
     let reference = saddle_quant::format::kldref::KldRef::open(&rf).map_err(|e| e.to_string())?;
