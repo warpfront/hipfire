@@ -518,10 +518,7 @@ fn the_owned_gfx1151_programs_are_the_stock_body_with_every_open_family_closed()
             "{id}: Q8 writers"
         );
         if q8 {
-            assert_eq!(
-                by["kv_cache_write_q8_0_ring"],
-                ("kv_cache_write_q8_0", 80)
-            );
+            assert_eq!(by["kv_cache_write_q8_0_ring"], ("kv_cache_write_q8_0", 80));
             assert_eq!(by["kv_cache_write_q8_0"], ("kv_cache_write_q8_0", 16));
         }
         // Every other node is the incumbent's, unchanged.

@@ -170,7 +170,9 @@ pub fn replay(
         }
         HaloPmOutcome::DeclinedUntouched { phase, reason } => {
             o.win = Some(win);
-            Err(format!("owned replay DeclinedUntouched at {phase:?}: {reason}"))
+            Err(format!(
+                "owned replay DeclinedUntouched at {phase:?}: {reason}"
+            ))
         }
         HaloPmOutcome::FailedRetired { phase, reason } => {
             o.win = Some(win);
@@ -232,7 +234,9 @@ fn mq6_control(
     // SAFETY: as above; producers drained by `stage`.
     if let Err(e) = unsafe { prog.replay(gpu) } {
         std::mem::forget(prog);
-        return Err(format!("KNOWN-GOOD CONTROL (PreparedMq6Program) replay failed: {e}"));
+        return Err(format!(
+            "KNOWN-GOOD CONTROL (PreparedMq6Program) replay failed: {e}"
+        ));
     }
     consume(gpu, fx, n)?;
     let st = read_state(gpu, fx)?;
@@ -249,7 +253,13 @@ fn mq6_control(
         0,
         true,
     )
-    .map_err(|m| fail(log, "KNOWN-GOOD CONTROL (PreparedMq6Program) != HIP anchor", m))?;
+    .map_err(|m| {
+        fail(
+            log,
+            "KNOWN-GOOD CONTROL (PreparedMq6Program) != HIP anchor",
+            m,
+        )
+    })?;
     log.emit(json!({"kind":"known_good_control","control":"PreparedMq6Program_same_four_nodes",
         "batch":n,"words_compared":words,"bitwise_equal_to_hip_anchor":true,
         "role":"platform control, NOT candidate evidence","report":prog.report()["ib_sha256"].clone()}))?;
@@ -408,7 +418,8 @@ pub fn ladder(
             tally.add(w1);
             tally.add(w2);
             tally.add(extra);
-            log.emit(json!({"kind":"owned_exact","batch":n,"round":round,"phase":name,
+            log.emit(
+                json!({"kind":"owned_exact","batch":n,"round":round,"phase":name,
                 "nodes":order,"poison_seed":poison.seed,"replay":receipt.replay,
                 "owned_vs_hip_anchor_words":w1,"owned_vs_eager_same_object_words":w2,
                 "consumer_host_words":extra,"bitwise_equal":true,
@@ -416,7 +427,8 @@ pub fn ladder(
                     "device_sync":ms(receipt.timing.device_sync),
                     "publish_wait":ms(receipt.timing.publish_wait),
                     "consumer":ms(receipt.timing.consumer)},
-                "t_sha256":sha(&words_bytes(&st.t)),"y_sha256":sha(&words_bytes(&st.y))}))?;
+                "t_sha256":sha(&words_bytes(&st.t)),"y_sha256":sha(&words_bytes(&st.y))}),
+            )?;
         }
     }
 
@@ -479,7 +491,13 @@ pub fn ladder(
         GUARD + MAX_B * MY + 3
     };
     for (name, buf, word, buffer, node) in [
-        ("owned_device_word_flip_T", &fx.t.owner, tword, "T", "node 3"),
+        (
+            "owned_device_word_flip_T",
+            &fx.t.owner,
+            tword,
+            "T",
+            "node 3",
+        ),
         (
             "owned_device_word_flip_Y_guard_tail",
             &fx.y.owner,
@@ -614,9 +632,17 @@ pub fn time(
             0,
             true,
         )
-        .map_err(|m| fail(log, &format!("{} arm k={k} != eager same-object", cfg.arm), m))?;
+        .map_err(|m| {
+            fail(
+                log,
+                &format!("{} arm k={k} != eager same-object", cfg.arm),
+                m,
+            )
+        })?;
     }
-    log.emit(json!({"kind":"time_validate","arm":cfg.arm,"chain_lengths":ks,"bitwise_equal":true}))?;
+    log.emit(
+        json!({"kind":"time_validate","arm":cfg.arm,"chain_lengths":ks,"bitwise_equal":true}),
+    )?;
 
     let mut samples: Vec<Vec<f64>> = ks.iter().map(|_| Vec::new()).collect();
     let mut round_medians: Vec<Vec<f64>> = ks.iter().map(|_| Vec::new()).collect();

@@ -645,8 +645,16 @@ pub fn calibrate_mode(data: &Data, out: &str) -> Result<(Value, bool), String> {
                 if ((b.1 - served_ms) / served_ms).abs() <= 0.01 || extra >= 6 {
                     break;
                 }
-                let lo = probes.iter().filter(|p| p.1 < served_ms).max_by(|a, b| a.0.total_cmp(&b.0)).copied();
-                let hi = probes.iter().filter(|p| p.1 >= served_ms).min_by(|a, b| a.0.total_cmp(&b.0)).copied();
+                let lo = probes
+                    .iter()
+                    .filter(|p| p.1 < served_ms)
+                    .max_by(|a, b| a.0.total_cmp(&b.0))
+                    .copied();
+                let hi = probes
+                    .iter()
+                    .filter(|p| p.1 >= served_ms)
+                    .min_by(|a, b| a.0.total_cmp(&b.0))
+                    .copied();
                 let s_next = match (lo, hi) {
                     (Some(l), Some(h)) if l.0 < h.0 => {
                         let t = ((served_ms - l.1) / (h.1 - l.1)).clamp(0.1, 0.9);
@@ -654,7 +662,9 @@ pub fn calibrate_mode(data: &Data, out: &str) -> Result<(Value, bool), String> {
                     }
                     _ => {
                         let mut v = probes.clone();
-                        v.sort_by(|a, b| (a.1 - served_ms).abs().total_cmp(&(b.1 - served_ms).abs()));
+                        v.sort_by(|a, b| {
+                            (a.1 - served_ms).abs().total_cmp(&(b.1 - served_ms).abs())
+                        });
                         let (p, q) = (v[0], v[1]);
                         if (p.1 - q.1).abs() < 1e-9 || p.0 == q.0 {
                             p.0 * 1.25
@@ -668,12 +678,21 @@ pub fn calibrate_mode(data: &Data, out: &str) -> Result<(Value, bool), String> {
             };
             let fx = load(s_try)?;
             let (med, avg, fams) = measure_b(&mut gpu, &fx, &facts, serve_gap, 1)?;
-            println!("ctx{ctx} probe scale {s_try:.3}: B median {med:.4} ms (served {served_ms}){}", if last { "" } else { " [closest initial remeasured]" });
+            println!(
+                "ctx{ctx} probe scale {s_try:.3}: B median {med:.4} ms (served {served_ms}){}",
+                if last {
+                    ""
+                } else {
+                    " [closest initial remeasured]"
+                }
+            );
             if last {
                 probes.push((s_try, med));
                 tried.push((s_try, med, avg));
             }
-            let better = best.as_ref().map_or(true, |b| (med - served_ms).abs() < (b.1 - served_ms).abs());
+            let better = best
+                .as_ref()
+                .map_or(true, |b| (med - served_ms).abs() < (b.1 - served_ms).abs());
             if better {
                 best = Some((s_try, med, avg, fams));
             }

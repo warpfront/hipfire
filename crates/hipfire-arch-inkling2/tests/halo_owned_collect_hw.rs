@@ -148,7 +148,11 @@ fn halo_owned_scope_binds_every_expert_launch() {
             ops.len(),
         );
         assert_eq!(bound, [48, 48], "ctx {ctx}: selector bind count");
-        assert_eq!((n_gu, n_down, n_inc), (48, 48, 0), "ctx {ctx}: expert symbols");
+        assert_eq!(
+            (n_gu, n_down, n_inc),
+            (48, 48, 0),
+            "ctx {ctx}: expert symbols"
+        );
         assert_eq!(ops.len(), want_n, "ctx {ctx}: launches per step");
         let got = census_of_for(
             OwnedArch::Gfx1151,
@@ -183,7 +187,11 @@ fn halo_owned_build_program_on_the_live_load() {
             Ok(authored) => {
                 println!(
                     "HALO-OWNED-BUILD codec {} ctx {ctx}: built, resources {}",
-                    if codec == Inkling2KvCodec::F16 { "f16" } else { "q8" },
+                    if codec == Inkling2KvCodec::F16 {
+                        "f16"
+                    } else {
+                        "q8"
+                    },
                     authored.program.resources.len()
                 );
             }

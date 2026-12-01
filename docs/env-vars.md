@@ -2023,6 +2023,7 @@ Presence in the inventory means the token appears in source; it does **not** mea
 | `HIPFIRE_LAB_EXPERT_M1` | crates/hipfire-loader/examples/inkling_kld.rs | harness |
 | `HIPFIRE_LAB_EXPERT_M1_PLANT` | crates/hipfire-loader/examples/inkling_kld.rs | harness |
 | `HIPFIRE_LAB_INKLING2_OWNED_CORPUS` | crates/hipfire-arch-inkling2/src/owned_program.rs, crates/hipfire-arch-inkling2/tests/longctx_cap_hw.rs | developer |
+| `HIPFIRE_LAB_INKLING2_OWNED_HALO` | crates/hipfire-arch-inkling2/src/decode_serve.rs, crates/hipfire-arch-inkling2/tests/halo_owned_serve_hw.rs | developer |
 | `HIPFIRE_LAB_INKLING2_OWNED_LEDGER` | crates/hipfire-arch-inkling2/src/decode_serve.rs | developer |
 | `HIPFIRE_LAB_INKLING2_ROUTE_ROW_FUSED` | crates/railgun-jitcorpus/src/from_cache.rs, crates/rdna-compute/src/inkling2_fuse_row.rs | developer |
 | `HIPFIRE_LAB_MTP_DRAFT_TRACE` | crates/hipfire-arch-qwen4/src/ep_mesh_lanes.rs | developer |
@@ -2310,7 +2311,7 @@ Presence in the inventory means the token appears in source; it does **not** mea
 | `HIPFIRE_PLE_HOT_STORE_BYTES` | crates/hipfire-config/src/lib.rs, scripts/perf_config_receipt.py | stable |
 | `HIPFIRE_PLE_LOAD_FILL_BYTES` | crates/hipfire-config/src/lib.rs | stable |
 | `HIPFIRE_PLE_PREWARM_BYTES` | crates/hipfire-config/src/lib.rs | stable |
-| `HIPFIRE_PM4_KERNARG_POOL` | crates/hipfire-config/src/lib.rs, crates/rdna-compute/src/replay.rs | experimental |
+| `HIPFIRE_PM4_KERNARG_POOL` | crates/hipfire-config/src/lib.rs, crates/rdna-compute/examples/railgun_gfx1151_owned.rs | experimental |
 | `HIPFIRE_PM_DECODE` | crates/hipfire-config/src/lib.rs, crates/rdna-compute/examples/draft_lane_rows_oracle.rs | experimental |
 | `HIPFIRE_PM_TUNE_TABLE` | crates/pm-census/src/tune/mod.rs, crates/rdna-compute/src/gemm.rs | developer |
 | `HIPFIRE_PORT` | crates/hipfire-config/src/lib.rs | stable |

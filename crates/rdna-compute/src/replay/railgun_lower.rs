@@ -795,7 +795,10 @@ fn device_refusal(
 ) -> Option<String> {
     #[cfg(feature = "lab")]
     if let DeviceSelect::HaloPm(_) = select {
-        return if architecture == Pm4Architecture::Gfx11 && name == "gfx1151" {
+        return if architecture == Pm4Architecture::Gfx11
+            && crate::owned_subst::OwnedArch::from_name(name)
+                == Some(crate::owned_subst::OwnedArch::Gfx1151)
+        {
             None
         } else {
             Some(format!(
@@ -1478,7 +1481,9 @@ pub(super) mod halo_pm {
 
     /// What the whole program must be before any lowering work.
     pub(super) fn admit_program(program: &rk::KernelProgram) -> Result<(), String> {
-        if program.arch != "gfx1151" {
+        if crate::owned_subst::OwnedArch::from_name(&program.arch)
+            != Some(crate::owned_subst::OwnedArch::Gfx1151)
+        {
             return Err(format!("program arch {} is not gfx1151", program.arch));
         }
         if program.nodes.is_empty() {

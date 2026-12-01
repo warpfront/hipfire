@@ -64,6 +64,10 @@ BOOTSTRAP_ENV = {
     "HIPFIRE_GLIMMER_TP_ROWS",
     "HIPFIRE_GLIMMER_TP_CHUNK",
     "HIPFIRE_GLIMMER_TP_GREEDY",
+    # Test-only save/restore of the ambient value around the Halo PM4 policy
+    # check in rdna-compute replay/railgun_lower.rs #[cfg(test)]; the process
+    # config (replay.rs) is the only runtime reader.
+    "HIPFIRE_REPLAY_PM4_STATEFUL",
     # Read by the daemon's init_tracing() before the CLI has sent the process
     # config; going through developer_var there installs the local fallback
     # snapshot and makes the real install fail ("already initialized").

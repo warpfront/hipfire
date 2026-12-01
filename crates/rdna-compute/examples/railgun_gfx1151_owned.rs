@@ -1552,7 +1552,10 @@ fn run_main() -> Result<()> {
     )?;
     if let Some(c) = &args.candidate {
         check(c == "owned", "--candidate accepts only `owned`")?;
-        check(args.mode == "oracle", "--candidate is an oracle-mode option")?;
+        check(
+            args.mode == "oracle",
+            "--candidate is an oracle-mode option",
+        )?;
     }
     if let Some(b) = &args.ballast {
         check(b == "carveout", "--ballast accepts only `carveout`")?;

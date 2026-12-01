@@ -2368,7 +2368,7 @@ mod halo_pm_window {
             HaloGpuState {
                 device_id: self.device_id,
                 key: self.railgun_device_key(),
-                exact_gfx1151: self.arch == "gfx1151" && self.arch_caps.is_gfx1151(),
+                exact_gfx1151: self.arch_caps.is_gfx1151(),
                 recording: self.replay.is_recording() || self.replay.is_g0_observing(),
                 capturing,
                 plan_mode: self.plan_mode_active(),

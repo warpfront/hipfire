@@ -6595,7 +6595,7 @@ pub fn entries(arch: &str, extra_flags: &str) -> Result<Vec<KernelEntry>, Regist
             ]
         );
     }
-    if matches!(arch, "gfx1100" | "gfx1151") {
+    if crate::owned_subst::OwnedArch::from_name(arch).is_some() {
         // Inkling-2-Mini exact-gfx1100 / exact-gfx1151 plain-AR decode body (frozen eager step) and the
         // owned whole-step programs' hipcc nodes: each row is the module/source const the launcher passes
         // to `ensure_kernel`, with every kernel the source defines; the recipe is the one `entry` derives

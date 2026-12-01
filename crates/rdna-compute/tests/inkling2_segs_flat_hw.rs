@@ -110,15 +110,8 @@ fn activations(g: &mut Lcg, class: usize, k: usize) -> Vec<f32> {
         .map(|_| match class {
             0 => g.unit(),
             1 => g.unit() * 2f32.powi((g.next() % 40) as i32 - 20),
-            2 => [
-                65504.0f32,
-                -65504.0,
-                1.0e-39,
-                -1.0e-39,
-                0.0,
-                -0.0,
-                3.0e38,
-            ][(g.next() % 7) as usize],
+            2 => [65504.0f32, -65504.0, 1.0e-39, -1.0e-39, 0.0, -0.0, 3.0e38]
+                [(g.next() % 7) as usize],
             _ => {
                 if g.next() % 211 == 0 {
                     [f32::NAN, f32::INFINITY, f32::NEG_INFINITY][(g.next() % 3) as usize]
@@ -292,7 +285,9 @@ fn plants(gpu: &mut Gpu, tables: &Arc<OwnedTables>, g: &mut Lcg) -> usize {
     let n = segs.len();
     let order: Vec<usize> = (0..n).collect();
     let id: Vec<usize> = (0..n).collect();
-    let read = |gpu: &Gpu, segs: &[Seg]| -> Vec<Vec<u8>> { segs.iter().map(|s| dtoh(gpu, &s.y)).collect() };
+    let read = |gpu: &Gpu, segs: &[Seg]| -> Vec<Vec<u8>> {
+        segs.iter().map(|s| dtoh(gpu, &s.y)).collect()
+    };
     repoison(gpu, &segs, 7);
     launch(gpu, tables, false, &segs, &order, &id, REAL_K);
     let reference = read(gpu, &segs);
@@ -346,7 +341,14 @@ fn segs_flat_is_bitwise_the_incumbent_gfx1151() {
     for wc in 0..CLASSES {
         for xc in 0..CLASSES {
             let segs = make_segs(&mut gpu, &mut g, &REAL_ROWS, REAL_K, wc, xc);
-            run_case(&mut gpu, &tables, &mut st, &format!("real w{wc} x{xc}"), &segs, REAL_K);
+            run_case(
+                &mut gpu,
+                &tables,
+                &mut st,
+                &format!("real w{wc} x{xc}"),
+                &segs,
+                REAL_K,
+            );
         }
     }
     // Prefixes of the five segments and other K.
@@ -359,7 +361,14 @@ fn segs_flat_is_bitwise_the_incumbent_gfx1151() {
     // Ragged rows: odd counts and a single row (the second row of a block is masked).
     for rows in [[1usize, 3, 5, 7, 2049], [3071, 1, 1023, 383, 3]] {
         let segs = make_segs(&mut gpu, &mut g, &rows, REAL_K, 0, 1);
-        run_case(&mut gpu, &tables, &mut st, &format!("ragged {rows:?}"), &segs, REAL_K);
+        run_case(
+            &mut gpu,
+            &tables,
+            &mut st,
+            &format!("ragged {rows:?}"),
+            &segs,
+            REAL_K,
+        );
     }
     let caught = plants(&mut gpu, &tables, &mut g);
     println!(
@@ -439,7 +448,12 @@ fn segs_flat_launch_carries_the_incumbent_kernarg_gfx1151() {
     assert_eq!(own[0].kernarg.len(), 240, "228 B ABI padded to 16");
     println!(
         "SEGS-FLAT RECORD grid {:?} block {:?} lds {} kernarg {} B equal, symbols {} vs {}",
-        own[0].grid, own[0].block, own[0].lds, own[0].kernarg.len(), inc[0].symbol, own[0].symbol
+        own[0].grid,
+        own[0].block,
+        own[0].lds,
+        own[0].kernarg.len(),
+        inc[0].symbol,
+        own[0].symbol
     );
 }
 

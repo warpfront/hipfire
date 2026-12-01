@@ -1168,12 +1168,10 @@ mod tests {
         // The seam, and the two hipcc symbols of the split pair (one module, one source: the exact
         // object the XTX program loads, built for gfx1151 by the Halo toolchain).
         assert!(OwnedSubstSet::HALO.contains(Subst::RouteRow));
-        assert!(OwnedArch::admit_scope(
-            Some(OwnedArch::Gfx1151),
-            "gfx1151",
-            OwnedSubstSet::HALO
-        )
-        .is_ok());
+        assert!(
+            OwnedArch::admit_scope(Some(OwnedArch::Gfx1151), "gfx1151", OwnedSubstSet::HALO)
+                .is_ok()
+        );
         let pair: Vec<&str> = HALO_HIPCC_OBJECTS
             .iter()
             .filter(|o| o.module == INKLING2_FUSE_ROW_ROUTE_OWN_MODULE)
@@ -1196,12 +1194,10 @@ mod tests {
         assert!(!OwnedArch::Gfx1151.is_owned_object("inkling2_fz_route_row_f32", None));
         // The XTX set still carries the pair and is refused on Halo.
         assert!(OwnedSubstSet::M4B.contains(Subst::RouteRow));
-        assert!(OwnedArch::admit_scope(
-            Some(OwnedArch::Gfx1151),
-            "gfx1151",
-            OwnedSubstSet::M4B
-        )
-        .is_err());
+        assert!(
+            OwnedArch::admit_scope(Some(OwnedArch::Gfx1151), "gfx1151", OwnedSubstSet::M4B)
+                .is_err()
+        );
     }
 
     #[test]

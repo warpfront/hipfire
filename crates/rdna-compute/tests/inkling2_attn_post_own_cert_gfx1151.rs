@@ -32,10 +32,11 @@ const OBJECT_SHA256: &str = "c25c83f519e7bc0747ca9167a7f7a905bd124cdf9315f39cb8d
 fn the_halo_scope_registers_and_substitutes_the_post_seam() {
     assert!(OwnedSubstSet::HALO.contains(Subst::AttnPost));
     assert_eq!(OwnedArch::Gfx1151.substs(), OwnedSubstSet::HALO);
-    assert!(HALO_HIPCC_OBJECTS.iter().any(|h| h.symbol
-        == INKLING2_FZ_ATTN_POST_DECODE_OWN
-        && h.module == INKLING2_FUSE_POST_OWN_MODULE
-        && h.src == INKLING2_FUSE_POST_OWN_HIP_SRC));
+    assert!(HALO_HIPCC_OBJECTS
+        .iter()
+        .any(|h| h.symbol == INKLING2_FZ_ATTN_POST_DECODE_OWN
+            && h.module == INKLING2_FUSE_POST_OWN_MODULE
+            && h.src == INKLING2_FUSE_POST_OWN_HIP_SRC));
     assert!(is_halo_owned_object(INKLING2_FZ_ATTN_POST_DECODE_OWN, None));
     assert!(!is_halo_owned_object(INKLING2_FZ_ATTN_POST_DECODE, None));
 }

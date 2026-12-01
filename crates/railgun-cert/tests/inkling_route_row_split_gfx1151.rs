@@ -141,8 +141,5 @@ fn the_fused_incumbent_stays_unknown() {
     assert_eq!(k.kernarg_size, 400);
     assert!(k.sealed_tables.is_empty());
     assert_eq!(k.unresolved.len(), 2);
-    assert!(k
-        .unresolved
-        .iter()
-        .all(|u| u.rule == "base-memory-derived"));
+    assert!(k.unresolved.iter().all(|u| u.rule == "base-memory-derived"));
 }
