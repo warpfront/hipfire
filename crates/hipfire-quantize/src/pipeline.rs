@@ -2551,7 +2551,7 @@ pub(crate) fn run() {
                 "affine"
             },
             if (inkling2_mq5 || inkling2_mq3) && !inkling2_base {
-                " (retained qt44 unembed)"
+                " (BELOW-WIDTH HEAD: the keeper census refuses this at write — use --tier base)"
             } else {
                 ""
             }
