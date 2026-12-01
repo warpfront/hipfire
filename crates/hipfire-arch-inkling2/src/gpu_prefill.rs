@@ -69,7 +69,7 @@ use hipfire_dispatch::families::gemv::WeightRef;
 use hipfire_dispatch::families::moe::{grouped_moe_m_total_bound, MOE_GROUPED_BLOCK_M};
 use hipfire_dispatch::pipeline::{
     grouped_qt44_gemm_prepared, grouped_qt44_gemm_tier, grouped_qt48_gemm_tier,
-    run_uniform_moe_down_expanded, GroupedQt44Tables, PrefillActTier,
+    grouped_qt49_gemm_tier, run_uniform_moe_down_expanded, GroupedQt44Tables, PrefillActTier,
 };
 use hipfire_dispatch::types::KernelKey;
 use hipfire_runtime::llama::{weight_gemm, weight_gemv, weight_gemv_prerotated, WeightTensor};
@@ -105,6 +105,18 @@ pub use window::{
 // shortcut: unmeasured kernel + safe-default selector, remove the gate when the node sweep re-pins entries and the KLD re-pin lands.
 static QT48_GROUPED_OPT_IN: LazyLock<bool> =
     LazyLock::new(|| std::env::var("HIPFIRE_INKLING2_QT48_GROUPED").as_deref() == Ok("1"));
+
+/// Whether the UNMEASURED qt49 grouped A8 core takes the expert stage
+/// (`HIPFIRE_INKLING2_QT49_GROUPED=1`, default off). Same contract as the
+/// qt48 twin: the kernel, its entry selector and the admission have no
+/// on-hardware proof yet; the default keeps the F16-control slow rung
+/// byte-identical, and the opt-in is a bench-only lever for the GPU owner
+/// (never enable in a served receipt). The F16-control route regimen is
+/// unchanged under the opt-in (routes stay F16/F16; only the expert GEMM at
+/// the end of the F32-producer path switches to the A8 core).
+// shortcut: unmeasured kernel + safe-default selector, remove the gate when the node sweep re-pins entries and the KLD re-pin lands.
+static QT49_GROUPED_OPT_IN: LazyLock<bool> =
+    LazyLock::new(|| std::env::var("HIPFIRE_INKLING2_QT49_GROUPED").as_deref() == Ok("1"));
 
 /// Renormalization epsilon of the sigmoid + bias router.
 const INKLING2_ROUTE_EPS: f32 = 1e-20;
@@ -3725,17 +3737,24 @@ fn experts_rows(
     // The D5/D6 slow rungs have no grouped/indexed kernel at their width:
     // the expert stage runs the row-exact structure with per-slot GEMVs
     // (`expanded_gemv_qt` switches on the uploaded width), in blocked and
-    // row-exact modes alike. The UNMEASURED qt48 exception: under
+    // row-exact modes alike. The UNMEASURED qt48/qt49 exceptions: under
     // `HIPFIRE_INKLING2_QT48_GROUPED=1` a symmetric-AWQ qt48 body on gfx1201
-    // runs the grouped A8 core at the end of the F32-producer path (the fused
+    // runs the grouped A8 core at the end of the F32-producer path, and under
+    // `HIPFIRE_INKLING2_QT49_GROUPED=1` a symmetric-AWQ qt49 body on gfx1201
+    // does the same at its own width (the fused
     // producer arms stay unreachable: routes stay F16/F16, so the qt44-only
-    // prepared path can never see 168 B groups).
+    // prepared path can never see 168/104 B groups).
     let slow_body = layer.experts.first().is_some_and(|x| {
         x.gate_up.gpu_dtype == DType::MQ5G256V2 || x.gate_up.gpu_dtype == DType::MQ3G256V2
     });
     let qt48_grouped = *QT48_GROUPED_OPT_IN
         && layer.experts.first().is_some_and(|x| {
             x.gate_up.gpu_dtype == DType::MQ5G256V2 && x.gate_up.awq_scale.is_some()
+        })
+        && gpu.arch_caps.is_gfx1201();
+    let qt49_grouped = *QT49_GROUPED_OPT_IN
+        && layer.experts.first().is_some_and(|x| {
+            x.gate_up.gpu_dtype == DType::MQ3G256V2 && x.gate_up.awq_scale.is_some()
         })
         && gpu.arch_caps.is_gfx1201();
     let route_row = n == 1
@@ -3843,7 +3862,7 @@ fn experts_rows(
         gate_beta: cfg.situ_beta,
         value_beta: cfg.situ_linear_beta,
     };
-    match c.mode.grouped && (!slow_body || qt48_grouped) {
+    match c.mode.grouped && (!slow_body || qt48_grouped || qt49_grouped) {
         false => {
             let x_rot = x_rot.ok_or("inkling2 prefill: no slot producer")?;
             let gu = ar.f32(gpu, slots * 2 * inter, "xts_gate_up")?;
@@ -4057,10 +4076,23 @@ fn experts_rows(
                     )?;
                     // The opt-in only re-routes this F32-producer arm (the
                     // fused/i8-prepared `None` arm needs A8 routes, which the
-                    // F16-control regimen never resolves for qt48, so the
-                    // qt44-only prepared path can never see 168 B groups).
+                    // F16-control regimen never resolves for qt48/qt49, so the
+                    // qt44-only prepared path can never see 168/104 B groups).
                     if qt48_grouped {
                         grouped_qt48_gemm_tier(
+                            gpu,
+                            PrefillActTier::A8,
+                            &gu_tables,
+                            ar.get(x_rot),
+                            ar.get(y_gu),
+                            2 * inter,
+                            e,
+                            1,
+                            m_total,
+                            slots,
+                        )
+                    } else if qt49_grouped {
+                        grouped_qt49_gemm_tier(
                             gpu,
                             PrefillActTier::A8,
                             &gu_tables,
@@ -4217,10 +4249,23 @@ fn experts_rows(
                     gpu.scratch
                         .invalidate_x_caches_for(ar.get(rot).buf.as_ptr());
                     // Same opt-in as gate_up above: the fused `None` arm needs
-                    // A8 routes (unreachable for qt48), so only this F32 arm
+                    // A8 routes (unreachable for qt48/qt49), so only this F32 arm
                     // re-routes.
                     if qt48_grouped {
                         grouped_qt48_gemm_tier(
+                            gpu,
+                            PrefillActTier::A8,
+                            &dn_tables,
+                            ar.get(rot),
+                            ar.get(y_dn),
+                            e,
+                            phys,
+                            1,
+                            m_total,
+                            slots,
+                        )
+                    } else if qt49_grouped {
+                        grouped_qt49_gemm_tier(
                             gpu,
                             PrefillActTier::A8,
                             &dn_tables,

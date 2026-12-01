@@ -8531,6 +8531,77 @@ pub fn grouped_qt48_gemm_tier(
     )
 }
 
+/// The qt49 (104 B, symmetric mid-4 grid) twin of
+/// [`grouped_qt48_gemm_prepared`]: same tables layout (width-free per the D6
+/// design), same `block_i8_128` sidecar. Only the A8 tier has a grouped core
+/// (`moe_grouped_qt49_a8`); every other tier is refused fail-closed until its
+/// width-derived core lands with on-hardware proof (F16 included: no qt49
+/// weight-only grouped core exists, the caller keeps the slow path).
+#[allow(clippy::too_many_arguments)]
+pub fn grouped_qt49_gemm_prepared(
+    gpu: &mut Gpu,
+    tier: PrefillActTier,
+    t: &GroupedQt44Tables<'_>,
+    xq: *mut std::ffi::c_void,
+    y_grouped: &GpuTensor,
+    m: usize,
+    k: usize,
+    x_row_div: usize,
+    m_total: usize,
+    x_src_rows: usize,
+) -> Result<(), DispatchError> {
+    use rdna_compute::moe_grouped_qt49_a8 as g49;
+    match tier {
+        PrefillActTier::A8 => {
+            let (nt, rf) = g49::select_entry(m_total, m);
+            hip!(gpu.gemm_mq3g256v2_moe_grouped_a8_sym(
+                t.expert_weight_ptrs,
+                t.expert_tile_ids,
+                t.expert_offsets,
+                t.sorted_slot_index,
+                xq,
+                y_grouped,
+                m,
+                k,
+                x_row_div,
+                m_total,
+                x_src_rows,
+                nt,
+                rf,
+            ))
+        }
+        PrefillActTier::A4 | PrefillActTier::Fp8 | PrefillActTier::F16 => {
+            Err(grouped_refusal("grouped-qt49-non-a8-tier", ""))
+        }
+    }
+}
+
+/// [`grouped_qt44_gemm_tier`] for a qt49 body: quantize the F32 rows into the
+/// shared MMQ sidecar, then [`grouped_qt49_gemm_prepared`]. The opt-in arm's
+/// counterpart of the `Some(x_rot)` path (the fused/i8-prepared arm needs A8
+/// routes, which the F16-control regimen never resolves for qt49).
+#[allow(clippy::too_many_arguments)]
+pub fn grouped_qt49_gemm_tier(
+    gpu: &mut Gpu,
+    tier: PrefillActTier,
+    t: &GroupedQt44Tables<'_>,
+    x: &GpuTensor,
+    y_grouped: &GpuTensor,
+    m: usize,
+    k: usize,
+    x_row_div: usize,
+    m_total: usize,
+    x_src_rows: usize,
+) -> Result<(), DispatchError> {
+    if tier != PrefillActTier::A8 {
+        return Err(grouped_refusal("grouped-qt49-non-a8-tier", ""));
+    }
+    let xq = grouped_sym_quantize(gpu, tier, x, x_src_rows, k)?;
+    grouped_qt49_gemm_prepared(
+        gpu, tier, t, xq, y_grouped, m, k, x_row_div, m_total, x_src_rows,
+    )
+}
+
 /// Execute one grouped MoE layer: FP32 router linear and device-resident
 /// top-k, shared rotated input basis, routed experts on the indexed or the
 /// grouped core, the optional ungated shared expert, and the policy combine.
