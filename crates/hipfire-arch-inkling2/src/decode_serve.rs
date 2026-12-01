@@ -1037,8 +1037,9 @@ pub fn admit_row(bundle: &Inkling2Bundle, gpu: &Gpu) -> Result<(), String> {
     // `XtsRouteCapability::qt49_decode_core_admitted`); the qt48 DECODE serve
     // (retained/graph) is admitted on exact gfx1100 only (D1: M1 oracle +
     // served decode A/B + eyeballed battery+chain,
-    // `XtsRouteCapability::qt48_decode_core_admitted`; the fast grouped
-    // PREFILL stays opt-in until its own harness lands). Non-gfx1100 qt48
+    // `XtsRouteCapability::qt48_decode_core_admitted`); the qt48 fast grouped
+    // prefill is admitted separately (D1: KLD + served TTFT proven,
+    // `XtsRouteCapability::qt48_prefill_core_admitted`). Non-gfx1100 qt48
     // and non-gfx1100 qt49 stay on this refusal.
     let slow_body = bundle
         .gpu_weights
