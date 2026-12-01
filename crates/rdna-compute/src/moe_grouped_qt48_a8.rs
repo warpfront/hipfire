@@ -226,4 +226,22 @@ mod tests {
         assert_eq!(unpack5(b), expect);
         assert_eq!(v.map(|u| u as i32 - 16), expect);
     }
+
+    /// Arch gate + safe-default entry (no node sweep has run: the sweep needs
+    /// a gfx1201 card, and the qt44 4096/12288-row constants must NOT be
+    /// reused — 168 B groups change the weight-stream balance point). Every
+    /// width takes the safe `(2, 1)` until the on-hardware sweep re-pins the
+    /// thresholds; any other arch refuses before any kernel is touched.
+    #[test]
+    fn qt48_grouped_gate_and_default_entry() {
+        use super::{select_entry, supported, symbol, ENTRIES};
+        assert!(supported("gfx1201"));
+        for arch in ["gfx1100", "gfx1151", "gfx1101", "gfx1200", "gfx942"] {
+            assert!(!supported(arch), "{arch} must not admit the qt48 core");
+        }
+        assert!(ENTRIES.iter().all(|&(nt, rf)| symbol(nt, rf).is_some()));
+        for (m_total, m) in [(16, 64), (128, 2304), (4096, 2304), (12288, 2304)] {
+            assert_eq!(select_entry(m_total, m), (2, 1), "m_total {m_total}, m {m}");
+        }
+    }
 }
