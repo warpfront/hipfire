@@ -1658,7 +1658,7 @@ pub(crate) mod xts_tests {
 
     /// `build_qt` at qt48 with the D5 `xt` IO rule (symmetric embed,
     /// retained qt44 unembed).
-    fn build_mq5_xt(cfg: &Inkling2Config) -> HashMap<String, RawTensor> {
+    pub(crate) fn build_mq5_xt(cfg: &Inkling2Config) -> HashMap<String, RawTensor> {
         let mut map = build_qt(cfg, QT_MQ5G256V2, false);
         put(
             &mut map,

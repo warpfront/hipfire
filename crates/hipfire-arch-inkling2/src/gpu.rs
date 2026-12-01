@@ -785,9 +785,13 @@ impl EmbedPacked {
         Ok(())
     }
 
-    /// Packed bytes of one qt44 row (`cols / 256` groups of 136 bytes).
+    /// Packed bytes of one body-width row (`cols / 256` groups of 136/168 bytes).
     pub fn row_bytes(&self) -> usize {
-        self.cols / 256 * 136
+        let group_bytes = match self.quant_type {
+            48 => 168usize,
+            _ => 136usize,
+        };
+        self.cols / 256 * group_bytes
     }
 
     /// Copy one token's packed row into `dst` (exactly [`Self::row_bytes`]
@@ -3159,7 +3163,7 @@ mod tests {
 #[cfg(test)]
 mod xts_gpu_tests {
     use super::*;
-    use crate::weights::xts_tests::{build, f16_vec, put, sym_qt44, tiny_cfg, weights_with};
+    use crate::weights::xts_tests::{build, build_mq5_xt, build_qt, f16_vec, put, sym_qt44, sym_qt48, tiny_cfg, weights_with};
     use crate::weights::{certify_xts, AWQ_SIDECAR_SUFFIX, XtsTier};
 
     fn inputs(arch: &str) -> XtsRouteInputs {
@@ -3429,6 +3433,19 @@ mod xts_gpu_tests {
         stage_matches_cpu(tiny_cfg());
     }
 
+    /// The qt48 slow rung runs the same stage through the per-slot loop:
+    /// identical contract, same CPU reference (the dequantizer is width
+    /// generic), exercising the AWQ divide, SiTU, down divide, rotate and
+    /// the -1-slot zero rows on 168 B groups.
+    #[test]
+    #[ignore = "needs a GPU"]
+    fn xts_expert_stage_matches_cpu_f32_reference_qt48_hw() {
+        use crate::config::Mq4Layout;
+        let mut cfg = tiny_cfg();
+        cfg.mq4_layout = Mq4Layout::Qt48PaddedAwqV1;
+        stage_matches_cpu_qt(cfg, XtsTier::Xt);
+    }
+
     /// Production widths: hidden 2304 (gate_up K), SiTU 1152 -> physical 1280 (down K).
     #[test]
     #[ignore = "needs a GPU"]
@@ -3441,10 +3458,20 @@ mod xts_gpu_tests {
     }
 
     fn stage_matches_cpu(cfg: Inkling2Config) {
-        let mut map = build(&cfg);
+        stage_matches_cpu_qt(cfg, XtsTier::Xt);
+    }
+
+    fn stage_matches_cpu_qt(cfg: Inkling2Config, tier: XtsTier) {
+        let mut map = match cfg.mq4_layout {
+            crate::config::Mq4Layout::Qt48PaddedAwqV1 if tier == XtsTier::Xt => {
+                build_mq5_xt(&cfg)
+            }
+            crate::config::Mq4Layout::Qt48PaddedAwqV1 => build_qt(&cfg, 48, false),
+            _ => build(&cfg),
+        };
         vary_expert_sidecars(&mut map, cfg.inter);
-        let cert = certify_xts(&map, &cfg, XtsTier::Xt).unwrap();
-        let w = weights_with(map, Some(cert));
+        let cert = certify_xts(&map, &cfg, tier).unwrap();
+        let w = weights_with(map, Some(cert.clone()));
         let e = cfg.n_embd;
         let inter = cfg.inter;
         let mut gpu = Gpu::init().expect("GPU required");
@@ -3452,7 +3479,8 @@ mod xts_gpu_tests {
         let mut tx = LoadTx::new(&mut gpu);
         let (mut bytes, mut nt) = (0u64, 0usize);
         let (slots, tabs) =
-            xts_upload_layer(&mut tx, &w, &cfg, 0, 44, &mut bytes, &mut nt).expect("xts upload");
+            xts_upload_layer(&mut tx, &w, &cfg, 0, cert.body_qt, &mut bytes, &mut nt)
+                .expect("xts upload");
         let mut weights_held = Vec::new();
         for (g, d) in slots {
             weights_held.push(tx.take_weight(g).unwrap());
@@ -3684,6 +3712,104 @@ mod xts_gpu_tests {
         );
         router.free_all(&mut gpu);
         let _ = gpu.free_tensor(ry);
+        let _ = gpu.free_tensor(xt);
+    }
+
+    /// qt48 slow rung: the dense weight + sidecar through the GEMV (scalar
+    /// path) and the batched GEMM (blocked prefill `linear_rot` path) equal
+    /// the CPU `deq(W) / S` matvec. Gates the exact kernels the F16-control
+    /// route executes — including the newly selected batched key.
+    #[test]
+    #[ignore = "needs a GPU"]
+    fn xts_dense_awq_qt48_gemv_and_batched_gemm_match_cpu_hw() {
+        use hipfire_runtime::llama::{weight_gemm, weight_gemv};
+        let (m, k) = (128usize, 2304usize);
+        let name = "model.llm.layers.0.attn.wk_dv.weight";
+        let w_bytes = sym_qt48(m, k, 5);
+        let s: Vec<f32> = (0..k).map(|i| 0.5 + (i % 9) as f32 * 0.375).collect();
+        let mut map = std::collections::HashMap::new();
+        put(&mut map, name, 48, &[m, k], w_bytes.clone());
+        put(
+            &mut map,
+            &crate::weights::awq_sidecar_name(name),
+            1,
+            &[k],
+            f16_vec(&s),
+        );
+        let w = weights_with(map, None);
+        let mut gpu = Gpu::init().expect("GPU required");
+
+        let mut x_state = 0x9e37_79b9u32;
+        let mut rnd = move || {
+            x_state = x_state.wrapping_mul(1664525).wrapping_add(1013904223);
+            (x_state >> 8) as f32 / (1u32 << 23) as f32 - 1.0
+        };
+        let batch = 4usize;
+        let x: Vec<f32> = (0..batch * k).map(|_| rnd()).collect();
+        let xt = gpu.upload_f32(&x, &[batch, k]).unwrap();
+
+        let mut tx = LoadTx::new(&mut gpu);
+        let t = raw(&w, name).unwrap();
+        let (wt, _) = wt_from_raw(&mut gpu, name, 48, &t.data, m, k).unwrap();
+        assert_eq!(wt.gpu_dtype, DType::MQ5G256V2);
+        let slot = tx.hold_weight(wt);
+        let (mut b, mut n) = (0u64, 0usize);
+        xts_attach_awq(&mut tx, &w, slot, name, k, &mut b, &mut n).unwrap();
+        let wt = tx.take_weight(slot).unwrap();
+        tx.commit();
+        let base = hipfire_runtime::weight_backend::dequantize_weight_to_f32(48, &w_bytes, m * k);
+        assert!(base.iter().all(|v| v.is_finite()), "fixture dequant must be finite");
+        let want: Vec<f32> = (0..batch)
+            .flat_map(|r| {
+                (0..m)
+                    .map(|rr| {
+                        (0..k).map(|c| base[rr * k + c] / s[c] * x[r * k + c]).sum()
+                    })
+                    .collect::<Vec<f32>>()
+            })
+            .collect();
+        let peak = want.iter().fold(0.0f32, |a, v| a.max(v.abs()));
+        // Batched GEMM first (the blocked path): one call over all rows.
+        let yb = gpu.alloc_tensor(&[batch, m], DType::F32).unwrap();
+        weight_gemm(&mut gpu, &wt, &xt, &yb, batch).unwrap();
+        let got_b = gpu.download_f32(&yb).unwrap();
+        let worst_b = got_b
+            .iter()
+            .zip(&want)
+            .fold(0.0f32, |a, (g, r)| a.max((g - r).abs()));
+        eprintln!("dense qt48 awq gemm x{batch}: worst {worst_b} peak {peak}");
+        assert!(
+            peak > 0.0 && worst_b <= 2e-3 * peak,
+            "awq gemm: worst {worst_b} peak {peak}"
+        );
+        assert!(
+            got_b.iter().all(|v| v.is_finite()),
+            "batched qt48 output must be finite"
+        );
+        // Then the GEMV row by row (the scalar path).
+        let mut worst = 0.0f32;
+        for r in 0..batch {
+            let xr = gpu.upload_f32(&x[r * k..(r + 1) * k], &[k]).unwrap();
+            let yr = gpu.alloc_tensor(&[m], DType::F32).unwrap();
+            weight_gemv(&mut gpu, &wt, &xr, &yr).unwrap();
+            let got = gpu.download_f32(&yr).unwrap();
+            assert!(
+                got.iter().all(|v| v.is_finite()),
+                "row {r}: qt48 gemv output must be finite"
+            );
+            for (g, wv) in got.iter().zip(&want[r * m..(r + 1) * m]) {
+                worst = worst.max((g - wv).abs());
+            }
+            let _ = gpu.free_tensor(xr);
+            let _ = gpu.free_tensor(yr);
+        }
+        eprintln!("dense qt48 awq gemv: worst {worst} peak {peak}");
+        assert!(
+            peak > 0.0 && worst <= 2e-3 * peak,
+            "awq gemv: worst {worst} peak {peak}"
+        );
+        wt.free_all(&mut gpu);
+        let _ = gpu.free_tensor(yb);
         let _ = gpu.free_tensor(xt);
     }
 }
