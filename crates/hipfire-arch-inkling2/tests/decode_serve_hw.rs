@@ -91,9 +91,6 @@ fn init_gpu_pm4() -> Gpu {
 }
 
 fn init_gpu_any() -> Gpu {
-    // The lab owned route's registry (the ledger's provenance) must record from before the first allocation.
-    #[cfg(feature = "lab")]
-    hipfire_arch_inkling2::decode_serve::lab_owned_prelude();
     for var in ["HIPFIRE_GRAPH", "HIPFIRE_AR_GRAPH"] {
         assert_ne!(
             std::env::var(var).as_deref(),
@@ -102,6 +99,14 @@ fn init_gpu_any() -> Gpu {
         );
     }
     let gpu = Gpu::init().expect("gpu");
+    // The owned decode default's registry records from before the first model allocation (the carrier does the
+    // same at load); whether the product default is the owned program on this card decides `owned_on`.
+    hipfire_arch_inkling2::decode_serve::owned_registry_prelude(&gpu).expect("owned prelude");
+    OWNED_ON.store(
+        hipfire_arch_inkling2::decode_serve::owned_default_policy(&gpu.arch_caps)
+            == hipfire_arch_inkling2::OwnedDecodePolicy::TryQualifiedGfx1100,
+        std::sync::atomic::Ordering::SeqCst,
+    );
     assert!(
         gpu.flags.graph_ar && gpu.flags.graph_forward != Some(false),
         "the product default must not be killed: graph_ar {} graph_forward {:?}",
@@ -209,27 +214,22 @@ fn route_name(r: &ServeRoute) -> &'static str {
         ServeRoute::Pm4(Pm4Route::Recorded) => "pm4-record",
         ServeRoute::Pm4(Pm4Route::Warm) => "pm4-warm",
         ServeRoute::Pm4(Pm4Route::Eager(_)) => "pm4-eager",
-        #[cfg(feature = "lab")]
         ServeRoute::Owned => "owned",
         ServeRoute::Eager(EagerReason::Killed) => "eager(killed)",
         ServeRoute::Eager(_) => "eager",
     }
 }
 
-/// M4b S4 (STATUS gate 3): `HIPFIRE_LAB_INKLING2_OWNED=1` (a lab build) puts every load of this process on the
-/// owned whole-step program wherever the PM4 route runs. The PM4 tests then prove the same served-vs-eager
-/// bitwise oracle with the owned program as the executor; what they assert about R's own route evidence
-/// (record / replay) becomes the owned counters instead.
+/// M4b S4 (STATUS gate 3): on exact gfx1100 the owned whole-step program is the product default wherever the
+/// PM4 route runs (`HIPFIRE_INKLING2_OWNED_DECODE=0` asks for R). The PM4 tests then prove the same
+/// served-vs-eager bitwise oracle with the owned program as the executor; what they assert about R's own
+/// route evidence (record / replay) becomes the owned counters instead.
 fn owned_on() -> bool {
-    #[cfg(feature = "lab")]
-    {
-        hipfire_arch_inkling2::decode_serve::lab_owned_requested()
-    }
-    #[cfg(not(feature = "lab"))]
-    {
-        false
-    }
+    OWNED_ON.load(std::sync::atomic::Ordering::SeqCst)
 }
+
+/// Set by `init_gpu_any` from the card's default owned policy.
+static OWNED_ON: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// The owned route's counters of a load (all zero without the lab policy).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
@@ -245,7 +245,6 @@ struct Oc {
 }
 
 fn owned_ctr(b: &Inkling2Bundle) -> Oc {
-    #[cfg(feature = "lab")]
     if let Some(s) = hipfire_arch_inkling2::decode_serve::owned_stats(b) {
         let c = s.counters;
         return Oc {
@@ -273,7 +272,6 @@ fn assert_owned_clean(b: &Inkling2Bundle, what: &str) -> Oc {
         "{what}: owned_steps == g4_admitted_steps == submits == retired == commits: {o:?}"
     );
     assert_eq!(o.fallback, 0, "{what}: no fallback: {o:?}");
-    #[cfg(feature = "lab")]
     {
         let s = hipfire_arch_inkling2::decode_serve::owned_stats(b).expect("owned stats");
         assert!(
@@ -1626,15 +1624,7 @@ fn explicit_pm4_request_on_gfx1151_is_refused_by_name_and_runs_the_graph() {
 
 /// Whether a route is the lab owned program's.
 fn is_owned(r: &ServeRoute) -> bool {
-    #[cfg(feature = "lab")]
-    {
-        matches!(r, ServeRoute::Owned)
-    }
-    #[cfg(not(feature = "lab"))]
-    {
-        let _ = r;
-        false
-    }
+    matches!(r, ServeRoute::Owned)
 }
 
 /// The explicit DSpark route's one-row rows through the serving entry

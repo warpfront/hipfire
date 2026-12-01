@@ -175,6 +175,12 @@ pub trait Carrier: Send + Sync {
         None
     }
 
+    /// Load-start hook, run after the request is admitted and before the load's weight-slab scope opens
+    /// and before the carrier allocates anything on the device. The default does nothing.
+    fn prepare_load(&self, _gpu: &rdna_compute::Gpu) -> Result<(), String> {
+        Ok(())
+    }
+
     /// Read-only, per-carrier request-option refusal before GPU allocation.
     /// The default leaves other architectures' option behavior unchanged.
     fn admit_options(
@@ -4615,11 +4621,14 @@ pub fn load_admitted_with_gemma4_drafter(
         batch_request,
         ep_ar_wire,
     };
-    // Lab owned route (`HIPFIRE_LAB_INKLING2_OWNED=1`): the allocation registry must be recording before this
-    // load's first allocation, and it turns weight-slab packing off for the scope opened just below. A no-op
-    // without the request.
-    #[cfg(feature = "lab")]
-    hipfire_arch_inkling2::decode_serve::lab_owned_prelude();
+    // Carrier load-start hook (Inkling-2: the owned decode default's allocation registry; it leaves weight-slab
+    // packing on for the scope opened just below).
+    if let Err(error) = carrier.prepare_load(ctx.gpu) {
+        return Err(match ctx.gpu.abort_route_kernel_load() {
+            Ok(()) => error,
+            Err(e) => format!("{error}; kernel compile cleanup also failed: {e}"),
+        });
+    }
     // Weight uploads of this load are packed into slabs per
     // `HIPFIRE_WEIGHT_SLAB`, else the carrier's default (a no-op when off); the
     // scope closes — sealing every slab — whether or not the carrier succeeds.

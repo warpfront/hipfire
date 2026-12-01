@@ -57,17 +57,23 @@ pub fn set_corpus_dir(dir: impl Into<PathBuf>) {
 
 /// Lab: `HIPFIRE_LAB_INKLING2_OWNED_CORPUS` names the corpus directory for a process whose launcher (the daemon,
 /// `inkling_kld`) cannot call [`set_corpus_dir`]; read after the explicit setting, before the installed pack's.
+/// Product builds read only the explicit setting and the installed pack.
 fn corpus_dir(gpu: &Gpu) -> Option<PathBuf> {
-    CORPUS_DIR
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .clone()
-        .or_else(|| {
-            hipfire_config::developer_var_os("HIPFIRE_LAB_INKLING2_OWNED_CORPUS")
-                .filter(|v| !v.is_empty())
-                .map(PathBuf::from)
-        })
-        .or_else(|| gpu.railgun_pack_corpus_dir())
+    let explicit = CORPUS_DIR.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    #[cfg(feature = "lab")]
+    let explicit = explicit.or_else(|| {
+        hipfire_config::developer_var_os("HIPFIRE_LAB_INKLING2_OWNED_CORPUS")
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from)
+    });
+    explicit.or_else(|| gpu.railgun_pack_corpus_dir())
+}
+
+/// Whether a receipt corpus resolves for this process (an `index.json` in the explicitly set, lab-named or
+/// installed-pack-adjacent directory). Without one every owned load declines, so the owned default does not
+/// turn the allocation registry on.
+pub fn corpus_available(gpu: &Gpu) -> bool {
+    corpus_dir(gpu).is_some_and(|d| d.join("index.json").is_file())
 }
 
 fn hex(b: &[u8]) -> String {

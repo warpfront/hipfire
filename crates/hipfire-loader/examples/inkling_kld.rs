@@ -3516,16 +3516,14 @@ fn bench(a: &Args) -> Result<(), String> {
 /// `(retained-PM4 replays, owned committed steps, owned fallback tokens)` of a load's serving state.
 fn serve_ledger(b: &hipfire_arch_inkling2::Inkling2Bundle) -> (u64, u64, u64) {
     let r = hipfire_arch_inkling2::serve_stats(b).map_or(0, |s| s.counts.pm4_replays);
-    #[cfg(feature = "lab")]
     if let Some(o) = hipfire_arch_inkling2::decode_serve::owned_stats(b) {
         return (r, o.counters.commits, o.counters.fallback_tokens);
     }
     (r, 0, 0)
 }
 
-/// The owned route's whole ledger of a load as JSON (`null` without the lab policy).
+/// The owned route's whole ledger of a load as JSON (`null` while the load is on the incumbent policy).
 fn owned_json(b: &hipfire_arch_inkling2::Inkling2Bundle) -> serde_json::Value {
-    #[cfg(feature = "lab")]
     if let Some(s) = hipfire_arch_inkling2::decode_serve::owned_stats(b) {
         let c = s.counters;
         return serde_json::json!({
@@ -3564,9 +3562,10 @@ fn bench_decode(a: &Args) -> Result<(), String> {
             "--body: expected stock|scalar|frozen|frozen-stream|graph|pm4|pm4-stream|pm4-blob|serve, got {other}"
         )),
     };
-    // `serve`: the served wrapper (`forward_plain_ar_gpu`, what the daemon runs) on the PM4 default; with
-    // `HIPFIRE_LAB_INKLING2_OWNED=1` (lab build) the same wrapper runs the owned whole-step program. Both
-    // arms are this one body, so the comparison is owned vs retained PM4 through the identical entry.
+    // `serve`: the served wrapper (`forward_plain_ar_gpu`, what the daemon runs). On exact gfx1100 that is the
+    // owned whole-step program by default; `HIPFIRE_INKLING2_OWNED_DECODE=0` runs the retained PM4 route
+    // through the same wrapper. Both arms are this one body, so the comparison is owned vs retained PM4
+    // through the identical entry.
     let serve = body == "serve";
     let blocked = body != "scalar";
     let frozen = body == "frozen" || body == "frozen-stream";

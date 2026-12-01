@@ -35,15 +35,15 @@
 //! capacity message naming exactly `N`, the required `INKLING2_CAP_EXPECT`;
 //! it prints `cap: <arch> N1_REFUSAL names N`; exclusive with ADMIT_ONLY).
 //!
-//! Lab layout: with the `lab` feature and `HIPFIRE_LAB_INKLING2_OWNED=1` the
-//! loader's lab prelude runs before `Gpu::init`, so the allocation registry
-//! records from the first allocation (the `cap: allocation registry enabled:`
-//! line says which layout ran); weight-slab packing stays on under the
-//! registry (the pointer tables are standalone allocations), so the card must
-//! admit what the incumbent admits. Without the opt-in the prelude is a no-op
-//! and the incumbent layout runs.
+//! Owned layout: on exact gfx1100 with `HIPFIRE_INKLING2_OWNED_DECODE` unset
+//! and a corpus present, the loader's prelude runs right after `Gpu::init`, so
+//! the allocation registry records from the first model allocation (the
+//! `cap: allocation registry enabled:` line says which layout ran);
+//! weight-slab packing stays on under the registry (the pointer tables are
+//! standalone allocations), so the card must admit what the incumbent admits.
+//! `HIPFIRE_INKLING2_OWNED_DECODE=0` runs the incumbent layout.
 //!
-//! Slab gate (owned arm: lab opt-in plus the corpus env
+//! Slab gate (owned arm: the default policy on exact gfx1100 plus the corpus env
 //! `HIPFIRE_LAB_INKLING2_OWNED_CORPUS`): the pinned lines are `cap: allocation
 //! registry enabled: <bool>`, `cap: slab summary (request max_seq R): T tensors
 //! (P MiB) packed into S slabs (B MiB)` for every upload, `cap: oversized-request
@@ -82,18 +82,18 @@ fn free_mib(gpu: &Gpu) -> usize {
         .unwrap_or(0)
 }
 
-/// `Gpu::init` after the lab owned route's prelude, as the loader runs it: the
-/// allocation registry records from before the first allocation, which turns
-/// weight-slab packing off for this process. A no-op without the lab feature
-/// or without `HIPFIRE_LAB_INKLING2_OWNED=1`. Reports the layout it selected.
+/// `Gpu::init` followed by the owned default's prelude, as the loader runs it:
+/// on exact gfx1100 with the kill switch off and a corpus present the
+/// allocation registry records from before the first model allocation (weight-slab
+/// packing stays on). Reports the layout it selected.
 fn init_gpu() -> Gpu {
-    #[cfg(feature = "lab")]
-    hipfire_arch_inkling2::decode_serve::lab_owned_prelude();
+    let gpu = Gpu::init().expect("gpu");
+    hipfire_arch_inkling2::decode_serve::owned_registry_prelude(&gpu).expect("owned prelude");
     eprintln!(
         "cap: allocation registry enabled: {}",
         hip_bridge::registry::enabled()
     );
-    Gpu::init().expect("gpu")
+    gpu
 }
 
 #[test]
@@ -282,22 +282,11 @@ impl Peaks {
     }
 }
 
-/// Whether the process asked for the lab owned route. Without the `lab`
-/// feature the opt-in cannot take effect, so asking for it is an error rather
-/// than a silent incumbent run.
-fn owned_arm() -> bool {
-    #[cfg(feature = "lab")]
-    {
-        hipfire_arch_inkling2::decode_serve::lab_owned_requested()
-    }
-    #[cfg(not(feature = "lab"))]
-    {
-        assert!(
-            std::env::var("HIPFIRE_LAB_INKLING2_OWNED").as_deref() != Ok("1"),
-            "HIPFIRE_LAB_INKLING2_OWNED=1 needs --features lab"
-        );
-        false
-    }
+/// Whether this card's default decode policy is the owned route (exact gfx1100,
+/// `HIPFIRE_INKLING2_OWNED_DECODE` not `0`).
+fn owned_arm(gpu: &Gpu) -> bool {
+    hipfire_arch_inkling2::decode_serve::owned_default_policy(&gpu.arch_caps)
+        == hipfire_arch_inkling2::OwnedDecodePolicy::TryQualifiedGfx1100
 }
 
 /// The weight-slab scope the loader just closed, as the book's counter delta
@@ -452,7 +441,7 @@ fn admitted_max_full_prompt() {
     let kv = Inkling2KvCodec::from_kv_mode(std::env::var("INKLING2_KV").ok().as_deref())
         .expect("INKLING2_KV");
     let mut gpu = init_gpu();
-    let owned = owned_arm();
+    let owned = owned_arm(&gpu);
     if owned {
         assert!(
             hip_bridge::registry::enabled(),

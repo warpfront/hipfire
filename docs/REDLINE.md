@@ -180,8 +180,22 @@ name and runs the graph. `HIPFIRE_GRAPH=0` / `HIPFIRE_AR_GRAPH=0` force eager on
 every card. Evidence and the oracle commands are in the Inkling-2-Mini row of
 [`VALIDATION.md`](VALIDATION.md).
 
-The lab-only owned gfx1100 decode program (`HIPFIRE_LAB_INKLING2_OWNED=1`, default off, never part of the default above) loads with the allocation registry on. The registry no longer turns weight-slab packing off: the packing override follows the environment latch (and an active plan tape) only, the 96 pointer tables the program seals are standalone exact-size allocations, and admission checks the provenance of every weight parent it reads (registry entry, kind, probed range, a live sealed slab containing the tensor) and re-checks it when an allocation is freed. A failed check routes the whole load to the retained PM4 tape above. Its capacity gate (the `slabcap` row of [`VALIDATION.md`](VALIDATION.md)) requires the same maximum full prompt as the incumbent layout. Nothing in it qualifies gfx1201 or gfx1151.
+On **exact gfx1100** the default one-row step is further replaced by the **owned whole-step program** (M4b): the
+frozen decode body collected under an owned-only, call-scoped substitution set into ONE certified railgun
+program (one retained IB, one blocking publication per token) in place of the retained PM4 tape. A token runs it
+only after the pinned signed G4 table authenticates, the live stack matches the probe stack, every allocation the
+program names has provenance in the allocation registry (enabled before the load's first model allocation, only
+while the owned default is active and a receipt corpus resolves), and the codec and bucket are in the
+approved census. Any refusal routes the whole token to the retained PM4 route above before anything is staged,
+sticky per load or bucket and logged once as `[inkling2] owned decode declined (...)`; the Redline recorder
+refuses every owned object, so the PM4 tape and its IB are unchanged. A failure after a possible submit aborts
+the token (decode health `NeedsReset` or `Quarantined`), never a retry. The decision is made by `ArchCaps`
+(exact gfx1100; gfx1201 and gfx1151 never enable it) and the single switch `HIPFIRE_INKLING2_OWNED_DECODE=0`
+turns the owned default and its registry off together, leaving the retained PM4 route with no registry. Evidence
+is in the owned-decode row of [`VALIDATION.md`](VALIDATION.md).
 
+
+The registry does not turn weight-slab packing off: the packing override follows the environment latch (and an active plan tape) only, the 96 pointer tables the program seals are standalone exact-size allocations, and admission checks the provenance of every weight parent it reads (registry entry, kind, probed range, a live sealed slab containing the tensor) and re-checks it when an allocation is freed. A failed check routes the whole load to the retained PM4 tape above. Its capacity gate (the `slabcap` row of [`VALIDATION.md`](VALIDATION.md)) requires the same maximum full prompt as the incumbent layout. Nothing in it qualifies gfx1201 or gfx1151.
 An attached DSpark drafter (the explicit `--spec mtp` / `--spec dspark` route; the
 only drafter the arch-24 carrier admits) keeps that default through a **tapped
 one-row retained tape**, a separate identity of the same frozen C1 body

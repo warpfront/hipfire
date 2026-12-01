@@ -15,8 +15,8 @@
 //!   (NeedsReset) one reset restores bitwise R rows.
 //! * `m4b_s4_purity` (`S4_POLICY=off|on`): the retained PM4 tape and its IB, normalized (owner + offset), recorded
 //!   with the owned route off, on, and after a refusal.
-//! * `load_unload_cycles` (`S4_CYCLES`, default 6; the arm is the process opt-in alone, `HIPFIRE_LAB_INKLING2_OWNED=1`
-//!   plus the corpus for the owned arm, neither for the kill arm): that many full load -> three decoded tokens -> drop
+//! * `load_unload_cycles` (`S4_CYCLES`, default 6; the arm is the card's default policy: owned on exact gfx1100 with
+//!   the corpus, `HIPFIRE_INKLING2_OWNED_DECODE=0` for the kill arm): that many full load -> three decoded tokens -> drop
 //!   cycles in ONE process, printing `cycles: <i> free_mib <x>` (hipMemGetInfo after the drop and the pool drain; `i`
 //!   is `baseline` before the first load) with the process's device-byte ledger and its own VRAM beside it.
 //!
@@ -821,9 +821,9 @@ fn snap(name: &str, gpu: &Gpu, b: &Inkling2Bundle) -> serde_json::Value {
 #[ignore = "needs the typed-XTS artifact, a receipt corpus and a gfx1100 card"]
 fn m4b_s4_purity() {
     let policy_on = std::env::var("S4_POLICY").as_deref() != Ok("off");
-    // Both arms run with the allocation registry on: it turns weight-slab packing off, so both arms share one
-    // allocation layout and the (owner, offset) normalization compares the owned route alone. (Registry on vs off
-    // is a layout difference, reported separately by the load / RSS deltas of the bench.)
+    // Both arms run with the allocation registry on, so both arms share one allocation layout and the
+    // (owner, offset) normalization compares the owned route alone. (Registry on vs off is a layout difference,
+    // reported separately by the load / RSS deltas of the bench.)
     let (mut gpu, mut b, toks) = setup(true, policy_on);
     let mut out = out_file(&format!(
         "s4-purity-{}-{:?}-{}",
@@ -963,11 +963,12 @@ fn load_unload_cycles() {
         cycles >= 2,
         "S4_CYCLES below 2 cannot tell a one-time cost from a per-load one"
     );
-    // The loader's prelude, as the daemon runs it: with the lab opt-in the allocation registry records from the
-    // first allocation. The decode policy then comes from the same opt-in when the load's serving state is created.
-    hipfire_arch_inkling2::decode_serve::lab_owned_prelude();
-    let owned = hipfire_arch_inkling2::decode_serve::lab_owned_requested();
+    // The loader's prelude, as the daemon runs it: on exact gfx1100 with the kill switch off and a corpus present
+    // the allocation registry records from the first allocation. The owned arm is the card's default policy.
     let mut gpu = gpu(false);
+    hipfire_arch_inkling2::decode_serve::owned_registry_prelude(&gpu).expect("owned prelude");
+    let owned = hipfire_arch_inkling2::decode_serve::owned_default_policy(&gpu.arch_caps)
+        == OwnedDecodePolicy::TryQualifiedGfx1100;
     if owned {
         assert!(
             hip_bridge::registry::enabled(),

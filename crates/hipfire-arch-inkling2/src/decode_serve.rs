@@ -51,10 +51,20 @@
 //! `HIPFIRE_REPLAY_BACKEND` (`hip`, or the refused-by-name `redline`) keeps the
 //! HIP graph exactly as on gfx1100.
 //!
+//! Owned whole-step program (exact gfx1100 only): the default one-row step there is ONE certified railgun
+//! program ([`crate::owned_program`], routed by [`crate::owned_route`], admitted per token by
+//! [`crate::railgun_decode`]) in place of the retained PM4 tape, which stays the fail-closed fallback: every
+//! refusal (a G4 table or live-stack drift, an allocation without registry provenance, an unadmitted codec or
+//! bucket, a prepare error) routes the whole token to the retained PM4 route before anything is staged, sticky
+//! per load or bucket and logged once. The policy is resolved once per load ([`owned_default_policy`]): exact
+//! gfx1100 by `ArchCaps`, and `HIPFIRE_INKLING2_OWNED_DECODE` not `0`. That one switch also gates the
+//! allocation registry ([`owned_registry_prelude`]) the admission rests on; with it set to `0` the load takes
+//! the retained PM4 route with no registry.
+//!
 //! Kill switch: the existing graph switches. `HIPFIRE_GRAPH=0` or
 //! `HIPFIRE_AR_GRAPH=0` (the process-config spelling `experimental.graph.*`)
 //! make every step eager (PM4 included). `HIPFIRE_REPLAY_BACKEND=hip` keeps the
-//! graph. There is no new flag; the default is ON for the admitted row.
+//! graph. The default is ON for the admitted row; the owned program's own switch is described above.
 //!
 //! Failure policy (inherited from the executors): a step refused before
 //! submission returns its error with the state untouched; a PM4 record /
@@ -81,9 +91,9 @@ use crate::decode_replay::{
 use crate::decode_step::ensure_decode_arena;
 use crate::gpu::{DecodeHealth, DecodeHealthError, DOWN_K_PADDED};
 use crate::gpu_prefill::{forward_decode_gpu, forward_decode_gpu_taps, prefill_supported};
-#[cfg(feature = "lab")]
 use crate::owned_route::OwnedStep;
 use hipfire_dispatch::pipeline::PrefillActTier;
+use rdna_compute::arch_caps::ArchCaps;
 use rdna_compute::replay::{ReplayBackendRequest, ReplayState};
 use rdna_compute::{Gpu, GpuTensor};
 
@@ -101,13 +111,15 @@ pub const PM4_DEFAULT_ON: bool = true;
 /// own tape. Plain-AR serving is independent of this switch.
 pub const PM4_TAPPED_DEFAULT_ON: bool = true;
 
-/// The per-load route policy of the owned gfx1100 decode program, installed once at load
-/// ([`install_owned_policy`]). `PM4_DEFAULT_ON` is unchanged; the second variant exists only under `lab`.
+/// The per-load route policy of the owned gfx1100 decode program. Resolved once per load, at its first
+/// served step ([`owned_default_policy`]: `TryQualifiedGfx1100` only on exact gfx1100 with the kill switch
+/// [`OWNED_ENV`] not set to `0`), or installed explicitly by a lab harness ([`install_owned_policy`]).
+/// `PM4_DEFAULT_ON` is unchanged: the owned program is attempted only where the retained PM4 route runs,
+/// and every refusal routes the token to it.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum OwnedDecodePolicy {
     #[default]
     Incumbent,
-    #[cfg(feature = "lab")]
     TryQualifiedGfx1100,
 }
 
@@ -154,8 +166,7 @@ pub enum ServeRoute {
     /// The PM4 executor's own report (warm, record, replay, or its in-executor
     /// eager step after a refused record / prepare).
     Pm4(Pm4Route),
-    /// The lab owned whole-step program: one G4-admitted submit that retired and committed.
-    #[cfg(feature = "lab")]
+    /// The owned whole-step program: one G4-admitted submit that retired and committed.
     Owned,
 }
 
@@ -165,7 +176,6 @@ impl ServeRoute {
         match self {
             Self::Graph(StepRoute::Replay) => DecodeBackend::Graph,
             Self::Pm4(Pm4Route::Replay) => DecodeBackend::Pm4,
-            #[cfg(feature = "lab")]
             Self::Owned => DecodeBackend::Pm4,
             _ => DecodeBackend::Eager,
         }
@@ -272,10 +282,10 @@ pub struct DecodeServe {
     arena_refusal: Option<String>,
     /// The first eager reason / graph arm was reported on stderr.
     announced: bool,
-    /// The per-load owned-route policy, fixed when the serving state is created.
-    policy: OwnedDecodePolicy,
-    /// The owned route's controller and registered objects (lab).
-    #[cfg(feature = "lab")]
+    /// The per-load owned-route policy: `None` until the first served step resolves it (or a lab harness
+    /// installs it), then immutable for the load.
+    policy: Option<OwnedDecodePolicy>,
+    /// The owned route's controller and registered objects.
     owned: owned_glue::OwnedRoute,
     /// Lab: the schedule asks R for these tokens (per-call bypass).
     #[cfg(feature = "lab")]
@@ -298,28 +308,25 @@ impl DecodeServe {
             last: None,
             arena_refusal: None,
             announced: false,
-            policy: env_policy(),
-            #[cfg(feature = "lab")]
+            policy: None,
             owned: owned_glue::OwnedRoute::default(),
             #[cfg(feature = "lab")]
             lab_route_r: false,
         }
     }
 
-    /// The owned route's snapshot (lab).
-    #[cfg(feature = "lab")]
+    /// The owned route's snapshot.
     pub fn owned_stats(&self) -> owned_glue::OwnedStats {
         self.owned.stats()
     }
 
-    /// The load's owned-route policy (immutable per load).
+    /// The load's owned-route policy (immutable per load): `Incumbent` until the first served step resolves it.
     pub fn owned_policy(&self) -> OwnedDecodePolicy {
-        self.policy
+        self.policy.unwrap_or_default()
     }
 
     /// Release both executors (change 7): the owned program (idle: every owned step blocks to retirement;
     /// a quarantined program is retained, never dropped) and the dormant R tape. `false` = unproven.
-    #[cfg(feature = "lab")]
     fn owned_release(&mut self, gpu: &mut Gpu) -> bool {
         let safe = self.owned.release(gpu);
         if !safe {
@@ -329,7 +336,6 @@ impl DecodeServe {
     }
 
     /// One token through the owned route (the PM4-eligible branch of [`Self::step`] only).
-    #[cfg(feature = "lab")]
     fn owned_step(
         &mut self,
         bundle: &mut Inkling2Bundle,
@@ -359,6 +365,7 @@ impl DecodeServe {
         }
         // Lab: the cumulative route ledger after every owned decision (`HIPFIRE_LAB_INKLING2_OWNED_LEDGER=1`),
         // so the daemon's serve log carries the final counters of a battery (STATUS gates 4 and 6).
+        #[cfg(feature = "lab")]
         if owned_ledger_log() {
             let st = self.owned.stats();
             eprintln!(
@@ -420,7 +427,6 @@ impl DecodeServe {
     /// Whether retirement of a PM4 submission could not be proven: the load's
     /// owners must not be freed or reused.
     pub fn quarantined(&self) -> bool {
-        #[cfg(feature = "lab")]
         if self.owned.is_quarantined() {
             return true;
         }
@@ -436,7 +442,6 @@ impl DecodeServe {
     #[must_use]
     pub fn release(&mut self, gpu: &mut Gpu) -> bool {
         let mut safe = true;
-        #[cfg(feature = "lab")]
         if !self.owned_release(gpu) {
             safe = false;
         }
@@ -648,13 +653,20 @@ impl DecodeServe {
                 EagerReason::ArenaRefused(e),
             );
         }
+        let policy = *self
+            .policy
+            .get_or_insert_with(|| owned_default_policy(&gpu.arch_caps));
         #[cfg(feature = "lab")]
+        let lab_route_r = self.lab_route_r;
+        #[cfg(not(feature = "lab"))]
+        let lab_route_r = false;
         if backend == DecodeBackend::Pm4
-            && self.policy == OwnedDecodePolicy::TryQualifiedGfx1100
-            && !self.lab_route_r
+            && policy == OwnedDecodePolicy::TryQualifiedGfx1100
+            && !lab_route_r
         {
             match self.owned_step(bundle, gpu, token_id, pos, logits) {
                 OwnedStep::Committed => {
+                    self.announce("owned whole-step railgun program");
                     self.last = Some(ServeRoute::Owned);
                     return Ok(());
                 }
@@ -986,8 +998,7 @@ pub fn gfx1151_unpinned_eager(gpu: &Gpu) -> Option<EagerReason> {
     ))
 }
 
-/// The lab glue of the owned route: the device host the routing controller drives, and the per-load state.
-#[cfg(feature = "lab")]
+/// The glue of the owned route: the device host the routing controller drives, and the per-load state.
 pub mod owned_glue {
     use super::*;
     use crate::decode_step::{plan_decode_step_with, DecodeStepKey, DecodeStepPlan};
@@ -1162,30 +1173,36 @@ pub mod owned_glue {
         fn admitted(&self, key: &DecodeStepKey) -> Result<(), Declined> {
             // Production admits both KV codecs and every bucket the approved census covers; a lab run may
             // narrow the set (gate-7 negatives). The codec is the load's, so its decline is load-sticky.
-            let set = crate::railgun_decode::lab::admitted_set();
-            if set
-                .codec_f16_only
-                .is_some_and(|f16| f16 != key.recipe.kv_f16)
+            #[cfg(feature = "lab")]
             {
-                return Err(Declined {
-                    scope: DeclineScope::LoadSticky,
-                    reason: DeclineReason::UnadmittedCodec,
-                });
+                let set = crate::railgun_decode::lab::admitted_set();
+                if set
+                    .codec_f16_only
+                    .is_some_and(|f16| f16 != key.recipe.kv_f16)
+                {
+                    return Err(Declined {
+                        scope: DeclineScope::LoadSticky,
+                        reason: DeclineReason::UnadmittedCodec,
+                    });
+                }
+                if set
+                    .buckets
+                    .as_ref()
+                    .is_some_and(|b| !b.contains(&(key.bucket.lo, key.bucket.hi)))
+                {
+                    return Err(Declined {
+                        scope: DeclineScope::BucketSticky,
+                        reason: DeclineReason::UnadmittedBucket,
+                    });
+                }
             }
-            if set
-                .buckets
-                .as_ref()
-                .is_some_and(|b| !b.contains(&(key.bucket.lo, key.bucket.hi)))
-            {
-                return Err(Declined {
-                    scope: DeclineScope::BucketSticky,
-                    reason: DeclineReason::UnadmittedBucket,
-                });
-            }
+            #[cfg(not(feature = "lab"))]
+            let _ = key;
             Ok(())
         }
 
         fn prepare(&mut self, key: &DecodeStepKey) -> HostPrepared<OwnedProgram> {
+            #[cfg(feature = "lab")]
             if crate::railgun_decode::lab::prepare_error() {
                 return decline_bucket("lab-forced owned prepare error".into());
             }
@@ -1302,28 +1319,59 @@ pub mod owned_glue {
     }
 }
 
-/// The lab opt-in environment variable of the owned route: exactly `1` asks for [`OwnedDecodePolicy::TryQualifiedGfx1100`]
-/// on every load of the process (read once; immutable per load). Default off. Anything else is off.
-#[cfg(feature = "lab")]
-pub const LAB_OWNED_ENV: &str = "HIPFIRE_LAB_INKLING2_OWNED";
+/// The kill switch of the owned decode default AND of its allocation registry (developer variable, read from
+/// the process snapshot). `0` kills both: the load takes the retained PM4 route with no registry. `1` or unset is
+/// the default. Any other spelling is refused at load by [`owned_registry_prelude`] (a mistyped kill must not
+/// silently leave the route on) and reads as killed everywhere else.
+pub const OWNED_ENV: &str = "HIPFIRE_INKLING2_OWNED_DECODE";
 
-/// Whether the process asked for the owned route (lab; `HIPFIRE_LAB_INKLING2_OWNED=1`).
-#[cfg(feature = "lab")]
-pub fn lab_owned_requested() -> bool {
-    static REQUESTED: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| {
-        hipfire_config::developer_var(LAB_OWNED_ENV).as_deref() == Ok("1")
-    });
-    *REQUESTED
+fn owned_env_value(v: Option<&str>) -> Result<bool, String> {
+    match v {
+        Some("1") | None => Ok(true),
+        Some("0") => Ok(false),
+        Some(other) => Err(format!("{OWNED_ENV}={other:?}: expected 0 (kill) or 1")),
+    }
 }
 
-/// The process-start half of the opt-in: when the owned route is requested, turn the allocation registry on
-/// (the ledger's provenance; it records from this call on, so it must run before the first model allocation).
-/// Idempotent; a no-op without the request. Launchers call it before `Gpu::init`.
-#[cfg(feature = "lab")]
-pub fn lab_owned_prelude() {
-    if lab_owned_requested() {
+fn owned_env_enabled() -> Result<bool, String> {
+    owned_env_value(hipfire_config::developer_var(OWNED_ENV).ok().as_deref())
+}
+
+/// The decision behind [`owned_default_policy`]: the owned route is the default only on exact gfx1100 and
+/// only while the kill switch is off.
+fn policy_for(caps: &ArchCaps, env_enabled: bool) -> OwnedDecodePolicy {
+    if caps.is_gfx1100() && env_enabled {
+        OwnedDecodePolicy::TryQualifiedGfx1100
+    } else {
+        OwnedDecodePolicy::Incumbent
+    }
+}
+
+/// The default policy of a load on `caps`.
+pub fn owned_default_policy(caps: &ArchCaps) -> OwnedDecodePolicy {
+    policy_for(caps, owned_env_enabled() == Ok(true))
+}
+
+/// The allocation registry is wanted exactly while the owned default is active: exact gfx1100, kill switch off.
+fn registry_wanted(caps: &ArchCaps, env_enabled: bool) -> bool {
+    policy_for(caps, env_enabled) == OwnedDecodePolicy::TryQualifiedGfx1100
+}
+
+/// The load-start half of the owned default: turn the allocation registry on (the ledger's provenance; it records
+/// from this call on, so it runs before the first model allocation of the load). A no-op off exact gfx1100, under
+/// the kill switch, and when no receipt corpus resolves (the owned route would decline every load, so the
+/// registry would be a pure loss). Idempotent. An unrecognised
+/// [`OWNED_ENV`] spelling on gfx1100 refuses the load.
+pub fn owned_registry_prelude(gpu: &Gpu) -> Result<(), String> {
+    if !gpu.arch_caps.is_gfx1100() {
+        return Ok(());
+    }
+    if registry_wanted(&gpu.arch_caps, owned_env_enabled()?)
+        && crate::owned_program::corpus_available(gpu)
+    {
         hip_bridge::registry::enable_programmatic();
     }
+    Ok(())
 }
 
 #[cfg(feature = "lab")]
@@ -1332,14 +1380,6 @@ fn owned_ledger_log() -> bool {
         hipfire_config::developer_var("HIPFIRE_LAB_INKLING2_OWNED_LEDGER").as_deref() == Ok("1")
     });
     *ON
-}
-
-fn env_policy() -> OwnedDecodePolicy {
-    #[cfg(feature = "lab")]
-    if lab_owned_requested() {
-        return OwnedDecodePolicy::TryQualifiedGfx1100;
-    }
-    OwnedDecodePolicy::Incumbent
 }
 
 /// Install the lab owned-route policy of a load. Immutable per load: the policy is fixed when the load's
@@ -1360,19 +1400,19 @@ pub fn install_owned_policy(
         );
     }
     let mut serve = DecodeServe::new();
-    serve.policy = policy;
+    serve.policy = Some(policy);
     gs.decode_serve = Some(serve);
     Ok(())
 }
 
-/// The owned route's counters of a load (`None` before its first served step or without the lab policy).
-#[cfg(feature = "lab")]
+/// The owned route's counters of a load (`None` before its first served step or while the load is on the
+/// incumbent policy).
 pub fn owned_stats(bundle: &Inkling2Bundle) -> Option<owned_glue::OwnedStats> {
     bundle
         .gpu_state
         .as_ref()
         .and_then(|gs| gs.decode_serve.as_ref())
-        .filter(|s| s.policy != OwnedDecodePolicy::Incumbent)
+        .filter(|s| s.policy.is_some_and(|p| p != OwnedDecodePolicy::Incumbent))
         .map(|s| s.owned.stats())
 }
 
@@ -1390,9 +1430,67 @@ pub fn set_lab_route_to_r(bundle: &mut Inkling2Bundle, on: bool) -> Result<(), S
     Ok(())
 }
 
+/// The owned default's decision table: exact gfx1100 only, and only while the kill switch is off. Pure over
+/// `ArchCaps`; the card-bound behaviour is the hardware tests'.
+#[cfg(test)]
+mod owned_default_tests {
+    use super::*;
+    use rdna_compute::feature_flags::FeatureFlags;
+    use std::sync::Arc;
+
+    fn caps(arch: &str) -> ArchCaps {
+        ArchCaps::new(arch, Arc::new(FeatureFlags::for_test(arch)))
+    }
+
+    #[test]
+    fn owned_default_is_on_for_exact_gfx1100_only() {
+        assert_eq!(
+            policy_for(&caps("gfx1100"), true),
+            OwnedDecodePolicy::TryQualifiedGfx1100
+        );
+        for arch in [
+            "gfx1201", "gfx1151", "gfx1200", "gfx1101", "gfx1102", "gfx1103", "gfx1150", "gfx942",
+            "gfx1100x", "",
+        ] {
+            assert_eq!(
+                policy_for(&caps(arch), true),
+                OwnedDecodePolicy::Incumbent,
+                "{arch:?} must never enable the owned default"
+            );
+            assert!(!registry_wanted(&caps(arch), true), "{arch:?}");
+        }
+    }
+
+    #[test]
+    fn kill_switch_disables_the_owned_default_and_its_registry() {
+        let c = caps("gfx1100");
+        assert!(registry_wanted(&c, true));
+        assert_eq!(policy_for(&c, false), OwnedDecodePolicy::Incumbent);
+        assert!(!registry_wanted(&c, false));
+    }
+
+    #[test]
+    fn kill_switch_spellings() {
+        assert_eq!(owned_env_value(None), Ok(true));
+        assert_eq!(owned_env_value(Some("1")), Ok(true));
+        assert_eq!(owned_env_value(Some("0")), Ok(false));
+        for bad in ["off", "false", "", "2", "01"] {
+            assert!(owned_env_value(Some(bad)).is_err(), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn a_fresh_serving_state_has_no_policy_until_the_first_step() {
+        assert_eq!(
+            DecodeServe::new().owned_policy(),
+            OwnedDecodePolicy::Incumbent
+        );
+    }
+}
+
 /// The CPU transition matrix of the owned route (M4b slice 3, B1): every row of the change-1 table, the sticky
 /// declines, the counters and the purity of the incumbent side, through the real controller over a mock host.
-#[cfg(all(test, feature = "lab"))]
+#[cfg(test)]
 mod owned_tests {
     use super::*;
     use crate::owned_route::{BucketKey, HostPrepared, OwnedController, OwnedHost, OwnedStep};

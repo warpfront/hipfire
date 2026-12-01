@@ -24,11 +24,8 @@ pub mod gpu;
 pub mod gpu_forward;
 pub mod gpu_prefill;
 pub mod oracle;
-#[cfg(feature = "lab")]
 pub mod owned_program;
-#[cfg(feature = "lab")]
 pub mod owned_route;
-#[cfg(feature = "lab")]
 pub mod railgun_decode;
 pub mod spec_target;
 pub mod weights;

@@ -80,9 +80,8 @@ fn tokens(n: usize, seed: u64) -> Vec<u32> {
 }
 
 fn load(gpu: &mut Gpu, max_seq: usize, codec: Inkling2KvCodec) -> Inkling2Bundle {
-    // The lab owned route's registry (the ledger's provenance) records from before the first model allocation.
-    #[cfg(feature = "lab")]
-    hipfire_arch_inkling2::decode_serve::lab_owned_prelude();
+    // The owned decode default's registry (the ledger's provenance) records from before the first model allocation.
+    hipfire_arch_inkling2::decode_serve::owned_registry_prelude(gpu).expect("owned prelude");
     let (hfq, cfg) = open();
     let weights = Inkling2Weights::load(&hfq, &cfg).expect("weights");
     let (gw, gs) = upload(&weights, &cfg, gpu, max_seq, codec).expect("upload");
@@ -353,7 +352,6 @@ fn served_arm(
     }
     let route = serve_stats(&b).and_then(|s| s.last_route);
     // STATUS gate 6 with the owned opt-in on: every served step after R's warm token was one G4-admitted submit.
-    #[cfg(feature = "lab")]
     if graph {
         if let Some(s) = hipfire_arch_inkling2::decode_serve::owned_stats(&b) {
             let c = s.counters;
@@ -412,7 +410,6 @@ fn q8_served_decode_graph_equals_eager() {
     if gfx1151_unpinned_eager(&gpu).is_none() {
         let retained = match route {
             ServeRoute::Graph(StepRoute::Replay) | ServeRoute::Pm4(Pm4Route::Replay) => true,
-            #[cfg(feature = "lab")]
             ServeRoute::Owned => true,
             _ => false,
         };

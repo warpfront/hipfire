@@ -13443,6 +13443,11 @@ impl Carrier for Inkling2Carrier {
     fn weight_slab_default(&self, _gpu_arch: &str) -> Option<hip_bridge::SlabMode> {
         Some(hip_bridge::SlabMode::Up64M)
     }
+    fn prepare_load(&self, gpu: &rdna_compute::Gpu) -> Result<(), String> {
+        // Exact gfx1100 with the kill switch off and a receipt corpus present: the registry records from here
+        // (before the slab scope and the first model allocation; slab packing stays on). A no-op elsewhere.
+        hipfire_arch_inkling2::decode_serve::owned_registry_prelude(gpu)
+    }
     fn caps(&self) -> saddle_core::caps::ArchCaps {
         // Text-only single-stream AR. `generate_inkling` splits the model's
         // protocol-framed thinking and answer messages by token id into the
