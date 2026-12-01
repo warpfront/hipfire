@@ -328,8 +328,9 @@ fn main() {
         let yv_twin = gpu.download_f32(&y_twin).unwrap();
         let h_twin = fnv_rows(&yv_twin, m_total, m);
         // Every timed launch bound the twin exactly once (warm + measured).
+        // Counts reset per projection above, so each arm expects only its own.
         let n_launch = warm + reps.max(3) * 8;
-        let want = if p == 0 { [n_launch as u64, 0] } else { [n_launch as u64, n_launch as u64] };
+        let want = if p == 0 { [n_launch as u64, 0] } else { [0, n_launch as u64] };
         assert_eq!(
             rdna_compute::moe_grouped_qt49_a8::expert_m1_qt49::bound_counts(),
             want,
@@ -435,9 +436,13 @@ fn main() {
         }
 
         // Negative controls: every planted entry must differ from the product twin.
+        // Poison Y so the p5 control (pad stores omitted) is live: with a
+        // zeroed Y, omitted pads would still read back as zero.
         for plant in 1u8..=7 {
             let sym = rdna_compute::moe_grouped_qt49_a8::expert_m1_qt49::symbol(k, plant).unwrap();
-            let y_p = gpu.zeros(&[bound, m], DType::F32).unwrap();
+            let y_p = gpu
+                .upload_f32(&vec![1.0f32; bound * m], &[bound, m])
+                .unwrap();
             launch_raw_plant(
                 &mut gpu,
                 sym,
