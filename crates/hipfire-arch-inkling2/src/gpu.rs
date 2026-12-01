@@ -1117,6 +1117,22 @@ impl XtsRouteCapability {
             && gfx1100_or_gfx1201
     }
 
+    /// Prefill-only admission of the fast grouped core for a qt48 body (D1):
+    /// the width is qt48, every layer's experts symmetric, on exact gfx1100
+    /// or gfx1201. The KLD re-pin (WT2 ON 0.011171 vs OFF 0.011277, ON-OFF
+    /// delta bootstrap CI [-0.000339, +0.000123] contains 0) and the served
+    /// TTFT A/B (689 tokens: OFF 14957.9ms vs ON 1088.8ms, 13.7x, ON-OFF CI
+    /// excludes 0) proved this prefill route; it is the single source of
+    /// truth behind the `HIPFIRE_INKLING2_QT48_GROUPED=1` prefill re-route.
+    /// The decode serve (retained/graph) is admitted separately
+    /// ([`Self::qt48_decode_core_admitted`]).
+    pub fn qt48_prefill_core_admitted(&self, gfx1100_or_gfx1201: bool) -> bool {
+        self.body_qt == 48
+            && self.n_layers > 0
+            && self.expert_symmetric_layers == self.n_layers
+            && gfx1100_or_gfx1201
+    }
+
     /// Decode-serve (retained/graph) admission of the fast grouped core for a
     /// qt49 body (D1 step 4): the width is qt49, every layer's experts
     /// symmetric, on exact gfx1100 only. The M1 oracle (twin == incumbent ==
@@ -1142,7 +1158,8 @@ impl XtsRouteCapability {
     /// proved this route; the twin is product-default there
     /// ([`crate::decode_serve::admit_row`]). gfx1201/gfx1151 stay refused
     /// (no decode-twin proof there: the twin binds exact gfx1100 only). The
-    /// fast grouped PREFILL stays opt-in until its own harness lands.
+    /// fast grouped prefill is admitted separately
+    /// ([`Self::qt48_prefill_core_admitted`]).
     pub fn qt48_decode_core_admitted(&self, gfx1100: bool) -> bool {
         self.body_qt == 48
             && self.n_layers > 0
@@ -4114,6 +4131,40 @@ mod xts_gpu_tests {
         empty.expert_symmetric_layers = 0;
         assert!(!empty.qt49_prefill_core_admitted(true));
         assert!(!qt49().qt49_prefill_core_admitted(false));
+    }
+
+    #[test]
+    fn qt48_prefill_core_admitted_pins_width_symmetry_and_arch() {
+        use XtsRouteState::*;
+        let qt48 = || {
+            cap_qt(
+                NotAdmitted("qt48 slow rung (F16-control)".into()),
+                NotAdmitted("qt48 slow rung (F16-control)".into()),
+                NotAdmitted("qt48 slow rung (F16-control)".into()),
+                48,
+            )
+        };
+        // The D1 proof shape: qt48, 24/24 symmetric experts, exact gfx1100/1201.
+        assert!(qt48().qt48_prefill_core_admitted(true));
+        // Any other width is not this admission.
+        for qt in [44u8, 49] {
+            assert!(!cap_qt(
+                NotAdmitted("x".into()),
+                NotAdmitted("x".into()),
+                NotAdmitted("x".into()),
+                qt,
+            )
+            .qt48_prefill_core_admitted(true));
+        }
+        // Asymmetric experts, an empty load, or any other arch: refused.
+        let mut asym = qt48();
+        asym.expert_symmetric_layers = 23;
+        assert!(!asym.qt48_prefill_core_admitted(true));
+        let mut empty = qt48();
+        empty.n_layers = 0;
+        empty.expert_symmetric_layers = 0;
+        assert!(!empty.qt48_prefill_core_admitted(true));
+        assert!(!qt48().qt48_prefill_core_admitted(false));
     }
 
     #[test]

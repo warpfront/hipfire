@@ -3737,7 +3737,7 @@ fn experts_rows(
             .first()
             .is_some_and(|x| x.gate_up.gpu_dtype == DType::MQ5G256V2)
         && c.gw.xts_routes.as_ref().is_some_and(|cap| {
-            cap.body_qt == 48 && cap.n_layers > 0 && cap.expert_symmetric_layers == cap.n_layers
+            cap.qt48_prefill_core_admitted(gpu.arch_caps.is_gfx1201() || gpu.arch_caps.is_gfx1100())
         })
         && (gpu.arch_caps.is_gfx1201() || gpu.arch_caps.is_gfx1100());
     let qt49_grouped = gpu.flags.inkling2_qt49_grouped
