@@ -9,6 +9,10 @@ description = "Inkling-2-Mini looped MoE architecture: Phase-0 visit schedule an
 # Lab harness surface: the rdna-compute `lab` hooks the mix PM state oracle (`tests/mix_pm_state_hw.rs`) drives.
 lab = ["rdna-compute/lab"]
 
+[[example]]
+name = "halo_owned_census"
+required-features = ["lab"]
+
 [dependencies]
 serde_json.workspace = true
 safetensors.workspace = true
@@ -28,4 +32,5 @@ railgun-corpus = { path = "../railgun-corpus" }
 # `expert_m1::lab_force_off`: the old-stock arm of the EXPERT-M1 state oracle.
 rdna-compute = { path = "../rdna-compute", features = ["lab"] }
 # `provision::test_support`: the spawn lock of the fake `from-cache` tests.
+# `halo_owned_census`: admits the railgun-cert receipts the way a pinned object is admitted.
 railgun-corpus = { path = "../railgun-corpus", features = ["test-support"] }
