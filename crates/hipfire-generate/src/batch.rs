@@ -3260,6 +3260,7 @@ pub fn vmm_loaded_ack(
         v["continuous_batch_slots"] = serde_json::json!(slots);
         v["continuous_batch_row_budget"] = serde_json::json!(row_budget);
         v["continuous_batch_row_budget_requested"] = serde_json::json!(p.max_batch_tokens);
+        let exact = row_budget == 1 || exact;
         v["continuous_batch_exact"] = serde_json::json!(exact);
         v["continuous_batch_nonexact"] = serde_json::json!(!exact);
         // An EAGLE drafter's requests run their windows in the lanes.
