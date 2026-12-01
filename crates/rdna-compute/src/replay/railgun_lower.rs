@@ -2586,7 +2586,7 @@ pub(super) mod halo_pm {
 
         #[test]
         fn halo_pm_ib_wrap_is_keyed_on_the_selector() {
-            let pci: PciBusId = "0000:c5:00.0".parse().unwrap();
+            let pci: PciBusId = "0000:03:00.0".parse().unwrap();
             assert_eq!(DeviceSelect::Ordinal(0).ib_wrap(), IbWrap::Existing);
             assert_eq!(DeviceSelect::Pci(pci).ib_wrap(), IbWrap::Existing);
             assert_eq!(DeviceSelect::HaloPm(pci).ib_wrap(), IbWrap::Unmodified);
@@ -2594,7 +2594,7 @@ pub(super) mod halo_pm {
 
         #[test]
         fn halo_pm_device_refusal_matrix() {
-            let pci: PciBusId = "0000:c5:00.0".parse().unwrap();
+            let pci: PciBusId = "0000:03:00.0".parse().unwrap();
             let halo = DeviceSelect::HaloPm(pci);
             assert_eq!(
                 device_refusal(Pm4Architecture::Gfx11, "gfx1151", halo),

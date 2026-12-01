@@ -22,7 +22,7 @@ fn read_u64(path: &str) -> Option<u64> {
     fs::read_to_string(path).ok()?.trim().parse().ok()
 }
 
-/// Static limits of the device at `bdf` (`0000:c0:00.0`).
+/// Static limits of the device at `bdf` (a PCI address such as `0000:03:00.0`).
 pub fn limits(bdf: &str) -> Value {
     let base = format!("/sys/bus/pci/devices/{bdf}");
     let mut m = Map::new();
