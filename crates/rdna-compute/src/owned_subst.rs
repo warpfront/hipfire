@@ -178,7 +178,8 @@ impl OwnedSubstSet {
         HALO_TAG
             | (1 << Subst::Mix as u8)
             | (1 << Subst::AttnPartial as u8)
-            | (1 << Subst::AttnPost as u8),
+            | (1 << Subst::AttnPost as u8)
+            | (1 << Subst::Sink as u8),
     );
 
     fn bit(s: Subst) -> u8 {
@@ -344,6 +345,11 @@ pub const HALO_HIPCC_OBJECTS: &[HipccObject] = &[
         module: INKLING2_FUSE_POST_OWN_MODULE,
         src: INKLING2_FUSE_POST_OWN_HIP_SRC,
         symbol: INKLING2_FZ_ATTN_POST_DECODE_OWN,
+    },
+    HipccObject {
+        module: INKLING2_HILO_SINK_GFX11_MODULE,
+        src: INKLING2_HILO_SINK_GFX11_HIP_SRC,
+        symbol: INKLING2_HILO_SINK_GFX11_SYMBOL,
     },
 ];
 
@@ -867,6 +873,16 @@ mod tests {
         assert!(OwnedSubstSet::HALO.contains(Subst::Mix));
         assert!(OwnedSubstSet::HALO.contains(Subst::AttnPartial));
         assert!(!OwnedSubstSet::HALO.contains(Subst::Hilo));
+        // W4: the sink seam is Halo's; Hilo down/blend stay out.
+        assert!(OwnedSubstSet::HALO.contains(Subst::Sink));
+        assert!(is_halo_owned_object(INKLING2_HILO_SINK_GFX11_SYMBOL, None));
+        assert!(HALO_HIPCC_OBJECTS
+            .iter()
+            .any(|h| h.symbol == INKLING2_HILO_SINK_GFX11_SYMBOL));
+        assert_eq!(
+            hilo_down_engine(24, 2304, 1),
+            HiloEngine::HipccSinkOwned
+        );
     }
 
     #[test]
