@@ -34,7 +34,7 @@ use hipfire_engine::terminal::*;
 use hipfire_loader::{AsstTurnCache, LoadedModel};
 use hipfire_runtime::arch_model::ArchModel;
 use hipfire_runtime::mesh_family::{
-    DecodeOut, LaneRecord, MeshFamily, MeshLanes, MeshRequest, MeshRunner,
+    DecodeOut, LaneRecord, LaneTransferError, MeshFamily, MeshLanes, MeshRequest, MeshRunner,
 };
 use hipfire_runtime::multi_gpu::Gpus;
 use hipfire_runtime::sampler::SamplerConfig;
@@ -333,6 +333,8 @@ struct Ctx<'a> {
     speculator: &'a mut Option<Box<dyn Speculator>>,
     max_batch_tokens: usize,
     route: GenerationRoute,
+    /// State moved and its reset did not complete. Stop before the next epoch.
+    transfer_failure: Option<String>,
 }
 
 static NEXT_TAG: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
@@ -415,6 +417,10 @@ impl Driver {
                 stdout,
             )?;
             ended.extend(self.core.prompts(&mut ctx));
+            if let Some(error) = ctx.transfer_failure {
+                self.poisoned = true;
+                return Err(error);
+            }
             if !self.core.takes_arrivals() || !self.arrivals(sched, m, stdout, inbox)? {
                 break;
             }
@@ -703,8 +709,7 @@ impl Driver {
             let BatchLane::AwaitingClient(t) = &sched.lanes[idx] else {
                 continue;
             };
-            let (key, admission, done) =
-                (t.key.clone(), t.ticket.admission, t.pending_done.clone());
+            let (key, admission) = (t.key.clone(), t.ticket.admission);
             let commit = if batch_check_abort(&key.id, key.attempt_id, admission)
                 || Instant::now() >= t.deadline
             {
@@ -715,6 +720,23 @@ impl Driver {
                 true
             } else {
                 continue;
+            };
+            let done = t.pending_done.clone();
+            #[cfg(feature = "serve-fault-inject")]
+            if commit {
+                inject_before_commit(&key, admission);
+            }
+            // A cancellation that wins the commit check still owns its state.
+            let commit = if commit && !sched.commit_lane_retain_terminal(idx, &key, admission) {
+                if batch_poll_decision(&key.id, key.attempt_id, admission)
+                    != Some(ClientTerminalDecision::Abort)
+                {
+                    self.poisoned = true;
+                    return Err("engine commit lost its terminal owner".into());
+                }
+                false
+            } else {
+                commit
             };
             let live = self.lives[idx]
                 .take()
@@ -770,19 +792,6 @@ impl Driver {
                 }
                 let generated = done.get("tokens").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
                 emit_engine_cancel(self.route, stdout, &key.id, generated);
-                let _ = sched.abort_lane(idx, &key, admission);
-                continue;
-            }
-            if !sched.commit_lane_retain_terminal(idx, &key, admission) {
-                emit_generation_error(
-                    self.route,
-                    stdout,
-                    Some(&key.id),
-                    "engine commit_lane failed",
-                    "internal",
-                    false,
-                    false,
-                );
                 let _ = sched.abort_lane(idx, &key, admission);
                 continue;
             }
@@ -1077,8 +1086,8 @@ fn keep_record(
 /// the speculative request's `drafter` state with it ([`MeshLanes::park_window`]),
 /// then the drafter resets for the next request. `Ok(false)`: nothing moved
 /// (an AR request on a window store, a speculative one on an AR store, or a
-/// refused park); `Err`: the state moved, then the drafter reset failed (the
-/// lane is freed).
+/// refused park); `Err`: ownership or reset is not attested. The caller
+/// must quarantine the load.
 fn park_record(
     lanes: &mut dyn MeshLanes,
     gpus: &mut Gpus,
@@ -1100,9 +1109,60 @@ fn park_record(
             .map(|()| true)
             .inspect_err(|_| lanes.free_lane(tag)),
         Ok(None) => Ok(true),
-        Err(error) => {
+        Err(LaneTransferError::Refused(error)) => {
             eprintln!("[engine] conversation not kept in a lane: {error}");
             Ok(false)
+        }
+        Err(LaneTransferError::Transferred(error)) => Err(error),
+    }
+}
+
+#[cfg(feature = "serve-fault-inject")]
+static PARKED_DRAFTER_RESET_FAULT: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+#[cfg(feature = "serve-fault-inject")]
+static BEFORE_COMMIT_FAULT: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+
+/// Test-only stdin controls for one-shot faults in the engine driver or a lane transfer.
+#[cfg(feature = "serve-fault-inject")]
+#[doc(hidden)]
+pub fn arm_test_faults(msg: &serde_json::Value) {
+    use hipfire_runtime::mesh_family::{arm_lane_transfer_fault, LaneTransferFault};
+    use std::sync::atomic::Ordering::Relaxed;
+    if msg.get("test_fault_engine_reset").and_then(|v| v.as_bool()) == Some(true) {
+        ENGINE_RESET_FAULT.store(true, Relaxed);
+    }
+    match msg.get("test_fault_engine").and_then(|v| v.as_str()) {
+        Some("after_park") => arm_lane_transfer_fault(LaneTransferFault::Park),
+        Some("after_unpark") => arm_lane_transfer_fault(LaneTransferFault::Unpark),
+        Some("parked_drafter_reset") => PARKED_DRAFTER_RESET_FAULT.store(true, Relaxed),
+        Some("late_abort") => BEFORE_COMMIT_FAULT.store(1, Relaxed),
+        Some("late_deadline") => BEFORE_COMMIT_FAULT.store(2, Relaxed),
+        _ => {}
+    }
+}
+
+#[cfg(feature = "serve-fault-inject")]
+fn inject_before_commit(key: &AttemptKey, admission: BatchGeneration) {
+    match BEFORE_COMMIT_FAULT.swap(0, std::sync::atomic::Ordering::Relaxed) {
+        1 => batch_apply_terminal_control("abort", &key.id, key.attempt_id),
+        2 => {
+            let deadline = batch_pending_deadline(&key.id, key.attempt_id, admission)
+                .expect("ready terminal has a deadline");
+            while Instant::now() < deadline {
+                std::thread::sleep(deadline.saturating_duration_since(Instant::now()));
+            }
+        }
+        _ => {}
+    }
+}
+
+fn transfer_failure(failed: &mut Option<String>, error: LaneTransferError) -> String {
+    match error {
+        LaneTransferError::Refused(error) => error,
+        LaneTransferError::Transferred(error) => {
+            *failed = Some(error);
+            "lane transfer left state unattested".into()
         }
     }
 }
@@ -1114,7 +1174,7 @@ fn reset_parked_drafter(
     drafter: &mut dyn Speculator,
 ) -> Result<(), String> {
     #[cfg(feature = "serve-fault-inject")]
-    if std::env::var_os("HIPFIRE_TEST_FAULT_PARKED_DRAFTER_RESET").is_some() {
+    if PARKED_DRAFTER_RESET_FAULT.swap(false, std::sync::atomic::Ordering::Relaxed) {
         return Err("injected parked drafter reset fault".into());
     }
     let reset = drafter.reset(gpu);
@@ -1306,13 +1366,6 @@ fn reset_drafting(
 static ENGINE_RESET_FAULT: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
 
-/// Arm the one-shot engine reset fault (see [`ENGINE_RESET_FAULT`]).
-#[cfg(feature = "serve-fault-inject")]
-#[doc(hidden)]
-pub fn arm_engine_reset_fault() {
-    ENGINE_RESET_FAULT.store(true, std::sync::atomic::Ordering::SeqCst);
-}
-
 /// The attested rollback of the resident state (the singleton's): the
 /// request's outputs drained and freed, the deferred seed dropped, every
 /// owner reset. The assistant-turn cache stays: a turn that rolls back
@@ -1374,6 +1427,7 @@ impl<'a> Ctx<'a> {
             speculator,
             max_batch_tokens,
             route,
+            transfer_failure: None,
         })
     }
 
@@ -1644,10 +1698,15 @@ impl Batch for Ctx<'_> {
                             (Some(_), Some(drafter)) => Some(&mut **drafter),
                             _ => None,
                         };
-                    if let Err(error) = lanes.unpark(self.gpus, record.tag, &record.tokens, drafter)
-                    {
-                        eprintln!("[engine] lane record {} not continued: {error}", record.tag);
-                        lanes.free_lane(record.tag);
+                    match lanes.unpark(self.gpus, record.tag, &record.tokens, drafter) {
+                        Ok(()) => {}
+                        Err(LaneTransferError::Refused(error)) => {
+                            eprintln!("[engine] lane record {} not continued: {error}", record.tag);
+                            lanes.free_lane(record.tag);
+                        }
+                        Err(error) => {
+                            return Err(transfer_failure(&mut self.transfer_failure, error));
+                        }
                     }
                 }
             }
@@ -1807,26 +1866,20 @@ impl Batch for Ctx<'_> {
             .and_then(|family| family.mesh_lanes())
             .ok_or("the load staged no engine lanes")?;
         make_room(lanes, &mut self.runner.records);
-        lanes.park(
+        if let Err(error) = lanes.park(
             self.gpus,
             live.tag,
             &live.prompt,
             &lane.streamed_tokens,
             seed,
             remaining,
-        )?;
+        ) {
+            return Err(transfer_failure(&mut self.transfer_failure, error));
+        }
         if let Some(request) = live.request.take() {
             if let Err(error) = self.runner.end(request, self.gpus) {
-                // The request is in its lane now: settle rolls back the
-                // resident state only, so the lane is freed here.
-                if let Some(lanes) = self
-                    .state
-                    .mesh_family()
-                    .and_then(|family| family.mesh_lanes())
-                {
-                    lanes.free_lane(live.tag);
-                }
-                return Err(error);
+                let error = LaneTransferError::Transferred(error);
+                return Err(transfer_failure(&mut self.transfer_failure, error));
             }
         }
         Ok(())
@@ -1882,17 +1935,20 @@ impl Batch for Ctx<'_> {
             .and_then(|family| family.mesh_lanes())
             .ok_or("the load staged no engine lanes")?;
         make_room(lanes, &mut self.runner.records);
-        lanes.park_window(
+        if let Err(error) = lanes.park_window(
             self.gpus,
             live.tag,
             &live.prompt,
             &d.emitted,
             &mut *d.drafter,
             remaining,
-        )?;
-        let mut d = run
-            .take_window_drafting()
-            .ok_or("a parked speculative request was not at a window boundary")?;
+        ) {
+            return Err(transfer_failure(&mut self.transfer_failure, error));
+        }
+        let Some(mut d) = run.take_window_drafting() else {
+            let error = LaneTransferError::Transferred("parked request lost its drafter".into());
+            return Err(transfer_failure(&mut self.transfer_failure, error));
+        };
         live.lane_spec = Some(SpecDone {
             stats: None,
             ..SpecDone::of(&d)
@@ -1900,16 +1956,8 @@ impl Batch for Ctx<'_> {
         let reset = reset_parked_drafter(&mut self.gpus.devices[0], &mut *d.drafter);
         *self.speculator = Some(d.drafter);
         if let Err(error) = reset {
-            // The request fails from the resident state, which rolls back:
-            // its lane is freed here.
-            if let Some(lanes) = self
-                .state
-                .mesh_family()
-                .and_then(|family| family.mesh_lanes())
-            {
-                lanes.free_lane(live.tag);
-            }
-            return Err(error);
+            let error = LaneTransferError::Transferred(error);
+            return Err(transfer_failure(&mut self.transfer_failure, error));
         }
         Ok(())
     }

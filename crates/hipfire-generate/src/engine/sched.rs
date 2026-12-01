@@ -104,8 +104,7 @@ pub trait Batch {
     /// speculative one in lanes that run windows.
     fn lane_takes(&mut self, idx: usize) -> bool;
     /// Move the resident speculative `idx`, at a window boundary, into a
-    /// lane that runs its windows ([`RequestRun::take_window_drafting`]); on
-    /// `Err` `run` is unchanged.
+    /// lane that runs its windows ([`RequestRun::take_window_drafting`]).
     fn park_window(&mut self, idx: usize, run: &mut RequestRun) -> Result<(), String>;
     /// One lane epoch: each `(idx, token, logits)` runs `token`; each row's
     /// argmax ([`Next::Top1`]) or, with `logits`, the row ([`Next::Logits`]).

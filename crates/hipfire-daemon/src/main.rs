@@ -1299,6 +1299,8 @@ fn main() {
             match serde_json::from_str::<serde_json::Value>(&line) {
                 Ok(msg) => {
                     let msg_type = msg.get("type").and_then(|v| v.as_str());
+                    #[cfg(feature = "serve-fault-inject")]
+                    hipfire_generate::engine::serve::arm_test_faults(&msg);
                     if msg_type == Some("abort") || msg_type == Some("commit") {
                         // Correlated terminal control: require exact id + numeric
                         // attempt_id. Stale/malformed controls are ignored.
@@ -1312,14 +1314,6 @@ fn main() {
                                 command = kind,
                                 "daemon control command received"
                             );
-                            // Test-only: arms the next engine rollback in the process to fail; a
-                            // cancel that never rolls back (MTP keep-fed) leaves it armed.
-                            #[cfg(feature = "serve-fault-inject")]
-                            if msg.get("test_fault_engine_reset").and_then(|v| v.as_bool())
-                                == Some(true)
-                            {
-                                hipfire_generate::engine::serve::arm_engine_reset_fault();
-                            }
                             apply_terminal_control(kind, id, attempt_id);
                             batch_apply_terminal_control(kind, id, attempt_id);
                         }

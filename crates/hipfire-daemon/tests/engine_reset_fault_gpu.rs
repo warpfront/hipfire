@@ -39,13 +39,9 @@ impl Daemon {
         let mut cmd = Command::new(env!("CARGO_BIN_EXE_daemon"));
         cmd.env("HIPFIRE_ENGINE_LOOP", "engine")
             .env("HIPFIRE_PLE_FORMAT", "q4")
+            .env("HIPFIRE_EMIT_TOKEN_IDS", "1")
             .stdin(Stdio::piped())
             .stdout(Stdio::piped());
-        if fail_parked_drafter_reset {
-            cmd.env("HIPFIRE_TEST_FAULT_PARKED_DRAFTER_RESET", "1");
-        } else {
-            cmd.env_remove("HIPFIRE_TEST_FAULT_PARKED_DRAFTER_RESET");
-        }
         let mut child = cmd.spawn().expect("spawn daemon");
         let stdin = child.stdin.take().unwrap();
         let stdout = child.stdout.take().unwrap();
@@ -300,7 +296,8 @@ fn engine_commit_with_failed_parked_drafter_reset_poisons_the_batch() {
     // announces Q1 before it records the commit decision for MTP1.
     d.send(json!({"type": "ping"}));
     d.generate_attempt("Q1", 102, YES, 16);
-    d.send(json!({"type": "commit", "id": "MTP1", "attempt_id": 101}));
+    d.send(json!({"type": "commit", "id": "MTP1", "attempt_id": 101,
+        "test_fault_engine": "parked_drafter_reset"}));
     d.send(json!({"type": "ping"}));
     let mut wire = Vec::new();
     d.terminals_through_pongs(2, &mut wire);
@@ -332,4 +329,125 @@ fn engine_commit_with_failed_parked_drafter_reset_poisons_the_batch() {
     assert_fault_error(&wire[..1], 101, "injected parked drafter reset fault");
     assert_poison_error(&wire[1..2], 103);
     assert_poison_error(&wire[2..], 102);
+}
+
+#[test]
+#[ignore = "real GPU + Qwen4 native MTP fixture"]
+fn qwen4_transfer_faults_quarantine_the_load() {
+    let model = fixture();
+    for (fault, message) in [
+        ("after_park", "injected failure after lane park swap"),
+        ("after_unpark", "injected failure after lane unpark swap"),
+    ] {
+        let mut d = Daemon::load(&model, true);
+        d.generate("first", YES, 8);
+        let mut text = String::new();
+        loop {
+            let event = d.recv();
+            assert_eq!(event["id"], "first", "{event}");
+            match event["type"].as_str() {
+                Some("token") => text.push_str(event["text"].as_str().unwrap()),
+                Some("commit_ready") => {
+                    assert_eq!(event["loop"], "engine", "{event}");
+                    let mut commit = json!({"type": "commit", "id": "first", "attempt_id": 1});
+                    if fault == "after_park" {
+                        commit["test_fault_engine"] = json!(fault);
+                    }
+                    d.send(commit);
+                    break;
+                }
+                Some("done" | "error") => panic!("terminal before commit: {event}"),
+                _ => {}
+            }
+        }
+        if fault == "after_unpark" {
+            let first = d.recv();
+            assert_eq!(first["type"], "done", "{first}");
+            assert_eq!(first["id"], "first", "{first}");
+            assert!(!text.is_empty());
+            d.send(json!({
+                "type": "generate", "id": "next", "attempt_id": 1,
+                "messages": [
+                    {"role": "user", "content": YES},
+                    {"role": "assistant", "content": text},
+                    {"role": "user", "content": "Now reply with no."}
+                ],
+                "temperature": 0.0, "max_tokens": 8, "thinking_enabled": false,
+                "serve_continuous_batch": true, "test_fault_engine": fault
+            }));
+        }
+        let affected = if fault == "after_park" {
+            "first"
+        } else {
+            "next"
+        };
+        let mut terminals = Vec::new();
+        d.send(json!({"type": "ping"}));
+        d.terminals_through_pongs(1, &mut terminals);
+        assert_fault_error(&terminals, 1, message);
+        assert_eq!(terminals[0]["id"], affected);
+        assert_fail_closed_then_poisoned(&mut d, &terminals, message);
+    }
+}
+
+#[test]
+#[ignore = "real GPU + Qwen4 fixture"]
+fn late_abort_and_deadline_release_resident_state() {
+    let mut d = Daemon::load(&fixture(), false);
+    for fault in ["late_abort", "late_deadline"] {
+        // The peer must already be admitted by this driver before the commit.
+        // A fresh driver would hide a stranded resident slot.
+        d.generate("cancel", COUNT, 8);
+        let slot = loop {
+            let event = d.recv();
+            assert_eq!(event["id"], "cancel", "{event}");
+            match event["type"].as_str() {
+                Some("commit_ready") => break event["continuous_batch"]["lane"].clone(),
+                Some("done" | "error") => panic!("terminal before commit: {event}"),
+                _ => {}
+            }
+        };
+        assert!(slot.is_u64(), "missing terminal lane: {slot}");
+        d.generate("peer", YES, 8);
+        let start = d.recv();
+        assert_eq!(start["type"], "gen_start", "{start}");
+        assert_eq!(start["id"], "peer", "{start}");
+        d.send(json!({"type": "commit", "id": "cancel", "attempt_id": 1,
+            "test_fault_engine": fault}));
+
+        let terminal = d.recv();
+        assert_eq!(terminal["type"], "aborted", "{terminal}");
+        assert_eq!(terminal["id"], "cancel", "{terminal}");
+        let cancelled = d.recv();
+        assert_eq!(cancelled["id"], "cancel", "{cancelled}");
+        assert_eq!(cancelled["type"], "done", "{cancelled}");
+        assert_eq!(cancelled["finish_reason"], "aborted", "{cancelled}");
+        assert_eq!(cancelled["loop"], "engine", "{cancelled}");
+
+        let mut ids = Vec::new();
+        loop {
+            let event = d.recv();
+            assert_eq!(event["id"], "peer", "{event}");
+            match event["type"].as_str() {
+                Some("committed") => ids.push(event["tok_id"].as_u64().unwrap()),
+                Some("commit_ready") => d.send(json!({"type":"commit","id":"peer","attempt_id":1})),
+                Some("done") => {
+                    assert_eq!(event["loop"], "engine", "{event}");
+                    assert_eq!(event["finish_reason"], "stop", "{event}");
+                    break;
+                }
+                Some("error") => panic!("peer failed: {event}"),
+                _ => {}
+            }
+        }
+        assert_eq!(ids, [9405, 248046], "{fault}: stale resident state");
+        d.generate("cancel", YES, 8);
+        let retried = d.run(&["cancel"], None, None, None);
+        let terminals = &retried[0].1;
+        assert_eq!(terminals.len(), 1, "{terminals:?}");
+        let done = &terminals[0];
+        assert_eq!(done["type"], "done", "{done}");
+        assert_eq!(done["finish_reason"], "stop", "{done}");
+        assert_eq!(done["continuous_batch"]["lane"], slot, "{done}");
+    }
 }

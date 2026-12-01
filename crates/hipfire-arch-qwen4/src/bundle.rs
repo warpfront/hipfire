@@ -6191,10 +6191,10 @@ impl Qwen4Bundle {
     /// singleton request ([`Self::reset`]: session live record and turn
     /// dropped). The trunk states swap through [`Qwen4State::swap_requests`]:
     /// an AR lane has no snapshot mirror, so the resident state keeps its own
-    /// mirror and the lane takes the request alone. Every refusal comes
-    /// before the swap and leaves both sides
-    /// untouched; once the lane holds the moved states only the reset can
-    /// fail, and its error is returned with the lane already live.
+    /// mirror and the lane takes the request alone. Validation refusals happen
+    /// before the swap; sealing may commit earlier GDN layers if a later
+    /// launch fails. After the swap, only reset can fail, with the lane already
+    /// holding the moved states.
     pub fn commit_promotion(
         &mut self,
         gpu: &mut Gpu,
@@ -6203,7 +6203,22 @@ impl Qwen4Bundle {
         if self.ep.is_some() {
             return self.ep_commit_promotion(gpu, epoch);
         }
-        self.with_lanes(|store, bundle| {
+        match self.commit_promotion_local_swap(gpu, epoch) {
+            Ok(()) => self.reset(gpu),
+            Err(error) => Err(error.into_bundle_error()),
+        }
+    }
+
+    /// Swap a locally staged lane into the resident request. The legacy
+    /// wrapper resets afterward; engine parking classifies reset failures as
+    /// transferred rather than releasing the lane.
+    fn commit_promotion_local_swap(
+        &mut self,
+        gpu: &mut Gpu,
+        epoch: &hipfire_runtime::slot_batch::RequestEpoch,
+    ) -> std::result::Result<(), PromotionFailure> {
+        let mut sealing = false;
+        let result = self.with_lanes(|store, bundle| {
             if store.phase != crate::lane_exec::LanePhase::Idle {
                 return Err("promotion: a lane step is in flight".to_string());
             }
@@ -6232,8 +6247,9 @@ impl Qwen4Bundle {
                     ));
                 }
             }
-            // The request moves sealed: its stream carry stays with the resident slot when the
-            // lane carries none ([`Qwen4State::swap_requests`]).
+            // Sealing can commit earlier GDN layers before a later launch
+            // fails, so a failed seal is not an intact refusal.
+            sealing = true;
             bundle
                 .seal_gdn_streams(gpu)
                 .map_err(|error| error.to_string())?;
@@ -6246,8 +6262,14 @@ impl Qwen4Bundle {
                 mtp.draft.reset_request_state();
             }
             Ok(())
-        })?;
-        self.reset(gpu)
+        });
+        result.map_err(|error| {
+            if sealing {
+                PromotionFailure::Transferred(error)
+            } else {
+                PromotionFailure::Refused(error)
+            }
+        })
     }
 
     /// A fresh lane trunk state: the resident state's formats, QSA backend
@@ -7694,6 +7716,19 @@ pub enum BundleError {
     NoMtpHead {
         profile: String,
     },
+}
+
+enum PromotionFailure {
+    Refused(BundleError),
+    Transferred(BundleError),
+}
+
+impl PromotionFailure {
+    fn into_bundle_error(self) -> BundleError {
+        match self {
+            Self::Refused(error) | Self::Transferred(error) => error,
+        }
+    }
 }
 
 impl From<WeightError> for BundleError {

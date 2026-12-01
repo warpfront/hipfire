@@ -23,7 +23,7 @@ use super::{q8_row_bytes, Gemma4Bundle};
 use crate::forward;
 use crate::mtp::Gemma4Drafter;
 use hipfire_runtime::llama::KvCache;
-use hipfire_runtime::mesh_family::{DecodeOut, LaneWindow, MeshLanes};
+use hipfire_runtime::mesh_family::{DecodeOut, LaneTransferError, LaneWindow, MeshLanes};
 use hipfire_runtime::multi_gpu::executor::Result;
 use hipfire_runtime::multi_gpu::Gpus;
 use hipfire_runtime::spec::{MtpDrafter, Speculator};
@@ -292,9 +292,10 @@ impl MeshLanes for Gemma4Bundle {
         ran: &[u32],
         seed: u32,
         _remaining: usize,
-    ) -> Result<()> {
+    ) -> std::result::Result<(), LaneTransferError> {
         let position = prompt.len() + ran.len();
         self.park_rows(device(gpus)?, tag, position, position, seed, None)
+            .map_err(LaneTransferError::Refused)
     }
 
     fn windows(&self) -> bool {
@@ -313,7 +314,7 @@ impl MeshLanes for Gemma4Bundle {
         emitted: &[u32],
         drafter: &mut dyn Speculator,
         _remaining: usize,
-    ) -> Result<()> {
+    ) -> std::result::Result<(), LaneTransferError> {
         let from = drafter
             .drafter_any_mut()
             .and_then(|any| any.downcast_mut::<Gemma4Drafter>())
@@ -322,6 +323,7 @@ impl MeshLanes for Gemma4Bundle {
         let position = prompt.len() + emitted.len() - 1;
         let rows = position + usize::from(from.seed_row_cached());
         self.park_rows(device(gpus)?, tag, position, rows, seed, Some(from))
+            .map_err(LaneTransferError::Refused)
     }
 
     fn step_windows(&mut self, gpus: &mut Gpus, rows: &[(u64, usize)]) -> Result<Vec<LaneWindow>> {
@@ -338,8 +340,10 @@ impl MeshLanes for Gemma4Bundle {
         tag: u64,
         _tokens: &[u32],
         _drafter: Option<&mut dyn Speculator>,
-    ) -> Result<()> {
-        Err(format!("gemma4 lane {tag} is not a conversation record"))
+    ) -> std::result::Result<(), LaneTransferError> {
+        Err(LaneTransferError::Refused(format!(
+            "gemma4 lane {tag} is not a conversation record"
+        )))
     }
 
     fn step_lanes(&mut self, gpus: &mut Gpus, rows: &[(u64, u32, bool)]) -> Result<Vec<DecodeOut>> {

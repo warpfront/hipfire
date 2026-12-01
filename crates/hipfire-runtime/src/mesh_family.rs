@@ -22,7 +22,79 @@ use crate::multi_gpu::Gpus;
 use crate::weight_manifest::{plan_manifest, StateEntry, WeightEntry};
 use hipfire_dispatch::pipeline::step_graph::StepGraph;
 use rdna_compute::{DType, GpuTensor};
+#[cfg(feature = "serve-fault-inject")]
+use std::sync::atomic::AtomicU8;
 use std::sync::atomic::{AtomicU64, Ordering};
+
+/// Whether a lane-transfer operation refused before ownership moved or failed
+/// after its owners may have been modified.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum LaneTransferError {
+    Refused(String),
+    Transferred(String),
+}
+
+impl std::fmt::Display for LaneTransferError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Refused(message) | Self::Transferred(message) => f.write_str(message),
+        }
+    }
+}
+
+impl std::error::Error for LaneTransferError {}
+
+impl From<String> for LaneTransferError {
+    fn from(message: String) -> Self {
+        Self::Refused(message)
+    }
+}
+
+impl From<&str> for LaneTransferError {
+    fn from(message: &str) -> Self {
+        Self::Refused(message.to_owned())
+    }
+}
+
+/// One-shot lane-transfer fault used by serve-fault-inject lab checks.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LaneTransferFault {
+    Park,
+    Unpark,
+}
+
+#[cfg(feature = "serve-fault-inject")]
+static LANE_TRANSFER_FAULTS: AtomicU8 = AtomicU8::new(0);
+
+impl LaneTransferFault {
+    #[cfg(feature = "serve-fault-inject")]
+    const fn bit(self) -> u8 {
+        match self {
+            Self::Park => 1,
+            Self::Unpark => 2,
+        }
+    }
+}
+
+#[cfg(feature = "serve-fault-inject")]
+pub fn arm_lane_transfer_fault(fault: LaneTransferFault) {
+    LANE_TRANSFER_FAULTS.fetch_or(fault.bit(), Ordering::SeqCst);
+}
+
+/// Consume the requested one-shot fault. Normal builds inline this to `false`.
+#[inline]
+pub fn take_lane_transfer_fault(fault: LaneTransferFault) -> bool {
+    #[cfg(feature = "serve-fault-inject")]
+    {
+        let bit = fault.bit();
+        return LANE_TRANSFER_FAULTS.fetch_and(!bit, Ordering::SeqCst) & bit != 0;
+    }
+    #[cfg(not(feature = "serve-fault-inject"))]
+    {
+        let _ = fault;
+        false
+    }
+}
 
 /// The output rows one epoch's head writes on the mesh's output owner: the
 /// final row's logits, and optionally its device argmax.
@@ -128,6 +200,8 @@ pub trait MeshFamily {
 /// is byte-identical to the singleton's decode row of the same state, so a
 /// finished request's lane is also its conversation's live state
 /// ([`LaneRecord`], [`Self::unpark`]).
+/// A `Refused` transfer error leaves owners intact; `Transferred` means they
+/// may have changed and the caller must quarantine rather than retry.
 pub trait MeshLanes {
     /// Requests the lanes hold at once.
     fn lane_capacity(&self) -> usize;
@@ -147,7 +221,7 @@ pub trait MeshLanes {
         ran: &[u32],
         seed: u32,
         remaining: usize,
-    ) -> Result<()>;
+    ) -> std::result::Result<(), LaneTransferError>;
     /// Move `tag`'s lane, holding a prefix of `tokens` (a committed
     /// conversation; a window lane may leave its last pick unrun), back into
     /// the resident state as its live state (the session adopts it); the
@@ -160,7 +234,7 @@ pub trait MeshLanes {
         tag: u64,
         tokens: &[u32],
         drafter: Option<&mut dyn crate::spec::Speculator>,
-    ) -> Result<()>;
+    ) -> std::result::Result<(), LaneTransferError>;
     /// One epoch: every `(tag, token, logits)` lane runs `token`; returns, in
     /// order, each lane's argmax of that row ([`DecodeOut::Top1`]) or, with
     /// `logits`, the row itself ([`DecodeOut::Logits`], for the request's
@@ -221,7 +295,7 @@ pub trait MeshLanes {
         _emitted: &[u32],
         _drafter: &mut dyn crate::spec::Speculator,
         _remaining: usize,
-    ) -> Result<()> {
+    ) -> std::result::Result<(), LaneTransferError> {
         Err("these lanes run no speculative windows".into())
     }
     /// One epoch of windows: every `(tag, drafts)` lane verifies at most

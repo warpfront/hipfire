@@ -13,7 +13,9 @@ use crate::mesh_bindings::{Qwen4MeshBindings, Qwen4RankBand};
 use crate::program::qwen4_step_graph_with_output;
 use hipfire_dispatch::pipeline::step_graph::StepGraph;
 use hipfire_runtime::dflash2_spec::Dflash2Speculator;
-use hipfire_runtime::mesh_family::{DecodeOut, EpochInput, LaneWindow, MeshFamily, MeshLanes};
+use hipfire_runtime::mesh_family::{
+    DecodeOut, EpochInput, LaneTransferError, LaneTransferFault, LaneWindow, MeshFamily, MeshLanes,
+};
 use hipfire_runtime::multi_gpu::executor::{MeshStepBindings, Result};
 use hipfire_runtime::multi_gpu::Gpus;
 use hipfire_runtime::slot_batch::{
@@ -23,6 +25,15 @@ use hipfire_runtime::weight_manifest::{StateEntry, WeightEntry};
 
 fn text(error: impl std::fmt::Display) -> String {
     error.to_string()
+}
+
+fn lane_error(mutated: bool, error: impl std::fmt::Display) -> LaneTransferError {
+    let message = error.to_string();
+    if mutated {
+        LaneTransferError::Transferred(message)
+    } else {
+        LaneTransferError::Refused(message)
+    }
 }
 
 /// The one band of a one-owner mesh: device 0.
@@ -62,7 +73,7 @@ impl Qwen4Bundle {
         remaining: usize,
         parts: Option<crate::mtp_spec::Qwen4PromotionParts<'_>>,
         sampling: Option<crate::lane::LaneSampling>,
-    ) -> Result<()> {
+    ) -> std::result::Result<(), LaneTransferError> {
         let epoch = lane_epoch(tag);
         let seed = *generated.last().ok_or("park: no pending seed")?;
         let position = prompt.len() + generated.len() - 1;
@@ -70,7 +81,8 @@ impl Qwen4Bundle {
             return Err(format!(
                 "park: the resident state sits at {}, not after its {position} tokens",
                 self.state.position
-            ));
+            )
+            .into());
         }
         self.prepare_promotion(
             gpu,
@@ -87,7 +99,7 @@ impl Qwen4Bundle {
                 self.with_lanes(|store, _| store.set_promoted_sampling(&epoch, sampling))
             {
                 let _ = self.abort_promotion(&epoch);
-                return Err(text(error));
+                return Err(LaneTransferError::Refused(text(error)));
             }
         }
         // The prompt's boundary snapshots stay published: the reset that
@@ -103,16 +115,45 @@ impl Qwen4Bundle {
         if let Some(session) = self.session.as_mut() {
             session.mark_lane(tag, prompt, &held);
         }
-        if let Err(error) = self.commit_promotion(gpu, &epoch) {
-            let _ = self.release_lane(&epoch);
+        match self.commit_promotion_local_swap(gpu, &epoch) {
+            Ok(()) => {}
+            Err(PromotionFailure::Refused(error)) => {
+                let _ = self.release_lane(&epoch);
+                if let Some(session) = self.session.as_mut() {
+                    session.drop_lane_mark(tag);
+                }
+                return Err(LaneTransferError::Refused(format!(
+                    "lane promotion: {error}"
+                )));
+            }
+            Err(PromotionFailure::Transferred(error)) => {
+                if let Some(session) = self.session.as_mut() {
+                    session.drop_lane_mark(tag);
+                }
+                return Err(LaneTransferError::Transferred(format!(
+                    "lane promotion: {error}"
+                )));
+            }
+        }
+        if hipfire_runtime::mesh_family::take_lane_transfer_fault(LaneTransferFault::Park) {
             if let Some(session) = self.session.as_mut() {
                 session.drop_lane_mark(tag);
             }
-            return Err(format!("lane promotion: {error}"));
+            return Err(LaneTransferError::Transferred(
+                "injected failure after lane park swap".to_string(),
+            ));
+        }
+        if let Err(error) = self.reset(gpu) {
+            if let Some(session) = self.session.as_mut() {
+                session.drop_lane_mark(tag);
+            }
+            return Err(LaneTransferError::Transferred(format!(
+                "lane promotion reset: {error}"
+            )));
         }
         if remaining > 0 {
             self.lane_executor()
-                .map_err(text)?
+                .map_err(|error| lane_error(true, error))?
                 .map_ahead_decode(gpu, &epoch, remaining);
         }
         Ok(())
@@ -541,7 +582,7 @@ impl MeshLanes for Qwen4Bundle {
         ran: &[u32],
         seed: u32,
         remaining: usize,
-    ) -> Result<()> {
+    ) -> std::result::Result<(), LaneTransferError> {
         // The lane's committed picks end with its pending seed.
         let mut generated = ran.to_vec();
         generated.push(seed);
@@ -570,7 +611,7 @@ impl MeshLanes for Qwen4Bundle {
         emitted: &[u32],
         drafter: &mut dyn hipfire_runtime::spec::Speculator,
         remaining: usize,
-    ) -> Result<()> {
+    ) -> std::result::Result<(), LaneTransferError> {
         let gpu = device(gpus)?;
         if self.dflash_windows() {
             // The request's draft context moves into the lane; its trunk
@@ -585,9 +626,12 @@ impl MeshLanes for Qwen4Bundle {
                 .ok_or("park: no pending seed")?;
             let lane = drafter.take_lane(gpu, position, self.dflash_spare.pop())?;
             let promoted = self.promote(gpu, tag, prompt, emitted.to_vec(), remaining, None, None);
-            match promoted {
+            match &promoted {
                 Ok(()) => self.dflash_lanes.push((tag, lane)),
-                Err(_) => self.dflash_spare.push(drafter.adopt_lane(lane)),
+                Err(LaneTransferError::Refused(_)) => {
+                    self.dflash_spare.push(drafter.adopt_lane(lane));
+                }
+                Err(LaneTransferError::Transferred(_)) => self.dflash_lanes.push((tag, lane)),
             }
             return promoted;
         }
@@ -597,7 +641,9 @@ impl MeshLanes for Qwen4Bundle {
             .ok_or("an MTP lane takes a native Qwen4 MTP drafter")?;
         // A lane that owes head rows starts with its head at the target.
         if self.lanes().is_some_and(|store| store.head_lag_rows() > 0) {
-            drafter.catch_up_head_for_promotion(gpu, self)?;
+            drafter
+                .catch_up_head_for_promotion(gpu, self)
+                .map_err(|error| lane_error(true, error))?;
         }
         let sampling = drafter.naive_lane_sampling()?;
         let parts = drafter.promotion_parts()?;
@@ -639,7 +685,7 @@ impl MeshLanes for Qwen4Bundle {
         tag: u64,
         tokens: &[u32],
         mut drafter: Option<&mut dyn hipfire_runtime::spec::Speculator>,
-    ) -> Result<()> {
+    ) -> std::result::Result<(), LaneTransferError> {
         let gpu = device(gpus)?;
         let epoch = lane_epoch(tag);
         let session = self
@@ -669,6 +715,7 @@ impl MeshLanes for Qwen4Bundle {
         // swap, through the drafter's forced advance: the singleton's terminal
         // flush, row for row (a lane row is not that forward).
         let mut flush = None;
+        let mut owners_may_be_mutated = false;
         // A cancelled lane past its tokens rewinds to its mark of them (the
         // mark restores the head too: nothing of the lane's head is kept).
         let rewind = session.lane_rewinds(tag, at, tokens)?;
@@ -679,14 +726,17 @@ impl MeshLanes for Qwen4Bundle {
             if head.is_some_and(|head| head + owed != at) {
                 return Err(format!(
                     "lane record {tag}: the MTP head is at {head:?} with {owed} owed rows, the trunk at {at}"
-                ));
+                )
+                .into());
             }
             // The forced row appends the owed rows first.
             if let Some(seed) = unrun_seed(head.is_some() || dflash, at, seed, tokens) {
                 if dflash {
                     flush = Some(seed);
                 } else {
-                    self.windows(gpu, &[(tag, 0)], &[(epoch, vec![seed])])?;
+                    owners_may_be_mutated = true;
+                    self.windows(gpu, &[(tag, 0)], &[(epoch, vec![seed])])
+                        .map_err(|error| lane_error(true, error))?;
                 }
             }
             // A record that ran no forced row catches its head up here.
@@ -695,16 +745,22 @@ impl MeshLanes for Qwen4Bundle {
                     .lane_mut(&epoch)
                     .ok_or_else(|| format!("lane record {tag} disappeared"))?;
                 if lane.spec.is_some() {
+                    owners_may_be_mutated = true;
                     crate::mesh_rank_copy::flush_owed_head_rows(bundle, gpu, lane)?;
                 }
                 Ok::<(), String>(())
             })
-            .map_err(text)?;
+            .map_err(|error| lane_error(owners_may_be_mutated, error))?;
         }
         let lane = self
             .lanes()
             .and_then(|store| store.lane(&epoch))
-            .ok_or_else(|| format!("lane record {tag} disappeared"))?;
+            .ok_or_else(|| {
+                lane_error(
+                    owners_may_be_mutated,
+                    format!("lane record {tag} disappeared"),
+                )
+            })?;
         let position = lane.state.position;
         let mtp = match &lane.spec {
             None => false,
@@ -712,17 +768,28 @@ impl MeshLanes for Qwen4Bundle {
             Some(_) if rewind => true,
             Some(spec) => {
                 if spec.head.position() != position {
-                    return Err(format!(
-                        "lane record {tag}: the MTP head is at {}, the trunk at {position}",
-                        spec.head.position()
+                    return Err(lane_error(
+                        owners_may_be_mutated,
+                        format!(
+                            "lane record {tag}: the MTP head is at {}, the trunk at {position}",
+                            spec.head.position()
+                        ),
                     ));
                 }
                 let drafter = drafter
                     .as_deref_mut()
                     .and_then(|d| d.drafter_any_mut())
                     .and_then(|any| any.downcast_mut::<crate::mtp_spec::Qwen4MtpDrafter>())
-                    .ok_or("an MTP lane record continues with a native Qwen4 MTP drafter")?;
-                drafter.adopt_pending_hidden(gpu, &spec.pending_hidden)?;
+                    .ok_or_else(|| {
+                        lane_error(
+                            owners_may_be_mutated,
+                            "an MTP lane record continues with a native Qwen4 MTP drafter",
+                        )
+                    })?;
+                owners_may_be_mutated = true;
+                drafter
+                    .adopt_pending_hidden(gpu, &spec.pending_hidden)
+                    .map_err(|error| lane_error(true, error))?;
                 true
             }
         };
@@ -737,19 +804,25 @@ impl MeshLanes for Qwen4Bundle {
                 .and_then(|any| any.downcast_mut::<Dflash2Speculator>());
             match speculator {
                 Some(speculator) if context.truncate(position.min(tokens.len())) => {
+                    owners_may_be_mutated = true;
                     self.dflash_spare.push(speculator.adopt_lane(context));
                 }
                 Some(_) => {
                     self.dflash_spare.push(context);
-                    return Err(format!(
-                        "lane record {tag}: its DFlash2 context does not hold position {position}"
+                    return Err(lane_error(
+                        owners_may_be_mutated,
+                        format!(
+                            "lane record {tag}: its DFlash2 context does not hold position {position}"
+                        ),
                     ));
                 }
                 None => self.dflash_spare.push(context),
             }
         }
         // As the promotion: the resident request moves sealed.
-        self.seal_gdn_streams(gpu).map_err(text)?;
+        owners_may_be_mutated = true;
+        self.seal_gdn_streams(gpu)
+            .map_err(|error| lane_error(true, error))?;
         self.with_lanes(|store, bundle| {
             let lane = store
                 .lane_mut(&epoch)
@@ -757,16 +830,23 @@ impl MeshLanes for Qwen4Bundle {
             bundle.state.clamp_f16_valid();
             lane.state.clamp_f16_valid();
             bundle.state.swap_requests(&mut lane.state);
+            owners_may_be_mutated = true;
             if let (Some(spec), Some(mtp)) = (lane.spec.as_mut(), bundle.mtp.as_mut()) {
                 std::mem::swap(&mut mtp.state, &mut spec.head);
                 mtp.draft.set_request_state(spec.draft);
             }
             store.release(&epoch)
         })
-        .map_err(text)?;
+        .map_err(|error| lane_error(owners_may_be_mutated, error))?;
+        if hipfire_runtime::mesh_family::take_lane_transfer_fault(LaneTransferFault::Unpark) {
+            return Err(LaneTransferError::Transferred(
+                "injected failure after lane unpark swap".to_string(),
+            ));
+        }
         // The kept state continues: request-local PLE work of an earlier
         // request must not publish into it (`session_begin`'s live rule).
-        self.invalidate_ple_epoch().map_err(text)?;
+        self.invalidate_ple_epoch()
+            .map_err(|error| lane_error(true, error))?;
         let position = match flush {
             Some(seed) => {
                 let speculator = drafter
@@ -782,7 +862,8 @@ impl MeshLanes for Qwen4Bundle {
                             &[seed],
                             position,
                             &|| false,
-                        )?;
+                        )
+                        .map_err(|error| lane_error(true, error))?;
                     }
                     None => {
                         let advanced = hipfire_runtime::spec::SpecTarget::spec_advance(
@@ -793,9 +874,12 @@ impl MeshLanes for Qwen4Bundle {
                             false,
                             &|| false,
                             None,
-                        )?;
+                        )
+                        .map_err(|error| lane_error(true, error))?;
                         if matches!(advanced, hipfire_runtime::spec::SpecAdvance::Aborted) {
-                            return Err(format!("lane record {tag}: the flush aborted"));
+                            return Err(LaneTransferError::Transferred(format!(
+                                "lane record {tag}: the flush aborted"
+                            )));
                         }
                     }
                 }
@@ -811,10 +895,10 @@ impl MeshLanes for Qwen4Bundle {
         let mut session = self
             .session
             .take()
-            .ok_or("a lane record without a session")?;
+            .ok_or_else(|| lane_error(true, "a lane record without a session"))?;
         let continued = session.continue_lane(gpu, self, tag, tokens, position, route, rewind);
         self.session = Some(session);
-        continued
+        continued.map_err(|error| lane_error(true, error))
     }
 
     fn step_lanes(&mut self, gpus: &mut Gpus, rows: &[(u64, u32, bool)]) -> Result<Vec<DecodeOut>> {
