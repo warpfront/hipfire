@@ -1447,26 +1447,11 @@ impl WindowQueue for RailgunWindowQueue {
             };
         }
         self.torn_down = true;
-        let (quiescence, message) = match self.lowering.cancel_replay(observe) {
-            Ok(CancelEvidence::RetirementObserved) => {
-                self.in_flight = false;
-                (
-                    Quiescence::Proven,
-                    "queue inactivated; the end-of-pipe completion signal reached zero after inactivation (retirement observed)".to_string(),
-                )
-            }
-            Ok(CancelEvidence::InactivatedOnly) => {
-                self.in_flight = false;
-                let message = "queue inactivated but no retirement evidence was observed (redline-rocr runtime.rs:1621-1626 documents only that inactivation aborts pending executions and has no wall-clock bound)".to_string();
-                quarantine(&self.device, message.clone());
-                (Quiescence::Unknown, message)
-            }
-            Err(e) => {
-                let message = format!("queue inactivation failed: {e}");
-                quarantine(&self.device, message.clone());
-                (Quiescence::Unknown, message)
-            }
-        };
+        let cancelled = self.lowering.cancel_replay(observe);
+        if cancelled.is_ok() {
+            self.in_flight = false;
+        }
+        let (quiescence, message) = teardown_verdict(&self.device, cancelled);
         self.teardown_report = Some((quiescence.clone(), message.clone()));
         // Outputs of a torn-down window are invalid whatever was proven.
         self.failure = Some(
@@ -1572,6 +1557,31 @@ pub struct RailgunProvisionContext {
     pub installed_pack_dir: Option<PathBuf>,
     /// [`local_corpus_dir`] of `hot_dir`.
     pub local_corpus_dir: PathBuf,
+}
+
+/// Quiescence of a persistent-cancel teardown from the lowering's cancel
+/// evidence. Only observed retirement is `Proven`; every other arm
+/// quarantines `device`.
+fn teardown_verdict(
+    device: &DeviceKey,
+    cancelled: Result<CancelEvidence, String>,
+) -> (Quiescence, String) {
+    match cancelled {
+        Ok(CancelEvidence::RetirementObserved) => (
+            Quiescence::Proven,
+            "queue inactivated; the end-of-pipe completion signal reached zero after inactivation (retirement observed)".to_string(),
+        ),
+        Ok(CancelEvidence::InactivatedOnly) => {
+            let message = "queue inactivated but no retirement evidence was observed (redline-rocr runtime.rs:1621-1626 documents only that inactivation aborts pending executions and has no wall-clock bound)".to_string();
+            quarantine(device, message.clone());
+            (Quiescence::Unknown, message)
+        }
+        Err(e) => {
+            let message = format!("queue inactivation failed: {e}");
+            quarantine(device, message.clone());
+            (Quiescence::Unknown, message)
+        }
+    }
 }
 
 /// The `DeviceQuarantined` refusal of a submit on `key`, or `None` when the
@@ -1709,6 +1719,24 @@ mod tests {
         assert!(failure.message.contains("no retirement evidence (test)"));
         crate::railgun_quarantine::clear_for_test(&key);
         assert!(quarantine_refusal(&key).is_none());
+    }
+
+    #[test]
+    fn teardown_without_retirement_evidence_quarantines() {
+        let key = DeviceKey::from_pci("test:window-teardown-verdict");
+        let (quiescence, _) = teardown_verdict(&key, Ok(CancelEvidence::RetirementObserved));
+        assert_eq!(quiescence, Quiescence::Proven);
+        assert!(quarantine_refusal(&key).is_none());
+        // What `cancel_replay_observed` reports after a wait failure whose
+        // completion signal never reached zero.
+        let (quiescence, _) = teardown_verdict(&key, Ok(CancelEvidence::InactivatedOnly));
+        assert_eq!(quiescence, Quiescence::Unknown);
+        assert!(quarantine_refusal(&key).is_some());
+        crate::railgun_quarantine::clear_for_test(&key);
+        let (quiescence, _) = teardown_verdict(&key, Err("inactivate failed".into()));
+        assert_eq!(quiescence, Quiescence::Unknown);
+        assert!(quarantine_refusal(&key).is_some());
+        crate::railgun_quarantine::clear_for_test(&key);
     }
     use crate::replay::railgun_lower::KernargMismatch;
     use railgun_corpus::window::{

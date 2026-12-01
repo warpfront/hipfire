@@ -15,6 +15,11 @@ use redline_rocr::{
     Pm4BuildError, QueueDepthReport, QueueSet, RuntimeError,
 };
 
+/// How long a failed wait's teardown polls the completion signal after
+/// inactivation for retirement evidence. Only a signal that reaches zero in
+/// this window makes the failure `Quiescence::Proven`.
+const TEARDOWN_OBSERVE: Duration = Duration::from_millis(500);
+
 /// Publish each lane's PM4 scratch ring as its queue's own, so a queue
 /// restored after KFD eviction keeps it ([`QueueSet::bind_scratch`],
 /// HIPF-347). Lane `i` of every phase runs on queue `i`, so all of a lane's
@@ -120,6 +125,11 @@ pub struct SingleQueuePm4Ib {
     dispatch_workgroup_offsets: Vec<usize>,
     usable: bool,
     in_flight: bool,
+    /// No published replay is outstanding without retirement evidence: set
+    /// on create, cleared at doorbell publication, and set again only when
+    /// the completion signal reached zero or a submit error proved nothing
+    /// was published. Inactivation alone never sets it.
+    retired: bool,
 }
 
 impl SingleQueuePm4Ib {
@@ -438,6 +448,7 @@ impl SingleQueuePm4Ib {
             dispatch_workgroup_offsets,
             usable: true,
             in_flight: false,
+            retired: true,
         })
     }
 
@@ -513,27 +524,15 @@ impl SingleQueuePm4Ib {
         self.in_flight
     }
 
+    /// Stop the replay and prove it retired: inactivate every queue, then
+    /// poll the completion signal for up to `TEARDOWN_OBSERVE`. `Ok` only when
+    /// the replay was never published, completed, or its signal reached zero
+    /// after inactivation; inactivation alone returns
+    /// [`ReplayError::RetirementUnobserved`] with the replay kept in flight.
     pub fn quiesce(&mut self) -> Result<(), ReplayError> {
-        if !self.in_flight {
-            return Ok(());
-        }
-        match self.queues.inactivate_all() {
-            Ok(()) => {
-                apply_quiescence_transition(
-                    &mut self.in_flight,
-                    &mut self.usable,
-                    QuiescenceTransition::Cancelled,
-                );
-                Ok(())
-            }
-            Err(error) => {
-                apply_quiescence_transition(
-                    &mut self.in_flight,
-                    &mut self.usable,
-                    QuiescenceTransition::Failed,
-                );
-                Err(error.into())
-            }
+        match self.cancel_replay_observed(TEARDOWN_OBSERVE)? {
+            CancelEvidence::RetirementObserved => Ok(()),
+            CancelEvidence::InactivatedOnly => Err(ReplayError::RetirementUnobserved),
         }
     }
 
@@ -770,12 +769,16 @@ impl SingleQueuePm4Ib {
         }
         // Mark in-flight before doorbell publication.
         self.in_flight = true;
+        self.retired = false;
         if let Err(error) = self.queues.ring_prepared() {
             apply_quiescence_transition(
                 &mut self.in_flight,
                 &mut self.usable,
                 QuiescenceTransition::Cancelled,
             );
+            // `ring_prepared` refuses before any doorbell and inactivates:
+            // nothing was published.
+            self.retired = true;
             return Err((error.into(), Quiescence::Proven));
         }
         Ok(())
@@ -795,7 +798,9 @@ impl SingleQueuePm4Ib {
     /// [`Self::replay_and_wait_checked`] with unchanged timeout, watchdog
     /// and quiescence semantics. `Ok(())` immediately when no replay is in
     /// flight. On timeout or queue fault the queues are inactivated and the
-    /// error carries `Proven` only when that teardown succeeded.
+    /// error carries `Proven` only when the completion signal then reached
+    /// zero within `TEARDOWN_OBSERVE`; otherwise `Unknown` with the replay
+    /// still in flight.
     ///
     /// The 5 s bound is eviction-aware: when it expires while the process's
     /// KFD `evicted_ms` counter is still rising, the deadline is extended by
@@ -816,6 +821,7 @@ impl SingleQueuePm4Ib {
                     &mut self.usable,
                     QuiescenceTransition::Completed,
                 );
+                self.retired = true;
                 Ok(())
             }
             Err(operation) => self.teardown_after_wait_failure(operation),
@@ -831,31 +837,17 @@ impl SingleQueuePm4Ib {
         if let Some((start_tick, end_tick)) = self.timestamp_progress() {
             eprintln!("HIPFIRE_REDLINE_PM4_PROGRESS start_tick={start_tick} end_tick={end_tick}");
         }
-        match self.queues.inactivate_all() {
-            Ok(()) => {
-                apply_quiescence_transition(
-                    &mut self.in_flight,
-                    &mut self.usable,
-                    QuiescenceTransition::Cancelled,
-                );
-                Err((operation.into(), Quiescence::Proven))
-            }
-            Err(teardown) => {
-                apply_quiescence_transition(
-                    &mut self.in_flight,
-                    &mut self.usable,
-                    QuiescenceTransition::Failed,
-                );
-                Err((
-                    RuntimeError::OperationAndTeardown {
-                        operation: Box::new(operation),
-                        teardown: Box::new(teardown),
-                    }
-                    .into(),
-                    Quiescence::Unknown,
-                ))
-            }
-        }
+        let inactivated = self.queues.inactivate_all();
+        let queues = &self.queues;
+        let completion = &self.completion;
+        settle_wait_failure(
+            &mut self.in_flight,
+            &mut self.usable,
+            &mut self.retired,
+            operation,
+            inactivated,
+            || queues.wait_signal(completion, TEARDOWN_OBSERVE),
+        )
     }
 
     /// Like [`Self::wait_replay_checked`] with a caller `timeout`, but a plain
@@ -878,6 +870,7 @@ impl SingleQueuePm4Ib {
                     &mut self.usable,
                     QuiescenceTransition::Completed,
                 );
+                self.retired = true;
                 Ok(ReplayWait::Complete)
             }
             BoundedWait::Timeout => Ok(ReplayWait::Pending),
@@ -898,32 +891,96 @@ impl SingleQueuePm4Ib {
     /// [`CancelEvidence::RetirementObserved`] is reported only when the same
     /// end-of-pipe completion signal that proves normal quiescence reached
     /// zero after inactivation; otherwise [`CancelEvidence::InactivatedOnly`],
-    /// which callers must treat as `Quiescence::Unknown`. Not in flight
-    /// returns `RetirementObserved`.
+    /// which callers must treat as `Quiescence::Unknown`, with the replay
+    /// kept in flight so a later call re-observes and drop retries the
+    /// inactivation. A replay already observed retired (normal completion,
+    /// a signal that reached zero after inactivation, or a submit refused
+    /// before publication) returns `RetirementObserved` without touching the
+    /// queue.
     pub fn cancel_replay_observed(
         &mut self,
         observe: Duration,
     ) -> Result<CancelEvidence, ReplayError> {
-        if !self.in_flight {
-            return Ok(CancelEvidence::RetirementObserved);
-        }
-        if let Err(error) = self.queues.inactivate_all() {
-            apply_quiescence_transition(
-                &mut self.in_flight,
-                &mut self.usable,
-                QuiescenceTransition::Failed,
-            );
-            return Err(error.into());
-        }
-        apply_quiescence_transition(
+        let completion = &self.completion;
+        cancel_observed(
             &mut self.in_flight,
             &mut self.usable,
-            QuiescenceTransition::Cancelled,
-        );
-        Ok(cancel_evidence(
-            self.queues.wait_signal(&self.completion, observe),
-        ))
+            &mut self.retired,
+            &mut self.queues,
+            QueueSet::inactivate_all,
+            |queues| queues.wait_signal(completion, observe),
+        )
+        .map_err(ReplayError::from)
     }
+}
+
+/// Shared state machine for a wait failure: `inactivate` is the result of
+/// inactivating every queue and `observe` polls the completion signal for a
+/// bounded window. Inactivation success is not retirement evidence (ROCr's
+/// `hsa_queue_inactivate` reports success whatever the kernel queue destroy
+/// returned), so the failure is `Proven` only when the end-of-pipe signal
+/// reached zero after it. Otherwise `Unknown`, with `in_flight` kept so a
+/// later cancel re-observes and drop retries the inactivation.
+fn settle_wait_failure(
+    in_flight: &mut bool,
+    usable: &mut bool,
+    retired: &mut bool,
+    operation: RuntimeError,
+    inactivate: Result<(), RuntimeError>,
+    observe: impl FnOnce() -> Result<(), RuntimeError>,
+) -> Result<(), (ReplayError, Quiescence)> {
+    match cancel_observed(
+        in_flight,
+        usable,
+        retired,
+        &mut (),
+        |_| inactivate,
+        |_| observe(),
+    ) {
+        Ok(CancelEvidence::RetirementObserved) => Err((operation.into(), Quiescence::Proven)),
+        Ok(CancelEvidence::InactivatedOnly) => Err((operation.into(), Quiescence::Unknown)),
+        Err(teardown) => Err((
+            RuntimeError::OperationAndTeardown {
+                operation: Box::new(operation),
+                teardown: Box::new(teardown),
+            }
+            .into(),
+            Quiescence::Unknown,
+        )),
+    }
+}
+
+/// Shared evidence rule of every stop path: `inactivate` every queue, then
+/// `observe_signal` polls the completion signal. Only a signal that reached
+/// zero records the `Cancelled` transition and sets `retired`; otherwise the
+/// `Failed` transition keeps the replay in flight. Already `retired` returns
+/// `RetirementObserved` without touching the queue.
+fn cancel_observed<Q>(
+    in_flight: &mut bool,
+    usable: &mut bool,
+    retired: &mut bool,
+    queues: &mut Q,
+    inactivate: impl FnOnce(&mut Q) -> Result<(), RuntimeError>,
+    observe_signal: impl FnOnce(&Q) -> Result<(), RuntimeError>,
+) -> Result<CancelEvidence, RuntimeError> {
+    if *retired {
+        return Ok(CancelEvidence::RetirementObserved);
+    }
+    if let Err(error) = inactivate(queues) {
+        apply_quiescence_transition(in_flight, usable, QuiescenceTransition::Failed);
+        return Err(error);
+    }
+    let evidence = cancel_evidence(observe_signal(queues));
+    match evidence {
+        CancelEvidence::RetirementObserved => {
+            apply_quiescence_transition(in_flight, usable, QuiescenceTransition::Cancelled);
+            *retired = true;
+        }
+        CancelEvidence::InactivatedOnly => {
+            apply_quiescence_transition(in_flight, usable, QuiescenceTransition::Failed);
+        }
+    }
+    Ok(evidence)
 }
 
 /// Outcome of [`SingleQueuePm4Ib::wait_replay_bounded_checked`].
@@ -3588,6 +3645,9 @@ pub enum ReplayError {
     },
     AlreadyInFlight,
     GraphInactive,
+    /// Queues were inactivated but the completion signal did not reach zero
+    /// within the observation window: the replay may still be executing.
+    RetirementUnobserved,
     LaneOutOfRange {
         node: usize,
         lane: usize,
@@ -3683,6 +3743,10 @@ impl fmt::Display for ReplayError {
             Self::GraphInactive => write!(
                 f,
                 "the AQL graph was inactivated after cancellation, timeout, or queue fault"
+            ),
+            Self::RetirementUnobserved => write!(
+                f,
+                "queues inactivated but the completion signal did not reach zero: retirement unproven"
             ),
             Self::LaneOutOfRange {
                 node,
@@ -4197,5 +4261,132 @@ mod tests {
             ),
             Err(ReplayError::PolicyShapeMismatch { .. })
         ));
+    }
+
+    fn timed_out() -> RuntimeError {
+        RuntimeError::SignalTimeout {
+            signal: 1,
+            timeout: Duration::from_secs(5),
+        }
+    }
+
+    fn settle(
+        inactivate: Result<(), RuntimeError>,
+        signal: Result<(), RuntimeError>,
+    ) -> (Quiescence, bool, bool, bool) {
+        let (mut in_flight, mut usable, mut retired) = (true, true, false);
+        let quiescence = settle_wait_failure(
+            &mut in_flight,
+            &mut usable,
+            &mut retired,
+            timed_out(),
+            inactivate,
+            || signal,
+        )
+        .expect_err("a failed wait stays an error")
+        .1;
+        (quiescence, in_flight, usable, retired)
+    }
+
+    #[test]
+    fn wait_failure_with_inactivate_ok_and_live_signal_is_not_proven() {
+        let (quiescence, in_flight, usable, retired) = settle(Ok(()), Err(timed_out()));
+        assert_eq!(quiescence, Quiescence::Unknown);
+        assert!(in_flight, "drop must retry inactivation");
+        assert!(!usable);
+        assert!(!retired);
+    }
+
+    #[test]
+    fn wait_failure_with_inactivate_ok_and_signal_at_zero_is_proven() {
+        let (quiescence, in_flight, usable, retired) = settle(Ok(()), Ok(()));
+        assert_eq!(quiescence, Quiescence::Proven);
+        assert!(!in_flight);
+        assert!(!usable);
+        assert!(retired);
+    }
+
+    #[test]
+    fn wait_failure_with_inactivate_error_is_unknown_and_skips_observation() {
+        let (mut in_flight, mut usable, mut retired) = (true, true, false);
+        let (_, quiescence) = settle_wait_failure(
+            &mut in_flight,
+            &mut usable,
+            &mut retired,
+            timed_out(),
+            Err(timed_out()),
+            || panic!("no observation without inactivation"),
+        )
+        .unwrap_err();
+        assert_eq!(quiescence, Quiescence::Unknown);
+        assert!(in_flight && !usable && !retired);
+    }
+
+    fn cancel(
+        in_flight: &mut bool,
+        usable: &mut bool,
+        retired: &mut bool,
+        signal: Result<(), RuntimeError>,
+    ) -> CancelEvidence {
+        cancel_observed(in_flight, usable, retired, &mut (), |_| Ok(()), |_| signal).unwrap()
+    }
+
+    #[test]
+    fn cancel_after_unproven_wait_failure_is_not_retirement_observed() {
+        let (mut in_flight, mut usable, mut retired) = (true, true, false);
+        let _ = settle_wait_failure(
+            &mut in_flight,
+            &mut usable,
+            &mut retired,
+            timed_out(),
+            Ok(()),
+            || Err(timed_out()),
+        );
+        assert_eq!(
+            cancel(&mut in_flight, &mut usable, &mut retired, Err(timed_out())),
+            CancelEvidence::InactivatedOnly
+        );
+        // Still unproven: in flight, so drop retries and a later call looks
+        // at the signal again instead of trusting a cleared flag.
+        assert!(in_flight && !retired);
+        assert_eq!(
+            cancel(&mut in_flight, &mut usable, &mut retired, Err(timed_out())),
+            CancelEvidence::InactivatedOnly
+        );
+    }
+
+    #[test]
+    fn cancel_after_unproven_wait_failure_observes_late_retirement() {
+        let (mut in_flight, mut usable, mut retired) = (true, true, false);
+        let _ = settle_wait_failure(
+            &mut in_flight,
+            &mut usable,
+            &mut retired,
+            timed_out(),
+            Ok(()),
+            || Err(timed_out()),
+        );
+        assert_eq!(
+            cancel(&mut in_flight, &mut usable, &mut retired, Ok(())),
+            CancelEvidence::RetirementObserved
+        );
+        assert!(retired);
+    }
+
+    #[test]
+    fn retired_replay_reports_retirement_without_touching_the_queue() {
+        // Completed or never-published replays keep reporting retirement.
+        let (mut in_flight, mut usable, mut retired) = (false, true, true);
+        let evidence = cancel_observed(
+            &mut in_flight,
+            &mut usable,
+            &mut retired,
+            &mut (),
+            |_| panic!("no inactivation"),
+            |_| panic!("no observation"),
+        )
+        .unwrap();
+        assert_eq!(evidence, CancelEvidence::RetirementObserved);
+        assert!(usable);
     }
 }
