@@ -100,8 +100,21 @@ impl Inkling2Weights {
 
         // Typed layout: certify the XTS census, headers and sidecars on the
         // host before anything reaches the GPU. Legacy files skip this.
+        // The rung rides in the file metadata; the cert enforces the rung's
+        // embed rule (symmetric on `base`, affine allowed on `xt`).
         let xts = if cfg.mq4_layout.is_xts() {
-            Some(certify_xts(&tensors, cfg)?)
+            let tier: Option<String> = serde_json::from_str::<serde_json::Value>(&hfq.metadata_json)
+                .ok()
+                .and_then(|meta| {
+                    meta.pointer("/hipfire_product_tier")
+                        .and_then(|v| v.as_str())
+                        .map(str::to_string)
+                });
+            Some(certify_xts(
+                &tensors,
+                cfg,
+                XtsTier::from_product_tier(tier.as_deref()),
+            )?)
         } else {
             None
         };
@@ -512,12 +525,34 @@ fn xts_certify_layer(
     })
 }
 
+/// Certified rung of a `qt44-padded-awq-v1` file: the embed container is the
+/// only census difference (`xt` keeps the incumbent affine bytes, `base`
+/// encodes it symmetric). Stamped as `hipfire_product_tier` at quantize time.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum XtsTier {
+    Xt,
+    Base,
+}
+
+impl XtsTier {
+    /// `base` selects the base rung; anything else (including absent) means
+    /// `xt`, the only other rung the cert admits.
+    pub fn from_product_tier(tier: Option<&str>) -> Self {
+        if tier == Some("base") {
+            Self::Base
+        } else {
+            Self::Xt
+        }
+    }
+}
+
 /// Certify the `qt44-padded-awq-v1` census, shapes/strides, symmetric headers
 /// and sidecars of `tensors` against `cfg` (host only, rayon). A model-global
 /// symmetric flag is never consulted: every qt44 half is read.
 pub fn certify_xts(
     tensors: &HashMap<String, RawTensor>,
     cfg: &crate::config::Inkling2Config,
+    tier: XtsTier,
 ) -> Result<XtsCertificate, String> {
     use rayon::prelude::*;
     use std::collections::BTreeSet;
@@ -542,8 +577,8 @@ pub fn certify_xts(
         layers.push(r?);
     }
 
-    // Token IO: embed qt44 (incumbent affine bytes allowed, no sidecar),
-    // unembed symmetric qt44.
+    // Token IO: embed qt44 (incumbent affine bytes allowed on `xt`, symmetric
+    // required on `base`; no sidecar), unembed symmetric qt44.
     fn io<'a>(
         tensors: &'a HashMap<String, RawTensor>,
         d: XtsDims,
@@ -565,7 +600,10 @@ pub fn certify_xts(
         }
         Ok(t)
     }
-    io(tensors, d, "model.llm.embed.weight")?;
+    let embed = io(tensors, d, "model.llm.embed.weight")?;
+    if tier == XtsTier::Base {
+        xts_check_symmetric("model.llm.embed.weight", &embed.data)?;
+    }
     let unembed = io(tensors, d, "model.llm.unembed.weight")?;
     xts_check_symmetric("model.llm.unembed.weight", &unembed.data)?;
 
@@ -1380,7 +1418,17 @@ pub(crate) mod xts_tests {
     }
 
     fn err_of(map: &HashMap<String, RawTensor>, cfg: &Inkling2Config) -> String {
-        certify_xts(map, cfg)
+        certify_xts(map, cfg, XtsTier::Xt)
+            .err()
+            .expect("certification must fail")
+    }
+
+    fn err_of_tier(
+        map: &HashMap<String, RawTensor>,
+        cfg: &Inkling2Config,
+        tier: XtsTier,
+    ) -> String {
+        certify_xts(map, cfg, tier)
             .err()
             .expect("certification must fail")
     }
@@ -1391,7 +1439,7 @@ pub(crate) mod xts_tests {
     #[test]
     fn valid_tiny_layout_certifies() {
         let cfg = tiny_cfg();
-        let cert = certify_xts(&build(&cfg), &cfg).unwrap();
+        let cert = certify_xts(&build(&cfg), &cfg, XtsTier::Xt).unwrap();
         assert_eq!(cert.symmetric_layers(), 2);
         assert_eq!(cert.awq_sidecars, 2 * (6 + 2 * 2));
         assert_eq!((cert.down_k_logical, cert.down_k_physical), (128, 256));
@@ -1400,6 +1448,26 @@ pub(crate) mod xts_tests {
             .layers
             .iter()
             .all(|l| l.dense_sidecars == 6 && l.expert_sidecars == 4));
+    }
+
+    #[test]
+    fn base_tier_requires_a_symmetric_embed() {
+        let cfg = tiny_cfg();
+        // The xt fixture carries the incumbent affine embed: rejected on base.
+        let e = err_of_tier(&build(&cfg), &cfg, XtsTier::Base);
+        assert!(
+            e.contains("model.llm.embed.weight") && e.contains("not symmetric"),
+            "{e}"
+        );
+        // Symmetric embed certifies on base with the same census.
+        let mut map = build(&cfg);
+        map.insert("model.llm.embed.weight".into(), {
+            let mut t = map["model.llm.embed.weight"].clone();
+            t.data = sym_qt44(cfg.vocab_size, cfg.n_embd, 7);
+            t
+        });
+        let cert = certify_xts(&map, &cfg, XtsTier::Base).unwrap();
+        assert!(cert.unembed_symmetric);
     }
 
     #[test]
@@ -1622,7 +1690,7 @@ pub(crate) mod xts_tests {
     fn xts_f32_divides_columns_by_sidecar_and_slices_down() {
         let cfg = tiny_cfg();
         let map = build(&cfg);
-        let cert = certify_xts(&map, &cfg).unwrap();
+        let cert = certify_xts(&map, &cfg, XtsTier::Xt).unwrap();
         let w = weights_with(map.clone(), Some(cert));
 
         // Dense tensor with a non-unit (2.0) sidecar: deq(W) / 2 per column.

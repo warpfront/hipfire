@@ -14,11 +14,32 @@
 //! | `layers.L.mlp.experts.e.gate_up_proj.weight` | 44 sym | `[2*inter, hidden]` | `[hidden]` |
 //! | `layers.L.mlp.experts.e.down_proj.weight` | 44 sym | `[hidden, 1280]` (logical K 1152, zero tail **before** FWHT) | `[1280]`, tail 1.0 |
 //! | `layers.L.mlp.gate.weight` (router) | 1 (F16 from source) | `[experts, hidden]` | none |
-//! | `embed.weight` | 44 affine (the incumbent encoder, not symmetric) | `[vocab, hidden]` | none |
+//! | `embed.weight` | 44 affine (xt) / 44 symmetric (base), never a sidecar | `[vocab, hidden]` | none |
 //! | `unembed.weight` | 44 symmetric RTN | `[vocab, hidden]` | none |
 //!
 //! The sidecars are all-ones F16 in B (a real S=1 RTN control) and H2's `S` in
 //! C. Every other tensor is whatever the legacy arch-24 path emits.
+//!
+//! ## Rung map (arch-24 concrete; `pro` is provisional)
+//!
+//! Rungs name a ladder position (`ladder.md` §2), not a tensor list. Mapped
+//! onto this substrate via the existing `--tier` machinery:
+//!
+//! | rung | flag | embed | unembed | dense / experts | routers |
+//! |---|---|---|---|---|
+//! | `xt` | `--tier xt` | qt44 **affine** (incumbent encoder) | qt44 symmetric | qt44 symmetric + AWQ sidecars | F16 |
+//! | `base` | `--tier base` | qt44 **symmetric** | qt44 symmetric | qt44 symmetric + AWQ sidecars | F16 |
+//! | `pro` | `--tier pro` | **refused** (stubbed): the MoE `pro` role is a maintainer decision (tiers plan §5.4 draft PR) |
+//!
+//! `base` is the matched-tier symmetric control for the Lloyd-vs-symmetric
+//! KLD gate: same role map as the `mq4l-experts` base-tier file (which keeps
+//! routers/embed/unembed/dense at base width), with the symmetric+AWQ body in
+//! place of affine-dense + Lloyd experts. `xt` and `base` differ **only** in
+//! the embed container, so both ride the identical loader/prefill/decode fast
+//! path with no new kernels.
+//!
+//! `shortcut: embed stays qt44 (the packed embed row path decodes qt44
+//! only); the Q8 embed lift waits on an embed row path that supports it.`
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs::File;
@@ -239,15 +260,22 @@ pub(crate) fn encode_attn(
     Ok(vec![qt44_tensor(name, rows, k, q), sidecar_tensor(name, k)])
 }
 
-/// Embedding: the incumbent affine qt44 encoder (bytes equal A's), no sidecar.
-/// The global symmetric request must not reach this tensor.
-pub(crate) fn encode_embed(name: &str, data: &[f32], rows: usize, k: usize) -> Vec<HfqTensor> {
-    vec![qt44_tensor(
-        name,
-        rows,
-        k,
-        quantize_padded_rows(data, rows, k, k, false),
-    )]
+/// Embedding: qt44 with no sidecar. `xt` keeps the incumbent affine encoder
+/// (bytes equal A's); `base` encodes symmetric so the rung carries the
+/// symmetric body on every weight role. The global symmetric request must not
+/// reach the `xt` tensor, and the symmetric arm is verified at encode time.
+pub(crate) fn encode_embed(
+    name: &str,
+    data: &[f32],
+    rows: usize,
+    k: usize,
+    symmetric: bool,
+) -> Result<Vec<HfqTensor>, String> {
+    let q = quantize_padded_rows(data, rows, k, k, symmetric);
+    if symmetric {
+        crate::raon::verify_symmetric_headers(name, &q)?;
+    }
+    Ok(vec![qt44_tensor(name, rows, k, q)])
 }
 
 /// Unembedding: symmetric qt44 RTN, no sidecar.
@@ -511,9 +539,15 @@ pub(crate) fn validate_template(
 ) -> Result<(), String> {
     let meta: serde_json::Value = serde_json::from_str(metadata_json)
         .map_err(|e| format!("input HFQ metadata is invalid JSON: {e}"))?;
-    require_str(&meta, "/hipfire_product_tier", "xt").map_err(|_| {
-        "final-code import requires an HFQ with hipfire_product_tier=`xt`".to_string()
-    })?;
+    let tier = meta
+        .pointer("/hipfire_product_tier")
+        .and_then(|v| v.as_str())
+        .unwrap_or("");
+    if tier != "xt" && tier != "base" {
+        return Err(
+            "final-code import requires an HFQ with hipfire_product_tier=`xt` or `base`".to_string(),
+        );
+    }
     require_str(&meta, "/hipfire_base_format", "mq4v2")
         .map_err(|_| "final-code import requires an MQ4V2 XT source artifact".to_string())?;
     require_str(&meta, &format!("/{LAYOUT_KEY}"), LAYOUT_NAME)?;
@@ -797,18 +831,24 @@ pub(crate) fn rewrite_front_matter(
 pub(crate) struct Recipe {
     /// `--tier xt --mq4v2-symmetric --format mq4v2`: the XTS layout (B).
     pub(crate) xts: bool,
-    /// Routers kept F16 from the source (implied by `xts`, or `--inkling2-f16-router`).
+    /// `--tier base --mq4v2-symmetric --format mq4v2`: the symmetric base
+    /// rung — same qt44 body as `xts`, embed symmetric instead of affine.
+    pub(crate) base: bool,
+    /// Routers kept F16 from the source (implied by `xts`/`base`, or `--inkling2-f16-router`).
     pub(crate) f16_router: bool,
 }
 
 /// Resolve and validate the arch-24 recipe. Other architectures and arch 24
-/// without `--tier xt --mq4v2-symmetric` keep their legacy output; every flag the
-/// XTS writer would silently ignore is refused instead.
+/// without `--tier {xt,base} --mq4v2-symmetric` keep their legacy output;
+/// every flag the XTS writer would silently ignore is refused instead.
+/// `--tier pro` with `--mq4v2-symmetric` is refused outright: the MoE `pro`
+/// role is a maintainer decision (tiers plan §5.4 draft PR), not baked here.
 pub(crate) fn resolve_recipe(
     args: &crate::cli::QuantizeArgs,
     arch_id: u32,
-    tier_is_xt: bool,
+    tier: Option<crate::model_filter::ProductTier>,
 ) -> Result<Recipe, String> {
+    use crate::model_filter::ProductTier::{Base, Pro, Xt};
     if arch_id != ARCH_ID {
         if args.inkling2_f16_router {
             return Err(
@@ -817,20 +857,32 @@ pub(crate) fn resolve_recipe(
         }
         return Ok(Recipe {
             xts: false,
+            base: false,
             f16_router: false,
         });
     }
+    let tier_is_xt = tier == Some(Xt);
+    let tier_is_base = tier == Some(Base);
+    if tier == Some(Pro) && args.mq4v2_symmetric {
+        return Err(
+            "--tier pro --mq4v2-symmetric is not defined: the Inkling-2 MoE `pro` role \
+             is a maintainer decision (tiers plan §5.4 draft PR); refusing instead of guessing"
+                .into(),
+        );
+    }
     let xts = tier_is_xt && args.mq4v2_symmetric;
-    if xts {
+    let base = tier_is_base && args.mq4v2_symmetric;
+    if xts || base {
+        let rung = if xts { "xt" } else { "base" };
         if args.format != "mq4v2" {
             return Err(format!(
-                "the Inkling-2 XTS layout (--tier xt --mq4v2-symmetric) requires --format mq4v2, got {}",
+                "the Inkling-2 {rung} layout (--tier {rung} --mq4v2-symmetric) requires --format mq4v2, got {}",
                 args.format
             ));
         }
         let refused: [(&str, bool); 15] = [
             (
-                "--inkling2-f16-router (already implied by the XTS layout)",
+                "--inkling2-f16-router (already implied by the rung layout)",
                 args.inkling2_f16_router,
             ),
             ("--awq", args.awq),
@@ -856,13 +908,14 @@ pub(crate) fn resolve_recipe(
         ];
         if let Some((flag, _)) = refused.iter().find(|(_, set)| *set) {
             return Err(format!(
-                "{flag} cannot be combined with the Inkling-2 XTS layout (qt44-padded-awq-v1)"
+                "{flag} cannot be combined with the Inkling-2 {rung} layout (qt44-padded-awq-v1)"
             ));
         }
     }
     Ok(Recipe {
         xts,
-        f16_router: xts || args.inkling2_f16_router,
+        base,
+        f16_router: xts || base || args.inkling2_f16_router,
     })
 }
 
@@ -1094,7 +1147,7 @@ mod tests {
     fn inkling2_xts_embed_is_the_affine_encoder_not_symmetric() {
         let l = tiny();
         let data = rand_f32(l.vocab * l.hidden, 5);
-        let e = encode_embed("model.llm.embed.weight", &data, l.vocab, l.hidden);
+        let e = encode_embed("model.llm.embed.weight", &data, l.vocab, l.hidden, false).unwrap();
         assert_eq!(e.len(), 1, "embed carries no sidecar");
         let s1 = gen_fwht_signs(42, 256);
         let s2 = gen_fwht_signs(1042, 256);
@@ -1115,6 +1168,21 @@ mod tests {
             u[0].data,
             quantize_mq4g256v2_symmetric(&data, l.vocab, l.hidden, &s1, &s2)
         );
+    }
+
+    #[test]
+    fn inkling2_base_embed_is_symmetric_qt44() {
+        let l = tiny();
+        let data = rand_f32(l.vocab * l.hidden, 5);
+        let e = encode_embed("model.llm.embed.weight", &data, l.vocab, l.hidden, true).unwrap();
+        assert_eq!(e.len(), 1, "embed carries no sidecar");
+        let s1 = gen_fwht_signs(42, 256);
+        let s2 = gen_fwht_signs(1042, 256);
+        assert_eq!(
+            e[0].data,
+            quantize_mq4g256v2_symmetric(&data, l.vocab, l.hidden, &s1, &s2)
+        );
+        assert_eq!(e[0].quant_type as u8, 44);
     }
 
     // ── router keep and recipe resolution ───────────────────────────────────
@@ -1157,8 +1225,11 @@ mod tests {
             .try_get_matches_from(argv)
             .unwrap();
         let args = crate::cli::QuantizeArgs::from_arg_matches(&matches).unwrap();
-        let tier_xt = args.tier.as_deref() == Some("xt");
-        resolve_recipe(&args, args.arch_id.unwrap_or(0), tier_xt)
+        let tier = args
+            .tier
+            .as_deref()
+            .and_then(crate::model_filter::ProductTier::from_flag);
+        resolve_recipe(&args, args.arch_id.unwrap_or(0), tier)
     }
 
     #[test]
@@ -1176,19 +1247,57 @@ mod tests {
             recipe(&xts).unwrap(),
             Recipe {
                 xts: true,
+                base: false,
                 f16_router: true
             }
+        );
+        // Base rung: same body, same refusals, embed symmetric instead of affine.
+        let base = [
+            "--arch-id",
+            "24",
+            "--format",
+            "mq4v2",
+            "--tier",
+            "base",
+            "--mq4v2-symmetric",
+        ];
+        assert_eq!(
+            recipe(&base).unwrap(),
+            Recipe {
+                xts: false,
+                base: true,
+                f16_router: true
+            }
+        );
+        // Pro with the symmetric flag is refused (stubbed): the MoE `pro`
+        // role is a maintainer decision, not baked here.
+        let pro_err = recipe(&[
+            "--arch-id",
+            "24",
+            "--format",
+            "mq4v2",
+            "--tier",
+            "pro",
+            "--mq4v2-symmetric",
+        ])
+        .unwrap_err();
+        assert!(
+            pro_err.contains("maintainer decision"),
+            "unexpected: {pro_err}"
         );
         // Legacy arch-24 invocations: nothing changes.
         for legacy in [
             vec!["--arch-id", "24", "--format", "mq4v2"],
             vec!["--arch-id", "24", "--format", "mq4v2", "--mq4v2-symmetric"],
             vec!["--arch-id", "24", "--format", "mq4v2", "--tier", "xt"],
+            vec!["--arch-id", "24", "--format", "mq4v2", "--tier", "base"],
+            vec!["--arch-id", "24", "--format", "mq4v2", "--tier", "pro"],
         ] {
             assert_eq!(
                 recipe(&legacy).unwrap(),
                 Recipe {
                     xts: false,
+                    base: false,
                     f16_router: false
                 },
                 "{legacy:?}"
@@ -1206,6 +1315,7 @@ mod tests {
             .unwrap(),
             Recipe {
                 xts: false,
+                base: false,
                 f16_router: true
             }
         );
@@ -1223,6 +1333,7 @@ mod tests {
             .unwrap(),
             Recipe {
                 xts: false,
+                base: false,
                 f16_router: false
             }
         );
@@ -1237,10 +1348,16 @@ mod tests {
             let mut v = xts.to_vec();
             v.extend_from_slice(extra);
             assert!(recipe(&v).is_err(), "{extra:?}");
+            let mut b = base.to_vec();
+            b.extend_from_slice(extra);
+            assert!(recipe(&b).is_err(), "{extra:?}");
         }
         let mut v = xts.to_vec();
         v[3] = "mq4";
         assert!(recipe(&v).unwrap_err().contains("--format mq4v2"));
+        let mut b = base.to_vec();
+        b[3] = "mq4";
+        assert!(recipe(&b).unwrap_err().contains("--format mq4v2"));
     }
 
     // ── census ──────────────────────────────────────────────────────────────
@@ -1309,12 +1426,16 @@ mod tests {
             )
             .unwrap(),
         );
-        t.extend(encode_embed(
-            "model.llm.embed.weight",
-            &rand_f32(l.vocab * l.hidden, 32),
-            l.vocab,
-            l.hidden,
-        ));
+        t.extend(
+            encode_embed(
+                "model.llm.embed.weight",
+                &rand_f32(l.vocab * l.hidden, 32),
+                l.vocab,
+                l.hidden,
+                false,
+            )
+            .unwrap(),
+        );
         t
     }
 
@@ -1806,10 +1927,14 @@ mod tests {
         let bf = RuntimeHfqFile::open_with_reap_plan(&b, None).unwrap();
         let tensors = bf.tensors();
         validate_template(&l, &bf.metadata_json, tensors).unwrap();
+        // The base rung imports through the same template as xt.
+        let base_meta = bf.metadata_json.replace("\"xt\"", "\"base\"");
+        assert_ne!(base_meta, bf.metadata_json);
+        validate_template(&l, &base_meta, tensors).unwrap();
         for (from, to, needle) in [
             ("qt44-padded-awq-v1", "qt44-other", LAYOUT_KEY),
             ("\"rtn-s1\"", "\"h2-v1\"", "rtn-s1"),
-            ("\"xt\"", "\"base\"", "hipfire_product_tier"),
+            ("\"xt\"", "\"pro\"", "hipfire_product_tier"),
             (
                 "\"mq4v2.symmetric\":1",
                 "\"mq4v2.symmetric\":0",
