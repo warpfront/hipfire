@@ -4,6 +4,14 @@
 
 //! Pinned G4 silicon receipts (design §5 G4) and their verified attach.
 //!
+//! Admission is a per-target [`G4Policy`] (exact arch, allocation domain and
+//! device/stack policy -> compiled-in table bytes, digest, SSHSIG, pinned
+//! trust root, invocations, row/rung/control map, expected packet dwords,
+//! live-identity fields, trace predicate), selected by the exact program
+//! arch. Two instances exist: gfx1100 (below) and gfx1201 (`receipts/g4/
+//! gfx1201`, the `hip_malloc` class requalification of an R9700). There is no
+//! caller-supplied table, no arch override and no partial attach.
+//!
 //! The one pinned table is exact gfx1100's: `receipts/g4/gfx1100/
 //! cache-table.gfx1100.json`, a requalification written by
 //! `examples/g4_probe` on a 7900 XTX
@@ -45,12 +53,15 @@ use serde_json::Value;
 use sha2::{Digest, Sha256, Sha512};
 
 use crate::kernel::KernelProgram;
-use crate::plan::{plan, CacheTable, G4Table, Hazard, Pm4Plan, RowPolicy, Rung};
+use crate::plan::{plan, CacheTable, G4Table, Hazard, Pm4Plan, RowPolicy, Rung, Visibility};
 use crate::Binding;
 
 /// SHA-256 of the pinned gfx1100 G4 table (requalification, 2026-11-30).
 pub const G4_GFX1100_SHA256: &str =
     "da2cf3b480fed8cdc280f2719ceb62c7a565b48768a3b8723e48cc0a5a58ba1a";
+/// SHA-256 of the pinned gfx1201 G4 table (the `hip_malloc` class).
+pub const G4_GFX1201_SHA256: &str =
+    "d16ab04eabb61fbafca7072008131a134c89ca5aa3e40fb4405d9713c16a5f6f";
 /// Trials a probe row needs at the table rung to back a row.
 pub const G4_MIN_TRIALS: u64 = 1 << 20;
 
@@ -69,6 +80,27 @@ const ALLOWED_SIGNERS: &str = include_str!("../receipts/g4/gfx1100/allowed_signe
 const NAMESPACE: &str = "railgun-g4";
 const PRINCIPAL: &str = "railgun-g4";
 
+const GFX1201_TABLE: &[u8] = include_bytes!("../receipts/g4/gfx1201/cache-table.gfx1201.json");
+const GFX1201_SIG: &str = include_str!("../receipts/g4/gfx1201/cache-table.gfx1201.json.sig");
+/// The invocation receipts the pinned gfx1201 table's `merged_from` names.
+const GFX1201_INVOCATIONS: &[&[u8]] = &[
+    include_bytes!("../receipts/g4/gfx1201/invocations/hip-backing.raw_smem.json"),
+    include_bytes!("../receipts/g4/gfx1201/invocations/hip-backing.raw_vmem.json"),
+    include_bytes!("../receipts/g4/gfx1201/invocations/hip-backing.war.json"),
+    include_bytes!("../receipts/g4/gfx1201/invocations/hip-backing.waw.json"),
+    include_bytes!("../receipts/g4/gfx1201/invocations/hip-motif.pw_motif.json"),
+    include_bytes!("../receipts/g4/gfx1201/invocations/hip-motif.pw_motif_plant_epoch.json"),
+    include_bytes!("../receipts/g4/gfx1201/invocations/hip-motif.pw_motif_plant_raw.json"),
+    include_bytes!("../receipts/g4/gfx1201/invocations/hip-motif.raw_vmem_plant_epoch.json"),
+    include_bytes!("../receipts/g4/gfx1201/invocations/hip-pw.pre_writer_after_barrier.json"),
+    include_bytes!("../receipts/g4/gfx1201/invocations/hip-pw.war_pre_writer.json"),
+    include_bytes!("../receipts/g4/gfx1201/invocations/hip-ref.raw_smem.json"),
+    include_bytes!("../receipts/g4/gfx1201/invocations/hip-ref.raw_vmem.json"),
+    include_bytes!("../receipts/g4/gfx1201/invocations/hip-ref.war.json"),
+    include_bytes!("../receipts/g4/gfx1201/invocations/hip-ref.waw.json"),
+];
+const GFX1201_ALLOWED_SIGNERS: &str = include_str!("../receipts/g4/gfx1201/allowed_signers");
+
 /// Loaded firmware compared at attach (`fw_version/<name>_fw_version`).
 const FIRMWARE: [&str; 8] = ["me", "mec", "mec2", "pfp", "rlc", "mes", "mes_kiq", "imu"];
 /// amdgpu module parameters that set the queue / scheduling mode.
@@ -86,6 +118,229 @@ const QUEUE_ENV: [&str; 4] = [
     "HSA_CU_MASK",
     "HSA_ENABLE_INTERRUPT",
 ];
+
+/// The identity fields a target's live stack is read and compared on.
+#[derive(Clone, Copy)]
+struct LiveFields {
+    firmware: &'static [&'static str],
+    amdgpu_params: &'static [&'static str],
+    queue_env: &'static [&'static str],
+}
+
+/// The field set both pinned tables record (G4Q1201 records the same set as
+/// the gfx1100 requalification). `mec2` is inapplicable only where the
+/// kernel exposes no `mec2_fw_version`: it then reads `absent`, which is
+/// what the table holds; a present value mismatches and refuses.
+const STANDARD_LIVE: LiveFields = LiveFields {
+    firmware: &FIRMWARE,
+    amdgpu_params: &AMDGPU_PARAMS,
+    queue_env: &QUEUE_ENV,
+};
+
+/// The allocation domain a target's table was probed on.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum G4Domain {
+    /// `hipMalloc` (default flags) device-local VRAM.
+    HipMallocDeviceLocal,
+}
+
+impl G4Domain {
+    fn admits(self, backing: &G4Backing) -> Result<(), String> {
+        match (self, backing) {
+            (Self::HipMallocDeviceLocal, G4Backing::HipMallocDeviceLocal) => Ok(()),
+            (_, G4Backing::Other(why)) => Err(why.clone()),
+        }
+    }
+}
+
+/// What an admitted plan must look like, boundary by boundary.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum TracePredicate {
+    /// gfx1100: a RAW edge and `WaitIdle + InterNode` at every internal
+    /// boundary (a bare pre-writer `WaitIdle` orders but does not
+    /// invalidate).
+    RawEdgeEverywhere,
+    /// gfx1201: `WaitIdle + InterNode` with a dependency edge at every
+    /// internal boundary. The pre-writer row is receipted at InterNode, so
+    /// a pre-writer-only boundary is a dependency edge. A boundary the plan
+    /// derives as System stays System; a System the unrelaxed plan derives
+    /// for any reason but the pre-writer row is never weakened.
+    AnyEdgeKeepSystem,
+}
+
+/// The rows a table must carry beyond what `attach_receipts` reads.
+#[derive(Clone, Copy)]
+struct Checks {
+    /// (row, admitted rung, discriminating control rung): the rung is clean
+    /// for >= 2^20 trials and the control stale.
+    backing: &'static [(&'static str, &'static str, &'static str)],
+    /// (row, rung) that must be clean for >= 2^20 trials (System
+    /// references, the A8 row falsifier's System rung).
+    clean: &'static [(&'static str, &'static str)],
+    /// (row, rung) planted faults that must be detected (stale).
+    stale: &'static [(&'static str, &'static str)],
+}
+
+/// The immutable per-target G4 policy. See the module docs.
+#[derive(Clone)]
+struct G4Policy {
+    arch: &'static str,
+    domain: G4Domain,
+    table: &'static [u8],
+    sha256: &'static str,
+    signature: &'static str,
+    allowed_signers: &'static str,
+    /// Fingerprint of the pinned trust-root key.
+    root: &'static str,
+    invocations: &'static [&'static [u8]],
+    checks: Checks,
+    /// `rung -> packet dwords` every invocation row at that rung ran; no
+    /// other rung may be noted.
+    dwords: &'static [(&'static str, &'static [u32])],
+    live: LiveFields,
+    trace: TracePredicate,
+    /// The unreceipted table the receipts attach to, derived from the
+    /// caller's `bare`; refuses anything but the arch's product table.
+    admission_table: fn(&CacheTable) -> Result<CacheTable, String>,
+}
+
+const GFX1100_WAIT: &[u32] = &[0xc000_4600, 0x0000_0407];
+const GFX1100_INTER_NODE: &[u32] = &[
+    0xc000_4600,
+    0x0000_0407,
+    0xc006_5800,
+    0,
+    0xffff_ffff,
+    0x00ff_ffff,
+    0,
+    0,
+    0x0000_000a,
+    0x0000_0380,
+];
+const GFX1201_INTER_NODE: &[u32] = &[
+    0xc000_4600,
+    0x0000_0407,
+    0xc006_5800,
+    0,
+    0xffff_ffff,
+    0x00ff_ffff,
+    0,
+    0,
+    0x0000_000a,
+    0x0001_0180,
+];
+const GFX1201_SYSTEM: &[u32] = &[
+    0xc000_4600,
+    0x0000_0407,
+    0xc006_5800,
+    0,
+    0xffff_ffff,
+    0x00ff_ffff,
+    0,
+    0,
+    0x0000_000a,
+    0x0000_c3b1,
+];
+
+static GFX1100: G4Policy = G4Policy {
+    arch: "gfx1100",
+    domain: G4Domain::HipMallocDeviceLocal,
+    table: GFX1100_TABLE,
+    sha256: G4_GFX1100_SHA256,
+    signature: GFX1100_SIG,
+    allowed_signers: ALLOWED_SIGNERS,
+    root: SIGNER_KEY_SHA256_B64,
+    invocations: GFX1100_INVOCATIONS,
+    checks: Checks {
+        backing: &BACKING,
+        clean: &[],
+        stale: &[],
+    },
+    dwords: &[
+        ("wait", GFX1100_WAIT),
+        ("wait_inter_node", GFX1100_INTER_NODE),
+    ],
+    live: STANDARD_LIVE,
+    trace: TracePredicate::RawEdgeEverywhere,
+    admission_table: gfx1100_admission_table,
+};
+
+static GFX1201: G4Policy = G4Policy {
+    arch: "gfx1201",
+    domain: G4Domain::HipMallocDeviceLocal,
+    table: GFX1201_TABLE,
+    sha256: G4_GFX1201_SHA256,
+    signature: GFX1201_SIG,
+    allowed_signers: GFX1201_ALLOWED_SIGNERS,
+    root: SIGNER_KEY_SHA256_B64,
+    invocations: GFX1201_INVOCATIONS,
+    checks: Checks {
+        backing: &BACKING_GFX1201,
+        clean: &[
+            ("raw_vmem", "wait_system"),
+            ("raw_smem", "wait_system"),
+            ("war", "wait_system"),
+            ("waw", "wait_system"),
+            ("pw_motif", "wait_system"),
+        ],
+        stale: &[
+            ("pw_motif_plant_raw", "wait_inter_node"),
+            ("pw_motif_plant_epoch", "wait_inter_node"),
+            ("raw_vmem_plant_epoch", "wait_inter_node"),
+        ],
+    },
+    dwords: &[
+        ("wait_inter_node", GFX1201_INTER_NODE),
+        ("wait_system", GFX1201_SYSTEM),
+    ],
+    live: STANDARD_LIVE,
+    trace: TracePredicate::AnyEdgeKeepSystem,
+    admission_table: gfx1201_admission_table,
+};
+
+/// The policy of the exact arch `arch`, if one is pinned.
+fn policy_for(arch: &str) -> Option<&'static G4Policy> {
+    [&GFX1100, &GFX1201].into_iter().find(|p| p.arch == arch)
+}
+
+fn gfx1100_admission_table(bare: &CacheTable) -> Result<CacheTable, String> {
+    if bare.arch != "gfx1100" || bare.rows.iter().any(|r| r.g4_receipt.is_some()) {
+        return Err("the base table must be gfx1100's unreceipted table".into());
+    }
+    Ok(bare.clone())
+}
+
+const GFX1201_PRE_WRITER_INTER_NODE: &str = "exact gfx1201, hip_malloc class: the writer-side row at WaitIdle + InterNode (probe rung wait_inter_node), \
+     admitted only with the pinned G4 table (war_pre_writer and the A8 pw_motif row falsifier clean at wait_inter_node, none stale); \
+     the product row (System) is unchanged";
+
+/// The gfx1201 product table with its writer-side row relaxed from System to
+/// InterNode: the table the pinned receipts attach to. Admitted only for the
+/// unreceipted product table itself.
+fn gfx1201_admission_table(bare: &CacheTable) -> Result<CacheTable, String> {
+    let product = CacheTable::for_arch("gfx1201").ok_or("no gfx1201 product table")?;
+    let is_product = bare.arch == "gfx1201"
+        && bare.rows.len() == product.rows.len()
+        && bare.rows.iter().zip(&product.rows).all(|(a, b)| {
+            a.hazard == b.hazard && a.visibility == b.visibility && a.g4_receipt.is_none()
+        });
+    if !is_product {
+        return Err("the base table must be gfx1201's unreceipted product table".into());
+    }
+    let mut table = bare.clone();
+    let row = table
+        .rows
+        .iter_mut()
+        .find(|r| r.hazard == Hazard::WarPreWriter)
+        .ok_or("gfx1201 table has no writer-side row")?;
+    row.visibility = Visibility {
+        wait_idle: true,
+        acquire: Rung::InterNode,
+        pre_writer: true,
+    };
+    row.evidence = GFX1201_PRE_WRITER_INTER_NODE;
+    Ok(table)
+}
 
 /// The live execution stack a G4 table was probed under, or a host's live
 /// stack: device (KFD unique id, PCI address and ids), kernel, amdgpu build,
@@ -124,8 +379,10 @@ impl G4HostIdentity {
         };
         let rocm = first(&["/opt/rocm/.info/version", "/opt/rocm/core/.info/version"])
             .ok_or("no ROCm version file under /opt/rocm")?;
+        let fields = policy_for(arch).map_or(STANDARD_LIVE, |p| p.live);
         let absent = || "absent".to_owned();
-        let firmware = FIRMWARE
+        let firmware = fields
+            .firmware
             .iter()
             .map(|n| {
                 let v = read(&format!("{device}/fw_version/{n}_fw_version"))
@@ -133,7 +390,8 @@ impl G4HostIdentity {
                 (n.to_string(), v)
             })
             .collect();
-        let amdgpu_params = AMDGPU_PARAMS
+        let amdgpu_params = fields
+            .amdgpu_params
             .iter()
             .map(|n| {
                 let v = read(&format!("/sys/module/amdgpu/parameters/{n}"))
@@ -141,7 +399,8 @@ impl G4HostIdentity {
                 (n.to_string(), v)
             })
             .collect();
-        let queue_env = QUEUE_ENV
+        let queue_env = fields
+            .queue_env
             .iter()
             .map(|n| {
                 (
@@ -232,6 +491,19 @@ const BACKING: [(&str, &str, &str); 5] = [
     ("war_pre_writer", "wait", "none"),
 ];
 
+/// gfx1201 (`hip_malloc` class): RAW, WAR, WAW and the writer-side row all
+/// at `wait_inter_node`, plus the A8 row falsifier `pw_motif` (the hot
+/// retained-line region the name-keyed Redline System guards) clean at it
+/// with `none` stale.
+const BACKING_GFX1201: [(&str, &str, &str); 6] = [
+    ("raw_vmem", "wait_inter_node", "wait"),
+    ("raw_smem", "wait_inter_node", "wait_vmem"),
+    ("war", "wait_inter_node", "none"),
+    ("waw", "wait_inter_node", "none"),
+    ("war_pre_writer", "wait_inter_node", "none"),
+    ("pw_motif", "wait_inter_node", "none"),
+];
+
 /// One probe rung as an invocation ran it.
 struct Ran {
     trials: u64,
@@ -273,6 +545,42 @@ fn authenticate_rooted(
     allowed: &str,
     invocations: &[&[u8]],
     root: &str,
+) -> Result<Authenticated, String> {
+    let checks = Checks {
+        backing: &BACKING,
+        clean: &[],
+        stale: &[],
+    };
+    authenticate_core(table, pin, armored, allowed, invocations, root, &checks)
+}
+
+/// `rung`'s `dwords` as run by `row` must equal every other row's at it.
+fn note_dwords(
+    seen: &mut BTreeMap<String, Vec<u32>>,
+    row: &str,
+    rung: &str,
+    dwords: &[u32],
+) -> Result<(), String> {
+    match seen.get(rung) {
+        Some(other) if other != dwords => Err(format!(
+            "{row}@{rung}: packet dwords differ from another row's at the same rung"
+        )),
+        Some(_) => Ok(()),
+        None => {
+            seen.insert(rung.to_owned(), dwords.to_vec());
+            Ok(())
+        }
+    }
+}
+
+fn authenticate_core(
+    table: &[u8],
+    pin: &str,
+    armored: &str,
+    allowed: &str,
+    invocations: &[&[u8]],
+    root: &str,
+    checks: &Checks,
 ) -> Result<Authenticated, String> {
     verify_signed(table, pin, armored, allowed, root)?;
     let doc: Value = serde_json::from_slice(table).map_err(|e| format!("G4 table: {e}"))?;
@@ -358,7 +666,7 @@ fn authenticate_rooted(
     }
     let mut evidence = Vec::new();
     let mut rung_dwords = BTreeMap::new();
-    for (row, rung, control) in BACKING {
+    for &(row, rung, control) in checks.backing {
         let a = ran
             .get(&(row.to_owned(), rung.to_owned()))
             .ok_or_else(|| format!("{row}@{rung} was not run"))?;
@@ -381,7 +689,39 @@ fn authenticate_rooted(
             "{row}@{rung}: {} trials, 0 stale (invocation {}, {}); control {control}: {}/{} stale (invocation {})",
             a.trials, a.invocation, a.started, c.stale, c.trials, c.invocation
         ));
-        rung_dwords.insert(rung.to_owned(), a.dwords.clone());
+        note_dwords(&mut rung_dwords, row, rung, &a.dwords)?;
+    }
+    for &(row, rung) in checks.clean {
+        let a = ran
+            .get(&(row.to_owned(), rung.to_owned()))
+            .ok_or_else(|| format!("{row}@{rung} was not run"))?;
+        if a.stale != 0 || a.trials < G4_MIN_TRIALS {
+            return Err(format!(
+                "{row}@{rung}: {} stale in {} trials",
+                a.stale, a.trials
+            ));
+        }
+        evidence.push(format!(
+            "{row}@{rung}: {} trials, 0 stale (invocation {}, {})",
+            a.trials, a.invocation, a.started
+        ));
+        note_dwords(&mut rung_dwords, row, rung, &a.dwords)?;
+    }
+    for &(row, rung) in checks.stale {
+        let a = ran
+            .get(&(row.to_owned(), rung.to_owned()))
+            .ok_or_else(|| format!("{row}@{rung} was not run"))?;
+        if a.stale == 0 {
+            return Err(format!(
+                "{row}@{rung}: planted fault was not detected ({} trials)",
+                a.trials
+            ));
+        }
+        evidence.push(format!(
+            "{row}@{rung}: planted fault detected, {}/{} stale (invocation {}, {})",
+            a.stale, a.trials, a.invocation, a.started
+        ));
+        note_dwords(&mut rung_dwords, row, rung, &a.dwords)?;
     }
     Ok(Authenticated {
         sha256: pin.to_owned(),
@@ -392,28 +732,97 @@ fn authenticate_rooted(
     })
 }
 
-/// The pinned gfx1100 table, authenticated.
-pub fn pinned_gfx1100() -> Result<Authenticated, String> {
-    authenticate(
-        GFX1100_TABLE,
-        G4_GFX1100_SHA256,
-        GFX1100_SIG,
-        ALLOWED_SIGNERS,
-        GFX1100_INVOCATIONS,
+/// `policy`'s table, authenticated against its own pins: digest, SSHSIG
+/// under the pinned root, invocations, every check, the arch, and the
+/// packet dwords the invocations ran.
+fn authenticate_with(
+    policy: &G4Policy,
+    table: &[u8],
+    signature: &str,
+    allowed: &str,
+    invocations: &[&[u8]],
+) -> Result<Authenticated, String> {
+    let auth = authenticate_core(
+        table,
+        policy.sha256,
+        signature,
+        allowed,
+        invocations,
+        policy.root,
+        &policy.checks,
+    )?;
+    if auth.probed.arch != policy.arch || auth.table.identity.arch != policy.arch {
+        return Err(format!("G4 table is not {}'s", policy.arch));
+    }
+    if auth.rung_dwords.len() != policy.dwords.len() {
+        return Err("G4 table ran rungs the policy does not pin".into());
+    }
+    for (rung, expected) in policy.dwords {
+        if auth.rung_dwords.get(*rung).map(Vec::as_slice) != Some(*expected) {
+            return Err(format!("G4 table's {rung} packet is not the pinned one"));
+        }
+    }
+    Ok(auth)
+}
+
+fn authenticate_policy(policy: &G4Policy) -> Result<Authenticated, String> {
+    authenticate_with(
+        policy,
+        policy.table,
+        policy.signature,
+        policy.allowed_signers,
+        policy.invocations,
     )
 }
 
-/// A FRESH copy of `bare` (the unreceipted gfx1100 table) with the pinned
-/// receipts attached, after authentication and the live-stack check. Only
-/// a verified `Ok(4)` yields it; a partial or failed attach is discarded.
-fn attached_gfx1100(
+/// The pinned gfx1100 table, authenticated.
+pub fn pinned_gfx1100() -> Result<Authenticated, String> {
+    authenticate_policy(&GFX1100)
+}
+
+/// The pinned gfx1201 (`hip_malloc` class) table, authenticated.
+pub fn pinned_gfx1201() -> Result<Authenticated, String> {
+    authenticate_policy(&GFX1201)
+}
+
+/// What a verified attach produced.
+struct Admitted {
+    /// A FRESH table with the receipts attached.
+    receipted: CacheTable,
+    /// The unreceipted table the receipts attached to: the `TierD`
+    /// comparator the admitted plan must equal.
+    comparator: CacheTable,
+    attach: G4Attach,
+}
+
+/// A FRESH copy of `base` with `probe`'s receipts attached: exactly the four
+/// rows, or an error (a partial attach is discarded, never published).
+fn attach_fresh(
+    base: &CacheTable,
+    probe: &G4Table,
+    source: &str,
+) -> Result<(CacheTable, usize), String> {
+    let mut fresh = base.clone();
+    let rows = fresh.attach_receipts(probe, source, G4_MIN_TRIALS)?;
+    if rows != 4 || fresh.rows.len() != 4 {
+        return Err(format!(
+            "pinned G4 table backs {rows}/{} rows",
+            fresh.rows.len()
+        ));
+    }
+    Ok((fresh, rows))
+}
+
+/// A FRESH copy of the policy's admission table with the pinned receipts
+/// attached, after authentication and the live-stack check. Only a verified
+/// `Ok(4)` yields it; a partial or failed attach is discarded.
+fn attach_policy(
+    policy: &G4Policy,
     bare: &CacheTable,
     host: &G4HostIdentity,
-) -> Result<(CacheTable, G4Attach), String> {
-    if bare.arch != "gfx1100" || bare.rows.iter().any(|r| r.g4_receipt.is_some()) {
-        return Err("the base table must be gfx1100's unreceipted table".into());
-    }
-    let auth = pinned_gfx1100()?;
+) -> Result<Admitted, String> {
+    let comparator = (policy.admission_table)(bare)?;
+    let auth = authenticate_policy(policy)?;
     let differ = host.mismatches(&auth.probed);
     if !differ.is_empty() {
         return Err(format!(
@@ -421,15 +830,8 @@ fn attached_gfx1100(
             differ.join("; ")
         ));
     }
-    let mut fresh = bare.clone();
-    let source = format!("railgun/receipts/g4/gfx1100 sha256={}", auth.sha256);
-    let rows = fresh.attach_receipts(&auth.table, &source, G4_MIN_TRIALS)?;
-    if rows != 4 || fresh.rows.len() != 4 {
-        return Err(format!(
-            "pinned G4 table backs {rows}/{} rows",
-            fresh.rows.len()
-        ));
-    }
+    let source = format!("railgun/receipts/g4/{} sha256={}", policy.arch, auth.sha256);
+    let (fresh, rows) = attach_fresh(&comparator, &auth.table, &source)?;
     let attach = G4Attach {
         table_sha256: auth.sha256,
         signer: PRINCIPAL.to_owned(),
@@ -439,20 +841,50 @@ fn attached_gfx1100(
         rung_dwords: auth.rung_dwords,
         domain_resources: 0,
     };
-    Ok((fresh, attach))
+    Ok(Admitted {
+        receipted: fresh,
+        comparator,
+        attach,
+    })
+}
+
+/// A FRESH copy of `bare` (the unreceipted gfx1100 table) with the pinned
+/// receipts attached, after authentication and the live-stack check. Only
+/// a verified `Ok(4)` yields it; a partial or failed attach is discarded.
+#[cfg(test)]
+fn attached_gfx1100(
+    bare: &CacheTable,
+    host: &G4HostIdentity,
+) -> Result<(CacheTable, G4Attach), String> {
+    let a = attach_policy(&GFX1100, bare, host)?;
+    Ok((a.receipted, a.attach))
+}
+
+/// A FRESH copy of the gfx1201 admission table (product table, writer-side
+/// row at InterNode) with the pinned receipts attached.
+#[cfg(test)]
+fn attached_gfx1201(
+    bare: &CacheTable,
+    host: &G4HostIdentity,
+) -> Result<(CacheTable, G4Attach), String> {
+    let a = attach_policy(&GFX1201, bare, host)?;
+    Ok((a.receipted, a.attach))
 }
 
 /// Plan `program` under the unreceipted table `bare` with the pinned G4
-/// receipts. Admitted only when:
+/// receipts of its exact arch (an arch without a policy keeps the strict
+/// plan). Admitted only when:
 /// * the table authenticates and `host` is its probe stack ([`authenticate`]);
-/// * every mutable hazard resource (on an edge, or written by a node) is
-///   `HipMallocDeviceLocal` by `backing`;
-/// * the plan is a **full dependent trace**: equal to the
-///   [`RowPolicy::TierD`] (Redline-equivalent) plan boundary by boundary
-///   (visibility, edges, op stream), one segment, a RAW edge and
-///   `WaitIdle + InterNode` at every non-entry boundary. A bare pre-writer
-///   `WaitIdle` orders but does not invalidate, so no boundary may be
-///   decided without a RAW edge.
+/// * every mutable hazard resource (on an edge, or written by a node) is in
+///   the policy's allocation domain by `backing`;
+/// * the plan is a **full dependent trace** under the policy's
+///   [`TracePredicate`]: equal to the `TierD` plan of the policy's admission
+///   table boundary by boundary (visibility, edges, op stream), one segment.
+///   gfx1100: a RAW edge and `WaitIdle + InterNode` at every non-entry
+///   boundary (a bare pre-writer `WaitIdle` orders but does not invalidate,
+///   so no boundary may be decided without a RAW edge). gfx1201: a
+///   dependency edge and `WaitIdle + InterNode` (the writer-side row is
+///   receipted at InterNode), a derived System never weakened.
 ///
 /// Otherwise the [`RowPolicy::UnreceiptedSystem`] plan of `bare` and the
 /// reason; the receipted table is never published.
@@ -466,11 +898,21 @@ pub fn plan_with_pinned_g4(
     if bare.arch != program.arch {
         return (strict(), Err("table arch is not the program arch".into()));
     }
-    let (receipted, mut attach) = match attached_gfx1100(bare, host) {
+    let Some(policy) = policy_for(&bare.arch) else {
+        return (
+            strict(),
+            Err(format!("no pinned G4 policy for {}", bare.arch)),
+        );
+    };
+    let Admitted {
+        receipted,
+        comparator,
+        mut attach,
+    } = match attach_policy(policy, bare, host) {
         Ok(a) => a,
         Err(e) => return (strict(), Err(e)),
     };
-    let tier_d = plan(program, bare, RowPolicy::TierD);
+    let tier_d = plan(program, &comparator, RowPolicy::TierD);
     let mut hazard: BTreeSet<usize> = tier_d
         .boundaries
         .iter()
@@ -488,7 +930,7 @@ pub fn plan_with_pinned_g4(
         let Some(binding) = program.resources.get(r) else {
             return (strict(), Err(format!("resource {r} has no binding")));
         };
-        if let G4Backing::Other(why) = backing(binding) {
+        if let Err(why) = policy.domain.admits(&backing(binding)) {
             return (
                 strict(),
                 Err(format!(
@@ -500,18 +942,37 @@ pub fn plan_with_pinned_g4(
     }
     attach.domain_resources = hazard.len();
     let candidate = plan(program, &receipted, RowPolicy::UnreceiptedSystem);
-    match full_dependent_trace(&candidate, &tier_d) {
+    // The unrelaxed product plan: what the arch requires without the
+    // receipts. Equal to the comparator where no row is relaxed.
+    let product = match policy.trace {
+        TracePredicate::RawEdgeEverywhere => None,
+        TracePredicate::AnyEdgeKeepSystem => Some(plan(program, bare, RowPolicy::TierD)),
+    };
+    match full_dependent_trace(
+        &candidate,
+        &tier_d,
+        product.as_ref().unwrap_or(&tier_d),
+        policy.trace,
+    ) {
         Ok(()) => (candidate, Ok(attach)),
         Err(e) => (strict(), Err(format!("G4 attach refused: {e}"))),
     }
 }
 
-fn full_dependent_trace(candidate: &Pm4Plan, tier_d: &Pm4Plan) -> Result<(), String> {
+/// `candidate` is the `tier_d` comparator boundary by boundary, one segment,
+/// and meets `trace`. `product` is the unrelaxed plan of the arch's product
+/// table (the comparator itself where no row is relaxed).
+fn full_dependent_trace(
+    candidate: &Pm4Plan,
+    tier_d: &Pm4Plan,
+    product: &Pm4Plan,
+    trace: TracePredicate,
+) -> Result<(), String> {
     let n = tier_d.boundaries.len();
     if !candidate.is_single_segment(n) || !tier_d.is_single_segment(n) {
         return Err("not one PM4 segment".into());
     }
-    if candidate.boundaries.len() != n {
+    if candidate.boundaries.len() != n || product.boundaries.len() != n {
         return Err("boundary count differs from the TierD plan".into());
     }
     for (j, (c, t)) in candidate
@@ -527,11 +988,29 @@ fn full_dependent_trace(candidate: &Pm4Plan, tier_d: &Pm4Plan) -> Result<(), Str
             continue;
         }
         let v = c.visibility;
-        if !(v.wait_idle && v.acquire == Rung::InterNode) {
-            return Err(format!("boundary {j} is {v:?}, not WaitIdle + InterNode"));
-        }
-        if !c.edges.iter().any(|e| e.hazard == Hazard::Raw) {
-            return Err(format!("boundary {j} has no RAW edge"));
+        match trace {
+            TracePredicate::RawEdgeEverywhere => {
+                if !(v.wait_idle && v.acquire == Rung::InterNode) {
+                    return Err(format!("boundary {j} is {v:?}, not WaitIdle + InterNode"));
+                }
+                if !c.edges.iter().any(|e| e.hazard == Hazard::Raw) {
+                    return Err(format!("boundary {j} has no RAW edge"));
+                }
+            }
+            TracePredicate::AnyEdgeKeepSystem => {
+                let p = &product.boundaries[j];
+                let derived_system = p.visibility.acquire == Rung::System
+                    && !p.edges.iter().any(|e| e.hazard == Hazard::WarPreWriter);
+                if derived_system && v.acquire != Rung::System {
+                    return Err(format!("boundary {j} weakens a System the plan derives"));
+                }
+                if !(v.wait_idle && matches!(v.acquire, Rung::InterNode | Rung::System)) {
+                    return Err(format!("boundary {j} is {v:?}, not WaitIdle + InterNode"));
+                }
+                if c.edges.is_empty() {
+                    return Err(format!("boundary {j} has no dependency edge"));
+                }
+            }
         }
     }
     if candidate.segment_ops(&candidate.segments[0]) != tier_d.segment_ops(&tier_d.segments[0]) {
@@ -968,5 +1447,489 @@ mod tests {
             pl.segment_ops(&pl.segments[0]),
             strict.segment_ops(&strict.segments[0])
         );
+    }
+
+    // ---- per-target policy: the gfx1100 instance (X2) and gfx1201 ----
+
+    fn program_for(arch: &str, launches: &[crate::kernel::LaunchRecord]) -> KernelProgram {
+        crate::kernel::author(arch, launches)
+    }
+
+    /// n_k loads X_k stores X_{k+1}: RAW at every boundary.
+    fn chain_for(arch: &str) -> KernelProgram {
+        use crate::kernel::tests::{launch, ptr};
+        use crate::kernel::MemClass::*;
+        let two = vec![ptr(0, &[VmemLoad]), ptr(8, &[VmemStore])];
+        let x = |k: u64| 0x7000_0000 + (k << 24);
+        program_for(
+            arch,
+            &(0..6)
+                .map(|k| launch(&[(0, x(k)), (8, x(k + 1))], 16, two.clone()))
+                .collect::<Vec<_>>(),
+        )
+    }
+
+    /// n0 loads A stores B; n1 stores A (WAR + WarPreWriter: n0 loaded A,
+    /// no System since); n2 loads A (RAW on n1).
+    fn war_pre_writer_for(arch: &str) -> KernelProgram {
+        use crate::kernel::tests::{launch, ptr};
+        use crate::kernel::MemClass::*;
+        let two = vec![ptr(0, &[VmemLoad]), ptr(8, &[VmemStore])];
+        let (a, b) = (0x7000_0000, 0x7100_0000);
+        program_for(
+            arch,
+            &[
+                launch(&[(0, a), (8, b)], 16, two),
+                launch(&[(8, a)], 16, vec![ptr(8, &[VmemStore])]),
+                launch(&[(0, a)], 16, vec![ptr(0, &[VmemLoad])]),
+            ],
+        )
+    }
+
+    fn gfx1201_host() -> G4HostIdentity {
+        pinned_gfx1201().unwrap().probed
+    }
+
+    fn pre_writer_system_rows(p: &Pm4Plan) -> usize {
+        p.boundaries
+            .iter()
+            .filter(|b| {
+                b.visibility.acquire == Rung::System
+                    && b.edges.iter().any(|e| e.hazard == Hazard::WarPreWriter)
+            })
+            .count()
+    }
+
+    #[test]
+    fn the_gfx1100_policy_instance_is_unchanged() {
+        // X2: pinned digest, the public `authenticate` and the policy path
+        // agree, the attach result and its normalized trace are the same.
+        assert_eq!(
+            G4_GFX1100_SHA256,
+            "da2cf3b480fed8cdc280f2719ceb62c7a565b48768a3b8723e48cc0a5a58ba1a"
+        );
+        assert_eq!(hex(&Sha256::digest(GFX1100_TABLE)), G4_GFX1100_SHA256);
+        let pinned = pinned_gfx1100().unwrap();
+        let public = authenticate(
+            GFX1100_TABLE,
+            G4_GFX1100_SHA256,
+            GFX1100_SIG,
+            ALLOWED_SIGNERS,
+            GFX1100_INVOCATIONS,
+        )
+        .unwrap();
+        assert_eq!(pinned.evidence, public.evidence);
+        assert_eq!(pinned.rung_dwords, public.rung_dwords);
+        assert_eq!(pinned.evidence.len(), 5);
+        assert_eq!(pinned.rung_dwords["wait_inter_node"].last(), Some(&0x380));
+        assert_eq!(
+            pinned.rung_dwords.keys().collect::<Vec<_>>(),
+            ["wait", "wait_inter_node"]
+        );
+
+        let p = chain_for("gfx1100");
+        let bare = CacheTable::for_arch("gfx1100").unwrap();
+        let (pl, attach) = plan_with_pinned_g4(&p, &bare, &pinned.probed, &vram);
+        let attach = attach.unwrap();
+        assert_eq!((attach.rows, attach.domain_resources), (4, 6));
+        assert_eq!(attach.table_sha256, G4_GFX1100_SHA256);
+        assert_eq!(attach.evidence, pinned.evidence);
+        let tier_d = plan(&p, &bare, RowPolicy::TierD);
+        // Normalized trace: every boundary's visibility, edges and split.
+        let norm = |p: &Pm4Plan| {
+            p.boundaries
+                .iter()
+                .map(|b| (b.visibility, b.edges.clone(), b.split))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(norm(&pl), norm(&tier_d));
+        assert_eq!(
+            pl.segment_ops(&pl.segments[0]),
+            tier_d.segment_ops(&tier_d.segments[0])
+        );
+        // The receipt strings name the gfx1100 directory and digest.
+        let (fresh, _) = attached_gfx1100(&bare, &pinned.probed).unwrap();
+        let prefix = format!("railgun/receipts/g4/gfx1100 sha256={G4_GFX1100_SHA256}: ");
+        assert!(fresh
+            .rows
+            .iter()
+            .all(|r| r.g4_receipt.as_deref().unwrap().starts_with(&prefix)));
+        // The pre-writer policy is unchanged: the bare-wait row still
+        // refuses a boundary with no RAW edge.
+        let (_, attach) =
+            plan_with_pinned_g4(&war_pre_writer_for("gfx1100"), &bare, &pinned.probed, &vram);
+        assert!(attach.unwrap_err().contains("no RAW edge"));
+        // gfx1100's policy never admits the gfx1201 host.
+        assert!(attached_gfx1100(&bare, &gfx1201_host()).is_err());
+    }
+
+    #[test]
+    fn the_pinned_gfx1201_table_authenticates() {
+        let auth = pinned_gfx1201().unwrap();
+        assert_eq!(auth.sha256, G4_GFX1201_SHA256);
+        assert_eq!(hex(&Sha256::digest(GFX1201_TABLE)), G4_GFX1201_SHA256);
+        // 6 backing rows + 5 System references + 3 planted faults.
+        assert_eq!(auth.evidence.len(), 14);
+        assert_eq!(auth.probed.arch, "gfx1201");
+        assert_eq!(
+            auth.rung_dwords["wait_inter_node"].last(),
+            Some(&0x0001_0180)
+        );
+        assert_eq!(auth.rung_dwords["wait_system"].last(), Some(&0xc3b1));
+        // The pinned root and signer are the gfx1100 ones (same railgun-g4 key).
+        assert_eq!(GFX1201.root, GFX1100.root);
+        assert_eq!(GFX1201_ALLOWED_SIGNERS, ALLOWED_SIGNERS);
+        // Redacted: no local path in any compiled-in evidence.
+        for bytes in std::iter::once(GFX1201_TABLE).chain(GFX1201_INVOCATIONS.iter().copied()) {
+            let text = std::str::from_utf8(bytes).unwrap();
+            assert!(!text.contains("/home/") && !text.contains("/mnt/"));
+        }
+        // The identity records exactly the policy's live-identity fields.
+        let keys = |m: &BTreeMap<String, String>| m.keys().cloned().collect::<Vec<_>>();
+        let sorted = |s: &[&str]| {
+            let mut v = s.iter().map(|n| n.to_string()).collect::<Vec<_>>();
+            v.sort();
+            v
+        };
+        assert_eq!(keys(&auth.probed.firmware), sorted(GFX1201.live.firmware));
+        assert_eq!(
+            keys(&auth.probed.amdgpu_params),
+            sorted(GFX1201.live.amdgpu_params)
+        );
+        assert_eq!(keys(&auth.probed.queue_env), sorted(GFX1201.live.queue_env));
+        assert_eq!(auth.probed.firmware["mec2"], "absent");
+        // Attach: a fresh clone, exactly four rows, writer-side row InterNode.
+        let bare = CacheTable::for_arch("gfx1201").unwrap();
+        let (fresh, attach) = attached_gfx1201(&bare, &auth.probed).unwrap();
+        assert_eq!(attach.rows, 4);
+        assert!(fresh.rows.iter().all(|r| r.g4_receipt.is_some()));
+        assert!(bare.rows.iter().all(|r| r.g4_receipt.is_none()));
+        for h in [Hazard::Raw, Hazard::War, Hazard::Waw, Hazard::WarPreWriter] {
+            let v = fresh.row(h).visibility;
+            assert_eq!((v.wait_idle, v.acquire), (true, Rung::InterNode), "{h:?}");
+        }
+        // The product rows are untouched.
+        assert_eq!(
+            bare.row(Hazard::WarPreWriter).visibility.acquire,
+            Rung::System
+        );
+        assert_eq!(
+            CacheTable::for_arch("gfx1201")
+                .unwrap()
+                .row(Hazard::WarPreWriter)
+                .visibility
+                .acquire,
+            Rung::System
+        );
+    }
+
+    #[test]
+    fn gfx1201_authentication_refuses_tampering_and_the_wrong_arch() {
+        let (t, s, a) = (GFX1201_TABLE, GFX1201_SIG, GFX1201_ALLOWED_SIGNERS);
+        let invs = GFX1201_INVOCATIONS;
+        assert!(authenticate_with(&GFX1201, t, s, a, invs).is_ok());
+        // A tampered table byte.
+        let mut bad = t.to_vec();
+        let mid = bad.len() / 2;
+        bad[mid] ^= 1;
+        let e = authenticate_with(&GFX1201, &bad, s, a, invs).unwrap_err();
+        assert!(e.contains("pin"), "{e}");
+        // A tampered signature.
+        let mut sig = s.to_owned().into_bytes();
+        let at = sig.iter().position(|b| *b == b'\n').unwrap() + 40;
+        sig[at] = if sig[at] == b'A' { b'B' } else { b'A' };
+        let sig = String::from_utf8(sig).unwrap();
+        assert!(authenticate_with(&GFX1201, t, &sig, a, invs).is_err());
+        // A different signer key.
+        let other = Fixture::new();
+        let e = authenticate_with(&GFX1201, t, s, &other.allowed, invs).unwrap_err();
+        assert!(e.contains("trust root"), "{e}");
+        // A tampered invocation: its sha256 is no longer the merged one.
+        for k in 0..invs.len() {
+            let mut bytes: Vec<Vec<u8>> = invs.iter().map(|b| b.to_vec()).collect();
+            let at = bytes[k].len() / 2;
+            bytes[k][at] ^= 1;
+            let refs: Vec<&[u8]> = bytes.iter().map(Vec::as_slice).collect();
+            assert!(
+                authenticate_with(&GFX1201, t, s, a, &refs).is_err(),
+                "invocation {k}"
+            );
+        }
+        // A missing invocation.
+        let e = authenticate_with(&GFX1201, t, s, a, &invs[1..]).unwrap_err();
+        assert!(e.contains("not pinned"), "{e}");
+        // The wrong arch: gfx1100's policy refuses gfx1201's bytes and vice
+        // versa; a policy of another arch refuses the table's arch; no
+        // policy exists for another arch.
+        let e = authenticate_with(&GFX1100, t, s, a, invs).unwrap_err();
+        assert!(e.contains("pin"), "{e}");
+        assert!(authenticate_with(
+            &GFX1201,
+            GFX1100_TABLE,
+            GFX1100_SIG,
+            ALLOWED_SIGNERS,
+            GFX1100_INVOCATIONS
+        )
+        .is_err());
+        let wrong = G4Policy {
+            arch: "gfx1100",
+            ..GFX1201.clone()
+        };
+        let e = authenticate_with(&wrong, t, s, a, invs).unwrap_err();
+        assert!(e.contains("not gfx1100's"), "{e}");
+        assert!(policy_for("gfx1200").is_none() && policy_for("gfx1151").is_none());
+        // A packet that is not the pinned one refuses.
+        let wrong_dwords = G4Policy {
+            dwords: &[
+                ("wait_inter_node", GFX1100_INTER_NODE),
+                ("wait_system", GFX1201_SYSTEM),
+            ],
+            ..GFX1201.clone()
+        };
+        let e = authenticate_with(&wrong_dwords, t, s, a, invs).unwrap_err();
+        assert!(e.contains("not the pinned one"), "{e}");
+        // The attach refuses another arch's bare table.
+        let host = gfx1201_host();
+        for arch in ["gfx1100", "gfx1200"] {
+            let table = CacheTable::for_arch(arch).unwrap();
+            assert!(attached_gfx1201(&table, &host).is_err(), "{arch}");
+        }
+    }
+
+    #[test]
+    fn gfx1201_identity_drift_refuses_field_by_field() {
+        let host = gfx1201_host();
+        let bare = CacheTable::for_arch("gfx1201").unwrap();
+        assert!(attached_gfx1201(&bare, &host).is_ok());
+        let mut edits: Vec<(&str, Box<dyn Fn(&mut G4HostIdentity)>)> = vec![
+            ("arch", Box::new(|h| h.arch = "gfx1200".into())),
+            ("kfd_unique_id", Box::new(|h| h.kfd_unique_id.push('x'))),
+            ("bus", Box::new(|h| h.bus = "0000:66:00.0".into())),
+            ("pci_device", Box::new(|h| h.pci_device.push('x'))),
+            ("pci_revision", Box::new(|h| h.pci_revision.push('x'))),
+            (
+                "pci_subsystem_device",
+                Box::new(|h| h.pci_subsystem_device.push('x')),
+            ),
+            ("kernel", Box::new(|h| h.kernel.push('x'))),
+            (
+                "amdgpu_module_version",
+                Box::new(|h| h.amdgpu_module_version.push('x')),
+            ),
+            ("rocm_version", Box::new(|h| h.rocm_version.push('x'))),
+        ];
+        for name in FIRMWARE {
+            edits.push((
+                "firmware",
+                Box::new(move |h| {
+                    h.firmware.insert(name.into(), "0x1".into());
+                }),
+            ));
+        }
+        for name in AMDGPU_PARAMS {
+            edits.push((
+                "amdgpu_params",
+                Box::new(move |h| {
+                    h.amdgpu_params.insert(name.into(), "7".into());
+                }),
+            ));
+        }
+        for name in QUEUE_ENV {
+            edits.push((
+                "queue_env",
+                Box::new(move |h| {
+                    h.queue_env.insert(name.into(), "1".into());
+                }),
+            ));
+        }
+        // An unknown extra field is a refusal too, not a wildcard.
+        edits.push((
+            "firmware",
+            Box::new(|h| {
+                h.firmware.insert("sdma".into(), "0x1".into());
+            }),
+        ));
+        // A missing field refuses.
+        edits.push((
+            "firmware",
+            Box::new(|h| {
+                h.firmware.remove("mes");
+            }),
+        ));
+        for (field, edit) in &edits {
+            let mut other = host.clone();
+            edit(&mut other);
+            let e = attached_gfx1201(&bare, &other).unwrap_err();
+            assert!(e.contains(field), "{field}: {e}");
+            let (pl, attach) = plan_with_pinned_g4(&chain_for("gfx1201"), &bare, &other, &vram);
+            assert!(attach.is_err(), "{field}");
+            assert_eq!(pre_writer_system_rows(&pl), 0);
+            assert_eq!(pl.policy, RowPolicy::UnreceiptedSystem);
+        }
+        // mec2 is inapplicable only when absent: a present mec2 refuses.
+        let mut other = host.clone();
+        other.firmware.insert("mec2".into(), "0x0000a".into());
+        let e = attached_gfx1201(&bare, &other).unwrap_err();
+        assert!(e.contains("firmware"), "{e}");
+        // The gfx1100 host never matches the gfx1201 table.
+        let xtx = pinned_gfx1100().unwrap().probed;
+        assert!(attached_gfx1201(&bare, &xtx).is_err());
+    }
+
+    #[test]
+    fn a_partial_gfx1201_attach_refuses() {
+        let auth = pinned_gfx1201().unwrap();
+        let bare = CacheTable::for_arch("gfx1201").unwrap();
+        let comparator = gfx1201_admission_table(&bare).unwrap();
+        let (fresh, rows) = attach_fresh(&comparator, &auth.table, "s").unwrap();
+        assert_eq!((rows, fresh.rows.len()), (4, 4));
+        // One backing row missing: three rows attach, which refuses.
+        for gone in ["raw_vmem", "raw_smem", "war", "waw", "war_pre_writer"] {
+            let mut probe = auth.table.clone();
+            probe.rows.retain(|r| r.row != gone);
+            let e = attach_fresh(&comparator, &probe, "s").unwrap_err();
+            assert!(e.contains("backs"), "{gone}: {e}");
+        }
+        // One backing row short of 2^20 trials at the table rung.
+        let mut probe = auth.table.clone();
+        for r in probe.rows.iter_mut().filter(|r| r.row == "war_pre_writer") {
+            for t in r.trials.iter_mut().filter(|t| t.rung == "wait_inter_node") {
+                t.trials = 1000;
+            }
+        }
+        let e = attach_fresh(&comparator, &probe, "s").unwrap_err();
+        assert!(e.contains("backs"), "{e}");
+        // One stale trial at the table rung fails the whole attach.
+        let mut probe = auth.table.clone();
+        for r in probe.rows.iter_mut().filter(|r| r.row == "raw_smem") {
+            for t in r.trials.iter_mut().filter(|t| t.rung == "wait_inter_node") {
+                t.stale_trials = 1;
+            }
+        }
+        let e = attach_fresh(&comparator, &probe, "s").unwrap_err();
+        assert!(e.contains("stale"), "{e}");
+        // A table for another arch.
+        let mut probe = auth.table.clone();
+        probe.identity.arch = "gfx1100".into();
+        assert!(attach_fresh(&comparator, &probe, "s").is_err());
+    }
+
+    #[test]
+    fn an_attached_gfx1201_plan_has_no_pre_writer_system_row_and_strict_does() {
+        let p = war_pre_writer_for("gfx1201");
+        let host = gfx1201_host();
+        let bare = CacheTable::for_arch("gfx1201").unwrap();
+        let strict = plan(&p, &bare, RowPolicy::UnreceiptedSystem);
+        assert!(pre_writer_system_rows(&strict) > 0);
+        let (pl, attach) = plan_with_pinned_g4(&p, &bare, &host, &vram);
+        let attach = attach.unwrap();
+        assert_eq!(attach.rows, 4);
+        assert_eq!(attach.table_sha256, G4_GFX1201_SHA256);
+        assert_eq!(pre_writer_system_rows(&pl), 0);
+        // n1's boundary is a pre-writer boundary, now WaitIdle + InterNode.
+        let b = &pl.boundaries[1];
+        assert!(b.edges.iter().any(|e| e.hazard == Hazard::WarPreWriter));
+        assert_eq!(
+            (b.visibility.wait_idle, b.visibility.acquire),
+            (true, Rung::InterNode)
+        );
+        for (j, b) in pl.boundaries.iter().enumerate().skip(1) {
+            assert_eq!(b.visibility.acquire, Rung::InterNode, "boundary {j}");
+            assert!(!b.edges.is_empty());
+        }
+        // It equals the TierD plan of the admission table, not the product's.
+        let admission = gfx1201_admission_table(&bare).unwrap();
+        let tier_d = plan(&p, &admission, RowPolicy::TierD);
+        let ops = |p: &Pm4Plan| p.segment_ops(&p.segments[0]);
+        assert_eq!(ops(&pl), ops(&tier_d));
+        assert_ne!(ops(&pl), ops(&strict));
+        // The product TierD plan keeps its pre-writer System.
+        let product = plan(&p, &bare, RowPolicy::TierD);
+        assert!(pre_writer_system_rows(&product) > 0);
+        assert!(bare.rows.iter().all(|r| r.g4_receipt.is_none()));
+    }
+
+    #[test]
+    fn a_full_dependent_gfx1201_trace_attaches_and_other_cases_stay_strict() {
+        let p = chain_for("gfx1201");
+        let host = gfx1201_host();
+        let bare = CacheTable::for_arch("gfx1201").unwrap();
+        let (pl, attach) = plan_with_pinned_g4(&p, &bare, &host, &vram);
+        assert_eq!(attach.unwrap().domain_resources, 6);
+        assert_eq!(pre_writer_system_rows(&pl), 0);
+        // A resource outside device-local hipMalloc refuses and stays strict.
+        let gtt = |b: &Binding| {
+            if b.base == 0x7300_0000 {
+                G4Backing::Other("host-visible GTT".into())
+            } else {
+                G4Backing::HipMallocDeviceLocal
+            }
+        };
+        let strict = plan(&p, &bare, RowPolicy::UnreceiptedSystem);
+        let (pl, attach) = plan_with_pinned_g4(&p, &bare, &host, &gtt);
+        assert!(attach.unwrap_err().contains("outside the G4 domain"));
+        assert_eq!(
+            pl.segment_ops(&pl.segments[0]),
+            strict.segment_ops(&strict.segments[0])
+        );
+        // Unknown arch: strict plan unchanged, no policy.
+        let mut other = p.clone();
+        other.arch = "gfx1200".into();
+        let table = CacheTable::for_arch("gfx1200").unwrap();
+        let (pl, attach) = plan_with_pinned_g4(&other, &table, &host, &vram);
+        assert!(attach.unwrap_err().contains("no pinned G4 policy"));
+        let strict = plan(&other, &table, RowPolicy::UnreceiptedSystem);
+        assert_eq!(
+            pl.segment_ops(&pl.segments[0]),
+            strict.segment_ops(&strict.segments[0])
+        );
+        // A caller-supplied non-product table is not an admission base.
+        let mut forged = bare.clone();
+        forged.rows[0].visibility.acquire = Rung::None;
+        let (_, attach) = plan_with_pinned_g4(&p, &forged, &host, &vram);
+        assert!(attach.unwrap_err().contains("product table"));
+        let mut receipted = bare.clone();
+        receipted.rows[0].g4_receipt = Some("x".into());
+        let (_, attach) = plan_with_pinned_g4(&p, &receipted, &host, &vram);
+        assert!(attach.is_err());
+        // The arch of the table must be the program's.
+        let (_, attach) = plan_with_pinned_g4(&chain_for("gfx1100"), &bare, &host, &vram);
+        assert!(attach.unwrap_err().contains("not the program arch"));
+    }
+
+    #[test]
+    fn the_gfx1201_trace_predicate_never_weakens_a_derived_system() {
+        let p = war_pre_writer_for("gfx1201");
+        let host = gfx1201_host();
+        let bare = CacheTable::for_arch("gfx1201").unwrap();
+        let (cand, attach) = plan_with_pinned_g4(&p, &bare, &host, &vram);
+        attach.unwrap();
+        let any = TracePredicate::AnyEdgeKeepSystem;
+        let product = plan(&p, &bare, RowPolicy::TierD);
+        assert!(full_dependent_trace(&cand, &cand, &product, any).is_ok());
+        // The product plan derives System at n1 for a RAW edge (not the
+        // pre-writer row): an InterNode candidate there weakens it.
+        let mut derived = product.clone();
+        derived.boundaries[2].visibility.acquire = Rung::System;
+        let e = full_dependent_trace(&cand, &cand, &derived, any).unwrap_err();
+        assert!(e.contains("weakens a System"), "{e}");
+        // Where the candidate keeps that System it is admitted.
+        let mut kept = cand.clone();
+        kept.boundaries[2].visibility.acquire = Rung::System;
+        assert!(full_dependent_trace(&kept, &kept, &derived, any).is_ok());
+        // A boundary with no dependency edge, or without a wait, refuses.
+        let mut no_edges = cand.clone();
+        no_edges.boundaries[2].edges.clear();
+        let e = full_dependent_trace(&no_edges, &no_edges, &product, any).unwrap_err();
+        assert!(e.contains("no dependency edge"), "{e}");
+        let mut weak = cand.clone();
+        weak.boundaries[2].visibility.wait_idle = false;
+        assert!(full_dependent_trace(&weak, &weak, &product, any).is_err());
+        let mut none = cand.clone();
+        none.boundaries[2].visibility.acquire = Rung::None;
+        assert!(full_dependent_trace(&none, &none, &product, any).is_err());
+        // The candidate must equal its comparator.
+        let e = full_dependent_trace(&cand, &product, &product, any).unwrap_err();
+        assert!(e.contains("differs from the TierD plan"), "{e}");
     }
 }
