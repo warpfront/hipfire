@@ -192,6 +192,7 @@ impl DecodeGraph {
         pos: usize,
         logits: &mut Vec<f32>,
     ) -> Result<StepReport, String> {
+        bundle.check_decode_health()?;
         refuse_foreign(gpu)?;
         if let Some(why) = self.eager_reason() {
             forward_decode_frozen(bundle, gpu, token_id, pos, logits)?;
@@ -281,6 +282,9 @@ impl DecodeGraph {
             .gpu_weights
             .as_ref()
             .ok_or("inkling2 graph: no gpu weights")?;
+        // A token the stage would refuse on the host is a pre-stage refusal:
+        // nothing has run and the state stays usable.
+        gw.embed_packed.check_token(token_id)?;
         let gs = bundle
             .gpu_state
             .as_mut()
@@ -292,6 +296,7 @@ impl DecodeGraph {
         // Staging is a refusal point: nothing has been submitted if it fails.
         if let Err(e) = stage_decode_input(gpu, gw, &mut arena, token_id, pos32) {
             gs.decode_arena = Some(arena);
+            latch_after_stage_failure(gpu, gs, &format!("graph stage failed: {e}"));
             return Err(e);
         }
         let launched = (|| {
@@ -322,9 +327,14 @@ impl DecodeGraph {
             }
             Err(e) => {
                 // Execution began: the turn is invalid, no eager retry. Drain
-                // the stream (best effort), drop the graph, stay eager.
-                self.go_sticky(format!("graph replay failed: {e}"));
-                let _ = self.release(gpu);
+                // the stream, drop the graph, stay eager, and latch the state:
+                // no second step may run on this prefix.
+                let why = format!("graph replay failed: {e}");
+                self.go_sticky(why.clone());
+                match self.release(gpu) {
+                    Ok(()) => gs.latch_decode_needs_reset(why),
+                    Err(rel) => gs.latch_decode_quarantined(format!("{why}; {rel}")),
+                }
                 Err(e)
             }
         }
@@ -400,6 +410,16 @@ fn quiesce(gpu: &Gpu) -> Result<(), String> {
     match gpu.active_stream.as_ref() {
         Some(s) => gpu.hip.stream_synchronize(s).map_err(|e| format!("{e:?}")),
         None => gpu.hip.device_synchronize().map_err(|e| format!("{e:?}")),
+    }
+}
+
+/// A step failed at or after its stage: join the device, then latch the state.
+/// A clean join means no work of this step is still running (`NeedsReset`); a
+/// failed join means the device is unproven (`Quarantined`).
+fn latch_after_stage_failure(gpu: &Gpu, gs: &mut Inkling2GpuState, why: &str) {
+    match quiesce(gpu) {
+        Ok(()) => gs.latch_decode_needs_reset(why),
+        Err(e) => gs.latch_decode_quarantined(format!("{why}; join failed: {e}")),
     }
 }
 
@@ -757,6 +777,7 @@ impl DecodePm4 {
         logits: &mut Vec<f32>,
         taps: Option<&GpuTensor>,
     ) -> Result<Pm4StepReport, String> {
+        bundle.check_decode_health()?;
         if let Some(dst) = taps {
             check_taps_dst(dst)?;
         }
@@ -863,6 +884,7 @@ impl DecodePm4 {
         logits: &mut Vec<f32>,
         taps: Option<&GpuTensor>,
     ) -> Result<Pm4StepReport, String> {
+        bundle.check_decode_health()?;
         if let Some(dst) = taps {
             check_taps_dst(dst)?;
         }
@@ -899,6 +921,9 @@ impl DecodePm4 {
             .gpu_weights
             .as_ref()
             .ok_or("inkling2 pm4: no gpu weights")?;
+        // A token the stage would refuse on the host is a pre-stage refusal:
+        // nothing has run and the state stays usable.
+        gw.embed_packed.check_token(token_id)?;
         let gs = bundle
             .gpu_state
             .as_mut()
@@ -910,6 +935,7 @@ impl DecodePm4 {
         // Staging is a refusal point: nothing has been submitted if it fails.
         if let Err(e) = stage_decode_input(gpu, gw, &mut arena, token_id, pos32) {
             gs.decode_arena = Some(arena);
+            latch_after_stage_failure(gpu, gs, &format!("pm4 stage failed: {e}"));
             return Err(e);
         }
         let submitted: Result<(), (String, ReplayQuiescence)> = if blob {
@@ -925,7 +951,19 @@ impl DecodePm4 {
             unsafe { gpu.replay_pm4_routed_checked(pos) }.map_err(|f| (f.error, f.quiescence))
         };
         let r = match submitted {
-            Ok(()) => finish_decode_step(gpu, gs, &arena, pos, logits),
+            Ok(()) => match finish_decode_step(gpu, gs, &arena, pos, logits) {
+                Ok(()) => Ok(()),
+                Err(e) => {
+                    // The wait succeeded; the readback (or the cursor check)
+                    // failed: the state is written, nothing is committed.
+                    latch_after_stage_failure(
+                        gpu,
+                        gs,
+                        &format!("pm4 replay finish failed at pos {pos}: {e}"),
+                    );
+                    Err(e)
+                }
+            },
             Err((e, q)) => {
                 // Execution may have begun: no commit, no retry. A blob failure
                 // is only recoverable if the device drains.
@@ -940,9 +978,16 @@ impl DecodePm4 {
                 if q == ReplayQuiescence::Unknown {
                     self.quarantined = true;
                 }
-                Err(format!(
-                    "inkling2 pm4: replay at pos {pos} failed ({q:?}): {e}"
-                ))
+                let msg = format!("inkling2 pm4: replay at pos {pos} failed ({q:?}): {e}");
+                // The state latches whatever R's `Quiescence` says (that
+                // classification is R's own and stays as it is): no second
+                // step may run on this prefix. Unknown: no HIP call at all.
+                if q == ReplayQuiescence::Unknown {
+                    gs.latch_decode_quarantined(msg.clone());
+                } else {
+                    latch_after_stage_failure(gpu, gs, &msg);
+                }
+                Err(msg)
             }
         };
         gs.decode_arena = Some(arena);
@@ -1018,8 +1063,15 @@ impl DecodePm4 {
         identity: String,
         logits: &mut Vec<f32>,
     ) -> Result<Pm4StepReport, String> {
-        // Staging is outside the window (and a refusal point).
-        stage_decode_input(gpu, gw, arena, token_id, pos32)?;
+        // A token the stage would refuse on the host is a pre-stage refusal:
+        // nothing has run and the state stays usable.
+        gw.embed_packed.check_token(token_id)?;
+        // Staging is outside the window (and a refusal point); a failure of its
+        // H2D is after stage (the input record may be half written).
+        if let Err(e) = stage_decode_input(gpu, gw, arena, token_id, pos32) {
+            latch_after_stage_failure(gpu, gs, &format!("pm4 stage failed: {e}"));
+            return Err(e);
+        }
         let expected_launches = if plan.key.recipe.taps {
             self.stats.tapped_eager_launches
         } else {
@@ -1038,8 +1090,14 @@ impl DecodePm4 {
             });
         if let Err(reason) = open {
             gpu.replay.rearm_after_layout_growth();
-            enqueue_decode_body(gpu, cfg, gw, gs, arena, plan)?;
-            finish_decode_step(gpu, gs, arena, pos, logits)?;
+            if let Err(e) = enqueue_decode_body(gpu, cfg, gw, gs, arena, plan) {
+                latch_after_stage_failure(gpu, gs, &format!("pm4 eager body failed: {e}"));
+                return Err(e);
+            }
+            if let Err(e) = finish_decode_step(gpu, gs, arena, pos, logits) {
+                latch_after_stage_failure(gpu, gs, &format!("pm4 eager finish failed: {e}"));
+                return Err(e);
+            }
             return Ok(self.record_failed(reason));
         }
         // The recording token: ordinary HIP executes the body while the
@@ -1051,6 +1109,7 @@ impl DecodePm4 {
             gpu.replay.rearm_after_layout_growth();
             self.stats.record_failures += 1;
             self.go_sticky(format!("recording the body: {e}"));
+            latch_after_stage_failure(gpu, gs, &format!("pm4 recording the body failed: {e}"));
             return Err(format!("inkling2 pm4: recording the body: {e}"));
         }
         let summary = gpu.replay.finish_capture();
@@ -1058,6 +1117,7 @@ impl DecodePm4 {
             gpu.replay.rearm_after_layout_growth();
             self.stats.record_failures += 1;
             self.go_sticky(format!("quiesce after the recording token: {e}"));
+            gs.latch_decode_quarantined(format!("pm4 quiesce after the recording token: {e}"));
             return Err(format!(
                 "inkling2 pm4: quiesce after the recording token: {e}"
             ));
@@ -1069,6 +1129,7 @@ impl DecodePm4 {
             gpu.replay.rearm_after_layout_growth();
             self.stats.record_failures += 1;
             self.go_sticky(format!("finish of the recording token: {e}"));
+            latch_after_stage_failure(gpu, gs, &format!("pm4 recording-token finish failed: {e}"));
             return Err(e);
         }
         // Census, then prepare (both untimed in steady state).

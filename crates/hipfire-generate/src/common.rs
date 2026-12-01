@@ -1651,6 +1651,22 @@ pub const DEEPSEEK4_REASONING_MAX_PREFIX: &str = concat!(
     "Do not stop reasoning until you have independently verified the solution from multiple angles and are certain that no assumption remains unchecked and no error remains undiscovered.\n\n",
 );
 
+/// The rollback epilogue of a decode state whose health is `Quarantined`
+/// (`None` for every other health). The device may still be running work on
+/// the state's owners, so the epilogue attests nothing: `rolled_back` is false
+/// and the caller issues no HIP call.
+pub fn quarantined_rollback_epilogue(
+    health: hipfire_arch_inkling2::gpu::DecodeHealth,
+) -> Option<RollbackEpilogue> {
+    (health == hipfire_arch_inkling2::gpu::DecodeHealth::Quarantined).then(|| RollbackEpilogue {
+        rolled_back: false,
+        context: Some(
+            "inkling2 decode state quarantined (retirement unproven): rollback not attempted, reload required"
+                .into(),
+        ),
+    })
+}
+
 // helper fail_closed_reset_target_and_spec 6656..6759
 pub fn fail_closed_reset_target_and_spec(
     m: &mut LoadedModel,
@@ -1659,8 +1675,16 @@ pub fn fail_closed_reset_target_and_spec(
     spec: Option<&mut dyn Speculator>,
 ) -> RollbackEpilogue {
     let mut first_err: Option<String> = None;
-    // Authoritative cold reset: drop assistant-turn semantic cache.
+    // Host-only: the semantic cache is cleared whatever the device state is.
     m.asst_turn_cache.clear();
+    // A quarantined Inkling decode state (retirement unproven) takes no HIP
+    // call at all: no graph invalidation, no device sync, no reset.
+    if let Some(ep) = m
+        .inkling2()
+        .and_then(|b| quarantined_rollback_epilogue(b.decode_health()))
+    {
+        return ep;
+    }
     if let Some(slot) = slot {
         // Live SpecTarget path: arch hook owns KV/recurrent/compact (and
         // deepseek4's zero_decode_caches). Graph teardown is always daemon-side.
@@ -2551,5 +2575,38 @@ mod tests {
             super::fail_closed_wire("busy", "transient", true),
             ("transient", true)
         );
+    }
+}
+
+#[cfg(test)]
+mod quarantined_rollback_tests {
+    use super::quarantined_rollback_epilogue;
+    use hipfire_arch_inkling2::gpu::DecodeHealth;
+
+    /// A Quarantined Inkling decode state attests no rollback and the
+    /// rollback issues no HIP call (the helper is the whole decision: it takes
+    /// no `Gpu`, and `fail_closed_reset_target_and_spec` returns its epilogue
+    /// before graph invalidation, any reset and the device sync).
+    #[test]
+    fn quarantined_state_emits_rolled_back_false_without_a_device() {
+        let fx0 = hip_bridge::memory_effects::snapshot();
+        let ep = quarantined_rollback_epilogue(DecodeHealth::Quarantined)
+            .expect("quarantined state has its own epilogue");
+        assert!(!ep.rolled_back);
+        assert!(ep
+            .context
+            .as_deref()
+            .is_some_and(|c| c.contains("quarantined")));
+        let fx = hip_bridge::memory_effects::snapshot().since(fx0);
+        assert_eq!(fx.launches, 0);
+        assert_eq!((fx.htod, fx.dtod, fx.dtoh, fx.memset), (0, 0, 0, 0));
+    }
+
+    /// Every other health keeps the ordinary rollback (the turn-start reset
+    /// clears `NeedsReset`; rollback adds no Inkling reset).
+    #[test]
+    fn usable_and_needs_reset_states_keep_the_ordinary_rollback() {
+        assert!(quarantined_rollback_epilogue(DecodeHealth::Usable).is_none());
+        assert!(quarantined_rollback_epilogue(DecodeHealth::NeedsReset).is_none());
     }
 }

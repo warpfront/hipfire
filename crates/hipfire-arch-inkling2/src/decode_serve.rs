@@ -79,7 +79,7 @@ use crate::decode_replay::{
     pm4_dev_opt_in, pm4_refusal, DecodeGraph, DecodePm4, GraphStats, Pm4Route, Pm4Stats, StepRoute,
 };
 use crate::decode_step::ensure_decode_arena;
-use crate::gpu::DOWN_K_PADDED;
+use crate::gpu::{DecodeHealth, DecodeHealthError, DOWN_K_PADDED};
 use crate::gpu_prefill::{forward_decode_gpu, forward_decode_gpu_taps, prefill_supported};
 use hipfire_dispatch::pipeline::PrefillActTier;
 use rdna_compute::replay::{ReplayBackendRequest, ReplayState};
@@ -193,6 +193,20 @@ pub struct ServeStats {
     pub pm4_sticky: Option<String>,
     pub pm4_quarantined: bool,
     pub arena_refusal: Option<String>,
+}
+
+/// Why [`DecodeServe::pick`] chose no backend.
+enum Pick {
+    /// An eager step with a typed reason (unchanged).
+    Eager(EagerReason),
+    /// The PM4 tape could not be released: retirement unproven.
+    Unproven(String),
+}
+
+impl From<EagerReason> for Pick {
+    fn from(why: EagerReason) -> Self {
+        Self::Eager(why)
+    }
 }
 
 /// The per-load serving state (one graph executor and one PM4 executor per load).
@@ -345,11 +359,7 @@ impl DecodeServe {
     }
 
     /// The backend of this step.
-    fn pick(
-        &mut self,
-        bundle: &Inkling2Bundle,
-        gpu: &mut Gpu,
-    ) -> Result<DecodeBackend, EagerReason> {
+    fn pick(&mut self, bundle: &Inkling2Bundle, gpu: &mut Gpu) -> Result<DecodeBackend, Pick> {
         self.eligibility(bundle, gpu)?;
         let pm4_wanted = pm4_dev_opt_in(gpu) && !self.pm4_left;
         if pm4_wanted && self.pm4.sticky_reason().is_none() {
@@ -357,8 +367,10 @@ impl DecodeServe {
         }
         if pm4_wanted {
             // Sticky PM4 (a refused record / prepare, a proven-quiescent failure).
+            // A release that fails is a join / release error: the tape may
+            // still be running, so this is no eager route (Quarantined).
             if let Err(e) = self.leave_pm4(gpu) {
-                return Err(EagerReason::Ineligible(format!(
+                return Err(Pick::Unproven(format!(
                     "pm4 release before the graph fallback failed: {e}"
                 )));
             }
@@ -368,7 +380,8 @@ impl DecodeServe {
             if gpu.arch_caps.is_gfx1201() || foreign_recorder {
                 return Err(EagerReason::Ineligible(
                     "the retained replay controller is active (not the PM4 route)".into(),
-                ));
+                )
+                .into());
             }
             // Reached only where `pm4_dev_opt_in` is false (gfx1151, or a
             // gfx1100 / other-arch request whose transport is not PM4): the
@@ -381,16 +394,31 @@ impl DecodeServe {
                 return Err(EagerReason::Ineligible(format!(
                     "a non-PM4 retained replay controller is active on {}",
                     gpu.arch
-                )));
+                ))
+                .into());
             }
             let why = pm4_refusal(gpu);
             gpu.replay.poison(format!("inkling2: {why}"));
             eprintln!("[inkling2] decode backend: {why}; running the HIP graph");
         }
         if let Some(r) = self.graph.sticky_reason() {
-            return Err(EagerReason::Sticky(r.to_owned()));
+            return Err(EagerReason::Sticky(r.to_owned()).into());
         }
         Ok(DecodeBackend::Graph)
+    }
+
+    /// A join or release failed under a step: the tape or graph may still be
+    /// running, so the state is quarantined and the step refused. Never an
+    /// eager route.
+    fn unproven(bundle: &mut Inkling2Bundle, why: String) -> String {
+        if let Some(gs) = bundle.gpu_state.as_mut() {
+            gs.latch_decode_quarantined(why.clone());
+        }
+        DecodeHealthError {
+            health: DecodeHealth::Quarantined,
+            reason: why,
+        }
+        .into()
     }
 
     fn eager_step(
@@ -439,21 +467,20 @@ impl DecodeServe {
         pos: usize,
         logits: &mut Vec<f32>,
     ) -> Result<(), String> {
-        if self.pm4.quarantined() {
-            return Err(
-                "inkling2 decode: the retained PM4 route lost retirement proof; this load is quarantined and must be reloaded"
-                    .into(),
-            );
-        }
         let backend = match self.pick(bundle, gpu) {
             Ok(b) => b,
-            Err(why) => return self.eager_step(bundle, gpu, token_id, pos, logits, why),
+            Err(Pick::Unproven(why)) => return Err(Self::unproven(bundle, why)),
+            Err(Pick::Eager(why)) => {
+                return self.eager_step(bundle, gpu, token_id, pos, logits, why)
+            }
         };
         // Something else (a fail-closed rollback, the daemon) destroyed the
         // Gpu-level graph under the executor: drop its claim before it can
         // select a replay of a graph that no longer exists.
         if self.graph.active_key().is_some() && gpu.graphs.graph_exec.is_none() {
-            self.graph.release(gpu)?;
+            if let Err(e) = self.graph.release(gpu) {
+                return Err(Self::unproven(bundle, e));
+            }
         }
         if let Err(e) = ensure_decode_arena(gpu, bundle) {
             self.arena_refusal = Some(e.clone());
@@ -483,12 +510,6 @@ impl DecodeServe {
         logits: &mut Vec<f32>,
         taps: &GpuTensor,
     ) -> Result<(), String> {
-        if self.pm4.quarantined() {
-            return Err(
-                "inkling2 decode: the retained PM4 route lost retirement proof; this load is quarantined and must be reloaded"
-                    .into(),
-            );
-        }
         match self.pick(bundle, gpu) {
             Ok(DecodeBackend::Pm4) => {}
             Ok(_) => {
@@ -497,7 +518,10 @@ impl DecodeServe {
                 );
                 return self.eager_step_taps(bundle, gpu, token_id, pos, logits, taps, why);
             }
-            Err(why) => return self.eager_step_taps(bundle, gpu, token_id, pos, logits, taps, why),
+            Err(Pick::Unproven(why)) => return Err(Self::unproven(bundle, why)),
+            Err(Pick::Eager(why)) => {
+                return self.eager_step_taps(bundle, gpu, token_id, pos, logits, taps, why)
+            }
         }
         if let Err(e) = ensure_decode_arena(gpu, bundle) {
             self.arena_refusal = Some(e.clone());
@@ -651,6 +675,8 @@ pub fn forward_plain_ar_gpu(
     pos: usize,
     logits: &mut Vec<f32>,
 ) -> Result<(), String> {
+    // Before the first effect: a latched state takes no step at all.
+    bundle.check_decode_health()?;
     if bundle.gpu_state.as_ref().is_some_and(|gs| gs.verify_open) {
         return Err("inkling2 decode: a verify window is open on this state".into());
     }
@@ -662,9 +688,7 @@ pub fn forward_plain_ar_gpu(
         }
     };
     let r = serve.step(bundle, gpu, token_id, pos, logits);
-    if let Some(gs) = bundle.gpu_state.as_mut() {
-        gs.decode_serve = Some(serve);
-    }
+    put_back_serve(bundle, serve);
     r
 }
 
@@ -685,6 +709,7 @@ pub fn forward_plain_ar_gpu_taps(
     logits: &mut Vec<f32>,
     taps: &GpuTensor,
 ) -> Result<(), String> {
+    bundle.check_decode_health()?;
     let mut serve = match bundle.gpu_state.as_mut() {
         Some(gs) => gs.decode_serve.take().unwrap_or_default(),
         None => {
@@ -693,10 +718,20 @@ pub fn forward_plain_ar_gpu_taps(
         }
     };
     let r = serve.step_taps(bundle, gpu, token_id, pos, logits, taps);
+    put_back_serve(bundle, serve);
+    r
+}
+
+/// Return the executor to the state after a step, latching `Quarantined` when
+/// its PM4 route lost the retirement proof (the one place the executor's own
+/// quarantine reaches the state's health).
+fn put_back_serve(bundle: &mut Inkling2Bundle, serve: DecodeServe) {
     if let Some(gs) = bundle.gpu_state.as_mut() {
+        if serve.quarantined() {
+            gs.latch_decode_quarantined("retained PM4 retirement unproven");
+        }
         gs.decode_serve = Some(serve);
     }
-    r
 }
 
 /// The serving counters of a load (`None` before its first served step).
@@ -716,7 +751,11 @@ pub fn serve_stats(bundle: &Inkling2Bundle) -> Option<ServeStats> {
 pub fn release_decode_graph(bundle: &mut Inkling2Bundle, gpu: &mut Gpu) -> bool {
     if let Some(gs) = bundle.gpu_state.as_mut() {
         if let Some(mut serve) = gs.decode_serve.take() {
-            return serve.release(gpu);
+            let safe = serve.release(gpu);
+            if !safe {
+                gs.latch_decode_quarantined("retained PM4 retirement unproven at release");
+            }
+            return safe;
         }
     }
     true
@@ -776,4 +815,61 @@ pub fn gfx1151_unpinned_eager(gpu: &Gpu) -> Option<EagerReason> {
         "gfx1151: HIP graph not the default (no measured win; HIPFIRE_REPLAY_BACKEND=hip arms it)"
             .into(),
     ))
+}
+
+#[cfg(test)]
+mod health_tests {
+    use super::*;
+    use crate::config::Inkling2Config;
+    use crate::gpu::{DecodeHealth, Inkling2GpuState};
+    use crate::weights::xts_tests::weights_with;
+    use std::collections::HashMap;
+
+    fn bundle() -> Inkling2Bundle {
+        Inkling2Bundle {
+            config: Inkling2Config::from_metadata_json(crate::TEST_METADATA).unwrap(),
+            weights: weights_with(HashMap::new(), None),
+            state: Default::default(),
+            eos_tok: 0,
+            gpu_weights: None,
+            gpu_state: Some(Inkling2GpuState::cpu_stub()),
+        }
+    }
+
+    /// A failed R replay after stage latches `NeedsReset`; the second step at
+    /// the same position is refused at the entry gate, before any effect, so
+    /// it can reach neither the graph nor the eager step.
+    #[test]
+    fn a_second_step_after_a_failed_replay_is_refused_with_zero_launches() {
+        let mut b = bundle();
+        b.gpu_state.as_mut().unwrap().seq_pos = 7;
+        let fx0 = hip_bridge::memory_effects::snapshot();
+        b.gpu_state
+            .as_mut()
+            .unwrap()
+            .latch_decode_needs_reset("inkling2 pm4: replay at pos 7 failed (Proven): wait");
+        let e = b.check_decode_health().unwrap_err();
+        assert_eq!(e.health, DecodeHealth::NeedsReset);
+        let msg: String = e.into();
+        assert!(msg.contains("needs a session reset"), "{msg}");
+        assert_eq!(b.decode_health(), DecodeHealth::NeedsReset);
+        let fx = hip_bridge::memory_effects::snapshot().since(fx0);
+        assert_eq!(fx.launches, 0);
+        assert_eq!((fx.htod, fx.dtod, fx.dtoh, fx.memset), (0, 0, 0, 0));
+        assert_eq!(b.gpu_state.as_ref().unwrap().seq_pos, 7);
+        assert!(b.gpu_state.as_ref().unwrap().decode_serve.is_none());
+    }
+
+    /// The executor's own PM4 quarantine reaches the state's health, and an
+    /// unproven release is a `Quarantined` refusal, never an eager route.
+    #[test]
+    fn an_unproven_release_quarantines_the_state() {
+        let mut b = bundle();
+        let msg = DecodeServe::unproven(&mut b, "pm4 release failed".into());
+        assert!(msg.contains("quarantined"), "{msg}");
+        assert_eq!(b.decode_health(), DecodeHealth::Quarantined);
+        assert!(b
+            .check_decode_health()
+            .is_err_and(|e| e.health == DecodeHealth::Quarantined));
+    }
 }

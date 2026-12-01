@@ -1434,6 +1434,8 @@ pub(crate) fn forward_decode_frozen_impl(
     logits: &mut Vec<f32>,
     tapped: bool,
 ) -> Result<(), String> {
+    // Before the first effect (the arena build below): a latched state takes no step.
+    bundle.check_decode_health()?;
     ensure_decode_arena(gpu, bundle)?;
     if tapped {
         ensure_decode_taps(gpu, bundle)?;

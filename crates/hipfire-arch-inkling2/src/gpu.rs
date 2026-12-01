@@ -772,6 +772,12 @@ impl EmbedPacked {
         self.cols / 256 * 136
     }
 
+    /// The host-only refusals of [`Self::copy_row`] (wrong quant type, token
+    /// out of range), so a caller can tell them from a failed device stage.
+    pub fn check_token(&self, token: u32) -> Result<(), String> {
+        self.packed_row(token).map(|_| ())
+    }
+
     /// Copy one token's packed row into `dst` (exactly [`Self::row_bytes`]
     /// long): the decode step's staged embedding record, no allocation.
     pub fn copy_row(&self, token: u32, dst: &mut [u8]) -> Result<(), String> {
@@ -1215,6 +1221,112 @@ impl Inkling2GpuWeights {
     }
 }
 
+/// Whether a load's decode state may take another step.
+///
+/// Latched on [`Inkling2GpuState`]. Every decode entry point checks it before
+/// its first effect. A step that fails after its input was staged leaves the
+/// KV, conv and logits of that position partly written in place, and the host
+/// cursors say nothing about it, so no second step may run on the same prefix.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum DecodeHealth {
+    /// Steps may run.
+    #[default]
+    Usable,
+    /// A step failed after stage and the device was joined. Only a successful
+    /// [`Inkling2GpuState::reset_session_state`] clears it.
+    NeedsReset,
+    /// Retirement of device work could not be proven (a join or a release
+    /// failed, or the PM4 executor lost its proof). Nothing may touch the
+    /// device state again: no step, no reset, no rollback sync. Terminal.
+    Quarantined,
+}
+
+/// The typed refusal of a decode entry point whose state is not
+/// [`DecodeHealth::Usable`]. Converts to the `String` error of the decode APIs.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DecodeHealthError {
+    pub health: DecodeHealth,
+    /// The first failure that latched the state.
+    pub reason: String,
+}
+
+impl std::fmt::Display for DecodeHealthError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self.health {
+            DecodeHealth::Usable => write!(f, "inkling2 decode: state usable"),
+            DecodeHealth::NeedsReset => write!(
+                f,
+                "inkling2 decode: a step failed after its input was staged; the state needs a session reset before any further step ({})",
+                self.reason
+            ),
+            DecodeHealth::Quarantined => write!(
+                f,
+                "inkling2 decode: the retained PM4 route lost retirement proof; this load is quarantined and must be reloaded ({})",
+                self.reason
+            ),
+        }
+    }
+}
+
+impl std::error::Error for DecodeHealthError {}
+
+impl From<DecodeHealthError> for String {
+    fn from(e: DecodeHealthError) -> String {
+        e.to_string()
+    }
+}
+
+/// The latch behind [`DecodeHealth`]: the transitions are pure so the CPU
+/// tests exercise exactly what the entry points run.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct DecodeHealthLatch {
+    health: DecodeHealth,
+    reason: Option<String>,
+}
+
+impl DecodeHealthLatch {
+    pub fn health(&self) -> DecodeHealth {
+        self.health
+    }
+
+    /// `Ok` only while [`DecodeHealth::Usable`].
+    pub fn check(&self) -> Result<(), DecodeHealthError> {
+        match self.health {
+            DecodeHealth::Usable => Ok(()),
+            health => Err(DecodeHealthError {
+                health,
+                reason: self.reason.clone().unwrap_or_default(),
+            }),
+        }
+    }
+
+    /// Usable -> NeedsReset. Never weakens Quarantined; keeps the first reason.
+    pub fn needs_reset(&mut self, reason: impl Into<String>) {
+        if self.health == DecodeHealth::Usable {
+            self.health = DecodeHealth::NeedsReset;
+            self.reason = Some(reason.into());
+        }
+    }
+
+    /// Any -> Quarantined (terminal). Keeps the first reason.
+    pub fn quarantine(&mut self, reason: impl Into<String>) {
+        if self.health != DecodeHealth::Quarantined {
+            self.health = DecodeHealth::Quarantined;
+            self.reason = Some(reason.into());
+        }
+    }
+
+    /// NeedsReset -> Usable. The ONE clearing site: called by
+    /// [`Inkling2GpuState::reset_session_state`] after its fills are joined.
+    /// Quarantined stays.
+    fn cleared_by_reset(&mut self) {
+        if self.health == DecodeHealth::NeedsReset {
+            self.health = DecodeHealth::Usable;
+            self.reason = None;
+        }
+    }
+}
+
 pub struct Inkling2GpuState {
     /// F16 codec: `[visit][kv_head]` K buffers, `[cap_rows, head_dim]` F16.
     /// Q8 codec: `[visit][0]` ONE Q8_0 byte plane of `cap_rows * 1088` B.
@@ -1278,6 +1390,10 @@ pub struct Inkling2GpuState {
     /// owned by the open ticket, so every ordinary forward and every reset is
     /// refused until the ticket resolves.
     pub verify_open: bool,
+    /// Whether this state may take another decode step ([`DecodeHealth`]).
+    /// Private: it is latched by the decode executors and cleared only by
+    /// [`Self::reset_session_state`].
+    decode_health: DecodeHealthLatch,
     /// The exact batched verify window's journal arena
     /// ([`crate::spec_target::verify_window::VerifyWindow`]), allocated only
     /// when the explicit speculation route arms the n-gram copy lane
@@ -1609,6 +1725,7 @@ impl Inkling2GpuState {
             decode_arena: None,
             decode_serve: None,
             verify_open: false,
+            decode_health: DecodeHealthLatch::default(),
             spec_window: None,
         })
     }
@@ -1619,6 +1736,11 @@ impl Inkling2GpuState {
     pub fn reset_session_state(&mut self, gpu: &mut Gpu) -> Result<(), String> {
         if self.verify_open {
             return Err("inkling2: reset while a verify window is open".into());
+        }
+        // Quarantined: the device may still be running work on these owners;
+        // no fill, no sync, no cursor change.
+        if self.decode_health.health() == DecodeHealth::Quarantined {
+            return Err(self.decode_health.check().unwrap_err().into());
         }
         for (v, t) in self.conv.iter().enumerate() {
             gpu.fill_f32(t, 0.0)
@@ -1632,8 +1754,70 @@ impl Inkling2GpuState {
                 *t = 0;
             }
         }
+        // The ONE site that clears NeedsReset, and only after the fills above
+        // are joined: a join error leaves the device unproven (Quarantined).
+        if self.decode_health.health() == DecodeHealth::NeedsReset {
+            if let Err(e) = gpu.hip.device_synchronize() {
+                let why = format!("inkling2: reset join failed: {e:?}");
+                self.decode_health.quarantine(why.clone());
+                return Err(why);
+            }
+        }
+        self.decode_health.cleared_by_reset();
         self.seq_pos = 0;
         Ok(())
+    }
+
+    /// The decode health of this state (see [`DecodeHealth`]).
+    pub fn decode_health(&self) -> DecodeHealth {
+        self.decode_health.health()
+    }
+
+    /// Refuse unless [`DecodeHealth::Usable`]. Every decode entry point calls
+    /// this before its first effect.
+    pub fn check_decode_health(&self) -> Result<(), DecodeHealthError> {
+        self.decode_health.check()
+    }
+
+    /// A step failed after its input was staged and the device was joined.
+    pub fn latch_decode_needs_reset(&mut self, reason: impl Into<String>) {
+        self.decode_health.needs_reset(reason);
+    }
+
+    /// Retirement could not be proven (a join or release failed).
+    pub fn latch_decode_quarantined(&mut self, reason: impl Into<String>) {
+        self.decode_health.quarantine(reason);
+    }
+
+    /// A state with no device memory, for CPU tests of the decode gates. Its
+    /// tensors are null: it must never reach a HIP call.
+    #[cfg(test)]
+    pub(crate) fn cpu_stub() -> Self {
+        Self {
+            k_cache: Vec::new(),
+            v_cache: Vec::new(),
+            conv: Vec::new(),
+            visit_cap: Vec::new(),
+            visit_rows: Vec::new(),
+            visit_pos_tags: Vec::new(),
+            seq_pos: 0,
+            max_seq: 0,
+            kv_bytes: 0,
+            kv_codec: Inkling2KvCodec::F16,
+            conv_bytes: 0,
+            attn_fa2: false,
+            fa2_lse: GpuTensor::null_for_test(),
+            fa2_oacc: GpuTensor::null_for_test(),
+            tau_table: None,
+            tau_floor: 0,
+            prefill_routes: crate::gpu_prefill::PrefillRoutes::F16,
+            prefill_scratch: None,
+            decode_arena: None,
+            decode_serve: None,
+            verify_open: false,
+            decode_health: DecodeHealthLatch::default(),
+            spec_window: None,
+        }
     }
 
     pub fn free_gpu(mut self, gpu: &mut Gpu) {
@@ -3525,5 +3709,80 @@ mod xts_gpu_tests {
         router.free_all(&mut gpu);
         let _ = gpu.free_tensor(ry);
         let _ = gpu.free_tensor(xt);
+    }
+}
+
+#[cfg(test)]
+mod decode_health_tests {
+    use super::*;
+
+    #[test]
+    fn latch_transitions_and_the_single_clearing_site() {
+        let mut l = DecodeHealthLatch::default();
+        assert_eq!(l.health(), DecodeHealth::Usable);
+        assert!(l.check().is_ok());
+
+        l.needs_reset("replay at 7 failed");
+        assert_eq!(l.health(), DecodeHealth::NeedsReset);
+        let e = l.check().unwrap_err();
+        assert_eq!(e.health, DecodeHealth::NeedsReset);
+        assert!(e.reason.contains("replay at 7"));
+        // A second failure keeps the first reason.
+        l.needs_reset("second");
+        assert!(l.check().unwrap_err().reason.contains("replay at 7"));
+        // Only the reset's clearing site returns the state to Usable.
+        l.cleared_by_reset();
+        assert_eq!(l.health(), DecodeHealth::Usable);
+        assert!(l.check().is_ok());
+
+        // Quarantined is terminal: nothing weakens or clears it.
+        l.quarantine("join failed");
+        assert_eq!(l.health(), DecodeHealth::Quarantined);
+        l.needs_reset("late");
+        l.cleared_by_reset();
+        assert_eq!(l.health(), DecodeHealth::Quarantined);
+        assert!(l.check().unwrap_err().reason.contains("join failed"));
+        // NeedsReset escalates to Quarantined.
+        let mut l = DecodeHealthLatch::default();
+        l.needs_reset("a");
+        l.quarantine("b");
+        assert_eq!(l.health(), DecodeHealth::Quarantined);
+    }
+
+    #[test]
+    fn health_error_converts_to_the_string_error_of_the_decode_apis() {
+        let nr: String = DecodeHealthError {
+            health: DecodeHealth::NeedsReset,
+            reason: "r".into(),
+        }
+        .into();
+        assert!(nr.contains("needs a session reset"));
+        let q: String = DecodeHealthError {
+            health: DecodeHealth::Quarantined,
+            reason: "r".into(),
+        }
+        .into();
+        assert!(q.contains("quarantined"));
+    }
+
+    #[test]
+    fn a_latched_state_refuses_without_touching_the_device_or_the_cursors() {
+        let mut gs = Inkling2GpuState::cpu_stub();
+        gs.seq_pos = 7;
+        let fx0 = hip_bridge::memory_effects::snapshot();
+        // What a failed R replay after stage leaves behind.
+        gs.latch_decode_needs_reset("replay at 7 failed");
+        for _ in 0..2 {
+            // The second `step` at the same position: refused at the gate.
+            let e = gs.check_decode_health().unwrap_err();
+            assert_eq!(e.health, DecodeHealth::NeedsReset);
+        }
+        let fx = hip_bridge::memory_effects::snapshot().since(fx0);
+        assert_eq!(fx.launches, 0);
+        assert_eq!((fx.htod, fx.dtod, fx.dtoh, fx.memset), (0, 0, 0, 0));
+        assert_eq!(gs.seq_pos, 7);
+        assert_eq!(gs.decode_health(), DecodeHealth::NeedsReset);
+        gs.latch_decode_quarantined("join failed");
+        assert_eq!(gs.decode_health(), DecodeHealth::Quarantined);
     }
 }

@@ -409,6 +409,8 @@ impl VerifyWindow {
         position: usize,
         ids: &[u32],
     ) -> Result<Ticket, String> {
+        // Before the first effect (even the finalize of a published ticket).
+        bundle.check_decode_health()?;
         if matches!(
             self.open.as_ref().map(|o| o.phase),
             Some(Phase::Published { .. })

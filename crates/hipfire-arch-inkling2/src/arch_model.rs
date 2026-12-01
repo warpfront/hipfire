@@ -7,7 +7,7 @@
 //! weights, per-visit KV/conv state, and a correct free path.
 
 use crate::config::Inkling2Config;
-use crate::gpu::{Inkling2GpuState, Inkling2GpuWeights};
+use crate::gpu::{DecodeHealth, DecodeHealthError, Inkling2GpuState, Inkling2GpuWeights};
 use crate::weights::Inkling2Weights;
 use hipfire_runtime::arch_model::ArchModel;
 use hipfire_runtime::llama::KvCache;
@@ -30,6 +30,24 @@ pub struct Inkling2Bundle {
     pub eos_tok: u32,
     pub gpu_weights: Option<Inkling2GpuWeights>,
     pub gpu_state: Option<Inkling2GpuState>,
+}
+
+impl Inkling2Bundle {
+    /// The decode health of the GPU state ([`DecodeHealth::Usable`] without one).
+    pub fn decode_health(&self) -> DecodeHealth {
+        self.gpu_state
+            .as_ref()
+            .map_or(DecodeHealth::Usable, |gs| gs.decode_health())
+    }
+
+    /// Refuse unless the decode state may take a step. Called by every decode
+    /// entry point before its first effect.
+    pub fn check_decode_health(&self) -> Result<(), DecodeHealthError> {
+        match self.gpu_state.as_ref() {
+            Some(gs) => gs.check_decode_health(),
+            None => Ok(()),
+        }
+    }
 }
 
 impl ArchModel for Inkling2Bundle {
@@ -55,10 +73,13 @@ impl ArchModel for Inkling2Bundle {
     }
 
     fn reset_session_state(&mut self, gpu: &mut Gpu) -> Result<(), String> {
-        self.state.seq_pos = 0;
+        // The host cursor moves only after the GPU state's reset succeeded: a
+        // refused reset (Quarantined, a failed fill or join) leaves the host
+        // record where the device state is.
         if let Some(gs) = self.gpu_state.as_mut() {
             gs.reset_session_state(gpu)?;
         }
+        self.state.seq_pos = 0;
         Ok(())
     }
 

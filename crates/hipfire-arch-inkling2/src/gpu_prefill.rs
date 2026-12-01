@@ -1142,6 +1142,7 @@ fn prefill_impl(
     if gs.verify_open {
         return Err("inkling2 prefill: a verify window is open on this state".into());
     }
+    gs.check_decode_health()?;
     if gw.layers.iter().any(|l| l.xts.is_none()) {
         return Err("inkling2 prefill: needs the typed-XTS layout".into());
     }
