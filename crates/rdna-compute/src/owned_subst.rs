@@ -54,6 +54,9 @@ use crate::inkling2_fuse_row::{
     INKLING2_FZ_GEMV_SEGS_FLAT, INKLING2_FZ_ROUTE_PROD_OWN, INKLING2_FZ_ROUTE_ROW_FUSED_OWN,
     INKLING2_FZ_ROUTE_TOPK_OWN,
 };
+use crate::inkling2_fuse_row::{
+    INKLING2_FUSE_ROW_SEGS_FLAT_GFX12_HIP_SRC, INKLING2_FUSE_ROW_SEGS_FLAT_GFX12_MODULE,
+};
 use crate::inkling2_hilo::{
     Inkling2HiloBlend, Inkling2HiloGemm, INKLING2_HILO_MAX_PROBLEMS,
     INKLING2_HILO_SINK_GFX11_HIP_SRC, INKLING2_HILO_SINK_GFX11_MODULE,
@@ -222,7 +225,8 @@ impl OwnedSubstSet {
     /// The seams the exact-gfx1201 (R9700) owned program substitutes. The R9 tag bit marks the set as the
     /// R9700's, so [`OwnedArch::admit_scope`] refuses it on any other card and refuses [`Self::M4B`] and
     /// [`Self::HALO`] on this one. The route-row pair (admitted on gfx1201 by `railgun-cert`), the mix family,
-    /// the flat FA2 partial, the owned attention epilogue and the hi/lo flat objects ([`r9_hilo_down_engine`])
+    /// the flat FA2 partial, the owned attention epilogue, the hi/lo flat objects ([`r9_hilo_down_engine`])
+    /// and the flat segs GEMV
     /// are the seams today; each closed family adds its seam here and its object to [`R9_PINNED_OBJECTS`] /
     /// [`R9_HIPCC_OBJECTS`]. The expert seam stays out: gfx1201 binds the M1 twin as its product default.
     pub const R9: Self = Self(
@@ -231,7 +235,8 @@ impl OwnedSubstSet {
             | (1 << Subst::Mix as u8)
             | (1 << Subst::AttnPartial as u8)
             | (1 << Subst::AttnPost as u8)
-            | (1 << Subst::Hilo as u8),
+            | (1 << Subst::Hilo as u8)
+            | (1 << Subst::Segs as u8),
     );
 
     fn bit(s: Subst) -> u16 {
@@ -497,6 +502,11 @@ pub const R9_HIPCC_OBJECTS: &[HipccObject] = &[
         module: INKLING2_FUSE_POST_OWN_MODULE,
         src: INKLING2_FUSE_POST_OWN_HIP_SRC,
         symbol: INKLING2_FZ_ATTN_POST_DECODE_OWN,
+    },
+    HipccObject {
+        module: INKLING2_FUSE_ROW_SEGS_FLAT_GFX12_MODULE,
+        src: INKLING2_FUSE_ROW_SEGS_FLAT_GFX12_HIP_SRC,
+        symbol: INKLING2_FZ_GEMV_SEGS_FLAT,
     },
 ];
 
@@ -1106,14 +1116,14 @@ mod tests {
             assert!(OwnedArch::admit_scope(Some(arch), name, OwnedSubstSet::R9).is_err());
         }
         // Today's R9 members: the route-row pair, the mix family, the flat FA2 partial, the owned attention
-        // epilogue and the hi/lo flat objects; nothing of the other families before its work item.
+        // epilogue, the hi/lo flat objects and the flat segs; nothing of the other families before its work item.
         assert!(OwnedSubstSet::R9.contains(Subst::RouteRow));
         assert!(OwnedSubstSet::R9.contains(Subst::Mix));
         assert!(OwnedSubstSet::R9.contains(Subst::AttnPartial));
         assert!(OwnedSubstSet::R9.contains(Subst::Hilo));
+        assert!(OwnedSubstSet::R9.contains(Subst::Segs));
         for sub in [
             Subst::Sink,
-            Subst::Segs,
             Subst::Experts,
         ] {
             assert!(!OwnedSubstSet::R9.contains(sub));
@@ -1273,6 +1283,33 @@ mod tests {
         assert!(!is_m4b_owned_object(INKLING2_FZ_GEMV_SEGS_FLAT, None));
         // The incumbent symbol is not an owned object on either card.
         assert!(!is_halo_owned_object("inkling2_fz_gemv_mq4v2_segs", None));
+    }
+
+    /// The flat segs seam on exact gfx1201 (R9700 W6): in the R9 set, its object is an R9 owned object, and
+    /// the seam still never enters the other cards through the R9 set.
+    #[test]
+    fn the_flat_segs_seam_is_in_the_r9_set() {
+        let a1201 = Some(OwnedArch::Gfx1201);
+        assert!(OwnedSubstSet::R9.contains(Subst::Segs));
+        assert!(OwnedArch::admit_scope(a1201, "gfx1201", OwnedSubstSet::R9).is_ok());
+        assert!(R9_HIPCC_OBJECTS
+            .iter()
+            .any(|o| o.symbol == INKLING2_FZ_GEMV_SEGS_FLAT
+                && o.module == INKLING2_FUSE_ROW_SEGS_FLAT_GFX12_MODULE
+                && o.src == INKLING2_FUSE_ROW_SEGS_FLAT_GFX12_HIP_SRC));
+        assert!(is_r9_owned_object(INKLING2_FZ_GEMV_SEGS_FLAT, None));
+        assert!(OwnedArch::Gfx1201.is_owned_object(INKLING2_FZ_GEMV_SEGS_FLAT, None));
+        assert!(!is_r9_owned_object("inkling2_fz_gemv_mq4v2_segs", None));
+        assert!(!OwnedArch::Gfx1201.is_owned_object("inkling2_fz_gemv_mq4v2_segs", None));
+        // The XTX and Halo sets are untouched by the R9 member.
+        assert!(!OwnedSubstSet::M4B.contains(Subst::Segs));
+        assert!(OwnedSubstSet::HALO.contains(Subst::Segs));
+        assert!(OwnedArch::admit_scope(
+            Some(OwnedArch::Gfx1151),
+            "gfx1151",
+            OwnedSubstSet::R9
+        )
+        .is_err());
     }
 
     /// On Halo the decode shapes the gfx1100 program runs on the PM twin run on the flat hipcc objects, over

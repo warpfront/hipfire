@@ -61,7 +61,8 @@ pub const FZ_ROUTE_MAX_E: usize = 1024;
 /// Top-k bound of [`Gpu::inkling2_fz_route_row`] (`ffn_moe_router_topk_f32`'s).
 pub const FZ_ROUTE_MAX_K: usize = 8;
 
-pub const INKLING2_FUSE_ROW_HIP_SRC: &str = concat!(
+macro_rules! fuse_row_src {
+    ($($tail:expr),* $(,)?) => { concat!(
     "#define HIPFIRE_GFX12_WEIGHT_CACHE_ELIGIBLE 1\n",
     include_str!("../../../kernels/src/gfx12_weight_cache_policy.inc"),
     include_str!("../../../kernels/src/gemv_mq4g256v2_multirow_r2_lanes.hip"),
@@ -289,17 +290,22 @@ extern "C" __global__ __launch_bounds__(FZR_THREADS) void inkling2_fz_route_row_
         fzr_wave_sync();
     }
 }
-"#
-);
+"#,
+    $($tail),*
+    )
+    };
+}
 
-/// Module of the exact-gfx1151 flat segs object ([`INKLING2_FZ_GEMV_SEGS_FLAT`]).
+pub const INKLING2_FUSE_ROW_HIP_SRC: &str = fuse_row_src!();
+
+/// Module of the exact-gfx1151 / gfx1201 flat segs object ([`INKLING2_FZ_GEMV_SEGS_FLAT`]).
 pub const INKLING2_FUSE_ROW_SEGS_FLAT_MODULE: &str = "inkling2_fuse_row_segs_flat_gfx11";
 
 /// Owned (Halo) twin of [`INKLING2_FZ_GEMV_SEGS`] with the by-value segment table flattened into separate
 /// kernel parameters.
 pub const INKLING2_FZ_GEMV_SEGS_FLAT: &str = "inkling2_fz_gemv_mq4v2_segs_flat";
 
-/// HIP source of [`INKLING2_FZ_GEMV_SEGS_FLAT`] (exact gfx1151, owned whole-step program only).
+/// HIP source of [`INKLING2_FZ_GEMV_SEGS_FLAT`] (exact gfx1151 and gfx1201, owned whole-step program only).
 ///
 /// The incumbent takes `FzGemvSegs {a[8], x[8], y[8], m[8]}` by value and indexes it with `blockIdx.z`,
 /// which lowers to a kernarg load at a computed offset: every weight/input/output root of the launch is
@@ -359,6 +365,54 @@ extern "C" __global__ void inkling2_fz_gemv_mq4v2_segs_flat(
     gemv_mq4g256v2_multirow_r2_lanes_body(
         ink_root8(a0, a1, a2, a3, a4, a5, a6, a7, z), ink_root8(x0, x1, x2, x3, x4, x5, x6, x7, z),
         ink_root8(y0, y1, y2, y3, y4, y5, y6, y7, z), ink_pick8(m0, m1, m2, m3, m4, m5, m6, m7, z), K);
+}
+"#
+);
+
+/// Module of the exact-gfx1201 flat segs object ([`INKLING2_FZ_GEMV_SEGS_FLAT`], R9700 coverage W6).
+pub const INKLING2_FUSE_ROW_SEGS_FLAT_GFX12_MODULE: &str = "inkling2_fuse_row_segs_flat_gfx12";
+
+/// HIP source of [`INKLING2_FZ_GEMV_SEGS_FLAT`] on exact gfx1201: the incumbent module's whole source
+/// ([`INKLING2_FUSE_ROW_HIP_SRC`], unchanged) with the flat kernel appended, so the object is the
+/// incumbent's code object plus one kernel and the incumbent's lanes body is the flat kernel's body. The
+/// root selection is `ink_pick8` throughout (an empty `asm` with a scalar-register constraint keeps the
+/// loaded kernarg values in SGPRs and the select chain scalar). Every root is a constant-offset kernarg load
+/// at the incumbent's byte offset (`a` @0, `x` @64, `y` @128, `m` @192, `K` @224; 228 B, identical bytes).
+pub const INKLING2_FUSE_ROW_SEGS_FLAT_GFX12_HIP_SRC: &str = fuse_row_src!(
+    r#"
+// ---- R9700 owned decode: by-value root flattening of the one-row segs GEMV ----
+template <class T>
+__device__ __forceinline__ T ink_kv(T v) { asm("" : "+s"(v)); return v; }
+template <class T>
+__device__ __forceinline__ T ink_pick8(T p0, T p1, T p2, T p3, T p4, T p5, T p6, T p7, int z)
+{
+    p0 = ink_kv(p0); p1 = ink_kv(p1); p2 = ink_kv(p2); p3 = ink_kv(p3);
+    p4 = ink_kv(p4); p5 = ink_kv(p5); p6 = ink_kv(p6); p7 = ink_kv(p7);
+    T r = p7;
+    r = (z == 6) ? p6 : r; r = (z == 5) ? p5 : r; r = (z == 4) ? p4 : r; r = (z == 3) ? p3 : r;
+    r = (z == 2) ? p2 : r; r = (z == 1) ? p1 : r; r = (z == 0) ? p0 : r;
+    return r;
+}
+template <class T>
+__device__ __forceinline__ T ink_pick4(T p0, T p1, T p2, T p3, int z)
+{
+    p0 = ink_kv(p0); p1 = ink_kv(p1); p2 = ink_kv(p2); p3 = ink_kv(p3);
+    T r = p3;
+    r = (z == 2) ? p2 : r; r = (z == 1) ? p1 : r; r = (z == 0) ? p0 : r;
+    return r;
+}
+
+__launch_bounds__(32, 18)
+extern "C" __global__ void inkling2_fz_gemv_mq4v2_segs_flat(
+    const char* a0, const char* a1, const char* a2, const char* a3, const char* a4, const char* a5, const char* a6, const char* a7,
+    const float* x0, const float* x1, const float* x2, const float* x3, const float* x4, const float* x5, const float* x6, const float* x7,
+    float* y0, float* y1, float* y2, float* y3, float* y4, float* y5, float* y6, float* y7,
+    int m0, int m1, int m2, int m3, int m4, int m5, int m6, int m7, int K)
+{
+    const int z = (int)blockIdx.z;
+    gemv_mq4g256v2_multirow_r2_lanes_body(
+        ink_pick8(a0, a1, a2, a3, a4, a5, a6, a7, z), ink_pick8(x0, x1, x2, x3, x4, x5, x6, x7, z),
+        ink_pick8(y0, y1, y2, y3, y4, y5, y6, y7, z), ink_pick8(m0, m1, m2, m3, m4, m5, m6, m7, z), K);
 }
 "#
 );
@@ -657,11 +711,18 @@ impl Gpu {
             return Err(HipError::new(0, "inkling2_fz_gemv_segs: operand shape"));
         }
         if crate::owned_subst::active(crate::owned_subst::Subst::Segs) {
-            self.ensure_kernel(
-                INKLING2_FUSE_ROW_SEGS_FLAT_MODULE,
-                INKLING2_FUSE_ROW_SEGS_FLAT_GFX11_HIP_SRC,
-                INKLING2_FZ_GEMV_SEGS_FLAT,
-            )?;
+            let (module, src) = if self.arch_caps.is_gfx1201() {
+                (
+                    INKLING2_FUSE_ROW_SEGS_FLAT_GFX12_MODULE,
+                    INKLING2_FUSE_ROW_SEGS_FLAT_GFX12_HIP_SRC,
+                )
+            } else {
+                (
+                    INKLING2_FUSE_ROW_SEGS_FLAT_MODULE,
+                    INKLING2_FUSE_ROW_SEGS_FLAT_GFX11_HIP_SRC,
+                )
+            };
+            self.ensure_kernel(module, src, INKLING2_FZ_GEMV_SEGS_FLAT)?;
         } else {
             self.fz_row_ensure(INKLING2_FZ_GEMV_SEGS)?;
         }
@@ -680,7 +741,7 @@ impl Gpu {
         let blocks = segs.iter().map(|s| s.m.div_ceil(2)).max().unwrap_or(0);
         let blocks =
             u32::try_from(blocks).map_err(|_| HipError::new(0, "inkling2_fz_gemv_segs: grid"))?;
-        // Owned Halo scope: the by-value-flattened twin, same kernarg bytes, grid and block.
+        // Owned Halo / R9 scope: the by-value-flattened twin, same kernarg bytes, grid and block.
         let symbol = if crate::owned_subst::active(crate::owned_subst::Subst::Segs) {
             INKLING2_FZ_GEMV_SEGS_FLAT
         } else {
