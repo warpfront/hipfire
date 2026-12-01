@@ -99,7 +99,13 @@ pub fn select_entry_a8_gfx11(_arch: &str, _m_total: usize, _m: usize) -> (usize,
 /// mid-16 grid. The CPU mirror of the kernel's `a8_expand_5`; the unit test
 /// below pins it.
 pub fn unpack5(b: [u8; 5]) -> [i32; 8] {
-    let (b0, b1, b2, b3, b4) = (b[0] as u32, b[1] as u32, b[2] as u32, b[3] as u32, b[4] as u32);
+    let (b0, b1, b2, b3, b4) = (
+        b[0] as u32,
+        b[1] as u32,
+        b[2] as u32,
+        b[3] as u32,
+        b[4] as u32,
+    );
     [
         (b0 & 0x1f) as i32 - 16,
         (((b0 >> 5) & 0x07) | ((b1 & 0x03) << 3)) as i32 - 16,

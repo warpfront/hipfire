@@ -75,8 +75,8 @@ use rayon::prelude::*;
 
 use crate::hfq::{HfqTensor, QuantType};
 use crate::quant_fwht::{
-    gen_fwht_signs, quantize_mq4g256v2, quantize_mq4g256v2_symmetric,
-    quantize_mq5g256v2_symmetric, MQ4V2_GROUP_BYTES, MQ5V2_GROUP_BYTES,
+    gen_fwht_signs, quantize_mq4g256v2, quantize_mq4g256v2_symmetric, quantize_mq5g256v2_symmetric,
+    MQ4V2_GROUP_BYTES, MQ5V2_GROUP_BYTES,
 };
 use crate::quant_mq::{quantize_mq3g256v2_symmetric, MQ3V2_GROUP_BYTES};
 
@@ -702,7 +702,8 @@ pub(crate) fn validate_template(
         .unwrap_or("");
     if tier != "xt" && tier != "base" {
         return Err(
-            "final-code import requires an HFQ with hipfire_product_tier=`xt` or `base`".to_string(),
+            "final-code import requires an HFQ with hipfire_product_tier=`xt` or `base`"
+                .to_string(),
         );
     }
     require_str(&meta, "/hipfire_base_format", "mq4v2")
@@ -1102,8 +1103,14 @@ pub(crate) fn resolve_recipe(
             ("--include-vision", args.include_vision),
             ("--vision-only", args.vision_only),
             ("--include-prefix", args.include_prefix.is_some()),
-            ("--mq3v2-symmetric (different body width)", args.mq3v2_symmetric),
-            ("--mq5v2-symmetric (different body width)", args.mq5v2_symmetric),
+            (
+                "--mq3v2-symmetric (different body width)",
+                args.mq3v2_symmetric,
+            ),
+            (
+                "--mq5v2-symmetric (different body width)",
+                args.mq5v2_symmetric,
+            ),
             ("--moe-expert-down", args.moe_expert_down.is_some()),
         ];
         if let Some((flag, _)) = refused.iter().find(|(_, set)| *set) {
@@ -1143,8 +1150,14 @@ pub(crate) fn resolve_recipe(
             ("--include-vision", args.include_vision),
             ("--vision-only", args.vision_only),
             ("--include-prefix", args.include_prefix.is_some()),
-            ("--mq3v2-symmetric (different body width)", args.mq3v2_symmetric),
-            ("--mq4v2-symmetric (different body width)", args.mq4v2_symmetric),
+            (
+                "--mq3v2-symmetric (different body width)",
+                args.mq3v2_symmetric,
+            ),
+            (
+                "--mq4v2-symmetric (different body width)",
+                args.mq4v2_symmetric,
+            ),
             ("--moe-expert-down", args.moe_expert_down.is_some()),
         ];
         if let Some((flag, _)) = refused.iter().find(|(_, set)| *set) {
@@ -1184,8 +1197,14 @@ pub(crate) fn resolve_recipe(
             ("--include-vision", args.include_vision),
             ("--vision-only", args.vision_only),
             ("--include-prefix", args.include_prefix.is_some()),
-            ("--mq4v2-symmetric (different body width)", args.mq4v2_symmetric),
-            ("--mq5v2-symmetric (different body width)", args.mq5v2_symmetric),
+            (
+                "--mq4v2-symmetric (different body width)",
+                args.mq4v2_symmetric,
+            ),
+            (
+                "--mq5v2-symmetric (different body width)",
+                args.mq5v2_symmetric,
+            ),
             ("--moe-expert-down", args.moe_expert_down.is_some()),
         ];
         if let Some((flag, _)) = refused.iter().find(|(_, set)| *set) {
@@ -1285,18 +1304,12 @@ mod tests {
 
     /// `tiny()` with the qt48 body (D5 rung geometry).
     fn tiny_mq5() -> Layout {
-        Layout {
-            qt: 48,
-            ..tiny()
-        }
+        Layout { qt: 48, ..tiny() }
     }
 
     /// `tiny()` with the qt49 body (D6 rung geometry).
     fn tiny_mq3() -> Layout {
-        Layout {
-            qt: 49,
-            ..tiny()
-        }
+        Layout { qt: 49, ..tiny() }
     }
 
     fn rand_f32(n: usize, seed: u32) -> Vec<f32> {
@@ -1448,7 +1461,15 @@ mod tests {
     fn inkling2_xts_embed_is_the_affine_encoder_not_symmetric() {
         let l = tiny();
         let data = rand_f32(l.vocab * l.hidden, 5);
-        let e = encode_embed(&l, "model.llm.embed.weight", &data, l.vocab, l.hidden, false).unwrap();
+        let e = encode_embed(
+            &l,
+            "model.llm.embed.weight",
+            &data,
+            l.vocab,
+            l.hidden,
+            false,
+        )
+        .unwrap();
         assert_eq!(e.len(), 1, "embed carries no sidecar");
         let s1 = gen_fwht_signs(42, 256);
         let s2 = gen_fwht_signs(1042, 256);
@@ -1545,10 +1566,12 @@ mod tests {
         let data = rand_f32(l.vocab * l.hidden, 5);
         // Embed is qt48 symmetric at every D5 rung (the affine container is
         // a D1-xt-only shape).
-        let e = encode_embed(&l, "model.llm.embed.weight", &data, l.vocab, l.hidden, true)
-            .unwrap();
+        let e = encode_embed(&l, "model.llm.embed.weight", &data, l.vocab, l.hidden, true).unwrap();
         assert_eq!(e[0].quant_type as u8, 48);
-        assert_eq!(e[0].data.len(), l.vocab * (l.hidden / 256) * MQ5V2_GROUP_BYTES);
+        assert_eq!(
+            e[0].data.len(),
+            l.vocab * (l.hidden / 256) * MQ5V2_GROUP_BYTES
+        );
         crate::raon::verify_symmetric_headers_mq5("embed", &e[0].data).unwrap();
         // The rung delta is the unembed width: retained qt44 on `xt`, qt48 on `base`.
         for (unembed_qt, group_bytes) in [(44u8, MQ4V2_GROUP_BYTES), (48u8, MQ5V2_GROUP_BYTES)] {
@@ -1567,7 +1590,10 @@ mod tests {
         let affine = std::panic::catch_unwind(|| {
             quantize_padded_rows(&data, l.vocab, l.hidden, l.hidden, false, 48)
         });
-        assert!(affine.is_err(), "affine qt48 must panic, not silently encode");
+        assert!(
+            affine.is_err(),
+            "affine qt48 must panic, not silently encode"
+        );
     }
 
     #[test]
@@ -1692,10 +1718,12 @@ mod tests {
         let data = rand_f32(l.vocab * l.hidden, 5);
         // Embed is qt49 symmetric at every D6 rung (the affine container is
         // a D1-xt-only shape).
-        let e = encode_embed(&l, "model.llm.embed.weight", &data, l.vocab, l.hidden, true)
-            .unwrap();
+        let e = encode_embed(&l, "model.llm.embed.weight", &data, l.vocab, l.hidden, true).unwrap();
         assert_eq!(e[0].quant_type as u8, 49);
-        assert_eq!(e[0].data.len(), l.vocab * (l.hidden / 256) * MQ3V2_GROUP_BYTES);
+        assert_eq!(
+            e[0].data.len(),
+            l.vocab * (l.hidden / 256) * MQ3V2_GROUP_BYTES
+        );
         crate::raon::verify_symmetric_headers_mq3("embed", &e[0].data).unwrap();
         // The rung delta is the unembed width: retained qt44 on `xt`, qt49 on `base`.
         for (unembed_qt, group_bytes) in [(44u8, MQ4V2_GROUP_BYTES), (49u8, MQ3V2_GROUP_BYTES)] {
@@ -1714,7 +1742,10 @@ mod tests {
         let affine = std::panic::catch_unwind(|| {
             quantize_padded_rows(&data, l.vocab, l.hidden, l.hidden, false, 49)
         });
-        assert!(affine.is_err(), "affine qt49 must panic, not silently encode");
+        assert!(
+            affine.is_err(),
+            "affine qt49 must panic, not silently encode"
+        );
     }
 
     #[test]

@@ -3,8 +3,10 @@
 # Fresh-process ABBA (throwaway first, then 4 OFF + 4 ON interleaved) per
 # prompt file. Each load is one standard `hipfire bench` process with
 # --reasoning-on --max-tokens 512 (think closes; decode phase dominates).
-# Both arms set HIPFIRE_INKLING2_QT49_GROUPED=1 (fast prefill isolate);
-# ON adds HIPFIRE_INKLING2_QT49_M1=1. Backend/workload pinned per playbook.
+# Both arms set HIPFIRE_INKLING2_QT49_GROUPED=1 (fast prefill isolate).
+# Historical: the ON arm added the one-row-decode-twin opt-in; that gate was
+# removed (admitted product-default on exact gfx1100), so the export is gone
+# and both arms now run the same route. Retained as the A/B harness record.
 # Scored metric: per-load median decode_tok_s; samples pooled per arm and
 # scored by d1-xt-decode-ci.py (seeded bootstrap 95% CI of ON-OFF).
 # Usage: ./scripts/d1-xt-decode-ab.sh <prompt-file> <out-dir> [runs] [warmups]
@@ -26,7 +28,6 @@ declare -a SEQ=("ON:throwaway" "OFF:a1" "ON:b1" "ON:b2" "OFF:a2" "ON:b3" "OFF:a3
 for cell in "${SEQ[@]}"; do
   arm="${cell%%:*}"; tag="${cell##*:}"
   export HIPFIRE_INKLING2_QT49_GROUPED=1
-  if [ "$arm" = "ON" ]; then export HIPFIRE_INKLING2_QT49_M1=1; else unset HIPFIRE_INKLING2_QT49_M1; fi
   echo "=== load $tag arm=$arm"
   "$BIN" bench "$MODEL" --prompt-file "$PROMPT" \
     --runs "$RUNS" --warmups "$WARMUPS" --max-tokens 512 --reasoning-on \

@@ -203,11 +203,7 @@ mod tests {
         // zero but the 2.0x candidate survives (amax/15*2 and amax/7*2 are
         // at least 2^-24 while amax/15 and amax/7 are below it; the amax/31
         // band sits a factor ~2 lower still).
-        for (max_code, mixed) in [
-            (15u8, 6.0e-7f32),
-            (7u8, 3.0e-7f32),
-            (31u8, 1.2e-6f32),
-        ] {
+        for (max_code, mixed) in [(15u8, 6.0e-7f32), (7u8, 3.0e-7f32), (31u8, 1.2e-6f32)] {
             // The 1e-6 probe underflows every candidate at max_code 31
             // (amax/31 < fp16 min), so the wide grid probes 1e-5 instead;
             // the all-underflow shape has its own test above.

@@ -2511,8 +2511,8 @@ pub(crate) fn run() {
     // Inkling-2-Mini recipes: the XTS layout (B), the symmetric base rung,
     // and the F16-router control (A_R). All three are no-ops for every other
     // invocation.
-    let inkling2_recipe =
-        crate::inkling2_xts::resolve_recipe(&args, arch_id, product_tier).unwrap_or_else(|error| {
+    let inkling2_recipe = crate::inkling2_xts::resolve_recipe(&args, arch_id, product_tier)
+        .unwrap_or_else(|error| {
             eprintln!("error: {error}");
             std::process::exit(2);
         });
@@ -3787,9 +3787,17 @@ pub(crate) fn run() {
                 });
                 quantized_params += n_elements as u64;
                 let tag = if inkling2_mq5 {
-                    if inkling2_base { "BASE-qt48" } else { "XTS-qt48" }
+                    if inkling2_base {
+                        "BASE-qt48"
+                    } else {
+                        "XTS-qt48"
+                    }
                 } else if inkling2_mq3 {
-                    if inkling2_base { "BASE-qt49" } else { "XTS-qt49" }
+                    if inkling2_base {
+                        "BASE-qt49"
+                    } else {
+                        "XTS-qt49"
+                    }
                 } else if inkling2_base {
                     "BASE-qt44"
                 } else {

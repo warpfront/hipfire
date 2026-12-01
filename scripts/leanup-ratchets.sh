@@ -63,10 +63,10 @@ p substrate_clean_arch_refs "$leak"
 ungated_examples() {
   python3 - <<'PYEOF'
 import glob, os, re
-total = {(p.split("/")[1], os.path.basename(p)[:-3]) for p in glob.glob("crates/*/examples/*.rs")}
+total = {(p.replace("\\", "/").split("/")[1], os.path.basename(p)[:-3]) for p in glob.glob("crates/*/examples/*.rs")}
 gated = set()
 for tm in glob.glob("crates/*/Cargo.toml"):
-    crate = tm.split("/")[1]
+    crate = tm.replace("\\", "/").split("/")[1]
     for blk in re.split(r'(?=\[\[example\]\])', open(tm, encoding='utf8').read()):
         if not blk.startswith("[[example]]"):
             continue

@@ -154,8 +154,10 @@ fn i32s(v: &[i32]) -> Vec<u8> {
 fn dl_i32(gpu: &Gpu, t: &rdna_compute::GpuTensor) -> Vec<i32> {
     gpu.download_raw_bytes(t)
         .unwrap()
-        .chunks_exact(4)
-        .map(|c| i32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|c| i32::from_le_bytes(*c))
         .collect()
 }
 
@@ -242,9 +244,9 @@ fn main() {
             for p in 0..2 {
                 let (_, m, k) = projs[p];
                 let g = build_qt49(m, k, &mut wrng);
-                for set in 0..NSET {
+                for slot in wp[p].iter_mut() {
                     let t = gpu.upload_raw(&g, &[g.len()]).unwrap();
-                    wp[p][set].extend_from_slice(&(t.buf.as_ptr() as u64).to_le_bytes());
+                    slot.extend_from_slice(&(t.buf.as_ptr() as u64).to_le_bytes());
                     wt.push(t);
                 }
                 whost[p].push(g);
@@ -252,8 +254,8 @@ fn main() {
         }
         let mut ptr_t: Vec<Vec<rdna_compute::GpuTensor>> = vec![Vec::new(), Vec::new()];
         for p in 0..2 {
-            for set in 0..NSET {
-                ptr_t[p].push(gpu.upload_raw(&wp[p][set], &[wp[p][set].len()]).unwrap());
+            for slot in wp[p].iter() {
+                ptr_t[p].push(gpu.upload_raw(slot, &[slot.len()]).unwrap());
             }
         }
 
@@ -290,7 +292,7 @@ fn main() {
                     continue;
                 }
                 let y = gpu.zeros(&[bound, m], DType::F32).unwrap();
-                let mut launch = |gpu: &mut Gpu, set: usize| {
+                let launch = |gpu: &mut Gpu, set: usize| {
                     gpu.gemm_mq3g256v2_moe_grouped_a8_sym(
                         &ptr_t[p][set % NSET],
                         &tiles_t,
@@ -367,7 +369,7 @@ fn main() {
                         let mut c = 0i32;
                         let pay = &gb[8 + 48 * (hh & 1)..8 + 48 * (hh & 1) + 48];
                         for j in 0..128 {
-                            let u = expand_3(&pay[3 * (j / 8)..3 * (j / 8) + 3])[(j % 8)] as i32;
+                            let u = expand_3(&pay[3 * (j / 8)..3 * (j / 8) + 3])[j % 8] as i32;
                             c += (u - 4) * (blk[8 + pair_order(j)] as i8 as i32);
                         }
                         sum = (sc * d).mul_add(c as f32, sum);
