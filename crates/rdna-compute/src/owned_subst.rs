@@ -174,8 +174,12 @@ impl OwnedSubstSet {
     /// The seams the exact-gfx1151 (Halo) owned program substitutes: the mix family. The Halo tag bit marks
     /// the set as Halo's, so [`OwnedArch::admit_scope`] refuses it on any other card and refuses
     /// [`Self::M4B`] on this one. Each closed family adds its seam here (see [`HALO_HIPCC_OBJECTS`]).
-    pub const HALO: Self =
-        Self(HALO_TAG | (1 << Subst::Mix as u8) | (1 << Subst::AttnPartial as u8));
+    pub const HALO: Self = Self(
+        HALO_TAG
+            | (1 << Subst::Mix as u8)
+            | (1 << Subst::AttnPartial as u8)
+            | (1 << Subst::AttnPost as u8),
+    );
 
     fn bit(s: Subst) -> u8 {
         1 << (s as u8)
@@ -335,6 +339,11 @@ pub const HALO_HIPCC_OBJECTS: &[HipccObject] = &[
         module: INKLING2_ATTN_FA2_POS_OWN_GFX11_Q8_MODULE,
         src: INKLING2_ATTN_FA2_POS_OWN_GFX11_Q8_HIP_SRC,
         symbol: INKLING2_ATTN_FA2_PARTIAL_POS_OWN_GFX11_Q8,
+    },
+    HipccObject {
+        module: INKLING2_FUSE_POST_OWN_MODULE,
+        src: INKLING2_FUSE_POST_OWN_HIP_SRC,
+        symbol: INKLING2_FZ_ATTN_POST_DECODE_OWN,
     },
 ];
 
