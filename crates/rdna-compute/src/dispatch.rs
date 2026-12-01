@@ -1130,6 +1130,7 @@ impl DType {
             DType::HFQ6G256 | DType::MQ6G256 | DType::MQ6G256V2 => grouped(256, 200),
             DType::MQ5G256V2 => grouped(256, 168),
             DType::MQ3G256 => grouped(256, 104),
+            DType::MQ3G256V2 => grouped(256, 104),
             DType::MQ2G256 | DType::MQ2G256Lloyd | DType::MQ2G256V2 | DType::MQ2G256LloydU => {
                 grouped(256, 72)
             }
@@ -12050,6 +12051,7 @@ mod tests {
         assert_eq!(DType::MQ4G128V2.row_bytes(129), Some(2 * 68));
         assert_eq!(DType::MQ6G256V2.row_bytes(2560), Some(10 * 200));
         assert_eq!(DType::MQ5G256V2.row_bytes(2560), Some(10 * 168));
+        assert_eq!(DType::MQ3G256V2.row_bytes(2560), Some(10 * 104));
         // qt51 is the unrotated sibling of qt19: the same 72-byte groups.
         assert_eq!(DType::MQ2G256LloydU.row_bytes(2048), Some(8 * 72));
         assert_eq!(DType::MQ2G256Lloyd.row_bytes(2048), Some(8 * 72));

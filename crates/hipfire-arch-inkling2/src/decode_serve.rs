@@ -1025,21 +1025,27 @@ pub fn admit_row(bundle: &Inkling2Bundle, gpu: &Gpu) -> Result<(), String> {
             gpu.arch
         ));
     }
-    // The D5 slow rung (qt48 body) is functionally served through the eager
-    // F16-control path, but the retained/graph row stays refused until the
-    // fast grouped core lands (ruling 2: required follow-up, recorded here
-    // as a deferred gate — never silently lowered by the F16 fallback).
-    let slow_qt48 = bundle
+    // The D5/D6 slow rungs (qt48/qt49 bodies) are functionally served through
+    // the eager F16-control path, but the retained/graph row stays refused
+    // until the fast grouped core lands (ruling 2: required follow-up,
+    // recorded here as a deferred gate — never silently lowered by the F16
+    // fallback).
+    let slow_body = bundle
         .gpu_weights
         .as_ref()
         .and_then(|w| w.xts_routes.as_ref())
-        .is_some_and(|cap| cap.body_qt == 48);
-    if slow_qt48 {
-        return Err(
-            "qt48 slow rung: retained serve needs the fast grouped core (deferred by ruling 2); \
+        .is_some_and(|cap| cap.body_qt == 48 || cap.body_qt == 49);
+    if slow_body {
+        let qt = bundle
+            .gpu_weights
+            .as_ref()
+            .and_then(|w| w.xts_routes.as_ref())
+            .map(|cap| cap.body_qt)
+            .unwrap_or(0);
+        return Err(format!(
+            "qt{qt} slow rung: retained serve needs the fast grouped core (deferred by ruling 2); \
              eager F16-control serve only"
-                .to_string(),
-        );
+        ));
     }
     if cfg.loop_cfg.n_slot() != 48 || cfg.n_phys != 24 {
         return Err(format!(

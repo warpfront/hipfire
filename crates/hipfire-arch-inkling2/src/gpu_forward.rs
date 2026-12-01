@@ -543,10 +543,10 @@ fn cap_put(
 /// 5. down through the same expanded GEMV (`m = n_embd`, `k = down_k_physical`).
 ///
 /// The GEMV at steps 2/5 is the indexed kernel on qt44 bodies and the
-/// explicit per-slot loop ([`slow_moe_gemv_slots`]) on qt48 bodies (no
-/// indexed qt48 kernel exists; ruling 2). No D2H of route ids on the fast
-/// path, no host expert loop, no per-token table rebuild: the pointer
-/// tables live on the layer. Failure leaves `tmp` for the caller to free.
+/// explicit per-slot loop ([`slow_moe_gemv_slots`]) on qt48/qt49 bodies (no
+/// indexed kernel exists at those widths; ruling 2). No D2H of route ids on
+/// the fast path, no host expert loop, no per-token table rebuild: the
+/// pointer tables live on the layer. Failure leaves `tmp` for the caller to free.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn xts_expert_stage(
     gpu: &mut Gpu,
@@ -573,10 +573,11 @@ pub(crate) fn xts_expert_stage(
     let k_top = cfg.n_expert_used;
     let n_exp = cfg.n_experts;
     // Width of the uploaded expert buffers: the layer's per-expert
-    // WeightTensors name it, the pointer tables do not.
-    let slow_qt48 = experts
-        .first()
-        .is_some_and(|x| x.gate_up.gpu_dtype == DType::MQ5G256V2);
+    // WeightTensors name it, the pointer tables do not. qt48/qt49 take the
+    // slow per-slot loop (no indexed kernel at those widths; ruling 2).
+    let slow_body = experts.first().is_some_and(|x| {
+        x.gate_up.gpu_dtype == DType::MQ5G256V2 || x.gate_up.gpu_dtype == DType::MQ3G256V2
+    });
     let rows = at(gpu, tmp, &[k_top, e], "xts_x_rot")?;
     gpu.rotate_x_mq_awq_topk(
         &tmp[ffn_normed],
@@ -589,7 +590,7 @@ pub(crate) fn xts_expert_stage(
     )
     .map_err(|e2| format!("inkling2 gpu fwd: xts producer: {e2:?}"))?;
     let gu = at(gpu, tmp, &[k_top, 2 * inter], "xts_gate_up")?;
-    if slow_qt48 {
+    if slow_body {
         slow_moe_gemv_slots(gpu, experts, true, &tmp[topk_idx], &tmp[rows], &tmp[gu], k_top)?;
     } else {
         run_uniform_moe_down_expanded(
@@ -637,7 +638,7 @@ pub(crate) fn xts_expert_stage(
     gpu.rotate_x_mq_batched(&tmp[act], &tmp[rot], phys, k_top)
         .map_err(|e2| format!("inkling2 gpu fwd: xts act rotate: {e2:?}"))?;
     let down_exp = at(gpu, tmp, &[k_top, e], "xts_down_exp")?;
-    if slow_qt48 {
+    if slow_body {
         slow_moe_gemv_slots(gpu, experts, false, &tmp[topk_idx], &tmp[rot], &tmp[down_exp], k_top)?;
     } else {
         run_uniform_moe_down_expanded(
@@ -659,11 +660,11 @@ pub(crate) fn xts_expert_stage(
     Ok(down_exp)
 }
 
-/// qt48 slow rung: per-slot plain GEMVs over the per-expert packed buffers.
+/// qt48/qt49 slow rungs: per-slot plain GEMVs over the per-expert packed buffers.
 ///
-/// No grouped or indexed qt48 kernel exists, so the F16-control path
-/// multiplies each slot's own expert explicitly (ruling 2: functional, slow,
-/// explicit — the fast grouped core is a required follow-up). `x_rows` are
+/// No grouped or indexed kernel exists at those widths, so the F16-control
+/// path multiplies each slot's own expert explicitly (ruling 2: functional,
+/// slow, explicit — the fast grouped core is a required follow-up). `x_rows` are
 /// already AWQ-divided + FWHT-rotated by the producer, hence the prerotated
 /// GEMV (rotating again would un-rotate). Invalid slots (`id < 0`) keep the
 /// pre-zeroed output row, matching the indexed kernel's contract.
@@ -701,9 +702,9 @@ fn slow_moe_gemv_slots(
             format!("inkling2 gpu fwd: slow experts: route id {id} outside {} experts", experts.len())
         })?;
         let w = if gate_up { &ex.gate_up } else { &ex.down };
-        if w.gpu_dtype != DType::MQ5G256V2 {
+        if w.gpu_dtype != DType::MQ5G256V2 && w.gpu_dtype != DType::MQ3G256V2 {
             return Err(format!(
-                "inkling2 gpu fwd: slow experts: expert {id} is {:?}, not qt48",
+                "inkling2 gpu fwd: slow experts: expert {id} is {:?}, not qt48/qt49",
                 w.gpu_dtype
             ));
         }
