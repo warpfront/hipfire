@@ -1747,6 +1747,12 @@ pub struct Gpu {
     /// EXPERT-M1 attestation: `Some(true)` iff every Inkling load on this device attested
     /// `experts_symmetric` on all layers (sticky AND across loads); `None` until a load notes it.
     pub(crate) expert_m1_attested: Option<bool>,
+    /// EXPERT-M1-qt48 decode attestation: `Some(true)` iff every Inkling load
+    /// on this device attested a symmetric qt48 (`MQ5G256V2`) expert body
+    /// (sticky AND across loads); `None` until a load notes it. Width-specific
+    /// twin of [`Self::expert_m1_attested`]: the qt48 M1 binds only while this
+    /// holds, so a non-qt48 load never arms the qt48 twin.
+    pub(crate) expert_m1_qt48_attested: Option<bool>,
     /// Monotonic aggregate-MoE launch census ([`Gpu::moe_route_launch_census`]); plain adds,
     /// no locking, bumped after a successful launch submission.
     pub(crate) moe_route_census: crate::gemm::MoeRouteLaunchCensus,
@@ -3408,6 +3414,7 @@ impl Gpu {
             pool: crate::pool::GpuPool::new(),
             kv_fit_floor: None,
             expert_m1_attested: None,
+            expert_m1_qt48_attested: None,
             dflash_gdn_replay_scratch: HashMap::new(),
             vmm_arenas: HashMap::new(),
             vmm_generations: HashMap::new(),

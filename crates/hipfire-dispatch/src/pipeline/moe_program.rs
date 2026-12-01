@@ -8482,6 +8482,24 @@ pub fn grouped_qt48_gemm_prepared(
     use rdna_compute::moe_grouped_qt48_a8 as g48;
     match tier {
         PrefillActTier::A8 => {
+            // EXPERT-M1-qt48 one-row twin: exact gfx1100, symmetric-qt48
+            // attested, registered tuple (product-default; the incumbent
+            // entry below runs on miss).
+            if hip!(gpu.m1_qt48_bind(
+                t.expert_weight_ptrs,
+                t.expert_tile_ids,
+                t.expert_offsets,
+                t.sorted_slot_index,
+                xq,
+                y_grouped,
+                m,
+                k,
+                x_row_div,
+                m_total,
+                x_src_rows,
+            ))? {
+                return Ok(());
+            }
             let (nt, rf) = if gpu.arch.as_str() == "gfx1100" {
                 g48::select_entry_a8_gfx11(&gpu.arch, m_total, m)
             } else {

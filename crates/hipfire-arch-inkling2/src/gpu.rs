@@ -1204,6 +1204,23 @@ impl XtsRouteCapability {
             && self.expert_symmetric_layers == self.n_layers
             && gfx1100
     }
+
+    /// Decode-serve (retained/graph) admission of the fast grouped core for a
+    /// qt48 body (D1): the width is qt48, every layer's experts symmetric,
+    /// on exact gfx1100 only. The M1 oracle (twin == incumbent == CPU,
+    /// 128/128 exact both projections, all plants differ), the served decode
+    /// A/B (+83% tok/s, ON-OFF CI excludes 0) and the eyeballed
+    /// serve_harness battery+chain (5/5 stop, no attractor/runaway/empty)
+    /// proved this route; the twin is product-default there
+    /// ([`crate::decode_serve::admit_row`]). gfx1201/gfx1151 stay refused
+    /// (no decode-twin proof there: the twin binds exact gfx1100 only). The
+    /// fast grouped PREFILL stays opt-in until its own harness lands.
+    pub fn qt48_decode_core_admitted(&self, gfx1100: bool) -> bool {
+        self.body_qt == 48
+            && self.n_layers > 0
+            && self.expert_symmetric_layers == self.n_layers
+            && gfx1100
+    }
 }
 
 /// Pure route resolution behind [`XtsRouteCapability`]. `dense_all` / `experts_all`:
@@ -3105,6 +3122,11 @@ pub fn upload(
             .as_ref()
             .is_some_and(|c| c.n_layers > 0 && c.expert_symmetric_layers == c.n_layers),
     );
+    // EXPERT-M1-qt48 decode attestation: the same symmetry, pinned to the
+    // qt48 width (the qt48 M1 binds only while this holds).
+    g.note_m1_qt48_decode(xts_routes.as_ref().is_some_and(|c| {
+        c.body_qt == 48 && c.n_layers > 0 && c.expert_symmetric_layers == c.n_layers
+    }));
     let mut state = Inkling2GpuState::new_with_max_seq(g, cfg, max_seq, kv_codec)?;
     let mut prefill_plan = None;
     if let Some(r) = xts_routes.as_ref().and_then(|c| c.prefill) {
@@ -4264,6 +4286,44 @@ mod xts_gpu_tests {
         empty.expert_symmetric_layers = 0;
         assert!(!empty.qt49_decode_core_admitted(true));
         assert!(!qt49().qt49_decode_core_admitted(false));
+    }
+
+    #[test]
+    fn qt48_decode_core_admitted_pins_width_symmetry_and_arch() {
+        use XtsRouteState::*;
+        let qt48 = || {
+            cap_qt(
+                NotAdmitted("qt48 slow rung (F16-control)".into()),
+                NotAdmitted("qt48 slow rung (F16-control)".into()),
+                NotAdmitted("qt48 slow rung (F16-control)".into()),
+                48,
+            )
+        };
+        // The D1 proof shape: qt48, 24/24 symmetric experts, exact
+        // gfx1100 only (the M1 twin binds exact gfx1100; gfx1201/gfx1151
+        // have no decode-twin proof).
+        assert!(qt48().qt48_decode_core_admitted(true));
+        // Any other width is not this admission.
+        for qt in [44u8, 49] {
+            assert!(
+                !cap_qt(
+                    NotAdmitted("x".into()),
+                    NotAdmitted("x".into()),
+                    NotAdmitted("x".into()),
+                    qt,
+                )
+                .qt48_decode_core_admitted(true)
+            );
+        }
+        // Asymmetric experts, an empty load, or any other arch: refused.
+        let mut asym = qt48();
+        asym.expert_symmetric_layers = 23;
+        assert!(!asym.qt48_decode_core_admitted(true));
+        let mut empty = qt48();
+        empty.n_layers = 0;
+        empty.expert_symmetric_layers = 0;
+        assert!(!empty.qt48_decode_core_admitted(true));
+        assert!(!qt48().qt48_decode_core_admitted(false));
     }
 
     /// Non-unit, per-(expert, column) sidecars so a wrong table / wrong divide shows.

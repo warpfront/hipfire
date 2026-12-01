@@ -65,6 +65,9 @@ required-features = ["lab"]
 name = "moe_grouped_qt48_gfx11_oracle"
 required-features = ["lab"]
 [[example]]
+name = "moe_grouped_qt48_m1_oracle"
+required-features = ["lab"]
+[[example]]
 name = "npu_trunk_glue_check"
 required-features = ["lab"]
 [[example]]

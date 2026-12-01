@@ -801,6 +801,15 @@ impl Gpu {
         self.expert_m1_attested =
             Some(self.expert_m1_attested.unwrap_or(true) && all_layers_symmetric);
     }
+
+    /// Record one load's symmetric-qt48 decode eligibility (every layer's
+    /// routed-expert halves symmetric at the qt48 width). Sticky AND across
+    /// loads on this device: the EXPERT-M1-qt48 product selector binds only
+    /// while every load noted so far was eligible.
+    pub fn note_m1_qt48_decode(&mut self, eligible: bool) {
+        self.expert_m1_qt48_attested =
+            Some(self.expert_m1_qt48_attested.unwrap_or(true) && eligible);
+    }
 }
 
 #[cfg(feature = "lab")]
