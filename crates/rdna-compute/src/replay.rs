@@ -877,6 +877,11 @@ fn embeds_unnamed_pointers(kernel: &str) -> bool {
             | "inkling2_attn_fa2_partial_pos_gfx1201_q8"
             | "inkling2_attn_fa2_partial_pos_gfx11_q8"
             | "inkling2_fz_attn_post_decode_f32"
+            // The owned variants (never recorded: see `record_hip_launch_typed_bound`) keep the plane
+            // tables of their incumbents.
+            | "inkling2_attn_fa2_partial_pos_own_gfx11"
+            | "inkling2_attn_fa2_partial_pos_own_gfx11_q8"
+            | "inkling2_fz_attn_post_decode_f32_own_gfx11"
     )
 }
 
@@ -5905,6 +5910,10 @@ pub struct ReplayController {
     /// program next to every recording and diffs its PM4 lowering against
     /// the prepared tape. Never changes the route.
     railgun_shadow: Option<railgun_shadow::RailgunShadow>,
+    /// Lab: host copy of the gfx11 command dwords of the last prepared single-queue PM4 tape (read-only
+    /// evidence for the owned route's Redline purity comparison; never read by the route).
+    #[cfg(feature = "lab")]
+    lab_ib_gfx11: Option<Vec<u32>>,
     /// railgun M2 check mode (`HIPFIRE_RAILGUN_CHECK`): run by
     /// `Gpu::replay_pm4_routed`, parked here between steps.
     pub(crate) railgun_check: Option<Box<crate::railgun_check::CheckState>>,
@@ -5999,6 +6008,8 @@ impl ReplayController {
             window_effects: MemoryEffects::default(),
             g0_observation: None,
             railgun_shadow: railgun_shadow::RailgunShadow::from_config(),
+            #[cfg(feature = "lab")]
+            lab_ib_gfx11: None,
             railgun_check: crate::railgun_check::CheckState::from_config().map(Box::new),
             pm4_generation: 0,
         }
@@ -6176,6 +6187,13 @@ impl ReplayController {
 
     pub fn state(&self) -> ReplayState {
         self.state
+    }
+
+    /// Lab: the gfx11 command dwords of the last prepared single-queue PM4 tape (a host copy taken at
+    /// prepare time; read-only evidence, `None` before any prepare or on other architectures).
+    #[cfg(feature = "lab")]
+    pub fn lab_retained_pm4_gfx11_dwords(&self) -> Option<&[u32]> {
+        self.lab_ib_gfx11.as_deref()
     }
 
     pub fn recorded_launches(&self) -> &[RecordedHipLaunch] {
@@ -7274,6 +7292,10 @@ impl ReplayController {
                     }
                 }
             }
+            #[cfg(feature = "lab")]
+            {
+                self.lab_ib_gfx11 = commands.gfx11_dwords().map(<[u32]>::to_vec);
+            }
             let command_dwords = commands.len_dwords();
             // HIPFIRE_REDLINE_IB_POOL=vmem: allocate the retained indirect
             // buffer from a GPU-agent (VRAM) pool so the command processor
@@ -7847,6 +7869,9 @@ impl ReplayController {
         if self.host_cpu_weights {
             return Err("the model owns CPU-executed (host) weights");
         }
+        if crate::owned_subst::scope_active() {
+            return Err("an M4b owned substitution scope is active");
+        }
         match self.state {
             ReplayState::Hip => return Err("replay backend is disabled"),
             ReplayState::Fallback => return Err("replay controller is in sticky fallback"),
@@ -8150,6 +8175,15 @@ impl ReplayController {
         declared_words: &[railgun::kernel::DeclaredWord],
     ) {
         if !self.is_recording() {
+            return;
+        }
+        // No M4b owned object (hipcc owned variant or PM twin, by symbol or loaded digest) may enter a Redline
+        // tape: the recording is refused and the controller poisoned, so no tape becomes Ready.
+        let digest = artifact.as_ref().map(|a| a.id().to_hex());
+        if crate::owned_subst::is_m4b_owned_object(kernel, digest.as_deref()) {
+            self.poison(format!(
+                "the recorder refuses the M4b owned object {kernel}"
+            ));
             return;
         }
         let certified_effects = artifact

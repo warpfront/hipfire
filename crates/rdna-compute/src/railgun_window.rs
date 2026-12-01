@@ -599,6 +599,14 @@ impl Gpu {
         crate::replay::railgun_lower::host_gfx11_dwords(program, plan)
     }
 
+    /// Lab: the gfx11 command dwords of the retained Redline PM4 tape this device last prepared (read-only).
+    #[cfg(feature = "lab")]
+    pub fn lab_retained_pm4_gfx11_dwords(&self) -> Option<Vec<u32>> {
+        self.replay
+            .lab_retained_pm4_gfx11_dwords()
+            .map(<[u32]>::to_vec)
+    }
+
     /// The quarantine key of this device: `pci:<address>` when the PCI
     /// address resolves, else `hip:<ordinal>`.
     pub fn railgun_device_key(&self) -> DeviceKey {
@@ -2104,5 +2112,26 @@ mod tests {
         );
         // A program without groups admits nothing and constrains nothing.
         assert_eq!(check_admitted_grids(&[None, None], &bad[..2]), Ok(()));
+    }
+
+    /// Packet A (verdict change 2): the owned decode program drives the
+    /// window through `submit_nowait` then `wait` as they already are, with
+    /// no edit to the queue. This pins the surface it depends on: the queue's
+    /// own (non-default) implementations, with the signatures the transport
+    /// trait declares.
+    #[test]
+    fn window_queue_submit_nowait_wait_unchanged() {
+        type Submit = fn(
+            &mut RailgunWindowQueue,
+            &[NodeImage<'_>],
+            &[ResolvedStep],
+        ) -> Result<(), QueueFailure>;
+        let nowait: Submit = <RailgunWindowQueue as WindowQueue>::submit_nowait;
+        let blocking: Submit = <RailgunWindowQueue as WindowQueue>::submit;
+        let wait: fn(&mut RailgunWindowQueue) -> Result<(), QueueFailure> =
+            <RailgunWindowQueue as WindowQueue>::wait;
+        // `submit_nowait` is not the trait default (which is `submit`).
+        assert_ne!(nowait as usize, blocking as usize);
+        let _ = wait;
     }
 }

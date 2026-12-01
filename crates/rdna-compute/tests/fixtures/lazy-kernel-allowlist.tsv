@@ -957,7 +957,6 @@ module	inkling2_attention_fa2_gfx11	non-core-family	Non-core family route: Inkli
 module	inkling2_attention_fa2_relb_gfx11	non-core-family	Non-core family route: Inkling-2-Mini (arch 24), gfx1100/gfx1151 one-row decode attention with the relative bias folded in; rdna-compute/src/inkling2_attention.rs:631
 module	inkling2_attention_fa2_relb	non-core-family	Non-core family route: Inkling-2-Mini (arch 24), gfx1201 one-row decode attention with the relative bias folded in; rdna-compute/src/inkling2_attention.rs:452
 module	inkling2_attention_fa2_pos	non-core-family	Non-core family route: Inkling-2-Mini (arch 24), gfx1201 device-position singleton decode attention (partial + merge, no host maps); rdna-compute/src/inkling2_attention.rs:737
-module	inkling2_attention_fa2_pos_gfx11	non-core-family	Non-core family route: Inkling-2-Mini (arch 24), gfx1100/gfx1151 device-position singleton decode attention (partial + merge, no host maps); rdna-compute/src/inkling2_attention.rs:828
 module	inkling2_attention_prefill	non-core-family	Non-core family route: Inkling-2-Mini (arch 24), gfx1201 blocked prefill attention; rdna-compute/src/inkling2_attention_prefill.rs:362
 module	inkling2_attention_prefill_gfx11	non-core-family	Non-core family route: Inkling-2-Mini (arch 24), gfx1100/gfx1151 blocked prefill attention; rdna-compute/src/inkling2_attention_prefill.rs:533
 module	inkling2_attention_prefill_q8	non-core-family	Non-core family route: Inkling-2-Mini (arch 24), gfx1201 blocked prefill attention over a Q8_0 KV cache; rdna-compute/src/inkling2_attention_prefill.rs:638
@@ -967,18 +966,12 @@ module	inkling2_attention_fa2_gfx11_q8	non-core-family	Non-core family route: In
 module	inkling2_attention_fa2_relb_q8	non-core-family	Non-core family route: Inkling-2-Mini (arch 24), gfx1201 one-row decode attention with the relative bias folded in, Q8_0 KV cache; rdna-compute/src/inkling2_attention.rs:815
 module	inkling2_attention_fa2_relb_gfx11_q8	non-core-family	Non-core family route: Inkling-2-Mini (arch 24), gfx1100/gfx1151 one-row decode attention with the relative bias folded in, Q8_0 KV cache; rdna-compute/src/inkling2_attention.rs:815
 module	inkling2_attention_fa2_pos_q8	non-core-family	Non-core family route: Inkling-2-Mini (arch 24), gfx1201 device-position singleton decode attention, Q8_0 KV cache; rdna-compute/src/inkling2_attention.rs:1055
-module	inkling2_attention_fa2_pos_gfx11_q8	non-core-family	Non-core family route: Inkling-2-Mini (arch 24), gfx1100/gfx1151 device-position singleton decode attention, Q8_0 KV cache; rdna-compute/src/inkling2_attention.rs:1055
 module	inkling2_clip	non-core-family	Non-core family route: Inkling-2-Mini (arch 24); rdna-compute/src/inkling2_clip.rs:274
 module	inkling2_control_blend	non-core-family	Non-core family route: Inkling-2-Mini (arch 24); rdna-compute/src/inkling2_control.rs:421
-module	inkling2_embed	non-core-family	Non-core family route: Inkling-2-Mini (arch 24), gfx1201 blocked prefill embedding decode; rdna-compute/src/inkling2_embed.rs:131
-module	inkling2_fuse	non-core-family	Non-core family route: Inkling-2-Mini (arch 24), gfx1201 blocked-body fused mix/norm/producer glue; rdna-compute/src/inkling2_fuse.rs:461
-module	inkling2_fuse_post	non-core-family	Non-core family route: Inkling-2-Mini (arch 24), gfx1201 blocked-body fused attention epilogue / gate / conv glue; rdna-compute/src/inkling2_fuse_post.rs:308
 module	inkling2_fuse_q8	non-core-family	Non-core family route: Inkling-2-Mini (arch 24), gfx1201 blocked-prefill dense producers quantizing into the A8 sidecar; rdna-compute/src/inkling2_fuse_q8.rs:534
-module	inkling2_fuse_row	non-core-family	Non-core family route: Inkling-2-Mini (arch 24), gfx1201 one-row fused projections and routing; rdna-compute/src/inkling2_fuse_row.rs:267
 module	inkling2_gpu_forward	non-core-family	Non-core family route: Inkling-2-Mini (arch 24); hipfire-arch-inkling2/src/gpu_forward.rs:170
 module	inkling2_gpu_prefill	non-core-family	Non-core family route: Inkling-2-Mini (arch 24), blocked prefill row kernels; hipfire-arch-inkling2/src/gpu_prefill.rs:437
 module	inkling2_hilo_gemm	non-core-family	Non-core family route: Inkling-2-Mini (arch 24), gfx12 blocked prefill hi/lo-F16 F32 projections; rdna-compute/src/inkling2_hilo.rs:369
-module	inkling2_hilo_gemm_gfx11	non-core-family	Non-core family route: Inkling-2-Mini (arch 24), gfx1100/gfx1151 blocked prefill hi/lo-F16 F32 projections; rdna-compute/src/inkling2_hilo.rs:719
 module	inkling2_mix_query	non-core-family	Non-core family route: Inkling-2-Mini (arch 24); rdna-compute/src/inkling2_mix.rs:341
 module	inkling2_rel_bias	non-core-family	Non-core family route: Inkling-2-Mini (arch 24); rdna-compute/src/inkling2_rel_bias.rs:285
 module	inkling2_rmsnorm_nogamma	non-core-family	Non-core family route: Inkling-2-Mini (arch 24); rdna-compute/src/inkling2_control.rs:375
@@ -1010,7 +1003,6 @@ module	kv_cache_write_hfq8	non-core-family	Non-core family route: Qwen2/Llama; r
 module	kv_cache_write_int8c_f16	non-core-family	Non-core family route: Qwen2/Llama; rdna-compute/src/attention.rs:1722
 module	kv_cache_write_q4	non-core-family	Non-core family route: Qwen2/Llama; rdna-compute/src/attention.rs:16566
 module	kv_cache_write_q8_0_batched_vmm	config-opt-in	Non-default configuration: attention.rs / serve.vmm_batch; rdna-compute/src/attention.rs:4172
-module	kv_cache_write_q8_0_ring	non-core-family	Non-core family route: Muse Glimmer, Qwen2/Llama, LFM2; rdna-compute/src/attention.rs:2819
 module	kv_transcode_k_fwht4_to_fwht2	config-opt-in	Non-default configuration: attention.rs / memory.kv_adaptive; rdna-compute/src/attention.rs:12378
 module	kv_transcode_k_fwht4_to_fwht3	config-opt-in	Non-default configuration: attention.rs / memory.kv_adaptive; rdna-compute/src/attention.rs:12421
 module	kv_transcode_v_lloyd_down	config-opt-in	Non-default configuration: attention.rs / memory.kv_adaptive; rdna-compute/src/attention.rs:12333
@@ -1028,7 +1020,6 @@ module	latent_attention_split	non-core-family	DeepSeek4/Raon MLA split-KV and RM
 module	layernorm_f32	config-opt-in	Non-default configuration: vision.mode / vision.rs; qwen35_vl.rs:1329
 module	layernorm_modulate	non-core-family	Non-core family route: Flux/VAE; hipfire-arch-diffusion/src/flux_gpu.rs:1971
 module	lloyd_fit	developer-opt-in	Offline quantizer only, never an inference load: hipfire-quantize JITs its own kernels/lloyd_fit.hip (MQ4V2-Lloyd free fit + polish) solely under the non-default developer override HIPFIRE_QUANT_GPU=1; hipfire-quantize/src/lloyd_gpu.rs:94-97
-module	logit_softcap_f32	non-core-family	Non-core family route: Muse Glimmer, Gemma, LFM2; forward.rs:507-3897
 module	max_prob	developer-opt-in	Only forward_early_exit (llama.rs) calls max_prob, and its only callers are the bench_early_exit/sweep_exit examples; hipfire-runtime/src/llama.rs:4914
 module	modulate_f32	non-core-family	Non-core family route: Flux/VAE; hipfire-arch-diffusion/src/flux_gpu.rs:3114
 module	moe_down_add_rank_ordered	non-core-family	Non-core family route: DeepSeek4 hash-layer decode (rank-ordered down); rdna-compute/src/moe.rs:184-188
@@ -1036,7 +1027,6 @@ module	moe_down_combine_k8_batched_vec4	developer-opt-in	Non-default developer o
 module	moe_down_unscatter_k8	config-opt-in	Requires tp>1 / --tp; default single-device load uses tp=1; hipfire-dispatch/src/pipeline/mod.rs:5961-5969
 module	moe_gate_up_unscatter_top10	no-caller	No production caller; only definitions, tests/examples or an unreachable launcher branch remain; rdna-compute/src/moe.rs:2382-2404
 module	moe_grouped_qt44_a8_sym_gfx11	non-core-family	Only Raon grouped MoE builds act_tiers for the grouped symmetric qt44 cores (hipfire-arch-raon/src/moe.rs:525-530); Flash-Next, A3B and dense never set GroupedMoeRouted, so non-core Raon only; rdna-compute/src/moe_grouped_qt44_iu4.rs:386
-module	moe_grouped_qt44_a8_sym_m1	non-core-family	Non-core family route: Inkling-2-Mini (arch 24) one-row decode experts, product default on exact gfx1100 and gfx1201 when the load attests experts_symmetric (Gpu::note_experts_symmetric); lab `on` also binds gfx1151; rdna-compute/src/moe_grouped_qt44_iu4.rs:397
 module	moe_grouped_qt44_a8_sym_gfx12	non-core-family	Only Raon grouped MoE builds act_tiers for the grouped symmetric qt44 cores (hipfire-arch-raon/src/moe.rs:525-530); Flash-Next, A3B and dense never set GroupedMoeRouted, so non-core Raon only; rdna-compute/src/moe_grouped_qt44_iu4.rs:386
 module	moe_grouped_qt44_a8_sym_xlds_gfx12	non-core-family	Only Raon grouped MoE builds act_tiers for the grouped symmetric qt44 cores (hipfire-arch-raon/src/moe.rs:525-530); Flash-Next, A3B and dense never set GroupedMoeRouted, so non-core Raon only; rdna-compute/src/moe_grouped_qt44_iu4.rs:386
 module	moe_grouped_qt44_fp8_sym_gfx12	non-core-family	Only Raon grouped MoE builds act_tiers for the grouped symmetric qt44 cores (hipfire-arch-raon/src/moe.rs:525-530); Flash-Next, A3B and dense never set GroupedMoeRouted, so non-core Raon only; rdna-compute/src/moe_grouped_qt44_iu4.rs:386

@@ -137,6 +137,8 @@ pub mod mq_f16_producers;
 pub mod mq_f16_residual_producers;
 pub mod norm;
 pub mod npu_trunk;
+pub mod owned_pm_objects;
+pub mod owned_subst;
 mod packed_mq4;
 pub mod page_pool;
 pub mod plan_sink;

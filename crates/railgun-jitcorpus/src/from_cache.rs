@@ -96,8 +96,8 @@ pub const EMBEDDED_PROGRAMS: &[EmbeddedProgram] = &[
     // arch: the hipcc symbols the product default launches, from a census of the loaded objects.
     // gfx1201 / gfx1100 / gfx1151 all run the fused route_row and down producer; gfx1201 and
     // gfx1151 also the one-row projections and the folded o GEMV.
-    // Their modules are not all in the registry yet (see tests/inkling_programs.rs), so
-    // `from-cache` refuses with the first unresolved module until they are registered.
+    // The gfx1100 modules are all registered; the gfx1201 / gfx1151 ones are not yet (see
+    // tests/inkling_programs.rs), so `from-cache` refuses there with the first unresolved module.
     EmbeddedProgram {
         id: "inkling2-ar-decode-gfx1201",
         arch: "gfx1201",
@@ -112,6 +112,19 @@ pub const EMBEDDED_PROGRAMS: &[EmbeddedProgram] = &[
         id: "inkling2-ar-decode-gfx1151",
         arch: "gfx1151",
         jsonl: include_str!("../programs/inkling2-ar-decode-gfx1151.jsonl"),
+    },
+    // The M4b owned whole-step gfx1100 programs: the incumbent node set with the substituted
+    // nodes replaced by the owned twins (hipcc/JIT nodes only; the PeaceMaker twin nodes are
+    // pinned objects and are not listed). F16 KV and Q8_0 KV.
+    EmbeddedProgram {
+        id: "inkling2-owned-decode-f16-gfx1100",
+        arch: "gfx1100",
+        jsonl: include_str!("../programs/inkling2-owned-decode-f16-gfx1100.jsonl"),
+    },
+    EmbeddedProgram {
+        id: "inkling2-owned-decode-q8-gfx1100",
+        arch: "gfx1100",
+        jsonl: include_str!("../programs/inkling2-owned-decode-q8-gfx1100.jsonl"),
     },
 ];
 

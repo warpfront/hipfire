@@ -138,20 +138,7 @@ const REGISTRY_GAP: &[(&str, &[&str])] = &[
             "moe_grouped_qt44_a8_sym_m1",
         ],
     ),
-    (
-        "gfx1100",
-        &[
-            "ffn_grouped_activation_rotate_i8_gfx1201",
-            "inkling2_attention_fa2_pos_gfx11",
-            "inkling2_embed",
-            "inkling2_fuse",
-            "inkling2_fuse_post",
-            "inkling2_fuse_row",
-            "inkling2_hilo_gemm_gfx11",
-            "logit_softcap_f32",
-            "moe_grouped_qt44_a8_sym_m1",
-        ],
-    ),
+    ("gfx1100", &[]),
     (
         "gfx1151",
         &[
@@ -169,25 +156,28 @@ const REGISTRY_GAP: &[(&str, &[&str])] = &[
     ),
 ];
 
+/// The modules of `p`'s node set the `arch` registry does not list.
+fn unregistered(p: &EmbeddedProgram, arch: &str) -> BTreeSet<String> {
+    let mut inv = inventory().unwrap();
+    inv.programs.clear();
+    inv.railgun_kernels.archs.retain(|a| a == arch);
+    inv.add_program_nodes(p.id, arch, p.jsonl).unwrap();
+    let err = plan(&inv, arch).err().unwrap_or_default();
+    err.lines()
+        .filter_map(|l| {
+            let (_, rest) = l.split_once("module ")?;
+            rest.strip_suffix(&format!(" is not in the {arch} registry"))
+        })
+        .map(str::to_owned)
+        .collect()
+}
+
 #[test]
 fn the_registry_gap_of_each_program_is_exactly_the_known_modules() {
     railgun_jitcorpus::install_product_defaults().unwrap();
     let mut wrong = Vec::new();
     for (arch, gap) in REGISTRY_GAP {
-        let p = program(arch);
-        let mut inv = inventory().unwrap();
-        inv.programs.clear();
-        inv.railgun_kernels.archs.retain(|a| a == arch);
-        inv.add_program_nodes(p.id, arch, p.jsonl).unwrap();
-        let err = plan(&inv, arch).err().unwrap_or_default();
-        let missing: BTreeSet<String> = err
-            .lines()
-            .filter_map(|l| {
-                let (_, rest) = l.split_once("module ")?;
-                rest.strip_suffix(&format!(" is not in the {arch} registry"))
-            })
-            .map(str::to_owned)
-            .collect();
+        let missing = unregistered(program(arch), arch);
         let want: BTreeSet<String> = gap.iter().map(|s| (*s).to_owned()).collect();
         if missing != want {
             wrong.push(format!(
@@ -197,5 +187,129 @@ fn the_registry_gap_of_each_program_is_exactly_the_known_modules() {
             ));
         }
     }
+    // The owned gfx1100 programs name only registered modules (the owned twins and every
+    // incumbent module they keep).
+    for id in OWNED_PROGRAMS.map(|(id, ..)| id) {
+        let missing = unregistered(owned_program(id), "gfx1100");
+        if !missing.is_empty() {
+            wrong.push(format!("{id}: unregistered {missing:?}"));
+        }
+    }
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// The M4b owned whole-step gfx1100 programs: `(id, distinct hipcc nodes, listed launches per
+/// step, launches per token of the whole owned program)`. The listed nodes are the hipcc/JIT
+/// ones only; the PeaceMaker twin nodes are pinned objects and are not corpus nodes: the 169 mix
+/// launches (121 + 48) and the 104 hilo controller/dyntap launches. F16: 1039 listed + 273 =
+/// 1312 per token; Q8: 1135 listed (F16 plus the 96 KV-write launches) + 273 = 1408.
+const OWNED_PROGRAMS: [(&str, usize, usize, usize); 2] = [
+    ("inkling2-owned-decode-f16-gfx1100", 20, 1039, 1312),
+    ("inkling2-owned-decode-q8-gfx1100", 22, 1135, 1408),
+];
+const OWNED_PM_LAUNCHES: usize = 169 + 104;
+
+fn owned_program(id: &str) -> &'static EmbeddedProgram {
+    EMBEDDED_PROGRAMS
+        .iter()
+        .find(|p| p.id == id)
+        .unwrap_or_else(|| panic!("{id} is not embedded"))
+}
+
+#[test]
+fn the_owned_gfx1100_programs_are_the_incumbent_minus_the_substituted_nodes_plus_the_owned_twins() {
+    const DROPPED: [&str; 7] = [
+        "inkling2_fz_mix_norm_rot_split_f32",
+        "inkling2_fz_mix_norm_rot_f32",
+        "inkling2_gemm_hilo_f32_r1_gfx11",
+        "inkling2_control_up_blend_hilo_gfx11",
+        "inkling2_fz_route_row_f32",
+        "inkling2_attn_fa2_partial_pos_gfx11",
+        "inkling2_fz_attn_post_decode_f32",
+    ];
+    // The partial differs per KV codec; asserted below.
+    const OWNED: [(&str, &str); 4] = [
+        (
+            "inkling2_gemm_hilo_f32_r1_own_gfx11",
+            "inkling2_hilo_sink_gfx11",
+        ),
+        (
+            "inkling2_fz_attn_post_decode_f32_own_gfx11",
+            "inkling2_fuse_post_own_gfx11",
+        ),
+        (
+            "inkling2_fz_route_topk_own_gfx11",
+            "inkling2_fuse_row_route_own_gfx11",
+        ),
+        (
+            "inkling2_fz_route_prod_own_gfx11",
+            "inkling2_fuse_row_route_own_gfx11",
+        ),
+    ];
+    let incumbent = nodes(program("gfx1100"));
+    for (id, distinct, listed, per_token) in OWNED_PROGRAMS {
+        let q8 = id.contains("-q8-");
+        let p = owned_program(id);
+        assert_eq!(p.arch, "gfx1100", "{id}");
+        let n = nodes(p);
+        assert_eq!(n.len(), distinct, "{id} distinct nodes");
+        assert_eq!(
+            n.iter().map(|x| x.2).sum::<usize>(),
+            listed,
+            "{id} listed launches"
+        );
+        assert_eq!(
+            listed + OWNED_PM_LAUNCHES,
+            per_token,
+            "{id} per-token launches"
+        );
+        let mut inv = inventory().unwrap();
+        inv.add_program_nodes(p.id, "gfx1100", p.jsonl).unwrap();
+        assert_eq!(inv.sequence_sets[0].nodes.len(), distinct, "{id}");
+        let by: BTreeMap<&str, (&str, usize)> = n
+            .iter()
+            .map(|(s, m, c)| (s.as_str(), (m.as_str(), *c)))
+            .collect();
+        for s in DROPPED {
+            assert!(!by.contains_key(s), "{id}: {s} is substituted");
+        }
+        for (s, m) in OWNED {
+            assert_eq!(by[s], (m, 48), "{id}: {s}");
+        }
+        let (partial, module) = if q8 {
+            (
+                "inkling2_attn_fa2_partial_pos_own_gfx11_q8",
+                "inkling2_attention_fa2_pos_own_gfx11_q8",
+            )
+        } else {
+            (
+                "inkling2_attn_fa2_partial_pos_own_gfx11",
+                "inkling2_attention_fa2_pos_own_gfx11",
+            )
+        };
+        assert_eq!(by[partial], (module, 48), "{id}");
+        assert_eq!(
+            by.contains_key("kv_cache_write_q8_0_ring"),
+            q8,
+            "{id}: Q8 writers"
+        );
+        if q8 {
+            assert_eq!(
+                by["kv_cache_write_q8_0_ring"],
+                ("kv_cache_write_q8_0_ring", 80)
+            );
+            assert_eq!(by["kv_cache_write_q8_0"], ("kv_cache_write_q8_0", 16));
+        }
+        // Every other node is the incumbent's, unchanged.
+        let kept: Vec<_> = n
+            .iter()
+            .filter(|x| incumbent.contains(x))
+            .map(|x| x.0.as_str())
+            .collect();
+        let expect_kept = incumbent
+            .iter()
+            .filter(|x| !DROPPED.contains(&x.0.as_str()))
+            .count();
+        assert_eq!(kept.len(), expect_kept, "{id}: incumbent nodes kept");
+    }
 }

@@ -6594,6 +6594,144 @@ pub fn entries(arch: &str, extra_flags: &str) -> Result<Vec<KernelEntry>, Regist
                 "gemm_mq4g256v2_residual_wmma_gfx11_bt8"
             ]
         );
+        // Inkling-2-Mini exact-gfx1100 plain-AR decode body (frozen eager step) and the M4b owned
+        // whole-step program's hipcc nodes: each row is the module/source const the launcher passes to
+        // `ensure_kernel`, with every kernel the source defines; the recipe is the one `entry` derives
+        // from (arch, module, source), the same the runtime compiles with. gfx1100 only: the owned
+        // objects are certified for exact gfx1100, and the gfx1151/gfx1201 bodies are not planned here.
+        add!(
+            "inkling2_embed",
+            crate::inkling2_embed::INKLING2_EMBED_HIP_SRC,
+            ["inkling2_embed_qt44_rows"]
+        );
+        add!(
+            "inkling2_fuse",
+            crate::inkling2_fuse::INKLING2_FUSE_HIP_SRC,
+            [
+                "inkling2_fz_mix_norm_rot_f32",
+                "inkling2_fz_mix_norm_rot_split_f32"
+            ]
+        );
+        add!(
+            "inkling2_fuse_post",
+            crate::inkling2_fuse_post::INKLING2_FUSE_POST_HIP_SRC,
+            [
+                "inkling2_fz_attn_post_f32",
+                "inkling2_fz_attn_post_decode_f32",
+                "inkling2_fz_gate_rot_f32",
+                "inkling2_fz_conv_res_f32",
+                "inkling2_fz_conv_state4_f32"
+            ]
+        );
+        add!(
+            "inkling2_fuse_row",
+            crate::inkling2_fuse_row::INKLING2_FUSE_ROW_HIP_SRC,
+            [
+                "gemv_mq4g256v2_multirow_r2_lanes",
+                "inkling2_fz_gemv_mq4v2_segs",
+                "inkling2_fz_gemv_conv_res",
+                "inkling2_fz_route_row_f32"
+            ]
+        );
+        add!(
+            "inkling2_hilo_gemm_gfx11",
+            crate::inkling2_hilo::INKLING2_HILO_GFX11_HIP_SRC,
+            [
+                "inkling2_gemm_hilo_f32_gfx11",
+                "inkling2_gemm_hilo_f32_n32_gfx11",
+                "inkling2_gemm_hilo_f32_r1_gfx11",
+                "inkling2_control_up_blend_hilo_gfx11"
+            ]
+        );
+        add!(
+            "inkling2_attention_fa2_pos_gfx11",
+            crate::inkling2_attention::INKLING2_ATTN_FA2_GFX11_POS_HIP_SRC,
+            [
+                "inkling2_attn_fa2_partial_pos_gfx11",
+                "inkling2_attn_fa2_merge_pos_gfx11"
+            ]
+        );
+        add!(
+            "inkling2_attention_fa2_pos_gfx11_q8",
+            crate::inkling2_attention::INKLING2_ATTN_FA2_GFX11_POS_Q8_HIP_SRC,
+            ["inkling2_attn_fa2_partial_pos_gfx11_q8"]
+        );
+        add!(
+            "logit_softcap_f32",
+            kernels::LOGIT_SOFTCAP_SRC,
+            ["logit_softcap_f32"]
+        );
+        // The ring writer is requested under its own module name with the shared Q8_0 writer
+        // source (attention.rs `kv_cache_write_q8_0_ring`), so it is its own object.
+        add!(
+            "kv_cache_write_q8_0_ring",
+            kernels::KV_CACHE_WRITE_Q8_0_SRC,
+            ["kv_cache_write_q8_0_ring"]
+        );
+        add!(
+            "moe_grouped_qt44_a8_sym_m1",
+            crate::moe_grouped_qt44_iu4::expert_m1::SRC,
+            [
+                "moe_grouped_qt44_a8_sym_m1_gu",
+                "moe_grouped_qt44_a8_sym_m1_down",
+                "moe_grouped_qt44_a8_sym_m1_gu_p1",
+                "moe_grouped_qt44_a8_sym_m1_gu_p2",
+                "moe_grouped_qt44_a8_sym_m1_gu_p3",
+                "moe_grouped_qt44_a8_sym_m1_gu_p4",
+                "moe_grouped_qt44_a8_sym_m1_gu_p5",
+                "moe_grouped_qt44_a8_sym_m1_gu_p6",
+                "moe_grouped_qt44_a8_sym_m1_gu_p7",
+                "moe_grouped_qt44_a8_sym_m1_down_p1",
+                "moe_grouped_qt44_a8_sym_m1_down_p2",
+                "moe_grouped_qt44_a8_sym_m1_down_p3",
+                "moe_grouped_qt44_a8_sym_m1_down_p4",
+                "moe_grouped_qt44_a8_sym_m1_down_p5",
+                "moe_grouped_qt44_a8_sym_m1_down_p6",
+                "moe_grouped_qt44_a8_sym_m1_down_p7"
+            ]
+        );
+        // The fused W4A8 down producer is also the gfx1100 body's (ffn_activation.rs).
+        add!(
+            "ffn_grouped_activation_rotate_i8_gfx1201",
+            kernels::FFN_GROUPED_ACTIVATION_ROTATE_I8_SRC,
+            [
+                "ffn_swiglu_grouped_rotate_i8_gfx1201",
+                "ffn_swiglu_clamp_grouped_rotate_i8_gfx1201",
+                "ffn_situ_grouped_rotate_i8_gfx1201",
+                "ffn_swiglu_rows_rotate_i8_gfx1201",
+                "ffn_swiglu_clamp_rows_rotate_i8_gfx1201",
+                "ffn_situ_rows_rotate_i8_gfx1201"
+            ]
+        );
+        // M4b owned whole-step program (`Gpu::*_owned`): separately named twins.
+        add!(
+            "inkling2_attention_fa2_pos_own_gfx11",
+            crate::inkling2_attention::INKLING2_ATTN_FA2_POS_OWN_GFX11_HIP_SRC,
+            ["inkling2_attn_fa2_partial_pos_own_gfx11"]
+        );
+        add!(
+            "inkling2_attention_fa2_pos_own_gfx11_q8",
+            crate::inkling2_attention::INKLING2_ATTN_FA2_POS_OWN_GFX11_Q8_HIP_SRC,
+            ["inkling2_attn_fa2_partial_pos_own_gfx11_q8"]
+        );
+        add!(
+            "inkling2_fuse_post_own_gfx11",
+            crate::inkling2_fuse_post::INKLING2_FUSE_POST_OWN_HIP_SRC,
+            ["inkling2_fz_attn_post_decode_f32_own_gfx11"]
+        );
+        add!(
+            "inkling2_fuse_row_route_own_gfx11",
+            crate::inkling2_fuse_row::INKLING2_FUSE_ROW_ROUTE_OWN_GFX11_HIP_SRC,
+            [
+                "inkling2_fz_route_topk_own_gfx11",
+                "inkling2_fz_route_prod_own_gfx11"
+            ]
+        );
+        add!(
+            "inkling2_hilo_sink_gfx11",
+            crate::inkling2_hilo::INKLING2_HILO_SINK_GFX11_HIP_SRC,
+            ["inkling2_gemm_hilo_f32_r1_own_gfx11"]
+        );
     }
     if arch == "gfx1151" {
         add!(
@@ -14273,6 +14411,30 @@ mod tests {
                     continue;
                 }
                 let mut name = text[ns..ne].to_owned();
+                // `void SYM(name)(`: a one-parameter symbol macro (`#define SYM(n) n` / `n##_q8`) names the kernel
+                // by its argument, pasted.
+                if let Some((params, body)) = fdefs.get(&name) {
+                    let after = &text[ne..];
+                    if params.len() == 1 && after.trim_start().starts_with('(') {
+                        let open = ne + after.find('(').unwrap();
+                        if let Some(rel) = text[open..].find(')') {
+                            let arg = text[open + 1..open + rel].trim().to_owned();
+                            let mut exp = String::new();
+                            let mut last = 0;
+                            for (a, b) in c_idents(body) {
+                                exp.push_str(&body[last..a]);
+                                exp.push_str(if body[a..b] == params[0] {
+                                    &arg
+                                } else {
+                                    &body[a..b]
+                                });
+                                last = b;
+                            }
+                            exp.push_str(&body[last..]);
+                            name = exp.split("##").map(str::trim).collect::<Vec<_>>().join("");
+                        }
+                    }
+                }
                 for _ in 0..6 {
                     match defs.get(&name) {
                         Some(v) if !v.trim().is_empty() => name = v.trim().to_owned(),

@@ -1311,6 +1311,17 @@ pub const DECISIONS: &[Decision] = &[
         reaches: &[],
     },
     Decision {
+        id: "inkling2-owned-subst-scope-refusal",
+        predicates: &[CaptureMode, IsRecording],
+        condition: "rdna-compute owned_subst.rs Gpu::owned_subst_enter (lab, exact gfx1100 only; called by hipfire-arch-inkling2 owned_program::collect_body): a foreign HIP graph capture (`graphs.capture_mode`) or an open Redline recorder window (`replay.is_recording()`) refuses entering the owned substitution scope",
+        effect: Refusal,
+        switches: "capture or recorder window open: the scope is not entered and collecting the owned body fails with a typed error; otherwise the scope is entered for that one collection call",
+        kernels: &[],
+        verdict: Invariant,
+        evidence: "the refusal returns before the scope guard exists and before any launch, so no substitution is installed and no state is touched; the owned build then declines that bucket and the incumbent route serves it. A lab-only scope: the product decode routes never enter it",
+        reaches: &[],
+    },
+    Decision {
         id: "dspark-capture-safe-verify-body",
         predicates: &[DeclaredCaptureBody, IsRecording, CaptureMode],
         condition: "DS4 DSpark verify body parameter `capture_safe` (spec_impl.rs:155-230; forward.rs forward_prefill_batch_chunk_impl, carried by rows_program.rs RowsWindow into push_attention / compressed_attention_rows and the hipfire-dispatch pipeline/mla/{rows,attention}.rs operations) and dspark_requires_typed_device_copy = is_recording() || capture_mode || force_blob_path (forward.rs)",
@@ -2161,6 +2172,12 @@ pub const SITES: &[Site] = &[
         function: "pick",
         occurrences: 2,
         decisions: &["inkling2-decode-retained-tape-lifecycle"],
+    },
+    Site {
+        file: "rdna-compute/src/owned_subst.rs",
+        function: "owned_subst_enter",
+        occurrences: 2,
+        decisions: &["inkling2-owned-subst-scope-refusal"],
     },
     Site {
         file: "hipfire-arch-raon/src/verify_graph.rs",
