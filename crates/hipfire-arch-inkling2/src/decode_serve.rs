@@ -1071,11 +1071,17 @@ pub mod owned_glue {
         })
     }
 
+    /// A refusal that is the load's condition, not one bucket's: no corpus anywhere, a pointer table that is
+    /// not an allocation of its own (`bytes into its allocation`), or a pointer table or target that is not
+    /// what the loader owns ([`crate::owned_program::WEIGHT_TABLES`]). Every bucket refuses it alike.
+    pub(super) fn is_load_condition(why: &str) -> bool {
+        why.starts_with("no receipt corpus")
+            || why.contains("bytes into its allocation")
+            || why.starts_with(crate::owned_program::WEIGHT_TABLES)
+    }
+
     fn decline_bucket(why: String) -> HostPrepared<OwnedProgram> {
-        // No corpus anywhere, or a pointer table that is not an allocation of its own (a slab-packed load:
-        // the allocation registry was off when the weights were uploaded), is the load's condition, not the
-        // bucket's: every bucket refuses it alike.
-        if why.starts_with("no receipt corpus") || why.contains("bytes into its allocation") {
+        if is_load_condition(&why) {
             return decline_load(why);
         }
         HostPrepared::Declined(Declined {
@@ -1205,7 +1211,16 @@ pub mod owned_glue {
         }
 
         fn revalidate(&mut self, program: &mut OwnedProgram) -> Result<(), Declined> {
-            revalidate(self.gpu, &mut program.admitted)
+            let (Some(gw), Some(gs)) = (
+                self.bundle.gpu_weights.as_ref(),
+                self.bundle.gpu_state.as_ref(),
+            ) else {
+                return Err(Declined {
+                    scope: DeclineScope::LoadSticky,
+                    reason: DeclineReason::Other("inkling2 owned: no gpu weights or state".into()),
+                });
+            };
+            revalidate(self.gpu, gw, gs, &mut program.admitted)
         }
 
         fn run(
@@ -1518,6 +1533,28 @@ mod owned_tests {
         m.script.push_back(f);
         let r = ctl.step(&mut m, 1, 5, &mut logits);
         (ctl, m, r, logits)
+    }
+
+    /// The refusals that are the load's condition (not one bucket's) are the ones the host marks load-sticky;
+    /// the control strings are bucket conditions.
+    #[test]
+    fn weight_table_and_corpus_refusals_are_load_conditions() {
+        use crate::owned_program::WEIGHT_TABLES;
+        for why in [
+            "no receipt corpus: set one".to_string(),
+            "node 3 x: table argument +0 points 64 bytes into its allocation".to_string(),
+            format!("{WEIGHT_TABLES}: layer 0 gate_up pointers: entry 1 reads 0x2, the loader's owner is 0x1"),
+            format!("{WEIGHT_TABLES}: table resource 0x1+8 is not a pointer table the loader owns"),
+        ] {
+            assert!(owned_glue::is_load_condition(&why), "{why}");
+        }
+        for why in [
+            "bind: closure: a node writes a sealed pointee allocation",
+            "node 3 x: no receipt record (missing)",
+            "seal table 0x1: refused",
+        ] {
+            assert!(!owned_glue::is_load_condition(why), "{why}");
+        }
     }
 
     #[test]

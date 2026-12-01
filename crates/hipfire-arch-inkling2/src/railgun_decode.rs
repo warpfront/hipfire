@@ -15,12 +15,36 @@
 //!
 //! 1. the registry is recording (`hip_bridge::registry::enabled`);
 //! 2. the arch is exact gfx1100 and the process bound exactly one HIP device;
-//! 3. every mutable hazard interval of the program has a registry entry of
+//! 3. the read-only weight provenance (`SLAB-PROVENANCE-VERDICT.md` change 3,
+//!    [`admit_weight_parents`]): no mutable hazard resource overlaps a weight
+//!    slab, and every weight parent the program reaches (each direct read-only
+//!    resource, each standalone pointer table, each pointee parent a table
+//!    names) has a registry entry of kind `Malloc` equal to the
+//!    `hipMemGetAddressRange` probe, a slab parent additionally being live,
+//!    sealed and not retired (`HipRuntime::sealed_weight_parent`);
+//! 4. every mutable hazard interval of the program has a registry entry of
 //!    kind `Malloc` that equals the `hipMemGetAddressRange` probe; its
 //!    `(role, seq)` is the generation (ledger);
-//! 4. the G4 attach on a fresh table: published only on `Ok(4)` plus the
+//! 5. the G4 attach on a fresh table: published only on `Ok(4)` plus the
 //!    ledger above, both result layers inspected;
-//! 5. lowering to the owned queue.
+//! 6. lowering to the owned queue.
+//!
+//! # Lifetime rule (change 5)
+//!
+//! A grant is valid while
+//!
+//! * every recorded weight parent and every ledger interval keeps its
+//!   `(base, bytes, kind, role, seq)` and every slab parent stays live and
+//!   sealed (the registry free counter is compared once per step; a change
+//!   revalidates all of them, [`revalidate_grant`]; a sealed slab never reuses
+//!   a hole, so a live sealed parent holds the same bytes);
+//! * the load generation in [`DecodeStepKey`] is unchanged (the controller's
+//!   `BucketKey` carries it, so another load never reuses a program).
+//!
+//! The program holds the weight bundle exclusively: the weights are not
+//! unloaded, rolled back or reloaded while a program of this load exists (the
+//! owned glue releases programs before the weights). No per-view refcounts,
+//! no per-token scans.
 //!
 //! The grant stores the process-wide registry free counter. A step compares
 //! that one integer ([`grant_current`]); a mismatch means revalidate before
@@ -29,16 +53,21 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use hip_bridge::registry::{self, AllocationKind, AllocationRole, LiveAllocation};
+use hip_bridge::DeviceBuffer;
+use hipfire_runtime::llama::WeightTensor;
 use railgun::g4::{G4Attach, G4Backing};
 use railgun::kernel::KernelProgram;
 use railgun::plan::{plan, CacheTable, Pm4Plan, RowPolicy};
 use railgun::window::{NodeImage, Quiescence, WindowQueue};
 use railgun::Binding;
 use rdna_compute::railgun_window::RailgunWindowQueue;
-use rdna_compute::Gpu;
+use rdna_compute::{Gpu, GpuTensor};
 
 use crate::decode_step::{finish_decode_step, stage_decode_input, DecodeArena, DecodeStepKey};
-use crate::gpu::{Inkling2GpuState, Inkling2GpuWeights};
+use crate::gpu::{
+    Inkling2Controller, Inkling2Expert, Inkling2GpuLayer, Inkling2GpuState, Inkling2GpuWeights,
+    Inkling2XtsLayer,
+};
 
 /// The decline reason text of a hazard resource no known owner holds.
 pub const UNOWNED: &str = "unowned hazard resource";
@@ -103,6 +132,10 @@ pub enum DeclineReason {
     UnadmittedBucket,
     UnadmittedCodec,
     TableDrift,
+    /// A mutable hazard resource of the program overlaps a weight slab.
+    HazardOnWeightSlab,
+    /// A weight parent the program reaches is not a live sealed slab, or a pointer table is a slab view.
+    WeightProvenance(String),
     ReprepareDeclined,
     Other(String),
 }
@@ -181,6 +214,8 @@ pub struct GrantStamp {
     pub free_count: u64,
     /// Ledger generations at admission, one per entry, in ledger order.
     pub generations: Vec<(AllocationRole, u64)>,
+    /// The weight parents the program reaches, with the registry identity each was admitted under.
+    pub weight_parents: Vec<WeightParent>,
     /// The one HIP device this process bound.
     pub device_ordinal: i32,
     /// Revalidations spent for this `free_count` value (at most 1).
@@ -207,6 +242,8 @@ pub trait AdmitEnv {
     fn free_count(&self) -> u64;
     /// `hipMemGetAddressRange`.
     fn probe(&self, addr: u64) -> Result<Binding, String>;
+    /// The weight owners of the load (empty when the env has no weights, e.g. a CPU fixture of the ledger).
+    fn weight_inventory(&self) -> WeightInventory;
     /// `Gpu::railgun_plan_with_pinned_g4`, both result layers.
     #[allow(clippy::type_complexity)]
     fn plan_g4(
@@ -216,8 +253,12 @@ pub trait AdmitEnv {
     ) -> Result<(Pm4Plan, Result<G4Attach, String>), String>;
 }
 
-/// [`AdmitEnv`] over a live `Gpu`.
-pub struct GpuEnv<'a>(pub &'a Gpu);
+/// [`AdmitEnv`] over a live `Gpu` and the load's own weights and state (the owners of every weight view).
+pub struct GpuEnv<'a> {
+    pub gpu: &'a Gpu,
+    pub weights: &'a Inkling2GpuWeights,
+    pub state: &'a Inkling2GpuState,
+}
 
 impl AdmitEnv for GpuEnv<'_> {
     fn registry_enabled(&self) -> bool {
@@ -225,14 +266,14 @@ impl AdmitEnv for GpuEnv<'_> {
     }
 
     fn device_count(&self) -> Result<i32, String> {
-        self.0
+        self.gpu
             .hip
             .device_count()
             .map_err(|e| format!("hipGetDeviceCount: {e:?}"))
     }
 
     fn device_ordinal(&self) -> i32 {
-        self.0.device_id
+        self.gpu.device_id
     }
 
     fn is_gfx1100(&self) -> bool {
@@ -240,10 +281,10 @@ impl AdmitEnv for GpuEnv<'_> {
         if let Some(lab::AdmitFault::Arch(forced)) = lab::admit_fault() {
             // Lab: a forced wrong arch (gate-7 negative, mechanism (a)): the qualification is asked about
             // the forced name, the program and the device stay as they are.
-            return rdna_compute::arch_caps::ArchCaps::new(&forced, self.0.flags.clone())
+            return rdna_compute::arch_caps::ArchCaps::new(&forced, self.gpu.flags.clone())
                 .is_gfx1100();
         }
-        self.0.arch_caps.is_gfx1100()
+        self.gpu.arch_caps.is_gfx1100()
     }
 
     fn live(&self) -> Vec<LiveAllocation> {
@@ -255,7 +296,11 @@ impl AdmitEnv for GpuEnv<'_> {
     }
 
     fn probe(&self, addr: u64) -> Result<Binding, String> {
-        self.0.railgun_probe_allocation(addr)
+        self.gpu.railgun_probe_allocation(addr)
+    }
+
+    fn weight_inventory(&self) -> WeightInventory {
+        weight_inventory(self.gpu, self.weights, self.state)
     }
 
     fn plan_g4(
@@ -265,12 +310,167 @@ impl AdmitEnv for GpuEnv<'_> {
     ) -> Result<(Pm4Plan, Result<G4Attach, String>), String> {
         #[cfg(feature = "lab")]
         if let Some(f) = lab::admit_fault() {
-            if let Some(r) = lab::plan_g4_with_fault(self.0, program, backing, &f) {
+            if let Some(r) = lab::plan_g4_with_fault(self.gpu, program, backing, &f) {
                 return r;
             }
         }
-        self.0.railgun_plan_with_pinned_g4(program, backing)
+        self.gpu.railgun_plan_with_pinned_g4(program, backing)
     }
+}
+
+/// The weight inventory of a load, from its own handles. Each owner's buffer is asked
+/// `HipRuntime::sealed_weight_parent`; the destructuring is exhaustive, so a field added to the weights or the
+/// layer is a compile error here until it is listed.
+pub fn weight_inventory(
+    gpu: &Gpu,
+    weights: &Inkling2GpuWeights,
+    state: &Inkling2GpuState,
+) -> WeightInventory {
+    struct Builder<'a> {
+        gpu: &'a Gpu,
+        inv: WeightInventory,
+    }
+    impl Builder<'_> {
+        fn buf(&mut self, b: &DeviceBuffer) -> usize {
+            let parent = self
+                .gpu
+                .hip
+                .sealed_weight_parent(b)
+                .map(|p| p.map(|(base, bytes)| (base as u64, bytes as u64)))
+                .map_err(|e| e.to_string());
+            self.inv.owners.push(WeightOwner {
+                start: b.as_ptr() as u64,
+                len: b.size() as u64,
+                parent,
+            });
+            self.inv.owners.len() - 1
+        }
+        fn tensor(&mut self, t: &GpuTensor) -> usize {
+            self.buf(&t.buf)
+        }
+        fn opt(&mut self, t: &Option<GpuTensor>) {
+            if let Some(t) = t {
+                self.tensor(t);
+            }
+        }
+        fn weight(&mut self, w: &WeightTensor) -> usize {
+            let i = self.tensor(&w.buf);
+            self.opt(&w.awq_scale);
+            i
+        }
+        fn table(&mut self, root: &GpuTensor, targets: Vec<usize>) {
+            let root = self.tensor(root);
+            self.inv.tables.push(WeightTable { root, targets });
+        }
+    }
+    let mut b = Builder {
+        gpu,
+        inv: WeightInventory::default(),
+    };
+    let Inkling2GpuWeights {
+        layers,
+        unembed,
+        norm,
+        embed_norm,
+        output_query,
+        cross_pass,
+        embed_packed: _,
+        summary: _,
+        xts_routes: _,
+        mq4v2_symmetric_prev: _,
+    } = weights;
+    for layer in layers {
+        let Inkling2GpuLayer {
+            wq,
+            wk,
+            wv,
+            wr,
+            wgate,
+            wo,
+            sink,
+            rel_table,
+            q_clip,
+            rel_clip,
+            attn_norm,
+            q_input_norm,
+            k_input_norm,
+            v_input_norm,
+            mlp_norm,
+            k_conv,
+            v_conv,
+            k_proj,
+            v_proj,
+            attn_post_conv,
+            mlp_post_conv,
+            controllers,
+            attn_query,
+            mlp_query,
+            router,
+            router_bias,
+            experts,
+            xts,
+            qrg_awq_shared: _,
+        } = layer;
+        for w in [wq, wk, wv, wr, wgate, wo] {
+            b.weight(w);
+        }
+        for t in [sink, rel_table, q_clip, rel_clip] {
+            b.tensor(t);
+        }
+        for t in [attn_norm, q_input_norm, k_input_norm, v_input_norm] {
+            b.opt(t);
+        }
+        for t in [mlp_norm, k_conv, v_conv] {
+            b.tensor(t);
+        }
+        b.opt(k_proj);
+        b.opt(v_proj);
+        b.tensor(attn_post_conv);
+        b.tensor(mlp_post_conv);
+        for c in controllers.iter().flatten() {
+            let Inkling2Controller { down, gain, forget } = c;
+            for t in [down, gain, forget] {
+                b.tensor(t);
+            }
+        }
+        b.opt(attn_query);
+        b.tensor(mlp_query);
+        b.weight(router);
+        b.opt(router_bias);
+        let mut gu = Vec::with_capacity(experts.len());
+        let mut dn = Vec::with_capacity(experts.len());
+        for ex in experts {
+            let Inkling2Expert { gate_up, down } = ex;
+            gu.push(b.weight(gate_up));
+            dn.push(b.weight(down));
+        }
+        if let Some(x) = xts {
+            let Inkling2XtsLayer {
+                gu_awq,
+                down_awq,
+                gu_ptrs,
+                down_ptrs,
+                gu_awq_ptrs,
+                down_awq_ptrs,
+            } = x;
+            let gu_awq = b.tensor(gu_awq);
+            let down_awq = b.tensor(down_awq);
+            b.table(gu_ptrs, gu);
+            b.table(down_ptrs, dn);
+            b.table(gu_awq_ptrs, vec![gu_awq]);
+            b.table(down_awq_ptrs, vec![down_awq]);
+        }
+    }
+    b.weight(unembed);
+    for t in [norm, embed_norm, output_query] {
+        b.tensor(t);
+    }
+    for t in cross_pass {
+        b.tensor(t);
+    }
+    // The full-attention tau table is uploaded with the weights (it can be a slab view) and is read-only.
+    b.opt(&state.tau_table);
+    b.inv
 }
 
 // -------------------------------------------------------------- admission
@@ -386,6 +586,209 @@ fn admit_ledger(
     Ok(ledger)
 }
 
+// ------------------------------------------------- weight provenance
+
+/// One loader-owned device interval of the weight bundle (a tensor, a sidecar, a pointer table, an AWQ matrix),
+/// with what the runtime says about the buffer that owns it. `parent` is `HipRuntime::sealed_weight_parent`:
+/// `Ok(None)` is not a slab view, `Ok(Some((base, bytes)))` a live, sealed, non-retired slab that contains the
+/// whole view, `Err` an open slab, a reused hole or a retired slab.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WeightOwner {
+    pub start: u64,
+    pub len: u64,
+    pub parent: Result<Option<(u64, u64)>, String>,
+}
+
+/// One pointer table of the bundle: its own owner and the owners its entries name (indices into
+/// [`WeightInventory::owners`]). An AWQ table names the one matrix its rows lie in.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WeightTable {
+    pub root: usize,
+    pub targets: Vec<usize>,
+}
+
+/// Every weight owner of one load, from the loader's own handles (never from addresses).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct WeightInventory {
+    pub owners: Vec<WeightOwner>,
+    pub tables: Vec<WeightTable>,
+}
+
+/// A physical allocation a grant rests on: a weight slab, a standalone table or target, or a read-only
+/// resource of the program, with the registry identity it was admitted under.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct WeightParent {
+    pub base: u64,
+    pub bytes: u64,
+    pub kind: AllocationKind,
+    /// `(role, seq)` is the generation.
+    pub role: AllocationRole,
+    pub seq: u64,
+    /// The parent is a weight slab (reported by `sealed_weight_parent`).
+    pub slab: bool,
+}
+
+fn weight_refusal(what: String) -> Declined {
+    Declined::load(DeclineReason::WeightProvenance(what))
+}
+
+/// Read-only provenance of the weights a program reaches (verdict change 3). Additive: it never touches the
+/// mutable ledger. Over the load's [`WeightInventory`]:
+///
+/// * every owner must resolve (an open slab, a reused hole or a retired slab refuses the load) and lie inside
+///   its parent;
+/// * a hazard resource (a node writes it, or a TierD edge crosses it) that overlaps a weight slab refuses the
+///   load: the ledger would admit it (a slab is a `Malloc`), and the program would write weights;
+/// * the reached parents are the non-hazard resources of the program (every direct read-only argument, each
+///   standalone table), plus, for each table the program uses, the parents of the owners the table names (the
+///   pointee parents the seal registers). A table that is itself a slab view refuses the load;
+/// * each reached parent has a registry entry, of kind `Malloc`, equal to the `hipMemGetAddressRange` probe.
+///
+/// Returns the parents in base order, the generations of the grant.
+fn admit_weight_parents(
+    env: &dyn AdmitEnv,
+    program: &KernelProgram,
+    hazard: &BTreeSet<usize>,
+) -> Result<Vec<WeightParent>, Declined> {
+    let inv = env.weight_inventory();
+    let mut slabs: BTreeMap<u64, u64> = BTreeMap::new();
+    for o in &inv.owners {
+        match &o.parent {
+            Err(e) => {
+                return Err(weight_refusal(format!(
+                    "weight {:#x}+{}: {e}",
+                    o.start, o.len
+                )))
+            }
+            Ok(Some((base, bytes))) => {
+                let inside = o.len > 0
+                    && o.start >= *base
+                    && o.start
+                        .checked_add(o.len)
+                        .is_some_and(|end| end <= base.saturating_add(*bytes));
+                if !inside {
+                    return Err(weight_refusal(format!(
+                        "weight {:#x}+{} is not inside its slab {base:#x}+{bytes}",
+                        o.start, o.len
+                    )));
+                }
+                if slabs
+                    .insert(*base, *bytes)
+                    .is_some_and(|prev| prev != *bytes)
+                {
+                    return Err(weight_refusal(format!(
+                        "slab {base:#x} is reported with two sizes"
+                    )));
+                }
+            }
+            Ok(None) => {}
+        }
+    }
+    let binding = |r: usize| {
+        program.resources.get(r).copied().ok_or_else(|| {
+            Declined::load(DeclineReason::Other(format!("resource {r} has no binding")))
+        })
+    };
+    for &r in hazard {
+        let b = binding(r)?;
+        let hit = slabs.iter().any(|(&sb, &sn)| {
+            b.base < sb.saturating_add(sn) && sb < b.base.saturating_add(b.bytes)
+        });
+        if hit {
+            return Err(Declined::load(DeclineReason::HazardOnWeightSlab));
+        }
+    }
+    // The reached parents, by base.
+    let mut reached: BTreeMap<u64, u64> = BTreeMap::new();
+    let mut add = |base: u64, bytes: u64| -> Result<(), Declined> {
+        match reached.insert(base, bytes) {
+            Some(prev) if prev != bytes => Err(Declined::load(DeclineReason::LedgerShortRange)),
+            _ => Ok(()),
+        }
+    };
+    let mut used_bases: BTreeSet<u64> = BTreeSet::new();
+    for r in 0..program.resources.len() {
+        if hazard.contains(&r) {
+            continue;
+        }
+        let b = binding(r)?;
+        used_bases.insert(b.base);
+        add(b.base, b.bytes)?;
+    }
+    for t in &inv.tables {
+        let owner = |i: usize| {
+            inv.owners
+                .get(i)
+                .ok_or_else(|| weight_refusal(format!("weight inventory has no owner {i}")))
+        };
+        let root = owner(t.root)?;
+        if !used_bases.contains(&root.start) {
+            continue;
+        }
+        if matches!(root.parent, Ok(Some(_))) {
+            return Err(weight_refusal(format!(
+                "pointer table {:#x}+{} is a weight slab view, not an allocation of its own",
+                root.start, root.len
+            )));
+        }
+        for &i in &t.targets {
+            let target = owner(i)?;
+            match target.parent {
+                Ok(Some((base, bytes))) => add(base, bytes)?,
+                _ => add(target.start, target.len)?,
+            }
+        }
+    }
+    let live: BTreeMap<u64, LiveAllocation> =
+        env.live().into_iter().map(|a| (a.base as u64, a)).collect();
+    let mut parents = Vec::with_capacity(reached.len());
+    for (&base, &bytes) in &reached {
+        let probe = env.probe(base).map_err(|e| {
+            Declined::load(DeclineReason::Other(format!(
+                "weight parent {base:#x}: allocation probe: {e}"
+            )))
+        })?;
+        if probe.base != base || probe.bytes != bytes {
+            return Err(Declined::load(DeclineReason::LedgerShortRange));
+        }
+        let Some(entry) = live.get(&base) else {
+            return Err(Declined::load(DeclineReason::LedgerMissingEntry));
+        };
+        if entry.kind != AllocationKind::Malloc {
+            return Err(Declined::load(DeclineReason::LedgerWrongKind(entry.kind)));
+        }
+        if entry.bytes as u64 != bytes {
+            return Err(Declined::load(DeclineReason::LedgerShortRange));
+        }
+        parents.push(WeightParent {
+            base,
+            bytes,
+            kind: entry.kind,
+            role: entry.role,
+            seq: entry.seq,
+            slab: slabs.contains_key(&base),
+        });
+    }
+    Ok(parents)
+}
+
+/// The revalidation compare of the recorded weight parents against a fresh pass: the same parents, each with
+/// its `(base, bytes, kind, slab)` and then its `(role, seq)` generation.
+fn compare_weight_parents(old: &[WeightParent], new: &[WeightParent]) -> Result<(), Declined> {
+    if old.len() != new.len() {
+        return Err(Declined::load(DeclineReason::LedgerMissingEntry));
+    }
+    for (o, n) in old.iter().zip(new) {
+        if (o.base, o.bytes, o.kind, o.slab) != (n.base, n.bytes, n.kind, n.slab) {
+            return Err(Declined::load(DeclineReason::LedgerShortRange));
+        }
+        if (o.role, o.seq) != (n.role, n.seq) {
+            return Err(Declined::load(DeclineReason::LedgerStaleGeneration));
+        }
+    }
+    Ok(())
+}
+
 /// An admission with no queue: the plan, the ledger and the grant.
 #[derive(Debug)]
 pub struct Admission {
@@ -394,7 +797,7 @@ pub struct Admission {
     pub grant: GrantStamp,
 }
 
-/// Steps 1-4 of the module doc. Pure over `env`; stages nothing.
+/// Steps 1-5 of the module doc. Pure over `env`; stages nothing.
 pub fn admit(
     env: &dyn AdmitEnv,
     program: &KernelProgram,
@@ -407,6 +810,9 @@ pub fn admit(
     let table = CacheTable::for_arch(&program.arch)
         .ok_or_else(|| Declined::load(DeclineReason::NotQualifiedDevice))?;
     let hazard = hazard_resources(program, &table);
+    // Read-only provenance first: a hazard resource inside a weight slab is a `Malloc` the ledger would admit,
+    // so it must be refused before the ledger sees it.
+    let weight_parents = admit_weight_parents(env, program, &hazard)?;
     let ledger = admit_ledger(env, program, &hazard, owners)?;
     let admitted: BTreeSet<(u64, u64)> = ledger
         .iter()
@@ -467,18 +873,21 @@ pub fn admit(
         grant: GrantStamp {
             free_count,
             generations,
+            weight_parents,
             device_ordinal,
             revalidations: 0,
         },
     })
 }
 
-/// Revalidation of a stale grant (the free counter moved): re-run steps 1-3
-/// against the stored ledger and compare generations. Allowed at most once
+/// Revalidation of a stale grant (the free counter moved): re-run steps 1-4
+/// against the stored ledger and weight parents and compare generations.
+/// Allowed at most once
 /// per free-counter value: `attempted` is the value the last attempt (ok or
 /// not) was made for; a second attempt for it is `ReprepareDeclined`.
 /// On success the grant is current for the new value. A same-base entry with
-/// a different `(role, seq)` is `LedgerStaleGeneration`.
+/// a different `(role, seq)` is `LedgerStaleGeneration`; a weight slab that
+/// is no longer live and sealed is `WeightProvenance`.
 pub fn revalidate_grant(
     env: &dyn AdmitEnv,
     program: &KernelProgram,
@@ -518,6 +927,8 @@ pub fn revalidate_grant(
             return Err(Declined::load(DeclineReason::LedgerStaleGeneration));
         }
     }
+    let fresh_weights = admit_weight_parents(env, program, &hazard)?;
+    compare_weight_parents(&grant.weight_parents, &fresh_weights)?;
     grant.free_count = now;
     grant.revalidations = 1;
     Ok(())
@@ -651,7 +1062,12 @@ pub fn prepare_owned(gpu: &mut Gpu, key: &DecodeStepKey, bindings: OwnedBindings
     if let Some(base) = bindings.order_token {
         owners.push((base, OwnerRole::ScratchSlot(u16::MAX)));
     }
-    let admission = match admit(&GpuEnv(gpu), program, &owners) {
+    let env = GpuEnv {
+        gpu,
+        weights: bindings.weights,
+        state: bindings.state,
+    };
+    let admission = match admit(&env, program, &owners) {
         Ok(a) => a,
         Err(d) => return Prepared::Declined(d),
     };
@@ -706,11 +1122,21 @@ pub fn grant_current(ready: &AdmittedProgram) -> bool {
 
 /// Revalidate a stale grant before stage (at most once per free-counter
 /// value, else `ReprepareDeclined`, bucket-sticky). `Ok` leaves the grant
-/// current. The program and queue are unchanged: only the ledger and the
-/// process facts are re-proved.
-pub fn revalidate(gpu: &Gpu, ready: &mut AdmittedProgram) -> Result<(), Declined> {
+/// current. The program and queue are unchanged: only the ledger, the weight
+/// parents and the process facts are re-proved, against the load's own
+/// `weights` and `state` (the owners of every weight view).
+pub fn revalidate(
+    gpu: &Gpu,
+    weights: &Inkling2GpuWeights,
+    state: &Inkling2GpuState,
+    ready: &mut AdmittedProgram,
+) -> Result<(), Declined> {
     revalidate_grant(
-        &GpuEnv(gpu),
+        &GpuEnv {
+            gpu,
+            weights,
+            state,
+        },
         &ready.program,
         &ready.ledger,
         &mut ready.grant,
@@ -1214,6 +1640,7 @@ mod tests {
         free: Cell<u64>,
         attach: RefCell<Result<(Pm4Plan, Result<G4Attach, String>), String>>,
         planned: Cell<u32>,
+        inventory: RefCell<WeightInventory>,
     }
 
     fn alloc(base: u64, bytes: u64, kind: AllocationKind, seq: u64) -> LiveAllocation {
@@ -1275,6 +1702,7 @@ mod tests {
             free: Cell::new(3),
             attach: RefCell::new(Ok((strict_plan(&prog), attach_ok(4, 2)))),
             planned: Cell::new(0),
+            inventory: RefCell::new(WeightInventory::default()),
         }
     }
 
@@ -1303,6 +1731,9 @@ mod tests {
                 .get(&addr)
                 .copied()
                 .ok_or_else(|| format!("no allocation at {addr:#x}"))
+        }
+        fn weight_inventory(&self) -> WeightInventory {
+            self.inventory.borrow().clone()
         }
         fn plan_g4(
             &self,
@@ -1492,6 +1923,306 @@ mod tests {
                 reason: DeclineReason::ReprepareDeclined
             }
         );
+    }
+
+    // ---------------------------------------------- weight provenance fixtures
+    //
+    // r0, r1: mutable hazards (the fixture's K plane and arena). r2: a weight slab read directly. r3: a
+    // standalone pointer table whose entries name a tensor in slab 1 and one in slab 2 (a pointee parent the
+    // program never names as a resource).
+
+    const SLAB1: u64 = 0x2_0000_0000;
+    const SLAB2: u64 = 0x3_0000_0000;
+    const SLAB_BYTES: u64 = 0x40_0000;
+    const TABLE: u64 = 0x4_0000_0000;
+    const TABLE_BYTES: u64 = 1024;
+
+    fn prov_program(writes_slab: bool) -> KernelProgram {
+        let mut p = fixture();
+        p.resources.push(Binding {
+            base: SLAB1,
+            bytes: SLAB_BYTES,
+        });
+        p.resources.push(Binding {
+            base: TABLE,
+            bytes: TABLE_BYTES,
+        });
+        let slab_class = if writes_slab {
+            MemClass::VmemStore
+        } else {
+            MemClass::VmemLoad
+        };
+        p.nodes = vec![
+            node(
+                "w",
+                vec![
+                    (0, MemClass::VmemStore),
+                    (2, MemClass::VmemLoad),
+                    (3, MemClass::VmemLoad),
+                ],
+            ),
+            node(
+                "rw",
+                vec![
+                    (0, MemClass::VmemLoad),
+                    (1, MemClass::VmemStore),
+                    (2, slab_class),
+                ],
+            ),
+        ];
+        p
+    }
+
+    fn weights_alloc(base: u64, bytes: u64, seq: u64) -> LiveAllocation {
+        LiveAllocation {
+            base: base as usize,
+            bytes: bytes as usize,
+            kind: AllocationKind::Malloc,
+            role: AllocationRole::Weights,
+            seq,
+        }
+    }
+
+    fn slab_owner(slab: u64, at: u64, len: u64) -> WeightOwner {
+        WeightOwner {
+            start: slab + at,
+            len,
+            parent: Ok(Some((slab, SLAB_BYTES))),
+        }
+    }
+
+    fn prov_mock() -> Mock {
+        let m = mock();
+        for (base, bytes, seq) in [
+            (SLAB1, SLAB_BYTES, 1),
+            (SLAB2, SLAB_BYTES, 2),
+            (TABLE, TABLE_BYTES, 3),
+        ] {
+            m.live.borrow_mut().push(weights_alloc(base, bytes, seq));
+            m.probes.borrow_mut().insert(base, Binding { base, bytes });
+        }
+        *m.inventory.borrow_mut() = WeightInventory {
+            owners: vec![
+                slab_owner(SLAB1, 0x1000, 0x1000),
+                slab_owner(SLAB2, 0x1000, 0x1000),
+                WeightOwner {
+                    start: TABLE,
+                    len: TABLE_BYTES,
+                    parent: Ok(None),
+                },
+            ],
+            tables: vec![WeightTable {
+                root: 2,
+                targets: vec![0, 1],
+            }],
+        };
+        m
+    }
+
+    fn prov_admit(m: &Mock) -> Result<Admission, Declined> {
+        admit(m, &prov_program(false), &owners())
+    }
+
+    fn expect_load(d: Declined, reason: DeclineReason) {
+        assert_eq!(
+            d,
+            Declined {
+                scope: DeclineScope::LoadSticky,
+                reason
+            }
+        );
+    }
+
+    #[test]
+    fn admit_records_every_reached_weight_parent() {
+        let m = prov_mock();
+        let a = prov_admit(&m).expect("clean control");
+        let parent = |base, seq, slab| WeightParent {
+            base,
+            bytes: if base == TABLE {
+                TABLE_BYTES
+            } else {
+                SLAB_BYTES
+            },
+            kind: AllocationKind::Malloc,
+            role: AllocationRole::Weights,
+            seq,
+            slab,
+        };
+        // The direct read-only slab, the pointee parent only the table names, and the standalone table.
+        assert_eq!(
+            a.grant.weight_parents,
+            vec![
+                parent(SLAB1, 1, true),
+                parent(SLAB2, 2, true),
+                parent(TABLE, 3, false)
+            ]
+        );
+        // The same program with an empty inventory (no weight owners) reaches the read-only resources only.
+        let m = prov_mock();
+        m.inventory.borrow_mut().tables.clear();
+        let a = prov_admit(&m).expect("no table");
+        assert_eq!(a.grant.weight_parents.len(), 2);
+    }
+
+    #[test]
+    fn admit_declines_a_hazard_resource_on_a_weight_slab() {
+        // Control: the same shape reading the slab is admitted.
+        let m = prov_mock();
+        prov_admit(&m).expect("clean control");
+        let d = admit(&m, &prov_program(true), &owners()).expect_err("a writer on a slab");
+        expect_load(d, DeclineReason::HazardOnWeightSlab);
+        assert_eq!(m.planned.get(), 1, "only the control planned");
+        // A hazard that overlaps the slab by one byte only is refused too.
+        let m = prov_mock();
+        let mut p = prov_program(false);
+        p.resources[1] = Binding {
+            base: SLAB1 - 0x100,
+            bytes: 0x101,
+        };
+        expect_load(
+            admit(&m, &p, &owners()).expect_err("overlap by one byte"),
+            DeclineReason::HazardOnWeightSlab,
+        );
+    }
+
+    #[test]
+    fn admit_declines_a_weight_slab_that_is_not_sealed() {
+        for why in ["slab is open", "range is a reused hole", "slab is retired"] {
+            let m = prov_mock();
+            prov_admit(&m).expect("clean control");
+            m.inventory.borrow_mut().owners[1].parent = Err(why.into());
+            match prov_admit(&m).expect_err("refused") {
+                Declined {
+                    scope: DeclineScope::LoadSticky,
+                    reason: DeclineReason::WeightProvenance(e),
+                } => assert!(e.contains(why), "{e}"),
+                other => panic!("{other:?}"),
+            }
+        }
+        // A view that is not inside the slab it names.
+        let m = prov_mock();
+        m.inventory.borrow_mut().owners[0].len = SLAB_BYTES;
+        assert!(matches!(
+            prov_admit(&m).expect_err("outside"),
+            Declined {
+                reason: DeclineReason::WeightProvenance(_),
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn admit_declines_a_pointer_table_that_is_a_slab_view() {
+        let m = prov_mock();
+        prov_admit(&m).expect("clean control");
+        m.inventory.borrow_mut().owners[2].parent = Ok(Some((TABLE, TABLE_BYTES)));
+        assert!(matches!(
+            prov_admit(&m).expect_err("a slab-view table"),
+            Declined {
+                scope: DeclineScope::LoadSticky,
+                reason: DeclineReason::WeightProvenance(_)
+            }
+        ));
+    }
+
+    #[test]
+    fn admit_declines_a_target_parent_missing_from_the_registry() {
+        // Slab 2 is reached only through the table. Registry entry absent (the registry was off when the
+        // weights were uploaded): load-sticky.
+        let m = prov_mock();
+        prov_admit(&m).expect("clean control");
+        m.live.borrow_mut().retain(|a| a.base as u64 != SLAB2);
+        expect_load(
+            prov_admit(&m).expect_err("missing"),
+            DeclineReason::LedgerMissingEntry,
+        );
+        assert_eq!(m.planned.get(), 1, "only the control planned");
+    }
+
+    #[test]
+    fn admit_declines_a_target_parent_of_the_wrong_kind() {
+        for kind in [
+            AllocationKind::Signal,
+            AllocationKind::FineGrained,
+            AllocationKind::VmmChunk,
+        ] {
+            let m = prov_mock();
+            prov_admit(&m).expect("clean control");
+            m.live
+                .borrow_mut()
+                .iter_mut()
+                .find(|a| a.base as u64 == SLAB2)
+                .unwrap()
+                .kind = kind;
+            expect_load(
+                prov_admit(&m).expect_err("wrong kind"),
+                DeclineReason::LedgerWrongKind(kind),
+            );
+        }
+        // An entry shorter than the allocation the probe reports.
+        let m = prov_mock();
+        m.live
+            .borrow_mut()
+            .iter_mut()
+            .find(|a| a.base as u64 == SLAB2)
+            .unwrap()
+            .bytes = (SLAB_BYTES / 2) as usize;
+        expect_load(
+            prov_admit(&m).expect_err("short"),
+            DeclineReason::LedgerShortRange,
+        );
+    }
+
+    #[test]
+    fn grant_revalidates_after_an_unrelated_free_and_declines_a_freed_target_parent() {
+        let m = prov_mock();
+        let a = prov_admit(&m).expect("admitted");
+        let program = prov_program(false);
+        let (mut grant, mut attempted) = (a.grant.clone(), None);
+        // An unrelated free: the counter moved, no recorded parent changed. Revalidates and continues.
+        m.free.set(4);
+        revalidate_grant(&m, &program, &a.ledger, &mut grant, &mut attempted).expect("unrelated");
+        assert_eq!(grant.free_count, 4);
+        // The target parent that only the table names is freed.
+        m.free.set(5);
+        m.live.borrow_mut().retain(|e| e.base as u64 != SLAB2);
+        expect_load(
+            revalidate_grant(&m, &program, &a.ledger, &mut grant, &mut attempted)
+                .expect_err("freed target parent"),
+            DeclineReason::LedgerMissingEntry,
+        );
+        assert_eq!(grant.free_count, 4, "a declined grant is not renewed");
+        // The same base re-made: a newer generation.
+        let m = prov_mock();
+        let a = prov_admit(&m).expect("admitted");
+        let (mut grant, mut attempted) = (a.grant.clone(), None);
+        m.live
+            .borrow_mut()
+            .iter_mut()
+            .find(|e| e.base as u64 == SLAB2)
+            .unwrap()
+            .seq = 77;
+        m.free.set(4);
+        expect_load(
+            revalidate_grant(&m, &program, &a.ledger, &mut grant, &mut attempted)
+                .expect_err("re-made"),
+            DeclineReason::LedgerStaleGeneration,
+        );
+        // A slab that stopped being sealed (retired by a rolled-back load).
+        let m = prov_mock();
+        let a = prov_admit(&m).expect("admitted");
+        let (mut grant, mut attempted) = (a.grant.clone(), None);
+        m.inventory.borrow_mut().owners[1].parent = Err("slab is retired".into());
+        m.free.set(4);
+        assert!(matches!(
+            revalidate_grant(&m, &program, &a.ledger, &mut grant, &mut attempted)
+                .expect_err("retired"),
+            Declined {
+                reason: DeclineReason::WeightProvenance(_),
+                ..
+            }
+        ));
     }
 
     #[test]

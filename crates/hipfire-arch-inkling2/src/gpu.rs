@@ -2120,6 +2120,35 @@ fn xts_attach_awq(
     Ok(())
 }
 
+/// Upload one device pointer table (`n_experts` little-endian `u64`s) as an allocation of its own: an
+/// exact-size `hipMalloc`, never a weight-slab view and never a pool checkout. The owned decode program
+/// (`railgun_decode` / `owned_program`) binds a table through its whole probed allocation, and the registry then
+/// holds one `Malloc` entry per table; a view at any slab offset (offset zero included) would not be one.
+/// Costs nothing: a packed view is 4 KiB aligned and a `hipMalloc` of at most 1 MiB is charged in 4 KiB granules,
+/// so the 1,024-byte tables take the same 4 KiB either way. Every arch, every arm.
+fn upload_pointer_table(gpu: &Gpu, data: &[u8]) -> Result<GpuTensor, String> {
+    gpu.bind_thread()
+        .map_err(|e| format!("bind thread: {e:?}"))?;
+    let buf = gpu
+        .hip
+        .malloc(data.len())
+        .map_err(|e| format!("hipMalloc({}): {e:?}", data.len()))?;
+    if buf.is_slab_view() || buf.size() != data.len() {
+        let _ = gpu.hip.free(buf);
+        return Err("the pointer table allocation is not an exact-size hipMalloc".into());
+    }
+    if let Err(e) = gpu.hip.memcpy_htod(&buf, data) {
+        // A never-pooled allocation: `hip.free`, not `free_tensor`.
+        let _ = gpu.hip.free(buf);
+        return Err(format!("{e:?}"));
+    }
+    Ok(GpuTensor {
+        buf,
+        shape: vec![data.len()],
+        dtype: DType::Raw,
+    })
+}
+
 /// Upload one XTS layer's routed experts directly (qt44 gate_up `[2*inter, e]`,
 /// qt44 down `[e, phys]` row stride 680 B, NO repack) plus the per-expert F32
 /// AWQ vectors and the four device pointer tables, all held by `tx`.
@@ -2197,9 +2226,8 @@ fn xts_upload_layer(
     let dn_awq_ptrs = row_ptrs(dn_awq_base, 4 * phys);
     let mut table = |tx: &mut LoadTx, data: &[u8]| -> Result<usize, String> {
         let g = unsafe { &mut *tx.gpu };
-        let t = g
-            .upload_raw(data, &[data.len()])
-            .map_err(|e2| format!("inkling2: upload layer {il} pointer table: {e2:?}"))?;
+        let t = upload_pointer_table(g, data)
+            .map_err(|e2| format!("inkling2: upload layer {il} pointer table: {e2}"))?;
         *bytes += data.len() as u64;
         *tensors += 1;
         Ok(tx.hold_tensor(t))

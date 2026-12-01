@@ -14,7 +14,8 @@
 //! manifest  the ordered occurrence census must equal the approved one for the codec (symbol counts)
 //! author    `railgun::kernel::author`; every node must be PM4 or a Conditional this owner can witness
 //! bind      expert M1 gu / down (table @0, bound +68), situ rotate (@24, +80) and route prod (@16, +48; the 48
-//!           per-layer AWQ tables) are sealed from the live device and bound with `bind_sealed_table`
+//!           per-layer AWQ tables) are sealed from the loader's owners (the live read must equal them) and
+//!           bound with `bind_sealed_table`
 //! ```
 //!
 //! Lowering and the G4 attach are `crate::railgun_decode::prepare_owned`'s: this module returns the witnessed
@@ -26,6 +27,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use hip_bridge::{memory_effects, HipError};
+use hipfire_runtime::llama::WeightTensor;
 use railgun::kernel::{
     self as rk, Arg, KernelProgram, LaunchRecord, Lowering, NodeFacts, TableBound,
 };
@@ -38,7 +40,7 @@ use railgun::{Binding, ResourceId};
 use rdna_compute::owned_subst::{OwnedSubstSet, OwnedTables};
 use rdna_compute::plan_sink::{take_declared_words, PlanSink, PlannedOp};
 use rdna_compute::railgun_window::WindowCorpus;
-use rdna_compute::Gpu;
+use rdna_compute::{Gpu, GpuTensor};
 
 use crate::config::Inkling2Config;
 use crate::decode_step::{enqueue_decode_body, DecodeArena, DecodeStepPlan};
@@ -344,11 +346,13 @@ fn le32(image: &[u8], at: u32) -> Option<u32> {
 
 /// Facts check, author, seal + bind, witness. Refuses (never guesses) when a node lacks a tier-D receipt, a
 /// node is not PM4 after the witnesses (`HipDirect`, `Graph`, an unproven Unknown), or a sealed table cannot
-/// be sealed and bound; every Conditional must be discharged by the bind.
+/// be sealed and bound; every Conditional must be discharged by the bind. `expected` is the loader's own
+/// content of every pointer table ([`expected_tables`]).
 pub fn author_program(
     records: &[LaunchRecord],
     table: &CacheTable,
     dev: &dyn DeviceView,
+    expected: &BTreeMap<u64, ExpectedTable>,
 ) -> Result<Authored, String> {
     for (i, l) in records.iter().enumerate() {
         match &l.facts {
@@ -393,7 +397,7 @@ pub fn author_program(
     let mut discharged = Vec::new();
     let mut table_bases = Vec::new();
     if !sealed.is_empty() {
-        let (reg, witness, bases) = seal_and_bind(&program, &images, &grids, dev)?;
+        let (reg, witness, bases) = seal_and_bind(&program, &images, &grids, dev, expected)?;
         if witness.nodes().len() != sealed.len() {
             return Err(format!(
                 "the bind discharged {} of {} sealed nodes",
@@ -445,20 +449,343 @@ pub fn add_order_token(program: &mut KernelProgram, token: Binding) {
     }
 }
 
+/// Prefix of every refusal that is the load's condition, not one bucket's (the pointer tables or their targets
+/// are not what the loader owns): `decode_serve` turns it into a load-sticky decline.
+pub const WEIGHT_TABLES: &str = "weight tables";
+
+/// A loader-owned device interval a pointer-table entry names: an expert tensor, or one row of an AWQ matrix.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TableTarget {
+    pub start: u64,
+    pub len: u64,
+}
+
+/// The content of one pointer table rebuilt from the loader's owners (never from the device): entry `e` is
+/// the start of owner `e`, little-endian. This is what is sealed; the live read must equal it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ExpectedTable {
+    pub what: String,
+    /// The table's own allocation: a standalone exact-size `hipMalloc`, never a slab view.
+    pub table: Binding,
+    /// The owner each entry names, in entry order.
+    pub targets: Vec<TableTarget>,
+    pub bytes: Vec<u8>,
+}
+
+/// Bytes of one qt44 weight `[m, k]`: `m * (k / 256) * 136`.
+pub fn qt44_bytes(m: u64, k: u64) -> Option<u64> {
+    if k == 0 || k % 256 != 0 {
+        return None;
+    }
+    m.checked_mul(k / 256)?.checked_mul(136)
+}
+
+fn pointer_bytes(targets: &[TableTarget]) -> Vec<u8> {
+    targets.iter().flat_map(|t| t.start.to_le_bytes()).collect()
+}
+
+fn table_shape(what: &str, table: Binding, targets: &[TableTarget]) -> Result<(), String> {
+    if targets.is_empty() || table.bytes != 8 * targets.len() as u64 {
+        return Err(format!(
+            "{WEIGHT_TABLES}: {what}: the table holds {} bytes for {} entries",
+            table.bytes,
+            targets.len()
+        ));
+    }
+    Ok(())
+}
+
+/// The expected table of a per-expert qt44 table: every owner must be exactly `m * (k / 256) * 136` bytes (so
+/// the last vector load of a kernel that reads the whole tensor ends at the owner's end), non-null and 8-byte
+/// aligned.
+pub fn expert_table(
+    what: &str,
+    table: Binding,
+    owners: &[TableTarget],
+    m: u64,
+    k: u64,
+) -> Result<ExpectedTable, String> {
+    let want = qt44_bytes(m, k)
+        .ok_or_else(|| format!("{WEIGHT_TABLES}: {what}: [{m}, {k}] is not a qt44 shape"))?;
+    table_shape(what, table, owners)?;
+    for (e, o) in owners.iter().enumerate() {
+        if o.len != want {
+            return Err(format!(
+                "{WEIGHT_TABLES}: {what}: owner {e} is {} bytes, a qt44 [{m}, {k}] tensor is {want}",
+                o.len
+            ));
+        }
+        if o.start == 0 || o.start % 8 != 0 || o.start.checked_add(o.len).is_none() {
+            return Err(format!(
+                "{WEIGHT_TABLES}: {what}: owner {e} starts at {:#x}",
+                o.start
+            ));
+        }
+    }
+    Ok(ExpectedTable {
+        what: what.into(),
+        table,
+        targets: owners.to_vec(),
+        bytes: pointer_bytes(owners),
+    })
+}
+
+/// The expected table of an AWQ row table: entry `e` is `matrix.start + e * row_bytes`, and the `n` rows must
+/// tile the matrix exactly (`n * row_bytes == matrix.len`).
+pub fn awq_table(
+    what: &str,
+    table: Binding,
+    matrix: TableTarget,
+    n: u64,
+    row_bytes: u64,
+) -> Result<ExpectedTable, String> {
+    if n == 0 || row_bytes == 0 || n.checked_mul(row_bytes) != Some(matrix.len) {
+        return Err(format!(
+            "{WEIGHT_TABLES}: {what}: {n} rows of {row_bytes} bytes do not tile the {} byte matrix",
+            matrix.len
+        ));
+    }
+    if matrix.start == 0 || matrix.start % 8 != 0 || matrix.start.checked_add(matrix.len).is_none()
+    {
+        return Err(format!(
+            "{WEIGHT_TABLES}: {what}: the matrix starts at {:#x}",
+            matrix.start
+        ));
+    }
+    let rows: Vec<TableTarget> = (0..n)
+        .map(|e| TableTarget {
+            start: matrix.start + e * row_bytes,
+            len: row_bytes,
+        })
+        .collect();
+    table_shape(what, table, &rows)?;
+    Ok(ExpectedTable {
+        what: what.into(),
+        table,
+        bytes: pointer_bytes(&rows),
+        targets: rows,
+    })
+}
+
+/// The live table must equal the loader's expected bytes, entry for entry.
+pub fn check_table_bytes(what: &str, expected: &[u8], live: &[u8]) -> Result<(), String> {
+    if expected.len() != live.len() {
+        return Err(format!(
+            "{WEIGHT_TABLES}: {what}: read {} bytes, expected {}",
+            live.len(),
+            expected.len()
+        ));
+    }
+    let word = |c: &[u8]| u64::from_le_bytes(c.try_into().expect("8 bytes"));
+    if let Some(i) = expected
+        .chunks_exact(8)
+        .zip(live.chunks_exact(8))
+        .position(|(a, b)| a != b)
+    {
+        return Err(format!(
+            "{WEIGHT_TABLES}: {what}: entry {i} reads {:#x}, the loader's owner is {:#x}",
+            word(&live[8 * i..8 * i + 8]),
+            word(&expected[8 * i..8 * i + 8])
+        ));
+    }
+    Ok(())
+}
+
+fn weight_target(wt: &WeightTensor, m: u64, k: u64, what: &str) -> Result<TableTarget, String> {
+    if wt.m as u64 != m || wt.k as u64 != k {
+        return Err(format!(
+            "{WEIGHT_TABLES}: {what}: the tensor is [{}, {}], not [{m}, {k}]",
+            wt.m, wt.k
+        ));
+    }
+    Ok(TableTarget {
+        start: wt.buf.buf.as_ptr() as u64,
+        len: wt.buf.buf.size() as u64,
+    })
+}
+
+/// The standalone allocation of a pointer table; a slab view is refused (the program binds a table through its
+/// whole probed allocation, never a view at an offset, even offset zero).
+fn table_binding(t: &GpuTensor, what: &str) -> Result<Binding, String> {
+    if t.buf.is_slab_view() || !t.buf.is_hip_allocation() {
+        return Err(format!(
+            "{WEIGHT_TABLES}: {what}: the pointer table is not an allocation of its own"
+        ));
+    }
+    Ok(Binding {
+        base: t.buf.as_ptr() as u64,
+        bytes: t.buf.size() as u64,
+    })
+}
+
+/// One AWQ matrix `[n, k]` F32 and its row size.
+fn awq_matrix(t: &GpuTensor, n: u64, k: u64, what: &str) -> Result<(TableTarget, u64), String> {
+    let row_bytes = 4 * k;
+    if t.shape != [n as usize, k as usize] || t.buf.size() as u64 != n * row_bytes {
+        return Err(format!(
+            "{WEIGHT_TABLES}: {what}: the matrix is {:?} in {} bytes, not [{n}, {k}] F32",
+            t.shape,
+            t.buf.size()
+        ));
+    }
+    Ok((
+        TableTarget {
+            start: t.buf.as_ptr() as u64,
+            len: t.buf.size() as u64,
+        },
+        row_bytes,
+    ))
+}
+
+/// Every pointer table of the load rebuilt from the loader's owners, by the table's base: per layer the gate/up
+/// and down expert tables (`experts[e]` starts, owners exactly `M * (K/256) * 136` bytes) and the two AWQ row
+/// tables (`matrix.start + e * row_bytes`, rows tiling the matrix).
+pub fn expected_tables(
+    cfg: &Inkling2Config,
+    weights: &Inkling2GpuWeights,
+) -> Result<BTreeMap<u64, ExpectedTable>, String> {
+    let (e, inter2, n) = (
+        cfg.n_embd as u64,
+        2 * cfg.inter as u64,
+        cfg.n_experts as u64,
+    );
+    let (_, phys) = crate::weights::xts_down_dims(cfg);
+    let phys = phys as u64;
+    let mut out: BTreeMap<u64, ExpectedTable> = BTreeMap::new();
+    for (il, layer) in weights.layers.iter().enumerate() {
+        let Some(x) = &layer.xts else { continue };
+        if layer.experts.len() as u64 != n {
+            return Err(format!(
+                "{WEIGHT_TABLES}: layer {il}: {} experts, expected {n}",
+                layer.experts.len()
+            ));
+        }
+        let mut gu = Vec::with_capacity(layer.experts.len());
+        let mut dn = Vec::with_capacity(layer.experts.len());
+        for (ex, expert) in layer.experts.iter().enumerate() {
+            gu.push(weight_target(
+                &expert.gate_up,
+                inter2,
+                e,
+                &format!("layer {il} expert {ex} gate_up"),
+            )?);
+            dn.push(weight_target(
+                &expert.down,
+                e,
+                phys,
+                &format!("layer {il} expert {ex} down"),
+            )?);
+        }
+        let (gu_awq, gu_row) = awq_matrix(&x.gu_awq, n, e, &format!("layer {il} gate_up AWQ"))?;
+        let (dn_awq, dn_row) = awq_matrix(&x.down_awq, n, phys, &format!("layer {il} down AWQ"))?;
+        let tables = [
+            expert_table(
+                &format!("layer {il} gate_up pointers"),
+                table_binding(&x.gu_ptrs, &format!("layer {il} gate_up pointers"))?,
+                &gu,
+                inter2,
+                e,
+            )?,
+            expert_table(
+                &format!("layer {il} down pointers"),
+                table_binding(&x.down_ptrs, &format!("layer {il} down pointers"))?,
+                &dn,
+                e,
+                phys,
+            )?,
+            awq_table(
+                &format!("layer {il} gate_up AWQ pointers"),
+                table_binding(&x.gu_awq_ptrs, &format!("layer {il} gate_up AWQ pointers"))?,
+                gu_awq,
+                n,
+                gu_row,
+            )?,
+            awq_table(
+                &format!("layer {il} down AWQ pointers"),
+                table_binding(&x.down_awq_ptrs, &format!("layer {il} down AWQ pointers"))?,
+                dn_awq,
+                n,
+                dn_row,
+            )?,
+        ];
+        for t in tables {
+            let base = t.table.base;
+            if let Some(prev) = out.insert(base, t) {
+                return Err(format!(
+                    "{WEIGHT_TABLES}: {}: two tables at {base:#x}",
+                    prev.what
+                ));
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// Seal one table from the loader's expected bytes after the live read equals them. Every target is probed:
+/// its whole extent must lie in the probed allocation, which the seal registers as an immutable pointee.
+/// Nothing here reads a pointer from the device and trusts it.
+fn seal_expected_table(
+    registry: &SealedTableRegistry,
+    alloc: Binding,
+    entries: u32,
+    et: &ExpectedTable,
+    dev: &dyn DeviceView,
+) -> Result<(), String> {
+    if et.table != alloc {
+        return Err(format!(
+            "{WEIGHT_TABLES}: {}: the program's table is {:#x}+{}, the loader's {:#x}+{}",
+            et.what, alloc.base, alloc.bytes, et.table.base, et.table.bytes
+        ));
+    }
+    let need = entries as usize * 8;
+    if need == 0 || need > et.bytes.len() {
+        return Err(format!(
+            "{WEIGHT_TABLES}: {}: a launch reads {entries} entries of a {}-entry table",
+            et.what,
+            et.targets.len()
+        ));
+    }
+    let expected = &et.bytes[..need];
+    let live = dev.read(alloc, need)?;
+    check_table_bytes(&et.what, expected, &live)?;
+    let mut pointees: BTreeMap<u64, Binding> = BTreeMap::new();
+    for (i, t) in et.targets[..entries as usize].iter().enumerate() {
+        let b = dev.probe(t.start)?;
+        let end = t.start.checked_add(t.len);
+        let inside = t.start >= b.base
+            && end.is_some_and(|end| end <= b.base.saturating_add(b.bytes))
+            && t.len > 0;
+        if !inside {
+            return Err(format!(
+                "{WEIGHT_TABLES}: {}: entry {i} spans {:#x}+{}, outside its allocation {:#x}+{}",
+                et.what, t.start, t.len, b.base, b.bytes
+            ));
+        }
+        pointees.insert(b.base, b);
+    }
+    let list: Vec<Pointee> = pointees.values().map(|b| Pointee::immutable(*b)).collect();
+    registry
+        .seal_with(alloc, entries, expected, &list, 1, NullEntries::Refuse)
+        .map(|_| ())
+        .map_err(|e| format!("seal table {:#x}: {e}", alloc.base))
+}
+
 /// Seal every pointer table a certified `sealed_table` node reads and run the checked bind over the whole
 /// program (the Raon `seal_and_bind` pattern).
 ///
 /// * The table allocation and its entry count come from the program (the largest bound any launch carries); a
 ///   zero bound is vacuous. A table argument pointing into its allocation with a nonzero bound is refused.
-/// * Content is read from the live device; every entry is resolved to its allocation and registered as an
-///   immutable pointee. The owner asserts immutability (the entries point into loaded weights, which the load
-///   never writes) and the bind proves no node of the program writes any of them.
-/// * Null entries are sealed only when every use of the table has a proved null guard.
+/// * The table must be one the loader owns (`expected`, by base): its sealed content is the bytes rebuilt from
+///   the loader's owners, required to equal the bounded live read, entry for entry. Every target is registered
+///   as an immutable pointee (the loaded weights, which the load never writes); the bind proves no node of the
+///   program writes any of them, a weight-slab parent included (the pointee is the whole slab).
+/// * No entry is null: the expected bytes have none.
 fn seal_and_bind(
     program: &KernelProgram,
     images: &[Vec<u8>],
     grids: &[[u32; 3]],
     dev: &dyn DeviceView,
+    expected: &BTreeMap<u64, ExpectedTable>,
 ) -> Result<
     (
         SealedTableRegistry,
@@ -467,7 +794,7 @@ fn seal_and_bind(
     ),
     String,
 > {
-    let mut want: BTreeMap<u32, (u32, bool)> = BTreeMap::new();
+    let mut want: BTreeMap<u32, u32> = BTreeMap::new();
     for ni in program.sealed_table_nodes() {
         let node = &program.nodes[ni];
         let case = node
@@ -504,45 +831,24 @@ fn seal_and_bind(
                     tf.table_arg_offset
                 ));
             }
-            let e = want.entry(res.0).or_insert((0, true));
-            e.0 = e.0.max(bound);
-            e.1 &= tf.null_guarded;
+            let entries = want.entry(res.0).or_insert(0);
+            *entries = (*entries).max(bound);
         }
     }
     let registry = SealedTableRegistry::new();
     let mut bases = Vec::new();
-    for (res, (entries, null_ok)) in want {
+    for (res, entries) in want {
         let alloc = *program
             .resources
             .get(res as usize)
             .ok_or_else(|| format!("unknown table resource {res}"))?;
-        let bytes = dev.read(alloc, entries as usize * 8)?;
-        let mut pointees: BTreeMap<u64, Binding> = BTreeMap::new();
-        let mut nulls = 0usize;
-        for c in bytes.chunks_exact(8) {
-            let v = u64::from_le_bytes(c.try_into().expect("8 bytes"));
-            if v == 0 {
-                nulls += 1;
-                continue;
-            }
-            let b = dev.probe(v)?;
-            pointees.insert(b.base, b);
-        }
-        if nulls > 0 && !null_ok {
-            return Err(format!(
-                "table {:#x} holds {nulls} null entries but a node using it has no proved null guard",
-                alloc.base
-            ));
-        }
-        let list: Vec<Pointee> = pointees.values().map(|b| Pointee::immutable(*b)).collect();
-        let policy = if nulls > 0 {
-            NullEntries::Allow
-        } else {
-            NullEntries::Refuse
-        };
-        registry
-            .seal_with(alloc, entries, &bytes, &list, 1, policy)
-            .map_err(|e| format!("seal table {:#x}: {e}", alloc.base))?;
+        let et = expected.get(&alloc.base).ok_or_else(|| {
+            format!(
+                "{WEIGHT_TABLES}: table resource {:#x}+{} is not a pointer table the loader owns",
+                alloc.base, alloc.bytes
+            )
+        })?;
+        seal_expected_table(&registry, alloc, entries, et, dev)?;
         bases.push(alloc.base);
     }
     let allocations: Vec<AllocationIdentity> = program
@@ -601,7 +907,8 @@ pub fn build_program(
         view.probe(addr)
     })?;
     let table = CacheTable::for_arch("gfx1100").ok_or("no gfx1100 cache table")?;
-    let mut authored = author_program(&records, &table, &view)?;
+    let expected = expected_tables(cfg, weights)?;
+    let mut authored = author_program(&records, &table, &view, &expected)?;
     // Sequence the trace the way Redline does: one real device word every node reads and writes.
     let token = gpu
         .alloc_tensor(&[64], rdna_compute::DType::F32)
@@ -742,5 +1049,215 @@ mod tests {
                 }
             }
         }
+    }
+
+    // ----------------------------------------------- expected tables (change 4)
+
+    const TABLE: u64 = 0x7400_0000;
+    const SLAB: u64 = 0x7500_0000;
+    const SLAB_BYTES: u64 = 0x10_0000;
+    /// A qt44 `[16, 256]` tensor: `16 * 1 * 136`.
+    const TENSOR: u64 = 2176;
+
+    fn table_binding() -> Binding {
+        Binding {
+            base: TABLE,
+            bytes: 32,
+        }
+    }
+
+    fn owners() -> Vec<TableTarget> {
+        (0..4)
+            .map(|i| TableTarget {
+                start: SLAB + 0x1000 * (i + 1),
+                len: TENSOR,
+            })
+            .collect()
+    }
+
+    fn expert(owners: &[TableTarget]) -> Result<ExpectedTable, String> {
+        expert_table("layer 0 gate_up pointers", table_binding(), owners, 16, 256)
+    }
+
+    struct FakeDev {
+        content: Vec<u8>,
+        allocs: Vec<Binding>,
+    }
+
+    impl DeviceView for FakeDev {
+        fn probe(&self, addr: u64) -> Result<Binding, String> {
+            self.allocs
+                .iter()
+                .copied()
+                .find(|b| addr >= b.base && addr < b.base + b.bytes)
+                .ok_or_else(|| format!("no allocation at {addr:#x}"))
+        }
+        fn read(&self, allocation: Binding, len: usize) -> Result<Vec<u8>, String> {
+            if !self.allocs.contains(&allocation) {
+                return Err(format!("{:#x} is not an allocation", allocation.base));
+            }
+            self.content
+                .get(..len)
+                .map(<[u8]>::to_vec)
+                .ok_or_else(|| "short read".into())
+        }
+    }
+
+    fn dev(content: &[u8]) -> FakeDev {
+        FakeDev {
+            content: content.to_vec(),
+            allocs: vec![
+                table_binding(),
+                Binding {
+                    base: SLAB,
+                    bytes: SLAB_BYTES,
+                },
+            ],
+        }
+    }
+
+    fn sealed(entries: u32, d: &FakeDev) -> Result<usize, String> {
+        let et = expert(&owners())?;
+        let registry = SealedTableRegistry::new();
+        seal_expected_table(&registry, table_binding(), entries, &et, d)?;
+        Ok(registry.len())
+    }
+
+    #[test]
+    fn qt44_bytes_are_the_loader_shapes() {
+        // The M1 launchers' two shapes (Mini: n_embd 2304, inter 1152 padded to 1280).
+        assert_eq!(qt44_bytes(2 * 1152, 2304), Some(2_820_096));
+        assert_eq!(qt44_bytes(2304, 1280), Some(1_566_720));
+        assert_eq!(qt44_bytes(16, 256), Some(TENSOR));
+        assert_eq!(qt44_bytes(16, 255), None);
+        assert_eq!(qt44_bytes(16, 0), None);
+        assert_eq!(qt44_bytes(u64::MAX, 512), None);
+    }
+
+    #[test]
+    fn an_expert_table_is_the_owners_starts_and_needs_exact_lengths() {
+        let o = owners();
+        let et = expert(&o).expect("clean control");
+        let want: Vec<u8> = o.iter().flat_map(|t| t.start.to_le_bytes()).collect();
+        assert_eq!(et.bytes, want);
+        assert_eq!(et.targets, o);
+        // An owner one byte over, one byte under, null, or misaligned is refused.
+        let edits: [fn(&mut TableTarget); 4] = [
+            |t| t.len += 1,
+            |t| t.len -= 1,
+            |t| t.start = 0,
+            |t| t.start += 1,
+        ];
+        for (i, edit) in edits.iter().enumerate() {
+            let mut bad = o.clone();
+            edit(&mut bad[i]);
+            let e = expert(&bad).expect_err("off identity");
+            assert!(e.starts_with(WEIGHT_TABLES), "{e}");
+        }
+        // A table that does not hold one entry per owner.
+        let e = expert_table(
+            "t",
+            Binding {
+                base: TABLE,
+                bytes: 24,
+            },
+            &o,
+            16,
+            256,
+        )
+        .unwrap_err();
+        assert!(e.contains("24 bytes for 4 entries"), "{e}");
+        // A shape that is not qt44.
+        assert!(expert_table("t", table_binding(), &o, 16, 250).is_err());
+    }
+
+    #[test]
+    fn an_awq_table_tiles_its_matrix() {
+        let matrix = TableTarget {
+            start: SLAB + 0x2000,
+            len: 256,
+        };
+        let et = awq_table("gu awq", table_binding(), matrix, 4, 64).expect("clean control");
+        assert_eq!(
+            et.targets.iter().map(|t| t.start).collect::<Vec<_>>(),
+            [0x2000, 0x2040, 0x2080, 0x20c0].map(|o| SLAB + o)
+        );
+        assert!(et.targets.iter().all(|t| t.len == 64));
+        // `n_experts * row_bytes != matrix.len`, either way.
+        for (len, n, row) in [
+            (257u64, 4u64, 64u64),
+            (255, 4, 64),
+            (256, 4, 65),
+            (256, 0, 64),
+        ] {
+            let bad = TableTarget { len, ..matrix };
+            assert!(awq_table("gu awq", table_binding(), bad, n, row).is_err());
+        }
+    }
+
+    #[test]
+    fn a_table_entry_swapped_between_two_legal_experts_is_refused() {
+        let et = expert(&owners()).expect("expected");
+        // Control: the live read equals the loader's bytes.
+        check_table_bytes(&et.what, &et.bytes, &et.bytes).expect("clean control");
+        let mut live = et.bytes.clone();
+        let (a, b) = (live[8..16].to_vec(), live[16..24].to_vec());
+        live[8..16].copy_from_slice(&b);
+        live[16..24].copy_from_slice(&a);
+        let e = check_table_bytes(&et.what, &et.bytes, &live).expect_err("swapped");
+        assert!(e.starts_with(WEIGHT_TABLES) && e.contains("entry 1"), "{e}");
+        // Short and long reads are refused too.
+        assert!(check_table_bytes(&et.what, &et.bytes, &live[..24]).is_err());
+    }
+
+    #[test]
+    fn sealing_takes_the_loaders_bytes_after_the_live_read_equals_them() {
+        let et = expert(&owners()).expect("expected");
+        // Control: sealed, one table.
+        let d = dev(&et.bytes);
+        assert_eq!(sealed(4, &d), Ok(1));
+        // A bound below the table size seals the prefix only.
+        assert_eq!(sealed(2, &d), Ok(1));
+        // A swapped pair is refused, and nothing is sealed.
+        let mut live = et.bytes.clone();
+        let (a, b) = (live[0..8].to_vec(), live[24..32].to_vec());
+        live[0..8].copy_from_slice(&b);
+        live[24..32].copy_from_slice(&a);
+        let e = sealed(4, &dev(&live)).expect_err("swapped");
+        assert!(e.starts_with(WEIGHT_TABLES), "{e}");
+        // A target one tensor over: entry 2 names the next tensor's start instead of its own.
+        let mut live = et.bytes.clone();
+        live[16..24].copy_from_slice(&(owners()[2].start + TENSOR).to_le_bytes());
+        let e = sealed(4, &dev(&live)).expect_err("one tensor over");
+        assert!(e.contains("entry 2"), "{e}");
+        // The same table with a bound that stops before the bad entry reads only the good prefix.
+        assert_eq!(sealed(2, &dev(&live)), Ok(1));
+    }
+
+    #[test]
+    fn sealing_refuses_a_target_outside_its_allocation_and_a_foreign_table() {
+        let et = expert(&owners()).expect("expected");
+        // The probed allocation ends inside the last tensor.
+        let mut d = dev(&et.bytes);
+        d.allocs[1].bytes = 0x4000 + TENSOR - 1;
+        let e = sealed(4, &d).expect_err("outside");
+        assert!(e.contains("entry 3") && e.contains("outside"), "{e}");
+        // Ending exactly at the last tensor's end is legal.
+        d.allocs[1].bytes = 0x4000 + TENSOR;
+        assert_eq!(sealed(4, &d), Ok(1));
+        // The program's table is not the loader's table.
+        let registry = SealedTableRegistry::new();
+        let other = Binding {
+            base: TABLE,
+            bytes: 64,
+        };
+        let e =
+            seal_expected_table(&registry, other, 4, &et, &dev(&et.bytes)).expect_err("foreign");
+        assert!(e.starts_with(WEIGHT_TABLES), "{e}");
+        // A launch that reads more entries than the table holds.
+        let e = seal_expected_table(&registry, table_binding(), 5, &et, &dev(&et.bytes))
+            .expect_err("past");
+        assert!(e.contains("5 entries"), "{e}");
+        assert!(registry.is_empty());
     }
 }

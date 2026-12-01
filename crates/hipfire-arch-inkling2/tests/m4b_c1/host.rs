@@ -392,7 +392,16 @@ impl OwnedHost for LabHost<'_> {
     }
 
     fn revalidate(&mut self, program: &mut LabProgram) -> Result<(), Declined> {
-        revalidate(self.gpu, &mut program.admitted)
+        let (Some(gw), Some(gs)) = (
+            self.bundle.gpu_weights.as_ref(),
+            self.bundle.gpu_state.as_ref(),
+        ) else {
+            return Err(Declined {
+                scope: DeclineScope::LoadSticky,
+                reason: DeclineReason::Other("lab host: no gpu weights or state".into()),
+            });
+        };
+        revalidate(self.gpu, gw, gs, &mut program.admitted)
     }
 
     fn run(
