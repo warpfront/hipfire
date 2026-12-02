@@ -801,6 +801,12 @@ fn run_matrix_rig(
         let last = max_seq.min(8192) - 1;
         if s.1 == last {
             refusals(&mut b, &mut gpu, s.1);
+            if rig.halo {
+                // The out-of-order refusal is a stale-cursor plan error: it latches the owned route's session
+                // decline (the product's contract). A session reset lifts it; the ledger below then sees only
+                // the counted plan declines of the refused inputs.
+                reset(&mut b, &mut gpu);
+            }
         }
     }
     if rig.halo {
