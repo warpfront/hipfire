@@ -801,6 +801,7 @@ pub fn forward_rows_device(
     )
 }
 
+// The legacy batched Q8 route does not preserve the same arithmetic across short split widths.
 pub(crate) fn short_ar_prefill_limit(
     cfg: &Gemma4Config,
     weights: &Gemma4Weights,
@@ -809,6 +810,7 @@ pub(crate) fn short_ar_prefill_limit(
     width: usize,
 ) -> usize {
     if gpu.arch_caps.is_gfx1151()
+        && !gpu.flags.q8_batched_legacy
         && width == GEMMA4_FORWARD_BATCH_MAX
         && weights.grouped_moe_prefill
         && cfg.hidden_size_per_layer_input == 0
