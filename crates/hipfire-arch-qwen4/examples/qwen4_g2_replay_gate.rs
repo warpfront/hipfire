@@ -19,16 +19,16 @@
 //!    prepared plan (`ShadowBodyRoute::Plan`) and the recorded-HIP oracle
 //!    (`ShadowBodyRoute::HipOracle`) must each reproduce it byte for byte (logits,
 //!    GDN recurrent/conv, QSA K/V/index keys/partial/selected, PLE conv and hyper
-//!    feedback, lengths, position) at `--iterations` consecutive positions. Every
-//!    arm also proves it ran: plan arms by the controller's replay observation
-//!    (`count == iterations`, first/last position exact) and by launching fewer
-//!    HIP kernels than the recorded body; the oracle by launching at least the
-//!    recorded body.
+//!    feedback, lengths, position) at all `--iterations` consecutive positions.
+//!    The prefix before the model's first replay-eligible position is checked to
+//!    stay on HIP; plan replay counts and HIP-launch reduction are checked only
+//!    on the eligible suffix, as is the oracle's recorded-body launch count.
 //! 3. **Changed binding.** The bundle (weights, expert tables, forward scratch) is
 //!    freed and rebuilt on the same `Gpu` between capture and replay, so every
 //!    expert table id and pointer mapping the tape latched is gone. The prepared
-//!    plan is still `Ready`. A forward on the rebuilt bundle through the
-//!    production route, the plan and the oracle must each be refused by
+//!    plan is still `Ready`. The rebuilt bundle is primed through the prefix,
+//!    then a forward at the first eligible position through the production
+//!    route, the plan and the oracle must each be refused by
 //!    `ReplayController::validate_route_identities` (error `Qwen4 retained replay
 //!    refused: retained route identity ...`) before any retained submit: no
 //!    replay observed, no recorded body launched. The refusal poisons the route
@@ -713,13 +713,13 @@ struct ArmRun {
     snapshots: Vec<Snapshot>,
     /// HIP kernel launches of each decode forward.
     launched: Vec<u64>,
-    /// Retained replays the controller counted over the decode forwards.
     observed: ReplayObservation,
     state_after: ReplayState,
 }
 
 /// Reset, prime `context` tokens (a multi-row prefill, never a retained body),
 /// then `iterations` single-token forwards under `route`, snapshotting each.
+/// `prefix_len` forwards must leave the replay controller untouched.
 /// `route = None` is the production decision (arm / route / HIP by state).
 fn run_arm(
     gpu: &mut Gpu,
@@ -727,6 +727,7 @@ fn run_arm(
     route: Option<ShadowBodyRoute>,
     context: usize,
     iterations: usize,
+    prefix_len: usize,
 ) -> Result<ArmRun, String> {
     let vocab = bundle.config.vocab_size;
     bundle.reset(gpu).map_err(|e| format!("reset: {e}"))?;
@@ -736,11 +737,19 @@ fn run_arm(
         .map_err(|e| format!("logits alloc: {e}"))?;
     let outcome = (|| -> Result<ArmRun, String> {
         gpu.replay.set_shadow_body_route(route);
+        let state_before_prime = gpu.replay.state();
+        let recorded_before_prime = gpu.replay.recorded_launches().len();
+        gpu.replay.begin_replay_observation_window();
         bundle
             .forward_chunk_final(gpu, &prime_tokens(context), &logits, None)
             .map_err(|e| format!("prime: {e}"))?;
         gpu.hip.device_synchronize().map_err(|e| e.to_string())?;
-        gpu.replay.begin_replay_observation_window();
+        if gpu.replay.state() != state_before_prime
+            || gpu.replay.recorded_launches().len() != recorded_before_prime
+            || gpu.replay.replay_observation() != ReplayObservation::default()
+        {
+            return Err("prefill changed the retained tape or replayed it".into());
+        }
         let mut snapshots = Vec::with_capacity(iterations);
         let mut launches = Vec::with_capacity(iterations);
         for i in 0..iterations {
@@ -751,6 +760,16 @@ fn run_arm(
             launches.push(launched().saturating_sub(before));
             gpu.hip.device_synchronize().map_err(|e| e.to_string())?;
             snapshots.push(snapshot(gpu, bundle, &logits)?);
+            if i < prefix_len
+                && (gpu.replay.state() != state_before_prime
+                    || gpu.replay.recorded_launches().len() != recorded_before_prime
+                    || gpu.replay.replay_observation() != ReplayObservation::default())
+            {
+                return Err(format!(
+                    "decode at position {} did not bypass the tape",
+                    context + i
+                ));
+            }
         }
         Ok(ArmRun {
             snapshots,
@@ -772,6 +791,7 @@ fn plan_ready(gpu: &Gpu) -> bool {
 
 struct Capture {
     recorded: usize,
+    first_eligible_index: usize,
     arm: ArmRun,
 }
 
@@ -780,6 +800,7 @@ fn capture_phase(
     gpu: &mut Gpu,
     bundle: &mut Qwen4Bundle,
     context: usize,
+    first_eligible_index: usize,
     report: &mut serde_json::Map<String, Value>,
 ) -> Option<Capture> {
     let before = gpu.replay.state();
@@ -795,7 +816,14 @@ fn capture_phase(
         }),
         json!({"state": format!("{before:?}"), "transport": gpu.replay.transport_name()}),
     );
-    let arm = match run_arm(gpu, bundle, None, context, 1) {
+    let arm = match run_arm(
+        gpu,
+        bundle,
+        None,
+        context,
+        first_eligible_index + 1,
+        first_eligible_index,
+    ) {
         Ok(arm) => arm,
         Err(error) => {
             gate.error("capture_forward", error);
@@ -808,17 +836,20 @@ fn capture_phase(
     let identity = gpu.replay.prepared_route_identity();
     let identities = gpu.replay.route_identity_count();
     let recorded = gpu.replay.recorded_launches().len();
-    let hip_launches = arm.launched.first().copied().unwrap_or(0);
+    let hip_launches = arm.launched[first_eligible_index];
+    let no_replays = arm.observed == ReplayObservation::default();
 
     let closed = state == ReplayState::Ready && plan_ready(gpu);
     gate.push(
         "capture_executed",
         closed
+            && no_replays
             && recorded > 0
             && summary.launch_count == recorded
             && hip_launches >= recorded as u64,
         Some(
             u64::from(!closed)
+                + u64::from(!no_replays)
                 + u64::from(recorded == 0)
                 + u64::from(summary.launch_count != recorded)
                 + u64::from(hip_launches < recorded as u64),
@@ -831,6 +862,7 @@ fn capture_phase(
         }),
         json!({
             "state": format!("{state:?}"),
+            "bypassed_decode_forwards": first_eligible_index,
             "recorded_launches": recorded,
             "summary_launches": summary.launch_count,
             "unique_kernels": summary.unique_kernel_count,
@@ -910,13 +942,17 @@ fn capture_phase(
             "unique_kernels": summary.unique_kernel_count,
             "sequence_hash": format!("{:016x}", summary.sequence_hash),
             "route_identities": identities,
-            "position": context,
+            "position": context + first_eligible_index,
         }),
     );
     if !closed || recorded == 0 {
         return None;
     }
-    Some(Capture { recorded, arm })
+    Some(Capture {
+        recorded,
+        first_eligible_index,
+        arm,
+    })
 }
 
 // ── phase 2: positive ──────────────────────────────────────────────────
@@ -956,7 +992,17 @@ fn positive_phase(
     iterations: usize,
 ) {
     let recorded = capture.recorded as u64;
-    let hip = match run_arm(gpu, bundle, Some(ShadowBodyRoute::Hip), context, iterations) {
+    let first_eligible_index = capture.first_eligible_index;
+    let first_eligible_position = context + first_eligible_index;
+    let expected_replays = (iterations - first_eligible_index) as u64;
+    let hip = match run_arm(
+        gpu,
+        bundle,
+        Some(ShadowBodyRoute::Hip),
+        context,
+        iterations,
+        first_eligible_index,
+    ) {
         Ok(arm) => arm,
         Err(error) => {
             gate.error("hip_baseline", error);
@@ -974,15 +1020,23 @@ fn positive_phase(
         non_finite + silent,
         json!({"non_finite_values": non_finite, "all_zero_positions": silent}),
     );
-    let short = hip.launched.iter().filter(|&&n| n < recorded).count() as u64;
+    let short = hip
+        .launched
+        .iter()
+        .skip(first_eligible_index)
+        .filter(|&&n| n < recorded)
+        .count() as u64;
     gate.count(
         "hip_baseline_ran_recorded_body",
         short,
         json!({"recorded_launches": recorded, "launched_per_forward": hip.launched}),
     );
-    // The capture forward is an ordinary HIP forward at the same position
-    // from the same primed state: the first baseline row must equal it.
-    let capture_vs_hip = match (capture.arm.snapshots.first(), hip.snapshots.first()) {
+    // The capture snapshot and ordinary HIP baseline use the same decode id
+    // at the first eligible position from the same primed state.
+    let capture_vs_hip = match (
+        capture.arm.snapshots.get(first_eligible_index),
+        hip.snapshots.get(first_eligible_index),
+    ) {
         (Some(captured), Some(baseline)) => Some(compare(captured, baseline)),
         _ => None,
     };
@@ -1001,7 +1055,14 @@ fn positive_phase(
     for executor in [Executor::Production, Executor::Plan, Executor::HipOracle] {
         let name = executor.name();
         let ready_before = gpu.replay.state();
-        let arm = match run_arm(gpu, bundle, executor.route(), context, iterations) {
+        let arm = match run_arm(
+            gpu,
+            bundle,
+            executor.route(),
+            context,
+            iterations,
+            first_eligible_index,
+        ) {
             Ok(arm) => arm,
             Err(error) => {
                 gate.error(
@@ -1020,16 +1081,23 @@ fn positive_phase(
         let last = context + iterations - 1;
         let (executed_mismatch, evidence) = match executor {
             Executor::Production | Executor::Plan => {
-                let count_off = arm.observed.count.abs_diff(iterations as u64);
-                let first_off = u64::from(arm.observed.first_position != Some(context));
+                let count_off = arm.observed.count.abs_diff(expected_replays);
+                let first_off =
+                    u64::from(arm.observed.first_position != Some(first_eligible_position));
                 let last_off = u64::from(arm.observed.last_position != Some(last));
                 let failed = u64::from(arm.observed.failed);
-                let body_ran = arm.launched.iter().filter(|&&n| n >= recorded).count() as u64;
+                let body_ran = arm
+                    .launched
+                    .iter()
+                    .skip(first_eligible_index)
+                    .filter(|&&n| n >= recorded)
+                    .count() as u64;
                 (
                     count_off + first_off + last_off + failed + body_ran,
                     json!({
                         "observed_replays": arm.observed.count,
-                        "expected_replays": iterations,
+                        "expected_replays": expected_replays,
+                        "prefix_forwards": first_eligible_index,
                         "first_position": arm.observed.first_position,
                         "last_position": arm.observed.last_position,
                         "replay_failed": arm.observed.failed,
@@ -1039,10 +1107,17 @@ fn positive_phase(
                 )
             }
             Executor::HipOracle => {
-                let short = arm.launched.iter().filter(|&&n| n < recorded).count() as u64;
+                let short = arm
+                    .launched
+                    .iter()
+                    .skip(first_eligible_index)
+                    .filter(|&&n| n < recorded)
+                    .count() as u64;
+                let unexpected_replay = u64::from(arm.observed != ReplayObservation::default());
                 (
-                    short,
+                    short + unexpected_replay,
                     json!({
+                        "unexpected_replays": arm.observed.count,
                         "hip_launches_per_forward": arm.launched,
                         "recorded_launches": recorded,
                     }),
@@ -1196,8 +1271,9 @@ fn negative_phase(
             return;
         }
     };
+    let position = context + capture.first_eligible_index;
     if let Err(error) = bundle
-        .forward_chunk_final(gpu, &prime_tokens(context), &logits, None)
+        .forward_chunk_final(gpu, &prime_tokens(position), &logits, None)
         .map_err(|e| e.to_string())
         .and_then(|()| gpu.hip.device_synchronize().map_err(|e| e.to_string()))
     {
@@ -1353,6 +1429,18 @@ fn run(args: &Args) -> Result<(Value, bool), String> {
         }),
         json!({"host_mapped_tensors": facts.host_mapped_tensors, "vocab": facts.vocab}),
     );
+    let first_eligible_position = args.context.max(bundle.config.indexer_compress_ratio - 1);
+    let first_eligible_index = first_eligible_position - args.context;
+    if first_eligible_index >= args.iterations {
+        gate.error(
+            "replay_eligible_decode_available",
+            format!("increase --iterations to reach the first replay-eligible position {first_eligible_position}"),
+        );
+        if let Err(error) = bundle.free_gpu(&mut gpu) {
+            gate.error("ineligible_free_bundle", error.to_string());
+        }
+        return Ok((finish(&gate, &report, args, &arch, started), false));
+    }
 
     // The daemon's post-load default on a default route: Auto backend,
     // retained PM4 transport, state Armed, automatic lifecycle (the first
@@ -1376,7 +1464,14 @@ fn run(args: &Args) -> Result<(Value, bool), String> {
         return Ok((finish(&gate, &report, args, &arch, started), false));
     }
 
-    let capture = capture_phase(&mut gate, &mut gpu, &mut bundle, args.context, &mut report);
+    let capture = capture_phase(
+        &mut gate,
+        &mut gpu,
+        &mut bundle,
+        args.context,
+        first_eligible_index,
+        &mut report,
+    );
     let Some(capture) = capture else {
         gate.error(
             "positive_and_negative_phases",
