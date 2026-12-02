@@ -63,8 +63,25 @@ pub const PROGRAM_F16_GFX1201: &str = "inkling2-owned-decode-f16-gfx1201";
 /// The corpus program of the Q8_0-KV owned program of exact gfx1201 (lab).
 pub const PROGRAM_Q8_GFX1201: &str = "inkling2-owned-decode-q8-gfx1201";
 
-/// The corpus program of a load's KV codec on `arch`.
+/// The lab route-row A/B corpus programs (`HIPFIRE_LAB_INKLING2_ROUTE_ROW_FUSED=1`): the owned lists with
+/// the route-row pair replaced by the guarded fused node, exact gfx1100 and gfx1201.
+pub const PROGRAM_F16_FUSED_GFX1100: &str = "inkling2-owned-decode-f16-fused-gfx1100";
+pub const PROGRAM_Q8_FUSED_GFX1100: &str = "inkling2-owned-decode-q8-fused-gfx1100";
+pub const PROGRAM_F16_FUSED_GFX1201: &str = "inkling2-owned-decode-f16-fused-gfx1201";
+pub const PROGRAM_Q8_FUSED_GFX1201: &str = "inkling2-owned-decode-q8-fused-gfx1201";
+
+/// The corpus program of a load's KV codec on `arch`; under the lab fused route-row switch the fused list
+/// (its node set names the fused kernel the owned scope launches).
 pub fn program_id(arch: OwnedArch, kv_f16: bool) -> &'static str {
+    if rdna_compute::inkling2_fuse_row::route_row_fused_selected() {
+        match (arch, kv_f16) {
+            (OwnedArch::Gfx1100, true) => return PROGRAM_F16_FUSED_GFX1100,
+            (OwnedArch::Gfx1100, false) => return PROGRAM_Q8_FUSED_GFX1100,
+            (OwnedArch::Gfx1201, true) => return PROGRAM_F16_FUSED_GFX1201,
+            (OwnedArch::Gfx1201, false) => return PROGRAM_Q8_FUSED_GFX1201,
+            (OwnedArch::Gfx1151, _) => {}
+        }
+    }
     match (arch, kv_f16) {
         (OwnedArch::Gfx1100, true) => PROGRAM_F16,
         (OwnedArch::Gfx1100, false) => PROGRAM_Q8,
@@ -267,7 +284,11 @@ pub fn ensure_corpus(gpu: &mut Gpu, kv_f16: bool) -> Result<PathBuf, String> {
         &spec,
         binary.as_deref(),
         corpus_provision::TIMEOUT,
-        &mut || gpu.railgun_transport_digests().map(|_| ()),
+        &mut || {
+            gpu.inkling2_route_row_modules_for_corpus()
+                .map_err(|e| format!("route-row modules: {e:?}"))?;
+            gpu.railgun_transport_digests().map(|_| ())
+        },
     )
 }
 
