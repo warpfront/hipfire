@@ -801,6 +801,26 @@ pub fn forward_rows_device(
     )
 }
 
+pub(crate) fn short_ar_prefill_limit(
+    cfg: &Gemma4Config,
+    weights: &Gemma4Weights,
+    state: &Gemma4State,
+    gpu: &Gpu,
+    width: usize,
+) -> usize {
+    if gpu.arch_caps.is_gfx1151()
+        && width == GEMMA4_FORWARD_BATCH_MAX
+        && weights.grouped_moe_prefill
+        && cfg.hidden_size_per_layer_input == 0
+        && state.kv_sliding.quant_q8
+        && state.kv_full.quant_q8
+    {
+        (width - 1).min(cfg.sliding_window)
+    } else {
+        0
+    }
+}
+
 /// Run a final AR prefill within the first, incomplete default chunk on
 /// gfx1151. An admitted prefix must come from this same route, never decode.
 /// A refusal leaves the state untouched.
@@ -813,16 +833,11 @@ pub fn try_short_ar_prefill_device(
     start_pos: usize,
     width: usize,
 ) -> Result<bool, String> {
-    if !gpu.arch_caps.is_gfx1151()
-        || width != GEMMA4_FORWARD_BATCH_MAX
-        || !weights.grouped_moe_prefill
-        || cfg.hidden_size_per_layer_input != 0
-        || tokens.is_empty()
+    let limit = short_ar_prefill_limit(cfg, weights, state, gpu, width);
+    if tokens.is_empty()
         || !start_pos
             .checked_add(tokens.len())
-            .is_some_and(|end| end < width && end <= cfg.sliding_window)
-        || !state.kv_sliding.quant_q8
-        || !state.kv_full.quant_q8
+            .is_some_and(|end| end <= limit)
     {
         return Ok(false);
     }
