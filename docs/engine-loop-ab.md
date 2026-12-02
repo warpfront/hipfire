@@ -495,6 +495,9 @@ keep no records):
   committed previous turn, legacy cached]`). HIPF-598 head `a3a1f4354` passes
   it; its base `3f0594c3c` fails P~1, D~1, D1r, D~2, D2r and D3r (0 reused).
   P~2 tests snapshot reuse in this mode, not lane record survival.
+  For this mode, the batch fixture adds a system message to P and P~ so
+  their first prompts can supply a grid snapshot to the long follow-up.
+  If the route does not set `chat_system`, D and D~ keep their short prompts.
 - every retry (P1r, D1r, D2r, D3r, D4r) reuses at least its control (P~1, D~1,
   D~2, D~3, D~4): the abort lost nothing a twin without an abort kept. With the
   control's reuse it has the control's tokens and ids (identical prompts);
