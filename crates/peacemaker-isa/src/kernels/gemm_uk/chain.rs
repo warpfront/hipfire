@@ -38,23 +38,14 @@ macro_rules! iu8 {
         impl MmaKind<$target> for Iu8 {
             type Input = V<$width>;
             fn instruction(
-                _: Arch,
+                arch: Arch,
                 dst: V<8>,
                 a: Self::Input,
                 b: Self::Input,
                 seed: V<8>,
             ) -> Instruction {
-                Instruction::new(
-                    format!(
-                        "v_wmma_i32_16x16x16_iu8 {}, {}, {}, {} neg_lo:[1,1,0]",
-                        dst.reg(),
-                        a.reg(),
-                        b.reg(),
-                        seed.reg()
-                    ),
-                    vec![dst.reg()],
-                    vec![a.reg(), b.reg(), seed.reg()],
-                )
+                Wmma::iu8(arch, dst, a, b, Some(seed), true, true)
+                    .expect("IU8 chain target and fragment width must agree")
             }
         }
     };

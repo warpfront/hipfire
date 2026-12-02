@@ -1128,61 +1128,6 @@ pub fn emit_module_blend(
     Ok((emitted, text, proof))
 }
 
-/// `dst = tanhf(x)`, the OCML expansion of the hipcc object op for op. `t` three scratch VGPRs, `sm` an SGPR
-/// that receives the `|x| >= 0.625` lane mask, `sc` an SGPR holding `0xbbbac73d`. Both paths are computed in
-/// every lane and selected by the mask; uses VCC.
-fn tanh(b: &mut Builder, dst: u8, x: u8, t: u8, sm: u8, sc: u8) -> R {
-    let (t0, t1, t2, t3) = (t, t + 1, t + 2, t + 3);
-    let xa = format!("|v{x}|");
-    a(b, format!("v_cmp_ngt_f32_e64 s{sm}, 0x3f200000, {xa}"))?;
-    // exp path: 1 - 2 / (exp(2 |x|) + 1)
-    a(b, format!("v_add_f32_e64 v{t0}, {xa}, {xa}"))?;
-    a(b, format!("v_mul_f32_e32 v{t1}, 0x3fb8aa3b, v{t0}"))?;
-    a(b, format!("v_cmp_ngt_f32_e32 vcc_lo, 0xc2ce8ed0, v{t0}"))?;
-    a(b, format!("v_rndne_f32_e32 v{t2}, v{t1}"))?;
-    a(b, format!("v_fma_f32 v{t3}, 0x3fb8aa3b, v{t0}, -v{t1}"))?;
-    a(b, format!("v_sub_f32_e32 v{t1}, v{t1}, v{t2}"))?;
-    op(
-        b,
-        format!("v_fmamk_f32 v{t3}, v{t0}, 0x32a5705f, v{t3}"),
-        &[v(t3)],
-        &[v(t0), v(t3)],
-    )?;
-    a(b, format!("v_cvt_i32_f32_e32 v{t2}, v{t2}"))?;
-    a(b, format!("v_add_f32_e32 v{t1}, v{t1}, v{t3}"))?;
-    a(b, format!("v_exp_f32_e32 v{t1}, v{t1}"))?;
-    a(b, format!("v_ldexp_f32 v{t1}, v{t1}, v{t2}"))?;
-    a(b, format!("v_cndmask_b32_e32 v{t1}, 0, v{t1}, vcc_lo"))?;
-    a(b, format!("v_cmp_nlt_f32_e32 vcc_lo, 0x42b17218, v{t0}"))?;
-    a(
-        b,
-        format!("v_cndmask_b32_e32 v{t0}, 0x7f800000, v{t1}, vcc_lo"),
-    )?;
-    a(b, format!("v_add_f32_e32 v{t0}, 1.0, v{t0}"))?;
-    a(b, format!("v_rcp_f32_e32 v{t0}, v{t0}"))?;
-    a(b, format!("v_fma_f32 v{t0}, v{t0}, -2.0, 1.0"))?;
-    // polynomial path: |x| + x^3 * P(x^2)
-    a(b, format!("v_mul_f32_e32 v{t1}, v{x}, v{x}"))?;
-    op(
-        b,
-        format!("v_fmaak_f32 v{t2}, s{sc}, v{t1}, 0x3ca908c9"),
-        &[v(t2)],
-        &[s(sc), v(t1)],
-    )?;
-    for k in ["0xbd5c1c4e", "0x3e088382", "0xbeaaaa99"] {
-        op(
-            b,
-            format!("v_fmaak_f32 v{t2}, v{t1}, v{t2}, {k}"),
-            &[v(t2)],
-            &[v(t1), v(t2)],
-        )?;
-    }
-    a(b, format!("v_mul_f32_e64 v{t2}, {xa}, v{t2}"))?;
-    a(b, format!("v_fma_f32 v{t1}, v{t1}, v{t2}, {xa}"))?;
-    a(b, format!("v_cndmask_b32_e64 v{t0}, v{t1}, v{t0}, s{sm}"))?;
-    a(b, format!("v_bfi_b32 v{dst}, 0x7fffffff, v{t0}, v{x}"))
-}
-
 fn blend_kernel(b: &mut Builder, ids: [u8; 3]) -> R {
     let arch = b.spec.arch;
     let mut lab = Lab(0);
@@ -1350,8 +1295,8 @@ fn blend_kernel(b: &mut Builder, ids: [u8; 3]) -> R {
             &[v(x), v(BV_PT), s(B_LH)],
         )?;
     }
-    tanh(b, BV_TF, BV_F, BV_X0, B_MASK, B_C0)?;
-    tanh(b, BV_TA, BV_A, BV_X0, B_MASK, B_C0)?;
+    crate::libm::tanhf(b, BV_TF, BV_F, BV_X0, B_MASK, B_C0)?;
+    crate::libm::tanhf(b, BV_TA, BV_A, BV_X0, B_MASK, B_C0)?;
     // out = fma(ta, msg, fma(-cur, tf, cur))
     a(
         b,

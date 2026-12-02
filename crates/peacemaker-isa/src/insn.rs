@@ -291,6 +291,8 @@ impl Vbuffer {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Wmma {
     Iu4,
+    /// `v_wmma_i32_16x16x16_iu8` (independently signed or unsigned byte inputs).
+    Iu8,
     Fp8,
     /// `v_wmma_f32_16x16x16_f16` (F16 inputs, F32 accumulator and result).
     F16,
@@ -301,6 +303,8 @@ impl Wmma {
     pub fn mnemonic(self, arch: Arch) -> Result<&'static str, String> {
         match self {
             Self::Iu4 => Ok(arch.wmma_iu4()),
+            Self::Iu8 if arch.cdna().is_some() => Err("IU8 WMMA is RDNA only".into()),
+            Self::Iu8 => Ok("v_wmma_i32_16x16x16_iu8"),
             Self::F16 | Self::Bf16 if arch.cdna().is_some() => {
                 Err("dense F16/BF16 WMMA is RDNA only (CDNA uses MFMA)".into())
             }
@@ -332,6 +336,49 @@ impl Wmma {
             uses,
         )
     }
+    /// Wave32 16x16x16 IU8 WMMA with an I32 accumulator and result.
+    /// A/B occupy four VGPRs on gfx11 (replicated in the upper half-wave) and
+    /// two on gfx12 (K split across half-waves). `None` selects inline zero.
+    pub fn iu8<const N: u8>(
+        arch: Arch,
+        dst: V<8>,
+        a: V<N>,
+        b: V<N>,
+        acc: Option<V<8>>,
+        a_signed: bool,
+        b_signed: bool,
+    ) -> Result<Instruction, String> {
+        let opcode = Self::Iu8.mnemonic(arch)?;
+        let width = if arch.gfx12() { 2 } else { 4 };
+        if N != width {
+            return Err(format!(
+                "{opcode} on {}: A/B fragments are {width} VGPRs, got {N}",
+                arch.name()
+            ));
+        }
+        let uses = match acc {
+            Some(c) => vec![a.reg(), b.reg(), c.reg()],
+            None => vec![a.reg(), b.reg()],
+        };
+        let c = acc.map(V::reg);
+        let a_sign = u8::from(a_signed);
+        let b_sign = u8::from(b_signed);
+        let c: &dyn std::fmt::Display = match &c {
+            Some(reg) => reg,
+            None => &"0",
+        };
+        Ok(Instruction::new(
+            format!(
+                "{opcode} {}, {}, {}, {c} neg_lo:[{a_sign},{b_sign},0]",
+                dst.reg(),
+                a.reg(),
+                b.reg()
+            ),
+            vec![dst.reg()],
+            uses,
+        ))
+    }
+
     /// Dense 16x16x16 F16 or BF16 WMMA with an F32 accumulator and result,
     /// `dst = a * b + acc` (`acc = None` reads the inline constant 0). The A and B
     /// fragments are `N` VGPRs of packed 16-bit halves: 8 on gfx11 (every lane
