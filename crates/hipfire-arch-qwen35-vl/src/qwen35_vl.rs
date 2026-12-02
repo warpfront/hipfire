@@ -3106,33 +3106,33 @@ impl VisionTowerJob {
         let merged_w = grid_w / sms;
         let n_merged = merged_h * merged_w;
         let merge_dim = h * sms * sms;
-        let normed = gpu.alloc_tensor(&[n * h], DType::F32)?;
+        let merged_elems = n_merged * merge_dim;
+        if merged_elems != n * h {
+            return Err(HipError::new(
+                1,
+                "vision tower: patch grid does not tile the spatial merger",
+            ));
+        }
+        let merged_gpu = gpu.alloc_tensor(&[merged_elems], DType::F32)?;
         gpu.layernorm_batched(
             &x,
             &weights.merger_norm_w,
             &weights.merger_norm_b,
-            &normed,
+            &merged_gpu,
             n,
             h,
             config.norm_eps,
         )?;
         gpu.free_tensor(x)?;
-        let normed_data = gpu.download_f32(&normed)?;
-        gpu.free_tensor(normed)?;
 
-        // Patches are already grouped by spatial merge block.
-        let mut merged = vec![0.0f32; n_merged * merge_dim];
-        for my in 0..merged_h {
-            for mx in 0..merged_w {
-                let out_idx = my * merged_w + mx;
-                for sub in 0..(sms * sms) {
-                    let src = out_idx * (sms * sms) + sub;
-                    merged[out_idx * merge_dim + sub * h..out_idx * merge_dim + sub * h + h]
-                        .copy_from_slice(&normed_data[src * h..src * h + h]);
-                }
-            }
-        }
-        let merged_gpu = gpu.upload_f32(&merged, &[n_merged * merge_dim])?;
+        // CPU and VCN patch extraction already emit each merge block
+        // contiguously. The same flat allocation serves as [n, h] for
+        // LayerNorm and [n_merged, merge_dim] for the merger GEMM.
+        let merged_dump = if dump_dir.is_some() {
+            Some(gpu.download_f32(&merged_gpu)?)
+        } else {
+            None
+        };
         let m1 = weights.with_merger_w(&mut gpu, MergerFc::Fc1, |gpu, w| {
             let mut scratch = Scratch::new(gpu);
             let output = linear_f16(
@@ -3166,14 +3166,14 @@ impl VisionTowerJob {
         gpu.free_tensor(m1)?;
         let result = gpu.download_f32(&m2)?;
         gpu.free_tensor(m2)?;
-        if let Some(d) = dump_dir.as_deref() {
+        if let (Some(d), Some(merged)) = (dump_dir.as_deref(), merged_dump.as_deref()) {
             vl_dump_slice(
                 d,
                 "post_merger",
                 &result,
                 &[n_merged, config.out_hidden_size],
             );
-            vl_dump_slice(d, "merged_pre_mlp", &merged, &[n_merged, merge_dim]);
+            vl_dump_slice(d, "merged_pre_mlp", merged, &[n_merged, merge_dim]);
         }
         eprintln!(
             "  vision done: {} tokens × {} dims ({:.2}s)",
@@ -3316,8 +3316,8 @@ pub fn tower_activation_peak_bytes(config: &VisionConfig, n_patches: usize) -> u
         block + act + linear(n, h, h),
         block + act + linear(n, h, config.mlp_dim),
         block + fc1 + linear(n, config.mlp_dim, h),
-        // Merger epilogue: fc1 linear (merged upload live); fc2 linear (m1
-        // live).
+        // Merger epilogue: fc1 linear (merged LayerNorm output live);
+        // fc2 linear (m1 live).
         n_merged * merge_dim * F32 + linear(n_merged, merge_dim, merge_dim),
         n_merged * merge_dim * F32 + linear(n_merged, merge_dim, config.out_hidden_size),
     ]
