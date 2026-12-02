@@ -282,8 +282,8 @@ Flags may appear before or after the model. CLI help and the native typed schema
 | `--system <text>` | System prompt. |
 | `--image <path>` | Vision input (when the model supports it). |
 | `--vision <path>` | Vision-tower sidecar for this load; wins over the registry `vision` slot and `HIPFIRE_VISION_SIDECAR`. Skipped while `vision_mode=off`; required when `on`; used under the default `auto` and under `resident`. Also accepted by `serve` (where `serve -d` does not forward it to the detached child). |
-| `-j, --json` | Machine-readable output. |
-| `--no-stream` | Buffer full response. |
+| `-j, --json` | Machine-readable output. `content` is the answer alone (the served `message.content`), so a turn cut by `--max-tokens` while still thinking has empty `content` and `finish_reason` `length`. |
+| `--no-stream` | Buffer full response: the answer alone, like `--json` `content`. The default stream prints the model's reasoning and then its answer, in order, local or HTTP. |
 | `--stats` | Emit one statistics footer on stderr after successful generation (local or HTTP, streaming or `--no-stream`); generated stdout is unchanged. Suppressed with `--json` and on failed/aborted generation. |
 
 Resolution ladder for speculation: **CLI flag > env > per-model > global > registry card > built-in default**. On `run`, `--spec` replaces the selector the config and environment layers resolved (`hipfire config explain speculation.mode` prints the winning source).

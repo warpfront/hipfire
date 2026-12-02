@@ -2894,6 +2894,60 @@ fn rm_with_sidecar_pins(
     Ok(())
 }
 
+/// Stdout of a daemon-direct `hipfire run` turn.
+///
+/// A semantic-contract-v2 route (Inkling-2-Mini's message frames, the Qwen
+/// router) sends its thinking as `reasoning` events and only the answer as
+/// `token` events. The stream prints both, as `run_via_http` prints both SSE
+/// kinds; printing only `token` left a turn that spent its whole budget
+/// thinking with an empty stdout. `content` is the answer alone, as the served
+/// `message.content` (`--json`, `--no-stream`).
+struct RunStdout<W: Write> {
+    out: W,
+    stream: bool,
+    content: String,
+    /// The streamed line ended at `commit_ready`, before the commit is sent,
+    /// so later daemon stderr never lands on it.
+    line_ended: bool,
+}
+
+impl<W: Write> RunStdout<W> {
+    fn new(out: W, stream: bool) -> Self {
+        Self {
+            out,
+            stream,
+            content: String::new(),
+            line_ended: false,
+        }
+    }
+
+    fn on_event(&mut self, event: &serde_json::Value) -> std::io::Result<()> {
+        let text = event.get("text").and_then(serde_json::Value::as_str);
+        match (event.get("type").and_then(serde_json::Value::as_str), text) {
+            (Some("token"), Some(text)) => {
+                self.content.push_str(text);
+                self.print(text)?;
+            }
+            (Some("reasoning"), Some(text)) => self.print(text)?,
+            (Some("commit_ready"), _) if self.stream && !self.line_ended => {
+                writeln!(self.out)?;
+                self.out.flush()?;
+                self.line_ended = true;
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
+    fn print(&mut self, text: &str) -> std::io::Result<()> {
+        if self.stream {
+            self.out.write_all(text.as_bytes())?;
+            self.out.flush()?;
+        }
+        Ok(())
+    }
+}
+
 fn run_command(paths: &Paths, args: RunArgs) -> Result<()> {
     let loaded_registry = load_registry(&paths.registry);
     let registry = &loaded_registry.registry;
@@ -3190,13 +3244,9 @@ fn run_command(paths: &Paths, args: RunArgs) -> Result<()> {
         &supported_efforts,
     )?;
 
-    let mut content = String::new();
-    let stream = !args.no_stream && !args.json;
-    // End the streamed answer's line at `commit_ready`, before the commit is
-    // sent, so later daemon stderr never lands on the answer's line.
-    let mut line_ended = false;
+    let mut stdout = RunStdout::new(std::io::stdout(), !args.no_stream && !args.json);
     // Prefill progress redraws one stderr line, only on a terminal and never
-    // under `--json`; it is erased before the first token is written.
+    // under `--json`; it is erased before the first text is written.
     let mut prefill = prefill_progress::PrefillLine::new(
         !args.json && std::io::stderr().is_terminal(),
         Instant::now(),
@@ -3213,25 +3263,11 @@ fn run_command(paths: &Paths, args: RunArgs) -> Result<()> {
                     }
                 }
             }
-            Some("token") => {
+            Some("token" | "reasoning" | "commit_ready") => {
                 if let Some(erase) = prefill.clear() {
                     eprint!("{erase}");
                 }
-                if let Some(text) = event.get("text").and_then(serde_json::Value::as_str) {
-                    content.push_str(text);
-                    if stream {
-                        print!("{text}");
-                        std::io::stdout().flush()?;
-                    }
-                }
-            }
-            Some("commit_ready") if stream && !line_ended => {
-                if let Some(erase) = prefill.clear() {
-                    eprint!("{erase}");
-                }
-                println!();
-                std::io::stdout().flush()?;
-                line_ended = true;
+                stdout.on_event(event)?;
             }
             _ => {}
         }
@@ -3249,15 +3285,15 @@ fn run_command(paths: &Paths, args: RunArgs) -> Result<()> {
         println!(
             "{}",
             serde_json::to_string(&serde_json::json!({
-                "content": content,
+                "content": stdout.content,
                 "tokens": done.get("tokens").and_then(serde_json::Value::as_u64),
                 "tok_s": done.get("tok_s").and_then(serde_json::Value::as_f64),
                 "finish_reason": done.get("finish_reason"),
             }))?
         );
     } else if args.no_stream {
-        println!("{content}");
-    } else if !line_ended {
+        println!("{}", stdout.content);
+    } else if !stdout.line_ended {
         println!();
     }
     if args.stats && !args.json {
@@ -11382,6 +11418,59 @@ mod tests {
         assert!(err.to_string().contains("--format mq4 only"), "{err:#}");
         assert!(Cli::try_parse_from(["hipfire", "quantize", "m", "--tier", "bogus"]).is_err());
     }
+    /// Daemon events of one turn, `hipfire run` stdout fed through
+    /// [`RunStdout`] (streamed or not): (stdout, content).
+    fn run_stdout_of(events: &[serde_json::Value], stream: bool) -> (String, String) {
+        let mut stdout = RunStdout::new(Vec::new(), stream);
+        for event in events {
+            stdout.on_event(event).unwrap();
+        }
+        (String::from_utf8(stdout.out).unwrap(), stdout.content)
+    }
+
+    #[test]
+    fn run_prints_reasoning_events_and_keeps_content_the_answer() {
+        let reasoning = |text: &str| serde_json::json!({"type": "reasoning", "id": "run", "text": text, "attempt_id": 1});
+        let token = |text: &str| serde_json::json!({"type": "token", "id": "run", "text": text, "attempt_id": 1});
+        let gen_start = serde_json::json!({"type": "gen_start", "id": "run", "attempt_id": 1});
+        let commit_ready =
+            serde_json::json!({"type": "commit_ready", "id": "run", "attempt_id": 1});
+        // A semantic-v2 turn cut by its budget while still thinking (an
+        // Inkling-2-Mini `--temp 0` turn): only `reasoning` events. This
+        // printed an empty line before.
+        let thinking = [
+            gen_start.clone(),
+            reasoning("The user wants"),
+            reasoning(" a short poem."),
+            commit_ready.clone(),
+        ];
+        assert_eq!(
+            run_stdout_of(&thinking, true),
+            ("The user wants a short poem.\n".to_owned(), String::new())
+        );
+        // Thinking then an answer: the stream prints both, in order, as
+        // `run_via_http` prints both SSE kinds; content is the answer alone.
+        let answered = [
+            gen_start,
+            reasoning("Rain."),
+            token("Rain falls"),
+            token(" softly."),
+            commit_ready,
+        ];
+        assert_eq!(
+            run_stdout_of(&answered, true),
+            (
+                "Rain.Rain falls softly.\n".to_owned(),
+                "Rain falls softly.".to_owned()
+            )
+        );
+        // `--no-stream` / `--json` write nothing here and keep the answer.
+        assert_eq!(
+            run_stdout_of(&answered, false),
+            (String::new(), "Rain falls softly.".to_owned())
+        );
+    }
+
     #[test]
     fn run_stats_are_authoritative_and_missing_is_not_wall_rate() {
         assert_eq!(
