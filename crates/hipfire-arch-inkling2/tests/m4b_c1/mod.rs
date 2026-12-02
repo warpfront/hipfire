@@ -1050,10 +1050,19 @@ impl Cell {
                 (0, 0, 0, 0, 0),
                 "the p = cap refusal (to_r {to_r}) staged or launched something"
             );
+            // Exact gfx1151: the owned hook counts a failed step plan (`plan_declines`, and the token as a
+            // fallback) and sends it to the incumbent, which refuses it; the lab eager selector counts nothing.
+            let mut want = o0;
+            if self.halo && !to_r {
+                if let Some(w) = want.as_mut() {
+                    w.plan_declines += 1;
+                    w.fallback_tokens += 1;
+                }
+            }
             assert_eq!(
                 owned_stats(&self.b).map(|s| s.counters),
-                o0,
-                "the p = cap refusal moved the owned counters"
+                want,
+                "the p = cap refusal moved the owned counters (to_r {to_r})"
             );
             let p1 = serve_stats(&self.b).expect("serve").pm4;
             assert_eq!(
@@ -1311,9 +1320,12 @@ impl Cell {
         }
         // Every token of the cell took the owned route or the lab per-call R selector (which counts nothing):
         // the controller's fallback counter must be zero from the first step, the load's warm token included.
-        if c.fallback_tokens != 0 {
+        // On Halo the only fallbacks are the plan declines the p = cap refusal counts (one per refused owned
+        // step); every other fallback is a failure.
+        let allowed_fallback = if self.halo { c.plan_declines } else { 0 };
+        if c.fallback_tokens != allowed_fallback {
             problems.push(format!(
-                "fallback tokens {} (after the cold edge {}): want 0",
+                "fallback tokens {} (after the cold edge {}): want {allowed_fallback}",
                 c.fallback_tokens, base.fallback_tokens
             ));
         }
