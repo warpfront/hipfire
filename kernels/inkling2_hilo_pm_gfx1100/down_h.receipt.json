@@ -1,0 +1,757 @@
+{
+  "schema": "peacemaker-receipt",
+  "schema_version": 9,
+  "object_sha256": "5501a024fb3c07eb5fe9c1a883830ac247937708105a8d9ad394ed8cd0054efa",
+  "device_elf_sha256": "21d370bdb6e9f052f1e522b69ef9fc557e122266e5fa6922903c1bc201074354",
+  "arch": "gfx1100",
+  "strict": false,
+  "tier": "D",
+  "lifter": {
+    "name": "peacemaker-lift",
+    "crate_version": "0.4.6",
+    "git_sha": "a77f557ad9ad005f1ee507fa71061d6136ee0b34"
+  },
+  "certifier": {
+    "name": "railgun-cert",
+    "crate_version": "0.4.6",
+    "git_sha": "a77f557ad9ad005f1ee507fa71061d6136ee0b34"
+  },
+  "round_trip_proof_sha256": "e0c9bf5a298932beae47fabf485feea1d6fae67b2ec54add3c7285e041548f12",
+  "kernels": [
+    {
+      "symbol": "inkling2_hilo_down_h_pm_gfx1100",
+      "text_range": [
+        6656,
+        3796
+      ],
+      "text_sha256": "cc5f0ffc049274fd6cff6c4ba38340d1c9410101a876365b4aadbbfed139bc02",
+      "kd_sha256": "d9e5de750d43327c5648661ca17423242f281402e864a9af8f170d3eedc4de3c",
+      "metadata_sha256": "fdac50ec2b24431429633f425dc4b8f47af903139423e8369fc09181da58e6fe"
+    }
+  ],
+  "checks": [
+    {
+      "id": "roundtrip",
+      "status": "pass",
+      "detail": "1 kernels re-encode byte-identically; module re-emits identically"
+    },
+    {
+      "id": "railgun-a1",
+      "status": "proven",
+      "detail": "1/1 kernels Proven, 0 Conditional (witness required)"
+    },
+    {
+      "id": "g8-metadata-differential",
+      "status": "pass",
+      "detail": "source object-metadata"
+    }
+  ],
+  "obligations": [
+    "AddressArithmetic",
+    "InBoundsNoAlias"
+  ],
+  "railgun": {
+    "section_version": 3,
+    "analysis": "peacemaker_ir::passes::kernargs (A1/A3/A4)",
+    "assumptions": [
+      "AddressArithmetic: a pointer is never rebuilt by multiplication, shifting or bit-field extraction of a value loaded from memory",
+      "AllocationWide: every recognised pointer effect covers its whole allocation (A2 bounds are M0b)",
+      "SealedTable: a value loaded from a sealed table is only used as a whole 64-bit pointer base of reads that stay inside the pointee allocation the entry names (halves are never recombined across entries, an entry is never added to another pointer, and a read whose base may be an entry or an argument pointer reads whichever it names; a table whose certificate records `null_guarded` may hold null entries, every other table holds none; the loader keeps the table and every pointee immutable)"
+    ],
+    "kernels": [
+      {
+        "symbol": "inkling2_hilo_down_h_pm_gfx1100",
+        "status": "proven",
+        "unresolved": [],
+        "kernarg_size": 104,
+        "read_cache": "vmem_only",
+        "dynamic_kernarg_reads": false,
+        "taint_overflow": false,
+        "side": {
+          "kernarg_segment": 0,
+          "module_global": 0,
+          "abi_packet": 0,
+          "local_flat": 0,
+          "scratch": 0
+        },
+        "implicit": {
+          "hidden_loaded": [],
+          "hidden_grid": [],
+          "hidden_grid_live": [],
+          "loads_block_count": false,
+          "loads_group_size": false
+        },
+        "args": [
+          {
+            "offset": 0,
+            "size": 8,
+            "index": 0,
+            "name": "w0",
+            "value_kind": "global_buffer",
+            "role": "pointer",
+            "mode": "read",
+            "bound": "allocation_wide",
+            "classes": [
+              "vmem_load"
+            ],
+            "paths": [
+              "global"
+            ],
+            "cache_bits": [
+              "th=0 scope=0 glc=0 slc=0 dlc=0 nv=0"
+            ],
+            "accesses": 36,
+            "shared": true,
+            "read_cache": "vmem_only",
+            "sinks": [
+              "address_base"
+            ],
+            "loaded": true
+          },
+          {
+            "offset": 8,
+            "size": 8,
+            "index": 1,
+            "name": "w1",
+            "value_kind": "global_buffer",
+            "role": "pointer",
+            "mode": "read",
+            "bound": "allocation_wide",
+            "classes": [
+              "vmem_load"
+            ],
+            "paths": [
+              "global"
+            ],
+            "cache_bits": [
+              "th=0 scope=0 glc=0 slc=0 dlc=0 nv=0"
+            ],
+            "accesses": 36,
+            "shared": true,
+            "read_cache": "vmem_only",
+            "sinks": [
+              "address_base"
+            ],
+            "loaded": true
+          },
+          {
+            "offset": 16,
+            "size": 8,
+            "index": 2,
+            "name": "w2",
+            "value_kind": "global_buffer",
+            "role": "pointer",
+            "mode": "read",
+            "bound": "allocation_wide",
+            "classes": [
+              "vmem_load"
+            ],
+            "paths": [
+              "global"
+            ],
+            "cache_bits": [
+              "th=0 scope=0 glc=0 slc=0 dlc=0 nv=0"
+            ],
+            "accesses": 36,
+            "shared": true,
+            "read_cache": "vmem_only",
+            "sinks": [
+              "address_base"
+            ],
+            "loaded": true
+          },
+          {
+            "offset": 24,
+            "size": 8,
+            "index": 3,
+            "name": "w3",
+            "value_kind": "global_buffer",
+            "role": "pointer",
+            "mode": "read",
+            "bound": "allocation_wide",
+            "classes": [
+              "vmem_load"
+            ],
+            "paths": [
+              "global"
+            ],
+            "cache_bits": [
+              "th=0 scope=0 glc=0 slc=0 dlc=0 nv=0"
+            ],
+            "accesses": 36,
+            "shared": true,
+            "read_cache": "vmem_only",
+            "sinks": [
+              "address_base"
+            ],
+            "loaded": true
+          },
+          {
+            "offset": 32,
+            "size": 8,
+            "index": 4,
+            "name": "x0",
+            "value_kind": "global_buffer",
+            "role": "pointer",
+            "mode": "read",
+            "bound": "allocation_wide",
+            "classes": [
+              "vmem_load"
+            ],
+            "paths": [
+              "global"
+            ],
+            "cache_bits": [
+              "th=0 scope=0 glc=0 slc=0 dlc=0 nv=0"
+            ],
+            "accesses": 9,
+            "shared": true,
+            "read_cache": "vmem_only",
+            "sinks": [
+              "address_base"
+            ],
+            "loaded": true
+          },
+          {
+            "offset": 40,
+            "size": 8,
+            "index": 5,
+            "name": "x1",
+            "value_kind": "global_buffer",
+            "role": "pointer",
+            "mode": "read",
+            "bound": "allocation_wide",
+            "classes": [
+              "vmem_load"
+            ],
+            "paths": [
+              "global"
+            ],
+            "cache_bits": [
+              "th=0 scope=0 glc=0 slc=0 dlc=0 nv=0"
+            ],
+            "accesses": 9,
+            "shared": true,
+            "read_cache": "vmem_only",
+            "sinks": [
+              "address_base"
+            ],
+            "loaded": true
+          },
+          {
+            "offset": 48,
+            "size": 8,
+            "index": 6,
+            "name": "x2",
+            "value_kind": "global_buffer",
+            "role": "pointer",
+            "mode": "read",
+            "bound": "allocation_wide",
+            "classes": [
+              "vmem_load"
+            ],
+            "paths": [
+              "global"
+            ],
+            "cache_bits": [
+              "th=0 scope=0 glc=0 slc=0 dlc=0 nv=0"
+            ],
+            "accesses": 9,
+            "shared": true,
+            "read_cache": "vmem_only",
+            "sinks": [
+              "address_base"
+            ],
+            "loaded": true
+          },
+          {
+            "offset": 56,
+            "size": 8,
+            "index": 7,
+            "name": "x3",
+            "value_kind": "global_buffer",
+            "role": "pointer",
+            "mode": "read",
+            "bound": "allocation_wide",
+            "classes": [
+              "vmem_load"
+            ],
+            "paths": [
+              "global"
+            ],
+            "cache_bits": [
+              "th=0 scope=0 glc=0 slc=0 dlc=0 nv=0"
+            ],
+            "accesses": 9,
+            "shared": true,
+            "read_cache": "vmem_only",
+            "sinks": [
+              "address_base"
+            ],
+            "loaded": true
+          },
+          {
+            "offset": 64,
+            "size": 8,
+            "index": 8,
+            "name": "y0",
+            "value_kind": "global_buffer",
+            "role": "pointer",
+            "mode": "write",
+            "bound": "allocation_wide",
+            "classes": [
+              "vmem_store"
+            ],
+            "paths": [
+              "global"
+            ],
+            "cache_bits": [
+              "th=0 scope=0 glc=0 slc=0 dlc=0 nv=0"
+            ],
+            "accesses": 1,
+            "shared": true,
+            "read_cache": "not_read",
+            "sinks": [
+              "address_base"
+            ],
+            "loaded": true
+          },
+          {
+            "offset": 72,
+            "size": 8,
+            "index": 9,
+            "name": "y1",
+            "value_kind": "global_buffer",
+            "role": "pointer",
+            "mode": "write",
+            "bound": "allocation_wide",
+            "classes": [
+              "vmem_store"
+            ],
+            "paths": [
+              "global"
+            ],
+            "cache_bits": [
+              "th=0 scope=0 glc=0 slc=0 dlc=0 nv=0"
+            ],
+            "accesses": 1,
+            "shared": true,
+            "read_cache": "not_read",
+            "sinks": [
+              "address_base"
+            ],
+            "loaded": true
+          },
+          {
+            "offset": 80,
+            "size": 8,
+            "index": 10,
+            "name": "y2",
+            "value_kind": "global_buffer",
+            "role": "pointer",
+            "mode": "write",
+            "bound": "allocation_wide",
+            "classes": [
+              "vmem_store"
+            ],
+            "paths": [
+              "global"
+            ],
+            "cache_bits": [
+              "th=0 scope=0 glc=0 slc=0 dlc=0 nv=0"
+            ],
+            "accesses": 1,
+            "shared": true,
+            "read_cache": "not_read",
+            "sinks": [
+              "address_base"
+            ],
+            "loaded": true
+          },
+          {
+            "offset": 88,
+            "size": 8,
+            "index": 11,
+            "name": "y3",
+            "value_kind": "global_buffer",
+            "role": "pointer",
+            "mode": "write",
+            "bound": "allocation_wide",
+            "classes": [
+              "vmem_store"
+            ],
+            "paths": [
+              "global"
+            ],
+            "cache_bits": [
+              "th=0 scope=0 glc=0 slc=0 dlc=0 nv=0"
+            ],
+            "accesses": 1,
+            "shared": true,
+            "read_cache": "not_read",
+            "sinks": [
+              "address_base"
+            ],
+            "loaded": true
+          },
+          {
+            "offset": 96,
+            "size": 4,
+            "index": 12,
+            "name": "m",
+            "value_kind": "by_value",
+            "role": "integer",
+            "mode": null,
+            "bound": null,
+            "classes": [],
+            "paths": [],
+            "cache_bits": [],
+            "accesses": 0,
+            "shared": false,
+            "read_cache": "not_read",
+            "sinks": [
+              "guard"
+            ],
+            "loaded": true
+          },
+          {
+            "offset": 100,
+            "size": 4,
+            "index": 13,
+            "name": "k",
+            "value_kind": "by_value",
+            "role": "integer",
+            "mode": null,
+            "bound": null,
+            "classes": [],
+            "paths": [],
+            "cache_bits": [],
+            "accesses": 0,
+            "shared": false,
+            "read_cache": "not_read",
+            "sinks": [
+              "address_offset",
+              "loop_bound",
+              "guard",
+              "grid_term",
+              "lds_address"
+            ],
+            "loaded": true
+          }
+        ],
+        "dwords": [
+          {
+            "offset": 0,
+            "loaded": true,
+            "sinks": [
+              "address_base"
+            ]
+          },
+          {
+            "offset": 4,
+            "loaded": true,
+            "sinks": [
+              "address_base"
+            ]
+          },
+          {
+            "offset": 8,
+            "loaded": true,
+            "sinks": [
+              "address_base"
+            ]
+          },
+          {
+            "offset": 12,
+            "loaded": true,
+            "sinks": [
+              "address_base"
+            ]
+          },
+          {
+            "offset": 16,
+            "loaded": true,
+            "sinks": [
+              "address_base"
+            ]
+          },
+          {
+            "offset": 20,
+            "loaded": true,
+            "sinks": [
+              "address_base"
+            ]
+          },
+          {
+            "offset": 24,
+            "loaded": true,
+            "sinks": [
+              "address_base"
+            ]
+          },
+          {
+            "offset": 28,
+            "loaded": true,
+            "sinks": [
+              "address_base"
+            ]
+          },
+          {
+            "offset": 32,
+            "loaded": true,
+            "sinks": [
+              "address_base"
+            ]
+          },
+          {
+            "offset": 36,
+            "loaded": true,
+            "sinks": [
+              "address_base"
+            ]
+          },
+          {
+            "offset": 40,
+            "loaded": true,
+            "sinks": [
+              "address_base"
+            ]
+          },
+          {
+            "offset": 44,
+            "loaded": true,
+            "sinks": [
+              "address_base"
+            ]
+          },
+          {
+            "offset": 48,
+            "loaded": true,
+            "sinks": [
+              "address_base"
+            ]
+          },
+          {
+            "offset": 52,
+            "loaded": true,
+            "sinks": [
+              "address_base"
+            ]
+          },
+          {
+            "offset": 56,
+            "loaded": true,
+            "sinks": [
+              "address_base"
+            ]
+          },
+          {
+            "offset": 60,
+            "loaded": true,
+            "sinks": [
+              "address_base"
+            ]
+          },
+          {
+            "offset": 64,
+            "loaded": true,
+            "sinks": [
+              "address_base"
+            ]
+          },
+          {
+            "offset": 68,
+            "loaded": true,
+            "sinks": [
+              "address_base"
+            ]
+          },
+          {
+            "offset": 72,
+            "loaded": true,
+            "sinks": [
+              "address_base"
+            ]
+          },
+          {
+            "offset": 76,
+            "loaded": true,
+            "sinks": [
+              "address_base"
+            ]
+          },
+          {
+            "offset": 80,
+            "loaded": true,
+            "sinks": [
+              "address_base"
+            ]
+          },
+          {
+            "offset": 84,
+            "loaded": true,
+            "sinks": [
+              "address_base"
+            ]
+          },
+          {
+            "offset": 88,
+            "loaded": true,
+            "sinks": [
+              "address_base"
+            ]
+          },
+          {
+            "offset": 92,
+            "loaded": true,
+            "sinks": [
+              "address_base"
+            ]
+          },
+          {
+            "offset": 96,
+            "loaded": true,
+            "sinks": [
+              "guard"
+            ]
+          },
+          {
+            "offset": 100,
+            "loaded": true,
+            "sinks": [
+              "address_offset",
+              "loop_bound",
+              "guard",
+              "grid_term",
+              "lds_address"
+            ]
+          }
+        ],
+        "differential": {
+          "source": "object-metadata",
+          "status": "pass",
+          "args": [
+            {
+              "offset": 0,
+              "name": "w0",
+              "a1": "read",
+              "metadata": "read_only",
+              "explicit": true,
+              "status": "pass",
+              "reason": ""
+            },
+            {
+              "offset": 8,
+              "name": "w1",
+              "a1": "read",
+              "metadata": "read_only",
+              "explicit": true,
+              "status": "pass",
+              "reason": ""
+            },
+            {
+              "offset": 16,
+              "name": "w2",
+              "a1": "read",
+              "metadata": "read_only",
+              "explicit": true,
+              "status": "pass",
+              "reason": ""
+            },
+            {
+              "offset": 24,
+              "name": "w3",
+              "a1": "read",
+              "metadata": "read_only",
+              "explicit": true,
+              "status": "pass",
+              "reason": ""
+            },
+            {
+              "offset": 32,
+              "name": "x0",
+              "a1": "read",
+              "metadata": "read_only",
+              "explicit": true,
+              "status": "pass",
+              "reason": ""
+            },
+            {
+              "offset": 40,
+              "name": "x1",
+              "a1": "read",
+              "metadata": "read_only",
+              "explicit": true,
+              "status": "pass",
+              "reason": ""
+            },
+            {
+              "offset": 48,
+              "name": "x2",
+              "a1": "read",
+              "metadata": "read_only",
+              "explicit": true,
+              "status": "pass",
+              "reason": ""
+            },
+            {
+              "offset": 56,
+              "name": "x3",
+              "a1": "read",
+              "metadata": "read_only",
+              "explicit": true,
+              "status": "pass",
+              "reason": ""
+            },
+            {
+              "offset": 64,
+              "name": "y0",
+              "a1": "write",
+              "metadata": "write_only",
+              "explicit": true,
+              "status": "pass",
+              "reason": ""
+            },
+            {
+              "offset": 72,
+              "name": "y1",
+              "a1": "write",
+              "metadata": "write_only",
+              "explicit": true,
+              "status": "pass",
+              "reason": ""
+            },
+            {
+              "offset": 80,
+              "name": "y2",
+              "a1": "write",
+              "metadata": "write_only",
+              "explicit": true,
+              "status": "pass",
+              "reason": ""
+            },
+            {
+              "offset": 88,
+              "name": "y3",
+              "a1": "write",
+              "metadata": "write_only",
+              "explicit": true,
+              "status": "pass",
+              "reason": ""
+            }
+          ],
+          "radiowave_mutable_read_cache": null,
+          "guards": [],
+          "guarded": false
+        },
+        "pm_obligations": {},
+        "pm_analyze_error": null,
+        "unguarded_unresolved": [],
+        "guards": [],
+        "indexed_effects": [],
+        "required_witnesses": [],
+        "case_digest": ""
+      }
+    ]
+  }
+}

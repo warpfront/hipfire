@@ -3,8 +3,9 @@
 // hipfire — see LICENSE and NOTICE in the project root.
 
 //! M2 controller hi/lo hardware harness (PMRG-PLAN §4 M2): the price cells of the incumbent hipcc chain
-//! (`inkling2_gemm_hilo_f32_r1[_gfx11]` + `inkling2_control_up_blend_hilo[_gfx11]`, `rdna-compute/src/
-//! inkling2_hilo.rs`) against measured streaming floors over the same bytes.
+//! (`inkling2_gemm_hilo_h16_r1[_gfx11]` + `inkling2_control_up_blend_hilo[_gfx11]`, `rdna-compute/src/
+//! inkling2_hilo.rs`: the controller weights are the compact F16 backing) against measured streaming floors over
+//! the same bytes; the F32 `inkling2_gemm_hilo_f32_r1[_gfx11]` prices the sink / dynamic-tap cells.
 //!
 //! ```text
 //! HILO_ARCH=gfx1201 HILO_WORKDIR=<dir, not /tmp> HILO_OUT=<json> \
@@ -19,6 +20,12 @@
 //! the decode body where 48 visits stream 48 different controller weights), per-chain microseconds; the same
 //! cell is also timed as eager launches (host launch rate visible). Floors are streaming reads of the exact
 //! byte ranges the chain touches (one dispatch and two dependent dispatches) and an empty two-kernel chain.
+//!
+//! `oracle`: PM `down_h` / `blend` against hipcc `h16_r1` / the blend over F16 weights (generated as finite
+//! F16-representable F32 values, `-0`, subnormals and max-finite classes mixed in, then packed to F16 bits); hipcc's
+//! `h16_r1` against its own F32 `f32_r1` fed the widened weights (the compact format's bitwise claim); the F32 PM
+//! `down` twin against `f32_r1` (the dynamic conv taps). `HILO_PM_DOWN_CO` / `HILO_PM_DOWN_H_CO` / `HILO_PM_BLEND_CO`
+//! substitute pinned PM images for the in-process native assembly.
 
 use hip_bridge::{DeviceBuffer, Function, HipRuntime, KernargBlob, Stream};
 use peacemaker_isa::kernels::inkling2_hilo as pm;
@@ -260,6 +267,13 @@ fn sym_down(env: &Env) -> &'static str {
         "inkling2_gemm_hilo_f32_r1_gfx11"
     }
 }
+fn sym_down_h(env: &Env) -> &'static str {
+    if env.gfx12() {
+        "inkling2_gemm_hilo_h16_r1"
+    } else {
+        "inkling2_gemm_hilo_h16_r1_gfx11"
+    }
+}
 fn sym_blend(env: &Env) -> &'static str {
     if env.gfx12() {
         "inkling2_control_up_blend_hilo"
@@ -349,8 +363,8 @@ fn blend_blob(sets: [&[*const c_void]; 6], m: i32, k: i32, n: i32) -> Vec<u8> {
 }
 
 fn make_set(card: &Card, p: usize, rng: &mut Rng, fill: bool) -> Set {
-    let wb = DOWN_M * DOWN_K * 4;
-    let gb = UP_M * UP_K * 4;
+    let wb = DOWN_M * DOWN_K * 2;
+    let gb = UP_M * UP_K * 2;
     let mut w_off = vec![];
     let mut g_off = vec![];
     let mut f_off = vec![];
@@ -388,16 +402,16 @@ fn make_set(card: &Card, p: usize, rng: &mut Rng, fill: bool) -> Set {
     }
     let act = card.alloc(a);
     if fill {
-        // Weights ~ U(-s, s) with the controllers' magnitude (down: 1/sqrt(4608), up: 1/sqrt(64)).
+        // Weights ~ U(-s, s) with the controllers' magnitude (down: 1/sqrt(4608), up: 1/sqrt(64)), stored as F16.
         let mut buf = vec![0u8; o];
         for z in 0..p {
             let sd = 1.0 / (DOWN_K as f32).sqrt();
             let su = 1.0 / (UP_K as f32).sqrt();
             let v: Vec<f32> = (0..DOWN_M * DOWN_K).map(|_| rng.sym() * sd).collect();
-            buf[w_off[z]..w_off[z] + wb].copy_from_slice(&f32s_to_bytes(&v));
+            buf[w_off[z]..w_off[z] + wb].copy_from_slice(&f16s_to_bytes(&pack16(&v)));
             for off in [g_off[z], f_off[z]] {
                 let v: Vec<f32> = (0..UP_M * UP_K).map(|_| rng.sym() * su).collect();
-                buf[off..off + gb].copy_from_slice(&f32s_to_bytes(&v));
+                buf[off..off + gb].copy_from_slice(&f16s_to_bytes(&pack16(&v)));
             }
         }
         card.rt.memcpy_htod(&arena, &buf).expect("arena upload");
@@ -535,9 +549,12 @@ fn check_proj(card: &Card, s: &Set) {
 
 #[derive(Clone, Copy)]
 enum Step {
+    /// The controller down: `inkling2_gemm_hilo_h16_r1` over the compact F16 backing.
     Down,
+    /// The F32-weight projection `inkling2_gemm_hilo_f32_r1` (sinks, dynamic conv taps).
+    Down32,
     Blend,
-    /// The PM twins of `Down` / `Blend` (gfx11 only).
+    /// The PM twins of `Down` (`down_h`) / `Blend` (gfx11 only).
     PmDown,
     PmBlend,
     /// Streaming read of `arena[off .. off + len)` of the set.
@@ -550,6 +567,7 @@ enum Step {
 
 struct Kernels {
     down: Function,
+    down32: Function,
     blend: Function,
     empty: Function,
     rd: Function,
@@ -562,8 +580,12 @@ fn launch_step(card: &Card, k: &Kernels, s: &mut Set, step: Step, st: &Stream) {
     // SAFETY: every blob is the kernel's kernarg image over this set's live allocations.
     unsafe {
         match step {
-            Step::Down => card.rt.launch_kernel_blob(
-                &k.down,
+            Step::Down | Step::Down32 => card.rt.launch_kernel_blob(
+                if matches!(step, Step::Down32) {
+                    &k.down32
+                } else {
+                    &k.down
+                },
                 [s.dm.div_ceil(16) as u32, 1, s.p as u32],
                 [32, split_k(s.dk) as u32, 1],
                 red_bytes(split_k(s.dk), 8),
@@ -684,10 +706,10 @@ fn check_chain(card: &Card, s: &Set) {
     let arena = card.read(&s.arena, s.arena.size());
     let act = card.read(&s.act, s.act.size());
     for z in 0..s.p {
-        let w = bytes_to_f32s(&arena[s.w_off[z]..s.w_off[z] + DOWN_M * DOWN_K * 4]);
+        let w = bytes_f16_to_f32s(&arena[s.w_off[z]..s.w_off[z] + DOWN_M * DOWN_K * 2]);
         let x = bytes_to_f32s(&act[s.x_off[z]..s.x_off[z] + DOWN_K * 4]);
-        let gw = bytes_to_f32s(&arena[s.g_off[z]..s.g_off[z] + UP_M * UP_K * 4]);
-        let fw = bytes_to_f32s(&arena[s.f_off[z]..s.f_off[z] + UP_M * UP_K * 4]);
+        let gw = bytes_f16_to_f32s(&arena[s.g_off[z]..s.g_off[z] + UP_M * UP_K * 2]);
+        let fw = bytes_f16_to_f32s(&arena[s.f_off[z]..s.f_off[z] + UP_M * UP_K * 2]);
         let cur = bytes_to_f32s(&act[s.cur_off[z]..s.cur_off[z] + UP_M * 4]);
         let msg = bytes_to_f32s(&act[s.msg_off[z]..s.msg_off[z] + UP_M * 4]);
         let out = bytes_to_f32s(&act[s.out_off[z]..s.out_off[z] + UP_M * 4]);
@@ -727,10 +749,24 @@ fn open_card() -> Card {
     }
 }
 
-fn load_incumbent(card: &Card, env: &Env) -> (Function, Function) {
+/// The hipcc objects the PM twins are measured against: the F16-weight controller down, the blend over F16 gain /
+/// forget, and the F32-weight projection (sinks, dynamic taps, the F32 twin's reference).
+struct Incumbent {
+    down_h16: Function,
+    blend: Function,
+    down_f32: Function,
+}
+
+fn load_incumbent(card: &Card, env: &Env) -> Incumbent {
     let co = hipcc_hilo_co(env);
-    let mut f = card.load(co, &[sym_down(env), sym_blend(env)]).into_iter();
-    (f.next().unwrap(), f.next().unwrap())
+    let mut f = card
+        .load(co, &[sym_down_h(env), sym_blend(env), sym_down(env)])
+        .into_iter();
+    Incumbent {
+        down_h16: f.next().unwrap(),
+        blend: f.next().unwrap(),
+        down_f32: f.next().unwrap(),
+    }
 }
 
 fn load_floor(card: &Card, env: &Env) -> (Function, Function) {
@@ -748,13 +784,14 @@ fn stat(v: &[f64]) -> Value {
 fn price() {
     let env = Env::read();
     let card = open_card();
-    let (down, blend) = load_incumbent(&card, &env);
+    let inc = load_incumbent(&card, &env);
     let (empty, rd) = load_floor(&card, &env);
     let sink = card.alloc(256);
     let ks_down = split_k(DOWN_K) as u32;
     let k = Kernels {
-        down,
-        blend,
+        down: inc.down_h16,
+        down32: inc.down_f32,
+        blend: inc.blend,
         empty,
         rd,
         pm_down: None,
@@ -768,7 +805,8 @@ fn price() {
         "sets": env.sets,
         "reps": env.reps,
         "hipcc_co_sha256": format!("{:x}", Sha256::digest(hipcc_hilo_co(&env))),
-        "down_symbol": sym_down(&env),
+        "down_symbol": sym_down_h(&env),
+        "down32_symbol": sym_down(&env),
         "blend_symbol": sym_blend(&env),
         "down_grid_block_lds": [[DOWN_M.div_ceil(16), 1], [32, ks_down], red_bytes(ks_down as usize, 8)],
         "cells": {},
@@ -865,13 +903,13 @@ fn price() {
         let mut sets: Vec<Set> = (0..env.sets)
             .map(|i| make_proj_set(&card, m, k_dim, &mut rng, i == 0))
             .collect();
-        launch_step(&card, &k, &mut sets[0], Step::Down, &st);
+        launch_step(&card, &k, &mut sets[0], Step::Down32, &st);
         card.sync();
         check_proj(&card, &sets[0]);
         let db = sets[0].down_bytes;
         let mut cj = serde_json::Map::new();
         for (cell, steps) in [
-            ("down_only", vec![Step::Down]),
+            ("down_only", vec![Step::Down32]),
             ("floor_1dispatch", vec![Step::Read { off: 0, len: db }]),
             ("empty_1dispatch", vec![Step::Empty]),
         ] {
@@ -901,11 +939,16 @@ fn price() {
 // ───────────────────────── PM twins: load, guarded buffers, data kinds ─────────────────────────
 
 struct PmFns {
+    /// The F32-weight `down` twin (dynamic conv taps).
     down: Function,
+    /// The F16-weight `down_h` twin (controller down).
+    down_h: Function,
     blend: Function,
     down_sha: String,
+    down_h_sha: String,
     blend_sha: String,
     down_src: String,
+    down_h_src: String,
     blend_src: String,
 }
 
@@ -926,9 +969,14 @@ fn pm_image(var: &str, e: Result<Emitted, String>, arch: Arch) -> (Vec<u8>, Stri
 
 fn load_pm(card: &Card, env: &Env) -> PmFns {
     let (di, ds) = pm_image("HILO_PM_DOWN_CO", pm::emit_down(env.arch), env.arch);
+    let (hi, hs) = pm_image("HILO_PM_DOWN_H_CO", pm::emit_down_h(env.arch), env.arch);
     let (bi, bs) = pm_image("HILO_PM_BLEND_CO", pm::emit_blend(env.arch), env.arch);
     let down = card
         .load(&di, &[pm::symbol_down(env.arch).as_str()])
+        .pop()
+        .unwrap();
+    let down_h = card
+        .load(&hi, &[pm::symbol_down_h(env.arch).as_str()])
         .pop()
         .unwrap();
     let blend = card
@@ -937,10 +985,13 @@ fn load_pm(card: &Card, env: &Env) -> PmFns {
         .unwrap();
     PmFns {
         down,
+        down_h,
         blend,
         down_sha: format!("{:x}", Sha256::digest(&di)),
+        down_h_sha: format!("{:x}", Sha256::digest(&hi)),
         blend_sha: format!("{:x}", Sha256::digest(&bi)),
         down_src: ds,
+        down_h_src: hs,
         blend_src: bs,
     }
 }
@@ -1008,6 +1059,18 @@ fn gbuf_in(card: &Card, data: &[f32]) -> GBuf {
     GBuf {
         dev: card.upload(&h),
         n: data.len() * 4,
+    }
+}
+
+/// Input buffer of F16 weights between two guard blocks (the guard words are a NaN pattern in F32 and, read as
+/// halves, `0xFFC0` / `0x0001`: a NaN and a subnormal, so a kernel that consumed an out-of-extent weight diverges).
+fn gbuf_in16(card: &Card, data: &[u16]) -> GBuf {
+    let mut h = guard_bytes(IN_GUARD_WORD);
+    h.extend(f16s_to_bytes(data));
+    h.extend(guard_bytes(IN_GUARD_WORD));
+    GBuf {
+        dev: card.upload(&h),
+        n: data.len() * 2,
     }
 }
 
@@ -1133,6 +1196,155 @@ fn gen(kind: Kind, n: usize, rng: &mut Rng, scale_exp: i32) -> Vec<f32> {
             Kind::Ints => (rng.below(17) as i32 - 8) as f32,
         })
         .collect()
+}
+
+// ───────────────────────── F16 weights ─────────────────────────
+
+/// f32 -> f16 bits, round to nearest even, of a value that must be a finite half: overflow (`>= 65520`), `+-inf` map to
+/// `+-65504` (`0x7bff`) and NaN to `+0`, so every packed weight is finite (the controllers' loaded weights all are).
+fn f32_to_f16_finite(x: f32) -> u16 {
+    let b = x.to_bits();
+    let sign = ((b >> 16) & 0x8000) as u16;
+    let abs = b & 0x7fff_ffff;
+    if abs > 0x7f80_0000 {
+        return 0;
+    }
+    if abs >= 0x477f_e000 {
+        return sign | 0x7bff;
+    }
+    if abs <= 0x3300_0000 {
+        return sign; // <= 2^-25 rounds to zero (the tie goes to the even zero)
+    }
+    let e = (abs >> 23) as i32;
+    if e < 113 {
+        // f16 subnormal: units of 2^-24
+        let m = (abs & 0x7f_ffff) | 0x80_0000;
+        let s = (126 - e) as u32;
+        let (q, rem, half) = (m >> s, m & ((1 << s) - 1), 1u32 << (s - 1));
+        let r = if rem > half || (rem == half && q & 1 == 1) {
+            q + 1
+        } else {
+            q
+        };
+        return sign | r as u16;
+    }
+    let mant = abs & 0x7f_ffff;
+    let mut h = (((e - 112) as u32) << 10) | (mant >> 13);
+    let rem = mant & 0x1fff;
+    if rem > 0x1000 || (rem == 0x1000 && h & 1 == 1) {
+        h += 1;
+    }
+    sign | h as u16
+}
+
+/// Exact widening of a finite half.
+fn f16_to_f32(h: u16) -> f32 {
+    let s = ((h & 0x8000) as u32) << 16;
+    let e = ((h >> 10) & 0x1f) as u32;
+    let m = (h & 0x3ff) as u32;
+    if e == 0 {
+        let v = m as f32 * f32::from_bits(103 << 23); // m * 2^-24
+        if s != 0 {
+            -v
+        } else {
+            v
+        }
+    } else {
+        f32::from_bits(s | ((e + 112) << 23) | (m << 13))
+    }
+}
+
+fn pack16(v: &[f32]) -> Vec<u16> {
+    v.iter().map(|&x| f32_to_f16_finite(x)).collect()
+}
+
+/// The finite-half values of `v`, as exactly representable F32.
+fn round16(v: &[f32]) -> Vec<f32> {
+    v.iter()
+        .map(|&x| f16_to_f32(f32_to_f16_finite(x)))
+        .collect()
+}
+
+fn f16s_to_bytes(v: &[u16]) -> Vec<u8> {
+    v.iter().flat_map(|h| h.to_le_bytes()).collect()
+}
+
+fn bytes_f16_to_f32s(b: &[u8]) -> Vec<f32> {
+    b.chunks_exact(2)
+        .map(|c| f16_to_f32(u16::from_le_bytes(c.try_into().unwrap())))
+        .collect()
+}
+
+/// How the weights of an oracle case are generated.
+#[derive(Clone, Copy, Debug)]
+enum WMix {
+    /// The data kind, rounded to finite halves.
+    Plain,
+    /// The data kind with about one weight in eight replaced by a half class: `+-0`, the smallest / largest
+    /// subnormal, the smallest normal, `+-1`, `+-65504`.
+    Classes,
+    /// Uniform finite half bit patterns (every exponent, all subnormals).
+    Bits,
+}
+
+fn gen_w(kind: Kind, n: usize, rng: &mut Rng, scale_exp: i32, mix: WMix) -> Vec<f32> {
+    const CLASSES: [u16; 12] = [
+        0x8000, 0x0000, 0x0001, 0x8001, 0x03ff, 0x83ff, 0x0400, 0x8400, 0x3c00, 0xbc00, 0x7bff,
+        0xfbff,
+    ];
+    let base = gen(kind, n, rng, scale_exp);
+    base.iter()
+        .map(|&x| match mix {
+            WMix::Plain => f16_to_f32(f32_to_f16_finite(x)),
+            WMix::Classes => {
+                if rng.below(8) == 0 {
+                    f16_to_f32(CLASSES[rng.below(CLASSES.len() as u64) as usize])
+                } else {
+                    f16_to_f32(f32_to_f16_finite(x))
+                }
+            }
+            WMix::Bits => loop {
+                let h = rng.next_u64() as u16;
+                if (h >> 10) & 0x1f != 0x1f {
+                    break f16_to_f32(h);
+                }
+            },
+        })
+        .collect()
+}
+
+fn pick_mix(rng: &mut Rng) -> WMix {
+    match rng.below(3) {
+        0 => WMix::Plain,
+        1 => WMix::Classes,
+        _ => WMix::Bits,
+    }
+}
+
+/// Harness self-check (no card): the pack / widen pair is exact on every finite half and rounds like the hardware
+/// conversion at the edges.
+#[test]
+fn f16_helpers_are_exact() {
+    for h in 0..=u16::MAX {
+        if (h >> 10) & 0x1f == 0x1f {
+            continue;
+        }
+        assert_eq!(f32_to_f16_finite(f16_to_f32(h)), h, "half {h:#06x}");
+    }
+    assert_eq!(f32_to_f16_finite(65519.0), 0x7bff);
+    assert_eq!(f32_to_f16_finite(65520.0), 0x7bff, "overflow clamps to max finite");
+    assert_eq!(f32_to_f16_finite(f32::INFINITY), 0x7bff);
+    assert_eq!(f32_to_f16_finite(f32::NEG_INFINITY), 0xfbff);
+    assert_eq!(f32_to_f16_finite(f32::NAN), 0);
+    assert_eq!(f32_to_f16_finite(-0.0), 0x8000);
+    assert_eq!(f32_to_f16_finite(2.9802322e-8), 0x0000, "2^-25 ties to even");
+    assert_eq!(f32_to_f16_finite(3.0e-8), 0x0001);
+    assert_eq!(f32_to_f16_finite(6.1035156e-5), 0x0400);
+    assert_eq!(f32_to_f16_finite(1.0 + 1.0 / 2048.0), 0x3c00, "tie to even");
+    assert_eq!(f32_to_f16_finite(1.0 + 3.0 / 2048.0), 0x3c02, "tie to even (up)");
+    assert_eq!(f16_to_f32(0x0001), f32::from_bits(0x3380_0000));
+    assert_eq!(f16_to_f32(0x8001).to_bits(), 0xb380_0000);
+    assert_eq!(f16_to_f32(0x8000).to_bits(), 0x8000_0000);
 }
 
 // ───────────────────────── Oracle bookkeeping ─────────────────────────
@@ -1285,7 +1497,59 @@ fn run_down(
     )
 }
 
-fn down_cases(rng: &mut Rng, rounds: usize) -> Vec<DownCase> {
+struct DownHRun {
+    /// hipcc `h16_r1` over the F16 weights.
+    hip16: Vec<Vec<u8>>,
+    /// hipcc `f32_r1` over the widened (F32) weights.
+    hip32: Vec<Vec<u8>>,
+    /// The PM `down_h` twin over the F16 weights.
+    pm: Vec<Vec<u8>>,
+}
+
+/// Run hipcc `h16_r1`, hipcc `f32_r1` fed the widened weights and the PM `down_h` twin on identical inputs; returns
+/// the Y buffers of all three. The case weights are finite F16-representable F32 values: packing is exact.
+fn run_down_h(
+    card: &Card,
+    h16: &Function,
+    f32k: &Function,
+    pmf: &Function,
+    c: &DownCase,
+) -> DownHRun {
+    for d in &c.w {
+        assert!(
+            d.iter()
+                .zip(round16(d))
+                .all(|(a, b)| a.to_bits() == b.to_bits()),
+            "{}: weights are not finite F16-representable",
+            c.id
+        );
+    }
+    let w16: Vec<GBuf> = c.w.iter().map(|d| gbuf_in16(card, &pack16(d))).collect();
+    let w32: Vec<GBuf> = c.w.iter().map(|d| gbuf_in(card, d)).collect();
+    let xs: Vec<GBuf> = c.x.iter().map(|d| gbuf_in(card, d)).collect();
+    let outs = |card: &Card| -> Vec<GBuf> { (0..c.p).map(|_| gbuf_out(card, c.m)).collect() };
+    let (y16, y32, yp) = (outs(card), outs(card), outs(card));
+    let ptrs = |v: &Vec<GBuf>| -> Vec<*const c_void> { v.iter().map(|g| g.ptr()).collect() };
+    let (pw16, pw32, px) = (ptrs(&w16), ptrs(&w32), ptrs(&xs));
+    let (py16, py32, pyp) = (ptrs(&y16), ptrs(&y32), ptrs(&yp));
+    let ks = split_k(c.k) as u32;
+    let grid = [c.m.div_ceil(16) as u32, 1, c.p as u32];
+    let mut hb = down_blob(&pw16, &px, &py16, c.m as i32, c.k as i32, 1);
+    launch_blob(card, h16, grid, [32, ks, 1], red_bytes(ks as usize, 8), &mut hb);
+    let mut fb = down_blob(&pw32, &px, &py32, c.m as i32, c.k as i32, 1);
+    launch_blob(card, f32k, grid, [32, ks, 1], red_bytes(ks as usize, 8), &mut fb);
+    let mut pb = pm_down_blob(&pw16, &px, &pyp, c.m as i32, c.k as i32);
+    launch_blob(card, pmf, grid, [pm::DOWN_BLOCK, 1, 1], 0, &mut pb);
+    card.sync();
+    let read = |v: &Vec<GBuf>| -> Vec<Vec<u8>> { v.iter().map(|g| read_all(card, g)).collect() };
+    DownHRun {
+        hip16: read(&y16),
+        hip32: read(&y32),
+        pm: read(&yp),
+    }
+}
+
+fn down_cases(rng: &mut Rng, rounds: usize, f16w: bool) -> Vec<DownCase> {
     let mut out = vec![];
     let shapes: [(usize, usize); 8] = [
         (64, 4608),
@@ -1308,11 +1572,20 @@ fn down_cases(rng: &mut Rng, rounds: usize) -> Vec<DownCase> {
                     tag: &str| {
         let sw = rng.below(13) as i32 - 9;
         let sx = rng.below(13) as i32 - 4;
-        let w = (0..p).map(|_| gen(kw, m * k, rng, sw)).collect();
+        let mix = if f16w { Some(pick_mix(rng)) } else { None };
+        let w = (0..p)
+            .map(|_| match mix {
+                Some(mix) => gen_w(kw, m * k, rng, sw, mix),
+                None => gen(kw, m * k, rng, sw),
+            })
+            .collect();
         let x = (0..p).map(|_| gen(kx, k, rng, sx)).collect();
         n += 1;
         out.push(DownCase {
-            id: format!("down#{n} {tag} m{m} k{k} p{p} w:{kw:?} x:{kx:?}"),
+            id: format!(
+                "{}#{n} {tag} m{m} k{k} p{p} w:{kw:?} x:{kx:?}",
+                if f16w { "down_h" } else { "down" }
+            ),
             m,
             k,
             p,
@@ -1360,7 +1633,7 @@ fn down_cases(rng: &mut Rng, rounds: usize) -> Vec<DownCase> {
 }
 
 /// Domain negatives: the PM twin must return before any write (guards and poison untouched).
-fn down_negatives(card: &Card, pmf: &Function, rng: &mut Rng, t: &mut Tally) {
+fn down_negatives(card: &Card, pmf: &Function, rng: &mut Rng, t: &mut Tally, f16w: bool) {
     for (m, k) in [
         (24usize, 2304usize),
         (64, 1152),
@@ -1370,7 +1643,12 @@ fn down_negatives(card: &Card, pmf: &Function, rng: &mut Rng, t: &mut Tally) {
     ] {
         let w = gen(Kind::Normal, m * k, rng, -4);
         let x = gen(Kind::Normal, k, rng, 0);
-        let (gw, gx, gy) = (gbuf_in(card, &w), gbuf_in(card, &x), gbuf_out(card, m));
+        let gw = if f16w {
+            gbuf_in16(card, &pack16(&w))
+        } else {
+            gbuf_in(card, &w)
+        };
+        let (gx, gy) = (gbuf_in(card, &x), gbuf_out(card, m));
         let mut pb = pm_down_blob(&[gw.ptr()], &[gx.ptr()], &[gy.ptr()], m as i32, k as i32);
         launch_blob(
             card,
@@ -1414,8 +1692,8 @@ fn run_blend(
     pmf: &Function,
     c: &BlendCase,
 ) -> (Vec<Vec<u8>>, Vec<Vec<u8>>) {
-    let gw: Vec<GBuf> = c.g_w.iter().map(|d| gbuf_in(card, d)).collect();
-    let fw: Vec<GBuf> = c.f_w.iter().map(|d| gbuf_in(card, d)).collect();
+    let gw: Vec<GBuf> = c.g_w.iter().map(|d| gbuf_in16(card, &pack16(d))).collect();
+    let fw: Vec<GBuf> = c.f_w.iter().map(|d| gbuf_in16(card, &pack16(d))).collect();
     let gg: Vec<GBuf> = c.g.iter().map(|d| gbuf_in(card, d)).collect();
     let cu: Vec<GBuf> = c.cur.iter().map(|d| gbuf_in(card, d)).collect();
     let ms: Vec<GBuf> = c.msg.iter().map(|d| gbuf_in(card, d)).collect();
@@ -1478,14 +1756,22 @@ fn blend_cases(rng: &mut Rng, rounds: usize) -> Vec<BlendCase> {
         let mk = |kind: Kind, n: usize, e: i32, rng: &mut Rng| {
             (0..p).map(|_| gen(kind, n, rng, e)).collect::<Vec<_>>()
         };
-        let g_w = mk(kg, m * UP_K, sw, rng);
-        let f_w = mk(kg2, m * UP_K, sw, rng);
+        let mix = pick_mix(rng);
+        let mkw = |kind: Kind, n: usize, e: i32, rng: &mut Rng| {
+            (0..p)
+                .map(|_| gen_w(kind, n, rng, e, mix))
+                .collect::<Vec<_>>()
+        };
+        let g_w = mkw(kg, m * UP_K, sw, rng);
+        let f_w = mkw(kg2, m * UP_K, sw, rng);
         let g = mk(kx, UP_K, sx, rng);
         let cur = mk(kc, m, 0, rng);
         let msg = mk(kc, m, 0, rng);
         n += 1;
         out.push(BlendCase {
-            id: format!("blend#{n} {tag} m{m} p{p} gw:{kg:?} fw:{kg2:?} g:{kx:?} c:{kc:?}"),
+            id: format!(
+                "blend#{n} {tag} m{m} p{p} gw:{kg:?} fw:{kg2:?} g:{kx:?} c:{kc:?} wmix:{mix:?}"
+            ),
             m,
             p,
             g_w,
@@ -1561,7 +1847,7 @@ fn sweep_case(rng: &mut Rng, idx: u64, isolate_f: bool) -> BlendCase {
         let cs = sweep_values(rng, m, idx + z as u64);
         let mut w = vec![0.0f32; m * UP_K];
         for (r, &c) in cs.iter().enumerate() {
-            w[r * UP_K] = c;
+            w[r * UP_K] = f16_to_f32(f32_to_f16_finite(c)); // the weights are F16: the pre-activation is `c` as a finite half
         }
         let zero = vec![0.0f32; m * UP_K];
         if isolate_f {
@@ -1596,7 +1882,10 @@ fn blend_negatives(card: &Card, pmf: &Function, rng: &mut Rng, t: &mut Tally) {
     for (m, k) in [(24usize, 64usize), (2304, 32), (2304, 128)] {
         let w = gen(Kind::Normal, m * k, rng, -4);
         let g = gen(Kind::Normal, k, rng, 0);
-        let (a, b) = (gbuf_in(card, &w), gbuf_in(card, &w));
+        let (a, b) = (
+            gbuf_in16(card, &pack16(&w)),
+            gbuf_in16(card, &pack16(&w)),
+        );
         let (gg, cu, ms, o) = (
             gbuf_in(card, &g),
             gbuf_in(card, &vec![1.0; m]),
@@ -1665,7 +1954,7 @@ fn oracle() {
     let env = Env::read();
     assert!(!env.gfx12(), "the hi/lo twins are gfx11 only");
     let card = open_card();
-    let (hdown, hblend) = load_incumbent(&card, &env);
+    let inc = load_incumbent(&card, &env);
     let pmf = load_pm(&card, &env);
     let seed = std::env::var("HILO_SEED")
         .ok()
@@ -1673,27 +1962,30 @@ fn oracle() {
     let mut rng = Rng::new(seed);
     let allow_nan_payload = std::env::var("HILO_ALLOW_NAN_PAYLOAD").as_deref() == Ok("1");
     println!(
-        "HILO_ORACLE_SETUP arch {} seed {seed:#x} hipcc_co_sha256 {} pm_down_sha256 {} ({}) pm_blend_sha256 {} ({})",
+        "HILO_ORACLE_SETUP arch {} seed {seed:#x} hipcc_co_sha256 {} pm_down_sha256 {} ({}) pm_down_h_sha256 {} ({}) pm_blend_sha256 {} ({})",
         env.arch.name(),
         format!("{:x}", Sha256::digest(hipcc_hilo_co(&env))),
         pmf.down_sha,
         pmf.down_src,
+        pmf.down_h_sha,
+        pmf.down_h_src,
         pmf.blend_sha,
         pmf.blend_src
     );
+    // F32 `down` twin vs hipcc `f32_r1` (the dynamic conv taps).
     let mut td = Tally::default();
-    for c in down_cases(&mut rng, env_num("HILO_ROUNDS", 6)) {
-        let (h, p) = run_down(&card, &hdown, &pmf.down, &c);
+    for c in down_cases(&mut rng, env_num("HILO_ROUNDS", 6), false) {
+        let (h, p) = run_down(&card, &inc.down_f32, &pmf.down, &c);
         td.cases += 1;
         for z in 0..c.p {
             compare(&mut td, &format!("{} z{z}", c.id), &h[z], &p[z], c.m * 4);
         }
     }
-    down_negatives(&card, &pmf.down, &mut rng, &mut td);
+    down_negatives(&card, &pmf.down, &mut rng, &mut td, false);
     // Control: PM on different inputs must not reproduce hipcc's outputs of this case (the comparison is not vacuous).
     {
-        let c = &down_cases(&mut rng, 0)[0];
-        let (h, _) = run_down(&card, &hdown, &pmf.down, c);
+        let c = &down_cases(&mut rng, 0, false)[0];
+        let (h, _) = run_down(&card, &inc.down_f32, &pmf.down, c);
         let other = DownCase {
             id: "control".into(),
             m: c.m,
@@ -1705,7 +1997,7 @@ fn oracle() {
                 .collect(),
             x: c.x.clone(),
         };
-        let (_, p2) = run_down(&card, &hdown, &pmf.down, &other);
+        let (_, p2) = run_down(&card, &inc.down_f32, &pmf.down, &other);
         let same = (0..c.p).all(|z| h[z] == p2[z]);
         td.neg_checks += 1;
         if same {
@@ -1714,9 +2006,47 @@ fn oracle() {
                 .push("down control: changed inputs reproduced the reference".into());
         }
     }
+    // F16 `down_h` twin vs hipcc `h16_r1` (the controller down), and hipcc `h16_r1` vs hipcc `f32_r1` fed the widened
+    // weights (the compact format changes no bit of the F32 formulation).
+    let mut tdh = Tally::default();
+    let mut tdx = Tally::default();
+    for c in down_cases(&mut rng, env_num("HILO_ROUNDS", 6), true) {
+        let r = run_down_h(&card, &inc.down_h16, &inc.down_f32, &pmf.down_h, &c);
+        tdh.cases += 1;
+        tdx.cases += 1;
+        for z in 0..c.p {
+            let label = format!("{} z{z}", c.id);
+            compare(&mut tdh, &label, &r.hip16[z], &r.pm[z], c.m * 4);
+            compare(&mut tdx, &label, &r.hip16[z], &r.hip32[z], c.m * 4);
+        }
+    }
+    down_negatives(&card, &pmf.down_h, &mut rng, &mut tdh, true);
+    {
+        let c = &down_cases(&mut rng, 0, true)[0];
+        let r = run_down_h(&card, &inc.down_h16, &inc.down_f32, &pmf.down_h, c);
+        let other = DownCase {
+            id: "control".into(),
+            m: c.m,
+            k: c.k,
+            p: c.p,
+            w: c.w
+                .iter()
+                .map(|d| round16(&d.iter().map(|x| x * 1.5 + 0.125).collect::<Vec<f32>>()))
+                .collect(),
+            x: c.x.clone(),
+        };
+        let r2 = run_down_h(&card, &inc.down_h16, &inc.down_f32, &pmf.down_h, &other);
+        let same = (0..c.p).all(|z| r.hip16[z] == r2.pm[z]);
+        tdh.neg_checks += 1;
+        if same {
+            tdh.neg_fail += 1;
+            tdh.first
+                .push("down_h control: changed inputs reproduced the reference".into());
+        }
+    }
     let mut tb = Tally::default();
     for c in blend_cases(&mut rng, env_num("HILO_ROUNDS", 6)) {
-        let (h, p) = run_blend(&card, &hblend, &pmf.blend, &c);
+        let (h, p) = run_blend(&card, &inc.blend, &pmf.blend, &c);
         tb.cases += 1;
         for z in 0..c.p {
             compare(&mut tb, &format!("{} z{z}", c.id), &h[z], &p[z], c.m * 4);
@@ -1726,7 +2056,7 @@ fn oracle() {
     for i in 0..env_num("HILO_SWEEPS", 300) as u64 {
         for f in [false, true] {
             let c = sweep_case(&mut rng, i, f);
-            let (h, p) = run_blend(&card, &hblend, &pmf.blend, &c);
+            let (h, p) = run_blend(&card, &inc.blend, &pmf.blend, &c);
             ts.cases += 1;
             for z in 0..c.p {
                 compare(&mut ts, &format!("{} z{z}", c.id), &h[z], &p[z], c.m * 4);
@@ -1737,6 +2067,8 @@ fn oracle() {
     let mut all_ok = true;
     for (name, t) in [
         ("down", &mut td),
+        ("down_h", &mut tdh),
+        ("h16_vs_f32_widened", &mut tdx),
         ("blend", &mut tb),
         ("tanh_sweep", &mut ts),
     ] {
@@ -1756,8 +2088,11 @@ fn oracle() {
         "seed": seed,
         "hipcc_co_sha256": format!("{:x}", Sha256::digest(hipcc_hilo_co(&env))),
         "pm_down_sha256": pmf.down_sha,
+        "pm_down_h_sha256": pmf.down_h_sha,
         "pm_blend_sha256": pmf.blend_sha,
         "down": tally_json(&td),
+        "down_h": tally_json(&tdh),
+        "h16_vs_f32_widened": tally_json(&tdx),
         "blend": tally_json(&tb),
         "tanh_sweep": tally_json(&ts),
         "pass": all_ok,
@@ -1889,16 +2224,17 @@ fn time() {
     let env = Env::read();
     assert!(!env.gfx12(), "the hi/lo twins are gfx11 only");
     let card = open_card();
-    let (down, blend) = load_incumbent(&card, &env);
+    let inc = load_incumbent(&card, &env);
     let (empty, rd) = load_floor(&card, &env);
     let pmf = load_pm(&card, &env);
     let sink = card.alloc(256);
     let k = Kernels {
-        down,
-        blend,
+        down: inc.down_h16,
+        down32: inc.down_f32,
+        blend: inc.blend,
         empty,
         rd,
-        pm_down: Some(pmf.down),
+        pm_down: Some(pmf.down_h),
         pm_blend: Some(pmf.blend),
         sink,
     };
@@ -1909,7 +2245,7 @@ fn time() {
         "sets": env.sets,
         "reps": env.reps,
         "hipcc_co_sha256": format!("{:x}", Sha256::digest(hipcc_hilo_co(&env))),
-        "pm_down_sha256": pmf.down_sha,
+        "pm_down_h_sha256": pmf.down_h_sha,
         "pm_blend_sha256": pmf.blend_sha,
         "cells": {},
     });

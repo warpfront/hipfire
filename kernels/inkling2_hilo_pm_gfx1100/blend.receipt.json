@@ -1,32 +1,32 @@
 {
   "schema": "peacemaker-receipt",
   "schema_version": 9,
-  "object_sha256": "d40975bdc29ff96eb8d4fbd51c6804a79021185ba2d0bc765903db6c6b77ae3c",
-  "device_elf_sha256": "93fffc39a208894c34ea8f487c81d343bbab7384801e04bf1e459f5bedabe231",
+  "object_sha256": "e727fe87b1597bebf163e2098758876daa72fbf395bdc747797ea92ca799874d",
+  "device_elf_sha256": "896f44284bed0a71fee8b05c317a7515f3f88fad15484a7f7baffb7374b8c047",
   "arch": "gfx1100",
   "strict": false,
   "tier": "D",
   "lifter": {
     "name": "peacemaker-lift",
     "crate_version": "0.4.6",
-    "git_sha": "a49743867ff7847e9f84ba8eea21dba47b9bb4a6"
+    "git_sha": "a77f557ad9ad005f1ee507fa71061d6136ee0b34"
   },
   "certifier": {
     "name": "railgun-cert",
     "crate_version": "0.4.6",
-    "git_sha": "a49743867ff7847e9f84ba8eea21dba47b9bb4a6"
+    "git_sha": "a77f557ad9ad005f1ee507fa71061d6136ee0b34"
   },
-  "round_trip_proof_sha256": "f32e7a9e68149fa348f62470a57fcd85baab1785a53340e3612b0e8a36bfb799",
+  "round_trip_proof_sha256": "4f5cf21ea6642a0fe11dd0f54792f740387a9b43d31207f053572877f14f6322",
   "kernels": [
     {
       "symbol": "inkling2_hilo_blend_pm_gfx1100",
       "text_range": [
         7936,
-        6584
+        3292
       ],
-      "text_sha256": "b020a4be242de8f145ec0ed183a9d97a6e50d354b5d225a47a565b69fccf8df1",
-      "kd_sha256": "289da83934641a2f012bd80e134a6369cedd27c33ef99b00d94c23d7f10232a4",
-      "metadata_sha256": "b6278acba165d62aa48fd873b3527109297b56cf2a2ff488e079fcc5572cccb8"
+      "text_sha256": "06a856181f43a6488716db399f392f34219d7f8001b4a89c797f1c1f38cb2bd5",
+      "kd_sha256": "67ff4d7b3beebe01dd9692bc531f2d863a946d57172932d5a645e12593f0a5e9",
+      "metadata_sha256": "caf956c0d077fef26131325fe2af3554143f9caf49a314eb0431f7bb96326e80"
     }
   ],
   "checks": [
@@ -100,7 +100,7 @@
             "cache_bits": [
               "th=0 scope=0 glc=0 slc=0 dlc=0 nv=0"
             ],
-            "accesses": 16,
+            "accesses": 8,
             "shared": true,
             "read_cache": "vmem_only",
             "sinks": [
@@ -126,7 +126,7 @@
             "cache_bits": [
               "th=0 scope=0 glc=0 slc=0 dlc=0 nv=0"
             ],
-            "accesses": 16,
+            "accesses": 8,
             "shared": true,
             "read_cache": "vmem_only",
             "sinks": [
@@ -152,7 +152,7 @@
             "cache_bits": [
               "th=0 scope=0 glc=0 slc=0 dlc=0 nv=0"
             ],
-            "accesses": 16,
+            "accesses": 8,
             "shared": true,
             "read_cache": "vmem_only",
             "sinks": [
@@ -178,7 +178,7 @@
             "cache_bits": [
               "th=0 scope=0 glc=0 slc=0 dlc=0 nv=0"
             ],
-            "accesses": 16,
+            "accesses": 8,
             "shared": true,
             "read_cache": "vmem_only",
             "sinks": [
@@ -204,7 +204,7 @@
             "cache_bits": [
               "th=0 scope=0 glc=0 slc=0 dlc=0 nv=0"
             ],
-            "accesses": 16,
+            "accesses": 8,
             "shared": true,
             "read_cache": "vmem_only",
             "sinks": [
@@ -230,7 +230,7 @@
             "cache_bits": [
               "th=0 scope=0 glc=0 slc=0 dlc=0 nv=0"
             ],
-            "accesses": 16,
+            "accesses": 8,
             "shared": true,
             "read_cache": "vmem_only",
             "sinks": [
@@ -256,7 +256,7 @@
             "cache_bits": [
               "th=0 scope=0 glc=0 slc=0 dlc=0 nv=0"
             ],
-            "accesses": 16,
+            "accesses": 8,
             "shared": true,
             "read_cache": "vmem_only",
             "sinks": [
@@ -282,7 +282,7 @@
             "cache_bits": [
               "th=0 scope=0 glc=0 slc=0 dlc=0 nv=0"
             ],
-            "accesses": 16,
+            "accesses": 8,
             "shared": true,
             "read_cache": "vmem_only",
             "sinks": [

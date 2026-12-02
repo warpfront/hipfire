@@ -3,28 +3,33 @@
 // hipfire — see LICENSE and NOTICE in the project root.
 
 //! Builder-emitted (PeaceMaker) gfx1100 / gfx1151 twins of the Inkling-2 controller hi/lo chain
-//! (`crates/rdna-compute/src/inkling2_hilo.rs`): the one-row F32 projection
-//! `inkling2_gemm_hilo_f32_r1_gfx11` (controller down `[64, 4608]`) as
-//! `inkling2_hilo_down_pm_<arch>` and the controller tail `inkling2_control_up_blend_hilo_gfx11`
-//! (`[2304, 64]` gain / forget plus the blend epilogue) as `inkling2_hilo_blend_pm_<arch>`; each in its
-//! own single-symbol module of the same name. gfx1201 has no twin: the price table
-//! (`receipts/m2hilo/M2HILO.md`) kills it there.
+//! (`crates/rdna-compute/src/inkling2_hilo.rs`), in single-symbol modules named after the symbol:
+//!
+//! * `inkling2_hilo_down_pm_<arch>`: the one-row F32-weight projection `inkling2_gemm_hilo_f32_r1_gfx11` (the
+//!   dynamic conv taps `[32, 2304]`, which are not controllers and stay F32);
+//! * `inkling2_hilo_down_h_pm_<arch>`: the one-row F16-weight projection `inkling2_gemm_hilo_h16_r1_gfx11` (the
+//!   controller down `[64, 4608]`; the compact controller backing is F16 on disk and in VRAM);
+//! * `inkling2_hilo_blend_pm_<arch>`: the controller tail `inkling2_control_up_blend_hilo_gfx11` (F16 gain /
+//!   forget `[2304, 64]` plus the blend epilogue).
+//!
+//! gfx1201 has no twin: the price table (`receipts/m2hilo/M2HILO.md`) kills it there.
 //!
 //! ## Contract
 //!
-//! The observable operands are the hipcc kernels' (same tensors, same bits, F32 weights and activations,
-//! F32 outputs). The kernarg image is the twin's own flat explicit-pointer layout (the hipcc images carry
-//! by-value pointer arrays indexed at run time, which `railgun-cert` refuses): pointer set `i` of up to four
-//! problems at `32 i + 8 z`, the problem picked by `blockIdx.z` through a scalar select chain.
+//! The observable operands are the hipcc kernels' (same tensors, same bits, F32 activations and outputs; the
+//! weights are F32 for `down` and F16 `[M, K]` row-major for `down_h` / `blend`). The kernarg image is the
+//! twin's own flat explicit-pointer layout (the hipcc images carry by-value pointer arrays indexed at run time,
+//! which `railgun-cert` refuses): pointer set `i` of up to four problems at `32 i + 8 z`, the problem picked by
+//! `blockIdx.z` through a scalar select chain.
 //!
-//! * `down` (kernarg segment 104): `W[z]` @0, `X[z]` @32, `Y[z]` @64, `M` @96, `K` @100. One activation row
-//!   (`N == 1`): `Y[z][m] = sum_k W[z][m, k] X[z][k]` in the hi/lo F16 WMMA formulation. Grid
-//!   `[M / 16, 1, P]`, block 256 (eight waves, each owns one contiguous eighth of K and the wave-ordered
-//!   sum). Domain (outside it the whole workgroup returns before any write): `M % 16 == 0`, `K % 1152 == 0`,
+//! * `down` / `down_h` (kernarg segment 104): `W[z]` @0, `X[z]` @32, `Y[z]` @64, `M` @96, `K` @100. One
+//!   activation row (`N == 1`): `Y[z][m] = sum_k W[z][m, k] X[z][k]` in the hi/lo F16 WMMA formulation. Grid
+//!   `[M / 16, 1, P]`, block 256 (eight waves, each owns one contiguous eighth of K and the wave-ordered sum).
+//!   Domain (outside it the whole workgroup returns before any write): `M % 16 == 0`, `K % 1152 == 0`,
 //!   `2304 <= K <= 4608`, `blockIdx.x * 16 < M`, `gridDim.z <= 4`.
 //! * `blend` (segment 200): `G[z]` @0, `F[z]` @32, `g[z]` @64, `cur[z]` @96, `msg[z]` @128, `out[z]` @160, `M` @192,
-//!   `K` @196. `a = G g`, `f = F g` in the same formulation, `out = cur - tanh(f) cur + tanh(a) msg`. Grid
-//!   `[M / 16, 1, P]`, block 32. Domain: `K == 64`, `M % 16 == 0`, `blockIdx.x * 16 < M`.
+//!   `K` @196. `a = G g`, `f = F g` in the same formulation (`G`, `F` F16 `[M, 64]`), `out = cur - tanh(f) cur +
+//!   tanh(a) msg`. Grid `[M / 16, 1, P]`, block 32. Domain: `K == 64`, `M % 16 == 0`, `blockIdx.x * 16 < M`.
 //!
 //! **Domain gate.** The device kernels return before any write outside the domain (a silent no-op, e.g. the
 //! decode step's 48 sink-down launches at M=24). They are certified and unchanged; the fail-closed point is
@@ -34,7 +39,12 @@
 //!
 //! * split: `hi = f16(v)` (`v_cvt_f16_f32`, RNE), `lo = f16((v - hi) * 2048)` (`v_fma_mix_f32` exact
 //!   difference, `v_fma_mixlo/hi_f16` with the `-0.0` addend); operands are the K-ordered sixteen halves of a
-//!   16-wide step (dword `j` = elements `2j`, `2j + 1`), in both lane halves.
+//!   16-wide step (dword `j` = elements `2j`, `2j + 1`), in both lane halves. **F16 weights are not split**: a
+//!   half `h` widens exactly, so `hl_split(widen(h))` is `hi = h`, `lo = +0` for every finite half (including
+//!   `-0` and subnormals); the twins feed the loaded halves directly as `wh` (dword `j` = halves `2j`, `2j + 1`,
+//!   exactly the register contents the split's `hi` output has for F32 weights) and an eight-register block of
+//!   `+0` as `wl`. All three WMMAs per step are kept, in the F32 twins' order, so the result is bitwise the
+//!   F32 formulation's.
 //! * per step `cr = xh . wl; hh = xh . wh; cr = xl . wh` as `v_wmma_f32_16x16x16_f16` with x the A and w the B
 //!   operand (`A` rows past the first are copies of `x`: output row 0 does not depend on them), accumulators
 //!   chained from `+0` in ascending step order; the result is `fma(cr, 2^-11, hh)`.
@@ -48,8 +58,11 @@
 //!
 //! `down`: every wave streams its 36 (18) K steps as 64 bytes per lane per step through a nine-deep register
 //! ring (a step's four `global_load_b128` are reissued as soon as the step is split), x is split once per
-//! element into a per-wave LDS table and every WMMA reads it with `ds_load_b128`. `blend`: the whole 256-byte
-//! row of both weights and `cur` / `msg` are in flight at once, `g` is read through the scalar cache.
+//! element into a per-wave LDS table and every WMMA reads it with `ds_load_b128`. `down_h` streams 32 bytes per
+//! lane per step (two `global_load_b128`) through the same nine-deep ring of eight-register slots; a slot is the
+//! WMMA B operand itself, so it is refilled after the step's last WMMA. `blend`: the whole 128-byte row of both
+//! weights and `cur` / `msg` are in flight at once (eight `global_load_b128` per matrix), `g` is read through the
+//! scalar cache.
 use super::common::{lit, mem, op, s, smem, sop, sr, v, vr};
 use crate::insn::{Instruction, MemoryClass, Sop};
 use crate::lds::Transition;
@@ -95,9 +108,16 @@ pub fn module_down(arch: Arch) -> String {
 pub fn module_blend(arch: Arch) -> String {
     symbol_blend(arch)
 }
+pub fn symbol_down_h(arch: Arch) -> String {
+    format!("inkling2_hilo_down_h_pm_{}", arch.name())
+}
+pub fn module_down_h(arch: Arch) -> String {
+    symbol_down_h(arch)
+}
 /// Kernel ids of `peacemaker-isa emit --kernel`.
 pub const KERNEL_ID_DOWN: &str = "inkling2_hilo_down_pm";
 pub const KERNEL_ID_BLEND: &str = "inkling2_hilo_blend_pm";
+pub const KERNEL_ID_DOWN_H: &str = "inkling2_hilo_down_h_pm";
 
 fn check_arch(arch: Arch) -> R {
     if matches!(arch, Arch::Gfx1100 | Arch::Gfx1151) {
@@ -598,6 +618,7 @@ const S_LH: u8 = 61;
 const S_2048: u8 = 62;
 const S_NPM1: u8 = 63;
 const S_RA: u8 = 64; // wave * 64 (LDS reduction row)
+const S_S0W: u8 = 65; // F16 weights: wave K offset in bytes (s0 * 32)
 const S_END_DOWN: u8 = 72;
 
 // VGPRs
@@ -623,17 +644,55 @@ const V_SC0: u8 = 212; // scratch 212..215
 const V_DD: u8 = 216; // split_block scratch 216..231
 const V_END_DOWN: u8 = 232;
 
-fn ring_reg(slot: u8) -> u8 {
-    V_RING + 16 * slot
+/// Weight element format of a `down` kernel: the F32 twin (`emit_down`) and the compact F16 twin (`emit_down_h`)
+/// share one emitter that differs only in the weight operand.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum WFmt {
+    F32,
+    F16,
+}
+impl WFmt {
+    /// log2 of the element size in bytes.
+    fn elem_shift(self) -> u32 {
+        match self {
+            WFmt::F32 => 2,
+            WFmt::F16 => 1,
+        }
+    }
+    /// Weight bytes one lane streams per K step (sixteen elements).
+    fn step_bytes(self) -> u32 {
+        16 << self.elem_shift()
+    }
+    /// VGPRs of one ring slot (the raw weights of one step).
+    fn slot_regs(self) -> u8 {
+        (self.step_bytes() / 4) as u8
+    }
+}
+
+fn ring_reg(slot: u8, wf: WFmt) -> u8 {
+    V_RING + wf.slot_regs() * slot
 }
 
 pub fn emit_down(arch: Arch) -> Result<Emitted, String> {
+    emit_down_fmt(arch, WFmt::F32)
+}
+
+/// The F16-weight twin of [`emit_down`] (`inkling2_hilo_down_h_pm_<arch>`).
+pub fn emit_down_h(arch: Arch) -> Result<Emitted, String> {
+    emit_down_fmt(arch, WFmt::F16)
+}
+
+fn emit_down_fmt(arch: Arch, wf: WFmt) -> Result<Emitted, String> {
     check_arch(arch)?;
+    let (id, variant, symbol) = match wf {
+        WFmt::F32 => (KERNEL_ID_DOWN, "down", symbol_down(arch)),
+        WFmt::F16 => (KERNEL_ID_DOWN_H, "down_h", symbol_down_h(arch)),
+    };
     let kspec = spec(
         arch,
-        KERNEL_ID_DOWN,
-        "down",
-        symbol_down(arch),
+        id,
+        variant,
+        symbol,
         kernargs_down(),
         DOWN_BLOCK as u16,
         DOWN_LDS,
@@ -644,7 +703,7 @@ pub fn emit_down(arch: Arch) -> Result<Emitted, String> {
     b.enable_delay_alu();
     let xs = b.lds_slot("xs", 0, XS_BYTES)?;
     let red = b.lds_slot("red", RED_BASE, RED_BYTES)?;
-    down_kernel(&mut b, ids, xs, red)?;
+    down_kernel(&mut b, ids, xs, red, wf)?;
     b.finish()
 }
 
@@ -656,43 +715,67 @@ pub fn emit_module_down(
     Ok((emitted, text, proof))
 }
 
-/// One K step of a wave: x operands from the wave's LDS table, the weights split out of ring slot `slot`, the
-/// ring slot refilled for step `next` (when `Some`), then the three WMMAs.
-fn down_step(b: &mut Builder, xs: usize, u: u8, reload: bool) -> R {
-    let base = ring_reg(u);
+pub fn emit_module_down_h(
+    arch: Arch,
+) -> Result<(Vec<Emitted>, String, super::iu4_gemm::ModuleProof), String> {
+    let emitted = vec![emit_down_h(arch)?];
+    let (text, proof) = super::iu4_gemm::module(&emitted, &module_down_h(arch))?;
+    Ok((emitted, text, proof))
+}
+
+/// One K step of a wave: x operands from the wave's LDS table, then the three WMMAs and the ring slot refill for
+/// step `u + RING` (when `reload`). F32 weights are split out of the ring slot into `wh` / `wl` first and the slot
+/// is refilled before the WMMAs; F16 weights are the WMMA B operand in place (`wh` = the slot, `wl` = the
+/// resident `+0` block), so the refill follows the last WMMA that reads the slot.
+fn down_step(b: &mut Builder, xs: usize, u: u8, reload: bool, wf: WFmt) -> R {
+    let base = ring_reg(u, wf);
     let xo = u32::from(u) * 64;
     ds_ld128(b, xs, V_XH, V_XA, xo)?;
     ds_ld128(b, xs, V_XH + 4, V_XA, xo + 16)?;
     ds_ld128(b, xs, V_XL, V_XA, xo + 32)?;
     ds_ld128(b, xs, V_XL + 4, V_XA, xo + 48)?;
-    split_block(
-        b,
-        8,
-        &|j| V_WH + j,
-        &|j| V_WL + j,
-        &|j| Src::V(base + 2 * j),
-        &|j| Src::V(base + 2 * j + 1),
-        V_DD,
-        S_2048,
-    )?;
-    if reload {
-        for q in 0..4u8 {
-            gld(
+    let refill = |b: &mut Builder| -> R {
+        if reload {
+            for q in 0..(wf.step_bytes() / 16) as u8 {
+                gld(
+                    b,
+                    4,
+                    base + 4 * q,
+                    V_BOFF,
+                    S_W1,
+                    (u32::from(u) + u32::from(RING)) * wf.step_bytes() + 16 * u32::from(q),
+                )?;
+            }
+        }
+        Ok(())
+    };
+    match wf {
+        WFmt::F32 => {
+            split_block(
                 b,
-                4,
-                base + 4 * q,
-                V_BOFF,
-                S_W1,
-                (u32::from(u) + u32::from(RING)) * 64 + 16 * u32::from(q),
+                8,
+                &|j| V_WH + j,
+                &|j| V_WL + j,
+                &|j| Src::V(base + 2 * j),
+                &|j| Src::V(base + 2 * j + 1),
+                V_DD,
+                S_2048,
             )?;
+            refill(b)?;
+            wmma(b, V_CR, V_XH, V_WL)?;
+            wmma(b, V_HH, V_XH, V_WH)?;
+            wmma(b, V_CR, V_XL, V_WH)
+        }
+        WFmt::F16 => {
+            wmma(b, V_CR, V_XH, V_WL)?;
+            wmma(b, V_HH, V_XH, base)?;
+            wmma(b, V_CR, V_XL, base)?;
+            refill(b)
         }
     }
-    wmma(b, V_CR, V_XH, V_WL)?;
-    wmma(b, V_HH, V_XH, V_WH)?;
-    wmma(b, V_CR, V_XL, V_WH)
 }
 
-fn down_kernel(b: &mut Builder, ids: [u8; 3], xs: usize, red: usize) -> R {
+fn down_kernel(b: &mut Builder, ids: [u8; 3], xs: usize, red: usize, wf: WFmt) -> R {
     let arch = b.spec.arch;
     let mut lab = Lab(0);
     let exit = lab.next("exit");
@@ -813,7 +896,21 @@ fn down_kernel(b: &mut Builder, ids: [u8; 3], xs: usize, red: usize) -> R {
         &[S_S0B],
         &[S_W, S_T0],
     )?;
-    sop(b, format!("s_lshl_b32 s{S_K4}, s{S_K}, 2"), &[S_K4], &[S_K])?;
+    sop(
+        b,
+        format!("s_lshl_b32 s{S_K4}, s{S_K}, {}", wf.elem_shift()),
+        &[S_K4],
+        &[S_K],
+    )?; // row bytes
+    if wf == WFmt::F16 {
+        // the wave's weight byte offset is half its (F32-sized, 64 B / step) X byte offset
+        sop(
+            b,
+            format!("s_lshr_b32 s{S_S0W}, s{S_S0B}, 1"),
+            &[S_S0W],
+            &[S_S0B],
+        )?;
+    }
     sop(
         b,
         format!("s_mov_b32 s{S_2048}, 0x45000000"),
@@ -827,12 +924,13 @@ fn down_kernel(b: &mut Builder, ids: [u8; 3], xs: usize, red: usize) -> R {
         &[],
     )?;
     sop(b, format!("s_mov_b32 s{S_LH}, 0xffff0000"), &[S_LH], &[])?;
-    // weight byte offset: (row0 + lm) * K * 4 + wave K offset
+    // weight byte offset: (row0 + lm) * row bytes + wave K offset (in weight bytes)
+    let s_woff = if wf == WFmt::F16 { S_S0W } else { S_S0B };
     a(b, format!("v_add_nc_u32_e32 v{V_T0}, s{S_ROW0}, v{V_LM}"))?;
     a(b, format!("v_mul_lo_u32 v{V_BOFF}, v{V_T0}, s{S_K4}"))?;
     a(
         b,
-        format!("v_add_nc_u32_e32 v{V_BOFF}, s{S_S0B}, v{V_BOFF}"),
+        format!("v_add_nc_u32_e32 v{V_BOFF}, s{s_woff}, v{V_BOFF}"),
     )?;
     // X table base of the wave: X + s0 * 64 bytes (s0 * 64 is the K offset in bytes of the wave's first step * 16 floats
     // * 4 = chunk * w * 64).
@@ -902,14 +1000,14 @@ fn down_kernel(b: &mut Builder, ids: [u8; 3], xs: usize, red: usize) -> R {
         gld(b, 2, xin + 2 * t, V_SC0, S_XB, 0)?;
     }
     for u in 0..RING {
-        for q in 0..4u8 {
+        for q in 0..(wf.step_bytes() / 16) as u8 {
             gld(
                 b,
                 4,
-                ring_reg(u) + 4 * q,
+                ring_reg(u, wf) + 4 * q,
                 V_BOFF,
                 S_W1,
-                u32::from(u) * 64 + 16 * u32::from(q),
+                u32::from(u) * wf.step_bytes() + 16 * u32::from(q),
             )?;
         }
     }
@@ -974,18 +1072,24 @@ fn down_kernel(b: &mut Builder, ids: [u8; 3], xs: usize, red: usize) -> R {
     for t in 0..8u8 {
         stage_store(b, t, V_WH + t, V_WL + t)?;
     }
+    if wf == WFmt::F16 {
+        // the x staging used the wh / wl block as scratch: `wl` must be +0 from here on and is never written again
+        for r in 0..8u8 {
+            vmov(b, V_WL + r, "0")?;
+        }
+    }
     b.barrier(&[Transition::Ready(xs)])?;
     // ---- main loop: (chunk / 9 - 1) iterations with refills, then the last iteration without
     let head = lab.next("step");
     b.loop_(&head, |b| {
         for u in 0..RING {
-            down_step(b, xs, u, true)?;
+            down_step(b, xs, u, true, wf)?;
         }
         a(
             b,
             format!(
                 "v_add_nc_u32_e32 v{V_BOFF}, {}, v{V_BOFF}",
-                lit(u32::from(RING) * 64)
+                lit(u32::from(RING) * wf.step_bytes())
             ),
         )?;
         a(
@@ -1005,7 +1109,7 @@ fn down_kernel(b: &mut Builder, ids: [u8; 3], xs: usize, red: usize) -> R {
         br(b, format!("s_cbranch_scc1 {head}"))
     })?;
     for u in 0..RING {
-        down_step(b, xs, u, false)?;
+        down_step(b, xs, u, false, wf)?;
     }
     // ---- epilogue: p = fma(cr0, 2^-11, hh0); both lane halves carry lane lm's row-0 value
     a(b, format!("v_fma_f32 v{V_P}, v{V_CR}, 0x3a000000, v{V_HH}"))?;
@@ -1077,29 +1181,28 @@ const BV_TID: u8 = 0;
 const BV_LM: u8 = 1;
 const BV_GOFF: u8 = 2;
 const BV_COFF: u8 = 3;
-const BV_GROW: u8 = 16; // gain row 16..79
-const BV_FROW: u8 = 80; // forget row 80..143
-const BV_HHG: u8 = 144;
-const BV_CRG: u8 = 152;
-const BV_HHF: u8 = 160;
-const BV_CRF: u8 = 168;
-const BV_XH: u8 = 176;
-const BV_XL: u8 = 184;
-const BV_WH: u8 = 192;
-const BV_WL: u8 = 200;
-const BV_D0: u8 = 208;
-const BV_D1: u8 = 209;
-const BV_CUR: u8 = 210;
-const BV_MSG: u8 = 211;
-const BV_A: u8 = 212;
-const BV_F: u8 = 213;
-const BV_PT: u8 = 214;
-const BV_TA: u8 = 215;
-const BV_TF: u8 = 216;
-const BV_OUT: u8 = 217;
-const BV_X0: u8 = 218; // tanh scratch 218..221
-const BV_DD: u8 = 232; // split_block scratch 232..247
-const BV_END: u8 = 248;
+const BV_GROW: u8 = 16; // gain row 16..47 (128 B of F16)
+const BV_FROW: u8 = 48; // forget row 48..79
+const BV_HHG: u8 = 80;
+const BV_CRG: u8 = 88;
+const BV_HHF: u8 = 96;
+const BV_CRF: u8 = 104;
+const BV_XH: u8 = 112;
+const BV_XL: u8 = 120;
+const BV_WL: u8 = 128; // eight +0 registers: the `wl` operand of every step (weights are F16, `wh` is the row itself)
+const BV_D0: u8 = 136;
+const BV_D1: u8 = 137;
+const BV_CUR: u8 = 138;
+const BV_MSG: u8 = 139;
+const BV_A: u8 = 140;
+const BV_F: u8 = 141;
+const BV_PT: u8 = 142;
+const BV_TA: u8 = 143;
+const BV_TF: u8 = 144;
+const BV_OUT: u8 = 145;
+const BV_X0: u8 = 146; // tanh scratch 146..149
+const BV_DD: u8 = 152; // split_block scratch 152..167
+const BV_END: u8 = 168;
 
 pub fn emit_blend(arch: Arch) -> Result<Emitted, String> {
     check_arch(arch)?;
@@ -1187,14 +1290,14 @@ fn blend_kernel(b: &mut Builder, ids: [u8; 3]) -> R {
         &[B_ROW0],
         &[B_BX],
     )?;
-    // lane constants: gain / forget row byte offset (row0 + lm) * 256, cur / msg / out byte offset lm * 4 (the pointers
-    // are advanced by row0 * 4 below).
+    // lane constants: gain / forget row byte offset (row0 + lm) * 128 (F16 rows), cur / msg / out byte offset lm * 4
+    // (the pointers are advanced by row0 * 4 below).
     a(b, format!("v_and_b32_e32 v{BV_LM}, 15, v{BV_TID}"))?;
     a(
         b,
         format!("v_add_nc_u32_e32 v{BV_GOFF}, s{B_ROW0}, v{BV_LM}"),
     )?;
-    a(b, format!("v_lshlrev_b32_e32 v{BV_GOFF}, 8, v{BV_GOFF}"))?;
+    a(b, format!("v_lshlrev_b32_e32 v{BV_GOFF}, 7, v{BV_GOFF}"))?;
     a(b, format!("v_lshlrev_b32_e32 v{BV_COFF}, 2, v{BV_LM}"))?;
     // g (64 floats) through the scalar cache
     for k in 0..8u8 {
@@ -1226,11 +1329,11 @@ fn blend_kernel(b: &mut Builder, ids: [u8; 3]) -> R {
             &[s(p + 1)],
         )?;
     }
-    // ---- all loads in flight: gain row, forget row (16 b128 each), cur, msg
-    for i in 0..16u8 {
+    // ---- all loads in flight: gain row, forget row (8 b128 each), cur, msg
+    for i in 0..8u8 {
         gld(b, 4, BV_GROW + 4 * i, BV_GOFF, B_G, 16 * u32::from(i))?;
     }
-    for i in 0..16u8 {
+    for i in 0..8u8 {
         gld(b, 4, BV_FROW + 4 * i, BV_GOFF, B_F, 16 * u32::from(i))?;
     }
     gld(b, 1, BV_CUR, BV_COFF, B_CU, 0)?;
@@ -1241,7 +1344,8 @@ fn blend_kernel(b: &mut Builder, ids: [u8; 3]) -> R {
         vmov(b, BV_HHF + r, "0")?;
         vmov(b, BV_CRF + r, "0")?;
     }
-    for r in 0..32u8 {
+    // XH, XL and WL (24 registers, contiguous): the x halves are written one half at a time; WL stays +0.
+    for r in 0..24u8 {
         vmov(b, BV_XH + r, "0")?;
     }
     // ---- four K steps
@@ -1257,19 +1361,11 @@ fn blend_kernel(b: &mut Builder, ids: [u8; 3]) -> R {
             B_2048,
         )?;
         for (row, hh, cr) in [(BV_GROW, BV_HHG, BV_CRG), (BV_FROW, BV_HHF, BV_CRF)] {
-            split_block(
-                b,
-                8,
-                &|j| BV_WH + j,
-                &|j| BV_WL + j,
-                &|j| Src::V(row + 16 * step + 2 * j),
-                &|j| Src::V(row + 16 * step + 2 * j + 1),
-                BV_DD,
-                B_2048,
-            )?;
+            // the F16 weights of the step are the row registers [8 step, 8 step + 8): `wh` in place
+            let wh = row + 8 * step;
             wmma(b, cr, BV_XH, BV_WL)?;
-            wmma(b, hh, BV_XH, BV_WH)?;
-            wmma(b, cr, BV_XL, BV_WH)?;
+            wmma(b, hh, BV_XH, wh)?;
+            wmma(b, cr, BV_XL, wh)?;
         }
     }
     // ---- epilogue: a = fma(crG0, 2^-11, hhG0), f = fma(crF0, 2^-11, hhF0), both lane halves carry row 0
@@ -1360,6 +1456,9 @@ pub fn contract_down(arch: Arch, e: &Emitted) -> serde_json::Value {
 pub fn contract_blend(arch: Arch, e: &Emitted) -> serde_json::Value {
     contract_of(symbol_blend(arch), e, BV_END, B_END, 0)
 }
+pub fn contract_down_h(arch: Arch, e: &Emitted) -> serde_json::Value {
+    contract_of(symbol_down_h(arch), e, V_END_DOWN, S_END_DOWN, DOWN_LDS)
+}
 
 // ---- Host-side domain gate (the fail-closed point) -------------------------------------------------------
 //
@@ -1408,7 +1507,8 @@ pub fn blend_grid(m: usize, k: usize, p: usize) -> Result<[u32; 3], String> {
     Ok([(m / 16) as u32, 1, p as u32])
 }
 
-/// `down` shapes `(M, K)` the hardware oracle covers (all with P = 1..=4; `tests/inkling2_hilo_hw.rs`).
+/// `down` / `down_h` shapes `(M, K)` the hardware oracle covers (all with P = 1..=4; `tests/inkling2_hilo_hw.rs`):
+/// the F32 twin for the dynamic conv taps, the F16 twin for the controllers.
 pub const ORACLE_DOWN_SHAPES: [(usize, usize); 8] = [
     (64, 4608),
     (64, 2304),
@@ -1519,6 +1619,25 @@ pub fn classify(o: &Occurrence) -> Engine {
     }
 }
 
+/// The PM `down` kernel id of a decode-step launch kind: the controller down reads the compact F16 backing
+/// ([`KERNEL_ID_DOWN_H`]), the dynamic conv taps stay F32 ([`KERNEL_ID_DOWN`]); the sink never runs on a twin.
+pub fn down_kernel_id(kind: LaunchKind) -> Option<&'static str> {
+    match kind {
+        LaunchKind::Controller => Some(KERNEL_ID_DOWN_H),
+        LaunchKind::DynTapDown => Some(KERNEL_ID_DOWN),
+        LaunchKind::SinkDown => None,
+    }
+}
+
+/// The PM `down` symbol of a decode-step launch kind on `arch` (see [`down_kernel_id`]).
+pub fn down_symbol(kind: LaunchKind, arch: Arch) -> Option<String> {
+    match kind {
+        LaunchKind::Controller => Some(symbol_down_h(arch)),
+        LaunchKind::DynTapDown => Some(symbol_down(arch)),
+        LaunchKind::SinkDown => None,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1528,9 +1647,78 @@ mod tests {
         for arch in [Arch::Gfx1100, Arch::Gfx1151] {
             let d = emit_down(arch).unwrap_or_else(|e| panic!("down {}: {e}", arch.name()));
             assert!(d.s_text.contains(&symbol_down(arch)));
+            let h = emit_down_h(arch).unwrap_or_else(|e| panic!("down_h {}: {e}", arch.name()));
+            assert!(h.s_text.contains(&symbol_down_h(arch)));
             let bl = emit_blend(arch).unwrap_or_else(|e| panic!("blend {}: {e}", arch.name()));
             assert!(bl.s_text.contains(&symbol_blend(arch)));
+            emit_module_down(arch).unwrap_or_else(|e| panic!("module down {}: {e}", arch.name()));
+            emit_module_down_h(arch)
+                .unwrap_or_else(|e| panic!("module down_h {}: {e}", arch.name()));
+            emit_module_blend(arch)
+                .unwrap_or_else(|e| panic!("module blend {}: {e}", arch.name()));
         }
+    }
+
+    fn count(e: &Emitted, name: &str) -> usize {
+        e.s_text
+            .lines()
+            .filter(|l| l.trim().split_whitespace().next() == Some(name))
+            .count()
+    }
+
+    /// Emission is deterministic (the F32 twin the dynamic taps run on is untouched by the F16 variant), and the F16
+    /// twins carry exactly the structural differences of the compact format: half the weight loads, the same three
+    /// WMMAs per step, no weight split.
+    #[test]
+    fn f16_twins_structure() {
+        for arch in [Arch::Gfx1100, Arch::Gfx1151] {
+            let d = emit_down(arch).unwrap();
+            assert_eq!(d.s_text, emit_down(arch).unwrap().s_text, "down deterministic");
+            let h = emit_down_h(arch).unwrap();
+            assert_eq!(h.s_text, emit_down_h(arch).unwrap().s_text);
+            assert_ne!(d.s_text, h.s_text);
+            // 9 ring slots, initial fill + the loop body's refills (the last iteration has none).
+            assert_eq!(count(&d, "global_load_b128"), 2 * 9 * 4);
+            assert_eq!(count(&h, "global_load_b128"), 2 * 9 * 2);
+            assert_eq!(count(&d, "v_wmma_f32_16x16x16_f16"), 2 * 9 * 3);
+            assert_eq!(count(&h, "v_wmma_f32_16x16x16_f16"), 2 * 9 * 3);
+            assert_eq!(count(&d, "ds_load_b128"), 2 * 9 * 4);
+            assert_eq!(count(&h, "ds_load_b128"), 2 * 9 * 4);
+            let bl = emit_blend(arch).unwrap();
+            assert_eq!(bl.s_text, emit_blend(arch).unwrap().s_text);
+            assert_eq!(count(&bl, "global_load_b128"), 2 * 8);
+            assert_eq!(count(&bl, "v_wmma_f32_16x16x16_f16"), 4 * 2 * 3);
+            // The F16 weights are consumed unsplit: the F16 down splits only the x staging (nine pairs), the F32
+            // down additionally one block of eight pairs per ring step, and the F32-weight blend's 16 pairs per
+            // step are gone (the blend splits only g).
+            assert!(count(&h, "v_cvt_f16_f32_e64") < count(&d, "v_cvt_f16_f32_e64"));
+            assert_eq!(count(&bl, "v_cvt_f16_f32_e64"), 4 * 16);
+        }
+    }
+
+    #[test]
+    fn down_kernel_selection() {
+        let ids: Vec<_> = DECODE_STEP
+            .iter()
+            .map(|o| down_kernel_id(o.kind))
+            .collect();
+        assert_eq!(
+            ids,
+            [
+                Some(KERNEL_ID_DOWN_H),
+                Some(KERNEL_ID_DOWN_H),
+                None,
+                Some(KERNEL_ID_DOWN)
+            ]
+        );
+        assert_eq!(
+            down_symbol(LaunchKind::Controller, Arch::Gfx1100).as_deref(),
+            Some("inkling2_hilo_down_h_pm_gfx1100")
+        );
+        assert_eq!(
+            down_symbol(LaunchKind::DynTapDown, Arch::Gfx1100).as_deref(),
+            Some("inkling2_hilo_down_pm_gfx1100")
+        );
     }
 
     #[test]
