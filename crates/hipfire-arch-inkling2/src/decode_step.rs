@@ -1012,6 +1012,34 @@ pub fn ensure_decode_taps(gpu: &mut Gpu, bundle: &mut Inkling2Bundle) -> Result<
 // plan / stage / enqueue / finish
 // ---------------------------------------------------------------------------
 
+/// One visit's cursor against the step position: `visit_cap == pos`.
+fn check_visit_cap(gs: &Inkling2GpuState, v: usize, pos: usize) -> Result<(), String> {
+    if gs.visit_cap[v] != pos {
+        return Err(format!(
+            "inkling2 decode: visit {v} cursor {} != pos {pos}",
+            gs.visit_cap[v]
+        ));
+    }
+    Ok(())
+}
+
+/// The host-state half of [`plan_decode_step_with`]: `Some(why)` when a visit cursor or a pre-block position
+/// tag disagrees with `pos` (a state a reset repairs, not an input error). The same checks the plan makes.
+#[cfg(feature = "lab")]
+pub(crate) fn visit_state_inconsistency(bundle: &Inkling2Bundle, pos: usize) -> Option<String> {
+    let gs = bundle.gpu_state.as_ref()?;
+    let arena = gs.decode_arena.as_ref()?;
+    for d in &arena.schedule.visits {
+        let v = d.visit as usize;
+        if let Err(e) =
+            check_visit_cap(gs, v, pos).and_then(|()| check_pre_block_tags(gs, v, d.swa, pos))
+        {
+            return Some(e);
+        }
+    }
+    None
+}
+
 /// Host validation of one step at `pos`, before anything is submitted:
 /// `pos == seq_pos`, every visit's `visit_cap == pos`, the true position tags
 /// of every key the step reads, `pos + 1 <= max_seq`, and the load's arena.
@@ -1061,12 +1089,7 @@ pub fn plan_decode_step_with(
     }
     for d in &arena.schedule.visits {
         let v = d.visit as usize;
-        if gs.visit_cap[v] != pos {
-            return Err(format!(
-                "inkling2 decode: visit {v} cursor {} != pos {pos}",
-                gs.visit_cap[v]
-            ));
-        }
+        check_visit_cap(gs, v, pos)?;
         if !d.swa && pos + 1 > gs.visit_rows[v] {
             return Err(format!(
                 "inkling2 decode: visit {v} KV overflow at pos {pos} (rows {})",

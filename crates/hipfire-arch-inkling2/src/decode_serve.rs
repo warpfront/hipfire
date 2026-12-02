@@ -347,6 +347,12 @@ impl DecodeServe {
         self.policy.unwrap_or_default()
     }
 
+    /// A fresh session (the decode state was reset): lifts the owned route's session-sticky decline.
+    pub(crate) fn reset_session(&mut self) {
+        #[cfg(feature = "lab")]
+        self.owned.reset_session();
+    }
+
     /// Release both executors (change 7): the owned program (idle: every owned step blocks to retirement;
     /// a quarantined program is retained, never dropped) and the dormant R tape. `false` = unproven.
     fn owned_release(&mut self, gpu: &mut Gpu) -> bool {
@@ -465,10 +471,29 @@ impl DecodeServe {
             let why = EagerReason::ArenaRefused(e);
             return self.eager_step(bundle, gpu, token_id, pos, logits, why);
         }
+        // A session-sticky decline (an earlier state-inconsistency plan error): the incumbent runs the token
+        // without planning the owned route again, until a reset lifts it.
+        if self.owned.take_session_sticky_token() {
+            return self.eager_step(bundle, gpu, token_id, pos, logits, why);
+        }
         let bucket = match crate::decode_step::plan_decode_step_with(bundle, gpu, pos, false) {
             Ok(plan) => owned_glue::bucket_of(&plan.key),
-            // Invalid for any transport: the eager step refuses it with its own error; nothing is counted.
-            Err(_) => return self.eager_step(bundle, gpu, token_id, pos, logits, why),
+            Err(e) => {
+                // Never silent: one log line and one counter per plan error. A stale visit cursor or tag
+                // latches the decline for the session (no token-by-token flapping); any other plan error
+                // (an input the incumbent refuses with its own error) declines this token only.
+                let session = crate::decode_step::visit_state_inconsistency(bundle, pos).is_some();
+                self.owned.decline_plan(e.clone(), session);
+                let lasts = if session {
+                    "the owned route stays declined until the session resets"
+                } else {
+                    "this token only"
+                };
+                eprintln!(
+                    "[inkling2] halo owned decode declined (plan error: {e}); the token runs on the eager path; {lasts}"
+                );
+                return self.eager_step(bundle, gpu, token_id, pos, logits, why);
+            }
         };
         let warmed = self.owned.warmed_for(&bucket);
         let declined_before = self.owned.first_decline_seen();
@@ -1188,6 +1213,8 @@ pub mod owned_glue {
         pub first_failure: Option<OwnedFailure>,
         pub first_decline: Option<(DeclineScope, DeclineReason, Option<BucketKey>)>,
         pub load_sticky: Option<DeclineReason>,
+        /// A state-inconsistency plan error's decline, until the next session reset.
+        pub session_sticky: Option<DeclineReason>,
         pub quarantined: bool,
         /// Exact gfx1151: frozen eager warm tokens run (0 on gfx1100, whose warm token is R's).
         pub warm_steps: u64,
@@ -1211,6 +1238,7 @@ pub mod owned_glue {
                 first_failure: self.ctl.first_failure().cloned(),
                 first_decline: self.ctl.first_decline().cloned(),
                 load_sticky: self.ctl.load_sticky().cloned(),
+                session_sticky: self.ctl.session_sticky().cloned(),
                 quarantined: self.ctl.is_quarantined(),
                 warm_steps: self.halo_warm_steps,
             }
@@ -1232,6 +1260,24 @@ pub mod owned_glue {
 
         pub(super) fn is_quarantined(&self) -> bool {
             self.ctl.is_quarantined()
+        }
+
+        /// A fresh session: the session-sticky decline is lifted.
+        #[cfg(feature = "lab")]
+        pub(super) fn reset_session(&mut self) {
+            self.ctl.reset_session();
+        }
+
+        /// Halo hook: a plan error met before the controller (see [`OwnedController::decline_plan`]).
+        #[cfg(feature = "lab")]
+        pub(super) fn decline_plan(&mut self, reason: String, session: bool) {
+            self.ctl.decline_plan(reason, session);
+        }
+
+        /// Halo hook: counts and reports a token under a session-sticky decline.
+        #[cfg(feature = "lab")]
+        pub(super) fn take_session_sticky_token(&mut self) -> bool {
+            self.ctl.take_session_sticky_token()
         }
 
         pub(super) fn first_decline_seen(&self) -> bool {
@@ -2054,6 +2100,75 @@ mod owned_tests {
         assert_eq!(ctl.step(&mut m, 1, 0, &mut vec![]), OwnedStep::ToR);
         assert_eq!(ctl.counters(), OwnedCounters::default());
         assert!(ctl.load_sticky().is_none() && ctl.bucket_sticky(&bucket(1, 128)).is_none());
+    }
+
+    #[test]
+    fn plan_error_is_counted_and_a_state_error_is_session_sticky() {
+        let mut ctl = Ctl::default();
+        let mut m = Mock::new();
+        let mut logits = vec![];
+        // A committed owned token first: a clean cell.
+        assert_eq!(ctl.step(&mut m, 1, 4, &mut logits), OwnedStep::Committed);
+        assert!(ctl.counters().is_clean());
+        // A per-call plan error (an input the incumbent refuses): counted once, nothing latched.
+        ctl.decline_plan(
+            "inkling2 decode: pos 9 != seq_pos 4 (out-of-order)".into(),
+            false,
+        );
+        let c = ctl.counters();
+        assert_eq!(
+            (c.plan_declines, c.fallback_tokens, c.sticky_hits),
+            (1, 1, 0)
+        );
+        assert!(ctl.session_sticky().is_none());
+        assert!(
+            !ctl.take_session_sticky_token(),
+            "a per-call decline does not stick"
+        );
+        assert!(
+            !ctl.counters().is_clean(),
+            "a declined token is not a clean owned cell"
+        );
+        // The first state-inconsistency plan error: one counter step, the session latches.
+        ctl.decline_plan("inkling2 decode: visit 7 cursor 5 != pos 4".into(), true);
+        assert_eq!(ctl.counters().plan_declines, 2);
+        assert!(matches!(
+            ctl.session_sticky(),
+            Some(DeclineReason::Other(why)) if why.contains("visit 7 cursor")
+        ));
+        assert!(
+            ctl.first_decline().is_none(),
+            "a session decline is not the load's first decline"
+        );
+        // Later tokens: eager without re-planning (the caller never plans again), counted as sticky hits.
+        let before = ctl.counters();
+        for _ in 0..3 {
+            assert!(ctl.take_session_sticky_token());
+        }
+        let after = ctl.counters();
+        assert_eq!(
+            after.plan_declines, before.plan_declines,
+            "no new plan error while sticky"
+        );
+        assert_eq!(after.sticky_hits, before.sticky_hits + 3);
+        assert_eq!(after.fallback_tokens, before.fallback_tokens + 3);
+        assert_eq!(
+            after.owned_steps, before.owned_steps,
+            "declined tokens are never owned"
+        );
+        // The controller itself also refuses to stage while the session is declined.
+        assert_eq!(ctl.step(&mut m, 1, 5, &mut logits), OwnedStep::ToR);
+        assert_eq!(m.stages, 1, "only the first token ever staged");
+        assert_eq!(ctl.counters().plan_declines, after.plan_declines);
+        // A reset re-admits.
+        ctl.reset_session();
+        assert!(ctl.session_sticky().is_none());
+        assert!(!ctl.take_session_sticky_token());
+        assert_eq!(ctl.step(&mut m, 1, 4, &mut logits), OwnedStep::Committed);
+        assert_eq!(m.stages, 2);
+        // A state error after the reset latches again (a new episode).
+        ctl.decline_plan("inkling2 decode: visit 3 cursor 9 != pos 4".into(), true);
+        assert!(ctl.take_session_sticky_token());
     }
 
     #[test]

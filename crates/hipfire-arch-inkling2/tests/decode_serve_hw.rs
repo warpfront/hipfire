@@ -322,6 +322,7 @@ struct Oc {
     fallback: u64,
     prepares: u64,
     sticky: u64,
+    plan_declines: u64,
 }
 
 fn owned_ctr(b: &Inkling2Bundle) -> Oc {
@@ -336,6 +337,7 @@ fn owned_ctr(b: &Inkling2Bundle) -> Oc {
             fallback: c.fallback_tokens,
             prepares: c.prepares,
             sticky: c.sticky_hits,
+            plan_declines: c.plan_declines,
         };
     }
     let _ = b;
@@ -366,6 +368,40 @@ fn assert_owned_clean(b: &Inkling2Bundle, what: &str) -> Oc {
         );
     }
     eprintln!("owned ledger [{what}]: {o:?}");
+    o
+}
+
+/// The Halo variant of [`assert_owned_clean`]: the refused inputs of the rig (past the cap, out of order) are
+/// plan declines the hook counts and sends to the incumbent, so the cell is clean when every fallback token is
+/// one of them (`fallback == plan_declines`), nothing is sticky, and the owned counters agree.
+fn assert_halo_ledger(b: &Inkling2Bundle, what: &str) -> Oc {
+    let o = owned_ctr(b);
+    assert_eq!(
+        (o.owned, o.g4, o.submits, o.retired, o.commits),
+        (o.owned, o.owned, o.owned, o.owned, o.owned),
+        "{what}: owned_steps == g4_admitted_steps == submits == retired == commits: {o:?}"
+    );
+    assert_eq!(
+        o.fallback, o.plan_declines,
+        "{what}: every fallback token is a counted plan decline: {o:?}"
+    );
+    assert_eq!(o.sticky, 0, "{what}: nothing sticky: {o:?}");
+    #[cfg(feature = "lab")]
+    {
+        let s = hipfire_arch_inkling2::decode_serve::owned_stats(b).expect("owned stats");
+        assert!(
+            s.first_decline.is_none() && s.session_sticky.is_none(),
+            "{what}: declined: {:?} {:?}",
+            s.first_decline,
+            s.session_sticky
+        );
+        assert!(
+            s.first_failure.is_none(),
+            "{what}: failed: {:?}",
+            s.first_failure
+        );
+    }
+    eprintln!("halo owned ledger [{what}]: {o:?}");
     o
 }
 
@@ -768,6 +804,11 @@ fn run_matrix_rig(
         }
     }
     if rig.halo {
+        // The deciding ledger first: the corrupted-state cells below add declined tokens on purpose.
+        let o = assert_halo_ledger(&b, name);
+        assert_eq!(o.owned as usize, rig.replays);
+        assert_eq!(o.prepares as usize, rig.captured);
+        assert_eq!(halo_warm_steps(&b) as usize, rig.halo_warm.len());
         bad_state_halo(&mut b, &mut gpu, &toks);
     } else {
         bad_state_refusals(&mut b, &mut gpu, &toks);
@@ -785,18 +826,13 @@ fn run_matrix_rig(
         st.counts.eager,
     );
     if halo {
-        // The Halo owned program was the executor: no R, no graph; the ledger is clean; one frozen warm
-        // token per bucket entered, one prepare per key change.
+        // The Halo owned program was the executor: no R, no graph (the clean ledger, one frozen warm token per
+        // bucket entered and one prepare per key change were asserted before the corrupted-state cells).
         assert_eq!(
             st.counts.pm4_replays + st.counts.pm4_record_steps + st.counts.pm4_warm_steps,
             0
         );
         assert_eq!(st.pm4.recordings, 0);
-        let o = assert_owned_clean(&b, name);
-        assert_eq!(o.owned as usize, rig.replays);
-        assert_eq!(o.prepares as usize, rig.captured);
-        assert_eq!(o.sticky, 0);
-        assert_eq!(halo_warm_steps(&b) as usize, rig.halo_warm.len());
         assert_eq!(st.counts.graph_replays + st.counts.graph_arm_steps, 0);
         assert!(release_decode_graph(&mut b, &mut gpu));
     } else if pm4 && owned_on() {
@@ -862,7 +898,10 @@ fn refusals(b: &mut Inkling2Bundle, gpu: &mut Gpu, last_legal: usize) {
 /// owned hook sends to the incumbent eager step before anything is staged. That incumbent (stock decode) does
 /// not validate those two fields itself (the graph and PM4 routes refuse through the plan), so the contract is
 /// that the owned route behaves exactly as the incumbent eager route does: the same accept/refuse outcome, no
-/// owned step, no owned counter and no warm step moved. Position out-of-order steps are refused by both.
+/// owned step and no warm step moved. The decline is never silent and sticky: the plan error is counted once
+/// (`plan_declines`, and the token in `fallback_tokens`), the next token runs eager without planning the owned
+/// route again (`sticky_hits`, even when the incumbent's step repaired the cursor), and a reset re-admits the
+/// owned route. Position out-of-order steps are refused by both.
 fn bad_state_halo(b: &mut Inkling2Bundle, gpu: &mut Gpu, toks: &[u32]) {
     for kind in 0..2 {
         let corrupt = |b: &mut Inkling2Bundle| {
@@ -879,15 +918,71 @@ fn bad_state_halo(b: &mut Inkling2Bundle, gpu: &mut Gpu, toks: &[u32]) {
         let o0 = owned_ctr(b);
         let w0 = halo_warm_steps(b);
         let owned_ok = served(b, gpu, toks[40], 40, true).is_ok();
+        let o1 = owned_ctr(b);
         assert_eq!(
-            owned_ctr(b),
-            o0,
-            "kind {kind}: no owned step on a corrupted state"
+            o1,
+            Oc {
+                plan_declines: o0.plan_declines + 1,
+                fallback: o0.fallback + 1,
+                ..o0
+            },
+            "kind {kind}: one plan decline, one fallback token, no owned step on a corrupted state"
         );
         assert_eq!(
             halo_warm_steps(b),
             w0,
             "kind {kind}: no warm step on a corrupted state"
+        );
+        #[cfg(feature = "lab")]
+        {
+            let st = hipfire_arch_inkling2::decode_serve::owned_stats(b).expect("owned stats");
+            assert!(
+                st.session_sticky.is_some(),
+                "kind {kind}: a state-inconsistency plan error latches the session"
+            );
+            assert!(
+                !st.counters.is_clean(),
+                "kind {kind}: a declined token is not a clean owned cell"
+            );
+        }
+        if owned_ok {
+            // The next token: eager without re-planning the owned route (sticky), whatever the state is now.
+            served(b, gpu, toks[41], 41, true).expect("the incumbent runs the next token");
+            assert_eq!(
+                owned_ctr(b),
+                Oc {
+                    sticky: o1.sticky + 1,
+                    fallback: o1.fallback + 1,
+                    ..o1
+                },
+                "kind {kind}: a sticky token is one sticky hit and one fallback, no new plan decline, no owned step"
+            );
+            assert_eq!(halo_warm_steps(b), w0, "kind {kind}: sticky, no warm step");
+        }
+        // A reset re-admits: the clean token runs on the owned route (or its frozen warm token), declined no more.
+        let o2 = owned_ctr(b);
+        let w2 = halo_warm_steps(b);
+        reset(b, gpu);
+        prefill(b, gpu, &toks[..40]);
+        served(b, gpu, toks[40], 40, true).expect("a clean token after the reset");
+        let o3 = owned_ctr(b);
+        assert_eq!(
+            (o3.plan_declines, o3.fallback, o3.sticky),
+            (o2.plan_declines, o2.fallback, o2.sticky),
+            "kind {kind}: a reset re-admits the owned route"
+        );
+        assert_eq!(
+            o3.owned + halo_warm_steps(b),
+            o2.owned + w2 + 1,
+            "kind {kind}: the clean token after the reset is an owned step or the bucket's warm token"
+        );
+        #[cfg(feature = "lab")]
+        assert!(
+            hipfire_arch_inkling2::decode_serve::owned_stats(b)
+                .expect("owned stats")
+                .session_sticky
+                .is_none(),
+            "kind {kind}: the reset lifted the session decline"
         );
         reset(b, gpu);
         prefill(b, gpu, &toks[..40]);

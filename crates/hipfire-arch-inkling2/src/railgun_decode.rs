@@ -128,6 +128,9 @@ pub enum DeclineScope {
     BucketSticky,
     /// Whole load sticky, also across sessions.
     LoadSticky,
+    /// Until the next session reset: the host state of this session is inconsistent (a stale visit cursor or
+    /// position tag), a condition only a reset repairs. A fresh session re-admits.
+    SessionSticky,
 }
 
 /// Machine-readable decline reasons; enumerated, never parsed from text.
@@ -1340,16 +1343,20 @@ pub struct OwnedCounters {
     pub fallback_tokens: u64,
     pub sticky_hits: u64,
     pub prepares: u64,
+    /// Tokens the Halo hook sent to the eager step because the step plan failed (counted once per plan
+    /// error; the token also counts in `fallback_tokens`, never as an owned step).
+    pub plan_declines: u64,
 }
 
 impl OwnedCounters {
-    /// Clean deciding cell: the first five equal AND `fallback_tokens == 0`.
+    /// Clean deciding cell: the first five equal AND `fallback_tokens == 0` AND `plan_declines == 0`.
     pub fn is_clean(&self) -> bool {
         self.owned_steps == self.g4_admitted_steps
             && self.g4_admitted_steps == self.submits
             && self.submits == self.retired
             && self.retired == self.commits
             && self.fallback_tokens == 0
+            && self.plan_declines == 0
     }
 }
 
@@ -2612,6 +2619,9 @@ mod tests {
         assert!(c.is_clean());
         c.fallback_tokens = 1;
         assert!(!c.is_clean());
+        c.fallback_tokens = 0;
+        c.plan_declines = 1;
+        assert!(!c.is_clean(), "a plan decline is not a clean owned cell");
     }
 
     // ---------------------------------------------------- exact gfx1151 (Halo)

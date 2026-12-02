@@ -1884,6 +1884,9 @@ impl Inkling2GpuState {
         }
         self.decode_health.cleared_by_reset();
         self.seq_pos = 0;
+        if let Some(serve) = self.decode_serve.as_mut() {
+            serve.reset_session();
+        }
         Ok(())
     }
 

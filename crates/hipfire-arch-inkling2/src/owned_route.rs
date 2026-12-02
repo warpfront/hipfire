@@ -141,6 +141,8 @@ pub struct OwnedController<P, K> {
     first_failure: Option<OwnedFailure>,
     first_decline: Option<(DeclineScope, DeclineReason, Option<BucketKey>)>,
     load_sticky: Option<DeclineReason>,
+    /// Latched by a state-inconsistency plan error; cleared by [`Self::reset_session`].
+    session_sticky: Option<DeclineReason>,
     bucket_sticky: BTreeMap<BucketKey, DeclineReason>,
     slot: Option<Slot<P, K>>,
     /// A program whose queue may still be executing: never dropped.
@@ -156,6 +158,7 @@ impl<P, K> Default for OwnedController<P, K> {
             first_failure: None,
             first_decline: None,
             load_sticky: None,
+            session_sticky: None,
             bucket_sticky: BTreeMap::new(),
             slot: None,
             quarantined: None,
@@ -180,6 +183,44 @@ impl<P, K: Clone + PartialEq> OwnedController<P, K> {
 
     pub fn load_sticky(&self) -> Option<&DeclineReason> {
         self.load_sticky.as_ref()
+    }
+
+    /// The session-sticky decline (a state-inconsistency plan error), until the next reset.
+    pub fn session_sticky(&self) -> Option<&DeclineReason> {
+        self.session_sticky.as_ref()
+    }
+
+    /// A fresh session (the host state was reset): the session-sticky decline is lifted.
+    pub fn reset_session(&mut self) {
+        self.session_sticky = None;
+    }
+
+    /// A plan error the caller met before `step`: the token goes to the incumbent. `session` latches the
+    /// decline at session scope (a state inconsistency); otherwise it is this call's only. Counted in
+    /// `plan_declines` and `fallback_tokens`, never as an owned step.
+    pub fn decline_plan(&mut self, reason: String, session: bool) {
+        self.counters.plan_declines += 1;
+        self.counters.fallback_tokens += 1;
+        if session {
+            self.record_decline(
+                None,
+                Declined {
+                    scope: DeclineScope::SessionSticky,
+                    reason: DeclineReason::Other(reason),
+                },
+            );
+        }
+    }
+
+    /// Whether the session-sticky decline is latched; if so, counts the token as a sticky hit (the caller
+    /// runs the incumbent without planning the owned route again).
+    pub fn take_session_sticky_token(&mut self) -> bool {
+        if self.session_sticky.is_none() {
+            return false;
+        }
+        self.counters.sticky_hits += 1;
+        self.counters.fallback_tokens += 1;
+        true
     }
 
     pub fn bucket_sticky(&self, b: &BucketKey) -> Option<&DeclineReason> {
@@ -210,7 +251,7 @@ impl<P, K: Clone + PartialEq> OwnedController<P, K> {
     }
 
     fn record_decline(&mut self, bucket: Option<BucketKey>, d: Declined) {
-        if self.first_decline.is_none() {
+        if self.first_decline.is_none() && d.scope != DeclineScope::SessionSticky {
             self.first_decline = Some((d.scope, d.reason.clone(), bucket));
         }
         match d.scope {
@@ -222,6 +263,9 @@ impl<P, K: Clone + PartialEq> OwnedController<P, K> {
             }
             DeclineScope::LoadSticky => {
                 self.load_sticky.get_or_insert(d.reason);
+            }
+            DeclineScope::SessionSticky => {
+                self.session_sticky.get_or_insert(d.reason);
             }
         }
     }
@@ -265,7 +309,10 @@ impl<P, K: Clone + PartialEq> OwnedController<P, K> {
             Ok(k) => k,
             Err(_) => return OwnedStep::ToR,
         };
-        if self.load_sticky.is_some() || self.bucket_sticky.contains_key(&bucket) {
+        if self.load_sticky.is_some()
+            || self.session_sticky.is_some()
+            || self.bucket_sticky.contains_key(&bucket)
+        {
             self.counters.sticky_hits += 1;
             self.counters.fallback_tokens += 1;
             return OwnedStep::ToR;
