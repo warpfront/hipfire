@@ -4,10 +4,11 @@
 
 //! Inkling-2 blocked-prefill F32 projections on gfx12 / gfx11 WMMA (hi/lo F16).
 //!
-//! The loop controllers (`down [64, 4608]`, `gain`/`forget [2304, 64]`), the
-//! attention sinks (`[24, 2304]`) and the dynamic conv taps (`[32, 2304]`) are
-//! F32 keep-list weights. Their singleton GEMV per row reads the weight once
-//! per eight rows; over a block of rows these kernels run them as tiled GEMMs.
+//! The loop controllers (`down [64, 4608]`, `gain`/`forget [2304, 64]`; compact
+//! F16 weights), the attention sinks (`[24, 2304]`) and the dynamic conv taps
+//! (`[32, 2304]`; F32 keep-list weights). Their singleton GEMV per row reads the
+//! weight once per eight rows; over a block of rows these kernels run them as
+//! tiled GEMMs.
 //!
 //! Both operands enter the WMMA as hi/lo F16 pairs, `x = hi + lo / 2048` with
 //! `hi = f16(x)` and `lo = f16((x - hi) * 2048)` (the lo plane is pre-scaled so
@@ -21,10 +22,20 @@
 //! in wave order through LDS, so the result is deterministic run to run.
 //!
 //! * [`Gpu::inkling2_gemm_hilo_f32`]: `y_z [n, m] = x_z [n, k] . w_z [m, k]^T`
-//!   for up to [`INKLING2_HILO_MAX_PROBLEMS`] same-shape problems (grid z).
+//!   for up to [`INKLING2_HILO_MAX_PROBLEMS`] same-shape problems (grid z). The
+//!   weights are F32 (sinks, dynamic taps) or the compact F16 backing (the loop
+//!   controllers); one launch carries one weight format.
 //! * [`Gpu::inkling2_control_up_blend_hilo`]: the controller's gain and forget
 //!   projections of the same `g` plus the blend epilogue
-//!   `out = cur - tanh(F.g) cur + tanh(G.g) msg` (no gain/forget round trip).
+//!   `out = cur - tanh(F.g) cur + tanh(G.g) msg` (no gain/forget round trip);
+//!   gain / forget are the compact F16 backing.
+//!
+//! **Compact controllers.** The controller weights stay on the device as the
+//! on-disk F16 halves (one buffer per tensor, no F32 copy). The F16 kernels feed
+//! each half as the `hi` weight operand and `lo = +0` (exactly what the F32
+//! kernels' split of the widened half yields, for every finite half including
+//! `-0` and the subnormals), keep all three WMMAs and the split-K order, so every
+//! output is bitwise the F32 kernel's over the widened weights.
 //!
 //! gfx12 and gfx11 (RDNA3 / RDNA3.5) wave32 WMMA only (separate sources, same
 //! launchers; each card's one-row and tiled launches are bitwise each other's rows,
@@ -33,7 +44,7 @@
 
 use std::ffi::c_void;
 
-use crate::dispatch::{Gpu, GpuTensor};
+use crate::dispatch::{DType, Gpu, GpuTensor};
 use hip_bridge::{HipError, HipResult};
 
 /// Runtime module name of [`INKLING2_HILO_HIP_SRC`].
@@ -42,8 +53,8 @@ pub const INKLING2_HILO_MODULE: &str = "inkling2_hilo_gemm";
 /// Problems one launch carries (grid z).
 pub const INKLING2_HILO_MAX_PROBLEMS: usize = 4;
 
-/// The two kernels behind [`Gpu::inkling2_gemm_hilo_f32`] and
-/// [`Gpu::inkling2_control_up_blend_hilo`].
+/// The kernels behind [`Gpu::inkling2_gemm_hilo_f32`] (F32 weights: `inkling2_gemm_hilo_f32*`;
+/// compact F16 weights: `inkling2_gemm_hilo_h16*`) and [`Gpu::inkling2_control_up_blend_hilo`].
 pub const INKLING2_HILO_HIP_SRC: &str = r#"
 #include <hip/hip_runtime.h>
 
@@ -241,6 +252,174 @@ __device__ __forceinline__ void hl_gemm(const HlPtrs& W, const HlPtrs& X, const 
     }
 }
 
+// ---- F16-weight sibling of hl_tile / hl_gemm (see the block above the h16 kernels) ----
+
+// The stored halves as the WMMA B operand.
+__device__ __forceinline__ void hl_weight_h16(half8_t raw, half8_t& wh, half8_t& wl)
+{
+    wh = raw;
+    wl = (half8_t){0, 0, 0, 0, 0, 0, 0, 0};
+}
+
+template <int TM, int TN, int NW, int U>
+__device__ __forceinline__ void hl_tile_h16(
+    const _Float16* const* w, const float* x, int M, int K, int N, int row0, int col0,
+    float8_t (&out)[NW][TM][TN], float* red)
+{
+    const int lane = threadIdx.x;
+    const int wave = threadIdx.y;
+    const int ks = blockDim.y;
+    const int lm = lane & 15;
+    const int kg = lane >> 4;
+    const int steps = K >> 4;
+    const int chunk = (steps + ks - 1) / ks;
+    const int s0 = min(steps, wave * chunk);
+    const int s1 = min(steps, s0 + chunk);
+
+    const _Float16* wp[NW][TM];
+    bool win[TM];
+#pragma unroll
+    for (int tm = 0; tm < TM; ++tm) {
+        const int r = row0 + tm * 16 + lm;
+        win[tm] = r < M;
+#pragma unroll
+        for (int q = 0; q < NW; ++q) wp[q][tm] = w[q] + (size_t)(win[tm] ? r : 0) * K + kg * 8;
+    }
+    const float* xp[TN];
+    bool xin[TN];
+#pragma unroll
+    for (int tn = 0; tn < TN; ++tn) {
+        const int c = col0 + tn * 16 + lm;
+        xin[tn] = c < N;
+        xp[tn] = x + (size_t)(xin[tn] ? c : 0) * K + kg * 8;
+    }
+
+    float8_t hh[NW][TM][TN], cr[NW][TM][TN];
+#pragma unroll
+    for (int q = 0; q < NW; ++q)
+#pragma unroll
+        for (int tm = 0; tm < TM; ++tm)
+#pragma unroll
+            for (int tn = 0; tn < TN; ++tn) {
+                hh[q][tm][tn] = (float8_t){0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+                cr[q][tm][tn] = hh[q][tm][tn];
+            }
+
+    const f32x4_t z4 = {0.f, 0.f, 0.f, 0.f};
+    const half8_t zh = {0, 0, 0, 0, 0, 0, 0, 0};
+    for (int s = s0; s < s1; s += U) {
+        f32x4_t xv[U][TN][2];
+        half8_t wv[U][NW][TM];
+#pragma unroll
+        for (int u = 0; u < U; ++u) {
+            const int ko = (s + u) << 4;
+            const bool live = s + u < s1;
+#pragma unroll
+            for (int tn = 0; tn < TN; ++tn) {
+                xv[u][tn][0] = live ? *(const f32x4_t*)(xp[tn] + ko) : z4;
+                xv[u][tn][1] = live ? *(const f32x4_t*)(xp[tn] + ko + 4) : z4;
+            }
+#pragma unroll
+            for (int q = 0; q < NW; ++q)
+#pragma unroll
+                for (int tm = 0; tm < TM; ++tm) wv[u][q][tm] = live ? *(const half8_t*)(wp[q][tm] + ko) : zh;
+        }
+#pragma unroll
+        for (int u = 0; u < U; ++u) {
+            if (s + u >= s1) break;
+            half8_t xh[TN], xl[TN];
+#pragma unroll
+            for (int tn = 0; tn < TN; ++tn) {
+                if (!xin[tn]) { xv[u][tn][0] = z4; xv[u][tn][1] = z4; }
+                hl_split(xv[u][tn][0], xv[u][tn][1], xh[tn], xl[tn]);
+            }
+#pragma unroll
+            for (int q = 0; q < NW; ++q)
+#pragma unroll
+                for (int tm = 0; tm < TM; ++tm) {
+                    if (!win[tm]) wv[u][q][tm] = zh;
+                    half8_t wh, wl;
+                    hl_weight_h16(wv[u][q][tm], wh, wl);
+#pragma unroll
+                    for (int tn = 0; tn < TN; ++tn) {
+                        hh[q][tm][tn] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(xh[tn], wh, hh[q][tm][tn]);
+                        cr[q][tm][tn] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(xh[tn], wl, cr[q][tm][tn]);
+                        cr[q][tm][tn] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(xl[tn], wh, cr[q][tm][tn]);
+                    }
+                }
+        }
+    }
+
+#pragma unroll
+    for (int q = 0; q < NW; ++q)
+#pragma unroll
+        for (int tm = 0; tm < TM; ++tm)
+#pragma unroll
+            for (int tn = 0; tn < TN; ++tn)
+#pragma unroll
+                for (int j = 0; j < 8; ++j)
+                    out[q][tm][tn][j] = hh[q][tm][tn][j] + cr[q][tm][tn][j] * HL_LO_INV;
+
+    if (ks > 1) {
+        constexpr int NA = NW * TM * TN * 8;
+        if (wave > 0) {
+            float* dst = red + (size_t)(wave - 1) * NA * 32;
+            int i = 0;
+#pragma unroll
+            for (int q = 0; q < NW; ++q)
+#pragma unroll
+                for (int tm = 0; tm < TM; ++tm)
+#pragma unroll
+                    for (int tn = 0; tn < TN; ++tn)
+#pragma unroll
+                        for (int j = 0; j < 8; ++j) dst[(i++) * 32 + lane] = out[q][tm][tn][j];
+        }
+        __syncthreads();
+        if (wave == 0) {
+            for (int v = 1; v < ks; ++v) {
+                const float* src = red + (size_t)(v - 1) * NA * 32;
+                int i = 0;
+#pragma unroll
+                for (int q = 0; q < NW; ++q)
+#pragma unroll
+                    for (int tm = 0; tm < TM; ++tm)
+#pragma unroll
+                        for (int tn = 0; tn < TN; ++tn)
+#pragma unroll
+                            for (int j = 0; j < 8; ++j) out[q][tm][tn][j] += src[(i++) * 32 + lane];
+            }
+        }
+    }
+}
+
+// Y_z [N, M] = X_z [N, K] . W_z [M, K]^T (W_z F16), z = blockIdx.z.
+template <int TM, int TN, int U>
+__device__ __forceinline__ void hl_gemm_h16(const HlPtrs& W, const HlPtrs& X, const HlPtrs& Y, int M, int K, int N, float* red)
+{
+    const int z = blockIdx.z;
+    const int row0 = blockIdx.x * 16 * TM;
+    const int col0 = blockIdx.y * 16 * TN;
+    const _Float16* w[1] = {(const _Float16*)W.p[z]};
+    float8_t acc[1][TM][TN];
+    hl_tile_h16<TM, TN, 1, U>(w, X.p[z], M, K, N, row0, col0, acc, red);
+    if (threadIdx.y != 0) return;
+    float* y = (float*)Y.p[z];
+    const int lm = threadIdx.x & 15;
+    const int kg = threadIdx.x >> 4;
+#pragma unroll
+    for (int tm = 0; tm < TM; ++tm) {
+        const int m = row0 + tm * 16 + lm;
+        if (m >= M) continue;
+#pragma unroll
+        for (int tn = 0; tn < TN; ++tn)
+#pragma unroll
+            for (int j = 0; j < 8; ++j) {
+                const int n = col0 + tn * 16 + 8 * kg + j;
+                if (n < N) y[(size_t)n * M + m] = acc[0][tm][tn][j];
+            }
+    }
+}
+
 // Grid (ceil(M / 32), ceil(N / 16), problems), block (32, split-K waves): the
 // few-output shapes (sinks, dynamic taps), where waves are scarce.
 __launch_bounds__(256)
@@ -271,9 +450,41 @@ extern "C" __global__ void inkling2_gemm_hilo_f32_r1(HlPtrs W, HlPtrs X, HlPtrs 
     hl_gemm<1, 1, 4>(W, X, Y, M, K, N, red);
 }
 
-// Controller tail over rows: a = G_z . g_z, f = F_z . g_z (both [N, M]), then
-// out_z = cur_z - tanh(f) * cur_z + tanh(a) * msg_z (inkling2_control_blend_f32).
-// Grid (ceil(M / 16), ceil(N / 16), problems), block (32, split-K waves).
+// ---- compact controller weights: F16 [M, K] rows, widened in-register ------------------
+// The weight operand is the stored F16 halves: wh = the half, wl = +0 (the value
+// hl_split(widen(h)) yields for every finite half, -0 and the subnormals included);
+// all three WMMAs per step, the split-K slices and the wave-ordered sum are the F32
+// kernels', so each output is bitwise the F32 kernel fed the widened weights.
+
+// Grid (ceil(M / 32), ceil(N / 16), problems), block (32, split-K waves).
+__launch_bounds__(256)
+extern "C" __global__ void inkling2_gemm_hilo_h16(HlPtrs W, HlPtrs X, HlPtrs Y, int M, int K, int N)
+{
+    extern __shared__ float red[];
+    hl_gemm_h16<2, 1, 4>(W, X, Y, M, K, N, red);
+}
+
+// Grid (ceil(M / 32), ceil(N / 32), problems), block (32, split-K waves).
+__launch_bounds__(256)
+extern "C" __global__ void inkling2_gemm_hilo_h16_n32(HlPtrs W, HlPtrs X, HlPtrs Y, int M, int K, int N)
+{
+    extern __shared__ float red[];
+    hl_gemm_h16<2, 2, 4>(W, X, Y, M, K, N, red);
+}
+
+// One activation row (N == 1, decode). Grid (ceil(M / 16), 1, problems), block
+// (32, split-K waves); bitwise the tiled kernels' row.
+__launch_bounds__(256)
+extern "C" __global__ void inkling2_gemm_hilo_h16_r1(HlPtrs W, HlPtrs X, HlPtrs Y, int M, int K, int N)
+{
+    extern __shared__ float red[];
+    hl_gemm_h16<1, 1, 4>(W, X, Y, M, K, N, red);
+}
+
+// Controller tail over rows: a = G_z . g_z, f = F_z . g_z (both [N, M]; G, F the F16
+// [M, K] gain / forget weights), then out_z = cur_z - tanh(f) * cur_z + tanh(a) * msg_z
+// (inkling2_control_blend_f32). Grid (ceil(M / 16), ceil(N / 16), problems), block
+// (32, split-K waves).
 __launch_bounds__(256)
 extern "C" __global__ void inkling2_control_up_blend_hilo(
     HlPtrs G, HlPtrs F, HlPtrs X, HlPtrs CUR, HlPtrs MSG, HlPtrs OUT, int M, int K, int N)
@@ -282,9 +493,9 @@ extern "C" __global__ void inkling2_control_up_blend_hilo(
     const int z = blockIdx.z;
     const int row0 = blockIdx.x * 16;
     const int col0 = blockIdx.y * 16;
-    const float* w[2] = {G.p[z], F.p[z]};
+    const _Float16* w[2] = {(const _Float16*)G.p[z], (const _Float16*)F.p[z]};
     float8_t acc[2][1][1];
-    hl_tile<1, 1, 2, 4>(w, X.p[z], M, K, N, row0, col0, acc, red);
+    hl_tile_h16<1, 1, 2, 4>(w, X.p[z], M, K, N, row0, col0, acc, red);
     if (threadIdx.y != 0) return;
     const int m = row0 + (threadIdx.x & 15);
     if (m >= M) return;
@@ -513,6 +724,180 @@ __device__ __forceinline__ void hl_gemm(const HlPtrs& W, const HlPtrs& X, const 
     }
 }
 
+// ---- F16-weight sibling of hl_tile / hl_gemm (see the block above the h16 kernels) ----
+typedef unsigned short __attribute__((ext_vector_type(16))) u16x16_t;
+typedef _Float16 __attribute__((ext_vector_type(8))) half8_t;
+
+// The stored halves (sixteen K values as two 16-B loads) as the WMMA B operand.
+__device__ __forceinline__ void hl_weight_h16(half8_t r0, half8_t r1, half16_t& wh, half16_t& wl)
+{
+    const u16x16_t b = __builtin_bit_cast(u16x16_t, __builtin_shufflevector(r0, r1, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15));
+    wh = __builtin_bit_cast(half16_t, b);
+    wl = (half16_t){0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0};
+}
+
+template <int TM, int TN, int NW, int U>
+__device__ __forceinline__ void hl_tile_h16(
+    const _Float16* const* w, const float* x, int M, int K, int N, int row0, int col0,
+    float8_t (&out)[NW][TM][TN], float* red)
+{
+    const int lane = threadIdx.x;
+    const int wave = threadIdx.y;
+    const int ks = blockDim.y;
+    const int lm = lane & 15;
+    const int steps = K >> 4;
+    const int chunk = (steps + ks - 1) / ks;
+    const int s0 = min(steps, wave * chunk);
+    const int s1 = min(steps, s0 + chunk);
+
+    const _Float16* wp[NW][TM];
+    bool win[TM];
+#pragma unroll
+    for (int tm = 0; tm < TM; ++tm) {
+        const int r = row0 + tm * 16 + lm;
+        win[tm] = r < M;
+#pragma unroll
+        for (int q = 0; q < NW; ++q) wp[q][tm] = w[q] + (size_t)(win[tm] ? r : 0) * K;
+    }
+    const float* xp[TN];
+    bool xin[TN];
+#pragma unroll
+    for (int tn = 0; tn < TN; ++tn) {
+        const int c = col0 + tn * 16 + lm;
+        xin[tn] = c < N;
+        xp[tn] = x + (size_t)(xin[tn] ? c : 0) * K;
+    }
+
+    float8_t hh[NW][TM][TN], cr[NW][TM][TN];
+#pragma unroll
+    for (int q = 0; q < NW; ++q)
+#pragma unroll
+        for (int tm = 0; tm < TM; ++tm)
+#pragma unroll
+            for (int tn = 0; tn < TN; ++tn) {
+                hh[q][tm][tn] = (float8_t){0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+                cr[q][tm][tn] = hh[q][tm][tn];
+            }
+
+    const f32x4_t z4 = {0.f, 0.f, 0.f, 0.f};
+    const half8_t zh = {0, 0, 0, 0, 0, 0, 0, 0};
+    for (int s = s0; s < s1; s += U) {
+        f32x4_t xv[U][TN][4];
+        half8_t wv[U][NW][TM][2];
+#pragma unroll
+        for (int u = 0; u < U; ++u) {
+            const int ko = (s + u) << 4;
+            const bool live = s + u < s1;
+#pragma unroll
+            for (int tn = 0; tn < TN; ++tn)
+#pragma unroll
+                for (int h = 0; h < 4; ++h) xv[u][tn][h] = live ? *(const f32x4_t*)(xp[tn] + ko + 4 * h) : z4;
+#pragma unroll
+            for (int q = 0; q < NW; ++q)
+#pragma unroll
+                for (int tm = 0; tm < TM; ++tm)
+#pragma unroll
+                    for (int h = 0; h < 2; ++h)
+                        wv[u][q][tm][h] = live ? *(const half8_t*)(wp[q][tm] + ko + 8 * h) : zh;
+        }
+#pragma unroll
+        for (int u = 0; u < U; ++u) {
+            if (s + u >= s1) break;
+            half16_t xh[TN], xl[TN];
+#pragma unroll
+            for (int tn = 0; tn < TN; ++tn) {
+                if (!xin[tn])
+#pragma unroll
+                    for (int h = 0; h < 4; ++h) xv[u][tn][h] = z4;
+                hl_split(xv[u][tn], xh[tn], xl[tn]);
+            }
+#pragma unroll
+            for (int q = 0; q < NW; ++q)
+#pragma unroll
+                for (int tm = 0; tm < TM; ++tm) {
+                    if (!win[tm]) { wv[u][q][tm][0] = zh; wv[u][q][tm][1] = zh; }
+                    half16_t wh, wl;
+                    hl_weight_h16(wv[u][q][tm][0], wv[u][q][tm][1], wh, wl);
+#pragma unroll
+                    for (int tn = 0; tn < TN; ++tn) {
+                        hh[q][tm][tn] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(xh[tn], wh, hh[q][tm][tn]);
+                        cr[q][tm][tn] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(xh[tn], wl, cr[q][tm][tn]);
+                        cr[q][tm][tn] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(xl[tn], wh, cr[q][tm][tn]);
+                    }
+                }
+        }
+    }
+
+#pragma unroll
+    for (int q = 0; q < NW; ++q)
+#pragma unroll
+        for (int tm = 0; tm < TM; ++tm)
+#pragma unroll
+            for (int tn = 0; tn < TN; ++tn)
+#pragma unroll
+                for (int j = 0; j < 8; ++j)
+                    out[q][tm][tn][j] = hh[q][tm][tn][j] + cr[q][tm][tn][j] * HL_LO_INV;
+
+    if (ks > 1) {
+        constexpr int NA = NW * TM * TN * 8;
+        if (wave > 0) {
+            float* dst = red + (size_t)(wave - 1) * NA * 32;
+            int i = 0;
+#pragma unroll
+            for (int q = 0; q < NW; ++q)
+#pragma unroll
+                for (int tm = 0; tm < TM; ++tm)
+#pragma unroll
+                    for (int tn = 0; tn < TN; ++tn)
+#pragma unroll
+                        for (int j = 0; j < 8; ++j) dst[(i++) * 32 + lane] = out[q][tm][tn][j];
+        }
+        __syncthreads();
+        if (wave == 0) {
+            for (int v = 1; v < ks; ++v) {
+                const float* src = red + (size_t)(v - 1) * NA * 32;
+                int i = 0;
+#pragma unroll
+                for (int q = 0; q < NW; ++q)
+#pragma unroll
+                    for (int tm = 0; tm < TM; ++tm)
+#pragma unroll
+                        for (int tn = 0; tn < TN; ++tn)
+#pragma unroll
+                            for (int j = 0; j < 8; ++j) out[q][tm][tn][j] += src[(i++) * 32 + lane];
+            }
+        }
+    }
+}
+
+// Y_z [N, M] = X_z [N, K] . W_z [M, K]^T (W_z F16), z = blockIdx.z.
+template <int TM, int TN, int U>
+__device__ __forceinline__ void hl_gemm_h16(const HlPtrs& W, const HlPtrs& X, const HlPtrs& Y, int M, int K, int N, float* red)
+{
+    const int z = blockIdx.z;
+    const int row0 = blockIdx.x * 16 * TM;
+    const int col0 = blockIdx.y * 16 * TN;
+    const _Float16* w[1] = {(const _Float16*)W.p[z]};
+    float8_t acc[1][TM][TN];
+    hl_tile_h16<TM, TN, 1, U>(w, X.p[z], M, K, N, row0, col0, acc, red);
+    if (threadIdx.y != 0) return;
+    float* y = (float*)Y.p[z];
+    const int lm = threadIdx.x & 15;
+    const int kg = threadIdx.x >> 4;
+#pragma unroll
+    for (int tm = 0; tm < TM; ++tm) {
+        const int m = row0 + tm * 16 + lm;
+        if (m >= M) continue;
+#pragma unroll
+        for (int tn = 0; tn < TN; ++tn)
+#pragma unroll
+            for (int j = 0; j < 8; ++j) {
+                const int n = col0 + tn * 16 + 2 * j + kg;
+                if (n < N) y[(size_t)n * M + m] = acc[0][tm][tn][j];
+            }
+    }
+}
+
 // Grid (ceil(M / 32), ceil(N / 16), problems), block (32, split-K waves).
 __launch_bounds__(256)
 extern "C" __global__ void inkling2_gemm_hilo_f32_gfx11(HlPtrs W, HlPtrs X, HlPtrs Y, int M, int K, int N)
@@ -539,9 +924,41 @@ extern "C" __global__ void inkling2_gemm_hilo_f32_r1_gfx11(HlPtrs W, HlPtrs X, H
     hl_gemm<1, 1, 4>(W, X, Y, M, K, N, red);
 }
 
-// Controller tail over rows: a = G_z . g_z, f = F_z . g_z (both [N, M]), then
-// out_z = cur_z - tanh(f) * cur_z + tanh(a) * msg_z (inkling2_control_blend_f32).
-// Grid (ceil(M / 16), ceil(N / 16), problems), block (32, split-K waves).
+// ---- compact controller weights: F16 [M, K] rows, widened in-register ------------------
+// The weight operand is the stored F16 halves: wh = the half, wl = +0 (the value
+// hl_split(widen(h)) yields for every finite half, -0 and the subnormals included);
+// all three WMMAs per step, the split-K slices and the wave-ordered sum are the F32
+// kernels', so each output is bitwise the F32 kernel fed the widened weights.
+
+// Grid (ceil(M / 32), ceil(N / 16), problems), block (32, split-K waves).
+__launch_bounds__(256)
+extern "C" __global__ void inkling2_gemm_hilo_h16_gfx11(HlPtrs W, HlPtrs X, HlPtrs Y, int M, int K, int N)
+{
+    extern __shared__ float red[];
+    hl_gemm_h16<2, 1, 2>(W, X, Y, M, K, N, red);
+}
+
+// Grid (ceil(M / 32), ceil(N / 32), problems), block (32, split-K waves).
+__launch_bounds__(256)
+extern "C" __global__ void inkling2_gemm_hilo_h16_n32_gfx11(HlPtrs W, HlPtrs X, HlPtrs Y, int M, int K, int N)
+{
+    extern __shared__ float red[];
+    hl_gemm_h16<2, 2, 2>(W, X, Y, M, K, N, red);
+}
+
+// One activation row (N == 1). Grid (ceil(M / 16), 1, problems), block (32,
+// split-K waves); bitwise the tiled kernels' row.
+__launch_bounds__(256)
+extern "C" __global__ void inkling2_gemm_hilo_h16_r1_gfx11(HlPtrs W, HlPtrs X, HlPtrs Y, int M, int K, int N)
+{
+    extern __shared__ float red[];
+    hl_gemm_h16<1, 1, 4>(W, X, Y, M, K, N, red);
+}
+
+// Controller tail over rows: a = G_z . g_z, f = F_z . g_z (both [N, M]; G, F the F16
+// [M, K] gain / forget weights), then out_z = cur_z - tanh(f) * cur_z + tanh(a) * msg_z
+// (inkling2_control_blend_f32). Grid (ceil(M / 16), ceil(N / 16), problems), block
+// (32, split-K waves).
 __launch_bounds__(256)
 extern "C" __global__ void inkling2_control_up_blend_hilo_gfx11(
     HlPtrs G, HlPtrs F, HlPtrs X, HlPtrs CUR, HlPtrs MSG, HlPtrs OUT, int M, int K, int N)
@@ -550,9 +967,9 @@ extern "C" __global__ void inkling2_control_up_blend_hilo_gfx11(
     const int z = blockIdx.z;
     const int row0 = blockIdx.x * 16;
     const int col0 = blockIdx.y * 16;
-    const float* w[2] = {G.p[z], F.p[z]};
+    const _Float16* w[2] = {(const _Float16*)G.p[z], (const _Float16*)F.p[z]};
     float8_t acc[2][1][1];
-    hl_tile<1, 1, 2, 2>(w, X.p[z], M, K, N, row0, col0, acc, red);
+    hl_tile_h16<1, 1, 2, 2>(w, X.p[z], M, K, N, row0, col0, acc, red);
     if (threadIdx.y != 0) return;
     const int m = row0 + (threadIdx.x & 15);
     if (m >= M) return;
@@ -594,6 +1011,9 @@ pub const INKLING2_HILO_FLAT_GFX11_MODULE: &str = "inkling2_hilo_flat_gfx11";
 /// every root a separate 8-byte kernel parameter at the incumbent's table-slot offset.
 pub const INKLING2_GEMM_HILO_F32_R1_FLAT_GFX11: &str = "inkling2_gemm_hilo_f32_r1_flat_gfx11";
 
+/// The F16-weight sibling of [`INKLING2_GEMM_HILO_F32_R1_FLAT_GFX11`] (the loop controller down, compact backing).
+pub const INKLING2_GEMM_HILO_H16_R1_FLAT_GFX11: &str = "inkling2_gemm_hilo_h16_r1_flat_gfx11";
+
 /// The exact-gfx1151 flat controller up+blend, the same flattening of `inkling2_control_up_blend_hilo_gfx11`.
 pub const INKLING2_CONTROL_UP_BLEND_HILO_FLAT_GFX11: &str =
     "inkling2_control_up_blend_hilo_flat_gfx11";
@@ -611,27 +1031,43 @@ pub const INKLING2_HILO_FLAT_GFX12_MODULE: &str = "inkling2_hilo_gemm_flat_gfx12
 /// incumbent's table-slot offsets.
 pub const INKLING2_GEMM_HILO_F32_R1_FLAT_GFX12: &str = "inkling2_gemm_hilo_f32_r1_flat_gfx12";
 
+/// The F16-weight sibling of [`INKLING2_GEMM_HILO_F32_R1_FLAT_GFX12`] (the loop controller down, compact
+/// backing: the stored half is the WMMA `wh`, `wl = +0`).
+pub const INKLING2_GEMM_HILO_H16_R1_FLAT_GFX12: &str = "inkling2_gemm_hilo_h16_r1_flat_gfx12";
+
 /// The exact-gfx1201 flat controller up+blend, the same flattening of `inkling2_control_up_blend_hilo`.
 pub const INKLING2_CONTROL_UP_BLEND_HILO_FLAT_GFX12: &str =
     "inkling2_control_up_blend_hilo_flat_gfx12";
 
 /// gfx12 owned kernels of the one-row projection and the controller up+blend: [`INKLING2_HILO_HIP_SRC`]
-/// verbatim (every incumbent kernel stays in the object) with the two flat kernels appended. Kernarg image,
-/// grid, block and dynamic LDS of every launch equal the incumbent's. Pinned object `b51f95c5…` (census
-/// closure object `hilo_flat_gfx12`).
+/// verbatim (every incumbent kernel stays in the object) with the three flat kernels appended (F32 r1, F16
+/// r1, F16-weight up+blend). Kernarg image, grid, block and dynamic LDS of every launch equal the
+/// incumbent's.
 pub const INKLING2_HILO_FLAT_GFX12_HIP_SRC: &str = include_str!("inkling2_hilo_flat_gfx12.hip");
 
-/// The flat object of one owned card: module, source and the two flat symbols.
+/// The flat object of one owned card: module, source and the flat symbols (F32 and compact-F16 one-row
+/// projections, the up+blend).
 struct HiloFlatObject {
     module: &'static str,
     src: &'static str,
-    r1: &'static str,
+    r1_f32: &'static str,
+    r1_h16: &'static str,
     blend: &'static str,
+}
+
+impl HiloFlatObject {
+    /// The one-row projection symbol of a weight format.
+    fn r1(&self, wfmt: HiloWeights) -> &'static str {
+        match wfmt {
+            HiloWeights::F32 => self.r1_f32,
+            HiloWeights::F16 => self.r1_h16,
+        }
+    }
 }
 
 /// One problem of [`Gpu::inkling2_gemm_hilo_f32`]: `y [n, m] = x [n, k] . w [m, k]^T`.
 pub struct Inkling2HiloGemm<'a> {
-    /// F32 `[m, k]` weight.
+    /// `[m, k]` weight: F32, or the compact F16 backing (F16 dtype); one launch, one format.
     pub w: &'a GpuTensor,
     /// F32 `[n, k]` activation rows.
     pub x: &'a GpuTensor,
@@ -641,9 +1077,9 @@ pub struct Inkling2HiloGemm<'a> {
 
 /// One controller of [`Gpu::inkling2_control_up_blend_hilo`].
 pub struct Inkling2HiloBlend<'a> {
-    /// F32 `[m, k]` gain weight `G`.
+    /// Compact F16 `[m, k]` gain weight `G`.
     pub gain_w: &'a GpuTensor,
-    /// F32 `[m, k]` forget weight `F`.
+    /// Compact F16 `[m, k]` forget weight `F`.
     pub forget_w: &'a GpuTensor,
     /// F32 `[n, k]` down-projected rows `g`.
     pub g: &'a GpuTensor,
@@ -736,6 +1172,53 @@ fn hl_flat_params(sets: &[&HlPtrs], m: &i32, k: &i32, n: &i32) -> Vec<*mut c_voi
     params
 }
 
+/// Storage of the weight operand of a hi/lo projection launch.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HiloWeights {
+    /// F32 `[m, k]` (attention sinks, dynamic conv taps).
+    F32,
+    /// The compact F16 backing `[m, k]` (loop controllers), widened in-register.
+    F16,
+}
+
+impl HiloWeights {
+    /// The format of a weight tensor, `None` for any other dtype.
+    pub fn of(t: &GpuTensor) -> Option<Self> {
+        match t.dtype {
+            DType::F32 => Some(Self::F32),
+            DType::F16 => Some(Self::F16),
+            _ => None,
+        }
+    }
+}
+
+/// The one weight format of a launch's weights; an empty set, a dtype other than F32 / F16
+/// or a mix is an error (a launch never half-converts).
+pub(crate) fn hilo_weights<'a>(
+    what: &str,
+    ws: impl Iterator<Item = &'a GpuTensor>,
+) -> HipResult<HiloWeights> {
+    let mut fmt = None;
+    for t in ws {
+        let f = HiloWeights::of(t).ok_or_else(|| {
+            HipError::new(
+                0,
+                &format!(
+                    "{what}: weight dtype {:?} (F32 or compact F16 only)",
+                    t.dtype
+                ),
+            )
+        })?;
+        if *fmt.get_or_insert(f) != f {
+            return Err(HipError::new(
+                0,
+                &format!("{what}: one launch carries one weight format, got F32 and F16"),
+            ));
+        }
+    }
+    fmt.ok_or_else(|| HipError::new(0, &format!("{what}: no problems")))
+}
+
 impl Gpu {
     /// `(module, source, symbol suffix)` of this card's hi/lo kernels: the gfx12
     /// WMMA source (no suffix) or its gfx11 sibling (`_gfx11`). Callers have
@@ -759,7 +1242,7 @@ impl Gpu {
         m: usize,
         k: usize,
         n: usize,
-        f32_extents: &[(&GpuTensor, usize, bool)],
+        extents: &[(&GpuTensor, usize, bool)],
     ) -> HipResult<()> {
         let bad = |msg: String| Err(HipError::new(0, &format!("{what}: {msg}")));
         if !self.arch_caps.has_wmma_w32_gfx12() && !self.arch_caps.has_wmma_w32() {
@@ -783,12 +1266,14 @@ impl Gpu {
         {
             return bad(format!("shape m={m} k={k} n={n} exceeds i32"));
         }
-        for &(t, floats, aligned) in f32_extents {
-            if t.buf.size() < floats * 4 {
+        for &(t, elems, aligned) in extents {
+            let elem_bytes = if t.dtype == DType::F16 { 2 } else { 4 };
+            if t.buf.size() < elems * elem_bytes {
                 return bad(format!(
-                    "operand of {} bytes < {} F32 elements",
+                    "operand of {} bytes < {} elements of {} bytes",
                     t.buf.size(),
-                    floats
+                    elems,
+                    elem_bytes
                 ));
             }
             if aligned && (t.buf.as_ptr() as usize) % 16 != 0 {
@@ -808,7 +1293,8 @@ impl Gpu {
         k: usize,
         n: usize,
     ) -> HipResult<()> {
-        if let Some(r) = self.owned_hilo_gemm(problems, m, k, n) {
+        let wfmt = hilo_weights("inkling2_gemm_hilo_f32", problems.iter().map(|p| p.w))?;
+        if let Some(r) = self.owned_hilo_gemm(problems, m, k, n, wfmt) {
             return r;
         }
         let mut ext = Vec::with_capacity(problems.len() * 3);
@@ -822,12 +1308,13 @@ impl Gpu {
         // column tiles are the only source of waves (sinks, dynamic taps):
         // 16-row tiles. Wider M (controller down) takes 32-row tiles, half the
         // operand traffic per output.
-        let (base, m_tile, n_tile, accs) = if n == 1 {
-            ("inkling2_gemm_hilo_f32_r1", 16, 16, 8)
-        } else if m >= 64 {
-            ("inkling2_gemm_hilo_f32_n32", 32, 32, 32)
-        } else {
-            ("inkling2_gemm_hilo_f32", 32, 16, 16)
+        let (base, m_tile, n_tile, accs) = match (wfmt, n == 1, m >= 64) {
+            (HiloWeights::F32, true, _) => ("inkling2_gemm_hilo_f32_r1", 16, 16, 8),
+            (HiloWeights::F32, false, true) => ("inkling2_gemm_hilo_f32_n32", 32, 32, 32),
+            (HiloWeights::F32, false, false) => ("inkling2_gemm_hilo_f32", 32, 16, 16),
+            (HiloWeights::F16, true, _) => ("inkling2_gemm_hilo_h16_r1", 16, 16, 8),
+            (HiloWeights::F16, false, true) => ("inkling2_gemm_hilo_h16_n32", 32, 32, 32),
+            (HiloWeights::F16, false, false) => ("inkling2_gemm_hilo_h16", 32, 16, 16),
         };
         let (module, src, suffix) = self.inkling2_hilo_target();
         let sym = format!("{base}{suffix}");
@@ -877,6 +1364,12 @@ impl Gpu {
                 &format!(
                     "inkling2_gemm_hilo_f32_r1_owned: shape m={m} k={k} n={n} is not the sink ({INKLING2_HILO_SINK_M}, {INKLING2_HILO_SINK_K}, 1)"
                 ),
+            ));
+        }
+        if HiloWeights::of(problem.w) != Some(HiloWeights::F32) {
+            return Err(HipError::new(
+                0,
+                "inkling2_gemm_hilo_f32_r1_owned: the sink weight is F32",
             ));
         }
         if self.arch_caps.has_wmma_w32_gfx12() || !self.arch_caps.has_wmma_w32() {
@@ -931,18 +1424,23 @@ impl Gpu {
     }
 
     /// Exact-gfx1151 / gfx1201 flat form of the one-row [`Self::inkling2_gemm_hilo_f32`] (`n == 1`): the
-    /// [`INKLING2_GEMM_HILO_F32_R1_FLAT_GFX11`] kernel, the incumbent r1 arithmetic with every root a separate
-    /// kernel parameter. Same grid, block, dynamic LDS and kernarg bytes as the incumbent r1 launch; any other
-    /// card or row count is an error, never a fallback. The incumbent launcher and symbol are untouched.
-    pub fn inkling2_gemm_hilo_f32_r1_flat(
+    /// F32-weight kernel ([`INKLING2_GEMM_HILO_F32_R1_FLAT_GFX11`] / [`INKLING2_GEMM_HILO_F32_R1_FLAT_GFX12`]:
+    /// sink, dynamic taps) or the compact-F16-weight kernel ([`INKLING2_GEMM_HILO_H16_R1_FLAT_GFX11`] /
+    /// [`INKLING2_GEMM_HILO_H16_R1_FLAT_GFX12`]: controller down) of the card, the incumbent r1 arithmetic with
+    /// every root a separate kernel parameter. Same grid, block, dynamic LDS and kernarg bytes as the incumbent
+    /// r1 launch; any other card or row count is an error, never a fallback. The incumbent launcher and symbol
+    /// are untouched.
+    pub fn inkling2_gemm_hilo_r1_flat(
         &mut self,
         problems: &[Inkling2HiloGemm<'_>],
         m: usize,
         k: usize,
         n: usize,
+        wfmt: HiloWeights,
     ) -> HipResult<()> {
-        const WHAT: &str = "inkling2_gemm_hilo_f32_r1_flat";
+        const WHAT: &str = "inkling2_gemm_hilo_r1_flat";
         let obj = self.inkling2_hilo_flat_object(WHAT)?;
+        let sym = obj.r1(wfmt);
         if n != 1 {
             return Err(HipError::new(
                 0,
@@ -955,7 +1453,7 @@ impl Gpu {
         }
         self.inkling2_hilo_check(WHAT, problems.len(), m, k, n, &ext)?;
         self.bind_thread()?;
-        self.ensure_kernel(obj.module, obj.src, obj.r1)?;
+        self.ensure_kernel(obj.module, obj.src, sym)?;
         let w = HlPtrs::of(problems.iter().map(|p| p.w));
         let x = HlPtrs::of(problems.iter().map(|p| p.x));
         let y = HlPtrs::of(problems.iter().map(|p| p.y));
@@ -963,7 +1461,7 @@ impl Gpu {
         let ks = split_k(k);
         let mut params = hl_flat_params(&[&w, &x, &y], &mi, &ki, &ni);
         self.launch_maybe_blob(
-            obj.r1,
+            sym,
             [m.div_ceil(16) as u32, 1, problems.len() as u32],
             [32, ks as u32, 1],
             red_bytes(ks, 8),
@@ -978,14 +1476,16 @@ impl Gpu {
             Ok(HiloFlatObject {
                 module: INKLING2_HILO_FLAT_GFX11_MODULE,
                 src: INKLING2_HILO_FLAT_GFX11_HIP_SRC,
-                r1: INKLING2_GEMM_HILO_F32_R1_FLAT_GFX11,
+                r1_f32: INKLING2_GEMM_HILO_F32_R1_FLAT_GFX11,
+                r1_h16: INKLING2_GEMM_HILO_H16_R1_FLAT_GFX11,
                 blend: INKLING2_CONTROL_UP_BLEND_HILO_FLAT_GFX11,
             })
         } else if self.arch_caps.is_gfx1201() {
             Ok(HiloFlatObject {
                 module: INKLING2_HILO_FLAT_GFX12_MODULE,
                 src: INKLING2_HILO_FLAT_GFX12_HIP_SRC,
-                r1: INKLING2_GEMM_HILO_F32_R1_FLAT_GFX12,
+                r1_f32: INKLING2_GEMM_HILO_F32_R1_FLAT_GFX12,
+                r1_h16: INKLING2_GEMM_HILO_H16_R1_FLAT_GFX12,
                 blend: INKLING2_CONTROL_UP_BLEND_HILO_FLAT_GFX12,
             })
         } else {
@@ -997,10 +1497,11 @@ impl Gpu {
     }
 
     /// Controller tail for every problem `z` over `n` rows: `a = G g`,
-    /// `f = F g` (`G`, `F` F32 `[m, k]`, `g` F32 `[n, k]`), then
-    /// `out = cur - tanh(f) cur + tanh(a) msg` (`[n, m]`). hi/lo F16 WMMA (see
-    /// the module docs); gfx12 / gfx11, `k % 16 == 0`, 16-byte aligned weights
-    /// and `g`, contiguous rows.
+    /// `f = F g` (`G`, `F` the compact F16 `[m, k]` gain / forget weights, `g` F32
+    /// `[n, k]`), then `out = cur - tanh(f) cur + tanh(a) msg` (`[n, m]`). hi/lo F16
+    /// WMMA (see the module docs); gfx12 / gfx11, `k % 16 == 0`, 16-byte aligned
+    /// weights and `g`, contiguous rows. An F32 weight is an error: the controllers
+    /// have exactly one backing.
     pub fn inkling2_control_up_blend_hilo(
         &mut self,
         problems: &[Inkling2HiloBlend<'_>],
@@ -1008,6 +1509,16 @@ impl Gpu {
         k: usize,
         n: usize,
     ) -> HipResult<()> {
+        let wfmt = hilo_weights(
+            "inkling2_control_up_blend_hilo",
+            problems.iter().flat_map(|p| [p.gain_w, p.forget_w]),
+        )?;
+        if wfmt != HiloWeights::F16 {
+            return Err(HipError::new(
+                0,
+                "inkling2_control_up_blend_hilo: gain / forget weights must be the compact F16 backing",
+            ));
+        }
         if let Some(r) = self.owned_hilo_blend(problems, m, k, n) {
             return r;
         }
@@ -1080,6 +1591,16 @@ impl Gpu {
     ) -> HipResult<()> {
         const WHAT: &str = "inkling2_control_up_blend_hilo_flat";
         let obj = self.inkling2_hilo_flat_object(WHAT)?;
+        let wfmt = hilo_weights(
+            WHAT,
+            problems.iter().flat_map(|p| [p.gain_w, p.forget_w]),
+        )?;
+        if wfmt != HiloWeights::F16 {
+            return Err(HipError::new(
+                0,
+                &format!("{WHAT}: gain / forget weights must be the compact F16 backing"),
+            ));
+        }
         let mut ext = Vec::with_capacity(problems.len() * 6);
         for p in problems {
             ext.extend([
@@ -1264,13 +1785,19 @@ mod tests {
             INKLING2_HILO_FLAT_GFX11_HIP_SRC,
             INKLING2_GEMM_HILO_F32_R1_FLAT_GFX11,
         );
-        let want: Vec<(String, usize)> = ["W", "X", "Y"]
+        let want_gemm: Vec<(String, usize)> = ["W", "X", "Y"]
             .iter()
             .flat_map(|t| (0..4).map(move |z| format!("{t}{z}")))
             .chain(["M", "K", "N"].map(String::from))
             .zip((0..12).map(|i| 8 * i).chain([96, 100, 104]))
             .collect();
-        assert_eq!(gemm, want);
+        assert_eq!(gemm, want_gemm);
+
+        let h16 = kernel_params(
+            INKLING2_HILO_FLAT_GFX11_HIP_SRC,
+            INKLING2_GEMM_HILO_H16_R1_FLAT_GFX11,
+        );
+        assert_eq!(h16, want_gemm);
 
         let blend = kernel_params(
             INKLING2_HILO_FLAT_GFX11_HIP_SRC,
@@ -1306,10 +1833,29 @@ mod tests {
             INKLING2_HILO_GFX11_HIP_SRC,
             "// Y_z [N, M] = X_z [N, K] . W_z [M, K]^T, z = blockIdx.z",
         );
-        let flat = span(INKLING2_HILO_FLAT_GFX11_HIP_SRC, "// Scalar-kept root");
+        let flat = span(
+            INKLING2_HILO_FLAT_GFX11_HIP_SRC,
+            "// ---- F16-weight sibling of hl_tile",
+        );
         assert!(
             inc.contains("hl_tile") && inc.contains("__builtin_amdgcn_wmma_f32_16x16x16_f16_w32")
         );
+        assert_eq!(inc, flat);
+
+        // The F16-weight sibling (compact controller backing), from its typedefs through hl_tile_h16.
+        let h16 = |src: &str, end: &str| -> String {
+            let a = src
+                .find("typedef unsigned short __attribute__((ext_vector_type(16))) u16x16_t;")
+                .expect("h16 typedefs");
+            let b = src.find(end).expect("end marker");
+            src[a..b].trim().to_owned()
+        };
+        let inc = h16(
+            INKLING2_HILO_GFX11_HIP_SRC,
+            "// Y_z [N, M] = X_z [N, K] . W_z [M, K]^T (W_z F16), z = blockIdx.z",
+        );
+        let flat = h16(INKLING2_HILO_FLAT_GFX11_HIP_SRC, "// Scalar-kept root");
+        assert!(inc.contains("hl_tile_h16") && inc.contains("hl_weight_h16"));
         assert_eq!(inc, flat);
     }
 
@@ -1321,12 +1867,16 @@ mod tests {
             "hl_tile<1, 1, 1, 4>(w, ink_pick4(X0, X1, X2, X3, z), M, K, N, row0, col0, acc, red)"
         ));
         assert!(flat.contains(
-            "hl_tile<1, 1, 2, 2>(w, ink_pick4(X0, X1, X2, X3, z), M, K, N, row0, col0, acc, red)"
+            "hl_tile_h16<1, 1, 1, 4>(w, ink_pick4(X0, X1, X2, X3, z), M, K, N, row0, col0, acc, red)"
         ));
-        assert_eq!(flat.matches("__launch_bounds__(256)").count(), 2);
+        assert!(flat.contains(
+            "hl_tile_h16<1, 1, 2, 2>(w, ink_pick4(X0, X1, X2, X3, z), M, K, N, row0, col0, acc, red)"
+        ));
+        assert_eq!(flat.matches("__launch_bounds__(256)").count(), 3);
         let inc = INKLING2_HILO_GFX11_HIP_SRC;
         assert!(inc.contains("hl_gemm<1, 1, 4>(W, X, Y, M, K, N, red)"));
-        assert!(inc.contains("hl_tile<1, 1, 2, 2>(w, X.p[z], M, K, N, row0, col0, acc, red)"));
+        assert!(inc.contains("hl_tile_h16<1, 1, 2, 2>(w, X.p[z], M, K, N, row0, col0, acc, red)"));
+        assert!(inc.contains("hl_gemm_h16<1, 1, 4>(W, X, Y, M, K, N, red)"));
         // The blend epilogue is the incumbent's text; the r1 store is the incumbent's `hl_gemm` store at
         // `TM = TN = 1`.
         for line in [

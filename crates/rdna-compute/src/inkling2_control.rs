@@ -12,8 +12,9 @@
 //! g   = down · (RMSNorm(cur,1e-6) ‖ RMSNorm(msg,1e-6))
 //! ```
 //! with `down: [rank, 2·n_embd]`, `gain G / forget F: [n_embd, rank]`
-//! (model: `n_embd` 2304, `rank` 64). F32 throughout (keep-listed, never
-//! requanted); tanh in F32; bitwise-vs-oracle is the gate.
+//! (model: `n_embd` 2304, `rank` 64). F32 activations and arithmetic (keep-listed,
+//! never requanted); the weights are the compact F16 backing (the on-disk halves,
+//! widened in register, exact); tanh in F32; bitwise-vs-oracle is the gate.
 //!
 //! Phase-1 decomposition (inventory): the two RMSNorms reuse
 //! `rmsnorm_batched`, the three projections reuse the dense GEMV paths, and
@@ -86,6 +87,43 @@ extern "C" __global__ void inkling2_rmsnorm_nogamma_f32(
     const float inv = 1.0f / sqrtf(sh[0] / (float)n + eps);
     for (int i = t; i < n; i += blockDim.x) {
         orow[i] = xr[i] * inv;
+    }
+}
+"#;
+
+/// Runtime module name of [`INKLING2_GEMV_H16W_HIP_SRC`].
+pub const INKLING2_GEMV_H16W_MODULE: &str = "inkling2_gemv_h16w";
+
+/// `gemv_f32` (`kernels/src/gemv.hip`) over the compact F16 controller weights: the same block per
+/// row, the same lane-strided K loop and shared-memory tree, the weight read as a half and widened
+/// in register (`(float)h` is exact), so each `y` is bitwise `gemv_f32` over the widened weights.
+pub const INKLING2_GEMV_H16W_HIP_SRC: &str = r#"
+#include <hip/hip_runtime.h>
+
+extern "C" __global__ void inkling2_gemv_h16w_f32(
+    const _Float16* __restrict__ A,
+    const float* __restrict__ x,
+    float* __restrict__ y,
+    int M, int K,
+    float alpha, float beta
+) {
+    extern __shared__ float sdata[];
+    int row = blockIdx.x;
+    if (row >= M) return;
+
+    float sum = 0.0f;
+    for (int k = threadIdx.x; k < K; k += blockDim.x) {
+        sum += (float)A[row * K + k] * x[k];
+    }
+
+    sdata[threadIdx.x] = sum;
+    __syncthreads();
+    for (int s = blockDim.x / 2; s > 0; s >>= 1) {
+        if (threadIdx.x < s) sdata[threadIdx.x] += sdata[threadIdx.x + s];
+        __syncthreads();
+    }
+    if (threadIdx.x == 0) {
+        y[row] = (beta == 0.0f) ? alpha * sdata[0] : alpha * sdata[0] + beta * y[row];
     }
 }
 "#;
@@ -456,14 +494,73 @@ impl Gpu {
         )
     }
 
+    /// `y = A * x` over a compact F16 weight `a [M, K]` (F32 `x [K]`, F32 `y [M]`):
+    /// [`INKLING2_GEMV_H16W_HIP_SRC`], bitwise `gemv_f32` over the widened weight.
+    pub fn inkling2_gemv_h16w_f32(
+        &mut self,
+        a: &GpuTensor,
+        x: &GpuTensor,
+        y: &GpuTensor,
+    ) -> HipResult<()> {
+        if a.dtype != DType::F16 {
+            return Err(hip_bridge::HipError::new(
+                0,
+                "inkling2_gemv_h16w_f32: weight must be the compact F16 backing",
+            ));
+        }
+        self.bind_thread()?;
+        self.ensure_kernel(
+            INKLING2_GEMV_H16W_MODULE,
+            INKLING2_GEMV_H16W_HIP_SRC,
+            "inkling2_gemv_h16w_f32",
+        )?;
+        let m = a.shape[0] as i32;
+        let k = a.shape[1] as i32;
+        let alpha = 1.0f32;
+        let beta = 0.0f32;
+        let a_ptr = a.buf.as_ptr();
+        let x_ptr = x.buf.as_ptr();
+        let y_ptr = y.buf.as_ptr();
+        let mut params: Vec<*mut c_void> = vec![
+            &a_ptr as *const _ as *mut c_void,
+            &x_ptr as *const _ as *mut c_void,
+            &y_ptr as *const _ as *mut c_void,
+            &m as *const _ as *mut c_void,
+            &k as *const _ as *mut c_void,
+            &alpha as *const _ as *mut c_void,
+            &beta as *const _ as *mut c_void,
+        ];
+        // One block per row, 256 threads (K when smaller), shared-memory tree: gemv_f32's launch.
+        let block_size = 256u32.min(k as u32);
+        self.launch_maybe_blob(
+            "inkling2_gemv_h16w_f32",
+            [m as u32, 1, 1],
+            [block_size, 1, 1],
+            block_size * 4,
+            &mut params,
+            || {
+                let mut b = hip_bridge::KernargBlob::new();
+                b.push_ptr(a_ptr);
+                b.push_ptr(x_ptr);
+                b.push_ptr(y_ptr);
+                b.push_i32(m);
+                b.push_i32(k);
+                b.push_f32(alpha);
+                b.push_f32(beta);
+                b
+            },
+        )
+    }
+
     /// One fused controller step: `out = cur - tanh(F·g)·cur + tanh(G·g)·msg`.
     ///
-    /// `down_w` is F32 `[rank, 2*n_embd]`, `gain_w`/`forget_w` are F32
-    /// `[n_embd, rank]` (brief-01 F32 keep-list weights arrive as device
-    /// buffers). `scratch` is caller-owned F32 space for `gate[2*n_embd]`,
-    /// `g[rank]`, `gain_out[n_embd]`, `forget_out[n_embd]` —
-    /// `4*n_embd + rank` floats. The three projections reuse `gemv_f32`;
-    /// the two input norms use [`Self::inkling2_rmsnorm_nogamma_f32`].
+    /// `down_w` is the compact F16 `[rank, 2*n_embd]`, `gain_w`/`forget_w` the
+    /// compact F16 `[n_embd, rank]` (the loop controllers' one backing: the
+    /// on-disk halves, widened in register). `scratch` is caller-owned F32 space for
+    /// `gate[2*n_embd]`, `g[rank]`, `gain_out[n_embd]`, `forget_out[n_embd]` —
+    /// `4*n_embd + rank` floats. The three projections run
+    /// [`Self::inkling2_gemv_h16w_f32`] (bitwise `gemv_f32` over the widened
+    /// weights); the two input norms use [`Self::inkling2_rmsnorm_nogamma_f32`].
     #[allow(clippy::too_many_arguments)]
     pub fn inkling2_control_f32_gpu(
         &mut self,
@@ -489,9 +586,9 @@ impl Gpu {
         let forget_out = scratch_view(&scratch.buf, 3 * n_embd + rank, n_embd, DType::F32);
         self.inkling2_rmsnorm_nogamma_f32(cur, &gate_cur, 1, n_embd, INKLING2_CONTROL_EPS)?;
         self.inkling2_rmsnorm_nogamma_f32(msg, &gate_msg, 1, n_embd, INKLING2_CONTROL_EPS)?;
-        self.gemv_f32(down_w, &gate, &g)?;
-        self.gemv_f32(gain_w, &g, &gain_out)?;
-        self.gemv_f32(forget_w, &g, &forget_out)?;
+        self.inkling2_gemv_h16w_f32(down_w, &gate, &g)?;
+        self.inkling2_gemv_h16w_f32(gain_w, &g, &gain_out)?;
+        self.inkling2_gemv_h16w_f32(forget_w, &g, &forget_out)?;
         self.inkling2_control_blend_gpu_f32(cur, msg, &gain_out, &forget_out, out, n_embd)
     }
 }
@@ -524,16 +621,31 @@ mod gpu_tests {
         n_embd: usize,
         rank: usize,
     ) -> f32 {
+        // The weights are the compact F16 backing: the reference sees the same (rounded) values.
+        let q = |w: &[f32]| -> (Vec<u16>, Vec<f32>) {
+            let bits: Vec<u16> = w
+                .iter()
+                .map(|&v| half::f16::from_f32(v).to_bits())
+                .collect();
+            let wide = bits
+                .iter()
+                .map(|&b| half::f16::from_bits(b).to_f32())
+                .collect();
+            (bits, wide)
+        };
+        let (down_b, down_h) = q(down_h);
+        let (gain_b, gain_h) = q(gain_h);
+        let (forget_b, forget_h) = q(forget_h);
         let cur = gpu.upload_f32(cur_h, &[n_embd]).expect("cur upload");
         let msg = gpu.upload_f32(msg_h, &[n_embd]).expect("msg upload");
         let down = gpu
-            .upload_f32(down_h, &[rank, 2 * n_embd])
+            .upload_f16_bits(&down_b, &[rank, 2 * n_embd])
             .expect("down upload");
         let gain = gpu
-            .upload_f32(gain_h, &[n_embd, rank])
+            .upload_f16_bits(&gain_b, &[n_embd, rank])
             .expect("gain upload");
         let forget = gpu
-            .upload_f32(forget_h, &[n_embd, rank])
+            .upload_f16_bits(&forget_b, &[n_embd, rank])
             .expect("forget upload");
         let out = gpu.alloc_tensor(&[n_embd], DType::F32).expect("out alloc");
         let scratch = gpu
@@ -544,7 +656,7 @@ mod gpu_tests {
         )
         .expect("control launch");
         let got = gpu.download_f32(&out).expect("download");
-        let want = inkling2_control_f32(cur_h, msg_h, down_h, gain_h, forget_h, n_embd, rank);
+        let want = inkling2_control_f32(cur_h, msg_h, &down_h, &gain_h, &forget_h, n_embd, rank);
         assert_eq!(got.len(), want.len());
         got.iter()
             .zip(want.iter())

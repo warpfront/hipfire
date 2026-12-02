@@ -45,6 +45,8 @@ pub const HILO_DOWN_SYMBOL: &str = "inkling2_hilo_down_pm_gfx1100";
 pub const HALO_HILO_DOWN_SYMBOL: &str = "inkling2_gemm_hilo_f32_r1_flat_gfx11";
 /// The same node family on exact gfx1201 (R9): the flat hi/lo r1 object (48 sinks + 56 down, one symbol).
 pub const R9_HILO_SYMBOL: &str = "inkling2_gemm_hilo_f32_r1_flat_gfx12";
+pub const HALO_HILO_DOWN_H_SYMBOL: &str = "inkling2_gemm_hilo_h16_r1_flat_gfx11";
+pub const HILO_DOWN_H_SYMBOL: &str = "inkling2_hilo_down_h_pm_gfx1100";
 
 /// Build (collect, author, seal, witness) the program of the step at `pos` (the cursor must be `pos`).
 pub fn build(
@@ -113,14 +115,20 @@ pub fn census_key(
     let census = census_of(symbols.iter().copied());
     let approved = approved_census(kv_f16);
     let sinks = nodes.iter().filter(|n| n.symbol == SINK_SYMBOL).count();
-    let hilo: Vec<[u32; 3]> = nodes
-        .iter()
-        .filter(|n| n.symbol == HILO_DOWN_SYMBOL)
-        .map(|n| n.grid)
-        .collect();
-    let dyn_tap = hilo.iter().filter(|g| **g == [2, 1, 2]).count();
-    let ctl_p3 = hilo.iter().filter(|g| **g == [4, 1, 3]).count();
-    let ctl_p1 = hilo.iter().filter(|g| **g == [4, 1, 1]).count();
+    let down_grids = |symbol: &str| -> Vec<[u32; 3]> {
+        nodes
+            .iter()
+            .filter(|n| n.symbol == symbol)
+            .map(|n| n.grid)
+            .collect()
+    };
+    // The F32 twin serves the dynamic conv taps, the compact-F16 twin the loop controllers.
+    let taps = down_grids(HILO_DOWN_SYMBOL);
+    let ctl = down_grids(HILO_DOWN_H_SYMBOL);
+    let hilo: Vec<[u32; 3]> = taps.iter().chain(ctl.iter()).copied().collect();
+    let dyn_tap = taps.iter().filter(|g| **g == [2, 1, 2]).count();
+    let ctl_p3 = ctl.iter().filter(|g| **g == [4, 1, 3]).count();
+    let ctl_p1 = ctl.iter().filter(|g| **g == [4, 1, 1]).count();
     let mut ok = census == approved;
     ok &= sinks == 48 && dyn_tap == 8 && ctl_p3 == 24 && ctl_p1 == 24;
     book.census.push(json!({
@@ -164,14 +172,20 @@ fn census_key_halo(book: &mut Book, authored: Authored, pos: usize, key: &Decode
     let census = census_of_for(arch, symbols.iter().copied());
     let approved = approved_census_on(arch, kv_f16);
     let sinks = nodes.iter().filter(|n| n.symbol == SINK_SYMBOL).count();
-    let hilo: Vec<[u32; 3]> = nodes
-        .iter()
-        .filter(|n| n.symbol == HALO_HILO_DOWN_SYMBOL)
-        .map(|n| n.grid)
-        .collect();
-    let dyn_tap = hilo.iter().filter(|g| **g == [2, 1, 2]).count();
-    let ctl_p3 = hilo.iter().filter(|g| **g == [4, 1, 3]).count();
-    let ctl_p1 = hilo.iter().filter(|g| **g == [4, 1, 1]).count();
+    let down_grids = |symbol: &str| -> Vec<[u32; 3]> {
+        nodes
+            .iter()
+            .filter(|n| n.symbol == symbol)
+            .map(|n| n.grid)
+            .collect()
+    };
+    // The F32 flat object serves the dynamic conv taps, the compact-F16 one the loop controllers.
+    let taps = down_grids(HALO_HILO_DOWN_SYMBOL);
+    let ctl = down_grids(HALO_HILO_DOWN_H_SYMBOL);
+    let hilo: Vec<[u32; 3]> = taps.iter().chain(ctl.iter()).copied().collect();
+    let dyn_tap = taps.iter().filter(|g| **g == [2, 1, 2]).count();
+    let ctl_p3 = ctl.iter().filter(|g| **g == [4, 1, 3]).count();
+    let ctl_p1 = ctl.iter().filter(|g| **g == [4, 1, 1]).count();
     let want_nodes = if kv_f16 { 1024 } else { 1120 };
     let router_symbol = rdna_compute::owned_pm_objects::ROUTER_GFX1151.symbol;
     let router_twins = nodes.iter().filter(|n| n.symbol == router_symbol).count();

@@ -47,9 +47,9 @@ fn every_inkling_program_parses_and_matches_the_census_launch_count() {
     // 976 body launches on gfx1201, 1264 on gfx1100 (route_row + fused down producer) and 1024 on
     // gfx1151 (those plus the one-row projections and the folded o GEMV).
     for (arch, distinct, launches) in [
-        ("gfx1201", 23, 976),
-        ("gfx1100", 22, 1264),
-        ("gfx1151", 23, 1024),
+        ("gfx1201", 24, 976),
+        ("gfx1100", 23, 1264),
+        ("gfx1151", 24, 1024),
     ] {
         let p = program(arch);
         assert_eq!(p.arch, arch);
@@ -221,10 +221,11 @@ fn owned_program(id: &str) -> &'static EmbeddedProgram {
 
 #[test]
 fn the_owned_gfx1100_programs_are_the_incumbent_minus_the_substituted_nodes_plus_the_owned_twins() {
-    const DROPPED: [&str; 7] = [
+    const DROPPED: [&str; 8] = [
         "inkling2_fz_mix_norm_rot_split_f32",
         "inkling2_fz_mix_norm_rot_f32",
         "inkling2_gemm_hilo_f32_r1_gfx11",
+        "inkling2_gemm_hilo_h16_r1_gfx11",
         "inkling2_control_up_blend_hilo_gfx11",
         "inkling2_fz_route_row_f32",
         "inkling2_attn_fa2_partial_pos_gfx11",
@@ -401,8 +402,8 @@ fn the_fused_owned_programs_are_the_owned_lists_with_the_route_pair_fused() {
 /// pair replaced: F16 807 listed + 169 + 48 = 1024; Q8 903 listed (F16 plus the 96 KV-write
 /// launches) + 169 + 48 = 1120.
 const OWNED_HALO_PROGRAMS: [(&str, usize, usize, usize); 2] = [
-    ("inkling2-owned-decode-f16-gfx1151", 22, 807, 1024),
-    ("inkling2-owned-decode-q8-gfx1151", 24, 903, 1120),
+    ("inkling2-owned-decode-f16-gfx1151", 23, 807, 1024),
+    ("inkling2-owned-decode-q8-gfx1151", 25, 903, 1120),
 ];
 const OWNED_HALO_PM_LAUNCHES: usize = 169 + 48;
 
@@ -411,11 +412,12 @@ fn the_owned_gfx1151_programs_are_the_stock_body_with_every_open_family_closed()
     // Incumbent nodes of the stock Halo body that are open (Unknown) or merged into a closure
     // object, or are the hipcc mix the pinned twins replace, or the router pair the PM router twin
     // replaces.
-    const DROPPED: [&str; 11] = [
+    const DROPPED: [&str; 12] = [
         "inkling2_fz_mix_norm_rot_split_f32",
         "inkling2_fz_mix_norm_rot_f32",
         "inkling2_fz_gemv_mq4v2_segs",
         "inkling2_gemm_hilo_f32_r1_gfx11",
+        "inkling2_gemm_hilo_h16_r1_gfx11",
         "inkling2_control_up_blend_hilo_gfx11",
         "inkling2_fz_route_row_f32",
         "moe_grouped_qt44_a8_sym_gfx11_nt4r1",
@@ -425,7 +427,7 @@ fn the_owned_gfx1151_programs_are_the_stock_body_with_every_open_family_closed()
         "gemm_mw16_set_wmma",
     ];
     // `(symbol, module, launches)` of each closure object; the partial differs per KV codec.
-    const CLOSED: [(&str, &str, usize); 10] = [
+    const CLOSED: [(&str, &str, usize); 11] = [
         (
             "inkling2_fz_gemv_mq4v2_segs_flat",
             "inkling2_fuse_row_segs_flat_gfx11",
@@ -434,7 +436,12 @@ fn the_owned_gfx1151_programs_are_the_stock_body_with_every_open_family_closed()
         (
             "inkling2_gemm_hilo_f32_r1_flat_gfx11",
             "inkling2_hilo_flat_gfx11",
-            56,
+            8,
+        ),
+        (
+            "inkling2_gemm_hilo_h16_r1_flat_gfx11",
+            "inkling2_hilo_flat_gfx11",
+            48,
         ),
         (
             "inkling2_control_up_blend_hilo_flat_gfx11",

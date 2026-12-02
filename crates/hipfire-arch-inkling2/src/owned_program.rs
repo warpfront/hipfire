@@ -434,7 +434,10 @@ pub fn approved_census_for(kv_f16: bool, route_row_fused: bool) -> BTreeMap<Stri
     };
     put("gemv_mq4g256v2", 289);
     put(MIX_FAMILY, 169);
-    put("inkling2_hilo_down_pm_gfx1100", 56);
+    // The F32 down twin serves the 8 dynamic conv-tap launches, the compact-F16 twin the 48 controller
+    // downs (24 at P=3, 24 at P=1); the blend twin's gain / forget are the compact F16 backing too.
+    put("inkling2_hilo_down_pm_gfx1100", 8);
+    put("inkling2_hilo_down_h_pm_gfx1100", 48);
     put("inkling2_hilo_blend_pm_gfx1100", 48);
     put("inkling2_gemm_hilo_f32_r1_own_gfx11", 48);
     put("inkling2_fz_conv_res_f32", 96);
@@ -613,7 +616,9 @@ pub fn approved_census_route_with(
     );
     put("inkling2_fz_attn_post_decode_f32_own_gfx11", 48);
     put("inkling2_gemm_hilo_f32_r1_own_gfx11", 48);
-    put("inkling2_gemm_hilo_f32_r1_flat_gfx11", 56);
+    // The F32 flat object serves the 8 dynamic conv-tap launches, the compact-F16 one the 48 controller downs.
+    put("inkling2_gemm_hilo_f32_r1_flat_gfx11", 8);
+    put("inkling2_gemm_hilo_h16_r1_flat_gfx11", 48);
     put("inkling2_control_up_blend_hilo_flat_gfx11", 48);
     put("inkling2_fz_gemv_mq4v2_segs_flat", 48);
     put("inkling2_fz_route_topk_own_gfx11", 48);

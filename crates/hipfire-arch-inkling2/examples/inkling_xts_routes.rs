@@ -3400,8 +3400,9 @@ extern "C" __global__ void ink_pf_kv_stage_f16(
 
     const PF_FILE: &str = include_str!("../src/gpu_prefill.rs");
     const PF_MODULE: &str = "inkling2_gates_pf";
-    const PF_SYMBOLS: [&str; 4] = [
+    const PF_SYMBOLS: [&str; 5] = [
         "ink_pf_gemv_f32_rows",
+        "ink_pf_gemv_h16w_rows",
         "ink_pf_kv_commit_f16",
         "ink_pf_rotate_awq_slots",
         "ink_pf_rotate_awq_slots_i8",
@@ -3760,6 +3761,90 @@ extern "C" __global__ void ink_pf_kv_stage_f16(
                 }
             }
             ctx.free(a);
+            // The controller shapes are the compact F16 backing in the product: the same weights rounded
+            // to F16, the F16-weight kernels (rows primitive and singleton GEMV) against `gemv_f32` per
+            // row over the widened weights (claimed bitwise).
+            if site.starts_with("ctrl") {
+                let a_bits: Vec<u16> = a_h
+                    .iter()
+                    .map(|&v| half::f16::from_f32(v).to_bits())
+                    .collect();
+                let a_wide: Vec<f32> = a_bits
+                    .iter()
+                    .map(|&b| half::f16::from_bits(b).to_f32())
+                    .collect();
+                let a16 = ok(ctx.gpu.upload_f16_bits(&a_bits, &[m, k]), "upload_f16");
+                let aw = ctx.up_f32(&a_wide, &[m, k]);
+                for rows in [1usize, 7, 8, 9, 64, 200, 513] {
+                    let x_h = acts(rows, k, 0x99 + rows as u64);
+                    let x = ctx.up_f32(&x_h, &[rows, k]);
+                    let want = ctx.zeros(&[rows, m]);
+                    let single = ctx.zeros(&[rows, m]);
+                    for r in 0..rows {
+                        ok(
+                            ctx.gpu.gemv_f32(
+                                &aw,
+                                &x.sub_offset(r * k, k),
+                                &want.sub_offset(r * m, m),
+                            ),
+                            "gemv_f32",
+                        );
+                        ok(
+                            ctx.gpu.inkling2_gemv_h16w_f32(
+                                &a16,
+                                &x.sub_offset(r * k, k),
+                                &single.sub_offset(r * m, m),
+                            ),
+                            "gemv_h16w",
+                        );
+                    }
+                    let want_h = ctx.dl(&want);
+                    let single_h = ctx.dl(&single);
+                    let got = ctx.zeros(&[rows, m]);
+                    let bs = 256usize.min(k);
+                    let mut b = KernargBlob::new();
+                    b.push_ptr(p(&a16));
+                    b.push_ptr(p(&x));
+                    b.push_i32(k as i32);
+                    b.push_ptr(p(&got));
+                    b.push_i32(m as i32);
+                    b.push_i32(m as i32);
+                    b.push_i32(k as i32);
+                    b.push_i32(rows as i32);
+                    let (_, syms) = traced(ctx, |c| {
+                        launch(
+                            c,
+                            "ink_pf_gemv_h16w_rows",
+                            [m as u32, rows.div_ceil(8) as u32, 1],
+                            [bs as u32, 1, 1],
+                            (8 * bs * 4) as u32,
+                            b,
+                        )
+                    });
+                    let got_h = ctx.dl(&got);
+                    bits_verdict(
+                        ctx,
+                        &format!("pf.gemv_h16w_rows.{site}"),
+                        &format!("m={m} k={k} rows={rows}"),
+                        &got_h,
+                        &want_h,
+                        json!({"symbols": syms, "control": "gemv_f32 per row over the widened F16 weights"}),
+                    );
+                    bits_verdict(
+                        ctx,
+                        &format!("gemv_h16w.{site}"),
+                        &format!("m={m} k={k} rows={rows}"),
+                        &single_h,
+                        &want_h,
+                        json!({"control": "gemv_f32 per row over the widened F16 weights"}),
+                    );
+                    for t in [x, want, single, got] {
+                        ctx.free(t);
+                    }
+                }
+                ctx.free(a16);
+                ctx.free(aw);
+            }
         }
     }
 

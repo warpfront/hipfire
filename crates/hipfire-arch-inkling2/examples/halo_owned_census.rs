@@ -308,6 +308,9 @@ fn close_rows(rows: &[Row]) -> Result<Vec<Row>, String> {
                     out.push(keep("inkling2_gemm_hilo_f32_r1_flat_gfx11"));
                 }
             }
+            "inkling2_gemm_hilo_h16_r1_gfx11" => {
+                out.push(keep("inkling2_gemm_hilo_h16_r1_flat_gfx11"))
+            }
             "moe_grouped_qt44_a8_sym_gfx11_nt4r1" => {
                 let k = i32_at(&r.kernarg, 52)?;
                 let symbol = match k {

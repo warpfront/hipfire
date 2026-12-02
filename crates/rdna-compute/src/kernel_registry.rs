@@ -6807,6 +6807,9 @@ pub fn entries(arch: &str, extra_flags: &str) -> Result<Vec<KernelEntry>, Regist
                 "inkling2_gemm_hilo_f32_gfx11",
                 "inkling2_gemm_hilo_f32_n32_gfx11",
                 "inkling2_gemm_hilo_f32_r1_gfx11",
+                "inkling2_gemm_hilo_h16_gfx11",
+                "inkling2_gemm_hilo_h16_n32_gfx11",
+                "inkling2_gemm_hilo_h16_r1_gfx11",
                 "inkling2_control_up_blend_hilo_gfx11"
             ]
         );
@@ -6942,6 +6945,7 @@ pub fn entries(arch: &str, extra_flags: &str) -> Result<Vec<KernelEntry>, Regist
             crate::inkling2_hilo::INKLING2_HILO_FLAT_GFX11_HIP_SRC,
             [
                 "inkling2_gemm_hilo_f32_r1_flat_gfx11",
+                "inkling2_gemm_hilo_h16_r1_flat_gfx11",
                 "inkling2_control_up_blend_hilo_flat_gfx11"
             ]
         );

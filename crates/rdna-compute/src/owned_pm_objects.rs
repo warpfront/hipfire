@@ -112,6 +112,7 @@ pub const MIX_GFX1100: [PinnedMixObject; 11] = [
     ),
 ];
 
+/// The F32-weight `down` twin: serves the dynamic conv taps `[32, 2304]` (F32 keep-list weights).
 pub const HILO_DOWN_GFX1100: PinnedObject = PinnedObject {
     module: "inkling2_hilo_down_pm_gfx1100",
     symbol: "inkling2_hilo_down_pm_gfx1100",
@@ -120,10 +121,21 @@ pub const HILO_DOWN_GFX1100: PinnedObject = PinnedObject {
     receipt: include_bytes!("../../../kernels/inkling2_hilo_pm_gfx1100/down.receipt.json"),
 };
 
+/// The compact-F16 `down` twin: the loop controllers' down projection `[64, 4608]` (the weight operand is
+/// the stored F16 halves, widened in register).
+pub const HILO_DOWN_H_GFX1100: PinnedObject = PinnedObject {
+    module: "inkling2_hilo_down_h_pm_gfx1100",
+    symbol: "inkling2_hilo_down_h_pm_gfx1100",
+    sha256: "5501a024fb3c07eb5fe9c1a883830ac247937708105a8d9ad394ed8cd0054efa",
+    image: include_bytes!("../../../kernels/inkling2_hilo_pm_gfx1100/down_h.hxaco"),
+    receipt: include_bytes!("../../../kernels/inkling2_hilo_pm_gfx1100/down_h.receipt.json"),
+};
+
+/// The controller up + blend twin: gain / forget are the compact F16 backing.
 pub const HILO_BLEND_GFX1100: PinnedObject = PinnedObject {
     module: "inkling2_hilo_blend_pm_gfx1100",
     symbol: "inkling2_hilo_blend_pm_gfx1100",
-    sha256: "d40975bdc29ff96eb8d4fbd51c6804a79021185ba2d0bc765903db6c6b77ae3c",
+    sha256: "e727fe87b1597bebf163e2098758876daa72fbf395bdc747797ea92ca799874d",
     image: include_bytes!("../../../kernels/inkling2_hilo_pm_gfx1100/blend.hxaco"),
     receipt: include_bytes!("../../../kernels/inkling2_hilo_pm_gfx1100/blend.receipt.json"),
 };
@@ -246,6 +258,7 @@ mod tests {
     fn all() -> Vec<&'static PinnedObject> {
         let mut v: Vec<&PinnedObject> = MIX_GFX1100.iter().map(|m| &m.object).collect();
         v.push(&HILO_DOWN_GFX1100);
+        v.push(&HILO_DOWN_H_GFX1100);
         v.push(&HILO_BLEND_GFX1100);
         v
     }

@@ -59,7 +59,7 @@ use crate::inkling2_fuse_row::{
     INKLING2_FUSE_ROW_SEGS_FLAT_GFX12_HIP_SRC, INKLING2_FUSE_ROW_SEGS_FLAT_GFX12_MODULE,
 };
 use crate::inkling2_hilo::{
-    Inkling2HiloBlend, Inkling2HiloGemm, INKLING2_HILO_MAX_PROBLEMS,
+    HiloWeights, Inkling2HiloBlend, Inkling2HiloGemm, INKLING2_HILO_MAX_PROBLEMS,
     INKLING2_HILO_SINK_GFX11_HIP_SRC, INKLING2_HILO_SINK_GFX11_MODULE,
     INKLING2_HILO_SINK_GFX11_SYMBOL, INKLING2_HILO_SINK_K, INKLING2_HILO_SINK_M,
 };
@@ -433,6 +433,7 @@ const OWNED_SYMBOLS: &[&str] = &[
     INKLING2_FZ_ROUTE_ROW_FUSED_OWN,
     INKLING2_HILO_SINK_GFX11_SYMBOL,
     obj::HILO_DOWN_GFX1100.symbol,
+    obj::HILO_DOWN_H_GFX1100.symbol,
     obj::HILO_BLEND_GFX1100.symbol,
 ];
 
@@ -443,6 +444,7 @@ pub fn is_m4b_owned_object(symbol: &str, digest_hex: Option<&str>) -> bool {
         || obj::MIX_GFX1100.iter().any(|m| m.object.symbol == symbol)
         || digest_hex.is_some_and(|d| {
             d == obj::HILO_DOWN_GFX1100.sha256
+                || d == obj::HILO_DOWN_H_GFX1100.sha256
                 || d == obj::HILO_BLEND_GFX1100.sha256
                 || obj::MIX_GFX1100.iter().any(|m| m.object.sha256 == d)
         })
@@ -532,6 +534,11 @@ pub const HALO_HIPCC_OBJECTS: &[HipccObject] = &[
     HipccObject {
         module: crate::inkling2_hilo::INKLING2_HILO_FLAT_GFX11_MODULE,
         src: crate::inkling2_hilo::INKLING2_HILO_FLAT_GFX11_HIP_SRC,
+        symbol: crate::inkling2_hilo::INKLING2_GEMM_HILO_H16_R1_FLAT_GFX11,
+    },
+    HipccObject {
+        module: crate::inkling2_hilo::INKLING2_HILO_FLAT_GFX11_MODULE,
+        src: crate::inkling2_hilo::INKLING2_HILO_FLAT_GFX11_HIP_SRC,
         symbol: crate::inkling2_hilo::INKLING2_CONTROL_UP_BLEND_HILO_FLAT_GFX11,
     },
     HipccObject {
@@ -590,6 +597,11 @@ pub const R9_HIPCC_OBJECTS: &[HipccObject] = &[
         module: crate::inkling2_hilo::INKLING2_HILO_FLAT_GFX12_MODULE,
         src: crate::inkling2_hilo::INKLING2_HILO_FLAT_GFX12_HIP_SRC,
         symbol: crate::inkling2_hilo::INKLING2_GEMM_HILO_F32_R1_FLAT_GFX12,
+    },
+    HipccObject {
+        module: crate::inkling2_hilo::INKLING2_HILO_FLAT_GFX12_MODULE,
+        src: crate::inkling2_hilo::INKLING2_HILO_FLAT_GFX12_HIP_SRC,
+        symbol: crate::inkling2_hilo::INKLING2_GEMM_HILO_H16_R1_FLAT_GFX12,
     },
     HipccObject {
         module: crate::inkling2_hilo::INKLING2_HILO_FLAT_GFX12_MODULE,
@@ -744,7 +756,11 @@ impl Gpu {
             return self.owned_subst_register_r9();
         }
         let (mix, mut pinned) = self.inkling2_mix_pm_register_gfx1100()?;
-        for o in [&obj::HILO_DOWN_GFX1100, &obj::HILO_BLEND_GFX1100] {
+        for o in [
+            &obj::HILO_DOWN_GFX1100,
+            &obj::HILO_DOWN_H_GFX1100,
+            &obj::HILO_BLEND_GFX1100,
+        ] {
             let facts = self
                 .railgun_register_pinned_object(
                     o.module,
@@ -947,12 +963,26 @@ pub(crate) fn hilo_blend_grid(m: usize, k: usize, p: usize) -> Result<[u32; 3], 
     Ok([(m / 16) as u32, 1, p as u32])
 }
 
-/// Engine of a one-row `down` projection `[m, k]` of `p` problems.
-pub fn hilo_down_engine(m: usize, k: usize, p: usize) -> HiloEngine {
-    if (m, k, p) == (INKLING2_HILO_SINK_M, INKLING2_HILO_SINK_K, 1) {
+/// The pinned PM `down` twin of a weight format: the F32 twin (dynamic conv taps) or the compact-F16 twin
+/// (loop controllers).
+fn down_object(wfmt: HiloWeights) -> &'static obj::PinnedObject {
+    match wfmt {
+        HiloWeights::F32 => &obj::HILO_DOWN_GFX1100,
+        HiloWeights::F16 => &obj::HILO_DOWN_H_GFX1100,
+    }
+}
+
+/// Engine of a one-row `down` projection `[m, k]` of `p` problems with `wfmt` weights: the F32 sink
+/// (owned hipcc object) and dynamic conv taps `[32, 2304]` (F32 PM twin), or the compact-F16 controller
+/// down `[64, 4608]` (F16 PM twin). Any other combination stays `Hipcc`, which an owned program refuses.
+pub fn hilo_down_engine(m: usize, k: usize, p: usize, wfmt: HiloWeights) -> HiloEngine {
+    if wfmt == HiloWeights::F32 && (m, k, p) == (INKLING2_HILO_SINK_M, INKLING2_HILO_SINK_K, 1) {
         return HiloEngine::HipccSinkOwned;
     }
-    let decode_shape = matches!((m, k), (64, 4608) | (32, 2304));
+    let decode_shape = match wfmt {
+        HiloWeights::F32 => (m, k) == (32, 2304),
+        HiloWeights::F16 => (m, k) == (64, 4608),
+    };
     if decode_shape && hilo_down_grid(m, k, p).is_ok() && ORACLE_DOWN_SHAPES.contains(&(m, k)) {
         HiloEngine::Pm
     } else {
@@ -972,8 +1002,8 @@ pub fn hilo_blend_engine(m: usize, k: usize, p: usize) -> HiloEngine {
 /// [`hilo_down_engine`] on exact gfx1151: the decode shapes the gfx1100 program runs on the PM twin run on the
 /// flat hipcc r1 object instead (same domain: `(64, 4608)` and `(32, 2304)`, `P` in 1..=4); the sink and every
 /// other shape classify as on gfx1100.
-pub fn halo_hilo_down_engine(m: usize, k: usize, p: usize) -> HiloEngine {
-    match hilo_down_engine(m, k, p) {
+pub fn halo_hilo_down_engine(m: usize, k: usize, p: usize, wfmt: HiloWeights) -> HiloEngine {
+    match hilo_down_engine(m, k, p, wfmt) {
         HiloEngine::Pm => HiloEngine::HipccFlat,
         e => e,
     }
@@ -988,10 +1018,10 @@ pub fn halo_hilo_blend_engine(m: usize, k: usize, p: usize) -> HiloEngine {
 }
 
 /// [`hilo_down_engine`] on exact gfx1201: the three decode shapes (and the sink, which the gfx12 flat r1 object
-/// also runs, there being no gfx12 sink twin) run on the flat hipcc r1 object; every other shape stays the
-/// incumbent `Hipcc`.
-pub fn r9_hilo_down_engine(m: usize, k: usize, p: usize) -> HiloEngine {
-    match hilo_down_engine(m, k, p) {
+/// also runs, there being no gfx12 sink twin) run on the flat hipcc r1 object of their weight format (F32:
+/// sink and dynamic taps; compact F16: controller down); every other shape stays the incumbent `Hipcc`.
+pub fn r9_hilo_down_engine(m: usize, k: usize, p: usize, wfmt: HiloWeights) -> HiloEngine {
+    match hilo_down_engine(m, k, p, wfmt) {
         HiloEngine::Pm | HiloEngine::HipccSinkOwned => HiloEngine::HipccFlat,
         e => e,
     }
@@ -1021,22 +1051,25 @@ impl Gpu {
         m: usize,
         k: usize,
         n: usize,
+        wfmt: HiloWeights,
     ) -> Option<HipResult<()>> {
         if n != 1 || !(active(Subst::Hilo) || active(Subst::Sink)) {
             return None;
         }
         let engine = match OwnedArch::of(&self.arch_caps) {
-            Some(OwnedArch::Gfx1151) => halo_hilo_down_engine(m, k, problems.len()),
-            Some(OwnedArch::Gfx1201) => r9_hilo_down_engine(m, k, problems.len()),
-            _ => hilo_down_engine(m, k, problems.len()),
+            Some(OwnedArch::Gfx1151) => halo_hilo_down_engine(m, k, problems.len(), wfmt),
+            Some(OwnedArch::Gfx1201) => r9_hilo_down_engine(m, k, problems.len(), wfmt),
+            _ => hilo_down_engine(m, k, problems.len(), wfmt),
         };
         match engine {
             HiloEngine::HipccSinkOwned if active(Subst::Sink) => {
                 Some(self.inkling2_gemm_hilo_f32_r1_owned(&problems[0], m, k, n))
             }
-            HiloEngine::Pm if active(Subst::Hilo) => Some(self.owned_hilo_down(problems, m, k)),
+            HiloEngine::Pm if active(Subst::Hilo) => {
+                Some(self.owned_hilo_down(problems, m, k, wfmt))
+            }
             HiloEngine::HipccFlat if active(Subst::Hilo) => {
-                Some(self.inkling2_gemm_hilo_f32_r1_flat(problems, m, k, n))
+                Some(self.inkling2_gemm_hilo_r1_flat(problems, m, k, n, wfmt))
             }
             _ => None,
         }
@@ -1162,6 +1195,7 @@ impl Gpu {
         problems: &[Inkling2HiloGemm<'_>],
         m: usize,
         k: usize,
+        wfmt: HiloWeights,
     ) -> HipResult<()> {
         let mut ext = Vec::with_capacity(problems.len() * 3);
         for p in problems {
@@ -1190,7 +1224,7 @@ impl Gpu {
         img[96..100].copy_from_slice(&(m as u32).to_le_bytes());
         img[100..104].copy_from_slice(&(k as u32).to_le_bytes());
         self.launch_blob_recorded(
-            obj::HILO_DOWN_GFX1100.symbol,
+            down_object(wfmt).symbol,
             grid,
             [DOWN_BLOCK, 1, 1],
             0,
@@ -1263,7 +1297,12 @@ mod tests {
     fn hilo_classification_equals_the_emitter_classify_over_the_decode_step() {
         for o in isa::DECODE_STEP {
             let want = isa_engine(isa::classify(&o));
-            let down = hilo_down_engine(o.m, o.k, o.p);
+            let wfmt = if o.kind == isa::LaunchKind::Controller {
+                HiloWeights::F16
+            } else {
+                HiloWeights::F32
+            };
+            let down = hilo_down_engine(o.m, o.k, o.p, wfmt);
             assert_eq!(down, want, "{o:?}");
             if o.kind == isa::LaunchKind::Controller {
                 assert_eq!(hilo_blend_engine(2304, 64, o.p), HiloEngine::Pm, "{o:?}");
@@ -1278,12 +1317,14 @@ mod tests {
         for m in [8, 16, 24, 32, 48, 64, 80, 128, 2304] {
             for k in [1152, 2304, 3456, 4608, 64, 5760] {
                 for p in 0..=5 {
-                    if hilo_down_engine(m, k, p) == HiloEngine::Pm {
-                        let down_ok = isa::down_grid(m, k, p).is_ok();
-                        assert!(
-                            down_ok && isa::ORACLE_DOWN_SHAPES.contains(&(m, k)),
-                            "{m} {k} {p}"
-                        );
+                    for wfmt in [HiloWeights::F32, HiloWeights::F16] {
+                        if hilo_down_engine(m, k, p, wfmt) == HiloEngine::Pm {
+                            let down_ok = isa::down_grid(m, k, p).is_ok();
+                            assert!(
+                                down_ok && isa::ORACLE_DOWN_SHAPES.contains(&(m, k)),
+                                "{m} {k} {p} {wfmt:?}"
+                            );
+                        }
                     }
                     if hilo_blend_engine(m, k, p) == HiloEngine::Pm {
                         assert!(isa::blend_grid(m, k, p).is_ok(), "{m} {k} {p}");
@@ -1292,9 +1333,39 @@ mod tests {
             }
         }
         // The M=24 sink is never a PM launch.
-        assert_eq!(hilo_down_engine(24, 2304, 1), HiloEngine::HipccSinkOwned);
-        assert_eq!(hilo_down_engine(24, 2304, 2), HiloEngine::Hipcc);
-        assert_eq!(hilo_down_engine(16, 2304, 1), HiloEngine::Hipcc);
+        assert_eq!(
+            hilo_down_engine(24, 2304, 1, HiloWeights::F32),
+            HiloEngine::HipccSinkOwned
+        );
+        assert_eq!(
+            hilo_down_engine(24, 2304, 2, HiloWeights::F32),
+            HiloEngine::Hipcc
+        );
+        assert_eq!(
+            hilo_down_engine(16, 2304, 1, HiloWeights::F32),
+            HiloEngine::Hipcc
+        );
+        // The sink is F32 only; the controller down is F16 only, the dynamic taps F32 only.
+        assert_eq!(
+            hilo_down_engine(24, 2304, 1, HiloWeights::F16),
+            HiloEngine::Hipcc
+        );
+        assert_eq!(
+            hilo_down_engine(64, 4608, 1, HiloWeights::F32),
+            HiloEngine::Hipcc
+        );
+        assert_eq!(
+            hilo_down_engine(32, 2304, 2, HiloWeights::F16),
+            HiloEngine::Hipcc
+        );
+        assert_eq!(
+            hilo_down_engine(64, 4608, 3, HiloWeights::F16),
+            HiloEngine::Pm
+        );
+        assert_eq!(
+            hilo_down_engine(32, 2304, 2, HiloWeights::F32),
+            HiloEngine::Pm
+        );
     }
 
     #[test]
@@ -1923,7 +1994,12 @@ mod tests {
                 HiloEngine::Pm => HiloEngine::HipccFlat,
                 e => e,
             };
-            assert_eq!(halo_hilo_down_engine(o.m, o.k, o.p), want, "{o:?}");
+            let wfmt = if o.kind == isa::LaunchKind::Controller {
+                HiloWeights::F16
+            } else {
+                HiloWeights::F32
+            };
+            assert_eq!(halo_hilo_down_engine(o.m, o.k, o.p, wfmt), want, "{o:?}");
             if o.kind == isa::LaunchKind::Controller {
                 assert_eq!(
                     halo_hilo_blend_engine(2304, 64, o.p),
@@ -1932,48 +2008,74 @@ mod tests {
                 );
             }
         }
-        for m in [0, 8, 16, 24, 32, 48, 64, 80, 128, 2304] {
-            for k in [0, 64, 1152, 2304, 3456, 4608, 5760] {
-                for p in 0..=5 {
-                    let (down, blend) = (hilo_down_engine(m, k, p), hilo_blend_engine(m, k, p));
-                    let (hd, hb) = (
-                        halo_hilo_down_engine(m, k, p),
-                        halo_hilo_blend_engine(m, k, p),
-                    );
-                    assert_ne!(hd, HiloEngine::Pm, "{m} {k} {p}");
-                    assert_ne!(hb, HiloEngine::Pm, "{m} {k} {p}");
-                    assert_eq!(
-                        hd == HiloEngine::HipccFlat,
-                        down == HiloEngine::Pm,
-                        "{m} {k} {p}"
-                    );
-                    assert_eq!(
-                        hb == HiloEngine::HipccFlat,
-                        blend == HiloEngine::Pm,
-                        "{m} {k} {p}"
-                    );
-                    if down != HiloEngine::Pm {
-                        assert_eq!(hd, down, "{m} {k} {p}");
-                    }
-                    if blend != HiloEngine::Pm {
-                        assert_eq!(hb, blend, "{m} {k} {p}");
+        for wfmt in [HiloWeights::F32, HiloWeights::F16] {
+            for m in [0, 8, 16, 24, 32, 48, 64, 80, 128, 2304] {
+                for k in [0, 64, 1152, 2304, 3456, 4608, 5760] {
+                    for p in 0..=5 {
+                        let (down, blend) =
+                            (hilo_down_engine(m, k, p, wfmt), hilo_blend_engine(m, k, p));
+                        let (hd, hb) = (
+                            halo_hilo_down_engine(m, k, p, wfmt),
+                            halo_hilo_blend_engine(m, k, p),
+                        );
+                        assert_ne!(hd, HiloEngine::Pm, "{m} {k} {p}");
+                        assert_ne!(hb, HiloEngine::Pm, "{m} {k} {p}");
+                        assert_eq!(
+                            hd == HiloEngine::HipccFlat,
+                            down == HiloEngine::Pm,
+                            "{m} {k} {p}"
+                        );
+                        assert_eq!(
+                            hb == HiloEngine::HipccFlat,
+                            blend == HiloEngine::Pm,
+                            "{m} {k} {p}"
+                        );
+                        if down != HiloEngine::Pm {
+                            assert_eq!(hd, down, "{m} {k} {p}");
+                        }
+                        if blend != HiloEngine::Pm {
+                            assert_eq!(hb, blend, "{m} {k} {p}");
+                        }
                     }
                 }
             }
         }
-        // The three decode occurrences, spelled out: down P=1 / P=3, dyn-tap P=2, blend P=1 / P=3.
-        for (m, k, p) in [(64, 4608, 1), (64, 4608, 3), (32, 2304, 2)] {
-            assert_eq!(halo_hilo_down_engine(m, k, p), HiloEngine::HipccFlat);
+        // The three decode occurrences, spelled out: controller down P=1 / P=3 (compact F16), dyn-tap P=2
+        // (F32), blend P=1 / P=3 (compact F16).
+        for p in [1, 3] {
+            assert_eq!(
+                halo_hilo_down_engine(64, 4608, p, HiloWeights::F16),
+                HiloEngine::HipccFlat
+            );
         }
+        assert_eq!(
+            halo_hilo_down_engine(32, 2304, 2, HiloWeights::F32),
+            HiloEngine::HipccFlat
+        );
+        // A controller down is never an F32 launch and the dynamic taps are never an F16 one.
+        assert_eq!(
+            halo_hilo_down_engine(64, 4608, 1, HiloWeights::F32),
+            HiloEngine::Hipcc
+        );
+        assert_eq!(
+            halo_hilo_down_engine(32, 2304, 2, HiloWeights::F16),
+            HiloEngine::Hipcc
+        );
         for p in [1, 3] {
             assert_eq!(halo_hilo_blend_engine(2304, 64, p), HiloEngine::HipccFlat);
         }
         assert_eq!(
-            halo_hilo_down_engine(24, 2304, 1),
+            halo_hilo_down_engine(24, 2304, 1, HiloWeights::F32),
             HiloEngine::HipccSinkOwned
         );
-        assert_eq!(halo_hilo_down_engine(16, 2304, 1), HiloEngine::Hipcc);
-        assert_eq!(halo_hilo_down_engine(64, 2304, 1), HiloEngine::Hipcc);
+        assert_eq!(
+            halo_hilo_down_engine(16, 2304, 1, HiloWeights::F32),
+            HiloEngine::Hipcc
+        );
+        assert_eq!(
+            halo_hilo_down_engine(64, 2304, 1, HiloWeights::F16),
+            HiloEngine::Hipcc
+        );
         assert_eq!(halo_hilo_blend_engine(2304, 128, 1), HiloEngine::Hipcc);
     }
 
@@ -1983,6 +2085,7 @@ mod tests {
         use crate::inkling2_hilo as hl;
         for sym in [
             hl::INKLING2_GEMM_HILO_F32_R1_FLAT_GFX11,
+            hl::INKLING2_GEMM_HILO_H16_R1_FLAT_GFX11,
             hl::INKLING2_CONTROL_UP_BLEND_HILO_FLAT_GFX11,
         ] {
             let h = HALO_HIPCC_OBJECTS

@@ -11,7 +11,8 @@
 //!
 //! Load path mirrors `hipfire-arch-cohere2moe` (`load_wt` / `wt_from_raw` /
 //! `load_f32` / `LoadTransaction`): quantized tensors stay packed on the GPU,
-//! one-dimensional keeps land as F32, and a mid-load failure frees everything
+//! one-dimensional keeps land as F32, the loop controllers stay their on-disk F16
+//! halves (`load_f16_compact`), and a mid-load failure frees everything
 //! already allocated via [`LoadTx`]'s `Drop`.
 //!
 //! Binding decisions from the brief (do not "simplify" these away):
@@ -398,6 +399,68 @@ fn load_f32(
     Ok((tensor, bytes))
 }
 
+/// Index of the first non-finite half (`Inf` or `NaN`: exponent field all ones) in little-endian F16
+/// `bytes`, or `None` when every half is finite (`-0` and the subnormals included).
+fn first_non_finite_half(bytes: &[u8]) -> Option<usize> {
+    bytes
+        .chunks_exact(2)
+        .position(|c| u16::from_le_bytes([c[0], c[1]]) & 0x7c00 == 0x7c00)
+}
+
+/// Whether a stored controller tensor is eligible for the compact F16 backing: the stored type is F16
+/// (qt1) with exactly `shape` elements and every half is finite. The compact kernels feed a half as the
+/// hi weight operand with `lo = +0`, which is the hi/lo split of the widened value only for finite
+/// halves. An ineligible tensor fails the load; there is no F32 fallback route.
+fn check_compact_controller(
+    name: &str,
+    quant_type: u8,
+    data: &[u8],
+    shape: &[usize],
+) -> Result<(), String> {
+    if quant_type != 1 {
+        return Err(format!(
+            "inkling2: controller {name} must be F16 (qt1), got qt={quant_type} (no F32 fallback route)"
+        ));
+    }
+    let want: usize = shape.iter().product();
+    if data.len() != want * 2 {
+        return Err(format!(
+            "inkling2: controller {name} has {} bytes, expected {} for {shape:?} F16",
+            data.len(),
+            want * 2
+        ));
+    }
+    if let Some(i) = first_non_finite_half(data) {
+        return Err(format!(
+            "inkling2: controller {name} half {i} is not finite (compact F16 controllers are finite-only)"
+        ));
+    }
+    Ok(())
+}
+
+/// Load one loop-controller tensor as the compact F16 backing: the on-disk halves land in VRAM
+/// verbatim (one `[shape]` buffer per tensor, no F32 copy), and every consumer widens them in
+/// register. Eligibility is [`check_compact_controller`].
+fn load_f16_compact(
+    gpu: &mut Gpu,
+    weights: &Inkling2Weights,
+    name: &str,
+    shape: &[usize],
+) -> Result<(GpuTensor, u64), String> {
+    let t = weights
+        .get(name)
+        .ok_or_else(|| format!("inkling2: missing tensor {name}"))?;
+    check_compact_controller(name, t.info.quant_type, &t.data, shape)?;
+    let tensor = gpu
+        .alloc_weight_tensor(shape, DType::F16)
+        .map_err(|e| format!("inkling2: alloc {name}: {e:?}"))?;
+    if let Err(e) = gpu.hip.memcpy_htod(&tensor.buf, &t.data) {
+        let _ = gpu.free_tensor(tensor);
+        return Err(format!("inkling2: upload {name}: {e:?}"));
+    }
+    Ok((tensor, t.data.len() as u64))
+}
+
 // ── FWHT-256 + MQ4G256V2 repack (down_proj ragged-K) ──────────────────────
 // Mirrors `hipfire-quantize/src/quant_fwht.rs::quantize_mq4g256v2_impl`
 // (asymmetric): seeds 42/1042, signs1 -> butterfly -> 1/16 -> signs2, per-half
@@ -671,7 +734,9 @@ impl Drop for LoadTx {
 // ── Bundle types ──────────────────────────────────────────────────────────
 
 /// One loop controller triple: `down [rank, 2*n_embd]`, `gain`/`forget`
-/// `[n_embd, rank]`, verbatim HFQ layout (matches `oracle::control`).
+/// `[n_embd, rank]`, verbatim HFQ layout (matches `oracle::control`). Every
+/// tensor is the compact F16 backing: the on-disk halves, one buffer each, widened
+/// in register by every consumer (there is no F32 copy).
 pub struct Inkling2Controller {
     pub down: GpuTensor,
     pub gain: GpuTensor,
@@ -2645,6 +2710,19 @@ pub fn upload(
             self.tensors += 1;
             Ok(t)
         }
+        // Upload one loop-controller tensor as the compact F16 backing (qt1 + all-finite).
+        fn f16c(
+            &mut self,
+            gpu: &mut Gpu,
+            weights: &Inkling2Weights,
+            name: &str,
+            shape: &[usize],
+        ) -> Result<GpuTensor, String> {
+            let (t, bytes) = load_f16_compact(gpu, weights, name, shape)?;
+            self.bytes += bytes;
+            self.tensors += 1;
+            Ok(t)
+        }
         // Upload one pre-transformed conv ([C,1,K] or [K,C] -> [K,C] F32).
         fn conv(
             &mut self,
@@ -2874,21 +2952,21 @@ pub fn upload(
             let mut arr = [[0usize; 3]; 4];
             for (ci, cname) in ["attn", "k", "v", "mlp"].iter().enumerate() {
                 let g = unsafe { &mut *tx.gpu };
-                arr[ci][0] = tx.hold_tensor(acc.f32t(
+                arr[ci][0] = tx.hold_tensor(acc.f16c(
                     g,
                     weights,
                     &nm(&format!("controllers.{cname}.down_weight")),
                     &[cfg.loop_cfg.gate_rank, 2 * e],
                 )?);
                 let g = unsafe { &mut *tx.gpu };
-                arr[ci][1] = tx.hold_tensor(acc.f32t(
+                arr[ci][1] = tx.hold_tensor(acc.f16c(
                     g,
                     weights,
                     &nm(&format!("controllers.{cname}.gain_weight")),
                     &[e, cfg.loop_cfg.gate_rank],
                 )?);
                 let g = unsafe { &mut *tx.gpu };
-                arr[ci][2] = tx.hold_tensor(acc.f32t(
+                arr[ci][2] = tx.hold_tensor(acc.f16c(
                     g,
                     weights,
                     &nm(&format!("controllers.{cname}.forget_weight")),
@@ -4595,5 +4673,96 @@ mod commit_step_tests {
             (gs.seq_pos, gs.visit_cap.clone(), gs.visit_pos_tags.clone()),
             before
         );
+    }
+}
+
+#[cfg(test)]
+mod compact_controller_tests {
+    use super::*;
+
+    /// The incumbent hi/lo split of one F32 value (`hl_split` of `rdna-compute/src/inkling2_hilo.rs`):
+    /// `hi = f16(v)` (round to nearest even), `lo = f16((v - hi) * 2048)`.
+    fn hl_split(v: f32) -> (u16, u16) {
+        let hi = half::f16::from_f32(v);
+        let lo = half::f16::from_f32((v - hi.to_f32()) * 2048.0);
+        (hi.to_bits(), lo.to_bits())
+    }
+
+    /// The exhaustive 65,536-pattern widen oracle, host side: the compact kernels feed a stored half
+    /// as `hi` with `lo = +0`; that must equal `hl_split(widen(h))` for every finite half (normals,
+    /// subnormals, `+0` and `-0`), and the loader must refuse exactly the non-finite ones. (The GPU
+    /// side of the same oracle is `rdna-compute/tests/inkling2_h1_compact_hw.rs`.)
+    #[test]
+    fn every_finite_half_splits_to_itself_and_plus_zero_and_the_rest_are_refused() {
+        let (mut finite, mut refused) = (0usize, 0usize);
+        let (mut neg_zero, mut subnormal) = (0usize, 0usize);
+        for bits in 0..=u16::MAX {
+            let h = half::f16::from_bits(bits);
+            let bytes = bits.to_le_bytes();
+            let non_finite = first_non_finite_half(&bytes).is_some();
+            assert_eq!(non_finite, !h.is_finite(), "pattern {bits:#06x}");
+            if non_finite {
+                refused += 1;
+                continue;
+            }
+            finite += 1;
+            let wide = h.to_f32();
+            // The widen is exact and keeps the sign of zero.
+            assert_eq!(half::f16::from_f32(wide).to_bits(), bits, "{bits:#06x}");
+            assert_eq!(wide.is_sign_negative(), bits & 0x8000 != 0, "{bits:#06x}");
+            assert_eq!(hl_split(wide), (bits, 0), "pattern {bits:#06x}");
+            neg_zero += (bits == 0x8000) as usize;
+            subnormal += (bits & 0x7c00 == 0 && bits & 0x3ff != 0) as usize;
+        }
+        assert_eq!(finite, 65_536 - 2 * 1024);
+        assert_eq!(refused, 2 * 1024);
+        assert_eq!((neg_zero, subnormal), (1, 2 * 1023));
+    }
+
+    #[test]
+    fn the_first_non_finite_half_is_named() {
+        let halves = |v: &[u16]| -> Vec<u8> { v.iter().flat_map(|h| h.to_le_bytes()).collect() };
+        assert_eq!(first_non_finite_half(&[]), None);
+        assert_eq!(
+            first_non_finite_half(&halves(&[0x3c00, 0x8000, 0x0001, 0x7bff, 0xfbff])),
+            None
+        );
+        assert_eq!(
+            first_non_finite_half(&halves(&[0x3c00, 0x7c00, 0x7e00])),
+            Some(1)
+        );
+        assert_eq!(first_non_finite_half(&halves(&[0x3c00, 0xfc01])), Some(1));
+        assert_eq!(first_non_finite_half(&halves(&[0xfe00])), Some(0));
+    }
+
+    #[test]
+    fn only_a_finite_qt1_tensor_of_the_exact_shape_is_eligible() {
+        let halves = |v: &[u16]| -> Vec<u8> { v.iter().flat_map(|h| h.to_le_bytes()).collect() };
+        let ok = halves(&[0x3c00, 0x8000, 0x0001, 0x7bff, 0x0000, 0xfbff]);
+        assert!(check_compact_controller("w", 1, &ok, &[2, 3]).is_ok());
+        // Not F16 (F32 qt2, Q8 qt3): no silent F32 route.
+        for qt in [0u8, 2, 3, 13] {
+            let e = check_compact_controller("w", qt, &ok, &[2, 3]).unwrap_err();
+            assert!(
+                e.contains("must be F16") && e.contains("no F32 fallback"),
+                "{e}"
+            );
+        }
+        // Wrong element count.
+        assert!(check_compact_controller("w", 1, &ok, &[2, 2]).is_err());
+        assert!(check_compact_controller("w", 1, &ok[..10], &[2, 3]).is_err());
+        // A non-finite half anywhere fails the load, naming the tensor and the half.
+        for bad in [0x7c00u16, 0xfc00, 0x7e00, 0xffff] {
+            for at in 0..6 {
+                let mut v = vec![0x3c00u16; 6];
+                v[at] = bad;
+                let e =
+                    check_compact_controller("layer6.gain", 1, &halves(&v), &[2, 3]).unwrap_err();
+                assert!(
+                    e.contains("layer6.gain") && e.contains(&format!("half {at}")),
+                    "{e}"
+                );
+            }
+        }
     }
 }

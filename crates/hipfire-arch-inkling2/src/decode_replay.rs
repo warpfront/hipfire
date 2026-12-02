@@ -1487,12 +1487,15 @@ mod owned_purity_tests {
     use rdna_compute::owned_pm_objects as pinned;
     use rdna_compute::owned_subst::is_m4b_owned_object;
 
-    /// The 22 symbols of the incumbent F16 retained tape (M4B1 census), the 2 Q8 writers and the
-    /// qt49 gate/up M1 twin of a 3-bit-GU artifact (a stock hipcc symbol, never an owned object).
-    const R_SYMBOLS: [&str; 25] = [
+    /// The 23 symbols of the incumbent F16 retained tape (M4B1 census; the compact-F16 controller down
+    /// `inkling2_gemm_hilo_h16_r1_gfx11` beside the F32 sink / dynamic-tap `inkling2_gemm_hilo_f32_r1_gfx11`),
+    /// the 2 Q8 writers and the qt49 gate/up M1 twin of a 3-bit-GU artifact (a stock hipcc symbol, never an
+    /// owned object).
+    const R_SYMBOLS: [&str; 26] = [
         "gemv_mq4g256v2",
         "inkling2_fz_mix_norm_rot_f32",
         "inkling2_gemm_hilo_f32_r1_gfx11",
+        "inkling2_gemm_hilo_h16_r1_gfx11",
         "inkling2_fz_conv_res_f32",
         "convert_f32_to_f16",
         "ffn_moe_combine_f32",
@@ -1529,6 +1532,7 @@ mod owned_purity_tests {
             "inkling2_fz_route_prod_own_gfx11",
             "inkling2_gemm_hilo_f32_r1_own_gfx11",
             "inkling2_hilo_down_pm_gfx1100",
+            "inkling2_hilo_down_h_pm_gfx1100",
             "inkling2_hilo_blend_pm_gfx1100",
         ] {
             assert!(is_m4b_owned_object(s, None), "{s}");
@@ -1546,7 +1550,11 @@ mod owned_purity_tests {
                 m.code
             );
         }
-        for o in [&pinned::HILO_DOWN_GFX1100, &pinned::HILO_BLEND_GFX1100] {
+        for o in [
+            &pinned::HILO_DOWN_GFX1100,
+            &pinned::HILO_DOWN_H_GFX1100,
+            &pinned::HILO_BLEND_GFX1100,
+        ] {
             assert!(is_m4b_owned_object("renamed", Some(o.sha256)));
         }
         for s in R_SYMBOLS {

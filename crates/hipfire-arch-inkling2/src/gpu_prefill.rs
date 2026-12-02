@@ -22,8 +22,9 @@
 //! expert chain and the decode attention per row) reproduces the scalar loop
 //! bit for bit, state included. [`PrefillMode::BLOCKED`] changes four named
 //! arithmetic sites: the dense linears (weight-only WMMA GEMM, X rounded to
-//! F16), the F32 controller / sink / dynamic-tap projections (hi/lo-F16 WMMA
-//! GEMMs, `rdna_compute::inkling2_hilo`), the routed experts (grouped
+//! F16), the controller (compact F16 weights, widened in register, bitwise the F32 weights'), sink
+//! and dynamic-tap projections (hi/lo-F16 WMMA GEMMs, `rdna_compute::inkling2_hilo`), the routed
+//! experts (grouped
 //! weight-only WMMA) and the attention (blocked causal FA2, hi/lo Q/P, no
 //! partition merge). The router stays bitwise (the `mb8` chain per tile).
 //! A one-row block (decode, [`forward_decode_gpu`]) commits its key/value
@@ -145,6 +146,44 @@ extern "C" __global__ void ink_pf_gemv_f32_rows(
     for (int rr = 0; rr < PF_GR; ++rr) sum[rr] = 0.0f;
     for (int k = t; k < K; k += bs) {
         const float a = A[m * K + k];
+#pragma unroll
+        for (int rr = 0; rr < PF_GR; ++rr) {
+            if (r0 + rr < rows) sum[rr] += a * x[(size_t)(r0 + rr) * x_ld + k];
+        }
+    }
+#pragma unroll
+    for (int rr = 0; rr < PF_GR; ++rr) sdata[rr * bs + t] = sum[rr];
+    __syncthreads();
+    for (int s = bs / 2; s > 0; s >>= 1) {
+        if (t < s) {
+#pragma unroll
+            for (int rr = 0; rr < PF_GR; ++rr) sdata[rr * bs + t] += sdata[rr * bs + t + s];
+        }
+        __syncthreads();
+    }
+    if (t < PF_GR && r0 + t < rows) y[(size_t)(r0 + t) * y_ld + m] = sdata[t * bs];
+}
+
+// `ink_pf_gemv_f32_rows` over the compact F16 controller weights: the weight is read as a half and
+// widened in register (`(float)h` is exact), the same lane-strided K loop and shared-memory tree, so
+// each y is bitwise the F32 kernel's over the widened weights.
+extern "C" __global__ void ink_pf_gemv_h16w_rows(
+    const _Float16* __restrict__ A,
+    const float* __restrict__ x, int x_ld,
+    float* __restrict__ y, int y_ld,
+    int M, int K, int rows)
+{
+    extern __shared__ float sdata[];
+    const int m = blockIdx.x;
+    const int r0 = blockIdx.y * PF_GR;
+    const int t = threadIdx.x;
+    const int bs = blockDim.x;
+    if (m >= M) return;
+    float sum[PF_GR];
+#pragma unroll
+    for (int rr = 0; rr < PF_GR; ++rr) sum[rr] = 0.0f;
+    for (int k = t; k < K; k += bs) {
+        const float a = (float)A[m * K + k];
 #pragma unroll
         for (int rr = 0; rr < PF_GR; ++rr) {
             if (r0 + rr < rows) sum[rr] += a * x[(size_t)(r0 + rr) * x_ld + k];
@@ -374,8 +413,9 @@ __global__ void ink_pf_rotate_awq_slots_i8(
 }
 "#;
 
-const PF_SYMBOLS: [&str; 4] = [
+const PF_SYMBOLS: [&str; 5] = [
     "ink_pf_gemv_f32_rows",
+    "ink_pf_gemv_h16w_rows",
     "ink_pf_kv_commit_f16",
     "ink_pf_rotate_awq_slots",
     "ink_pf_rotate_awq_slots_i8",
@@ -1584,7 +1624,9 @@ fn dup_into(gpu: &mut Gpu, src: &GpuTensor, dst: &GpuTensor, n: usize) -> Result
 // Row-batched primitives
 // ---------------------------------------------------------------------------
 
-/// `y [rows, M] = x [rows, K] . A^T`, singleton `gemv_f32` arithmetic per row.
+/// `y [rows, M] = x [rows, K] . A^T`, singleton `gemv_f32` arithmetic per row. `A` is F32, or the
+/// compact F16 controller backing (widened in register by `ink_pf_gemv_h16w_rows`, bitwise the F32
+/// kernel over the widened weight).
 #[allow(clippy::too_many_arguments)]
 fn gemv_rows(
     gpu: &mut Gpu,
@@ -1597,7 +1639,16 @@ fn gemv_rows(
     k: usize,
     rows: usize,
 ) -> Result<(), String> {
-    if a.buf.size() < m * k * 4 {
+    let (sym, elem_bytes) = match a.dtype {
+        DType::F32 => ("ink_pf_gemv_f32_rows", 4),
+        DType::F16 => ("ink_pf_gemv_h16w_rows", 2),
+        other => {
+            return Err(format!(
+                "inkling2 prefill: gemv weight dtype {other:?} (F32 or compact F16 only)"
+            ))
+        }
+    };
+    if a.buf.size() < m * k * elem_bytes {
         return Err("inkling2 prefill: gemv weight too small".into());
     }
     let bs = 256usize.min(k);
@@ -1612,7 +1663,7 @@ fn gemv_rows(
     b.push_i32(rows as i32);
     launch(
         gpu,
-        "ink_pf_gemv_f32_rows",
+        sym,
         [grid_u32(m, "gemv")?, grid_u32(rows.div_ceil(8), "gemv")?, 1],
         [bs as u32, 1, 1],
         (8 * bs * 4) as u32,

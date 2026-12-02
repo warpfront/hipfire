@@ -63,6 +63,20 @@ fn up(gpu: &mut Gpu, v: &[f32]) -> GpuTensor {
     gpu.upload_f32(v, &[v.len()]).expect("upload")
 }
 
+/// Round to F16 and widen back: the values the compact backing holds.
+fn widen_f16(v: &[f32]) -> Vec<f32> {
+    v.iter().map(|&x| half::f16::from_f32(x).to_f32()).collect()
+}
+
+/// Upload `v` (already F16-representable) as the compact F16 backing.
+fn up_h16(gpu: &mut Gpu, v: &[f32]) -> GpuTensor {
+    let bits: Vec<u16> = v
+        .iter()
+        .map(|&x| half::f16::from_f32(x).to_bits())
+        .collect();
+    gpu.upload_f16_bits(&bits, &[v.len()]).expect("upload f16")
+}
+
 fn sentinel(gpu: &mut Gpu, n: usize) -> GpuTensor {
     up(gpu, &vec![f32::from_bits(SENTINEL); n])
 }
@@ -107,6 +121,7 @@ fn gemm_case(
     n: usize,
     shared_x: bool,
     time: bool,
+    w16: bool,
 ) {
     let ws: Vec<Vec<f32>> = (0..problems).map(|_| g.vec(m * k, 0.03)).collect();
     let xs: Vec<Vec<f32>> = (0..problems)
@@ -118,7 +133,23 @@ fn gemm_case(
             }
         })
         .collect();
-    let wt: Vec<GpuTensor> = ws.iter().map(|w| up(gpu, w)).collect();
+    // `w16`: the compact F16 backing (the weights are rounded to F16 first, so the F32 references and
+    // the F32 rows control see the same values).
+    let ws: Vec<Vec<f32>> = if w16 {
+        ws.iter().map(|w| widen_f16(w)).collect()
+    } else {
+        ws
+    };
+    let wt: Vec<GpuTensor> = ws
+        .iter()
+        .map(|w| if w16 { up_h16(gpu, w) } else { up(gpu, w) })
+        .collect();
+    let wr: Vec<GpuTensor> = if w16 {
+        ws.iter().map(|w| up(gpu, w)).collect()
+    } else {
+        Vec::new()
+    };
+    let wrow = |p: usize| if w16 { &wr[p] } else { &wt[p] };
     let xt: Vec<GpuTensor> = xs
         .iter()
         .filter(|x| !x.is_empty())
@@ -177,7 +208,7 @@ fn gemm_case(
     // with it to the F32-class bar; its own error against f64 is printed for scale.
     let ry: Vec<GpuTensor> = (0..problems).map(|_| sentinel(gpu, n * m)).collect();
     for p in 0..problems {
-        rows_control(gpu, &wt[p], &xt[xi(p)], &ry[p], m, k, n);
+        rows_control(gpu, wrow(p), &xt[xi(p)], &ry[p], m, k, n);
     }
     gpu.hip.device_synchronize().expect("sync");
     let (mut worst_rows, mut worst_vs) = (0f64, 0f64);
@@ -210,7 +241,7 @@ fn gemm_case(
         });
         let ms_rows = median_ms(gpu, |gg| {
             for p in 0..problems {
-                rows_control(gg, &wt[p], &xt[xi(p)], &ry[p], m, k, n);
+                rows_control(gg, wrow(p), &xt[xi(p)], &ry[p], m, k, n);
             }
         });
         eprintln!(
@@ -220,7 +251,7 @@ fn gemm_case(
         );
     }
     drop(probs);
-    for t in wt.into_iter().chain(xt).chain(yt).chain(ry) {
+    for t in wt.into_iter().chain(wr).chain(xt).chain(yt).chain(ry) {
         gpu.free_tensor(t).unwrap();
     }
 }
@@ -234,13 +265,17 @@ fn blend_case(
     n: usize,
     time: bool,
 ) {
-    let gw: Vec<Vec<f32>> = (0..problems).map(|_| g.vec(m * k, 0.05)).collect();
-    let fw: Vec<Vec<f32>> = (0..problems).map(|_| g.vec(m * k, 0.05)).collect();
+    let gw: Vec<Vec<f32>> = (0..problems)
+        .map(|_| widen_f16(&g.vec(m * k, 0.05)))
+        .collect();
+    let fw: Vec<Vec<f32>> = (0..problems)
+        .map(|_| widen_f16(&g.vec(m * k, 0.05)))
+        .collect();
     let gs: Vec<Vec<f32>> = (0..problems).map(|_| g.vec(n * k, 4.0)).collect();
     let curs: Vec<Vec<f32>> = (0..problems).map(|_| g.vec(n * m, 2.0)).collect();
     let msgs: Vec<Vec<f32>> = (0..problems).map(|_| g.vec(n * m, 2.0)).collect();
-    let gwt: Vec<GpuTensor> = gw.iter().map(|v| up(gpu, v)).collect();
-    let fwt: Vec<GpuTensor> = fw.iter().map(|v| up(gpu, v)).collect();
+    let gwt: Vec<GpuTensor> = gw.iter().map(|v| up_h16(gpu, v)).collect();
+    let fwt: Vec<GpuTensor> = fw.iter().map(|v| up_h16(gpu, v)).collect();
     let gt: Vec<GpuTensor> = gs.iter().map(|v| up(gpu, v)).collect();
     let ct: Vec<GpuTensor> = curs.iter().map(|v| up(gpu, v)).collect();
     let mt: Vec<GpuTensor> = msgs.iter().map(|v| up(gpu, v)).collect();
@@ -317,22 +352,25 @@ fn inkling2_hilo_projections_hw() {
     }
     eprintln!("arch {}", gpu.arch);
     let mut g = Lcg(0x1d10_6e44);
-    // Controller down: three controllers per launch.
+    // Controller down (compact F16 weights): three controllers per launch.
     for n in [1, 37, 512] {
-        gemm_case(&mut gpu, &mut g, 3, 64, 4608, n, false, n == 512);
+        gemm_case(&mut gpu, &mut g, 3, 64, 4608, n, false, n == 512, true);
     }
     // The 32-row tiling (m >= 64) off its tile grid: ragged M and N, one split-K wave.
-    gemm_case(&mut gpu, &mut g, 2, 80, 256, 45, false, false);
+    gemm_case(&mut gpu, &mut g, 2, 80, 256, 45, false, false, false);
+    gemm_case(&mut gpu, &mut g, 2, 80, 256, 45, false, false, true);
     // Dynamic conv taps (K and V share the normed input on SWA-free layers) and sinks.
-    gemm_case(&mut gpu, &mut g, 2, 32, 2304, 512, true, true);
-    gemm_case(&mut gpu, &mut g, 2, 32, 2304, 300, false, false);
-    gemm_case(&mut gpu, &mut g, 1, 24, 2304, 1, false, false);
-    gemm_case(&mut gpu, &mut g, 1, 24, 2304, 512, false, true);
+    gemm_case(&mut gpu, &mut g, 2, 32, 2304, 512, true, true, false);
+    gemm_case(&mut gpu, &mut g, 2, 32, 2304, 300, false, false, false);
+    gemm_case(&mut gpu, &mut g, 1, 24, 2304, 1, false, false, false);
+    gemm_case(&mut gpu, &mut g, 1, 24, 2304, 512, false, true, false);
     // M <= 32 at every row count that matters: n == 1 (decode, r1), ragged column tiles.
-    gemm_case(&mut gpu, &mut g, 2, 32, 2304, 1, false, false);
-    gemm_case(&mut gpu, &mut g, 1, 16, 512, 5, false, false);
-    gemm_case(&mut gpu, &mut g, 1, 24, 2304, 17, false, false);
-    // Controller gain/forget + blend.
+    gemm_case(&mut gpu, &mut g, 2, 32, 2304, 1, false, false, false);
+    gemm_case(&mut gpu, &mut g, 1, 16, 512, 5, false, false, false);
+    gemm_case(&mut gpu, &mut g, 1, 24, 2304, 17, false, false, false);
+    gemm_case(&mut gpu, &mut g, 1, 16, 512, 5, false, false, true);
+    gemm_case(&mut gpu, &mut g, 1, 24, 2304, 17, false, false, true);
+    // Controller gain/forget (compact F16 weights) + blend.
     for n in [1, 37, 512] {
         blend_case(&mut gpu, &mut g, 3, 2304, 64, n, n == 512);
     }
@@ -363,13 +401,63 @@ fn inkling2_hilo_projections_hw() {
         "short operands"
     );
     gpu.free_tensor(t).unwrap();
+    // The controller backing is F16 only for the blend, and a launch never mixes weight formats.
+    let th = up_h16(&mut gpu, &vec![0.0f32; 64 * 64]);
+    // (operand extents are checked after the weight format, so the shape is irrelevant here)
+    fn blend<'a>(gw: &'a GpuTensor, fw: &'a GpuTensor) -> Inkling2HiloBlend<'a> {
+        Inkling2HiloBlend {
+            gain_w: gw,
+            forget_w: fw,
+            g: gw,
+            cur: gw,
+            msg: gw,
+            out: gw,
+        }
+    }
+    let tf = gpu.alloc_tensor(&[64 * 64], DType::F32).unwrap();
+    assert!(
+        gpu.inkling2_control_up_blend_hilo(&[blend(&tf, &tf)], 64, 64, 1)
+            .is_err(),
+        "F32 gain / forget"
+    );
+    assert!(
+        gpu.inkling2_control_up_blend_hilo(&[blend(&th, &tf)], 64, 64, 1)
+            .is_err(),
+        "mixed gain / forget formats"
+    );
+    let mixed = [
+        Inkling2HiloGemm {
+            w: &th,
+            x: &tf,
+            y: &tf,
+        },
+        Inkling2HiloGemm {
+            w: &tf,
+            x: &tf,
+            y: &tf,
+        },
+    ];
+    assert!(
+        gpu.inkling2_gemm_hilo_f32(&mixed, 64, 64, 1).is_err(),
+        "mixed weight formats in one launch"
+    );
+    drop(mixed);
+    gpu.free_tensor(th).unwrap();
+    gpu.free_tensor(tf).unwrap();
 }
 
 /// The one-row (decode) launch of `inkling2_gemm_hilo_f32` writes, bit for bit, row 0 of
 /// the tiled launch over two rows (the same WMMA chains and wave-ordered sums).
-fn gemm_one_row_case(gpu: &mut Gpu, g: &mut Lcg, problems: usize, m: usize, k: usize) {
+fn gemm_one_row_case(gpu: &mut Gpu, g: &mut Lcg, problems: usize, m: usize, k: usize, w16: bool) {
     let ws: Vec<GpuTensor> = (0..problems)
-        .map(|_| up(gpu, &g.vec(m * k, 0.03)))
+        .map(|_| {
+            let w = g.vec(m * k, 0.03);
+            if w16 {
+                up_h16(gpu, &widen_f16(&w))
+            } else {
+                up(gpu, &w)
+            }
+        })
         .collect();
     let xs: Vec<GpuTensor> = (0..problems).map(|_| up(gpu, &g.vec(2 * k, 1.5))).collect();
     let y2: Vec<GpuTensor> = (0..problems).map(|_| sentinel(gpu, 2 * m)).collect();
@@ -408,7 +496,8 @@ fn gemm_one_row_case(gpu: &mut Gpu, g: &mut Lcg, problems: usize, m: usize, k: u
     }
     let ms = median_ms(gpu, |gg| gg.inkling2_gemm_hilo_f32(&p1, m, k, 1).unwrap());
     eprintln!(
-        "gemm  P {problems} m {m:5} k {k:5} n 1: bitwise row 0 of n 2; ms per launch {ms:.4}"
+        "gemm  P {problems} m {m:5} k {k:5} n 1 ({}): bitwise row 0 of n 2; ms per launch {ms:.4}",
+        if w16 { "F16 weights" } else { "F32 weights" }
     );
     drop((p1, p2));
     for t in ws.into_iter().chain(xs).chain(y2).chain(y1) {
@@ -427,15 +516,17 @@ fn inkling2_hilo_one_row_bitwise_hw() {
     eprintln!("arch {}", gpu.arch);
     let mut g = Lcg(0x51ce_0001);
     // Controller down (three and one per launch), dynamic taps, sinks, ragged M / one wave.
-    for &(p, m, k) in &[
-        (3, 64, 4608),
-        (1, 64, 4608),
-        (2, 32, 2304),
-        (1, 24, 2304),
-        (1, 80, 256),
-        (4, 40, 4096),
-    ] {
-        gemm_one_row_case(&mut gpu, &mut g, p, m, k);
+    for w16 in [false, true] {
+        for &(p, m, k) in &[
+            (3, 64, 4608),
+            (1, 64, 4608),
+            (2, 32, 2304),
+            (1, 24, 2304),
+            (1, 80, 256),
+            (4, 40, 4096),
+        ] {
+            gemm_one_row_case(&mut gpu, &mut g, p, m, k, w16);
+        }
     }
 }
 
@@ -535,12 +626,23 @@ fn wmma_ok(gpu: &Gpu) -> bool {
 /// agree to the F32-class bar.
 fn chain_case(gpu: &mut Gpu, g: &mut Lcg, p: usize, n: usize) {
     let (e, rank) = (2304usize, 64usize);
-    let down: Vec<GpuTensor> = (0..p)
-        .map(|_| up(gpu, &g.plain(rank * 2 * e, 0.02)))
+    // The controllers are the compact F16 backing; the rows chain runs the same (widened) values as F32.
+    let down_v: Vec<Vec<f32>> = (0..p)
+        .map(|_| widen_f16(&g.plain(rank * 2 * e, 0.02)))
         .collect();
+    let gain_v: Vec<Vec<f32>> = (0..p)
+        .map(|_| widen_f16(&g.plain(e * rank, 0.05)))
+        .collect();
+    let forget_v: Vec<Vec<f32>> = (0..p)
+        .map(|_| widen_f16(&g.plain(e * rank, 0.05)))
+        .collect();
+    let down: Vec<GpuTensor> = down_v.iter().map(|v| up_h16(gpu, v)).collect();
+    let down32: Vec<GpuTensor> = down_v.iter().map(|v| up(gpu, v)).collect();
     let gate: Vec<GpuTensor> = (0..p).map(|_| up(gpu, &g.plain(n * 2 * e, 1.0))).collect();
-    let gain: Vec<GpuTensor> = (0..p).map(|_| up(gpu, &g.plain(e * rank, 0.05))).collect();
-    let forget: Vec<GpuTensor> = (0..p).map(|_| up(gpu, &g.plain(e * rank, 0.05))).collect();
+    let gain: Vec<GpuTensor> = gain_v.iter().map(|v| up_h16(gpu, v)).collect();
+    let gain32: Vec<GpuTensor> = gain_v.iter().map(|v| up(gpu, v)).collect();
+    let forget: Vec<GpuTensor> = forget_v.iter().map(|v| up_h16(gpu, v)).collect();
+    let forget32: Vec<GpuTensor> = forget_v.iter().map(|v| up(gpu, v)).collect();
     let cur: Vec<GpuTensor> = (0..p).map(|_| up(gpu, &g.plain(n * e, 2.0))).collect();
     let msg: Vec<GpuTensor> = (0..p).map(|_| up(gpu, &g.plain(n * e, 2.0))).collect();
     let gs: Vec<GpuTensor> = (0..p).map(|_| sentinel(gpu, n * rank)).collect();
@@ -573,9 +675,9 @@ fn chain_case(gpu: &mut Gpu, g: &mut Lcg, p: usize, n: usize) {
     };
     let rows = |gg: &mut Gpu| {
         for i in 0..p {
-            rows_control(gg, &down[i], &gate[i], &gs[i], rank, 2 * e, n);
-            rows_control(gg, &gain[i], &gs[i], &gn[i], e, rank, n);
-            rows_control(gg, &forget[i], &gs[i], &fg[i], e, rank, n);
+            rows_control(gg, &down32[i], &gate[i], &gs[i], rank, 2 * e, n);
+            rows_control(gg, &gain32[i], &gs[i], &gn[i], e, rank, n);
+            rows_control(gg, &forget32[i], &gs[i], &fg[i], e, rank, n);
             gg.inkling2_control_blend_gpu_f32(&cur[i], &msg[i], &gn[i], &fg[i], &out_r[i], n * e)
                 .unwrap();
         }
@@ -612,9 +714,12 @@ fn chain_case(gpu: &mut Gpu, g: &mut Lcg, p: usize, n: usize) {
     );
     for t in down
         .into_iter()
+        .chain(down32)
         .chain(gate)
         .chain(gain)
+        .chain(gain32)
         .chain(forget)
+        .chain(forget32)
         .chain(cur)
         .chain(msg)
         .chain(gs)
