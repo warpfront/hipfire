@@ -1332,16 +1332,28 @@ fn f16_helpers_are_exact() {
         assert_eq!(f32_to_f16_finite(f16_to_f32(h)), h, "half {h:#06x}");
     }
     assert_eq!(f32_to_f16_finite(65519.0), 0x7bff);
-    assert_eq!(f32_to_f16_finite(65520.0), 0x7bff, "overflow clamps to max finite");
+    assert_eq!(
+        f32_to_f16_finite(65520.0),
+        0x7bff,
+        "overflow clamps to max finite"
+    );
     assert_eq!(f32_to_f16_finite(f32::INFINITY), 0x7bff);
     assert_eq!(f32_to_f16_finite(f32::NEG_INFINITY), 0xfbff);
     assert_eq!(f32_to_f16_finite(f32::NAN), 0);
     assert_eq!(f32_to_f16_finite(-0.0), 0x8000);
-    assert_eq!(f32_to_f16_finite(2.9802322e-8), 0x0000, "2^-25 ties to even");
+    assert_eq!(
+        f32_to_f16_finite(2.9802322e-8),
+        0x0000,
+        "2^-25 ties to even"
+    );
     assert_eq!(f32_to_f16_finite(3.0e-8), 0x0001);
     assert_eq!(f32_to_f16_finite(6.1035156e-5), 0x0400);
     assert_eq!(f32_to_f16_finite(1.0 + 1.0 / 2048.0), 0x3c00, "tie to even");
-    assert_eq!(f32_to_f16_finite(1.0 + 3.0 / 2048.0), 0x3c02, "tie to even (up)");
+    assert_eq!(
+        f32_to_f16_finite(1.0 + 3.0 / 2048.0),
+        0x3c02,
+        "tie to even (up)"
+    );
     assert_eq!(f16_to_f32(0x0001), f32::from_bits(0x3380_0000));
     assert_eq!(f16_to_f32(0x8001).to_bits(), 0xb380_0000);
     assert_eq!(f16_to_f32(0x8000).to_bits(), 0x8000_0000);
@@ -1535,9 +1547,23 @@ fn run_down_h(
     let ks = split_k(c.k) as u32;
     let grid = [c.m.div_ceil(16) as u32, 1, c.p as u32];
     let mut hb = down_blob(&pw16, &px, &py16, c.m as i32, c.k as i32, 1);
-    launch_blob(card, h16, grid, [32, ks, 1], red_bytes(ks as usize, 8), &mut hb);
+    launch_blob(
+        card,
+        h16,
+        grid,
+        [32, ks, 1],
+        red_bytes(ks as usize, 8),
+        &mut hb,
+    );
     let mut fb = down_blob(&pw32, &px, &py32, c.m as i32, c.k as i32, 1);
-    launch_blob(card, f32k, grid, [32, ks, 1], red_bytes(ks as usize, 8), &mut fb);
+    launch_blob(
+        card,
+        f32k,
+        grid,
+        [32, ks, 1],
+        red_bytes(ks as usize, 8),
+        &mut fb,
+    );
     let mut pb = pm_down_blob(&pw16, &px, &pyp, c.m as i32, c.k as i32);
     launch_blob(card, pmf, grid, [pm::DOWN_BLOCK, 1, 1], 0, &mut pb);
     card.sync();
@@ -1882,10 +1908,7 @@ fn blend_negatives(card: &Card, pmf: &Function, rng: &mut Rng, t: &mut Tally) {
     for (m, k) in [(24usize, 64usize), (2304, 32), (2304, 128)] {
         let w = gen(Kind::Normal, m * k, rng, -4);
         let g = gen(Kind::Normal, k, rng, 0);
-        let (a, b) = (
-            gbuf_in16(card, &pack16(&w)),
-            gbuf_in16(card, &pack16(&w)),
-        );
+        let (a, b) = (gbuf_in16(card, &pack16(&w)), gbuf_in16(card, &pack16(&w)));
         let (gg, cu, ms, o) = (
             gbuf_in(card, &g),
             gbuf_in(card, &vec![1.0; m]),

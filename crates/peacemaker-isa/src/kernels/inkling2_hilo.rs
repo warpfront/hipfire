@@ -1654,8 +1654,7 @@ mod tests {
             emit_module_down(arch).unwrap_or_else(|e| panic!("module down {}: {e}", arch.name()));
             emit_module_down_h(arch)
                 .unwrap_or_else(|e| panic!("module down_h {}: {e}", arch.name()));
-            emit_module_blend(arch)
-                .unwrap_or_else(|e| panic!("module blend {}: {e}", arch.name()));
+            emit_module_blend(arch).unwrap_or_else(|e| panic!("module blend {}: {e}", arch.name()));
         }
     }
 
@@ -1673,7 +1672,11 @@ mod tests {
     fn f16_twins_structure() {
         for arch in [Arch::Gfx1100, Arch::Gfx1151] {
             let d = emit_down(arch).unwrap();
-            assert_eq!(d.s_text, emit_down(arch).unwrap().s_text, "down deterministic");
+            assert_eq!(
+                d.s_text,
+                emit_down(arch).unwrap().s_text,
+                "down deterministic"
+            );
             let h = emit_down_h(arch).unwrap();
             assert_eq!(h.s_text, emit_down_h(arch).unwrap().s_text);
             assert_ne!(d.s_text, h.s_text);
@@ -1698,10 +1701,7 @@ mod tests {
 
     #[test]
     fn down_kernel_selection() {
-        let ids: Vec<_> = DECODE_STEP
-            .iter()
-            .map(|o| down_kernel_id(o.kind))
-            .collect();
+        let ids: Vec<_> = DECODE_STEP.iter().map(|o| down_kernel_id(o.kind)).collect();
         assert_eq!(
             ids,
             [
