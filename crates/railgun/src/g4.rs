@@ -1281,9 +1281,60 @@ pub fn mixed_profile_digest(program: &KernelProgram, plan: &Pm4Plan) -> Result<S
 const PRODUCT_MIXED_PROFILES: &[(&str, &str)] = &[];
 
 /// Lab-only profiles (fixture and chain qualification); never present in a
-/// product build. Empty until the lab digests are pinned.
+/// product build. Eight Q8 profiles with 4 or 48 isolated KV-writer gaps, each
+/// confirmed from device-prepared programs on an exact gfx1201 (four fresh
+/// processes, reset and re-prepare, reallocation): the screen fixture at
+/// ctx 128 and 2048 for N = 64 and 1072, and the route-real arms (fused route
+/// row, 1072 nodes; split route row, 1120 nodes) at ctx 128 and 2048. Every
+/// entry shares one qualification record, the pin record of this list; it is
+/// not a hardware verdict on the mixed trace.
 #[cfg(feature = "lab")]
-const LAB_MIXED_PROFILES: &[(&str, &str)] = &[];
+const LAB_MIXED_PROFILES: &[(&str, &str)] = &[
+    // fixture Q8 ctx128 N64
+    (
+        "650c51d2f8e45f3f4abb413b6e60d43af44a588c36e8b163772a045033515b7d",
+        LAB_PIN_RECORD,
+    ),
+    // fixture Q8 ctx128 N1072
+    (
+        "99f01c19cae2a6a74575652c1c6f8c2cfd9b321b20ad780ab416cb5a180faaec",
+        LAB_PIN_RECORD,
+    ),
+    // fixture Q8 ctx2048 N64
+    (
+        "0c47711090032b4f394e48dcd1beead1b59e4cfcf591b752e6788edd38c4e7df",
+        LAB_PIN_RECORD,
+    ),
+    // fixture Q8 ctx2048 N1072
+    (
+        "6d7a599944704e7f85e12c8e91f3c46dec100b4d93f105620fd82665db701b9b",
+        LAB_PIN_RECORD,
+    ),
+    // route-real Q8 ctx128 fused route row (1072)
+    (
+        "4936036bb06e71aedfa3c44350a9d326e3bfffc23e1b517447764d7226bfe1f1",
+        LAB_PIN_RECORD,
+    ),
+    // route-real Q8 ctx128 split route row (1120)
+    (
+        "39327cbf77db180becbb70d6ab8f4964b3f7f8643930e847e3374ceb2f47a099",
+        LAB_PIN_RECORD,
+    ),
+    // route-real Q8 ctx2048 fused route row (1072)
+    (
+        "f2dfa42c84f4ed687370300a28e87fa83f61c5808eae13f25ce0b01071c6b63e",
+        LAB_PIN_RECORD,
+    ),
+    // route-real Q8 ctx2048 split route row (1120)
+    (
+        "bb4b40bf8c7f78a8cc75708b5cfe21215d449c7149e9f72dd2003660227d431c",
+        LAB_PIN_RECORD,
+    ),
+];
+
+/// sha256 of the lab pin record (the receipt written with the pin).
+#[cfg(feature = "lab")]
+const LAB_PIN_RECORD: &str = "3e55f593fd3458e709540db5ec13f16cb9cf299614aa2e128ee63fde0c924c42";
 
 fn compiled_mixed_profiles() -> Vec<(&'static str, &'static str)> {
     #[allow(unused_mut)]
@@ -2725,5 +2776,23 @@ mod tests {
         let mut bare_wait = attached.clone();
         bare_wait.boundaries[2].visibility.acquire = Rung::None;
         assert!(crate::planguard::check_plan_floor(&p, &bare_wait, &floor).is_err());
+    }
+
+    #[test]
+    fn the_compiled_profile_list_is_empty_for_product_and_pinned_only_under_lab() {
+        assert!(PRODUCT_MIXED_PROFILES.is_empty());
+        let all = compiled_mixed_profiles();
+        #[cfg(not(feature = "lab"))]
+        assert!(all.is_empty());
+        #[cfg(feature = "lab")]
+        {
+            assert_eq!(all.len(), 8);
+            let is_sha = |s: &str| s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit());
+            let mut seen = BTreeSet::new();
+            for (digest, record) in &all {
+                assert!(is_sha(digest) && is_sha(record));
+                assert!(seen.insert(*digest), "duplicate profile {digest}");
+            }
+        }
     }
 }
