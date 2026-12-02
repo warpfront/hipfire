@@ -43,6 +43,7 @@ use hipfire_arch_inkling2::{
     ensure_decode_arena, forward_plain_ar_gpu, release_decode_graph, Inkling2Bundle,
     Inkling2KvCodec, OwnedDecodePolicy,
 };
+use hipfire_runtime::arch_model::ArchModel;
 use hipfire_runtime::hfq::HfqFile;
 use oracle::{reset, tokens};
 use rdna_compute::Gpu;
@@ -173,17 +174,14 @@ fn b3_inventory_capture() {
     rounds.push(r);
     bad += n;
 
-    // Free what the load holds and load again at the same capacity: every allocation is new.
+    // Free the load (the arch's own free path: the serving state first, then the state and the weights), drain
+    // the pool, and load again at the same capacity: every allocation is new.
     assert!(
         release_decode_graph(&mut b, &mut gpu),
         "release proves retirement"
     );
-    if let Some(gs) = b.gpu_state.take() {
-        gs.free_gpu(&mut gpu);
-    }
-    if let Some(gw) = b.gpu_weights.take() {
-        gw.free_gpu(&mut gpu);
-    }
+    Box::new(b).free_gpu(&mut gpu);
+    gpu.drain_pool();
     let mut b = load(&mut gpu, cap, codec);
     let (r, n) = round("reallocated", &mut b, &mut gpu);
     rounds.push(r);
