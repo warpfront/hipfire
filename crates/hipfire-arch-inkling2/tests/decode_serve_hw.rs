@@ -902,8 +902,12 @@ fn refusals(b: &mut Inkling2Bundle, gpu: &mut Gpu, last_legal: usize) {
 
 /// Halo: a corrupted host state (visit cap, position tag) makes `plan_decode_step_with` fail, which the Halo
 /// owned hook sends to the incumbent eager step before anything is staged. That incumbent (stock decode) does
-/// not validate those two fields itself (the graph and PM4 routes refuse through the plan), so the contract is
-/// that the owned route behaves exactly as the incumbent eager route does: the same accept/refuse outcome, no
+/// not validate the visit cap itself (the graph and PM4 routes refuse through the plan; the eager step publishes
+/// every cursor from the step's own position when it succeeds, so a stale cap is repaired), and it reads a
+/// position tag only for the keys of an SWA window. A tag it does read and finds wrong is refused mid-step: the
+/// eager route then joins the device and latches `NeedsReset` (cursors untouched), which the reset below lifts
+/// together with the owned route's session decline. The contract is that the owned route behaves exactly as the
+/// incumbent eager route does: the same accept/refuse outcome, no
 /// owned step and no warm step moved. The decline is never silent and sticky: the plan error is counted once
 /// (`plan_declines`, and the token in `fallback_tokens`), the next token runs eager without planning the owned
 /// route again (`sticky_hits`, even when the incumbent's step repaired the cursor), and a reset re-admits the
