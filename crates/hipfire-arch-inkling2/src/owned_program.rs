@@ -736,7 +736,8 @@ pub struct Authored {
     pub discharged: Vec<(usize, String)>,
     /// Bases of the sealed table allocations.
     pub table_bases: Vec<u64>,
-    /// The order token allocation (owned for the program's life); `None` until [`build_program`] adds it.
+    /// The order token allocation (owned for the program's life); `None` on exact gfx1201 (C10: no token) and
+    /// until [`build_program`] adds it elsewhere.
     pub order_token: Option<rdna_compute::GpuTensor>,
 }
 
@@ -858,6 +859,13 @@ pub fn add_order_token(program: &mut KernelProgram, token: Binding) {
             classes: vec![MemClass::VmemLoad, MemClass::VmemStore],
         });
     }
+}
+
+/// Whether the program of `arch` carries the synthetic order token ([`add_order_token`]). gfx1100 and gfx1151
+/// keep it (their program is byte-identical to before); exact gfx1201 never has one: the program is built from
+/// the real effects (`G4-ALLCARDS-VERDICT` R3, `G4-EDGEFREE-VERDICT` C10).
+pub fn needs_order_token(arch: OwnedArch) -> bool {
+    !matches!(arch, OwnedArch::Gfx1201)
 }
 
 /// Prefix of every refusal that is the load's condition, not one bucket's (the pointer tables or their targets
@@ -1323,6 +1331,11 @@ pub fn build_program(
     let table = strict_table(arch)?;
     let expected = expected_tables(cfg, weights)?;
     let mut authored = author_program(&records, &table, &view, &expected)?;
+    if !needs_order_token(arch) {
+        // Exact gfx1201 (C10): authored from the real effects, `order_token = None`; the planner derives only
+        // the boundaries the real effects need (the tape the R9700 ships is not fully serialized).
+        return Ok(authored);
+    }
     // Sequence the trace the way Redline does: one real device word every node reads and writes.
     let token = gpu
         .alloc_tensor(&[64], rdna_compute::DType::F32)
@@ -1441,6 +1454,15 @@ mod tests {
             guard: None,
             arena: None,
         }
+    }
+
+    /// C10: the synthetic order token belongs to gfx1100 and gfx1151 only; exact gfx1201 is authored from the
+    /// real effects.
+    #[test]
+    fn only_exact_gfx1201_has_no_order_token() {
+        assert!(needs_order_token(OwnedArch::Gfx1100));
+        assert!(needs_order_token(OwnedArch::Gfx1151));
+        assert!(!needs_order_token(OwnedArch::Gfx1201));
     }
 
     /// Nodes on DISJOINT resources derive no hazard (the Q8 attach refusal); with the owned order token every

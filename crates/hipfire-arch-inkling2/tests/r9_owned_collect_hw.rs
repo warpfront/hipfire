@@ -39,8 +39,8 @@ use hipfire_arch_inkling2::config::Inkling2Config;
 use hipfire_arch_inkling2::decode_step::{plan_decode_step, DecodeStepPlan};
 use hipfire_arch_inkling2::gpu::upload;
 use hipfire_arch_inkling2::owned_program::{
-    approved_census_on, build_program, check_table_bytes, collect_body, expected_tables,
-    DeviceView, GpuView, WEIGHT_TABLES,
+    approved_census_on, build_program, check_census_route, check_table_bytes, collect_body,
+    expected_tables, DeviceView, GpuView, WEIGHT_TABLES,
 };
 use hipfire_arch_inkling2::weights::Inkling2Weights;
 use hipfire_arch_inkling2::{
@@ -159,13 +159,21 @@ fn r9_owned_scope_binds_every_expert_launch() {
             if kv_f16 { "f16" } else { "q8" },
             ops.len(),
         );
-        // The census rows of the families the other work items close, reported (not asserted here).
-        for (sym, n) in &want {
-            let got = census.get(sym.as_str()).copied().unwrap_or_default();
-            if got != *n {
-                println!("R9-OWNED-CENSUS-OPEN ctx {ctx}: {sym} collected {got}, approved {n}");
-            }
-        }
+        // The collected body against the approved census with the mix PM family collapsed to its census key
+        // (`census_of_for`): the 169 mix launches are the `inkling2_fz_mix_norm_rot_f32_pm_<shape>_gfx1201`
+        // twins, counted per family. (Counting them by raw symbol against the family key printed 0 of 169.)
+        let route = tables.route_row_mode();
+        let syms: Vec<&str> = census
+            .iter()
+            .flat_map(|(s, n)| std::iter::repeat(*s).take(*n))
+            .collect();
+        let mix: usize = syms
+            .iter()
+            .filter(|s| s.starts_with("inkling2_fz_mix_norm_rot_") && s.contains("_pm_"))
+            .count();
+        println!("R9-OWNED-MIX ctx {ctx}: {mix} mix PM launches collected");
+        check_census_route(OwnedArch::Gfx1201, route, syms.iter().copied(), kv_f16)
+            .unwrap_or_else(|e| panic!("ctx {ctx}: {e}"));
         assert_eq!(bound, [48, 48], "ctx {ctx}: selector bind count");
         assert_eq!(
             (n_gu, n_down, n_inc),
@@ -235,6 +243,14 @@ fn r9_owned_build_program_on_the_live_load() {
     let mut l = Vec::new();
     forward_decode_frozen(&mut b, &mut gpu, toks[0], 0, &mut l).expect("warm frozen step");
     let tables = gpu.owned_subst_register().expect("owned registration");
+    // The first owned attempt of the serve path: with the owned modules loaded and the hot cache warm, build the
+    // per-user receipt corpus once (`railgun-jit-corpus from-cache`, the tool beside this executable or on PATH).
+    let corpus = hipfire_arch_inkling2::owned_program::ensure_corpus(
+        &mut gpu,
+        codec == Inkling2KvCodec::F16,
+    )
+    .unwrap_or_else(|e| panic!("R9-OWNED-BUILD corpus: {e}"));
+    println!("R9-OWNED-CORPUS {}", corpus.display());
     for ctx in [128usize, 2048] {
         positioned(&mut gpu, &mut b, ctx, &toks);
         let plan: DecodeStepPlan = plan_decode_step(&b, &gpu, ctx).expect("plan");
@@ -243,6 +259,10 @@ fn r9_owned_build_program_on_the_live_load() {
         let arena = gs.decode_arena.as_ref().unwrap();
         match build_program(&mut gpu, &b.config, gw, gs, arena, &plan, &tables) {
             Ok(authored) => {
+                assert!(
+                    authored.order_token.is_none(),
+                    "exact gfx1201 is authored from the real effects (C10)"
+                );
                 println!(
                     "R9-OWNED-BUILD codec {} ctx {ctx}: built, resources {}",
                     if codec == Inkling2KvCodec::F16 {

@@ -23,20 +23,26 @@
 //! (`railgun-cert coverage` output); the closed modes also read `closure.json`
 //! (`[{symbol, module, sha256, image, receipt}]`, absolute paths).
 //!
-//! The ledgers carry no allocation probes: an address inside the recorded decode arena is that allocation and every
-//! other pointer is a page-sized allocation of its own (the R1 convention). Sealed-table binding needs the loader's
-//! expected tables, which a CPU run does not have, so `author_program` is expected to stop at `seal_and_bind`; the
-//! per-node lowering census is unaffected.
+//! A data dir without `tables-ctx<N>.json` (older ledgers, no allocation probes): an address inside the recorded decode
+//! arena is that allocation and every other pointer is a page-sized allocation of its own (the R1 convention);
+//! sealed-table binding needs the loader's expected tables, so `author_program` stops at `seal_and_bind`.
+//!
+//! A W9 recapture (`inkling_halo_ledger --registry --tables`, one run per ctx and codec on the live load) adds
+//! `tables-ctx<N>.json`: every allocation is a real probe, the loader's own pointer tables are the `expected` map of
+//! `author_program`, and a successful authoring is planned (`plan_with_pinned_g4` under the pinned gfx1201 policy, the
+//! admission comparator, the product table as is, the strict table) and compared with the replicated Redline tape
+//! decisions on the REAL effects (dSystem / dInterNode, the empty boundaries at the body's own K -> V positions), and
+//! table-swap plants (two entries of a live table swapped, a table the loader does not own) must be refused.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use hipfire_arch_inkling2::owned_program::{
-    author_program, launch_records, DeviceView, ExpectedTable,
+    author_program, launch_records, DeviceView, ExpectedTable, TableTarget,
 };
-use railgun::kernel::{self as rk, FactStatus, Lowering, NodeFacts};
-use railgun::plan::CacheTable;
+use railgun::kernel::{self as rk, FactStatus, KernelProgram, LaunchRecord, Lowering, NodeFacts};
+use railgun::plan::{plan, CacheTable, RowPolicy, Rung};
 use railgun::Binding;
 use rdna_compute::plan_sink::{PlannedKernel, PlannedOp};
 use serde_json::{json, Value};
@@ -94,10 +100,20 @@ fn read_ledger(path: &Path) -> Result<Vec<Row>, String> {
         .collect()
 }
 
-/// Allocation probing without a device: the recorded decode arena is one allocation; every other pointer is a
-/// 4 KiB-page allocation of its own (the R1 convention). There is no device to read a pointer table from.
+/// Allocation probing without a device. Without `tables-ctx<N>.json` (the older, probe-less ledgers) the recorded
+/// decode arena is one allocation and every other pointer is a 4 KiB-page allocation of its own (the R1
+/// convention), and there is no table to read. With it (the W9 recapture, `inkling_halo_ledger --tables`) every
+/// allocation is a REAL probe taken on the live load (the ledger's resolved kernarg pointers, the loader's table
+/// targets, the tables themselves), an address outside all of them is refused, and the live device bytes of every
+/// pointer table are served from the capture.
+#[derive(Clone)]
 struct LedgerView {
     arena: (u64, u64),
+    live: bool,
+    /// base -> bytes, every probed allocation of the capture.
+    allocs: BTreeMap<u64, u64>,
+    /// table base -> the live device bytes read at capture.
+    tables: BTreeMap<u64, Vec<u8>>,
 }
 
 impl DeviceView for LedgerView {
@@ -106,14 +122,87 @@ impl DeviceView for LedgerView {
         if addr >= b && addr < b + n {
             return Ok(Binding { base: b, bytes: n });
         }
-        Ok(Binding {
-            base: addr & !0xfff,
-            bytes: 0x1000,
-        })
+        if !self.live {
+            return Ok(Binding {
+                base: addr & !0xfff,
+                bytes: 0x1000,
+            });
+        }
+        match self.allocs.range(..=addr).next_back() {
+            Some((&base, &bytes)) if addr < base + bytes => Ok(Binding { base, bytes }),
+            _ => Err(format!("census: no captured allocation at {addr:#x}")),
+        }
     }
-    fn read(&self, _allocation: Binding, _len: usize) -> Result<Vec<u8>, String> {
-        Err("census: no device to read a pointer table from".into())
+    fn read(&self, allocation: Binding, len: usize) -> Result<Vec<u8>, String> {
+        let t = self
+            .tables
+            .get(&allocation.base)
+            .ok_or("census: no device to read a pointer table from")?;
+        t.get(..len)
+            .map(<[u8]>::to_vec)
+            .ok_or_else(|| "census: short table read".into())
     }
+}
+
+/// The real allocation probes of a recapture: every ledger kernarg pointer the ledger tool resolved (`ptrs`).
+fn ledger_allocs(path: &Path) -> Result<BTreeMap<u64, u64>, String> {
+    let text = std::fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    let mut m = BTreeMap::new();
+    for l in text.lines().filter(|l| !l.trim().is_empty()) {
+        let v: Value = serde_json::from_str(l).map_err(|e| e.to_string())?;
+        for p in v["ptrs"].as_array().into_iter().flatten() {
+            m.insert(
+                hex_u64(&p["base"])?,
+                p["bytes"].as_u64().ok_or("ptrs bytes")?,
+            );
+        }
+    }
+    Ok(m)
+}
+
+/// The capture's loader tables and target probes (`tables-ctx<N>.json`): the expected tables by base, the
+/// allocation probes, and the live table bytes (which the capture verified equal the loader's).
+fn load_tables(
+    path: &Path,
+    view: &mut LedgerView,
+) -> Result<BTreeMap<u64, ExpectedTable>, String> {
+    let text = std::fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    let v: Value = serde_json::from_str(&text).map_err(|e| e.to_string())?;
+    for p in v["probes"].as_array().ok_or("probes")? {
+        let a = p.as_array().ok_or("probe")?;
+        let (base, bytes) = (a[1].as_u64().ok_or("base")?, a[2].as_u64().ok_or("bytes")?);
+        view.allocs.insert(base, bytes);
+    }
+    let mut expected = BTreeMap::new();
+    for t in v["tables"].as_array().ok_or("tables")? {
+        let base = hex_u64(&t["base"])?;
+        let bytes = t["bytes"].as_u64().ok_or("table bytes")?;
+        view.allocs.insert(base, bytes);
+        view.tables
+            .insert(base, unhex(t["live"].as_str().ok_or("live")?)?);
+        let targets = t["targets"]
+            .as_array()
+            .ok_or("targets")?
+            .iter()
+            .map(|x| {
+                let a = x.as_array().ok_or("target")?;
+                Ok(TableTarget {
+                    start: a[0].as_u64().ok_or("start")?,
+                    len: a[1].as_u64().ok_or("len")?,
+                })
+            })
+            .collect::<Result<Vec<_>, String>>()?;
+        expected.insert(
+            base,
+            ExpectedTable {
+                what: t["what"].as_str().ok_or("what")?.to_owned(),
+                table: Binding { base, bytes },
+                targets,
+                bytes: unhex(t["expected"].as_str().ok_or("expected")?)?,
+            },
+        );
+    }
+    Ok(expected)
 }
 
 fn sha_hex(b: &[u8]) -> String {
@@ -344,6 +433,240 @@ fn close_rows(rows: &[Row], split: bool) -> Result<Vec<Row>, String> {
     Ok(out)
 }
 
+/// Boundary census of one plan over boundaries `1..N` (the `N - 1` boundaries between launches): empty (no wait, no
+/// acquire), `WaitIdle + InterNode`, `WaitIdle + System`, anything else; the positions of the empty and System ones.
+fn boundary_census(p: &railgun::plan::Pm4Plan) -> Value {
+    let (mut empty, mut inter, mut system, mut other) = (vec![], 0usize, vec![], 0usize);
+    let mut edges = 0usize;
+    for (j, b) in p.boundaries.iter().enumerate().skip(1) {
+        let v = b.visibility;
+        edges += b.edges.len();
+        if v.is_empty() && !v.pre_writer {
+            empty.push(j);
+        } else if v.wait_idle && v.acquire == Rung::InterNode {
+            inter += 1;
+        } else if v.wait_idle && v.acquire == Rung::System {
+            system.push(j);
+        } else {
+            other += 1;
+        }
+    }
+    json!({
+        "boundaries": p.boundaries.len().saturating_sub(1),
+        "empty": empty.len(),
+        "wait_inter_node": inter,
+        "system": system.len(),
+        "other": other,
+        "edges": edges,
+        "single_segment": p.is_single_segment(p.boundaries.len()),
+        "empty_positions": empty,
+        "system_positions": system,
+        "head": format!("{:?}", p.boundaries.first().map(|b| b.visibility)),
+    })
+}
+
+/// `replay.rs` per-boundary decision of the shipped Redline tape (default wait policy `resource`, acquire policy
+/// `required-only`), replicated on the REAL effects of the authored program: allocation-wide conflicts with every
+/// access since the last wait; the name-keyed pre-dispatch System. Returns (waits, inter-node, system) over
+/// boundaries `1..N`.
+fn redline_decisions(program: &KernelProgram) -> (usize, usize, usize, Vec<bool>, Vec<u8>) {
+    #[derive(Clone, Copy)]
+    struct Acc {
+        base: u64,
+        bytes: u64,
+        write: bool,
+    }
+    let acc: Vec<Vec<Acc>> = program
+        .nodes
+        .iter()
+        .map(|n| {
+            let mut m: BTreeMap<u32, Acc> = BTreeMap::new();
+            for e in &n.effects {
+                let b = program.resources[e.resource.0 as usize];
+                let a = m.entry(e.resource.0).or_insert(Acc {
+                    base: b.base,
+                    bytes: b.bytes,
+                    write: false,
+                });
+                a.write |= e.writes();
+            }
+            m.into_values().collect()
+        })
+        .collect();
+    let conflicts = |a: &Acc, b: &Acc| {
+        a.base < b.base + b.bytes && b.base < a.base + a.bytes && (a.write || b.write)
+    };
+    let mid = |p: &str, c: &str| {
+        let names = [
+            "repeat_interleave_qk_f32",
+            "rope_partial_halfsplit_f32",
+            "rope_partial_halfsplit_f32_headgrid",
+            "rope_zero_tail_f32",
+        ];
+        p.starts_with("gated_delta_net_q8_compact")
+            || c.starts_with("gated_delta_net_q8_compact")
+            || (p == "fused_silu_mul_mq_rotate" && c.starts_with("gemv_hfq4g256_residual"))
+            || p == "mq_rotate_x"
+            || names.contains(&p)
+            || names.contains(&c)
+    };
+    let (mut waits, mut inter, mut system) = (0, 0, 0);
+    let mut gap = vec![false; program.nodes.len()];
+    let mut rung = vec![0u8; program.nodes.len()];
+    let mut frontier: Vec<Acc> = acc.first().cloned().unwrap_or_default();
+    for j in 1..program.nodes.len() {
+        let (p, c) = (&program.nodes[j - 1].symbol, &program.nodes[j].symbol);
+        let independent = !frontier
+            .iter()
+            .any(|l| acc[j].iter().any(|r| conflicts(l, r)));
+        let pre = c == "mq_rotate_x" || c == "fused_silu_mul_mq_rotate";
+        let wait = pre || !independent;
+        let acquire = !independent || mid(p, c);
+        if !independent {
+            frontier.clear();
+        }
+        frontier.extend_from_slice(&acc[j]);
+        if wait {
+            waits += 1;
+        }
+        if pre {
+            system += 1;
+            rung[j] = 2;
+        } else if acquire {
+            inter += 1;
+            rung[j] = 1;
+        }
+        gap[j] = !wait && !acquire;
+    }
+    (waits, inter, system, gap, rung)
+}
+
+/// The planner census of the authored program under the real gfx1201 tables: the attached plan
+/// (`plan_with_pinned_g4`, the policy's own host identity), the receipted `TierD` comparator and the strict
+/// `UnreceiptedSystem` plan; the Redline replication; the deltas; and, where the program is the Q8 one, the
+/// 48 expected K -> V gaps at the body's own positions.
+fn plan_report(program: &KernelProgram) -> Result<Value, String> {
+    use railgun::plan::{Hazard, Visibility};
+    let bare = CacheTable::for_arch(ARCH).ok_or("no gfx1201 cache table")?;
+    let auth = railgun::g4::pinned_gfx1201()?;
+    let backing = |_: &Binding| railgun::g4::G4Backing::HipMallocDeviceLocal;
+    let (attached, attach) =
+        railgun::g4::plan_with_pinned_g4(program, &bare, &auth.probed, &backing);
+    let source = format!("railgun/receipts/g4/{ARCH} sha256={}", auth.sha256);
+    // As-is: the product table with the pinned receipts attached (R1 base (i): the WarPreWriter row at System).
+    let mut asis = bare.clone();
+    asis.attach_receipts(&auth.table, &source, 1 << 20)?;
+    let asis_plan = plan(program, &asis, RowPolicy::TierD);
+    // The admission comparator the attach is equal to: the writer-side row at WaitIdle + InterNode.
+    let mut cmp = bare.clone();
+    for row in &mut cmp.rows {
+        if row.hazard == Hazard::WarPreWriter {
+            row.visibility = Visibility {
+                wait_idle: true,
+                acquire: Rung::InterNode,
+                pre_writer: true,
+            };
+        }
+    }
+    cmp.attach_receipts(&auth.table, &source, 1 << 20)?;
+    let tier = plan(program, &cmp, RowPolicy::TierD);
+    let strict = plan(program, &bare, RowPolicy::UnreceiptedSystem);
+    let (rw, ri, rs, rgap, rrung) = redline_decisions(program);
+    // R1 definitions: dSystem = boundaries where the planner demands System and Redline emits none (no System);
+    // dInterNode = boundaries where the planner demands InterNode and Redline emits no acquire.
+    let deltas = |p: &railgun::plan::Pm4Plan| {
+        let (mut ds, mut di, mut weaker) = (0usize, 0usize, vec![]);
+        for (j, b) in p.boundaries.iter().enumerate().skip(1) {
+            let r = rrung[j];
+            match b.visibility.acquire {
+                Rung::System if r != 2 => ds += 1,
+                Rung::InterNode if r == 0 => di += 1,
+                _ => {}
+            }
+            if (b.visibility.acquire as u8) < r {
+                weaker.push(j);
+            }
+        }
+        json!({"system": ds, "inter_node": di, "planner_below_redline_rung_at": weaker})
+    };
+    // The expected gaps of the Q8 body: the V writer of every K -> V pair of the KV writes, at the position the body
+    // itself holds (independent of the planner).
+    let syms: Vec<&str> = program.nodes.iter().map(|n| n.symbol.as_str()).collect();
+    let writers = ["kv_cache_write_q8_0", "kv_cache_write_q8_0_ring"];
+    let expected_gaps: Vec<usize> = (1..syms.len())
+        .filter(|&j| writers.contains(&syms[j]) && syms[j - 1] == syms[j])
+        .collect();
+    let tier_c = boundary_census(&tier);
+    let planned_gaps: Vec<usize> = serde_json::from_value(tier_c["empty_positions"].clone())
+        .map_err(|e| e.to_string())?;
+    let redline_gaps: Vec<usize> = (1..syms.len()).filter(|&j| rgap[j]).collect();
+    // The boundary at every System site Redline emits: the planner's visibility and edge hazards there.
+    let at_system: Vec<Value> = (1..syms.len())
+        .filter(|&j| rrung[j] == 2)
+        .map(|j| {
+            let b = &tier.boundaries[j];
+            json!({"j": j, "symbol": syms[j], "planner": format!("{:?}", b.visibility),
+                   "edges": b.edges.iter().map(|e| format!("{:?}", e.hazard)).collect::<Vec<_>>()})
+        })
+        .collect();
+    let same = attach.is_ok()
+        && attached.boundaries.len() == tier.boundaries.len()
+        && attached
+            .boundaries
+            .iter()
+            .zip(&tier.boundaries)
+            .all(|(a, b)| a.visibility == b.visibility && a.split == b.split);
+    Ok(json!({
+        "attach": match &attach { Ok(a) => json!({"ok": true, "rows": a.rows, "domain_resources": a.domain_resources}),
+                                  Err(e) => json!({"ok": false, "error": e}) },
+        "attached": boundary_census(&attached),
+        "comparator": tier_c,
+        "attached_equals_comparator": same,
+        "as_is_product_table": boundary_census(&asis_plan),
+        "strict": boundary_census(&strict),
+        "redline": {"waits": rw, "inter_node": ri, "system": rs, "gaps": redline_gaps.len(), "gap_positions": redline_gaps},
+        "delta_comparator_vs_redline": deltas(&tier),
+        "delta_as_is_vs_redline": deltas(&asis_plan),
+        "planner_at_redline_system_sites": at_system,
+        "expected_gap_positions": expected_gaps,
+        "gaps_at_the_bodys_own_positions": planned_gaps == expected_gaps,
+        "redline_gaps_equal_planned": planned_gaps == redline_gaps,
+    }))
+}
+
+/// Table-swap plants: for every table kind of layer 0, two entries of the LIVE table swapped; `author_program`
+/// must refuse each. A forgotten (foreign) table - one expected table removed - must refuse too.
+fn swap_plants(
+    records: &[LaunchRecord],
+    table: &CacheTable,
+    view: &LedgerView,
+    expected: &BTreeMap<u64, ExpectedTable>,
+) -> Value {
+    let mut out = Vec::new();
+    if !view.live {
+        return json!("no live tables");
+    }
+    for (base, et) in expected {
+        if !et.what.starts_with("layer 0 ") {
+            continue;
+        }
+        let mut v = view.clone();
+        let t = v.tables.get_mut(base).expect("table bytes");
+        let (a, b) = (t[0..8].to_vec(), t[8..16].to_vec());
+        t[0..8].copy_from_slice(&b);
+        t[8..16].copy_from_slice(&a);
+        let r = author_program(records, table, &v, expected);
+        out.push(json!({"plant": format!("swap entries 0,1 of {}", et.what),
+                        "refused": r.is_err(), "error": r.err()}));
+        let mut fewer = expected.clone();
+        fewer.remove(base);
+        let r = author_program(records, table, view, &fewer);
+        out.push(json!({"plant": format!("table not owned by the loader: {}", et.what),
+                        "refused": r.is_err(), "error": r.err()}));
+    }
+    Value::Array(out)
+}
+
 fn census(dir: &Path, out: &Path, closed: Option<bool>) -> Result<(), String> {
     let data = Census::open(dir)?;
     let mut report = serde_json::Map::new();
@@ -357,11 +680,23 @@ fn census(dir: &Path, out: &Path, closed: Option<bool>) -> Result<(), String> {
                 .map_err(|e| e.to_string())?,
         )
         .map_err(|e| e.to_string())?;
-        let view = LedgerView {
+        let mut view = LedgerView {
             arena: (
                 hex_u64(&meta["arena"]["base"])?,
                 meta["arena"]["bytes"].as_u64().ok_or("arena bytes")?,
             ),
+            live: false,
+            allocs: BTreeMap::new(),
+            tables: BTreeMap::new(),
+        };
+        let tables_path = dir.join(format!("tables-ctx{ctx}.json"));
+        let expected: BTreeMap<u64, ExpectedTable> = if tables_path.exists() {
+            view.live = true;
+            view.allocs =
+                ledger_allocs(&dir.join(format!("ledger-frozen-ctx{ctx}.jsonl")))?;
+            load_tables(&tables_path, &mut view)?
+        } else {
+            BTreeMap::new()
         };
 
         // The collected body: one PlannedKernel per ledger row, in launch order.
@@ -397,9 +732,19 @@ fn census(dir: &Path, out: &Path, closed: Option<bool>) -> Result<(), String> {
 
         // The owned program's own gate over the very same records: the first refusal, verbatim.
         let table = CacheTable::for_arch(ARCH).ok_or("no gfx1201 cache table")?;
-        let expected: BTreeMap<u64, ExpectedTable> = BTreeMap::new();
         let verdict = match author_program(&records, &table, &view, &expected) {
-            Ok(a) => json!({"ok": true, "nodes": a.program.nodes.len()}),
+            Ok(a) => {
+                let mut v = json!({
+                    "ok": true,
+                    "nodes": a.program.nodes.len(),
+                    "discharged": a.discharged.len(),
+                    "table_bases": a.table_bases.len(),
+                    "order_token": a.order_token.is_some(),
+                });
+                v["plan"] = plan_report(&a.program)?;
+                v["table_swap_plants"] = swap_plants(&records, &table, &view, &expected);
+                v
+            }
             Err(e) => json!({"ok": false, "error": e}),
         };
 

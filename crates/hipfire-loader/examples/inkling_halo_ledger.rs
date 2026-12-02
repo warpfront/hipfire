@@ -3,7 +3,7 @@
 // product eager path) and ONE frozen/arena step (`forward_decode_frozen`), with every
 // kernarg word that is a live device allocation pointer resolved to its allocation.
 //
-//   inkling_halo_ledger --model M --ref R --ctx N --out DIR [--kv f16|q8] [--steps K] [--no-ledger] [--registry]
+//   inkling_halo_ledger --model M --ref R --ctx N --out DIR [--kv f16|q8] [--steps K] [--no-ledger] [--registry] [--tables]
 //
 // Writes DIR/ledger-{stock,frozen}-ctxN.jsonl (one line per launch: i, k, g, b, lds, ka,
 // ptrs[{off,val,base,bytes}]), DIR/ledger-meta-ctxN.json (counts, digests, the decode
@@ -14,6 +14,9 @@
 // skips the observed steps and their files.
 // `--registry` turns the programmatic allocation registry on before the first device allocation (the
 // slab-provenance load the owned decode program is built on); the ledger content does not depend on it.
+// `--tables` (needs a typed-XTS load) also writes DIR/tables-ctxN.json: the loader's own pointer tables
+// (`owned_program::expected_tables`), the live device bytes of each (checked equal to them), and the allocation
+// probe of every table target, for the CPU census `r9_owned_census` (the real `seal_and_bind` inputs).
 use hipfire_runtime::arch_model::ArchModel;
 
 use sha2::{Digest, Sha256};
@@ -170,6 +173,45 @@ fn main() -> Result<(), String> {
     hipfire_arch_inkling2::forward_decode_frozen(b, &mut gpu, next, pos, &mut frow)?;
     next = argmax(&frow);
     pos += 1;
+
+    // `--tables`: the loader's own pointer tables (`owned_program::expected_tables`, rebuilt from the loader's
+    // owners, never from the device), the live device bytes of each table (which must equal them), and the
+    // allocation probe of every table target, for the CPU census (`r9_owned_census --tables`).
+    if flag(&args, "tables") {
+        let gw = b.gpu_weights.as_ref().ok_or("no GPU weights")?;
+        let expected = hipfire_arch_inkling2::owned_program::expected_tables(&b.config, gw)?;
+        let mut probes: BTreeMap<u64, (u64, u64)> = BTreeMap::new();
+        let mut tabs = Vec::new();
+        for (base, et) in &expected {
+            let live = gpu.railgun_read_allocation(et.table, et.bytes.len())?;
+            hipfire_arch_inkling2::owned_program::check_table_bytes(&et.what, &et.bytes, &live)?;
+            for t in &et.targets {
+                if let std::collections::btree_map::Entry::Vacant(v) = probes.entry(t.start) {
+                    let p = gpu.railgun_probe_allocation(t.start)?;
+                    v.insert((p.base, p.bytes));
+                }
+            }
+            tabs.push(serde_json::json!({
+                "what": et.what, "base": format!("{base:#x}"), "bytes": et.table.bytes,
+                "targets": et.targets.iter().map(|t| [t.start, t.len]).collect::<Vec<_>>(),
+                "expected": hex(&et.bytes), "live": hex(&live),
+            }));
+        }
+        let doc = serde_json::json!({
+            "arch": gpu.arch, "kv_flag": kv, "tables": tabs,
+            "probes": probes.iter().map(|(a, (b, n))| [*a, *b, *n]).collect::<Vec<_>>(),
+        });
+        std::fs::write(
+            out.join(format!("tables-ctx{ctx}.json")),
+            serde_json::to_string(&doc).map_err(|e| e.to_string())?,
+        )
+        .map_err(|e| e.to_string())?;
+        eprintln!(
+            "tables ctx {ctx}: {} tables, {} target probes, live == expected on every table",
+            expected.len(),
+            probes.len()
+        );
+    }
 
     if !no_ledger {
         let mut meta = serde_json::Map::new();
