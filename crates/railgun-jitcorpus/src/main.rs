@@ -62,6 +62,11 @@
 //!     `{"status":"refused","reason":..,"missing":[..],"out":null}` (nothing
 //!     published, an existing `--out` untouched); exit 1 `{"status":"error",..}`.
 //!     Logs go to stderr. See `from_cache.rs` for the toolchain pin rule.
+//! native-receipts --arch A [--arch B]... [--jobs N]
+//!     One line per embedded native object of the arch's default programs
+//!     (`<arch> <module> <image sha256> <receipt sha256>`, sorted). CPU only; it
+//!     reads no repository, host or GPU state, so two builds of this tool must
+//!     print identical lines (`scripts/check-digest-repro.sh`).
 use std::path::PathBuf;
 use std::process::ExitCode;
 
@@ -444,11 +449,52 @@ fn from_cache_main(args: impl Iterator<Item = String>) -> ExitCode {
     }
 }
 
+/// `native-receipts --arch A [--arch B]... [--jobs N]`: one line per embedded native object, see
+/// [`corpus::native_receipt_digests`]. Reads nothing from the repository, the host or the GPU.
+fn native_receipts_main(mut it: impl Iterator<Item = String>) -> ExitCode {
+    let (mut archs, mut jobs) = (Vec::new(), 8usize);
+    while let Some(flag) = it.next() {
+        let value = it.next();
+        match (flag.as_str(), value) {
+            ("--arch", Some(v)) => archs.push(v),
+            ("--jobs", Some(v)) => match v.parse() {
+                Ok(n) => jobs = n,
+                Err(e) => {
+                    eprintln!("railgun-jit-corpus native-receipts: --jobs: {e}");
+                    return ExitCode::FAILURE;
+                }
+            },
+            (other, _) => {
+                eprintln!("railgun-jit-corpus native-receipts: bad argument {other}");
+                return ExitCode::FAILURE;
+            }
+        }
+    }
+    if archs.is_empty() {
+        eprintln!("railgun-jit-corpus native-receipts: needs --arch");
+        return ExitCode::FAILURE;
+    }
+    for arch in &archs {
+        match corpus::native_receipt_digests(arch, jobs) {
+            Ok(lines) => lines.iter().for_each(|l| println!("{l}")),
+            Err(e) => {
+                eprintln!("railgun-jit-corpus native-receipts: {arch}: {e}");
+                return ExitCode::FAILURE;
+            }
+        }
+    }
+    ExitCode::SUCCESS
+}
+
 fn main() -> ExitCode {
     let mut argv = std::env::args().skip(1).peekable();
     if argv.peek().is_some_and(|c| c == "from-cache") {
         argv.next();
         return from_cache_main(argv);
+    }
+    if argv.peek().is_some_and(|c| c == "native-receipts") {
+        argv.next();
+        return native_receipts_main(argv);
     }
     match run() {
         Ok(true) => ExitCode::SUCCESS,

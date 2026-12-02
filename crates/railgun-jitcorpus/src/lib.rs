@@ -919,22 +919,8 @@ fn write_json(path: &Path, value: &impl Serialize) -> Result<Vec<u8>> {
     Ok(bytes)
 }
 
-/// Certify every embedded native object `plan` loads (accepted `pm_decode`
-/// twins and sealed embedded images), write their bytes and Radiowave manifests
-/// under `<staging>/native/<arch>/` and their receipts under
-/// `<staging>/receipts/<arch>/`, and record each as `pm_native` in `records`
-/// (or `rejected` when railgun-cert refuses it). Shared by `build` and
-/// `from_cache`: embedded objects are identical on every host.
-fn certify_natives(
-    arch: &String,
-    plan: &ArchPlan,
-    jobs: usize,
-    staging: &Path,
-    records: &mut Vec<CorpusRecord>,
-    rejected: &mut Vec<RejectedObject>,
-) -> Result<()> {
-    let natives: Vec<NativeImage> = plan
-        .twins
+fn native_images(plan: &ArchPlan) -> Vec<NativeImage> {
+    plan.twins
         .iter()
         .map(|t| NativeImage {
             module: t.module,
@@ -952,7 +938,49 @@ fn certify_natives(
             radiowave_json: None,
             symbols: n.symbols,
         }))
-        .collect();
+        .collect()
+}
+
+/// `<arch> <module> <image sha256> <receipt sha256>` for every embedded native object (accepted `pm_decode`
+/// twins and sealed images) of `arch`'s default programs, sorted: the receipt is the byte-exact JSON `build`
+/// and `from-cache` write and `railgun_corpus` hashes into `receipt_sha256`, which a node's mixed-profile
+/// digest covers. CPU only (no hipcc, no GPU, no corpus directory), so two builds of this tool, or one tool
+/// run from two source trees, can be diffed by it: a pinned digest is a function of the source exactly when
+/// the lines are equal. A rejected object prints `rejected` in place of the receipt digest.
+pub fn native_receipt_digests(arch: &str, jobs: usize) -> Result<Vec<String>> {
+    install_product_defaults()?;
+    let plan = plan(&inventory()?, arch)?;
+    let natives = native_images(&plan);
+    let certified = run_parallel(&natives, jobs, |n| {
+        railgun_cert::certify(n.image, n.radiowave_json).map_err(|e| e.to_string())
+    });
+    let mut lines = Vec::with_capacity(natives.len());
+    for (n, receipt) in natives.iter().zip(certified) {
+        let digest = match receipt {
+            Ok(r) => sha256_hex(&serde_json::to_vec_pretty(&r).map_err(|e| e.to_string())?),
+            Err(_) => "rejected".to_owned(),
+        };
+        lines.push(format!("{arch} {} {} {digest}", n.module, n.image_sha256));
+    }
+    lines.sort();
+    Ok(lines)
+}
+
+/// Certify every embedded native object `plan` loads (accepted `pm_decode`
+/// twins and sealed embedded images), write their bytes and Radiowave manifests
+/// under `<staging>/native/<arch>/` and their receipts under
+/// `<staging>/receipts/<arch>/`, and record each as `pm_native` in `records`
+/// (or `rejected` when railgun-cert refuses it). Shared by `build` and
+/// `from_cache`: embedded objects are identical on every host.
+fn certify_natives(
+    arch: &String,
+    plan: &ArchPlan,
+    jobs: usize,
+    staging: &Path,
+    records: &mut Vec<CorpusRecord>,
+    rejected: &mut Vec<RejectedObject>,
+) -> Result<()> {
+    let natives = native_images(plan);
     if !natives.is_empty() {
         eprintln!(
             "{arch}: {} embedded native object(s) ({} pm_decode twin(s))",
