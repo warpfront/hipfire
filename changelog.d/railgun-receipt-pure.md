@@ -10,6 +10,6 @@
   (the corpus index's `source_commit` still names the building commit; no digest covers
   it). `railgun-jit-corpus native-receipts` prints the receipt digests of the embedded
   objects, `crates/railgun-jitcorpus/tests/receipt_pure.rs` pins that they ignore git,
-  and `scripts/check-digest-repro.sh` builds the tool twice from one commit and
+  and `scripts/railgun/check-digest-repro.sh` builds the tool twice from one commit and
   requires them equal. Lab mixed-profile digests captured before this change are
-  stale and must be re-captured (`scripts/b3-inventory.sh run`).
+  stale and must be re-captured.

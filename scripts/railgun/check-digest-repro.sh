@@ -19,7 +19,7 @@
 # CPU only, no GPU, no hipcc: embedded objects and the certifier only. Minutes of build per tool (two cold
 # release builds); not a per-PR gate, a nightly / release one.
 #
-# Usage: scripts/check-digest-repro.sh [--commit REV] [--work DIR] [--keep] [--require-identical-binary]
+# Usage: scripts/railgun/check-digest-repro.sh [--commit REV] [--work DIR] [--keep] [--require-identical-binary]
 #   --commit REV   default HEAD
 #   --work DIR     scratch (default $REPO/target/digest-repro; removed on success, kept on failure)
 #   --keep         keep the scratch (both tools, the receipt lines) on success too
@@ -30,7 +30,7 @@
 # Exit 0: identical. 1: lines differ (the diff is printed). 2: usage or build failure.
 set -euo pipefail
 
-REPO="$(cd "$(dirname "$0")/.." && pwd)"
+REPO="$(cd "$(dirname "$0")/../.." && pwd)"
 REV=HEAD
 WORK="$REPO/target/digest-repro"
 STRICT_BIN=0

@@ -66,7 +66,7 @@
 //!     One line per embedded native object of the arch's default programs
 //!     (`<arch> <module> <image sha256> <receipt sha256>`, sorted). CPU only; it
 //!     reads no repository, host or GPU state, so two builds of this tool must
-//!     print identical lines (`scripts/check-digest-repro.sh`).
+//!     print identical lines (`scripts/railgun/check-digest-repro.sh`).
 use std::path::PathBuf;
 use std::process::ExitCode;
 
