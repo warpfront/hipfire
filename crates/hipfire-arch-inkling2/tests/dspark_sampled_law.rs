@@ -406,6 +406,23 @@ fn spec_request(
     seed: u64,
     wrong_history: bool,
 ) -> Seq {
+    spec_request_retiring(gpu, drafter, target, prompt, sc, seed, wrong_history, None)
+}
+
+/// [`spec_request`] with the spec → AR retirement forced: after
+/// `retire_after` speculative windows every further token is the drafter's AR
+/// step (`mtp_ar_step`), as the driver runs a retired request. `None`: never.
+#[allow(clippy::too_many_arguments)]
+fn spec_request_retiring(
+    gpu: &mut Gpu,
+    drafter: &mut impl MtpDrafter,
+    target: &mut InklingSpecTarget<FakeFwd>,
+    prompt: &[u32],
+    sc: &Scenario,
+    seed: u64,
+    wrong_history: bool,
+    retire_after: Option<usize>,
+) -> Seq {
     drafter.configure_request(sc.request(seed));
     let never = || false;
     let first = match drafter
@@ -417,6 +434,7 @@ fn spec_request(
     };
     let mut emitted = vec![first];
     let mut position = prompt.len();
+    let mut windows = 0usize;
     while emitted.len() < DEPTH && *emitted.last().unwrap() != EOS {
         let seed_tok = *emitted.last().unwrap();
         let history = if wrong_history {
@@ -424,6 +442,15 @@ fn spec_request(
         } else {
             &emitted[..]
         };
+        if retire_after.is_some_and(|n| windows >= n) {
+            let token = drafter
+                .mtp_ar_step(gpu, target, position, seed_tok, history)
+                .expect("ar step");
+            position += 1;
+            emitted.push(token);
+            continue;
+        }
+        windows += 1;
         let w = drafter
             .mtp_step(gpu, target, position, seed_tok, history, K, EOS, None)
             .expect("window");
@@ -615,6 +642,11 @@ fn make_target(eos_boost: f32, arm: Arm) -> InklingSpecTarget<FakeFwd> {
 /// The law claim of one arm: the first `DEPTH` tokens of the speculative
 /// stream have AR's law under every scenario.
 fn law_of_arm(gpu: &mut Gpu, arm: Arm) {
+    law_of_arm_retiring(gpu, arm, None);
+}
+
+/// [`law_of_arm`] with the retirement forced after `retire_after` windows.
+fn law_of_arm_retiring(gpu: &mut Gpu, arm: Arm, retire_after: Option<usize>) {
     println!(
         "[law] arch={} arm={} N={N} K={K} depth={DEPTH} top_k={TOP_K}",
         gpu.arch,
@@ -630,7 +662,7 @@ fn law_of_arm(gpu: &mut Gpu, arm: Arm) {
 
         let spec_seqs: Vec<Seq> = (0..N)
             .map(|i| {
-                spec_request(
+                spec_request_retiring(
                     gpu,
                     &mut drafter,
                     &mut target,
@@ -638,10 +670,11 @@ fn law_of_arm(gpu: &mut Gpu, arm: Arm) {
                     &sc,
                     1_000 + i as u64,
                     false,
+                    retire_after,
                 )
             })
             .collect();
-        if arm != Arm::Dspark {
+        if arm != Arm::Dspark && retire_after.is_none() {
             // The lane did its work: windows ran through the batched seam and
             // rows were published (a copy-armed arm that never proposed would
             // prove nothing).
@@ -934,5 +967,172 @@ fn greedy_copy_stream_is_ar_and_leaves_no_trace() {
             "[greedy] {}: copy candidates offered {tot_drafts} accepted {tot_accepted}",
             arm.name()
         );
+    }
+}
+
+// ── spec → AR retirement (S2 retire slice) ──────────────────────────────────
+//
+// A retired request continues with `MtpDrafter::mtp_ar_step`: the committed
+// binding's own one-row window. Claims, at the driver level over the same
+// synthetic language:
+//
+// 1. Sampled: with retirement forced before the first window (`Some(0)`) and
+//    after one window (`Some(1)`), the first `DEPTH` tokens keep AR's law
+//    (same pre-declared bars; `supports_sampled_ar_step` rests on this).
+// 2. A planted wrong-history AR step must exceed the exact-law bar (power).
+// 3. Greedy: a request retired after `n` windows emits AR's chain byte for
+//    byte, the draft context and the target hold exactly the committed rows
+//    (the fake body asserts in-order ingest; the fake forward's committed
+//    prefix is checked), and the AR steps are counted as one-row windows.
+
+#[test]
+#[ignore = "needs a GPU"]
+fn retired_sampled_stream_has_the_ar_law() {
+    let mut gpu = Gpu::init().expect("gpu init");
+    for arm in [Arm::Dspark, Arm::DsparkCopy] {
+        for retire_after in [0usize, 1] {
+            println!("[retire-law] retire_after={retire_after}");
+            law_of_arm_retiring(&mut gpu, arm, Some(retire_after));
+        }
+    }
+}
+
+#[test]
+#[ignore = "needs a GPU"]
+fn planted_wrong_history_ar_step_fails_the_bar() {
+    let mut gpu = Gpu::init().expect("gpu init");
+    let sc = SCENARIOS[1];
+    let prompt = Arm::Dspark.prompt();
+    let exact = ar_exact(&prompt, &sc);
+    let mut drafter = make_drafter(sc.eos_boost, Arm::Dspark);
+    let mut target = make_target(sc.eos_boost, Arm::Dspark);
+    let seqs: Vec<Seq> = (0..N)
+        .map(|i| {
+            spec_request_retiring(
+                &mut gpu,
+                &mut drafter,
+                &mut target,
+                &prompt,
+                &sc,
+                1_000 + i as u64,
+                true,
+                Some(0),
+            )
+        })
+        .collect();
+    let law = counts(&seqs);
+    let mut exceeded = false;
+    for n in 1..=DEPTH {
+        let d = tv(&prefix_law(&law, n), &prefix_law(&exact, n));
+        println!(
+            "[control] retired wrong_history n={n}: TV(spec,exact)={d:.4} (bar {:.4})",
+            bar_exact(n)
+        );
+        exceeded |= d > bar_exact(n);
+    }
+    assert!(
+        exceeded,
+        "the planted AR-step control stayed inside the bar: the test has no power"
+    );
+}
+
+#[test]
+#[ignore = "needs a GPU"]
+fn retired_greedy_stream_is_ar_and_leaves_no_trace() {
+    let mut gpu = Gpu::init().expect("gpu init");
+    let greedy = Scenario {
+        name: "greedy",
+        temp: 0.0,
+        top_p: 1.0,
+        repeat_penalty: 1.0,
+        repeat_window: 0,
+        presence: 0.0,
+        frequency: 0.0,
+        eos_boost: 0.0,
+    };
+    for arm in [Arm::Dspark, Arm::DsparkCopy] {
+        let prompt = arm.prompt();
+        let mut drafter = make_drafter(0.0, arm);
+        let mut target = make_target(0.0, arm);
+        for retire_after in [0usize, 1, 3, 8] {
+            let want_len = 48usize;
+            drafter.configure_request(greedy.request(retire_after as u64));
+            let never = || false;
+            let first = match drafter
+                .mtp_prefill(&mut gpu, &mut target, &prompt, &prompt, 0, false, &never)
+                .expect("prefill")
+            {
+                PrefillOutcome::Ready { first_token } => first_token,
+                PrefillOutcome::Aborted => unreachable!(),
+            };
+            let mut emitted = vec![first];
+            let mut position = prompt.len();
+            let (mut windows, mut ar_steps) = (0usize, 0usize);
+            while emitted.len() < want_len && *emitted.last().unwrap() != EOS {
+                let seed_tok = *emitted.last().unwrap();
+                if windows >= retire_after {
+                    let t = drafter
+                        .mtp_ar_step(&mut gpu, &mut target, position, seed_tok, &emitted)
+                        .expect("ar step");
+                    position += 1;
+                    emitted.push(t);
+                    ar_steps += 1;
+                    continue;
+                }
+                windows += 1;
+                let w = drafter
+                    .mtp_step(
+                        &mut gpu,
+                        &mut target,
+                        position,
+                        seed_tok,
+                        &emitted,
+                        K,
+                        EOS,
+                        None,
+                    )
+                    .expect("window");
+                position += w.committed.len();
+                emitted.extend_from_slice(&w.committed);
+            }
+            let mut conv = prompt.clone();
+            let mut ar = Vec::new();
+            while ar.len() < emitted.len() {
+                let t = argmax(&target_logits(&conv, 0.0));
+                conv.push(t);
+                ar.push(t);
+            }
+            assert_eq!(
+                emitted,
+                ar,
+                "{} retire_after={retire_after}: greedy stream is AR's",
+                arm.name()
+            );
+            if *emitted.last().unwrap() != EOS {
+                assert_eq!(
+                    target.forward().fed,
+                    conv[..prompt.len() + emitted.len() - 1].to_vec(),
+                    "{} retire_after={retire_after}: the committed prefix is AR's",
+                    arm.name()
+                );
+            }
+            let stats = drafter.request_stats();
+            assert!(
+                stats.ar_windows >= ar_steps,
+                "{} retire_after={retire_after}: {ar_steps} AR steps, {} one-row windows counted",
+                arm.name(),
+                stats.ar_windows
+            );
+            println!(
+                "[retire-greedy] {} retire_after={retire_after}: tokens {} spec windows {windows} ar steps {ar_steps}",
+                arm.name(),
+                emitted.len()
+            );
+            assert!(
+                ar_steps > 0 || *emitted.last().unwrap() == EOS,
+                "{} retire_after={retire_after}: no AR step ran",
+                arm.name()
+            );
+        }
     }
 }

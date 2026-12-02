@@ -7213,6 +7213,7 @@ pub fn generate_inkling(
             t0,
             decode_t0,
             prefill_s,
+            retire: None,
         },
     );
 }
@@ -7229,6 +7230,8 @@ struct InklingTurnEnd {
     t0: Instant,
     decode_t0: Instant,
     prefill_s: f64,
+    /// The spec → AR retirement of the DSpark route (`None`: the AR route).
+    retire: Option<InklingRetireReport>,
 }
 
 /// The turn's tail, after the last token: flush the frame router, honour a
@@ -7251,6 +7254,7 @@ fn inkling_finish_turn(
         t0,
         decode_t0,
         prefill_s,
+        retire,
     } = end;
     frames.finish_into(frame_events);
     hipfire_engine::emit::emit_channel_events(stdout, id, frame_events);
@@ -7307,6 +7311,9 @@ fn inkling_finish_turn(
         "finish_reason": finish_reason,
         "attempt_id": active_attempt_id(),
     });
+    if let Some(retire) = &retire {
+        retire.write_done(&mut pending_done);
+    }
     // Calls are released only on this staged terminal (`tool_calls`), never
     // mid-stream.
     hipfire_engine::emit::stage_terminal_tool_calls(&mut pending_done, finish_reason, &tool_calls);
@@ -7432,6 +7439,247 @@ mod inkling_spec_route_tests {
     }
 }
 
+/// What the spec → AR retirement policy did on one Inkling DSpark turn. Only a
+/// turn that retired reports it: a turn that never retires publishes the same
+/// `done` as before the policy existed.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct InklingRetireReport {
+    /// Absolute position of the window that retired the turn to AR.
+    retired_at: Option<usize>,
+    /// Speculative windows the turn ran before it retired.
+    retire_cycle: usize,
+    /// Plain-AR tokens after the retirement.
+    ar_tokens: usize,
+}
+
+impl InklingRetireReport {
+    /// `spec_retired`, `spec_retired_at`, `spec_retire_cycle` and `ar_tokens`
+    /// on the `done` envelope, the keys the Qwen speculative route publishes
+    /// (`hipfire_spec_retired_total` counts `spec_retired`).
+    fn write_done(&self, done: &mut serde_json::Value) {
+        let Some(at) = self.retired_at else {
+            return;
+        };
+        done["spec_retired"] = serde_json::Value::Bool(true);
+        done["spec_retired_at"] = serde_json::json!(at);
+        done["spec_retire_cycle"] = serde_json::json!(self.retire_cycle);
+        done["ar_tokens"] = serde_json::json!(self.ar_tokens);
+    }
+}
+
+/// The spec → AR retirement policy of one Inkling DSpark turn: the shared
+/// count-based [`hipfire_runtime::spec_retire::SpecRetire`] line, fed every
+/// speculative window, then plain [`Speculator::ar_step`] tokens for the rest
+/// of the turn (retirement is sticky). Retirement changes the route, never the
+/// tokens: an AR step is the one-row window the route already runs.
+struct InklingRetire {
+    policy: hipfire_runtime::spec_retire::SpecRetire,
+    report: InklingRetireReport,
+}
+
+impl InklingRetire {
+    /// The policy arms only on a speculator with an AR step, and for a sampled
+    /// turn only when that step draws with the request's own law.
+    fn armed(temp: f32, supports_ar_step: bool, supports_sampled_ar_step: bool) -> bool {
+        supports_ar_step && (temp <= 0.0 || supports_sampled_ar_step)
+    }
+
+    /// `HIPFIRE_SPEC_RETIRE` (`raw`) when set, else the drafter's measured
+    /// card × KV-codec line, else no retirement: this route has no measured
+    /// default line, so it does not borrow the shared one. A malformed value
+    /// turns retirement off and says so rather than guessing a line.
+    fn line(
+        raw: Option<&str>,
+        drafter: Option<hipfire_runtime::spec_retire::BreakEven>,
+    ) -> Option<hipfire_runtime::spec_retire::BreakEven> {
+        match hipfire_runtime::spec_retire::parse_break_even(raw) {
+            Ok(parsed) => parsed.unwrap_or(drafter),
+            Err(e) => {
+                eprintln!("[spec-retire] {e}; retirement off");
+                None
+            }
+        }
+    }
+
+    fn new(
+        armed: bool,
+        raw: Option<&str>,
+        drafter: Option<hipfire_runtime::spec_retire::BreakEven>,
+    ) -> Self {
+        let line = armed.then(|| Self::line(raw, drafter)).flatten();
+        Self {
+            policy: hipfire_runtime::spec_retire::SpecRetire::new(line),
+            report: InklingRetireReport::default(),
+        }
+    }
+
+    /// The next token is an AR step.
+    fn is_retired(&self) -> bool {
+        self.policy.is_retired()
+    }
+
+    /// A finished speculative window: `emitted` tokens committed, `proposed`
+    /// drafts offered (the window verified its seed row plus them), the turn
+    /// at absolute `position` after it, `windows` speculative windows run
+    /// including this one. True on the window that retires the turn.
+    fn observe_window(
+        &mut self,
+        emitted: usize,
+        proposed: usize,
+        position: usize,
+        windows: usize,
+    ) -> bool {
+        if !self.policy.observe(emitted, proposed + 1, position) {
+            return false;
+        }
+        self.report.retired_at = Some(position);
+        self.report.retire_cycle = windows;
+        true
+    }
+
+    /// A finished plain-AR token.
+    fn observe_ar_token(&mut self) {
+        self.report.ar_tokens += 1;
+    }
+
+    fn report(&self) -> InklingRetireReport {
+        self.report
+    }
+}
+
+#[cfg(test)]
+mod inkling_retire_tests {
+    use super::{InklingRetire, InklingRetireReport};
+    use hipfire_runtime::spec_retire::{
+        BreakEven, DEFAULT_BREAK_EVEN, EARLY_CYCLES, RETIRE_WINDOW,
+    };
+
+    /// The speculative windows a turn runs at `per_window` committed tokens
+    /// each (`proposed` drafts offered), then the AR steps once the policy
+    /// retires it, `tokens` committed in all. Returns `(spec windows, AR tokens)`.
+    fn run_turn(
+        retire: &mut InklingRetire,
+        per_window: usize,
+        proposed: usize,
+        tokens: usize,
+    ) -> (usize, usize) {
+        let (mut generated, mut position, mut windows, mut ar) = (0usize, 100usize, 0usize, 0usize);
+        while generated < tokens {
+            if retire.is_retired() {
+                retire.observe_ar_token();
+                ar += 1;
+                generated += 1;
+                position += 1;
+                continue;
+            }
+            windows += 1;
+            generated += per_window;
+            position += per_window;
+            retire.observe_window(per_window, proposed, position, windows);
+        }
+        (windows, ar)
+    }
+
+    #[test]
+    fn arms_on_an_ar_step_greedy_or_a_law_exact_sampled_one() {
+        // No AR step: never armed, greedy or sampled.
+        assert!(!InklingRetire::armed(0.0, false, false));
+        assert!(!InklingRetire::armed(0.7, false, true));
+        // Greedy needs only the AR step.
+        assert!(InklingRetire::armed(0.0, true, false));
+        assert!(InklingRetire::armed(0.0, true, true));
+        // A sampled turn needs the sampled AR step: a greedy-only AR step
+        // would change its law.
+        assert!(!InklingRetire::armed(0.7, true, false));
+        assert!(!InklingRetire::armed(f32::MIN_POSITIVE, true, false));
+        assert!(InklingRetire::armed(0.7, true, true));
+        assert!(InklingRetire::armed(f32::MIN_POSITIVE, true, true));
+    }
+
+    #[test]
+    fn line_is_env_then_drafter_and_never_the_shared_default() {
+        let drafter = BreakEven {
+            base: 2.5,
+            per_1k_ctx: 0.1,
+            per_row: 0.0,
+        };
+        // No env and no measured line: no retirement.
+        assert_eq!(InklingRetire::line(None, None), None);
+        assert_eq!(InklingRetire::line(None, Some(drafter)), Some(drafter));
+        let env = InklingRetire::line(Some("9,0,0"), Some(drafter)).expect("env line");
+        assert_eq!(env.base, 9.0);
+        assert_eq!(InklingRetire::line(Some("off"), Some(drafter)), None);
+        // A typo turns retirement off, never a guessed line.
+        assert_eq!(InklingRetire::line(Some("fast"), Some(drafter)), None);
+    }
+
+    #[test]
+    fn a_drafter_below_the_line_retires_after_the_early_verdict_and_stays_retired() {
+        // One committed token per window against a 1.5 line.
+        let mut retire = InklingRetire::new(true, None, Some(DEFAULT_BREAK_EVEN));
+        let (windows, ar) = run_turn(&mut retire, 1, 7, 64);
+        assert_eq!(windows, EARLY_CYCLES);
+        assert_eq!(ar, 64 - EARLY_CYCLES);
+        assert!(retire.is_retired());
+        let report = retire.report();
+        assert_eq!(report.retire_cycle, EARLY_CYCLES);
+        assert_eq!(report.retired_at, Some(100 + EARLY_CYCLES));
+        assert_eq!(report.ar_tokens, ar);
+    }
+
+    #[test]
+    fn a_drafter_above_the_line_never_retires() {
+        let mut retire = InklingRetire::new(true, None, Some(DEFAULT_BREAK_EVEN));
+        let (windows, ar) = run_turn(&mut retire, 3, 7, 3 * RETIRE_WINDOW * 4);
+        assert_eq!(windows, RETIRE_WINDOW * 4);
+        assert_eq!(ar, 0);
+        assert_eq!(retire.report(), InklingRetireReport::default());
+    }
+
+    #[test]
+    fn an_unarmed_unlined_or_disabled_policy_never_retires() {
+        let mut unarmed = InklingRetire::new(false, None, Some(DEFAULT_BREAK_EVEN));
+        assert_eq!(run_turn(&mut unarmed, 1, 7, 64), (64, 0));
+        // Armed, no env and no measured line: the default build never retires.
+        let mut unlined = InklingRetire::new(true, None, None);
+        assert_eq!(run_turn(&mut unlined, 1, 7, 64), (64, 0));
+        assert_eq!(unlined.report(), InklingRetireReport::default());
+        let mut off = InklingRetire::new(true, Some("off"), None);
+        assert_eq!(run_turn(&mut off, 1, 7, 64), (64, 0));
+        let mut typo = InklingRetire::new(true, Some("x"), None);
+        assert_eq!(run_turn(&mut typo, 1, 7, 64), (64, 0));
+        assert_eq!(off.report(), InklingRetireReport::default());
+    }
+
+    #[test]
+    fn the_env_line_forces_an_early_retirement() {
+        // `HIPFIRE_SPEC_RETIRE=100`: no window pays, so the early verdict
+        // retires the turn at its eighth window even for a 3-token drafter.
+        let mut retire = InklingRetire::new(true, Some("100"), None);
+        let (windows, ar) = run_turn(&mut retire, 3, 7, 200);
+        assert_eq!(windows, EARLY_CYCLES);
+        assert!(ar > 0);
+    }
+
+    #[test]
+    fn only_a_retired_turn_adds_done_fields() {
+        let mut done = serde_json::json!({"type": "done", "tokens": 5});
+        let before = done.clone();
+        InklingRetireReport::default().write_done(&mut done);
+        assert_eq!(done, before, "a turn that never retired keeps its done");
+        InklingRetireReport {
+            retired_at: Some(321),
+            retire_cycle: 8,
+            ar_tokens: 40,
+        }
+        .write_done(&mut done);
+        assert_eq!(done["spec_retired"], serde_json::json!(true));
+        assert_eq!(done["spec_retired_at"], serde_json::json!(321));
+        assert_eq!(done["spec_retire_cycle"], serde_json::json!(8));
+        assert_eq!(done["ar_tokens"], serde_json::json!(40));
+    }
+}
+
 /// What the speculative decode of one Inkling turn ended in, resolved once the
 /// target guard has handed the bundle back.
 enum InklingSpecEnd {
@@ -7447,6 +7695,8 @@ enum InklingSpecEnd {
         accepted: usize,
         /// The settle ran the terminal repair, flush or reset (diagnostics).
         settle: &'static str,
+        /// What the spec → AR retirement policy did (default: nothing).
+        retire: InklingRetireReport,
     },
     /// Client cancel before the first token (during or right after prefill).
     PrefillCancelled,
@@ -7555,6 +7805,7 @@ fn generate_inkling_spec(
             proposed,
             accepted,
             settle,
+            retire,
         } => {
             // Served-route proof of this turn (stderr, one line): the draft
             // mechanism that ran, what its windows did, and which backend the
@@ -7594,6 +7845,12 @@ fn generate_inkling_spec(
                 c1.eager - c0.eager,
                 s1.and_then(|s| s.pm4_sticky)
             );
+            if let Some(at) = retire.retired_at {
+                eprintln!(
+                    "[inkling2] spec-retire: mechanism={mechanism} retired to AR at position {at} after {} windows, {} AR tokens",
+                    retire.retire_cycle, retire.ar_tokens
+                );
+            }
             inkling_finish_turn(
                 m,
                 gpu,
@@ -7609,6 +7866,7 @@ fn generate_inkling_spec(
                     t0,
                     decode_t0,
                     prefill_s,
+                    retire: Some(retire),
                 },
             );
         }
@@ -7667,6 +7925,21 @@ fn inkling_spec_decode(
     // whole request contract (temperature, truncation, penalties, seed). Either
     // way it is installed once per request like every speculator route.
     spec.configure_request(request);
+
+    // Spec → AR retirement (the shared count-based `spec_retire` policy, as
+    // `generate_spec` arms it): greedy turns, and sampled turns when the AR
+    // step draws with the request's law. Greedy output is unchanged by it:
+    // an AR step is the one-row window the route already runs.
+    let retire_raw = hipfire_config::developer_var("HIPFIRE_SPEC_RETIRE").ok();
+    let mut retire = InklingRetire::new(
+        InklingRetire::armed(
+            request.temp,
+            spec.supports_ar_step(),
+            spec.supports_sampled_ar_step(),
+        ),
+        retire_raw.as_deref(),
+        spec.retire_break_even(),
+    );
 
     // Cold prefill: the speculator resets the target and the draft context,
     // runs the load's blocked prefill with the taps captured and returns the
@@ -7734,27 +8007,47 @@ fn inkling_spec_decode(
         }
         let seed = *batch.last().expect("a window emits at least one token");
         let emitted_before = emitted.len();
-        let step = match spec.step(
-            gpu,
-            slot,
-            position,
-            seed,
-            &emitted,
-            None,
-            0.0,
-            max_tokens - generated,
-        ) {
+        let ar_step = retire.is_retired();
+        let step_result = if ar_step {
+            spec.ar_step(gpu, slot, position, seed, &emitted)
+                .map(|token| hipfire_runtime::spec::SpecStep::new([token], token, 0, 0))
+        } else {
+            spec.step(
+                gpu,
+                slot,
+                position,
+                seed,
+                &emitted,
+                None,
+                0.0,
+                max_tokens - generated,
+            )
+        };
+        let step = match step_result {
             Ok(step) => step,
             Err(e) => return InklingSpecEnd::Failed(format!("inkling2 decode failed: {e}")),
         };
-        windows += 1;
-        proposed += step.proposed;
-        accepted += step.accepted;
+        if ar_step {
+            retire.observe_ar_token();
+        } else {
+            windows += 1;
+            proposed += step.proposed;
+            accepted += step.accepted;
+        }
         last_window = Some((position, seed, emitted_before));
         // The window consumed the seed and every accepted draft (an accepted
         // EOS row included); the bonus / replacement is emitted, not forwarded.
         rows_consumed = position + 1 + step.accepted;
         position += step.emit.len();
+        // A window verifies its seed row plus the drafts it proposed.
+        if !ar_step && retire.observe_window(step.emit.len(), step.proposed, position, windows) {
+            eprintln!(
+                "[spec-retire] id={id} drafter={} retired to AR at position {position} (generated {}, {windows} windows, tau {:.2})",
+                spec.name(),
+                generated + step.emit.len(),
+                (accepted + windows) as f64 / windows as f64,
+            );
+        }
         batch = step.emit.to_vec();
     }
 
@@ -7812,6 +8105,7 @@ fn inkling_spec_decode(
         windows,
         proposed,
         accepted,
+        retire: retire.report(),
         settle,
     }
 }

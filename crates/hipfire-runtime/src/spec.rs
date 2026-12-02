@@ -1856,6 +1856,47 @@ pub trait MtpDrafter {
     fn token_logits(&self, _index: usize) -> Option<&[f32]> {
         None
     }
+
+    /// Whether [`Self::mtp_ar_step`] is implemented: a target-only one-row
+    /// step that keeps every drafter-local per-position state in step with
+    /// the committed rows. [`Speculator::supports_ar_step`] forwards it, so
+    /// the spec-retire policy ([`crate::spec_retire`]) only arms for a drafter
+    /// that can carry a retired request as plain AR. Default `false`.
+    fn mtp_supports_ar_step(&self) -> bool {
+        false
+    }
+
+    /// One target-only token for a retired request: `seed` at `position`
+    /// through the target's one-row path, no draft, the drafter's committed
+    /// state advanced over that one row, returning the next token (the target's
+    /// argmax, or a draw from the request's sampling law when
+    /// [`Self::mtp_supports_sampled_ar_step`]). `emitted` is the committed
+    /// stream with `seed` last, as [`Self::mtp_step`] receives it.
+    fn mtp_ar_step(
+        &mut self,
+        gpu: &mut Gpu,
+        target: &mut dyn SpecTarget,
+        position: usize,
+        seed: u32,
+        emitted: &[u32],
+    ) -> Result<u32, String> {
+        let _ = (gpu, target, position, seed, emitted);
+        Err(format!("{}: drafter has no AR step", self.name()))
+    }
+
+    /// Whether [`Self::mtp_ar_step`] draws a temperature > 0 request with the
+    /// request's own law (see [`Speculator::supports_sampled_ar_step`]).
+    /// Default `false`: greedy AR steps only.
+    fn mtp_supports_sampled_ar_step(&self) -> bool {
+        false
+    }
+
+    /// The drafter's measured spec → AR break-even line
+    /// ([`Speculator::retire_break_even`]). Default `None`: the shared
+    /// [`crate::spec_retire::DEFAULT_BREAK_EVEN`].
+    fn mtp_retire_break_even(&self) -> Option<crate::spec_retire::BreakEven> {
+        None
+    }
 }
 
 /// Generic adapter driving any [`MtpDrafter`] through the [`Speculator`]
@@ -2086,13 +2127,43 @@ impl<A: MtpDrafter + 'static> Speculator for MtpSpeculator<A> {
 
     /// Native MTP decides speculate-vs-AR inside its own step: Qwen4's
     /// measured floor (depth, copy and timing owner), or no AR step at all
-    /// (qwen35 MTP). The driver arms no retire policy for it.
+    /// (qwen35 MTP); the driver arms no retire policy for it. A drafter with
+    /// an AR step ([`MtpDrafter::mtp_supports_ar_step`], the Inkling committed
+    /// DSpark route) owns no floor: the driver's count-based
+    /// [`crate::spec_retire`] policy retires it through [`Speculator::ar_step`].
     fn floor_control(&mut self) -> FloorControl<'_> {
-        FloorControl::Producer
+        if self.arch.mtp_supports_ar_step() {
+            FloorControl::Unsupported
+        } else {
+            FloorControl::Producer
+        }
     }
 
     fn token_logits(&self, index: usize) -> Option<&[f32]> {
         self.arch.token_logits(index)
+    }
+
+    fn supports_ar_step(&self) -> bool {
+        self.arch.mtp_supports_ar_step()
+    }
+
+    fn ar_step(
+        &mut self,
+        gpu: &mut Gpu,
+        target: &mut dyn SpecTarget,
+        position: usize,
+        seed: u32,
+        emitted: &[u32],
+    ) -> Result<u32, String> {
+        self.arch.mtp_ar_step(gpu, target, position, seed, emitted)
+    }
+
+    fn supports_sampled_ar_step(&self) -> bool {
+        self.arch.mtp_supports_sampled_ar_step()
+    }
+
+    fn retire_break_even(&self) -> Option<crate::spec_retire::BreakEven> {
+        self.arch.mtp_retire_break_even()
     }
 }
 
@@ -2746,6 +2817,106 @@ mod tests {
         // A prompt-end descriptor is the drafter's alone to advertise: the
         // adapter forwards it, and a checkpoint position never implies one.
         assert_eq!(spec.prompt_end_checkpoint(), Some((4_096, 0xE17D)));
+    }
+
+    #[test]
+    fn mtp_adapter_forwards_the_drafters_ar_step_and_retire_line() {
+        struct Drafter {
+            ar: bool,
+            sampled_ar: bool,
+            line: Option<crate::spec_retire::BreakEven>,
+        }
+
+        impl MtpDrafter for Drafter {
+            fn mtp_prefill(
+                &mut self,
+                _gpu: &mut Gpu,
+                _target: &mut dyn SpecTarget,
+                _prompt_tokens: &[u32],
+                _fill_tokens: &[u32],
+                _start_pos: usize,
+                _cache_hit: bool,
+                _abort: &dyn Fn() -> bool,
+            ) -> Result<PrefillOutcome, String> {
+                unreachable!()
+            }
+
+            fn mtp_step(
+                &mut self,
+                _gpu: &mut Gpu,
+                _target: &mut dyn SpecTarget,
+                _position: usize,
+                _seed: u32,
+                _emitted: &[u32],
+                _k: usize,
+                _eos: u32,
+                _grammar: Option<&mut dyn SpecGrammar>,
+            ) -> Result<MtpWindow, String> {
+                unreachable!()
+            }
+
+            fn mtp_reset(&mut self, _gpu: &mut Gpu) -> Result<(), String> {
+                Ok(())
+            }
+
+            fn mtp_free(self: Box<Self>, _gpu: &mut Gpu) {}
+
+            fn k(&self) -> usize {
+                4
+            }
+
+            fn ctx_capacity(&self) -> usize {
+                32_768
+            }
+
+            fn requires_greedy(&self) -> bool {
+                false
+            }
+
+            fn mtp_supports_ar_step(&self) -> bool {
+                self.ar
+            }
+
+            fn mtp_supports_sampled_ar_step(&self) -> bool {
+                self.sampled_ar
+            }
+
+            fn mtp_retire_break_even(&self) -> Option<crate::spec_retire::BreakEven> {
+                self.line
+            }
+        }
+
+        // A drafter without an AR step keeps the producer-owned floor: the
+        // driver arms no retire policy for it.
+        let mut plain = MtpSpeculator::new(Drafter {
+            ar: false,
+            sampled_ar: false,
+            line: None,
+        });
+        assert!(!plain.supports_ar_step());
+        assert!(!plain.supports_sampled_ar_step());
+        assert_eq!(plain.retire_break_even(), None);
+        assert!(matches!(plain.floor_control(), FloorControl::Producer));
+
+        // A drafter with one is forwarded as is: the count-based retire
+        // policy owns its speculate-vs-AR decision, with the drafter's line.
+        let line = crate::spec_retire::BreakEven {
+            base: 2.0,
+            per_1k_ctx: 0.25,
+            per_row: 0.0,
+        };
+        let mut retiring = MtpSpeculator::new(Drafter {
+            ar: true,
+            sampled_ar: true,
+            line: Some(line),
+        });
+        assert!(retiring.supports_ar_step());
+        assert!(retiring.supports_sampled_ar_step());
+        assert_eq!(retiring.retire_break_even(), Some(line));
+        assert!(matches!(
+            retiring.floor_control(),
+            FloorControl::Unsupported
+        ));
     }
 
     // ── SpecEmit seam types ─────────────────────────────────────────────────
