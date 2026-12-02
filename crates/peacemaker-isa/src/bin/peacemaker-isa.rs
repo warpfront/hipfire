@@ -566,6 +566,14 @@ fn inkling2_hilo_blend(arch: Arch) -> Result<(String, Vec<u8>), String> {
         serde_json::to_vec_pretty(&proof).map_err(|e| e.to_string())?,
     ))
 }
+/// The PM twin of the Inkling-2 gfx1100 / gfx1151 router projection (`inkling2_router_f16_set_pm_<arch>`).
+fn inkling2_router(arch: Arch) -> Result<(String, Vec<u8>), String> {
+    let (_, text, proof) = peacemaker_isa::kernels::inkling2_router::emit_module(arch)?;
+    Ok((
+        text,
+        serde_json::to_vec_pretty(&proof).map_err(|e| e.to_string())?,
+    ))
+}
 /// The PM finite-value argmax merge for two vocabulary shards.
 fn argmax_pair_merge(arch: Arch) -> Result<(String, Vec<u8>), String> {
     let (_, text, proof) = peacemaker_isa::kernels::argmax_pair_merge_pm::emit_module(arch)?;
@@ -2018,6 +2026,7 @@ fn run() -> Result<(), String> {
             "inkling2_mix_pm" => inkling2_mix(arch, variant.as_deref())?,
             "inkling2_hilo_down_pm" => inkling2_hilo_down(arch)?,
             "inkling2_hilo_blend_pm" => inkling2_hilo_blend(arch)?,
+            "inkling2_router_pm" => inkling2_router(arch)?,
             "argmax_pair_merge_pm" => argmax_pair_merge(arch)?,
             "topk8_partial_blocks_pm" => topk8_partial_blocks(arch)?,
             "ep_tile_mask_pm" => ep_tile_mask(arch)?,
@@ -2119,6 +2128,7 @@ fn run() -> Result<(), String> {
         || kernel == "inkling2_mix_pm"
         || kernel == "inkling2_hilo_down_pm"
         || kernel == "inkling2_hilo_blend_pm"
+        || kernel == "inkling2_router_pm"
         || kernel == "argmax_pair_merge_pm"
         || kernel == "topk8_partial_blocks_pm"
         || kernel == "ep_gather_grouped_rows_by_tile_owner_pm"
@@ -2438,6 +2448,12 @@ fn run() -> Result<(), String> {
             (
                 peacemaker_isa::kernels::inkling2_mix::symbol(arch, &shape, mode),
                 peacemaker_isa::kernels::inkling2_mix::contract(arch, &e, &shape, mode),
+            )
+        } else if kernel == "inkling2_router_pm" {
+            let e = peacemaker_isa::kernels::inkling2_router::emit(arch)?;
+            (
+                peacemaker_isa::kernels::inkling2_router::symbol(arch),
+                peacemaker_isa::kernels::inkling2_router::contract(arch, &e),
             )
         } else if kernel == "argmax_pair_merge_pm" {
             let e = peacemaker_isa::kernels::argmax_pair_merge_pm::emit(arch)?;
