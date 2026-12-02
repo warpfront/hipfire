@@ -1443,10 +1443,3 @@ required-features = ["lab"]
 [[example]]
 name = "q8_flash_head96_test"
 required-features = ["lab"]
-
-# Inkling-2 controller hi/lo PM twins as one owned railgun program on the exact
-# gfx1100 (7900 XTX): bitwise oracle, negative controls, handoff timing (needs a
-# gfx1100 card; `--features lab`).
-[[example]]
-name = "inkling2_hilo_owned_gfx1100"
-required-features = ["lab"]
