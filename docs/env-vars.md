@@ -1243,7 +1243,7 @@ Presence in the inventory means the token appears in source; it does **not** mea
 
 **Generation method:** token scan over tracked `*.rs`, `*.py`, and `*.sh` (`scripts/check-lifecycle.py --write`).
 **Columns:** variable; up to two lexical source paths; lifecycle status (see [Lifecycle status](#lifecycle-status)).
-**Count:** 1726
+**Count:** 1727
 
 | Variable | Example source path(s) | Lifecycle |
 |---|---|---|
@@ -2026,6 +2026,7 @@ Presence in the inventory means the token appears in source; it does **not** mea
 | `HIPFIRE_LABEL` | docs/investigations/evidence/ds4-mi300x-cdna-test-fail/raw/a1-m0/04-profile-feed.py, docs/investigations/evidence/ds4-mi300x-cdna-test-fail/raw/a1-m0/04-run-profile-direct.sh | harness |
 | `HIPFIRE_LAB_EXPERT_M1` | crates/hipfire-loader/examples/inkling_kld.rs | harness |
 | `HIPFIRE_LAB_EXPERT_M1_PLANT` | crates/hipfire-loader/examples/inkling_kld.rs | harness |
+| `HIPFIRE_LAB_INKLING2_HALO_ROUTER_PM` | crates/hipfire-arch-inkling2/tests/halo_router_ib_hw.rs, crates/rdna-compute/src/owned_subst.rs | developer |
 | `HIPFIRE_LAB_INKLING2_OWNED_CORPUS` | crates/hipfire-arch-inkling2/src/owned_program.rs, crates/hipfire-arch-inkling2/tests/decode_serve_hw.rs | developer |
 | `HIPFIRE_LAB_INKLING2_OWNED_HALO` | crates/hipfire-arch-inkling2/src/decode_serve.rs, crates/hipfire-arch-inkling2/tests/decode_serve_hw.rs | developer |
 | `HIPFIRE_LAB_INKLING2_OWNED_LEDGER` | crates/hipfire-arch-inkling2/src/decode_serve.rs, crates/hipfire-arch-inkling2/tests/r9_default_hw.rs | developer |
