@@ -1010,6 +1010,16 @@ pub fn plan_with_pinned_g4(
     host: &G4HostIdentity,
     backing: &dyn Fn(&Binding) -> G4Backing,
 ) -> (Pm4Plan, Result<G4Attach, String>) {
+    plan_with_pinned_g4_profiles(program, bare, host, backing, &compiled_mixed_profiles())
+}
+
+fn plan_with_pinned_g4_profiles(
+    program: &KernelProgram,
+    bare: &CacheTable,
+    host: &G4HostIdentity,
+    backing: &dyn Fn(&Binding) -> G4Backing,
+    approved: &[(&str, &str)],
+) -> (Pm4Plan, Result<G4Attach, String>) {
     let strict = || plan(program, bare, RowPolicy::UnreceiptedSystem);
     if bare.arch != program.arch {
         return (strict(), Err("table arch is not the program arch".into()));
@@ -1064,11 +1074,26 @@ pub fn plan_with_pinned_g4(
         TracePredicate::RawEdgeEverywhere => None,
         TracePredicate::AnyEdgeKeepSystem => Some(plan(program, bare, RowPolicy::TierD)),
     };
-    match full_dependent_trace(
+    let allow_gaps = match policy.trace {
+        TracePredicate::RawEdgeEverywhere => false,
+        TracePredicate::AnyEdgeKeepSystem => {
+            let gaps = empty_boundaries(&candidate);
+            if gaps.is_empty() {
+                false
+            } else {
+                // An unapproved or malformed profile leaves the gap to the
+                // predicate's old refusal, verbatim (`boundary {j} ... not
+                // WaitIdle + InterNode`); the reason is `admit_mixed_profile`.
+                admit_mixed_profile(program, &candidate, &gaps, approved).is_ok()
+            }
+        }
+    };
+    match full_dependent_trace_with(
         &candidate,
         &tier_d,
         product.as_ref().unwrap_or(&tier_d),
         policy.trace,
+        allow_gaps,
     ) {
         Ok(()) => {
             candidate.g4_admission = Some(G4Admission::new(policy, program));
@@ -1076,6 +1101,218 @@ pub fn plan_with_pinned_g4(
         }
         Err(e) => (strict(), Err(format!("G4 attach refused: {e}"))),
     }
+}
+
+/// An empty boundary `j` of a mixed trace: no edge, no split, the default
+/// visibility (not merely `is_empty()`, which ignores `pre_writer`) in the
+/// candidate AND in the unrelaxed product plan, and isolated: boundary
+/// `j-1` is the entry or carries a wait and an acquire, and boundary `j+1`
+/// (when it exists) carries a wait and an acquire, so a run of gaps never
+/// leaves three dispatches mutually unordered.
+fn check_empty_boundary(candidate: &Pm4Plan, product: &Pm4Plan, j: usize) -> Result<(), String> {
+    let c = &candidate.boundaries[j];
+    let p = &product.boundaries[j];
+    if c.split || c.visibility != Visibility::default() {
+        return Err(format!(
+            "boundary {j} has no dependency edge but is not the default visibility"
+        ));
+    }
+    if !p.edges.is_empty() || p.split || p.visibility != Visibility::default() {
+        return Err(format!(
+            "boundary {j} has no dependency edge but the product plan has a cut there"
+        ));
+    }
+    let fenced = |k: usize| {
+        let v = candidate.boundaries[k].visibility;
+        v.wait_idle && v.acquire != Rung::None
+    };
+    if j - 1 != 0 && !fenced(j - 1) {
+        return Err(format!(
+            "boundary {j} is empty but boundary {} carries no wait and acquire",
+            j - 1
+        ));
+    }
+    if j + 1 < candidate.boundaries.len() && !fenced(j + 1) {
+        return Err(format!(
+            "boundary {j} is empty but boundary {} carries no wait and acquire",
+            j + 1
+        ));
+    }
+    Ok(())
+}
+
+/// The internal boundaries of `plan` that carry no dependency edge.
+fn empty_boundaries(plan: &Pm4Plan) -> Vec<usize> {
+    plan.boundaries
+        .iter()
+        .enumerate()
+        .skip(1)
+        .filter(|(_, b)| b.edges.is_empty())
+        .map(|(j, _)| j)
+        .collect()
+}
+
+/// Every pair of `program.resources` bindings is a disjoint, non-empty,
+/// non-overflowing half-open range `[base, base + bytes)`. The predicate
+/// leans on distinct resource ids meaning distinct memory once a boundary
+/// is left empty; `author` interns by `(base, bytes)` only.
+fn bindings_pairwise_disjoint(program: &KernelProgram) -> Result<(), String> {
+    let mut ranges = Vec::with_capacity(program.resources.len());
+    for (i, b) in program.resources.iter().enumerate() {
+        if b.bytes == 0 {
+            return Err(format!("resource {i} binding is empty"));
+        }
+        let end = b
+            .base
+            .checked_add(b.bytes)
+            .ok_or_else(|| format!("resource {i} binding overflows the address space"))?;
+        ranges.push((b.base, end, i));
+    }
+    ranges.sort_unstable();
+    for w in ranges.windows(2) {
+        if w[1].0 < w[0].1 {
+            return Err(format!(
+                "resource {} and resource {} bindings overlap",
+                w[0].2, w[1].2
+            ));
+        }
+    }
+    Ok(())
+}
+
+const MIXED_PROFILE_DOMAIN: &[u8] = b"railgun-g4-mixed-profile-v1";
+
+/// The mixed trace profile digest of `program` planned as `plan` (the
+/// candidate plan): the one function used both to emit a profile and to
+/// check it against the approved list. SHA-256, length-prefixed like
+/// [`program_binding_digest`]. Covers the arch, the node count, per node the
+/// symbol, `kref` artifact / KD / receipt digests, grid, block, dynamic LDS
+/// and per pointer argument its offset, resource ordinal and access
+/// classes, then the sorted empty-boundary index set, then per boundary its
+/// visibility, split and edges. Base addresses, binding sizes and interior
+/// offsets are per-load facts for the ledger and are excluded.
+///
+/// Refuses (no digest) a program with a node lacking a `kref`, any
+/// co-resident group, any conditional (`CpSkip` / `KernelGuard`), any
+/// atomic or event-acquire access, or a plan of another node count.
+pub fn mixed_profile_digest(program: &KernelProgram, plan: &Pm4Plan) -> Result<String, String> {
+    use crate::kernel::MemClass;
+    if !program.groups.is_empty() {
+        return Err("a co-resident group has no mixed profile".into());
+    }
+    if !program.conditionals.is_empty() {
+        return Err("a conditional body has no mixed profile".into());
+    }
+    if plan.boundaries.len() != program.nodes.len() {
+        return Err("plan and program disagree on the node count".into());
+    }
+    let mut h = Sha256::new();
+    let mut field = |bytes: &[u8]| {
+        h.update((bytes.len() as u64).to_le_bytes());
+        h.update(bytes);
+    };
+    field(MIXED_PROFILE_DOMAIN);
+    field(program.arch.as_bytes());
+    field(&(program.nodes.len() as u64).to_le_bytes());
+    for (i, node) in program.nodes.iter().enumerate() {
+        let kref = node
+            .kref
+            .as_ref()
+            .ok_or_else(|| format!("node {i} ({}) has no kernel reference", node.symbol))?;
+        if !node.atomic_ops.is_empty() {
+            return Err(format!("node {i} ({}) issues an atomic", node.symbol));
+        }
+        field(node.symbol.as_bytes());
+        field(kref.artifact_sha256.as_bytes());
+        field(kref.kd_sha256.as_bytes());
+        field(kref.receipt_sha256.as_bytes());
+        for d in node.grid.iter().chain(&node.block) {
+            field(&d.to_le_bytes());
+        }
+        field(&node.dynamic_lds.to_le_bytes());
+        field(&(node.effects.len() as u64).to_le_bytes());
+        for e in &node.effects {
+            if e.classes.iter().any(|c| {
+                matches!(
+                    c,
+                    MemClass::Atomic
+                        | MemClass::AtomicCommutative
+                        | MemClass::AtomicRelease
+                        | MemClass::LoadAcquire
+                )
+            }) {
+                return Err(format!("node {i} ({}) issues an atomic", node.symbol));
+            }
+            field(&e.arg_offset.to_le_bytes());
+            field(&e.resource.0.to_le_bytes());
+            field(&(e.classes.len() as u64).to_le_bytes());
+            for c in &e.classes {
+                field(format!("{c:?}").as_bytes());
+            }
+        }
+    }
+    let gaps = empty_boundaries(plan);
+    field(&(gaps.len() as u64).to_le_bytes());
+    for g in &gaps {
+        field(&(*g as u64).to_le_bytes());
+    }
+    for b in &plan.boundaries {
+        field(&[
+            b.visibility.wait_idle as u8,
+            b.visibility.pre_writer as u8,
+            b.split as u8,
+        ]);
+        field(format!("{:?}", b.visibility.acquire).as_bytes());
+        field(&(b.edges.len() as u64).to_le_bytes());
+        for e in &b.edges {
+            field(&(e.producer as u64).to_le_bytes());
+            field(&(e.consumer as u64).to_le_bytes());
+            field(format!("{:?}", e.hazard).as_bytes());
+            field(&e.resource.to_le_bytes());
+        }
+    }
+    Ok(hex(&h.finalize()))
+}
+
+/// Approved mixed trace profiles: `(profile digest, qualification record
+/// sha256)`. Compiled in; no caller-supplied mask, env bypass or
+/// configurable policy. Empty: no product profile is admitted yet (an entry
+/// follows slice D PASS, the real-object gates and the owner's decision).
+const PRODUCT_MIXED_PROFILES: &[(&str, &str)] = &[];
+
+/// Lab-only profiles (fixture and chain qualification); never present in a
+/// product build. Empty until the lab digests are pinned.
+#[cfg(feature = "lab")]
+const LAB_MIXED_PROFILES: &[(&str, &str)] = &[];
+
+fn compiled_mixed_profiles() -> Vec<(&'static str, &'static str)> {
+    #[allow(unused_mut)]
+    let mut all = PRODUCT_MIXED_PROFILES.to_vec();
+    #[cfg(feature = "lab")]
+    all.extend_from_slice(LAB_MIXED_PROFILES);
+    all
+}
+
+/// Whether `candidate` (with `gaps` empty boundaries) may be admitted as an
+/// approved mixed trace: pairwise-disjoint bindings, a digestible program
+/// and a digest on `approved`. The error names the first gap as
+/// `boundary {j}` (the decode route parses that token).
+fn admit_mixed_profile(
+    program: &KernelProgram,
+    candidate: &Pm4Plan,
+    gaps: &[usize],
+    approved: &[(&str, &str)],
+) -> Result<(), String> {
+    let first = gaps[0];
+    bindings_pairwise_disjoint(program).map_err(|e| format!("boundary {first} is empty: {e}"))?;
+    let digest = mixed_profile_digest(program, candidate)
+        .map_err(|e| format!("boundary {first} is empty: {e}"))?;
+    if !approved.iter().any(|(d, _)| *d == digest) {
+        return Err(format!(
+            "boundary {first} has no dependency edge and mixed profile {digest} is not approved"
+        ));
+    }
+    Ok(())
 }
 
 /// `candidate` is the `tier_d` comparator boundary by boundary, one segment,
@@ -1086,6 +1323,20 @@ fn full_dependent_trace(
     tier_d: &Pm4Plan,
     product: &Pm4Plan,
     trace: TracePredicate,
+) -> Result<(), String> {
+    full_dependent_trace_with(candidate, tier_d, product, trace, false)
+}
+
+/// [`full_dependent_trace`], optionally admitting the isolated empty
+/// boundaries of an approved mixed trace profile (`allow_gaps`, gfx1201
+/// only; see [`check_empty_boundary`]). Without `allow_gaps` an empty
+/// boundary refuses with "no dependency edge", as before.
+fn full_dependent_trace_with(
+    candidate: &Pm4Plan,
+    tier_d: &Pm4Plan,
+    product: &Pm4Plan,
+    trace: TracePredicate,
+    allow_gaps: bool,
 ) -> Result<(), String> {
     let n = tier_d.boundaries.len();
     if !candidate.is_single_segment(n) || !tier_d.is_single_segment(n) {
@@ -1122,6 +1373,10 @@ fn full_dependent_trace(
                     && !p.edges.iter().any(|e| e.hazard == Hazard::WarPreWriter);
                 if derived_system && v.acquire != Rung::System {
                     return Err(format!("boundary {j} weakens a System the plan derives"));
+                }
+                if allow_gaps && c.edges.is_empty() {
+                    check_empty_boundary(candidate, product, j)?;
+                    continue;
                 }
                 if !(v.wait_idle && matches!(v.acquire, Rung::InterNode | Rung::System)) {
                     return Err(format!("boundary {j} is {v:?}, not WaitIdle + InterNode"));
@@ -2128,5 +2383,347 @@ mod tests {
             assert_eq!((a.hazard, a.visibility), (b.hazard, b.visibility));
             assert!(a.g4_receipt.is_none());
         }
+    }
+
+    // ---- edge-free boundary (mixed trace) ----
+
+    const REC: &str = "test-qualification-record";
+
+    /// `n` independent stores to distinct resources, then one load of all.
+    fn gap_program_n(arch: &str, n: usize) -> KernelProgram {
+        use crate::kernel::tests::{launch, ptr};
+        use crate::kernel::MemClass::*;
+        let x = |k: u64| 0x7000_0000 + (k << 24);
+        let mut launches: Vec<_> = (0..n as u64)
+            .map(|k| launch(&[(8, x(k))], 16, vec![ptr(8, &[VmemStore])]))
+            .collect();
+        let reads: Vec<(u32, u64)> = (0..n as u64).map(|k| (8 * k as u32, x(k))).collect();
+        let args = reads
+            .iter()
+            .map(|&(o, _)| ptr(o, &[VmemLoad]))
+            .collect::<Vec<_>>();
+        launches.push(launch(&reads, 8 * n as u32, args));
+        program_for(arch, &launches)
+    }
+
+    /// write K; write V; read K, V.
+    fn gap_program(arch: &str) -> KernelProgram {
+        gap_program_n(arch, 2)
+    }
+
+    fn admission_plans(p: &KernelProgram) -> (Pm4Plan, Pm4Plan) {
+        let bare = CacheTable::for_arch("gfx1201").unwrap();
+        let admission = gfx1201_admission_table(&bare).unwrap();
+        (
+            plan(p, &admission, RowPolicy::TierD),
+            plan(p, &bare, RowPolicy::TierD),
+        )
+    }
+
+    fn profile_of(p: &KernelProgram) -> String {
+        mixed_profile_digest(p, &admission_plans(p).0).unwrap()
+    }
+
+    fn attach_with(
+        p: &KernelProgram,
+        approved: &[(&str, &str)],
+    ) -> (Pm4Plan, Result<G4Attach, String>) {
+        let bare = CacheTable::for_arch("gfx1201").unwrap();
+        plan_with_pinned_g4_profiles(p, &bare, &gfx1201_host(), &vram, approved)
+    }
+
+    fn admit_err(p: &KernelProgram, approved: &[(&str, &str)]) -> String {
+        let (tier_d, _) = admission_plans(p);
+        admit_mixed_profile(p, &tier_d, &empty_boundaries(&tier_d), approved).unwrap_err()
+    }
+
+    #[test]
+    fn an_approved_gap_between_two_writers_attaches_and_an_unapproved_one_does_not() {
+        let p = gap_program("gfx1201");
+        let digest = profile_of(&p);
+        let approved = [(digest.as_str(), REC)];
+        let (pl, attach) = attach_with(&p, &approved);
+        assert_eq!(attach.unwrap().rows, 4);
+        assert!(pl.g4_admission.is_some());
+        let b = &pl.boundaries;
+        assert!(b[1].edges.is_empty() && !b[1].split);
+        assert_eq!(b[1].visibility, Visibility::default());
+        // Both producers reach the reader as RAW; the fence covers them.
+        let mut producers: Vec<_> = b[2]
+            .edges
+            .iter()
+            .filter(|e| e.hazard == Hazard::Raw)
+            .map(|e| e.producer)
+            .collect();
+        producers.sort_unstable();
+        assert_eq!(producers, [0, 1]);
+        assert_eq!(
+            (b[2].visibility.wait_idle, b[2].visibility.acquire),
+            (true, Rung::InterNode)
+        );
+        // It is the TierD plan of the admission table and the floor holds.
+        let (tier_d, _) = admission_plans(&p);
+        let ops = |p: &Pm4Plan| p.segment_ops(&p.segments[0]);
+        assert_eq!(ops(&pl), ops(&tier_d));
+        let floor = admission_floor_table(&p, &pl).unwrap().unwrap();
+        crate::planguard::check_plan_floor(&p, &pl, &floor).unwrap();
+        // Unapproved: strict, no witness, the old verbatim refusal (which
+        // keeps the `boundary {j}` token); the reason is the profile.
+        let (strict, attach) = attach_with(&p, &[]);
+        let e = attach.unwrap_err();
+        assert!(
+            e.starts_with("G4 attach refused: boundary 1 is Visibility")
+                && e.ends_with("not WaitIdle + InterNode"),
+            "{e}"
+        );
+        assert!(strict.g4_admission.is_none());
+        assert!(admit_err(&p, &[]).contains("not approved"));
+        // The compiled list is empty for product and lab alike at this point.
+        let bare = CacheTable::for_arch("gfx1201").unwrap();
+        let (_, attach) = plan_with_pinned_g4(&p, &bare, &gfx1201_host(), &vram);
+        assert!(attach.unwrap_err().contains("boundary 1"));
+        assert!(PRODUCT_MIXED_PROFILES.is_empty());
+    }
+
+    #[test]
+    fn the_gap_program_under_gfx1100_and_gfx1200_is_refused() {
+        let p = gap_program("gfx1201");
+        let digest = profile_of(&p);
+        let approved = [(digest.as_str(), REC)];
+        let (_, attach) = plan_with_pinned_g4_profiles(
+            &gap_program("gfx1100"),
+            &CacheTable::for_arch("gfx1100").unwrap(),
+            &pinned_gfx1100().unwrap().probed,
+            &vram,
+            &approved,
+        );
+        assert!(attach.unwrap_err().contains("refused"));
+        let mut other = p.clone();
+        other.arch = "gfx1200".into();
+        let (pl, attach) = plan_with_pinned_g4_profiles(
+            &other,
+            &CacheTable::for_arch("gfx1200").unwrap(),
+            &gfx1201_host(),
+            &vram,
+            &approved,
+        );
+        assert!(attach.unwrap_err().contains("no pinned G4 policy"));
+        assert!(pl.g4_admission.is_none());
+    }
+
+    #[test]
+    fn overlapping_bindings_refuse_at_a_gap_but_a_fenced_program_still_attaches() {
+        let p = gap_program("gfx1201");
+        let digest = profile_of(&p);
+        let approved = [(digest.as_str(), REC)];
+        attach_with(&p, &approved).1.unwrap();
+        // One byte of overlap between two bindings; the digest excludes sizes.
+        let mut overlap = p.clone();
+        let gap = overlap.resources[1].base - overlap.resources[0].base;
+        overlap.resources[0].bytes = gap + 1;
+        assert_eq!(profile_of(&overlap), digest);
+        let (strict, attach) = attach_with(&overlap, &approved);
+        // The refusal at the public entry is the old verbatim one.
+        assert!(attach.unwrap_err().contains("not WaitIdle + InterNode"));
+        assert!(strict.g4_admission.is_none());
+        let e = admit_err(&overlap, &approved);
+        assert!(e.contains("boundary 1") && e.contains("overlap"), "{e}");
+        // Zero-length and overflowing bindings refuse too.
+        let mut empty = p.clone();
+        empty.resources[0].bytes = 0;
+        assert!(admit_err(&empty, &approved).contains("empty"));
+        assert!(attach_with(&empty, &approved).1.is_err());
+        let mut wrap = p.clone();
+        wrap.resources[0].base = u64::MAX - 8;
+        assert!(admit_err(&wrap, &approved).contains("overflows"));
+        assert!(attach_with(&wrap, &approved).1.is_err());
+        // The same overlap with every boundary fenced is the old path.
+        let mut fenced = chain_for("gfx1201");
+        let gap = fenced.resources[1].base - fenced.resources[0].base;
+        fenced.resources[0].bytes = gap + 1;
+        let bare = CacheTable::for_arch("gfx1201").unwrap();
+        let (_, attach) = plan_with_pinned_g4_profiles(&fenced, &bare, &gfx1201_host(), &vram, &[]);
+        attach.unwrap();
+    }
+
+    #[test]
+    fn three_mutually_independent_dispatches_in_a_row_refuse() {
+        let p = gap_program_n("gfx1201", 3);
+        let (tier_d, _) = admission_plans(&p);
+        assert_eq!(empty_boundaries(&tier_d), [1, 2]);
+        let digest = profile_of(&p);
+        let (strict, attach) = attach_with(&p, &[(digest.as_str(), REC)]);
+        let e = attach.unwrap_err();
+        assert!(e.contains("no wait and acquire"), "{e}");
+        assert!(strict.g4_admission.is_none());
+    }
+
+    #[test]
+    fn the_profile_digest_binds_nodes_and_refuses_what_it_cannot_describe() {
+        let p = gap_program("gfx1201");
+        let digest = profile_of(&p);
+        assert_eq!(profile_of(&p.clone()), digest);
+        // Per-load facts are not in it: shifted bases, resized bindings.
+        let mut moved = p.clone();
+        for b in &mut moved.resources {
+            b.base += 0x10_0000_0000;
+            b.bytes += 0x1000;
+        }
+        assert_eq!(profile_of(&moved), digest);
+        let approved = [(digest.as_str(), REC)];
+        // One node's artifact digest changed: another profile, refused.
+        let mut art = p.clone();
+        art.nodes[1]
+            .kref
+            .as_mut()
+            .unwrap()
+            .artifact_sha256
+            .push('x');
+        assert_ne!(profile_of(&art), digest);
+        assert!(attach_with(&art, &approved)
+            .1
+            .unwrap_err()
+            .contains("not WaitIdle + InterNode"));
+        assert!(admit_err(&art, &approved).contains("not approved"));
+        for edit in [
+            |k: &mut crate::kernel::KernelRef| k.kd_sha256.push('x'),
+            |k: &mut crate::kernel::KernelRef| k.receipt_sha256.push('x'),
+        ] {
+            let mut q = p.clone();
+            edit(q.nodes[0].kref.as_mut().unwrap());
+            assert_ne!(profile_of(&q), digest);
+        }
+        let mut grid = p.clone();
+        grid.nodes[0].grid[0] += 1;
+        assert_ne!(profile_of(&grid), digest);
+        let mut lds = p.clone();
+        lds.nodes[0].dynamic_lds += 16;
+        assert_ne!(profile_of(&lds), digest);
+        let mut sym = p.clone();
+        sym.nodes[0].symbol.push('x');
+        assert_ne!(profile_of(&sym), digest);
+        // What it refuses rather than digests.
+        let (plan0, _) = admission_plans(&p);
+        let mut no_kref = p.clone();
+        no_kref.nodes[1].kref = None;
+        assert!(mixed_profile_digest(&no_kref, &plan0)
+            .unwrap_err()
+            .contains("kernel reference"));
+        let mut atomic = p.clone();
+        atomic.nodes[0].effects[0].classes = vec![crate::kernel::MemClass::AtomicCommutative];
+        assert!(mixed_profile_digest(&atomic, &plan0)
+            .unwrap_err()
+            .contains("atomic"));
+        let mut atomic_ops = p.clone();
+        atomic_ops.nodes[0].atomic_ops = vec![(8, vec!["swap".into()])];
+        assert!(mixed_profile_digest(&atomic_ops, &plan0).is_err());
+        let mut group = p.clone();
+        group.groups.push(crate::coresident::CoResidentGroup {
+            nodes: 0..2,
+            ordering: crate::coresident::GroupOrdering::none(),
+        });
+        assert!(mixed_profile_digest(&group, &plan0)
+            .unwrap_err()
+            .contains("group"));
+        for lowering in [
+            crate::kernel::CondLowering::KernelGuard,
+            crate::kernel::CondLowering::CpSkip,
+        ] {
+            let mut cond = p.clone();
+            cond.conditionals.push(crate::kernel::Conditional {
+                flag: crate::ResourceId(0),
+                body: 0..1,
+                lowering,
+            });
+            assert!(mixed_profile_digest(&cond, &plan0)
+                .unwrap_err()
+                .contains("conditional"));
+        }
+    }
+
+    #[test]
+    fn every_malformed_empty_boundary_is_refused_at_its_named_predicate() {
+        let p = gap_program("gfx1201");
+        let (tier_d, product) = admission_plans(&p);
+        let any = TracePredicate::AnyEdgeKeepSystem;
+        let run =
+            |c: &Pm4Plan, t: &Pm4Plan, pr: &Pm4Plan| full_dependent_trace_with(c, t, pr, any, true);
+        run(&tier_d, &tier_d, &product).unwrap();
+        // Without the mixed grant the gap is the old refusal.
+        assert!(full_dependent_trace(&tier_d, &tier_d, &product, any).is_err());
+        let mutate = |f: &dyn Fn(&mut Pm4Plan)| {
+            let mut m = tier_d.clone();
+            f(&mut m);
+            m
+        };
+        // Empty + wait, acquire only, pre_writer only, internal split.
+        let bad: [(&str, Pm4Plan); 4] = [
+            (
+                "wait",
+                mutate(&|m| m.boundaries[1].visibility.wait_idle = true),
+            ),
+            (
+                "acquire",
+                mutate(&|m| m.boundaries[1].visibility.acquire = Rung::InterNode),
+            ),
+            (
+                "pre_writer",
+                mutate(&|m| m.boundaries[1].visibility.pre_writer = true),
+            ),
+            ("split", mutate(&|m| m.boundaries[1].split = true)),
+        ];
+        for (what, m) in &bad {
+            let e = run(m, m, &product).unwrap_err();
+            assert!(e.contains("boundary 1"), "{what}: {e}");
+        }
+        // The product plan must see no cut either.
+        for f in [
+            (&|m: &mut Pm4Plan| m.boundaries[1].visibility.wait_idle = true)
+                as &dyn Fn(&mut Pm4Plan),
+            &|m| m.boundaries[1].visibility.pre_writer = true,
+            &|m| m.boundaries[1].edges = m.boundaries[2].edges.clone(),
+        ] {
+            let mut pr = product.clone();
+            f(&mut pr);
+            let e = run(&tier_d, &tier_d, &pr).unwrap_err();
+            assert!(e.contains("product plan"), "{e}");
+        }
+        // Neighbours of the gap must carry a wait and an acquire.
+        for f in [
+            (&|m: &mut Pm4Plan| m.boundaries[2].visibility.wait_idle = false)
+                as &dyn Fn(&mut Pm4Plan),
+            &|m| m.boundaries[2].visibility.acquire = Rung::None,
+        ] {
+            let m = mutate(f);
+            let e = run(&m, &m, &product).unwrap_err();
+            assert!(e.contains("carries no wait and acquire"), "{e}");
+        }
+        // A candidate-only erased edge, or a nonempty edge with default
+        // visibility, is not the comparator / not WaitIdle + InterNode.
+        let erased = mutate(&|m| m.boundaries[2].edges.clear());
+        assert!(run(&erased, &tier_d, &product)
+            .unwrap_err()
+            .contains("differs from the TierD plan"));
+        let defaulted = mutate(&|m| m.boundaries[2].visibility = Visibility::default());
+        assert!(run(&defaulted, &defaulted, &product).is_err());
+        // A forged identical empty (c, t) at a RAW boundary is not evidence:
+        // the product plan has the edges and the neighbour is a gap.
+        let forged = mutate(&|m| {
+            m.boundaries[2].edges.clear();
+            m.boundaries[2].visibility = Visibility::default();
+        });
+        assert!(run(&forged, &forged, &product).is_err());
+        // The lowerer floor re-derives the RAW edges the forgery dropped.
+        let (attached, attach) = attach_with(&p, &[(profile_of(&p).as_str(), REC)]);
+        attach.unwrap();
+        let floor = admission_floor_table(&p, &attached).unwrap().unwrap();
+        let mut stripped = attached.clone();
+        stripped.boundaries[2].edges.clear();
+        stripped.boundaries[2].visibility = Visibility::default();
+        assert!(crate::planguard::check_plan_floor(&p, &stripped, &floor).is_err());
+        // A bare wait (no acquire) at the reader does not publish either.
+        let mut bare_wait = attached.clone();
+        bare_wait.boundaries[2].visibility.acquire = Rung::None;
+        assert!(crate::planguard::check_plan_floor(&p, &bare_wait, &floor).is_err());
     }
 }
