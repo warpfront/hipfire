@@ -501,12 +501,12 @@ fn route_row_owned_on_real_decode_operands() {
 
 /// The lab switch on the live load: inside the owned gfx1201 scope the route-row seam collects as the closure the
 /// registered tables name (the topk + prod pair by default, the guarded fused row under
-/// `HIPFIRE_LAB_INKLING2_OWNED_ROUTE_FUSED=1`), 48 occurrences per step, and the census entries of that
+/// `HIPFIRE_LAB_INKLING2_ROUTE_ROW_FUSED=1`), 48 occurrences per step, and the census entries of that
 /// closure equal the approved census of the mode; the other closure's symbols never appear. Counts only (the
 /// other families are not closed in the R9 scope yet, so the whole-body census is not asserted here).
 ///
 /// ```sh
-/// INKLING2_MQ4=.../typed-xts.hfq INKLING2_KV=f16|q8 [HIPFIRE_LAB_INKLING2_OWNED_ROUTE_FUSED=1] \
+/// INKLING2_MQ4=.../typed-xts.hfq INKLING2_KV=f16|q8 [HIPFIRE_LAB_INKLING2_ROUTE_ROW_FUSED=1] \
 ///   cargo test --release -p hipfire-arch-inkling2 --features lab --test r9_route_row_own_hw -- \
 ///   --ignored --nocapture --test-threads=1 --exact the_owned_scope_collects_the_route_closure_the_switch_names
 /// ```
@@ -514,7 +514,7 @@ fn route_row_owned_on_real_decode_operands() {
 #[ignore = "needs the typed-XTS artifact on an exact gfx1201 card"]
 fn the_owned_scope_collects_the_route_closure_the_switch_names() {
     use hipfire_arch_inkling2::owned_program::{approved_census_route, collect_body};
-    use rdna_compute::owned_subst::{OwnedArch, RouteRowMode, LAB_ROUTE_ROW_FUSED_ENV};
+    use rdna_compute::owned_subst::{OwnedArch, RouteRowMode};
 
     hip_bridge::registry::enable_programmatic();
     let mut gpu = Gpu::init().expect("gpu");
@@ -537,7 +537,7 @@ fn the_owned_scope_collects_the_route_closure_the_switch_names() {
     let mut l = Vec::new();
     forward_decode_frozen(&mut b, &mut gpu, toks[0], 0, &mut l).expect("warm frozen step");
     let tables = gpu.owned_subst_register().expect("owned registration");
-    let requested = std::env::var(LAB_ROUTE_ROW_FUSED_ENV).as_deref() == Ok("1");
+    let requested = rdna_compute::inkling2_fuse_row::route_row_fused_selected();
     let mode = tables.route_row_mode();
     assert_eq!(mode, RouteRowMode::of(OwnedArch::Gfx1201, requested));
     let want = approved_census_route(OwnedArch::Gfx1201, kv_f16, mode);

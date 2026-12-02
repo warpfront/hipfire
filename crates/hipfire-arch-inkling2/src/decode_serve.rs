@@ -122,7 +122,8 @@ pub const PM4_TAPPED_DEFAULT_ON: bool = true;
 /// served step ([`owned_default_policy`]: `TryQualifiedGfx1100` only on exact gfx1100 with the kill switch
 /// [`OWNED_ENV`] not set to `0`), or installed explicitly by a lab harness ([`install_owned_policy`]).
 /// `PM4_DEFAULT_ON` is unchanged: the owned gfx1100 program is attempted only where the retained PM4 route
-/// runs, and every refusal routes the token to it. The exact-gfx1151 variant exists only under `lab`.
+/// runs, and every refusal routes the token to it. The exact-gfx1151 and exact-gfx1201 variants exist only
+/// under `lab`.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum OwnedDecodePolicy {
     #[default]

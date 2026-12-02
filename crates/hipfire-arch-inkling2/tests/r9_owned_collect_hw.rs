@@ -39,7 +39,7 @@ use hipfire_arch_inkling2::config::Inkling2Config;
 use hipfire_arch_inkling2::decode_step::{plan_decode_step, DecodeStepPlan};
 use hipfire_arch_inkling2::gpu::upload;
 use hipfire_arch_inkling2::owned_program::{
-    approved_census_for, build_program, check_table_bytes, collect_body, expected_tables,
+    approved_census_on, build_program, check_table_bytes, collect_body, expected_tables,
     DeviceView, GpuView, WEIGHT_TABLES,
 };
 use hipfire_arch_inkling2::weights::Inkling2Weights;
@@ -122,7 +122,7 @@ fn r9_owned_scope_binds_every_expert_launch() {
     let mut l = Vec::new();
     forward_decode_frozen(&mut b, &mut gpu, toks[0], 0, &mut l).expect("warm frozen step");
     let tables = gpu.owned_subst_register().expect("owned registration");
-    let want = approved_census_for(OwnedArch::Gfx1201, kv_f16);
+    let want = approved_census_on(OwnedArch::Gfx1201, kv_f16);
     let want_n: usize = want.values().sum();
     for ctx in [128usize, 2048] {
         positioned(&mut gpu, &mut b, ctx, &toks);

@@ -548,12 +548,12 @@ pub const R9_HIPCC_OBJECTS: &[HipccObject] = &[
         symbol: INKLING2_FZ_GEMV_SEGS_FLAT,
     },
     HipccObject {
-        module: expert_m1::MODULE,
+        module: crate::moe_grouped_qt44_iu4::EXPERT_M1_MODULE,
         src: expert_m1::SRC,
         symbol: expert_m1::SYMBOL_GU,
     },
     HipccObject {
-        module: expert_m1::MODULE,
+        module: crate::moe_grouped_qt44_iu4::EXPERT_M1_MODULE,
         src: expert_m1::SRC,
         symbol: expert_m1::SYMBOL_DOWN,
     },
@@ -1348,7 +1348,9 @@ mod tests {
         assert_eq!(fused.module, INKLING2_FUSE_ROW_ROUTE_FUSED_OWN_MODULE);
         assert!(fused.src == INKLING2_FUSE_ROW_ROUTE_FUSED_OWN_HIP_SRC);
         assert!(OwnedArch::Gfx1201.is_owned_object(INKLING2_FZ_ROUTE_ROW_FUSED_OWN, None));
-        assert!(!OwnedArch::Gfx1100.is_owned_object(INKLING2_FZ_ROUTE_ROW_FUSED_OWN, None));
+        // The shared route-row lab switch owns the fused row on gfx1100 too; Halo has no fused closure.
+        assert!(OwnedArch::Gfx1100.is_owned_object(INKLING2_FZ_ROUTE_ROW_FUSED_OWN, None));
+        assert!(!OwnedArch::Gfx1151.is_owned_object(INKLING2_FZ_ROUTE_ROW_FUSED_OWN, None));
         assert!(!OwnedArch::Gfx1201.is_owned_object("inkling2_fz_route_row_f32", None));
     }
 

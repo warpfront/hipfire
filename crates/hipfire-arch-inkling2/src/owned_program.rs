@@ -348,7 +348,7 @@ pub const MIX_FAMILY_GFX1201: &str = "inkling2_fz_mix_norm_rot_*_pm_*_gfx1201";
 /// flat hi/lo r1 and blend, flat segs), with the experts (M1) and the situ rotate keeping the objects the
 /// Redline tape already runs. `fused_route` selects the route-row object: the one-launch guarded fused row
 /// (F16 976 launches, Q8 1,072) or the owned top-k + producer pair (F16 1,024, Q8 1,120), which is what the
-/// owned scope emits today ([`approved_census_for`]).
+/// owned scope emits today ([`approved_census_on`]).
 pub fn approved_census_gfx1201(kv_f16: bool, fused_route: bool) -> BTreeMap<String, usize> {
     let mut m: BTreeMap<String, usize> = BTreeMap::new();
     let mut put = |s: &str, n: usize| {
@@ -2375,7 +2375,7 @@ mod tests {
         for kv_f16 in [true, false] {
             // The default and the explicit split mode are the pair.
             let split = approved_census_route(a, kv_f16, RouteRowMode::Split);
-            assert_eq!(split, approved_census_for(a, kv_f16));
+            assert_eq!(split, approved_census_on(a, kv_f16));
             assert_eq!(split, approved_census_gfx1201(kv_f16, false));
             let fused = approved_census_route(a, kv_f16, RouteRowMode::Fused);
             assert_eq!(fused, approved_census_gfx1201(kv_f16, true));
@@ -2411,7 +2411,7 @@ mod tests {
         for arch in [OwnedArch::Gfx1100, OwnedArch::Gfx1151] {
             assert_eq!(
                 approved_census_route(arch, true, RouteRowMode::Fused),
-                approved_census_for(arch, true)
+                approved_census_on(arch, true)
             );
         }
     }
