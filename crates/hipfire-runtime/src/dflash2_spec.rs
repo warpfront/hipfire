@@ -1774,6 +1774,7 @@ mod tests {
         let walk = |temp: f32, penalty: Option<&mut SelectorPenalty<'_>>| {
             propose_inner_capture(
                 vocab,
+                crate::dflash::SelectorScoring::Raw,
                 &pred,
                 &succ,
                 &proj,

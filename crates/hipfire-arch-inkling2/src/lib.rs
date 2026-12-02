@@ -17,6 +17,7 @@ pub mod copy_body;
 pub mod decode_replay;
 pub mod decode_serve;
 pub mod decode_step;
+pub mod dflash2_body;
 pub mod dspark_body;
 pub mod dspark_weights;
 pub mod forward;

@@ -360,6 +360,18 @@ pub trait DsparkCommittedBody {
     fn can_draft(&self) -> bool {
         true
     }
+    /// The mechanism name a drafting body runs under (stats, proof lines).
+    fn mechanism(&self) -> &'static str {
+        "dspark"
+    }
+    /// Whether this body's learned blocks verify through the target's exact
+    /// batched window ([`SpecTarget::set_batched_verify`]) instead of the lazy
+    /// one-row walk. `false` (the DSpark body's default) keeps the walk, which
+    /// pays one target forward per emitted token; a body whose proposals are
+    /// accepted deeply enough to repay the all-rows window opts in.
+    fn verify_learned_in_window(&self) -> bool {
+        false
+    }
     /// Committed rows ingested so far; the next anchor sits at this position.
     fn committed_len(&self) -> usize;
     /// Exclusive bound on the absolute positions a drafted block may occupy.
@@ -1681,8 +1693,11 @@ impl DsparkDrafter {
         let t_rest;
         // A copy window is expected to be accepted in a long run: it may take
         // the target's exact batched engine (the hint is cleared on every exit
-        // from the verify, the window's own state is the target's).
-        target.set_batched_verify(copy_window);
+        // from the verify, the window's own state is the target's). A learned
+        // block takes it when its body opts in
+        // ([`DsparkCommittedBody::verify_learned_in_window`]).
+        let learned_in_window = !drafts.is_empty() && c.body.verify_learned_in_window();
+        target.set_batched_verify(copy_window || learned_in_window);
         let acc = if let Some(sw) = self.sampled.as_mut() {
             // Sampled: the target forwards each row lazily as the rejection
             // walk reads it (see `SampledWindow::verify`).
@@ -1758,7 +1773,8 @@ impl MtpDrafter for DsparkDrafter {
         match &self.binding {
             // A committed body that cannot draft is the copy-only route.
             DsparkBinding::Committed(c) if !c.body.can_draft() => "copy",
-            _ => "dspark",
+            DsparkBinding::Committed(c) => c.body.mechanism(),
+            DsparkBinding::Legacy(_) => "dspark",
         }
     }
 
@@ -2864,13 +2880,20 @@ mod retire_tests {
 
     struct Body {
         can_draft: bool,
+        /// The body opts its learned blocks into the batched window and names
+        /// itself `dflash2` (the Inkling DFlash 2 body's two overrides).
+        learned_window: bool,
         schema: DsparkTapSchema,
     }
 
     impl Body {
         fn new(can_draft: bool) -> Box<Self> {
+            Self::with_window(can_draft, false)
+        }
+        fn with_window(can_draft: bool, learned_window: bool) -> Box<Self> {
             Box::new(Self {
                 can_draft,
+                learned_window,
                 schema: DsparkTapSchema {
                     taps: vec![5],
                     dim: 4,
@@ -2891,6 +2914,16 @@ mod retire_tests {
         }
         fn can_draft(&self) -> bool {
             self.can_draft
+        }
+        fn mechanism(&self) -> &'static str {
+            if self.learned_window {
+                "dflash2"
+            } else {
+                "dspark"
+            }
+        }
+        fn verify_learned_in_window(&self) -> bool {
+            self.learned_window
         }
         fn committed_len(&self) -> usize {
             0
@@ -2947,6 +2980,25 @@ mod retire_tests {
         let drafter = new_dspark_committed_drafter(Body::new(false), 4096);
         assert!(!drafter.mtp_supports_ar_step());
         assert!(!drafter.mtp_supports_sampled_ar_step());
+    }
+
+    #[test]
+    fn a_body_opts_its_learned_blocks_into_the_window_and_names_its_mechanism() {
+        // The default body (the bundled DSpark): the walk, named dspark.
+        let default = Body::new(true);
+        assert!(!default.verify_learned_in_window());
+        assert_eq!(default.mechanism(), "dspark");
+        assert_eq!(new_dspark_committed_drafter(default, 4096).name(), "dspark");
+        // A body that opts in (the DFlash 2 body): the window, named for what ran.
+        let learned = Body::with_window(true, true);
+        assert!(learned.verify_learned_in_window());
+        let drafter = new_dspark_committed_drafter(learned, 4096);
+        assert_eq!(drafter.name(), "dflash2");
+        // The copy-only route has no learned block whatever the body says.
+        assert_eq!(
+            new_dspark_committed_drafter(Body::with_window(false, true), 4096).name(),
+            "copy"
+        );
     }
 
     #[test]

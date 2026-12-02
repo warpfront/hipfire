@@ -392,6 +392,37 @@ impl SelectorCodebook {
     }
 }
 
+/// How the candidate selector turns one candidate's raw unary logit and the
+/// edge correction `Σ pred_cb·proj·succ_cb` into the row score the chain
+/// picks and `q` is drawn from.
+///
+/// This is an explicit per-model switch, never inferred from a draft's
+/// metadata: [`DflashWeights::load`] always starts at [`Self::Raw`] (every
+/// DFlash2 draft that predates Inkling, bit for bit), and only a binder that
+/// owns the model's identity manifest sets another mode.
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub enum SelectorScoring {
+    /// `unary + edge`: no cap anywhere.
+    #[default]
+    Raw,
+    /// Inco's Inkling-2-Mini draft (`selector_softcap_mode: after_correction`):
+    /// the unaries stay raw, the edge correction is added, and the cap
+    /// `cap · tanh(x / cap)` is applied exactly once to that sum.
+    SoftcapAfterCorrection { cap: f32 },
+}
+
+impl SelectorScoring {
+    /// The row score of one candidate.
+    #[inline]
+    pub fn score(self, unary: f32, edge: f32) -> f32 {
+        let s = unary + edge;
+        match self {
+            SelectorScoring::Raw => s,
+            SelectorScoring::SoftcapAfterCorrection { cap } => cap * (s / cap).tanh(),
+        }
+    }
+}
+
 pub struct DflashWeights {
     /// `fc`: Linear(feature_width → hidden). Shape: [hidden, feature_width].
     pub fc: WeightTensor,
@@ -409,6 +440,23 @@ pub struct DflashWeights {
     pub selector_top_k: Option<usize>,
     pub conv_group_size: Option<usize>,
     pub conv_kernel_size: Option<usize>,
+    /// Scoring of the candidate chain ([`SelectorScoring`]); `Raw` after
+    /// every [`DflashWeights::load`], set only by a model's own binder.
+    pub selector_scoring: SelectorScoring,
+    /// Width of the logit rows the selector ranks, when it is narrower than
+    /// the codebooks (Inkling: 200058 visible ids of 201024 padded rows).
+    /// `None`: the codebook vocabulary, as before.
+    pub selector_valid_vocab: Option<usize>,
+}
+
+impl DflashWeights {
+    /// Row width of the logits the selector ranks and the exclusive bound of
+    /// its candidate ids: the codebook vocabulary unless a binder narrowed it
+    /// to the target's valid ids ([`Self::selector_valid_vocab`]).
+    pub fn selector_logit_vocab(&self) -> usize {
+        let codebook = self.predecessor_codebook.as_ref().map_or(0, |c| c.vocab);
+        self.selector_valid_vocab.unwrap_or(codebook)
+    }
 }
 
 /// Load a F32-only tensor (norms, embedding-shaped scalars). Always F32 on GPU.
@@ -1307,6 +1355,8 @@ impl DflashWeights {
             selector_top_k: selector_top_k_opt,
             conv_group_size: cfg.conv_group_size,
             conv_kernel_size: cfg.conv_kernel_size,
+            selector_scoring: SelectorScoring::Raw,
+            selector_valid_vocab: None,
         })
     }
     pub fn free_gpu(self, gpu: &mut Gpu) {
@@ -5349,6 +5399,63 @@ pub struct DflashCandidateProposal {
     pub top_k: usize,
 }
 
+/// One window's proposal in the shape the shared speculative acceptance path
+/// consumes, whichever producer drafted it: the proposed tokens and, per row,
+/// the conditional law `q_r(· | history, tokens[..r])` each token was drawn
+/// from, as a sparse distribution (the draft's support is its top-K
+/// candidates; zero outside). A greedy proposal's law is the point mass on
+/// its token.
+#[derive(Debug, Clone)]
+pub struct ProposalBlock {
+    pub tokens: Vec<u32>,
+    pub q: Vec<crate::spec_sampling::SparseDist>,
+    /// Per row, the draft's confidence in the row (the temperature-1 mass of
+    /// its top candidate, fixed before the row's draw): the input of the
+    /// verify-depth cut.
+    pub confidence: Vec<f32>,
+}
+
+impl ProposalBlock {
+    /// The block of a selector walk ([`DflashCandidateProposal`]): its sampled
+    /// rows' softmax over the candidates, or the point mass of a greedy row.
+    pub fn from_selector(p: &DflashCandidateProposal) -> Result<Self, String> {
+        let rows = p.tokens.len();
+        let k = p.top_k;
+        let mut q = Vec::with_capacity(rows);
+        match &p.probabilities {
+            Some(probs) => {
+                if p.candidates.len() < rows * k || probs.len() < rows * k {
+                    return Err(
+                        "selector proposal: candidates/probabilities shorter than rows*K".into(),
+                    );
+                }
+                for r in 0..rows {
+                    let mut d = crate::spec_sampling::SparseDist::default();
+                    d.set_entries(
+                        p.candidates[r * k..(r + 1) * k]
+                            .iter()
+                            .copied()
+                            .zip(probs[r * k..(r + 1) * k].iter().copied()),
+                    );
+                    q.push(d);
+                }
+            }
+            None => {
+                for &t in &p.tokens {
+                    let mut d = crate::spec_sampling::SparseDist::default();
+                    d.set_entries([(t, 1.0f32)]);
+                    q.push(d);
+                }
+            }
+        }
+        Ok(Self {
+            tokens: p.tokens.clone(),
+            q,
+            confidence: p.confidence.clone(),
+        })
+    }
+}
+
 /// The request's penalties for the selector walk ([`propose_candidates_device_penalized`]):
 /// the policy [`crate::sampler::apply_logit_policy_cpu`] applies, and the window's
 /// [`crate::spec_sampling::PenaltyHistory`] opened at its base
@@ -5499,9 +5606,10 @@ pub fn propose_candidates_from_rows_penalized(
     if ids.len() != rows * k || unaries.len() != rows * k {
         return Err(hip_bridge::HipError::new(0, "ids/unaries length != rows*K"));
     }
-    let vocab = weights.predecessor_codebook.as_ref().unwrap().vocab;
+    let vocab = weights.selector_logit_vocab();
     propose_inner_capture(
         vocab,
+        weights.selector_scoring,
         weights.predecessor_codebook.as_ref().unwrap(),
         weights.successor_codebook.as_ref().unwrap(),
         projection,
@@ -5518,11 +5626,50 @@ pub fn propose_candidates_from_rows_penalized(
     )
 }
 
+/// The scores of one row's `K` candidates given the previous step's chosen
+/// token `pred`: `scoring.score(unary_j, Σ_d pred_cb[pred][d] · proj[d] ·
+/// succ_cb[cand_j][d])`. The one place the selector's per-row arithmetic
+/// lives: the sequential walk ([`propose_inner_capture`]) and a chain a caller
+/// draws itself ([`DflashWeights::score_selector_row`]) both call it.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn selector_row_scores(
+    vocab_size: usize,
+    scoring: SelectorScoring,
+    pred_cb: &SelectorCodebook,
+    succ_cb: &SelectorCodebook,
+    proj: &[f32],
+    ids: &[u32],
+    unaries: &[f32],
+    pred: u32,
+    rank: usize,
+) -> HipResult<Vec<f32>> {
+    let mut scores = Vec::with_capacity(ids.len());
+    for (&id, &unary) in ids.iter().zip(unaries) {
+        let cand = id as usize;
+        if cand >= vocab_size {
+            return Err(hip_bridge::HipError::new(
+                0,
+                "candidate id out of vocab range",
+            ));
+        }
+        // dot( pred_cb[pred] * proj , succ_cb[cand] )
+        let mut dot = 0.0f32;
+        for d in 0..rank {
+            let p = pred_cb.get_f32(pred as usize, d);
+            let s = succ_cb.get_f32(cand, d);
+            dot += p * proj[d] * s;
+        }
+        scores.push(scoring.score(unary, dot));
+    }
+    Ok(scores)
+}
+
 /// The sequential selector walk over host readbacks (see
 /// [`propose_candidates_from_rows`]); takes the two codebooks only, so a CPU
 /// test can drive it without a device.
 pub(crate) fn propose_inner_capture(
     vocab_size: usize,
+    scoring: SelectorScoring,
     pred_cb: &SelectorCodebook,
     succ_cb: &SelectorCodebook,
     hidden_proj_host: &[f32], // [rows*rank] already projected, row-major
@@ -5583,25 +5730,17 @@ pub(crate) fn propose_inner_capture(
             }
             None => &top_vals[id_off..id_off + k],
         };
-        let mut scores = Vec::with_capacity(k);
-        for j in 0..k {
-            let cand = top_ids[id_off + j] as usize;
-            if cand >= vocab_size {
-                return Err(hip_bridge::HipError::new(
-                    0,
-                    "candidate id out of vocab range",
-                ));
-            }
-            let unary = row_vals[j];
-            // dot( pred_cb[pred] * proj , succ_cb[cand] )
-            let mut dot = 0.0f32;
-            for d in 0..rank {
-                let p = pred_cb.get_f32(pred as usize, d);
-                let s = succ_cb.get_f32(cand, d);
-                dot += p * proj[d] * s;
-            }
-            scores.push(unary + dot);
-        }
+        let scores = selector_row_scores(
+            vocab_size,
+            scoring,
+            pred_cb,
+            succ_cb,
+            proj,
+            &top_ids[id_off..id_off + k],
+            row_vals,
+            pred,
+            rank,
+        )?;
         if let Some(c) = capture.as_deref_mut() {
             c.extend_from_slice(&scores);
         }
@@ -5691,7 +5830,7 @@ pub fn propose_candidates_host(
     {
         // shape check is best-effort; rely on GEMM to fail if truly wrong
     }
-    let vocab = weights.predecessor_codebook.as_ref().unwrap().vocab;
+    let vocab = weights.selector_logit_vocab();
     if host_logits.len() != rows * vocab {
         return Err(hip_bridge::HipError::new(
             0,
@@ -5826,6 +5965,60 @@ pub fn propose_candidates_device_penalized_with_ready(
     penalty: Option<&mut SelectorPenalty<'_>>,
     ready: &mut impl FnMut(&mut Gpu) -> HipResult<()>,
 ) -> HipResult<DflashCandidateProposal> {
+    propose_candidates_device_penalized_traced(
+        gpu,
+        weights,
+        scratch,
+        hidden,
+        logits,
+        rows,
+        anchor,
+        temperature,
+        uniforms,
+        penalty,
+        ready,
+        None,
+    )
+}
+
+/// The host readbacks one selector walk scored, for oracles and traces: the
+/// hidden projection `[rows*rank]`, the raw top-K ids and raw unaries
+/// `[rows*K]`, and each row's candidate scores as the scorer produced them
+/// (`[rows*K]`, after the [`SelectorScoring`] mode).
+#[derive(Debug, Clone, Default)]
+pub struct SelectorTrace {
+    pub projection: Vec<f32>,
+    pub ids: Vec<u32>,
+    pub unaries: Vec<f32>,
+    pub scores: Vec<f32>,
+}
+
+/// What one device selector readback holds: the hidden projection
+/// `[rows*rank]`, the raw top-K ids and raw unaries `[rows*K]`
+/// ([`selector_readback_device`]).
+#[derive(Debug, Clone)]
+pub struct SelectorReadback {
+    pub projection: Vec<f32>,
+    pub ids: Vec<u32>,
+    pub unaries: Vec<f32>,
+    pub rows: usize,
+    pub k: usize,
+    pub rank: usize,
+}
+
+/// The device half of a selector walk: the hidden projection GEMM and the raw
+/// top-K over `rows` rows of `logits` (each `weights.selector_logit_vocab()`
+/// wide), read back with one wait. Scoring is the caller's
+/// ([`propose_candidates_from_rows_penalized`] for the sequential walk,
+/// [`DflashWeights::score_selector_row`] for a chain it draws itself).
+pub fn selector_readback_device(
+    gpu: &mut Gpu,
+    weights: &DflashWeights,
+    scratch: &DflashScratch,
+    hidden: &GpuTensor,
+    logits: &GpuTensor,
+    rows: usize,
+) -> HipResult<SelectorReadback> {
     if rows == 0 {
         return Err(hip_bridge::HipError::new(0, "rows must be >0"));
     }
@@ -5840,7 +6033,7 @@ pub fn propose_candidates_device_penalized_with_ready(
             "selector_top_k must be in [1,16]",
         ));
     }
-    let vocab = weights.predecessor_codebook.as_ref().unwrap().vocab;
+    let vocab = weights.selector_logit_vocab();
     if hidden.buf.size() < rows * 4 {
         return Err(hip_bridge::HipError::new(0, "hidden buffer too small"));
     }
@@ -5875,9 +6068,77 @@ pub fn propose_candidates_device_penalized_with_ready(
         (&ids_slice.buf, &mut ids_bytes[..]),
         (&vals_slice.buf, &mut vals_bytes[..]),
     ])?;
+    let (ids, unaries) = decode_top(&ids_bytes, &vals_bytes);
+    Ok(SelectorReadback {
+        projection: host_proj,
+        ids,
+        unaries,
+        rows,
+        k,
+        rank,
+    })
+}
+
+impl DflashWeights {
+    /// Row `row`'s candidate scores of `readback` given the previous step's
+    /// chosen token `pred` (the anchor for row 0), in the readback's candidate
+    /// order: `scoring.score(unary, edge(pred, candidate))` under this draft's
+    /// [`SelectorScoring`]. The same arithmetic the sequential walk applies.
+    pub fn score_selector_row(
+        &self,
+        readback: &SelectorReadback,
+        row: usize,
+        pred: u32,
+    ) -> HipResult<Vec<f32>> {
+        if row >= readback.rows {
+            return Err(hip_bridge::HipError::new(0, "selector row out of range"));
+        }
+        let (Some(pred_cb), Some(succ_cb)) = (
+            self.predecessor_codebook.as_ref(),
+            self.successor_codebook.as_ref(),
+        ) else {
+            return Err(hip_bridge::HipError::new(0, "selector weights not loaded"));
+        };
+        let (k, rank) = (readback.k, readback.rank);
+        selector_row_scores(
+            self.selector_logit_vocab(),
+            self.selector_scoring,
+            pred_cb,
+            succ_cb,
+            &readback.projection[row * rank..(row + 1) * rank],
+            &readback.ids[row * k..(row + 1) * k],
+            &readback.unaries[row * k..(row + 1) * k],
+            pred,
+            rank,
+        )
+    }
+}
+/// [`propose_candidates_device_penalized_with_ready`] that also fills `trace`
+/// with what the walk read and scored. `None` is that function, bit for bit.
+#[allow(clippy::too_many_arguments)]
+pub fn propose_candidates_device_penalized_traced(
+    gpu: &mut Gpu,
+    weights: &DflashWeights,
+    scratch: &DflashScratch,
+    hidden: &GpuTensor,
+    logits: &GpuTensor,
+    rows: usize,
+    anchor: u32,
+    temperature: f32,
+    uniforms: Option<&[f32]>,
+    penalty: Option<&mut SelectorPenalty<'_>>,
+    ready: &mut impl FnMut(&mut Gpu) -> HipResult<()>,
+    trace: Option<&mut SelectorTrace>,
+) -> HipResult<DflashCandidateProposal> {
+    let SelectorReadback {
+        projection: host_proj,
+        ids: top_ids,
+        unaries: top_vals,
+        ..
+    } = selector_readback_device(gpu, weights, scratch, hidden, logits, rows)?;
     ready(gpu)?;
-    let (top_ids, top_vals) = decode_top(&ids_bytes, &vals_bytes);
-    propose_candidates_from_rows_penalized(
+    let mut captured = trace.is_some().then(Vec::new);
+    let proposal = propose_candidates_from_rows_penalized(
         weights,
         &host_proj,
         &top_ids,
@@ -5886,9 +6147,16 @@ pub fn propose_candidates_device_penalized_with_ready(
         anchor,
         temperature,
         uniforms,
-        None,
+        captured.as_mut(),
         penalty,
-    )
+    )?;
+    if let Some(t) = trace {
+        t.projection = host_proj;
+        t.ids = top_ids;
+        t.unaries = top_vals;
+        t.scores = captured.unwrap_or_default();
+    }
+    Ok(proposal)
 }
 
 /// The kernel half of [`propose_candidates_device`] for the exact device
@@ -5917,6 +6185,13 @@ pub fn enqueue_selector_greedy_device(
         return Err(hip_bridge::HipError::new(
             0,
             "selector block rank/k disagree with the loaded selector metadata",
+        ));
+    }
+    if weights.selector_scoring != SelectorScoring::Raw {
+        return Err(hip_bridge::HipError::new(
+            0,
+            "the device greedy selector kernel scores raw unary + edge only; \
+             this draft's selector scoring mode needs the host scorer",
         ));
     }
     let vocab = weights.predecessor_codebook.as_ref().unwrap().vocab;
@@ -6058,6 +6333,12 @@ pub struct SelectorGreedyBlock {
 
 impl SelectorGreedyBlock {
     pub fn new(gpu: &mut Gpu, weights: &DflashWeights, rows: usize) -> HipResult<Self> {
+        if weights.selector_scoring != SelectorScoring::Raw {
+            return Err(hip_bridge::HipError::new(
+                0,
+                "the device greedy selector kernel scores raw unary + edge only",
+            ));
+        }
         let rank = weights.selector_rank.unwrap_or(256);
         let k = weights.selector_top_k.unwrap_or(16);
         if rows == 0 || rows > rdna_compute::dflash_selector::DFLASH_SELECTOR_MAX_ROWS {
@@ -6374,7 +6655,7 @@ pub fn propose_candidates_lanes_device(
             "selector_top_k must be in [1,16]",
         ));
     }
-    let vocab = weights.predecessor_codebook.as_ref().unwrap().vocab;
+    let vocab = weights.selector_logit_vocab();
     if logits.buf.size() < rows_total * vocab * 4 {
         return Err(hip_bridge::HipError::new(0, "logits buffer too small"));
     }
@@ -6550,5 +6831,197 @@ mod gemm_dispatch_f32_tests {
             gpu.free_tensor(y).expect("free y");
         }
         gpu.free_tensor(w.buf).expect("free w");
+    }
+}
+
+#[cfg(test)]
+mod selector_scoring_tests {
+    //! The selector's scoring mode: `Raw` is the pre-Inkling scorer bit for
+    //! bit (the tests in `dflash2_spec` that drive `propose_inner_capture`
+    //! with `SelectorScoring::Raw` are the pre-existing proof for the other
+    //! models); `SoftcapAfterCorrection` caps the corrected score exactly once.
+    use super::*;
+
+    const ROWS: usize = 3;
+    const K: usize = 4;
+    const RANK: usize = 8;
+    const VOCAB: usize = 40;
+
+    fn book(seed: u32) -> SelectorCodebook {
+        let mut s = seed;
+        let data: Vec<f32> = (0..VOCAB * RANK)
+            .map(|_| {
+                s = s.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                ((s >> 8) as f32 / (1u32 << 24) as f32 - 0.5) * 6.0
+            })
+            .collect();
+        SelectorCodebook {
+            vocab: VOCAB,
+            rank: RANK,
+            f16_data: None,
+            f32_data: Some(data),
+        }
+    }
+
+    fn inputs() -> (Vec<f32>, Vec<u32>, Vec<f32>) {
+        let proj: Vec<f32> = (0..ROWS * RANK).map(|i| 0.3 + i as f32 * 0.11).collect();
+        let ids: Vec<u32> = vec![3, 9, 17, 22, 5, 6, 30, 31, 1, 2, 39, 38];
+        // Large unaries so the cap is far from the identity.
+        let vals: Vec<f32> = vec![
+            41.0, 40.2, 39.5, 12.0, 55.0, 20.5, 20.4, 3.0, 8.0, 7.9, 7.5, -4.0,
+        ];
+        (proj, ids, vals)
+    }
+
+    fn walk(
+        scoring: SelectorScoring,
+        vocab: usize,
+        temperature: f32,
+        capture: Option<&mut Vec<f32>>,
+    ) -> HipResult<DflashCandidateProposal> {
+        let (pred, succ) = (book(7), book(11));
+        let (proj, ids, vals) = inputs();
+        propose_inner_capture(
+            vocab,
+            scoring,
+            &pred,
+            &succ,
+            &proj,
+            &ids,
+            &vals,
+            ROWS,
+            K,
+            RANK,
+            4,
+            temperature,
+            (temperature > 0.0).then_some(&[0.2f32, 0.5, 0.9][..]),
+            capture,
+            None,
+        )
+    }
+
+    /// `unary + Σ_d pred·proj·succ` in the scorer's own order.
+    fn edge_rows(pred_ids: [u32; ROWS]) -> Vec<f32> {
+        let (pred, succ) = (book(7), book(11));
+        let (proj, ids, _) = inputs();
+        let mut out = Vec::new();
+        for r in 0..ROWS {
+            for j in 0..K {
+                let cand = ids[r * K + j] as usize;
+                let mut dot = 0.0f32;
+                for d in 0..RANK {
+                    dot += pred.get_f32(pred_ids[r] as usize, d)
+                        * proj[r * RANK + d]
+                        * succ.get_f32(cand, d);
+                }
+                out.push(dot);
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn default_scoring_is_raw() {
+        assert_eq!(SelectorScoring::default(), SelectorScoring::Raw);
+        assert_eq!(
+            SelectorScoring::Raw.score(1.5, 0.25).to_bits(),
+            1.75f32.to_bits()
+        );
+    }
+
+    #[test]
+    fn raw_scoring_is_unary_plus_edge_bit_for_bit() {
+        let mut cap = Vec::new();
+        let p = walk(SelectorScoring::Raw, VOCAB, 0.0, Some(&mut cap)).unwrap();
+        let (_, _, vals) = inputs();
+        // The chain's predecessors are the anchor then each selected token.
+        let preds = [4, p.tokens[0], p.tokens[1]];
+        let edge = edge_rows(preds);
+        for (i, (&s, (&u, &e))) in cap.iter().zip(vals.iter().zip(edge.iter())).enumerate() {
+            assert_eq!(s.to_bits(), (u + e).to_bits(), "score {i}");
+        }
+    }
+
+    #[test]
+    fn softcap_after_correction_caps_the_sum_once() {
+        let cap = 30.0f32;
+        let mode = SelectorScoring::SoftcapAfterCorrection { cap };
+        let mut got = Vec::new();
+        let p = walk(mode, VOCAB, 0.0, Some(&mut got)).unwrap();
+        let (_, _, vals) = inputs();
+        let preds = [4, p.tokens[0], p.tokens[1]];
+        let edge = edge_rows(preds);
+        for (i, (&s, (&u, &e))) in got.iter().zip(vals.iter().zip(edge.iter())).enumerate() {
+            assert_eq!(
+                s.to_bits(),
+                (cap * ((u + e) / cap).tanh()).to_bits(),
+                "score {i}"
+            );
+            assert!(s.abs() < cap, "a capped score stays inside the cap");
+        }
+        // The double cap (cap the unary too, then again after the correction)
+        // is a different score: the control the oracle also runs.
+        let doubled: Vec<f32> = vals
+            .iter()
+            .zip(edge.iter())
+            .map(|(&u, &e)| cap * (((cap * (u / cap).tanh()) + e) / cap).tanh())
+            .collect();
+        assert!(
+            got.iter().zip(&doubled).any(|(a, b)| (a - b).abs() > 1e-3),
+            "single and double caps must differ on these logits"
+        );
+    }
+
+    #[test]
+    fn softcap_q_is_the_softmax_of_the_capped_scores() {
+        let mode = SelectorScoring::SoftcapAfterCorrection { cap: 30.0 };
+        let mut cap = Vec::new();
+        let p = walk(mode, VOCAB, 1.0, Some(&mut cap)).unwrap();
+        let probs = p.probabilities.as_ref().unwrap();
+        for r in 0..ROWS {
+            let row = &cap[r * K..(r + 1) * K];
+            let m = row.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+            let z: f32 = row.iter().map(|&s| (s - m).exp()).sum();
+            for j in 0..K {
+                let want = (row[j] - m).exp() / z;
+                assert!((probs[r * K + j] - want).abs() < 1e-6, "q[{r}][{j}]");
+            }
+        }
+    }
+
+    #[test]
+    fn a_padded_id_is_refused_when_the_vocab_is_narrowed() {
+        // Row 2 of `inputs` ranks id 39 and 38: outside a 38-wide valid vocabulary.
+        let err = walk(SelectorScoring::Raw, 38, 0.0, None).unwrap_err();
+        assert!(format!("{err}").contains("candidate id out of vocab range"));
+        assert!(walk(SelectorScoring::Raw, VOCAB, 0.0, None).is_ok());
+    }
+
+    #[test]
+    fn proposal_block_carries_the_selector_law() {
+        let mode = SelectorScoring::SoftcapAfterCorrection { cap: 30.0 };
+        let sampled = walk(mode, VOCAB, 1.0, None).unwrap();
+        let block = ProposalBlock::from_selector(&sampled).unwrap();
+        assert_eq!(block.tokens, sampled.tokens);
+        assert_eq!(block.confidence, sampled.confidence);
+        let probs = sampled.probabilities.as_ref().unwrap();
+        for r in 0..ROWS {
+            let q = &block.q[r];
+            assert_eq!(q.entries().len(), K, "row {r} support is its candidates");
+            let sum: f32 = q.entries().iter().map(|e| e.1).sum();
+            assert!((sum - 1.0).abs() < 1e-5);
+            for j in 0..K {
+                assert_eq!(
+                    q.prob(sampled.candidates[r * K + j]).to_bits(),
+                    probs[r * K + j].to_bits()
+                );
+            }
+            assert_eq!(q.prob(60), 0.0, "zero outside the candidates");
+        }
+        let greedy = walk(mode, VOCAB, 0.0, None).unwrap();
+        let g = ProposalBlock::from_selector(&greedy).unwrap();
+        for (r, &t) in greedy.tokens.iter().enumerate() {
+            assert_eq!(g.q[r].entries(), &[(t, 1.0f32)][..]);
+        }
     }
 }

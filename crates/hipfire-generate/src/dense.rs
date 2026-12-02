@@ -7385,8 +7385,15 @@ fn inkling_spec_route(
     ) {
         None => true,
         Some(reason) => {
+            // The DFlash 2 route names itself; the DSpark and copy-only routes
+            // keep their historical wording.
+            let mechanism = if spec.name() == "dflash2" {
+                "dflash2"
+            } else {
+                "dspark"
+            };
             eprintln!(
-                "[inkling2] speculation attached (mechanism=dspark) but this turn runs plain AR: {reason}"
+                "[inkling2] speculation attached (mechanism={mechanism}) but this turn runs plain AR: {reason}"
             );
             false
         }

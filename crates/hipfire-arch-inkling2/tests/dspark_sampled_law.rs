@@ -48,6 +48,7 @@
 //! cargo test --release -p hipfire-arch-inkling2 --test dspark_sampled_law -- --ignored --nocapture
 //! ```
 
+use hipfire_arch_inkling2::dflash2_body::choose_candidate;
 use hipfire_arch_inkling2::dspark_body::TAP_ROW;
 use hipfire_arch_inkling2::spec_target::verify_window::WindowRows;
 use hipfire_arch_inkling2::spec_target::{InklingSpecTarget, InklingTapForward};
@@ -66,6 +67,8 @@ const EOS: u32 = 250;
 const TOP_K: u32 = 4;
 /// Draft proposals per window (the body's `proposal_capacity`).
 const K: usize = 3;
+/// Candidates per step of the DFlash-2-shaped body (its sparse support).
+const SPARSE_S: usize = 6;
 /// Tokens whose joint law is compared.
 const DEPTH: usize = 3;
 const PROMPT: [u32; 6] = [7, 19, 33, 48, 101, 17];
@@ -314,6 +317,11 @@ struct FakeBody {
     eos_boost: f32,
     /// `false`: the copy-only route (no drafting body).
     drafts: bool,
+    /// A DFlash-2-shaped body: each step's proposal law is sparse (the top
+    /// `SPARSE_S` draft candidates, `-inf` elsewhere, through the real
+    /// `dflash2_body::choose_candidate`) and learned blocks verify through
+    /// the target's batched window.
+    sparse: bool,
 }
 
 impl DsparkCommittedBody for FakeBody {
@@ -328,6 +336,16 @@ impl DsparkCommittedBody for FakeBody {
     }
     fn can_draft(&self) -> bool {
         self.drafts
+    }
+    fn mechanism(&self) -> &'static str {
+        if self.sparse {
+            "dflash2"
+        } else {
+            "dspark"
+        }
+    }
+    fn verify_learned_in_window(&self) -> bool {
+        self.sparse
     }
     fn committed_len(&self) -> usize {
         self.len
@@ -370,10 +388,22 @@ impl DsparkCommittedBody for FakeBody {
         let mut tokens = Vec::with_capacity(k);
         let mut prev = seed;
         for step in 0..k {
-            let mut row = draft_logits(prev, self.eos_boost);
-            let token = match pick.as_mut() {
-                Some(f) => f(step, &mut row)?,
-                None => argmax(&row),
+            let token = if self.sparse {
+                // The DFlash 2 shape: candidates are the draft row's top
+                // `SPARSE_S` (descending, ties by id), scored by its logits.
+                let logits = draft_logits(prev, self.eos_boost);
+                let mut order: Vec<usize> = (0..V).collect();
+                order.sort_by(|&a, &b| logits[b].partial_cmp(&logits[a]).unwrap().then(a.cmp(&b)));
+                let ids: Vec<u32> = order[..SPARSE_S].iter().map(|&i| i as u32).collect();
+                let scores: Vec<f32> = ids.iter().map(|&i| logits[i as usize]).collect();
+                let mut row = vec![f32::NEG_INFINITY; V];
+                choose_candidate(&mut row, &mut pick, step, &ids, &scores)?
+            } else {
+                let mut row = draft_logits(prev, self.eos_boost);
+                match pick.as_mut() {
+                    Some(f) => f(step, &mut row)?,
+                    None => argmax(&row),
+                }
             };
             tokens.push(token);
             prev = token;
@@ -565,13 +595,15 @@ fn bar_two_sample(n: usize) -> f64 {
 }
 
 /// The routes under law test: the DSpark body alone (A4), the DSpark body with
-/// the copy lane (a copy hit wins, else the body drafts), and the copy-only
-/// route (a copy hit, else one target row).
+/// the copy lane (a copy hit wins, else the body drafts), the copy-only route
+/// (a copy hit, else one target row), and the DFlash-2-shaped sparse-`q` body
+/// (top-`SPARSE_S` candidates, learned blocks through the batched window).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Arm {
     Dspark,
     DsparkCopy,
     CopyOnly,
+    DflashSparse,
 }
 
 impl Arm {
@@ -580,12 +612,13 @@ impl Arm {
             Arm::Dspark => "dspark",
             Arm::DsparkCopy => "dspark+copy",
             Arm::CopyOnly => "copy-only",
+            Arm::DflashSparse => "dflash-sparse",
         }
     }
 
     fn prompt(self) -> Vec<u32> {
         match self {
-            Arm::Dspark => PROMPT.to_vec(),
+            Arm::Dspark | Arm::DflashSparse => PROMPT.to_vec(),
             _ => copy_prompt(),
         }
     }
@@ -615,11 +648,12 @@ fn make_drafter(eos_boost: f32, arm: Arm) -> hipfire_runtime::dspark_core::Dspar
             len: 0,
             eos_boost,
             drafts: arm != Arm::CopyOnly,
+            sparse: arm == Arm::DflashSparse,
         }),
         1 << 20,
     );
     match arm {
-        Arm::Dspark => drafter,
+        Arm::Dspark | Arm::DflashSparse => drafter,
         // n_match 1 so a short prompt offers copy hits at almost every window.
         _ => drafter
             .with_copy_lane(CopyLane::new((1, 1, 63), K + 1).expect("copy lane"))
@@ -756,6 +790,17 @@ fn copy_only_stream_has_the_ar_law() {
     law_of_arm(&mut gpu, Arm::CopyOnly);
 }
 
+/// The DFlash-2-shaped route: each proposal's law is the draft row restricted
+/// to its top `SPARSE_S` candidates (zero elsewhere) under the request policy,
+/// built by the real `dflash2_body::choose_candidate`, and the learned blocks
+/// verify through the batched window. The stream must still have AR's law.
+#[test]
+#[ignore = "needs a GPU"]
+fn dflash_shaped_sparse_q_stream_has_the_ar_law() {
+    let mut gpu = Gpu::init().expect("gpu init");
+    law_of_arm(&mut gpu, Arm::DflashSparse);
+}
+
 /// The planted control: the same pipeline with a wrong penalty history must
 /// FAIL the exact-law bar, or the bar above proves nothing (every arm).
 fn planted_control(gpu: &mut Gpu, arm: Arm, wrong_history: bool) {
@@ -816,6 +861,7 @@ fn planted_wrong_history_fails_the_bar() {
     planted_control(&mut gpu, Arm::Dspark, true);
     planted_control(&mut gpu, Arm::DsparkCopy, true);
     planted_control(&mut gpu, Arm::CopyOnly, true);
+    planted_control(&mut gpu, Arm::DflashSparse, true);
 }
 
 /// Seeded requests replay exactly, run to run; another seed draws differently.
@@ -823,7 +869,12 @@ fn planted_wrong_history_fails_the_bar() {
 #[ignore = "needs a GPU"]
 fn seeded_requests_are_reproducible() {
     let mut gpu = Gpu::init().expect("gpu init");
-    for arm in [Arm::Dspark, Arm::DsparkCopy, Arm::CopyOnly] {
+    for arm in [
+        Arm::Dspark,
+        Arm::DsparkCopy,
+        Arm::CopyOnly,
+        Arm::DflashSparse,
+    ] {
         let prompt = arm.prompt();
         for sc in SCENARIOS {
             let mut drafter = make_drafter(sc.eos_boost, arm);

@@ -205,6 +205,14 @@ pub trait Carrier: Send + Sync {
         Ok(())
     }
 
+    /// Whether this carrier admits a DFlash draft itself (in
+    /// [`Carrier::admit_source`]), so the admission front door skips the
+    /// Qwen-family verifier's DFlash lm-head and weight-format admissions.
+    /// Default: `false` (they apply).
+    fn owns_dflash_draft_admission(&self) -> bool {
+        false
+    }
+
     /// Read-only, per-carrier request-option refusal for a `topology.pp` > 1
     /// load, run at admission (before any previous model is torn down or a
     /// device is touched) for every carrier that declares a pipeline route.

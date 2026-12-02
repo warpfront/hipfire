@@ -3811,7 +3811,14 @@ pub fn admit_source_with_options(
     if vision_path.is_some() {
         has_vision = true;
     }
-    if let ModelSource::Hfq(hfq) = &source {
+    // These are the Qwen-family verifier's lm-head and weight-format admissions
+    // for a DFlash draft. A carrier that admits its draft itself declares it
+    // (`Carrier::owns_dflash_draft_admission`; Inkling-2-Mini's DFlash 2 route
+    // verifies through its own exact batched window and binds the draft by its
+    // identity manifest), and they do not apply to it.
+    let carrier_owns_draft =
+        crate::carrier_for(arch_id).is_some_and(|c| c.owns_dflash_draft_admission());
+    if let (ModelSource::Hfq(hfq), false) = (&source, carrier_owns_draft) {
         df_lash_lm_head_admission(hfq, draft_path, gpu_arch)?;
         if draft_path.is_some() {
             let mq3_supported = crate::is_dflash_lm_head_wmma_arch(gpu_arch) && arch_id == 5;
