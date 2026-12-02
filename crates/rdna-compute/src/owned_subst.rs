@@ -1713,7 +1713,10 @@ mod tests {
         assert!(HALO_HIPCC_OBJECTS
             .iter()
             .any(|h| h.symbol == INKLING2_HILO_SINK_GFX11_SYMBOL));
-        assert_eq!(hilo_down_engine(24, 2304, 1), HiloEngine::HipccSinkOwned);
+        assert_eq!(
+            hilo_down_engine(24, 2304, 1, HiloWeights::F32),
+            HiloEngine::HipccSinkOwned
+        );
     }
 
     /// The experts seam is Halo's alone: the Halo set carries it, the M4b set does not (gfx1100 binds M1 as a

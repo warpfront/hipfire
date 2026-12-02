@@ -1591,10 +1591,7 @@ impl Gpu {
     ) -> HipResult<()> {
         const WHAT: &str = "inkling2_control_up_blend_hilo_flat";
         let obj = self.inkling2_hilo_flat_object(WHAT)?;
-        let wfmt = hilo_weights(
-            WHAT,
-            problems.iter().flat_map(|p| [p.gain_w, p.forget_w]),
-        )?;
+        let wfmt = hilo_weights(WHAT, problems.iter().flat_map(|p| [p.gain_w, p.forget_w]))?;
         if wfmt != HiloWeights::F16 {
             return Err(HipError::new(
                 0,

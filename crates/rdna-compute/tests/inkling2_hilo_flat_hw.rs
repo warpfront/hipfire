@@ -24,8 +24,8 @@
 //!   cargo test -p rdna-compute --release --test inkling2_hilo_flat_hw -- --ignored --nocapture
 
 use rdna_compute::inkling2_hilo::{
-    Inkling2HiloBlend, Inkling2HiloGemm, INKLING2_CONTROL_UP_BLEND_HILO_FLAT_GFX11,
-    HiloWeights, INKLING2_GEMM_HILO_F32_R1_FLAT_GFX11, INKLING2_GEMM_HILO_H16_R1_FLAT_GFX11,
+    HiloWeights, Inkling2HiloBlend, Inkling2HiloGemm, INKLING2_CONTROL_UP_BLEND_HILO_FLAT_GFX11,
+    INKLING2_GEMM_HILO_F32_R1_FLAT_GFX11, INKLING2_GEMM_HILO_H16_R1_FLAT_GFX11,
 };
 use rdna_compute::{DType, Gpu, GpuTensor};
 use std::time::Instant;
@@ -606,7 +606,9 @@ fn flat_timing_info() {
     let mut g = Lcg(0x7131_0001);
     // Controller step shapes: down (64, 4608) P=3, blend (2304, 64) P=3.
     let (m, k, _) = DOWN_SHAPES[0];
-    let probs: Vec<DownProblem> = (0..3).map(|_| DownProblem::new(&mut gpu, m, k, true)).collect();
+    let probs: Vec<DownProblem> = (0..3)
+        .map(|_| DownProblem::new(&mut gpu, m, k, true))
+        .collect();
     for pr in &probs {
         upload(&mut gpu, &pr.w, &fill(&mut g, 0, m * k));
         upload(&mut gpu, &pr.x, &fill(&mut g, 0, k));

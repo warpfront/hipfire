@@ -61,9 +61,10 @@ fn objects() -> Vec<(
         ),
         (
             fixture!("hilo_flat"),
-            "d2e05b5c1d7f8291c76f7f0d85cf80ab09cb1bc64af8031d49ba43166f9b91c7",
+            "e0ebcfb251b5ed99cc58d0f6400da09a025d2818c6998cdcf16a708923183acd",
             &[
                 ("inkling2_gemm_hilo_f32_r1_flat_gfx11", false),
+                ("inkling2_gemm_hilo_h16_r1_flat_gfx11", false),
                 ("inkling2_control_up_blend_hilo_flat_gfx11", false),
             ],
         ),
