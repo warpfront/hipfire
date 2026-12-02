@@ -3457,6 +3457,47 @@ fn bench(a: &Args) -> Result<(), String> {
         );
         ms.push(t);
     }
+    // `--digest`: sha256 of the live KV bytes, conv state, position tags, caps, seq_pos after the
+    // warm-up prefill, then of the logits of three decode steps (state mutated; every rep resets).
+    let mut digests = serde_json::Value::Null;
+    if a.0.contains_key("digest") {
+        let mut st = Sha256::new();
+        {
+            let gs = b.gpu_state.as_ref().ok_or("digest: no gpu state")?;
+            for v in 0..gs.k_cache.len() {
+                let rows = gs.visit_rows[v].max(1);
+                let live = gs.visit_cap[v].min(gs.visit_rows[v]);
+                for planes in [&gs.k_cache[v], &gs.v_cache[v]] {
+                    for t in planes.iter() {
+                        let all = gpu.download_raw_bytes(t).map_err(|e| format!("{e:?}"))?;
+                        let per = all.len() / rows;
+                        st.update(&all[..(live * per).min(all.len())]);
+                    }
+                }
+                for x in gpu
+                    .download_f32(&gs.conv[v])
+                    .map_err(|e| format!("{e:?}"))?
+                {
+                    st.update(x.to_le_bytes());
+                }
+                for t in &gs.visit_pos_tags[v] {
+                    st.update(t.to_le_bytes());
+                }
+                st.update((gs.visit_cap[v] as u64).to_le_bytes());
+            }
+            st.update((gs.seq_pos as u64).to_le_bytes());
+        }
+        let mut dd = Sha256::new();
+        for d in 0..3usize {
+            let id = tokens.get(n + d).copied().unwrap_or(ids[d]);
+            let l = hipfire_arch_inkling2::forward_token_gpu(b, &mut gpu, id, n + d)?;
+            for x in &l {
+                dd.update(x.to_le_bytes());
+            }
+        }
+        digests = serde_json::json!({"state_sha256": format!("{:x}", st.finalize()),
+                                     "decode3_sha256": format!("{:x}", dd.finalize())});
+    }
     let pool_bytes =
         free_before.and_then(|f0| gpu.device_mem_info().ok().map(|(f1, _)| f0 - f1 as i64));
     let parked_bytes = gpu.pool_parked_bytes();
@@ -3482,6 +3523,7 @@ fn bench(a: &Args) -> Result<(), String> {
         "median_ms": median,
         "median_tok_s": n as f64 * 1e3 / median,
         "last_row_logits_sha256": warm_sha,
+        "digests": digests,
     });
     std::fs::write(
         &output,

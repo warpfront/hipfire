@@ -415,6 +415,9 @@ fn timing(gpu: &mut Gpu, n: usize, k: usize) {
     let logits = gpu.alloc_tensor(&[n * E], DType::F32).unwrap();
     let a = poisoned(gpu, n, m_total);
     let b = poisoned(gpu, n, m_total);
+    let flush = std::env::var("RF_FLUSH")
+        .ok()
+        .map(|_| gpu.alloc_tensor(&[256 << 20], DType::Raw).unwrap());
     let (start, stop) = (
         gpu.hip.event_create().unwrap(),
         gpu.hip.event_create().unwrap(),
@@ -426,7 +429,13 @@ fn timing(gpu: &mut Gpu, n: usize, k: usize) {
             gpu.hip
                 .event_record(&start, gpu.active_stream.as_ref())
                 .unwrap();
-            for _ in 0..8 {
+            for it in 0..8 {
+                if let Some(f) = &flush {
+                    // Cold-cache probe (RF_FLUSH=1): evict L2/MALL before every visit. The
+                    // event window then includes the flush; read the kernel durations from a
+                    // rocprofv3 trace instead.
+                    gpu.hip.memset(&f.buf, it, 256 << 20).unwrap();
+                }
                 if arm == 0 {
                     run_incumbent(gpu, &dw, &dx, &db, &logits, &a, n, k, m_total);
                 } else {
