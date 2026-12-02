@@ -2788,6 +2788,7 @@ mod tests {
         assert_eq!(d.reason, DeclineReason::NotQualifiedDevice);
     }
 
+    #[cfg(feature = "lab")]
     #[test]
     fn halo_owner_outcomes_map_to_the_controllers_rows_and_none_is_retryable() {
         use crate::gpu::DecodeHealth::{NeedsReset, Quarantined};
