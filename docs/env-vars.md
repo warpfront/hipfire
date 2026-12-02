@@ -1242,7 +1242,7 @@ Presence in the inventory means the token appears in source; it does **not** mea
 
 **Generation method:** token scan over tracked `*.rs`, `*.py`, and `*.sh` (`scripts/check-lifecycle.py --write`).
 **Columns:** variable; up to two lexical source paths; lifecycle status (see [Lifecycle status](#lifecycle-status)).
-**Count:** 1721
+**Count:** 1722
 
 | Variable | Example source path(s) | Lifecycle |
 |---|---|---|
@@ -2022,8 +2022,8 @@ Presence in the inventory means the token appears in source; it does **not** mea
 | `HIPFIRE_LABEL` | docs/investigations/evidence/ds4-mi300x-cdna-test-fail/raw/a1-m0/04-profile-feed.py, docs/investigations/evidence/ds4-mi300x-cdna-test-fail/raw/a1-m0/04-run-profile-direct.sh | harness |
 | `HIPFIRE_LAB_EXPERT_M1` | crates/hipfire-loader/examples/inkling_kld.rs | harness |
 | `HIPFIRE_LAB_EXPERT_M1_PLANT` | crates/hipfire-loader/examples/inkling_kld.rs | harness |
-| `HIPFIRE_LAB_INKLING2_OWNED_CORPUS` | crates/hipfire-arch-inkling2/src/owned_program.rs, crates/hipfire-arch-inkling2/tests/longctx_cap_hw.rs | developer |
-| `HIPFIRE_LAB_INKLING2_OWNED_HALO` | crates/hipfire-arch-inkling2/src/decode_serve.rs, crates/hipfire-arch-inkling2/tests/halo_owned_serve_hw.rs | developer |
+| `HIPFIRE_LAB_INKLING2_OWNED_CORPUS` | crates/hipfire-arch-inkling2/src/owned_program.rs, crates/hipfire-arch-inkling2/tests/decode_serve_hw.rs | developer |
+| `HIPFIRE_LAB_INKLING2_OWNED_HALO` | crates/hipfire-arch-inkling2/src/decode_serve.rs, crates/hipfire-arch-inkling2/tests/decode_serve_hw.rs | developer |
 | `HIPFIRE_LAB_INKLING2_OWNED_LEDGER` | crates/hipfire-arch-inkling2/src/decode_serve.rs | developer |
 | `HIPFIRE_LAB_INKLING2_ROUTE_ROW_FUSED` | crates/railgun-jitcorpus/src/from_cache.rs, crates/rdna-compute/src/inkling2_fuse_row.rs | developer |
 | `HIPFIRE_LAB_MTP_DRAFT_TRACE` | crates/hipfire-arch-qwen4/src/ep_mesh_lanes.rs | developer |
