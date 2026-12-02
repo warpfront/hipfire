@@ -583,13 +583,20 @@ const MIX_TAIL: usize = MIX_ROW0 + 4 * MIX_ROW;
 fn mix_pm_row(r: &Row) -> Result<Row, String> {
     let ka = &r.kernarg;
     if ka.len() != MIX_TAIL + 32 {
-        return Err(format!("mix kernarg is {} B, not {}", ka.len(), MIX_TAIL + 32));
+        return Err(format!(
+            "mix kernarg is {} B, not {}",
+            ka.len(),
+            MIX_TAIL + 32
+        ));
     }
     let u32_at = |at: usize| u32::from_le_bytes(ka[at..at + 4].try_into().expect("4 bytes"));
     let u64_at = |at: usize| u64::from_le_bytes(ka[at..at + 8].try_into().expect("8 bytes"));
     let (rows, n) = (u32_at(MIX_TAIL + 16), u32_at(MIX_TAIL + 20));
     if r.grid[0] != 1 || rows != 1 || n != 2304 {
-        return Err(format!("mix call rows {rows} n {n} grid {:?} is outside the certified domain", r.grid));
+        return Err(format!(
+            "mix call rows {rows} n {n} grid {:?} is outside the certified domain",
+            r.grid
+        ));
     }
     let qr = r.grid[1] as usize;
     if qr == 0 || qr > 4 {
@@ -672,10 +679,7 @@ fn mix_pm_row(r: &Row) -> Result<Row, String> {
     img[92..96].copy_from_slice(&ka[MIX_TAIL + 28..MIX_TAIL + 32]);
     img.truncate(segment);
     Ok(Row {
-        symbol: format!(
-            "inkling2_fz_mix_norm_rot_f32_pm_{}_gfx1201",
-            code.join("_")
-        ),
+        symbol: format!("inkling2_fz_mix_norm_rot_f32_pm_{}_gfx1201", code.join("_")),
         grid: [1, qr as u32, z],
         block: [256, 1, 1],
         lds: 0,

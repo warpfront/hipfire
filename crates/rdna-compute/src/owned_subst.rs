@@ -1224,8 +1224,16 @@ mod tests {
         assert!(!OwnedArch::Gfx1100.is_owned_object("moe_grouped_qt44_a8_sym_m1_gu", None));
         // The 11 gfx1201 mix twins are owned objects of gfx1201 by symbol and by digest, and of no other arch.
         for m in &obj::MIX_GFX1201 {
-            assert!(OwnedArch::Gfx1201.is_owned_object(m.object.symbol, None), "{}", m.code);
-            assert!(OwnedArch::Gfx1201.is_owned_object("x", Some(m.object.sha256)), "{}", m.code);
+            assert!(
+                OwnedArch::Gfx1201.is_owned_object(m.object.symbol, None),
+                "{}",
+                m.code
+            );
+            assert!(
+                OwnedArch::Gfx1201.is_owned_object("x", Some(m.object.sha256)),
+                "{}",
+                m.code
+            );
             assert!(!OwnedArch::Gfx1100.is_owned_object(m.object.symbol, None));
             assert!(!OwnedArch::Gfx1151.is_owned_object(m.object.symbol, None));
         }
@@ -1298,13 +1306,34 @@ mod tests {
 
     #[test]
     fn the_gfx1201_route_objects_follow_the_mode_and_are_all_owned() {
-        let by = |route: RouteRowMode| -> Vec<&'static str> {
+        let route_symbols = [
+            INKLING2_FZ_ROUTE_TOPK_OWN,
+            INKLING2_FZ_ROUTE_PROD_OWN,
+            INKLING2_FZ_ROUTE_ROW_FUSED_OWN,
+        ];
+        let registered = |route: RouteRowMode| -> Vec<&'static str> {
             R9_HIPCC_OBJECTS
                 .iter()
                 .filter(|h| r9_object_registered(h, route))
                 .map(|h| h.symbol)
                 .collect()
         };
+        // The route-row closure picks exactly its own objects; every other object is registered in both modes.
+        let by = |route: RouteRowMode| -> Vec<&'static str> {
+            registered(route)
+                .into_iter()
+                .filter(|s| route_symbols.contains(s))
+                .collect()
+        };
+        let closure_independent = R9_HIPCC_OBJECTS.len() - route_symbols.len();
+        assert_eq!(
+            registered(RouteRowMode::Split).len(),
+            closure_independent + 2
+        );
+        assert_eq!(
+            registered(RouteRowMode::Fused).len(),
+            closure_independent + 1
+        );
         assert_eq!(
             by(RouteRowMode::Split),
             [INKLING2_FZ_ROUTE_TOPK_OWN, INKLING2_FZ_ROUTE_PROD_OWN]
@@ -1484,12 +1513,9 @@ mod tests {
         // The XTX and Halo sets are untouched by the R9 member.
         assert!(!OwnedSubstSet::M4B.contains(Subst::Segs));
         assert!(OwnedSubstSet::HALO.contains(Subst::Segs));
-        assert!(OwnedArch::admit_scope(
-            Some(OwnedArch::Gfx1151),
-            "gfx1151",
-            OwnedSubstSet::R9
-        )
-        .is_err());
+        assert!(
+            OwnedArch::admit_scope(Some(OwnedArch::Gfx1151), "gfx1151", OwnedSubstSet::R9).is_err()
+        );
     }
 
     /// On Halo the decode shapes the gfx1100 program runs on the PM twin run on the flat hipcc objects, over

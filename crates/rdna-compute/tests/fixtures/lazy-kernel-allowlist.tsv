@@ -968,9 +968,11 @@ module	inkling2_attention_fa2_pos_q8	non-core-family	Non-core family route: Inkl
 module	inkling2_clip	non-core-family	Non-core family route: Inkling-2-Mini (arch 24); rdna-compute/src/inkling2_clip.rs:274
 module	inkling2_control_blend	non-core-family	Non-core family route: Inkling-2-Mini (arch 24); rdna-compute/src/inkling2_control.rs:421
 module	inkling2_fuse_q8	non-core-family	Non-core family route: Inkling-2-Mini (arch 24), gfx1201 blocked-prefill dense producers quantizing into the A8 sidecar; rdna-compute/src/inkling2_fuse_q8.rs:534
+module	inkling2_fuse_row_segs_flat_gfx12	non-core-family	Non-core family route: Inkling-2-Mini (arch 24), gfx1201 by-value-flattened segs GEMV for the exact-gfx1201 owned whole-step program (R9 scope, lab opt-in); rdna-compute/src/inkling2_fuse_row.rs:726
 module	inkling2_gpu_forward	non-core-family	Non-core family route: Inkling-2-Mini (arch 24); hipfire-arch-inkling2/src/gpu_forward.rs:170
 module	inkling2_gpu_prefill	non-core-family	Non-core family route: Inkling-2-Mini (arch 24), blocked prefill row kernels; hipfire-arch-inkling2/src/gpu_prefill.rs:437
 module	inkling2_hilo_gemm	non-core-family	Non-core family route: Inkling-2-Mini (arch 24), gfx12 blocked prefill hi/lo-F16 F32 projections; rdna-compute/src/inkling2_hilo.rs:369
+module	inkling2_hilo_gemm_flat_gfx12	non-core-family	Non-core family route: Inkling-2-Mini (arch 24), gfx1201 by-value-flattened hi/lo r1 down and up+blend objects for the exact-gfx1201 owned whole-step program (R9 scope, lab opt-in); rdna-compute/src/inkling2_hilo.rs:958
 module	inkling2_mix_query	non-core-family	Non-core family route: Inkling-2-Mini (arch 24); rdna-compute/src/inkling2_mix.rs:341
 module	inkling2_rel_bias	non-core-family	Non-core family route: Inkling-2-Mini (arch 24); rdna-compute/src/inkling2_rel_bias.rs:285
 module	inkling2_rmsnorm_nogamma	non-core-family	Non-core family route: Inkling-2-Mini (arch 24); rdna-compute/src/inkling2_control.rs:375

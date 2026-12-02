@@ -245,7 +245,6 @@ fn first_diff(a: &[Vec<u8>], b: &[Vec<u8>]) -> Option<String> {
     None
 }
 
-
 fn gpu() -> Gpu {
     let gpu = Gpu::init().expect("GPU required");
     assert_eq!(gpu.arch, "gfx1201", "this gate is exact gfx1201");
@@ -291,7 +290,8 @@ fn scoped_mix_matches_hipcc_on_every_certified_shape() {
             for n_states in [0usize, 1, 3, 6] {
                 for ld_extra in [0usize, 8] {
                     let c = Case::new(&mut gpu, &shape, n_states, 2304, 1, q8, ld_extra, &mut rng);
-                    let (hip, scoped) = both(&mut gpu, &tables, &c).unwrap_or_else(|e| panic!("{e}"));
+                    let (hip, scoped) =
+                        both(&mut gpu, &tables, &c).unwrap_or_else(|e| panic!("{e}"));
                     if let Some(d) = first_diff(&hip, &scoped) {
                         panic!("{}: {d}", c.label);
                     }
@@ -323,7 +323,11 @@ fn out_of_domain_calls_stay_on_hipcc_inside_the_scope() {
     ];
     for c in &cases {
         let (hip, scoped) = both(&mut gpu, &tables, c).unwrap_or_else(|e| panic!("{e}"));
-        assert!(first_diff(&hip, &scoped).is_none(), "{}: scoped != hipcc", c.label);
+        assert!(
+            first_diff(&hip, &scoped).is_none(),
+            "{}: scoped != hipcc",
+            c.label
+        );
     }
 }
 
@@ -336,7 +340,11 @@ fn planted_corruption_of_a_pm_output_is_detected() {
     let shape = pm::Shape::parse("go3").unwrap();
     let c = Case::new(&mut gpu, &shape, 3, 2304, 1, false, 0, &mut rng);
     let (hip, mut scoped) = both(&mut gpu, &tables, &c).unwrap_or_else(|e| panic!("{e}"));
-    assert!(first_diff(&hip, &scoped).is_none(), "{}: clean run must match", c.label);
+    assert!(
+        first_diff(&hip, &scoped).is_none(),
+        "{}: clean run must match",
+        c.label
+    );
     scoped[0][0] ^= 0x01;
     assert!(
         first_diff(&hip, &scoped).is_some(),

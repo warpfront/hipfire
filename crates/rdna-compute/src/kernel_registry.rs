@@ -6563,6 +6563,22 @@ pub fn entries(arch: &str, extra_flags: &str) -> Result<Vec<KernelEntry>, Regist
             crate::sampled_rows_compact::SAMPLED_ROWS_COMPACT_SRC,
             ["sampled_rows_compact_f32"]
         );
+        // R9700 (gfx1201) owned whole-step program, flat FA2 device-position partials (by-value `KvPlanes`
+        // replaced by 16 root parameters, `Gpu::inkling2_attn_decode_fa2_pos[_q8]_owned`). Symbols are
+        // every kernel each source defines.
+        add!(
+            "inkling2_attention_fa2_pos_flat_gfx1201",
+            crate::inkling2_attention::INKLING2_ATTN_FA2_POS_FLAT_GFX1201_HIP_SRC,
+            [
+                "inkling2_attn_fa2_partial_pos_flat_gfx1201",
+                "inkling2_attn_fa2_merge_pos_gfx1201"
+            ]
+        );
+        add!(
+            "inkling2_attention_fa2_pos_flat_gfx1201_q8",
+            crate::inkling2_attention::INKLING2_ATTN_FA2_POS_FLAT_GFX1201_Q8_HIP_SRC,
+            ["inkling2_attn_fa2_partial_pos_flat_gfx1201_q8"]
+        );
     }
     // MQ4V2 weight-reuse batch-tile modules (`mqv2_prefill_batch_tile`): under
     // the gfx1100/gfx1151 batch >= 64 IU4/A8/Q8_1 MMQ guard they are reached
@@ -6751,24 +6767,6 @@ pub fn entries(arch: &str, extra_flags: &str) -> Result<Vec<KernelEntry>, Regist
             "inkling2_hilo_sink_gfx11",
             crate::inkling2_hilo::INKLING2_HILO_SINK_GFX11_HIP_SRC,
             ["inkling2_gemm_hilo_f32_r1_own_gfx11"]
-        );
-    }
-    if arch == "gfx1201" {
-        // R9700 (gfx1201) owned whole-step program, flat FA2 device-position partials (by-value `KvPlanes`
-        // replaced by 16 root parameters, `Gpu::inkling2_attn_decode_fa2_pos[_q8]_owned`). Symbols are
-        // every kernel each source defines.
-        add!(
-            "inkling2_attention_fa2_pos_flat_gfx1201",
-            crate::inkling2_attention::INKLING2_ATTN_FA2_POS_FLAT_GFX1201_HIP_SRC,
-            [
-                "inkling2_attn_fa2_partial_pos_flat_gfx1201",
-                "inkling2_attn_fa2_merge_pos_gfx1201"
-            ]
-        );
-        add!(
-            "inkling2_attention_fa2_pos_flat_gfx1201_q8",
-            crate::inkling2_attention::INKLING2_ATTN_FA2_POS_FLAT_GFX1201_Q8_HIP_SRC,
-            ["inkling2_attn_fa2_partial_pos_flat_gfx1201_q8"]
         );
     }
     if arch == "gfx1151" {

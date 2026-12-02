@@ -222,7 +222,10 @@ fn the_flat_object_certifies_proven_and_the_incumbent_stays_refused() {
         "owned {INKLING2_FZ_GEMV_SEGS_FLAT} object {} status {} unresolved {:?}",
         own.object_sha256, k.status, k.unresolved
     );
-    assert_eq!(own.object_sha256, FLAT_OBJECT_SHA256, "the pinned gfx1201 object");
+    assert_eq!(
+        own.object_sha256, FLAT_OBJECT_SHA256,
+        "the pinned gfx1201 object"
+    );
     assert_eq!(k.status, STATUS_PROVEN, "{:?}", k.unresolved);
     assert!(k.unresolved.is_empty());
     assert!(
