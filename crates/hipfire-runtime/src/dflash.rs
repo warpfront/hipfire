@@ -2575,7 +2575,7 @@ fn gemm_dispatch(
         None
     };
     let result = match w.gpu_dtype {
-        DType::F32 => gpu.gemm_f32_batched(x, &w.buf, y, batch, w.k, w.m),
+        DType::F32 => gpu.gemm_f32_batched(&w.buf, x, y, w.m, w.k, batch),
         DType::F16 if w.row_stride != 0 => {
             gpu.gemm_f16_pitched_gfx1151(&w.buf, x, y, w.m, w.k, w.row_stride / 2, batch)
         }
@@ -6488,4 +6488,67 @@ fn download_top(
         (&vals.buf, &mut vals_bytes[..]),
     ])?;
     Ok(decode_top(&ids_bytes, &vals_bytes))
+}
+
+#[cfg(test)]
+mod gemm_dispatch_f32_tests {
+    use super::*;
+
+    /// `gemm_dispatch` on an F32 weight must write `y` as `[batch, m]`, the
+    /// layout every other dtype arm writes. The kernel's first operand is the
+    /// weight; passing the activations first wrote `[m, batch]`, which is only
+    /// the same bytes at batch 1. Every batch is compared per row to a host
+    /// reference, and row 0 must be bit-equal to the batch-1 result.
+    #[test]
+    fn f32_weight_writes_batch_major_rows() {
+        let Some(mut gpu) = Gpu::init().ok() else {
+            eprintln!("skip: no GPU");
+            return;
+        };
+        let (m, k) = (48usize, 64usize);
+        let w_host: Vec<f32> = (0..m * k)
+            .map(|i| ((i * 37 % 101) as f32 - 50.0) / 64.0)
+            .collect();
+        let w = WeightTensor {
+            buf: upload_f32_weight(&mut gpu, &w_host, &[m * k]).expect("upload w"),
+            gpu_dtype: DType::F32,
+            m,
+            k,
+            row_stride: 0,
+            awq_scale: None,
+            lloyd_lut_e4m3: None,
+            lloyd_lut_f16: None,
+            lloyd_lut_c16: None,
+        };
+        let mut one_row: Option<Vec<u32>> = None;
+        for batch in [1usize, 3, 8] {
+            let x_host: Vec<f32> = (0..batch * k)
+                .map(|i| ((i * 13 % 29) as f32 - 14.0) / 16.0)
+                .collect();
+            let x = gpu.upload_f32(&x_host, &[batch, k]).expect("upload x");
+            let y = gpu.alloc_tensor(&[batch, m], DType::F32).expect("alloc y");
+            gemm_dispatch(&mut gpu, &x, &w, &y, batch, None, None).expect("gemm_dispatch");
+            let got = gpu.download_f32(&y).expect("download y");
+            for r in 0..batch {
+                for o in 0..m {
+                    let want: f32 = (0..k).map(|i| x_host[r * k + i] * w_host[o * k + i]).sum();
+                    let g = got[r * m + o];
+                    assert!(
+                        (g - want).abs() <= 1e-4 * want.abs().max(1.0),
+                        "batch {batch} row {r} out {o}: got {g}, want {want}"
+                    );
+                }
+            }
+            let row0: Vec<u32> = got[..m].iter().map(|v| v.to_bits()).collect();
+            match &one_row {
+                None => one_row = Some(row0),
+                Some(first) => {
+                    assert_eq!(first, &row0, "batch {batch}: row 0 differs from batch 1")
+                }
+            }
+            gpu.free_tensor(x).expect("free x");
+            gpu.free_tensor(y).expect("free y");
+        }
+        gpu.free_tensor(w.buf).expect("free w");
+    }
 }
