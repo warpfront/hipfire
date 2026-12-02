@@ -23988,6 +23988,9 @@ impl Gpu {
         if !(w.buf.as_ptr() as usize).is_multiple_of(32) {
             return bad("weight not 32-byte aligned".into());
         }
+        if let Some(r) = self.owned_router_set(w, x, y, m, k, n) {
+            return r;
+        }
         self.ensure_kernel(
             "gemm_mw16_residual_wmma",
             kernels::GEMM_MW16_RESIDUAL_WMMA_SRC,

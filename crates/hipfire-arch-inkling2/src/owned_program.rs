@@ -415,8 +415,13 @@ fn hex(b: &[u8]) -> String {
 // ----------------------------------------------------------------- manifest
 
 /// The approved per-token launch census of the owned program, by symbol (the mix family collapsed to the key
-/// [`MIX_FAMILY`]): M4B1's ordered occurrence manifest with the S2 substitutions applied. F16 1312, Q8 1408.
+/// [`MIX_FAMILY`]): M4B1's ordered occurrence manifest with the S2 substitutions applied. F16 1264, Q8 1360
+/// (the router `convert_f32_to_f16` + `gemm_mw16_set_wmma` pair, 48 each, is the one PM twin node
+/// [`ROUTER_TWIN`], 48).
 pub const MIX_FAMILY: &str = "inkling2_fz_mix_norm_rot_*_pm_*_gfx1100";
+
+/// The router convert + SET twin's symbol (pinned object `rdna_compute::owned_pm_objects::ROUTER_GFX1100`).
+pub const ROUTER_TWIN: &str = "inkling2_router_f16_set_pm_gfx1100";
 
 pub fn approved_census(kv_f16: bool) -> BTreeMap<String, usize> {
     approved_census_for(
@@ -426,7 +431,7 @@ pub fn approved_census(kv_f16: bool) -> BTreeMap<String, usize> {
 }
 
 /// [`approved_census`] with the route-row seam explicit: `route_row_fused` swaps the owned pair
-/// (`topk` + `prod`, 48 each) for the one guarded fused node (48): F16 1264, Q8 1360.
+/// (`topk` + `prod`, 48 each) for the one guarded fused node (48): F16 1216, Q8 1312.
 pub fn approved_census_for(kv_f16: bool, route_row_fused: bool) -> BTreeMap<String, usize> {
     let mut m: BTreeMap<String, usize> = BTreeMap::new();
     let mut put = |s: &str, n: usize| {
@@ -441,10 +446,9 @@ pub fn approved_census_for(kv_f16: bool, route_row_fused: bool) -> BTreeMap<Stri
     put("inkling2_hilo_blend_pm_gfx1100", 48);
     put("inkling2_gemm_hilo_f32_r1_own_gfx11", 48);
     put("inkling2_fz_conv_res_f32", 96);
-    put("convert_f32_to_f16", 48);
     put("ffn_moe_combine_f32", 48);
     put("ffn_situ_grouped_rotate_i8_gfx1201", 48);
-    put("gemm_mw16_set_wmma", 48);
+    put(ROUTER_TWIN, 48);
     put("inkling2_attn_fa2_merge_pos_gfx11", 48);
     put(
         if kv_f16 {
@@ -1718,8 +1722,12 @@ mod tests {
     fn the_approved_census_is_the_s2_substituted_manifest() {
         let f16: usize = approved_census(true).values().sum();
         let q8: usize = approved_census(false).values().sum();
-        // M4B1 1264 / 1360 launches, +48 for the route-row pair split.
-        assert_eq!((f16, q8), (1312, 1408));
+        // M4B1 1264 / 1360 launches with the route-row pair split (+48 vs the fused node) and the router
+        // convert + SET pair (96) replaced by the one twin node (48): 1312 - 48 = 1264, 1408 - 48 = 1360.
+        assert_eq!((f16, q8), (1264, 1360));
+        assert_eq!(approved_census(true).get(ROUTER_TWIN), Some(&48));
+        assert!(!approved_census(true).contains_key("convert_f32_to_f16"));
+        assert!(!approved_census(true).contains_key("gemm_mw16_set_wmma"));
         assert!(approved_census(false).contains_key("kv_cache_write_q8_0_ring"));
         assert!(!approved_census(true).contains_key("kv_cache_write_q8_0_ring"));
     }
@@ -1733,7 +1741,7 @@ mod tests {
             "inkling2_fz_route_prod_own_gfx11",
         );
         let fused = "inkling2_fz_route_row_f32_own_gfx11";
-        for (kv_f16, total) in [(true, 1264usize), (false, 1360)] {
+        for (kv_f16, total) in [(true, 1216usize), (false, 1312)] {
             let c = approved_census_for(kv_f16, true);
             assert_eq!(c.values().sum::<usize>(), total);
             assert_eq!(c.get(fused), Some(&48));
@@ -1816,7 +1824,7 @@ mod tests {
     #[test]
     fn the_order_token_makes_every_boundary_wait_idle_internode() {
         use railgun::plan::{plan, Rung};
-        for n in [1312usize, 1408] {
+        for n in [1264usize, 1360] {
             let mut p = KernelProgram {
                 arch: "gfx1100".into(),
                 resources: (0..n as u64)

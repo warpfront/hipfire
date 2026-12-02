@@ -16,7 +16,7 @@
 //! | `inkling2_fz_attn_post_decode` | the owned attention epilogue |
 //! | `inkling2_fz_route_row` | the owned top-k + producer pair (exact gfx1201: or, behind the lab switch [`RouteRowMode::Fused`], the guarded one-launch owned row) |
 //! | `inkling2_fz_gemv_segs` | (Halo only) the by-value-flattened `inkling2_fz_gemv_mq4v2_segs_flat` |
-//! | `inkling2_router_f16_set` (one row) | (Halo only) the PeaceMaker router twin `inkling2_router_f16_set_pm_gfx1151`: one launch for the incumbent `convert_f32_to_f16` + `gemm_mw16_set_wmma` pair |
+//! | `inkling2_router_f16_set` (one row) | (Halo and gfx1100) the PeaceMaker router twin, one launch for the incumbent `convert_f32_to_f16` + `gemm_mw16_set_wmma` pair: `inkling2_router_f16_set_pm_gfx1151` on Halo, `inkling2_router_f16_set_pm_gfx1100` on gfx1100 |
 //!
 //! The set lives in a thread-local scope guarded by an RAII value ([`OwnedSubstGuard`]): it is cleared on
 //! drop and on unwind, a nested scope is refused, and nothing is written to the `Gpu` or to a load. With
@@ -83,8 +83,8 @@ pub enum Subst {
     /// the M4b set does not name this seam).
     Experts,
     /// The one-row router projection (`Gpu::inkling2_router_f16_set` at `n == 1`): the PeaceMaker router twin
-    /// replaces the `convert_f32_to_f16` + `gemm_mw16_set_wmma` pair inside the scope (exact gfx1151 only; the
-    /// M4b set does not name this seam).
+    /// replaces the `convert_f32_to_f16` + `gemm_mw16_set_wmma` pair inside the scope (exact gfx1151 and exact
+    /// gfx1100, each with its own pinned object; gfx1201 does not name this seam).
     Router,
 }
 
@@ -219,8 +219,9 @@ pub struct OwnedSubstSet(u16);
 
 impl OwnedSubstSet {
     pub const NONE: Self = Self(0);
-    /// Every seam of the M4b owned program (exact gfx1100).
-    pub const M4B: Self = Self(0b11_1111);
+    /// The seams of the M4b owned program (exact gfx1100): the first six, plus the router twin
+    /// ([`Subst::Router`]). It does not name the Halo-only seams (`Segs`, `Experts`).
+    pub const M4B: Self = Self(0b11_1111 | (1 << Subst::Router as u8));
     /// The seams the exact-gfx1151 (Halo) owned program substitutes: the mix family, the owned FA2 partial,
     /// the owned attention epilogue, the owned sink, the hi/lo flat down and up+blend objects, the experts
     /// (the one-row M1 twin) and the router projection (the one-launch PM twin). The Halo tag bit marks the
@@ -435,6 +436,7 @@ const OWNED_SYMBOLS: &[&str] = &[
     obj::HILO_DOWN_GFX1100.symbol,
     obj::HILO_DOWN_H_GFX1100.symbol,
     obj::HILO_BLEND_GFX1100.symbol,
+    obj::ROUTER_GFX1100.symbol,
 ];
 
 /// Whether `symbol` (or, when known, the loaded object digest) is an M4b owned object: one of the owned
@@ -446,6 +448,7 @@ pub fn is_m4b_owned_object(symbol: &str, digest_hex: Option<&str>) -> bool {
             d == obj::HILO_DOWN_GFX1100.sha256
                 || d == obj::HILO_DOWN_H_GFX1100.sha256
                 || d == obj::HILO_BLEND_GFX1100.sha256
+                || d == obj::ROUTER_GFX1100.sha256
                 || obj::MIX_GFX1100.iter().any(|m| m.object.sha256 == d)
         })
 }
@@ -760,6 +763,7 @@ impl Gpu {
             &obj::HILO_DOWN_GFX1100,
             &obj::HILO_DOWN_H_GFX1100,
             &obj::HILO_BLEND_GFX1100,
+            &obj::ROUTER_GFX1100,
         ] {
             let facts = self
                 .railgun_register_pinned_object(
@@ -934,6 +938,14 @@ pub(crate) fn router_twin_grid(m: usize, k: usize, n: usize) -> Result<[u32; 3],
         .map_err(|_| format!("router twin: M={m} outside domain"))
 }
 
+/// The pinned router twin object of `arch` (only called for an arch whose set names [`Subst::Router`]).
+fn router_object(arch: OwnedArch) -> &'static obj::PinnedObject {
+    match arch {
+        OwnedArch::Gfx1100 => &obj::ROUTER_GFX1100,
+        _ => &obj::ROUTER_GFX1151,
+    }
+}
+
 /// Grid of a `down` twin launch, or an error outside the kernel domain (`M % 16 == 0`, `M > 0`,
 /// `K % 1152 == 0`, `2304 <= K <= 4608`, `1 <= P <= 4`).
 pub(crate) fn hilo_down_grid(m: usize, k: usize, p: usize) -> Result<[u32; 3], String> {
@@ -1075,9 +1087,10 @@ impl Gpu {
         }
     }
 
-    /// The substituted form of [`Gpu::inkling2_router_f16_set`] inside the Halo owned scope: `Some(result)`
-    /// when the one-row projection is inside the twin's domain, `None` for the incumbent pair (which the
-    /// approved census then refuses, so a shape outside the domain never becomes an owned program).
+    /// The substituted form of [`Gpu::inkling2_router_f16_set`] inside an owned scope of an arch that names
+    /// [`Subst::Router`] (gfx1151, gfx1100): `Some(result)` when the one-row projection is inside the twin's
+    /// domain, `None` for the incumbent pair (which the approved census then refuses, so a shape outside the
+    /// domain never becomes an owned program).
     pub(crate) fn owned_router_set(
         &mut self,
         w: &GpuTensor,
@@ -1087,7 +1100,7 @@ impl Gpu {
         k: usize,
         n: usize,
     ) -> Option<HipResult<()>> {
-        if !active(Subst::Router) || !self.owned_arch_is_halo() {
+        if !active(Subst::Router) {
             return None;
         }
         let grid = router_twin_grid(m, k, n).ok()?;
@@ -1104,9 +1117,11 @@ impl Gpu {
         grid: [u32; 3],
     ) -> HipResult<()> {
         let bad = |msg: String| Err(HipError::new(0, &format!("owned router twin: {msg}")));
-        if !OwnedArch::of(&self.arch_caps).is_some_and(|a| a.substs().contains(Subst::Router)) {
+        let Some(arch) =
+            OwnedArch::of(&self.arch_caps).filter(|a| a.substs().contains(Subst::Router))
+        else {
             return bad(format!("no owned router object for {}", self.arch));
-        }
+        };
         if w.buf.size() < m * k * 2 || x.buf.size() < k * 4 || y.buf.size() < m * 4 {
             return bad(format!(
                 "operand bytes w {} x {} y {} < {} / {} / {}",
@@ -1133,18 +1148,13 @@ impl Gpu {
         img[24..28].copy_from_slice(&(m as u32).to_le_bytes());
         img[28..32].copy_from_slice(&(k as u32).to_le_bytes());
         self.launch_blob_recorded(
-            obj::ROUTER_GFX1151.symbol,
+            router_object(arch).symbol,
             grid,
             [ROUTER_BLOCK, 1, 1],
             0,
             &mut img,
             ReplayLaunchBindings::NONE,
         )
-    }
-
-    /// Whether this card runs the Halo (exact gfx1151) owned program.
-    fn owned_arch_is_halo(&self) -> bool {
-        OwnedArch::of(&self.arch_caps) == Some(OwnedArch::Gfx1151)
     }
 
     /// The substituted form of [`Gpu::inkling2_control_up_blend_hilo`] inside an owned scope.
@@ -1396,6 +1406,7 @@ mod tests {
             Subst::AttnPost,
             Subst::RouteRow,
             Subst::Sink,
+            Subst::Router,
         ] {
             assert!(OwnedSubstSet::M4B.contains(sub));
         }
@@ -1881,31 +1892,36 @@ mod tests {
         );
     }
 
-    /// The router seam is Halo's alone: in the Halo set (and only inside a scope), absent from the XTX set, an
-    /// untagged set naming it never enters either card, and its pinned PM object is a Halo owned object (not an
-    /// M4b one) that the Redline recorder refuses by symbol and by loaded digest.
+    /// The router seam belongs to Halo's set (exact gfx1151) and the XTX set (exact gfx1100), each with its own
+    /// pinned PM object (a Halo owned object, an M4b owned object); only inside a scope, never on gfx1201, and a
+    /// Halo-tagged set never enters gfx1100 nor an untagged one gfx1151. Both objects are refused by the
+    /// Redline recorder by symbol and by loaded digest.
     #[test]
-    fn the_router_seam_is_halo_only_and_its_object_is_refused_by_redline() {
+    fn the_router_seam_is_halo_and_xtx_and_its_objects_are_refused_by_redline() {
         let a1100 = Some(OwnedArch::Gfx1100);
         let a1151 = Some(OwnedArch::Gfx1151);
+        let a1201 = Some(OwnedArch::Gfx1201);
         assert!(OwnedSubstSet::HALO.contains(Subst::Router));
-        assert!(!OwnedSubstSet::M4B.contains(Subst::Router));
+        assert!(OwnedSubstSet::M4B.contains(Subst::Router));
+        assert!(!OwnedSubstSet::R9.contains(Subst::Router));
         let only = OwnedSubstSet::NONE.with(Subst::Router);
-        assert!(OwnedArch::admit_scope(a1100, "gfx1100", only).is_err());
+        assert!(OwnedArch::admit_scope(a1100, "gfx1100", only).is_ok());
         assert!(OwnedArch::admit_scope(a1151, "gfx1151", only).is_err());
-        assert!(
-            OwnedArch::admit_scope(a1100, "gfx1100", OwnedSubstSet::M4B.with(Subst::Router))
-                .is_err()
-        );
+        assert!(OwnedArch::admit_scope(a1201, "gfx1201", only).is_err());
+        assert!(OwnedArch::admit_scope(a1100, "gfx1100", OwnedSubstSet::HALO).is_err());
+        assert!(OwnedArch::admit_scope(a1151, "gfx1151", OwnedSubstSet::M4B).is_err());
         assert!(!active(Subst::Router));
         let g = enter_scope(OwnedSubstSet::HALO, empty_tables()).unwrap();
         assert!(active(Subst::Router));
         drop(g);
         assert!(!active(Subst::Router));
         let g = enter_scope(OwnedSubstSet::M4B, empty_tables()).unwrap();
-        assert!(!active(Subst::Router));
+        assert!(active(Subst::Router));
         drop(g);
-        // The pinned object is registered by the Halo scope and recognised as Halo-owned, not M4b.
+        assert!(!active(Subst::Router));
+        assert_eq!(router_object(OwnedArch::Gfx1100).sha256, obj::ROUTER_GFX1100.sha256);
+        assert_eq!(router_object(OwnedArch::Gfx1151).sha256, obj::ROUTER_GFX1151.sha256);
+        // The gfx1151 object is registered by the Halo scope and recognised as Halo-owned, not M4b.
         let o = &obj::ROUTER_GFX1151;
         assert!(HALO_PINNED_OBJECTS.iter().any(|p| p.sha256 == o.sha256));
         assert!(is_halo_owned_object(o.symbol, None));
@@ -1913,10 +1929,18 @@ mod tests {
         assert!(OwnedArch::Gfx1151.is_owned_object(o.symbol, None));
         assert!(!is_m4b_owned_object(o.symbol, None));
         assert!(!is_m4b_owned_object("renamed", Some(o.sha256)));
-        // The Redline recorder refuses it by symbol and by digest, and still refuses the M4b objects; the
-        // incumbent pair it replaces and the Halo product mix twins stay recordable.
-        assert!(is_redline_refused_object(o.symbol, None));
-        assert!(is_redline_refused_object("renamed", Some(o.sha256)));
+        // The gfx1100 object is an M4b owned object, not a Halo one.
+        let x = &obj::ROUTER_GFX1100;
+        assert!(OwnedArch::Gfx1100.is_owned_object(x.symbol, None));
+        assert!(is_m4b_owned_object("renamed", Some(x.sha256)));
+        assert!(!is_halo_owned_object(x.symbol, None));
+        assert!(!is_halo_owned_object("renamed", Some(x.sha256)));
+        // The Redline recorder refuses both by symbol and by digest, and still refuses the M4b objects; the
+        // incumbent pair they replace and the Halo product mix twins stay recordable.
+        for o in [&obj::ROUTER_GFX1151, &obj::ROUTER_GFX1100] {
+            assert!(is_redline_refused_object(o.symbol, None));
+            assert!(is_redline_refused_object("renamed", Some(o.sha256)));
+        }
         assert!(is_redline_refused_object(
             INKLING2_FZ_ATTN_POST_DECODE_OWN,
             None
@@ -2270,6 +2294,7 @@ mod tests {
             Subst::Sink,
             Subst::Segs,
             Subst::Experts,
+            Subst::Router,
         ] {
             assert!(!active(s));
         }
@@ -2287,6 +2312,17 @@ mod tests {
             None
         ));
         assert!(is_m4b_owned_object("inkling2_hilo_down_pm_gfx1100", None));
+        // The router twin is refused by symbol and by its exact `.co` digest; the incumbent pair stays recordable.
+        assert!(is_m4b_owned_object(
+            "inkling2_router_f16_set_pm_gfx1100",
+            None
+        ));
+        assert!(is_m4b_owned_object(
+            "renamed",
+            Some("cf05b4d7add824df9f200c6d0f8043d9a04cd9ca0c6354aae7474fd1bb624505")
+        ));
+        assert!(!is_m4b_owned_object("convert_f32_to_f16", None));
+        assert!(!is_m4b_owned_object("gemm_mw16_set_wmma", None));
         assert!(is_m4b_owned_object(
             "anything",
             Some(obj::HILO_BLEND_GFX1100.sha256)

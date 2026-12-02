@@ -140,6 +140,17 @@ pub const HILO_BLEND_GFX1100: PinnedObject = PinnedObject {
     receipt: include_bytes!("../../../kernels/inkling2_hilo_pm_gfx1100/blend.receipt.json"),
 };
 
+/// The Inkling-2 router convert + SET twin: one node for the decode step's one-row `[128, 2304]` F16 router
+/// projection (`convert_f32_to_f16` + `gemm_mw16_set_wmma`), bitwise equal (tier D, Proven). Pinned by the
+/// `.co` digest.
+pub const ROUTER_GFX1100: PinnedObject = PinnedObject {
+    module: "inkling2_router_pm_gfx1100",
+    symbol: "inkling2_router_f16_set_pm_gfx1100",
+    sha256: "cf05b4d7add824df9f200c6d0f8043d9a04cd9ca0c6354aae7474fd1bb624505",
+    image: include_bytes!("../../../kernels/inkling2_router_pm_gfx1100/router.co"),
+    receipt: include_bytes!("../../../kernels/inkling2_router_pm_gfx1100/router.receipt.json"),
+};
+
 /// The only architecture the gfx1201 mix objects are certified for (lab-only: nothing binds them in the
 /// product path, the eager decode body or a Redline tape).
 pub const ARCH_GFX1201: &str = "gfx1201";
@@ -260,6 +271,7 @@ mod tests {
         v.push(&HILO_DOWN_GFX1100);
         v.push(&HILO_DOWN_H_GFX1100);
         v.push(&HILO_BLEND_GFX1100);
+        v.push(&ROUTER_GFX1100);
         v
     }
 

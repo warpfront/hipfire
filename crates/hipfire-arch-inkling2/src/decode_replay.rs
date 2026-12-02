@@ -1534,6 +1534,7 @@ mod owned_purity_tests {
             "inkling2_hilo_down_pm_gfx1100",
             "inkling2_hilo_down_h_pm_gfx1100",
             "inkling2_hilo_blend_pm_gfx1100",
+            "inkling2_router_f16_set_pm_gfx1100",
         ] {
             assert!(is_m4b_owned_object(s, None), "{s}");
         }
@@ -1554,9 +1555,26 @@ mod owned_purity_tests {
             &pinned::HILO_DOWN_GFX1100,
             &pinned::HILO_DOWN_H_GFX1100,
             &pinned::HILO_BLEND_GFX1100,
+            &pinned::ROUTER_GFX1100,
         ] {
             assert!(is_m4b_owned_object("renamed", Some(o.sha256)));
         }
+        // The router twin: refused by its exact `.co` digest (the pin the task names) and by symbol, while
+        // the incumbent pair it replaces stays recordable (the default tape is unaffected).
+        assert_eq!(
+            pinned::ROUTER_GFX1100.sha256,
+            "cf05b4d7add824df9f200c6d0f8043d9a04cd9ca0c6354aae7474fd1bb624505"
+        );
+        assert!(is_m4b_owned_object(
+            "inkling2_router_f16_set_pm_gfx1100",
+            None
+        ));
+        assert!(is_m4b_owned_object(
+            "gemm_mw16_set_wmma",
+            Some(pinned::ROUTER_GFX1100.sha256)
+        ));
+        assert!(!is_m4b_owned_object("convert_f32_to_f16", None));
+        assert!(!is_m4b_owned_object("gemm_mw16_set_wmma", None));
         for s in R_SYMBOLS {
             assert!(!is_m4b_owned_object(s, None), "incumbent symbol {s}");
         }

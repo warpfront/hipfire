@@ -204,13 +204,15 @@ fn the_registry_gap_of_each_program_is_exactly_the_known_modules() {
 /// The M4b owned whole-step gfx1100 programs: `(id, distinct hipcc nodes, listed launches per
 /// step, launches per token of the whole owned program)`. The listed nodes are the hipcc/JIT
 /// ones only; the PeaceMaker twin nodes are pinned objects and are not corpus nodes: the 169 mix
-/// launches (121 + 48) and the 104 hilo controller/dyntap launches. F16: 1039 listed + 273 =
-/// 1312 per token; Q8: 1135 listed (F16 plus the 96 KV-write launches) + 273 = 1408.
+/// launches (121 + 48), the 104 hilo controller/dyntap launches and the 48 router convert + SET
+/// twin launches (which replace the incumbent `convert_f32_to_f16` + `gemm_mw16_set_wmma` pairs).
+/// F16: 943 listed + 321 = 1264 per token; Q8: 1039 listed (F16 plus the 96 KV-write launches) +
+/// 321 = 1360.
 const OWNED_PROGRAMS: [(&str, usize, usize, usize); 2] = [
-    ("inkling2-owned-decode-f16-gfx1100", 20, 1039, 1312),
-    ("inkling2-owned-decode-q8-gfx1100", 22, 1135, 1408),
+    ("inkling2-owned-decode-f16-gfx1100", 18, 943, 1264),
+    ("inkling2-owned-decode-q8-gfx1100", 20, 1039, 1360),
 ];
-const OWNED_PM_LAUNCHES: usize = 169 + 104;
+const OWNED_PM_LAUNCHES: usize = 169 + 104 + 48;
 
 fn owned_program(id: &str) -> &'static EmbeddedProgram {
     EMBEDDED_PROGRAMS
@@ -221,7 +223,9 @@ fn owned_program(id: &str) -> &'static EmbeddedProgram {
 
 #[test]
 fn the_owned_gfx1100_programs_are_the_incumbent_minus_the_substituted_nodes_plus_the_owned_twins() {
-    const DROPPED: [&str; 8] = [
+    const DROPPED: [&str; 10] = [
+        "convert_f32_to_f16",
+        "gemm_mw16_set_wmma",
         "inkling2_fz_mix_norm_rot_split_f32",
         "inkling2_fz_mix_norm_rot_f32",
         "inkling2_gemm_hilo_f32_r1_gfx11",
@@ -326,16 +330,16 @@ const OWNED_FUSED_PROGRAMS: [(&str, &str, usize, usize, usize); 2] = [
     (
         "inkling2-owned-decode-f16-fused-gfx1100",
         "inkling2-owned-decode-f16-gfx1100",
-        19,
-        991,
-        1264,
+        17,
+        895,
+        1216,
     ),
     (
         "inkling2-owned-decode-q8-fused-gfx1100",
         "inkling2-owned-decode-q8-gfx1100",
-        21,
-        1087,
-        1360,
+        19,
+        991,
+        1312,
     ),
 ];
 
