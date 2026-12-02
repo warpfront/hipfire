@@ -767,7 +767,11 @@ fn run_matrix_rig(
             refusals(&mut b, &mut gpu, s.1);
         }
     }
-    bad_state_refusals(&mut b, &mut gpu, &toks);
+    if rig.halo {
+        bad_state_halo(&mut b, &mut gpu, &toks);
+    } else {
+        bad_state_refusals(&mut b, &mut gpu, &toks);
+    }
     let st = serve_stats(&b).unwrap();
     eprintln!(
         "decode_serve_hw {name}: ALL BITWISE-EQUAL; pm4 {} replays / {} recordings / {} releases, graph {} replays / {} captures / {} destroys / {} graph launches, eager steps {} (killed arm)",
@@ -852,6 +856,56 @@ fn refusals(b: &mut Inkling2Bundle, gpu: &mut Gpu, last_legal: usize) {
     let s1 = serve_stats(b).unwrap();
     assert_eq!(s0.counts, s1.counts, "a refusal executed nothing");
     assert_eq!(s0.graph.graph_launches, s1.graph.graph_launches);
+}
+
+/// Halo: a corrupted host state (visit cap, position tag) makes `plan_decode_step_with` fail, which the Halo
+/// owned hook sends to the incumbent eager step before anything is staged. That incumbent (stock decode) does
+/// not validate those two fields itself (the graph and PM4 routes refuse through the plan), so the contract is
+/// that the owned route behaves exactly as the incumbent eager route does: the same accept/refuse outcome, no
+/// owned step, no owned counter and no warm step moved. Position out-of-order steps are refused by both.
+fn bad_state_halo(b: &mut Inkling2Bundle, gpu: &mut Gpu, toks: &[u32]) {
+    for kind in 0..2 {
+        let corrupt = |b: &mut Inkling2Bundle| {
+            let gs = b.gpu_state.as_mut().unwrap();
+            if kind == 0 {
+                gs.visit_cap[7] += 1;
+            } else {
+                gs.visit_pos_tags[3][10] = 999;
+            }
+        };
+        reset(b, gpu);
+        prefill(b, gpu, &toks[..40]);
+        corrupt(b);
+        let o0 = owned_ctr(b);
+        let w0 = halo_warm_steps(b);
+        let owned_ok = served(b, gpu, toks[40], 40, true).is_ok();
+        assert_eq!(
+            owned_ctr(b),
+            o0,
+            "kind {kind}: no owned step on a corrupted state"
+        );
+        assert_eq!(
+            halo_warm_steps(b),
+            w0,
+            "kind {kind}: no warm step on a corrupted state"
+        );
+        reset(b, gpu);
+        prefill(b, gpu, &toks[..40]);
+        corrupt(b);
+        let eager_ok = served(b, gpu, toks[40], 40, false).is_ok();
+        assert_eq!(
+            owned_ok, eager_ok,
+            "kind {kind}: the owned route must accept or refuse a corrupted state exactly as the incumbent eager route"
+        );
+        eprintln!(
+            "  corrupted state kind {kind}: owned route and incumbent eager both {}",
+            if eager_ok { "accept" } else { "refuse" }
+        );
+    }
+    reset(b, gpu);
+    prefill(b, gpu, &toks[..40]);
+    served(b, gpu, toks[40], 41, true).expect_err("ahead");
+    served(b, gpu, toks[40], 39, true).expect_err("behind");
 }
 
 fn bad_state_refusals(b: &mut Inkling2Bundle, gpu: &mut Gpu, toks: &[u32]) {
