@@ -4748,6 +4748,11 @@ pub fn entries(arch: &str, extra_flags: &str) -> Result<Vec<KernelEntry>, Regist
                 kernels::INKLING2_ROUTER_FUSED_GFX12_SRC,
                 ["inkling2_route_place_gfx12", "inkling2_router_fused_gfx12"]
             );
+            add!(
+                "inkling2_gpu_prefill_producers",
+                kernels::INKLING2_PREFILL_PRODUCERS_GFX1201_SRC,
+                ["ink_pf_rotate_awq_sorted_i8_v2", "ink_pf_situ_down_i8_v2"]
+            );
         }
         add!(
             "moe_topk_renorm_k8",
@@ -12831,6 +12836,20 @@ mod tests {
                 "{module} must not be a P0 module"
             );
         }
+        // Inkling-2-Mini blocked-prefill expert producers (gfx1201).
+        const INK_PF_PRODUCERS_ADDED_MODULES: [&str; 1] = ["inkling2_gpu_prefill_producers"];
+        for module in INK_PF_PRODUCERS_ADDED_MODULES {
+            assert!(
+                by_name.contains_key(module),
+                "missing prefill producers module {module}"
+            );
+            assert!(
+                !expected
+                    .lines()
+                    .any(|l| l.split('\t').next() == Some(module)),
+                "{module} must not be a P0 module"
+            );
+        }
         assert_eq!(
             registry.len(),
             count
@@ -12882,7 +12901,8 @@ mod tests {
                 + TOPK8_ROWS_ADDED_MODULES.len()
                 + PACK_FIX_ADDED_MODULES.len()
                 + DSPARK_TOWER_ADDED_MODULES.len()
-                + INK_ROUTER_FUSED_ADDED_MODULES.len(),
+                + INK_ROUTER_FUSED_ADDED_MODULES.len()
+                + INK_PF_PRODUCERS_ADDED_MODULES.len(),
             "unexpected gfx1201 inventory size"
         );
         let default_prefill = by_name

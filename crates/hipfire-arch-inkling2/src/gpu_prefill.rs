@@ -366,10 +366,37 @@ const PF_SYMBOLS: [&str; 4] = [
     "ink_pf_rotate_awq_slots_i8",
 ];
 
+/// Prefill expert producers v2 (`kernels/src/inkling2_prefill_producers_gfx1201.hip`): gfx1201 twins of the gate/up producer
+/// (`ink_pf_rotate_awq_slots_i8`) and of the grouped SiTU down producer
+/// (`ffn_situ_grouped_rotate_i8_gfx1201`), byte-identical to them.
+const INKLING2_PF_V2_MODULE: &str = "inkling2_gpu_prefill_producers";
+const INKLING2_PF_V2_HIP_SRC: &str = rdna_compute::kernels::INKLING2_PREFILL_PRODUCERS_GFX1201_SRC;
+const PF_V2_GU_SYMBOL: &str = "ink_pf_rotate_awq_sorted_i8_v2";
+const PF_V2_DN_SYMBOL: &str = "ink_pf_situ_down_i8_v2";
+
+/// `HIPFIRE_INK_PF_GU_V2` (developer, default on): blocked A8 gfx1201 prefill runs the v2 (expert-sorted) gate/up producer.
+/// `=0` keeps `ink_pf_rotate_awq_slots_i8`.
+static PRODUCER_GU_V2: LazyLock<bool> =
+    LazyLock::new(|| hipfire_config::developer_bool("HIPFIRE_INK_PF_GU_V2", true));
+/// `HIPFIRE_INK_PF_DN_V2` (developer, default on): blocked A8 gfx1201 prefill runs the v2 SiTU down producer
+/// when the down shape admits it. `=0` keeps `ffn_situ_grouped_rotate_i8_gfx1201`.
+static PRODUCER_DN_V2: LazyLock<bool> =
+    LazyLock::new(|| hipfire_config::developer_bool("HIPFIRE_INK_PF_DN_V2", true));
+
+fn pf_v2_enabled(gpu: &Gpu) -> bool {
+    gpu.arch_caps.is_gfx1201() && (*PRODUCER_GU_V2 || *PRODUCER_DN_V2)
+}
+
 pub(crate) fn ensure_pf_kernels(gpu: &mut Gpu) -> Result<(), String> {
     for sym in PF_SYMBOLS {
         gpu.ensure_kernel_public(INKLING2_PF_MODULE, INKLING2_PF_HIP_SRC, sym)
             .map_err(|e| format!("inkling2 prefill: kernel {sym}: {e:?}"))?;
+    }
+    if pf_v2_enabled(gpu) {
+        for sym in [PF_V2_GU_SYMBOL, PF_V2_DN_SYMBOL] {
+            gpu.ensure_kernel_public(INKLING2_PF_V2_MODULE, INKLING2_PF_V2_HIP_SRC, sym)
+                .map_err(|e| format!("inkling2 prefill: kernel {sym}: {e:?}"))?;
+        }
     }
     Ok(())
 }
@@ -3701,20 +3728,46 @@ fn experts_rows(
                         let reservation = hip(gpu.reserve_int8_mmq(e, slots), "int8 reserve")?;
                         let (s1, s2) = mq_signs_ptrs(gpu)?;
                         let mut b = KernargBlob::new();
+                        // v2 (byte-identical twin): expert-sorted waves over the scatter tables.
+                        let gu_v2 = gpu.arch_caps.is_gfx1201()
+                            && *PRODUCER_GU_V2
+                            && MOE_GROUPED_BLOCK_M > 0
+                            && m_total % MOE_GROUPED_BLOCK_M == 0;
                         b.push_ptr(ptr(ar.get(ffn_normed)));
                         b.push_ptr(reservation.ptr() as *const c_void);
                         b.push_ptr(ptr(&xl.gu_awq_ptrs));
-                        b.push_ptr(ptr(ar.get(topk_idx)));
-                        b.push_ptr(s1);
-                        b.push_ptr(s2);
-                        b.push_i32(e as i32);
-                        b.push_i32(n_exp as i32);
-                        b.push_i32(k_top as i32);
-                        b.push_i32(slots as i32);
+                        let grid = if gu_v2 {
+                            b.push_ptr(ptr(ar.get(sorted)));
+                            b.push_ptr(ptr(ar.get(tiles)));
+                            b.push_ptr(ptr(ar.get(inv)));
+                            b.push_ptr(s1);
+                            b.push_ptr(s2);
+                            b.push_i32(e as i32);
+                            b.push_i32(n_exp as i32);
+                            b.push_i32(k_top as i32);
+                            b.push_i32(slots as i32);
+                            b.push_i32(m_total as i32);
+                            b.push_i32(MOE_GROUPED_BLOCK_M as i32);
+                            // tile x group waves, then one wave per 32 slots for the unrouted-slot zero blocks
+                            (m_total / MOE_GROUPED_BLOCK_M) * (e / 256) + slots.div_ceil(32)
+                        } else {
+                            b.push_ptr(ptr(ar.get(topk_idx)));
+                            b.push_ptr(s1);
+                            b.push_ptr(s2);
+                            b.push_i32(e as i32);
+                            b.push_i32(n_exp as i32);
+                            b.push_i32(k_top as i32);
+                            b.push_i32(slots as i32);
+                            (e / 256) * slots
+                        };
                         launch(
                             gpu,
-                            "ink_pf_rotate_awq_slots_i8",
-                            [grid_u32((e / 256) * slots, "awq slots i8")?, 1, 1],
+                            if gu_v2 {
+                                PF_V2_GU_SYMBOL
+                            } else {
+                                "ink_pf_rotate_awq_slots_i8"
+                            },
+                            [grid_u32(grid, "awq slots i8")?, 1, 1],
                             [32, 1, 1],
                             0,
                             b,
@@ -3793,28 +3846,73 @@ fn experts_rows(
                     // SiTU + down AWQ + pad + FWHT + block_i8_128 in one launch (bitwise the
                     // three-stage chain + `ensure_int8_mmq_x`), straight into the A8 sidecar.
                     let reservation = hip(gpu.reserve_int8_mmq(phys, slots), "int8 reserve")?;
-                    let prepared = hip(
-                        gpu.ffn_activation_grouped_rotate_i8_f32(
-                            &FfnActivationGroupedI8 {
-                                activation: situ,
-                                y_grouped: ar.get(y_gu),
-                                sorted_slot_index: ar.get(sorted),
-                                expert_tile_ids: ar.get(tiles),
-                                x_out: None,
-                                m_total,
-                                block_m: MOE_GROUPED_BLOCK_M,
-                                logical_n: inter,
-                                phys_n: phys,
-                                total_slots: slots,
-                                round_inputs: false,
-                                round_output: false,
-                                awq_table: Some(&xl.down_awq_ptrs),
-                                n_experts: n_exp,
-                            },
-                            reservation,
-                        ),
-                        "grouped situ i8",
-                    )?;
+                    let (situ_beta, situ_linear_beta) = (cfg.situ_beta, cfg.situ_linear_beta);
+                    // v2 twin (byte-identical): last group half padding (1152 -> 1280), even grouped rows,
+                    // F32 betas the kernel's multiply-by-reciprocal / IEEE-divide pair covers.
+                    let dn_v2 = gpu.arch_caps.is_gfx1201()
+                        && *PRODUCER_DN_V2
+                        && inter % 256 == 128
+                        && phys == inter + 128
+                        && m_total % 2 == 0
+                        && MOE_GROUPED_BLOCK_M % 2 == 0
+                        && situ_beta.is_finite()
+                        && situ_beta != 0.0
+                        && situ_linear_beta.is_finite()
+                        && situ_linear_beta != 0.0;
+                    let prepared = if dn_v2 {
+                        let (s1, s2) = mq_signs_ptrs(gpu)?;
+                        let mut b = KernargBlob::new();
+                        b.push_ptr(ptr(ar.get(y_gu)));
+                        b.push_ptr(ptr(ar.get(sorted)));
+                        b.push_ptr(ptr(ar.get(tiles)));
+                        b.push_ptr(ptr(&xl.down_awq_ptrs));
+                        b.push_ptr(s1);
+                        b.push_ptr(s2);
+                        b.push_ptr(reservation.ptr() as *const c_void);
+                        b.push_i32(m_total as i32);
+                        b.push_i32(MOE_GROUPED_BLOCK_M as i32);
+                        b.push_i32(inter as i32);
+                        b.push_i32(n_exp as i32);
+                        b.push_i32(slots as i32);
+                        b.push_f32(situ_beta);
+                        b.push_f32(situ_linear_beta);
+                        launch(
+                            gpu,
+                            PF_V2_DN_SYMBOL,
+                            [
+                                grid_u32(m_total * (inter / 256) + m_total / 2, "situ down v2")?,
+                                1,
+                                1,
+                            ],
+                            [32, 1, 1],
+                            0,
+                            b,
+                        )?;
+                        Int8MmqPrepared::from_reservation(reservation)
+                    } else {
+                        hip(
+                            gpu.ffn_activation_grouped_rotate_i8_f32(
+                                &FfnActivationGroupedI8 {
+                                    activation: situ,
+                                    y_grouped: ar.get(y_gu),
+                                    sorted_slot_index: ar.get(sorted),
+                                    expert_tile_ids: ar.get(tiles),
+                                    x_out: None,
+                                    m_total,
+                                    block_m: MOE_GROUPED_BLOCK_M,
+                                    logical_n: inter,
+                                    phys_n: phys,
+                                    total_slots: slots,
+                                    round_inputs: false,
+                                    round_output: false,
+                                    awq_table: Some(&xl.down_awq_ptrs),
+                                    n_experts: n_exp,
+                                },
+                                reservation,
+                            ),
+                            "grouped situ i8",
+                        )?
+                    };
                     let xq = hip(
                         gpu.int8_mmq_prepared_ptr(&prepared, phys, slots),
                         "int8 prepared",

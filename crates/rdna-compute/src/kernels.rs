@@ -5080,6 +5080,11 @@ pub const MOE_SCATTER_STABLE_K8_SRC: &str =
 /// ([`crate::Gpu::inkling2_router_prefill_fused`]).
 pub const INKLING2_ROUTER_FUSED_GFX12_SRC: &str =
     include_str!("../../../kernels/src/inkling2_router_fused_gfx12.hip");
+/// Inkling-2 blocked-prefill expert producers, gfx1201 (expert-sorted gate/up producer and SiTU down producer,
+/// byte-identical twins of `ink_pf_rotate_awq_slots_i8` and `ffn_situ_grouped_rotate_i8_gfx1201`);
+/// launched by the arch crate's `gpu_prefill.rs`.
+pub const INKLING2_PREFILL_PRODUCERS_GFX1201_SRC: &str =
+    include_str!("../../../kernels/src/inkling2_prefill_producers_gfx1201.hip");
 /// `moe_scatter_fused_k8.hip` as #774 left it (block-wide scan on gfx1151).
 /// The shipped k8 module compiles it on gfx1151 only
 /// ([`moe_scatter_fused_k8_src`]); Qwen4's top-10 alias always does.
