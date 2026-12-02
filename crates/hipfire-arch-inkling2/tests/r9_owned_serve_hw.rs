@@ -247,13 +247,21 @@ fn r9_owned_serve_smoke() {
             owned
         );
         assert_eq!(own.counts.pm4_replays + own.counts.pm4_record_steps, 0);
-        // The served plan is the registered census, System at the head site, G4-attached.
+        // The served plan is the registered census, System at the head site, G4-attached. The closed program is
+        // the fused-route one (976 F16 / 1,072 Q8 nodes; System at 973 / 1069: the registered numbers) under
+        // `HIPFIRE_LAB_INKLING2_ROUTE_ROW_FUSED=1`, the split-route one (1,024 / 1,120 nodes: the 48 route
+        // rows add 48 nodes before the head site, System at 1021 / 1117) by default.
         let census = census.expect("a held program");
-        let (empty, inter, system_at, internal) = if f16 {
-            (0usize, 974usize, 973usize, 975usize)
-        } else {
-            (48, 1022, 1069, 1071)
+        let fused = std::env::var("HIPFIRE_LAB_INKLING2_ROUTE_ROW_FUSED").as_deref() == Ok("1");
+        let (nodes, system_at) = match (f16, fused) {
+            (true, true) => (976usize, 973usize),
+            (true, false) => (1024, 1021),
+            (false, true) => (1072, 1069),
+            (false, false) => (1120, 1117),
         };
+        let empty = if f16 { 0usize } else { 48 };
+        let (internal, inter) = (nodes - 1, nodes - 1 - empty - 1);
+        println!("R9-OWNED-PLAN-EXPECT fused {fused} nodes {nodes} empty {empty} inter {inter} system@{system_at}");
         assert_eq!(census.internal, internal);
         assert_eq!(census.empty_positions.len(), empty, "{census:?}");
         assert_eq!(census.inter_node, inter, "{census:?}");
