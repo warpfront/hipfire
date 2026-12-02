@@ -12,10 +12,10 @@
 //!   (one warm token), `fallback == 0`, `prepares == buckets entered`, no decline, no failure; the served plan
 //!   carries the census registered for the closed program (F16 `0 / 974 / 1`, System at node 973; Q8
 //!   `48 / 1022 / 1`, System at node 1069) and the G4 witness; the logits of every step are bitwise the stock
-//!   eager decode's. Q8 needs its real-program mixed profile pinned (`R9_OWNED_ATTACH_Q8=1`); without it the
-//!   Q8 attach is refused (profile not pinned) and the same test asserts the fail-closed contract instead: no
-//!   owned step, every post-warm token the incumbent PM4 route's, ledger and logits identical to the
-//!   incumbent arm, the refused digest printed (`R9-OWNED-PROFILE`).
+//!   eager decode's (both codecs: the Q8 program's mixed profile is pinned per decode bucket, so Q8 attaches).
+//!   With `R9_OWNED_EXPECT_DECLINE=<text>` the same test asserts the fail-closed contract instead (the W11
+//!   missing / stale corpus cells): the first decline names `<text>`, no owned step, every post-warm token the
+//!   incumbent PM4 route's, route ledger, serving counters and logits identical to the incumbent arm.
 //! * `r9_owned_refusal_ledgers_equal_the_incumbent`: the opt-in off (incumbent policy), a forced prepare error
 //!   and an unadmitted codec each leave the route ledger (per-token routes, serving counters) and every logits
 //!   row bitwise the incumbent's.
@@ -27,8 +27,8 @@
 //!   --ignored --nocapture --test-threads=1 --exact r9_owned_serve_smoke
 //! ```
 //! `HIPFIRE_GRAPH` must be unset (it is the kill switch of the serve route). The receipt corpus is provisioned by
-//! the first owned attempt (`railgun-jit-corpus` beside the test executable), or named by
-//! `HIPFIRE_LAB_INKLING2_OWNED_CORPUS`.
+//! the first owned attempt (`railgun-jit-corpus` beside the test executable, in `$HIPFIRE_HOME/bin` or on
+//! `PATH`), or named by `HIPFIRE_LAB_INKLING2_OWNED_CORPUS`.
 #![cfg(feature = "lab")]
 
 #[path = "decode_step_hw.rs"]
@@ -180,7 +180,9 @@ fn r9_owned_serve_smoke() {
     let mut gpu = init();
     let codec = codec();
     let f16 = codec == Inkling2KvCodec::F16;
-    let attach_expected = f16 || std::env::var("R9_OWNED_ATTACH_Q8").as_deref() == Ok("1");
+    let expect_decline = std::env::var("R9_OWNED_EXPECT_DECLINE")
+        .ok()
+        .filter(|s| !s.is_empty());
     let mut b = load_kv(&mut gpu, 2053, codec);
     let toks = tokens(512);
     // Start so the run crosses the 128 / 129 bucket edge: two buckets, two prepares.
@@ -221,7 +223,7 @@ fn r9_owned_serve_smoke() {
         "the load's first token is R's eager warm token"
     );
     assert!(s.first_failure.is_none(), "failed: {:?}", s.first_failure);
-    if attach_expected {
+    if expect_decline.is_none() {
         assert!(s.first_decline.is_none(), "declined: {:?}", s.first_decline);
         let owned = n as u64 - 1;
         assert_eq!(
@@ -273,9 +275,14 @@ fn r9_owned_serve_smoke() {
         );
         println!("R9-OWNED-SMOKE-PLAN-OK system@{system_at}");
     } else {
-        // Profile not pinned: the whole token is the incumbent's before stage.
+        // The corpus cell named by the environment: the whole token is the incumbent's before stage.
+        let want = expect_decline.as_deref().unwrap_or_default();
         let (scope, reason, _) = s.first_decline.clone().expect("the attach is refused");
-        println!("R9-OWNED-PROFILE refused {scope:?} {reason:?}");
+        println!("R9-OWNED-DECLINE {scope:?} {reason:?}");
+        assert!(
+            format!("{reason:?}").contains(want),
+            "decline {reason:?} does not name {want:?}"
+        );
         assert_eq!(
             (c.owned_steps, c.submits, c.retired, c.commits),
             (0, 0, 0, 0)
