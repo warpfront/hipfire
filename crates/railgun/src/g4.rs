@@ -1281,13 +1281,14 @@ pub fn mixed_profile_digest(program: &KernelProgram, plan: &Pm4Plan) -> Result<S
 const PRODUCT_MIXED_PROFILES: &[(&str, &str)] = &[];
 
 /// Lab-only profiles (fixture and chain qualification); never present in a
-/// product build. Eight Q8 profiles with 4 or 48 isolated KV-writer gaps, each
+/// product build. Nine Q8 profiles with 4 or 48 isolated KV-writer gaps, each
 /// confirmed from device-prepared programs on an exact gfx1201 (four fresh
 /// processes, reset and re-prepare, reallocation): the screen fixture at
-/// ctx 128 and 2048 for N = 64 and 1072, and the route-real arms (fused route
-/// row, 1072 nodes; split route row, 1120 nodes) at ctx 128 and 2048. Every
-/// entry shares one qualification record, the pin record of this list; it is
-/// not a hardware verdict on the mixed trace.
+/// ctx 128 and 2048 for N = 64 and 1072, the route-real arms (fused route
+/// row, 1072 nodes; split route row, 1120 nodes) at ctx 128 and 2048 (all
+/// eight share the record `LAB_PIN_RECORD`), and the real-kernel D(1) chain
+/// (its own record `LAB_CHAIN_RECORD`). A lab approval, not a hardware verdict
+/// on the mixed trace.
 #[cfg(feature = "lab")]
 const LAB_MIXED_PROFILES: &[(&str, &str)] = &[
     // fixture Q8 ctx128 N64
@@ -1330,11 +1331,20 @@ const LAB_MIXED_PROFILES: &[(&str, &str)] = &[
         "bb4b40bf8c7f78a8cc75708b5cfe21215d449c7149e9f72dd2003660227d431c",
         LAB_PIN_RECORD,
     ),
+    // D(1) real-kernel chain (1072 nodes, 48 gaps), one digest for its four cells
+    (
+        "7fe8e541a5d4241a5cb1b1d15fe578b8386828d1b9f5ea9667b170c330fd38f9",
+        LAB_CHAIN_RECORD,
+    ),
 ];
 
-/// sha256 of the lab pin record (the receipt written with the pin).
+/// sha256 of the lab pin record of the eight Q8 screen and route-real profiles.
 #[cfg(feature = "lab")]
 const LAB_PIN_RECORD: &str = "3e55f593fd3458e709540db5ec13f16cb9cf299614aa2e128ee63fde0c924c42";
+
+/// sha256 of the pin record of the D(1) real-kernel chain profile.
+#[cfg(feature = "lab")]
+const LAB_CHAIN_RECORD: &str = "bea8d7d163fcf49acbceb86947d9f58ee16fdec13ce3f1d229937fa6f3cd0cc9";
 
 fn compiled_mixed_profiles() -> Vec<(&'static str, &'static str)> {
     #[allow(unused_mut)]
@@ -2786,7 +2796,7 @@ mod tests {
         assert!(all.is_empty());
         #[cfg(feature = "lab")]
         {
-            assert_eq!(all.len(), 8);
+            assert_eq!(all.len(), 9);
             let is_sha = |s: &str| s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit());
             let mut seen = BTreeSet::new();
             for (digest, record) in &all {
