@@ -60,6 +60,7 @@ fn h16_class(b: u16) -> &'static str {
 }
 
 const PROBE_G12: &str = r#"
+typedef unsigned short __attribute__((ext_vector_type(8))) u16x8_t;
 extern "C" __global__ void inkling2_h1_widen_probe(const unsigned short* in, unsigned* wid, unsigned short* hi, unsigned short* lo, unsigned short* hiv, unsigned short* lov)
 {
     const int t = blockIdx.x * blockDim.x + threadIdx.x;
@@ -74,10 +75,16 @@ extern "C" __global__ void inkling2_h1_widen_probe(const unsigned short* in, uns
     const f32x4_t b = {v[4], v[5], v[6], v[7]};
     half8_t H, L;
     hl_split(a, b, H, L);
+    // Per-element read through the integer view of the whole vector. A scalar `H[j]` read of the half
+    // vector (then a bit_cast) is miscompiled by hipcc (ROCm 7.16, amd-clang 24.0.0git d6f6cb691863):
+    // the stores all take element 0 of the vector (gfx1201 hardware: hi[8 k + j] == H[0] for every
+    // j, so only 1 pattern in 8 matched; the gfx1100 / gfx1151 ISA has the same shape).
+    const u16x8_t HB = __builtin_bit_cast(u16x8_t, H);
+    const u16x8_t LB = __builtin_bit_cast(u16x8_t, L);
 #pragma unroll
     for (int j = 0; j < 8; ++j) {
-        hi[t * 8 + j] = __builtin_bit_cast(unsigned short, H[j]);
-        lo[t * 8 + j] = __builtin_bit_cast(unsigned short, L[j]);
+        hi[t * 8 + j] = HB[j];
+        lo[t * 8 + j] = LB[j];
     }
     *(half8_t*)(hiv + t * 8) = H;
     *(half8_t*)(lov + t * 8) = L;
@@ -85,6 +92,7 @@ extern "C" __global__ void inkling2_h1_widen_probe(const unsigned short* in, uns
 "#;
 
 const PROBE_G11: &str = r#"
+typedef unsigned short __attribute__((ext_vector_type(16))) u16x16_t;
 extern "C" __global__ void inkling2_h1_widen_probe(const unsigned short* in, unsigned* wid, unsigned short* hi, unsigned short* lo, unsigned short* hiv, unsigned short* lov)
 {
     const int t = blockIdx.x * blockDim.x + threadIdx.x;
@@ -100,10 +108,16 @@ extern "C" __global__ void inkling2_h1_widen_probe(const unsigned short* in, uns
     for (int q = 0; q < 4; ++q) a[q] = (f32x4_t){v[4 * q], v[4 * q + 1], v[4 * q + 2], v[4 * q + 3]};
     half16_t H, L;
     hl_split(a, H, L);
+    // Per-element read through the integer view of the whole vector. A scalar `H[j]` read of the half
+    // vector (then a bit_cast) is miscompiled by hipcc (ROCm 7.16, amd-clang 24.0.0git d6f6cb691863):
+    // the stores all take element 0 of the vector (the gfx1100 / gfx1151 ISA has the same shape as
+    // the gfx1201 one, where hi[8 k + j] == H[0] for every j on hardware).
+    const u16x16_t HB = __builtin_bit_cast(u16x16_t, H);
+    const u16x16_t LB = __builtin_bit_cast(u16x16_t, L);
 #pragma unroll
     for (int j = 0; j < 16; ++j) {
-        hi[t * 16 + j] = __builtin_bit_cast(unsigned short, H[j]);
-        lo[t * 16 + j] = __builtin_bit_cast(unsigned short, L[j]);
+        hi[t * 16 + j] = HB[j];
+        lo[t * 16 + j] = LB[j];
     }
     *(half16_t*)(hiv + t * 16) = H;
     *(half16_t*)(lov + t * 16) = L;
@@ -217,14 +231,13 @@ fn h1_widen_oracle_hw() {
     }
     assert_eq!(fin, n - 2 * 1024, "finite pattern count");
     assert_eq!(fin_w, fin, "GPU widen != loader to_f32 on a finite pattern");
-    // The per-element extract of the vector halves (`H[j]` through a scalar bit_cast) is reported but is
-    // not the oracle: the kernels consume the whole vector, so the whole-vector store below is.
-    eprintln!(
-        "WIDEN finite split==(h,+0) by per-element extract: {fin_s} of {fin} (informational)"
+    assert_eq!(
+        fin_s, fin,
+        "hl_split(widen(h)) != (h, +0) on a finite pattern (per-element read)"
     );
     assert_eq!(
         fin_v, fin,
-        "hl_split(widen(h)) != (h, +0) on a finite pattern (vector store)"
+        "hl_split(widen(h)) != (h, +0) on a finite pattern (whole-vector store)"
     );
     for t in outs {
         gpu.free_tensor(t).unwrap();
