@@ -567,10 +567,12 @@ impl RequestRun {
                 self.position = prompt_len + d.emitted.len() - 1;
                 d.owed.drain(..d.owed.len() - 1);
             }
-            // Its abort (the next poll) rolls back from nothing kept.
+            // The interrupted realignment attests no reusable prefix.
             Some(spec::Trim::Aborted) => {
+                self.interrupted = true;
                 self.position = 0;
                 d.owed.clear();
+                return;
             }
         }
         if ar {
@@ -888,6 +890,9 @@ fn spec_step(run: &mut RequestRun, io: &mut (impl Forwards + Emit + ?Sized)) -> 
                 None
             };
             run.apply_window(start, &window, kept, ar, trim);
+            if run.interrupted {
+                return Ok(());
+            }
             spec_emit_forced(run, io)
         }
         Work::Advance { tokens } => {

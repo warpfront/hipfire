@@ -894,6 +894,12 @@ mod tests {
         let (exit, run) = run(&mut m, &mut wire, 12);
         assert_eq!(exit, Exit::Aborted);
         assert_eq!(m.trims.len(), 1);
+        assert_eq!(
+            wire.emitted.len(),
+            3,
+            "no template tokens after cancellation"
+        );
+        assert_eq!(run.generated(), 3);
         assert_eq!(run.position, 0);
     }
 
