@@ -10,6 +10,7 @@
 #
 #   b3-inventory.sh run     --bin <b3_inventory_hw test binary> --art <typed-XTS .hfq> --out <dir>
 #                           [--modes split,fused] [--caps 2053,4100,8200,4096,32768] [--procs 4] [--head <rev>]
+#                           [--no-witness]
 #                           capture + compare + report; exit 0 only when every row of every cell is stable
 #   b3-inventory.sh capture (same options)  one fresh process per (mode, cap, proc); writes <dir>/b3-*.json
 #   b3-inventory.sh compare <dir> [--procs 4] [--caps ...] [--modes ...]
@@ -29,6 +30,9 @@
 #    as the last bound: 4 / 5 / 6 rows at caps 2053 / 4100 / 8200), with equal split caps in every file;
 #  - ONE digest per row across every round of every process; the program has the mode's node count (split 1120,
 #    fused 1072), 48 isolated gaps, and every other boundary accounted for (InterNode or the System rung).
+#  - the witness: in the first round of every process each row's digest equals the digest the real owned host
+#    names when it refuses the attach of that bucket (a served run to the bucket; the profile must be unpinned
+#    while it is inventoried, `--no-witness` skips this for a re-run against a build that already pins it).
 #
 # `check <record.md> <g4.rs>`: the record carries a fenced block opened by ```b3-digests with one `<digest> ...`
 # line per distinct digest. Every digest of the block must be compiled in LAB_MIXED_PROFILES (or
@@ -45,7 +49,7 @@ die() { echo "b3-inventory: $*" >&2; exit 2; }
 command -v jq >/dev/null 2>&1 || die "needs jq"
 
 opts() { # parse --flag value into globals
-  BIN=; ART=; OUT=; MODES=split,fused; CAPS=$DEFAULT_CAPS; PROCS=4; HEAD=unknown; POS=()
+  BIN=; ART=; OUT=; MODES=split,fused; CAPS=$DEFAULT_CAPS; PROCS=4; HEAD=unknown; WITNESS=1; POS=()
   while [ $# -gt 0 ]; do
     case $1 in
       --bin) BIN=${2:-}; shift 2 ;;
@@ -55,6 +59,7 @@ opts() { # parse --flag value into globals
       --caps) CAPS=${2:-}; shift 2 ;;
       --procs) PROCS=${2:-}; shift 2 ;;
       --head) HEAD=${2:-}; shift 2 ;;
+      --no-witness) WITNESS=0; shift ;;
       --*) die "unknown option $1" ;;
       *) POS+=("$1"); shift ;;
     esac
@@ -134,6 +139,8 @@ compare() {
         | ($all | map(select(.ok != true)) | length) as $refused
         | ([$files[] | .rounds[] | (.rows | map([.lo, .hi]))] | map(. == $want) | all) as $buckets_ok
         | ([$files[] | .rounds[] | (.rows | map(.split_cap))] | unique | length) as $split_variants
+        | ([$files[] | .rounds[] | select(.round == "first") | .rows[] | select(.ok == true)
+            | select(.witness_digest != .digest or ((.smoke_order_digest // .digest) != .digest))] | length) as $witness_bad
         | ($want | map(. as [$lo, $hi]
             | [$all[] | select(.ok == true and .lo == $lo and .hi == $hi)] as $r
             | { lo: $lo, hi: $hi,
@@ -149,14 +156,17 @@ compare() {
                 launch: ($r | map(.launch_sha256) | unique),
                 head_sites: ($r | map(.head_sites) | unique) })) as $rows
         | { alien: $alien, rounds_ok: $rounds_ok, refused: $refused, buckets_ok: $buckets_ok,
-            split_variants: $split_variants, procs: ($files | length), rows: $rows }' $files 2>&1) \
+            split_variants: $split_variants, witness_bad: $witness_bad, procs: ($files | length), rows: $rows }' $files 2>&1) \
         || { bad "$mode cap $cap: unreadable result files: $cell"; continue; }
       alien=$(jq -r .alien <<<"$cell"); rounds_ok=$(jq -r .rounds_ok <<<"$cell")
       refused=$(jq -r .refused <<<"$cell"); buckets_ok=$(jq -r .buckets_ok <<<"$cell")
-      variants=$(jq -r .split_variants <<<"$cell")
+      variants=$(jq -r .split_variants <<<"$cell"); witness_bad=$(jq -r .witness_bad <<<"$cell")
       [ "$alien" = 0 ] || bad "$mode cap $cap: $alien file(s) of another mode, cap or codec"
       [ "$rounds_ok" = true ] || bad "$mode cap $cap: a process lacks one of the rounds first, reset_reprepare, reallocated"
       [ "$refused" = 0 ] || bad "$mode cap $cap: $refused row observation(s) refused or failed"
+      if [ "$WITNESS" = 1 ] && [ "$witness_bad" != 0 ]; then
+        bad "$mode cap $cap: $witness_bad first-round row(s) whose digest is not the one the real owned host's refused attach names (witness)"
+      fi
       [ "$buckets_ok" = true ] || bad "$mode cap $cap: a round does not hold exactly the buckets $want"
       [ "$variants" = 1 ] || bad "$mode cap $cap: the per-visit split caps differ between rounds or processes"
       nr=$(jq -r '.rows | length' <<<"$cell")

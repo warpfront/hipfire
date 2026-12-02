@@ -33,7 +33,7 @@ mk() {
             symbols_sha256: ("a" * 64), launch_sha256: ("b" * 64) };
       { schema: "b3-inventory-v1", mode: $mode, codec: "q8", cap: $cap, proc: $proc, head: "test",
         rounds: ["first", "reset_reprepare", "reallocated"] | map({round: ., k_plane0_base: "0x1", rows: [$b[] | row(.[0]; .[1])]}) }
-    ' | jq "$mut"
+    ' | jq '.rounds[0].rows |= map(. + {witness_digest: .digest, witness_note: "declined BucketSticky"})' | jq "$mut"
 }
 
 fixture() { # dir [procs] : the complete inventory of two caps in both modes
@@ -90,6 +90,18 @@ fixture $T/shape
 mk fused 2053 1 '.rounds[].rows[] |= (.nodes = 1120 | .internal = 1119)' > $T/shape/b3-fused-c2053-p1.json
 out=$(run_compare $T/shape); rc=$?
 [ $rc = 1 ] && echo "$out" | grep -q "fused cap 2053 bucket 1..128: the program is not 1072 nodes" && ok "a wrong node count is refused" || { no "wrong shape (rc $rc)"; echo "$out"; }
+
+# 7b. the witness: the real owned host's refused attach must name the captured digest in every first-round row.
+fixture $T/witness
+mk split 2053 2 '.rounds[0].rows[1].witness_digest = ("e" * 64)' > $T/witness/b3-split-c2053-p2.json
+out=$(run_compare $T/witness); rc=$?
+[ $rc = 1 ] && echo "$out" | grep -q "split cap 2053: 1 first-round row(s) whose digest is not the one the real owned host" && ok "a witness that disagrees is refused" || { no "witness mismatch (rc $rc)"; echo "$out"; }
+mk split 2053 2 '.rounds[0].rows[0].smoke_order_digest = ("e" * 64)' > $T/witness/b3-split-c2053-p2.json
+out=$(run_compare $T/witness); rc=$?
+[ $rc = 1 ] && echo "$out" | grep -q "split cap 2053: 1 first-round row(s)" && ok "a smoke-order digest that differs is refused" || { no "smoke order mismatch (rc $rc)"; echo "$out"; }
+mk split 2053 2 '.rounds[0].rows[1].witness_digest = null' > $T/witness/b3-split-c2053-p2.json
+out=$(run_compare $T/witness --no-witness); rc=$?
+[ $rc = 0 ] && ok "--no-witness accepts a capture with no witness digest (a pinned profile attaches)" || { no "no-witness (rc $rc)"; echo "$out"; }
 
 # 8. list: one entry per distinct digest with the record's sha256, refused on an incomplete inventory.
 sha=$(printf 'record' | sha256sum | cut -d' ' -f1)

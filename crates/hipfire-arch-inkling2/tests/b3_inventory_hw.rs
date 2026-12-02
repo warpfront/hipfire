@@ -35,13 +35,13 @@ use hipfire_arch_inkling2::arch_model::Inkling2State;
 use hipfire_arch_inkling2::config::Inkling2Config;
 use hipfire_arch_inkling2::decode_replay::pm4_dev_opt_in;
 use hipfire_arch_inkling2::decode_serve::{
-    install_owned_policy, owned_glue::capture_gfx1201_profiles, owned_registry_prelude,
+    install_owned_policy, owned_glue::capture_gfx1201_profiles, owned_registry_prelude, owned_stats,
 };
 use hipfire_arch_inkling2::gpu::upload;
 use hipfire_arch_inkling2::weights::Inkling2Weights;
 use hipfire_arch_inkling2::{
-    ensure_decode_arena, forward_plain_ar_gpu, release_decode_graph, Inkling2Bundle,
-    Inkling2KvCodec, OwnedDecodePolicy,
+    ensure_decode_arena, forward_decode_gpu, forward_plain_ar_gpu, forward_prefill_gpu,
+    release_decode_graph, Inkling2Bundle, Inkling2KvCodec, OwnedDecodePolicy, PrefillLogits,
 };
 use hipfire_runtime::arch_model::ArchModel;
 use hipfire_runtime::hfq::HfqFile;
@@ -104,6 +104,71 @@ fn warm(b: &mut Inkling2Bundle, gpu: &mut Gpu) {
     assert!(!logits.is_empty());
 }
 
+/// The digest the real owned host names for the bucket that starts at key count `lo`: a served run to the first
+/// token of that bucket under the owned gfx1201 policy (the first token after the prefix is the retained-PM4
+/// warm token, the next one is the owned host's prepare), read from the refusal of its attach. The profile of a
+/// bucket is unpinned while it is inventoried, so the attach is refused and nothing is lowered or submitted;
+/// when a pin makes it attach, there is no digest to read (`None`, the note says so). Bucket one follows the
+/// W10 smoke (prefix 122, warm token at 122, prepare at 123), the others warm at `lo - 2` and prepare at
+/// `lo - 1`.
+fn witness(
+    b: &mut Inkling2Bundle,
+    gpu: &mut Gpu,
+    lo: usize,
+    smoke_order: bool,
+) -> (Option<String>, String) {
+    let (prefix, step) = if lo == 1 {
+        (122, 123)
+    } else {
+        (lo - 2, lo - 1)
+    };
+    // `smoke_order` (bucket one only): the whole order of the W10 smoke, 12 tokens from 122 through the stock
+    // eager decode, the incumbent PM4 arm and the owned arm, so a digest that depends on what ran before it
+    // shows up as a difference from the plain witness.
+    let last = if smoke_order { prefix + 11 } else { step };
+    let toks = tokens(last + 1);
+    if smoke_order {
+        assert!(release_decode_graph(b, gpu), "release proves retirement");
+        reset(b, gpu);
+        forward_prefill_gpu(b, gpu, &toks[..prefix], 0, PrefillLogits::None).expect("prefix");
+        for p in prefix..=last {
+            forward_decode_gpu(b, gpu, toks[p], p).expect("eager token");
+        }
+        assert!(release_decode_graph(b, gpu), "release proves retirement");
+        reset(b, gpu);
+        forward_prefill_gpu(b, gpu, &toks[..prefix], 0, PrefillLogits::None).expect("prefix");
+        install_owned_policy(b, OwnedDecodePolicy::Incumbent).expect("policy");
+        let mut logits = Vec::new();
+        for p in prefix..=last {
+            forward_plain_ar_gpu(b, gpu, toks[p], p, &mut logits).expect("incumbent token");
+        }
+    }
+    assert!(release_decode_graph(b, gpu), "release proves retirement");
+    reset(b, gpu);
+    ensure_decode_arena(gpu, b).expect("decode arena");
+    if prefix > 0 {
+        forward_prefill_gpu(b, gpu, &toks[..prefix], 0, PrefillLogits::None).expect("prefix");
+    }
+    install_owned_policy(b, OwnedDecodePolicy::TryQualifiedGfx1201).expect("policy");
+    let mut logits = Vec::new();
+    for p in prefix..=last {
+        forward_plain_ar_gpu(b, gpu, toks[p], p, &mut logits)
+            .unwrap_or_else(|e| panic!("witness token at {p}: {e}"));
+    }
+    let s = owned_stats(b).expect("owned stats");
+    match s.first_decline {
+        Some((scope, reason, _)) => {
+            let text = format!("{reason:?}");
+            let digest = text.split("[mixed profile ").nth(1).and_then(|r| {
+                let d: String = r.chars().take_while(|c| c.is_ascii_hexdigit()).collect();
+                (d.len() == 64).then_some(d)
+            });
+            (digest, format!("declined {scope:?}"))
+        }
+        None => (None, "no decline: the attach was admitted".into()),
+    }
+}
+
 fn round(name: &str, b: &mut Inkling2Bundle, gpu: &mut Gpu) -> (Value, usize) {
     warm(b, gpu);
     let k0 = b.gpu_state.as_ref().expect("state").k_cache[0][0]
@@ -144,6 +209,28 @@ fn round(name: &str, b: &mut Inkling2Bundle, gpu: &mut Gpu) -> (Value, usize) {
             }
         })
         .collect();
+    let mut rows = rows;
+    if name == "first" {
+        // The same buckets through the real owned host: the digest its refused attach names.
+        for row in rows.iter_mut().filter(|r| r["ok"] == true) {
+            let lo = row["lo"].as_u64().expect("lo") as usize;
+            let (digest, note) = witness(b, gpu, lo, false);
+            println!("B3-WITNESS bucket {lo} digest {digest:?} {note}");
+            if digest.is_some() && digest.as_deref() != row["digest"].as_str() {
+                bad += 1;
+            }
+            row["witness_digest"] = json!(digest);
+            row["witness_note"] = json!(note);
+            if lo == 1 {
+                let (digest, note) = witness(b, gpu, lo, true);
+                println!("B3-WITNESS-SMOKE-ORDER bucket {lo} digest {digest:?} {note}");
+                if digest.is_some() && digest.as_deref() != row["digest"].as_str() {
+                    bad += 1;
+                }
+                row["smoke_order_digest"] = json!(digest);
+            }
+        }
+    }
     (
         json!({ "round": name, "k_plane0_base": format!("{k0:#x}"), "rows": rows }),
         bad,
