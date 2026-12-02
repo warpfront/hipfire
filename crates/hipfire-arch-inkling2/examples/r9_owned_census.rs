@@ -635,6 +635,19 @@ fn plan_report(program: &KernelProgram) -> Result<Value, String> {
         Ok(d) => json!({"digest": d}),
         Err(e) => json!({"error": e}),
     };
+    // The plan the exact-gfx1201 owned host serves: the comparator (= the attached plan where the attach holds)
+    // with the head obligation applied by the product function the host's admission uses.
+    let served = {
+        use hipfire_arch_inkling2::railgun_decode::{
+            apply_head_obligation, check_head_obligation, served_plan_census,
+        };
+        let mut p = tier.clone();
+        let sites = apply_head_obligation(program, &mut p);
+        let c = served_plan_census(&p);
+        json!({"head_sites": sites, "check": check_head_obligation(program, &p).map(|_| true),
+               "internal": c.internal, "empty": c.empty_positions.len(),
+               "inter_node": c.inter_node, "system_positions": c.system_positions, "other": c.other})
+    };
     Ok(json!({
         "attach": match &attach { Ok(a) => json!({"ok": true, "rows": a.rows, "domain_resources": a.domain_resources}),
                                   Err(e) => json!({"ok": false, "error": e}) },
@@ -643,6 +656,7 @@ fn plan_report(program: &KernelProgram) -> Result<Value, String> {
         "attached_equals_comparator": same,
         "bindings": disjoint,
         "mixed_profile": mixed_digest,
+        "served_with_head_obligation": served,
         "as_is_product_table": boundary_census(&asis_plan),
         "strict": boundary_census(&strict),
         "redline": {"waits": rw, "inter_node": ri, "system": rs, "gaps": redline_gaps.len(), "gap_positions": redline_gaps},
