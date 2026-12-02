@@ -126,17 +126,9 @@ fn the_arch_variants_differ_exactly_where_the_body_selects() {
 const REGISTRY_GAP: &[(&str, &[&str])] = &[
     (
         "gfx1201",
-        &[
-            "copy_rows_strided_f32",
-            "inkling2_attention_fa2_pos",
-            "inkling2_embed",
-            "inkling2_fuse",
-            "inkling2_fuse_post",
-            "inkling2_fuse_row",
-            "inkling2_hilo_gemm",
-            "logit_softcap_f32",
-            "moe_grouped_qt44_a8_sym_m1",
-        ],
+        // The frozen stock body still names the incumbent mix and hi/lo r1 modules, which the owned R9700
+        // program replaces (the PM mix twins and the flat hi/lo object).
+        &["inkling2_fuse", "inkling2_hilo_gemm"],
     ),
     ("gfx1100", &[]),
     (
@@ -192,6 +184,16 @@ fn the_registry_gap_of_each_program_is_exactly_the_known_modules() {
     }
     for id in OWNED_HALO_PROGRAMS.map(|(id, ..)| id) {
         let missing = unregistered(owned_program(id), "gfx1151");
+        if !missing.is_empty() {
+            wrong.push(format!("{id}: unregistered {missing:?}"));
+        }
+    }
+    for id in OWNED_R9_PROGRAMS
+        .map(|(id, ..)| id)
+        .into_iter()
+        .chain(OWNED_R9_FUSED_PROGRAMS.map(|(id, ..)| id))
+    {
+        let missing = unregistered(owned_program(id), "gfx1201");
         if !missing.is_empty() {
             wrong.push(format!("{id}: unregistered {missing:?}"));
         }
@@ -528,5 +530,207 @@ fn the_owned_gfx1151_programs_are_the_stock_body_with_every_open_family_closed()
             .filter(|x| !DROPPED.contains(&x.0.as_str()))
             .count();
         assert_eq!(kept, expect_kept, "{id}: incumbent nodes kept");
+    }
+}
+
+/// The R9700 (exact gfx1201) owned whole-step programs: `(id, distinct hipcc nodes, listed launches per
+/// step, launches per token of the whole owned program)`. The listed nodes are the hipcc/JIT ones only; the
+/// 169 mix launches (121 + 48) are pinned PM twin objects and not corpus nodes. The closed census
+/// (`CENSUS.md` section 4, the route row as the owned top-k + producer pair): F16 855 listed + 169 = 1,024;
+/// Q8 951 listed (F16 plus the 96 KV-write launches) + 169 = 1,120.
+const OWNED_R9_PROGRAMS: [(&str, usize, usize, usize); 2] = [
+    ("inkling2-owned-decode-f16-gfx1201", 22, 855, 1024),
+    ("inkling2-owned-decode-q8-gfx1201", 24, 951, 1120),
+];
+const OWNED_R9_PM_LAUNCHES: usize = 169;
+
+/// The lab route-row A/B programs of gfx1201: `(id, the owned program it derives from, distinct hipcc nodes,
+/// listed launches per step, launches per token)`. Each is its owned list with the route-row pair (48 each)
+/// replaced by the guarded fused node (48): F16 976 and Q8 1,072 launches per token.
+const OWNED_R9_FUSED_PROGRAMS: [(&str, &str, usize, usize, usize); 2] = [
+    (
+        "inkling2-owned-decode-f16-fused-gfx1201",
+        "inkling2-owned-decode-f16-gfx1201",
+        21,
+        807,
+        976,
+    ),
+    (
+        "inkling2-owned-decode-q8-fused-gfx1201",
+        "inkling2-owned-decode-q8-gfx1201",
+        23,
+        903,
+        1072,
+    ),
+];
+
+#[test]
+fn the_owned_gfx1201_programs_are_the_stock_body_with_every_open_family_closed() {
+    // Incumbent nodes of the stock gfx1201 body that are open (Unknown) or merged into a closure object, or
+    // are the hipcc mix the pinned twins replace.
+    const DROPPED: [&str; 8] = [
+        "inkling2_fz_mix_norm_rot_split_f32",
+        "inkling2_fz_mix_norm_rot_f32",
+        "inkling2_fz_gemv_mq4v2_segs",
+        "inkling2_gemm_hilo_f32_r1",
+        "inkling2_control_up_blend_hilo",
+        "inkling2_fz_route_row_f32",
+        "inkling2_attn_fa2_partial_pos_gfx1201",
+        "inkling2_fz_attn_post_decode_f32",
+    ];
+    // `(symbol, module, launches)` of each closure object; the partial differs per KV codec.
+    const CLOSED: [(&str, &str, usize); 7] = [
+        (
+            "inkling2_fz_gemv_mq4v2_segs_flat",
+            "inkling2_fuse_row_segs_flat_gfx12",
+            48,
+        ),
+        (
+            "inkling2_gemm_hilo_f32_r1_flat_gfx12",
+            "inkling2_hilo_gemm_flat_gfx12",
+            104,
+        ),
+        (
+            "inkling2_control_up_blend_hilo_flat_gfx12",
+            "inkling2_hilo_gemm_flat_gfx12",
+            48,
+        ),
+        (
+            "inkling2_fz_attn_post_decode_f32_own_gfx11",
+            "inkling2_fuse_post_own_gfx11",
+            48,
+        ),
+        (
+            "inkling2_fz_route_topk_own_gfx11",
+            "inkling2_fuse_row_route_own_gfx11",
+            48,
+        ),
+        (
+            "inkling2_fz_route_prod_own_gfx11",
+            "inkling2_fuse_row_route_own_gfx11",
+            48,
+        ),
+        (
+            "moe_grouped_qt44_a8_sym_m1_gu",
+            "moe_grouped_qt44_a8_sym_m1",
+            48,
+        ),
+    ];
+    let incumbent = nodes(program("gfx1201"));
+    for (id, distinct, listed, per_token) in OWNED_R9_PROGRAMS {
+        let q8 = id.contains("-q8-");
+        let p = owned_program(id);
+        assert_eq!(p.arch, "gfx1201", "{id}");
+        let n = nodes(p);
+        assert_eq!(n.len(), distinct, "{id} distinct nodes");
+        assert_eq!(
+            n.iter().map(|x| x.2).sum::<usize>(),
+            listed,
+            "{id} listed launches"
+        );
+        assert_eq!(
+            listed + OWNED_R9_PM_LAUNCHES,
+            per_token,
+            "{id} per-token launches"
+        );
+        let mut inv = inventory().unwrap();
+        inv.add_program_nodes(p.id, "gfx1201", p.jsonl).unwrap();
+        assert_eq!(inv.sequence_sets[0].nodes.len(), distinct, "{id}");
+        let by: BTreeMap<&str, (&str, usize)> = n
+            .iter()
+            .map(|(s, m, c)| (s.as_str(), (m.as_str(), *c)))
+            .collect();
+        for s in DROPPED {
+            assert!(!by.contains_key(s), "{id}: {s} is closed");
+        }
+        for (s, m, c) in CLOSED {
+            assert_eq!(by[s], (m, c), "{id}: {s}");
+        }
+        let (partial, module) = if q8 {
+            (
+                "inkling2_attn_fa2_partial_pos_flat_gfx1201_q8",
+                "inkling2_attention_fa2_pos_flat_gfx1201_q8",
+            )
+        } else {
+            (
+                "inkling2_attn_fa2_partial_pos_flat_gfx1201",
+                "inkling2_attention_fa2_pos_flat_gfx1201",
+            )
+        };
+        assert_eq!(by[partial], (module, 48), "{id}");
+        assert_eq!(
+            by.contains_key("kv_cache_write_q8_0_ring"),
+            q8,
+            "{id}: Q8 writers"
+        );
+        if q8 {
+            assert_eq!(
+                by["kv_cache_write_q8_0_ring"],
+                ("kv_cache_write_q8_0_ring", 80)
+            );
+            assert_eq!(by["kv_cache_write_q8_0"], ("kv_cache_write_q8_0", 16));
+        }
+        // Every other node is the incumbent's, unchanged.
+        let kept = n.iter().filter(|x| incumbent.contains(x)).count();
+        let expect_kept = incumbent
+            .iter()
+            .filter(|x| !DROPPED.contains(&x.0.as_str()))
+            .count();
+        assert_eq!(kept, expect_kept, "{id}: incumbent nodes kept");
+    }
+}
+
+#[test]
+fn the_fused_owned_gfx1201_programs_are_the_owned_lists_with_the_route_pair_fused() {
+    const PAIR: [&str; 2] = [
+        "inkling2_fz_route_topk_own_gfx11",
+        "inkling2_fz_route_prod_own_gfx11",
+    ];
+    const FUSED: &str = "inkling2_fz_route_row_f32_own_gfx11";
+    for (id, base, distinct, listed, per_token) in OWNED_R9_FUSED_PROGRAMS {
+        let p = owned_program(id);
+        assert_eq!(p.arch, "gfx1201", "{id}");
+        let n = nodes(p);
+        assert_eq!(n.len(), distinct, "{id} distinct nodes");
+        assert_eq!(
+            n.iter().map(|x| x.2).sum::<usize>(),
+            listed,
+            "{id} listed launches"
+        );
+        assert_eq!(
+            listed + OWNED_R9_PM_LAUNCHES,
+            per_token,
+            "{id} per-token launches"
+        );
+        let mut inv = inventory().unwrap();
+        inv.add_program_nodes(p.id, "gfx1201", p.jsonl).unwrap();
+        assert_eq!(inv.sequence_sets[0].nodes.len(), distinct, "{id}");
+        // The fused node, and nothing of the pair.
+        let fused: Vec<_> = n.iter().filter(|x| x.0 == FUSED).collect();
+        assert_eq!(
+            fused,
+            [&(
+                FUSED.to_owned(),
+                "inkling2_fuse_row_route_fused_own".to_owned(),
+                48
+            )],
+            "{id}"
+        );
+        assert!(n.iter().all(|x| !PAIR.contains(&x.0.as_str())), "{id}");
+        // Every other node, count and the launch order is the owned list's.
+        let strip = |v: Vec<(String, String, usize)>, drop: &[&str]| {
+            v.into_iter()
+                .filter(|x| !drop.contains(&x.0.as_str()))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            strip(n.clone(), &[FUSED]),
+            strip(nodes(owned_program(base)), &PAIR),
+            "{id}: nodes other than the route row are {base}'s"
+        );
+        // The fused row takes the pair's place in the first-launch order.
+        let at = |v: &[(String, String, usize)], s: &str| v.iter().position(|x| x.0 == s);
+        let base_nodes = nodes(owned_program(base));
+        assert_eq!(at(&n, FUSED), at(&base_nodes, PAIR[0]), "{id}: position");
     }
 }

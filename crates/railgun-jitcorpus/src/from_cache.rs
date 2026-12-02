@@ -151,6 +151,30 @@ pub const EMBEDDED_PROGRAMS: &[EmbeddedProgram] = &[
         arch: "gfx1151",
         jsonl: include_str!("../programs/inkling2-owned-decode-q8-gfx1151.jsonl"),
     },
+    // The R9700 (exact gfx1201) owned whole-step programs: the frozen body with every open family replaced
+    // by its closure object (hipcc/JIT nodes only; the mix twins are pinned objects and are not listed).
+    // F16 KV and Q8_0 KV, and the lab route-row A/B lists with the guarded fused node in place of the pair
+    // (`HIPFIRE_LAB_INKLING2_ROUTE_ROW_FUSED=1`).
+    EmbeddedProgram {
+        id: "inkling2-owned-decode-f16-gfx1201",
+        arch: "gfx1201",
+        jsonl: include_str!("../programs/inkling2-owned-decode-f16-gfx1201.jsonl"),
+    },
+    EmbeddedProgram {
+        id: "inkling2-owned-decode-q8-gfx1201",
+        arch: "gfx1201",
+        jsonl: include_str!("../programs/inkling2-owned-decode-q8-gfx1201.jsonl"),
+    },
+    EmbeddedProgram {
+        id: "inkling2-owned-decode-f16-fused-gfx1201",
+        arch: "gfx1201",
+        jsonl: include_str!("../programs/inkling2-owned-decode-f16-fused-gfx1201.jsonl"),
+    },
+    EmbeddedProgram {
+        id: "inkling2-owned-decode-q8-fused-gfx1201",
+        arch: "gfx1201",
+        jsonl: include_str!("../programs/inkling2-owned-decode-q8-fused-gfx1201.jsonl"),
+    },
 ];
 
 pub struct FromCacheOptions {

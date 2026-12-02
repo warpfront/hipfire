@@ -6579,6 +6579,123 @@ pub fn entries(arch: &str, extra_flags: &str) -> Result<Vec<KernelEntry>, Regist
             crate::inkling2_attention::INKLING2_ATTN_FA2_POS_FLAT_GFX1201_Q8_HIP_SRC,
             ["inkling2_attn_fa2_partial_pos_flat_gfx1201_q8"]
         );
+        // R9700 (gfx1201) owned whole-step program (`inkling2-owned-decode-{f16,q8}-gfx1201`): the Inkling-2-Mini
+        // body modules the closed program keeps and its closure objects (flat hi/lo, flat segs, own post, route
+        // pair and the lab fused row, the stock device-position merge, the Q8 KV ring writer). Each row is the
+        // module/source const the launcher passes to `ensure_kernel`; symbols are the kernels the program
+        // launches from it.
+        add!(
+            "inkling2_embed",
+            crate::inkling2_embed::INKLING2_EMBED_HIP_SRC,
+            ["inkling2_embed_qt44_rows"]
+        );
+        add!(
+            "copy_rows_strided_f32",
+            kernels::COPY_ROWS_STRIDED_F32_SRC,
+            ["copy_rows_strided_f32"]
+        );
+        add!(
+            "inkling2_fuse_post",
+            crate::inkling2_fuse_post::INKLING2_FUSE_POST_HIP_SRC,
+            [
+                "inkling2_fz_attn_post_f32",
+                "inkling2_fz_attn_post_decode_f32",
+                "inkling2_fz_gate_rot_f32",
+                "inkling2_fz_conv_res_f32",
+                "inkling2_fz_conv_state4_f32"
+            ]
+        );
+        add!(
+            "inkling2_fuse_row",
+            crate::inkling2_fuse_row::INKLING2_FUSE_ROW_HIP_SRC,
+            [
+                "gemv_mq4g256v2_multirow_r2_lanes",
+                "inkling2_fz_gemv_mq4v2_segs",
+                "inkling2_fz_gemv_conv_res",
+                "inkling2_fz_route_row_f32"
+            ]
+        );
+        add!(
+            "inkling2_attention_fa2_pos",
+            crate::inkling2_attention::INKLING2_ATTN_FA2_POS_HIP_SRC,
+            [
+                "inkling2_attn_fa2_partial_pos_gfx1201",
+                "inkling2_attn_fa2_merge_pos_gfx1201"
+            ]
+        );
+        add!(
+            "logit_softcap_f32",
+            kernels::LOGIT_SOFTCAP_SRC,
+            ["logit_softcap_f32"]
+        );
+        add!(
+            "kv_cache_write_q8_0_ring",
+            kernels::KV_CACHE_WRITE_Q8_0_SRC,
+            ["kv_cache_write_q8_0_ring"]
+        );
+        add!(
+            "moe_grouped_qt44_a8_sym_m1",
+            crate::moe_grouped_qt44_iu4::expert_m1::SRC,
+            [
+                "moe_grouped_qt44_a8_sym_m1_gu",
+                "moe_grouped_qt44_a8_sym_m1_down",
+                "moe_grouped_qt44_a8_sym_m1_gu_p1",
+                "moe_grouped_qt44_a8_sym_m1_gu_p2",
+                "moe_grouped_qt44_a8_sym_m1_gu_p3",
+                "moe_grouped_qt44_a8_sym_m1_gu_p4",
+                "moe_grouped_qt44_a8_sym_m1_gu_p5",
+                "moe_grouped_qt44_a8_sym_m1_gu_p6",
+                "moe_grouped_qt44_a8_sym_m1_gu_p7",
+                "moe_grouped_qt44_a8_sym_m1_down_p1",
+                "moe_grouped_qt44_a8_sym_m1_down_p2",
+                "moe_grouped_qt44_a8_sym_m1_down_p3",
+                "moe_grouped_qt44_a8_sym_m1_down_p4",
+                "moe_grouped_qt44_a8_sym_m1_down_p5",
+                "moe_grouped_qt44_a8_sym_m1_down_p6",
+                "moe_grouped_qt44_a8_sym_m1_down_p7"
+            ]
+        );
+        add!(
+            "inkling2_hilo_gemm_flat_gfx12",
+            crate::inkling2_hilo::INKLING2_HILO_FLAT_GFX12_HIP_SRC,
+            [
+                "inkling2_gemm_hilo_f32",
+                "inkling2_gemm_hilo_f32_n32",
+                "inkling2_gemm_hilo_f32_r1",
+                "inkling2_control_up_blend_hilo",
+                "inkling2_gemm_hilo_f32_r1_flat_gfx12",
+                "inkling2_control_up_blend_hilo_flat_gfx12"
+            ]
+        );
+        add!(
+            "inkling2_fuse_row_segs_flat_gfx12",
+            crate::inkling2_fuse_row::INKLING2_FUSE_ROW_SEGS_FLAT_GFX12_HIP_SRC,
+            [
+                "gemv_mq4g256v2_multirow_r2_lanes",
+                "inkling2_fz_gemv_mq4v2_segs",
+                "inkling2_fz_gemv_conv_res",
+                "inkling2_fz_route_row_f32",
+                "inkling2_fz_gemv_mq4v2_segs_flat"
+            ]
+        );
+        add!(
+            "inkling2_fuse_post_own_gfx11",
+            crate::inkling2_fuse_post::INKLING2_FUSE_POST_OWN_HIP_SRC,
+            ["inkling2_fz_attn_post_decode_f32_own_gfx11"]
+        );
+        add!(
+            "inkling2_fuse_row_route_own_gfx11",
+            crate::inkling2_fuse_row::INKLING2_FUSE_ROW_ROUTE_OWN_GFX11_HIP_SRC,
+            [
+                "inkling2_fz_route_topk_own_gfx11",
+                "inkling2_fz_route_prod_own_gfx11"
+            ]
+        );
+        add!(
+            "inkling2_fuse_row_route_fused_own",
+            crate::inkling2_fuse_row::INKLING2_FUSE_ROW_ROUTE_FUSED_OWN_HIP_SRC,
+            ["inkling2_fz_route_row_f32_own_gfx11"]
+        );
     }
     // MQ4V2 weight-reuse batch-tile modules (`mqv2_prefill_batch_tile`): under
     // the gfx1100/gfx1151 batch >= 64 IU4/A8/Q8_1 MMQ guard they are reached
@@ -12886,6 +13003,35 @@ mod tests {
                 "{module} must not be a P0 module"
             );
         }
+        // R9700 owned decode corpus programs (`inkling2-owned-decode-{f16,q8}-gfx1201`): the body modules the
+        // closed program keeps and its closure objects (exact gfx1201 owned scope only).
+        const R9_OWNED_BODY_ADDED_MODULES: [&str; 13] = [
+            "inkling2_embed",
+            "copy_rows_strided_f32",
+            "inkling2_fuse_post",
+            "inkling2_fuse_row",
+            "inkling2_attention_fa2_pos",
+            "logit_softcap_f32",
+            "kv_cache_write_q8_0_ring",
+            "moe_grouped_qt44_a8_sym_m1",
+            "inkling2_hilo_gemm_flat_gfx12",
+            "inkling2_fuse_row_segs_flat_gfx12",
+            "inkling2_fuse_post_own_gfx11",
+            "inkling2_fuse_row_route_own_gfx11",
+            "inkling2_fuse_row_route_fused_own",
+        ];
+        for module in R9_OWNED_BODY_ADDED_MODULES {
+            assert!(
+                by_name.contains_key(module),
+                "missing R9 owned body module {module}"
+            );
+            assert!(
+                !expected
+                    .lines()
+                    .any(|l| l.split('\t').next() == Some(module)),
+                "{module} must not be a P0 module"
+            );
+        }
         assert_eq!(
             registry.len(),
             count
@@ -12939,7 +13085,8 @@ mod tests {
                 + DSPARK_TOWER_ADDED_MODULES.len()
                 + INK_ROUTER_FUSED_ADDED_MODULES.len()
                 + INK_PF_PRODUCERS_ADDED_MODULES.len()
-                + R9_FA2_FLAT_ADDED_MODULES.len(),
+                + R9_FA2_FLAT_ADDED_MODULES.len()
+                + R9_OWNED_BODY_ADDED_MODULES.len(),
             "unexpected gfx1201 inventory size"
         );
         let default_prefill = by_name
