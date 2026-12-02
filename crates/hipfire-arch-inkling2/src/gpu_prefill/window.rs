@@ -327,7 +327,6 @@ pub(super) fn attn_rows(
             b.push_i32(ring as i32);
             launch(gpu, WIN_SYM, [4, 1, 1], [256, 1, 1], 0, b)?;
         }
-        kv_tags(gs, visit, p + i, 1);
         attn_one_row(
             gpu, cfg, layer, gs, ar, &w.maps[i], i, visit, q, r, sinks, attn_heads,
         )?;

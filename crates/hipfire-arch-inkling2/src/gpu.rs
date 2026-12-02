@@ -129,8 +129,16 @@ pub fn swa_window_len(pos: usize, rows: usize) -> usize {
 /// plus the relative-bias distances, both read from the position tags (the
 /// slot index no longer implies position once the ring wraps). Fails closed
 /// on a tag mismatch (out-of-order write) instead of mis-addressing keys.
+///
+/// `staged_from`: keys at positions `>= staged_from` are the rows of the step
+/// in flight. Their tags are published only after the whole step succeeded
+/// ([`Inkling2GpuState::commit_step_rows`]), so they are not read from `tags`:
+/// each such key carries its own position by construction (the step writes its
+/// rows in order). Every earlier key is checked against the committed tags.
+/// `usize::MAX` = nothing staged.
 pub fn swa_gather_map(
     tags: &[u32],
+    staged_from: usize,
     pos: usize,
     rows: usize,
 ) -> Result<(Vec<i32>, Vec<i32>), String> {
@@ -150,11 +158,13 @@ pub fn swa_gather_map(
     for k in 0..n_kv {
         let key_pos = start + k;
         let slot = swa_slot(key_pos, rows);
-        let tag = tags[slot] as usize;
-        if tag != key_pos {
-            return Err(format!(
-                "inkling2: SWA tag mismatch at slot {slot}: tag {tag} != key_pos {key_pos}"
-            ));
+        if key_pos < staged_from {
+            let tag = tags[slot] as usize;
+            if tag != key_pos {
+                return Err(format!(
+                    "inkling2: SWA tag mismatch at slot {slot}: tag {tag} != key_pos {key_pos}"
+                ));
+            }
         }
         slots.push(slot as i32);
         dists.push((pos - key_pos) as i32);
@@ -1418,6 +1428,9 @@ pub struct Inkling2GpuState {
     /// A request's spec target moves it out for the request and back at its
     /// end.
     pub spec_window: Option<crate::spec_target::verify_window::VerifyWindow>,
+    /// Lab fault seam ([`Self::lab_plant_eager_fault`]): `(pos, visit)`.
+    #[cfg(any(test, feature = "lab"))]
+    planted_eager_fault: Option<(usize, usize)>,
 }
 
 /// Device memory a load keeps free past its KV state: the blocked prefill's
@@ -1831,6 +1844,8 @@ impl Inkling2GpuState {
             verify_open: false,
             decode_health: DecodeHealthLatch::default(),
             spec_window: None,
+            #[cfg(any(test, feature = "lab"))]
+            planted_eager_fault: None,
         })
     }
 
@@ -1893,6 +1908,66 @@ impl Inkling2GpuState {
         self.decode_health.quarantine(reason);
     }
 
+    /// Publish the host cursors of a successful eager step of `n` rows from
+    /// `p`, every visit at once: the trailing `min(n, ring)` rows' position
+    /// tags (slot `pos % ring`), the KV cursor `p + n` and `seq_pos`. The ONE
+    /// publication site of the stock eager decode and prefill: no visit moves a
+    /// tag, cursor or `seq_pos` while the step runs (a failed step leaves them
+    /// as it found them, and latches [`DecodeHealth::NeedsReset`]), exactly as
+    /// [`crate::decode_step::finish_decode_step`] does for the frozen body.
+    pub(crate) fn commit_step_rows(&mut self, p: usize, n: usize) {
+        for v in 0..self.visit_rows.len() {
+            let ring = self.visit_rows[v];
+            for i in n.saturating_sub(ring)..n {
+                let pos = p + i;
+                self.visit_pos_tags[v][pos % ring] = pos as u32;
+            }
+            self.visit_cap[v] = p + n;
+        }
+        self.seq_pos = p + n;
+    }
+
+    /// Lab fault seam (compiled only under `cfg(test)` / the `lab` feature; the
+    /// product build has none): the next eager step (scalar, blocked or
+    /// row-exact; decode or prefill) whose rows cover `pos` fails as visit
+    /// `visit` begins, after the visits before it have written their KV rows and
+    /// conv state. One-shot.
+    #[cfg(any(test, feature = "lab"))]
+    pub fn lab_plant_eager_fault(&mut self, pos: usize, visit: usize) {
+        self.planted_eager_fault = Some((pos, visit));
+    }
+
+    /// Fails with the planted fault if one is armed for this visit of the step
+    /// of `n` rows from `p`.
+    #[cfg(any(test, feature = "lab"))]
+    pub(crate) fn eager_fault_check(
+        &mut self,
+        p: usize,
+        n: usize,
+        visit: usize,
+    ) -> Result<(), String> {
+        match self.planted_eager_fault {
+            Some((pos, v)) if v == visit && (p..p + n).contains(&pos) => {
+                self.planted_eager_fault = None;
+                Err(format!(
+                    "inkling2 eager: planted host fault at pos {pos}, visit {visit}"
+                ))
+            }
+            _ => Ok(()),
+        }
+    }
+
+    #[cfg(not(any(test, feature = "lab")))]
+    #[inline(always)]
+    pub(crate) fn eager_fault_check(
+        &mut self,
+        _p: usize,
+        _n: usize,
+        _visit: usize,
+    ) -> Result<(), String> {
+        Ok(())
+    }
+
     /// A state with no device memory, for CPU tests of the decode gates. Its
     /// tensors are null: it must never reach a HIP call.
     #[cfg(test)]
@@ -1921,6 +1996,7 @@ impl Inkling2GpuState {
             verify_open: false,
             decode_health: DecodeHealthLatch::default(),
             spec_window: None,
+            planted_eager_fault: None,
         }
     }
 
@@ -4093,5 +4169,73 @@ mod decode_health_tests {
         assert_eq!(gs.decode_health(), DecodeHealth::NeedsReset);
         gs.latch_decode_quarantined("join failed");
         assert_eq!(gs.decode_health(), DecodeHealth::Quarantined);
+    }
+}
+
+#[cfg(test)]
+mod commit_step_tests {
+    use super::*;
+
+    /// A device-free state with an SWA ring of 8 rows and a full visit of 32.
+    fn stub() -> Inkling2GpuState {
+        let mut gs = Inkling2GpuState::cpu_stub();
+        gs.visit_rows = vec![8, 32];
+        gs.visit_pos_tags = vec![vec![0; 8], vec![0; 32]];
+        gs.visit_cap = vec![0, 0];
+        gs
+    }
+
+    #[test]
+    fn one_row_step_publishes_tag_cursor_and_seq_pos_together() {
+        let mut gs = stub();
+        for pos in 0..12 {
+            gs.commit_step_rows(pos, 1);
+            assert_eq!(gs.seq_pos, pos + 1);
+            assert_eq!(gs.visit_cap, vec![pos + 1, pos + 1]);
+            assert_eq!(gs.visit_pos_tags[0][pos % 8], pos as u32);
+            assert_eq!(gs.visit_pos_tags[1][pos], pos as u32);
+        }
+    }
+
+    #[test]
+    fn a_block_wider_than_the_ring_keeps_only_the_trailing_rows() {
+        let mut gs = stub();
+        gs.commit_step_rows(0, 20);
+        assert_eq!((gs.seq_pos, gs.visit_cap.clone()), (20, vec![20, 20]));
+        // Ring of 8: rows 12..20 survive, each in slot `pos % 8`.
+        for pos in 12..20 {
+            assert_eq!(gs.visit_pos_tags[0][pos % 8], pos as u32);
+        }
+        // The full visit holds every row.
+        for pos in 0..20 {
+            assert_eq!(gs.visit_pos_tags[1][pos], pos as u32);
+        }
+        // The next block reads true positions through the staged gather map.
+        let (slots, dists) = swa_gather_map(&gs.visit_pos_tags[0], 20, 20, 8).unwrap();
+        assert_eq!(slots.len(), 8);
+        assert_eq!(dists[0], 7);
+    }
+
+    #[test]
+    fn planted_fault_is_one_shot_and_moves_no_cursor() {
+        // The lab seam fails a step before it commits; the cursors stay as the
+        // last committed step left them.
+        let mut gs = stub();
+        gs.commit_step_rows(0, 5);
+        let before = (gs.seq_pos, gs.visit_cap.clone(), gs.visit_pos_tags.clone());
+        let planted = gs.eager_fault_check(5, 1, 3);
+        assert!(planted.is_ok(), "nothing armed");
+        gs.lab_plant_eager_fault(5, 3);
+        // Armed for another visit / another position: no fault.
+        assert!(gs.eager_fault_check(5, 1, 2).is_ok());
+        assert!(gs.eager_fault_check(6, 1, 3).is_ok());
+        // Armed visit and covered position: one fault, then disarmed.
+        let e = gs.eager_fault_check(4, 3, 3).unwrap_err();
+        assert!(e.contains("planted host fault at pos 5, visit 3"), "{e}");
+        assert!(gs.eager_fault_check(4, 3, 3).is_ok(), "one-shot");
+        assert_eq!(
+            (gs.seq_pos, gs.visit_cap.clone(), gs.visit_pos_tags.clone()),
+            before
+        );
     }
 }

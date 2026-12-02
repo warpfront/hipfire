@@ -49,6 +49,7 @@
 
 use crate::arch_model::Inkling2Bundle;
 use crate::config::Inkling2Config;
+use crate::decode_replay::latch_after_stage_failure;
 use crate::gpu::{
     swa_gather_map, swa_slot, Inkling2Controller, Inkling2GpuLayer, Inkling2GpuState,
     Inkling2GpuWeights, Inkling2KvCodec, Inkling2XtsLayer, INKLING2_CONV_WIDTH,
@@ -783,7 +784,10 @@ fn run_visit(
         };
     }
     // No bare `?` below this point: every failure must free tmp/push.
-
+    if let Err(e) = gs.eager_fault_check(pos, 1, visit) {
+        free_all(gpu, tmp);
+        return Err(e);
+    }
     if cfg.conv_kernel != 4 {
         free_all(gpu, tmp);
         return Err(format!(
@@ -1144,8 +1148,9 @@ fn run_visit(
         ));
     }
     let wpos = if swa { swa_slot(pos, rows) } else { pos };
-    gs.visit_pos_tags[visit][wpos] = pos as u32;
-    let (slots, dists) = match swa_gather_map(&gs.visit_pos_tags[visit], pos, rows) {
+    // This row's tag and cursor are published by `drive_body` once the whole
+    // step succeeded, not here; its own key is staged (`staged_from = pos`).
+    let (slots, dists) = match swa_gather_map(&gs.visit_pos_tags[visit], pos, pos, rows) {
         Ok(m) => m,
         Err(e) => {
             free_all(gpu, tmp);
@@ -1243,7 +1248,6 @@ fn run_visit(
             );
         }
     }
-    gs.visit_cap[visit] = pos + 1;
     let attn_heads = step!(at(gpu, &mut tmp, &[eattn], "attn_heads"), "alloc");
     if gs.attn_fa2 {
         // Split-KV FA2 (gfx1201): same q / KV / biased scores / ring slots;
@@ -1630,6 +1634,9 @@ struct Owned {
     prelude_blocks: Vec<GpuTensor>,
     prev_blocks: Vec<GpuTensor>,
     prev_out: Option<GpuTensor>,
+    /// The first visit began: session state (conv, KV rows) may have been
+    /// written in place, so a failure from here on latches the state.
+    touched: bool,
 }
 
 impl Owned {
@@ -1698,6 +1705,14 @@ fn drive(
         trace,
         &mut o,
     );
+    // A failure after the first visit began leaves KV rows and conv state
+    // written in place and the host cursors unmoved: no retry on that prefix
+    // (B0). Join the device, then latch; only a session reset re-admits.
+    if o.touched {
+        if let Err(e) = &r {
+            latch_after_stage_failure(gpu, gs, &format!("eager decode at pos {pos} failed: {e}"));
+        }
+    }
     o.free(gpu);
     r
 }
@@ -1860,6 +1875,8 @@ fn drive_body(
     let emb_freed = hip(gpu.free_tensor(emb), "embed free");
     normed?;
     emb_freed?;
+    // From here a visit may write KV rows and the conv state in place.
+    o.touched = true;
     let mut visit = 0usize;
     // Prelude visits 0..core_start.
     for _ in 0..cfg.loop_cfg.core_start {
@@ -2030,7 +2047,9 @@ fn drive_body(
     };
     let _ = gpu.free_tensor(logits_full);
     free_all(gpu, ftmp);
-    gs.seq_pos = pos + 1;
+    // Publish the cursors only now, after the logits are read back: a failed
+    // step moves none of them (and has latched the state, see `drive`).
+    gs.commit_step_rows(pos, 1);
     Ok(full[..cfg.unpadded_vocab_size].to_vec())
 }
 
@@ -2138,7 +2157,7 @@ mod tests {
         // dist == pos - k exactly as the pre-ring path computed them.
         for pos in [0usize, 1, 7, 512, 1023] {
             let tags = written_tags(SWA_WINDOW_ROWS, pos + 1);
-            let (slots, dists) = swa_gather_map(&tags, pos, SWA_WINDOW_ROWS).unwrap();
+            let (slots, dists) = swa_gather_map(&tags, usize::MAX, pos, SWA_WINDOW_ROWS).unwrap();
             assert_eq!(slots.len(), pos + 1);
             for (k, (&s, &d)) in slots.iter().zip(dists.iter()).enumerate() {
                 assert_eq!(s as usize, k, "pos {pos} slot {k}");
@@ -2151,7 +2170,7 @@ mod tests {
     fn ring_wraps_with_true_positions() {
         // First wrap: pos 1024 evicts key 0; window is keys 1..=1024.
         let tags = written_tags(SWA_WINDOW_ROWS, 1025);
-        let (slots, dists) = swa_gather_map(&tags, 1024, SWA_WINDOW_ROWS).unwrap();
+        let (slots, dists) = swa_gather_map(&tags, usize::MAX, 1024, SWA_WINDOW_ROWS).unwrap();
         assert_eq!(slots.len(), SWA_WINDOW_ROWS);
         assert_eq!(slots[0] as usize, 1);
         assert_eq!(slots[SWA_WINDOW_ROWS - 1] as usize, 0);
@@ -2165,7 +2184,7 @@ mod tests {
         }
         // Deep wrap: pos 2500 holds keys 1477..=2500.
         let tags = written_tags(SWA_WINDOW_ROWS, 2501);
-        let (slots, dists) = swa_gather_map(&tags, 2500, SWA_WINDOW_ROWS).unwrap();
+        let (slots, dists) = swa_gather_map(&tags, usize::MAX, 2500, SWA_WINDOW_ROWS).unwrap();
         assert_eq!(slots.len(), SWA_WINDOW_ROWS);
         assert_eq!(tags[slots[0] as usize], 1477);
         assert_eq!(tags[*slots.last().unwrap() as usize], 2500);
@@ -2191,10 +2210,48 @@ mod tests {
         // Stale tag (skipped write) is an error, never a silent wrong gather.
         let mut tags = written_tags(SWA_WINDOW_ROWS, 1025);
         tags[swa_slot(500, SWA_WINDOW_ROWS)] = 0;
-        assert!(swa_gather_map(&tags, 1024, SWA_WINDOW_ROWS).is_err());
+        assert!(swa_gather_map(&tags, usize::MAX, 1024, SWA_WINDOW_ROWS).is_err());
         // Shape mismatches fail closed too.
-        assert!(swa_gather_map(&tags[..100], 50, SWA_WINDOW_ROWS).is_err());
-        assert!(swa_gather_map(&tags, 50, 0).is_err());
+        assert!(swa_gather_map(&tags[..100], usize::MAX, 50, SWA_WINDOW_ROWS).is_err());
+        assert!(swa_gather_map(&tags, usize::MAX, 50, 0).is_err());
+    }
+
+    #[test]
+    fn staged_rows_are_not_read_from_the_tags() {
+        // A step in flight has published no tag: the gather map over the
+        // committed prefix plus the staged rows equals the map over tags that
+        // already hold those rows (the pre-transactional in-place write).
+        for (p, n) in [
+            (0usize, 1usize),
+            (7, 1),
+            (1023, 1),
+            (1024, 1),
+            (1000, 50),
+            (2500, 1),
+        ] {
+            let committed = written_tags(SWA_WINDOW_ROWS, p);
+            for pos in p..p + n {
+                let staged = swa_gather_map(&committed, p, pos, SWA_WINDOW_ROWS).unwrap();
+                // The old in-place write: every row up to `pos` had stored its tag.
+                let in_place = written_tags(SWA_WINDOW_ROWS, pos + 1);
+                let old = swa_gather_map(&in_place, usize::MAX, pos, SWA_WINDOW_ROWS).unwrap();
+                assert_eq!(staged, old, "p {p} n {n} pos {pos}");
+            }
+        }
+    }
+
+    #[test]
+    fn staging_still_checks_the_committed_keys() {
+        // Only the step's own rows are exempt: a stale tag on a committed key
+        // the window reads is still an error.
+        let mut committed = written_tags(SWA_WINDOW_ROWS, 1500);
+        committed[swa_slot(1200, SWA_WINDOW_ROWS)] = 0;
+        assert!(swa_gather_map(&committed, 1500, 1500, SWA_WINDOW_ROWS).is_err());
+        // The slot the staged row will take holds the evicted key 476: its
+        // tag is not read.
+        let mut committed = written_tags(SWA_WINDOW_ROWS, 1500);
+        committed[swa_slot(1500, SWA_WINDOW_ROWS)] = 0;
+        assert!(swa_gather_map(&committed, 1500, 1500, SWA_WINDOW_ROWS).is_ok());
     }
 
     // View-cut bounds gates (upstream #1192): the reuse pool best-fit may

@@ -38,12 +38,24 @@
 //! re-quantizing), so no early query loses a pre-block key to a later row's
 //! ring write.
 //!
+//! **Cursors.** The KV rows and the conv history are written in place as the
+//! visits run, but the position tags, the per-visit KV cursors and `seq_pos`
+//! are published together, once, after the block succeeded and its head rows
+//! are read back ([`Inkling2GpuState::commit_step_rows`]); the block's own
+//! rows are staged in the gather maps, not read from the tags. A block that
+//! fails after its first visit therefore moves no cursor, joins the device and
+//! latches the state `NeedsReset` (`DecodeHealth`): no retry on a prefix the
+//! failed step may have modified, a session reset re-admits it. The scalar
+//! decode ([`crate::gpu_forward::forward_token_gpu`]) is transactional the same
+//! way, and so is the frozen decode ([`crate::decode_step::finish_decode_step`]).
+//!
 //! **Routes.** Stage 1 executes the F16 dense route and the grouped
 //! weight-only experts; [`PrefillRoutes`] names the activation tier of each
 //! site. Typed-XTS loads on gfx1201, gfx1100 and gfx1151; anything else keeps the scalar loop.
 
 use crate::arch_model::Inkling2Bundle;
 use crate::config::Inkling2Config;
+use crate::decode_replay::latch_after_stage_failure;
 use crate::dspark_body::{TAP_ROW, TAP_VISITS};
 use crate::gpu::{
     swa_gather_map, swa_slot, swa_window_len, Inkling2Controller, Inkling2GpuLayer,
@@ -1257,6 +1269,19 @@ fn prefill_blocks(
         };
         let mut o = Owned::default();
         let r = drive_block(gpu, &ctx, gs, block, &mut o, want, trace.as_deref_mut());
+        // A block that failed after its first visit began leaves KV rows and
+        // conv state written in place and the host cursors at the block's
+        // start: no retry on that prefix (B0). Join the device, then latch;
+        // only a session reset re-admits.
+        if o.touched {
+            if let Err(e) = &r {
+                latch_after_stage_failure(
+                    gpu,
+                    gs,
+                    &format!("eager prefill block at pos {p} ({take} rows) failed: {e}"),
+                );
+            }
+        }
         o.free(gpu);
         if let Some(m) = row_maps {
             m.free(gpu);
@@ -2025,8 +2050,9 @@ fn router_rows(
 // One visit over a block of rows
 // ---------------------------------------------------------------------------
 
-/// State access of a visit: the live state (stock prefill/decode, which stores
-/// tags and cursors as it goes) or the frozen decode body, which only reads it.
+/// State access of a visit: the live state (stock prefill/decode, which writes
+/// KV rows and conv state in place but publishes tags and cursors only after
+/// the whole block succeeded) or the frozen decode body, which only reads it.
 enum Gs<'a> {
     Live(&'a mut Inkling2GpuState),
     Frozen(&'a Inkling2GpuState),
@@ -2552,9 +2578,6 @@ fn visit_body(
             }
         }
     }
-    if one_row && c.frozen.is_none() {
-        kv_tags(gs.live()?, visit, p, 1);
-    }
     // Attention.
     let attn_heads = ar.f32(gpu, n * eattn, "attn_heads")?;
     if let Some(f) = c.frozen {
@@ -2930,8 +2953,9 @@ fn attn_row_exact(
     for i in 0..n {
         let pos = p + i;
         let wpos = if swa { swa_slot(pos, rows) } else { pos };
-        gs.visit_pos_tags[visit][wpos] = pos as u32;
-        let (slots, dists) = swa_gather_map(&gs.visit_pos_tags[visit], pos, rows)?;
+        // Tags and cursors are published once per block (`drive_block`): the
+        // block's own rows `p..` are staged, not read from the tags.
+        let (slots, dists) = swa_gather_map(&gs.visit_pos_tags[visit], p, pos, rows)?;
         let n_kv = slots.len();
         let dist_bytes: Vec<u8> = dists.iter().flat_map(|d| d.to_le_bytes()).collect();
         let dist = hip(gpu.upload_raw(&dist_bytes, &[dist_bytes.len()]), "dist")?;
@@ -3000,7 +3024,6 @@ fn attn_row_exact(
                 )?;
             }
         }
-        gs.visit_cap[visit] = pos + 1;
         let qv = view(ar.get(q), i * eattn, &[nh, hd])?;
         let out = view(ar.get(attn_heads), i * eattn, &[eattn])?;
         if gs.attn_fa2 {
@@ -3066,8 +3089,9 @@ pub(crate) fn check_pre_block_tags(
     Ok(())
 }
 
-/// Commit the staged block to the cache ring and its position tags: only the
-/// trailing `ring` rows survive a block wider than the ring.
+/// Commit the staged block's rows to the cache ring: only the trailing `ring`
+/// rows survive a block wider than the ring. The position tags and cursors
+/// follow once the whole block succeeded (`drive_block`).
 #[allow(clippy::too_many_arguments)]
 fn kv_commit(
     gpu: &mut Gpu,
@@ -3113,7 +3137,6 @@ fn kv_commit(
         0,
         b,
     )?;
-    kv_tags(gs, visit, p, n);
     Ok(())
 }
 
@@ -3150,7 +3173,6 @@ fn kv_commit_q8(
             )?;
         }
     }
-    kv_tags(gs, visit, p, n);
     Ok(())
 }
 
@@ -3166,20 +3188,9 @@ fn upload_pooled_raw(gpu: &mut Gpu, bytes: &[u8], what: &str) -> Result<GpuTenso
     Ok(t)
 }
 
-/// Position tags and cursor of `n` rows from `p` stored in the cache ring of
-/// `visit` (only the trailing `ring` rows survive a block wider than the ring).
-fn kv_tags(gs: &mut Inkling2GpuState, visit: usize, p: usize, n: usize) {
-    let ring = gs.visit_rows[visit];
-    for i in n.saturating_sub(ring)..n {
-        let pos = p + i;
-        gs.visit_pos_tags[visit][swa_slot(pos, ring)] = pos as u32;
-    }
-    gs.visit_cap[visit] = p + n;
-}
-
 /// Blocked attention over the block's F16-staged K/V (`[nkv, n, hd]`): the
 /// causal FA2 prefill over cache (pre-block) + staging (in-block) keys, then
-/// the block's commit to the cache ring and its position tags. The caller
+/// the block's commit to the cache ring. The caller
 /// checked the pre-block tags before staging.
 #[allow(clippy::too_many_arguments)]
 fn attn_blocked(
@@ -3833,6 +3844,9 @@ struct Owned {
     prelude_blocks: Vec<GpuTensor>,
     prev_blocks: Vec<GpuTensor>,
     prev_out: Option<GpuTensor>,
+    /// The first visit began: session state (conv, KV rows) may have been
+    /// written in place, so a failed block latches the state.
+    touched: bool,
 }
 
 impl Owned {
@@ -3869,6 +3883,7 @@ fn step(
     core_i: Option<usize>,
     trace: &mut Option<&mut Vec<Vec<f32>>>,
 ) -> Result<(), String> {
+    gs.eager_fault_check(c.p, c.rows, visit)?;
     let cfg = c.cfg;
     let gw = c.gw;
     let phys = cfg.loop_cfg.layer_phys(visit);
@@ -3982,6 +3997,8 @@ fn drive_block(
     let r = gpu.rmsnorm_batched(&emb, &gw.embed_norm, &tok, n, e, cfg.rms_norm_eps);
     o.x = Some(tok);
     hip(r, "embed norm")?;
+    // From here a visit may write KV rows and the conv state in place.
+    o.touched = true;
     let mut visit = 0usize;
     for _ in 0..cfg.loop_cfg.core_start {
         step(gpu, c, gs, o, visit, None, &mut trace)?;
@@ -4043,7 +4060,10 @@ fn drive_block(
         tap_final(gpu, c, o, head, taps)?;
     }
     let heads = head_rows(gpu, c, o, head)?;
-    gs.seq_pos = c.p + n;
+    // Publish the cursors only now, after the head rows are read back: a failed
+    // block moves none of them (the caller latches the state, see
+    // `prefill_blocks`).
+    gs.commit_step_rows(c.p, n);
     Ok(heads)
 }
 

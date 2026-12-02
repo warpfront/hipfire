@@ -807,20 +807,42 @@ fn scalar_release_on_error_oracle() {
     // Fill the session to the row limit with real tokens (JIT, pool classes,
     // every ring/KV slot written), so the next token passes every SWA visit and
     // fails at the first full-attention visit, mid-body.
-    for pos in 0..MAX_SEQ {
-        let t = plateau_token(pos, bundle.config.unpadded_vocab_size);
-        forward_token_gpu(&mut bundle, &mut gpu, t, pos).expect("fill token");
-    }
+    let fill = |bundle: &mut Inkling2Bundle, gpu: &mut Gpu| {
+        for pos in 0..MAX_SEQ {
+            let t = plateau_token(pos, bundle.config.unpadded_vocab_size);
+            forward_token_gpu(bundle, gpu, t, pos).expect("fill token");
+        }
+    };
+    fill(&mut bundle, &mut gpu);
     let base = pool_snap(&gpu);
     eprintln!("release-on-error: baseline {base:?} uma={uma}");
 
     let mut snaps = Vec::new();
     for i in 0..4 {
+        if i > 0 {
+            // The previous failure latched the state (a failed step leaves
+            // KV rows and conv state written in place): a session reset and a
+            // re-fill re-admit it.
+            bundle
+                .gpu_state
+                .as_mut()
+                .unwrap()
+                .reset_session_state(&mut gpu)
+                .expect("reset between failures");
+            fill(&mut bundle, &mut gpu);
+        }
         let err = forward_token_gpu(&mut bundle, &mut gpu, 12345, MAX_SEQ)
             .expect_err("a token at pos == max_seq must fail");
         assert!(
             err.contains("KV overflow"),
             "failure {i} must be the mid-body full-layer overflow, got `{err}`"
+        );
+        // Latched: the next step is refused at the gate, with the typed reason.
+        let again = forward_token_gpu(&mut bundle, &mut gpu, 12345, MAX_SEQ)
+            .expect_err("a latched state refuses");
+        assert!(
+            again.contains("needs a session reset") && again.contains("KV overflow"),
+            "refusal {i} must be the typed NeedsReset carrying the first failure, got `{again}`"
         );
         let s = pool_snap(&gpu);
         eprintln!("release-on-error: failure {i}: `{err}` {s:?}");

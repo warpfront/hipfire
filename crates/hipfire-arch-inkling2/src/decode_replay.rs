@@ -416,7 +416,7 @@ fn quiesce(gpu: &Gpu) -> Result<(), String> {
 /// A step failed at or after its stage: join the device, then latch the state.
 /// A clean join means no work of this step is still running (`NeedsReset`); a
 /// failed join means the device is unproven (`Quarantined`).
-fn latch_after_stage_failure(gpu: &Gpu, gs: &mut Inkling2GpuState, why: &str) {
+pub(crate) fn latch_after_stage_failure(gpu: &Gpu, gs: &mut Inkling2GpuState, why: &str) {
     match quiesce(gpu) {
         Ok(()) => gs.latch_decode_needs_reset(why),
         Err(e) => gs.latch_decode_quarantined(format!("{why}; join failed: {e}")),

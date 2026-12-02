@@ -89,7 +89,7 @@ fn main() {
         let gs = bundle.gpu_state.as_ref().unwrap();
         let rows = gs.visit_rows[visit];
         let (slots, _dists) =
-            swa_gather_map(&gs.visit_pos_tags[visit], pos, rows).expect("gather map");
+            swa_gather_map(&gs.visit_pos_tags[visit], usize::MAX, pos, rows).expect("gather map");
         let n_kv = slots.len();
         let q = &cap["qc"];
         let bias = &cap["rel_bias"];
