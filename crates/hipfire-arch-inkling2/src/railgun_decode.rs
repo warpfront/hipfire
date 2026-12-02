@@ -963,6 +963,10 @@ pub struct Gfx1201Profile {
     pub head_sites: Vec<usize>,
     pub symbols_sha256: String,
     pub launch_sha256: String,
+    /// One line per node (symbol, object / KD / receipt digests, launch, every effect with its resource
+    /// ordinal and classes) and per boundary (visibility, split, edges): the components the digest covers,
+    /// so two digests can be diffed by component.
+    pub detail: Vec<String>,
 }
 
 /// Lab: the mixed-profile digest of an exact-gfx1201 `program` planned as the attach's candidate: the plan
@@ -1006,6 +1010,49 @@ pub fn gfx1201_profile(program: &KernelProgram) -> Result<Gfx1201Profile, String
         launches.update(format!("{:?} {:?} {}\n", n.grid, n.block, n.dynamic_lds).as_bytes());
     }
     let hex = |d: [u8; 32]| d.iter().map(|b| format!("{b:02x}")).collect::<String>();
+    let mut detail = Vec::with_capacity(program.nodes.len() * 2);
+    for (i, n) in program.nodes.iter().enumerate() {
+        let (a, k, r) = n.kref.as_ref().map_or(("-", "-", "-"), |k| {
+            (
+                k.artifact_sha256.as_str(),
+                k.kd_sha256.as_str(),
+                k.receipt_sha256.as_str(),
+            )
+        });
+        let fx: Vec<String> = n
+            .effects
+            .iter()
+            .map(|e| format!("{}:r{}:{:?}", e.arg_offset, e.resource.0, e.classes))
+            .collect();
+        detail.push(format!(
+            "N {i} {} art={a} kd={k} rcpt={r} grid={:?} blk={:?} lds={} fx=[{}]",
+            n.symbol,
+            n.grid,
+            n.block,
+            n.dynamic_lds,
+            fx.join(" ")
+        ));
+    }
+    for (i, b) in tier.boundaries.iter().enumerate() {
+        let edges: Vec<String> = b
+            .edges
+            .iter()
+            .map(|e| {
+                format!(
+                    "{}>{}:{:?}:r{}",
+                    e.producer, e.consumer, e.hazard, e.resource
+                )
+            })
+            .collect();
+        detail.push(format!(
+            "B {i} wait={} pre={} split={} acq={:?} edges=[{}]",
+            b.visibility.wait_idle,
+            b.visibility.pre_writer,
+            b.split,
+            b.visibility.acquire,
+            edges.join(" ")
+        ));
+    }
     Ok(Gfx1201Profile {
         digest,
         nodes: program.nodes.len(),
@@ -1017,6 +1064,7 @@ pub fn gfx1201_profile(program: &KernelProgram) -> Result<Gfx1201Profile, String
         head_sites: head_obligation_sites(program),
         symbols_sha256: hex(symbols.finalize().into()),
         launch_sha256: hex(launches.finalize().into()),
+        detail,
     })
 }
 

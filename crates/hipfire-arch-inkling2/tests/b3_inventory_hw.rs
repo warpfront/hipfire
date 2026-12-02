@@ -49,6 +49,15 @@ use oracle::{reset, tokens};
 use rdna_compute::Gpu;
 use serde_json::{json, Value};
 
+/// The per-node and per-boundary components of a profile, only when `B3_DETAIL=1` (the repro diff).
+fn detail_value(detail: &[String]) -> Value {
+    if std::env::var("B3_DETAIL").as_deref() == Ok("1") {
+        json!(detail)
+    } else {
+        Value::Null
+    }
+}
+
 fn env_usize(name: &str) -> usize {
     std::env::var(name)
         .unwrap_or_else(|_| panic!("set {name}"))
@@ -200,6 +209,7 @@ fn round(name: &str, b: &mut Inkling2Bundle, gpu: &mut Gpu) -> (Value, usize) {
                     "head_sites": p.profile.head_sites,
                     "symbols_sha256": p.profile.symbols_sha256,
                     "launch_sha256": p.profile.launch_sha256,
+                    "detail": detail_value(&p.profile.detail),
                 })
             }
             Err(e) => {
