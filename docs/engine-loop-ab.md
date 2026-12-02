@@ -260,6 +260,10 @@ still hold it after its bench returned.
 - `target`: the arm an engine arm must match at k>1 (Qwen4: legacy fn-lanes;
   Gemma4, which has no batched route: legacy-noslots). Omitted, no
   throughput/TTFT gate.
+- Each configured arm must contain every workload/k cell. Each cell needs at
+  least one measured sample. Each engine, `ref`, and `target` arm must include
+  the requested keys. Without `--num-prompts`, the judge uses the conversations
+  observed on the engine and `ref` arms.
 - `lane_tau`: a stored engine baseline for the k>1 lane tau gate, as a path
   relative to the route file. Omitted, k>1 tau is report-only. Write it from
   the `--conc` receipts (`runs` ≥ 3) of the accepted build:
@@ -484,12 +488,14 @@ attributable. Such a failure still fails the gate.
 
 Unexercised (`pass-partial`): an abort that did not land, P1, D4 or C0 after
 decode events, D1, D2 or C1 past half its budget, C1 before eight token or
-reasoning events, or a finished request that did not run batched
+reasoning events, or a normally completed request that did not run batched
 (`continuous_batch.executed`). In `"turn"` mode with `expect_engine`, C1's
 eviction check needs a Qwen4 AR or native MTP load that reports exactly four
 record lanes. If C1 stops before event eight, the harness sends no abort and
 does not require a resident cancel log. An aborted C1 still needs that log.
 The P~2 reuse floor applies in every case.
+An uncancelled request with an abnormal finish reason fails the batch gate,
+including on the reference arm.
 
 ### Warm native Qwen4 MTP prefill abort
 
@@ -529,6 +535,8 @@ no-cancel A1's `prefill_tokens`, proving it started with the same warm suffix.
 Both retry and control must reuse the full committed A0 turn, and their
 nonempty token-ID sequences must match exactly. A missing or mis-correlated
 phase witness and lost A0 reuse fail independently.
+All uncancelled requests must finish normally. B0 must commit the same token IDs
+on the abort and control arms.
 
 The receipt stores `batch.native_mtp_prefill` (`ok`, `fails`, `reuse`,
 `checks`, `test`, `control`); it is `null` outside native Qwen4 MTP selection,

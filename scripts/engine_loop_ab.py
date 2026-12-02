@@ -32,6 +32,8 @@ import time
 from pathlib import Path
 
 ARMS = ("legacy", "engine")
+CONC_ARMS = (("legacy", "noslots"), ("engine", "noslots"))
+NORMAL_FINISH = ("stop", "length", "tool_calls")
 # Done-envelope keys that are wall-clock measurements, never compared (at any depth).
 TIMING = re.compile(r"(_ms|_s|tok_s|_us|_ns|wall|time|timings?|elapsed)$")
 # Speculation bookkeeping. Compared exactly unless the route sets "spec_noise": true
@@ -418,6 +420,7 @@ def native_mtp_batch_loaded(loaded):
             and verify.get("drafter") == "mtp" and verify.get("route") == "qwen4_spec"
             and lanes.get("windows") is True and lanes.get("records") is True)
 
+
 def native_mtp_batch_candidate(route, loaded):
     load = route.get("load", {})
     other_drafter = any(route.get(k) or load.get(k) for k in ("draft", "drafter"))
@@ -491,17 +494,22 @@ def native_mtp_prefill_checks(batch_loaded, test, control):
                 r = run.get(name)
                 if not r or r["type"] != "done" or r["done"].get("loop") != "engine":
                     fails.append(f"{label} {name} did not finish on engine")
+                elif r["done"].get("finish_reason") not in NORMAL_FINISH:
+                    fails.append(f"{label} {name} did not finish normally")
                 if name == "B0" and r:
-                    if r["done"].get("finish_reason") not in ("stop", "length", "tool_calls"):
-                        fails.append(f"{label} B0 did not finish normally")
                     b0_ids = toks(r)
                     if not b0_ids or any(type(token) is not int for token in b0_ids):
                         fails.append(f"{label} B0 has no committed token IDs")
-    if test and control and native_mtp_batch_identity(test["loaded"]) != native_mtp_batch_identity(control["loaded"]):
-        fails.append("independent test/control load acks differ")
-    a0, b0 = (toks(test.get("A0")) if test else [], toks(control.get("A0")) if control else [])
-    if not a0 or a0 != b0:
+    if test and control:
+        loads = [native_mtp_batch_identity(run.get("loaded") or {}) for run in (test, control)]
+        if loads[0] != loads[1]:
+            fails.append("independent test/control load acks differ")
+    test_a0, control_a0 = (toks((run or {}).get("A0")) for run in (test, control))
+    if not test_a0 or test_a0 != control_a0:
         fails.append("test/control A0 token ids differ")
+    test_b0, control_b0 = (toks((run or {}).get("B0")) for run in (test, control))
+    if test_b0 and control_b0 and test_b0 != control_b0:
+        fails.append("test/control B0 token ids differ")
 
     abort = test.get("A1_abort") if test else None
     p = abort.get("prefill_progress") if abort else None
@@ -590,6 +598,10 @@ def batch_checks(rows, expect_engine, reuse_mode="turn", ref=None, eos_ids=(), e
                  "D3", "P3", "D3r", "D~3", "D4", "P4", "D4r", "D~4", "C0", "P5", "C1", "P~2",
                  "S0c", "S1c", "S0", "S1"):
         r, aborted = rows[name], name in ("P1", "D1", "D2", "D3", "D4", "C0", "C1")
+        if ref and not aborted:
+            control = ref[name]
+            if control["type"] != "done" or control["done"].get("finish_reason") not in NORMAL_FINISH:
+                fails.append(f"reference {name} did not finish normally")
         if r["type"] != "done":
             fails.append(f"{name} error: {r['done'].get('message')}")
             continue
@@ -597,6 +609,8 @@ def batch_checks(rows, expect_engine, reuse_mode="turn", ref=None, eos_ids=(), e
             fails.append(f"{name} loop {r['done'].get('loop')!r}")
         if aborted and r["done"].get("finish_reason") != "aborted" and not (name == "C1" and c1_finished_early):
             unex.append(f"{name}: the abort did not land (finish_reason {r['done'].get('finish_reason')})")
+        if not aborted and r["done"].get("finish_reason") not in NORMAL_FINISH:
+            fails.append(f"{name} did not finish normally (finish_reason {r['done'].get('finish_reason')!r})")
         if not aborted and not (r["done"].get("continuous_batch") or {}).get("executed"):
             unex.append(f"{name} ran on the singleton route, not batched")
     for name in ("P1", "D4", "C0"):
@@ -721,7 +735,7 @@ MORE_REUSE = {"interleaved": 2, "abort_prefill": 1, "abort_decode": 1}
 
 def toks(r):
     """A result's committed token ids, without their positions."""
-    return [t for t, _ in r.get("ids", [])]
+    return [t for t, _ in (r or {}).get("ids", [])]
 
 
 def miscounted(rows, eos_ids):
@@ -1158,19 +1172,41 @@ def conc_self_test():
             reqs["stateless/4/1/0/0"] = k4
         if mt4:
             reqs["multiturn/4/1/0/1"] = mt4
-        cells = {f"{wl}/{k}": {"out_tok_s": tok_s, "ttft_p50_ms": ttft, "ttft_p99_ms": ttft, "serialized_samples": 0}
+        cells = {f"{wl}/{k}": {"out_tok_s": tok_s, "ttft_p50_ms": ttft, "ttft_p99_ms": ttft,
+                              "samples": 1, "serialized_samples": 0}
                  for wl in ("stateless", "multiturn") for k in (1, 4)}
         return {"loop": loop, "backend": backend, "rc": rc, "cells": cells, "reqs": reqs}
 
     def cj(eng=None, leg=None, batch=None, c=None, expect=True):
+        config = {"k": "1,4", "runs": 1, **({"target": ["legacy", "batch"]} if c is None else c)}
         arms = {"legacy-noslots": leg or conc_arm("legacy", "noslots"),
-                "engine-noslots": eng or conc_arm("engine", "noslots"),
-                # fn-lanes are not row-exact: a legacy arm's own C1 != CN is never gated
-                "legacy-batch": batch or conc_arm("legacy", "batch", tok_s=60.0, ttft=900.0,
-                                                  k4=req("XY", loop="legacy"))}
-        return judge_conc(arms, {"target": ["legacy", "batch"]} if c is None else c, expect)
+                "engine-noslots": eng or conc_arm("engine", "noslots")}
+        if batch is not None or config.get("target") == ["legacy", "batch"]:
+            # The legacy concurrency results need not be row-exact.
+            arms["legacy-batch"] = batch or conc_arm("legacy", "batch", tok_s=60.0, ttft=900.0,
+                                                    k4=req("XY", loop="legacy"))
+        return judge_conc(arms, config, expect)
     good = conc_arm("engine", "noslots", tok_s=61.0, ttft=900.0)
     assert cj(eng=good)["ok"], cj(eng=good)
+    config = {"k": "1,4", "runs": 1, "args": ["--num-prompts", "1"], "target": ["legacy", "batch"]}
+    assert cj(eng=good, c=config)["ok"]
+    for arm, loop, backend in (("eng", "engine", "noslots"), ("leg", "legacy", "noslots"),
+                               ("batch", "legacy", "batch")):
+        incomplete = conc_arm(loop, backend, tok_s=61.0, ttft=900.0)
+        incomplete["cells"].pop("stateless/4")
+        verdict = cj(**({"eng": good} | {arm: incomplete}), c=config)
+        assert not verdict["ok"] and f"{loop}-{backend}: missing cells stateless/4" in verdict["fails"], verdict
+    missing = copy.deepcopy(good)
+    missing["cells"] = {k: v for k, v in missing["cells"].items() if not k.endswith("/4")}
+    missing["reqs"] = {k: v for k, v in missing["reqs"].items() if k.split("/")[1] != "4"}
+    verdict = cj(eng=missing, c=config)
+    assert not verdict["ok"] and "engine-noslots: expected requests missing 3" in verdict["fails"], verdict
+    empty = copy.deepcopy(good)
+    empty["cells"]["stateless/1"]["samples"] = 0
+    assert "engine-noslots: cells without samples stateless/1" in cj(eng=empty, c=config)["fails"]
+    target = conc_arm("legacy", "batch", tok_s=60.0, ttft=900.0)
+    del target["reqs"]["stateless/4/1/0/0"]
+    assert "engine-noslots: expected requests missing 1" in cj(eng=good, batch=target, c=config)["fails"]
     assert not cj()["ok"]  # serialized engine: below the fn-lanes target
     assert cj(c={})["ok"]  # no target: correctness gates only
     # tok_tol_pct loosens out tok/s only, never TTFT (HIPF-642)
@@ -1279,13 +1315,15 @@ def conc_self_test():
     assert sj(spec_arm("engine", rejected=1))["ok"]
     batch = spec_arm("engine", rejected=1)
     batch["backend"] = "batch"
-    ser = judge_conc({"legacy-noslots": spec_arm("legacy"), "engine-batch": batch}, eagle, True)
+    batch_grid = {"k": "1,4", "runs": 1, "arms": [["legacy", "noslots"], ["engine", "batch"]]}
+    batch_eagle = {**eagle, **batch_grid}
+    ser = judge_conc({"legacy-noslots": spec_arm("legacy"), "engine-batch": batch}, batch_eagle, True)
     assert ser["fails"] == ["engine-batch: serialized ['multiturn/4', 'stateless/4']"], ser["fails"]
     batch["backend"] = "noslots"
-    assert judge_conc({"legacy-noslots": spec_arm("legacy"), "engine-batch": batch}, eagle, True)["ok"]
+    assert judge_conc({"legacy-noslots": spec_arm("legacy"), "engine-batch": batch}, batch_eagle, True)["ok"]
     batch["backend"] = "batch"
     assert judge_conc({"legacy-noslots": spec_arm("legacy"), "engine-batch": batch},
-                      {"spec": "gemma4_eagle"}, True)["ok"]
+                      {**batch_grid, "spec": "gemma4_eagle"}, True)["ok"]
     assert "require_overlap: no engine batch arm" in sj(spec_arm("engine"))["unexercised"]
     # exact_rounds: a k>1 request that equals C1 ran as many windows (Loki HIPF-660 S2)
     more = spec_arm("engine")
@@ -1335,9 +1373,9 @@ def conc_self_test():
     wired["backend"] = "batch"
     for m in wired["cells"].values():
         m["serialized_samples"] = 0
-    assert judge_conc({"legacy-noslots": spec_arm("legacy"), "engine-batch": wired}, eagle, True)["ok"]
+    assert judge_conc({"legacy-noslots": spec_arm("legacy"), "engine-batch": wired}, batch_eagle, True)["ok"]
     wired["cells"]["stateless/4"]["serialized_samples"], wired["cells"]["stateless/4"]["overlap_rejected"] = 1, 0
-    assert not judge_conc({"legacy-noslots": spec_arm("legacy"), "engine-batch": wired}, eagle, True)["ok"]
+    assert not judge_conc({"legacy-noslots": spec_arm("legacy"), "engine-batch": wired}, batch_eagle, True)["ok"]
     assert not cj(eng=conc_arm("engine", "noslots", tau=2.9), leg=conc_arm("legacy", "noslots", tau=3.0), c={})["ok"]
     assert cj(eng=conc_arm("engine", "noslots", tau=2.98), leg=conc_arm("legacy", "noslots", tau=3.0), c={})["ok"]
     # done.tokens (HIPF-572): ids minus a terminal EOS ("b" = 98) passes; the old lane
@@ -1348,9 +1386,10 @@ def conc_self_test():
         return x
     arms = lambda n: {"legacy-noslots": conc_arm("legacy", "noslots"),
                       "engine-noslots": conc_arm("engine", "noslots", k4=counted(n))}
-    assert judge_conc(arms(1), {}, True, [98])["ok"]
-    assert "engine-noslots: done.tokens 1" in judge_conc(arms(2), {}, True, [98])["fails"]
-    assert "engine-noslots: done.tokens 1" in judge_conc(arms(1), {}, True)["fails"]
+    grid = {"k": "1,4", "runs": 1}
+    assert judge_conc(arms(1), grid, True, [98])["ok"]
+    assert "engine-noslots: done.tokens 1" in judge_conc(arms(2), grid, True, [98])["fails"]
+    assert "engine-noslots: done.tokens 1" in judge_conc(arms(1), grid, True)["fails"]
     # k=1 bound is 2 % (HIPF-619 S1)
     assert not cj(eng=conc_arm("engine", "noslots", tau=2.93), leg=conc_arm("legacy", "noslots", tau=3.0), c={})["ok"]
     assert cj(eng=conc_arm("engine", "noslots", tau=2.95), leg=conc_arm("legacy", "noslots", tau=3.0), c={})["ok"]
@@ -1366,22 +1405,24 @@ def conc_self_test():
     # k>1 lane tau vs a stored engine baseline (HIPF-604): bound -15 %
     def runs3(loop, tau4, runs=3, tau2=None):
         a = conc_arm(loop, "noslots", tau=3.0)
-        for key in [f"{wl}/{k}/{n}/0/0" for wl in ("stateless", "multiturn") for k in (1, 2, 4)
-                    for n in range(1, runs + 1)]:
-            if key not in a["reqs"] and (tau2 is not None or key.split("/")[1] != "2"):
-                a["reqs"][key] = req(tau=3.0, loop=loop)
+        for wl in WORKLOADS:
+            for k in ((1, 4) if tau2 is None else (1, 2, 4)):
+                for n in range(1, runs + 1):
+                    a["reqs"][f"{wl}/{k}/{n}/0/0"] = req(tau=3.0, loop=loop)
+                    if wl == "multiturn":
+                        a["reqs"][f"{wl}/{k}/{n}/0/1"] = req("cd", cached=5, tau=3.0, loop=loop)
         if tau2 is not None:
             a["cells"].update({f"{wl}/2": a["cells"][f"{wl}/4"] for wl in ("stateless", "multiturn")})
         for key, x in a["reqs"].items():
             if loop == "engine" and key.split("/")[1] in ("2", "4"):
                 x["done"]["tau"] = tau4 if key.split("/")[1] == "4" else tau2
         return a
-    lt = {"lane_tau": {"bench": bench_params({"runs": 3}),
+    lt = {"lane_tau": {"bench": bench_params({"k": "1,4", "runs": 3}),
                        "arms": {"engine-noslots": {"stateless/4": {"mean": 2.0}, "multiturn/4": {"mean": 2.0}}}}}
     lane = lambda eng, c=lt: cj(eng=eng, leg=runs3("legacy", 3.0), c={"runs": 3, **c})
     assert lane(runs3("engine", 1.71))["ok"]
     assert lane(runs3("engine", 1.69))["fails"] == ["engine-noslots: lane tau 2"]
-    assert lane(runs3("engine", 2.0))["engine"]["engine-noslots"]["lane_tau"]["multiturn/4"]["n"] == [4, 4]
+    assert lane(runs3("engine", 2.0))["engine"]["engine-noslots"]["lane_tau"]["multiturn/4"]["n"] == [6, 6]
     no_tau = runs3("engine", 2.0)
     no_tau["reqs"]["multiturn/4/2/0/0"]["done"].pop("tau")
     assert lane(no_tau)["fails"] == ["engine-noslots: lane tau 1"]  # every lane request must report tau
@@ -1390,8 +1431,9 @@ def conc_self_test():
     for diff in ({"args": ["--max-tokens", "64"]}, {"workloads": ["stateless"]}):
         assert lane(runs3("engine", 1.0), {**lt, **diff})["unexercised"] == [
             "engine-noslots: lane tau baseline bench params differ"], diff
-    lt2 = {"lane_tau": {**lt["lane_tau"], "arms": {"engine-noslots": {
-        **lt["lane_tau"]["arms"]["engine-noslots"], "stateless/2": {"mean": 2.0}, "multiturn/2": {"mean": 2.0}}}}}
+    lt2 = {"k": "1,2,4", "lane_tau": {"bench": bench_params({"k": "1,2,4", "runs": 3}),
+           "arms": {"engine-noslots": {**lt["lane_tau"]["arms"]["engine-noslots"],
+                                       "stateless/2": {"mean": 2.0}, "multiturn/2": {"mean": 2.0}}}}}
     k2 = lambda t: cj(eng=runs3("engine", 2.0, tau2=t), leg=runs3("legacy", 3.0, tau2=3.0), c={"runs": 3, **lt2})
     assert k2(1.71)["ok"] and k2(1.69)["fails"] == ["engine-noslots: lane tau 2"]  # k=2 cells gate too
     one = lane(runs3("engine", 1.0), {"lane_tau": {**lt["lane_tau"], "arms": {"engine-noslots": {
@@ -1399,7 +1441,7 @@ def conc_self_test():
     assert one["ok"] and one["unexercised"] == ["engine-noslots: lane tau multiturn/4 not in the baseline"], one
     assert lane(runs3("engine", 1.0), {"lane_tau": {**lt["lane_tau"], "arms": {}}})["unexercised"] == [
         "engine-noslots: no lane tau baseline"]
-    assert lane(runs3("engine", 1.0), {**lt, "k": "1,4"})["unexercised"] == [
+    assert lane(runs3("engine", 1.0), {**lt, "k": "4"})["unexercised"] == [
         "engine-noslots: lane tau baseline bench params differ"]
     assert not lane(runs3("engine", 1.0), {})["fails"]  # no lane_tau: k>1 tau report-only
     assert not cj(eng=conc_arm("engine", "noslots", tau=None), leg=conc_arm("legacy", "noslots", tau=3.0), c={})["ok"]
@@ -1526,6 +1568,11 @@ def batch_self_test():
     good = batch_checks(rows(), True)
     assert good["ok"] and not good["unexercised"] and not good["notes"], good
     assert good["reuse"]["P1r"] == [7, 7]
+    for reason in ("aborted", None):
+        assert batch_checks(rows(P5=row("st", cached=35, finish=reason)), True)["fails"] == [
+            f"P5 did not finish normally (finish_reason {reason!r})"]
+    broken_ref = rows(P5=row("st", cached=35, finish="aborted"))
+    assert batch_checks(rows(), True, ref=broken_ref)["fails"] == ["reference P5 did not finish normally"]
     # Spare or unreported record slots cannot prove that C1 would evict a record (HIPF-708).
     for loaded in ({"arch": "qwen4", "engine": {"lanes": {"capacity": 5, "records": True}}},
                    {"arch": "qwen4", "engine": {"lanes": {"capacity": 4, "records": False}}},
@@ -1662,6 +1709,15 @@ def batch_self_test():
                  "B0": row("other"), "A1_control": a1})
     test, control = mtp_rows()
     assert native_mtp_prefill_checks(loaded, test, control)["ok"]
+    test, control = mtp_rows()
+    test["B0"]["ids"][0][0] += 1
+    assert native_mtp_prefill_checks(loaded, test, control)["fails"] == ["test/control B0 token ids differ"]
+    for label, name in (("test", "A0"), ("test", "A1_retry"), ("control", "A1_control")):
+        test, control = mtp_rows()
+        run = test if label == "test" else control
+        run[name] = {**run[name], "done": {**run[name]["done"], "finish_reason": "aborted"}}
+        assert native_mtp_prefill_checks(loaded, test, control)["fails"] == [
+            f"{label} {name} did not finish normally"]
     for label in ("test", "control"):
         test, control = mtp_rows()
         run = test if label == "test" else control
@@ -1712,6 +1768,9 @@ def batch_self_test():
                                           {"arch": "qwen4"})
     test, control = mtp_rows()
     assert not native_mtp_prefill_checks({"arch": "qwen4"}, test, control)["ok"]
+    absent = {"loaded": {"arch": "qwen4"}, "daemon_rc": 0}
+    verdict = native_mtp_prefill_checks(absent["loaded"], absent, absent)
+    assert not verdict["ok"] and "test load ack is not Qwen4 native MTP" in verdict["fails"]
 
 
 def host_state(own_pid=None):
@@ -1987,14 +2046,19 @@ def conc_prompt_count(args):
     return None
 
 
+def conc_axes(c):
+    points = sorted({int(x) for x in str(c.get("k", "1,2,4")).split(",")})
+    return points, [w for w in WORKLOADS if w in c.get("workloads", WORKLOADS)]
+
+
 def conc_expected(c, keys, n):
     """Every request key (`workload/k/round/conv/turn`) a conc route asks for: each route k,
     round 1..runs, conversation 0..n-1 (else the conversations seen in `keys`),
     turn 0 and, on multiturn, turn 1 plus any later turn seen (Loki HIPF-688 N1)."""
-    pts = sorted({int(x) for x in str(c.get("k", "1,2,4")).split(",")})
+    pts, workloads = conc_axes(c)
     convs = range(n) if n is not None else sorted({k.split("/")[3] for k in keys})
     out = set()
-    for wl in (w for w in WORKLOADS if w in c.get("workloads", WORKLOADS)):
+    for wl in workloads:
         turns = {"0", "1"} if wl == "multiturn" else {"0"}
         turns |= {k.split("/")[4] for k in keys if k.startswith(wl + "/")}
         out |= {f"{wl}/{p}/{rnd}/{cv}/{t}" for p in pts for rnd in range(1, c.get("runs", 3) + 1)
@@ -2006,15 +2070,14 @@ def run_conc(args, route, out):
     """One `hipfire bench --concurrency` process per `conc.arms` entry, and per k where
     `conc_groups` says so."""
     c = route["conc"]
-    points = sorted({int(x) for x in str(c.get("k", "1,2,4")).split(",")})
-    workloads = [w for w in WORKLOADS if w in c.get("workloads", WORKLOADS)]
+    points, workloads = conc_axes(c)
     runs = c.get("runs", 3)
     tap = out / "daemon-tap.sh"
     tap.write_text(TAP)
     tap.chmod(0o755)
     arms = {}
     groups = conc_groups(route, points)
-    for loop, backend in c.get("arms", [["legacy", "noslots"], ["engine", "noslots"]]):
+    for loop, backend in c.get("arms", CONC_ARMS):
         arm = {"loop": loop, "backend": backend, "rc": 0, "cmd": [], "host": None, "cells": {}, "reqs": {},
                "refused": [], "refusals_unmapped": [], "bench_overlap_fail": []}
         for ks in groups:
@@ -2098,12 +2161,22 @@ def judge_conc(arms, c, expect_engine, eos_ids=()):
             fails.append("require_reuse needs an explicit --num-prompts")
     if ref is None or (c.get("target") and target is None):
         fails.append("ref or target arm missing")
+    points, workloads = conc_axes(c)
+    want_cells = {f"{wl}/{k}" for wl in workloads for k in points}
+    for tag in sorted({"-".join(arm) for arm in c.get("arms", CONC_ARMS)} - arms.keys()):
+        fails.append(f"{tag}: configured arm missing")
     if c.get("require_overlap") and not any(a["loop"] == "engine" and a["backend"] == "batch"
                                             for a in arms.values()):
         unexercised.append("require_overlap: no engine batch arm")
     for tag, a in arms.items():
         if a["rc"] != 0 or not a["cells"] or not a["reqs"]:
             fails.append(f"{tag}: bench rc {a['rc']}, {len(a['cells'])} cells, {len(a['reqs'])} requests")
+        missing_cells = sorted(want_cells - a["cells"].keys())
+        if missing_cells:
+            fails.append(f"{tag}: missing cells {', '.join(missing_cells)}")
+        empty_cells = sorted(cell for cell in want_cells & a["cells"].keys() if not a["cells"][cell]["samples"])
+        if empty_cells:
+            fails.append(f"{tag}: cells without samples {', '.join(empty_cells)}")
         # `spec`: every request of every arm ran that speculator with at least one window;
         # an AR fallback is not a spec row (HIPF-633)
         # lane_to_resident keeps running windows on the resident state: not a fallback off spec (HIPF-690 N1)
@@ -2189,13 +2262,16 @@ def judge_conc(arms, c, expect_engine, eos_ids=()):
         r["warm_first"] = sorted({f"{t}:{k}" for t, rs in ((tag, reqs), ("ref", rr)) for k in rs
                                   if k.startswith("multiturn/") and k.endswith("/0") and cached(rs[k])})
         r["key_mismatch"] = sorted(set(reqs) ^ set(rr))
-        # every request the route asks for (each k, round, conversation, turn), on both arms
-        # (a request missing from both arms passes key_mismatch, Loki HIPF-672 S1, HIPF-688 N1)
+        # Every request the route asks for, on the engine, ref and target arms.
+        # A request missing from every arm passes key_mismatch (Loki HIPF-672 S1, HIPF-688 N1).
         want = set()
         # A rejected count can be too large to enumerate. Keep the bench failure instead.
         if not (a["rc"] or (ref and ref["rc"])) and (n is not None or not strict):
             want = conc_expected(c, set(reqs) | set(rr), n)
-        r["key_missing"] = sorted((want - set(reqs)) | (want - set(rr)))
+        missing = (want - reqs.keys()) | (want - rr.keys())
+        if target is not None:
+            missing |= want - target["reqs"].keys()
+        r["key_missing"] = sorted(missing)
         if strict and not follow:
             fails.append(f"{tag}: require_reuse without multi-turn follow-ups")
         elif follow and not r["cache_hits"][0] and not strict:
@@ -2257,7 +2333,7 @@ def judge_conc(arms, c, expect_engine, eos_ids=()):
                           ("follow-up reused 0", strict and r["reused_none"]),
                           ("warm first turn", strict and r["warm_first"]),
                           ("requests not in both arms", strict and r["key_mismatch"]),
-                          ("expected requests missing", strict and r["key_missing"]),
+                          ("expected requests missing", r["key_missing"]),
                           ("G-spec", not all(r["g_spec"].values())),
                           ("lane tau", [k for k, v in r["lane_tau"].items() if not v["pass"]]),
                           ("target", [k for k, v in r["target"].items() if not v])):
