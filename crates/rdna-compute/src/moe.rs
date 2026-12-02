@@ -559,6 +559,200 @@ impl Gpu {
         result
     }
 
+    /// Admission of [`Self::inkling2_router_prefill_fused`]: exact gfx1201,
+    /// 128 experts, top-8, 32-row token blocks (`n % 32 == 0`), `n >= 512` (the
+    /// slot count at which `moe_scatter_fused_k8` itself takes the stable
+    /// multi-workgroup form, so every map stays byte-equal to the incumbent's),
+    /// `k % 128 == 0` (one 128-wide K chunk per pipeline stage) and 16-byte
+    /// aligned operands.
+    pub fn inkling2_router_prefill_fused_admitted(
+        &self,
+        w: &GpuTensor,
+        x: &GpuTensor,
+        m: usize,
+        k: usize,
+        n: usize,
+        top_k: usize,
+    ) -> bool {
+        self.arch_caps.is_gfx1201()
+            && m == 128
+            && top_k == 8
+            && k != 0
+            && k % 128 == 0
+            && n % 32 == 0
+            && n >= 512
+            && w.buf.size() >= m * k * 2
+            && x.buf.size() >= n * k * 4
+            && (w.buf.as_ptr() as usize).is_multiple_of(16)
+            && (x.buf.as_ptr() as usize).is_multiple_of(16)
+    }
+
+    /// Inkling-2 blocked-prefill router as two launches: F16 projection
+    /// (`gemm_f16_wmma_n16_gfx12`'s WMMA chain, logits kept in LDS), sigmoid +
+    /// correction-bias score, ordered top-8 (smaller id on a tie),
+    /// renormalised original scores, the per-block scatter histogram and the
+    /// -1 fills (`inkling2_router_fused_gfx12`), then the stable placement that
+    /// builds counts, offsets, tile ids, the sorted slots and the inverse map
+    /// (`inkling2_route_place_gfx12`, ascending flat slot within each expert).
+    /// Bitwise the outputs of `gemm_f16_wmma_cols_gfx12` +
+    /// `ffn_moe_router_topk_f32` (`SigmoidBiasRenorm`) + `moe_scatter_fused_k8`
+    /// for the same inputs; the logits tensor is not produced and no global
+    /// atomic append order exists. `part` is `n / 32 * 128` words of scratch.
+    /// See [`Self::inkling2_router_prefill_fused_admitted`].
+    #[allow(clippy::too_many_arguments)]
+    pub fn inkling2_router_prefill_fused(
+        &mut self,
+        w: &GpuTensor,                   // [128, k] F16
+        x: &GpuTensor,                   // [n, k] F32
+        correction_bias: &GpuTensor,     // [128] F32
+        topk_indices: &GpuTensor,        // [n * 8] i32, out
+        topk_weights: &GpuTensor,        // [n * 8] f32, out
+        part: &GpuTensor,                // [n / 32 * 128] i32, scratch
+        expert_token_counts: &GpuTensor, // [128] i32, out: padded
+        expert_offsets: &GpuTensor,      // [129] i32, out
+        sorted_slot_index: &GpuTensor,   // [m_total_max] i32, out
+        expert_tile_ids: &GpuTensor,     // [m_total_max / block_m] i32, out
+        inverse_perm: &GpuTensor,        // [n * 8] i32, out
+        k: usize,
+        n: usize,
+        m_total_max: usize,
+        block_m: usize,
+        eps: f32,
+        scale: f32,
+    ) -> HipResult<()> {
+        self.bind_thread()?;
+        const E: usize = 128;
+        const TOPK: usize = 8;
+        let refuse = |msg: String| {
+            Err(hip_bridge::HipError::new(
+                0,
+                &format!("inkling2_router_prefill_fused: {msg}"),
+            ))
+        };
+        if !self.inkling2_router_prefill_fused_admitted(w, x, E, k, n, TOPK) {
+            return refuse(format!("shape k={k} n={n} not admitted on {}", self.arch));
+        }
+        let slots = n * TOPK;
+        let groups = n / 32;
+        if block_m == 0
+            || m_total_max % block_m != 0
+            || m_total_max < slots
+            || i32::try_from(m_total_max.max(k).max(slots)).is_err()
+            || correction_bias.buf.size() < E * 4
+            || topk_indices.buf.size() < slots * 4
+            || topk_weights.buf.size() < slots * 4
+            || part.buf.size() < groups * E * 4
+            || expert_token_counts.buf.size() < E * 4
+            || expert_offsets.buf.size() < (E + 1) * 4
+            || sorted_slot_index.buf.size() < m_total_max * 4
+            || expert_tile_ids.buf.size() < (m_total_max / block_m) * 4
+            || inverse_perm.buf.size() < slots * 4
+            || !(correction_bias.buf.as_ptr() as usize).is_multiple_of(4)
+        {
+            return refuse(format!(
+                "extents n={n} m_total_max={m_total_max} block_m={block_m}"
+            ));
+        }
+        const MODULE: &str = "inkling2_router_fused_gfx12";
+        for symbol in ["inkling2_router_fused_gfx12", "inkling2_route_place_gfx12"] {
+            self.ensure_kernel(MODULE, kernels::INKLING2_ROUTER_FUSED_GFX12_SRC, symbol)?;
+        }
+        let wp = w.buf.as_ptr();
+        let xp = x.buf.as_ptr();
+        let bp = correction_bias.buf.as_ptr();
+        let ip = topk_indices.buf.as_ptr();
+        let tw = topk_weights.buf.as_ptr();
+        let partp = part.buf.as_ptr();
+        let cp = expert_token_counts.buf.as_ptr();
+        let op = expert_offsets.buf.as_ptr();
+        let sp = sorted_slot_index.buf.as_ptr();
+        let tp = expert_tile_ids.buf.as_ptr();
+        let invp = inverse_perm.buf.as_ptr();
+        let (ki, ni, mtm, bm) = (k as i32, n as i32, m_total_max as i32, block_m as i32);
+        let mut params: Vec<*mut c_void> = vec![
+            &wp as *const _ as *mut c_void,
+            &xp as *const _ as *mut c_void,
+            &bp as *const _ as *mut c_void,
+            &ip as *const _ as *mut c_void,
+            &tw as *const _ as *mut c_void,
+            &partp as *const _ as *mut c_void,
+            &sp as *const _ as *mut c_void,
+            &tp as *const _ as *mut c_void,
+            &ki as *const _ as *mut c_void,
+            &ni as *const _ as *mut c_void,
+            &mtm as *const _ as *mut c_void,
+            &bm as *const _ as *mut c_void,
+            &eps as *const _ as *mut c_void,
+            &scale as *const _ as *mut c_void,
+        ];
+        let timer = crate::profile::begin_timer(
+            &self.hip,
+            "gemm",
+            "inkling2_router_fused_gfx12",
+            E * k * 2 + n * k * 4 + slots * 8,
+        );
+        let mut result = self.launch_maybe_blob(
+            "inkling2_router_fused_gfx12",
+            [groups as u32, 1, 1],
+            [256, 1, 1],
+            0,
+            &mut params,
+            || {
+                let mut b = hip_bridge::KernargBlob::new();
+                b.push_ptr(wp);
+                b.push_ptr(xp);
+                b.push_ptr(bp);
+                b.push_ptr(ip);
+                b.push_ptr(tw);
+                b.push_ptr(partp);
+                b.push_ptr(sp);
+                b.push_ptr(tp);
+                b.push_i32(ki);
+                b.push_i32(ni);
+                b.push_i32(mtm);
+                b.push_i32(bm);
+                b.push_f32(eps);
+                b.push_f32(scale);
+                b
+            },
+        );
+        if result.is_ok() {
+            let mut params: Vec<*mut c_void> = vec![
+                &ip as *const _ as *mut c_void,
+                &partp as *const _ as *mut c_void,
+                &cp as *const _ as *mut c_void,
+                &op as *const _ as *mut c_void,
+                &sp as *const _ as *mut c_void,
+                &tp as *const _ as *mut c_void,
+                &invp as *const _ as *mut c_void,
+                &bm as *const _ as *mut c_void,
+            ];
+            result = self.launch_maybe_blob(
+                "inkling2_route_place_gfx12",
+                [groups as u32, 1, 1],
+                [256, 1, 1],
+                0,
+                &mut params,
+                || {
+                    let mut b = hip_bridge::KernargBlob::new();
+                    b.push_ptr(ip);
+                    b.push_ptr(partp);
+                    b.push_ptr(cp);
+                    b.push_ptr(op);
+                    b.push_ptr(sp);
+                    b.push_ptr(tp);
+                    b.push_ptr(invp);
+                    b.push_i32(bm);
+                    b
+                },
+            );
+        }
+        if let Some(t) = timer {
+            t.finish(&self.hip);
+        }
+        result
+    }
+
     /// Path 2 down combine. Per (token, m) iterates K_TOP slots via
     /// `inverse_perm[token*K_TOP + k]`, applies topk_weights, and += into
     /// `x_residual`. No atomic contention (each (token, m) is owned by

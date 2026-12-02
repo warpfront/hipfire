@@ -2848,14 +2848,38 @@ fn visit_body(
     let n_exp = cfg.n_experts;
     let k_top = cfg.n_expert_used;
     let router_logits = ar.f32(gpu, n * n_exp, "router_logits")?;
-    router_rows(
-        gpu,
-        &layer.router,
-        &view(ar.get(ffn_normed), 0, &[n, e])?,
-        ar.get(router_logits),
-        n,
-        gemm,
-    )?;
+    // Fused exact chain (gfx1201 blocked A8 prefill, V2 change 13): the F16
+    // projection, score, ordered top-8 and scatter maps come from one launch in
+    // `experts_rows`; the logits are not produced.
+    let fused = c.win.is_none()
+        && c.frozen.is_none()
+        && gemm
+        && c.mode.grouped
+        && c.routes.experts == PrefillActTier::A8
+        && gpu.flags.gfx12_producer_quant_fused_enabled()
+        && layer.router.gpu_dtype == DType::F16
+        && layer.router.m == n_exp
+        && layer.router.k == e
+        && k_top == 8
+        && layer.router_bias.is_some()
+        && gpu.inkling2_router_prefill_fused_admitted(
+            &layer.router.buf,
+            ar.get(ffn_normed),
+            n_exp,
+            e,
+            n,
+            k_top,
+        );
+    if !fused {
+        router_rows(
+            gpu,
+            &layer.router,
+            &view(ar.get(ffn_normed), 0, &[n, e])?,
+            ar.get(router_logits),
+            n,
+            gemm,
+        )?;
+    }
     let topk_idx = ar.f32(gpu, n * k_top, "topk_idx")?;
     let topk_w = ar.f32(gpu, n * k_top, "topk_w")?;
     let moe_raw = ar.f32(gpu, ne, "moe_raw")?;
@@ -2863,6 +2887,7 @@ fn visit_body(
         logits: router_logits,
         idx: topk_idx,
         w: topk_w,
+        fused,
     };
     match c.win {
         Some(w) => window::experts(gpu, c, w, layer, ar, ffn_normed, route, moe_raw)?,
@@ -3386,6 +3411,9 @@ struct Route {
     logits: T,
     idx: T,
     w: T,
+    /// The fused router chain owns this visit's projection, top-k and scatter
+    /// maps (`logits` is never written); only [`experts_rows`] honours it.
+    fused: bool,
 }
 
 /// Device pointers of the two MQ sign tables (ensured).
@@ -3447,7 +3475,52 @@ fn experts_rows(
         && c.mode.grouped
         && c.routes.experts == PrefillActTier::A8
         && gpu.flags.gfx12_producer_quant_fused_enabled();
-    if !route_row {
+    // Fused router (`Route::fused`): the projection already ran inside this
+    // launch's kernel, which also writes every scatter map.
+    let fused_bufs = if route.fused {
+        if !fused_gu || route_row {
+            return Err("inkling2 prefill: fused router without the fused A8 producer".to_string());
+        }
+        let m_total = grouped_moe_m_total_bound(slots, n_exp);
+        let bufs = (
+            ar.f32(gpu, n_exp, "moe_counts")?,
+            ar.f32(gpu, n_exp + 1, "moe_offsets")?,
+            ar.f32(gpu, m_total, "moe_sorted")?,
+            ar.f32(gpu, m_total / MOE_GROUPED_BLOCK_M, "moe_tiles")?,
+            ar.f32(gpu, slots, "moe_inv")?,
+        );
+        let part = ar.f32(gpu, n / 32 * n_exp, "router_part")?;
+        let bias = layer
+            .router_bias
+            .as_ref()
+            .ok_or("inkling2 prefill: fused router without a correction bias")?;
+        hip(
+            gpu.inkling2_router_prefill_fused(
+                &layer.router.buf,
+                ar.get(ffn_normed),
+                bias,
+                ar.get(topk_idx),
+                ar.get(topk_w),
+                ar.get(part),
+                ar.get(bufs.0),
+                ar.get(bufs.1),
+                ar.get(bufs.2),
+                ar.get(bufs.3),
+                ar.get(bufs.4),
+                e,
+                n,
+                m_total,
+                MOE_GROUPED_BLOCK_M,
+                INKLING2_ROUTE_EPS,
+                cfg.route_scale,
+            ),
+            "router fused",
+        )?;
+        Some(bufs)
+    } else {
+        None
+    };
+    if !route.fused && !route_row {
         hip(
             gpu.ffn_moe_router_topk_f32(&MoeRouterTopK {
                 kind: RouterKind::SigmoidBiasRenorm {
@@ -3561,11 +3634,16 @@ fn experts_rows(
         true => {
             let tier = c.routes.experts;
             let m_total = grouped_moe_m_total_bound(slots, n_exp);
-            let counts = ar.f32(gpu, n_exp, "moe_counts")?;
-            let offsets = ar.f32(gpu, n_exp + 1, "moe_offsets")?;
-            let sorted = ar.f32(gpu, m_total, "moe_sorted")?;
-            let tiles = ar.f32(gpu, m_total / MOE_GROUPED_BLOCK_M, "moe_tiles")?;
-            let inv = ar.f32(gpu, slots, "moe_inv")?;
+            let (counts, offsets, sorted, tiles, inv) = match fused_bufs {
+                Some(b) => b,
+                None => (
+                    ar.f32(gpu, n_exp, "moe_counts")?,
+                    ar.f32(gpu, n_exp + 1, "moe_offsets")?,
+                    ar.f32(gpu, m_total, "moe_sorted")?,
+                    ar.f32(gpu, m_total / MOE_GROUPED_BLOCK_M, "moe_tiles")?,
+                    ar.f32(gpu, slots, "moe_inv")?,
+                ),
+            };
             let y_gu = ar.push(view(&c.scratch.y_gu, 0, &[m_total * 2 * inter])?);
             let gu_tables = GroupedQt44Tables {
                 expert_weight_ptrs: &xl.gu_ptrs,
@@ -3602,21 +3680,24 @@ fn experts_rows(
                     } else {
                         // Blocked A8 gfx1201: scatter, then the producer quantizes
                         // straight into the A8 sidecar (no f32 `x_rot` round trip).
-                        hip(
-                            gpu.moe_scatter_fused_k8(
-                                ar.get(topk_idx),
-                                ar.get(counts),
-                                ar.get(offsets),
-                                ar.get(sorted),
-                                ar.get(tiles),
-                                ar.get(inv),
-                                slots,
-                                n_exp,
-                                m_total,
-                                MOE_GROUPED_BLOCK_M,
-                            ),
-                            "moe scatter",
-                        )?;
+                        // The fused router already ran the whole scatter.
+                        if !route.fused {
+                            hip(
+                                gpu.moe_scatter_fused_k8(
+                                    ar.get(topk_idx),
+                                    ar.get(counts),
+                                    ar.get(offsets),
+                                    ar.get(sorted),
+                                    ar.get(tiles),
+                                    ar.get(inv),
+                                    slots,
+                                    n_exp,
+                                    m_total,
+                                    MOE_GROUPED_BLOCK_M,
+                                ),
+                                "moe scatter",
+                            )?;
+                        }
                         let reservation = hip(gpu.reserve_int8_mmq(e, slots), "int8 reserve")?;
                         let (s1, s2) = mq_signs_ptrs(gpu)?;
                         let mut b = KernargBlob::new();

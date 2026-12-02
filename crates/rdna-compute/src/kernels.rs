@@ -5074,6 +5074,12 @@ pub const MOE_SCATTER_FUSED_K8_SRC: &str =
 /// exact-gfx1201 `moe_scatter_fused_k8` launcher selects it for large slot counts.
 pub const MOE_SCATTER_STABLE_K8_SRC: &str =
     include_str!("../../../kernels/src/moe_scatter_stable_k8.hip");
+/// Inkling-2 blocked-prefill router, gfx12: F16 projection, sigmoid + bias
+/// score, ordered top-8, renormalised weights and scatter histogram in one
+/// launch, then the stable placement in a second
+/// ([`crate::Gpu::inkling2_router_prefill_fused`]).
+pub const INKLING2_ROUTER_FUSED_GFX12_SRC: &str =
+    include_str!("../../../kernels/src/inkling2_router_fused_gfx12.hip");
 /// `moe_scatter_fused_k8.hip` as #774 left it (block-wide scan on gfx1151).
 /// The shipped k8 module compiles it on gfx1151 only
 /// ([`moe_scatter_fused_k8_src`]); Qwen4's top-10 alias always does.

@@ -379,6 +379,7 @@ pub(super) fn experts(
             logits,
             idx,
             w: wts,
+            fused: false,
         };
         experts_rows(gpu, &one, layer, ar, ffn, ri, raw)?;
     }
