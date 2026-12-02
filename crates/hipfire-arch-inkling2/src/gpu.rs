@@ -883,9 +883,13 @@ impl EmbedPacked {
         Ok(())
     }
 
-    /// Packed bytes of one qt44 row (`cols / 256` groups of 136 bytes).
+    /// Packed bytes of one body-width row (`cols / 256` groups of 136/168 bytes).
     pub fn row_bytes(&self) -> usize {
-        self.cols / 256 * 136
+        let group_bytes = match self.quant_type {
+            48 => 168usize,
+            _ => 136usize,
+        };
+        self.cols / 256 * group_bytes
     }
 
     /// The host-only refusals of [`Self::copy_row`] (wrong quant type, token
@@ -1114,6 +1118,8 @@ pub struct XtsRouteCapability {
     pub symmetric_layers: usize,
     /// The standalone unembed is symmetric.
     pub unembed_symmetric: bool,
+    /// Body width of the certified file (44, 48 or 49).
+    pub body_qt: u8,
     pub awq_sidecars: usize,
     pub down_k_logical: usize,
     pub down_k_physical: usize,
@@ -1338,6 +1344,7 @@ fn xts_route_capability(
         expert_symmetric_layers: experts,
         symmetric_layers: cert.symmetric_layers(),
         unembed_symmetric: cert.unembed_symmetric,
+        body_qt: cert.body_qt,
         awq_sidecars: cert.awq_sidecars,
         down_k_logical: cert.down_k_logical,
         down_k_physical: cert.down_k_physical,
@@ -4141,12 +4148,22 @@ mod xts_gpu_tests {
     }
 
     fn cap(iu4: XtsRouteState, sym: XtsRouteState, a8: XtsRouteState) -> XtsRouteCapability {
+        cap_qt(iu4, sym, a8, 44)
+    }
+
+    fn cap_qt(
+        iu4: XtsRouteState,
+        sym: XtsRouteState,
+        a8: XtsRouteState,
+        body_qt: u8,
+    ) -> XtsRouteCapability {
         XtsRouteCapability {
             n_layers: 24,
             dense_symmetric_layers: 24,
             expert_symmetric_layers: 24,
             symmetric_layers: 24,
             unembed_symmetric: true,
+            body_qt,
             awq_sidecars: 6288,
             down_k_logical: 1152,
             down_k_physical: 1280,
@@ -4437,6 +4454,11 @@ mod xts_gpu_tests {
             weights_held.push(tx.take_weight(g).unwrap());
             weights_held.push(tx.take_weight(d).unwrap());
         }
+        let mut held = weights_held.into_iter();
+        let mut experts_held = Vec::new();
+        while let (Some(gate_up), Some(down)) = (held.next(), held.next()) {
+            experts_held.push(Inkling2Expert { gate_up, down });
+        }
         let xl = Inkling2XtsLayer {
             gu_dtype: tabs.gu_dtype,
             gu_awq: tx.take_tensor(tabs.gu_awq).unwrap(),
@@ -4465,7 +4487,7 @@ mod xts_gpu_tests {
         let mut tmp = vec![xt, idt];
         let mut capture = None;
         let di =
-            crate::gpu_forward::xts_expert_stage(&mut gpu, &cfg, &xl, &mut tmp, 0, 1, &mut capture)
+            crate::gpu_forward::xts_expert_stage(&mut gpu, &cfg, &xl, &experts_held, &mut tmp, 0, 1, &mut capture)
                 .expect("xts stage");
         let got = gpu.download_f32(&tmp[di]).unwrap();
         assert_eq!(got.len(), 8 * e);
@@ -4521,8 +4543,9 @@ mod xts_gpu_tests {
             let _ = gpu.free_tensor(t);
         }
         xl.free_gpu(&mut gpu);
-        for wt in weights_held {
-            wt.free_all(&mut gpu);
+        for ex in experts_held {
+            ex.gate_up.free_all(&mut gpu);
+            ex.down.free_all(&mut gpu);
         }
     }
 
