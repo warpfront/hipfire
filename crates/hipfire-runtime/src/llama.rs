@@ -5997,34 +5997,88 @@ fn replicate_fwht_signs_to_all_devices(gpus: &mut Gpus, n_signs: usize) -> HipRe
 
 // attention_cpu removed — GPU attention is now used
 
-/// Sample the next token from logits using argmax (greedy).
-pub fn argmax(logits: &[f32]) -> u32 {
-    // hunt3 M-B (FinalFix): explicit `>`-based fold mirrors the GPU kernel
-    // (argmax.hip: `if (data[i] > lmax)`, seed -1e30). `v > best` is false for
-    // NaN, so a NaN logit is never selected and never displaces the real max.
-    // The previous `max_by(partial_cmp.unwrap_or(Less))` kept a trailing NaN
-    // candidate (verified: [1,5,3,NaN] → idx 3) — a NaN-indexed garbage token
-    // on the greedy path poisons the recurrent DeltaNet state.
-    //
-    // O2b-2 finite guard: this is also the degenerate fallback for the sampler
-    // (`sample_top_p` / `sample_full_dist`), so it must skip ALL non-finite
-    // values, not just NaN. A `+Inf` logit would otherwise win the bare `>`
-    // comparison and be selected over the real finite max — `is_finite()` in
-    // the predicate keeps both `+Inf` and `NaN` from displacing a finite token.
-    // Mixed finite + non-finite → the finite max. All-non-finite (or empty)
-    // never replaces the seed → deterministic index 0, matching the
-    // O1-accepted `sample_full_dist` degenerate behavior.
-    logits
-        .iter()
-        .enumerate()
-        .fold((0usize, f32::NEG_INFINITY), |best, (i, &v)| {
-            if v.is_finite() && v > best.1 {
-                (i, v)
-            } else {
-                best
+/// Logits per scan chunk of [`argmax`]; a multiple of [`ARGMAX_LANES`].
+const ARGMAX_CHUNK: usize = 256;
+/// Independent running maxima inside one chunk (one SIMD register pair).
+const ARGMAX_LANES: usize = 8;
+
+/// One pass over `logits` in [`ARGMAX_CHUNK`]-sized chunks. Returns the start
+/// index of the first chunk whose lane maximum is the global maximum, that
+/// maximum (`-inf` when the scan saw no admissible value), and whether some
+/// chunk maximum was `+inf`. `l > m` is false for NaN, so a NaN never enters a
+/// lane; with `FINITE_ONLY` the `l < +inf` test also keeps `+inf` out. The
+/// strict `top > best` keeps the earliest chunk on equal maxima.
+#[inline(always)]
+fn argmax_chunk_scan<const FINITE_ONLY: bool>(logits: &[f32]) -> (usize, f32, bool) {
+    let mut best_base = 0usize;
+    let mut best = f32::NEG_INFINITY;
+    let mut saw_pos_inf = false;
+    for (c, chunk) in logits.chunks(ARGMAX_CHUNK).enumerate() {
+        let mut lane = [f32::NEG_INFINITY; ARGMAX_LANES];
+        let mut groups = chunk.chunks_exact(ARGMAX_LANES);
+        for g in groups.by_ref() {
+            for (m, &l) in lane.iter_mut().zip(g) {
+                let take = if FINITE_ONLY {
+                    l > *m && l < f32::INFINITY
+                } else {
+                    l > *m
+                };
+                *m = if take { l } else { *m };
             }
-        })
-        .0 as u32
+        }
+        for &l in groups.remainder() {
+            let take = if FINITE_ONLY {
+                l > lane[0] && l < f32::INFINITY
+            } else {
+                l > lane[0]
+            };
+            lane[0] = if take { l } else { lane[0] };
+        }
+        let top = lane
+            .iter()
+            .fold(f32::NEG_INFINITY, |m, &v| if v > m { v } else { m });
+        saw_pos_inf |= top == f32::INFINITY;
+        if top > best {
+            best = top;
+            best_base = c * ARGMAX_CHUNK;
+        }
+    }
+    (best_base, best, saw_pos_inf)
+}
+
+/// Sample the next token from logits using argmax (greedy): the index of the
+/// first maximum among the FINITE logits.
+///
+/// - Ties: the lowest index wins (`-0.0` and `+0.0` tie).
+/// - NaN is never selected and never displaces a real maximum (this mirrors
+///   the GPU kernel's `data[i] > lmax`; a NaN-indexed token on the greedy path
+///   would poison the recurrent DeltaNet state).
+/// - `+inf` and `-inf` are never selected either: this is also the degenerate
+///   fallback of the stochastic samplers, so a `+inf` must not beat the real
+///   finite maximum.
+/// - No finite value (empty slice, all NaN, all `+-inf`) returns index 0.
+///
+/// The scan is exact, not approximate: per chunk of [`ARGMAX_CHUNK`] logits it
+/// keeps [`ARGMAX_LANES`] independent running maxima (a vectorisable max with
+/// no loop-carried index), picks the first chunk holding the global maximum,
+/// then locates the first element equal to it inside that chunk. A row with a
+/// `+inf` is rescanned once with `+inf` excluded; that case is not a hot path.
+pub fn argmax(logits: &[f32]) -> u32 {
+    let (mut base, mut best, saw_pos_inf) = argmax_chunk_scan::<false>(logits);
+    if saw_pos_inf {
+        (base, best, _) = argmax_chunk_scan::<true>(logits);
+    }
+    if best == f32::NEG_INFINITY {
+        return 0;
+    }
+    let end = (base + ARGMAX_CHUNK).min(logits.len());
+    match logits[base..end].iter().position(|&l| l == best) {
+        Some(off) => (base + off) as u32,
+        None => {
+            debug_assert!(false, "argmax: chunk maximum {best} not found in its chunk");
+            0
+        }
+    }
 }
 
 /// Sample the next token using temperature + top-k + top-p (nucleus) sampling.
@@ -7088,6 +7142,347 @@ mod tests {
     fn argmax_all_nan_returns_zero() {
         let logits = [f32::NAN; 6];
         assert_eq!(argmax(&logits), 0);
+    }
+
+    // Exact chunked argmax vs the scalar fold it replaced. The reference below
+    // is the previous implementation verbatim and exists only here.
+
+    fn argmax_scalar_reference(logits: &[f32]) -> u32 {
+        logits
+            .iter()
+            .enumerate()
+            .fold((0usize, f32::NEG_INFINITY), |best, (i, &v)| {
+                if v.is_finite() && v > best.1 {
+                    (i, v)
+                } else {
+                    best
+                }
+            })
+            .0 as u32
+    }
+
+    fn assert_matches_reference(row: &[f32], what: &str) {
+        assert_eq!(
+            argmax(row),
+            argmax_scalar_reference(row),
+            "{what}: len {}",
+            row.len()
+        );
+    }
+
+    struct XorShift32(u32);
+    impl XorShift32 {
+        fn next(&mut self) -> u32 {
+            self.0 ^= self.0 << 13;
+            self.0 ^= self.0 >> 17;
+            self.0 ^= self.0 << 5;
+            self.0
+        }
+        fn below(&mut self, n: usize) -> usize {
+            self.next() as usize % n
+        }
+    }
+
+    /// Vocabulary sizes of the model registry (config tables of every arch
+    /// crate): padded and unpadded heads, some multiples of the scan chunk
+    /// (262144, 256000, 65536, 128000) and some not.
+    const REGISTRY_VOCABS: [usize; 14] = [
+        32_000, 65_536, 128_000, 128_256, 129_280, 151_936, 152_064, 200_058, 200_064, 201_024,
+        248_320, 256_000, 259_840, 262_144,
+    ];
+
+    #[test]
+    fn argmax_pinned_semantics() {
+        let nan = f32::NAN;
+        let inf = f32::INFINITY;
+        let ninf = f32::NEG_INFINITY;
+        // first maximum wins
+        assert_eq!(argmax(&[1.0, 3.0, 3.0, 2.0]), 1);
+        assert_eq!(argmax(&[3.0, 3.0, 3.0]), 0);
+        // signed zeros tie as equal values
+        assert_eq!(argmax(&[-0.0, 0.0, -0.0]), 0);
+        assert_eq!(argmax(&[0.0, -0.0]), 0);
+        assert_eq!(argmax(&[-1.0, -0.0, 0.0]), 1);
+        // NaN never selected, leading or trailing
+        assert_eq!(argmax(&[nan, -4.0, nan, -3.0, nan]), 3);
+        assert_eq!(argmax(&[nan, nan, -9.0]), 2);
+        // +inf never selected; the finite max wins
+        assert_eq!(argmax(&[inf, 1.0, 2.0, inf]), 2);
+        // -inf is never selected while a finite value exists
+        assert_eq!(argmax(&[ninf, -f32::MAX, ninf]), 1);
+        // no finite value, in any mix: index 0
+        assert_eq!(argmax(&[]), 0);
+        assert_eq!(argmax(&[nan; 5]), 0);
+        assert_eq!(argmax(&[inf; 5]), 0);
+        assert_eq!(argmax(&[ninf; 5]), 0);
+        assert_eq!(argmax(&[ninf, nan, inf, ninf]), 0);
+        // extremes
+        assert_eq!(argmax(&[f32::MAX, f32::MAX]), 0);
+        assert_eq!(argmax(&[-f32::MAX, f32::MIN_POSITIVE]), 1);
+    }
+
+    #[test]
+    fn argmax_chunked_adversarial_suite_matches_reference() {
+        // Port of the TB-S8 adversarial generator: 7 fixed rows, 6000 random
+        // rows of length 1..=1500 with up to 6 injected specials, and every
+        // tenth iteration a 200,058-wide row with injected 99.0 / NaN / +inf.
+        let mut rng = XorShift32(0x1234_5678);
+        let mut rows = 0usize;
+        let base: Vec<f32> = (0..200_058)
+            .map(|_| ((rng.next() % 40_001) as f32 - 20_000.0) / 1000.0)
+            .collect();
+        let mut check = |r: &[f32], what: &str| {
+            rows += 1;
+            assert_matches_reference(r, what);
+        };
+        check(&base, "base row");
+        check(&[], "empty");
+        check(&[f32::NAN; 700], "all NaN");
+        check(&[f32::NEG_INFINITY; 700], "all -inf");
+        check(&[f32::INFINITY; 700], "all +inf");
+        check(&[0.0, -0.0, 0.0], "zeros a");
+        check(&[-0.0, 0.0, -0.0], "zeros b");
+        for t in 0..6000usize {
+            let len = 1 + rng.below(1500);
+            let mut r: Vec<f32> = (0..len)
+                .map(|_| ((rng.next() % 2001) as f32 - 1000.0) / 7.0)
+                .collect();
+            for _ in 0..(t % 7) {
+                let i = rng.below(len);
+                r[i] = match rng.next() % 9 {
+                    0 => f32::NAN,
+                    1 => f32::INFINITY,
+                    2 => f32::NEG_INFINITY,
+                    3 => 0.0,
+                    4 => -0.0,
+                    5 => r[rng.below(len)],
+                    6 | 7 => 150.0,
+                    _ => f32::MAX,
+                };
+            }
+            check(&r, "random row");
+            if t % 10 == 0 {
+                let mut wide = base.clone();
+                let i = rng.below(wide.len());
+                wide[i] = match rng.next() % 4 {
+                    1 => f32::NAN,
+                    2 => f32::INFINITY,
+                    _ => 99.0,
+                };
+                let j = rng.below(wide.len());
+                wide[j] = 99.0;
+                check(&wide, "wide row");
+            }
+        }
+        assert_eq!(rows, 6607);
+    }
+
+    #[test]
+    fn argmax_chunked_ties_straddling_every_chunk_boundary() {
+        let c = ARGMAX_CHUNK;
+        for len in [
+            1,
+            c - 1,
+            c,
+            c + 1,
+            2 * c - 1,
+            2 * c,
+            2 * c + 1,
+            3 * c + 5,
+            7 * c,
+            7 * c + ARGMAX_LANES - 1,
+        ] {
+            let mut row = vec![0.5f32; len];
+            let mut b = 0;
+            while b <= len {
+                // the tie pair around boundary b, and a lone peak on each side
+                for (i, j) in [
+                    (b.wrapping_sub(1), b),
+                    (b, b + 1),
+                    (b.wrapping_sub(1), b + c - 1),
+                ] {
+                    if i < len && j < len && i < j {
+                        row[i] = 4.0;
+                        row[j] = 4.0;
+                        assert_matches_reference(&row, "tie pair");
+                        assert_eq!(argmax(&row) as usize, i);
+                        // a later partner one ulp larger takes the pick
+                        row[j] = f32::from_bits(4.0f32.to_bits() + 1);
+                        assert_eq!(argmax(&row) as usize, j);
+                        row[i] = 0.5;
+                        row[j] = 0.5;
+                    }
+                }
+                for p in [b.wrapping_sub(1), b] {
+                    if p < len {
+                        row[p] = 4.0;
+                        assert_matches_reference(&row, "lone peak");
+                        assert_eq!(argmax(&row) as usize, p);
+                        row[p] = 0.5;
+                    }
+                }
+                b += c;
+            }
+            // one equal maximum per chunk: the first chunk keeps it
+            let mut row = vec![-1.0f32; len];
+            let mut k = 0;
+            while k < len {
+                row[k] = 2.0;
+                k += c;
+            }
+            assert_matches_reference(&row, "one equal max per chunk");
+            assert_eq!(argmax(&row), 0);
+        }
+    }
+
+    #[test]
+    fn argmax_chunked_all_equal_rows() {
+        for len in [1usize, 7, 8, 9, 255, 256, 257, 511, 512, 513, 1000] {
+            for v in [
+                0.0f32,
+                -0.0,
+                1.0,
+                -1.0,
+                f32::MAX,
+                -f32::MAX,
+                f32::MIN_POSITIVE,
+            ] {
+                let row = vec![v; len];
+                assert_matches_reference(&row, "all equal");
+                assert_eq!(argmax(&row), 0);
+            }
+        }
+        for &n in &REGISTRY_VOCABS {
+            assert_eq!(argmax(&vec![3.25f32; n]), 0);
+        }
+    }
+
+    #[test]
+    fn argmax_chunked_nan_rows() {
+        let nan = f32::NAN;
+        for len in [1usize, 2, 8, 255, 256, 257, 512, 600, 1000] {
+            let mut rng = XorShift32(0x9e37_79b9 ^ len as u32);
+            let finite: Vec<f32> = (0..len)
+                .map(|_| (rng.next() % 997) as f32 - 500.0)
+                .collect();
+            let want = argmax_scalar_reference(&finite);
+            // leading NaN run, trailing NaN run, NaN at the chunk boundaries
+            let mut lead = finite.clone();
+            let mut trail = finite.clone();
+            for k in 0..len.min(3) {
+                lead[k] = nan;
+                trail[len - 1 - k] = nan;
+            }
+            assert_matches_reference(&lead, "leading NaN");
+            assert_matches_reference(&trail, "trailing NaN");
+            let mut edges = finite.clone();
+            let mut b = 0;
+            while b < len {
+                edges[b] = nan;
+                if b > 0 {
+                    edges[b - 1] = nan;
+                }
+                b += ARGMAX_CHUNK;
+            }
+            assert_matches_reference(&edges, "NaN at boundaries");
+            // a NaN right after the maximum never displaces it
+            let mut with_nan = finite.clone();
+            if (want as usize) + 1 < len {
+                with_nan[want as usize + 1] = nan;
+            }
+            assert_eq!(argmax(&with_nan), want);
+            assert_eq!(argmax(&vec![nan; len]), 0);
+            let mut one_finite = vec![nan; len];
+            one_finite[len - 1] = -123.0;
+            assert_eq!(argmax(&one_finite) as usize, len - 1);
+        }
+    }
+
+    #[test]
+    fn argmax_chunked_infinities_and_signed_zero() {
+        let inf = f32::INFINITY;
+        let ninf = f32::NEG_INFINITY;
+        for len in [3usize, 256, 257, 700, 1024] {
+            let mut rng = XorShift32(0xdead_beef ^ len as u32);
+            let finite: Vec<f32> = (0..len).map(|_| (rng.next() % 61) as f32 - 30.0).collect();
+            for pos in [0, len / 2, len - 1, 255.min(len - 1), 256.min(len - 1)] {
+                let mut a = finite.clone();
+                a[pos] = inf;
+                assert_matches_reference(&a, "+inf");
+                let mut b = finite.clone();
+                b[pos] = ninf;
+                assert_matches_reference(&b, "-inf");
+            }
+            // +inf in the first and the tail chunk over a -inf fill
+            let mut both = vec![ninf; len];
+            both[0] = inf;
+            both[len - 1] = inf;
+            assert_eq!(argmax(&both), 0);
+            both[len / 2] = -7.0;
+            assert_eq!(argmax(&both) as usize, len / 2);
+            // signed zero as the maximum in different chunks
+            let mut z = vec![-1.0f32; len];
+            z[len - 1] = 0.0;
+            z[len / 2] = -0.0;
+            assert_matches_reference(&z, "zero chunks");
+            assert_eq!(argmax(&z) as usize, len / 2);
+        }
+    }
+
+    #[test]
+    fn argmax_chunked_every_registry_vocab_size() {
+        for &n in &REGISTRY_VOCABS {
+            for len in [n - 1, n, n + 1] {
+                let mut rng = XorShift32(0xc0ff_ee11 ^ len as u32);
+                let mut row: Vec<f32> = (0..len)
+                    .map(|_| ((rng.next() % 20_001) as f32 - 10_000.0) / 100.0)
+                    .collect();
+                assert_matches_reference(&row, "random");
+                // a unique peak in the first slot, a middle slot, the start of
+                // the (possibly partial) tail chunk and the last slot
+                for pos in [0, len / 3, (len - 1) / ARGMAX_CHUNK * ARGMAX_CHUNK, len - 1] {
+                    row[pos] = 500.0;
+                    assert_matches_reference(&row, "peak");
+                    assert_eq!(argmax(&row) as usize, pos);
+                    row[pos] = 1.0;
+                }
+                // padded-head shape: a -inf pad over the last 1%, then NaN and
+                // +inf poison inside the live range
+                let pad = len / 100;
+                for x in &mut row[len - pad..] {
+                    *x = f32::NEG_INFINITY;
+                }
+                assert_matches_reference(&row, "-inf pad");
+                row[len - pad - 1] = f32::NAN;
+                row[rng.below(len - pad)] = f32::INFINITY;
+                assert_matches_reference(&row, "pad + NaN + inf");
+            }
+        }
+    }
+
+    #[test]
+    fn argmax_chunked_small_alphabet_property() {
+        // Dense collisions over the values that decide every branch (NaN,
+        // +-inf, +-0, small ties), lengths from empty to past three chunks.
+        let alphabet = [
+            f32::NAN,
+            f32::INFINITY,
+            f32::NEG_INFINITY,
+            0.0,
+            -0.0,
+            1.0,
+            2.0,
+            -1.0,
+        ];
+        let mut rng = XorShift32(0x0bad_cafe);
+        for _ in 0..4000 {
+            let len = rng.below(3 * ARGMAX_CHUNK + 20);
+            // each row draws from a random prefix of the alphabet so
+            // finite-heavy and non-finite-heavy rows both occur
+            let k = 1 + rng.below(alphabet.len());
+            let row: Vec<f32> = (0..len).map(|_| alphabet[rng.below(k)]).collect();
+            assert_matches_reference(&row, "small alphabet");
+        }
     }
 
     // O2b-2 overflow-guard: the daemon capacity guards compute
