@@ -1594,6 +1594,77 @@ pub mod owned_glue {
             }
         }
     }
+
+    /// One row of the B3 inventory (lab): a bucket of the load, its per-visit FA2 split caps, and the exact
+    /// gfx1201 profile of the program the owned host builds for it.
+    #[cfg(feature = "lab")]
+    #[derive(Clone, Debug)]
+    pub struct BucketProfile {
+        pub lo: u32,
+        pub hi: u32,
+        pub split_cap: Vec<u16>,
+        pub profile: crate::railgun_decode::Gfx1201Profile,
+    }
+
+    /// Lab (the B3 inventory): the program of every bucket of this load, built on the device exactly as the
+    /// owned host's prepare builds it (registered tables, the receipt corpus, [`build_program`] over the load's
+    /// real weights, state and arena), and its exact gfx1201 profile. Nothing is lowered, attached, leased or
+    /// submitted. The load must be an exact-gfx1201 one with the decode arena (`ensure_decode_arena`) and the
+    /// allocation registry recording since before the first model allocation ([`owned_registry_prelude`]), and
+    /// the retained-PM4 warm token must have run (it compiles what the corpus is built from). One bucket's
+    /// failure is that row's `Err`; the rows after it are still built.
+    #[cfg(feature = "lab")]
+    pub fn capture_gfx1201_profiles(
+        bundle: &mut Inkling2Bundle,
+        gpu: &mut Gpu,
+    ) -> Result<Vec<Result<BucketProfile, String>>, String> {
+        if !hip_bridge::registry::enabled() {
+            return Err(
+                "the allocation registry is not recording (owned_registry_prelude before the load)"
+                    .into(),
+            );
+        }
+        let plans = crate::decode_step::plan_decode_step_buckets(bundle, gpu)?;
+        let kv_f16 = plans
+            .first()
+            .ok_or("inkling2 decode: the load has no bucket")?
+            .key
+            .recipe
+            .kv_f16;
+        let tables = gpu.owned_subst_register()?;
+        crate::owned_program::ensure_corpus(gpu, kv_f16)?;
+        let cfg = &bundle.config;
+        let gw = bundle
+            .gpu_weights
+            .as_ref()
+            .ok_or("inkling2 owned: no gpu weights")?;
+        let gs = bundle
+            .gpu_state
+            .as_mut()
+            .ok_or("inkling2 owned: no gpu state")?;
+        let arena = gs
+            .decode_arena
+            .take()
+            .ok_or("inkling2 owned: no decode arena")?;
+        let rows: Vec<Result<BucketProfile, String>> = plans
+            .iter()
+            .map(|plan| -> Result<BucketProfile, String> {
+                let mut authored = build_program(gpu, cfg, gw, gs, &arena, plan, &tables)?;
+                let profile = crate::railgun_decode::gfx1201_profile(&authored.program);
+                if let Some(token) = authored.order_token.take() {
+                    let _ = gpu.free_tensor(token);
+                }
+                Ok(BucketProfile {
+                    lo: plan.key.bucket.lo,
+                    hi: plan.key.bucket.hi,
+                    split_cap: plan.key.bucket.split_cap.to_vec(),
+                    profile: profile?,
+                })
+            })
+            .collect();
+        gs.decode_arena = Some(arena);
+        Ok(rows)
+    }
 }
 
 /// The kill switch of the owned decode default AND of its allocation registry (developer variable, read from

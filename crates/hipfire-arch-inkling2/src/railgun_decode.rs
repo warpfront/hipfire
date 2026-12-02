@@ -946,13 +946,39 @@ pub fn served_plan_census(plan: &Pm4Plan) -> ServedPlanCensus {
     }
 }
 
+/// Lab: what the exact-gfx1201 profile of one program is (the B3 inventory row): the mixed-profile digest, the
+/// shape of the planned candidate (internal boundaries, isolated gaps, `WaitIdle + InterNode` count, protected
+/// `System` positions, head-obligation sites), and two digests of the node sequence that say what differs when
+/// two digests do (`symbols_sha256`: ordered symbols; `launch_sha256`: ordered grid, block and dynamic LDS).
+#[cfg(feature = "lab")]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Gfx1201Profile {
+    pub digest: String,
+    pub nodes: usize,
+    pub internal: usize,
+    pub gaps: Vec<usize>,
+    pub inter_node: usize,
+    pub system_positions: Vec<usize>,
+    pub other: usize,
+    pub head_sites: Vec<usize>,
+    pub symbols_sha256: String,
+    pub launch_sha256: String,
+}
+
 /// Lab: the mixed-profile digest of an exact-gfx1201 `program` planned as the attach's candidate: the plan
 /// over the policy's admission comparator (the product table with the writer-side row at `WaitIdle +
 /// InterNode` and the pinned receipts attached), which equals the candidate boundary by boundary wherever the
 /// attach holds. The one function the census, the host's refusal log and the pins agree on.
 #[cfg(feature = "lab")]
 pub fn gfx1201_profile_digest(program: &KernelProgram) -> Result<String, String> {
+    gfx1201_profile(program).map(|p| p.digest)
+}
+
+/// Lab: [`Gfx1201Profile`] of `program`, planned exactly as [`gfx1201_profile_digest`] always did.
+#[cfg(feature = "lab")]
+pub fn gfx1201_profile(program: &KernelProgram) -> Result<Gfx1201Profile, String> {
     use railgun::plan::{Hazard, Visibility};
+    use sha2::{Digest, Sha256};
     let bare = CacheTable::for_arch(&program.arch).ok_or("no cache table for the program arch")?;
     let auth = railgun::g4::pinned_gfx1201()?;
     let source = format!(
@@ -971,7 +997,27 @@ pub fn gfx1201_profile_digest(program: &KernelProgram) -> Result<String, String>
     }
     cmp.attach_receipts(&auth.table, &source, 1 << 20)?;
     let tier = plan(program, &cmp, RowPolicy::TierD);
-    railgun::g4::mixed_profile_digest(program, &tier)
+    let digest = railgun::g4::mixed_profile_digest(program, &tier)?;
+    let census = served_plan_census(&tier);
+    let (mut symbols, mut launches) = (Sha256::new(), Sha256::new());
+    for n in &program.nodes {
+        symbols.update(n.symbol.as_bytes());
+        symbols.update([0u8]);
+        launches.update(format!("{:?} {:?} {}\n", n.grid, n.block, n.dynamic_lds).as_bytes());
+    }
+    let hex = |d: [u8; 32]| d.iter().map(|b| format!("{b:02x}")).collect::<String>();
+    Ok(Gfx1201Profile {
+        digest,
+        nodes: program.nodes.len(),
+        internal: census.internal,
+        gaps: census.empty_positions,
+        inter_node: census.inter_node,
+        system_positions: census.system_positions,
+        other: census.other,
+        head_sites: head_obligation_sites(program),
+        symbols_sha256: hex(symbols.finalize().into()),
+        launch_sha256: hex(launches.finalize().into()),
+    })
 }
 
 /// Steps 1-5 of the module doc (exact gfx1151: steps 1-4, then the strict plan with no attach). Pure over

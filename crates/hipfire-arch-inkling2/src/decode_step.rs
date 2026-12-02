@@ -1105,6 +1105,21 @@ pub fn plan_decode_step_with(
         .get(bi)
         .filter(|b| b.lo <= n_full)
         .ok_or_else(|| format!("inkling2 decode: no bucket for {n_full} keys"))?;
+    let key = step_key(bundle, gpu, gs, arena, bucket, taps)?;
+    Ok(DecodeStepPlan { key })
+}
+
+/// The selection key of a step in `bucket` of the load's `arena`: the recipe the step runs on this device
+/// (taps, producer fusion, route row), the load's schedule and capacity. Shared by [`plan_decode_step_with`]
+/// and the lab bucket enumeration, so both build the same key.
+fn step_key(
+    bundle: &Inkling2Bundle,
+    gpu: &Gpu,
+    gs: &Inkling2GpuState,
+    arena: &DecodeArena,
+    bucket: DecodeBucket,
+    taps: bool,
+) -> Result<DecodeStepKey, String> {
     let mut recipe = arena.recipe;
     if taps && arena.taps.is_none() {
         return Err(
@@ -1114,17 +1129,46 @@ pub fn plan_decode_step_with(
     recipe.taps = taps;
     recipe.fused_producer = fused_producer_selected(gpu, gs.prefill_routes);
     recipe.route_row = route_row_selected(gpu, &bundle.config, gs.prefill_routes);
-    Ok(DecodeStepPlan {
-        key: DecodeStepKey {
-            load_generation: arena.load_generation,
-            layout_epoch: rdna_compute::scratch::scratch_growth_epoch(),
-            device: arena.device.clone(),
-            recipe,
-            schedule: arena.schedule.clone(),
-            capacity: arena.capacity,
-            bucket,
-        },
+    Ok(DecodeStepKey {
+        load_generation: arena.load_generation,
+        layout_epoch: rdna_compute::scratch::scratch_growth_epoch(),
+        device: arena.device.clone(),
+        recipe,
+        schedule: arena.schedule.clone(),
+        capacity: arena.capacity,
+        bucket,
     })
+}
+
+/// Lab (the B3 inventory): one plain-AR plan per bucket of the load's arena, in bucket order, with the same
+/// key [`plan_decode_step`] gives a position inside the bucket. None of the position checks run: a bucket's
+/// program does not depend on the live cursor, only on the key (the staged input carries the position).
+#[cfg(feature = "lab")]
+pub fn plan_decode_step_buckets(
+    bundle: &Inkling2Bundle,
+    gpu: &Gpu,
+) -> Result<Vec<DecodeStepPlan>, String> {
+    let gs = bundle
+        .gpu_state
+        .as_ref()
+        .ok_or("inkling2 decode: no gpu state")?;
+    let arena = gs
+        .decode_arena
+        .as_ref()
+        .ok_or("inkling2 decode: this load has no decode arena (ensure_decode_arena)")?;
+    if !prefill_supported(bundle, gpu) {
+        return Err("inkling2 decode: the blocked one-row body is unsupported on this load".into());
+    }
+    if !gs.attn_fa2 {
+        return Err("inkling2 decode: the frozen body needs the FA2 decode attention".into());
+    }
+    arena
+        .buckets
+        .iter()
+        .map(|&bucket| {
+            step_key(bundle, gpu, gs, arena, bucket, false).map(|key| DecodeStepPlan { key })
+        })
+        .collect()
 }
 
 /// Stage one step's input: gather the token's packed row and the absolute
