@@ -162,10 +162,7 @@ fn ledger_allocs(path: &Path) -> Result<BTreeMap<u64, u64>, String> {
 
 /// The capture's loader tables and target probes (`tables-ctx<N>.json`): the expected tables by base, the
 /// allocation probes, and the live table bytes (which the capture verified equal the loader's).
-fn load_tables(
-    path: &Path,
-    view: &mut LedgerView,
-) -> Result<BTreeMap<u64, ExpectedTable>, String> {
+fn load_tables(path: &Path, view: &mut LedgerView) -> Result<BTreeMap<u64, ExpectedTable>, String> {
     let text = std::fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))?;
     let v: Value = serde_json::from_str(&text).map_err(|e| e.to_string())?;
     for p in v["probes"].as_array().ok_or("probes")? {
@@ -597,8 +594,8 @@ fn plan_report(program: &KernelProgram) -> Result<Value, String> {
         .filter(|&j| writers.contains(&syms[j]) && syms[j - 1] == syms[j])
         .collect();
     let tier_c = boundary_census(&tier);
-    let planned_gaps: Vec<usize> = serde_json::from_value(tier_c["empty_positions"].clone())
-        .map_err(|e| e.to_string())?;
+    let planned_gaps: Vec<usize> =
+        serde_json::from_value(tier_c["empty_positions"].clone()).map_err(|e| e.to_string())?;
     let redline_gaps: Vec<usize> = (1..syms.len()).filter(|&j| rgap[j]).collect();
     // The boundary at every System site Redline emits: the planner's visibility and edge hazards there.
     let at_system: Vec<Value> = (1..syms.len())
@@ -616,12 +613,36 @@ fn plan_report(program: &KernelProgram) -> Result<Value, String> {
             .iter()
             .zip(&tier.boundaries)
             .all(|(a, b)| a.visibility == b.visibility && a.split == b.split);
+    // The mixed-profile digest of the candidate (= comparator, boundary by boundary) and the disjointness the
+    // predicate also requires, so a refused Q8 attach names its cause (an unpinned digest, or overlapping bindings).
+    let disjoint = {
+        let mut r: Vec<(u64, u64, usize)> = program
+            .resources
+            .iter()
+            .enumerate()
+            .map(|(i, b)| (b.base, b.base.saturating_add(b.bytes), i))
+            .collect();
+        r.sort_unstable();
+        let bad: Vec<(usize, usize)> = r
+            .windows(2)
+            .filter(|w| w[1].0 < w[0].1)
+            .map(|w| (w[0].2, w[1].2))
+            .collect();
+        let empty = program.resources.iter().filter(|b| b.bytes == 0).count();
+        json!({"overlapping_pairs": bad.len(), "first_overlaps": bad.iter().take(6).collect::<Vec<_>>(), "empty_bindings": empty})
+    };
+    let mixed_digest = match railgun::g4::mixed_profile_digest(program, &tier) {
+        Ok(d) => json!({"digest": d}),
+        Err(e) => json!({"error": e}),
+    };
     Ok(json!({
         "attach": match &attach { Ok(a) => json!({"ok": true, "rows": a.rows, "domain_resources": a.domain_resources}),
                                   Err(e) => json!({"ok": false, "error": e}) },
         "attached": boundary_census(&attached),
         "comparator": tier_c,
         "attached_equals_comparator": same,
+        "bindings": disjoint,
+        "mixed_profile": mixed_digest,
         "as_is_product_table": boundary_census(&asis_plan),
         "strict": boundary_census(&strict),
         "redline": {"waits": rw, "inter_node": ri, "system": rs, "gaps": redline_gaps.len(), "gap_positions": redline_gaps},
@@ -661,8 +682,10 @@ fn swap_plants(
         let mut fewer = expected.clone();
         fewer.remove(base);
         let r = author_program(records, table, view, &fewer);
-        out.push(json!({"plant": format!("table not owned by the loader: {}", et.what),
-                        "refused": r.is_err(), "error": r.err()}));
+        out.push(
+            json!({"plant": format!("table not owned by the loader: {}", et.what),
+                        "refused": r.is_err(), "error": r.err()}),
+        );
     }
     Value::Array(out)
 }
@@ -692,8 +715,7 @@ fn census(dir: &Path, out: &Path, closed: Option<bool>) -> Result<(), String> {
         let tables_path = dir.join(format!("tables-ctx{ctx}.json"));
         let expected: BTreeMap<u64, ExpectedTable> = if tables_path.exists() {
             view.live = true;
-            view.allocs =
-                ledger_allocs(&dir.join(format!("ledger-frozen-ctx{ctx}.jsonl")))?;
+            view.allocs = ledger_allocs(&dir.join(format!("ledger-frozen-ctx{ctx}.jsonl")))?;
             load_tables(&tables_path, &mut view)?
         } else {
             BTreeMap::new()

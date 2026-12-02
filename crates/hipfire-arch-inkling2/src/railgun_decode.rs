@@ -64,7 +64,7 @@ use hip_bridge::DeviceBuffer;
 use hipfire_runtime::llama::WeightTensor;
 use railgun::g4::{G4Attach, G4Backing};
 use railgun::kernel::KernelProgram;
-use railgun::plan::{plan, plan_gfx1151_pm_twins, CacheTable, Pm4Plan, RowPolicy};
+use railgun::plan::{plan, plan_gfx1151_pm_twins, CacheTable, Pm4Plan, RowPolicy, Rung};
 use railgun::window::{NodeImage, Quiescence, WindowQueue};
 use railgun::Binding;
 use rdna_compute::owned_subst::OwnedArch;
@@ -846,6 +846,134 @@ fn hazard_table(program: &KernelProgram) -> Result<CacheTable, Declined> {
         .ok_or_else(|| Declined::load(DeclineReason::NotQualifiedDevice))
 }
 
+/// The dispatches before which Redline's shipped gfx12 tape emits `WaitIdle + System` by the name of the
+/// consumer (`GFX12-WAR-AUDIT` section 3: a writer-name keyed pre-dispatch acquire; the destination page was
+/// never VMEM-loaded, so the planner derives only `InterNode` there). Redline's census on the real recapture
+/// has exactly one such boundary: node 973 `mq_rotate_x` (F16) and node 1069 (Q8).
+pub const HEAD_OBLIGATION_SYMBOLS: [&str; 2] = ["mq_rotate_x", "fused_silu_mul_mq_rotate"];
+
+/// The boundary indices of `program` the head obligation covers (boundary `j` precedes node `j`; node 0's
+/// entry acquire is already `System`).
+pub fn head_obligation_sites(program: &KernelProgram) -> Vec<usize> {
+    program
+        .nodes
+        .iter()
+        .enumerate()
+        .filter(|(j, n)| *j > 0 && HEAD_OBLIGATION_SYMBOLS.contains(&n.symbol.as_str()))
+        .map(|(j, _)| j)
+        .collect()
+}
+
+/// Strengthen the boundary before every [`head_obligation_sites`] node of an exact-gfx1201 plan to
+/// `WaitIdle + System`: the owned program keeps Redline's name-keyed pre-dispatch System as an explicit
+/// obligation of its own (the attached G4 plan derives `WaitIdle + InterNode` there). A stronger boundary is
+/// legal for the plan guard (it floors, never equates). Returns the sites.
+pub fn apply_head_obligation(program: &KernelProgram, plan: &mut Pm4Plan) -> Vec<usize> {
+    let sites = head_obligation_sites(program);
+    for &j in &sites {
+        let v = &mut plan.boundaries[j].visibility;
+        v.wait_idle = true;
+        v.acquire = Rung::System;
+    }
+    sites
+}
+
+/// The obligation as a check: `WaitIdle + System` before every head site, else the error names the node.
+pub fn check_head_obligation(
+    program: &KernelProgram,
+    plan: &Pm4Plan,
+) -> Result<Vec<usize>, String> {
+    let sites = head_obligation_sites(program);
+    for &j in &sites {
+        let v = plan
+            .boundaries
+            .get(j)
+            .ok_or_else(|| format!("head obligation: the plan has no boundary {j}"))?
+            .visibility;
+        if !(v.wait_idle && v.acquire == Rung::System) {
+            return Err(format!(
+                "head obligation: the boundary before {} (node {j}) is {v:?}, not WaitIdle + System \
+                 (Redline's name-keyed pre-dispatch acquire)",
+                program.nodes[j].symbol
+            ));
+        }
+    }
+    Ok(sites)
+}
+
+/// The visibility census of a served plan over its internal boundaries `1..N` (boundary 0 is the entry
+/// acquire): the numbers the exact-gfx1201 route is registered by (F16 `0 / 974 / 1` with the System at 973,
+/// Q8 `48 / 1022 / 1` with the System at 1069 on the closed program).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ServedPlanCensus {
+    /// Internal boundaries (`N - 1`).
+    pub internal: usize,
+    /// Boundaries with neither a wait nor an acquire (the approved mixed profile's isolated gaps).
+    pub empty_positions: Vec<usize>,
+    /// `WaitIdle + InterNode` boundaries.
+    pub inter_node: usize,
+    /// `WaitIdle + System` boundaries, by position.
+    pub system_positions: Vec<usize>,
+    /// Any other visibility.
+    pub other: usize,
+    /// The plan carries the authenticated G4 admission witness.
+    pub g4_witness: bool,
+}
+
+/// [`ServedPlanCensus`] of `plan`.
+pub fn served_plan_census(plan: &Pm4Plan) -> ServedPlanCensus {
+    let (mut empty_positions, mut system_positions) = (Vec::new(), Vec::new());
+    let (mut inter_node, mut other) = (0usize, 0usize);
+    for (j, b) in plan.boundaries.iter().enumerate().skip(1) {
+        let v = b.visibility;
+        if v.is_empty() && !v.pre_writer {
+            empty_positions.push(j);
+        } else if v.wait_idle && v.acquire == Rung::InterNode {
+            inter_node += 1;
+        } else if v.wait_idle && v.acquire == Rung::System {
+            system_positions.push(j);
+        } else {
+            other += 1;
+        }
+    }
+    ServedPlanCensus {
+        internal: plan.boundaries.len().saturating_sub(1),
+        empty_positions,
+        inter_node,
+        system_positions,
+        other,
+        g4_witness: plan.g4_admission.is_some(),
+    }
+}
+
+/// Lab: the mixed-profile digest of an exact-gfx1201 `program` planned as the attach's candidate: the plan
+/// over the policy's admission comparator (the product table with the writer-side row at `WaitIdle +
+/// InterNode` and the pinned receipts attached), which equals the candidate boundary by boundary wherever the
+/// attach holds. The one function the census, the host's refusal log and the pins agree on.
+#[cfg(feature = "lab")]
+pub fn gfx1201_profile_digest(program: &KernelProgram) -> Result<String, String> {
+    use railgun::plan::{Hazard, Visibility};
+    let bare = CacheTable::for_arch(&program.arch).ok_or("no cache table for the program arch")?;
+    let auth = railgun::g4::pinned_gfx1201()?;
+    let source = format!(
+        "railgun/receipts/g4/{} sha256={}",
+        program.arch, auth.sha256
+    );
+    let mut cmp = bare;
+    for row in &mut cmp.rows {
+        if row.hazard == Hazard::WarPreWriter {
+            row.visibility = Visibility {
+                wait_idle: true,
+                acquire: Rung::InterNode,
+                pre_writer: true,
+            };
+        }
+    }
+    cmp.attach_receipts(&auth.table, &source, 1 << 20)?;
+    let tier = plan(program, &cmp, RowPolicy::TierD);
+    railgun::g4::mixed_profile_digest(program, &tier)
+}
+
 /// Steps 1-5 of the module doc (exact gfx1151: steps 1-4, then the strict plan with no attach). Pure over
 /// `env`; stages nothing.
 pub fn admit(
@@ -913,6 +1041,19 @@ pub fn admit(
         .plan_g4(program, &backing)
         .map_err(|_| Declined::load(DeclineReason::NotQualifiedDevice))?;
     let attach = attach.map_err(|e| {
+        // Lab, exact gfx1201: a refused boundary names the program's mixed-profile digest, the key an unpinned
+        // Q8 profile is refused by (`railgun::g4` approves a digest, never a shape).
+        #[cfg(feature = "lab")]
+        let e = if OwnedArch::from_name(&program.arch) == Some(OwnedArch::Gfx1201)
+            && e.contains("boundary ")
+        {
+            match gfx1201_profile_digest(program) {
+                Ok(d) => format!("{e} [mixed profile {d}]"),
+                Err(why) => format!("{e} [no mixed profile: {why}]"),
+            }
+        } else {
+            e
+        };
         // Per-load attach refusals are logged with their reason (STATUS gate 6).
         eprintln!("[inkling2] owned G4 attach refused: {e}");
         // A table that does not authenticate, or a live stack that is not the probe stack, is the load's
@@ -942,8 +1083,15 @@ pub fn admit(
     if attach.rows != G4_ROWS || attach.domain_resources != hazard.len() {
         return Err(Declined::bucket(DeclineReason::PartialAttach));
     }
+    let mut g4_plan = g4_plan;
     if !g4_plan.is_single_segment(program.nodes.len()) {
         return Err(Declined::bucket(DeclineReason::TraceNotFullyDependent));
+    }
+    // Exact gfx1201: the served plan carries Redline's name-keyed pre-dispatch System (the head obligation).
+    if OwnedArch::from_name(&program.arch) == Some(OwnedArch::Gfx1201) {
+        apply_head_obligation(program, &mut g4_plan);
+        check_head_obligation(program, &g4_plan)
+            .map_err(|e| Declined::bucket(DeclineReason::Other(e)))?;
     }
     let generations = ledger.iter().map(|e| (e.role, e.seq)).collect();
     Ok(Admission {
@@ -2701,6 +2849,131 @@ mod tests {
             assert_eq!(d.reason, DeclineReason::NotQualifiedDevice);
         }
         assert_eq!(r9.planned.get(), 0);
+    }
+
+    /// The exact-gfx1201 fixture whose second node is the head site (`mq_rotate_x`), with an attached plan whose
+    /// boundary there is `WaitIdle + InterNode` (what the planner derives on the real effects).
+    fn r9_head_mock() -> (Mock, KernelProgram) {
+        use railgun::plan::{Rung, Visibility};
+        let mut p = r9_fixture();
+        p.nodes[1].symbol = "mq_rotate_x".into();
+        let mut attached = plan(
+            &p,
+            &CacheTable::for_arch("gfx1201").unwrap(),
+            RowPolicy::TierD,
+        );
+        attached.boundaries[1].visibility = Visibility {
+            wait_idle: true,
+            acquire: Rung::InterNode,
+            pre_writer: true,
+        };
+        let m = r9_mock();
+        *m.attach.borrow_mut() = Ok((attached, attach_ok(4, 2)));
+        (m, p)
+    }
+
+    /// The served plan of the exact-gfx1201 route carries Redline's name-keyed pre-dispatch System at the head
+    /// site, and only there; the obligation check refuses a downgraded plan; node 0 and a body without a head
+    /// symbol are untouched.
+    #[test]
+    fn gfx1201_serves_the_head_obligation_system_and_nothing_else_changes() {
+        use railgun::plan::{Rung, Visibility};
+        let (m, p) = r9_head_mock();
+        let a = admit(&m, &p, &owners()).expect("admitted");
+        let c = served_plan_census(&a.plan);
+        assert_eq!(c.system_positions, vec![1], "System at the head site");
+        assert_eq!((c.inter_node, c.other, c.internal), (0, 0, 1));
+        assert_eq!(head_obligation_sites(&p), vec![1]);
+        assert_eq!(check_head_obligation(&p, &a.plan), Ok(vec![1]));
+        // A downgraded plan is refused by the check, naming the node.
+        let mut down = a.plan.clone();
+        down.boundaries[1].visibility = Visibility {
+            wait_idle: true,
+            acquire: Rung::InterNode,
+            pre_writer: true,
+        };
+        let why = check_head_obligation(&p, &down).expect_err("downgraded head");
+        assert!(
+            why.contains("mq_rotate_x") && why.contains("node 1"),
+            "{why}"
+        );
+        // A body with no head symbol is served as the attach planned it.
+        let m = r9_mock();
+        let planned = m.attach.borrow().clone().unwrap().0;
+        let a = admit(&m, &r9_fixture(), &owners()).expect("admitted");
+        assert!(head_obligation_sites(&r9_fixture()).is_empty());
+        assert_eq!(
+            format!("{:?}", a.plan.boundaries),
+            format!("{:?}", planned.boundaries)
+        );
+        // The head symbol at node 0 is the entry acquire, not a boundary of the obligation.
+        let mut p0 = r9_fixture();
+        p0.nodes[0].symbol = "mq_rotate_x".into();
+        assert!(head_obligation_sites(&p0).is_empty());
+        // gfx1100 never gets the obligation (its plan is the attach's, boundary for boundary).
+        let mut g = fixture();
+        g.nodes[1].symbol = "mq_rotate_x".into();
+        let m = mock();
+        let planned = m.attach.borrow().clone().unwrap().0;
+        let a = admit(&m, &g, &owners()).expect("admitted");
+        assert_eq!(
+            format!("{:?}", a.plan.boundaries),
+            format!("{:?}", planned.boundaries)
+        );
+    }
+
+    /// Fail-closed negatives of the exact-gfx1201 admission (each is a typed decline of the whole token, before
+    /// any lowering or stage): missing provenance (registry off, a freed ledger interval), and the attach refusal
+    /// of a profile that is not pinned (a gap boundary), which names the nodes either side of the boundary and
+    /// is bucket-sticky.
+    #[test]
+    fn gfx1201_negatives_decline_before_lowering() {
+        let (mut m, p) = r9_head_mock();
+        m.enabled = false;
+        expect_load(
+            admit(&m, &p, &owners()).expect_err("registry off"),
+            DeclineReason::RegistryNotEnabled,
+        );
+        let (m, p) = r9_head_mock();
+        m.live.borrow_mut().clear();
+        expect_load(
+            admit(&m, &p, &owners()).expect_err("no ledger entry"),
+            DeclineReason::LedgerMissingEntry,
+        );
+        // The unpinned-profile refusal of the real attach (Q8 mixed trace whose digest is not approved).
+        let (m, p) = r9_head_mock();
+        let refused =
+            "G4 attach refused: boundary 1 is Visibility { wait_idle: false, acquire: None, \
+                       pre_writer: false }, not WaitIdle + InterNode"
+                .to_string();
+        let strict = plan(
+            &p,
+            &CacheTable::for_arch("gfx1201").unwrap(),
+            RowPolicy::UnreceiptedSystem,
+        );
+        *m.attach.borrow_mut() = Ok((strict, Err(refused)));
+        let d = admit(&m, &p, &owners()).expect_err("unpinned profile");
+        assert_eq!(d.scope, DeclineScope::BucketSticky);
+        match d.reason {
+            DeclineReason::G4InnerErr(s) => {
+                assert!(s.contains("nodes 0=w -> 1=mq_rotate_x"), "{s}");
+                assert!(s.contains("not WaitIdle + InterNode"), "{s}");
+            }
+            other => panic!("{other:?}"),
+        }
+        // A table or stack drift of the attach is the load's condition.
+        let (m, p) = r9_head_mock();
+        let strict = plan(
+            &p,
+            &CacheTable::for_arch("gfx1201").unwrap(),
+            RowPolicy::UnreceiptedSystem,
+        );
+        *m.attach.borrow_mut() = Ok((
+            strict,
+            Err("G4 table does not authenticate to its digest".into()),
+        ));
+        let d = admit(&m, &p, &owners()).expect_err("table drift");
+        assert_eq!(d.scope, DeclineScope::LoadSticky);
     }
 
     #[test]

@@ -435,6 +435,45 @@ impl DecodeServe {
         }
     }
 
+    /// One token of the lab exact-gfx1201 (R9700) owned route: the PM4-eligible branch of [`Self::step`] under
+    /// [`OwnedDecodePolicy::TryQualifiedGfx1201`]. The route is [`Self::owned_step`] (R's own warm token is the
+    /// load's warm path: the first token of the load is the incumbent's eager warm token, a bypass that counts
+    /// nothing; a refusal runs the incumbent PM4 controller for the whole token before anything is staged) with
+    /// the Halo hook's decline discipline in front of it:
+    ///
+    /// * a session-sticky decline (an earlier state-inconsistency plan error) runs the incumbent for this token
+    ///   without planning the owned route again, counted as a sticky hit, until a reset lifts it;
+    /// * a step plan that fails is never silent: one log line, one `plan_declines` count (also a fallback
+    ///   token). A stale visit cursor or tag latches the decline for the session; any other plan error (an
+    ///   input the incumbent refuses with its own error) declines this token only.
+    #[cfg(feature = "lab")]
+    fn gfx1201_owned_step(
+        &mut self,
+        bundle: &mut Inkling2Bundle,
+        gpu: &mut Gpu,
+        token_id: u32,
+        pos: usize,
+        logits: &mut Vec<f32>,
+    ) -> OwnedStep {
+        if self.owned.take_session_sticky_token() {
+            return OwnedStep::ToR;
+        }
+        if let Err(e) = crate::decode_step::plan_decode_step_with(bundle, gpu, pos, false) {
+            let session = crate::decode_step::visit_state_inconsistency(bundle, pos).is_some();
+            self.owned.decline_plan(e.clone(), session);
+            let lasts = if session {
+                "the owned route stays declined until the session resets"
+            } else {
+                "this token only"
+            };
+            eprintln!(
+                "[inkling2] gfx1201 owned decode declined (plan error: {e}); the token runs on retained PM4; {lasts}"
+            );
+            return OwnedStep::ToR;
+        }
+        self.owned_step(bundle, gpu, token_id, pos, logits)
+    }
+
     /// One token on the lab Halo owned route: exact gfx1151 with [`OwnedDecodePolicy::TryQualifiedGfx1151`],
     /// reached from [`Self::step`] in place of the unpinned-Halo eager return. The controller
     /// ([`crate::owned_route::OwnedController::step`]) decides everything the XTX route's controller decides;
@@ -822,14 +861,13 @@ impl DecodeServe {
         let lab_route_r = self.lab_route_r;
         #[cfg(not(feature = "lab"))]
         let lab_route_r = false;
-        #[cfg(feature = "lab")]
-        let owned_applies = (gfx1100_owned_applies(backend, policy, lab_route_r)
-            && !gpu.arch_caps.is_gfx1201())
-            || (gfx1201_owned_applies(backend, policy, lab_route_r) && gpu.arch_caps.is_gfx1201());
-        #[cfg(not(feature = "lab"))]
-        let owned_applies = gfx1100_owned_applies(backend, policy, lab_route_r);
-        if owned_applies {
-            match self.owned_step(bundle, gpu, token_id, pos, logits) {
+        if let Some(hook) = owned_hook(backend, policy, lab_route_r, gpu.arch_caps.is_gfx1201()) {
+            let r = match hook {
+                OwnedHook::Gfx1100 => self.owned_step(bundle, gpu, token_id, pos, logits),
+                #[cfg(feature = "lab")]
+                OwnedHook::Gfx1201 => self.gfx1201_owned_step(bundle, gpu, token_id, pos, logits),
+            };
+            match r {
                 OwnedStep::Committed => {
                     self.announce("owned whole-step railgun program");
                     self.last = Some(ServeRoute::Owned);
@@ -1258,6 +1296,15 @@ pub mod owned_glue {
 
         pub fn counters(&self) -> OwnedCounters {
             self.ctl.counters()
+        }
+
+        /// The visibility census of the plan the held program is served under (lab; `None` while no program
+        /// is held).
+        #[cfg(feature = "lab")]
+        pub(super) fn served_plan_census(&self) -> Option<crate::railgun_decode::ServedPlanCensus> {
+            self.ctl
+                .program()
+                .map(|p| crate::railgun_decode::served_plan_census(p.admitted.plan()))
         }
 
         /// Release the held program: its queue and its order token (idle: every owned step blocks to
@@ -1730,6 +1777,34 @@ fn gfx1201_owned_applies(backend: DecodeBackend, policy: OwnedDecodePolicy, rout
     backend == DecodeBackend::Pm4 && policy == OwnedDecodePolicy::TryQualifiedGfx1201 && !route_r
 }
 
+/// Which owned hook takes a PM4-eligible token.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum OwnedHook {
+    /// Exact gfx1100: the product default (G4 attach on the pinned gfx1100 table).
+    Gfx1100,
+    /// Exact gfx1201 (lab opt-in): [`DecodeServe::gfx1201_owned_step`].
+    #[cfg(feature = "lab")]
+    Gfx1201,
+}
+
+/// The owned hook of this token, if any: the device decides which policy's hook is reachable, so a policy of
+/// one exact arch never runs on another card's device (a gfx1201 policy on any other card, or a gfx1100 policy
+/// on gfx1201, takes the incumbent PM4 route).
+fn owned_hook(
+    backend: DecodeBackend,
+    policy: OwnedDecodePolicy,
+    route_r: bool,
+    exact_gfx1201: bool,
+) -> Option<OwnedHook> {
+    #[cfg(feature = "lab")]
+    if exact_gfx1201 {
+        return gfx1201_owned_applies(backend, policy, route_r).then_some(OwnedHook::Gfx1201);
+    }
+    #[cfg(not(feature = "lab"))]
+    let _ = exact_gfx1201;
+    gfx1100_owned_applies(backend, policy, route_r).then_some(OwnedHook::Gfx1100)
+}
+
 /// Whether the Halo owned program takes a token the step's pick routed to eager with `why`: the Halo policy
 /// on exact gfx1151, no lab bypass, and `why` is exactly the unpinned-gfx1151 reason (`unpinned`, what
 /// [`gfx1151_unpinned_eager`] answers), so the kill switch, a refused arena, an unadmitted row and every
@@ -1781,6 +1856,20 @@ pub fn owned_stats(bundle: &Inkling2Bundle) -> Option<owned_glue::OwnedStats> {
         .and_then(|gs| gs.decode_serve.as_ref())
         .filter(|s| s.policy.is_some_and(|p| p != OwnedDecodePolicy::Incumbent))
         .map(|s| s.owned.stats())
+}
+
+/// Lab: the visibility census of the plan the load's held owned program is served under (`None` before its
+/// first prepare, or while the load is on the incumbent policy).
+#[cfg(feature = "lab")]
+pub fn owned_served_plan(
+    bundle: &Inkling2Bundle,
+) -> Option<crate::railgun_decode::ServedPlanCensus> {
+    bundle
+        .gpu_state
+        .as_ref()
+        .and_then(|gs| gs.decode_serve.as_ref())
+        .filter(|s| s.policy.is_some_and(|p| p != OwnedDecodePolicy::Incumbent))
+        .and_then(|s| s.owned.served_plan_census())
 }
 
 /// Lab: ask R for the following tokens (`true`) or let the owned route take them again (`false`): the per-call
@@ -2994,6 +3083,91 @@ mod halo_route_tests {
             &u,
             Some(&u)
         ));
+    }
+
+    /// The device and the policy together select the hook: the gfx1201 hook is reached only on exact gfx1201
+    /// under its policy, on the PM4 backend, with no lab bypass; a wrong arch (the gfx1201 policy elsewhere, the
+    /// gfx1100 policy on gfx1201), the incumbent policy and every non-PM4 backend take the incumbent route. The
+    /// kill switch (`HIPFIRE_GRAPH=0`) is an eager pick that never reaches a hook.
+    #[test]
+    fn the_hook_is_selected_by_the_policy_and_the_exact_device() {
+        for policy in ALL_POLICIES
+            .into_iter()
+            .chain([OwnedDecodePolicy::TryQualifiedGfx1201])
+        {
+            for backend in [
+                DecodeBackend::Eager,
+                DecodeBackend::Graph,
+                DecodeBackend::Pm4,
+            ] {
+                for route_r in [false, true] {
+                    for gfx1201 in [false, true] {
+                        let want = if backend == DecodeBackend::Pm4 && !route_r {
+                            match (policy, gfx1201) {
+                                (OwnedDecodePolicy::TryQualifiedGfx1201, true) => {
+                                    Some(OwnedHook::Gfx1201)
+                                }
+                                (OwnedDecodePolicy::TryQualifiedGfx1100, false) => {
+                                    Some(OwnedHook::Gfx1100)
+                                }
+                                _ => None,
+                            }
+                        } else {
+                            None
+                        };
+                        assert_eq!(
+                            owned_hook(backend, policy, route_r, gfx1201),
+                            want,
+                            "{policy:?} {backend:?} route_r {route_r} gfx1201 {gfx1201}"
+                        );
+                    }
+                }
+            }
+        }
+        assert_eq!(
+            route_of_pick(Err(Pick::from(EagerReason::Killed))),
+            PickRoute::Eager(EagerReason::Killed)
+        );
+    }
+
+    /// The gfx1201 hook's decline discipline (the Halo hook's, counters shared): a per-call plan error is
+    /// counted once (a fallback token, never an owned step) and sticks nothing; a state-inconsistency error
+    /// latches the session, every later token is a counted sticky hit without a plan, and a reset lifts it.
+    #[test]
+    fn the_gfx1201_hook_counts_plan_declines_and_sticks_a_state_error_per_session() {
+        let mut route = owned_glue::OwnedRoute::default();
+        assert!(!route.take_session_sticky_token());
+        route.decline_plan("pos 9 != seq_pos 4 (out-of-order)".into(), false);
+        let c = route.counters();
+        assert_eq!(
+            (
+                c.plan_declines,
+                c.fallback_tokens,
+                c.sticky_hits,
+                c.owned_steps
+            ),
+            (1, 1, 0, 0)
+        );
+        assert!(
+            !route.take_session_sticky_token(),
+            "a per-call decline does not stick"
+        );
+        route.decline_plan("visit 7 cursor 5 != pos 4".into(), true);
+        assert!(route.stats().session_sticky.is_some());
+        assert!(route.take_session_sticky_token());
+        assert!(route.take_session_sticky_token());
+        let c = route.counters();
+        assert_eq!(
+            (c.plan_declines, c.sticky_hits, c.fallback_tokens),
+            (2, 2, 4)
+        );
+        assert!(!c.is_clean());
+        route.reset_session();
+        assert!(route.stats().session_sticky.is_none());
+        assert!(
+            !route.take_session_sticky_token(),
+            "a reset re-admits the owned route"
+        );
     }
 
     #[test]

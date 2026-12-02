@@ -236,6 +236,11 @@ impl<P, K: Clone + PartialEq> OwnedController<P, K> {
         self.slot.is_some()
     }
 
+    /// The program held (idle) for the active key, if any.
+    pub fn program(&self) -> Option<&P> {
+        self.slot.as_ref().map(|s| &s.program)
+    }
+
     /// Take the held program (idle) out of the controller, so the caller can return its device memory before
     /// it drops ([`OwnedHost::retire`] does the same for a program the controller drops itself).
     pub fn take_program(&mut self) -> Option<P> {
