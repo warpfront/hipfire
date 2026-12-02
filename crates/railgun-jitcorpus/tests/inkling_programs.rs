@@ -395,20 +395,23 @@ fn the_fused_owned_programs_are_the_owned_lists_with_the_route_pair_fused() {
 
 /// The Halo (exact gfx1151) owned whole-step programs: `(id, distinct hipcc nodes, listed
 /// launches per step, launches per token of the whole owned program)`. The listed nodes are the
-/// hipcc/JIT ones only; the 169 mix launches (121 + 48) are pinned PM twin objects and not corpus
-/// nodes. The closed census of receipts/halod/CENSUS.md: F16 903 listed + 169 = 1072; Q8 999
-/// listed (F16 plus the 96 KV-write launches) + 169 = 1168.
+/// hipcc/JIT ones only; the 169 mix launches (121 + 48) and the 48 router twin launches (one per
+/// visit, in place of the incumbent `convert_f32_to_f16` + `gemm_mw16_set_wmma` pair) are pinned PM
+/// twin objects and not corpus nodes. The closed census of receipts/halod/CENSUS.md with the router
+/// pair replaced: F16 807 listed + 169 + 48 = 1024; Q8 903 listed (F16 plus the 96 KV-write
+/// launches) + 169 + 48 = 1120.
 const OWNED_HALO_PROGRAMS: [(&str, usize, usize, usize); 2] = [
-    ("inkling2-owned-decode-f16-gfx1151", 24, 903, 1072),
-    ("inkling2-owned-decode-q8-gfx1151", 26, 999, 1168),
+    ("inkling2-owned-decode-f16-gfx1151", 22, 807, 1024),
+    ("inkling2-owned-decode-q8-gfx1151", 24, 903, 1120),
 ];
-const OWNED_HALO_PM_LAUNCHES: usize = 169;
+const OWNED_HALO_PM_LAUNCHES: usize = 169 + 48;
 
 #[test]
 fn the_owned_gfx1151_programs_are_the_stock_body_with_every_open_family_closed() {
     // Incumbent nodes of the stock Halo body that are open (Unknown) or merged into a closure
-    // object, or are the hipcc mix the pinned twins replace.
-    const DROPPED: [&str; 9] = [
+    // object, or are the hipcc mix the pinned twins replace, or the router pair the PM router twin
+    // replaces.
+    const DROPPED: [&str; 11] = [
         "inkling2_fz_mix_norm_rot_split_f32",
         "inkling2_fz_mix_norm_rot_f32",
         "inkling2_fz_gemv_mq4v2_segs",
@@ -418,6 +421,8 @@ fn the_owned_gfx1151_programs_are_the_stock_body_with_every_open_family_closed()
         "moe_grouped_qt44_a8_sym_gfx11_nt4r1",
         "inkling2_attn_fa2_partial_pos_gfx11",
         "inkling2_fz_attn_post_decode_f32",
+        "convert_f32_to_f16",
+        "gemm_mw16_set_wmma",
     ];
     // `(symbol, module, launches)` of each closure object; the partial differs per KV codec.
     const CLOSED: [(&str, &str, usize); 10] = [

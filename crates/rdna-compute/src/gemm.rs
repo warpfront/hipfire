@@ -23953,6 +23953,9 @@ impl Gpu {
         n: usize,
     ) -> HipResult<()> {
         self.bind_thread()?;
+        if let Some(r) = self.owned_router_set(w, x, y, m, k, n) {
+            return r;
+        }
         let bad = |msg: String| {
             Err(hip_bridge::HipError::new(
                 0,

@@ -219,6 +219,22 @@ pub const MIX_GFX1201: [PinnedMixObject; 11] = [
     ),
 ];
 
+/// The only architecture the Halo router twin is certified for.
+pub const ARCH_GFX1151: &str = "gfx1151";
+
+/// The Inkling-2 decode router projection twin of exact gfx1151 (`peacemaker-isa` `inkling2_router`): one launch
+/// replaces `convert_f32_to_f16` + `gemm_mw16_set_wmma` at one row (`K = 2304`, `M % 16 == 0`). Lab-only: the
+/// exact-gfx1151 owned decode scope binds it ([`crate::owned_subst::HALO_PINNED_OBJECTS`]); nothing outside that
+/// scope, the eager decode body or a Redline tape ever launches it. The pin is the code object's digest and the
+/// receipt is `railgun-cert certify`'s tier-D record of exactly that image.
+pub const ROUTER_GFX1151: PinnedObject = PinnedObject {
+    module: "inkling2_router_pm_gfx1151",
+    symbol: "inkling2_router_f16_set_pm_gfx1151",
+    sha256: "9ec67096a206b9d90c11b534c1c61539457b89b709a08286f412e5fed372af48",
+    image: include_bytes!("../../../kernels/inkling2_router_pm_gfx1151/router.co"),
+    receipt: include_bytes!("../../../kernels/inkling2_router_pm_gfx1151/router.receipt.json"),
+};
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -378,5 +394,35 @@ mod tests {
             );
         }
         assert_eq!(keys.len(), 11);
+    }
+
+    #[test]
+    fn gfx1151_router_pin_matches_image() {
+        assert_eq!(ROUTER_GFX1151.sha256, hex(ROUTER_GFX1151.image));
+    }
+
+    #[test]
+    fn gfx1151_router_receipt_admits_and_certifies_symbol() {
+        let o = &ROUTER_GFX1151;
+        let pinned = PinnedReceipt::admit(o.module, ARCH_GFX1151, o.image, o.sha256, o.receipt)
+            .unwrap_or_else(|e| panic!("{}: {e}", o.module));
+        NodeFacts::from_pinned(&pinned, o.symbol).unwrap_or_else(|e| panic!("{}: {e}", o.symbol));
+        // Certified for gfx1151 only: refused as gfx1100 or gfx1201.
+        for other in [ARCH, ARCH_GFX1201] {
+            assert!(PinnedReceipt::admit(o.module, other, o.image, o.sha256, o.receipt).is_err());
+        }
+        // A flipped pin is refused.
+        let mut bad = o.sha256.to_string();
+        let flipped = if bad.starts_with('0') { "1" } else { "0" };
+        bad.replace_range(0..1, flipped);
+        assert!(PinnedReceipt::admit(o.module, ARCH_GFX1151, o.image, &bad, o.receipt).is_err());
+    }
+
+    #[test]
+    fn gfx1151_router_names_follow_the_emitter() {
+        use peacemaker_isa::kernels::inkling2_router as isa;
+        use peacemaker_isa::Arch;
+        assert_eq!(ROUTER_GFX1151.symbol, isa::symbol(Arch::Gfx1151));
+        assert_eq!(ROUTER_GFX1151.module, isa::module(Arch::Gfx1151));
     }
 }

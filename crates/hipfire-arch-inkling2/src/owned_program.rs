@@ -39,7 +39,7 @@ use railgun::sealed_table::{
 use railgun::window::AllocationIdentity;
 use railgun::{Binding, ResourceId};
 use railgun_corpus::provision::{self as corpus_provision, ProvisionSpec};
-use rdna_compute::owned_subst::{OwnedArch, OwnedTables, RouteRowMode};
+use rdna_compute::owned_subst::{OwnedArch, OwnedSubstSet, OwnedTables, RouteRowMode, Subst};
 use rdna_compute::plan_sink::{take_declared_words, PlanSink, PlannedOp};
 use rdna_compute::railgun_window::{local_corpus_dir, WindowCorpus};
 use rdna_compute::{DType, Gpu, GpuTensor};
@@ -533,10 +533,12 @@ pub fn approved_census_gfx1201(kv_f16: bool, fused_route: bool) -> BTreeMap<Stri
 }
 
 /// The approved per-token census of the program `arch` owns. gfx1100: [`approved_census`]. gfx1151: the
-/// CLOSED Halo body of the halod census (F16 1,072 launches, Q8 1,168): every family that is Unknown on the
+/// CLOSED Halo body of the halod census (F16 1,024 launches, Q8 1,120): every family that is Unknown on the
 /// stock Halo body replaced by its closure object (partial / post / sink / route pair / experts M1 are the
 /// own objects; hi/lo down+blend and segs are the by-value flattened objects), the route row split into
-/// topk + prod. A collected body that still holds a stock hipcc symbol of an open family fails this check.
+/// topk + prod, and the router projection's `convert_f32_to_f16` + `gemm_mw16_set_wmma` pair replaced by the
+/// one-launch PM router twin (48 launches per token instead of 96). A collected body that still holds a stock
+/// hipcc symbol of an open family, or the incumbent router pair, fails this check.
 pub fn approved_census_on(arch: OwnedArch, kv_f16: bool) -> BTreeMap<String, usize> {
     approved_census_route(arch, kv_f16, RouteRowMode::Split)
 }
@@ -545,11 +547,33 @@ pub fn approved_census_on(arch: OwnedArch, kv_f16: bool) -> BTreeMap<String, usi
 /// [`OwnedTables::route_row_mode`]): exact gfx1201 under [`RouteRowMode::Fused`] counts the one-launch guarded
 /// row instead of the topk + prod pair ([`approved_census_gfx1201`] with `fused_route`); gfx1100's census
 /// follows the route-row switch itself ([`approved_census`]) and gfx1151 has no fused closure, so `route` does
-/// not change either.
+/// not change either. The substitution set is the arch's scope set ([`OwnedArch::scope_substs`]).
 pub fn approved_census_route(
     arch: OwnedArch,
     kv_f16: bool,
     route: RouteRowMode,
+) -> BTreeMap<String, usize> {
+    approved_census_route_with(arch, kv_f16, route, arch.scope_substs())
+}
+
+/// [`approved_census_on`] for an explicit substitution set of `arch`: on gfx1151 the router seam of `set`
+/// decides between the one PM router twin (48) and the incumbent `convert_f32_to_f16` + `gemm_mw16_set_wmma`
+/// pair (48 each, the closure body the router twin was integrated into). The lab A/B of that one seam; every
+/// other row is the same. gfx1100: `set` is ignored ([`approved_census`]).
+pub fn approved_census_with(
+    arch: OwnedArch,
+    kv_f16: bool,
+    set: OwnedSubstSet,
+) -> BTreeMap<String, usize> {
+    approved_census_route_with(arch, kv_f16, RouteRowMode::Split, set)
+}
+
+/// [`approved_census_route`] for an explicit substitution set ([`approved_census_with`]).
+pub fn approved_census_route_with(
+    arch: OwnedArch,
+    kv_f16: bool,
+    route: RouteRowMode,
+    set: OwnedSubstSet,
 ) -> BTreeMap<String, usize> {
     match arch {
         OwnedArch::Gfx1100 => return approved_census(kv_f16),
@@ -566,8 +590,12 @@ pub fn approved_census_route(
     put("inkling2_fz_gemv_conv_res", 48);
     put("inkling2_fz_gate_rot_f32", 48);
     put("inkling2_fz_conv_res_f32", 48);
-    put("convert_f32_to_f16", 48);
-    put("gemm_mw16_set_wmma", 48);
+    if set.contains(Subst::Router) {
+        put(rdna_compute::owned_pm_objects::ROUTER_GFX1151.symbol, 48);
+    } else {
+        put("convert_f32_to_f16", 48);
+        put("gemm_mw16_set_wmma", 48);
+    }
     put("ffn_situ_grouped_rotate_i8_gfx1201", 48);
     put("copy_rows_strided_f32", 26);
     put("inkling2_embed_qt44_rows", 1);
@@ -750,6 +778,21 @@ pub fn check_census_route<'a>(
     )
 }
 
+/// [`check_census_for`] against the approved census of an explicit substitution set ([`approved_census_with`]).
+pub fn check_census_with<'a>(
+    arch: OwnedArch,
+    symbols: impl IntoIterator<Item = &'a str>,
+    kv_f16: bool,
+    set: OwnedSubstSet,
+) -> Result<(), String> {
+    check_census_against(
+        arch,
+        symbols,
+        kv_f16,
+        &approved_census_with(arch, kv_f16, set),
+    )
+}
+
 /// [`check_census_for`] against an explicit approved census (the loader-keyed one of
 /// [`census_with_gu_qt49`]).
 pub fn check_census_against<'a>(
@@ -822,8 +865,24 @@ pub fn collect_body(
     plan: &DecodeStepPlan,
     tables: Arc<OwnedTables>,
 ) -> Result<Vec<PlannedOp>, String> {
-    let arch = owned_arch(gpu)?;
-    let guard = gpu.owned_subst_enter(arch.substs(), tables)?;
+    let set = owned_arch(gpu)?.scope_substs();
+    collect_body_with(gpu, cfg, weights, state, arena, plan, tables, set)
+}
+
+/// [`collect_body`] with an explicit substitution set (a set the card's arch admits; e.g. the Halo set without
+/// the router seam for the lab A/B of the router twin).
+#[allow(clippy::too_many_arguments)]
+pub fn collect_body_with(
+    gpu: &mut Gpu,
+    cfg: &Inkling2Config,
+    weights: &Inkling2GpuWeights,
+    state: &Inkling2GpuState,
+    arena: &DecodeArena,
+    plan: &DecodeStepPlan,
+    tables: Arc<OwnedTables>,
+    set: OwnedSubstSet,
+) -> Result<Vec<PlannedOp>, String> {
+    let guard = gpu.owned_subst_enter(set, tables)?;
     let fx0 = memory_effects::snapshot();
     let mut sink = PlanSink::default();
     let r = gpu.with_plan_sink(&mut sink, |g| {
@@ -1557,14 +1616,41 @@ pub fn build_program(
     plan: &DecodeStepPlan,
     tables: &Arc<OwnedTables>,
 ) -> Result<Authored, String> {
+    let set = owned_arch(gpu)?.scope_substs();
+    build_program_with(gpu, cfg, weights, state, arena, plan, tables, set)
+}
+
+/// [`build_program`] with an explicit substitution set, its census ([`approved_census_with`]) and nothing else
+/// changed: the lab A/B of one seam (the Halo set without the router seam builds the closure's program).
+#[allow(clippy::too_many_arguments)]
+pub fn build_program_with(
+    gpu: &mut Gpu,
+    cfg: &Inkling2Config,
+    weights: &Inkling2GpuWeights,
+    state: &Inkling2GpuState,
+    arena: &DecodeArena,
+    plan: &DecodeStepPlan,
+    tables: &Arc<OwnedTables>,
+    set: OwnedSubstSet,
+) -> Result<Authored, String> {
     let arch = owned_arch(gpu)?;
     let kv_f16 = plan.key.recipe.kv_f16;
-    let ops = collect_body(gpu, cfg, weights, state, arena, plan, Arc::clone(tables))?;
+    let ops = collect_body_with(
+        gpu,
+        cfg,
+        weights,
+        state,
+        arena,
+        plan,
+        Arc::clone(tables),
+        set,
+    )?;
     // The gate/up M1 launches of a qt49 layer are the qt49 twin: re-key the approved census of the registered
-    // route-row closure by the loader's per-layer wire dtype (qt44 artifacts: unchanged).
+    // route-row closure (and the substitution set) by the loader's per-layer wire dtype (qt44 artifacts:
+    // unchanged).
     let gu_visits = gu_qt49_visits(cfg, weights);
     let want = census_with_gu_qt49(
-        approved_census_route(arch, kv_f16, tables.route_row_mode()),
+        approved_census_route_with(arch, kv_f16, tables.route_row_mode(), set),
         gu_visits,
     )?;
     check_census_against(
@@ -2974,8 +3060,16 @@ mod tests {
     fn the_halo_census_is_the_closed_halod_body() {
         let f16: usize = approved_census_on(OwnedArch::Gfx1151, true).values().sum();
         let q8: usize = approved_census_on(OwnedArch::Gfx1151, false).values().sum();
-        // 1,024 frozen launches + 48 route-prod; Q8 adds 96 KV writers.
-        assert_eq!((f16, q8), (1072, 1168));
+        // The closed halod body is 1,072 launches (1,024 frozen + 48 route-prod); the router twin replaces the
+        // 96 launches of the convert + SET pair by 48. Q8 adds 96 KV writers.
+        assert_eq!((f16, q8), (1024, 1120));
+        let c = approved_census_on(OwnedArch::Gfx1151, true);
+        assert_eq!(
+            c.get(rdna_compute::owned_pm_objects::ROUTER_GFX1151.symbol),
+            Some(&48)
+        );
+        assert!(!c.contains_key("convert_f32_to_f16"));
+        assert!(!c.contains_key("gemm_mw16_set_wmma"));
         assert!(
             approved_census_on(OwnedArch::Gfx1151, false).contains_key("kv_cache_write_q8_0_ring")
         );
@@ -2995,10 +3089,29 @@ mod tests {
     fn the_halo_census_check_accepts_the_closed_set_and_refuses_everything_else() {
         let a = OwnedArch::Gfx1151;
         let ok = expand_for(a, &approved_census_on(a, true));
-        assert_eq!(ok.len(), 1072);
+        assert_eq!(ok.len(), 1024);
         assert!(check_census_for(a, ok.iter().map(String::as_str), true).is_ok());
         // Wrong codec.
         assert!(check_census_for(a, ok.iter().map(String::as_str), false).is_err());
+        // The incumbent router pair in place of the twin (one visit) is refused with the exact differences.
+        let twin = rdna_compute::owned_pm_objects::ROUTER_GFX1151.symbol;
+        let mut pair = ok.clone();
+        let at = pair.iter().position(|s| s == twin).unwrap();
+        pair[at] = "convert_f32_to_f16".into();
+        pair.push("gemm_mw16_set_wmma".into());
+        let e = check_census_for(a, pair.iter().map(String::as_str), true).unwrap_err();
+        assert!(
+            e.contains(&format!("{twin}: approved 48, collected 47")),
+            "{e}"
+        );
+        assert!(
+            e.contains("convert_f32_to_f16: approved 0, collected 1"),
+            "{e}"
+        );
+        assert!(
+            e.contains("gemm_mw16_set_wmma: approved 0, collected 1"),
+            "{e}"
+        );
         // An un-substituted hipcc occurrence of an open family (the stock route row) is refused.
         let mut bad = ok.clone();
         bad.pop();

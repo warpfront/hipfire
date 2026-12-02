@@ -8190,13 +8190,12 @@ impl ReplayController {
         if !self.is_recording() {
             return;
         }
-        // No M4b owned object (hipcc owned variant or PM twin, by symbol or loaded digest) may enter a Redline
-        // tape: the recording is refused and the controller poisoned, so no tape becomes Ready.
+        // No owned object (an M4b hipcc owned variant or PM twin, or a pinned Halo-only PM object, by symbol or
+        // loaded digest) may enter a Redline tape: the recording is refused and the controller poisoned, so no
+        // tape becomes Ready.
         let digest = artifact.as_ref().map(|a| a.id().to_hex());
-        if crate::owned_subst::is_m4b_owned_object(kernel, digest.as_deref()) {
-            self.poison(format!(
-                "the recorder refuses the M4b owned object {kernel}"
-            ));
+        if crate::owned_subst::is_redline_refused_object(kernel, digest.as_deref()) {
+            self.poison(format!("the recorder refuses the owned object {kernel}"));
             return;
         }
         let certified_effects = artifact

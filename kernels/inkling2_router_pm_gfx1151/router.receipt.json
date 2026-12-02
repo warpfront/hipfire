@@ -1,0 +1,310 @@
+{
+  "schema": "peacemaker-receipt",
+  "schema_version": 9,
+  "object_sha256": "9ec67096a206b9d90c11b534c1c61539457b89b709a08286f412e5fed372af48",
+  "device_elf_sha256": "9ec67096a206b9d90c11b534c1c61539457b89b709a08286f412e5fed372af48",
+  "arch": "gfx1151",
+  "strict": false,
+  "tier": "D",
+  "lifter": {
+    "name": "peacemaker-lift",
+    "crate_version": "0.4.6",
+    "git_sha": "15554d35415e62848cb575558c474bdb797a27f9"
+  },
+  "certifier": {
+    "name": "railgun-cert",
+    "crate_version": "0.4.6",
+    "git_sha": "15554d35415e62848cb575558c474bdb797a27f9"
+  },
+  "round_trip_proof_sha256": "2008630abbbd3ce23943b7c44244838302eb273713a5ece8bbb312f8e5dfb6e4",
+  "kernels": [
+    {
+      "symbol": "inkling2_router_f16_set_pm_gfx1151",
+      "text_range": [
+        5888,
+        8536
+      ],
+      "text_sha256": "6e4008556696900acfaa73826c2924ee667b97e312b50b2892b8d2acef1c8b2e",
+      "kd_sha256": "f5e7044b15c90a2cd05d95ddce76c16168d947fd8354c46a3cd5d65aee0609d8",
+      "metadata_sha256": "4af5a9787190a82e686f681200b0f2fd8b1d064c3057f53590175ba7f4894a91"
+    }
+  ],
+  "checks": [
+    {
+      "id": "roundtrip",
+      "status": "pass",
+      "detail": "1 kernels re-encode byte-identically; module re-emits identically"
+    },
+    {
+      "id": "railgun-a1",
+      "status": "proven",
+      "detail": "1/1 kernels Proven, 0 Conditional (witness required)"
+    },
+    {
+      "id": "g8-metadata-differential",
+      "status": "pass",
+      "detail": "source object-metadata"
+    }
+  ],
+  "obligations": [
+    "AddressArithmetic",
+    "InBoundsNoAlias"
+  ],
+  "railgun": {
+    "section_version": 3,
+    "analysis": "peacemaker_ir::passes::kernargs (A1/A3/A4)",
+    "assumptions": [
+      "AddressArithmetic: a pointer is never rebuilt by multiplication, shifting or bit-field extraction of a value loaded from memory",
+      "AllocationWide: every recognised pointer effect covers its whole allocation (A2 bounds are M0b)",
+      "SealedTable: a value loaded from a sealed table is only used as a whole 64-bit pointer base of reads that stay inside the pointee allocation the entry names (halves are never recombined across entries, an entry is never added to another pointer, and a read whose base may be an entry or an argument pointer reads whichever it names; a table whose certificate records `null_guarded` may hold null entries, every other table holds none; the loader keeps the table and every pointee immutable)"
+    ],
+    "kernels": [
+      {
+        "symbol": "inkling2_router_f16_set_pm_gfx1151",
+        "status": "proven",
+        "unresolved": [],
+        "kernarg_size": 32,
+        "read_cache": "vmem_only",
+        "dynamic_kernarg_reads": false,
+        "taint_overflow": false,
+        "side": {
+          "kernarg_segment": 0,
+          "module_global": 0,
+          "abi_packet": 0,
+          "local_flat": 0,
+          "scratch": 0
+        },
+        "implicit": {
+          "hidden_loaded": [],
+          "hidden_grid": [],
+          "hidden_grid_live": [],
+          "loads_block_count": false,
+          "loads_group_size": false
+        },
+        "args": [
+          {
+            "offset": 0,
+            "size": 8,
+            "index": 0,
+            "name": "W",
+            "value_kind": "global_buffer",
+            "role": "pointer",
+            "mode": "read",
+            "bound": "allocation_wide",
+            "classes": [
+              "vmem_load"
+            ],
+            "paths": [
+              "buffer"
+            ],
+            "cache_bits": [
+              "th=0 scope=0 glc=0 slc=0 dlc=0 nv=0"
+            ],
+            "accesses": 288,
+            "shared": false,
+            "read_cache": "vmem_only",
+            "sinks": [
+              "address_base"
+            ],
+            "loaded": true
+          },
+          {
+            "offset": 8,
+            "size": 8,
+            "index": 1,
+            "name": "X",
+            "value_kind": "global_buffer",
+            "role": "pointer",
+            "mode": "read",
+            "bound": "allocation_wide",
+            "classes": [
+              "vmem_load"
+            ],
+            "paths": [
+              "buffer"
+            ],
+            "cache_bits": [
+              "th=0 scope=0 glc=0 slc=0 dlc=0 nv=0"
+            ],
+            "accesses": 18,
+            "shared": false,
+            "read_cache": "vmem_only",
+            "sinks": [
+              "address_base"
+            ],
+            "loaded": true
+          },
+          {
+            "offset": 16,
+            "size": 8,
+            "index": 2,
+            "name": "Y",
+            "value_kind": "global_buffer",
+            "role": "pointer",
+            "mode": "write",
+            "bound": "allocation_wide",
+            "classes": [
+              "vmem_store"
+            ],
+            "paths": [
+              "buffer"
+            ],
+            "cache_bits": [
+              "th=0 scope=0 glc=0 slc=0 dlc=0 nv=0"
+            ],
+            "accesses": 8,
+            "shared": false,
+            "read_cache": "not_read",
+            "sinks": [
+              "address_base"
+            ],
+            "loaded": true
+          },
+          {
+            "offset": 24,
+            "size": 4,
+            "index": 3,
+            "name": "M",
+            "value_kind": "by_value",
+            "role": "integer",
+            "mode": null,
+            "bound": null,
+            "classes": [],
+            "paths": [],
+            "cache_bits": [],
+            "accesses": 0,
+            "shared": false,
+            "read_cache": "not_read",
+            "sinks": [
+              "address_offset",
+              "guard"
+            ],
+            "loaded": true
+          },
+          {
+            "offset": 28,
+            "size": 4,
+            "index": 4,
+            "name": "K",
+            "value_kind": "by_value",
+            "role": "integer",
+            "mode": null,
+            "bound": null,
+            "classes": [],
+            "paths": [],
+            "cache_bits": [],
+            "accesses": 0,
+            "shared": false,
+            "read_cache": "not_read",
+            "sinks": [
+              "guard"
+            ],
+            "loaded": true
+          }
+        ],
+        "dwords": [
+          {
+            "offset": 0,
+            "loaded": true,
+            "sinks": [
+              "address_base"
+            ]
+          },
+          {
+            "offset": 4,
+            "loaded": true,
+            "sinks": [
+              "address_base"
+            ]
+          },
+          {
+            "offset": 8,
+            "loaded": true,
+            "sinks": [
+              "address_base"
+            ]
+          },
+          {
+            "offset": 12,
+            "loaded": true,
+            "sinks": [
+              "address_base"
+            ]
+          },
+          {
+            "offset": 16,
+            "loaded": true,
+            "sinks": [
+              "address_base"
+            ]
+          },
+          {
+            "offset": 20,
+            "loaded": true,
+            "sinks": [
+              "address_base"
+            ]
+          },
+          {
+            "offset": 24,
+            "loaded": true,
+            "sinks": [
+              "address_offset",
+              "guard"
+            ]
+          },
+          {
+            "offset": 28,
+            "loaded": true,
+            "sinks": [
+              "guard"
+            ]
+          }
+        ],
+        "differential": {
+          "source": "object-metadata",
+          "status": "pass",
+          "args": [
+            {
+              "offset": 0,
+              "name": "W",
+              "a1": "read",
+              "metadata": "read_only",
+              "explicit": true,
+              "status": "pass",
+              "reason": ""
+            },
+            {
+              "offset": 8,
+              "name": "X",
+              "a1": "read",
+              "metadata": "read_only",
+              "explicit": true,
+              "status": "pass",
+              "reason": ""
+            },
+            {
+              "offset": 16,
+              "name": "Y",
+              "a1": "write",
+              "metadata": "write_only",
+              "explicit": true,
+              "status": "pass",
+              "reason": ""
+            }
+          ],
+          "radiowave_mutable_read_cache": null,
+          "guards": [],
+          "guarded": false
+        },
+        "pm_obligations": {},
+        "pm_analyze_error": null,
+        "unguarded_unresolved": [],
+        "guards": [],
+        "indexed_effects": [],
+        "required_witnesses": [],
+        "case_digest": ""
+      }
+    ]
+  }
+}

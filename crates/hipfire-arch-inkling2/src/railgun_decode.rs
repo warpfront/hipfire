@@ -1496,6 +1496,18 @@ impl AdmittedProgram {
             Transport::Halo { .. } => None,
         }
     }
+
+    /// The Halo window owner's cold prepare evidence of this program (IB digests and dwords, dispatch and
+    /// boundary counts, node symbols and artifact digests); `None` for a gfx1100 program. Lab only.
+    #[cfg(feature = "lab")]
+    pub fn halo_prepare_receipt(
+        &self,
+    ) -> Option<&rdna_compute::railgun_window::HaloPmPrepareReceipt> {
+        match &self.transport {
+            Transport::Halo { window, .. } => Some(window.receipt()),
+            _ => None,
+        }
+    }
 }
 
 /// Lab: what [`AdmittedProgram::lab_served_ib`] returns.

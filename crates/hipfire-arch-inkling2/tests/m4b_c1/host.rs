@@ -143,8 +143,9 @@ fn sha256_hex(bytes: &[u8]) -> String {
         .collect()
 }
 
-/// The census gate (coverage / certificate) of the exact-gfx1151 program: the CLOSED Halo body (1072 launches
-/// F16 / 1168 Q8, the approved census of the closure), the 48 sinks / 8 + 24 + 24 hilo down nodes, the 192
+/// The census gate (coverage / certificate) of the exact-gfx1151 program: the CLOSED Halo body (1024 launches
+/// F16 / 1120 Q8, the approved census of the closure with the router twin), the 48 sinks / 8 + 24 + 24 hilo down nodes, the 48 router twins (and not one
+/// `convert_f32_to_f16` / `gemm_mw16_set_wmma` node), the 192
 /// discharged sealed-table conditionals, and every node's exact artifact certified by the receipt corpus:
 /// a `kref` on every node whose `artifact_sha256` is listed in the corpus index. Violations are recorded in
 /// `book.problems` (never a panic).
@@ -164,7 +165,13 @@ fn census_key_halo(book: &mut Book, authored: Authored, pos: usize, key: &Decode
     let dyn_tap = hilo.iter().filter(|g| **g == [2, 1, 2]).count();
     let ctl_p3 = hilo.iter().filter(|g| **g == [4, 1, 3]).count();
     let ctl_p1 = hilo.iter().filter(|g| **g == [4, 1, 1]).count();
-    let want_nodes = if kv_f16 { 1072 } else { 1168 };
+    let want_nodes = if kv_f16 { 1024 } else { 1120 };
+    let router_symbol = rdna_compute::owned_pm_objects::ROUTER_GFX1151.symbol;
+    let router_twins = nodes.iter().filter(|n| n.symbol == router_symbol).count();
+    let router_pair = nodes
+        .iter()
+        .filter(|n| n.symbol == "convert_f32_to_f16" || n.symbol == "gemm_mw16_set_wmma")
+        .count();
     let discharged = authored.discharged.len();
 
     // The corpus index (`<corpus dir>/index.json`, `records[].artifact_sha256`).
@@ -232,6 +239,11 @@ fn census_key_halo(book: &mut Book, authored: Authored, pos: usize, key: &Decode
     if nodes.len() != want_nodes {
         why.push(format!("nodes {} (want {want_nodes})", nodes.len()));
     }
+    if !(router_twins == 48 && router_pair == 0) {
+        why.push(format!(
+            "router twins {router_twins} (want 48), incumbent router pair nodes {router_pair} (want 0)"
+        ));
+    }
     if discharged != 192 {
         why.push(format!("discharged conditionals {discharged} (want 192)"));
     }
@@ -253,6 +265,7 @@ fn census_key_halo(book: &mut Book, authored: Authored, pos: usize, key: &Decode
         "census_equals_approved": census == approved,
         "sink_m24_occurrences": sinks, "hilo_dyn_tap_m32_p2_occurrences": dyn_tap,
         "hilo_controller_p3": ctl_p3, "hilo_controller_p1": ctl_p1,
+        "router_twin_nodes": router_twins, "router_pair_nodes": router_pair,
         "hilo_down_total": hilo.len(),
         "discharged_conditionals": discharged,
         "nodes_without_kref": no_kref,

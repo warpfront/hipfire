@@ -16,6 +16,7 @@
 //! | `inkling2_fz_attn_post_decode` | the owned attention epilogue |
 //! | `inkling2_fz_route_row` | the owned top-k + producer pair (exact gfx1201: or, behind the lab switch [`RouteRowMode::Fused`], the guarded one-launch owned row) |
 //! | `inkling2_fz_gemv_segs` | (Halo only) the by-value-flattened `inkling2_fz_gemv_mq4v2_segs_flat` |
+//! | `inkling2_router_f16_set` (one row) | (Halo only) the PeaceMaker router twin `inkling2_router_f16_set_pm_gfx1151`: one launch for the incumbent `convert_f32_to_f16` + `gemm_mw16_set_wmma` pair |
 //!
 //! The set lives in a thread-local scope guarded by an RAII value ([`OwnedSubstGuard`]): it is cleared on
 //! drop and on unwind, a nested scope is refused, and nothing is written to the `Gpu` or to a load. With
@@ -81,6 +82,10 @@ pub enum Subst {
     /// incumbent inside the scope (exact gfx1151 only: gfx1100 and gfx1201 bind it as a product default, and
     /// the M4b set does not name this seam).
     Experts,
+    /// The one-row router projection (`Gpu::inkling2_router_f16_set` at `n == 1`): the PeaceMaker router twin
+    /// replaces the `convert_f32_to_f16` + `gemm_mw16_set_wmma` pair inside the scope (exact gfx1151 only; the
+    /// M4b set does not name this seam).
+    Router,
 }
 
 /// The bit of an [`OwnedSubstSet`] that marks it as a Halo (exact gfx1151) set.
@@ -146,6 +151,18 @@ impl OwnedArch {
         }
     }
 
+    /// The substitution set the owned program of this arch is collected and censused under: [`Self::substs`],
+    /// except that on gfx1151 the router seam is off when [`halo_router_pm_selected`] says so (the lab A/B
+    /// lever: the closure program with the incumbent `convert_f32_to_f16` + `gemm_mw16_set_wmma` pair).
+    pub fn scope_substs(self) -> OwnedSubstSet {
+        match self {
+            Self::Gfx1151 if !halo_router_pm_selected() => {
+                OwnedSubstSet::HALO.without(Subst::Router)
+            }
+            _ => self.substs(),
+        }
+    }
+
     /// Whether the owned program of this arch attaches a G4 table. gfx1100 and gfx1201 have one pinned
     /// (`railgun::g4`); gfx1151 is strict `UnreceiptedSystem` and never attaches.
     pub const fn attaches_g4(self) -> bool {
@@ -205,9 +222,10 @@ impl OwnedSubstSet {
     /// Every seam of the M4b owned program (exact gfx1100).
     pub const M4B: Self = Self(0b11_1111);
     /// The seams the exact-gfx1151 (Halo) owned program substitutes: the mix family, the owned FA2 partial,
-    /// the owned attention epilogue, the owned sink, the hi/lo flat down and up+blend objects, and the experts
-    /// (the one-row M1 twin). The Halo tag bit marks the set as Halo's, so [`OwnedArch::admit_scope`] refuses
-    /// it on any other card and refuses [`Self::M4B`] on this one. Each closed family adds its seam here (see
+    /// the owned attention epilogue, the owned sink, the hi/lo flat down and up+blend objects, the experts
+    /// (the one-row M1 twin) and the router projection (the one-launch PM twin). The Halo tag bit marks the
+    /// set as Halo's, so [`OwnedArch::admit_scope`] refuses it on any other card and refuses [`Self::M4B`] on
+    /// this one. Each closed family adds its seam here (see
     /// [`HALO_HIPCC_OBJECTS`]). On Halo `Subst::Hilo` is the by-value-flattened hipcc down and up+blend objects
     /// ([`halo_hilo_down_engine`]), not the gfx1100 PM twins.
     pub const HALO: Self = Self(
@@ -219,7 +237,8 @@ impl OwnedSubstSet {
             | (1 << Subst::RouteRow as u8)
             | (1 << Subst::Sink as u8)
             | (1 << Subst::Segs as u8)
-            | (1 << Subst::Experts as u8),
+            | (1 << Subst::Experts as u8)
+            | (1 << Subst::Router as u8),
     );
 
     /// The seams the exact-gfx1201 (R9700) owned program substitutes. The R9 tag bit marks the set as the
@@ -243,6 +262,11 @@ impl OwnedSubstSet {
 
     fn bit(s: Subst) -> u16 {
         1 << (s as u8)
+    }
+
+    /// This set without `s` (lab A/B of one seam: the Halo program without the router twin is the closure's).
+    pub fn without(self, s: Subst) -> Self {
+        Self(self.0 & !Self::bit(s))
     }
 
     pub fn with(self, s: Subst) -> Self {
@@ -347,6 +371,28 @@ impl Drop for OwnedSubstGuard {
     }
 }
 
+/// Lab A/B kill switch of the Halo router seam: `HIPFIRE_LAB_INKLING2_HALO_ROUTER_PM=0` (read once per
+/// process, default on) collects the exact-gfx1151 owned program without the router twin, i.e. the closure
+/// program with the incumbent `convert_f32_to_f16` + `gemm_mw16_set_wmma` pair per visit. Only reached inside
+/// the lab Halo owned route; nothing else reads it.
+pub const HALO_ROUTER_PM_ENV: &str = "HIPFIRE_LAB_INKLING2_HALO_ROUTER_PM";
+
+/// Whether the Halo owned program binds the router twin ([`HALO_ROUTER_PM_ENV`]; default yes).
+pub fn halo_router_pm_selected() -> bool {
+    static SELECTED: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| {
+        halo_router_pm_flag(
+            hipfire_config::developer_var(HALO_ROUTER_PM_ENV)
+                .ok()
+                .as_deref(),
+        )
+    });
+    *SELECTED
+}
+
+fn halo_router_pm_flag(v: Option<&str>) -> bool {
+    v != Some("0")
+}
+
 /// Whether an owned substitution scope is active on this thread.
 pub fn scope_active() -> bool {
     SCOPE.with(|s| s.borrow().is_some())
@@ -408,6 +454,21 @@ pub fn is_halo_owned_object(symbol: &str, digest_hex: Option<&str>) -> bool {
         })
 }
 
+/// Whether `symbol` (or, when known, the loaded object digest) is a pinned PM object of the exact-gfx1151
+/// owned scope that exists nowhere else ([`HALO_PINNED_OBJECTS`], the mix family excluded: that one is the
+/// product eager default on Halo).
+pub fn is_halo_pinned_owned_object(symbol: &str, digest_hex: Option<&str>) -> bool {
+    HALO_PINNED_OBJECTS.iter().any(|o| o.symbol == symbol)
+        || digest_hex.is_some_and(|d| HALO_PINNED_OBJECTS.iter().any(|o| o.sha256 == d))
+}
+
+/// The Redline recorder's ingress predicate: every M4b owned object ([`is_m4b_owned_object`]) and every
+/// pinned Halo-only PM object ([`is_halo_pinned_owned_object`]) is refused, by symbol or by loaded digest, so no
+/// owned object can enter a Redline tape.
+pub fn is_redline_refused_object(symbol: &str, digest_hex: Option<&str>) -> bool {
+    is_m4b_owned_object(symbol, digest_hex) || is_halo_pinned_owned_object(symbol, digest_hex)
+}
+
 /// A hipcc-built owned object of [`OwnedArch::Gfx1151`], loaded by [`Gpu::owned_subst_register`].
 pub struct HipccObject {
     pub module: &'static str,
@@ -417,8 +478,9 @@ pub struct HipccObject {
 
 /// Pinned, receipt-carrying PM objects the exact-gfx1151 scope registers besides the mix twin family
 /// (`inkling2_mix_pm::OBJECTS`). Hook: a work item that closes a family with a pinned object adds its
-/// [`obj::PinnedObject`] here. Empty: the Halo scope today carries the mix family only.
-pub const HALO_PINNED_OBJECTS: &[&obj::PinnedObject] = &[];
+/// [`obj::PinnedObject`] here. Today: the one-row router twin ([`obj::ROUTER_GFX1151`], bound by
+/// [`Subst::Router`]).
+pub const HALO_PINNED_OBJECTS: &[&obj::PinnedObject] = &[&obj::ROUTER_GFX1151];
 
 /// hipcc objects the exact-gfx1151 scope loads before collection. Hook: a work item that closes a family
 /// with a hipcc object (own partial, post, route pair, sink, flat hi/lo, flat segs) adds its
@@ -822,6 +884,30 @@ const BLEND_KERNARG: usize = 200;
 const DOWN_BLOCK: u32 = 256;
 const BLEND_BLOCK: u32 = 32;
 
+/// Explicit kernarg bytes of the router twin (`W`@0, `X`@8, `Y`@16, `M`@24, `K`@28).
+const ROUTER_KERNARG: usize = 32;
+/// Threads per workgroup of the router twin (one wave per 16 weight rows).
+const ROUTER_BLOCK: u32 = 32;
+/// The one reduction width of the router twin (Inkling-2 `n_embd`).
+const ROUTER_K: usize = 2304;
+
+/// Grid of a router twin launch, or an error outside the kernel domain (one row, `K == 2304`, `M > 0`,
+/// `M % 16 == 0`).
+pub(crate) fn router_twin_grid(m: usize, k: usize, n: usize) -> Result<[u32; 3], String> {
+    if n != 1 {
+        return Err(format!("router twin: N={n} outside domain (one row)"));
+    }
+    if k != ROUTER_K {
+        return Err(format!("router twin: K={k} outside domain"));
+    }
+    if m == 0 || m % 16 != 0 {
+        return Err(format!("router twin: M={m} outside domain"));
+    }
+    u32::try_from(m / 16)
+        .map(|g| [g, 1, 1])
+        .map_err(|_| format!("router twin: M={m} outside domain"))
+}
+
 /// Grid of a `down` twin launch, or an error outside the kernel domain (`M % 16 == 0`, `M > 0`,
 /// `K % 1152 == 0`, `2304 <= K <= 4608`, `1 <= P <= 4`).
 pub(crate) fn hilo_down_grid(m: usize, k: usize, p: usize) -> Result<[u32; 3], String> {
@@ -944,6 +1030,78 @@ impl Gpu {
             }
             _ => None,
         }
+    }
+
+    /// The substituted form of [`Gpu::inkling2_router_f16_set`] inside the Halo owned scope: `Some(result)`
+    /// when the one-row projection is inside the twin's domain, `None` for the incumbent pair (which the
+    /// approved census then refuses, so a shape outside the domain never becomes an owned program).
+    pub(crate) fn owned_router_set(
+        &mut self,
+        w: &GpuTensor,
+        x: &GpuTensor,
+        y: &GpuTensor,
+        m: usize,
+        k: usize,
+        n: usize,
+    ) -> Option<HipResult<()>> {
+        if !active(Subst::Router) || !self.owned_arch_is_halo() {
+            return None;
+        }
+        let grid = router_twin_grid(m, k, n).ok()?;
+        Some(self.owned_router_twin(w, x, y, m, k, grid))
+    }
+
+    fn owned_router_twin(
+        &mut self,
+        w: &GpuTensor,
+        x: &GpuTensor,
+        y: &GpuTensor,
+        m: usize,
+        k: usize,
+        grid: [u32; 3],
+    ) -> HipResult<()> {
+        let bad = |msg: String| Err(HipError::new(0, &format!("owned router twin: {msg}")));
+        if !OwnedArch::of(&self.arch_caps).is_some_and(|a| a.substs().contains(Subst::Router)) {
+            return bad(format!("no owned router object for {}", self.arch));
+        }
+        if w.buf.size() < m * k * 2 || x.buf.size() < k * 4 || y.buf.size() < m * 4 {
+            return bad(format!(
+                "operand bytes w {} x {} y {} < {} / {} / {}",
+                w.buf.size(),
+                x.buf.size(),
+                y.buf.size(),
+                m * k * 2,
+                k * 4,
+                m * 4
+            ));
+        }
+        if !(w.buf.as_ptr() as usize).is_multiple_of(32) {
+            return bad("weight not 32-byte aligned".into());
+        }
+        if !(x.buf.as_ptr() as usize).is_multiple_of(16) {
+            return bad("activation row not 16-byte aligned".into());
+        }
+        self.bind_thread()?;
+        let ptr = |t: &GpuTensor| t.buf.as_ptr() as u64;
+        let mut img = [0u8; ROUTER_KERNARG];
+        img[0..8].copy_from_slice(&ptr(w).to_le_bytes());
+        img[8..16].copy_from_slice(&ptr(x).to_le_bytes());
+        img[16..24].copy_from_slice(&ptr(y).to_le_bytes());
+        img[24..28].copy_from_slice(&(m as u32).to_le_bytes());
+        img[28..32].copy_from_slice(&(k as u32).to_le_bytes());
+        self.launch_blob_recorded(
+            obj::ROUTER_GFX1151.symbol,
+            grid,
+            [ROUTER_BLOCK, 1, 1],
+            0,
+            &mut img,
+            ReplayLaunchBindings::NONE,
+        )
+    }
+
+    /// Whether this card runs the Halo (exact gfx1151) owned program.
+    fn owned_arch_is_halo(&self) -> bool {
+        OwnedArch::of(&self.arch_caps) == Some(OwnedArch::Gfx1151)
     }
 
     /// The substituted form of [`Gpu::inkling2_control_up_blend_hilo`] inside an owned scope.
@@ -1637,6 +1795,106 @@ mod tests {
         assert!(
             OwnedArch::admit_scope(Some(OwnedArch::Gfx1151), "gfx1151", OwnedSubstSet::R9).is_err()
         );
+    }
+
+    /// The router seam is Halo's alone: in the Halo set (and only inside a scope), absent from the XTX set, an
+    /// untagged set naming it never enters either card, and its pinned PM object is a Halo owned object (not an
+    /// M4b one) that the Redline recorder refuses by symbol and by loaded digest.
+    #[test]
+    fn the_router_seam_is_halo_only_and_its_object_is_refused_by_redline() {
+        let a1100 = Some(OwnedArch::Gfx1100);
+        let a1151 = Some(OwnedArch::Gfx1151);
+        assert!(OwnedSubstSet::HALO.contains(Subst::Router));
+        assert!(!OwnedSubstSet::M4B.contains(Subst::Router));
+        let only = OwnedSubstSet::NONE.with(Subst::Router);
+        assert!(OwnedArch::admit_scope(a1100, "gfx1100", only).is_err());
+        assert!(OwnedArch::admit_scope(a1151, "gfx1151", only).is_err());
+        assert!(
+            OwnedArch::admit_scope(a1100, "gfx1100", OwnedSubstSet::M4B.with(Subst::Router))
+                .is_err()
+        );
+        assert!(!active(Subst::Router));
+        let g = enter_scope(OwnedSubstSet::HALO, empty_tables()).unwrap();
+        assert!(active(Subst::Router));
+        drop(g);
+        assert!(!active(Subst::Router));
+        let g = enter_scope(OwnedSubstSet::M4B, empty_tables()).unwrap();
+        assert!(!active(Subst::Router));
+        drop(g);
+        // The pinned object is registered by the Halo scope and recognised as Halo-owned, not M4b.
+        let o = &obj::ROUTER_GFX1151;
+        assert!(HALO_PINNED_OBJECTS.iter().any(|p| p.sha256 == o.sha256));
+        assert!(is_halo_owned_object(o.symbol, None));
+        assert!(is_halo_owned_object("renamed", Some(o.sha256)));
+        assert!(OwnedArch::Gfx1151.is_owned_object(o.symbol, None));
+        assert!(!is_m4b_owned_object(o.symbol, None));
+        assert!(!is_m4b_owned_object("renamed", Some(o.sha256)));
+        // The Redline recorder refuses it by symbol and by digest, and still refuses the M4b objects; the
+        // incumbent pair it replaces and the Halo product mix twins stay recordable.
+        assert!(is_redline_refused_object(o.symbol, None));
+        assert!(is_redline_refused_object("renamed", Some(o.sha256)));
+        assert!(is_redline_refused_object(
+            INKLING2_FZ_ATTN_POST_DECODE_OWN,
+            None
+        ));
+        for incumbent in ["convert_f32_to_f16", "gemm_mw16_set_wmma"] {
+            assert!(!is_redline_refused_object(incumbent, None), "{incumbent}");
+        }
+        for m in &crate::inkling2_mix_pm::OBJECTS {
+            assert!(!is_redline_refused_object(m.symbol, None), "{}", m.symbol);
+            assert!(!is_redline_refused_object("renamed", Some(m.sha256)));
+        }
+    }
+
+    /// The host router twin domain and ABI equal the emitter's: one row, `K = 2304`, `M % 16 == 0`, grid
+    /// `[M / 16, 1, 1]`, 32-byte kernarg, one wave per workgroup.
+    #[test]
+    fn the_router_twin_domain_and_abi_equal_the_emitter() {
+        use peacemaker_isa::kernels::inkling2_router as isa;
+        assert_eq!(ROUTER_KERNARG as u32, isa::KERNARG_BYTES);
+        assert_eq!(ROUTER_BLOCK, isa::BLOCK);
+        assert_eq!(ROUTER_K as u32, isa::K_EMBD);
+        for m in [0usize, 8, 16, 24, 32, 64, 256, 2304] {
+            for k in [0usize, 16, 2048, 2304, 4608] {
+                for n in 0..=2usize {
+                    let g = router_twin_grid(m, k, n);
+                    let ok = n == 1 && k == 2304 && m > 0 && m % 16 == 0;
+                    assert_eq!(g.is_ok(), ok, "{m} {k} {n}");
+                    if ok {
+                        assert_eq!(g.unwrap(), [(m / 16) as u32, 1, 1]);
+                    }
+                }
+            }
+        }
+    }
+
+    /// The router lever is a kill switch: only an explicit `0` turns the Halo router twin off; the scope set of
+    /// every other arch is its own set whatever the lever says, and the lever-off Halo set is the Halo set
+    /// without the router seam alone.
+    #[test]
+    fn the_router_lever_is_a_halo_kill_switch_and_only_zero_turns_it_off() {
+        assert!(halo_router_pm_flag(None));
+        assert!(halo_router_pm_flag(Some("1")));
+        assert!(halo_router_pm_flag(Some("")));
+        assert!(!halo_router_pm_flag(Some("0")));
+        assert_eq!(OwnedArch::Gfx1100.scope_substs(), OwnedSubstSet::M4B);
+        let off = OwnedSubstSet::HALO.without(Subst::Router);
+        assert!(!off.contains(Subst::Router));
+        for s in [
+            Subst::Mix,
+            Subst::Hilo,
+            Subst::AttnPartial,
+            Subst::AttnPost,
+            Subst::RouteRow,
+            Subst::Sink,
+            Subst::Segs,
+            Subst::Experts,
+        ] {
+            assert!(off.contains(s), "{s:?}");
+        }
+        // The lever-off set is still the Halo set for admission (a tagged subset of it).
+        assert!(OwnedArch::Gfx1151.admits(off));
+        assert!(!OwnedArch::Gfx1100.admits(off));
     }
 
     /// On Halo the decode shapes the gfx1100 program runs on the PM twin run on the flat hipcc objects, over

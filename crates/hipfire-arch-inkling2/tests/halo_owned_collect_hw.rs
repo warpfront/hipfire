@@ -8,7 +8,9 @@
 //!   (`owned_program::collect_body`, the plan sink, nothing executes) binds the EXPERT-M1 twin for every
 //!   expert launch, 96 per step (48 gate/up + 48 down), with zero fallbacks to the incumbent `nt4r1`
 //!   (`expert_m1::bound_counts` delta `[48, 48]`, no `nt4r1` symbol in the collected ops, 48 + 48 M1 symbols).
-//!   The collected symbol multiset is the approved Halo census (1,072 F16 / 1,168 Q8 launches). Counts only.
+//!   The collected symbol multiset is the approved Halo census (1,024 F16 / 1,120 Q8 launches), with the one-row
+//!   router projection bound to the PM router twin 48 times (`inkling2_router_f16_set_pm_gfx1151`, one launch
+//!   per visit) and no `convert_f32_to_f16` / `gemm_mw16_set_wmma` launch. Counts only.
 //!   On a 3-bit-GU artifact (native qt49 gate/up) the gate/up launches of the qt49 visits are the certified qt49
 //!   twin `moe_grouped_qt49_a8_sym_m1_gu` (`expert_m1_qt49::bound_count`, the loader-keyed census
 //!   `owned_program::census_with_gu_qt49`); down stays the qt44 twin and no `nt4r1` entry of either wire remains.
@@ -176,6 +178,27 @@ fn halo_owned_scope_binds_every_expert_launch() {
             "ctx {ctx}: expert symbols"
         );
         assert_eq!(ops.len(), want_n, "ctx {ctx}: launches per step");
+        let router = rdna_compute::owned_pm_objects::ROUTER_GFX1151.symbol;
+        let n_router = census.get(router).copied().unwrap_or_default();
+        let n_pair = ["convert_f32_to_f16", "gemm_mw16_set_wmma"]
+            .iter()
+            .map(|s| census.get(s).copied().unwrap_or_default())
+            .sum::<usize>();
+        assert_eq!((n_router, n_pair), (48, 0), "ctx {ctx}: router bind");
+        for o in &ops {
+            let PlannedOp::Kernel(k) = o else { continue };
+            if k.symbol != router {
+                continue;
+            }
+            // The twin's ABI: W@0 X@8 Y@16 (device pointers), M@24, K@28; grid [M / 16, 1, 1], block 32.
+            let m = u32::from_le_bytes(k.kernarg[24..28].try_into().unwrap());
+            let kk = u32::from_le_bytes(k.kernarg[28..32].try_into().unwrap());
+            assert_eq!(kk, 2304, "ctx {ctx}: router K");
+            assert_eq!(m, b.config.n_experts as u32, "ctx {ctx}: router M");
+            assert_eq!(k.grid, [m / 16, 1, 1], "ctx {ctx}: router grid");
+            assert_eq!(k.block, [32, 1, 1], "ctx {ctx}: router block");
+            assert_eq!(k.kernarg.len(), 32, "ctx {ctx}: router kernarg bytes");
+        }
         let got = census_of_for(
             OwnedArch::Gfx1151,
             ops.iter().filter_map(|o| match o {

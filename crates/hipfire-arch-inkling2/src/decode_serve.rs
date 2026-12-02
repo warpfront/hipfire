@@ -583,8 +583,13 @@ impl DecodeServe {
         if owned_ledger_log() {
             let st = self.owned.stats();
             eprintln!(
-                "[inkling2] halo owned ledger pos={pos} {:?} warm_steps={} first_decline={:?} first_failure={:?} quarantined={}",
-                st.counters, st.warm_steps, st.first_decline, st.first_failure, st.quarantined
+                "[inkling2] halo owned ledger pos={pos} {:?} warm_steps={} first_decline={:?} first_failure={:?} quarantined={} router_twin={}",
+                st.counters,
+                st.warm_steps,
+                st.first_decline,
+                st.first_failure,
+                st.quarantined,
+                rdna_compute::owned_subst::halo_router_pm_selected()
             );
         }
         match r {

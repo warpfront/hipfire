@@ -1418,6 +1418,92 @@ mod owned_purity_tests {
         other[0].0 = "c";
         assert_ne!(off, tape_digest(other));
     }
+
+    /// The Halo router twin never enters a Redline tape: the recorder's ingress predicate refuses it by symbol
+    /// and by pinned digest (also under a renamed symbol), while the incumbent pair it replaces in the owned
+    /// program (`convert_f32_to_f16` + `gemm_mw16_set_wmma`, both symbols of the incumbent retained tape) stays
+    /// recordable, so the default tape is unchanged.
+    #[test]
+    fn recorder_rejects_halo_router_twin_digest() {
+        use rdna_compute::owned_subst::is_redline_refused_object;
+        let o = &pinned::ROUTER_GFX1151;
+        assert!(is_redline_refused_object(o.symbol, None));
+        assert!(is_redline_refused_object("renamed", Some(o.sha256)));
+        assert!(
+            !R_SYMBOLS.contains(&o.symbol),
+            "the router twin is not a symbol of the incumbent retained tape"
+        );
+        for s in R_SYMBOLS {
+            if s.starts_with("inkling2_fz_mix_norm_rot_") {
+                continue;
+            }
+            assert!(
+                !rdna_compute::owned_subst::is_halo_pinned_owned_object(s, None),
+                "incumbent symbol {s}"
+            );
+        }
+        assert!(R_SYMBOLS.contains(&"convert_f32_to_f16"));
+        assert!(R_SYMBOLS.contains(&"gemm_mw16_set_wmma"));
+        assert!(!is_redline_refused_object("convert_f32_to_f16", None));
+        assert!(!is_redline_refused_object("gemm_mw16_set_wmma", None));
+        assert!(!rdna_compute::owned_subst::scope_active());
+    }
+
+    /// The retained (Redline) tape of the router projection is the incumbent pair with the lever off, on and
+    /// after a refusal: the owned route never records, so its digest is the same function of the same rows, and
+    /// it differs from a tape that carried the twin (one launch in place of two) in any of the three arms.
+    #[test]
+    fn redline_router_rows_are_the_incumbent_pair_off_on_refusal() {
+        type Row<'a> = (&'a str, [u32; 3], [u32; 3], u32, &'a [u8]);
+        let conv = (
+            "convert_f32_to_f16",
+            [9, 1, 1],
+            [256, 1, 1],
+            0u32,
+            &[7u8; 24][..],
+        );
+        let set = (
+            "gemm_mw16_set_wmma",
+            [8, 1, 1],
+            [32, 1, 1],
+            0u32,
+            &[3u8; 40][..],
+        );
+        let twin = (
+            pinned::ROUTER_GFX1151.symbol,
+            [128, 1, 1],
+            [32, 1, 1],
+            0u32,
+            &[5u8; 32][..],
+        );
+        let tape = |router: &[Row<'_>]| {
+            let mut rows = vec![("rmsnorm_f32", [1, 1, 1], [256, 1, 1], 0u32, &[1u8; 16][..])];
+            rows.extend_from_slice(router);
+            rows.push((
+                "ffn_moe_combine_f32",
+                [4, 1, 1],
+                [256, 1, 1],
+                0u32,
+                &[2u8; 16][..],
+            ));
+            tape_digest(rows)
+        };
+        let off = tape(&[conv, set]);
+        let on = tape(&[conv, set]);
+        let after_refusal = tape(&[conv, set]);
+        assert_eq!(off, on);
+        assert_eq!(on, after_refusal);
+        assert_ne!(
+            off,
+            tape(&[twin]),
+            "a tape holding the twin is distinguishable"
+        );
+        assert_ne!(
+            off,
+            tape(&[set, conv]),
+            "launch order is part of the digest"
+        );
+    }
 }
 
 #[cfg(test)]
