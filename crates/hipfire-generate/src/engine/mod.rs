@@ -303,6 +303,7 @@ pub struct RequestRun {
     /// Template tokens forced ahead of sampling (think-budget close).
     forced: VecDeque<u32>,
     finish: Option<Finish>,
+    interrupted: bool,
     sampler: SamplerConfig,
     rng: u32,
     /// Prompt rows resident when this prefill (re)started: progress counts
@@ -332,6 +333,7 @@ impl RequestRun {
             pending: None,
             forced: VecDeque::new(),
             finish: None,
+            interrupted: false,
             sampler,
             // xorshift32 has a fixed point at 0.
             rng: seed.max(1),
@@ -756,6 +758,9 @@ pub fn drive(
     emit: &mut (impl Emit + ?Sized),
 ) -> Exit {
     loop {
+        if run.interrupted {
+            return Exit::Aborted;
+        }
         if let Work::Done(finish) = run.next_work() {
             return Exit::Finished(finish);
         }
@@ -888,8 +893,8 @@ fn spec_step(run: &mut RequestRun, io: &mut (impl Forwards + Emit + ?Sized)) -> 
         Work::Advance { tokens } => {
             let d = run.draft.as_mut().expect("a speculative request");
             if !io.advance(&mut *d.drafter, &tokens, run.position)? {
-                // A part-run advance: nothing of the request is kept live,
-                // its abort (the next poll) rolls back.
+                // A part-run advance attests no reusable prefix.
+                run.interrupted = true;
                 run.position = 0;
                 d.owed.clear();
                 return Ok(());

@@ -413,6 +413,10 @@ impl Scheduler {
             }
         }
         let run = self.run_mut(idx);
+        if run.interrupted {
+            ended.push(self.end(idx, Exit::Aborted));
+            return false;
+        }
         let work = run.next_work();
         if let Work::Done(finish) = work {
             ended.push(self.end(idx, Exit::Finished(finish)));
@@ -776,6 +780,8 @@ mod tests {
         sampled: Vec<usize>,
         /// `(a, b)`: the client aborts `b` while `a` prefills (mid-tick).
         abort_during_prefill: Option<(usize, usize)>,
+        /// The client aborts this request inside its final speculative advance.
+        abort_during_advance: Option<usize>,
         /// Requests that decode in speculative windows of 3 greedy tokens.
         spec: Vec<usize>,
         /// The lanes run speculative windows (only speculative requests park).
@@ -793,6 +799,8 @@ mod tests {
         prompt: &'a [u32],
         state: &'a mut Vec<u32>,
         calls: &'a mut Vec<Call>,
+        abort_during_advance: bool,
+        aborted: &'a mut HashMap<usize, bool>,
     }
 
     impl Forwards for FakeDraft<'_> {
@@ -844,6 +852,10 @@ mod tests {
             position: usize,
         ) -> Result<bool, String> {
             assert_eq!(self.state.len(), position);
+            if self.abort_during_advance {
+                self.aborted.insert(self.idx, true);
+                return Ok(false);
+            }
             self.state.extend_from_slice(tokens);
             Ok(true)
         }
@@ -1096,6 +1108,8 @@ mod tests {
                 prompt: &self.prompts[&idx],
                 state: self.state.get_mut(&idx).unwrap(),
                 calls: &mut self.calls,
+                abort_during_advance: self.abort_during_advance == Some(idx),
+                aborted: &mut self.aborted,
             })
         }
     }
@@ -1194,6 +1208,44 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn abort_inside_final_speculative_advance_releases_the_resident_slot() {
+        let prompts = prompts();
+        let mut b = fake(&prompts, 1, 1);
+        b.budget = 1;
+        b.eos = u32::MAX;
+        b.sampled.clear();
+        b.spec = vec![0];
+        b.abort_during_advance = Some(0);
+        let mut s = Scheduler::default();
+        s.admit(0);
+        s.admit(1);
+
+        assert!(s.tick(&mut b).is_empty(), "prefill leaves a token to flush");
+        let ended = s.tick(&mut b);
+        assert_eq!(ended.len(), 1);
+        assert_eq!(ended[0].idx, 0);
+        assert_eq!(
+            ended[0].exit,
+            Exit::Aborted,
+            "do not stage a normal terminal"
+        );
+        assert_eq!(ended[0].generated, 1, "the seed went out before the abort");
+        assert_eq!(ended[0].fed, 0, "an interrupted advance attests no rows");
+        assert_eq!(b.state[&0], prompts[0], "the seed did not run");
+        assert!(
+            !s.takes_arrivals(),
+            "settlement still owns the resident slot"
+        );
+        s.release_resident();
+        assert!(s.takes_arrivals());
+        let peer = run_all(&mut s, &mut b);
+        assert_eq!(peer.len(), 1);
+        assert_eq!(peer[0].idx, 1);
+        assert_eq!(peer[0].exit, Exit::Finished(super::super::Finish::Length));
+        assert_eq!(b.emitted[&1], [pick(&prompts[1])]);
     }
 
     #[test]
