@@ -3012,6 +3012,7 @@ mod tests {
                 })
                 .collect(),
             collectives: Vec::new(),
+            weight_slices: Vec::new(),
             resources: vec![ResourceShard {
                 entry: ShardSpec::Whole,
                 exit: ShardSpec::Whole,

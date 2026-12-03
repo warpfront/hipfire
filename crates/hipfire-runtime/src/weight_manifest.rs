@@ -21,6 +21,7 @@ use crate::mesh_placement::BandPlacement;
 use crate::tp_shard::ExpertAssign;
 use rdna_compute::DType;
 use std::collections::HashSet;
+use std::{ops::Range, sync::Arc};
 
 /// Derive the collective required by one weight policy.
 ///
@@ -30,7 +31,9 @@ use std::collections::HashSet;
 #[inline]
 pub fn collective_for_policy(policy: &ShardPolicy) -> Option<CollectiveHint> {
     match policy {
-        ShardPolicy::RowShard { .. } => Some(CollectiveHint::AllReduce { kind: DimKind::Tp }),
+        ShardPolicy::RowShard { .. } | ShardPolicy::RowSlices(_) => {
+            Some(CollectiveHint::AllReduce { kind: DimKind::Tp })
+        }
         ShardPolicy::ExpertSharded { .. } => Some(CollectiveHint::AllReduce { kind: DimKind::Ep }),
         ShardPolicy::ExpertTensorSharded { inner, .. } => collective_for_policy(inner),
         _ => None,
@@ -133,6 +136,52 @@ pub enum FusedQkvLayout {
     QkvZ,
 }
 
+/// Exact source intervals in TP rank order. Each rank lists the same number
+/// of intervals, in source order. The union covers the split axis.
+/// Coverage follows interval index first, then rank. For example, each
+/// rank's fused QKV slice lists its Q rows, its K rows, then its V rows.
+pub type TpSlices = Arc<[Vec<Range<usize>>]>;
+
+pub(crate) fn valid_tp_slices(
+    slices: &TpSlices,
+    parts: usize,
+    extent: usize,
+    align: usize,
+    allow_replicas: bool,
+) -> bool {
+    let segments = slices.first().map_or(0, Vec::len);
+    if parts < 2
+        || align == 0
+        || slices.len() != parts
+        || segments == 0
+        || (!allow_replicas && segments != 1)
+        || slices.iter().any(|rank| rank.len() != segments)
+    {
+        return false;
+    }
+    let mut end = 0;
+    for segment in 0..segments {
+        let mut previous = None;
+        for rank in slices.iter() {
+            let range = &rank[segment];
+            if allow_replicas && previous == Some(range) {
+                continue;
+            }
+            if range.start != end
+                || range.end <= range.start
+                || range.end > extent
+                || range.start % align != 0
+                || range.end % align != 0
+            {
+                return false;
+            }
+            end = range.end;
+            previous = Some(range);
+        }
+    }
+    end == extent
+}
+
 /// How one logical tensor is projected onto mesh devices.
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub enum ShardPolicy {
@@ -142,6 +191,10 @@ pub enum ShardPolicy {
     ColumnShard { axis: usize },
     /// Split the input dimension `axis` across `Tp`; the consumer reduces.
     RowShard { axis: usize },
+    /// Explicit output-axis intervals, including repeated head intervals.
+    ColumnSlices(TpSlices),
+    /// One disjoint input-axis interval per rank. The consumer reduces.
+    RowSlices(TpSlices),
     /// Assign complete expert tensors across `Ep` ranks.
     ExpertSharded {
         n_experts: usize,
@@ -611,6 +664,22 @@ pub fn validate_manifest(manifest: &[WeightEntry], mesh: &DeviceMesh) -> Result<
                     return Err(format!(
                         "{context}: shard dim {dim} (axis {axis}) not divisible by Tp={tp}"
                     ));
+                }
+            }
+            ShardPolicy::ColumnSlices(slices) | ShardPolicy::RowSlices(slices) => {
+                let columns = matches!(entry.policy, ShardPolicy::ColumnSlices(_));
+                if entry.logical_shape.len() != 2
+                    || entry.placement != PlacementHint::Policy
+                    || entry.residency != WeightResidency::Resident
+                    || !valid_tp_slices(
+                        slices,
+                        tp,
+                        entry.logical_shape[usize::from(!columns)],
+                        1,
+                        columns,
+                    )
+                {
+                    return Err(format!("{context}: invalid explicit Tp={tp} intervals"));
                 }
             }
             ShardPolicy::FusedQkv {
