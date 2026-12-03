@@ -1554,6 +1554,8 @@ pub fn lower_strict_twin(
 }
 
 /// Returned by `prepare_owned`.
+// Built once per prepare and destructured at once by the caller; boxing the program buys nothing.
+#[allow(clippy::large_enum_variant)]
 pub enum Prepared {
     Ready(AdmittedProgram),
     /// Authorizes alternative routing for the original token, once.
