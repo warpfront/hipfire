@@ -848,11 +848,7 @@ impl Driver {
             let tokenizer = m.tokenizer.as_ref().ok_or("tokenizer disappeared")?;
             live.wire
                 .commit_turn(tokenizer, &live.streamed, &mut m.asst_turn_cache);
-            publish_terminal(
-                stdout,
-                || batch_clear_terminal_at_generation(&key.id, key.attempt_id, admission),
-                |out| emit_generation_done_value(self.route, out, &done),
-            );
+            commit_terminal(self.route, stdout, &key, admission, &done);
             window_lane_committed |= live.held == Some(Place::Lane) && live.spec.is_some();
         }
         Ok(window_lane_committed)
@@ -1288,12 +1284,28 @@ fn park_cancelled(
     Some(Ok(()))
 }
 
+fn commit_terminal(
+    route: GenerationRoute,
+    stdout: &mut dyn Write,
+    key: &AttemptKey,
+    admission: BatchGeneration,
+    done: &serde_json::Value,
+) {
+    publish_terminal(
+        stdout,
+        || batch_clear_terminal_at_generation(&key.id, key.attempt_id, admission),
+        |out| {
+            emit_generation_done_value(route, out, done);
+        },
+    );
+}
+
 /// The route emitter claims and stages the terminal before its first write.
 /// Retire the admission at that boundary so the reader can accept a retry.
 fn publish_terminal(
     stdout: &mut dyn Write,
     retire: impl FnOnce() -> bool,
-    emit: impl FnOnce(&mut dyn Write) -> bool,
+    emit: impl FnOnce(&mut dyn Write),
 ) {
     struct TerminalOutput<'a, F> {
         stdout: &'a mut dyn Write,
@@ -1339,7 +1351,7 @@ fn cancel(
     match released {
         Ok(()) => {
             publish_terminal(stdout, retire, |out| {
-                emit_engine_cancel(route, out, id, generated)
+                emit_engine_cancel(route, out, id, generated);
             });
             Ok(())
         }
@@ -1348,16 +1360,17 @@ fn cancel(
                 rolled_back: false,
                 context: Some(error.clone()),
             };
-            emit_fail_closed_error_for_route(
-                route,
-                stdout,
-                Some(id),
-                UNATTESTED_CANCEL_MESSAGE,
-                "validation",
-                false,
-                &epilogue,
-            );
-            retire();
+            publish_terminal(stdout, retire, |mut out| {
+                emit_fail_closed_error_for_route(
+                    route,
+                    &mut out,
+                    Some(id),
+                    UNATTESTED_CANCEL_MESSAGE,
+                    "validation",
+                    false,
+                    &epilogue,
+                );
+            });
             Err(unattested(error))
         }
     }
@@ -2142,19 +2155,19 @@ impl Batch for Ctx<'_> {
 mod tests {
     use super::*;
 
-    struct RetryAtDone<'a> {
+    struct RetryAtTerminal<'a> {
         key: &'a AttemptKey,
         wire: Vec<u8>,
         retry: Option<BatchGeneration>,
     }
 
-    impl Write for RetryAtDone<'_> {
+    impl Write for RetryAtTerminal<'_> {
         fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
             self.wire.extend_from_slice(bytes);
             if self.wire.ends_with(b"\n")
                 && lines(&self.wire)
                     .last()
-                    .is_some_and(|event| event["type"] == "done")
+                    .is_some_and(|event| matches!(event["type"].as_str(), Some("done" | "error")))
             {
                 self.retry = batch_announce_terminal(&self.key.id, self.key.attempt_id);
             }
@@ -2203,7 +2216,7 @@ mod tests {
         assert!(batch_announce_terminal(&key.id, key.attempt_id).is_none());
         let route = GenerationRoute::Qwen4Ar;
         let _scope = BatchAttemptScope::enter_for_generation(&key.id, key.attempt_id, admission);
-        let mut out = RetryAtDone {
+        let mut out = RetryAtTerminal {
             key: &key,
             wire: Vec::new(),
             retry: None,
@@ -2217,11 +2230,7 @@ mod tests {
         } else {
             batch_apply_terminal_control("commit", &key.id, key.attempt_id);
             assert!(sched.commit_lane_retain_terminal(ticket.lane, &key, admission));
-            publish_terminal(
-                &mut out,
-                || batch_clear_terminal_at_generation(&key.id, key.attempt_id, admission),
-                |out| emit_generation_done_value(route, out, &done),
-            );
+            commit_terminal(route, &mut out, &key, admission, &done);
         }
         let wire = lines(&out.wire);
         assert_eq!(wire.len(), if aborted { 2 } else { 1 }, "{wire:?}");
@@ -2238,11 +2247,7 @@ mod tests {
             assert_ne!(retry, admission);
             assert!(sched.lanes[ticket.lane].is_empty());
             let mut stale = Vec::new();
-            publish_terminal(
-                &mut stale,
-                || batch_clear_terminal_at_generation(&key.id, key.attempt_id, admission),
-                |out| emit_generation_done_value(route, out, &done),
-            );
+            commit_terminal(route, &mut stale, &key, admission, &done);
             assert!(stale.is_empty());
             assert!(batch_clear_terminal_at_generation(
                 &key.id,
@@ -2283,13 +2288,22 @@ mod tests {
     ) -> (Result<(), String>, Vec<serde_json::Value>) {
         let admission = batch_announce_terminal(id, attempt).expect("batch admission");
         let _scope = BatchAttemptScope::enter_for_generation(id, attempt, admission);
-        let mut out = Vec::new();
+        let key = AttemptKey::new(id, attempt);
+        let mut out = RetryAtTerminal {
+            key: &key,
+            wire: Vec::new(),
+            retry: None,
+        };
         emit_generation_start(GenerationRoute::Qwen4Ar, &mut out, id, false);
-        let started = out.len();
+        let started = out.wire.len();
         let result = cancel(GenerationRoute::Qwen4Ar, &mut out, id, 3, released, || {
             batch_clear_terminal_at_generation(id, attempt, admission)
         });
-        (result, lines(&out[started..]))
+        let wire = lines(&out.wire[started..]);
+        let retry = out.retry.expect("a new admission at the terminal line");
+        assert_ne!(retry, admission);
+        assert!(batch_clear_terminal_at_generation(id, attempt, retry));
+        (result, wire)
     }
 
     #[test]
