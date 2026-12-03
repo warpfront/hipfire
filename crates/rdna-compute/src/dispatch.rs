@@ -1128,7 +1128,9 @@ impl DType {
             // use `crate::fp8_e4m3::b128_tensor_bytes`.
             DType::FP8E4M3PT => Some(k),
             DType::HFQ6G256 | DType::MQ6G256 | DType::MQ6G256V2 => grouped(256, 200),
+            DType::MQ5G256V2 => grouped(256, 168),
             DType::MQ3G256 => grouped(256, 104),
+            DType::MQ3G256V2 => grouped(256, 104),
             DType::MQ2G256 | DType::MQ2G256Lloyd | DType::MQ2G256V2 | DType::MQ2G256LloydU => {
                 grouped(256, 72)
             }
@@ -1745,6 +1747,12 @@ pub struct Gpu {
     /// EXPERT-M1 attestation: `Some(true)` iff every Inkling load on this device attested
     /// `experts_symmetric` on all layers (sticky AND across loads); `None` until a load notes it.
     pub(crate) expert_m1_attested: Option<bool>,
+    /// EXPERT-M1-qt48 decode attestation: `Some(true)` iff every Inkling load
+    /// on this device attested a symmetric qt48 (`MQ5G256V2`) expert body
+    /// (sticky AND across loads); `None` until a load notes it. Width-specific
+    /// twin of [`Self::expert_m1_attested`]: the qt48 M1 binds only while this
+    /// holds, so a non-qt48 load never arms the qt48 twin.
+    pub(crate) expert_m1_qt48_attested: Option<bool>,
     /// Monotonic aggregate-MoE launch census ([`Gpu::moe_route_launch_census`]); plain adds,
     /// no locking, bumped after a successful launch submission.
     pub(crate) moe_route_census: crate::gemm::MoeRouteLaunchCensus,
@@ -3406,6 +3414,7 @@ impl Gpu {
             pool: crate::pool::GpuPool::new(),
             kv_fit_floor: None,
             expert_m1_attested: None,
+            expert_m1_qt48_attested: None,
             dflash_gdn_replay_scratch: HashMap::new(),
             vmm_arenas: HashMap::new(),
             vmm_generations: HashMap::new(),
@@ -12048,6 +12057,8 @@ mod tests {
         assert_eq!(DType::MQ4G128V2.row_bytes(640), Some(5 * 68));
         assert_eq!(DType::MQ4G128V2.row_bytes(129), Some(2 * 68));
         assert_eq!(DType::MQ6G256V2.row_bytes(2560), Some(10 * 200));
+        assert_eq!(DType::MQ5G256V2.row_bytes(2560), Some(10 * 168));
+        assert_eq!(DType::MQ3G256V2.row_bytes(2560), Some(10 * 104));
         // qt51 is the unrotated sibling of qt19: the same 72-byte groups.
         assert_eq!(DType::MQ2G256LloydU.row_bytes(2048), Some(8 * 72));
         assert_eq!(DType::MQ2G256Lloyd.row_bytes(2048), Some(8 * 72));

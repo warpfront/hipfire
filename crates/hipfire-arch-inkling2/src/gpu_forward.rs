@@ -51,12 +51,12 @@ use crate::arch_model::Inkling2Bundle;
 use crate::config::Inkling2Config;
 use crate::decode_replay::latch_after_stage_failure;
 use crate::gpu::{
-    swa_gather_map, swa_slot, Inkling2Controller, Inkling2GpuLayer, Inkling2GpuState,
-    Inkling2GpuWeights, Inkling2KvCodec, Inkling2XtsLayer, INKLING2_CONV_WIDTH,
+    swa_gather_map, swa_slot, Inkling2Controller, Inkling2Expert, Inkling2GpuLayer,
+    Inkling2GpuState, Inkling2GpuWeights, Inkling2KvCodec, Inkling2XtsLayer, INKLING2_CONV_WIDTH,
 };
 use hip_bridge::{DeviceBuffer, KernargBlob};
 use hipfire_dispatch::pipeline::run_uniform_moe_down_expanded;
-use hipfire_runtime::llama::{rotate_x_mq_for, weight_gemv};
+use hipfire_runtime::llama::{rotate_x_mq_for, weight_gemv, weight_gemv_prerotated};
 use rdna_compute::ffn_activation::{
     CombineOrder, FfnActivation, FfnActivationRows, FfnAwq, MoeCombine, MoeRouterTopK, RouterKind,
 };
@@ -530,24 +530,29 @@ fn cap_put(
     Ok(())
 }
 
-/// Routed-expert stage of a typed-XTS (`qt44-padded-awq-v1`) layer for one row
-/// (scalar decode): returns the `tmp` index of `down_exp [top_k, n_embd]`.
+/// Routed-expert stage of a typed-XTS layer for one row (scalar decode):
+/// returns the `tmp` index of `down_exp [top_k, n_embd]`.
 ///
 /// 1. `rotate_x_mq_awq_topk`: `rows[r] = FWHT256(ffn_normed / S_gu[e_r])` (exact f32
 ///    divide; with `S == 1` bitwise `rotate_x_mq` of the shared row);
-/// 2. gate_up through the qt44 expanded GEMV with per-rank rows (`m = 2*inter`,
+/// 2. gate_up through the expanded GEMV with per-rank rows (`m = 2*inter`,
 ///    `k = n_embd`) -> `[top_k, 2*inter]` rows `[gate | up]`;
 /// 3. SiTU (gate offset 0, up offset `inter`, ld `2*inter`, logical `inter`, physical
 ///    `down_k_physical`) with the per-expert down AWQ divide (`row_expert` = route ids);
 /// 4. `rotate_x_mq_batched` over the physical width;
 /// 5. down through the same expanded GEMV (`m = n_embd`, `k = down_k_physical`).
 ///
-/// No D2H of route ids, no host expert loop, no per-token table rebuild: the
+/// The GEMV at steps 2/5 is the indexed kernel on qt44 bodies and the
+/// explicit per-slot loop ([`slow_moe_gemv_slots`]) on qt48/qt49 bodies (no
+/// indexed kernel exists at those widths; ruling 2). No D2H of route ids on
+/// the fast path, no host expert loop, no per-token table rebuild: the
 /// pointer tables live on the layer. Failure leaves `tmp` for the caller to free.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn xts_expert_stage(
     gpu: &mut Gpu,
     cfg: &Inkling2Config,
     xl: &Inkling2XtsLayer,
+    experts: &[Inkling2Expert],
     tmp: &mut Vec<GpuTensor>,
     ffn_normed: usize,
     topk_idx: usize,
@@ -567,6 +572,12 @@ pub(crate) fn xts_expert_stage(
     let phys = crate::weights::xts_down_dims(cfg).1;
     let k_top = cfg.n_expert_used;
     let n_exp = cfg.n_experts;
+    // Width of the uploaded expert buffers: the layer's per-expert
+    // WeightTensors name it, the pointer tables do not. qt48/qt49 take the
+    // slow per-slot loop (no indexed kernel at those widths; ruling 2).
+    let slow_body = experts.first().is_some_and(|x| {
+        x.gate_up.gpu_dtype == DType::MQ5G256V2 || x.gate_up.gpu_dtype == DType::MQ3G256V2
+    });
     let rows = at(gpu, tmp, &[k_top, e], "xts_x_rot")?;
     gpu.rotate_x_mq_awq_topk(
         &tmp[ffn_normed],
@@ -579,19 +590,31 @@ pub(crate) fn xts_expert_stage(
     )
     .map_err(|e2| format!("inkling2 gpu fwd: xts producer: {e2:?}"))?;
     let gu = at(gpu, tmp, &[k_top, 2 * inter], "xts_gate_up")?;
-    run_uniform_moe_down_expanded(
-        gpu,
-        DType::MQ4G256V2,
-        &xl.gu_ptrs,
-        &tmp[topk_idx],
-        &tmp[rows],
-        &tmp[gu],
-        2 * inter,
-        e,
-        k_top,
-        1,
-    )
-    .map_err(|e2| format!("inkling2 gpu fwd: xts gate_up: {e2:?}"))?;
+    if slow_body {
+        slow_moe_gemv_slots(
+            gpu,
+            experts,
+            true,
+            &tmp[topk_idx],
+            &tmp[rows],
+            &tmp[gu],
+            k_top,
+        )?;
+    } else {
+        run_uniform_moe_down_expanded(
+            gpu,
+            DType::MQ4G256V2,
+            &xl.gu_ptrs,
+            &tmp[topk_idx],
+            &tmp[rows],
+            &tmp[gu],
+            2 * inter,
+            e,
+            k_top,
+            1,
+        )
+        .map_err(|e2| format!("inkling2 gpu fwd: xts gate_up: {e2:?}"))?;
+    }
     cap_put(cap, gpu, "gate_up", &tmp[gu])?;
     let act = at(gpu, tmp, &[k_top, phys], "xts_act")?;
     gpu.ffn_activation_rows_f32(&FfnActivationRows {
@@ -623,22 +646,107 @@ pub(crate) fn xts_expert_stage(
     gpu.rotate_x_mq_batched(&tmp[act], &tmp[rot], phys, k_top)
         .map_err(|e2| format!("inkling2 gpu fwd: xts act rotate: {e2:?}"))?;
     let down_exp = at(gpu, tmp, &[k_top, e], "xts_down_exp")?;
-    run_uniform_moe_down_expanded(
-        gpu,
-        DType::MQ4G256V2,
-        &xl.down_ptrs,
-        &tmp[topk_idx],
-        &tmp[rot],
-        &tmp[down_exp],
-        e,
-        phys,
-        k_top,
-        1,
-    )
-    .map_err(|e2| format!("inkling2 gpu fwd: xts down: {e2:?}"))?;
+    if slow_body {
+        slow_moe_gemv_slots(
+            gpu,
+            experts,
+            false,
+            &tmp[topk_idx],
+            &tmp[rot],
+            &tmp[down_exp],
+            k_top,
+        )?;
+    } else {
+        run_uniform_moe_down_expanded(
+            gpu,
+            DType::MQ4G256V2,
+            &xl.down_ptrs,
+            &tmp[topk_idx],
+            &tmp[rot],
+            &tmp[down_exp],
+            e,
+            phys,
+            k_top,
+            1,
+        )
+        .map_err(|e2| format!("inkling2 gpu fwd: xts down: {e2:?}"))?;
+    }
     cap_put(cap, gpu, "down_exp", &tmp[down_exp])?;
     cap_put(cap, gpu, "rot_b", &tmp[rot])?;
     Ok(down_exp)
+}
+
+/// qt48/qt49 slow rungs: per-slot plain GEMVs over the per-expert packed buffers.
+///
+/// No grouped or indexed kernel exists at those widths, so the F16-control
+/// path multiplies each slot's own expert explicitly (ruling 2: functional,
+/// slow, explicit — the fast grouped core is a required follow-up). `x_rows` are
+/// already AWQ-divided + FWHT-rotated by the producer, hence the prerotated
+/// GEMV (rotating again would un-rotate). Invalid slots (`id < 0`) keep the
+/// pre-zeroed output row, matching the indexed kernel's contract.
+///
+/// One tiny D2H (the route ids) per call: the only host sync on this path.
+fn slow_moe_gemv_slots(
+    gpu: &mut Gpu,
+    experts: &[Inkling2Expert],
+    gate_up: bool,
+    topk_idx: &GpuTensor,
+    x_rows: &GpuTensor,
+    y_rows: &GpuTensor,
+    slots: usize,
+) -> Result<(), String> {
+    let k = x_rows.shape.iter().product::<usize>() / slots;
+    let m = y_rows.shape.iter().product::<usize>() / slots;
+    hip(
+        gpu.hip.memset(&y_rows.buf, 0, slots * m * 4),
+        "slow experts zero",
+    )?;
+    let mut bytes = vec![0u8; slots * 4];
+    hip(
+        gpu.hip.memcpy_dtoh(&mut bytes, &topk_idx.buf),
+        "slow experts route ids",
+    )?;
+    for (r, id) in bytes
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|c| i32::from_ne_bytes(*c))
+        .enumerate()
+    {
+        if id < 0 {
+            continue;
+        }
+        let ex = experts.get(id as usize).ok_or_else(|| {
+            format!(
+                "inkling2 gpu fwd: slow experts: route id {id} outside {} experts",
+                experts.len()
+            )
+        })?;
+        let w = if gate_up { &ex.gate_up } else { &ex.down };
+        if w.gpu_dtype != DType::MQ5G256V2 && w.gpu_dtype != DType::MQ3G256V2 {
+            return Err(format!(
+                "inkling2 gpu fwd: slow experts: expert {id} is {:?}, not qt48/qt49",
+                w.gpu_dtype
+            ));
+        }
+        let xr = GpuTensor {
+            buf: sub_buf(x_rows, r * k * 4, k * 4, "slow experts x")?,
+            shape: vec![k],
+            dtype: DType::F32,
+        };
+        let yr = GpuTensor {
+            buf: sub_buf(y_rows, r * m * 4, m * 4, "slow experts y")?,
+            shape: vec![m],
+            dtype: DType::F32,
+        };
+        // `x` feeds only the calibration tap (the compute reads pre-rotated
+        // `xr`); no collector is armed on the serve/KLD paths that run this.
+        hip(
+            weight_gemv_prerotated(gpu, w, &xr, Some(&xr), &yr),
+            "slow experts gemv",
+        )?;
+    }
+    Ok(())
 }
 
 /// AttnRes-style mix over `bank_rows + cur` with a `[qr, e]` query.
@@ -1436,7 +1544,16 @@ fn run_visit(
     // take the unchanged branch below.
     let down_exp = if let Some(xl) = layer.xts.as_ref() {
         step!(
-            xts_expert_stage(gpu, cfg, xl, &mut tmp, ffn_normed, topk_idx, cap),
+            xts_expert_stage(
+                gpu,
+                cfg,
+                xl,
+                &layer.experts,
+                &mut tmp,
+                ffn_normed,
+                topk_idx,
+                cap
+            ),
             "xts experts"
         )
     } else {

@@ -1,0 +1,377 @@
+{
+  "arch": "gfx1100",
+  "results": [
+    {
+      "default": [
+        2,
+        1
+      ],
+      "default_us": 667.75,
+      "entries": [
+        {
+          "exact_cpu": [
+            128,
+            128
+          ],
+          "fnv": "f56156e00d9d08c0",
+          "identical_to_first": true,
+          "med_us": 673.5,
+          "min_us": 667.9375,
+          "nt": 1,
+          "rf": 1
+        },
+        {
+          "exact_cpu": [
+            128,
+            128
+          ],
+          "fnv": "f56156e00d9d08c0",
+          "identical_to_first": true,
+          "med_us": 667.75,
+          "min_us": 665.125,
+          "nt": 2,
+          "rf": 1
+        },
+        {
+          "exact_cpu": [
+            128,
+            128
+          ],
+          "fnv": "f56156e00d9d08c0",
+          "identical_to_first": true,
+          "med_us": 1013.3125000000001,
+          "min_us": 991.2375000000001,
+          "nt": 1,
+          "rf": 2
+        },
+        {
+          "exact_cpu": [
+            128,
+            128
+          ],
+          "fnv": "f56156e00d9d08c0",
+          "identical_to_first": true,
+          "med_us": 2755.7125,
+          "min_us": 2726.6375,
+          "nt": 2,
+          "rf": 2
+        }
+      ],
+      "k": 2560,
+      "m": 2176,
+      "m_total": 2032,
+      "proj": "gate_up",
+      "tokens": 128
+    },
+    {
+      "default": [
+        2,
+        1
+      ],
+      "default_us": 444.3125,
+      "entries": [
+        {
+          "exact_cpu": [
+            128,
+            128
+          ],
+          "fnv": "dfeb7c23af0035f6",
+          "identical_to_first": true,
+          "med_us": 464.875,
+          "min_us": 449.75,
+          "nt": 1,
+          "rf": 1
+        },
+        {
+          "exact_cpu": [
+            128,
+            128
+          ],
+          "fnv": "dfeb7c23af0035f6",
+          "identical_to_first": true,
+          "med_us": 444.3125,
+          "min_us": 441.05,
+          "nt": 2,
+          "rf": 1
+        },
+        {
+          "exact_cpu": [
+            128,
+            128
+          ],
+          "fnv": "dfeb7c23af0035f6",
+          "identical_to_first": true,
+          "med_us": 626.6875,
+          "min_us": 624.5875,
+          "nt": 1,
+          "rf": 2
+        },
+        {
+          "exact_cpu": [
+            128,
+            128
+          ],
+          "fnv": "dfeb7c23af0035f6",
+          "identical_to_first": true,
+          "med_us": 1661.6999999999998,
+          "min_us": 1648.6375,
+          "nt": 2,
+          "rf": 2
+        }
+      ],
+      "k": 1280,
+      "m": 2560,
+      "m_total": 2032,
+      "proj": "down",
+      "tokens": 128
+    },
+    {
+      "default": [
+        2,
+        1
+      ],
+      "default_us": 984.1999999999999,
+      "entries": [
+        {
+          "exact_cpu": [
+            128,
+            128
+          ],
+          "fnv": "48cf18d62082e415",
+          "identical_to_first": true,
+          "med_us": 1131.5125,
+          "min_us": 1126.1375,
+          "nt": 1,
+          "rf": 1
+        },
+        {
+          "exact_cpu": [
+            128,
+            128
+          ],
+          "fnv": "48cf18d62082e415",
+          "identical_to_first": true,
+          "med_us": 984.1999999999999,
+          "min_us": 959.8625,
+          "nt": 2,
+          "rf": 1
+        },
+        {
+          "exact_cpu": [
+            128,
+            128
+          ],
+          "fnv": "48cf18d62082e415",
+          "identical_to_first": true,
+          "med_us": 1550.2875,
+          "min_us": 1513.2625,
+          "nt": 1,
+          "rf": 2
+        },
+        {
+          "exact_cpu": [
+            128,
+            128
+          ],
+          "fnv": "48cf18d62082e415",
+          "identical_to_first": true,
+          "med_us": 4134.825,
+          "min_us": 4032.0249999999996,
+          "nt": 2,
+          "rf": 2
+        }
+      ],
+      "k": 2560,
+      "m": 2176,
+      "m_total": 4048,
+      "proj": "gate_up",
+      "tokens": 512
+    },
+    {
+      "default": [
+        2,
+        1
+      ],
+      "default_us": 621.6625,
+      "entries": [
+        {
+          "exact_cpu": [
+            128,
+            128
+          ],
+          "fnv": "97782ac1ae582b54",
+          "identical_to_first": true,
+          "med_us": 710.875,
+          "min_us": 707.0375,
+          "nt": 1,
+          "rf": 1
+        },
+        {
+          "exact_cpu": [
+            128,
+            128
+          ],
+          "fnv": "97782ac1ae582b54",
+          "identical_to_first": true,
+          "med_us": 621.6625,
+          "min_us": 616.1125,
+          "nt": 2,
+          "rf": 1
+        },
+        {
+          "exact_cpu": [
+            128,
+            128
+          ],
+          "fnv": "97782ac1ae582b54",
+          "identical_to_first": true,
+          "med_us": 986.8125000000001,
+          "min_us": 962.875,
+          "nt": 1,
+          "rf": 2
+        },
+        {
+          "exact_cpu": [
+            128,
+            128
+          ],
+          "fnv": "97782ac1ae582b54",
+          "identical_to_first": true,
+          "med_us": 2415.3999999999996,
+          "min_us": 2397.2375,
+          "nt": 2,
+          "rf": 2
+        }
+      ],
+      "k": 1280,
+      "m": 2560,
+      "m_total": 4048,
+      "proj": "down",
+      "tokens": 512
+    },
+    {
+      "default": [
+        2,
+        1
+      ],
+      "default_us": 2786.475,
+      "entries": [
+        {
+          "exact_cpu": [
+            128,
+            128
+          ],
+          "fnv": "ea4e3022085ade02",
+          "identical_to_first": true,
+          "med_us": 3523.3,
+          "min_us": 3520.9874999999997,
+          "nt": 1,
+          "rf": 1
+        },
+        {
+          "exact_cpu": [
+            128,
+            128
+          ],
+          "fnv": "ea4e3022085ade02",
+          "identical_to_first": true,
+          "med_us": 2786.475,
+          "min_us": 2700.4874999999997,
+          "nt": 2,
+          "rf": 1
+        },
+        {
+          "exact_cpu": [
+            128,
+            128
+          ],
+          "fnv": "ea4e3022085ade02",
+          "identical_to_first": true,
+          "med_us": 4957.6375,
+          "min_us": 4914.6625,
+          "nt": 1,
+          "rf": 2
+        },
+        {
+          "exact_cpu": [
+            128,
+            128
+          ],
+          "fnv": "ea4e3022085ade02",
+          "identical_to_first": true,
+          "med_us": 11915.0875,
+          "min_us": 11864.2625,
+          "nt": 2,
+          "rf": 2
+        }
+      ],
+      "k": 2560,
+      "m": 2176,
+      "m_total": 13232,
+      "proj": "gate_up",
+      "tokens": 2048
+    },
+    {
+      "default": [
+        2,
+        1
+      ],
+      "default_us": 1646.3625,
+      "entries": [
+        {
+          "exact_cpu": [
+            128,
+            128
+          ],
+          "fnv": "c1e7154480929db2",
+          "identical_to_first": true,
+          "med_us": 2129.3125,
+          "min_us": 2126.5,
+          "nt": 1,
+          "rf": 1
+        },
+        {
+          "exact_cpu": [
+            128,
+            128
+          ],
+          "fnv": "c1e7154480929db2",
+          "identical_to_first": true,
+          "med_us": 1646.3625,
+          "min_us": 1622.5874999999999,
+          "nt": 2,
+          "rf": 1
+        },
+        {
+          "exact_cpu": [
+            128,
+            128
+          ],
+          "fnv": "c1e7154480929db2",
+          "identical_to_first": true,
+          "med_us": 2620.9125000000004,
+          "min_us": 2539.1875,
+          "nt": 1,
+          "rf": 2
+        },
+        {
+          "exact_cpu": [
+            128,
+            128
+          ],
+          "fnv": "c1e7154480929db2",
+          "identical_to_first": true,
+          "med_us": 7126.4125,
+          "min_us": 7087.35,
+          "nt": 2,
+          "rf": 2
+        }
+      ],
+      "k": 1280,
+      "m": 2560,
+      "m_total": 13232,
+      "proj": "down",
+      "tokens": 2048
+    }
+  ]
+}

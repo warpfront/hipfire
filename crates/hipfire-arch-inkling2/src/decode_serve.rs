@@ -1019,6 +1019,42 @@ pub fn admit_row(bundle: &Inkling2Bundle, gpu: &Gpu) -> Result<(), String> {
             gpu.arch
         ));
     }
+    // The D5/D6 slow rungs (qt48/qt49 bodies) are functionally served through
+    // the eager F16-control path, but the retained/graph row stays refused
+    // until the fast core lands (ruling 2: required follow-up,
+    // recorded here as a deferred gate — never silently lowered by the F16
+    // fallback). The qt49 blocked PREFILL with the fast grouped core is
+    // admitted separately (D1: KLD + served TTFT proven,
+    // `XtsRouteCapability::qt49_prefill_core_admitted`); the qt49 DECODE serve
+    // (retained/graph) is admitted on exact gfx1100 only (D1 step 4: M1 oracle
+    // + served decode A/B + eyeballed battery+chain,
+    // `XtsRouteCapability::qt49_decode_core_admitted`); the qt48 DECODE serve
+    // (retained/graph) is admitted on exact gfx1100 only (D1: M1 oracle +
+    // served decode A/B + eyeballed battery+chain,
+    // `XtsRouteCapability::qt48_decode_core_admitted`); the qt48 fast grouped
+    // prefill is admitted separately (D1: KLD + served TTFT proven,
+    // `XtsRouteCapability::qt48_prefill_core_admitted`). Non-gfx1100 qt48
+    // and non-gfx1100 qt49 stay on this refusal.
+    let slow_body = bundle
+        .gpu_weights
+        .as_ref()
+        .and_then(|w| w.xts_routes.as_ref())
+        .is_some_and(|cap| {
+            (cap.body_qt == 48 && !cap.qt48_decode_core_admitted(gpu.arch_caps.is_gfx1100()))
+                || (cap.body_qt == 49 && !cap.qt49_decode_core_admitted(gpu.arch_caps.is_gfx1100()))
+        });
+    if slow_body {
+        let qt = bundle
+            .gpu_weights
+            .as_ref()
+            .and_then(|w| w.xts_routes.as_ref())
+            .map(|cap| cap.body_qt)
+            .unwrap_or(0);
+        return Err(format!(
+            "qt{qt} slow rung: retained serve needs the fast grouped decode core (EXPERT-M1, deferred by ruling 2); \
+             eager F16-control serve only"
+        ));
+    }
     if cfg.loop_cfg.n_slot() != 48 || cfg.n_phys != 24 {
         return Err(format!(
             "not the Mini fixed schedule ({} visits over {} layers)",

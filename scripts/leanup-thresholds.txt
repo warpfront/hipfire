@@ -222,11 +222,19 @@ topology_arch_arms_total         <= 43
 # instead of a bundle downcast, an ArchCaps capability instead of a "gfx…"
 # string match, a typed hipfire-config key instead of a raw HIPFIRE_* read.
 direction_bundle_downcasts    <= 163
-direction_gfx_string_matches  <= 857
+# RATCHET-RAISE 857 -> 863: D1 qt48/qt49 grouped A8 expert cores: six
+# arch-gate matches in the prescribed entry-selector idiom (moe_program
+# gfx1100 dispatch arms + qt48/qt49 launcher gfx1201/gfx1100 gates), the same
+# shape as the pre-existing qt44 sites, not a new coupling class.
+direction_gfx_string_matches  <= 863
 direction_raw_hipfire_env     <= 32
 
 # --- scripts/ top level (check-direction-ratchets.py) ---
 # Shrink-only count of files directly in scripts/ (directories not counted). New
 # tooling is a `cargo xtask` subcommand, not a script; one-offs go in an archived
 # subdirectory. `gauge_scripts_total` (informational) shows whether files only moved.
-scripts_top_level_files       <= 224
+# RATCHET-RAISE 224 -> 230: six committed D1 evidence harnesses (scripts/d1-*:
+# decode A/B + KLD re-pin + TTFT A/B for xt and mq5), cited as the measurement
+# producers in the D1 commit messages; relocating them mid-branch would break
+# those references.
+scripts_top_level_files       <= 230

@@ -2194,7 +2194,7 @@ pub(crate) fn run() {
     }
     // ── REAP re-quant has only asymmetric encoders ──
     if (args.reap_overlay.is_some() || args.reap_bake.is_some())
-        && (args.mq4v2_symmetric || args.mq3v2_symmetric)
+        && (args.mq4v2_symmetric || args.mq3v2_symmetric || args.mq5v2_symmetric)
     {
         eprintln!(
             "error: --reap-overlay/--reap-bake re-quantize with asymmetric encoders; \
@@ -2231,6 +2231,10 @@ pub(crate) fn run() {
     }
     if args.mq4v2_symmetric && !use_mq4v2 {
         eprintln!("error: --mq4v2-symmetric currently requires --format mq4v2");
+        std::process::exit(1);
+    }
+    if args.mq5v2_symmetric && !use_mq5g256v2 {
+        eprintln!("error: --mq5v2-symmetric currently requires --format mq5v2");
         std::process::exit(1);
     }
     if args.mq3v2_symmetric && !use_mq3g256v2 {
@@ -2504,27 +2508,53 @@ pub(crate) fn run() {
         eprintln!("Architecture: {arch_str} (id={arch_id})");
     }
     let is_moe = arch_id == 6;
-    // Inkling-2-Mini recipes: the XTS layout (B) and the F16-router control (A_R).
-    // Both are no-ops for every other invocation.
-    let inkling2_recipe = crate::inkling2_xts::resolve_recipe(
-        &args,
-        arch_id,
-        product_tier == Some(crate::model_filter::ProductTier::Xt),
-    )
-    .unwrap_or_else(|error| {
-        eprintln!("error: {error}");
-        std::process::exit(2);
-    });
+    // Inkling-2-Mini recipes: the XTS layout (B), the symmetric base rung,
+    // and the F16-router control (A_R). All three are no-ops for every other
+    // invocation.
+    let inkling2_recipe = crate::inkling2_xts::resolve_recipe(&args, arch_id, product_tier)
+        .unwrap_or_else(|error| {
+            eprintln!("error: {error}");
+            std::process::exit(2);
+        });
     let inkling2_xts = inkling2_recipe.xts;
+    let inkling2_base = inkling2_recipe.base;
+    let inkling2_mq5 = inkling2_recipe.mq5;
+    let inkling2_mq3 = inkling2_recipe.mq3;
+    let inkling2_rung = inkling2_xts || inkling2_base || inkling2_mq5 || inkling2_mq3;
     let inkling2_f16_router = inkling2_recipe.f16_router;
-    let inkling2_layout = crate::inkling2_xts::Layout::mini();
-    if inkling2_xts {
+    let inkling2_layout = if inkling2_mq5 {
+        crate::inkling2_xts::Layout::mini_mq5()
+    } else if inkling2_mq3 {
+        crate::inkling2_xts::Layout::mini_mq3()
+    } else {
+        crate::inkling2_xts::Layout::mini()
+    };
+    if inkling2_rung {
+        let width = if inkling2_mq5 {
+            "qt48"
+        } else if inkling2_mq3 {
+            "qt49"
+        } else {
+            "qt44"
+        };
         eprintln!(
-            "Inkling-2 XTS layout {}: symmetric qt44 attention/experts, padded down {}->{}, \
-             unit AWQ sidecars, F16 routers, affine embed",
-            crate::inkling2_xts::LAYOUT_NAME,
+            "Inkling-2 {} layout {}: symmetric {} attention/experts, padded down {}->{}, \
+             unit AWQ sidecars, F16 routers, {} embed{}",
+            if inkling2_base { "base" } else { "XTS" },
+            inkling2_layout.layout_name(),
+            width,
             inkling2_layout.inter,
-            inkling2_layout.down_k_phys
+            inkling2_layout.down_k_phys,
+            if inkling2_base || inkling2_mq5 || inkling2_mq3 {
+                "symmetric"
+            } else {
+                "affine"
+            },
+            if (inkling2_mq5 || inkling2_mq3) && !inkling2_base {
+                " (BELOW-WIDTH HEAD: the keeper census refuses this at write — use --tier base)"
+            } else {
+                ""
+            }
         );
     } else if inkling2_f16_router {
         eprintln!("Inkling-2: routers kept F16 from the source (A_R control)");
@@ -2863,6 +2893,9 @@ pub(crate) fn run() {
     }
     if args.mq4v2_symmetric {
         metadata["mq4v2.symmetric"] = serde_json::json!(1);
+    }
+    if args.mq5v2_symmetric {
+        metadata["mq5v2.symmetric"] = serde_json::json!(1);
     }
     if args.moe_expert_down == Some(MoeExpertDown::Mq4g128v2Symmetric) {
         metadata["moe.expert_down"] = serde_json::json!("mq4g128v2-symmetric");
@@ -3628,8 +3661,8 @@ pub(crate) fn run() {
                 .strip_suffix(".experts.w13_weight")
                 .or_else(|| name.strip_suffix(".experts.w2_weight"))
                 .unwrap_or_else(|| panic!("unexpected inkling2 expert name {name}"));
-            if inkling2_xts {
-                // XTS layout: symmetric qt44 experts, down zero-padded 1152->1280
+            if inkling2_rung {
+                // XTS/base/mq5/mq3 layout: symmetric body-qt experts, down zero-padded 1152->1280
                 // before the FWHT, one all-ones F16 sidecar per tensor.
                 let tensors = crate::inkling2_xts::encode_experts(
                     &inkling2_layout,
@@ -3648,10 +3681,17 @@ pub(crate) fn run() {
                 total_params += (experts * per_expert) as u64 - n_elements as u64;
                 quantized_params += (experts * per_expert) as u64;
                 eprintln!(
-                    "  {:>8}: {} -> {} per-expert qt44 symmetric{}",
+                    "  {:>8}: {} -> {} per-expert {} symmetric{}",
                     if is_nvfp4 { "NVFP4" } else { "MXFP8" },
                     name,
                     experts,
+                    if inkling2_mq5 {
+                        "qt48"
+                    } else if inkling2_mq3 {
+                        "qt49"
+                    } else {
+                        "qt44"
+                    },
                     if is_w13 { "" } else { " (padded K 1152->1280)" }
                 );
                 st_files[*file_idx].drop_tensor_pages(name);
@@ -3700,11 +3740,12 @@ pub(crate) fn run() {
             continue;
         }
 
-        // ── Inkling-2 XTS (arch 24): calibrated attention + token IO ─────────────
-        // Attention: symmetric qt44 + unit sidecar. Embed: the incumbent affine
-        // encoder (the global symmetric flag and the xt tier's embed lift must
-        // not touch it). Unembed: symmetric qt44 RTN, no sidecar.
-        if inkling2_xts {
+        // ── Inkling-2 XTS/base/mq5/mq3 (arch 24): calibrated attention + token IO ──────
+        // Attention: symmetric body-qt + unit sidecar. Embed: the incumbent affine
+        // encoder on `xt`, symmetric body-qt everywhere else (the D1 rung's only
+        // delta; the D5/D6 rungs' embed is always symmetric). Unembed: symmetric RTN
+        // at the rung width (retained qt44 on the D5/D6 `xt` rungs).
+        if inkling2_rung {
             let attn_k = crate::inkling2_xts::attn_site_k(&inkling2_layout, name);
             let embed = crate::inkling2_xts::is_embed(name);
             let unembed = crate::inkling2_xts::is_unembed(name);
@@ -3721,26 +3762,61 @@ pub(crate) fn run() {
                     &fp8_scale_for,
                     &st_files,
                 );
-                let tensors = if attn_k.is_some() {
-                    crate::inkling2_xts::encode_attn(name, &f32_data, rows, k)
-                } else if embed {
-                    Ok(crate::inkling2_xts::encode_embed(name, &f32_data, rows, k))
+                let unembed_qt = if (inkling2_mq5 || inkling2_mq3) && !inkling2_base {
+                    44u8
                 } else {
-                    crate::inkling2_xts::encode_unembed(name, &f32_data, rows, k)
+                    inkling2_layout.qt
+                };
+                let tensors = if attn_k.is_some() {
+                    crate::inkling2_xts::encode_attn(&inkling2_layout, name, &f32_data, rows, k)
+                } else if embed {
+                    crate::inkling2_xts::encode_embed(
+                        &inkling2_layout,
+                        name,
+                        &f32_data,
+                        rows,
+                        k,
+                        inkling2_base || inkling2_mq5 || inkling2_mq3,
+                    )
+                } else {
+                    crate::inkling2_xts::encode_unembed(name, &f32_data, rows, k, unembed_qt)
                 }
                 .unwrap_or_else(|error| {
                     eprintln!("inkling2 xts: {error}");
                     std::process::exit(2);
                 });
                 quantized_params += n_elements as u64;
+                let tag = if inkling2_mq5 {
+                    if inkling2_base {
+                        "BASE-qt48"
+                    } else {
+                        "XTS-qt48"
+                    }
+                } else if inkling2_mq3 {
+                    if inkling2_base {
+                        "BASE-qt49"
+                    } else {
+                        "XTS-qt49"
+                    }
+                } else if inkling2_base {
+                    "BASE-qt44"
+                } else {
+                    "XTS-qt44"
+                };
                 eprintln!(
                     "  {:>8}: {} {:?} ({} elements){}",
-                    "XTS-qt44",
+                    tag,
                     name,
                     meta.shape,
                     n_elements,
                     if embed {
-                        " [affine, copied encoder]"
+                        if inkling2_base || inkling2_mq5 || inkling2_mq3 {
+                            " [symmetric rung]"
+                        } else {
+                            " [affine, copied encoder]"
+                        }
+                    } else if unembed && (inkling2_mq5 || inkling2_mq3) && !inkling2_base {
+                        " [retained qt44 unembed]"
                     } else {
                         ""
                     }
@@ -4785,27 +4861,34 @@ pub(crate) fn run() {
         }
     }
 
-    // Inkling-2 XTS: certify the exact census before anything is written
+    // Inkling-2 XTS/base: certify the exact census before anything is written
     // (6,288 qt44+sidecar pairs, qt44 embed/unembed, F16 routers, 13,078 tensors).
-    if inkling2_xts {
+    if inkling2_rung {
         let entries: Vec<crate::inkling2_xts::Entry<'_>> = hfq_tensors
             .iter()
             .map(crate::inkling2_xts::Entry::from)
             .collect();
-        if let Err(error) = crate::inkling2_xts::check_template(&inkling2_layout, &entries) {
-            eprintln!("error: inkling2 xts census: {error}; refusing to write");
+        if let Err(error) =
+            crate::inkling2_xts::check_template(&inkling2_layout, &entries, inkling2_base)
+        {
+            eprintln!(
+                "error: inkling2 {} census: {error}; refusing to write",
+                if inkling2_base { "base" } else { "xts" }
+            );
             std::process::exit(2);
         }
         if hfq_tensors.len() != crate::inkling2_xts::MINI_TOTAL_TENSORS {
             eprintln!(
-                "error: inkling2 xts census: {} tensors, expected {}; refusing to write",
+                "error: inkling2 {} census: {} tensors, expected {}; refusing to write",
+                if inkling2_base { "base" } else { "xts" },
                 hfq_tensors.len(),
                 crate::inkling2_xts::MINI_TOTAL_TENSORS
             );
             std::process::exit(2);
         }
         eprintln!(
-            "  Inkling-2 XTS census OK: {} tensors, {} AWQ sidecars",
+            "  Inkling-2 {} census OK: {} tensors, {} AWQ sidecars",
+            if inkling2_base { "base" } else { "XTS" },
             hfq_tensors.len(),
             inkling2_layout.sidecars()
         );
@@ -4853,7 +4936,7 @@ pub(crate) fn run() {
                 );
             }
             obj.insert("hipfire_base_format".to_string(), format.to_string().into());
-            if inkling2_xts {
+            if inkling2_rung {
                 crate::inkling2_xts::stamp_metadata(obj, &inkling2_layout);
             }
             // Explicit route identity: the runtime selects the MQ4R / MQ4RS
@@ -4967,7 +5050,7 @@ pub(crate) fn run() {
         }
     }
 
-    if inkling2_xts {
+    if inkling2_rung {
         // Room for the final-code import's longer manifest (see reserve_front_slack).
         metadata_json = crate::inkling2_xts::reserve_front_slack(&metadata_json, &hfq_tensors)
             .unwrap_or_else(|error| {

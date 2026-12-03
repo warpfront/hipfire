@@ -326,6 +326,14 @@ pub(crate) struct QuantizeArgs {
     #[arg(long)]
     pub mq3v2_symmetric: bool,
 
+    /// Encode MQ5V2 with a per-128 symmetric grid while retaining the existing
+    /// asymmetric header layout. The stored zero is `-16*d`, so code 16 maps
+    /// to zero. Inkling-2-Mini (arch 24) only: selected by
+    /// `--tier {xt,base} --format mq5v2` (the D5 slow rung); every other
+    /// architecture refuses it.
+    #[arg(long)]
+    pub mq5v2_symmetric: bool,
+
     /// Routed-expert down_proj codec override. `mq4g128v2-symmetric` encodes
     /// every routed-expert down_proj (stacked `experts.down_proj` slices and
     /// un-stacked `mlp.experts.N.down_proj`) as symmetric MQ4G128V2 (qt53,
@@ -607,6 +615,7 @@ pub(crate) const FLAG_ROUTES: &[(&str, &[Route])] = &[
     ("awq_a4_signed_capture", &[Main]),
     ("awq_a4_source_sha", &[Main]),
     ("mq3v2_symmetric", &[Main]),
+    ("mq5v2_symmetric", &[Main]),
     ("moe_expert_down", &[Main]),
     ("mq4v2_final_codes", &[FinalCodes]),
     ("mq3v2_final_codes", &[FinalCodes]),

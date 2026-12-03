@@ -811,9 +811,13 @@ impl EmbedPacked {
         Ok(())
     }
 
-    /// Packed bytes of one qt44 row (`cols / 256` groups of 136 bytes).
+    /// Packed bytes of one body-width row (`cols / 256` groups of 136/168 bytes).
     pub fn row_bytes(&self) -> usize {
-        self.cols / 256 * 136
+        let group_bytes = match self.quant_type {
+            48 => 168usize,
+            _ => 136usize,
+        };
+        self.cols / 256 * group_bytes
     }
 
     /// The host-only refusals of [`Self::copy_row`] (wrong quant type, token
@@ -1042,6 +1046,8 @@ pub struct XtsRouteCapability {
     pub symmetric_layers: usize,
     /// The standalone unembed is symmetric.
     pub unembed_symmetric: bool,
+    /// Body width of the certified file (44, 48 or 49).
+    pub body_qt: u8,
     pub awq_sidecars: usize,
     pub down_k_logical: usize,
     pub down_k_physical: usize,
@@ -1102,6 +1108,69 @@ impl XtsRouteCapability {
                 format!("refused (forced, cannot run): {}; ", refused.join(", "))
             },
         )
+    }
+
+    /// Prefill-only admission of the fast grouped core for a qt49 body (D1):
+    /// the width is qt49, every layer's experts symmetric, on exact gfx1100
+    /// or gfx1201. The KLD re-pin (ON 0.107422 vs OFF 0.107450, delta CI
+    /// contains 0) and the served TTFT A/B (11.6x at 689 tokens, 11.8x at
+    /// 5302) proved this prefill route; the decode serve (retained/graph)
+    /// is admitted separately ([`Self::qt49_decode_core_admitted`]).
+    pub fn qt49_prefill_core_admitted(&self, gfx1100_or_gfx1201: bool) -> bool {
+        self.body_qt == 49
+            && self.n_layers > 0
+            && self.expert_symmetric_layers == self.n_layers
+            && gfx1100_or_gfx1201
+    }
+
+    /// Prefill-only admission of the fast grouped core for a qt48 body (D1):
+    /// the width is qt48, every layer's experts symmetric, on exact gfx1100
+    /// or gfx1201. The KLD re-pin (WT2 ON 0.011171 vs OFF 0.011277, ON-OFF
+    /// delta bootstrap CI [-0.000339, +0.000123] contains 0) and the served
+    /// TTFT A/B (689 tokens: OFF 14957.9ms vs ON 1088.8ms, 13.7x, ON-OFF CI
+    /// excludes 0) proved this prefill route; it is the single source of
+    /// truth behind the `HIPFIRE_INKLING2_QT48_GROUPED=1` prefill re-route.
+    /// The decode serve (retained/graph) is admitted separately
+    /// ([`Self::qt48_decode_core_admitted`]).
+    pub fn qt48_prefill_core_admitted(&self, gfx1100_or_gfx1201: bool) -> bool {
+        self.body_qt == 48
+            && self.n_layers > 0
+            && self.expert_symmetric_layers == self.n_layers
+            && gfx1100_or_gfx1201
+    }
+
+    /// Decode-serve (retained/graph) admission of the fast grouped core for a
+    /// qt49 body (D1 step 4): the width is qt49, every layer's experts
+    /// symmetric, on exact gfx1100 only. The M1 oracle (twin == incumbent ==
+    /// CPU, 128/128 exact both projections, all plants differ), the served
+    /// decode A/B (+6.9% tok/s, ON-OFF CI excludes 0) and the eyeballed
+    /// serve_harness battery+chain (5/5 stop, no attractor/runaway/empty)
+    /// proved this route; the twin is product-default there
+    /// ([`crate::decode_serve::admit_row`]). gfx1201/gfx1151 stay refused
+    /// (no decode-twin proof there: the twin binds exact gfx1100 only).
+    pub fn qt49_decode_core_admitted(&self, gfx1100: bool) -> bool {
+        self.body_qt == 49
+            && self.n_layers > 0
+            && self.expert_symmetric_layers == self.n_layers
+            && gfx1100
+    }
+
+    /// Decode-serve (retained/graph) admission of the fast grouped core for a
+    /// qt48 body (D1): the width is qt48, every layer's experts symmetric,
+    /// on exact gfx1100 only. The M1 oracle (twin == incumbent == CPU,
+    /// 128/128 exact both projections, all plants differ), the served decode
+    /// A/B (+83% tok/s, ON-OFF CI excludes 0) and the eyeballed
+    /// serve_harness battery+chain (5/5 stop, no attractor/runaway/empty)
+    /// proved this route; the twin is product-default there
+    /// ([`crate::decode_serve::admit_row`]). gfx1201/gfx1151 stay refused
+    /// (no decode-twin proof there: the twin binds exact gfx1100 only). The
+    /// fast grouped prefill is admitted separately
+    /// ([`Self::qt48_prefill_core_admitted`]).
+    pub fn qt48_decode_core_admitted(&self, gfx1100: bool) -> bool {
+        self.body_qt == 48
+            && self.n_layers > 0
+            && self.expert_symmetric_layers == self.n_layers
+            && gfx1100
     }
 }
 
@@ -1203,6 +1272,7 @@ fn xts_route_capability(
         expert_symmetric_layers: experts,
         symmetric_layers: cert.symmetric_layers(),
         unembed_symmetric: cert.unembed_symmetric,
+        body_qt: cert.body_qt,
         awq_sidecars: cert.awq_sidecars,
         down_k_logical: cert.down_k_logical,
         down_k_physical: cert.down_k_physical,
@@ -2979,6 +3049,11 @@ pub fn upload(
             .as_ref()
             .is_some_and(|c| c.n_layers > 0 && c.expert_symmetric_layers == c.n_layers),
     );
+    // EXPERT-M1-qt48 decode attestation: the same symmetry, pinned to the
+    // qt48 width (the qt48 M1 binds only while this holds).
+    g.note_m1_qt48_decode(xts_routes.as_ref().is_some_and(|c| {
+        c.body_qt == 48 && c.n_layers > 0 && c.expert_symmetric_layers == c.n_layers
+    }));
     let mut state = Inkling2GpuState::new_with_max_seq(g, cfg, max_seq, kv_codec)?;
     let mut prefill_plan = None;
     if let Some(r) = xts_routes.as_ref().and_then(|c| c.prefill) {
@@ -3785,7 +3860,7 @@ mod tests {
 mod xts_gpu_tests {
     use super::*;
     use crate::weights::xts_tests::{build, f16_vec, put, sym_qt44, tiny_cfg, weights_with};
-    use crate::weights::{certify_xts, AWQ_SIDECAR_SUFFIX};
+    use crate::weights::{certify_xts, AWQ_SIDECAR_SUFFIX, XtsTier};
 
     fn inputs(arch: &str) -> XtsRouteInputs {
         XtsRouteInputs {
@@ -3939,12 +4014,22 @@ mod xts_gpu_tests {
     }
 
     fn cap(iu4: XtsRouteState, sym: XtsRouteState, a8: XtsRouteState) -> XtsRouteCapability {
+        cap_qt(iu4, sym, a8, 44)
+    }
+
+    fn cap_qt(
+        iu4: XtsRouteState,
+        sym: XtsRouteState,
+        a8: XtsRouteState,
+        body_qt: u8,
+    ) -> XtsRouteCapability {
         XtsRouteCapability {
             n_layers: 24,
             dense_symmetric_layers: 24,
             expert_symmetric_layers: 24,
             symmetric_layers: 24,
             unembed_symmetric: true,
+            body_qt,
             awq_sidecars: 6288,
             down_k_logical: 1152,
             down_k_physical: 1280,
@@ -4029,6 +4114,152 @@ mod xts_gpu_tests {
         );
     }
 
+    #[test]
+    fn qt49_prefill_core_admitted_pins_width_symmetry_and_arch() {
+        use XtsRouteState::*;
+        let qt49 = || {
+            cap_qt(
+                NotAdmitted("qt49 slow rung (F16-control)".into()),
+                NotAdmitted("qt49 slow rung (F16-control)".into()),
+                NotAdmitted("qt49 slow rung (F16-control)".into()),
+                49,
+            )
+        };
+        // The D1 proof shape: qt49, 24/24 symmetric experts, exact gfx1100/1201.
+        assert!(qt49().qt49_prefill_core_admitted(true));
+        // Any other width is not this admission.
+        for qt in [44u8, 48] {
+            assert!(
+                !cap_qt(
+                    NotAdmitted("x".into()),
+                    NotAdmitted("x".into()),
+                    NotAdmitted("x".into()),
+                    qt,
+                )
+                .qt49_prefill_core_admitted(true)
+            );
+        }
+        // Asymmetric experts, an empty load, or any other arch: refused.
+        let mut asym = qt49();
+        asym.expert_symmetric_layers = 23;
+        assert!(!asym.qt49_prefill_core_admitted(true));
+        let mut empty = qt49();
+        empty.n_layers = 0;
+        empty.expert_symmetric_layers = 0;
+        assert!(!empty.qt49_prefill_core_admitted(true));
+        assert!(!qt49().qt49_prefill_core_admitted(false));
+    }
+
+    #[test]
+    fn qt48_prefill_core_admitted_pins_width_symmetry_and_arch() {
+        use XtsRouteState::*;
+        let qt48 = || {
+            cap_qt(
+                NotAdmitted("qt48 slow rung (F16-control)".into()),
+                NotAdmitted("qt48 slow rung (F16-control)".into()),
+                NotAdmitted("qt48 slow rung (F16-control)".into()),
+                48,
+            )
+        };
+        // The D1 proof shape: qt48, 24/24 symmetric experts, exact gfx1100/1201.
+        assert!(qt48().qt48_prefill_core_admitted(true));
+        // Any other width is not this admission.
+        for qt in [44u8, 49] {
+            assert!(!cap_qt(
+                NotAdmitted("x".into()),
+                NotAdmitted("x".into()),
+                NotAdmitted("x".into()),
+                qt,
+            )
+            .qt48_prefill_core_admitted(true));
+        }
+        // Asymmetric experts, an empty load, or any other arch: refused.
+        let mut asym = qt48();
+        asym.expert_symmetric_layers = 23;
+        assert!(!asym.qt48_prefill_core_admitted(true));
+        let mut empty = qt48();
+        empty.n_layers = 0;
+        empty.expert_symmetric_layers = 0;
+        assert!(!empty.qt48_prefill_core_admitted(true));
+        assert!(!qt48().qt48_prefill_core_admitted(false));
+    }
+
+    #[test]
+    fn qt49_decode_core_admitted_pins_width_symmetry_and_arch() {
+        use XtsRouteState::*;
+        let qt49 = || {
+            cap_qt(
+                NotAdmitted("qt49 slow rung (F16-control)".into()),
+                NotAdmitted("qt49 slow rung (F16-control)".into()),
+                NotAdmitted("qt49 slow rung (F16-control)".into()),
+                49,
+            )
+        };
+        // The D1 step-4 proof shape: qt49, 24/24 symmetric experts, exact
+        // gfx1100 only (the M1 twin binds exact gfx1100; gfx1201/gfx1151
+        // have no decode-twin proof).
+        assert!(qt49().qt49_decode_core_admitted(true));
+        // Any other width is not this admission.
+        for qt in [44u8, 48] {
+            assert!(
+                !cap_qt(
+                    NotAdmitted("x".into()),
+                    NotAdmitted("x".into()),
+                    NotAdmitted("x".into()),
+                    qt,
+                )
+                .qt49_decode_core_admitted(true)
+            );
+        }
+        // Asymmetric experts, an empty load, or any other arch: refused.
+        let mut asym = qt49();
+        asym.expert_symmetric_layers = 23;
+        assert!(!asym.qt49_decode_core_admitted(true));
+        let mut empty = qt49();
+        empty.n_layers = 0;
+        empty.expert_symmetric_layers = 0;
+        assert!(!empty.qt49_decode_core_admitted(true));
+        assert!(!qt49().qt49_decode_core_admitted(false));
+    }
+
+    #[test]
+    fn qt48_decode_core_admitted_pins_width_symmetry_and_arch() {
+        use XtsRouteState::*;
+        let qt48 = || {
+            cap_qt(
+                NotAdmitted("qt48 slow rung (F16-control)".into()),
+                NotAdmitted("qt48 slow rung (F16-control)".into()),
+                NotAdmitted("qt48 slow rung (F16-control)".into()),
+                48,
+            )
+        };
+        // The D1 proof shape: qt48, 24/24 symmetric experts, exact
+        // gfx1100 only (the M1 twin binds exact gfx1100; gfx1201/gfx1151
+        // have no decode-twin proof).
+        assert!(qt48().qt48_decode_core_admitted(true));
+        // Any other width is not this admission.
+        for qt in [44u8, 49] {
+            assert!(
+                !cap_qt(
+                    NotAdmitted("x".into()),
+                    NotAdmitted("x".into()),
+                    NotAdmitted("x".into()),
+                    qt,
+                )
+                .qt48_decode_core_admitted(true)
+            );
+        }
+        // Asymmetric experts, an empty load, or any other arch: refused.
+        let mut asym = qt48();
+        asym.expert_symmetric_layers = 23;
+        assert!(!asym.qt48_decode_core_admitted(true));
+        let mut empty = qt48();
+        empty.n_layers = 0;
+        empty.expert_symmetric_layers = 0;
+        assert!(!empty.qt48_decode_core_admitted(true));
+        assert!(!qt48().qt48_decode_core_admitted(false));
+    }
+
     /// Non-unit, per-(expert, column) sidecars so a wrong table / wrong divide shows.
     fn vary_expert_sidecars(
         map: &mut std::collections::HashMap<String, crate::weights::RawTensor>,
@@ -4073,7 +4304,7 @@ mod xts_gpu_tests {
     fn stage_matches_cpu(cfg: Inkling2Config) {
         let mut map = build(&cfg);
         vary_expert_sidecars(&mut map, cfg.inter);
-        let cert = certify_xts(&map, &cfg).unwrap();
+        let cert = certify_xts(&map, &cfg, XtsTier::Xt).unwrap();
         let w = weights_with(map, Some(cert));
         let e = cfg.n_embd;
         let inter = cfg.inter;
@@ -4087,6 +4318,11 @@ mod xts_gpu_tests {
         for (g, d) in slots {
             weights_held.push(tx.take_weight(g).unwrap());
             weights_held.push(tx.take_weight(d).unwrap());
+        }
+        let mut held = weights_held.into_iter();
+        let mut experts_held = Vec::new();
+        while let (Some(gate_up), Some(down)) = (held.next(), held.next()) {
+            experts_held.push(Inkling2Expert { gate_up, down });
         }
         let xl = Inkling2XtsLayer {
             gu_dtype: tabs.gu_dtype,
@@ -4116,7 +4352,7 @@ mod xts_gpu_tests {
         let mut tmp = vec![xt, idt];
         let mut capture = None;
         let di =
-            crate::gpu_forward::xts_expert_stage(&mut gpu, &cfg, &xl, &mut tmp, 0, 1, &mut capture)
+            crate::gpu_forward::xts_expert_stage(&mut gpu, &cfg, &xl, &experts_held, &mut tmp, 0, 1, &mut capture)
                 .expect("xts stage");
         let got = gpu.download_f32(&tmp[di]).unwrap();
         assert_eq!(got.len(), 8 * e);
@@ -4172,8 +4408,9 @@ mod xts_gpu_tests {
             let _ = gpu.free_tensor(t);
         }
         xl.free_gpu(&mut gpu);
-        for wt in weights_held {
-            wt.free_all(&mut gpu);
+        for ex in experts_held {
+            ex.gate_up.free_all(&mut gpu);
+            ex.down.free_all(&mut gpu);
         }
     }
 
