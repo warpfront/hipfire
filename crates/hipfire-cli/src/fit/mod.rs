@@ -2342,6 +2342,7 @@ fn admission_inputs(params: &Value) -> AdmissionInputs<'_> {
         mtp: hipfire_config::parse_tri_state(params["mtp_mode"].as_str().unwrap_or("auto")),
         mtp_k: usize_param(params, "mtp_k"),
         dflash_adaptive_b: Some(params["dflash_adaptive_b"].as_bool().unwrap_or(false)),
+        inkling_window_tape: Some(params["inkling_window_tape"].as_bool().unwrap_or(false)),
         dflash_block: Some(dflash_block),
         dflash_block_auto,
     };

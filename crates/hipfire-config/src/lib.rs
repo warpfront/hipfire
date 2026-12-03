@@ -1807,6 +1807,18 @@ pub static FIELDS: &[ConfigField] = &[
         "Opt in to the DFlash trailing-τ adaptive verify-block width (default fixed block)."
     ),
     field!(
+        "speculation.inkling_window_tape",
+        "inkling_window_tape",
+        Speculation,
+        ModelLoad,
+        DefaultValue::Bool(false),
+        ValueRule::Bool,
+        true,
+        true,
+        None,
+        "Opt in to Inkling-2-Mini's retained verify-window tape on exact gfx1201 (default off, eager window)."
+    ),
+    field!(
         "speculation.dflash_block",
         "dflash_block",
         Speculation,
@@ -12544,6 +12556,16 @@ mod tests {
             ));
             assert!(layer.values.is_empty());
         }
+    }
+
+    #[test]
+    fn inkling_window_tape_is_a_typed_env_less_setting_off_by_default() {
+        let field = FIELDS
+            .iter()
+            .find(|field| field.key == "speculation.inkling_window_tape")
+            .expect("speculation.inkling_window_tape is in the schema");
+        assert_eq!(field.env_compat, None, "typed, no environment spelling");
+        assert!(matches!(field.default, DefaultValue::Bool(false)));
     }
 
     #[test]

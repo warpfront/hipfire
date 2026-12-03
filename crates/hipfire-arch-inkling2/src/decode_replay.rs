@@ -55,6 +55,7 @@ use crate::decode_step::{
     DecodeStepPlan,
 };
 use crate::gpu::{DecodeHealth, Inkling2GpuState, Inkling2GpuWeights};
+use crate::window_replay::{WindowExec, WindowExecOutcome, WindowKey};
 use hip_bridge::memory_effects;
 use rdna_compute::replay::{ReplayBackendRequest, ReplayQuiescence, ReplayState};
 use rdna_compute::{Gpu, GpuTensor};
@@ -406,7 +407,7 @@ impl DecodeGraph {
 
 /// Drain the owned stream (the quiesce a graph needs before it is destroyed or
 /// re-recorded).
-fn quiesce(gpu: &Gpu) -> Result<(), String> {
+pub(crate) fn quiesce(gpu: &Gpu) -> Result<(), String> {
     match gpu.active_stream.as_ref() {
         Some(s) => gpu.hip.stream_synchronize(s).map_err(|e| format!("{e:?}")),
         None => gpu.hip.device_synchronize().map_err(|e| format!("{e:?}")),
@@ -489,6 +490,20 @@ fn layout_fingerprint(bundle: &Inkling2Bundle, gpu: &Gpu, tapped: bool) -> Resul
         // visit and side); F16 loads keep their fingerprint unchanged.
         fold(0x5138_4b56);
     }
+    fold_shared_scratch(gpu, &mut fold);
+    if tapped {
+        // The tapped tape also names the load's tap row.
+        fold(arena.taps().map_or(0, |t| t.buf.as_ptr() as usize));
+    }
+    Ok(h)
+}
+
+/// Fold of the shared scratch every Inkling-2 body bakes (the INT8 MMQ
+/// activation scratch, the MQ signs and rotation row, and on gfx1100 /
+/// gfx1151 the F16 conversion scratch). Shared by the one-row key's layout
+/// fingerprint and the window executor's gpu-side fingerprint, so the two
+/// can never disagree about which scratch a recorded blob names.
+pub(crate) fn fold_shared_scratch(gpu: &Gpu, fold: &mut impl FnMut(usize)) {
     let sc = &gpu.scratch;
     let buf = |o: &Option<hip_bridge::DeviceBuffer>| o.as_ref().map_or(0, |b| b.as_ptr() as usize);
     let ten =
@@ -504,11 +519,6 @@ fn layout_fingerprint(bundle: &Inkling2Bundle, gpu: &Gpu, tapped: bool) -> Resul
     if gpu.arch_caps.is_gfx1100() || gpu.arch_caps.is_gfx1151() {
         fold(buf(&sc.fp16_x_scratch));
     }
-    if tapped {
-        // The tapped tape also names the load's tap row.
-        fold(arena.taps().map_or(0, |t| t.buf.as_ptr() as usize));
-    }
-    Ok(h)
 }
 
 // ---------------------------------------------------------------------------
@@ -1267,6 +1277,155 @@ impl DecodePm4 {
             record_ns: 0,
             prepare_ns: 0,
         }
+    }
+}
+
+/// Which owner holds the load's one prepared indirect buffer (`gpu.replay`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum SlotOwner {
+    /// Nothing prepared or pending: the controller is armed.
+    Idle,
+    /// The one-row C1 tape ([`DecodePm4`]).
+    C1,
+    /// A fixed-eight window tape, or its pending calibration sample.
+    Window8(WindowKey),
+}
+
+/// The load's single PM4 slot: the C1 one-row executor and the window
+/// executor behind ONE exclusive active-owner discriminator ([`SlotOwner`]).
+///
+/// Both claim the primary `gpu.replay`, which holds one prepared IB. A claim by
+/// the other owner hands over by proving the queue idle, shutting the prepared
+/// route down, re-arming the controller and clearing the old identity first;
+/// it is never `leave_pm4` (a sticky poison is a failure policy, not a
+/// handoff). [`Self::active_key`] stays C1-only: it is `None` while a window
+/// tape (or sample) is the owner. Every entry of the serving state (the plain
+/// and tapped one-row step, the owned / graph selection, the teardown release)
+/// consults this slot.
+pub struct Pm4Slot {
+    c1: DecodePm4,
+    window: WindowExec,
+}
+
+impl Pm4Slot {
+    pub fn new(enabled: bool, stream_ordered: bool) -> Self {
+        Self {
+            c1: DecodePm4::new(enabled, stream_ordered),
+            window: WindowExec::new(),
+        }
+    }
+
+    /// The exclusive active owner. Both executors never hold the controller at
+    /// once (`debug_assert`: a handover always clears the old identity first).
+    pub fn owner(&self) -> SlotOwner {
+        match (self.c1.active_key().is_some(), self.window.owner_key()) {
+            (false, None) => SlotOwner::Idle,
+            (true, None) => SlotOwner::C1,
+            (false, Some(k)) => SlotOwner::Window8(k.clone()),
+            (true, Some(k)) => {
+                debug_assert!(false, "both C1 and a window tape own the slot");
+                SlotOwner::Window8(k.clone())
+            }
+        }
+    }
+
+    pub fn window(&self) -> &WindowExec {
+        &self.window
+    }
+
+    pub fn window_mut(&mut self) -> &mut WindowExec {
+        &mut self.window
+    }
+
+    pub fn warmed(&self, tapped: bool) -> bool {
+        self.c1.warmed(tapped)
+    }
+
+    pub fn stats(&self) -> &Pm4Stats {
+        self.c1.stats()
+    }
+
+    pub fn sticky_reason(&self) -> Option<&str> {
+        self.c1.sticky_reason()
+    }
+
+    /// Retirement of a submission of either owner could not be proven.
+    pub fn quarantined(&self) -> bool {
+        self.c1.quarantined() || self.window.quarantined()
+    }
+
+    /// The active C1 tape's key (C1-only: `None` while a window owns the slot).
+    pub fn active_key(&self) -> Option<&DecodeStepKey> {
+        self.c1.active_key()
+    }
+
+    pub fn recorded_symbols(&self) -> &[String] {
+        self.c1.recorded_symbols()
+    }
+
+    /// Window -> any other user of the controller (C1, the HIP graph, the owned
+    /// route): prove idle, shut down, re-arm, forget the window identity.
+    pub fn yield_window(&mut self, gpu: &mut Gpu) -> Result<(), String> {
+        self.window.yield_controller(gpu)
+    }
+
+    /// Quiesce and release whichever owner holds the controller (teardown, an
+    /// invalidated route). The first error is returned after both tried.
+    pub fn release(&mut self, gpu: &mut Gpu) -> Result<(), String> {
+        let w = self.window.release(gpu);
+        let c = self.c1.release(gpu);
+        w.and(c)
+    }
+
+    pub fn forward(
+        &mut self,
+        bundle: &mut Inkling2Bundle,
+        gpu: &mut Gpu,
+        token_id: u32,
+        pos: usize,
+        logits: &mut Vec<f32>,
+    ) -> Result<Pm4StepReport, String> {
+        self.yield_window(gpu)?;
+        self.c1.forward(bundle, gpu, token_id, pos, logits)
+    }
+
+    pub fn forward_taps(
+        &mut self,
+        bundle: &mut Inkling2Bundle,
+        gpu: &mut Gpu,
+        token_id: u32,
+        pos: usize,
+        logits: &mut Vec<f32>,
+        taps: &GpuTensor,
+    ) -> Result<Pm4StepReport, String> {
+        self.yield_window(gpu)?;
+        self.c1
+            .forward_taps(bundle, gpu, token_id, pos, logits, taps)
+    }
+
+    /// One fixed-eight window through the window executor (see
+    /// [`crate::window_replay`]): stage once, then warm / record / hit.
+    pub fn execute_window8<ES: std::fmt::Debug, EB: std::fmt::Debug>(
+        &mut self,
+        gpu: &mut Gpu,
+        key: &WindowKey,
+        pos: usize,
+        stage: impl FnOnce(&mut Gpu) -> Result<(), ES>,
+        body: impl FnMut(&mut Gpu) -> Result<(), EB>,
+    ) -> WindowExecOutcome {
+        self.window
+            .execute(&mut self.c1, gpu, key, pos, stage, body)
+    }
+
+    /// A session reset: window calibration samples are invalid.
+    pub(crate) fn reset_session(&mut self) {
+        self.window.reset_session();
+    }
+
+    /// Lab fault seam of the C1 replay ([`DecodePm4::lab_plant_fault_after_stage`]).
+    #[cfg(any(test, feature = "lab"))]
+    pub fn lab_plant_fault_after_stage(&mut self, pos: usize) {
+        self.c1.lab_plant_fault_after_stage(pos);
     }
 }
 

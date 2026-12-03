@@ -385,6 +385,7 @@ pub fn build_inkling2_speculator(
     bundle: &mut hipfire_arch_inkling2::Inkling2Bundle,
     ctx_capacity: usize,
     copy_triple: Option<(usize, usize, usize)>,
+    window_tape: bool,
 ) -> Result<Box<dyn Speculator>, String> {
     if !hipfire_arch_inkling2::prefill_supported(bundle, gpu) {
         return Err(
@@ -408,7 +409,7 @@ pub fn build_inkling2_speculator(
         Some(triple) => {
             // The exact batched window the copy windows verify through: its
             // journal arena lives in the GPU state, freed with it.
-            hipfire_arch_inkling2::spec_target::attach_copy_window(bundle, gpu)?;
+            hipfire_arch_inkling2::spec_target::attach_copy_window(bundle, gpu, window_tape)?;
             Some(hipfire_runtime::copy_lane::CopyLane::new(
                 triple,
                 hipfire_runtime::copy_lane::COPY_LANE_WINDOW_ROWS,
@@ -443,7 +444,7 @@ pub fn build_inkling2_speculator(
         } => {
             // The learned blocks verify through the exact batched window; the
             // copy lane's arrangement above did not attach it when it is off.
-            hipfire_arch_inkling2::spec_target::attach_copy_window(bundle, gpu)?;
+            hipfire_arch_inkling2::spec_target::attach_copy_window(bundle, gpu, window_tape)?;
             let weights = bundle
                 .gpu_weights
                 .as_ref()

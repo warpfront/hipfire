@@ -41,7 +41,7 @@
 
 #[path = "decode_step_hw.rs"]
 #[allow(dead_code)]
-mod oracle;
+pub(crate) mod oracle;
 
 use hipfire_arch_inkling2::arch_model::Inkling2Bundle;
 use hipfire_arch_inkling2::dspark_body::TAP_ROW;
@@ -56,11 +56,11 @@ use rdna_compute::{DType, Gpu, GpuTensor};
 use sha2::{Digest as _, Sha256};
 use std::time::Instant;
 
-const MAX_SEQ: usize = 2112;
-const ROWS: usize = 8;
+pub(crate) const MAX_SEQ: usize = 2112;
+pub(crate) const ROWS: usize = 8;
 
 /// The oracle load with the KV codec named by `INKLING2_KV` (default F16).
-fn load(gpu: &mut Gpu, max_seq: usize) -> Inkling2Bundle {
+pub(crate) fn load(gpu: &mut Gpu, max_seq: usize) -> Inkling2Bundle {
     let kv = Inkling2KvCodec::from_kv_mode(std::env::var("INKLING2_KV").ok().as_deref())
         .expect("INKLING2_KV");
     println!("kv codec: {kv:?}");
@@ -71,7 +71,7 @@ fn load(gpu: &mut Gpu, max_seq: usize) -> Inkling2Bundle {
 /// unset or `legacy` = the A5 window (N shipped one-row C1 calls); otherwise
 /// the interleaved window with `rows` (every site per-row C1), `all`, or a
 /// comma list of `dense`, `experts`, `head` on the exact N-row tile.
-fn new_win(b: &Inkling2Bundle, gpu: &mut Gpu) -> VerifyWindow {
+pub(crate) fn new_win(b: &Inkling2Bundle, gpu: &mut Gpu) -> VerifyWindow {
     let mut w = VerifyWindow::new(b, gpu, ROWS).expect("window");
     match std::env::var("INKLING2_WINDOW_SITES") {
         Ok(s) if s != "legacy" && !s.is_empty() => {
@@ -89,20 +89,74 @@ fn new_win(b: &Inkling2Bundle, gpu: &mut Gpu) -> VerifyWindow {
             hipfire_arch_inkling2::spec_target::verify_window::PrefixPolicy::Snapshots,
         );
     }
+    arm_frozen(b, gpu, &mut w);
     w
+}
+
+/// `INKLING2_WINDOW_FROZEN=pm|hipcc` runs every 8-row sites-`all` window of this oracle on the
+/// frozen window body (slice 1A) with that dense tile; unset (the default) runs the eager
+/// window. Every other window (fewer rows, other sites, the `Snapshots` journal, no head)
+/// keeps the eager route, and [`frozen_expect_route`] asserts which route each window took, so
+/// the oracle can never pass vacuously on the wrong engine.
+pub(crate) fn frozen_mode() -> Option<hipfire_arch_inkling2::gpu_prefill::WindowDense> {
+    use hipfire_arch_inkling2::gpu_prefill::WindowDense;
+    match std::env::var("INKLING2_WINDOW_FROZEN").as_deref() {
+        Ok("pm") => Some(WindowDense::PmTile),
+        Ok("hipcc") => Some(WindowDense::Hipcc),
+        Ok("") | Err(_) => None,
+        Ok(other) => panic!("INKLING2_WINDOW_FROZEN={other}: want pm or hipcc"),
+    }
+}
+
+/// Opt `w` in to the frozen window body when `INKLING2_WINDOW_FROZEN` asks for it and the
+/// window runs the interleaved engine with sites `all`. An arena the frozen body refuses
+/// (B4: not built with 8 rows, `Raw8` not admitted) stays on the eager route, printed.
+pub(crate) fn arm_frozen(b: &Inkling2Bundle, gpu: &mut Gpu, w: &mut VerifyWindow) {
+    let Some(dense) = frozen_mode() else { return };
+    if w.sites() != Some(WindowSites::parse("all").unwrap()) {
+        return;
+    }
+    match w.enable_frozen(b, gpu, dense) {
+        Ok(()) => {}
+        Err(why) => println!("frozen window refused ({why}): eager route"),
+    }
+}
+
+/// With the frozen route armed on `win`: after an `n`-row `enqueue`, the window must have
+/// taken the frozen body exactly when it is an 8-row, sites-`all`, `Raw8` window, and the
+/// eager route (with a typed decline) otherwise. A no-op without an armed route.
+pub(crate) fn frozen_expect_route(win: &VerifyWindow, n: usize) -> Result<(), String> {
+    use hipfire_arch_inkling2::spec_target::verify_window::{PrefixEncoding, WindowRoute};
+    if !win.frozen_route() {
+        return Ok(());
+    }
+    let r = win
+        .last_route()
+        .ok_or("frozen route armed but no route recorded")?;
+    let want_frozen = n == ROWS
+        && win.sites() == Some(WindowSites::parse("all").unwrap())
+        && win.prefix_encoding() == Some(PrefixEncoding::Raw8);
+    match (want_frozen, r.route, &r.declined) {
+        (true, WindowRoute::Frozen, None) => Ok(()),
+        (false, WindowRoute::Eager, Some(_)) => Ok(()),
+        _ => Err(format!(
+            "frozen route: n {n}, want frozen {want_frozen}, took {:?} (declined {:?})",
+            r.route, r.declined
+        )),
+    }
 }
 
 // ---------------------------------------------------------------------------
 // State: snapshot, restore, digest
 // ---------------------------------------------------------------------------
 
-fn planes(b: &Inkling2Bundle, v: usize) -> Vec<&GpuTensor> {
+pub(crate) fn planes(b: &Inkling2Bundle, v: usize) -> Vec<&GpuTensor> {
     let gs = b.gpu_state.as_ref().unwrap();
     gs.k_cache[v].iter().chain(gs.v_cache[v].iter()).collect()
 }
 
 /// Full copy of everything a window can touch: the entry state of one prefill.
-struct Snap {
+pub(crate) struct Snap {
     conv: Vec<Vec<u8>>,
     planes: Vec<Vec<Vec<u8>>>,
     tags: Vec<Vec<u32>>,
@@ -110,7 +164,7 @@ struct Snap {
     seq_pos: usize,
 }
 
-fn snap(b: &Inkling2Bundle, gpu: &Gpu) -> Snap {
+pub(crate) fn snap(b: &Inkling2Bundle, gpu: &Gpu) -> Snap {
     let gs = b.gpu_state.as_ref().unwrap();
     Snap {
         conv: gs
@@ -132,7 +186,7 @@ fn snap(b: &Inkling2Bundle, gpu: &Gpu) -> Snap {
     }
 }
 
-fn restore(b: &mut Inkling2Bundle, gpu: &Gpu, s: &Snap) {
+pub(crate) fn restore(b: &mut Inkling2Bundle, gpu: &Gpu, s: &Snap) {
     {
         let gs = b.gpu_state.as_ref().unwrap();
         for (c, bytes) in gs.conv.iter().zip(&s.conv) {
@@ -154,7 +208,7 @@ fn restore(b: &mut Inkling2Bundle, gpu: &Gpu, s: &Snap) {
 /// The reachable state: cursor, caps, every tag, the conv histories and a hash
 /// of each plane's live rows in position order.
 #[derive(Clone)]
-struct Digest {
+pub(crate) struct Digest {
     seq_pos: usize,
     caps: Vec<usize>,
     tags: Vec<Vec<u32>>,
@@ -163,7 +217,7 @@ struct Digest {
     kv: Vec<Vec<[u8; 32]>>,
 }
 
-fn digest(b: &Inkling2Bundle, gpu: &Gpu) -> Digest {
+pub(crate) fn digest(b: &Inkling2Bundle, gpu: &Gpu) -> Digest {
     let gs = b.gpu_state.as_ref().unwrap();
     let rb = row_bytes(b);
     let mut kv = Vec::new();
@@ -205,7 +259,7 @@ fn row_bytes(b: &Inkling2Bundle) -> usize {
     }
 }
 
-fn diff(want: &Digest, got: &Digest) -> Option<String> {
+pub(crate) fn diff(want: &Digest, got: &Digest) -> Option<String> {
     if want.seq_pos != got.seq_pos {
         return Some(format!("seq_pos {} vs {}", want.seq_pos, got.seq_pos));
     }
@@ -244,7 +298,7 @@ fn diff(want: &Digest, got: &Digest) -> Option<String> {
     None
 }
 
-fn bits_diff(want: &[f32], got: &[f32]) -> Option<String> {
+pub(crate) fn bits_diff(want: &[f32], got: &[f32]) -> Option<String> {
     if want.len() != got.len() {
         return Some(format!("len {} vs {}", want.len(), got.len()));
     }
@@ -268,7 +322,7 @@ fn bits_diff(want: &[f32], got: &[f32]) -> Option<String> {
 
 /// Every latent buffer a row could read before writing: FA2 partials, the
 /// decode arena slab, the prefill scratch, and the pool's parked buffers.
-fn poison_scratch(b: &mut Inkling2Bundle, gpu: &mut Gpu, salt: u32) {
+pub(crate) fn poison_scratch(b: &mut Inkling2Bundle, gpu: &mut Gpu, salt: u32) {
     oracle::poison(b, gpu, salt);
     let byte = (salt * 53 + 17) as u8;
     let gs = b.gpu_state.as_ref().unwrap();
@@ -298,12 +352,19 @@ fn poison_scratch(b: &mut Inkling2Bundle, gpu: &mut Gpu, salt: u32) {
 // C1 references
 // ---------------------------------------------------------------------------
 
-fn taps_buf(gpu: &mut Gpu, rows: usize) -> GpuTensor {
+/// Poison the frozen window arena's latent scratch (no-op without one) with the byte
+/// [`poison_scratch`] uses for `salt`.
+pub(crate) fn poison_window_latent(win: &VerifyWindow, gpu: &Gpu, salt: u32) {
+    win.poison_latent(gpu, (salt * 53 + 17) as u8)
+        .expect("poison the frozen window arena");
+}
+
+pub(crate) fn taps_buf(gpu: &mut Gpu, rows: usize) -> GpuTensor {
     gpu.alloc_tensor(&[rows * TAP_ROW], DType::F32)
         .expect("taps alloc")
 }
 
-fn tap_row(t: &GpuTensor, row: usize) -> GpuTensor {
+pub(crate) fn tap_row(t: &GpuTensor, row: usize) -> GpuTensor {
     GpuTensor {
         buf: t.buf.byte_view(row * TAP_ROW * 4, TAP_ROW * 4),
         shape: vec![TAP_ROW],
@@ -414,6 +475,7 @@ fn scenario(
     if poison {
         win.poison(gpu, 0xA5 ^ salt as u8).expect("poison arena");
         poison_scratch(b, gpu, salt);
+        poison_window_latent(win, gpu, salt);
     }
     let t: Ticket = win.prepare(b, gpu, c.p, ids)?;
     let taps = taps_buf(gpu, n);
@@ -422,6 +484,7 @@ fn scenario(
     if poison {
         // Latent scratch between the rows and the verdict; the journal stays.
         poison_scratch(b, gpu, salt + 1);
+        poison_window_latent(win, gpu, salt + 1);
     }
     // Rows: logits and taps bit equal to the C1 rows of the same ids.
     for i in 0..n {
@@ -473,6 +536,7 @@ fn scenario(
     }
     if poison {
         poison_scratch(b, gpu, salt + 2);
+        poison_window_latent(win, gpu, salt + 2);
     }
     // The next 8 tokens (so the next 1 and 2) are fresh C1's, bit for bit.
     let taps1 = taps_buf(gpu, 1);
@@ -1402,7 +1466,7 @@ fn raw8_expect_encoding(win: &VerifyWindow, n: usize) -> Result<(), String> {
         PrefixEncoding::Snapshots
     };
     match win.prefix_encoding() {
-        Some(got) if got == want => Ok(()),
+        Some(got) if got == want => frozen_expect_route(win, n),
         got => Err(format!(
             "conv journal encoding {got:?}, want {want:?} (n {n}, sites {:?}, policy {:?}, refusal {:?})",
             win.sites(),
@@ -1424,6 +1488,7 @@ fn raw8_win(
     let mut w = VerifyWindow::new(b, gpu, rows).expect("window");
     w.set_sites(sites.map(|s| WindowSites::parse(s).expect("sites")));
     w.set_prefix_policy(policy);
+    arm_frozen(b, gpu, &mut w);
     w
 }
 
@@ -2446,6 +2511,7 @@ mod eager_argmax {
     fn win_sites(b: &Inkling2Bundle, gpu: &mut Gpu, sites: WindowSites) -> VerifyWindow {
         let mut w = VerifyWindow::new(b, gpu, ROWS).expect("window");
         w.set_sites(Some(sites));
+        arm_frozen(b, gpu, &mut w);
         w
     }
 
@@ -2541,6 +2607,7 @@ mod eager_argmax {
         restore(b, gpu, c.s);
         win.poison(gpu, 0xA5 ^ salt as u8)?;
         poison_scratch(b, gpu, salt);
+        poison_window_latent(win, gpu, salt);
         let t = win.prepare(b, gpu, c.p, ids)?;
         let d0 = dtoh();
         let all = win.enqueue(b, gpu, &t, HeadOut::AllLogits, None)?;
@@ -2579,12 +2646,14 @@ mod eager_argmax {
         restore(b, gpu, c.s);
         win.poison(gpu, 0xA5 ^ salt as u8)?;
         poison_scratch(b, gpu, salt);
+        poison_window_latent(win, gpu, salt);
         let t = win.prepare(b, gpu, c.p, ids)?;
         let taps = taps_buf(gpu, n);
         let d0 = dtoh();
         let rows = win.enqueue(b, gpu, &t, HeadOut::Picks, Some(&taps))?;
         let d = sub(dtoh(), d0);
         poison_scratch(b, gpu, salt + 1);
+        poison_window_latent(win, gpu, salt + 1);
         if rows.picks.len() != n || !rows.logits.is_empty() || rows.lease.is_some() {
             return Err(format!(
                 "picks window returned {} picks, {} host rows, lease {:?}",
@@ -2642,6 +2711,7 @@ mod eager_argmax {
         restore(b, gpu, c.s);
         win.poison(gpu, 0xA5 ^ salt as u8)?;
         poison_scratch(b, gpu, salt);
+        poison_window_latent(win, gpu, salt);
         // [C] first ticket: read, forge, abort.
         let t1 = win.prepare(b, gpu, c.p, ids)?;
         let taps = taps_buf(gpu, n);
@@ -2665,6 +2735,7 @@ mod eager_argmax {
             return Err(format!("lease names {lease1:?}, want {n} rows at {}", c.p));
         }
         poison_scratch(b, gpu, salt + 1);
+        poison_window_latent(win, gpu, salt + 1);
         let mut host = Vec::new();
         let order: Vec<usize> = (0..n).rev().chain(0..n).collect();
         for &i in &order {
@@ -3047,7 +3118,7 @@ mod eager_argmax {
         let toks = tokens(MAX_SEQ + 64);
         let e = entry(&mut b, &mut gpu, &toks, 0);
         let c = entry_ctx(&e, 0);
-        attach_copy_window(&mut b, &mut gpu).expect("attach window");
+        attach_copy_window(&mut b, &mut gpu, false).expect("attach window");
         let vreal = b.config.unpadded_vocab_size;
         let row_bytes = 4 * vreal as u64;
         let capture = taps_buf(&mut gpu, ROWS);

@@ -91,12 +91,24 @@ use std::ffi::c_void;
 use std::sync::{Arc, LazyLock};
 
 mod window;
+mod window_frozen;
+mod window_plan;
 pub use window::{
     forward_window_rows, forward_window_rows_traced, raw8_admission, raw8_stream_offset_bytes,
-    window_argmax_strided, WindowHead, WindowHeadBuf, WindowJournal, WindowSites, RAW8_ROWS,
+    window_argmax_strided, WindowDense, WindowHead, WindowHeadBuf, WindowJournal, WindowSites,
+    RAW8_ROWS,
 };
 #[doc(hidden)]
 pub use window::{head_faults, WINDOW_KERNELS_SRC};
+pub use window_frozen::{
+    enqueue_window_body, plan_window8, plant_head_decoys, stage_window8, window_picks_postlude,
+    WindowArena8, WindowPlan8, WindowPlanError,
+};
+pub use window_plan::{
+    admit_window8, window_end_spans, window_sites_bits, window_visit_split_cap, WindowAdmission,
+    WindowBucket, WindowBuckets, WindowInput8, WindowKeyParts, WindowLayout, WindowRecipe,
+    WindowRefusal, IO_ROWS_OFFSET, WINDOW_ABI_REV, WINDOW_BUCKET_CUTS, WINDOW_ROWS,
+};
 
 /// Renormalization epsilon of the sigmoid + bias router.
 const INKLING2_ROUTE_EPS: f32 = 1e-20;
@@ -928,6 +940,26 @@ impl PrefillScratch {
     ) -> Self {
         Self {
             rows: 1,
+            x_rot,
+            y_gu,
+            y_dn,
+            msg,
+            embed,
+        }
+    }
+
+    /// Non-owning `rows`-row scratch over caller-owned regions (the window arena's
+    /// N-row slices, sized by [`Self::sizes`]). Never passed to [`Self::free`].
+    pub(crate) fn window_views(
+        rows: usize,
+        x_rot: GpuTensor,
+        y_gu: GpuTensor,
+        y_dn: GpuTensor,
+        msg: GpuTensor,
+        embed: GpuTensor,
+    ) -> Self {
+        Self {
+            rows,
             x_rot,
             y_gu,
             y_dn,
@@ -2243,6 +2275,8 @@ fn visit_body(
     let eps = cfg.rms_norm_eps;
     let swa = cfg.swa_layers[phys];
     let ne = n * e;
+    // Frozen window overlay (slice 1A): the visit's fixed destinations and grid capacity.
+    let fwin = c.win.and_then(|w| w.frozen.as_ref());
 
     // --- attention inputs: AttnRes mix (visit 0 / phys 0 takes x itself),
     // loop controllers (pass > 0), input norms and the dense AWQ+FWHT
@@ -2427,7 +2461,7 @@ fn visit_body(
             .iter()
             .map(|&(wt, x, y)| (wt, ar.get(x), ar.get(y)))
             .collect();
-        window::dense_group(gpu, w.sites.dense, &ps, n)?;
+        window::dense_group(gpu, w.dense, w.sites.dense, &ps, n)?;
     } else if one_row_proj {
         let ps: Vec<_> = projs
             .iter()
@@ -2487,7 +2521,7 @@ fn visit_body(
     // attention), F16 staging planes (blocked attention, committed after it)
     // or F32 rows (row-exact attention writes them per row).
     let one_row = c.mode.blocked_attn && (c.row_maps.is_some() || c.frozen.is_some());
-    if c.mode.blocked_attn && c.frozen.is_none() {
+    if c.mode.blocked_attn && c.frozen.is_none() && fwin.is_none() {
         check_pre_block_tags(gs, visit, swa, p)?;
     }
     let kv_q8 = gs.kv_codec.is_q8();
@@ -2588,18 +2622,23 @@ fn visit_body(
         // Full visits: clipped Q/Rel of row `p + b` (frozen decode: the
         // device position) times the load's τ table at and past the floor.
         tau: gs.tau_operand(swa),
-        pos0: p,
+        // The frozen window reads its rows' positions on the device (`pos[b]`).
+        pos0: if fwin.is_some() { 0 } else { p },
     };
     hip(
-        match c.frozen {
-            Some(f) => gpu.inkling2_fz_attn_post_decode(
+        match (c.frozen, fwin) {
+            (Some(f), _) => gpu.inkling2_fz_attn_post_decode(
                 &post,
                 Inkling2DecodeAddr {
                     pos: f.pos,
                     ring_rows: ring as u32,
                 },
             ),
-            None => gpu.inkling2_fz_attn_post(&post),
+            (None, Some(_)) => gpu.inkling2_fz_attn_post_window(
+                &post,
+                &c.win.expect("frozen window overlay without a window").pos,
+            ),
+            (None, None) => gpu.inkling2_fz_attn_post(&post),
         },
         "attention epilogue",
     )?;
@@ -2631,18 +2670,20 @@ fn visit_body(
                 )?;
             }
         } else if let Some((ks, vs)) = staged {
-            let rows_idx: Vec<u8> = (0..n as i32).flat_map(|i| i.to_le_bytes()).collect();
-            let pos_t = ar.push(upload_pooled_raw(gpu, &rows_idx, "kv stage rows")?);
+            // The frozen window keeps the immutable `[0..N)` stage-row indices in its arena;
+            // the eager window uploads them here.
+            let uploaded;
+            let idx: &GpuTensor = match fwin {
+                Some(f) => f.q8_rows,
+                None => {
+                    let rows_idx: Vec<u8> = (0..n as i32).flat_map(|i| i.to_le_bytes()).collect();
+                    uploaded = ar.push(upload_pooled_raw(gpu, &rows_idx, "kv stage rows")?);
+                    ar.get(uploaded)
+                }
+            };
             for (src, dst) in [(k32, ks), (v32, vs)] {
                 hip(
-                    gpu.kv_cache_write_q8_0_batched(
-                        ar.get(dst),
-                        ar.get(src),
-                        ar.get(pos_t),
-                        nkv,
-                        hd,
-                        n,
-                    ),
+                    gpu.kv_cache_write_q8_0_batched(ar.get(dst), ar.get(src), idx, nkv, hd, n),
                     "kv q8 stage write",
                 )?;
             }
@@ -2658,7 +2699,7 @@ fn visit_body(
                 gpu,
                 cfg,
                 layer,
-                gs.live()?,
+                &**gs,
                 ar,
                 c.win.expect("window"),
                 visit,
@@ -2768,6 +2809,7 @@ fn visit_body(
     } else if let Some(w) = c.win {
         window::dense_single(
             gpu,
+            w.dense,
             w.sites.dense,
             &layer.wo,
             ar.get(rot_o),
@@ -2781,15 +2823,22 @@ fn visit_body(
     // conv output as cur; the others add it to x.
     let has_push = phys % cfg.attn_res_block == 0;
     let push = if has_push {
-        match c.frozen {
-            Some(f) => {
+        match (c.frozen, fwin) {
+            (Some(f), _) => {
                 let dst = f
                     .push_dst
                     .ok_or("inkling2 decode: push visit without a bank destination")?;
                 dup_into(gpu, x, dst, ne)?;
                 Some(ar.push(view(dst, 0, &[ne])?))
             }
-            None => {
+            (None, Some(f)) => {
+                let dst = f
+                    .push_dst
+                    .ok_or("inkling2 window: push visit without a bank destination")?;
+                dup_into(gpu, x, dst, ne)?;
+                Some(ar.push(view(dst, 0, &[ne])?))
+            }
+            (None, None) => {
                 let t = dup(gpu, x, ne, "block push")?;
                 Some(ar.push(t))
             }
@@ -2963,9 +3012,10 @@ fn visit_body(
         Some(w) => window::experts(gpu, c, w, layer, ar, ffn_normed, route, moe_raw)?,
         None => experts_rows(gpu, c, layer, ar, ffn_normed, route, moe_raw)?,
     }
-    let visit_out = match c.frozen {
-        Some(f) => ar.push(view(f.visit_out, 0, &[ne])?),
-        None => ar.f32(gpu, ne, "visit_out")?,
+    let visit_out = match (c.frozen, fwin) {
+        (Some(f), _) => ar.push(view(f.visit_out, 0, &[ne])?),
+        (None, Some(f)) => ar.push(view(f.visit_out, 0, &[ne])?),
+        (None, None) => ar.f32(gpu, ne, "visit_out")?,
     };
     hip(
         gpu.inkling2_fz_conv_res(

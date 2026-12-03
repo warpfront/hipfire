@@ -100,12 +100,14 @@
 
 use crate::arch_model::Inkling2Bundle;
 use crate::decode_replay::{
-    pm4_dev_opt_in, pm4_refusal, DecodeGraph, DecodePm4, GraphStats, Pm4Route, Pm4Stats, StepRoute,
+    pm4_dev_opt_in, pm4_refusal, DecodeGraph, GraphStats, Pm4Route, Pm4Slot, Pm4Stats, SlotOwner,
+    StepRoute,
 };
 use crate::decode_step::ensure_decode_arena;
 use crate::gpu::{DecodeHealth, DecodeHealthError, DOWN_K_PADDED};
 use crate::gpu_prefill::{forward_decode_gpu, forward_decode_gpu_taps, prefill_supported};
 use crate::owned_route::OwnedStep;
+use crate::window_replay::{PrebodyDecline, WindowExecOutcome, WindowKey, WindowStats};
 use hipfire_dispatch::pipeline::PrefillActTier;
 use rdna_compute::arch_caps::ArchCaps;
 use rdna_compute::replay::{ReplayBackendRequest, ReplayState};
@@ -254,6 +256,10 @@ pub struct ServeStats {
     /// The PM4 executor's sticky reason (the load fell back to the graph).
     pub pm4_sticky: Option<String>,
     pub pm4_quarantined: bool,
+    /// The exclusive active owner of the load's one PM4 slot.
+    pub pm4_owner: SlotOwner,
+    /// The window executor's counters (all zero while the option is off).
+    pub window: WindowStats,
     pub arena_refusal: Option<String>,
 }
 
@@ -308,7 +314,7 @@ fn foreign_capture(capture_mode: bool, capturing: Option<bool>) -> Option<EagerR
 /// The per-load serving state (one graph executor and one PM4 executor per load).
 pub struct DecodeServe {
     graph: DecodeGraph,
-    pm4: DecodePm4,
+    pm4: Pm4Slot,
     /// The PM4 route was left (sticky): its tape is released and the replay
     /// controller poisoned so the graph may run.
     pm4_left: bool,
@@ -340,7 +346,7 @@ impl DecodeServe {
     pub fn new() -> Self {
         Self {
             graph: DecodeGraph::new(true),
-            pm4: DecodePm4::new(true, false),
+            pm4: Pm4Slot::new(true, false),
             pm4_left: false,
             counts: ServeCounts::default(),
             last: None,
@@ -364,9 +370,11 @@ impl DecodeServe {
         self.policy.unwrap_or_default()
     }
 
-    /// A fresh session (the decode state was reset): lifts the owned route's session-sticky decline.
+    /// A fresh session (the decode state was reset): lifts the owned route's session-sticky decline and
+    /// invalidates the window executor's calibration samples.
     pub(crate) fn reset_session(&mut self) {
         self.owned.reset_session();
+        self.pm4.reset_session();
     }
 
     /// Release both executors (change 7): the owned program (idle: every owned step blocks to retirement;
@@ -624,6 +632,8 @@ impl DecodeServe {
             sticky: self.graph.sticky_reason().map(str::to_owned),
             pm4_sticky: self.pm4.sticky_reason().map(str::to_owned),
             pm4_quarantined: self.pm4.quarantined(),
+            pm4_owner: self.pm4.owner(),
+            window: self.pm4.window().stats().clone(),
             arena_refusal: self.arena_refusal.clone(),
         }
     }
@@ -636,6 +646,35 @@ impl DecodeServe {
     /// The active PM4 tape's key, if one is held.
     pub fn pm4_active_key(&self) -> Option<&crate::decode_step::DecodeStepKey> {
         self.pm4.active_key()
+    }
+
+    /// The load's one PM4 slot (C1 and window owners).
+    pub fn slot(&self) -> &Pm4Slot {
+        &self.pm4
+    }
+
+    pub fn slot_mut(&mut self) -> &mut Pm4Slot {
+        &mut self.pm4
+    }
+
+    /// One fixed-eight window through the load's PM4 slot (see
+    /// [`crate::window_replay`]). The caller takes the serving state out of
+    /// the bundle ([`take_decode_serve`]) so `stage` and `body` may borrow the
+    /// bundle, and puts it back ([`restore_decode_serve`]). The owned
+    /// whole-step program holds the retained queue while it is attached: the
+    /// window then declines before any effect (never evicting it).
+    pub fn execute_window8<ES: std::fmt::Debug, EB: std::fmt::Debug>(
+        &mut self,
+        gpu: &mut Gpu,
+        key: &WindowKey,
+        pos: usize,
+        stage: impl FnOnce(&mut Gpu) -> Result<(), ES>,
+        body: impl FnMut(&mut Gpu) -> Result<(), EB>,
+    ) -> WindowExecOutcome {
+        if self.owned.holds_program() {
+            return WindowExecOutcome::PrebodyDecline(PrebodyDecline::OwnedProgramHeld);
+        }
+        self.pm4.execute_window8(gpu, key, pos, stage, body)
     }
 
     /// Whether retirement of a PM4 submission could not be proven: the load's
@@ -735,6 +774,13 @@ impl DecodeServe {
     /// The backend of this step.
     fn pick(&mut self, bundle: &Inkling2Bundle, gpu: &mut Gpu) -> Result<DecodeBackend, Pick> {
         self.eligibility(bundle, gpu)?;
+        // The window executor may hold the one prepared IB: the C1 tape, the
+        // HIP graph and the owned route all take it back by proving it idle.
+        if let Err(e) = self.pm4.yield_window(gpu) {
+            return Err(Pick::Unproven(format!(
+                "window tape release before the step failed: {e}"
+            )));
+        }
         let pm4_wanted = pm4_dev_opt_in(gpu) && !self.pm4_left;
         if pm4_wanted && self.pm4.sticky_reason().is_none() {
             return Ok(DecodeBackend::Pm4);
@@ -1148,6 +1194,52 @@ fn put_back_serve(bundle: &mut Inkling2Bundle, serve: DecodeServe) {
     }
 }
 
+/// Take the load's serving state out of the bundle (a fresh one when the load
+/// has none yet), so a caller whose closures borrow the bundle can drive
+/// [`DecodeServe::execute_window8`]. Pair with [`restore_decode_serve`].
+pub fn take_decode_serve(bundle: &mut Inkling2Bundle) -> Option<DecodeServe> {
+    bundle
+        .gpu_state
+        .as_mut()
+        .map(|gs| gs.decode_serve.take().unwrap_or_default())
+}
+
+/// Put the serving state back, latching `Quarantined` when a window or C1
+/// submission lost its retirement proof.
+pub fn restore_decode_serve(bundle: &mut Inkling2Bundle, serve: DecodeServe) {
+    put_back_serve(bundle, serve);
+}
+
+/// Opt the load in to the retained fixed-eight window tape. Admission is the
+/// one-row row's ([`admit_row`]: the Mini fixed schedule, typed-XTS, A8 tier,
+/// FA2) on a PM4-enabled exact device. Disabled by default; plain AR, the C1
+/// tape and default dispatch are unchanged either way.
+pub fn enable_window_tape(bundle: &mut Inkling2Bundle, gpu: &Gpu) -> Result<(), String> {
+    admit_row(bundle, gpu)?;
+    if !pm4_dev_opt_in(gpu) {
+        return Err(format!(
+            "the window tape needs the redline PM4 transport on exact gfx1201 or gfx1100 (this device: {})",
+            gpu.arch
+        ));
+    }
+    let gs = bundle.gpu_state.as_mut().ok_or("no gpu state")?;
+    gs.decode_serve
+        .get_or_insert_with(DecodeServe::new)
+        .pm4
+        .window_mut()
+        .set_enabled(true);
+    Ok(())
+}
+
+/// The window executor's counters of a load (`None` before any serving state).
+pub fn window_stats(bundle: &Inkling2Bundle) -> Option<WindowStats> {
+    bundle
+        .gpu_state
+        .as_ref()
+        .and_then(|gs| gs.decode_serve.as_ref())
+        .map(|s| s.pm4.window().stats().clone())
+}
+
 /// The serving counters of a load (`None` before its first served step).
 pub fn serve_stats(bundle: &Inkling2Bundle) -> Option<ServeStats> {
     bundle
@@ -1360,6 +1452,11 @@ pub mod owned_glue {
             }
             self.halo_warm.clear();
             self.ctl.release()
+        }
+
+        /// The owned program holds a retained queue (attached, not released).
+        pub(super) fn holds_program(&self) -> bool {
+            self.ctl.program().is_some()
         }
 
         pub(super) fn is_quarantined(&self) -> bool {
@@ -3081,7 +3178,7 @@ mod owned_tests {
     }
 }
 
-/// Lab fault seam of the served path ([`DecodePm4::lab_plant_fault_after_stage`]):
+/// Lab fault seam of the served path ([`crate::decode_replay::DecodePm4::lab_plant_fault_after_stage`]):
 /// the next retained PM4 replay at `pos` of this load fails after its input was
 /// staged. One-shot; creates the load's serving state if it has none. Compiled
 /// only under `cfg(test)` / the `lab` feature.

@@ -62,16 +62,30 @@
 mod kernels;
 
 use crate::arch_model::Inkling2Bundle;
+use crate::decode_replay::pm4_dev_opt_in;
+use crate::decode_serve::{
+    enable_window_tape, restore_decode_serve, take_decode_serve, DecodeServe,
+};
 use crate::dspark_body::TAP_ROW;
 use crate::gpu::{Inkling2GpuState, INKLING2_Q8_ROW_BYTES};
 use crate::gpu_prefill::head_faults;
+use crate::gpu_prefill::{
+    admit_window8, enqueue_window_body, plan_window8, plant_head_decoys, prefill_supported,
+    stage_window8, window_picks_postlude, WindowAdmission, WindowArena8, WindowDense, WindowPlan8,
+    WindowPlanError, WindowRefusal, WINDOW_ROWS,
+};
 use crate::gpu_prefill::{
     forward_prefill_gpu, forward_prefill_gpu_taps, forward_window_rows, raw8_admission,
     raw8_stream_offset_bytes, PrefillLogits, WindowHead, WindowHeadBuf, WindowJournal, WindowSites,
     RAW8_ROWS,
 };
+use crate::window_replay::{
+    PrebodyDecline, WindowExecOutcome, WindowFailure, WindowKey, WindowKind, WindowOwner,
+    WindowProof, WindowStats,
+};
 use kernels::JournalTables;
 use rdna_compute::{DType, Gpu, GpuTensor};
+use std::cell::RefCell;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 /// Identity of each [`VerifyWindow`] (a lease names its window, never a device
@@ -245,6 +259,155 @@ pub enum WindowFault {
     KvUndoRestoresKeptRow,
 }
 
+/// Which row engine ran (or is running) a window.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WindowRoute {
+    /// The existing eager window (`forward_window_rows`, or the legacy N x C1 engine).
+    Eager,
+    /// The frozen window body (`gpu_prefill::enqueue_window_body`) on the load's window arena.
+    Frozen,
+}
+
+/// What [`VerifyWindow::enqueue`] did with the last window: the route it ran on and, when the
+/// frozen body was enabled but the window took the eager route, why (a typed clean pre-body
+/// decline).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WindowRouteReport {
+    pub route: WindowRoute,
+    pub declined: Option<WindowRefusal>,
+    /// What the retained window executor did with the window (`None`: the window did not
+    /// reach it, either because the tape is off or the window was declined before it).
+    pub tape: Option<TapeOutcome>,
+}
+
+/// The retained window executor's verdict on a window of the frozen route.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum TapeOutcome {
+    /// The window ran (warm, a recording, or one checked submission).
+    Ran(WindowKind),
+    /// The executor declined before any effect: the eager window took the ticket.
+    Declined(PrebodyDecline),
+}
+
+/// Cumulative counters of the windows the opt-in tape did not take, per load.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct TapeCounters {
+    /// Windows that are not the full eight rows (the narrow copy windows): eager by design.
+    pub narrow: u64,
+    /// Every other decline before the executor ran the window (admission, the plan, the
+    /// executor's own pre-body checks).
+    pub declines: u64,
+    /// The reason of the last of those.
+    pub last_decline: Option<String>,
+}
+
+/// Served-route evidence of one load's window tape: the opt-in state, the executor's own
+/// counters and the declines of [`TapeCounters`].
+#[derive(Clone, Debug)]
+pub struct WindowTapeReport {
+    /// The tape is armed on this load: full windows run through the retained executor.
+    pub on: bool,
+    /// The load opted in but the executor is not armed yet: the daemon enables the retained
+    /// controller after the load, so the PM4 transport is admitted at the first window.
+    pub pending: bool,
+    /// Why the opt-in was refused (`on` is `false`).
+    pub refused: Option<String>,
+    pub counters: TapeCounters,
+    pub exec: WindowStats,
+}
+
+impl WindowTapeReport {
+    /// The proof fields of one turn: `window_tape=on|off|refused(..)` and, when on, the
+    /// executor's counters since `before` (the report taken at the turn's start).
+    pub fn proof_since(&self, before: Option<&Self>) -> String {
+        if let Some(why) = &self.refused {
+            return format!("window_tape=refused({why})");
+        }
+        if !self.on {
+            return if self.pending {
+                "window_tape=pending".into()
+            } else {
+                "window_tape=off".into()
+            };
+        }
+        let (e0, c0) = before.map_or_else(
+            || (WindowStats::default(), TapeCounters::default()),
+            |b| (b.exec.clone(), b.counters.clone()),
+        );
+        let e1 = &self.exec;
+        format!(
+            "window_tape=on warm={} record={} hits={} misses={} failures={} tape_declines={} narrow={} declines={} last_decline={:?}",
+            e1.warm_windows - e0.warm_windows,
+            e1.record_windows - e0.record_windows,
+            e1.hits - e0.hits,
+            e1.misses - e0.misses,
+            e1.failures - e0.failures,
+            e1.tape_declines - e0.tape_declines,
+            self.counters.narrow - c0.narrow,
+            self.counters.declines - c0.declines,
+            self.counters.last_decline
+        )
+    }
+}
+
+/// The opt-in frozen window engine of a load (slice 1A): the arena, lent exclusively to the
+/// ticket that runs on it (`None` while lent), whether windows are routed to it, and whether
+/// its full windows run through the retained window executor ([`VerifyWindow::enable_tape`]).
+struct FrozenEngine {
+    arena: Option<WindowArena8>,
+    active: bool,
+    tape: TapeState,
+}
+
+/// Where a load's opt-in to the retained window executor stands.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum TapeState {
+    /// Not requested: every frozen window (if the 1A route is on at all) runs straight on HIP.
+    Off,
+    /// Requested at load; the PM4 transport is admitted at the first window.
+    Pending,
+    /// Armed: full windows run through the executor.
+    Armed,
+}
+
+/// How a frozen window is driven.
+enum FrozenDrive<'a> {
+    /// Stage and body straight on HIP (slice 1A).
+    Direct,
+    /// Through the load's retained window executor.
+    Tape(&'a mut DecodeServe),
+}
+
+/// How one window ended on the frozen route.
+enum FrozenRun {
+    /// The window ran; `Some` names what the executor did.
+    Ran(Option<WindowKind>),
+    /// Declined before anything ran (the eager window takes the ticket).
+    Declined(WindowRefusal),
+    /// The retained executor declined before any effect (the eager window takes the ticket).
+    TapeDeclined(PrebodyDecline),
+    /// The executor failed the window after its stage began: never re-forwarded.
+    Failed(WindowFailure),
+}
+
+/// The retained key of a window: the frozen body's contribution, the arena's load generation
+/// and layout fingerprint, and the owner the Gpu presents now.
+fn window_key(arena: &WindowArena8, plan: &WindowPlan8, gpu: &Gpu) -> WindowKey {
+    let k = plan.key;
+    WindowKey {
+        load_generation: arena.generation(),
+        layout_epoch: arena.layout_fingerprint(),
+        owner: WindowOwner::of(gpu),
+        schedule: k.schedule,
+        capacity: k.capacity,
+        recipe: k.recipe,
+        n: k.n,
+        sites_bits: k.sites_bits,
+        bucket: (k.bucket_lo, k.bucket_hi),
+        taps: k.taps,
+    }
+}
+
 struct Open {
     id: u64,
     position: usize,
@@ -260,6 +423,8 @@ struct Open {
     /// The head left this window's logits resident for on-demand row reads
     /// ([`HeadOut::RowsOnDemand`]).
     resident: bool,
+    /// The row engine that ran this window (set at [`VerifyWindow::enqueue`]).
+    route: WindowRoute,
 }
 
 /// The stable journal arena and the open ticket of one load's verify window.
@@ -294,6 +459,17 @@ pub struct VerifyWindow {
     head: WindowHeadBuf,
     /// Identity of this window in a [`WindowLease`].
     uid: u64,
+    /// The opt-in frozen window engine ([`Self::enable_frozen`]); `None` by default.
+    frozen: Option<FrozenEngine>,
+    /// The failure the retained executor reported for the window that just ended in an
+    /// error, for [`Self::enqueue`] to classify (never both rolled back and re-forwarded).
+    tape_failure: Option<WindowFailure>,
+    /// Declines of the windows the opt-in tape did not take.
+    tape_counters: TapeCounters,
+    /// Why the tape opt-in was refused on this load.
+    tape_refusal: Option<String>,
+    /// The route of the last enqueued window.
+    last_route: Option<WindowRouteReport>,
 }
 
 fn hip<T>(r: Result<T, hip_bridge::HipError>, what: &str) -> Result<T, String> {
@@ -389,6 +565,11 @@ impl VerifyWindow {
             sites: None,
             head,
             uid: NEXT_WINDOW_UID.fetch_add(1, Ordering::Relaxed),
+            frozen: None,
+            tape_failure: None,
+            tape_counters: TapeCounters::default(),
+            tape_refusal: None,
+            last_route: None,
         })
     }
 
@@ -396,6 +577,11 @@ impl VerifyWindow {
     pub fn bytes(&self) -> u64 {
         (self.conv_bank.buf.size() + self.undo.buf.size() + self.tables.bytes()) as u64
             + self.head.bytes()
+            + self
+                .frozen
+                .as_ref()
+                .and_then(|f| f.arena.as_ref())
+                .map_or(0, WindowArena8::bytes)
     }
 
     /// Why the `Raw8` conv journal is not admitted on this arena (B4: built
@@ -494,7 +680,7 @@ impl VerifyWindow {
         } else {
             row
         };
-        self.head.read_row(gpu, row, host)
+        self.head_of(open.route).read_row(gpu, row, host)
     }
 
     /// Select the row engine: `None` runs N shipped one-row C1 calls
@@ -510,10 +696,244 @@ impl VerifyWindow {
         self.sites
     }
 
+    /// The resident head of the route that ran a window.
+    fn head_of(&self, route: WindowRoute) -> &WindowHeadBuf {
+        match (route, self.frozen.as_ref().and_then(|f| f.arena.as_ref())) {
+            (WindowRoute::Frozen, Some(a)) => a.head(),
+            _ => &self.head,
+        }
+    }
+
+    /// Opt in to the frozen window body (slice 1A): allocate the load's [`WindowArena8`], bind
+    /// the dense tile `dense` and prime the shared scratch at the N-row extents. From then on
+    /// an 8-row window of sites `all` with a head, the `Raw8` journal and the exact gfx1201
+    /// runs the frozen body; every other window keeps the existing eager route
+    /// ([`Self::last_route`] says why). Disabled by default. Refused (typed, nothing
+    /// allocated) when a ticket is outstanding, the journal arena was not built with 8 rows or
+    /// does not admit `Raw8` (B4), or the load cannot run the frozen body.
+    pub fn enable_frozen(
+        &mut self,
+        bundle: &Inkling2Bundle,
+        gpu: &mut Gpu,
+        dense: WindowDense,
+    ) -> Result<(), WindowRefusal> {
+        if self.open.is_some() {
+            return Err(WindowRefusal::Capacity("a ticket is outstanding".into()));
+        }
+        if self.max_rows != WINDOW_ROWS {
+            return Err(WindowRefusal::Rows {
+                rows: self.max_rows,
+            });
+        }
+        if let Some(why) = &self.raw8_refusal {
+            return Err(WindowRefusal::Raw8Refused(why.clone()));
+        }
+        if !prefill_supported(bundle, gpu) {
+            return Err(WindowRefusal::Unsupported(
+                "the blocked prefill is not available on this load".into(),
+            ));
+        }
+        let gw = bundle
+            .gpu_weights
+            .as_ref()
+            .ok_or_else(|| WindowRefusal::Geometry("no gpu weights".into()))?;
+        let gs = bundle
+            .gpu_state
+            .as_ref()
+            .ok_or_else(|| WindowRefusal::Geometry("no gpu state".into()))?;
+        let arena = WindowArena8::new(gpu, &bundle.config, gw, gs, dense, &self.conv_bank)?;
+        if let Some(old) = self.frozen.take().and_then(|f| f.arena) {
+            old.free(gpu);
+        }
+        self.frozen = Some(FrozenEngine {
+            arena: Some(arena),
+            active: true,
+            tape: TapeState::Off,
+        });
+        Ok(())
+    }
+
+    /// Free the frozen window arena (the eager route is all that remains). Refused while a
+    /// ticket is outstanding or the arena is lent out.
+    pub fn disable_frozen(&mut self, gpu: &mut Gpu) -> Result<(), String> {
+        if self.open.is_some() {
+            return Err("inkling2 verify window: a ticket is outstanding".into());
+        }
+        match self.frozen.take() {
+            Some(FrozenEngine { arena: Some(a), .. }) => {
+                a.free(gpu);
+                Ok(())
+            }
+            Some(f) => {
+                self.frozen = Some(f);
+                Err("inkling2 verify window: the window arena is lent out".into())
+            }
+            None => Ok(()),
+        }
+    }
+
+    /// Route windows to the frozen body (`true`, the default after [`Self::enable_frozen`]) or
+    /// to the eager window (`false`) without freeing the arena: the same-binary A/B of the
+    /// two routes. A no-op without an enabled engine.
+    pub fn set_frozen_route(&mut self, on: bool) {
+        if let Some(f) = self.frozen.as_mut() {
+            f.active = on;
+        }
+    }
+
+    /// Whether windows are currently routed to the frozen body.
+    pub fn frozen_route(&self) -> bool {
+        self.frozen.as_ref().is_some_and(|f| f.active)
+    }
+
+    /// Opt this load's full eight-row windows in to the retained window tape (the typed key
+    /// `speculation.inkling_window_tape`): the frozen body ([`Self::enable_frozen`] with
+    /// `dense`) now, the owned stream and the executor ([`enable_window_tape`]) once the
+    /// load's retained PM4 controller is configured, at the latest the first window (the
+    /// daemon configures it after the load). Refused with a typed reason, nothing left
+    /// allocated, off the exact gfx1201 (the recorded recipe is that card's: gfx1100 and
+    /// gfx1151 never take it) or when the frozen body does not admit the load; a PM4
+    /// transport or executor refusal found later disables the route and is kept for the proof
+    /// line ([`Self::tape_report`]): the eager window then serves every window.
+    pub fn enable_tape(
+        &mut self,
+        bundle: &mut Inkling2Bundle,
+        gpu: &mut Gpu,
+        dense: WindowDense,
+    ) -> Result<(), String> {
+        let admitted = self.try_enable_tape(bundle, gpu, dense);
+        if let Err(why) = &admitted {
+            self.tape_refusal = Some(why.clone());
+        }
+        admitted
+    }
+
+    fn try_enable_tape(
+        &mut self,
+        bundle: &mut Inkling2Bundle,
+        gpu: &mut Gpu,
+        dense: WindowDense,
+    ) -> Result<(), String> {
+        if !gpu.arch_caps.is_gfx1201() {
+            return Err(WindowRefusal::Arch(gpu.arch.clone()).to_string());
+        }
+        self.enable_frozen(bundle, gpu, dense)
+            .map_err(|why| format!("the frozen window body is not admitted: {why}"))?;
+        if let Some(f) = self.frozen.as_mut() {
+            f.tape = TapeState::Pending;
+        }
+        if pm4_dev_opt_in(gpu) {
+            if let Err(why) = self.arm_tape(bundle, gpu) {
+                let _ = self.disable_frozen(gpu);
+                return Err(why);
+            }
+        }
+        Ok(())
+    }
+
+    /// Arm a pending opt-in: the PM4 transport, the owned stream and the executor.
+    fn arm_tape(&mut self, bundle: &mut Inkling2Bundle, gpu: &mut Gpu) -> Result<(), String> {
+        if !pm4_dev_opt_in(gpu) {
+            return Err(format!(
+                "the window tape needs the redline PM4 transport on exact gfx1201 (this load runs {}: arch {}, replay request {:?})",
+                gpu.replay.transport_name(),
+                gpu.arch,
+                gpu.replay.request()
+            ));
+        }
+        gpu.ensure_capture_stream()
+            .map_err(|e| format!("the owned window stream: {e:?}"))?;
+        enable_window_tape(bundle, gpu)?;
+        if let Some(f) = self.frozen.as_mut() {
+            f.tape = TapeState::Armed;
+        }
+        Ok(())
+    }
+
+    /// Whether full windows run through the retained window executor.
+    pub fn tape_on(&self) -> bool {
+        self.frozen
+            .as_ref()
+            .is_some_and(|f| f.active && f.tape == TapeState::Armed)
+    }
+
+    /// Whether the opt-in awaits the first window's PM4 admission.
+    pub fn tape_pending(&self) -> bool {
+        self.frozen
+            .as_ref()
+            .is_some_and(|f| f.active && f.tape == TapeState::Pending)
+    }
+
+    /// Served-route evidence of the tape: `exec` is the load's executor counters
+    /// ([`crate::decode_serve::window_stats`]).
+    pub fn tape_report(&self, exec: Option<WindowStats>) -> WindowTapeReport {
+        WindowTapeReport {
+            on: self.tape_on(),
+            pending: self.tape_pending(),
+            refused: self.tape_refusal.clone(),
+            counters: self.tape_counters.clone(),
+            exec: exec.unwrap_or_default(),
+        }
+    }
+
+    fn count_tape_decline(&mut self, narrow: bool, why: String) {
+        if !self.tape_on() {
+            return;
+        }
+        if narrow {
+            self.tape_counters.narrow += 1;
+        } else {
+            self.tape_counters.declines += 1;
+            self.tape_counters.last_decline = Some(why);
+        }
+    }
+
+    /// The window arena (`None` unless enabled, or while lent out).
+    pub fn frozen_arena(&self) -> Option<&WindowArena8> {
+        self.frozen.as_ref().and_then(|f| f.arena.as_ref())
+    }
+
+    /// Lend the window arena exclusively to a caller that drives the frozen body itself (the
+    /// retained executor, the census): `None` when not enabled or already lent. Return it
+    /// with [`Self::return_frozen_arena`] before the next [`Self::enqueue`].
+    pub fn lend_frozen_arena(&mut self) -> Option<WindowArena8> {
+        self.frozen.as_mut().and_then(|f| f.arena.take())
+    }
+
+    /// Give a lent arena back.
+    pub fn return_frozen_arena(&mut self, arena: WindowArena8) {
+        if let Some(f) = self.frozen.as_mut() {
+            f.arena = Some(arena);
+        }
+    }
+
+    /// The `Raw8` journal view the frozen body's producers write: the conv bank past slot 0.
+    pub fn window_journal(&self) -> WindowJournal<'_> {
+        WindowJournal {
+            bank: &self.conv_bank,
+            n_visit: self.n_visit,
+            conv_bytes: self.conv_bytes,
+            raw8: true,
+        }
+    }
+
+    /// The conv bank (`[max_rows][n_visit][conv_bytes]`): the base the arena fingerprint binds.
+    pub fn journal_bank(&self) -> &GpuTensor {
+        &self.conv_bank
+    }
+
+    /// The route the last enqueued window took, and why the frozen body declined it.
+    pub fn last_route(&self) -> Option<&WindowRouteReport> {
+        self.last_route.as_ref()
+    }
+
     /// Free the arena. A ticket still open leaves the state `verify_open`
     /// (refusing forwards), which is the right failure for an unresolved window.
     pub fn free(self, gpu: &mut Gpu) {
         self.head.free(gpu);
+        if let Some(a) = self.frozen.and_then(|f| f.arena) {
+            a.free(gpu);
+        }
         let _ = gpu.free_tensor(self.conv_bank);
         let _ = gpu.free_tensor(self.undo);
         self.tables.free(gpu);
@@ -537,7 +957,21 @@ impl VerifyWindow {
         // enqueued window, not latent scratch: poison them only here, before
         // the next window writes them.
         self.head.poison(gpu, byte)?;
+        if let Some(a) = self.frozen_arena() {
+            a.poison_latent(gpu, byte)?;
+            a.poison_outputs(gpu, byte)?;
+        }
         Ok(())
+    }
+
+    /// Overwrite the frozen arena's latent scratch with `byte` (everything but the immutable Q8
+    /// stage indices and the live outputs of an enqueued window): the poison between a
+    /// window's enqueue and its verdict. A no-op without an arena.
+    pub fn poison_latent(&self, gpu: &Gpu, byte: u8) -> Result<(), String> {
+        match self.frozen_arena() {
+            Some(a) => a.poison_latent(gpu, byte),
+            None => Ok(()),
+        }
     }
 
     fn gs(bundle: &mut Inkling2Bundle) -> Result<&mut Inkling2GpuState, String> {
@@ -810,6 +1244,7 @@ impl VerifyWindow {
             enc: PrefixEncoding::Snapshots,
             restores: 0,
             resident: false,
+            route: WindowRoute::Eager,
         });
         Ok(Ticket {
             id,
@@ -847,14 +1282,20 @@ impl VerifyWindow {
         }
         let enc = self.choose_encoding(n);
         self.open.as_mut().expect("checked above").enc = enc;
+        self.last_route = None;
         let mut out = WindowRows::default();
         let run = self.run_rows(bundle, gpu, ticket, head, taps, p, n, &mut out);
         match run {
             Ok(()) => {
                 let gs = Self::gs(bundle)?;
+                let route = self
+                    .last_route
+                    .as_ref()
+                    .map_or(WindowRoute::Eager, |r| r.route);
                 let open = self.open.as_mut().expect("checked above");
                 Self::set_cursors(gs, open, 0);
                 open.phase = Phase::Enqueued;
+                open.route = route;
                 if head == HeadOut::RowsOnDemand && self.sites.is_some() {
                     open.resident = true;
                     out.lease = Some(WindowLease {
@@ -867,6 +1308,11 @@ impl VerifyWindow {
                 Ok(out)
             }
             Err(e) => {
+                // A window the retained executor failed after its stage began is its own
+                // failure class: never re-forwarded, and rolled back only on proven retirement.
+                if let Some(f) = self.tape_failure.take() {
+                    return Err(self.tape_failed(bundle, gpu, &f, e));
+                }
                 let rolled = self.rollback(bundle, gpu, true);
                 match rolled {
                     Ok(()) => Err(format!("{e} (window rolled back)")),
@@ -876,9 +1322,40 @@ impl VerifyWindow {
         }
     }
 
+    /// Resolve a window the retained executor failed (`f`, after its stage began). Retirement
+    /// proven: the entry state is restored on HIP and only then `NeedsReset` latched.
+    /// Retirement unproven: no GPU call at all (the queue may be live), `Quarantined` latched,
+    /// the ticket left open for the caller's teardown. The original failure `e` is preserved.
+    fn tape_failed(
+        &mut self,
+        bundle: &mut Inkling2Bundle,
+        gpu: &mut Gpu,
+        f: &WindowFailure,
+        e: String,
+    ) -> String {
+        match f.proof {
+            WindowProof::Proven => {
+                let rolled = self.rollback(bundle, gpu, true);
+                if let Some(gs) = bundle.gpu_state.as_mut() {
+                    f.latch(gs);
+                }
+                match rolled {
+                    Ok(()) => format!("{e} (window rolled back; the decode state needs a reset)"),
+                    Err(r) => format!("{e}; rollback failed, state left closed: {r}"),
+                }
+            }
+            WindowProof::Unproven => {
+                if let Some(gs) = bundle.gpu_state.as_mut() {
+                    f.latch(gs);
+                }
+                format!("{e} (retirement unproven: no rollback, the decode state is quarantined)")
+            }
+        }
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn run_rows(
-        &self,
+        &mut self,
         bundle: &mut Inkling2Bundle,
         gpu: &mut Gpu,
         ticket: &Ticket,
@@ -891,6 +1368,15 @@ impl VerifyWindow {
         if let Some(sites) = self.sites {
             return self.run_window(bundle, gpu, ticket, head, taps, p, sites, out);
         }
+        // The legacy N x C1 engine never reaches the frozen body.
+        self.last_route = Some(WindowRouteReport {
+            route: WindowRoute::Eager,
+            declined: self
+                .frozen
+                .as_ref()
+                .map(|_| WindowRefusal::Sites { bits: 0 }),
+            tape: None,
+        });
         for i in 0..n {
             let id = [ticket.ids[i]];
             let view = taps.map(|t| GpuTensor {
@@ -929,10 +1415,231 @@ impl VerifyWindow {
         Ok(())
     }
 
+    /// The frozen window body (slice 1A) when it is enabled and the window is admitted;
+    /// otherwise the reason is recorded and the eager window takes the ticket.
+    ///
+    /// `Ok(true)`: the window ran on the frozen body and `out` is filled. `Ok(false)`: a clean
+    /// pre-body decline (nothing ran, the ticket is valid). `Err`: a failure after the stage
+    /// may have run, which the caller rolls back and never re-forwards.
+    #[allow(clippy::too_many_arguments)]
+    fn try_frozen(
+        &mut self,
+        bundle: &mut Inkling2Bundle,
+        gpu: &mut Gpu,
+        ticket: &Ticket,
+        head: HeadOut,
+        taps: Option<&GpuTensor>,
+        p: usize,
+        sites: WindowSites,
+        out: &mut WindowRows,
+    ) -> Result<bool, String> {
+        if self.tape_pending() {
+            if let Err(why) = self.arm_tape(bundle, gpu) {
+                // An opt-in the load cannot honour: the eager window serves, the reason is the
+                // proof line's.
+                self.tape_refusal = Some(why);
+                if let Some(f) = self.frozen.as_mut() {
+                    f.tape = TapeState::Off;
+                    f.active = false;
+                }
+            }
+        }
+        let eager = |declined: Option<WindowRefusal>| WindowRouteReport {
+            route: WindowRoute::Eager,
+            declined,
+            tape: None,
+        };
+        if !self.frozen_route() {
+            self.last_route = Some(eager(
+                self.frozen.as_ref().map(|_| WindowRefusal::NotEnabled),
+            ));
+            return Ok(false);
+        }
+        let gs = bundle
+            .gpu_state
+            .as_ref()
+            .ok_or("inkling2 verify window: no gpu state")?;
+        let admitted = admit_window8(&WindowAdmission {
+            rows: ticket.ids.len(),
+            sites,
+            head: head != HeadOut::None,
+            gfx1201: gpu.arch_caps.is_gfx1201(),
+            fa2: gs.attn_fa2,
+            raw8: self.open.as_ref().map(|o| o.enc) == Some(PrefixEncoding::Raw8),
+        });
+        if let Err(why) = admitted {
+            self.count_tape_decline(matches!(why, WindowRefusal::Rows { .. }), why.to_string());
+            self.last_route = Some(eager(Some(why)));
+            return Ok(false);
+        }
+        let Some(mut arena) = self.lend_frozen_arena() else {
+            self.last_route = Some(eager(Some(WindowRefusal::ArenaBusy)));
+            return Ok(false);
+        };
+        // The retained executor's state leaves the bundle for exactly this window, so the
+        // body and the stage may borrow the bundle.
+        let tape = self.tape_on();
+        let mut serve = if tape {
+            take_decode_serve(bundle)
+        } else {
+            None
+        };
+        let ran = match (tape, serve.as_mut()) {
+            (false, _) => self.run_frozen(
+                bundle,
+                gpu,
+                ticket,
+                head,
+                taps,
+                p,
+                &mut arena,
+                FrozenDrive::Direct,
+                out,
+            ),
+            (true, Some(serve)) => self.run_frozen(
+                bundle,
+                gpu,
+                ticket,
+                head,
+                taps,
+                p,
+                &mut arena,
+                FrozenDrive::Tape(serve),
+                out,
+            ),
+            (true, None) => {
+                Err("inkling2 verify window: the window tape needs the gpu state".into())
+            }
+        };
+        if let Some(serve) = serve {
+            restore_decode_serve(bundle, serve);
+        }
+        self.return_frozen_arena(arena);
+        match ran? {
+            FrozenRun::Ran(kind) => {
+                self.last_route = Some(WindowRouteReport {
+                    route: WindowRoute::Frozen,
+                    declined: None,
+                    tape: kind.map(TapeOutcome::Ran),
+                });
+                Ok(true)
+            }
+            FrozenRun::Declined(why) => {
+                self.count_tape_decline(false, why.to_string());
+                self.last_route = Some(eager(Some(why)));
+                Ok(false)
+            }
+            FrozenRun::TapeDeclined(why) => {
+                self.count_tape_decline(false, format!("{why:?}"));
+                self.last_route = Some(WindowRouteReport {
+                    route: WindowRoute::Eager,
+                    declined: None,
+                    tape: Some(TapeOutcome::Declined(why)),
+                });
+                Ok(false)
+            }
+            FrozenRun::Failed(f) => {
+                let message = format!(
+                    "inkling2 verify window: the retained window tape failed ({:?}): {}",
+                    f.stage, f.reason
+                );
+                self.tape_failure = Some(f);
+                Err(message)
+            }
+        }
+    }
+
+    /// Plan, stage, run the frozen body and read the requested head out, on a lent arena.
+    #[allow(clippy::too_many_arguments)]
+    fn run_frozen(
+        &self,
+        bundle: &Inkling2Bundle,
+        gpu: &mut Gpu,
+        ticket: &Ticket,
+        head: HeadOut,
+        taps: Option<&GpuTensor>,
+        p: usize,
+        arena: &mut WindowArena8,
+        drive: FrozenDrive<'_>,
+        out: &mut WindowRows,
+    ) -> Result<FrozenRun, String> {
+        let cfg = &bundle.config;
+        let gw = bundle
+            .gpu_weights
+            .as_ref()
+            .ok_or("inkling2 verify window: no gpu weights")?;
+        let gs = bundle
+            .gpu_state
+            .as_ref()
+            .ok_or("inkling2 verify window: no gpu state")?;
+        if let Err(why) = arena.check_binding(gw, gs, &self.conv_bank) {
+            return Ok(FrozenRun::Declined(why));
+        }
+        let plan = match plan_window8(arena, gs, p, taps.is_some()) {
+            Ok(plan) => plan,
+            Err(WindowPlanError::Decline(why)) => return Ok(FrozenRun::Declined(why)),
+            Err(WindowPlanError::State(e)) => return Err(e),
+        };
+        let n = ticket.ids.len();
+        let mut kind = None;
+        match drive {
+            FrozenDrive::Direct => {
+                stage_window8(gpu, gw, arena, &plan, &ticket.ids)?;
+                enqueue_window_body(gpu, cfg, gw, gs, arena, &plan, &self.window_journal())?;
+            }
+            FrozenDrive::Tape(serve) => {
+                let key = window_key(arena, &plan, gpu);
+                let journal = self.window_journal();
+                let cell = RefCell::new(&mut *arena);
+                let outcome = serve.execute_window8(
+                    gpu,
+                    &key,
+                    p,
+                    |g| stage_window8(g, gw, &mut cell.borrow_mut(), &plan, &ticket.ids),
+                    |g| enqueue_window_body(g, cfg, gw, gs, &cell.borrow(), &plan, &journal),
+                );
+                match outcome {
+                    WindowExecOutcome::Completed { kind: k } => kind = Some(k),
+                    WindowExecOutcome::PrebodyDecline(why) => {
+                        return Ok(FrozenRun::TapeDeclined(why))
+                    }
+                    WindowExecOutcome::Failed(f) => return Ok(FrozenRun::Failed(f)),
+                }
+            }
+        }
+        plant_head_decoys(gpu, cfg, arena)?;
+        if let Some(t) = taps {
+            hip(
+                gpu.memcpy_dtod_auto(&t.buf, &arena.taps().buf, n * TAP_ROW * 4),
+                "tap export",
+            )?;
+        }
+        match head {
+            HeadOut::None => {}
+            HeadOut::RowsOnDemand => {}
+            HeadOut::Picks => {
+                window_picks_postlude(gpu, cfg, arena)?;
+                out.picks = arena.head().read_picks(gpu, n)?;
+                if head_faults::is(head_faults::PICK_OFF_BY_ONE) {
+                    out.picks.rotate_left(1);
+                }
+            }
+            HeadOut::AllLogits => {
+                for i in 0..n {
+                    let mut row = Vec::new();
+                    arena.head().read_row(gpu, i, &mut row)?;
+                    out.picks.push(hipfire_runtime::llama::argmax(&row));
+                    out.logits.push(row);
+                }
+            }
+        }
+        Ok(FrozenRun::Ran(kind))
+    }
+
     /// The interleaved engine: one visit-by-visit pass over all rows.
     #[allow(clippy::too_many_arguments)]
     fn run_window(
-        &self,
+        &mut self,
         bundle: &mut Inkling2Bundle,
         gpu: &mut Gpu,
         ticket: &Ticket,
@@ -942,6 +1649,9 @@ impl VerifyWindow {
         sites: WindowSites,
         out: &mut WindowRows,
     ) -> Result<(), String> {
+        if self.try_frozen(bundle, gpu, ticket, head, taps, p, sites, out)? {
+            return Ok(());
+        }
         let journal = WindowJournal {
             bank: &self.conv_bank,
             n_visit: self.n_visit,
@@ -1193,5 +1903,49 @@ mod tests {
         assert!(raw8_admission(RAW8_ROWS, n_visit, CONV + 4, bank8, 1024, 2304).is_err());
         assert!(raw8_admission(RAW8_ROWS, n_visit, CONV, bank8, 512, 2304).is_err());
         assert!(raw8_admission(RAW8_ROWS, n_visit, CONV, bank8, 1024, 2048).is_err());
+    }
+
+    #[test]
+    fn tape_proof_line_reports_off_refused_and_turn_deltas() {
+        let off = WindowTapeReport {
+            on: false,
+            pending: false,
+            refused: None,
+            counters: TapeCounters::default(),
+            exec: WindowStats::default(),
+        };
+        assert_eq!(off.proof_since(None), "window_tape=off");
+        let pending = WindowTapeReport {
+            pending: true,
+            ..off.clone()
+        };
+        assert_eq!(pending.proof_since(None), "window_tape=pending");
+        let refused = WindowTapeReport {
+            refused: Some("arch gfx1100 is not the exact gfx1201".into()),
+            ..off.clone()
+        };
+        assert_eq!(
+            refused.proof_since(None),
+            "window_tape=refused(arch gfx1100 is not the exact gfx1201)"
+        );
+        let mut a = off.clone();
+        a.on = true;
+        a.exec.warm_windows = 1;
+        a.exec.record_windows = 2;
+        a.exec.hits = 5;
+        a.counters.narrow = 3;
+        let mut b = a.clone();
+        b.exec.hits = 45;
+        b.exec.misses = 1;
+        b.counters.narrow = 4;
+        b.counters.declines = 1;
+        b.counters.last_decline = Some("Sticky(\"x\")".into());
+        assert_eq!(
+            b.proof_since(Some(&a)),
+            "window_tape=on warm=0 record=0 hits=40 misses=1 failures=0 tape_declines=0 narrow=1 declines=1 last_decline=Some(\"Sticky(\\\"x\\\")\")"
+        );
+        assert!(b
+            .proof_since(None)
+            .starts_with("window_tape=on warm=1 record=2 hits=45 "));
     }
 }

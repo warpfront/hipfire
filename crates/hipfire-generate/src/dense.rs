@@ -7753,6 +7753,9 @@ fn generate_inkling_spec(
     };
     let mut frame_events = Vec::new();
     let serve0 = m.inkling2().and_then(inkling2::serve_stats);
+    let tape0 = m
+        .inkling2()
+        .and_then(inkling2::spec_target::window_tape_report);
     let Some(carrier) = hipfire_loader::carrier_for(m.arch_id) else {
         dense_fail_closed_error(
             m,
@@ -7818,6 +7821,13 @@ fn generate_inkling_spec(
             // mechanism that ran, what its windows did, and which backend the
             // tapped one-row rows ran (deltas of the load's counters).
             let s1 = m.inkling2().and_then(inkling2::serve_stats);
+            let window_tape = m
+                .inkling2()
+                .and_then(inkling2::spec_target::window_tape_report)
+                .map_or_else(
+                    || "window_tape=none".to_owned(),
+                    |t| t.proof_since(tape0.as_ref()),
+                );
             let c0 = serve0
                 .as_ref()
                 .map(|s| s.counts.clone())
@@ -7832,7 +7842,7 @@ fn generate_inkling_spec(
                     (s.name(), s.request_stats())
                 });
             eprintln!(
-                "[inkling2] turn decode route: speculation route=mtp mechanism={mechanism} {}-verify steps={generated} windows={windows} proposed={proposed} accepted={accepted} tau={:.3} copy_windows={} copy_proposed={} copy_accepted={} dspark_windows={} ar_windows={} settle={settle} tapped_rows={} pm4_replays={} pm4_record_steps={} pm4_warm_steps={} pm4_failed_steps={} eager={} pm4_sticky={:?}",
+                "[inkling2] turn decode route: speculation route=mtp mechanism={mechanism} {}-verify steps={generated} windows={windows} proposed={proposed} accepted={accepted} tau={:.3} copy_windows={} copy_proposed={} copy_accepted={} dspark_windows={} ar_windows={} settle={settle} tapped_rows={} pm4_replays={} pm4_record_steps={} pm4_warm_steps={} pm4_failed_steps={} eager={} pm4_sticky={:?} {window_tape}",
                 if request.temp > 0.0 { "sampled" } else { "greedy" },
                 if windows > 0 {
                     (accepted + windows) as f64 / windows as f64

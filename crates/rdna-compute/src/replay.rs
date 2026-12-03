@@ -4406,7 +4406,7 @@ pub enum BindingRefreshReport {
 
 impl RecordedHipLaunch {
     /// Engine-declared dynamic kernarg fields for this launch.
-    pub(crate) fn declared_kernarg_bindings(&self) -> &[ReplayKernargBinding] {
+    pub fn declared_kernarg_bindings(&self) -> &[ReplayKernargBinding] {
         &self.declared_kernarg_bindings
     }
 }

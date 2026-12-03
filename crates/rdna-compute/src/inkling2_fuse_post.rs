@@ -417,6 +417,33 @@ __device__ __forceinline__ _Float16* fz_plane16(
     "#undef FZ_KNAME\n#undef FZ_DEC\n#undef FZ_EXTRA\n#undef FZ_ROWPOS\n",
 );
 
+/// Module of the verify-window attention epilogue ([`INKLING2_FZ_ATTN_POST_WINDOW`]); a separate
+/// module so the incumbent [`INKLING2_FUSE_POST_MODULE`] object (and with it every retained
+/// one-row tape) is untouched.
+pub const INKLING2_FUSE_POST_WINDOW_MODULE: &str = "inkling2_fuse_post_window";
+
+/// The window twin of [`INKLING2_FZ_ATTN_POST`]: the same epilogue text and arithmetic with the
+/// staged K/V layout (`kv_ld` = head dim) and the absolute position of row `b` read from a device
+/// `pos[rows]` array instead of formed from a host `pos0`. Launched only by
+/// [`Gpu::inkling2_fz_attn_post_window`].
+pub const INKLING2_FZ_ATTN_POST_WINDOW: &str = "inkling2_fz_attn_post_window_f32";
+
+/// Source of [`INKLING2_FUSE_POST_WINDOW_MODULE`]: the shared short-conv and τ helpers and the
+/// shared attention-epilogue body ([`fz_attn_post_kernel`]) instantiated once with the staged
+/// layout and `FZ_ROWPOS = wpos[b]`.
+pub const INKLING2_FUSE_POST_WINDOW_HIP_SRC: &str = concat!(
+    "#include <hip/hip_runtime.h>\n",
+    fz_conv_hip!(),
+    "\n\n",
+    fz_planes8_hip!(),
+    fz_tau_hip!(),
+    "#define FZ_KNAME inkling2_fz_attn_post_window_f32\n#define FZ_DEC 0\n",
+    "#define FZ_EXTRA , const unsigned* __restrict__ wpos\n",
+    "#define FZ_ROWPOS (wpos[b])\n",
+    fz_attn_post_kernel!(),
+    "#undef FZ_KNAME\n#undef FZ_DEC\n#undef FZ_EXTRA\n#undef FZ_ROWPOS\n",
+);
+
 /// F16 K/V destinations of [`Gpu::inkling2_fz_attn_post`]: row `b` of head
 /// `h` lands at `k[h] + b * row_ld` (F16 elements): staging planes
 /// `[nkv, rows, 128]` (`row_ld` 128) or, for one row, the cache ring slot.
@@ -536,7 +563,7 @@ impl Gpu {
     /// L2 clips in place, and (one row) the K/V history shift. Bitwise the
     /// unfused conv / clip / norm / F16-stage chain.
     pub fn inkling2_fz_attn_post(&mut self, a: &Inkling2FzAttnPost<'_>) -> HipResult<()> {
-        self.fz_attn_post_launch(a, None, false)
+        self.fz_attn_post_launch(a, None, false, None)
     }
 
     /// [`Self::inkling2_fz_attn_post`] of the singleton decode body with the
@@ -563,7 +590,7 @@ impl Gpu {
                 &format!("inkling2_fz_attn_post_decode: {m}"),
             ));
         }
-        self.fz_attn_post_launch(a, Some(&addr), false)
+        self.fz_attn_post_launch(a, Some(&addr), false, None)
     }
 
     /// [`Self::inkling2_fz_attn_post_decode`] through the separately named
@@ -606,7 +633,43 @@ impl Gpu {
         if let Err(m) = fz_decode_operands(a, &addr) {
             return bad(m);
         }
-        self.fz_attn_post_launch(a, Some(&addr), true)
+        self.fz_attn_post_launch(a, Some(&addr), true, None)
+    }
+
+    /// [`Self::inkling2_fz_attn_post`] of the verify window's staged rows with the absolute
+    /// position of row `b` read from the device array `pos` (`pos[b]`, u32, at least `rows`
+    /// entries; `a.pos0` is not used and must stay 0): the full-attention τ scaling of the
+    /// clipped Q and Rel needs a position, and a retained window body keeps none in a kernel
+    /// argument. Staged layout only (`kv16.row_ld` = 128, or none), batched conv
+    /// (`state_update` false). Own module and symbol ([`INKLING2_FZ_ATTN_POST_WINDOW`]); the
+    /// per-element arithmetic is the shared epilogue text, so each row is bitwise the host-`pos0`
+    /// launch of the same rows.
+    pub fn inkling2_fz_attn_post_window(
+        &mut self,
+        a: &Inkling2FzAttnPost<'_>,
+        pos: &GpuTensor,
+    ) -> HipResult<()> {
+        self.bind_thread()?;
+        let bad = |m: String| {
+            Err(HipError::new(
+                0,
+                &format!("inkling2_fz_attn_post_window: {m}"),
+            ))
+        };
+        if a.state_update || a.pos0 != 0 {
+            return bad("batched conv (state_update false) and no host position (pos0 0)".into());
+        }
+        if a.kv16.as_ref().is_some_and(|kv| kv.row_ld != FZ_HEAD_DIM) {
+            return bad("staged K/V planes need row_ld 128".into());
+        }
+        if pos.buf.size() < a.rows * 4 {
+            return bad(format!(
+                "position array of {} bytes for {} rows",
+                pos.buf.size(),
+                a.rows
+            ));
+        }
+        self.fz_attn_post_launch(a, None, false, Some(pos))
     }
 
     fn fz_attn_post_launch(
@@ -614,6 +677,7 @@ impl Gpu {
         a: &Inkling2FzAttnPost<'_>,
         decode: Option<&Inkling2DecodeAddr<'_>>,
         owned: bool,
+        window: Option<&GpuTensor>,
     ) -> HipResult<()> {
         self.bind_thread()?;
         let bad = |m: String| Err(HipError::new(0, &format!("inkling2_fz_attn_post: {m}")));
@@ -645,12 +709,19 @@ impl Gpu {
         {
             return bad("operand too small".into());
         }
-        let sym = match (decode.is_some(), owned) {
-            (true, true) => INKLING2_FZ_ATTN_POST_DECODE_OWN,
-            (true, false) => INKLING2_FZ_ATTN_POST_DECODE,
-            (false, _) => INKLING2_FZ_ATTN_POST,
+        let sym = match (decode.is_some(), owned, window.is_some()) {
+            (_, _, true) => INKLING2_FZ_ATTN_POST_WINDOW,
+            (true, true, _) => INKLING2_FZ_ATTN_POST_DECODE_OWN,
+            (true, false, _) => INKLING2_FZ_ATTN_POST_DECODE,
+            (false, _, _) => INKLING2_FZ_ATTN_POST,
         };
-        if owned {
+        if window.is_some() {
+            self.ensure_kernel(
+                INKLING2_FUSE_POST_WINDOW_MODULE,
+                INKLING2_FUSE_POST_WINDOW_HIP_SRC,
+                sym,
+            )?;
+        } else if owned {
             self.ensure_kernel(
                 INKLING2_FUSE_POST_OWN_MODULE,
                 INKLING2_FUSE_POST_OWN_HIP_SRC,
@@ -718,11 +789,11 @@ impl Gpu {
             if tau_len == 0 || tau_len > u32::MAX as usize {
                 return bad(format!("tau table len {tau_len}"));
             }
-            // Host-known rows must stay inside the table (the decode row's
-            // device position is bounded by the visit capacity upstream).
+            // Host-known rows must stay inside the table (the decode row's and
+            // the window rows' device positions are bounded by their callers).
             let last = a.pos0 + rows - 1;
             let fl = t.floor as usize;
-            if decode.is_none() && last >= fl && last - fl >= tau_len {
+            if decode.is_none() && window.is_none() && last >= fl && last - fl >= tau_len {
                 return bad(format!(
                     "position {last} past the tau table ({tau_len} from {fl})"
                 ));
@@ -736,6 +807,9 @@ impl Gpu {
         if let Some(addr) = decode {
             b.push_ptr(p(addr.pos));
             b.push_i32(addr.ring_rows as i32);
+        }
+        if let Some(pos) = window {
+            b.push_ptr(p(pos));
         }
         b.pad_to(16);
         let parts = (2 * nkv + nh + nh / 8) as u32;

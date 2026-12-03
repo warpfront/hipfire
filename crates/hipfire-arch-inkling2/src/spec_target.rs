@@ -35,7 +35,7 @@ use crate::arch_model::Inkling2Bundle;
 use crate::decode_serve::forward_plain_ar_gpu_taps;
 use crate::dspark_body::{TAP_ROW, TAP_VISITS};
 use crate::gpu_prefill::{
-    forward_prefill_gpu_taps, prefill_chunk_rows, PrefillLogits, WindowSites,
+    forward_prefill_gpu_taps, prefill_chunk_rows, PrefillLogits, WindowDense, WindowSites,
 };
 use hipfire_runtime::arch_model::ArchModel;
 use hipfire_runtime::spec::{SpecAdvance, SpecScratch, SpecTapSink, SpecTarget, SpecTargetGuard};
@@ -783,11 +783,26 @@ const COPY_WINDOW_SITES: WindowSites = WindowSites {
     head: true,
 };
 
+/// The dense tile the served window tape records: the hipcc tile (no PeaceMaker object in the
+/// recording). The PeaceMaker tile can be recorded only by tests.
+const SERVED_WINDOW_DENSE: WindowDense = WindowDense::Hipcc;
+
 /// Allocate the load's batched verify window (journal arena for windows of up
 /// to [`MAX_WINDOW_ROWS`] rows, every site on its exact tile) into the GPU
-/// state, for the explicit route's n-gram copy lane. Returns the arena's
-/// device bytes. Idempotent.
-pub fn attach_copy_window(bundle: &mut Inkling2Bundle, gpu: &mut Gpu) -> Result<u64, String> {
+/// state, for the explicit route's n-gram copy lane and the learned drafts'
+/// blocks. Returns the arena's device bytes. Idempotent.
+///
+/// With `tape` on (the typed `speculation.inkling_window_tape` load key, default off) the load also opts its full eight-row windows in to the retained window tape
+/// ([`VerifyWindow::enable_tape`]). The arch and the frozen body are admitted or refused
+/// here; the retained PM4 route (which the daemon configures after the load) at the first
+/// window. A refusal is a typed reason the turn's proof line reports and leaves the eager
+/// window serving every window. With `tape` off nothing below runs: the window is the one
+/// it always was.
+pub fn attach_copy_window(
+    bundle: &mut Inkling2Bundle,
+    gpu: &mut Gpu,
+    tape: bool,
+) -> Result<u64, String> {
     if let Some(w) = bundle
         .gpu_state
         .as_ref()
@@ -797,6 +812,16 @@ pub fn attach_copy_window(bundle: &mut Inkling2Bundle, gpu: &mut Gpu) -> Result<
     }
     let mut window = VerifyWindow::new(bundle, gpu, MAX_WINDOW_ROWS)?;
     window.set_sites(Some(COPY_WINDOW_SITES));
+    if tape {
+        match window.enable_tape(bundle, gpu, SERVED_WINDOW_DENSE) {
+            Ok(()) => eprintln!(
+                "[inkling2] window tape: requested (full eight-row verify windows run the retained PM4 window tape once the load's PM4 route is admitted, at the first window)"
+            ),
+            Err(why) => eprintln!(
+                "[inkling2] window tape: refused ({why}); the eager window serves every window"
+            ),
+        }
+    }
     let bytes = window.bytes();
     bundle
         .gpu_state
@@ -804,6 +829,14 @@ pub fn attach_copy_window(bundle: &mut Inkling2Bundle, gpu: &mut Gpu) -> Result<
         .ok_or("inkling2: the copy window needs the GPU state")?
         .spec_window = Some(window);
     Ok(bytes)
+}
+
+/// The window tape's served-route evidence of a load (`None` before a verify window is
+/// attached, or while a request holds it): cumulative counters, for a per-turn delta
+/// ([`verify_window::WindowTapeReport::proof_since`]).
+pub fn window_tape_report(bundle: &Inkling2Bundle) -> Option<verify_window::WindowTapeReport> {
+    let window = bundle.gpu_state.as_ref()?.spec_window.as_ref()?;
+    Some(window.tape_report(crate::decode_serve::window_stats(bundle)))
 }
 
 impl BundleTapForward {

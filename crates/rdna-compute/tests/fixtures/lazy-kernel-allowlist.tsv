@@ -969,8 +969,10 @@ module	inkling2_window_attn8_gfx1201_q8	non-core-family	Non-core family route: I
 module	inkling2_window_attn8_gfx11	non-core-family	Non-core family route: Inkling-2-Mini (arch 24), gfx1100/gfx1151 batched verify-window attention (explicit --spec only); rdna-compute/src/inkling2_attention_window.rs:245
 module	inkling2_window_attn8_gfx11_q8	non-core-family	Non-core family route: Inkling-2-Mini (arch 24), gfx1100/gfx1151 batched verify-window attention over a Q8_0 KV cache (explicit --spec only); rdna-compute/src/inkling2_attention_window.rs:245
 module	inkling2_window_journal	non-core-family	Non-core family route: Inkling-2-Mini (arch 24), verify-window Raw8 journal gather / KV undo / argmax (explicit --spec only); hipfire-arch-inkling2/src/spec_target/verify_window/kernels.rs:139
+module	gemv_mq4g256v2_rows_x4_window_gfx1201	non-core-family	Non-core family route: Inkling-2-Mini (arch 24), gfx1201 hipcc few-row MQ4G256V2 verify-window dense GEMV (explicit window-tape route only; no default route selects it); rdna-compute/src/window_rows.rs:113
 module	inkling2_clip	non-core-family	Non-core family route: Inkling-2-Mini (arch 24); rdna-compute/src/inkling2_clip.rs:274
 module	inkling2_control_blend	non-core-family	Non-core family route: Inkling-2-Mini (arch 24); rdna-compute/src/inkling2_control.rs:421
+module	inkling2_fuse_post_window	non-core-family	Non-core family route: Inkling-2-Mini (arch 24), gfx1201 verify-window attention epilogue with device row positions (explicit --spec only); rdna-compute/src/inkling2_fuse_post.rs:719
 module	inkling2_fuse_q8	non-core-family	Non-core family route: Inkling-2-Mini (arch 24), gfx1201 blocked-prefill dense producers quantizing into the A8 sidecar; rdna-compute/src/inkling2_fuse_q8.rs:534
 module	inkling2_gpu_forward	non-core-family	Non-core family route: Inkling-2-Mini (arch 24); hipfire-arch-inkling2/src/gpu_forward.rs:170
 module	inkling2_gpu_prefill	non-core-family	Non-core family route: Inkling-2-Mini (arch 24), blocked prefill row kernels; hipfire-arch-inkling2/src/gpu_prefill.rs:437

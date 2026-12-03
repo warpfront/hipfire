@@ -78,6 +78,30 @@ impl WindowSites {
     }
 }
 
+/// Which exact few-row tile the window's dense and head sites run when
+/// [`WindowSites::dense`] / [`WindowSites::head`] select a tile at all. Both are bitwise the
+/// singleton GEMV of each row; they differ in the code object.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum WindowDense {
+    /// The eager window's tile: `gemv_mq4g256v2_rows_x4` (an embedded PeaceMaker image on
+    /// gfx1201 and gfx1151; the hipcc x-batched GEMV on gfx1100).
+    #[default]
+    PmTile,
+    /// The recorded recipe's tile: the hipcc `rows_x4_window_hip` (exact gfx1201; no
+    /// PeaceMaker object in a retained tape).
+    Hipcc,
+}
+
+impl WindowDense {
+    /// Stable code of the choice (key and recipe digests).
+    pub const fn code(self) -> u8 {
+        match self {
+            Self::PmTile => 0,
+            Self::Hipcc => 1,
+        }
+    }
+}
+
 /// What the window's head returns.
 ///
 /// The padded-stride projection and the device softcap are the same on every
@@ -139,6 +163,46 @@ impl WindowHeadBuf {
             stride,
             vreal,
         })
+    }
+
+    /// A non-owning destination over caller-owned device views (the window arena's
+    /// logits and picks regions): the same buffer the resident head writes, no allocation.
+    pub(super) fn over_views(
+        logits: GpuTensor,
+        picks: GpuTensor,
+        rows: usize,
+        stride: usize,
+        vreal: usize,
+    ) -> Result<Self, String> {
+        if rows == 0
+            || vreal == 0
+            || vreal > stride
+            || logits.buf.size() < rows * stride * 4
+            || picks.buf.size() < rows * 4
+        {
+            return Err(format!(
+                "inkling2 window head: {rows} rows, {vreal} real of {stride} outputs over {} / {} B views",
+                logits.buf.size(),
+                picks.buf.size()
+            ));
+        }
+        Ok(Self {
+            logits,
+            picks,
+            rows,
+            stride,
+            vreal,
+        })
+    }
+
+    /// The resident `[rows, stride]` logits (the head's projection target).
+    pub(super) fn logits_tensor(&self) -> &GpuTensor {
+        &self.logits
+    }
+
+    /// The device picks (`rows` u32).
+    pub(super) fn picks_tensor(&self) -> &GpuTensor {
+        &self.picks
     }
 
     /// Device bytes held.
@@ -216,10 +280,14 @@ impl WindowHeadBuf {
         hip(gpu.download_f32_into(&view, host), "logits row download")
     }
 
-    /// Release the device buffers.
+    /// Release the device buffers (a view over a window arena releases nothing: the
+    /// arena owns the allocation).
     pub fn free(self, gpu: &mut Gpu) {
-        let _ = gpu.free_tensor(self.logits);
-        let _ = gpu.free_tensor(self.picks);
+        for t in [self.logits, self.picks] {
+            if !t.buf.is_borrowed() {
+                let _ = gpu.free_tensor(t);
+            }
+        }
     }
 }
 
@@ -388,13 +456,35 @@ pub(super) fn raw_stream(
     ar.f32(gpu, len, what)
 }
 
+/// Frozen-window overlay of one visit (slice 1A, `window_frozen.rs`): the visit's fixed
+/// destinations and grid capacity, so the visit body allocates nothing, reads no host
+/// position and takes no per-window upload. Every address is a view of the load's window
+/// arena, stable across windows.
+pub(super) struct FrozenWin<'a> {
+    /// The visit's FA2 partial grid width: the end bucket's cap (`WindowBucket::split_cap`).
+    pub(super) split_cap: usize,
+    /// `[N * n_embd]` F32 destination of the visit output.
+    pub(super) visit_out: &'a GpuTensor,
+    /// `[N * n_embd]` F32 destination of the block push (first visit of a block).
+    pub(super) push_dst: Option<&'a GpuTensor>,
+    /// Immutable `[0..N)` i32 stage-row indices of the Q8 stage writers.
+    pub(super) q8_rows: &'a GpuTensor,
+    /// FA2 partial records (`N * split_cap * 24` and `N * split_cap * 24 * 128` F32).
+    pub(super) lse: &'a GpuTensor,
+    pub(super) oacc: &'a GpuTensor,
+}
+
 pub(super) struct WindowCtx<'a> {
     pub(super) sites: WindowSites,
+    /// The tile the dense and head sites run when [`WindowSites`] selects it.
+    pub(super) dense: WindowDense,
     /// Device `pos[N]` (u32 `P + i`), staged once per window.
     pub(super) pos: GpuTensor,
     pub(super) journal: Option<WindowJournal<'a>>,
     /// What the head returns and where its logits live.
     pub(super) head: WindowHead<'a>,
+    /// Frozen body overlay; `None` on the eager window.
+    pub(super) frozen: Option<FrozenWin<'a>>,
 }
 
 const WIN_MODULE: &str = "inkling2_window";
@@ -447,7 +537,7 @@ extern "C" __global__ void ink_win_argmax_strided(
 
 const WIN_ARGMAX_SYM: &str = "ink_win_argmax_strided";
 
-fn ensure_window_kernels(gpu: &mut Gpu) -> Result<(), String> {
+pub(super) fn ensure_window_kernels(gpu: &mut Gpu) -> Result<(), String> {
     gpu.ensure_kernel_public(WIN_MODULE, WIN_SRC, WIN_ARGMAX_SYM)
         .map_err(|e| format!("inkling2 window: kernel {WIN_ARGMAX_SYM}: {e:?}"))
 }
@@ -525,9 +615,11 @@ fn mq4_typed(w: &WeightTensor, k: usize) -> Result<(), String> {
 
 /// The exact few-row tile over up to four matrices that read the same rotated
 /// `[rows, k]` F32 `x`: every output element is bitwise the singleton GEMV of
-/// that row on this card.
-fn mq4_tile(
+/// that row on this card. `dense` selects the object: the embedded PeaceMaker
+/// tile (eager) or the hipcc twin (the recorded recipe, exact gfx1201).
+pub(super) fn mq4_tile(
     gpu: &mut Gpu,
+    dense: WindowDense,
     parts: &[(&WeightTensor, &GpuTensor)],
     x: &GpuTensor,
     k: usize,
@@ -535,6 +627,12 @@ fn mq4_tile(
 ) -> Result<(), String> {
     for &(w, _) in parts {
         mq4_typed(w, k)?;
+    }
+    if dense == WindowDense::Hipcc && !gpu.arch_caps.is_gfx1201() {
+        return Err(format!(
+            "inkling2 window: the hipcc window tile is exact gfx1201 only, not {}",
+            gpu.arch
+        ));
     }
     if gpu.arch_caps.is_gfx1100() {
         for &(w, y) in parts {
@@ -551,10 +649,11 @@ fn mq4_tile(
     for (slot, &(w, y)) in p.iter_mut().zip(parts) {
         *slot = (&w.buf, y, w.m);
     }
-    hip(
-        verify_rows::rows_x4(gpu, p, x, k, rows),
-        "window dense rows tile",
-    )
+    let tile = match dense {
+        WindowDense::PmTile => verify_rows::rows_x4(gpu, p, x, k, rows),
+        WindowDense::Hipcc => verify_rows::rows_x4_window_hip(gpu, p, x, k, rows),
+    };
+    hip(tile, "window dense rows tile")
 }
 
 /// The singleton GEMV of one row of a pre-rotated projection.
@@ -579,6 +678,7 @@ fn dense_row(
 /// shipped C1 and the tile is slower) or, per row, what C1 runs at one row.
 pub(super) fn dense_group(
     gpu: &mut Gpu,
+    dense: WindowDense,
     tile: bool,
     ps: &[(&WeightTensor, &GpuTensor, &GpuTensor)],
     rows: usize,
@@ -600,7 +700,7 @@ pub(super) fn dense_group(
                     }
                 }
             }
-            mq4_tile(gpu, &parts, x, ps[i].0.k, rows)?;
+            mq4_tile(gpu, dense, &parts, x, ps[i].0.k, rows)?;
         }
         return Ok(());
     }
@@ -629,6 +729,7 @@ pub(super) fn dense_group(
 /// One pre-rotated projection (the attention output `wo`).
 pub(super) fn dense_single(
     gpu: &mut Gpu,
+    dense: WindowDense,
     tile: bool,
     w: &WeightTensor,
     x: &GpuTensor,
@@ -636,7 +737,7 @@ pub(super) fn dense_single(
     rows: usize,
 ) -> Result<(), String> {
     if tile && rows > 1 {
-        return mq4_tile(gpu, &[(w, y)], x, w.k, rows);
+        return mq4_tile(gpu, dense, &[(w, y)], x, w.k, rows);
     }
     for r in 0..rows {
         dense_row(gpu, w, x, y, r)?;
@@ -658,7 +759,7 @@ pub(super) fn attn_rows(
     gpu: &mut Gpu,
     cfg: &Inkling2Config,
     layer: &Inkling2GpuLayer,
-    gs: &mut Inkling2GpuState,
+    gs: &Inkling2GpuState,
     ar: &mut Arena,
     w: &WindowCtx<'_>,
     visit: usize,
@@ -675,18 +776,39 @@ pub(super) fn attn_rows(
     }
     let (nh, hd) = (cfg.n_head, cfg.head_dim);
     let ring = gs.visit_rows[visit];
-    let long = inkling2_attn_fa2_long_splits(&gpu.arch_caps);
-    let cap = inkling2_window_split_cap(p, n, ring, long, gs.max_seq);
-    for i in 0..n {
-        let s = inkling2_attn_fa2_splits((p + i + 1).min(ring), long);
-        if s > cap {
-            return Err(format!(
-                "inkling2 window: visit {visit} row {i} needs {s} splits, cap {cap}"
-            ));
+    // The frozen body takes its grid capacity and partial records from the arena (the
+    // bucket's cap, validated by the planner outside the body); the eager window derives
+    // them from the host position.
+    let eager_scratch;
+    let (cap, lse_t, oacc_t) = match &w.frozen {
+        Some(f) => {
+            if f.lse.buf.size() < n * f.split_cap * nh * 4
+                || f.oacc.buf.size() < n * f.split_cap * nh * hd * 4
+            {
+                return Err(format!(
+                    "inkling2 window: visit {visit} FA2 work area too small for {n} rows x {} splits",
+                    f.split_cap
+                ));
+            }
+            (f.split_cap, f.lse, f.oacc)
         }
-    }
-    let lse = ar.f32(gpu, n * cap * nh, "window lse")?;
-    let oacc = ar.f32(gpu, n * cap * nh * hd, "window oacc")?;
+        None => {
+            let long = inkling2_attn_fa2_long_splits(&gpu.arch_caps);
+            let cap = inkling2_window_split_cap(p, n, ring, long, gs.max_seq);
+            for i in 0..n {
+                let s = inkling2_attn_fa2_splits((p + i + 1).min(ring), long);
+                if s > cap {
+                    return Err(format!(
+                        "inkling2 window: visit {visit} row {i} needs {s} splits, cap {cap}"
+                    ));
+                }
+            }
+            let lse = ar.f32(gpu, n * cap * nh, "window lse")?;
+            let oacc = ar.f32(gpu, n * cap * nh * hd, "window oacc")?;
+            eager_scratch = (lse, oacc);
+            (cap, ar.get(eager_scratch.0), ar.get(eager_scratch.1))
+        }
+    };
     hip(
         gpu.inkling2_window_attn8(&WindowAttnArgs {
             q: ar.get(q),
@@ -698,8 +820,8 @@ pub(super) fn attn_rows(
             v_cache: &gs.v_cache[visit],
             stage_k: ar.get(staged.0),
             stage_v: ar.get(staged.1),
-            lse: ar.get(lse),
-            oacc: ar.get(oacc),
+            lse: lse_t,
+            oacc: oacc_t,
             out: ar.get(attn_heads),
             ring,
             rows: n,
@@ -847,7 +969,7 @@ pub(super) fn head_rows(
             )?;
             gpu.scratch
                 .invalidate_x_caches_for(ar.get(x_rot).buf.as_ptr());
-            mq4_tile(gpu, &[(wt, &lg)], ar.get(x_rot), wt.k, rows)?;
+            mq4_tile(gpu, w.dense, &[(wt, &lg)], ar.get(x_rot), wt.k, rows)?;
         } else {
             for i in 0..rows {
                 let hv = view(ar.get(hidden), i * e, &[e])?;
@@ -1095,9 +1217,11 @@ fn run_window(
     }
     let wctx = WindowCtx {
         sites,
+        dense: WindowDense::PmTile,
         pos,
         journal,
         head,
+        frozen: None,
     };
     let blk_taps = match taps {
         Some(t) => Some(view(t, 0, &[n * TAP_ROW])?),

@@ -257,6 +257,27 @@ gfx1100 and the single switch `PM4_TAPPED_DEFAULT_ON`), read by
 kind is refused. gfx1151 never qualifies: its tapped rows run the stock eager tapped
 decode.
 
+The same load's PM4 slot also carries an opt-in **fixed-eight window tape** for the
+DFlash 2 verify window (`window_replay`, entered only through
+`enable_window_tape`; never a default). The slot has one exclusive active owner,
+the one-row C1 tape or a window tape, and hands over by proving the queue idle,
+shutting the prepared route down and re-arming the controller (never
+`leave_pm4`); `DecodePm4::active_key` stays C1-only. A window tape is keyed by the
+full-equality `WindowKey` (load generation, layout epoch, device and queue owner,
+schedule, capacity, recipe, rows, sites, end bucket, tap flag; `layout_epoch`
+carries the arena layout fingerprint). The first window of a key is an eager warm
+window that fixes the body-only launch census; two recordings at distinct
+increasing positions must compare equal (symbol, owning code object, grid, block,
+LDS, padded kernarg bytes) with zero position bindings before the calibrated
+prepare; later windows are one checked retired submit with no HIP body launch.
+Every warm and record window is a real window. A recording that does not qualify
+only declines the tape after a successful body (sticky per recipe and load
+generation). A failure once the stage began is never retried: proven retirement is
+`NeedsReset` after the caller's rollback, unproven retirement is `Quarantined`
+with no GPU rollback. The dispatch ledger (`HIPFIRE_REDLINE_LEDGER`) is the
+independent witness of node count and order in
+`tests/window_replay_hw.rs`.
+
 Since 0.5.0 the MQ4R, MQ4RS and DS4 MQ2R SKUs are the file's identity, never its
 extension (`crates/hipfire-runtime/src/route_sku.rs`). The daemon resolves the
 SKU before it loads: the HFQ metadata key `hipfire_route_sku` (`mq4r` | `mq4rs`

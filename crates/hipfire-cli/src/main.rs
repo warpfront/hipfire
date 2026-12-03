@@ -5245,6 +5245,7 @@ pub(crate) fn load_params(
         "dflash_mode": config_string(resolved, "speculation.dflash")?,
         "vision_mode": config_string(resolved, "vision.mode")?,
         "dflash_adaptive_b": config_bool(resolved, "speculation.dflash_adaptive_b")?,
+        "inkling_window_tape": config_bool(resolved, "speculation.inkling_window_tape")?,
         // `auto` or a fixed width (schema-validated); the daemon resolves
         // `auto` against the route it actually stages.
         "dflash_block": match config_value(resolved, "speculation.dflash_block")? {

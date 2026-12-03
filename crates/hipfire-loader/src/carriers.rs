@@ -13818,6 +13818,7 @@ impl Carrier for Inkling2Carrier {
                     &mut bundle,
                     ctx.max_seq,
                     copy,
+                    ctx.spec.inkling_window_tape.unwrap_or(false),
                 ) {
                     Ok(speculator) => {
                         let window_bytes = bundle

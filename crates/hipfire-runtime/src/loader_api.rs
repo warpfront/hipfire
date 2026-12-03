@@ -291,6 +291,9 @@ pub struct SpecLoadCfg {
     /// `None` = loader default (off: fixed block). Mutually exclusive with the
     /// retained-PM4 verify route (which needs the fixed B=16 shape).
     pub dflash_adaptive_b: Option<bool>,
+    /// Inkling-2-Mini retained verify-window tape (`speculation.inkling_window_tape`,
+    /// default false). `None` = off. Read only by the exact-gfx1201 Inkling-2 route.
+    pub inkling_window_tape: Option<bool>,
     /// DFlash2 proposal width of this load (`speculation.dflash_block`),
     /// already resolved per serving configuration by
     /// [`crate::dflash::DflashBlockPolicy::resolve`]. `None` (no daemon

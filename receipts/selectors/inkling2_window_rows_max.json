@@ -1,0 +1,16 @@
+{
+  "schema": "pm.selector_receipt.v1",
+  "constant": "WINDOW_ROWS_MAX",
+  "value": 8,
+  "row_key": "rows",
+  "covers": true,
+  "arch": "gfx1201",
+  "card": "R9700; dense_window_hw parity and planted-fault tests, F16 and Q8 KV runs",
+  "summary": "8 is the fixed width of Inkling-2-Mini's speculation verify window (one compiled entry per row count 1..=8), not an extrapolated crossover. Every row count 1..=8 is checked bit for bit against the one-row GEMV on all 193 window use sites including the LM head (48093696 output elements, random and real activations, 0 mismatching part-groups) plus 30827520 synthetic elements with 0 mismatches; planted short-row and swapped-part faults fail. Nothing in the default dispatch selects the entry; only the opt-in window tape (speculation.inkling_window_tape) records it.",
+  "records": [
+    {
+      "path": "receipts/selectors/evidence/inkling2_window_rows_max_parity.txt",
+      "sha256": "a520785a531827d5b9c9a0a655bd7ccbee324115b0c6a7e6a6329536f3393965"
+    }
+  ]
+}
