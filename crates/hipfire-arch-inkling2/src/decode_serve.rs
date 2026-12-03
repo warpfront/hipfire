@@ -61,10 +61,12 @@
 //! allocation registry ([`owned_registry_prelude`]) the admission rests on; with it set to `0` the load takes
 //! the retained PM4 route with no registry.
 //!
-//! The default is on, but the owned program attaches only when the live stack matches the signed G4 table's
-//! probe identity (card instance, driver, firmware, ROCm); any other stack declines load-wide to the retained
-//! PM4/Redline route, which gives correct output without the owned-program speedup. Portable admission is in
-//! progress.
+//! The default requests an attempt, not the speedup on any card: the program attaches only under a G4
+//! admission authority (`ExactOrigin`, the probed card; or `RedlineParity`, same arch and PCI device/revision
+//! with a device join, hazard memory observed in VRAM, a served plan no weaker than Redline's census, Redline's
+//! retained PM4 active and no local veto; never the veto). The first-load self-check and `hipfire qualify
+//! --g4` can only veto, and the self-check cannot see scalar-cache invalidate failures. Pinned parity cells
+//! are gfx1201 Q8 only; with no authority the load declines to the retained PM4/Redline route.
 //!
 //! The program's receipt corpus resolves explicit (lab) -> installed pack -> per-user directory
 //! ([`crate::owned_program::resolve_corpus`]). With none, the first owned attempt (after the retained-PM4 warm
