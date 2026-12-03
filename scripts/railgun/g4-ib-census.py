@@ -32,6 +32,8 @@ import os
 import struct
 import sys
 
+TOPK = "inkling2_fz_route_topk_own"
+PROD = "inkling2_fz_route_prod_own"
 OP_SET_SH_REG = 0x76
 OP_SET_CONTEXT_REG = 0x69
 OP_DISPATCH_DIRECT = 0x15
@@ -55,14 +57,23 @@ def load(path):
     return struct.unpack("<%dI" % (len(b) // 4), b)
 
 
-def slots(w, name):
-    """Return (dispatch count, [(wait, gcr_or_None)] x (dispatches + 1))."""
+def slots(w, name, normalized=False):
+    """Return (dispatch count, [(wait, gcr_or_None)] x (dispatches + 1), [dispatch dims] x dispatches).
+
+    `normalized` is the owned queue's lab form (`normalized_command_dwords`): every packet but SET_SH_REG verbatim,
+    and before each DISPATCH_DIRECT the full SH state as bare (register, value) pairs instead of SET_SH_REG packets.
+    A register offset is below 0x400, so a word without the type-3 bits at a packet boundary starts a pair.
+    """
     out = [[None, None]]
+    dims = []
     nd = 0
     i = 0
     while i < len(w):
         h = w[i]
         if h >> 30 != 3:
+            if normalized and i + 1 < len(w) and h < 0x400:
+                i += 2
+                continue
             die(f"{name}: dword {i} 0x{h:08x} is not a type-3 header")
         total = ((h >> 16) & 0x3FFF) + 2
         op = (h >> 8) & 0xFF
@@ -72,6 +83,7 @@ def slots(w, name):
         s = out[-1]
         if op == OP_DISPATCH_DIRECT:
             nd += 1
+            dims.append(tuple(body[:3]))
             out.append([None, None])
         elif op in REG_OPS:
             pass
@@ -91,7 +103,7 @@ def slots(w, name):
         else:
             die(f"{name}: unexpected packet op 0x{op:x} at dword {i} (slot {nd})")
         i += total
-    return nd, [(bool(s[0]), s[1]) for s in out]
+    return nd, [(bool(s[0]), s[1]) for s in out], dims
 
 
 def rung(g):
@@ -149,7 +161,7 @@ def main():
     base = os.path.join(a.out, a.tag)
 
     rw = load(a.redline)
-    rn, rs = slots(rw, "redline")
+    rn, rs, rdims = slots(rw, "redline")
     write_table(base + ".redline.tsv", rn, rs, "redline")
     rrows = [(False, 2, True) if j == 0 else (w, rung(g), True) for j, (w, g) in enumerate(rs[:rn])]
     # an un-fenced internal boundary is still a Redline site (it exists, it carries no packets): site=1, wait=0, none.
@@ -168,7 +180,7 @@ def main():
     }
     if a.owned:
         ow = load(a.owned)
-        on, os_ = slots(ow, "owned")
+        on, os_, odims = slots(ow, "owned", normalized=True)
         write_table(base + ".owned.tsv", on, os_, "owned")
         summary.update(
             owned_file=a.owned,
@@ -179,26 +191,55 @@ def main():
             owned_exit=label(os_[on][0], rung(os_[on][1])),
             owned_internal_counts=dict(collections.Counter(label(w, rung(g)) for w, g in os_[1:on])),
         )
-        if on != rn:
-            summary["dispatch_count_mismatch"] = [rn, on]
-        n = min(on, rn)
+        pj = json.load(open(a.parity_json)) if a.parity_json else {}
+        syms = pj.get("symbols")
+        # Alignment. The owned route-split program runs `route_topk_own` -> `route_prod_own` where Redline runs one
+        # fused route row: the boundary between the two has no Redline site (railgun parity.rs OWNED_ONLY_PAIRS,
+        # RouteTopkProd). Dropping those boundaries must leave exactly Redline's boundary sequence; otherwise
+        # dispatch-index alignment is invalid and nothing is compared.
+        skip = []
+        if syms:
+            if len(syms) != on:
+                die(f"owned: the capture lists {len(syms)} node symbols, the IB has {on} dispatches")
+            skip = [j for j in range(1, on) if syms[j - 1].startswith(TOPK) and syms[j].startswith(PROD)]
+        obs = [j for j in range(on) if j not in set(skip)] + [on]  # owned slot of Redline slot k
+        summary["owned_nosite_boundaries"] = len(skip)
+        if len(obs) != rn + 1:
+            summary["dispatch_count_mismatch"] = {"redline": rn, "owned": on, "owned_minus_nosite": len(obs) - 1}
+            json.dump(summary, open(base + ".summary.json", "w"), indent=2)
+            print(json.dumps(summary, indent=2))
+            die("the owned program minus its route-split boundaries is not Redline's boundary sequence")
+        # Dispatch geometry as an independent check of the alignment: owned node i (not the `prod` half of a split
+        # pair) against Redline dispatch r, in order.
+        dropped = set(skip)  # boundary j precedes node j: node j is the `route_prod_own`
+        onodes = [i for i in range(on) if i not in dropped]
+        geo_bad = [(r, onodes[r]) for r in range(rn) if rdims[r] != odims[onodes[r]]]
+        summary["geometry_mismatches"] = len(geo_bad)
+        summary["geometry_mismatch_symbols"] = dict(
+            collections.Counter((syms[i] if syms else str(i)) for _, i in geo_bad)
+        )
         pairs = collections.Counter()
         weaker, stronger = [], []
         with open(base + ".align.tsv", "w") as f:
-            f.write("boundary\towned\tredline\trelation\n")
-            for j in range(0, n + 1):  # 0 = entry, n = exit (both streams' own last slot when counts agree)
-                ow_ = (os_[j][0], rung(os_[j][1]))
-                rd_ = (rs[j][0], rung(rs[j][1]))
+            f.write("boundary\towned_boundary\towned\tredline\trelation\n")
+            for k in range(0, rn + 1):  # 0 = entry, rn = exit
+                oj = obs[k]
+                ow_ = (os_[oj][0], rung(os_[oj][1]))
+                rd_ = (rs[k][0], rung(rs[k][1]))
                 geq = (ow_[0] or not rd_[0]) and ow_[1] >= rd_[1]
                 rel = "equal" if ow_ == rd_ else ("owned_stronger" if geq else "OWNED_WEAKER")
-                tag = "entry" if j == 0 else ("exit" if j == n else str(j))
-                f.write(f"{tag}\t{label(*ow_)}\t{label(*rd_)}\t{rel}\n")
-                if 0 < j < n:
+                tag = "entry" if k == 0 else ("exit" if k == rn else str(k))
+                f.write(f"{tag}\t{oj}\t{label(*ow_)}\t{label(*rd_)}\t{rel}\n")
+                if 0 < k < rn:
                     pairs[(label(*ow_), label(*rd_))] += 1
                 if rel == "OWNED_WEAKER":
                     weaker.append((tag, label(*ow_), label(*rd_)))
                 elif rel == "owned_stronger":
                     stronger.append((tag, label(*ow_), label(*rd_)))
+        with open(base + ".nosite.tsv", "w") as f:
+            f.write("owned_boundary\towned\n")
+            for j in skip:
+                f.write(f"{j}\t{label(os_[j][0], rung(os_[j][1]))}\n")
         with open(base + ".pairs.tsv", "w") as f:
             f.write("owned\tredline\tcount\n")
             for (o, r), c in sorted(pairs.items()):
@@ -213,15 +254,33 @@ def main():
             owned_weaker=len(weaker),
             owned_weaker_list=[w[0] for w in weaker],
             owned_stronger=len(stronger),
+            owned_nosite_labels=dict(collections.Counter(label(os_[j][0], rung(os_[j][1])) for j in skip)),
         )
+        # The RedlineProfile of this cell in the OWNED index domain (railgun parity.rs `RedlineProfile`), and its
+        # `redline_table_digest`: boundary 0 the entry System, internal WaitIdle + InterNode except `empty`.
+        words, empty = [], []
+        for j in range(on):
+            if j == 0:
+                words.append((False, 2, True))
+            elif j in dropped:
+                words.append((False, 0, False))
+            else:
+                k = obs.index(j)
+                w, g = rs[k]
+                words.append((w, rung(g), True))
+                if not w and rung(g) == 0:
+                    empty.append(j)
+                elif not (w and rung(g) == 1):
+                    summary.setdefault("profile_other_boundaries", []).append(j)
+        summary["pin_profile"] = {"nodes": on, "system": [], "empty": empty, "no_site": skip}
+        summary["pin_redline_digest_gfx1100"] = redline_digest("gfx1100", words)
         if a.parity_json:
-            pj = json.load(open(a.parity_json))
             summary["owned_parity_digest"] = pj.get("parity_digest")
             summary["owned_nodes_json"] = pj.get("nodes")
             summary["owned_dispatch_count_matches_nodes"] = pj.get("nodes") == on
     json.dump(summary, open(base + ".summary.json", "w"), indent=2)
     print(json.dumps(summary, indent=2))
-    if a.owned and summary["owned_weaker"]:
+    if a.owned and (summary["owned_weaker"] or summary.get("profile_other_boundaries")):
         sys.exit(1)
 
 
