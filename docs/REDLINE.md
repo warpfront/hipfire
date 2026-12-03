@@ -192,6 +192,10 @@ refuses every owned object, so the PM4 tape and its IB are unchanged. A failure 
 the token (decode health `NeedsReset` or `Quarantined`), never a retry. The decision is made by `ArchCaps`
 (exact gfx1100; gfx1201 and gfx1151 never enable it) and the single switch `HIPFIRE_INKLING2_OWNED_DECODE=0`
 turns the owned default and its registry off together, leaving the retained PM4 route with no registry. The
+default is on, but the owned program attaches only where the live stack matches the signed G4 table's probe
+identity (card instance, driver, firmware, ROCm); any other stack declines load-wide to the retained PM4/Redline
+route, which gives correct output without the owned-program speedup. Portable admission, so that the program
+attaches on stacks beyond the probed one, is in progress. The
 program's receipt corpus resolves from the lab-named directory, the one beside the installed kernel pack, then the
 per-user `<cache root>/railgun-corpus/inkling2-owned-decode-{f16,q8}-gfx1100`; with none, the first owned attempt
 (after the retained-PM4 warm token has warmed the hot cache) builds the per-user one once with the shipped

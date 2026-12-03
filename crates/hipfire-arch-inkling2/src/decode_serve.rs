@@ -61,6 +61,11 @@
 //! allocation registry ([`owned_registry_prelude`]) the admission rests on; with it set to `0` the load takes
 //! the retained PM4 route with no registry.
 //!
+//! The default is on, but the owned program attaches only when the live stack matches the signed G4 table's
+//! probe identity (card instance, driver, firmware, ROCm); any other stack declines load-wide to the retained
+//! PM4/Redline route, which gives correct output without the owned-program speedup. Portable admission is in
+//! progress.
+//!
 //! The program's receipt corpus resolves explicit (lab) -> installed pack -> per-user directory
 //! ([`crate::owned_program::resolve_corpus`]). With none, the first owned attempt (after the retained-PM4 warm
 //! token has warmed the hot cache) builds the per-user one by running the shipped `railgun-jit-corpus
