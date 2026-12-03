@@ -3686,7 +3686,10 @@ fn bench_decode(a: &Args) -> Result<(), String> {
                 .into(),
         );
     }
-    if (pm4 || serve) && !hipfire_arch_inkling2::decode_replay::pm4_dev_opt_in(&gpu) {
+    // `serve` on exact gfx1151 is the served wrapper's owned program (default) or its eager step with the
+    // PM mix bound (kill switch): no PM4 there.
+    let serve_halo = serve && gpu.arch_caps.is_gfx1151();
+    if (pm4 || serve) && !serve_halo && !hipfire_arch_inkling2::decode_replay::pm4_dev_opt_in(&gpu) {
         return Err(
             "bench-decode --body pm4|serve is a dev opt-in: run with HIPFIRE_REPLAY_BACKEND=redline HIPFIRE_REPLAY_TRANSPORT=pm4 on gfx1201 or gfx1100"
                 .into(),
@@ -3841,7 +3844,7 @@ fn bench_decode(a: &Args) -> Result<(), String> {
                 "bench-decode: rep {r} generated ids or logits differ from the warm-up's"
             ));
         }
-        if (graph || pm4 || serve) && routes != [steps as u32, 0, 0] {
+        if (graph || pm4 || serve) && !serve_halo && routes != [steps as u32, 0, 0] {
             return Err(format!(
                 "bench-decode: graph/pm4 rep {r} was not all replay (replay/record/eager = {routes:?}): the run left its one-bucket envelope"
             ));
