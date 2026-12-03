@@ -3009,6 +3009,18 @@ fn qwen4_lone_request_takes_lane_for(msg: &serde_json::Value, m: &LoadedModel) -
         })
 }
 
+/// An eligible sampled AR request cannot import its sampler from a singleton.
+pub(crate) fn qwen4_sampled_ar_lone_lane(
+    caps: &rdna_compute::arch_caps::ArchCaps,
+    m: &LoadedModel,
+) -> bool {
+    caps.is_gfx1151()
+        && m.speculator.is_none()
+        && m.qwen4().is_some_and(|b| {
+            b.lane_topology() == "single" && b.lanes().is_some_and(|s| s.sampled())
+        })
+}
+
 /// The route whose staged lanes the engine's N-request scheduler serves on
 /// this load (G12): the load's AR route, when the model staged engine lanes
 /// (Qwen4 single-card lanes; Gemma 4 lanes, staged only on the engine loop)
@@ -3308,14 +3320,13 @@ pub fn vmm_loaded_ack(
 /// Daemon: batch admission for a staged scheduler. On the VMM route
 /// (`vmm_route`) only when another batched generate is already waiting — a
 /// lonely request keeps the unchanged singleton route (exact singleton
-/// arithmetic/spec) — except on a Qwen4 EP/PP lane store, where a running
-/// singleton can never be promoted into a lane (`qwen4_lone_request_takes_lane`),
-/// and for a Flash-Next `min_tokens` request on any topology
-/// (`qwen4_lone_lane_for_request`): there the lone request enters the lane
-/// driver as a cohort of one and later arrivals join at the next step;
-/// otherwise the fixed-lane predicate.
+/// arithmetic/spec) — except when it must enter a lane to meet later peers:
+/// on an unpromotable Qwen4 topology, for Qwen4 `min_tokens`, for eligible
+/// sampled Qwen4 AR on single gfx1151, or on an engine lane route.
+/// Otherwise use the fixed-lane predicate.
 pub fn batch_request_eligible_for_route(
     vmm_route: bool,
+    caps: &rdna_compute::arch_caps::ArchCaps,
     msg: &serde_json::Value,
     m: &LoadedModel,
     continuous_batch_size: usize,
@@ -3325,6 +3336,8 @@ pub fn batch_request_eligible_for_route(
     if vmm_route {
         is_vmm_batch_request_eligible(msg, m, continuous_batch_size, serve_continuous_batch)
             && (qwen4_lone_request_takes_lane_for(msg, m)
+                || (qwen4_sampled_ar_lone_lane(caps, m)
+                    && resolve_temp_top_p(msg, m.arch_id, m.rec_temperature, m.rec_top_p).0 > 0.0)
                 || inbox.has_pending_batch_generate()
                 || g942_burst_peer(m, inbox))
     } else {

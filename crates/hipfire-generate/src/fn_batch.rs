@@ -46,6 +46,8 @@
 //! driver (`qwen4_lone_request_takes_lane`), where it is a cohort of one and
 //! every later arrival joins at the next step (`lone_arrival_hands_back` keeps
 //! the singleton only for a request whose session cache would be restored).
+//! Eligible sampled AR requests on single gfx1151 also stay in lanes, because
+//! singleton promotion cannot import their sampler.
 //! Sampled requests (neutral penalties; the lane store's `serve.batch_sampled`)
 //! install a `LaneSampling` right after admission: the lane draws on the host
 //! with the AR singleton's sampler and the request seed, and MTP lanes verify
@@ -74,7 +76,7 @@
 use crate::ar::*;
 use crate::batch::{
     drain_qwen_batch_inbox, handoff_started_in_think, is_vmm_batch_request_eligible,
-    qwen4_lone_request_takes_lane, Qwen4PromotedRequest,
+    qwen4_lone_request_takes_lane, qwen4_sampled_ar_lone_lane, Qwen4PromotedRequest,
 };
 use crate::common::{emit_committed_event, fit_max_tokens_if};
 use hipfire_arch_qwen4::bundle::{Qwen4Bundle, Qwen4PpLaneExecutor};
@@ -117,13 +119,16 @@ const ROUTE: GenerationRoute = GenerationRoute::Qwen4Ar;
 ///   stays a lane (a cohort of one; peers join at the next step) — except when
 ///   the singleton route would restore session state (`session_reuse`), which
 ///   lanes (cold state, no session cache) cannot.
+/// - Sampled AR on single gfx1151 (`keep_sampled_ar`): do not hand back.
+///   A running singleton could not join peers that arrive later.
 pub(crate) fn lone_arrival_hands_back(
     lone: bool,
     lone_lane: bool,
     initial: bool,
+    keep_sampled_ar: bool,
     session_reuse: impl FnOnce() -> bool,
 ) -> bool {
-    lone && if lone_lane { session_reuse() } else { !initial }
+    lone && !keep_sampled_ar && if lone_lane { session_reuse() } else { !initial }
 }
 
 static NEXT_EPOCH: AtomicU64 = AtomicU64::new(1);
@@ -862,6 +867,7 @@ fn page_budget_gate(
     controls: &[Option<LaneCtl>],
     initial: &HashSet<AttemptKey>,
     requeued: &RequeueBook,
+    sampled_ar_lone_lane: bool,
     wait: &mut Option<PageWait>,
 ) -> Result<PageGate, String> {
     let Some(key) = sched.assignable_front().cloned() else {
@@ -894,6 +900,7 @@ fn page_budget_gate(
         lone,
         takes_lane,
         initial.contains(&key) || requeued.started.contains(&key),
+        sampled_ar_lone_lane && req.sampling.temp > 0.0,
         || {
             rendered.as_ref().is_ok_and(|(prompt, _)| {
                 crate::qwen::plan_qwen4_session(m, prompt, SessionRoute::Ar) > 0
@@ -1772,6 +1779,7 @@ pub fn drive_qwen4_lane_batch(
     // Requests a failed step put back in line (see `lane_step_failed`).
     let mut requeue = RequeueBook::default();
     let batch_size = sched.max_batch;
+    let sampled_ar_lone_lane = qwen4_sampled_ar_lone_lane(&gpu.arch_caps, m);
     // Requests already queued at entry; the promoted lane never passes the
     // inbox, so it is never handed back to the singleton.
     let initial: HashSet<_> = sched.inbox.iter().cloned().collect();
@@ -1891,8 +1899,8 @@ pub fn drive_qwen4_lane_batch(
             )?;
             // Burst coalescing: a tick that already holds a burst (two or more queued requests
             // whose front can take a free lane now), or a lone fresh request where it stays a
-            // lane (EP / PP lanes: `coalesce_arms`), waits while arrivals keep coming (each at
-            // most `gap` after the last, the whole wait capped at `ADMIT_COALESCE_GAPS` gaps,
+            // lane, waits while arrivals keep coming (each at most `gap` after the last,
+            // the whole wait capped at `ADMIT_COALESCE_GAPS` gaps,
             // and only while a free lane is left for one more), so a burst's stragglers
             // prefill in the SAME wave instead of one wave later. A lone request waits one gap
             // at most (a gap with no arrival ends the wait); a queue behind a full lane set and
@@ -1900,6 +1908,12 @@ pub fn drive_qwen4_lane_batch(
             if let Some(gap) = admit_coalesce_gap().filter(|_| barrier.is_none()) {
                 if coalesce_arms(sched.inbox.len(), page_wait.is_some(), || {
                     qwen4_lone_request_takes_lane(m)
+                        || (sampled_ar_lone_lane
+                            && sched
+                                .inbox
+                                .front()
+                                .and_then(|key| sched.pending.get(key))
+                                .is_some_and(|req| req.sampling.temp > 0.0))
                 }) && sched.assignable_front().is_some()
                 {
                     let started = Instant::now();
@@ -1942,6 +1956,7 @@ pub fn drive_qwen4_lane_batch(
                     &controls,
                     &initial,
                     &requeue,
+                    sampled_ar_lone_lane,
                     &mut page_wait,
                 )? {
                     PageGate::Wait => break,
@@ -1968,6 +1983,7 @@ pub fn drive_qwen4_lane_batch(
                     lone,
                     qwen4_lone_request_takes_lane(m),
                     initial.contains(&key) || requeue.started.contains(&key),
+                    sampled_ar_lone_lane && req.sampling.temp > 0.0,
                     || {
                         let rendered = probed.take().unwrap_or_else(|| render_request(m, &req));
                         let reusable = rendered.as_ref().is_ok_and(|(prompt, _)| {
@@ -3078,18 +3094,29 @@ mod tests {
             (false, true, false),
         ] {
             assert_eq!(
-                lone_arrival_hands_back(lone, false, initial, || panic!("single never probes")),
+                lone_arrival_hands_back(lone, false, initial, false, || panic!(
+                    "single never probes"
+                )),
                 want
             );
         }
+        assert!(!lone_arrival_hands_back(true, false, false, true, || {
+            panic!("sampled AR never probes the singleton")
+        }));
         // EP/PP: a lone request stays a lane, entry cohort or not, unless the
         // singleton would restore a session; with peers it never probes.
         for initial in [false, true] {
-            assert!(!lone_arrival_hands_back(true, true, initial, || false));
-            assert!(lone_arrival_hands_back(true, true, initial, || true));
-            assert!(!lone_arrival_hands_back(false, true, initial, || {
-                panic!("peers present: no probe")
+            assert!(!lone_arrival_hands_back(true, true, initial, false, || {
+                false
             }));
+            assert!(lone_arrival_hands_back(true, true, initial, false, || true));
+            assert!(!lone_arrival_hands_back(
+                false,
+                true,
+                initial,
+                false,
+                || { panic!("peers present: no probe") }
+            ));
         }
     }
 
@@ -3131,7 +3158,7 @@ mod tests {
             );
             if !armed {
                 assert!(
-                    lone_arrival_hands_back(true, lone_lane, false, || panic!("no probe")),
+                    lone_arrival_hands_back(true, lone_lane, false, false, || panic!("no probe")),
                     "{topology} speculator={speculator}: a lone arrival without a wait takes the singleton route"
                 );
             }
@@ -3296,6 +3323,7 @@ mod tests {
                         lone,
                         lone_lane,
                         initial.contains(&key),
+                        false,
                         || false
                     ),
                     "request {i} must not go back to a singleton"

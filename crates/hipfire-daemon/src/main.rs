@@ -4205,6 +4205,7 @@ fn main() {
                     {
                         hipfire_generate::batch::batch_request_eligible_for_route(
                             vmm_route,
+                            &gpu.arch_caps,
                             &msg,
                             m,
                             continuous_batch_size,
