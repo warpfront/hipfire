@@ -173,6 +173,8 @@ fn projection_for(
     let (kind, axis) = match &entry.policy {
         ShardPolicy::ColumnShard { axis } => (WeightProjectionKind::ColumnShard, Some(*axis)),
         ShardPolicy::RowShard { axis } => (WeightProjectionKind::RowShard, Some(*axis)),
+        ShardPolicy::ColumnSlices(_) => (WeightProjectionKind::ColumnShard, Some(0)),
+        ShardPolicy::RowSlices(_) => (WeightProjectionKind::RowShard, Some(1)),
         ShardPolicy::FusedQkv { .. } => (WeightProjectionKind::FusedQkv, None),
         ShardPolicy::HeadSharded { .. } => (WeightProjectionKind::HeadSharded, None),
         ShardPolicy::VocabShard { axis } => (WeightProjectionKind::VocabShard, Some(*axis)),
@@ -1930,6 +1932,15 @@ fn validate_fulfillment_manifest(
 ) -> Result<(), String> {
     let mut logical = Cow::Borrowed(weights);
     for entry in weights {
+        if matches!(
+            entry.policy,
+            ShardPolicy::ColumnSlices(_) | ShardPolicy::RowSlices(_)
+        ) {
+            return Err(format!(
+                "{}: explicit TP slices require a rank loader",
+                entry.name
+            ));
+        }
         if let ShardPolicy::Tied { source } = &entry.policy {
             if !logical
                 .iter()

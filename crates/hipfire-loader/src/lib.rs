@@ -6333,8 +6333,8 @@ enum DenseTpRoute {
     /// The default: the generic mesh executor wherever it admits the load,
     /// else the hand route ([`resolve_dense_tp_route`]).
     Auto,
-    /// The hand dense-TP forward (`load_model_tp_qwen35_dense`): the rollback,
-    /// and the only route for uneven TP3/TP5 splits and dense-TP MTP.
+    /// The reference route for dense TP, required for MTP and the automatic
+    /// choice for uneven layouts until physical parity and performance pass.
     Hand,
     /// The generic mesh executor (`load_model_tp_qwen35_mesh`), forced: a
     /// load it does not admit fails instead of falling back.
@@ -6355,9 +6355,8 @@ fn parse_dense_tp_route(value: Option<&str>) -> Result<DenseTpRoute, String> {
     }
 }
 
-/// `Auto` takes the mesh route unless the load needs what only the hand route
-/// has: an uneven head/FFN split (TP3/TP5 on the 27B) or dense-TP MTP
-/// (`speculation.mtp = on`). Logs the fallback reason. `Hand`/`Mesh` pass through.
+/// `Auto` keeps the hand route for MTP and uneven layouts. Forced `Mesh`
+/// admits uneven layouts for comparison without a product cutover.
 fn resolve_dense_tp_route(
     route: DenseTpRoute,
     config: &qwen35::Qwen35Config,
@@ -6370,9 +6369,11 @@ fn resolve_dense_tp_route(
     let reason = if mtp {
         Some("MTP requested (the mesh route has no MTP verify)".to_string())
     } else {
-        qwen35::mesh_tp::tp_rank_layouts(config, tp)
-            .err()
-            .map(|e| format!("uneven split: {e}"))
+        match qwen35::mesh_tp::tp_rank_layouts(config, tp) {
+            Ok(layouts) if qwen35::mesh_tp::tp_layouts_are_even(config, &layouts) => None,
+            Ok(_) => Some("uneven layout (use route=mesh to compare)".into()),
+            Err(error) => Some(error),
+        }
     };
     match reason {
         Some(reason) => {
@@ -6468,8 +6469,7 @@ impl Drop for Qwen35MeshTpStaging {
 /// (`HIPFIRE_DENSE_TP_ROUTE=mesh`): the same signature and preamble as
 /// [`load_model_tp_qwen35_dense`], then `Qwen35TpRank`s provisioned with the
 /// executor's byte-qualified reduction transport. AR decode and chunked
-/// prefill only: MTP, uneven layouts and non-legacy KV backends are refused
-/// before any GPU allocation.
+/// prefill only. MTP is refused before any GPU allocation.
 #[allow(clippy::too_many_arguments)]
 fn load_model_tp_qwen35_mesh(
     path: &str,
