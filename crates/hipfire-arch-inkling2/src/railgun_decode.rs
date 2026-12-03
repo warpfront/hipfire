@@ -501,7 +501,8 @@ pub fn weight_inventory(
     for t in cross_pass {
         b.tensor(t);
     }
-    // The full-attention tau table is uploaded with the weights (it can be a slab view) and is read-only.
+    // The full-attention tau table is read-only and an allocation of its own (`gpu::upload_tau_table`, never a
+    // slab view: the program names a resource by its probed allocation).
     b.opt(&state.tau_table);
     b.inv
 }

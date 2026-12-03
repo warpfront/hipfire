@@ -2558,4 +2558,64 @@ pub(crate) mod tests {
             .add_conditional(c(2..4, CondLowering::CpSkip))
             .is_err());
     }
+
+    /// The mixed-profile digest names a read-only operand by the allocation it points into (an ordinal in
+    /// order of first appearance), never by its extent or base: the Inkling-2 decode program's τ table is
+    /// this operand (null at or below the floor, a read effect of the full-attention nodes above it), and the
+    /// digest followed the KV capacity only through where the table sat (its own allocation or a view in a
+    /// weight slab it shared with other weights), never through its length.
+    #[test]
+    fn the_profile_digest_follows_the_allocation_of_a_readonly_operand_not_its_extent() {
+        use crate::g4::mixed_profile_digest;
+        use crate::plan::{plan, CacheTable, RowPolicy};
+        use MemClass::*;
+        let head = 0x7500_0000u64;
+        let program = |table: Option<(u64, u64)>| {
+            let mut launches = Vec::new();
+            for k in 0..3u64 {
+                let act = 0x7000_0000 + (k << 24);
+                let mut pointers = vec![(0u32, act)];
+                if let Some((base, _)) = table {
+                    pointers.push((8, base));
+                }
+                let mut l = launch(
+                    &pointers,
+                    16,
+                    vec![ptr(0, &[VmemLoad, VmemStore]), ptr(8, &[SmemLoad])],
+                );
+                if let Some((base, bytes)) = table {
+                    for (offset, a) in &mut l.allocations {
+                        if *offset == 8 {
+                            *a = Ok(Binding { base, bytes });
+                        }
+                    }
+                }
+                launches.push(l);
+            }
+            // The head reads weights that live where the table may also live.
+            launches.push(launch(
+                &[(0, head), (8, 0x7600_0000)],
+                16,
+                vec![ptr(0, &[VmemLoad]), ptr(8, &[VmemStore])],
+            ));
+            author("gfx1201", &launches)
+        };
+        let digest = |p: &KernelProgram| {
+            let bare = CacheTable::for_arch("gfx1201").unwrap();
+            mixed_profile_digest(p, &plan(p, &bare, RowPolicy::TierD)).unwrap()
+        };
+        let null = program(None);
+        let own_small = program(Some((0x9000_0000, 0x1000)));
+        let own_large = program(Some((0xa123_0000, 0x40_0000)));
+        let in_head_allocation = program(Some((head, 0x10000)));
+        // A table of its own is one more resource; a view in the head's allocation is none.
+        assert_eq!(own_small.resources.len(), null.resources.len() + 1);
+        assert_eq!(in_head_allocation.resources.len(), null.resources.len());
+        // Its length and its base are per-load facts the digest excludes ...
+        assert_eq!(digest(&own_small), digest(&own_large));
+        // ... while whether it is there, and which allocation it names, are shape.
+        assert_ne!(digest(&null), digest(&own_small));
+        assert_ne!(digest(&own_small), digest(&in_head_allocation));
+        assert_ne!(digest(&null), digest(&in_head_allocation));
+    }
 }

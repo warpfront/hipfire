@@ -18,10 +18,16 @@
 #   b3-inventory.sh report  <dir>            markdown of the rows and of the distinct digests
 #   b3-inventory.sh list    <dir> <record-sha256>   the `(digest, record)` entries a pin commit adds
 #   b3-inventory.sh check   <record.md> <g4.rs>     the compiled list equals the record (see below)
+#   b3-inventory.sh classes <dir>           per (mode, cap class, split caps) the distinct digests across caps; exit 1 when a
+#                                           class holds more than one digest (the digest follows the cap beyond its class)
 #
 # `capture` needs the GPU: run it under whatever admits the card (the fabric wrapper in the lane); it launches
 # every process itself, each with its own HOME, HIPFIRE_HOME and kernel cache, deleted after the process. The
 # test binary needs the corpus tool `railgun-jit-corpus` beside it. Nothing is timed and no packet is submitted.
+# `B3_DETAIL=1` makes every row carry the per-node and per-boundary components the digest covers (the diff of two
+# digests by component). `B3_EXTRA_ENV="VAR=value ..."` adds environment variables to every captured process
+# (the script clears every other HIPFIRE_* variable; example: HIPFIRE_INK_PF_DN_V2=0, which keeps the v1 SiTU
+# down producer in the warm prefill so that the module the receipt corpus resolves is in the hot cache).
 #
 # What `compare` requires (each failure names the cell and exits 1):
 #  - for each (mode, cap) at least --procs fresh-process files, each with the three rounds `first`,
@@ -91,7 +97,7 @@ capture() {
           HIPFIRE_REPLAY_BACKEND=redline HIPFIRE_REPLAY_TRANSPORT=pm4 \
           HIPFIRE_LAB_INKLING2_OWNED_GFX1201=1 HIPFIRE_LAB_INKLING2_ROUTE_ROW_FUSED=$fu \
           INKLING2_MQ4="$ART" INKLING2_KV=q8 B3_CAP="$cap" B3_PROC="$p" B3_HEAD="$HEAD" \
-          B3_OUT="$OUT/b3-$tag.json" B3_DETAIL="${B3_DETAIL:-0}" \
+          B3_OUT="$OUT/b3-$tag.json" B3_DETAIL="${B3_DETAIL:-0}" ${B3_EXTRA_ENV:-} \
           "$BIN" --ignored --nocapture --test-threads=1 --exact b3_inventory_capture \
           > "$OUT/b3-$tag.out" 2> "$OUT/b3-$tag.err"
         rc=$?
@@ -255,6 +261,31 @@ check() {
   return $rc
 }
 
+# ------------------------------------------------------------------------------------------------ classes
+# The cap class of a load (`hipfire_arch_inkling2::gpu::owned_cap_class`): `above-floor` when the load has a tau table,
+# i.e. `cap > log_floor`, else `at-or-below-floor`. FLOOR is `log_scaling_n_floor` of the model (8192 for
+# Inkling-2-Mini, the same constant the cut rule above stops at).
+FLOOR=8192
+
+# Per (mode, cap class, per-visit split caps): the distinct digests over every cap of the inventory. One digest per
+# group is the cap-independence of the program digest within a class; two caps of one class with two digests is
+# the digest following the cap (exit 1). Reads <dir>/inventory.json (compare first).
+classes() {
+  local f="$1/inventory.json"
+  [ -f "$f" ] || die "no $f (run compare first)"
+  jq -r --argjson floor "$FLOOR" '
+    .rows | map(. + {cls: (if .cap > $floor then "above-floor" else "at-or-below-floor" end), sc: (.split_cap | tostring)})
+    | group_by([.mode, .cls, .sc])
+    | map({mode: .[0].mode, cls: .[0].cls, sc: .[0].sc, digests: (map(.digest) | unique), caps: (map(.cap) | unique)})
+    | .[] | "\(.mode) \(.cls) split_cap \(.sc) caps \(.caps | map(tostring) | join(",")) digests \(.digests | length) \(.digests | join(","))"' "$f"
+  local n
+  n=$(jq -r --argjson floor "$FLOOR" '
+    .rows | map(. + {cls: (if .cap > $floor then "above-floor" else "at-or-below-floor" end), sc: (.split_cap | tostring)})
+    | group_by([.mode, .cls, .sc]) | map(select((map(.digest) | unique | length) != 1)) | length' "$f")
+  if [ "$n" != 0 ]; then echo "FAIL $n group(s) hold more than one digest"; return 1; fi
+  echo "ok: every (mode, cap class, split caps) group holds one digest"
+}
+
 # ------------------------------------------------------------------------------------------------ main
 cmd=${1:-}; [ $# -gt 0 ] && shift
 case $cmd in
@@ -263,12 +294,15 @@ case $cmd in
   report) opts "$@"; [ ${#POS[@]} -eq 1 ] || die "report <dir>"; report "${POS[0]}" ;;
   list) opts "$@"; [ ${#POS[@]} -eq 2 ] || die "list <dir> <record-sha256>"; list "${POS[0]}" "${POS[1]}" ;;
   check) opts "$@"; [ ${#POS[@]} -eq 2 ] || die "check <record.md> <g4.rs>"; check "${POS[0]}" "${POS[1]}" ;;
+  classes) opts "$@"; [ ${#POS[@]} -eq 1 ] || die "classes <dir>"; classes "${POS[0]}" ;;
   run)
     opts "$@"
     capture; rc_cap=$?
     compare "$OUT"; rc_cmp=$?
     report "$OUT" > "$OUT/report.md"
-    echo "capture rc=$rc_cap compare rc=$rc_cmp; report in $OUT/report.md"
-    [ $rc_cap -eq 0 ] && [ $rc_cmp -eq 0 ] ;;
-  *) sed -n '5,23p' "$0"; exit 2 ;;
+    rc_cls=0
+    if [ $rc_cmp -eq 0 ]; then classes "$OUT" | tee "$OUT/classes.txt"; rc_cls=${PIPESTATUS[0]}; fi
+    echo "capture rc=$rc_cap compare rc=$rc_cmp classes rc=$rc_cls; report in $OUT/report.md"
+    [ $rc_cap -eq 0 ] && [ $rc_cmp -eq 0 ] && [ $rc_cls -eq 0 ] ;;
+  *) sed -n '5,25p' "$0"; exit 2 ;;
 esac

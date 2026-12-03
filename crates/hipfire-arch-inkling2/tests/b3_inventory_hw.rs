@@ -37,7 +37,7 @@ use hipfire_arch_inkling2::decode_replay::pm4_dev_opt_in;
 use hipfire_arch_inkling2::decode_serve::{
     install_owned_policy, owned_glue::capture_gfx1201_profiles, owned_registry_prelude, owned_stats,
 };
-use hipfire_arch_inkling2::gpu::upload;
+use hipfire_arch_inkling2::gpu::{owned_cap_class, upload, OwnedCapClass};
 use hipfire_arch_inkling2::weights::Inkling2Weights;
 use hipfire_arch_inkling2::{
     ensure_decode_arena, forward_decode_gpu, forward_plain_ar_gpu, forward_prefill_gpu,
@@ -98,6 +98,25 @@ fn load(gpu: &mut Gpu, max_seq: usize, codec: Inkling2KvCodec) -> Inkling2Bundle
         gpu_weights: Some(gw),
         gpu_state: Some(gs),
     }
+}
+
+/// The cap class of the load ([`owned_cap_class`]) and what the class promises: the τ table exists exactly when
+/// the class is above the floor, and it is an allocation of its own (never a slab view), so the program never
+/// names a weight slab for it.
+fn class_of(b: &Inkling2Bundle) -> OwnedCapClass {
+    let gs = b.gpu_state.as_ref().expect("state");
+    let class = owned_cap_class(gs.max_seq, b.config.log_floor);
+    assert_eq!(
+        gs.tau_table.is_some(),
+        class == OwnedCapClass::AboveFloor,
+        "tau table presence follows the cap class (max_seq {}, floor {})",
+        gs.max_seq,
+        b.config.log_floor
+    );
+    if let Some(t) = &gs.tau_table {
+        assert!(!t.buf.is_slab_view(), "the tau table is a weight-slab view");
+    }
+    class
 }
 
 /// The load's warm path: the serving state released, the session reset, the arena present, and ONE served token
@@ -179,6 +198,7 @@ fn witness(
 }
 
 fn round(name: &str, b: &mut Inkling2Bundle, gpu: &mut Gpu) -> (Value, usize) {
+    class_of(b);
     warm(b, gpu);
     let k0 = b.gpu_state.as_ref().expect("state").k_cache[0][0]
         .buf
@@ -284,11 +304,13 @@ fn b3_inventory_capture() {
     rounds.push(r);
     bad += n;
 
+    let class = class_of(&b);
     let doc = json!({
         "schema": "b3-inventory-v1",
         "mode": if fused { "fused" } else { "split" },
         "codec": format!("{codec:?}").to_lowercase(),
         "cap": cap,
+        "cap_class": class.name(),
         "proc": proc_no,
         "head": std::env::var("B3_HEAD").unwrap_or_else(|_| "unknown".into()),
         "rounds": rounds,

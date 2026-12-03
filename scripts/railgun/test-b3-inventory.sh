@@ -167,6 +167,31 @@ E
 out=$($B3 check $T/record2.md $T/g4c.rs); rc=$?
 [ $rc = 1 ] && echo "$out" | grep -q "not compiled" && ok "check: a pin of another record's sha256 is refused" || { no "check other sha (rc $rc)"; echo "$out"; }
 
+# 10. classes: within a cap class (at-or-below the 8192 floor / above it) the digest is one per (mode, split caps);
+# the two classes may differ from each other, and a cap whose digest differs from its class is named.
+above='.rounds[].rows[] |= (.digest = ("e" + .digest[1:]) | if .witness_digest != null then .witness_digest = .digest else . end | if .smoke_order_digest != null then .smoke_order_digest = .digest else . end)'
+classes_fixture() { # dir
+  local d=$1 cap
+  rm -rf "$d"; mkdir -p "$d"
+  for cap in 2053 4100; do mk split $cap 1 > "$d/b3-split-c$cap-p1.json"; done
+  for cap in 8200 32768; do mk split $cap 1 "$above" > "$d/b3-split-c$cap-p1.json"; done
+}
+classes_fixture $T/cls
+out=$($B3 compare $T/cls --caps 2053,4100,8200,32768 --modes split --procs 1); rc=$?
+[ $rc = 0 ] && ok "classes fixture: compare passes" || { no "classes fixture compare (rc $rc)"; echo "$out"; }
+out=$($B3 classes $T/cls); rc=$?
+[ $rc = 0 ] && echo "$out" | grep -q "split above-floor split_cap .* caps 8200,32768 digests 1 " \
+  && echo "$out" | grep -q "split at-or-below-floor split_cap .* caps 2053,4100 digests 1 " \
+  && ok "classes: one digest per (mode, cap class, split caps); the classes differ from each other" || { no "classes (rc $rc)"; echo "$out"; }
+# the digest follows the cap inside one class (one row of cap 32768 differs, consistently in every round and process)
+mk split 32768 1 "$above | .rounds[].rows[1] |= (.digest = (\"c\" * 64) | if .witness_digest != null then .witness_digest = .digest else . end)" > $T/cls/b3-split-c32768-p1.json
+$B3 compare $T/cls --caps 2053,4100,8200,32768 --modes split --procs 1 > /dev/null
+out=$($B3 classes $T/cls); rc=$?
+[ $rc = 1 ] && echo "$out" | grep -q "FAIL 1 group(s) hold more than one digest" && echo "$out" | grep -q "caps 8200,32768 digests 2 " \
+  && ok "classes: a cap whose digest differs from its class is refused" || { no "classes divergence (rc $rc)"; echo "$out"; }
+out=$($B3 classes $T/nonexistent 2>&1); rc=$?
+[ $rc = 2 ] && ok "classes refuses a directory with no inventory.json" || { no "classes without inventory (rc $rc)"; echo "$out"; }
+
 rm -rf "$T"
 echo "failures: $fails"
 [ $fails = 0 ]

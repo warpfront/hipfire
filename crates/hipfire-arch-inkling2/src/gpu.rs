@@ -1430,9 +1430,11 @@ pub struct Inkling2GpuState {
     pub fa2_oacc: GpuTensor,
     /// Read-only full-attention τ table of this load: `[max_seq - log_floor]`
     /// F32, entry `i` = [`Inkling2Config::full_attention_tau`]`(log_floor + i)`.
-    /// `None` when every position sits below the floor (no non-unit row).
-    /// Built once at load, never re-uploaded per step; recorded decode tapes
-    /// bind its address (released before it).
+    /// `None` when every position sits below the floor (no non-unit row;
+    /// [`OwnedCapClass::AtOrBelowFloor`]). An exact-size allocation of its own,
+    /// never a weight-slab view ([`upload_tau_table`]). Built once at load,
+    /// never re-uploaded per step; recorded decode tapes bind its address
+    /// (released before it).
     pub tau_table: Option<GpuTensor>,
     /// `log_floor` of [`Self::tau_table`].
     pub tau_floor: u32,
@@ -1506,6 +1508,66 @@ fn device_alloc_bytes(bytes: u64) -> u64 {
     } else {
         bytes
     }
+}
+
+/// The two shapes of the decode program a load builds, by KV capacity. Every other fact the capacity carries
+/// (the plane extents, the τ table length, the ring row counts, the FA2 grid width) is a kernel argument or a
+/// binding size, none of which the mixed-profile digest (`railgun::g4::mixed_profile_digest`) covers, so the
+/// program digest of a bucket depends on the capacity through this class alone (census:
+/// `receipts/g4mixed/capdigest`). The class is a pure function of `(max_seq, log_floor)` and is closed: every
+/// `max_seq` of a load (`1..=INKLING2_NATIVE_CONTEXT`) has exactly one.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub enum OwnedCapClass {
+    /// `max_seq <= log_floor`: no position has a non-unit τ, the load has no τ table, and the fused attention
+    /// producers of the full visits take a null τ operand (no effect on it in the program).
+    AtOrBelowFloor,
+    /// `max_seq > log_floor`: the load has a τ table (an allocation of its own, [`upload_tau_table`]) that every
+    /// full-attention producer reads: one more read-only resource and one more read effect on each of the 8
+    /// full-attention nodes.
+    AboveFloor,
+}
+
+impl OwnedCapClass {
+    /// Stable name (the census and the inventory tool print it).
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::AtOrBelowFloor => "at-or-below-floor",
+            Self::AboveFloor => "above-floor",
+        }
+    }
+}
+
+/// The [`OwnedCapClass`] of a load of `max_seq` rows on a model whose τ floor is `log_floor`
+/// ([`Inkling2Config::log_floor`]). The τ table exists exactly when this is [`OwnedCapClass::AboveFloor`].
+pub const fn owned_cap_class(max_seq: usize, log_floor: usize) -> OwnedCapClass {
+    if max_seq > log_floor {
+        OwnedCapClass::AboveFloor
+    } else {
+        OwnedCapClass::AtOrBelowFloor
+    }
+}
+
+/// Upload the full-attention τ table as an allocation of its own: an exact-size device allocation, never a
+/// weight-slab view. The owned decode program identifies a resource by its probed allocation, so a view names
+/// the weight slab it was packed into: a table of `4 * (max_seq - log_floor)` bytes went to a slab chosen by
+/// its size (a few bytes, caps just above the floor: the last slab, which also holds the head weights, so the
+/// τ operand and the head's reads were one resource; 96 KiB at cap 32,768: the slab of an earlier layer), and
+/// the program digest followed the capacity through that packing. An allocation of its own is one resource
+/// of its own at every capacity.
+fn upload_tau_table(gpu: &mut Gpu, vals: &[f32]) -> Result<GpuTensor, String> {
+    let t = gpu
+        .alloc_tensor_exact(&[vals.len()], DType::F32)
+        .map_err(|e| format!("{e:?}"))?;
+    if t.buf.is_slab_view() {
+        let _ = gpu.free_tensor(t);
+        return Err("the tau table allocation is a weight-slab view".into());
+    }
+    let bytes: Vec<u8> = vals.iter().flat_map(|v| v.to_ne_bytes()).collect();
+    if let Err(e) = gpu.hip.memcpy_htod(&t.buf, &bytes) {
+        let _ = gpu.free_tensor(t);
+        return Err(format!("{e:?}"));
+    }
+    Ok(t)
 }
 
 /// Device bytes of the per-visit state at `max_seq`: K+V of every visit
@@ -1844,17 +1906,17 @@ impl Inkling2GpuState {
                 return Err(format!("inkling2: invalid log_floor {}", cfg.log_floor));
             }
         };
-        let tau_table = if max_seq > cfg.log_floor {
+        let tau_table = if owned_cap_class(max_seq, cfg.log_floor) == OwnedCapClass::AboveFloor {
             let vals: Vec<f32> = (cfg.log_floor..max_seq)
                 .map(|p| cfg.full_attention_tau(p))
                 .collect();
-            match gpu.upload_f32(&vals, &[vals.len()]) {
+            match upload_tau_table(gpu, &vals) {
                 Ok(t) => Some(t),
                 Err(e) => {
                     let _ = gpu.free_tensor(fa2_lse);
                     let _ = gpu.free_tensor(fa2_oacc);
                     free_partial(&mut k_cache, &mut v_cache, &mut conv, gpu);
-                    return Err(format!("inkling2: tau table upload: {e:?}"));
+                    return Err(format!("inkling2: tau table upload: {e}"));
                 }
             }
         } else {
@@ -3117,6 +3179,55 @@ mod tests {
         let q8 = kv_state_bytes(&cfg, 32768, Inkling2KvCodec::Q8);
         let f16 = kv_state_bytes(&cfg, 32768, Inkling2KvCodec::F16);
         assert!(q8 < f16, "{q8} < {f16}");
+    }
+
+    /// The cap class is the τ-floor predicate: a total pure function whose boundary is `log_floor` (the τ table
+    /// exists exactly above it, which is also where `kv_state_bytes` starts to charge it), and the classes are
+    /// the whole range of a load.
+    #[test]
+    fn the_owned_cap_class_is_the_tau_floor_predicate() {
+        use OwnedCapClass::{AboveFloor, AtOrBelowFloor};
+        let cfg = Inkling2Config::from_metadata_json(crate::TEST_METADATA).unwrap();
+        let floor = cfg.log_floor;
+        assert_eq!(floor, 8192, "Inkling-2-Mini");
+        // The caps of the inventories and the largest one the card admits at Q8 (532,480), the default load (4,096),
+        // the native context.
+        for (max_seq, want) in [
+            (1usize, AtOrBelowFloor),
+            (128, AtOrBelowFloor),
+            (2053, AtOrBelowFloor),
+            (4096, AtOrBelowFloor),
+            (4100, AtOrBelowFloor),
+            (8191, AtOrBelowFloor),
+            (8192, AtOrBelowFloor),
+            (8193, AboveFloor),
+            (8200, AboveFloor),
+            (16384, AboveFloor),
+            (32768, AboveFloor),
+            (65536, AboveFloor),
+            (131072, AboveFloor),
+            (262144, AboveFloor),
+            (532_480, AboveFloor),
+            (crate::INKLING2_MAX_CONTEXT, AboveFloor),
+            (crate::INKLING2_NATIVE_CONTEXT, AboveFloor),
+        ] {
+            assert_eq!(owned_cap_class(max_seq, floor), want, "max_seq {max_seq}");
+            // The τ table is charged by `kv_state_bytes` exactly in the class that builds it.
+            let tau_rows = max_seq.saturating_sub(floor);
+            assert_eq!(tau_rows > 0, want == AboveFloor, "max_seq {max_seq}");
+        }
+        // Monotone and total: one switch, at the floor, over the whole load range.
+        let mut prev = AtOrBelowFloor;
+        let mut switches = 0;
+        for max_seq in (1..=crate::INKLING2_NATIVE_CONTEXT).step_by(4097) {
+            let c = owned_cap_class(max_seq, floor);
+            switches += usize::from(c != prev);
+            assert!(c >= prev, "the class never goes back at {max_seq}");
+            prev = c;
+        }
+        assert_eq!((switches, prev), (1, AboveFloor));
+        assert_eq!(AtOrBelowFloor.name(), "at-or-below-floor");
+        assert_eq!(AboveFloor.name(), "above-floor");
     }
 
     #[test]
