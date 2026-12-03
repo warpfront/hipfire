@@ -112,6 +112,8 @@ pub trait Batch {
     /// One window epoch: each `(idx, drafts)` lane verifies at most `drafts`
     /// drafts on its seed; returns each one's committed tokens.
     fn step_windows(&mut self, rows: &[(usize, usize)]) -> Result<Vec<Vec<u32>>, String>;
+    /// Record how many requests hold state when `idx` also holds state.
+    fn note_active_lanes(&mut self, idx: usize, active: usize);
     /// [`Emit::commit_prompt`] of `idx`.
     fn commit_prompt(&mut self, idx: usize);
     /// [`Emit::emit`] of `idx`.
@@ -478,6 +480,11 @@ impl Scheduler {
     /// first tokens go out together, one lane step earlier than run-then-
     /// emit). A token that ends its request never runs.
     fn stream_fresh(&mut self, b: &mut impl Batch, ended: &mut Vec<Ended>) {
+        // A seed can finish its request before the lane epoch counts it.
+        let active = self.active().count();
+        for idx in self.active() {
+            b.note_active_lanes(idx, active);
+        }
         let fresh: Vec<usize> = self
             .lanes()
             .filter(|&idx| self.reqs[idx].as_ref().is_some_and(|req| req.fresh))
@@ -786,6 +793,8 @@ mod tests {
     struct Fake {
         prompts: HashMap<usize, Vec<u32>>,
         budget: usize,
+        one_token: Vec<usize>,
+        lane_peaks: HashMap<usize, usize>,
         eos: u32,
         capacity: usize,
         rows: usize,
@@ -936,6 +945,11 @@ mod tests {
             self.rows
         }
 
+        fn note_active_lanes(&mut self, idx: usize, active: usize) {
+            let peak = self.lane_peaks.entry(idx).or_default();
+            *peak = (*peak).max(active);
+        }
+
         fn row_budget(&mut self) -> usize {
             self.row_budget
         }
@@ -951,7 +965,12 @@ mod tests {
             } else {
                 greedy()
             };
-            let run = RequestRun::new(len, 0, self.budget, sampler, 7 + idx as u32);
+            let budget = if self.one_token.contains(&idx) {
+                1
+            } else {
+                self.budget
+            };
+            let run = RequestRun::new(len, 0, budget, sampler, 7 + idx as u32);
             Ok(if self.spec.contains(&idx) {
                 run.with_drafting(Drafting::new(Box::new(super::super::spec::NoDrafter), None))
             } else {
@@ -1494,6 +1513,32 @@ mod tests {
                 Call::Windows(vec![0, 1, 2, 3])
             ]
         );
+    }
+
+    #[test]
+    fn seed_only_requests_count_peers_without_entering_the_first_window() {
+        let prompts = vec![vec![1, 2], vec![3, 4, 5], vec![6], vec![7, 8]];
+        let mut b = fake(&prompts, 4, 4);
+        b.eos = u32::MAX;
+        b.sampled.clear();
+        b.spec = vec![0, 1, 2, 3];
+        b.windows = true;
+        b.one_token = vec![1, 2];
+        let mut s = Scheduler::new(true);
+        for idx in 0..4 {
+            s.admit(idx);
+        }
+        let ended = s.tick(&mut b);
+        assert_eq!(ended.len(), 2);
+        for (request, idx) in ended.iter().zip([1, 2]) {
+            assert_eq!(request.idx, idx);
+            assert_eq!(request.exit, Exit::Finished(super::super::Finish::Length));
+            assert_eq!(request.generated, 1);
+            assert_eq!(b.lane_peaks.get(&idx), Some(&3));
+        }
+        assert_eq!(b.lane_peaks[&0], 3);
+        assert_eq!(b.lane_peaks[&3], 2);
+        assert!(b.calls.contains(&Call::Windows(vec![0, 3])));
     }
 
     #[test]
