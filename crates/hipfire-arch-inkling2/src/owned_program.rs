@@ -620,7 +620,12 @@ pub fn check_census_route<'a>(
     symbols: impl IntoIterator<Item = &'a str>,
     kv_f16: bool,
 ) -> Result<(), String> {
-    check_census_against(arch, symbols, kv_f16, &approved_census_route(arch, kv_f16, route))
+    check_census_against(
+        arch,
+        symbols,
+        kv_f16,
+        &approved_census_route(arch, kv_f16, route),
+    )
 }
 
 /// [`check_census_for`] against an explicit approved census (the loader-keyed one of
