@@ -11,8 +11,8 @@
 //! other command or load path requires this to have been run.
 //!
 //! The probe is the `g4_probe` binary (`cargo build --release -p railgun
-//! --features g4-probe --example g4_probe`), found via `--probe`,
-//! `HIPFIRE_G4_PROBE`, or next to this executable. It exits 0 (clean),
+//! --features g4-probe --example g4_probe`), found via `--probe` or next to
+//! this executable. It exits 0 (clean),
 //! 3 (veto), 4 (incomplete: no evidence, no memo) or 2 (error).
 
 use std::path::{Path, PathBuf};
@@ -32,7 +32,7 @@ pub(crate) struct QualifyArgs {
     /// Without it the probe needs exactly one visible GPU.
     #[arg(long, value_name = "UID")]
     device: Option<String>,
-    /// The `g4_probe` binary (default: `HIPFIRE_G4_PROBE`, else beside this executable).
+    /// The `g4_probe` binary (default: beside this executable).
     #[arg(long, value_name = "PATH")]
     probe: Option<PathBuf>,
     /// Directory for the probe's receipts (default: `<hipfire_home>/g4-sentinel`).
@@ -50,10 +50,9 @@ fn probe_argv(args: &QualifyArgs) -> Vec<String> {
     v
 }
 
-/// Where the probe binary is: explicit flag, then the env override, then a sibling of `exe`.
-fn probe_path(flag: Option<&Path>, env: Option<&str>, exe: &Path) -> PathBuf {
+/// Where the probe binary is: the explicit flag, else a sibling of `exe`.
+fn probe_path(flag: Option<&Path>, exe: &Path) -> PathBuf {
     flag.map(Path::to_path_buf)
-        .or_else(|| env.filter(|s| !s.is_empty()).map(PathBuf::from))
         .unwrap_or_else(|| exe.with_file_name("g4_probe"))
 }
 
@@ -62,12 +61,11 @@ pub(crate) fn qualify_command(_paths: &Paths, args: QualifyArgs) -> Result<()> {
         bail!("nothing to qualify: pass --g4");
     }
     let exe = std::env::current_exe().context("locating this executable")?;
-    let env = std::env::var("HIPFIRE_G4_PROBE").ok();
-    let probe = probe_path(args.probe.as_deref(), env.as_deref(), &exe);
+    let probe = probe_path(args.probe.as_deref(), &exe);
     if !probe.is_file() {
         bail!(
             "{}: the G4 probe binary is missing (build `cargo build --release -p railgun \
-             --features g4-probe --example g4_probe`, or pass --probe / set HIPFIRE_G4_PROBE)",
+             --features g4-probe --example g4_probe`, or pass --probe)",
             probe.display()
         );
     }
@@ -129,17 +127,9 @@ mod tests {
     }
 
     #[test]
-    fn probe_path_prefers_flag_then_env_then_sibling() {
+    fn probe_path_prefers_the_flag_then_a_sibling() {
         let exe = Path::new("/bin/hipfire");
-        assert_eq!(
-            probe_path(Some(Path::new("/a")), Some("/b"), exe),
-            PathBuf::from("/a")
-        );
-        assert_eq!(probe_path(None, Some("/b"), exe), PathBuf::from("/b"));
-        assert_eq!(
-            probe_path(None, Some(""), exe),
-            PathBuf::from("/bin/g4_probe")
-        );
-        assert_eq!(probe_path(None, None, exe), PathBuf::from("/bin/g4_probe"));
+        assert_eq!(probe_path(Some(Path::new("/a")), exe), PathBuf::from("/a"));
+        assert_eq!(probe_path(None, exe), PathBuf::from("/bin/g4_probe"));
     }
 }
