@@ -619,7 +619,7 @@ pub mod expert_m1 {
 
     /// Product selector decision: [`arch_binds`] passed, `experts_symmetric` attested, registered tuple, not
     /// forced off by the test hook.
-    pub(super) fn product_binds(
+    pub(crate) fn product_binds(
         exact_arch: bool,
         attested: bool,
         t: (usize, usize, usize, usize, usize),
