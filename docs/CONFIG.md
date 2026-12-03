@@ -2944,6 +2944,7 @@ branch) or a misspelled key is unknown and fails the load with
 | `kernel.qwen4_hc_row_fold` | `qwen4_hc_row_fold` | `HIPFIRE_QWEN4_HC_ROW_FOLD` | experimental |
 | `kernel.qwen4_hc_up_tile` | `qwen4_hc_up_tile` | `HIPFIRE_QWEN4_HC_UP_TILE` | experimental |
 | `kernel.qwen4_hc_up_v2` | `qwen4_hc_up_v2` | `HIPFIRE_QWEN4_HC_UP_V2` | experimental |
+| `kernel.qwen4_lane_commit_fill` | `qwen4_lane_commit_fill` | `HIPFIRE_QWEN4_LANE_COMMIT_FILL` | experimental |
 | `kernel.qwen4_lane_prepare_async` | `qwen4_lane_prepare_async` | `HIPFIRE_QWEN4_LANE_PREPARE_ASYNC` | experimental |
 | `kernel.qwen4_moe_combine_inline_order` | `qwen4_moe_combine_inline_order` | `HIPFIRE_QWEN4_MOE_COMBINE_INLINE_ORDER` | experimental |
 | `kernel.qwen4_moe_combine_zinit` | `qwen4_moe_combine_zinit` | `HIPFIRE_QWEN4_MOE_COMBINE_ZINIT` | experimental |
