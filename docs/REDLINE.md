@@ -180,7 +180,7 @@ name and runs the graph. `HIPFIRE_GRAPH=0` / `HIPFIRE_AR_GRAPH=0` force eager on
 every card. Evidence and the oracle commands are in the Inkling-2-Mini row of
 [`VALIDATION.md`](VALIDATION.md).
 
-On **exact gfx1100 and exact gfx1201 (R9700)** the default one-row step is further replaced by the **owned whole-step program** (M4b):
+On **exact gfx1100, exact gfx1151 (strict, no G4) and exact gfx1201 (R9700)** the default one-row step is further replaced by the **owned whole-step program** (M4b):
 frozen decode body collected under an owned-only, call-scoped substitution set into ONE certified railgun
 program (one retained IB, one blocking publication per token) in place of the retained PM4 tape. A token runs it
 only after a G4 admission authority attaches (below), every allocation the
@@ -190,13 +190,17 @@ approved census. Any refusal routes the whole token to the retained PM4 route ab
 sticky per load or bucket and logged once as `[inkling2] owned decode declined (...)`; the Redline recorder
 refuses every owned object, so the PM4 tape and its IB are unchanged. A failure after a possible submit aborts
 the token (decode health `NeedsReset` or `Quarantined`), never a retry. The decision is made by `ArchCaps`
-(exact gfx1100 and exact gfx1201; gfx1151 never enables it in a product build) and the single switch
+(exact gfx1100, exact gfx1151 and exact gfx1201) and the single switch
 `HIPFIRE_INKLING2_OWNED_DECODE=0` turns the owned default and its registry off together, leaving the retained PM4
-route with no registry. On exact gfx1201 (R9700) the owned program is **default on** via `RedlineParity`
-(`ExactOrigin` on the origin board), with the first-load self-check veto and the kill switch
-`HIPFIRE_INKLING2_OWNED_DECODE=0`, for the F16 and the Q8_0 KV codec. The
+route (the eager route on gfx1151) with no registry. On exact gfx1201 (R9700) the owned program is **default on** via
+`RedlineParity` (`ExactOrigin` on the origin board), with the first-load self-check veto and the kill switch
+`HIPFIRE_INKLING2_OWNED_DECODE=0`, for the F16 and the Q8_0 KV codec. On exact gfx1151 (Strix Halo) it is **default
+on in strict mode only**: plan `UnreceiptedSystem` (WaitIdle + System at every boundary), no G4 attach, no receipt
+and no device identity, the router PM twin bound, for the F16 and the Q8_0 KV codec. Halo has no PM4 tape, so the
+first token of every bucket runs as a committed frozen eager warm token and every refusal runs the whole token on the
+eager route with the bound PM mix, before anything is staged (`[inkling2] halo owned decode declined (...)`). The
 program's receipt corpus resolves from the lab-named directory, the one beside the installed kernel pack, then the
-per-user `<cache root>/railgun-corpus/inkling2-owned-decode-{f16,q8}-<arch>` (`<arch>` is `gfx1100` or `gfx1201`;
+per-user `<cache root>/railgun-corpus/inkling2-owned-decode-{f16,q8}-<arch>` (`<arch>` is `gfx1100`, `gfx1151` or `gfx1201`;
 a 3-bit-GU artifact, native qt49 routed gate/up, uses `inkling2-owned-decode-{f16,q8}-gu49-<arch>`, whose gate/up
 node is the certified qt49 one-row twin `moe_grouped_qt49_a8_sym_m1_gu`; the qt44 programs are untouched); with
 none, the first owned attempt
