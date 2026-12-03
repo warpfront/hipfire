@@ -93,21 +93,21 @@ const OBJECTS_QT49: [(&str, &[u8], &str, &str, &str); 3] = [
         include_bytes!("fixtures/inkling_moe_grouped_qt49_a8_sym_m1.gfx1100.hsaco"),
         include_str!("fixtures/inkling_moe_grouped_qt49_a8_sym_m1.gfx1100.radiowave.json"),
         "13d915dd19839e0a68f5d96bc26be0534dbd780c70e75bd2d9232b2823c55dd8",
-        "bf49dbfd84ebba0ef8f9436959e7dc77ba5c56c1c0082ecd727b55220b37ec19",
+        "b6c39f14c16c2d62aa89744e14ac89bd2c849ad699ffe85b1914271106717143",
     ),
     (
         "gfx1201",
         include_bytes!("fixtures/inkling_moe_grouped_qt49_a8_sym_m1.gfx1201.hsaco"),
         include_str!("fixtures/inkling_moe_grouped_qt49_a8_sym_m1.gfx1201.radiowave.json"),
         "69158034689a664ddd1255fc70bdf901604fab8c34a56c2c08699c4b20016031",
-        "abdd3e2b604fbcab75319ca0441779e03593bab5020c81f00765f291577111a7",
+        "54b514ab1c4e217a5869ac37dd54f3f70ba0dfe6bb0233705a70fa65d7554f2d",
     ),
     (
         "gfx1151",
         include_bytes!("fixtures/inkling_moe_grouped_qt49_a8_sym_m1.gfx1151.hsaco"),
         include_str!("fixtures/inkling_moe_grouped_qt49_a8_sym_m1.gfx1151.radiowave.json"),
         "3fc2eeded6061c5776ddc139cd504291e56fd8429db65bcf0a82df8119267d57",
-        "d3ea7732eb37a27aed7dd1bd69557485b7f24417b0f69807e923698248c7b428",
+        "76452e55cd76daa72670dec69d233063527e394a496db40be26429a91d418730",
     ),
 ];
 
@@ -128,6 +128,14 @@ fn the_qt49_expert_m1_gate_up_entry_has_the_qt44_entrys_sealed_table_verdict() {
             side_sha,
             "{arch}: sidecar bytes are the pinned ones"
         );
+        let header: serde_json::Value = serde_json::from_str(sidecar).expect("sidecar json");
+        for key in ["source", "output"] {
+            let v = header[key].as_str().expect("sidecar path field");
+            assert!(
+                !v.contains('/'),
+                "{arch}: sidecar {key} must be a file basename, not a build path: {v}"
+            );
+        }
         let r = certify(object, Some(sidecar)).expect("certifies");
         assert_eq!((r.arch.as_str(), r.object_sha256.as_str()), (arch, sha));
         let symbol = "moe_grouped_qt49_a8_sym_m1_gu";

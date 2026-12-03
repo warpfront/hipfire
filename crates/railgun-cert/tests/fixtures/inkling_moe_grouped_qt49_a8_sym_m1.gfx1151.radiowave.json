@@ -1,9 +1,9 @@
 {
   "schema_version": 5,
   "compiler": "radiowave",
-  "generated_unix_seconds": 1796306279,
-  "source": "/home/kaden/qcal/release-0.5.0/inkling/lowbit/tgt-repack/tmp/qt49_m1_cert_gfx1151/m1/moe_grouped_qt49_a8_sym_m1.hip",
-  "output": "/home/kaden/qcal/release-0.5.0/inkling/lowbit/tgt-repack/tmp/qt49_m1_cert_gfx1151/m1/moe_grouped_qt49_a8_sym_m1.hsaco",
+  "generated_unix_seconds": 1796312683,
+  "source": "moe_grouped_qt49_a8_sym_m1.hip",
+  "output": "moe_grouped_qt49_a8_sym_m1.hsaco",
   "arch": "gfx1151",
   "wavefront": "wave32",
   "scheduler_profile": "default",

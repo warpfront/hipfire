@@ -115,6 +115,28 @@ fn fixture_path(arch: &str, ext: &str) -> PathBuf {
         .join(format!("inkling_moe_grouped_qt49_a8_sym_m1.{arch}.{ext}"))
 }
 
+/// The sidecar as committed: its `source` / `output` header fields reduced to the file basenames (the compiler
+/// records the build directory's absolute paths), every other byte unchanged, so the pinned sidecar SHA-256 is a
+/// function of the build's content and not of where it ran.
+fn fixture_sidecar(sidecar: &str) -> String {
+    let v: serde_json::Value = serde_json::from_str(sidecar).expect("sidecar json");
+    let mut out = sidecar.to_string();
+    for key in ["source", "output"] {
+        let path = v[key].as_str().unwrap_or_else(|| panic!("sidecar {key}"));
+        let base = Path::new(path)
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or_else(|| panic!("sidecar {key} {path:?} has no file name"));
+        let (from, to) = (
+            format!("\"{key}\": {}", serde_json::to_string(path).unwrap()),
+            format!("\"{key}\": {}", serde_json::to_string(base).unwrap()),
+        );
+        assert_eq!(out.matches(&from).count(), 1, "sidecar {key} field");
+        out = out.replacen(&from, &to, 1);
+    }
+    out
+}
+
 #[test]
 fn the_qt49_expert_m1_gate_up_entry_certifies_sealed_table_conditional_on_every_exact_arch() {
     if KernelCompiler::local_toolchain_id().is_none() {
@@ -167,7 +189,7 @@ fn the_qt49_expert_m1_gate_up_entry_certifies_sealed_table_conditional_on_every_
                 out.join(format!(
                     "inkling_moe_grouped_qt49_a8_sym_m1.{arch}.radiowave.json"
                 )),
-                &sidecar,
+                fixture_sidecar(&sidecar),
             )
             .unwrap();
         }
