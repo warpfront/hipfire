@@ -3689,7 +3689,8 @@ fn bench_decode(a: &Args) -> Result<(), String> {
     // `serve` on exact gfx1151 is the served wrapper's owned program (default) or its eager step with the
     // PM mix bound (kill switch): no PM4 there.
     let serve_halo = serve && gpu.arch_caps.is_gfx1151();
-    if (pm4 || serve) && !serve_halo && !hipfire_arch_inkling2::decode_replay::pm4_dev_opt_in(&gpu) {
+    if (pm4 || serve) && !serve_halo && !hipfire_arch_inkling2::decode_replay::pm4_dev_opt_in(&gpu)
+    {
         return Err(
             "bench-decode --body pm4|serve is a dev opt-in: run with HIPFIRE_REPLAY_BACKEND=redline HIPFIRE_REPLAY_TRANSPORT=pm4 on gfx1201 or gfx1100"
                 .into(),

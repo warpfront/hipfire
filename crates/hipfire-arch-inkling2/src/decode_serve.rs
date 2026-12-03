@@ -2028,10 +2028,7 @@ fn halo_owned_selected(
     why: &EagerReason,
     unpinned: Option<&EagerReason>,
 ) -> bool {
-    policy == OwnedDecodePolicy::StrictGfx1151
-        && exact_gfx1151
-        && !route_r
-        && unpinned == Some(why)
+    policy == OwnedDecodePolicy::StrictGfx1151 && exact_gfx1151 && !route_r && unpinned == Some(why)
 }
 
 /// Why [`install_owned_policy`] refuses `policy` under the kill switch, `None` when it may be installed:
@@ -2224,11 +2221,21 @@ mod owned_default_tests {
         ] {
             for exact_gfx1201 in [false, true] {
                 assert_eq!(
-                    owned_hook(backend, policy_for(&caps("gfx1151"), true), false, exact_gfx1201),
+                    owned_hook(
+                        backend,
+                        policy_for(&caps("gfx1151"), true),
+                        false,
+                        exact_gfx1201
+                    ),
                     None
                 );
                 assert_eq!(
-                    owned_hook(backend, policy_for(&caps("gfx1151"), false), false, exact_gfx1201),
+                    owned_hook(
+                        backend,
+                        policy_for(&caps("gfx1151"), false),
+                        false,
+                        exact_gfx1201
+                    ),
                     None
                 );
             }
@@ -3318,8 +3325,7 @@ mod halo_route_tests {
         for policy in ALL_POLICIES {
             for exact in [false, true] {
                 for route_r in [false, true] {
-                    let want =
-                        policy == OwnedDecodePolicy::StrictGfx1151 && exact && !route_r;
+                    let want = policy == OwnedDecodePolicy::StrictGfx1151 && exact && !route_r;
                     assert_eq!(
                         halo_owned_selected(policy, exact, route_r, &u, Some(&u)),
                         want,
