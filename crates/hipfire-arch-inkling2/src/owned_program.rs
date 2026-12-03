@@ -2605,10 +2605,34 @@ mod tests {
         /// one, the first compile of a module the warm token skipped fell inside the plan-mode collection and
         /// the owned route declined. `prepare` now runs on every path that can serve, with the program's whole
         /// node list, and spawns nothing when the corpus exists; an absent corpus (no corpus, no tool) declines
-        /// without compiling.
+        /// without compiling. The path does not depend on the arch or the gate/up wire: checked for the owned
+        /// programs of exact gfx1100, gfx1151 (Halo) and gfx1201, qt44 and the qt49 `-gu49-` ones, split and
+        /// fused.
         #[test]
         fn the_program_kernels_are_loaded_on_every_corpus_path_before_the_program_build() {
-            let rig = Rig::new("every-path");
+            for (i, (program, arch)) in [
+                (PROGRAM_F16, "gfx1100"),
+                (PROGRAM_Q8_GU49, "gfx1100"),
+                (PROGRAM_Q8_FUSED_GU49_GFX1100, "gfx1100"),
+                (PROGRAM_F16_GFX1151, "gfx1151"),
+                (PROGRAM_Q8_GFX1151, "gfx1151"),
+                (PROGRAM_F16_GU49_GFX1151, "gfx1151"),
+                (PROGRAM_Q8_GU49_GFX1151, "gfx1151"),
+                (PROGRAM_Q8_GFX1201, "gfx1201"),
+                (PROGRAM_F16_GU49_GFX1201, "gfx1201"),
+                (PROGRAM_Q8_FUSED_GU49_GFX1201, "gfx1201"),
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                let mut rig = Rig::new(&format!("every-path-{i}"));
+                rig.spec.program = program.into();
+                rig.spec.arch = arch.into();
+                every_corpus_path_prepares(&rig);
+            }
+        }
+
+        fn every_corpus_path_prepares(rig: &Rig) {
             let bin = rig.script("fc-ok", PUBLISH);
             let found = |dir: &str| {
                 let d = rig.root.join(dir);

@@ -13,13 +13,16 @@
 //!   `prepares == buckets entered`, `warm_steps == buckets entered`, no decline, no failure;
 //! * the logits of every step bitwise the stock eager decode's (`forward_decode_gpu`) over the same prefix.
 //!
-//! It needs the owned receipt corpus of the exact-gfx1151 closed body (`HALO_OWNED_CORPUS`, the directory of
-//! `railgun-jit-corpus from-cache --arch gfx1151 --program inkling2-owned-decode-{f16,q8}-gfx1151`): without
-//! one the first prepare declines load-sticky ("no receipt corpus"), the eager route runs and the counter
-//! assertions fail by design.
+//! The owned receipt corpus of the exact-gfx1151 closed body comes from `HALO_OWNED_CORPUS` (a directory of
+//! `railgun-jit-corpus from-cache --arch gfx1151 --program inkling2-owned-decode-{f16,q8}[-gu49]-gfx1151`)
+//! when set; unset, the runtime resolves it like a user load (beside the installed pack, the per-user one, or
+//! built on the first owned attempt with the `railgun-jit-corpus` beside the test executable). The owned
+//! program's kernels are loaded before planning on every path, so a fresh kernel cache with a corpus already
+//! present is a covered case. With no corpus and no tool the first prepare declines load-sticky ("no receipt
+//! corpus"), the eager route runs and the counter assertions fail by design.
 //!
 //! ```sh
-//! INKLING2_MQ4=... INKLING2_KV=f16|q8 HALO_OWNED_CORPUS=DIR HIPFIRE_LAB_INKLING2_OWNED_HALO=1 \
+//! INKLING2_MQ4=... INKLING2_KV=f16|q8 [HALO_OWNED_CORPUS=DIR] HIPFIRE_LAB_INKLING2_OWNED_HALO=1 \
 //!   cargo test --release -p hipfire-arch-inkling2 --features lab --test halo_owned_serve_hw -- \
 //!   --ignored --nocapture --test-threads=1 --exact halo_owned_serve_smoke
 //! ```
@@ -77,8 +80,9 @@ fn bits(v: &[f32]) -> Vec<u32> {
 #[test]
 #[ignore = "needs the typed-XTS artifact, the gfx1151 owned receipt corpus and the Halo card"]
 fn halo_owned_serve_smoke() {
-    let corpus = std::env::var("HALO_OWNED_CORPUS").expect("HALO_OWNED_CORPUS");
-    set_corpus_dir(corpus);
+    if let Some(corpus) = std::env::var_os("HALO_OWNED_CORPUS").filter(|v| !v.is_empty()) {
+        set_corpus_dir(corpus);
+    }
     assert!(
         std::env::var("HIPFIRE_GRAPH").is_err() && std::env::var("HIPFIRE_AR_GRAPH").is_err(),
         "the serve route needs HIPFIRE_GRAPH / HIPFIRE_AR_GRAPH unset"
