@@ -1,0 +1,3 @@
+### Changes
+
+- **railgun: the boundary-strength order and the two parity-census digests of a RedlineParity census, as a pure module (`railgun::parity`), with the census tool `scripts/railgun/g4-parity-census.py`.** `not_weaker` is the product order on `(wait, acquire)` (an incomparable pair counts as weaker), `owned_table_digest` hashes the symbol and code-object sequence plus each served boundary's wait, acquire, split flag and hazard kinds (no grids, caps, bases or receipt digests, so one digest covers every KV capacity and decode bucket of a codec and route-row mode), and `redline_table_digest` hashes the shipped Redline tape's word per boundary. Nothing reads them yet: no admission decision changes.

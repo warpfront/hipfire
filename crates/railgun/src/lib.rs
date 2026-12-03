@@ -48,6 +48,7 @@ pub mod mesh;
 pub mod mq6;
 #[cfg(feature = "npu")]
 pub mod npu;
+pub mod parity;
 pub mod plan;
 pub mod planguard;
 pub mod sealed_table;
