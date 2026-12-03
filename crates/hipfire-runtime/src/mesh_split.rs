@@ -1507,7 +1507,6 @@ mod tests {
     };
     use hipfire_dispatch::pipeline::gated_mlp::MlpLadder;
     use hipfire_dispatch::pipeline::step_graph::{Alias, ResourceDecl};
-    use hipfire_dispatch::pipeline::RowsRoute;
     use rdna_compute::DType;
 
     const DIM: usize = 64;
@@ -2461,7 +2460,7 @@ mod tests {
         let mesh = tp2();
         for ladder in [
             MlpLadder::Trunk,
-            MlpLadder::SandwichWide(RowsRoute::Prefill),
+            MlpLadder::SandwichWide,
             MlpLadder::SandwichSteps,
         ] {
             let mut b = B::new();
@@ -2497,7 +2496,7 @@ mod tests {
         let mut b = B::new();
         let x = b.act(MLP_H);
         let replicate = [(); 3].map(|_| ShardPolicy::Replicate);
-        let ladder = MlpLadder::SandwichWide(RowsRoute::Prefill);
+        let ladder = MlpLadder::SandwichWide;
         let (_, p, _) = gated_mlp(&mut b, 0, x, replicate, MLP_INTER, ladder);
         let n = b.act(MLP_H);
         b.row_complete(Some(0), p, n);

@@ -155,22 +155,6 @@ pub trait SessionState {
     /// prompt materializes state: chunk multiples, and whatever token-
     /// dependent split points (message ends) the architecture adds.
     fn snapshot_boundaries(&self, prompt: &[u32], after: usize, up_to: usize) -> Vec<usize>;
-    /// For an eligible prompt, capture the prefix through its last marker
-    /// after prefill, without a separate forward at the cut. The rows must
-    /// match a cold prefill of any other prompt that opts into this mode.
-    fn deferred_prefill_marker(&self, _route: SessionRoute, _prompt_len: usize) -> Option<u32> {
-        None
-    }
-
-    /// The prefix of a completed prefill, without any decode state.
-    fn deferred_prefill_parts(
-        &mut self,
-        route: SessionRoute,
-        position: usize,
-        _end: usize,
-    ) -> Result<SnapshotParts<'_>, String> {
-        self.snapshot_parts(route, position)
-    }
     /// One additional split before `up_to`, reusable only by this live row
     /// lineage, never by the shared snapshot pool.
     fn lineage_boundary(&self, _prompt: &[u32], _after: usize, _up_to: usize) -> Option<usize> {
@@ -1633,25 +1617,13 @@ impl SessionCache {
     /// snapshot the state refuses to restore is skipped like a miss, so the
     /// plan falls back to the deepest restorable boundary below it (or 0).
     pub fn plan(&self, state: &dyn SessionState, prompt: &[u32], route: SessionRoute) -> usize {
-        self.plan_capped(state, prompt, route, prompt.len())
-    }
-
-    fn plan_capped(
-        &self,
-        state: &dyn SessionState,
-        prompt: &[u32],
-        route: SessionRoute,
-        cap: usize,
-    ) -> usize {
         let Some(scope) = state.snapshot_scope(route) else {
             return 0;
         };
-        let marker = state.deferred_prefill_marker(route, prompt.len());
-        let prompt = &prompt[..prompt.len().min(cap.saturating_add(1))];
         if prompt.len() < 2 {
             return 0;
         }
-        let domain = self.prefill_domain(&scope, marker.is_some());
+        let domain = self.domain.scoped(&scope);
         if self.end.as_ref().is_some_and(|end| {
             let (d, p, fp) = &end.key;
             *d == domain
@@ -1682,13 +1654,7 @@ impl SessionCache {
         // prompt cut at p. One hash pass covers every probe.
         let exact = session_exact_domain(&domain);
         let probes: Vec<usize> = (resident + 1..prompt.len())
-            .filter(|&p| {
-                if let Some(marker) = marker {
-                    prompt[p - 1] == marker
-                } else {
-                    state.snapshot_boundaries(&prompt[..p], p - 1, p).last() == Some(&p)
-                }
-            })
+            .filter(|&p| state.snapshot_boundaries(&prompt[..p], p - 1, p).last() == Some(&p))
             .collect();
         let planned = probes
             .iter()
@@ -1710,14 +1676,6 @@ impl SessionCache {
             eprintln!("  session cache: using tail resident at {planned}");
         }
         planned
-    }
-
-    fn prefill_domain(&self, scope: &str, deferred: bool) -> CacheDomain {
-        if deferred {
-            self.domain.scoped(&format!("{scope}/deferred-prefill"))
-        } else {
-            self.domain.scoped(scope)
-        }
     }
 
     /// A published or pending snapshot.
@@ -2294,8 +2252,7 @@ impl SessionCache {
             }
             return self.reset_state(gpu, state);
         };
-        let deferred = state.deferred_prefill_marker(route, prompt.len()).is_some();
-        let domain = self.prefill_domain(&scope, deferred);
+        let domain = self.domain.scoped(&scope);
         let key = (
             domain.clone(),
             reused as u64,
@@ -2964,21 +2921,6 @@ impl SessionCache {
             turn.cold_exact = false;
             self.live_cold_exact = false;
         }
-        self.capture_boundary(gpu, state, prefix, lineage, false)
-    }
-
-    fn capture_boundary(
-        &mut self,
-        gpu: &mut Gpu,
-        state: &mut dyn SessionState,
-        prefix: &[u32],
-        lineage: bool,
-        deferred: bool,
-    ) -> Result<(), String> {
-        let turn = self
-            .turn
-            .as_ref()
-            .ok_or("session cache: no prefill in progress")?;
         let cold_exact = turn.cold_exact;
         let (domain, route, p, end) = (turn.domain.clone(), turn.route, prefix.len(), turn.end);
         let fp = prefix_fingerprint(prefix);
@@ -2991,12 +2933,8 @@ impl SessionCache {
         let ancestors: Vec<Key> = if in_pool {
             Vec::new()
         } else {
-            let boundaries = if deferred {
-                (turn.start > 0).then_some(turn.start).into_iter().collect()
-            } else {
-                state.snapshot_boundaries(prefix, 0, p - 1)
-            };
-            boundaries
+            state
+                .snapshot_boundaries(prefix, 0, p - 1)
                 .into_iter()
                 .rev()
                 .map(|b| {
@@ -3008,11 +2946,7 @@ impl SessionCache {
                 })
                 .collect()
         };
-        let SnapshotParts { meta, layout: live } = if deferred {
-            state.deferred_prefill_parts(route, p, end)
-        } else {
-            state.snapshot_parts(route, p)
-        }?;
+        let SnapshotParts { meta, layout: live } = state.snapshot_parts(route, p)?;
         self.capture_resident(
             if lineage {
                 ResidentSlot::Tail
@@ -4091,9 +4025,9 @@ impl SessionDriver {
         route: SessionRoute,
         cap: usize,
     ) -> usize {
-        let base_snapshot = self.cache.plan_capped(state, prompt, route, cap);
+        let head = &prompt[..prompt.len().min(cap.saturating_add(1))];
         let base = plan_start(
-            base_snapshot,
+            self.cache.plan(state, head, route),
             self.live_hit(state, prompt, route)
                 .filter(|&live| live <= cap),
         );
@@ -4391,30 +4325,6 @@ impl SessionDriver {
             .get(..position)
             .ok_or("session boundary exceeds the prompt in flight")?;
         self.cache.at_boundary(gpu, state, prefix)
-    }
-
-    /// Capture a prefix from a complete, cold-exact prompt before decode.
-    /// This does not add a stop to the prefill schedule.
-    pub fn capture_deferred_prefill(
-        &mut self,
-        gpu: &mut Gpu,
-        state: &mut dyn SessionState,
-    ) -> Result<(), String> {
-        let (Some((prompt, route)), Some(turn)) = (&self.turn, &self.cache.turn) else {
-            return Ok(());
-        };
-        if !turn.cold_exact {
-            return Ok(());
-        }
-        if let Some(marker) = state.deferred_prefill_marker(*route, prompt.len()) {
-            if let Some(i) = prompt[turn.start..].iter().rposition(|&id| id == marker) {
-                let position = turn.start + i + 1;
-                return self
-                    .cache
-                    .capture_boundary(gpu, state, &prompt[..position], false, true);
-            }
-        }
-        Ok(())
     }
 
     /// Publish the pool snapshots the request in flight captured, after a
@@ -6424,7 +6334,6 @@ mod tests {
         position: usize,
         /// Prefill width whose grid end is a boundary; 0 = none.
         grid: usize,
-        deferred_marker: Option<u32>,
     }
 
     impl HostState {
@@ -6439,7 +6348,6 @@ mod tests {
                 ],
                 position: 0,
                 grid: 0,
-                deferred_marker: None,
             }
         }
 
@@ -6511,13 +6419,6 @@ mod tests {
     impl SessionState for HostState {
         fn snapshot_scope(&self, route: SessionRoute) -> Option<String> {
             Some(format!("{}/{route:?}", self.scope))
-        }
-        fn deferred_prefill_marker(&self, route: SessionRoute, prompt_len: usize) -> Option<u32> {
-            if route == AR && prompt_len < 256 {
-                self.deferred_marker
-            } else {
-                None
-            }
         }
         fn snapshot_boundaries(&self, prompt: &[u32], after: usize, up_to: usize) -> Vec<usize> {
             let mut boundaries = stride_boundaries(STRIDE, prompt, None, after, up_to);
@@ -6742,31 +6643,6 @@ mod tests {
         // Off the grid: a prompt end, never a cold prefill split of `long`.
         publish(&mut cache, &scope, true, &long, 70);
         assert_eq!(cache.plan(&state, &long, AR), 64);
-    }
-
-    #[test]
-    fn deferred_prefill_snapshot_does_not_cross_recipe_or_reuse_cap() {
-        let mut state = HostState::new("host");
-        state.deferred_marker = Some(u32::MAX);
-        let scope = state.snapshot_scope(AR).unwrap();
-        let mut driver = SessionDriver::new(SessionCache::new(domain(), 1 << 20));
-        let mut tokens = vec![2; 256];
-        tokens[10] = u32::MAX;
-        tokens[80] = u32::MAX;
-        publish(&mut driver.cache, &scope, true, &tokens, 81);
-        publish(
-            &mut driver.cache,
-            &format!("{scope}/deferred-prefill"),
-            true,
-            &tokens,
-            11,
-        );
-
-        assert_eq!(driver.plan(&state, &tokens[..89], AR), 11);
-        assert_eq!(driver.plan_capped(&state, &tokens[..89], AR, 10), 0);
-        assert_eq!(driver.plan_capped(&state, &tokens[..89], AR, 11), 11);
-        assert_eq!(driver.plan_capped(&state, &tokens, AR, 11), 0);
-        assert_eq!(driver.plan(&state, &tokens[..11], AR), 0);
     }
 
     #[test]

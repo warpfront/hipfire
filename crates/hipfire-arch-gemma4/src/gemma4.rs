@@ -688,7 +688,6 @@ pub struct Gemma4Weights {
     pub final_norm: GpuTensor,
     pub per_layer_input: Option<PerLayerInputWeights>,
     pub layers: Vec<LayerWeights>,
-    pub(crate) grouped_moe_prefill: bool,
 }
 
 impl Gemma4Weights {
@@ -792,16 +791,6 @@ impl Gemma4Weights {
         let layers = (0..cfg.n_layers)
             .map(|i| load_layer(l, hfq, cfg, name_root, i))
             .collect::<Result<Vec<_>, _>>()?;
-        let grouped_moe_prefill = cfg.enable_moe_block
-            && layers.iter().all(|layer| {
-                layer.moe().is_some_and(|moe| {
-                    matches!(moe.router_proj.gpu_dtype, DType::Q8_0 | DType::MQ6G256)
-                        && hipfire_dispatch::pipeline::sandwich::RoutedExperts::grouped_rows(
-                            moe.gate_up_dtype,
-                            moe.down_dtype,
-                        )
-                })
-            });
         Ok(Gemma4Weights {
             embed_tokens,
             embd_format,
@@ -809,7 +798,6 @@ impl Gemma4Weights {
             final_norm,
             per_layer_input,
             layers,
-            grouped_moe_prefill,
         })
     }
 

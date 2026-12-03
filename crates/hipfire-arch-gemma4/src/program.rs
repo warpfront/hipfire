@@ -526,7 +526,7 @@ pub(crate) struct ProgramBinding<'a> {
     pub resident: Resident<'a>,
     pub rows: usize,
     pub position: usize,
-    /// Per-row i32 positions for prefill or verify. Decode uses `pos_buf`.
+    /// Per-row i32 positions (`rows > 1`).
     pub positions: Option<&'a GpuTensor>,
     pub scratch: LayerScratch<'a>,
 }
@@ -542,10 +542,12 @@ impl<'a> ProgramBinding<'a> {
             residual: self.scratch.residual,
             normed: self.scratch.normed,
             out: None,
-            route: if self.positions.is_some() {
-                RowsRoute::Prefill
-            } else {
+            // One row decodes. A batch (prefill or verify share one body)
+            // takes the Wide ladder, which does not tell the two apart.
+            route: if self.rows == 1 {
                 RowsRoute::Decode
+            } else {
+                RowsRoute::Prefill
             },
             kernels: SandwichRoute::Wide,
             bf16: None,
@@ -564,14 +566,13 @@ impl<'a> ProgramBinding<'a> {
         let geo = &self.geo;
         let r = &self.resident;
         let sc = &self.scratch;
-        let stream = self.stream();
         let (kv, attn): (&KvCache, _) = match w.layer_type {
             LayerType::Sliding => (r.kv_sliding, geo.sliding),
             LayerType::Full => (r.kv_full, geo.full),
         };
         let kv_weights = w.kv.filter(|_| kv_slot.writes);
         steps.push(Step::SandwichAttention(SandwichAttentionOp {
-            stream,
+            stream: self.stream(),
             position: self.position,
             n_heads: geo.n_heads,
             n_kv_heads: attn.n_kv_heads,
@@ -627,7 +628,7 @@ impl<'a> ProgramBinding<'a> {
             activation: Activation::GeluTanh,
             storage: MlpStorage::F32,
             output,
-            ladder: MlpLadder::SandwichWide(stream.route),
+            ladder: MlpLadder::SandwichWide,
             scratch: GatedMlpScratch {
                 gate: sc.gate,
                 up: sc.up,
@@ -648,7 +649,7 @@ impl<'a> ProgramBinding<'a> {
                     .as_ref()
                     .ok_or_else(|| format!("gemma4 layer {layer_idx}: missing MoE scratch"))?;
                 steps.push(Step::ParallelMoeMlp(ParallelMoeMlpOp {
-                    stream,
+                    stream: self.stream(),
                     mlp: mlp(MlpOutput::Write(sc.mlp_out)),
                     dense_post_norm: &moe.post_feedforward_layernorm_1,
                     post_norm: w.post_ffn_norm,
@@ -677,7 +678,7 @@ impl<'a> ProgramBinding<'a> {
                 .as_ref()
                 .ok_or_else(|| format!("gemma4 layer {layer_idx}: missing PLE scratch"))?;
             steps.push(Step::PerLayerInput(PerLayerInputOp {
-                stream,
+                stream: self.stream(),
                 layer: layer_idx,
                 layer_width: geo.ple_width,
                 n_layers: geo.n_layers,

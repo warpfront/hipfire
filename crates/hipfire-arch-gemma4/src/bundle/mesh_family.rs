@@ -205,15 +205,12 @@ impl MeshFamily for Gemma4Bundle {
     }
 
     fn prompt_rows_done(&mut self, gpus: &mut Gpus, prompt: &[u32], end: usize) -> Result<()> {
-        if self.session.as_ref().and_then(SessionDriver::next_boundary) == Some(end) {
-            let gpu = device(gpus)?;
-            self.with_session(|session, bundle| session.at_boundary(gpu, bundle, &prompt[..end]))
-                .unwrap_or(Ok(()))?;
+        if self.session.as_ref().and_then(SessionDriver::next_boundary) != Some(end) {
+            return Ok(());
         }
-        if end == prompt.len() {
-            self.capture_prompt_prefix(device(gpus)?)?;
-        }
-        Ok(())
+        let gpu = device(gpus)?;
+        self.with_session(|session, bundle| session.at_boundary(gpu, bundle, &prompt[..end]))
+            .unwrap_or(Ok(()))
     }
 
     /// Only a snapshot boundary needs the drain; the chunks between queue back
@@ -316,51 +313,32 @@ impl MeshStepBindings for Gemma4MeshBindings<'_> {
             config,
             weights,
             state,
-            prefill_rows,
             ..
         } = &mut *self.bundle;
         let position = epoch.start_position;
-        let short_ar_prefill = epoch.route == MeshRoute::Prefill
-            && self.head.is_some()
-            && forward::try_short_ar_prefill_device(
-                config,
-                weights,
-                state,
-                gpu,
-                self.tokens,
-                position,
-                *prefill_rows,
-            )?;
-        if !short_ar_prefill {
-            match (epoch.route, self.tokens) {
-                (MeshRoute::Decode, &[token]) => {
-                    forward::decode_step_with_graph_device(
-                        config,
-                        weights,
-                        state,
-                        gpu,
-                        token,
-                        position as u32,
-                    )?;
-                }
-                (_, &[token]) => forward::decode_step_device(
+        match (epoch.route, self.tokens) {
+            (MeshRoute::Decode, &[token]) => {
+                forward::decode_step_with_graph_device(
                     config,
                     weights,
                     state,
                     gpu,
                     token,
                     position as u32,
-                )?,
-                (_, tokens) => forward::forward_rows_device(
-                    config,
-                    weights,
-                    state,
-                    gpu,
-                    tokens,
-                    position,
-                    self.head.is_some(),
-                )?,
+                )?;
             }
+            (_, &[token]) => {
+                forward::decode_step_device(config, weights, state, gpu, token, position as u32)?
+            }
+            (_, tokens) => forward::forward_rows_device(
+                config,
+                weights,
+                state,
+                gpu,
+                tokens,
+                position,
+                self.head.is_some(),
+            )?,
         }
         if let Some(head) = self.head {
             let vocab = config.vocab_size;
