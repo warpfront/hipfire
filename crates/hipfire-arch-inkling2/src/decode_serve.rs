@@ -106,7 +106,7 @@ use crate::decode_replay::{
 use crate::decode_step::ensure_decode_arena;
 use crate::gpu::{DecodeHealth, DecodeHealthError, DOWN_K_PADDED};
 use crate::gpu_prefill::{forward_decode_gpu, forward_decode_gpu_taps, prefill_supported};
-use crate::owned_load_report::{build_rows, OwnedLoadPrep, OwnedLoadReport};
+use crate::owned_load_report::{build_rows, OwnedLoadPrep, OwnedLoadReport, ScratchPregrow};
 use crate::owned_route::{OwnedStep, Preload};
 use crate::window_replay::{PrebodyDecline, WindowExecOutcome, WindowKey, WindowStats};
 use hipfire_dispatch::pipeline::PrefillActTier;
@@ -1400,6 +1400,7 @@ fn owned_load_report(
     bundle: &Inkling2Bundle,
     gpu: &Gpu,
     mut abandoned: Option<String>,
+    pregrow: ScratchPregrow,
     ms: f64,
 ) -> OwnedLoadReport {
     let kv = bundle
@@ -1439,6 +1440,7 @@ fn owned_load_report(
         resident: stats.as_ref().map_or(0, |s| s.resident),
         ms,
         abandoned,
+        pregrow,
         rows: build_rows(
             &buckets,
             events,
@@ -1447,15 +1449,125 @@ fn owned_load_report(
     }
 }
 
+/// How many rows the load's pre-grow of the shared prefill scratch prefills ([`prepare_owned_at_load`]), or
+/// why it prefills none. A prefill chunk grows the shared scratch up to the size of the widest chunk the load
+/// runs, its prefill block (`chunk_rows`: the rung the load's VRAM admission chose), capped at `max_seq`. It
+/// runs only when that block's working set was admitted against the free memory the load measured
+/// (`admitted`), so what it leaves allocated is memory the admission already reserved, and only when the
+/// device still holds that working set plus the admission's headroom now (`fits_now`: whatever the daemon
+/// allocated after the weights, e.g. a draft model or batch staging, is then already counted), so the
+/// headroom every later allocation of the load relies on is still free after it.
+fn pregrow_rows(
+    chunk_rows: usize,
+    max_seq: usize,
+    admitted: bool,
+    fits_now: bool,
+) -> Result<usize, &'static str> {
+    if chunk_rows <= 1 {
+        return Err("the load has no blocked prefill");
+    }
+    if !admitted {
+        return Err(
+            "the prefill block's working set was not admitted against the load's measured free memory",
+        );
+    }
+    if !fits_now {
+        return Err(
+            "the device's free memory now does not hold the prefill block's working set plus the load's headroom",
+        );
+    }
+    Ok(chunk_rows.min(max_seq))
+}
+
+/// The load's pre-grow of the shared prefill scratch: one prefill of [`pregrow_rows`] synthetic tokens from
+/// position 0 through the production prefill, then a session reset (the prefill wrote K/V rows and conv
+/// histories no request may see). Every later prefill chunk of the load then fits the scratch as it is, so the
+/// layout epoch the bucket programs are prepared at stays the load's. A failed prefill is reported as
+/// skipped (its reason) and the preparation goes on. `Err` only when the reset failed.
+fn pregrow_shared_scratch(
+    bundle: &mut Inkling2Bundle,
+    gpu: &mut Gpu,
+) -> Result<ScratchPregrow, String> {
+    let max_seq = bundle.gpu_state.as_ref().map_or(0, |gs| gs.max_seq);
+    let plan = bundle
+        .gpu_weights
+        .as_ref()
+        .and_then(|w| w.summary.prefill_plan);
+    let admitted =
+        plan.is_some_and(|p| p.budget_bytes.is_some() && p.unfit(&bundle.config).is_none());
+    let chunk_rows = crate::gpu_prefill::prefill_chunk_rows(bundle, gpu);
+    // Free now, parked pool buffers counted free (an allocation drains them first), as the rung choice does.
+    let need_now =
+        crate::gpu_prefill::prefill_working_set_bytes(&bundle.config, chunk_rows.min(max_seq))
+            + crate::gpu_prefill::PREFILL_VRAM_HEADROOM_BYTES;
+    let fits_now = gpu
+        .device_mem_info()
+        .is_ok_and(|(f, _)| (f + gpu.pool_parked_bytes()) as u64 >= need_now);
+    let rows = match pregrow_rows(chunk_rows, max_seq, admitted, fits_now) {
+        Ok(rows) => rows,
+        Err(why) => return Ok(ScratchPregrow::Skipped(why.to_owned())),
+    };
+    let free = |gpu: &Gpu| gpu.device_mem_info().map_or(0, |(f, _)| f as u64);
+    let (free0, epoch0) = (free(gpu), rdna_compute::scratch::scratch_growth_epoch());
+    let started = std::time::Instant::now();
+    let ids = crate::owned_selfcheck::check_tokens(rows, bundle.config.unpadded_vocab_size);
+    let mut logits = Vec::new();
+    let ran = crate::gpu_prefill::forward_prefill_gpu(
+        bundle,
+        gpu,
+        &ids,
+        0,
+        crate::gpu_prefill::PrefillLogits::Last(&mut logits),
+    );
+    let ms = started.elapsed().as_secs_f64() * 1e3;
+    let (free1, epoch1) = (free(gpu), rdna_compute::scratch::scratch_growth_epoch());
+    hipfire_runtime::arch_model::ArchModel::reset_session_state(bundle, gpu).map_err(|e| {
+        format!(
+            "inkling2 owned load preparation: session reset after the scratch pre-grow failed: {e}"
+        )
+    })?;
+    Ok(match ran {
+        Ok(()) => ScratchPregrow::Grown {
+            rows,
+            ms,
+            device_mib: free0.saturating_sub(free1) >> 20,
+            admitted_mib: plan.map_or(0, |p| p.working_set_bytes >> 20),
+            epoch: (epoch0, epoch1),
+        },
+        Err(e) => ScratchPregrow::Skipped(format!("the {rows}-row pre-grow prefill failed: {e}")),
+    })
+}
+
+/// The one load-time line of the scratch pre-grow (the device MiB per card and codec is read from it).
+fn pregrow_line(kv: &str, p: &ScratchPregrow) -> String {
+    match p {
+        ScratchPregrow::Grown {
+            rows,
+            ms,
+            device_mib,
+            admitted_mib,
+            epoch,
+        } => format!(
+            "[inkling2] shared prefill scratch pre-grown at load (kv {kv}): one {rows}-row prefill in {ms:.0} ms, \
+             {device_mib} MiB of device memory (admitted working set {admitted_mib} MiB), scratch epoch {} -> {}",
+            epoch.0, epoch.1
+        ),
+        ScratchPregrow::Skipped(why) => format!(
+            "[inkling2] shared prefill scratch not pre-grown at load (kv {kv}): {why}; a prefill that grows it \
+             retires the programs prepared at the load"
+        ),
+    }
+}
+
 /// The load's owned preparation, run once after the load is built and before it is reported ready (the daemon
-/// calls it where it finishes a load, beside the speculation floor's calibration): two synthetic tokens at
-/// positions 0 and 1 run through the same step the requests use (the first is the load's retained-PM4 warm
-/// token, the second is its first owned step, which prepares the program of its bucket and then, through the
-/// eager prepare, the program of every other bucket with its self-check at the first position of the bucket),
-/// then the session state is reset, so the first request sees a fresh load. A fresh install therefore pays
-/// its self-checks here (a memo makes each of them a file read) and no request pays one. Programs prepared
-/// here are retired when a longer prefill later grows the shared scratch (a newer layout epoch makes them
-/// stale); the memo they wrote is not.
+/// calls it where it finishes a load, beside the speculation floor's calibration). First the shared prefill
+/// scratch is pre-grown ([`pregrow_shared_scratch`]) to the size the load's widest prefill chunk grows it to,
+/// so a request's prefill no longer moves the layout epoch and retires the programs prepared here. Then two
+/// synthetic tokens at positions 0 and 1 run through the same step the requests use (the first is the load's
+/// retained-PM4 warm token, the second is its first owned step, which prepares the program of its bucket and
+/// then, through the eager prepare, the program of every other bucket with its self-check at the first
+/// position of the bucket), then the session state is reset, so the first request sees a fresh load. A fresh
+/// install therefore pays its self-checks here (a memo makes each of them a file read) and no request pays one.
 ///
 /// [`OwnedLoadPrep::NotApplicable`]: it does not apply to this load ([`owned_load_prep_skip`]). Otherwise
 /// [`OwnedLoadPrep::Ran`] with one row per bucket of the load; a synthetic token that did not take the
@@ -1477,6 +1589,12 @@ pub fn prepare_owned_at_load(
     }
     let started = std::time::Instant::now();
     let mut abandoned = None;
+    let pregrow = pregrow_shared_scratch(bundle, gpu)?;
+    let kv = bundle
+        .gpu_state
+        .as_ref()
+        .map_or("f16", |gs| gs.kv_codec.name());
+    eprintln!("{}", pregrow_line(kv, &pregrow));
     if let Err(e) = ensure_decode_arena(gpu, bundle) {
         abandoned = Some(format!("the decode arena could not be built: {e}"));
     } else {
@@ -1505,7 +1623,7 @@ pub fn prepare_owned_at_load(
     }
     // Read before the reset: it puts the session back but leaves the controller's records as they are.
     let ms = started.elapsed().as_secs_f64() * 1e3;
-    let report = owned_load_report(bundle, gpu, abandoned.clone(), ms);
+    let report = owned_load_report(bundle, gpu, abandoned.clone(), pregrow, ms);
     // Whatever happened, the session is put back to a fresh one: the synthetic tokens wrote K/V rows and
     // conv histories no request may see. A failed token's NeedsReset health is cleared by this reset.
     hipfire_runtime::arch_model::ArchModel::reset_session_state(bundle, gpu)
@@ -3971,6 +4089,47 @@ mod owned_tests {
             preload_summary(4, 3, 1, 5, 812.4),
             "[inkling2] owned resident programs: 4 bucket program(s) prepared ahead in 812 ms \
              (3 self-check run(s) on the device, 1 clean memo hit(s)); 5 resident"
+        );
+    }
+
+    #[test]
+    fn the_scratch_pregrow_runs_one_admitted_block_capped_at_max_seq() {
+        // The load's widest admitted block, capped at max_seq (a prompt is never longer than the load).
+        assert_eq!(pregrow_rows(2048, 8192, true, true), Ok(2048));
+        assert_eq!(pregrow_rows(1024, 32768, true, true), Ok(1024));
+        assert_eq!(pregrow_rows(2048, 1500, true, true), Ok(1500));
+        // No blocked prefill (scalar loop: chunk 1), a block the measured free memory did not admit, and a
+        // device that no longer holds the working set plus the headroom pre-grow nothing: each would hold memory
+        // the load's admission never counted or eat the headroom later allocations rely on.
+        assert!(pregrow_rows(1, 8192, true, true)
+            .unwrap_err()
+            .contains("no blocked prefill"));
+        assert!(pregrow_rows(2048, 8192, false, true)
+            .unwrap_err()
+            .contains("not admitted"));
+        assert!(pregrow_rows(2048, 8192, true, false)
+            .unwrap_err()
+            .contains("headroom"));
+    }
+
+    #[test]
+    fn the_scratch_pregrow_line_names_rows_device_mib_and_the_admitted_working_set() {
+        let grown = ScratchPregrow::Grown {
+            rows: 2048,
+            ms: 412.6,
+            device_mib: 812,
+            admitted_mib: 896,
+            epoch: (1, 3),
+        };
+        assert_eq!(
+            pregrow_line("q8", &grown),
+            "[inkling2] shared prefill scratch pre-grown at load (kv q8): one 2048-row prefill in 413 ms, \
+             812 MiB of device memory (admitted working set 896 MiB), scratch epoch 1 -> 3"
+        );
+        let skipped = pregrow_line("f16", &ScratchPregrow::Skipped("x".into()));
+        assert!(
+            skipped.contains("not pre-grown at load (kv f16): x"),
+            "{skipped}"
         );
     }
 

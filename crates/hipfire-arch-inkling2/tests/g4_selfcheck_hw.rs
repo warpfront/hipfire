@@ -622,6 +622,14 @@ fn g4_load_time_owned_preparation_leaves_no_check_for_the_requests_hw() {
         unreachable!("resident() is Some only for a ran preparation")
     };
     assert!(report.abandoned.is_none(), "{:?}", report.abandoned);
+    assert!(
+        matches!(
+            report.pregrow,
+            hipfire_arch_inkling2::owned_load_report::ScratchPregrow::Grown { .. }
+        ),
+        "the shared prefill scratch is pre-grown before the programs: {:?}",
+        report.pregrow
+    );
     assert_eq!(report.rows.len(), buckets, "one report row per bucket");
     assert!(
         report
@@ -647,8 +655,8 @@ fn g4_load_time_owned_preparation_leaves_no_check_for_the_requests_hw() {
     );
     let checked = s.selfcheck.runs;
 
-    // A request on the prepared load: its prefill may grow the shared scratch (the programs of the older
-    // layout epoch then retire and the buckets re-prepare lazily, their checks decided by the memo).
+    // A request on the prepared load: the scratch was pre-grown at the load, so its prefill retires none of the
+    // programs prepared there.
     let toks = tokens(WIDE_PROMPT + WIDE_DECODED);
     forward_prefill_gpu(
         &mut b,

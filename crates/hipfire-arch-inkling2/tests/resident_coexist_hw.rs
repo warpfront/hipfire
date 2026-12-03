@@ -8,12 +8,13 @@
 //!
 //! One process, `S4_CYCLES` (default 3, at least 2) cycles of: load the model (`max_seq` 8192, so every bucket is
 //! at least 32 positions wide), the load-time owned preparation the daemon runs before `loaded`
-//! (`prepare_owned_at_load`: one resident program per bucket), a request that prefills 120 tokens and decodes 100
-//! across the 128/129 and 192/193 edges (its prefill may grow the shared scratch and retire the programs of the
-//! older layout epoch; the buckets then re-prepare lazily), then the drop the daemon runs at unload
-//! (`Inkling2Bundle::free_gpu`, then `Gpu::drain_pool`).
+//! (`prepare_owned_at_load`: the shared prefill scratch pre-grown to the load's prefill block, then one resident
+//! program per bucket), a request that prefills 120 tokens and decodes 100 across the 128/129 and 192/193 edges,
+//! then the drop the daemon runs at unload (`Inkling2Bundle::free_gpu`, then `Gpu::drain_pool`).
 //!
-//! Asserted per cycle: `resident == buckets` after the load preparation, every request token owned, the owned
+//! Asserted per cycle: the scratch pre-grow ran, `resident == buckets` after the load preparation, the request's
+//! prefill does not move the scratch growth epoch, every bucket program is still resident after the request, the
+//! request prepares nothing and switches buckets by resident hits, every request token owned, the owned
 //! counters clean, no failure, `quarantined == false`, the device not quarantined after the drop. Asserted over the
 //! cycles: the runtime's own allocation ledger (`own_device_bytes`) after the last drop is within `LEDGER_SLACK_MIB`
 //! of the pre-load baseline, and `hipMemGetInfo` free memory after the last drop is within `FREE_SLACK_MIB` of
@@ -38,6 +39,7 @@ use hipfire_arch_inkling2::decode_serve::{
     owned_default_policy, owned_registry_prelude, owned_stats, prepare_owned_at_load,
 };
 use hipfire_arch_inkling2::gpu::upload;
+use hipfire_arch_inkling2::owned_load_report::{OwnedLoadPrep, ScratchPregrow};
 use hipfire_arch_inkling2::weights::Inkling2Weights;
 use hipfire_arch_inkling2::{
     ensure_decode_arena, forward_plain_ar_gpu, forward_prefill_gpu, serve_stats, Inkling2Bundle,
@@ -182,9 +184,17 @@ fn resident_programs_coexist_and_leave_no_leak() {
             buckets >= 3,
             "the load must have the edges the tokens cross"
         );
-        let resident = prepare_owned_at_load(&mut b, &mut gpu)
-            .expect("the session reset after the preparation")
-            .expect("the preparation applies to this load");
+        let prep = prepare_owned_at_load(&mut b, &mut gpu)
+            .expect("the session reset after the preparation");
+        let OwnedLoadPrep::Ran(report) = &prep else {
+            panic!("cycle {i}: the preparation applies to this load: {prep:?}");
+        };
+        assert!(
+            matches!(report.pregrow, ScratchPregrow::Grown { .. }),
+            "cycle {i}: the shared scratch is pre-grown at the load: {:?}",
+            report.pregrow
+        );
+        let resident = report.resident;
         assert_eq!(
             resident, buckets,
             "cycle {i}: one resident program per bucket"
@@ -194,9 +204,11 @@ fn resident_programs_coexist_and_leave_no_leak() {
             s.first_decline.is_none() && s.first_failure.is_none() && !s.quarantined,
             "cycle {i}: {s:?}"
         );
+        let (prepares0, hits0) = (s.counters.prepares, s.counters.resident_hits);
         println!(
-            "RESIDENT-COEXIST cycle {i} preloaded resident {resident} buckets {buckets} prepares {} selfcheck {:?} {}",
-            s.counters.prepares,
+            "RESIDENT-COEXIST cycle {i} preloaded resident {resident} buckets {buckets} prepares {prepares0} \
+             pregrow {:?} selfcheck {:?} {}",
+            report.pregrow,
             s.selfcheck,
             stat(&gpu)
         );
@@ -226,6 +238,25 @@ fn resident_programs_coexist_and_leave_no_leak() {
             s.resident,
             s.counters,
             stat(&gpu)
+        );
+        // The pre-grown scratch: the request's prefill moves no layout epoch, so nothing the load prepared is
+        // retired, the request prepares nothing and both bucket edges it crosses are resident switches.
+        assert_eq!(
+            epoch0, epoch1,
+            "cycle {i}: the request's prefill grew the pre-grown shared scratch"
+        );
+        assert_eq!(
+            s.resident, buckets,
+            "cycle {i}: every bucket program is still resident"
+        );
+        assert_eq!(
+            s.counters.prepares, prepares0,
+            "cycle {i}: the request prepared a program"
+        );
+        assert!(
+            s.counters.resident_hits >= hits0 + 2,
+            "cycle {i}: the 128/129 and 192/193 edges are resident switches: {:?}",
+            s.counters
         );
         // Unload as the daemon does: free the bundle (its resident programs first), then return the pool.
         Box::new(b).free_gpu(&mut gpu);

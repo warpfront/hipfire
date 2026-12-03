@@ -79,12 +79,60 @@ pub struct OwnedLoadReport {
     pub kv: &'static str,
     /// Prepared programs resident when the preparation ended.
     pub resident: usize,
-    /// Wall ms of the whole preparation (synthetic tokens, every prepare and check; not the session reset).
+    /// Wall ms of the whole preparation (the scratch pre-grow, the synthetic tokens, every prepare and check;
+    /// not the final session reset).
     pub ms: f64,
     /// A synthetic token that did not take the expected route ends the preparation early; the rows still say
     /// why (a veto declines the route, so the second token runs on the incumbent).
     pub abandoned: Option<String>,
+    /// The pre-grow of the shared prefill scratch that ran before any bucket program was prepared.
+    pub pregrow: ScratchPregrow,
     pub rows: Vec<ProgramRow>,
+}
+
+/// What the load's pre-grow of the shared prefill scratch did. A prefill chunk grows the shared scratch (and
+/// moves its layout epoch, which retires every resident program prepared before it) up to the size of the
+/// widest chunk the load admits; the load runs one such chunk before it prepares the bucket programs, so the
+/// programs it prepares are at the layout every later prefill of the load leaves.
+#[derive(Clone, Debug, PartialEq)]
+pub enum ScratchPregrow {
+    /// One prefill of `rows` synthetic tokens ran (`rows` = the load's prefill block, capped at `max_seq`), and
+    /// the session was reset after it. `device_mib` is the device memory it left allocated (the drop of HIP's
+    /// free figure: scratch slots plus the pool's parked working set); `admitted_mib` is the working set the
+    /// load's VRAM admission reserved for that block ([`crate::gpu_prefill::PrefillBlockPlan`]). `epoch` is
+    /// the shared scratch growth epoch before and after.
+    Grown {
+        rows: usize,
+        ms: f64,
+        device_mib: u64,
+        admitted_mib: u64,
+        epoch: (u64, u64),
+    },
+    /// Nothing was pre-grown (the reason): the first prefill that grows the scratch retires the programs
+    /// prepared at the load, and the buckets prepare again at their next token.
+    Skipped(String),
+}
+
+impl ScratchPregrow {
+    fn to_json(&self) -> Value {
+        match self {
+            Self::Grown {
+                rows,
+                ms,
+                device_mib,
+                admitted_mib,
+                epoch,
+            } => json!({
+                "state": "grown",
+                "rows": rows,
+                "ms": ms,
+                "device_mib": device_mib,
+                "admitted_mib": admitted_mib,
+                "epoch": [epoch.0, epoch.1],
+            }),
+            Self::Skipped(reason) => json!({"state": "skipped", "reason": reason}),
+        }
+    }
 }
 
 /// What a load's owned preparation did.
@@ -116,6 +164,7 @@ impl OwnedLoadPrep {
                 "resident": r.resident,
                 "ms": r.ms,
                 "abandoned": r.abandoned,
+                "scratch_pregrow": r.pregrow.to_json(),
                 "programs": r.rows.iter().map(ProgramRow::to_json).collect::<Vec<_>>(),
             }),
         }
@@ -338,6 +387,13 @@ mod tests {
             resident: 2,
             ms: 99.0,
             abandoned: Some("took Pm4".into()),
+            pregrow: ScratchPregrow::Grown {
+                rows: 2048,
+                ms: 410.0,
+                device_mib: 812,
+                admitted_mib: 896,
+                epoch: (1, 3),
+            },
             rows,
         });
         assert_eq!(ran.resident(), Some(2));
@@ -345,6 +401,14 @@ mod tests {
         assert_eq!(j["state"], "ran");
         assert_eq!(j["kv"], "q8");
         assert_eq!(j["abandoned"], "took Pm4");
+        assert_eq!(
+            j["scratch_pregrow"],
+            json!({"state": "grown", "rows": 2048, "ms": 410.0, "device_mib": 812, "admitted_mib": 896, "epoch": [1, 3]})
+        );
+        assert_eq!(
+            ScratchPregrow::Skipped("no blocked prefill".into()).to_json(),
+            json!({"state": "skipped", "reason": "no blocked prefill"})
+        );
         let p = j["programs"].as_array().unwrap();
         assert_eq!(p.len(), 3);
         assert_eq!(p[0]["bucket"], json!([1, 128]));
