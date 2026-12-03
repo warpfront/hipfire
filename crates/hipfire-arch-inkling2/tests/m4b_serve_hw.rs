@@ -1027,6 +1027,78 @@ fn m4b_s4_purity() {
     eprintln!("m4b_s4_purity on: recorded");
 }
 
+/// G4 parity capture (gfx1100 only): the REAL retained Redline PM4 tape of the decode body and the REAL served
+/// owned program IB of the same bucket in one process, raw words beside the owned parity digest. Writes
+/// `$S4_OUT/xtx-redline-<codec>-<cap>.u32`, `xtx-owned-<codec>-<cap>.u32` (kernarg addresses normalized to
+/// owners) and `xtx-parity-<codec>-<cap>.json`. Feed both to `scripts/railgun/g4-ib-census.py`.
+#[test]
+#[ignore = "needs the typed-XTS artifact, a receipt corpus and a gfx1100 card"]
+fn xtx_g4_parity_capture() {
+    let (mut gpu, mut b, toks) = setup(true, true);
+    assert!(
+        !gpu.arch_caps.is_gfx1151(),
+        "xtx_g4_parity_capture is gfx1100 only"
+    );
+    warm(&mut b, &mut gpu, &toks);
+    let sch = schedule(&b);
+    let a = sch[0];
+    let visit = |b: &mut Inkling2Bundle, gpu: &mut Gpu| {
+        reset(b, gpu);
+        advance(b, gpu, &toks, a.0);
+        for i in 0..a.1 {
+            let mut l = Vec::new();
+            forward_plain_ar_gpu(b, gpu, toks[a.0 + i], a.0 + i, &mut l)
+                .unwrap_or_else(|e| panic!("token {}: {e}", a.0 + i));
+        }
+    };
+    let dir = std::env::var("S4_OUT").expect("S4_OUT");
+    std::fs::create_dir_all(&dir).expect("out dir");
+    let tag = format!("{:?}-{}", codec(), cap());
+    let write_words = |name: &str, w: &[u32]| {
+        let bytes: Vec<u8> = w.iter().flat_map(|v| v.to_le_bytes()).collect();
+        std::fs::write(format!("{dir}/{name}-{tag}.u32"), bytes).expect("dump");
+    };
+    set_lab_route_to_r(&mut b, true).unwrap();
+    visit(&mut b, &mut gpu);
+    let redline = gpu
+        .lab_retained_pm4_gfx11_dwords()
+        .expect("the retained Redline IB (a gfx11 single-queue tape)");
+    write_words("xtx-redline", &redline);
+    set_lab_route_to_r(&mut b, false).unwrap();
+    let c0 = owned_stats(&b).unwrap().counters;
+    visit(&mut b, &mut gpu);
+    let c1 = owned_stats(&b).unwrap().counters;
+    assert_eq!(
+        (
+            c1.owned_steps - c0.owned_steps,
+            c1.fallback_tokens - c0.fallback_tokens
+        ),
+        (3, 0),
+        "bucket A ran owned"
+    );
+    let owned = hipfire_arch_inkling2::decode_serve::owned_served_ib(&b)
+        .expect("a held exact-gfx1100 owned program");
+    write_words("xtx-owned", &owned.dwords);
+    let census = hipfire_arch_inkling2::decode_serve::owned_served_plan(&b).expect("served plan");
+    std::fs::write(
+        format!("{dir}/xtx-parity-{tag}.json"),
+        serde_json::to_vec_pretty(&json!({
+            "codec": format!("{:?}", codec()), "cap": cap(), "bucket_visit": [a.0, a.1],
+            "parity_digest": owned.parity_digest.clone().map_err(|e| e.to_string()).ok(),
+            "parity_digest_error": owned.parity_digest.clone().err(),
+            "nodes": owned.symbols.len(), "symbols": owned.symbols,
+            "redline_dwords": redline.len(), "owned_dwords": owned.dwords.len(),
+            "redline_sha256": sha_words(&redline), "owned_sha256": sha_words(&owned.dwords),
+            "served_internal": census.internal, "served_empty": census.empty_positions,
+            "served_inter_node": census.inter_node, "served_system": census.system_positions,
+            "served_other": census.other, "g4_witness": census.g4_witness,
+        }))
+        .expect("json"),
+    )
+    .expect("parity json");
+    eprintln!("xtx_g4_parity_capture: recorded {tag}");
+}
+
 // --------------------------------------------------- load / unload cycles
 
 /// This process's VRAM on the device at PCI address `bdf`, in KiB: `drm-memory-vram` summed over its distinct DRM

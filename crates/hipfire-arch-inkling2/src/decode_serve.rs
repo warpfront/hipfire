@@ -1330,6 +1330,12 @@ pub mod owned_glue {
                 .map(|p| crate::railgun_decode::served_plan_census(p.admitted.plan()))
         }
 
+        /// Lab: the held program's served IB, symbols and parity digest (`None` while no program is held).
+        #[cfg(feature = "lab")]
+        pub(super) fn served_ib(&self) -> Option<crate::railgun_decode::LabServedIb> {
+            self.ctl.program().and_then(|p| p.admitted.lab_served_ib())
+        }
+
         /// Release the held program: its queue and its order token (idle: every owned step blocks to
         /// retirement). `false` when a quarantined program is retained instead.
         pub(super) fn release(&mut self, gpu: &mut Gpu) -> bool {
@@ -2053,6 +2059,18 @@ pub fn owned_served_plan(
         .and_then(|gs| gs.decode_serve.as_ref())
         .filter(|s| s.policy.is_some_and(|p| p != OwnedDecodePolicy::Incumbent))
         .and_then(|s| s.owned.served_plan_census())
+}
+
+/// Lab: the served IB (gfx11 dwords, kernarg addresses normalized), node symbols and parity digest of the load's
+/// held owned program (`None` before its first prepare, while on the incumbent policy, or off exact gfx1100).
+#[cfg(feature = "lab")]
+pub fn owned_served_ib(bundle: &Inkling2Bundle) -> Option<crate::railgun_decode::LabServedIb> {
+    bundle
+        .gpu_state
+        .as_ref()
+        .and_then(|gs| gs.decode_serve.as_ref())
+        .filter(|s| s.policy.is_some_and(|p| p != OwnedDecodePolicy::Incumbent))
+        .and_then(|s| s.owned.served_ib())
 }
 
 /// Lab: ask R for the following tokens (`true`) or let the owned route take them again (`false`): the per-call

@@ -1418,6 +1418,30 @@ impl AdmittedProgram {
         self.grant = other.grant.clone();
         self.attempted = other.attempted;
     }
+
+    /// Lab: the served owned program's node symbols, its parity census digest
+    /// (`railgun::parity::owned_table_digest` over the plan the program is SERVED under) and the retained
+    /// indirect buffer's gfx11 command dwords with kernarg addresses replaced by owners (exact gfx1100 only;
+    /// `None` on the Halo window).
+    #[cfg(feature = "lab")]
+    pub fn lab_served_ib(&self) -> Option<LabServedIb> {
+        match &self.transport {
+            Transport::Queue { queue, .. } => Some(LabServedIb {
+                symbols: self.program.nodes.iter().map(|n| n.symbol.clone()).collect(),
+                parity_digest: railgun::parity::owned_table_digest(&self.program, &self.plan),
+                dwords: queue.normalized_command_dwords().to_vec(),
+            }),
+            Transport::Halo { .. } => None,
+        }
+    }
+}
+
+/// Lab: what [`AdmittedProgram::lab_served_ib`] returns.
+#[cfg(feature = "lab")]
+pub struct LabServedIb {
+    pub symbols: Vec<String>,
+    pub parity_digest: Result<String, String>,
+    pub dwords: Vec<u32>,
 }
 
 /// The strict `UnreceiptedSystem` twin of an admitted queue program: the same program, kernarg images and grids
