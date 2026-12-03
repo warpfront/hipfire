@@ -2651,7 +2651,7 @@ Presence in the inventory means the token appears in source; it does **not** mea
 | `HIPFIRE_REDLINE_EVICT_WAIT_EXTENDED` | crates/redline-rocr/src/eviction.rs | developer |
 | `HIPFIRE_REDLINE_GAP_TIMING` | crates/rdna-compute/src/gap_timing.rs | developer |
 | `HIPFIRE_REDLINE_IB_POOL` | crates/rdna-compute/src/replay.rs | developer |
-| `HIPFIRE_REDLINE_LEDGER` | crates/hipfire-daemon/src/main.rs, crates/pm-census/src/ledger.rs | developer |
+| `HIPFIRE_REDLINE_LEDGER` | crates/hipfire-arch-inkling2/tests/window_replay_hw.rs, crates/hipfire-daemon/src/main.rs | developer |
 | `HIPFIRE_REDLINE_LEDGER_TIMING` | crates/pm-census/src/census.rs, crates/pm-census/src/ledger.rs | developer |
 | `HIPFIRE_REDLINE_PM4_PROGRESS` | crates/redline-dispatch/src/aql/replay.rs | developer |
 | `HIPFIRE_REDLINE_POOL_DEBUG` | crates/hipfire-config/src/lib.rs, crates/redline-rocr/src/runtime.rs | experimental |
