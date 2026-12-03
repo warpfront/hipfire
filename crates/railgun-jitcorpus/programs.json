@@ -11,10 +11,10 @@
     "sequence_hash": "4fb1c4344ce8b35d",
     "launches": 755,
     "unique_kernels": 19,
-    "source": "beta 3ca372671 gfx1201 Qwen3.6-27B decode fusions (3be1cdbe9, 899 -> 755 launches/token): /home/kaden/qcal/perf/decode-1201-r2/report.md §1 (H2 27B fp8 KV)"
+    "source": "pinned at 3ca372671, gfx1201 census run: Qwen3.6-27B decode fusions (3be1cdbe9, 899 -> 755 launches/token), H2 27B fp8 KV"
    },
    "nodes_from": {
-    "capture": "/home/kaden/qcal/railgun/m1p/out/capture/ctx512.json",
+    "capture": "923f0f22d3 gfx1201 ctx512 decode capture",
     "sequence_hash": "4fb1c4344ce8b35d",
     "launches": 755,
     "matches_golden": true,
@@ -53,11 +53,11 @@
     "source": "registry/redline-golden-v1.json"
    },
    "nodes_from": {
-    "capture": "hipx:/home/kaden/redline-results/gfx1030-guard-8dbdac414/gfx1100-parity.json",
+    "capture": "8dbdac414 gfx1100 parity capture",
     "sequence_hash": "43754a60ca25f47c",
     "launches": 604,
     "matches_golden": false,
-    "note": "Redline parity capture; module = legacy artifact stem {module}.hsaco; pre-reseal capture: no capture of the resealed golden exists on hipx/hiptrx"
+    "note": "Redline parity capture; module = legacy artifact stem {module}.hsaco; pre-reseal capture: no capture of the resealed golden exists"
    },
    "nodes": [
     ["fused_rmsnorm_mq_rotate_vecsum", "fused_rmsnorm_mq_rotate_vecsum"],
@@ -95,7 +95,7 @@
     "source": "registry/redline-golden-v1.json"
    },
    "nodes_from": {
-    "capture": "hipx:/home/kaden/redline-results/gfx1030-guard-8dbdac414/gfx1151-parity.json",
+    "capture": "8dbdac414 gfx1151 parity capture",
     "sequence_hash": "42f566b752920679",
     "launches": 604,
     "matches_golden": true,
@@ -138,11 +138,11 @@
     "source": "registry/redline-golden-v1.json"
    },
    "nodes_from": {
-    "capture": "hiptrx:/home/kaden/redline-results/gfx1030-guard-8dbdac414/gfx1201-parity.json",
+    "capture": "8dbdac414 gfx1201 parity capture",
     "sequence_hash": "3318ffca3daf2338",
     "launches": 733,
     "matches_golden": false,
-    "note": "Redline parity capture; module = legacy artifact stem {module}.hsaco; pre-reseal capture: no capture of the resealed golden exists on hipx/hiptrx"
+    "note": "Redline parity capture; module = legacy artifact stem {module}.hsaco; pre-reseal capture: no capture of the resealed golden exists"
    },
    "nodes": [
     ["fused_rmsnorm_mq_rotate", "fused_rmsnorm_mq_rotate"],

@@ -816,6 +816,7 @@ fn redline_case(
             source_sha256: file_sha.to_string(),
             extracted_by: EXTRACTED_BY.to_string(),
             commit: ctx.commit.clone(),
+            details: BTreeMap::new(),
         },
     );
     case.prompt = ctx.prompt.clone();
@@ -953,6 +954,13 @@ pub fn from_programs_manifest(path: &Path) -> Result<Vec<WorkloadCaseV1>, String
 /// mode is `RedlinePm4`: the manifest's `admission` states these are the
 /// sealed default Redline programs. With no twins file locatable, origins are
 /// `Unknown` (`unresolved`).
+///
+/// The case id is the content's: the manifest's `golden.source` and
+/// `nodes_from.{capture,note}` say where the golden and the node set came
+/// from, so they are kept in `provenance.details` (and the capture also as
+/// the fixture path), never in `config`; the join text names
+/// `pm_decode_twins.rs` by its repo-relative path. The same manifest read
+/// from another checkout, path or commit gives the same ids.
 pub fn from_programs_manifest_in(
     path: &Path,
     repo: Option<&Path>,
@@ -999,16 +1007,16 @@ pub fn from_programs_manifest_in(
             let (origin, join) = match &twins {
                 Some(t) if t.contains(&arch, module, kernel) => (
                     OriginV1::Pm,
+                    // The repo-relative path, not where this checkout lives:
+                    // the join text is part of the case id.
                     format!(
-                        "pm_decode twin: ({module}, {kernel}) is listed for {arch} in {}; artifact {artifact_gap}",
-                        t.source
+                        "pm_decode twin: ({module}, {kernel}) is listed for {arch} in {TWINS_RELPATH}; artifact {artifact_gap}"
                     ),
                 ),
-                Some(t) => (
+                Some(_) => (
                     OriginV1::Hipcc,
                     format!(
-                        "runtime-JIT hipcc module per the manifest; ({module}, {kernel}) is not a pm_decode twin for {arch} in {}; artifact {artifact_gap}",
-                        t.source
+                        "runtime-JIT hipcc module per the manifest; ({module}, {kernel}) is not a pm_decode twin for {arch} in {TWINS_RELPATH}; artifact {artifact_gap}"
                     ),
                 ),
                 None => (
@@ -1067,6 +1075,7 @@ pub fn from_programs_manifest_in(
                 source_sha256: sha.clone(),
                 extracted_by: EXTRACTED_BY.to_string(),
                 commit: commit.map(str::to_string),
+                details: BTreeMap::new(),
             },
         );
         let mut put = |k: &str, v: Option<String>| {
@@ -1094,14 +1103,21 @@ pub fn from_programs_manifest_in(
                 "golden.unique_kernels",
                 g.get("unique_kernels").map(Value::to_string),
             );
-            put("golden.source", jstr(g, "source").map(str::to_string));
+        }
+        // Where the golden and the node set came from is provenance, not
+        // content: the case id must not depend on a capture's path or on the
+        // prose around it, so these go in `provenance.details`.
+        let mut details = BTreeMap::new();
+        let mut locate = |k: &str, v: Option<&str>| {
+            if let Some(v) = v {
+                details.insert(k.to_string(), v.to_string());
+            }
+        };
+        if let Some(g) = p.get("golden") {
+            locate("golden.source", jstr(g, "source"));
         }
         let mut matches_golden = None;
         if let Some(nf) = p.get("nodes_from") {
-            put(
-                "nodes_from.capture",
-                jstr(nf, "capture").map(str::to_string),
-            );
             put(
                 "nodes_from.sequence_hash",
                 jstr(nf, "sequence_hash").map(str::to_string),
@@ -1114,9 +1130,12 @@ pub fn from_programs_manifest_in(
                 "nodes_from.matches_golden",
                 nf.get("matches_golden").map(Value::to_string),
             );
-            put("nodes_from.note", jstr(nf, "note").map(str::to_string));
+            locate("nodes_from.capture", jstr(nf, "capture"));
+            locate("nodes_from.note", jstr(nf, "note"));
             matches_golden = nf.get("matches_golden").and_then(Value::as_bool);
             if let Some(cap) = jstr(nf, "capture") {
+                // The fixture's content hash is not recorded, and its path is
+                // excluded from the id: the fixture is its name and kind.
                 case.fixtures.push(FixtureV1 {
                     name: "nodes_from.capture".to_string(),
                     kind: "captured".to_string(),
@@ -1126,6 +1145,7 @@ pub fn from_programs_manifest_in(
                 });
             }
         }
+        case.provenance.details = details;
         case.state.notes.push(
             "node-set manifest: per-node calls are not recorded (calls = 0), no geometry or kernargs"
                 .to_string(),
@@ -1372,6 +1392,7 @@ pub fn from_rocprof(
             source_sha256: trace.source.sha256.clone(),
             extracted_by: EXTRACTED_BY.to_string(),
             commit: ctx.commit.clone().or_else(|| inv.commit.clone()),
+            details: BTreeMap::new(),
         },
     );
     case.prompt = ctx.prompt.clone();
@@ -1628,6 +1649,7 @@ pub fn from_pm_loop_record_with(
             ),
             extracted_by: EXTRACTED_BY.to_string(),
             commit: commit.map(str::to_string),
+            details: BTreeMap::new(),
         },
     );
     case.device = record
@@ -2064,6 +2086,218 @@ pub static GFX9999_TWINS: &[NativeKernelBundle] = &[
         // No twins on other arches.
         for c in cases.iter().filter(|c| c.arch != "gfx1201") {
             assert!(c.chain.iter().all(|n| n.object.origin == OriginV1::Hipcc));
+        }
+    }
+
+    const TWINS_FIXTURE: &str = r#"
+macro_rules! twin { ($module:literal) => {}; }
+pub static GFX1201_TWINS: &[NativeKernelBundle] = &[
+    twin!("mod_a", "file_a", &["k_a"], source = "00"),
+];
+"#;
+
+    /// A repo root under the scratch dir holding only `pm_decode_twins.rs`.
+    fn twins_repo(name: &str) -> PathBuf {
+        let repo = tmp(name);
+        let dir = repo.join(TWINS_RELPATH).parent().unwrap().to_path_buf();
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(repo.join(TWINS_RELPATH), TWINS_FIXTURE).unwrap();
+        repo
+    }
+
+    fn programs_doc() -> Value {
+        serde_json::json!({
+            "schema": "railgun-admitted-programs",
+            "version": 1,
+            "admission": "the sealed default Redline programs",
+            "programs": [{
+                "id": "model-gfx1201",
+                "arch": "gfx1201",
+                "route": "a route",
+                "golden": {
+                    "sequence_hash": "00aa",
+                    "launches": 2,
+                    "unique_kernels": 2,
+                    "source": "beta 3ca372671 gfx1201 decode: /home/someone/perf/report.md"
+                },
+                "nodes_from": {
+                    "capture": "hostx:/home/someone/run-1/ctx512.json",
+                    "sequence_hash": "00aa",
+                    "launches": 2,
+                    "matches_golden": true,
+                    "note": "capture made on hostx"
+                },
+                "nodes": [["k_a", "mod_a"], ["k_b", "mod_b"]]
+            }]
+        })
+    }
+
+    /// Extract the one program of `doc`, written under `<name>/programs.json`.
+    fn extract_programs(
+        name: &str,
+        repo: &Path,
+        doc: &Value,
+        commit: Option<&str>,
+    ) -> WorkloadCaseV1 {
+        let dir = tmp(name);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("programs.json");
+        std::fs::write(&path, serde_json::to_vec_pretty(doc).unwrap()).unwrap();
+        let mut cases = from_programs_manifest_in(&path, Some(repo), commit).unwrap();
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert_eq!(cases.len(), doc["programs"].as_array().unwrap().len());
+        let case = cases.remove(0);
+        case.verify_id().unwrap();
+        case
+    }
+
+    #[test]
+    fn programs_manifest_case_id_ignores_where_files_lived() {
+        let repo_a = twins_repo("ids-repo-a");
+        let repo_b = twins_repo("ids-repo-b-elsewhere");
+        let base = extract_programs("ids-manifest-a", &repo_a, &programs_doc(), None);
+
+        let mut moved = programs_doc();
+        moved["programs"][0]["nodes_from"]["capture"] =
+            "1234abcd gfx1201 ctx512 decode capture".into();
+        moved["programs"][0]["nodes_from"]["note"] = "a different description".into();
+        moved["programs"][0]["golden"]["source"] = "pinned at 1234abcd, gfx1201 census run".into();
+        // A different manifest location, repo checkout location and commit.
+        let again = extract_programs(
+            "ids-manifest-b-elsewhere",
+            &repo_b,
+            &moved,
+            Some("feedface"),
+        );
+        std::fs::remove_dir_all(&repo_a).unwrap();
+        std::fs::remove_dir_all(&repo_b).unwrap();
+
+        // The test is meaningful: every location-bearing field really moved.
+        assert_ne!(base.provenance.source_path, again.provenance.source_path);
+        assert_ne!(
+            base.provenance.source_sha256,
+            again.provenance.source_sha256
+        );
+        assert_ne!(base.provenance.commit, again.provenance.commit);
+        assert_ne!(base.provenance.details, again.provenance.details);
+        assert_ne!(base.fixtures[0].path, again.fixtures[0].path);
+        assert_ne!(base, again);
+        // ...and none of it is in the id.
+        assert_eq!(base.case_id, again.case_id);
+        assert_eq!(base.fixtures[0].name, "nodes_from.capture");
+        assert_eq!(base.fixtures[0].sha256, None);
+        // None of it is in the content either.
+        let content = serde_json::to_string(&(&base.config, &base.chain, &base.state)).unwrap();
+        for lab in ["/home/", "hostx", "ctx512"] {
+            assert!(!content.contains(lab), "{lab} leaked into the case content");
+        }
+        for key in ["golden.source", "nodes_from.capture", "nodes_from.note"] {
+            assert!(base.provenance.details.contains_key(key), "{key}");
+            assert!(!base.config.contains_key(key), "{key} is still config");
+        }
+    }
+
+    #[test]
+    fn programs_manifest_case_id_changes_on_a_real_content_change() {
+        let repo = twins_repo("ids-content-repo");
+        let base = extract_programs("ids-content-base", &repo, &programs_doc(), None);
+        let edits: Vec<(&str, Box<dyn Fn(&mut Value)>)> = vec![
+            (
+                "node symbol",
+                Box::new(|d| d["programs"][0]["nodes"][1][0] = "k_c".into()),
+            ),
+            (
+                "node module",
+                Box::new(|d| d["programs"][0]["nodes"][1][1] = "mod_c".into()),
+            ),
+            (
+                "node order",
+                Box::new(|d| d["programs"][0]["nodes"].as_array_mut().unwrap().reverse()),
+            ),
+            (
+                "node removed",
+                Box::new(|d| {
+                    d["programs"][0]["nodes"].as_array_mut().unwrap().pop();
+                }),
+            ),
+            (
+                "program id",
+                Box::new(|d| d["programs"][0]["id"] = "other-gfx1201".into()),
+            ),
+            (
+                "golden launches",
+                Box::new(|d| d["programs"][0]["golden"]["launches"] = 3.into()),
+            ),
+            (
+                "golden sequence_hash",
+                Box::new(|d| d["programs"][0]["golden"]["sequence_hash"] = "ff".into()),
+            ),
+            (
+                "capture sequence_hash",
+                Box::new(|d| d["programs"][0]["nodes_from"]["sequence_hash"] = "ff".into()),
+            ),
+            (
+                "capture launches",
+                Box::new(|d| d["programs"][0]["nodes_from"]["launches"] = 3.into()),
+            ),
+            (
+                "matches_golden",
+                Box::new(|d| d["programs"][0]["nodes_from"]["matches_golden"] = false.into()),
+            ),
+            (
+                "route",
+                Box::new(|d| d["programs"][0]["route"] = "another route".into()),
+            ),
+            (
+                "admission",
+                Box::new(|d| d["admission"] = "another admission".into()),
+            ),
+        ];
+        for (name, edit) in edits {
+            let mut doc = programs_doc();
+            edit(&mut doc);
+            let other = extract_programs("ids-content-edit", &repo, &doc, None);
+            assert_ne!(other.case_id, base.case_id, "{name} did not change the id");
+        }
+        // The arch is content (it also selects the twins list).
+        let mut doc = programs_doc();
+        doc["programs"][0]["arch"] = "gfx1100".into();
+        let other = extract_programs("ids-content-arch", &repo, &doc, None);
+        assert_ne!(other.arch, base.arch);
+        assert_ne!(other.case_id, base.case_id, "arch did not change the id");
+        // A node that stops being a pm_decode twin changes origin and id.
+        let mut doc = programs_doc();
+        doc["programs"][0]["nodes"][0][1] = "mod_z".into();
+        let other = extract_programs("ids-content-twin", &repo, &doc, None);
+        assert_ne!(other.case_id, base.case_id);
+        std::fs::remove_dir_all(&repo).unwrap();
+    }
+
+    #[test]
+    fn real_programs_manifest_case_ids_ignore_capture_and_golden_source_text() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let path = root.join("crates/railgun-jitcorpus/programs.json");
+        let base = from_programs_manifest_in(&path, Some(&root), None).unwrap();
+        let mut doc: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        for p in doc["programs"].as_array_mut().unwrap() {
+            p["golden"]["source"] = "rewritten".into();
+            if p["nodes_from"].get("capture").is_some() {
+                p["nodes_from"]["capture"] = "rewritten".into();
+            }
+            if p["nodes_from"].get("note").is_some() {
+                p["nodes_from"]["note"] = "rewritten".into();
+            }
+        }
+        let dir = tmp("real-manifest");
+        std::fs::create_dir_all(&dir).unwrap();
+        let moved_path = dir.join("programs.json");
+        std::fs::write(&moved_path, serde_json::to_vec_pretty(&doc).unwrap()).unwrap();
+        let moved = from_programs_manifest_in(&moved_path, Some(&root), Some("abc")).unwrap();
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert_eq!(base.len(), moved.len());
+        for (a, b) in base.iter().zip(&moved) {
+            assert_ne!(a.provenance, b.provenance);
+            assert_eq!(a.case_id, b.case_id, "{}", a.config["manifest.program_id"]);
         }
     }
 

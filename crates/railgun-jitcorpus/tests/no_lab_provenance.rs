@@ -2,9 +2,10 @@
 // Copyright (c) 2026 Kaden Schutt
 // hipfire — see LICENSE and NOTICE in the project root.
 
-//! The checked corpus program lists (`programs/*.jsonl`, comment lines included) ship in the binary
-//! and the source tree: provenance in them names a commit, an arch and a census run, never a lab
-//! host, an absolute home path or a scheduler job id. CPU only.
+//! The checked corpus program lists (`programs/*.jsonl`, comment lines included) and the admitted
+//! programs manifest (`programs.json`) ship in the binary and the source tree: provenance in them
+//! names a commit, an arch and a census run, never a lab host, an absolute home path or a
+//! scheduler job id. CPU only.
 use std::path::Path;
 
 /// Every lab-provenance token of `text`, as `(line, token)`.
@@ -73,6 +74,21 @@ fn no_corpus_program_list_names_a_lab_host_home_path_or_job_id() {
     assert!(
         bad.is_empty(),
         "lab provenance in corpus program lists:\n{}",
+        bad.join("\n")
+    );
+}
+
+#[test]
+fn the_admitted_programs_manifest_names_no_lab_host_home_path_or_job_id() {
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("programs.json");
+    let text = std::fs::read_to_string(&path).unwrap();
+    let bad: Vec<String> = lab_tokens(&text)
+        .into_iter()
+        .map(|(line, token)| format!("programs.json:{line}: {token}"))
+        .collect();
+    assert!(
+        bad.is_empty(),
+        "lab provenance in the admitted programs manifest (capture and golden source name a commit, an arch and what was captured):\n{}",
         bad.join("\n")
     );
 }
