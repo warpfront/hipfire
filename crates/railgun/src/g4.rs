@@ -1287,11 +1287,12 @@ const PRODUCT_MIXED_PROFILES: &[(&str, &str)] = &[];
 /// screen fixture at ctx 128 and 2048 for N = 64 and 1072, the route-real arms
 /// (fused route row, 1072 nodes; split route row, 1120 nodes) at ctx 128 and
 /// 2048 (all eight share the record `LAB_PIN_RECORD`), and the real-kernel D(1)
-/// chain (its own record `LAB_CHAIN_RECORD`); then the 24 distinct digests of
+/// chain (its own record `LAB_CHAIN_RECORD`); then the 16 distinct digests of
 /// the B3 inventory of the exact-gfx1201 Q8 owned decode program (split and
-/// fused route row over the caps 2053, 4100, 8200, 4096 and 32768), captured
-/// the same way from a build with pure receipts and reproduced from a second
-/// fresh build (record `LAB_B3_RECORD`). A lab approval, not a hardware verdict
+/// fused route row; two cap classes, `AtOrBelowFloor` for caps up to 8192 and
+/// `AboveFloor` above it, see `owned_cap_class`), captured the same way from a
+/// build with pure receipts and an own-allocation tau table (record
+/// `LAB_B3_RECORD`). A lab approval, not a hardware verdict
 /// on the mixed trace.
 #[cfg(feature = "lab")]
 const LAB_MIXED_PROFILES: &[(&str, &str)] = &[
@@ -1340,124 +1341,84 @@ const LAB_MIXED_PROFILES: &[(&str, &str)] = &[
         "7fe8e541a5d4241a5cb1b1d15fe578b8386828d1b9f5ea9667b170c330fd38f9",
         LAB_CHAIN_RECORD,
     ),
-    // B3 split cap 32768 193..2048; split cap 32768 4097..8192; split cap 32768 8193..32768
+    // B3 fused AboveFloor bucket 2049..4096
     (
-        "0bc816915b9bbbe246fa93e25fb6273009b6b0c59f69322b0416e44c78112268",
+        "1da54c0424cb5ddbd8b5fd56dbef9a90843af570a7ad83f8c539eda5286d53a5",
         LAB_B3_RECORD,
     ),
-    // B3 split cap 8200 129..192
-    (
-        "1c7984ff167252ea68832bdb991a7cc4fb58f80c64b394f024a6abc313ea87b3",
-        LAB_B3_RECORD,
-    ),
-    // B3 fused cap 8200 129..192
-    (
-        "1cd8c2408de84302953d846c50619a298edb155f5503d1029d40096c16fc86d3",
-        LAB_B3_RECORD,
-    ),
-    // B3 fused cap 2053 1..128; fused cap 4100 1..128; fused cap 4096 1..128
+    // B3 fused AtOrBelowFloor bucket 1..128
     (
         "2555e6547c4985b1248be5367fec40522ed89a4c0c99072907003ca81bfa48d9",
         LAB_B3_RECORD,
     ),
-    // B3 fused cap 2053 129..192; fused cap 4100 129..192; fused cap 4096 129..192
+    // B3 fused AtOrBelowFloor bucket 129..192
     (
         "303eef14522ab060f889f4577e5b9bb96627bb3f2abafb41ff8135bde145651a",
         LAB_B3_RECORD,
     ),
-    // B3 fused cap 32768 193..2048; fused cap 32768 4097..8192; fused cap 32768 8193..32768
+    // B3 fused AboveFloor bucket 129..192
     (
-        "50c328a5c71cac981cf562a84fae3dfc88bd991dc0bb1bb28b619b712d0d78b4",
+        "3577c0ac1b25ca24b0c909fad3bcd8e39a50f59f7aabd769becdd7b14a8ca0e8",
         LAB_B3_RECORD,
     ),
-    // B3 fused cap 8200 1..128
+    // B3 split AboveFloor bucket 193..2048
     (
-        "5a41c8b36cc12e85ed1c9ba2734241b143c6c0c397e1244db2d0dc9a0c968ddd",
+        "5a702b234019b059eb0f9ad13acf3aa68c365f2aa1d2e25b3dcaf56936aa89c4",
         LAB_B3_RECORD,
     ),
-    // B3 fused cap 32768 2049..4096
-    (
-        "726274a1d4b31c18a8209af08b88ccd201aacba17bc983e44be5e76cfbfe1c34",
-        LAB_B3_RECORD,
-    ),
-    // B3 fused cap 2053 2049..2053; fused cap 4100 2049..4096; fused cap 4096 2049..4096
+    // B3 fused AtOrBelowFloor bucket 2049..4096
     (
         "79de88cef0c63ae5ecef7da8d0208c72cd1a39b5177d2dcf6504550b30f82b76",
         LAB_B3_RECORD,
     ),
-    // B3 split cap 2053 129..192; split cap 4100 129..192; split cap 4096 129..192
+    // B3 split AtOrBelowFloor bucket 129..192
     (
         "7b1c2bd84de96df70eba86b9fac23acbe22d3e29d4726b7e01c0aac09363caa8",
         LAB_B3_RECORD,
     ),
-    // B3 fused cap 32768 1..128
-    (
-        "7bafef24c66699bbc3011b5666fe19e725cf2c2a42efc0def4cbf87666cba75d",
-        LAB_B3_RECORD,
-    ),
-    // B3 fused cap 2053 193..2048; fused cap 4100 193..2048; fused cap 4100 4097..4100; fused cap 4096 193..2048
+    // B3 fused AtOrBelowFloor bucket 193..2048
     (
         "83d44193581b12f9ebec096ce3c61756ccced8f5bbb8d862f4bbd77b77904f76",
         LAB_B3_RECORD,
     ),
-    // B3 split cap 8200 193..2048; split cap 8200 4097..8192; split cap 8200 8193..8200
+    // B3 split AboveFloor bucket 1..128
     (
-        "8b4473aa1707b3ba4383c54ed143d0e14f65ce693afe28044d1cc4f8e73a5fea",
+        "8c64b09abcf081a41e714898c32da4919eb06ff6d803aab56cf5eb05a83f0b19",
         LAB_B3_RECORD,
     ),
-    // B3 fused cap 32768 129..192
+    // B3 fused AboveFloor bucket 193..2048
     (
-        "950d49f1f5eff1e22440b35b56b6a476a676a5a36b55a40320ad342f0a1b03d1",
+        "93782a187af7367d9689d6c7548d9b270722559ddfb4dc058ef8ef25ead090ec",
         LAB_B3_RECORD,
     ),
-    // B3 split cap 32768 129..192
+    // B3 split AboveFloor bucket 129..192
     (
-        "a961f95d9fc28fe41c3b996b180e5b56611c9d0d1f1974a3dbad651ca5efdff1",
+        "99b4c75cf82eaa63d180403f2dea61613506f87a256773aeb4db346bd6779410",
         LAB_B3_RECORD,
     ),
-    // B3 split cap 2053 2049..2053; split cap 4100 2049..4096; split cap 4096 2049..4096
+    // B3 split AboveFloor bucket 2049..4096
+    (
+        "acbe2e86f28fc65b29f21df91c136debeeb88252927128e9062f5e51ecc03d74",
+        LAB_B3_RECORD,
+    ),
+    // B3 split AtOrBelowFloor bucket 2049..4096
     (
         "c3bca935b5f2e57583ee8fac5d066e98212a28c88b3e69e990fd8ccf6594b239",
         LAB_B3_RECORD,
     ),
-    // B3 split cap 2053 193..2048; split cap 4100 193..2048; split cap 4100 4097..4100; split cap 4096 193..2048
+    // B3 split AtOrBelowFloor bucket 193..2048
     (
         "c54c834a2af3fba895ca7256cb627036e0c817223189db72ffbea3bc97e604c0",
         LAB_B3_RECORD,
     ),
-    // B3 split cap 2053 1..128; split cap 4100 1..128; split cap 4096 1..128
+    // B3 split AtOrBelowFloor bucket 1..128
     (
         "cb4d70d46120e578e7d00913b464fed485141de3e9befd06eb74cbb5bbf7829c",
         LAB_B3_RECORD,
     ),
-    // B3 fused cap 8200 2049..4096
+    // B3 fused AboveFloor bucket 1..128
     (
-        "d3af5855f5529bc04662f35f213a0682bd8d88d3ac037b3bd508b4147729ba9f",
-        LAB_B3_RECORD,
-    ),
-    // B3 split cap 32768 2049..4096
-    (
-        "e790794bd1cb64948878b9e6dfa3d78f5900b692c8f8d39e545ddc883e32c83d",
-        LAB_B3_RECORD,
-    ),
-    // B3 fused cap 8200 193..2048; fused cap 8200 4097..8192; fused cap 8200 8193..8200
-    (
-        "ed41a44ce8cdbe2da19dc109d5441cfb7a642fed44035cab7fb81efdf5118d6c",
-        LAB_B3_RECORD,
-    ),
-    // B3 split cap 8200 2049..4096
-    (
-        "ed832016cc275409feabda52e89f93d71144816c423149fdd70e59089893f92f",
-        LAB_B3_RECORD,
-    ),
-    // B3 split cap 32768 1..128
-    (
-        "f87b5a19a635110a95ecdf609b6a7721f55c4b7f8b3be54a0f7f1fc763ca98b2",
-        LAB_B3_RECORD,
-    ),
-    // B3 split cap 8200 1..128
-    (
-        "fa65ddb9fef411381f850ec17c461c187355b4e28057a9de0ee79ef6ff1a177d",
+        "fc9216d76ec6444e0758254f5e18ddc09113fd464c4efd99ed15ff13995a9cfe",
         LAB_B3_RECORD,
     ),
 ];
@@ -1470,11 +1431,11 @@ const LAB_PIN_RECORD: &str = "3e55f593fd3458e709540db5ec13f16cb9cf299614aa2e128e
 #[cfg(feature = "lab")]
 const LAB_CHAIN_RECORD: &str = "bea8d7d163fcf49acbceb86947d9f58ee16fdec13ce3f1d229937fa6f3cd0cc9";
 
-/// sha256 of the B3 inventory record (`INVENTORY-v2`): the 24 distinct profile
+/// sha256 of the B3 inventory record (`INVENTORY-v3`): the 16 distinct profile
 /// digests of the exact-gfx1201 Q8 owned decode program, split and fused route
-/// row, over the default-load caps 2053, 4100, 8200, 4096 and 32768.
+/// row, over its two cap classes (`owned_cap_class`).
 #[cfg(feature = "lab")]
-const LAB_B3_RECORD: &str = "025354d808b82f0cfe097d6dad6d5df8a760e7084b33ca3a353d1f24df3a8c1e";
+const LAB_B3_RECORD: &str = "2a628ef6e1b48c70cbccdf240d91ddf0003818bb665d3eb66c54fba2f6278f4e";
 
 fn compiled_mixed_profiles() -> Vec<(&'static str, &'static str)> {
     #[allow(unused_mut)]
@@ -2926,7 +2887,7 @@ mod tests {
         assert!(all.is_empty());
         #[cfg(feature = "lab")]
         {
-            assert_eq!(all.len(), 9 + 24);
+            assert_eq!(all.len(), 9 + 16);
             let is_sha = |s: &str| s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit());
             let mut seen = BTreeSet::new();
             for (digest, record) in &all {
