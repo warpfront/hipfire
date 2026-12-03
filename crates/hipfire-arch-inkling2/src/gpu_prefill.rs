@@ -387,6 +387,44 @@ fn pf_v2_enabled(gpu: &Gpu) -> bool {
     gpu.arch_caps.is_gfx1201() && (*PRODUCER_GU_V2 || *PRODUCER_DN_V2)
 }
 
+/// Whether this launch's grouped A8 SiTU down producer is the v2 twin [`PF_V2_DN_SYMBOL`]: the one predicate
+/// the launch follows ([`situ_down_v2_for`] under this process's `HIPFIRE_INK_PF_DN_V2` and the thread's owned
+/// substitution scope).
+pub fn situ_down_v2(gpu: &Gpu, cfg: &crate::config::Inkling2Config) -> bool {
+    situ_down_v2_for(
+        gpu.arch_caps.is_gfx1201(),
+        *PRODUCER_DN_V2,
+        rdna_compute::owned_subst::scope_active(),
+        cfg,
+    )
+}
+
+/// [`situ_down_v2`] with its inputs explicit. Inside the owned decode scope (`owned_scope`) the producer is
+/// always the grouped `ffn_situ_grouped_rotate_i8_gfx1201` (byte-identical output): railgun certifies it and
+/// not the v2 twin, whose pointer-table reads are base-memory-derived, so the owned program, its census and
+/// its corpus program name the grouped node whatever the switch. Elsewhere (prefill, retained and eager
+/// decode) the v2 twin runs when the switch is on, the arch is exact gfx1201 and the down shape admits it
+/// (last group half padding 1152 -> 1280, F32 betas the kernel's multiply-by-reciprocal / IEEE-divide pair
+/// covers).
+pub fn situ_down_v2_for(
+    gfx1201: bool,
+    switch: bool,
+    owned_scope: bool,
+    cfg: &crate::config::Inkling2Config,
+) -> bool {
+    let (inter, phys) = crate::weights::xts_down_dims(cfg);
+    gfx1201
+        && switch
+        && !owned_scope
+        && inter % 256 == 128
+        && phys == inter + 128
+        && MOE_GROUPED_BLOCK_M % 2 == 0
+        && cfg.situ_beta.is_finite()
+        && cfg.situ_beta != 0.0
+        && cfg.situ_linear_beta.is_finite()
+        && cfg.situ_linear_beta != 0.0
+}
+
 pub(crate) fn ensure_pf_kernels(gpu: &mut Gpu) -> Result<(), String> {
     for sym in PF_SYMBOLS {
         gpu.ensure_kernel_public(INKLING2_PF_MODULE, INKLING2_PF_HIP_SRC, sym)
@@ -3861,18 +3899,9 @@ fn experts_rows(
                     // three-stage chain + `ensure_int8_mmq_x`), straight into the A8 sidecar.
                     let reservation = hip(gpu.reserve_int8_mmq(phys, slots), "int8 reserve")?;
                     let (situ_beta, situ_linear_beta) = (cfg.situ_beta, cfg.situ_linear_beta);
-                    // v2 twin (byte-identical): last group half padding (1152 -> 1280), even grouped rows,
-                    // F32 betas the kernel's multiply-by-reciprocal / IEEE-divide pair covers.
-                    let dn_v2 = gpu.arch_caps.is_gfx1201()
-                        && *PRODUCER_DN_V2
-                        && inter % 256 == 128
-                        && phys == inter + 128
-                        && m_total % 2 == 0
-                        && MOE_GROUPED_BLOCK_M % 2 == 0
-                        && situ_beta.is_finite()
-                        && situ_beta != 0.0
-                        && situ_linear_beta.is_finite()
-                        && situ_linear_beta != 0.0;
+                    // v2 twin (byte-identical) when [`situ_down_v2`] selects it for this launch; the grouped
+                    // row count is a multiple of the (even) block, so even.
+                    let dn_v2 = situ_down_v2(gpu, cfg) && m_total % 2 == 0;
                     let prepared = if dn_v2 {
                         let (s1, s2) = mq_signs_ptrs(gpu)?;
                         let mut b = KernargBlob::new();

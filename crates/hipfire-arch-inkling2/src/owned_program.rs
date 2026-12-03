@@ -2997,6 +2997,42 @@ mod tests {
         }
     }
 
+    /// Producers-v2 on (`HIPFIRE_INK_PF_DN_V2`, the default) and off: outside the owned scope (prefill,
+    /// retained and eager decode) exact gfx1201 runs the v2 SiTU down twin when the switch is on; inside the
+    /// owned scope it is always the certifiable grouped producer, which is what the owned census and every
+    /// gfx1201 corpus program name, so the owned program is admitted with the switch on or off.
+    #[test]
+    fn the_owned_scope_keeps_the_grouped_situ_down_producer_with_producers_v2_on_or_off() {
+        const GROUPED: &str = "ffn_situ_grouped_rotate_i8_gfx1201";
+        const V2: &str = "ink_pf_situ_down_i8_v2";
+        let cfg = Inkling2Config::from_metadata_json(crate::TEST_METADATA).expect("config");
+        let v2 = |gfx1201, switch, owned| {
+            crate::gpu_prefill::situ_down_v2_for(gfx1201, switch, owned, &cfg)
+        };
+        assert!(v2(true, true, false), "switch on, prefill path: v2");
+        assert!(!v2(true, false, false), "switch off: grouped");
+        assert!(!v2(true, true, true), "switch on, owned scope: grouped");
+        assert!(!v2(true, false, true), "switch off, owned scope: grouped");
+        assert!(!v2(false, true, false), "not gfx1201: grouped");
+        for kv_f16 in [true, false] {
+            for fused in [false, true] {
+                let census = approved_census_gfx1201(kv_f16, fused);
+                assert_eq!(census[GROUPED], 48);
+                assert!(!census.contains_key(V2));
+            }
+        }
+        for id in [
+            PROGRAM_F16_GFX1201,
+            PROGRAM_Q8_GFX1201,
+            PROGRAM_F16_FUSED_GFX1201,
+            PROGRAM_Q8_FUSED_GFX1201,
+        ] {
+            let nodes = program_nodes(id).expect(id);
+            assert!(nodes.iter().any(|(s, _)| s == GROUPED), "{id}");
+            assert!(!nodes.iter().any(|(s, _)| s == V2), "{id}");
+        }
+    }
+
     #[test]
     fn the_gfx1201_strict_table_is_the_exact_product_table() {
         let t = strict_table(OwnedArch::Gfx1201).unwrap();
