@@ -1438,11 +1438,12 @@ impl AdmittedProgram {
                     // What RedlineParity serves off the origin card: the route-split writer-side
                     // boundaries lowered to `WaitIdle + System` (gfx1201 only; nothing is lowered elsewhere).
                     let mut off = self.plan.clone();
-                    let sites = if self.program.arch == "gfx1201" {
-                        railgun::parity::apply_route_split_system(&self.program, &mut off)
-                    } else {
-                        Vec::new()
-                    };
+                    let sites =
+                        if OwnedArch::from_name(&self.program.arch) == Some(OwnedArch::Gfx1201) {
+                            railgun::parity::apply_route_split_system(&self.program, &mut off)
+                        } else {
+                            Vec::new()
+                        };
                     railgun::parity::owned_table_digest(&self.program, &off)
                         .map(|digest| (digest, sites))
                 },
