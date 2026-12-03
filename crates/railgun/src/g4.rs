@@ -2783,7 +2783,7 @@ mod tests {
         assert_eq!(attach.rows, 4);
         assert!(fresh.rows.iter().all(|r| r.g4_receipt.is_some()));
         assert!(bare.rows.iter().all(|r| r.g4_receipt.is_none()));
-        let edits: [(&str, fn(&mut G4HostIdentity)); 6] = [
+        let edits: [(&str, fn(&mut G4HostIdentity)); 8] = [
             ("kernel", |h| h.kernel.push('x')),
             ("amdgpu_module_version", |h| {
                 h.amdgpu_module_version.push('x')
@@ -2795,6 +2795,14 @@ mod tests {
             }),
             ("queue_env", |h| {
                 h.queue_env.insert("GPU_MAX_HW_QUEUES".into(), "1".into());
+            }),
+            // mec2 and the `mes` param are recorded absent on this arch's driver; a present
+            // value differs from the table and refuses.
+            ("firmware", |h| {
+                h.firmware.insert("mec2".into(), "0x0000a".into());
+            }),
+            ("amdgpu_params", |h| {
+                h.amdgpu_params.insert("mes".into(), "1".into());
             }),
         ];
         for (field, edit) in edits {

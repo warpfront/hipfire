@@ -54,8 +54,9 @@
 //!   result rows, placement keys, the independent node's `aux`) are always separate ROCr
 //!   allocations, never the data. The class is a field of the receipt identity.
 //! * The live stack is validated, not just recorded: a field that is blank, `absent`, or not
-//!   the KFD value is an error, except firmware a gfx12 kernel does not expose (`mec2`), which
-//!   is recorded as inapplicable after checking the sysfs file does not exist.
+//!   the KFD value is an error, except a field this arch's driver does not expose (firmware
+//!   `mec2` on gfx11/gfx12, amdgpu param `mes` on gfx11), which is recorded as absent after
+//!   checking its sysfs file does not exist; a present value is validated as usual.
 //! * `--plan 'row:rung,rung;row:rung'` runs per-row rung lists in one invocation.
 //!   `--dry-plan` validates the stack, compiles the code object and prints the plan with no GPU
 //!   or HIP initialisation.
@@ -801,9 +802,18 @@ const ENV_NAMES: [&str; 4] = [
     "HSA_CU_MASK",
     "HSA_ENABLE_INTERRUPT",
 ];
-/// Firmware a gfx12 kernel does not expose (single MEC); only accepted when the sysfs file does
-/// not exist, and recorded as inapplicable.
-const GFX12_FW_INAPPLICABLE: [&str; 1] = ["mec2"];
+/// Stack fields an arch's driver does not expose: `(family, kind, name)`, `kind` is `fw` or
+/// `param`. An `absent` value is only accepted when the sysfs file does not exist, and is
+/// recorded as absent; the pinned gfx1100 and gfx1201 tables hold `absent` for these.
+const ARCH_ABSENT: [(Family, &str, &str); 3] = [
+    (Family::Gfx12, "fw", "mec2"),
+    (Family::Gfx11, "fw", "mec2"),
+    (Family::Gfx11, "param", "mes"),
+];
+
+fn arch_absent(family: Family, kind: &str, name: &str) -> bool {
+    ARCH_ABSENT.contains(&(family, kind, name))
+}
 
 /// A missing stack field is an error, not a blank: every identity string is non-empty and not
 /// `absent`, the PCI ids are hex, the KFD id equals the one read from the topology, all eight
@@ -813,6 +823,17 @@ fn validate_stack(
     arch: &str,
     family: Family,
     kfd: &Option<String>,
+) -> R<Value> {
+    validate_stack_in(stack, arch, family, kfd, Path::new("/sys"))
+}
+
+/// [`validate_stack`] against a sysfs root (tests pass a root that has no files).
+fn validate_stack_in(
+    stack: &G4HostIdentity,
+    arch: &str,
+    family: Family,
+    kfd: &Option<String>,
+    sysfs: &Path,
 ) -> R<Value> {
     let mut problems: Vec<String> = Vec::new();
     let mut inapplicable = Vec::new();
@@ -856,16 +877,14 @@ fn validate_stack(
         match stack.firmware.get(n).map(String::as_str) {
             None => problems.push(format!("firmware {n} missing")),
             Some("absent") => {
-                let file = format!(
-                    "/sys/bus/pci/devices/{}/fw_version/{n}_fw_version",
+                let file = sysfs.join(format!(
+                    "bus/pci/devices/{}/fw_version/{n}_fw_version",
                     stack.bus
-                );
-                if family == Family::Gfx12
-                    && GFX12_FW_INAPPLICABLE.contains(&n)
-                    && !Path::new(&file).exists()
-                {
+                ));
+                if arch_absent(family, "fw", n) && !file.exists() {
                     inapplicable.push(format!(
-                        "firmware.{n}: {file} does not exist on this kernel"
+                        "firmware.{n}: absent ({} does not exist on this arch's driver)",
+                        file.display()
                     ));
                 } else {
                     problems.push(format!("firmware {n} absent or unreadable"));
@@ -880,7 +899,18 @@ fn validate_stack(
     }
     for n in PARAM_NAMES {
         match stack.amdgpu_params.get(n).map(String::as_str) {
-            None | Some("absent") | Some("") => problems.push(format!("amdgpu param {n} missing")),
+            None | Some("") => problems.push(format!("amdgpu param {n} missing")),
+            Some("absent") => {
+                let file = sysfs.join(format!("module/amdgpu/parameters/{n}"));
+                if arch_absent(family, "param", n) && !file.exists() {
+                    inapplicable.push(format!(
+                        "amdgpu_params.{n}: absent ({} does not exist on this arch's driver)",
+                        file.display()
+                    ));
+                } else {
+                    problems.push(format!("amdgpu param {n} missing"));
+                }
+            }
             Some(_) => {}
         }
     }
@@ -2592,11 +2622,36 @@ mod tests {
         assert!(validate_stack(&t, "gfx1201", Family::Gfx12, &kfd).is_err());
         assert!(validate_stack(&s, "gfx1201", Family::Gfx12, &Some("GPU-2".into())).is_err());
         assert!(validate_stack(&s, "gfx1201", Family::Gfx12, &None).is_err());
-        // mec2 absent is only inapplicable when the sysfs file does not exist; this fake bus has none.
+        // A field absent on this arch's driver is recorded as absent only when its sysfs file
+        // does not exist; `none` has no files.
+        let none = Path::new("/nonexistent-sysfs-root");
         let mut t = s.clone();
         t.firmware.insert("mec2".into(), "absent".into());
-        let ok = validate_stack(&t, "gfx1201", Family::Gfx12, &kfd).unwrap();
+        let ok = validate_stack_in(&t, "gfx1201", Family::Gfx12, &kfd, none).unwrap();
         assert_eq!(ok["inapplicable"].as_array().unwrap().len(), 1);
-        assert!(validate_stack(&t, "gfx1100", Family::Gfx11, &kfd).is_err());
+        // gfx1100: mec2 firmware and the `mes` param absent are both recorded as absent.
+        let mut x = t.clone();
+        x.arch = "gfx1100".into();
+        let ok = validate_stack_in(&x, "gfx1100", Family::Gfx11, &kfd, none).unwrap();
+        assert_eq!(ok["inapplicable"].as_array().unwrap().len(), 1);
+        x.amdgpu_params.insert("mes".into(), "absent".into());
+        let ok = validate_stack_in(&x, "gfx1100", Family::Gfx11, &kfd, none).unwrap();
+        assert_eq!(ok["inapplicable"].as_array().unwrap().len(), 2);
+        // Not a wildcard: other absent fields still refuse on gfx1100, and `mes` stays required
+        // on gfx1201.
+        let mut y = x.clone();
+        y.firmware.insert("mec".into(), "absent".into());
+        assert!(validate_stack_in(&y, "gfx1100", Family::Gfx11, &kfd, none).is_err());
+        let mut y = x.clone();
+        y.amdgpu_params
+            .insert("sched_policy".into(), "absent".into());
+        assert!(validate_stack_in(&y, "gfx1100", Family::Gfx11, &kfd, none).is_err());
+        let mut y = t.clone();
+        y.amdgpu_params.insert("mes".into(), "absent".into());
+        assert!(validate_stack_in(&y, "gfx1201", Family::Gfx12, &kfd, none).is_err());
+        // A present-but-garbled mec2 is validated, not exempted.
+        let mut y = x.clone();
+        y.firmware.insert("mec2".into(), "garbage".into());
+        assert!(validate_stack_in(&y, "gfx1100", Family::Gfx11, &kfd, none).is_err());
     }
 }
