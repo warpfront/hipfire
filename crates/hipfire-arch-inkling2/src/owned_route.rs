@@ -5,8 +5,9 @@
 //! M4b slice 3, packet B1: the routing controller of the owned gfx1100 decode program `O` (lab only).
 //!
 //! The controller is the decision logic of the PM4-eligible branch of [`crate::decode_serve::DecodeServe::step`]
-//! and nothing else: it owns the verdict's counters (change 9), the sticky decline masks (change 8), the one
-//! active program of the load, the first-failure record, and the mapping of every transport result to a
+//! and nothing else: it owns the verdict's counters (change 9), the sticky decline masks (change 8), the
+//! resident prepared programs of the load (one per step key, a small bounded set, most recently used first),
+//! the first-failure record, and the mapping of every transport result to a
 //! [`DecodeHealth`] through [`classify`] (change 1). It touches the device only through [`OwnedHost`], so the
 //! CPU tests drive every row with a mock host and assert health, counters and that no second stage happened.
 //!
@@ -128,6 +129,19 @@ pub trait OwnedHost {
     fn retire(&mut self, program: Self::Program) {
         drop(program);
     }
+    /// How many prepared programs the load may keep resident at once (at least 1; a smaller answer reads as 1).
+    /// With 1 the controller is the one-active-program route: a key change retires the old program before the
+    /// new one is prepared. The default is 1.
+    fn resident_capacity(&self) -> usize {
+        1
+    }
+    /// Whether a program prepared for `held` can never run again once the step is keyed `new`, because what it
+    /// bakes (the load, or the shared scratch its kernel arguments name) was replaced. The controller retires
+    /// every such resident program as soon as it sees `new` (idle: every owned step blocks to retirement). The
+    /// default is `false`: a held program is only ever reused for an equal key.
+    fn stale(&self, _held: &Self::Key, _new: &Self::Key) -> bool {
+        false
+    }
 }
 
 struct Slot<P, K> {
@@ -144,7 +158,9 @@ pub struct OwnedController<P, K> {
     /// Latched by a state-inconsistency plan error; cleared by [`Self::reset_session`].
     session_sticky: Option<DeclineReason>,
     bucket_sticky: BTreeMap<BucketKey, DeclineReason>,
-    slot: Option<Slot<P, K>>,
+    /// The resident prepared programs, most recently used first: the first is the one the last step ran. At
+    /// most [`OwnedHost::resident_capacity`] of them; every key is distinct.
+    slots: Vec<Slot<P, K>>,
     /// A program whose queue may still be executing: never dropped.
     quarantined: Option<ManuallyDrop<P>>,
     /// The private logits vector `run` fills; swapped to the caller on a commit.
@@ -160,7 +176,7 @@ impl<P, K> Default for OwnedController<P, K> {
             load_sticky: None,
             session_sticky: None,
             bucket_sticky: BTreeMap::new(),
-            slot: None,
+            slots: Vec::new(),
             quarantined: None,
             logits: Vec::new(),
         }
@@ -233,25 +249,39 @@ impl<P, K: Clone + PartialEq> OwnedController<P, K> {
 
     /// Whether a program is held (idle).
     pub fn holds_program(&self) -> bool {
-        self.slot.is_some()
+        !self.slots.is_empty()
     }
 
-    /// The program held (idle) for the active key, if any.
+    /// How many prepared programs are resident (idle).
+    pub fn resident_len(&self) -> usize {
+        self.slots.len()
+    }
+
+    /// Whether the program of `key` is resident.
+    pub fn is_resident(&self, key: &K) -> bool {
+        self.slots.iter().any(|s| s.key == *key)
+    }
+
+    /// The program the last step ran (the most recently used resident one), if any.
     pub fn program(&self) -> Option<&P> {
-        self.slot.as_ref().map(|s| &s.program)
+        self.slots.first().map(|s| &s.program)
     }
 
-    /// Take the held program (idle) out of the controller, so the caller can return its device memory before
-    /// it drops ([`OwnedHost::retire`] does the same for a program the controller drops itself).
-    pub fn take_program(&mut self) -> Option<P> {
-        self.slot.take().map(|s| s.program)
+    /// Take every resident program (idle) out of the controller, most recently used first, so the caller can
+    /// return their device memory before they drop ([`OwnedHost::retire`] does the same for a program the
+    /// controller drops itself).
+    pub fn take_programs(&mut self) -> Vec<P> {
+        std::mem::take(&mut self.slots)
+            .into_iter()
+            .map(|s| s.program)
+            .collect()
     }
 
-    /// Drop the held program (idle: every step blocks to retirement). `false` when a quarantined program is
-    /// retained instead (its owners must not be freed).
+    /// Drop every resident program (idle: every step blocks to retirement). `false` when a quarantined program
+    /// is retained instead (its owners must not be freed).
     #[must_use]
     pub fn release(&mut self) -> bool {
-        self.slot = None;
+        self.slots.clear();
         self.quarantined.is_none()
     }
 
@@ -314,6 +344,9 @@ impl<P, K: Clone + PartialEq> OwnedController<P, K> {
             Ok(k) => k,
             Err(_) => return OwnedStep::ToR,
         };
+        // A resident program prepared for a replaced load or a replaced shared scratch names memory that may be
+        // gone: it can never match this key, so it is retired now, before anything else touches the device.
+        self.evict_stale(h, &key);
         if self.load_sticky.is_some()
             || self.session_sticky.is_some()
             || self.bucket_sticky.contains_key(&bucket)
@@ -328,43 +361,52 @@ impl<P, K: Clone + PartialEq> OwnedController<P, K> {
             self.counters.fallback_tokens += 1;
             return OwnedStep::ToR;
         }
-        if self.slot.as_ref().is_none_or(|s| s.key != key) {
-            // One active program per load: idle and destroy the old one before the new one exists.
-            if let Some(old) = self.slot.take() {
-                h.retire(old.program);
+        match self.slots.iter().position(|s| s.key == key) {
+            // The program of this key ran last: nothing to do.
+            Some(0) => {}
+            // A switch to a bucket whose program is already resident: no collect, author, admit, lower,
+            // attach or vet, and nothing is retired.
+            Some(i) => {
+                let hit = self.slots.remove(i);
+                self.slots.insert(0, hit);
+                self.counters.resident_hits += 1;
             }
-            self.counters.prepares += 1;
-            match h.prepare(&key) {
-                HostPrepared::Ready(program) => {
-                    self.slot = Some(Slot { key, program });
-                }
-                HostPrepared::Declined(d) => {
-                    self.record_decline(Some(bucket), d);
-                    self.counters.fallback_tokens += 1;
-                    return OwnedStep::ToR;
-                }
-                HostPrepared::Fatal(reason) => {
-                    let record = FailureRecord {
-                        phase: Phase::PreStage,
-                        step: FailStep::Release,
-                        quiescence: None,
-                        reason,
-                        position: pos as u32,
-                    };
-                    return self.fail(h, record, DecodeHealth::Quarantined);
+            None => {
+                // Over capacity: the least recently used programs are idled and destroyed before the new one
+                // exists (with capacity 1 that is the one-active-program route).
+                self.make_room(h);
+                self.counters.prepares += 1;
+                match h.prepare(&key) {
+                    HostPrepared::Ready(program) => {
+                        self.slots.insert(0, Slot { key, program });
+                    }
+                    HostPrepared::Declined(d) => {
+                        self.decline_prepared(h, bucket, d);
+                        self.counters.fallback_tokens += 1;
+                        return OwnedStep::ToR;
+                    }
+                    HostPrepared::Fatal(reason) => {
+                        let record = FailureRecord {
+                            phase: Phase::PreStage,
+                            step: FailStep::Release,
+                            quiescence: None,
+                            reason,
+                            position: pos as u32,
+                        };
+                        return self.fail(h, record, DecodeHealth::Quarantined);
+                    }
                 }
             }
         }
-        let Some(slot) = self.slot.as_mut() else {
+        let Some(slot) = self.slots.first_mut() else {
             return OwnedStep::ToR;
         };
         if !h.current(&slot.program) {
             if let Err(d) = h.revalidate(&mut slot.program) {
-                // A grant that cannot be revalidated: the program is dropped (idle) and the decline latches
-                // at its scope (a second revalidation at one free-counter value is bucket-sticky).
-                if let Some(old) = self.slot.take() {
-                    h.retire(old.program);
-                }
+                // A grant that cannot be revalidated: every resident program is dropped (idle; they were all
+                // admitted under the same registry generation) and the decline latches at its scope (a second
+                // revalidation at one free-counter value is bucket-sticky).
+                self.evict_all(h);
                 self.record_decline(Some(bucket), d);
                 self.counters.fallback_tokens += 1;
                 return OwnedStep::ToR;
@@ -374,7 +416,7 @@ impl<P, K: Clone + PartialEq> OwnedController<P, K> {
         self.counters.g4_admitted_steps += 1;
         let p = pos as u32;
         let outcome = {
-            let slot = self.slot.as_mut().expect("slot held above");
+            let slot = self.slots.first_mut().expect("slot held above");
             h.run(&mut slot.program, token, p, &mut self.logits)
         };
         match outcome {
@@ -401,18 +443,67 @@ impl<P, K: Clone + PartialEq> OwnedController<P, K> {
                     return OwnedStep::ToR;
                 }
                 if health == DecodeHealth::Quarantined {
-                    // The queue may still be executing: retain the program as a unit, never run its destructor.
-                    if let Some(s) = self.slot.take() {
-                        self.quarantined = Some(ManuallyDrop::new(s.program));
+                    // The queue may still be executing: retain the failing program as a unit, never run its
+                    // destructor. Every other resident program is idle (each blocked to retirement at its
+                    // last step and none was submitted since) and shares no allocation with it, so it is
+                    // retired like any dropped program: a quarantined load keeps nothing it does not need.
+                    if !self.slots.is_empty() {
+                        let failing = self.slots.remove(0);
+                        self.quarantined = Some(ManuallyDrop::new(failing.program));
                     }
+                    self.evict_all(h);
                 } else {
-                    // NeedsReset: invalidate the executable identity (the queue is idle: proven by the join).
-                    if let Some(old) = self.slot.take() {
-                        h.retire(old.program);
-                    }
+                    // NeedsReset: invalidate the executable identity (the queue is idle: proven by the join):
+                    // every resident program goes.
+                    self.evict_all(h);
                 }
                 self.fail(h, rec, health)
             }
+        }
+    }
+
+    /// Retire every resident program (idle).
+    fn evict_all<H: OwnedHost<Program = P, Key = K>>(&mut self, h: &mut H) {
+        for s in std::mem::take(&mut self.slots) {
+            h.retire(s.program);
+        }
+    }
+
+    /// Retire every resident program the host reports stale for `new` (idle).
+    fn evict_stale<H: OwnedHost<Program = P, Key = K>>(&mut self, h: &mut H, new: &K) {
+        let mut i = 0;
+        while i < self.slots.len() {
+            if h.stale(&self.slots[i].key, new) {
+                let gone = self.slots.remove(i);
+                h.retire(gone.program);
+            } else {
+                i += 1;
+            }
+        }
+    }
+
+    /// Retire the least recently used programs until one more fits under the host's capacity.
+    fn make_room<H: OwnedHost<Program = P, Key = K>>(&mut self, h: &mut H) {
+        let cap = h.resident_capacity().max(1);
+        while self.slots.len() >= cap {
+            let Some(old) = self.slots.pop() else { break };
+            h.retire(old.program);
+        }
+    }
+
+    /// A prepare declined: the decline latches at its scope. A load-sticky decline ends the owned route for
+    /// the load, so the resident programs (which can never run again) are retired; a bucket or per-call
+    /// decline leaves them resident.
+    fn decline_prepared<H: OwnedHost<Program = P, Key = K>>(
+        &mut self,
+        h: &mut H,
+        bucket: BucketKey,
+        d: Declined,
+    ) {
+        let load = d.scope == DeclineScope::LoadSticky;
+        self.record_decline(Some(bucket), d);
+        if load {
+            self.evict_all(h);
         }
     }
 }

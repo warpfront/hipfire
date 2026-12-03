@@ -203,7 +203,7 @@ pub fn run() {
     ];
     for (i, (prep, fb, st)) in steps.iter().enumerate() {
         let k = &counters[i];
-        log.push(json!({"request": i + 1, "prepares": k.prepares, "fallback_tokens": k.fallback_tokens, "sticky_hits": k.sticky_hits,
+        log.push(json!({"request": i + 1, "prepares": k.prepares, "resident_hits": k.resident_hits, "fallback_tokens": k.fallback_tokens, "sticky_hits": k.sticky_hits,
                         "owned_steps": k.owned_steps, "pm4_events": pm4_events[i]}));
         assert_eq!(
             (k.prepares, k.fallback_tokens, k.sticky_hits),

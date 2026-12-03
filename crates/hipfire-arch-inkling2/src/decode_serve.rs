@@ -1396,6 +1396,8 @@ pub mod owned_glue {
         pub quarantined: bool,
         /// Exact gfx1151: frozen eager warm tokens run (0 on gfx1100, whose warm token is R's).
         pub warm_steps: u64,
+        /// Prepared programs resident now (at most one per bucket of the load).
+        pub resident: usize,
         /// The K-step bitwise self-check of the admitted plan (per load): runs, steps, memo decisions.
         pub selfcheck: SelfCheckStats,
     }
@@ -1421,6 +1423,7 @@ pub mod owned_glue {
                 session_sticky: self.ctl.session_sticky().cloned(),
                 quarantined: self.ctl.is_quarantined(),
                 warm_steps: self.halo_warm_steps,
+                resident: self.ctl.resident_len(),
                 selfcheck: self.selfcheck.clone(),
             }
         }
@@ -1447,10 +1450,10 @@ pub mod owned_glue {
             self.ctl.program().and_then(|p| p.admitted.lab_served_ib())
         }
 
-        /// Release the held program: its queue and its order token (idle: every owned step blocks to
+        /// Release every resident program: each queue and order token (idle: every owned step blocks to
         /// retirement). `false` when a quarantined program is retained instead.
         pub(super) fn release(&mut self, gpu: &mut Gpu) -> bool {
-            if let Some(program) = self.ctl.take_program() {
+            for program in self.ctl.take_programs() {
                 program.retire(gpu);
             }
             self.halo_warm.clear();
@@ -1552,6 +1555,25 @@ pub mod owned_glue {
 
         fn retire(&mut self, program: OwnedProgram) {
             program.retire(self.gpu);
+        }
+
+        /// One resident program per bucket of the load (at most `BUCKET_CUTS` plus the capacity cut). The
+        /// programs share the load's arena, KV, conv, weights and tables, each owns its queue, kernarg and
+        /// indirect buffers and order token, and they run one at a time, so they coexist (no lease or grant is
+        /// exclusive: each program has its own registry generation stamp).
+        fn resident_capacity(&self) -> usize {
+            self.bundle
+                .gpu_state
+                .as_ref()
+                .and_then(|gs| gs.decode_arena.as_ref())
+                .map_or(1, |arena| arena.buckets().len().max(1))
+        }
+
+        /// A program names the load's arena and the shared scratch as of its key: a newer scratch growth epoch
+        /// (a longer prefill grew a shared buffer, moving one kernel argument) or another load makes it unusable
+        /// for any later key.
+        fn stale(&self, held: &DecodeStepKey, new: &DecodeStepKey) -> bool {
+            held.load_generation != new.load_generation || held.layout_epoch != new.layout_epoch
         }
 
         fn warmed(&self) -> bool {
@@ -2413,6 +2435,8 @@ mod owned_tests {
     /// A program that counts its drops: a quarantined program must never be dropped.
     struct Prog {
         drops: Rc<Cell<u32>>,
+        /// The key the program was prepared for.
+        id: u32,
     }
 
     impl Drop for Prog {
@@ -2455,6 +2479,16 @@ mod owned_tests {
         r_touched: u32,
         /// `admitted` answers this for the keys listed (key -> decline).
         unadmitted: BTreeMap<u32, Declined>,
+        /// How many programs the host lets the controller keep resident.
+        capacity: usize,
+        /// A key `epoch * 100 + bucket`: a program of another epoch is stale for a key of this one.
+        stale_by_epoch: bool,
+        /// The next `prepare` is a fatal setup error.
+        prepare_fatal: bool,
+        /// `prepare` and `retire` calls, in order (`"prepare 3"`, `"retire 3"`).
+        events: Vec<String>,
+        /// The key of every program the controller retired, in order.
+        retired: Vec<u32>,
     }
 
     impl Mock {
@@ -2462,6 +2496,8 @@ mod owned_tests {
             let mut buckets = BTreeMap::new();
             buckets.insert(0, bucket(1, 128));
             buckets.insert(1, bucket(129, 192));
+            buckets.insert(2, bucket(193, 2048));
+            buckets.insert(3, bucket(2049, 4096));
             Self {
                 warmed: true,
                 plan_err: false,
@@ -2478,6 +2514,11 @@ mod owned_tests {
                 drops: Rc::new(Cell::new(0)),
                 r_touched: 0,
                 unadmitted: BTreeMap::new(),
+                capacity: 1,
+                stale_by_epoch: false,
+                prepare_fatal: false,
+                events: Vec::new(),
+                retired: Vec::new(),
             }
         }
     }
@@ -2496,19 +2537,34 @@ mod owned_tests {
             if self.plan_err {
                 return Err("invalid input".into());
             }
-            Ok((self.key, self.buckets[&self.key]))
+            Ok((self.key, self.buckets[&(self.key % 100)]))
         }
         fn admitted(&self, key: &u32) -> Result<(), Declined> {
             self.unadmitted.get(key).cloned().map_or(Ok(()), Err)
         }
-        fn prepare(&mut self, _key: &u32) -> HostPrepared<Prog> {
+        fn prepare(&mut self, key: &u32) -> HostPrepared<Prog> {
             self.prepares += 1;
+            self.events.push(format!("prepare {key}"));
+            if std::mem::take(&mut self.prepare_fatal) {
+                return HostPrepared::Fatal("setup error".into());
+            }
             match self.prepare_declines.pop_front().flatten() {
                 Some(d) => HostPrepared::Declined(d),
                 None => HostPrepared::Ready(Prog {
                     drops: Rc::clone(&self.drops),
+                    id: *key,
                 }),
             }
+        }
+        fn retire(&mut self, p: Prog) {
+            self.events.push(format!("retire {}", p.id));
+            self.retired.push(p.id);
+        }
+        fn resident_capacity(&self) -> usize {
+            self.capacity
+        }
+        fn stale(&self, held: &u32, new: &u32) -> bool {
+            self.stale_by_epoch && held / 100 != new / 100
         }
         fn current(&self, _p: &Prog) -> bool {
             self.current
@@ -3184,6 +3240,300 @@ mod owned_tests {
             }
             assert!(ctl.first_failure().is_some());
         }
+    }
+
+    /// A mock host that keeps up to `capacity` programs resident and ages them by epoch (keys are
+    /// `epoch * 100 + bucket`).
+    fn resident_mock(capacity: usize) -> Mock {
+        let mut m = Mock::new();
+        m.capacity = capacity;
+        m.stale_by_epoch = true;
+        m
+    }
+
+    fn step_key(ctl: &mut Ctl, m: &mut Mock, key: u32) -> OwnedStep {
+        m.key = key;
+        ctl.step(m, 1, 4, &mut vec![])
+    }
+
+    fn sorted(mut v: Vec<u32>) -> Vec<u32> {
+        v.sort_unstable();
+        v
+    }
+
+    #[test]
+    fn a_switch_back_to_a_resident_bucket_does_no_prepare_and_retires_nothing() {
+        let mut ctl = Ctl::default();
+        let mut m = resident_mock(4);
+        for key in [0u32, 0, 1, 1, 0, 1, 0] {
+            assert_eq!(step_key(&mut ctl, &mut m, key), OwnedStep::Committed);
+        }
+        let c = ctl.counters();
+        assert_eq!((c.prepares, c.resident_hits, c.owned_steps), (2, 3, 7));
+        assert_eq!(m.prepares, 2, "the host prepared each bucket once");
+        assert_eq!(
+            m.events,
+            ["prepare 0", "prepare 1"],
+            "a switch back touches the device not at all"
+        );
+        assert!(m.retired.is_empty() && m.drops.get() == 0);
+        assert_eq!(ctl.resident_len(), 2);
+        assert!(ctl.is_resident(&0) && ctl.is_resident(&1));
+        assert!(c.is_clean());
+        assert_eq!(
+            ctl.program().map(|p| p.id),
+            Some(0),
+            "the last step's program is the active one"
+        );
+    }
+
+    #[test]
+    fn a_resident_hit_revalidates_its_own_stale_grant() {
+        let mut ctl = Ctl::default();
+        let mut m = resident_mock(4);
+        assert_eq!(step_key(&mut ctl, &mut m, 0), OwnedStep::Committed);
+        assert_eq!(step_key(&mut ctl, &mut m, 1), OwnedStep::Committed);
+        // The registry moved while bucket 0 was idle: its switch-back revalidates it, still without a prepare.
+        m.current = false;
+        assert_eq!(step_key(&mut ctl, &mut m, 0), OwnedStep::Committed);
+        assert_eq!((m.revalidations, m.prepares), (1, 2));
+        assert_eq!(ctl.counters().resident_hits, 1);
+    }
+
+    #[test]
+    fn a_newer_epoch_evicts_every_older_program_and_retires_each_once() {
+        let mut ctl = Ctl::default();
+        let mut m = resident_mock(4);
+        for key in [0u32, 1, 2] {
+            assert_eq!(step_key(&mut ctl, &mut m, key), OwnedStep::Committed);
+        }
+        assert_eq!(ctl.resident_len(), 3);
+        // A longer prefill grew the shared scratch: every key now carries epoch 1.
+        assert_eq!(step_key(&mut ctl, &mut m, 101), OwnedStep::Committed);
+        assert_eq!(
+            sorted(m.retired.clone()),
+            [0, 1, 2],
+            "each stale program retired exactly once"
+        );
+        assert_eq!(m.drops.get(), 3);
+        assert_eq!(
+            m.events.last().map(String::as_str),
+            Some("prepare 101"),
+            "the stale programs went before the new one was prepared"
+        );
+        assert_eq!(ctl.resident_len(), 1);
+        assert!(
+            !ctl.is_resident(&1),
+            "a stale key is never served from the map"
+        );
+        // Same epoch from here on: a second bucket prepares, a switch back is a hit, nothing else is retired.
+        assert_eq!(step_key(&mut ctl, &mut m, 100), OwnedStep::Committed);
+        assert_eq!(step_key(&mut ctl, &mut m, 101), OwnedStep::Committed);
+        assert_eq!(m.retired.len(), 3);
+        let c = ctl.counters();
+        assert_eq!((c.prepares, c.resident_hits), (5, 1));
+    }
+
+    #[test]
+    fn a_stale_program_goes_even_when_the_new_bucket_is_sticky_declined() {
+        let mut ctl = Ctl::default();
+        let mut m = resident_mock(4);
+        assert_eq!(step_key(&mut ctl, &mut m, 0), OwnedStep::Committed);
+        assert_eq!(step_key(&mut ctl, &mut m, 1), OwnedStep::Committed);
+        m.prepare_declines.push_back(Some(Declined {
+            scope: DeclineScope::BucketSticky,
+            reason: DeclineReason::TraceNotFullyDependent,
+        }));
+        assert_eq!(step_key(&mut ctl, &mut m, 102), OwnedStep::ToR);
+        assert_eq!(sorted(m.retired.clone()), [0, 1]);
+        assert_eq!(ctl.resident_len(), 0);
+        // The sticky bucket is declined in any epoch (the decline is the bucket's, not the key's).
+        assert_eq!(step_key(&mut ctl, &mut m, 2), OwnedStep::ToR);
+    }
+
+    #[test]
+    fn needs_reset_evicts_every_resident_program() {
+        let mut ctl = Ctl::default();
+        let mut m = resident_mock(4);
+        assert_eq!(step_key(&mut ctl, &mut m, 0), OwnedStep::Committed);
+        assert_eq!(step_key(&mut ctl, &mut m, 1), OwnedStep::Committed);
+        assert_eq!(step_key(&mut ctl, &mut m, 2), OwnedStep::Committed);
+        m.script
+            .push_back(fail(Phase::Staged, FailStep::StageH2d, None));
+        let r = step_key(&mut ctl, &mut m, 1);
+        assert_failed(&r, DecodeHealth::NeedsReset);
+        assert_eq!(
+            sorted(m.retired.clone()),
+            [0, 1, 2],
+            "the failing program and the idle ones, once each"
+        );
+        assert_eq!(m.drops.get(), 3);
+        assert_eq!(ctl.resident_len(), 0);
+        assert!(!ctl.is_quarantined());
+        // After the reset the load prepares anew.
+        assert_eq!(step_key(&mut ctl, &mut m, 0), OwnedStep::Committed);
+        assert_eq!(ctl.counters().prepares, 4);
+    }
+
+    #[test]
+    fn a_quarantine_retains_the_failing_program_and_retires_the_others() {
+        for failing_is_a_hit in [false, true] {
+            let mut ctl = Ctl::default();
+            let mut m = resident_mock(4);
+            assert_eq!(step_key(&mut ctl, &mut m, 0), OwnedStep::Committed);
+            assert_eq!(step_key(&mut ctl, &mut m, 1), OwnedStep::Committed);
+            assert_eq!(step_key(&mut ctl, &mut m, 2), OwnedStep::Committed);
+            let failing = if failing_is_a_hit { 0 } else { 2 };
+            m.script.push_back(fail(
+                Phase::Published,
+                FailStep::Wait,
+                Some(Quiescence::Unknown),
+            ));
+            let r = step_key(&mut ctl, &mut m, failing);
+            assert_failed(&r, DecodeHealth::Quarantined);
+            let want: Vec<u32> = (0..3).filter(|k| *k != failing).collect();
+            assert_eq!(
+                sorted(m.retired.clone()),
+                want,
+                "every other program retired once, idle"
+            );
+            assert_eq!(m.drops.get(), 2, "the failing program was never dropped");
+            assert!(ctl.is_quarantined());
+            assert_eq!(ctl.resident_len(), 0);
+            assert!(!ctl.release());
+            drop(ctl);
+            assert_eq!(
+                m.drops.get(),
+                2,
+                "neither a release nor the controller's drop runs its destructor"
+            );
+        }
+    }
+
+    #[test]
+    fn a_declined_bucket_leaves_the_other_buckets_resident() {
+        let mut ctl = Ctl::default();
+        let mut m = resident_mock(4);
+        assert_eq!(step_key(&mut ctl, &mut m, 0), OwnedStep::Committed);
+        assert_eq!(step_key(&mut ctl, &mut m, 1), OwnedStep::Committed);
+        m.prepare_declines.push_back(Some(Declined {
+            scope: DeclineScope::BucketSticky,
+            reason: DeclineReason::PartialAttach,
+        }));
+        assert_eq!(step_key(&mut ctl, &mut m, 2), OwnedStep::ToR);
+        assert!(m.retired.is_empty(), "a bucket decline retires nothing");
+        assert!(ctl.is_resident(&0) && ctl.is_resident(&1) && !ctl.is_resident(&2));
+        // The others keep serving from the map; the declined bucket sticks without another prepare.
+        assert_eq!(step_key(&mut ctl, &mut m, 0), OwnedStep::Committed);
+        assert_eq!(step_key(&mut ctl, &mut m, 2), OwnedStep::ToR);
+        assert_eq!(step_key(&mut ctl, &mut m, 1), OwnedStep::Committed);
+        let c = ctl.counters();
+        assert_eq!((c.prepares, c.resident_hits, c.sticky_hits), (3, 2, 1));
+        assert_eq!(m.prepares, 3);
+        // A load-sticky decline ends the owned route: the programs that can never run again go.
+        let mut ctl = Ctl::default();
+        let mut m = resident_mock(4);
+        assert_eq!(step_key(&mut ctl, &mut m, 0), OwnedStep::Committed);
+        assert_eq!(step_key(&mut ctl, &mut m, 1), OwnedStep::Committed);
+        m.prepare_declines.push_back(Some(Declined {
+            scope: DeclineScope::LoadSticky,
+            reason: DeclineReason::SelfCheckVeto("planted".into()),
+        }));
+        assert_eq!(step_key(&mut ctl, &mut m, 2), OwnedStep::ToR);
+        assert_eq!(sorted(m.retired.clone()), [0, 1]);
+        assert_eq!(ctl.resident_len(), 0);
+        assert_eq!(step_key(&mut ctl, &mut m, 0), OwnedStep::ToR);
+        assert_eq!(m.prepares, 3, "a load-sticky decline never prepares again");
+    }
+
+    #[test]
+    fn a_failed_revalidation_evicts_every_resident_program() {
+        let mut ctl = Ctl::default();
+        let mut m = resident_mock(4);
+        assert_eq!(step_key(&mut ctl, &mut m, 0), OwnedStep::Committed);
+        assert_eq!(step_key(&mut ctl, &mut m, 1), OwnedStep::Committed);
+        m.current = false;
+        m.revalidate.push_back(Err(Declined {
+            scope: DeclineScope::BucketSticky,
+            reason: DeclineReason::ReprepareDeclined,
+        }));
+        assert_eq!(step_key(&mut ctl, &mut m, 0), OwnedStep::ToR);
+        assert_eq!(sorted(m.retired.clone()), [0, 1]);
+        assert_eq!(ctl.resident_len(), 0);
+        assert!(ctl.bucket_sticky(&bucket(1, 128)).is_some());
+        assert!(ctl.bucket_sticky(&bucket(129, 192)).is_none());
+        // The other bucket re-prepares and runs owned.
+        m.current = true;
+        assert_eq!(step_key(&mut ctl, &mut m, 1), OwnedStep::Committed);
+    }
+
+    #[test]
+    fn the_resident_set_never_exceeds_the_host_capacity() {
+        let mut ctl = Ctl::default();
+        let mut m = resident_mock(2);
+        for key in [0u32, 1, 2, 1, 3, 0] {
+            assert_eq!(step_key(&mut ctl, &mut m, key), OwnedStep::Committed);
+            assert!(
+                ctl.resident_len() <= 2,
+                "key {key}: {} resident",
+                ctl.resident_len()
+            );
+        }
+        // 0, 1 | 2 pushes out the least recently used (0) | 1 is a hit | 3 pushes out 2 | 0 pushes out 1.
+        assert_eq!(m.retired, [0, 2, 1]);
+        assert_eq!(
+            m.events[..4],
+            ["prepare 0", "prepare 1", "retire 0", "prepare 2"]
+        );
+        let c = ctl.counters();
+        assert_eq!((c.prepares, c.resident_hits), (5, 1));
+        // A host that answers 0 is read as 1.
+        let mut ctl = Ctl::default();
+        let mut m = resident_mock(0);
+        assert_eq!(step_key(&mut ctl, &mut m, 0), OwnedStep::Committed);
+        assert_eq!(step_key(&mut ctl, &mut m, 1), OwnedStep::Committed);
+        assert_eq!(ctl.resident_len(), 1);
+    }
+
+    #[test]
+    fn a_capacity_one_host_is_the_one_active_program_route() {
+        let mut ctl = Ctl::default();
+        let mut m = Mock::new();
+        assert_eq!(m.capacity, 1);
+        for key in [0u32, 1, 0] {
+            assert_eq!(step_key(&mut ctl, &mut m, key), OwnedStep::Committed);
+        }
+        // Every key change is a prepare and the old program is retired BEFORE the new one exists.
+        assert_eq!(
+            m.events,
+            [
+                "prepare 0",
+                "retire 0",
+                "prepare 1",
+                "retire 1",
+                "prepare 0"
+            ]
+        );
+        let c = ctl.counters();
+        assert_eq!((c.prepares, c.resident_hits), (3, 0));
+        assert_eq!(ctl.resident_len(), 1);
+    }
+
+    #[test]
+    fn take_programs_hands_back_every_resident_program_once() {
+        let mut ctl = Ctl::default();
+        let mut m = resident_mock(4);
+        for key in [0u32, 1, 2] {
+            assert_eq!(step_key(&mut ctl, &mut m, key), OwnedStep::Committed);
+        }
+        assert!(ctl.holds_program());
+        let taken = ctl.take_programs();
+        assert_eq!(taken.iter().map(|p| p.id).collect::<Vec<_>>(), [2, 1, 0]);
+        assert!(!ctl.holds_program() && ctl.take_programs().is_empty());
+        assert!(ctl.release());
+        assert_eq!(m.drops.get(), 0, "taking is not dropping");
+        drop(taken);
+        assert_eq!(m.drops.get(), 3);
     }
 }
 

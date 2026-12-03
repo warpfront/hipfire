@@ -1837,7 +1837,12 @@ pub struct OwnedCounters {
     pub commits: u64,
     pub fallback_tokens: u64,
     pub sticky_hits: u64,
+    /// Programs prepared (collected, authored, admitted, lowered, attached, vetted): one per prepare run,
+    /// whether a step needed it or the load prepared it ahead.
     pub prepares: u64,
+    /// Bucket switches served from the resident programs: the step's program was already prepared, so the
+    /// switch did no prepare and retired nothing.
+    pub resident_hits: u64,
     /// Tokens the Halo hook sent to the eager step because the step plan failed (counted once per plan
     /// error; the token also counts in `fallback_tokens`, never as an owned step).
     pub plan_declines: u64,

@@ -1415,7 +1415,7 @@ impl Cell {
             "flips_localised": self.acc.flips,
             "owned_counters": {"owned_steps": c.owned_steps, "g4_admitted_steps": c.g4_admitted_steps,
                 "submits": c.submits, "retired": c.retired, "commits": c.commits,
-                "fallback_tokens": c.fallback_tokens, "sticky_hits": c.sticky_hits, "prepares": c.prepares,
+                "fallback_tokens": c.fallback_tokens, "sticky_hits": c.sticky_hits, "prepares": c.prepares, "resident_hits": c.resident_hits,
                 "prepares_expected": exp, "post_cold_fallback_delta": d(c.fallback_tokens, base.fallback_tokens)},
             "serve_counts": format!("{:?}", sv.counts),
             "pm4": {"replays": sv.pm4.replays, "recordings": sv.pm4.recordings, "warm_steps": sv.pm4.warm_steps, "releases": sv.pm4.releases},

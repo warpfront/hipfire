@@ -641,6 +641,13 @@ impl OwnedHost for LabHost<'_> {
     type Program = LabProgram;
     type Key = DecodeStepKey;
 
+    // The resident capacity stays the trait default (1): the cells derive `prepares` independently as one per
+    // O step whose key differs from the previous O step's, which is the one-active-program route. The staleness
+    // rule is the production host's.
+    fn stale(&self, held: &DecodeStepKey, new: &DecodeStepKey) -> bool {
+        held.load_generation != new.load_generation || held.layout_epoch != new.layout_epoch
+    }
+
     fn warmed(&self) -> bool {
         self.warmed
     }

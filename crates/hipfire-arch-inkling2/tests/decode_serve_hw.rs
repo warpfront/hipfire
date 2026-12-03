@@ -228,6 +228,9 @@ struct Rig {
     halo: bool,
     /// Buckets `(lo, hi)` of this load whose frozen warm token already ran (reset with the load).
     halo_warm: BTreeSet<(u32, u32)>,
+    /// The keys the owned route holds resident for this load: prepared by a step, or ahead of it by the load's
+    /// eager prepare of the other buckets (a newer layout epoch or load retires every older one).
+    resident: Vec<DecodeStepKey>,
 }
 
 impl Rig {
@@ -242,6 +245,7 @@ impl Rig {
             warmed: false,
             halo: false,
             halo_warm: BTreeSet::new(),
+            resident: Vec::new(),
         }
     }
 
@@ -257,6 +261,23 @@ impl Rig {
             halo: true,
             ..Self::new(name)
         }
+    }
+
+    /// The owned route's prepare count this step must add, mirroring the controller: the resident programs of an
+    /// older layout epoch or load go first; the step's own key prepares once unless it is resident (a switch
+    /// back is a resident hit and prepares nothing). Returns `(prepares, resident hit)` and keeps the
+    /// resident set.
+    fn owned_expected(&mut self, key: &DecodeStepKey) -> (u64, bool) {
+        self.resident.retain(|k| {
+            k.load_generation == key.load_generation && k.layout_epoch == key.layout_epoch
+        });
+        let hit = self.resident.contains(key);
+        let mut prepares = 0;
+        if !hit {
+            prepares += 1;
+            self.resident.push(key.clone());
+        }
+        (prepares, hit)
     }
 }
 
@@ -339,6 +360,7 @@ struct Oc {
     prepares: u64,
     sticky: u64,
     plan_declines: u64,
+    hits: u64,
 }
 
 fn owned_ctr(b: &Inkling2Bundle) -> Oc {
@@ -354,6 +376,7 @@ fn owned_ctr(b: &Inkling2Bundle) -> Oc {
             prepares: c.prepares,
             sticky: c.sticky_hits,
             plan_declines: c.plan_declines,
+            hits: c.resident_hits,
         };
     }
     let _ = b;
@@ -545,13 +568,20 @@ fn step(
                     "pos {pos}: owned step effects {fxg:?}"
                 );
             } else {
+                let (prepares, hit) = rig.owned_expected(&plan.key);
+                let counted_hit = hit && rig.key.as_ref() != Some(&plan.key);
                 assert_eq!(
                     o1.prepares,
-                    o0.prepares + 1,
-                    "pos {pos}: a new key prepares once"
+                    o0.prepares + prepares,
+                    "pos {pos}: a key that is not resident prepares once, a resident one never"
+                );
+                assert_eq!(
+                    o1.hits,
+                    o0.hits + u64::from(counted_hit),
+                    "pos {pos}: a switch to a resident program is a resident hit"
                 );
                 rig.key = Some(plan.key.clone());
-                rig.captured += 1;
+                rig.captured += prepares as usize;
             }
             rig.replays += 1;
         }
@@ -608,13 +638,20 @@ fn step(
                     "pos {pos}: owned step effects {fxg:?}"
                 );
             } else {
+                let (prepares, hit) = rig.owned_expected(&plan.key);
+                let counted_hit = hit && rig.key.as_ref() != Some(&plan.key);
                 assert_eq!(
                     o1.prepares,
-                    o0.prepares + 1,
-                    "pos {pos}: a new key prepares once"
+                    o0.prepares + prepares,
+                    "pos {pos}: a key that is not resident prepares once, a resident one never"
+                );
+                assert_eq!(
+                    o1.hits,
+                    o0.hits + u64::from(counted_hit),
+                    "pos {pos}: a switch to a resident program is a resident hit"
                 );
                 rig.key = Some(plan.key.clone());
-                rig.captured += 1;
+                rig.captured += prepares as usize;
             }
             rig.replays += 1;
         }
