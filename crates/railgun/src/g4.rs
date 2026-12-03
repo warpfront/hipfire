@@ -2199,24 +2199,107 @@ pub fn mixed_profile_digest(program: &KernelProgram, plan: &Pm4Plan) -> Result<S
 
 /// Approved mixed trace profiles: `(profile digest, qualification record
 /// sha256)`. Compiled in; no caller-supplied mask, env bypass or
-/// configurable policy. Empty: no product profile is admitted yet (an entry
-/// follows slice D PASS, the real-object gates and the owner's decision).
-const PRODUCT_MIXED_PROFILES: &[(&str, &str)] = &[];
+/// configurable policy. The 16 distinct digests of the B3 inventory of the
+/// exact-gfx1201 Q8 owned decode program (record `B3_RECORD`, the digest list
+/// `receipts/g4/gfx1201/b3-mixed-profiles.txt`): split and fused route row,
+/// over its two cap classes (`AtOrBelowFloor` for caps up to 8192 and
+/// `AboveFloor` above it, see `owned_cap_class`), each confirmed from
+/// device-prepared programs on an exact gfx1201 with pure receipts and an
+/// own-allocation tau table. The F16 program has no isolated writer gap and
+/// needs no profile. Nothing else is approved: a digest outside this list
+/// refuses the attach.
+const PRODUCT_MIXED_PROFILES: &[(&str, &str)] = &[
+    // B3 fused AboveFloor bucket 2049..4096
+    (
+        "1da54c0424cb5ddbd8b5fd56dbef9a90843af570a7ad83f8c539eda5286d53a5",
+        B3_RECORD,
+    ),
+    // B3 fused AtOrBelowFloor bucket 1..128
+    (
+        "2555e6547c4985b1248be5367fec40522ed89a4c0c99072907003ca81bfa48d9",
+        B3_RECORD,
+    ),
+    // B3 fused AtOrBelowFloor bucket 129..192
+    (
+        "303eef14522ab060f889f4577e5b9bb96627bb3f2abafb41ff8135bde145651a",
+        B3_RECORD,
+    ),
+    // B3 fused AboveFloor bucket 129..192
+    (
+        "3577c0ac1b25ca24b0c909fad3bcd8e39a50f59f7aabd769becdd7b14a8ca0e8",
+        B3_RECORD,
+    ),
+    // B3 split AboveFloor bucket 193..2048
+    (
+        "5a702b234019b059eb0f9ad13acf3aa68c365f2aa1d2e25b3dcaf56936aa89c4",
+        B3_RECORD,
+    ),
+    // B3 fused AtOrBelowFloor bucket 2049..4096
+    (
+        "79de88cef0c63ae5ecef7da8d0208c72cd1a39b5177d2dcf6504550b30f82b76",
+        B3_RECORD,
+    ),
+    // B3 split AtOrBelowFloor bucket 129..192
+    (
+        "7b1c2bd84de96df70eba86b9fac23acbe22d3e29d4726b7e01c0aac09363caa8",
+        B3_RECORD,
+    ),
+    // B3 fused AtOrBelowFloor bucket 193..2048
+    (
+        "83d44193581b12f9ebec096ce3c61756ccced8f5bbb8d862f4bbd77b77904f76",
+        B3_RECORD,
+    ),
+    // B3 split AboveFloor bucket 1..128
+    (
+        "8c64b09abcf081a41e714898c32da4919eb06ff6d803aab56cf5eb05a83f0b19",
+        B3_RECORD,
+    ),
+    // B3 fused AboveFloor bucket 193..2048
+    (
+        "93782a187af7367d9689d6c7548d9b270722559ddfb4dc058ef8ef25ead090ec",
+        B3_RECORD,
+    ),
+    // B3 split AboveFloor bucket 129..192
+    (
+        "99b4c75cf82eaa63d180403f2dea61613506f87a256773aeb4db346bd6779410",
+        B3_RECORD,
+    ),
+    // B3 split AboveFloor bucket 2049..4096
+    (
+        "acbe2e86f28fc65b29f21df91c136debeeb88252927128e9062f5e51ecc03d74",
+        B3_RECORD,
+    ),
+    // B3 split AtOrBelowFloor bucket 2049..4096
+    (
+        "c3bca935b5f2e57583ee8fac5d066e98212a28c88b3e69e990fd8ccf6594b239",
+        B3_RECORD,
+    ),
+    // B3 split AtOrBelowFloor bucket 193..2048
+    (
+        "c54c834a2af3fba895ca7256cb627036e0c817223189db72ffbea3bc97e604c0",
+        B3_RECORD,
+    ),
+    // B3 split AtOrBelowFloor bucket 1..128
+    (
+        "cb4d70d46120e578e7d00913b464fed485141de3e9befd06eb74cbb5bbf7829c",
+        B3_RECORD,
+    ),
+    // B3 fused AboveFloor bucket 1..128
+    (
+        "fc9216d76ec6444e0758254f5e18ddc09113fd464c4efd99ed15ff13995a9cfe",
+        B3_RECORD,
+    ),
+];
 
-/// Lab-only profiles (fixture, chain and B3 inventory qualification); never
-/// present in a product build. Nine Q8 profiles with 4 or 48 isolated
-/// KV-writer gaps, each confirmed from device-prepared programs on an exact
-/// gfx1201 (four fresh processes, reset and re-prepare, reallocation): the
-/// screen fixture at ctx 128 and 2048 for N = 64 and 1072, the route-real arms
-/// (fused route row, 1072 nodes; split route row, 1120 nodes) at ctx 128 and
-/// 2048 (all eight share the record `LAB_PIN_RECORD`), and the real-kernel D(1)
-/// chain (its own record `LAB_CHAIN_RECORD`); then the 16 distinct digests of
-/// the B3 inventory of the exact-gfx1201 Q8 owned decode program (split and
-/// fused route row; two cap classes, `AtOrBelowFloor` for caps up to 8192 and
-/// `AboveFloor` above it, see `owned_cap_class`), captured the same way from a
-/// build with pure receipts and an own-allocation tau table (record
-/// `LAB_B3_RECORD`). A lab approval, not a hardware verdict
-/// on the mixed trace.
+/// Lab-only profiles (fixture and chain qualification); never present in a
+/// product build. Nine Q8 profiles with 4 or 48 isolated KV-writer gaps, each
+/// confirmed from device-prepared programs on an exact gfx1201 (four fresh
+/// processes, reset and re-prepare, reallocation): the screen fixture at ctx
+/// 128 and 2048 for N = 64 and 1072, the route-real arms (fused route row,
+/// 1072 nodes; split route row, 1120 nodes) at ctx 128 and 2048 (all eight
+/// share the record `LAB_PIN_RECORD`), and the real-kernel D(1) chain (its own
+/// record `LAB_CHAIN_RECORD`). A lab approval, not a hardware verdict on the
+/// mixed trace.
 #[cfg(feature = "lab")]
 const LAB_MIXED_PROFILES: &[(&str, &str)] = &[
     // fixture Q8 ctx128 N64
@@ -2264,86 +2347,6 @@ const LAB_MIXED_PROFILES: &[(&str, &str)] = &[
         "7fe8e541a5d4241a5cb1b1d15fe578b8386828d1b9f5ea9667b170c330fd38f9",
         LAB_CHAIN_RECORD,
     ),
-    // B3 fused AboveFloor bucket 2049..4096
-    (
-        "1da54c0424cb5ddbd8b5fd56dbef9a90843af570a7ad83f8c539eda5286d53a5",
-        LAB_B3_RECORD,
-    ),
-    // B3 fused AtOrBelowFloor bucket 1..128
-    (
-        "2555e6547c4985b1248be5367fec40522ed89a4c0c99072907003ca81bfa48d9",
-        LAB_B3_RECORD,
-    ),
-    // B3 fused AtOrBelowFloor bucket 129..192
-    (
-        "303eef14522ab060f889f4577e5b9bb96627bb3f2abafb41ff8135bde145651a",
-        LAB_B3_RECORD,
-    ),
-    // B3 fused AboveFloor bucket 129..192
-    (
-        "3577c0ac1b25ca24b0c909fad3bcd8e39a50f59f7aabd769becdd7b14a8ca0e8",
-        LAB_B3_RECORD,
-    ),
-    // B3 split AboveFloor bucket 193..2048
-    (
-        "5a702b234019b059eb0f9ad13acf3aa68c365f2aa1d2e25b3dcaf56936aa89c4",
-        LAB_B3_RECORD,
-    ),
-    // B3 fused AtOrBelowFloor bucket 2049..4096
-    (
-        "79de88cef0c63ae5ecef7da8d0208c72cd1a39b5177d2dcf6504550b30f82b76",
-        LAB_B3_RECORD,
-    ),
-    // B3 split AtOrBelowFloor bucket 129..192
-    (
-        "7b1c2bd84de96df70eba86b9fac23acbe22d3e29d4726b7e01c0aac09363caa8",
-        LAB_B3_RECORD,
-    ),
-    // B3 fused AtOrBelowFloor bucket 193..2048
-    (
-        "83d44193581b12f9ebec096ce3c61756ccced8f5bbb8d862f4bbd77b77904f76",
-        LAB_B3_RECORD,
-    ),
-    // B3 split AboveFloor bucket 1..128
-    (
-        "8c64b09abcf081a41e714898c32da4919eb06ff6d803aab56cf5eb05a83f0b19",
-        LAB_B3_RECORD,
-    ),
-    // B3 fused AboveFloor bucket 193..2048
-    (
-        "93782a187af7367d9689d6c7548d9b270722559ddfb4dc058ef8ef25ead090ec",
-        LAB_B3_RECORD,
-    ),
-    // B3 split AboveFloor bucket 129..192
-    (
-        "99b4c75cf82eaa63d180403f2dea61613506f87a256773aeb4db346bd6779410",
-        LAB_B3_RECORD,
-    ),
-    // B3 split AboveFloor bucket 2049..4096
-    (
-        "acbe2e86f28fc65b29f21df91c136debeeb88252927128e9062f5e51ecc03d74",
-        LAB_B3_RECORD,
-    ),
-    // B3 split AtOrBelowFloor bucket 2049..4096
-    (
-        "c3bca935b5f2e57583ee8fac5d066e98212a28c88b3e69e990fd8ccf6594b239",
-        LAB_B3_RECORD,
-    ),
-    // B3 split AtOrBelowFloor bucket 193..2048
-    (
-        "c54c834a2af3fba895ca7256cb627036e0c817223189db72ffbea3bc97e604c0",
-        LAB_B3_RECORD,
-    ),
-    // B3 split AtOrBelowFloor bucket 1..128
-    (
-        "cb4d70d46120e578e7d00913b464fed485141de3e9befd06eb74cbb5bbf7829c",
-        LAB_B3_RECORD,
-    ),
-    // B3 fused AboveFloor bucket 1..128
-    (
-        "fc9216d76ec6444e0758254f5e18ddc09113fd464c4efd99ed15ff13995a9cfe",
-        LAB_B3_RECORD,
-    ),
 ];
 
 /// sha256 of the lab pin record of the eight Q8 screen and route-real profiles.
@@ -2357,8 +2360,7 @@ const LAB_CHAIN_RECORD: &str = "bea8d7d163fcf49acbceb86947d9f58ee16fdec13ce3f1d2
 /// sha256 of the B3 inventory record (`INVENTORY-v3`): the 16 distinct profile
 /// digests of the exact-gfx1201 Q8 owned decode program, split and fused route
 /// row, over its two cap classes (`owned_cap_class`).
-#[cfg(feature = "lab")]
-const LAB_B3_RECORD: &str = "2a628ef6e1b48c70cbccdf240d91ddf0003818bb665d3eb66c54fba2f6278f4e";
+const B3_RECORD: &str = "2a628ef6e1b48c70cbccdf240d91ddf0003818bb665d3eb66c54fba2f6278f4e";
 
 fn compiled_mixed_profiles() -> Vec<(&'static str, &'static str)> {
     #[allow(unused_mut)]
@@ -3561,11 +3563,13 @@ mod tests {
         );
         assert!(strict.g4_admission.is_none());
         assert!(admit_err(&p, &[]).contains("not approved"));
-        // The compiled list is empty for product and lab alike at this point.
+        // This gap program's profile is not on the compiled list (the 16 B3 pins are the real Q8 programs').
         let bare = CacheTable::for_arch("gfx1201").unwrap();
         let (_, attach) = plan_with_pinned_g4(&p, &bare, &gfx1201_host(), &vram);
         assert!(attach.unwrap_err().contains("boundary 1"));
-        assert!(PRODUCT_MIXED_PROFILES.is_empty());
+        assert!(!PRODUCT_MIXED_PROFILES
+            .iter()
+            .any(|(d, _)| *d == profile_of(&p)));
     }
 
     #[test]
@@ -3810,22 +3814,52 @@ mod tests {
         assert!(crate::planguard::check_plan_floor(&p, &bare_wait, &floor).is_err());
     }
 
+    /// The product list is exactly the 16 digests of the B3 inventory record (the digest list shipped beside the
+    /// G4 receipts), every entry carrying that record's sha256, and the lab list adds only its nine fixture and
+    /// chain profiles on top.
     #[test]
-    fn the_compiled_profile_list_is_empty_for_product_and_pinned_only_under_lab() {
-        assert!(PRODUCT_MIXED_PROFILES.is_empty());
+    fn the_product_profile_list_is_the_b3_inventory_and_the_lab_list_adds_only_its_fixtures() {
+        let is_sha = |s: &str| s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit());
+        let inventory: BTreeSet<&str> =
+            include_str!("../receipts/g4/gfx1201/b3-mixed-profiles.txt")
+                .lines()
+                .filter(|l| !l.trim().is_empty())
+                .map(|l| l.split_whitespace().next().unwrap())
+                .collect();
+        assert_eq!(inventory.len(), 16);
+        assert!(inventory.iter().all(|d| is_sha(d)));
+        let product: BTreeSet<&str> = PRODUCT_MIXED_PROFILES.iter().map(|(d, _)| *d).collect();
+        assert_eq!(PRODUCT_MIXED_PROFILES.len(), 16, "no duplicate entry");
+        assert_eq!(product, inventory);
+        assert!(PRODUCT_MIXED_PROFILES.iter().all(|(_, r)| *r == B3_RECORD));
+        assert!(is_sha(B3_RECORD));
         let all = compiled_mixed_profiles();
         #[cfg(not(feature = "lab"))]
-        assert!(all.is_empty());
+        assert_eq!(all.len(), 16);
         #[cfg(feature = "lab")]
-        {
-            assert_eq!(all.len(), 9 + 16);
-            let is_sha = |s: &str| s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit());
-            let mut seen = BTreeSet::new();
-            for (digest, record) in &all {
-                assert!(is_sha(digest) && is_sha(record));
-                assert!(seen.insert(*digest), "duplicate profile {digest}");
-            }
+        assert_eq!(all.len(), 9 + 16);
+        let mut seen = BTreeSet::new();
+        for (digest, record) in &all {
+            assert!(is_sha(digest) && is_sha(record));
+            assert!(seen.insert(*digest), "duplicate profile {digest}");
         }
+    }
+
+    /// What every pinned digest is built from (the objects and the receipts the certifier derives from them)
+    /// reproduces across two builds of one commit: `scripts/railgun/check-digest-repro.sh` builds the receipt
+    /// corpus tool twice the way a release does and compares its receipt lines for every arch. Two cold release
+    /// builds, so it is not part of the default test run.
+    #[test]
+    #[ignore = "two cold release builds of the corpus tool; run before pinning or releasing"]
+    fn the_receipts_the_product_profiles_cover_reproduce_across_two_builds() {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let script = root.join("scripts/railgun/check-digest-repro.sh");
+        let status = std::process::Command::new("bash")
+            .arg(&script)
+            .current_dir(&root)
+            .status()
+            .expect("run the digest reproducibility check");
+        assert!(status.success(), "{script:?}: {status}");
     }
 
     // ================================================================ RedlineParity
@@ -4808,7 +4842,7 @@ mod tests {
         }
         let p = program_for("gfx1201", &launches);
         let host = gfx1201_host();
-        // ExactOrigin refuses the gap (no approved profile in a product build); parity admits it where
+        // ExactOrigin refuses the gap (this profile is not an approved one); parity admits it where
         // Redline has no wait either.
         assert!(origin(&p, &host).unwrap_err().contains("boundary 1"));
         let independent = RedlineProfile {
