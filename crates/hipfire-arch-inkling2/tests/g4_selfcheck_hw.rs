@@ -549,13 +549,28 @@ fn g4_resident_preload_checks_every_bucket_ahead_hw() {
         first.token_ms[1]
     );
 
-    // ---- 2. the next load of the same home decides everything from the memo ---------------------------------
+    // ---- 2. the next load of the same home decides everything from the memo, except the program the first --------
+    // owned token prepares itself. That token lands at position 121, seven positions before the edge of its
+    // bucket, and a program first prepared inside a request checks at the live position (not at the first
+    // position of its bucket): the check has 7 steps, fewer than K, so it records no memo and runs again at every
+    // load that starts there. The load hook (`prepare_owned_at_load`, what the daemon runs) executes that step at
+    // position 1, 127 positions from the edge, so its check is a full one and is memoized.
     let second = run_load_with(&mut b, &mut gpu, WIDE_PROMPT, WIDE_DECODED, true);
     let w = second.stats.as_ref().expect("owned stats");
     assert_eq!(
-        (w.selfcheck.runs, w.selfcheck.steps, w.selfcheck.memo_clean),
-        (0, 0, buckets),
-        "{:?}",
+        w.selfcheck.runs + w.selfcheck.memo_clean,
+        buckets,
+        "every program decided: {:?}",
+        w.selfcheck
+    );
+    assert!(
+        w.selfcheck.runs <= 1 && w.selfcheck.memo_clean >= buckets - 1,
+        "at most the first token's own program is checked again: {:?}",
+        w.selfcheck
+    );
+    assert!(
+        w.selfcheck.steps <= w.selfcheck.runs * 2 * (K_STEPS - 1),
+        "a check that ran again was a short one (no memo is recorded below K steps): {:?}",
         w.selfcheck
     );
     assert!(w.first_decline.is_none() && w.first_failure.is_none());

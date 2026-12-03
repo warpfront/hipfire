@@ -59,8 +59,14 @@ pub struct Book {
     /// Arming steps (restoring the state afterwards) are not evidence.
     pub measuring: bool,
     pub last_o_key: Option<DecodeStepKey>,
-    /// Independent derivation of `prepares`: one per O step whose key differs from the previous O step's.
+    /// Independent derivation of `prepares`: one per O step whose key is not resident (see `resident`).
     pub prepares_expected: u64,
+    /// Independent derivation of `resident_hits`: one per O step whose key is resident and differs from the
+    /// previous O step's.
+    pub hits_expected: u64,
+    /// The keys of the programs the production route holds resident in this load: every prepared key, minus the
+    /// ones a newer layout epoch or load made stale.
+    pub resident: Vec<DecodeStepKey>,
     pub counts: BTreeMap<String, u64>,
     pub problems: Vec<String>,
     pub censused: HashSet<DecodeStepKey>,
@@ -81,6 +87,8 @@ impl Book {
             measuring: true,
             last_o_key: None,
             prepares_expected: 0,
+            hits_expected: 0,
+            resident: Vec::new(),
             counts: BTreeMap::new(),
             problems: Vec::new(),
             censused: HashSet::new(),
@@ -140,7 +148,19 @@ impl ServedArm {
         if !self.book.borrow().censused.contains(&key) {
             host::census_key(&mut self.book.borrow_mut(), b, gpu, pos, &key);
         }
-        let prepared = self.book.borrow().last_o_key.as_ref() != Some(&key);
+        // The production route keeps one prepared program per bucket of the load resident (capacity = the load's
+        // bucket count, never reached by the keys of one layout epoch): a step whose key is resident prepares
+        // nothing, and a switch to it (the previous O step ran another key) counts one resident hit. A newer
+        // layout epoch or load makes every older resident program stale and retires it first. Derived here
+        // independently of the product's controller.
+        let (prepared, counted_hit) = {
+            let mut book = self.book.borrow_mut();
+            book.resident.retain(|k| {
+                k.load_generation == key.load_generation && k.layout_epoch == key.layout_epoch
+            });
+            let hit = book.resident.contains(&key);
+            (!hit, hit && book.last_o_key.as_ref() != Some(&key))
+        };
         let o0 = owned_stats(b)
             .expect("the owned policy is installed")
             .counters;
@@ -179,7 +199,12 @@ impl ServedArm {
         assert_eq!(
             dl(c.prepares, o0.prepares),
             prepared as u64,
-            "pos {pos}: prepares must rise iff the key changed"
+            "pos {pos}: prepares must rise iff the key is not resident (a switch to a resident program prepares nothing)"
+        );
+        assert_eq!(
+            dl(c.resident_hits, o0.resident_hits),
+            counted_hit as u64,
+            "pos {pos}: a switch to a resident program counts one resident hit"
         );
         assert!(
             st.first_decline.is_none() && st.first_failure.is_none() && !st.quarantined,
@@ -211,6 +236,10 @@ impl ServedArm {
             }
         } else {
             book.prepares_expected += 1;
+            book.resident.push(key.clone());
+        }
+        if counted_hit {
+            book.hits_expected += 1;
         }
         book.last_o_key = Some(key);
         book.bump(if prepared { "o.prepare" } else { "o.hot" });

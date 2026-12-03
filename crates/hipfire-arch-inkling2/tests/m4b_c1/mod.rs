@@ -1371,9 +1371,15 @@ impl Cell {
         if c.sticky_hits != 0 {
             problems.push(format!("sticky hits {}", c.sticky_hits));
         }
-        let exp = self.book.borrow().prepares_expected;
+        let (exp, exp_hits) = {
+            let bk = self.book.borrow();
+            (bk.prepares_expected, bk.hits_expected)
+        };
         if c.prepares != exp {
-            problems.push(format!("prepares {} != the independently derived {exp} (O steps whose key differs from the previous O step's)", c.prepares));
+            problems.push(format!("prepares {} != the independently derived {exp} (O steps whose key is not resident)", c.prepares));
+        }
+        if c.resident_hits != exp_hits {
+            problems.push(format!("resident_hits {} != the independently derived {exp_hits} (O steps whose key is resident and differs from the previous O step's)", c.resident_hits));
         }
         if st.first_decline.is_some()
             || st.first_failure.is_some()
@@ -1416,7 +1422,7 @@ impl Cell {
             "owned_counters": {"owned_steps": c.owned_steps, "g4_admitted_steps": c.g4_admitted_steps,
                 "submits": c.submits, "retired": c.retired, "commits": c.commits,
                 "fallback_tokens": c.fallback_tokens, "sticky_hits": c.sticky_hits, "prepares": c.prepares, "resident_hits": c.resident_hits,
-                "prepares_expected": exp, "post_cold_fallback_delta": d(c.fallback_tokens, base.fallback_tokens)},
+                "prepares_expected": exp, "resident_hits_expected": exp_hits, "post_cold_fallback_delta": d(c.fallback_tokens, base.fallback_tokens)},
             "serve_counts": format!("{:?}", sv.counts),
             "pm4": {"replays": sv.pm4.replays, "recordings": sv.pm4.recordings, "warm_steps": sv.pm4.warm_steps, "releases": sv.pm4.releases},
             "step_counts": bk.counts.iter().map(|(k, v)| json!([k, v])).collect::<Vec<_>>(),

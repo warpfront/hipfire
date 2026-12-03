@@ -56,6 +56,13 @@ pub fn build(
     let plan = plan_decode_step_with(b, gpu, pos, false)?;
     let cfg = &b.config;
     let gw = b.gpu_weights.as_ref().ok_or("lab host: no gpu weights")?;
+    // What the production host does before every program build (`ensure_corpus` runs `prepare` over the program's
+    // nodes even for an existing corpus): compile and load every module of the program and railgun's transport
+    // kernels, so nothing is first compiled or loaded inside the plan-mode collection that follows. The warm
+    // token alone does not load them all (the owned body names modules the retained body never launches); a
+    // cell that relied on it was refused with "hipModuleLoadData reached in plan mode".
+    let gu_qt49 = hipfire_arch_inkling2::owned_program::gu_qt49_load(cfg, gw);
+    hipfire_arch_inkling2::owned_program::ensure_corpus(gpu, plan.key.recipe.kv_f16, gu_qt49)?;
     let gs = b.gpu_state.as_mut().ok_or("lab host: no gpu state")?;
     let arena = gs.decode_arena.take().ok_or("lab host: no decode arena")?;
     let r = build_program(gpu, cfg, gw, gs, &arena, &plan, tables);
