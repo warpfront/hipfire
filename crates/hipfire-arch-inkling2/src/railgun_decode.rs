@@ -62,8 +62,15 @@ use std::collections::{BTreeMap, BTreeSet};
 use hip_bridge::registry::{self, AllocationKind, AllocationRole, LiveAllocation};
 use hip_bridge::DeviceBuffer;
 use hipfire_runtime::llama::WeightTensor;
+use railgun::g4::{
+    placement_from_vram_total, plan_with_redline_parity, process_vram_bytes, DeviceJoinFacts,
+    G4HostIdentity, ParityEvidence, ParityPolicy, ParityRefusal, ParityScope, RedlineFallback,
+};
 use railgun::g4::{G4Attach, G4Backing};
 use railgun::kernel::KernelProgram;
+#[cfg(any(feature = "lab", test))]
+use railgun::parity::head_obligation_sites;
+use railgun::parity::{apply_head_obligation, check_head_obligation};
 use railgun::plan::{plan, plan_gfx1151_pm_twins, CacheTable, Pm4Plan, RowPolicy, Rung};
 use railgun::window::{NodeImage, Quiescence, WindowQueue};
 use railgun::Binding;
@@ -274,6 +281,17 @@ pub trait AdmitEnv {
         program: &KernelProgram,
         backing: &dyn Fn(&Binding) -> G4Backing,
     ) -> Result<(Pm4Plan, Result<G4Attach, String>), String>;
+    /// `railgun::g4::plan_with_redline_parity`, evaluated by [`admit`] only after `ExactOrigin` ([`Self::plan_g4`])
+    /// refused. `Err` = this environment cannot evaluate parity (no host to read, no veto home, a lab fault armed):
+    /// the `ExactOrigin` refusal stands. The default is unavailable, so a mock env never admits by parity.
+    #[allow(clippy::type_complexity)]
+    fn plan_g4_parity(
+        &self,
+        _program: &KernelProgram,
+        _backing: &dyn Fn(&Binding) -> G4Backing,
+    ) -> Result<(Pm4Plan, Result<G4Attach, ParityRefusal>), String> {
+        Err("RedlineParity is not evaluated by this environment".into())
+    }
 }
 
 /// [`AdmitEnv`] over a live `Gpu` and the load's own weights and state (the owners of every weight view).
@@ -348,6 +366,91 @@ impl AdmitEnv for GpuEnv<'_> {
         }
         self.gpu.railgun_plan_with_pinned_g4(program, backing)
     }
+
+    fn plan_g4_parity(
+        &self,
+        program: &KernelProgram,
+        backing: &dyn Fn(&Binding) -> G4Backing,
+    ) -> Result<(Pm4Plan, Result<G4Attach, ParityRefusal>), String> {
+        #[cfg(feature = "lab")]
+        if lab::admit_fault().is_some() {
+            return Err("a lab admit fault is armed".into());
+        }
+        let table = CacheTable::for_arch(&program.arch)
+            .ok_or_else(|| format!("railgun has no cache table for {}", program.arch))?;
+        let bdf = self.gpu.railgun_device_pci_address()?;
+        let host = G4HostIdentity::read_live(&self.gpu.arch, &bdf)?;
+        let join = DeviceJoinFacts::read_live(&bdf)?;
+        let home = hipfire_config::hipfire_home().map_err(|e| format!("hipfire home: {e}"))?;
+        // Observed residency: the process's kernel-accounted VRAM on this device against every live
+        // device-local allocation it holds (an aggregate; see `railgun::g4::process_vram_bytes`).
+        let live_device: u64 = registry::live_allocations()
+            .iter()
+            .filter(|a| a.kind == AllocationKind::Malloc)
+            .map(|a| a.bytes as u64)
+            .sum();
+        let placement = placement_from_vram_total(process_vram_bytes(&bdf), live_device);
+        let observed = |_: &Binding| placement.clone();
+        let ev = ParityEvidence {
+            join: &join,
+            redline: redline_fallback(self.gpu),
+            placement: &observed,
+            veto_home: &home,
+            policy: ParityPolicy::default(),
+        };
+        Ok(plan_with_redline_parity(
+            program, &table, &host, backing, &ev,
+        ))
+    }
+}
+
+/// Whether shipped Redline's retained PM4 is the active fallback on `gpu`: the product default is on and this
+/// load runs the retained PM4 route (`pm4_dev_opt_in`: exact gfx1201 / gfx1100, the replay request is the
+/// default `Auto`, the transport is PM4). A forced-eager or HIP-graph request, another transport or
+/// `PM4_DEFAULT_ON == false` refuses owned decode under `RedlineParity`: an owned program protects nothing
+/// when the incumbent it is measured against is not the route.
+fn redline_fallback(gpu: &Gpu) -> RedlineFallback {
+    if !crate::decode_serve::PM4_DEFAULT_ON {
+        return RedlineFallback::Refused("the retained PM4 product default is off".into());
+    }
+    if crate::decode_replay::pm4_dev_opt_in(gpu) {
+        RedlineFallback::Active
+    } else {
+        RedlineFallback::Refused(format!(
+            "replay request {:?} on the {} transport is not the retained PM4 route of {}",
+            gpu.replay.request(),
+            gpu.replay.transport_name(),
+            gpu.arch
+        ))
+    }
+}
+
+/// The attach diagnostic of a `RedlineParity` admission: the authority and its census, and the stack the
+/// attach was made on (kernel, amdgpu build, ROCm, firmware, serial, bus, subsystem), recorded and NOT compared.
+fn parity_diagnostic(a: &G4Attach) -> String {
+    let h = &a.host;
+    let p = a.parity.as_ref();
+    format!(
+        "authority={} source={:?} census={} cell={:?}/{:?} redline={} head_sites={:?} owned_only_policy={:?} owned_only_sites={} \
+         writer_row_relaxed={} [recorded, not compared: kernel={} amdgpu={} rocm={} firmware={:?} serial={} bus={} subsystem={}]",
+        a.authority.name(),
+        p.map(|p| p.source.as_str()).unwrap_or(""),
+        p.map(|p| p.census_digest.as_str()).unwrap_or(""),
+        p.map(|p| p.codec),
+        p.map(|p| p.route),
+        p.and_then(|p| p.redline_digest.as_deref()).unwrap_or("none"),
+        p.map(|p| p.head_sites.clone()).unwrap_or_default(),
+        p.map(|p| p.owned_only_policy),
+        p.map_or(0, |p| p.owned_only_sites.len()),
+        p.is_some_and(|p| p.writer_row_relaxed),
+        h.kernel,
+        h.amdgpu_module_version,
+        h.rocm_version,
+        h.firmware,
+        h.kfd_unique_id,
+        h.bus,
+        h.pci_subsystem_device,
+    )
 }
 
 /// The weight inventory of a load, from its own handles. Each owner's buffer is asked
@@ -848,61 +951,6 @@ fn hazard_table(program: &KernelProgram) -> Result<CacheTable, Declined> {
         .ok_or_else(|| Declined::load(DeclineReason::NotQualifiedDevice))
 }
 
-/// The dispatches before which Redline's shipped gfx12 tape emits `WaitIdle + System` by the name of the
-/// consumer (`GFX12-WAR-AUDIT` section 3: a writer-name keyed pre-dispatch acquire; the destination page was
-/// never VMEM-loaded, so the planner derives only `InterNode` there). Redline's census on the real recapture
-/// has exactly one such boundary: node 973 `mq_rotate_x` (F16) and node 1069 (Q8).
-pub const HEAD_OBLIGATION_SYMBOLS: [&str; 2] = ["mq_rotate_x", "fused_silu_mul_mq_rotate"];
-
-/// The boundary indices of `program` the head obligation covers (boundary `j` precedes node `j`; node 0's
-/// entry acquire is already `System`).
-pub fn head_obligation_sites(program: &KernelProgram) -> Vec<usize> {
-    program
-        .nodes
-        .iter()
-        .enumerate()
-        .filter(|(j, n)| *j > 0 && HEAD_OBLIGATION_SYMBOLS.contains(&n.symbol.as_str()))
-        .map(|(j, _)| j)
-        .collect()
-}
-
-/// Strengthen the boundary before every [`head_obligation_sites`] node of an exact-gfx1201 plan to
-/// `WaitIdle + System`: the owned program keeps Redline's name-keyed pre-dispatch System as an explicit
-/// obligation of its own (the attached G4 plan derives `WaitIdle + InterNode` there). A stronger boundary is
-/// legal for the plan guard (it floors, never equates). Returns the sites.
-pub fn apply_head_obligation(program: &KernelProgram, plan: &mut Pm4Plan) -> Vec<usize> {
-    let sites = head_obligation_sites(program);
-    for &j in &sites {
-        let v = &mut plan.boundaries[j].visibility;
-        v.wait_idle = true;
-        v.acquire = Rung::System;
-    }
-    sites
-}
-
-/// The obligation as a check: `WaitIdle + System` before every head site, else the error names the node.
-pub fn check_head_obligation(
-    program: &KernelProgram,
-    plan: &Pm4Plan,
-) -> Result<Vec<usize>, String> {
-    let sites = head_obligation_sites(program);
-    for &j in &sites {
-        let v = plan
-            .boundaries
-            .get(j)
-            .ok_or_else(|| format!("head obligation: the plan has no boundary {j}"))?
-            .visibility;
-        if !(v.wait_idle && v.acquire == Rung::System) {
-            return Err(format!(
-                "head obligation: the boundary before {} (node {j}) is {v:?}, not WaitIdle + System \
-                 (Redline's name-keyed pre-dispatch acquire)",
-                program.nodes[j].symbol
-            ));
-        }
-    }
-    Ok(sites)
-}
-
 /// The visibility census of a served plan over its internal boundaries `1..N` (boundary 0 is the entry
 /// acquire): the numbers the exact-gfx1201 route is registered by (F16 `0 / 974 / 1` with the System at 973,
 /// Q8 `48 / 1022 / 1` with the System at 1069 on the closed program).
@@ -1136,7 +1184,7 @@ pub fn admit(
     let (g4_plan, attach) = env
         .plan_g4(program, &backing)
         .map_err(|_| Declined::load(DeclineReason::NotQualifiedDevice))?;
-    let attach = attach.map_err(|e| {
+    let refuse_origin = |e: String| -> Declined {
         // Lab, exact gfx1201: a refused boundary names the program's mixed-profile digest, the key an unpinned
         // Q8 profile is refused by (`railgun::g4` approves a digest, never a shape).
         #[cfg(feature = "lab")]
@@ -1175,7 +1223,32 @@ pub fn admit(
             })
             .unwrap_or_default();
         Declined::bucket(DeclineReason::G4InnerErr(format!("{e}{trace}")))
-    })?;
+    };
+    // `ExactOrigin` decides first. Only when it refuses is `RedlineParity` evaluated (the env reads the
+    // class, the device join, Redline's state, the veto memo and the observed placement itself).
+    let (g4_plan, attach) = match attach {
+        Ok(a) => (g4_plan, a),
+        Err(origin) => match env.plan_g4_parity(program, &backing) {
+            Ok((parity_plan, Ok(a))) => {
+                eprintln!(
+                    "[inkling2] owned G4 attach: {}; ExactOrigin refused: {origin}",
+                    parity_diagnostic(&a)
+                );
+                (parity_plan, a)
+            }
+            Ok((_, Err(r))) => {
+                eprintln!("[inkling2] owned G4 attach refused: ExactOrigin: {origin}; {r}");
+                return Err(match r.scope {
+                    ParityScope::Load => Declined::load(DeclineReason::Other(r.to_string())),
+                    ParityScope::Bucket => {
+                        Declined::bucket(DeclineReason::G4InnerErr(r.to_string()))
+                    }
+                });
+            }
+            // The env does not evaluate parity (no live host, no home, a lab fault armed): the origin refusal stands.
+            Err(_) => return Err(refuse_origin(origin)),
+        },
+    };
     if attach.rows != G4_ROWS || attach.domain_resources != hazard.len() {
         return Err(Declined::bucket(DeclineReason::PartialAttach));
     }
@@ -2280,6 +2353,8 @@ mod tests {
             evidence: Vec::new(),
             rung_dwords: Default::default(),
             domain_resources: domain,
+            authority: railgun::g4::AttachAuthority::ExactOrigin,
+            parity: None,
         })
     }
 
@@ -2518,6 +2593,135 @@ mod tests {
         let m = mock();
         *m.attach.borrow_mut() = Err("no cache table".into());
         assert_eq!(declined(&m).reason, DeclineReason::NotQualifiedDevice);
+    }
+
+    /// A [`Mock`] whose `ExactOrigin` refused and whose `RedlineParity` evaluation is scripted.
+    struct WithParity {
+        inner: Mock,
+        parity: Result<(Pm4Plan, Result<G4Attach, ParityRefusal>), String>,
+    }
+
+    impl AdmitEnv for WithParity {
+        fn registry_enabled(&self) -> bool {
+            self.inner.registry_enabled()
+        }
+        fn device_count(&self) -> Result<i32, String> {
+            self.inner.device_count()
+        }
+        fn device_ordinal(&self) -> i32 {
+            self.inner.device_ordinal()
+        }
+        fn is_gfx1100(&self) -> bool {
+            self.inner.is_gfx1100()
+        }
+        fn owned_arch(&self) -> Option<OwnedArch> {
+            self.inner.owned_arch()
+        }
+        fn live(&self) -> Vec<LiveAllocation> {
+            self.inner.live()
+        }
+        fn free_count(&self) -> u64 {
+            self.inner.free_count()
+        }
+        fn probe(&self, addr: u64) -> Result<Binding, String> {
+            self.inner.probe(addr)
+        }
+        fn weight_inventory(&self) -> WeightInventory {
+            self.inner.weight_inventory()
+        }
+        fn plan_g4(
+            &self,
+            program: &KernelProgram,
+            backing: &dyn Fn(&Binding) -> G4Backing,
+        ) -> Result<(Pm4Plan, Result<G4Attach, String>), String> {
+            self.inner.plan_g4(program, backing)
+        }
+        fn plan_g4_parity(
+            &self,
+            _program: &KernelProgram,
+            _backing: &dyn Fn(&Binding) -> G4Backing,
+        ) -> Result<(Pm4Plan, Result<G4Attach, ParityRefusal>), String> {
+            self.parity.clone()
+        }
+    }
+
+    fn origin_refused_mock() -> Mock {
+        let m = mock();
+        *m.attach.borrow_mut() = Ok((
+            strict_plan(&fixture()),
+            Err("live stack is not the G4 probe stack: kernel: host a, table b".into()),
+        ));
+        m
+    }
+
+    #[test]
+    fn admit_evaluates_redline_parity_only_after_exact_origin_refuses_and_scopes_its_refusals() {
+        let prog = fixture();
+        let parity_attach = |rows, domain| {
+            let mut a = attach_ok(rows, domain).unwrap();
+            a.authority = railgun::g4::AttachAuthority::RedlineParity;
+            a
+        };
+        // ExactOrigin attaches: the parity evaluation is never consulted (it would refuse).
+        let env = WithParity {
+            inner: mock(),
+            parity: Ok((
+                strict_plan(&prog),
+                Err(ParityRefusal {
+                    scope: ParityScope::Load,
+                    reason: "must not be asked".into(),
+                }),
+            )),
+        };
+        assert!(admit(&env, &prog, &owners()).is_ok());
+        // ExactOrigin refused, parity attaches: admitted.
+        let env = WithParity {
+            inner: origin_refused_mock(),
+            parity: Ok((strict_plan(&prog), Ok(parity_attach(4, 2)))),
+        };
+        assert!(admit(&env, &prog, &owners()).is_ok());
+        // A parity attach is held to the same row and resource counts.
+        let env = WithParity {
+            inner: origin_refused_mock(),
+            parity: Ok((strict_plan(&prog), Ok(parity_attach(3, 2)))),
+        };
+        assert_eq!(
+            admit(&env, &prog, &owners()).unwrap_err().reason,
+            DeclineReason::PartialAttach
+        );
+        // A load-scoped parity refusal is load-sticky and names the authority.
+        let refusal = |scope| ParityRefusal {
+            scope,
+            reason: "class pci_device: host \"0x1\", pinned \"0x2\"".into(),
+        };
+        let env = WithParity {
+            inner: origin_refused_mock(),
+            parity: Ok((strict_plan(&prog), Err(refusal(ParityScope::Load)))),
+        };
+        let d = admit(&env, &prog, &owners()).unwrap_err();
+        assert_eq!(d.scope, DeclineScope::LoadSticky);
+        assert!(
+            matches!(&d.reason, DeclineReason::Other(s) if s.starts_with("RedlineParity refused: class pci_device"))
+        );
+        // A bucket-scoped one is bucket-sticky.
+        let env = WithParity {
+            inner: origin_refused_mock(),
+            parity: Ok((strict_plan(&prog), Err(refusal(ParityScope::Bucket)))),
+        };
+        let d = admit(&env, &prog, &owners()).unwrap_err();
+        assert_eq!(d.scope, DeclineScope::BucketSticky);
+        assert!(
+            matches!(&d.reason, DeclineReason::G4InnerErr(s) if s.starts_with("RedlineParity refused:"))
+        );
+        // An env that cannot evaluate parity leaves the ExactOrigin refusal: stack drift, load-sticky.
+        let env = WithParity {
+            inner: origin_refused_mock(),
+            parity: Err("no host".into()),
+        };
+        assert_eq!(
+            admit(&env, &prog, &owners()).unwrap_err().reason,
+            DeclineReason::TableDrift
+        );
     }
 
     #[test]

@@ -36,7 +36,7 @@ import re
 import struct
 import sys
 
-HEAD_SYMBOLS = ("mq_rotate_x", "fused_silu_mul_mq_rotate")  # railgun_decode.rs HEAD_OBLIGATION_SYMBOLS
+HEAD_SYMBOLS = ("mq_rotate_x", "fused_silu_mul_mq_rotate")  # railgun/src/parity.rs HEAD_OBLIGATION_SYMBOLS
 ACQ = {"None": 0, "none": 0, "-": 0, "InterNode": 1, "inter_node": 1, "System": 2, "system": 2}
 ACQ_NAME = {0: "none", 1: "InterNode", 2: "System"}
 BUCKET = {"128": "<=128", "2048": "129+"}

@@ -638,9 +638,8 @@ fn plan_report(program: &KernelProgram) -> Result<Value, String> {
     // The plan the exact-gfx1201 owned host serves: the comparator (= the attached plan where the attach holds)
     // with the head obligation applied by the product function the host's admission uses.
     let served = {
-        use hipfire_arch_inkling2::railgun_decode::{
-            apply_head_obligation, check_head_obligation, served_plan_census,
-        };
+        use hipfire_arch_inkling2::railgun_decode::served_plan_census;
+        use railgun::parity::{apply_head_obligation, check_head_obligation};
         let mut p = tier.clone();
         let sites = apply_head_obligation(program, &mut p);
         let c = served_plan_census(&p);

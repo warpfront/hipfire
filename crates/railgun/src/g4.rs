@@ -44,6 +44,14 @@
 //! Every other case keeps the strict `UnreceiptedSystem` lowering. A receipt
 //! never lowers the plan-guard floor; an admitted plan is byte-identical to
 //! [`crate::plan::RowPolicy::TierD`] (Redline parity).
+//!
+//! The above is `ExactOrigin`: the live stack equals the probed one field by
+//! field. When it refuses, [`plan_with_redline_parity`] (`RedlineParity`) is
+//! evaluated: exact arch, PCI device and revision of a pinned table, a joined
+//! device, VRAM placement observed, no veto memo, Redline's retained PM4 the
+//! active fallback, and a pinned parity census ([`crate::parity`]) of the
+//! SERVED plan against shipped Redline. Kernel, driver build, ROCm, firmware,
+//! serial, bus and subsystem are recorded in the attach and not compared.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -455,12 +463,34 @@ pub enum G4Backing {
     Other(String),
 }
 
+/// Which authority admitted an attach.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+pub enum AttachAuthority {
+    /// The exact probed instance: the live stack equals the table's identity field by field.
+    ExactOrigin,
+    /// Redline parity: the exact arch and PCI device/revision of a pinned table, a joined device, VRAM
+    /// placement, and a pinned parity census of the served plan against shipped Redline.
+    RedlineParity,
+}
+
+impl AttachAuthority {
+    /// The name an attach diagnostic reports (`RedlineParity`, never a signer).
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::ExactOrigin => "ExactOrigin",
+            Self::RedlineParity => "RedlineParity",
+        }
+    }
+}
+
 /// What a verified attach admitted.
 #[derive(Clone, Debug, Serialize)]
 pub struct G4Attach {
     pub table_sha256: String,
     pub signer: String,
     pub rows: usize,
+    /// The live stack the attach was made on: kernel, amdgpu build, ROCm, firmware, serial (KFD unique id),
+    /// bus and subsystem. Compared under `ExactOrigin`; only RECORDED under `RedlineParity`.
     pub host: G4HostIdentity,
     /// Per backing probe row: rung, trials, stale, the invocation receipt
     /// (sha256, start) that ran it, and its discriminating control.
@@ -469,6 +499,10 @@ pub struct G4Attach {
     pub rung_dwords: BTreeMap<String, Vec<u32>>,
     /// Mutable hazard resources bound to `HipMallocDeviceLocal`.
     pub domain_resources: usize,
+    /// The authority that admitted this attach.
+    pub authority: AttachAuthority,
+    /// Set exactly when `authority` is `RedlineParity`.
+    pub parity: Option<ParityAttach>,
 }
 
 /// A G4 table that passed [`authenticate`].
@@ -840,6 +874,8 @@ fn attach_policy(
         evidence: auth.evidence,
         rung_dwords: auth.rung_dwords,
         domain_resources: 0,
+        authority: AttachAuthority::ExactOrigin,
+        parity: None,
     };
     Ok(Admitted {
         receipted: fresh,
@@ -891,7 +927,7 @@ impl G4Admission {
 /// program's arch, its resource bindings (base, bytes), every node's symbol
 /// and effects (resource id and access classes), and the co-resident group
 /// extents. Length-prefixed, so no two programs share an encoding.
-fn program_binding_digest(program: &KernelProgram) -> String {
+pub fn program_binding_digest(program: &KernelProgram) -> String {
     let mut h = Sha256::new();
     let mut field = |bytes: &[u8]| {
         h.update((bytes.len() as u64).to_le_bytes());
@@ -1101,6 +1137,698 @@ fn plan_with_pinned_g4_profiles(
         }
         Err(e) => (strict(), Err(format!("G4 attach refused: {e}"))),
     }
+}
+
+// ====================================================================== RedlineParity
+//
+// The third admission authority (G4-PORTABLE-VERDICT section 4), evaluated only AFTER `ExactOrigin`
+// ([`plan_with_pinned_g4`]) refused. It is not a probe result: it admits a served plan whose every boundary
+// is at least as strong as what shipped Redline's retained PM4 emits for the same hazard on the same
+// silicon class, because the fallback an owned refusal protects already trusts those same packets on the
+// same unprobed card. Nothing in it is caller-supplied except host facts it cannot forge a pass with: a
+// wrong fact can only refuse.
+
+/// Whether `ExactOrigin`'s writer-side row relaxation (`WarPreWriter` at `WaitIdle + InterNode` where the
+/// product table says `System`) may stand against Redline off the origin card.
+///
+/// `OriginOnly` (the default): every boundary is held to Redline's word, including the writer-side
+/// boundaries; where the plan is weaker than Redline there the parity census refuses. `Relaxed` exempts
+/// exactly the boundaries the unrelaxed product plan derives `System` for through the writer-side row alone
+/// (it is for the A/C/E cross-card result of `war_pre_writer` and `pw_motif`; nothing sets it today).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum WriterRowOffOrigin {
+    #[default]
+    OriginOnly,
+    Relaxed,
+}
+
+/// What a served plan does at the four owned-only hazard classes ([`crate::parity::OwnedOnlyClass`]): the
+/// boundaries where Redline fences with the same rung but runs different kernels.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize)]
+pub enum OwnedOnlyClassPolicy {
+    /// Refuse the attach, naming the first such boundary (the default).
+    #[default]
+    Refuse,
+    /// Serve the plan with `WaitIdle + System` at every such boundary (stronger than the census plan; the
+    /// census digest is taken over the plan before this strengthening).
+    SystemBarrier,
+    /// Serve `WaitIdle + InterNode` at those boundaries as the census plan has it, on the argument of the
+    /// census alone (the probed `raw_smem` row at `wait_inter_node`), recorded in the attach.
+    InterNodeByArgument,
+}
+
+/// The typed policy knobs of `RedlineParity`. `Default` is the conservative setting of both.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ParityPolicy {
+    pub writer_row: WriterRowOffOrigin,
+    pub owned_only: OwnedOnlyClassPolicy,
+}
+
+/// Whether shipped Redline's retained PM4 is the active fallback on this host. Owned decode is a speedup
+/// over Redline; where Redline is refused or forced to eager, the speedup protects nothing and is refused too.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum RedlineFallback {
+    Active,
+    Refused(String),
+}
+
+/// Where a hazard resource was OBSERVED to live (not where its allocation API says it should).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ObservedPlacement {
+    Vram,
+    /// Observed outside VRAM (host/GTT, demoted, another device).
+    NotVram(String),
+    /// The observation could not be made: refuses, never assumed.
+    Unobserved(String),
+}
+
+/// One GPU node of the KFD topology (the node a ROCr agent is built from).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct KfdGpuNode {
+    pub node: u32,
+    pub domain: u32,
+    /// `bus << 8 | device << 3 | function`.
+    pub location_id: u32,
+    pub unique_id: u64,
+}
+
+/// What the device join reads: the HIP device's PCI address, the PCI device's `unique_id`, and every GPU
+/// node of the KFD topology.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct DeviceJoinFacts {
+    pub hip_bdf: String,
+    pub pci_unique_id: Option<u64>,
+    pub kfd_nodes: Vec<KfdGpuNode>,
+}
+
+fn parse_bdf(bdf: &str) -> Result<(u32, u32), String> {
+    // `dddd:bb:dd.f`: (domain, location_id)
+    let bad = || format!("PCI address {bdf:?} is not dddd:bb:dd.f");
+    let (domain, rest) = bdf.split_once(':').ok_or_else(bad)?;
+    let (bus, devfn) = rest.split_once(':').ok_or_else(bad)?;
+    let (dev, func) = devfn.split_once('.').ok_or_else(bad)?;
+    let hex = |s: &str| u32::from_str_radix(s, 16).map_err(|_| bad());
+    let (domain, bus, dev, func) = (hex(domain)?, hex(bus)?, hex(dev)?, hex(func)?);
+    if bus > 0xff || dev > 0x1f || func > 0x7 {
+        return Err(bad());
+    }
+    Ok((domain, bus << 8 | dev << 3 | func))
+}
+
+/// One KFD topology `properties` file as a GPU node, `None` for a CPU node (no SIMDs).
+fn parse_kfd_properties(node: u32, text: &str) -> Option<KfdGpuNode> {
+    let get = |key: &str| {
+        text.lines().find_map(|l| {
+            let (k, v) = l.split_once(char::is_whitespace)?;
+            (k == key).then(|| v.trim().parse::<u64>().ok())?
+        })
+    };
+    if get("simd_count")? == 0 {
+        return None;
+    }
+    Some(KfdGpuNode {
+        node,
+        domain: u32::try_from(get("domain")?).ok()?,
+        location_id: u32::try_from(get("location_id")?).ok()?,
+        unique_id: get("unique_id")?,
+    })
+}
+
+impl DeviceJoinFacts {
+    /// Read the join facts of the HIP device at PCI address `hip_bdf` (`dddd:bb:dd.f`) from sysfs.
+    pub fn read_live(hip_bdf: &str) -> Result<Self, String> {
+        let pci_unique_id =
+            std::fs::read_to_string(format!("/sys/bus/pci/devices/{hip_bdf}/unique_id"))
+                .ok()
+                .and_then(|s| u64::from_str_radix(s.trim(), 16).ok());
+        let dir = "/sys/class/kfd/kfd/topology/nodes";
+        let entries = std::fs::read_dir(dir).map_err(|e| format!("{dir}: {e}"))?;
+        let mut kfd_nodes = Vec::new();
+        for e in entries.flatten() {
+            let Some(node) = e.file_name().to_str().and_then(|n| n.parse::<u32>().ok()) else {
+                continue;
+            };
+            let props = std::fs::read_to_string(e.path().join("properties"))
+                .map_err(|e| format!("KFD node {node} properties: {e}"))?;
+            kfd_nodes.extend(parse_kfd_properties(node, &props));
+        }
+        kfd_nodes.sort_by_key(|n| n.node);
+        Ok(Self {
+            hip_bdf: hip_bdf.to_owned(),
+            pci_unique_id,
+            kfd_nodes,
+        })
+    }
+}
+
+/// The device join: the HIP device's PCI address resolves to exactly one KFD GPU node, the node ROCr builds
+/// its one agent from (ROCr reports the agent's domain and BDF from that node's `domain` / `location_id`;
+/// `redline-rocr` exposes the agent's PCI address but not its unique id, so the agent leg is the KFD node
+/// ROCr itself enumerates), whose unique id is real (nonzero, not all-ones), unique among the nodes, and
+/// equal to both the identity's serial and the PCI device's `unique_id`. A missing agent, two agents at one
+/// address, a duplicate or placeholder id, or any disagreement refuses.
+pub fn check_device_join(facts: &DeviceJoinFacts, host: &G4HostIdentity) -> Result<(), String> {
+    let (domain, location) = parse_bdf(&facts.hip_bdf)?;
+    if !host.bus.eq_ignore_ascii_case(&facts.hip_bdf) {
+        return Err(format!(
+            "identity bus {:?} is not the HIP device's {:?}",
+            host.bus, facts.hip_bdf
+        ));
+    }
+    let at: Vec<&KfdGpuNode> = facts
+        .kfd_nodes
+        .iter()
+        .filter(|n| n.domain == domain && n.location_id == location)
+        .collect();
+    let node = match at.as_slice() {
+        [] => return Err(format!("no ROCr agent (KFD GPU node) at {}", facts.hip_bdf)),
+        [n] => *n,
+        many => {
+            return Err(format!(
+                "{} ROCr agents (KFD GPU nodes) at {}",
+                many.len(),
+                facts.hip_bdf
+            ))
+        }
+    };
+    if node.unique_id == 0 || node.unique_id == u64::MAX {
+        return Err(format!(
+            "KFD node {} has the placeholder unique id {:#x}",
+            node.node, node.unique_id
+        ));
+    }
+    if facts
+        .kfd_nodes
+        .iter()
+        .filter(|n| n.unique_id == node.unique_id)
+        .count()
+        != 1
+    {
+        return Err(format!(
+            "unique id {:#x} is on more than one KFD node",
+            node.unique_id
+        ));
+    }
+    let serial = host
+        .kfd_unique_id
+        .strip_prefix("GPU-")
+        .and_then(|h| u64::from_str_radix(h, 16).ok())
+        .ok_or_else(|| format!("identity serial {:?} is not GPU-<hex>", host.kfd_unique_id))?;
+    if serial != node.unique_id {
+        return Err(format!(
+            "identity serial {serial:#x} is not the KFD node's unique id {:#x}",
+            node.unique_id
+        ));
+    }
+    match facts.pci_unique_id {
+        Some(u) if u == node.unique_id => Ok(()),
+        Some(u) => Err(format!(
+            "PCI unique_id {u:#x} is not the KFD node's {:#x}",
+            node.unique_id
+        )),
+        None => Err(format!("{} has no readable PCI unique_id", facts.hip_bdf)),
+    }
+}
+
+/// `(drm client id, VRAM bytes)` of one `/proc/<pid>/fdinfo/<fd>` text of an amdgpu DRM client at `bdf`.
+fn parse_fdinfo_vram(text: &str, bdf: &str) -> Option<(String, u64)> {
+    let field = |key: &str| {
+        text.lines()
+            .find_map(|l| l.strip_prefix(key)?.strip_prefix(':').map(str::trim))
+    };
+    if field("drm-driver")? != "amdgpu" || !field("drm-pdev")?.eq_ignore_ascii_case(bdf) {
+        return None;
+    }
+    let client = field("drm-client-id")?.to_owned();
+    let mut it = field("drm-memory-vram")?.split_whitespace();
+    let n: u64 = it.next()?.parse().ok()?;
+    let unit: u64 = match it.next().unwrap_or("") {
+        "" => 1,
+        "KiB" => 1 << 10,
+        "MiB" => 1 << 20,
+        "GiB" => 1 << 30,
+        _ => return None,
+    };
+    Some((client, n.checked_mul(unit)?))
+}
+
+/// The VRAM bytes this process holds on the amdgpu device at `bdf`, from its DRM clients' fdinfo
+/// (`drm-memory-vram`, one count per distinct client id). The observation `RedlineParity`'s placement check
+/// uses: the kernel's own residency accounting, cheap (one read per DRM fd) and independent of the HIP
+/// allocation API. It is an AGGREGATE: [`placement_from_vram_total`] compares it with the bytes of every live
+/// device-local allocation the process holds, so a wholesale demotion refuses; a single demoted allocation
+/// smaller than the process's other VRAM use is below its resolution (the per-allocation signal is the
+/// allocation-time sysfs `vram_used` / `gtt_used` delta `g4_probe` records).
+pub fn process_vram_bytes(bdf: &str) -> Result<u64, String> {
+    let dir = "/proc/self/fdinfo";
+    let mut clients = BTreeMap::new();
+    for e in std::fs::read_dir(dir)
+        .map_err(|e| format!("{dir}: {e}"))?
+        .flatten()
+    {
+        if let Ok(text) = std::fs::read_to_string(e.path()) {
+            if let Some((client, bytes)) = parse_fdinfo_vram(&text, bdf) {
+                clients.insert(client, bytes);
+            }
+        }
+    }
+    if clients.is_empty() {
+        return Err(format!("no amdgpu DRM client at {bdf} in {dir}"));
+    }
+    Ok(clients.values().sum())
+}
+
+/// [`ObservedPlacement`] of every hazard resource from the process's observed VRAM bytes: `Vram` when the
+/// process holds at least as many VRAM bytes as all its live device-local allocations (`live_device_bytes`),
+/// else `NotVram` (some of them are elsewhere); an unreadable observation is `Unobserved`.
+pub fn placement_from_vram_total(
+    observed: Result<u64, String>,
+    live_device_bytes: u64,
+) -> ObservedPlacement {
+    match observed {
+        Err(e) => ObservedPlacement::Unobserved(e),
+        Ok(vram) if vram >= live_device_bytes => ObservedPlacement::Vram,
+        Ok(vram) => ObservedPlacement::NotVram(format!(
+            "the process holds {vram} VRAM bytes but {live_device_bytes} live device-local bytes"
+        )),
+    }
+}
+
+/// What the caller observes about the host and device for `RedlineParity`.
+pub struct ParityEvidence<'a> {
+    pub join: &'a DeviceJoinFacts,
+    pub redline: RedlineFallback,
+    /// The observed placement of one hazard resource ([`process_vram_bytes`] and
+    /// [`placement_from_vram_total`] for the live path).
+    pub placement: &'a dyn Fn(&Binding) -> ObservedPlacement,
+    /// `hipfire_home()`: where the veto memo lives ([`crate::g4_veto`]).
+    pub veto_home: &'a std::path::Path,
+    pub policy: ParityPolicy,
+}
+
+/// What a `RedlineParity` attach recorded beyond [`G4Attach`].
+#[derive(Clone, Debug, Serialize)]
+pub struct ParityAttach {
+    /// `RedlineParity class evidence railgun/receipts/g4/<arch> sha256=<table>`: the attach source.
+    pub source: String,
+    pub codec: crate::parity::Codec,
+    pub route: crate::parity::RouteRow,
+    /// The census digest of the served plan (candidate + head obligation) that matched a pin.
+    pub census_digest: String,
+    /// The pinned Redline reference digest of the census cell, `None` where no Redline census exists.
+    pub redline_digest: Option<String>,
+    pub head_sites: Vec<usize>,
+    pub owned_only_policy: OwnedOnlyClassPolicy,
+    /// The owned-only hazard class boundaries of the program and what the policy did to them.
+    pub owned_only_sites: Vec<(usize, crate::parity::OwnedOnlyClass)>,
+    pub writer_row_relaxed: bool,
+}
+
+/// Whether a refusal is a property of the load (every bucket would refuse the same) or of one bucket's plan.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ParityScope {
+    Load,
+    Bucket,
+}
+
+/// A `RedlineParity` refusal and its scope.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ParityRefusal {
+    pub scope: ParityScope,
+    pub reason: String,
+}
+
+impl std::fmt::Display for ParityRefusal {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "RedlineParity refused: {}", self.reason)
+    }
+}
+
+fn load_refusal(reason: impl Into<String>) -> ParityRefusal {
+    ParityRefusal {
+        scope: ParityScope::Load,
+        reason: reason.into(),
+    }
+}
+
+fn bucket_refusal(reason: impl Into<String>) -> ParityRefusal {
+    ParityRefusal {
+        scope: ParityScope::Bucket,
+        reason: reason.into(),
+    }
+}
+
+/// The class gate: exact arch, PCI device and PCI revision equal the pinned table's, none blank.
+fn check_parity_class(
+    host: &G4HostIdentity,
+    probed: &G4HostIdentity,
+    arch: &str,
+) -> Result<(), String> {
+    for (field, h, p) in [
+        ("arch", &host.arch, &probed.arch),
+        ("pci_device", &host.pci_device, &probed.pci_device),
+        ("pci_revision", &host.pci_revision, &probed.pci_revision),
+    ] {
+        if h.is_empty() || p.is_empty() || h != p {
+            return Err(format!("{field}: host {h:?}, pinned {p:?}"));
+        }
+    }
+    if host.arch != arch {
+        return Err(format!("arch: host {:?}, program {arch:?}", host.arch));
+    }
+    Ok(())
+}
+
+/// The mutable hazard resources of `program` under `comparator`: every resource on a `TierD` edge or
+/// written by a node (the set `ExactOrigin` decides its domain over).
+fn hazard_resources(program: &KernelProgram, tier_d: &Pm4Plan) -> BTreeSet<usize> {
+    let mut hazard: BTreeSet<usize> = tier_d
+        .boundaries
+        .iter()
+        .flat_map(|b| b.edges.iter().map(|e| e.resource as usize))
+        .collect();
+    for node in &program.nodes {
+        hazard.extend(
+            node.effects
+                .iter()
+                .filter(|e| e.writes())
+                .map(|e| e.resource.0 as usize),
+        );
+    }
+    hazard
+}
+
+fn describe(v: Visibility) -> String {
+    format!(
+        "{}{:?}",
+        if v.wait_idle {
+            "WaitIdle + "
+        } else {
+            "no wait, "
+        },
+        v.acquire
+    )
+}
+
+/// The census check of a SERVED plan (candidate + head obligation): the program's (codec, route-row mode)
+/// cell exists in `census`; where the cell has a Redline census, no boundary of `served` is weaker than
+/// Redline's word for it (the refusal names the boundary and both nodes); the cell has a pinned digest and
+/// the served plan's [`crate::parity::owned_table_digest`] is on it. `product` is the unrelaxed product plan
+/// (gfx1201), needed only for [`WriterRowOffOrigin::Relaxed`]. Returns the cell and the matched digest.
+fn check_served_census<'c, 'a>(
+    program: &KernelProgram,
+    served: &Pm4Plan,
+    product: Option<&Pm4Plan>,
+    writer_row: WriterRowOffOrigin,
+    census: &'c [crate::parity::PinnedCensus<'a>],
+) -> Result<
+    (
+        crate::parity::Codec,
+        crate::parity::RouteRow,
+        &'c crate::parity::PinnedCensus<'a>,
+        String,
+    ),
+    ParityRefusal,
+> {
+    use crate::parity::{classify_program, not_weaker, owned_table_digest};
+    let (codec, route) = classify_program(program).ok_or_else(|| {
+        bucket_refusal("the program is not an Inkling-2 owned decode body of one route-row mode: no parity cell")
+    })?;
+    let cell = census
+        .iter()
+        .find(|c| c.arch == program.arch && c.codec == codec && c.route == route)
+        .ok_or_else(|| {
+            bucket_refusal(format!(
+                "no parity census for {} {codec:?} {route:?}",
+                program.arch
+            ))
+        })?;
+    let node_name = |j: usize| program.nodes[j].symbol.as_str();
+    if let Some(profile) = &cell.redline {
+        if profile.nodes != program.nodes.len() || served.boundaries.len() != program.nodes.len() {
+            return Err(bucket_refusal(format!(
+                "the Redline census of {} {codec:?} {route:?} covers {} nodes, the program has {}",
+                program.arch,
+                profile.nodes,
+                program.nodes.len()
+            )));
+        }
+        let words = profile.words();
+        let exempt = |j: usize| {
+            writer_row == WriterRowOffOrigin::Relaxed
+                && product.is_some_and(|p| {
+                    let b = &p.boundaries[j];
+                    b.visibility.acquire == Rung::System
+                        && b.edges.iter().any(|e| e.hazard == Hazard::WarPreWriter)
+                })
+        };
+        for (j, word) in words.iter().enumerate().skip(1) {
+            let Some(w) = word else { continue };
+            let owned = served.boundaries[j].visibility;
+            if !not_weaker(owned, *w) && !exempt(j) {
+                let redline = Visibility {
+                    wait_idle: w.wait,
+                    acquire: w.acquire,
+                    pre_writer: false,
+                };
+                return Err(bucket_refusal(format!(
+                    "boundary {j} ({} -> {}) is {} but shipped Redline emits {}: owned is weaker than Redline here",
+                    node_name(j - 1),
+                    node_name(j),
+                    describe(owned),
+                    describe(redline),
+                )));
+            }
+        }
+    }
+    if cell.owned_digests.is_empty() {
+        return Err(bucket_refusal(format!(
+            "no parity census digest is pinned for {} {codec:?} {route:?}",
+            program.arch
+        )));
+    }
+    let digest = owned_table_digest(program, served).map_err(bucket_refusal)?;
+    if !cell.owned_digests.contains(&digest.as_str()) {
+        return Err(bucket_refusal(format!(
+            "parity census digest {digest} is not pinned for {} {codec:?} {route:?}",
+            program.arch
+        )));
+    }
+    Ok((codec, route, cell, digest))
+}
+
+/// Plan `program` under `RedlineParity`: the authority evaluated after `ExactOrigin` ([`plan_with_pinned_g4`])
+/// refused. It admits iff ALL hold, in this order (each refusal names its cause):
+///
+/// 1. the exact arch, PCI device and PCI revision equal the pinned table's (kernel, srcversion, ROCm,
+///    firmware, serial, bus and subsystem are recorded in the attach and NOT compared);
+/// 2. the device join passes ([`check_device_join`]);
+/// 3. Redline's retained PM4 is the active fallback ([`RedlineFallback`]);
+/// 4. no veto memo ([`crate::g4_veto::vetoed`]) covers the device, stack and program;
+/// 5. every hazard resource is device-local by the ledger AND observed in VRAM ([`ObservedPlacement`]);
+/// 6. the pinned table attaches exactly 4 rows as class evidence;
+/// 7. the candidate passes the trace predicate of the arch (a full dependent trace equal to the `TierD`
+///    plan; on gfx1201 the isolated empty boundaries of a Redline-independent pair need pairwise-disjoint
+///    bindings, the parity census pins them);
+/// 8. the SERVED plan (candidate + the head obligation on gfx1201, [`crate::parity::apply_head_obligation`])
+///    is not weaker than Redline's word at any boundary of the pinned Redline census, and its census digest
+///    ([`crate::parity::owned_table_digest`]) is on the pinned list of its (arch, codec, route-row mode);
+/// 9. the owned-only hazard classes are handled per [`OwnedOnlyClassPolicy`] (default: refuse).
+///
+/// Otherwise the strict `UnreceiptedSystem` plan and the refusal.
+pub fn plan_with_redline_parity(
+    program: &KernelProgram,
+    bare: &CacheTable,
+    host: &G4HostIdentity,
+    backing: &dyn Fn(&Binding) -> G4Backing,
+    ev: &ParityEvidence<'_>,
+) -> (Pm4Plan, Result<G4Attach, ParityRefusal>) {
+    plan_with_redline_parity_in(
+        program,
+        bare,
+        host,
+        backing,
+        ev,
+        crate::parity::PINNED_CENSUS,
+    )
+}
+
+fn plan_with_redline_parity_in(
+    program: &KernelProgram,
+    bare: &CacheTable,
+    host: &G4HostIdentity,
+    backing: &dyn Fn(&Binding) -> G4Backing,
+    ev: &ParityEvidence<'_>,
+    census: &[crate::parity::PinnedCensus<'_>],
+) -> (Pm4Plan, Result<G4Attach, ParityRefusal>) {
+    match redline_parity_core(program, bare, host, backing, ev, census) {
+        Ok((served, attach)) => (served, Ok(attach)),
+        Err(r) => (plan(program, bare, RowPolicy::UnreceiptedSystem), Err(r)),
+    }
+}
+
+fn redline_parity_core(
+    program: &KernelProgram,
+    bare: &CacheTable,
+    host: &G4HostIdentity,
+    backing: &dyn Fn(&Binding) -> G4Backing,
+    ev: &ParityEvidence<'_>,
+    census: &[crate::parity::PinnedCensus<'_>],
+) -> Result<(Pm4Plan, G4Attach), ParityRefusal> {
+    use crate::parity::{apply_head_obligation, check_head_obligation, owned_only_sites};
+    if bare.arch != program.arch {
+        return Err(load_refusal("table arch is not the program arch"));
+    }
+    let policy = policy_for(&bare.arch)
+        .ok_or_else(|| load_refusal(format!("no pinned G4 policy for {}", bare.arch)))?;
+    let comparator = (policy.admission_table)(bare).map_err(load_refusal)?;
+    let auth = authenticate_policy(policy).map_err(load_refusal)?;
+    // 1. class
+    check_parity_class(host, &auth.probed, policy.arch)
+        .map_err(|e| load_refusal(format!("class {e}")))?;
+    // 2. device join
+    check_device_join(ev.join, host).map_err(|e| load_refusal(format!("device join: {e}")))?;
+    // 3. Redline is the active fallback
+    if let RedlineFallback::Refused(why) = &ev.redline {
+        return Err(load_refusal(format!(
+            "Redline retained PM4 is not the active fallback: {why}"
+        )));
+    }
+    // 4. veto memo
+    let program_digest = program_binding_digest(program);
+    if let Some(m) = crate::g4_veto::vetoed(
+        ev.veto_home,
+        &host.kfd_unique_id,
+        &crate::g4_veto::stack_hash(host),
+        &program_digest,
+    ) {
+        return Err(load_refusal(format!(
+            "a veto memo covers this device and stack ({:?}: {})",
+            m.source, m.detail
+        )));
+    }
+    // 5. placement: the ledger's allocation class AND the observed residency, before anything is staged
+    let tier_d = plan(program, &comparator, RowPolicy::TierD);
+    let hazard = hazard_resources(program, &tier_d);
+    for &r in &hazard {
+        let binding = program
+            .resources
+            .get(r)
+            .ok_or_else(|| load_refusal(format!("resource {r} has no binding")))?;
+        let what = || format!("resource {r} ({:#x}+{})", binding.base, binding.bytes);
+        policy
+            .domain
+            .admits(&backing(binding))
+            .map_err(|why| load_refusal(format!("{} is outside the G4 domain: {why}", what())))?;
+        match (ev.placement)(binding) {
+            ObservedPlacement::Vram => {}
+            ObservedPlacement::NotVram(why) => {
+                return Err(load_refusal(format!(
+                    "{} is observed outside VRAM: {why}",
+                    what()
+                )))
+            }
+            ObservedPlacement::Unobserved(why) => {
+                return Err(load_refusal(format!(
+                    "{} has no VRAM observation: {why}",
+                    what()
+                )))
+            }
+        }
+    }
+    // 6. the pinned table attaches 4/4 as class evidence
+    let source = format!(
+        "RedlineParity class evidence railgun/receipts/g4/{} sha256={}",
+        policy.arch, auth.sha256
+    );
+    let (receipted, rows) =
+        attach_fresh(&comparator, &auth.table, &source).map_err(load_refusal)?;
+    // 7. the trace predicate
+    let mut candidate = plan(program, &receipted, RowPolicy::UnreceiptedSystem);
+    let product = match policy.trace {
+        TracePredicate::RawEdgeEverywhere => None,
+        TracePredicate::AnyEdgeKeepSystem => Some(plan(program, bare, RowPolicy::TierD)),
+    };
+    let allow_gaps = match policy.trace {
+        TracePredicate::RawEdgeEverywhere => false,
+        TracePredicate::AnyEdgeKeepSystem => match empty_boundaries(&candidate).first() {
+            None => false,
+            Some(first) => {
+                bindings_pairwise_disjoint(program)
+                    .map_err(|e| bucket_refusal(format!("boundary {first} is empty: {e}")))?;
+                true
+            }
+        },
+    };
+    full_dependent_trace_with(
+        &candidate,
+        &tier_d,
+        product.as_ref().unwrap_or(&tier_d),
+        policy.trace,
+        allow_gaps,
+    )
+    .map_err(|e| bucket_refusal(format!("G4 attach refused: {e}")))?;
+    // 8. the served plan against the pinned census
+    let head_sites = if program.arch == "gfx1201" {
+        apply_head_obligation(program, &mut candidate);
+        check_head_obligation(program, &candidate).map_err(bucket_refusal)?
+    } else {
+        Vec::new()
+    };
+    let (codec, route, cell, digest) = check_served_census(
+        program,
+        &candidate,
+        product.as_ref(),
+        ev.policy.writer_row,
+        census,
+    )?;
+    let node_name = |j: usize| program.nodes[j].symbol.as_str();
+    // 9. the owned-only hazard classes
+    let sites = owned_only_sites(program);
+    if let Some(&(j, class)) = sites.first() {
+        match ev.policy.owned_only {
+            OwnedOnlyClassPolicy::Refuse => {
+                return Err(bucket_refusal(format!(
+                    "boundary {j} ({} -> {}) is the owned-only hazard class {} ({} such boundaries); OwnedOnlyClassPolicy::Refuse",
+                    node_name(j - 1),
+                    node_name(j),
+                    class.name(),
+                    sites.len()
+                )));
+            }
+            OwnedOnlyClassPolicy::SystemBarrier => {
+                for &(j, _) in &sites {
+                    let v = &mut candidate.boundaries[j].visibility;
+                    v.wait_idle = true;
+                    v.acquire = Rung::System;
+                }
+            }
+            OwnedOnlyClassPolicy::InterNodeByArgument => {}
+        }
+    }
+    candidate.g4_admission = Some(G4Admission::new(policy, program));
+    let attach = G4Attach {
+        table_sha256: auth.sha256,
+        signer: AttachAuthority::RedlineParity.name().to_owned(),
+        rows,
+        host: host.clone(),
+        evidence: auth.evidence,
+        rung_dwords: auth.rung_dwords,
+        domain_resources: hazard.len(),
+        authority: AttachAuthority::RedlineParity,
+        parity: Some(ParityAttach {
+            source,
+            codec,
+            route,
+            census_digest: digest,
+            redline_digest: cell.redline.map(|_| cell.redline_digest.to_owned()),
+            head_sites,
+            owned_only_policy: ev.policy.owned_only,
+            owned_only_sites: sites,
+            writer_row_relaxed: ev.policy.writer_row == WriterRowOffOrigin::Relaxed,
+        }),
+    };
+    Ok((candidate, attach))
 }
 
 /// An empty boundary `j` of a mixed trace: no edge, no split, the default
@@ -2895,5 +3623,812 @@ mod tests {
                 assert!(seen.insert(*digest), "duplicate profile {digest}");
             }
         }
+    }
+
+    // ================================================================ RedlineParity
+
+    use crate::parity::{
+        apply_head_obligation, owned_table_digest, Codec, OwnedOnlyClass, PinnedCensus,
+        RedlineProfile, RouteRow,
+    };
+
+    /// A chain program (RAW at every boundary) whose nodes carry `symbols`.
+    fn parity_program(arch: &str, symbols: &[&str]) -> KernelProgram {
+        use crate::kernel::tests::{launch, ptr};
+        use crate::kernel::MemClass::*;
+        let two = vec![ptr(0, &[VmemLoad]), ptr(8, &[VmemStore])];
+        let x = |k: u64| 0x7000_0000 + (k << 24);
+        let launches: Vec<_> = symbols
+            .iter()
+            .enumerate()
+            .map(|(k, s)| {
+                let k = k as u64;
+                let mut l = launch(&[(0, x(k)), (8, x(k + 1))], 16, two.clone());
+                l.symbol = (*s).into();
+                l
+            })
+            .collect();
+        program_for(arch, &launches)
+    }
+
+    const SYMS: [&str; 6] = [
+        "embed",
+        "a",
+        "mq_rotate_x",
+        "inkling2_fz_route_row_f32_own_gfx11",
+        "b",
+        "c",
+    ];
+
+    fn join_for(host: &G4HostIdentity) -> DeviceJoinFacts {
+        let (domain, location_id) = parse_bdf(&host.bus).unwrap();
+        let uid =
+            u64::from_str_radix(host.kfd_unique_id.strip_prefix("GPU-").unwrap(), 16).unwrap();
+        DeviceJoinFacts {
+            hip_bdf: host.bus.clone(),
+            pci_unique_id: Some(uid),
+            kfd_nodes: vec![KfdGpuNode {
+                node: 1,
+                domain,
+                location_id,
+                unique_id: uid,
+            }],
+        }
+    }
+
+    /// The pinned census of `p` served as the gfx1201 candidate plus the head obligation, with the given
+    /// Redline shape (the digest is whatever this program's served plan hashes to).
+    fn census_for(p: &KernelProgram, redline: Option<RedlineProfile>) -> TestCensus {
+        let bare = CacheTable::for_arch("gfx1201").unwrap();
+        let comparator = gfx1201_admission_table(&bare).unwrap();
+        let auth = pinned_gfx1201().unwrap();
+        let (receipted, _) = attach_fresh(&comparator, &auth.table, "t").unwrap();
+        let mut served = plan(p, &receipted, RowPolicy::UnreceiptedSystem);
+        apply_head_obligation(p, &mut served);
+        let mut digest = [0u8; 64];
+        digest.copy_from_slice(owned_table_digest(p, &served).unwrap().as_bytes());
+        let (codec, route) = crate::parity::classify_program(p).unwrap();
+        TestCensus {
+            digest,
+            codec,
+            route,
+            redline,
+        }
+    }
+
+    /// One gfx1201 census cell pinning one digest, held by value (the digest is inline hex).
+    #[derive(Clone, Copy)]
+    struct TestCensus {
+        digest: [u8; 64],
+        codec: Codec,
+        route: RouteRow,
+        redline: Option<RedlineProfile>,
+    }
+
+    impl TestCensus {
+        fn with_cell<R>(&self, f: impl FnOnce(&[PinnedCensus<'_>]) -> R) -> R {
+            let digest = std::str::from_utf8(&self.digest).unwrap();
+            let digests = [digest];
+            f(&[PinnedCensus {
+                arch: "gfx1201",
+                codec: self.codec,
+                route: self.route,
+                owned_digests: &digests,
+                redline: self.redline,
+                redline_digest: "",
+            }])
+        }
+    }
+
+    fn run_in(
+        p: &KernelProgram,
+        bare: &CacheTable,
+        host: &G4HostIdentity,
+        backing: &dyn Fn(&Binding) -> G4Backing,
+        ev: &ParityEvidence<'_>,
+        census: TestCensus,
+    ) -> (Pm4Plan, Result<G4Attach, ParityRefusal>) {
+        census.with_cell(|c| plan_with_redline_parity_in(p, bare, host, backing, ev, c))
+    }
+
+    fn check_census(
+        p: &KernelProgram,
+        served: &Pm4Plan,
+        census: TestCensus,
+    ) -> Result<(Codec, RouteRow, String), ParityRefusal> {
+        census.with_cell(|c| {
+            check_served_census(p, served, None, WriterRowOffOrigin::OriginOnly, c)
+                .map(|(codec, route, _, digest)| (codec, route, digest))
+        })
+    }
+
+    fn profile(nodes: usize, system: &'static [usize]) -> RedlineProfile {
+        RedlineProfile {
+            nodes,
+            system,
+            empty: &[],
+            no_site: &[],
+        }
+    }
+
+    fn veto_home(name: &str) -> std::path::PathBuf {
+        let d = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join(format!(".g4rp-test-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        d
+    }
+
+    fn vram_seen(_: &Binding) -> ObservedPlacement {
+        ObservedPlacement::Vram
+    }
+
+    /// Run `RedlineParity` over `p` on `host` with everything else passing, `edit` adjusting the evidence.
+    fn parity_with(
+        p: &KernelProgram,
+        host: &G4HostIdentity,
+        census: TestCensus,
+        policy: ParityPolicy,
+    ) -> (Pm4Plan, Result<G4Attach, ParityRefusal>) {
+        let join = join_for(host);
+        let home = veto_home("none");
+        let ev = ParityEvidence {
+            join: &join,
+            redline: RedlineFallback::Active,
+            placement: &vram_seen,
+            veto_home: &home,
+            policy,
+        };
+        let bare = CacheTable::for_arch(&p.arch).unwrap();
+        run_in(p, &bare, host, &vram, &ev, census)
+    }
+
+    fn origin(p: &KernelProgram, host: &G4HostIdentity) -> Result<G4Attach, String> {
+        let bare = CacheTable::for_arch(&p.arch).unwrap();
+        plan_with_pinned_g4_profiles(p, &bare, host, &vram, &[]).1
+    }
+
+    /// The plan an attach serves, normalized: per boundary its visibility, split flag and edges.
+    fn trace(p: &Pm4Plan) -> Vec<String> {
+        p.boundaries
+            .iter()
+            .map(|b| format!("{:?} {} {:?}", b.visibility, b.split, b.edges))
+            .collect()
+    }
+
+    #[test]
+    fn the_parity_policy_defaults_are_the_conservative_ones() {
+        let d = ParityPolicy::default();
+        assert_eq!(d.writer_row, WriterRowOffOrigin::OriginOnly);
+        assert_eq!(d.owned_only, OwnedOnlyClassPolicy::Refuse);
+    }
+
+    #[test]
+    fn one_changed_board_stack_value_refuses_exact_origin_and_parity_attaches_the_same_trace() {
+        let p = parity_program("gfx1201", &SYMS);
+        let census = census_for(&p, Some(profile(6, &[2])));
+        let pinned = gfx1201_host();
+        // The origin card: ExactOrigin attaches, and so does parity; the served plan is the origin plan with
+        // the head obligation.
+        let mut origin_plan = plan_with_pinned_g4_profiles(
+            &p,
+            &CacheTable::for_arch("gfx1201").unwrap(),
+            &pinned,
+            &vram,
+            &[],
+        )
+        .0;
+        apply_head_obligation(&p, &mut origin_plan);
+        let (base, base_attach) = parity_with(&p, &pinned, census, ParityPolicy::default());
+        let base_attach = base_attach.unwrap();
+        assert_eq!(trace(&base), trace(&origin_plan));
+        let edits: [(&str, fn(&mut G4HostIdentity)); 6] = [
+            ("kfd_unique_id", |h| {
+                h.kfd_unique_id = "GPU-0123456789abcdef".into()
+            }),
+            ("bus", |h| h.bus = "0000:44:00.0".into()),
+            ("pci_subsystem_device", |h| {
+                h.pci_subsystem_device = "0x1234".into()
+            }),
+            ("kernel", |h| h.kernel.push('x')),
+            ("amdgpu_module_version", |h| {
+                h.amdgpu_module_version.push('x')
+            }),
+            ("firmware", |h| {
+                h.firmware.insert("mec".into(), "0x1".into());
+            }),
+        ];
+        for (field, edit) in edits {
+            let mut other = pinned.clone();
+            edit(&mut other);
+            let e = origin(&p, &other).unwrap_err();
+            assert!(e.contains(field), "{field}: {e}");
+            let (served, attach) = parity_with(&p, &other, census, ParityPolicy::default());
+            let attach = attach.unwrap_or_else(|r| panic!("{field}: {r}"));
+            assert_eq!(
+                (attach.rows, attach.domain_resources),
+                (4, base_attach.domain_resources)
+            );
+            assert_eq!(attach.authority, AttachAuthority::RedlineParity);
+            assert_eq!(attach.signer, "RedlineParity");
+            let parity = attach.parity.as_ref().unwrap();
+            assert!(parity.source.starts_with("RedlineParity class evidence"));
+            assert_eq!(parity.head_sites, vec![2]);
+            // Recorded, not compared.
+            assert_eq!(attach.host, other, "{field}");
+            assert_eq!(
+                trace(&served),
+                trace(&base),
+                "{field}: the normalized trace differs"
+            );
+            assert!(served.g4_admission.is_some());
+            assert_eq!(
+                served.boundaries[2].visibility,
+                Visibility {
+                    wait_idle: true,
+                    acquire: Rung::System,
+                    pre_writer: false
+                }
+            );
+        }
+        assert_eq!(base_attach.authority, AttachAuthority::RedlineParity);
+        // The origin attach reports its own authority.
+        assert_eq!(
+            origin(&p, &pinned).unwrap().authority,
+            AttachAuthority::ExactOrigin
+        );
+    }
+
+    #[test]
+    fn a_changed_class_or_domain_or_census_digest_refuses_both_authorities() {
+        let p = parity_program("gfx1201", &SYMS);
+        let census = census_for(&p, Some(profile(6, &[2])));
+        // A non-origin board (so ExactOrigin refuses on its own account for every case below).
+        let mut board = gfx1201_host();
+        board.kfd_unique_id = "GPU-0123456789abcdef".into();
+        assert!(origin(&p, &board).is_err());
+        assert!(parity_with(&p, &board, census, ParityPolicy::default())
+            .1
+            .is_ok());
+        let edits: [(&str, fn(&mut G4HostIdentity)); 3] = [
+            ("arch", |h| h.arch = "gfx1100".into()),
+            ("pci_device", |h| h.pci_device = "0x7550".into()),
+            ("pci_revision", |h| h.pci_revision = "0xc1".into()),
+        ];
+        for (field, edit) in edits {
+            let mut other = board.clone();
+            edit(&mut other);
+            assert!(origin(&p, &other).is_err(), "{field}");
+            let r = parity_with(&p, &other, census, ParityPolicy::default())
+                .1
+                .unwrap_err();
+            assert_eq!(r.scope, ParityScope::Load);
+            assert!(
+                r.reason.starts_with("class ") && r.reason.contains(field),
+                "{field}: {r}"
+            );
+        }
+        // The placement domain: a hazard resource the ledger does not call device-local.
+        let gtt = |b: &Binding| {
+            if b.base == 0x7300_0000 {
+                G4Backing::Other("host-visible GTT".into())
+            } else {
+                G4Backing::HipMallocDeviceLocal
+            }
+        };
+        let bare = CacheTable::for_arch("gfx1201").unwrap();
+        assert!(
+            plan_with_pinned_g4_profiles(&p, &bare, &gfx1201_host(), &gtt, &[])
+                .1
+                .is_err()
+        );
+        let join = join_for(&board);
+        let home = veto_home("domain");
+        let ev = ParityEvidence {
+            join: &join,
+            redline: RedlineFallback::Active,
+            placement: &vram_seen,
+            veto_home: &home,
+            policy: ParityPolicy::default(),
+        };
+        let r = run_in(&p, &bare, &board, &gtt, &ev, census).1.unwrap_err();
+        assert!(r.reason.contains("outside the G4 domain"), "{r}");
+        // One census digest: the program with one node renamed hashes elsewhere.
+        let mut syms = SYMS;
+        syms[4] = "b2";
+        let other = parity_program("gfx1201", &syms);
+        assert!(origin(&other, &board).is_err());
+        let r = parity_with(&other, &board, census, ParityPolicy::default())
+            .1
+            .unwrap_err();
+        assert_eq!(r.scope, ParityScope::Bucket);
+        assert!(r.reason.contains("is not pinned for gfx1201"), "{r}");
+        // On the origin card ExactOrigin has no digest to refuse by; parity still does.
+        assert!(origin(&other, &gfx1201_host()).is_ok());
+        assert!(
+            parity_with(&other, &gfx1201_host(), census, ParityPolicy::default())
+                .1
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn a_boundary_weakened_below_redline_is_refused_by_name() {
+        // The program has no head symbol, Redline's census says System before node 2: the candidate's
+        // InterNode there is weaker than Redline.
+        let syms = [
+            "embed",
+            "a",
+            "b",
+            "inkling2_fz_route_row_f32_own_gfx11",
+            "c",
+            "d",
+        ];
+        let p = parity_program("gfx1201", &syms);
+        let census = census_for(&p, Some(profile(6, &[2])));
+        let r = parity_with(&p, &gfx1201_host(), census, ParityPolicy::default())
+            .1
+            .unwrap_err();
+        assert_eq!(r.scope, ParityScope::Bucket);
+        assert!(
+            r.reason.contains("boundary 2 (a -> b)")
+                && r.reason.contains("weaker than Redline")
+                && r.reason.contains("WaitIdle + InterNode")
+                && r.reason.contains("WaitIdle + System"),
+            "{r}"
+        );
+        // The same program under a census that has no System there attaches.
+        let ok = census_for(&p, Some(profile(6, &[])));
+        assert!(
+            parity_with(&p, &gfx1201_host(), ok, ParityPolicy::default())
+                .1
+                .is_ok()
+        );
+    }
+
+    #[test]
+    fn an_internode_served_boundary_before_the_head_is_refused_by_name_after_the_head_obligation() {
+        let p = parity_program("gfx1201", &SYMS);
+        let census = census_for(&p, Some(profile(6, &[2])));
+        let bare = CacheTable::for_arch("gfx1201").unwrap();
+        let comparator = gfx1201_admission_table(&bare).unwrap();
+        let auth = pinned_gfx1201().unwrap();
+        let (receipted, _) = attach_fresh(&comparator, &auth.table, "t").unwrap();
+        let mut served = plan(&p, &receipted, RowPolicy::UnreceiptedSystem);
+        apply_head_obligation(&p, &mut served);
+        // Control: the served plan with its head obligation passes the census.
+        let (codec, route, digest) = check_census(&p, &served, census).unwrap();
+        assert_eq!((codec, route), (Codec::F16, RouteRow::Fused));
+        assert_eq!(digest, owned_table_digest(&p, &served).unwrap());
+        // Planted: the boundary before mq_rotate_x weakened to InterNode AFTER the head obligation.
+        served.boundaries[2].visibility.acquire = Rung::InterNode;
+        let r = check_census(&p, &served, census).unwrap_err();
+        assert!(
+            r.reason.contains("boundary 2 (a -> mq_rotate_x)")
+                && r.reason.contains("weaker than Redline"),
+            "{r}"
+        );
+        // And without a Redline census the digest alone still refuses it.
+        let digest_only = census_for(&p, None);
+        let mut ok = served.clone();
+        ok.boundaries[2].visibility.acquire = Rung::System;
+        assert!(check_census(&p, &ok, digest_only).is_ok());
+        let r = check_census(&p, &served, digest_only).unwrap_err();
+        assert!(r.reason.contains("is not pinned for gfx1201"), "{r}");
+    }
+
+    #[test]
+    fn a_resource_observed_outside_vram_or_unobserved_refuses_before_staging() {
+        let p = parity_program("gfx1201", &SYMS);
+        let census = census_for(&p, Some(profile(6, &[2])));
+        let host = gfx1201_host();
+        let join = join_for(&host);
+        let bare = CacheTable::for_arch("gfx1201").unwrap();
+        let home = veto_home("placement");
+        for (obs, needle) in [
+            (
+                ObservedPlacement::NotVram("gtt".into()),
+                "is observed outside VRAM",
+            ),
+            (
+                ObservedPlacement::Unobserved("no fdinfo".into()),
+                "has no VRAM observation",
+            ),
+        ] {
+            // Only the hazard resource at 0x7300_0000 is observed elsewhere.
+            let seen = |b: &Binding| {
+                if b.base == 0x7300_0000 {
+                    obs.clone()
+                } else {
+                    ObservedPlacement::Vram
+                }
+            };
+            let ev = ParityEvidence {
+                join: &join,
+                redline: RedlineFallback::Active,
+                placement: &seen,
+                veto_home: &home,
+                policy: ParityPolicy::default(),
+            };
+            let (strict, r) = run_in(&p, &bare, &host, &vram, &ev, census);
+            let r = r.unwrap_err();
+            assert_eq!(r.scope, ParityScope::Load);
+            assert!(r.reason.contains(needle), "{r}");
+            // The refusal hands back the strict plan, never an admission.
+            assert!(strict.g4_admission.is_none());
+        }
+        // The pure aggregate: VRAM holding less than every live device-local byte is outside VRAM.
+        assert_eq!(
+            placement_from_vram_total(Ok(10), 10),
+            ObservedPlacement::Vram
+        );
+        assert!(matches!(
+            placement_from_vram_total(Ok(9), 10),
+            ObservedPlacement::NotVram(_)
+        ));
+        assert!(matches!(
+            placement_from_vram_total(Err("x".into()), 0),
+            ObservedPlacement::Unobserved(_)
+        ));
+    }
+
+    #[test]
+    fn a_veto_memo_or_a_refused_redline_fallback_refuses_parity() {
+        use crate::g4_veto::{record, stack_hash, Verdict, VetoMemo, VetoSource, ANY_PROGRAM};
+        let p = parity_program("gfx1201", &SYMS);
+        let census = census_for(&p, Some(profile(6, &[2])));
+        let mut host = gfx1201_host();
+        host.kfd_unique_id = "GPU-0123456789abcdef".into();
+        let join = join_for(&host);
+        let bare = CacheTable::for_arch("gfx1201").unwrap();
+        let home = veto_home("veto");
+        let run = |redline: RedlineFallback| {
+            let ev = ParityEvidence {
+                join: &join,
+                redline,
+                placement: &vram_seen,
+                veto_home: &home,
+                policy: ParityPolicy::default(),
+            };
+            run_in(&p, &bare, &host, &vram, &ev, census).1
+        };
+        assert!(run(RedlineFallback::Active).is_ok());
+        let r = run(RedlineFallback::Refused("forced eager".into())).unwrap_err();
+        assert!(
+            r.reason.contains("not the active fallback") && r.reason.contains("forced eager"),
+            "{r}"
+        );
+        // A clean note never vetoes; a veto memo does, for the program or for every program.
+        let key = (
+            host.kfd_unique_id.clone(),
+            stack_hash(&host),
+            program_binding_digest(&p),
+        );
+        let memo = |verdict, program: &str| {
+            VetoMemo::new(
+                &key.0,
+                &key.1,
+                program,
+                verdict,
+                VetoSource::Sentinel,
+                "planted",
+            )
+        };
+        record(&home, &memo(Verdict::Clean, &key.2)).unwrap();
+        assert!(run(RedlineFallback::Active).is_ok());
+        record(&home, &memo(Verdict::Veto, ANY_PROGRAM)).unwrap();
+        let r = run(RedlineFallback::Active).unwrap_err();
+        assert_eq!(r.scope, ParityScope::Load);
+        assert!(r.reason.contains("veto memo"), "{r}");
+        let _ = std::fs::remove_dir_all(&home);
+        let home = veto_home("veto-program");
+        record(&home, &memo(Verdict::Veto, &key.2)).unwrap();
+        let ev = ParityEvidence {
+            join: &join,
+            redline: RedlineFallback::Active,
+            placement: &vram_seen,
+            veto_home: &home,
+            policy: ParityPolicy::default(),
+        };
+        assert!(run_in(&p, &bare, &host, &vram, &ev, census).1.is_err());
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn the_device_join_refuses_every_broken_leg() {
+        let host = gfx1201_host();
+        let good = join_for(&host);
+        assert_eq!(check_device_join(&good, &host), Ok(()));
+        let refuse = |edit: fn(&mut DeviceJoinFacts), needle: &str| {
+            let mut f = good.clone();
+            edit(&mut f);
+            let e = check_device_join(&f, &host).unwrap_err();
+            assert!(e.contains(needle), "{needle}: {e}");
+        };
+        refuse(|f| f.kfd_nodes.clear(), "no ROCr agent");
+        refuse(
+            |f| {
+                let mut n = f.kfd_nodes[0].clone();
+                n.node = 2;
+                n.unique_id = 7;
+                f.kfd_nodes.push(n);
+            },
+            "2 ROCr agents",
+        );
+        refuse(|f| f.kfd_nodes[0].unique_id = 0, "placeholder");
+        refuse(|f| f.kfd_nodes[0].unique_id = u64::MAX, "placeholder");
+        refuse(
+            |f| {
+                f.kfd_nodes.push(KfdGpuNode {
+                    node: 2,
+                    domain: 0,
+                    location_id: 0x0400,
+                    unique_id: f.kfd_nodes[0].unique_id,
+                })
+            },
+            "more than one KFD node",
+        );
+        refuse(|f| f.kfd_nodes[0].unique_id ^= 1, "identity serial");
+        refuse(|f| f.pci_unique_id = Some(1), "PCI unique_id");
+        refuse(|f| f.pci_unique_id = None, "no readable PCI unique_id");
+        refuse(|f| f.hip_bdf = "0000:44:00.0".into(), "identity bus");
+        refuse(|f| f.hip_bdf = "nonsense".into(), "is not dddd:bb:dd.f");
+        // The domain is part of the address.
+        refuse(|f| f.kfd_nodes[0].domain = 1, "no ROCr agent");
+        // Parsers.
+        let props = "cpu_cores_count 0\nsimd_count 96\ndomain 0\nlocation_id 768\nunique_id 11400714819323198485\n";
+        assert_eq!(
+            parse_kfd_properties(1, props),
+            Some(KfdGpuNode {
+                node: 1,
+                domain: 0,
+                location_id: 768,
+                unique_id: 11400714819323198485
+            })
+        );
+        assert_eq!(
+            parse_kfd_properties(0, "simd_count 0\ndomain 0\nlocation_id 0\nunique_id 0\n"),
+            None
+        );
+        let fdinfo = "drm-driver:\tamdgpu\ndrm-pdev:\t0000:03:00.0\ndrm-client-id:\t7\ndrm-memory-vram:\t2048 KiB\ndrm-memory-gtt: 4 KiB\n";
+        assert_eq!(
+            parse_fdinfo_vram(fdinfo, "0000:03:00.0"),
+            Some(("7".into(), 2 << 20))
+        );
+        assert_eq!(parse_fdinfo_vram(fdinfo, "0000:04:00.0"), None);
+        assert_eq!(
+            parse_fdinfo_vram(&fdinfo.replace("amdgpu", "i915"), "0000:03:00.0"),
+            None
+        );
+    }
+
+    #[test]
+    fn the_owned_only_hazard_classes_follow_their_typed_policy() {
+        let syms = [
+            "embed",
+            "inkling2_gemm_hilo_f32_r1_flat_gfx12",
+            "inkling2_fz_attn_post_decode_f32_own_gfx11",
+            "mq_rotate_x",
+            "inkling2_fz_route_row_f32_own_gfx11",
+            "moe_grouped_qt44_a8_sym_m1_gu",
+        ];
+        let p = parity_program("gfx1201", &syms);
+        assert_eq!(
+            crate::parity::owned_only_sites(&p),
+            vec![
+                (2, OwnedOnlyClass::TwinConsumerSmemRaw),
+                (5, OwnedOnlyClass::FusedRouteRowM1Gu)
+            ]
+        );
+        let census = census_for(&p, Some(profile(6, &[3])));
+        let host = gfx1201_host();
+        // Default: refuse, naming the first site and its class.
+        let r = parity_with(&p, &host, census, ParityPolicy::default())
+            .1
+            .unwrap_err();
+        assert!(
+            r.reason.contains("boundary 2 (inkling2_gemm_hilo_f32_r1_flat_gfx12 -> inkling2_fz_attn_post_decode_f32_own_gfx11)")
+                && r.reason.contains("owned-only hazard class")
+                && r.reason.contains("OwnedOnlyClassPolicy::Refuse"),
+            "{r}"
+        );
+        let with = |owned_only| ParityPolicy {
+            owned_only,
+            ..Default::default()
+        };
+        let (internode, a) = parity_with(
+            &p,
+            &host,
+            census,
+            with(OwnedOnlyClassPolicy::InterNodeByArgument),
+        );
+        let a = a.unwrap();
+        assert_eq!(a.parity.as_ref().unwrap().owned_only_sites.len(), 2);
+        assert_eq!(
+            a.parity.as_ref().unwrap().owned_only_policy,
+            OwnedOnlyClassPolicy::InterNodeByArgument
+        );
+        assert_eq!(internode.boundaries[2].visibility.acquire, Rung::InterNode);
+        let (system, b) = parity_with(&p, &host, census, with(OwnedOnlyClassPolicy::SystemBarrier));
+        let b = b.unwrap();
+        for j in [2, 5] {
+            assert_eq!(
+                system.boundaries[j].visibility,
+                Visibility {
+                    wait_idle: true,
+                    acquire: Rung::System,
+                    pre_writer: false
+                }
+            );
+        }
+        // The census digest names the plan before the policy; every other boundary is unchanged.
+        assert_eq!(
+            a.parity.as_ref().unwrap().census_digest,
+            b.parity.as_ref().unwrap().census_digest
+        );
+        for j in [0, 1, 3, 4] {
+            assert_eq!(
+                system.boundaries[j].visibility,
+                internode.boundaries[j].visibility
+            );
+        }
+    }
+
+    #[test]
+    fn an_isolated_independent_pair_attaches_under_the_census_and_a_weaker_than_redline_gap_does_not(
+    ) {
+        use crate::kernel::tests::{launch, ptr};
+        use crate::kernel::MemClass::*;
+        // write K; write V; read K and V (the Q8 adjacent-writer shape).
+        let x = |k: u64| 0x7000_0000 + (k << 24);
+        let mut launches: Vec<_> = (0..2u64)
+            .map(|k| launch(&[(8, x(k))], 16, vec![ptr(8, &[VmemStore])]))
+            .collect();
+        launches.push(launch(
+            &[(0, x(0)), (8, x(1))],
+            16,
+            vec![ptr(0, &[VmemLoad]), ptr(8, &[VmemLoad])],
+        ));
+        for (l, s) in launches
+            .iter_mut()
+            .zip(["inkling2_fz_route_row_f32_own_gfx11", "b", "c"])
+        {
+            l.symbol = s.into();
+        }
+        let p = program_for("gfx1201", &launches);
+        let host = gfx1201_host();
+        // ExactOrigin refuses the gap (no approved profile in a product build); parity admits it where
+        // Redline has no wait either.
+        assert!(origin(&p, &host).unwrap_err().contains("boundary 1"));
+        let independent = RedlineProfile {
+            nodes: 3,
+            system: &[],
+            empty: &[1],
+            no_site: &[],
+        };
+        let census = census_for(&p, Some(independent));
+        let (served, a) = parity_with(&p, &host, census, ParityPolicy::default());
+        a.unwrap();
+        assert!(served.boundaries[1].visibility.is_empty());
+        // Where Redline waits, the empty boundary is weaker than Redline's word.
+        let census = census_for(&p, Some(profile(3, &[])));
+        let r = parity_with(&p, &host, census, ParityPolicy::default())
+            .1
+            .unwrap_err();
+        assert!(
+            r.reason
+                .contains("boundary 1 (inkling2_fz_route_row_f32_own_gfx11 -> b)")
+                && r.reason.contains("weaker than Redline"),
+            "{r}"
+        );
+    }
+
+    #[test]
+    fn the_writer_side_row_is_held_to_redline_off_origin_unless_the_typed_flag_relaxes_it() {
+        use crate::kernel::tests::{launch, ptr};
+        use crate::kernel::MemClass::*;
+        // n0 loads A stores B; n1 stores A (WAR + WarPreWriter); n2 loads A.
+        let two = vec![ptr(0, &[VmemLoad]), ptr(8, &[VmemStore])];
+        let (a, b) = (0x7000_0000, 0x7100_0000);
+        let mut launches = vec![
+            launch(&[(0, a), (8, b)], 16, two),
+            launch(&[(8, a)], 16, vec![ptr(8, &[VmemStore])]),
+            launch(&[(0, a)], 16, vec![ptr(0, &[VmemLoad])]),
+        ];
+        for (l, s) in launches
+            .iter_mut()
+            .zip(["inkling2_fz_route_row_f32_own_gfx11", "w", "r"])
+        {
+            l.symbol = s.into();
+        }
+        let p = program_for("gfx1201", &launches);
+        let host = gfx1201_host();
+        // A hypothetical Redline tape that keeps System at the writer-side boundary.
+        let census = census_for(&p, Some(profile(3, &[1])));
+        let r = parity_with(&p, &host, census, ParityPolicy::default())
+            .1
+            .unwrap_err();
+        assert!(
+            r.reason
+                .contains("boundary 1 (inkling2_fz_route_row_f32_own_gfx11 -> w)")
+                && r.reason.contains("weaker than Redline"),
+            "{r}"
+        );
+        let relaxed = ParityPolicy {
+            writer_row: WriterRowOffOrigin::Relaxed,
+            ..Default::default()
+        };
+        let (served, ok) = parity_with(&p, &host, census, relaxed);
+        assert!(ok.unwrap().parity.unwrap().writer_row_relaxed);
+        assert_eq!(served.boundaries[1].visibility.acquire, Rung::InterNode);
+    }
+
+    #[test]
+    fn gfx1100_refuses_under_parity_until_a_served_tape_is_censused_and_the_pins_are_what_the_census_says(
+    ) {
+        // The XTX: every other leg passes (the pinned gfx1100 host is its own class), the census refuses.
+        let p = parity_program("gfx1100", &SYMS);
+        let host = pinned_gfx1100().unwrap().probed;
+        let join = join_for(&host);
+        let bare = CacheTable::for_arch("gfx1100").unwrap();
+        let home = veto_home("gfx1100");
+        let ev = ParityEvidence {
+            join: &join,
+            redline: RedlineFallback::Active,
+            placement: &vram_seen,
+            veto_home: &home,
+            policy: ParityPolicy::default(),
+        };
+        let r = plan_with_redline_parity(&p, &bare, &host, &vram, &ev)
+            .1
+            .unwrap_err();
+        assert!(
+            r.reason
+                .contains("no parity census digest is pinned for gfx1100"),
+            "{r}"
+        );
+        for c in crate::parity::PINNED_CENSUS
+            .iter()
+            .filter(|c| c.arch == "gfx1100")
+        {
+            assert!(c.owned_digests.is_empty() && c.redline.is_none(), "{c:?}");
+        }
+        // The compiled pins: the four known Q8 gfx1201 values, F16 empty.
+        let pins: Vec<_> = crate::parity::PINNED_CENSUS
+            .iter()
+            .filter(|c| !c.owned_digests.is_empty())
+            .map(|c| (c.arch, c.codec, c.route, c.owned_digests.to_vec()))
+            .collect();
+        assert_eq!(
+            pins,
+            vec![
+                (
+                    "gfx1201",
+                    Codec::Q8,
+                    RouteRow::Fused,
+                    vec!["7c40e94f82b5b89f7f5791a28eb35694d0067a36cc514e570ec97398234cf2fc"]
+                ),
+                (
+                    "gfx1201",
+                    Codec::Q8,
+                    RouteRow::Split,
+                    vec!["dae3eb1c8be428705f6fa9714bb3161fe5818c6e3f2c6d29d8465d0dc4852fb8"]
+                ),
+            ]
+        );
+    }
+
+    #[test]
+    fn exact_origin_is_untouched_by_the_parity_authority() {
+        // The v1 pins and tables.
+        assert!(G4_GFX1100_SHA256.starts_with("da2cf3b4"));
+        assert!(G4_GFX1201_SHA256.starts_with("d16ab04e"));
+        assert_eq!(GFX1100.sha256, G4_GFX1100_SHA256);
+        assert_eq!(GFX1201.sha256, G4_GFX1201_SHA256);
+        // An origin attach reports ExactOrigin and the railgun-g4 signer, with no parity record.
+        let a = origin(&chain_for("gfx1201"), &gfx1201_host()).unwrap();
+        assert_eq!(
+            (a.authority, a.signer.as_str(), a.parity.is_none()),
+            (AttachAuthority::ExactOrigin, "railgun-g4", true)
+        );
     }
 }
