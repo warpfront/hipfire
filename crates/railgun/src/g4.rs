@@ -4939,7 +4939,8 @@ mod tests {
         {
             assert!(c.owned_digests.is_empty() && c.redline.is_none(), "{c:?}");
         }
-        // The compiled pins: the six gfx1201 values (Q8 and F16, fused and split) and the two gfx1100 split values.
+        // The compiled pins: the gfx1201 values (Q8 and F16, fused and split; the split cells also hold their qt49 gate/up
+        // digest) and the two gfx1100 split values.
         let pins: Vec<_> = crate::parity::PINNED_CENSUS
             .iter()
             .filter(|c| !c.owned_digests.is_empty())
@@ -4961,7 +4962,10 @@ mod tests {
                     "gfx1201",
                     Codec::Q8,
                     RouteRow::Split,
-                    vec!["dae3eb1c8be428705f6fa9714bb3161fe5818c6e3f2c6d29d8465d0dc4852fb8"]
+                    vec![
+                        "dae3eb1c8be428705f6fa9714bb3161fe5818c6e3f2c6d29d8465d0dc4852fb8",
+                        "3b8a55bf80411abc175c53046c3b053cc5cbd00aab15eef0372f6c1a743e5acc"
+                    ]
                 ),
                 (
                     "gfx1201",
@@ -4973,7 +4977,10 @@ mod tests {
                     "gfx1201",
                     Codec::F16,
                     RouteRow::Split,
-                    vec!["3c6b174070097222df9b05f09be2e3d3b02771608f36f005d61197cd5e07d0c1"]
+                    vec![
+                        "3c6b174070097222df9b05f09be2e3d3b02771608f36f005d61197cd5e07d0c1",
+                        "4eba40893587dda12bad3e1baa7a6a4a781db4288fbed392b9b518d2308c3c07"
+                    ]
                 ),
             ]
         );
@@ -4987,9 +4994,9 @@ mod tests {
             x1100,
             vec![
                 (Codec::F16, RouteRow::Fused, 0, false),
-                (Codec::F16, RouteRow::Split, 1, true),
+                (Codec::F16, RouteRow::Split, 2, true),
                 (Codec::Q8, RouteRow::Fused, 0, false),
-                (Codec::Q8, RouteRow::Split, 1, true),
+                (Codec::Q8, RouteRow::Split, 2, true),
             ]
         );
     }

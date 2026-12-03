@@ -387,6 +387,12 @@ const X1100_Q8_SPLIT_EMPTY: &[usize] = &[
 ///   boundaries are weaker than Redline's; Q8 is stronger at the 48 K/V writer pairs Redline leaves un-fenced.
 ///   gfx1100 has no relaxed writer-side row, so the non-origin digest equals the origin digest. The fused
 ///   route-row program is lab-only on gfx1100, has no capture and stays EMPTY: it refuses under `RedlineParity`.
+/// * The qt49 gate/up programs (`-gu49-`: the qt44 programs with `moe_grouped_qt44_a8_sym_m1_gu` replaced by
+///   `moe_grouped_qt49_a8_sym_m1_gu`) are pinned beside the qt44 ones in the same SPLIT cells, by the same
+///   procedure and the same Redline profiles (the real tapes of both arches reproduce the qt44 profile digests, and
+///   zero owned boundaries are weaker than Redline's), on gfx1201 (F16 and Q8, origin and non-origin digests) and
+///   gfx1100 (F16 and Q8). The gu49 FUSED programs stay unpinned: the fused route-row mode is lab-only and
+///   `FusedRouteRowM1Gu` names only the qt44 consumer, so a gu49 fused program refuses under `RedlineParity`.
 pub const PINNED_CENSUS: &[PinnedCensus<'static>] = &[
     PinnedCensus {
         arch: "gfx1201",
@@ -406,8 +412,15 @@ pub const PINNED_CENSUS: &[PinnedCensus<'static>] = &[
         arch: "gfx1201",
         codec: Codec::Q8,
         route: RouteRow::Split,
-        owned_digests: &["dae3eb1c8be428705f6fa9714bb3161fe5818c6e3f2c6d29d8465d0dc4852fb8"],
-        non_origin_digests: &["dfd5c3291e6951c6b7e19cca487b0145f4fd1fd97601b3ad295b9f8f0a82e0bf"],
+        owned_digests: &[
+            "dae3eb1c8be428705f6fa9714bb3161fe5818c6e3f2c6d29d8465d0dc4852fb8",
+            // qt49 gate/up (`-gu49-` program).
+            "3b8a55bf80411abc175c53046c3b053cc5cbd00aab15eef0372f6c1a743e5acc",
+        ],
+        non_origin_digests: &[
+            "dfd5c3291e6951c6b7e19cca487b0145f4fd1fd97601b3ad295b9f8f0a82e0bf",
+            "cb2525eb3d447eaf2c9281d8449f00cbcbfd7e4f94d6420ad4cef64bcc4cf5cb",
+        ],
         redline: Some(RedlineProfile {
             nodes: 1120,
             system: &[1117],
@@ -434,8 +447,15 @@ pub const PINNED_CENSUS: &[PinnedCensus<'static>] = &[
         arch: "gfx1201",
         codec: Codec::F16,
         route: RouteRow::Split,
-        owned_digests: &["3c6b174070097222df9b05f09be2e3d3b02771608f36f005d61197cd5e07d0c1"],
-        non_origin_digests: &["ad3c556984fffafda6725bbaf9fc051c26a748140892d0eb697c0435c104ee86"],
+        owned_digests: &[
+            "3c6b174070097222df9b05f09be2e3d3b02771608f36f005d61197cd5e07d0c1",
+            // qt49 gate/up (`-gu49-` program).
+            "4eba40893587dda12bad3e1baa7a6a4a781db4288fbed392b9b518d2308c3c07",
+        ],
+        non_origin_digests: &[
+            "ad3c556984fffafda6725bbaf9fc051c26a748140892d0eb697c0435c104ee86",
+            "6d0f6df7c20defbedee2d6e7e1c59d9b815a7f5a457f8e99982c2bd559ee7b7d",
+        ],
         redline: Some(RedlineProfile {
             nodes: 1024,
             system: &[1021],
@@ -457,9 +477,16 @@ pub const PINNED_CENSUS: &[PinnedCensus<'static>] = &[
         arch: "gfx1100",
         codec: Codec::F16,
         route: RouteRow::Split,
-        owned_digests: &["0702568a4e8e6b77df5d1624bed0d63af75aa08427534f738760e5055a478736"],
+        owned_digests: &[
+            "0702568a4e8e6b77df5d1624bed0d63af75aa08427534f738760e5055a478736",
+            // qt49 gate/up (`-gu49-` program).
+            "c0303fa5aa65e40f72d329e282cb46931263a505f777100e56b34885a26dd3d3",
+        ],
         // gfx1100 has no relaxed writer-side row: nothing is lowered off the origin card.
-        non_origin_digests: &["0702568a4e8e6b77df5d1624bed0d63af75aa08427534f738760e5055a478736"],
+        non_origin_digests: &[
+            "0702568a4e8e6b77df5d1624bed0d63af75aa08427534f738760e5055a478736",
+            "c0303fa5aa65e40f72d329e282cb46931263a505f777100e56b34885a26dd3d3",
+        ],
         redline: Some(RedlineProfile {
             nodes: 1312,
             system: &[],
@@ -481,9 +508,16 @@ pub const PINNED_CENSUS: &[PinnedCensus<'static>] = &[
         arch: "gfx1100",
         codec: Codec::Q8,
         route: RouteRow::Split,
-        owned_digests: &["2e80f00d1ca633d91a3bce2b4f2bfaf843af201bd48df6672a25ccb456fe3d5b"],
+        owned_digests: &[
+            "2e80f00d1ca633d91a3bce2b4f2bfaf843af201bd48df6672a25ccb456fe3d5b",
+            // qt49 gate/up (`-gu49-` program).
+            "0c1c743b3ea7fc9abc0552de07a2fb731a69f43b8ace41512c32bde6e8c662ae",
+        ],
         // gfx1100 has no relaxed writer-side row: nothing is lowered off the origin card.
-        non_origin_digests: &["2e80f00d1ca633d91a3bce2b4f2bfaf843af201bd48df6672a25ccb456fe3d5b"],
+        non_origin_digests: &[
+            "2e80f00d1ca633d91a3bce2b4f2bfaf843af201bd48df6672a25ccb456fe3d5b",
+            "0c1c743b3ea7fc9abc0552de07a2fb731a69f43b8ace41512c32bde6e8c662ae",
+        ],
         redline: Some(RedlineProfile {
             nodes: 1408,
             system: &[],
@@ -865,17 +899,36 @@ mod tests {
 
     #[test]
     fn the_owned_pins_are_the_known_values_and_the_fused_gfx1100_cells_are_empty() {
+        // The qt49 gate/up (`-gu49-`) programs are pinned beside the qt44 ones in the same split cells (owned and
+        // non-origin digest slices); their FUSED programs (a lab-only route-row mode) stay unpinned.
+        const GU49_F16_SPLIT: &str =
+            "4eba40893587dda12bad3e1baa7a6a4a781db4288fbed392b9b518d2308c3c07";
+        const GU49_F16_SPLIT_NON_ORIGIN: &str =
+            "6d0f6df7c20defbedee2d6e7e1c59d9b815a7f5a457f8e99982c2bd559ee7b7d";
+        const GU49_Q8_SPLIT: &str =
+            "3b8a55bf80411abc175c53046c3b053cc5cbd00aab15eef0372f6c1a743e5acc";
+        const GU49_Q8_SPLIT_NON_ORIGIN: &str =
+            "cb2525eb3d447eaf2c9281d8449f00cbcbfd7e4f94d6420ad4cef64bcc4cf5cb";
         const GFX1100_F16_SPLIT: &str =
             "0702568a4e8e6b77df5d1624bed0d63af75aa08427534f738760e5055a478736";
         const GFX1100_Q8_SPLIT: &str =
             "2e80f00d1ca633d91a3bce2b4f2bfaf843af201bd48df6672a25ccb456fe3d5b";
+        const GU49_GFX1100_F16_SPLIT: &str =
+            "c0303fa5aa65e40f72d329e282cb46931263a505f777100e56b34885a26dd3d3";
+        const GU49_GFX1100_Q8_SPLIT: &str =
+            "0c1c743b3ea7fc9abc0552de07a2fb731a69f43b8ace41512c32bde6e8c662ae";
         let pinned: Vec<_> = PINNED_CENSUS
             .iter()
             .map(|c| (c.arch, c.codec, c.route, c.owned_digests.len()))
             .collect();
         for (arch, codec, route, n) in pinned {
-            let want =
-                usize::from(arch == "gfx1201" || (arch == "gfx1100" && route == RouteRow::Split));
+            // One qt44 digest per pinned cell, plus the qt49 gate/up digest in every pinned split cell.
+            let want = match (arch, route) {
+                ("gfx1201", RouteRow::Fused) => 1,
+                ("gfx1201", RouteRow::Split) => 2,
+                ("gfx1100", RouteRow::Split) => 2,
+                _ => 0,
+            };
             assert_eq!(n, want, "{arch} {codec:?} {route:?}");
         }
         // The non-origin pins: a fused program has nothing to lower (the same digest), the gfx1201 Q8 split
@@ -890,27 +943,43 @@ mod tests {
                 ("gfx1201", Codec::F16, RouteRow::Split) => {
                     assert_eq!(
                         c.owned_digests,
-                        ["3c6b174070097222df9b05f09be2e3d3b02771608f36f005d61197cd5e07d0c1"]
+                        [
+                            "3c6b174070097222df9b05f09be2e3d3b02771608f36f005d61197cd5e07d0c1",
+                            GU49_F16_SPLIT
+                        ]
                     );
                     assert_eq!(
                         c.non_origin_digests,
-                        ["ad3c556984fffafda6725bbaf9fc051c26a748140892d0eb697c0435c104ee86"]
+                        [
+                            "ad3c556984fffafda6725bbaf9fc051c26a748140892d0eb697c0435c104ee86",
+                            GU49_F16_SPLIT_NON_ORIGIN
+                        ]
                     );
                 }
                 ("gfx1201", Codec::Q8, RouteRow::Split) => {
                     assert_eq!(
+                        c.owned_digests,
+                        [
+                            "dae3eb1c8be428705f6fa9714bb3161fe5818c6e3f2c6d29d8465d0dc4852fb8",
+                            GU49_Q8_SPLIT
+                        ]
+                    );
+                    assert_eq!(
                         c.non_origin_digests,
-                        ["dfd5c3291e6951c6b7e19cca487b0145f4fd1fd97601b3ad295b9f8f0a82e0bf"]
+                        [
+                            "dfd5c3291e6951c6b7e19cca487b0145f4fd1fd97601b3ad295b9f8f0a82e0bf",
+                            GU49_Q8_SPLIT_NON_ORIGIN
+                        ]
                     );
                     assert_ne!(c.non_origin_digests, c.owned_digests);
                 }
                 ("gfx1100", codec, RouteRow::Split) => {
                     let want = if codec == Codec::F16 {
-                        GFX1100_F16_SPLIT
+                        [GFX1100_F16_SPLIT, GU49_GFX1100_F16_SPLIT]
                     } else {
-                        GFX1100_Q8_SPLIT
+                        [GFX1100_Q8_SPLIT, GU49_GFX1100_Q8_SPLIT]
                     };
-                    assert_eq!(c.owned_digests, [want]);
+                    assert_eq!(c.owned_digests, want);
                     assert_eq!(c.non_origin_digests, c.owned_digests);
                 }
                 _ => assert!(
