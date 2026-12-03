@@ -99,7 +99,9 @@ fn killed() -> bool {
     match std::env::var(OWNED_ENV).as_deref() {
         Ok("0") => true,
         Ok("1") | Err(_) => false,
-        Ok(o) => panic!("{OWNED_ENV}={o:?}: this test runs the default (unset / 1) or the kill (0)"),
+        Ok(o) => {
+            panic!("{OWNED_ENV}={o:?}: this test runs the default (unset / 1) or the kill (0)")
+        }
     }
 }
 
@@ -128,7 +130,10 @@ fn r9_default_owned_decode() {
     } else {
         OwnedDecodePolicy::TryQualifiedGfx1201
     };
-    assert_eq!(policy, want_policy, "the default policy (kill switch {killed})");
+    assert_eq!(
+        policy, want_policy,
+        "the default policy (kill switch {killed})"
+    );
     // The load's registry prelude, as the daemon runs it before the first model allocation.
     owned_registry_prelude(&gpu).expect("owned prelude");
     assert_eq!(
@@ -143,7 +148,10 @@ fn r9_default_owned_decode() {
     let start = 128 - n / 2;
 
     // The stock eager decode: the bitwise reference.
-    assert!(release_decode_graph(&mut b, &mut gpu), "release proves retirement");
+    assert!(
+        release_decode_graph(&mut b, &mut gpu),
+        "release proves retirement"
+    );
     reset(&mut b, &mut gpu);
     if start > 0 {
         forward_prefill_gpu(&mut b, &mut gpu, &toks[..start], 0, PrefillLogits::None)
@@ -157,7 +165,10 @@ fn r9_default_owned_decode() {
         .collect();
 
     // The served arm: no policy installed; the first step resolves the process default.
-    assert!(release_decode_graph(&mut b, &mut gpu), "release proves retirement");
+    assert!(
+        release_decode_graph(&mut b, &mut gpu),
+        "release proves retirement"
+    );
     reset(&mut b, &mut gpu);
     if start > 0 {
         forward_prefill_gpu(&mut b, &mut gpu, &toks[..start], 0, PrefillLogits::None)
@@ -243,7 +254,9 @@ fn r9_default_owned_decode() {
             sc.runs + sc.memo_clean >= 1,
             "the self-check decided the attached program: {sc:?}"
         );
-        println!("R9-DEFAULT-ATTACH codec {codec:?} owned_steps {owned} submits {owned} fallback 0");
+        println!(
+            "R9-DEFAULT-ATTACH codec {codec:?} owned_steps {owned} submits {owned} fallback 0"
+        );
     }
 
     assert_eq!(rows, eager_rows, "served logits bitwise stock eager");
