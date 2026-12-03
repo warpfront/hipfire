@@ -56,7 +56,10 @@ fn f32_to_f16_exact(v: f32) -> u16 {
     let sign = ((b >> 16) & 0x8000) as u16;
     let exp = ((b >> 23) & 0xff) as i32 - 127 + 15;
     let man = b & 0x7fffff;
-    assert!((1..31).contains(&exp) && man & 0x1fff == 0, "not an exact normal f16: {v}");
+    assert!(
+        (1..31).contains(&exp) && man & 0x1fff == 0,
+        "not an exact normal f16: {v}"
+    );
     sign | ((exp as u16) << 10) | (man >> 13) as u16
 }
 
@@ -192,7 +195,12 @@ fn build_x(rows: usize, k: usize, rng: &mut Rng) -> Xs {
             dx[r * ne + h] = d;
         }
     }
-    Xs { rows, bytes, xl, dx }
+    Xs {
+        rows,
+        bytes,
+        xl,
+        dx,
+    }
 }
 
 struct Route {
@@ -219,7 +227,11 @@ fn route_prefill(m_total: usize, n_experts: usize, slot_range: i32, rng: &mut Rn
         offs[next_e] = (16 * t) as i32;
         for i in 0..len {
             tiles[t + i] = next_e as i32;
-            let live = if i + 1 == len { 1 + rng.below(16) as usize } else { 16 };
+            let live = if i + 1 == len {
+                1 + rng.below(16) as usize
+            } else {
+                16
+            };
             for j in 0..live {
                 sorted[16 * (t + i) + j] = rng.below(slot_range as u64) as i32;
             }
@@ -227,7 +239,11 @@ fn route_prefill(m_total: usize, n_experts: usize, slot_range: i32, rng: &mut Rn
         t += len;
         next_e += 1;
     }
-    Route { tiles, offs, sorted }
+    Route {
+        tiles,
+        offs,
+        sorted,
+    }
 }
 
 /// One-row decode route (`m_total = 128`): tile t = expert 2t + 1 with ONE live slot at row 16 t, an all-pad
@@ -250,7 +266,11 @@ fn route_decode(n_experts: usize, rng: &mut Rng) -> Route {
     sorted[0] = 5;
     sorted[16 * 3] = 6;
     tiles[7] = -1;
-    Route { tiles, offs, sorted }
+    Route {
+        tiles,
+        offs,
+        sorted,
+    }
 }
 
 /// CPU reference words of the grouped Y: untouched tiles stay 0xFFFF_FFFF, pad / dead rows of valid tiles are +0.
@@ -277,7 +297,9 @@ fn reference(
             jobs.push((pos, (s >= 0).then(|| s as usize / x_row_div), e as usize));
         }
     }
-    let nthreads = std::thread::available_parallelism().map_or(4, |n| n.get()).min(16);
+    let nthreads = std::thread::available_parallelism()
+        .map_or(4, |n| n.get())
+        .min(16);
     let results: Vec<Vec<(usize, Vec<u32>)>> = std::thread::scope(|sc| {
         let hs: Vec<_> = (0..nthreads)
             .map(|ti| {
@@ -348,9 +370,13 @@ fn upload_set(gpu: &mut Gpu, ex: &Experts, xs: &Xs, r: &Route) -> Dev {
     Dev {
         ptrs49: gpu.upload_raw(&p49, &[p49.len()]).unwrap(),
         ptrs44: gpu.upload_raw(&p44, &[p44.len()]).unwrap(),
-        tiles: gpu.upload_raw(&i32s(&r.tiles), &[r.tiles.len() * 4]).unwrap(),
+        tiles: gpu
+            .upload_raw(&i32s(&r.tiles), &[r.tiles.len() * 4])
+            .unwrap(),
         offs: gpu.upload_raw(&i32s(&r.offs), &[r.offs.len() * 4]).unwrap(),
-        sorted: gpu.upload_raw(&i32s(&r.sorted), &[r.sorted.len() * 4]).unwrap(),
+        sorted: gpu
+            .upload_raw(&i32s(&r.sorted), &[r.sorted.len() * 4])
+            .unwrap(),
         xq: gpu.upload_raw(&xs.bytes, &[xs.bytes.len()]).unwrap(),
         tensors,
     }
@@ -443,7 +469,15 @@ fn first_diff(a: &[u32], b: &[u32], m: usize) -> String {
     a.iter()
         .zip(b)
         .position(|(x, y)| x != y)
-        .map(|i| format!("row {} col {}: {:#010x} vs {:#010x}", i / m, i % m, a[i], b[i]))
+        .map(|i| {
+            format!(
+                "row {} col {}: {:#010x} vs {:#010x}",
+                i / m,
+                i % m,
+                a[i],
+                b[i]
+            )
+        })
         .unwrap_or_default()
 }
 
@@ -483,16 +517,29 @@ fn qt49_native_is_bitwise_equal_to_the_qt44_emulation_and_the_cpu_reference() {
                     q44::symbol_a8_gfx11(nt, rf).unwrap(),
                 )
             } else {
-                (q49::symbol_a8(nt, rf).unwrap(), q44::symbol_a8(nt, rf).unwrap())
+                (
+                    q49::symbol_a8(nt, rf).unwrap(),
+                    q44::symbol_a8(nt, rf).unwrap(),
+                )
             };
             (nt, rf, s49, s44)
         })
         .collect();
     assert_eq!(grouped_entries.len(), if gfx11 { 5 } else { 4 });
     let (mod49, src49, mod44, src44) = if gfx11 {
-        (q49::A8_GFX11_MODULE, q49::A8_GFX11_SRC, q44::A8_GFX11_MODULE, q44::A8_GFX11_SRC)
+        (
+            q49::A8_GFX11_MODULE,
+            q49::A8_GFX11_SRC,
+            q44::A8_GFX11_MODULE,
+            q44::A8_GFX11_SRC,
+        )
     } else {
-        (q49::A8_GFX12_MODULE, q49::A8_GFX12_SRC, q44::A8_MODULE, q44::A8_SRC)
+        (
+            q49::A8_GFX12_MODULE,
+            q49::A8_GFX12_SRC,
+            q44::A8_MODULE,
+            q44::A8_SRC,
+        )
     };
 
     // ---- (1) grouped entries at the prefill-like shape and at the one-row decode shape ----
@@ -504,11 +551,23 @@ fn qt49_native_is_bitwise_equal_to_the_qt44_emulation_and_the_cpu_reference() {
     }
     let prefill = {
         let (m_total, x_row_div, x_src_rows) = (1536usize, 8usize, 128usize);
-        let route = route_prefill(m_total, n_experts, (x_src_rows * x_row_div) as i32, &mut rng);
+        let route = route_prefill(
+            m_total,
+            n_experts,
+            (x_src_rows * x_row_div) as i32,
+            &mut rng,
+        );
         let xs = build_x(x_src_rows, k, &mut rng);
         Case {
             name: "prefill",
-            s: Shape { m, k, x_row_div, m_total, x_src_rows, nev: n_experts as i32 },
+            s: Shape {
+                m,
+                k,
+                x_row_div,
+                m_total,
+                x_src_rows,
+                nev: n_experts as i32,
+            },
             route,
             xs,
         }
@@ -518,7 +577,14 @@ fn qt49_native_is_bitwise_equal_to_the_qt44_emulation_and_the_cpu_reference() {
         let xs = build_x(8, k, &mut rng);
         Case {
             name: "decode",
-            s: Shape { m, k, x_row_div: 1, m_total: 128, x_src_rows: 8, nev: n_experts as i32 },
+            s: Shape {
+                m,
+                k,
+                x_row_div: 1,
+                m_total: 128,
+                x_src_rows: 8,
+                nev: n_experts as i32,
+            },
             route,
             xs,
         }
@@ -546,9 +612,14 @@ fn qt49_native_is_bitwise_equal_to_the_qt44_emulation_and_the_cpu_reference() {
                 continue;
             }
             let grid_x = m / (64 * rf);
-            let native = qt49_hw_launch(&mut gpu, mod49, src49, s49, grid_x, &dev.ptrs49, &dev, c.s);
+            let native =
+                qt49_hw_launch(&mut gpu, mod49, src49, s49, grid_x, &dev.ptrs49, &dev, c.s);
             let emu = qt49_hw_launch(&mut gpu, mod44, src44, s44, grid_x, &dev.ptrs44, &dev, c.s);
-            let (d_ne, d_nr, d_er) = (ndiff(&native, &emu), ndiff(&native, &refs[ci]), ndiff(&emu, &refs[ci]));
+            let (d_ne, d_nr, d_er) = (
+                ndiff(&native, &emu),
+                ndiff(&native, &refs[ci]),
+                ndiff(&emu, &refs[ci]),
+            );
             println!(
                 "ENTRY grouped {} {} words={} native_vs_emu={} native_vs_cpu={} emu_vs_cpu={} untouched_words={}",
                 s49,
@@ -562,9 +633,27 @@ fn qt49_native_is_bitwise_equal_to_the_qt44_emulation_and_the_cpu_reference() {
             tally.entries += 1;
             tally.words += native.len();
             tally.bad += d_ne + d_nr + d_er;
-            assert_eq!(d_ne, 0, "{s49} {}: native vs emulation: {}", c.name, first_diff(&native, &emu, m));
-            assert_eq!(d_nr, 0, "{s49} {}: native vs CPU: {}", c.name, first_diff(&native, &refs[ci], m));
-            assert_eq!(d_er, 0, "{s49} {}: emulation vs CPU: {}", c.name, first_diff(&emu, &refs[ci], m));
+            assert_eq!(
+                d_ne,
+                0,
+                "{s49} {}: native vs emulation: {}",
+                c.name,
+                first_diff(&native, &emu, m)
+            );
+            assert_eq!(
+                d_nr,
+                0,
+                "{s49} {}: native vs CPU: {}",
+                c.name,
+                first_diff(&native, &refs[ci], m)
+            );
+            assert_eq!(
+                d_er,
+                0,
+                "{s49} {}: emulation vs CPU: {}",
+                c.name,
+                first_diff(&emu, &refs[ci], m)
+            );
             if grouped_out.len() == ci {
                 grouped_out.push((ci, native));
             }
@@ -572,7 +661,13 @@ fn qt49_native_is_bitwise_equal_to_the_qt44_emulation_and_the_cpu_reference() {
         if ci == 1 {
             // ---- (2) the one-row M1 twin at its bound shape, and its planted defects ----
             let s = c.s;
-            assert!(q49::expert_m1_qt49::bound_shape((s.m, s.k, s.m_total, s.x_src_rows, s.x_row_div)));
+            assert!(q49::expert_m1_qt49::bound_shape((
+                s.m,
+                s.k,
+                s.m_total,
+                s.x_src_rows,
+                s.x_row_div
+            )));
             let native = qt49_hw_launch(
                 &mut gpu,
                 q49::expert_m1_qt49::MODULE,
@@ -594,7 +689,11 @@ fn qt49_native_is_bitwise_equal_to_the_qt44_emulation_and_the_cpu_reference() {
                 &dev,
                 s,
             );
-            let (d_ne, d_nr, d_er) = (ndiff(&native, &emu), ndiff(&native, &refs[1]), ndiff(&emu, &refs[1]));
+            let (d_ne, d_nr, d_er) = (
+                ndiff(&native, &emu),
+                ndiff(&native, &refs[1]),
+                ndiff(&emu, &refs[1]),
+            );
             println!(
                 "ENTRY m1 {} decode words={} native_vs_emu={} native_vs_cpu={} emu_vs_cpu={} untouched_words={}",
                 q49::expert_m1_qt49::SYMBOL_GU,
@@ -607,9 +706,24 @@ fn qt49_native_is_bitwise_equal_to_the_qt44_emulation_and_the_cpu_reference() {
             tally.entries += 1;
             tally.words += native.len();
             tally.bad += d_ne + d_nr + d_er;
-            assert_eq!(d_ne, 0, "m1 native vs emulation: {}", first_diff(&native, &emu, m));
-            assert_eq!(d_nr, 0, "m1 native vs CPU: {}", first_diff(&native, &refs[1], m));
-            assert_eq!(d_er, 0, "m1 emulation vs CPU: {}", first_diff(&emu, &refs[1], m));
+            assert_eq!(
+                d_ne,
+                0,
+                "m1 native vs emulation: {}",
+                first_diff(&native, &emu, m)
+            );
+            assert_eq!(
+                d_nr,
+                0,
+                "m1 native vs CPU: {}",
+                first_diff(&native, &refs[1], m)
+            );
+            assert_eq!(
+                d_er,
+                0,
+                "m1 emulation vs CPU: {}",
+                first_diff(&emu, &refs[1], m)
+            );
             // M1 equals every grouped entry on the one-row contract
             assert_eq!(ndiff(&native, &grouped_out[1].1), 0, "m1 vs grouped entry");
             for plant in 1..=10u8 {
@@ -626,7 +740,10 @@ fn qt49_native_is_bitwise_equal_to_the_qt44_emulation_and_the_cpu_reference() {
                 );
                 let dn = ndiff(&p, &refs[1]);
                 println!("PLANT {sym} differs_from_reference_words={dn}");
-                assert!(dn > 0, "planted defect {sym} is indistinguishable from the reference");
+                assert!(
+                    dn > 0,
+                    "planted defect {sym} is indistinguishable from the reference"
+                );
             }
         }
         free_set(&mut gpu, dev);
@@ -648,28 +765,49 @@ fn qt49_native_is_bitwise_equal_to_the_qt44_emulation_and_the_cpu_reference() {
         q49::expert_m1_qt49::reset_bound();
         q44::expert_m1::reset_bound();
         gpu.gemm_mq3g256v2_moe_grouped_a8_sym(
-            &dev.ptrs49, &dev.tiles, &dev.offs, &dev.sorted, dev.xq.buf.as_ptr(), &y49, s.m, s.k,
-            s.x_row_div, s.m_total, s.x_src_rows, nt, rf,
+            &dev.ptrs49,
+            &dev.tiles,
+            &dev.offs,
+            &dev.sorted,
+            dev.xq.buf.as_ptr(),
+            &y49,
+            s.m,
+            s.k,
+            s.x_row_div,
+            s.m_total,
+            s.x_src_rows,
+            nt,
+            rf,
         )
         .unwrap();
         gpu.gemm_mq4g256v2_moe_grouped_a8_sym(
-            &dev.ptrs44, &dev.tiles, &dev.offs, &dev.sorted, dev.xq.buf.as_ptr(), &y44, s.m, s.k,
-            s.x_row_div, s.m_total, s.x_src_rows, nt, rf,
+            &dev.ptrs44,
+            &dev.tiles,
+            &dev.offs,
+            &dev.sorted,
+            dev.xq.buf.as_ptr(),
+            &y44,
+            s.m,
+            s.k,
+            s.x_row_div,
+            s.m_total,
+            s.x_src_rows,
+            nt,
+            rf,
         )
         .unwrap();
         gpu.hip.device_synchronize().unwrap();
         let (a, b) = (read_y(&gpu, &y49, n), read_y(&gpu, &y44, n));
         let d = ndiff(&a, &b);
-        let (b49, b44) = (q49::expert_m1_qt49::bound_count(), q44::expert_m1::bound_counts()[0]);
+        let (b49, b44) = (
+            q49::expert_m1_qt49::bound_count(),
+            q44::expert_m1::bound_counts()[0],
+        );
         // M1 binds on the decode tuple on exact gfx1100 / gfx1201 (attested), never on gfx1151 outside an owned scope
         let want_bound = u64::from(c.name == "decode" && arch != "gfx1151");
         println!(
             "API {} nt{nt}r{rf} words={} qt49_vs_qt44={} qt49_m1_bound={} qt44_m1_bound={}",
-            c.name,
-            n,
-            d,
-            b49,
-            b44
+            c.name, n, d, b49, b44
         );
         assert_eq!(d, 0, "API {}: {}", c.name, first_diff(&a, &b, s.m));
         assert_eq!(b49, want_bound, "qt49 M1 bound count {}", c.name);

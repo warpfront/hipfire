@@ -28,12 +28,14 @@ use std::ffi::c_void;
 /// Bytes of one K256 qt49 group.
 pub const QT49_GROUP_BYTES: usize = 104;
 
-pub const A8_GFX12_SRC: &str = include_str!("../../../kernels/src/moe_grouped_qt49_a8_sym.gfx12.hip");
+pub const A8_GFX12_SRC: &str =
+    include_str!("../../../kernels/src/moe_grouped_qt49_a8_sym.gfx12.hip");
 pub const A8_GFX12_MODULE: &str = "moe_grouped_qt49_a8_sym_gfx12";
 /// Entries of the gfx1201 W3A8 module (`nt4r1` spills the VGPR file in the incumbent and is not built).
 pub const A8_GFX12_ENTRIES: [(usize, usize); 4] = [(1, 1), (2, 1), (1, 2), (2, 2)];
 
-pub const A8_GFX11_SRC: &str = include_str!("../../../kernels/src/moe_grouped_qt49_a8_sym.gfx11.hip");
+pub const A8_GFX11_SRC: &str =
+    include_str!("../../../kernels/src/moe_grouped_qt49_a8_sym.gfx11.hip");
 pub const A8_GFX11_MODULE: &str = "moe_grouped_qt49_a8_sym_gfx11";
 /// Entries of the gfx11 (gfx1100 / gfx1151) W3A8 module.
 pub const A8_GFX11_ENTRIES: [(usize, usize); 5] = [(1, 1), (2, 1), (4, 1), (1, 2), (2, 2)];
@@ -115,8 +117,13 @@ pub mod expert_m1_qt49 {
 
     /// Whether the selector binds the twin: the qt44 predicate (`exact_arch`: [`crate::moe_grouped_qt44_iu4`]'s
     /// `arch_binds`; `attested`: the load's `experts_symmetric`) and the gate/up tuple.
-    pub(crate) fn binds(exact_arch: bool, attested: bool, t: (usize, usize, usize, usize, usize)) -> bool {
-        bound_shape(t) && crate::moe_grouped_qt44_iu4::expert_m1::product_binds(exact_arch, attested, t)
+    pub(crate) fn binds(
+        exact_arch: bool,
+        attested: bool,
+        t: (usize, usize, usize, usize, usize),
+    ) -> bool {
+        bound_shape(t)
+            && crate::moe_grouped_qt44_iu4::expert_m1::product_binds(exact_arch, attested, t)
     }
 
     static BOUND: AtomicU64 = AtomicU64::new(0);
@@ -162,7 +169,7 @@ impl Gpu {
     ) -> HipResult<()> {
         self.bind_thread()?;
         let err = |what: &str| hip_bridge::HipError::new(0, what);
-        let gfx11 = matches!(self.arch.as_str(), "gfx1100" | "gfx1151");
+        let gfx11 = self.arch_caps.is_gfx1100() || self.arch_caps.is_gfx1151();
         if !a8_supported(&self.arch) {
             return Err(err(
                 "grouped qt49 symmetric GEMM: W3A8 on gfx1201/gfx1100/gfx1151 only",
@@ -287,13 +294,18 @@ mod tests {
                 symbol_a8_qt44(nt, rf).unwrap().replace("qt44", "qt49"),
                 "nt{nt}r{rf}"
             );
-            assert!(A8_GFX12_SRC.contains(&format!("A8_ENTRY({nt}, {rf})")), "{s}");
+            assert!(
+                A8_GFX12_SRC.contains(&format!("A8_ENTRY({nt}, {rf})")),
+                "{s}"
+            );
         }
         for &(nt, rf) in &A8_GFX11_ENTRIES {
             let s = symbol_a8_gfx11(nt, rf).expect("gfx11 entry");
             assert_eq!(
                 s,
-                symbol_a8_gfx11_qt44(nt, rf).unwrap().replace("qt44", "qt49"),
+                symbol_a8_gfx11_qt44(nt, rf)
+                    .unwrap()
+                    .replace("qt44", "qt49"),
                 "nt{nt}r{rf}"
             );
         }
@@ -377,18 +389,39 @@ mod tests {
                     want,
                     "{arch} owned={owned}"
                 );
-                assert_eq!(expert_m1_qt49::binds(g, true, gu), qt44_m1::product_binds(g, true, gu));
+                assert_eq!(
+                    expert_m1_qt49::binds(g, true, gu),
+                    qt44_m1::product_binds(g, true, gu)
+                );
             }
         }
         let g = qt44_m1::arch_binds(&caps("gfx1100"), false);
         assert!(expert_m1_qt49::binds(g, true, gu));
         assert!(!expert_m1_qt49::binds(g, false, gu), "unattested");
-        assert!(!expert_m1_qt49::binds(g, true, (2304, 1280, 128, 8, 1)), "down K");
-        assert!(!expert_m1_qt49::binds(g, true, (2304, 2304, 4096, 8, 1)), "prefill");
-        assert!(!expert_m1_qt49::binds(g, true, (2176, 2304, 128, 8, 1)), "M");
-        assert!(!expert_m1_qt49::binds(g, true, (2304, 2048, 128, 8, 1)), "K");
-        assert!(!expert_m1_qt49::binds(g, true, (2304, 2304, 128, 8, 2)), "x_row_div");
-        assert!(qt44_m1::bound_shape((2304, 1280, 128, 8, 1)), "qt44 still binds down");
+        assert!(
+            !expert_m1_qt49::binds(g, true, (2304, 1280, 128, 8, 1)),
+            "down K"
+        );
+        assert!(
+            !expert_m1_qt49::binds(g, true, (2304, 2304, 4096, 8, 1)),
+            "prefill"
+        );
+        assert!(
+            !expert_m1_qt49::binds(g, true, (2176, 2304, 128, 8, 1)),
+            "M"
+        );
+        assert!(
+            !expert_m1_qt49::binds(g, true, (2304, 2048, 128, 8, 1)),
+            "K"
+        );
+        assert!(
+            !expert_m1_qt49::binds(g, true, (2304, 2304, 128, 8, 2)),
+            "x_row_div"
+        );
+        assert!(
+            qt44_m1::bound_shape((2304, 1280, 128, 8, 1)),
+            "qt44 still binds down"
+        );
     }
 
     #[test]
