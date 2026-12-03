@@ -66,6 +66,7 @@ mod prefill_progress;
 mod process_identity;
 mod pull_count;
 mod pull_select;
+mod qualify;
 mod serve;
 mod setup;
 mod spill;
@@ -118,6 +119,8 @@ pub(crate) enum Commands {
     Bench(BenchArgs),
     /// SKU capacity emulation: list profiles, validate a profile, or estimate a target.
     Emu(emu::EmuArgs),
+    /// Run on-request host qualifiers (`--g4`: the veto-only G4 sentinel probe).
+    Qualify(qualify::QualifyArgs),
     /// Measure this host's GPU share for a split offload step.
     OffloadBench(OffloadBenchArgs),
     /// Measure this host's link, CPU and GPU rates and save them for the engine.
@@ -1140,6 +1143,7 @@ fn run() -> Result<()> {
         Some(Commands::Ps(output)) => ps_command(&paths, output),
         Some(Commands::Bench(args)) => bench_command(&paths, args),
         Some(Commands::Emu(args)) => emu::emu_command(&paths, args),
+        Some(Commands::Qualify(args)) => qualify::qualify_command(&paths, args),
         Some(Commands::OffloadBench(args)) => offload_bench_command(&paths, args),
         Some(Commands::Calibrate(args)) => calibrate::calibrate_command(&paths, args),
         Some(Commands::Profile(args)) => profile_command(&paths, args),

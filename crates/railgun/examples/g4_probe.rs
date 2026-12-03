@@ -567,6 +567,8 @@ struct Args {
     data_class: DataClass,
     plant_trials: u64,
     dry_plan: bool,
+    /// `--sentinel`: the short veto-only recipe (`railgun::g4_sentinel`) on the prebuilt object.
+    sentinel: bool,
 }
 
 fn parse_args() -> R<Args> {
@@ -589,6 +591,7 @@ fn parse_args() -> R<Args> {
         data_class: DataClass::RocrPool,
         plant_trials: PLANT_TRIALS,
         dry_plan: false,
+        sentinel: false,
     };
     let argv: Vec<String> = std::env::args().skip(1).collect();
     let mut i = 0;
@@ -632,6 +635,11 @@ fn parse_args() -> R<Args> {
             "--plan" => a.plan = parse_plan(&v)?,
             "--data-class" => a.data_class = DataClass::parse(&v)?,
             "--plant-trials" => a.plant_trials = v.parse().map_err(err)?,
+            "--sentinel" => {
+                a.sentinel = true;
+                i += 1;
+                continue;
+            }
             "--dry-plan" => {
                 a.dry_plan = true;
                 i += 1;
@@ -640,6 +648,17 @@ fn parse_args() -> R<Args> {
             _ => return Err(format!("unknown argument {k}")),
         }
         i += 2;
+    }
+    if a.sentinel {
+        if !a.plan.is_empty() || !a.rows.is_empty() || !a.rungs.is_empty() || a.dry_plan {
+            return Err("--sentinel takes no --plan/--rows/--rungs/--dry-plan".into());
+        }
+        if a.out.as_os_str().is_empty() {
+            a.out = hipfire_config::hipfire_home()
+                .map_err(err)?
+                .join("g4-sentinel");
+        }
+        return Ok(a);
     }
     if a.out.as_os_str().is_empty() || a.arch.is_empty() || a.bus.is_empty() {
         return Err("--out, --arch and --bus are required".into());
@@ -1830,9 +1849,12 @@ fn soak(gpu: &mut Gpu, secs: u64) -> R<Value> {
 }
 
 fn main() {
-    if let Err(e) = run() {
-        eprintln!("[g4] error: {e}");
-        std::process::exit(2);
+    match run() {
+        Ok(code) => std::process::exit(code),
+        Err(e) => {
+            eprintln!("[g4] error: {e}");
+            std::process::exit(2);
+        }
     }
 }
 
@@ -1943,11 +1965,11 @@ fn dry_plan(args: &Args) -> R<()> {
     Ok(())
 }
 
-fn run() -> R<()> {
-    let args = parse_args()?;
+fn run() -> R<i32> {
+    let mut args = parse_args()?;
     std::fs::create_dir_all(&args.out).map_err(err)?;
     if args.dry_plan {
-        return dry_plan(&args);
+        return dry_plan(&args).map(|()| 0);
     }
     let runtime = Runtime::initialize(load_symbols().map_err(err)?).map_err(err)?;
     let devices = runtime.gpu_devices().map_err(err)?;
@@ -1961,6 +1983,23 @@ fn run() -> R<()> {
     let name = device.name().to_owned();
     let bus = device.pci_bus_id().to_string();
     let kfd = kfd_uuid(&bus)?;
+    if args.sentinel {
+        // The sentinel names its own device and rows: the recipe for the arch this process
+        // sees, 2^14 trials, no soak, the product `hipMalloc` data class.
+        if args.arch.is_empty() {
+            args.arch = name.clone();
+        }
+        if args.bus.is_empty() {
+            args.bus = bus.clone();
+        }
+        let items = railgun::g4_sentinel::recipe(&name)
+            .ok_or_else(|| format!("no sentinel recipe for {name}"))?;
+        args.plan = parse_plan(&railgun::g4_sentinel::plan_arg(items))?;
+        args.trials = railgun::g4_sentinel::SENTINEL_TRIALS;
+        args.plant_trials = railgun::g4_sentinel::SENTINEL_TRIALS;
+        args.soak_secs = 0;
+        args.data_class = DataClass::HipMalloc;
+    }
     if name != args.arch || bus != args.bus {
         return Err(format!(
             "identity mismatch: device {name} {bus}, expected {} {}",
@@ -1982,7 +2021,11 @@ fn run() -> R<()> {
     let stack_checks = validate_stack(&stack, &name, family, &kfd)?;
     let extra = stack_extra(&bus)?;
     let x_pair = check_plan(&args, family)?;
-    let (co, compile_info) = compile(&args.out, &name)?;
+    let (co, compile_info) = if args.sentinel {
+        prebuilt(&name)?
+    } else {
+        compile(&args.out, &name)?
+    };
     let exe = Executable::load(&device, Arc::from(co.into_boxed_slice())).map_err(err)?;
     let kernel = |s: &str| exe.kernel(&format!("{s}.kd")).map_err(err);
     let kernels = Kernels {
@@ -2287,7 +2330,90 @@ fn run() -> R<()> {
     if let Some(h) = gpu._hip.take() {
         h.release()?;
     }
-    Ok(())
+    if args.sentinel {
+        return finish_sentinel(&args, &name, &stack, &rows_out);
+    }
+    Ok(0)
+}
+
+/// The prebuilt code object for `arch` (no compiler at run time). It must be built from the
+/// `g4_probe.hip` this binary embeds: the source digest is checked, so a stale object refuses.
+fn prebuilt(arch: &str) -> R<(Vec<u8>, Value)> {
+    let bytes: &[u8] = match arch {
+        "gfx1100" => include_bytes!("g4_probe.gfx1100.co"),
+        "gfx1201" => include_bytes!("g4_probe.gfx1201.co"),
+        other => return Err(format!("no prebuilt probe object for {other}")),
+    };
+    let manifest: Value =
+        serde_json::from_str(include_str!("g4_probe.prebuilt.json")).map_err(err)?;
+    let src = sha256_hex(HIP_SOURCE.as_bytes());
+    if manifest["source_sha256"].as_str() != Some(src.as_str()) {
+        return Err("the prebuilt probe objects are older than g4_probe.hip".into());
+    }
+    let sha = sha256_hex(bytes);
+    if manifest["objects"][arch]["sha256"].as_str() != Some(sha.as_str()) {
+        return Err(format!(
+            "prebuilt {arch} object does not match its manifest"
+        ));
+    }
+    Ok((
+        bytes.to_vec(),
+        json!({"prebuilt": true, "source_sha256": src, "code_object_sha256": sha,
+               "compiler": manifest["compiler"]}),
+    ))
+}
+
+/// Judge the sentinel rows, write `sentinel.<arch>.json` and the veto memo, and return the
+/// process exit code: 0 clean, 3 veto, 4 incomplete.
+fn finish_sentinel(args: &Args, arch: &str, stack: &G4HostIdentity, rows_out: &[Value]) -> R<i32> {
+    use railgun::g4_sentinel::{judge, observations, recipe, Outcome};
+    use railgun::g4_veto::{self, Verdict, VetoMemo, VetoSource};
+    let items = recipe(arch).ok_or_else(|| format!("no sentinel recipe for {arch}"))?;
+    let mut observed = Vec::new();
+    for r in rows_out {
+        observed.extend(observations(&json!({ "row": r }))?);
+    }
+    let outcome = judge(items, &observed);
+    let (label, reasons, verdict) = match &outcome {
+        Outcome::Veto(w) => ("veto", w.clone(), Some(Verdict::Veto)),
+        Outcome::Clean => ("clean", vec![], Some(Verdict::Clean)),
+        Outcome::Incomplete(w) => ("incomplete", w.clone(), None),
+    };
+    let hash = g4_veto::stack_hash(stack);
+    let mut memo_path = None;
+    if let Some(verdict) = verdict {
+        let home = hipfire_config::hipfire_home().map_err(err)?;
+        let detail = match verdict {
+            Verdict::Veto => format!("sentinel: {}", reasons[0]),
+            Verdict::Clean => "sentinel: every row behaved".to_owned(),
+        };
+        let memo = VetoMemo::new(
+            &stack.kfd_unique_id,
+            &hash,
+            g4_veto::ANY_PROGRAM,
+            verdict,
+            VetoSource::Sentinel,
+            &detail,
+        );
+        memo_path = Some(g4_veto::record(&home, &memo)?.display().to_string());
+    }
+    let summary = json!({
+        "schema": "railgun.g4.sentinel.v1", "arch": arch, "device_uid": stack.kfd_unique_id,
+        "stack_hash": hash, "outcome": label, "reasons": reasons, "memo": memo_path,
+        "trials": railgun::g4_sentinel::SENTINEL_TRIALS,
+        "observed": observed.iter().map(|o| json!({"row": o.row, "rung": o.rung, "trials": o.trials, "stale_trials": o.stale_trials})).collect::<Vec<_>>(),
+    });
+    std::fs::write(
+        args.out.join(format!("sentinel.{arch}.json")),
+        serde_json::to_vec_pretty(&summary).map_err(err)?,
+    )
+    .map_err(err)?;
+    eprintln!("[g4] sentinel {label}: {}", reasons.join("; "));
+    Ok(match outcome {
+        Outcome::Clean => 0,
+        Outcome::Veto(_) => 3,
+        Outcome::Incomplete(_) => 4,
+    })
 }
 
 #[cfg(test)]
@@ -2390,6 +2516,7 @@ mod tests {
             data_class: DataClass::HipMalloc,
             plant_trials: PLANT_TRIALS,
             dry_plan: false,
+            sentinel: false,
         };
         assert_eq!(row_trials(&a, Row::RawVmem), 1 << 20);
         assert_eq!(row_trials(&a, Row::RawVmemPlantEpoch), PLANT_TRIALS);

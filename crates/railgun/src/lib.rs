@@ -42,6 +42,8 @@ pub mod copy;
 pub mod coresident;
 pub mod descriptor;
 pub mod g4;
+pub mod g4_sentinel;
+pub mod g4_veto;
 pub mod index_bind;
 pub mod kernel;
 pub mod mesh;
