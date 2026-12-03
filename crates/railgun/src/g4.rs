@@ -4897,7 +4897,7 @@ mod tests {
         {
             assert!(c.owned_digests.is_empty() && c.redline.is_none(), "{c:?}");
         }
-        // The compiled pins: the four known Q8 gfx1201 values and the two gfx1100 split values.
+        // The compiled pins: the six gfx1201 values (Q8 and F16, fused and split) and the two gfx1100 split values.
         let pins: Vec<_> = crate::parity::PINNED_CENSUS
             .iter()
             .filter(|c| !c.owned_digests.is_empty())
@@ -4920,6 +4920,18 @@ mod tests {
                     Codec::Q8,
                     RouteRow::Split,
                     vec!["dae3eb1c8be428705f6fa9714bb3161fe5818c6e3f2c6d29d8465d0dc4852fb8"]
+                ),
+                (
+                    "gfx1201",
+                    Codec::F16,
+                    RouteRow::Fused,
+                    vec!["fe5782011c2124153a3c725d00808d97a45c95cd862b9bae298ab5f5c11f14b9"]
+                ),
+                (
+                    "gfx1201",
+                    Codec::F16,
+                    RouteRow::Split,
+                    vec!["3c6b174070097222df9b05f09be2e3d3b02771608f36f005d61197cd5e07d0c1"]
                 ),
             ]
         );

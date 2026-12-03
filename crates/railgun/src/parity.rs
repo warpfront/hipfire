@@ -373,9 +373,13 @@ const X1100_Q8_SPLIT_EMPTY: &[usize] = &[
 /// * gfx1201 Q8 fused / split: the two `owned_table_digest` values of the real device-prepared owned
 ///   programs (`CENSUS.md` section 7: one value per route mode over all 552 captured rows, four buckets, caps,
 ///   rounds, processes and builds), with the Redline census of R1 (validated against the real tape).
-/// * gfx1201 F16 fused / split: the Redline census exists (CPU model of R1, tape-validated for F16 fused), the
-///   owned side has NO device capture and no CPU program model with real kernel objects, so the owned digest
-///   list is EMPTY and `RedlineParity` refuses the F16 programs.
+/// * gfx1201 F16 fused / split: the served owned programs of the R9700 (`xtx_g4_parity_capture`, 2026-12-03:
+///   bucket A, cap 2053, one process each, `receipts/g4portable/r9flip3`) censused against the retained Redline
+///   gfx12 tape of the same process with `scripts/railgun/g4-ib-census.py --arch gfx1201`: zero owned boundaries
+///   weaker than Redline's, and the Redline profile read from the real tape reproduces the pinned profile digests
+///   below (as it does for the Q8 cells, whose owned digests the same capture reproduces). The non-origin split
+///   digest is the one with the 47 route-split writer-side boundaries at System; a fused program has nothing to
+///   lower.
 /// * gfx1100 F16 / Q8 split: the served owned programs of the XTX (`xtx_g4_parity_capture`, fabric job j7111,
 ///   2026-12-03: bucket A, cap 2053, one process each) censused against the retained Redline tape of the same
 ///   body, dispatch-aligned after the 48 route-split boundaries (no Redline site) are dropped, geometry-checked
@@ -416,8 +420,8 @@ pub const PINNED_CENSUS: &[PinnedCensus<'static>] = &[
         arch: "gfx1201",
         codec: Codec::F16,
         route: RouteRow::Fused,
-        owned_digests: &[],
-        non_origin_digests: &[],
+        owned_digests: &["fe5782011c2124153a3c725d00808d97a45c95cd862b9bae298ab5f5c11f14b9"],
+        non_origin_digests: &["fe5782011c2124153a3c725d00808d97a45c95cd862b9bae298ab5f5c11f14b9"],
         redline: Some(RedlineProfile {
             nodes: 976,
             system: &[973],
@@ -430,8 +434,8 @@ pub const PINNED_CENSUS: &[PinnedCensus<'static>] = &[
         arch: "gfx1201",
         codec: Codec::F16,
         route: RouteRow::Split,
-        owned_digests: &[],
-        non_origin_digests: &[],
+        owned_digests: &["3c6b174070097222df9b05f09be2e3d3b02771608f36f005d61197cd5e07d0c1"],
+        non_origin_digests: &["ad3c556984fffafda6725bbaf9fc051c26a748140892d0eb697c0435c104ee86"],
         redline: Some(RedlineProfile {
             nodes: 1024,
             system: &[1021],
@@ -860,7 +864,7 @@ mod tests {
     }
 
     #[test]
-    fn the_owned_pins_are_the_known_values_and_the_rest_are_empty() {
+    fn the_owned_pins_are_the_known_values_and_the_fused_gfx1100_cells_are_empty() {
         const GFX1100_F16_SPLIT: &str =
             "0702568a4e8e6b77df5d1624bed0d63af75aa08427534f738760e5055a478736";
         const GFX1100_Q8_SPLIT: &str =
@@ -870,20 +874,28 @@ mod tests {
             .map(|c| (c.arch, c.codec, c.route, c.owned_digests.len()))
             .collect();
         for (arch, codec, route, n) in pinned {
-            let want = usize::from(
-                (arch == "gfx1201" && codec == Codec::Q8)
-                    || (arch == "gfx1100" && route == RouteRow::Split),
-            );
+            let want =
+                usize::from(arch == "gfx1201" || (arch == "gfx1100" && route == RouteRow::Split));
             assert_eq!(n, want, "{arch} {codec:?} {route:?}");
         }
         // The non-origin pins: a fused program has nothing to lower (the same digest), the gfx1201 Q8 split
-        // program's digest is the one with its 47 route-split writer-side boundaries at System, gfx1100 has no
-        // relaxed writer-side row (its non-origin digest IS its origin digest), and every cell without an
-        // owned pin has none.
+        // and F16 split programs' digests are the ones with their 47 route-split writer-side boundaries at
+        // System, gfx1100 has no relaxed writer-side row (its non-origin digest IS its origin digest), and
+        // every cell without an owned pin has none.
         for c in PINNED_CENSUS {
             match (c.arch, c.codec, c.route) {
-                ("gfx1201", Codec::Q8, RouteRow::Fused) => {
+                ("gfx1201", _, RouteRow::Fused) => {
                     assert_eq!(c.non_origin_digests, c.owned_digests)
+                }
+                ("gfx1201", Codec::F16, RouteRow::Split) => {
+                    assert_eq!(
+                        c.owned_digests,
+                        ["3c6b174070097222df9b05f09be2e3d3b02771608f36f005d61197cd5e07d0c1"]
+                    );
+                    assert_eq!(
+                        c.non_origin_digests,
+                        ["ad3c556984fffafda6725bbaf9fc051c26a748140892d0eb697c0435c104ee86"]
+                    );
                 }
                 ("gfx1201", Codec::Q8, RouteRow::Split) => {
                     assert_eq!(
