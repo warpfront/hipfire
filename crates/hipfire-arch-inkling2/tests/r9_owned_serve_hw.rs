@@ -54,6 +54,7 @@ use hipfire_arch_inkling2::{
 };
 use hipfire_runtime::hfq::HfqFile;
 use oracle::{f32_bytes, reset, sha, tokens};
+use railgun::g4::AttachAuthority;
 use rdna_compute::Gpu;
 
 fn codec() -> Inkling2KvCodec {
@@ -264,8 +265,15 @@ fn r9_owned_serve_smoke() {
         // The served plan is the registered census, System at the head site, G4-attached. The closed program is
         // the fused-route one (976 F16 / 1,072 Q8 nodes; System at 973 / 1069: the registered numbers) under
         // `HIPFIRE_LAB_INKLING2_ROUTE_ROW_FUSED=1`, the split-route one (1,024 / 1,120 nodes: the 48 route
-        // rows add 48 nodes before the head site, System at 1021 / 1117) by default.
+        // rows add 48 nodes before the head site, System at 1021 / 1117) by default. The shape follows the
+        // admitting authority: `ExactOrigin`, or `RedlineParity` on the origin card, serves that plan as planned;
+        // `RedlineParity` off the origin card also lowers the route-split writer-side boundaries (no Redline
+        // site; 47 on the split route) from `WaitIdle + InterNode` to `WaitIdle + System`, each one exactly.
         let census = census.expect("a held program");
+        let attach = census
+            .attach
+            .clone()
+            .expect("the held program was G4-admitted");
         let fused = std::env::var("HIPFIRE_LAB_INKLING2_ROUTE_ROW_FUSED").as_deref() == Ok("1");
         let (nodes, system_at) = match (f16, fused) {
             (true, true) => (976usize, 973usize),
@@ -274,18 +282,64 @@ fn r9_owned_serve_smoke() {
             (false, false) => (1120, 1117),
         };
         let empty = if f16 { 0usize } else { 48 };
-        let (internal, inter) = (nodes - 1, nodes - 1 - empty - 1);
-        println!("R9-OWNED-PLAN-EXPECT fused {fused} nodes {nodes} empty {empty} inter {inter} system@{system_at}");
+        let lowered = match (attach.authority, attach.origin) {
+            (AttachAuthority::ExactOrigin, origin) => {
+                assert!(origin, "ExactOrigin is the origin card: {attach:?}");
+                assert!(attach.route_split_system_sites.is_empty(), "{attach:?}");
+                Vec::new()
+            }
+            (AttachAuthority::RedlineParity, true) => {
+                assert!(attach.route_split_system_sites.is_empty(), "{attach:?}");
+                Vec::new()
+            }
+            (AttachAuthority::RedlineParity, false) => {
+                let sites = attach.route_split_system_sites.clone();
+                if !fused {
+                    assert_eq!(
+                        sites.len(),
+                        47,
+                        "route-split writer-side sites off the origin card: {attach:?}"
+                    );
+                }
+                assert!(
+                    !sites.is_empty(),
+                    "off the origin card the route split is lowered: {attach:?}"
+                );
+                assert!(sites.iter().all(|&j| j >= 1 && j < system_at), "{attach:?}");
+                sites
+            }
+        };
+        let mut system = lowered.clone();
+        system.push(system_at);
+        system.sort_unstable();
+        system.dedup();
+        assert_eq!(
+            system.len(),
+            lowered.len() + 1,
+            "head site not among the lowered ones: {attach:?}"
+        );
+        let (internal, inter) = (nodes - 1, nodes - 1 - empty - system.len());
+        println!(
+            "R9-OWNED-PLAN-EXPECT authority {:?} origin {} fused {fused} nodes {nodes} empty {empty} inter {inter} system {} (head @{system_at}, {} lowered)",
+            attach.authority,
+            attach.origin,
+            system.len(),
+            lowered.len()
+        );
         assert_eq!(census.internal, internal);
         assert_eq!(census.empty_positions.len(), empty, "{census:?}");
         assert_eq!(census.inter_node, inter, "{census:?}");
-        assert_eq!(census.system_positions, vec![system_at], "{census:?}");
+        assert_eq!(census.system_positions, system, "{census:?}");
         assert_eq!(census.other, 0);
         assert!(
             census.g4_witness,
             "the served plan carries the G4 admission"
         );
-        println!("R9-OWNED-SMOKE-PLAN-OK system@{system_at}");
+        println!(
+            "R9-OWNED-SMOKE-PLAN-OK authority {:?} system@{system_at} lowered {}",
+            attach.authority,
+            lowered.len()
+        );
     } else {
         // The corpus cell named by the environment: the whole token is the incumbent's before stage.
         let want = expect_decline.as_deref().unwrap_or_default();

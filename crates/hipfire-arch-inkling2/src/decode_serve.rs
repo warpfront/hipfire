@@ -1323,13 +1323,16 @@ pub mod owned_glue {
             self.ctl.counters()
         }
 
-        /// The visibility census of the plan the held program is served under (lab; `None` while no program
-        /// is held).
+        /// The visibility census of the plan the held program is served under, with the G4 attach it was admitted
+        /// under (lab; `None` while no program is held).
         #[cfg(feature = "lab")]
         pub(super) fn served_plan_census(&self) -> Option<crate::railgun_decode::ServedPlanCensus> {
             self.ctl
                 .program()
-                .map(|p| crate::railgun_decode::served_plan_census(p.admitted.plan()))
+                .map(|p| crate::railgun_decode::ServedPlanCensus {
+                    attach: p.admitted.attach().cloned(),
+                    ..crate::railgun_decode::served_plan_census(p.admitted.plan())
+                })
         }
 
         /// Lab: the held program's served IB, symbols and parity digest (`None` while no program is held).

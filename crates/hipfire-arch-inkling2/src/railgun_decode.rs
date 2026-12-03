@@ -935,12 +935,37 @@ fn compare_weight_parents(old: &[WeightParent], new: &[WeightParent]) -> Result<
     Ok(())
 }
 
-/// An admission with no queue: the plan, the ledger and the grant.
+/// An admission with no queue: the plan, the ledger, the grant and the G4 attach shape (`None` on Halo).
 #[derive(Debug)]
 pub struct Admission {
     pub plan: Pm4Plan,
     pub ledger: Vec<LedgerEntry>,
     pub grant: GrantStamp,
+    pub attach: Option<G4AttachShape>,
+}
+
+/// What a G4 attach decided about the served plan's shape: the admitting authority, whether the host was the
+/// origin card, and the route-split writer-side boundaries `RedlineParity` lowered to `WaitIdle + System` off
+/// the origin card (empty on the origin card and under `ExactOrigin`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct G4AttachShape {
+    pub authority: railgun::g4::AttachAuthority,
+    pub origin: bool,
+    pub route_split_system_sites: Vec<usize>,
+}
+
+impl G4AttachShape {
+    fn of(a: &G4Attach) -> Self {
+        Self {
+            authority: a.authority,
+            origin: a.parity.as_ref().is_none_or(|p| p.origin),
+            route_split_system_sites: a
+                .parity
+                .as_ref()
+                .map(|p| p.route_split_system_sites.clone())
+                .unwrap_or_default(),
+        }
+    }
 }
 
 /// Whether `program` is the exact-gfx1151 (Halo) owned program: its admission has no G4 attach and its lowering
@@ -977,6 +1002,9 @@ pub struct ServedPlanCensus {
     pub other: usize,
     /// The plan carries the authenticated G4 admission witness.
     pub g4_witness: bool,
+    /// The G4 attach the held program was admitted under (authority, origin card, the boundaries lowered to
+    /// System off it): filled by the serving host from the admission; `None` for a bare plan.
+    pub attach: Option<G4AttachShape>,
 }
 
 /// [`ServedPlanCensus`] of `plan`.
@@ -1002,6 +1030,7 @@ pub fn served_plan_census(plan: &Pm4Plan) -> ServedPlanCensus {
         system_positions,
         other,
         g4_witness: plan.g4_admission.is_some(),
+        attach: None,
     }
 }
 
@@ -1172,6 +1201,7 @@ pub fn admit(
                 device_ordinal,
                 revalidations: 0,
             },
+            attach: None,
         });
     }
     let admitted: BTreeSet<(u64, u64)> = ledger
@@ -1282,6 +1312,7 @@ pub fn admit(
             device_ordinal,
             revalidations: 0,
         },
+        attach: Some(G4AttachShape::of(&attach)),
     })
 }
 
@@ -1382,6 +1413,8 @@ pub struct AdmittedProgram {
     program: KernelProgram,
     /// The free-counter value a revalidation was last attempted for.
     attempted: Option<u64>,
+    /// The G4 attach the plan was admitted under (`None` on Halo, which has no G4 attach).
+    attach: Option<G4AttachShape>,
 }
 
 impl AdmittedProgram {
@@ -1391,6 +1424,11 @@ impl AdmittedProgram {
 
     pub fn plan(&self) -> &Pm4Plan {
         &self.plan
+    }
+
+    /// The G4 attach the plan was admitted under (`None` on Halo).
+    pub fn attach(&self) -> Option<&G4AttachShape> {
+        self.attach.as_ref()
     }
 
     pub fn grant(&self) -> &GrantStamp {
@@ -1494,6 +1532,8 @@ pub fn lower_strict_twin(
         ledger: ready.ledger.clone(),
         program: ready.program.clone(),
         attempted: None,
+        // The strict twin is planned `UnreceiptedSystem`, not under a G4 attach.
+        attach: None,
     })
 }
 
@@ -1662,6 +1702,7 @@ pub fn prepare_owned(gpu: &mut Gpu, key: &DecodeStepKey, bindings: OwnedBindings
         ledger: admission.ledger,
         program: program.clone(),
         attempted: None,
+        attach: admission.attach,
     })
 }
 
@@ -1738,6 +1779,7 @@ fn prepare_halo(
         ledger: admission.ledger,
         program: program.clone(),
         attempted: None,
+        attach: admission.attach,
     })
 }
 
