@@ -1084,6 +1084,18 @@ enum CellSpec {
     Motif { ntok: u32, groups: u32 },
 }
 
+/// The data footprints `row` runs: the probe's `--footprints`, except that the sentinel pins
+/// `raw_smem` to 16 KiB (`railgun::g4_sentinel::row_footprints`; its control goes stale only
+/// at small footprints).
+fn row_footprints(args: &Args, row: Row) -> Vec<u64> {
+    if args.sentinel {
+        if let Some(f) = railgun::g4_sentinel::row_footprints(row.name()) {
+            return f.to_vec();
+        }
+    }
+    args.footprints.clone()
+}
+
 fn row_cells(args: &Args, row: Row) -> Vec<CellSpec> {
     if row.is_motif() {
         return MOTIF_CELLS
@@ -1092,7 +1104,7 @@ fn row_cells(args: &Args, row: Row) -> Vec<CellSpec> {
             .collect();
     }
     let mut cells = Vec::new();
-    for &footprint in &args.footprints {
+    for footprint in row_footprints(args, row) {
         for &layout in &args.layouts {
             cells.push(CellSpec::Base { footprint, layout });
         }
@@ -2306,7 +2318,7 @@ fn run() -> R<i32> {
             "footprints_bytes": if row.is_motif() {
                 MOTIF_CELLS.iter().map(|&(t, g)| motif_total_dwords(t, g) as u64 * 4).collect::<Vec<_>>()
             } else {
-                args.footprints.clone()
+                row_footprints(&args, row)
             },
             "row": rows_out.last().unwrap(),
         });
@@ -2525,6 +2537,20 @@ mod tests {
         assert_eq!(per_cell_quota(&a, Row::RawVmem, 8), 131072);
         a.plant_trials = 100;
         assert_eq!(per_cell_quota(&a, Row::PwMotifPlantEpoch, 3), 64);
+
+        // The sentinel pins raw_smem to the 16 KiB footprint (both layouts); other rows keep
+        // the probe's footprints.
+        a.sentinel = true;
+        a.trials = railgun::g4_sentinel::SENTINEL_TRIALS;
+        let smem = row_cells(&a, Row::RawSmem);
+        assert_eq!(smem.len(), 2);
+        assert!(smem
+            .iter()
+            .all(|c| matches!(c, CellSpec::Base { footprint, .. } if *footprint == 16 << 10)));
+        assert_eq!(row_cells(&a, Row::RawVmem).len(), 8);
+        assert_eq!(per_cell_quota(&a, Row::RawSmem, smem.len()), 8192);
+        a.sentinel = false;
+        assert_eq!(row_cells(&a, Row::RawSmem).len(), 8);
     }
 
     #[test]

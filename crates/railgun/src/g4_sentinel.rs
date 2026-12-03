@@ -12,10 +12,11 @@
 //! references are not part of it.
 //!
 //! The outcome can only veto. [`judge`] returns [`Outcome::Veto`] when any
-//! admitted row went stale, any control failed to go stale or any plant failed
-//! to trip; otherwise [`Outcome::Clean`], a note that admits nothing. A run
-//! that did not produce every row ([`Outcome::Incomplete`]) is no evidence
-//! either way and writes no memo. The memo is [`crate::g4_veto`].
+//! admitted row went stale or any plant failed to trip; otherwise
+//! [`Outcome::Clean`], a note that admits nothing. A run that did not produce
+//! every row, or whose control stayed at 0 stale (the row cannot discriminate:
+//! VOID), is [`Outcome::Incomplete`]: no evidence either way, never clean, and
+//! no memo. The memo is [`crate::g4_veto`].
 //!
 //! The recipe repeats the (row, admitted rung, control rung) triples of the
 //! pinned policies in `g4.rs` (`BACKING`, `BACKING_GFX1201`, the planted
@@ -94,6 +95,17 @@ pub fn recipe(arch: &str) -> Option<&'static [Item]> {
         "gfx1201" => Some(GFX12),
         _ => None,
     }
+}
+
+/// The only footprint `raw_smem` runs in the sentinel: its `wait_vmem` control goes stale
+/// only at small footprints (SMEM verdict V3), so the 16 KiB cell, in both layouts, is the
+/// row. Every other row uses the probe's default footprints.
+pub const SMEM_FOOTPRINT_BYTES: u64 = 16 << 10;
+
+/// The footprints a sentinel row overrides, if any.
+pub fn row_footprints(row: &str) -> Option<&'static [u64]> {
+    const SMEM: &[u64] = &[SMEM_FOOTPRINT_BYTES];
+    (row == "raw_smem").then_some(SMEM)
 }
 
 /// The probe's `--plan` argument (`row:rung,rung;row:rung`) for `items`.
@@ -183,13 +195,19 @@ pub fn judge(items: &[Item], observed: &[Observed]) -> Outcome {
                     "plant"
                 };
                 if o.stale_trials == 0 {
-                    if full {
-                        veto.push(format!(
-                            "{what} {tag}: 0/{} trials stale (the row cannot discriminate)",
+                    if !full {
+                        incomplete.push(format!("{what} {tag}: only {} trials", o.trials));
+                    } else if i.role == Role::Control {
+                        // The row cannot discriminate here: no evidence either way.
+                        incomplete.push(format!(
+                            "VOID {what} {tag}: 0/{} trials stale (the row cannot discriminate)",
                             o.trials
                         ));
                     } else {
-                        incomplete.push(format!("{what} {tag}: only {} trials", o.trials));
+                        veto.push(format!(
+                            "{what} {tag}: 0/{} trials stale (the checker did not trip)",
+                            o.trials
+                        ));
                     }
                 }
             }
@@ -346,14 +364,46 @@ mod tests {
     }
 
     #[test]
-    fn a_control_that_stays_clean_vetoes() {
-        let items = recipe("gfx1100").unwrap();
-        let mut o = good(items);
-        o.iter_mut()
-            .find(|x| x.row == "war" && x.rung == "none")
-            .unwrap()
-            .stale_trials = 0;
-        assert!(matches!(judge(items, &o), Outcome::Veto(w) if w[0].contains("control war@none")));
+    fn a_control_with_zero_stale_voids_the_run_and_is_never_clean() {
+        // V3 (SMEM verdict): a control that cannot go stale means the row cannot
+        // discriminate, so the run is VOID (incomplete, no memo), not clean.
+        for (arch, row, rung) in [
+            ("gfx1100", "war", "none"),
+            ("gfx1100", "raw_smem", "wait_vmem"),
+            ("gfx1201", "raw_smem", "wait_vmem"),
+        ] {
+            let items = recipe(arch).unwrap();
+            let mut o = good(items);
+            o.iter_mut()
+                .find(|x| x.row == row && x.rung == rung)
+                .unwrap()
+                .stale_trials = 0;
+            let out = judge(items, &o);
+            assert!(
+                matches!(&out, Outcome::Incomplete(w) if w[0].contains("VOID") && w[0].contains(row)),
+                "{arch} {row}@{rung}: {out:?}"
+            );
+            assert_ne!(out, Outcome::Clean);
+            // A real veto elsewhere still wins over a VOID control.
+            o.iter_mut()
+                .find(|x| x.row == "waw" && x.rung == "wait_inter_node")
+                .unwrap()
+                .stale_trials = 3;
+            assert!(matches!(judge(items, &o), Outcome::Veto(_)));
+        }
+    }
+
+    #[test]
+    fn raw_smem_runs_the_16_kib_footprint_and_no_other_row_overrides() {
+        assert_eq!(SMEM_FOOTPRINT_BYTES, 16 << 10);
+        assert_eq!(row_footprints("raw_smem"), Some(&[16u64 << 10][..]));
+        for arch in ["gfx1100", "gfx1201"] {
+            for i in recipe(arch).unwrap() {
+                if i.row != "raw_smem" {
+                    assert_eq!(row_footprints(i.row), None, "{}", i.row);
+                }
+            }
+        }
     }
 
     #[test]
