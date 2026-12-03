@@ -26,7 +26,7 @@
 //! the kill switch disables the owned route on every arch and bypasses everything: no policy, no memo, no check
 //! step.
 //!
-//! GPU runs go through the fabric (`--lever inkling --campaign upward-default-fast`), with an isolated `HOME` and
+//! GPU runs need an isolated `HOME` and
 //! `HIPFIRE_HOME`; `HIPFIRE_GRAPH` / `HIPFIRE_AR_GRAPH` must not be `0`.
 //!
 //! ```sh

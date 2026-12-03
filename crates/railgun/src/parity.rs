@@ -371,19 +371,19 @@ const X1100_Q8_SPLIT_EMPTY: &[usize] = &[
 /// The pinned parity censuses, every (arch, codec, route-row mode) cell there is.
 ///
 /// * gfx1201 Q8 fused / split: the two `owned_table_digest` values of the real device-prepared owned
-///   programs (`CENSUS.md` section 7: one value per route mode over all 552 captured rows, four buckets, caps,
+///   programs (one value per route mode over all 552 captured rows, four buckets, caps,
 ///   rounds, processes and builds), with the Redline census of R1 (validated against the real tape).
 /// * gfx1201 F16 fused / split: the served owned programs of the R9700 (`xtx_g4_parity_capture`, 2026-12-03:
-///   bucket A, cap 2053, one process each, `receipts/g4portable/r9flip3`) censused against the retained Redline
+///   bucket A, cap 2053, one process each) censused against the retained Redline
 ///   gfx12 tape of the same process with `scripts/railgun/g4-ib-census.py --arch gfx1201`: zero owned boundaries
 ///   weaker than Redline's, and the Redline profile read from the real tape reproduces the pinned profile digests
 ///   below (as it does for the Q8 cells, whose owned digests the same capture reproduces). The non-origin split
 ///   digest is the one with the 47 route-split writer-side boundaries at System; a fused program has nothing to
 ///   lower.
-/// * gfx1100 F16 / Q8 split: the served owned programs of the XTX (`xtx_g4_parity_capture`, fabric job j7111,
+/// * gfx1100 F16 / Q8 split: the served owned programs of the XTX (`xtx_g4_parity_capture`,
 ///   2026-12-03: bucket A, cap 2053, one process each) censused against the retained Redline tape of the same
 ///   body, dispatch-aligned after the 48 route-split boundaries (no Redline site) are dropped, geometry-checked
-///   on every other dispatch (`receipts/g4parity/xtx/REPORT.md`; `scripts/railgun/g4-ib-census.py`). Zero owned
+///   on every other dispatch (`scripts/railgun/g4-ib-census.py`). Zero owned
 ///   boundaries are weaker than Redline's; Q8 is stronger at the 48 K/V writer pairs Redline leaves un-fenced.
 ///   gfx1100 has no relaxed writer-side row, so the non-origin digest equals the origin digest. The fused
 ///   route-row program is lab-only on gfx1100, has no capture and stays EMPTY: it refuses under `RedlineParity`.
@@ -497,7 +497,7 @@ pub const PINNED_CENSUS: &[PinnedCensus<'static>] = &[
 // ------------------------------------------------------------------ owned-only hazard classes
 
 /// The four boundary classes the owned program exercises that Redline's body does not
-/// (`CENSUS.md` section 5; 48 sites each, 192 over both route modes). Redline fences them with the same
+/// (48 sites each, 192 over both route modes). Redline fences them with the same
 /// `WaitIdle + InterNode` the owned plan does, but the KERNELS on either side differ (twin producer or
 /// consumer, or an owned-only boundary), so the "Redline already ships this rung here" argument does not
 /// cover them.

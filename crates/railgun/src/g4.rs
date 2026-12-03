@@ -1166,7 +1166,7 @@ pub enum WriterRowOffOrigin {
 /// boundaries where Redline fences with the same rung but runs different kernels.
 ///
 /// The default is `InterNodeByArgument`, which admits only while the binding conditions of the SMEM verdict
-/// (`receipts/g4parity/smem/VERDICT.md` section 5) are CHECKED IN CODE, per attach, by
+/// (section 5) are CHECKED IN CODE, per attach, by
 /// [`check_scalar_argument`]: C1 the pinned InterNode word carries bits 7 and 8 (and 9 on gfx1100), never the
 /// `0x300` VMEM-only rung, and every owned-only boundary is a `WaitIdle` + acquire boundary with a RAW edge;
 /// C2 exact gfx1100 / gfx1201; C3 every resource of the four pairs is among the observed-in-VRAM hazard
@@ -1928,7 +1928,7 @@ fn check_inter_node_word(arch: &str, dwords: &[u32]) -> Result<(), String> {
     Ok(())
 }
 
-/// The binding conditions of the SMEM verdict (`receipts/g4parity/smem/VERDICT.md` section 5) that let the four
+/// The binding conditions of the SMEM verdict (section 5) that let the four
 /// owned-only classes ride the pinned InterNode word ([`OwnedOnlyClassPolicy::InterNodeByArgument`]); every
 /// refusal names its condition:
 ///
