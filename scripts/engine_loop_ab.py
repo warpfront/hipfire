@@ -1159,6 +1159,7 @@ def conc_self_test():
     # gates
     def req(text="ab", cached=0, tau=None, loop="engine", typ="done"):
         done = {k: v for k, v in (("cached_tokens", cached), ("tau", tau), ("loop", loop)) if v is not None}
+        done["finish_reason"] = "length"
         return result(typ, [["t", c] for c in text], [[ord(c), i] for i, c in enumerate(text)], None, done)
 
     def conc_arm(loop, backend, tok_s=30.0, ttft=1000.0, k4=None, cached=5, tau=None, rc=0, stamp=None, mt4=None):
@@ -1207,6 +1208,22 @@ def conc_self_test():
     target = conc_arm("legacy", "batch", tok_s=60.0, ttft=900.0)
     del target["reqs"]["stateless/4/1/0/0"]
     assert "engine-noslots: expected requests missing 1" in cj(eng=good, batch=target, c=config)["fails"]
+    key = "stateless/1/1/0/0"
+    for arm, loop, backend, typ, finish in (
+        ("batch", "legacy", "batch", "error", "length"),
+        ("leg", "legacy", "noslots", "done", None),
+        ("eng", "engine", "noslots", "done", "aborted"),
+    ):
+        damaged = conc_arm(loop, backend, tok_s=61.0, ttft=900.0)
+        damaged["reqs"][key]["type"] = typ
+        damaged["reqs"][key]["done"]["finish_reason"] = finish
+        verdict = cj(**({"eng": good} | {arm: damaged}), c=config)
+        assert not verdict["ok"] and any(f.startswith(f"{loop}-{backend}: incomplete requests 1")
+                                         and key in f for f in verdict["fails"]), verdict
+    legacy_only = {"legacy-noslots": conc_arm("legacy", "noslots")}
+    legacy_grid = {**config, "arms": [["legacy", "noslots"]], "target": None}
+    assert judge_conc(legacy_only, legacy_grid, False)["ok"]
+    assert not judge_conc(legacy_only, legacy_grid, True)["ok"]
     assert not cj()["ok"]  # serialized engine: below the fn-lanes target
     assert cj(c={})["ok"]  # no target: correctness gates only
     # tok_tol_pct loosens out tok/s only, never TTFT (HIPF-642)
@@ -2122,10 +2139,11 @@ def run_conc(args, route, out):
 
 
 def judge_conc(arms, c, expect_engine, eos_ids=()):
-    """Concurrency gates on every engine arm; legacy arms are reference rows
-    (legacy fn-lanes are not row-exact by default, HIPF-469). Pure: --self-test
-    drives it with fakes. Per engine arm:
-    - every request ends in `done`; `loop` stamps as in loop_checks
+    """Every measured request needs `done` with a normal finish. Require an engine
+    arm when the route expects one. Legacy arms are reference rows (legacy fn-lanes
+    are not row-exact by default, HIPF-469). Pure: --self-test drives it with fakes.
+    Per engine arm:
+    - `loop` stamps as in loop_checks
     - C1 == CN: each k>1 request's tokens and ids equal the same request at k=1, except
       a known reuse difference (`c1_ne_cn_exempt`): the request's lane record was
       refused, or an earlier turn of its conversation reused more at k>1 than at k=1
@@ -2165,6 +2183,8 @@ def judge_conc(arms, c, expect_engine, eos_ids=()):
     want_cells = {f"{wl}/{k}" for wl in workloads for k in points}
     for tag in sorted({"-".join(arm) for arm in c.get("arms", CONC_ARMS)} - arms.keys()):
         fails.append(f"{tag}: configured arm missing")
+    if expect_engine and not any(a["loop"] == "engine" for a in arms.values()):
+        fails.append("expected engine arm missing")
     if c.get("require_overlap") and not any(a["loop"] == "engine" and a["backend"] == "batch"
                                             for a in arms.values()):
         unexercised.append("require_overlap: no engine batch arm")
@@ -2177,6 +2197,10 @@ def judge_conc(arms, c, expect_engine, eos_ids=()):
         empty_cells = sorted(cell for cell in want_cells & a["cells"].keys() if not a["cells"][cell]["samples"])
         if empty_cells:
             fails.append(f"{tag}: cells without samples {', '.join(empty_cells)}")
+        incomplete = sorted(k for k, x in a["reqs"].items()
+                            if x["type"] != "done" or x["done"].get("finish_reason") not in NORMAL_FINISH)
+        if incomplete:
+            fails.append(f"{tag}: incomplete requests {len(incomplete)} (first {incomplete[0]})")
         # `spec`: every request of every arm ran that speculator with at least one window;
         # an AR fallback is not a spec row (HIPF-633)
         # lane_to_resident keeps running windows on the resident state: not a fallback off spec (HIPF-690 N1)
@@ -2325,7 +2349,7 @@ def judge_conc(arms, c, expect_engine, eos_ids=()):
                     m["out_tok_s"] >= t["out_tok_s"] * (1 - tok_tol)
                     and m["ttft_p50_ms"] <= t["ttft_p50_ms"] * (1 + tol)
                     and m["ttft_p99_ms"] <= t["ttft_p99_ms"] * (1 + tol))
-        for name, bad in (("errors", r["errors"]), ("loop", loop_bad), ("C1 != CN", r["c1_ne_cn"]),
+        for name, bad in (("loop", loop_bad), ("C1 != CN", r["c1_ne_cn"]),
                           ("rounds != C1", r["rounds_ne_c1"]),
                           ("done.tokens", r["miscounted"]),
                           ("tokens != ref", r["ne_ref"]), ("cached_tokens < ref", r["cache_below_ref"]),

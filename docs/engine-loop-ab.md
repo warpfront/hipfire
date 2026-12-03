@@ -264,6 +264,9 @@ still hold it after its bench returned.
   least one measured sample. Each engine, `ref`, and `target` arm must include
   the requested keys. Without `--num-prompts`, the judge uses the conversations
   observed on the engine and `ref` arms.
+  Each measured request on every arm must end with `done` and a `stop`,
+  `length`, or `tool_calls` finish reason. An `expect_engine` route needs
+  at least one engine arm.
 - `lane_tau`: a stored engine baseline for the k>1 lane tau gate, as a path
   relative to the route file. Omitted, k>1 tau is report-only. Write it from
   the `--conc` receipts (`runs` ≥ 3) of the accepted build:
