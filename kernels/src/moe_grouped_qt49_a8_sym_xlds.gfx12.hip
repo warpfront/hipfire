@@ -8,12 +8,14 @@
 // non-leader tiles return). Route: Gpu::gemm_mq3g256v2_moe_grouped_a8_sym on gfx1201 under the qt44 xlds admission
 // (`a8_xlds_admits`: m_total >= MOE_A8_XLDS_MIN_ROWS, M % 128 == 0).
 //
-// This file is `moe_grouped_qt44_a8_sym_xlds.gfx12.hip` with ONLY the global weight load replaced by the qt49 load of
-// `moe_grouped_qt49_a8_sym.gfx12.hip`: a 104 B K256 group (`[d0 z0 d1 z1]` f16 then 96 B of LSB-first 3-bit codes),
-// each lane reads its 24 code bytes of half h (bytes 8 + 48 h + 24 hi) as three b64 loads and expands every 24-bit
-// chunk of eight codes to the qt44 nibble dword (nibble = c3 + 4), i.e. the dword the qt44 emulation table stores.
-// Every instruction after the expansion is the qt44 xlds body's, so the output is BITWISE equal to the qt44 xlds
-// entry on the emulation table and to the qt49 `nt{1,2}r{1,2}` entries on the qt49 table.
+// This file is `moe_grouped_qt44_a8_sym_xlds.gfx12.hip` with ONLY the global weight load replaced by the qt49p load of
+// `moe_grouped_qt49_a8_sym.gfx12.hip`: a 104 B K256 group (`[d0 z0 d1 z1]` f16 then two 48 B halves at byte 8 + 48 h,
+// each the qt49p planes of `repack_planes`: L[0..8] u32 = low two bits, H[0..4] u32 = high bits of the codes, see the
+// header of `moe_grouped_qt49_a8_sym.gfx12.hip`). Each lane reads L[4 hi .. 4 hi + 3] (two b64 at half + 16 hi) and
+// H[2 hi .. 2 hi + 1] (one b64 at half + 32 + 8 hi) and expands every nibble dword of its 64 elements to the qt44 nibble
+// dword (nibble = c3 + 4), i.e. the dword the qt44 emulation table stores. Every instruction after the expansion is the
+// qt44 xlds body's, so the output is BITWISE equal to the qt44 xlds entry on the emulation table and to the qt49
+// `nt{1,2}r{1,2}` entries on the qt49p table.
 #define MC_NT 4
 #define MC_RF 1
 #define MC_NW 8
@@ -127,37 +129,38 @@ __device__ __forceinline__ float a8_f16_lo(unsigned int w) {
 }
 
 struct a8_aop {
-    unsigned r[6];  // this lane's 24 code bytes (64 3-bit codes) of half-epoch h, raw
+    unsigned r[6];  // this lane's qt49p planes of half-epoch h, raw: L[4 hi .. 4 hi + 3], H[2 hi .. 2 hi + 1]
     float sc;
 };
 
 #define A8_QBLOCK_BYTES 104
 
-// Eight 3-bit codes (bits 0..23, code i at bit 3i) -> the qt44 nibble dword (nibble i = code i + 4).
-__device__ __forceinline__ unsigned a8_nib3(unsigned x) {
-    const unsigned y = (x & 0x000FFFu) | ((x & 0xFFF000u) << 4);     // 4 + 4 codes, 16-bit spaced
-    const unsigned z = (y & 0x003F003Fu) | ((y & 0x0FC00FC0u) << 2);  // 2 codes per byte
-    const unsigned w = (z & 0x07070707u) | ((z & 0x38383838u) << 1);  // 1 code per nibble
-    return w + 0x44444444u;
-}
-
-// Nibble dword `j` (codes 8j..8j+7 of the lane's 64) from the six raw dwords: the 24-bit chunk at bit 24 j.
-__device__ __forceinline__ unsigned a8_chunk3(const unsigned (&r)[6], int j) {
-    const int i = (24 * j) >> 5, sh = (24 * j) & 31;
-    const unsigned long long v = ((unsigned long long)r[i + 1 < 6 ? i + 1 : i] << 32) | r[i];
-    return a8_nib3((unsigned)(v >> sh));
+// Nibble dword `j` (0..7: nibble dword 8 hi + j of the half, i.e. elements 64 hi + 8 j .. +7) of the lane's raw
+// qt49p planes `r` (r[0..4] = L[4 hi .. 4 hi + 3], r[4..6] = H[2 hi .. 2 hi + 1]): the qt44 emulation dword
+// (nibble = c3 + 4). `j` is a compile-time constant after unrolling; 4 hi and 2 hi are even / 8 hi is a multiple
+// of 4, so the L word / shift and the H word / shift depend on `j` only:
+//   lo = (L[j >> 1] >> 2 (j & 1)) & 0x33333333; hi = ((H[j >> 2] >> (j & 3)) << 2) & 0x44444444;
+//   nib = lo + hi + 0x44444444 (no carry since <= 11).
+__device__ __forceinline__ unsigned a8_nibdw(const unsigned (&r)[6], int j) {
+    const unsigned lo = (r[j >> 1] >> (2 * (j & 1))) & 0x33333333u;
+    const unsigned hi = ((r[4 + (j >> 2)] >> (j & 3)) << 2) & 0x44444444u;
+    return lo + hi + 0x44444444u;
 }
 
 __device__ __forceinline__ void a8_load_a(a8_aop& o, mc_gptr wbase, mc_gptr row, int h, int hi) {
     mc_gptr g = row + (size_t)(h >> 1) * A8_QBLOCK_BYTES;
     o.sc = a8_f16_lo(mg_ldw<unsigned int>(0, wbase, g + 4 * (h & 1)));
-    mc_gptr p = g + 8 + 48 * (h & 1) + 24 * hi;
+    mc_gptr p = g + 8 + 48 * (h & 1);
+    // L[4 hi .. 4 hi + 3]: two b64 at half + 16 hi; H[2 hi .. 2 hi + 1]: one b64 at half + 32 + 8 hi
 #pragma unroll
-    for (int s = 0; s < 3; ++s) {
-        const a8_u32x2 v = mg_ldw<a8_u32x2>(0, wbase, p + 8 * s);
+    for (int s = 0; s < 2; ++s) {
+        const a8_u32x2 v = mg_ldw<a8_u32x2>(0, wbase, p + 16 * hi + 8 * s);
         o.r[2 * s] = v.x;
         o.r[2 * s + 1] = v.y;
     }
+    const a8_u32x2 v = mg_ldw<a8_u32x2>(0, wbase, p + 32 + 8 * hi);
+    o.r[4] = v.x;
+    o.r[5] = v.y;
 }
 
 __device__ __forceinline__ a8_i32x2 a8_expand(unsigned w) {
@@ -181,7 +184,7 @@ __device__ __forceinline__ void mc_epoch(float (&sum)[MC_NT][MC_RF][8], a8_aop (
 #pragma unroll
         for (int j = 0; j < 8; ++j) scr[rf][j] = __shfl(a[rf].sc, 8 * hi + j, 32);
 #pragma unroll
-        for (int s = 0; s < 8; ++s) ax[rf][s] = a8_expand(a8_chunk3(a[rf].r, s));
+        for (int s = 0; s < 8; ++s) ax[rf][s] = a8_expand(a8_nibdw(a[rf].r, s));
     }
 #if MC_ASINGLE
     // single A register set: the next epoch's weights are fetched into the same registers right after the expand,

@@ -4,13 +4,16 @@
 //
 // Grouped symmetric MQ3G256V2 (qt49) experts x int8 activations (W3A8), gfx11 (RDNA3: gfx1100,
 // gfx1151; wave32 `v_wmma_i32_16x16x16_iu8`). The qt49 twin of `moe_grouped_qt44_a8_sym.gfx11.hip`: the ONLY
-// change is the global weight load. A qt49 group is 104 B per K256, `[d0 z0 d1 z1]` f16 LE (8 B, the
-// incumbent's header position) then 96 B of codes, code i of the 256-group at bit 3i of the LSB-first
-// bitstream (half h codes = bytes 8 + 48 h .. +48). The kernel reads the raw code dwords (b64 loads at 8-aligned
-// addresses; exchange / direct forms as below) and expands each 24-bit little-endian chunk of eight 3-bit
-// codes `c3` into the qt44 nibble dword (nibble i = c3_i + 4, no carry since <= 11) just before the WMMA
-// operand is formed, i.e. exactly the dword the qt44 emulation stores (`c44 = c3 + 4`, same d). Every
-// instruction after that is the incumbent's, so the output is BITWISE equal to the incumbent's on the
+// change is the global weight load. The kernel reads the qt49p table: the on-disk qt49 wire (`qt49-sym-v1`)
+// after the load-time `repack_planes` of crates/rdna-compute/src/moe_grouped_qt49_a8.rs. A group is 104 B per
+// K256, `[d0 z0 d1 z1]` f16 LE (8 B, the incumbent's header position) then two 48 B halves (half h at byte
+// 8 + 48 h), each the 12 dwords L[0..8] (low two bits of the codes of nibble dwords 2 p, 2 p + 1) and H[0..4]
+// (high bits of nibble dwords 4 r .. 4 r + 3), nibble dword n = elements 8 n .. 8 n + 7 of the half. The kernel
+// reads the raw dwords (b64 loads at 8-aligned addresses, the same byte ranges as the wire; exchange / direct
+// forms as below) and expands nibble dword n by `lo = (L[n >> 1] >> 2 (n & 1)) & 0x33333333;
+// hi = ((H[n >> 2] >> (n & 3)) << 2) & 0x44444444; nib = lo + hi + 0x44444444` (no carry since <= 11) just
+// before the WMMA operand is formed, i.e. exactly the dword the qt44 emulation stores (`c44 = c3 + 4`, same d).
+// Every instruction after that is the incumbent's, so the output is BITWISE equal to the incumbent's on the
 // emulation table (z halves are never read). Same grouped ABI and kernargs, same tile-run scheme, same
 // `block_i8_128` activation sidecar of
 // `quantize_int8_mmq_ds128` (136 B per K128: `[f32 d][i32 s][128 i8]`, epoch-major
@@ -35,10 +38,10 @@
 //   and every wave reads its A operands from it (one b128 per step and tile). Slot scales `d` and
 //   code sums `s` go to LDS in C-row order (slot 2j + hi at index 8 * hi + j), two b128 reads each
 //   per tile.
-// - Weights, exchange form (`NX` = false): per K256 group each lane loads the 48 code bytes of one of
+// - Weights, exchange form (`NX` = false): per K256 group each lane loads the 48 plane bytes of one of
 //   its row's two epochs (lane half hi takes epoch 2g + hi, six b64; the row's whole 104-byte group
 //   is requested at once) and the other half-row's lanes take the raw dwords with `v_permlanex16`. Direct
-//   form (`NX` = true, `nt2r2`): the two 16-lane rows of the wave load the same 96 code bytes
+//   form (`NX` = true, `nt2r2`): the two 16-lane rows of the wave load the same 96 plane bytes
 //   (twelve b64, identical addresses coalesce), so the 12 `v_permlanex16` plus 12 select per epoch and
 //   fragment disappear. The K16 B operand is
 //   `{lo(pk0), hi(pk0), lo(pk1), hi(pk1)}` of the step's two nibble dwords, which is the nibble-pair
@@ -65,23 +68,18 @@ typedef int a8g11_i32x4 __attribute__((ext_vector_type(4)));
 typedef int a8g11_i32x8 __attribute__((ext_vector_type(8)));
 typedef float a8g11_f32x4 __attribute__((ext_vector_type(4)));
 
-#define A8G11_WBLOCK_BYTES 104  // qt49 weight block: [d0 z0 d1 z1] + 96 B of 3-bit codes
+#define A8G11_WBLOCK_BYTES 104  // qt49p weight block: [d0 z0 d1 z1] + two 48 B halves of L / H bit planes
 #define A8G11_XBLOCK_BYTES 136  // block_i8_128 activation sidecar (unchanged)
 
-// Eight 3-bit codes (bits 0..23, code i at bit 3i) -> the qt44 nibble dword (nibble i = code i + 4, no carry).
-__device__ __forceinline__ unsigned a8g11_nib3(unsigned x) {
-    const unsigned y = (x & 0x000FFFu) | ((x & 0xFFF000u) << 4);     // 4 + 4 codes, 16-bit spaced
-    const unsigned z = (y & 0x003F003Fu) | ((y & 0x0FC00FC0u) << 2);  // 2 codes per byte
-    const unsigned w = (z & 0x07070707u) | ((z & 0x38383838u) << 1); // 1 code per nibble
-    return w + 0x44444444u;
-}
-
-// Nibble dword `j` (0..15; codes 8j..8j+7 of a 128-code epoch) from the epoch's 12 raw dwords: the 24-bit chunk
-// at bit 24 j (`j` is a compile-time constant after unrolling; the funnel shift is one `v_alignbit_b32`).
-__device__ __forceinline__ unsigned a8g11_chunk3(const unsigned* r, int j) {
-    const int i = (24 * j) >> 5, sh = (24 * j) & 31;
-    const unsigned long long v = ((unsigned long long)r[i + 1 < 12 ? i + 1 : i] << 32) | r[i];
-    return a8g11_nib3((unsigned)(v >> sh));
+// Nibble dword `n` (0..15; elements 8 n .. 8 n + 7 of a 128-code epoch) from the epoch's 12 raw qt49p dwords
+// (r[0..8] = L, r[8..12] = H of the half, see `repack_planes`): the qt44 emulation dword (nibble = c3 + 4).
+// `n` is a compile-time constant after unrolling, so the shifts are immediates:
+//   lo = (L[n >> 1] >> 2 (n & 1)) & 0x33333333; hi = ((H[n >> 2] >> (n & 3)) << 2) & 0x44444444;
+//   nib = lo + hi + 0x44444444 (no carry since <= 11).
+__device__ __forceinline__ unsigned a8g11_nibdw(const unsigned* r, int n) {
+    const unsigned lo = (r[n >> 1] >> (2 * (n & 1))) & 0x33333333u;
+    const unsigned hi = ((r[8 + (n >> 2)] >> (n & 3)) << 2) & 0x44444444u;
+    return lo + hi + 0x44444444u;
 }
 
 // Memory accessors. Production builds dereference directly. The bounds guard (lab only,
@@ -170,8 +168,9 @@ __device__ __forceinline__ unsigned a8g11_xrow(unsigned v) {
     return (unsigned)__builtin_amdgcn_permlanex16(dead, (int)v, 0x76543210, 0xfedcba98, false, false);
 }
 
-// One lane's raw share of one weight fragment for one K256 group (104 B = 8 B header + 96 B of 3-bit codes).
-// Exchange form (NX = false): the 48 code bytes of epoch 2g + hi (12 dwords), the other half-row's lanes
+// One lane's raw share of one weight fragment for one K256 group (104 B = 8 B header + two 48 B halves of qt49p
+// planes: per half the 12 dwords L[0..8], H[0..4]).
+// Exchange form (NX = false): the 48 plane bytes of epoch 2g + hi (12 dwords), the other half-row's lanes
 // take them with `v_permlanex16`. Direct form (NX = true): both epochs' 48 bytes (24 dwords), the two
 // 16-lane rows of the wave load the same bytes, no exchange. Both epochs' row scales either way. Every read is a
 // b64 at an 8-aligned address (a qt49 block is 104 B = 8 mod 16, so no b128 is legal).
@@ -272,16 +271,16 @@ __device__ __forceinline__ void a8g11_body(const unsigned char* const (&wrow)[RF
         unsigned char* xb = xs + pl * (NT * XS_TILE);
         float* db = ds + pl * (NT * 16);
         int* sb = ss + pl * (NT * 16);
-        // Raw code dwords (12 = this epoch's 48 code bytes, 128 3-bit codes) of the exchange form, per fragment;
-        // the direct form reads its epoch's 12 raw dwords straight from the ring slot.
+        // Raw plane dwords (12 = this epoch's 48 plane bytes, 128 3-bit codes: L[0..8], H[0..4]) of the exchange
+        // form, per fragment; the direct form reads its epoch's 12 raw dwords straight from the ring slot.
         unsigned w[RF][NX ? 1 : 12];
         float sc[RF];
 #pragma unroll
         for (int rf = 0; rf < RF; ++rf) {
             sc[rf] = e ? wq[d][rf].sc1 : wq[d][rf].sc0;
             if constexpr (!NX) {
-                // Epoch e's 48 code bytes: the lane half hi == e loaded them; the other half takes them from
-                // the opposite 16-lane row (raw, expanded to nibble dwords after the exchange).
+                // Epoch e's 48 plane bytes (L[0..8], H[0..4]): the lane half hi == e loaded them; the other half takes
+                // them from the opposite 16-lane row (raw, expanded to nibble dwords after the exchange).
 #pragma unroll
                 for (int k = 0; k < 12; ++k) {
                     const unsigned own = wq[d][rf].r[k];
@@ -315,11 +314,11 @@ __device__ __forceinline__ void a8g11_body(const unsigned char* const (&wrow)[RF
             for (int rf = 0; rf < RF; ++rf) {
                 unsigned p0, p1;
                 if constexpr (NX) {
-                    p0 = a8g11_chunk3(&wq[d][rf].r[12 * e], 2 * s);
-                    p1 = a8g11_chunk3(&wq[d][rf].r[12 * e], 2 * s + 1);
+                    p0 = a8g11_nibdw(&wq[d][rf].r[12 * e], 2 * s);
+                    p1 = a8g11_nibdw(&wq[d][rf].r[12 * e], 2 * s + 1);
                 } else {
-                    p0 = a8g11_chunk3(w[rf], 2 * s);
-                    p1 = a8g11_chunk3(w[rf], 2 * s + 1);
+                    p0 = a8g11_nibdw(w[rf], 2 * s);
+                    p1 = a8g11_nibdw(w[rf], 2 * s + 1);
                 }
                 const a8g11_i32x4 b = {a8g11_lo(p0), a8g11_hi(p0), a8g11_lo(p1), a8g11_hi(p1)};
 #pragma unroll

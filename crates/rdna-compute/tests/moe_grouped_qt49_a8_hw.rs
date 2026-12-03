@@ -3,14 +3,16 @@
 // hipfire — see LICENSE and NOTICE in the project root.
 
 //! G3K hardware gate: the native qt49 (`MQ3G256V2`, 104 B per K256) grouped / one-row W3A8 expert kernels
-//! (`kernels/src/moe_grouped_qt49_a8_sym{.gfx11,.gfx12,_m1}.hip`) against
+//! (`kernels/src/moe_grouped_qt49_a8_sym{.gfx11,.gfx12,_m1,_xlds.gfx12}.hip`), fed the load-time repacked qt49p
+//! table (`repack_planes` of the wire), against
 //!   (1) the qt44 incumbent run on the EMULATION table (`c44 = c3 + 4`, same `d`, `z = f16(-8 d)`), and
 //!   (2) a CPU reference built from the same integer math (exact int32 dot per K128 epoch, then
 //!       `sum = fma(RN(sc_h * d_x_h), float(C_h), sum)` ascending `h` from +0),
 //! compared BITWISE (every F32 word of the grouped `Y`, pads and untouched sentinel tiles included), for
 //! every grouped `(nt, rf)` entry of the running arch at a prefill-like shape and at the one-row decode
 //! shape, the one-row M1 twin at its bound shape `(2304, 2304, 128, 8, 1)`, the M1 planted defects
-//! (each must differ from the reference), and the public `gemm_mq3g256v2_moe_grouped_a8_sym` launcher against
+//! (each must differ from the reference), the negative control (the same launches on the un-repacked wire
+//! table must differ from the emulation), and the public `gemm_mq3g256v2_moe_grouped_a8_sym` launcher against
 //! `gemm_mq4g256v2_moe_grouped_a8_sym` (qt44 emulation) through the qt44 selectors.
 //!
 //! Runs on exactly gfx1201 / gfx1100 / gfx1151 (any other arch: prints SKIP and passes):
@@ -69,7 +71,10 @@ const BLOCK_X: usize = 136;
 struct Experts {
     m: usize,
     k: usize,
+    /// qt49 wire tables (`qt49-sym-v1`, the on-disk layout)
     qt49: Vec<Vec<u8>>,
+    /// the same tables after `repack_planes` (qt49p, the layout the kernels read)
+    qt49p: Vec<Vec<u8>>,
     qt44: Vec<Vec<u8>>,
     /// `c3 - 4` per `[row][k]`, i8.
     wv: Vec<Vec<i8>>,
@@ -83,6 +88,7 @@ fn build_experts(n: usize, m: usize, k: usize, rng: &mut Rng) -> Experts {
         m,
         k,
         qt49: Vec::new(),
+        qt49p: Vec::new(),
         qt44: Vec::new(),
         wv: Vec::new(),
         dh: Vec::new(),
@@ -145,7 +151,10 @@ fn build_experts(n: usize, m: usize, k: usize, rng: &mut Rng) -> Experts {
                 }
             }
         }
+        let mut ap = vec![0u8; a.len()];
+        q49::repack_planes(&a, &mut ap);
         e.qt49.push(a);
+        e.qt49p.push(ap);
         e.qt44.push(b);
         e.wv.push(wv);
         e.dh.push(dh);
@@ -352,7 +361,10 @@ fn i32s(v: &[i32]) -> Vec<u8> {
 }
 
 struct Dev {
+    /// pointer table of the qt49p (repacked) experts: what every qt49 kernel reads
     ptrs49: GpuTensor,
+    /// pointer table of the same experts in the on-disk wire layout (negative control only)
+    ptrs49w: GpuTensor,
     ptrs44: GpuTensor,
     tiles: GpuTensor,
     offs: GpuTensor,
@@ -363,18 +375,23 @@ struct Dev {
 
 fn upload_set(gpu: &mut Gpu, ex: &Experts, xs: &Xs, r: &Route) -> Dev {
     let mut tensors = Vec::new();
-    let (mut p49, mut p44) = (Vec::new(), Vec::new());
+    let (mut p49, mut p49w, mut p44) = (Vec::new(), Vec::new(), Vec::new());
     for e in 0..ex.qt49.len() {
-        let a = gpu.upload_raw(&ex.qt49[e], &[ex.qt49[e].len()]).unwrap();
+        let a = gpu.upload_raw(&ex.qt49p[e], &[ex.qt49p[e].len()]).unwrap();
+        let aw = gpu.upload_raw(&ex.qt49[e], &[ex.qt49[e].len()]).unwrap();
         let b = gpu.upload_raw(&ex.qt44[e], &[ex.qt44[e].len()]).unwrap();
         assert_eq!(a.buf.as_ptr() as usize % 8, 0);
+        assert_eq!(aw.buf.as_ptr() as usize % 8, 0);
         p49.extend_from_slice(&(a.buf.as_ptr() as u64).to_le_bytes());
+        p49w.extend_from_slice(&(aw.buf.as_ptr() as u64).to_le_bytes());
         p44.extend_from_slice(&(b.buf.as_ptr() as u64).to_le_bytes());
         tensors.push(a);
+        tensors.push(aw);
         tensors.push(b);
     }
     Dev {
         ptrs49: gpu.upload_raw(&p49, &[p49.len()]).unwrap(),
+        ptrs49w: gpu.upload_raw(&p49w, &[p49w.len()]).unwrap(),
         ptrs44: gpu.upload_raw(&p44, &[p44.len()]).unwrap(),
         tiles: gpu
             .upload_raw(&i32s(&r.tiles), &[r.tiles.len() * 4])
@@ -392,7 +409,9 @@ fn free_set(gpu: &mut Gpu, d: Dev) {
     for t in d.tensors {
         gpu.free_tensor(t).unwrap();
     }
-    for t in [d.ptrs49, d.ptrs44, d.tiles, d.offs, d.sorted, d.xq] {
+    for t in [
+        d.ptrs49, d.ptrs49w, d.ptrs44, d.tiles, d.offs, d.sorted, d.xq,
+    ] {
         gpu.free_tensor(t).unwrap();
     }
 }
@@ -507,6 +526,9 @@ struct Tally {
     entries: usize,
     words: usize,
     bad: usize,
+    /// wire-layout (un-repacked) negative controls launched, and how many words of them differ from the emulation
+    neg_entries: usize,
+    neg_words: usize,
 }
 
 #[test]
@@ -528,6 +550,8 @@ fn qt49_native_is_bitwise_equal_to_the_qt44_emulation_and_the_cpu_reference() {
         entries: 0,
         words: 0,
         bad: 0,
+        neg_entries: 0,
+        neg_words: 0,
     };
 
     let grouped_entries: Vec<(usize, usize, &'static str, &'static str)> = q49::a8_entries(&arch)
@@ -677,6 +701,17 @@ fn qt49_native_is_bitwise_equal_to_the_qt44_emulation_and_the_cpu_reference() {
                 c.name,
                 first_diff(&emu, &refs[ci], m)
             );
+            // negative control: the same launch on the un-repacked wire table must differ from the emulation
+            let neg = qt49_hw_launch(&mut gpu, mod49, src49, s49, grid_x, &dev.ptrs49w, &dev, c.s);
+            let dneg = ndiff(&neg, &emu);
+            println!("NEGCTL grouped {s49} {} wire_table_vs_emu={dneg}", c.name);
+            assert!(
+                dneg > 0,
+                "{s49} {}: the wire-layout table reproduces the emulation",
+                c.name
+            );
+            tally.neg_entries += 1;
+            tally.neg_words += dneg;
             if grouped_out.len() == ci {
                 grouped_out.push((ci, native));
             }
@@ -768,6 +803,25 @@ fn qt49_native_is_bitwise_equal_to_the_qt44_emulation_and_the_cpu_reference() {
                     "planted defect {sym} is indistinguishable from the reference"
                 );
             }
+            // negative control: the un-repacked wire table must not reproduce the emulation
+            let neg = qt49_hw_launch(
+                &mut gpu,
+                q49::expert_m1_qt49::MODULE,
+                q49::expert_m1_qt49::SRC,
+                q49::expert_m1_qt49::SYMBOL_GU,
+                m / 16,
+                &dev.ptrs49w,
+                &dev,
+                s,
+            );
+            let dneg = ndiff(&neg, &emu);
+            println!("NEGCTL m1 wire_table_vs_emu={dneg}");
+            assert!(
+                dneg > 0,
+                "m1: the wire-layout table reproduces the emulation"
+            );
+            tally.neg_entries += 1;
+            tally.neg_words += dneg;
         }
         free_set(&mut gpu, dev);
     }
@@ -848,10 +902,11 @@ fn qt49_native_is_bitwise_equal_to_the_qt44_emulation_and_the_cpu_reference() {
         xlds_section(&mut gpu, &ex, n_experts, &mut rng, &mut tally);
     }
     println!(
-        "SUMMARY arch={arch} entries_checked={} words_compared={} mismatching_words={}",
-        tally.entries, tally.words, tally.bad
+        "SUMMARY arch={arch} entries_checked={} words_compared={} mismatching_words={} negctl_entries={} negctl_mismatching_words={}",
+        tally.entries, tally.words, tally.bad, tally.neg_entries, tally.neg_words
     );
     assert_eq!(tally.bad, 0);
+    assert!(tally.neg_entries > 0 && tally.neg_words > 0);
 }
 
 /// gfx1201 xlds oracle: `m_total` 2288 (one tile below `MOE_A8_XLDS_MIN_ROWS`), 2304 (the floor) and 18304 (the
@@ -863,20 +918,25 @@ fn xlds_section(gpu: &mut Gpu, ex: &Experts, n_experts: usize, rng: &mut Rng, ta
     let (m, k) = (2304usize, 2304usize);
     let xcfg = [q44::A8_XLDS_BLOCK, q44::A8_XLDS_LDS];
     let (s2r2_49, s2r2_44) = (q49::symbol_a8(2, 2).unwrap(), q44::symbol_a8(2, 2).unwrap());
-    let plants: [(&str, &str, &str); 5] = [
-        ("bias", "return w + 0x44444444u;", "return w + 0x44444445u;"),
+    let plants: [(&str, &str, &str); 6] = [
         (
-            "lane_half",
-            "+ 48 * (h & 1) + 24 * hi;",
-            "+ 48 * (h & 1) + 16 * hi;",
+            "bias",
+            "return lo + hi + 0x44444444u;",
+            "return lo + hi + 0x44444445u;",
         ),
+        ("lane_half", "p + 16 * hi + 8 * s)", "p + 8 * hi + 8 * s)"),
         ("scale_z", "g + 4 * (h & 1))", "g + 2 + 4 * (h & 1))"),
-        ("funnel", "r[i + 1 < 6 ? i + 1 : i]", "r[i]"),
+        (
+            "hi_plane_shift",
+            "r[4 + (j >> 2)] >> (j & 3)",
+            "r[4 + (j >> 2)] >> 0",
+        ),
         (
             "row_stride",
             "(size_t)(K >> 8) * A8_QBLOCK_BYTES;",
             "(size_t)(K >> 8) * 96;",
         ),
+        ("h_lane", "p + 32 + 8 * hi)", "p + 32)"),
     ];
     for (name, m_total, x_src_rows, x_row_div, max_run, cpu) in [
         ("below_floor", 2288usize, 512usize, 8usize, 9u64, true),
@@ -978,6 +1038,39 @@ fn xlds_section(gpu: &mut Gpu, ex: &Experts, n_experts: usize, rng: &mut Rng, ta
             first_diff(&n49, &n44, m)
         );
         assert_eq!(d_cpu.unwrap_or(0), 0, "{name}: xlds49 vs CPU");
+        // negative control: the same launches on the UN-repacked wire table must NOT reproduce the emulation
+        // (proves the kernels read the qt49p layout, not the wire bit stream)
+        {
+            let nx = hw_launch_cfg(
+                gpu,
+                q49::A8_XLDS_MODULE,
+                q49::A8_XLDS_SRC,
+                q49::A8_XLDS_SYMBOL,
+                m / 128,
+                xcfg,
+                &dev.ptrs49w,
+                &dev,
+                s,
+            );
+            let nn = qt49_hw_launch(
+                gpu,
+                q49::A8_GFX12_MODULE,
+                q49::A8_GFX12_SRC,
+                s2r2_49,
+                m / 128,
+                &dev.ptrs49w,
+                &dev,
+                s,
+            );
+            let (dx, dn) = (ndiff(&nx, &x44), ndiff(&nn, &n44));
+            println!("NEGCTL xlds {name} wire_table_vs_emu xlds={dx} nt2r2={dn}");
+            assert!(
+                dx > 0 && dn > 0,
+                "{name}: the wire-layout table reproduces the emulation"
+            );
+            tally.neg_entries += 2;
+            tally.neg_words += dx + dn;
+        }
         if name == "floor" {
             for (i, (pname, from, to)) in plants.iter().enumerate() {
                 assert_eq!(

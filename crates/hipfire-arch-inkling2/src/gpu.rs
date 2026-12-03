@@ -239,13 +239,67 @@ fn encoded_row_bytes(dtype: DType, k: usize) -> Result<usize, String> {
         .ok_or_else(|| format!("{dtype:?} encoded row byte length for K={k} overflows"))
 }
 
+/// Repack equal-length qt49 wire tensors into the GPU layout (`moe_grouped_qt49_a8::repack_planes`), one tensor after
+/// the other in `out` (resized to `wires.len()` tensors; the buffer is reused across layers), across threads: the
+/// repack is ~4 GB/s per core and a full 3-bit gate/up load is several GB.
+fn repack_qt49_tensors(wires: &[&[u8]], out: &mut Vec<u8>) -> Result<(), String> {
+    let Some(first) = wires.first() else {
+        out.clear();
+        return Ok(());
+    };
+    let per = first.len();
+    if per == 0
+        || per % rdna_compute::MQ3G256V2_GROUP_BYTES != 0
+        || wires.iter().any(|w| w.len() != per)
+    {
+        return Err(format!(
+            "inkling2: qt49 tensors must all be whole {}-byte-group tensors of {per} bytes",
+            rdna_compute::MQ3G256V2_GROUP_BYTES
+        ));
+    }
+    out.resize(per * wires.len(), 0);
+    let threads = std::thread::available_parallelism()
+        .map_or(1, |p| p.get())
+        .clamp(1, 16)
+        .min(wires.len());
+    let per_thread = wires.len().div_ceil(threads);
+    std::thread::scope(|s| {
+        for (ws, os) in wires
+            .chunks(per_thread)
+            .zip(out.chunks_mut(per_thread * per))
+        {
+            s.spawn(move || {
+                for (w, o) in ws.iter().zip(os.chunks_mut(per)) {
+                    rdna_compute::moe_grouped_qt49_a8::repack_planes(w, o);
+                }
+            });
+        }
+    });
+    Ok(())
+}
+
 /// Validate + upload one packed tensor. Returns the weight and the exact GPU
-/// bytes (the accounting source of truth, not allocator rounding).
+/// bytes (the accounting source of truth, not allocator rounding). A qt49 tensor is uploaded in the
+/// GPU layout (`moe_grouped_qt49_a8::repack_planes` of the wire bytes, same length).
 fn wt_from_raw(
     gpu: &mut Gpu,
     name: &str,
     qt: u8,
     data: &[u8],
+    m: usize,
+    k: usize,
+) -> Result<(WeightTensor, u64), String> {
+    wt_from_raw_in(gpu, name, qt, data, None, m, k)
+}
+
+/// [`wt_from_raw`] with the qt49 GPU-layout bytes already repacked by the caller (`qt49_planes`, same length as
+/// `data`: a slice of [`repack_qt49_tensors`]); `None` repacks `data` here. Ignored for every other wire type.
+fn wt_from_raw_in(
+    gpu: &mut Gpu,
+    name: &str,
+    qt: u8,
+    data: &[u8],
+    qt49_planes: Option<&[u8]>,
     m: usize,
     k: usize,
 ) -> Result<(WeightTensor, u64), String> {
@@ -265,8 +319,26 @@ fn wt_from_raw(
             data.len()
         ));
     }
+    let repacked: Vec<u8>;
+    let device_bytes: &[u8] = match (dtype, qt49_planes) {
+        (DType::MQ3G256V2, Some(p)) if p.len() == data.len() => p,
+        (DType::MQ3G256V2, Some(p)) => {
+            return Err(format!(
+                "inkling2: {name} repacked qt49 bytes {} != {} wire bytes",
+                p.len(),
+                data.len()
+            ))
+        }
+        (DType::MQ3G256V2, None) => {
+            let mut v = vec![0u8; data.len()];
+            rdna_compute::moe_grouped_qt49_a8::repack_planes(data, &mut v);
+            repacked = v;
+            &repacked
+        }
+        _ => data,
+    };
     let buf = gpu
-        .upload_raw(data, &[data.len()])
+        .upload_raw(device_bytes, &[device_bytes.len()])
         .map_err(|e| format!("inkling2: upload {name}: {e:?}"))?;
     Ok((
         WeightTensor {
@@ -2332,7 +2404,8 @@ fn upload_pointer_table(gpu: &Gpu, data: &[u8]) -> Result<GpuTensor, String> {
 }
 
 /// Upload one XTS layer's routed experts directly (gate_up `[2*inter, e]` qt44, or qt49 for a
-/// listed [`crate::config::Qt49Units`] layer; qt44 down `[e, phys]` row stride 680 B, NO repack)
+/// listed [`crate::config::Qt49Units`] layer, uploaded in the GPU layout `repack_planes(wire)` while the
+/// certified wire bytes stay untouched; qt44 down `[e, phys]` row stride 680 B, NO repack)
 /// plus the per-expert F32 AWQ vectors and the four device pointer tables, all held by `tx`.
 /// All 128 experts of the layer's gate_up share one wire quant type (the certifier checked it;
 /// re-checked here per tensor). Returns the `(gate_up, down)` weight slots and the table slots.
@@ -2343,6 +2416,7 @@ fn xts_upload_layer(
     il: usize,
     bytes: &mut u64,
     tensors: &mut usize,
+    qt49_planes: &mut Vec<u8>,
 ) -> Result<(Vec<(usize, usize)>, XtsTableSlots), String> {
     let e = cfg.n_embd;
     let (_, phys) = crate::weights::xts_down_dims(cfg);
@@ -2353,6 +2427,18 @@ fn xts_upload_layer(
     let mut slots = Vec::with_capacity(n);
     let mut gu_ptrs: Vec<u8> = Vec::with_capacity(8 * n);
     let mut dn_ptrs: Vec<u8> = Vec::with_capacity(8 * n);
+    // qt49: the layer's 128 gate_up tensors in the GPU layout (`repack_planes` of the wire bytes, repacked across
+    // threads into `qt49_planes`, one buffer the caller reuses across layers); the certified wire bytes in
+    // `weights` are never touched.
+    let mut qt49_per = 0usize;
+    if gu_dtype == DType::MQ3G256V2 {
+        let mut wires: Vec<&[u8]> = Vec::with_capacity(n);
+        for ex in 0..n {
+            wires.push(&raw(weights, &format!("{p}mlp.experts.{ex}.gate_up_proj.weight"))?.data);
+        }
+        repack_qt49_tensors(&wires, qt49_planes)?;
+        qt49_per = wires.first().map_or(0, |w| w.len());
+    }
     let mut gu_awq: Vec<f32> = Vec::with_capacity(n * e);
     let mut dn_awq: Vec<f32> = Vec::with_capacity(n * phys);
     for ex in 0..n {
@@ -2370,7 +2456,9 @@ fn xts_upload_layer(
         }
         let gt = raw(weights, &gname)?;
         let g = unsafe { &mut *tx.gpu };
-        let (gate_up, gb) = wt_from_raw(g, &gname, gu_qt, &gt.data, 2 * cfg.inter, e)?;
+        let planes = (gu_dtype == DType::MQ3G256V2)
+            .then(|| &qt49_planes[ex * qt49_per..(ex + 1) * qt49_per]);
+        let (gate_up, gb) = wt_from_raw_in(g, &gname, gu_qt, &gt.data, planes, 2 * cfg.inter, e)?;
         *bytes += gb;
         *tensors += 1;
         gu_ptrs.extend_from_slice(&(gate_up.buf.buf.as_ptr() as u64).to_ne_bytes());
@@ -2604,6 +2692,8 @@ pub fn upload(
     // NOTE: each `let g = ...` shadows the previous borrow, which ends at
     // the `up_*` call that consumes it.
     let mut layer_slots = Vec::with_capacity(cfg.n_phys);
+    // host buffer of one layer's qt49 gate_up tensors in the GPU layout, reused across layers
+    let mut qt49_planes: Vec<u8> = Vec::new();
     let xts = cfg.mq4_layout.is_xts();
     if xts && weights.xts.is_none() {
         return Err(
@@ -2844,8 +2934,15 @@ pub fn upload(
 
         let mut experts = Vec::with_capacity(cfg.n_experts);
         let xts_slots = if xts {
-            let (slots, tables) =
-                xts_upload_layer(&mut tx, weights, cfg, il, &mut acc.bytes, &mut acc.tensors)?;
+            let (slots, tables) = xts_upload_layer(
+                &mut tx,
+                weights,
+                cfg,
+                il,
+                &mut acc.bytes,
+                &mut acc.tensors,
+                &mut qt49_planes,
+            )?;
             experts.extend(slots);
             Some(tables)
         } else {
@@ -3291,6 +3388,43 @@ mod tests {
         ] {
             assert!(crate::weights::routed_gate_up_unit(no).is_none(), "{no}");
         }
+    }
+
+    /// The layer repack is `repack_planes` per tensor, in tensor order, however the work is split across threads.
+    #[test]
+    fn qt49_layer_repack_is_the_per_tensor_repack_in_order() {
+        use rdna_compute::moe_grouped_qt49_a8::repack_planes;
+        let per = 104 * 9 * 3;
+        let mut x = 0x1234_5678_9ABC_DEF1u64;
+        let mut next = || {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            (x >> 24) as u8
+        };
+        let tensors: Vec<Vec<u8>> = (0..37)
+            .map(|_| (0..per).map(|_| next()).collect())
+            .collect();
+        let wires: Vec<&[u8]> = tensors.iter().map(|t| t.as_slice()).collect();
+        let mut got = vec![0xAAu8; 5]; // the buffer is reused: stale contents and length do not matter
+        repack_qt49_tensors(&wires, &mut got).unwrap();
+        let mut want = vec![0u8; per * tensors.len()];
+        for (t, o) in tensors.iter().zip(want.chunks_mut(per)) {
+            repack_planes(t, o);
+        }
+        assert_eq!(got, want);
+        assert_ne!(
+            got[8..per],
+            tensors[0][8..per],
+            "the planes differ from the wire bits"
+        );
+        // a ragged or non-group-multiple tensor set is refused, not a panic inside a worker
+        let short = vec![0u8; per - 104];
+        let mixed: Vec<&[u8]> = vec![&tensors[0], &short];
+        assert!(repack_qt49_tensors(&mixed, &mut got).is_err());
+        let odd = vec![0u8; 100];
+        assert!(repack_qt49_tensors(&[odd.as_slice()], &mut got).is_err());
+        assert!(repack_qt49_tensors(&[], &mut got).is_ok() && got.is_empty());
     }
 
     #[test]
@@ -4082,7 +4216,8 @@ mod xts_gpu_tests {
         let mut tx = LoadTx::new(&mut gpu);
         let (mut bytes, mut nt) = (0u64, 0usize);
         let (slots, tabs) =
-            xts_upload_layer(&mut tx, &w, &cfg, 0, &mut bytes, &mut nt).expect("xts upload");
+            xts_upload_layer(&mut tx, &w, &cfg, 0, &mut bytes, &mut nt, &mut Vec::new())
+                .expect("xts upload");
         let mut weights_held = Vec::new();
         for (g, d) in slots {
             weights_held.push(tx.take_weight(g).unwrap());
@@ -4191,7 +4326,7 @@ mod xts_gpu_tests {
         {
             let mut tx = LoadTx::new(&mut gpu);
             let (mut bytes, mut nt) = (0u64, 0usize);
-            let err = xts_upload_layer(&mut tx, &w, &cfg, 0, &mut bytes, &mut nt)
+            let err = xts_upload_layer(&mut tx, &w, &cfg, 0, &mut bytes, &mut nt, &mut Vec::new())
                 .err()
                 .expect("must fail");
             assert!(

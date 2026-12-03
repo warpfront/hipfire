@@ -4,11 +4,18 @@
 
 //! Grouped W3A8 routed-expert GEMM over a symmetric qt49 (`DType::MQ3G256V2`, 104 B per 256 K) expert set:
 //! the native 3-bit twin of [`crate::moe_grouped_qt44_iu4`]'s W4A8 path
-//! (`kernels/src/moe_grouped_qt49_a8_sym{.gfx11,.gfx12,_m1}.hip`).
+//! (`kernels/src/moe_grouped_qt49_a8_sym{.gfx11,.gfx12,_m1,_xlds.gfx12}.hip`).
 //!
-//! Wire format of one K256 group: `[d0 z0 d1 z1]` f16 LE (8 B, symmetric: `z_h = f16(-4 d_h)`, `d_h >= +0`; a
-//! `d_h == 0` half stores all codes 4), then 96 B of codes: code `i` of the 256-group at bit `3 i` of the
-//! LSB-first bitstream (8 codes = 3 bytes; half `h` = bytes `8 + 48 h .. +48`). Value `(c3 - 4) * d_h`.
+//! Wire format of one K256 group (on disk, `qt49-sym-v1`): `[d0 z0 d1 z1]` f16 LE (8 B, symmetric:
+//! `z_h = f16(-4 d_h)`, `d_h >= +0`; a `d_h == 0` half stores all codes 4), then 96 B of codes: code `i` of the
+//! 256-group at bit `3 i` of the LSB-first bitstream (8 codes = 3 bytes; half `h` = bytes `8 + 48 h .. +48`).
+//! Value `(c3 - 4) * d_h`.
+//!
+//! In-memory (GPU) layout, "qt49p": the kernels read the wire table after [`repack_planes`], which keeps the 104 B
+//! group, its 8 B header and the placement of each half (bytes `8 + 48 h .. +48`) and re-lays only the bits inside a
+//! half (see [`repack_planes`]) as a 2-bit plane `L` and a 1-bit plane `H`, so every load is b64-contiguous and
+//! a nibble dword expands in about four VALU ops. A wire table fed to a kernel computes garbage; the loader
+//! uploads `repack_planes(wire)` and the on-disk bytes never change.
 //!
 //! Every kernel is the qt44 incumbent with ONLY the global weight load replaced: the codes are expanded in
 //! registers to the qt44 nibble codes `c3 + 4` (the emulation artifact's `c44`, same `d`), so each entry's F32
@@ -16,8 +23,8 @@
 //! output, same `block_i8_128` activation sidecar (`Gpu::ensure_int8_mmq_x`) as
 //! [`Gpu::gemm_mq4g256v2_moe_grouped_a8_sym`].
 //!
-//! The expert tensors and the row stride (`K / 256 * 104`) must be 8-byte aligned (every weight read is a b64 or
-//! two dwords at an 8- / 4-aligned address; a 104 B block is 8 mod 16, so no b128 exists).
+//! The expert tensors and the row stride (`K / 256 * 104`) must be 8-byte aligned (every weight read is a b64 or a
+//! b32 at an 8- / 4-aligned address; a 104 B block is 8 mod 16, so no b128 exists).
 
 use crate::dispatch::{Gpu, GpuTensor};
 use crate::gemm::moe_expert_table_len;
@@ -29,6 +36,124 @@ use std::ffi::c_void;
 
 /// Bytes of one K256 qt49 group.
 pub const QT49_GROUP_BYTES: usize = 104;
+
+/// Bytes of one K128 half's codes (128 codes x 3 bits) inside a group, at byte `8 + 48 h` of the 104 B group.
+const QT49_HALF_BYTES: usize = 48;
+
+/// Eight 3-bit codes (bits 0..23 of `x`, code `i` at bit `3 i`) -> one code per nibble (nibble `i` = code `i`).
+#[inline]
+fn spread3(x: u32) -> u32 {
+    let y = (x & 0x000FFF) | ((x & 0xFFF000) << 4);
+    let z = (y & 0x003F_003F) | ((y & 0x0FC0_0FC0) << 2);
+    (z & 0x0707_0707) | ((z & 0x3838_3838) << 1)
+}
+
+/// Inverse of [`spread3`] (nibbles hold codes `<= 7`).
+#[inline]
+fn gather3(w: u32) -> u32 {
+    let z = (w & 0x0707_0707) | ((w & 0x7070_7070) >> 1);
+    let y = (z & 0x003F_003F) | ((z & 0x3F00_3F00) >> 2);
+    (y & 0x0000_0FFF) | ((y & 0x0FFF_0000) >> 4)
+}
+
+fn rd32(b: &[u8], i: usize) -> u32 {
+    u32::from_le_bytes([b[i], b[i + 1], b[i + 2], b[i + 3]])
+}
+
+/// Re-lay the 48 B code payload of one K128 half from the wire bit stream into the qt49p planes.
+fn repack_half(src: &[u8], dst: &mut [u8]) {
+    let mut lo = [0u32; 16];
+    let mut hi = [0u32; 16];
+    for n in 0..16 {
+        let x = src[3 * n] as u32 | (src[3 * n + 1] as u32) << 8 | (src[3 * n + 2] as u32) << 16;
+        let w = spread3(x);
+        lo[n] = w & 0x3333_3333;
+        hi[n] = (w >> 2) & 0x1111_1111;
+    }
+    for p in 0..8 {
+        let l = lo[2 * p] | lo[2 * p + 1] << 2;
+        dst[4 * p..4 * p + 4].copy_from_slice(&l.to_le_bytes());
+    }
+    for r in 0..4 {
+        let h = hi[4 * r] | hi[4 * r + 1] << 1 | hi[4 * r + 2] << 2 | hi[4 * r + 3] << 3;
+        dst[32 + 4 * r..36 + 4 * r].copy_from_slice(&h.to_le_bytes());
+    }
+}
+
+/// Inverse of [`repack_half`].
+fn unpack_half(src: &[u8], dst: &mut [u8]) {
+    for n in 0..16 {
+        let w = nibble_codes(src, n);
+        let x = gather3(w);
+        dst[3 * n..3 * n + 3].copy_from_slice(&x.to_le_bytes()[..3]);
+    }
+}
+
+/// The eight 3-bit codes `c3` of nibble dword `n` (0..16) of a qt49p half, one per nibble (no +4).
+fn nibble_codes(half: &[u8], n: usize) -> u32 {
+    let lo = (rd32(half, 4 * (n >> 1)) >> (2 * (n & 1))) & 0x3333_3333;
+    let hi = (rd32(half, 32 + 4 * (n >> 2)) >> (n & 3)) & 0x1111_1111;
+    lo | hi << 2
+}
+
+/// Nibble dword `n` (0..16, elements `8 n .. 8 n + 7` of the half) of a qt49p half (48 B at byte `8 + 48 h` of a
+/// repacked group): the qt44 emulation dword (nibble `j` = `c3[8 n + j] + 4`). This is the expansion every qt49
+/// kernel performs:
+/// `lo = (L[n >> 1] >> 2 (n & 1)) & 0x33333333; hi = ((H[n >> 2] >> (n & 3)) << 2) & 0x44444444;
+/// nib = lo + hi + 0x44444444`.
+pub fn nibble_dword(half: &[u8], n: usize) -> u32 {
+    assert!(half.len() >= QT49_HALF_BYTES && n < 16);
+    let lo = (rd32(half, 4 * (n >> 1)) >> (2 * (n & 1))) & 0x3333_3333;
+    let hi = ((rd32(half, 32 + 4 * (n >> 2)) >> (n & 3)) << 2) & 0x4444_4444;
+    lo + hi + 0x4444_4444
+}
+
+/// Repack a qt49 wire table (`qt49-sym-v1`, a whole number of 104 B K256 groups) into the qt49p layout the GPU
+/// kernels read; `out` has the same length. The 8 B header and the placement of each half (bytes `8 + 48 f ..
+/// +48`) are unchanged; inside a half let nibble dword `n` (0..16) be the qt44 emulation dword of elements
+/// `8 n .. 8 n + 7` (nibble `j` = `c3[8 n + j] + 4`). The 48 B hold
+/// - bytes `0..32`: `L[p]`, `p` = 0..8, u32 LE: bits `4 j + 2 a .. +2` = `c3[8 (2 p + a) + j] & 3` (a = 0, 1);
+/// - bytes `32..48`: `H[r]`, `r` = 0..4, u32 LE: bit `4 j + b` = `c3[8 (4 r + b) + j] >> 2` (b = 0..4).
+///
+/// Panics when the lengths differ or are not a multiple of 104.
+pub fn repack_planes(wire: &[u8], out: &mut [u8]) {
+    assert_eq!(wire.len(), out.len(), "repack_planes: length mismatch");
+    assert_eq!(
+        wire.len() % QT49_GROUP_BYTES,
+        0,
+        "repack_planes: not whole 104 B groups"
+    );
+    for (w, o) in wire
+        .chunks_exact(QT49_GROUP_BYTES)
+        .zip(out.chunks_exact_mut(QT49_GROUP_BYTES))
+    {
+        o[..8].copy_from_slice(&w[..8]);
+        for f in 0..2 {
+            let a = 8 + QT49_HALF_BYTES * f;
+            repack_half(&w[a..a + QT49_HALF_BYTES], &mut o[a..a + QT49_HALF_BYTES]);
+        }
+    }
+}
+
+/// Inverse of [`repack_planes`] (host reference and tests).
+pub fn unpack_planes(packed: &[u8], out: &mut [u8]) {
+    assert_eq!(packed.len(), out.len(), "unpack_planes: length mismatch");
+    assert_eq!(
+        packed.len() % QT49_GROUP_BYTES,
+        0,
+        "unpack_planes: not whole 104 B groups"
+    );
+    for (p, o) in packed
+        .chunks_exact(QT49_GROUP_BYTES)
+        .zip(out.chunks_exact_mut(QT49_GROUP_BYTES))
+    {
+        o[..8].copy_from_slice(&p[..8]);
+        for f in 0..2 {
+            let a = 8 + QT49_HALF_BYTES * f;
+            unpack_half(&p[a..a + QT49_HALF_BYTES], &mut o[a..a + QT49_HALF_BYTES]);
+        }
+    }
+}
 
 pub const A8_GFX12_SRC: &str =
     include_str!("../../../kernels/src/moe_grouped_qt49_a8_sym.gfx12.hip");
@@ -100,8 +225,8 @@ pub mod expert_m1_qt49 {
     pub const SYMBOL_GU: &str = "moe_grouped_qt49_a8_sym_m1_gu";
 
     /// Symbol of the gate/up entry; `plant` 0 is the product twin, 1..=10 the planted defects of the kernel header
-    /// (1..=7 the qt44 twin's, 8 codes read MSB first, 9 lost +4, 10 lost odd-lane alignment shift; never launched
-    /// by the product selector).
+    /// (1..=7 the qt44 twin's, 8 the H-plane per-dword shift lost, 9 lost +4, 10 lanes 4..7 read half 0; never
+    /// launched by the product selector).
     pub fn symbol(plant: u8) -> Option<&'static str> {
         const GU: [&str; 11] = [
             SYMBOL_GU,
@@ -156,7 +281,8 @@ impl Gpu {
     /// Grouped symmetric qt49 expert GEMM over the int8 `block_i8_128` sidecar of [`Gpu::ensure_int8_mmq_x`]
     /// (W3A8): same ABI, shapes, semantics and F32 `[m_total, m]` output as
     /// [`Gpu::gemm_mq4g256v2_moe_grouped_a8_sym`] (`m % (64 * rf) == 0`, `k % 256 == 0`, `m_total % 16 == 0`;
-    /// `expert_weight_ptrs` points at qt49 tensors of `m` rows x `k / 256 * 104` bytes, 8-byte aligned; each
+    /// `expert_weight_ptrs` points at qt49p tensors ([`repack_planes`] of the wire) of `m` rows x `k / 256 * 104`
+    /// bytes, 8-byte aligned (a wire table computes garbage); each
     /// expert's rows are symmetric, the load attests that). gfx1201 / gfx1100 / gfx1151. On gfx1201 the xlds twin
     /// ([`A8_XLDS_SYMBOL`]) replaces the `(nt, rf)` entry under the qt44 xlds admission ([`a8_xlds_admits`]), exactly as
     /// in the qt44 launcher. The caller picks `(nt, rf)` with the qt44 selectors
@@ -469,5 +595,209 @@ mod tests {
         let strip = |s: &str| s.replace("A8_QBLOCK_BYTES", "136").replace("qt49", "qt44");
         assert_eq!(strip(tail(A8_XLDS_SRC)), strip(tail(Q44_SRC)));
         assert!(!A8_GFX12_SRC.contains("xlds"));
+    }
+
+    // ---- qt49p repack (host oracles; the GPU oracle is `tests/moe_grouped_qt49_a8_hw.rs`) ----
+
+    /// xorshift64* stream (no external RNG in this crate's tests).
+    struct Rng(u64);
+    impl Rng {
+        fn next(&mut self) -> u64 {
+            self.0 ^= self.0 >> 12;
+            self.0 ^= self.0 << 25;
+            self.0 ^= self.0 >> 27;
+            self.0.wrapping_mul(0x2545_F491_4F6C_DD1D)
+        }
+        fn code(&mut self) -> u8 {
+            (self.next() >> 33) as u8 & 7
+        }
+    }
+
+    /// Slow reference: the 128 codes of one half as the wire's LSB-first 3-bit stream (48 bytes).
+    fn wire_half(codes: &[u8; 128]) -> [u8; 48] {
+        let mut b = [0u8; 48];
+        for (e, &c) in codes.iter().enumerate() {
+            for k in 0..3 {
+                if c >> k & 1 == 1 {
+                    let bit = 3 * e + k;
+                    b[bit / 8] |= 1 << (bit % 8);
+                }
+            }
+        }
+        b
+    }
+
+    /// Slow reference: code `e` of a wire half.
+    fn wire_code(b: &[u8], e: usize) -> u8 {
+        (0..3)
+            .map(|k| (b[(3 * e + k) / 8] >> ((3 * e + k) % 8) & 1) << k)
+            .sum()
+    }
+
+    /// Slow reference: the qt44 emulation nibble dword `n` of a half (nibble j = c3[8 n + j] + 4).
+    fn emu_dword(codes: &[u8; 128], n: usize) -> u32 {
+        (0..8).fold(0u32, |a, j| a | ((codes[8 * n + j] as u32 + 4) << (4 * j)))
+    }
+
+    /// A wire group from 256 codes and a header.
+    fn wire_group(hdr: [u8; 8], c: &[u8; 256]) -> Vec<u8> {
+        let mut g = hdr.to_vec();
+        for f in 0..2 {
+            let half: &[u8; 128] = c[128 * f..128 * f + 128].try_into().unwrap();
+            g.extend_from_slice(&wire_half(half));
+        }
+        assert_eq!(g.len(), QT49_GROUP_BYTES);
+        g
+    }
+
+    fn edge_groups() -> Vec<[u8; 256]> {
+        let mut v = vec![[0u8; 256], [7u8; 256], [4u8; 256], [3u8; 256]];
+        let mut alt = [0u8; 256];
+        for (i, c) in alt.iter_mut().enumerate() {
+            *c = if i % 2 == 0 { 7 } else { 0 };
+        }
+        v.push(alt);
+        let mut ramp = [0u8; 256];
+        for (i, c) in ramp.iter_mut().enumerate() {
+            *c = (i % 8) as u8;
+        }
+        v.push(ramp);
+        for p in [0usize, 7, 8, 127, 128, 129, 255] {
+            for val in [1u8, 4, 7] {
+                let mut one = [0u8; 256];
+                one[p] = val;
+                v.push(one);
+            }
+        }
+        v
+    }
+
+    fn half_codes(c: &[u8; 256], f: usize) -> [u8; 128] {
+        c[128 * f..128 * f + 128].try_into().unwrap()
+    }
+
+    #[test]
+    fn repack_unpack_roundtrip_random_and_edge_groups() {
+        let mut rng = Rng(0x1234_5678_9ABC_DEF1);
+        let mut groups = edge_groups();
+        for _ in 0..512 {
+            let mut c = [0u8; 256];
+            c.iter_mut().for_each(|x| *x = rng.code());
+            groups.push(c);
+        }
+        let mut wire = Vec::new();
+        for (i, c) in groups.iter().enumerate() {
+            let mut hdr = [0u8; 8];
+            hdr.iter_mut()
+                .enumerate()
+                .for_each(|(k, b)| *b = (rng.next() >> 40) as u8 ^ (i + k) as u8);
+            wire.extend_from_slice(&wire_group(hdr, c));
+        }
+        let mut packed = vec![0u8; wire.len()];
+        repack_planes(&wire, &mut packed);
+        assert_ne!(packed, wire, "the repack moves bits");
+        for (w, p) in wire.chunks(104).zip(packed.chunks(104)) {
+            assert_eq!(&w[..8], &p[..8], "header bytes are copied");
+        }
+        let mut back = vec![0u8; wire.len()];
+        unpack_planes(&packed, &mut back);
+        assert_eq!(back, wire);
+        // and the other way: unpack(random) then repack is the identity on every byte of a plane image
+        let mut rnd = vec![0u8; 104 * 64];
+        rnd.iter_mut().for_each(|b| *b = (rng.next() >> 24) as u8);
+        let mut w2 = vec![0u8; rnd.len()];
+        unpack_planes(&rnd, &mut w2);
+        let mut p2 = vec![0u8; rnd.len()];
+        repack_planes(&w2, &mut p2);
+        assert_eq!(
+            p2, rnd,
+            "every 48 B plane image is a valid qt49p half (the transform is a bijection)"
+        );
+    }
+
+    /// The layout table of the note, bit by bit against the slow wire reader.
+    #[test]
+    fn repack_layout_is_the_documented_plane_split() {
+        let mut rng = Rng(0xDEAD_BEEF_0BAD_F00D);
+        for _ in 0..64 {
+            let mut c = [0u8; 128];
+            c.iter_mut().for_each(|x| *x = rng.code());
+            let wire = wire_half(&c);
+            let mut packed = [0u8; 48];
+            repack_half(&wire, &mut packed);
+            for n in 0..16 {
+                for j in 0..8 {
+                    let code = wire_code(&wire, 8 * n + j);
+                    assert_eq!(code, c[8 * n + j]);
+                    let p = n >> 1;
+                    let a = n & 1;
+                    let l = rd32(&packed, 4 * p);
+                    assert_eq!(
+                        (l >> (4 * j + 2 * a)) & 3,
+                        (code & 3) as u32,
+                        "L n={n} j={j}"
+                    );
+                    let r = n >> 2;
+                    let b = n & 3;
+                    let h = rd32(&packed, 32 + 4 * r);
+                    assert_eq!((h >> (4 * j + b)) & 1, (code >> 2) as u32, "H n={n} j={j}");
+                }
+            }
+        }
+    }
+
+    /// For every nibble dword n, the §1 expansion of the repacked half equals the qt44 emulation dword
+    /// (c3 + 4), exhaustively over the 8 code values at every (n, j) position against a random background.
+    #[test]
+    fn expansion_equals_the_qt44_emulation_dword_exhaustively() {
+        let mut rng = Rng(0x0F0F_1234_ABCD_9876);
+        for n in 0..16 {
+            for j in 0..8 {
+                for v in 0..8u8 {
+                    let mut c = [0u8; 128];
+                    c.iter_mut().for_each(|x| *x = rng.code());
+                    c[8 * n + j] = v;
+                    let mut packed = [0u8; 48];
+                    repack_half(&wire_half(&c), &mut packed);
+                    for m in 0..16 {
+                        let got = nibble_dword(&packed, m);
+                        assert_eq!(got, emu_dword(&c, m), "n={m} (probe n={n} j={j} v={v})");
+                    }
+                }
+            }
+        }
+        // constant halves too: all 3-bit codes 0..7 in every position
+        for v in 0..8u8 {
+            let c = [v; 128];
+            let mut packed = [0u8; 48];
+            repack_half(&wire_half(&c), &mut packed);
+            for m in 0..16 {
+                assert_eq!(nibble_dword(&packed, m), u32::from(v + 4) * 0x1111_1111);
+            }
+        }
+        // whole-table entry point: group halves f = 0, 1 are placed at 8 + 48 f
+        let mut c = [0u8; 256];
+        c.iter_mut().for_each(|x| *x = rng.code());
+        let wire = wire_group([1, 2, 3, 4, 5, 6, 7, 8], &c);
+        let mut packed = vec![0u8; 104];
+        repack_planes(&wire, &mut packed);
+        for f in 0..2 {
+            let codes = half_codes(&c, f);
+            for n in 0..16 {
+                assert_eq!(
+                    nibble_dword(&packed[8 + 48 * f..], n),
+                    emu_dword(&codes, n),
+                    "half {f} n {n}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    #[should_panic(expected = "whole 104 B groups")]
+    fn repack_refuses_a_partial_group() {
+        let wire = vec![0u8; 100];
+        let mut out = vec![0u8; 100];
+        repack_planes(&wire, &mut out);
     }
 }
