@@ -46,8 +46,8 @@
 //!   The tick's first prompt streams its first token at once; one that
 //!   moves into its lane right after a later prompt of the tick holds its
 //!   first token ([`Emit::holds_first`]) and streams it with the tick's
-//!   burst, as an AR request streams its first lane token (so a burst's
-//!   first tokens do not leave one prompt apart, the serial prefill's shape).
+//!   burst. Native MTP streams a ready seed pair before another prefill;
+//!   the next lane epoch still runs the entire burst together.
 //!   "First" counts prompt rows: a prompt the session restored whole runs
 //!   0 rows, so the request after it is still the tick's first prompt.
 //!   Otherwise it stays resident until it finishes and the next queued
@@ -173,9 +173,18 @@ pub struct Scheduler {
     cursor: usize,
     /// Prompt rows this tick ran so far ([`Batch::row_budget`]).
     prompt_rows: usize,
+    /// Do not hold ready MTP seed pairs behind the rest of the prompt burst.
+    stream_seed_pairs: bool,
 }
 
 impl Scheduler {
+    pub(super) fn new(stream_seed_pairs: bool) -> Self {
+        Self {
+            stream_seed_pairs,
+            ..Self::default()
+        }
+    }
+
     /// Admit request `idx`: it waits for the resident state.
     pub fn admit(&mut self, idx: usize) {
         if self.reqs.len() <= idx {
@@ -447,6 +456,20 @@ impl Scheduler {
         // its prompt held it (nothing emitted yet).
         req.fresh = !window || held;
         req.window = window;
+        // A ready pair need not wait for the remaining serial prefills.
+        if self.stream_seed_pairs
+            && window
+            && held
+            && self
+                .reqs
+                .iter()
+                .flatten()
+                .filter(|req| req.fresh && req.window)
+                .nth(1)
+                .is_some()
+        {
+            self.stream_fresh(b, ended);
+        }
         true
     }
 
@@ -1441,6 +1464,34 @@ mod tests {
                 Call::Emit(2),
                 Call::Emit(2),
                 Call::Emit(2),
+            ]
+        );
+    }
+
+    #[test]
+    fn ready_seed_pair_streams_before_the_next_prompt_not_the_next_window() {
+        let prompts = vec![vec![1, 2], vec![3, 4, 5], vec![6], vec![7, 8]];
+        let mut b = fake(&prompts, 4, 4);
+        b.eos = u32::MAX;
+        b.sampled.clear();
+        b.spec = vec![0, 1, 2, 3];
+        b.windows = true;
+        let mut s = Scheduler::new(true);
+        for idx in 0..4 {
+            s.admit(idx);
+        }
+        assert!(s.tick(&mut b).is_empty());
+        let fourth_prefill = b.calls.iter().position(|c| *c == Call::Prefill(3)).unwrap();
+        assert_eq!(
+            &b.calls[fourth_prefill - 2..fourth_prefill],
+            &[Call::Emit(1), Call::Emit(2)]
+        );
+        assert_eq!(
+            &b.calls[fourth_prefill + 1..fourth_prefill + 4],
+            &[
+                Call::Park(3),
+                Call::Emit(3),
+                Call::Windows(vec![0, 1, 2, 3])
             ]
         );
     }

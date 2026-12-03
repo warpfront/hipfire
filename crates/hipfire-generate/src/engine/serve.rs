@@ -69,7 +69,10 @@ pub fn drive(
         .map_err(|e| BatchDriveError::Gpu(e.into()))?;
     let mut driver = Driver {
         lives: (0..sched.max_batch).map(|_| None).collect(),
-        core: Scheduler::default(),
+        core: Scheduler::new(
+            route == GenerationRoute::Qwen4Ar
+                && m.speculator.as_ref().is_some_and(|d| d.name() == "mtp"),
+        ),
         max_batch_tokens: params.max_batch_tokens,
         route,
         gpu_arch: gpu.arch.clone(),
