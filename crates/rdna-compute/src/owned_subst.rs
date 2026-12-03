@@ -373,22 +373,32 @@ impl Drop for OwnedSubstGuard {
 
 /// Lab A/B kill switch of the Halo router seam: `HIPFIRE_LAB_INKLING2_HALO_ROUTER_PM=0` (read once per
 /// process, default on) collects the exact-gfx1151 owned program without the router twin, i.e. the closure
-/// program with the incumbent `convert_f32_to_f16` + `gemm_mw16_set_wmma` pair per visit. Only reached inside
-/// the lab Halo owned route; nothing else reads it.
+/// program with the incumbent `convert_f32_to_f16` + `gemm_mw16_set_wmma` pair per visit. Lab builds only: a
+/// product build never reads it and always binds the twin.
+#[cfg(feature = "lab")]
 pub const HALO_ROUTER_PM_ENV: &str = "HIPFIRE_LAB_INKLING2_HALO_ROUTER_PM";
 
-/// Whether the Halo owned program binds the router twin ([`HALO_ROUTER_PM_ENV`]; default yes).
+/// Whether the Halo owned program binds the router twin: always, in a product build. A lab build reads
+/// [`HALO_ROUTER_PM_ENV`] (default yes).
 pub fn halo_router_pm_selected() -> bool {
-    static SELECTED: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| {
-        halo_router_pm_flag(
-            hipfire_config::developer_var(HALO_ROUTER_PM_ENV)
-                .ok()
-                .as_deref(),
-        )
-    });
-    *SELECTED
+    #[cfg(feature = "lab")]
+    {
+        static SELECTED: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| {
+            halo_router_pm_flag(
+                hipfire_config::developer_var(HALO_ROUTER_PM_ENV)
+                    .ok()
+                    .as_deref(),
+            )
+        });
+        *SELECTED
+    }
+    #[cfg(not(feature = "lab"))]
+    {
+        true
+    }
 }
 
+#[cfg(feature = "lab")]
 fn halo_router_pm_flag(v: Option<&str>) -> bool {
     v != Some("0")
 }
@@ -1873,10 +1883,16 @@ mod tests {
     /// without the router seam alone.
     #[test]
     fn the_router_lever_is_a_halo_kill_switch_and_only_zero_turns_it_off() {
-        assert!(halo_router_pm_flag(None));
-        assert!(halo_router_pm_flag(Some("1")));
-        assert!(halo_router_pm_flag(Some("")));
-        assert!(!halo_router_pm_flag(Some("0")));
+        #[cfg(feature = "lab")]
+        {
+            assert!(halo_router_pm_flag(None));
+            assert!(halo_router_pm_flag(Some("1")));
+            assert!(halo_router_pm_flag(Some("")));
+            assert!(!halo_router_pm_flag(Some("0")));
+        }
+        // A product build never reads the lever: the twin is always bound.
+        #[cfg(not(feature = "lab"))]
+        assert!(halo_router_pm_selected());
         assert_eq!(OwnedArch::Gfx1100.scope_substs(), OwnedSubstSet::M4B);
         let off = OwnedSubstSet::HALO.without(Subst::Router);
         assert!(!off.contains(Subst::Router));

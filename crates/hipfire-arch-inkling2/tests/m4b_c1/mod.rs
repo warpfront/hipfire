@@ -4,7 +4,7 @@
 
 //! M4b slice 3 / packet C1 (gate 2 of `STATUS.md`): the full-state oracle with the owned whole-step program O.
 //!
-//! O (the lab hook of the serving state, `OwnedDecodePolicy::TryQualifiedGfx1100`, or `TryQualifiedGfx1151` on
+//! O (the lab hook of the serving state, `OwnedDecodePolicy::TryQualifiedGfx1100`, or `StrictGfx1151` on
 //! exact gfx1151) is compared bitwise against
 //! the stock decode E, the frozen eager body F and the retained Redline PM4 tape R, on the C0 chains
 //! (same masks, same comparator, same coverage accounting), A/B/A/B with different dirty-scratch seeds, on
@@ -51,7 +51,7 @@
 //!   token and counts as hot (`replay: true`) for the shared coverage rules. It runs the stock body, which does
 //!   not write the frozen arena rows, so the pairs that compare R, M and H trajectories use the state classes
 //!   only (no named-row / full-slab / FA2 compare); O vs O and O vs F keep their slab classes.
-//! * O is the owned program under `OwnedDecodePolicy::TryQualifiedGfx1151` (the strict `UnreceiptedSystem` plan
+//! * O is the owned program under `OwnedDecodePolicy::StrictGfx1151` (the strict `UnreceiptedSystem` plan
 //!   on the Halo window owner, no G4). The first token of EVERY bucket of a load is a committed frozen eager warm
 //!   token (`EagerReason::OwnedWarm`, a controller bypass). `warm_all_buckets` runs every bucket's warm token
 //!   before any compared trajectory; the production cold edge is `eager(warm), owned(prepare), owned, eager,
@@ -411,7 +411,7 @@ impl Cell {
         let mut b = load_serve_route(&mut gpu, cap, codec);
         let guards = GuardSet::install(&mut b, &mut gpu);
         let policy = if halo {
-            OwnedDecodePolicy::TryQualifiedGfx1151
+            OwnedDecodePolicy::StrictGfx1151
         } else if gpu.arch_caps.is_gfx1201() {
             OwnedDecodePolicy::TryQualifiedGfx1201
         } else {

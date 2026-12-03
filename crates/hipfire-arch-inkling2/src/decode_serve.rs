@@ -128,11 +128,11 @@ pub const PM4_DEFAULT_ON: bool = true;
 pub const PM4_TAPPED_DEFAULT_ON: bool = true;
 
 /// The per-load route policy of the owned decode programs. Resolved once per load, at its first
-/// served step ([`owned_default_policy`]: `TryQualifiedGfx1100` on exact gfx1100 and `TryQualifiedGfx1201` on
-/// exact gfx1201, with the kill switch [`OWNED_ENV`] not set to `0`), or installed explicitly by a lab harness
-/// ([`install_owned_policy`]). `PM4_DEFAULT_ON` is unchanged: the owned program is attempted only where the
-/// retained PM4 route runs, and every refusal routes the token to it. The exact-gfx1151 variant exists only
-/// under `lab`.
+/// served step ([`owned_default_policy`]: `TryQualifiedGfx1100` on exact gfx1100, `StrictGfx1151` on exact
+/// gfx1151 and `TryQualifiedGfx1201` on exact gfx1201, with the kill switch [`OWNED_ENV`] not set to `0`), or
+/// installed explicitly by a lab harness ([`install_owned_policy`]). `PM4_DEFAULT_ON` is unchanged: the owned
+/// program is attempted where the retained PM4 route runs (gfx1100, gfx1201) or in place of the unpinned eager
+/// return (gfx1151), and every refusal routes the token to the incumbent.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum OwnedDecodePolicy {
     #[default]
@@ -141,10 +141,9 @@ pub enum OwnedDecodePolicy {
     /// ([`owned_default_policy`]), or installed by a lab harness.
     TryQualifiedGfx1100,
     /// Exact gfx1151 (Halo): the owned whole-step program on the I2 Halo window owner, strict
-    /// `UnreceiptedSystem`, no G4 attach (`HIPFIRE_LAB_INKLING2_OWNED_HALO=1`). On any other card it is the
-    /// incumbent.
-    #[cfg(feature = "lab")]
-    TryQualifiedGfx1151,
+    /// `UnreceiptedSystem`, no G4 attach and no device identity: the default there ([`owned_default_policy`]),
+    /// or installed by a lab harness. Nothing on Halo is qualified. On any other card it is the incumbent.
+    StrictGfx1151,
     /// Exact gfx1201 (R9700): the owned program through the retained PM4 route like gfx1100, G4-admitted on
     /// the authenticated pinned gfx1201 table (`ExactOrigin` on the origin board, `RedlineParity` elsewhere),
     /// which keeps every System the plan derives: the default there ([`owned_default_policy`]), or installed
@@ -171,10 +170,9 @@ pub enum EagerReason {
     ArenaRefused(String),
     /// An earlier capture or graph launch of this load failed.
     Sticky(String),
-    /// Lab, exact gfx1151 owned route: the frozen eager warm token of a bucket (committed normally). It
+    /// Exact gfx1151 owned route: the frozen eager warm token of a bucket (committed normally). It
     /// resolves every lazily built module and scratch the plan sink needs before the first owned collection
     /// of the bucket; there is no PM4 tape and hence no R warm token on Halo.
-    #[cfg(feature = "lab")]
     OwnedWarm,
 }
 
@@ -185,7 +183,6 @@ impl std::fmt::Display for EagerReason {
             Self::Ineligible(r) => write!(f, "not admitted: {r}"),
             Self::ArenaRefused(r) => write!(f, "decode arena refused: {r}"),
             Self::Sticky(r) => write!(f, "sticky eager: {r}"),
-            #[cfg(feature = "lab")]
             Self::OwnedWarm => write!(f, "halo owned route: frozen eager warm token"),
         }
     }
@@ -203,7 +200,7 @@ pub enum ServeRoute {
     /// eager step after a refused record / prepare).
     Pm4(Pm4Route),
     /// The owned whole-step program: one admitted submit that retired and committed (gfx1100 G4-admitted;
-    /// the lab gfx1151 route strict on the Halo window owner).
+    /// gfx1151 strict on the Halo window owner).
     Owned,
 }
 
@@ -497,7 +494,7 @@ impl DecodeServe {
         self.owned_step(bundle, gpu, token_id, pos, logits)
     }
 
-    /// One token on the lab Halo owned route: exact gfx1151 with [`OwnedDecodePolicy::TryQualifiedGfx1151`],
+    /// One token on the Halo owned route: exact gfx1151 with [`OwnedDecodePolicy::StrictGfx1151`],
     /// reached from [`Self::step`] in place of the unpinned-Halo eager return. The controller
     /// ([`crate::owned_route::OwnedController::step`]) decides everything the XTX route's controller decides;
     /// this method only supplies the Halo halves of its host:
@@ -511,7 +508,6 @@ impl DecodeServe {
     ///   `sticky_hits` / `fallback_tokens` counted;
     /// * failure at or after stage: the health is latched through the host and the error returned, never
     ///   retried on any backend.
-    #[cfg(feature = "lab")]
     fn halo_owned_step(
         &mut self,
         bundle: &mut Inkling2Bundle,
@@ -588,6 +584,7 @@ impl DecodeServe {
                 );
             }
         }
+        #[cfg(feature = "lab")]
         if owned_ledger_log() {
             let st = self.owned.stats();
             eprintln!(
@@ -602,6 +599,13 @@ impl DecodeServe {
         }
         match r {
             OwnedStep::Committed => {
+                if !self.owned_announced {
+                    self.owned_announced = true;
+                    eprintln!(
+                        "[inkling2] decode backend: owned whole-step railgun program ({:?})",
+                        OwnedDecodePolicy::StrictGfx1151
+                    );
+                }
                 self.last = Some(ServeRoute::Owned);
                 Ok(())
             }
@@ -890,18 +894,21 @@ impl DecodeServe {
         let policy = *self
             .policy
             .get_or_insert_with(|| owned_default_policy(&gpu.arch_caps));
+        #[cfg(feature = "lab")]
+        let lab_route_r = self.lab_route_r;
+        #[cfg(not(feature = "lab"))]
+        let lab_route_r = false;
         let backend = match route_of_pick(self.pick(bundle, gpu)) {
             PickRoute::Backend(b) => b,
             PickRoute::Refuse(why) => return Err(Self::unproven(bundle, why)),
             PickRoute::Eager(why) => {
-                // Lab, exact gfx1151 with the Halo opt-in: the owned program takes the token the unpinned-Halo
+                // Exact gfx1151 under the Halo policy: the owned program takes the token the unpinned-Halo
                 // eager return would have taken (after the health, kill, arena, admitted-row and, below,
                 // conflict checks; before that return).
-                #[cfg(feature = "lab")]
                 if halo_owned_selected(
                     policy,
                     gpu.arch_caps.is_gfx1151(),
-                    self.lab_route_r,
+                    lab_route_r,
                     &why,
                     gfx1151_unpinned_eager(gpu).as_ref(),
                 ) {
@@ -929,10 +936,6 @@ impl DecodeServe {
                 EagerReason::ArenaRefused(e),
             );
         }
-        #[cfg(feature = "lab")]
-        let lab_route_r = self.lab_route_r;
-        #[cfg(not(feature = "lab"))]
-        let lab_route_r = false;
         if let Some(hook) = owned_hook(backend, policy, lab_route_r, gpu.arch_caps.is_gfx1201()) {
             let r = match hook {
                 OwnedHook::Gfx1100 => self.owned_step(bundle, gpu, token_id, pos, logits),
@@ -1485,7 +1488,6 @@ pub mod owned_glue {
         /// Halo: whether the controller may decide this bucket's token: its frozen warm token has run, or
         /// the load or the bucket is already declined (a sticky refusal is the controller's to count, and
         /// the eager fallback needs no warm body).
-        #[cfg(feature = "lab")]
         pub(super) fn warmed_for(&self, bucket: &BucketKey) -> bool {
             self.halo_warm.contains(bucket)
                 || self.ctl.load_sticky().is_some()
@@ -1493,7 +1495,6 @@ pub mod owned_glue {
         }
 
         /// Halo: the bucket's frozen eager warm token ran and committed.
-        #[cfg(feature = "lab")]
         pub(super) fn mark_warm(&mut self, bucket: BucketKey) {
             self.halo_warm.insert(bucket);
             self.halo_warm_steps += 1;
@@ -1865,18 +1866,21 @@ pub(crate) fn owned_env_enabled() -> Result<bool, String> {
     owned_env_value(hipfire_config::developer_var(OWNED_ENV).ok().as_deref())
 }
 
-/// Whether the owned route is the default on `caps`: exact gfx1100 or exact gfx1201.
+/// Whether the owned route is the default on `caps`: exact gfx1100, exact gfx1151 or exact gfx1201.
 fn owned_default_arch(caps: &ArchCaps) -> bool {
-    caps.is_gfx1100() || caps.is_gfx1201()
+    caps.is_gfx1100() || caps.is_gfx1151() || caps.is_gfx1201()
 }
 
 /// The decision behind [`owned_default_policy`]: the owned route is the default only on exact gfx1100 (the
-/// gfx1100 policy) and exact gfx1201 (the gfx1201 policy), and only while the kill switch is off.
+/// gfx1100 policy), exact gfx1151 (the strict Halo policy) and exact gfx1201 (the gfx1201 policy), and only
+/// while the kill switch is off.
 fn policy_for(caps: &ArchCaps, env_enabled: bool) -> OwnedDecodePolicy {
     if !env_enabled {
         OwnedDecodePolicy::Incumbent
     } else if caps.is_gfx1100() {
         OwnedDecodePolicy::TryQualifiedGfx1100
+    } else if caps.is_gfx1151() {
+        OwnedDecodePolicy::StrictGfx1151
     } else if caps.is_gfx1201() {
         OwnedDecodePolicy::TryQualifiedGfx1201
     } else {
@@ -1884,60 +1888,14 @@ fn policy_for(caps: &ArchCaps, env_enabled: bool) -> OwnedDecodePolicy {
     }
 }
 
-/// The default policy of a load on `caps`: [`policy_for`], and under `lab` the exact-gfx1151 opt-in
-/// ([`LAB_OWNED_HALO_ENV`]) where that gives the incumbent. The kill switch ([`OWNED_ENV`] `=0`) gives the
-/// incumbent on every arch, the opt-in included.
+/// The default policy of a load on `caps`: [`policy_for`]. The kill switch ([`OWNED_ENV`] `=0`) gives the
+/// incumbent on every arch.
 pub fn owned_default_policy(caps: &ArchCaps) -> OwnedDecodePolicy {
-    let env_enabled = owned_env_enabled() == Ok(true);
-    #[cfg(feature = "lab")]
-    {
-        policy_with_lab_halo(caps, env_enabled, lab_owned_halo_requested())
-    }
-    #[cfg(not(feature = "lab"))]
-    {
-        policy_for(caps, env_enabled)
-    }
+    policy_for(caps, owned_env_enabled() == Ok(true))
 }
 
-/// The lab opt-in environment variable of the exact-gfx1151 (Halo) owned route: exactly `1` asks for
-/// [`OwnedDecodePolicy::TryQualifiedGfx1151`] on every load of the process (read once; immutable per load).
-/// Default off. Anything else is off. It selects nothing on any other card, and `HIPFIRE_INKLING2_OWNED_DECODE=0`
-/// overrides it.
-#[cfg(feature = "lab")]
-pub const LAB_OWNED_HALO_ENV: &str = "HIPFIRE_LAB_INKLING2_OWNED_HALO";
-
-/// Whether the process asked for the Halo owned route (lab; `HIPFIRE_LAB_INKLING2_OWNED_HALO=1`).
-#[cfg(feature = "lab")]
-pub fn lab_owned_halo_requested() -> bool {
-    static REQUESTED: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| {
-        hipfire_config::developer_var(LAB_OWNED_HALO_ENV).as_deref() == Ok("1")
-    });
-    *REQUESTED
-}
-
-/// [`policy_for`] plus the lab Halo opt-in: on exact gfx1151 `halo` selects the Halo policy, unless the kill
-/// switch is set (`env_enabled == false`): `HIPFIRE_INKLING2_OWNED_DECODE=0` disables the owned route on every
-/// arch and no opt-in overrides it. The gfx1100 and gfx1201 defaults are [`policy_for`]'s alone: a card is one
-/// or the other.
-#[cfg(feature = "lab")]
-fn policy_with_lab_halo(caps: &ArchCaps, env_enabled: bool, halo: bool) -> OwnedDecodePolicy {
-    match policy_for(caps, env_enabled) {
-        OwnedDecodePolicy::Incumbent if env_enabled && halo && caps.is_gfx1151() => {
-            OwnedDecodePolicy::TryQualifiedGfx1151
-        }
-        p => p,
-    }
-}
-
-/// Whether the lab Halo opt-in wants the allocation registry on a load on `caps`: the opt-in on exact gfx1151,
-/// and never under the kill switch.
-#[cfg(feature = "lab")]
-fn lab_registry_wanted(caps: &ArchCaps, env_enabled: bool, halo: bool) -> bool {
-    env_enabled && caps.is_gfx1151() && halo
-}
-
-/// The allocation registry is wanted exactly while the owned default is active: exact gfx1100 or exact gfx1201,
-/// kill switch off.
+/// The allocation registry is wanted exactly while the owned default is active: exact gfx1100, exact gfx1151 or
+/// exact gfx1201, kill switch off.
 fn registry_wanted(caps: &ArchCaps, env_enabled: bool) -> bool {
     policy_for(caps, env_enabled) != OwnedDecodePolicy::Incumbent
 }
@@ -1966,40 +1924,43 @@ fn registry_declined(registry_on: bool) -> Option<crate::railgun_decode::Decline
 }
 
 /// The one load-time line for a load whose owned route cannot run because no corpus resolves and none can be
-/// built; `None` otherwise. The reason is the corpus resolution's own (tool missing, named directory invalid).
-fn corpus_unavailable_notice(source: &crate::owned_program::CorpusSource) -> Option<String> {
+/// built; `None` otherwise. The reason is the corpus resolution's own (tool missing, named directory invalid);
+/// `fallback` names the route the load decodes on instead (retained PM4, or the eager route on exact gfx1151).
+fn corpus_unavailable_notice(
+    source: &crate::owned_program::CorpusSource,
+    fallback: &str,
+) -> Option<String> {
     match source {
         crate::owned_program::CorpusSource::Absent(why) => Some(format!(
-            "[inkling2] owned decode unavailable: {why}; decoding on retained PM4"
+            "[inkling2] owned decode unavailable: {why}; decoding on {fallback}"
         )),
         _ => None,
     }
 }
 
+/// The route a load whose owned program cannot run decodes on: exact gfx1151 has no PM4 tape, so its incumbent
+/// is the eager step with the PM mix bound; gfx1100 and gfx1201 fall back to retained PM4.
+fn owned_fallback_route(caps: &ArchCaps) -> &'static str {
+    if caps.is_gfx1151() {
+        "the eager route"
+    } else {
+        "retained PM4"
+    }
+}
+
 /// The load-start half of the owned default: turn the allocation registry on (the ledger's provenance; it records
-/// from this call on, so it runs before the first model allocation of the load). A no-op off exact gfx1100 and
-/// exact gfx1201, under the kill switch, and when no receipt corpus resolves and none can be built
-/// ([`registry_enabled`]); the owned route would decline every such load, so the registry would be a pure loss.
-/// Idempotent. An unrecognised [`OWNED_ENV`] spelling on gfx1100 or gfx1201 refuses the load.
+/// from this call on, so it runs before the first model allocation of the load). A no-op off exact gfx1100,
+/// exact gfx1151 and exact gfx1201, under the kill switch, and when no receipt corpus resolves and none can be
+/// built ([`registry_enabled`]); the owned route would decline every such load, so the registry would be a pure
+/// loss. Idempotent. An unrecognised [`OWNED_ENV`] spelling on gfx1100, gfx1151 or gfx1201 refuses the load.
 pub fn owned_registry_prelude(gpu: &Gpu) -> Result<(), String> {
     if !owned_default_arch(&gpu.arch_caps) {
-        // Lab: the Halo opt-in needs the same provenance (strict route; no corpus gate: lab only). The kill
-        // switch overrides it (an unrecognised spelling reads as killed here and does not refuse the load:
-        // only gfx1100 and gfx1201 refuse on it).
-        #[cfg(feature = "lab")]
-        if lab_registry_wanted(
-            &gpu.arch_caps,
-            owned_env_enabled() == Ok(true),
-            lab_owned_halo_requested(),
-        ) {
-            hip_bridge::registry::enable_programmatic();
-        }
         return Ok(());
     }
     let mut unavailable = None;
     let on = registry_enabled(&gpu.arch_caps, owned_env_enabled()?, || {
         let source = crate::owned_program::corpus_source(gpu, None, None);
-        unavailable = corpus_unavailable_notice(&source);
+        unavailable = corpus_unavailable_notice(&source, owned_fallback_route(&gpu.arch_caps));
         source
     });
     if let Some(line) = unavailable {
@@ -2060,7 +2021,6 @@ fn owned_hook(
 /// [`gfx1151_unpinned_eager`] answers), so the kill switch, a refused arena, an unadmitted row and every
 /// other eager reason keep their eager route. The foreign-capture and recorder conflicts are checked by the
 /// step itself, after this selection and before anything else.
-#[cfg(feature = "lab")]
 fn halo_owned_selected(
     policy: OwnedDecodePolicy,
     exact_gfx1151: bool,
@@ -2068,7 +2028,7 @@ fn halo_owned_selected(
     why: &EagerReason,
     unpinned: Option<&EagerReason>,
 ) -> bool {
-    policy == OwnedDecodePolicy::TryQualifiedGfx1151
+    policy == OwnedDecodePolicy::StrictGfx1151
         && exact_gfx1151
         && !route_r
         && unpinned == Some(why)
@@ -2177,18 +2137,22 @@ mod owned_default_tests {
     }
 
     #[test]
-    fn owned_default_is_on_for_exact_gfx1100_and_exact_gfx1201_only() {
+    fn owned_default_is_on_for_exact_gfx1100_gfx1151_and_gfx1201_only() {
         assert_eq!(
             policy_for(&caps("gfx1100"), true),
             OwnedDecodePolicy::TryQualifiedGfx1100
+        );
+        assert_eq!(
+            policy_for(&caps("gfx1151"), true),
+            OwnedDecodePolicy::StrictGfx1151
         );
         assert_eq!(
             policy_for(&caps("gfx1201"), true),
             OwnedDecodePolicy::TryQualifiedGfx1201
         );
         for arch in [
-            "gfx1151", "gfx1200", "gfx1101", "gfx1102", "gfx1103", "gfx1150", "gfx942", "gfx1100x",
-            "gfx1201x", "",
+            "gfx1150", "gfx1152", "gfx1200", "gfx1101", "gfx1102", "gfx1103", "gfx942", "gfx1100x",
+            "gfx1151x", "gfx1201x", "",
         ] {
             assert_eq!(
                 policy_for(&caps(arch), true),
@@ -2198,14 +2162,14 @@ mod owned_default_tests {
             assert!(!registry_wanted(&caps(arch), true), "{arch:?}");
             assert!(!owned_default_arch(&caps(arch)), "{arch:?}");
         }
-        for arch in ["gfx1100", "gfx1201"] {
+        for arch in ["gfx1100", "gfx1151", "gfx1201"] {
             assert!(owned_default_arch(&caps(arch)), "{arch:?}");
         }
     }
 
     #[test]
     fn kill_switch_disables_the_owned_default_and_its_registry() {
-        for arch in ["gfx1100", "gfx1201"] {
+        for arch in ["gfx1100", "gfx1151", "gfx1201"] {
             let c = caps(arch);
             assert!(registry_wanted(&c, true), "{arch}");
             assert_eq!(
@@ -2251,6 +2215,24 @@ mod owned_default_tests {
                 );
             }
         }
+        // Halo's policy has no PM4 hook on any backend (it is taken in the step's eager return instead), and
+        // the killed Halo load has none either.
+        for backend in [
+            DecodeBackend::Eager,
+            DecodeBackend::Graph,
+            DecodeBackend::Pm4,
+        ] {
+            for exact_gfx1201 in [false, true] {
+                assert_eq!(
+                    owned_hook(backend, policy_for(&caps("gfx1151"), true), false, exact_gfx1201),
+                    None
+                );
+                assert_eq!(
+                    owned_hook(backend, policy_for(&caps("gfx1151"), false), false, exact_gfx1201),
+                    None
+                );
+            }
+        }
         // A policy of one exact arch never runs on the other's device.
         let g1100 = OwnedDecodePolicy::TryQualifiedGfx1100;
         let g1201 = OwnedDecodePolicy::TryQualifiedGfx1201;
@@ -2282,14 +2264,22 @@ mod owned_default_tests {
         assert!(!registry_enabled(&caps("gfx1201"), false, || panic!(
             "the kill switch must not resolve a corpus"
         )));
-        // Another arch never enables it, whatever the corpus.
-        assert!(!registry_enabled(&caps("gfx1151"), true, || Found(
+        // Exact gfx1151 follows the corpus like the others; another arch never enables it, whatever the corpus.
+        assert!(registry_enabled(&caps("gfx1151"), true, || Provisionable));
+        assert!(!registry_enabled(&caps("gfx1151"), true, || Absent(
+            "none".into()
+        )));
+        assert!(!registry_enabled(&caps("gfx1151"), false, || panic!(
+            "the kill switch must not resolve a corpus"
+        )));
+        assert!(!registry_enabled(&caps("gfx1151x"), true, || Found(
             "corpus".into()
         )));
     }
 
     /// The load-time notice names the cause: the corpus tool missing, or an invalid named directory; no notice
-    /// when a corpus resolves or can be built.
+    /// when a corpus resolves or can be built. It names the route the load decodes on instead: retained PM4 on
+    /// gfx1100 and gfx1201, the eager route on gfx1151 (no PM4 tape there).
     #[test]
     fn the_load_notice_names_the_missing_corpus_tool() {
         use crate::owned_program::{resolve_corpus, CorpusCandidates, CorpusSource};
@@ -2300,7 +2290,11 @@ mod owned_default_tests {
             local: std::slice::from_ref(&none),
             binary,
         };
-        let line = corpus_unavailable_notice(&resolve_corpus(&cand(None, false), &|_| false))
+        let pm4 = owned_fallback_route(&caps("gfx1201"));
+        assert_eq!(pm4, "retained PM4");
+        assert_eq!(owned_fallback_route(&caps("gfx1100")), "retained PM4");
+        assert_eq!(owned_fallback_route(&caps("gfx1151")), "the eager route");
+        let line = corpus_unavailable_notice(&resolve_corpus(&cand(None, false), &|_| false), pm4)
             .expect("no corpus and no tool: a notice");
         assert!(
             line.starts_with("[inkling2] owned decode unavailable: "),
@@ -2312,14 +2306,22 @@ mod owned_default_tests {
             "{line}"
         );
         assert!(line.ends_with("decoding on retained PM4"), "{line}");
+        let halo = corpus_unavailable_notice(
+            &resolve_corpus(&cand(None, false), &|_| false),
+            owned_fallback_route(&caps("gfx1151")),
+        )
+        .expect("no corpus and no tool on gfx1151: a notice");
+        assert!(halo.ends_with("decoding on the eager route"), "{halo}");
         let bad = std::path::PathBuf::from("bad-dir");
-        let line = corpus_unavailable_notice(&resolve_corpus(&cand(Some(&bad), true), &|_| false))
-            .expect("an invalid named directory: a notice");
+        let line =
+            corpus_unavailable_notice(&resolve_corpus(&cand(Some(&bad), true), &|_| false), pm4)
+                .expect("an invalid named directory: a notice");
         assert!(line.contains("bad-dir"), "{line}");
         assert!(
-            corpus_unavailable_notice(&resolve_corpus(&cand(None, true), &|_| false)).is_none()
+            corpus_unavailable_notice(&resolve_corpus(&cand(None, true), &|_| false), pm4)
+                .is_none()
         );
-        assert!(corpus_unavailable_notice(&CorpusSource::Found("c".into())).is_none());
+        assert!(corpus_unavailable_notice(&CorpusSource::Found("c".into()), pm4).is_none());
     }
 
     /// The absent-tool arm end to end over the pure halves: with no corpus and no tool the gate leaves the
@@ -3249,9 +3251,9 @@ mod health_tests {
     }
 }
 
-/// The CPU decisions of the exact-gfx1151 (Halo) owned route's seam in [`DecodeServe::step`]: which policy
-/// each opt-in selects, which tokens the Halo hook takes, and that every other route stays the incumbent's.
-#[cfg(all(test, feature = "lab"))]
+/// The CPU decisions of the exact-gfx1151 (Halo) owned route's seam in [`DecodeServe::step`]: which tokens the
+/// Halo hook takes, and that every other route stays the incumbent's.
+#[cfg(test)]
 mod halo_route_tests {
     use super::*;
     use crate::owned_route::BucketKey;
@@ -3259,7 +3261,7 @@ mod halo_route_tests {
     const ALL_POLICIES: [OwnedDecodePolicy; 3] = [
         OwnedDecodePolicy::Incumbent,
         OwnedDecodePolicy::TryQualifiedGfx1100,
-        OwnedDecodePolicy::TryQualifiedGfx1151,
+        OwnedDecodePolicy::StrictGfx1151,
     ];
 
     fn unpinned() -> EagerReason {
@@ -3276,44 +3278,33 @@ mod halo_route_tests {
         )
     }
 
+    /// The Halo policy is the default on exact gfx1151 and only there; the kill switch gives the incumbent, no
+    /// registry and no hook.
     #[test]
-    fn the_default_policy_is_the_incumbent_and_the_halo_opt_in_selects_gfx1151_only() {
+    fn the_halo_default_policy_is_strict_on_exact_gfx1151_only() {
         assert_eq!(OwnedDecodePolicy::default(), OwnedDecodePolicy::Incumbent);
         let halo = caps("gfx1151");
-        // Without the opt-in Halo is the incumbent; with it, the Halo policy; the kill switch overrides the
-        // opt-in (`the_kill_switch_overrides_every_lab_opt_in`).
-        assert_eq!(
-            policy_with_lab_halo(&halo, true, false),
-            OwnedDecodePolicy::Incumbent
-        );
-        assert_eq!(
-            policy_with_lab_halo(&halo, true, true),
-            OwnedDecodePolicy::TryQualifiedGfx1151
-        );
-        assert_eq!(
-            policy_with_lab_halo(&halo, false, true),
-            OwnedDecodePolicy::Incumbent
-        );
-        // gfx1100 and gfx1201 keep their defaults and are never moved by the Halo opt-in; killed they stay the
-        // incumbent.
+        assert_eq!(policy_for(&halo, true), OwnedDecodePolicy::StrictGfx1151);
+        assert!(registry_wanted(&halo, true));
+        assert_eq!(policy_for(&halo, false), OwnedDecodePolicy::Incumbent);
+        assert!(!registry_wanted(&halo, false));
+        // gfx1100 and gfx1201 keep their defaults; killed they are the incumbent.
         for (arch, policy) in [
             ("gfx1100", OwnedDecodePolicy::TryQualifiedGfx1100),
             ("gfx1201", OwnedDecodePolicy::TryQualifiedGfx1201),
         ] {
             let c = caps(arch);
-            for h in [false, true] {
-                assert_eq!(policy_with_lab_halo(&c, true, h), policy, "{arch}");
-                assert_eq!(
-                    policy_with_lab_halo(&c, false, h),
-                    OwnedDecodePolicy::Incumbent,
-                    "{arch}"
-                );
-            }
-        }
-        // Every other card ignores the opt-in.
-        for arch in ["gfx1150", "gfx1151x", "gfx1200", "gfx942", ""] {
+            assert_eq!(policy_for(&c, true), policy, "{arch}");
             assert_eq!(
-                policy_with_lab_halo(&caps(arch), true, true),
+                policy_for(&c, false),
+                OwnedDecodePolicy::Incumbent,
+                "{arch}"
+            );
+        }
+        // Every other card is the incumbent.
+        for arch in ["gfx1150", "gfx1152", "gfx1151x", "gfx1200", "gfx942", ""] {
+            assert_eq!(
+                policy_for(&caps(arch), true),
                 OwnedDecodePolicy::Incumbent,
                 "{arch:?}"
             );
@@ -3328,7 +3319,7 @@ mod halo_route_tests {
             for exact in [false, true] {
                 for route_r in [false, true] {
                     let want =
-                        policy == OwnedDecodePolicy::TryQualifiedGfx1151 && exact && !route_r;
+                        policy == OwnedDecodePolicy::StrictGfx1151 && exact && !route_r;
                     assert_eq!(
                         halo_owned_selected(policy, exact, route_r, &u, Some(&u)),
                         want,
@@ -3337,9 +3328,9 @@ mod halo_route_tests {
                 }
             }
         }
-        // The Halo opt-in on gfx1100 or any other card is the incumbent.
+        // The Halo policy on gfx1100 or any other card is the incumbent.
         assert!(!halo_owned_selected(
-            OwnedDecodePolicy::TryQualifiedGfx1151,
+            OwnedDecodePolicy::StrictGfx1151,
             false,
             false,
             &u,
@@ -3353,7 +3344,7 @@ mod halo_route_tests {
     #[test]
     fn every_other_eager_reason_keeps_its_route() {
         let u = unpinned();
-        let halo = OwnedDecodePolicy::TryQualifiedGfx1151;
+        let halo = OwnedDecodePolicy::StrictGfx1151;
         for why in [
             EagerReason::Killed,
             EagerReason::ArenaRefused("no arena".into()),
@@ -3396,43 +3387,31 @@ mod halo_route_tests {
         // The Halo policy never reaches the gfx1100 hook (a Halo load has no PM4 backend either).
         assert!(!gfx1100_owned_applies(
             DecodeBackend::Pm4,
-            OwnedDecodePolicy::TryQualifiedGfx1151,
+            OwnedDecodePolicy::StrictGfx1151,
             false
         ));
     }
 
-    /// `HIPFIRE_INKLING2_OWNED_DECODE=0` disables the owned route on EVERY arch: the lab Halo opt-in does not
-    /// override an explicit `0` (nor an unrecognised spelling, which reads as killed), neither in the policy, nor
-    /// in the registry the opt-in turns on, nor through a lab policy install. With the switch unset the opt-in
-    /// selects exactly what it always did.
+    /// `HIPFIRE_INKLING2_OWNED_DECODE=0` disables the owned route on EVERY arch, in the policy and in the
+    /// registry (and, in a lab build, a policy install). The spelling rule is shared with the prelude: only `1`
+    /// or unset leave the route on.
     #[test]
-    fn the_kill_switch_overrides_every_lab_opt_in() {
+    fn the_kill_switch_overrides_every_owned_default() {
         let archs = [
             "gfx1100", "gfx1151", "gfx1201", "gfx1200", "gfx1150", "gfx942", "",
         ];
         for arch in archs {
             let c = caps(arch);
-            for halo in [false, true] {
-                assert_eq!(
-                    policy_with_lab_halo(&c, false, halo),
-                    OwnedDecodePolicy::Incumbent,
-                    "{arch:?} halo {halo}: the kill switch gives the incumbent"
-                );
-                assert!(
-                    !lab_registry_wanted(&c, false, halo),
-                    "{arch:?} halo {halo}: the kill switch keeps the registry off"
-                );
-            }
+            assert_eq!(
+                policy_for(&c, false),
+                OwnedDecodePolicy::Incumbent,
+                "{arch:?}: the kill switch gives the incumbent"
+            );
+            assert!(
+                !registry_wanted(&c, false),
+                "{arch:?}: the kill switch keeps the registry off"
+            );
         }
-        // Switch unset: the opt-in still selects its own card and nothing else.
-        let on = |arch: &str, halo| policy_with_lab_halo(&caps(arch), true, halo);
-        assert_eq!(on("gfx1151", true), OwnedDecodePolicy::TryQualifiedGfx1151);
-        assert_eq!(on("gfx1100", false), OwnedDecodePolicy::TryQualifiedGfx1100);
-        assert_eq!(on("gfx1201", false), OwnedDecodePolicy::TryQualifiedGfx1201);
-        assert_eq!(on("gfx1151", false), OwnedDecodePolicy::Incumbent);
-        assert!(lab_registry_wanted(&caps("gfx1151"), true, true));
-        assert!(!lab_registry_wanted(&caps("gfx1201"), true, true));
-        // The spelling rule the policy and the prelude share: only `1` / unset leave the route on.
         for (v, enabled) in [
             (None, true),
             (Some("1"), true),
@@ -3442,15 +3421,18 @@ mod halo_route_tests {
             assert_eq!(owned_env_value(v) == Ok(true), enabled, "{v:?}");
         }
         // A lab harness cannot install an owned policy over the switch; the incumbent is always installable.
-        for policy in [
-            OwnedDecodePolicy::TryQualifiedGfx1100,
-            OwnedDecodePolicy::TryQualifiedGfx1151,
-            OwnedDecodePolicy::TryQualifiedGfx1201,
-        ] {
-            assert!(install_refused(false, policy).is_some(), "{policy:?}");
-            assert!(install_refused(true, policy).is_none(), "{policy:?}");
+        #[cfg(feature = "lab")]
+        {
+            for policy in [
+                OwnedDecodePolicy::TryQualifiedGfx1100,
+                OwnedDecodePolicy::StrictGfx1151,
+                OwnedDecodePolicy::TryQualifiedGfx1201,
+            ] {
+                assert!(install_refused(false, policy).is_some(), "{policy:?}");
+                assert!(install_refused(true, policy).is_none(), "{policy:?}");
+            }
+            assert!(install_refused(false, OwnedDecodePolicy::Incumbent).is_none());
         }
-        assert!(install_refused(false, OwnedDecodePolicy::Incumbent).is_none());
     }
 
     /// The gfx1201 hook is the PM4-eligible branch under the gfx1201 policy alone, no other policy reaches it,

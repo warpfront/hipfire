@@ -419,17 +419,19 @@ fn q8_served_decode_graph_equals_eager() {
             dec.len()
         );
     }
-    // Halo with the lab opt-in on (unpinned): the served arm must have been the owned program, not a
-    // silent eager fall-through (a declined route is caught by the ledger above; this catches "never selected").
+    // Halo with the default policy (unpinned, not killed): the served arm must have been the owned program,
+    // not a silent eager fall-through (a declined route is caught by the ledger above; this catches "never
+    // selected").
     #[cfg(feature = "lab")]
     if gpu.arch_caps.is_gfx1151()
-        && hipfire_arch_inkling2::decode_serve::lab_owned_halo_requested()
+        && hipfire_arch_inkling2::decode_serve::owned_default_policy(&gpu.arch_caps)
+            == hipfire_arch_inkling2::OwnedDecodePolicy::StrictGfx1151
         && gfx1151_unpinned_eager(&gpu).is_some()
     {
         assert_eq!(
             route,
             ServeRoute::Owned,
-            "the Halo opt-in is on: the last served step must be an owned step"
+            "the Halo default is on: the last served step must be an owned step"
         );
     }
     for (i, (a, b)) in eager_rows.iter().zip(&rows).enumerate() {

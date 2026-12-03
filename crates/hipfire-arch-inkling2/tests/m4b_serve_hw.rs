@@ -163,7 +163,7 @@ fn setup_ex(
     let policy = if !policy_on {
         OwnedDecodePolicy::Incumbent
     } else if halo {
-        OwnedDecodePolicy::TryQualifiedGfx1151
+        OwnedDecodePolicy::StrictGfx1151
     } else if gpu.arch_caps.is_gfx1201() {
         OwnedDecodePolicy::TryQualifiedGfx1201
     } else {

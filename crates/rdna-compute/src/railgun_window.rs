@@ -1770,17 +1770,15 @@ impl HostPoisonCell {
     }
 }
 
-#[cfg(feature = "lab")]
 pub use crate::replay::railgun_lower::HaloVariant;
-#[cfg(feature = "lab")]
 pub use halo_pm_window::{
     HaloPmConsumerError, HaloPmLease, HaloPmOutcome, HaloPmPhase, HaloPmPrepareReceipt,
     HaloPmProducers, HaloPmReceipt, HaloPmRecipe, HaloPmTiming, HaloQuarantineRecord,
     PreparedHaloPmWindow, HALO_PM_QUARANTINE_EXIT,
 };
 
-/// Lab-only transaction owner of the exact-gfx1151 PM-twin transport (I2
-/// ticket C). Nothing in this module exists without `feature = "lab"`.
+/// Transaction owner of the exact-gfx1151 PM-twin transport (I2
+/// ticket C): product code, the Halo owned decode route runs through it.
 ///
 /// The state machine ([`HaloCore`]) runs behind the private [`HaloIo`] trait
 /// (join HIP; publish + checked wait; consumer; quarantine marking); only
@@ -1796,7 +1794,6 @@ pub use halo_pm_window::{
 ///   `replay_complete` is ever called to upgrade a failure.
 /// * `FailedRetired`: only a failure after the checked wait returned `Ok` and
 ///   every HIP consumer sync succeeded.
-#[cfg(feature = "lab")]
 mod halo_pm_window {
     use super::*;
     use std::mem::ManuallyDrop;
@@ -1805,7 +1802,7 @@ mod halo_pm_window {
 
     use redline_dispatch::aql::PciBusId;
 
-    /// Process exit code of a quarantined lab run (distinct from any ordinary
+    /// Process exit code of a quarantined run (distinct from any ordinary
     /// failure code).
     pub const HALO_PM_QUARANTINE_EXIT: i32 = 86;
     /// Exit code when the quarantine record itself could not be persisted.
@@ -2446,7 +2443,7 @@ mod halo_pm_window {
             }
         }
 
-        /// Lab only: prove and lower a frozen PM-twin recipe on this exact
+        /// Prove and lower a frozen PM-twin recipe on this exact
         /// gfx1151 device, retaining everything for blocking replays. The
         /// HIP device's full BDF is the only selector (never an ordinal);
         /// the plan, the independent stream check and the unmodified IB are
@@ -2466,7 +2463,7 @@ mod halo_pm_window {
             self.prepare_halo_pm_window_variant(recipe, HaloVariant::Strict)
         }
 
-        /// Lab only: [`Self::prepare_halo_pm_window`] with an explicit
+        /// [`Self::prepare_halo_pm_window`] with an explicit
         /// [`HaloVariant`]. `InterNodeKill` is the kill-sizing constructor:
         /// never admitted, never reported as a result, kill-sizing only. The
         /// owner is otherwise the same `PreparedHaloPmWindow` (same closed

@@ -2,8 +2,8 @@
 // Copyright (c) 2026 Kaden Schutt
 // hipfire — see LICENSE and NOTICE in the project root.
 
-//! Halo slice-D W10 hardware smoke (exact gfx1151, lab): the Halo owned route's host integration. The lab
-//! opt-in (`OwnedDecodePolicy::TryQualifiedGfx1151`, process spelling `HIPFIRE_LAB_INKLING2_OWNED_HALO=1`)
+//! Halo slice-D W10 hardware smoke (exact gfx1151, lab): the Halo owned route's host integration. The Halo
+//! policy (`OwnedDecodePolicy::StrictGfx1151`, installed here through the lab harness; it is the product default)
 //! selects the owned whole-step program inside `DecodeServe::step`; the first token of each bucket is the
 //! frozen eager warm token, every later token is one strict `UnreceiptedSystem` IB through the I2 Halo window
 //! owner (device-wide HIP join, no G4 attach). The test runs `N` tokens across the 128/129 bucket edge and
@@ -22,7 +22,7 @@
 //! corpus"), the eager route runs and the counter assertions fail by design.
 //!
 //! ```sh
-//! INKLING2_MQ4=... INKLING2_KV=f16|q8 [HALO_OWNED_CORPUS=DIR] HIPFIRE_LAB_INKLING2_OWNED_HALO=1 \
+//! INKLING2_MQ4=... INKLING2_KV=f16|q8 [HALO_OWNED_CORPUS=DIR] \
 //!   cargo test --release -p hipfire-arch-inkling2 --features lab --test halo_owned_serve_hw -- \
 //!   --ignored --nocapture --test-threads=1 --exact halo_owned_serve_smoke
 //! ```
@@ -122,7 +122,7 @@ fn halo_owned_serve_smoke() {
 
     // The Halo owned route through the serving entry.
     run_prefix(&mut b, &mut gpu);
-    install_owned_policy(&mut b, OwnedDecodePolicy::TryQualifiedGfx1151).expect("policy");
+    install_owned_policy(&mut b, OwnedDecodePolicy::StrictGfx1151).expect("policy");
     let mut owned_rows = Vec::new();
     let mut routes = Vec::new();
     for i in 0..n {

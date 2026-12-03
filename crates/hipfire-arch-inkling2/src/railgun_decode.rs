@@ -76,7 +76,6 @@ use railgun::window::{NodeImage, Quiescence, WindowQueue};
 use railgun::Binding;
 use rdna_compute::owned_subst::OwnedArch;
 use rdna_compute::railgun_window::RailgunWindowQueue;
-#[cfg(feature = "lab")]
 use rdna_compute::railgun_window::{
     HaloPmConsumerError, HaloPmLease, HaloPmOutcome, HaloPmPhase, HaloPmProducers, HaloPmRecipe,
     PreparedHaloPmWindow,
@@ -1402,7 +1401,6 @@ enum Transport {
     /// Exact gfx1151: the I2 Halo window owner (the images are fixed inside it). `generations[i]` is the
     /// registry generation of program resource `i`: the leased owner generation, current for as long as the
     /// grant is (every resource is a ledger interval or a reached weight parent, both revalidated).
-    #[cfg(feature = "lab")]
     Halo {
         window: PreparedHaloPmWindow,
         generations: Vec<u64>,
@@ -1648,14 +1646,8 @@ pub fn prepare_owned(gpu: &mut Gpu, key: &DecodeStepKey, bindings: OwnedBindings
         Err(d) => return Prepared::Declined(d),
     };
     if is_halo_program(program) {
-        // The Halo window owner is lab-only: without `lab` a Halo program (which no policy can build outside
-        // it) is refused whole.
-        #[cfg(feature = "lab")]
+        // The exact-gfx1151 owned program lowers through the I2 Halo window owner (strict plan, no G4 attach).
         return prepare_halo(gpu, key, program, admission);
-        #[cfg(not(feature = "lab"))]
-        return Prepared::Declined(Declined::load(DeclineReason::Other(
-            "the exact-gfx1151 owned route needs the lab build".into(),
-        )));
     }
     let mut images = Vec::with_capacity(program.nodes.len());
     let mut grids = Vec::with_capacity(program.nodes.len());
@@ -1729,7 +1721,6 @@ pub fn prepare_owned(gpu: &mut Gpu, key: &DecodeStepKey, bindings: OwnedBindings
 /// (`prepare_halo_pm_window`: the owner plans it again under the same strict table, checks the stream against
 /// an independent schedule and retains the unmodified IB). No doorbell is rung and nothing is staged: every
 /// failure is a typed decline of the whole token.
-#[cfg(feature = "lab")]
 fn prepare_halo(
     gpu: &mut Gpu,
     key: &DecodeStepKey,
@@ -1958,7 +1949,6 @@ pub fn run_admitted(
             images,
             grids,
         } => (queue, &*images, &*grids),
-        #[cfg(feature = "lab")]
         Transport::Halo {
             window,
             generations,
@@ -2071,7 +2061,6 @@ pub fn run_admitted(
 ///   `Readback` (`NeedsReset`).
 /// * `Quarantined`: by phase, `Handoff` / `Admission` before the publish (`Staged` / `HipJoin`), `Publish`
 ///   (`Published` / `Wait`) and `Consumer` (`Published` / `HipJoin`), all `Quarantined`.
-#[cfg(feature = "lab")]
 fn map_halo_outcome(
     outcome: HaloPmOutcome,
     p: u32,
@@ -2126,7 +2115,6 @@ fn map_halo_outcome(
 /// synchronize) here: a proven join is a retired failure (`FailedRetired`, `NeedsReset`), a failed join is
 /// unknown quiescence (`HipSync`, `Quarantined`).
 #[allow(clippy::too_many_arguments)]
-#[cfg(feature = "lab")]
 fn run_halo(
     gpu: &mut Gpu,
     state: &mut Inkling2GpuState,
@@ -3735,7 +3723,35 @@ mod tests {
         assert_eq!(d.reason, DeclineReason::NotQualifiedDevice);
     }
 
-    #[cfg(feature = "lab")]
+    /// The exact-gfx1151 Halo window-owner path is product code: `prepare_owned` hands a Halo program to
+    /// `prepare_halo` (no device-free seam reaches it, so this asserts it at compile level: the function item
+    /// and the `Transport::Halo` arm exist in a build without `lab`) and no build-conditional decline of a
+    /// Halo program is left in this file.
+    #[test]
+    fn the_halo_window_owner_path_is_product_code() {
+        let _prepare: fn(&mut Gpu, &DecodeStepKey, &KernelProgram, Admission) -> Prepared =
+            prepare_halo;
+        let _is_halo: fn(&KernelProgram) -> bool = is_halo_program;
+        let _halo_arm = |t: &Transport| matches!(t, Transport::Halo { .. });
+        let src = include_str!("railgun_decode.rs");
+        let needle = ["needs the ", "lab build"].concat();
+        let gate = [
+            "cfg(not(feature = \"lab\"))",
+            "\n        return Prepared::Declined",
+        ]
+        .concat();
+        assert_eq!(
+            src.matches(&needle).count(),
+            0,
+            "the lab-only Halo decline is gone"
+        );
+        assert_eq!(
+            src.matches(&gate).count(),
+            0,
+            "no lab-gated Halo decline is left"
+        );
+    }
+
     #[test]
     fn halo_owner_outcomes_map_to_the_controllers_rows_and_none_is_retryable() {
         use crate::gpu::DecodeHealth::{NeedsReset, Quarantined};

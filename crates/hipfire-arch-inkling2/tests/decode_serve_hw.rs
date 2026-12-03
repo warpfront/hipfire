@@ -128,9 +128,10 @@ fn init_gpu_any() -> Gpu {
     gpu
 }
 
-/// The Halo owned-route tests: exact gfx1151, unpinned `HIPFIRE_REPLAY_BACKEND`, the product default not
-/// killed, and the lab Halo opt-in (`HIPFIRE_LAB_INKLING2_OWNED_HALO=1`) ON. The opt-in is asserted so these
-/// tests can never silently run the eager route; `HIPFIRE_LAB_INKLING2_OWNED_CORPUS` names the receipt corpus.
+/// The Halo owned-route tests: exact gfx1151, unpinned `HIPFIRE_REPLAY_BACKEND`, and the product default not
+/// killed (`HIPFIRE_INKLING2_OWNED_DECODE` is not `0`: the Halo owned program is the default). The default is
+/// asserted so these tests can never silently run the eager route; `HIPFIRE_LAB_INKLING2_OWNED_CORPUS` names
+/// the receipt corpus.
 fn init_gpu_halo() -> Gpu {
     for var in [
         "HIPFIRE_REPLAY_BACKEND",
@@ -152,8 +153,8 @@ fn init_gpu_halo() -> Gpu {
         "the Halo owned route runs only on an unpinned gfx1151 load"
     );
     assert!(
-        halo_owned_on(),
-        "the Halo owned tests need HIPFIRE_LAB_INKLING2_OWNED_HALO=1 (a --features lab build)"
+        halo_owned_on(&gpu),
+        "the Halo owned tests need HIPFIRE_INKLING2_OWNED_DECODE unset (the product default)"
     );
     gpu
 }
@@ -296,17 +297,11 @@ fn r9_hook() -> bool {
     R9_HOOK.load(std::sync::atomic::Ordering::SeqCst)
 }
 
-/// The Halo lab opt-in (`HIPFIRE_LAB_INKLING2_OWNED_HALO=1`, a lab build): every load of the process is on
-/// the Halo owned program when it runs unpinned on exact gfx1151.
-fn halo_owned_on() -> bool {
-    #[cfg(feature = "lab")]
-    {
-        hipfire_arch_inkling2::decode_serve::lab_owned_halo_requested()
-    }
-    #[cfg(not(feature = "lab"))]
-    {
-        false
-    }
+/// The Halo default: every load of the process is on the Halo owned program when it runs unpinned on exact
+/// gfx1151, unless the kill switch (`HIPFIRE_INKLING2_OWNED_DECODE=0`) is set.
+fn halo_owned_on(gpu: &Gpu) -> bool {
+    hipfire_arch_inkling2::decode_serve::owned_default_policy(&gpu.arch_caps)
+        == hipfire_arch_inkling2::OwnedDecodePolicy::StrictGfx1151
 }
 
 /// The Halo owned route's frozen warm tokens of a load (zero without the lab policy).
@@ -1662,7 +1657,7 @@ fn gate3b_multi_token_logits_served_pm4() {
 
 #[cfg(feature = "lab")]
 #[test]
-#[ignore = "needs the typed-XTS artifact + exact gfx1151 + HIPFIRE_LAB_INKLING2_OWNED_HALO=1 (--features lab), HIPFIRE_REPLAY_BACKEND unset; slow CPU reference"]
+#[ignore = "needs the typed-XTS artifact + exact gfx1151 (--features lab), HIPFIRE_REPLAY_BACKEND unset; slow CPU reference"]
 fn gate3b_multi_token_logits_served_halo_owned() {
     gate3b_served_rig(false, true);
 }
@@ -1716,7 +1711,7 @@ fn served_pm4_vs_eager_1024() {
 /// steps (bucket crossings, wraps, resets), against the incumbent eager decode.
 #[cfg(feature = "lab")]
 #[test]
-#[ignore = "needs the typed-XTS artifact + exact gfx1151 + HIPFIRE_LAB_INKLING2_OWNED_HALO=1 (--features lab), HIPFIRE_REPLAY_BACKEND unset"]
+#[ignore = "needs the typed-XTS artifact + exact gfx1151 (--features lab), HIPFIRE_REPLAY_BACKEND unset"]
 fn served_halo_owned_vs_eager_clipped_2053() {
     use Expect::*;
     run_matrix_rig(
@@ -1738,7 +1733,7 @@ fn served_halo_owned_vs_eager_clipped_2053() {
 
 #[cfg(feature = "lab")]
 #[test]
-#[ignore = "needs the typed-XTS artifact + exact gfx1151 + HIPFIRE_LAB_INKLING2_OWNED_HALO=1 (--features lab), HIPFIRE_REPLAY_BACKEND unset"]
+#[ignore = "needs the typed-XTS artifact + exact gfx1151 (--features lab), HIPFIRE_REPLAY_BACKEND unset"]
 fn served_halo_owned_vs_eager_4100() {
     run_matrix_rig(
         4100,
@@ -1751,7 +1746,7 @@ fn served_halo_owned_vs_eager_4100() {
 
 #[cfg(feature = "lab")]
 #[test]
-#[ignore = "needs the typed-XTS artifact + exact gfx1151 + HIPFIRE_LAB_INKLING2_OWNED_HALO=1 (--features lab), HIPFIRE_REPLAY_BACKEND unset"]
+#[ignore = "needs the typed-XTS artifact + exact gfx1151 (--features lab), HIPFIRE_REPLAY_BACKEND unset"]
 fn served_halo_owned_vs_eager_1024() {
     run_matrix_rig(
         1024,
@@ -1936,7 +1931,7 @@ fn pm4_reload_releases_the_tape_and_starts_fresh() {
 /// first token is a frozen warm token again, its counters start at zero, and every step is bitwise eager.
 #[cfg(feature = "lab")]
 #[test]
-#[ignore = "needs the typed-XTS artifact + exact gfx1151 + HIPFIRE_LAB_INKLING2_OWNED_HALO=1 (--features lab), HIPFIRE_REPLAY_BACKEND unset"]
+#[ignore = "needs the typed-XTS artifact + exact gfx1151 (--features lab), HIPFIRE_REPLAY_BACKEND unset"]
 fn halo_owned_reload_starts_fresh() {
     let mut gpu = init_gpu_halo();
     let mut b = load(&mut gpu, 400);
@@ -1989,7 +1984,7 @@ fn halo_owned_reload_starts_fresh() {
 /// re-admits the owned route.
 #[cfg(feature = "lab")]
 #[test]
-#[ignore = "needs the typed-XTS artifact + exact gfx1151 + HIPFIRE_LAB_INKLING2_OWNED_HALO=1 (--features lab), HIPFIRE_REPLAY_BACKEND unset"]
+#[ignore = "needs the typed-XTS artifact + exact gfx1151 (--features lab), HIPFIRE_REPLAY_BACKEND unset"]
 fn halo_owned_ineligible_rows_and_kill_switch_stay_eager() {
     let mut gpu = init_gpu_halo();
     let mut b = load(&mut gpu, 400);

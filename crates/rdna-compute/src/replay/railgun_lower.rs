@@ -388,9 +388,8 @@ pub(crate) fn guard_plan(
     railgun::planguard::check_plan_floor(program, plan, &table)
 }
 
-/// [`guard_plan`] against an explicit floor table (the lab Halo lowering,
+/// [`guard_plan`] against an explicit floor table (the Halo lowering,
 /// whose gfx1151 variants carry their own table).
-#[cfg(feature = "lab")]
 pub(crate) fn guard_plan_with(
     program: &rk::KernelProgram,
     plan: &rp::Pm4Plan,
@@ -413,16 +412,14 @@ pub(crate) struct OwnedWindowLowering {
     /// The stream's PM4 architecture: decides the dispatch packet's native
     /// dimension unit (gfx12 work-items, gfx11 workgroups).
     architecture: Pm4Architecture,
-    /// Lab: the gfx11 command dwords with every node's kernarg address
+    /// The gfx11 command dwords with every node's kernarg address
     /// replaced by its owner (`0xca00_0000 | node`, `0xca`), so two lowerings
-    /// of one program compare by IB bytes.
-    #[cfg(feature = "lab")]
+    /// of one program compare by IB bytes (computed for the Halo lowering and lab builds only; empty
+    /// otherwise).
     normalized: Vec<u32>,
     /// Cold evidence of a Halo lowering; its presence also fixes the images.
-    #[cfg(feature = "lab")]
     halo: Option<halo_pm::HaloPmEvidence>,
     /// The fixed Halo images were published by the first submit.
-    #[cfg(feature = "lab")]
     halo_published: bool,
 }
 
@@ -472,7 +469,6 @@ fn lower_owned(
             kernels.len()
         ));
     }
-    #[cfg(feature = "lab")]
     if matches!(mode, LowerMode::Halo(_))
         && (architecture != Pm4Architecture::Gfx11 || wrap != IbWrap::Unmodified)
     {
@@ -480,7 +476,6 @@ fn lower_owned(
     }
     let words = program.authored_words();
     let mut buffers: Vec<Option<KernargBuffer>> = (0..nodes).map(|_| None).collect();
-    #[cfg(feature = "lab")]
     let mut halo_nodes: Vec<Option<halo_pm::HaloNodeExpect>> = (0..nodes).map(|_| None).collect();
     let commands = emit_segment(
         plan,
@@ -508,7 +503,6 @@ fn lower_owned(
             device
                 .validate_geometry(geometry)
                 .map_err(|e| format!("{}: {e}", node.symbol))?;
-            #[cfg(feature = "lab")]
             if matches!(mode, LowerMode::Halo(_)) {
                 halo_nodes[i] = Some(halo_pm::HaloNodeExpect::new(
                     node,
@@ -532,7 +526,6 @@ fn lower_owned(
             commands.architecture()
         ));
     }
-    #[cfg(feature = "lab")]
     let mut halo_check: Option<(Vec<halo_pm::HaloNodeExpect>, halo_pm::HaloCensus)> = None;
     match architecture {
         Pm4Architecture::Gfx12 => {
@@ -550,7 +543,6 @@ fn lower_owned(
                         format!("owned gfx1100 command stream refused: {reason}")
                     })?;
                 }
-                #[cfg(feature = "lab")]
                 LowerMode::Halo(variant) => {
                     let checked = halo_nodes
                         .iter()
@@ -579,8 +571,7 @@ fn lower_owned(
     // but SET_SH_REG verbatim, each DISPATCH_DIRECT preceded by the full SH
     // state it executes under (register, value pairs in register order), with
     // each kernarg address pair in COMPUTE_USER_DATA replaced by its owner node.
-    #[cfg(feature = "lab")]
-    let normalized = {
+    let normalized = if cfg!(feature = "lab") || matches!(mode, LowerMode::Halo(_)) {
         const SET_SH_REG: u32 = 0x76;
         const DISPATCH_DIRECT: u32 = 0x15;
         const COMPUTE_USER_DATA_0: u32 = 0x240;
@@ -637,10 +628,11 @@ fn lower_owned(
             cursor = next;
         }
         d
+    } else {
+        // Only the Halo census and the lab parity reads need the normalized IB.
+        Vec::new()
     };
-    #[cfg_attr(not(feature = "lab"), allow(unused_mut))]
     let mut graph = wrap.create(&commands, device, graph_pool)?;
-    #[cfg(feature = "lab")]
     let halo = match halo_check {
         Some((checked, census)) => {
             halo_pm::verify_retained_ib(&mut graph, &checked)?;
@@ -673,29 +665,24 @@ fn lower_owned(
         publish,
         command_dwords,
         architecture,
-        #[cfg(feature = "lab")]
         normalized,
-        #[cfg(feature = "lab")]
         halo,
-        #[cfg(feature = "lab")]
         halo_published: false,
     })
 }
 
 /// Which owned-lowering stream gate and command-buffer encoding a context
-/// uses. The Halo mode exists in lab builds only.
+/// uses. The Halo mode is the exact-gfx1151 owned route's.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum LowerMode {
     Existing,
-    #[cfg(feature = "lab")]
     Halo(HaloVariant),
 }
 
-/// Lab only: which Halo lowering. `Strict` is the product-candidate
+/// Which Halo lowering. `Strict` is the product
 /// `WaitIdle + System` boundary plan. `InterNodeKill` lowers every internal
 /// boundary with the inter-node same-agent acquire: never admitted, never
 /// reported as a result, kill-sizing only.
-#[cfg(feature = "lab")]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum HaloVariant {
     Strict,
@@ -711,7 +698,6 @@ pub(crate) enum IbWrap {
     Existing,
     /// `SingleQueuePm4Ib::create_gfx11` on the checked bytes: the submitted IB
     /// is exactly the validated stream.
-    #[cfg(feature = "lab")]
     Unmodified,
 }
 
@@ -724,7 +710,6 @@ impl IbWrap {
     ) -> Result<SingleQueuePm4Ib, String> {
         match self {
             IbWrap::Existing => commands.create_graph(device, pool, None, false),
-            #[cfg(feature = "lab")]
             IbWrap::Unmodified => match commands {
                 Pm4Commands::Legacy {
                     architecture: Pm4Architecture::Gfx11,
@@ -749,9 +734,8 @@ pub(crate) enum DeviceSelect {
     /// ordinals are not a device identity.
     Pci(PciBusId),
     /// The one ROCr GPU agent named exactly `gfx1151` at this full normalized
-    /// BDF (lab builds; produced only by [`LoweringContext::new_halo_pm`],
+    /// BDF (produced only by [`LoweringContext::new_halo_pm`],
     /// never by the ordinal/PCI paths, never an ordinal fallback).
-    #[cfg(feature = "lab")]
     HaloPm(PciBusId),
 }
 
@@ -760,7 +744,6 @@ impl DeviceSelect {
     pub(crate) fn ib_wrap(self) -> IbWrap {
         match self {
             DeviceSelect::Ordinal(_) | DeviceSelect::Pci(_) => IbWrap::Existing,
-            #[cfg(feature = "lab")]
             DeviceSelect::HaloPm(_) => IbWrap::Unmodified,
         }
     }
@@ -795,7 +778,7 @@ pub(crate) struct LoweringContext {
 /// Why an owned lowering refuses the ROCr device named `name` on PM4
 /// architecture `architecture` and selector `select`, or `None` when it is a
 /// certified target: any gfx12 device by ordinal or PCI address, EXACT
-/// `gfx1100` identified by PCI address, and (lab builds) EXACT `gfx1151`
+/// `gfx1100` identified by PCI address, and EXACT `gfx1151`
 /// through [`DeviceSelect::HaloPm`] only. Every other gfx11 part and gfx10
 /// are refused.
 fn device_refusal(
@@ -803,7 +786,6 @@ fn device_refusal(
     name: &str,
     select: DeviceSelect,
 ) -> Option<String> {
-    #[cfg(feature = "lab")]
     if let DeviceSelect::HaloPm(_) = select {
         return if architecture == Pm4Architecture::Gfx11
             && crate::owned_subst::OwnedArch::from_name(name)
@@ -825,7 +807,6 @@ fn device_refusal(
                 "an owned gfx1100 window needs the device's PCI identity; ordinal {ordinal} \
                  does not identify a card on a multi-GPU host"
             )),
-            #[cfg(feature = "lab")]
             DeviceSelect::HaloPm(_) => unreachable!("handled above"),
         },
         Pm4Architecture::Gfx11 => Some(format!(
@@ -877,7 +858,6 @@ impl LoweringContext {
                 .select_gpu(GpuSelector::Ordinal(ordinal))
                 .map_err(|error| error.to_string())?,
             DeviceSelect::Pci(pci) => unique_gpu_at(&runtime, pci)?,
-            #[cfg(feature = "lab")]
             DeviceSelect::HaloPm(pci) => unique_gpu_at(&runtime, pci)?,
         };
         let architecture = Pm4Architecture::from_device(&device)?;
@@ -901,7 +881,6 @@ impl LoweringContext {
                 )
             };
         let register_policy = match select {
-            #[cfg(feature = "lab")]
             DeviceSelect::HaloPm(_) => halo_pm::halo_register_policy()?,
             _ => Pm4RegisterPolicy::from_config(),
         };
@@ -926,7 +905,6 @@ impl LoweringContext {
 
     /// The Halo context of the HIP device whose full normalized BDF is `pci`:
     /// the sole producer of [`DeviceSelect::HaloPm`].
-    #[cfg(feature = "lab")]
     pub(crate) fn new_halo_pm(pci: PciBusId) -> Result<Self, String> {
         Self::new(DeviceSelect::HaloPm(pci))
     }
@@ -955,7 +933,6 @@ impl LoweringContext {
     /// the shared loop, checks the dwords against an independent schedule and
     /// retains the UNMODIFIED checked IB. Returns the lowering with its cold
     /// evidence. Nothing is submitted.
-    #[cfg(feature = "lab")]
     pub(crate) fn lower_halo_pm(
         &mut self,
         program: &rk::KernelProgram,
@@ -995,7 +972,6 @@ impl LoweringContext {
         artifacts: &[RecordedArtifact],
         mode: LowerMode,
     ) -> Result<(OwnedWindowLowering, LowerTiming), String> {
-        #[cfg(feature = "lab")]
         if matches!(self.select, DeviceSelect::HaloPm(_)) != matches!(mode, LowerMode::Halo(_)) {
             return Err(
                 "a Halo context lowers only through lower_halo_pm, and only a Halo context may"
@@ -1014,15 +990,12 @@ impl LoweringContext {
         // The caller's plan is not trusted: re-derive the least boundary set
         // the program's effects need and refuse a weaker plan before any
         // code object is loaded or kernarg buffer allocated.
-        #[cfg(feature = "lab")]
         if let LowerMode::Halo(variant) = mode {
             guard_plan_with(program, plan, &halo_pm::floor_table(variant))
                 .map_err(|error| error.to_string())?;
         } else {
             guard_plan(program, plan).map_err(|error| error.to_string())?;
         }
-        #[cfg(not(feature = "lab"))]
-        guard_plan(program, plan).map_err(|error| error.to_string())?;
         // Exact-device identity (gfx1100): the program must have been authored
         // for the very architecture of the device this context lowers for.
         if self.architecture == Pm4Architecture::Gfx11 && program.arch != self.device.name() {
@@ -1058,7 +1031,6 @@ impl LoweringContext {
             self.resource_limits_policy,
         );
         let new_commands = || {
-            #[cfg(feature = "lab")]
             if matches!(mode, LowerMode::Halo(_)) {
                 return halo_pm::halo_new_commands();
             }
@@ -1127,7 +1099,6 @@ impl OwnedWindowLowering {
     /// `KernelProgram::encode_kernarg_into` image). Only valid while the
     /// queue is quiescent.
     pub(crate) fn write_kernarg(&mut self, node: usize, image: &[u8]) -> Result<(), String> {
-        #[cfg(feature = "lab")]
         if self.halo.is_some() {
             return Err("a gfx1151 Halo lowering has fixed images; no kernarg write".to_owned());
         }
@@ -1144,7 +1115,6 @@ impl OwnedWindowLowering {
     /// `DISPATCH_DIRECT` counts workgroups and takes the grid as is. Only
     /// valid while the queue is quiescent.
     pub(crate) fn patch_grid(&mut self, node: usize, grid: [u32; 3]) -> Result<(), String> {
-        #[cfg(feature = "lab")]
         if self.halo.is_some() {
             return Err("a gfx1151 Halo lowering has fixed images; no grid patch".to_owned());
         }
@@ -1383,7 +1353,6 @@ impl OwnedWindowLowering {
     }
 }
 
-#[cfg(feature = "lab")]
 impl OwnedWindowLowering {
     /// Cold evidence of a Halo lowering (`None` for every other lowering).
     pub(crate) fn halo_evidence(&self) -> Option<&halo_pm::HaloPmEvidence> {
@@ -1413,11 +1382,10 @@ impl OwnedWindowLowering {
     }
 }
 
-/// Exact-gfx1151 (Strix Halo) PeaceMaker-twin lowering (I2 ticket B). Lab
-/// builds only: nothing here is reachable from a product build. The Halo
+/// Exact-gfx1151 (Strix Halo) PeaceMaker-twin lowering (I2 ticket B). Product
+/// code: the Halo owned decode route lowers through it. The Halo
 /// stream is checked dword by dword against a schedule computed here from the
 /// nodes' effects, never against the plan the emitter followed.
-#[cfg(feature = "lab")]
 pub(super) mod halo_pm {
     use super::*;
     use crate::replay::gfx11_cwsr_priv;
