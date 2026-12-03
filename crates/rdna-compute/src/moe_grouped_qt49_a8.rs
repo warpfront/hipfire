@@ -28,9 +28,7 @@
 
 use crate::dispatch::{Gpu, GpuTensor};
 use crate::gemm::moe_expert_table_len;
-use crate::moe_grouped_qt44_iu4::{
-    a8_supported, a8_xlds_admits, expert_m1 as qt44_m1, A8_XLDS_BLOCK, A8_XLDS_LDS,
-};
+use crate::moe_grouped_qt44_iu4::{a8_supported, a8_xlds_admits, A8_XLDS_BLOCK, A8_XLDS_LDS};
 use hip_bridge::HipResult;
 use std::ffi::c_void;
 
@@ -212,10 +210,12 @@ pub fn symbol_a8_gfx11(nt: usize, rf: usize) -> Option<&'static str> {
 }
 
 /// EXPERT-M1 qt49 twin `moe_grouped_qt49_a8_sym_m1.hip`: the one-row decode gate/up entry over qt49 experts. Binds
-/// under exactly the qt44 M1 predicate (`expert_m1::product_binds(arch_binds(..), attested, shape)`, so the same
-/// `Gpu::note_experts_symmetric` attestation, the same exact-arch / owned-scope gate on gfx1151) for the one
-/// registered tuple `(M, K, m_total, x_src_rows, x_row_div) = (2304, 2304, 128, 8, 1)`; K = 1280 (down) never binds
-/// (down stays qt44). Every other launch runs the grouped `(nt, rf)` entry.
+/// on exact gfx1100, gfx1201 and gfx1151 ([`arch_binds`](expert_m1_qt49::arch_binds): on gfx1151 as well outside
+/// an owned-decode scope, i.e. on the eager product decode, unlike the qt44 twin, whose gfx1151 bind stays
+/// owned-scope only) when the load attested `experts_symmetric` (`Gpu::note_experts_symmetric`, the qt44
+/// predicate's `product_binds`), for the one registered tuple
+/// `(M, K, m_total, x_src_rows, x_row_div) = (2304, 2304, 128, 8, 1)`; K = 1280 (down) never binds (down stays
+/// qt44). Every other launch runs the grouped `(nt, rf)` entry.
 pub mod expert_m1_qt49 {
     use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -250,8 +250,16 @@ pub mod expert_m1_qt49 {
         k == 2304 && crate::moe_grouped_qt44_iu4::expert_m1::bound_shape(t)
     }
 
-    /// Whether the selector binds the twin: the qt44 predicate (`exact_arch`: [`crate::moe_grouped_qt44_iu4`]'s
-    /// `arch_binds`; `attested`: the load's `experts_symmetric`) and the gate/up tuple.
+    /// Arch gate of the selector: exact gfx1100, gfx1201 and gfx1151, inside an owned scope as outside it. gfx1151
+    /// differs from the qt44 twin ([`crate::moe_grouped_qt44_iu4`]'s `expert_m1::arch_binds`, owned scope only):
+    /// the eager product decode there launches the one-row twin for qt49 gate/up instead of the grouped gfx11
+    /// `nt4r1` entry (which expands the 3-bit codes over 16x padded rows). Every other arch: never.
+    pub(crate) fn arch_binds(caps: &crate::arch_caps::ArchCaps) -> bool {
+        caps.is_gfx1100() || caps.is_gfx1201() || caps.is_gfx1151()
+    }
+
+    /// Whether the selector binds the twin: [`arch_binds`] passed (`exact_arch`), the load attested
+    /// `experts_symmetric` (`attested`), the gate/up tuple, and the qt44 test hook not forcing M1 off.
     pub(crate) fn binds(
         exact_arch: bool,
         attested: bool,
@@ -330,10 +338,7 @@ impl Gpu {
         }
         let shape = (m, k, m_total, x_src_rows, x_row_div);
         let m1_bound = expert_m1_qt49::binds(
-            qt44_m1::arch_binds(
-                &self.arch_caps,
-                crate::owned_subst::active(crate::owned_subst::Subst::Experts),
-            ),
+            expert_m1_qt49::arch_binds(&self.arch_caps),
             self.expert_m1_attested == Some(true),
             shape,
         );
@@ -426,6 +431,7 @@ impl Gpu {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::moe_grouped_qt44_iu4::expert_m1 as qt44_m1;
     use crate::moe_grouped_qt44_iu4::{
         select_entry_a8, select_entry_a8_gfx11, symbol_a8 as symbol_a8_qt44,
         symbol_a8_gfx11 as symbol_a8_gfx11_qt44, A8_ENTRIES as QT44_A8_ENTRIES,
@@ -516,36 +522,37 @@ mod tests {
         assert!(!expert_m1_qt49::SRC.contains("M1_ENTRY(down"));
     }
 
-    /// The qt49 selector is the qt44 M1 predicate narrowed to gate/up (down stays qt44).
+    /// The qt49 selector has its own arch gate (exact gfx1100 / gfx1201 / gfx1151, owned scope or not); the qt44
+    /// twin's gfx1151 bind stays owned-scope only.
     #[test]
-    fn m1_binds_exactly_where_the_qt44_twin_binds_for_gate_up() {
+    fn m1_qt49_binds_on_exact_gfx1100_gfx1201_gfx1151_with_or_without_an_owned_scope() {
         use crate::arch_caps::ArchCaps;
         use crate::feature_flags::FeatureFlags;
         use std::sync::Arc;
         let caps = |a: &str| ArchCaps::new(a, Arc::new(FeatureFlags::for_test(a)));
         let gu = (2304, 2304, 128, 8, 1);
-        for (arch, outside, inside) in [
-            ("gfx1100", true, true),
-            ("gfx1201", true, true),
-            ("gfx1151", false, true),
-            ("gfx1150", false, false),
-            ("gfx1200", false, false),
-            ("gfx942", false, false),
+        for (arch, qt49, qt44_outside, qt44_inside) in [
+            ("gfx1100", true, true, true),
+            ("gfx1201", true, true, true),
+            ("gfx1151", true, false, true),
+            ("gfx1150", false, false, false),
+            ("gfx1200", false, false, false),
+            ("gfx942", false, false, false),
         ] {
-            for (owned, want) in [(false, outside), (true, inside)] {
-                let g = qt44_m1::arch_binds(&caps(arch), owned);
-                assert_eq!(
-                    expert_m1_qt49::binds(g, true, gu),
-                    want,
-                    "{arch} owned={owned}"
-                );
-                assert_eq!(
-                    expert_m1_qt49::binds(g, true, gu),
-                    qt44_m1::product_binds(g, true, gu)
-                );
-            }
+            let c = caps(arch);
+            let g = expert_m1_qt49::arch_binds(&c);
+            assert_eq!(g, qt49, "{arch}");
+            assert_eq!(expert_m1_qt49::binds(g, true, gu), qt49, "{arch}");
+            // the qt44 gate is unchanged
+            assert_eq!(
+                qt44_m1::arch_binds(&c, false),
+                qt44_outside,
+                "{arch} outside"
+            );
+            assert_eq!(qt44_m1::arch_binds(&c, true), qt44_inside, "{arch} inside");
         }
-        let g = qt44_m1::arch_binds(&caps("gfx1100"), false);
+        assert!(!expert_m1_qt49::binds(false, true, gu), "arch gate");
+        let g = expert_m1_qt49::arch_binds(&caps("gfx1151"));
         assert!(expert_m1_qt49::binds(g, true, gu));
         assert!(!expert_m1_qt49::binds(g, false, gu), "unattested");
         assert!(

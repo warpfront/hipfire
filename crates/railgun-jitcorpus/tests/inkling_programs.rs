@@ -815,15 +815,12 @@ const QT49_GU: (&str, &str) = (
     "moe_grouped_qt49_a8_sym_m1",
 );
 const NT4R1_QT44: &str = "moe_grouped_qt44_a8_sym_gfx11_nt4r1";
-const NT4R1_QT49: (&str, &str) = (
-    "moe_grouped_qt49_a8_sym_gfx11_nt4r1",
-    "moe_grouped_qt49_a8_sym_gfx11",
-);
 
 /// Each gu49 program is its qt44 program with exactly the gate/up expert node swapped for the qt49 twin, at the
 /// same position and with the same launch count: every other node, count and the launch order is unchanged, so
-/// the per-step launch total is the qt44 program's. The stock Halo body swaps its grouped gate/up entry (48 of
-/// its 96 expert launches) and keeps the qt44 entry for down.
+/// the per-step launch total is the qt44 program's. The stock Halo body splits its grouped qt44 entry (48 of its
+/// 96 expert launches stay the down launches) and adds the qt49 one-row twin for gate/up (the qt44 twin binds on
+/// gfx1151 only inside the owned scope, the qt49 twin outside it too).
 #[test]
 fn the_gu49_programs_are_the_qt44_programs_with_the_gate_up_node_swapped() {
     for (id, base_id, arch) in GU49_PROGRAMS {
@@ -844,10 +841,7 @@ fn the_gu49_programs_are_the_qt44_programs_with_the_gate_up_node_swapped() {
                 "{base_id}: gate/up and down share the entry"
             );
             want[at].2 = 48;
-            want.insert(
-                at + 1,
-                (NT4R1_QT49.0.to_owned(), NT4R1_QT49.1.to_owned(), 48),
-            );
+            want.insert(at + 1, (QT49_GU.0.to_owned(), QT49_GU.1.to_owned(), 48));
         } else {
             assert_eq!(want[at].2, 48, "{base_id}");
             want[at] = (QT49_GU.0.to_owned(), QT49_GU.1.to_owned(), 48);
@@ -883,17 +877,13 @@ fn the_qt44_programs_name_no_qt49_object() {
 
 /// The modules of each gu49 program the `arch` registry does not list: the qt49 M1 module is registered on
 /// every owned arch beside the qt44 one (gfx1100 / gfx1151 body block, gfx1201 owned block), so the gu49 programs
-/// keep exactly their qt44 programs' gaps (the incumbent modules the owned programs replace); the stock gfx1151
-/// body's grouped qt49 entry module is the one added gap.
+/// keep exactly their qt44 programs' gaps (the incumbent modules the owned programs replace).
 #[test]
-fn the_registry_gap_of_each_gu49_program_is_its_qt44_programs_plus_the_halo_grouped_entry() {
+fn the_registry_gap_of_each_gu49_program_is_its_qt44_programs() {
     railgun_jitcorpus::install_product_defaults().unwrap();
     let mut wrong = Vec::new();
     for (id, base_id, arch) in GU49_PROGRAMS {
-        let mut want = unregistered(owned_program(base_id), arch);
-        if id == "inkling2-ar-decode-gu49-gfx1151" {
-            want.insert("moe_grouped_qt49_a8_sym_gfx11".to_owned());
-        }
+        let want = unregistered(owned_program(base_id), arch);
         let got = unregistered(owned_program(id), arch);
         if got != want {
             wrong.push(format!("{id}: unregistered {got:?}, expected {want:?}"));

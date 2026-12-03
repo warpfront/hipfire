@@ -880,15 +880,17 @@ fn qt49_native_is_bitwise_equal_to_the_qt44_emulation_and_the_cpu_reference() {
             q49::expert_m1_qt49::bound_count(),
             q44::expert_m1::bound_counts()[0],
         );
-        // M1 binds on the decode tuple on exact gfx1100 / gfx1201 (attested), never on gfx1151 outside an owned scope
-        let want_bound = u64::from(c.name == "decode" && arch != "gfx1151");
+        // The qt49 M1 binds on the decode tuple on exact gfx1100 / gfx1201 / gfx1151 (attested); the qt44 M1 only on
+        // gfx1100 / gfx1201 (on gfx1151 it binds inside an owned scope only)
+        let want_bound49 = u64::from(c.name == "decode");
+        let want_bound44 = u64::from(c.name == "decode" && arch != "gfx1151");
         println!(
             "API {} nt{nt}r{rf} words={} qt49_vs_qt44={} qt49_m1_bound={} qt44_m1_bound={}",
             c.name, n, d, b49, b44
         );
         assert_eq!(d, 0, "API {}: {}", c.name, first_diff(&a, &b, s.m));
-        assert_eq!(b49, want_bound, "qt49 M1 bound count {}", c.name);
-        assert_eq!(b44, want_bound, "qt44 M1 bound count {}", c.name);
+        assert_eq!(b49, want_bound49, "qt49 M1 bound count {}", c.name);
+        assert_eq!(b44, want_bound44, "qt44 M1 bound count {}", c.name);
         tally.entries += 1;
         tally.words += n;
         gpu.free_tensor(y49).unwrap();

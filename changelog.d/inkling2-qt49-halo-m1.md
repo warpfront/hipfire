@@ -1,0 +1,3 @@
+### Inkling-2-Mini: the qt49 (3-bit) routed gate/up decode on gfx1151 runs the one-row expert kernel
+
+- **On exact gfx1151 the eager decode of an Inkling-2-Mini artifact with native qt49 (MQ3G256V2) routed gate/up now launches the certified one-row `moe_grouped_qt49_a8_sym_m1_gu` kernel, outside an owned-decode scope as well.** The qt49 one-row twin has its own arch gate (exact gfx1100, gfx1201 and gfx1151) instead of reusing the qt44 twin's, which binds on gfx1151 only inside an owned scope; the qt44 gate is unchanged. The output is bitwise identical to the grouped entry it replaces (same contract and tests as on the other arches). The frozen stock Halo decode body list `inkling2-ar-decode-gu49-gfx1151` names the qt49 one-row object for gate/up.

@@ -3,8 +3,8 @@
 // hipfire — see LICENSE and NOTICE in the project root.
 
 //! Offline (no GPU) certification gate of the native qt49 (MQ3G256V2) EXPERT-M1 gate/up one-row expert object
-//! `moe_grouped_qt49_a8_sym_m1_gu` on the three exact arches the owned / Redline decode routes bind it on:
-//! gfx1100 (7900 XTX), gfx1201 (R9700) and gfx1151 (Halo, owned-scope bind only). It is the qt49 twin of
+//! `moe_grouped_qt49_a8_sym_m1_gu` on the three exact arches the eager / owned / Redline decode routes bind it on:
+//! gfx1100 (7900 XTX), gfx1201 (R9700) and gfx1151 (Halo, eager product decode and owned scope). It is the qt49 twin of
 //! `inkling2_expert_m1_halo_cert.rs`: the runtime `KernelCompiler` builds the exact module source the bind loads
 //! ([`rdna_compute::moe_grouped_qt49_a8::expert_m1_qt49`]), the radiowave sidecar is attached, and
 //! `railgun-cert certify` must report the entry Conditional with exactly the qt44 M1 entries' sealed expert

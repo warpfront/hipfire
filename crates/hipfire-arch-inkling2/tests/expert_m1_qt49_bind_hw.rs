@@ -2,12 +2,15 @@
 // Copyright (c) 2026 Kaden Schutt
 // hipfire — see LICENSE and NOTICE in the project root.
 
-//! Native qt49 (MQ3G256V2) EXPERT-M1 gate/up product bind and launch census (exact gfx1100 and gfx1201), the
-//! qt49 twin of `expert_m1_bind_hw`: on a 3-bit-GU artifact (qt49 routed gate/up, qt44 down) the one-row gate/up
-//! twin `moe_grouped_qt49_a8_sym_m1_gu` must be selected for EVERY gate/up launch of a decode step (48 per
-//! step: 24 layers x 2 visits) and the qt44 one-row down twin `moe_grouped_qt44_a8_sym_m1_down` for every down
-//! launch (48), with no launch of the qt44 gate/up twin, of any grouped `(nt, rf)` incumbent entry, or of any
-//! other qt44 / qt49 expert kernel. Two proofs per step:
+//! Native qt49 (MQ3G256V2) EXPERT-M1 gate/up product bind and launch census (exact gfx1100, gfx1201 and
+//! gfx1151), the qt49 twin of `expert_m1_bind_hw`: on a 3-bit-GU artifact (qt49 routed gate/up, qt44 down) the
+//! one-row gate/up twin `moe_grouped_qt49_a8_sym_m1_gu` must be selected for EVERY gate/up launch of a decode
+//! step (48 per step: 24 layers x 2 visits), outside an owned-decode scope as well. On gfx1100 / gfx1201 the
+//! qt44 one-row down twin `moe_grouped_qt44_a8_sym_m1_down` binds every down launch (48), with no launch of the
+//! qt44 gate/up twin, of any grouped `(nt, rf)` incumbent entry, or of any other qt44 / qt49 expert kernel. On
+//! gfx1151 the qt44 twin binds only inside an owned scope, so the 48 down launches (and the gate/up launches of
+//! any non-qt49 layer) run the grouped `moe_grouped_qt44_a8_sym_gfx11_nt4r1` entry and no qt44 twin is bound.
+//! Two proofs per step:
 //!
 //! * the selectors' counters (`expert_m1_qt49::bound_count`, `expert_m1::bound_counts`) over ctx128 / ctx2048 on
 //!   both eager bodies (`forward_decode_gpu`, the stock body, and `forward_decode_frozen`, the body the Redline
@@ -49,6 +52,7 @@ const PER_STEP: u64 = 48;
 const QT49_GU: &str = "moe_grouped_qt49_a8_sym_m1_gu";
 const QT44_GU: &str = "moe_grouped_qt44_a8_sym_m1_gu";
 const QT44_DOWN: &str = "moe_grouped_qt44_a8_sym_m1_down";
+const QT44_NT4R1: &str = "moe_grouped_qt44_a8_sym_gfx11_nt4r1";
 
 /// Visits of one step whose layer's gate_up experts are qt49.
 fn qt49_visits(b: &Inkling2Bundle) -> u64 {
@@ -83,16 +87,18 @@ fn digest_line(body: &str, ctx: usize, step: usize, logits: &[f32]) {
 }
 
 #[test]
-#[ignore = "needs the 3-bit-GU artifact (native qt49 gate/up) on a gfx1100 or gfx1201 card"]
+#[ignore = "needs the 3-bit-GU artifact (native qt49 gate/up) on a gfx1100, gfx1201 or gfx1151 card"]
 fn qt49_gate_up_binds_the_native_one_row_twin_and_down_stays_qt44() {
     let mut gpu = Gpu::init().expect("gpu");
-    if !(gpu.arch_caps.is_gfx1100() || gpu.arch_caps.is_gfx1201()) {
+    if !(gpu.arch_caps.is_gfx1100() || gpu.arch_caps.is_gfx1201() || gpu.arch_caps.is_gfx1151()) {
         eprintln!(
-            "expert_m1_qt49_bind_hw: {} is not exact gfx1100 / gfx1201, skipped (gfx1151 binds only inside an owned scope)",
+            "expert_m1_qt49_bind_hw: {} is not exact gfx1100 / gfx1201 / gfx1151, skipped",
             gpu.arch
         );
         return;
     }
+    // The qt44 one-row twin binds on gfx1100 / gfx1201 only; outside an owned scope gfx1151 runs `nt4r1`.
+    let qt44_twin = !gpu.arch_caps.is_gfx1151();
     let max_seq = 2112;
     let mut b = load(&mut gpu, max_seq);
     let cap = b
@@ -138,13 +144,22 @@ fn qt49_gate_up_binds_the_native_one_row_twin_and_down_stays_qt44() {
                 );
                 assert_eq!(
                     expert_m1::bound_counts(),
-                    [PER_STEP - want49, PER_STEP],
-                    "{name} body, ctx {ctx}, step {i}: qt44 gate/up (non-qt49 layers) and every down bind the qt44 one-row twins"
+                    if qt44_twin {
+                        [PER_STEP - want49, PER_STEP]
+                    } else {
+                        [0, 0]
+                    },
+                    "{name} body, ctx {ctx}, step {i}: qt44 gate/up (non-qt49 layers) and every down bind the qt44 one-row twins (gfx1151: none)"
                 );
             }
             eprintln!(
-                "expert_m1_qt49_bind_hw: {name} ctx{ctx}: {steps} steps x (qt49 gu {want49}, qt44 gu {}, qt44 down {PER_STEP}) bound, 0 fallbacks",
-                PER_STEP - want49
+                "expert_m1_qt49_bind_hw: {name} ctx{ctx}: {steps} steps x (qt49 gu {want49}, qt44 gu {}, qt44 down {PER_STEP}) {}",
+                PER_STEP - want49,
+                if qt44_twin {
+                    "bound, 0 fallbacks"
+                } else {
+                    "(qt44 on nt4r1, qt49 gu bound)"
+                }
             );
         }
     }
@@ -180,24 +195,42 @@ fn qt49_gate_up_binds_the_native_one_row_twin_and_down_stays_qt44() {
         want49,
         "qt49 gate/up launches per step"
     );
-    assert_eq!(
-        names.get(QT44_GU).copied().unwrap_or(0) as u64,
-        PER_STEP - want49,
-        "qt44 gate/up launches per step"
-    );
-    assert_eq!(
-        names.get(QT44_DOWN),
-        Some(&(PER_STEP as usize)),
-        "down stays qt44"
-    );
+    if qt44_twin {
+        assert_eq!(
+            names.get(QT44_GU).copied().unwrap_or(0) as u64,
+            PER_STEP - want49,
+            "qt44 gate/up launches per step"
+        );
+        assert_eq!(
+            names.get(QT44_DOWN),
+            Some(&(PER_STEP as usize)),
+            "down stays qt44"
+        );
+    } else {
+        assert_eq!(
+            names.get(QT44_GU),
+            None,
+            "no qt44 twin outside an owned scope"
+        );
+        assert_eq!(
+            names.get(QT44_DOWN),
+            None,
+            "no qt44 twin outside an owned scope"
+        );
+        assert_eq!(
+            names.get(QT44_NT4R1).copied().unwrap_or(0) as u64,
+            PER_STEP - want49 + PER_STEP,
+            "qt44 gate/up (non-qt49 layers) and down launches per step on the grouped entry"
+        );
+    }
     let experts: Vec<&&str> = names
         .keys()
         .filter(|k| k.starts_with("moe_grouped_qt4"))
         .collect();
     for k in &experts {
         assert!(
-            [QT49_GU, QT44_GU, QT44_DOWN].contains(*k),
-            "unexpected expert symbol {k}: every expert launch is a one-row M1 twin"
+            [QT49_GU, QT44_GU, QT44_DOWN].contains(*k) || (!qt44_twin && **k == QT44_NT4R1),
+            "unexpected expert symbol {k}: every qt49 gate/up launch is the one-row M1 twin (qt44 launches the twin, or on gfx1151 nt4r1)"
         );
     }
 }
