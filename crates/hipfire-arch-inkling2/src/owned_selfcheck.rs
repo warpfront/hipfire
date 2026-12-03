@@ -38,6 +38,17 @@
 //! The steps run on the bucket's own program, so they stop at the bucket's last position: `K_STEPS` or the
 //! positions left in the bucket, whichever is less. A check that ran fewer than [`K_STEPS`] steps can still
 //! veto, but records no `clean` memo (the next load checks again).
+//!
+//! # What it cannot see
+//!
+//! The check cannot see a failed scalar-cache (K$) invalidate. The strict `UnreceiptedSystem` plan carries the
+//! same GCR bit 7 (the scalar-cache invalidate) in its acquires as the admitted plan does, so on a part where
+//! that bit does not invalidate, both plans read the same stale scalar data and agree bit for bit: an agreeing
+//! check says nothing about K$. That class is covered statically, by the pinned-boundary-bytes condition (the
+//! admitted plan's boundary dwords are the pinned ones), and the only on-card falsifier of it is the sentinel's
+//! `raw_smem` row (`hipfire qualify --g4`). What the check does find is a difference between the two plans: a
+//! relaxed boundary that lacks something the strict one has (its wait, or the part of its acquire the relaxed
+//! rung drops) and that the 32 steps happen to expose.
 
 use std::cell::Cell;
 use std::mem::ManuallyDrop;
