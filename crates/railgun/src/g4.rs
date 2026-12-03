@@ -4867,9 +4867,9 @@ mod tests {
     }
 
     #[test]
-    fn gfx1100_refuses_under_parity_until_a_served_tape_is_censused_and_the_pins_are_what_the_census_says(
-    ) {
-        // The XTX: every other leg passes (the pinned gfx1100 host is its own class), the census refuses.
+    fn gfx1100_fused_refuses_under_parity_and_the_split_pins_are_what_the_census_says() {
+        // The XTX, the lab-only fused program: every other leg passes (the pinned gfx1100 host is its own
+        // class), the census (no fused capture) refuses.
         let p = parity_program("gfx1100", &SYMS);
         let host = pinned_gfx1100().unwrap().probed;
         let join = join_for(&host);
@@ -4890,20 +4890,24 @@ mod tests {
                 .contains("no parity census digest is pinned for gfx1100"),
             "{r}"
         );
+        // The fused gfx1100 cells (lab-only program) stay EMPTY with no Redline census.
         for c in crate::parity::PINNED_CENSUS
             .iter()
-            .filter(|c| c.arch == "gfx1100")
+            .filter(|c| c.arch == "gfx1100" && c.route == RouteRow::Fused)
         {
             assert!(c.owned_digests.is_empty() && c.redline.is_none(), "{c:?}");
         }
-        // The compiled pins: the four known Q8 gfx1201 values, F16 empty.
+        // The compiled pins: the four known Q8 gfx1201 values and the two gfx1100 split values.
         let pins: Vec<_> = crate::parity::PINNED_CENSUS
             .iter()
             .filter(|c| !c.owned_digests.is_empty())
             .map(|c| (c.arch, c.codec, c.route, c.owned_digests.to_vec()))
             .collect();
         assert_eq!(
-            pins,
+            pins.iter()
+                .filter(|p| p.0 == "gfx1201")
+                .cloned()
+                .collect::<Vec<_>>(),
             vec![
                 (
                     "gfx1201",
@@ -4917,6 +4921,21 @@ mod tests {
                     RouteRow::Split,
                     vec!["dae3eb1c8be428705f6fa9714bb3161fe5818c6e3f2c6d29d8465d0dc4852fb8"]
                 ),
+            ]
+        );
+        // gfx1100: the split programs (the served route) are pinned; the lab-only fused program is not.
+        let x1100: Vec<_> = crate::parity::PINNED_CENSUS
+            .iter()
+            .filter(|c| c.arch == "gfx1100")
+            .map(|c| (c.codec, c.route, c.owned_digests.len(), c.redline.is_some()))
+            .collect();
+        assert_eq!(
+            x1100,
+            vec![
+                (Codec::F16, RouteRow::Fused, 0, false),
+                (Codec::F16, RouteRow::Split, 1, true),
+                (Codec::Q8, RouteRow::Fused, 0, false),
+                (Codec::Q8, RouteRow::Split, 1, true),
             ]
         );
     }
