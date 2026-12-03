@@ -286,11 +286,12 @@ impl Peaks {
 /// `HIPFIRE_INKLING2_OWNED_DECODE` not `0`; exact gfx1201 under the lab opt-in
 /// `HIPFIRE_LAB_INKLING2_OWNED_GFX1201=1`).
 fn owned_arm(gpu: &Gpu) -> bool {
-    matches!(
-        hipfire_arch_inkling2::decode_serve::owned_default_policy(&gpu.arch_caps),
-        hipfire_arch_inkling2::OwnedDecodePolicy::TryQualifiedGfx1100
-            | hipfire_arch_inkling2::OwnedDecodePolicy::TryQualifiedGfx1201
-    )
+    let policy = hipfire_arch_inkling2::decode_serve::owned_default_policy(&gpu.arch_caps);
+    #[cfg(feature = "lab")]
+    if policy == hipfire_arch_inkling2::OwnedDecodePolicy::TryQualifiedGfx1201 {
+        return true;
+    }
+    policy == hipfire_arch_inkling2::OwnedDecodePolicy::TryQualifiedGfx1100
 }
 
 /// The weight-slab scope the loader just closed, as the book's counter delta

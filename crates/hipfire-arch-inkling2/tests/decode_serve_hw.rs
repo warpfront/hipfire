@@ -91,6 +91,19 @@ fn init_gpu_pm4() -> Gpu {
     gpu
 }
 
+/// The lab exact-gfx1201 policy (the variant exists only in a lab build).
+fn is_gfx1201_lab_policy(p: &hipfire_arch_inkling2::OwnedDecodePolicy) -> bool {
+    #[cfg(feature = "lab")]
+    {
+        *p == hipfire_arch_inkling2::OwnedDecodePolicy::TryQualifiedGfx1201
+    }
+    #[cfg(not(feature = "lab"))]
+    {
+        let _ = p;
+        false
+    }
+}
+
 fn init_gpu_any() -> Gpu {
     for var in ["HIPFIRE_GRAPH", "HIPFIRE_AR_GRAPH"] {
         assert_ne!(
@@ -104,17 +117,14 @@ fn init_gpu_any() -> Gpu {
     // same at load); whether the product default is the owned program on this card decides `owned_on`. The lab
     // exact-gfx1201 opt-in (`HIPFIRE_LAB_INKLING2_OWNED_GFX1201=1`) is the same PM4-eligible owned route.
     hipfire_arch_inkling2::decode_serve::owned_registry_prelude(&gpu).expect("owned prelude");
+    let policy = hipfire_arch_inkling2::decode_serve::owned_default_policy(&gpu.arch_caps);
     OWNED_ON.store(
-        matches!(
-            hipfire_arch_inkling2::decode_serve::owned_default_policy(&gpu.arch_caps),
-            hipfire_arch_inkling2::OwnedDecodePolicy::TryQualifiedGfx1100
-                | hipfire_arch_inkling2::OwnedDecodePolicy::TryQualifiedGfx1201
-        ),
+        policy == hipfire_arch_inkling2::OwnedDecodePolicy::TryQualifiedGfx1100
+            || is_gfx1201_lab_policy(&policy),
         std::sync::atomic::Ordering::SeqCst,
     );
     R9_HOOK.store(
-        hipfire_arch_inkling2::decode_serve::owned_default_policy(&gpu.arch_caps)
-            == hipfire_arch_inkling2::OwnedDecodePolicy::TryQualifiedGfx1201,
+        is_gfx1201_lab_policy(&policy),
         std::sync::atomic::Ordering::SeqCst,
     );
     assert!(
@@ -1036,9 +1046,9 @@ fn bad_state_halo(b: &mut Inkling2Bundle, gpu: &mut Gpu, toks: &[u32]) {
             // The incumbent of the gfx1201 route is R (the retained PM4 route): the owned route must accept or
             // refuse a corrupted state exactly as R does. R is the lab per-call route selector (the policy is
             // immutable per load; the selector sends the one token to R and counts nothing).
-            hipfire_arch_inkling2::decode_serve::set_lab_route_to_r(b, true).expect("route to R");
+            lab_route_to_r(b, true);
             let ok = served(b, gpu, toks[40], 40, true).is_ok();
-            hipfire_arch_inkling2::decode_serve::set_lab_route_to_r(b, false).expect("route to O");
+            lab_route_to_r(b, false);
             ok
         } else {
             served(b, gpu, toks[40], 40, false).is_ok()
@@ -1056,6 +1066,15 @@ fn bad_state_halo(b: &mut Inkling2Bundle, gpu: &mut Gpu, toks: &[u32]) {
     prefill(b, gpu, &toks[..40]);
     served(b, gpu, toks[40], 41, true).expect_err("ahead");
     served(b, gpu, toks[40], 39, true).expect_err("behind");
+}
+
+/// The lab per-call route selector (`true`: R, `false`: the owned route); only a lab build has it, and only the
+/// lab exact-gfx1201 policy (`r9_hook`) reaches it.
+fn lab_route_to_r(b: &mut Inkling2Bundle, on: bool) {
+    #[cfg(feature = "lab")]
+    hipfire_arch_inkling2::decode_serve::set_lab_route_to_r(b, on).expect("route selector");
+    #[cfg(not(feature = "lab"))]
+    let _ = (b, on);
 }
 
 fn bad_state_refusals(b: &mut Inkling2Bundle, gpu: &mut Gpu, toks: &[u32]) {
