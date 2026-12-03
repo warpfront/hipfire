@@ -741,7 +741,7 @@ impl Driver {
             let _scope =
                 BatchAttemptScope::enter_for_generation(&key.id, key.attempt_id, admission);
             if !commit {
-                match live.held {
+                let released = match live.held {
                     Some(Place::Resident) => {
                         log_resident_cancel(live.tag);
                         let LoadedModel {
@@ -757,7 +757,7 @@ impl Driver {
                         } else {
                             live.history.len()
                         };
-                        let released = release_cancelled(
+                        release_cancelled(
                             state,
                             runner,
                             gpus,
@@ -769,25 +769,24 @@ impl Driver {
                             &live.history,
                             fed,
                             None,
-                        );
-                        let generated =
-                            done.get("tokens").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
-                        let cancelled = cancel(self.route, stdout, &key.id, generated, released);
-                        let _ = sched.abort_lane(idx, &key, admission);
-                        // An unattested state is never handed to the next request.
-                        cancelled.inspect_err(|_| self.poisoned = true)?;
-                        self.core.release_resident();
-                        continue;
+                        )
                     }
                     _ => {
                         if let Some(lanes) = lanes_of(m) {
                             cancel_lane(lanes, &mut runner.records, live.tag, &live.prompt);
                         }
+                        Ok(())
                     }
-                }
+                };
                 let generated = done.get("tokens").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
-                emit_engine_cancel(self.route, stdout, &key.id, generated);
-                let _ = sched.abort_lane(idx, &key, admission);
+                // An unattested state is never handed to the next request.
+                cancel(self.route, stdout, &key.id, generated, released, || {
+                    sched.abort_lane(idx, &key, admission)
+                })
+                .inspect_err(|_| self.poisoned = true)?;
+                if live.held == Some(Place::Resident) {
+                    self.core.release_resident();
+                }
                 continue;
             }
             let keeps_records = lanes_of(m).is_some_and(|lanes| lanes.keeps_records());
@@ -849,8 +848,11 @@ impl Driver {
             let tokenizer = m.tokenizer.as_ref().ok_or("tokenizer disappeared")?;
             live.wire
                 .commit_turn(tokenizer, &live.streamed, &mut m.asst_turn_cache);
-            emit_generation_done_value(self.route, stdout, &done);
-            batch_clear_terminal_at_generation(&key.id, key.attempt_id, admission);
+            publish_terminal(
+                stdout,
+                || batch_clear_terminal_at_generation(&key.id, key.attempt_id, admission),
+                |out| emit_generation_done_value(self.route, out, &done),
+            );
             window_lane_committed |= live.held == Some(Place::Lane) && live.spec.is_some();
         }
         Ok(window_lane_committed)
@@ -1286,6 +1288,42 @@ fn park_cancelled(
     Some(Ok(()))
 }
 
+/// The route emitter claims and stages the terminal before its first write.
+/// Retire the admission at that boundary so the reader can accept a retry.
+fn publish_terminal(
+    stdout: &mut dyn Write,
+    retire: impl FnOnce() -> bool,
+    emit: impl FnOnce(&mut dyn Write) -> bool,
+) {
+    struct TerminalOutput<'a, F> {
+        stdout: &'a mut dyn Write,
+        retire: Option<F>,
+    }
+
+    impl<F: FnOnce() -> bool> Write for TerminalOutput<'_, F> {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            if self.retire.take().is_some_and(|retire| !retire()) {
+                return Err(std::io::Error::other("terminal owner changed"));
+            }
+            self.stdout.write(bytes)
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            self.stdout.flush()
+        }
+    }
+
+    let mut output = TerminalOutput {
+        stdout,
+        retire: Some(retire),
+    };
+    emit(&mut output);
+    // Keep generation-checked cleanup even if the emitter rejects the claim.
+    if let Some(retire) = output.retire {
+        retire();
+    }
+}
+
 /// A cancel's terminal after its release: the engine `aborted` done when the
 /// release was attested, else the singleton's fail-closed error
 /// (`rolled_back: false`, no `done`) and `Err` so the driver stops serving
@@ -1296,10 +1334,13 @@ fn cancel(
     id: &str,
     generated: usize,
     released: Result<(), String>,
+    retire: impl FnOnce() -> bool,
 ) -> Result<(), String> {
     match released {
         Ok(()) => {
-            emit_engine_cancel(route, stdout, id, generated);
+            publish_terminal(stdout, retire, |out| {
+                emit_engine_cancel(route, out, id, generated)
+            });
             Ok(())
         }
         Err(error) => {
@@ -1316,6 +1357,7 @@ fn cancel(
                 false,
                 &epilogue,
             );
+            retire();
             Err(unattested(error))
         }
     }
@@ -1537,8 +1579,15 @@ impl<'a> Ctx<'a> {
         if place == Place::Resident {
             core.release_resident();
         }
-        let settled = match exit {
-            Exit::Aborted => cancel(self.route, self.stdout, &key.id, generated, released),
+        match exit {
+            Exit::Aborted => cancel(
+                self.route,
+                self.stdout,
+                &key.id,
+                generated,
+                released,
+                || self.sched.abort_lane(idx, &key, admission),
+            ),
             Exit::Failed(error) => {
                 emit_generation_error(
                     self.route,
@@ -1549,12 +1598,11 @@ impl<'a> Ctx<'a> {
                     false,
                     released.is_ok(),
                 );
+                let _ = self.sched.abort_lane(idx, &key, admission);
                 released.map_err(unattested)
             }
             Exit::Finished(_) => unreachable!("handled above"),
-        };
-        let _ = self.sched.abort_lane(idx, &key, admission);
-        settled
+        }
     }
 
     /// A finished request: its stream flushed, its state kept where it ran
@@ -2094,6 +2142,131 @@ impl Batch for Ctx<'_> {
 mod tests {
     use super::*;
 
+    struct RetryAtDone<'a> {
+        key: &'a AttemptKey,
+        wire: Vec<u8>,
+        retry: Option<BatchGeneration>,
+    }
+
+    impl Write for RetryAtDone<'_> {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.wire.extend_from_slice(bytes);
+            if self.wire.ends_with(b"\n")
+                && lines(&self.wire)
+                    .last()
+                    .is_some_and(|event| event["type"] == "done")
+            {
+                self.retry = batch_announce_terminal(&self.key.id, self.key.attempt_id);
+            }
+            Ok(bytes.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    fn retry_after_done(aborted: bool) {
+        let guard = crate::ar::generation_test_lock();
+        let key = AttemptKey::new("hipf824-retry", 1);
+        let admission = batch_announce_terminal(&key.id, key.attempt_id).unwrap();
+        let mut sched = ContinuousBatchScheduler::new(1, 128);
+        assert!(sched.enqueue(BatchPendingRequest {
+            key: key.clone(),
+            admission,
+            original_msg: serde_json::json!({}),
+            prompt: String::new(),
+            prompt_tokens: vec![1],
+            started_in_think: false,
+            system: None,
+            assistant_prefix: hipfire_runtime::prompt_frame::AssistantPrefix::Plain,
+            max_think_tokens: 0,
+            max_tokens: 1,
+            client_seed: None,
+            sampling: BatchSampling {
+                temp: 0.0,
+                top_p: 1.0,
+                top_k: None,
+                min_p: None,
+                repeat_penalty: 1.0,
+                presence_penalty: 0.0,
+                frequency_penalty: 0.0,
+                repeat_window: 0,
+            },
+        }));
+        let (_, ticket) = sched.try_assign_one().unwrap();
+        let done = serde_json::json!({
+            "type": "done", "loop": "engine", "id": key.id, "attempt_id": key.attempt_id,
+            "tokens": 1, "finish_reason": "stop",
+        });
+        assert!(sched.mark_awaiting_commit(ticket.lane, done.clone()));
+        assert!(batch_announce_terminal(&key.id, key.attempt_id).is_none());
+        let route = GenerationRoute::Qwen4Ar;
+        let _scope = BatchAttemptScope::enter_for_generation(&key.id, key.attempt_id, admission);
+        let mut out = RetryAtDone {
+            key: &key,
+            wire: Vec::new(),
+            retry: None,
+        };
+        if aborted {
+            batch_apply_terminal_control("abort", &key.id, key.attempt_id);
+            cancel(route, &mut out, &key.id, 1, Ok(()), || {
+                sched.abort_lane(ticket.lane, &key, admission)
+            })
+            .unwrap();
+        } else {
+            batch_apply_terminal_control("commit", &key.id, key.attempt_id);
+            assert!(sched.commit_lane_retain_terminal(ticket.lane, &key, admission));
+            publish_terminal(
+                &mut out,
+                || batch_clear_terminal_at_generation(&key.id, key.attempt_id, admission),
+                |out| emit_generation_done_value(route, out, &done),
+            );
+        }
+        let wire = lines(&out.wire);
+        assert_eq!(wire.len(), if aborted { 2 } else { 1 }, "{wire:?}");
+        let terminal = wire.last().unwrap();
+        assert_eq!(terminal["type"], "done");
+        assert_eq!(terminal["id"], key.id);
+        assert_eq!(terminal["attempt_id"], key.attempt_id);
+        assert_eq!(terminal["loop"], "engine");
+        assert_eq!(
+            terminal["finish_reason"],
+            if aborted { "aborted" } else { "stop" }
+        );
+        if let Some(retry) = out.retry {
+            assert_ne!(retry, admission);
+            assert!(sched.lanes[ticket.lane].is_empty());
+            let mut stale = Vec::new();
+            publish_terminal(
+                &mut stale,
+                || batch_clear_terminal_at_generation(&key.id, key.attempt_id, admission),
+                |out| emit_generation_done_value(route, out, &done),
+            );
+            assert!(stale.is_empty());
+            assert!(batch_clear_terminal_at_generation(
+                &key.id,
+                key.attempt_id,
+                retry
+            ));
+        }
+        drop(guard);
+        assert!(
+            out.retry.is_some(),
+            "the complete done line must permit an immediate retry"
+        );
+    }
+
+    #[test]
+    fn committed_done_allows_same_key_retry() {
+        retry_after_done(false);
+    }
+
+    #[test]
+    fn cancelled_done_allows_same_key_retry() {
+        retry_after_done(true);
+    }
+
     fn lines(out: &[u8]) -> Vec<serde_json::Value> {
         String::from_utf8_lossy(out)
             .lines()
@@ -2113,7 +2286,9 @@ mod tests {
         let mut out = Vec::new();
         emit_generation_start(GenerationRoute::Qwen4Ar, &mut out, id, false);
         let started = out.len();
-        let result = cancel(GenerationRoute::Qwen4Ar, &mut out, id, 3, released);
+        let result = cancel(GenerationRoute::Qwen4Ar, &mut out, id, 3, released, || {
+            batch_clear_terminal_at_generation(id, attempt, admission)
+        });
         (result, lines(&out[started..]))
     }
 
