@@ -1164,20 +1164,30 @@ pub enum WriterRowOffOrigin {
 
 /// What a served plan does at the four owned-only hazard classes ([`crate::parity::OwnedOnlyClass`]): the
 /// boundaries where Redline fences with the same rung but runs different kernels.
+///
+/// The default is `InterNodeByArgument`, which admits only while the binding conditions of the SMEM verdict
+/// (`receipts/g4parity/smem/VERDICT.md` section 5) are CHECKED IN CODE, per attach, by
+/// [`check_scalar_argument`]: C1 the pinned InterNode word carries bits 7 and 8 (and 9 on gfx1100), never the
+/// `0x300` VMEM-only rung, and every owned-only boundary is a `WaitIdle` + acquire boundary with a RAW edge;
+/// C2 exact gfx1100 / gfx1201; C3 every resource of the four pairs is among the observed-in-VRAM hazard
+/// resources; C4 Redline's retained PM4 is the live fallback; C5 the nodes of the pairs are bound by the
+/// census digest (a code-object digest each).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize)]
 pub enum OwnedOnlyClassPolicy {
-    /// Refuse the attach, naming the first such boundary (the default).
-    #[default]
+    /// Refuse the attach, naming the first such boundary.
     Refuse,
     /// Serve the plan with `WaitIdle + System` at every such boundary (stronger than the census plan; the
     /// census digest is taken over the plan before this strengthening).
     SystemBarrier,
-    /// Serve `WaitIdle + InterNode` at those boundaries as the census plan has it, on the argument of the
-    /// census alone (the probed `raw_smem` row at `wait_inter_node`), recorded in the attach.
+    /// Serve `WaitIdle + InterNode` at those boundaries as the census plan has it, on the argument that the
+    /// scalar-cache invalidate of the pinned word covers them (the default), after
+    /// [`check_scalar_argument`] holds. Recorded in the attach.
+    #[default]
     InterNodeByArgument,
 }
 
-/// The typed policy knobs of `RedlineParity`. `Default` is the conservative setting of both.
+/// The typed policy knobs of `RedlineParity`. `Default` is the conservative writer-side setting and the
+/// scalar-argument owned-only setting.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct ParityPolicy {
     pub writer_row: WriterRowOffOrigin,
@@ -1442,6 +1452,11 @@ pub struct ParityAttach {
     /// The owned-only hazard class boundaries of the program and what the policy did to them.
     pub owned_only_sites: Vec<(usize, crate::parity::OwnedOnlyClass)>,
     pub writer_row_relaxed: bool,
+    /// The served plan is the origin card's (the host stack equals the pinned table's); off the origin card the
+    /// route-split writer-side boundaries are lowered to System.
+    pub origin: bool,
+    /// The boundaries lowered to `WaitIdle + System` off the origin card ([`crate::parity::apply_route_split_system`]).
+    pub route_split_system_sites: Vec<usize>,
 }
 
 /// Whether a refusal is a property of the load (every bucket would refuse the same) or of one bucket's plan.
@@ -1540,6 +1555,7 @@ fn check_served_census<'c, 'a>(
     served: &Pm4Plan,
     product: Option<&Pm4Plan>,
     writer_row: WriterRowOffOrigin,
+    origin: bool,
     census: &'c [crate::parity::PinnedCensus<'a>],
 ) -> Result<
     (
@@ -1601,17 +1617,26 @@ fn check_served_census<'c, 'a>(
             }
         }
     }
-    if cell.owned_digests.is_empty() {
+    // The origin card is held to the origin plan's digests; any other card to the non-origin plan's (the
+    // route-split writer-side boundaries lowered to System).
+    let pinned = if origin {
+        cell.owned_digests
+    } else {
+        cell.non_origin_digests
+    };
+    if pinned.is_empty() {
         return Err(bucket_refusal(format!(
-            "no parity census digest is pinned for {} {codec:?} {route:?}",
-            program.arch
+            "no parity census digest is pinned for {} {codec:?} {route:?}{}",
+            program.arch,
+            if origin { "" } else { " off the origin card" }
         )));
     }
     let digest = owned_table_digest(program, served).map_err(bucket_refusal)?;
-    if !cell.owned_digests.contains(&digest.as_str()) {
+    if !pinned.contains(&digest.as_str()) {
         return Err(bucket_refusal(format!(
-            "parity census digest {digest} is not pinned for {} {codec:?} {route:?}",
-            program.arch
+            "parity census digest {digest} is not pinned for {} {codec:?} {route:?}{}",
+            program.arch,
+            if origin { "" } else { " off the origin card" }
         )));
     }
     Ok((codec, route, cell, digest))
@@ -1633,7 +1658,19 @@ fn check_served_census<'c, 'a>(
 /// 8. the SERVED plan (candidate + the head obligation on gfx1201, [`crate::parity::apply_head_obligation`])
 ///    is not weaker than Redline's word at any boundary of the pinned Redline census, and its census digest
 ///    ([`crate::parity::owned_table_digest`]) is on the pinned list of its (arch, codec, route-row mode);
-/// 9. the owned-only hazard classes are handled per [`OwnedOnlyClassPolicy`] (default: refuse).
+/// 9. the owned-only hazard classes are handled per [`OwnedOnlyClassPolicy`] (default `InterNodeByArgument`,
+///    gated on [`check_scalar_argument`]).
+///
+/// Off the origin card (the host stack is not the pinned table's) the route-split boundaries that carry a writer-side
+/// WAR and have no Redline site are lowered to `WaitIdle + System` before the census digest is taken
+/// ([`crate::parity::apply_route_split_system`]; a separate pinned digest per cell), because the relaxed writer-side
+/// row is backed there only by the origin card's probe rows.
+///
+/// The T4 bitwise self-check (reset, replay, compare logits and state) is BLIND to a failed scalar-cache
+/// invalidate: a stale `s_load` decodes the same bytes the producer wrote one trial earlier only when the data
+/// repeats, and the check's plan runs the same boundary words under both arms. Condition C1 covers that
+/// statically instead: the pinned `wait_inter_node` word must carry the scalar-cache invalidate (GCR bits 7 and
+/// 8, and bit 9 on gfx1100) and no owned-only boundary may be anything weaker than a wait plus an acquire.
 ///
 /// Otherwise the strict `UnreceiptedSystem` plan and the refusal.
 pub fn plan_with_redline_parity(
@@ -1775,11 +1812,20 @@ fn redline_parity_core(
     } else {
         Vec::new()
     };
+    // Off the origin card the route-split writer-side boundaries (no Redline site) are served at System; the
+    // census digest below names that plan.
+    let origin = host.mismatches(&auth.probed).is_empty();
+    let route_split_system_sites = if !origin && program.arch == "gfx1201" {
+        crate::parity::apply_route_split_system(program, &mut candidate)
+    } else {
+        Vec::new()
+    };
     let (codec, route, cell, digest) = check_served_census(
         program,
         &candidate,
         product.as_ref(),
         ev.policy.writer_row,
+        origin,
         census,
     )?;
     let node_name = |j: usize| program.nodes[j].symbol.as_str();
@@ -1803,7 +1849,17 @@ fn redline_parity_core(
                     v.acquire = Rung::System;
                 }
             }
-            OwnedOnlyClassPolicy::InterNodeByArgument => {}
+            OwnedOnlyClassPolicy::InterNodeByArgument => {
+                check_scalar_argument(
+                    program,
+                    &candidate,
+                    &sites,
+                    &auth.rung_dwords,
+                    &hazard,
+                    &ev.redline,
+                )
+                .map_err(bucket_refusal)?;
+            }
         }
     }
     candidate.g4_admission = Some(G4Admission::new(policy, program));
@@ -1826,9 +1882,148 @@ fn redline_parity_core(
             owned_only_policy: ev.policy.owned_only,
             owned_only_sites: sites,
             writer_row_relaxed: ev.policy.writer_row == WriterRowOffOrigin::Relaxed,
+            origin,
+            route_split_system_sites,
         }),
     };
     Ok((candidate, attach))
+}
+
+/// `wait_inter_node`'s pinned packet (`c0004600 00000407`, then `c0065800 0 ffffffff 00ffffff 0 0 0000000a` and a
+/// GCR word) carries the scalar-cache invalidate: the GCR word has bits 7 and 8 on both arches and bit 9 on
+/// gfx1100 (C1). The VMEM-only `0x300` word has bit 8 and 9 but not bit 7, and is refused; so is a word that
+/// differs from the pinned packet anywhere else.
+fn check_inter_node_word(arch: &str, dwords: &[u32]) -> Result<(), String> {
+    const PREFIX: [u32; 9] = [
+        0xc000_4600,
+        0x0000_0407,
+        0xc006_5800,
+        0,
+        0xffff_ffff,
+        0x00ff_ffff,
+        0,
+        0,
+        0x0000_000a,
+    ];
+    let Some((&gcr, head)) = dwords.split_last() else {
+        return Err("C1: the pinned InterNode packet is empty".into());
+    };
+    if head != PREFIX {
+        return Err(
+            "C1: the pinned InterNode packet is not the reviewed ACQUIRE_MEM packet".into(),
+        );
+    }
+    for (bit, name) in [(7, "GLK_INV (scalar cache)"), (8, "GLV_INV")] {
+        if gcr & (1 << bit) == 0 {
+            return Err(format!(
+                "C1: the pinned InterNode GCR word {gcr:#x} lacks bit {bit} ({name}); it is not the invalidating rung"
+            ));
+        }
+    }
+    if arch == "gfx1100" && gcr & (1 << 9) == 0 {
+        return Err(format!(
+            "C1: the pinned gfx1100 InterNode GCR word {gcr:#x} lacks bit 9 (GL1_INV)"
+        ));
+    }
+    Ok(())
+}
+
+/// The binding conditions of the SMEM verdict (`receipts/g4parity/smem/VERDICT.md` section 5) that let the four
+/// owned-only classes ride the pinned InterNode word ([`OwnedOnlyClassPolicy::InterNodeByArgument`]); every
+/// refusal names its condition:
+///
+/// * C1 the pinned `wait_inter_node` packet is the reviewed one with GCR bits 7+8 (+9 on gfx1100)
+///   ([`check_inter_node_word`]), and every owned-only boundary of `served` is a `WaitIdle` boundary with an
+///   acquire and a RAW edge (never the empty or acquire-less boundary a `0x300` rung would stand for);
+/// * C2 exact gfx1100 or gfx1201 (a pinned policy exists for the program's arch);
+/// * C3 every resource of the pairs (the edges of their boundary and what their two nodes write) is among the
+///   hazard resources whose observed VRAM placement the attach already checked;
+/// * C4 Redline's retained PM4 is the active fallback;
+/// * C5 both nodes of every pair carry a code-object digest, so the census digest binds the reviewed objects.
+fn check_scalar_argument(
+    program: &KernelProgram,
+    served: &Pm4Plan,
+    sites: &[(usize, crate::parity::OwnedOnlyClass)],
+    rung_dwords: &BTreeMap<String, Vec<u32>>,
+    hazard: &BTreeSet<usize>,
+    redline: &RedlineFallback,
+) -> Result<(), String> {
+    // C2
+    if !matches!(program.arch.as_str(), "gfx1100" | "gfx1201")
+        || policy_for(&program.arch).is_none()
+    {
+        return Err(format!(
+            "C2: {} is not exact gfx1100 or gfx1201",
+            program.arch
+        ));
+    }
+    // C4
+    if let RedlineFallback::Refused(why) = redline {
+        return Err(format!(
+            "C4: Redline's retained PM4 is not the live fallback: {why}"
+        ));
+    }
+    // C1: the pinned word
+    let word = rung_dwords
+        .get("wait_inter_node")
+        .ok_or("C1: no pinned wait_inter_node packet")?;
+    check_inter_node_word(&program.arch, word)?;
+    let name = |j: usize| program.nodes[j].symbol.as_str();
+    for &(j, class) in sites {
+        let b = served
+            .boundaries
+            .get(j)
+            .ok_or_else(|| format!("C1: the plan has no boundary {j}"))?;
+        let v = b.visibility;
+        // C1: the boundary
+        if !(v.wait_idle && v.acquire != Rung::None) {
+            return Err(format!(
+                "C1: boundary {j} ({} -> {}), owned-only class {}, is {v:?}, not a WaitIdle + acquire boundary",
+                name(j - 1),
+                name(j),
+                class.name()
+            ));
+        }
+        if !b.edges.iter().any(|e| e.hazard == Hazard::Raw) {
+            return Err(format!(
+                "C1: boundary {j} ({} -> {}), owned-only class {}, carries no RAW edge",
+                name(j - 1),
+                name(j),
+                class.name()
+            ));
+        }
+        // C3
+        let mut pair: BTreeSet<usize> = b.edges.iter().map(|e| e.resource as usize).collect();
+        for node in [&program.nodes[j - 1], &program.nodes[j]] {
+            pair.extend(
+                node.effects
+                    .iter()
+                    .filter(|e| e.writes())
+                    .map(|e| e.resource.0 as usize),
+            );
+        }
+        if let Some(r) = pair.iter().find(|r| !hazard.contains(r)) {
+            return Err(format!(
+                "C3: resource {r} of boundary {j} ({} -> {}) is not among the observed-in-VRAM hazard resources",
+                name(j - 1),
+                name(j)
+            ));
+        }
+        // C5
+        for k in [j - 1, j] {
+            if !program.nodes[k]
+                .kref
+                .as_ref()
+                .is_some_and(|r| !r.artifact_sha256.is_empty())
+            {
+                return Err(format!(
+                    "C5: node {k} ({}) has no code-object digest for the census digest to bind",
+                    name(k)
+                ));
+            }
+        }
+    }
+    Ok(())
 }
 
 /// An empty boundary `j` of a mixed trace: no edge, no split, the default
@@ -3687,9 +3882,14 @@ mod tests {
         apply_head_obligation(p, &mut served);
         let mut digest = [0u8; 64];
         digest.copy_from_slice(owned_table_digest(p, &served).unwrap().as_bytes());
+        let mut lowered = served.clone();
+        crate::parity::apply_route_split_system(p, &mut lowered);
+        let mut non_origin_digest = [0u8; 64];
+        non_origin_digest.copy_from_slice(owned_table_digest(p, &lowered).unwrap().as_bytes());
         let (codec, route) = crate::parity::classify_program(p).unwrap();
         TestCensus {
             digest,
+            non_origin_digest,
             codec,
             route,
             redline,
@@ -3700,6 +3900,7 @@ mod tests {
     #[derive(Clone, Copy)]
     struct TestCensus {
         digest: [u8; 64],
+        non_origin_digest: [u8; 64],
         codec: Codec,
         route: RouteRow,
         redline: Option<RedlineProfile>,
@@ -3708,12 +3909,14 @@ mod tests {
     impl TestCensus {
         fn with_cell<R>(&self, f: impl FnOnce(&[PinnedCensus<'_>]) -> R) -> R {
             let digest = std::str::from_utf8(&self.digest).unwrap();
-            let digests = [digest];
+            let non_origin = std::str::from_utf8(&self.non_origin_digest).unwrap();
+            let (digests, non_origin_digests) = ([digest], [non_origin]);
             f(&[PinnedCensus {
                 arch: "gfx1201",
                 codec: self.codec,
                 route: self.route,
                 owned_digests: &digests,
+                non_origin_digests: &non_origin_digests,
                 redline: self.redline,
                 redline_digest: "",
             }])
@@ -3736,8 +3939,17 @@ mod tests {
         served: &Pm4Plan,
         census: TestCensus,
     ) -> Result<(Codec, RouteRow, String), ParityRefusal> {
+        check_census_on(p, served, census, true)
+    }
+
+    fn check_census_on(
+        p: &KernelProgram,
+        served: &Pm4Plan,
+        census: TestCensus,
+        origin: bool,
+    ) -> Result<(Codec, RouteRow, String), ParityRefusal> {
         census.with_cell(|c| {
-            check_served_census(p, served, None, WriterRowOffOrigin::OriginOnly, c)
+            check_served_census(p, served, None, WriterRowOffOrigin::OriginOnly, origin, c)
                 .map(|(codec, route, _, digest)| (codec, route, digest))
         })
     }
@@ -3796,10 +4008,11 @@ mod tests {
     }
 
     #[test]
-    fn the_parity_policy_defaults_are_the_conservative_ones() {
+    fn the_parity_policy_defaults_are_the_conservative_writer_row_and_the_checked_scalar_argument()
+    {
         let d = ParityPolicy::default();
         assert_eq!(d.writer_row, WriterRowOffOrigin::OriginOnly);
-        assert_eq!(d.owned_only, OwnedOnlyClassPolicy::Refuse);
+        assert_eq!(d.owned_only, OwnedOnlyClassPolicy::InterNodeByArgument);
     }
 
     #[test]
@@ -4221,10 +4434,24 @@ mod tests {
         );
         let census = census_for(&p, Some(profile(6, &[3])));
         let host = gfx1201_host();
-        // Default: refuse, naming the first site and its class.
-        let r = parity_with(&p, &host, census, ParityPolicy::default())
-            .1
-            .unwrap_err();
+        // Default: the scalar argument, after C1-C5 hold in code.
+        let (_, d) = parity_with(&p, &host, census, ParityPolicy::default());
+        assert_eq!(
+            d.unwrap().parity.unwrap().owned_only_policy,
+            OwnedOnlyClassPolicy::InterNodeByArgument
+        );
+        // Refuse, naming the first site and its class.
+        let r = parity_with(
+            &p,
+            &host,
+            census,
+            ParityPolicy {
+                owned_only: OwnedOnlyClassPolicy::Refuse,
+                ..Default::default()
+            },
+        )
+        .1
+        .unwrap_err();
         assert!(
             r.reason.contains("boundary 2 (inkling2_gemm_hilo_f32_r1_flat_gfx12 -> inkling2_fz_attn_post_decode_f32_own_gfx11)")
                 && r.reason.contains("owned-only hazard class")
@@ -4271,6 +4498,283 @@ mod tests {
                 internode.boundaries[j].visibility
             );
         }
+    }
+
+    const OWNED_ONLY_SYMS: [&str; 6] = [
+        "embed",
+        "inkling2_gemm_hilo_f32_r1_flat_gfx12",
+        "inkling2_fz_attn_post_decode_f32_own_gfx11",
+        "mq_rotate_x",
+        "inkling2_fz_route_row_f32_own_gfx11",
+        "moe_grouped_qt44_a8_sym_m1_gu",
+    ];
+
+    #[test]
+    fn the_scalar_argument_is_checked_in_code_condition_by_condition() {
+        let p = parity_program("gfx1201", &OWNED_ONLY_SYMS);
+        let sites = crate::parity::owned_only_sites(&p);
+        assert_eq!(sites.len(), 2);
+        let bare = CacheTable::for_arch("gfx1201").unwrap();
+        let comparator = gfx1201_admission_table(&bare).unwrap();
+        let auth = pinned_gfx1201().unwrap();
+        let (receipted, _) = attach_fresh(&comparator, &auth.table, "t").unwrap();
+        let mut served = plan(&p, &receipted, RowPolicy::UnreceiptedSystem);
+        apply_head_obligation(&p, &mut served);
+        let hazard = hazard_resources(&p, &plan(&p, &comparator, RowPolicy::TierD));
+        let active = RedlineFallback::Active;
+        let check = |prog: &KernelProgram,
+                     served: &Pm4Plan,
+                     dw: &BTreeMap<String, Vec<u32>>,
+                     hz: &BTreeSet<usize>,
+                     rl: &RedlineFallback| {
+            check_scalar_argument(prog, served, &sites, dw, hz, rl)
+        };
+        assert_eq!(
+            check(&p, &served, &auth.rung_dwords, &hazard, &active),
+            Ok(())
+        );
+
+        // C1, the pinned word: the VMEM-only 0x300 rung and any word without bit 7 or bit 8 refuse.
+        let with_gcr = |gcr: u32| {
+            let mut m = auth.rung_dwords.clone();
+            *m.get_mut("wait_inter_node").unwrap().last_mut().unwrap() = gcr;
+            m
+        };
+        for (gcr, bit) in [(0x300, "bit 7"), (0x100, "bit 7"), (0x1_0080, "bit 8")] {
+            let e = check(&p, &served, &with_gcr(gcr), &hazard, &active).unwrap_err();
+            assert!(e.starts_with("C1") && e.contains(bit), "{gcr:#x}: {e}");
+        }
+        let mut altered = auth.rung_dwords.clone();
+        altered.get_mut("wait_inter_node").unwrap()[2] ^= 1;
+        assert!(check(&p, &served, &altered, &hazard, &active)
+            .unwrap_err()
+            .contains("not the reviewed ACQUIRE_MEM packet"));
+        let mut missing = auth.rung_dwords.clone();
+        missing.remove("wait_inter_node");
+        assert!(check(&p, &served, &missing, &hazard, &active)
+            .unwrap_err()
+            .starts_with("C1"));
+        // gfx1100 needs bit 9 as well, and its pinned word has it; the same word on gfx1201 is fine without it.
+        let x = pinned_gfx1100().unwrap();
+        assert_eq!(
+            check_inter_node_word("gfx1100", &x.rung_dwords["wait_inter_node"]),
+            Ok(())
+        );
+        let mut no9 = x.rung_dwords["wait_inter_node"].clone();
+        *no9.last_mut().unwrap() = 0x180;
+        assert!(check_inter_node_word("gfx1100", &no9)
+            .unwrap_err()
+            .contains("bit 9"));
+        assert_eq!(check_inter_node_word("gfx1201", &no9), Ok(()));
+        let mut vmem_only = no9.clone();
+        *vmem_only.last_mut().unwrap() = 0x300;
+        assert!(check_inter_node_word("gfx1100", &vmem_only)
+            .unwrap_err()
+            .contains("bit 7"));
+        assert!(check_inter_node_word("gfx1201", &vmem_only)
+            .unwrap_err()
+            .contains("bit 7"));
+
+        // C1, the boundary: a RAW owned-only boundary with no acquire, no wait, or no RAW edge refuses.
+        for (edit, needle) in [
+            (
+                (|s: &mut Pm4Plan| s.boundaries[2].visibility.acquire = Rung::None)
+                    as fn(&mut Pm4Plan),
+                "not a WaitIdle + acquire boundary",
+            ),
+            (
+                |s| s.boundaries[2].visibility.wait_idle = false,
+                "not a WaitIdle + acquire boundary",
+            ),
+            (|s| s.boundaries[5].edges.clear(), "carries no RAW edge"),
+        ] {
+            let mut weak = served.clone();
+            edit(&mut weak);
+            let e = check(&p, &weak, &auth.rung_dwords, &hazard, &active).unwrap_err();
+            assert!(e.starts_with("C1") && e.contains(needle), "{e}");
+        }
+        // A System at the boundary is stronger and passes.
+        let mut stronger = served.clone();
+        stronger.boundaries[2].visibility.acquire = Rung::System;
+        assert!(check(&p, &stronger, &auth.rung_dwords, &hazard, &active).is_ok());
+
+        // C2: exact gfx1100 / gfx1201 only.
+        let halo = parity_program("gfx1151", &OWNED_ONLY_SYMS);
+        assert!(check(&halo, &served, &auth.rung_dwords, &hazard, &active)
+            .unwrap_err()
+            .starts_with("C2"));
+
+        // C3: a resource of a pair that is not among the observed hazard resources.
+        for &(j, _) in &sites {
+            let mut hz = hazard.clone();
+            let r = served.boundaries[j].edges[0].resource as usize;
+            assert!(hz.remove(&r));
+            let e = check(&p, &served, &auth.rung_dwords, &hz, &active).unwrap_err();
+            assert!(
+                e.starts_with("C3") && e.contains(&format!("resource {r}")),
+                "{e}"
+            );
+        }
+
+        // C4: Redline's retained PM4 is not live.
+        let e = check(
+            &p,
+            &served,
+            &auth.rung_dwords,
+            &hazard,
+            &RedlineFallback::Refused("forced eager".into()),
+        )
+        .unwrap_err();
+        assert!(e.starts_with("C4") && e.contains("forced eager"), "{e}");
+
+        // C5: a node of a pair without a code-object digest.
+        let mut unbound = p.clone();
+        unbound.nodes[1].kref = None;
+        let e = check(&unbound, &served, &auth.rung_dwords, &hazard, &active).unwrap_err();
+        assert!(e.starts_with("C5") && e.contains("node 1"), "{e}");
+    }
+
+    #[test]
+    fn an_owned_only_pair_resource_outside_vram_refuses_under_the_scalar_argument() {
+        let p = parity_program("gfx1201", &OWNED_ONLY_SYMS);
+        let census = census_for(&p, Some(profile(6, &[3])));
+        let host = gfx1201_host();
+        let join = join_for(&host);
+        let bare = CacheTable::for_arch("gfx1201").unwrap();
+        let home = veto_home("pairs");
+        // The resource the hilo -> attn_post pair communicates through (written by node 1, read by node 2).
+        let pair = 0x7000_0000u64 + (2 << 24);
+        let seen = |b: &Binding| {
+            if b.base == pair {
+                ObservedPlacement::NotVram("gtt".into())
+            } else {
+                ObservedPlacement::Vram
+            }
+        };
+        let ev = ParityEvidence {
+            join: &join,
+            redline: RedlineFallback::Active,
+            placement: &seen,
+            veto_home: &home,
+            policy: ParityPolicy::default(),
+        };
+        let r = run_in(&p, &bare, &host, &vram, &ev, census).1.unwrap_err();
+        assert_eq!(r.scope, ParityScope::Load);
+        assert!(r.reason.contains("is observed outside VRAM"), "{r}");
+    }
+
+    /// n0 loads A0, A1; the route-split visits (topk loads, prod stores): visits 0 and 1 store into a resource
+    /// n0 loaded (a writer-side WAR), visit 2 stores a fresh one (a RAW alone).
+    fn route_split_program() -> KernelProgram {
+        use crate::kernel::tests::{launch, ptr};
+        use crate::kernel::MemClass::*;
+        let x = |k: u64| 0x7000_0000 + (k << 24);
+        let (a0, a1, b, c0, c1, c2, d) = (x(0), x(1), x(2), x(3), x(4), x(5), x(6));
+        let one = |from: u64, to: u64| {
+            launch(
+                &[(0, from), (8, to)],
+                16,
+                vec![ptr(0, &[VmemLoad]), ptr(8, &[VmemStore])],
+            )
+        };
+        let mut launches = vec![launch(
+            &[(0, a0), (8, a1), (16, b)],
+            24,
+            vec![
+                ptr(0, &[VmemLoad]),
+                ptr(8, &[VmemLoad]),
+                ptr(16, &[VmemStore]),
+            ],
+        )];
+        launches.extend([
+            one(b, c0),
+            one(c0, a0),
+            one(a0, c1),
+            one(c1, a1),
+            one(a1, c2),
+            one(c2, d),
+        ]);
+        let symbols = [
+            "embed",
+            "inkling2_fz_route_topk_own_gfx11",
+            "inkling2_fz_route_prod_own_gfx11",
+            "inkling2_fz_route_topk_own_gfx11",
+            "inkling2_fz_route_prod_own_gfx11",
+            "inkling2_fz_route_topk_own_gfx11",
+            "inkling2_fz_route_prod_own_gfx11",
+        ];
+        for (l, s) in launches.iter_mut().zip(symbols) {
+            l.symbol = s.into();
+        }
+        program_for("gfx1201", &launches)
+    }
+
+    #[test]
+    fn off_the_origin_card_the_route_split_writer_side_boundaries_are_served_at_system() {
+        let p = route_split_program();
+        assert_eq!(
+            crate::parity::classify_program(&p),
+            Some((Codec::F16, RouteRow::Split))
+        );
+        let census = census_for(&p, None);
+        assert_ne!(census.digest, census.non_origin_digest);
+        // The pre-writer flag stays on the boundary (it is what the plan decided it for); the rung is System.
+        let system = Visibility {
+            wait_idle: true,
+            acquire: Rung::System,
+            pre_writer: true,
+        };
+        // The origin card keeps the relaxed row: InterNode at all three route boundaries.
+        let (origin_plan, a) = parity_with(&p, &gfx1201_host(), census, ParityPolicy::default());
+        let a = a.unwrap();
+        let parity = a.parity.as_ref().unwrap();
+        assert!(parity.origin && parity.route_split_system_sites.is_empty());
+        for j in [2, 4, 6] {
+            assert_eq!(
+                origin_plan.boundaries[j].visibility.acquire,
+                Rung::InterNode,
+                "{j}"
+            );
+        }
+        // A non-origin card: exactly the boundaries that carry a writer-side WAR (2 and 4) are System, the
+        // RAW-only one (6) is not.
+        let mut board = gfx1201_host();
+        board.kfd_unique_id = "GPU-0123456789abcdef".into();
+        let (served, a) = parity_with(&p, &board, census, ParityPolicy::default());
+        let a = a.unwrap();
+        let parity = a.parity.as_ref().unwrap();
+        assert!(!parity.origin);
+        assert_eq!(parity.route_split_system_sites, vec![2, 4]);
+        assert_eq!(
+            parity.census_digest,
+            std::str::from_utf8(&census.non_origin_digest).unwrap()
+        );
+        for j in [2, 4] {
+            assert_eq!(served.boundaries[j].visibility, system, "{j}");
+            assert!(served.boundaries[j]
+                .edges
+                .iter()
+                .any(|e| e.hazard == Hazard::WarPreWriter));
+        }
+        assert_eq!(served.boundaries[6].visibility.acquire, Rung::InterNode);
+        let system_boundaries: Vec<usize> = (1..served.boundaries.len())
+            .filter(|&j| served.boundaries[j].visibility.acquire == Rung::System)
+            .collect();
+        assert_eq!(system_boundaries, vec![2, 4]);
+        // The origin plan (InterNode there) is refused off the origin card by its digest, and the lowered
+        // plan is refused on the origin card.
+        let e = check_census_on(&p, &origin_plan, census, false).unwrap_err();
+        assert!(
+            e.reason.contains("is not pinned") && e.reason.contains("off the origin card"),
+            "{e}"
+        );
+        assert!(check_census_on(&p, &served, census, false).is_ok());
+        assert!(check_census_on(&p, &origin_plan, census, true).is_ok());
+        assert!(check_census_on(&p, &served, census, true).is_err());
+        // One of the two planted back to InterNode after the lowering is refused off the origin card.
+        let mut planted = served.clone();
+        planted.boundaries[4].visibility.acquire = Rung::InterNode;
+        assert!(check_census_on(&p, &planted, census, false).is_err());
     }
 
     #[test]

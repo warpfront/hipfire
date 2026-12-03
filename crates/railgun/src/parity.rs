@@ -273,6 +273,10 @@ pub struct PinnedCensus<'a> {
     /// [`owned_table_digest`] values of the SERVED plan (candidate + head obligation) that a runtime may
     /// attach under `RedlineParity`. EMPTY = refuse: no captured owned program, or no per-boundary census.
     pub owned_digests: &'a [&'a str],
+    /// The same for a NON-ORIGIN card: the served plan with [`apply_route_split_system`] applied (the route-split
+    /// boundaries that carry a writer-side WAR and have no Redline site lowered to `WaitIdle + System`). Equal to
+    /// `owned_digests` for a fused program (nothing to lower). EMPTY = refuse off the origin card.
+    pub non_origin_digests: &'a [&'a str],
     /// Redline's boundary table for the same body, `None` where no Redline census exists.
     pub redline: Option<RedlineProfile>,
     /// [`redline_table_digest`] of `redline` (pinned beside the owned digest; recomputed by a test).
@@ -364,6 +368,7 @@ pub const PINNED_CENSUS: &[PinnedCensus<'static>] = &[
         codec: Codec::Q8,
         route: RouteRow::Fused,
         owned_digests: &["7c40e94f82b5b89f7f5791a28eb35694d0067a36cc514e570ec97398234cf2fc"],
+        non_origin_digests: &["7c40e94f82b5b89f7f5791a28eb35694d0067a36cc514e570ec97398234cf2fc"],
         redline: Some(RedlineProfile {
             nodes: 1072,
             system: &[1069],
@@ -377,6 +382,7 @@ pub const PINNED_CENSUS: &[PinnedCensus<'static>] = &[
         codec: Codec::Q8,
         route: RouteRow::Split,
         owned_digests: &["dae3eb1c8be428705f6fa9714bb3161fe5818c6e3f2c6d29d8465d0dc4852fb8"],
+        non_origin_digests: &["dfd5c3291e6951c6b7e19cca487b0145f4fd1fd97601b3ad295b9f8f0a82e0bf"],
         redline: Some(RedlineProfile {
             nodes: 1120,
             system: &[1117],
@@ -390,6 +396,7 @@ pub const PINNED_CENSUS: &[PinnedCensus<'static>] = &[
         codec: Codec::F16,
         route: RouteRow::Fused,
         owned_digests: &[],
+        non_origin_digests: &[],
         redline: Some(RedlineProfile {
             nodes: 976,
             system: &[973],
@@ -403,6 +410,7 @@ pub const PINNED_CENSUS: &[PinnedCensus<'static>] = &[
         codec: Codec::F16,
         route: RouteRow::Split,
         owned_digests: &[],
+        non_origin_digests: &[],
         redline: Some(RedlineProfile {
             nodes: 1024,
             system: &[1021],
@@ -416,6 +424,7 @@ pub const PINNED_CENSUS: &[PinnedCensus<'static>] = &[
         codec: Codec::F16,
         route: RouteRow::Fused,
         owned_digests: &[],
+        non_origin_digests: &[],
         redline: None,
         redline_digest: "",
     },
@@ -424,6 +433,7 @@ pub const PINNED_CENSUS: &[PinnedCensus<'static>] = &[
         codec: Codec::F16,
         route: RouteRow::Split,
         owned_digests: &[],
+        non_origin_digests: &[],
         redline: None,
         redline_digest: "",
     },
@@ -432,6 +442,7 @@ pub const PINNED_CENSUS: &[PinnedCensus<'static>] = &[
         codec: Codec::Q8,
         route: RouteRow::Fused,
         owned_digests: &[],
+        non_origin_digests: &[],
         redline: None,
         redline_digest: "",
     },
@@ -440,6 +451,7 @@ pub const PINNED_CENSUS: &[PinnedCensus<'static>] = &[
         codec: Codec::Q8,
         route: RouteRow::Split,
         owned_digests: &[],
+        non_origin_digests: &[],
         redline: None,
         redline_digest: "",
     },
@@ -525,6 +537,37 @@ pub fn owned_only_sites(program: &KernelProgram) -> Vec<(usize, OwnedOnlyClass)>
         }
     }
     out
+}
+
+/// The route-split boundaries `RedlineParity` lowers to `WaitIdle + System` on a NON-ORIGIN card: every
+/// `route_topk_own` -> `route_prod_own` boundary whose plan edges include a writer-side WAR (`WarPreWriter`).
+/// They have no Redline site (Redline runs the fused row), so Redline's rung at the same position cannot
+/// stand behind the relaxed writer-side row there, which only the origin card's `war_pre_writer` and
+/// `pw_motif` probe rows back. 47 of the 48 such boundaries of a gfx1201 split program carry the edge; the
+/// 48th carries a RAW alone and keeps `InterNode`.
+pub fn route_split_writer_sites(program: &KernelProgram, plan: &Pm4Plan) -> Vec<usize> {
+    owned_only_sites(program)
+        .into_iter()
+        .filter(|(j, class)| {
+            *class == OwnedOnlyClass::RouteTopkProd
+                && plan
+                    .boundaries
+                    .get(*j)
+                    .is_some_and(|b| b.edges.iter().any(|e| e.hazard == Hazard::WarPreWriter))
+        })
+        .map(|(j, _)| j)
+        .collect()
+}
+
+/// Lower the [`route_split_writer_sites`] of `plan` to `WaitIdle + System`. Returns the sites.
+pub fn apply_route_split_system(program: &KernelProgram, plan: &mut Pm4Plan) -> Vec<usize> {
+    let sites = route_split_writer_sites(program, plan);
+    for &j in &sites {
+        let v = &mut plan.boundaries[j].visibility;
+        v.wait_idle = true;
+        v.acquire = Rung::System;
+    }
+    sites
 }
 
 #[cfg(test)]
@@ -791,6 +834,29 @@ mod tests {
         for (arch, codec, route, n) in pinned {
             let want = usize::from(arch == "gfx1201" && codec == Codec::Q8);
             assert_eq!(n, want, "{arch} {codec:?} {route:?}");
+        }
+        // The non-origin pins: a fused program has nothing to lower (the same digest), the Q8 split program's
+        // digest is the one with its 47 route-split writer-side boundaries at System, and every cell without an
+        // owned pin has none.
+        for c in PINNED_CENSUS {
+            match (c.arch, c.codec, c.route) {
+                ("gfx1201", Codec::Q8, RouteRow::Fused) => {
+                    assert_eq!(c.non_origin_digests, c.owned_digests)
+                }
+                ("gfx1201", Codec::Q8, RouteRow::Split) => {
+                    assert_eq!(
+                        c.non_origin_digests,
+                        ["dfd5c3291e6951c6b7e19cca487b0145f4fd1fd97601b3ad295b9f8f0a82e0bf"]
+                    );
+                    assert_ne!(c.non_origin_digests, c.owned_digests);
+                }
+                _ => assert!(
+                    c.non_origin_digests.is_empty(),
+                    "{:?} {:?}",
+                    c.codec,
+                    c.route
+                ),
+            }
         }
         // Each cell appears once.
         let mut seen = std::collections::BTreeSet::new();

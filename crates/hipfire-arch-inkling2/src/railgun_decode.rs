@@ -432,7 +432,7 @@ fn parity_diagnostic(a: &G4Attach) -> String {
     let p = a.parity.as_ref();
     format!(
         "authority={} source={:?} census={} cell={:?}/{:?} redline={} head_sites={:?} owned_only_policy={:?} owned_only_sites={} \
-         writer_row_relaxed={} [recorded, not compared: kernel={} amdgpu={} rocm={} firmware={:?} serial={} bus={} subsystem={}]",
+         writer_row_relaxed={} origin_stack={} route_split_system_sites={} [recorded, not compared: kernel={} amdgpu={} rocm={} firmware={:?} serial={} bus={} subsystem={}]",
         a.authority.name(),
         p.map(|p| p.source.as_str()).unwrap_or(""),
         p.map(|p| p.census_digest.as_str()).unwrap_or(""),
@@ -443,6 +443,8 @@ fn parity_diagnostic(a: &G4Attach) -> String {
         p.map(|p| p.owned_only_policy),
         p.map_or(0, |p| p.owned_only_sites.len()),
         p.is_some_and(|p| p.writer_row_relaxed),
+        p.is_some_and(|p| p.origin),
+        p.map_or(0, |p| p.route_split_system_sites.len()),
         h.kernel,
         h.amdgpu_module_version,
         h.rocm_version,
