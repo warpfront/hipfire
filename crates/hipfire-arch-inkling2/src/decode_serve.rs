@@ -1491,7 +1491,19 @@ pub mod owned_glue {
             // modules are loaded above, so with no corpus anywhere the per-user one is built here, once
             // (`railgun-jit-corpus from-cache`), and this same prepare goes on with it. A failure, timeout or
             // missing tool is this load's sticky decline (logged once by the controller): retained PM4 serves.
-            if let Err(e) = crate::owned_program::ensure_corpus(self.gpu, key.recipe.kv_f16) {
+            // The load's gate/up wire names the corpus program: a qt44 artifact keeps its program, a 3-bit-GU
+            // artifact (native qt49 experts) builds the `-gu49-` one that carries the qt49 M1 object.
+            let Some(gu_qt49) = self
+                .bundle
+                .gpu_weights
+                .as_ref()
+                .map(|gw| crate::owned_program::gu_qt49_load(&self.bundle.config, gw))
+            else {
+                return decline_load("inkling2 owned: no gpu weights".into());
+            };
+            if let Err(e) =
+                crate::owned_program::ensure_corpus(self.gpu, key.recipe.kv_f16, gu_qt49)
+            {
                 return decline_load(e);
             }
             let tables = Arc::clone(self.tables.as_ref().expect("registered above"));
@@ -1637,7 +1649,14 @@ pub mod owned_glue {
             .recipe
             .kv_f16;
         let tables = gpu.owned_subst_register()?;
-        crate::owned_program::ensure_corpus(gpu, kv_f16)?;
+        let gu_qt49 = crate::owned_program::gu_qt49_load(
+            &bundle.config,
+            bundle
+                .gpu_weights
+                .as_ref()
+                .ok_or("inkling2 owned: no gpu weights")?,
+        );
+        crate::owned_program::ensure_corpus(gpu, kv_f16, gu_qt49)?;
         let cfg = &bundle.config;
         let gw = bundle
             .gpu_weights
@@ -1825,7 +1844,7 @@ pub fn owned_registry_prelude(gpu: &Gpu) -> Result<(), String> {
         return Ok(());
     }
     if registry_enabled(&gpu.arch_caps, owned_env_enabled()?, || {
-        crate::owned_program::corpus_source(gpu, None)
+        crate::owned_program::corpus_source(gpu, None, None)
     }) {
         hip_bridge::registry::enable_programmatic();
     }

@@ -1092,7 +1092,7 @@ fn load_unload_cycles() {
         );
         assert!(
             !matches!(
-                hipfire_arch_inkling2::owned_program::corpus_source(&gpu, None),
+                hipfire_arch_inkling2::owned_program::corpus_source(&gpu, None, None),
                 hipfire_arch_inkling2::owned_program::CorpusSource::Absent(_)
             ),
             "the owned arm needs a receipt corpus that resolves or can be built on first load"

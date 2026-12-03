@@ -6655,6 +6655,25 @@ pub fn entries(arch: &str, extra_flags: &str) -> Result<Vec<KernelEntry>, Regist
                 "moe_grouped_qt44_a8_sym_m1_down_p7"
             ]
         );
+        // The native qt49 (MQ3G256V2) gate/up one-row twin of a 3-bit-GU artifact: the exact-gfx1201 owned
+        // scope registers it beside the qt44 twin (the experts seam binds it on the qt49 layers).
+        add!(
+            "moe_grouped_qt49_a8_sym_m1",
+            crate::moe_grouped_qt49_a8::expert_m1_qt49::SRC,
+            [
+                "moe_grouped_qt49_a8_sym_m1_gu",
+                "moe_grouped_qt49_a8_sym_m1_gu_p1",
+                "moe_grouped_qt49_a8_sym_m1_gu_p2",
+                "moe_grouped_qt49_a8_sym_m1_gu_p3",
+                "moe_grouped_qt49_a8_sym_m1_gu_p4",
+                "moe_grouped_qt49_a8_sym_m1_gu_p5",
+                "moe_grouped_qt49_a8_sym_m1_gu_p6",
+                "moe_grouped_qt49_a8_sym_m1_gu_p7",
+                "moe_grouped_qt49_a8_sym_m1_gu_p8",
+                "moe_grouped_qt49_a8_sym_m1_gu_p9",
+                "moe_grouped_qt49_a8_sym_m1_gu_p10"
+            ]
+        );
         add!(
             "inkling2_hilo_gemm_flat_gfx12",
             crate::inkling2_hilo::INKLING2_HILO_FLAT_GFX12_HIP_SRC,
@@ -6836,6 +6855,25 @@ pub fn entries(arch: &str, extra_flags: &str) -> Result<Vec<KernelEntry>, Regist
                 "moe_grouped_qt44_a8_sym_m1_down_p5",
                 "moe_grouped_qt44_a8_sym_m1_down_p6",
                 "moe_grouped_qt44_a8_sym_m1_down_p7"
+            ]
+        );
+        // The native qt49 (MQ3G256V2) gate/up one-row twin of a 3-bit-GU artifact: the same exact arches as the
+        // qt44 twin above, launched by `Gpu::gemm_mq3g256v2_moe_grouped_a8_sym` under the qt44 M1 predicate.
+        add!(
+            "moe_grouped_qt49_a8_sym_m1",
+            crate::moe_grouped_qt49_a8::expert_m1_qt49::SRC,
+            [
+                "moe_grouped_qt49_a8_sym_m1_gu",
+                "moe_grouped_qt49_a8_sym_m1_gu_p1",
+                "moe_grouped_qt49_a8_sym_m1_gu_p2",
+                "moe_grouped_qt49_a8_sym_m1_gu_p3",
+                "moe_grouped_qt49_a8_sym_m1_gu_p4",
+                "moe_grouped_qt49_a8_sym_m1_gu_p5",
+                "moe_grouped_qt49_a8_sym_m1_gu_p6",
+                "moe_grouped_qt49_a8_sym_m1_gu_p7",
+                "moe_grouped_qt49_a8_sym_m1_gu_p8",
+                "moe_grouped_qt49_a8_sym_m1_gu_p9",
+                "moe_grouped_qt49_a8_sym_m1_gu_p10"
             ]
         );
         // The fused W4A8 down producer is also the gfx1100 body's (ffn_activation.rs).
@@ -13005,7 +13043,7 @@ mod tests {
         }
         // R9700 owned decode corpus programs (`inkling2-owned-decode-{f16,q8}-gfx1201`): the body modules the
         // closed program keeps and its closure objects (exact gfx1201 owned scope only).
-        const R9_OWNED_BODY_ADDED_MODULES: [&str; 13] = [
+        const R9_OWNED_BODY_ADDED_MODULES: [&str; 14] = [
             "inkling2_embed",
             "copy_rows_strided_f32",
             "inkling2_fuse_post",
@@ -13014,6 +13052,7 @@ mod tests {
             "logit_softcap_f32",
             "kv_cache_write_q8_0_ring",
             "moe_grouped_qt44_a8_sym_m1",
+            "moe_grouped_qt49_a8_sym_m1",
             "inkling2_hilo_gemm_flat_gfx12",
             "inkling2_fuse_row_segs_flat_gfx12",
             "inkling2_fuse_post_own_gfx11",

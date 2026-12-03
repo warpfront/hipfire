@@ -175,6 +175,75 @@ pub const EMBEDDED_PROGRAMS: &[EmbeddedProgram] = &[
         arch: "gfx1201",
         jsonl: include_str!("../programs/inkling2-owned-decode-q8-fused-gfx1201.jsonl"),
     },
+    // The same programs for a 3-bit-GU artifact (native qt49 / MQ3G256V2 routed gate/up, qt44 down): each is
+    // its qt44 program above with the gate/up one-row node swapped for the qt49 twin
+    // `moe_grouped_qt49_a8_sym_m1_gu` (module `moe_grouped_qt49_a8_sym_m1`); the stock Halo body also swaps
+    // its grouped gate/up entry. A qt44 artifact keeps the programs above byte for byte.
+    EmbeddedProgram {
+        id: "inkling2-ar-decode-gu49-gfx1201",
+        arch: "gfx1201",
+        jsonl: include_str!("../programs/inkling2-ar-decode-gu49-gfx1201.jsonl"),
+    },
+    EmbeddedProgram {
+        id: "inkling2-ar-decode-gu49-gfx1100",
+        arch: "gfx1100",
+        jsonl: include_str!("../programs/inkling2-ar-decode-gu49-gfx1100.jsonl"),
+    },
+    EmbeddedProgram {
+        id: "inkling2-ar-decode-gu49-gfx1151",
+        arch: "gfx1151",
+        jsonl: include_str!("../programs/inkling2-ar-decode-gu49-gfx1151.jsonl"),
+    },
+    EmbeddedProgram {
+        id: "inkling2-owned-decode-f16-gu49-gfx1100",
+        arch: "gfx1100",
+        jsonl: include_str!("../programs/inkling2-owned-decode-f16-gu49-gfx1100.jsonl"),
+    },
+    EmbeddedProgram {
+        id: "inkling2-owned-decode-q8-gu49-gfx1100",
+        arch: "gfx1100",
+        jsonl: include_str!("../programs/inkling2-owned-decode-q8-gu49-gfx1100.jsonl"),
+    },
+    EmbeddedProgram {
+        id: "inkling2-owned-decode-f16-fused-gu49-gfx1100",
+        arch: "gfx1100",
+        jsonl: include_str!("../programs/inkling2-owned-decode-f16-fused-gu49-gfx1100.jsonl"),
+    },
+    EmbeddedProgram {
+        id: "inkling2-owned-decode-q8-fused-gu49-gfx1100",
+        arch: "gfx1100",
+        jsonl: include_str!("../programs/inkling2-owned-decode-q8-fused-gu49-gfx1100.jsonl"),
+    },
+    EmbeddedProgram {
+        id: "inkling2-owned-decode-f16-gu49-gfx1151",
+        arch: "gfx1151",
+        jsonl: include_str!("../programs/inkling2-owned-decode-f16-gu49-gfx1151.jsonl"),
+    },
+    EmbeddedProgram {
+        id: "inkling2-owned-decode-q8-gu49-gfx1151",
+        arch: "gfx1151",
+        jsonl: include_str!("../programs/inkling2-owned-decode-q8-gu49-gfx1151.jsonl"),
+    },
+    EmbeddedProgram {
+        id: "inkling2-owned-decode-f16-gu49-gfx1201",
+        arch: "gfx1201",
+        jsonl: include_str!("../programs/inkling2-owned-decode-f16-gu49-gfx1201.jsonl"),
+    },
+    EmbeddedProgram {
+        id: "inkling2-owned-decode-q8-gu49-gfx1201",
+        arch: "gfx1201",
+        jsonl: include_str!("../programs/inkling2-owned-decode-q8-gu49-gfx1201.jsonl"),
+    },
+    EmbeddedProgram {
+        id: "inkling2-owned-decode-f16-fused-gu49-gfx1201",
+        arch: "gfx1201",
+        jsonl: include_str!("../programs/inkling2-owned-decode-f16-fused-gu49-gfx1201.jsonl"),
+    },
+    EmbeddedProgram {
+        id: "inkling2-owned-decode-q8-fused-gu49-gfx1201",
+        arch: "gfx1201",
+        jsonl: include_str!("../programs/inkling2-owned-decode-q8-fused-gu49-gfx1201.jsonl"),
+    },
 ];
 
 pub struct FromCacheOptions {

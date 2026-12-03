@@ -70,25 +70,52 @@ pub const PROGRAM_Q8_FUSED_GFX1100: &str = "inkling2-owned-decode-q8-fused-gfx11
 pub const PROGRAM_F16_FUSED_GFX1201: &str = "inkling2-owned-decode-f16-fused-gfx1201";
 pub const PROGRAM_Q8_FUSED_GFX1201: &str = "inkling2-owned-decode-q8-fused-gfx1201";
 
-/// The corpus program of a load's KV codec on `arch`; under the lab fused route-row switch the fused list
-/// (its node set names the fused kernel the owned scope launches).
-pub fn program_id(arch: OwnedArch, kv_f16: bool) -> &'static str {
+/// The corpus programs of a load whose routed gate/up experts are native qt49 (`MQ3G256V2`): the qt44 program with
+/// the gate/up M1 node `moe_grouped_qt44_a8_sym_m1_gu` replaced by `moe_grouped_qt49_a8_sym_m1_gu` (module
+/// `moe_grouped_qt49_a8_sym_m1`). The qt44 programs above are untouched, so a qt44 artifact never names, loads or
+/// builds a qt49 object.
+pub const PROGRAM_F16_GU49: &str = "inkling2-owned-decode-f16-gu49-gfx1100";
+pub const PROGRAM_Q8_GU49: &str = "inkling2-owned-decode-q8-gu49-gfx1100";
+pub const PROGRAM_F16_GU49_GFX1151: &str = "inkling2-owned-decode-f16-gu49-gfx1151";
+pub const PROGRAM_Q8_GU49_GFX1151: &str = "inkling2-owned-decode-q8-gu49-gfx1151";
+pub const PROGRAM_F16_GU49_GFX1201: &str = "inkling2-owned-decode-f16-gu49-gfx1201";
+pub const PROGRAM_Q8_GU49_GFX1201: &str = "inkling2-owned-decode-q8-gu49-gfx1201";
+/// The qt49 gate/up route-row A/B programs (the fused node in place of the pair), exact gfx1100 and gfx1201.
+pub const PROGRAM_F16_FUSED_GU49_GFX1100: &str = "inkling2-owned-decode-f16-fused-gu49-gfx1100";
+pub const PROGRAM_Q8_FUSED_GU49_GFX1100: &str = "inkling2-owned-decode-q8-fused-gu49-gfx1100";
+pub const PROGRAM_F16_FUSED_GU49_GFX1201: &str = "inkling2-owned-decode-f16-fused-gu49-gfx1201";
+pub const PROGRAM_Q8_FUSED_GU49_GFX1201: &str = "inkling2-owned-decode-q8-fused-gu49-gfx1201";
+
+/// The corpus program of a load's KV codec and gate/up wire (`gu_qt49`: the load's gate_up experts are qt49 in at
+/// least one layer, [`gu_qt49_load`]) on `arch`; under the lab fused route-row switch the fused list (its node
+/// set names the fused kernel the owned scope launches).
+pub fn program_id(arch: OwnedArch, kv_f16: bool, gu_qt49: bool) -> &'static str {
     if rdna_compute::inkling2_fuse_row::route_row_fused_selected() {
-        match (arch, kv_f16) {
-            (OwnedArch::Gfx1100, true) => return PROGRAM_F16_FUSED_GFX1100,
-            (OwnedArch::Gfx1100, false) => return PROGRAM_Q8_FUSED_GFX1100,
-            (OwnedArch::Gfx1201, true) => return PROGRAM_F16_FUSED_GFX1201,
-            (OwnedArch::Gfx1201, false) => return PROGRAM_Q8_FUSED_GFX1201,
-            (OwnedArch::Gfx1151, _) => {}
+        match (arch, kv_f16, gu_qt49) {
+            (OwnedArch::Gfx1100, true, false) => return PROGRAM_F16_FUSED_GFX1100,
+            (OwnedArch::Gfx1100, false, false) => return PROGRAM_Q8_FUSED_GFX1100,
+            (OwnedArch::Gfx1201, true, false) => return PROGRAM_F16_FUSED_GFX1201,
+            (OwnedArch::Gfx1201, false, false) => return PROGRAM_Q8_FUSED_GFX1201,
+            (OwnedArch::Gfx1100, true, true) => return PROGRAM_F16_FUSED_GU49_GFX1100,
+            (OwnedArch::Gfx1100, false, true) => return PROGRAM_Q8_FUSED_GU49_GFX1100,
+            (OwnedArch::Gfx1201, true, true) => return PROGRAM_F16_FUSED_GU49_GFX1201,
+            (OwnedArch::Gfx1201, false, true) => return PROGRAM_Q8_FUSED_GU49_GFX1201,
+            (OwnedArch::Gfx1151, _, _) => {}
         }
     }
-    match (arch, kv_f16) {
-        (OwnedArch::Gfx1100, true) => PROGRAM_F16,
-        (OwnedArch::Gfx1100, false) => PROGRAM_Q8,
-        (OwnedArch::Gfx1151, true) => PROGRAM_F16_GFX1151,
-        (OwnedArch::Gfx1151, false) => PROGRAM_Q8_GFX1151,
-        (OwnedArch::Gfx1201, true) => PROGRAM_F16_GFX1201,
-        (OwnedArch::Gfx1201, false) => PROGRAM_Q8_GFX1201,
+    match (arch, kv_f16, gu_qt49) {
+        (OwnedArch::Gfx1100, true, false) => PROGRAM_F16,
+        (OwnedArch::Gfx1100, false, false) => PROGRAM_Q8,
+        (OwnedArch::Gfx1151, true, false) => PROGRAM_F16_GFX1151,
+        (OwnedArch::Gfx1151, false, false) => PROGRAM_Q8_GFX1151,
+        (OwnedArch::Gfx1201, true, false) => PROGRAM_F16_GFX1201,
+        (OwnedArch::Gfx1201, false, false) => PROGRAM_Q8_GFX1201,
+        (OwnedArch::Gfx1100, true, true) => PROGRAM_F16_GU49,
+        (OwnedArch::Gfx1100, false, true) => PROGRAM_Q8_GU49,
+        (OwnedArch::Gfx1151, true, true) => PROGRAM_F16_GU49_GFX1151,
+        (OwnedArch::Gfx1151, false, true) => PROGRAM_Q8_GU49_GFX1151,
+        (OwnedArch::Gfx1201, true, true) => PROGRAM_F16_GU49_GFX1201,
+        (OwnedArch::Gfx1201, false, true) => PROGRAM_Q8_GU49_GFX1201,
     }
 }
 
@@ -182,32 +209,51 @@ fn locate_corpus_tool() -> Option<PathBuf> {
 /// The per-user corpus directory of a codec program of `arch`: `<cache root>/railgun-corpus/<program id>`.
 /// Named by program, not arch: a publication replaces its directory wholesale, so the codec programs and the
 /// Raon decode program (which owns `<cache root>/railgun-corpus/<arch>`) must not share one.
-fn local_dir(hot_dir: &Path, arch: OwnedArch, kv_f16: bool) -> PathBuf {
-    local_corpus_dir(hot_dir, program_id(arch, kv_f16))
+fn local_dir(hot_dir: &Path, arch: OwnedArch, kv_f16: bool, gu_qt49: bool) -> PathBuf {
+    local_corpus_dir(hot_dir, program_id(arch, kv_f16, gu_qt49))
 }
 
-/// Where this process's owned program corpus comes from. `kv_f16` is the load's codec; `None` (the registry
-/// prelude, which runs before the codec is read) looks in both codecs' per-user directories. The corpus tool
-/// is looked up here; a caller that also runs it ([`ensure_corpus`]) locates it once and uses
-/// [`corpus_source_with`], so what it decided on and what it spawns can never differ.
-pub fn corpus_source(gpu: &Gpu, kv_f16: Option<bool>) -> CorpusSource {
-    corpus_source_with(gpu, kv_f16, locate_corpus_tool().is_some())
+/// The per-user corpus directories a load with codec `kv_f16` and gate/up wire `gu_qt49` may resolve its corpus
+/// from; `None` on either axis spans both values (the registry prelude knows neither). Order: F16 before Q8, qt44
+/// before qt49.
+fn local_dirs(
+    hot_dir: &Path,
+    arch: OwnedArch,
+    kv_f16: Option<bool>,
+    gu_qt49: Option<bool>,
+) -> Vec<PathBuf> {
+    let mut v = Vec::new();
+    for f16 in [true, false] {
+        for gu in [false, true] {
+            if kv_f16.is_none_or(|k| k == f16) && gu_qt49.is_none_or(|w| w == gu) {
+                v.push(local_dir(hot_dir, arch, f16, gu));
+            }
+        }
+    }
+    v
+}
+
+/// Where this process's owned program corpus comes from. `kv_f16` is the load's codec and `gu_qt49` its gate/up
+/// wire; `None` (the registry prelude, which runs before either is read) looks in every per-user directory of the
+/// arch. The corpus tool is looked up here; a caller that also runs it ([`ensure_corpus`]) locates it once and
+/// uses [`corpus_source_with`], so what it decided on and what it spawns can never differ.
+pub fn corpus_source(gpu: &Gpu, kv_f16: Option<bool>, gu_qt49: Option<bool>) -> CorpusSource {
+    corpus_source_with(gpu, kv_f16, gu_qt49, locate_corpus_tool().is_some())
 }
 
 /// [`corpus_source`] with the corpus tool's lookup result (`binary`) supplied by the caller.
-pub fn corpus_source_with(gpu: &Gpu, kv_f16: Option<bool>, binary: bool) -> CorpusSource {
+pub fn corpus_source_with(
+    gpu: &Gpu,
+    kv_f16: Option<bool>,
+    gu_qt49: Option<bool>,
+    binary: bool,
+) -> CorpusSource {
     let arch = match owned_arch(gpu) {
         Ok(a) => a,
         Err(why) => return CorpusSource::Absent(why),
     };
     let ctx = gpu.railgun_provision_context();
-    let local: Vec<PathBuf> = match kv_f16 {
-        Some(f16) => vec![local_dir(&ctx.hot_dir, arch, f16)],
-        None => vec![
-            local_dir(&ctx.hot_dir, arch, true),
-            local_dir(&ctx.hot_dir, arch, false),
-        ],
-    };
+    let local = local_dirs(&ctx.hot_dir, arch, kv_f16, gu_qt49);
     let explicit = explicit_corpus_dir();
     let pack = gpu.railgun_pack_corpus_dir();
     resolve_corpus(
@@ -265,20 +311,20 @@ pub fn ensure_corpus_with(
 /// the owned modules are loaded, build the per-user corpus when none resolves (loading railgun's transport
 /// kernels into the hot cache first). `Err` is the load-sticky decline reason (a failure, timeout or missing
 /// tool): the retained PM4 route serves, never an error.
-pub fn ensure_corpus(gpu: &mut Gpu, kv_f16: bool) -> Result<PathBuf, String> {
+pub fn ensure_corpus(gpu: &mut Gpu, kv_f16: bool, gu_qt49: bool) -> Result<PathBuf, String> {
     let arch = owned_arch(gpu)?;
     let ctx = gpu.railgun_provision_context();
-    let out_dir = local_dir(&ctx.hot_dir, arch, kv_f16);
+    let out_dir = local_dir(&ctx.hot_dir, arch, kv_f16, gu_qt49);
     let spec = ProvisionSpec {
         arch: ctx.arch,
-        program: program_id(arch, kv_f16).to_owned(),
+        program: program_id(arch, kv_f16, gu_qt49).to_owned(),
         toolchain_id: ctx.toolchain_id,
         hot_dir: ctx.hot_dir,
         pack_dir: ctx.installed_pack_dir,
         out_dir,
     };
     let binary = locate_corpus_tool();
-    let source = corpus_source_with(gpu, Some(kv_f16), binary.is_some());
+    let source = corpus_source_with(gpu, Some(kv_f16), Some(gu_qt49), binary.is_some());
     ensure_corpus_with(
         source,
         &spec,
@@ -603,6 +649,12 @@ pub fn gu_qt49_visits(cfg: &Inkling2Config, weights: &Inkling2GpuWeights) -> usi
         .count()
 }
 
+/// Whether any layer of the load stores its routed gate_up experts as qt49: the load's corpus program is the
+/// `-gu49-` one ([`program_id`]). A qt44 artifact is `false`, so it keeps its program, its census and its corpus.
+pub fn gu_qt49_load(cfg: &Inkling2Config, weights: &Inkling2GpuWeights) -> bool {
+    gu_qt49_visits(cfg, weights) > 0
+}
+
 /// [`check_census`] against the approved census of `arch` ([`approved_census_on`]).
 pub fn check_census_for<'a>(
     arch: OwnedArch,
@@ -745,9 +797,14 @@ pub struct FactsSource<'a> {
 }
 
 impl<'a> FactsSource<'a> {
-    pub fn open(gpu: &Gpu, tables: &'a OwnedTables, kv_f16: bool) -> Result<Self, String> {
+    pub fn open(
+        gpu: &Gpu,
+        tables: &'a OwnedTables,
+        kv_f16: bool,
+        gu_qt49: bool,
+    ) -> Result<Self, String> {
         let dir =
-            match corpus_source(gpu, Some(kv_f16)) {
+            match corpus_source(gpu, Some(kv_f16), Some(gu_qt49)) {
                 CorpusSource::Found(dir) => dir,
                 CorpusSource::Provisionable => return Err(
                     "no receipt corpus: the per-user corpus has not been built for this install"
@@ -1435,9 +1492,10 @@ pub fn build_program(
     let ops = collect_body(gpu, cfg, weights, state, arena, plan, Arc::clone(tables))?;
     // The gate/up M1 launches of a qt49 layer are the qt49 twin: re-key the approved census of the registered
     // route-row closure by the loader's per-layer wire dtype (qt44 artifacts: unchanged).
+    let gu_visits = gu_qt49_visits(cfg, weights);
     let want = census_with_gu_qt49(
         approved_census_route(arch, kv_f16, tables.route_row_mode()),
-        gu_qt49_visits(cfg, weights),
+        gu_visits,
     )?;
     check_census_against(
         arch,
@@ -1448,7 +1506,7 @@ pub fn build_program(
         kv_f16,
         &want,
     )?;
-    let mut src = FactsSource::open(gpu, tables, kv_f16)?;
+    let mut src = FactsSource::open(gpu, tables, kv_f16, gu_visits > 0)?;
     let view = GpuView(gpu);
     let records = launch_records(&ops, &mut |sha, sym| src.facts(sha, sym), &|addr| {
         view.probe(addr)
@@ -2064,8 +2122,8 @@ mod tests {
     fn each_codec_program_has_its_own_local_directory_apart_from_raons() {
         let hot = Path::new("/cache/gfx1100");
         let (f16, q8) = (
-            local_dir(hot, OwnedArch::Gfx1100, true),
-            local_dir(hot, OwnedArch::Gfx1100, false),
+            local_dir(hot, OwnedArch::Gfx1100, true, false),
+            local_dir(hot, OwnedArch::Gfx1100, false, false),
         );
         assert_eq!(
             f16,
@@ -2089,22 +2147,127 @@ mod tests {
         for kv_f16 in [true, false] {
             let codec = if kv_f16 { "f16" } else { "q8" };
             assert_eq!(
-                program_id(OwnedArch::Gfx1151, kv_f16),
+                program_id(OwnedArch::Gfx1151, kv_f16, false),
                 format!("inkling2-owned-decode-{codec}-gfx1151")
             );
             assert_eq!(
-                local_dir(hot, OwnedArch::Gfx1151, kv_f16),
+                local_dir(hot, OwnedArch::Gfx1151, kv_f16, false),
                 p(&format!(
                     "/cache/railgun-corpus/inkling2-owned-decode-{codec}-gfx1151"
                 ))
             );
             assert_ne!(
-                program_id(OwnedArch::Gfx1151, kv_f16),
-                program_id(OwnedArch::Gfx1100, kv_f16)
+                program_id(OwnedArch::Gfx1151, kv_f16, false),
+                program_id(OwnedArch::Gfx1100, kv_f16, false)
             );
         }
-        assert_eq!(program_id(OwnedArch::Gfx1100, true), PROGRAM_F16);
-        assert_eq!(program_id(OwnedArch::Gfx1100, false), PROGRAM_Q8);
+        assert_eq!(program_id(OwnedArch::Gfx1100, true, false), PROGRAM_F16);
+        assert_eq!(program_id(OwnedArch::Gfx1100, false, false), PROGRAM_Q8);
+    }
+
+    /// A qt49 gate/up load has its own program and local directory per arch and codec; the qt44 ids are the
+    /// ones they always were, and the gu49 ids never alias a qt44 one, a Raon directory or each other.
+    #[test]
+    fn the_qt49_gate_up_programs_have_their_own_ids_and_local_directories() {
+        let mut seen = std::collections::BTreeSet::new();
+        for arch in OwnedArch::ALL {
+            let hot = PathBuf::from(format!("/cache/{}", arch.name()));
+            let raon = local_corpus_dir(&hot, arch.name());
+            for kv_f16 in [true, false] {
+                let codec = if kv_f16 { "f16" } else { "q8" };
+                let (qt44, qt49) = (
+                    program_id(arch, kv_f16, false),
+                    program_id(arch, kv_f16, true),
+                );
+                assert_eq!(
+                    qt44,
+                    format!("inkling2-owned-decode-{codec}-{}", arch.name())
+                );
+                assert_eq!(
+                    qt49,
+                    format!("inkling2-owned-decode-{codec}-gu49-{}", arch.name())
+                );
+                for (id, gu) in [(qt44, false), (qt49, true)] {
+                    assert!(seen.insert(id), "{id}");
+                    let d = local_dir(&hot, arch, kv_f16, gu);
+                    assert_eq!(d, local_corpus_dir(&hot, id));
+                    assert_ne!(d, raon);
+                }
+            }
+        }
+        assert_eq!(seen.len(), 12);
+        assert_eq!(program_id(OwnedArch::Gfx1100, true, true), PROGRAM_F16_GU49);
+        assert_eq!(program_id(OwnedArch::Gfx1100, false, true), PROGRAM_Q8_GU49);
+        assert_eq!(
+            program_id(OwnedArch::Gfx1151, true, true),
+            PROGRAM_F16_GU49_GFX1151
+        );
+        assert_eq!(
+            program_id(OwnedArch::Gfx1151, false, true),
+            PROGRAM_Q8_GU49_GFX1151
+        );
+    }
+
+    /// The exact-gfx1201 qt49 programs and the qt49 route-row A/B (fused) programs of gfx1100 and gfx1201 are the
+    /// embedded ids `inkling2-owned-decode-{codec}[-fused]-gu49-{arch}` (the `railgun-jitcorpus` list spells the
+    /// same ids); none aliases a qt44 or another gu49 program.
+    #[test]
+    fn the_gfx1201_and_fused_qt49_program_ids_follow_the_embedded_naming() {
+        assert_eq!(
+            program_id(OwnedArch::Gfx1201, true, true),
+            PROGRAM_F16_GU49_GFX1201
+        );
+        assert_eq!(
+            program_id(OwnedArch::Gfx1201, false, true),
+            PROGRAM_Q8_GU49_GFX1201
+        );
+        let mut seen = std::collections::BTreeSet::new();
+        for (id, codec, arch) in [
+            (PROGRAM_F16_GU49_GFX1201, "f16", "gfx1201"),
+            (PROGRAM_Q8_GU49_GFX1201, "q8", "gfx1201"),
+            (PROGRAM_F16_FUSED_GU49_GFX1100, "f16", "gfx1100"),
+            (PROGRAM_Q8_FUSED_GU49_GFX1100, "q8", "gfx1100"),
+            (PROGRAM_F16_FUSED_GU49_GFX1201, "f16", "gfx1201"),
+            (PROGRAM_Q8_FUSED_GU49_GFX1201, "q8", "gfx1201"),
+        ] {
+            let want = if id.contains("-fused-") {
+                format!("inkling2-owned-decode-{codec}-fused-gu49-{arch}")
+            } else {
+                format!("inkling2-owned-decode-{codec}-gu49-{arch}")
+            };
+            assert_eq!(id, want);
+            assert!(seen.insert(id), "{id}");
+        }
+        assert_eq!(seen.len(), 6);
+    }
+
+    /// The resolver looks exactly where the load's program would publish: a known codec and wire name one
+    /// directory; an unknown axis spans both of its values. A qt44 load never looks in a qt49 directory.
+    #[test]
+    fn the_local_directories_follow_the_codec_and_the_gate_up_wire() {
+        let hot = Path::new("/cache/gfx1100");
+        let d = |f16, gu| local_dir(hot, OwnedArch::Gfx1100, f16, gu);
+        let a = OwnedArch::Gfx1100;
+        assert_eq!(
+            local_dirs(hot, a, Some(true), Some(false)),
+            [d(true, false)]
+        );
+        assert_eq!(
+            local_dirs(hot, a, Some(false), Some(true)),
+            [d(false, true)]
+        );
+        assert_eq!(
+            local_dirs(hot, a, Some(true), None),
+            [d(true, false), d(true, true)]
+        );
+        assert_eq!(
+            local_dirs(hot, a, None, Some(false)),
+            [d(true, false), d(false, false)]
+        );
+        assert_eq!(local_dirs(hot, a, None, None).len(), 4);
+        for f16 in [true, false] {
+            assert!(!local_dirs(hot, a, Some(f16), Some(false)).contains(&d(f16, true)));
+        }
     }
 
     /// The R9700 programs have their own directories and ids: a gfx1201 load never reads, builds or
@@ -2115,20 +2278,29 @@ mod tests {
         for kv_f16 in [true, false] {
             let codec = if kv_f16 { "f16" } else { "q8" };
             assert_eq!(
-                program_id(OwnedArch::Gfx1201, kv_f16),
+                program_id(OwnedArch::Gfx1201, kv_f16, false),
                 format!("inkling2-owned-decode-{codec}-gfx1201")
             );
             assert_eq!(
-                local_dir(hot, OwnedArch::Gfx1201, kv_f16),
+                local_dir(hot, OwnedArch::Gfx1201, kv_f16, false),
                 p(&format!(
                     "/cache/railgun-corpus/inkling2-owned-decode-{codec}-gfx1201"
                 ))
             );
-            for other in [OwnedArch::Gfx1100, OwnedArch::Gfx1151] {
-                assert_ne!(
-                    program_id(OwnedArch::Gfx1201, kv_f16),
-                    program_id(other, kv_f16)
-                );
+            // The qt49 gate/up wire has its own program and directory on the R9700 too.
+            assert_eq!(
+                local_dir(hot, OwnedArch::Gfx1201, kv_f16, true),
+                p(&format!(
+                    "/cache/railgun-corpus/inkling2-owned-decode-{codec}-gu49-gfx1201"
+                ))
+            );
+            for gu in [false, true] {
+                for other in [OwnedArch::Gfx1100, OwnedArch::Gfx1151] {
+                    assert_ne!(
+                        program_id(OwnedArch::Gfx1201, kv_f16, gu),
+                        program_id(other, kv_f16, gu)
+                    );
+                }
             }
         }
     }
@@ -2158,7 +2330,7 @@ mod tests {
                     arch: "gfx1100".into(),
                     program: PROGRAM_F16.into(),
                     toolchain_id: "AMD clang version test".into(),
-                    out_dir: local_dir(&hot, OwnedArch::Gfx1100, true),
+                    out_dir: local_dir(&hot, OwnedArch::Gfx1100, true, false),
                     hot_dir: hot,
                     pack_dir: None,
                 };

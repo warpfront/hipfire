@@ -13,6 +13,9 @@
 //!   object (its sha256 equals the `railgun-cert` fixture). The families of the other work items are still
 //!   open on the base this file lands on, so the collected symbol multiset is printed against the approved
 //!   gfx1201 census and only its expert rows are asserted.
+//!   On a 3-bit-GU artifact (native qt49 gate/up) the gate/up launches of the qt49 visits are the certified qt49
+//!   twin `moe_grouped_qt49_a8_sym_m1_gu` (`expert_m1_qt49::bound_count`, the loader-keyed census
+//!   `owned_program::census_with_gu_qt49`); down stays the qt44 twin and no incumbent entry remains.
 //! * `r9_owned_expert_tables_match_the_loader`: `owned_program::expected_tables` over the live load
 //!   (per layer the gate/up and down expert tables, `M * (K / 256) * 136` byte owners) equals the live device
 //!   words of every expert table, entry for entry, and one swapped entry is refused by `check_table_bytes`.
@@ -39,8 +42,9 @@ use hipfire_arch_inkling2::config::Inkling2Config;
 use hipfire_arch_inkling2::decode_step::{plan_decode_step, DecodeStepPlan};
 use hipfire_arch_inkling2::gpu::upload;
 use hipfire_arch_inkling2::owned_program::{
-    approved_census_on, build_program, check_census_route, check_table_bytes, collect_body,
-    expected_tables, DeviceView, GpuView, WEIGHT_TABLES,
+    approved_census_route, build_program, census_with_gu_qt49, check_census_against,
+    check_table_bytes, collect_body, expected_tables, gu_qt49_load, gu_qt49_visits, DeviceView,
+    GpuView, WEIGHT_TABLES,
 };
 use hipfire_arch_inkling2::weights::Inkling2Weights;
 use hipfire_arch_inkling2::{
@@ -49,6 +53,7 @@ use hipfire_arch_inkling2::{
 use hipfire_runtime::hfq::HfqFile;
 use oracle::{prefill, reset, tokens};
 use rdna_compute::moe_grouped_qt44_iu4::expert_m1;
+use rdna_compute::moe_grouped_qt49_a8::expert_m1_qt49;
 use rdna_compute::owned_subst::OwnedArch;
 use rdna_compute::plan_sink::PlannedOp;
 use rdna_compute::Gpu;
@@ -122,7 +127,15 @@ fn r9_owned_scope_binds_every_expert_launch() {
     let mut l = Vec::new();
     forward_decode_frozen(&mut b, &mut gpu, toks[0], 0, &mut l).expect("warm frozen step");
     let tables = gpu.owned_subst_register().expect("owned registration");
-    let want = approved_census_on(OwnedArch::Gfx1201, kv_f16);
+    // A 3-bit-GU artifact (native qt49 gate/up in `q49` of the 48 visits) re-keys the gate/up M1 launches of those
+    // visits to the qt49 twin; a qt44 artifact has `q49 == 0` and the census is the approved one, unchanged.
+    let q49 = gu_qt49_visits(&b.config, b.gpu_weights.as_ref().unwrap());
+    let route = tables.route_row_mode();
+    let want = census_with_gu_qt49(
+        approved_census_route(OwnedArch::Gfx1201, kv_f16, route),
+        q49,
+    )
+    .expect("loader-keyed census");
     let want_n: usize = want.values().sum();
     for ctx in [128usize, 2048] {
         positioned(&mut gpu, &mut b, ctx, &toks);
@@ -132,9 +145,11 @@ fn r9_owned_scope_binds_every_expert_launch() {
         let gw = b.gpu_weights.as_ref().unwrap();
         let arena = gs.decode_arena.as_ref().unwrap();
         expert_m1::reset_bound();
+        expert_m1_qt49::reset_bound();
         let ops = collect_body(&mut gpu, &b.config, gw, gs, arena, &plan, tables.clone())
             .unwrap_or_else(|e| panic!("collect at ctx {ctx}: {e}"));
         let bound = expert_m1::bound_counts();
+        let bound49 = expert_m1_qt49::bound_count();
         let mut census: BTreeMap<&str, usize> = BTreeMap::new();
         for o in &ops {
             if let PlannedOp::Kernel(k) = o {
@@ -143,6 +158,10 @@ fn r9_owned_scope_binds_every_expert_launch() {
         }
         let n_gu = census
             .get(expert_m1::SYMBOL_GU)
+            .copied()
+            .unwrap_or_default();
+        let n_gu49 = census
+            .get(expert_m1_qt49::SYMBOL_GU)
             .copied()
             .unwrap_or_default();
         let n_down = census
@@ -155,14 +174,13 @@ fn r9_owned_scope_binds_every_expert_launch() {
             .map(|(_, n)| *n)
             .sum();
         println!(
-            "R9-OWNED-BIND codec {} ctx {ctx}: ops {} (approved {want_n}) bound(gu,down)={bound:?} m1 symbols gu {n_gu} down {n_down} incumbent fallback {n_inc}",
+            "R9-OWNED-BIND codec {} ctx {ctx}: ops {} (approved {want_n}) bound(gu,down)={bound:?} bound qt49 gu {bound49} m1 symbols gu {n_gu} gu49 {n_gu49} down {n_down} incumbent fallback {n_inc}",
             if kv_f16 { "f16" } else { "q8" },
             ops.len(),
         );
         // The collected body against the approved census with the mix PM family collapsed to its census key
         // (`census_of_for`): the 169 mix launches are the `inkling2_fz_mix_norm_rot_f32_pm_<shape>_gfx1201`
         // twins, counted per family. (Counting them by raw symbol against the family key printed 0 of 169.)
-        let route = tables.route_row_mode();
         let syms: Vec<&str> = census
             .iter()
             .flat_map(|(s, n)| std::iter::repeat(*s).take(*n))
@@ -172,18 +190,28 @@ fn r9_owned_scope_binds_every_expert_launch() {
             .filter(|s| s.starts_with("inkling2_fz_mix_norm_rot_") && s.contains("_pm_"))
             .count();
         println!("R9-OWNED-MIX ctx {ctx}: {mix} mix PM launches collected");
-        check_census_route(OwnedArch::Gfx1201, route, syms.iter().copied(), kv_f16)
+        check_census_against(OwnedArch::Gfx1201, syms.iter().copied(), kv_f16, &want)
             .unwrap_or_else(|e| panic!("ctx {ctx}: {e}"));
-        assert_eq!(bound, [48, 48], "ctx {ctx}: selector bind count");
         assert_eq!(
-            (n_gu, n_down, n_inc),
-            (48, 48, 0),
+            bound,
+            [48 - q49 as u64, 48],
+            "ctx {ctx}: qt44 selector bind count"
+        );
+        assert_eq!(bound49, q49 as u64, "ctx {ctx}: qt49 selector bind count");
+        assert_eq!(
+            (n_gu, n_gu49, n_down, n_inc),
+            (48 - q49, q49, 48, 0),
             "ctx {ctx}: expert symbols"
         );
         assert_eq!(
-            want.get(expert_m1::SYMBOL_GU).copied(),
-            Some(n_gu),
-            "ctx {ctx}: approved gate/up rows"
+            want.get(expert_m1::SYMBOL_GU).copied().unwrap_or(0),
+            n_gu,
+            "ctx {ctx}: approved qt44 gate/up rows"
+        );
+        assert_eq!(
+            want.get(expert_m1_qt49::SYMBOL_GU).copied().unwrap_or(0),
+            n_gu49,
+            "ctx {ctx}: approved qt49 gate/up rows"
         );
         assert_eq!(
             want.get(expert_m1::SYMBOL_DOWN).copied(),
@@ -245,9 +273,12 @@ fn r9_owned_build_program_on_the_live_load() {
     let tables = gpu.owned_subst_register().expect("owned registration");
     // The first owned attempt of the serve path: with the owned modules loaded and the hot cache warm, build the
     // per-user receipt corpus once (`railgun-jit-corpus from-cache`, the tool beside this executable or on PATH).
+    // The load's gate/up wire names the corpus program: a 3-bit-GU artifact builds the `-gu49-` one.
+    let gu_qt49 = gu_qt49_load(&b.config, b.gpu_weights.as_ref().unwrap());
     let corpus = hipfire_arch_inkling2::owned_program::ensure_corpus(
         &mut gpu,
         codec == Inkling2KvCodec::F16,
+        gu_qt49,
     )
     .unwrap_or_else(|e| panic!("R9-OWNED-BUILD corpus: {e}"));
     println!("R9-OWNED-CORPUS {}", corpus.display());

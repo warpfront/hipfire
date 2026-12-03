@@ -197,7 +197,9 @@ identity (card instance, driver, firmware, ROCm); any other stack declines load-
 route, which gives correct output without the owned-program speedup. Portable admission, so that the program
 attaches on stacks beyond the probed one, is in progress. The
 program's receipt corpus resolves from the lab-named directory, the one beside the installed kernel pack, then the
-per-user `<cache root>/railgun-corpus/inkling2-owned-decode-{f16,q8}-gfx1100`; with none, the first owned attempt
+per-user `<cache root>/railgun-corpus/inkling2-owned-decode-{f16,q8}-gfx1100` (a 3-bit-GU artifact, native qt49 routed
+gate/up, uses `inkling2-owned-decode-{f16,q8}-gu49-gfx1100`, whose gate/up node is the certified qt49 one-row twin
+`moe_grouped_qt49_a8_sym_m1_gu`; the qt44 programs are untouched); with none, the first owned attempt
 (after the retained-PM4 warm token has warmed the hot cache) builds the per-user one once with the shipped
 `railgun-jit-corpus from-cache` (the Raon first-load mechanism, `railgun_corpus::provision`) and prepares on the
 same load. A missing tool, refusal, failure or timeout is that load's sticky decline, logged once, and the retained

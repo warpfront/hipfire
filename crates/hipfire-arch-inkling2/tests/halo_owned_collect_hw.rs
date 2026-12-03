@@ -9,6 +9,9 @@
 //!   expert launch, 96 per step (48 gate/up + 48 down), with zero fallbacks to the incumbent `nt4r1`
 //!   (`expert_m1::bound_counts` delta `[48, 48]`, no `nt4r1` symbol in the collected ops, 48 + 48 M1 symbols).
 //!   The collected symbol multiset is the approved Halo census (1,072 F16 / 1,168 Q8 launches). Counts only.
+//!   On a 3-bit-GU artifact (native qt49 gate/up) the gate/up launches of the qt49 visits are the certified qt49
+//!   twin `moe_grouped_qt49_a8_sym_m1_gu` (`expert_m1_qt49::bound_count`, the loader-keyed census
+//!   `owned_program::census_with_gu_qt49`); down stays the qt44 twin and no `nt4r1` entry of either wire remains.
 //! * `halo_owned_build_program_on_the_live_load`: `owned_program::build_program` over the same body with the
 //!   live loader tables and slab provenance: census, facts, `author_program` and `seal_and_bind` on the
 //!   registry-on load. Prints the program size or the refusal verbatim, then asserts it built.
@@ -33,7 +36,8 @@ use hipfire_arch_inkling2::config::Inkling2Config;
 use hipfire_arch_inkling2::decode_step::{plan_decode_step, DecodeStepPlan};
 use hipfire_arch_inkling2::gpu::upload;
 use hipfire_arch_inkling2::owned_program::{
-    approved_census_on, build_program, census_of_for, collect_body,
+    approved_census_on, build_program, census_of_for, census_with_gu_qt49, collect_body,
+    gu_qt49_visits,
 };
 use hipfire_arch_inkling2::weights::Inkling2Weights;
 use hipfire_arch_inkling2::{
@@ -42,11 +46,13 @@ use hipfire_arch_inkling2::{
 use hipfire_runtime::hfq::HfqFile;
 use oracle::{prefill, reset, tokens};
 use rdna_compute::moe_grouped_qt44_iu4::expert_m1;
+use rdna_compute::moe_grouped_qt49_a8::expert_m1_qt49;
 use rdna_compute::owned_subst::OwnedArch;
 use rdna_compute::plan_sink::PlannedOp;
 use rdna_compute::Gpu;
 
 const NT4R1: &str = "moe_grouped_qt44_a8_sym_gfx11_nt4r1";
+const NT4R1_QT49: &str = "moe_grouped_qt49_a8_sym_gfx11_nt4r1";
 
 fn codec() -> Inkling2KvCodec {
     match std::env::var("INKLING2_KV").as_deref() {
@@ -114,7 +120,11 @@ fn halo_owned_scope_binds_every_expert_launch() {
     let mut l = Vec::new();
     forward_decode_frozen(&mut b, &mut gpu, toks[0], 0, &mut l).expect("warm frozen step");
     let tables = gpu.owned_subst_register().expect("owned registration");
-    let want = approved_census_on(OwnedArch::Gfx1151, kv_f16);
+    // A 3-bit-GU artifact (native qt49 gate/up in `q49` of the 48 visits) re-keys the gate/up M1 launches of those
+    // visits to the qt49 twin; a qt44 artifact has `q49 == 0` and the census is the approved one, unchanged.
+    let q49 = gu_qt49_visits(&b.config, b.gpu_weights.as_ref().unwrap());
+    let want = census_with_gu_qt49(approved_census_on(OwnedArch::Gfx1151, kv_f16), q49)
+        .expect("loader-keyed census");
     let want_n: usize = want.values().sum();
     for ctx in [128usize, 2048] {
         positioned(&mut gpu, &mut b, ctx, &toks);
@@ -124,9 +134,11 @@ fn halo_owned_scope_binds_every_expert_launch() {
         let gw = b.gpu_weights.as_ref().unwrap();
         let arena = gs.decode_arena.as_ref().unwrap();
         expert_m1::reset_bound();
+        expert_m1_qt49::reset_bound();
         let ops = collect_body(&mut gpu, &b.config, gw, gs, arena, &plan, tables.clone())
             .unwrap_or_else(|e| panic!("collect at ctx {ctx}: {e}"));
         let bound = expert_m1::bound_counts();
+        let bound49 = expert_m1_qt49::bound_count();
         let mut census: BTreeMap<&str, usize> = BTreeMap::new();
         for o in &ops {
             if let PlannedOp::Kernel(k) = o {
@@ -141,16 +153,26 @@ fn halo_owned_scope_binds_every_expert_launch() {
             .get(expert_m1::SYMBOL_DOWN)
             .copied()
             .unwrap_or_default();
-        let n_inc = census.get(NT4R1).copied().unwrap_or_default();
+        let n_gu49 = census
+            .get(expert_m1_qt49::SYMBOL_GU)
+            .copied()
+            .unwrap_or_default();
+        let n_inc = census.get(NT4R1).copied().unwrap_or_default()
+            + census.get(NT4R1_QT49).copied().unwrap_or_default();
         println!(
-            "HALO-OWNED-BIND codec {} ctx {ctx}: ops {} (approved {want_n}) bound(gu,down)={bound:?} m1 symbols gu {n_gu} down {n_down} nt4r1 fallback {n_inc}",
+            "HALO-OWNED-BIND codec {} ctx {ctx}: ops {} (approved {want_n}) bound(gu,down)={bound:?} bound qt49 gu {bound49} m1 symbols gu {n_gu} gu49 {n_gu49} down {n_down} nt4r1 fallback {n_inc}",
             if kv_f16 { "f16" } else { "q8" },
             ops.len(),
         );
-        assert_eq!(bound, [48, 48], "ctx {ctx}: selector bind count");
         assert_eq!(
-            (n_gu, n_down, n_inc),
-            (48, 48, 0),
+            bound,
+            [48 - q49 as u64, 48],
+            "ctx {ctx}: qt44 selector bind count"
+        );
+        assert_eq!(bound49, q49 as u64, "ctx {ctx}: qt49 selector bind count");
+        assert_eq!(
+            (n_gu, n_gu49, n_down, n_inc),
+            (48 - q49, q49, 48, 0),
             "ctx {ctx}: expert symbols"
         );
         assert_eq!(ops.len(), want_n, "ctx {ctx}: launches per step");

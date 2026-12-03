@@ -50,7 +50,7 @@ use hipfire_arch_inkling2::{
     ServeRoute,
 };
 use hipfire_runtime::hfq::HfqFile;
-use oracle::{reset, tokens};
+use oracle::{f32_bytes, reset, sha, tokens};
 use rdna_compute::Gpu;
 
 fn codec() -> Inkling2KvCodec {
@@ -294,6 +294,27 @@ fn r9_owned_serve_smoke() {
         );
     }
     println!("R9-OWNED-SMOKE logits of all {n} steps bitwise equal to stock eager");
+    // The logits SHA-256 of every owned step (`R9-OWNED-DIGEST`), appended to `INKLING2_QT49_DIGEST_OUT` when set:
+    // a run of the same route on a 3-bit-GU artifact (native qt49 gate/up) and on its emulation twin (the same 3-bit
+    // codes stored as qt44) must print identical digests.
+    for (i, row) in own.rows.iter().enumerate() {
+        let f: Vec<f32> = row.iter().map(|b| f32::from_bits(*b)).collect();
+        let line = format!(
+            "R9-OWNED-DIGEST codec {codec:?} step{i} pos{} {}",
+            start + i,
+            sha(f32_bytes(&f))
+        );
+        println!("{line}");
+        if let Some(path) = std::env::var_os("INKLING2_QT49_DIGEST_OUT") {
+            use std::io::Write;
+            let mut out = std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(path)
+                .expect("digest file");
+            writeln!(out, "{line}").expect("digest write");
+        }
+    }
 }
 
 #[test]

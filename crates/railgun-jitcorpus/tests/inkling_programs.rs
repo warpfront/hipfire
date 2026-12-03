@@ -734,3 +734,165 @@ fn the_fused_owned_gfx1201_programs_are_the_owned_lists_with_the_route_pair_fuse
         assert_eq!(at(&n, FUSED), at(&base_nodes, PAIR[0]), "{id}: position");
     }
 }
+
+/// The qt49 (3-bit-GU artifact) programs: `(gu49 id, the qt44 program it derives from, arch)`.
+const GU49_PROGRAMS: [(&str, &str, &str); 13] = [
+    (
+        "inkling2-ar-decode-gu49-gfx1201",
+        "inkling2-ar-decode-gfx1201",
+        "gfx1201",
+    ),
+    (
+        "inkling2-ar-decode-gu49-gfx1100",
+        "inkling2-ar-decode-gfx1100",
+        "gfx1100",
+    ),
+    (
+        "inkling2-ar-decode-gu49-gfx1151",
+        "inkling2-ar-decode-gfx1151",
+        "gfx1151",
+    ),
+    (
+        "inkling2-owned-decode-f16-gu49-gfx1100",
+        "inkling2-owned-decode-f16-gfx1100",
+        "gfx1100",
+    ),
+    (
+        "inkling2-owned-decode-q8-gu49-gfx1100",
+        "inkling2-owned-decode-q8-gfx1100",
+        "gfx1100",
+    ),
+    (
+        "inkling2-owned-decode-f16-fused-gu49-gfx1100",
+        "inkling2-owned-decode-f16-fused-gfx1100",
+        "gfx1100",
+    ),
+    (
+        "inkling2-owned-decode-q8-fused-gu49-gfx1100",
+        "inkling2-owned-decode-q8-fused-gfx1100",
+        "gfx1100",
+    ),
+    (
+        "inkling2-owned-decode-f16-gu49-gfx1151",
+        "inkling2-owned-decode-f16-gfx1151",
+        "gfx1151",
+    ),
+    (
+        "inkling2-owned-decode-q8-gu49-gfx1151",
+        "inkling2-owned-decode-q8-gfx1151",
+        "gfx1151",
+    ),
+    (
+        "inkling2-owned-decode-f16-gu49-gfx1201",
+        "inkling2-owned-decode-f16-gfx1201",
+        "gfx1201",
+    ),
+    (
+        "inkling2-owned-decode-q8-gu49-gfx1201",
+        "inkling2-owned-decode-q8-gfx1201",
+        "gfx1201",
+    ),
+    (
+        "inkling2-owned-decode-f16-fused-gu49-gfx1201",
+        "inkling2-owned-decode-f16-fused-gfx1201",
+        "gfx1201",
+    ),
+    (
+        "inkling2-owned-decode-q8-fused-gu49-gfx1201",
+        "inkling2-owned-decode-q8-fused-gfx1201",
+        "gfx1201",
+    ),
+];
+
+const QT44_GU: &str = "moe_grouped_qt44_a8_sym_m1_gu";
+const QT49_GU: (&str, &str) = (
+    "moe_grouped_qt49_a8_sym_m1_gu",
+    "moe_grouped_qt49_a8_sym_m1",
+);
+const NT4R1_QT44: &str = "moe_grouped_qt44_a8_sym_gfx11_nt4r1";
+const NT4R1_QT49: (&str, &str) = (
+    "moe_grouped_qt49_a8_sym_gfx11_nt4r1",
+    "moe_grouped_qt49_a8_sym_gfx11",
+);
+
+/// Each gu49 program is its qt44 program with exactly the gate/up expert node swapped for the qt49 twin, at the
+/// same position and with the same launch count: every other node, count and the launch order is unchanged, so
+/// the per-step launch total is the qt44 program's. The stock Halo body swaps its grouped gate/up entry (48 of
+/// its 96 expert launches) and keeps the qt44 entry for down.
+#[test]
+fn the_gu49_programs_are_the_qt44_programs_with_the_gate_up_node_swapped() {
+    for (id, base_id, arch) in GU49_PROGRAMS {
+        let (p, base) = (owned_program(id), owned_program(base_id));
+        assert_eq!((p.arch, base.arch), (arch, arch), "{id}");
+        let (n, b) = (nodes(p), nodes(base));
+        let total = |v: &[(String, String, usize)]| v.iter().map(|x| x.2).sum::<usize>();
+        assert_eq!(total(&n), total(&b), "{id}: launches per step");
+        let stock_halo = base_id == "inkling2-ar-decode-gfx1151";
+        let at = b
+            .iter()
+            .position(|x| x.0 == if stock_halo { NT4R1_QT44 } else { QT44_GU })
+            .unwrap_or_else(|| panic!("{base_id}: no gate/up expert node"));
+        let mut want = b.clone();
+        if stock_halo {
+            assert_eq!(
+                want[at].2, 96,
+                "{base_id}: gate/up and down share the entry"
+            );
+            want[at].2 = 48;
+            want.insert(
+                at + 1,
+                (NT4R1_QT49.0.to_owned(), NT4R1_QT49.1.to_owned(), 48),
+            );
+        } else {
+            assert_eq!(want[at].2, 48, "{base_id}");
+            want[at] = (QT49_GU.0.to_owned(), QT49_GU.1.to_owned(), 48);
+        }
+        assert_eq!(n, want, "{id}");
+        // The node set parses and names one module per symbol.
+        let mut inv = inventory().unwrap();
+        inv.add_program_nodes(p.id, arch, p.jsonl).unwrap();
+        assert_eq!(inv.sequence_sets[0].nodes.len(), want.len(), "{id}");
+        // The down node is still the qt44 one-row entry (or the qt44 grouped entry of the stock Halo body).
+        if !stock_halo {
+            assert!(
+                n.iter()
+                    .any(|x| x.0 == "moe_grouped_qt44_a8_sym_m1_down" && x.2 == 48),
+                "{id}: down stays qt44"
+            );
+            assert!(
+                n.iter().all(|x| x.0 != QT44_GU),
+                "{id}: no qt44 gate/up node"
+            );
+        }
+    }
+}
+
+/// A qt44 artifact never names a qt49 object: none of the qt44 programs mentions one.
+#[test]
+fn the_qt44_programs_name_no_qt49_object() {
+    for (_, base_id, _) in GU49_PROGRAMS {
+        let base = owned_program(base_id);
+        assert!(!base.jsonl.contains("qt49"), "{base_id}");
+    }
+}
+
+/// The modules of each gu49 program the `arch` registry does not list: the qt49 M1 module is registered on
+/// every owned arch beside the qt44 one (gfx1100 / gfx1151 body block, gfx1201 owned block), so the gu49 programs
+/// keep exactly their qt44 programs' gaps (the incumbent modules the owned programs replace); the stock gfx1151
+/// body's grouped qt49 entry module is the one added gap.
+#[test]
+fn the_registry_gap_of_each_gu49_program_is_its_qt44_programs_plus_the_halo_grouped_entry() {
+    railgun_jitcorpus::install_product_defaults().unwrap();
+    let mut wrong = Vec::new();
+    for (id, base_id, arch) in GU49_PROGRAMS {
+        let mut want = unregistered(owned_program(base_id), arch);
+        if id == "inkling2-ar-decode-gu49-gfx1151" {
+            want.insert("moe_grouped_qt49_a8_sym_gfx11".to_owned());
+        }
+        let got = unregistered(owned_program(id), arch);
+        if got != want {
+            wrong.push(format!("{id}: unregistered {got:?}, expected {want:?}"));
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}

@@ -423,8 +423,9 @@ pub const HALO_PINNED_OBJECTS: &[&obj::PinnedObject] = &[];
 /// hipcc objects the exact-gfx1151 scope loads before collection. Hook: a work item that closes a family
 /// with a hipcc object (own partial, post, route pair, sink, flat hi/lo, flat segs) adds its
 /// [`HipccObject`] here and its seam to [`OwnedSubstSet::HALO`]. Today: the owned FA2 partials, the owned
-/// attention post, the hi/lo sink, the flat segs, and the two EXPERT-M1 entries (gate/up and down of one
-/// module), bound by the experts seam instead of the incumbent `nt4r1`.
+/// attention post, the hi/lo sink, the flat segs, the two EXPERT-M1 entries (gate/up and down of one
+/// module), bound by the experts seam instead of the incumbent `nt4r1`, and the qt49 (MQ3G256V2) gate/up
+/// EXPERT-M1 entry that seam binds for the layers of a 3-bit-GU artifact.
 pub const HALO_HIPCC_OBJECTS: &[HipccObject] = &[
     HipccObject {
         module: INKLING2_ATTN_FA2_POS_OWN_GFX11_MODULE,
@@ -472,6 +473,11 @@ pub const HALO_HIPCC_OBJECTS: &[HipccObject] = &[
         symbol: expert_m1::SYMBOL_DOWN,
     },
     HipccObject {
+        module: crate::moe_grouped_qt49_a8::EXPERT_M1_QT49_MODULE,
+        src: crate::moe_grouped_qt49_a8::expert_m1_qt49::SRC,
+        symbol: crate::moe_grouped_qt49_a8::expert_m1_qt49::SYMBOL_GU,
+    },
+    HipccObject {
         module: INKLING2_FUSE_ROW_ROUTE_OWN_MODULE,
         src: INKLING2_FUSE_ROW_ROUTE_OWN_GFX11_HIP_SRC,
         symbol: INKLING2_FZ_ROUTE_TOPK_OWN,
@@ -505,7 +511,8 @@ pub const R9_PINNED_OBJECTS: &[&obj::PinnedObject] = &[];
 /// (one module), the flat FA2 partials (F16 and Q8), the owned route-row pair, the owned attention epilogue
 /// and the flat segs, and the guarded fused route row (launched only under [`RouteRowMode::Fused`], see
 /// [`r9_object_registered`]). The experts' two EXPERT-M1 entries (gate/up and down of one module) are the
-/// product default object.
+/// product default object, and the qt49 (MQ3G256V2) gate/up EXPERT-M1 entry is the twin the experts seam binds
+/// for the layers of a 3-bit-GU artifact.
 pub const R9_HIPCC_OBJECTS: &[HipccObject] = &[
     HipccObject {
         module: crate::inkling2_hilo::INKLING2_HILO_FLAT_GFX12_MODULE,
@@ -556,6 +563,13 @@ pub const R9_HIPCC_OBJECTS: &[HipccObject] = &[
         module: crate::moe_grouped_qt44_iu4::EXPERT_M1_MODULE,
         src: expert_m1::SRC,
         symbol: expert_m1::SYMBOL_DOWN,
+    },
+    // The qt49 (MQ3G256V2) gate/up EXPERT-M1 entry of a 3-bit-GU artifact: the one-row twin the experts seam
+    // binds on the layers whose gate/up is native qt49 (down stays the qt44 entry above).
+    HipccObject {
+        module: crate::moe_grouped_qt49_a8::EXPERT_M1_QT49_MODULE,
+        src: crate::moe_grouped_qt49_a8::expert_m1_qt49::SRC,
+        symbol: crate::moe_grouped_qt49_a8::expert_m1_qt49::SYMBOL_GU,
     },
     HipccObject {
         module: INKLING2_FUSE_ROW_ROUTE_FUSED_OWN_MODULE,
@@ -1286,6 +1300,59 @@ mod tests {
             .all(|o| !o.symbol.starts_with("moe_grouped_qt44_a8_sym_m1_")));
     }
 
+    /// The qt49 (MQ3G256V2) gate/up M1 entry is an R9 hipcc object of its own module beside the qt44 pair: one
+    /// entry, registered in both route-row modes, owned on gfx1201 only, never an M4b object or a pinned one, and
+    /// the qt44 pair (module, source, symbols) is exactly what qt44 artifacts always loaded.
+    #[test]
+    fn the_qt49_gate_up_m1_entry_is_a_registered_r9_hipcc_object() {
+        use crate::moe_grouped_qt49_a8::{expert_m1_qt49 as q49, EXPERT_M1_QT49_MODULE};
+        let of: Vec<&HipccObject> = R9_HIPCC_OBJECTS
+            .iter()
+            .filter(|h| h.symbol.starts_with("moe_grouped_qt49_"))
+            .collect();
+        let [h] = of[..] else {
+            panic!("one qt49 object, got {}", of.len())
+        };
+        assert_eq!(
+            (h.module, h.src, h.symbol),
+            (EXPERT_M1_QT49_MODULE, q49::SRC, q49::SYMBOL_GU)
+        );
+        assert_eq!(h.symbol, "moe_grouped_qt49_a8_sym_m1_gu");
+        for route in [RouteRowMode::Split, RouteRowMode::Fused] {
+            assert!(r9_object_registered(h, route), "{route:?}");
+        }
+        assert!(is_r9_owned_object(h.symbol, None));
+        assert!(OwnedArch::Gfx1201.is_owned_object(h.symbol, None));
+        assert!(!OwnedArch::Gfx1100.is_owned_object(h.symbol, None));
+        assert!(!is_m4b_owned_object(h.symbol, None));
+        assert!(R9_PINNED_OBJECTS.iter().all(|o| o.symbol != h.symbol));
+        // The qt44 pair is untouched, and the qt49 twin has no down entry (down stays qt44).
+        let qt44: Vec<(&str, &str)> = R9_HIPCC_OBJECTS
+            .iter()
+            .filter(|h| h.module == expert_m1::MODULE)
+            .map(|h| (h.module, h.symbol))
+            .collect();
+        assert_eq!(
+            qt44,
+            [
+                (expert_m1::MODULE, expert_m1::SYMBOL_GU),
+                (expert_m1::MODULE, expert_m1::SYMBOL_DOWN)
+            ]
+        );
+        assert!(!R9_HIPCC_OBJECTS
+            .iter()
+            .any(|h| h.symbol == "moe_grouped_qt49_a8_sym_m1_down"));
+        let mut seen = std::collections::BTreeSet::new();
+        for h in R9_HIPCC_OBJECTS {
+            assert!(
+                seen.insert((h.module, h.symbol)),
+                "{} {}",
+                h.module,
+                h.symbol
+            );
+        }
+    }
+
     #[test]
     fn the_route_row_mode_is_fused_on_gfx1201_only_and_only_on_request() {
         for arch in OwnedArch::ALL {
@@ -1450,6 +1517,58 @@ mod tests {
             assert!(is_halo_owned_object(h.symbol, None));
             assert!(OwnedArch::Gfx1151.is_owned_object(h.symbol, None));
             assert!(!is_m4b_owned_object(h.symbol, None));
+        }
+    }
+
+    /// The qt49 (MQ3G256V2) gate/up M1 entry is a Halo hipcc object of its own module, bound by the same
+    /// experts seam: registered once, owned on Halo, never an M4b object, and the qt44 entries (module,
+    /// source, symbols) are exactly the ones the qt44 artifacts always loaded.
+    #[test]
+    fn the_qt49_gate_up_m1_entry_is_a_registered_halo_hipcc_object() {
+        use crate::moe_grouped_qt49_a8::{expert_m1_qt49 as q49, EXPERT_M1_QT49_MODULE};
+        let of: Vec<&HipccObject> = HALO_HIPCC_OBJECTS
+            .iter()
+            .filter(|h| h.symbol.starts_with("moe_grouped_qt49_"))
+            .collect();
+        let [h] = of[..] else {
+            panic!("one qt49 object, got {}", of.len())
+        };
+        assert_eq!(
+            (h.module, h.src, h.symbol),
+            (EXPERT_M1_QT49_MODULE, q49::SRC, q49::SYMBOL_GU)
+        );
+        assert_eq!(h.symbol, "moe_grouped_qt49_a8_sym_m1_gu");
+        assert!(h.src.contains("M1_ENTRY(gu, 2304, 0)"));
+        assert!(is_halo_owned_object(h.symbol, None));
+        assert!(OwnedArch::Gfx1151.is_owned_object(h.symbol, None));
+        assert!(!is_m4b_owned_object(h.symbol, None));
+        assert!(!OwnedArch::Gfx1100.is_owned_object(h.symbol, None));
+        // The qt44 pair is untouched: same module, same source, gate/up then down.
+        let qt44: Vec<(&str, &str)> = HALO_HIPCC_OBJECTS
+            .iter()
+            .filter(|h| h.module == expert_m1::MODULE)
+            .map(|h| (h.module, h.symbol))
+            .collect();
+        assert_eq!(
+            qt44,
+            [
+                (expert_m1::MODULE, expert_m1::SYMBOL_GU),
+                (expert_m1::MODULE, expert_m1::SYMBOL_DOWN)
+            ]
+        );
+        // The qt49 twin has no down entry: down stays qt44.
+        assert!(!HALO_HIPCC_OBJECTS
+            .iter()
+            .any(|h| h.symbol == "moe_grouped_qt49_a8_sym_m1_down"));
+        // Every registered symbol is a distinct (module, symbol) node.
+        let mut seen = std::collections::BTreeSet::new();
+        for h in HALO_HIPCC_OBJECTS {
+            assert!(
+                seen.insert((h.module, h.symbol)),
+                "{} {}",
+                h.module,
+                h.symbol
+            );
         }
     }
 
