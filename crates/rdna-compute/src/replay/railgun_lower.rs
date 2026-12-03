@@ -589,10 +589,20 @@ fn lower_owned(
             .enumerate()
             .map(|(i, k)| (k.address() as u64, i as u32))
             .collect();
-        let dwords = commands.gfx11_dwords().unwrap_or_default();
+        // A gfx12 stream is kept as lowered (the parity census reads its boundary packets and dispatch
+        // geometry, never a kernarg address).
+        let dwords = match commands.gfx12_dwords() {
+            Some(raw) => raw,
+            None => commands.gfx11_dwords().unwrap_or_default(),
+        };
+        let gfx12 = commands.gfx12_dwords().is_some();
         let mut state = std::collections::BTreeMap::<u32, u32>::new();
         let mut d = Vec::with_capacity(dwords.len());
         let mut cursor = 0usize;
+        if gfx12 {
+            d.extend_from_slice(dwords);
+            cursor = dwords.len();
+        }
         while cursor < dwords.len() {
             let header = dwords[cursor];
             let opcode = (header >> 8) & 0xff;

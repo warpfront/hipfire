@@ -1027,18 +1027,19 @@ fn m4b_s4_purity() {
     eprintln!("m4b_s4_purity on: recorded");
 }
 
-/// G4 parity capture (gfx1100 only): the REAL retained Redline PM4 tape of the decode body and the REAL served
-/// owned program IB of the same bucket in one process, raw words beside the owned parity digest. Writes
+/// G4 parity capture (exact gfx1100 or gfx1201): the REAL retained Redline PM4 tape of the decode body and the
+/// REAL served owned program IB of the same bucket in one process, raw words beside the owned parity digest. Writes
 /// `$S4_OUT/xtx-redline-<codec>-<cap>.u32`, `xtx-owned-<codec>-<cap>.u32` (kernarg addresses normalized to
 /// owners) and `xtx-parity-<codec>-<cap>.json`. Feed both to `scripts/railgun/g4-ib-census.py`.
 #[test]
-#[ignore = "needs the typed-XTS artifact, a receipt corpus and a gfx1100 card"]
+#[ignore = "needs the typed-XTS artifact, a receipt corpus and a gfx1100 or gfx1201 card"]
 fn xtx_g4_parity_capture() {
     let (mut gpu, mut b, toks) = setup(true, true);
     assert!(
         !gpu.arch_caps.is_gfx1151(),
-        "xtx_g4_parity_capture is gfx1100 only"
+        "xtx_g4_parity_capture is gfx1100 / gfx1201 only"
     );
+    let gfx12 = gpu.arch_caps.is_gfx1201();
     warm(&mut b, &mut gpu, &toks);
     let sch = schedule(&b);
     let a = sch[0];
@@ -1060,9 +1061,13 @@ fn xtx_g4_parity_capture() {
     };
     set_lab_route_to_r(&mut b, true).unwrap();
     visit(&mut b, &mut gpu);
-    let redline = gpu
-        .lab_retained_pm4_gfx11_dwords()
-        .expect("the retained Redline IB (a gfx11 single-queue tape)");
+    let redline = if gfx12 {
+        gpu.lab_retained_pm4_gfx12_dwords()
+            .expect("the retained Redline IB (a gfx12 single-queue tape)")
+    } else {
+        gpu.lab_retained_pm4_gfx11_dwords()
+            .expect("the retained Redline IB (a gfx11 single-queue tape)")
+    };
     write_words("xtx-redline", &redline);
     set_lab_route_to_r(&mut b, false).unwrap();
     let c0 = owned_stats(&b).unwrap().counters;
@@ -1077,7 +1082,7 @@ fn xtx_g4_parity_capture() {
         "bucket A ran owned"
     );
     let owned = hipfire_arch_inkling2::decode_serve::owned_served_ib(&b)
-        .expect("a held exact-gfx1100 owned program");
+        .expect("a held exact-gfx1100 / gfx1201 owned program");
     write_words("xtx-owned", &owned.dwords);
     let census = hipfire_arch_inkling2::decode_serve::owned_served_plan(&b).expect("served plan");
     std::fs::write(
@@ -1086,6 +1091,10 @@ fn xtx_g4_parity_capture() {
             "codec": format!("{:?}", codec()), "cap": cap(), "bucket_visit": [a.0, a.1],
             "parity_digest": owned.parity_digest.clone().map_err(|e| e.to_string()).ok(),
             "parity_digest_error": owned.parity_digest.clone().err(),
+            "arch": if gfx12 { "gfx1201" } else { "gfx1100" },
+            "non_origin_parity_digest": owned.non_origin_parity_digest.clone().ok().map(|(d, _)| d),
+            "non_origin_system_sites": owned.non_origin_parity_digest.clone().ok().map(|(_, s)| s),
+            "non_origin_parity_digest_error": owned.non_origin_parity_digest.clone().err(),
             "nodes": owned.symbols.len(), "symbols": owned.symbols,
             "redline_dwords": redline.len(), "owned_dwords": owned.dwords.len(),
             "redline_sha256": sha_words(&redline), "owned_sha256": sha_words(&owned.dwords),

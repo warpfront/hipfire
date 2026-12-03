@@ -2,9 +2,13 @@
 # SPDX-License-Identifier: Apache-2.0
 # Copyright (c) 2026 Kaden Schutt
 # hipfire — see LICENSE and NOTICE in the project root.
-"""G4 parity census over REAL gfx1100 command streams (lab tool, offline, no device).
+"""G4 parity census over REAL gfx1100 / gfx1201 command streams (lab tool, offline, no device).
 
-Parses the submitted gfx11 PM4 dwords of (a) the retained Redline tape and (b) the served owned program IB,
+`--arch gfx1100` (default) parses gfx11 PM4, `--arch gfx1201` gfx12 PM4 (GCR 0x10180 InterNode, 0xc3b1 System; the
+owned IB is the queue's lowered gfx12 stream, not address-normalized; the Redline entry/exit and its name-keyed
+pre-dispatch System are read from the tape, a mid-tape wait+System boundary is a `system` site of the pin profile).
+
+Parses the submitted PM4 dwords of (a) the retained Redline tape and (b) the served owned program IB,
 dispatch-indexed: slot 0 is everything before dispatch 0 (the entry), slot j the packets between dispatch j-1
 and dispatch j, slot n the packets after the last dispatch (the exit). Per slot it keeps
   wait    = an EVENT_WRITE CS_PARTIAL_FLUSH (event 0x407) is present,
@@ -41,6 +45,9 @@ OP_EVENT_WRITE = 0x46
 OP_ACQUIRE_MEM = 0x58
 EVENT_CS_PARTIAL_FLUSH = 0x407
 GCR_RUNG = {0x380: 1, 0x1C3F1: 2}  # gfx1100 ACQUIRE_MEM GCR -> rung (railgun plan.rs table)
+GCR_RUNG_GFX12 = {0x10180: 1, 0xC3B1: 2}  # gfx1201 (railgun plan.rs: acquire_inter_node_gfx12, acquire_system_gfx12)
+# gfx12 packets that are neither a boundary nor a dispatch: dispatch pacing NOP and the register-state packets
+GFX12_SETUP_OPS = {0x10, 0x76}  # NOP (dispatch pacing), SET_SH_REG
 RUNG = {0: "none", 1: "InterNode", 2: "System"}
 REG_OPS = (OP_SET_SH_REG, 0x79, OP_SET_CONTEXT_REG)  # SET_SH_REG, SET_SH_REG_INDEX, SET_CONTEXT_REG
 
@@ -57,7 +64,7 @@ def load(path):
     return struct.unpack("<%dI" % (len(b) // 4), b)
 
 
-def slots(w, name, normalized=False):
+def slots(w, name, normalized=False, gfx12=False, hist=None):
     """Return (dispatch count, [(wait, gcr_or_None)] x (dispatches + 1), [dispatch dims] x dispatches).
 
     `normalized` is the owned queue's lab form (`normalized_command_dwords`): every packet but SET_SH_REG verbatim,
@@ -77,6 +84,8 @@ def slots(w, name, normalized=False):
             die(f"{name}: dword {i} 0x{h:08x} is not a type-3 header")
         total = ((h >> 16) & 0x3FFF) + 2
         op = (h >> 8) & 0xFF
+        if hist is not None:
+            hist[op] += 1
         if i + total > len(w):
             die(f"{name}: packet at {i} (op 0x{op:x}) runs past the stream")
         body = w[i + 1 : i + total]
@@ -85,7 +94,7 @@ def slots(w, name, normalized=False):
             nd += 1
             dims.append(tuple(body[:3]))
             out.append([None, None])
-        elif op in REG_OPS:
+        elif op in REG_OPS or (gfx12 and op in GFX12_SETUP_OPS):
             pass
         elif op == OP_EVENT_WRITE:
             if body[0] != EVENT_CS_PARTIAL_FLUSH:
@@ -95,8 +104,8 @@ def slots(w, name, normalized=False):
             s[0] = True
         elif op == OP_ACQUIRE_MEM:
             gcr = body[-1]
-            if gcr not in GCR_RUNG:
-                die(f"{name}: ACQUIRE_MEM GCR 0x{gcr:x} at {i} is not a known gfx1100 rung")
+            if gcr not in (GCR_RUNG_GFX12 if gfx12 else GCR_RUNG):
+                die(f"{name}: ACQUIRE_MEM GCR 0x{gcr:x} at {i} is not a known {'gfx1201' if gfx12 else 'gfx1100'} rung")
             if s[1] is not None:
                 die(f"{name}: two acquires in slot {nd} (dword {i})")
             s[1] = gcr
@@ -107,7 +116,7 @@ def slots(w, name, normalized=False):
 
 
 def rung(g):
-    return 0 if g is None else GCR_RUNG[g]
+    return 0 if g is None else {**GCR_RUNG, **GCR_RUNG_GFX12}[g]
 
 
 def key(w, a):
@@ -156,12 +165,15 @@ def main():
     ap.add_argument("--parity-json")
     ap.add_argument("--out", required=True)
     ap.add_argument("--tag", required=True)
+    ap.add_argument("--arch", choices=("gfx1100", "gfx1201"), default="gfx1100")
     a = ap.parse_args()
+    g12 = a.arch == "gfx1201"
+    rh, oh = collections.Counter(), collections.Counter()
     os.makedirs(a.out, exist_ok=True)
     base = os.path.join(a.out, a.tag)
 
     rw = load(a.redline)
-    rn, rs, rdims = slots(rw, "redline")
+    rn, rs, rdims = slots(rw, "redline", gfx12=g12, hist=rh)
     write_table(base + ".redline.tsv", rn, rs, "redline")
     rrows = [(False, 2, True) if j == 0 else (w, rung(g), True) for j, (w, g) in enumerate(rs[:rn])]
     # an un-fenced internal boundary is still a Redline site (it exists, it carries no packets): site=1, wait=0, none.
@@ -176,11 +188,13 @@ def main():
         "redline_internal_counts": dict(
             collections.Counter(label(w, rung(g)) for w, g in rs[1:rn])
         ),
-        "redline_digest_gfx1100": redline_digest("gfx1100", rrows),
+        "arch": a.arch,
+        "redline_digest_" + a.arch: redline_digest(a.arch, rrows),
+        "redline_opcode_histogram": {hex(k): v for k, v in sorted(rh.items())},
     }
     if a.owned:
         ow = load(a.owned)
-        on, os_, odims = slots(ow, "owned", normalized=True)
+        on, os_, odims = slots(ow, "owned", normalized=not g12, gfx12=g12, hist=oh)
         write_table(base + ".owned.tsv", on, os_, "owned")
         summary.update(
             owned_file=a.owned,
@@ -190,6 +204,7 @@ def main():
             owned_entry=label(os_[0][0], rung(os_[0][1])),
             owned_exit=label(os_[on][0], rung(os_[on][1])),
             owned_internal_counts=dict(collections.Counter(label(w, rung(g)) for w, g in os_[1:on])),
+            owned_opcode_histogram={hex(k): v for k, v in sorted(oh.items())},
         )
         pj = json.load(open(a.parity_json)) if a.parity_json else {}
         syms = pj.get("symbols")
@@ -258,7 +273,7 @@ def main():
         )
         # The RedlineProfile of this cell in the OWNED index domain (railgun parity.rs `RedlineProfile`), and its
         # `redline_table_digest`: boundary 0 the entry System, internal WaitIdle + InterNode except `empty`.
-        words, empty = [], []
+        words, empty, system = [], [], []
         for j in range(on):
             if j == 0:
                 words.append((False, 2, True))
@@ -270,10 +285,12 @@ def main():
                 words.append((w, rung(g), True))
                 if not w and rung(g) == 0:
                     empty.append(j)
+                elif g12 and w and rung(g) == 2:
+                    system.append(j)
                 elif not (w and rung(g) == 1):
                     summary.setdefault("profile_other_boundaries", []).append(j)
-        summary["pin_profile"] = {"nodes": on, "system": [], "empty": empty, "no_site": skip}
-        summary["pin_redline_digest_gfx1100"] = redline_digest("gfx1100", words)
+        summary["pin_profile"] = {"nodes": on, "system": system, "empty": empty, "no_site": skip}
+        summary["pin_redline_digest_" + a.arch] = redline_digest(a.arch, words)
         if a.parity_json:
             summary["owned_parity_digest"] = pj.get("parity_digest")
             summary["owned_nodes_json"] = pj.get("nodes")

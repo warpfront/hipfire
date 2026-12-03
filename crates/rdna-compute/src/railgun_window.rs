@@ -629,6 +629,14 @@ impl Gpu {
             .map(<[u32]>::to_vec)
     }
 
+    /// Lab: the gfx12 command dwords of the retained Redline PM4 tape this device last prepared (read-only).
+    #[cfg(feature = "lab")]
+    pub fn lab_retained_pm4_gfx12_dwords(&self) -> Option<Vec<u32>> {
+        self.replay
+            .lab_retained_pm4_gfx12_dwords()
+            .map(<[u32]>::to_vec)
+    }
+
     /// The quarantine key of this device: `pci:<address>` when the PCI
     /// address resolves, else `hip:<ordinal>`.
     pub fn railgun_device_key(&self) -> DeviceKey {
@@ -1167,7 +1175,10 @@ impl RailgunWindowQueue {
 
     /// Lab: the retained IB's gfx11 command dwords with each node's kernarg
     /// address replaced by its owner (`0xca00_0000 | node`, `0xca`): two
-    /// lowerings of one program in one process compare by these bytes.
+    /// lowerings of one program in one process compare by these bytes. On a
+    /// gfx12 queue these are the gfx12 command dwords as lowered (not
+    /// address-normalized: the parity census reads only the boundary packets
+    /// and the dispatch geometry).
     #[cfg(feature = "lab")]
     pub fn normalized_command_dwords(&self) -> &[u32] {
         self.lowering.normalized_dwords()

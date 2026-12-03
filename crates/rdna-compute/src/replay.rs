@@ -5914,6 +5914,9 @@ pub struct ReplayController {
     /// evidence for the owned route's Redline purity comparison; never read by the route).
     #[cfg(feature = "lab")]
     lab_ib_gfx11: Option<Vec<u32>>,
+    /// Lab: the same for a gfx12 single-queue tape (the parity census of the exact-gfx1201 owned route).
+    #[cfg(feature = "lab")]
+    lab_ib_gfx12: Option<Vec<u32>>,
     /// railgun M2 check mode (`HIPFIRE_RAILGUN_CHECK`): run by
     /// `Gpu::replay_pm4_routed`, parked here between steps.
     pub(crate) railgun_check: Option<Box<crate::railgun_check::CheckState>>,
@@ -6010,6 +6013,8 @@ impl ReplayController {
             railgun_shadow: railgun_shadow::RailgunShadow::from_config(),
             #[cfg(feature = "lab")]
             lab_ib_gfx11: None,
+            #[cfg(feature = "lab")]
+            lab_ib_gfx12: None,
             railgun_check: crate::railgun_check::CheckState::from_config().map(Box::new),
             pm4_generation: 0,
         }
@@ -6194,6 +6199,13 @@ impl ReplayController {
     #[cfg(feature = "lab")]
     pub fn lab_retained_pm4_gfx11_dwords(&self) -> Option<&[u32]> {
         self.lab_ib_gfx11.as_deref()
+    }
+
+    /// Lab: the gfx12 command dwords of the last prepared single-queue PM4 tape (a host copy taken at prepare
+    /// time; read-only evidence, `None` before any prepare or on other architectures).
+    #[cfg(feature = "lab")]
+    pub fn lab_retained_pm4_gfx12_dwords(&self) -> Option<&[u32]> {
+        self.lab_ib_gfx12.as_deref()
     }
 
     pub fn recorded_launches(&self) -> &[RecordedHipLaunch] {
@@ -7295,6 +7307,7 @@ impl ReplayController {
             #[cfg(feature = "lab")]
             {
                 self.lab_ib_gfx11 = commands.gfx11_dwords().map(<[u32]>::to_vec);
+                self.lab_ib_gfx12 = commands.gfx12_dwords().map(<[u32]>::to_vec);
             }
             let command_dwords = commands.len_dwords();
             // HIPFIRE_REDLINE_IB_POOL=vmem: allocate the retained indirect
