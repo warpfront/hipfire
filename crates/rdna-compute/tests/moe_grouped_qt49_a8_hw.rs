@@ -209,9 +209,15 @@ struct Route {
     sorted: Vec<i32>,
 }
 
-/// Prefill-like grouped route: runs of 1..=5 tiles per expert (last tile of a run partially filled), sentinel
+/// Prefill-like grouped route: runs of 1..=max_run tiles per expert (last tile of a run partially filled), sentinel
 /// tiles (-1 and an out-of-table id) between runs and at the end, pads -1.
-fn route_prefill(m_total: usize, n_experts: usize, slot_range: i32, rng: &mut Rng) -> Route {
+fn route_prefill(
+    m_total: usize,
+    n_experts: usize,
+    slot_range: i32,
+    max_run: u64,
+    rng: &mut Rng,
+) -> Route {
     let nt = m_total / 16;
     let mut tiles = vec![-1i32; nt];
     let mut offs = vec![0i32; n_experts + 1];
@@ -223,7 +229,7 @@ fn route_prefill(m_total: usize, n_experts: usize, slot_range: i32, rng: &mut Rn
             t += 1;
             continue;
         }
-        let len = (1 + rng.below(5) as usize).min(nt - t);
+        let len = (1 + rng.below(max_run) as usize).min(nt - t);
         offs[next_e] = (16 * t) as i32;
         for i in 0..len {
             tiles[t + i] = next_e as i32;
@@ -426,6 +432,22 @@ fn qt49_hw_launch(
     d: &Dev,
     s: Shape,
 ) -> Vec<u32> {
+    hw_launch_cfg(gpu, module, src, sym, grid_x, [128, 0], ptrs, d, s)
+}
+
+/// [`qt49_hw_launch`] with an explicit `[block threads, dynamic LDS bytes]` (the xlds entries: 256, 17920).
+#[allow(clippy::too_many_arguments)]
+fn hw_launch_cfg(
+    gpu: &mut Gpu,
+    module: &str,
+    src: &str,
+    sym: &str,
+    grid_x: usize,
+    cfg: [u32; 2],
+    ptrs: &GpuTensor,
+    d: &Dev,
+    s: Shape,
+) -> Vec<u32> {
     gpu.ensure_kernel_public(module, src, sym).unwrap();
     let y = poisoned_y(gpu, s.m_total * s.m);
     let mut b = hip_bridge::KernargBlob::new();
@@ -449,8 +471,8 @@ fn qt49_hw_launch(
     gpu.launch_kernel_blob(
         sym,
         [grid_x as u32, (s.m_total / 16) as u32, 1],
-        [128, 1, 1],
-        0,
+        [cfg[0], 1, 1],
+        cfg[1],
         b.as_mut_slice(),
     )
     .unwrap();
@@ -555,6 +577,7 @@ fn qt49_native_is_bitwise_equal_to_the_qt44_emulation_and_the_cpu_reference() {
             m_total,
             n_experts,
             (x_src_rows * x_row_div) as i32,
+            5,
             &mut rng,
         );
         let xs = build_x(x_src_rows, k, &mut rng);
@@ -818,9 +841,220 @@ fn qt49_native_is_bitwise_equal_to_the_qt44_emulation_and_the_cpu_reference() {
         gpu.free_tensor(y44).unwrap();
         free_set(&mut gpu, dev);
     }
+
+    // ---- (4) gfx1201: the qt49 xlds twin against qt49 nt2r2, the qt44 xlds entry on the emulation table and the
+    //      CPU reference, across the xlds admission edge, plus planted defects; then the public launchers ----
+    if !gfx11 {
+        xlds_section(&mut gpu, &ex, n_experts, &mut rng, &mut tally);
+    }
     println!(
         "SUMMARY arch={arch} entries_checked={} words_compared={} mismatching_words={}",
         tally.entries, tally.words, tally.bad
     );
     assert_eq!(tally.bad, 0);
+}
+
+/// gfx1201 xlds oracle: `m_total` 2288 (one tile below `MOE_A8_XLDS_MIN_ROWS`), 2304 (the floor) and 18304 (the
+/// Inkling-2-Mini pp2048 gate/up launch: 2048 tokens x top-8, 128-expert padding), each compared BITWISE:
+/// qt49 xlds == qt49 nt2r2 == qt44 xlds (emulation) [== CPU reference where it is cheap enough]. Planted defects of
+/// the qt49 xlds source must each differ. The public qt49 launcher must equal the qt44 launcher (which itself takes
+/// the qt44 xlds entry from 2304) at every size.
+fn xlds_section(gpu: &mut Gpu, ex: &Experts, n_experts: usize, rng: &mut Rng, tally: &mut Tally) {
+    let (m, k) = (2304usize, 2304usize);
+    let xcfg = [q44::A8_XLDS_BLOCK, q44::A8_XLDS_LDS];
+    let (s2r2_49, s2r2_44) = (q49::symbol_a8(2, 2).unwrap(), q44::symbol_a8(2, 2).unwrap());
+    let plants: [(&str, &str, &str); 5] = [
+        ("bias", "return w + 0x44444444u;", "return w + 0x44444445u;"),
+        (
+            "lane_half",
+            "+ 48 * (h & 1) + 24 * hi;",
+            "+ 48 * (h & 1) + 16 * hi;",
+        ),
+        ("scale_z", "g + 4 * (h & 1))", "g + 2 + 4 * (h & 1))"),
+        ("funnel", "r[i + 1 < 6 ? i + 1 : i]", "r[i]"),
+        (
+            "row_stride",
+            "(size_t)(K >> 8) * A8_QBLOCK_BYTES;",
+            "(size_t)(K >> 8) * 96;",
+        ),
+    ];
+    for (name, m_total, x_src_rows, x_row_div, max_run, cpu) in [
+        ("below_floor", 2288usize, 512usize, 8usize, 9u64, true),
+        ("floor", 2304, 512, 8, 9, true),
+        ("pp2048", 18304, 2048, 8, 95, false),
+    ] {
+        let route = route_prefill(
+            m_total,
+            n_experts,
+            (x_src_rows * x_row_div) as i32,
+            max_run,
+            rng,
+        );
+        let xs = build_x(x_src_rows, k, rng);
+        let s = Shape {
+            m,
+            k,
+            x_row_div,
+            m_total,
+            x_src_rows,
+            nev: n_experts as i32,
+        };
+        let dev = upload_set(gpu, ex, &xs, &route);
+        let x49 = hw_launch_cfg(
+            gpu,
+            q49::A8_XLDS_MODULE,
+            q49::A8_XLDS_SRC,
+            q49::A8_XLDS_SYMBOL,
+            m / 128,
+            xcfg,
+            &dev.ptrs49,
+            &dev,
+            s,
+        );
+        let x44 = hw_launch_cfg(
+            gpu,
+            q44::A8_XLDS_MODULE,
+            q44::A8_XLDS_SRC,
+            q44::A8_XLDS_SYMBOL,
+            m / 128,
+            xcfg,
+            &dev.ptrs44,
+            &dev,
+            s,
+        );
+        let n49 = qt49_hw_launch(
+            gpu,
+            q49::A8_GFX12_MODULE,
+            q49::A8_GFX12_SRC,
+            s2r2_49,
+            m / 128,
+            &dev.ptrs49,
+            &dev,
+            s,
+        );
+        let n44 = qt49_hw_launch(
+            gpu,
+            q44::A8_MODULE,
+            q44::A8_SRC,
+            s2r2_44,
+            m / 128,
+            &dev.ptrs44,
+            &dev,
+            s,
+        );
+        let live = x49.iter().filter(|&&w| w != 0xFFFF_FFFF && w != 0).count();
+        let (d_xn, d_xe, d_nn) = (ndiff(&x49, &n49), ndiff(&x49, &x44), ndiff(&n49, &n44));
+        let d_cpu = if cpu {
+            let r = reference(ex, &xs, &route, m_total, x_row_div, n_experts);
+            Some(ndiff(&x49, &r))
+        } else {
+            None
+        };
+        println!(
+            "XLDS {name} m_total={m_total} words={} nonzero_live={live} xlds49_vs_nt2r2_49={d_xn} xlds49_vs_xlds44_emu={d_xe} nt2r2_49_vs_nt2r2_44_emu={d_nn} xlds49_vs_cpu={}",
+            x49.len(),
+            d_cpu.map_or("skipped".to_string(), |d| d.to_string())
+        );
+        assert!(live > 100_000, "{name}: degenerate route");
+        tally.entries += 1;
+        tally.words += x49.len();
+        tally.bad += d_xn + d_xe + d_nn + d_cpu.unwrap_or(0);
+        assert_eq!(
+            d_xn,
+            0,
+            "{name}: xlds49 vs nt2r2: {}",
+            first_diff(&x49, &n49, m)
+        );
+        assert_eq!(
+            d_xe,
+            0,
+            "{name}: xlds49 vs xlds44 emu: {}",
+            first_diff(&x49, &x44, m)
+        );
+        assert_eq!(
+            d_nn,
+            0,
+            "{name}: nt2r2 qt49 vs emu: {}",
+            first_diff(&n49, &n44, m)
+        );
+        assert_eq!(d_cpu.unwrap_or(0), 0, "{name}: xlds49 vs CPU");
+        if name == "floor" {
+            for (i, (pname, from, to)) in plants.iter().enumerate() {
+                assert_eq!(
+                    q49::A8_XLDS_SRC.matches(from).count(),
+                    1,
+                    "plant {pname} site"
+                );
+                let sym = format!("{}_p{}", q49::A8_XLDS_SYMBOL, i + 1);
+                let module = format!("{}_p{}", q49::A8_XLDS_MODULE, i + 1);
+                let src = q49::A8_XLDS_SRC
+                    .replace(from, to)
+                    .replace(q49::A8_XLDS_SYMBOL, &sym);
+                let p = hw_launch_cfg(
+                    gpu,
+                    &module,
+                    &src,
+                    &sym,
+                    m / 128,
+                    xcfg,
+                    &dev.ptrs49,
+                    &dev,
+                    s,
+                );
+                let dn = ndiff(&p, &n49);
+                println!("PLANT xlds {pname} differs_from_nt2r2_words={dn}");
+                assert!(dn > 0, "planted xlds defect {pname} is indistinguishable");
+            }
+        }
+        // public launchers (qt44 takes its xlds entry from MOE_A8_XLDS_MIN_ROWS, the qt49 twin must follow)
+        let (nt, rf) = q44::select_entry_a8(m_total, m);
+        let n = m_total * m;
+        let (y49, y44) = (poisoned_y(gpu, n), poisoned_y(gpu, n));
+        gpu.gemm_mq3g256v2_moe_grouped_a8_sym(
+            &dev.ptrs49,
+            &dev.tiles,
+            &dev.offs,
+            &dev.sorted,
+            dev.xq.buf.as_ptr(),
+            &y49,
+            m,
+            k,
+            x_row_div,
+            m_total,
+            x_src_rows,
+            nt,
+            rf,
+        )
+        .unwrap();
+        gpu.gemm_mq4g256v2_moe_grouped_a8_sym(
+            &dev.ptrs44,
+            &dev.tiles,
+            &dev.offs,
+            &dev.sorted,
+            dev.xq.buf.as_ptr(),
+            &y44,
+            m,
+            k,
+            x_row_div,
+            m_total,
+            x_src_rows,
+            nt,
+            rf,
+        )
+        .unwrap();
+        gpu.hip.device_synchronize().unwrap();
+        let (a, b) = (read_y(gpu, &y49, n), read_y(gpu, &y44, n));
+        let d = ndiff(&a, &b);
+        println!(
+            "API xlds {name} nt{nt}r{rf} words={n} qt49_vs_qt44={d} qt49_vs_raw_xlds49={}",
+            ndiff(&a, &x49)
+        );
+        assert_eq!(d, 0, "API xlds {name}: {}", first_diff(&a, &b, m));
+        assert_eq!(ndiff(&a, &x49), 0, "API xlds {name} vs raw xlds49");
+        tally.entries += 1;
+        tally.words += n;
+        gpu.free_tensor(y49).unwrap();
+        gpu.free_tensor(y44).unwrap();
+        free_set(gpu, dev);
+    }
 }

@@ -21,7 +21,9 @@
 
 use crate::dispatch::{Gpu, GpuTensor};
 use crate::gemm::moe_expert_table_len;
-use crate::moe_grouped_qt44_iu4::{a8_supported, expert_m1 as qt44_m1};
+use crate::moe_grouped_qt44_iu4::{
+    a8_supported, a8_xlds_admits, expert_m1 as qt44_m1, A8_XLDS_BLOCK, A8_XLDS_LDS,
+};
 use hip_bridge::HipResult;
 use std::ffi::c_void;
 
@@ -33,6 +35,14 @@ pub const A8_GFX12_SRC: &str =
 pub const A8_GFX12_MODULE: &str = "moe_grouped_qt49_a8_sym_gfx12";
 /// Entries of the gfx1201 W3A8 module (`nt4r1` spills the VGPR file in the incumbent and is not built).
 pub const A8_GFX12_ENTRIES: [(usize, usize); 4] = [(1, 1), (2, 1), (1, 2), (2, 2)];
+
+/// qt49 twin of the qt44 GEN-MOE M3 X-in-LDS body (`moe_grouped_qt49_a8_sym_xlds.gfx12.hip`, own module): the qt44 xlds
+/// body with only the weight load replaced by this module's qt49 load + expansion. Taken under exactly the qt44 xlds
+/// admission ([`a8_xlds_admits`]); block [`A8_XLDS_BLOCK`], dynamic LDS [`A8_XLDS_LDS`], grid `[M / 128, m_total / 16]`.
+pub const A8_XLDS_SRC: &str =
+    include_str!("../../../kernels/src/moe_grouped_qt49_a8_sym_xlds.gfx12.hip");
+pub const A8_XLDS_MODULE: &str = "moe_grouped_qt49_a8_sym_xlds_gfx12";
+pub const A8_XLDS_SYMBOL: &str = "moe_grouped_qt49_a8_sym_gfx1201_xlds_nt4r1w8";
 
 pub const A8_GFX11_SRC: &str =
     include_str!("../../../kernels/src/moe_grouped_qt49_a8_sym.gfx11.hip");
@@ -147,8 +157,9 @@ impl Gpu {
     /// (W3A8): same ABI, shapes, semantics and F32 `[m_total, m]` output as
     /// [`Gpu::gemm_mq4g256v2_moe_grouped_a8_sym`] (`m % (64 * rf) == 0`, `k % 256 == 0`, `m_total % 16 == 0`;
     /// `expert_weight_ptrs` points at qt49 tensors of `m` rows x `k / 256 * 104` bytes, 8-byte aligned; each
-    /// expert's rows are symmetric, the load attests that). gfx1201 / gfx1100 / gfx1151; the xlds entry has no
-    /// qt49 twin and is never selected. The caller picks `(nt, rf)` with the qt44 selectors
+    /// expert's rows are symmetric, the load attests that). gfx1201 / gfx1100 / gfx1151. On gfx1201 the xlds twin
+    /// ([`A8_XLDS_SYMBOL`]) replaces the `(nt, rf)` entry under the qt44 xlds admission ([`a8_xlds_admits`]), exactly as
+    /// in the qt44 launcher. The caller picks `(nt, rf)` with the qt44 selectors
     /// (`select_entry_a8` / `select_entry_a8_gfx11`).
     #[allow(clippy::too_many_arguments)]
     pub fn gemm_mq3g256v2_moe_grouped_a8_sym(
@@ -200,12 +211,25 @@ impl Gpu {
             self.expert_m1_attested == Some(true),
             shape,
         );
-        let (func, module, src, grid_x) = if m1_bound {
+        let xlds = !m1_bound && a8_xlds_admits(&self.arch, m_total, m);
+        let (func, module, src, grid_x, block, lds) = if m1_bound {
             (
                 expert_m1_qt49::SYMBOL_GU,
                 expert_m1_qt49::MODULE,
                 expert_m1_qt49::SRC,
                 m / 16,
+                128,
+                0,
+            )
+        } else if xlds {
+            // 8 waves x 16 rows = 128 weight rows per CTA, 256 threads, dynamic LDS ring; same grid y.
+            (
+                A8_XLDS_SYMBOL,
+                A8_XLDS_MODULE,
+                A8_XLDS_SRC,
+                m / 128,
+                A8_XLDS_BLOCK,
+                A8_XLDS_LDS,
             )
         } else {
             let (func, module, src) = if gfx11 {
@@ -214,7 +238,7 @@ impl Gpu {
                 (symbol_a8(nt, rf), A8_GFX12_MODULE, A8_GFX12_SRC)
             };
             let func = func.ok_or_else(|| err("grouped qt49 symmetric GEMM: unbuilt (nt, rf)"))?;
-            (func, module, src, m / (64 * rf))
+            (func, module, src, m / (64 * rf), 128, 0)
         };
         self.ensure_kernel(module, src, func)?;
         if m1_bound {
@@ -250,7 +274,7 @@ impl Gpu {
         let grid = [grid_x as u32, (m_total / 16) as u32, 1];
         let bytes = m_total * (k / 256 * QT49_GROUP_BYTES + m * 4);
         let timer = crate::profile::begin_timer(&self.hip, "gemm", func, bytes);
-        let result = self.launch_maybe_blob(func, grid, [128, 1, 1], 0, &mut params, || {
+        let result = self.launch_maybe_blob(func, grid, [block, 1, 1], lds, &mut params, || {
             let mut b = hip_bridge::KernargBlob::new();
             b.push_ptr(ep);
             b.push_ptr(tp);
@@ -428,5 +452,22 @@ mod tests {
     fn qt49_group_is_104_bytes() {
         // 8 B header + 2 halves x 128 codes x 3 bits = 96 B
         assert_eq!(QT49_GROUP_BYTES, 8 + 2 * 128 * 3 / 8);
+    }
+
+    /// The xlds twin shares the qt44 xlds launch geometry and changes only the weight load.
+    #[test]
+    fn xlds_twin_symbol_and_source() {
+        use crate::moe_grouped_qt44_iu4::{A8_XLDS_SRC as Q44_SRC, A8_XLDS_SYMBOL as Q44_SYM};
+        assert_eq!(A8_XLDS_SYMBOL, Q44_SYM.replace("qt44", "qt49"));
+        assert!(A8_XLDS_SRC.contains(&format!("void {A8_XLDS_SYMBOL}(")));
+        assert!(!A8_XLDS_SRC.contains(Q44_SYM));
+        assert!(A8_XLDS_SRC.contains("#define A8_QBLOCK_BYTES 104"));
+        assert_eq!(A8_XLDS_BLOCK, 256);
+        assert_eq!(A8_XLDS_LDS as usize, 2 * 64 * (136 + 4));
+        // everything from the epoch body on is the qt44 xlds body's, verbatim
+        let tail = |s: &'static str| &s[s.find("struct mc_xregs").expect("body")..];
+        let strip = |s: &str| s.replace("A8_QBLOCK_BYTES", "136").replace("qt49", "qt44");
+        assert_eq!(strip(tail(A8_XLDS_SRC)), strip(tail(Q44_SRC)));
+        assert!(!A8_GFX12_SRC.contains("xlds"));
     }
 }

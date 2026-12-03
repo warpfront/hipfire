@@ -8348,8 +8348,8 @@ fn grouped_sym_gemm_w(
             nt, rf,
         )),
         PrefillActTier::A8 if wdtype == rdna_compute::DType::MQ3G256V2 => {
-            // Symmetric qt49 gate/up: the same `(nt, rf)` selector as qt44 A8 (xlds never), the
-            // expand-at-load twin binds the one-row M1 entry inside the launcher.
+            // Symmetric qt49 gate/up: the same `(nt, rf)` selector as qt44 A8; inside the launcher the
+            // xlds twin takes the qt44 xlds admission and the one-row M1 entry binds the decode tuple.
             hip!(gpu.gemm_mq3g256v2_moe_grouped_a8_sym(
                 ptrs.0, ptrs.1, ptrs.2, ptrs.3, xq, y_grouped, m, k, x_row_div, m_total,
                 x_src_rows, nt, rf,
