@@ -386,11 +386,17 @@ impl DecodeServe {
         let warmed = self.pm4.warmed(false);
         let declined_before = self.owned.first_decline_seen();
         let r = {
-            let owned_glue::OwnedRoute { ctl, tables, .. } = &mut self.owned;
+            let owned_glue::OwnedRoute {
+                ctl,
+                tables,
+                selfcheck,
+                ..
+            } = &mut self.owned;
             let mut host = owned_glue::GpuHost {
                 bundle: &mut *bundle,
                 gpu: &mut *gpu,
                 tables,
+                selfcheck,
                 warmed,
             };
             ctl.step(&mut host, token_id, pos, logits)
@@ -548,11 +554,17 @@ impl DecodeServe {
         let warmed = self.owned.warmed_for(&bucket);
         let declined_before = self.owned.first_decline_seen();
         let r = {
-            let owned_glue::OwnedRoute { ctl, tables, .. } = &mut self.owned;
+            let owned_glue::OwnedRoute {
+                ctl,
+                tables,
+                selfcheck,
+                ..
+            } = &mut self.owned;
             let mut host = owned_glue::GpuHost {
                 bundle: &mut *bundle,
                 gpu: &mut *gpu,
                 tables,
+                selfcheck,
                 warmed,
             };
             ctl.step(&mut host, token_id, pos, logits)
@@ -1212,6 +1224,7 @@ pub mod owned_glue {
     use crate::decode_step::{plan_decode_step_with, DecodeStepKey, DecodeStepPlan};
     use crate::owned_program::build_program;
     use crate::owned_route::{BucketKey, HostPrepared, OwnedController, OwnedFailure, OwnedHost};
+    use crate::owned_selfcheck::{vet, SelfCheckStats, Vet};
     use crate::railgun_decode::{
         grant_current, prepare_owned, revalidate, run_admitted, AdmittedProgram, DeclineReason,
         DeclineScope, Declined, FailStep, FailureRecord, OwnedBindings, OwnedCounters, Phase,
@@ -1259,6 +1272,8 @@ pub mod owned_glue {
         halo_warm: BTreeSet<BucketKey>,
         /// Halo: frozen eager warm tokens run (committed normally, never a fallback).
         halo_warm_steps: u64,
+        /// Per-load counters of the self-check ([`crate::owned_selfcheck`]).
+        pub(super) selfcheck: SelfCheckStats,
     }
 
     /// A snapshot of the owned route for logs, the bench ledger and the tests (verdict change 9).
@@ -1273,6 +1288,8 @@ pub mod owned_glue {
         pub quarantined: bool,
         /// Exact gfx1151: frozen eager warm tokens run (0 on gfx1100, whose warm token is R's).
         pub warm_steps: u64,
+        /// The K-step bitwise self-check of the admitted plan (per load): runs, steps, memo decisions.
+        pub selfcheck: SelfCheckStats,
     }
 
     /// The sticky-decline and counter granularity of a step key.
@@ -1296,6 +1313,7 @@ pub mod owned_glue {
                 session_sticky: self.ctl.session_sticky().cloned(),
                 quarantined: self.ctl.is_quarantined(),
                 warm_steps: self.halo_warm_steps,
+                selfcheck: self.selfcheck.clone(),
             }
         }
 
@@ -1371,6 +1389,7 @@ pub mod owned_glue {
         pub bundle: &'a mut Inkling2Bundle,
         pub gpu: &'a mut Gpu,
         pub tables: &'a mut Option<Arc<OwnedTables>>,
+        pub selfcheck: &'a mut SelfCheckStats,
         pub warmed: bool,
     }
 
@@ -1529,12 +1548,40 @@ pub mod owned_glue {
                         order_token: authored.order_token.as_ref().map(|t| t.buf.as_ptr() as u64),
                     };
                     match prepare_owned(self.gpu, key, bindings) {
-                        Prepared::Ready(admitted) => HostPrepared::Ready(OwnedProgram {
-                            admitted,
-                            _registry: authored.registry,
-                            order_token: authored.order_token,
-                            _tables: tables,
-                        }),
+                        Prepared::Ready(mut admitted) => {
+                            // The veto authority, after whichever authority attached the G4 plan and before the
+                            // first owned token: the K-step bitwise self-check of the admitted plan against the
+                            // strict plan of the same program (or a recorded veto / clean memo of this key).
+                            let vetted = vet(
+                                self.gpu,
+                                cfg,
+                                gw,
+                                gs,
+                                &mut arena,
+                                &mut admitted,
+                                self.selfcheck,
+                            );
+                            let program = OwnedProgram {
+                                admitted,
+                                _registry: authored.registry,
+                                order_token: authored.order_token,
+                                _tables: tables,
+                            };
+                            match vetted {
+                                Vet::Admit => HostPrepared::Ready(program),
+                                Vet::Decline(d) => {
+                                    // Idle (every check step blocks to retirement): queue and order token
+                                    // go back.
+                                    program.retire(self.gpu);
+                                    HostPrepared::Declined(d)
+                                }
+                                Vet::Fatal(reason) => {
+                                    // A check queue may still be executing: nothing of the program is dropped.
+                                    std::mem::forget(program);
+                                    HostPrepared::Fatal(reason)
+                                }
+                            }
+                        }
                         Prepared::Declined(d) => {
                             // Nothing was submitted: the order token goes back to the pool.
                             if let Some(token) = authored.order_token.take() {
@@ -1705,7 +1752,7 @@ fn owned_env_value(v: Option<&str>) -> Result<bool, String> {
     }
 }
 
-fn owned_env_enabled() -> Result<bool, String> {
+pub(crate) fn owned_env_enabled() -> Result<bool, String> {
     owned_env_value(hipfire_config::developer_var(OWNED_ENV).ok().as_deref())
 }
 

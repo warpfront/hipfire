@@ -2028,6 +2028,7 @@ Presence in the inventory means the token appears in source; it does **not** mea
 | `HIPFIRE_LAB_INKLING2_OWNED_GFX1201` | crates/hipfire-arch-inkling2/src/decode_serve.rs, crates/hipfire-arch-inkling2/tests/b3_inventory_hw.rs | developer |
 | `HIPFIRE_LAB_INKLING2_OWNED_HALO` | crates/hipfire-arch-inkling2/src/decode_serve.rs, crates/hipfire-arch-inkling2/tests/decode_serve_hw.rs | developer |
 | `HIPFIRE_LAB_INKLING2_OWNED_LEDGER` | crates/hipfire-arch-inkling2/src/decode_serve.rs, crates/hipfire-arch-inkling2/tests/r9_owned_serve_hw.rs | developer |
+| `HIPFIRE_LAB_INKLING2_OWNED_SELFCHECK_PLANT` | crates/hipfire-arch-inkling2/src/railgun_decode.rs | developer |
 | `HIPFIRE_LAB_INKLING2_ROUTE_ROW_FUSED` | crates/hipfire-arch-inkling2/src/owned_program.rs, crates/hipfire-arch-inkling2/tests/b3_inventory_hw.rs | developer |
 | `HIPFIRE_LAB_MTP_DRAFT_TRACE` | crates/hipfire-arch-qwen4/src/ep_mesh_lanes.rs | developer |
 | `HIPFIRE_LAB_MTP_EXPERT_TRACE` | crates/hipfire-arch-qwen4/src/mtp_gpu/lab_expert_trace.rs | developer |

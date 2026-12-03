@@ -160,6 +160,13 @@ pub enum DeclineReason {
     HazardOnWeightSlab,
     /// A weight parent the program reaches is not a live sealed slab, or a pointer table is a slab view.
     WeightProvenance(String),
+    /// The K-step bitwise self-check ([`crate::owned_selfcheck`]) found the admitted plan's logits or mutable
+    /// state differ from the strict `UnreceiptedSystem` plan of the same program, or a local veto memo
+    /// ([`railgun::g4_veto`]) already says so. The text names the first differing site. Load-sticky.
+    SelfCheckVeto(String),
+    /// The self-check could not be set up (live device identity unreadable, no hipfire home, the strict twin
+    /// would not lower, state not restorable): an admitted program is never served unchecked. Load-sticky.
+    SelfCheckUnavailable(String),
     ReprepareDeclined,
     Other(String),
 }
@@ -1393,6 +1400,56 @@ impl AdmittedProgram {
     pub fn ledger(&self) -> &[LedgerEntry] {
         &self.ledger
     }
+
+    /// The program this admission was made for (the real one, whatever plan was lowered).
+    pub fn program(&self) -> &KernelProgram {
+        &self.program
+    }
+
+    /// Whether this program is served through the owned queue (exact gfx1100 / gfx1201), the transport the
+    /// self-check compares two plans on. The Halo window owner plans strict already and has no G4 plan.
+    pub fn is_queue(&self) -> bool {
+        matches!(self.transport, Transport::Queue { .. })
+    }
+
+    /// Take `other`'s grant (and its revalidation bookkeeping): the strict twin of the self-check runs under
+    /// the grant of the program it is checked against, which the check keeps current.
+    pub fn adopt_grant(&mut self, other: &AdmittedProgram) {
+        self.grant = other.grant.clone();
+        self.attempted = other.attempted;
+    }
+}
+
+/// The strict `UnreceiptedSystem` twin of an admitted queue program: the same program, kernarg images and grids
+/// lowered under the plan of [`RowPolicy::UnreceiptedSystem`] over the arch's product table (`WaitIdle +
+/// System` at every dependent boundary, no G4 witness). It is what the self-check ([`crate::owned_selfcheck`])
+/// compares the admitted plan against: the strongest plan the guard accepts, so a difference in logits or
+/// state is the admitted plan's relaxation. Nothing is submitted. `Err` for a non-queue transport.
+pub fn lower_strict_twin(
+    gpu: &mut Gpu,
+    ready: &AdmittedProgram,
+) -> Result<AdmittedProgram, String> {
+    let Transport::Queue { images, grids, .. } = &ready.transport else {
+        return Err("the strict twin exists for the owned queue transport only".into());
+    };
+    let table = CacheTable::for_arch(&ready.program.arch)
+        .ok_or_else(|| format!("no cache table for {}", ready.program.arch))?;
+    let strict = plan(&ready.program, &table, RowPolicy::UnreceiptedSystem);
+    let mut ctx = gpu.railgun_lowering_context()?;
+    let queue = gpu.lower_railgun_window(&mut ctx, &ready.program, &strict)?;
+    Ok(AdmittedProgram {
+        key: ready.key.clone(),
+        plan: strict,
+        transport: Transport::Queue {
+            queue,
+            images: images.clone(),
+            grids: grids.clone(),
+        },
+        grant: ready.grant.clone(),
+        ledger: ready.ledger.clone(),
+        program: ready.program.clone(),
+        attempted: None,
+    })
 }
 
 /// Returned by `prepare_owned`.
@@ -1522,13 +1579,35 @@ pub fn prepare_owned(gpu: &mut Gpu, key: &DecodeStepKey, bindings: OwnedBindings
         Ok(c) => c,
         Err(e) => return Prepared::Declined(Declined::load(DeclineReason::Other(e))),
     };
-    let queue = match gpu.lower_railgun_window(&mut ctx, program, &admission.plan) {
+    // Lab: the self-check's fault plant lowers a plan-weakened twin of the admitted plan in its place (None
+    // unless `HIPFIRE_LAB_INKLING2_OWNED_SELFCHECK_PLANT` / the seam asks); the stored program stays the real one.
+    #[cfg(feature = "lab")]
+    let planted = match lab::planted_lowering(program, &admission.plan) {
+        Ok(p) => p,
+        Err(e) => {
+            return Prepared::Declined(Declined::load(DeclineReason::Other(format!(
+                "lab self-check plant: {e}"
+            ))))
+        }
+    };
+    #[cfg(feature = "lab")]
+    let (lowered_program, lowered_plan) = match &planted {
+        Some((p, pl)) => (p, pl),
+        None => (program, &admission.plan),
+    };
+    #[cfg(not(feature = "lab"))]
+    let (lowered_program, lowered_plan) = (program, &admission.plan);
+    let queue = match gpu.lower_railgun_window(&mut ctx, lowered_program, lowered_plan) {
         Ok(q) => q,
         Err(e) => return Prepared::Declined(Declined::bucket(DeclineReason::Other(e))),
     };
+    #[cfg(feature = "lab")]
+    let served_plan = planted.map_or(admission.plan, |(_, pl)| pl);
+    #[cfg(not(feature = "lab"))]
+    let served_plan = admission.plan;
     Prepared::Ready(AdmittedProgram {
         key: key.clone(),
-        plan: admission.plan,
+        plan: served_plan,
         transport: Transport::Queue {
             queue,
             images,
@@ -2128,6 +2207,8 @@ pub mod lab {
         run: Option<(RunFault, u32)>,
         admitted: AdmittedSet,
         prepare_error: bool,
+        selfcheck_plant: Option<SelfCheckPlant>,
+        run_suspended: bool,
     }
 
     static SEAMS: Mutex<Seams> = Mutex::new(Seams {
@@ -2138,6 +2219,8 @@ pub mod lab {
             buckets: None,
         },
         prepare_error: false,
+        selfcheck_plant: None,
+        run_suspended: false,
     });
 
     fn seams() -> std::sync::MutexGuard<'static, Seams> {
@@ -2162,6 +2245,123 @@ pub mod lab {
         seams().prepare_error
     }
 
+    /// The environment variable of the self-check fault plant (lab; read through the process snapshot, so set at
+    /// launch): `acquire` (or `1`) drops every internal boundary's acquire and keeps its wait, `acquire:<j>`
+    /// drops boundary `j`'s only, `all` drops waits and acquires. Unset, `0` and `off` plant nothing; any other
+    /// spelling refuses the prepare (a mistyped plant must not silently leave the check unexercised).
+    pub const SELFCHECK_PLANT_ENV: &str = "HIPFIRE_LAB_INKLING2_OWNED_SELFCHECK_PLANT";
+
+    /// A relaxation of the admitted plan, planted so the K-step self-check ([`crate::owned_selfcheck`]) has a
+    /// real hardware difference to find. The lowering's plan guard refuses a plan weaker than the arch table's
+    /// floor, so the planted plan is lowered against a program whose declared effects are empty (the guard then
+    /// derives no hazard to floor): only the emitted barriers differ from the admitted IB, never the dispatches,
+    /// grids or kernargs.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub enum SelfCheckPlant {
+        /// No plant (as a seam value it overrides the environment).
+        Off,
+        /// Every internal boundary's acquire dropped; the waits stay (the cache visibility G4 qualifies).
+        DropAcquires,
+        /// The acquire of internal boundary `j` only.
+        DropAcquireAt(usize),
+        /// Every internal boundary's wait and acquire dropped (ordering gone too: the loudest plant).
+        DropWaits,
+    }
+
+    impl SelfCheckPlant {
+        pub fn parse(s: &str) -> Result<Self, String> {
+            match s {
+                "" | "0" | "off" => Ok(Self::Off),
+                "1" | "acquire" => Ok(Self::DropAcquires),
+                "all" => Ok(Self::DropWaits),
+                other => other
+                    .strip_prefix("acquire:")
+                    .and_then(|j| j.parse::<usize>().ok())
+                    .map(Self::DropAcquireAt)
+                    .ok_or_else(|| "expected off, acquire, acquire:<boundary> or all".to_string()),
+            }
+        }
+    }
+
+    /// Force (or with `None` hand back to the environment) the self-check plant of this process.
+    pub fn set_selfcheck_plant(p: Option<SelfCheckPlant>) {
+        seams().selfcheck_plant = p;
+    }
+
+    /// The plant in force: the seam's, else [`SELFCHECK_PLANT_ENV`]'s.
+    pub fn selfcheck_plant() -> Result<SelfCheckPlant, String> {
+        if let Some(p) = seams().selfcheck_plant {
+            return Ok(p);
+        }
+        let raw = hipfire_config::developer_var(SELFCHECK_PLANT_ENV).ok();
+        match raw.as_deref() {
+            None => Ok(SelfCheckPlant::Off),
+            Some(v) => {
+                SelfCheckPlant::parse(v).map_err(|e| format!("{SELFCHECK_PLANT_ENV}={v:?}: {e}"))
+            }
+        }
+    }
+
+    /// The `(program, plan)` pair a lab prepare lowers in place of the admitted ones, `None` with no plant.
+    pub fn planted_lowering(
+        program: &KernelProgram,
+        admitted: &Pm4Plan,
+    ) -> Result<Option<(KernelProgram, Pm4Plan)>, String> {
+        let mode = selfcheck_plant()?;
+        if mode == SelfCheckPlant::Off {
+            return Ok(None);
+        }
+        let (weak_program, weak_plan, changed) = plant_plan(program, admitted, mode)?;
+        eprintln!(
+            "[inkling2] LAB self-check plant {mode:?}: {changed} internal boundaries weakened in the lowered plan"
+        );
+        Ok(Some((weak_program, weak_plan)))
+    }
+
+    /// `admitted` with `mode` applied (no witness: it no longer is the attached plan), the effect-free copy of
+    /// `program` it must be lowered against, and how many boundaries changed. `Err` when the plant would change
+    /// nothing (an inert plant would make a clean check look like a pass).
+    pub fn plant_plan(
+        program: &KernelProgram,
+        admitted: &Pm4Plan,
+        mode: SelfCheckPlant,
+    ) -> Result<(KernelProgram, Pm4Plan, usize), String> {
+        let n = admitted.boundaries.len();
+        let range = match mode {
+            SelfCheckPlant::Off => return Err("no plant requested".into()),
+            SelfCheckPlant::DropAcquireAt(j) if j == 0 || j >= n => {
+                return Err(format!(
+                    "boundary {j} is not an internal boundary of a {n}-node plan"
+                ))
+            }
+            SelfCheckPlant::DropAcquireAt(j) => j..j + 1,
+            _ => 1..n,
+        };
+        let mut weak = program.clone();
+        for node in &mut weak.nodes {
+            node.effects.clear();
+        }
+        let mut planted = admitted.clone();
+        planted.g4_admission = None;
+        let mut changed = 0usize;
+        for b in &mut planted.boundaries[range] {
+            let before = b.visibility;
+            b.visibility.acquire = Rung::None;
+            if mode == SelfCheckPlant::DropWaits {
+                b.visibility.wait_idle = false;
+            }
+            if b.visibility != before {
+                changed += 1;
+            }
+        }
+        if changed == 0 {
+            return Err(format!(
+                "the admitted plan has no boundary the {mode:?} plant weakens"
+            ));
+        }
+        Ok((weak, planted, changed))
+    }
+
     /// Force (or clear) the admission-time condition.
     pub fn set_admit_fault(f: Option<AdmitFault>) {
         seams().admit = f;
@@ -2176,9 +2376,18 @@ pub mod lab {
         seams().run = Some((step, pos));
     }
 
+    /// Hold planted host faults back while the self-check runs its own steps: a fault planted for the real
+    /// token at the check's first position must reach that token, not a check step.
+    pub(crate) fn suspend_run_faults(on: bool) {
+        seams().run_suspended = on;
+    }
+
     /// Consume the planted fault if it is for `pos`.
     pub(super) fn take_run_fault(pos: u32) -> Option<RunFault> {
         let mut s = seams();
+        if s.run_suspended {
+            return None;
+        }
         match s.run {
             Some((f, at)) if at == pos => {
                 s.run = None;
@@ -3609,5 +3818,80 @@ mod tests {
         assert_eq!(lab::take_run_fault(7), Some(lab::RunFault::Wait));
         assert_eq!(lab::take_run_fault(7), None);
         lab::clear();
+    }
+
+    #[cfg(feature = "lab")]
+    #[test]
+    fn lab_selfcheck_plant_spellings() {
+        use lab::SelfCheckPlant as P;
+        assert_eq!(P::parse(""), Ok(P::Off));
+        assert_eq!(P::parse("0"), Ok(P::Off));
+        assert_eq!(P::parse("off"), Ok(P::Off));
+        assert_eq!(P::parse("1"), Ok(P::DropAcquires));
+        assert_eq!(P::parse("acquire"), Ok(P::DropAcquires));
+        assert_eq!(P::parse("acquire:12"), Ok(P::DropAcquireAt(12)));
+        assert_eq!(P::parse("all"), Ok(P::DropWaits));
+        for bad in ["acquire:", "acquire:x", "acquire:-1", "ACQUIRE", "yes", "2"] {
+            assert!(P::parse(bad).is_err(), "{bad:?}");
+        }
+    }
+
+    /// The plant weakens only the barriers: the plan guard refuses the planted plan against the real program
+    /// (it is below the arch table's floor) and accepts it against the effect-free copy the lowering is given,
+    /// and the dispatch sequence of that copy is the real one.
+    #[cfg(feature = "lab")]
+    #[test]
+    fn lab_selfcheck_plant_weakens_barriers_only_and_needs_the_effect_free_program() {
+        use lab::SelfCheckPlant as P;
+        use railgun::planguard::{check_plan_floor, PlanGuardError};
+        let p = fixture();
+        let table = CacheTable::for_arch("gfx1100").unwrap();
+        let admitted = plan(&p, &table, RowPolicy::TierD);
+        let real = admitted.boundaries[1].visibility;
+        assert!(
+            real.wait_idle && real.acquire == Rung::InterNode,
+            "{real:?}"
+        );
+        assert!(check_plan_floor(&p, &admitted, &table).is_ok());
+
+        let (weak, planted, changed) = lab::plant_plan(&p, &admitted, P::DropAcquires).unwrap();
+        assert_eq!(changed, 1);
+        let v = planted.boundaries[1].visibility;
+        assert!(
+            v.wait_idle && v.acquire == Rung::None,
+            "the wait stays: {v:?}"
+        );
+        assert!(planted.g4_admission.is_none());
+        // Boundary 0 (the entry) is untouched.
+        assert_eq!(
+            planted.boundaries[0].visibility,
+            admitted.boundaries[0].visibility
+        );
+        // The product guard would refuse the planted plan for the real program ...
+        assert!(matches!(
+            check_plan_floor(&p, &planted, &table),
+            Err(PlanGuardError::Weaker { node: 1, .. })
+        ));
+        // ... and the lowering is handed the effect-free copy, which declares no hazard.
+        assert!(check_plan_floor(&weak, &planted, &table).is_ok());
+        assert!(weak.nodes.iter().all(|n| n.effects.is_empty()));
+        assert_eq!(weak.nodes.len(), p.nodes.len());
+        for (a, b) in weak.nodes.iter().zip(&p.nodes) {
+            assert_eq!((&a.symbol, a.grid, a.block), (&b.symbol, b.grid, b.block));
+        }
+
+        // `all` drops the ordering too; `acquire:1` is the same single boundary as `acquire` here.
+        let (_, all, n) = lab::plant_plan(&p, &admitted, P::DropWaits).unwrap();
+        assert_eq!(n, 1);
+        assert!(!all.boundaries[1].visibility.wait_idle);
+        let (_, one, n) = lab::plant_plan(&p, &admitted, P::DropAcquireAt(1)).unwrap();
+        assert_eq!(n, 1);
+        assert_eq!(one.boundaries[1].visibility, v);
+
+        // An inert or out-of-range plant is an error, never a silently clean check.
+        assert!(lab::plant_plan(&p, &admitted, P::Off).is_err());
+        assert!(lab::plant_plan(&p, &admitted, P::DropAcquireAt(0)).is_err());
+        assert!(lab::plant_plan(&p, &admitted, P::DropAcquireAt(2)).is_err());
+        assert!(lab::plant_plan(&p, &planted, P::DropAcquires).is_err());
     }
 }

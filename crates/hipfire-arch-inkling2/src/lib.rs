@@ -26,6 +26,7 @@ pub mod gpu_prefill;
 pub mod oracle;
 pub mod owned_program;
 pub mod owned_route;
+pub mod owned_selfcheck;
 pub mod railgun_decode;
 pub mod spec_target;
 pub mod weights;
