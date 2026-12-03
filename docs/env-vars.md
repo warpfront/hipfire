@@ -1243,7 +1243,7 @@ Presence in the inventory means the token appears in source; it does **not** mea
 
 **Generation method:** token scan over tracked `*.rs`, `*.py`, and `*.sh` (`scripts/check-lifecycle.py --write`).
 **Columns:** variable; up to two lexical source paths; lifecycle status (see [Lifecycle status](#lifecycle-status)).
-**Count:** 1726
+**Count:** 1727
 
 | Variable | Example source path(s) | Lifecycle |
 |---|---|---|
@@ -1995,6 +1995,7 @@ Presence in the inventory means the token appears in source; it does **not** mea
 | `HIPFIRE_IMG_PROFILE` | crates/hipfire-arch-diffusion/src/flux_gpu.rs, crates/hipfire-arch-diffusion/src/pipeline.rs | developer |
 | `HIPFIRE_INKLING2_MIX_PM` | crates/hipfire-arch-inkling2/src/gpu.rs, crates/hipfire-arch-inkling2/tests/mix_pm_served_hw.rs | developer |
 | `HIPFIRE_INKLING2_OWNED_DECODE` | crates/hipfire-arch-inkling2/src/carrier.rs, crates/hipfire-arch-inkling2/src/decode_serve.rs | developer |
+| `HIPFIRE_INKLING_DFLASH2_MANIFEST` | crates/hipfire-loader/src/carriers.rs | developer |
 | `HIPFIRE_INK_PF_DN_V2` | crates/hipfire-arch-inkling2/src/gpu_prefill.rs, crates/hipfire-arch-inkling2/src/owned_program.rs | developer |
 | `HIPFIRE_INK_PF_GU_V2` | crates/hipfire-arch-inkling2/src/gpu_prefill.rs, crates/hipfire-arch-inkling2/tests/prefill_producers_hw.rs | developer |
 | `HIPFIRE_INSTALL_REF` | scripts/install.sh, scripts/test_install_revision.py | harness |
