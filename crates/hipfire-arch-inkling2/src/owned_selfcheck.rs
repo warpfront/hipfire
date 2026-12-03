@@ -56,7 +56,7 @@ use rdna_compute::{DType, Gpu, GpuTensor};
 use crate::config::Inkling2Config;
 use crate::decode_step::DecodeArena;
 use crate::gpu::{DecodeHealth, Inkling2GpuState, Inkling2GpuWeights, INKLING2_Q8_ROW_BYTES};
-use crate::owned_route::classify;
+use crate::owned_route::{classify, HostPrepared};
 use crate::railgun_decode::{
     grant_current, is_halo_program, lower_strict_twin, revalidate, run_admitted, AdmittedProgram,
     DeclineReason, DeclineScope, Declined, FailStep, RunOutcome,
@@ -279,6 +279,29 @@ pub enum Vet {
     Decline(Declined),
     /// Terminal: the caller must leak the program, never drop a queue that may still be executing.
     Fatal(String),
+}
+
+/// The veto applied to the outcome of the attach, the one place a program can leave the load: the veto only
+/// ever *refuses* a program some authority already attached. A declined or fatal attach is returned as it is
+/// and `vet` is never called, so no memo (not even a `clean` one) is read for it and nothing is admitted on
+/// its strength; a `Ready` program is handed to `vet`, which may let it through (`Admit`), decline the load
+/// (the program comes back as the second value for the caller to retire, its queue being idle) or end it
+/// (`Fatal`: the program is leaked, never dropped).
+pub fn veto_after_attach<P>(
+    attached: HostPrepared<P>,
+    vet: impl FnOnce(&mut P) -> Vet,
+) -> (HostPrepared<P>, Option<P>) {
+    match attached {
+        HostPrepared::Ready(mut program) => match vet(&mut program) {
+            Vet::Admit => (HostPrepared::Ready(program), None),
+            Vet::Decline(d) => (HostPrepared::Declined(d), Some(program)),
+            Vet::Fatal(reason) => {
+                std::mem::forget(program);
+                (HostPrepared::Fatal(reason), None)
+            }
+        },
+        other => (other, None),
+    }
 }
 
 /// Per-load counters of the check: what the tests and the bench ledger read to prove a load did no device work.
@@ -952,6 +975,7 @@ mod tests {
     use railgun::plan::{plan, CacheTable, RowPolicy, Rung};
     use railgun::{Binding, ResourceId};
     use std::cell::Cell;
+    use std::rc::Rc;
 
     fn node(symbol: &str, effects: Vec<(u32, MemClass)>) -> KernelNode {
         KernelNode {
@@ -1326,6 +1350,141 @@ mod tests {
         .unwrap();
         assert_eq!(out, Outcome::Bypassed);
         assert_eq!(g4_veto::list(&h), before);
+    }
+
+    // -------------------------------------------- the memo is a note, not an authority
+
+    /// The load's vet of a key through the real memo decision, counting how often it is asked.
+    fn memo_vet<'a>(
+        h: &'a Path,
+        k: &'a CheckKey,
+        asked: &'a Cell<u32>,
+    ) -> impl FnOnce(&mut Rc<()>) -> Vet + 'a {
+        move |_| {
+            asked.set(asked.get() + 1);
+            match evaluate(
+                false,
+                || Ok(h.to_path_buf()),
+                || Ok(k.clone()),
+                || panic!("a memoised key needs no run"),
+            )
+            .unwrap()
+            {
+                Outcome::MemoClean => Vet::Admit,
+                Outcome::MemoVeto(m) => Vet::Decline(Declined {
+                    scope: DeclineScope::LoadSticky,
+                    reason: DeclineReason::SelfCheckVeto(m.detail),
+                }),
+                other => panic!("unexpected {other:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn a_clean_memo_never_admits_a_program_no_authority_attached() {
+        let h = home("note");
+        let k = key();
+        let ran = Cell::new(0);
+        // A `clean` self-check note of this very key is on disk.
+        assert!(matches!(
+            eval(&h, &k, false, run_of(K_STEPS, None), &ran),
+            Outcome::Clean { .. }
+        ));
+        assert_eq!(
+            g4_veto::read(&h, &k.device_uid, &k.stack_hash, &k.program)
+                .unwrap()
+                .verdict,
+            Verdict::Clean
+        );
+
+        // No attach (a G4 refusal, a ledger decline, a corpus decline, a fatal setup error): the veto is never
+        // consulted, so the note cannot turn the decline into a program.
+        let asked = Cell::new(0);
+        let declines = [
+            DeclineReason::G4InnerErr("boundary 7 is weaker than the admission table".into()),
+            DeclineReason::TableDrift,
+            DeclineReason::NotQualifiedDevice,
+            DeclineReason::LedgerMissingEntry,
+            DeclineReason::RegistryNotEnabled,
+            DeclineReason::Other("no receipt corpus".into()),
+        ];
+        for reason in declines {
+            for scope in [DeclineScope::LoadSticky, DeclineScope::BucketSticky] {
+                let want = Declined {
+                    scope,
+                    reason: reason.clone(),
+                };
+                let (out, retire) = veto_after_attach(
+                    HostPrepared::<Rc<()>>::Declined(want.clone()),
+                    memo_vet(&h, &k, &asked),
+                );
+                assert!(retire.is_none());
+                assert!(
+                    matches!(&out, HostPrepared::Declined(d) if *d == want),
+                    "{reason:?} must stay declined"
+                );
+            }
+        }
+        let (out, retire) = veto_after_attach(
+            HostPrepared::<Rc<()>>::Fatal("setup error".into()),
+            memo_vet(&h, &k, &asked),
+        );
+        assert!(retire.is_none());
+        assert!(matches!(&out, HostPrepared::Fatal(r) if r == "setup error"));
+        assert_eq!(asked.get(), 0, "no attach, no memo lookup");
+
+        // An attached program passes through the note unchanged: the note is not an authority, it is only
+        // not a refusal.
+        let program = Rc::new(());
+        let (out, retire) = veto_after_attach(
+            HostPrepared::Ready(Rc::clone(&program)),
+            memo_vet(&h, &k, &asked),
+        );
+        assert_eq!(asked.get(), 1);
+        assert!(retire.is_none());
+        assert!(matches!(out, HostPrepared::Ready(_)));
+    }
+
+    #[test]
+    fn the_veto_refuses_an_attached_program_and_hands_it_back_to_be_retired() {
+        let h = home("refuse");
+        let k = key();
+        let ran = Cell::new(0);
+        eval(
+            &h,
+            &k,
+            false,
+            run_of(K_STEPS, Some("logits of step 2 differ")),
+            &ran,
+        );
+        let asked = Cell::new(0);
+        let program = Rc::new(());
+        let (out, retire) = veto_after_attach(
+            HostPrepared::Ready(Rc::clone(&program)),
+            memo_vet(&h, &k, &asked),
+        );
+        assert_eq!(asked.get(), 1);
+        match out {
+            HostPrepared::Declined(Declined {
+                scope: DeclineScope::LoadSticky,
+                reason: DeclineReason::SelfCheckVeto(why),
+            }) => assert_eq!(why, "logits of step 2 differ"),
+            _ => panic!("an attached program under a veto must decline the load"),
+        }
+        // The program comes back to be retired (its queue is idle), not dropped by the veto.
+        assert!(retire.is_some());
+        assert_eq!(Rc::strong_count(&program), 2);
+        drop(retire);
+        assert_eq!(Rc::strong_count(&program), 1);
+
+        // A fatal veto leaks the program: a queue that may still be executing is never dropped.
+        let (out, retire) =
+            veto_after_attach(HostPrepared::Ready(Rc::clone(&program)), |_: &mut Rc<()>| {
+                Vet::Fatal("wedged".into())
+            });
+        assert!(retire.is_none());
+        assert!(matches!(&out, HostPrepared::Fatal(r) if r == "wedged"));
+        assert_eq!(Rc::strong_count(&program), 2, "leaked, never dropped");
     }
 
     // ------------------------------------------------------------- compare

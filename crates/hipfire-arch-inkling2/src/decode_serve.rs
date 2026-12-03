@@ -1224,7 +1224,7 @@ pub mod owned_glue {
     use crate::decode_step::{plan_decode_step_with, DecodeStepKey, DecodeStepPlan};
     use crate::owned_program::build_program;
     use crate::owned_route::{BucketKey, HostPrepared, OwnedController, OwnedFailure, OwnedHost};
-    use crate::owned_selfcheck::{vet, SelfCheckStats, Vet};
+    use crate::owned_selfcheck::{vet, veto_after_attach, SelfCheckStats};
     use crate::railgun_decode::{
         grant_current, prepare_owned, revalidate, run_admitted, AdmittedProgram, DeclineReason,
         DeclineScope, Declined, FailStep, FailureRecord, OwnedBindings, OwnedCounters, Phase,
@@ -1547,41 +1547,13 @@ pub mod owned_glue {
                         program: &authored.program,
                         order_token: authored.order_token.as_ref().map(|t| t.buf.as_ptr() as u64),
                     };
-                    match prepare_owned(self.gpu, key, bindings) {
-                        Prepared::Ready(mut admitted) => {
-                            // The veto authority, after whichever authority attached the G4 plan and before the
-                            // first owned token: the K-step bitwise self-check of the admitted plan against the
-                            // strict plan of the same program (or a recorded veto / clean memo of this key).
-                            let vetted = vet(
-                                self.gpu,
-                                cfg,
-                                gw,
-                                gs,
-                                &mut arena,
-                                &mut admitted,
-                                self.selfcheck,
-                            );
-                            let program = OwnedProgram {
-                                admitted,
-                                _registry: authored.registry,
-                                order_token: authored.order_token,
-                                _tables: tables,
-                            };
-                            match vetted {
-                                Vet::Admit => HostPrepared::Ready(program),
-                                Vet::Decline(d) => {
-                                    // Idle (every check step blocks to retirement): queue and order token
-                                    // go back.
-                                    program.retire(self.gpu);
-                                    HostPrepared::Declined(d)
-                                }
-                                Vet::Fatal(reason) => {
-                                    // A check queue may still be executing: nothing of the program is dropped.
-                                    std::mem::forget(program);
-                                    HostPrepared::Fatal(reason)
-                                }
-                            }
-                        }
+                    let attached = match prepare_owned(self.gpu, key, bindings) {
+                        Prepared::Ready(admitted) => HostPrepared::Ready(OwnedProgram {
+                            admitted,
+                            _registry: authored.registry,
+                            order_token: authored.order_token,
+                            _tables: tables,
+                        }),
                         Prepared::Declined(d) => {
                             // Nothing was submitted: the order token goes back to the pool.
                             if let Some(token) = authored.order_token.take() {
@@ -1590,7 +1562,27 @@ pub mod owned_glue {
                             HostPrepared::Declined(d)
                         }
                         Prepared::Fatal { reason } => HostPrepared::Fatal(reason),
+                    };
+                    // The veto authority: only a program some authority attached reaches it, after the attach
+                    // and before the first owned token (the K-step bitwise self-check of the admitted plan
+                    // against the strict plan of the same program, or a recorded veto / clean memo of this
+                    // key). A decline of the attach is never turned into a program by a memo.
+                    let (out, retire) = veto_after_attach(attached, |program| {
+                        vet(
+                            self.gpu,
+                            cfg,
+                            gw,
+                            gs,
+                            &mut arena,
+                            &mut program.admitted,
+                            self.selfcheck,
+                        )
+                    });
+                    if let Some(program) = retire {
+                        // Idle (every check step blocks to retirement): queue and order token go back.
+                        program.retire(self.gpu);
                     }
+                    out
                 }
             };
             gs.decode_arena = Some(arena);
@@ -1768,14 +1760,15 @@ fn policy_for(caps: &ArchCaps, env_enabled: bool) -> OwnedDecodePolicy {
 
 /// The default policy of a load on `caps`: [`policy_for`], and under `lab` the exact-gfx1151 opt-in
 /// ([`LAB_OWNED_HALO_ENV`]) and the exact-gfx1201 opt-in ([`LAB_OWNED_GFX1201_ENV`]) where that gives the
-/// incumbent.
+/// incumbent. The kill switch ([`OWNED_ENV`] `=0`) gives the incumbent on every arch, opt-ins included.
 pub fn owned_default_policy(caps: &ArchCaps) -> OwnedDecodePolicy {
     let env_enabled = owned_env_enabled() == Ok(true);
     #[cfg(feature = "lab")]
     {
-        policy_with_lab_gfx1201(
+        lab_default_policy(
             caps,
-            policy_with_lab_halo(caps, env_enabled, lab_owned_halo_requested()),
+            env_enabled,
+            lab_owned_halo_requested(),
             lab_owned_gfx1201_requested(),
         )
     }
@@ -1785,9 +1778,28 @@ pub fn owned_default_policy(caps: &ArchCaps) -> OwnedDecodePolicy {
     }
 }
 
+/// The decision behind [`owned_default_policy`] in a lab build: [`policy_for`], then the Halo and gfx1201
+/// opt-ins where that gives the incumbent, all gated by the kill switch (`env_enabled`): with
+/// `HIPFIRE_INKLING2_OWNED_DECODE=0` the answer is the incumbent on every arch.
+#[cfg(feature = "lab")]
+fn lab_default_policy(
+    caps: &ArchCaps,
+    env_enabled: bool,
+    halo: bool,
+    gfx1201: bool,
+) -> OwnedDecodePolicy {
+    policy_with_lab_gfx1201(
+        caps,
+        policy_with_lab_halo(caps, env_enabled, halo),
+        env_enabled,
+        gfx1201,
+    )
+}
+
 /// The lab opt-in environment variable of the exact-gfx1151 (Halo) owned route: exactly `1` asks for
 /// [`OwnedDecodePolicy::TryQualifiedGfx1151`] on every load of the process (read once; immutable per load).
-/// Default off. Anything else is off. It selects nothing on any other card.
+/// Default off. Anything else is off. It selects nothing on any other card, and `HIPFIRE_INKLING2_OWNED_DECODE=0`
+/// overrides it.
 #[cfg(feature = "lab")]
 pub const LAB_OWNED_HALO_ENV: &str = "HIPFIRE_LAB_INKLING2_OWNED_HALO";
 
@@ -1802,7 +1814,8 @@ pub fn lab_owned_halo_requested() -> bool {
 
 /// The lab opt-in environment variable of the exact-gfx1201 (R9700) owned route: exactly `1` asks for
 /// [`OwnedDecodePolicy::TryQualifiedGfx1201`] on every load of the process (read once; immutable per load).
-/// Default off. Anything else is off. It selects nothing on any other card.
+/// Default off. Anything else is off. It selects nothing on any other card, and `HIPFIRE_INKLING2_OWNED_DECODE=0`
+/// overrides it.
 #[cfg(feature = "lab")]
 pub const LAB_OWNED_GFX1201_ENV: &str = "HIPFIRE_LAB_INKLING2_OWNED_GFX1201";
 
@@ -1815,12 +1828,13 @@ pub fn lab_owned_gfx1201_requested() -> bool {
     *REQUESTED
 }
 
-/// [`policy_for`] plus the lab Halo opt-in: on exact gfx1151 `halo` selects the Halo policy. The gfx1100
-/// default is [`policy_for`]'s alone: a card is one or the other.
+/// [`policy_for`] plus the lab Halo opt-in: on exact gfx1151 `halo` selects the Halo policy, unless the kill
+/// switch is set (`env_enabled == false`): `HIPFIRE_INKLING2_OWNED_DECODE=0` disables the owned route on every
+/// arch and no opt-in overrides it. The gfx1100 default is [`policy_for`]'s alone: a card is one or the other.
 #[cfg(feature = "lab")]
 fn policy_with_lab_halo(caps: &ArchCaps, env_enabled: bool, halo: bool) -> OwnedDecodePolicy {
     match policy_for(caps, env_enabled) {
-        OwnedDecodePolicy::Incumbent if halo && caps.is_gfx1151() => {
+        OwnedDecodePolicy::Incumbent if env_enabled && halo && caps.is_gfx1151() => {
             OwnedDecodePolicy::TryQualifiedGfx1151
         }
         p => p,
@@ -1828,19 +1842,28 @@ fn policy_with_lab_halo(caps: &ArchCaps, env_enabled: bool, halo: bool) -> Owned
 }
 
 /// `base` (a [`policy_with_lab_halo`] result) plus the lab gfx1201 opt-in: on exact gfx1201 `gfx1201` selects
-/// the R9700 policy where `base` is the incumbent. A card is one or the other, so the gfx1100 default and the
-/// Halo opt-in are never touched.
+/// the R9700 policy where `base` is the incumbent, unless the kill switch is set (`env_enabled == false`; the
+/// opt-in never overrides an explicit `0`). A card is one or the other, so the gfx1100 default and the Halo
+/// opt-in are never touched.
 #[cfg(feature = "lab")]
 fn policy_with_lab_gfx1201(
     caps: &ArchCaps,
     base: OwnedDecodePolicy,
+    env_enabled: bool,
     gfx1201: bool,
 ) -> OwnedDecodePolicy {
-    if base == OwnedDecodePolicy::Incumbent && gfx1201 && caps.is_gfx1201() {
+    if env_enabled && base == OwnedDecodePolicy::Incumbent && gfx1201 && caps.is_gfx1201() {
         OwnedDecodePolicy::TryQualifiedGfx1201
     } else {
         base
     }
+}
+
+/// Whether a lab opt-in wants the allocation registry on a load on `caps`: the Halo opt-in on exact gfx1151
+/// or the gfx1201 opt-in on exact gfx1201, and never under the kill switch.
+#[cfg(feature = "lab")]
+fn lab_registry_wanted(caps: &ArchCaps, env_enabled: bool, halo: bool, gfx1201: bool) -> bool {
+    env_enabled && ((caps.is_gfx1151() && halo) || (caps.is_gfx1201() && gfx1201))
 }
 
 /// The allocation registry is wanted exactly while the owned default is active: exact gfx1100, kill switch off.
@@ -1878,14 +1901,16 @@ fn registry_declined(registry_on: bool) -> Option<crate::railgun_decode::Decline
 /// An unrecognised [`OWNED_ENV`] spelling on gfx1100 refuses the load.
 pub fn owned_registry_prelude(gpu: &Gpu) -> Result<(), String> {
     if !gpu.arch_caps.is_gfx1100() {
-        // Lab: the Halo opt-in needs the same provenance (strict route; no corpus gate: it is lab only).
+        // Lab: the Halo and gfx1201 opt-ins need the same provenance (strict route, resp. the pinned-table
+        // route; no corpus gate: lab only). The kill switch overrides both (an unrecognised spelling reads as
+        // killed here and does not refuse the load: only gfx1100 refuses on it).
         #[cfg(feature = "lab")]
-        if gpu.arch_caps.is_gfx1151() && lab_owned_halo_requested() {
-            hip_bridge::registry::enable_programmatic();
-        }
-        // Lab: the gfx1201 opt-in needs the same provenance (the pinned-table route; no corpus gate: lab only).
-        #[cfg(feature = "lab")]
-        if gpu.arch_caps.is_gfx1201() && lab_owned_gfx1201_requested() {
+        if lab_registry_wanted(
+            &gpu.arch_caps,
+            owned_env_enabled() == Ok(true),
+            lab_owned_halo_requested(),
+            lab_owned_gfx1201_requested(),
+        ) {
             hip_bridge::registry::enable_programmatic();
         }
         return Ok(());
@@ -1966,13 +1991,29 @@ fn halo_owned_selected(
         && unpinned == Some(why)
 }
 
+/// Why [`install_owned_policy`] refuses `policy` under the kill switch, `None` when it may be installed:
+/// `HIPFIRE_INKLING2_OWNED_DECODE=0` (or an unrecognised spelling, which reads as killed) leaves only the
+/// incumbent, whoever asks for the owned route.
+#[cfg(feature = "lab")]
+fn install_refused(env_enabled: bool, policy: OwnedDecodePolicy) -> Option<String> {
+    (!env_enabled && policy != OwnedDecodePolicy::Incumbent).then(|| {
+        format!(
+            "inkling2: {OWNED_ENV} disables the owned decode route; {policy:?} cannot be installed"
+        )
+    })
+}
+
 /// Install the lab owned-route policy of a load. Immutable per load: the policy is fixed when the load's
-/// serving state is created, so this is refused once any step has run (or a policy was installed).
+/// serving state is created, so this is refused once any step has run (or a policy was installed). The kill
+/// switch [`OWNED_ENV`] refuses every policy but the incumbent.
 #[cfg(feature = "lab")]
 pub fn install_owned_policy(
     bundle: &mut Inkling2Bundle,
     policy: OwnedDecodePolicy,
 ) -> Result<(), String> {
+    if let Some(why) = install_refused(owned_env_enabled() == Ok(true), policy) {
+        return Err(why);
+    }
     let gs = bundle
         .gpu_state
         .as_mut()
@@ -3047,18 +3088,20 @@ mod halo_route_tests {
     fn the_default_policy_is_the_incumbent_and_the_halo_opt_in_selects_gfx1151_only() {
         assert_eq!(OwnedDecodePolicy::default(), OwnedDecodePolicy::Incumbent);
         let (halo, g1100) = (caps("gfx1151"), caps("gfx1100"));
-        // Without the opt-in Halo is the incumbent; with it, the Halo policy (the gfx1100 kill switch is
-        // not its switch).
+        // Without the opt-in Halo is the incumbent; with it, the Halo policy; the kill switch overrides the
+        // opt-in (`the_kill_switch_overrides_every_lab_opt_in`).
         assert_eq!(
             policy_with_lab_halo(&halo, true, false),
             OwnedDecodePolicy::Incumbent
         );
-        for kill_off in [true, false] {
-            assert_eq!(
-                policy_with_lab_halo(&halo, kill_off, true),
-                OwnedDecodePolicy::TryQualifiedGfx1151
-            );
-        }
+        assert_eq!(
+            policy_with_lab_halo(&halo, true, true),
+            OwnedDecodePolicy::TryQualifiedGfx1151
+        );
+        assert_eq!(
+            policy_with_lab_halo(&halo, false, true),
+            OwnedDecodePolicy::Incumbent
+        );
         // gfx1100 keeps its default and is never moved by the Halo opt-in; killed it stays the incumbent.
         for h in [false, true] {
             assert_eq!(
@@ -3161,6 +3204,69 @@ mod halo_route_tests {
         ));
     }
 
+    /// `HIPFIRE_INKLING2_OWNED_DECODE=0` disables the owned route on EVERY arch: the lab Halo and gfx1201
+    /// opt-ins do not override an explicit `0` (nor an unrecognised spelling, which reads as killed), neither in
+    /// the policy, nor in the registry the lab opt-ins turn on, nor through a lab policy install. With the
+    /// switch unset the opt-ins select exactly what they always did.
+    #[test]
+    fn the_kill_switch_overrides_every_lab_opt_in() {
+        let archs = [
+            "gfx1100", "gfx1151", "gfx1201", "gfx1200", "gfx1150", "gfx942", "",
+        ];
+        for arch in archs {
+            let c = caps(arch);
+            for (halo, r9) in [(false, false), (true, false), (false, true), (true, true)] {
+                assert_eq!(
+                    lab_default_policy(&c, false, halo, r9),
+                    OwnedDecodePolicy::Incumbent,
+                    "{arch:?} halo {halo} gfx1201 {r9}: the kill switch gives the incumbent"
+                );
+                assert!(
+                    !lab_registry_wanted(&c, false, halo, r9),
+                    "{arch:?} halo {halo} gfx1201 {r9}: the kill switch keeps the registry off"
+                );
+            }
+        }
+        // Switch unset: the opt-ins still select their own card and nothing else.
+        let on = |arch: &str, halo, r9| lab_default_policy(&caps(arch), true, halo, r9);
+        assert_eq!(
+            on("gfx1201", false, true),
+            OwnedDecodePolicy::TryQualifiedGfx1201
+        );
+        assert_eq!(
+            on("gfx1151", true, false),
+            OwnedDecodePolicy::TryQualifiedGfx1151
+        );
+        assert_eq!(
+            on("gfx1100", false, false),
+            OwnedDecodePolicy::TryQualifiedGfx1100
+        );
+        assert_eq!(on("gfx1201", true, false), OwnedDecodePolicy::Incumbent);
+        assert_eq!(on("gfx1151", false, true), OwnedDecodePolicy::Incumbent);
+        assert!(lab_registry_wanted(&caps("gfx1201"), true, false, true));
+        assert!(lab_registry_wanted(&caps("gfx1151"), true, true, false));
+        assert!(!lab_registry_wanted(&caps("gfx1201"), true, true, false));
+        // The spelling rule the policy and the prelude share: only `1` / unset leave the route on.
+        for (v, enabled) in [
+            (None, true),
+            (Some("1"), true),
+            (Some("0"), false),
+            (Some("off"), false),
+        ] {
+            assert_eq!(owned_env_value(v) == Ok(true), enabled, "{v:?}");
+        }
+        // A lab harness cannot install an owned policy over the switch; the incumbent is always installable.
+        for policy in [
+            OwnedDecodePolicy::TryQualifiedGfx1100,
+            OwnedDecodePolicy::TryQualifiedGfx1151,
+            OwnedDecodePolicy::TryQualifiedGfx1201,
+        ] {
+            assert!(install_refused(false, policy).is_some(), "{policy:?}");
+            assert!(install_refused(true, policy).is_none(), "{policy:?}");
+        }
+        assert!(install_refused(false, OwnedDecodePolicy::Incumbent).is_none());
+    }
+
     /// The gfx1201 opt-in selects its policy only on exact gfx1201 (where the default is the incumbent), no
     /// other card moves, the hook is the PM4-eligible branch under that policy alone, and no other policy
     /// reaches it.
@@ -3170,11 +3276,11 @@ mod halo_route_tests {
         let base = policy_with_lab_halo(&r9, true, true);
         assert_eq!(base, OwnedDecodePolicy::Incumbent);
         assert_eq!(
-            policy_with_lab_gfx1201(&r9, base, false),
+            policy_with_lab_gfx1201(&r9, base, true, false),
             OwnedDecodePolicy::Incumbent
         );
         assert_eq!(
-            policy_with_lab_gfx1201(&r9, base, true),
+            policy_with_lab_gfx1201(&r9, base, true, true),
             OwnedDecodePolicy::TryQualifiedGfx1201
         );
         // The gfx1100 default and the Halo opt-in are never moved by it; every other card ignores it.
@@ -3190,7 +3296,11 @@ mod halo_route_tests {
             let c = caps(arch);
             let base = policy_with_lab_halo(&c, kill_on, halo);
             for opt in [false, true] {
-                assert_eq!(policy_with_lab_gfx1201(&c, base, opt), base, "{arch:?}");
+                assert_eq!(
+                    policy_with_lab_gfx1201(&c, base, true, opt),
+                    base,
+                    "{arch:?}"
+                );
             }
         }
         assert_ne!(LAB_OWNED_GFX1201_ENV, LAB_OWNED_HALO_ENV);

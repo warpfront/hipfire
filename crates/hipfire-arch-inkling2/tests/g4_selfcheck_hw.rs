@@ -22,8 +22,9 @@
 //!    are bit-identical to the checked load's, token for token: the check put the state back exactly.
 //!
 //! It prints the added first-load time (decision + check, ms) and the warm-load decision time (ms).
-//! `g4_selfcheck_kill_switch_hw` (run with `HIPFIRE_INKLING2_OWNED_DECODE=0`) proves the kill switch bypasses
-//! everything: no memo, no check step.
+//! `g4_selfcheck_kill_switch_hw` (run with `HIPFIRE_INKLING2_OWNED_DECODE=0`, also with a lab opt-in set) proves
+//! the kill switch disables the owned route on every arch and bypasses everything: no policy, no memo, no check
+//! step.
 //!
 //! GPU runs go through the fabric (`--lever inkling --campaign upward-default-fast`), with an isolated `HOME` and
 //! `HIPFIRE_HOME`; `HIPFIRE_GRAPH` / `HIPFIRE_AR_GRAPH` must not be `0`.
@@ -404,28 +405,21 @@ fn g4_selfcheck_kill_switch_hw() {
     let mut b = load(&mut gpu);
     ensure_decode_arena(&mut gpu, &mut b).expect("decode arena");
     lab::clear();
-    // Even a veto planted in the lab seam must not be reached.
+    // The switch overrides every opt-in (also the lab gfx1201 / Halo ones the process may carry), and even a
+    // plant in the lab seam must not be reached: no policy, no controller, no check.
+    assert_eq!(
+        owned_policy(&gpu),
+        OwnedDecodePolicy::Incumbent,
+        "HIPFIRE_INKLING2_OWNED_DECODE=0 must leave only the incumbent on every arch"
+    );
     lab::set_selfcheck_plant(Some(SelfCheckPlant::DropAcquires));
     let l = run_load(&mut b, &mut gpu);
-    match l.stats {
-        // The kill switch took the owned route out of the load: no controller, no check.
-        None => {}
-        // The lab gfx1201 opt-in keeps the owned route selected under the switch; the check is bypassed.
-        Some(s) => {
-            assert_eq!(
-                (
-                    s.selfcheck.runs,
-                    s.selfcheck.steps,
-                    s.selfcheck.memo_veto,
-                    s.selfcheck.memo_clean
-                ),
-                (0, 0, 0, 0),
-                "{:?}",
-                s.selfcheck
-            );
-            assert!(s.selfcheck.bypassed >= 1, "{:?}", s.selfcheck);
-        }
-    }
+    assert!(
+        l.stats.is_none(),
+        "the kill switch took the owned route out of the load: {:?}",
+        l.stats
+    );
+    assert!(l.routes.iter().all(|r| !is_owned(r)), "{:?}", l.routes);
     assert!(
         memos(&home).is_empty(),
         "the kill switch bypasses the memo: {:?}",
