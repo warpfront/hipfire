@@ -1863,6 +1863,17 @@ fn registry_declined(registry_on: bool) -> Option<crate::railgun_decode::Decline
     })
 }
 
+/// The one load-time line for a load whose owned route cannot run because no corpus resolves and none can be
+/// built; `None` otherwise. The reason is the corpus resolution's own (tool missing, named directory invalid).
+fn corpus_unavailable_notice(source: &crate::owned_program::CorpusSource) -> Option<String> {
+    match source {
+        crate::owned_program::CorpusSource::Absent(why) => Some(format!(
+            "[inkling2] owned decode unavailable: {why}; decoding on retained PM4"
+        )),
+        _ => None,
+    }
+}
+
 /// The load-start half of the owned default: turn the allocation registry on (the ledger's provenance; it records
 /// from this call on, so it runs before the first model allocation of the load). A no-op off exact gfx1100 and
 /// exact gfx1201, under the kill switch, and when no receipt corpus resolves and none can be built
@@ -1883,9 +1894,16 @@ pub fn owned_registry_prelude(gpu: &Gpu) -> Result<(), String> {
         }
         return Ok(());
     }
-    if registry_enabled(&gpu.arch_caps, owned_env_enabled()?, || {
-        crate::owned_program::corpus_source(gpu, None, None)
-    }) {
+    let mut unavailable = None;
+    let on = registry_enabled(&gpu.arch_caps, owned_env_enabled()?, || {
+        let source = crate::owned_program::corpus_source(gpu, None, None);
+        unavailable = corpus_unavailable_notice(&source);
+        source
+    });
+    if let Some(line) = unavailable {
+        eprintln!("{line}");
+    }
+    if on {
         hip_bridge::registry::enable_programmatic();
     }
     Ok(())
@@ -2166,6 +2184,40 @@ mod owned_default_tests {
         assert!(!registry_enabled(&caps("gfx1151"), true, || Found(
             "corpus".into()
         )));
+    }
+
+    /// The load-time notice names the cause: the corpus tool missing, or an invalid named directory; no notice
+    /// when a corpus resolves or can be built.
+    #[test]
+    fn the_load_notice_names_the_missing_corpus_tool() {
+        use crate::owned_program::{resolve_corpus, CorpusCandidates, CorpusSource};
+        let none = std::path::PathBuf::from("local");
+        let cand = |explicit, binary| CorpusCandidates {
+            explicit,
+            pack: None,
+            local: std::slice::from_ref(&none),
+            binary,
+        };
+        let line = corpus_unavailable_notice(&resolve_corpus(&cand(None, false), &|_| false))
+            .expect("no corpus and no tool: a notice");
+        assert!(
+            line.starts_with("[inkling2] owned decode unavailable: "),
+            "{line}"
+        );
+        assert!(line.contains("railgun-jit-corpus"), "{line}");
+        assert!(
+            line.contains("$HIPFIRE_HOME/bin") && line.contains("PATH"),
+            "{line}"
+        );
+        assert!(line.ends_with("decoding on retained PM4"), "{line}");
+        let bad = std::path::PathBuf::from("bad-dir");
+        let line = corpus_unavailable_notice(&resolve_corpus(&cand(Some(&bad), true), &|_| false))
+            .expect("an invalid named directory: a notice");
+        assert!(line.contains("bad-dir"), "{line}");
+        assert!(
+            corpus_unavailable_notice(&resolve_corpus(&cand(None, true), &|_| false)).is_none()
+        );
+        assert!(corpus_unavailable_notice(&CorpusSource::Found("c".into())).is_none());
     }
 
     /// The absent-tool arm end to end over the pure halves: with no corpus and no tool the gate leaves the
