@@ -1427,7 +1427,12 @@ impl AdmittedProgram {
     pub fn lab_served_ib(&self) -> Option<LabServedIb> {
         match &self.transport {
             Transport::Queue { queue, .. } => Some(LabServedIb {
-                symbols: self.program.nodes.iter().map(|n| n.symbol.clone()).collect(),
+                symbols: self
+                    .program
+                    .nodes
+                    .iter()
+                    .map(|n| n.symbol.clone())
+                    .collect(),
                 parity_digest: railgun::parity::owned_table_digest(&self.program, &self.plan),
                 dwords: queue.normalized_command_dwords().to_vec(),
             }),
