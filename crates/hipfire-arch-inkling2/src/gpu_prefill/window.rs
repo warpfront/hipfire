@@ -15,9 +15,11 @@
 //!   weight once for all rows with the singleton's per-row arithmetic
 //!   (`gemv_mq4g256v2_rows_x4` on gfx1151/gfx1201, the x-batched scalar GEMV
 //!   on gfx1100);
-//! * **attention**: the KV row is committed to its ring slot and the split-KV
-//!   decode attention of row `i` runs over row `i`'s gather map, in position
-//!   order, so a later row's ring write never reaches an earlier row's keys;
+//! * **attention**: `window_attn8`, two ordered dispatches per visit: every
+//!   row's split-KV decode partial reads keys before the window from the
+//!   untouched live ring and the window's own keys from the stage (so a later
+//!   row's ring write never reaches an earlier row's keys), then the merge
+//!   commits every row's K/V to its ring slot;
 //! * **experts**: each row runs the one-row grouped route (the fused route-row
 //!   producer on gfx1201), or, with [`WindowSites::experts`], one grouped
 //!   producer + GEMM over every row's slots (one weight read per union
@@ -32,6 +34,7 @@
 
 use super::*;
 use hipfire_dispatch::ops::verify_rows;
+use rdna_compute::inkling2_attention_window::{inkling2_window_split_cap, WindowAttnArgs};
 
 /// Which sites run the exact N-row tile instead of the per-row C1 call.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -76,56 +79,432 @@ impl WindowSites {
 }
 
 /// What the window's head returns.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum WindowHead {
+///
+/// The padded-stride projection and the device softcap are the same on every
+/// variant; the variants differ in what leaves the head buffer.
+#[derive(Clone, Copy)]
+pub enum WindowHead<'a> {
     /// No head: state and taps only.
     None,
-    /// The unpadded post-softcap logits of every row.
+    /// The unpadded post-softcap logits of every row, downloaded to the host
+    /// and returned (diagnostic: the oracle's view of the head; allocates its
+    /// logits per call).
     Logits,
+    /// Greedy: the logits stay in `buf`'s resident `[rows, stride]` buffer and
+    /// one strided argmax kernel over `[0, vreal)` of each row writes `buf`'s
+    /// device picks. Nothing is downloaded here; the caller reads the
+    /// `rows * 4` picks bytes ([`WindowHeadBuf::read_picks`]).
+    Picks(&'a WindowHeadBuf),
+    /// Sampled: the logits stay in `buf`'s resident buffer; no argmax, no
+    /// download. Rows are read on demand ([`WindowHeadBuf::read_row`]).
+    Resident(&'a WindowHeadBuf),
 }
 
-/// The conv-history snapshot bank of the open window (`[max_rows][n_visit]
-/// [conv_bytes]`, slot 0 = the entry state): the window fills slots
-/// `1..rows` visit by visit.
+/// The resident head destination of a window: `[rows, stride]` F32 post-softcap
+/// logits (`stride` = the padded vocabulary of the head projection) and the
+/// device picks of the greedy argmax (`rows` u32). Allocated once by the
+/// window's owner; the head writes into it instead of allocating per window.
+pub struct WindowHeadBuf {
+    logits: GpuTensor,
+    picks: GpuTensor,
+    rows: usize,
+    stride: usize,
+    vreal: usize,
+}
+
+impl WindowHeadBuf {
+    /// A destination for windows of up to `rows` rows over a head of `stride`
+    /// (padded) outputs of which the first `vreal` are real tokens.
+    pub fn new(gpu: &mut Gpu, rows: usize, stride: usize, vreal: usize) -> Result<Self, String> {
+        if rows == 0 || vreal == 0 || vreal > stride {
+            return Err(format!(
+                "inkling2 window head: {rows} rows, {vreal} real of {stride} outputs"
+            ));
+        }
+        let logits = hip(
+            gpu.alloc_tensor(&[rows * stride], DType::F32),
+            "alloc head logits",
+        )?;
+        let picks = match gpu.alloc_tensor(&[rows * 4], DType::Raw) {
+            Ok(t) => t,
+            Err(e) => {
+                let _ = gpu.free_tensor(logits);
+                return Err(format!("inkling2 window head: alloc picks: {e:?}"));
+            }
+        };
+        Ok(Self {
+            logits,
+            picks,
+            rows,
+            stride,
+            vreal,
+        })
+    }
+
+    /// Device bytes held.
+    pub fn bytes(&self) -> u64 {
+        (self.logits.buf.size() + self.picks.buf.size()) as u64
+    }
+
+    /// Rows the buffer serves.
+    pub fn rows(&self) -> usize {
+        self.rows
+    }
+
+    /// Physical row stride (the head's padded output count).
+    pub fn stride(&self) -> usize {
+        self.stride
+    }
+
+    /// Real outputs per row (`[0, vreal)` is what argmax and row reads cover).
+    pub fn vreal(&self) -> usize {
+        self.vreal
+    }
+
+    /// Fill both device buffers with `byte` (verification: a stale or unwritten
+    /// entry cannot be mistaken for a head result).
+    pub fn poison(&self, gpu: &Gpu, byte: u8) -> Result<(), String> {
+        for t in [&self.logits, &self.picks] {
+            hip(
+                gpu.memset_stream_ordered(&t.buf, i32::from(byte), t.buf.size()),
+                "poison head buffer",
+            )?;
+        }
+        Ok(())
+    }
+
+    /// The greedy picks of the first `rows` rows: one ordered `rows * 4` byte
+    /// device-to-host copy.
+    pub fn read_picks(&self, gpu: &Gpu, rows: usize) -> Result<Vec<u32>, String> {
+        if rows == 0 || rows > self.rows {
+            return Err(format!(
+                "inkling2 window head: picks of {rows} rows from a {}-row buffer",
+                self.rows
+            ));
+        }
+        let view = GpuTensor {
+            buf: self.picks.buf.byte_view(0, rows * 4),
+            shape: vec![rows * 4],
+            dtype: DType::Raw,
+        };
+        let bytes = hip(gpu.download_raw_bytes(&view), "picks download")?;
+        Ok(bytes
+            .chunks_exact(4)
+            .map(|c| u32::from_ne_bytes([c[0], c[1], c[2], c[3]]))
+            .collect())
+    }
+
+    /// Row `row`'s unpadded logits (`vreal` floats, replacing `host`): one
+    /// device-to-host copy of exactly that row.
+    pub fn read_row(&self, gpu: &Gpu, row: usize, host: &mut Vec<f32>) -> Result<(), String> {
+        if row >= self.rows {
+            return Err(format!(
+                "inkling2 window head: row {row} of a {}-row buffer",
+                self.rows
+            ));
+        }
+        let off = if head_faults::is(head_faults::ROW_STRIDE) {
+            row * self.vreal * 4
+        } else {
+            row * self.stride * 4
+        };
+        let view = GpuTensor {
+            buf: self.logits.buf.byte_view(off, self.vreal * 4),
+            shape: vec![self.vreal],
+            dtype: DType::F32,
+        };
+        hip(gpu.download_f32_into(&view, host), "logits row download")
+    }
+
+    /// Release the device buffers.
+    pub fn free(self, gpu: &mut Gpu) {
+        let _ = gpu.free_tensor(self.logits);
+        let _ = gpu.free_tensor(self.picks);
+    }
+}
+
+/// Test-only fault seam for the head's mechanisms (`tests/verify_window_hw.rs`,
+/// `eager_argmax`): every default is off and nothing in the product sets it. A
+/// planted fault must FAIL the oracle that guards that mechanism.
+#[doc(hidden)]
+pub mod head_faults {
+    use std::sync::atomic::{AtomicU32, Ordering};
+
+    /// The active fault (`NONE` by default).
+    pub static ACTIVE: AtomicU32 = AtomicU32::new(0);
+    pub const NONE: u32 = 0;
+    /// Greedy picks rotated by one row (consumer indexing).
+    pub const PICK_OFF_BY_ONE: u32 = 1;
+    /// The argmax reads the padded tail (`vreal := stride`).
+    pub const ARGMAX_READS_PAD: u32 = 2;
+    /// The argmax launch is skipped (the picks buffer keeps stale bytes).
+    pub const ARGMAX_SKIPPED: u32 = 3;
+    /// The softcap is skipped on the resident logits.
+    pub const NO_SOFTCAP: u32 = 4;
+    /// The softcap runs twice on the resident logits.
+    pub const DOUBLE_SOFTCAP: u32 = 5;
+    /// A lazy row is read at stride `vreal` instead of the padded stride.
+    pub const ROW_STRIDE: u32 = 6;
+    /// A lazy row read returns the next row.
+    pub const ROW_OFF_BY_ONE: u32 = 7;
+    /// The lease is honoured after publish (no phase check).
+    pub const LEASE_AFTER_PUBLISH: u32 = 8;
+    /// A huge finite value is written into the first padded-tail entry of every
+    /// resident row after the softcap (a correct argmax and row read never see
+    /// it). `ARGMAX_READS_PAD` plants the same decoy.
+    pub const TAIL_DECOY: u32 = 9;
+
+    #[inline]
+    pub fn is(f: u32) -> bool {
+        ACTIVE.load(Ordering::Relaxed) == f
+    }
+
+    #[inline]
+    pub fn set(f: u32) {
+        ACTIVE.store(f, Ordering::Relaxed);
+    }
+}
+
+/// The window kernels' hipcc source (the strided argmax among them), for the
+/// oracle's mutated copies.
+#[doc(hidden)]
+pub const WINDOW_KERNELS_SRC: &str = WIN_SRC;
+
+/// The conv-history journal bank of the open window (`[max_rows][n_visit]
+/// [conv_bytes]`, slot 0 = the entry state).
+///
+/// With `raw8 == false` (the `Snapshots` encoding) the window fills slots
+/// `1..rows` visit by visit ([`journal_conv`]). With `raw8 == true` it leaves
+/// slots `1..` alone and the four raw conv producers of every multi-row visit
+/// (`k_raw`, `v_raw`, `wo_out`, `moe_raw`) write into the bank past slot 0
+/// instead of into arena temporaries (`[visit][stream][RAW8_ROWS][width]`, see
+/// [`raw8_stream_offset_bytes`]); `restore_conv(k)` rebuilds history `k` from
+/// the entry slot and those rows.
 #[derive(Clone, Copy)]
 pub struct WindowJournal<'a> {
     pub bank: &'a GpuTensor,
     pub n_visit: usize,
     pub conv_bytes: usize,
+    pub raw8: bool,
+}
+
+/// Rows per stream of the `Raw8` payload (the layout stride; a window of
+/// fewer rows fills the first rows of each stream).
+pub const RAW8_ROWS: usize = 8;
+/// Channels of the four raw conv streams (`k`, `v`, attention-out, MoE) and
+/// their column offsets in a visit's `[3, 6656]` history.
+pub const RAW8_WIDTH: [usize; 4] = [1024, 1024, 2304, 2304];
+pub const RAW8_COL: [usize; 4] = [0, 1024, 2048, 4352];
+
+/// Byte offset into the journal bank of stream `stream`'s `[RAW8_ROWS][width]`
+/// rows of `visit`: the payload starts after slot 0 (`n_visit * conv_bytes`),
+/// and holds `[visit][stream][row][channel]` as
+/// `visit * 8 * 6656 + 8 * col[stream]` floats.
+pub fn raw8_stream_offset_bytes(
+    n_visit: usize,
+    conv_bytes: usize,
+    visit: usize,
+    stream: usize,
+) -> usize {
+    n_visit * conv_bytes
+        + 4 * (visit * RAW8_ROWS * INKLING2_CONV_WIDTH + RAW8_ROWS * RAW8_COL[stream])
+}
+
+/// Admission of the `Raw8` encoding for a journal arena (B4): the window must
+/// have been built with `max_rows == RAW8_ROWS`, the conv history must be the
+/// `[3, 6656]` layout the kernels index, the config's stream widths must be the
+/// ones the layout bakes, and the payload (`n_visit * 8 * 6656 * 4` bytes) must
+/// fit in the bank after slot 0 on a 256 B boundary. Returns the refusal
+/// reason otherwise (the window then keeps the `Snapshots` encoding).
+pub fn raw8_admission(
+    max_rows: usize,
+    n_visit: usize,
+    conv_bytes: usize,
+    bank_bytes: usize,
+    ekv: usize,
+    e: usize,
+) -> Result<(), String> {
+    if max_rows != RAW8_ROWS {
+        return Err(format!(
+            "arena built for {max_rows} rows, Raw8 needs exactly {RAW8_ROWS}"
+        ));
+    }
+    if conv_bytes != 3 * INKLING2_CONV_WIDTH * 4 {
+        return Err(format!(
+            "conv history is {conv_bytes} B, Raw8 indexes [3, {INKLING2_CONV_WIDTH}] F32"
+        ));
+    }
+    if [ekv, ekv, e, e] != RAW8_WIDTH || 2 * ekv + 2 * e != INKLING2_CONV_WIDTH {
+        return Err(format!(
+            "stream widths ({ekv}, {ekv}, {e}, {e}) differ from the Raw8 layout {RAW8_WIDTH:?}"
+        ));
+    }
+    let start = n_visit * conv_bytes;
+    let end = start + n_visit * RAW8_ROWS * INKLING2_CONV_WIDTH * 4;
+    if start % 256 != 0 || end > bank_bytes {
+        return Err(format!(
+            "Raw8 payload [{start}, {end}) does not fit the {bank_bytes} B bank on a 256 B boundary"
+        ));
+    }
+    Ok(())
+}
+
+/// Destination of one raw conv producer of `visit`: the `Raw8` bank rows when
+/// the window journals raw rows and the visit is multi-row (a one-row visit
+/// shifts its history in its conv launches and needs no journal), else an
+/// arena temporary of `rows * width` floats.
+pub(super) fn raw_stream(
+    gpu: &mut Gpu,
+    c: &BlockCtx<'_>,
+    ar: &mut Arena,
+    visit: usize,
+    stream: usize,
+    what: &str,
+) -> Result<T, String> {
+    let len = c.rows * RAW8_WIDTH[stream];
+    if let Some(j) = c.win.and_then(|w| w.journal.as_ref()) {
+        if j.raw8 && c.rows > 1 {
+            if c.rows > RAW8_ROWS {
+                return Err(format!(
+                    "inkling2 window: {} rows exceed the Raw8 payload ({RAW8_ROWS})",
+                    c.rows
+                ));
+            }
+            let off = raw8_stream_offset_bytes(j.n_visit, j.conv_bytes, visit, stream);
+            if off + len * 4 > j.bank.buf.size() {
+                return Err(format!(
+                    "inkling2 window: Raw8 stream view [{off}, {}) outside the {} B bank",
+                    off + len * 4,
+                    j.bank.buf.size()
+                ));
+            }
+            return Ok(ar.push(GpuTensor {
+                buf: j.bank.buf.byte_view(off, len * 4),
+                shape: vec![len],
+                dtype: DType::F32,
+            }));
+        }
+    }
+    ar.f32(gpu, len, what)
 }
 
 pub(super) struct WindowCtx<'a> {
     pub(super) sites: WindowSites,
-    /// Decode gather maps of row `i` (position `p + i`).
-    pub(super) maps: Vec<RowMaps>,
+    /// Device `pos[N]` (u32 `P + i`), staged once per window.
+    pub(super) pos: GpuTensor,
     pub(super) journal: Option<WindowJournal<'a>>,
+    /// What the head returns and where its logits live.
+    pub(super) head: WindowHead<'a>,
 }
 
 const WIN_MODULE: &str = "inkling2_window";
-const WIN_SYM: &str = "ink_win_kv_commit_row";
 const WIN_SRC: &str = r#"
 #include <hip/hip_runtime.h>
-struct Planes8 { unsigned short* p[8]; };
-// Commit row `row` of the F16 staged K/V `[nkv, rows, 128]` to its ring slot
-// `(pos % ring_rows)` of every head plane.
-extern "C" __global__ void ink_win_kv_commit_row(
-    const unsigned short* __restrict__ ks, const unsigned short* __restrict__ vs,
-    Planes8 kc, Planes8 vc, int rows, int row, int pos, int ring_rows)
+
+// Row argmax over the first `vreal` entries of each `stride`-strided row of
+// `logits` (the head's padded tail `[vreal, stride)` is never read): the law of
+// `llama::argmax` and of `argmax_f32` in tensor_ops.hip. The first index of the
+// largest FINITE value; ties (+0 and -0 tie) resolve to the lowest index, so the
+// reduction shape does not matter; NaN and +-inf never win; a row with no
+// finite value yields 0. One block of exactly 1024 threads per row.
+extern "C" __global__ void ink_win_argmax_strided(
+    const float* __restrict__ logits, unsigned int* __restrict__ picks,
+    int rows, int vreal, int stride)
 {
-    const int idx = (int)(blockIdx.x * 256 + threadIdx.x);
-    if (idx >= 1024) return;
-    const int h = idx >> 7;
-    const int d = idx & 127;
-    const size_t src = ((size_t)h * rows + row) * 128 + d;
-    const size_t dst = (size_t)(pos % ring_rows) * 128 + d;
-    kc.p[h][dst] = ks[src];
-    vc.p[h][dst] = vs[src];
+    const int row = (int)blockIdx.x;
+    if (row >= rows) return;
+    __shared__ float values[1024];
+    __shared__ int ids[1024];
+    float best = -INFINITY;
+    int best_id = 0;
+    const float* base = logits + (size_t)row * (size_t)stride;
+#pragma unroll 8
+    for (int id = (int)threadIdx.x; id < vreal; id += (int)blockDim.x) {
+        const float value = base[id];
+        if (isfinite(value) && value > best) {
+            best = value;
+            best_id = id;
+        }
+    }
+    values[threadIdx.x] = best;
+    ids[threadIdx.x] = best_id;
+    __syncthreads();
+    for (int s = (int)blockDim.x / 2; s > 0; s >>= 1) {
+        if ((int)threadIdx.x < s) {
+            const float other = values[threadIdx.x + s];
+            const int other_id = ids[threadIdx.x + s];
+            if (other > values[threadIdx.x]
+                || (other == values[threadIdx.x] && other_id < ids[threadIdx.x])) {
+                values[threadIdx.x] = other;
+                ids[threadIdx.x] = other_id;
+            }
+        }
+        __syncthreads();
+    }
+    if (threadIdx.x == 0) picks[row] = (unsigned int)ids[0];
 }
 "#;
 
+const WIN_ARGMAX_SYM: &str = "ink_win_argmax_strided";
+
 fn ensure_window_kernels(gpu: &mut Gpu) -> Result<(), String> {
-    gpu.ensure_kernel_public(WIN_MODULE, WIN_SRC, WIN_SYM)
-        .map_err(|e| format!("inkling2 window: kernel {WIN_SYM}: {e:?}"))
+    gpu.ensure_kernel_public(WIN_MODULE, WIN_SRC, WIN_ARGMAX_SYM)
+        .map_err(|e| format!("inkling2 window: kernel {WIN_ARGMAX_SYM}: {e:?}"))
+}
+
+/// Greedy pick of each of `rows` rows of `logits` (`[rows, stride]` F32, row `r`
+/// at element `r * stride`): the law of `llama::argmax` over the first `vreal`
+/// entries of the row, written to `picks[r]` (u32). The padded tail
+/// `[vreal, stride)` is never read.
+pub fn window_argmax_strided(
+    gpu: &mut Gpu,
+    logits: &GpuTensor,
+    picks: &GpuTensor,
+    rows: usize,
+    vreal: usize,
+    stride: usize,
+) -> Result<(), String> {
+    if logits.dtype != DType::F32 {
+        return Err("inkling2 window argmax: logits must be F32".into());
+    }
+    if rows == 0 || vreal == 0 || vreal > stride {
+        return Err(format!(
+            "inkling2 window argmax: {rows} rows, {vreal} real of {stride} outputs"
+        ));
+    }
+    let need = (rows - 1) * stride + vreal;
+    if logits.buf.size() < need * 4 || picks.buf.size() < rows * 4 {
+        return Err(format!(
+            "inkling2 window argmax: {rows}x{stride} logits need {} bytes (have {}), picks {} (have {})",
+            need * 4,
+            logits.buf.size(),
+            rows * 4,
+            picks.buf.size()
+        ));
+    }
+    let (ri, vi, si) = match (
+        i32::try_from(rows),
+        i32::try_from(vreal),
+        i32::try_from(stride),
+    ) {
+        (Ok(r), Ok(v), Ok(s)) => (r, v, s),
+        _ => return Err("inkling2 window argmax: extent exceeds i32".into()),
+    };
+    ensure_window_kernels(gpu)?;
+    let mut b = KernargBlob::new();
+    b.push_ptr(ptr(logits));
+    b.push_ptr(ptr(picks));
+    b.push_i32(ri);
+    b.push_i32(vi);
+    b.push_i32(si);
+    launch(
+        gpu,
+        WIN_ARGMAX_SYM,
+        [grid_u32(rows, "argmax rows")?, 1, 1],
+        [1024, 1, 1],
+        0,
+        b,
+    )
 }
 
 // ---------------------------------------------------------------------------
@@ -270,8 +649,10 @@ pub(super) fn dense_single(
 // ---------------------------------------------------------------------------
 
 /// Attention of the window's rows over their staged K/V (F16 `[nkv, rows, hd]`
-/// or Q8 `[rows][row bytes]`): row `i` commits its key/value to the ring, then
-/// the decode attention of row `i` runs over row `i`'s gather map.
+/// or Q8 `[rows][row bytes]`): `window_attn8` = Partial8 (key `t < P` from
+/// the untouched live ring, `P <= t <= p_i` from the stage) then Merge_store8
+/// (merge over `s_i` splits and the live store of every row's K/V), two
+/// ordered dispatches whatever `n` is, positions from the staged `pos[N]`.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn attn_rows(
     gpu: &mut Gpu,
@@ -289,49 +670,46 @@ pub(super) fn attn_rows(
     staged: (T, T),
     attn_heads: T,
 ) -> Result<(), String> {
-    let nkv = cfg.n_head_kv;
-    let ring = gs.visit_rows[visit];
-    for i in 0..n {
-        if gs.kv_codec.is_q8() {
-            // Q8 rows are already in the shared plane layout: a byte copy.
-            let row = INKLING2_Q8_ROW_BYTES;
-            let slot = swa_slot(p + i, ring);
-            for (stage, planes) in [
-                (staged.0, &gs.k_cache[visit]),
-                (staged.1, &gs.v_cache[visit]),
-            ] {
-                hip(
-                    gpu.memcpy_dtod_at_auto(
-                        &planes[0].buf,
-                        slot * row,
-                        &ar.get(stage).buf,
-                        i * row,
-                        row,
-                    ),
-                    "window kv q8 commit",
-                )?;
-            }
-        } else {
-            let mut b = KernargBlob::new();
-            b.push_ptr(ptr(ar.get(staged.0)));
-            b.push_ptr(ptr(ar.get(staged.1)));
-            for h in 0..nkv {
-                b.push_ptr(ptr(&gs.k_cache[visit][h]));
-            }
-            for h in 0..nkv {
-                b.push_ptr(ptr(&gs.v_cache[visit][h]));
-            }
-            b.push_i32(n as i32);
-            b.push_i32(i as i32);
-            b.push_i32((p + i) as i32);
-            b.push_i32(ring as i32);
-            launch(gpu, WIN_SYM, [4, 1, 1], [256, 1, 1], 0, b)?;
-        }
-        attn_one_row(
-            gpu, cfg, layer, gs, ar, &w.maps[i], i, visit, q, r, sinks, attn_heads,
-        )?;
+    if !gs.attn_fa2 {
+        return Err("inkling2 window: window_attn8 needs the FA2 attention route".into());
     }
-    Ok(())
+    let (nh, hd) = (cfg.n_head, cfg.head_dim);
+    let ring = gs.visit_rows[visit];
+    let long = inkling2_attn_fa2_long_splits(&gpu.arch_caps);
+    let cap = inkling2_window_split_cap(p, n, ring, long, gs.max_seq);
+    for i in 0..n {
+        let s = inkling2_attn_fa2_splits((p + i + 1).min(ring), long);
+        if s > cap {
+            return Err(format!(
+                "inkling2 window: visit {visit} row {i} needs {s} splits, cap {cap}"
+            ));
+        }
+    }
+    let lse = ar.f32(gpu, n * cap * nh, "window lse")?;
+    let oacc = ar.f32(gpu, n * cap * nh * hd, "window oacc")?;
+    hip(
+        gpu.inkling2_window_attn8(&WindowAttnArgs {
+            q: ar.get(q),
+            rel: ar.get(r),
+            table: &layer.rel_table,
+            sink: ar.get(sinks),
+            pos: &w.pos,
+            k_cache: &gs.k_cache[visit],
+            v_cache: &gs.v_cache[visit],
+            stage_k: ar.get(staged.0),
+            stage_v: ar.get(staged.1),
+            lse: ar.get(lse),
+            oacc: ar.get(oacc),
+            out: ar.get(attn_heads),
+            ring,
+            rows: n,
+            split_cap: cap,
+            n_rel: cfg.n_rel,
+            n_extent: cfg.n_extent,
+            q8: gs.kv_codec.is_q8(),
+        }),
+        "window attn8",
+    )
 }
 
 // ---------------------------------------------------------------------------
@@ -391,7 +769,11 @@ pub(super) fn experts(
 // ---------------------------------------------------------------------------
 
 /// The LM head over the window's rows: the few-row tile or the singleton per
-/// row, softcap, host download of each row's unpadded logits.
+/// row, softcap once on the device, then per [`WindowHead`]: the host download
+/// of each row's unpadded logits (`Logits`), the strided device argmax into the
+/// resident buffer (`Picks`), or nothing (`Resident`: the rows stay on the
+/// device). `Picks` and `Resident` project straight into the resident buffer,
+/// so the head allocates no logits.
 pub(super) fn head_rows(
     gpu: &mut Gpu,
     c: &BlockCtx<'_>,
@@ -418,6 +800,19 @@ pub(super) fn head_rows(
             gw.output_query.buf.size() / 4
         ));
     }
+    let vocab = cfg.vocab_size;
+    let dest = match w.head {
+        WindowHead::Picks(b) | WindowHead::Resident(b) => Some(b),
+        WindowHead::None | WindowHead::Logits => None,
+    };
+    if let Some(b) = dest {
+        if r0 != 0 || rows > b.rows || b.stride != vocab || b.vreal != cfg.unpadded_vocab_size {
+            return Err(format!(
+                "inkling2 window: head buffer {}x{} (real {}) cannot serve rows {r0}.. of {n} at stride {vocab} (real {})",
+                b.rows, b.stride, b.vreal, cfg.unpadded_vocab_size
+            ));
+        }
+    }
     let x = o.x.as_ref().ok_or("inkling2 window: missing x")?;
     let mut ar = Arena::default();
     let r = (|| -> Result<Vec<(usize, Vec<f32>)>, String> {
@@ -428,8 +823,13 @@ pub(super) fn head_rows(
         let refs: Vec<&GpuTensor> = states.iter().collect();
         let hidden = ar.f32(gpu, rows * e, "hidden")?;
         head_hidden(gpu, cfg, gw, &refs, ar.get(hidden), rows)?;
-        let vocab = cfg.vocab_size;
-        let logits = ar.f32(gpu, rows * vocab, "logits")?;
+        let lg = match dest {
+            Some(b) => view(&b.logits, 0, &[rows * vocab])?,
+            None => {
+                let id = ar.f32(gpu, rows * vocab, "logits")?;
+                view(ar.get(id), 0, &[rows * vocab])?
+            }
+        };
         let wt = &gw.unembed;
         if w.sites.head && rows > 1 {
             hip(gpu.ensure_mq_signs(), "mq signs")?;
@@ -447,30 +847,69 @@ pub(super) fn head_rows(
             )?;
             gpu.scratch
                 .invalidate_x_caches_for(ar.get(x_rot).buf.as_ptr());
-            mq4_tile(gpu, &[(wt, ar.get(logits))], ar.get(x_rot), wt.k, rows)?;
+            mq4_tile(gpu, &[(wt, &lg)], ar.get(x_rot), wt.k, rows)?;
         } else {
             for i in 0..rows {
                 let hv = view(ar.get(hidden), i * e, &[e])?;
-                let lv = view(ar.get(logits), i * vocab, &[vocab])?;
+                let lv = view(&lg, i * vocab, &[vocab])?;
                 linear(gpu, wt, &hv, &lv, 1, true)?;
             }
         }
-        hip(
-            gpu.logit_softcap_f32(ar.get(logits), rows * vocab, cfg.softcap),
-            "softcap",
-        )?;
-        let host = hip(
-            gpu.download_f32(&view(ar.get(logits), 0, &[rows * vocab])?),
-            "logits download",
-        )?;
-        Ok((0..rows)
-            .map(|i| {
-                (
-                    c.p + r0 + i,
-                    host[i * vocab..i * vocab + cfg.unpadded_vocab_size].to_vec(),
-                )
-            })
-            .collect())
+        if !head_faults::is(head_faults::NO_SOFTCAP) {
+            hip(
+                gpu.logit_softcap_f32(&lg, rows * vocab, cfg.softcap),
+                "softcap",
+            )?;
+        }
+        if head_faults::is(head_faults::DOUBLE_SOFTCAP) {
+            hip(
+                gpu.logit_softcap_f32(&lg, rows * vocab, cfg.softcap),
+                "softcap",
+            )?;
+        }
+        if head_faults::is(head_faults::TAIL_DECOY)
+            || head_faults::is(head_faults::ARGMAX_READS_PAD)
+        {
+            let decoy = 1.0e30f32.to_ne_bytes();
+            for i in 0..rows {
+                if vocab <= cfg.unpadded_vocab_size {
+                    break;
+                }
+                let at = GpuTensor {
+                    buf: lg
+                        .buf
+                        .byte_view((i * vocab + cfg.unpadded_vocab_size) * 4, 4),
+                    shape: vec![1],
+                    dtype: DType::F32,
+                };
+                hip(gpu.memcpy_htod_auto(&at.buf, &decoy), "plant tail decoy")?;
+            }
+        }
+        match w.head {
+            WindowHead::Logits => {
+                let host = hip(gpu.download_f32(&lg), "logits download")?;
+                Ok((0..rows)
+                    .map(|i| {
+                        (
+                            c.p + r0 + i,
+                            host[i * vocab..i * vocab + cfg.unpadded_vocab_size].to_vec(),
+                        )
+                    })
+                    .collect())
+            }
+            WindowHead::Picks(b) => {
+                if !head_faults::is(head_faults::ARGMAX_SKIPPED) {
+                    let vreal = if head_faults::is(head_faults::ARGMAX_READS_PAD) {
+                        vocab
+                    } else {
+                        cfg.unpadded_vocab_size
+                    };
+                    window_argmax_strided(gpu, &lg, &b.picks, rows, vreal, vocab)?;
+                }
+                Ok(Vec::new())
+            }
+            WindowHead::Resident(_) | WindowHead::None => Ok(Vec::new()),
+        }
     })();
     ar.free(gpu);
     r
@@ -522,8 +961,10 @@ pub(super) fn journal_conv(
 /// cursor) as one exact window: state and cursor advance as `N` shipped
 /// one-row calls would; `taps` (`[N, 4, n_embd]` F32) receives every row's
 /// DSpark taps; the returned vector holds each row's unpadded logits when
-/// `head` is [`WindowHead::Logits`]. With a `journal`, the conv-history
-/// snapshots `1..N` of the open window are written along the way.
+/// `head` is [`WindowHead::Logits`] (and is empty for every other head: the
+/// picks and the resident rows are in the head's [`WindowHeadBuf`]). With a
+/// `journal`, the conv-history snapshots `1..N` of the open window are
+/// written along the way.
 #[allow(clippy::too_many_arguments)]
 pub fn forward_window_rows(
     bundle: &mut Inkling2Bundle,
@@ -605,7 +1046,6 @@ pub fn forward_window_rows_traced(
     let r = (|| {
         ensure_kernels(gpu)?;
         ensure_pf_kernels(gpu)?;
-        ensure_window_kernels(gpu)?;
         let saved = pin_dense_route(gpu, routes.dense);
         let ordinary = gpu.ordinary_prefill_enter();
         let r = run_window(
@@ -636,22 +1076,28 @@ fn run_window(
     trace: Option<&mut Vec<Vec<f32>>>,
 ) -> Result<Vec<Vec<f32>>, String> {
     let n = ids.len();
-    let mut maps = Vec::with_capacity(n);
-    for i in 0..n {
-        match RowMaps::upload(gpu, gs, p + i) {
-            Ok(m) => maps.push(m),
-            Err(e) => {
-                for m in maps {
-                    m.free(gpu);
-                }
-                return Err(e);
-            }
-        }
+    // The window's device positions `P + i`: one ordered H2D per window, read
+    // by every visit's `window_attn8` (no per-row gather maps).
+    let pos_bytes: Vec<u8> = (0..n)
+        .flat_map(|i| u32::try_from(p + i).map(u32::to_le_bytes))
+        .flatten()
+        .collect();
+    if pos_bytes.len() != n * 4 {
+        return Err(format!("inkling2 window: position {} exceeds u32", p + n));
+    }
+    let pos = hip(
+        gpu.alloc_tensor(&[pos_bytes.len()], DType::Raw),
+        "window pos",
+    )?;
+    if let Err(e) = gpu.memcpy_htod_auto(&pos.buf, &pos_bytes) {
+        let _ = gpu.free_tensor(pos);
+        return Err(format!("inkling2 window: pos upload: {e:?}"));
     }
     let wctx = WindowCtx {
         sites,
-        maps,
+        pos,
         journal,
+        head,
     };
     let blk_taps = match taps {
         Some(t) => Some(view(t, 0, &[n * TAP_ROW])?),
@@ -659,7 +1105,7 @@ fn run_window(
     };
     let want = match head {
         WindowHead::None => HeadRows::None,
-        WindowHead::Logits => HeadRows::From(0),
+        WindowHead::Logits | WindowHead::Picks(_) | WindowHead::Resident(_) => HeadRows::From(0),
     };
     let mut o = Owned::default();
     let r = {
@@ -679,8 +1125,6 @@ fn run_window(
         drive_block(gpu, &ctx, gs, ids, &mut o, want, trace)
     };
     o.free(gpu);
-    for m in wctx.maps {
-        m.free(gpu);
-    }
+    let _ = gpu.free_tensor(wctx.pos);
     Ok(r?.into_iter().map(|(_, l)| l).collect())
 }

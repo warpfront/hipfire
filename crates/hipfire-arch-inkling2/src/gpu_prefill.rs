@@ -92,8 +92,11 @@ use std::sync::{Arc, LazyLock};
 
 mod window;
 pub use window::{
-    forward_window_rows, forward_window_rows_traced, WindowHead, WindowJournal, WindowSites,
+    forward_window_rows, forward_window_rows_traced, raw8_admission, raw8_stream_offset_bytes,
+    window_argmax_strided, WindowHead, WindowHeadBuf, WindowJournal, WindowSites, RAW8_ROWS,
 };
+#[doc(hidden)]
+pub use window::{head_faults, WINDOW_KERNELS_SRC};
 
 /// Renormalization epsilon of the sigmoid + bias router.
 const INKLING2_ROUTE_EPS: f32 = 1e-20;
@@ -2405,8 +2408,10 @@ fn visit_body(
     // Projections. One row (gfx1201): q, k, v, rel and the output gate in one
     // launch, each bitwise its singleton GEMV.
     let q = ar.f32(gpu, n * eattn, "q")?;
-    let k_raw = ar.f32(gpu, n * ekv, "k_raw")?;
-    let v_raw = ar.f32(gpu, n * ekv, "v_raw")?;
+    // The four raw conv producers (k, v, attention-out, MoE) are the journal's
+    // `Raw8` payload when the window records it (`window::raw_stream`).
+    let k_raw = window::raw_stream(gpu, c, ar, visit, 0, "k_raw")?;
+    let v_raw = window::raw_stream(gpu, c, ar, visit, 1, "v_raw")?;
     let r = ar.f32(gpu, n * erel, "r")?;
     let gate = ar.f32(gpu, n * eattn, "gate")?;
     let projs = [
@@ -2752,7 +2757,7 @@ fn visit_body(
             "gate producer",
         )?;
     }
-    let wo_out = ar.f32(gpu, ne, "wo_out")?;
+    let wo_out = window::raw_stream(gpu, c, ar, visit, 2, "wo_out")?;
     // The frozen decode folds the post conv + residual into the o GEMV
     // (`inkling2_fz_gemv_conv_res`, bitwise the two launches below) on the
     // exact cards whose [`one_row_glue`] selects it.
@@ -2947,7 +2952,7 @@ fn visit_body(
     }
     let topk_idx = ar.f32(gpu, n * k_top, "topk_idx")?;
     let topk_w = ar.f32(gpu, n * k_top, "topk_w")?;
-    let moe_raw = ar.f32(gpu, ne, "moe_raw")?;
+    let moe_raw = window::raw_stream(gpu, c, ar, visit, 3, "moe_raw")?;
     let route = Route {
         logits: router_logits,
         idx: topk_idx,
@@ -2995,7 +3000,8 @@ fn visit_body(
             ),
             "conv history",
         )?;
-        if let Some(j) = c.win.and_then(|w| w.journal.as_ref()) {
+        // `Snapshots` encoding only: `Raw8` keeps the producers' rows instead.
+        if let Some(j) = c.win.and_then(|w| w.journal.as_ref()).filter(|j| !j.raw8) {
             window::journal_conv(
                 gpu,
                 j,
