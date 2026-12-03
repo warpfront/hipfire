@@ -231,6 +231,9 @@ struct Rig {
     /// The keys the owned route holds resident for this load: prepared by a step, or ahead of it by the load's
     /// eager prepare of the other buckets (a newer layout epoch or load retires every older one).
     resident: Vec<DecodeStepKey>,
+    /// The load's eager prepare of the other bucket programs ran (the first committed owned step of an exact
+    /// gfx1100 / gfx1201 load; Halo prepares only buckets whose frozen warm token ran, so it adds nothing).
+    preloaded: bool,
 }
 
 impl Rig {
@@ -246,6 +249,7 @@ impl Rig {
             halo: false,
             halo_warm: BTreeSet::new(),
             resident: Vec::new(),
+            preloaded: false,
         }
     }
 
@@ -265,9 +269,16 @@ impl Rig {
 
     /// The owned route's prepare count this step must add, mirroring the controller: the resident programs of an
     /// older layout epoch or load go first; the step's own key prepares once unless it is resident (a switch
-    /// back is a resident hit and prepares nothing). Returns `(prepares, resident hit)` and keeps the
-    /// resident set.
-    fn owned_expected(&mut self, key: &DecodeStepKey) -> (u64, bool) {
+    /// back is a resident hit and prepares nothing); on the first committed owned step of an exact gfx1100 /
+    /// gfx1201 load (`eager`) every other bucket's program is prepared ahead. Returns `(prepares, resident
+    /// hit)` and keeps the resident set.
+    fn owned_expected(
+        &mut self,
+        b: &Inkling2Bundle,
+        gpu: &Gpu,
+        key: &DecodeStepKey,
+        eager: bool,
+    ) -> (u64, bool) {
         self.resident.retain(|k| {
             k.load_generation == key.load_generation && k.layout_epoch == key.layout_epoch
         });
@@ -276,6 +287,17 @@ impl Rig {
         if !hit {
             prepares += 1;
             self.resident.push(key.clone());
+        }
+        if eager && !self.preloaded {
+            self.preloaded = true;
+            for plan in hipfire_arch_inkling2::decode_step::plan_decode_step_buckets(b, gpu)
+                .expect("one plan per bucket")
+            {
+                if !self.resident.contains(&plan.key) {
+                    prepares += 1;
+                    self.resident.push(plan.key);
+                }
+            }
         }
         (prepares, hit)
     }
@@ -568,7 +590,7 @@ fn step(
                     "pos {pos}: owned step effects {fxg:?}"
                 );
             } else {
-                let (prepares, hit) = rig.owned_expected(&plan.key);
+                let (prepares, hit) = rig.owned_expected(b, gpu, &plan.key, false);
                 let counted_hit = hit && rig.key.as_ref() != Some(&plan.key);
                 assert_eq!(
                     o1.prepares,
@@ -638,12 +660,13 @@ fn step(
                     "pos {pos}: owned step effects {fxg:?}"
                 );
             } else {
-                let (prepares, hit) = rig.owned_expected(&plan.key);
+                let (prepares, hit) = rig.owned_expected(b, gpu, &plan.key, true);
                 let counted_hit = hit && rig.key.as_ref() != Some(&plan.key);
                 assert_eq!(
                     o1.prepares,
                     o0.prepares + prepares,
-                    "pos {pos}: a key that is not resident prepares once, a resident one never"
+                    "pos {pos}: a key that is not resident prepares once, a resident one never; the load's first \
+                     owned step also prepares every other bucket's program"
                 );
                 assert_eq!(
                     o1.hits,
@@ -1652,11 +1675,17 @@ fn gate3b_served_rig(pm4: bool, halo: bool) {
             "the gate must exercise the owned route: R warm token only"
         );
         let o = assert_owned_clean(&b, "gate3b");
+        // Position 1 is the first owned step: it prepares its own bucket's program and then every other
+        // bucket's, ahead of the steps that would need them (one prepare per bucket of the load, no switch).
+        let buckets = hipfire_arch_inkling2::decode_step::plan_decode_step_buckets(&b, &gpu)
+            .expect("one plan per bucket")
+            .len() as u64;
         assert_eq!(
             (o.owned, o.prepares),
-            (3, 1),
-            "positions 1..3 are owned steps of one prepared program"
+            (3, buckets),
+            "positions 1..3 are owned steps of the load's prepared programs, one per bucket"
         );
+        assert_eq!(o.hits, 0, "no bucket switch");
     } else if pm4 {
         assert_eq!(
             (

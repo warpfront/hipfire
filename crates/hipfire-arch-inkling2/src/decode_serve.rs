@@ -106,7 +106,7 @@ use crate::decode_replay::{
 use crate::decode_step::ensure_decode_arena;
 use crate::gpu::{DecodeHealth, DecodeHealthError, DOWN_K_PADDED};
 use crate::gpu_prefill::{forward_decode_gpu, forward_decode_gpu_taps, prefill_supported};
-use crate::owned_route::OwnedStep;
+use crate::owned_route::{OwnedStep, Preload};
 use crate::window_replay::{PrebodyDecline, WindowExecOutcome, WindowKey, WindowStats};
 use hipfire_dispatch::pipeline::PrefillActTier;
 use rdna_compute::arch_caps::ArchCaps;
@@ -408,6 +408,7 @@ impl DecodeServe {
                 tables,
                 selfcheck,
                 warmed,
+                vet_at_bucket_start: false,
             };
             ctl.step(&mut host, token_id, pos, logits)
         };
@@ -417,6 +418,13 @@ impl DecodeServe {
                     "[inkling2] owned decode declined ({scope:?}, {reason:?}, bucket {bucket:?}); the token runs on retained PM4"
                 );
             }
+        }
+        // The load is warm and its first owned step ran: prepare and vet the other bucket programs now.
+        if self
+            .owned
+            .take_preload_due(matches!(r, OwnedStep::Committed))
+        {
+            self.owned_preload(bundle, gpu, false);
         }
         // Lab: the cumulative route ledger after every owned decision (`HIPFIRE_LAB_INKLING2_OWNED_LEDGER=1`),
         // so the daemon's serve log carries the final counters of a battery (STATUS gates 4 and 6).
@@ -453,6 +461,83 @@ impl DecodeServe {
                 OwnedStep::Failed { health, message }
             }
             other => other,
+        }
+    }
+
+    /// The load's eager prepare of every other bucket program, run once right after the first committed owned
+    /// step (the earliest point the load is warm: the plan sink collects a body only after the warm token): each
+    /// program the controller can still keep resident is collected, authored, admitted, lowered, attached and
+    /// vetted now, the self-check at the first position of its bucket, so no later bucket switch of the load
+    /// prepares and no request pays a self-check that has a memo (a memo hit costs a file read). A decline or
+    /// a failed prepare declines that bucket exactly as it would at its first token; it never refuses the load.
+    /// On exact gfx1151 only a bucket whose frozen warm token already ran can be prepared, so the rest prepare
+    /// at their first token.
+    fn owned_preload(&mut self, bundle: &mut Inkling2Bundle, gpu: &mut Gpu, halo: bool) {
+        let plans = match crate::decode_step::plan_decode_step_buckets(bundle, gpu) {
+            Ok(p) => p,
+            Err(e) => {
+                eprintln!(
+                    "[inkling2] owned resident programs: no bucket plan ({e}); each bucket prepares at its first token"
+                );
+                return;
+            }
+        };
+        let declined_before = self.owned.first_decline_seen();
+        let (prepares0, runs0, memo0) = (
+            self.owned.counters().prepares,
+            self.owned.selfcheck.runs,
+            self.owned.selfcheck.memo_clean,
+        );
+        let started = std::time::Instant::now();
+        let pm4_warm = self.pm4.warmed(false);
+        for plan in plans {
+            let bucket = owned_glue::bucket_of(&plan.key);
+            let warmed = if halo {
+                self.owned.warmed_for(&bucket)
+            } else {
+                pm4_warm
+            };
+            let r = {
+                let owned_glue::OwnedRoute {
+                    ctl,
+                    tables,
+                    selfcheck,
+                    ..
+                } = &mut self.owned;
+                let mut host = owned_glue::GpuHost {
+                    bundle: &mut *bundle,
+                    gpu: &mut *gpu,
+                    tables,
+                    selfcheck,
+                    warmed,
+                    vet_at_bucket_start: true,
+                };
+                ctl.preload(&mut host, &plan.key, bucket, bucket.lo.saturating_sub(1))
+            };
+            if r == Preload::Failed {
+                break;
+            }
+        }
+        let st = self.owned.stats();
+        let prepared = st.counters.prepares - prepares0;
+        if prepared > 0 {
+            eprintln!(
+                "{}",
+                preload_summary(
+                    prepared,
+                    st.selfcheck.runs - runs0,
+                    st.selfcheck.memo_clean - memo0,
+                    st.resident,
+                    started.elapsed().as_secs_f64() * 1e3,
+                )
+            );
+        }
+        if !declined_before {
+            if let Some((scope, reason, bucket)) = st.first_decline {
+                eprintln!(
+                    "[inkling2] owned decode declined ({scope:?}, {reason:?}, bucket {bucket:?}) while preparing the bucket programs ahead; that bucket runs on the incumbent route"
+                );
+            }
         }
     }
 
@@ -574,6 +659,7 @@ impl DecodeServe {
                 tables,
                 selfcheck,
                 warmed,
+                vet_at_bucket_start: false,
             };
             ctl.step(&mut host, token_id, pos, logits)
         };
@@ -605,6 +691,9 @@ impl DecodeServe {
                         "[inkling2] decode backend: owned whole-step railgun program ({:?})",
                         OwnedDecodePolicy::StrictGfx1151
                     );
+                }
+                if self.owned.take_preload_due(true) {
+                    self.owned_preload(bundle, gpu, true);
                 }
                 self.last = Some(ServeRoute::Owned);
                 Ok(())
@@ -1270,6 +1359,98 @@ pub fn release_decode_graph(bundle: &mut Inkling2Bundle, gpu: &mut Gpu) -> bool 
     true
 }
 
+/// Why the load's owned preparation ([`prepare_owned_at_load`]) does not apply to a load, `None` when it does:
+/// the owned route must be the load's default on an exact gfx1100 or gfx1201 card (exact gfx1151 warms per
+/// bucket with a committed token of the request, so it has no load-time warm token), the retained PM4 route
+/// must be the serve route (its eager warm token is the load's warm token), and the load must not have served
+/// a token yet.
+fn owned_load_prep_skip(
+    policy: OwnedDecodePolicy,
+    retained_pm4: bool,
+    fresh: bool,
+) -> Option<&'static str> {
+    if !matches!(
+        policy,
+        OwnedDecodePolicy::TryQualifiedGfx1100 | OwnedDecodePolicy::TryQualifiedGfx1201
+    ) {
+        return Some(
+            "the owned route is not this load's default on an exact gfx1100 or gfx1201 card",
+        );
+    }
+    if !retained_pm4 {
+        return Some("the retained PM4 route is not this load's serve route");
+    }
+    if !fresh {
+        return Some("the load already served a token or is not usable");
+    }
+    None
+}
+
+/// The load's owned preparation, run once after the load is built and before it is reported ready (the daemon
+/// calls it where it finishes a load, beside the speculation floor's calibration): two synthetic tokens at
+/// positions 0 and 1 run through the same step the requests use (the first is the load's retained-PM4 warm
+/// token, the second is its first owned step, which prepares the program of its bucket and then, through the
+/// eager prepare, the program of every other bucket with its self-check at the first position of the bucket),
+/// then the session state is reset, so the first request sees a fresh load. A fresh install therefore pays
+/// its self-checks here (a memo makes each of them a file read) and no request pays one. Programs prepared
+/// here are retired when a longer prefill later grows the shared scratch (a newer layout epoch makes them
+/// stale); the memo they wrote is not.
+///
+/// `Ok(Some(n))`: it ran and `n` programs are resident. `Ok(None)`: it does not apply to this load
+/// ([`owned_load_prep_skip`]), or a synthetic token did not take the expected route (logged; the state is
+/// reset and the load serves as it always did). `Err` only when the state could not be reset afterwards: its
+/// content is then unknown and the load must not be published.
+pub fn prepare_owned_at_load(
+    bundle: &mut Inkling2Bundle,
+    gpu: &mut Gpu,
+) -> Result<Option<usize>, String> {
+    let retained = retained_default_qualified(bundle, gpu) && pm4_dev_opt_in(gpu);
+    let fresh = bundle.check_decode_health().is_ok()
+        && bundle
+            .gpu_state
+            .as_ref()
+            .is_some_and(|gs| gs.decode_serve.is_none() && gs.seq_pos == 0);
+    if owned_load_prep_skip(owned_default_policy(&gpu.arch_caps), retained, fresh).is_some() {
+        return Ok(None);
+    }
+    if let Err(e) = ensure_decode_arena(gpu, bundle) {
+        eprintln!("[inkling2] owned resident programs: not prepared at load ({e})");
+        return Ok(None);
+    }
+    let tokens = crate::owned_selfcheck::check_tokens(2, bundle.config.unpadded_vocab_size);
+    let mut logits = Vec::new();
+    let mut abandoned = None;
+    for (pos, want) in [ServeRoute::Pm4(Pm4Route::Warm), ServeRoute::Owned]
+        .into_iter()
+        .enumerate()
+    {
+        if let Err(e) = forward_plain_ar_gpu(bundle, gpu, tokens[pos], pos, &mut logits) {
+            abandoned = Some(format!("the synthetic token at position {pos} failed: {e}"));
+            break;
+        }
+        let route = bundle
+            .gpu_state
+            .as_ref()
+            .and_then(|gs| gs.decode_serve.as_ref())
+            .and_then(|serve| serve.last.clone());
+        if route.as_ref() != Some(&want) {
+            abandoned = Some(format!(
+                "the synthetic token at position {pos} took {route:?}, not {want:?}"
+            ));
+            break;
+        }
+    }
+    // Whatever happened, the session is put back to a fresh one: the synthetic tokens wrote K/V rows and
+    // conv histories no request may see. A failed token's NeedsReset health is cleared by this reset.
+    hipfire_runtime::arch_model::ArchModel::reset_session_state(bundle, gpu)
+        .map_err(|e| format!("inkling2 owned load preparation: session reset failed: {e}"))?;
+    if let Some(why) = abandoned {
+        eprintln!("[inkling2] owned resident programs: not prepared at load ({why})");
+        return Ok(None);
+    }
+    Ok(owned_stats(bundle).map(|s| s.resident))
+}
+
 /// Whether the daemon should enable the load's retained replay controller (PM4)
 /// by default: the admitted row on exact gfx1201 or gfx1100, on one device,
 /// with no drafter, and
@@ -1382,6 +1563,11 @@ pub mod owned_glue {
         halo_warm_steps: u64,
         /// Per-load counters of the self-check ([`crate::owned_selfcheck`]).
         pub(super) selfcheck: SelfCheckStats,
+        /// The load's eager prepare of every bucket program is off (lab harnesses that count their own
+        /// prepares and self-checks; the product route never turns it off).
+        pub(super) preload_off: bool,
+        /// The eager prepare of the other bucket programs ran (once per load).
+        pub(super) preloaded: bool,
     }
 
     /// A snapshot of the owned route for logs, the bench ledger and the tests (verdict change 9).
@@ -1502,6 +1688,17 @@ pub mod owned_glue {
             self.halo_warm.insert(bucket);
             self.halo_warm_steps += 1;
         }
+
+        /// Whether the eager prepare of the other bucket programs is due: the load runs it once, right after its
+        /// first committed owned step (the earliest point the load is warm: the plan sink can collect a body only
+        /// once the warm token ran), unless a lab harness turned it off.
+        pub(super) fn take_preload_due(&mut self, committed: bool) -> bool {
+            if !committed || self.preload_off || self.preloaded {
+                return false;
+            }
+            self.preloaded = true;
+            true
+        }
     }
 
     /// The device half of the routing controller.
@@ -1511,6 +1708,9 @@ pub mod owned_glue {
         pub tables: &'a mut Option<Arc<OwnedTables>>,
         pub selfcheck: &'a mut SelfCheckStats,
         pub warmed: bool,
+        /// Run the self-check at the first position of the program's bucket instead of the live one: the load's
+        /// eager prepare of the other buckets (no request is at their positions).
+        pub vet_at_bucket_start: bool,
     }
 
     fn decline_load(why: String) -> HostPrepared<OwnedProgram> {
@@ -1716,6 +1916,8 @@ pub mod owned_glue {
                             &mut arena,
                             &mut program.admitted,
                             self.selfcheck,
+                            self.vet_at_bucket_start
+                                .then(|| key.bucket.lo.saturating_sub(1) as usize),
                         )
                     });
                     if let Some(program) = retire {
@@ -1945,6 +2147,22 @@ fn registry_declined(registry_on: bool) -> Option<crate::railgun_decode::Decline
     })
 }
 
+/// The one log line of the load's eager prepare of the bucket programs: how many were prepared ahead of the
+/// requests, how many of them ran the self-check on the device (the rest were decided by a clean memo), and how
+/// many programs are resident now.
+fn preload_summary(
+    prepared: u64,
+    vets_run: u64,
+    memo_clean: u64,
+    resident: usize,
+    ms: f64,
+) -> String {
+    format!(
+        "[inkling2] owned resident programs: {prepared} bucket program(s) prepared ahead in {ms:.0} ms \
+         ({vets_run} self-check run(s) on the device, {memo_clean} clean memo hit(s)); {resident} resident"
+    )
+}
+
 /// The one load-time line for a load whose owned route cannot run because no corpus resolves and none can be
 /// built; `None` otherwise. The reason is the corpus resolution's own (tool missing, named directory invalid);
 /// `fallback` names the route the load decodes on instead (retained PM4, or the eager route on exact gfx1151).
@@ -2088,6 +2306,9 @@ pub fn install_owned_policy(
     }
     let mut serve = DecodeServe::new();
     serve.policy = Some(policy);
+    // The lab harnesses count their own prepares and self-checks: the eager prepare of the other buckets is
+    // the product's, and a harness asks for it by name ([`set_lab_resident_preload`]).
+    serve.owned.preload_off = true;
     gs.decode_serve = Some(serve);
     Ok(())
 }
@@ -2140,6 +2361,24 @@ pub fn set_lab_route_to_r(bundle: &mut Inkling2Bundle, on: bool) -> Result<(), S
             .get_or_insert_with(DecodeServe::new)
             .lab_route_r = on;
     }
+    Ok(())
+}
+
+/// Lab: turn the load's eager prepare of the other bucket programs (and their self-check at the first position
+/// of each bucket) on or off. The serving state is created if the load has none yet (its policy then comes from
+/// the process default, exactly as at its first step). A lab-installed policy ([`install_owned_policy`]) starts
+/// with it off; the product default route has it on. Refused once it has run.
+#[cfg(feature = "lab")]
+pub fn set_lab_resident_preload(bundle: &mut Inkling2Bundle, on: bool) -> Result<(), String> {
+    let serve = bundle
+        .gpu_state
+        .as_mut()
+        .map(|gs| gs.decode_serve.get_or_insert_with(DecodeServe::new))
+        .ok_or("inkling2: no gpu state to set the resident preload on")?;
+    if serve.owned.preloaded {
+        return Err("inkling2: the resident preload already ran on this load".into());
+    }
+    serve.owned.preload_off = !on;
     Ok(())
 }
 
@@ -2421,7 +2660,9 @@ mod owned_default_tests {
 #[cfg(test)]
 mod owned_tests {
     use super::*;
-    use crate::owned_route::{BucketKey, HostPrepared, OwnedController, OwnedHost, OwnedStep};
+    use crate::owned_route::{
+        BucketKey, HostPrepared, OwnedController, OwnedHost, OwnedStep, Preload,
+    };
     use crate::railgun_decode::{
         DeclineReason, DeclineScope, Declined, FailStep, FailureRecord, OwnedCounters, Phase,
         RunOutcome,
@@ -3534,6 +3775,152 @@ mod owned_tests {
         assert_eq!(m.drops.get(), 0, "taking is not dropping");
         drop(taken);
         assert_eq!(m.drops.get(), 3);
+    }
+
+    #[test]
+    fn preload_fills_free_capacity_and_leaves_the_active_program_alone() {
+        let mut ctl = Ctl::default();
+        let mut m = resident_mock(3);
+        assert_eq!(step_key(&mut ctl, &mut m, 0), OwnedStep::Committed);
+        let pre = |ctl: &mut Ctl, m: &mut Mock, key: u32| {
+            let b = m.buckets[&(key % 100)];
+            ctl.preload(m, &key, b, 0)
+        };
+        assert_eq!(pre(&mut ctl, &mut m, 0), Preload::Resident);
+        assert_eq!(pre(&mut ctl, &mut m, 1), Preload::Prepared);
+        assert_eq!(pre(&mut ctl, &mut m, 2), Preload::Prepared);
+        assert_eq!(pre(&mut ctl, &mut m, 3), Preload::NoRoom);
+        assert!(m.retired.is_empty(), "a preload never retires to make room");
+        assert_eq!(
+            ctl.program().map(|p| p.id),
+            Some(0),
+            "the active program stays the last step's"
+        );
+        let c = ctl.counters();
+        assert_eq!(
+            (
+                c.prepares,
+                c.resident_hits,
+                c.owned_steps,
+                c.fallback_tokens
+            ),
+            (3, 0, 1, 0)
+        );
+        // The first visit of a preloaded bucket is a resident hit: no prepare.
+        assert_eq!(step_key(&mut ctl, &mut m, 1), OwnedStep::Committed);
+        assert_eq!(step_key(&mut ctl, &mut m, 2), OwnedStep::Committed);
+        assert_eq!(m.prepares, 3);
+        assert_eq!(ctl.counters().resident_hits, 2);
+    }
+
+    #[test]
+    fn preload_declines_one_bucket_only_and_respects_the_sticky_masks() {
+        let mut ctl = Ctl::default();
+        let mut m = resident_mock(4);
+        assert_eq!(step_key(&mut ctl, &mut m, 0), OwnedStep::Committed);
+        m.prepare_declines.push_back(Some(Declined {
+            scope: DeclineScope::BucketSticky,
+            reason: DeclineReason::SelfCheckUnavailable("planted".into()),
+        }));
+        let b1 = m.buckets[&1];
+        assert_eq!(ctl.preload(&mut m, &1, b1, 0), Preload::Declined);
+        assert!(
+            ctl.bucket_sticky(&b1).is_some(),
+            "the declined bucket is sticky as it is today"
+        );
+        assert_eq!(ctl.counters().fallback_tokens, 0, "a preload is no token");
+        let b2 = m.buckets[&2];
+        assert_eq!(ctl.preload(&mut m, &2, b2, 0), Preload::Prepared);
+        assert_eq!(
+            ctl.preload(&mut m, &1, b1, 0),
+            Preload::Skipped,
+            "a sticky bucket is never prepared again"
+        );
+        assert_eq!(m.prepares, 3);
+        assert!(ctl.is_resident(&0) && ctl.is_resident(&2) && m.retired.is_empty());
+        // The declined bucket's tokens go to R, the others keep running owned.
+        assert_eq!(step_key(&mut ctl, &mut m, 1), OwnedStep::ToR);
+        assert_eq!(step_key(&mut ctl, &mut m, 2), OwnedStep::Committed);
+        // A cold load, an unadmitted bucket and a fatal setup error.
+        m.warmed = false;
+        let b3 = m.buckets[&3];
+        assert_eq!(ctl.preload(&mut m, &3, b3, 0), Preload::Skipped);
+        m.warmed = true;
+        m.unadmitted.insert(
+            3,
+            Declined {
+                scope: DeclineScope::BucketSticky,
+                reason: DeclineReason::UnadmittedBucket,
+            },
+        );
+        assert_eq!(ctl.preload(&mut m, &3, b3, 0), Preload::Declined);
+        m.unadmitted.clear();
+        let mut ctl = Ctl::default();
+        let mut m = resident_mock(4);
+        m.prepare_fatal = true;
+        let b0 = m.buckets[&0];
+        assert_eq!(ctl.preload(&mut m, &0, b0, 0), Preload::Failed);
+        assert_eq!(m.latches.len(), 1);
+        assert_eq!(m.latches[0].0, DecodeHealth::Quarantined);
+        assert!(ctl.first_failure().is_some());
+    }
+
+    #[test]
+    fn preload_follows_the_epoch_rule() {
+        let mut ctl = Ctl::default();
+        let mut m = resident_mock(4);
+        assert_eq!(step_key(&mut ctl, &mut m, 0), OwnedStep::Committed);
+        assert_eq!(step_key(&mut ctl, &mut m, 1), OwnedStep::Committed);
+        let b = m.buckets[&2];
+        assert_eq!(ctl.preload(&mut m, &102, b, 0), Preload::Prepared);
+        assert_eq!(
+            sorted(m.retired.clone()),
+            [0, 1],
+            "the stale programs are retired, the new one prepared"
+        );
+        assert_eq!(ctl.resident_len(), 1);
+    }
+
+    #[test]
+    fn the_eager_prepare_is_due_once_after_the_first_committed_owned_step() {
+        let mut route = owned_glue::OwnedRoute::default();
+        assert!(
+            !route.take_preload_due(false),
+            "a warm-token bypass or a refusal is not a committed owned step"
+        );
+        assert!(route.take_preload_due(true));
+        assert!(!route.take_preload_due(true), "once per load");
+        // A harness that counts its own prepares keeps it off.
+        let mut off = owned_glue::OwnedRoute::default();
+        off.preload_off = true;
+        assert!(!off.take_preload_due(true));
+        assert!(!off.preloaded);
+    }
+
+    #[test]
+    fn the_eager_prepare_summary_names_prepares_self_checks_and_memos() {
+        assert_eq!(
+            preload_summary(4, 3, 1, 5, 812.4),
+            "[inkling2] owned resident programs: 4 bucket program(s) prepared ahead in 812 ms \
+             (3 self-check run(s) on the device, 1 clean memo hit(s)); 5 resident"
+        );
+    }
+
+    #[test]
+    fn the_load_time_owned_preparation_applies_to_the_pm4_default_loads_only() {
+        use OwnedDecodePolicy::*;
+        for policy in [TryQualifiedGfx1100, TryQualifiedGfx1201] {
+            assert_eq!(owned_load_prep_skip(policy, true, true), None, "{policy:?}");
+            assert!(owned_load_prep_skip(policy, false, true).is_some());
+            assert!(owned_load_prep_skip(policy, true, false).is_some());
+        }
+        // The kill switch (incumbent) and exact gfx1151 (a per-bucket warm token of the requests) skip it.
+        for policy in [Incumbent, StrictGfx1151] {
+            assert!(
+                owned_load_prep_skip(policy, true, true).is_some(),
+                "{policy:?}"
+            );
+        }
     }
 }
 

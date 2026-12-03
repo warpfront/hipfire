@@ -8141,6 +8141,21 @@ pub fn inkling2_retained_facts(
         .unwrap_or_default()
 }
 
+/// The Inkling-2 load's owned preparation, run by the daemon where it finishes a load and before it reports
+/// `loaded` (`inkling2::decode_serve::prepare_owned_at_load`): the warm token, the first owned step, every
+/// bucket's program and its self-check, then a session reset. A no-op for every other model and for an
+/// Inkling-2 load whose owned route is not the PM4 default. `Err` only when the session reset after it failed
+/// (state unknown: the load must not be published).
+pub fn inkling2_prepare_owned_at_load(
+    m: &mut LoadedModel,
+    gpu: &mut rdna_compute::Gpu,
+) -> Result<(), String> {
+    match m.inkling2_mut() {
+        Some(b) => inkling2::decode_serve::prepare_owned_at_load(b, gpu).map(|_| ()),
+        None => Ok(()),
+    }
+}
+
 /// Daemon `bench_decode` for Inkling-2-Mini (arch_id=24): the synthetic
 /// resident decode probe through the SAME wrapper the generation loop calls
 /// (`inkling2::forward_plain_ar_gpu`), so the benchmark measures the served

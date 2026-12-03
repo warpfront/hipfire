@@ -1139,10 +1139,10 @@ fn step_key(
     })
 }
 
-/// Lab (the B3 inventory): one plain-AR plan per bucket of the load's arena, in bucket order, with the same
-/// key [`plan_decode_step`] gives a position inside the bucket. None of the position checks run: a bucket's
-/// program does not depend on the live cursor, only on the key (the staged input carries the position).
-#[cfg(feature = "lab")]
+/// One plain-AR plan per bucket of the load's arena, in bucket order, with the same key [`plan_decode_step`]
+/// gives a position inside the bucket (the B3 inventory and the load's eager prepare of every bucket program).
+/// None of the position checks run: a bucket's program does not depend on the live cursor, only on the key (the
+/// staged input carries the position).
 pub fn plan_decode_step_buckets(
     bundle: &Inkling2Bundle,
     gpu: &Gpu,

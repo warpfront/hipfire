@@ -350,8 +350,12 @@ fn decline_unavailable(stats: &mut SelfCheckStats, why: String) -> Vet {
 
 /// The hook: run after the attach and the lowering of an admitted owned program and before its first token.
 /// Applies to the queue transport (exact gfx1100 / gfx1201) only; the Halo window owner plans strict already and
-/// has no G4 plan to veto. `gs.seq_pos` is the position the first step runs at; the state is exactly as it was
-/// on return (the arena, the FA2 partials and the shared scratch aside), whatever the outcome but `Fatal`.
+/// has no G4 plan to veto. The steps run at `at` when it names a position, else at `gs.seq_pos` (the position
+/// the first step runs at): with `Some(pos)` the host cursors are put where a state that took `pos` rows from a
+/// fresh start has them for the length of the check ([`forge_cursors`]) and put back after it, so a program can
+/// be checked ahead of any request at a position inside its bucket (the memo key does not depend on it). The
+/// state is exactly as it was on return (the arena, the FA2 partials and the shared scratch aside), whatever
+/// the outcome but `Fatal`.
 #[allow(clippy::too_many_arguments)]
 pub fn vet(
     gpu: &mut Gpu,
@@ -361,6 +365,7 @@ pub fn vet(
     arena: &mut DecodeArena,
     admitted: &mut AdmittedProgram,
     stats: &mut SelfCheckStats,
+    at: Option<usize>,
 ) -> Vet {
     if !admitted.is_queue() || is_halo_program(admitted.program()) {
         return Vet::Admit;
@@ -399,7 +404,7 @@ pub fn vet(
         || Ok(key.clone()),
         || {
             decided.set(Some(ms(started)));
-            kstep_check(gpu, cfg, gw, gs, arena, admitted)
+            kstep_check(gpu, cfg, gw, gs, arena, admitted, at)
         },
     );
     let total = ms(started);
@@ -865,8 +870,62 @@ impl Drop for FaultsSuspended {
     }
 }
 
-/// The device half: both plans from the same restored state.
+/// The host cursors of the decode state, taken before a check that runs from another position than the live
+/// one and put back after it. [`Journal`] only owns the cursors the steps themselves move at the live position.
+struct Cursors {
+    seq_pos: usize,
+    caps: Vec<usize>,
+    tags: Vec<Vec<u32>>,
+}
+
+impl Cursors {
+    fn take(gs: &Inkling2GpuState) -> Self {
+        Self {
+            seq_pos: gs.seq_pos,
+            caps: gs.visit_cap.clone(),
+            tags: gs.visit_pos_tags.clone(),
+        }
+    }
+
+    fn restore(self, gs: &mut Inkling2GpuState) {
+        gs.seq_pos = self.seq_pos;
+        gs.visit_cap = self.caps;
+        gs.visit_pos_tags = self.tags;
+    }
+}
+
+/// Put the host cursors where a decode state that took `pos` rows from a fresh start has them: every visit's
+/// cursor, its position tags for the keys a step at `pos` reads, and `seq_pos`. No device byte moves: the K/V
+/// rows below `pos` hold whatever the load has written (zeros on a fresh one), which both plans of the check
+/// read alike.
+fn forge_cursors(gs: &mut Inkling2GpuState, pos: usize) {
+    gs.commit_step_rows(0, pos);
+}
+
+/// The device half: both plans from the same restored state, at `at` (cursors forged for the length of the
+/// check) or at the live position.
 fn kstep_check(
+    gpu: &mut Gpu,
+    cfg: &Inkling2Config,
+    gw: &Inkling2GpuWeights,
+    gs: &mut Inkling2GpuState,
+    arena: &mut DecodeArena,
+    admitted: &mut AdmittedProgram,
+    at: Option<usize>,
+) -> Result<CheckRun, CheckError> {
+    let Some(pos) = at.filter(|&p| p != gs.seq_pos) else {
+        return kstep_run(gpu, cfg, gw, gs, arena, admitted);
+    };
+    let saved = Cursors::take(gs);
+    forge_cursors(gs, pos);
+    let r = kstep_run(gpu, cfg, gw, gs, arena, admitted);
+    // Host memory only: it is put back whatever the outcome (a `Fatal` one latches the load's health anyway).
+    saved.restore(gs);
+    r
+}
+
+/// The check at `gs.seq_pos`: both plans from the same restored state.
+fn kstep_run(
     gpu: &mut Gpu,
     cfg: &Inkling2Config,
     gw: &Inkling2GpuWeights,
@@ -1602,5 +1661,37 @@ mod tests {
         // -0.0 and 0.0 are different bits, so different logits.
         assert_ne!(f32_digest(&[0.0]), f32_digest(&[-0.0]));
         assert_ne!(f32_digest(&[1.0, 2.0]), f32_digest(&[2.0, 1.0]));
+    }
+
+    /// A device-free state with an SWA ring of 8 rows and a full visit of 32.
+    fn stub() -> Inkling2GpuState {
+        let mut gs = Inkling2GpuState::cpu_stub();
+        gs.visit_rows = vec![8, 32];
+        gs.visit_pos_tags = vec![vec![0; 8], vec![0; 32]];
+        gs.visit_cap = vec![0, 0];
+        gs
+    }
+
+    #[test]
+    fn forged_cursors_are_what_a_prefill_leaves_and_come_back_exactly() {
+        use crate::gpu_prefill::check_pre_block_tags;
+        let mut gs = stub();
+        // A live state mid-request: five rows taken, the ring not yet wrapped.
+        gs.commit_step_rows(0, 5);
+        let live = (gs.seq_pos, gs.visit_cap.clone(), gs.visit_pos_tags.clone());
+        let saved = Cursors::take(&gs);
+        // Ahead of the live position, past the SWA ring's wrap, and back at the start of a fresh state.
+        for pos in [20usize, 31, 0] {
+            forge_cursors(&mut gs, pos);
+            assert_eq!((gs.seq_pos, gs.visit_cap.clone()), (pos, vec![pos, pos]));
+            check_pre_block_tags(&gs, 0, true, pos).expect("the SWA visit's tags");
+            check_pre_block_tags(&gs, 1, false, pos).expect("the full visit's tags");
+        }
+        saved.restore(&mut gs);
+        assert_eq!(
+            (gs.seq_pos, gs.visit_cap.clone(), gs.visit_pos_tags.clone()),
+            live,
+            "the check leaves the live cursors and tags exactly as they were"
+        );
     }
 }

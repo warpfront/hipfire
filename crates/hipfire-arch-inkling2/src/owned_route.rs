@@ -59,6 +59,23 @@ pub struct BucketKey {
     pub hi: u32,
 }
 
+/// What [`OwnedController::preload`] did for one key.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Preload {
+    /// The program was prepared (and vetted by the host) and is resident.
+    Prepared,
+    /// It already was resident.
+    Resident,
+    /// No free resident capacity: nothing was prepared, nothing retired.
+    NoRoom,
+    /// A sticky decline, a quarantined program or a cold load: nothing was prepared.
+    Skipped,
+    /// The key is outside the admitted set, or its prepare declined; the decline latched at its scope.
+    Declined,
+    /// A setup error with unknown work outstanding: the load's health latched `Quarantined`.
+    Failed,
+}
+
 /// What `step` decided for one token.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum OwnedStep {
@@ -504,6 +521,66 @@ impl<P, K: Clone + PartialEq> OwnedController<P, K> {
         self.record_decline(Some(bucket), d);
         if load {
             self.evict_all(h);
+        }
+    }
+
+    /// Prepare the program of `key` without running a token (the load's eager prepare of every bucket). It
+    /// fills free capacity only: nothing resident is retired to make room, and the newly prepared program
+    /// joins at the least recently used end, so the program of the last step stays the active one. A sticky
+    /// decline, a quarantined program or a bucket outside the admitted set prepares nothing. Counted in
+    /// `prepares`; never an owned step or a fallback token. `pos` is only the position a fatal prepare is
+    /// reported at.
+    pub fn preload<H: OwnedHost<Program = P, Key = K>>(
+        &mut self,
+        h: &mut H,
+        key: &K,
+        bucket: BucketKey,
+        pos: u32,
+    ) -> Preload {
+        if self.quarantined.is_some() || !h.warmed() {
+            return Preload::Skipped;
+        }
+        self.evict_stale(h, key);
+        if self.load_sticky.is_some()
+            || self.session_sticky.is_some()
+            || self.bucket_sticky.contains_key(&bucket)
+        {
+            return Preload::Skipped;
+        }
+        if let Err(d) = h.admitted(key) {
+            self.decline_prepared(h, bucket, d);
+            return Preload::Declined;
+        }
+        if self.is_resident(key) {
+            return Preload::Resident;
+        }
+        if self.slots.len() >= h.resident_capacity().max(1) {
+            return Preload::NoRoom;
+        }
+        self.counters.prepares += 1;
+        match h.prepare(key) {
+            HostPrepared::Ready(program) => {
+                self.slots.push(Slot {
+                    key: key.clone(),
+                    program,
+                });
+                Preload::Prepared
+            }
+            HostPrepared::Declined(d) => {
+                self.decline_prepared(h, bucket, d);
+                Preload::Declined
+            }
+            HostPrepared::Fatal(reason) => {
+                let record = FailureRecord {
+                    phase: Phase::PreStage,
+                    step: FailStep::Release,
+                    quiescence: None,
+                    reason,
+                    position: pos,
+                };
+                self.fail(h, record, DecodeHealth::Quarantined);
+                Preload::Failed
+            }
         }
     }
 }

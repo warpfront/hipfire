@@ -144,7 +144,7 @@ fn r9_default_owned_decode() {
 
     let mut b = load_kv(&mut gpu, cap(), codec);
     let toks = tokens(512);
-    // Start so the run crosses the 128 / 129 bucket edge: two buckets, two prepares.
+    // Start so the run crosses the 128 / 129 bucket edge: two buckets entered, one switch.
     let start = 128 - n / 2;
 
     // The stock eager decode: the bitwise reference.
@@ -235,7 +235,22 @@ fn r9_default_owned_decode() {
             (owned, owned, owned, owned, owned, 0, 0),
             "owned_steps == submits == retired == commits == N - 1, fallback 0"
         );
-        assert_eq!(c.prepares, 2, "one prepare per bucket entered");
+        // The load's first owned step prepared its own bucket's program and then every other bucket's, ahead of
+        // the steps that would need them (each vetted at the first position of its bucket, or admitted on its
+        // clean memo): one prepare per bucket of the load, and the 128 / 129 edge is a switch to a resident
+        // program that prepares nothing.
+        let buckets = hipfire_arch_inkling2::decode_step::plan_decode_step_buckets(&b, &gpu)
+            .expect("one plan per bucket")
+            .len() as u64;
+        assert_eq!(
+            c.prepares, buckets,
+            "one prepare per bucket of the load, all ahead of the steps"
+        );
+        assert_eq!(
+            c.resident_hits, 1,
+            "the edge crossing is served from the map"
+        );
+        assert_eq!(s.resident as u64, buckets);
         assert!(c.is_clean());
         assert_eq!(
             routes.iter().filter(|r| **r == ServeRoute::Owned).count() as u64,
@@ -250,9 +265,10 @@ fn r9_default_owned_decode() {
             (0, 0, 0),
             "{sc:?}"
         );
-        assert!(
-            sc.runs + sc.memo_clean >= 1,
-            "the self-check decided the attached program: {sc:?}"
+        assert_eq!(
+            sc.runs + sc.memo_clean,
+            buckets,
+            "the self-check decided every attached program, none on the request path: {sc:?}"
         );
         println!(
             "R9-DEFAULT-ATTACH codec {codec:?} owned_steps {owned} submits {owned} fallback 0"

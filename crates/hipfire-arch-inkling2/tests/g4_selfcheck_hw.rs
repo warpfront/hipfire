@@ -45,6 +45,7 @@ use hipfire_arch_inkling2::arch_model::{Inkling2Bundle, Inkling2State};
 use hipfire_arch_inkling2::config::Inkling2Config;
 use hipfire_arch_inkling2::decode_serve::{
     owned_default_policy, owned_glue::OwnedStats, owned_registry_prelude, owned_stats,
+    prepare_owned_at_load, set_lab_resident_preload,
 };
 use hipfire_arch_inkling2::gpu::upload;
 use hipfire_arch_inkling2::railgun_decode::lab::{self, SelfCheckPlant};
@@ -89,11 +90,15 @@ fn codec() -> Inkling2KvCodec {
 }
 
 fn load(gpu: &mut Gpu) -> Inkling2Bundle {
+    load_with(gpu, MAX_SEQ)
+}
+
+fn load_with(gpu: &mut Gpu, max_seq: usize) -> Inkling2Bundle {
     let art = std::env::var("INKLING2_MQ4").expect("set INKLING2_MQ4 to the typed-XTS .hfq");
     let hfq = HfqFile::open(std::path::Path::new(&art)).expect("open artifact");
     let cfg = Inkling2Config::from_metadata_json(&hfq.metadata_json).expect("config");
     let weights = Inkling2Weights::load(&hfq, &cfg).expect("weights");
-    let (gw, gs) = upload(&weights, &cfg, gpu, MAX_SEQ, codec()).expect("upload");
+    let (gw, gs) = upload(&weights, &cfg, gpu, max_seq, codec()).expect("upload");
     Inkling2Bundle {
         config: cfg,
         weights,
@@ -136,7 +141,7 @@ fn digest(l: &[f32]) -> [u8; 32] {
 }
 
 /// One served load of the model: a fresh serving state (the per-load controller and counters are new; the
-/// memo is the only thing a load inherits), a reset session, the prompt, then `DECODED` plain-AR tokens.
+/// memo is the only thing a load inherits), a reset session, the prompt, then plain-AR tokens.
 struct Load {
     /// Logits digest of every served token.
     logits: Vec<[u8; 32]>,
@@ -144,9 +149,26 @@ struct Load {
     token_ms: Vec<f64>,
     routes: Vec<ServeRoute>,
     stats: Option<OwnedStats>,
+    /// After every served token: `(self-check runs, clean-memo admissions, prepares, resident hits)`.
+    after: Vec<(u64, u64, u64, u64)>,
 }
 
+/// A load of `PROMPT` prompt tokens and `DECODED` served tokens with the load's eager prepare of the other
+/// buckets OFF: the lazy path (the one program of the first owned token is prepared and checked in that token)
+/// this file proves cell by cell.
 fn run_load(b: &mut Inkling2Bundle, gpu: &mut Gpu) -> Load {
+    run_load_with(b, gpu, PROMPT, DECODED, false)
+}
+
+/// A load of `prompt` prompt tokens and `decoded` served tokens. `preload` is the product default: the first
+/// owned token also prepares every other bucket's program and checks it at the first position of its bucket.
+fn run_load_with(
+    b: &mut Inkling2Bundle,
+    gpu: &mut Gpu,
+    prompt: usize,
+    decoded: usize,
+    preload: bool,
+) -> Load {
     assert!(
         release_decode_graph(b, gpu),
         "the previous load's executors must retire"
@@ -157,22 +179,32 @@ fn run_load(b: &mut Inkling2Bundle, gpu: &mut Gpu) -> Load {
         .unwrap()
         .reset_session_state(gpu)
         .expect("reset");
-    let toks = tokens(PROMPT + DECODED);
-    forward_prefill_gpu(b, gpu, &toks[..PROMPT], 0, PrefillLogits::None).expect("prefill");
+    set_lab_resident_preload(b, preload).expect("resident preload");
+    let toks = tokens(prompt + decoded);
+    forward_prefill_gpu(b, gpu, &toks[..prompt], 0, PrefillLogits::None).expect("prefill");
     let mut out = Load {
         logits: Vec::new(),
         token_ms: Vec::new(),
         routes: Vec::new(),
         stats: None,
+        after: Vec::new(),
     };
     let mut logits = Vec::new();
-    for i in 0..DECODED {
+    for i in 0..decoded {
         let t = Instant::now();
-        forward_plain_ar_gpu(b, gpu, toks[PROMPT + i], PROMPT + i, &mut logits).expect("decode");
+        forward_plain_ar_gpu(b, gpu, toks[prompt + i], prompt + i, &mut logits).expect("decode");
         out.token_ms.push(t.elapsed().as_secs_f64() * 1e3);
         out.logits.push(digest(&logits));
         out.routes
             .push(serve_stats(b).expect("served").last_route.expect("route"));
+        if let Some(s) = owned_stats(b) {
+            out.after.push((
+                s.selfcheck.runs,
+                s.selfcheck.memo_clean,
+                s.counters.prepares,
+                s.counters.resident_hits,
+            ));
+        }
     }
     out.stats = owned_stats(b);
     out
@@ -424,6 +456,209 @@ fn g4_selfcheck_kill_switch_hw() {
         memos(&home).is_empty(),
         "the kill switch bypasses the memo: {:?}",
         memos(&home)
+    );
+    lab::clear();
+}
+
+/// The product default's eager prepare of the load's bucket programs (A+) and their self-check at the first
+/// position of each bucket (B1), on one loaded model with an isolated `HIPFIRE_HOME`:
+///
+/// 1. **A fresh home**: the first owned step prepares one program per bucket and decides every one of them
+///    (checked on the device, or admitted on a clean memo of an identical program: the memo is keyed by the
+///    program digest, not the bucket); no later token of the load prepares or checks anything, and the two
+///    bucket edges the tokens cross (128/129, 192/193) are switches to resident programs.
+/// 2. **The next load of the same home** decides every program from its memo (no check run, no check step) and
+///    serves the same logits bit for bit: the check at the forged position put the state back exactly.
+#[test]
+#[ignore = "needs a card (exact gfx1100 or exact gfx1201) and INKLING2_MQ4"]
+fn g4_resident_preload_checks_every_bucket_ahead_hw() {
+    /// Prompt and served tokens: the served positions 120..219 cross two bucket edges.
+    const WIDE_PROMPT: usize = 120;
+    const WIDE_DECODED: usize = 100;
+    /// Every bucket of this load is at least `K_STEPS` positions wide, so every check is a full one (a short
+    /// check records no memo, and a load would then run it again).
+    const WIDE_MAX_SEQ: usize = 8192;
+    let home = isolated_home();
+    let mut gpu = init();
+    let policy = owned_policy(&gpu);
+    assert!(
+        matches!(
+            policy,
+            OwnedDecodePolicy::TryQualifiedGfx1100 | OwnedDecodePolicy::TryQualifiedGfx1201
+        ),
+        "the owned route is not selected on this card/env: {policy:?}"
+    );
+    let mut b = load_with(&mut gpu, WIDE_MAX_SEQ);
+    ensure_decode_arena(&mut gpu, &mut b).expect("decode arena");
+    lab::clear();
+    clear_memos(&home);
+    let buckets = hipfire_arch_inkling2::decode_step::plan_decode_step_buckets(&b, &gpu)
+        .expect("one plan per bucket")
+        .len() as u64;
+    assert!(
+        buckets >= 3,
+        "the load must have the edges the tokens cross"
+    );
+
+    // ---- 1. a fresh home: every program is prepared and decided in the first owned step ----------------------
+    let first = run_load_with(&mut b, &mut gpu, WIDE_PROMPT, WIDE_DECODED, true);
+    let s = first.stats.as_ref().expect("owned stats");
+    assert!(
+        s.first_decline.is_none() && s.first_failure.is_none(),
+        "declined {:?} failed {:?}",
+        s.first_decline,
+        s.first_failure
+    );
+    assert!(first.routes[1..].iter().all(is_owned), "{:?}", first.routes);
+    let (runs, memo, prepares, hits) = first.after[1];
+    assert_eq!(
+        prepares, buckets,
+        "the first owned step prepared one program per bucket"
+    );
+    assert_eq!(
+        (runs + memo, hits),
+        (buckets, 0),
+        "every program decided: {:?}",
+        s.selfcheck
+    );
+    assert!(runs >= 1, "a fresh home checks on the device");
+    assert!(
+        first.after[2..]
+            .iter()
+            .all(|a| (a.0, a.1, a.2) == (runs, memo, prepares)),
+        "no check and no prepare on the request path: {:?}",
+        first.after
+    );
+    assert_eq!(
+        first.after.last().expect("tokens").3,
+        2,
+        "the 128/129 and 192/193 edges are served from the resident programs"
+    );
+    assert_eq!(s.resident as u64, buckets);
+    assert!(s.counters.is_clean(), "{:?}", s.counters);
+    let notes = memos(&home);
+    assert!(
+        !notes.is_empty()
+            && notes
+                .iter()
+                .all(|(_, m)| (m.verdict, m.source) == (Verdict::Clean, VetoSource::SelfCheck)),
+        "{notes:?}"
+    );
+    eprintln!(
+        "resident preload, fresh home: {buckets} programs, {runs} checked on the device, {memo} on a memo; token 1 wall {:.0} ms",
+        first.token_ms[1]
+    );
+
+    // ---- 2. the next load of the same home decides everything from the memo ---------------------------------
+    let second = run_load_with(&mut b, &mut gpu, WIDE_PROMPT, WIDE_DECODED, true);
+    let w = second.stats.as_ref().expect("owned stats");
+    assert_eq!(
+        (w.selfcheck.runs, w.selfcheck.steps, w.selfcheck.memo_clean),
+        (0, 0, buckets),
+        "{:?}",
+        w.selfcheck
+    );
+    assert!(w.first_decline.is_none() && w.first_failure.is_none());
+    assert_eq!(w.counters.prepares, buckets);
+    assert_eq!(
+        second.logits, first.logits,
+        "the memo-admitted load serves the checked load's logits bit for bit"
+    );
+    lab::clear();
+}
+
+/// The load-time owned preparation (`prepare_owned_at_load`, what the daemon runs before it reports `loaded`):
+/// on a fresh home it prepares one program per bucket and decides every one of them (device check or clean
+/// memo), leaves the session fresh, and the requests that follow run their prefill, cross the bucket edges and
+/// serve every token owned (the load's warm token already ran) with no self-check of their own and logits
+/// bit-identical to the lazy path's.
+#[test]
+#[ignore = "needs a card (exact gfx1100 or exact gfx1201) and INKLING2_MQ4"]
+fn g4_load_time_owned_preparation_leaves_no_check_for_the_requests_hw() {
+    const WIDE_PROMPT: usize = 120;
+    const WIDE_DECODED: usize = 100;
+    const WIDE_MAX_SEQ: usize = 8192;
+    let home = isolated_home();
+    let mut gpu = init();
+    let policy = owned_policy(&gpu);
+    assert!(
+        matches!(
+            policy,
+            OwnedDecodePolicy::TryQualifiedGfx1100 | OwnedDecodePolicy::TryQualifiedGfx1201
+        ),
+        "the owned route is not selected on this card/env: {policy:?}"
+    );
+    let mut b = load_with(&mut gpu, WIDE_MAX_SEQ);
+    lab::clear();
+    clear_memos(&home);
+    ensure_decode_arena(&mut gpu, &mut b).expect("decode arena");
+    let buckets = hipfire_arch_inkling2::decode_step::plan_decode_step_buckets(&b, &gpu)
+        .expect("one plan per bucket")
+        .len();
+
+    // The load: warm token, first owned step, every bucket's program and its check, session reset.
+    let resident = prepare_owned_at_load(&mut b, &mut gpu)
+        .expect("the session reset after the preparation")
+        .expect("the preparation applies to this load");
+    assert_eq!(resident, buckets, "one resident program per bucket");
+    let s = owned_stats(&b).expect("owned stats");
+    assert_eq!(
+        s.selfcheck.runs + s.selfcheck.memo_clean,
+        buckets as u64,
+        "every program decided at the load: {:?}",
+        s.selfcheck
+    );
+    assert!(s.selfcheck.runs >= 1, "a fresh home checks on the device");
+    assert!(s.first_decline.is_none() && s.first_failure.is_none());
+    assert_eq!(
+        (b.state.seq_pos, b.gpu_state.as_ref().unwrap().seq_pos),
+        (0, 0),
+        "the first request sees a fresh session"
+    );
+    let checked = s.selfcheck.runs;
+
+    // A request on the prepared load: its prefill may grow the shared scratch (the programs of the older
+    // layout epoch then retire and the buckets re-prepare lazily, their checks decided by the memo).
+    let toks = tokens(WIDE_PROMPT + WIDE_DECODED);
+    forward_prefill_gpu(
+        &mut b,
+        &mut gpu,
+        &toks[..WIDE_PROMPT],
+        0,
+        PrefillLogits::None,
+    )
+    .expect("prefill");
+    let (mut digests, mut routes, mut logits) = (Vec::new(), Vec::new(), Vec::new());
+    for i in 0..WIDE_DECODED {
+        forward_plain_ar_gpu(
+            &mut b,
+            &mut gpu,
+            toks[WIDE_PROMPT + i],
+            WIDE_PROMPT + i,
+            &mut logits,
+        )
+        .expect("decode");
+        digests.push(digest(&logits));
+        routes.push(serve_stats(&b).expect("served").last_route.expect("route"));
+    }
+    let s = owned_stats(&b).expect("owned stats");
+    assert!(
+        routes.iter().all(is_owned),
+        "every token of the request is owned, the warm token ran at the load: {routes:?}"
+    );
+    assert_eq!(
+        s.selfcheck.runs, checked,
+        "no self-check ran on the request path: {:?}",
+        s.selfcheck
+    );
+    assert!(s.first_decline.is_none() && s.first_failure.is_none());
+    assert!(s.counters.is_clean(), "{:?}", s.counters);
+
+    // The same tokens on the lazy path (no eager prepare; the memo decides): bit-identical logits.
+    let lazy = run_load_with(&mut b, &mut gpu, WIDE_PROMPT, WIDE_DECODED, false);
+    assert_eq!(
+        lazy.logits, digests,
+        "the load-time preparation changes no logit"
     );
     lab::clear();
 }
