@@ -267,26 +267,92 @@ pub fn corpus_source_with(
     )
 }
 
+/// The checked node list of corpus program `id` (`railgun-jit-corpus from-cache --program`): the same file
+/// the subcommand embeds, so what is compiled before the spawn is what it requires.
+fn program_list(id: &str) -> Option<&'static str> {
+    macro_rules! list {
+        ($f:literal) => {
+            include_str!(concat!("../../railgun-jitcorpus/programs/", $f, ".jsonl"))
+        };
+    }
+    Some(match id {
+        PROGRAM_F16 => list!("inkling2-owned-decode-f16-gfx1100"),
+        PROGRAM_Q8 => list!("inkling2-owned-decode-q8-gfx1100"),
+        PROGRAM_F16_GFX1151 => list!("inkling2-owned-decode-f16-gfx1151"),
+        PROGRAM_Q8_GFX1151 => list!("inkling2-owned-decode-q8-gfx1151"),
+        PROGRAM_F16_GFX1201 => list!("inkling2-owned-decode-f16-gfx1201"),
+        PROGRAM_Q8_GFX1201 => list!("inkling2-owned-decode-q8-gfx1201"),
+        PROGRAM_F16_FUSED_GFX1100 => list!("inkling2-owned-decode-f16-fused-gfx1100"),
+        PROGRAM_Q8_FUSED_GFX1100 => list!("inkling2-owned-decode-q8-fused-gfx1100"),
+        PROGRAM_F16_FUSED_GFX1201 => list!("inkling2-owned-decode-f16-fused-gfx1201"),
+        PROGRAM_Q8_FUSED_GFX1201 => list!("inkling2-owned-decode-q8-fused-gfx1201"),
+        PROGRAM_F16_GU49 => list!("inkling2-owned-decode-f16-gu49-gfx1100"),
+        PROGRAM_Q8_GU49 => list!("inkling2-owned-decode-q8-gu49-gfx1100"),
+        PROGRAM_F16_GU49_GFX1151 => list!("inkling2-owned-decode-f16-gu49-gfx1151"),
+        PROGRAM_Q8_GU49_GFX1151 => list!("inkling2-owned-decode-q8-gu49-gfx1151"),
+        PROGRAM_F16_GU49_GFX1201 => list!("inkling2-owned-decode-f16-gu49-gfx1201"),
+        PROGRAM_Q8_GU49_GFX1201 => list!("inkling2-owned-decode-q8-gu49-gfx1201"),
+        PROGRAM_F16_FUSED_GU49_GFX1100 => list!("inkling2-owned-decode-f16-fused-gu49-gfx1100"),
+        PROGRAM_Q8_FUSED_GU49_GFX1100 => list!("inkling2-owned-decode-q8-fused-gu49-gfx1100"),
+        PROGRAM_F16_FUSED_GU49_GFX1201 => list!("inkling2-owned-decode-f16-fused-gu49-gfx1201"),
+        PROGRAM_Q8_FUSED_GU49_GFX1201 => list!("inkling2-owned-decode-q8-fused-gu49-gfx1201"),
+        _ => return None,
+    })
+}
+
+/// The distinct `(symbol, module)` kernel nodes of corpus program `id`, first-seen order: every module the
+/// receipt-corpus build requires a hot cache entry for (fill nodes name no module).
+pub fn program_nodes(id: &str) -> Result<Vec<(String, String)>, String> {
+    let list = program_list(id).ok_or_else(|| format!("unknown corpus program `{id}`"))?;
+    let mut nodes: Vec<(String, String)> = Vec::new();
+    for (n, line) in list.lines().enumerate() {
+        let line = line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let v: serde_json::Value =
+            serde_json::from_str(line).map_err(|e| format!("{id} line {}: {e}", n + 1))?;
+        if v.get("kind").and_then(|k| k.as_str()) != Some("kernel") {
+            continue;
+        }
+        let field = |name: &str| {
+            v.get(name)
+                .and_then(|s| s.as_str())
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned)
+                .ok_or_else(|| format!("{id} line {}: kernel node has no {name}", n + 1))
+        };
+        let node = (field("symbol")?, field("module")?);
+        if !nodes.contains(&node) {
+            nodes.push(node);
+        }
+    }
+    Ok(nodes)
+}
+
 /// Make the corpus of `source` exist: a found directory is returned as it is, an absent one is its reason,
-/// and a provisionable one first runs `prepare`, then `railgun-jit-corpus from-cache` for `spec` (blocking,
-/// at most `timeout`; the outcome is recorded per cache fingerprint, so a refusal is not re-run by the next
-/// process). The caller has warmed the hot cache; `prepare` loads what the warm token never does: the
-/// program's copy and fill nodes name railgun's transport modules, which exist in the hot cache only once
-/// something compiled them, and the subcommand refuses a program with any node whose module has no hot cache
-/// entry. A failing `prepare` is the decline reason; nothing is spawned or recorded.
+/// and a provisionable one first runs `prepare` over the program's nodes ([`program_nodes`] of
+/// `spec.program`), then `railgun-jit-corpus from-cache` for `spec` (blocking, at most `timeout`; the outcome
+/// is recorded per cache fingerprint, so a refusal is not re-run by the next process). The subcommand refuses
+/// a program with any node whose module has no hot cache entry, and which modules a warm token compiled
+/// depends on the routes it took (railgun's copy and fill, and any producer another route replaced, are never
+/// in it), so `prepare` compiles and loads every module the program names itself. A failing `prepare` is the
+/// decline reason, naming the module; nothing is spawned or recorded.
 pub fn ensure_corpus_with(
     source: CorpusSource,
     spec: &ProvisionSpec,
     binary: Option<&Path>,
     timeout: std::time::Duration,
-    prepare: &mut dyn FnMut() -> Result<(), String>,
+    prepare: &mut dyn FnMut(&[(String, String)]) -> Result<(), String>,
 ) -> Result<PathBuf, String> {
     match source {
         CorpusSource::Found(dir) => Ok(dir),
         CorpusSource::Absent(why) => Err(why),
         CorpusSource::Provisionable => {
-            prepare().map_err(|e| {
-                format!("no receipt corpus: the railgun transport kernels could not be loaded: {e}")
+            let nodes =
+                program_nodes(&spec.program).map_err(|e| format!("no receipt corpus: {e}"))?;
+            prepare(&nodes).map_err(|e| {
+                format!("no receipt corpus: the program's kernels could not be compiled and loaded: {e}")
             })?;
             eprintln!(
                 "[inkling2-owned] building the local receipt corpus for this install (first load, once): {}",
@@ -307,10 +373,10 @@ pub fn ensure_corpus_with(
     }
 }
 
-/// The first-owned-attempt half of the corpus: after the retained-PM4 warm token has warmed the hot cache and
-/// the owned modules are loaded, build the per-user corpus when none resolves (loading railgun's transport
-/// kernels into the hot cache first). `Err` is the load-sticky decline reason (a failure, timeout or missing
-/// tool): the retained PM4 route serves, never an error.
+/// The first-owned-attempt half of the corpus: when none resolves, compile and load every module of the
+/// load's corpus program and railgun's transport kernels into the hot cache, then build the per-user corpus.
+/// `Err` is the load-sticky decline reason (a failure, timeout or missing tool): the retained PM4 route
+/// serves, never an error.
 pub fn ensure_corpus(gpu: &mut Gpu, kv_f16: bool, gu_qt49: bool) -> Result<PathBuf, String> {
     let arch = owned_arch(gpu)?;
     let ctx = gpu.railgun_provision_context();
@@ -330,9 +396,8 @@ pub fn ensure_corpus(gpu: &mut Gpu, kv_f16: bool, gu_qt49: bool) -> Result<PathB
         &spec,
         binary.as_deref(),
         corpus_provision::TIMEOUT,
-        &mut || {
-            gpu.inkling2_route_row_modules_for_corpus()
-                .map_err(|e| format!("route-row modules: {e:?}"))?;
+        &mut |nodes| {
+            gpu.railgun_corpus_program_modules(nodes)?;
             gpu.railgun_transport_digests().map(|_| ())
         },
     )
@@ -2363,7 +2428,7 @@ mod tests {
                     &self.spec,
                     binary,
                     Duration::from_secs(20),
-                    &mut || Ok(()),
+                    &mut |_| Ok(()),
                 )
             }
         }
@@ -2460,7 +2525,7 @@ mod tests {
                     &rig.spec,
                     Some(&bin),
                     Duration::from_millis(150),
-                    &mut || Ok(()),
+                    &mut |_| Ok(()),
                 )
                 .expect_err("timeout")
             };
@@ -2499,7 +2564,7 @@ mod tests {
                     &rig.spec,
                     Some(&bin),
                     Duration::from_secs(20),
-                    &mut || {
+                    &mut |_| {
                         loaded.set(loaded.get() + 1);
                         load_transport(&hot)
                     },
@@ -2518,7 +2583,7 @@ mod tests {
                     &rig.spec,
                     Some(&bin),
                     Duration::from_secs(20),
-                    &mut || panic!("a found corpus must not load or build anything"),
+                    &mut |_| panic!("a found corpus must not load or build anything"),
                 )
             };
             assert_eq!(again, Ok(dir));
@@ -2546,7 +2611,7 @@ mod tests {
                 &rig.spec,
                 Some(&bin),
                 Duration::from_secs(20),
-                &mut || load_transport(&hot),
+                &mut |_| load_transport(&hot),
             )
             .expect("builds once the modules are loaded");
             assert!(dir.join("index.json").is_file());
@@ -2563,7 +2628,7 @@ mod tests {
                     &rig.spec,
                     Some(&bin),
                     Duration::from_secs(20),
-                    &mut || Err("hipcc failed".into()),
+                    &mut |_| Err("hipcc failed".into()),
                 )
             }
             .expect_err("declined");
@@ -2572,6 +2637,142 @@ mod tests {
             assert_eq!(rig.calls(), "", "nothing may be spawned");
             assert!(!rig.spec.hot_dir.join(corpus_provision::MARKER).exists());
         }
+
+        /// The fresh-cache R9700 bug: the warm token takes whatever producer its route selects (the
+        /// expert-sorted prefill producers replaced the grouped SiTU rotate producer), so the hot cache held
+        /// every module of the Q8 gfx1201 program but `ffn_grouped_activation_rotate_i8_gfx1201`, and the
+        /// build refused it. `prepare` is now handed the program's own node list and compiles every module it
+        /// names, so the build never depends on what another route warmed.
+        #[test]
+        fn every_module_of_the_program_is_compiled_before_the_subcommand_without_a_warm_token() {
+            const MISSING: &str = "ffn_grouped_activation_rotate_i8_gfx1201";
+            let mut rig = Rig::new("program-modules");
+            rig.spec.program = PROGRAM_Q8_GFX1201.into();
+            let nodes = program_nodes(PROGRAM_Q8_GFX1201).expect("program list");
+            let mut modules: Vec<&str> = nodes.iter().map(|(_, m)| m.as_str()).collect();
+            modules.sort_unstable();
+            modules.dedup();
+            assert!(modules.contains(&MISSING), "{modules:?}");
+            // Like the real subcommand: refuse (missing named, nothing published) unless every module the
+            // program names has a hot cache entry.
+            let checks: String = modules
+                .iter()
+                .map(|m| format!("[ -f \"$CACHE/{m}.hsaco\" ] || {{ echo '{{\"status\":\"refused\",\"reason\":\"module {m}: no hot cache entry\",\"missing\":[{{\"module\":\"{m}\"}}]}}'; exit 2; }}\n"))
+                .collect();
+            let bin = rig.script("fc-needs-program", &format!("{checks}{PUBLISH}"));
+            let hot = rig.spec.hot_dir.clone();
+            // What the warm token used to leave behind: every module but the replaced producer.
+            for m in modules.iter().filter(|m| **m != MISSING) {
+                std::fs::write(hot.join(format!("{m}.hsaco")), b"obj").expect("object");
+            }
+            let e = {
+                let _g = spawn_lock();
+                ensure_corpus_with(
+                    CorpusSource::Provisionable,
+                    &rig.spec,
+                    Some(&bin),
+                    Duration::from_secs(20),
+                    &mut |_| Ok(()),
+                )
+            }
+            .expect_err("a prepare that compiles nothing leaves the warm token's gap");
+            assert!(e.contains(MISSING), "{e}");
+            // A fresh cache and no warm token at all: the program's own list is enough.
+            std::fs::remove_dir_all(&hot).expect("clear");
+            std::fs::create_dir_all(&hot).expect("hot dir");
+            let mut seen: Vec<(String, String)> = Vec::new();
+            let dir = {
+                let _g = spawn_lock();
+                ensure_corpus_with(
+                    CorpusSource::Provisionable,
+                    &rig.spec,
+                    Some(&bin),
+                    Duration::from_secs(20),
+                    &mut |nodes| {
+                        seen = nodes.to_vec();
+                        for (_, m) in nodes {
+                            std::fs::write(hot.join(format!("{m}.hsaco")), b"obj")
+                                .map_err(|e| e.to_string())?;
+                        }
+                        Ok(())
+                    },
+                )
+            }
+            .expect("built from a fresh cache");
+            assert_eq!(seen, nodes);
+            assert!(dir.join("index.json").is_file());
+        }
+
+        /// A module no registry entry serves is the decline reason, named; nothing is spawned.
+        #[test]
+        fn an_unresolvable_program_module_is_named_in_the_decline_reason() {
+            let mut rig = Rig::new("unresolved");
+            rig.spec.program = PROGRAM_Q8_GFX1201.into();
+            let bin = rig.script("fc-unused", PUBLISH);
+            let e = {
+                let _g = spawn_lock();
+                ensure_corpus_with(
+                    CorpusSource::Provisionable,
+                    &rig.spec,
+                    Some(&bin),
+                    Duration::from_secs(20),
+                    &mut |nodes| {
+                        let renamed: Vec<(String, String)> = nodes
+                            .iter()
+                            .map(|(s, m)| (s.clone(), format!("{m}_gone")))
+                            .collect();
+                        rdna_compute::railgun_window::corpus_node_entries("gfx1201", "", &renamed)
+                            .map(|_| ())
+                    },
+                )
+            }
+            .expect_err("declined");
+            assert!(
+                e.contains("module inkling2_embed_gone (node inkling2_embed_qt44_rows)"),
+                "{e}"
+            );
+            assert_eq!(rig.calls(), "", "nothing may be spawned");
+        }
+    }
+
+    /// Every node of every owned corpus program resolves to the registry entry `from-cache` keys it by, on
+    /// the program's arch: what `Gpu::railgun_corpus_program_modules` compiles is exactly what the build
+    /// requires, with no dependence on a warm token.
+    #[test]
+    fn every_owned_corpus_program_node_resolves_in_the_corpus_registry() {
+        for (id, arch) in [
+            (PROGRAM_F16, "gfx1100"),
+            (PROGRAM_Q8, "gfx1100"),
+            (PROGRAM_F16_GFX1151, "gfx1151"),
+            (PROGRAM_Q8_GFX1151, "gfx1151"),
+            (PROGRAM_F16_GFX1201, "gfx1201"),
+            (PROGRAM_Q8_GFX1201, "gfx1201"),
+            (PROGRAM_F16_FUSED_GFX1100, "gfx1100"),
+            (PROGRAM_Q8_FUSED_GFX1100, "gfx1100"),
+            (PROGRAM_F16_FUSED_GFX1201, "gfx1201"),
+            (PROGRAM_Q8_FUSED_GFX1201, "gfx1201"),
+            (PROGRAM_F16_GU49, "gfx1100"),
+            (PROGRAM_Q8_GU49, "gfx1100"),
+            (PROGRAM_F16_GU49_GFX1151, "gfx1151"),
+            (PROGRAM_Q8_GU49_GFX1151, "gfx1151"),
+            (PROGRAM_F16_GU49_GFX1201, "gfx1201"),
+            (PROGRAM_Q8_GU49_GFX1201, "gfx1201"),
+            (PROGRAM_F16_FUSED_GU49_GFX1100, "gfx1100"),
+            (PROGRAM_Q8_FUSED_GU49_GFX1100, "gfx1100"),
+            (PROGRAM_F16_FUSED_GU49_GFX1201, "gfx1201"),
+            (PROGRAM_Q8_FUSED_GU49_GFX1201, "gfx1201"),
+        ] {
+            let nodes = program_nodes(id).expect(id);
+            assert!(!nodes.is_empty(), "{id}");
+            let entries = rdna_compute::railgun_window::corpus_node_entries(arch, "", &nodes)
+                .unwrap_or_else(|e| panic!("{id}: {e}"));
+            assert_eq!(entries.len(), nodes.len(), "{id}");
+        }
+        assert!(program_nodes(PROGRAM_Q8_GFX1201)
+            .unwrap()
+            .iter()
+            .any(|(_, m)| m == "ffn_grouped_activation_rotate_i8_gfx1201"));
+        assert!(program_nodes("no-such-program").is_err());
     }
 
     // ------------------------------------------------------------ exact gfx1151 (Halo) target

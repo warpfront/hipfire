@@ -1304,19 +1304,6 @@ impl Gpu {
         self.arch_caps.is_gfx1100() || self.arch_caps.is_gfx1201()
     }
 
-    /// Load the guarded fused route-row module the fused receipt-corpus program names, so the hot cache
-    /// holds it before the corpus build. Split mode (switch unset): a no-op, nothing changes.
-    pub fn inkling2_route_row_modules_for_corpus(&mut self) -> HipResult<()> {
-        if !route_row_fused_selected() {
-            return Ok(());
-        }
-        self.ensure_kernel_public(
-            INKLING2_FUSE_ROW_ROUTE_FUSED_OWN_MODULE,
-            INKLING2_FUSE_ROW_ROUTE_FUSED_OWN_HIP_SRC,
-            INKLING2_FZ_ROUTE_ROW_FUSED_OWN,
-        )
-    }
-
     /// [`Gpu::inkling2_fz_route_row`]'s operands and A8 sidecar through the guarded one-launch
     /// owned kernel ([`INKLING2_FUSE_ROW_ROUTE_FUSED_OWN_HIP_SRC`]). Every output byte is the
     /// incumbent's. Reserves the sidecar exactly as the incumbent does and returns it prepared.

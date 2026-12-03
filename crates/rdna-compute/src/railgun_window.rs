@@ -521,6 +521,28 @@ impl Gpu {
         })
     }
 
+    /// Compile (into the hot cache) and load every module a receipt-corpus program's nodes name, each from
+    /// the registry entry `railgun-jit-corpus from-cache` looks it up by ([`corpus_node_entries`] under
+    /// this compiler's flags), so the hot cache holds the object under the key the subcommand requires
+    /// whatever this process happened to launch before. `nodes` is the program's distinct
+    /// `(symbol, module)` list. Idempotent; refused inside plan mode.
+    pub fn railgun_corpus_program_modules(
+        &mut self,
+        nodes: &[(String, String)],
+    ) -> Result<(), String> {
+        if self.plan_mode_active() {
+            return Err(
+                "receipt-corpus program modules cannot be loaded inside plan mode".to_owned(),
+            );
+        }
+        let entries = corpus_node_entries(&self.arch, &self.compiler.extra_flags, nodes)?;
+        for ((symbol, module), entry) in nodes.iter().zip(&entries) {
+            self.ensure_kernel_public(entry.module, entry.source(), symbol)
+                .map_err(|e| format!("module {module} (node {symbol}): {e}"))?;
+        }
+        Ok(())
+    }
+
     /// The canonical `domain:bus:device.function` PCI address of this `Gpu`'s
     /// HIP device: the identity an owned gfx1100 window matches to its ROCr
     /// agent ([`Self::railgun_lowering_context`]). One `hipDeviceGetPCIBusId`
@@ -1550,6 +1572,32 @@ pub fn local_corpus_dir(hot_dir: &Path, arch: &str) -> PathBuf {
         .unwrap_or(hot_dir)
         .join("railgun-corpus")
         .join(arch)
+}
+
+/// The registry entry of every node of a receipt-corpus program on `arch` (in `nodes` order): the
+/// [`crate::kernel_registry::corpus_entries`] entry named by the node's module and exporting its symbol,
+/// the one `railgun-jit-corpus from-cache` computes the module's hot-cache key from. `Err` names the first
+/// node no entry serves.
+pub fn corpus_node_entries(
+    arch: &str,
+    extra_flags: &str,
+    nodes: &[(String, String)],
+) -> Result<Vec<crate::kernel_registry::KernelEntry>, String> {
+    let all = crate::kernel_registry::corpus_entries(arch, extra_flags)
+        .map_err(|e| format!("receipt-corpus registry of {arch}: {e:?}"))?;
+    nodes
+        .iter()
+        .map(|(symbol, module)| {
+            all.iter()
+                .find(|e| e.module == module && e.symbols.contains(&symbol.as_str()))
+                .cloned()
+                .ok_or_else(|| {
+                    format!(
+                        "module {module} (node {symbol}) has no {arch} receipt-corpus registry entry exporting it"
+                    )
+                })
+        })
+        .collect()
 }
 
 /// What an owner needs to build a receipt corpus from the objects this process
