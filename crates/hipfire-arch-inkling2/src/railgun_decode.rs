@@ -1266,7 +1266,13 @@ pub fn admit(
     // `ExactOrigin` decides first. Only when it refuses is `RedlineParity` evaluated (the env reads the
     // class, the device join, Redline's state, the veto memo and the observed placement itself).
     let (g4_plan, attach) = match attach {
-        Ok(a) => (g4_plan, a),
+        Ok(a) => {
+            eprintln!(
+                "[inkling2] owned G4 attach: authority={}",
+                a.authority.name()
+            );
+            (g4_plan, a)
+        }
         Err(origin) => match env.plan_g4_parity(program, &backing) {
             Ok((parity_plan, Ok(a))) => {
                 eprintln!(

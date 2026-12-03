@@ -19,7 +19,7 @@
 //!
 //! ```sh
 //! HIPFIRE_REPLAY_BACKEND=redline HIPFIRE_REPLAY_TRANSPORT=pm4 INKLING2_MQ4=... INKLING2_KV=q8 \
-//!   HIPFIRE_LAB_INKLING2_OWNED_GFX1201=1 B3_CAP=4100 B3_PROC=1 B3_OUT=b3-split-c4100-p1.json \
+//!   B3_CAP=4100 B3_PROC=1 B3_OUT=b3-split-c4100-p1.json \
 //!   cargo test --release -p hipfire-arch-inkling2 --features lab --test b3_inventory_hw -- \
 //!   --ignored --nocapture --test-threads=1 --exact b3_inventory_capture
 //! ```
@@ -76,9 +76,10 @@ fn init() -> Gpu {
         pm4_dev_opt_in(&gpu),
         "needs HIPFIRE_REPLAY_BACKEND=redline HIPFIRE_REPLAY_TRANSPORT=pm4 (the PM4 serve route)"
     );
-    assert!(
-        hipfire_arch_inkling2::decode_serve::lab_owned_gfx1201_requested(),
-        "needs HIPFIRE_LAB_INKLING2_OWNED_GFX1201=1"
+    assert_eq!(
+        hipfire_arch_inkling2::decode_serve::owned_default_policy(&gpu.arch_caps),
+        OwnedDecodePolicy::TryQualifiedGfx1201,
+        "the owned default is killed (HIPFIRE_INKLING2_OWNED_DECODE=0)"
     );
     owned_registry_prelude(&gpu).expect("owned prelude");
     gpu

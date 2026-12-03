@@ -3,8 +3,8 @@
 // hipfire — see LICENSE and NOTICE in the project root.
 
 //! G4-PORTABLE-VERDICT T4, the veto authority of the owned decode program: the K-step bitwise self-check
-//! (`owned_selfcheck`) on the real route, end to end on a card (exact gfx1100, or exact gfx1201 with
-//! `HIPFIRE_LAB_INKLING2_OWNED_GFX1201=1`).
+//! (`owned_selfcheck`) on the real route, end to end on a card (exact gfx1100 or exact gfx1201; the product
+//! default, `HIPFIRE_INKLING2_OWNED_DECODE` not `0`).
 //!
 //! `g4_selfcheck_veto_clean_and_warm_hw` proves, on one loaded model with an isolated `HIPFIRE_HOME`:
 //!
@@ -33,7 +33,7 @@
 //! HIPFIRE_HOME=<isolated dir> INKLING2_MQ4=.../inkling2-mini-xts-c.hfq \
 //!   cargo test --release -p hipfire-arch-inkling2 --features lab --test g4_selfcheck_hw -- \
 //!   --ignored --nocapture --test-threads=1 --exact g4_selfcheck_veto_clean_and_warm_hw
-//! # R9700: add HIPFIRE_LAB_INKLING2_OWNED_GFX1201=1.  Q8 KV: add INKLING2_SELFCHECK_KV=q8.
+//! # R9700: the same command on exact gfx1201.  Q8 KV: add INKLING2_SELFCHECK_KV=q8.
 //! # kill switch: HIPFIRE_INKLING2_OWNED_DECODE=0 ... --exact g4_selfcheck_kill_switch_hw
 //! ```
 #![cfg(feature = "lab")]
@@ -201,7 +201,7 @@ fn is_owned(r: &ServeRoute) -> bool {
 }
 
 #[test]
-#[ignore = "needs a card (exact gfx1100, or gfx1201 with HIPFIRE_LAB_INKLING2_OWNED_GFX1201=1) and INKLING2_MQ4"]
+#[ignore = "needs a card (exact gfx1100 or exact gfx1201) and INKLING2_MQ4"]
 fn g4_selfcheck_veto_clean_and_warm_hw() {
     let home = isolated_home();
     let mut gpu = init();

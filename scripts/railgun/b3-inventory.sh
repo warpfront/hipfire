@@ -95,7 +95,7 @@ capture() {
         s=$(date +%s)
         env HOME="$h" HIPFIRE_HOME="$h" HIPFIRE_KERNEL_CACHE="$h/kc" \
           HIPFIRE_REPLAY_BACKEND=redline HIPFIRE_REPLAY_TRANSPORT=pm4 \
-          HIPFIRE_LAB_INKLING2_OWNED_GFX1201=1 HIPFIRE_LAB_INKLING2_ROUTE_ROW_FUSED=$fu \
+          HIPFIRE_LAB_INKLING2_ROUTE_ROW_FUSED=$fu \
           INKLING2_MQ4="$ART" INKLING2_KV=q8 B3_CAP="$cap" B3_PROC="$p" B3_HEAD="$HEAD" \
           B3_OUT="$OUT/b3-$tag.json" B3_DETAIL="${B3_DETAIL:-0}" ${B3_EXTRA_ENV:-} \
           "$BIN" --ignored --nocapture --test-threads=1 --exact b3_inventory_capture \

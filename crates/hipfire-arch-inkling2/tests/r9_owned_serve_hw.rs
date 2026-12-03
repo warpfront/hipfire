@@ -2,8 +2,8 @@
 // Copyright (c) 2026 Kaden Schutt
 // hipfire — see LICENSE and NOTICE in the project root.
 
-//! R9 W10 hardware smoke (exact gfx1201, lab): the R9700 owned route's host integration. The lab opt-in
-//! (`OwnedDecodePolicy::TryQualifiedGfx1201`, process spelling `HIPFIRE_LAB_INKLING2_OWNED_GFX1201=1`) selects the
+//! R9 W10 hardware smoke (exact gfx1201, lab): the R9700 owned route's host integration. The default policy
+//! (`OwnedDecodePolicy::TryQualifiedGfx1201`, on unless `HIPFIRE_INKLING2_OWNED_DECODE=0`) selects the
 //! owned whole-step program inside `DecodeServe::step`'s PM4-eligible branch: the first token of the load is the
 //! incumbent's eager warm token (R's), every later token is one G4-attached IB through the owned queue. The tests
 //! run `N` tokens across the 128/129 bucket edge on one load and require, per KV codec:
@@ -22,7 +22,7 @@
 //!
 //! ```sh
 //! HIPFIRE_REPLAY_BACKEND=redline HIPFIRE_REPLAY_TRANSPORT=pm4 INKLING2_MQ4=... INKLING2_KV=f16|q8 \
-//!   HIPFIRE_LAB_INKLING2_OWNED_GFX1201=1 HIPFIRE_LAB_INKLING2_OWNED_LEDGER=1 \
+//!   HIPFIRE_LAB_INKLING2_OWNED_LEDGER=1 \
 //!   cargo test --release -p hipfire-arch-inkling2 --features lab --test r9_owned_serve_hw -- \
 //!   --ignored --nocapture --test-threads=1 --exact r9_owned_serve_smoke
 //! ```
@@ -101,8 +101,8 @@ fn cap() -> usize {
         .unwrap_or(2053)
 }
 
-/// The process gate shared by the tests: exact gfx1201, the PM4 serve route, the lab opt-in, the product
-/// default not killed. The registry records from before the first model allocation (the carrier does the same).
+/// The process gate shared by the tests: exact gfx1201, the PM4 serve route, the product default not killed
+/// (`HIPFIRE_INKLING2_OWNED_DECODE` unset or `1`). The registry records from before the first model allocation (the carrier does the same).
 fn init() -> Gpu {
     assert!(
         std::env::var("HIPFIRE_GRAPH").is_err() && std::env::var("HIPFIRE_AR_GRAPH").is_err(),
@@ -114,14 +114,10 @@ fn init() -> Gpu {
         pm4_dev_opt_in(&gpu),
         "needs HIPFIRE_REPLAY_BACKEND=redline HIPFIRE_REPLAY_TRANSPORT=pm4 (the PM4 serve route)"
     );
-    assert!(
-        hipfire_arch_inkling2::decode_serve::lab_owned_gfx1201_requested(),
-        "needs HIPFIRE_LAB_INKLING2_OWNED_GFX1201=1"
-    );
     assert_eq!(
         hipfire_arch_inkling2::decode_serve::owned_default_policy(&gpu.arch_caps),
         OwnedDecodePolicy::TryQualifiedGfx1201,
-        "the opt-in selects the gfx1201 policy"
+        "the default selects the gfx1201 policy (kill switch HIPFIRE_INKLING2_OWNED_DECODE unset)"
     );
     owned_registry_prelude(&gpu).expect("owned prelude");
     gpu

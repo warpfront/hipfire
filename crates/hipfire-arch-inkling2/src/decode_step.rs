@@ -1025,7 +1025,6 @@ fn check_visit_cap(gs: &Inkling2GpuState, v: usize, pos: usize) -> Result<(), St
 
 /// The host-state half of [`plan_decode_step_with`]: `Some(why)` when a visit cursor or a pre-block position
 /// tag disagrees with `pos` (a state a reset repairs, not an input error). The same checks the plan makes.
-#[cfg(feature = "lab")]
 pub(crate) fn visit_state_inconsistency(bundle: &Inkling2Bundle, pos: usize) -> Option<String> {
     let gs = bundle.gpu_state.as_ref()?;
     let arena = gs.decode_arena.as_ref()?;

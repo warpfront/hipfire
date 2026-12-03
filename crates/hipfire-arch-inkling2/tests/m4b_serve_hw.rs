@@ -5,8 +5,8 @@
 //! M4b slice 4 hardware proofs (exact gfx1100, exact gfx1151 or exact gfx1201, lab): STATUS gate 7 (fail-closed
 //! refusal, Redline purity) and the per-load counters of gate 6. One cell per process (`--exact`), driven by
 //! `S4_NEG` / `S4_POLICY`. The card is told apart at runtime (`gpu.arch_caps.is_gfx1151()` / `is_gfx1201()`); every
-//! gfx1100 path is unchanged, and exact gfx1201 (the R9700 owned route under the lab opt-in
-//! `HIPFIRE_LAB_INKLING2_OWNED_GFX1201=1`, with the PM4 opt-in) takes the gfx1100 paths with its own policy.
+//! gfx1100 path is unchanged, and exact gfx1201 (the R9700 owned route under the product default
+//! `HIPFIRE_INKLING2_OWNED_DECODE` not `0`, with the PM4 opt-in) takes the gfx1100 paths with its own policy.
 //!
 //! * `m4b_s4_negative` (`S4_NEG=<kind>`): a refusal cell. Every kind routes the WHOLE token to the incumbent
 //!   route before any owned stage: the owned counters show no owned step, no submit, no failure, health stays

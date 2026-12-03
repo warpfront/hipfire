@@ -91,17 +91,9 @@ fn init_gpu_pm4() -> Gpu {
     gpu
 }
 
-/// The lab exact-gfx1201 policy (the variant exists only in a lab build).
-fn is_gfx1201_lab_policy(p: &hipfire_arch_inkling2::OwnedDecodePolicy) -> bool {
-    #[cfg(feature = "lab")]
-    {
-        *p == hipfire_arch_inkling2::OwnedDecodePolicy::TryQualifiedGfx1201
-    }
-    #[cfg(not(feature = "lab"))]
-    {
-        let _ = p;
-        false
-    }
+/// The exact-gfx1201 policy (the product default on that card).
+fn is_gfx1201_policy(p: &hipfire_arch_inkling2::OwnedDecodePolicy) -> bool {
+    *p == hipfire_arch_inkling2::OwnedDecodePolicy::TryQualifiedGfx1201
 }
 
 fn init_gpu_any() -> Gpu {
@@ -114,17 +106,17 @@ fn init_gpu_any() -> Gpu {
     }
     let gpu = Gpu::init().expect("gpu");
     // The owned decode default's registry records from before the first model allocation (the carrier does the
-    // same at load); whether the product default is the owned program on this card decides `owned_on`. The lab
-    // exact-gfx1201 opt-in (`HIPFIRE_LAB_INKLING2_OWNED_GFX1201=1`) is the same PM4-eligible owned route.
+    // same at load); whether the product default is the owned program on this card decides `owned_on`. Exact
+    // gfx1201 is the same PM4-eligible owned route as exact gfx1100.
     hipfire_arch_inkling2::decode_serve::owned_registry_prelude(&gpu).expect("owned prelude");
     let policy = hipfire_arch_inkling2::decode_serve::owned_default_policy(&gpu.arch_caps);
     OWNED_ON.store(
         policy == hipfire_arch_inkling2::OwnedDecodePolicy::TryQualifiedGfx1100
-            || is_gfx1201_lab_policy(&policy),
+            || is_gfx1201_policy(&policy),
         std::sync::atomic::Ordering::SeqCst,
     );
     R9_HOOK.store(
-        is_gfx1201_lab_policy(&policy),
+        is_gfx1201_policy(&policy),
         std::sync::atomic::Ordering::SeqCst,
     );
     assert!(

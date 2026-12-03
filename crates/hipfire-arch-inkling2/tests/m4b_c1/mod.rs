@@ -66,7 +66,7 @@
 //!
 //! # Exact gfx1201 (R9700, lab)
 //!
-//! The cell runs on exact gfx1201 under the lab opt-in `HIPFIRE_LAB_INKLING2_OWNED_GFX1201=1` and the PM4 opt-in
+//! The cell runs on exact gfx1201 under the product default (`HIPFIRE_INKLING2_OWNED_DECODE` not `0`) and the PM4 opt-in
 //! (`HIPFIRE_REPLAY_BACKEND=redline HIPFIRE_REPLAY_TRANSPORT=pm4`); every gfx1100 behaviour above is unchanged:
 //!
 //! * R is the retained PM4 tape of the load (the gfx1100 arm), O is the owned program under
@@ -299,11 +299,12 @@ fn gpu_for_c1() -> Gpu {
         return gpu;
     }
     if gpu.arch_caps.is_gfx1201() {
-        // Exact gfx1201 (R9): the lab owned route is the PM4-eligible branch of the serving step, so the cell
-        // needs the lab opt-in on top of the PM4 opt-in (the policy it installs is refused without it).
-        assert!(
-            hipfire_arch_inkling2::decode_serve::lab_owned_gfx1201_requested(),
-            "the gfx1201 cell needs HIPFIRE_LAB_INKLING2_OWNED_GFX1201=1"
+        // Exact gfx1201 (R9): the owned route is the PM4-eligible branch of the serving step under the product
+        // default, so the cell needs the kill switch off (the policy it installs is refused with it).
+        assert_eq!(
+            hipfire_arch_inkling2::decode_serve::owned_default_policy(&gpu.arch_caps),
+            OwnedDecodePolicy::TryQualifiedGfx1201,
+            "the gfx1201 cell needs HIPFIRE_INKLING2_OWNED_DECODE unset"
         );
     }
     assert!(
