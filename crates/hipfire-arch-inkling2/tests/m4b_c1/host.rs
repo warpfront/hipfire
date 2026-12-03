@@ -18,7 +18,8 @@ use hipfire_arch_inkling2::arch_model::Inkling2Bundle;
 use hipfire_arch_inkling2::decode_step::{plan_decode_step_with, DecodeStepKey};
 use hipfire_arch_inkling2::gpu::DecodeHealth;
 use hipfire_arch_inkling2::owned_program::{
-    approved_census, approved_census_on, build_program, census_of, census_of_for, Authored,
+    approved_census, approved_census_on, approved_census_route, build_program, census_of,
+    census_of_for, Authored,
 };
 use hipfire_arch_inkling2::owned_route::{BucketKey, HostPrepared, OwnedHost};
 use hipfire_arch_inkling2::railgun_decode::{
@@ -27,7 +28,7 @@ use hipfire_arch_inkling2::railgun_decode::{
 };
 use railgun::kernel::{Arg, KernelProgram};
 use railgun::sealed_table::SealedTableRegistry;
-use rdna_compute::owned_subst::{is_halo_owned_object, OwnedArch, OwnedTables};
+use rdna_compute::owned_subst::{is_halo_owned_object, OwnedArch, OwnedTables, RouteRowMode};
 use rdna_compute::{Gpu, GpuTensor};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
@@ -42,6 +43,8 @@ pub const HILO_DOWN_SYMBOL: &str = "inkling2_hilo_down_pm_gfx1100";
 /// The same node family on exact gfx1151: the by-value flattened hilo down + dyn-tap object (the gfx1100 symbol
 /// above is the PM twin); the grid triples are the same (8 / 24 / 24).
 pub const HALO_HILO_DOWN_SYMBOL: &str = "inkling2_gemm_hilo_f32_r1_flat_gfx11";
+/// The same node family on exact gfx1201 (R9): the flat hi/lo r1 object (48 sinks + 56 down, one symbol).
+pub const R9_HILO_SYMBOL: &str = "inkling2_gemm_hilo_f32_r1_flat_gfx12";
 
 /// Build (collect, author, seal, witness) the program of the step at `pos` (the cursor must be `pos`).
 pub fn build(
@@ -86,9 +89,16 @@ pub fn census_key(
         panic!("census: the owned program of the step at {pos} did not build: {e}")
     });
     assert!(&k == key, "census: the key moved while building");
-    if OwnedArch::from_name(&authored.program.arch) == Some(OwnedArch::Gfx1151) {
-        census_key_halo(book, authored, pos, key);
-        return;
+    match OwnedArch::from_name(&authored.program.arch) {
+        Some(OwnedArch::Gfx1151) => {
+            census_key_halo(book, authored, pos, key);
+            return;
+        }
+        Some(OwnedArch::Gfx1201) => {
+            census_key_r9(book, authored, pos, key, t.route_row_mode());
+            return;
+        }
+        _ => {}
     }
     let kv_f16 = key.recipe.kv_f16;
     let nodes = &authored.program.nodes;
@@ -256,6 +266,128 @@ fn census_key_halo(book: &mut Book, authored: Authored, pos: usize, key: &Decode
     if !ok {
         book.problems
             .push(format!("halo census at {pos}: {}", why.join("; ")));
+    }
+    book.censused.insert(key.clone());
+    book.graveyard.push(authored);
+}
+
+/// The corpus index of `M4BC1_CORPUS` (`<dir>/index.json`): `(problem, artifact_sha256 of every record, sha256 of
+/// the index file)`.
+fn corpus_index() -> (Option<String>, BTreeSet<String>, Option<String>) {
+    let mut shas = BTreeSet::new();
+    let dir = match std::env::var("M4BC1_CORPUS") {
+        Ok(d) => d,
+        Err(_) => return (Some("M4BC1_CORPUS is not set".into()), shas, None),
+    };
+    let bytes = match std::fs::read(std::path::Path::new(&dir).join("index.json")) {
+        Ok(b) => b,
+        Err(e) => return (Some(format!("corpus index unreadable: {e}")), shas, None),
+    };
+    let digest = Some(sha256_hex(&bytes));
+    match serde_json::from_slice::<Value>(&bytes) {
+        Err(e) => (Some(format!("corpus index is not JSON: {e}")), shas, digest),
+        Ok(v) => match v.get("records").and_then(Value::as_array) {
+            None => (
+                Some("corpus index has no `records` array".into()),
+                shas,
+                digest,
+            ),
+            Some(rs) => {
+                for r in rs {
+                    if let Some(s) = r.get("artifact_sha256").and_then(Value::as_str) {
+                        shas.insert(s.to_string());
+                    }
+                }
+                (None, shas, digest)
+            }
+        },
+    }
+}
+
+/// The census gate (coverage / certificate) of the exact-gfx1201 program (R9): the CLOSED R9700 body of the
+/// registered route-row mode (F16 1,024 / Q8 1,120 nodes split, 976 / 1,072 fused: the approved census of the
+/// closure), the 192 discharged sealed-table conditionals (situ 48, route 48, experts M1 gu + down 96), and every
+/// node's exact artifact certified by the receipt corpus (a `kref` on every node whose `artifact_sha256` is
+/// listed in the corpus index, or a pinned PM mix twin digest). Violations go to `book.problems` (never a panic).
+fn census_key_r9(
+    book: &mut Book,
+    authored: Authored,
+    pos: usize,
+    key: &DecodeStepKey,
+    mode: RouteRowMode,
+) {
+    let arch = OwnedArch::Gfx1201;
+    let kv_f16 = key.recipe.kv_f16;
+    let nodes = &authored.program.nodes;
+    let symbols: Vec<&str> = nodes.iter().map(|n| n.symbol.as_str()).collect();
+    let census = census_of_for(arch, symbols.iter().copied());
+    let approved = approved_census_route(arch, kv_f16, mode);
+    let want_nodes: usize = approved.values().sum();
+    let hilo = nodes.iter().filter(|n| n.symbol == R9_HILO_SYMBOL).count();
+    let discharged = authored.discharged.len();
+    let (index_problem, index_shas, index_digest) = corpus_index();
+    let mut no_kref = 0usize;
+    let mut in_index = 0usize;
+    let mut pinned_twin = 0usize;
+    let mut pairs: BTreeSet<(String, String)> = BTreeSet::new();
+    for n in nodes {
+        match &n.kref {
+            None => no_kref += 1,
+            Some(k) => {
+                pairs.insert((n.symbol.clone(), k.artifact_sha256.clone()));
+                if index_shas.contains(&k.artifact_sha256) {
+                    in_index += 1;
+                } else if arch.is_owned_object("", Some(k.artifact_sha256.as_str())) {
+                    pinned_twin += 1;
+                }
+            }
+        }
+    }
+    let mut why: Vec<String> = Vec::new();
+    if census != approved {
+        why.push("census differs from the approved R9 census".into());
+    }
+    if hilo != 104 {
+        why.push(format!(
+            "flat hi/lo r1 nodes {hilo} (want 104: 48 sink + 56 down)"
+        ));
+    }
+    if nodes.len() != want_nodes {
+        why.push(format!("nodes {} (want {want_nodes})", nodes.len()));
+    }
+    if discharged != 192 {
+        why.push(format!("discharged conditionals {discharged} (want 192)"));
+    }
+    if no_kref != 0 {
+        why.push(format!("{no_kref} node(s) without a kernel reference"));
+    }
+    if let Some(e) = &index_problem {
+        why.push(e.clone());
+    } else if in_index + pinned_twin != nodes.len() - no_kref {
+        why.push(format!(
+            "{} node artifact(s) neither listed in the corpus index nor a pinned mix twin digest",
+            nodes.len() - no_kref - in_index - pinned_twin
+        ));
+    }
+    let ok = why.is_empty();
+    book.census.push(json!({
+        "arch": "gfx1201", "pos": pos, "bucket": [key.bucket.lo, key.bucket.hi],
+        "route_row": format!("{mode:?}"),
+        "nodes": nodes.len(), "nodes_expected": want_nodes,
+        "census_equals_approved": census == approved,
+        "hilo_flat_r1_nodes": hilo,
+        "discharged_conditionals": discharged,
+        "nodes_without_kref": no_kref,
+        "distinct_symbol_artifact_pairs": pairs.len(),
+        "nodes_artifact_in_corpus_index": in_index,
+        "nodes_artifact_pinned_mix_twin": pinned_twin,
+        "corpus_index_records": index_shas.len(),
+        "corpus_index_sha256": index_digest,
+        "ok": ok,
+    }));
+    if !ok {
+        book.problems
+            .push(format!("r9 census at {pos}: {}", why.join("; ")));
     }
     book.censused.insert(key.clone());
     book.graveyard.push(authored);

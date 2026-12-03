@@ -101,11 +101,20 @@ fn init_gpu_any() -> Gpu {
     }
     let gpu = Gpu::init().expect("gpu");
     // The owned decode default's registry records from before the first model allocation (the carrier does the
-    // same at load); whether the product default is the owned program on this card decides `owned_on`.
+    // same at load); whether the product default is the owned program on this card decides `owned_on`. The lab
+    // exact-gfx1201 opt-in (`HIPFIRE_LAB_INKLING2_OWNED_GFX1201=1`) is the same PM4-eligible owned route.
     hipfire_arch_inkling2::decode_serve::owned_registry_prelude(&gpu).expect("owned prelude");
     OWNED_ON.store(
+        matches!(
+            hipfire_arch_inkling2::decode_serve::owned_default_policy(&gpu.arch_caps),
+            hipfire_arch_inkling2::OwnedDecodePolicy::TryQualifiedGfx1100
+                | hipfire_arch_inkling2::OwnedDecodePolicy::TryQualifiedGfx1201
+        ),
+        std::sync::atomic::Ordering::SeqCst,
+    );
+    R9_HOOK.store(
         hipfire_arch_inkling2::decode_serve::owned_default_policy(&gpu.arch_caps)
-            == hipfire_arch_inkling2::OwnedDecodePolicy::TryQualifiedGfx1100,
+            == hipfire_arch_inkling2::OwnedDecodePolicy::TryQualifiedGfx1201,
         std::sync::atomic::Ordering::SeqCst,
     );
     assert!(
@@ -275,6 +284,16 @@ fn owned_on() -> bool {
 /// Set by `init_gpu_any` from the card's default owned policy.
 static OWNED_ON: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
+/// Set by `init_gpu_any`: the owned route of this process is the lab exact-gfx1201 hook. Unlike the exact-gfx1100
+/// default it carries the Halo hook's decline discipline: a step plan that fails (past the cap, a corrupted visit
+/// state) is counted (`plan_declines`, `fallback_tokens`), a stale visit cursor or tag latches the session
+/// (`sticky_hits`) until a reset, and the token runs on the incumbent PM4 route.
+static R9_HOOK: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+fn r9_hook() -> bool {
+    R9_HOOK.load(std::sync::atomic::Ordering::SeqCst)
+}
+
 /// The Halo lab opt-in (`HIPFIRE_LAB_INKLING2_OWNED_HALO=1`, a lab build): every load of the process is on
 /// the Halo owned program when it runs unpinned on exact gfx1151.
 fn halo_owned_on() -> bool {
@@ -371,9 +390,10 @@ fn assert_owned_clean(b: &Inkling2Bundle, what: &str) -> Oc {
     o
 }
 
-/// The Halo variant of [`assert_owned_clean`]: the refused inputs of the rig (past the cap, out of order) are
-/// plan declines the hook counts and sends to the incumbent, so the cell is clean when every fallback token is
-/// one of them (`fallback == plan_declines`), nothing is sticky, and the owned counters agree.
+/// The Halo variant of [`assert_owned_clean`] (also the lab exact-gfx1201 hook's: it carries the same decline
+/// discipline): the refused inputs of the rig (past the cap, out of order) are plan declines the hook counts and
+/// sends to the incumbent, so the cell is clean when every fallback token is one of them
+/// (`fallback == plan_declines`), nothing is sticky, and the owned counters agree.
 fn assert_halo_ledger(b: &Inkling2Bundle, what: &str) -> Oc {
     let o = owned_ctr(b);
     assert_eq!(
@@ -801,7 +821,7 @@ fn run_matrix_rig(
         let last = max_seq.min(8192) - 1;
         if s.1 == last {
             refusals(&mut b, &mut gpu, s.1);
-            if rig.halo {
+            if rig.halo || (pm4 && r9_hook()) {
                 // The out-of-order refusal is a stale-cursor plan error: it latches the owned route's session
                 // decline (the product's contract). A session reset lifts it; the ledger below then sees only
                 // the counted plan declines of the refused inputs.
@@ -815,6 +835,18 @@ fn run_matrix_rig(
         assert_eq!(o.owned as usize, rig.replays);
         assert_eq!(o.prepares as usize, rig.captured);
         assert_eq!(halo_warm_steps(&b) as usize, rig.halo_warm.len());
+        bad_state_halo(&mut b, &mut gpu, &toks);
+    } else if pm4 && r9_hook() {
+        // The lab exact-gfx1201 hook: the owned program was the executor (R replayed / recorded nothing so far),
+        // and the deciding ledger comes first, as on Halo: the corrupted-state cells below add declined tokens
+        // (counted plan declines and sticky hits) and run those tokens on R on purpose.
+        let st = serve_stats(&b).unwrap();
+        assert_eq!(st.counts.pm4_replays + st.counts.pm4_record_steps, 0);
+        assert_eq!(st.pm4.recordings, 0);
+        assert_eq!(st.counts.graph_replays + st.counts.graph_arm_steps, 0);
+        let o = assert_halo_ledger(&b, name);
+        assert_eq!(o.owned as usize, rig.replays);
+        assert_eq!(o.prepares as usize, rig.captured);
         bad_state_halo(&mut b, &mut gpu, &toks);
     } else {
         bad_state_refusals(&mut b, &mut gpu, &toks);
@@ -842,12 +874,15 @@ fn run_matrix_rig(
         assert_eq!(st.counts.graph_replays + st.counts.graph_arm_steps, 0);
         assert!(release_decode_graph(&mut b, &mut gpu));
     } else if pm4 && owned_on() {
-        // The owned program was the executor: R replayed / recorded nothing; the ledger is clean.
-        assert_eq!(st.counts.pm4_replays + st.counts.pm4_record_steps, 0);
-        assert_eq!(st.pm4.recordings, 0);
-        let o = assert_owned_clean(&b, name);
-        assert_eq!(o.owned as usize, rig.replays);
-        assert_eq!(o.prepares as usize, rig.captured);
+        if !r9_hook() {
+            // The owned program was the executor: R replayed / recorded nothing; the ledger is clean. (The
+            // gfx1201 hook's ledger and R's idleness were asserted before its corrupted-state cells.)
+            assert_eq!(st.counts.pm4_replays + st.counts.pm4_record_steps, 0);
+            assert_eq!(st.pm4.recordings, 0);
+            let o = assert_owned_clean(&b, name);
+            assert_eq!(o.owned as usize, rig.replays);
+            assert_eq!(o.prepares as usize, rig.captured);
+        }
         assert_eq!(st.counts.graph_replays + st.counts.graph_arm_steps, 0);
         assert!(st.pm4_sticky.is_none() && !st.pm4_quarantined);
         assert!(release_decode_graph(&mut b, &mut gpu));
@@ -997,7 +1032,17 @@ fn bad_state_halo(b: &mut Inkling2Bundle, gpu: &mut Gpu, toks: &[u32]) {
         reset(b, gpu);
         prefill(b, gpu, &toks[..40]);
         corrupt(b);
-        let eager_ok = served(b, gpu, toks[40], 40, false).is_ok();
+        let eager_ok = if r9_hook() {
+            // The incumbent of the gfx1201 route is R (the retained PM4 route): the owned route must accept or
+            // refuse a corrupted state exactly as R does. R is the lab per-call route selector (the policy is
+            // immutable per load; the selector sends the one token to R and counts nothing).
+            hipfire_arch_inkling2::decode_serve::set_lab_route_to_r(b, true).expect("route to R");
+            let ok = served(b, gpu, toks[40], 40, true).is_ok();
+            hipfire_arch_inkling2::decode_serve::set_lab_route_to_r(b, false).expect("route to O");
+            ok
+        } else {
+            served(b, gpu, toks[40], 40, false).is_ok()
+        };
         assert_eq!(
             owned_ok, eager_ok,
             "kind {kind}: the owned route must accept or refuse a corrupted state exactly as the incumbent eager route"

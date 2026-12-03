@@ -2,9 +2,11 @@
 // Copyright (c) 2026 Kaden Schutt
 // hipfire — see LICENSE and NOTICE in the project root.
 
-//! M4b slice 4 hardware proofs (exact gfx1100 or exact gfx1151, lab): STATUS gate 7 (fail-closed refusal, Redline
-//! purity) and the per-load counters of gate 6. One cell per process (`--exact`), driven by `S4_NEG` / `S4_POLICY`.
-//! The card is told apart at runtime (`gpu.arch_caps.is_gfx1151()`); every gfx1100 path is unchanged.
+//! M4b slice 4 hardware proofs (exact gfx1100, exact gfx1151 or exact gfx1201, lab): STATUS gate 7 (fail-closed
+//! refusal, Redline purity) and the per-load counters of gate 6. One cell per process (`--exact`), driven by
+//! `S4_NEG` / `S4_POLICY`. The card is told apart at runtime (`gpu.arch_caps.is_gfx1151()` / `is_gfx1201()`); every
+//! gfx1100 path is unchanged, and exact gfx1201 (the R9700 owned route under the lab opt-in
+//! `HIPFIRE_LAB_INKLING2_OWNED_GFX1201=1`, with the PM4 opt-in) takes the gfx1100 paths with its own policy.
 //!
 //! * `m4b_s4_negative` (`S4_NEG=<kind>`): a refusal cell. Every kind routes the WHOLE token to the incumbent
 //!   route before any owned stage: the owned counters show no owned step, no submit, no failure, health stays
@@ -156,11 +158,14 @@ fn setup_ex(
     }
     let max_seq = cap();
     let mut b = load_kv(&mut gpu, max_seq, codec());
-    // The owned route is the gfx1100 default: the off arm installs the incumbent policy explicitly.
+    // The owned route is the gfx1100 default (the lab opt-in on exact gfx1201): the off arm installs the
+    // incumbent policy explicitly.
     let policy = if !policy_on {
         OwnedDecodePolicy::Incumbent
     } else if halo {
         OwnedDecodePolicy::TryQualifiedGfx1151
+    } else if gpu.arch_caps.is_gfx1201() {
+        OwnedDecodePolicy::TryQualifiedGfx1201
     } else {
         OwnedDecodePolicy::TryQualifiedGfx1100
     };
@@ -367,8 +372,13 @@ fn m4b_s4_negative() {
             panic!("S4_NEG {kind}: G4 only: not applicable on Halo")
         }
         "arch" => {
-            // On Halo the forced name must differ from the program's arch (gfx1151).
-            let forced = if halo { "gfx1100" } else { "gfx1201" };
+            // The forced name must differ from the program's arch (gfx1151, gfx1201): gfx1100 on both lab
+            // cards, gfx1201 on gfx1100.
+            let forced = if halo || gpu.arch_caps.is_gfx1201() {
+                "gfx1100"
+            } else {
+                "gfx1201"
+            };
             lab::set_admit_fault(Some(AdmitFault::Arch(forced.into())));
             want_load(1, "NotQualifiedDevice")
         }

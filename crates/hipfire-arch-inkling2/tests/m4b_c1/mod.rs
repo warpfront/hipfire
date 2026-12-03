@@ -63,6 +63,21 @@
 //!   are gfx1100-only (the Halo decline cells are the gate-5 negative cells of `m4b_serve_hw`).
 //! * `HIPFIRE_REPLAY_BACKEND`, `HIPFIRE_GRAPH` and `HIPFIRE_AR_GRAPH` must be unset; `M4BC1_CORPUS` names the
 //!   Halo receipt corpus; `prime` is a no-op.
+//!
+//! # Exact gfx1201 (R9700, lab)
+//!
+//! The cell runs on exact gfx1201 under the lab opt-in `HIPFIRE_LAB_INKLING2_OWNED_GFX1201=1` and the PM4 opt-in
+//! (`HIPFIRE_REPLAY_BACKEND=redline HIPFIRE_REPLAY_TRANSPORT=pm4`); every gfx1100 behaviour above is unchanged:
+//!
+//! * R is the retained PM4 tape of the load (the gfx1100 arm), O is the owned program under
+//!   `OwnedDecodePolicy::TryQualifiedGfx1201` (the G4-attached strict plan; the closed R9700 body of the registered
+//!   route-row mode, split or fused `HIPFIRE_LAB_INKLING2_ROUTE_ROW_FUSED`). R's own warm token is the load's warm
+//!   path, as on gfx1100.
+//! * `host::census_key_r9` is the coverage / certificate gate: the closed body's approved census, the 192
+//!   discharged conditionals, and every node's artifact in the corpus index (`M4BC1_CORPUS/index.json`) or a
+//!   pinned PM mix twin.
+//! * The owned hook carries the Halo hook's decline discipline: the `p = cap` refusal is one counted plan decline
+//!   and fallback token (`Cell::hook_counts_declines`), and the only fallbacks of the cell are those.
 
 mod guards;
 mod host;
@@ -131,9 +146,11 @@ pub(crate) fn is_halo(gpu: &Gpu) -> bool {
     gpu.arch_caps.is_gfx1151()
 }
 
-fn arch_name(halo: bool) -> &'static str {
-    if halo {
+fn arch_name(gpu: &Gpu) -> &'static str {
+    if gpu.arch_caps.is_gfx1151() {
         "gfx1151"
+    } else if gpu.arch_caps.is_gfx1201() {
+        "gfx1201"
     } else {
         "gfx1100"
     }
@@ -281,9 +298,17 @@ fn gpu_for_c1() -> Gpu {
         );
         return gpu;
     }
+    if gpu.arch_caps.is_gfx1201() {
+        // Exact gfx1201 (R9): the lab owned route is the PM4-eligible branch of the serving step, so the cell
+        // needs the lab opt-in on top of the PM4 opt-in (the policy it installs is refused without it).
+        assert!(
+            hipfire_arch_inkling2::decode_serve::lab_owned_gfx1201_requested(),
+            "the gfx1201 cell needs HIPFIRE_LAB_INKLING2_OWNED_GFX1201=1"
+        );
+    }
     assert!(
         pm4_dev_opt_in(&gpu),
-        "run with HIPFIRE_REPLAY_BACKEND=redline HIPFIRE_REPLAY_TRANSPORT=pm4 on gfx1100"
+        "run with HIPFIRE_REPLAY_BACKEND=redline HIPFIRE_REPLAY_TRANSPORT=pm4 on gfx1100 or gfx1201"
     );
     assert!(
         std::env::var("HIPFIRE_GRAPH").is_err(),
@@ -386,6 +411,8 @@ impl Cell {
         let guards = GuardSet::install(&mut b, &mut gpu);
         let policy = if halo {
             OwnedDecodePolicy::TryQualifiedGfx1151
+        } else if gpu.arch_caps.is_gfx1201() {
+            OwnedDecodePolicy::TryQualifiedGfx1201
         } else {
             OwnedDecodePolicy::TryQualifiedGfx1100
         };
@@ -428,7 +455,7 @@ impl Cell {
         cell.acc.cov = Cov::new(cell.lay.spec.n_visits);
         let header = json!({
             "cell": cell.tag, "cap": cap, "codec": format!("{codec:?}"),
-            "arch": arch_name(halo),
+            "arch": arch_name(&cell.gpu),
             "layout_digest": cell.lay.digest, "n_kv_planes": cell.lay.spec.kv.len(),
             "guarded_allocations": cell.guards.guards.len(), "guard_bytes_each_end": guards::GUARD,
             "guard_bytes_checked_per_verify": cell.guards.guard_bytes(),
@@ -438,6 +465,12 @@ impl Cell {
         });
         cell.rec.line(header);
         cell
+    }
+
+    /// Whether the owned hook counts a failed step plan (`plan_declines`, and the token as a fallback): the Halo
+    /// hook and the lab exact-gfx1201 hook do; the exact-gfx1100 default plans before its hook.
+    fn hook_counts_declines(&self) -> bool {
+        self.halo || self.gpu.arch_caps.is_gfx1201()
     }
 
     fn cov(&mut self) -> &mut Cov {
@@ -1050,10 +1083,11 @@ impl Cell {
                 (0, 0, 0, 0, 0),
                 "the p = cap refusal (to_r {to_r}) staged or launched something"
             );
-            // Exact gfx1151: the owned hook counts a failed step plan (`plan_declines`, and the token as a
-            // fallback) and sends it to the incumbent, which refuses it; the lab eager selector counts nothing.
+            // Exact gfx1151 and the lab exact gfx1201 route: the owned hook counts a failed step plan
+            // (`plan_declines`, and the token as a fallback) and sends it to the incumbent, which refuses it; the
+            // lab eager selector counts nothing.
             let mut want = o0;
-            if self.halo && !to_r {
+            if self.hook_counts_declines() && !to_r {
                 if let Some(w) = want.as_mut() {
                     w.plan_declines += 1;
                     w.fallback_tokens += 1;
@@ -1320,9 +1354,13 @@ impl Cell {
         }
         // Every token of the cell took the owned route or the lab per-call R selector (which counts nothing):
         // the controller's fallback counter must be zero from the first step, the load's warm token included.
-        // On Halo the only fallbacks are the plan declines the p = cap refusal counts (one per refused owned
-        // step); every other fallback is a failure.
-        let allowed_fallback = if self.halo { c.plan_declines } else { 0 };
+        // On Halo and on the lab gfx1201 route the only fallbacks are the plan declines the p = cap refusal counts
+        // (one per refused owned step); every other fallback is a failure.
+        let allowed_fallback = if self.hook_counts_declines() {
+            c.plan_declines
+        } else {
+            0
+        };
         if c.fallback_tokens != allowed_fallback {
             problems.push(format!(
                 "fallback tokens {} (after the cold edge {}): want {allowed_fallback}",
@@ -1371,7 +1409,7 @@ impl Cell {
         let bk = self.book.borrow();
         let summary = json!({
             "summary": self.tag, "cap": self.cap, "codec": format!("{:?}", self.codec),
-            "arch": arch_name(self.halo), "warm_steps": warm_steps_json,
+            "arch": arch_name(&self.gpu), "warm_steps": warm_steps_json,
             "chains": self.acc.chains, "trajectories": self.acc.trajs, "compares": self.acc.compares,
             "flips_localised": self.acc.flips,
             "owned_counters": {"owned_steps": c.owned_steps, "g4_admitted_steps": c.g4_admitted_steps,

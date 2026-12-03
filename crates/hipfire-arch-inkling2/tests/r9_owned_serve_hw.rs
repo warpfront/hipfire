@@ -28,7 +28,10 @@
 //! ```
 //! `HIPFIRE_GRAPH` must be unset (it is the kill switch of the serve route). The receipt corpus is provisioned by
 //! the first owned attempt (`railgun-jit-corpus` beside the test executable, in `$HIPFIRE_HOME/bin` or on
-//! `PATH`), or named by `HIPFIRE_LAB_INKLING2_OWNED_CORPUS`.
+//! `PATH`), or named by `HIPFIRE_LAB_INKLING2_OWNED_CORPUS`. `R9_OWNED_CAP` (default 2053) is the load's `max_seq`:
+//! the Q8 attach is checked against the mixed-trace profile pinned for the decode bucket of that cap, so an
+//! uninventoried cap is refused fail-closed (`R9_OWNED_EXPECT_DECLINE=<text>` asserts that arm), while an
+//! inventoried cap (4096, 32768) attaches.
 #![cfg(feature = "lab")]
 
 #[path = "decode_step_hw.rs"]
@@ -86,6 +89,15 @@ fn n_tokens() -> usize {
         .ok()
         .and_then(|s| s.parse().ok())
         .unwrap_or(12)
+}
+
+/// The load's `max_seq` (`R9_OWNED_CAP`, default 2053): the decode buckets, and the mixed-trace profile the Q8 attach
+/// is checked against, depend on it (an uninventoried cap refuses a Q8 attach, fail-closed).
+fn cap() -> usize {
+    std::env::var("R9_OWNED_CAP")
+        .ok()
+        .map(|s| s.parse().expect("R9_OWNED_CAP"))
+        .unwrap_or(2053)
 }
 
 /// The process gate shared by the tests: exact gfx1201, the PM4 serve route, the lab opt-in, the product
@@ -183,7 +195,7 @@ fn r9_owned_serve_smoke() {
     let expect_decline = std::env::var("R9_OWNED_EXPECT_DECLINE")
         .ok()
         .filter(|s| !s.is_empty());
-    let mut b = load_kv(&mut gpu, 2053, codec);
+    let mut b = load_kv(&mut gpu, cap(), codec);
     let toks = tokens(512);
     // Start so the run crosses the 128 / 129 bucket edge: two buckets, two prepares.
     let start = 128 - n / 2;
@@ -331,7 +343,7 @@ fn r9_owned_refusal_ledgers_equal_the_incumbent() {
     let mut gpu = init();
     let codec = codec();
     let f16 = codec == Inkling2KvCodec::F16;
-    let mut b = load_kv(&mut gpu, 2053, codec);
+    let mut b = load_kv(&mut gpu, cap(), codec);
     let toks = tokens(512);
     let start = 128 - n / 2;
     let eager_rows = eager_reference(&mut b, &mut gpu, &toks, start, n);
