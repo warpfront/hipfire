@@ -330,14 +330,16 @@ pub fn program_nodes(id: &str) -> Result<Vec<(String, String)>, String> {
     Ok(nodes)
 }
 
-/// Make the corpus of `source` exist: a found directory is returned as it is, an absent one is its reason,
-/// and a provisionable one first runs `prepare` over the program's nodes ([`program_nodes`] of
-/// `spec.program`), then `railgun-jit-corpus from-cache` for `spec` (blocking, at most `timeout`; the outcome
-/// is recorded per cache fingerprint, so a refusal is not re-run by the next process). The subcommand refuses
-/// a program with any node whose module has no hot cache entry, and which modules a warm token compiled
-/// depends on the routes it took (railgun's copy and fill, and any producer another route replaced, are never
-/// in it), so `prepare` compiles and loads every module the program names itself. A failing `prepare` is the
-/// decline reason, naming the module; nothing is spawned or recorded.
+/// Make the corpus of `source` exist and the program's kernels loaded. An absent corpus is its reason (the
+/// owned route declines; nothing is compiled). Every other path first runs `prepare` over the program's nodes
+/// ([`program_nodes`] of `spec.program`), whether the corpus directory already exists (explicit, beside the
+/// installed pack, or a per-user one) or is about to be built: the program is collected in plan mode next,
+/// where a first-time compile is refused, and which modules a warm token compiled depends on the routes it
+/// took (railgun's copy and fill, and any producer another route replaced, are never in it). A provisionable
+/// corpus is then built by `railgun-jit-corpus from-cache` for `spec` (blocking, at most `timeout`; the outcome
+/// is recorded per cache fingerprint, so a refusal is not re-run by the next process), which refuses a program
+/// with any node whose module has no hot cache entry. A failing `prepare` is the decline reason, naming the
+/// module; nothing is spawned or recorded.
 pub fn ensure_corpus_with(
     source: CorpusSource,
     spec: &ProvisionSpec,
@@ -345,15 +347,17 @@ pub fn ensure_corpus_with(
     timeout: std::time::Duration,
     prepare: &mut dyn FnMut(&[(String, String)]) -> Result<(), String>,
 ) -> Result<PathBuf, String> {
+    if let CorpusSource::Absent(why) = source {
+        return Err(why);
+    }
+    let nodes = program_nodes(&spec.program).map_err(|e| format!("inkling2 owned: {e}"))?;
+    prepare(&nodes).map_err(|e| {
+        format!("inkling2 owned: the program's kernels could not be compiled and loaded: {e}")
+    })?;
     match source {
         CorpusSource::Found(dir) => Ok(dir),
         CorpusSource::Absent(why) => Err(why),
         CorpusSource::Provisionable => {
-            let nodes =
-                program_nodes(&spec.program).map_err(|e| format!("no receipt corpus: {e}"))?;
-            prepare(&nodes).map_err(|e| {
-                format!("no receipt corpus: the program's kernels could not be compiled and loaded: {e}")
-            })?;
             eprintln!(
                 "[inkling2-owned] building the local receipt corpus for this install (first load, once): {}",
                 spec.out_dir.display()
@@ -373,10 +377,11 @@ pub fn ensure_corpus_with(
     }
 }
 
-/// The first-owned-attempt half of the corpus: when none resolves, compile and load every module of the
-/// load's corpus program and railgun's transport kernels into the hot cache, then build the per-user corpus.
-/// `Err` is the load-sticky decline reason (a failure, timeout or missing tool): the retained PM4 route
-/// serves, never an error.
+/// Before every owned program build: compile and load every module of the load's corpus program and railgun's
+/// transport kernels (whether or not a corpus directory already exists, so nothing is first compiled inside the
+/// plan-mode collection that follows), and when no corpus resolves build the per-user one. `Err` is the
+/// load-sticky decline reason (a failure, timeout or missing tool): the retained PM4 route serves, never an
+/// error.
 pub fn ensure_corpus(gpu: &mut Gpu, kv_f16: bool, gu_qt49: bool) -> Result<PathBuf, String> {
     let arch = owned_arch(gpu)?;
     let ctx = gpu.railgun_provision_context();
@@ -2574,7 +2579,8 @@ mod tests {
             assert_eq!(loaded.get(), 1);
             assert_eq!(dir, rig.spec.out_dir);
             assert!(dir.join("index.json").is_file());
-            // The next process (a fresh resolve) finds the built corpus and neither loads nor spawns.
+            // The next process (a fresh resolve) finds the built corpus: it still loads the program's kernels
+            // (before the plan-mode collection) but never spawns or rebuilds.
             let calls = rig.calls();
             let again = {
                 let _g = spawn_lock();
@@ -2583,11 +2589,151 @@ mod tests {
                     &rig.spec,
                     Some(&bin),
                     Duration::from_secs(20),
-                    &mut |_| panic!("a found corpus must not load or build anything"),
+                    &mut |_| {
+                        loaded.set(loaded.get() + 1);
+                        Ok(())
+                    },
                 )
             };
             assert_eq!(again, Ok(dir));
+            assert_eq!(loaded.get(), 2);
             assert_eq!(rig.calls(), calls, "a built corpus is never rebuilt");
+        }
+
+        /// The fresh-kernel-cache bug with a corpus already present: the program's kernels were compiled only on
+        /// the build path, so with an explicit corpus directory, one beside the installed pack, or a per-user
+        /// one, the first compile of a module the warm token skipped fell inside the plan-mode collection and
+        /// the owned route declined. `prepare` now runs on every path that can serve, with the program's whole
+        /// node list, and spawns nothing when the corpus exists; an absent corpus (no corpus, no tool) declines
+        /// without compiling.
+        #[test]
+        fn the_program_kernels_are_loaded_on_every_corpus_path_before_the_program_build() {
+            let rig = Rig::new("every-path");
+            let bin = rig.script("fc-ok", PUBLISH);
+            let found = |dir: &str| {
+                let d = rig.root.join(dir);
+                std::fs::create_dir_all(&d).expect("dir");
+                std::fs::write(d.join(railgun_corpus::CORPUS_INDEX), b"{}").expect("index");
+                d
+            };
+            let (env, pack, user) = (found("env"), found("pack"), found("user"));
+            let none = rig.root.join("none");
+            let want = program_nodes(&rig.spec.program).expect("program");
+            let cases: [(&str, CorpusCandidates<'_>, Option<PathBuf>); 4] = [
+                (
+                    "explicit env dir",
+                    CorpusCandidates {
+                        explicit: Some(&env),
+                        pack: None,
+                        local: std::slice::from_ref(&none),
+                        binary: true,
+                    },
+                    Some(env.clone()),
+                ),
+                (
+                    "installed pack",
+                    CorpusCandidates {
+                        explicit: None,
+                        pack: Some(&pack),
+                        local: std::slice::from_ref(&none),
+                        binary: true,
+                    },
+                    Some(pack.clone()),
+                ),
+                (
+                    "existing per-user",
+                    CorpusCandidates {
+                        explicit: None,
+                        pack: None,
+                        local: std::slice::from_ref(&user),
+                        binary: true,
+                    },
+                    Some(user.clone()),
+                ),
+                (
+                    "none yet (built)",
+                    CorpusCandidates {
+                        explicit: None,
+                        pack: None,
+                        local: std::slice::from_ref(&none),
+                        binary: true,
+                    },
+                    None,
+                ),
+            ];
+            for (what, c, found_dir) in cases {
+                let source = resolve_corpus(&c, &has_index);
+                let before = rig.calls();
+                let mut seen: Vec<Vec<(String, String)>> = Vec::new();
+                let dir = {
+                    let _g = spawn_lock();
+                    ensure_corpus_with(
+                        source,
+                        &rig.spec,
+                        Some(&bin),
+                        Duration::from_secs(20),
+                        &mut |nodes| {
+                            seen.push(nodes.to_vec());
+                            Ok(())
+                        },
+                    )
+                }
+                .unwrap_or_else(|e| panic!("{what}: {e}"));
+                assert_eq!(
+                    seen,
+                    [want.clone()],
+                    "{what}: prepare runs once, over the whole program"
+                );
+                match found_dir {
+                    Some(d) => {
+                        assert_eq!(dir, d, "{what}");
+                        assert_eq!(
+                            rig.calls(),
+                            before,
+                            "{what}: an existing corpus spawns nothing"
+                        );
+                    }
+                    None => {
+                        assert_eq!(dir, rig.spec.out_dir, "{what}");
+                        assert_ne!(rig.calls(), before, "{what}: built");
+                    }
+                }
+            }
+            // No corpus and no tool: the route declines with the absent reason and compiles nothing.
+            let source = resolve_corpus(
+                &CorpusCandidates {
+                    explicit: None,
+                    pack: None,
+                    local: std::slice::from_ref(&none),
+                    binary: false,
+                },
+                &has_index,
+            );
+            let e = {
+                let _g = spawn_lock();
+                ensure_corpus_with(
+                    source,
+                    &rig.spec,
+                    Some(&bin),
+                    Duration::from_secs(20),
+                    &mut |_| panic!("an absent corpus declines without compiling"),
+                )
+            }
+            .expect_err("absent");
+            assert!(e.starts_with("no receipt corpus"), "{e}");
+            // A failing load with a corpus present is the decline reason, never a silent pass.
+            let e = {
+                let _g = spawn_lock();
+                ensure_corpus_with(
+                    CorpusSource::Found(pack.clone()),
+                    &rig.spec,
+                    Some(&bin),
+                    Duration::from_secs(20),
+                    &mut |_| Err("hipcc failed".into()),
+                )
+            }
+            .expect_err("declined");
+            assert!(e.contains("hipcc failed"), "{e}");
         }
 
         /// Without the pre-spawn load the refusal names the missing modules, so it is not recorded (a later
@@ -2632,7 +2778,10 @@ mod tests {
                 )
             }
             .expect_err("declined");
-            assert!(e.starts_with("no receipt corpus"), "{e}");
+            assert!(
+                e.starts_with("inkling2 owned: the program's kernels"),
+                "{e}"
+            );
             assert!(e.contains("hipcc failed"), "{e}");
             assert_eq!(rig.calls(), "", "nothing may be spawned");
             assert!(!rig.spec.hot_dir.join(corpus_provision::MARKER).exists());

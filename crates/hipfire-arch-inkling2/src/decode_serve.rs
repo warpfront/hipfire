@@ -1514,10 +1514,11 @@ pub mod owned_glue {
                     Err(e) => return decline_load(e),
                 }
             }
-            // The first owned attempt: the retained-PM4 warm token has warmed the hot cache and the owned
-            // modules are loaded above, so with no corpus anywhere the per-user one is built here, once
-            // (`railgun-jit-corpus from-cache`), and this same prepare goes on with it. A failure, timeout or
-            // missing tool is this load's sticky decline (logged once by the controller): retained PM4 serves.
+            // Every owned attempt, before the plan-mode collection in `build_program`: every module the corpus
+            // program names is compiled and loaded here (a fresh kernel cache with a corpus already present must
+            // not first compile one inside plan mode), and with no corpus anywhere the per-user one is built,
+            // once (`railgun-jit-corpus from-cache`). A failure, timeout or missing tool is this load's sticky
+            // decline (logged once by the controller): retained PM4 serves.
             // The load's gate/up wire names the corpus program: a qt44 artifact keeps its program, a 3-bit-GU
             // artifact (native qt49 experts) builds the `-gu49-` one that carries the qt49 M1 object.
             let Some(gu_qt49) = self

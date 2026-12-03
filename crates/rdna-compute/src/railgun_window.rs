@@ -524,8 +524,9 @@ impl Gpu {
     /// Compile (into the hot cache) and load every module a receipt-corpus program's nodes name, each from
     /// the registry entry `railgun-jit-corpus from-cache` looks it up by ([`corpus_node_entries`] under
     /// this compiler's flags), so the hot cache holds the object under the key the subcommand requires
-    /// whatever this process happened to launch before. `nodes` is the program's distinct
-    /// `(symbol, module)` list. Idempotent; refused inside plan mode.
+    /// whatever this process happened to launch before, and nothing of the program is first compiled inside a
+    /// later plan-mode collection. `nodes` is the program's distinct `(symbol, module)` list. Idempotent (a
+    /// node whose symbol is already loaded is skipped before any registry work); refused inside plan mode.
     pub fn railgun_corpus_program_modules(
         &mut self,
         nodes: &[(String, String)],
@@ -535,6 +536,15 @@ impl Gpu {
                 "receipt-corpus program modules cannot be loaded inside plan mode".to_owned(),
             );
         }
+        let missing: Vec<(String, String)> = nodes
+            .iter()
+            .filter(|(symbol, _)| !self.functions.contains_key(symbol.as_str()))
+            .cloned()
+            .collect();
+        if missing.is_empty() {
+            return Ok(());
+        }
+        let nodes = missing.as_slice();
         let entries = corpus_node_entries(&self.arch, &self.compiler.extra_flags, nodes)?;
         for ((symbol, module), entry) in nodes.iter().zip(&entries) {
             self.ensure_kernel_public(entry.module, entry.source(), symbol)
