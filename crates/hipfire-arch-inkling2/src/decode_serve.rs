@@ -754,9 +754,12 @@ impl DecodeServe {
     /// One fixed-eight window through the load's PM4 slot (see
     /// [`crate::window_replay`]). The caller takes the serving state out of
     /// the bundle ([`take_decode_serve`]) so `stage` and `body` may borrow the
-    /// bundle, and puts it back ([`restore_decode_serve`]). The owned
-    /// whole-step program holds the retained queue while it is attached: the
-    /// window then declines before any effect (never evicting it).
+    /// bundle, and puts it back ([`restore_decode_serve`]). Resident owned
+    /// whole-step programs do not stop it: every owned step blocks to
+    /// retirement, so a resident program is idle between steps, exactly as when
+    /// the one-row C1 tape takes a token beside it. Only an owned submission
+    /// whose retirement was not proven (the owned route is quarantined) makes
+    /// the window decline before any effect.
     pub fn execute_window8<ES: std::fmt::Debug, EB: std::fmt::Debug>(
         &mut self,
         gpu: &mut Gpu,
@@ -765,8 +768,8 @@ impl DecodeServe {
         stage: impl FnOnce(&mut Gpu) -> Result<(), ES>,
         body: impl FnMut(&mut Gpu) -> Result<(), EB>,
     ) -> WindowExecOutcome {
-        if self.owned.holds_program() {
-            return WindowExecOutcome::PrebodyDecline(PrebodyDecline::OwnedProgramHeld);
+        if self.owned.is_quarantined() {
+            return WindowExecOutcome::PrebodyDecline(PrebodyDecline::OwnedUnretired);
         }
         self.pm4.execute_window8(gpu, key, pos, stage, body)
     }
@@ -1827,11 +1830,6 @@ pub mod owned_glue {
             }
             self.halo_warm.clear();
             self.ctl.release()
-        }
-
-        /// The owned program holds a retained queue (attached, not released).
-        pub(super) fn holds_program(&self) -> bool {
-            self.ctl.program().is_some()
         }
 
         pub(super) fn is_quarantined(&self) -> bool {

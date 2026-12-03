@@ -212,8 +212,10 @@ pub enum PrebodyDecline {
     Foreign(String),
     /// The key names another device / queue owner than the Gpu presents.
     OwnerMismatch,
-    /// The load's owned whole-step program holds the retained queue.
-    OwnedProgramHeld,
+    /// An owned whole-step submission of the load was not proven retired (the
+    /// owned route is quarantined). Resident owned programs alone never decline
+    /// a window: each owned step blocks to retirement.
+    OwnedUnretired,
     /// An earlier tape decline of this recipe and load generation.
     Sticky(String),
 }
