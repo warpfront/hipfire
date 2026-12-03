@@ -180,7 +180,7 @@ name and runs the graph. `HIPFIRE_GRAPH=0` / `HIPFIRE_AR_GRAPH=0` force eager on
 every card. Evidence and the oracle commands are in the Inkling-2-Mini row of
 [`VALIDATION.md`](VALIDATION.md).
 
-On **exact gfx1100** the default one-row step is further replaced by the **owned whole-step program** (M4b): the
+On **exact gfx1100 and exact gfx1201 (R9700)** the default one-row step is further replaced by the **owned whole-step program** (M4b):
 frozen decode body collected under an owned-only, call-scoped substitution set into ONE certified railgun
 program (one retained IB, one blocking publication per token) in place of the retained PM4 tape. A token runs it
 only after a G4 admission authority attaches (below), every allocation the
@@ -190,12 +190,16 @@ approved census. Any refusal routes the whole token to the retained PM4 route ab
 sticky per load or bucket and logged once as `[inkling2] owned decode declined (...)`; the Redline recorder
 refuses every owned object, so the PM4 tape and its IB are unchanged. A failure after a possible submit aborts
 the token (decode health `NeedsReset` or `Quarantined`), never a retry. The decision is made by `ArchCaps`
-(exact gfx1100; gfx1201 and gfx1151 never enable it) and the single switch `HIPFIRE_INKLING2_OWNED_DECODE=0`
-turns the owned default and its registry off together, leaving the retained PM4 route with no registry. The
+(exact gfx1100 and exact gfx1201; gfx1151 never enables it in a product build) and the single switch
+`HIPFIRE_INKLING2_OWNED_DECODE=0` turns the owned default and its registry off together, leaving the retained PM4
+route with no registry. On exact gfx1201 (R9700) the owned program is **default on** via `RedlineParity`
+(`ExactOrigin` on the origin board), with the first-load self-check veto and the kill switch
+`HIPFIRE_INKLING2_OWNED_DECODE=0`, for the F16 and the Q8_0 KV codec. The
 program's receipt corpus resolves from the lab-named directory, the one beside the installed kernel pack, then the
-per-user `<cache root>/railgun-corpus/inkling2-owned-decode-{f16,q8}-gfx1100` (a 3-bit-GU artifact, native qt49 routed
-gate/up, uses `inkling2-owned-decode-{f16,q8}-gu49-gfx1100`, whose gate/up node is the certified qt49 one-row twin
-`moe_grouped_qt49_a8_sym_m1_gu`; the qt44 programs are untouched); with none, the first owned attempt
+per-user `<cache root>/railgun-corpus/inkling2-owned-decode-{f16,q8}-<arch>` (`<arch>` is `gfx1100` or `gfx1201`;
+a 3-bit-GU artifact, native qt49 routed gate/up, uses `inkling2-owned-decode-{f16,q8}-gu49-<arch>`, whose gate/up
+node is the certified qt49 one-row twin `moe_grouped_qt49_a8_sym_m1_gu`; the qt44 programs are untouched); with
+none, the first owned attempt
 (after the retained-PM4 warm token has warmed the hot cache) builds the per-user one once with the shipped
 `railgun-jit-corpus from-cache` (the Raon first-load mechanism, `railgun_corpus::provision`) and prepares on the
 same load. A missing tool, refusal, failure or timeout is that load's sticky decline, logged once, and the retained
@@ -211,9 +215,10 @@ what Redline's retained PM4 emits for the same hazard, checked by digest; Redlin
 fallback; and no local veto memo exists), and nothing else. `RedlineParity` is evaluated only after `ExactOrigin`
 refuses and compares neither kernel, driver build, ROCm, firmware, serial, bus nor subsystem; they are recorded
 in the attach diagnostic. The first-load 32-step self-check and the optional `hipfire qualify --g4` sentinel can
-only veto: a clean result admits nothing. Currently pinned parity cells: gfx1201 with the Q8 KV codec only; F16
-and gfx1100 have a census slot and no pinned digest, so `RedlineParity` refuses them until they are pinned, and
-the product default itself is still selected by `ArchCaps` (exact gfx1100). A card on which no authority attaches
+only veto: a clean result admits nothing. Currently pinned parity cells: gfx1201 with the F16 and the Q8 KV codec
+(split and fused route row) and gfx1100 with the F16 and the Q8 KV codec (split route row; the fused route-row
+program on gfx1100 has no pinned digest and is refused); the product default is selected by `ArchCaps` (exact
+gfx1100 and exact gfx1201). A card on which no authority attaches
 declines load-wide to the retained PM4/Redline route, which gives correct output without the owned program.
 
 What is measured on a given card: the pinned tables and the parity census are evidence about the probed card(s)
@@ -223,8 +228,10 @@ and, on request, the sentinel. The self-check compares the admitted plan against
 own logits and state, but it cannot see a failed scalar-cache invalidate (see below). No speedup is claimed for any
 card beyond those measured in [`VALIDATION.md`](VALIDATION.md).
 
-The log names which route was attempted and which served: an attach records its authority (and, for
-`RedlineParity`, the census, cell and the recorded-not-compared stack), and a refusal is logged once as
+The log names which route was attempted and which served: an attach records its authority
+(`[inkling2] owned G4 attach: authority=ExactOrigin`, or for `RedlineParity` the census, cell and the
+recorded-not-compared stack), the first served owned token is logged as
+`[inkling2] decode backend: owned whole-step railgun program`, and a refusal is logged once as
 `[inkling2] owned decode declined (...)`, after which the actual route is the retained PM4 tape.
 
 
