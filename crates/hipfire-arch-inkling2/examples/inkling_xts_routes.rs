@@ -5373,6 +5373,7 @@ extern "C" __global__ void ink_pf_kv_stage_f16(
                 let y = ctx.zeros(&[dev.bound, H]);
                 let tables = GroupedQt44Tables {
                     expert_weight_ptrs: &ew.gu_ptrs,
+                    weight_dtype: DType::MQ4G256V2,
                     expert_tile_ids: &dev.tiles,
                     expert_offsets: &dev.offsets,
                     sorted_slot_index: &dev.sorted,
@@ -5411,6 +5412,7 @@ extern "C" __global__ void ink_pf_kv_stage_f16(
                     let y = ctx.zeros(&[dev.bound, H]);
                     let tables = GroupedQt44Tables {
                         expert_weight_ptrs: &ew.gu_ptrs,
+                        weight_dtype: DType::MQ4G256V2,
                         expert_tile_ids: &dev.tiles,
                         expert_offsets: &dev.offsets,
                         sorted_slot_index: &dev.sorted,

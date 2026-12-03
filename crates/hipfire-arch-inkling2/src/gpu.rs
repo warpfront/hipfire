@@ -178,8 +178,10 @@ pub const VRAM_SLACK_BYTES: u64 = 128 << 20;
 // ── Load helpers (cohere2moe shape) ───────────────────────────────────────
 
 /// Quant type -> GPU dtype. cohere2moe's table plus `44 => MQ4G256V2` (every
-/// dense tensor in `inkling2-mini-mq4.hfq`) and `47 => MQ6G256V2` (admitted,
-/// unused by this artifact).
+/// dense tensor in `inkling2-mini-mq4.hfq`), `47 => MQ6G256V2` (admitted,
+/// unused by this artifact) and `49 => MQ3G256V2` (symmetric qt49: admitted for
+/// the routed-expert gate_up of the typed layout only, [`wt_from_raw`] refuses it
+/// by tensor name anywhere else).
 fn dtype_for_quant_type(qt: u8) -> Result<DType, String> {
     match qt {
         1 => Ok(DType::F16),
@@ -197,6 +199,7 @@ fn dtype_for_quant_type(qt: u8) -> Result<DType, String> {
         30 => Ok(DType::MQ4G256Lloyd),
         44 => Ok(DType::MQ4G256V2),
         47 => Ok(DType::MQ6G256V2),
+        49 => Ok(DType::MQ3G256V2),
         other => Err(format!("inkling2: unsupported quant_type {other}")),
     }
 }
@@ -219,12 +222,17 @@ fn encoded_row_bytes(dtype: DType, k: usize) -> Result<usize, String> {
         | DType::MQ2G256Lloyd
         | DType::MQ3G256Lloyd
         | DType::MQ4G256Lloyd => 256,
+        DType::MQ3G256V2 => 256,
         other => return Err(format!("inkling2: no encoded row formula for {other:?}")),
     };
     if k % group_k != 0 {
         return Err(format!(
             "{dtype:?} weights require K divisible by {group_k}, got K={k}"
         ));
+    }
+    if dtype == DType::MQ3G256V2 {
+        // `DType::row_bytes` has no MQ3G256V2 arm: 104 B per 256-group.
+        return Ok(k / 256 * rdna_compute::MQ3G256V2_GROUP_BYTES);
     }
     dtype
         .row_bytes(k)
@@ -242,6 +250,11 @@ fn wt_from_raw(
     k: usize,
 ) -> Result<(WeightTensor, u64), String> {
     let dtype = dtype_for_quant_type(qt)?;
+    if dtype == DType::MQ3G256V2 && crate::weights::routed_gate_up_unit(name).is_none() {
+        return Err(format!(
+            "inkling2: {name} is qt49; qt49 is admitted only for routed-expert gate_up tensors"
+        ));
+    }
     let row_stride = encoded_row_bytes(dtype, k)?;
     let expected = row_stride
         .checked_mul(m)
@@ -622,6 +635,10 @@ impl Inkling2Expert {
 /// the down tail exactly 1.0); the pointer tables are `n_experts` `u64`s of raw
 /// device addresses, in the form the indexed launchers expect.
 pub struct Inkling2XtsLayer {
+    /// Wire dtype of every expert's gate_up buffer of this layer: `MQ4G256V2` (qt44) or
+    /// `MQ3G256V2` (qt49 symmetric, a listed [`crate::config::Qt49Units`] unit). One per
+    /// (layer, site): all 128 experts share it. The down buffers are `MQ4G256V2` always.
+    pub gu_dtype: DType,
     pub gu_awq: GpuTensor,
     pub down_awq: GpuTensor,
     /// entry e -> expert e's `[2*inter, n_embd]` qt44 gate_up buffer.
@@ -1198,6 +1215,29 @@ fn xts_route_capability(
             &inputs,
             crate::gpu_prefill::PREFILL_ROUTES_DEFAULT,
         ),
+    }
+}
+
+/// Whether a load that carries qt49 (`MQ3G256V2`) gate_up experts has a route that can run them:
+/// the blocked body's grouped W3A8 core (prefill, and decode through the one-row twin) only.
+/// Not product routes for this artifact, and refused here by name: the scalar prefill + decode loop
+/// (its expanded `xts_expert_stage` has no qt49 GEMV), the row-exact oracle mode (expanded indexed
+/// chain), and the grouped A4 / FP8 / F16 expert tiers (no qt49 kernel; gfx1201-only or weight-only
+/// cores outside the A8 product tier). Pure.
+pub fn qt49_routes_admitted(caps: &XtsRouteCapability) -> Result<(), String> {
+    match caps.prefill {
+        None => Err(
+            "inkling2: qt49 gate_up experts need the blocked A8 expert route, but this device/load has \
+             no blocked prefill (the scalar loop's expanded expert stage has no qt49 kernel)"
+                .to_string(),
+        ),
+        Some(r) if r.experts != hipfire_dispatch::pipeline::PrefillActTier::A8 => Err(format!(
+            "inkling2: qt49 gate_up experts run only the grouped W3A8 core, but the expert tier resolved to \
+             {:?} (the grouped A4 / FP8 / F16 cores have no qt49 kernel; leave the \
+             HIPFIRE_IU4_PREFILL / HIPFIRE_MOE_SYM_IU4 knobs at their defaults)",
+            r.experts
+        )),
+        Some(_) => Ok(()),
     }
 }
 
@@ -2141,6 +2181,7 @@ impl Drop for SymFlagGuard {
 
 /// Transaction slots of one XTS layer's decode tables (see [`Inkling2XtsLayer`]).
 struct XtsTableSlots {
+    gu_dtype: DType,
     gu_awq: usize,
     down_awq: usize,
     gu_ptrs: usize,
@@ -2228,10 +2269,11 @@ fn upload_pointer_table(gpu: &Gpu, data: &[u8]) -> Result<GpuTensor, String> {
     })
 }
 
-/// Upload one XTS layer's routed experts directly (qt44 gate_up `[2*inter, e]`,
-/// qt44 down `[e, phys]` row stride 680 B, NO repack) plus the per-expert F32
-/// AWQ vectors and the four device pointer tables, all held by `tx`.
-/// Returns the `(gate_up, down)` weight slots and the table slots.
+/// Upload one XTS layer's routed experts directly (gate_up `[2*inter, e]` qt44, or qt49 for a
+/// listed [`crate::config::Qt49Units`] layer; qt44 down `[e, phys]` row stride 680 B, NO repack)
+/// plus the per-expert F32 AWQ vectors and the four device pointer tables, all held by `tx`.
+/// All 128 experts of the layer's gate_up share one wire quant type (the certifier checked it;
+/// re-checked here per tensor). Returns the `(gate_up, down)` weight slots and the table slots.
 fn xts_upload_layer(
     tx: &mut LoadTx,
     weights: &Inkling2Weights,
@@ -2244,6 +2286,8 @@ fn xts_upload_layer(
     let (_, phys) = crate::weights::xts_down_dims(cfg);
     let n = cfg.n_experts;
     let p = format!("model.llm.layers.{il}.");
+    let gu_qt: u8 = if cfg.qt49.gate_up_is_qt49(il) { 49 } else { 44 };
+    let gu_dtype = dtype_for_quant_type(gu_qt)?;
     let mut slots = Vec::with_capacity(n);
     let mut gu_ptrs: Vec<u8> = Vec::with_capacity(8 * n);
     let mut dn_ptrs: Vec<u8> = Vec::with_capacity(8 * n);
@@ -2252,19 +2296,19 @@ fn xts_upload_layer(
     for ex in 0..n {
         let gname = format!("{p}mlp.experts.{ex}.gate_up_proj.weight");
         let dname = format!("{p}mlp.experts.{ex}.down_proj.weight");
-        for (name, m, k) in [(&gname, 2 * cfg.inter, e), (&dname, e, phys)] {
+        for (name, qt, m, k) in [(&gname, gu_qt, 2 * cfg.inter, e), (&dname, 44u8, e, phys)] {
             let t = raw(weights, name)?;
             let shape: Vec<usize> = t.info.shape.iter().map(|&d| d as usize).collect();
-            if t.info.quant_type != 44 || shape != [m, k] {
+            if t.info.quant_type != qt || shape != [m, k] {
                 return Err(format!(
-                    "inkling2 xts: {name} must be qt44 [{m}, {k}], got qt={} {shape:?}",
+                    "inkling2 xts: {name} must be qt{qt} [{m}, {k}], got qt={} {shape:?}",
                     t.info.quant_type
                 ));
             }
         }
         let gt = raw(weights, &gname)?;
         let g = unsafe { &mut *tx.gpu };
-        let (gate_up, gb) = wt_from_raw(g, &gname, 44, &gt.data, 2 * cfg.inter, e)?;
+        let (gate_up, gb) = wt_from_raw(g, &gname, gu_qt, &gt.data, 2 * cfg.inter, e)?;
         *bytes += gb;
         *tensors += 1;
         gu_ptrs.extend_from_slice(&(gate_up.buf.buf.as_ptr() as u64).to_ne_bytes());
@@ -2318,6 +2362,7 @@ fn xts_upload_layer(
     Ok((
         slots,
         XtsTableSlots {
+            gu_dtype,
             gu_awq: gu_awq_slot,
             down_awq: dn_awq_slot,
             gu_ptrs: gu_ptrs_slot,
@@ -2503,6 +2548,14 @@ pub fn upload(
             "inkling2: typed XTS layout without a load-time certificate (Inkling2Weights::load certifies it)"
                 .into(),
         );
+    }
+    // qt49 gate_up has exactly one executing route (grouped W3A8 in the blocked body, prefill and
+    // one-row decode); refuse the load before any upload when this device/flag set cannot run it.
+    if let Some(cert) = weights.xts.as_ref() {
+        if cert.layers.iter().any(|l| l.gate_up_qt == 49) {
+            let caps = xts_route_capability(cert, cfg, &*gpu);
+            qt49_routes_admitted(&caps)?;
+        }
     }
     // Certified (`weights.xts`): every qt44 attention / expert / unembed header
     // was verified symmetric on the host, so the device-level symmetric
@@ -2967,6 +3020,7 @@ pub fn upload(
             experts,
             xts: match s.xts {
                 Some(x) => Some(Inkling2XtsLayer {
+                    gu_dtype: x.gu_dtype,
                     gu_awq: take_t(&mut tx, x.gu_awq)?,
                     down_awq: take_t(&mut tx, x.down_awq)?,
                     gu_ptrs: take_t(&mut tx, x.gu_ptrs)?,
@@ -3103,6 +3157,29 @@ mod tests {
     fn encoded_rows_reject_ragged_k() {
         assert!(encoded_row_bytes(DType::MQ4G256V2, 1152).is_err());
         assert_eq!(encoded_row_bytes(DType::MQ4G256V2, 1280).unwrap(), 5 * 136);
+    }
+
+    #[test]
+    fn qt49_is_a_gate_up_only_wire_with_104_byte_groups() {
+        assert_eq!(dtype_for_quant_type(49).unwrap(), DType::MQ3G256V2);
+        // 9 groups of 104 B per 2304-wide gate_up row; 2304 rows = 2,156,544 B per expert.
+        assert_eq!(encoded_row_bytes(DType::MQ3G256V2, 2304).unwrap(), 9 * 104);
+        assert_eq!(2304 * 9 * 104, 2_156_544);
+        assert!(encoded_row_bytes(DType::MQ3G256V2, 1152).is_err());
+        // 3072 gate_up tensors, each 663,552 B smaller than its qt44 form (2,820,096 B).
+        assert_eq!(3072 * (2_820_096 - 2_156_544), 2_038_431_744);
+        // the name gate: routed gate_up weights only
+        assert!(crate::weights::routed_gate_up_unit(
+            "model.llm.layers.3.mlp.experts.9.gate_up_proj.weight"
+        )
+        .is_some());
+        for no in [
+            "model.llm.layers.3.mlp.experts.9.down_proj.weight",
+            "model.llm.layers.3.attn.wq_du.weight",
+            "model.llm.unembed.weight",
+        ] {
+            assert!(crate::weights::routed_gate_up_unit(no).is_none(), "{no}");
+        }
     }
 
     #[test]
@@ -3768,6 +3845,37 @@ mod xts_gpu_tests {
     }
 
     #[test]
+    fn qt49_gate_up_runs_only_the_blocked_a8_route() {
+        use crate::gpu_prefill::PrefillRoutes;
+        use hipfire_dispatch::pipeline::PrefillActTier as T;
+        use XtsRouteState::*;
+        let mut c = cap(Admitted, Admitted, Admitted);
+        // no blocked prefill on the device: the scalar loop has no qt49 expert stage
+        c.prefill = None;
+        assert!(qt49_routes_admitted(&c)
+            .unwrap_err()
+            .contains("no blocked prefill"));
+        for experts in [T::F16, T::A4, T::Fp8] {
+            c.prefill = Some(PrefillRoutes {
+                dense: T::A8,
+                experts,
+            });
+            let e = qt49_routes_admitted(&c).unwrap_err();
+            assert!(
+                e.contains("only the grouped W3A8 core") && e.contains(&format!("{experts:?}")),
+                "{e}"
+            );
+        }
+        c.prefill = Some(PrefillRoutes {
+            dense: T::F16,
+            experts: T::A8,
+        });
+        qt49_routes_admitted(&c).unwrap();
+        c.prefill = Some(crate::gpu_prefill::PREFILL_ROUTES_DEFAULT);
+        qt49_routes_admitted(&c).unwrap();
+    }
+
+    #[test]
     fn load_line_names_admitted_and_refused_routes() {
         use XtsRouteState::*;
         let all = cap(Admitted, Admitted, Admitted).load_line();
@@ -3870,6 +3978,7 @@ mod xts_gpu_tests {
             weights_held.push(tx.take_weight(d).unwrap());
         }
         let xl = Inkling2XtsLayer {
+            gu_dtype: tabs.gu_dtype,
             gu_awq: tx.take_tensor(tabs.gu_awq).unwrap(),
             down_awq: tx.take_tensor(tabs.down_awq).unwrap(),
             gu_ptrs: tx.take_tensor(tabs.gu_ptrs).unwrap(),

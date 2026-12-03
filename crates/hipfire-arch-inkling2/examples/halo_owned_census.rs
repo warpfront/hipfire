@@ -317,6 +317,17 @@ fn close_rows(rows: &[Row]) -> Result<Vec<Row>, String> {
                 };
                 out.push(keep(symbol));
             }
+            // A 3-bit-GU artifact: the stock qt49 grouped entry of the gate/up site (K = 2304 only;
+            // the down site is qt44 in every artifact) is the qt49 one-row twin.
+            "moe_grouped_qt49_a8_sym_gfx11_nt4r1" => {
+                let k = i32_at(&r.kernarg, 52)?;
+                if k != 2304 {
+                    return Err(format!("qt49 expert K={k} is not the gate/up M1 shape"));
+                }
+                out.push(keep(
+                    rdna_compute::moe_grouped_qt49_a8::expert_m1_qt49::SYMBOL_GU,
+                ));
+            }
             "inkling2_fz_route_row_f32" => {
                 let ka = &r.kernarg;
                 let (ne, tk, k) = (i32_at(ka, 112)?, i32_at(ka, 116)?, i32_at(ka, 128)?);

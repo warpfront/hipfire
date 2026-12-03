@@ -42,7 +42,7 @@ use railgun_corpus::provision::{self as corpus_provision, ProvisionSpec};
 use rdna_compute::owned_subst::{OwnedArch, OwnedTables, RouteRowMode};
 use rdna_compute::plan_sink::{take_declared_words, PlanSink, PlannedOp};
 use rdna_compute::railgun_window::{local_corpus_dir, WindowCorpus};
-use rdna_compute::{Gpu, GpuTensor};
+use rdna_compute::{DType, Gpu, GpuTensor};
 
 use crate::config::Inkling2Config;
 use crate::decode_step::{enqueue_decode_body, DecodeArena, DecodeStepPlan};
@@ -552,6 +552,57 @@ pub fn check_census<'a>(
     check_census_for(OwnedArch::Gfx1100, symbols, kv_f16)
 }
 
+/// The gate/up one-row M1 symbol of the qt44 census keys.
+pub const GU_M1_QT44: &str = "moe_grouped_qt44_a8_sym_m1_gu";
+
+/// The gate/up one-row M1 symbol the census names for the visits whose gate_up experts are qt49.
+pub const fn gu_m1_qt49() -> &'static str {
+    rdna_compute::moe_grouped_qt49_a8::expert_m1_qt49::SYMBOL_GU
+}
+
+/// Re-key an approved census for a load whose gate_up experts are qt49 in `qt49_visits` of the
+/// step's gate_up M1 launches: those launches are [`gu_m1_qt49`], the rest stay [`GU_M1_QT44`]
+/// (total unchanged). Every other key, and every census with `qt49_visits == 0`, is untouched.
+pub fn census_with_gu_qt49(
+    mut census: BTreeMap<String, usize>,
+    qt49_visits: usize,
+) -> Result<BTreeMap<String, usize>, String> {
+    if qt49_visits == 0 {
+        return Ok(census);
+    }
+    let total = census
+        .get(GU_M1_QT44)
+        .copied()
+        .ok_or_else(|| format!("approved census has no {GU_M1_QT44} key"))?;
+    if qt49_visits > total {
+        return Err(format!(
+            "{qt49_visits} qt49 gate_up visits exceed the {total} gate_up M1 launches of a step"
+        ));
+    }
+    if qt49_visits == total {
+        census.remove(GU_M1_QT44);
+    } else {
+        census.insert(GU_M1_QT44.to_owned(), total - qt49_visits);
+    }
+    census.insert(gu_m1_qt49().to_owned(), qt49_visits);
+    Ok(census)
+}
+
+/// Visits of one decode step whose physical layer's gate_up experts are qt49.
+pub fn gu_qt49_visits(cfg: &Inkling2Config, weights: &Inkling2GpuWeights) -> usize {
+    cfg.loop_cfg
+        .visit_schedule()
+        .into_iter()
+        .filter(|&il| {
+            weights
+                .layers
+                .get(il)
+                .and_then(|l| l.xts.as_ref())
+                .is_some_and(|x| x.gu_dtype == DType::MQ3G256V2)
+        })
+        .count()
+}
+
 /// [`check_census`] against the approved census of `arch` ([`approved_census_on`]).
 pub fn check_census_for<'a>(
     arch: OwnedArch,
@@ -569,9 +620,19 @@ pub fn check_census_route<'a>(
     symbols: impl IntoIterator<Item = &'a str>,
     kv_f16: bool,
 ) -> Result<(), String> {
+    check_census_against(arch, symbols, kv_f16, &approved_census_route(arch, kv_f16, route))
+}
+
+/// [`check_census_for`] against an explicit approved census (the loader-keyed one of
+/// [`census_with_gu_qt49`]).
+pub fn check_census_against<'a>(
+    arch: OwnedArch,
+    symbols: impl IntoIterator<Item = &'a str>,
+    kv_f16: bool,
+    want: &BTreeMap<String, usize>,
+) -> Result<(), String> {
     let got = census_of_for(arch, symbols);
-    let want = approved_census_route(arch, kv_f16, route);
-    if got == want {
+    if &got == want {
         return Ok(());
     }
     let mut diffs: Vec<String> = Vec::new();
@@ -914,10 +975,19 @@ pub struct ExpectedTable {
 
 /// Bytes of one qt44 weight `[m, k]`: `m * (k / 256) * 136`.
 pub fn qt44_bytes(m: u64, k: u64) -> Option<u64> {
+    qt_bytes(m, k, 136)
+}
+
+/// Bytes of one qt49 (`MQ3G256V2`) weight `[m, k]`: `m * (k / 256) * 104`.
+pub fn qt49_bytes(m: u64, k: u64) -> Option<u64> {
+    qt_bytes(m, k, rdna_compute::MQ3G256V2_GROUP_BYTES as u64)
+}
+
+fn qt_bytes(m: u64, k: u64, group_bytes: u64) -> Option<u64> {
     if k == 0 || k % 256 != 0 {
         return None;
     }
-    m.checked_mul(k / 256)?.checked_mul(136)
+    m.checked_mul(k / 256)?.checked_mul(group_bytes)
 }
 
 fn pointer_bytes(targets: &[TableTarget]) -> Vec<u8> {
@@ -945,13 +1015,35 @@ pub fn expert_table(
     m: u64,
     k: u64,
 ) -> Result<ExpectedTable, String> {
-    let want = qt44_bytes(m, k)
-        .ok_or_else(|| format!("{WEIGHT_TABLES}: {what}: [{m}, {k}] is not a qt44 shape"))?;
+    expert_table_of(what, table, owners, m, k, DType::MQ4G256V2)
+}
+
+/// [`expert_table`] for experts of wire dtype `wire`: qt44 (`MQ4G256V2`, 136 B per 256 K) or qt49
+/// (`MQ3G256V2`, 104 B per 256 K).
+pub fn expert_table_of(
+    what: &str,
+    table: Binding,
+    owners: &[TableTarget],
+    m: u64,
+    k: u64,
+    wire: DType,
+) -> Result<ExpectedTable, String> {
+    let (qt, want) = match wire {
+        DType::MQ4G256V2 => ("qt44", qt44_bytes(m, k)),
+        DType::MQ3G256V2 => ("qt49", qt49_bytes(m, k)),
+        other => {
+            return Err(format!(
+                "{WEIGHT_TABLES}: {what}: no expert table layout for {other:?}"
+            ))
+        }
+    };
+    let want =
+        want.ok_or_else(|| format!("{WEIGHT_TABLES}: {what}: [{m}, {k}] is not a {qt} shape"))?;
     table_shape(what, table, owners)?;
     for (e, o) in owners.iter().enumerate() {
         if o.len != want {
             return Err(format!(
-                "{WEIGHT_TABLES}: {what}: owner {e} is {} bytes, a qt44 [{m}, {k}] tensor is {want}",
+                "{WEIGHT_TABLES}: {what}: owner {e} is {} bytes, a {qt} [{m}, {k}] tensor is {want}",
                 o.len
             ));
         }
@@ -1119,12 +1211,13 @@ pub fn expected_tables(
         let (gu_awq, gu_row) = awq_matrix(&x.gu_awq, n, e, &format!("layer {il} gate_up AWQ"))?;
         let (dn_awq, dn_row) = awq_matrix(&x.down_awq, n, phys, &format!("layer {il} down AWQ"))?;
         let tables = [
-            expert_table(
+            expert_table_of(
                 &format!("layer {il} gate_up pointers"),
                 table_binding(&x.gu_ptrs, &format!("layer {il} gate_up pointers"))?,
                 &gu,
                 inter2,
                 e,
+                x.gu_dtype,
             )?,
             expert_table(
                 &format!("layer {il} down pointers"),
@@ -1335,14 +1428,20 @@ pub fn build_program(
     let arch = owned_arch(gpu)?;
     let kv_f16 = plan.key.recipe.kv_f16;
     let ops = collect_body(gpu, cfg, weights, state, arena, plan, Arc::clone(tables))?;
-    check_census_route(
+    // The gate/up M1 launches of a qt49 layer are the qt49 twin: re-key the approved census of the registered
+    // route-row closure by the loader's per-layer wire dtype (qt44 artifacts: unchanged).
+    let want = census_with_gu_qt49(
+        approved_census_route(arch, kv_f16, tables.route_row_mode()),
+        gu_qt49_visits(cfg, weights),
+    )?;
+    check_census_against(
         arch,
-        tables.route_row_mode(),
         ops.iter().filter_map(|o| match o {
             PlannedOp::Kernel(k) => Some(k.symbol.as_str()),
             _ => None,
         }),
         kv_f16,
+        &want,
     )?;
     let mut src = FactsSource::open(gpu, tables, kv_f16)?;
     let view = GpuView(gpu);
@@ -1621,6 +1720,67 @@ mod tests {
         assert_eq!(qt44_bytes(16, 255), None);
         assert_eq!(qt44_bytes(16, 0), None);
         assert_eq!(qt44_bytes(u64::MAX, 512), None);
+    }
+
+    #[test]
+    fn qt49_expert_tables_need_104_byte_groups_and_name_the_wire() {
+        // The 3-bit-GU gate/up shape: 2304 rows x 9 groups x 104 B.
+        assert_eq!(qt49_bytes(2 * 1152, 2304), Some(2_156_544));
+        assert_eq!(qt49_bytes(16, 256), Some(104 * 16));
+        assert_eq!(qt49_bytes(16, 255), None);
+        let o: Vec<TableTarget> = (0..4)
+            .map(|i| TableTarget {
+                start: SLAB + 0x1000 * (i + 1),
+                len: 104 * 16,
+            })
+            .collect();
+        let ok = expert_table_of("gu", table_binding(), &o, 16, 256, DType::MQ3G256V2).unwrap();
+        assert_eq!(ok.targets, o);
+        // a qt44-sized owner is refused under the qt49 wire, and the reverse
+        assert!(expert(&o)
+            .unwrap_err()
+            .contains("a qt44 [16, 256] tensor is 2176"));
+        let e = expert_table_of("gu", table_binding(), &owners(), 16, 256, DType::MQ3G256V2)
+            .unwrap_err();
+        assert!(e.contains("a qt49 [16, 256] tensor is 1664"), "{e}");
+        // no other wire has an expert table
+        assert!(expert_table_of("gu", table_binding(), &o, 16, 256, DType::MQ6G256V2).is_err());
+    }
+
+    #[test]
+    fn the_gate_up_m1_census_key_follows_the_loaders_wire() {
+        let base = approved_census_on(OwnedArch::Gfx1100, true);
+        assert_eq!(base[GU_M1_QT44], 48);
+        // qt44 artifact: untouched
+        assert_eq!(census_with_gu_qt49(base.clone(), 0).unwrap(), base);
+        // every visit qt49: the 48 gate/up launches are the qt49 twin, the 48 down launches stay qt44
+        let all = census_with_gu_qt49(base.clone(), 48).unwrap();
+        assert!(!all.contains_key(GU_M1_QT44));
+        assert_eq!(all[gu_m1_qt49()], 48);
+        assert_eq!(gu_m1_qt49(), "moe_grouped_qt49_a8_sym_m1_gu");
+        assert_eq!(all["moe_grouped_qt44_a8_sym_m1_down"], 48);
+        assert_eq!(all.values().sum::<usize>(), base.values().sum::<usize>());
+        // a layer subset splits the key
+        let some = census_with_gu_qt49(base.clone(), 30).unwrap();
+        assert_eq!((some[GU_M1_QT44], some[gu_m1_qt49()]), (18, 30));
+        assert_eq!(some.values().sum::<usize>(), base.values().sum::<usize>());
+        // more qt49 visits than gate/up launches is a bug, not a census
+        assert!(census_with_gu_qt49(base, 49).is_err());
+        // the Halo body re-keys the same way
+        let halo = approved_census_on(OwnedArch::Gfx1151, false);
+        let halo49 = census_with_gu_qt49(halo.clone(), 48).unwrap();
+        assert_eq!(halo49.values().sum::<usize>(), halo.values().sum::<usize>());
+        // a collected qt49 body passes only against the re-keyed census
+        let a = OwnedArch::Gfx1100;
+        let mut syms = expand_for(a, &approved_census_on(a, true));
+        for s in &mut syms {
+            if s == GU_M1_QT44 {
+                *s = gu_m1_qt49().to_owned();
+            }
+        }
+        let want = census_with_gu_qt49(approved_census_on(a, true), 48).unwrap();
+        check_census_against(a, syms.iter().map(String::as_str), true, &want).unwrap();
+        assert!(check_census_for(a, syms.iter().map(String::as_str), true).is_err());
     }
 
     #[test]

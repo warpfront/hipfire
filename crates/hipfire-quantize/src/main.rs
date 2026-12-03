@@ -22,6 +22,7 @@ mod gguf_input;
 mod hc8;
 mod hfq;
 mod inkling2_dspark;
+mod inkling2_qt49;
 mod inkling2_xts;
 mod lloyd_gpu;
 mod maple;
@@ -45,14 +46,15 @@ mod removed_formats;
 mod trunk_overlay;
 
 fn main() {
-    // `ple-hot-rank`, `ple-hot-pack` and `trunk-overlay` are standalone offline tools with their
-    // own flags; they never enter the quantize pipeline's argument surface.
+    // `ple-hot-rank`, `ple-hot-pack`, `trunk-overlay`, `hc8` and `inkling2-qt49` are standalone offline
+    // tools with their own flags; they never enter the quantize pipeline's argument surface.
     let mut argv = std::env::args().skip(1);
     match argv.next().as_deref() {
         Some("ple-hot-rank") => std::process::exit(ple_hot_rank::run(argv.collect())),
         Some("ple-hot-pack") => std::process::exit(ple_hot_pack::run(argv.collect())),
         Some("trunk-overlay") => std::process::exit(trunk_overlay::run(argv.collect())),
         Some("hc8") => std::process::exit(hc8::run(argv.collect())),
+        Some("inkling2-qt49") => std::process::exit(inkling2_qt49::run(argv.collect())),
         _ => {}
     }
     pipeline::run();

@@ -553,6 +553,15 @@ pub(crate) fn xts_expert_stage(
     topk_idx: usize,
     cap: &mut Option<HashMap<String, Vec<f32>>>,
 ) -> Result<usize, String> {
+    // The scalar loop's expanded GEMV has no qt49 kernel, and it is not a product route for a
+    // 3-bit-GU artifact (decode and prefill run the blocked body; the load refuses a device without
+    // it: `gpu::qt49_routes_admitted`). Refuse by name instead of reading 104 B groups as 136 B.
+    if xl.gu_dtype == DType::MQ3G256V2 {
+        return Err(
+            "inkling2 gpu fwd: xts gate_up is qt49 (MQ3G256V2): the scalar expanded expert stage has no qt49 kernel"
+                .to_string(),
+        );
+    }
     let e = cfg.n_embd;
     let inter = cfg.inter;
     let phys = crate::weights::xts_down_dims(cfg).1;

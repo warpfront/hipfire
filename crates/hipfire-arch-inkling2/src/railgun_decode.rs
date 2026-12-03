@@ -478,6 +478,7 @@ pub fn weight_inventory(
         }
         if let Some(x) = xts {
             let Inkling2XtsLayer {
+                gu_dtype: _,
                 gu_awq,
                 down_awq,
                 gu_ptrs,

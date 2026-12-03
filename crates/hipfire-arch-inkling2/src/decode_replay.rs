@@ -1328,8 +1328,9 @@ mod owned_purity_tests {
     use rdna_compute::owned_pm_objects as pinned;
     use rdna_compute::owned_subst::is_m4b_owned_object;
 
-    /// The 22 symbols of the incumbent F16 retained tape (M4B1 census) and the 2 Q8 writers.
-    const R_SYMBOLS: [&str; 24] = [
+    /// The 22 symbols of the incumbent F16 retained tape (M4B1 census), the 2 Q8 writers and the
+    /// qt49 gate/up M1 twin of a 3-bit-GU artifact (a stock hipcc symbol, never an owned object).
+    const R_SYMBOLS: [&str; 25] = [
         "gemv_mq4g256v2",
         "inkling2_fz_mix_norm_rot_f32",
         "inkling2_gemm_hilo_f32_r1_gfx11",
@@ -1348,6 +1349,7 @@ mod owned_purity_tests {
         "inkling2_fz_route_row_f32",
         "moe_grouped_qt44_a8_sym_m1_down",
         "moe_grouped_qt44_a8_sym_m1_gu",
+        "moe_grouped_qt49_a8_sym_m1_gu",
         "copy_rows_strided_f32",
         "inkling2_embed_qt44_rows",
         "logit_softcap_f32",

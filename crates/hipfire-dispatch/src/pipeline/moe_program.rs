@@ -8263,6 +8263,7 @@ fn grouped_sym_quantize(
 
 /// Launch the grouped symmetric core of `tier` over the sidecar `xq` (same ABI and F32 output for
 /// all three): `y [m_total, m]` in grouped order, entry `(nt, rf)` from the tier's node-sweep table.
+/// The experts are qt44 (`MQ4G256V2`).
 #[allow(clippy::too_many_arguments)]
 fn grouped_sym_gemm(
     gpu: &mut Gpu,
@@ -8279,7 +8280,53 @@ fn grouped_sym_gemm(
     m_total: usize,
     x_src_rows: usize,
 ) -> Result<(), DispatchError> {
+    grouped_sym_gemm_w(
+        gpu,
+        rdna_compute::DType::MQ4G256V2,
+        tier,
+        expert_weight_ptrs,
+        expert_tile_ids,
+        expert_offsets,
+        sorted_slot_index,
+        xq,
+        y_grouped,
+        m,
+        k,
+        x_row_div,
+        m_total,
+        x_src_rows,
+    )
+}
+
+/// [`grouped_sym_gemm`] over experts of wire dtype `wdtype`: `MQ4G256V2` (qt44, every tier) or
+/// `MQ3G256V2` (symmetric qt49, the A8 tier only: the gate/up site of a 3-bit-GU Inkling
+/// artifact). Any other pair is refused by name, never routed to a qt44 core.
+#[allow(clippy::too_many_arguments)]
+fn grouped_sym_gemm_w(
+    gpu: &mut Gpu,
+    wdtype: rdna_compute::DType,
+    tier: PrefillActTier,
+    expert_weight_ptrs: &GpuTensor,
+    expert_tile_ids: &GpuTensor,
+    expert_offsets: &GpuTensor,
+    sorted_slot_index: &GpuTensor,
+    xq: *mut std::ffi::c_void,
+    y_grouped: &GpuTensor,
+    m: usize,
+    k: usize,
+    x_row_div: usize,
+    m_total: usize,
+    x_src_rows: usize,
+) -> Result<(), DispatchError> {
     use rdna_compute::moe_grouped_qt44_iu4 as g;
+    match wdtype {
+        rdna_compute::DType::MQ4G256V2 => {}
+        rdna_compute::DType::MQ3G256V2 if tier == PrefillActTier::A8 => {}
+        rdna_compute::DType::MQ3G256V2 => {
+            return Err(grouped_refusal("grouped-qt49-non-a8-tier", "MQ3G256V2"));
+        }
+        _ => return Err(grouped_refusal("grouped-sym-weight-dtype", "")),
+    }
     let (nt, rf) = match tier {
         PrefillActTier::A4 => g::select_entry(m_total, m),
         PrefillActTier::A8 if matches!(gpu.arch.as_str(), "gfx1100" | "gfx1151") => {
@@ -8300,6 +8347,14 @@ fn grouped_sym_gemm(
             ptrs.0, ptrs.1, ptrs.2, ptrs.3, xq, y_grouped, m, k, x_row_div, m_total, x_src_rows,
             nt, rf,
         )),
+        PrefillActTier::A8 if wdtype == rdna_compute::DType::MQ3G256V2 => {
+            // Symmetric qt49 gate/up: the same `(nt, rf)` selector as qt44 A8 (xlds never), the
+            // expand-at-load twin binds the one-row M1 entry inside the launcher.
+            hip!(gpu.gemm_mq3g256v2_moe_grouped_a8_sym(
+                ptrs.0, ptrs.1, ptrs.2, ptrs.3, xq, y_grouped, m, k, x_row_div, m_total,
+                x_src_rows, nt, rf,
+            ))
+        }
         PrefillActTier::A8 => hip!(gpu.gemm_mq4g256v2_moe_grouped_a8_sym(
             ptrs.0, ptrs.1, ptrs.2, ptrs.3, xq, y_grouped, m, k, x_row_div, m_total, x_src_rows,
             nt, rf,
@@ -8312,12 +8367,15 @@ fn grouped_sym_gemm(
     }
 }
 
-/// Expert tables of one grouped qt44 routed-expert GEMM site, laid out by
+/// Expert tables of one grouped qt44/qt49 routed-expert GEMM site, laid out by
 /// [`rdna_compute::Gpu::moe_scatter_fused_k8`].
 #[derive(Clone, Copy)]
 pub struct GroupedQt44Tables<'a> {
-    /// `[n_experts]` u64 device pointers to the qt44 expert weights.
+    /// `[n_experts]` u64 device pointers to the expert weights.
     pub expert_weight_ptrs: &'a GpuTensor,
+    /// Wire dtype of every expert of the table: `MQ4G256V2` (qt44), or `MQ3G256V2` (symmetric
+    /// qt49; the A8 tier only, the F16/A4/FP8 cores refuse it).
+    pub weight_dtype: rdna_compute::DType,
     /// i32 `[m_total / 16]`.
     pub expert_tile_ids: &'a GpuTensor,
     /// i32 `[n_experts + 1]`, 16-aligned.
@@ -8346,6 +8404,9 @@ pub fn grouped_qt44_gemm_tier(
     m_total: usize,
     x_src_rows: usize,
 ) -> Result<(), DispatchError> {
+    if t.weight_dtype == rdna_compute::DType::MQ3G256V2 && tier != PrefillActTier::A8 {
+        return Err(grouped_refusal("grouped-qt49-non-a8-tier", "MQ3G256V2"));
+    }
     if tier == PrefillActTier::F16 {
         return hip!(gpu.gemm_mq4g256v2_moe_grouped_wmma_k2(
             t.expert_weight_ptrs,
@@ -8381,8 +8442,9 @@ pub fn grouped_qt44_gemm_prepared(
     m_total: usize,
     x_src_rows: usize,
 ) -> Result<(), DispatchError> {
-    grouped_sym_gemm(
+    grouped_sym_gemm_w(
         gpu,
+        t.weight_dtype,
         tier,
         t.expert_weight_ptrs,
         t.expert_tile_ids,

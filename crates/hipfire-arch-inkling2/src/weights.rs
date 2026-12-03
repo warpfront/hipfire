@@ -98,6 +98,25 @@ impl Inkling2Weights {
             }
         }
 
+        // qt49 (`MQ3G256V2`) exists only as the routed-expert gate_up wire of the typed layout.
+        if !cfg.mq4_layout.is_xts() {
+            if !cfg.qt49.is_empty() {
+                return Err(format!(
+                    "inkling2: {} requires the {} = \"{}\" layout",
+                    crate::config::QT49_UNITS_KEY,
+                    crate::config::MQ4_LAYOUT_KEY,
+                    crate::config::MQ4_LAYOUT_XTS
+                ));
+            }
+            if let Some((name, _)) = tensors
+                .iter()
+                .find(|(_, t)| t.info.quant_type == QT_MQ3G256V2)
+            {
+                return Err(format!(
+                    "inkling2: {name} is qt49; qt49 is admitted only for the routed-expert gate_up of the typed layout"
+                ));
+            }
+        }
         // Typed layout: certify the XTS census, headers and sidecars on the
         // host before anything reaches the GPU. Legacy files skip this.
         let xts = if cfg.mq4_layout.is_xts() {
@@ -234,7 +253,10 @@ pub const AWQ_SIDECAR_SUFFIX: &str = ".awq_scale.weight";
 const QT_F16: u8 = 1;
 const QT_MQ4G256: u8 = 13;
 const QT_MQ4G256V2: u8 = 44;
+const QT_MQ3G256V2: u8 = 49;
 const MQ4V2_GROUP_BYTES: usize = 136;
+/// qt49 (`MQ3G256V2`) group: `[d0 z0 d1 z1]` f16 + 96 B of LSB-first 3-bit codes.
+pub const MQ3V2_GROUP_BYTES: usize = 104;
 const F16_ONE_BITS: u16 = 0x3C00;
 /// Incumbent artifact A's tensor count; XTS adds one sidecar per calibrated tensor.
 const MINI_A_TENSORS: usize = 6790;
@@ -245,6 +267,19 @@ pub fn awq_sidecar_name(weight: &str) -> String {
         Some(stem) => format!("{stem}{AWQ_SIDECAR_SUFFIX}"),
         None => format!("{weight}{AWQ_SIDECAR_SUFFIX}"),
     }
+}
+
+/// `Some((layer, expert))` for a routed-expert gate/up weight name
+/// `model.llm.layers.L.mlp.experts.E.gate_up_proj.weight` (not its AWQ sidecar): the only tensors
+/// that may be qt49.
+pub fn routed_gate_up_unit(name: &str) -> Option<(usize, usize)> {
+    let rest = name.strip_prefix("model.llm.layers.")?;
+    let (layer, rest) = rest.split_once(".mlp.experts.")?;
+    let (expert, leaf) = rest.split_once('.')?;
+    if leaf != "gate_up_proj.weight" {
+        return None;
+    }
+    Some((layer.parse().ok()?, expert.parse().ok()?))
 }
 
 /// Logical and physical K of the routed down projection: the SiTU width and
@@ -258,12 +293,16 @@ pub fn xts_down_dims(cfg: &crate::config::Inkling2Config) -> (usize, usize) {
 pub struct XtsLayerFacts {
     /// Every attention projection qt44 half is symmetric.
     pub dense_symmetric: bool,
-    /// Every routed expert gate_up / down qt44 half is symmetric.
+    /// Every routed expert gate_up / down half (qt44, or qt49 for a qt49 gate_up) is symmetric.
     pub experts_symmetric: bool,
     /// Attention sidecars of the layer (6).
     pub dense_sidecars: usize,
     /// Routed-expert sidecars of the layer (`2 * n_experts`).
     pub expert_sidecars: usize,
+    /// Wire quant type of the layer's 128 `gate_up_proj` experts: 44, or 49 (qt49 `MQ3G256V2`
+    /// symmetric) when the layer is a listed [`crate::config::Qt49Units`] unit. The 128 `down_proj`
+    /// experts are qt44 always.
+    pub gate_up_qt: u8,
 }
 
 /// Result of [`certify_xts`]: host-side facts the GPU upload and the route
@@ -320,12 +359,57 @@ fn xts_check_symmetric(name: &str, data: &[u8]) -> Result<(), String> {
     Ok(())
 }
 
-/// Validate one calibrated tensor (qt44 `[m, k]`, symmetric, exact bytes) and its
+/// [`xts_check_symmetric`] for a qt49 stream: per half `d >= +0` (sign clear, finite),
+/// `z_bits == f16_bits(-4*d)`; `d == 0` stores `z == ±0` and every code 4 (the HFQ reader's
+/// `mq3v2.symmetric` contract).
+fn xts_check_symmetric_qt49(name: &str, data: &[u8]) -> Result<(), String> {
+    if data.len() % MQ3V2_GROUP_BYTES != 0 {
+        return Err(format!(
+            "inkling2 xts: {name}: {} bytes is not a whole number of {MQ3V2_GROUP_BYTES}-byte qt49 groups",
+            data.len()
+        ));
+    }
+    // Eight code-4 values as one little-endian 3-byte octet.
+    const ALL_CODE4: [u8; 3] = [0x24, 0x49, 0x92];
+    for (g, grp) in data.chunks_exact(MQ3V2_GROUP_BYTES).enumerate() {
+        for h in 0..2 {
+            let d_bits = u16::from_le_bytes([grp[4 * h], grp[4 * h + 1]]);
+            let z_bits = u16::from_le_bytes([grp[4 * h + 2], grp[4 * h + 3]]);
+            let d = half::f16::from_bits(d_bits).to_f32();
+            let want = half::f16::from_f32(-4.0 * d).to_bits();
+            let header_ok = d_bits & 0x8000 == 0
+                && d.is_finite()
+                && if d == 0.0 {
+                    z_bits == 0 || z_bits == 0x8000
+                } else {
+                    z_bits == want && half::f16::from_bits(z_bits).to_f32().is_finite()
+                };
+            if !header_ok {
+                return Err(format!(
+                    "inkling2 xts: {name}: group {g} half {h} is not symmetric qt49: d=0x{d_bits:04x} \
+                     z=0x{z_bits:04x} expected z=0x{want:04x} with d finite and >= +0"
+                ));
+            }
+            if d == 0.0 {
+                let codes = &grp[8 + 48 * h..8 + 48 * (h + 1)];
+                if codes.chunks_exact(3).any(|o| o != ALL_CODE4) {
+                    return Err(format!(
+                        "inkling2 xts: {name}: group {g} half {h}: d == 0 but the codes are not all 4"
+                    ));
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Validate one calibrated tensor (`qt` 44 or 49 `[m, k]`, symmetric, exact bytes) and its
 /// F16 `[k]` sidecar (finite, > 0; for a down projection the tail
 /// `down_logical..k` is exactly 1.0). Returns the sidecar bytes.
 fn xts_check_calibrated<'a>(
     tensors: &'a HashMap<String, RawTensor>,
     name: &str,
+    qt: u8,
     m: usize,
     k: usize,
     down_logical: Option<usize>,
@@ -333,9 +417,18 @@ fn xts_check_calibrated<'a>(
     let t = tensors
         .get(name)
         .ok_or_else(|| format!("inkling2 xts: missing {name}"))?;
-    if t.info.quant_type != QT_MQ4G256V2 {
+    let group_bytes = match qt {
+        QT_MQ4G256V2 => MQ4V2_GROUP_BYTES,
+        QT_MQ3G256V2 => MQ3V2_GROUP_BYTES,
+        other => {
+            return Err(format!(
+                "inkling2 xts: {name}: no calibrated qt{other} layout"
+            ))
+        }
+    };
+    if t.info.quant_type != qt {
         return Err(format!(
-            "inkling2 xts: {name}: quant_type {} but the layout requires symmetric qt44",
+            "inkling2 xts: {name}: quant_type {} but the layout requires symmetric qt{qt}",
             t.info.quant_type
         ));
     }
@@ -350,16 +443,20 @@ fn xts_check_calibrated<'a>(
             "inkling2 xts: {name}: K {k} is not a multiple of 256"
         ));
     }
-    let want = m * (k / 256) * MQ4V2_GROUP_BYTES;
+    let want = m * (k / 256) * group_bytes;
     if t.data.len() != want {
         return Err(format!(
             "inkling2 xts: {name}: {} bytes, expected {m} rows x {} B = {want} (row stride {} B)",
             t.data.len(),
-            (k / 256) * MQ4V2_GROUP_BYTES,
-            (k / 256) * MQ4V2_GROUP_BYTES
+            (k / 256) * group_bytes,
+            (k / 256) * group_bytes
         ));
     }
-    xts_check_symmetric(name, &t.data)?;
+    if qt == QT_MQ3G256V2 {
+        xts_check_symmetric_qt49(name, &t.data)?;
+    } else {
+        xts_check_symmetric(name, &t.data)?;
+    }
     let sn = awq_sidecar_name(name);
     let s = tensors
         .get(&sn)
@@ -418,6 +515,7 @@ fn xts_certify_layer(
     tensors: &HashMap<String, RawTensor>,
     d: XtsDims,
     il: usize,
+    gate_up_qt: u8,
 ) -> Result<XtsLayerFacts, String> {
     use rayon::prelude::*;
     let p = format!("model.llm.layers.{il}.");
@@ -432,7 +530,7 @@ fn xts_certify_layer(
     let mut q_side: Option<&[u8]> = None;
     for (suffix, m, k) in dense {
         let name = format!("{p}{suffix}");
-        let side = xts_check_calibrated(tensors, &name, m, k, None)?;
+        let side = xts_check_calibrated(tensors, &name, QT_MQ4G256V2, m, k, None)?;
         match suffix {
             "attn.wq_du.weight" => q_side = Some(side),
             "attn.wr_du.weight" | "attn.gate_attn.weight" => {
@@ -465,7 +563,15 @@ fn xts_certify_layer(
         ));
     }
 
-    // One quant type per expert table: a mix is its own diagnostic.
+    // One quant type per expert table: a mix is its own diagnostic. The gate_up table is qt44
+    // unless the layer is a listed qt49 unit; the down table is qt44 always.
+    let want_qt = |leaf: &str| {
+        if leaf == "gate_up_proj" {
+            gate_up_qt
+        } else {
+            QT_MQ4G256V2
+        }
+    };
     let mut qts: Vec<(usize, &str, u8)> = Vec::new();
     for ex in 0..d.n_experts {
         for leaf in ["gate_up_proj", "down_proj"] {
@@ -476,11 +582,29 @@ fn xts_certify_layer(
             qts.push((ex, leaf, t.info.quant_type));
         }
     }
-    if let Some(&(ex, leaf, qt)) = qts.iter().find(|x| x.2 != QT_MQ4G256V2) {
-        let mixed = qts.iter().any(|x| x.2 != qt);
+    if let Some(&(ex, leaf, qt)) = qts.iter().find(|x| x.2 != want_qt(x.1)) {
+        let want = want_qt(leaf);
+        let mixed = qts.iter().any(|x| x.1 == leaf && x.2 != qt);
         return Err(format!(
-            "inkling2 xts: layer {il} routed-expert table {} (expert {ex} {leaf} is qt{qt}; the layout requires qt44 everywhere)",
-            if mixed { "mixes quant types" } else { "is uniformly not qt44" }
+            "inkling2 xts: layer {il} routed-expert table {} (expert {ex} {leaf} is qt{qt}; the layout requires qt{want} for {leaf}{})",
+            if mixed {
+                "mixes quant types".to_string()
+            } else {
+                format!("is uniformly not qt{want}")
+            },
+            if leaf == "gate_up_proj" && want == QT_MQ4G256V2 && qt == QT_MQ3G256V2 {
+                format!(
+                    "; layer {il} is not listed in the {} gate_up manifest",
+                    crate::config::QT49_UNITS_KEY
+                )
+            } else if leaf == "gate_up_proj" && want == QT_MQ3G256V2 {
+                format!(
+                    "; layer {il} is listed in the {} gate_up manifest",
+                    crate::config::QT49_UNITS_KEY
+                )
+            } else {
+                String::new()
+            }
         ));
     }
     let results: Vec<Result<(), String>> = (0..d.n_experts)
@@ -489,6 +613,7 @@ fn xts_certify_layer(
             xts_check_calibrated(
                 tensors,
                 &format!("{p}mlp.experts.{ex}.gate_up_proj.weight"),
+                gate_up_qt,
                 2 * d.inter,
                 d.e,
                 None,
@@ -496,6 +621,7 @@ fn xts_certify_layer(
             xts_check_calibrated(
                 tensors,
                 &format!("{p}mlp.experts.{ex}.down_proj.weight"),
+                QT_MQ4G256V2,
                 d.e,
                 d.phys,
                 Some(d.inter),
@@ -509,6 +635,7 @@ fn xts_certify_layer(
         experts_symmetric: true,
         dense_sidecars: 6,
         expert_sidecars: 2 * d.n_experts,
+        gate_up_qt,
     })
 }
 
@@ -535,7 +662,14 @@ pub fn certify_xts(
     };
     let layer_results: Vec<Result<XtsLayerFacts, String>> = (0..d.n_phys)
         .into_par_iter()
-        .map(|il| xts_certify_layer(tensors, d, il))
+        .map(|il| {
+            let gu_qt = if cfg.qt49.gate_up_is_qt49(il) {
+                QT_MQ3G256V2
+            } else {
+                QT_MQ4G256V2
+            };
+            xts_certify_layer(tensors, d, il, gu_qt)
+        })
         .collect();
     let mut layers = Vec::with_capacity(d.n_phys);
     for r in layer_results {
@@ -571,7 +705,15 @@ pub fn certify_xts(
 
     // Exact census: tensor classes and the sidecar name set.
     let n_calibrated = d.n_phys * (6 + 2 * d.n_experts);
+    if let Some(&l) = cfg.qt49.gate_up.iter().find(|&&l| l >= d.n_phys) {
+        return Err(format!(
+            "inkling2 xts: {} names gate_up layer {l}, but the model has {} physical layers",
+            crate::config::QT49_UNITS_KEY,
+            d.n_phys
+        ));
+    }
     let mut qt44 = 0usize;
+    let mut qt49 = 0usize;
     let mut first_qt13: Option<&str> = None;
     let mut n_qt13 = 0usize;
     let mut actual_sidecars: BTreeSet<&str> = BTreeSet::new();
@@ -580,6 +722,14 @@ pub fn certify_xts(
             actual_sidecars.insert(name.as_str());
         } else if t.info.quant_type == QT_MQ4G256V2 {
             qt44 += 1;
+        } else if t.info.quant_type == QT_MQ3G256V2 {
+            // qt49 is admitted for routed-expert gate_up only (by name).
+            if routed_gate_up_unit(name).is_none() {
+                return Err(format!(
+                    "inkling2 xts: {name} is qt49; only routed-expert gate_up tensors may be qt49"
+                ));
+            }
+            qt49 += 1;
         } else if t.info.quant_type == QT_MQ4G256 {
             n_qt13 += 1;
             first_qt13.get_or_insert(name.as_str());
@@ -591,9 +741,17 @@ pub fn certify_xts(
             first_qt13.unwrap_or("?")
         ));
     }
-    if qt44 != n_calibrated + 2 {
+    let want_qt49 = cfg.qt49.gate_up.len() * d.n_experts;
+    if qt49 != want_qt49 {
         return Err(format!(
-            "inkling2 xts: {qt44} qt44 tensors, expected {} ({n_calibrated} calibrated + embed + unembed)",
+            "inkling2 xts: {qt49} qt49 tensors, but {} lists {} gate_up layers ({want_qt49} tensors)",
+            crate::config::QT49_UNITS_KEY,
+            cfg.qt49.gate_up.len()
+        ));
+    }
+    if qt44 + qt49 != n_calibrated + 2 {
+        return Err(format!(
+            "inkling2 xts: {qt44} qt44 + {qt49} qt49 tensors, expected {} ({n_calibrated} calibrated + embed + unembed)",
             n_calibrated + 2
         ));
     }
@@ -1680,5 +1838,248 @@ pub(crate) mod xts_tests {
         assert_eq!(got, base);
         // legacy expert counting ignores sidecars either way
         assert_eq!(w.expert_tensor_count(), cfg.n_phys * cfg.n_experts * 2);
+    }
+}
+
+#[cfg(test)]
+mod qt49_tests {
+    use super::xts_tests::{build, put, tiny_cfg};
+    use super::*;
+
+    fn f16b(v: f32) -> u16 {
+        half::f16::from_f32(v).to_bits()
+    }
+
+    /// `m` rows of `k` weights as symmetric qt49 groups (every 5th half has d == 0, all code 4).
+    fn sym_qt49(m: usize, k: usize, salt: usize) -> Vec<u8> {
+        let mut out = Vec::new();
+        for g in 0..m * (k / 256) {
+            let mut grp = [0u8; MQ3V2_GROUP_BYTES];
+            for h in 0..2 {
+                let zero = (g + h + salt) % 5 == 0;
+                let d = if zero {
+                    0.0
+                } else {
+                    ((g + salt) % 7 + 1) as f32 * 0.01
+                };
+                let d_bits = f16b(d);
+                let z = if zero {
+                    0x8000
+                } else {
+                    f16b(-4.0 * half::f16::from_bits(d_bits).to_f32())
+                };
+                grp[4 * h..4 * h + 2].copy_from_slice(&d_bits.to_le_bytes());
+                grp[4 * h + 2..4 * h + 4].copy_from_slice(&z.to_le_bytes());
+                for o in 0..16 {
+                    let mut v = 0u32;
+                    for j in 0..8 {
+                        let c = if zero {
+                            4
+                        } else {
+                            (o * 5 + j * 3 + g + salt) % 8
+                        };
+                        v |= (c as u32) << (3 * j);
+                    }
+                    let at = 8 + 48 * h + 3 * o;
+                    grp[at..at + 3].copy_from_slice(&v.to_le_bytes()[..3]);
+                }
+            }
+            out.extend_from_slice(&grp);
+        }
+        out
+    }
+
+    fn gu_name(il: usize, ex: usize) -> String {
+        format!("model.llm.layers.{il}.mlp.experts.{ex}.gate_up_proj.weight")
+    }
+
+    /// Tiny layout with the gate_up experts of `layers` stored as qt49 (and listed, or not).
+    fn with_qt49(
+        layers: &[usize],
+        list: bool,
+    ) -> (crate::config::Inkling2Config, HashMap<String, RawTensor>) {
+        let mut cfg = tiny_cfg();
+        let mut map = build(&cfg);
+        for &il in layers {
+            for ex in 0..cfg.n_experts {
+                let name = gu_name(il, ex);
+                put(
+                    &mut map,
+                    &name,
+                    49,
+                    &[2 * cfg.inter, cfg.n_embd],
+                    sym_qt49(2 * cfg.inter, cfg.n_embd, il + ex),
+                );
+            }
+        }
+        if list {
+            cfg.qt49.gate_up = layers.to_vec();
+        }
+        (cfg, map)
+    }
+
+    fn err_of(cfg: &crate::config::Inkling2Config, map: &HashMap<String, RawTensor>) -> String {
+        certify_xts(map, cfg)
+            .err()
+            .expect("certification must fail")
+    }
+
+    #[test]
+    fn a_listed_qt49_gate_up_layer_certifies_and_carries_its_wire() {
+        let (cfg, map) = with_qt49(&[1], true);
+        let cert = certify_xts(&map, &cfg).unwrap();
+        assert_eq!(cert.symmetric_layers(), 2);
+        assert_eq!(
+            cert.layers.iter().map(|l| l.gate_up_qt).collect::<Vec<_>>(),
+            [44, 49]
+        );
+        assert!(cert.layers.iter().all(|l| l.experts_symmetric));
+        // every layer qt49 is fine too; none is the qt44 artifact
+        let (cfg, map) = with_qt49(&[0, 1], true);
+        assert_eq!(
+            certify_xts(&map, &cfg)
+                .unwrap()
+                .layers
+                .iter()
+                .filter(|l| l.gate_up_qt == 49)
+                .count(),
+            2
+        );
+        let cfg = tiny_cfg();
+        assert!(certify_xts(&build(&cfg), &cfg)
+            .unwrap()
+            .layers
+            .iter()
+            .all(|l| l.gate_up_qt == 44));
+    }
+
+    #[test]
+    fn qt49_outside_the_manifest_or_manifest_without_qt49_is_refused() {
+        // qt49 tensors, nothing listed
+        let (cfg, map) = with_qt49(&[1], false);
+        let e = err_of(&cfg, &map);
+        assert!(e.contains("layer 1") && e.contains("not listed"), "{e}");
+        // listed layer whose tensors are qt44
+        let (mut cfg, map) = with_qt49(&[], false);
+        cfg.qt49.gate_up = vec![1];
+        let e = err_of(&cfg, &map);
+        assert!(e.contains("layer 1") && e.contains("is listed"), "{e}");
+        // a listed layer past the model
+        let (mut cfg, map) = with_qt49(&[1], true);
+        cfg.qt49.gate_up = vec![1, 5];
+        assert!(err_of(&cfg, &map).contains("layer 5"));
+    }
+
+    #[test]
+    fn a_mixed_gate_up_table_is_refused() {
+        let (cfg, mut map) = with_qt49(&[1], true);
+        // expert 1 of the listed layer goes back to qt44
+        put(
+            &mut map,
+            &gu_name(1, 1),
+            44,
+            &[2 * cfg.inter, cfg.n_embd],
+            xts_tests::sym_qt44(2 * cfg.inter, cfg.n_embd, 1),
+        );
+        let e = err_of(&cfg, &map);
+        assert!(
+            e.contains("layer 1") && e.contains("mixes quant types"),
+            "{e}"
+        );
+    }
+
+    #[test]
+    fn asymmetric_or_malformed_qt49_groups_are_rejected_by_name() {
+        let name = gu_name(1, 1);
+        // z no longer -4 d (group 1 half 1)
+        let (cfg, mut map) = with_qt49(&[1], true);
+        let t = map.get_mut(&name).unwrap();
+        let at = MQ3V2_GROUP_BYTES + 4;
+        let d = u16::from_le_bytes([t.data[at], t.data[at + 1]]);
+        assert_ne!(d & 0x7FFF, 0, "fixture: group 1 half 1 has a live scale");
+        t.data[at + 2..at + 4].copy_from_slice(&f16b(0.5).to_le_bytes());
+        let e = err_of(&cfg, &map);
+        assert!(
+            e.contains(&name) && e.contains("group 1 half 1") && e.contains("not symmetric qt49"),
+            "{e}"
+        );
+        // negative d
+        let (cfg, mut map) = with_qt49(&[1], true);
+        let t = map.get_mut(&name).unwrap();
+        t.data[1] |= 0x80;
+        assert!(err_of(&cfg, &map).contains("group 0 half 0"));
+        // d == 0 with a code other than 4: find the first d == 0 half and break its payload
+        let (cfg, mut map) = with_qt49(&[1], true);
+        let t = map.get_mut(&name).unwrap();
+        let (g, h) = (0..t.data.len() / MQ3V2_GROUP_BYTES)
+            .flat_map(|g| [(g, 0usize), (g, 1)])
+            .find(|&(g, h)| {
+                let at = g * MQ3V2_GROUP_BYTES + 4 * h;
+                t.data[at] == 0 && t.data[at + 1] == 0
+            })
+            .expect("fixture has a zero-scale half");
+        t.data[g * MQ3V2_GROUP_BYTES + 8 + 48 * h] = 0x25;
+        let e = err_of(&cfg, &map);
+        assert!(
+            e.contains(&format!("group {g} half {h}")) && e.contains("codes are not all 4"),
+            "{e}"
+        );
+        // z = +0 on a zero-scale half is the reader's accepted spelling
+        let (cfg, mut map) = with_qt49(&[1], true);
+        let t = map.get_mut(&name).unwrap();
+        let (g, h) = (0..t.data.len() / MQ3V2_GROUP_BYTES)
+            .flat_map(|g| [(g, 0usize), (g, 1)])
+            .find(|&(g, h)| {
+                let at = g * MQ3V2_GROUP_BYTES + 4 * h;
+                t.data[at] == 0 && t.data[at + 1] == 0
+            })
+            .unwrap();
+        let at = g * MQ3V2_GROUP_BYTES + 4 * h + 2;
+        t.data[at..at + 2].copy_from_slice(&0u16.to_le_bytes());
+        certify_xts(&map, &cfg).unwrap();
+    }
+
+    #[test]
+    fn qt49_is_refused_everywhere_but_routed_gate_up() {
+        // the down site
+        let (cfg, mut map) = with_qt49(&[1], true);
+        let dn = "model.llm.layers.0.mlp.experts.0.down_proj.weight";
+        map.get_mut(dn).unwrap().info.quant_type = 49;
+        let e = err_of(&cfg, &map);
+        assert!(
+            e.contains("layer 0")
+                && e.contains("expert 0 down_proj is qt49")
+                && e.contains("requires qt44 for down_proj"),
+            "{e}"
+        );
+        // a dense projection
+        let (cfg, mut map) = with_qt49(&[1], true);
+        let wq = "model.llm.layers.0.attn.wq_du.weight";
+        map.get_mut(wq).unwrap().info.quant_type = 49;
+        assert!(err_of(&cfg, &map).contains(wq));
+        // a stray tensor
+        let (cfg, mut map) = with_qt49(&[1], true);
+        put(
+            &mut map,
+            "model.llm.layers.0.stray.weight",
+            49,
+            &[1, 256],
+            vec![0; MQ3V2_GROUP_BYTES],
+        );
+        assert!(err_of(&cfg, &map).contains("only routed-expert gate_up tensors may be qt49"));
+    }
+
+    #[test]
+    fn gate_up_names_are_exactly_the_weights_not_the_sidecars() {
+        assert_eq!(routed_gate_up_unit(&gu_name(7, 31)), Some((7, 31)));
+        for no in [
+            "model.llm.layers.7.mlp.experts.31.gate_up_proj.awq_scale.weight",
+            "model.llm.layers.7.mlp.experts.31.down_proj.weight",
+            "model.llm.layers.7.mlp.gate.weight",
+            "model.llm.layers.x.mlp.experts.31.gate_up_proj.weight",
+            "model.llm.embed.weight",
+        ] {
+            assert_eq!(routed_gate_up_unit(no), None, "{no}");
+        }
     }
 }

@@ -3483,6 +3483,18 @@ fn experts_rows(
         .xts
         .as_ref()
         .ok_or("inkling2 prefill: layer without the typed-XTS tables")?;
+    // qt49 (`MQ3G256V2`) gate_up runs the grouped W3A8 core only: the expanded indexed chain of the
+    // row-exact mode and the grouped A4 / FP8 / F16 tiers have no qt49 kernel and are not product
+    // routes for a 3-bit-GU artifact (the load refuses them: `gpu::qt49_routes_admitted`).
+    if xl.gu_dtype == DType::MQ3G256V2
+        && !(c.mode.grouped && c.routes.experts == PrefillActTier::A8)
+    {
+        return Err(format!(
+            "inkling2 prefill: qt49 gate_up experts run only the grouped A8 core (mode grouped={}, experts tier {:?}); \
+             the expanded indexed chain and the A4/FP8/F16 grouped tiers have no qt49 kernel",
+            c.mode.grouped, c.routes.experts
+        ));
+    }
     let n = c.rows;
     let e = cfg.n_embd;
     let inter = cfg.inter;
@@ -3674,6 +3686,7 @@ fn experts_rows(
             let y_gu = ar.push(view(&c.scratch.y_gu, 0, &[m_total * 2 * inter])?);
             let gu_tables = GroupedQt44Tables {
                 expert_weight_ptrs: &xl.gu_ptrs,
+                weight_dtype: xl.gu_dtype,
                 expert_tile_ids: ar.get(tiles),
                 expert_offsets: ar.get(offsets),
                 sorted_slot_index: ar.get(sorted),
@@ -3837,6 +3850,7 @@ fn experts_rows(
             };
             let dn_tables = GroupedQt44Tables {
                 expert_weight_ptrs: &xl.down_ptrs,
+                weight_dtype: DType::MQ4G256V2,
                 expert_tile_ids: ar.get(tiles),
                 expert_offsets: ar.get(offsets),
                 sorted_slot_index: ar.get(sorted),
