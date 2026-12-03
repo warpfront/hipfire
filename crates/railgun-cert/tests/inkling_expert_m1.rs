@@ -92,22 +92,22 @@ const OBJECTS_QT49: [(&str, &[u8], &str, &str, &str); 3] = [
         "gfx1100",
         include_bytes!("fixtures/inkling_moe_grouped_qt49_a8_sym_m1.gfx1100.hsaco"),
         include_str!("fixtures/inkling_moe_grouped_qt49_a8_sym_m1.gfx1100.radiowave.json"),
-        "d905f1cb6ec12d35fe662b53ef8090c53b96b0637b15352b78a5fb7e1bf46106",
-        "8f8b2571ad066ae780d04acf5111ab0b874d96cd87891582999ef0d6ef600e30",
+        "13d915dd19839e0a68f5d96bc26be0534dbd780c70e75bd2d9232b2823c55dd8",
+        "bf49dbfd84ebba0ef8f9436959e7dc77ba5c56c1c0082ecd727b55220b37ec19",
     ),
     (
         "gfx1201",
         include_bytes!("fixtures/inkling_moe_grouped_qt49_a8_sym_m1.gfx1201.hsaco"),
         include_str!("fixtures/inkling_moe_grouped_qt49_a8_sym_m1.gfx1201.radiowave.json"),
-        "d4fc031d3fc77d55e0d32c01293197a3dc1a1c24939b6cecd43c939c0820b470",
-        "5e7e8dc18b734e6bbcd3653efd004e483a0d2df8cb4acaa14ebe8bc618594c8a",
+        "69158034689a664ddd1255fc70bdf901604fab8c34a56c2c08699c4b20016031",
+        "abdd3e2b604fbcab75319ca0441779e03593bab5020c81f00765f291577111a7",
     ),
     (
         "gfx1151",
         include_bytes!("fixtures/inkling_moe_grouped_qt49_a8_sym_m1.gfx1151.hsaco"),
         include_str!("fixtures/inkling_moe_grouped_qt49_a8_sym_m1.gfx1151.radiowave.json"),
-        "5dfd71d53dcbaa8848816576908208fe9c7520a4532935b775a45e3037185f28",
-        "bc4e32aac397a2b2e291be88e7c1b27a9dd22856bc56147335de73f8095135e6",
+        "3fc2eeded6061c5776ddc139cd504291e56fd8429db65bcf0a82df8119267d57",
+        "d3ea7732eb37a27aed7dd1bd69557485b7f24417b0f69807e923698248c7b428",
     ),
 ];
 

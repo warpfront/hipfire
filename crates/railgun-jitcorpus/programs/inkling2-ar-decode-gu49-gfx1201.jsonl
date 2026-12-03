@@ -17,7 +17,7 @@
 {"kind": "kernel", "symbol": "inkling2_fz_mix_norm_rot_f32", "module": "inkling2_fuse", "sha256": "af7cb82bc28c49f3cbd43255de9b319f97b5700641cd6d0b60f1b84675a91b64", "launches": 121}
 {"kind": "kernel", "symbol": "gemm_f16_wmma_n16_gfx12", "module": "gemm_f16_wmma_mb8_gfx12", "sha256": "57fa22e69c52a6372ff25d64dc18c00cd3891b627741f33985efe4f96b9b76c1", "launches": 48}
 {"kind": "kernel", "symbol": "inkling2_fz_route_row_f32", "module": "inkling2_fuse_row", "sha256": "71b1567eeea803dfe8dede0b7bc660ad299b88a6cd1ea2433aa41809db74030d", "launches": 48}
-{"kind": "kernel", "symbol": "moe_grouped_qt49_a8_sym_m1_gu", "module": "moe_grouped_qt49_a8_sym_m1", "sha256": "d4fc031d3fc77d55e0d32c01293197a3dc1a1c24939b6cecd43c939c0820b470", "launches": 48}
+{"kind": "kernel", "symbol": "moe_grouped_qt49_a8_sym_m1_gu", "module": "moe_grouped_qt49_a8_sym_m1", "sha256": "69158034689a664ddd1255fc70bdf901604fab8c34a56c2c08699c4b20016031", "launches": 48}
 {"kind": "kernel", "symbol": "moe_grouped_qt44_a8_sym_m1_down", "module": "moe_grouped_qt44_a8_sym_m1", "sha256": "3a8be91aba880e187121d20dba6621aa4dfb82591d4f66ddbc97ad8fd9b47898", "launches": 48}
 {"kind": "kernel", "symbol": "ffn_situ_grouped_rotate_i8_gfx1201", "module": "ffn_grouped_activation_rotate_i8_gfx1201", "sha256": "622ed36712c7c4164675d13a85864849f862296cd4581e2a8b546c8b28e9d79e", "launches": 48}
 {"kind": "kernel", "symbol": "ffn_moe_combine_f32_w2", "module": "ffn_moe_combine_policy_w2", "sha256": "a70919e8ccc9a75350588c7aa13335865049a56fd8463a9bd0b45422780c4956", "launches": 48}

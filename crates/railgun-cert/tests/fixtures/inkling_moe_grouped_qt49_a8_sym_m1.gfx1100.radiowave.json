@@ -1,9 +1,9 @@
 {
   "schema_version": 5,
   "compiler": "radiowave",
-  "generated_unix_seconds": 1796258686,
-  "source": "moe_grouped_qt49_a8_sym_m1.hip",
-  "output": "moe_grouped_qt49_a8_sym_m1.hsaco",
+  "generated_unix_seconds": 1796306256,
+  "source": "/home/kaden/qcal/release-0.5.0/inkling/lowbit/tgt-repack/tmp/qt49_m1_cert_gfx1100/m1/moe_grouped_qt49_a8_sym_m1.hip",
+  "output": "/home/kaden/qcal/release-0.5.0/inkling/lowbit/tgt-repack/tmp/qt49_m1_cert_gfx1100/m1/moe_grouped_qt49_a8_sym_m1.hsaco",
   "arch": "gfx1100",
   "wavefront": "wave32",
   "scheduler_profile": "default",
@@ -14,9 +14,9 @@
     "hipfire-kernel-cache",
     "moe_grouped_qt49_a8_sym_m1"
   ],
-  "source_sha256": "1db8a51cadaac86f744bea9e6a6b33436832921b7cc8dbc801b9d1ba6dafda38",
+  "source_sha256": "630273841eddfed96cc04fcc76dc9bac16060a3f78ad0e319d84c25d0e16c4da",
   "support_header_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
-  "output_sha256": "d905f1cb6ec12d35fe662b53ef8090c53b96b0637b15352b78a5fb7e1bf46106",
+  "output_sha256": "13d915dd19839e0a68f5d96bc26be0534dbd780c70e75bd2d9232b2823c55dd8",
   "inspection": {
     "bundle_target": "hipv4-amdgcn-amd-amdhsa--gfx1100",
     "identity": {
@@ -32,7 +32,7 @@
       {
         "name": "moe_grouped_qt49_a8_sym_m1_gu",
         "wavefront_size": 32,
-        "vgpr_count": 99,
+        "vgpr_count": 103,
         "sgpr_count": 26,
         "vgpr_spill_count": 0,
         "sgpr_spill_count": 0,
@@ -125,7 +125,7 @@
           }
         ],
         "instructions": {
-          "static_instructions": 1035,
+          "static_instructions": 701,
           "buffer_loads": 0,
           "buffer_stores": 0,
           "global_loads": 2,
@@ -136,8 +136,8 @@
           "kernarg_scalar_loads": 5,
           "scalar_buffer_loads": 0,
           "unknown_scalar_loads": 3,
-          "wait_instructions": 112,
-          "delay_alu_instructions": 62,
+          "wait_instructions": 83,
+          "delay_alu_instructions": 43,
           "memory_clause_instructions": 5,
           "max_consecutive_vmem_instructions": 15
         }
@@ -145,7 +145,7 @@
       {
         "name": "moe_grouped_qt49_a8_sym_m1_gu_p1",
         "wavefront_size": 32,
-        "vgpr_count": 99,
+        "vgpr_count": 103,
         "sgpr_count": 26,
         "vgpr_spill_count": 0,
         "sgpr_spill_count": 0,
@@ -238,7 +238,7 @@
           }
         ],
         "instructions": {
-          "static_instructions": 1035,
+          "static_instructions": 701,
           "buffer_loads": 0,
           "buffer_stores": 0,
           "global_loads": 2,
@@ -249,8 +249,8 @@
           "kernarg_scalar_loads": 5,
           "scalar_buffer_loads": 0,
           "unknown_scalar_loads": 3,
-          "wait_instructions": 112,
-          "delay_alu_instructions": 62,
+          "wait_instructions": 83,
+          "delay_alu_instructions": 43,
           "memory_clause_instructions": 5,
           "max_consecutive_vmem_instructions": 15
         }
@@ -258,7 +258,7 @@
       {
         "name": "moe_grouped_qt49_a8_sym_m1_gu_p2",
         "wavefront_size": 32,
-        "vgpr_count": 99,
+        "vgpr_count": 103,
         "sgpr_count": 26,
         "vgpr_spill_count": 0,
         "sgpr_spill_count": 0,
@@ -351,7 +351,7 @@
           }
         ],
         "instructions": {
-          "static_instructions": 1033,
+          "static_instructions": 701,
           "buffer_loads": 0,
           "buffer_stores": 0,
           "global_loads": 2,
@@ -362,692 +362,14 @@
           "kernarg_scalar_loads": 5,
           "scalar_buffer_loads": 0,
           "unknown_scalar_loads": 3,
-          "wait_instructions": 109,
-          "delay_alu_instructions": 59,
+          "wait_instructions": 83,
+          "delay_alu_instructions": 43,
           "memory_clause_instructions": 5,
           "max_consecutive_vmem_instructions": 15
         }
       },
       {
         "name": "moe_grouped_qt49_a8_sym_m1_gu_p3",
-        "wavefront_size": 32,
-        "vgpr_count": 99,
-        "sgpr_count": 26,
-        "vgpr_spill_count": 0,
-        "sgpr_spill_count": 0,
-        "private_segment_fixed_size": 0,
-        "mutable_read_cache": "scalar_or_unknown",
-        "arguments": [
-          {
-            "offset": 0,
-            "size": 8,
-            "value_kind": "global_buffer",
-            "address_space": "global",
-            "actual_access": "read_only"
-          },
-          {
-            "offset": 8,
-            "size": 8,
-            "value_kind": "global_buffer",
-            "address_space": "global",
-            "actual_access": "read_only"
-          },
-          {
-            "offset": 16,
-            "size": 8,
-            "value_kind": "global_buffer",
-            "address_space": "global",
-            "actual_access": "read_only"
-          },
-          {
-            "offset": 24,
-            "size": 8,
-            "value_kind": "global_buffer",
-            "address_space": "global",
-            "actual_access": "read_only"
-          },
-          {
-            "offset": 32,
-            "size": 8,
-            "value_kind": "global_buffer",
-            "address_space": "global",
-            "actual_access": "read_only"
-          },
-          {
-            "offset": 40,
-            "size": 8,
-            "value_kind": "global_buffer",
-            "address_space": "global",
-            "actual_access": "write_only"
-          },
-          {
-            "offset": 48,
-            "size": 4,
-            "value_kind": "by_value",
-            "address_space": null,
-            "actual_access": null
-          },
-          {
-            "offset": 52,
-            "size": 4,
-            "value_kind": "by_value",
-            "address_space": null,
-            "actual_access": null
-          },
-          {
-            "offset": 56,
-            "size": 4,
-            "value_kind": "by_value",
-            "address_space": null,
-            "actual_access": null
-          },
-          {
-            "offset": 60,
-            "size": 4,
-            "value_kind": "by_value",
-            "address_space": null,
-            "actual_access": null
-          },
-          {
-            "offset": 64,
-            "size": 4,
-            "value_kind": "by_value",
-            "address_space": null,
-            "actual_access": null
-          },
-          {
-            "offset": 68,
-            "size": 4,
-            "value_kind": "by_value",
-            "address_space": null,
-            "actual_access": null
-          }
-        ],
-        "instructions": {
-          "static_instructions": 980,
-          "buffer_loads": 0,
-          "buffer_stores": 0,
-          "global_loads": 2,
-          "global_stores": 4,
-          "flat_loads": 27,
-          "flat_stores": 0,
-          "scalar_loads": 8,
-          "kernarg_scalar_loads": 5,
-          "scalar_buffer_loads": 0,
-          "unknown_scalar_loads": 3,
-          "wait_instructions": 97,
-          "delay_alu_instructions": 49,
-          "memory_clause_instructions": 5,
-          "max_consecutive_vmem_instructions": 15
-        }
-      },
-      {
-        "name": "moe_grouped_qt49_a8_sym_m1_gu_p4",
-        "wavefront_size": 32,
-        "vgpr_count": 99,
-        "sgpr_count": 26,
-        "vgpr_spill_count": 0,
-        "sgpr_spill_count": 0,
-        "private_segment_fixed_size": 0,
-        "mutable_read_cache": "scalar_or_unknown",
-        "arguments": [
-          {
-            "offset": 0,
-            "size": 8,
-            "value_kind": "global_buffer",
-            "address_space": "global",
-            "actual_access": "read_only"
-          },
-          {
-            "offset": 8,
-            "size": 8,
-            "value_kind": "global_buffer",
-            "address_space": "global",
-            "actual_access": "read_only"
-          },
-          {
-            "offset": 16,
-            "size": 8,
-            "value_kind": "global_buffer",
-            "address_space": "global",
-            "actual_access": "read_only"
-          },
-          {
-            "offset": 24,
-            "size": 8,
-            "value_kind": "global_buffer",
-            "address_space": "global",
-            "actual_access": "read_only"
-          },
-          {
-            "offset": 32,
-            "size": 8,
-            "value_kind": "global_buffer",
-            "address_space": "global",
-            "actual_access": "read_only"
-          },
-          {
-            "offset": 40,
-            "size": 8,
-            "value_kind": "global_buffer",
-            "address_space": "global",
-            "actual_access": "write_only"
-          },
-          {
-            "offset": 48,
-            "size": 4,
-            "value_kind": "by_value",
-            "address_space": null,
-            "actual_access": null
-          },
-          {
-            "offset": 52,
-            "size": 4,
-            "value_kind": "by_value",
-            "address_space": null,
-            "actual_access": null
-          },
-          {
-            "offset": 56,
-            "size": 4,
-            "value_kind": "by_value",
-            "address_space": null,
-            "actual_access": null
-          },
-          {
-            "offset": 60,
-            "size": 4,
-            "value_kind": "by_value",
-            "address_space": null,
-            "actual_access": null
-          },
-          {
-            "offset": 64,
-            "size": 4,
-            "value_kind": "by_value",
-            "address_space": null,
-            "actual_access": null
-          },
-          {
-            "offset": 68,
-            "size": 4,
-            "value_kind": "by_value",
-            "address_space": null,
-            "actual_access": null
-          }
-        ],
-        "instructions": {
-          "static_instructions": 1022,
-          "buffer_loads": 0,
-          "buffer_stores": 0,
-          "global_loads": 2,
-          "global_stores": 4,
-          "flat_loads": 27,
-          "flat_stores": 0,
-          "scalar_loads": 8,
-          "kernarg_scalar_loads": 5,
-          "scalar_buffer_loads": 0,
-          "unknown_scalar_loads": 3,
-          "wait_instructions": 103,
-          "delay_alu_instructions": 53,
-          "memory_clause_instructions": 5,
-          "max_consecutive_vmem_instructions": 15
-        }
-      },
-      {
-        "name": "moe_grouped_qt49_a8_sym_m1_gu_p5",
-        "wavefront_size": 32,
-        "vgpr_count": 97,
-        "sgpr_count": 24,
-        "vgpr_spill_count": 0,
-        "sgpr_spill_count": 0,
-        "private_segment_fixed_size": 0,
-        "mutable_read_cache": "scalar_or_unknown",
-        "arguments": [
-          {
-            "offset": 0,
-            "size": 8,
-            "value_kind": "global_buffer",
-            "address_space": "global",
-            "actual_access": "read_only"
-          },
-          {
-            "offset": 8,
-            "size": 8,
-            "value_kind": "global_buffer",
-            "address_space": "global",
-            "actual_access": "read_only"
-          },
-          {
-            "offset": 16,
-            "size": 8,
-            "value_kind": "global_buffer",
-            "address_space": "global",
-            "actual_access": "read_only"
-          },
-          {
-            "offset": 24,
-            "size": 8,
-            "value_kind": "global_buffer",
-            "address_space": "global",
-            "actual_access": "read_only"
-          },
-          {
-            "offset": 32,
-            "size": 8,
-            "value_kind": "global_buffer",
-            "address_space": "global",
-            "actual_access": "read_only"
-          },
-          {
-            "offset": 40,
-            "size": 8,
-            "value_kind": "global_buffer",
-            "address_space": "global",
-            "actual_access": "write_only"
-          },
-          {
-            "offset": 48,
-            "size": 4,
-            "value_kind": "by_value",
-            "address_space": null,
-            "actual_access": null
-          },
-          {
-            "offset": 52,
-            "size": 4,
-            "value_kind": "by_value",
-            "address_space": null,
-            "actual_access": null
-          },
-          {
-            "offset": 56,
-            "size": 4,
-            "value_kind": "by_value",
-            "address_space": null,
-            "actual_access": null
-          },
-          {
-            "offset": 60,
-            "size": 4,
-            "value_kind": "by_value",
-            "address_space": null,
-            "actual_access": null
-          },
-          {
-            "offset": 64,
-            "size": 4,
-            "value_kind": "by_value",
-            "address_space": null,
-            "actual_access": null
-          },
-          {
-            "offset": 68,
-            "size": 4,
-            "value_kind": "by_value",
-            "address_space": null,
-            "actual_access": null
-          }
-        ],
-        "instructions": {
-          "static_instructions": 992,
-          "buffer_loads": 0,
-          "buffer_stores": 0,
-          "global_loads": 2,
-          "global_stores": 3,
-          "flat_loads": 27,
-          "flat_stores": 0,
-          "scalar_loads": 8,
-          "kernarg_scalar_loads": 5,
-          "scalar_buffer_loads": 0,
-          "unknown_scalar_loads": 3,
-          "wait_instructions": 102,
-          "delay_alu_instructions": 52,
-          "memory_clause_instructions": 5,
-          "max_consecutive_vmem_instructions": 15
-        }
-      },
-      {
-        "name": "moe_grouped_qt49_a8_sym_m1_gu_p6",
-        "wavefront_size": 32,
-        "vgpr_count": 99,
-        "sgpr_count": 28,
-        "vgpr_spill_count": 0,
-        "sgpr_spill_count": 0,
-        "private_segment_fixed_size": 0,
-        "mutable_read_cache": "scalar_or_unknown",
-        "arguments": [
-          {
-            "offset": 0,
-            "size": 8,
-            "value_kind": "global_buffer",
-            "address_space": "global",
-            "actual_access": "read_only"
-          },
-          {
-            "offset": 8,
-            "size": 8,
-            "value_kind": "global_buffer",
-            "address_space": "global",
-            "actual_access": "read_only"
-          },
-          {
-            "offset": 16,
-            "size": 8,
-            "value_kind": "global_buffer",
-            "address_space": "global",
-            "actual_access": "read_only"
-          },
-          {
-            "offset": 24,
-            "size": 8,
-            "value_kind": "global_buffer",
-            "address_space": "global",
-            "actual_access": "read_only"
-          },
-          {
-            "offset": 32,
-            "size": 8,
-            "value_kind": "global_buffer",
-            "address_space": "global",
-            "actual_access": "read_only"
-          },
-          {
-            "offset": 40,
-            "size": 8,
-            "value_kind": "global_buffer",
-            "address_space": "global",
-            "actual_access": "write_only"
-          },
-          {
-            "offset": 48,
-            "size": 4,
-            "value_kind": "by_value",
-            "address_space": null,
-            "actual_access": null
-          },
-          {
-            "offset": 52,
-            "size": 4,
-            "value_kind": "by_value",
-            "address_space": null,
-            "actual_access": null
-          },
-          {
-            "offset": 56,
-            "size": 4,
-            "value_kind": "by_value",
-            "address_space": null,
-            "actual_access": null
-          },
-          {
-            "offset": 60,
-            "size": 4,
-            "value_kind": "by_value",
-            "address_space": null,
-            "actual_access": null
-          },
-          {
-            "offset": 64,
-            "size": 4,
-            "value_kind": "by_value",
-            "address_space": null,
-            "actual_access": null
-          },
-          {
-            "offset": 68,
-            "size": 4,
-            "value_kind": "by_value",
-            "address_space": null,
-            "actual_access": null
-          }
-        ],
-        "instructions": {
-          "static_instructions": 1022,
-          "buffer_loads": 0,
-          "buffer_stores": 0,
-          "global_loads": 2,
-          "global_stores": 4,
-          "flat_loads": 27,
-          "flat_stores": 0,
-          "scalar_loads": 6,
-          "kernarg_scalar_loads": 4,
-          "scalar_buffer_loads": 0,
-          "unknown_scalar_loads": 2,
-          "wait_instructions": 113,
-          "delay_alu_instructions": 64,
-          "memory_clause_instructions": 5,
-          "max_consecutive_vmem_instructions": 15
-        }
-      },
-      {
-        "name": "moe_grouped_qt49_a8_sym_m1_gu_p7",
-        "wavefront_size": 32,
-        "vgpr_count": 97,
-        "sgpr_count": 26,
-        "vgpr_spill_count": 0,
-        "sgpr_spill_count": 0,
-        "private_segment_fixed_size": 0,
-        "mutable_read_cache": "scalar_or_unknown",
-        "arguments": [
-          {
-            "offset": 0,
-            "size": 8,
-            "value_kind": "global_buffer",
-            "address_space": "global",
-            "actual_access": "read_only"
-          },
-          {
-            "offset": 8,
-            "size": 8,
-            "value_kind": "global_buffer",
-            "address_space": "global",
-            "actual_access": "read_only"
-          },
-          {
-            "offset": 16,
-            "size": 8,
-            "value_kind": "global_buffer",
-            "address_space": "global",
-            "actual_access": "read_only"
-          },
-          {
-            "offset": 24,
-            "size": 8,
-            "value_kind": "global_buffer",
-            "address_space": "global",
-            "actual_access": "read_only"
-          },
-          {
-            "offset": 32,
-            "size": 8,
-            "value_kind": "global_buffer",
-            "address_space": "global",
-            "actual_access": "read_only"
-          },
-          {
-            "offset": 40,
-            "size": 8,
-            "value_kind": "global_buffer",
-            "address_space": "global",
-            "actual_access": "write_only"
-          },
-          {
-            "offset": 48,
-            "size": 4,
-            "value_kind": "by_value",
-            "address_space": null,
-            "actual_access": null
-          },
-          {
-            "offset": 52,
-            "size": 4,
-            "value_kind": "by_value",
-            "address_space": null,
-            "actual_access": null
-          },
-          {
-            "offset": 56,
-            "size": 4,
-            "value_kind": "by_value",
-            "address_space": null,
-            "actual_access": null
-          },
-          {
-            "offset": 60,
-            "size": 4,
-            "value_kind": "by_value",
-            "address_space": null,
-            "actual_access": null
-          },
-          {
-            "offset": 64,
-            "size": 4,
-            "value_kind": "by_value",
-            "address_space": null,
-            "actual_access": null
-          },
-          {
-            "offset": 68,
-            "size": 4,
-            "value_kind": "by_value",
-            "address_space": null,
-            "actual_access": null
-          }
-        ],
-        "instructions": {
-          "static_instructions": 990,
-          "buffer_loads": 0,
-          "buffer_stores": 0,
-          "global_loads": 2,
-          "global_stores": 4,
-          "flat_loads": 26,
-          "flat_stores": 0,
-          "scalar_loads": 8,
-          "kernarg_scalar_loads": 5,
-          "scalar_buffer_loads": 0,
-          "unknown_scalar_loads": 3,
-          "wait_instructions": 102,
-          "delay_alu_instructions": 60,
-          "memory_clause_instructions": 5,
-          "max_consecutive_vmem_instructions": 14
-        }
-      },
-      {
-        "name": "moe_grouped_qt49_a8_sym_m1_gu_p8",
-        "wavefront_size": 32,
-        "vgpr_count": 87,
-        "sgpr_count": 26,
-        "vgpr_spill_count": 0,
-        "sgpr_spill_count": 0,
-        "private_segment_fixed_size": 0,
-        "mutable_read_cache": "scalar_or_unknown",
-        "arguments": [
-          {
-            "offset": 0,
-            "size": 8,
-            "value_kind": "global_buffer",
-            "address_space": "global",
-            "actual_access": "read_only"
-          },
-          {
-            "offset": 8,
-            "size": 8,
-            "value_kind": "global_buffer",
-            "address_space": "global",
-            "actual_access": "read_only"
-          },
-          {
-            "offset": 16,
-            "size": 8,
-            "value_kind": "global_buffer",
-            "address_space": "global",
-            "actual_access": "read_only"
-          },
-          {
-            "offset": 24,
-            "size": 8,
-            "value_kind": "global_buffer",
-            "address_space": "global",
-            "actual_access": "read_only"
-          },
-          {
-            "offset": 32,
-            "size": 8,
-            "value_kind": "global_buffer",
-            "address_space": "global",
-            "actual_access": "read_only"
-          },
-          {
-            "offset": 40,
-            "size": 8,
-            "value_kind": "global_buffer",
-            "address_space": "global",
-            "actual_access": "write_only"
-          },
-          {
-            "offset": 48,
-            "size": 4,
-            "value_kind": "by_value",
-            "address_space": null,
-            "actual_access": null
-          },
-          {
-            "offset": 52,
-            "size": 4,
-            "value_kind": "by_value",
-            "address_space": null,
-            "actual_access": null
-          },
-          {
-            "offset": 56,
-            "size": 4,
-            "value_kind": "by_value",
-            "address_space": null,
-            "actual_access": null
-          },
-          {
-            "offset": 60,
-            "size": 4,
-            "value_kind": "by_value",
-            "address_space": null,
-            "actual_access": null
-          },
-          {
-            "offset": 64,
-            "size": 4,
-            "value_kind": "by_value",
-            "address_space": null,
-            "actual_access": null
-          },
-          {
-            "offset": 68,
-            "size": 4,
-            "value_kind": "by_value",
-            "address_space": null,
-            "actual_access": null
-          }
-        ],
-        "instructions": {
-          "static_instructions": 1132,
-          "buffer_loads": 0,
-          "buffer_stores": 0,
-          "global_loads": 2,
-          "global_stores": 4,
-          "flat_loads": 27,
-          "flat_stores": 0,
-          "scalar_loads": 8,
-          "kernarg_scalar_loads": 5,
-          "scalar_buffer_loads": 0,
-          "unknown_scalar_loads": 3,
-          "wait_instructions": 105,
-          "delay_alu_instructions": 56,
-          "memory_clause_instructions": 5,
-          "max_consecutive_vmem_instructions": 15
-        }
-      },
-      {
-        "name": "moe_grouped_qt49_a8_sym_m1_gu_p9",
         "wavefront_size": 32,
         "vgpr_count": 104,
         "sgpr_count": 26,
@@ -1142,7 +464,7 @@
           }
         ],
         "instructions": {
-          "static_instructions": 987,
+          "static_instructions": 669,
           "buffer_loads": 0,
           "buffer_stores": 0,
           "global_loads": 2,
@@ -1153,16 +475,16 @@
           "kernarg_scalar_loads": 5,
           "scalar_buffer_loads": 0,
           "unknown_scalar_loads": 3,
-          "wait_instructions": 101,
-          "delay_alu_instructions": 52,
+          "wait_instructions": 79,
+          "delay_alu_instructions": 43,
           "memory_clause_instructions": 5,
           "max_consecutive_vmem_instructions": 15
         }
       },
       {
-        "name": "moe_grouped_qt49_a8_sym_m1_gu_p10",
+        "name": "moe_grouped_qt49_a8_sym_m1_gu_p4",
         "wavefront_size": 32,
-        "vgpr_count": 101,
+        "vgpr_count": 103,
         "sgpr_count": 26,
         "vgpr_spill_count": 0,
         "sgpr_spill_count": 0,
@@ -1255,7 +577,7 @@
           }
         ],
         "instructions": {
-          "static_instructions": 998,
+          "static_instructions": 701,
           "buffer_loads": 0,
           "buffer_stores": 0,
           "global_loads": 2,
@@ -1266,8 +588,686 @@
           "kernarg_scalar_loads": 5,
           "scalar_buffer_loads": 0,
           "unknown_scalar_loads": 3,
-          "wait_instructions": 97,
-          "delay_alu_instructions": 50,
+          "wait_instructions": 83,
+          "delay_alu_instructions": 43,
+          "memory_clause_instructions": 5,
+          "max_consecutive_vmem_instructions": 15
+        }
+      },
+      {
+        "name": "moe_grouped_qt49_a8_sym_m1_gu_p5",
+        "wavefront_size": 32,
+        "vgpr_count": 102,
+        "sgpr_count": 24,
+        "vgpr_spill_count": 0,
+        "sgpr_spill_count": 0,
+        "private_segment_fixed_size": 0,
+        "mutable_read_cache": "scalar_or_unknown",
+        "arguments": [
+          {
+            "offset": 0,
+            "size": 8,
+            "value_kind": "global_buffer",
+            "address_space": "global",
+            "actual_access": "read_only"
+          },
+          {
+            "offset": 8,
+            "size": 8,
+            "value_kind": "global_buffer",
+            "address_space": "global",
+            "actual_access": "read_only"
+          },
+          {
+            "offset": 16,
+            "size": 8,
+            "value_kind": "global_buffer",
+            "address_space": "global",
+            "actual_access": "read_only"
+          },
+          {
+            "offset": 24,
+            "size": 8,
+            "value_kind": "global_buffer",
+            "address_space": "global",
+            "actual_access": "read_only"
+          },
+          {
+            "offset": 32,
+            "size": 8,
+            "value_kind": "global_buffer",
+            "address_space": "global",
+            "actual_access": "read_only"
+          },
+          {
+            "offset": 40,
+            "size": 8,
+            "value_kind": "global_buffer",
+            "address_space": "global",
+            "actual_access": "write_only"
+          },
+          {
+            "offset": 48,
+            "size": 4,
+            "value_kind": "by_value",
+            "address_space": null,
+            "actual_access": null
+          },
+          {
+            "offset": 52,
+            "size": 4,
+            "value_kind": "by_value",
+            "address_space": null,
+            "actual_access": null
+          },
+          {
+            "offset": 56,
+            "size": 4,
+            "value_kind": "by_value",
+            "address_space": null,
+            "actual_access": null
+          },
+          {
+            "offset": 60,
+            "size": 4,
+            "value_kind": "by_value",
+            "address_space": null,
+            "actual_access": null
+          },
+          {
+            "offset": 64,
+            "size": 4,
+            "value_kind": "by_value",
+            "address_space": null,
+            "actual_access": null
+          },
+          {
+            "offset": 68,
+            "size": 4,
+            "value_kind": "by_value",
+            "address_space": null,
+            "actual_access": null
+          }
+        ],
+        "instructions": {
+          "static_instructions": 663,
+          "buffer_loads": 0,
+          "buffer_stores": 0,
+          "global_loads": 2,
+          "global_stores": 3,
+          "flat_loads": 27,
+          "flat_stores": 0,
+          "scalar_loads": 8,
+          "kernarg_scalar_loads": 5,
+          "scalar_buffer_loads": 0,
+          "unknown_scalar_loads": 3,
+          "wait_instructions": 77,
+          "delay_alu_instructions": 38,
+          "memory_clause_instructions": 5,
+          "max_consecutive_vmem_instructions": 15
+        }
+      },
+      {
+        "name": "moe_grouped_qt49_a8_sym_m1_gu_p6",
+        "wavefront_size": 32,
+        "vgpr_count": 103,
+        "sgpr_count": 28,
+        "vgpr_spill_count": 0,
+        "sgpr_spill_count": 0,
+        "private_segment_fixed_size": 0,
+        "mutable_read_cache": "scalar_or_unknown",
+        "arguments": [
+          {
+            "offset": 0,
+            "size": 8,
+            "value_kind": "global_buffer",
+            "address_space": "global",
+            "actual_access": "read_only"
+          },
+          {
+            "offset": 8,
+            "size": 8,
+            "value_kind": "global_buffer",
+            "address_space": "global",
+            "actual_access": "read_only"
+          },
+          {
+            "offset": 16,
+            "size": 8,
+            "value_kind": "global_buffer",
+            "address_space": "global",
+            "actual_access": "read_only"
+          },
+          {
+            "offset": 24,
+            "size": 8,
+            "value_kind": "global_buffer",
+            "address_space": "global",
+            "actual_access": "read_only"
+          },
+          {
+            "offset": 32,
+            "size": 8,
+            "value_kind": "global_buffer",
+            "address_space": "global",
+            "actual_access": "read_only"
+          },
+          {
+            "offset": 40,
+            "size": 8,
+            "value_kind": "global_buffer",
+            "address_space": "global",
+            "actual_access": "write_only"
+          },
+          {
+            "offset": 48,
+            "size": 4,
+            "value_kind": "by_value",
+            "address_space": null,
+            "actual_access": null
+          },
+          {
+            "offset": 52,
+            "size": 4,
+            "value_kind": "by_value",
+            "address_space": null,
+            "actual_access": null
+          },
+          {
+            "offset": 56,
+            "size": 4,
+            "value_kind": "by_value",
+            "address_space": null,
+            "actual_access": null
+          },
+          {
+            "offset": 60,
+            "size": 4,
+            "value_kind": "by_value",
+            "address_space": null,
+            "actual_access": null
+          },
+          {
+            "offset": 64,
+            "size": 4,
+            "value_kind": "by_value",
+            "address_space": null,
+            "actual_access": null
+          },
+          {
+            "offset": 68,
+            "size": 4,
+            "value_kind": "by_value",
+            "address_space": null,
+            "actual_access": null
+          }
+        ],
+        "instructions": {
+          "static_instructions": 688,
+          "buffer_loads": 0,
+          "buffer_stores": 0,
+          "global_loads": 2,
+          "global_stores": 4,
+          "flat_loads": 27,
+          "flat_stores": 0,
+          "scalar_loads": 6,
+          "kernarg_scalar_loads": 4,
+          "scalar_buffer_loads": 0,
+          "unknown_scalar_loads": 2,
+          "wait_instructions": 83,
+          "delay_alu_instructions": 44,
+          "memory_clause_instructions": 5,
+          "max_consecutive_vmem_instructions": 15
+        }
+      },
+      {
+        "name": "moe_grouped_qt49_a8_sym_m1_gu_p7",
+        "wavefront_size": 32,
+        "vgpr_count": 103,
+        "sgpr_count": 26,
+        "vgpr_spill_count": 0,
+        "sgpr_spill_count": 0,
+        "private_segment_fixed_size": 0,
+        "mutable_read_cache": "scalar_or_unknown",
+        "arguments": [
+          {
+            "offset": 0,
+            "size": 8,
+            "value_kind": "global_buffer",
+            "address_space": "global",
+            "actual_access": "read_only"
+          },
+          {
+            "offset": 8,
+            "size": 8,
+            "value_kind": "global_buffer",
+            "address_space": "global",
+            "actual_access": "read_only"
+          },
+          {
+            "offset": 16,
+            "size": 8,
+            "value_kind": "global_buffer",
+            "address_space": "global",
+            "actual_access": "read_only"
+          },
+          {
+            "offset": 24,
+            "size": 8,
+            "value_kind": "global_buffer",
+            "address_space": "global",
+            "actual_access": "read_only"
+          },
+          {
+            "offset": 32,
+            "size": 8,
+            "value_kind": "global_buffer",
+            "address_space": "global",
+            "actual_access": "read_only"
+          },
+          {
+            "offset": 40,
+            "size": 8,
+            "value_kind": "global_buffer",
+            "address_space": "global",
+            "actual_access": "write_only"
+          },
+          {
+            "offset": 48,
+            "size": 4,
+            "value_kind": "by_value",
+            "address_space": null,
+            "actual_access": null
+          },
+          {
+            "offset": 52,
+            "size": 4,
+            "value_kind": "by_value",
+            "address_space": null,
+            "actual_access": null
+          },
+          {
+            "offset": 56,
+            "size": 4,
+            "value_kind": "by_value",
+            "address_space": null,
+            "actual_access": null
+          },
+          {
+            "offset": 60,
+            "size": 4,
+            "value_kind": "by_value",
+            "address_space": null,
+            "actual_access": null
+          },
+          {
+            "offset": 64,
+            "size": 4,
+            "value_kind": "by_value",
+            "address_space": null,
+            "actual_access": null
+          },
+          {
+            "offset": 68,
+            "size": 4,
+            "value_kind": "by_value",
+            "address_space": null,
+            "actual_access": null
+          }
+        ],
+        "instructions": {
+          "static_instructions": 704,
+          "buffer_loads": 0,
+          "buffer_stores": 0,
+          "global_loads": 2,
+          "global_stores": 4,
+          "flat_loads": 27,
+          "flat_stores": 0,
+          "scalar_loads": 8,
+          "kernarg_scalar_loads": 5,
+          "scalar_buffer_loads": 0,
+          "unknown_scalar_loads": 3,
+          "wait_instructions": 84,
+          "delay_alu_instructions": 43,
+          "memory_clause_instructions": 5,
+          "max_consecutive_vmem_instructions": 15
+        }
+      },
+      {
+        "name": "moe_grouped_qt49_a8_sym_m1_gu_p8",
+        "wavefront_size": 32,
+        "vgpr_count": 102,
+        "sgpr_count": 26,
+        "vgpr_spill_count": 0,
+        "sgpr_spill_count": 0,
+        "private_segment_fixed_size": 0,
+        "mutable_read_cache": "scalar_or_unknown",
+        "arguments": [
+          {
+            "offset": 0,
+            "size": 8,
+            "value_kind": "global_buffer",
+            "address_space": "global",
+            "actual_access": "read_only"
+          },
+          {
+            "offset": 8,
+            "size": 8,
+            "value_kind": "global_buffer",
+            "address_space": "global",
+            "actual_access": "read_only"
+          },
+          {
+            "offset": 16,
+            "size": 8,
+            "value_kind": "global_buffer",
+            "address_space": "global",
+            "actual_access": "read_only"
+          },
+          {
+            "offset": 24,
+            "size": 8,
+            "value_kind": "global_buffer",
+            "address_space": "global",
+            "actual_access": "read_only"
+          },
+          {
+            "offset": 32,
+            "size": 8,
+            "value_kind": "global_buffer",
+            "address_space": "global",
+            "actual_access": "read_only"
+          },
+          {
+            "offset": 40,
+            "size": 8,
+            "value_kind": "global_buffer",
+            "address_space": "global",
+            "actual_access": "write_only"
+          },
+          {
+            "offset": 48,
+            "size": 4,
+            "value_kind": "by_value",
+            "address_space": null,
+            "actual_access": null
+          },
+          {
+            "offset": 52,
+            "size": 4,
+            "value_kind": "by_value",
+            "address_space": null,
+            "actual_access": null
+          },
+          {
+            "offset": 56,
+            "size": 4,
+            "value_kind": "by_value",
+            "address_space": null,
+            "actual_access": null
+          },
+          {
+            "offset": 60,
+            "size": 4,
+            "value_kind": "by_value",
+            "address_space": null,
+            "actual_access": null
+          },
+          {
+            "offset": 64,
+            "size": 4,
+            "value_kind": "by_value",
+            "address_space": null,
+            "actual_access": null
+          },
+          {
+            "offset": 68,
+            "size": 4,
+            "value_kind": "by_value",
+            "address_space": null,
+            "actual_access": null
+          }
+        ],
+        "instructions": {
+          "static_instructions": 653,
+          "buffer_loads": 0,
+          "buffer_stores": 0,
+          "global_loads": 2,
+          "global_stores": 4,
+          "flat_loads": 27,
+          "flat_stores": 0,
+          "scalar_loads": 8,
+          "kernarg_scalar_loads": 5,
+          "scalar_buffer_loads": 0,
+          "unknown_scalar_loads": 3,
+          "wait_instructions": 80,
+          "delay_alu_instructions": 44,
+          "memory_clause_instructions": 5,
+          "max_consecutive_vmem_instructions": 15
+        }
+      },
+      {
+        "name": "moe_grouped_qt49_a8_sym_m1_gu_p9",
+        "wavefront_size": 32,
+        "vgpr_count": 105,
+        "sgpr_count": 26,
+        "vgpr_spill_count": 0,
+        "sgpr_spill_count": 0,
+        "private_segment_fixed_size": 0,
+        "mutable_read_cache": "scalar_or_unknown",
+        "arguments": [
+          {
+            "offset": 0,
+            "size": 8,
+            "value_kind": "global_buffer",
+            "address_space": "global",
+            "actual_access": "read_only"
+          },
+          {
+            "offset": 8,
+            "size": 8,
+            "value_kind": "global_buffer",
+            "address_space": "global",
+            "actual_access": "read_only"
+          },
+          {
+            "offset": 16,
+            "size": 8,
+            "value_kind": "global_buffer",
+            "address_space": "global",
+            "actual_access": "read_only"
+          },
+          {
+            "offset": 24,
+            "size": 8,
+            "value_kind": "global_buffer",
+            "address_space": "global",
+            "actual_access": "read_only"
+          },
+          {
+            "offset": 32,
+            "size": 8,
+            "value_kind": "global_buffer",
+            "address_space": "global",
+            "actual_access": "read_only"
+          },
+          {
+            "offset": 40,
+            "size": 8,
+            "value_kind": "global_buffer",
+            "address_space": "global",
+            "actual_access": "write_only"
+          },
+          {
+            "offset": 48,
+            "size": 4,
+            "value_kind": "by_value",
+            "address_space": null,
+            "actual_access": null
+          },
+          {
+            "offset": 52,
+            "size": 4,
+            "value_kind": "by_value",
+            "address_space": null,
+            "actual_access": null
+          },
+          {
+            "offset": 56,
+            "size": 4,
+            "value_kind": "by_value",
+            "address_space": null,
+            "actual_access": null
+          },
+          {
+            "offset": 60,
+            "size": 4,
+            "value_kind": "by_value",
+            "address_space": null,
+            "actual_access": null
+          },
+          {
+            "offset": 64,
+            "size": 4,
+            "value_kind": "by_value",
+            "address_space": null,
+            "actual_access": null
+          },
+          {
+            "offset": 68,
+            "size": 4,
+            "value_kind": "by_value",
+            "address_space": null,
+            "actual_access": null
+          }
+        ],
+        "instructions": {
+          "static_instructions": 666,
+          "buffer_loads": 0,
+          "buffer_stores": 0,
+          "global_loads": 2,
+          "global_stores": 4,
+          "flat_loads": 27,
+          "flat_stores": 0,
+          "scalar_loads": 8,
+          "kernarg_scalar_loads": 5,
+          "scalar_buffer_loads": 0,
+          "unknown_scalar_loads": 3,
+          "wait_instructions": 84,
+          "delay_alu_instructions": 42,
+          "memory_clause_instructions": 5,
+          "max_consecutive_vmem_instructions": 15
+        }
+      },
+      {
+        "name": "moe_grouped_qt49_a8_sym_m1_gu_p10",
+        "wavefront_size": 32,
+        "vgpr_count": 105,
+        "sgpr_count": 26,
+        "vgpr_spill_count": 0,
+        "sgpr_spill_count": 0,
+        "private_segment_fixed_size": 0,
+        "mutable_read_cache": "scalar_or_unknown",
+        "arguments": [
+          {
+            "offset": 0,
+            "size": 8,
+            "value_kind": "global_buffer",
+            "address_space": "global",
+            "actual_access": "read_only"
+          },
+          {
+            "offset": 8,
+            "size": 8,
+            "value_kind": "global_buffer",
+            "address_space": "global",
+            "actual_access": "read_only"
+          },
+          {
+            "offset": 16,
+            "size": 8,
+            "value_kind": "global_buffer",
+            "address_space": "global",
+            "actual_access": "read_only"
+          },
+          {
+            "offset": 24,
+            "size": 8,
+            "value_kind": "global_buffer",
+            "address_space": "global",
+            "actual_access": "read_only"
+          },
+          {
+            "offset": 32,
+            "size": 8,
+            "value_kind": "global_buffer",
+            "address_space": "global",
+            "actual_access": "read_only"
+          },
+          {
+            "offset": 40,
+            "size": 8,
+            "value_kind": "global_buffer",
+            "address_space": "global",
+            "actual_access": "write_only"
+          },
+          {
+            "offset": 48,
+            "size": 4,
+            "value_kind": "by_value",
+            "address_space": null,
+            "actual_access": null
+          },
+          {
+            "offset": 52,
+            "size": 4,
+            "value_kind": "by_value",
+            "address_space": null,
+            "actual_access": null
+          },
+          {
+            "offset": 56,
+            "size": 4,
+            "value_kind": "by_value",
+            "address_space": null,
+            "actual_access": null
+          },
+          {
+            "offset": 60,
+            "size": 4,
+            "value_kind": "by_value",
+            "address_space": null,
+            "actual_access": null
+          },
+          {
+            "offset": 64,
+            "size": 4,
+            "value_kind": "by_value",
+            "address_space": null,
+            "actual_access": null
+          },
+          {
+            "offset": 68,
+            "size": 4,
+            "value_kind": "by_value",
+            "address_space": null,
+            "actual_access": null
+          }
+        ],
+        "instructions": {
+          "static_instructions": 690,
+          "buffer_loads": 0,
+          "buffer_stores": 0,
+          "global_loads": 2,
+          "global_stores": 4,
+          "flat_loads": 27,
+          "flat_stores": 0,
+          "scalar_loads": 8,
+          "kernarg_scalar_loads": 5,
+          "scalar_buffer_loads": 0,
+          "unknown_scalar_loads": 3,
+          "wait_instructions": 85,
+          "delay_alu_instructions": 44,
           "memory_clause_instructions": 5,
           "max_consecutive_vmem_instructions": 15
         }
