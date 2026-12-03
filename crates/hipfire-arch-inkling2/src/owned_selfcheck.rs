@@ -338,10 +338,72 @@ pub struct SelfCheckStats {
     pub last_run_ms: Option<f64>,
     /// One line on the last outcome.
     pub last: Option<String>,
+    /// One record per decision of this load (a program's check, memo hit, veto or refusal), oldest first, at
+    /// most [`EVENT_CAP`]: what `hipfire qualify --owned` reports per bucket program.
+    pub events: Vec<CheckEvent>,
 }
 
-fn decline_unavailable(stats: &mut SelfCheckStats, why: String) -> Vet {
+/// The most decisions [`SelfCheckStats::events`] keeps; later ones are counted but not listed.
+pub const EVENT_CAP: usize = 64;
+
+/// What one decision of the check came to.
+#[derive(Clone, Debug, PartialEq)]
+pub enum CheckVerdict {
+    /// A `clean` self-check memo of the program's key existed: no device work.
+    MemoClean,
+    /// The check ran on the device and found no difference; `memo` is whether the `clean` note was recorded
+    /// (a run of fewer than [`K_STEPS`] steps records none, so the next load runs it again).
+    Clean { steps: usize, memo: bool },
+    /// The check ran on the device and the plans differ (the veto is recorded).
+    Veto(String),
+    /// A veto memo of the program's key (or the sentinel's) applies: no device work.
+    MemoVeto(String),
+    /// No verdict: the identity, the strict twin or a step was unavailable and the program is declined.
+    Unavailable(String),
+    /// A step failed with work possibly outstanding (the load is quarantined).
+    Fatal(String),
+}
+
+/// One decision of the check on one program.
+#[derive(Clone, Debug, PartialEq)]
+pub struct CheckEvent {
+    /// The `(lo, hi)` position bucket of the program, when the caller named it ([`SelfCheckStats::label_since`]).
+    pub bucket: Option<(u32, u32)>,
+    /// [`program_digest`] of the program and plan, `None` when it was not computed (no identity).
+    pub digest: Option<String>,
+    pub verdict: CheckVerdict,
+    /// Wall ms of the decision, from the start of the hook to the verdict.
+    pub ms: f64,
+}
+
+impl SelfCheckStats {
+    fn record(&mut self, digest: Option<&str>, verdict: CheckVerdict, ms: f64) {
+        if self.events.len() < EVENT_CAP {
+            self.events.push(CheckEvent {
+                bucket: None,
+                digest: digest.map(str::to_owned),
+                verdict,
+                ms,
+            });
+        }
+    }
+
+    /// Name the bucket of every decision recorded after the first `from` events (the ones one prepare made).
+    pub fn label_since(&mut self, from: usize, bucket: (u32, u32)) {
+        for e in self.events.iter_mut().skip(from) {
+            e.bucket.get_or_insert(bucket);
+        }
+    }
+}
+
+fn decline_unavailable(
+    stats: &mut SelfCheckStats,
+    digest: Option<&str>,
+    ms: f64,
+    why: String,
+) -> Vet {
     stats.last = Some(format!("unavailable: {why}"));
+    stats.record(digest, CheckVerdict::Unavailable(why.clone()), ms);
     Vet::Decline(Declined {
         scope: DeclineScope::LoadSticky,
         reason: DeclineReason::SelfCheckUnavailable(why),
@@ -393,8 +455,9 @@ pub fn vet(
     let (home, key) = match setup {
         Ok(hk) => hk,
         Err(CheckError::Unavailable(why)) => {
-            stats.last_decision_ms = Some(ms(started));
-            return decline_unavailable(stats, why);
+            let total = ms(started);
+            stats.last_decision_ms = Some(total);
+            return decline_unavailable(stats, None, total, why);
         }
         Err(CheckError::Fatal(why)) => return Vet::Fatal(why),
     };
@@ -417,6 +480,7 @@ pub fn vet(
             stats.memo_clean += 1;
             stats.last_decision_ms = Some(total);
             stats.last = Some("clean memo".into());
+            stats.record(Some(&key.program), CheckVerdict::MemoClean, total);
             Vet::Admit
         }
         Ok(Outcome::MemoVeto(m)) => {
@@ -428,6 +492,11 @@ pub fn vet(
                 m.source, m.program, m.recorded_unix, m.detail
             );
             stats.last = Some(format!("memo veto: {why}"));
+            stats.record(
+                Some(&key.program),
+                CheckVerdict::MemoVeto(why.clone()),
+                total,
+            );
             Vet::Decline(Declined {
                 scope: DeclineScope::LoadSticky,
                 reason: DeclineReason::SelfCheckVeto(why),
@@ -444,6 +513,14 @@ pub fn vet(
                 None => format!("short run ({steps} of {K_STEPS} steps): no memo"),
             };
             stats.last = Some(format!("clean, {steps} steps x 2 plans, {note}"));
+            stats.record(
+                Some(&key.program),
+                CheckVerdict::Clean {
+                    steps,
+                    memo: matches!(memo, Some(Ok(_))),
+                },
+                total,
+            );
             eprintln!(
                 "[inkling2] owned G4 self-check clean: {steps} steps x 2 plans bitwise equal in {total:.0} ms ({note})"
             );
@@ -467,6 +544,7 @@ pub fn vet(
                 "the admitted plan differs from the strict plan after {steps} steps: {detail} [{note}]"
             );
             stats.last = Some(why.clone());
+            stats.record(Some(&key.program), CheckVerdict::Veto(why.clone()), total);
             Vet::Decline(Declined {
                 scope: DeclineScope::LoadSticky,
                 reason: DeclineReason::SelfCheckVeto(why),
@@ -474,10 +552,11 @@ pub fn vet(
         }
         Err(CheckError::Unavailable(why)) => {
             stats.last_decision_ms = Some(total);
-            decline_unavailable(stats, why)
+            decline_unavailable(stats, Some(&key.program), total, why)
         }
         Err(CheckError::Fatal(why)) => {
             stats.last = Some(format!("fatal: {why}"));
+            stats.record(Some(&key.program), CheckVerdict::Fatal(why.clone()), total);
             Vet::Fatal(format!("owned G4 self-check: {why}"))
         }
     }
@@ -1692,6 +1771,35 @@ mod tests {
             (gs.seq_pos, gs.visit_cap.clone(), gs.visit_pos_tags.clone()),
             live,
             "the check leaves the live cursors and tags exactly as they were"
+        );
+    }
+
+    #[test]
+    fn decisions_are_listed_in_order_named_by_bucket_and_capped() {
+        let mut s = SelfCheckStats::default();
+        s.record(Some("aa"), CheckVerdict::MemoClean, 1.0);
+        let before = s.events.len();
+        s.record(None, CheckVerdict::Unavailable("no identity".into()), 2.0);
+        s.label_since(before, (129, 192));
+        assert_eq!(s.events.len(), 2);
+        assert_eq!(
+            s.events[0].bucket, None,
+            "an earlier decision keeps its (absent) label"
+        );
+        assert_eq!(s.events[1].bucket, Some((129, 192)));
+        assert_eq!(s.events[1].digest, None);
+        // A label that is already set is never rewritten by a later prepare's labelling.
+        s.label_since(0, (1, 128));
+        assert_eq!(s.events[0].bucket, Some((1, 128)));
+        assert_eq!(s.events[1].bucket, Some((129, 192)));
+        for i in 0..2 * EVENT_CAP {
+            s.record(Some("bb"), CheckVerdict::MemoClean, i as f64);
+        }
+        assert_eq!(s.events.len(), EVENT_CAP, "the list is bounded");
+        assert_eq!(
+            s.events[0].digest.as_deref(),
+            Some("aa"),
+            "the oldest decisions stay"
         );
     }
 }

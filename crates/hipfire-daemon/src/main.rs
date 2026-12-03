@@ -2812,24 +2812,37 @@ fn main() {
                         // owned step, the program of every bucket and the self-check of each run here, before
                         // `loaded`, so no request pays a bucket's first prepare or a cold self-check. A no-op
                         // for every other load. Only a failed session reset afterwards (state unknown) fails
-                        // the load.
-                        if let Err(prep_err) =
-                            hipfire_generate::dense::inkling2_prepare_owned_at_load(
+                        // the load. The per-bucket report rides the `loaded` ack as `owned_load` (what
+                        // `hipfire qualify --owned` prints).
+                        let owned_load =
+                            match hipfire_generate::dense::inkling2_prepare_owned_at_load(
                                 &mut m, &mut gpu,
-                            )
-                        {
-                            let rollback_err = hipfire_loader::unload_model(m, &mut gpu).err();
-                            let mut msg = format!(
-                                "load failed: {prep_err}{}",
-                                no_model_loaded_suffix(model.is_some())
-                            );
-                            if let Some(rb) = rollback_err {
-                                msg.push_str(&format!("; model rollback also failed: {rb}"));
-                            }
-                            emit_uncorrelated_error(&mut stdout, None, &msg, "gpu", false, false);
-                            let _ = stdout.flush();
-                            continue;
-                        }
+                            ) {
+                                Ok(report) => report,
+                                Err(prep_err) => {
+                                    let rollback_err =
+                                        hipfire_loader::unload_model(m, &mut gpu).err();
+                                    let mut msg = format!(
+                                        "load failed: {prep_err}{}",
+                                        no_model_loaded_suffix(model.is_some())
+                                    );
+                                    if let Some(rb) = rollback_err {
+                                        msg.push_str(&format!(
+                                            "; model rollback also failed: {rb}"
+                                        ));
+                                    }
+                                    emit_uncorrelated_error(
+                                        &mut stdout,
+                                        None,
+                                        &msg,
+                                        "gpu",
+                                        false,
+                                        false,
+                                    );
+                                    let _ = stdout.flush();
+                                    continue;
+                                }
+                            };
                         // FIX #1 (deferred model retirement, after staging):
                         // the new model is fully staged — NOW retire the
                         // prior model before publishing. Single-GPU/pp models
@@ -3019,6 +3032,7 @@ fn main() {
                                 m.mtp_mode,
                             );
                             let ack = load_summary::ack_with_summary(ack, &summary);
+                            let ack = load_summary::ack_with_owned_load(ack, owned_load.as_ref());
                             let ack = hipfire_generate::batch::vmm_loaded_ack(
                                 ack,
                                 &mut m,

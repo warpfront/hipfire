@@ -612,10 +612,25 @@ fn g4_load_time_owned_preparation_leaves_no_check_for_the_requests_hw() {
         .len();
 
     // The load: warm token, first owned step, every bucket's program and its check, session reset.
-    let resident = prepare_owned_at_load(&mut b, &mut gpu)
-        .expect("the session reset after the preparation")
+    let prep =
+        prepare_owned_at_load(&mut b, &mut gpu).expect("the session reset after the preparation");
+    let resident = prep
+        .resident()
         .expect("the preparation applies to this load");
     assert_eq!(resident, buckets, "one resident program per bucket");
+    let hipfire_arch_inkling2::owned_load_report::OwnedLoadPrep::Ran(report) = &prep else {
+        unreachable!("resident() is Some only for a ran preparation")
+    };
+    assert!(report.abandoned.is_none(), "{:?}", report.abandoned);
+    assert_eq!(report.rows.len(), buckets, "one report row per bucket");
+    assert!(
+        report
+            .rows
+            .iter()
+            .all(|r| r.outcome.is_clean() && r.digest.is_some()),
+        "every bucket program is vetted: {:?}",
+        report.rows
+    );
     let s = owned_stats(&b).expect("owned stats");
     assert_eq!(
         s.selfcheck.runs + s.selfcheck.memo_clean,

@@ -8143,16 +8143,17 @@ pub fn inkling2_retained_facts(
 
 /// The Inkling-2 load's owned preparation, run by the daemon where it finishes a load and before it reports
 /// `loaded` (`inkling2::decode_serve::prepare_owned_at_load`): the warm token, the first owned step, every
-/// bucket's program and its self-check, then a session reset. A no-op for every other model and for an
-/// Inkling-2 load whose owned route is not the PM4 default. `Err` only when the session reset after it failed
-/// (state unknown: the load must not be published).
+/// bucket's program and its self-check, then a session reset. `Ok(None)` for every other model; for an
+/// Inkling-2 load `Ok(Some(report))`, the `owned_load` object of the `loaded` acknowledgement (what ran, or
+/// why the preparation does not apply to a load whose owned route is not the PM4 default). `Err` only when
+/// the session reset after it failed (state unknown: the load must not be published).
 pub fn inkling2_prepare_owned_at_load(
     m: &mut LoadedModel,
     gpu: &mut rdna_compute::Gpu,
-) -> Result<(), String> {
+) -> Result<Option<serde_json::Value>, String> {
     match m.inkling2_mut() {
-        Some(b) => inkling2::decode_serve::prepare_owned_at_load(b, gpu).map(|_| ()),
-        None => Ok(()),
+        Some(b) => inkling2::decode_serve::prepare_owned_at_load(b, gpu).map(|p| Some(p.to_json())),
+        None => Ok(None),
     }
 }
 

@@ -158,6 +158,22 @@ pub(crate) fn ack_with_summary(ack: String, summary: &LoadSummary) -> String {
     value.to_string()
 }
 
+/// Add the Inkling-2 owned-preparation report to a serialized `loaded` ack as `owned_load`. No report (every
+/// other model) or a body that is not a JSON object returns the ack unchanged.
+pub(crate) fn ack_with_owned_load(ack: String, owned_load: Option<&Value>) -> String {
+    let Some(owned_load) = owned_load else {
+        return ack;
+    };
+    let Ok(mut value) = serde_json::from_str::<Value>(&ack) else {
+        return ack;
+    };
+    let Some(object) = value.as_object_mut() else {
+        return ack;
+    };
+    object.insert("owned_load".to_string(), owned_load.clone());
+    value.to_string()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -292,6 +308,23 @@ mod tests {
                 "nope".to_string(),
                 &summarize(&LoadNotes::default(), &state())
             ),
+            "nope"
+        );
+    }
+
+    #[test]
+    fn ack_gains_the_owned_load_report_only_when_the_load_made_one() {
+        let ack = r#"{"type":"loaded","arch":"inkling2"}"#.to_string();
+        let report = json!({"state": "ran", "programs": []});
+        let with = ack_with_owned_load(ack.clone(), Some(&report));
+        let value: Value = serde_json::from_str(&with).unwrap();
+        assert_eq!(value["type"], "loaded");
+        assert_eq!(value["owned_load"], report);
+        // No report (any other model): the ack is unchanged, byte for byte.
+        assert_eq!(ack_with_owned_load(ack.clone(), None), ack);
+        // Not an object: unchanged.
+        assert_eq!(
+            ack_with_owned_load("nope".to_string(), Some(&report)),
             "nope"
         );
     }

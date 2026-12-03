@@ -119,7 +119,7 @@ pub(crate) enum Commands {
     Bench(BenchArgs),
     /// SKU capacity emulation: list profiles, validate a profile, or estimate a target.
     Emu(emu::EmuArgs),
-    /// Run on-request host qualifiers (`--g4`: the veto-only G4 sentinel probe).
+    /// Run on-request host qualifiers (`--g4`: the veto-only G4 sentinel probe; `--owned <MODEL>`: vet a model's owned decode programs).
     Qualify(qualify::QualifyArgs),
     /// Measure this host's GPU share for a split offload step.
     OffloadBench(OffloadBenchArgs),
@@ -1093,7 +1093,10 @@ fn finish_command(result: Result<()>) {
     }
     if let Err(error) = result {
         eprintln!("hipfire: {error:#}");
-        std::process::exit(1);
+        let code = error
+            .downcast_ref::<qualify::QualifyExit>()
+            .map_or(1, |exit| exit.code);
+        std::process::exit(code);
     }
 }
 fn run() -> Result<()> {

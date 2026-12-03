@@ -106,6 +106,7 @@ use crate::decode_replay::{
 use crate::decode_step::ensure_decode_arena;
 use crate::gpu::{DecodeHealth, DecodeHealthError, DOWN_K_PADDED};
 use crate::gpu_prefill::{forward_decode_gpu, forward_decode_gpu_taps, prefill_supported};
+use crate::owned_load_report::{build_rows, OwnedLoadPrep, OwnedLoadReport};
 use crate::owned_route::{OwnedStep, Preload};
 use crate::window_replay::{PrebodyDecline, WindowExecOutcome, WindowKey, WindowStats};
 use hipfire_dispatch::pipeline::PrefillActTier;
@@ -1361,21 +1362,27 @@ pub fn release_decode_graph(bundle: &mut Inkling2Bundle, gpu: &mut Gpu) -> bool 
 
 /// Why the load's owned preparation ([`prepare_owned_at_load`]) does not apply to a load, `None` when it does:
 /// the owned route must be the load's default on an exact gfx1100 or gfx1201 card (exact gfx1151 warms per
-/// bucket with a committed token of the request, so it has no load-time warm token), the retained PM4 route
-/// must be the serve route (its eager warm token is the load's warm token), and the load must not have served
-/// a token yet.
+/// bucket with a committed token of the request, so it has no load-time warm token and no queue self-check),
+/// the retained PM4 route must be the serve route (its eager warm token is the load's warm token), and the
+/// load must not have served a token yet.
 fn owned_load_prep_skip(
     policy: OwnedDecodePolicy,
     retained_pm4: bool,
     fresh: bool,
 ) -> Option<&'static str> {
-    if !matches!(
-        policy,
-        OwnedDecodePolicy::TryQualifiedGfx1100 | OwnedDecodePolicy::TryQualifiedGfx1201
-    ) {
-        return Some(
-            "the owned route is not this load's default on an exact gfx1100 or gfx1201 card",
-        );
+    match policy {
+        OwnedDecodePolicy::TryQualifiedGfx1100 | OwnedDecodePolicy::TryQualifiedGfx1201 => {}
+        OwnedDecodePolicy::StrictGfx1151 => {
+            return Some(
+                "exact gfx1151 runs the strict Halo window: it has no queue program to self-check",
+            );
+        }
+        _ => {
+            return Some(
+                "the owned route is not this load's default (it needs an exact gfx1100 or gfx1201 \
+                 card and the owned route switched on)",
+            );
+        }
     }
     if !retained_pm4 {
         return Some("the retained PM4 route is not this load's serve route");
@@ -1384,6 +1391,60 @@ fn owned_load_prep_skip(
         return Some("the load already served a token or is not usable");
     }
     None
+}
+
+/// One row per bucket of the load from what the preparation left behind: the load's bucket plan, each
+/// bucket's recorded decline, and the self-check's decisions (`abandoned` is the reason the preparation ended
+/// early, extended here when the plan itself cannot be built).
+fn owned_load_report(
+    bundle: &Inkling2Bundle,
+    gpu: &Gpu,
+    mut abandoned: Option<String>,
+    ms: f64,
+) -> OwnedLoadReport {
+    let kv = bundle
+        .gpu_state
+        .as_ref()
+        .map_or("f16", |gs| gs.kv_codec.name());
+    let serve = bundle
+        .gpu_state
+        .as_ref()
+        .and_then(|gs| gs.decode_serve.as_ref());
+    let stats = owned_stats(bundle);
+    let load_decline = stats
+        .as_ref()
+        .and_then(|s| s.load_sticky.as_ref())
+        .map(|r| format!("the owned route was declined for the load: {r:?}"));
+    let buckets: Vec<((u32, u32), Option<String>)> =
+        match crate::decode_step::plan_decode_step_buckets(bundle, gpu) {
+            Ok(plans) => plans
+                .iter()
+                .map(|p| {
+                    let b = owned_glue::bucket_of(&p.key);
+                    let declined = serve
+                        .and_then(|s| s.owned.ctl.bucket_sticky(&b))
+                        .map(|r| format!("the bucket was declined: {r:?}"))
+                        .or_else(|| load_decline.clone());
+                    ((b.lo, b.hi), declined)
+                })
+                .collect(),
+            Err(e) => {
+                abandoned.get_or_insert(format!("no bucket plan: {e}"));
+                Vec::new()
+            }
+        };
+    let events = stats.as_ref().map_or(&[][..], |s| &s.selfcheck.events[..]);
+    OwnedLoadReport {
+        kv,
+        resident: stats.as_ref().map_or(0, |s| s.resident),
+        ms,
+        abandoned,
+        rows: build_rows(
+            &buckets,
+            events,
+            "the bucket's program was not prepared at the load",
+        ),
+    }
 }
 
 /// The load's owned preparation, run once after the load is built and before it is reported ready (the daemon
@@ -1396,59 +1457,63 @@ fn owned_load_prep_skip(
 /// here are retired when a longer prefill later grows the shared scratch (a newer layout epoch makes them
 /// stale); the memo they wrote is not.
 ///
-/// `Ok(Some(n))`: it ran and `n` programs are resident. `Ok(None)`: it does not apply to this load
-/// ([`owned_load_prep_skip`]), or a synthetic token did not take the expected route (logged; the state is
-/// reset and the load serves as it always did). `Err` only when the state could not be reset afterwards: its
-/// content is then unknown and the load must not be published.
+/// [`OwnedLoadPrep::NotApplicable`]: it does not apply to this load ([`owned_load_prep_skip`]). Otherwise
+/// [`OwnedLoadPrep::Ran`] with one row per bucket of the load; a synthetic token that did not take the
+/// expected route (logged; the state is reset and the load serves as it always did) is the report's
+/// `abandoned` reason. `Err` only when the state could not be reset afterwards: its content is then unknown
+/// and the load must not be published.
 pub fn prepare_owned_at_load(
     bundle: &mut Inkling2Bundle,
     gpu: &mut Gpu,
-) -> Result<Option<usize>, String> {
+) -> Result<OwnedLoadPrep, String> {
     let retained = retained_default_qualified(bundle, gpu) && pm4_dev_opt_in(gpu);
     let fresh = bundle.check_decode_health().is_ok()
         && bundle
             .gpu_state
             .as_ref()
             .is_some_and(|gs| gs.decode_serve.is_none() && gs.seq_pos == 0);
-    if owned_load_prep_skip(owned_default_policy(&gpu.arch_caps), retained, fresh).is_some() {
-        return Ok(None);
+    if let Some(why) = owned_load_prep_skip(owned_default_policy(&gpu.arch_caps), retained, fresh) {
+        return Ok(OwnedLoadPrep::NotApplicable(why.to_owned()));
     }
-    if let Err(e) = ensure_decode_arena(gpu, bundle) {
-        eprintln!("[inkling2] owned resident programs: not prepared at load ({e})");
-        return Ok(None);
-    }
-    let tokens = crate::owned_selfcheck::check_tokens(2, bundle.config.unpadded_vocab_size);
-    let mut logits = Vec::new();
+    let started = std::time::Instant::now();
     let mut abandoned = None;
-    for (pos, want) in [ServeRoute::Pm4(Pm4Route::Warm), ServeRoute::Owned]
-        .into_iter()
-        .enumerate()
-    {
-        if let Err(e) = forward_plain_ar_gpu(bundle, gpu, tokens[pos], pos, &mut logits) {
-            abandoned = Some(format!("the synthetic token at position {pos} failed: {e}"));
-            break;
-        }
-        let route = bundle
-            .gpu_state
-            .as_ref()
-            .and_then(|gs| gs.decode_serve.as_ref())
-            .and_then(|serve| serve.last.clone());
-        if route.as_ref() != Some(&want) {
-            abandoned = Some(format!(
-                "the synthetic token at position {pos} took {route:?}, not {want:?}"
-            ));
-            break;
+    if let Err(e) = ensure_decode_arena(gpu, bundle) {
+        abandoned = Some(format!("the decode arena could not be built: {e}"));
+    } else {
+        let tokens = crate::owned_selfcheck::check_tokens(2, bundle.config.unpadded_vocab_size);
+        let mut logits = Vec::new();
+        for (pos, want) in [ServeRoute::Pm4(Pm4Route::Warm), ServeRoute::Owned]
+            .into_iter()
+            .enumerate()
+        {
+            if let Err(e) = forward_plain_ar_gpu(bundle, gpu, tokens[pos], pos, &mut logits) {
+                abandoned = Some(format!("the synthetic token at position {pos} failed: {e}"));
+                break;
+            }
+            let route = bundle
+                .gpu_state
+                .as_ref()
+                .and_then(|gs| gs.decode_serve.as_ref())
+                .and_then(|serve| serve.last.clone());
+            if route.as_ref() != Some(&want) {
+                abandoned = Some(format!(
+                    "the synthetic token at position {pos} took {route:?}, not {want:?}"
+                ));
+                break;
+            }
         }
     }
+    // Read before the reset: it puts the session back but leaves the controller's records as they are.
+    let ms = started.elapsed().as_secs_f64() * 1e3;
+    let report = owned_load_report(bundle, gpu, abandoned.clone(), ms);
     // Whatever happened, the session is put back to a fresh one: the synthetic tokens wrote K/V rows and
     // conv histories no request may see. A failed token's NeedsReset health is cleared by this reset.
     hipfire_runtime::arch_model::ArchModel::reset_session_state(bundle, gpu)
         .map_err(|e| format!("inkling2 owned load preparation: session reset failed: {e}"))?;
     if let Some(why) = abandoned {
         eprintln!("[inkling2] owned resident programs: not prepared at load ({why})");
-        return Ok(None);
     }
-    Ok(owned_stats(bundle).map(|s| s.resident))
+    Ok(OwnedLoadPrep::Ran(report))
 }
 
 /// Whether the daemon should enable the load's retained replay controller (PM4)
@@ -1907,6 +1972,7 @@ pub mod owned_glue {
                     // and before the first owned token (the K-step bitwise self-check of the admitted plan
                     // against the strict plan of the same program, or a recorded veto / clean memo of this
                     // key). A decline of the attach is never turned into a program by a memo.
+                    let events_before = self.selfcheck.events.len();
                     let (out, retire) = veto_after_attach(attached, |program| {
                         vet(
                             self.gpu,
@@ -1920,6 +1986,8 @@ pub mod owned_glue {
                                 .then(|| key.bucket.lo.saturating_sub(1) as usize),
                         )
                     });
+                    self.selfcheck
+                        .label_since(events_before, (key.bucket.lo, key.bucket.hi));
                     if let Some(program) = retire {
                         // Idle (every check step blocks to retirement): queue and order token go back.
                         program.retire(self.gpu);
@@ -3921,6 +3989,27 @@ mod owned_tests {
                 "{policy:?}"
             );
         }
+    }
+
+    #[test]
+    fn the_skip_reasons_name_what_the_user_can_act_on() {
+        use OwnedDecodePolicy::*;
+        let strict = owned_load_prep_skip(StrictGfx1151, true, true).unwrap();
+        assert!(
+            strict.contains("gfx1151") && strict.contains("no queue program"),
+            "{strict}"
+        );
+        let off = owned_load_prep_skip(Incumbent, true, true).unwrap();
+        assert!(
+            off.contains("switched on") && off.contains("gfx1100"),
+            "{off}"
+        );
+        assert!(owned_load_prep_skip(TryQualifiedGfx1201, false, true)
+            .unwrap()
+            .contains("PM4"));
+        assert!(owned_load_prep_skip(TryQualifiedGfx1201, true, false)
+            .unwrap()
+            .contains("already served"));
     }
 }
 
