@@ -4977,8 +4977,10 @@ mod tests {
         .unwrap();
         assert!(unsup_ok.get("thinking_enabled").is_none());
         assert!(res_unsup_ok.warnings.is_empty());
+        // An explicit effort the template does not advertise is a request error that lists
+        // the supported values (it is never mapped to the default).
         let mut qwen_unknown = serde_json::json!({});
-        let qwen_unknown_resolution = apply_http_reasoning_request(
+        let qwen_unknown_error = apply_http_reasoning_request(
             &serde_json::json!({ "reasoning_effort": "ultra" }),
             &resolved,
             &mut qwen_unknown,
@@ -4986,13 +4988,14 @@ mod tests {
             true,
             &qwen_supported,
         )
-        .unwrap();
-        assert_eq!(qwen_unknown["reasoning_effort"], "medium");
-        assert_eq!(
-            qwen_unknown_resolution.effective_effort.as_deref(),
-            Some("medium")
+        .unwrap_err()
+        .to_string();
+        assert!(
+            qwen_unknown_error.contains("'ultra'")
+                && qwen_unknown_error.contains("supported values"),
+            "{qwen_unknown_error}"
         );
-        assert!(!qwen_unknown_resolution.warnings.is_empty());
+        assert!(qwen_unknown.get("reasoning_effort").is_none());
         assert!(apply_http_reasoning_request(
             &serde_json::json!({ "max_think_tokens": 999999 }),
             &resolved,
