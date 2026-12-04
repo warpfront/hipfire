@@ -1364,10 +1364,21 @@ fn run_solve(args: &SolveArgs) -> Result<String, String> {
         Some(test) => counts(&test.json, "count")?,
         None => vec![0; experts],
     };
-    let (count_even, count_odd) = (
-        counts(&train.json, "count_even")?,
-        counts(&train.json, "count_odd")?,
-    );
+    // A parity-split capture skips the other parity's windows (`parity_counts_complete:
+    // false`), so its `count_odd` reads 0. Take each parity from the run that accumulated it:
+    // even from the train capture, odd from the held-out capture.
+    let parity_complete = train.json["parity_counts_complete"].as_bool() != Some(false);
+    let count_even = counts(&train.json, "count_even")?;
+    let count_odd = match (&test, parity_complete) {
+        (_, true) => counts(&train.json, "count_odd")?,
+        (Some(test), false) => counts(&test.json, "count_odd")?,
+        (None, false) => {
+            return Err("the train capture skipped its odd windows (parity_counts_complete: \
+                        false); pass the odd-split capture with --test-capture so the odd \
+                        parity count is known"
+                .to_string())
+        }
+    };
     for (name, values) in [
         ("count", &train_count),
         ("test count", &test_count),

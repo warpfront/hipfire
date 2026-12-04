@@ -497,6 +497,39 @@ fn layer_cli_writes_records_and_a_receipt_the_apply_side_can_read() {
         ..args_clone(&args)
     };
     assert!(run_solve(&leaking).unwrap_err().contains("leak"));
+
+    // Parity-skipping captures run only their own windows: the train capture's odd count
+    // reads 0 and the test capture's even count reads 0. Admission takes each parity from
+    // the run that accumulated it, so the same two experts are measured.
+    let skipped = |dir: &Path, split: &str, count: &[u64], e: &[u64], o: &[u64], sums| {
+        write_capture(dir, LAYER, split, count, e, o, sums);
+        let path = dir.join(format!("L{LAYER:02}.json"));
+        let mut receipt: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        receipt["parity_counts_complete"] = json!(false);
+        fs::write(&path, serde_json::to_vec_pretty(&receipt).unwrap()).unwrap();
+    };
+    let zeros = [0u64; EXPERTS];
+    skipped(&train_dir, "even", &even, &even, &zeros, &train);
+    skipped(&test_dir, "odd", &odd, &zeros, &odd, &test);
+    let parity_out = root.path().join("parity");
+    run_solve(&SolveArgs {
+        out: parity_out.clone(),
+        ..args_clone(&args)
+    })
+    .unwrap();
+    let receipt: Value =
+        serde_json::from_slice(&fs::read(parity_out.join(receipt_file_name(LAYER))).unwrap())
+            .unwrap();
+    assert_eq!(receipt["summary"]["measured"], 2);
+    assert_eq!(receipt["summary"]["rtn_fallback"], 1);
+    assert_eq!(receipt["records"][0]["count_odd"], 500);
+    // Without the held-out capture the odd parity is unknown: refuse, never fall back.
+    let blind = SolveArgs {
+        out: root.path().join("blind"),
+        test_capture: None,
+        ..args_clone(&args)
+    };
+    assert!(run_solve(&blind).unwrap_err().contains("parity_counts_complete"));
 }
 
 fn args_clone(args: &SolveArgs) -> SolveArgs {
