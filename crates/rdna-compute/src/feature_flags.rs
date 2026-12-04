@@ -98,6 +98,12 @@ pub struct FeatureFlags {
     /// exact gfx1100 only (the gfx1201 twin compiles but is unmeasured).
     // shortcut: measured core behind an opt-in gate, remove the gate when the KLD re-pin lands.
     pub inkling2_qt47_grouped: bool,
+    /// Inkling-2-Mini C1 frozen eager decode body on the eager branch
+    /// (`HIPFIRE_INK_FROZEN_EAGER`); default on for exact gfx1100 only.
+    /// `=1` forces it on wherever a row is admitted (bring-up on the other
+    /// cards), `=0` kills it everywhere. Refused rows keep the stock body —
+    /// the fail-closed default — on every arch.
+    pub inkling2_frozen_eager: bool,
     /// lloyd-V FA2 Q16 + warp-specialized FILL for gfx11 KMODE4/VMODE4
     /// (`kernel.fa2_lloydv_q16`, `HIPFIRE_FA2_LLOYDV_Q16`); opt-in, default
     /// off. Restores the pre-split perf arms without touching the default
@@ -1231,6 +1237,7 @@ impl FeatureFlags {
             inkling2_qt48_grouped: parse_bool("HIPFIRE_INKLING2_QT48_GROUPED").unwrap_or(false),
             inkling2_qt49_grouped: parse_bool("HIPFIRE_INKLING2_QT49_GROUPED").unwrap_or(false),
             inkling2_qt47_grouped: parse_bool("HIPFIRE_INKLING2_QT47_GROUPED").unwrap_or(false),
+            inkling2_frozen_eager: parse_bool("HIPFIRE_INK_FROZEN_EAGER").unwrap_or(arch == "gfx1100"),
             fa2_lloydv_q16: parse_bool("HIPFIRE_FA2_LLOYDV_Q16").unwrap_or(false),
             qwen4_gdn_conv_qknorm: parse_bool("HIPFIRE_QWEN4_GDN_CONV_QKNORM")
                 .unwrap_or(halo_hyper_default),
@@ -2310,6 +2317,7 @@ impl FeatureFlags {
             inkling2_qt48_grouped: false,
             inkling2_qt49_grouped: false,
             inkling2_qt47_grouped: false,
+            inkling2_frozen_eager: false,
             fa2_lloydv_q16: false,
             qwen4_gdn_conv_qknorm: false,
             qwen4_gdn_q8_inline: false,
@@ -4036,6 +4044,35 @@ mod tests {
             assert_eq!(one.qwen4_gdn_i8_fuse_enabled(), exact, "{arch}: 1");
         }
         assert!(!FeatureFlags::for_test("gfx1201").qwen4_gdn_i8_fuse_enabled());
+    }
+
+    /// The C1 frozen eager body: default on for exact gfx1100 only, `=0` is
+    /// the kill switch, `=1` forces the field on (row admission itself stays
+    /// in `admit_row` at the call site).
+    #[test]
+    fn inkling2_frozen_eager_defaults_on_exact_gfx1100_with_kill_switch() {
+        let with = |value: &'static str| {
+            move |name: &str| -> std::result::Result<String, ()> {
+                if name == "HIPFIRE_INK_FROZEN_EAGER" {
+                    Ok(value.into())
+                } else {
+                    Err(())
+                }
+            }
+        };
+        for arch in [
+            "gfx906", "gfx942", "gfx1030", "gfx1100", "gfx1101", "gfx1150", "gfx1151", "gfx1152",
+            "gfx1200", "gfx1201",
+        ] {
+            let exact = arch == "gfx1100";
+            let unset = FeatureFlags::from_lookup(arch, |_| Err(()));
+            assert_eq!(unset.inkling2_frozen_eager, exact, "{arch}: unset");
+            let zero = FeatureFlags::from_lookup(arch, with("0"));
+            assert!(!zero.inkling2_frozen_eager, "{arch}: 0");
+            let one = FeatureFlags::from_lookup(arch, with("1"));
+            assert!(one.inkling2_frozen_eager, "{arch}: 1");
+        }
+        assert!(!FeatureFlags::for_test("gfx1100").inkling2_frozen_eager);
     }
 
     /// The persistent HC up+mix entry: default on for exact gfx1201 and gfx1151

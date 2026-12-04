@@ -1038,17 +1038,7 @@ impl DecodeServe {
 /// `=0` kills it everywhere. Unset keeps the product default. Refused rows
 /// keep the stock body — the fail-closed default — on every arch.
 fn frozen_eager_enabled(gpu: &Gpu) -> bool {
-    static OPT: std::sync::OnceLock<Option<bool>> = std::sync::OnceLock::new();
-    match OPT.get_or_init(
-        || match std::env::var("HIPFIRE_INK_FROZEN_EAGER").as_deref() {
-            Ok("1") => Some(true),
-            Ok("0") => Some(false),
-            _ => None,
-        },
-    ) {
-        Some(on) => *on,
-        None => gpu.arch_caps.is_gfx1100(),
-    }
+    gpu.flags.inkling2_frozen_eager
 }
 
 pub fn admit_row(bundle: &Inkling2Bundle, gpu: &Gpu) -> Result<(), String> {
