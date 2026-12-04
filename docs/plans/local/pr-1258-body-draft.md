@@ -57,7 +57,7 @@ SHA-256 for each file is recorded in the upload commits and the KLD pair receipt
 
 ## Gates (unchanged by this extension)
 
-Grouped prefill stays opt-in per width (HIPFIRE_INKLING2_QT4{7,8,9}_GROUPED, default off), exact gfx1100 — qt49 additionally requires the grouped core to be admitted on the device (gfx1100/gfx1201 + symmetric experts, otherwise a named refusal) — all-layers-symmetric, registered decode tuple. M1 decode twins are product-default on exact gfx1100 where admitted (qt48/qt49/qt47); gfx1201/gfx1151 admission follows proof, not this PR. No cross-width greedy equality is claimed anywhere; A8 and F16 arms stay in separate claim cells.
+Grouped prefill stays opt-in per width (HIPFIRE_INKLING2_QT4{7,8,9}_GROUPED, default off), exact gfx1100 — qt49 additionally requires the grouped core to be admitted on the device (gfx1100/gfx1201 + symmetric experts, otherwise a named refusal) — all-layers-symmetric, registered decode tuple. M1 decode twins are product-default on exact gfx1100 where admitted (qt48/qt49/qt47); frozen eager decode is product-default on exact gfx1100 (ABBA +141us with CI excluding 0, KLD pair byte-identical, harness 10/10, refused rows keep stock). gfx1201/gfx1151 admission follows proof, not this PR. No cross-width greedy equality is claimed anywhere; A8 and F16 arms stay in separate claim cells.
 
 ## Owed, not in this PR
 
