@@ -2798,6 +2798,7 @@ pub(crate) fn activation(
     let up = f32_view(p.up_batch, 0, live);
     let rotated = f32_view(p.rot_batch, 0, live);
     if wide_exact {
+        super::moe_capture::swiglu_tap_unavailable("exact few-row verify chain");
         return hip(gpu.silu_mul_bf16_rt_rotate_x_mq_128_v2_shared(
             &gate,
             &up,
@@ -2813,6 +2814,10 @@ pub(crate) fn activation(
         if p.recipe.bf16_round_trip() {
             hip(gpu.bf16_round_trip_f32(&rotated))?;
         }
+        // Slot-ordered raw SwiGLU rows (the product before the down rotation).
+        super::moe_capture::swiglu_tap_expose(gpu, total_slots, p.mi, |gpu, destination| {
+            hip(gpu.copy_d2d(&rotated, destination, live * F32_BYTES))
+        })?;
     }
     hip(gpu.rotate_x_mq_128_v2(&rotated, &rotated, p.mi, total_slots))
 }

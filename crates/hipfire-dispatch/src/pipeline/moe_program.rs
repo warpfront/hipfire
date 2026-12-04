@@ -1989,12 +1989,31 @@ impl<'a> SealedMoeOp<'a> {
         ) {
             // The SwiGLU is the gate/up epilogue and the rotation is the down A4
             // producer: nothing is owed between them.
+            super::moe_capture::swiglu_tap_unavailable("expert IU4 epilogue");
             return Ok(());
         }
         let total_slots = params
             .batch_size
             .checked_mul(params.k_top)
             .ok_or_else(|| DispatchError::Hip("sealed moe: prefill slot count overflows".into()))?;
+        if params.mq2_lloyd.is_none() && super::moe_capture::swiglu_tap_installed() {
+            // Generic chain: `gate_batch` / `up_batch` hold the raw gate and up rows of every
+            // routed slot (slot order) here; hand the observer their SwiGLU product.
+            let live = total_slots.checked_mul(params.mi).ok_or_else(|| {
+                DispatchError::Hip("sealed moe: activation extent overflows".into())
+            })?;
+            super::moe_capture::swiglu_tap_expose(
+                gpu,
+                total_slots,
+                params.mi,
+                |gpu, destination| {
+                    let gate = params.gate_batch.sub_offset(0, live);
+                    let up = params.up_batch.sub_offset(0, live);
+                    gpu.silu_mul_f32(&gate, &up, destination)
+                        .map_err(|e| DispatchError::Hip(e.to_string()))
+                },
+            )?;
+        }
         super::prefill_activation_stage(gpu, params, total_slots)
     }
 

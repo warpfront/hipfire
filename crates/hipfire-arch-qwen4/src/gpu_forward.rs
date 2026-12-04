@@ -19038,14 +19038,18 @@ impl Qwen4GpuForward {
                         ordinal: 0,
                         rows: n,
                         hc_mixed: self.scratch.hc_mixed.sub_offset(0, n * config.hidden_size),
-                        topk_indices: self
-                            .scratch
-                            .moe_topk_indices
-                            .sub_offset(0, n * config.num_experts_per_tok),
-                        topk_weights: self
-                            .scratch
-                            .moe_topk_weights
-                            .sub_offset(0, n * config.num_experts_per_tok),
+                        // `moe_topk_indices` is a `DType::Raw` tensor (one element = one
+                        // byte): view `rows * top_k` i32 entries by their byte extent.
+                        topk_indices: self.scratch.moe_topk_indices.sub_offset(
+                            0,
+                            n * config.num_experts_per_tok * std::mem::size_of::<i32>()
+                                / self.scratch.moe_topk_indices.dtype.size(),
+                        ),
+                        topk_weights: self.scratch.moe_topk_weights.sub_offset(
+                            0,
+                            n * config.num_experts_per_tok * std::mem::size_of::<f32>()
+                                / self.scratch.moe_topk_weights.dtype.size(),
+                        ),
                     }),
                     None => None,
                 };
