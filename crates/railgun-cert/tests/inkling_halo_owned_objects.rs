@@ -95,6 +95,14 @@ fn objects() -> Vec<(
 #[test]
 fn the_loaded_halo_closure_objects_are_the_cert_fixtures_and_certify() {
     for ((object, sidecar), sha, symbols) in objects() {
+        let header: serde_json::Value = serde_json::from_str(sidecar).expect("sidecar json");
+        for key in ["source", "output"] {
+            let v = header[key].as_str().expect("sidecar path field");
+            assert!(
+                !v.contains('/'),
+                "{sha}: sidecar {key} must be a file basename, not a build path: {v}"
+            );
+        }
         let r = certify(object, Some(sidecar)).unwrap_or_else(|e| panic!("{sha}: {e}"));
         assert_eq!(r.arch, "gfx1151");
         assert_eq!(r.object_sha256, sha, "the fixture is the loaded object");
