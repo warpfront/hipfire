@@ -8673,7 +8673,7 @@ pub fn grouped_qt47_gemm_prepared(
             ))? {
                 return Ok(());
             }
-            let (nt, rf) = if gpu.arch.as_str() == "gfx1100" {
+            let (nt, rf) = if gpu.arch_caps.is_gfx1100() {
                 g47::select_entry_a8_gfx11(&gpu.arch, m_total, m)
             } else {
                 g47::select_entry(m_total, m)
