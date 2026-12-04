@@ -20,6 +20,7 @@ use crate::families::gemv::WeightRef;
 use crate::types::DispatchError;
 use crate::types::KernelKey;
 use rdna_compute::gdn_stream::GdnStreamPhase;
+use rdna_compute::qsa_dense_fa::{indexed_attention_dense_fa, qsa_dense_fa_applies};
 use rdna_compute::qsa_sp_select::QsaSpBlocks;
 use rdna_compute::tensor_ops::gdn_wy_stream::{
     gdn_wy_stream_append, gdn_wy_stream_seal, wy_stream_admitted, GdnWyAppend, GdnWyCarry,
@@ -6610,82 +6611,118 @@ fn execute_indexed_attention_hc_impl(
         op.rows * op.state.selected_capacity * std::mem::size_of::<i32>(),
     );
     let budget_blocks = op.budget / op.compress;
-    let select = IndexedAttentionSelectBatch {
-        query: &index_batch,
-        pooled: op.state.pooled_keys,
-        pooled_bf16: op.state.pooled_bf16.as_ref().and_then(|mirror| {
-            (mirror.valid_blocks.valid(complete) >= complete).then_some(mirror.mirror)
-        }),
-        // Extent-check metadata only; computed solely under the flag.
-        pooled_bf16_valid_blocks: if gpu.flags.qwen4_qsa_extent_check {
-            op.state
-                .pooled_bf16
-                .as_ref()
-                .map_or(0, |mirror| mirror.valid_blocks.valid(complete))
-        } else {
-            0
-        },
+    let pooled_bf16 = op.state.pooled_bf16.as_ref().and_then(|mirror| {
+        (mirror.valid_blocks.valid(complete) >= complete).then_some(mirror.mirror)
+    });
+    // Extent-check metadata only; computed solely under the flag.
+    let pooled_bf16_valid_blocks = if gpu.flags.qwen4_qsa_extent_check {
+        op.state
+            .pooled_bf16
+            .as_ref()
+            .map_or(0, |mirror| mirror.valid_blocks.valid(complete))
+    } else {
+        0
+    };
+    macro_rules! select_for {
+        ($query:expr, $selected:expr, $rows:expr, $position_start:expr) => {
+            IndexedAttentionSelectBatch {
+                query: $query,
+                pooled: op.state.pooled_keys,
+                pooled_bf16,
+                pooled_bf16_valid_blocks,
+                selected: $selected,
+                rows: $rows,
+                query_row_stride: index_width,
+                block_count: complete,
+                index_heads: op.index_heads,
+                index_dim: op.index_dim,
+                budget_blocks,
+                compress: op.compress,
+                position_start: $position_start,
+                capacity: op.state.selected_capacity,
+                shape_blocks: op.state.pooled_capacity,
+            }
+        };
+    }
+    let attention = IndexedAttentionAttentionBatch {
+        q_with_gate: &qgate_batch,
+        full_keys: op.state.full_keys,
+        full_values: op.state.full_values,
         selected: &selected_batch,
+        output: &qsa_output_batch,
         rows,
-        query_row_stride: index_width,
-        block_count: complete,
-        index_heads: op.index_heads,
-        index_dim: op.index_dim,
+        position_start: initial_position,
+        n_heads: op.heads,
+        n_kv_heads: op.kv_heads,
+        head_dim: op.head_dim,
         budget_blocks,
         compress: op.compress,
-        position_start: initial_position,
         capacity: op.state.selected_capacity,
-        shape_blocks: op.state.pooled_capacity,
+        full_capacity: op.state.full_capacity,
+        format: op.state.format,
+        shape_selected: op.state.selected_capacity,
+    };
+    // When the whole context fits the selection budget every row selects every
+    // visible token, so QSA attention is dense causal attention (see
+    // `rdna_compute::qsa_dense_fa`): the per-row selection is then not needed
+    // and the attention runs on the dense fp8 FA2 kernel. Decode still needs
+    // the final row's selection in the persistent selected indices, so that one
+    // row is still selected (into the leading region of the scratch).
+    let dense = op.sp_select.is_none() && qsa_dense_fa_applies(gpu, &attention);
+    let final_selected = if dense {
+        view(
+            &selected_batch,
+            0,
+            op.state.selected_capacity * std::mem::size_of::<i32>(),
+        )
+    } else {
+        view(
+            &selected_batch,
+            (op.rows - 1) * op.state.selected_capacity * std::mem::size_of::<i32>(),
+            op.state.selected_capacity * std::mem::size_of::<i32>(),
+        )
     };
     // The final row's selection also lands in the persistent selected indices
     // (the copy at the end is then skipped). Under the sequence-parallel selection the rank
     // holding the tile's last row does that.
-    let selection_persisted = match op.sp_select {
-        None => hip(indexed_attention_select_batch_mirrored(
+    let selection_persisted = if dense {
+        let last_query = view(&index_batch, (rows - 1) * index_width, index_width);
+        hip(indexed_attention_select_batch_mirrored(
             gpu,
-            &select,
+            &select_for!(&last_query, &final_selected, 1, initial_position + rows - 1),
             op.state.selected_indices,
-        ))?,
-        Some(sp) => qsa_sp_select(
-            gpu,
-            op,
-            &select,
-            &selected_batch,
-            &index_batch,
-            index_width,
-            &sp,
-        )?,
+        ))?
+    } else {
+        let select = select_for!(&index_batch, &selected_batch, rows, initial_position);
+        match op.sp_select {
+            None => hip(indexed_attention_select_batch_mirrored(
+                gpu,
+                &select,
+                op.state.selected_indices,
+            ))?,
+            Some(sp) => qsa_sp_select(
+                gpu,
+                op,
+                &select,
+                &selected_batch,
+                &index_batch,
+                index_width,
+                &sp,
+            )?,
+        }
     };
-    hip(indexed_attention_attention_batch_with_arena(
-        gpu,
-        &IndexedAttentionAttentionBatch {
-            q_with_gate: &qgate_batch,
-            full_keys: op.state.full_keys,
-            full_values: op.state.full_values,
-            selected: &selected_batch,
-            output: &qsa_output_batch,
-            rows,
-            position_start: initial_position,
-            n_heads: op.heads,
-            n_kv_heads: op.kv_heads,
-            head_dim: op.head_dim,
-            budget_blocks,
-            compress: op.compress,
-            capacity: op.state.selected_capacity,
-            full_capacity: op.state.full_capacity,
-            format: op.state.format,
-            shape_selected: op.state.selected_capacity,
-        },
-        op.state.f16_arena.as_ref(),
-    ))?;
+    if dense {
+        hip(indexed_attention_dense_fa(gpu, &attention))?;
+    } else {
+        hip(indexed_attention_attention_batch_with_arena(
+            gpu,
+            &attention,
+            op.state.f16_arena.as_ref(),
+        ))?;
+    }
     if phase != MixerPhase::Core {
         qsa_project_output(gpu, op, &qsa_output_batch, hc, fused)?;
     }
-    let final_selected = view(
-        &selected_batch,
-        (op.rows - 1) * op.state.selected_capacity * std::mem::size_of::<i32>(),
-        op.state.selected_capacity * std::mem::size_of::<i32>(),
-    );
     // A recorded launch, not a `copy_d2d`: the retained tape replays dispatches,
     // so a device copy inside the body would be state the replay cannot
     // reproduce. `copy_f32_buffer` moves the same bytes with an explicit ABI.
