@@ -529,7 +529,9 @@ fn layer_cli_writes_records_and_a_receipt_the_apply_side_can_read() {
         test_capture: None,
         ..args_clone(&args)
     };
-    assert!(run_solve(&blind).unwrap_err().contains("parity_counts_complete"));
+    assert!(run_solve(&blind)
+        .unwrap_err()
+        .contains("parity_counts_complete"));
 }
 
 fn args_clone(args: &SolveArgs) -> SolveArgs {

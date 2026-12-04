@@ -1375,10 +1375,12 @@ fn run_solve(args: &SolveArgs) -> Result<String, String> {
         (_, true) => counts(&train.json, "count_odd")?,
         (Some(test), false) => counts(&test.json, "count_odd")?,
         (None, false) => {
-            return Err("the train capture skipped its odd windows (parity_counts_complete: \
+            return Err(
+                "the train capture skipped its odd windows (parity_counts_complete: \
                         false); pass the odd-split capture with --test-capture so the odd \
                         parity count is known"
-                .to_string())
+                    .to_string(),
+            )
         }
     };
     for (name, values) in [
