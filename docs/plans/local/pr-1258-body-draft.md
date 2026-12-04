@@ -53,7 +53,7 @@ Prefill gaps to MQ4 (-14% MQ3, -16% MQ5/MQ6) are intrinsic expert-width cost plu
 | inkling2-mini-mq6-xts.hfq | 21015480320 | dense qt44 + qt47 experts |
 | inkling2-mini-mq6-bases.hfq | 21176502272 | uniform qt47 |
 
-SHA-256 for each file is recorded in the upload commits and the KLD pair receipts (short digests: mq3-xts e0864604, mq5-xts ea4b847d, mq5-bases 7879ab22, mq6-xts a7b165b1, mq6-bases f9eadfbe). All five are live at Raufaser/Inkling-2-Mini-hipfire-MQ4; the superseded mq3-base, mq4 and mq4l files were pruned from that repo. These files need a branch build (this PR, branch `mq-pr-rebase`); a stock release refuses them at load cert. Registry pull entries (`inkling2:mini-mq3-xts`, `-mq5-xts`, `-mq5-bases`, `-mq6-xts`, `-mq6-bases`) ship in this branch; the default (`inkling2`, `inkling2:mini`) stays `mini-mq4-xts`.
+SHA-256 for each file is recorded in the upload commits and the KLD pair receipts (short digests: mq3-xts e0864604, mq5-xts ea4b847d, mq5-bases 7879ab22, mq6-xts a7b165b1, mq6-bases f9eadfbe). All five are live at Raufaser/Inkling-2-Mini-hipfire-MQ4; the superseded mq3-base, mq4 and mq4l files were pruned from that repo. These files need a branch build (this PR); a stock release refuses them at load cert. Registry pull entries (`inkling2:mini-mq3-xts`, `-mq5-xts`, `-mq5-bases`, `-mq6-xts`, `-mq6-bases`) ship in this branch; the default (`inkling2`, `inkling2:mini`) stays `mini-mq4-xts`. The dead uniform-`mini-mq4` tag is retired with `mini-mq4-xts` as its replacement (pin carries the published digest, so local copies keep running).
 
 ## Gates (unchanged by this extension)
 
