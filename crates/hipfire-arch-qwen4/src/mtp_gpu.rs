@@ -54,6 +54,11 @@ use std::fmt;
 /// HC branches of the Flash-Next batched Append route
 /// (`Qwen4MtpGpu::append_rows`); every other MTP path takes `config.hc_count`.
 const MTP_APPEND_BRANCHES: usize = 4;
+/// Hidden width of the batched Append route's staged Q8_0 projections (K = 2560).
+const MTP_APPEND_HIDDEN: usize = 2560;
+/// Hidden width the draft head's quantized ranking copy and exact re-score
+/// kernels are built for (K = 2560).
+const DRAFT_RANK_COPY_HIDDEN: usize = 2560;
 /// Rows of every MTP HC read and write: one token.
 const MTP_HC_ROWS: usize = 1;
 /// Most lanes one batched head round (`Qwen4MtpGpu::forward_rows_deferred`) carries in one
@@ -1073,11 +1078,16 @@ impl<'a> AppendWeights<'a> {
         config: &Qwen4Config,
         w: &AppendWidths,
     ) -> Result<Self, MtpGpuError> {
-        if !config.profile.is_flash_next() {
+        // The route is the K = 2560 staged Q8_0 four-branch kernel family: the
+        // geometry (and the exact weight dtypes checked below) admits it, never
+        // the profile name. Any other width, such as the Qwen4-35B-A3B head's
+        // 2048, takes the per-row route.
+        if w.hidden != MTP_APPEND_HIDDEN {
             return Err(invalid(format!(
-                "MTP batched append is the Flash-Next route (K = 2560 staged Q8_0 \
-                 projections, {MTP_APPEND_BRANCHES} HC branches); profile {} takes the per-row route",
-                config.profile.id()
+                "MTP batched append is the K = {MTP_APPEND_HIDDEN} staged Q8_0 route ({MTP_APPEND_BRANCHES} HC \
+                 branches); profile {} has hidden {} and takes the per-row route",
+                config.profile.id(),
+                w.hidden
             )));
         }
         if config.hc_count != MTP_APPEND_BRANCHES {
@@ -1144,12 +1154,8 @@ impl<'a> AppendWeights<'a> {
             ));
         }
         let qsa = qsa_desc(weights, &mtp.attention)?;
-        // The tiled Q8_0 projection is the K = 2560 staged kernel.
-        if w.hidden != 2560 {
-            return Err(invalid(
-                "MTP batched append Q8_0 projections need hidden 2560",
-            ));
-        }
+        // The tiled Q8_0 projection is the K = 2560 staged kernel
+        // ([`MTP_APPEND_HIDDEN`], checked first above).
         check(
             "indexer_qk",
             &qsa.indexer_qk,
@@ -2912,11 +2918,13 @@ enum MtpFfnCall<'a> {
 }
 
 /// Draft ranking policy (`HIPFIRE_MTP_DRAFT_HEAD`, default `mq2r`) and row
-/// layout of the MTP draft head. Only the Flash-Next head takes the
-/// quantized ranking copy (its requant and re-score kernels are K = 2560 /
-/// 256-group shaped); a developer profile ranks the model's own head.
+/// layout of the MTP draft head. The head takes the quantized ranking copy
+/// only when the geometry fits its kernels (the requant and
+/// re-score kernels are K = [`DRAFT_RANK_COPY_HIDDEN`] / 256-group shaped); any
+/// other width (a developer profile, the Qwen4-35B-A3B head's 2048) ranks the
+/// model's own head.
 fn draft_head_config(config: &Qwen4Config) -> (DraftHeadPolicy, DraftHeadLayout) {
-    let policy = if config.profile.is_flash_next() {
+    let policy = if config.hidden_size == DRAFT_RANK_COPY_HIDDEN {
         DraftHeadPolicy::parse(
             &hipfire_config::developer_var("HIPFIRE_MTP_DRAFT_HEAD")
                 .unwrap_or_else(|_| "mq2r".to_string()),
@@ -4964,6 +4972,45 @@ mod tests {
         assert!(!det_dense_shape_ok(2568, 2560, 1));
         assert!(!det_dense_shape_ok(2560, 2592, 1));
         assert!(!det_dense_shape_ok(0, 2560, 1));
+    }
+
+    /// The MTP route predicates read the geometry, not the profile name: Flash-Next's
+    /// 2560-wide head keeps the batched Append route and the quantized draft ranking
+    /// copy; the Qwen4-35B-A3B head (hidden 2048, E256/top-8) takes the per-row route
+    /// and ranks its own head.
+    #[test]
+    fn mtp_route_predicates_key_on_geometry_not_the_profile_name() {
+        const CONFIG_35B: &str = include_str!("../tests/fixtures/qwen4_35b_a3b_config.json");
+        let flash = crate::config::compact_test_config();
+        assert!(flash.profile.is_flash_next());
+        let moe = Qwen4Config::from_nested_json(CONFIG_35B).expect("35B config");
+        assert!(moe.profile.is_moe_35b() && moe.mtp.is_some());
+        let append = |config: &Qwen4Config| AppendWidths::new(config).expect("widths").hidden;
+        assert_eq!(append(&flash), MTP_APPEND_HIDDEN);
+        assert_eq!(flash.hc_count, MTP_APPEND_BRANCHES);
+        assert_ne!(append(&moe), MTP_APPEND_HIDDEN);
+        let (flash_policy, flash_layout) = draft_head_config(&flash);
+        assert_eq!(
+            flash_policy,
+            DraftHeadPolicy {
+                copy: Some(DType::MQ2G256V2),
+                rescore: true
+            }
+        );
+        assert_eq!(flash_layout.hidden, DRAFT_RANK_COPY_HIDDEN);
+        let (moe_policy, moe_layout) = draft_head_config(&moe);
+        assert_eq!(
+            moe_policy,
+            DraftHeadPolicy {
+                copy: None,
+                rescore: false
+            }
+        );
+        assert_eq!(moe_layout.hidden, moe.hidden_size);
+        // The head's admission follows the profile's contract: Flash-Next keeps the
+        // pinned `validate`, the 35B the structural shape check.
+        assert!(admit_mtp_config(&flash).is_ok());
+        assert!(admit_mtp_config(&moe).is_ok());
     }
 
     fn try_gpu() -> Option<Gpu> {
