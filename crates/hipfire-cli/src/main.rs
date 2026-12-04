@@ -5905,8 +5905,8 @@ pub(crate) struct QwenJinjaEffort {
 /// Resolve the effort of an effort-native QwenJinja request against the efforts the loaded
 /// template advertises (`supported`, empty when the probe found none).
 ///
-/// * No explicit effort: the variable is omitted, so the template's own default renders. A
-///   template that advertises nothing keeps the legacy `medium`.
+/// * No explicit effort: hipfire's default `medium` when the template advertises it (or
+///   advertises nothing); otherwise the variable is omitted so the template's own default renders.
 /// * An explicit effort is forwarded only when the template advertises that exact value; the
 ///   one spelling alias `med` resolves to an advertised `medium`. No rung is mapped to another.
 /// * An explicit effort the template lacks is an `Err` naming the supported values.
@@ -5924,7 +5924,7 @@ pub(crate) fn qwen_jinja_effort_decision(
     };
     let advertised = |value: &str| supported.iter().any(|e| e == value);
     let Some(raw) = explicit else {
-        if supported.is_empty() {
+        if supported.is_empty() || advertised(QWEN_JINJA_DEFAULT_EFFORT) {
             return take(QWEN_JINJA_DEFAULT_EFFORT, None);
         }
         return Ok(QwenJinjaEffort {
@@ -21423,10 +21423,10 @@ effort = "high"
         assert!(warning.contains("medium"));
     }
 
-    /// No explicit effort omits the variable so the template's own default renders; only a
-    /// template that advertises nothing keeps the legacy `medium`.
+    /// No explicit effort sends `medium` where the template advertises it or advertises
+    /// nothing, and omits the variable only where `medium` is unsupported.
     #[test]
-    fn http_reasoning_unset_effort_omits_the_variable_for_an_advertising_template() {
+    fn http_reasoning_unset_effort_omits_the_variable_only_without_medium() {
         let resolved = resolve(Vec::<NamedLayer>::new()).unwrap();
         let request_for = |supported: &[String]| {
             let mut req = serde_json::json!({});
@@ -21442,16 +21442,16 @@ effort = "high"
             (req, res)
         };
         for ladder in [
+            vec![],
             vec!["low".to_string(), "medium".to_string(), "xhigh".to_string()],
-            vec!["xhigh".to_string(), "high".to_string(), "low".to_string()],
         ] {
             let (req, res) = request_for(&ladder);
-            assert!(req.get("reasoning_effort").is_none(), "{ladder:?}");
-            assert_eq!(res.effective_effort, None);
+            assert_eq!(req["reasoning_effort"], "medium", "{ladder:?}");
+            assert_eq!(res.effective_effort.as_deref(), Some("medium"));
         }
-        let (req, res) = request_for(&[]);
-        assert_eq!(req["reasoning_effort"], "medium");
-        assert_eq!(res.effective_effort.as_deref(), Some("medium"));
+        let (req, res) = request_for(&["xhigh".into(), "high".into(), "low".into()]);
+        assert!(req.get("reasoning_effort").is_none());
+        assert_eq!(res.effective_effort, None);
     }
 
     #[test]
@@ -25998,20 +25998,18 @@ mod qwen_jinja_effort_decision_tests {
         result.expect("accepted").effort
     }
 
-    /// No explicit effort omits the variable for any template that advertises a ladder, so the
-    /// template's own default renders (Qwen3.8's included); only a template that advertises
-    /// nothing keeps the legacy `medium`.
+    /// No explicit effort sends hipfire's default `medium` whenever the template advertises it
+    /// (Qwen3.8's `low`/`medium`/`xhigh` ladder: unchanged) or advertises nothing; only a
+    /// template without `medium` (Qwen4-35B-A3B's `xhigh`/`high`/`low`) gets the variable
+    /// omitted so its own default renders.
     #[test]
-    fn an_unset_effort_resolves_to_the_templates_own_default() {
-        assert_eq!(
-            sent(qwen_jinja_effort_decision(None, &[])).as_deref(),
-            Some("medium")
-        );
-        for ladder in [
-            efforts(&["low", "medium", "xhigh"]),
-            efforts(&["xhigh", "high", "low"]),
-            efforts(&["xhigh"]),
-        ] {
+    fn an_unset_effort_sends_medium_unless_the_template_lacks_it() {
+        for ladder in [efforts(&[]), efforts(&["low", "medium", "xhigh"])] {
+            let decision = qwen_jinja_effort_decision(None, &ladder).unwrap();
+            assert_eq!(decision.effort.as_deref(), Some("medium"), "{ladder:?}");
+            assert_eq!(decision.warning, None);
+        }
+        for ladder in [efforts(&["xhigh", "high", "low"]), efforts(&["xhigh"])] {
             let decision = qwen_jinja_effort_decision(None, &ladder).unwrap();
             assert_eq!(decision.effort, None, "{ladder:?}");
             assert_eq!(decision.warning, None);
