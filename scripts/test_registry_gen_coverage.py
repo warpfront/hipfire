@@ -7,7 +7,10 @@
 - the committed registry/v1.json is exactly what build_registry produces from
   registry/models.json (hipfire-registry include_str!s v1.json, so a stale
   v1.json ships a stale bundled registry);
-- the reasoning-effort allow-list matches hipfire-config.
+- the reasoning-effort allow-list matches hipfire-config;
+- a file that vanished from a third-party repo drops that one entry with a
+  warning instead of failing the run, while first-party repos stay fail-closed
+  (no network: `repo_tree` is stubbed).
 """
 import importlib.util
 import json
@@ -208,3 +211,131 @@ def _rust_str_list(name: str) -> set[str]:
 )
 def test_python_allow_lists_match_hipfire_config(py_name, rust_name):
     assert set(getattr(rg, py_name)) == _rust_str_list(rust_name)
+
+
+# ─── a file vanished from a third-party repo ──────────────────────────────
+#
+# Raufaser/Inkling-2-Mini-hipfire-MQ4 deleted `inkling2-mini-mq4.hfq`; the daily
+# refresh must degrade to a warning that drops the entry, not abort.
+
+THIRD_PARTY = "Raufaser/Inkling-2-Mini-hipfire-MQ4"
+FIRST_PARTY = "hipfire-models/inkling2-mini"
+GONE = "inkling2-mini-mq4.hfq"
+KEPT = "inkling2-mini.mq4-xts"
+GONE_BYTES = 13_927_188_480
+KEPT_BYTES = 14_442_113_024
+
+
+def _lfs(oid: str, size: int) -> dict:
+    return {"lfs": {"oid": oid, "size": size}, "size": size}
+
+
+def _tp_trees(third_party_files: dict) -> dict:
+    return {
+        THIRD_PARTY: third_party_files,
+        FIRST_PARTY: {KEPT: _lfs("kept-oid", KEPT_BYTES)},
+    }
+
+
+def _tp_curated() -> dict:
+    return {
+        "models": {
+            "inkling2:mini-mq4-xts": {
+                "repo": FIRST_PARTY,
+                "file": KEPT,
+                "size_gb": 14.44,
+                "min_vram_gb": 16,
+                "desc": "first-party Inkling",
+            },
+            "inkling2:mini-mq4": {
+                "repo": THIRD_PARTY,
+                "file": GONE,
+                "size_gb": 13.93,
+                "min_vram_gb": 16,
+                "desc": "third-party Inkling RTN",
+            },
+        },
+        "aliases": {
+            "inkling2": "inkling2:mini-mq4-xts",
+            "inkling2:rtn": "inkling2:mini-mq4",
+        },
+    }
+
+
+def _tp_build(monkeypatch, trees: dict, curated: dict | None = None):
+    monkeypatch.setattr(rg, "repo_tree", lambda repo, token: trees[repo])
+    return rg.build_registry(curated or _tp_curated(), None)
+
+
+def test_third_party_file_present_is_pinned_normally(monkeypatch):
+    trees = _tp_trees({GONE: _lfs("gone-oid", GONE_BYTES)})
+    registry, errors = _tp_build(monkeypatch, trees)
+    assert errors == [], errors
+    entry = registry["models"]["inkling2:mini-mq4"]
+    assert entry["sha256"] == "gone-oid"
+    assert entry["size_bytes"] == GONE_BYTES
+    assert registry["aliases"]["inkling2:rtn"] == "inkling2:mini-mq4"
+
+
+def test_missing_third_party_file_drops_that_entry_and_warns(monkeypatch, capsys):
+    # The repo is reachable but no longer lists the file.
+    trees = _tp_trees({"README.md": {"size": 10}, "other.hfq": _lfs("x", 1)})
+    registry, errors = _tp_build(monkeypatch, trees)
+    assert errors == [], errors
+    assert registry is not None
+    assert "inkling2:mini-mq4" not in registry["models"]
+    # Every other entry is untouched and still fully pinned.
+    kept = registry["models"]["inkling2:mini-mq4-xts"]
+    assert kept["sha256"] == "kept-oid" and kept["size_bytes"] == KEPT_BYTES
+    # The alias that pointed at the dropped tag goes with it; others stay.
+    assert "inkling2:rtn" not in registry["aliases"]
+    assert registry["aliases"]["inkling2"] == "inkling2:mini-mq4-xts"
+    err = capsys.readouterr().err
+    assert "warning: inkling2:mini-mq4: dropped from the registry" in err
+    assert repr(GONE) in err and THIRD_PARTY in err
+    assert "alias 'inkling2:rtn' dropped" in err
+
+
+def test_missing_third_party_sidecar_drops_the_entry(monkeypatch):
+    curated = _tp_curated()
+    curated["models"]["inkling2:mini-mq4"]["dflash"] = {"file": "draft.hfq"}
+    trees = _tp_trees({GONE: _lfs("gone-oid", GONE_BYTES)})
+    registry, errors = _tp_build(monkeypatch, trees, curated)
+    assert errors == [], errors
+    assert "inkling2:mini-mq4" not in registry["models"]
+
+
+def test_missing_first_party_file_still_fails_closed(monkeypatch):
+    trees = _tp_trees({GONE: _lfs("gone-oid", GONE_BYTES)})
+    trees[FIRST_PARTY] = {}
+    registry, errors = _tp_build(monkeypatch, trees)
+    assert registry is None
+    assert any("inkling2:mini-mq4-xts" in e and "not found" in e for e in errors), errors
+
+
+def test_unreachable_third_party_repo_still_fails_closed(monkeypatch):
+    def probe(repo, token):
+        if repo == THIRD_PARTY:
+            raise RuntimeError("HTTP 503")
+        return {KEPT: _lfs("kept-oid", KEPT_BYTES)}
+
+    monkeypatch.setattr(rg, "repo_tree", probe)
+    registry, errors = rg.build_registry(_tp_curated(), None)
+    assert registry is None
+    assert any(THIRD_PARTY in e and "tree probe failed" in e for e in errors), errors
+
+
+def test_entry_file_names_covers_sidecars_ple_and_heads():
+    entry = {
+        "file": "m.mq4",
+        "dflash": {"file": "d.hfq"},
+        "ple": {"q4": {"file": "m.ple-q4"}},
+        "heads": {"alt": {"file": "m.head"}},
+        "desc": "ignored",
+    }
+    assert [name for _, name in rg.entry_file_names(entry)] == [
+        "m.mq4",
+        "d.hfq",
+        "m.ple-q4",
+        "m.head",
+    ]

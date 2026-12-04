@@ -813,6 +813,10 @@ pub struct RetiredModel {
     pub default_kv_mode: Option<&'static str>,
     /// The published card's `recommended_settings.min_p`, if it had one.
     pub min_p: Option<f64>,
+    /// The published card's `recommended_settings.top_p`, if it had one.
+    pub top_p: Option<f64>,
+    /// The published card's `recommended_settings.top_k`, if it had one.
+    pub top_k: Option<u64>,
     /// Tag a user moves to.
     pub replacement: &'static str,
 }
@@ -831,8 +835,8 @@ impl RetiredModel {
             desc: self.desc.to_owned(),
             recommended_settings: Some(RecommendedSettings {
                 temperature: Some(1.0),
-                top_p: Some(0.95),
-                top_k: Some(20),
+                top_p: self.top_p,
+                top_k: self.top_k,
                 min_p: self.min_p,
                 ..RecommendedSettings::default()
             }),
@@ -885,6 +889,8 @@ pub const RETIRED_MODELS: &[RetiredModel] = &[
         quant: "mq4",
         default_kv_mode: None,
         min_p: None,
+        top_p: Some(0.95),
+        top_k: Some(20),
         replacement: "qwen3.8:flash-next",
     },
     // 2026-09-22 to 2026-09-28: the same rung with a Q8F16 language head.
@@ -903,6 +909,8 @@ pub const RETIRED_MODELS: &[RetiredModel] = &[
         quant: "mq6q8-pleq8",
         default_kv_mode: None,
         min_p: None,
+        top_p: Some(0.95),
+        top_k: Some(20),
         replacement: "qwen3.8:flash-next",
     },
     // Retired 2026-11 (0.5.0): the dense Qwen3.6-27B, superseded by Qwen3.8-27B.
@@ -919,6 +927,8 @@ pub const RETIRED_MODELS: &[RetiredModel] = &[
         quant: "mq4",
         default_kv_mode: Some("q8"),
         min_p: Some(0.0),
+        top_p: Some(0.95),
+        top_k: Some(20),
         replacement: "qwen3.8:27b",
     },
     // Its DFlash draft, retired with it.
@@ -936,7 +946,31 @@ pub const RETIRED_MODELS: &[RetiredModel] = &[
         quant: "mq4",
         default_kv_mode: None,
         min_p: Some(0.0),
+        top_p: Some(0.95),
+        top_k: Some(20),
         replacement: "qwen3.8:27b-draft-mq4",
+    },
+    // Retired 2026-12 (0.5.0): Raufaser's uniform MQ4 RTN of Inkling-2-Mini. The
+    // third-party repo deleted the file on 2026-12-04 (its remaining rungs are
+    // MQ3/MQ5/MQ6), so unlike the pins above the Hugging Face file is gone.
+    RetiredModel {
+        tag: "inkling2:mini-mq4",
+        repo: "Raufaser/Inkling-2-Mini-hipfire-MQ4",
+        file: "inkling2-mini-mq4.hfq",
+        sha256: "9536b3fde8f38511032df41aaf1124cc81cb839a9deeb333c650a0b2961eebe3",
+        size_bytes: 13_927_188_480,
+        size_gb: 13.93,
+        min_vram_gb: 16.0,
+        desc: "Inkling-2-Mini (arch 24) uniform MQ4 RTN (MQ4G256V2 dense, MQ4G256 experts) by \
+               Raufaser, retired in 0.5.0 after the upstream repo deleted the file. Replaced \
+               by inkling2:mini-mq4-xts.",
+        arch_id: 24,
+        quant: "mq4",
+        default_kv_mode: None,
+        min_p: None,
+        top_p: None,
+        top_k: None,
+        replacement: "inkling2:mini-mq4-xts",
     },
 ];
 
@@ -3682,7 +3716,8 @@ mod tests {
                 "qwen3.8:flash-next-rtn-asym",
                 "qwen3.8:flash-next-mq6q8-pleq8",
                 "qwen3.6:27b",
-                "qwen3.6:27b-draft"
+                "qwen3.6:27b-draft",
+                "inkling2:mini-mq4"
             ]
         );
         let rtn = &RETIRED_MODELS[0];
@@ -3714,6 +3749,15 @@ mod tests {
             draft.sha256,
             "bd8c4f07ae80fe1385bf2606af9a7ba0daa18ca8daec50916f2a489054c44e70"
         );
+        let inkling = &RETIRED_MODELS[4];
+        assert_eq!(inkling.file, "inkling2-mini-mq4.hfq");
+        assert_eq!(inkling.size_bytes, 13_927_188_480);
+        assert_eq!(
+            inkling.sha256,
+            "9536b3fde8f38511032df41aaf1124cc81cb839a9deeb333c650a0b2961eebe3"
+        );
+        // Its published card carried only `temperature = 1.0`: no top_p/top_k.
+        assert_eq!((inkling.top_p, inkling.top_k), (None, None));
         for (pin, repo, replacement, arch_id) in [
             (rtn, FLASH_NEXT_XTS_REPO, "qwen3.8:flash-next", 16),
             (pleq8, FLASH_NEXT_XTS_REPO, "qwen3.8:flash-next", 16),
@@ -3723,6 +3767,12 @@ mod tests {
                 "hipfire-models/qwen3.6-27b",
                 "qwen3.8:27b-draft-mq4",
                 20,
+            ),
+            (
+                inkling,
+                "Raufaser/Inkling-2-Mini-hipfire-MQ4",
+                "inkling2:mini-mq4-xts",
+                24,
             ),
         ] {
             assert_eq!(pin.repo, repo, "{}", pin.tag);
@@ -3744,8 +3794,8 @@ mod tests {
             config_layer_for_tag(pin.tag, &entry).unwrap();
             let settings = entry.recommended_settings.as_ref().unwrap();
             assert_eq!(settings.temperature, Some(1.0));
-            assert_eq!(settings.top_p, Some(0.95));
-            assert_eq!(settings.top_k, Some(20));
+            assert_eq!(settings.top_p, pin.top_p);
+            assert_eq!(settings.top_k, pin.top_k);
             // No two pins share a tag or a file, and none collides with the
             // grandfathered monolithic spellings.
             assert_eq!(
@@ -4648,13 +4698,18 @@ mod tests {
             assert_eq!(manifest.repo, entry.repo);
             assert_eq!(manifest.sidecar.file, "inkling2-mini-dflash2.manifest.json");
         }
-        let (tag, rtn) = registry.model("inkling2:mini-mq4").unwrap();
+        // Raufaser's RTN is retired: not in the catalog, and its card declares
+        // no draft and lowers no `speculation.dflash`.
+        assert!(registry.model("inkling2:mini-mq4").is_none());
+        let rtn = retired_model_named("inkling2:mini-mq4", RETIRED_MODELS)
+            .expect("the RTN is a retired pin")
+            .entry();
         assert!(rtn.dflash.is_none());
-        assert!(config_layer_for_tag(tag, rtn)
+        assert!(config_layer_for_tag("inkling2:mini-mq4", &rtn)
             .unwrap()
             .get("speculation.dflash")
             .is_none());
-        assert!(dflash_manifest_in(rtn, DFLASH_MANIFEST_PINS).is_none());
+        assert!(dflash_manifest_in(&rtn, DFLASH_MANIFEST_PINS).is_none());
         let (tag, draft) = registry.model("inkling2:mini-draft").unwrap();
         assert!(config_layer_for_tag(tag, draft)
             .unwrap()

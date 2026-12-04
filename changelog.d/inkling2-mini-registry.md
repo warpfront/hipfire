@@ -8,6 +8,6 @@
   NVFP4/MXFP8 teacher over 24×2048 chunks on gfx1201 is 0.0202 vs 0.0328 on
   WikiText-2 (−38%) and 0.0144 vs 0.0229 on code24 (−37%), lower on every
   chunk. On an R9700 it decodes 6.6% faster at 128 tokens of context and 2.8%
-  faster at 2K, and prefills 3.1% faster. The RTN stays pullable as
-  `inkling2:mini-mq4` from `Raufaser/Inkling-2-Mini-hipfire-MQ4`. Text-only,
+  faster at 2K, and prefills 3.1% faster. Raufaser's RTN was retired as
+  `inkling2:mini-mq4` after its upstream repo deleted the file. Text-only,
   single-stream, speculation off.

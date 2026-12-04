@@ -14,11 +14,18 @@ purely additive:
   per-entry : sha256 (HF LFS oid), size_bytes, arch_id, quant
   sidecars  : mtp/dflash gain sha256/size_bytes next to their `file`
 
-Fail-closed: ANY problem — repo unreachable, file missing from the repo
-tree, file not LFS (no sha256), size_bytes disagreeing with curated
-size_gb, unmappable arch_id/quant, alias pointing at a missing tag, or a
-superset violation — aborts with exit 1 and does NOT write output. A broken
-run must never replace a good committed registry.
+Fail-closed: ANY problem — repo unreachable, file missing from a first-party
+(hipfire-models) repo tree, file not LFS (no sha256), size_bytes disagreeing
+with curated size_gb, unmappable arch_id/quant, alias pointing at a missing
+tag, or a superset violation — aborts with exit 1 and does NOT write output.
+A broken run must never replace a good committed registry.
+
+Third-party exception: an entry hosted outside PROBE_NAMESPACES whose repo
+tree is reachable but no longer lists its file (or one of its sidecars) is
+DROPPED from the output with a warning, together with the aliases that
+pointed at it. We do not control those repos, so their deleting a file must
+not take the daily refresh down. The curated entry then needs a human
+retirement (see crates/hipfire-registry RETIRED_MODELS); the warning names it.
 
 Namespace probe: every repo in the hipfire-models namespace is enumerated;
 repos that exist on HF but have no curated entry are listed
@@ -587,6 +594,27 @@ def annotate_sidecar(
 # ─── main build ───────────────────────────────────────────────────────────
 
 
+def is_third_party_repo(repo: str) -> bool:
+    """True when `repo` lives outside the namespaces we publish to."""
+    return repo.split("/", 1)[0] not in PROBE_NAMESPACES
+
+
+def entry_file_names(entry: dict) -> list[tuple[str, str]]:
+    """Every repo file a curated entry names, as (label, file name)."""
+    names: list[tuple[str, str]] = [("file", entry.get("file", ""))]
+    for kind in ("mtp", "dflash", "vision", "t5", "clip", "qwen3", "vae"):
+        sidecar = entry.get(kind)
+        if isinstance(sidecar, dict):
+            names.append((f"{kind} sidecar", sidecar.get("file", "")))
+    for group in ("ple", "heads"):
+        slots = entry.get(group)
+        if isinstance(slots, dict):
+            for key, sidecar in slots.items():
+                if isinstance(sidecar, dict):
+                    names.append((f"{group}.{key} sidecar", sidecar.get("file", "")))
+    return names
+
+
 def build_registry(curated: dict, token: str | None) -> tuple[dict | None, list[str]]:
     errors: list[str] = []
     models: dict = curated.get("models", {})
@@ -619,7 +647,23 @@ def build_registry(curated: dict, token: str | None) -> tuple[dict | None, list[
             errors.append(f"repo {repo}: tree probe failed: {e}")
 
     out_models: dict = {}
+    dropped: set[str] = set()
     for tag, entry in models.items():
+        repo = entry.get("repo", "")
+        if repo in trees and is_third_party_repo(repo):
+            gone = [
+                f"{label} {fname!r}"
+                for label, fname in entry_file_names(entry)
+                if fname not in trees[repo]
+            ]
+            if gone:
+                log(
+                    f"warning: {tag}: dropped from the registry — third-party repo "
+                    f"{repo} no longer hosts {', '.join(gone)}; retire the tag in "
+                    f"registry/models.json and RETIRED_MODELS"
+                )
+                dropped.add(tag)
+                continue
         new_entry = copy.deepcopy(entry)
 
         arch_id = arch_id_for(tag, entry)
@@ -674,7 +718,6 @@ def build_registry(curated: dict, token: str | None) -> tuple[dict | None, list[
                         continue
                     validate_recommended_settings(f"{tag} sampling_profiles.{mode}", rs, errors)
 
-        repo = entry.get("repo", "")
         if not repo:
             # Local-only entry (pull short-circuits). A campaign artifact may
             # still carry a curated content identity even though there is no
@@ -754,13 +797,23 @@ def build_registry(curated: dict, token: str | None) -> tuple[dict | None, list[
             "docs/architecture-ids.md; min_vram_gb gates pull/run on VRAM."
         ),
         "models": out_models,
-        "aliases": dict(aliases),
+        "aliases": {a: t for a, t in aliases.items() if t not in dropped},
     }
+    for alias, target in aliases.items():
+        if target in dropped:
+            log(f"warning: alias {alias!r} dropped with its target {target!r}")
 
-    # Strict-superset guarantee — the whole point of v1 back-compat.
-    is_strict_superset(curated.get("models", {}), registry["models"], "models", errors)
-    is_strict_superset(curated.get("aliases", {}), registry["aliases"], "aliases", errors)
-    validate_flash_next_xts(out_models, aliases, errors)
+    # Strict-superset guarantee — the whole point of v1 back-compat. A dropped
+    # entry is a deliberate, warned removal, not a superset violation.
+    kept_models = {t: e for t, e in models.items() if t not in dropped}
+    is_strict_superset(kept_models, registry["models"], "models", errors)
+    is_strict_superset(
+        {a: t for a, t in aliases.items() if t not in dropped},
+        registry["aliases"],
+        "aliases",
+        errors,
+    )
+    validate_flash_next_xts(out_models, registry["aliases"], errors)
     validate_shared_ple_pins(out_models, errors)
 
     if errors:

@@ -2109,16 +2109,6 @@
       "size_gb": 0.99,
       "min_vram_gb": 16,
       "desc": "Inco's Inkling-2-Mini DFlash 2 draft (`incoai/Inkling-2-Mini-DFlash2`, Apache-2.0, converted to HFQ) for inkling2:mini-mq4-xts; the paired auto draft (opt out with speculation.dflash=off). Its identity manifest `inkling2-mini-dflash2.manifest.json` is pulled beside it."
-    },
-    "inkling2:mini-mq4": {
-      "repo": "Raufaser/Inkling-2-Mini-hipfire-MQ4",
-      "file": "inkling2-mini-mq4.hfq",
-      "size_gb": 13.93,
-      "min_vram_gb": 16,
-      "desc": "Inkling-2-Mini (arch 24) uniform MQ4 RTN (MQ4G256V2 dense, MQ4G256 experts), the first Inkling-2 artifact, by Raufaser. Superseded as the default by `inkling2:mini-mq4-xts` (WT2 KLD 0.0328 vs 0.0202 on gfx1201). Text-only; single-stream greedy, speculation off.",
-      "recommended_settings": {
-        "temperature": 1.0
-      }
     }
   },
   "aliases": {
