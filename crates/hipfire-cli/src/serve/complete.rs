@@ -4705,8 +4705,8 @@ mod tests {
             &qwen_supported,
         )
         .unwrap();
-        assert_eq!(qwen_default["reasoning_effort"], "medium");
-        assert_eq!(res_default.effective_effort.as_deref(), Some("medium"));
+        assert!(qwen_default.get("reasoning_effort").is_none());
+        assert_eq!(res_default.effective_effort, None);
         assert!(res_default.warnings.is_empty());
         let mut qwen_capped = serde_json::json!({});
         let res_capped = apply_http_reasoning_request(
@@ -5024,18 +5024,21 @@ mod tests {
             .warnings
             .iter()
             .any(|w| w.contains("thinking.type") && w.contains("dropped")));
-        let mut qwen_high = serde_json::json!({});
-        let res_qhigh = apply_http_reasoning_request(
+        // `high` is not mapped to `xhigh`: the ladder lacks it, so the request is refused.
+        let high_error = apply_http_reasoning_request(
             &serde_json::json!({ "reasoning_effort": "high" }),
             &resolved,
-            &mut qwen_high,
+            &mut serde_json::json!({}),
             ReasoningContract::QwenJinja,
             true,
             &qwen_supported,
         )
-        .unwrap();
-        assert_eq!(qwen_high["reasoning_effort"], "xhigh");
-        assert!(!res_qhigh.warnings.is_empty());
+        .unwrap_err()
+        .to_string();
+        assert!(
+            high_error.contains("'high'") && high_error.contains("supported values"),
+            "{high_error}"
+        );
         let completion = Completion {
             id: "chatcmpl_test".into(),
             created: 7,
@@ -5058,7 +5061,8 @@ mod tests {
         let json = completion_json(&completion);
         assert_eq!(json["hipfire"]["reasoning"]["contract"], "qwen_jinja");
         assert_eq!(json["hipfire"]["reasoning"]["mode"], "enabled");
-        assert_eq!(json["hipfire"]["reasoning"]["effort"], "medium");
+        // No explicit effort was requested, so none was resolved (the template default renders).
+        assert!(json["hipfire"]["reasoning"]["effort"].is_null());
         assert_eq!(
             json["hipfire"]["config_warnings"],
             serde_json::json!(res_default.warnings)
@@ -5108,18 +5112,18 @@ mod tests {
     }
 
     #[test]
-    fn qwen_effort_native_default_and_auto_resolve_medium() {
+    fn qwen_effort_native_default_and_auto_omit_the_variable() {
         use hipfire_config::{resolve, NamedLayer};
         let builtin = resolve(Vec::<NamedLayer>::new()).unwrap();
         let (unset, unset_res) = qwen_effort_request(serde_json::json!({}), &builtin);
-        assert_eq!(unset["reasoning_effort"], "medium");
-        assert_eq!(unset_res.effective_effort.as_deref(), Some("medium"));
+        assert!(unset.get("reasoning_effort").is_none());
+        assert_eq!(unset_res.effective_effort, None);
         assert!(unset_res.warnings.is_empty());
         // Request-level `auto` and config-level `auto` are both "no preference".
         let (auto_body, auto_body_res) =
             qwen_effort_request(serde_json::json!({ "reasoning_effort": "auto" }), &builtin);
-        assert_eq!(auto_body["reasoning_effort"], "medium");
-        assert_eq!(auto_body_res.effective_effort.as_deref(), Some("medium"));
+        assert!(auto_body.get("reasoning_effort").is_none());
+        assert_eq!(auto_body_res.effective_effort, None);
         let auto_cfg = qwen_effort_resolved(vec![(
             hipfire_config::ConfigSource::GlobalUser {
                 path: std::path::PathBuf::from("config.toml"),
@@ -5127,8 +5131,8 @@ mod tests {
             "auto",
         )]);
         let (auto_config, auto_config_res) = qwen_effort_request(serde_json::json!({}), &auto_cfg);
-        assert_eq!(auto_config["reasoning_effort"], "medium");
-        assert_eq!(auto_config_res.effective_effort.as_deref(), Some("medium"));
+        assert!(auto_config.get("reasoning_effort").is_none());
+        assert_eq!(auto_config_res.effective_effort, None);
     }
 
     #[test]
@@ -5227,7 +5231,7 @@ mod tests {
     /// an explicit `reasoning_effort: "medium"` request and differently from
     /// the raw (undefined) xhigh default.
     #[test]
-    fn qwen_effort_resolved_medium_renders_like_explicit_medium() {
+    fn qwen_effort_unset_renders_the_template_default_not_explicit_medium() {
         use hipfire_config::{resolve, NamedLayer};
         use hipfire_runtime::prompt_frame::{JinjaChatFrame, Message, Role};
         use hipfire_runtime::tokenizer::Tokenizer;
@@ -5283,14 +5287,18 @@ mod tests {
             serde_json::json!({ "reasoning_effort": "medium" }),
             &builtin,
         );
-        assert_eq!(default_req["reasoning_effort"], "medium");
+        // An unset effort omits the variable, so the template renders its own default.
+        assert!(default_req.get("reasoning_effort").is_none());
         let default_render = render(&default_req);
-        assert_eq!(default_render, render(&explicit_req));
-        assert!(default_render.contains("[I:MEDIUM]"));
-        // Raw template default (effort undefined) is untouched: xhigh.
-        let raw_render = render(&serde_json::json!({ "thinking_enabled": true }));
-        assert!(raw_render.contains("[I:XHIGH]"));
-        assert_ne!(default_render, raw_render);
+        assert!(default_render.contains("[I:XHIGH]"));
+        assert_eq!(
+            default_render,
+            render(&serde_json::json!({ "thinking_enabled": true }))
+        );
+        // An explicit `medium` still renders its own rung.
+        let explicit_render = render(&explicit_req);
+        assert!(explicit_render.contains("[I:MEDIUM]"));
+        assert_ne!(default_render, explicit_render);
         // Thinking off: effort omitted, closed think block, no instructions.
         let (off_req, _) =
             qwen_effort_request(serde_json::json!({ "enable_thinking": false }), &builtin);

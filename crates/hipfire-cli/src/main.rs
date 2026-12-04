@@ -5905,14 +5905,13 @@ pub(crate) struct QwenJinjaEffort {
 /// Resolve the effort of an effort-native QwenJinja request against the efforts the loaded
 /// template advertises (`supported`, empty when the probe found none).
 ///
-/// * No explicit effort: `medium` when the template takes it (or advertises nothing), else
-///   the variable is omitted and the template default applies. No rung is mapped to another.
-/// * An explicit effort the template advertises is forwarded verbatim.
+/// * No explicit effort: the variable is omitted, so the template's own default renders. A
+///   template that advertises nothing keeps the legacy `medium`.
+/// * An explicit effort is forwarded only when the template advertises that exact value; the
+///   one spelling alias `med` resolves to an advertised `medium`. No rung is mapped to another.
+/// * An explicit effort the template lacks is an `Err` naming the supported values.
 /// * With nothing advertised the legacy ladder applies (`low|medium|xhigh` verbatim,
 ///   `minimal`/`med`/`high`/`max` to the nearest rung, anything else to `medium`).
-/// * An explicit effort the template lacks is an `Err` naming the supported values; the legacy
-///   aliases `minimal`/`med`/`high`/`max` still resolve to their nearest rung when the template
-///   advertises that rung.
 pub(crate) fn qwen_jinja_effort_decision(
     explicit: Option<&str>,
     supported: &[String],
@@ -5923,8 +5922,9 @@ pub(crate) fn qwen_jinja_effort_decision(
             warning,
         })
     };
+    let advertised = |value: &str| supported.iter().any(|e| e == value);
     let Some(raw) = explicit else {
-        if supported.is_empty() || supported.iter().any(|e| e == QWEN_JINJA_DEFAULT_EFFORT) {
+        if supported.is_empty() {
             return take(QWEN_JINJA_DEFAULT_EFFORT, None);
         }
         return Ok(QwenJinjaEffort {
@@ -5932,16 +5932,16 @@ pub(crate) fn qwen_jinja_effort_decision(
             warning: None,
         });
     };
-    if supported.iter().any(|e| e == raw) {
+    if advertised(raw) {
         return take(raw, None);
     }
-    let nearest = match raw {
-        "minimal" => Some("low"),
-        "med" => Some("medium"),
-        "high" | "max" => Some("xhigh"),
-        _ => None,
-    };
     if supported.is_empty() {
+        let nearest = match raw {
+            "minimal" => Some("low"),
+            "med" => Some("medium"),
+            "high" | "max" => Some("xhigh"),
+            _ => None,
+        };
         return match (raw, nearest) {
             ("low" | "medium" | "xhigh", _) => take(raw, None),
             (_, Some(target)) => take(
@@ -5964,14 +5964,8 @@ pub(crate) fn qwen_jinja_effort_decision(
             ),
         };
     }
-    if let Some(target) = nearest.filter(|target| supported.iter().any(|e| e == target)) {
-        return take(
-            target,
-            Some(format!(
-                "reasoning_effort '{raw}' normalized to {target} (supported: {})",
-                supported.join("|")
-            )),
-        );
+    if raw == "med" && advertised("medium") {
+        return take("medium", None);
     }
     Err(format!(
         "reasoning_effort '{raw}' is not supported by this model; supported values: {}",
@@ -21198,15 +21192,10 @@ effort = "high"
     }
 
     #[test]
-    fn http_reasoning_qwen_jinja_off_ladder_effort_normalizes_to_nearest() {
+    fn http_reasoning_qwen_jinja_effort_is_never_mapped_across_rungs() {
         let resolved = resolve(Vec::<NamedLayer>::new()).unwrap();
         let supported = vec!["low".to_string(), "medium".to_string(), "xhigh".to_string()];
-        for (raw, want) in [
-            ("high", "xhigh"),
-            ("max", "xhigh"),
-            ("med", "medium"),
-            ("minimal", "low"),
-        ] {
+        let request = |raw: &str, advertised: &[String]| {
             let mut req = serde_json::json!({});
             let res = apply_http_reasoning_request(
                 &serde_json::json!({ "reasoning_effort": raw }),
@@ -21214,33 +21203,42 @@ effort = "high"
                 &mut req,
                 ReasoningContract::QwenJinja,
                 true,
-                &supported,
-            )
-            .unwrap();
+                advertised,
+            );
+            res.map(|res| (req, res))
+        };
+        // The spelling alias `med` resolves to the advertised `medium`.
+        let (req, res) = request("med", &supported).unwrap();
+        assert_eq!(req["reasoning_effort"], "medium");
+        assert_eq!(res.effective_effort.as_deref(), Some("medium"));
+        // Cross-rung rewrites are errors that list the supported values.
+        for raw in ["high", "max", "minimal"] {
+            let error = request(raw, &supported).unwrap_err().to_string();
+            assert!(
+                error.contains(&format!("'{raw}'")) && error.contains("low, medium, xhigh"),
+                "{raw}: {error}"
+            );
+        }
+        let restricted = vec!["low".to_string(), "medium".to_string()];
+        let error = request("high", &restricted).unwrap_err().to_string();
+        assert!(
+            error.contains("'high'") && error.contains("low, medium"),
+            "{error}"
+        );
+        // A template that advertises nothing keeps the legacy table.
+        for (raw, want) in [
+            ("high", "xhigh"),
+            ("max", "xhigh"),
+            ("med", "medium"),
+            ("minimal", "low"),
+        ] {
+            let (req, res) = request(raw, &[]).unwrap();
             assert_eq!(req["reasoning_effort"], want, "{raw}");
-            assert_eq!(res.effective_effort.as_deref(), Some(want), "{raw}");
             assert!(
                 res.warnings.iter().any(|w| w.contains("normalized")),
                 "{raw}"
             );
         }
-        // A restricted ladder that excludes the nearest tier is a request error that lists
-        // the supported values, not a silent fall to the default.
-        let restricted = vec!["low".to_string(), "medium".to_string()];
-        let error = apply_http_reasoning_request(
-            &serde_json::json!({ "reasoning_effort": "high" }),
-            &resolved,
-            &mut serde_json::json!({}),
-            ReasoningContract::QwenJinja,
-            true,
-            &restricted,
-        )
-        .unwrap_err()
-        .to_string();
-        assert!(
-            error.contains("'high'") && error.contains("low, medium"),
-            "{error}"
-        );
     }
 
     #[test]
@@ -21425,10 +21423,10 @@ effort = "high"
         assert!(warning.contains("medium"));
     }
 
-    /// No explicit effort resolves to the model's own default: hipfire's `medium` where the
-    /// template takes it, the variable omitted where it does not.
+    /// No explicit effort omits the variable so the template's own default renders; only a
+    /// template that advertises nothing keeps the legacy `medium`.
     #[test]
-    fn http_reasoning_unset_effort_omits_the_variable_for_a_template_without_medium() {
+    fn http_reasoning_unset_effort_omits_the_variable_for_an_advertising_template() {
         let resolved = resolve(Vec::<NamedLayer>::new()).unwrap();
         let request_for = |supported: &[String]| {
             let mut req = serde_json::json!({});
@@ -21443,12 +21441,17 @@ effort = "high"
             .unwrap();
             (req, res)
         };
-        let (req, res) = request_for(&["low".into(), "medium".into(), "xhigh".into()]);
+        for ladder in [
+            vec!["low".to_string(), "medium".to_string(), "xhigh".to_string()],
+            vec!["xhigh".to_string(), "high".to_string(), "low".to_string()],
+        ] {
+            let (req, res) = request_for(&ladder);
+            assert!(req.get("reasoning_effort").is_none(), "{ladder:?}");
+            assert_eq!(res.effective_effort, None);
+        }
+        let (req, res) = request_for(&[]);
         assert_eq!(req["reasoning_effort"], "medium");
         assert_eq!(res.effective_effort.as_deref(), Some("medium"));
-        let (req, res) = request_for(&["xhigh".into(), "high".into(), "low".into()]);
-        assert!(req.get("reasoning_effort").is_none());
-        assert_eq!(res.effective_effort, None);
     }
 
     #[test]
@@ -25995,24 +25998,19 @@ mod qwen_jinja_effort_decision_tests {
         result.expect("accepted").effort
     }
 
-    /// No explicit effort: `medium` where the template takes it (Qwen3.8's ladder, or nothing
-    /// advertised) is unchanged; a template without `medium` gets the variable omitted so its
-    /// own default renders, and no rung is mapped to another.
+    /// No explicit effort omits the variable for any template that advertises a ladder, so the
+    /// template's own default renders (Qwen3.8's included); only a template that advertises
+    /// nothing keeps the legacy `medium`.
     #[test]
     fn an_unset_effort_resolves_to_the_templates_own_default() {
-        let medium = Some("medium".to_owned());
-        assert_eq!(sent(qwen_jinja_effort_decision(None, &[])), medium);
         assert_eq!(
-            sent(qwen_jinja_effort_decision(
-                None,
-                &efforts(&["low", "medium", "xhigh"])
-            )),
-            medium
+            sent(qwen_jinja_effort_decision(None, &[])).as_deref(),
+            Some("medium")
         );
         for ladder in [
+            efforts(&["low", "medium", "xhigh"]),
             efforts(&["xhigh", "high", "low"]),
             efforts(&["xhigh"]),
-            efforts(&["low", "high"]),
         ] {
             let decision = qwen_jinja_effort_decision(None, &ladder).unwrap();
             assert_eq!(decision.effort, None, "{ladder:?}");
@@ -26020,8 +26018,9 @@ mod qwen_jinja_effort_decision_tests {
         }
     }
 
-    /// An advertised explicit effort is forwarded verbatim; an unadvertised one is an error that
-    /// lists the supported values, with `medium` never mapped to `high`.
+    /// An explicit effort is forwarded only when the template advertises that exact value; any
+    /// other is an error listing the supported values, and no rung is mapped to another
+    /// (`medium` is never `high`, `high` never `xhigh`, `minimal` never `low`).
     #[test]
     fn an_unsupported_explicit_effort_names_the_supported_values() {
         let ladder = efforts(&["xhigh", "high", "low"]);
@@ -26031,26 +26030,34 @@ mod qwen_jinja_effort_decision_tests {
                 Some(raw)
             );
         }
-        for raw in ["medium", "med", "native", "bogus"] {
+        for raw in ["medium", "med", "minimal", "max", "native", "bogus"] {
             let error = qwen_jinja_effort_decision(Some(raw), &ladder).unwrap_err();
             assert!(
                 error.contains(&format!("'{raw}'")) && error.contains("xhigh, high, low"),
                 "{raw}: {error}"
             );
         }
-        // `minimal` resolves to the advertised `low` (legacy alias), `max` has no rung here.
-        assert_eq!(
-            sent(qwen_jinja_effort_decision(Some("minimal"), &ladder)).as_deref(),
-            Some("low")
-        );
-        assert!(qwen_jinja_effort_decision(Some("max"), &efforts(&["low", "high"])).is_err());
+        let qwen38 = efforts(&["low", "medium", "xhigh"]);
+        for raw in ["high", "max", "minimal"] {
+            assert!(
+                qwen_jinja_effort_decision(Some(raw), &qwen38).is_err(),
+                "{raw}"
+            );
+        }
     }
 
-    /// Qwen3.8's ladder keeps its legacy aliases: `high` and `max` still reach `xhigh`; an
-    /// unadvertised model with nothing probed keeps the whole legacy table.
+    /// `med` is a pure spelling alias of an advertised `medium`; with nothing advertised the
+    /// whole legacy table stays.
     #[test]
-    fn the_legacy_ladder_is_unchanged_where_the_template_advertises_the_rung() {
-        let ladder = efforts(&["low", "medium", "xhigh"]);
+    fn only_a_spelling_alias_resolves_and_an_unprobed_template_keeps_the_legacy_table() {
+        assert_eq!(
+            sent(qwen_jinja_effort_decision(
+                Some("med"),
+                &efforts(&["low", "medium", "xhigh"])
+            ))
+            .as_deref(),
+            Some("medium")
+        );
         for (raw, want) in [
             ("low", "low"),
             ("medium", "medium"),
@@ -26059,21 +26066,13 @@ mod qwen_jinja_effort_decision_tests {
             ("max", "xhigh"),
             ("minimal", "low"),
             ("med", "medium"),
+            ("native", "medium"),
         ] {
-            assert_eq!(
-                sent(qwen_jinja_effort_decision(Some(raw), &ladder)).as_deref(),
-                Some(want),
-                "{raw}"
-            );
             assert_eq!(
                 sent(qwen_jinja_effort_decision(Some(raw), &[])).as_deref(),
                 Some(want),
                 "{raw} unprobed"
             );
         }
-        assert_eq!(
-            sent(qwen_jinja_effort_decision(Some("native"), &[])).as_deref(),
-            Some("medium")
-        );
     }
 }
