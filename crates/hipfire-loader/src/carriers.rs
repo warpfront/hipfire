@@ -2772,6 +2772,26 @@ type Qwen4DecideAuto = (
     Option<u64>,
 );
 
+/// The `auto` placement's observation from the free VRAM and the load's
+/// placement census (`None`: a pipeline band, which has no single-rank census).
+/// The one place the census becomes the decision's inputs, so the placement
+/// reads exactly the census the load settled on.
+fn qwen4_auto_inputs(
+    free: u64,
+    census: Option<Qwen4PlacementCensus>,
+) -> Result<Qwen4DecideAuto, String> {
+    let (non_expert, layer_experts, reserve, mtp_bytes, gather_bytes) =
+        census.ok_or("qwen4: pipeline band has no single-rank placement census")?;
+    Ok((
+        free,
+        non_expert,
+        layer_experts,
+        reserve,
+        mtp_bytes,
+        gather_bytes,
+    ))
+}
+
 /// Policy facts already selected by their I/O/admission owners.
 struct Qwen4PlacementPolicy {
     band: bool,
@@ -7888,39 +7908,6 @@ fn load_qwen4_rank_unscoped(
         eprintln!("  qwen4 native capture: not preallocated (owning native-MTP census {:?} does not admit the requested capture; the existing pre-load head/spill policy must reserve it)",
             placement_inputs.as_ref().map(|inputs| inputs.2.census.mtp));
     }
-    // What `auto` sizes its placement from: free VRAM, the non-expert and
-    // per-layer expert bytes, and the reserve (with its native MTP and
-    // QSA gather parts) at `placement_chunk`. Unified memory charges context
-    // arenas as committed (VMM: the first chunk's pages; legacy: all of
-    // `max_seq`), never their virtual extent; a discrete card charges legacy
-    // storage of `max_seq` whatever the backend, so VMM growth stays inside
-    // the reserve and placement matches legacy.
-    let auto_inputs_at = |chunk_rows: usize| -> Result<
-        (
-            u64,
-            u64,
-            u64,
-            residency::AutoReserve,
-            Option<u64>,
-            Option<u64>,
-        ),
-        String,
-    > {
-        let (free, _) = ctx
-            .gpu
-            .device_mem_info()
-            .map_err(|error| format!("qwen4: device memory query: {error}"))?;
-        let (non_expert, layer_experts, reserve, mtp_bytes, gather_bytes) =
-            placement_inputs.ok_or("qwen4: pipeline band has no single-rank placement census")?;
-        Ok((
-            free as u64,
-            non_expert,
-            layer_experts,
-            reserve,
-            mtp_bytes,
-            gather_bytes,
-        ))
-    };
     // (`auto_inputs` is defined after the S1 selection below.)
     // What a whole-layer placement keeps free beyond the reserve: the safety
     // margin and, on a slab load that allocates them (`staged`), the two
@@ -8159,6 +8146,21 @@ fn load_qwen4_rank_unscoped(
             (rows, Some(census), capture_plan_admitted_for(Some(census)))
         }
         None => (placement_chunk, placement_inputs, capture_plan_admitted),
+    };
+    // What `auto` sizes its placement from: free VRAM and the placement census
+    // ([`qwen4_auto_inputs`]) at `placement_chunk`. Defined AFTER the
+    // residency-first swap above on purpose: it must read the census of the chunk
+    // the load actually takes, never the request's. Unified memory charges context
+    // arenas as committed (VMM: the first chunk's pages; legacy: all of
+    // `max_seq`), never their virtual extent; a discrete card charges legacy
+    // storage of `max_seq` whatever the backend, so VMM growth stays inside
+    // the reserve and placement matches legacy.
+    let auto_inputs_at = |_chunk_rows: usize| -> Result<Qwen4DecideAuto, String> {
+        let (free, _) = ctx
+            .gpu
+            .device_mem_info()
+            .map_err(|error| format!("qwen4: device memory query: {error}"))?;
+        qwen4_auto_inputs(free as u64, placement_inputs)
     };
     let slowlink_profile = if let Some(rows) = residency_first_rows {
         eprintln!(
@@ -20624,5 +20626,61 @@ mod qwen4_residency_first_tests {
             .unwrap();
             assert!(picked.is_none());
         }
+    }
+
+    /// The placement decision of the load for `census` on the 24 GiB card: the same
+    /// `qwen4_decide_placement` call the loader makes, its auto inputs from
+    /// `qwen4_auto_inputs` over the census the load settled on.
+    fn decide(census: Qwen4PlacementCensus) -> Qwen4DecidedPlacement {
+        qwen4_decide_placement(
+            Qwen4PlacementPolicy {
+                band: false,
+                hotset: false,
+                admitted_s1: None,
+                ep_agreed: None,
+                use_ranges: false,
+                explicit: None,
+                slowlink_bytes: 0,
+                table_geometry: (TRUNK_LAYERS, 256, false),
+            },
+            || Ok(ROUTED),
+            || qwen4_auto_inputs(FREE, Some(census)),
+            || false,
+        )
+        .unwrap()
+    }
+
+    /// The placement that decides `layers 0..N in VRAM` reads the rung's census, not the
+    /// request's: its forward term is the rung's 1628 MiB and it keeps every expert resident,
+    /// where the request's census (6195 MiB forward) leaves the 29-layer placement.
+    #[test]
+    fn the_placement_decision_reads_the_census_of_the_chosen_rung() {
+        let (rows, rung_census) = qwen4_residency_first(REQUESTED, &inputs(FREE), ROUTED, census_at)
+            .unwrap()
+            .expect("a smaller rung places every layer");
+        assert_eq!(rows, 2048);
+
+        let chosen = decide(rung_census);
+        let (.., reserve, _, _) = chosen.measured.expect("the auto inputs were read");
+        assert_eq!(reserve.census.forward / MIB, 1628);
+        assert_eq!(chosen.reserve.unwrap() / MIB, 3737 + 512);
+        // Fully resident: no whole-layer placement is applied at all.
+        assert_eq!(chosen.policy, None);
+
+        let requested = decide(census_at(REQUESTED).unwrap());
+        let (.., reserve, _, _) = requested.measured.expect("the auto inputs were read");
+        assert_eq!(reserve.census.forward / MIB, 6195);
+        assert_eq!(requested.policy, Some(residency::ExpertVramLayers::Auto));
+        assert_eq!(auto_layers(FREE, REQUESTED), 29);
+    }
+
+    #[test]
+    fn the_auto_inputs_are_the_census_they_are_given() {
+        let census = census_at(2048).unwrap();
+        let observed = qwen4_auto_inputs(FREE, Some(census)).unwrap();
+        assert_eq!(observed.0, FREE);
+        assert_eq!(observed.2, LAYER_EXPERTS);
+        assert_eq!(observed.3.census.forward, census.2.census.forward);
+        assert!(qwen4_auto_inputs(FREE, None).is_err());
     }
 }
