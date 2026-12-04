@@ -10,7 +10,7 @@
 # Usage: ./scripts/d1-mq5-decode-ab.sh <prompt-file> <out-dir> [runs] [warmups]
 set -u
 PROMPT="$1"; OUT="$2"; RUNS="${3:-3}"; WARMUPS="${4:-2}"
-MODEL="D:/hipfire-models/inkling2-mini-mq5-base.hfq"
+MODEL="D:/hipfire-models/inkling2-mini-mq5-bases.hfq"
 BIN="target/release/hipfire.exe"
 mkdir -p "$OUT"
 {
