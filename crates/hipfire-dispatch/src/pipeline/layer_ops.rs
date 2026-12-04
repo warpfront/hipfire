@@ -333,6 +333,36 @@ pub(super) fn wide_exact_rows(gpu: &Gpu, rows: usize) -> bool {
     wide_exact_route(gpu.route_rows(rows), gpu.few_row_limit())
 }
 
+/// Whether a Q8_0 trunk projection of `route` routing rows takes the F16 WMMA GEMM: the load
+/// declared it (`Gpu::qwen4_q8_prefill_wmma`) and the call is wider than the few-row window
+/// `few_row_limit` (a verify forward raises that limit to its own width, so its rows stay on
+/// the row-exact launches).
+pub(super) fn q8_trunk_prefill_wmma(declared: bool, route: usize, few_row_limit: usize) -> bool {
+    declared && route > few_row_limit
+}
+
+#[cfg(test)]
+mod q8_trunk_prefill_route_tests {
+    use super::q8_trunk_prefill_wmma;
+
+    #[test]
+    fn only_a_declared_call_wider_than_the_few_row_window_takes_the_f16_route() {
+        for route in [1usize, 2, 8, 9, 64, 2048] {
+            assert!(
+                !q8_trunk_prefill_wmma(false, route, 8),
+                "undeclared {route}"
+            );
+        }
+        assert!(!q8_trunk_prefill_wmma(true, 1, 8));
+        assert!(!q8_trunk_prefill_wmma(true, 8, 8));
+        assert!(q8_trunk_prefill_wmma(true, 9, 8));
+        assert!(q8_trunk_prefill_wmma(true, 2048, 8));
+        // A wide verify forward raises the limit to its window: those rows stay exact.
+        assert!(!q8_trunk_prefill_wmma(true, 24, 32));
+        assert!(q8_trunk_prefill_wmma(true, 33, 32));
+    }
+}
+
 /// [`wide_exact_rows`] for the routed-expert chain of the sealed QT44/QT53 MoE.
 /// With `HIPFIRE_QWEN4_WIDE_GROUPED_MOE=1` (developer, default off) a 9..=limit verify
 /// keeps the grouped, expert-unioned route (scatter, grouped gate/up, unscatter,
@@ -1263,16 +1293,20 @@ fn project_rotated(
             gpu.gemm_mq2g256v2(weight.buf, x, output, weight.m, weight.k, rows)
         }
         (DType::Q8_0, false) => gpu.gemv_q8_0(weight.buf, x, output, weight.m, weight.k),
-        // The F32-preserving chunked entry keeps F32 activations and dequant:
-        // gfx1151 few-row calls run row kernels bitwise `gemv_q8_0`, other
-        // calls the scalar `gemm_q8_0_batched` kernel in 64-row launches.
-        //
-        // Deliberately not `gemm_q8_0_batched_chunked`: on gfx11/gfx1151 that
-        // routes to the WMMA kernel, which rounds the activations and the
-        // dequantised weights to F16. The trunk is Q8 precisely because these
-        // projections write straight into the residual stream, and decode reads
-        // them with the F32 `gemv_q8_0` — an F16-rounded prefill would also
-        // disagree with decode.
+        // Q8_0 trunk, more rows than the few-row window: on a Qwen4 geometry that declared the
+        // F16 prefill (`Gpu::qwen4_q8_prefill_wmma`, never the sealed Flash-Next geometry) the
+        // chunked entry, which routes to the F16 WMMA GEMM on a WMMA arch with `K % 32 == 0`
+        // and otherwise to the scalar kernel below.
+        (DType::Q8_0, true)
+            if q8_trunk_prefill_wmma(gpu.qwen4_q8_prefill_wmma, route, gpu.few_row_limit()) =>
+        {
+            gpu.gemm_q8_0_batched_chunked(weight.buf, x, output, weight.m, weight.k, rows)
+        }
+        // Every other Q8_0 prefill keeps the F32-preserving chunked entry (F32 activations and
+        // dequant: gfx1151 few-row calls run row kernels bitwise `gemv_q8_0`, other calls the
+        // scalar `gemm_q8_0_batched` kernel in 64-row launches). The Flash-Next trunk is Q8 so
+        // these projections write straight into the residual stream in the precision decode
+        // reads them with, and an F16-rounded prefill would disagree with decode.
         (DType::Q8_0, true) => {
             gpu.gemm_q8_0_batched_f32_chunked(weight.buf, x, output, weight.m, weight.k, rows)
         }

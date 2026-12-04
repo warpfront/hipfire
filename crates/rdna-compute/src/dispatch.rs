@@ -1921,6 +1921,11 @@ pub struct Gpu {
     pub qwen4_trunk_iu4: bool,
     /// Armed only by the noncompact Qwen4 eager prefill wrapper.
     pub qwen4_trunk_iu4_prefill_scope: bool,
+    /// Qwen4 Q8_0 trunk projections of a prefill wider than the few-row window take the F16
+    /// WMMA GEMM (`gemm_q8_0_batched_chunked`) instead of the F32-exact scalar one. Declared by
+    /// the Qwen4 load from the routed-expert geometry (false for the sealed Flash-Next
+    /// geometry, whose Q8F16 trunk overlay keeps the F32 route); false otherwise.
+    pub qwen4_q8_prefill_wmma: bool,
     /// Artifact-level MQ3V2 (qt49) symmetric grid contract. Set by the model
     /// loader from HFQ `mq3v2.symmetric` metadata after group validation;
     /// false for legacy/asymmetric artifacts.
@@ -3538,6 +3543,7 @@ impl Gpu {
             iu4_verify_load: false,
             qwen4_trunk_iu4: false,
             qwen4_trunk_iu4_prefill_scope: false,
+            qwen4_q8_prefill_wmma: false,
             mq3v2_symmetric: false,
             residual_fold_arm: None,
             residual_fold_pending: None,

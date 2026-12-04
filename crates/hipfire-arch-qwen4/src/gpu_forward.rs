@@ -1419,6 +1419,16 @@ pub(crate) fn generic_route_expert_iu4(
     Some((spec, true))
 }
 
+/// Whether the Q8_0 trunk projections of a prefill wider than the few-row window take the F16
+/// WMMA GEMM ([`Gpu::qwen4_q8_prefill_wmma`]): a MoE profile whose routed-expert geometry the
+/// sealed Flash-Next kernels do not serve ([`sealed_grouped_route_geometry`]; Qwen4-35B-A3B).
+/// The Flash-Next geometry keeps the F32-exact scalar route (its Q8F16 trunk overlay is
+/// unchanged), as does every dense profile.
+pub(crate) fn q8_trunk_prefill_wmma_declared(config: &Qwen4Config) -> bool {
+    matches!(config.ffn, Qwen4FfnConfig::Moe { .. })
+        && !sealed_grouped_route_geometry(qwen4_route_geometry(config))
+}
+
 pub(crate) fn program_dims(config: &Qwen4Config) -> Qwen4ProgramDims {
     Qwen4ProgramDims {
         hidden: config.hidden_size,
@@ -13709,6 +13719,7 @@ impl Qwen4GpuForward {
                     }
                 }
             }
+            gpu.qwen4_q8_prefill_wmma = q8_trunk_prefill_wmma_declared(&bundle.config);
             if flash_next {
                 (trunk_zba, trunk_a4) = prepare_trunk_iu4(gpu, bundle)?;
                 if ep.is_none()
@@ -15742,6 +15753,7 @@ impl Qwen4GpuForward {
             }
         }
         gpu.qwen4_trunk_iu4 = false;
+        gpu.qwen4_q8_prefill_wmma = false;
         for tensor in decode_q8.into_iter().chain(trunk_zba.into_iter().flatten()) {
             if let Err(error) = gpu.free_tensor(tensor) {
                 first.get_or_insert(error);
@@ -24943,6 +24955,15 @@ mod moe_35b_forward_tests {
             ..moe_35b
         };
         assert_eq!(generic_route_expert_iu4(false, false, true, odd), None);
+    }
+
+    /// The Q8_0 trunk prefill takes the F16 WMMA GEMM for a MoE geometry the sealed
+    /// Flash-Next kernels do not serve (the 35B) and keeps the F32-exact scalar GEMM for the
+    /// Flash-Next geometry (and for any dense profile).
+    #[test]
+    fn the_q8_trunk_prefill_f16_route_is_declared_only_off_the_flash_next_geometry() {
+        assert!(q8_trunk_prefill_wmma_declared(&config_35b()));
+        assert!(!q8_trunk_prefill_wmma_declared(&compact_test_config()));
     }
 
     /// The Full forward scratch plan is geometry-driven: it plans for the 35B at the decode,
