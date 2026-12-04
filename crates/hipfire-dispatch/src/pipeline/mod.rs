@@ -938,6 +938,96 @@ mod qt53_fallback_tests {
             .is_ok());
     }
 
+    /// Qwen4-35B-A3B (256 experts, top-8, hidden 2048, intermediate 512, qt44 gate/up +
+    /// qt53 down, BF16 router/selector, BF16 or Q8_0 shared expert): the architecture
+    /// declares no sealed-route policy for the geometry, so selection never yields the
+    /// fixed-shape grouped route on any RDNA arch, and the call resolves to the generic
+    /// route (GPU top-8 router, qt53 routed-down typed fallback) for decode, the few-row
+    /// verify windows and prefill, with no refusal. The Flash-Next shape keeps its sealed
+    /// route (`flash_next_route_policy_selection_is_unchanged`).
+    #[test]
+    fn qwen4_35b_geometry_takes_the_generic_route_on_every_rdna_arch() {
+        use crate::families::moe::{sealed_grouped_route_geometry, MoePrefillResolution};
+        let shape_35b = [256, 8, 2048, 512, 2048, 2048, 512];
+        let geometry_35b = MoeRouteGeometry {
+            experts: 256,
+            top_k: 8,
+            hidden: 2048,
+            routed_intermediate: 512,
+            shared_intermediate: 512,
+        };
+        // The declaration predicate: Flash-Next (and its shared K-slices) is sealed, the 35B is not.
+        assert!(sealed_grouped_route_geometry(
+            flash_next_policy(DType::BF16).geometry
+        ));
+        assert!(!sealed_grouped_route_geometry(geometry_35b));
+        for broken in [
+            MoeRouteGeometry {
+                experts: 256,
+                ..flash_next_policy(DType::BF16).geometry
+            },
+            MoeRouteGeometry {
+                top_k: 8,
+                ..flash_next_policy(DType::BF16).geometry
+            },
+            MoeRouteGeometry {
+                hidden: 2048,
+                ..flash_next_policy(DType::BF16).geometry
+            },
+            MoeRouteGeometry {
+                routed_intermediate: 512,
+                ..flash_next_policy(DType::BF16).geometry
+            },
+        ] {
+            assert!(!sealed_grouped_route_geometry(broken), "{broken:?}");
+        }
+
+        for shared in [DType::BF16, DType::Q8_0] {
+            let mut dtypes = fallback_dtypes();
+            let shared_dtypes = dtypes.shared.as_mut().unwrap();
+            shared_dtypes.gate = shared;
+            shared_dtypes.up = shared;
+            shared_dtypes.down = shared;
+            assert!(dtypes.qt53_routed_down_fallback(), "{shared:?}");
+            // No policy: no typed route, on every arch.
+            for arch in ["gfx1201", "gfx1100", "gfx1151"] {
+                let selected = select_grouped_route(
+                    &dtypes, 256, 8, 2048, 512, 512, 2048, 2048, 512, None, false, None, arch,
+                );
+                assert_eq!(selected, None, "{arch} {shared:?}");
+                // The Flash-Next policy still refuses the 35B shape rather than serving it.
+                assert_eq!(
+                    select(&dtypes, Some(flash_next_policy(DType::BF16)), shape_35b),
+                    None
+                );
+                let ctx = crate::context::DispatchCtx::for_test(arch);
+                // Decode: the GPU top-8 route over the qt53 fallback shape, nothing refused.
+                let decode = MoeResolution::resolve_arch(&dtypes, 8, ctx.arch.has_wmma());
+                assert!(decode.use_gpu_topk, "{arch}");
+                assert!(decode.routed_indexable_qt53_f32, "{arch}");
+                assert!(!decode.qt53_fallback_refused, "{arch}");
+                assert!(decode.check_generic_route(None).is_ok(), "{arch}");
+                // Prefill and the few-row verify windows.
+                for (batch, verify) in [(1usize, false), (2, true), (8, true), (512, false)] {
+                    let prefill = MoePrefillResolution::resolve_with_batch_ctx(
+                        &dtypes, &ctx.arch, &ctx.flags, batch, verify, false,
+                    );
+                    assert!(!prefill.qt53_refused, "{arch} batch {batch}");
+                    assert!(
+                        prefill.check_generic_route(None).is_ok(),
+                        "{arch} batch {batch}"
+                    );
+                }
+            }
+            assert!(reject_mq4g128v2_moe(&dtypes).is_ok());
+            assert!(qt53_fallback_operand_refusal(&dtypes, None, false, false, false).is_ok());
+        }
+        // The generic decode route is the top-8 router: top-10 over the same dtypes is the
+        // Flash-Next selector's, not a generic one.
+        let decode = MoeResolution::resolve_arch(&fallback_dtypes(), 10, true);
+        assert!(!decode.use_gpu_topk && decode.qt53_fallback_refused);
+    }
+
     /// Inventory of every qt53 routed-down mode and its pure outcome: a typed
     /// route / kernel kind, or a typed refusal naming the variant.
     #[test]

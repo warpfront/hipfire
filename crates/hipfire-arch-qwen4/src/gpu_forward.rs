@@ -44,10 +44,10 @@ use crate::weights::{
 use hipfire_dispatch::context::DispatchCtx;
 use hipfire_dispatch::families::gemv::WeightRef;
 use hipfire_dispatch::families::moe::{
-    MoeDtypes, MoeEpMode, MoeNormalization, MoeParams, MoeRecipe, MoeRouteCapability,
-    MoeRouteFormats, MoeRouteGeometry, MoeRoutePolicy, MoeRowGather, MoeSharedDecode,
-    MoeSharedDtypes, MoeSharedWeights, MoeStageTables, MoeTileExchange, MoeTileExchangeParams,
-    RoutedExpertWeights, MOE_GROUPED_BLOCK_M,
+    sealed_grouped_route_geometry, MoeDtypes, MoeEpMode, MoeNormalization, MoeParams, MoeRecipe,
+    MoeRouteCapability, MoeRouteFormats, MoeRouteGeometry, MoeRoutePolicy, MoeRowGather,
+    MoeSharedDecode, MoeSharedDtypes, MoeSharedWeights, MoeStageTables, MoeTileExchange,
+    MoeTileExchangeParams, RoutedExpertWeights, MOE_GROUPED_BLOCK_M,
 };
 use hipfire_dispatch::pipeline::gated_mlp::{
     Activation, GatedMlpOp, GatedMlpScratch, MlpLadder, MlpOutput, MlpStorage,
@@ -1307,6 +1307,15 @@ pub(crate) fn dense_ref<'a>(
 /// requires), or the gfx942 qt=55 [`MoeRouteCapability::Fp8B128Grouped`]
 /// route, whose routed gate_up and down formats are both `FP8E4M3B128`.
 ///
+/// `None` is the declaration of a geometry the sealed fixed-shape grouped
+/// kernels were not built for ([`sealed_grouped_route_geometry`]: the
+/// Flash-Next 512-expert / top-10 / 2560 / 640 shape): a QT44/QT53 layer of any
+/// other expert geometry (Qwen4-35B-A3B: 256 experts, top-8, hidden 2048,
+/// intermediate 512) declares no route policy, so dispatch lowers it through
+/// the generic k8 route and the QT44/QT53 routed-down fallback instead of
+/// refusing it.  The slab and stock-FP8 declarations keep their policy so the
+/// dispatch seal refuses a geometry they do not serve.
+///
 /// `slab_cold_codec` is a sealed expert-slab layer's cold codec id (W3 = 1,
 /// E8P = 3), read from the layer's load-time slab metadata
 /// ([`Qwen4MoeLayerRuntime::slab_cold_codec`], no table scan); `None` for an
@@ -1317,22 +1326,20 @@ fn qwen4_route_policy(
     capability: MoeRouteCapability,
     slab_cold_codec: Option<u8>,
     expert_keep_mask: usize,
-) -> MoeRoutePolicy {
+) -> Option<MoeRoutePolicy> {
     let (routed_gate_up, routed_down) = if capability.is_fp8_grouped() {
         (DType::FP8E4M3B128, DType::FP8E4M3B128)
     } else {
         (DType::MQ4G256V2, DType::MQ4G128V2)
     };
-    MoeRoutePolicy {
+    let geometry = qwen4_route_geometry(config);
+    if !qwen4_declares_route_policy(capability, geometry) {
+        return None;
+    }
+    Some(MoeRoutePolicy {
         expert_keep_mask,
         capability,
-        geometry: MoeRouteGeometry {
-            experts: config.num_experts,
-            top_k: config.num_experts_per_tok,
-            hidden: config.hidden_size,
-            routed_intermediate: config.moe_intermediate_size,
-            shared_intermediate: config.shared_expert_intermediate_size,
-        },
+        geometry,
         formats: MoeRouteFormats {
             router: DType::BF16,
             shared_selector: DType::BF16,
@@ -1343,8 +1350,33 @@ fn qwen4_route_policy(
             routed_down,
         },
         slab_cold_codec,
+    })
+}
+
+/// The routed-expert geometry of `config` as the sealed route policy states it.
+pub(crate) fn qwen4_route_geometry(config: &Qwen4Config) -> MoeRouteGeometry {
+    MoeRouteGeometry {
+        experts: config.num_experts,
+        top_k: config.num_experts_per_tok,
+        hidden: config.hidden_size,
+        routed_intermediate: config.moe_intermediate_size,
+        shared_intermediate: config.shared_expert_intermediate_size,
     }
 }
+
+/// Whether a layer of `capability` over `geometry` declares a [`MoeRoutePolicy`]
+/// ([`qwen4_route_policy`] is `Some`): always for the slab and stock-FP8
+/// declarations, and for a QT44/QT53 declaration exactly when the sealed grouped
+/// kernels serve the geometry ([`sealed_grouped_route_geometry`]).
+pub(crate) fn qwen4_declares_route_policy(
+    capability: MoeRouteCapability,
+    geometry: MoeRouteGeometry,
+) -> bool {
+    !capability.is_qt44_qt53_grouped()
+        || capability.is_slab()
+        || sealed_grouped_route_geometry(geometry)
+}
+
 pub(crate) fn program_dims(config: &Qwen4Config) -> Qwen4ProgramDims {
     Qwen4ProgramDims {
         hidden: config.hidden_size,
@@ -7915,7 +7947,7 @@ pub(crate) fn seal_moe_decode<'a>(
             shared_after_combine: true,
         },
         // Single-token decode/MTP binding: never the symmetric IU4 prefill arm.
-        route_policy: Some(qwen4_route_policy(
+        route_policy: qwen4_route_policy(
             config,
             &shared,
             MoeRouteCapability::Qt44Qt53Grouped,
@@ -7924,7 +7956,7 @@ pub(crate) fn seal_moe_decode<'a>(
                 .expert_keep_mask
                 .as_ref()
                 .map_or(0, |mask| mask.buf.as_ptr() as usize),
-        )),
+        ),
         normalization: MoeNormalization::Provided,
         batch_size: 1,
         hidden: config.hidden_size,
@@ -24704,5 +24736,97 @@ mod seal_view_identity_tests {
             }
             assert_eq!(repeats > 0, layers % 2 == 1);
         }
+    }
+}
+
+/// Route-declaration and scratch-plan decisions at the Qwen4-35B-A3B geometry (256 experts,
+/// top-8, hidden 2048, intermediate 512): CPU-only, no device.
+#[cfg(test)]
+mod moe_35b_forward_tests {
+    use super::*;
+    use crate::config::compact_test_config;
+
+    fn config_35b() -> Qwen4Config {
+        Qwen4Config::from_nested_json(include_str!("../tests/fixtures/qwen4_35b_a3b_config.json"))
+            .expect("35B fixture admits")
+    }
+
+    /// The sealed fixed-shape grouped route is declared for Flash-Next exactly as before and
+    /// not for the 35B, whose QT44/QT53 layers lower through the generic route; the slab and
+    /// stock-FP8 declarations keep their policy at every geometry so dispatch refuses them
+    /// loudly rather than serving them generically.
+    #[test]
+    fn only_the_flash_next_geometry_declares_the_sealed_qt44_qt53_policy() {
+        let flash_next = qwen4_route_geometry(&compact_test_config());
+        assert_eq!(
+            (
+                flash_next.experts,
+                flash_next.top_k,
+                flash_next.hidden,
+                flash_next.routed_intermediate,
+                flash_next.shared_intermediate,
+            ),
+            (512, 10, 2560, 640, 640)
+        );
+        let moe_35b = qwen4_route_geometry(&config_35b());
+        assert_eq!(
+            (
+                moe_35b.experts,
+                moe_35b.top_k,
+                moe_35b.hidden,
+                moe_35b.routed_intermediate,
+                moe_35b.shared_intermediate,
+            ),
+            (256, 8, 2048, 512, 512)
+        );
+        for capability in [
+            MoeRouteCapability::Qt44Qt53Grouped,
+            MoeRouteCapability::Qt44Qt53GroupedSymmetric,
+        ] {
+            assert!(qwen4_declares_route_policy(capability, flash_next));
+            assert!(!qwen4_declares_route_policy(capability, moe_35b));
+        }
+        for capability in [
+            MoeRouteCapability::SlabCodecGrouped,
+            MoeRouteCapability::Fp8B128Grouped,
+        ] {
+            assert!(qwen4_declares_route_policy(capability, flash_next));
+            assert!(qwen4_declares_route_policy(capability, moe_35b));
+        }
+    }
+
+    /// The Full forward scratch plan is geometry-driven: it plans for the 35B at the decode,
+    /// verify and prefill chunk widths with the routed buffers sized from top-8 / 512, and
+    /// the 35B never takes the compact (Flash-Next-only) mode's terms.
+    #[test]
+    fn the_full_scratch_plan_follows_the_35b_geometry() {
+        let config = config_35b();
+        for rows in [1usize, 8, 512, 4096] {
+            let (slots, _) =
+                Qwen4GpuForwardScratch::plan(&config, rows, Qwen4ForwardScratchMode::Full)
+                    .unwrap_or_else(|error| panic!("{rows} rows: {error}"));
+            assert_eq!(slots.len(), ScratchField::COUNT);
+            let elements = |field: ScratchField| slots[field as usize].elements;
+            assert_eq!(elements(ScratchField::RouterLogits), rows * 256);
+            assert_eq!(elements(ScratchField::MoeTopkWeights), rows * 8);
+            assert_eq!(elements(ScratchField::MoeRotBatch), rows * 8 * 512);
+            assert_eq!(elements(ScratchField::MoeDownExpanded), rows * 8 * 2048);
+            assert_eq!(elements(ScratchField::HcLow), rows * 256);
+            assert_eq!(elements(ScratchField::Streams), rows * 4 * 2048);
+            assert_eq!(elements(ScratchField::GdnA), rows * 32);
+        }
+        assert!(
+            Qwen4GpuForwardScratch::device_bytes(&config, 512, Qwen4ForwardScratchMode::Full)
+                .is_ok()
+        );
+        let terms = CompactScratchTerms {
+            exact_gfx1201: true,
+            sym_iu4_requested: true,
+            source_symmetric: true,
+            source_slab: false,
+            ple_key_value_bf16: true,
+            flash_next_profile: config.profile.is_packed_flash_next(),
+        };
+        assert_eq!(terms.mode(), Qwen4ForwardScratchMode::Full);
     }
 }

@@ -551,6 +551,17 @@ pub(crate) fn fixed_route_geometry_up_to_shared_width(geometry: MoeRouteGeometry
         && geometry.shared_intermediate % 128 == 0
 }
 
+/// Whether `geometry` is one the sealed QT44/QT53 grouped route's kernels can
+/// serve ([`FIXED_ROUTE_GEOMETRY`], the shared-expert width at its K-slices).
+/// An architecture declares a [`MoeRoutePolicy`] only for such a geometry; any
+/// other routed-expert geometry (for example 256 experts, top-8, hidden 2048,
+/// intermediate 512) declares no policy and lowers through the generic route
+/// (the k8 router, `qt53_routed_down_fallback` for a QT44/QT53 expert pair), so
+/// no sealed fixed-shape kernel ever sees dimensions it was not built for.
+pub fn sealed_grouped_route_geometry(geometry: MoeRouteGeometry) -> bool {
+    fixed_route_geometry_up_to_shared_width(geometry)
+}
+
 /// Exact geometry and wire-format contract of the available grouped kernels.
 /// The route also requires `admitted_on` and live operands matching the policy.
 #[allow(clippy::too_many_arguments)]

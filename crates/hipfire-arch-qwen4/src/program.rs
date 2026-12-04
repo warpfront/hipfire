@@ -292,7 +292,10 @@ pub struct Qwen4MoeBinding<'a> {
     pub routed_experts: &'a dyn RoutedExpertWeights,
     pub router: WeightRef<'a>,
     pub shared: MoeSharedWeights<'a>,
-    pub route_policy: MoeRoutePolicy,
+    /// The sealed fixed-shape grouped route's declaration, `None` for a routed-expert
+    /// geometry those kernels were not built for (Qwen4-35B-A3B): the call then lowers
+    /// through the generic route.
+    pub route_policy: Option<MoeRoutePolicy>,
     pub experts_all_gate_up_mq4: bool,
     /// Expert-slab layers whose experts mix codecs: every expert's gate/up and
     /// down dtype, and the codec-tag tensor. `None` on every other layer (a
@@ -988,7 +991,9 @@ pub fn seal_moe_for_layer<'a>(
             )
     };
     if cpu_deferred
-        && (moe.route_policy.capability.is_fp8_grouped()
+        && (moe
+            .route_policy
+            .is_some_and(|policy| policy.capability.is_fp8_grouped())
             || moe.row_gather.is_some()
             || moe.tile_exchange.is_some()
             || moe.shared_down_out.is_some())
@@ -1003,7 +1008,11 @@ pub fn seal_moe_for_layer<'a>(
     // protocol, which dispatch admits under mutable residency only for a sealed QT44/QT53 call
     // of at least 2 rows (no stage tables, CPU or EP) whose published image is leased at the
     // current epoch.
-    if route_rows == 1 && !moe.route_policy.capability.is_fp8_grouped() {
+    if route_rows == 1
+        && !moe
+            .route_policy
+            .is_some_and(|policy| policy.capability.is_fp8_grouped())
+    {
         let params = build_moe_decode(dims, moe, scratch.hc_mixed, scratch, cpu_deferred)?;
         seal_decode(bound, ctx, params)
             .map_err(|error| DispatchError::Hip(format!("seal Qwen4 decode MoE: {error:?}")))
@@ -1054,8 +1063,8 @@ fn validate_tier_moe_binding(
     let refuse =
         |why: &str| DispatchError::Hip(format!("Qwen4 expert-tier layer {}: {why}", moe.layer_idx));
     if !matches!(
-        moe.route_policy.capability,
-        MoeRouteCapability::Qt44Qt53Grouped | MoeRouteCapability::Qt44Qt53GroupedSymmetric
+        moe.route_policy.map(|policy| policy.capability),
+        Some(MoeRouteCapability::Qt44Qt53Grouped | MoeRouteCapability::Qt44Qt53GroupedSymmetric)
     ) {
         return Err(refuse(
             "tiers run only the aggregate MQ4 QT44/QT53 route (no FP8 or expert-slab capability)",
@@ -1158,7 +1167,7 @@ fn build_moe_decode<'a>(
             bf16_round_trip: true,
             shared_after_combine: true,
         },
-        route_policy: Some(moe.route_policy),
+        route_policy: moe.route_policy,
         normalization: MoeNormalization::Provided,
         batch_size: 1,
         hidden: dims.hidden,
@@ -1279,7 +1288,7 @@ fn build_moe_prefill<'a>(
             bf16_round_trip: true,
             shared_after_combine: true,
         },
-        route_policy: Some(moe.route_policy),
+        route_policy: moe.route_policy,
         prelude,
         batch_size: rows,
         mi: moe_dims.intermediate,
