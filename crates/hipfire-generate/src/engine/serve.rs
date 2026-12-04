@@ -455,21 +455,7 @@ impl Driver {
         stdout: &mut Stdout,
         inbox: &mut DaemonInbox,
     ) -> Result<bool, String> {
-        for key in sched.inbox.iter().cloned().collect::<Vec<_>>() {
-            let Some(admission) = sched.pending.get(&key).map(|req| req.admission) else {
-                continue;
-            };
-            if batch_check_abort(&key.id, key.attempt_id, admission) {
-                let _scope =
-                    BatchAttemptScope::enter_for_generation(&key.id, key.attempt_id, admission);
-                emit_generation_start(self.route, stdout, &key.id, false);
-                // Never admitted: a pre-admission cancel is legacy, as at the
-                // inbox drain, with no fallback (it left no route).
-                hipfire_runtime::semantic::set_fallback(&key.id, key.attempt_id, Vec::new());
-                emit_generation_cancel(self.route, stdout, &key.id, 0);
-                sched.abort_queued(&key, admission);
-            }
-        }
+        self.cancel_queued(sched, stdout);
         let tokenizer = m.tokenizer.as_ref().ok_or("tokenizer missing")?;
         let batch_size = sched.max_batch;
         let barrier = drain_qwen_batch_inbox(
@@ -495,13 +481,36 @@ impl Driver {
         Ok(admitted)
     }
 
+    fn cancel_queued(&self, sched: &mut ContinuousBatchScheduler, stdout: &mut dyn Write) {
+        for key in sched.inbox.iter().cloned().collect::<Vec<_>>() {
+            let Some(admission) = sched.pending.get(&key).map(|req| req.admission) else {
+                continue;
+            };
+            if batch_check_abort(&key.id, key.attempt_id, admission) {
+                let _scope =
+                    BatchAttemptScope::enter_for_generation(&key.id, key.attempt_id, admission);
+                emit_generation_start(self.route, stdout, &key.id, false);
+                // Never admitted: a pre-admission cancel is legacy, as at the
+                // inbox drain, with no fallback (it left no route).
+                hipfire_runtime::semantic::set_fallback(&key.id, key.attempt_id, Vec::new());
+                publish_terminal(
+                    stdout,
+                    || sched.abort_queued(&key, admission),
+                    |out| {
+                        emit_generation_cancel(self.route, out, &key.id, 0);
+                    },
+                );
+            }
+        }
+    }
+
     /// Render and admit `key` (its scheduler lane `ticket.lane` is Running);
     /// a refusal is its terminal.
     fn admit(
         &mut self,
         sched: &mut ContinuousBatchScheduler,
         m: &mut LoadedModel,
-        stdout: &mut Stdout,
+        stdout: &mut dyn Write,
         key: AttemptKey,
         ticket: LaneTicket,
     ) -> Result<(), String> {
@@ -515,11 +524,16 @@ impl Driver {
             BatchAttemptScope::enter_for_generation(&key.id, key.attempt_id, ticket.admission);
         let route = self.route;
         let refuse = |sched: &mut ContinuousBatchScheduler,
-                      stdout: &mut Stdout,
+                      stdout: &mut dyn Write,
                       message: &str,
                       class: &str| {
-            emit_generation_error(route, stdout, Some(&key.id), message, class, false, true);
-            let _ = sched.abort_lane(idx, &key, ticket.admission);
+            publish_terminal(
+                stdout,
+                || sched.abort_lane(idx, &key, ticket.admission),
+                |out| {
+                    emit_generation_error(route, out, Some(&key.id), message, class, false, true);
+                },
+            );
         };
         let rendered = match route {
             GenerationRoute::Gemma4Ar => {
@@ -1401,6 +1415,28 @@ fn cancel(
     }
 }
 
+fn fail_execution(
+    route: GenerationRoute,
+    stdout: &mut dyn Write,
+    id: &str,
+    error: &str,
+    released: Result<(), String>,
+    retire: impl FnOnce() -> bool,
+) -> Result<(), String> {
+    publish_terminal(stdout, retire, |out| {
+        emit_generation_error(
+            route,
+            out,
+            Some(id),
+            &format!("{} engine: {error}", route.name()),
+            "gpu",
+            false,
+            released.is_ok(),
+        );
+    });
+    released.map_err(unattested)
+}
+
 fn unattested(error: String) -> String {
     format!("engine rollback not attested; process restart required: {error}")
 }
@@ -1627,17 +1663,9 @@ impl<'a> Ctx<'a> {
                 || self.sched.abort_lane(idx, &key, admission),
             ),
             Exit::Failed(error) => {
-                emit_generation_error(
-                    self.route,
-                    self.stdout,
-                    Some(&key.id),
-                    &format!("{} engine: {error}", self.route.name()),
-                    "gpu",
-                    false,
-                    released.is_ok(),
-                );
-                let _ = self.sched.abort_lane(idx, &key, admission);
-                released.map_err(unattested)
+                fail_execution(self.route, self.stdout, &key.id, &error, released, || {
+                    self.sched.abort_lane(idx, &key, admission)
+                })
             }
             Exit::Finished(_) => unreachable!("handled above"),
         }
@@ -2205,6 +2233,38 @@ mod tests {
         retry: Option<BatchGeneration>,
     }
 
+    impl<'a> RetryAtTerminal<'a> {
+        fn new(key: &'a AttemptKey) -> Self {
+            Self {
+                key,
+                wire: Vec::new(),
+                retry: None,
+            }
+        }
+
+        fn assert_retry(&self, sched: &ContinuousBatchScheduler, admission: BatchGeneration) {
+            let retry = self
+                .retry
+                .expect("the complete terminal line must permit an immediate retry");
+            assert_ne!(retry, admission);
+            assert!(sched.inbox.is_empty());
+            assert!(sched.pending.is_empty());
+            assert!(sched.lanes[0].is_empty());
+            let key = self.key;
+            assert!(!batch_clear_terminal_at_generation(
+                &key.id,
+                key.attempt_id,
+                admission,
+            ));
+            assert!(batch_announce_terminal(&key.id, key.attempt_id).is_none());
+            assert!(batch_clear_terminal_at_generation(
+                &key.id,
+                key.attempt_id,
+                retry
+            ));
+        }
+    }
+
     impl Write for RetryAtTerminal<'_> {
         fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
             self.wire.extend_from_slice(bytes);
@@ -2223,9 +2283,8 @@ mod tests {
         }
     }
 
-    fn retry_after_done(aborted: bool) {
-        let guard = crate::ar::generation_test_lock();
-        let key = AttemptKey::new("hipf824-retry", 1);
+    fn queued_attempt(id: &str) -> (ContinuousBatchScheduler, AttemptKey, BatchGeneration) {
+        let key = AttemptKey::new(id, 1);
         let admission = batch_announce_terminal(&key.id, key.attempt_id).unwrap();
         let mut sched = ContinuousBatchScheduler::new(1, 128);
         assert!(sched.enqueue(BatchPendingRequest {
@@ -2251,6 +2310,13 @@ mod tests {
                 repeat_window: 0,
             },
         }));
+        assert!(batch_announce_terminal(&key.id, key.attempt_id).is_none());
+        (sched, key, admission)
+    }
+
+    fn retry_after_done(aborted: bool) {
+        let guard = crate::ar::generation_test_lock();
+        let (mut sched, key, admission) = queued_attempt("hipf824-retry");
         let (_, ticket) = sched.try_assign_one().unwrap();
         let done = serde_json::json!({
             "type": "done", "loop": "engine", "id": key.id, "attempt_id": key.attempt_id,
@@ -2260,11 +2326,7 @@ mod tests {
         assert!(batch_announce_terminal(&key.id, key.attempt_id).is_none());
         let route = GenerationRoute::Qwen4Ar;
         let _scope = BatchAttemptScope::enter_for_generation(&key.id, key.attempt_id, admission);
-        let mut out = RetryAtTerminal {
-            key: &key,
-            wire: Vec::new(),
-            retry: None,
-        };
+        let mut out = RetryAtTerminal::new(&key);
         if aborted {
             batch_apply_terminal_control("abort", &key.id, key.attempt_id);
             cancel(route, &mut out, &key.id, 1, Ok(()), || {
@@ -2314,6 +2376,108 @@ mod tests {
     #[test]
     fn cancelled_done_allows_same_key_retry() {
         retry_after_done(true);
+    }
+
+    fn qwen_driver() -> Driver {
+        Driver {
+            lives: vec![None],
+            core: Scheduler::new(false),
+            max_batch_tokens: 128,
+            route: GenerationRoute::Qwen4Ar,
+            gpu_arch: String::new(),
+            poisoned: false,
+        }
+    }
+
+    #[test]
+    fn queued_cancel_allows_same_key_retry() {
+        let _guard = crate::ar::generation_test_lock();
+        let (mut sched, key, admission) = queued_attempt("hipf833-queued-cancel");
+        batch_apply_terminal_control("abort", &key.id, key.attempt_id);
+        let mut out = RetryAtTerminal::new(&key);
+        qwen_driver().cancel_queued(&mut sched, &mut out);
+
+        let wire = lines(&out.wire);
+        assert_eq!(wire.len(), 3, "{wire:?}");
+        assert_eq!(wire[0]["type"], "gen_start");
+        assert_eq!(wire[1]["type"], "aborted");
+        let done = &wire[2];
+        assert_eq!(done["type"], "done");
+        assert_eq!(done["id"], key.id);
+        assert_eq!(done["attempt_id"], key.attempt_id);
+        assert_eq!(done["loop"], "legacy");
+        assert_eq!(done["finish_reason"], "aborted");
+        assert_eq!(done["completion_tokens"], 0);
+        assert!(done.get("fallback").is_none());
+        out.assert_retry(&sched, admission);
+    }
+
+    #[test]
+    fn capacity_refusal_allows_same_key_retry() {
+        let _guard = crate::ar::generation_test_lock();
+        let (mut sched, key, admission) = queued_attempt("hipf833-capacity");
+        let (_, ticket) = sched.try_assign_one().unwrap();
+        let tokenizer =
+            Tokenizer::from_hf_json(r#"{"model":{"type":"BPE","vocab":{"x":0},"merges":[]}}"#)
+                .unwrap();
+        // One prompt row and one decode row fit, but the trailer does not.
+        let mut model =
+            LoadedModel::skeleton(0, tokenizer, 2, 2, String::new(), Some("x".into()), None);
+        let mut out = RetryAtTerminal::new(&key);
+        qwen_driver()
+            .admit(&mut sched, &mut model, &mut out, key.clone(), ticket)
+            .unwrap();
+
+        assert_error(&out, "context_length", true);
+        out.assert_retry(&sched, admission);
+    }
+
+    fn assert_error(out: &RetryAtTerminal<'_>, class: &str, rolled_back: bool) {
+        let wire = lines(&out.wire);
+        assert_eq!(wire.len(), 1, "{wire:?}");
+        assert_eq!(wire[0]["type"], "error");
+        assert_eq!(wire[0]["class"], class);
+        assert_eq!(wire[0]["id"], out.key.id);
+        assert_eq!(wire[0]["attempt_id"], out.key.attempt_id);
+        assert_eq!(wire[0]["retryable"], false);
+        assert_eq!(wire[0]["rolled_back"], rolled_back);
+    }
+
+    fn retry_after_failed_execution(released: Result<(), String>) {
+        let _guard = crate::ar::generation_test_lock();
+        let (mut sched, key, admission) = queued_attempt("hipf833-execution");
+        let (_, ticket) = sched.try_assign_one().unwrap();
+        let _scope = BatchAttemptScope::enter_for_generation(&key.id, key.attempt_id, admission);
+        let mut out = RetryAtTerminal::new(&key);
+        let rolled_back = released.is_ok();
+        let result = fail_execution(
+            GenerationRoute::Qwen4Ar,
+            &mut out,
+            &key.id,
+            "execution failed",
+            released,
+            || sched.abort_lane(ticket.lane, &key, admission),
+        );
+        if rolled_back {
+            result.unwrap();
+        } else {
+            assert_eq!(
+                result.unwrap_err(),
+                "engine rollback not attested; process restart required: reset failed",
+            );
+        }
+        assert_error(&out, "gpu", rolled_back);
+        out.assert_retry(&sched, admission);
+    }
+
+    #[test]
+    fn execution_failure_allows_same_key_retry() {
+        retry_after_failed_execution(Ok(()));
+    }
+
+    #[test]
+    fn execution_and_rollback_failure_allows_same_key_retry_but_stops_driver() {
+        retry_after_failed_execution(Err("reset failed".into()));
     }
 
     fn lines(out: &[u8]) -> Vec<serde_json::Value> {
