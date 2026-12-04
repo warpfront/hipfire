@@ -766,8 +766,9 @@ impl Carrier for Qwen4Carrier {
     }
 
     fn load(&self, src: ModelSource, ctx: &mut LoadCtx) -> Result<LoadedModel, String> {
-        // A chunk chosen by an earlier expert-parallel load never leaks into
-        // this one: the EP plan below sets it again when it moves the chunk.
+        // A chunk chosen by an earlier load (the expert-parallel auto-fit or a
+        // residency-first rung) never leaks into this one: the plan below sets
+        // it again when it moves the chunk.
         hipfire_arch_qwen4::gpu_forward::qwen4_set_ep_auto_prefill_chunk(None);
         hipfire_arch_qwen4::gpu_forward::qwen4_set_ep_tail_borrow_plan(None);
         hipfire_arch_qwen4::gpu_forward::qwen4_set_ep_dedicated_exchange_root(false);
@@ -2890,6 +2891,7 @@ fn qwen4_decide_placement(
 /// Inputs the shared placement preview is sized from: the owning census plus
 /// the actual capacity/native/policy context both callpaths already hold.
 /// Plain data, never a new planner type.
+#[derive(Clone, Copy)]
 struct Qwen4SharedPlacementInputs {
     stage_enabled: bool,
     num_hidden_layers: usize,
@@ -3031,6 +3033,89 @@ fn qwen4_shared_auto_whole_layers(
             (staged_layers.min(base_layers), staged_plan)
         };
     Ok((layers, plan, *charges))
+}
+
+/// The placement census one residency-first rung is judged on: replicated
+/// non-expert bytes, one expert layer's bytes, the reserve, and its native MTP
+/// and QSA gather parts (the shape [`qwen4_placement_inputs`] returns).
+type Qwen4PlacementCensus = (
+    u64,
+    u64,
+    hipfire_arch_qwen4::expert_residency::AutoReserve,
+    Option<u64>,
+    Option<u64>,
+);
+
+/// Whether the unset-layer placement keeps every trunk expert layer in VRAM
+/// for `census`: the fully resident verdict exactly as
+/// [`qwen4_decide_placement`] takes it, else the whole-layer `auto` count
+/// ([`qwen4_shared_auto_whole_layers`], the staged charges the load applies)
+/// covering every trunk layer. `inputs` carries the load's capacity and policy
+/// facts; its census-derived fields are replaced from `census`. A census no
+/// placement can hold (even with every expert in host RAM) is `false`.
+fn qwen4_places_every_layer(
+    inputs: &Qwen4SharedPlacementInputs,
+    routed_bytes: u64,
+    census: &Qwen4PlacementCensus,
+) -> Result<bool, String> {
+    use hipfire_arch_qwen4::expert_residency as residency;
+    let (non_expert, layer_experts, reserve, ..) = *census;
+    let inputs = Qwen4SharedPlacementInputs {
+        non_expert,
+        layer_experts,
+        reserve_base: reserve.placement_bytes(false),
+        ..*inputs
+    };
+    let tables = qwen4_expert_table_bytes(
+        false,
+        (
+            inputs.num_hidden_layers,
+            inputs.num_experts,
+            inputs.expert_keep,
+        ),
+    )?;
+    let available = inputs
+        .free_bytes
+        .checked_sub(tables)
+        .ok_or("no device budget after expert tables")?;
+    let fit = residency::resident_fit(
+        available,
+        non_expert,
+        routed_bytes,
+        layer_experts,
+        reserve.bytes(),
+    )?;
+    if fit.fits {
+        return Ok(true);
+    }
+    let charges = qwen4_shared_charges(layer_experts, true, inputs.slab_stage, 0)?;
+    Ok(qwen4_shared_auto_whole_layers(&inputs, &charges)
+        .is_ok_and(|(layers, ..)| layers >= inputs.num_hidden_layers))
+}
+
+/// Residency-first placement: the largest prefill chunk rung below `requested`
+/// at which every trunk expert layer is resident
+/// ([`hipfire_arch_qwen4::expert_residency::residency_first_chunk`]), with the
+/// census sized at that rung. `None` when the request already places every
+/// layer, or no rung does (the load then keeps its request and today's
+/// placement, S1 selection included). `census_at(rows)` is the load's own
+/// placement census at a chunk of `rows` rows.
+fn qwen4_residency_first(
+    requested: usize,
+    inputs: &Qwen4SharedPlacementInputs,
+    routed_bytes: u64,
+    mut census_at: impl FnMut(usize) -> Result<Qwen4PlacementCensus, String>,
+) -> Result<Option<(usize, Qwen4PlacementCensus)>, String> {
+    let mut picked = None;
+    let rows = hipfire_arch_qwen4::expert_residency::residency_first_chunk(requested, |rows| {
+        let census = census_at(rows)?;
+        let resident = qwen4_places_every_layer(inputs, routed_bytes, &census)?;
+        if resident {
+            picked = Some(census);
+        }
+        Ok(resident)
+    })?;
+    Ok(rows.zip(picked))
 }
 
 /// Checked tables/mirrors owner: base pointer/codec tables plus the separate
@@ -7783,7 +7868,10 @@ fn load_qwen4_rank_unscoped(
     // Geometry alone is not admission. In particular the existing head/spill
     // policy can leave a fully resident load's native-MTP census absent; do
     // not materialize a predicted ring that its owning reserve did not admit.
-    let capture_plan_admitted = match (placement_inputs, planned_capture) {
+    let capture_plan_admitted_for = |inputs: Option<Qwen4PlacementCensus>| match (
+        inputs,
+        planned_capture,
+    ) {
         (Some((_, _, reserve, Some(_), _)), Some((gdn, rows))) => {
             hipfire_arch_qwen4::mtp_spec::qwen4_capture_bytes(
                 &config,
@@ -7795,6 +7883,7 @@ fn load_qwen4_rank_unscoped(
         }
         _ => false,
     };
+    let capture_plan_admitted = capture_plan_admitted_for(placement_inputs);
     if band.is_none() && planned_capture.is_some() && !capture_plan_admitted {
         eprintln!("  qwen4 native capture: not preallocated (owning native-MTP census {:?} does not admit the requested capture; the existing pre-load head/spill policy must reserve it)",
             placement_inputs.as_ref().map(|inputs| inputs.2.census.mtp));
@@ -7963,7 +8052,120 @@ fn load_qwen4_rank_unscoped(
     // measure (the class is unknown until the probe runs). The admission's own
     // free sample is taken after the initialization.
     let slowlink_pre_init_free = std::cell::Cell::new(None::<u64>);
-    let slowlink_profile = {
+    // Residency-first prefill chunk. An exact gfx1100 on a measured narrow host link requests an
+    // 8192-row chunk, and the forward census sized for it (6195 MiB on the 35B) can push expert
+    // layers into host RAM that fit once the chunk is smaller. When the request does not place
+    // every trunk expert layer but a smaller rung of the admission ladder does, the load takes the
+    // largest such rung: the census, the S1 verdict, the lane store and the forward all read it
+    // (the forward's rung search starts from it and can only go lower), so the reservation is
+    // honoured. Only the unset-layer whole-layer `auto` placement on one discrete card takes part;
+    // an explicit chunk or layer count, a hot set, `whole-first`, a forced S1, expert parallelism,
+    // pipeline bands, unified memory and every arch without the narrow-link chunk default (which
+    // also keeps decode-share, admitted on exact gfx1201 only, out) keep their request.
+    // When no rung places every layer the request, its placement and the S1 selection are
+    // untouched.
+    let residency_first = if band.is_none()
+        && ep.is_none()
+        && ep_reserve.is_none()
+        && expert_vram_layers.is_none()
+        && !use_ranges
+        && routed_experts
+        && config.expert_keep.is_none()
+        && explicit.is_none()
+        && hotset_path.is_none()
+        && whole_first != hotsets::WholeFirstDecision::Active
+        && slowlink_mode != hipfire_arch_qwen4::slowlink_admission::SlowlinkMode::Force
+        && rdna_compute::expert_capabilities::narrow_link_prefill_chunk_rows(&ctx.gpu.arch)
+            .is_some()
+        && !hipfire_arch_qwen4::gpu_forward::qwen4_prefill_chunk_rows_pinned()
+    {
+        let (free, _) = ctx
+            .gpu
+            .device_mem_info()
+            .map_err(|error| format!("qwen4: device memory query: {error}"))?;
+        let routed_bytes =
+            residency::routed_expert_bytes_ranks(&manifest.weights, bytes_of, &ep_spans)
+                .map_err(|error| format!("qwen4: {error}"))?;
+        let stage_enabled = residency::expert_stage_placement_enabled(&ctx.gpu.arch);
+        let inputs = Qwen4SharedPlacementInputs {
+            stage_enabled,
+            num_hidden_layers: config.num_hidden_layers,
+            num_experts: config.num_experts,
+            moe_layers: residency::moe_layer_count(&config),
+            recipe_is_slab: slab_stage,
+            use_ranges,
+            slab_stage,
+            borrowed_donors: stage_enabled
+                && matches!(
+                    manifest.identity.recipe,
+                    hipfire_arch_qwen4::weights::Qwen4TierRecipe::FlashNextPacked { .. }
+                ),
+            whole_first,
+            explicit,
+            expert_keep: false,
+            // Replaced from each rung's census.
+            non_expert: 0,
+            layer_experts: 0,
+            reserve_base: 0,
+            free_bytes: free as u64,
+        };
+        qwen4_residency_first(placement_chunk, &inputs, routed_bytes, |rows| {
+            let mut census = qwen4_placement_inputs(
+                &*ctx.gpu,
+                &config,
+                &manifest.weights,
+                &bytes_of,
+                backend,
+                use_ranges,
+                ctx.max_seq,
+                vmm_granularity,
+                ctx.spec,
+                max_k,
+                placement_native_mtp,
+                routed_experts,
+                state_format,
+                scratch_mode,
+                &ep_spans,
+                rows,
+                Qwen4PlacementForward::Ordinary,
+                &hc8_plan,
+                vision_reserve_bytes,
+            )?;
+            census.0 = census.0.saturating_add(overlay_extra_bytes).saturating_add(
+                qwen4_single_lane_store_bytes(
+                    shared,
+                    &config,
+                    state_format,
+                    rows,
+                    placement_native_mtp,
+                )?,
+            );
+            Ok(census)
+        })?
+    } else {
+        None
+    };
+    let residency_first_rows = residency_first.as_ref().map(|(rows, _)| *rows);
+    let (placement_chunk, placement_inputs, capture_plan_admitted) = match residency_first {
+        Some((rows, census)) => {
+            eprintln!(
+                "  qwen4 residency-first placement: every expert layer is resident at a {rows}-row prefill chunk (requested {placement_chunk}; {} MiB reserve against {} MiB free); the chunk is capped at {rows} rows",
+                census.2.bytes() / MIB,
+                ctx.gpu
+                    .device_mem_info()
+                    .map_or(0, |(free, _)| free as u64 / MIB),
+            );
+            hipfire_arch_qwen4::gpu_forward::qwen4_set_ep_auto_prefill_chunk(Some(rows));
+            (rows, Some(census), capture_plan_admitted_for(Some(census)))
+        }
+        None => (placement_chunk, placement_inputs, capture_plan_admitted),
+    };
+    let slowlink_profile = if let Some(rows) = residency_first_rows {
+        eprintln!(
+            "  qwen4 slow-link prefill (S1): not selected (every expert layer is resident at a {rows}-row prefill chunk: nothing streams); incumbent placement unchanged"
+        );
+        None
+    } else {
         use hipfire_arch_qwen4::slowlink_admission as s1;
         let chunk_rows_env = hipfire_config::developer_var("HIPFIRE_PREFILL_CHUNK_ROWS").ok();
         let stage_env = ctx.gpu.flags.qwen4_expert_stage.clone();
@@ -20223,5 +20425,204 @@ mod inkling2_spec_tests {
         assert!(off.contains("off"), "{off}");
         let auto = inkling2_spec_off_note(&SpecLoadCfg::default());
         assert!(auto.contains("mtp_measured_ar_floor=false"), "{auto}");
+    }
+}
+
+/// The residency-first chunk choice on the 35B-A3B model's own census: a 24 GiB card (24,560 MiB
+/// total, 24,376 MiB free after the HIP context) at the default 32K context on a narrow host
+/// link, where the 8192-row request charges a 6195 MiB forward.
+#[cfg(test)]
+mod qwen4_residency_first_tests {
+    use super::*;
+    use hipfire_arch_qwen4::expert_residency as residency;
+    use hipfire_arch_qwen4::gpu_forward::{qwen4_forward_device_bytes, Qwen4ForwardScratchMode};
+
+    const MIB: u64 = 1 << 20;
+    const FREE: u64 = 24_376 * MIB;
+    const NON_EXPERT: u64 = 3_260 * MIB;
+    const LAYER_EXPERTS: u64 = 408 * MIB;
+    const TRUNK_LAYERS: usize = 40;
+    /// The 40 trunk layers plus the MTP head's: 16,728 MiB of routed experts.
+    const ROUTED: u64 = 41 * LAYER_EXPERTS;
+    const REQUESTED: usize = 8192;
+
+    fn config() -> hipfire_arch_qwen4::Qwen4Config {
+        hipfire_arch_qwen4::Qwen4Config::from_nested_json(include_str!(
+            "../../hipfire-arch-qwen4/tests/fixtures/qwen4_35b_a3b_config.json"
+        ))
+        .expect("35B fixture admits")
+    }
+
+    /// The chunk-independent census terms of the load (QSA context 460, request state 173,
+    /// F16 weight shadows 644, QSA selector 80, HIP runtime 704 MiB) with the forward scratch
+    /// and kernel workspace of `rows` from their owning queries; native MTP off.
+    fn census_at(rows: usize) -> Result<Qwen4PlacementCensus, String> {
+        let config = config();
+        let dims = rdna_compute::scratch::Qwen4PrefillWorkspaceDims {
+            hidden_size: config.hidden_size,
+            moe_intermediate_size: config.moe_intermediate_size,
+            num_experts: config.num_experts,
+            top_k: config.num_experts_per_tok,
+            hc_count: config.hc_count,
+            hc_lowrank: config.hc_lowrank,
+            gdn_format: None,
+            routed_i4: true,
+            include_short_tails: true,
+        };
+        let census = residency::ReserveCensus {
+            qsa_context: 460 * MIB,
+            state: 173 * MIB,
+            forward: qwen4_forward_device_bytes(&config, rows, Qwen4ForwardScratchMode::Full)
+                .ok_or("forward bytes overflow")?,
+            f16_shadows: 644 * MIB,
+            shared_i8_shadows: 0,
+            workspace: rdna_compute::scratch::qwen4_prefill_workspace_terms(rows, &dims)
+                .ok_or("workspace bytes overflow")?,
+            qsa_selector: 80 * MIB,
+            mtp: 0,
+            gather: 0,
+            runtime: 704 * MIB,
+        };
+        Ok((
+            NON_EXPERT,
+            LAYER_EXPERTS,
+            residency::AutoReserve::new(None, census)?,
+            None,
+            None,
+        ))
+    }
+
+    fn inputs(free: u64) -> Qwen4SharedPlacementInputs {
+        Qwen4SharedPlacementInputs {
+            stage_enabled: true,
+            num_hidden_layers: TRUNK_LAYERS,
+            num_experts: 256,
+            moe_layers: TRUNK_LAYERS + 1,
+            recipe_is_slab: false,
+            use_ranges: false,
+            slab_stage: false,
+            borrowed_donors: true,
+            whole_first: hipfire_arch_qwen4::expert_hotset::WholeFirstDecision::Inactive,
+            explicit: None,
+            expert_keep: false,
+            non_expert: 0,
+            layer_experts: 0,
+            reserve_base: 0,
+            free_bytes: free,
+        }
+    }
+
+    /// Layers the incumbent `auto` placement keeps at `rows` (the request's own census).
+    fn auto_layers(free: u64, rows: usize) -> usize {
+        let (non_expert, layer_experts, reserve, ..) = census_at(rows).unwrap();
+        let base = Qwen4SharedPlacementInputs {
+            non_expert,
+            layer_experts,
+            reserve_base: reserve.placement_bytes(false),
+            ..inputs(free)
+        };
+        let charges = qwen4_shared_charges(layer_experts, true, false, 0).unwrap();
+        qwen4_shared_auto_whole_layers(&base, &charges).unwrap().0
+    }
+
+    #[test]
+    fn the_census_reproduces_the_logged_forward_reserve_and_the_incumbent_placement() {
+        let (.., reserve, _, _) = census_at(REQUESTED).unwrap();
+        assert_eq!(reserve.census.forward / MIB, 6195);
+        // 2061 MiB of fixed terms + 6195.7 MiB forward + 188 MiB kernel workspace.
+        assert_eq!(reserve.bytes() / MIB, 8444);
+        // The request keeps only 29 layers (the 512 MiB margin on top of that reserve): the
+        // placement the residency-first rung must not make worse.
+        assert_eq!(auto_layers(FREE, REQUESTED), 29);
+        assert!(!qwen4_places_every_layer(&inputs(FREE), ROUTED, &census_at(REQUESTED).unwrap())
+            .unwrap());
+    }
+
+    #[test]
+    fn a_24_gib_card_at_32k_takes_the_2048_rung_and_places_every_layer() {
+        let mut asked = Vec::new();
+        let (rows, census) = qwen4_residency_first(REQUESTED, &inputs(FREE), ROUTED, |rows| {
+            asked.push(rows);
+            census_at(rows)
+        })
+        .unwrap()
+        .expect("a smaller rung places every layer");
+        // The request, then 4096 (does not fit), then 2048.
+        assert_eq!(asked, [8192, 4096, 2048]);
+        assert_eq!(rows, 2048);
+        // 2061 MiB fixed + 1628 MiB forward + 47 MiB workspace + 512 MiB margin = 4249 MiB; the
+        // 40 trunk layers (16,320 MiB) and the 3260 MiB trunk leave 4796 MiB.
+        let (non_expert, layer_experts, reserve, ..) = census;
+        assert_eq!(reserve.census.forward / MIB, 1628);
+        assert_eq!(reserve.bytes() / MIB, 3737);
+        let charged = (reserve.bytes() + 512 * MIB) / MIB;
+        assert_eq!(charged, 4249);
+        let left = FREE / MIB - non_expert / MIB - TRUNK_LAYERS as u64 * (layer_experts / MIB);
+        assert_eq!(left, 4796);
+        assert!(charged <= left);
+        // The census the load then places from keeps every layer, whichever way the
+        // placement reads it: fully resident (the MTP head's 408 MiB too) ...
+        let fit = residency::resident_fit(
+            FREE - qwen4_expert_table_bytes(false, (TRUNK_LAYERS, 256, false)).unwrap(),
+            non_expert,
+            ROUTED,
+            layer_experts,
+            reserve.bytes(),
+        )
+        .unwrap();
+        assert!(fit.fits);
+        // ... and the whole-layer count covers all 40 trunk layers.
+        assert_eq!(auto_layers(FREE, rows), TRUNK_LAYERS);
+    }
+
+    #[test]
+    fn a_card_with_room_for_the_4096_rung_keeps_the_largest_rung_that_fits() {
+        // 40 trunk layers + trunk + the 4096 census (5307 MiB) + margin (5819 MiB), 1 MiB over.
+        let free = (NON_EXPERT + 40 * LAYER_EXPERTS) / MIB * MIB + 5_819 * MIB + MIB;
+        let (rows, _) = qwen4_residency_first(REQUESTED, &inputs(free), ROUTED, census_at)
+            .unwrap()
+            .expect("4096 places every layer");
+        assert_eq!(rows, 4096);
+    }
+
+    #[test]
+    fn when_no_rung_places_every_layer_the_request_and_its_placement_stay() {
+        // 20,000 MiB: the 2048 rung needs 3260 + 16,320 + 4249 = 23,829 MiB.
+        let free = 20_000 * MIB;
+        let mut asked = Vec::new();
+        let picked = qwen4_residency_first(REQUESTED, &inputs(free), ROUTED, |rows| {
+            asked.push(rows);
+            census_at(rows)
+        })
+        .unwrap();
+        assert!(picked.is_none());
+        assert_eq!(asked, [8192, 4096, 2048]);
+        // The incumbent placement is whatever it was at the request.
+        assert_eq!(auto_layers(free, REQUESTED), 19);
+    }
+
+    #[test]
+    fn a_request_that_already_places_every_layer_is_unchanged() {
+        // A 48 GiB card holds the request's own census.
+        let free = 49_152 * MIB;
+        let mut asked = Vec::new();
+        let picked = qwen4_residency_first(REQUESTED, &inputs(free), ROUTED, |rows| {
+            asked.push(rows);
+            census_at(rows)
+        })
+        .unwrap();
+        assert!(picked.is_none());
+        assert_eq!(asked, [8192]);
+    }
+
+    #[test]
+    fn a_default_chunk_at_the_floor_never_reads_a_census() {
+        for requested in [2048, 1536] {
+            let picked = qwen4_residency_first(requested, &inputs(FREE), ROUTED, |_| {
+                panic!("no rung below the floor")
+            })
+            .unwrap();
+            assert!(picked.is_none());
+        }
     }
 }

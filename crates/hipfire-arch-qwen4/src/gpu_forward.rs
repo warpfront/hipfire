@@ -178,9 +178,12 @@ pub fn qwen4_prefill_chunk_requested(
     })
 }
 
-/// The prefill chunk the current expert-parallel load's auto-fit chose
-/// (`0` = none). One expert-parallel load decides it once, before any rank
-/// allocates ([`qwen4_set_ep_auto_prefill_chunk`]); every later reader of the
+/// The prefill chunk the current load's auto-fit chose (`0` = none). An
+/// expert-parallel load decides it once, before any rank allocates
+/// ([`qwen4_set_ep_auto_prefill_chunk`]); a single-device load whose
+/// residency-first placement
+/// ([`crate::expert_residency::residency_first_chunk`]) took a smaller rung
+/// than the request sets it the same way. Every later reader of the
 /// requested chunk (each rank's placement and forward, the lane staging, the
 /// loader's census) then sees the same value an explicit
 /// `HIPFIRE_PREFILL_CHUNK_ROWS` would give, without the operator pinning it.
@@ -188,7 +191,7 @@ pub fn qwen4_prefill_chunk_requested(
 static EP_AUTO_PREFILL_CHUNK_ROWS: std::sync::atomic::AtomicUsize =
     std::sync::atomic::AtomicUsize::new(0);
 
-/// Set (`Some(rows)`) or clear (`None`) the expert-parallel auto-fit chunk.
+/// Set (`Some(rows)`) or clear (`None`) the auto-fit chunk.
 /// Every Qwen4 load clears it before planning, so a chunk chosen for one
 /// model never leaks into the next load of the process.
 pub fn qwen4_set_ep_auto_prefill_chunk(rows: Option<usize>) {

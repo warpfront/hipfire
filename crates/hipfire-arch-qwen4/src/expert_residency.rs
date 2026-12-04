@@ -4309,6 +4309,44 @@ pub fn ep_chunk_fit_pick(
     best.filter(|(_, plan)| plan.layers >= current_layers + EP_CHUNK_FIT_MIN_GAIN_LAYERS)
 }
 
+/// The smallest prefill chunk a residency-first single-device placement
+/// ([`residency_first_rungs`]) may take: the rung the post-load chunk search
+/// settles on when every expert layer is resident and the forward scratch is
+/// what the leftover VRAM must hold. Below it a prompt pays more chunk
+/// launches for no further residency.
+pub const RESIDENCY_FIRST_MIN_CHUNK_ROWS: usize = 2048;
+
+/// The chunk rungs a residency-first placement tries below `requested`,
+/// largest first: the admission ladder's own rungs
+/// ([`crate::gpu_forward::qwen4_prefill_chunk_rungs`]) strictly below the
+/// request and no smaller than [`RESIDENCY_FIRST_MIN_CHUNK_ROWS`]. Empty when
+/// the request is already at or below that floor.
+pub fn residency_first_rungs(requested: usize) -> impl Iterator<Item = usize> {
+    crate::gpu_forward::qwen4_prefill_chunk_rungs(requested)
+        .skip(1)
+        .filter(|&rows| rows >= RESIDENCY_FIRST_MIN_CHUNK_ROWS)
+}
+
+/// The largest chunk below `requested` at which `resident_at` holds every
+/// expert layer resident, or `None` when the request itself already does (the
+/// placement is then unchanged) or no rung does (the placement keeps the
+/// request, whatever it places). `resident_at(rows)` is the placement's own
+/// all-layers verdict from the census sized at `rows`.
+pub fn residency_first_chunk(
+    requested: usize,
+    mut resident_at: impl FnMut(usize) -> Result<bool, String>,
+) -> Result<Option<usize>, String> {
+    if residency_first_rungs(requested).next().is_none() || resident_at(requested)? {
+        return Ok(None);
+    }
+    for rows in residency_first_rungs(requested) {
+        if resident_at(rows)? {
+            return Ok(Some(rows));
+        }
+    }
+    Ok(None)
+}
+
 /// The one load line of an auto-fit that moved the chunk.
 pub fn ep_chunk_fit_line(
     requested: usize,
@@ -11545,5 +11583,78 @@ mod decode_share_stage_tests {
         let (shared, tail) = plan.clone().with_decode_share(&rank, 2 * PADDED).unwrap();
         assert_eq!(tail.donors, vec![7 * 512, 47 * 512 + 1]);
         assert_eq!(expert_tier_stage_bytes_prefill(&shared), resident + PADDED);
+    }
+}
+
+#[cfg(test)]
+mod residency_first_tests {
+    use super::*;
+
+    #[test]
+    fn rungs_are_the_admission_ladder_below_the_request_and_never_under_the_floor() {
+        let rungs = |requested| residency_first_rungs(requested).collect::<Vec<_>>();
+        assert_eq!(rungs(8192), [4096, 2048]);
+        assert_eq!(rungs(16384), [8192, 4096, 2048]);
+        assert_eq!(rungs(4096), [2048]);
+        // At or below the floor there is nothing to try.
+        assert!(rungs(2048).is_empty());
+        assert!(rungs(1536).is_empty());
+        assert!(rungs(256).is_empty());
+        // Every rung is one of the admission search's own.
+        for requested in [3072, 8192, 16384] {
+            let admission: Vec<_> = crate::gpu_forward::qwen4_prefill_chunk_rungs(requested).collect();
+            for rows in rungs(requested) {
+                assert!(admission.contains(&rows), "{rows} of {requested}");
+                assert!(rows >= RESIDENCY_FIRST_MIN_CHUNK_ROWS && rows < requested);
+            }
+        }
+    }
+
+    #[test]
+    fn the_chunk_is_the_largest_rung_that_places_every_layer() {
+        let pick = |fits_from: usize| {
+            let mut asked = Vec::new();
+            let picked = residency_first_chunk(8192, |rows| {
+                asked.push(rows);
+                Ok(rows <= fits_from)
+            })
+            .unwrap();
+            (picked, asked)
+        };
+        // The request already places every layer: unchanged, no rung is asked.
+        assert_eq!(pick(8192), (None, vec![8192]));
+        // Only 4096 fits: the largest fitting rung.
+        assert_eq!(pick(4096), (Some(4096), vec![8192, 4096]));
+        // Only 2048 fits.
+        assert_eq!(pick(2048), (Some(2048), vec![8192, 4096, 2048]));
+        // No rung fits: the request stays.
+        assert_eq!(pick(1536), (None, vec![8192, 4096, 2048]));
+    }
+
+    #[test]
+    fn a_request_at_the_floor_asks_nothing() {
+        let mut asked = 0;
+        for requested in [2048, 1536, 768] {
+            let picked = residency_first_chunk(requested, |_| {
+                asked += 1;
+                Ok(true)
+            })
+            .unwrap();
+            assert_eq!(picked, None);
+        }
+        assert_eq!(asked, 0);
+    }
+
+    #[test]
+    fn a_failed_census_fails_the_choice() {
+        let error = residency_first_chunk(8192, |rows| {
+            if rows == 8192 {
+                Ok(false)
+            } else {
+                Err(format!("census at {rows}"))
+            }
+        })
+        .unwrap_err();
+        assert_eq!(error, "census at 4096");
     }
 }
