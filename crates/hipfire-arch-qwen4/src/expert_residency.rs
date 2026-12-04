@@ -11602,7 +11602,8 @@ mod residency_first_tests {
         assert!(rungs(256).is_empty());
         // Every rung is one of the admission search's own.
         for requested in [3072, 8192, 16384] {
-            let admission: Vec<_> = crate::gpu_forward::qwen4_prefill_chunk_rungs(requested).collect();
+            let admission: Vec<_> =
+                crate::gpu_forward::qwen4_prefill_chunk_rungs(requested).collect();
             for rows in rungs(requested) {
                 assert!(admission.contains(&rows), "{rows} of {requested}");
                 assert!(rows >= RESIDENCY_FIRST_MIN_CHUNK_ROWS && rows < requested);

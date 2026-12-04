@@ -7888,21 +7888,19 @@ fn load_qwen4_rank_unscoped(
     // Geometry alone is not admission. In particular the existing head/spill
     // policy can leave a fully resident load's native-MTP census absent; do
     // not materialize a predicted ring that its owning reserve did not admit.
-    let capture_plan_admitted_for = |inputs: Option<Qwen4PlacementCensus>| match (
-        inputs,
-        planned_capture,
-    ) {
-        (Some((_, _, reserve, Some(_), _)), Some((gdn, rows))) => {
-            hipfire_arch_qwen4::mtp_spec::qwen4_capture_bytes(
-                &config,
-                gdn,
-                rows,
-                config.n_linear_layers(),
-            )
-            .is_some_and(|bytes| bytes > 0 && reserve.census.mtp >= bytes)
-        }
-        _ => false,
-    };
+    let capture_plan_admitted_for =
+        |inputs: Option<Qwen4PlacementCensus>| match (inputs, planned_capture) {
+            (Some((_, _, reserve, Some(_), _)), Some((gdn, rows))) => {
+                hipfire_arch_qwen4::mtp_spec::qwen4_capture_bytes(
+                    &config,
+                    gdn,
+                    rows,
+                    config.n_linear_layers(),
+                )
+                .is_some_and(|bytes| bytes > 0 && reserve.census.mtp >= bytes)
+            }
+            _ => false,
+        };
     let capture_plan_admitted = capture_plan_admitted_for(placement_inputs);
     if band.is_none() && planned_capture.is_some() && !capture_plan_admitted {
         eprintln!("  qwen4 native capture: not preallocated (owning native-MTP census {:?} does not admit the requested capture; the existing pre-load head/spill policy must reserve it)",
@@ -20536,8 +20534,10 @@ mod qwen4_residency_first_tests {
         // The request keeps only 29 layers (the 512 MiB margin on top of that reserve): the
         // placement the residency-first rung must not make worse.
         assert_eq!(auto_layers(FREE, REQUESTED), 29);
-        assert!(!qwen4_places_every_layer(&inputs(FREE), ROUTED, &census_at(REQUESTED).unwrap())
-            .unwrap());
+        assert!(
+            !qwen4_places_every_layer(&inputs(FREE), ROUTED, &census_at(REQUESTED).unwrap())
+                .unwrap()
+        );
     }
 
     #[test]
@@ -20655,9 +20655,10 @@ mod qwen4_residency_first_tests {
     /// where the request's census (6195 MiB forward) leaves the 29-layer placement.
     #[test]
     fn the_placement_decision_reads_the_census_of_the_chosen_rung() {
-        let (rows, rung_census) = qwen4_residency_first(REQUESTED, &inputs(FREE), ROUTED, census_at)
-            .unwrap()
-            .expect("a smaller rung places every layer");
+        let (rows, rung_census) =
+            qwen4_residency_first(REQUESTED, &inputs(FREE), ROUTED, census_at)
+                .unwrap()
+                .expect("a smaller rung places every layer");
         assert_eq!(rows, 2048);
 
         let chosen = decide(rung_census);
