@@ -362,21 +362,25 @@ fn qwen4_trunk_matrix(name: &str, shape: &[usize]) -> bool {
 
 /// The packed tier the rank-2 trunk matrices ship at.
 ///
-/// `HIPFIRE_QWEN4_TRUNK_TIER=mq6` puts the wide attention/GDN projections on
-/// the aligned-K six-bit group (MQ6G256V2, qt=47, 6.25 bpw) instead of the
-/// eight-bit recipe this build declares by default (Q8F16, qt=3, 8.5 bpw).
-/// Any other value — an unset variable included — selects that default, so the
-/// knob only ever adds the six-bit rung and every recipe and artifact written
-/// so far keeps its meaning.
+/// Each packed production profile has a default rung: Flash-Next declares the
+/// eight-bit recipe (Q8F16, qt=3, 8.5 bpw); Qwen4-35B-A3B declares the aligned-K
+/// six-bit group (MQ6G256V2, qt=47, 6.25 bpw), measured on its GPTQ3 artifact
+/// against BF16 at +0.0027 (code) / +0.0022 (WikiText-2) mean KLD over the
+/// eight-bit trunk, for decode +7% and pp2048 +39% on gfx1201.
+/// `HIPFIRE_QWEN4_TRUNK_TIER=mq6` or `=q8` selects that rung for any packed
+/// profile; any other value, an unset variable included, keeps the profile's
+/// default, so the knob never adds a third tier.
 ///
 /// The producer and the loader reach the declaration through the same
 /// [`Qwen4Manifest::build`], and the trunk's source contract
 /// ([`qwen4_trunk_matrix_source`]) admits both rungs, so each build loads the
 /// other's artifact.  The MTP namespace declares its own targets through
 /// [`qwen4_target_dtype`] and never reads this.
-fn qwen4_trunk_tier(value: Option<&str>) -> DType {
+fn qwen4_trunk_tier(value: Option<&str>, profile: &Qwen4Profile) -> DType {
     match value {
         Some("mq6") => DType::MQ6G256V2,
+        Some("q8") => DType::Q8_0,
+        _ if profile.is_moe_35b() => DType::MQ6G256V2,
         _ => DType::Q8_0,
     }
 }
@@ -854,6 +858,7 @@ impl Qwen4Manifest {
                     hipfire_config::developer_var("HIPFIRE_QWEN4_TRUNK_TIER")
                         .ok()
                         .as_deref(),
+                    &config.profile,
                 ),
                 mtp_source: mtp_source_tier_active(),
             }
@@ -7424,26 +7429,47 @@ mod tests {
     /// The trunk's declared tier follows `HIPFIRE_QWEN4_TRUNK_TIER`, and only
     /// the trunk's does.
     ///
-    /// The default the line above pins is the eight-bit recipe; `mq6` is the
-    /// only value that selects the six-bit rung, and it moves the two hundred
-    /// and forty rank-2 trunk attention/GDN matrices — not the MTP namespace,
-    /// which reaches the manifest through its own constructor and keeps its own
-    /// targets.
+    /// The Flash-Next default the line above pins is the eight-bit recipe and
+    /// the Qwen4-35B-A3B default is the six-bit rung; `mq6` and `q8` are the
+    /// only values that move a profile off its default, and the six-bit rung
+    /// moves the two hundred and forty rank-2 trunk attention/GDN matrices —
+    /// not the MTP namespace, which reaches the manifest through its own
+    /// constructor and keeps its own targets.
     #[test]
     fn trunk_tier_selector_moves_the_declared_trunk_target() {
-        assert_eq!(qwen4_trunk_tier(None), DType::Q8_0, "unset knob default");
-        assert_eq!(qwen4_trunk_tier(Some("mq6")), DType::MQ6G256V2);
+        let flash_next = Qwen4Profile::FlashNext;
+        let moe_35b = Qwen4Profile::Moe35bA3b;
         assert_eq!(
-            qwen4_trunk_tier(Some("mfp4e8")),
+            qwen4_trunk_tier(None, &flash_next),
             DType::Q8_0,
-            "a retired value must not resurrect a third tier"
+            "Flash-Next unset knob default"
         );
+        assert_eq!(
+            qwen4_trunk_tier(None, &moe_35b),
+            DType::MQ6G256V2,
+            "35B unset knob default"
+        );
+        for profile in [&flash_next, &moe_35b] {
+            assert_eq!(qwen4_trunk_tier(Some("mq6"), profile), DType::MQ6G256V2);
+            assert_eq!(qwen4_trunk_tier(Some("q8"), profile), DType::Q8_0);
+        }
+        for (profile, default) in [(&flash_next, DType::Q8_0), (&moe_35b, DType::MQ6G256V2)] {
+            assert_eq!(
+                qwen4_trunk_tier(Some("mfp4e8"), profile),
+                default,
+                "a retired value must not resurrect a third tier"
+            );
+        }
 
         let config = pinned_config();
-        let six = Qwen4Manifest::build_with_trunk_tier(&config, qwen4_trunk_tier(Some("mq6")))
-            .expect("six-bit trunk manifest");
-        let eight = Qwen4Manifest::build_with_trunk_tier(&config, qwen4_trunk_tier(None))
-            .expect("eight-bit trunk manifest");
+        let six = Qwen4Manifest::build_with_trunk_tier(
+            &config,
+            qwen4_trunk_tier(Some("mq6"), &config.profile),
+        )
+        .expect("six-bit trunk manifest");
+        let eight =
+            Qwen4Manifest::build_with_trunk_tier(&config, qwen4_trunk_tier(None, &config.profile))
+                .expect("eight-bit trunk manifest");
         assert_eq!(
             six.weights.len(),
             eight.weights.len(),

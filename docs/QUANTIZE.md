@@ -363,9 +363,10 @@ thin `hipfire quantize` wrapper does not expose it. Source: `crates/hipfire-quan
 - **Per-role formats** (`Qwen4Manifest::build`, `crates/hipfire-arch-qwen4/src/weights.rs`,
   shared by producer and loader): routed experts gate/up MQ4G256V2 (qt 44, hidden
   `K % 256 == 0`) and down MQ4G128V2 (qt 53, row-local per-128 groups; K = 640
-  cannot tile 256); `lm_head` MQ6G256V2 (qt 47); `embed_tokens` and the rank-2 trunk
-  attention/GDN projections Q8F16 (qt 3; developer env `HIPFIRE_QWEN4_TRUNK_TIER=mq6`
-  declares the trunk at MQ6G256V2 instead, see [env-vars.md](env-vars.md)); the 128
+  cannot tile 256); `lm_head` MQ6G256V2 (qt 47); `embed_tokens` Q8F16 (qt 3); the rank-2
+  trunk attention/GDN projections Q8F16 (qt 3) for Flash-Next and MQ6G256V2 (qt 47) for
+  Qwen4-35B-A3B (developer env `HIPFIRE_QWEN4_TRUNK_TIER=mq6` or `=q8` selects either rung
+  for any packed profile, see [env-vars.md](env-vars.md)); the 128
   PLE n-gram shards Q8F16 rows; hyper-connection mixers and the MTP connector
   matrices stay BF16; the three PLE hash arrays are raw I64 records (qt 54, not a
   quantized weight). Exact stored bpw per format is in
