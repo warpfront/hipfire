@@ -10107,6 +10107,106 @@ impl Gpu {
         )
     }
 
+    /// Routed (per-expert) batched Hessian accumulation, one launch for every expert:
+    ///
+    /// * `unit[e,i,j] += Σ_s x[sel[s],i]·x[sel[s],j]`
+    /// * `weighted[e,i,j] += Σ_s w[s]·x[sel[s],i]·x[sel[s],j]`
+    ///
+    /// with `s` over `offsets[e]..offsets[e+1]`. `x` is `[rows, k]` F32; `sel` (`i32`,
+    /// one per routed entry, sorted by expert), `w` (`f32`, the same order) and `offsets`
+    /// (`i32`, `experts + 1`) describe the routing. `unit` / `weighted` are
+    /// `[experts, k, k]` F32, ADDED into (caller zeroes once); either may be `None`
+    /// (skipped), and `weighted` needs `w`. Only each block's upper triangle (tile column
+    /// >= tile row) is accumulated; the lower triangle stays as it was, and a reader
+    /// mirrors it when it writes the matrix out. Experts with no
+    /// entries cost one early-exit block per tile.
+    #[allow(clippy::too_many_arguments)]
+    pub fn calib_hessian_routed_f32(
+        &mut self,
+        x: &GpuTensor,
+        sel: &GpuTensor,
+        w: Option<&GpuTensor>,
+        offsets: &GpuTensor,
+        unit: Option<&GpuTensor>,
+        weighted: Option<&GpuTensor>,
+        experts: usize,
+        k: usize,
+    ) -> HipResult<()> {
+        if weighted.is_some() && w.is_none() {
+            return Err(HipError::new(
+                0,
+                "calib_hessian_routed_f32: a weighted accumulator needs the weights",
+            ));
+        }
+        if experts == 0 || experts > 65535 || k == 0 || k > i32::MAX as usize {
+            return Err(HipError::new(
+                0,
+                &format!("calib_hessian_routed_f32: bad geometry experts={experts} k={k}"),
+            ));
+        }
+        let block_bytes = k
+            .checked_mul(k)
+            .and_then(|elements| elements.checked_mul(experts))
+            .and_then(|elements| elements.checked_mul(std::mem::size_of::<f32>()))
+            .ok_or_else(|| HipError::new(0, "calib_hessian_routed_f32: accumulator overflows"))?;
+        for (name, tensor) in [("unit", unit), ("weighted", weighted)] {
+            if tensor.is_some_and(|t| t.buf.size() < block_bytes) {
+                return Err(HipError::new(
+                    0,
+                    &format!("calib_hessian_routed_f32: {name} accumulator smaller than {experts} x {k} x {k} F32"),
+                ));
+            }
+        }
+        if offsets.buf.size() < (experts + 1) * std::mem::size_of::<i32>() {
+            return Err(HipError::new(
+                0,
+                "calib_hessian_routed_f32: offsets hold fewer than experts + 1 entries",
+            ));
+        }
+        self.bind_thread()?;
+        self.ensure_kernel(
+            "calib_reduce",
+            crate::kernels::CALIB_REDUCE_SRC,
+            "calib_hessian_routed_f32",
+        )?;
+        let x_ptr = x.buf.as_ptr();
+        let sel_ptr = sel.buf.as_ptr();
+        let w_ptr = w.map_or(std::ptr::null_mut::<c_void>(), |t| t.buf.as_ptr());
+        let off_ptr = offsets.buf.as_ptr();
+        let a_ptr = unit.map_or(std::ptr::null_mut::<c_void>(), |t| t.buf.as_ptr());
+        let b_ptr = weighted.map_or(std::ptr::null_mut::<c_void>(), |t| t.buf.as_ptr());
+        let k_i = k as i32;
+        let tile = 16u32;
+        let tiles = (k as u32).div_ceil(tile);
+        let mut params: Vec<*mut c_void> = vec![
+            &x_ptr as *const _ as *mut c_void,
+            &sel_ptr as *const _ as *mut c_void,
+            &w_ptr as *const _ as *mut c_void,
+            &off_ptr as *const _ as *mut c_void,
+            &a_ptr as *const _ as *mut c_void,
+            &b_ptr as *const _ as *mut c_void,
+            &k_i as *const _ as *mut c_void,
+        ];
+        self.launch_maybe_blob(
+            "calib_hessian_routed_f32",
+            [tiles, tiles, experts as u32],
+            [tile, tile, 1],
+            0,
+            &mut params,
+            || {
+                let mut blob = hip_bridge::KernargBlob::new();
+                blob.push_ptr(x_ptr);
+                blob.push_ptr(sel_ptr);
+                blob.push_ptr(w_ptr);
+                blob.push_ptr(off_ptr);
+                blob.push_ptr(a_ptr);
+                blob.push_ptr(b_ptr);
+                blob.push_i32(k_i);
+                blob
+            },
+        )
+    }
+
     /// Free a newly allocated ordinary contiguous tensor immediately via HIP
     /// `free`, without returning the buffer to the reusable pool.
     ///

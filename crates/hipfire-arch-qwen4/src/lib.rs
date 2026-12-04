@@ -73,6 +73,8 @@ pub(crate) mod expert_unit_tail_rank;
 pub mod gpu_forward;
 pub mod gpu_forward_lanes;
 pub mod hc8_sidecar;
+/// Routed-expert Hessian capture of the chunk forward (GPTQ requantization input).
+pub mod hessian_capture;
 /// Measured host-to-device link class (narrow-link G2 and chunk defaults).
 pub mod host_link;
 pub mod image;

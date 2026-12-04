@@ -148,3 +148,76 @@ extern "C" __global__ void calib_hessian_outer_weighted_f32(
         H[(long long)i * K + j] += acc;
     }
 }
+
+// Routed (per-expert) batched Hessian accumulation for MoE calibration.
+//
+//   HA[e,i,j] += Σ_{s in [off[e], off[e+1])} x[sel[s], i] · x[sel[s], j]            (unit)
+//   HB[e,i,j] += Σ_{s in [off[e], off[e+1])} w[s] · x[sel[s], i] · x[sel[s], j]     (weighted)
+//
+// One launch covers every expert: grid = (K/16, K/16, E), TILE×TILE block per
+// output tile of one expert. `sel` lists, per routed entry sorted by expert, the
+// row of `x` the entry reads; `off` is the E+1 expert offset table. `w` carries
+// the per-entry weight (the router probability squared for the objective that
+// scales each routed row by p). Either output may be null (skipped); a null `HB`
+// ignores `w`.
+//
+// Only the upper triangle (tile column >= tile row) is computed: the lower
+// triangle of each K×K block is left untouched (zero for a zeroed accumulator)
+// and the host mirrors it when it writes the matrix out. Experts that received no
+// entries exit before touching memory. Accumulation is F32 per launch and the
+// caller sums launches into the F32 destination.
+extern "C" __global__ void calib_hessian_routed_f32(
+    const float* __restrict__ x,
+    const int* __restrict__ sel,
+    const float* __restrict__ w,
+    const int* __restrict__ off,
+    float* __restrict__ HA,
+    float* __restrict__ HB,
+    int K
+) {
+    const int e = blockIdx.z;
+    const int tile_i = blockIdx.y;
+    const int tile_j = blockIdx.x;
+    if (tile_j < tile_i) return; // lower triangle: mirrored on the host
+
+    const int s0 = off[e];
+    const int s1 = off[e + 1];
+    if (s1 <= s0) return;
+
+    __shared__ float As[CALIB_TILE][CALIB_TILE]; // As[t][i] = x[sel[n0+t], i_tile+i]
+    __shared__ float Bs[CALIB_TILE][CALIB_TILE]; // Bs[t][j] = x[sel[n0+t], j_tile+j]
+    __shared__ float Ws[CALIB_TILE];             // Ws[t]    = w[n0+t]
+
+    const int i = tile_i * CALIB_TILE + threadIdx.y;
+    const int j = tile_j * CALIB_TILE + threadIdx.x;
+    const int load_i = tile_i * CALIB_TILE + threadIdx.x;
+    const int load_j = tile_j * CALIB_TILE + threadIdx.x;
+
+    float acc_a = 0.0f;
+    float acc_b = 0.0f;
+    for (int n0 = s0; n0 < s1; n0 += CALIB_TILE) {
+        const int r = n0 + threadIdx.y;
+        const bool live = r < s1;
+        const long long row = live ? (long long)sel[r] * K : 0;
+        As[threadIdx.y][threadIdx.x] = (live && load_i < K) ? x[row + load_i] : 0.0f;
+        Bs[threadIdx.y][threadIdx.x] = (live && load_j < K) ? x[row + load_j] : 0.0f;
+        if (threadIdx.y == 0) {
+            const int rw = n0 + threadIdx.x;
+            Ws[threadIdx.x] = (rw < s1 && w != nullptr) ? w[rw] : 0.0f;
+        }
+        __syncthreads();
+
+        #pragma unroll
+        for (int t = 0; t < CALIB_TILE; t++) {
+            const float prod = As[t][threadIdx.y] * Bs[t][threadIdx.x];
+            acc_a += prod;
+            acc_b += Ws[t] * prod;
+        }
+        __syncthreads();
+    }
+    if (i < K && j < K) {
+        const long long at = (long long)e * K * K + (long long)i * K + j;
+        if (HA != nullptr) HA[at] += acc_a;
+        if (HB != nullptr) HB[at] += acc_b;
+    }
+}

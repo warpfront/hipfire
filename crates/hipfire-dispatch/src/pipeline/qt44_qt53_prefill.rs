@@ -2604,28 +2604,43 @@ pub(crate) fn unscatter(
         return fp8_unscatter(gpu, p, grouped_rows);
     }
     require_geometry(p)?;
+    // A SwiGLU tap (calibration capture) reads the raw rows of the F32 grouped chain; every
+    // other route reports itself instead of silently skipping rows.
+    let tapped = super::moe_capture::swiglu_tap_installed();
+    let unavailable = |route: &'static str| {
+        if tapped {
+            super::moe_capture::swiglu_tap_unavailable(route);
+        }
+    };
     if super::layer_ops::wide_exact_moe_rows(gpu, p.batch_size) {
+        unavailable("exact few-row verify chain");
         return Ok(());
     }
     validate_scratch(gpu, p, true, grouped_rows)?;
     // The slab route has no unscatter: K2 keeps SwiGLU in the gate/up epilogue
     // and rotates in `down`; K1 writes slot-ordered F32 rows.
     if is_slab(p) {
+        unavailable("expert slab");
         return Ok(());
     }
     // Symmetric IU4: SiLU in the gate/up epilogue, rotation + A4 in `down`.
     if sym_iu4(gpu, p, true) {
+        unavailable("symmetric IU4 grouped chain");
         return Ok(());
     }
     // Wide-verify int8 chain: SiLU in the gate/up epilogue, rotation + A8 in `down`.
     if ep_a8_wide(gpu, p, true) {
+        unavailable("wide-verify int8 chain");
         return Ok(());
     }
     // SiLU in the gate/up epilogue, unscatter + rotation in the down stage.
     if gateup_silu(gpu, p) {
+        unavailable("gate/up SiLU epilogue");
         return Ok(());
     }
     if gateup_bf16(gpu, p) {
+        unavailable("BF16 grouped gate/up");
+        // The route's own launch follows; a tap has been told it gets no rows.
         return hip(gpu.moe_gate_up_unscatter_silu_top10_bf16in(
             p.y_gate_up_grouped,
             p.sorted_slot_index,
@@ -2634,6 +2649,26 @@ pub(crate) fn unscatter(
             grouped_rows,
             p.recipe.bf16_round_trip(),
         ));
+    }
+    if tapped {
+        // The grouped gate/up rows are raw F32 logits here: one extra read-only unscatter
+        // of them (the rotation-free twin of the launch below) hands the observer the
+        // down input before its FWHT; the call's own launches follow unchanged.
+        super::moe_capture::swiglu_tap_expose(
+            gpu,
+            p.batch_size * p.k_top,
+            p.mi,
+            |gpu, destination| {
+                hip(gpu.moe_gate_up_unscatter_silu_top10(
+                    p.y_gate_up_grouped,
+                    p.sorted_slot_index,
+                    destination,
+                    p.mi,
+                    grouped_rows,
+                    p.recipe.bf16_round_trip(),
+                ))
+            },
+        )?;
     }
     if unscatter_rotates(gpu, p) {
         // The shared expert's activation rides in the same launch; its stage

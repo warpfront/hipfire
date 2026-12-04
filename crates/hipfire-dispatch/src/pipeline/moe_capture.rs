@@ -51,7 +51,7 @@
 
 use crate::types::DispatchError;
 use rdna_compute::{Gpu, GpuTensor};
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::fs::{File, OpenOptions};
 use std::io::Write;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -296,6 +296,95 @@ pub fn act_capture(
     Ok(())
 }
 
+/// Observer of the raw routed SwiGLU activation of a sealed prefill MoE call, the
+/// down projection's input before its FWHT rotation: `silu(gate) * up` per routed slot,
+/// in slot order (row `token * top_k + rank`), F32, with the recipe's BF16 round trips.
+///
+/// Unlike the `HIPFIRE_MOE_*` file hooks above this is a typed in-process observer
+/// installed with [`install_swiglu_tap`] (nothing is read from the environment) and it
+/// never changes the call's own launches: the seam runs one extra read-only unscatter
+/// of the grouped gate/up rows into the tap's destination. Only the sealed
+/// grouped route whose grouped gate/up rows are raw F32 gate/up logits exposes it
+/// (the incumbent F32 chain); a route that fuses SwiGLU into its epilogue, runs the
+/// symmetric IU4 / slab / BF16 producers, or the exact few-row chain reports itself
+/// through [`SwigluTap::unavailable`] instead.
+pub trait SwigluTap {
+    /// Whether the MoE call about to run wants its rows (a tap observing a layer
+    /// subset answers per call; an unarmed call is neither filled nor reported).
+    fn armed(&self) -> bool;
+    /// A device buffer of at least `elements` F32 the seam fills with the rows.
+    fn destination(&mut self, gpu: &mut Gpu, elements: usize) -> Result<GpuTensor, DispatchError>;
+    /// The seam filled the first `slots * mi` F32 of the destination.
+    fn filled(&mut self, gpu: &mut Gpu, slots: usize, mi: usize) -> Result<(), DispatchError>;
+    /// This call's route does not expose raw SwiGLU rows (`route` names it).
+    fn unavailable(&mut self, route: &'static str);
+}
+
+thread_local! {
+    static SWIGLU_TAP: RefCell<Option<Box<dyn SwigluTap>>> = const { RefCell::new(None) };
+}
+
+/// Removes the thread's SwiGLU tap when dropped.
+#[must_use = "the tap is removed when the guard drops"]
+pub struct SwigluTapGuard {
+    _private: (),
+}
+
+impl Drop for SwigluTapGuard {
+    fn drop(&mut self) {
+        SWIGLU_TAP.with(|slot| slot.borrow_mut().take());
+    }
+}
+
+/// Install `tap` for the sealed prefill MoE calls this thread runs until the returned
+/// guard drops. Refuses a second installation.
+pub fn install_swiglu_tap(tap: Box<dyn SwigluTap>) -> Result<SwigluTapGuard, DispatchError> {
+    SWIGLU_TAP.with(|slot| {
+        let mut slot = slot.borrow_mut();
+        if slot.is_some() {
+            return Err(err("a SwiGLU tap is already installed on this thread"));
+        }
+        *slot = Some(tap);
+        Ok(SwigluTapGuard { _private: () })
+    })
+}
+
+/// True while this thread has a SwiGLU tap installed (one thread-local read).
+pub fn swiglu_tap_installed() -> bool {
+    SWIGLU_TAP.with(|slot| slot.borrow().is_some())
+}
+
+/// Run the exposure seam of the installed tap: fill its destination through `fill`
+/// (given the destination) and tell it. No-op without a tap.
+pub fn swiglu_tap_expose(
+    gpu: &mut Gpu,
+    slots: usize,
+    mi: usize,
+    fill: impl FnOnce(&mut Gpu, &GpuTensor) -> Result<(), DispatchError>,
+) -> Result<(), DispatchError> {
+    SWIGLU_TAP.with(|slot| {
+        let mut slot = slot.borrow_mut();
+        let Some(tap) = slot.as_mut().filter(|tap| tap.armed()) else {
+            return Ok(());
+        };
+        let elements = slots
+            .checked_mul(mi)
+            .ok_or_else(|| err("SwiGLU tap extent overflows"))?;
+        let destination = tap.destination(gpu, elements)?;
+        fill(gpu, &destination)?;
+        tap.filled(gpu, slots, mi)
+    })
+}
+
+/// Tell the installed tap that this call's route does not expose raw SwiGLU rows.
+pub fn swiglu_tap_unavailable(route: &'static str) {
+    SWIGLU_TAP.with(|slot| {
+        if let Some(tap) = slot.borrow_mut().as_mut().filter(|tap| tap.armed()) {
+            tap.unavailable(route);
+        }
+    });
+}
+
 /// Report (once per process, not per call) that the sealed prefill route of
 /// this call keeps its producer input out of the F32 basis buffers, so
 /// `site` is not captured. No-op unless `HIPFIRE_MOE_ACT_CAPTURE` is set.
@@ -408,5 +497,70 @@ mod tests {
         drop(slot);
         assert_eq!(std::fs::read(&path).unwrap().len(), 90);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    struct Recorder {
+        armed: bool,
+        log: std::rc::Rc<RefCell<Vec<&'static str>>>,
+    }
+
+    impl SwigluTap for Recorder {
+        fn armed(&self) -> bool {
+            self.armed
+        }
+        fn destination(
+            &mut self,
+            _gpu: &mut Gpu,
+            _elements: usize,
+        ) -> Result<GpuTensor, DispatchError> {
+            unreachable!("a host-only test never reaches the exposure launch")
+        }
+        fn filled(
+            &mut self,
+            _gpu: &mut Gpu,
+            _slots: usize,
+            _mi: usize,
+        ) -> Result<(), DispatchError> {
+            Ok(())
+        }
+        fn unavailable(&mut self, route: &'static str) {
+            self.log.borrow_mut().push(route);
+        }
+    }
+
+    #[test]
+    fn swiglu_tap_installs_once_per_thread_and_removes_on_drop() {
+        let log = std::rc::Rc::new(RefCell::new(Vec::new()));
+        assert!(!swiglu_tap_installed());
+        let guard = install_swiglu_tap(Box::new(Recorder {
+            armed: true,
+            log: log.clone(),
+        }))
+        .unwrap();
+        assert!(swiglu_tap_installed());
+        assert!(install_swiglu_tap(Box::new(Recorder {
+            armed: true,
+            log: log.clone(),
+        }))
+        .is_err());
+        swiglu_tap_unavailable("expert slab");
+        assert_eq!(*log.borrow(), ["expert slab"]);
+        drop(guard);
+        assert!(!swiglu_tap_installed());
+        // No tap: reporting is a no-op.
+        swiglu_tap_unavailable("expert slab");
+        assert_eq!(log.borrow().len(), 1);
+    }
+
+    #[test]
+    fn an_unarmed_swiglu_tap_hears_nothing() {
+        let log = std::rc::Rc::new(RefCell::new(Vec::new()));
+        let _guard = install_swiglu_tap(Box::new(Recorder {
+            armed: false,
+            log: log.clone(),
+        }))
+        .unwrap();
+        swiglu_tap_unavailable("symmetric IU4 grouped chain");
+        assert!(log.borrow().is_empty());
     }
 }

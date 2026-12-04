@@ -11421,6 +11421,9 @@ pub struct Qwen4GpuForward {
     /// DFlash2 target-feature capture of the forwards that run while it is
     /// set; `None` everywhere else (see [`Qwen4LayerCapture`]).
     pub(crate) layer_capture: Option<Qwen4LayerCapture>,
+    /// Routed-expert Hessian capture of the forwards that run while it is set
+    /// ([`crate::hessian_capture`]); `None` everywhere else.
+    pub(crate) hessian: Option<crate::hessian_capture::HessianCapture>,
     /// `HIPFIRE_QWEN4_CUT_LAYERS`, read once at construction: when set, the
     /// program runs as separate interpreter runs split at these layers (eager
     /// only; no retained replay).
@@ -13908,6 +13911,7 @@ impl Qwen4GpuForward {
             trunk_a4,
             qsa_tap: None,
             layer_capture: None,
+            hessian: None,
             lane_scope: false,
             lane_tile_note: None,
             wave_route: None,
@@ -18160,6 +18164,9 @@ impl Qwen4GpuForward {
         // `HIPFIRE_CHUNK_DUMP_DIR` (developer diagnostic; off by default).
         let chunk_dump = crate::chunk_dump::config().filter(|_| route_n > 1);
         let mut dump_ends: Vec<(usize, usize, bool)> = Vec::new();
+        // Layer index of each `Step::Moe` of this program, kept only while the routed-expert
+        // Hessian capture is attached (`crate::hessian_capture`).
+        let mut hessian_layers: Vec<usize> = Vec::new();
         // `HIPFIRE_QWEN4_CUT_LAYERS`: step index at which each listed layer starts.
         let cut_layers = self.cut_layers;
         let mut cut_steps = [0usize; MAX_CUT_LAYERS];
@@ -18350,6 +18357,9 @@ impl Qwen4GpuForward {
                             &parity[qwen4_ep_buffer_index(layer_index, config.num_hidden_layers)]
                         }),
                     )?;
+                    if self.hessian.is_some() {
+                        hessian_layers.push(layer_index);
+                    }
                 }
                 Qwen4FfnBinding::Dense(dense) => {
                     steps.push(layer_env.dense_step(dense));
@@ -18752,6 +18762,7 @@ impl Qwen4GpuForward {
                 && !mesh_run
                 && self.cut_layers.is_none()
                 && self.layer_capture.is_none()
+                && self.hessian.is_none()
                 && !hipfire_dispatch::pipeline::qsa_projection_hook_installed()
                 // A BorrowPrefill tile (a one-row prompt tail continuing a
                 // dirty epoch included) never replays or records a decode
@@ -18936,6 +18947,40 @@ impl Qwen4GpuForward {
                 // Parity harness only: a QSA projection hook counts slots from
                 // each forward's first QSA step (no-op with no hook installed).
                 hipfire_dispatch::pipeline::reset_qsa_projection_slot();
+                // Routed-expert Hessian capture (`crate::hessian_capture`): the observer of the
+                // sealed MoE's raw SwiGLU rows stays installed for this forward, and the MoE
+                // steps of the selected layers accumulate right after they run.
+                let _hessian_tap = match self.hessian.as_ref() {
+                    Some(capture) => {
+                        if self.layer_capture.is_some() {
+                            return Err(invalid(
+                                "the Hessian capture cannot run with the DFlash2 layer capture",
+                            ));
+                        }
+                        Some(capture.install_tap().map_err(|error| {
+                            invalid(format!("Hessian capture: {error}"))
+                        })?)
+                    }
+                    None => None,
+                };
+                let mut hess_hooks = match self.hessian.as_ref() {
+                    Some(capture) => Some(crate::hessian_capture::HessianHooks {
+                        capture: capture.clone(),
+                        layers: hessian_layers.clone(),
+                        ordinal: 0,
+                        rows: n,
+                        hc_mixed: self.scratch.hc_mixed.sub_offset(0, n * config.hidden_size),
+                        topk_indices: self
+                            .scratch
+                            .moe_topk_indices
+                            .sub_offset(0, n * config.num_experts_per_tok),
+                        topk_weights: self
+                            .scratch
+                            .moe_topk_weights
+                            .sub_offset(0, n * config.num_experts_per_tok),
+                    }),
+                    None => None,
+                };
                 let mut capture_hooks =
                     self.layer_capture.as_ref().map(|capture| LayerCaptureHooks {
                         targets: capture_at
@@ -18955,11 +19000,14 @@ impl Qwen4GpuForward {
                         bf16: bf16_state,
                     });
                 let mut execute = |gpu: &mut Gpu, steps: &[Step<'_>]| {
-                    match capture_hooks.as_mut() {
-                        Some(hooks) => {
+                    match (capture_hooks.as_mut(), hess_hooks.as_mut()) {
+                        (Some(hooks), _) => {
                             execute_validated_steps_with_moe_hooks(gpu, &ctx, steps, hooks)
                         }
-                        None => execute_validated_steps(gpu, &ctx, steps),
+                        (None, Some(hooks)) => {
+                            execute_validated_steps_with_moe_hooks(gpu, &ctx, steps, hooks)
+                        }
+                        (None, None) => execute_validated_steps(gpu, &ctx, steps),
                     }
                     .map_err(|error| {
                         Qwen4GpuForwardError::Dispatch(format!(
@@ -19029,7 +19077,12 @@ impl Qwen4GpuForward {
                         error: None,
                         capture: capture_hooks
                             .as_mut()
-                            .map(|hooks| hooks as &mut dyn MoeStepHooks),
+                            .map(|hooks| hooks as &mut dyn MoeStepHooks)
+                            .or_else(|| {
+                                hess_hooks
+                                    .as_mut()
+                                    .map(|hooks| hooks as &mut dyn MoeStepHooks)
+                            }),
                     };
                     let mut run = |gpu: &mut Gpu, steps: &[Step<'_>]| {
                         execute_validated_steps_with_moe_hooks(gpu, &ctx, steps, &mut hooks)

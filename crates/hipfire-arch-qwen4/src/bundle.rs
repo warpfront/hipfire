@@ -2512,6 +2512,35 @@ impl Qwen4Bundle {
         Ok(())
     }
 
+    /// Build a routed-expert Hessian capture sized for this bundle's MoE geometry and
+    /// forward chunk ([`crate::hessian_capture`]). It observes nothing until
+    /// [`Self::set_hessian_capture`] attaches it.
+    pub fn new_hessian_capture(
+        &self,
+        cfg: crate::hessian_capture::HessianCaptureConfig,
+    ) -> Result<crate::hessian_capture::HessianCapture, BundleError> {
+        let forward = self.execution.as_ref().ok_or_else(|| {
+            BundleError::Forward("Qwen4 forward resources are not attached".to_string())
+        })?;
+        let geometry =
+            crate::hessian_capture::HessianGeometry::new(&self.config, forward.scratch.max_chunk);
+        crate::hessian_capture::HessianCapture::new(cfg, geometry).map_err(BundleError::Forward)
+    }
+
+    /// Attach (or clear) the routed-expert Hessian capture on the forward: every
+    /// chunk forward that runs while it is attached feeds the capture's open pass.
+    /// A forward with a capture never records or replays a retained body.
+    pub fn set_hessian_capture(
+        &mut self,
+        capture: Option<crate::hessian_capture::HessianCapture>,
+    ) -> Result<(), BundleError> {
+        let forward = self.execution.as_mut().ok_or_else(|| {
+            BundleError::Forward("Qwen4 forward resources are not attached".to_string())
+        })?;
+        forward.hessian = capture;
+        Ok(())
+    }
+
     /// Install (or clear) the QSA parity observer on the attached forward.
     #[cfg(feature = "reference-parity")]
     pub fn set_qsa_tap(
