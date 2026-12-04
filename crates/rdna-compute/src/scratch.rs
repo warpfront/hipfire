@@ -1818,9 +1818,10 @@ pub fn qwen4_dense_gdn_admits(arch: &str, format: crate::tensor_ops::GdnStateFor
 }
 
 /// Head geometries `(key heads, value heads)` the dense GDN scan kernels (`fn_gdn_dense`; 128-wide
-/// heads, K = 4 convolution) are compiled for: the Flash-Next geometry and the rank-local geometry
-/// of the TP2 trunk shard (`HIPFIRE_QWEN4_EP_TRUNK_SHARD`: half the heads of each).
-pub const QWEN4_DENSE_GDN_GEOMETRIES: [(usize, usize); 2] = [(16, 48), (8, 24)];
+/// heads, K = 4 convolution) are compiled for: the Flash-Next geometry, the rank-local geometry
+/// of the TP2 trunk shard (`HIPFIRE_QWEN4_EP_TRUNK_SHARD`: half the heads of each) and the Qwen4
+/// 35B-A3B geometry (two value heads per key head).
+pub const QWEN4_DENSE_GDN_GEOMETRIES: [(usize, usize); 3] = [(16, 48), (8, 24), (16, 32)];
 
 /// Whether the dense GDN scan kernels take this head geometry: one of
 /// [`QWEN4_DENSE_GDN_GEOMETRIES`], 128-wide key and value heads, and the matching q | k | v
@@ -4967,20 +4968,27 @@ mod prefill_workspace_tests {
     }
 
     /// The dense GDN scan's head geometry: the Flash-Next 16 / 48 pin of the incumbent route
-    /// (10240-wide) is unchanged, the TP2 trunk shard's rank-local 8 / 24 (5120-wide) is
-    /// admitted, everything else (other head counts, the 8 / 48 and 16 / 24 mixes, a head
-    /// width other than 128, a mismatched q | k | v width) keeps the incumbent recurrence.
+    /// (10240-wide) is unchanged, the TP2 trunk shard's rank-local 8 / 24 (5120-wide) and the
+    /// Qwen4 35B-A3B 16 / 32 (8192-wide) are admitted, everything else (other head counts, the
+    /// 8 / 48, 16 / 24 and 8 / 16 mixes, a head width other than 128, a mismatched q | k | v
+    /// width) keeps the incumbent recurrence.
     #[test]
-    fn dense_gdn_geometry_pins_flash_next_and_admits_the_rank_local_shard() {
+    fn dense_gdn_geometry_pins_flash_next_and_admits_the_shard_and_35b_shapes() {
         assert!(qwen4_dense_gdn_geometry_admits(16, 48, 128, 128, 10240));
         assert!(qwen4_dense_gdn_geometry_admits(8, 24, 128, 128, 5120));
+        assert!(qwen4_dense_gdn_geometry_admits(16, 32, 128, 128, 8192));
         for (kh, vh, kd, vd, qkv) in [
             (16, 48, 128, 128, 5120),
+            (16, 48, 128, 128, 8192),
             (8, 24, 128, 128, 10240),
+            (16, 32, 128, 128, 10240),
+            (16, 32, 128, 128, 5120),
             (8, 48, 128, 128, 8192),
             (16, 24, 128, 128, 7168),
+            (8, 16, 128, 128, 4096),
             (4, 12, 128, 128, 2560),
-            (16, 32, 128, 128, 8192),
+            (16, 32, 64, 128, 8192),
+            (16, 32, 128, 64, 8192),
             (16, 48, 64, 128, 10240),
             (16, 48, 128, 64, 10240),
             (0, 0, 128, 128, 0),
@@ -4990,9 +4998,10 @@ mod prefill_workspace_tests {
                 "{kh}/{vh} {kd}x{vd} qkv {qkv}"
             );
         }
-        // Every admitted geometry fits the 48-head upper bound the census charges.
+        // Every admitted geometry fits the 48-head upper bound the census charges (the A scratch
+        // row stride and the zero-entry EF plane scale with the value-head count).
         for (kh, vh) in QWEN4_DENSE_GDN_GEOMETRIES {
-            assert!(vh <= 48 && vh % kh == 0 && vh / kh == 3, "{kh}/{vh}");
+            assert!(vh <= 48 && vh % kh == 0, "{kh}/{vh}");
         }
     }
 

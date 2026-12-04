@@ -9,8 +9,9 @@
 //! (`mq_rotate_x_i8_gfx12`), and the out-projection GEMM on them must therefore
 //! produce the same bytes.
 //!
-//! The same checks run for both value-head counts the kernel is compiled for: the 48 heads
-//! of Flash-Next (K = 6144, 24 head pairs per row, `fn_gdn_dense_gate_i8`) and the 24 heads of
+//! The same checks run for every value-head count the kernel is compiled for: the 48 heads
+//! of Flash-Next (K = 6144, 24 head pairs per row, `fn_gdn_dense_gate_i8`), the 32 heads of the
+//! Qwen4 35B-A3B (K = 4096, 16 pairs, `fn_gdn_dense_gate_i8_p16`) and the 24 heads of
 //! the TP2 trunk shard's rank-local geometry (K = 3072, 12 pairs, `fn_gdn_dense_gate_i8_p12`).
 //!
 //! Every output byte of the whole `[K/128][rows]` block array is compared, for
@@ -38,8 +39,9 @@ use rdna_compute::tensor_ops::GatedDeltaGateBatched;
 use rdna_compute::{DType, Gpu, GpuTensor};
 use std::ffi::c_void;
 
-/// Value-head counts under test: Flash-Next's 48 and the TP2 trunk shard's rank-local 24.
-const HEAD_COUNTS: [usize; 2] = [48, 24];
+/// Value-head counts under test: Flash-Next's 48, the Qwen4 35B-A3B's 32 and the TP2 trunk
+/// shard's rank-local 24.
+const HEAD_COUNTS: [usize; 3] = [48, 32, 24];
 const DIM: usize = 128;
 const BLOCK_BYTES: usize = 136;
 const GROUP_BYTES: usize = 200;
@@ -220,6 +222,7 @@ impl Operands {
     fn entry(&self) -> &'static str {
         match self.heads {
             48 => "fn_gdn_dense_gate_i8",
+            32 => "fn_gdn_dense_gate_i8_p16",
             24 => "fn_gdn_dense_gate_i8_p12",
             heads => panic!("no gate_i8 entry for {heads} value heads"),
         }

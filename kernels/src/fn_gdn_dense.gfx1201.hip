@@ -53,7 +53,8 @@ static __device__ __forceinline__ unsigned short f16bits(float x) {
 // q head, k head and v head, then the gate-params block and the EF-zero block. The 16 / 48
 // instantiation is the original Flash-Next geometry (10240 channels, grid x = 82) every
 // pre-shard entry is compiled for; 8 / 24 is the rank-local geometry of the TP2 trunk shard
-// (conv channels 5120, grid x = 42).
+// (conv channels 5120, grid x = 42); 16 / 32 is the Qwen4 35B-A3B geometry (conv channels 8192,
+// grid x = 66).
 template <int KH, int VH>
 struct FnGdGeom {
     static constexpr int kQk = KH * 128;
@@ -540,6 +541,10 @@ FNGD_PRODUCER_V2_ENTRY(fn_gdn_dense_producer_v2_bf16, true)
 // body and arguments as the 16 / 48 entries above; the host launches grid x = 42 for it.
 FNGD_PRODUCER_V2_ENTRY_G(fn_gdn_dense_producer_v2_f32_k8v24, false, 8, 24)
 FNGD_PRODUCER_V2_ENTRY_G(fn_gdn_dense_producer_v2_bf16_k8v24, true, 8, 24)
+// Qwen4 35B-A3B: 16 key / 32 value heads (2 value heads per key head, 8192 conv channels). The
+// same body and arguments again; the host launches grid x = 2 * 16 + 32 + 2 = 66 for it.
+FNGD_PRODUCER_V2_ENTRY_G(fn_gdn_dense_producer_v2_f32_k16v32, false, 16, 32)
+FNGD_PRODUCER_V2_ENTRY_G(fn_gdn_dense_producer_v2_bf16_k16v32, true, 16, 32)
 
 // The gated RMSNorm scale of one 128-wide head from its F32 values in LDS: the
 // serial sum of squares in channel order (every lane reads the same values and
@@ -720,6 +725,8 @@ static __device__ __forceinline__ void fn_gdn_dense_gate_i8_body(
 FNGD_GATE_I8_ENTRY(fn_gdn_dense_gate_i8, 24)
 // TP2 trunk shard: 24 value heads = 12 head pairs per row (out projection K = 3072).
 FNGD_GATE_I8_ENTRY(fn_gdn_dense_gate_i8_p12, 12)
+// Qwen4 35B-A3B: 32 value heads = 16 head pairs per row (out projection K = 4096).
+FNGD_GATE_I8_ENTRY(fn_gdn_dense_gate_i8_p16, 16)
 
 // ---------------------------------------------------------------------------
 // Canonical Scan64 stream glue (CHUNK-CANONICAL-DESIGN §3.3): the Qwen4 live

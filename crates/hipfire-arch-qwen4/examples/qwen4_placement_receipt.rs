@@ -318,17 +318,18 @@ struct Fixture<'a> {
 }
 
 /// Whether the dense GDN scan's scratch is charged for `gdn` on `arch`: exact gfx1201, a Q8 or
-/// Q8Ef state (`qwen4_dense_gdn_admits`) and the pinned 16-key/48-value-head, 128-dim,
-/// 10240-wide geometry, the product loader's own condition.
+/// Q8Ef state (`qwen4_dense_gdn_admits`) and an admitted head geometry
+/// (`qwen4_dense_gdn_geometry_admits`), the product loader's own condition.
 fn dense_gdn_applies(arch: &str, gdn: GdnStateFormat, config: &Qwen4Config) -> bool {
     rdna_compute::scratch::qwen4_dense_gdn_admits(arch, gdn)
-        && config.linear_num_key_heads == 16
-        && config.linear_num_value_heads == 48
-        && config.linear_key_head_dim == 128
-        && config.linear_value_head_dim == 128
-        && 2 * config.linear_num_key_heads * config.linear_key_head_dim
-            + config.linear_num_value_heads * config.linear_value_head_dim
-            == 10240
+        && rdna_compute::scratch::qwen4_dense_gdn_geometry_admits(
+            config.linear_num_key_heads,
+            config.linear_num_value_heads,
+            config.linear_key_head_dim,
+            config.linear_value_head_dim,
+            2 * config.linear_num_key_heads * config.linear_key_head_dim
+                + config.linear_num_value_heads * config.linear_value_head_dim,
+        )
 }
 
 /// The `auto` reserve the product loader sizes for one rank on a discrete single device with
