@@ -457,7 +457,14 @@ impl Job<'_> {
             prompt.len(),
             request.max_tokens,
             *max_seq,
-            crate::common::fit_max_tokens,
+            |n, used, cap| {
+                if route == GenerationRoute::Qwen4Spec {
+                    // The Qwen handler already fitted the final prompt.
+                    n
+                } else {
+                    crate::common::fit_max_tokens(n, used, cap)
+                }
+            },
         ) {
             Ok(budget) => budget,
             Err(message) => {

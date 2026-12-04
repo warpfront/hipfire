@@ -539,19 +539,24 @@ impl Driver {
             refuse(sched, stdout, &message, "validation");
             return Ok(());
         }
+        // A running speculative request holds the load's drafter.
+        let drafter = m.speculator.as_deref().or(self.core.drafter());
+        let qwen_inputs = (route == GenerationRoute::Qwen4Ar && drafter.is_some())
+            .then(|| crate::batch::batch_route_inputs(&req.original_msg, m, drafter));
+        let request_route = qwen_inputs.as_ref().map_or(route, select_generation_route);
         let fit = req
             .original_msg
             .get("max_tokens_fit")
             .and_then(|v| v.as_bool())
             == Some(true);
-        let budget = match admit_budget(prompt.len(), req.max_tokens, m.max_seq, |n, p, s| {
-            // Gemma 4 clamps to the context left (intended diff: 2 tokens short of legacy at the cap).
-            if route == GenerationRoute::Gemma4Ar {
-                n.min(s.saturating_sub(p))
-            } else {
-                fit_max_tokens_if(fit, n, p, s)
-            }
-        }) {
+        let budget = match admit_lane_budget(
+            request_route,
+            fit,
+            prompt.len(),
+            req.max_tokens,
+            m.max_seq,
+            m.physical_cap,
+        ) {
             Ok(budget) => budget,
             Err(message) => {
                 let class = if req.max_tokens == 0 {
@@ -632,16 +637,15 @@ impl Driver {
         let stops = matches!(&wire, Wire::ChatMl { stop, .. } if !stop.is_empty());
         let spec = speculative(
             m,
-            route,
-            &req,
+            request_route,
+            qwen_inputs.as_ref(),
             &sampler,
             seed,
             prompt.len(),
             budget,
             stops,
             &self.gpu_arch,
-            // A running speculative request holds the load's drafter.
-            m.speculator.as_deref().or(self.core.drafter()),
+            drafter,
         );
         let (spec, declined) = match spec {
             Ok(spec) => (Some(spec), None),
@@ -939,6 +943,28 @@ fn lanes_of(m: &mut LoadedModel) -> Option<&mut dyn MeshLanes> {
         .and_then(|family| family.mesh_lanes())
 }
 
+fn admit_lane_budget(
+    route: GenerationRoute,
+    fit: bool,
+    prompt_len: usize,
+    max_tokens: usize,
+    max_seq: usize,
+    physical_cap: usize,
+) -> Result<usize, String> {
+    admit_budget(
+        prompt_len,
+        max_tokens,
+        max_seq,
+        |n, used, cap| match route {
+            // Gemma 4 emits two fewer tokens than legacy at the cap.
+            GenerationRoute::Gemma4Ar => n.min(cap.saturating_sub(used)),
+            // The singleton fits on the prompt alone; admission still checks the trailer.
+            GenerationRoute::Qwen4Spec => fit_max_tokens_if(fit, n, prompt_len, physical_cap),
+            _ => fit_max_tokens_if(fit, n, used, cap),
+        },
+    )
+}
+
 /// The speculative route a batched request takes on this load, as its
 /// singleton would: native Qwen4 MTP or DFlash2 (the route selector picks
 /// `Qwen4Spec`), or Gemma 4 EAGLE (the opt-in, one window past the budget
@@ -947,7 +973,7 @@ fn lanes_of(m: &mut LoadedModel) -> Option<&mut dyn MeshLanes> {
 fn speculative(
     m: &LoadedModel,
     route: GenerationRoute,
-    req: &BatchPendingRequest,
+    qwen_inputs: Option<&GenerationRouteInputs>,
     sampler: &SamplerConfig,
     seed: u32,
     prompt_len: usize,
@@ -976,8 +1002,7 @@ fn speculative(
             stamp: crate::dense::gemma4_eagle_engine_done,
         });
     }
-    let inputs = crate::batch::batch_route_inputs(&req.original_msg, m, Some(drafter));
-    match select_generation_route(&inputs) {
+    match route {
         GenerationRoute::Qwen4Spec => {
             // Engine lanes stage on one card. Only Raon penalizes generated tokens alone.
             let config = crate::qwen::qwen_spec_config(
@@ -1006,7 +1031,7 @@ fn speculative(
                 stamp: crate::qwen::qwen_spec_engine_done,
             })
         }
-        other => Err(Some(qwen4_spec_declines(&inputs).map_or_else(
+        other => Err(Some(qwen_inputs.and_then(qwen4_spec_declines).map_or_else(
             || format!("route {} does not verify drafts", other.name()),
             str::to_string,
         ))),
@@ -2154,6 +2179,25 @@ impl Batch for Ctx<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn qwen_spec_lane_budget_at_the_fit_margin() {
+        let admit = |prompt_len, ceiling, fit| {
+            admit_lane_budget(
+                GenerationRoute::Qwen4Spec,
+                fit,
+                prompt_len,
+                ceiling,
+                512,
+                512,
+            )
+        };
+        assert_eq!(admit(447, 4096, true), Ok(1));
+        assert_eq!(admit(446, 4096, true), Ok(2));
+        assert_eq!(admit(447, 1, false), Ok(1));
+        assert!(admit(447, 4096, false).is_err());
+        assert!(admit(511, 1, false).is_err());
+    }
 
     struct RetryAtTerminal<'a> {
         key: &'a AttemptKey,
