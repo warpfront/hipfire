@@ -824,6 +824,7 @@ pub(crate) fn write_dev_tiny_artifact(
             external_ple_bytes: plan.external_ple_bytes,
             predicted_output_bytes: prepared.predicted,
             scratch_high_water_bytes,
+            expert_codes: None,
         },
         packed_entries,
         bf16_entries,

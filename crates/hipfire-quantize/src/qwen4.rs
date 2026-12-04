@@ -34,9 +34,14 @@ use serde_json::{json, Map, Value};
 
 use crate::quant_e8::quantize_mfp4g32_e8_soa_2d;
 use crate::quant_fwht::{
-    gen_fwht_signs, quantize_mq4g128v2, quantize_mq4g256v2, quantize_mq6g256v2,
+    gen_fwht_signs, quantize_mq4g128v2, quantize_mq4g128v2_symmetric, quantize_mq4g256v2,
+    quantize_mq4g256v2_symmetric, quantize_mq6g256v2,
 };
 use crate::quant_q4::quantize_q8f16;
+use crate::qwen4_expert_codes::{
+    trunk_expert_layer, ExpertCodeSet, ExpertMatrix, RecordStatus,
+    CALIBRATION as EXPERT_CALIBRATION, METADATA_KEY as EXPERT_CALIBRATION_KEY,
+};
 
 #[cfg(feature = "qwen4-dev-profiles")]
 mod dev_tiny;
@@ -240,6 +245,9 @@ pub(crate) struct Qwen4Options<'a> {
     pub(crate) output: &'a Path,
     pub(crate) row_chunk: usize,
     pub(crate) mode: Qwen4Mode,
+    /// `--qwen4-expert-codes`: solved routed-expert records to pack instead of
+    /// encoding the experts from the BF16 source.
+    pub(crate) expert_codes: Option<&'a Path>,
 }
 
 impl<'a> Qwen4Options<'a> {
@@ -249,6 +257,7 @@ impl<'a> Qwen4Options<'a> {
             output,
             row_chunk: DEFAULT_ROW_CHUNK,
             mode: Qwen4Mode::Production,
+            expert_codes: None,
         }
     }
 
@@ -259,6 +268,7 @@ impl<'a> Qwen4Options<'a> {
             output,
             row_chunk: 2,
             mode: Qwen4Mode::CompactFixture,
+            expert_codes: None,
         }
     }
 }
@@ -273,6 +283,26 @@ pub(crate) struct Qwen4Summary {
     pub(crate) external_ple_bytes: u64,
     pub(crate) predicted_output_bytes: u64,
     pub(crate) scratch_high_water_bytes: u64,
+    /// `Some` when the experts were written from `--qwen4-expert-codes`.
+    pub(crate) expert_codes: Option<ExpertCodesSummary>,
+}
+
+/// Routed-expert matrices (one gate/up and one down per expert) by origin under
+/// `--qwen4-expert-codes`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct ExpertCodesSummary {
+    /// Packed from a calibrated (`measured`) record.
+    pub(crate) measured_matrices: usize,
+    /// Packed from a record the solver itself left at symmetric RTN.
+    pub(crate) rtn_fallback_matrices: usize,
+    /// No record: encoded here by the symmetric RTN encoder.
+    pub(crate) no_record_matrices: usize,
+}
+
+impl ExpertCodesSummary {
+    pub(crate) fn from_records(&self) -> usize {
+        self.measured_matrices + self.rtn_fallback_matrices
+    }
 }
 
 #[derive(Debug)]
@@ -329,16 +359,18 @@ impl std::error::Error for Qwen4Error {}
 /// CLI-facing producer entry point.  The existing quantizer routes do not call
 /// this function unless `--qwen4-flash-next` is explicitly selected.
 pub(crate) fn run_cli(input: &Path, output: &Path) -> Result<Qwen4Summary, Qwen4Error> {
-    run_cli_with_mode(input, output, Qwen4Mode::Production)
+    run_cli_with_mode(input, output, Qwen4Mode::Production, None)
 }
 
 pub(crate) fn run_cli_with_mode(
     input: &Path,
     output: &Path,
     mode: Qwen4Mode,
+    expert_codes: Option<&Path>,
 ) -> Result<Qwen4Summary, Qwen4Error> {
     let mut options = Qwen4Options::new(input, output);
     options.mode = mode;
+    options.expert_codes = expert_codes;
     write_qwen4_artifact(&options)
 }
 
@@ -356,6 +388,7 @@ pub(crate) fn write_qwen4_artifact(options: &Qwen4Options<'_>) -> Result<Qwen4Su
             options.output.display()
         )));
     }
+    let expert_codes = open_expert_codes(options.expert_codes)?;
     let source = source_paths(options.input)?;
     let config_value = load_optional_config(&source)?.ok_or_else(|| {
         Qwen4Error::Invalid("Qwen4 input is missing required config.json".to_string())
@@ -392,6 +425,8 @@ pub(crate) fn write_qwen4_artifact(options: &Qwen4Options<'_>) -> Result<Qwen4Su
     })?;
     admission.validate_output(plan.entries.len())?;
     let metadata_json = build_metadata(Some(&config_value), &plan, ple_metadata, Some(&tokenizer))?;
+    let (metadata_json, mut calibration) =
+        plan_expert_calibration(expert_codes.as_ref(), &plan.entries, metadata_json)?;
     if plan.entries.len() > u32::MAX as usize {
         return Err(Qwen4Error::Invalid(format!(
             "Qwen4 artifact has too many entries: {}",
@@ -424,13 +459,14 @@ pub(crate) fn write_qwen4_artifact(options: &Qwen4Options<'_>) -> Result<Qwen4Su
         &metadata_json,
         &stream_entries,
         |index, writer| {
-            stream_entry(
+            stream_entry_with(
                 &plan.entries[index],
                 options.row_chunk,
                 &signs1_256,
                 &signs2_256,
                 &signs1_128,
                 &signs2_128,
+                calibration.as_mut(),
                 &mut scratch,
                 writer,
             )
@@ -444,6 +480,13 @@ pub(crate) fn write_qwen4_artifact(options: &Qwen4Options<'_>) -> Result<Qwen4Su
             error,
         ));
     }
+    let expert_codes_summary = match calibration.map(ExpertCalibration::finish).transpose() {
+        Ok(summary) => summary,
+        Err(error) => {
+            let _ = fs::remove_file(&temporary);
+            return Err(error);
+        }
+    };
     if let Err(error) = sync_file(&temporary) {
         let _ = fs::remove_file(&temporary);
         return Err(error);
@@ -481,6 +524,7 @@ pub(crate) fn write_qwen4_artifact(options: &Qwen4Options<'_>) -> Result<Qwen4Su
         external_ple_bytes: plan.external_ple_bytes,
         predicted_output_bytes,
         scratch_high_water_bytes: scratch.high_water,
+        expert_codes: expert_codes_summary,
     })
 }
 
@@ -496,6 +540,9 @@ fn write_compact_artifact(
         .as_ref()
         .ok_or_else(|| Qwen4Error::Invalid("compact Qwen4 plan has no PLE metadata".to_string()))?;
     let metadata_json = build_metadata(Some(config), &plan, ple, None)?;
+    let expert_codes = open_expert_codes(options.expert_codes)?;
+    let (metadata_json, mut calibration) =
+        plan_expert_calibration(expert_codes.as_ref(), &plan.entries, metadata_json)?;
     let stream_entries: Vec<hipfire_runtime::hfq::HfqStreamEntry> = plan
         .entries
         .iter()
@@ -521,13 +568,14 @@ fn write_compact_artifact(
         &metadata_json,
         &stream_entries,
         |index, writer| {
-            stream_entry(
+            stream_entry_with(
                 &plan.entries[index],
                 options.row_chunk,
                 &signs1_256,
                 &signs2_256,
                 &signs1_128,
                 &signs2_128,
+                calibration.as_mut(),
                 &mut scratch,
                 writer,
             )
@@ -541,6 +589,13 @@ fn write_compact_artifact(
             error,
         ));
     }
+    let expert_codes_summary = match calibration.map(ExpertCalibration::finish).transpose() {
+        Ok(summary) => summary,
+        Err(error) => {
+            let _ = fs::remove_file(&temporary);
+            return Err(error);
+        }
+    };
     if let Err(error) = sync_file(&temporary) {
         let _ = fs::remove_file(&temporary);
         return Err(error);
@@ -573,6 +628,7 @@ fn write_compact_artifact(
         external_ple_bytes: plan.external_ple_bytes,
         predicted_output_bytes,
         scratch_high_water_bytes: scratch.high_water,
+        expert_codes: expert_codes_summary,
     })
 }
 
@@ -4383,6 +4439,8 @@ fn stream_quantized_rows(
     Ok(())
 }
 
+/// [`stream_entry_with`] without expert calibration: the production encoders.
+#[cfg_attr(not(any(test, feature = "qwen4-dev-profiles")), allow(dead_code))]
 fn stream_entry(
     entry: &PlannedEntry,
     row_chunk: usize,
@@ -4390,6 +4448,22 @@ fn stream_entry(
     signs2_256: &[f32],
     signs1_128: &[f32],
     signs2_128: &[f32],
+    scratch: &mut ScratchTracker,
+    writer: &mut dyn Write,
+) -> Result<(), Qwen4Error> {
+    stream_entry_with(
+        entry, row_chunk, signs1_256, signs2_256, signs1_128, signs2_128, None, scratch, writer,
+    )
+}
+
+fn stream_entry_with(
+    entry: &PlannedEntry,
+    row_chunk: usize,
+    signs1_256: &[f32],
+    signs2_256: &[f32],
+    signs1_128: &[f32],
+    signs2_128: &[f32],
+    calibration: Option<&mut ExpertCalibration<'_>>,
     scratch: &mut ScratchTracker,
     writer: &mut dyn Write,
 ) -> Result<(), Qwen4Error> {
@@ -4454,6 +4528,19 @@ fn stream_entry(
                     entry.name, entry.source.shape
                 )));
             }
+            if let (Some(calibration), 3) = (calibration, rank) {
+                return stream_calibrated_experts(
+                    entry,
+                    dtype,
+                    calibration,
+                    signs1_256,
+                    signs2_256,
+                    signs1_128,
+                    signs2_128,
+                    scratch,
+                    writer,
+                );
+            }
             let rows = checked_product(&entry.source.shape[..rank - 1], &entry.name)?;
             let k = entry.source.shape[rank - 1];
             let expert_rows = (rank == 3).then(|| entry.source.shape[1]);
@@ -4473,6 +4560,249 @@ fn stream_entry(
             )
         }
     }
+}
+
+// ─── Calibrated routed experts (`--qwen4-expert-codes`) ─────────────────────
+
+fn open_expert_codes(path: Option<&Path>) -> Result<Option<ExpertCodeSet>, Qwen4Error> {
+    path.map(|dir| ExpertCodeSet::open(dir).map_err(Qwen4Error::Invalid))
+        .transpose()
+}
+
+/// The state of one `--qwen4-expert-codes` write: the record index, the counts
+/// the plan promised (and put in the metadata), and the counts streamed so far.
+struct ExpertCalibration<'a> {
+    set: &'a ExpertCodeSet,
+    expected: ExpertCodesSummary,
+    counted: ExpertCodesSummary,
+}
+
+impl ExpertCalibration<'_> {
+    /// Fails when streaming produced other counts than the metadata recorded.
+    fn finish(self) -> Result<ExpertCodesSummary, Qwen4Error> {
+        if self.counted != self.expected {
+            return Err(Qwen4Error::Invalid(format!(
+                "expert-code write produced {:?} expert matrices but the plan recorded {:?}",
+                self.counted, self.expected
+            )));
+        }
+        Ok(self.counted)
+    }
+}
+
+/// Check the records against the plan, count what each routed-expert matrix
+/// will be written from, and stamp the calibration provenance into the metadata.
+///
+/// The records must describe the planned experts exactly: a layer receipt whose
+/// expert count or matrix shape differs from the checkpoint's, a layer the
+/// checkpoint does not have, and a routed-expert tier other than the production
+/// qt44 gate/up and qt53 down are all refused rather than skipped.
+fn plan_expert_calibration<'a>(
+    set: Option<&'a ExpertCodeSet>,
+    entries: &[PlannedEntry],
+    metadata_json: String,
+) -> Result<(String, Option<ExpertCalibration<'a>>), Qwen4Error> {
+    let Some(set) = set else {
+        return Ok((metadata_json, None));
+    };
+    let mut expected = ExpertCodesSummary::default();
+    let mut planned_layers = BTreeSet::new();
+    for entry in entries {
+        let EntryKind::Quant(dtype) = entry.kind else {
+            continue;
+        };
+        let shape = entry.source.shape.as_slice();
+        let (Some(matrix), &[experts, rows, k]) = (
+            if entry.name.ends_with(".experts.gate_up_proj") {
+                Some(ExpertMatrix::GateUp)
+            } else if entry.name.ends_with(".experts.down_proj") {
+                Some(ExpertMatrix::Down)
+            } else {
+                None
+            },
+            shape,
+        ) else {
+            continue;
+        };
+        let production = match matrix {
+            ExpertMatrix::GateUp => DType::MQ4G256V2,
+            ExpertMatrix::Down => DType::MQ4G128V2,
+        };
+        if dtype != production {
+            return Err(Qwen4Error::Invalid(format!(
+                "{} is planned as {dtype:?}; --qwen4-expert-codes packs {production:?} routed experts",
+                entry.name
+            )));
+        }
+        let layer = trunk_expert_layer(&entry.name)
+            .and_then(|(layer, _)| set.layer(layer).map(|codes| (layer, codes)));
+        match layer {
+            Some((layer, codes)) => {
+                let dims = match matrix {
+                    ExpertMatrix::GateUp => codes.gate_up,
+                    ExpertMatrix::Down => codes.down,
+                };
+                if codes.experts as u64 != experts || (dims.0 as u64, dims.1 as u64) != (rows, k) {
+                    return Err(Qwen4Error::Invalid(format!(
+                        "expert records of layer {layer} describe {} experts of {}x{}, but {} \
+                         is {experts} experts of {rows}x{k}",
+                        codes.experts, dims.0, dims.1, entry.name
+                    )));
+                }
+                planned_layers.insert(layer);
+                let (measured, rtn) = codes.status_counts();
+                expected.measured_matrices += measured;
+                expected.rtn_fallback_matrices += rtn;
+                expected.no_record_matrices += experts as usize - codes.record_count();
+            }
+            None => expected.no_record_matrices += experts as usize,
+        }
+    }
+    if let Some((layer, _)) = set
+        .layers()
+        .find(|(layer, _)| !planned_layers.contains(layer))
+    {
+        return Err(Qwen4Error::Invalid(format!(
+            "expert records name layer {layer}, whose routed experts this checkpoint does not have"
+        )));
+    }
+    let mut metadata: Value = serde_json::from_str(&metadata_json).map_err(|error| {
+        Qwen4Error::json("reparse Qwen4 metadata for the expert calibration", error)
+    })?;
+    metadata
+        .as_object_mut()
+        .ok_or_else(|| Qwen4Error::Invalid("Qwen4 metadata is not an object".to_string()))?
+        .insert(
+            EXPERT_CALIBRATION_KEY.to_string(),
+            json!({
+                "calibration": EXPERT_CALIBRATION,
+                "grid": "symmetric",
+                "record_set_sha256": set.record_set_sha256(),
+                "records": set.total_records(),
+                "measured_records": set.measured_records(),
+                "rtn_fallback_records": set.rtn_fallback_records(),
+                "layers": set.layers().map(|(layer, _)| layer).collect::<Vec<_>>(),
+                "expert_matrices_from_records": expected.from_records(),
+                "expert_matrices_without_record": expected.no_record_matrices,
+            }),
+        );
+    let metadata_json = serde_json::to_string(&metadata).map_err(|error| {
+        Qwen4Error::json(
+            "serialize Qwen4 metadata with the expert calibration",
+            error,
+        )
+    })?;
+    Ok((
+        metadata_json,
+        Some(ExpertCalibration {
+            set,
+            expected,
+            counted: ExpertCodesSummary::default(),
+        }),
+    ))
+}
+
+/// One rank-3 routed-expert block, expert by expert: an expert with a record is
+/// packed from it (no rounding happens here), any other is encoded by the
+/// symmetric RTN encoder from its BF16 source rows.
+fn stream_calibrated_experts(
+    entry: &PlannedEntry,
+    dtype: DType,
+    calibration: &mut ExpertCalibration<'_>,
+    signs1_256: &[f32],
+    signs2_256: &[f32],
+    signs1_128: &[f32],
+    signs2_128: &[f32],
+    scratch: &mut ScratchTracker,
+    writer: &mut dyn Write,
+) -> Result<(), Qwen4Error> {
+    let &[experts, rows, k] = entry.source.shape.as_slice() else {
+        return Err(Qwen4Error::Invalid(format!(
+            "{} is not a [experts, rows, K] block",
+            entry.name
+        )));
+    };
+    let invalid = |message: String| Qwen4Error::Invalid(format!("{}: {message}", entry.name));
+    let matrix = match dtype {
+        DType::MQ4G256V2 => ExpertMatrix::GateUp,
+        DType::MQ4G128V2 => ExpertMatrix::Down,
+        other => {
+            return Err(invalid(format!(
+                "{other:?} routed experts cannot be written from expert records"
+            )))
+        }
+    };
+    let layer = trunk_expert_layer(&entry.name).map(|(layer, _)| layer);
+    let packed_len = quantized_data_len_for_dtype(dtype, rows, k)?;
+    let expert_values = checked_product(&[rows, k], &entry.name)?;
+    let expert_bytes = expert_values
+        .checked_mul(2)
+        .ok_or_else(|| invalid("expert byte count overflows".to_string()))?;
+    let (rows_usize, k_usize) = (rows as usize, k as usize);
+    let mut raw = Vec::new();
+    let mut values = Vec::new();
+    for expert in 0..experts {
+        let record = match layer {
+            Some(layer) => calibration
+                .set
+                .load(layer, expert as usize)
+                .map_err(Qwen4Error::Invalid)?,
+            None => None,
+        };
+        let packed = match record {
+            Some(record) => {
+                let solved = match matrix {
+                    ExpertMatrix::GateUp => &record.gate_up,
+                    ExpertMatrix::Down => &record.down,
+                };
+                if (solved.rows, solved.k) != (rows_usize, k_usize) {
+                    return Err(invalid(format!(
+                        "expert {expert} record is {}x{}, the tensor's experts are {rows}x{k}",
+                        solved.rows, solved.k
+                    )));
+                }
+                match record.status {
+                    RecordStatus::Measured => calibration.counted.measured_matrices += 1,
+                    RecordStatus::RtnFallback => calibration.counted.rtn_fallback_matrices += 1,
+                }
+                match matrix {
+                    ExpertMatrix::GateUp => solved.pack_mq4g256v2(),
+                    ExpertMatrix::Down => solved.pack_mq4g128v2(),
+                }
+                .map_err(|error| invalid(format!("expert {expert} record: {error}")))?
+            }
+            None => {
+                raw.resize(expert_bytes as usize, 0);
+                entry.source.read_range(expert * expert_bytes, &mut raw)?;
+                decode_bf16(&raw, &mut values)?;
+                calibration.counted.no_record_matrices += 1;
+                match matrix {
+                    ExpertMatrix::GateUp => quantize_mq4g256v2_symmetric(
+                        &values, rows_usize, k_usize, signs1_256, signs2_256,
+                    ),
+                    ExpertMatrix::Down => quantize_mq4g128v2_symmetric(
+                        &values, rows_usize, k_usize, signs1_128, signs2_128,
+                    )
+                    .map_err(|error| invalid(format!("expert {expert}: {error}")))?,
+                }
+            }
+        };
+        if packed.len() as u64 != packed_len {
+            return Err(invalid(format!(
+                "expert {expert} packed to {} bytes, expected {packed_len}",
+                packed.len()
+            )));
+        }
+        scratch.observe(
+            raw.capacity(),
+            values.capacity() * std::mem::size_of::<f32>(),
+            packed.len(),
+        )?;
+        writer
+            .write_all(&packed)
+            .map_err(|error| Qwen4Error::io(format!("write {}", entry.name), error))?;
+    }
+    Ok(())
 }
 
 /// Bounded, mmap-free reopen plan used both by the producer and by fixture
@@ -5092,6 +5422,9 @@ fn read_exact_at(file: &File, offset: u64, dst: &mut [u8]) -> io::Result<()> {
     file.seek(SeekFrom::Start(offset))?;
     file.read_exact(dst)
 }
+
+#[cfg(test)]
+mod expert_codes_tests;
 
 #[cfg(test)]
 mod tests {

@@ -40,13 +40,15 @@ mod quant_mq;
 mod quant_mq4v2_lloyd;
 mod quant_q4;
 mod qwen4;
+mod qwen4_expert_codes;
+mod qwen4_gptq3;
 mod raon;
 mod reap_overlay;
 mod removed_formats;
 mod trunk_overlay;
 
 fn main() {
-    // `ple-hot-rank`, `ple-hot-pack`, `trunk-overlay`, `hc8` and `inkling2-qt49` are standalone offline
+    // `ple-hot-rank`, `ple-hot-pack`, `trunk-overlay`, `hc8`, `qwen4-gptq3` and `inkling2-qt49` are standalone offline
     // tools with their own flags; they never enter the quantize pipeline's argument surface.
     let mut argv = std::env::args().skip(1);
     match argv.next().as_deref() {
@@ -54,6 +56,7 @@ fn main() {
         Some("ple-hot-pack") => std::process::exit(ple_hot_pack::run(argv.collect())),
         Some("trunk-overlay") => std::process::exit(trunk_overlay::run(argv.collect())),
         Some("hc8") => std::process::exit(hc8::run(argv.collect())),
+        Some("qwen4-gptq3") => std::process::exit(qwen4_gptq3::run(argv.collect())),
         Some("inkling2-qt49") => std::process::exit(inkling2_qt49::run(argv.collect())),
         _ => {}
     }

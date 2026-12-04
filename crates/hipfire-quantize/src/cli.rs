@@ -72,6 +72,21 @@ pub(crate) struct QuantizeArgs {
     /// remote sources fetch only its shard headers and visual payload ranges.
     #[arg(long, conflicts_with = "flux_pipe")]
     pub qwen4_flash_next: bool,
+    /// With `--qwen4-flash-next`: write the routed experts from the solved
+    /// records in DIR (`hipfire-quantize qwen4-gptq3 solve --out DIR`) instead
+    /// of encoding them from the BF16 source. A record is already the final
+    /// code and scale of every weight; an expert without a record (a layer
+    /// that was not solved, or the native MTP experts) is encoded by the
+    /// symmetric RTN encoder and counted in the summary. The production
+    /// layout (qt44 gate/up, qt53 down) is unchanged and the calibration
+    /// provenance is recorded in the artifact metadata.
+    #[arg(
+        long,
+        value_name = "DIR",
+        requires = "qwen4_flash_next",
+        conflicts_with = "vision_only"
+    )]
+    pub qwen4_expert_codes: Option<PathBuf>,
     /// Explicit non-production bounded fixture mode for exercising the full
     /// transactional writer with a compact local component. Production remains
     /// the default and keeps the pinned checkpoint admission counts.
@@ -565,6 +580,7 @@ pub(crate) const FLAG_ROUTES: &[(&str, &[Route])] = &[
     ("output", EVERY),
     ("threads", EVERY),
     ("qwen4_flash_next", &[Qwen4]),
+    ("qwen4_expert_codes", &[Qwen4]),
     ("qwen4_component_mode", &[Qwen4, Qwen4StockFp8]),
     ("recipe", &[Qwen4StockFp8, Qwen4StockMtpSidecar]),
     ("base", &[Qwen4StockMtpSidecar, Inkling2Dspark]),
@@ -737,6 +753,26 @@ mod route_tests {
             AwqA4Grid::Wide.alphas(),
             &crate::calibration::AWQ_A4_WIDE_ALPHAS[..]
         );
+    }
+
+    #[test]
+    fn expert_codes_need_the_qwen4_producer_and_exclude_vision_only() {
+        let parse = |argv: &[&str]| {
+            QuantizeArgs::command().try_get_matches_from(
+                std::iter::once("hipfire-quantize")
+                    .chain(["--input", "i", "--output", "o"])
+                    .chain(argv.iter().copied()),
+            )
+        };
+        assert!(parse(&["--qwen4-expert-codes", "d"]).is_err());
+        assert!(parse(&["--qwen4-flash-next", "--qwen4-expert-codes", "d"]).is_ok());
+        assert!(parse(&[
+            "--qwen4-flash-next",
+            "--vision-only",
+            "--qwen4-expert-codes",
+            "d"
+        ])
+        .is_err());
     }
 
     #[test]

@@ -1,0 +1,1577 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright (c) 2026 Kaden Schutt
+// hipfire — see LICENSE and NOTICE in the project root.
+
+//! `hipfire-quantize qwen4-gptq3 solve`: per-layer `gptq3` solve of the Qwen4
+//! routed experts from captured Hessians.
+//!
+//! The method is the `gptq3` arm of the Flash-Next requant kill screen, applied
+//! to Qwen4-35B-A3B (gate/up `[2I, H]` as qt44 `MQ4G256V2` in the FWHT-256
+//! basis, down `[H, I]` as qt53 `MQ4G128V2` in the FWHT-128 basis, both on a
+//! symmetric per-128 grid with `z = f16(-8 s)`):
+//!
+//! 1. **AWQ fold on the routed hidden.** `sd = awq_scales(Σ p² h², alpha)` is
+//!    folded into the up rows (`/ sd`) and the down columns (`* sd`), so no
+//!    input-side sidecar exists. `alpha` is chosen per expert from a grid on
+//!    the *train* Hessian.
+//! 2. **Hessian GPTQ** per matrix: symmetric grid from the rotated weights,
+//!    descending-diagonal permutation, damping `1.0 * mean(diag H)`, 128-column
+//!    blocks with the lazy trailing update, in f64.
+//! 3. **Scale refit**, at most three rounds: the per-group scale that minimizes
+//!    the Hessian-weighted error for the fixed codes (`num/den` over the group's
+//!    128x128 diagonal Hessian block, truncated to f16); a round is kept only if
+//!    the whole-matrix objective improves.
+//! 4. **RTN fallback** (symmetric, no fold) for experts with fewer than
+//!    `--min-tokens` routed tokens on either window-parity half.
+//!
+//! # Hessian-space objective
+//!
+//! The kill screen scored a candidate by running the expert on the routed
+//! activation rows. A capture holds the Hessians, not the rows, so every
+//! objective here is the quadratic form `tr((W_q - W) H (W_q - W)^T) / n`
+//! (`n` = routed tokens of that Hessian's windows, `H = sum p^2 x x^T`), which
+//! is the exact p^2-weighted squared output error of the matrix on those
+//! tokens, with the other matrix held exact. Two consequences:
+//!
+//! * The AWQ `alpha` is selected on the **down** quadratic form of the folded
+//!   weights, `tr(E H' E^T)` with `H' = D^-1 H D^-1`. The gate/up side is
+//!   alpha-independent: a row of the folded up projection quantizes exactly as
+//!   the unfolded row divided by its `sd` (the grid candidates scale with the
+//!   row's `amax`), so up to f16 scale truncation the fold changes nothing there.
+//! * Train and held-out numbers use the same code with different Hessians:
+//!   capture the train half with `--hess-split even` and the held-out half with
+//!   `--hess-split odd` and pass the latter as `--test-capture`. The reported
+//!   `rtn` and `final` values are in the unfolded weight domain (up rows are
+//!   rescaled back by `sd`), so they compare directly.
+//!
+//! A capture taken with `--hess-split all` can still be solved; there is then no
+//! held-out Hessian and the receipt's `test` blocks are `null`.
+
+use std::collections::BTreeMap;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::time::Instant;
+
+use clap::{Parser, Subcommand};
+use faer::linalg::matmul::matmul;
+use faer::mat::{MatMut, MatRef};
+use faer::{Accum, Mat, Par, Side};
+use hipfire_quantize::float16::{bf16_to_f32, f16_to_f32, f32_to_f16};
+use hipfire_quantize::hessian_io::HessianSidecar;
+use hipfire_quantize::mq_symmetric::quantize_symmetric_half;
+use hipfire_quantize::safetensors_file::SafetensorsFile;
+use rayon::prelude::*;
+use serde_json::{json, Value};
+
+use crate::quant_fwht::{cpu_fwht_128, cpu_fwht_256, gen_fwht_signs};
+use crate::qwen4_expert_codes::{
+    receipt_file_name, record_dir_name, record_file_name, sha256_hex, ExpertRecord, MatrixCodes,
+    RecordStatus, CALIBRATION, GROUP, RECEIPT_SCHEMA,
+};
+
+/// FWHT sign seeds of the production producer (`crate::qwen4`).
+const GATE_UP_SEEDS: (u32, u32) = (42, 1042);
+const DOWN_SEEDS: (u32, u32) = (43, 1043);
+const GATE_UP_ROTATION: usize = 256;
+const DOWN_ROTATION: usize = 128;
+/// kill.py's alpha grid.
+const DEFAULT_ALPHAS: [f64; 10] = [0.0, 0.1, 0.15, 0.2, 0.25, 0.3, 0.35, 0.4, 0.45, 0.55];
+/// H2's damping: a full `mean(diag H)` added to the diagonal.
+const DAMP_FRACTION: f64 = 1.0;
+const GPTQ_BLOCK: usize = 128;
+const MAX_REFIT_ROUNDS: usize = 3;
+const DEFAULT_MIN_TOKENS: u64 = 128;
+
+#[derive(Debug, Parser)]
+#[command(
+    name = "hipfire-quantize qwen4-gptq3",
+    about = "Qwen4 routed-expert gptq3 solver"
+)]
+pub(crate) struct Cli {
+    #[command(subcommand)]
+    command: Command,
+}
+
+#[derive(Debug, Subcommand)]
+enum Command {
+    /// Solve every expert of one layer from its captured p2 Hessians and write
+    /// the expert records and a layer receipt into `--out`.
+    ///
+    /// The records feed `hipfire-quantize --qwen4-flash-next --qwen4-expert-codes
+    /// DIR`. A layer is complete when `L{LL}.receipt.json` exists; an interrupted
+    /// run resumes (finished experts are kept) when re-run with the same flags.
+    Solve(SolveArgs),
+}
+
+#[derive(Debug, Parser)]
+struct SolveArgs {
+    /// Layer index to solve.
+    #[arg(long)]
+    layer: usize,
+    /// BF16 source checkpoint directory (safetensors shards and, when sharded,
+    /// `model.safetensors.index.json`).
+    #[arg(long, value_name = "DIR")]
+    model: PathBuf,
+    /// Hessian capture directory holding `L{LL}.json` and `L{LL}.p2.hfhs`: the
+    /// train Hessians (a `--hess-split even` capture when `--test-capture` is
+    /// given).
+    #[arg(long, value_name = "DIR")]
+    capture: PathBuf,
+    /// Held-out capture directory (a `--hess-split odd` capture of the same
+    /// layer and tokens). Omit for no held-out objective.
+    #[arg(long, value_name = "DIR")]
+    test_capture: Option<PathBuf>,
+    /// Output directory (created); shared by all layers.
+    #[arg(long, value_name = "DIR")]
+    out: PathBuf,
+    /// Worker threads; each solves one expert at a time, single-threaded.
+    #[arg(long, default_value_t = 4)]
+    workers: usize,
+    /// Minimum routed tokens required on BOTH window-parity halves (the
+    /// capture's `count_even` / `count_odd`) for a calibrated solve.
+    #[arg(long, default_value_t = DEFAULT_MIN_TOKENS)]
+    min_tokens: u64,
+    /// Comma list of AWQ alphas searched per expert.
+    #[arg(long, value_delimiter = ',', default_values_t = DEFAULT_ALPHAS)]
+    alphas: Vec<f64>,
+    /// After the global alpha, coordinate-search one alpha per 128 hidden
+    /// channels (kill.py's group search; 0.34 % median objective gain at 5x
+    /// the alpha-search cost).
+    #[arg(long)]
+    awq_groups: bool,
+    /// Solve only these experts (comma list with inclusive ranges, e.g.
+    /// `0-3,17`). The layer receipt is written once every expert has a record.
+    #[arg(long, value_name = "LIST")]
+    experts: Option<String>,
+    /// Replace an existing layer receipt and every record of this layer.
+    #[arg(long)]
+    force: bool,
+}
+
+pub(crate) fn run(argv: Vec<String>) -> i32 {
+    let cli =
+        Cli::parse_from(std::iter::once("hipfire-quantize qwen4-gptq3".to_string()).chain(argv));
+    let result = match cli.command {
+        Command::Solve(args) => run_solve(&args),
+    };
+    match result {
+        Ok(report) => {
+            println!("{report}");
+            0
+        }
+        Err(error) => {
+            eprintln!("error: qwen4-gptq3 solve: {error}");
+            1
+        }
+    }
+}
+
+// ─── dense helpers ─────────────────────────────────────────────────────────
+
+/// Row-major f64 matrix.
+#[derive(Clone, Debug)]
+struct Dense {
+    rows: usize,
+    cols: usize,
+    data: Vec<f64>,
+}
+
+impl Dense {
+    fn zeros(rows: usize, cols: usize) -> Self {
+        Self {
+            rows,
+            cols,
+            data: vec![0.0; rows * cols],
+        }
+    }
+
+    fn at(&self, row: usize, col: usize) -> f64 {
+        self.data[row * self.cols + col]
+    }
+
+    fn row(&self, row: usize) -> &[f64] {
+        &self.data[row * self.cols..(row + 1) * self.cols]
+    }
+
+    fn mat(&self) -> MatRef<'_, f64> {
+        MatRef::from_row_major_slice(&self.data, self.rows, self.cols)
+    }
+
+    fn mat_mut(&mut self) -> MatMut<'_, f64> {
+        MatMut::from_row_major_slice_mut(&mut self.data, self.rows, self.cols)
+    }
+
+    fn transpose_square_in_place(&mut self) {
+        let n = self.rows;
+        debug_assert_eq!(n, self.cols);
+        const TILE: usize = 32;
+        for bi in (0..n).step_by(TILE) {
+            for bj in (bi..n).step_by(TILE) {
+                for i in bi..(bi + TILE).min(n) {
+                    for j in bj.max(if bi == bj { i + 1 } else { 0 })..(bj + TILE).min(n) {
+                        self.data.swap(i * n + j, j * n + i);
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// `sum_ij (E H)_ij E_ij` for row-major `E` (`rows x k`, f64) and symmetric `H`.
+fn trace_form(error: &[f64], rows: usize, h: &Dense) -> f64 {
+    let k = h.rows;
+    debug_assert_eq!(error.len(), rows * k);
+    const CHUNK: usize = 128;
+    let mut scratch = vec![0.0f64; CHUNK.min(rows) * k];
+    let mut total = 0.0f64;
+    let mut start = 0;
+    while start < rows {
+        let count = CHUNK.min(rows - start);
+        let block = &error[start * k..(start + count) * k];
+        matmul(
+            MatMut::from_row_major_slice_mut(&mut scratch[..count * k], count, k),
+            Accum::Replace,
+            MatRef::from_row_major_slice(block, count, k),
+            h.mat(),
+            1.0,
+            Par::Seq,
+        );
+        total += scratch[..count * k]
+            .iter()
+            .zip(block)
+            .map(|(a, b)| a * b)
+            .sum::<f64>();
+        start += count;
+    }
+    total
+}
+
+// ─── FWHT in f64 ───────────────────────────────────────────────────────────
+
+/// The production FWHT (`quant_fwht::cpu_fwht_{128,256}`) in f64, for rotating
+/// Hessians: `x -> F x` with `F = diag(s2) (H_n / sqrt n) diag(s1)`, applied to
+/// every `n`-wide block of the K axis.
+struct Fwht {
+    n: usize,
+    s1: Vec<f64>,
+    s2: Vec<f64>,
+    scale: f64,
+}
+
+impl Fwht {
+    fn new(n: usize, seeds: (u32, u32)) -> Self {
+        let widen = |signs: Vec<f32>| signs.into_iter().map(f64::from).collect();
+        Self {
+            n,
+            s1: widen(gen_fwht_signs(seeds.0, n)),
+            s2: widen(gen_fwht_signs(seeds.1, n)),
+            scale: 1.0 / (n as f64).sqrt(),
+        }
+    }
+
+    fn apply(&self, x: &mut [f64]) {
+        let n = self.n;
+        for i in 0..n {
+            x[i] *= self.s1[i];
+        }
+        let mut stride = 1;
+        while stride < n {
+            let mut i = 0;
+            while i < n {
+                for j in 0..stride {
+                    let a = x[i + j];
+                    let b = x[i + j + stride];
+                    x[i + j] = a + b;
+                    x[i + j + stride] = a - b;
+                }
+                i += stride * 2;
+            }
+            stride <<= 1;
+        }
+        for i in 0..n {
+            x[i] *= self.scale * self.s2[i];
+        }
+    }
+
+    /// `H -> R H R^T` for the block-diagonal `R` of this transform.
+    fn rotate_symmetric(&self, h: &mut Dense) {
+        let k = h.rows;
+        assert!(k % self.n == 0 && h.cols == k);
+        // (H F^T) by transforming every row, then F (H F^T) = (F (H F^T)^T)^T:
+        // transpose, transform every row again; the result is symmetric.
+        for pass in 0..2 {
+            for row in 0..k {
+                for block in h.data[row * k..(row + 1) * k].chunks_exact_mut(self.n) {
+                    self.apply(block);
+                }
+            }
+            if pass == 0 {
+                h.transpose_square_in_place();
+            }
+        }
+    }
+}
+
+// ─── grids, RTN, dequantization ────────────────────────────────────────────
+
+/// Rotate every row of `w` (`rows x k`) by the production f32 FWHT.
+fn rotate_rows(w: &[f32], rows: usize, k: usize, group: usize, seeds: (u32, u32)) -> Vec<f32> {
+    let s1 = gen_fwht_signs(seeds.0, group);
+    let s2 = gen_fwht_signs(seeds.1, group);
+    let mut out = w.to_vec();
+    debug_assert_eq!(out.len(), rows * k);
+    for block in out.chunks_exact_mut(group) {
+        if group == 256 {
+            cpu_fwht_256(block, &s1, &s2);
+        } else {
+            cpu_fwht_128(block, &s1, &s2);
+        }
+    }
+    out
+}
+
+/// Symmetric per-128 RTN of FWHT-basis weights: f16 scale bits and unpacked
+/// codes (a zero scale carries the mid code 8).
+fn sym_grid(w: &[f32], rows: usize, k: usize) -> (Vec<u16>, Vec<u8>) {
+    let groups = rows * k / GROUP;
+    let mut scales = Vec::with_capacity(groups);
+    let mut codes = vec![0u8; rows * k];
+    for (values, codes) in w.chunks_exact(GROUP).zip(codes.chunks_exact_mut(GROUP)) {
+        let (scale_bits, _zero_bits) = quantize_symmetric_half(values, 15, codes);
+        scales.push(scale_bits);
+    }
+    (scales, codes)
+}
+
+/// `code * s + z` with `z = -8 s`; a zero scale reconstructs 0.
+fn dequant(scales: &[f32], codes: &[u8]) -> Vec<f32> {
+    let mut out = vec![0.0f32; codes.len()];
+    for ((codes, out), &scale) in codes
+        .chunks_exact(GROUP)
+        .zip(out.chunks_exact_mut(GROUP))
+        .zip(scales)
+    {
+        if scale == 0.0 {
+            continue;
+        }
+        let zero = -8.0 * scale;
+        for (value, &code) in out.iter_mut().zip(codes) {
+            *value = f32::from(code) * scale + zero;
+        }
+    }
+    out
+}
+
+fn scales_f32(bits: &[u16]) -> Vec<f32> {
+    bits.iter().map(|&b| f16_to_f32(b)).collect()
+}
+
+/// `(w - q) * row_scale[row]` widened to f64.
+fn weighted_error(w: &[f32], q: &[f32], rows: usize, row_scale: Option<&[f32]>) -> Vec<f64> {
+    let k = w.len() / rows;
+    let mut out = vec![0.0f64; w.len()];
+    for r in 0..rows {
+        let scale = f64::from(row_scale.map_or(1.0, |s| s[r]));
+        for c in r * k..(r + 1) * k {
+            out[c] = (f64::from(w[c]) - f64::from(q[c])) * scale;
+        }
+    }
+    out
+}
+
+// ─── Hessian GPTQ ──────────────────────────────────────────────────────────
+
+fn argsort_descending_diagonal(h: &Dense) -> Vec<usize> {
+    let mut perm: Vec<usize> = (0..h.rows).collect();
+    // `sort_by` is stable: equal diagonals keep their original order.
+    perm.sort_by(|&a, &b| h.at(b, b).total_cmp(&h.at(a, a)));
+    perm
+}
+
+fn permute_symmetric(h: &Dense, perm: &[usize]) -> Dense {
+    let k = h.rows;
+    let mut out = Dense::zeros(k, k);
+    for (i, &pi) in perm.iter().enumerate() {
+        let src = h.row(pi);
+        let dst = &mut out.data[i * k..(i + 1) * k];
+        for (d, &pj) in dst.iter_mut().zip(perm) {
+            *d = src[pj];
+        }
+    }
+    out
+}
+
+/// Upper Cholesky factor `U` of `(H + damp I)^-1` (`U^T U = (H + damp I)^-1`),
+/// `damp = DAMP_FRACTION * mean(diag H)`.
+fn inverse_cholesky_upper(h: &Dense) -> Result<Dense, String> {
+    let k = h.rows;
+    let mean = (0..k).map(|i| h.at(i, i)).sum::<f64>() / k as f64;
+    if !(mean.is_finite() && mean > 0.0) {
+        return Err(format!("Hessian diagonal mean {mean} is not positive"));
+    }
+    let mut damped = h.clone();
+    for i in 0..k {
+        damped.data[i * k + i] += DAMP_FRACTION * mean;
+    }
+    let lower = {
+        let llt = damped
+            .mat()
+            .llt(Side::Lower)
+            .map_err(|error| format!("damped Hessian is not positive definite: {error:?}"))?;
+        let factor = llt.L();
+        let mut lower = Mat::<f64>::zeros(k, k);
+        for j in 0..k {
+            for i in j..k {
+                lower[(i, j)] = factor[(i, j)];
+            }
+        }
+        lower
+    };
+    drop(damped);
+    let mut inverse = Mat::<f64>::zeros(k, k);
+    faer::linalg::triangular_inverse::invert_lower_triangular(
+        inverse.as_mut(),
+        lower.as_ref(),
+        Par::Seq,
+    );
+    drop(lower);
+    let mut gram = Mat::<f64>::zeros(k, k);
+    matmul(
+        gram.as_mut(),
+        Accum::Replace,
+        inverse.as_ref().transpose(),
+        inverse.as_ref(),
+        1.0,
+        Par::Seq,
+    );
+    drop(inverse);
+    let second = gram
+        .as_ref()
+        .llt(Side::Lower)
+        .map_err(|error| format!("inverse Hessian is not positive definite: {error:?}"))?;
+    let factor = second.L();
+    let mut upper = Dense::zeros(k, k);
+    for i in 0..k {
+        for j in i..k {
+            upper.data[i * k + j] = factor[(j, i)];
+        }
+    }
+    Ok(upper)
+}
+
+/// One GPTQ pass over frozen per-group scales. `w` is the FWHT-basis target
+/// (`rows x k`), `scales` one f32 (f16-valued) scale per 128-group in original
+/// column order, `perm` the processing order, `u` the inverse-Cholesky factor of
+/// the permuted Hessian. Returns codes in original column order.
+fn gptq_solve(
+    w: &[f32],
+    rows: usize,
+    k: usize,
+    scales: &[f32],
+    perm: &[usize],
+    u: &Dense,
+) -> Vec<u8> {
+    let groups = k / GROUP;
+    let mut codes = vec![0u8; rows * k];
+    let mut residual = Dense::zeros(rows, k);
+    for r in 0..rows {
+        let src = &w[r * k..(r + 1) * k];
+        for (j, &p) in perm.iter().enumerate() {
+            residual.data[r * k + j] = f64::from(src[p]);
+        }
+    }
+    let mut errors = vec![0.0f64; rows * GPTQ_BLOCK];
+    let mut start = 0;
+    while start < k {
+        let end = (start + GPTQ_BLOCK).min(k);
+        let width = end - start;
+        for r in 0..rows {
+            let row = &mut residual.data[r * k..(r + 1) * k];
+            let row_scales = &scales[r * groups..(r + 1) * groups];
+            for j in start..end {
+                let scale = row_scales[perm[j] / GROUP];
+                let value = row[j];
+                let (code, quantized) = if scale == 0.0 {
+                    (8u8, 0.0f64)
+                } else {
+                    let zero = -8.0f32 * scale;
+                    let code = ((value as f32 - zero) / scale + 0.5)
+                        .floor()
+                        .clamp(0.0, 15.0);
+                    (code as u8, f64::from(zero + code * scale))
+                };
+                let diag = u.at(j, j);
+                let error = (value - quantized) / diag;
+                errors[r * GPTQ_BLOCK + (j - start)] = error;
+                codes[r * k + perm[j]] = code;
+                let u_row = u.row(j);
+                for t in j + 1..end {
+                    row[t] -= error * u_row[t];
+                }
+            }
+        }
+        if end < k {
+            let tail = k - end;
+            // errors is `rows x GPTQ_BLOCK` with stride GPTQ_BLOCK; the last
+            // block of a K that is not a multiple of it is narrower.
+            let lhs = MatRef::from_row_major_slice(&errors, rows, GPTQ_BLOCK).subcols(0, width);
+            matmul(
+                residual.mat_mut().submatrix_mut(0, end, rows, tail),
+                Accum::Add,
+                lhs,
+                u.mat().submatrix(start, end, width, tail),
+                -1.0,
+                Par::Seq,
+            );
+        }
+        start = end;
+    }
+    codes
+}
+
+/// Per-group scale minimizing `(w - c s) H_b (w - c s)^T` for fixed centered
+/// codes `c = code - 8`: `s = <w, H_b c> / <c, H_b c>`, floored at 0 and
+/// truncated to f16. A group with no positive denominator, or a zero scale, keeps
+/// its current value.
+fn refit_scales(
+    w: &[f32],
+    codes: &[u8],
+    current: &[u16],
+    rows: usize,
+    k: usize,
+    h: &Dense,
+) -> Vec<u16> {
+    let groups = k / GROUP;
+    let mut out = current.to_vec();
+    let mut centered = vec![0.0f64; rows * GROUP];
+    let mut block_h = Dense::zeros(GROUP, GROUP);
+    let mut weighted = vec![0.0f64; rows * GROUP];
+    for b in 0..groups {
+        for i in 0..GROUP {
+            block_h.data[i * GROUP..(i + 1) * GROUP]
+                .copy_from_slice(&h.row(b * GROUP + i)[b * GROUP..(b + 1) * GROUP]);
+        }
+        for r in 0..rows {
+            for c in 0..GROUP {
+                centered[r * GROUP + c] = f64::from(codes[r * k + b * GROUP + c]) - 8.0;
+            }
+        }
+        matmul(
+            MatMut::from_row_major_slice_mut(&mut weighted, rows, GROUP),
+            Accum::Replace,
+            MatRef::from_row_major_slice(&centered, rows, GROUP),
+            block_h.mat(),
+            1.0,
+            Par::Seq,
+        );
+        for r in 0..rows {
+            let index = r * groups + b;
+            if current[index] == 0 {
+                continue;
+            }
+            let (mut num, mut den) = (0.0f64, 0.0f64);
+            for c in 0..GROUP {
+                let hc = weighted[r * GROUP + c];
+                num += f64::from(w[r * k + b * GROUP + c]) * hc;
+                den += centered[r * GROUP + c] * hc;
+            }
+            if den > 0.0 {
+                let proposal = (num / den).max(0.0) as f32;
+                let bits = f32_to_f16(proposal);
+                if f16_to_f32(bits).is_finite() {
+                    out[index] = bits;
+                }
+            }
+        }
+    }
+    out
+}
+
+struct Gptq3 {
+    scales: Vec<u16>,
+    codes: Vec<u8>,
+    refit_rounds: usize,
+}
+
+/// `gptq3` on one rotated matrix with its rotated, normalized Hessian.
+fn gptq3_matrix(w: &[f32], rows: usize, k: usize, h: &Dense) -> Result<Gptq3, String> {
+    let (mut scales, _rtn_codes) = sym_grid(w, rows, k);
+    let perm = argsort_descending_diagonal(h);
+    let u = {
+        let permuted = permute_symmetric(h, &perm);
+        inverse_cholesky_upper(&permuted)?
+    };
+    let objective = |q: &[f32]| trace_form(&weighted_error(w, q, rows, None), rows, h);
+    let mut codes = gptq_solve(w, rows, k, &scales_f32(&scales), &perm, &u);
+    let mut score = objective(&dequant(&scales_f32(&scales), &codes));
+    let mut accepted = 0;
+    for round in 1..=MAX_REFIT_ROUNDS {
+        let proposal = refit_scales(w, &codes, &scales, rows, k, h);
+        let candidate = gptq_solve(w, rows, k, &scales_f32(&proposal), &perm, &u);
+        let candidate_score = objective(&dequant(&scales_f32(&proposal), &candidate));
+        if candidate_score >= score {
+            break;
+        }
+        scales = proposal;
+        codes = candidate;
+        score = candidate_score;
+        accepted = round;
+    }
+    Ok(Gptq3 {
+        scales,
+        codes,
+        refit_rounds: accepted,
+    })
+}
+
+// ─── AWQ ───────────────────────────────────────────────────────────────────
+
+/// `s = max(stat, 1e-12)^(alpha/2) / geomean`, as the kill screen's helper.
+fn awq_scales(stats: &[f64], alpha: f64) -> Vec<f32> {
+    let powered: Vec<f64> = stats
+        .iter()
+        .map(|&x| x.max(1e-12).powf(alpha / 2.0))
+        .collect();
+    let geomean = (powered.iter().map(|x| x.ln()).sum::<f64>() / powered.len() as f64).exp();
+    powered.into_iter().map(|x| (x / geomean) as f32).collect()
+}
+
+/// `H' = D^-1 H D^-1`.
+fn fold_hessian(h: &Dense, sd: &[f32]) -> Dense {
+    let mut out = h.clone();
+    for i in 0..h.rows {
+        let inv_i = 1.0 / f64::from(sd[i]);
+        for j in 0..h.cols {
+            out.data[i * h.cols + j] *= inv_i / f64::from(sd[j]);
+        }
+    }
+    out
+}
+
+fn fold_down(w: &[f32], rows: usize, k: usize, sd: &[f32]) -> Vec<f32> {
+    let mut out = w.to_vec();
+    for row in out.chunks_exact_mut(k) {
+        for (value, &s) in row.iter_mut().zip(sd) {
+            *value *= s;
+        }
+    }
+    debug_assert_eq!(out.len(), rows * k);
+    out
+}
+
+// ─── per-expert solve ──────────────────────────────────────────────────────
+
+/// One expert's Hessians in the unrotated basis: normalized (`/ count`) f64.
+pub(crate) struct ExpertHessians {
+    gate_up: Dense,
+    down: Dense,
+    /// `diag(down)` of the unnormalized sum: the AWQ statistic `sum p^2 h^2`.
+    down_diagonal_raw: Vec<f64>,
+}
+
+impl ExpertHessians {
+    /// From unnormalized row-major f32 sums and the routed-token count.
+    pub(crate) fn from_sums(
+        gate_up: impl Iterator<Item = f64>,
+        hidden: usize,
+        down: impl Iterator<Item = f64>,
+        inter: usize,
+        count: u64,
+    ) -> Result<Self, String> {
+        if count == 0 {
+            return Err("no routed tokens".to_string());
+        }
+        let inverse = 1.0 / count as f64;
+        let take = |source: &mut dyn Iterator<Item = f64>, k: usize| -> Result<Dense, String> {
+            let mut out = Dense::zeros(k, k);
+            for (slot, value) in out.data.iter_mut().zip(source) {
+                *slot = value * inverse;
+            }
+            if out.data.iter().any(|v| !v.is_finite()) {
+                return Err("Hessian contains non-finite values".to_string());
+            }
+            Ok(out)
+        };
+        let gate_up = take(&mut { gate_up }, hidden)?;
+        let down = take(&mut { down }, inter)?;
+        let down_diagonal_raw = (0..inter).map(|i| down.at(i, i) * count as f64).collect();
+        Ok(Self {
+            gate_up,
+            down,
+            down_diagonal_raw,
+        })
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Objective {
+    pub(crate) rtn: f64,
+    pub(crate) final_: f64,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct SplitObjectives {
+    pub(crate) gate_up: Objective,
+    pub(crate) down: Objective,
+}
+
+pub(crate) struct ExpertReport {
+    pub(crate) status: RecordStatus,
+    pub(crate) reason: Option<String>,
+    pub(crate) alpha: f64,
+    pub(crate) group_alphas: Option<Vec<f64>>,
+    pub(crate) awq_objective: Vec<(f64, f64)>,
+    pub(crate) gate_up_refit_rounds: usize,
+    pub(crate) down_refit_rounds: usize,
+    pub(crate) train: Option<SplitObjectives>,
+    pub(crate) test: Option<SplitObjectives>,
+}
+
+pub(crate) struct SolverConfig {
+    pub(crate) alphas: Vec<f64>,
+    pub(crate) awq_groups: bool,
+}
+
+/// The weights of one expert (BF16 source widened to f32).
+pub(crate) struct ExpertWeights<'a> {
+    pub(crate) gate_up: &'a [f32],
+    pub(crate) down: &'a [f32],
+    pub(crate) hidden: usize,
+    pub(crate) inter: usize,
+}
+
+impl ExpertWeights<'_> {
+    fn gate_up_rows(&self) -> usize {
+        2 * self.inter
+    }
+
+    fn check(&self) -> Result<(), String> {
+        if self.hidden % GATE_UP_ROTATION != 0 || self.inter % DOWN_ROTATION != 0 {
+            return Err(format!(
+                "hidden {} must be a multiple of {GATE_UP_ROTATION} and the intermediate {} of \
+                 {DOWN_ROTATION}",
+                self.hidden, self.inter
+            ));
+        }
+        if self.gate_up.len() != self.gate_up_rows() * self.hidden
+            || self.down.len() != self.hidden * self.inter
+        {
+            return Err("expert weight lengths do not match hidden/intermediate".to_string());
+        }
+        Ok(())
+    }
+}
+
+fn pack_matrix(
+    rows: usize,
+    k: usize,
+    scales: Vec<u16>,
+    codes: &[u8],
+) -> Result<MatrixCodes, String> {
+    MatrixCodes::from_codes(rows, k, scales, codes)
+}
+
+/// Symmetric RTN, no fold: the record the production symmetric encoder would
+/// write for this expert.
+pub(crate) fn rtn_record(
+    layer: u32,
+    expert: u32,
+    weights: &ExpertWeights<'_>,
+) -> Result<ExpertRecord, String> {
+    weights.check()?;
+    let gate_rows = weights.gate_up_rows();
+    let gate = rotate_rows(
+        weights.gate_up,
+        gate_rows,
+        weights.hidden,
+        GATE_UP_ROTATION,
+        GATE_UP_SEEDS,
+    );
+    let (gate_scales, gate_codes) = sym_grid(&gate, gate_rows, weights.hidden);
+    let down = rotate_rows(
+        weights.down,
+        weights.hidden,
+        weights.inter,
+        DOWN_ROTATION,
+        DOWN_SEEDS,
+    );
+    let (down_scales, down_codes) = sym_grid(&down, weights.hidden, weights.inter);
+    Ok(ExpertRecord {
+        layer,
+        expert,
+        status: RecordStatus::RtnFallback,
+        alpha: 0.0,
+        gate_up: pack_matrix(gate_rows, weights.hidden, gate_scales, &gate_codes)?,
+        down: pack_matrix(weights.hidden, weights.inter, down_scales, &down_codes)?,
+    })
+}
+
+/// RTN `tr(E H E^T)` of unfolded weights, for the baseline column.
+fn rtn_objective(rotated: &[f32], rows: usize, k: usize, h: &Dense) -> f64 {
+    let (scales, codes) = sym_grid(rotated, rows, k);
+    let q = dequant(&scales_f32(&scales), &codes);
+    trace_form(&weighted_error(rotated, &q, rows, None), rows, h)
+}
+
+/// The down objective of a fold `sd` on a Hessian: RTN of the folded rotated
+/// weights against `H' = D^-1 H D^-1` rotated.
+fn folded_down_objective(
+    weights: &ExpertWeights<'_>,
+    h: &Dense,
+    sd: &[f32],
+    rotation: &Fwht,
+) -> f64 {
+    let folded = fold_down(weights.down, weights.hidden, weights.inter, sd);
+    let rotated = rotate_rows(
+        &folded,
+        weights.hidden,
+        weights.inter,
+        DOWN_ROTATION,
+        DOWN_SEEDS,
+    );
+    let mut hessian = fold_hessian(h, sd);
+    rotation.rotate_symmetric(&mut hessian);
+    rtn_objective(&rotated, weights.hidden, weights.inter, &hessian)
+}
+
+/// Calibrated solve of one expert; the full pipeline of the module docs.
+pub(crate) fn solve_expert(
+    layer: u32,
+    expert: u32,
+    weights: &ExpertWeights<'_>,
+    train: &ExpertHessians,
+    test: Option<&ExpertHessians>,
+    config: &SolverConfig,
+) -> Result<(ExpertRecord, ExpertReport), String> {
+    weights.check()?;
+    let (hidden, inter) = (weights.hidden, weights.inter);
+    let gate_rows = weights.gate_up_rows();
+    let gate_rotation = Fwht::new(GATE_UP_ROTATION, GATE_UP_SEEDS);
+    let down_rotation = Fwht::new(DOWN_ROTATION, DOWN_SEEDS);
+
+    // ── alpha search on the train down objective ──
+    let mut awq_objective = Vec::with_capacity(config.alphas.len());
+    let mut best: Option<(f64, f64, Vec<f32>)> = None;
+    for &alpha in &config.alphas {
+        let sd = awq_scales(&train.down_diagonal_raw, alpha);
+        let loss = folded_down_objective(weights, &train.down, &sd, &down_rotation);
+        awq_objective.push((alpha, loss));
+        if loss.is_finite() && best.as_ref().map_or(true, |(score, _, _)| loss < *score) {
+            best = Some((loss, alpha, sd));
+        }
+    }
+    let (mut score, alpha, mut sd) = best
+        .map(|(s, a, sd)| (s, a, sd))
+        .ok_or("no finite AWQ objective")?;
+    let mut group_alphas = None;
+    if config.awq_groups {
+        let mut chosen = vec![alpha; inter / DOWN_ROTATION];
+        for group in 0..inter / DOWN_ROTATION {
+            let slice = group * DOWN_ROTATION..(group + 1) * DOWN_ROTATION;
+            for &candidate in &config.alphas {
+                let mut proposal = sd.clone();
+                proposal[slice.clone()].copy_from_slice(&awq_scales(
+                    &train.down_diagonal_raw[slice.clone()],
+                    candidate,
+                ));
+                let loss = folded_down_objective(weights, &train.down, &proposal, &down_rotation);
+                if loss < score {
+                    score = loss;
+                    sd = proposal;
+                    chosen[group] = candidate;
+                }
+            }
+        }
+        group_alphas = Some(chosen);
+    }
+
+    // ── fold, rotate, solve ──
+    let mut folded_gate = weights.gate_up.to_vec();
+    for row in inter..gate_rows {
+        let divisor = sd[row - inter];
+        for value in &mut folded_gate[row * hidden..(row + 1) * hidden] {
+            *value /= divisor;
+        }
+    }
+    let gate_rotated = rotate_rows(
+        &folded_gate,
+        gate_rows,
+        hidden,
+        GATE_UP_ROTATION,
+        GATE_UP_SEEDS,
+    );
+    drop(folded_gate);
+    let mut gate_h = train.gate_up.clone();
+    gate_rotation.rotate_symmetric(&mut gate_h);
+    let gate_solved = gptq3_matrix(&gate_rotated, gate_rows, hidden, &gate_h)?;
+    drop(gate_h);
+
+    let folded_down = fold_down(weights.down, hidden, inter, &sd);
+    let down_rotated = rotate_rows(&folded_down, hidden, inter, DOWN_ROTATION, DOWN_SEEDS);
+    drop(folded_down);
+    let mut down_h = fold_hessian(&train.down, &sd);
+    down_rotation.rotate_symmetric(&mut down_h);
+    let down_solved = gptq3_matrix(&down_rotated, hidden, inter, &down_h)?;
+    drop(down_h);
+
+    // ── objectives, unfolded domain ──
+    let gate_row_scale: Vec<f32> = (0..gate_rows)
+        .map(|row| if row < inter { 1.0 } else { sd[row - inter] })
+        .collect();
+    let gate_final = dequant(&scales_f32(&gate_solved.scales), &gate_solved.codes);
+    let down_final = dequant(&scales_f32(&down_solved.scales), &down_solved.codes);
+    let unfolded_gate = rotate_rows(
+        weights.gate_up,
+        gate_rows,
+        hidden,
+        GATE_UP_ROTATION,
+        GATE_UP_SEEDS,
+    );
+    let unfolded_down = rotate_rows(weights.down, hidden, inter, DOWN_ROTATION, DOWN_SEEDS);
+    let gate_error_final =
+        weighted_error(&gate_rotated, &gate_final, gate_rows, Some(&gate_row_scale));
+    let down_error_final = weighted_error(&down_rotated, &down_final, hidden, None);
+    let evaluate = |hessians: &ExpertHessians| -> SplitObjectives {
+        let mut gate_h = hessians.gate_up.clone();
+        gate_rotation.rotate_symmetric(&mut gate_h);
+        let mut down_plain = hessians.down.clone();
+        down_rotation.rotate_symmetric(&mut down_plain);
+        let mut down_folded = fold_hessian(&hessians.down, &sd);
+        down_rotation.rotate_symmetric(&mut down_folded);
+        SplitObjectives {
+            gate_up: Objective {
+                rtn: rtn_objective(&unfolded_gate, gate_rows, hidden, &gate_h),
+                final_: trace_form(&gate_error_final, gate_rows, &gate_h),
+            },
+            down: Objective {
+                rtn: rtn_objective(&unfolded_down, hidden, inter, &down_plain),
+                final_: trace_form(&down_error_final, hidden, &down_folded),
+            },
+        }
+    };
+    let train_objectives = evaluate(train);
+    let test_objectives = test.map(evaluate);
+
+    let record = ExpertRecord {
+        layer,
+        expert,
+        status: RecordStatus::Measured,
+        alpha: alpha as f32,
+        gate_up: pack_matrix(gate_rows, hidden, gate_solved.scales, &gate_solved.codes)?,
+        down: pack_matrix(hidden, inter, down_solved.scales, &down_solved.codes)?,
+    };
+    let report = ExpertReport {
+        status: RecordStatus::Measured,
+        reason: None,
+        alpha,
+        group_alphas,
+        awq_objective,
+        gate_up_refit_rounds: gate_solved.refit_rounds,
+        down_refit_rounds: down_solved.refit_rounds,
+        train: Some(train_objectives),
+        test: test_objectives,
+    };
+    Ok((record, report))
+}
+
+fn objective_json(split: &Option<SplitObjectives>) -> Value {
+    let one = |objective: &Objective| {
+        json!({
+            "rtn": objective.rtn,
+            "final": objective.final_,
+            "ratio": if objective.rtn > 0.0 { objective.final_ / objective.rtn } else { 1.0 },
+        })
+    };
+    match split {
+        Some(split) => json!({"gate_up": one(&split.gate_up), "down": one(&split.down)}),
+        None => Value::Null,
+    }
+}
+
+// ─── CLI orchestration ─────────────────────────────────────────────────────
+
+fn parse_expert_list(text: &str, experts: usize) -> Result<Vec<usize>, String> {
+    let mut out = Vec::new();
+    for part in text.split(',').filter(|p| !p.trim().is_empty()) {
+        let (a, b) = match part.split_once('-') {
+            Some((a, b)) => (a, b),
+            None => (part, part),
+        };
+        let (a, b): (usize, usize) = (
+            a.trim()
+                .parse()
+                .map_err(|_| format!("bad expert `{part}`"))?,
+            b.trim()
+                .parse()
+                .map_err(|_| format!("bad expert `{part}`"))?,
+        );
+        if a > b || b >= experts {
+            return Err(format!("expert range `{part}` outside 0..{experts}"));
+        }
+        out.extend(a..=b);
+    }
+    out.sort_unstable();
+    out.dedup();
+    Ok(out)
+}
+
+struct Capture {
+    json: Value,
+    sidecar: HessianSidecar,
+    json_sha256: String,
+}
+
+fn open_capture(dir: &Path, layer: usize) -> Result<Capture, String> {
+    let json_path = dir.join(format!("L{layer:02}.json"));
+    let text = fs::read(&json_path).map_err(|e| format!("read {}: {e}", json_path.display()))?;
+    let json: Value =
+        serde_json::from_slice(&text).map_err(|e| format!("parse {}: {e}", json_path.display()))?;
+    if json["schema"] != "hipfire.qwen4.hessian_capture.layer.v1" || json["layer"] != layer {
+        return Err(format!(
+            "{} is not the layer-{layer} capture receipt",
+            json_path.display()
+        ));
+    }
+    if json["weights"] != "p2" && json["weights"] != "both" {
+        return Err(format!("{} holds no p2 Hessian", json_path.display()));
+    }
+    let p2 = dir.join(format!("L{layer:02}.p2.hfhs"));
+    let sidecar = HessianSidecar::open(&p2).map_err(|e| format!("open {}: {e}", p2.display()))?;
+    Ok(Capture {
+        json,
+        sidecar,
+        json_sha256: sha256_hex(&text),
+    })
+}
+
+fn counts(json: &Value, key: &str) -> Result<Vec<u64>, String> {
+    json[key]
+        .as_array()
+        .ok_or_else(|| format!("capture receipt has no `{key}` array"))?
+        .iter()
+        .map(|v| {
+            v.as_u64()
+                .ok_or_else(|| format!("`{key}` holds a non-integer"))
+        })
+        .collect()
+}
+
+fn load_hessians(
+    capture: &Capture,
+    layer: usize,
+    expert: usize,
+    hidden: usize,
+    inter: usize,
+    count: u64,
+) -> Result<ExpertHessians, String> {
+    let prefix = format!("model.language_model.layers.{layer}.mlp.experts");
+    let fetch = |matrix: &str, k: usize| -> Result<_, String> {
+        let name = format!("{prefix}.{matrix}");
+        let record = capture
+            .sidecar
+            .get(&name, expert as u32)
+            .ok_or_else(|| format!("Hessian record {name}[{expert}] is missing"))?;
+        if record.k != k {
+            return Err(format!("{name}[{expert}] has K={}, expected {k}", record.k));
+        }
+        Ok(record)
+    };
+    let gate_up = fetch("gate_up_proj", hidden)?;
+    let down = fetch("down_proj", inter)?;
+    ExpertHessians::from_sums(gate_up.iter_f64(), hidden, down.iter_f64(), inter, count)
+}
+
+struct ModelWeights {
+    files: BTreeMap<String, SafetensorsFile>,
+    names: BTreeMap<String, String>,
+}
+
+impl ModelWeights {
+    fn open(dir: &Path, layer: usize) -> Result<Self, String> {
+        let needed = [
+            format!("model.language_model.layers.{layer}.mlp.experts.gate_up_proj"),
+            format!("model.language_model.layers.{layer}.mlp.experts.down_proj"),
+        ];
+        let index_path = dir.join("model.safetensors.index.json");
+        let shard_of: BTreeMap<String, String> = if index_path.is_file() {
+            let index: Value = serde_json::from_slice(
+                &fs::read(&index_path)
+                    .map_err(|e| format!("read {}: {e}", index_path.display()))?,
+            )
+            .map_err(|e| format!("parse {}: {e}", index_path.display()))?;
+            needed
+                .iter()
+                .map(|name| {
+                    index["weight_map"][name]
+                        .as_str()
+                        .map(|shard| (name.clone(), shard.to_string()))
+                        .ok_or_else(|| format!("{name} is not in the checkpoint index"))
+                })
+                .collect::<Result<_, _>>()?
+        } else {
+            needed
+                .iter()
+                .map(|name| (name.clone(), "model.safetensors".to_string()))
+                .collect()
+        };
+        let mut files = BTreeMap::new();
+        for shard in shard_of.values() {
+            if !files.contains_key(shard) {
+                let path = dir.join(shard);
+                let file = SafetensorsFile::open(&path)
+                    .map_err(|e| format!("open {}: {e}", path.display()))?;
+                files.insert(shard.clone(), file);
+            }
+        }
+        Ok(Self {
+            files,
+            names: shard_of,
+        })
+    }
+
+    /// Expert `e` of a stacked `[E, rows, k]` BF16 tensor, widened to f32.
+    fn expert(
+        &self,
+        name: &str,
+        expert: usize,
+        experts: usize,
+        rows: usize,
+        k: usize,
+    ) -> Result<Vec<f32>, String> {
+        let shard = &self.names[name];
+        let (meta, bytes) = self.files[shard]
+            .tensor_data(name)
+            .ok_or_else(|| format!("{name} is missing from {shard}"))?;
+        if meta.dtype != "BF16" || meta.shape != [experts, rows, k] {
+            return Err(format!(
+                "{name} is {} {:?}, expected BF16 [{experts}, {rows}, {k}]",
+                meta.dtype, meta.shape
+            ));
+        }
+        let span = rows * k * 2;
+        Ok(bytes[expert * span..(expert + 1) * span]
+            .chunks_exact(2)
+            .map(|pair| bf16_to_f32(u16::from_le_bytes([pair[0], pair[1]])))
+            .collect())
+    }
+}
+
+fn write_atomic(path: &Path, bytes: &[u8]) -> Result<(), String> {
+    let temporary = path.with_extension(format!(
+        "{}.partial",
+        path.extension().and_then(|e| e.to_str()).unwrap_or("tmp")
+    ));
+    fs::write(&temporary, bytes).map_err(|e| format!("write {}: {e}", temporary.display()))?;
+    fs::rename(&temporary, path)
+        .map_err(|e| format!("rename {} to {}: {e}", temporary.display(), path.display()))
+}
+
+fn peak_rss_kib() -> u64 {
+    // SAFETY: `getrusage` only writes the zero-initialized struct we pass.
+    unsafe {
+        let mut usage: libc::rusage = std::mem::zeroed();
+        if libc::getrusage(libc::RUSAGE_SELF, &mut usage) == 0 {
+            usage.ru_maxrss as u64
+        } else {
+            0
+        }
+    }
+}
+
+struct LayerContext<'a> {
+    layer: usize,
+    experts: usize,
+    hidden: usize,
+    inter: usize,
+    min_tokens: u64,
+    config: SolverConfig,
+    train: Capture,
+    test: Option<Capture>,
+    train_count: Vec<u64>,
+    test_count: Vec<u64>,
+    count_even: Vec<u64>,
+    count_odd: Vec<u64>,
+    weights: ModelWeights,
+    out_dir: &'a Path,
+}
+
+/// Solve one expert and write its record and report; returns the report JSON.
+fn process_expert(ctx: &LayerContext<'_>, expert: usize) -> Result<Value, String> {
+    let started = Instant::now();
+    let layer = ctx.layer;
+    let prefix = format!("model.language_model.layers.{layer}.mlp.experts");
+    let gate_up = ctx.weights.expert(
+        &format!("{prefix}.gate_up_proj"),
+        expert,
+        ctx.experts,
+        2 * ctx.inter,
+        ctx.hidden,
+    )?;
+    let down = ctx.weights.expert(
+        &format!("{prefix}.down_proj"),
+        expert,
+        ctx.experts,
+        ctx.hidden,
+        ctx.inter,
+    )?;
+    let weights = ExpertWeights {
+        gate_up: &gate_up,
+        down: &down,
+        hidden: ctx.hidden,
+        inter: ctx.inter,
+    };
+    let admitted = ctx.count_even[expert].min(ctx.count_odd[expert]) >= ctx.min_tokens
+        && ctx.train_count[expert] > 0;
+    let mut fallback_reason = (!admitted).then(|| {
+        format!(
+            "below the {}-token floor on a parity half (even {}, odd {})",
+            ctx.min_tokens, ctx.count_even[expert], ctx.count_odd[expert]
+        )
+    });
+    let solved = if admitted {
+        let attempt = (|| {
+            let train = load_hessians(
+                &ctx.train,
+                layer,
+                expert,
+                ctx.hidden,
+                ctx.inter,
+                ctx.train_count[expert],
+            )?;
+            let test = match &ctx.test {
+                Some(capture) if ctx.test_count[expert] > 0 => Some(load_hessians(
+                    capture,
+                    layer,
+                    expert,
+                    ctx.hidden,
+                    ctx.inter,
+                    ctx.test_count[expert],
+                )?),
+                _ => None,
+            };
+            solve_expert(
+                layer as u32,
+                expert as u32,
+                &weights,
+                &train,
+                test.as_ref(),
+                &ctx.config,
+            )
+        })();
+        match attempt {
+            Ok(done) => Some(done),
+            Err(error) => {
+                fallback_reason = Some(format!("solver failed: {error}"));
+                None
+            }
+        }
+    } else {
+        None
+    };
+    let (record, report) = match solved {
+        Some(done) => done,
+        None => {
+            let record = rtn_record(layer as u32, expert as u32, &weights)?;
+            let report = ExpertReport {
+                status: RecordStatus::RtnFallback,
+                reason: fallback_reason,
+                alpha: 0.0,
+                group_alphas: None,
+                awq_objective: Vec::new(),
+                gate_up_refit_rounds: 0,
+                down_refit_rounds: 0,
+                train: None,
+                test: None,
+            };
+            (record, report)
+        }
+    };
+    let bytes = record.encode();
+    let sha256 = sha256_hex(&bytes);
+    let dir = ctx.out_dir.join(record_dir_name(layer));
+    let file = record_file_name(expert);
+    write_atomic(&dir.join(&file), &bytes)?;
+    let summary = json!({
+        "expert": expert,
+        "status": report.status.as_str(),
+        "reason": report.reason,
+        "file": file,
+        "sha256": sha256,
+        "alpha": report.alpha,
+        "group_alphas": report.group_alphas,
+        "awq_objective": report.awq_objective.iter().map(|(a, l)| json!([a, l])).collect::<Vec<_>>(),
+        "gate_up_refit_rounds": report.gate_up_refit_rounds,
+        "down_refit_rounds": report.down_refit_rounds,
+        "count_train": ctx.train_count[expert],
+        "count_test": ctx.test_count[expert],
+        "count_even": ctx.count_even[expert],
+        "count_odd": ctx.count_odd[expert],
+        "train": objective_json(&report.train),
+        "test": objective_json(&report.test),
+        "seconds": started.elapsed().as_secs_f64(),
+    });
+    let sidecar = serde_json::to_vec_pretty(&summary).map_err(|e| e.to_string())?;
+    write_atomic(&dir.join(format!("E{expert:03}.json")), &sidecar)?;
+    Ok(summary)
+}
+
+fn run_solve(args: &SolveArgs) -> Result<String, String> {
+    if args.workers == 0 {
+        return Err("--workers must be at least 1".to_string());
+    }
+    if args.alphas.is_empty() || args.alphas.iter().any(|a| !a.is_finite() || *a < 0.0) {
+        return Err("--alphas must be non-negative finite numbers".to_string());
+    }
+    // Every worker is single-threaded; faer's Cholesky follows the global setting.
+    faer::set_global_parallelism(Par::Seq);
+    let layer = args.layer;
+    let train = open_capture(&args.capture, layer)?;
+    let test = args
+        .test_capture
+        .as_deref()
+        .map(|dir| open_capture(dir, layer))
+        .transpose()?;
+    let geometry = &train.json["geometry"];
+    let (hidden, inter, experts) = (
+        geometry["hidden"]
+            .as_u64()
+            .ok_or("capture geometry has no `hidden`")? as usize,
+        geometry["moe_intermediate"]
+            .as_u64()
+            .ok_or("capture geometry has no `moe_intermediate`")? as usize,
+        geometry["experts"]
+            .as_u64()
+            .ok_or("capture geometry has no `experts`")? as usize,
+    );
+    if let Some(test) = &test {
+        if test.json["geometry"] != train.json["geometry"] {
+            return Err("train and test captures disagree on geometry".to_string());
+        }
+        if train.json["split"] != "even" || test.json["split"] != "odd" {
+            return Err(format!(
+                "--test-capture needs a train capture with split `even` and a test capture \
+                 with split `odd`, got `{}` and `{}`; a shared window would leak into the \
+                 held-out objective",
+                train.json["split"], test.json["split"]
+            ));
+        }
+        if train.json["window_tokens"] != test.json["window_tokens"] {
+            return Err("train and test captures use different window sizes".to_string());
+        }
+    }
+    let train_count = counts(&train.json, "count")?;
+    let test_count = match &test {
+        Some(test) => counts(&test.json, "count")?,
+        None => vec![0; experts],
+    };
+    let (count_even, count_odd) = (
+        counts(&train.json, "count_even")?,
+        counts(&train.json, "count_odd")?,
+    );
+    for (name, values) in [
+        ("count", &train_count),
+        ("test count", &test_count),
+        ("count_even", &count_even),
+        ("count_odd", &count_odd),
+    ] {
+        if values.len() != experts {
+            return Err(format!(
+                "{name} has {} entries for {experts} experts",
+                values.len()
+            ));
+        }
+    }
+    let weights = ModelWeights::open(&args.model, layer)?;
+    let selected = match &args.experts {
+        Some(list) => parse_expert_list(list, experts)?,
+        None => (0..experts).collect(),
+    };
+
+    let layer_dir = args.out.join(record_dir_name(layer));
+    let receipt_path = args.out.join(receipt_file_name(layer));
+    if receipt_path.exists() && !args.force {
+        return Err(format!(
+            "{} exists; pass --force to re-solve the layer",
+            receipt_path.display()
+        ));
+    }
+    if args.force && layer_dir.exists() {
+        fs::remove_dir_all(&layer_dir)
+            .map_err(|e| format!("clear {}: {e}", layer_dir.display()))?;
+    }
+    if args.force && receipt_path.exists() {
+        fs::remove_file(&receipt_path)
+            .map_err(|e| format!("remove {}: {e}", receipt_path.display()))?;
+    }
+    fs::create_dir_all(&layer_dir).map_err(|e| format!("create {}: {e}", layer_dir.display()))?;
+
+    let ctx = LayerContext {
+        layer,
+        experts,
+        hidden,
+        inter,
+        min_tokens: args.min_tokens,
+        config: SolverConfig {
+            alphas: args.alphas.clone(),
+            awq_groups: args.awq_groups,
+        },
+        train,
+        test,
+        train_count,
+        test_count,
+        count_even,
+        count_odd,
+        weights,
+        out_dir: &args.out,
+    };
+    let pending: Vec<usize> = selected
+        .iter()
+        .copied()
+        .filter(|&e| {
+            !(layer_dir.join(record_file_name(e)).is_file()
+                && layer_dir.join(format!("E{e:03}.json")).is_file())
+        })
+        .collect();
+    eprintln!(
+        "qwen4-gptq3: layer {layer}: {} of {} selected experts to solve with {} workers",
+        pending.len(),
+        selected.len(),
+        args.workers
+    );
+    let started = Instant::now();
+    let pool = rayon::ThreadPoolBuilder::new()
+        .num_threads(args.workers)
+        .build()
+        .map_err(|e| format!("build worker pool: {e}"))?;
+    let done = std::sync::atomic::AtomicUsize::new(0);
+    let total = pending.len();
+    let results: Vec<Result<Value, String>> = pool.install(|| {
+        pending
+            .par_iter()
+            .map(|&expert| {
+                let result = process_expert(&ctx, expert);
+                let n = done.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+                if let Ok(summary) = &result {
+                    eprintln!(
+                        "qwen4-gptq3: layer {layer} expert {expert} {} alpha {} ({n}/{total}, {:.1}s, elapsed {:.0}s)",
+                        summary["status"].as_str().unwrap_or("?"),
+                        summary["alpha"],
+                        summary["seconds"].as_f64().unwrap_or(0.0),
+                        started.elapsed().as_secs_f64()
+                    );
+                }
+                result
+            })
+            .collect()
+    });
+    for result in &results {
+        if let Err(error) = result {
+            return Err(error.clone());
+        }
+    }
+
+    // The receipt is written once every expert of the layer has a record.
+    let mut records = Vec::with_capacity(experts);
+    for expert in 0..experts {
+        let path = layer_dir.join(format!("E{expert:03}.json"));
+        match fs::read(&path) {
+            Ok(bytes) => records.push(
+                serde_json::from_slice::<Value>(&bytes)
+                    .map_err(|e| format!("parse {}: {e}", path.display()))?,
+            ),
+            Err(_) => {
+                return Ok(format!(
+                    "layer {layer}: {} of {experts} experts have records; receipt not written",
+                    records.len()
+                ));
+            }
+        }
+    }
+    let mut measured = 0usize;
+    let mut fallback = 0usize;
+    let mut sums = [[0.0f64; 4]; 2]; // [train, test] x [gate rtn, gate final, down rtn, down final]
+    let mut alphas: Vec<f64> = Vec::new();
+    let mut seconds = 0.0f64;
+    for record in &records {
+        seconds += record["seconds"].as_f64().unwrap_or(0.0);
+        if record["status"] == "measured" {
+            measured += 1;
+            alphas.push(record["alpha"].as_f64().unwrap_or(0.0));
+            for (slot, split) in ["train", "test"].iter().enumerate() {
+                if record[split].is_null() {
+                    continue;
+                }
+                for (offset, (matrix, key)) in [
+                    ("gate_up", "rtn"),
+                    ("gate_up", "final"),
+                    ("down", "rtn"),
+                    ("down", "final"),
+                ]
+                .iter()
+                .enumerate()
+                {
+                    sums[slot][offset] += record[split][matrix][key].as_f64().unwrap_or(0.0);
+                }
+            }
+        } else {
+            fallback += 1;
+        }
+    }
+    alphas.sort_by(f64::total_cmp);
+    let pooled = |slot: usize| {
+        let s = &sums[slot];
+        if s[0] == 0.0 && s[2] == 0.0 {
+            return Value::Null;
+        }
+        json!({
+            "gate_up_ratio": s[1] / s[0], "down_ratio": s[3] / s[2],
+            "gate_up_rtn": s[0], "gate_up_final": s[1], "down_rtn": s[2], "down_final": s[3],
+        })
+    };
+    let train_run = &ctx.train;
+    let receipt = json!({
+        "schema": RECEIPT_SCHEMA,
+        "calibration": CALIBRATION,
+        "layer": layer,
+        "experts": experts,
+        "gate_up": {"rows": 2 * inter, "k": hidden, "format": "MQ4G256V2", "rotation": GATE_UP_ROTATION},
+        "down": {"rows": hidden, "k": inter, "format": "MQ4G128V2", "rotation": DOWN_ROTATION},
+        "grid": "symmetric, z = f16(-8 s)",
+        "method": {
+            "awq": "fold into up rows and down columns, alpha searched on the train down quadratic form",
+            "gptq": {"damping": DAMP_FRACTION, "order": "descending diagonal", "block": GPTQ_BLOCK},
+            "scale_refit_rounds_max": MAX_REFIT_ROUNDS,
+            "alphas": args.alphas,
+            "awq_groups": args.awq_groups,
+            "min_tokens_per_half": args.min_tokens,
+            "objective": "tr((Wq-W) H (Wq-W)^T) / routed tokens, unfolded weight domain",
+        },
+        "capture": {
+            "train_receipt_sha256": train_run.json_sha256,
+            "test_receipt_sha256": ctx.test.as_ref().map(|t| t.json_sha256.clone()),
+            "train_split": train_run.json["split"],
+            "run": train_run.json["run"],
+        },
+        "summary": {
+            "measured": measured,
+            "rtn_fallback": fallback,
+            "alpha_median": alphas.get(alphas.len() / 2),
+            "train": pooled(0),
+            "test": pooled(1),
+            "expert_seconds_total": seconds,
+            "peak_rss_kib_last_run": peak_rss_kib(),
+        },
+        "records": records,
+    });
+    write_atomic(
+        &receipt_path,
+        (serde_json::to_string_pretty(&receipt).map_err(|e| e.to_string())? + "\n").as_bytes(),
+    )?;
+    Ok(format!(
+        "layer {layer}: {measured} measured, {fallback} rtn_fallback; receipt {}",
+        receipt_path.display()
+    ))
+}
+
+#[cfg(test)]
+mod tests;

@@ -1173,7 +1173,12 @@ pub(crate) fn run() {
         let result = if args.vision_only {
             crate::qwen4::run_vision_cli(Path::new(input), Path::new(&args.output))
         } else {
-            crate::qwen4::run_cli_with_mode(Path::new(input), Path::new(&args.output), mode)
+            crate::qwen4::run_cli_with_mode(
+                Path::new(input),
+                Path::new(&args.output),
+                mode,
+                args.qwen4_expert_codes.as_deref(),
+            )
         };
         match result {
             Ok(summary) => {
@@ -1190,6 +1195,16 @@ pub(crate) fn run() {
                     summary.predicted_output_bytes,
                     summary.scratch_high_water_bytes
                 );
+                if let Some(calibration) = summary.expert_codes {
+                    eprintln!(
+                        "qwen4: expert codes: {} expert matrices from records ({} measured, {} \
+                         rtn_fallback), {} symmetric-RTN fallback without a record",
+                        calibration.from_records(),
+                        calibration.measured_matrices,
+                        calibration.rtn_fallback_matrices,
+                        calibration.no_record_matrices
+                    );
+                }
                 return;
             }
             Err(error) => {

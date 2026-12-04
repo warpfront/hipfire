@@ -128,6 +128,7 @@ pub(crate) fn run_vision_cli(input: &Path, output: &Path) -> Result<Qwen4Summary
         external_ple_bytes: 0,
         predicted_output_bytes,
         scratch_high_water_bytes,
+        expert_codes: None,
     })
 }
 
