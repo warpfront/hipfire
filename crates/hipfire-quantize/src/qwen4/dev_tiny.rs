@@ -44,10 +44,10 @@ use super::{
     capacity_preflight, checked_bf16_bytes, checked_product, i64_role, is_vision_tensor,
     load_inventory, load_optional_config, load_tokenizer_metadata, matrix_quant_type,
     predicted_output_bytes, publish_qwen4, quantized_data_len_for_dtype, qwen4_quantized_dtype,
-    read_i64_array, shape_u32, source_paths, stream_entry, sync_file, temporary_output_path,
-    validate_row_chunk, EntryKind, I64Role, PlannedEntry, PleMetadata, Qwen4Error, Qwen4ReopenPlan,
-    Qwen4Summary, ScratchTracker, SourceTensor, TokenizerMetadata, DEFAULT_ROW_CHUNK,
-    MAX_CHUNK_BYTES, QWEN4_ARCH_ID, QWEN4_I64_QUANT_TYPE, QWEN4_PLE_VERSION,
+    read_i64_array, shape_u32, source_model_type, source_paths, stream_entry, sync_file,
+    temporary_output_path, validate_row_chunk, EntryKind, I64Role, PlannedEntry, PleMetadata,
+    Qwen4Error, Qwen4ReopenPlan, Qwen4Summary, ScratchTracker, SourceTensor, TokenizerMetadata,
+    DEFAULT_ROW_CHUNK, MAX_CHUNK_BYTES, QWEN4_ARCH_ID, QWEN4_I64_QUANT_TYPE, QWEN4_PLE_VERSION,
 };
 use crate::quant_fwht::gen_fwht_signs;
 
@@ -480,7 +480,7 @@ fn build_dev_metadata(
     root.insert("arch_id".to_string(), json!(QWEN4_ARCH_ID));
     root.insert(
         "model_type".to_string(),
-        Value::String("qwen4_exp".to_string()),
+        Value::String(source_model_type(Some(config_value))),
     );
     root.insert("config".to_string(), config_value.clone());
     root.insert(

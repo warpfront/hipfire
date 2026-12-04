@@ -10,6 +10,12 @@
 //! logical rows, and writes the HFQM index before any large payload is copied.
 //! No source tensor (and in particular no stacked expert tensor or PLE shard) is
 //! ever collected into one `Vec<u8>`.
+//!
+//! Production admission is config/index-driven.  The expected shard, tensor,
+//! I64, vision and output-entry counts, the PLE row geometry and the routed
+//! expert geometry are derived from the parsed `config.json` and the source's
+//! own safetensors index; the Flash-Next numbers survive only as a checked
+//! case ([`FlashNextPins`]) applied when the parsed profile is Flash-Next.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::env;
@@ -19,7 +25,8 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use hipfire_arch_qwen4::config::Qwen4Config;
+use hipfire_arch_qwen4::config::{Qwen4Config, Qwen4FfnConfig, Qwen4PleConfig};
+use hipfire_arch_qwen4::ple::PleHashMetadata;
 use hipfire_arch_qwen4::weights::{Qwen4Manifest, ROUTED_DOWN_DTYPE, ROUTED_GATE_UP_DTYPE};
 use hipfire_runtime::weight_manifest::ShardPolicy;
 use rdna_compute::DType;
@@ -73,20 +80,9 @@ use hipfire_quantize::float16::bf16_to_f32;
 pub(crate) const QWEN4_ARCH_ID: u32 = 16;
 
 const QWEN4_PLE_VERSION: u32 = 1;
-const PLE_SHARD_COUNT: usize = 128;
-const PLE_ROWS_PER_SHARD: u64 = 2_500_012;
-const PLE_ROW_WIDTH: u64 = 160;
-/// Encoded bytes of one external PLE row.  PLE_ROW_WIDTH is a multiple of the
-/// Q8F16 block, so five blocks cover a row exactly and a chunk-wide quantization
-/// never straddles two rows.
-const PLE_ENCODED_ROW_BYTES: u64 = (PLE_ROW_WIDTH / Q8F16_BLOCK_SIZE) * Q8F16_BLOCK_BYTES;
-const PLE_HEAD_COUNT: usize = 16;
-const PLE_NGRAM_SIZE: u32 = 3;
-const ROUTED_EXPERTS: u64 = 512;
-const ROUTER_TOP_K: u32 = 10;
-const HIDDEN_WIDTH: u64 = 2_560;
-const GATE_UP_INTERMEDIATE: u64 = 1_280;
-const DOWN_INTERMEDIATE: u64 = 640;
+/// The three exact I64 hash-metadata arrays a PLE-carrying checkpoint holds
+/// (layer multipliers, head offsets, head vocabulary sizes).
+const PLE_I64_RECORD_COUNT: usize = 3;
 const MQ4G256V2_GROUP_SIZE: u64 = 256;
 const MQ4G256V2_GROUP_BYTES: u64 = 136;
 const MQ4G128V2_GROUP_SIZE: u64 = 128;
@@ -119,31 +115,85 @@ const MAX_HEADER_BYTES: u64 = 64 * 1024 * 1024;
 const MAX_CONFIG_BYTES: u64 = 16 * 1024 * 1024;
 const MAX_REOPEN_REGION_BYTES: u64 = 64 * 1024 * 1024;
 const MAX_TOKENIZER_BYTES: u64 = 64 * 1024 * 1024;
+/// Admission numbers of the pinned Qwen3.8-Flash-Next checkpoint.
+///
+/// Production admission is config/index-driven: the expected shard, tensor,
+/// I64, vision and output-entry counts and the PLE / MoE geometry are derived
+/// from the parsed config, its manifest and the source's own shard index (see
+/// [`SourceAdmission`] and [`ModelGeometry`]), so another pinned MoE profile
+/// is admitted without touching this table.  When the parsed profile is
+/// Flash-Next, [`FlashNextPins::check`] additionally asserts every derived
+/// value against the table, so a Flash-Next config that drifts from the pinned
+/// checkpoint is still refused.  The stock-FP8 recipes, which only ever read
+/// the Flash-Next checkpoint, use the table directly.
+///
 /// The pinned checkpoint contains 1,658 records: 1,655 BF16 (including the
 /// positively excluded vision tower) and three exact I64 metadata arrays.
-const PINNED_SOURCE_TENSOR_COUNT: usize = 1_658;
-const PINNED_BF16_TENSOR_COUNT: usize = 1_655;
-const PINNED_I64_TENSOR_COUNT: usize = 3;
-const PINNED_VISION_TENSOR_COUNT: usize = 333;
-const PINNED_OUTPUT_ENTRY_COUNT: usize = 1_325;
-// Derived from the pinned config plus all 1,658 safetensors headers.  The
-// payload is not read to compute this value; it is used as a regression anchor
-// for the production preflight's dynamic prediction.
-#[cfg(test)]
-const PINNED_METADATA_BYTES: u64 = 4_000;
-#[cfg(test)]
-const PINNED_INDEX_BYTES: u64 = 116_418;
-#[cfg(test)]
-const PINNED_PAYLOAD_BYTES: u64 = 177_986_811_416;
-/// Two tier changes move the pinned checkpoint's stored size away from its
-/// source payload: the Q8 trunk tier (3,759,329,280 B below the previously
-/// pinned matrices) and the PLE row tier (128 x 2,500,012 x (320 - 170) =
-/// 48,000,230,400 B). Both terms are asserted in
-/// `pinned_output_prediction_is_exact_before_payload_reads`, so a drift in
-/// either tier trips the anchor.
-#[cfg(test)]
-const PINNED_PREDICTED_OUTPUT_BYTES: u64 = 126_227_374_616;
-const PINNED_SHARD_COUNT: usize = 131;
+#[derive(Clone, Copy, Debug)]
+struct FlashNextPins {
+    shard_count: usize,
+    source_tensor_count: usize,
+    bf16_tensor_count: usize,
+    i64_tensor_count: usize,
+    vision_tensor_count: usize,
+    output_entry_count: usize,
+    ple_shard_count: usize,
+    ple_shard_rows: u64,
+    ple_row_width: u64,
+    ple_head_count: usize,
+    ple_padding_multiple: u64,
+    routed_experts: u64,
+    router_top_k: u32,
+    hidden_width: u64,
+    /// Stacked gate+up rows per expert (`2 * moe_intermediate_size`).
+    gate_up_rows: u64,
+    /// Routed down-projection K (`moe_intermediate_size`).
+    down_k: u64,
+    // Derived from the pinned config plus all 1,658 safetensors headers.  The
+    // payload is not read to compute these values; they are regression anchors
+    // for the production preflight's dynamic prediction.
+    #[cfg(test)]
+    metadata_bytes: u64,
+    #[cfg(test)]
+    index_bytes: u64,
+    #[cfg(test)]
+    payload_bytes: u64,
+    /// Two tier changes move the pinned checkpoint's stored size away from its
+    /// source payload: the Q8 trunk tier (3,759,329,280 B below the previously
+    /// pinned matrices) and the PLE row tier (128 x 2,500,012 x (320 - 170) =
+    /// 48,000,230,400 B). Both terms are asserted in
+    /// `pinned_output_prediction_is_exact_before_payload_reads`, so a drift in
+    /// either tier trips the anchor.
+    #[cfg(test)]
+    predicted_output_bytes: u64,
+}
+
+const FLASH_NEXT_PINS: FlashNextPins = FlashNextPins {
+    shard_count: 131,
+    source_tensor_count: 1_658,
+    bf16_tensor_count: 1_655,
+    i64_tensor_count: 3,
+    vision_tensor_count: 333,
+    output_entry_count: 1_325,
+    ple_shard_count: 128,
+    ple_shard_rows: 2_500_012,
+    ple_row_width: 160,
+    ple_head_count: 16,
+    ple_padding_multiple: 128,
+    routed_experts: 512,
+    router_top_k: 10,
+    hidden_width: 2_560,
+    gate_up_rows: 1_280,
+    down_k: 640,
+    #[cfg(test)]
+    metadata_bytes: 4_000,
+    #[cfg(test)]
+    index_bytes: 116_418,
+    #[cfg(test)]
+    payload_bytes: 177_986_811_416,
+    #[cfg(test)]
+    predicted_output_bytes: 126_227_374_616,
+};
 /// Default bounded source row chunk. Quantized matrices derive a smaller
 /// physical chunk when raw BF16, decoded F32, and encoded output together
 /// approach the 96 MiB aggregate scratch ceiling.
@@ -307,33 +357,40 @@ pub(crate) fn write_qwen4_artifact(options: &Qwen4Options<'_>) -> Result<Qwen4Su
         )));
     }
     let source = source_paths(options.input)?;
-    validate_source_shard_count(&source, options.mode)?;
-    let tensors = load_inventory(&source)?;
-    validate_source_inventory(&tensors, options.mode)?;
     let config_value = load_optional_config(&source)?.ok_or_else(|| {
         Qwen4Error::Invalid("Qwen4 input is missing required config.json".to_string())
     })?;
     if options.mode == Qwen4Mode::CompactFixture {
+        let tensors = load_inventory(&source)?;
         return write_compact_artifact(options, &source, tensors, &config_value);
     }
-    let tokenizer = load_tokenizer_metadata(&source)?;
+    // Production admission is config/index-driven: the expectations below come
+    // from the parsed config, its manifest and the source's own shard index.
+    // Only a Flash-Next profile is additionally held to the pinned numbers.
     let config = Qwen4Config::from_value(&config_value)
         .map_err(|error| Qwen4Error::Invalid(format!("Qwen4 config is invalid: {error}")))?;
     let manifest = Qwen4Manifest::build(&config).map_err(|error| {
         Qwen4Error::Invalid(format!("Qwen4 manifest could not be built: {error}"))
     })?;
+    let geometry = ModelGeometry::from_config(&config)?;
+    let admission = SourceAdmission::derive(
+        &config,
+        &manifest,
+        &config_value,
+        validate_source_shards(&source)?,
+    )?;
+    if config.profile.is_flash_next() {
+        FLASH_NEXT_PINS.check(&admission, &geometry)?;
+    }
+    let tensors = load_inventory(&source)?;
+    admission.validate_inventory(&tensors)?;
+    let tokenizer = load_tokenizer_metadata(&source)?;
 
-    let plan = plan_entries(tensors, options.row_chunk, &manifest)?;
+    let plan = plan_entries(tensors, options.row_chunk, &manifest, &geometry)?;
     let ple_metadata = plan.ple_metadata.as_ref().ok_or_else(|| {
         Qwen4Error::Invalid("Qwen4 plan did not produce PLE metadata".to_string())
     })?;
-    if plan.entries.len() != PINNED_OUTPUT_ENTRY_COUNT {
-        return Err(Qwen4Error::Invalid(format!(
-            "Qwen4 output manifest has {} entries, expected pinned {}",
-            plan.entries.len(),
-            PINNED_OUTPUT_ENTRY_COUNT
-        )));
-    }
+    admission.validate_output(plan.entries.len())?;
     let metadata_json = build_metadata(Some(&config_value), &plan, ple_metadata, Some(&tokenizer))?;
     if plan.entries.len() > u32::MAX as usize {
         return Err(Qwen4Error::Invalid(format!(
@@ -399,7 +456,7 @@ pub(crate) fn write_qwen4_artifact(options: &Qwen4Options<'_>) -> Result<Qwen4Su
     // Reopen without mmap'ing the large payload.  The plan reader checks the
     // header/index extents, qtypes, shapes, and exact byte ranges against the
     // precomputed stream plan before retaining only index-sized allocations.
-    let reopened = match Qwen4ReopenPlan::open(&temporary) {
+    let reopened = match Qwen4ReopenPlan::open_for(&temporary, &plan.geometry.ple) {
         Ok(plan) => plan,
         Err(error) => {
             let _ = fs::remove_file(&temporary);
@@ -523,6 +580,7 @@ fn plan_compact_entries(
     tensors: Vec<SourceTensor>,
     row_chunk: usize,
 ) -> Result<EntryPlan, Qwen4Error> {
+    let geometry = ModelGeometry::flash_next();
     let mut metadata_sources = BTreeMap::<I64Role, SourceTensor>::new();
     let mut ple_sources = BTreeMap::<usize, SourceTensor>::new();
     let mut resident = Vec::new();
@@ -538,7 +596,7 @@ fn plan_compact_entries(
             }
             let expected = match role {
                 I64Role::Multipliers => 3,
-                I64Role::VocabSizes | I64Role::Offsets => PLE_HEAD_COUNT,
+                I64Role::VocabSizes | I64Role::Offsets => geometry.ple.head_count,
             };
             if tensor.shape != [expected as u64] || tensor.data_len() != (expected * 8) as u64 {
                 return Err(Qwen4Error::Invalid(format!(
@@ -554,11 +612,13 @@ fn plan_compact_entries(
             continue;
         }
         if let Some(index) = ple_shard_index(&tensor.name) {
-            if tensor.dtype != "BF16" || tensor.shape.len() != 2 || tensor.shape[1] != PLE_ROW_WIDTH
+            if tensor.dtype != "BF16"
+                || tensor.shape.len() != 2
+                || tensor.shape[1] != geometry.ple.row_width
             {
                 return Err(Qwen4Error::Invalid(format!(
-                    "{} compact fixture PLE must be BF16 [rows, {PLE_ROW_WIDTH}]",
-                    tensor.name
+                    "{} compact fixture PLE must be BF16 [rows, {}]",
+                    tensor.name, geometry.ple.row_width
                 )));
             }
             let expected = checked_bf16_bytes(&tensor.shape, &tensor.name)?;
@@ -644,8 +704,8 @@ fn plan_compact_entries(
     }
     let mut ple_metadata = PleMetadata {
         multipliers: vec![3, 5, 7],
-        vocab_sizes: vec![127; PLE_HEAD_COUNT],
-        prefix_offsets: (0..PLE_HEAD_COUNT)
+        vocab_sizes: vec![127; geometry.ple.head_count],
+        prefix_offsets: (0..geometry.ple.head_count)
             .map(|index| (index * 127) as i64)
             .collect(),
     };
@@ -653,15 +713,16 @@ fn plan_compact_entries(
         ple_metadata.multipliers = read_i64_array(source, 3)?;
     }
     if let Some(source) = metadata_sources.get(&I64Role::VocabSizes) {
-        ple_metadata.vocab_sizes = read_i64_array(source, PLE_HEAD_COUNT)?;
+        ple_metadata.vocab_sizes = read_i64_array(source, geometry.ple.head_count)?;
     }
     if let Some(source) = metadata_sources.get(&I64Role::Offsets) {
-        ple_metadata.prefix_offsets = read_i64_array(source, PLE_HEAD_COUNT)?;
+        ple_metadata.prefix_offsets = read_i64_array(source, geometry.ple.head_count)?;
     }
     validate_ple_metadata(
         &ple_metadata.multipliers,
         &ple_metadata.vocab_sizes,
         &ple_metadata.prefix_offsets,
+        &geometry.ple,
     )?;
     for role in [I64Role::Multipliers, I64Role::VocabSizes, I64Role::Offsets] {
         if let Some(source) = metadata_sources.remove(&role) {
@@ -700,9 +761,11 @@ fn plan_compact_entries(
             shape: shape_u32(&source.shape, &source.name)?,
             quant_type: Q8F16_QUANT_TYPE,
             group_size: Q8F16_BLOCK_SIZE as u32,
-            data_len: rows.checked_mul(PLE_ENCODED_ROW_BYTES).ok_or_else(|| {
-                Qwen4Error::Invalid("compact PLE entry length overflows".to_string())
-            })?,
+            data_len: rows
+                .checked_mul(geometry.ple.encoded_row_bytes())
+                .ok_or_else(|| {
+                    Qwen4Error::Invalid("compact PLE entry length overflows".to_string())
+                })?,
             kind: EntryKind::Ple,
             source,
         });
@@ -729,6 +792,7 @@ fn plan_compact_entries(
         resident_bytes,
         external_ple_bytes,
         ple_shards,
+        geometry,
     })
 }
 
@@ -1705,6 +1769,13 @@ enum SourceSet {
 }
 
 impl SourceSet {
+    fn shard_count(&self) -> usize {
+        match self {
+            Self::Local { paths, .. } => paths.len(),
+            Self::Remote { paths, .. } => paths.len(),
+        }
+    }
+
     fn verify_identity(&self) -> Result<(), Qwen4Error> {
         match self {
             Self::Local { paths, identities } => {
@@ -1734,62 +1805,617 @@ impl SourceSet {
     }
 }
 
+/// Flash-Next-pinned shard-count check.  Only the stock-FP8 recipes (which
+/// only ever read the Flash-Next checkpoint) still use it; the packed producer
+/// derives its expected shard count from the source's own index
+/// ([`validate_source_shards`]) and applies the 131-shard pin through
+/// [`FlashNextPins::check`].
 fn validate_source_shard_count(source: &SourceSet, mode: Qwen4Mode) -> Result<(), Qwen4Error> {
     if mode == Qwen4Mode::Production {
-        let count = match source {
-            SourceSet::Local { paths, .. } => paths.len(),
-            SourceSet::Remote { paths, .. } => paths.len(),
-        };
-        if count != PINNED_SHARD_COUNT {
+        let count = source.shard_count();
+        if count != FLASH_NEXT_PINS.shard_count {
             return Err(Qwen4Error::Invalid(format!(
-                "Qwen4 production admission requires exactly {PINNED_SHARD_COUNT} safetensors shards, found {count}"
+                "Qwen4 production admission requires exactly {} safetensors shards, found {count}",
+                FLASH_NEXT_PINS.shard_count
             )));
         }
     }
     Ok(())
 }
 
-fn validate_source_inventory(tensors: &[SourceTensor], mode: Qwen4Mode) -> Result<(), Qwen4Error> {
-    if mode != Qwen4Mode::Production {
-        return Ok(());
+const SAFETENSORS_INDEX_NAME: &str = "model.safetensors.index.json";
+
+/// Distinct `.safetensors` shard files a `model.safetensors.index.json`
+/// `weight_map` names.
+fn shard_names_from_index(index: &Value, origin: &Path) -> Result<BTreeSet<String>, Qwen4Error> {
+    let weight_map = index
+        .get("weight_map")
+        .and_then(Value::as_object)
+        .ok_or_else(|| {
+            Qwen4Error::Invalid(format!(
+                "{} is missing an object weight_map",
+                origin.display()
+            ))
+        })?;
+    let mut names = BTreeSet::new();
+    for shard in weight_map.values() {
+        let shard = shard.as_str().ok_or_else(|| {
+            Qwen4Error::Invalid(format!(
+                "{} weight_map contains a non-string shard",
+                origin.display()
+            ))
+        })?;
+        if shard.ends_with(".safetensors") {
+            names.insert(shard.to_string());
+        }
     }
-    if tensors.len() != PINNED_SOURCE_TENSOR_COUNT {
+    if names.is_empty() {
         return Err(Qwen4Error::Invalid(format!(
-            "Qwen4 production admission requires exactly {PINNED_SOURCE_TENSOR_COUNT} source tensors, found {}",
-            tensors.len()
+            "{} references no .safetensors shards",
+            origin.display()
         )));
     }
-    let bf16 = tensors
+    Ok(names)
+}
+
+fn sample_list(names: &[&str]) -> String {
+    const SHOWN: usize = 8;
+    let mut text = names
         .iter()
-        .filter(|tensor| tensor.dtype == "BF16")
-        .count();
-    let i64 = tensors
+        .take(SHOWN)
+        .copied()
+        .collect::<Vec<_>>()
+        .join(", ");
+    if names.len() > SHOWN {
+        text.push_str(&format!(" (+{} more)", names.len() - SHOWN));
+    }
+    text
+}
+
+/// The shard count a production source must have, taken from the source
+/// itself: a remote source's shard list *is* its index; a local directory
+/// that carries `model.safetensors.index.json` must hold exactly the shard
+/// files that index names (every named shard present, no unnamed extras).  A
+/// local source with no index is only as large as what is on disk.
+fn validate_source_shards(source: &SourceSet) -> Result<usize, Qwen4Error> {
+    let found = source.shard_count();
+    let SourceSet::Local { paths, .. } = source else {
+        return Ok(found);
+    };
+    let first = paths.first().ok_or_else(|| {
+        Qwen4Error::Invalid("Qwen4 local source has no safetensors shards".to_string())
+    })?;
+    let directory = first.parent().unwrap_or_else(|| Path::new("."));
+    let index_path = directory.join(SAFETENSORS_INDEX_NAME);
+    let Some(index) = read_local_json(&index_path, MAX_CONFIG_BYTES)? else {
+        return Ok(found);
+    };
+    let named = shard_names_from_index(&index, &index_path)?;
+    let present: BTreeSet<String> = paths
         .iter()
-        .filter(|tensor| tensor.dtype == "I64")
-        .count();
-    let vision = tensors
+        .filter_map(|path| path.file_name())
+        .map(|name| name.to_string_lossy().into_owned())
+        .collect();
+    let missing: Vec<&str> = named
         .iter()
-        .filter(|tensor| is_vision_tensor(&tensor.name))
-        .count();
-    if bf16 != PINNED_BF16_TENSOR_COUNT || i64 != PINNED_I64_TENSOR_COUNT {
+        .filter(|name| !present.contains(*name))
+        .map(String::as_str)
+        .collect();
+    if !missing.is_empty() {
         return Err(Qwen4Error::Invalid(format!(
-            "Qwen4 production inventory requires {PINNED_BF16_TENSOR_COUNT} BF16 and {PINNED_I64_TENSOR_COUNT} I64 tensors, found {bf16} BF16 and {i64} I64"
+            "{} names {} safetensors shards but {} are missing from {}: {}",
+            index_path.display(),
+            named.len(),
+            missing.len(),
+            directory.display(),
+            sample_list(&missing)
         )));
     }
-    if vision != PINNED_VISION_TENSOR_COUNT {
+    let unnamed: Vec<&str> = present
+        .iter()
+        .filter(|name| !named.contains(*name))
+        .map(String::as_str)
+        .collect();
+    if !unnamed.is_empty() {
         return Err(Qwen4Error::Invalid(format!(
-            "Qwen4 production inventory requires {PINNED_VISION_TENSOR_COUNT} positively identified vision tensors, found {vision}"
+            "{} holds safetensors shards its index does not name: {}",
+            directory.display(),
+            sample_list(&unnamed)
         )));
     }
-    if tensors
-        .iter()
-        .any(|tensor| tensor.dtype != "BF16" && tensor.dtype != "I64")
-    {
-        return Err(Qwen4Error::Invalid(
-            "Qwen4 production inventory contains a source dtype other than BF16 or I64".to_string(),
-        ));
+    Ok(named.len())
+}
+
+/// Tensors of one vision block: attention proj/qkv, MLP fc1/fc2 and the two
+/// norms, each a weight and a bias.
+const VISION_TENSORS_PER_BLOCK: u64 = 12;
+/// Vision tensors outside the blocks: patch embedding (weight, bias), position
+/// embedding, and the merger (two linears and a norm, weight and bias each).
+const VISION_TENSORS_OUTSIDE_BLOCKS: u64 = 9;
+
+/// Count of vision-tower source tensors implied by `vision_config.depth`
+/// (0 when the config declares no tower).
+fn vision_tensor_count(config: &Value) -> Result<usize, Qwen4Error> {
+    let vision = match config.get("vision_config") {
+        None | Some(Value::Null) => return Ok(0),
+        Some(vision) => vision,
+    };
+    let depth = vision.get("depth").and_then(Value::as_u64).ok_or_else(|| {
+        Qwen4Error::Invalid(
+            "Qwen4 config vision_config.depth must be a non-negative integer".to_string(),
+        )
+    })?;
+    depth
+        .checked_mul(VISION_TENSORS_PER_BLOCK)
+        .and_then(|blocks| blocks.checked_add(VISION_TENSORS_OUTSIDE_BLOCKS))
+        .and_then(|count| usize::try_from(count).ok())
+        .ok_or_else(|| {
+            Qwen4Error::Invalid(format!(
+                "Qwen4 config vision_config.depth {depth} implies an unrepresentable tensor count"
+            ))
+        })
+}
+
+/// Source/output counts a production source must have, derived from the
+/// parsed config, its manifest and the source's shard index.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct SourceAdmission {
+    shard_count: usize,
+    /// Text manifest records plus the vision tower: every tensor in the files.
+    source_tensor_count: usize,
+    bf16_tensor_count: usize,
+    i64_tensor_count: usize,
+    vision_tensor_count: usize,
+    /// One output entry per non-vision source record (tied aliases are logical).
+    output_entry_count: usize,
+}
+
+impl SourceAdmission {
+    fn derive(
+        config: &Qwen4Config,
+        manifest: &Qwen4Manifest,
+        config_json: &Value,
+        shard_count: usize,
+    ) -> Result<Self, Qwen4Error> {
+        let i64_tensor_count = if config.ple.is_some() {
+            PLE_I64_RECORD_COUNT
+        } else {
+            0
+        };
+        if manifest.metadata.len() != i64_tensor_count {
+            return Err(Qwen4Error::Invalid(format!(
+                "Qwen4 manifest declares {} I64 metadata records, the config's PLE geometry implies {i64_tensor_count}",
+                manifest.metadata.len()
+            )));
+        }
+        Self::from_counts(
+            shard_count,
+            manifest.source_tensor_count(),
+            i64_tensor_count,
+            vision_tensor_count(config_json)?,
+        )
     }
-    Ok(())
+
+    /// `text_tensor_count` is the manifest's non-vision source record count
+    /// (it includes the I64 metadata records).
+    fn from_counts(
+        shard_count: usize,
+        text_tensor_count: usize,
+        i64_tensor_count: usize,
+        vision_tensor_count: usize,
+    ) -> Result<Self, Qwen4Error> {
+        let source_tensor_count = text_tensor_count
+            .checked_add(vision_tensor_count)
+            .ok_or_else(|| {
+                Qwen4Error::Invalid("Qwen4 source tensor count overflows".to_string())
+            })?;
+        let bf16_tensor_count = source_tensor_count
+            .checked_sub(i64_tensor_count)
+            .ok_or_else(|| {
+                Qwen4Error::Invalid(format!(
+                    "Qwen4 source declares {i64_tensor_count} I64 records but only {source_tensor_count} tensors"
+                ))
+            })?;
+        Ok(Self {
+            shard_count,
+            source_tensor_count,
+            bf16_tensor_count,
+            i64_tensor_count,
+            vision_tensor_count,
+            output_entry_count: text_tensor_count,
+        })
+    }
+
+    fn validate_inventory(&self, tensors: &[SourceTensor]) -> Result<(), Qwen4Error> {
+        if tensors.len() != self.source_tensor_count {
+            return Err(Qwen4Error::Invalid(format!(
+                "Qwen4 production admission requires exactly {} source tensors \
+                 (manifest text records + vision tower), found {}",
+                self.source_tensor_count,
+                tensors.len()
+            )));
+        }
+        let bf16 = tensors
+            .iter()
+            .filter(|tensor| tensor.dtype == "BF16")
+            .count();
+        let i64 = tensors
+            .iter()
+            .filter(|tensor| tensor.dtype == "I64")
+            .count();
+        let vision = tensors
+            .iter()
+            .filter(|tensor| is_vision_tensor(&tensor.name))
+            .count();
+        if bf16 != self.bf16_tensor_count || i64 != self.i64_tensor_count {
+            return Err(Qwen4Error::Invalid(format!(
+                "Qwen4 production inventory requires {} BF16 and {} I64 tensors, found {bf16} BF16 and {i64} I64",
+                self.bf16_tensor_count, self.i64_tensor_count
+            )));
+        }
+        if vision != self.vision_tensor_count {
+            return Err(Qwen4Error::Invalid(format!(
+                "Qwen4 production inventory requires {} positively identified vision tensors, found {vision}",
+                self.vision_tensor_count
+            )));
+        }
+        if tensors
+            .iter()
+            .any(|tensor| tensor.dtype != "BF16" && tensor.dtype != "I64")
+        {
+            return Err(Qwen4Error::Invalid(
+                "Qwen4 production inventory contains a source dtype other than BF16 or I64"
+                    .to_string(),
+            ));
+        }
+        Ok(())
+    }
+
+    fn validate_output(&self, entries: usize) -> Result<(), Qwen4Error> {
+        if entries != self.output_entry_count {
+            return Err(Qwen4Error::Invalid(format!(
+                "Qwen4 output manifest has {entries} entries, expected {}",
+                self.output_entry_count
+            )));
+        }
+        Ok(())
+    }
+}
+
+impl FlashNextPins {
+    fn ple_geometry(&self) -> PleGeometry {
+        PleGeometry::new(
+            self.ple_shard_count,
+            self.ple_shard_rows,
+            self.ple_row_width,
+            self.ple_head_count,
+            self.ple_padding_multiple,
+            None,
+        )
+        .expect("pinned Flash-Next PLE geometry is valid")
+    }
+
+    fn moe_geometry(&self) -> MoeGeometry {
+        MoeGeometry {
+            experts: self.routed_experts,
+            top_k: self.router_top_k,
+            hidden: self.hidden_width,
+            gate_up_rows: self.gate_up_rows,
+            down_k: self.down_k,
+        }
+    }
+
+    /// Assert every derived admission value against the pinned checkpoint.
+    fn check(
+        &self,
+        admission: &SourceAdmission,
+        geometry: &ModelGeometry,
+    ) -> Result<(), Qwen4Error> {
+        let rows: &[(&str, u64, u64)] = &[
+            (
+                "safetensors shards",
+                admission.shard_count as u64,
+                self.shard_count as u64,
+            ),
+            (
+                "source tensors",
+                admission.source_tensor_count as u64,
+                self.source_tensor_count as u64,
+            ),
+            (
+                "BF16 source tensors",
+                admission.bf16_tensor_count as u64,
+                self.bf16_tensor_count as u64,
+            ),
+            (
+                "I64 source tensors",
+                admission.i64_tensor_count as u64,
+                self.i64_tensor_count as u64,
+            ),
+            (
+                "vision tensors",
+                admission.vision_tensor_count as u64,
+                self.vision_tensor_count as u64,
+            ),
+            (
+                "output entries",
+                admission.output_entry_count as u64,
+                self.output_entry_count as u64,
+            ),
+            (
+                "PLE shards",
+                geometry.ple.shard_count as u64,
+                self.ple_shard_count as u64,
+            ),
+            (
+                "PLE rows per shard",
+                geometry.ple.shard_rows,
+                self.ple_shard_rows,
+            ),
+            ("PLE row width", geometry.ple.row_width, self.ple_row_width),
+            (
+                "PLE heads",
+                geometry.ple.head_count as u64,
+                self.ple_head_count as u64,
+            ),
+            (
+                "PLE padding multiple",
+                geometry.ple.padding_multiple,
+                self.ple_padding_multiple,
+            ),
+            ("routed experts", geometry.moe.experts, self.routed_experts),
+            (
+                "router top-k",
+                u64::from(geometry.moe.top_k),
+                u64::from(self.router_top_k),
+            ),
+            ("hidden width", geometry.moe.hidden, self.hidden_width),
+            (
+                "gate/up rows per expert",
+                geometry.moe.gate_up_rows,
+                self.gate_up_rows,
+            ),
+            ("down K", geometry.moe.down_k, self.down_k),
+        ];
+        let mismatches: Vec<String> = rows
+            .iter()
+            .filter(|(_, observed, pinned)| observed != pinned)
+            .map(|(what, observed, pinned)| format!("{what} {observed} (pinned {pinned})"))
+            .collect();
+        if mismatches.is_empty() {
+            return Ok(());
+        }
+        Err(Qwen4Error::Invalid(format!(
+            "Qwen4 Flash-Next production pins disagree with the config/index: {}",
+            mismatches.join(", ")
+        )))
+    }
+}
+
+/// External PLE table geometry, taken from the config's [`Qwen4PleConfig`]
+/// for a production source.  The Flash-Next fixture form
+/// ([`PleGeometry::flash_next`]) carries no typed hash geometry and serves
+/// the compact fixtures, the stock-FP8 recipes and Flash-Next-shaped reopen.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct PleGeometry {
+    shard_count: usize,
+    /// Rows per external shard (`padded_rows / shard_count`).
+    shard_rows: u64,
+    /// BF16 values per row; a multiple of the Q8F16 block.
+    row_width: u64,
+    /// Stored hash heads (`2 * heads_per_ngram`).
+    head_count: usize,
+    padding_multiple: u64,
+    /// When present, the stored I64 hash arrays must also satisfy
+    /// [`Qwen4PleConfig::check_hash_metadata`].
+    hash: Option<Qwen4PleConfig>,
+}
+
+impl PleGeometry {
+    fn new(
+        shard_count: usize,
+        shard_rows: u64,
+        row_width: u64,
+        head_count: usize,
+        padding_multiple: u64,
+        hash: Option<Qwen4PleConfig>,
+    ) -> Result<Self, Qwen4Error> {
+        if shard_count == 0 || shard_rows == 0 || head_count == 0 || padding_multiple == 0 {
+            return Err(Qwen4Error::Invalid(format!(
+                "Qwen4 PLE geometry has a zero dimension: {shard_count} shards x {shard_rows} rows, \
+                 {head_count} heads, padding multiple {padding_multiple}"
+            )));
+        }
+        if row_width == 0 || row_width % Q8F16_BLOCK_SIZE != 0 {
+            return Err(Qwen4Error::Invalid(format!(
+                "Qwen4 PLE row width {row_width} must be a nonzero multiple of the Q8F16 block \
+                 ({Q8F16_BLOCK_SIZE}) so a chunk-wide quantization never straddles two rows"
+            )));
+        }
+        Ok(Self {
+            shard_count,
+            shard_rows,
+            row_width,
+            head_count,
+            padding_multiple,
+            hash,
+        })
+    }
+
+    fn from_config(ple: &Qwen4PleConfig) -> Result<Self, Qwen4Error> {
+        let geometry = Self::new(
+            ple.shard_count,
+            ple.shard_rows as u64,
+            ple.row_width as u64,
+            ple.head_count,
+            ple.padding_multiple as u64,
+            Some(ple.clone()),
+        )?;
+        if geometry.physical_rows()? != ple.padded_rows {
+            return Err(Qwen4Error::Invalid(format!(
+                "Qwen4 PLE config: {} shards x {} rows disagrees with padded_rows {}",
+                ple.shard_count, ple.shard_rows, ple.padded_rows
+            )));
+        }
+        Ok(geometry)
+    }
+
+    /// The pinned Flash-Next numbers without the typed hash check.
+    fn flash_next() -> Self {
+        FLASH_NEXT_PINS.ple_geometry()
+    }
+
+    /// Encoded bytes of one external PLE row: `row_width` is a multiple of
+    /// the Q8F16 block, so whole blocks cover a row exactly.
+    fn encoded_row_bytes(&self) -> u64 {
+        (self.row_width / Q8F16_BLOCK_SIZE) * Q8F16_BLOCK_BYTES
+    }
+
+    fn physical_rows(&self) -> Result<u64, Qwen4Error> {
+        (self.shard_count as u64)
+            .checked_mul(self.shard_rows)
+            .ok_or_else(|| {
+                Qwen4Error::Invalid("Qwen4 PLE physical row count overflows".to_string())
+            })
+    }
+
+    fn check_shard_shape(&self, name: &str, shape: &[u64]) -> Result<(), Qwen4Error> {
+        if shape != [self.shard_rows, self.row_width] {
+            return Err(Qwen4Error::Invalid(format!(
+                "{name} has {shape:?}, expected the config's PLE shard geometry [{}, {}]",
+                self.shard_rows, self.row_width
+            )));
+        }
+        Ok(())
+    }
+}
+
+/// Routed-expert geometry: gate/up `[E, 2*I, H]` (MQ4G256V2) and down
+/// `[E, H, I]` (MQ4G128V2).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct MoeGeometry {
+    experts: u64,
+    top_k: u32,
+    hidden: u64,
+    /// Stacked gate+up rows per expert (`2 * moe_intermediate_size`).
+    gate_up_rows: u64,
+    /// Routed down K (`moe_intermediate_size`).
+    down_k: u64,
+}
+
+impl MoeGeometry {
+    fn new(experts: u64, top_k: u32, hidden: u64, intermediate: u64) -> Result<Self, Qwen4Error> {
+        if experts == 0
+            || top_k == 0
+            || u64::from(top_k) > experts
+            || hidden == 0
+            || intermediate == 0
+        {
+            return Err(Qwen4Error::Invalid(format!(
+                "Qwen4 routed-expert geometry is invalid: {experts} experts, top-k {top_k}, \
+                 hidden {hidden}, moe_intermediate_size {intermediate}"
+            )));
+        }
+        if hidden % MQ4G256V2_GROUP_SIZE != 0 {
+            return Err(Qwen4Error::Invalid(format!(
+                "routed gate/up is MQ4G256V2: hidden size {hidden} is not a multiple of \
+                 its group size {MQ4G256V2_GROUP_SIZE}"
+            )));
+        }
+        if intermediate % MQ4G128V2_GROUP_SIZE != 0 {
+            return Err(Qwen4Error::Invalid(format!(
+                "routed down is MQ4G128V2: moe_intermediate_size {intermediate} is not a \
+                 multiple of its group size {MQ4G128V2_GROUP_SIZE}"
+            )));
+        }
+        let gate_up_rows = intermediate
+            .checked_mul(2)
+            .ok_or_else(|| Qwen4Error::Invalid("Qwen4 gate/up row count overflows".to_string()))?;
+        Ok(Self {
+            experts,
+            top_k,
+            hidden,
+            gate_up_rows,
+            down_k: intermediate,
+        })
+    }
+
+    fn from_config(config: &Qwen4Config) -> Result<Self, Qwen4Error> {
+        let Qwen4FfnConfig::Moe {
+            num_experts,
+            top_k,
+            intermediate_size,
+            ..
+        } = &config.ffn
+        else {
+            return Err(Qwen4Error::Invalid(
+                "Qwen4 production admission requires a routed-expert (MoE) feed-forward block"
+                    .to_string(),
+            ));
+        };
+        let top_k = u32::try_from(*top_k).map_err(|_| {
+            Qwen4Error::Invalid(format!("Qwen4 router top-k {top_k} does not fit u32"))
+        })?;
+        Self::new(
+            *num_experts as u64,
+            top_k,
+            config.hidden_size as u64,
+            *intermediate_size as u64,
+        )
+    }
+
+    fn expert_shape(&self, kind: ExpertKind) -> [u64; 3] {
+        match kind {
+            ExpertKind::GateUp => [self.experts, self.gate_up_rows, self.hidden],
+            ExpertKind::Down => [self.experts, self.hidden, self.down_k],
+        }
+    }
+
+    fn check_expert_shape(
+        &self,
+        name: &str,
+        kind: ExpertKind,
+        shape: &[u64],
+    ) -> Result<(), Qwen4Error> {
+        let expected = self.expert_shape(kind);
+        if shape != expected {
+            return Err(Qwen4Error::Invalid(format!(
+                "{name} has {shape:?}, expected {expected:?} from the config's expert geometry"
+            )));
+        }
+        Ok(())
+    }
+}
+
+/// PLE and routed-expert geometry of one production profile.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct ModelGeometry {
+    ple: PleGeometry,
+    moe: MoeGeometry,
+}
+
+impl ModelGeometry {
+    fn from_config(config: &Qwen4Config) -> Result<Self, Qwen4Error> {
+        let ple = config.ple.as_ref().ok_or_else(|| {
+            Qwen4Error::Invalid(
+                "Qwen4 production admission requires PLE geometry; the config declares no \
+                 n-gram embedding"
+                    .to_string(),
+            )
+        })?;
+        Ok(Self {
+            ple: PleGeometry::from_config(ple)?,
+            moe: MoeGeometry::from_config(config)?,
+        })
+    }
+
+    /// The pinned Flash-Next numbers, for the compact fixtures.
+    fn flash_next() -> Self {
+        Self {
+            ple: FLASH_NEXT_PINS.ple_geometry(),
+            moe: FLASH_NEXT_PINS.moe_geometry(),
+        }
+    }
 }
 
 enum SourceKind {
@@ -2198,19 +2824,28 @@ fn load_tokenizer_metadata(source: &SourceSet) -> Result<TokenizerMetadata, Qwen
                 Qwen4Error::Invalid("Qwen4 local source has no safetensors shards".to_string())
             })?;
             let parent = first.parent().unwrap_or_else(|| Path::new("."));
+            let tokenizer_path = require_local_tokenizer(parent)?;
             (
-                read_local_bytes(&parent.join("tokenizer.json"), MAX_TOKENIZER_BYTES, true)?
+                read_local_bytes(&tokenizer_path, MAX_TOKENIZER_BYTES, true)?
                     .expect("required local tokenizer"),
-                read_local_json(&parent.join("tokenizer_config.json"), MAX_CONFIG_BYTES)?,
+                read_local_with_compat(parent, "tokenizer_config.json", read_local_json)?,
                 read_local_json(&parent.join("generation_config.json"), MAX_CONFIG_BYTES)?,
-                read_local_text(&parent.join("chat_template.jinja"), MAX_CONFIG_BYTES)?,
+                read_local_with_compat(parent, "chat_template.jinja", read_local_text)?,
             )
         }
         SourceSet::Remote { source, .. } => (
-            source.read_bounded("tokenizer.json", MAX_TOKENIZER_BYTES)?,
-            read_remote_optional_json(source, "tokenizer_config.json", MAX_CONFIG_BYTES)?,
+            match source.read_bounded("tokenizer.json", MAX_TOKENIZER_BYTES) {
+                Ok(bytes) => bytes,
+                Err(error) if error.to_string().contains("returned HTTP 404") => source
+                    .read_bounded(
+                        &format!("{TOKENIZER_COMPAT_DIR}/tokenizer.json"),
+                        MAX_TOKENIZER_BYTES,
+                    )?,
+                Err(error) => return Err(error),
+            },
+            read_remote_with_compat(source, "tokenizer_config.json", read_remote_optional_json)?,
             read_remote_optional_json(source, "generation_config.json", MAX_CONFIG_BYTES)?,
-            read_remote_optional_text(source, "chat_template.jinja", MAX_CONFIG_BYTES)?,
+            read_remote_with_compat(source, "chat_template.jinja", read_remote_optional_text)?,
         ),
     };
     let tokenizer = String::from_utf8(tokenizer_bytes).map_err(|error| {
@@ -2239,6 +2874,74 @@ fn load_tokenizer_metadata(source: &SourceSet) -> Result<TokenizerMetadata, Qwen
         tokenizer_config,
         generation_config,
     })
+}
+
+/// Subdirectory of a source that holds a converted HF tokenizer when the
+/// checkpoint's own layout ships only a tiktoken vocabulary (Qwen4-35B-A3B).
+const TOKENIZER_COMPAT_DIR: &str = "tokenizer-compat";
+
+/// `<dir>/tokenizer.json` when present, else `<dir>/tokenizer-compat/tokenizer.json`.
+/// The Flash-Next layout (top-level file) is therefore resolved exactly as
+/// before.
+fn require_local_tokenizer(directory: &Path) -> Result<PathBuf, Qwen4Error> {
+    let top_level = directory.join("tokenizer.json");
+    if top_level.is_file() {
+        return Ok(top_level);
+    }
+    let compat = directory.join(TOKENIZER_COMPAT_DIR).join("tokenizer.json");
+    if compat.is_file() {
+        return Ok(compat);
+    }
+    Err(Qwen4Error::Invalid(format!(
+        "Qwen4 production admission requires an HF tokenizer.json, found neither {} nor {}; a \
+         checkpoint that ships only a tiktoken vocabulary and a python encoder must be converted \
+         to tokenizer.json (e.g. under {TOKENIZER_COMPAT_DIR}/) first",
+        top_level.display(),
+        compat.display()
+    )))
+}
+
+/// Read `<dir>/<name>`; only when it is absent fall back to
+/// `<dir>/tokenizer-compat/<name>` (the top-level file is always the base).
+fn read_local_with_compat<T>(
+    directory: &Path,
+    name: &str,
+    read: fn(&Path, u64) -> Result<Option<T>, Qwen4Error>,
+) -> Result<Option<T>, Qwen4Error> {
+    match read(&directory.join(name), MAX_CONFIG_BYTES)? {
+        Some(value) => Ok(Some(value)),
+        None => read(
+            &directory.join(TOKENIZER_COMPAT_DIR).join(name),
+            MAX_CONFIG_BYTES,
+        ),
+    }
+}
+
+/// Remote counterpart of [`read_local_with_compat`].
+fn read_remote_with_compat<T>(
+    source: &RemoteSource,
+    name: &str,
+    read: fn(&RemoteSource, &str, u64) -> Result<Option<T>, Qwen4Error>,
+) -> Result<Option<T>, Qwen4Error> {
+    match read(source, name, MAX_CONFIG_BYTES)? {
+        Some(value) => Ok(Some(value)),
+        None => read(
+            source,
+            &format!("{TOKENIZER_COMPAT_DIR}/{name}"),
+            MAX_CONFIG_BYTES,
+        ),
+    }
+}
+
+/// The source config's own `model_type` (`qwen4_exp` or `qwen4_moe`), written
+/// as the artifact's root `model_type`; `qwen4_exp` only when there is no
+/// config to read it from.
+fn source_model_type(config: Option<&Value>) -> String {
+    config
+        .and_then(|config| config.get("model_type"))
+        .and_then(Value::as_str)
+        .unwrap_or("qwen4_exp")
+        .to_string()
 }
 
 fn read_local_bytes(
@@ -2406,7 +3109,7 @@ struct ManifestIndex {
     manifest_order: HashMap<String, usize>,
 }
 impl ManifestIndex {
-    fn build(manifest: &Qwen4Manifest) -> Result<Self, Qwen4Error> {
+    fn build(manifest: &Qwen4Manifest, ple: &PleGeometry) -> Result<Self, Qwen4Error> {
         let mut required = BTreeMap::new();
         let mut aliases = BTreeMap::new();
         let mut ple_names = BTreeMap::new();
@@ -2453,10 +3156,10 @@ impl ManifestIndex {
                         entry.name
                     ))
                 })?;
-                if index >= PLE_SHARD_COUNT {
+                if index >= ple.shard_count {
                     return Err(Qwen4Error::Invalid(format!(
                         "Qwen4 manifest PLE shard index {index} is outside 0..{}",
-                        PLE_SHARD_COUNT - 1
+                        ple.shard_count - 1
                     )));
                 }
                 if ple_names.insert(index, entry.name.clone()).is_some() {
@@ -2487,9 +3190,10 @@ impl ManifestIndex {
                 required.insert(entry.name.clone(), expectation);
             }
         }
-        if ple_names.len() != PLE_SHARD_COUNT {
+        if ple_names.len() != ple.shard_count {
             return Err(Qwen4Error::Invalid(format!(
-                "Qwen4 manifest requires {PLE_SHARD_COUNT} numeric PLE shards, found {}",
+                "Qwen4 manifest requires {} numeric PLE shards, found {}",
+                ple.shard_count,
                 ple_names.len()
             )));
         }
@@ -2744,6 +3448,7 @@ struct EntryPlan {
     resident_bytes: u64,
     external_ple_bytes: u64,
     ple_shards: usize,
+    geometry: ModelGeometry,
 }
 
 fn read_i64_array(tensor: &SourceTensor, expected_len: usize) -> Result<Vec<i64>, Qwen4Error> {
@@ -2799,6 +3504,7 @@ fn validate_ple_metadata(
     multipliers: &[i64],
     vocab_sizes: &[i64],
     prefix_offsets: &[i64],
+    ple: &PleGeometry,
 ) -> Result<u64, Qwen4Error> {
     if multipliers.len() != 3 {
         return Err(Qwen4Error::Invalid(format!(
@@ -2806,9 +3512,10 @@ fn validate_ple_metadata(
             multipliers.len()
         )));
     }
-    if vocab_sizes.len() != PLE_HEAD_COUNT || prefix_offsets.len() != PLE_HEAD_COUNT {
+    let heads = ple.head_count;
+    if vocab_sizes.len() != heads || prefix_offsets.len() != heads {
         return Err(Qwen4Error::Invalid(format!(
-            "Qwen4 PLE metadata requires {PLE_HEAD_COUNT} vocab sizes and offsets"
+            "Qwen4 PLE metadata requires {heads} vocab sizes and offsets"
         )));
     }
     let mut valid_rows = 0u64;
@@ -2843,21 +3550,48 @@ fn validate_ple_metadata(
             prefix_offsets[0]
         )));
     }
-    let final_end = prefix_offsets[PLE_HEAD_COUNT - 1]
-        .checked_add(vocab_sizes[PLE_HEAD_COUNT - 1])
+    let final_end = prefix_offsets[heads - 1]
+        .checked_add(vocab_sizes[heads - 1])
         .ok_or_else(|| Qwen4Error::Invalid("Qwen4 PLE final offset overflows i64".to_string()))?;
     if final_end < 0 || final_end as u64 != valid_rows {
         return Err(Qwen4Error::Invalid(format!(
             "Qwen4 PLE final offset {final_end} does not equal valid rows {valid_rows}"
         )));
     }
-    let physical_rows = (PLE_SHARD_COUNT as u64)
-        .checked_mul(PLE_ROWS_PER_SHARD)
-        .ok_or_else(|| Qwen4Error::Invalid("Qwen4 PLE physical row count overflows".to_string()))?;
+    let physical_rows = ple.physical_rows()?;
     if valid_rows > physical_rows {
         return Err(Qwen4Error::Invalid(format!(
             "Qwen4 PLE valid rows {valid_rows} exceed physical rows {physical_rows}"
         )));
+    }
+    if let Some(config) = &ple.hash {
+        // The stored arrays must be exactly the hash geometry the config
+        // declares: its successive primes, valid rows and padding.
+        let unsigned = |values: &[i64], what: &str| -> Result<Vec<u64>, Qwen4Error> {
+            values
+                .iter()
+                .map(|&value| {
+                    u64::try_from(value).map_err(|_| {
+                        Qwen4Error::Invalid(format!("Qwen4 PLE {what} holds a negative value"))
+                    })
+                })
+                .collect()
+        };
+        let metadata = PleHashMetadata::from_parts(
+            [multipliers[0], multipliers[1], multipliers[2]],
+            &unsigned(vocab_sizes, "head vocabulary sizes")?,
+            &unsigned(prefix_offsets, "head offsets")?,
+            config.padded_rows,
+            config.padding_multiple as u64,
+        )
+        .map_err(|error| {
+            Qwen4Error::Invalid(format!("Qwen4 PLE hash metadata is invalid: {error}"))
+        })?;
+        config.check_hash_metadata(&metadata).map_err(|error| {
+            Qwen4Error::Invalid(format!(
+                "Qwen4 PLE hash metadata disagrees with the config geometry: {error}"
+            ))
+        })?;
     }
 
     Ok(valid_rows)
@@ -2956,8 +3690,9 @@ fn plan_entries(
     tensors: Vec<SourceTensor>,
     row_chunk: usize,
     manifest: &Qwen4Manifest,
+    geometry: &ModelGeometry,
 ) -> Result<EntryPlan, Qwen4Error> {
-    let inventory = ManifestIndex::build(manifest)?;
+    let inventory = ManifestIndex::build(manifest, &geometry.ple)?;
     validate_manifest_inventory_names(&tensors, &inventory)?;
     let mut metadata_sources: BTreeMap<I64Role, SourceTensor> = BTreeMap::new();
     let mut ple_sources: BTreeMap<usize, SourceTensor> = BTreeMap::new();
@@ -3022,6 +3757,9 @@ fn plan_entries(
                     let index = expected
                         .ple_index
                         .expect("manifest PLE role has a numeric shard index");
+                    geometry
+                        .ple
+                        .check_shard_shape(&tensor.name, &tensor.shape)?;
                     if ple_sources.insert(index, tensor).is_some() {
                         return Err(Qwen4Error::Invalid(format!(
                             "duplicate Qwen4 PLE shard index {index}"
@@ -3037,6 +3775,9 @@ fn plan_entries(
                         }
                     };
                     let (rows, k) = validate_expert_shape(&tensor, kind, &expected.shape)?;
+                    geometry
+                        .moe
+                        .check_expert_shape(&tensor.name, kind, &tensor.shape)?;
                     let (quant_type, group_size) = matrix_quant_type(dtype)?;
                     let data_len = quantized_data_len_for_dtype(dtype, rows, k)?;
                     match kind {
@@ -3151,14 +3892,15 @@ fn plan_entries(
         .ok_or_else(|| {
             Qwen4Error::Invalid("missing Qwen4 ngram_heads_vocab_sizes I64 tensor".to_string())
         })
-        .and_then(|tensor| read_i64_array(tensor, PLE_HEAD_COUNT))?;
+        .and_then(|tensor| read_i64_array(tensor, geometry.ple.head_count))?;
     let prefix_offsets = metadata_sources
         .get(&I64Role::Offsets)
         .ok_or_else(|| {
             Qwen4Error::Invalid("missing Qwen4 ngram_heads_offsets I64 tensor".to_string())
         })
-        .and_then(|tensor| read_i64_array(tensor, PLE_HEAD_COUNT))?;
-    let _valid_rows = validate_ple_metadata(&multipliers, &vocab_sizes, &prefix_offsets)?;
+        .and_then(|tensor| read_i64_array(tensor, geometry.ple.head_count))?;
+    let _valid_rows =
+        validate_ple_metadata(&multipliers, &vocab_sizes, &prefix_offsets, &geometry.ple)?;
     for role in [I64Role::Multipliers, I64Role::VocabSizes, I64Role::Offsets] {
         let source = metadata_sources
             .get(&role)
@@ -3181,28 +3923,28 @@ fn plan_entries(
         });
     }
 
-    if ple_sources.len() != PLE_SHARD_COUNT {
-        let missing: Vec<usize> = (0..PLE_SHARD_COUNT)
+    let ple = &geometry.ple;
+    if ple_sources.len() != ple.shard_count {
+        let missing: Vec<usize> = (0..ple.shard_count)
             .filter(|index| !ple_sources.contains_key(index))
             .collect();
         return Err(Qwen4Error::Invalid(format!(
-            "Qwen4 requires all {PLE_SHARD_COUNT} manifest PLE shards; found {}, missing {:?}",
+            "Qwen4 requires all {} manifest PLE shards; found {}, missing {:?}",
+            ple.shard_count,
             ple_sources.len(),
             missing
         )));
     }
-    let physical_rows = (PLE_SHARD_COUNT as u64)
-        .checked_mul(PLE_ROWS_PER_SHARD)
-        .ok_or_else(|| Qwen4Error::Invalid("Qwen4 PLE physical row count overflows".to_string()))?;
+    let physical_rows = ple.physical_rows()?;
     // The source shards are BF16 rows; the artifact stores Q8F16 rows. Both
     // byte counts cover the same physical table, so each is checked against its
     // own row width rather than against each other.
     let source_ple_bytes = physical_rows
-        .checked_mul(PLE_ROW_WIDTH)
+        .checked_mul(ple.row_width)
         .and_then(|elements| elements.checked_mul(2))
         .ok_or_else(|| Qwen4Error::Invalid("Qwen4 PLE source byte count overflows".to_string()))?;
     let external_ple_bytes = physical_rows
-        .checked_mul(PLE_ENCODED_ROW_BYTES)
+        .checked_mul(ple.encoded_row_bytes())
         .ok_or_else(|| Qwen4Error::Invalid("Qwen4 PLE payload byte count overflows".to_string()))?;
     let mapped_ple_bytes = ple_sources.values().try_fold(0u64, |sum, source| {
         sum.checked_add(source.data_len())
@@ -3245,8 +3987,8 @@ fn plan_entries(
         vocab_sizes,
         prefix_offsets,
     };
-    let mut ple_entries = Vec::with_capacity(PLE_SHARD_COUNT);
-    for index in 0..PLE_SHARD_COUNT {
+    let mut ple_entries = Vec::with_capacity(ple.shard_count);
+    for index in 0..ple.shard_count {
         let source = ple_sources.remove(&index).expect("validated PLE index set");
         let shape = shape_u32(&source.shape, &source.name)?;
         ple_entries.push(PlannedEntry {
@@ -3255,8 +3997,9 @@ fn plan_entries(
             quant_type: Q8F16_QUANT_TYPE,
             shape,
             group_size: Q8F16_BLOCK_SIZE as u32,
-            data_len: PLE_ROWS_PER_SHARD
-                .checked_mul(PLE_ENCODED_ROW_BYTES)
+            data_len: ple
+                .shard_rows
+                .checked_mul(ple.encoded_row_bytes())
                 .ok_or_else(|| {
                     Qwen4Error::Invalid("Qwen4 PLE entry length overflows".to_string())
                 })?,
@@ -3293,7 +4036,8 @@ fn plan_entries(
         expert_entries,
         resident_bytes,
         external_ple_bytes,
-        ple_shards: PLE_SHARD_COUNT,
+        ple_shards: ple.shard_count,
+        geometry: geometry.clone(),
     })
 }
 
@@ -3333,13 +4077,14 @@ fn build_metadata(
     ple: &PleMetadata,
     tokenizer: Option<&TokenizerMetadata>,
 ) -> Result<String, Qwen4Error> {
+    let moe = &plan.geometry.moe;
     let recipe = json!({
         "version": 2,
         "stacked_experts": true,
-        "routing": {"num_experts": ROUTED_EXPERTS, "top_k": ROUTER_TOP_K},
+        "routing": {"num_experts": moe.experts, "top_k": moe.top_k},
         "matrix": plan_matrix_recipe(plan),
-        "gate_up": {"quant_type": MQ4G256V2_QUANT_TYPE, "format": "MQ4G256V2", "group_size": MQ4G256V2_GROUP_SIZE, "k": HIDDEN_WIDTH},
-        "down": {"quant_type": MQ4G128V2_QUANT_TYPE, "format": "MQ4G128V2", "group_size": MQ4G128V2_GROUP_SIZE, "k": DOWN_INTERMEDIATE},
+        "gate_up": {"quant_type": MQ4G256V2_QUANT_TYPE, "format": "MQ4G256V2", "group_size": MQ4G256V2_GROUP_SIZE, "k": moe.hidden},
+        "down": {"quant_type": MQ4G128V2_QUANT_TYPE, "format": "MQ4G128V2", "group_size": MQ4G128V2_GROUP_SIZE, "k": moe.down_k},
         // The eight-bit classes: the token embedding and the language head,
         // which every MoE recipe in this tree holds at Q8F16 rather than at
         // a four-bit matrix tier.
@@ -3360,7 +4105,14 @@ fn build_metadata(
         "expert_entries": plan.expert_entries,
         "external_ple_entries": plan.ple_shards,
     });
-    build_metadata_document(config, recipe, streaming, ple, tokenizer)
+    build_metadata_document(
+        config,
+        recipe,
+        streaming,
+        ple,
+        &plan.geometry.ple,
+        tokenizer,
+    )
 }
 
 /// Shared HFQM metadata envelope.  `recipe` becomes `qwen4_recipe` and
@@ -3371,13 +4123,16 @@ fn build_metadata_document(
     recipe: Value,
     streaming: Value,
     ple: &PleMetadata,
+    ple_geometry: &PleGeometry,
     tokenizer: Option<&TokenizerMetadata>,
 ) -> Result<String, Qwen4Error> {
-    let _valid_rows =
-        validate_ple_metadata(&ple.multipliers, &ple.vocab_sizes, &ple.prefix_offsets)?;
-    let physical_rows = (PLE_SHARD_COUNT as u64)
-        .checked_mul(PLE_ROWS_PER_SHARD)
-        .ok_or_else(|| Qwen4Error::Invalid("Qwen4 physical PLE rows overflow".to_string()))?;
+    let _valid_rows = validate_ple_metadata(
+        &ple.multipliers,
+        &ple.vocab_sizes,
+        &ple.prefix_offsets,
+        ple_geometry,
+    )?;
+    let physical_rows = ple_geometry.physical_rows()?;
 
     let mut root = Map::new();
     root.insert("format".to_string(), Value::String("hfqm".to_string()));
@@ -3385,7 +4140,7 @@ fn build_metadata_document(
     root.insert("arch_id".to_string(), json!(QWEN4_ARCH_ID));
     root.insert(
         "model_type".to_string(),
-        Value::String("qwen4_exp".to_string()),
+        Value::String(source_model_type(config)),
     );
     root.insert(
         "config".to_string(),
@@ -3649,16 +4404,26 @@ fn stream_entry(
         }
         EntryKind::Ple => {
             // External PLE shards are stored as Q8F16 rows: the source rows are
-            // BF16, and `PLE_ROW_WIDTH` is a multiple of the block, so each row
+            // BF16 and the row width is a multiple of the Q8F16 block (checked
+            // by `PleGeometry::new` at admission and again here), so each row
             // quantizes independently inside a chunk-wide pass.
-            let rows = entry.source.shape.first().copied().ok_or_else(|| {
-                Qwen4Error::Invalid(format!("{} PLE shard has no rows", entry.name))
-            })?;
+            let &[rows, row_width] = entry.source.shape.as_slice() else {
+                return Err(Qwen4Error::Invalid(format!(
+                    "{} PLE shard must be a [rows, width] matrix, got {:?}",
+                    entry.name, entry.source.shape
+                )));
+            };
+            if row_width == 0 || row_width % Q8F16_BLOCK_SIZE != 0 {
+                return Err(Qwen4Error::Invalid(format!(
+                    "{} PLE row width {row_width} is not a multiple of the Q8F16 block {Q8F16_BLOCK_SIZE}",
+                    entry.name
+                )));
+            }
             stream_quantized_rows(
                 &entry.source,
                 DType::Q8_0,
                 rows,
-                PLE_ROW_WIDTH,
+                row_width,
                 EXTERNAL_PLE_ROW_CHUNK,
                 None,
                 signs1_256,
@@ -3730,8 +4495,16 @@ pub(crate) struct Qwen4PlanEntry {
 }
 
 impl Qwen4ReopenPlan {
+    /// Reopen a Flash-Next-shaped artifact (the compact fixtures and
+    /// Flash-Next reader tests: 16 heads, 128 x 2,500,012 PLE rows).
     pub(crate) fn open(path: &Path) -> Result<Self, Qwen4Error> {
-        Self::open_with(path, false)
+        Self::open_for(path, &PleGeometry::flash_next())
+    }
+
+    /// Reopen a production artifact whose PLE metadata and I64 record shapes
+    /// are validated against the geometry it was built from.
+    pub(crate) fn open_for(path: &Path, ple: &PleGeometry) -> Result<Self, Qwen4Error> {
+        Self::open_with(path, Some(ple))
     }
 
     /// Reopen a developer-profile artifact.  The container, index, offsets and
@@ -3740,10 +4513,12 @@ impl Qwen4ReopenPlan {
     /// profile's own geometry is checked by runtime admission).
     #[cfg(feature = "qwen4-dev-profiles")]
     pub(crate) fn open_developer(path: &Path) -> Result<Self, Qwen4Error> {
-        Self::open_with(path, true)
+        Self::open_with(path, None)
     }
 
-    fn open_with(path: &Path, developer: bool) -> Result<Self, Qwen4Error> {
+    /// `production_ple` is the production PLE geometry; `None` selects the
+    /// developer-profile validation.
+    fn open_with(path: &Path, production_ple: Option<&PleGeometry>) -> Result<Self, Qwen4Error> {
         let file =
             File::open(path).map_err(|error| Qwen4Error::io(path.display().to_string(), error))?;
         let file_len = file
@@ -3815,10 +4590,9 @@ impl Qwen4ReopenPlan {
         })?;
         let metadata: Value = serde_json::from_str(&metadata_json)
             .map_err(|error| Qwen4Error::json("parse reopened Qwen4 metadata", error))?;
-        if developer {
-            validate_developer_reopened_metadata(&metadata)?;
-        } else {
-            validate_reopened_metadata(&metadata)?;
+        match production_ple {
+            Some(ple) => validate_reopened_metadata(&metadata, ple)?,
+            None => validate_developer_reopened_metadata(&metadata)?,
         }
 
         let mut pos = json_end;
@@ -3917,10 +4691,9 @@ impl Qwen4ReopenPlan {
                     "duplicate Qwen4 output tensor {name}"
                 )));
             }
-            if developer {
-                validate_developer_output_entry_len(&name, quant_type, &shape, data_len)?;
-            } else {
-                validate_output_entry_len(&name, quant_type, &shape, data_len)?;
+            match production_ple {
+                Some(ple) => validate_output_entry_len(&name, quant_type, &shape, data_len, ple)?,
+                None => validate_developer_output_entry_len(&name, quant_type, &shape, data_len)?,
             }
             entries.push(Qwen4PlanEntry {
                 name,
@@ -4035,36 +4808,55 @@ fn validate_output_entry_len(
     quant_type: u8,
     shape: &[u32],
     data_len: u64,
+    ple: &PleGeometry,
+) -> Result<(), Qwen4Error> {
+    if quant_type != QWEN4_I64_QUANT_TYPE {
+        return validate_non_i64_output_entry_len(name, quant_type, shape, data_len);
+    }
+    let role = i64_role(name).ok_or_else(|| {
+        Qwen4Error::Invalid(format!(
+            "Qwen4 raw-I64 output {name} is not a recognized PLE metadata tensor"
+        ))
+    })?;
+    let heads = u32::try_from(ple.head_count).map_err(|_| {
+        Qwen4Error::Invalid(format!(
+            "Qwen4 PLE head count {} does not fit u32",
+            ple.head_count
+        ))
+    })?;
+    let expected_shape: Vec<u32> = match role {
+        I64Role::Multipliers => vec![3],
+        I64Role::VocabSizes | I64Role::Offsets => vec![heads],
+    };
+    if shape != expected_shape.as_slice() {
+        return Err(Qwen4Error::Invalid(format!(
+            "{name} raw-I64 shape {:?} is not {:?}",
+            shape, expected_shape
+        )));
+    }
+    let expected = checked_product(
+        &shape.iter().map(|&value| value as u64).collect::<Vec<_>>(),
+        name,
+    )?
+    .checked_mul(8)
+    .ok_or_else(|| Qwen4Error::Invalid(format!("{name} I64 length overflows")))?;
+    if expected != data_len {
+        return Err(Qwen4Error::Invalid(format!(
+            "{name} I64 payload is {data_len} bytes, expected {expected}"
+        )));
+    }
+    Ok(())
+}
+
+/// Output-entry validation for every tag except the raw-I64 PLE records, whose
+/// shapes depend on the profile's PLE geometry.
+fn validate_non_i64_output_entry_len(
+    name: &str,
+    quant_type: u8,
+    shape: &[u32],
+    data_len: u64,
 ) -> Result<(), Qwen4Error> {
     match quant_type {
-        QWEN4_I64_QUANT_TYPE => {
-            if i64_role(name).is_none() {
-                return Err(Qwen4Error::Invalid(format!(
-                    "Qwen4 raw-I64 output {name} is not a recognized PLE metadata tensor"
-                )));
-            }
-            let expected_shape: &[u32] = match i64_role(name).expect("role checked above") {
-                I64Role::Multipliers => &[3],
-                I64Role::VocabSizes | I64Role::Offsets => &[16],
-            };
-            if shape != expected_shape {
-                return Err(Qwen4Error::Invalid(format!(
-                    "{name} raw-I64 shape {:?} is not {:?}",
-                    shape, expected_shape
-                )));
-            }
-            let expected = checked_product(
-                &shape.iter().map(|&value| value as u64).collect::<Vec<_>>(),
-                name,
-            )?
-            .checked_mul(8)
-            .ok_or_else(|| Qwen4Error::Invalid(format!("{name} I64 length overflows")))?;
-            if expected != data_len {
-                return Err(Qwen4Error::Invalid(format!(
-                    "{name} I64 payload is {data_len} bytes, expected {expected}"
-                )));
-            }
-        }
         16 => {
             let expected = checked_product(
                 &shape.iter().map(|&value| value as u64).collect::<Vec<_>>(),
@@ -4102,7 +4894,7 @@ fn validate_output_entry_len(
     Ok(())
 }
 
-fn validate_reopened_metadata(metadata: &Value) -> Result<(), Qwen4Error> {
+fn validate_reopened_metadata(metadata: &Value, geometry: &PleGeometry) -> Result<(), Qwen4Error> {
     let object = metadata.as_object().ok_or_else(|| {
         Qwen4Error::Invalid("reopened Qwen4 metadata is not an object".to_string())
     })?;
@@ -4164,24 +4956,22 @@ fn validate_reopened_metadata(metadata: &Value) -> Result<(), Qwen4Error> {
             .collect()
     };
     let multipliers = read_i64_array("multipliers", 3)?;
-    let vocab_sizes = read_i64_array("head_vocab_sizes", PLE_HEAD_COUNT)?;
-    let prefix_offsets = read_i64_array("head_offsets", PLE_HEAD_COUNT)?;
+    let vocab_sizes = read_i64_array("head_vocab_sizes", geometry.head_count)?;
+    let prefix_offsets = read_i64_array("head_offsets", geometry.head_count)?;
     let padded_rows = ple
         .get("padded_rows")
         .and_then(Value::as_u64)
         .ok_or_else(|| {
             Qwen4Error::Invalid("reopened qwen4_ple `padded_rows` is not an integer".into())
         })?;
-    let valid_rows = validate_ple_metadata(&multipliers, &vocab_sizes, &prefix_offsets)?;
-    let expected_padded_rows = (PLE_SHARD_COUNT as u64)
-        .checked_mul(PLE_ROWS_PER_SHARD)
-        .ok_or_else(|| Qwen4Error::Invalid("Qwen4 PLE physical rows overflow".to_string()))?;
+    let valid_rows = validate_ple_metadata(&multipliers, &vocab_sizes, &prefix_offsets, geometry)?;
+    let expected_padded_rows = geometry.physical_rows()?;
     if padded_rows != expected_padded_rows {
         return Err(Qwen4Error::Invalid(format!(
             "reopened qwen4_ple padded_rows is {padded_rows}, expected {expected_padded_rows}"
         )));
     }
-    if padded_rows < valid_rows || padded_rows % 128 != 0 {
+    if padded_rows < valid_rows || padded_rows % geometry.padding_multiple != 0 {
         return Err(Qwen4Error::Invalid(
             "reopened qwen4_ple padding is inconsistent with valid rows".to_string(),
         ));
@@ -4214,7 +5004,7 @@ fn validate_developer_output_entry_len(
     data_len: u64,
 ) -> Result<(), Qwen4Error> {
     if quant_type != QWEN4_I64_QUANT_TYPE {
-        return validate_output_entry_len(name, quant_type, shape, data_len);
+        return validate_non_i64_output_entry_len(name, quant_type, shape, data_len);
     }
     if i64_role(name).is_none() {
         return Err(Qwen4Error::Invalid(format!(
@@ -4866,8 +5656,8 @@ mod tests {
         let output = destination.path().join("fixture.hfq");
         let (mut ple_file, ple) = named_source(
             "model.ple.ngram_embedding.shard_0.weight",
-            &vec![0u8; (PLE_ROW_WIDTH * 2) as usize],
-            vec![1, PLE_ROW_WIDTH],
+            &vec![0u8; (FLASH_NEXT_PINS.ple_row_width * 2) as usize],
+            vec![1, FLASH_NEXT_PINS.ple_row_width],
             "BF16",
         );
         let (_resident_file, resident) =
@@ -4970,7 +5760,7 @@ mod tests {
     }
     #[test]
     fn pinned_inventory_uses_333_positive_vision_names_and_1325_outputs() {
-        let positive: Vec<String> = (0..PINNED_VISION_TENSOR_COUNT)
+        let positive: Vec<String> = (0..FLASH_NEXT_PINS.vision_tensor_count)
             .map(|index| format!("model.visual.blocks.{index}.attn.weight"))
             .collect();
         assert_eq!(
@@ -4978,7 +5768,7 @@ mod tests {
                 .iter()
                 .filter(|name| is_vision_tensor(name))
                 .count(),
-            PINNED_VISION_TENSOR_COUNT
+            FLASH_NEXT_PINS.vision_tensor_count
         );
         for name in [
             "model.language_model.visual_projection.weight",
@@ -4991,9 +5781,456 @@ mod tests {
             );
         }
         assert_eq!(
-            PINNED_SOURCE_TENSOR_COUNT - PINNED_VISION_TENSOR_COUNT,
-            PINNED_OUTPUT_ENTRY_COUNT
+            FLASH_NEXT_PINS.source_tensor_count - FLASH_NEXT_PINS.vision_tensor_count,
+            FLASH_NEXT_PINS.output_entry_count
         );
+    }
+
+    /// Successive primes at or above `base`, as upstream sizes the PLE head tables.
+    fn successive_primes_from(base: i64, count: usize) -> Vec<i64> {
+        let mut primes = Vec::with_capacity(count);
+        let mut candidate = base;
+        while primes.len() < count {
+            if is_prime(candidate) {
+                primes.push(candidate);
+            }
+            candidate += 1;
+        }
+        primes
+    }
+
+    fn prefix_offsets_of(sizes: &[i64]) -> Vec<i64> {
+        sizes
+            .iter()
+            .scan(0i64, |sum, &size| {
+                let offset = *sum;
+                *sum += size;
+                Some(offset)
+            })
+            .collect()
+    }
+
+    /// Qwen4-35B-A3B's PLE geometry (config.json: `ple_layer_ids` [2],
+    /// `ple_embed_dim` 2048, `ple_conv_kernel_size` 4, `split_ngram_parts` 128,
+    /// `heads_per_ngram` 8, `ngram_size` 3, `ngram_vocab_size_base` 10,000,000,
+    /// `make_ngram_vocab_size_divisible_by` 512).
+    fn moe_35b_ple_config() -> Qwen4PleConfig {
+        Qwen4PleConfig::new(&[2], 2048, 4, 128, 8, 3, 10_000_000, 512, None)
+            .expect("35B PLE geometry")
+    }
+
+    #[test]
+    fn production_admission_arithmetic_is_derived_for_the_35b_checkpoint() {
+        // 35B: 1,133 text records (three of them I64) + 333 vision tensors =
+        // 1,466 file tensors across 33 shards.
+        let admission = SourceAdmission::from_counts(33, 1_133, PLE_I64_RECORD_COUNT, 333).unwrap();
+        assert_eq!(
+            admission,
+            SourceAdmission {
+                shard_count: 33,
+                source_tensor_count: 1_466,
+                bf16_tensor_count: 1_463,
+                i64_tensor_count: 3,
+                vision_tensor_count: 333,
+                output_entry_count: 1_133,
+            }
+        );
+        admission.validate_output(1_133).unwrap();
+        assert!(admission.validate_output(1_325).is_err());
+
+        // The same derivation reproduces every Flash-Next pin ...
+        let flash = SourceAdmission::from_counts(131, 1_325, 3, 333).unwrap();
+        assert_eq!(
+            flash.source_tensor_count,
+            FLASH_NEXT_PINS.source_tensor_count
+        );
+        assert_eq!(flash.bf16_tensor_count, FLASH_NEXT_PINS.bf16_tensor_count);
+        FLASH_NEXT_PINS
+            .check(&flash, &ModelGeometry::flash_next())
+            .unwrap();
+        // ... and the checked case refuses a source that is not that checkpoint.
+        let error = FLASH_NEXT_PINS
+            .check(&admission, &ModelGeometry::flash_next())
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.contains("safetensors shards 33 (pinned 131)"),
+            "{error}"
+        );
+        assert!(
+            error.contains("source tensors 1466 (pinned 1658)"),
+            "{error}"
+        );
+        assert!(admission.validate_output(0).is_err());
+        assert!(SourceAdmission::from_counts(1, 2, 3, 0).is_err());
+    }
+
+    #[test]
+    fn derived_inventory_census_rejects_a_count_mismatch() {
+        // Two text records (one BF16, one I64) and one vision tensor.
+        let admission = SourceAdmission::from_counts(1, 2, 1, 1).unwrap();
+        let (_text_file, text) =
+            named_source("model.language_model.weight", &[0; 4], vec![2], "BF16");
+        let (_i64_file, i64_record) = named_source("x.layer_multipliers", &[0; 8], vec![1], "I64");
+        let (_vision_file, vision) =
+            named_source("model.visual.patch_embed.weight", &[0; 2], vec![1], "BF16");
+        admission
+            .validate_inventory(&[text.clone(), i64_record.clone(), vision])
+            .unwrap();
+        let error = admission
+            .validate_inventory(&[text.clone(), i64_record.clone()])
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("exactly 3 source tensors"), "{error}");
+        let (_extra_file, extra) =
+            named_source("model.language_model.other", &[0; 4], vec![2], "BF16");
+        let error = admission
+            .validate_inventory(&[text, i64_record, extra])
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("vision tensors"), "{error}");
+    }
+
+    #[test]
+    fn vision_tensor_count_is_derived_from_the_declared_depth() {
+        assert_eq!(
+            vision_tensor_count(&json!({"vision_config": {"depth": 27}})).unwrap(),
+            FLASH_NEXT_PINS.vision_tensor_count
+        );
+        assert_eq!(
+            vision_tensor_count(&json!({"language_model_only": true})).unwrap(),
+            0
+        );
+        assert_eq!(
+            vision_tensor_count(&json!({"vision_config": null})).unwrap(),
+            0
+        );
+        assert!(vision_tensor_count(&json!({"vision_config": {"width": 1}})).is_err());
+    }
+
+    #[test]
+    fn ple_geometry_for_35b_comes_from_the_config() {
+        let config = moe_35b_ple_config();
+        let sizes = successive_primes_from(10_000_000, 16);
+        let valid_rows = sizes.iter().sum::<i64>() as u64;
+        assert_eq!(config.valid_rows, valid_rows);
+        assert_eq!(config.padded_rows, 160_003_584);
+        assert_eq!(config.padded_rows, valid_rows.div_ceil(512) * 512);
+        let geometry = PleGeometry::from_config(&config).unwrap();
+        assert_eq!(
+            (
+                geometry.shard_count,
+                geometry.shard_rows,
+                geometry.row_width,
+                geometry.head_count,
+                geometry.padding_multiple
+            ),
+            (128, 1_250_028, 128, 16, 512)
+        );
+        assert_eq!(geometry.physical_rows().unwrap(), 128 * 1_250_028);
+        assert_eq!(geometry.physical_rows().unwrap(), 160_003_584);
+        assert_eq!(geometry.encoded_row_bytes(), 136);
+        geometry
+            .check_shard_shape("shard", &[1_250_028, 128])
+            .unwrap();
+        assert!(geometry
+            .check_shard_shape("shard", &[2_500_012, 160])
+            .is_err());
+
+        let offsets = prefix_offsets_of(&sizes);
+        assert_eq!(
+            validate_ple_metadata(&[3, 5, 7], &sizes, &offsets, &geometry).unwrap(),
+            valid_rows
+        );
+        let error = validate_ple_metadata(&[3, 5, 7], &sizes[..8], &offsets[..8], &geometry)
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("requires 16 vocab sizes"), "{error}");
+        // A different prime for the last head is arithmetically consistent but
+        // is not the config's hash geometry.
+        let mut tampered = sizes.clone();
+        tampered[15] = successive_primes_from(sizes[15] + 1, 1)[0];
+        let error = validate_ple_metadata(
+            &[3, 5, 7],
+            &tampered,
+            &prefix_offsets_of(&tampered),
+            &geometry,
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(error.contains("PLE hash metadata"), "{error}");
+
+        // The reopened artifact's PLE object is checked against the same
+        // geometry, not the Flash-Next numbers.
+        let metadata = json!({
+            "arch_id": 16,
+            "qwen4_ple": {
+                "version": 1,
+                "multipliers": [3, 5, 7],
+                "head_vocab_sizes": sizes,
+                "head_offsets": offsets,
+                "padded_rows": 160_003_584u64,
+            }
+        });
+        validate_reopened_metadata(&metadata, &geometry).unwrap();
+        assert!(validate_reopened_metadata(&metadata, &PleGeometry::flash_next()).is_err());
+        validate_output_entry_len(
+            "x.ngram_heads_offsets",
+            QWEN4_I64_QUANT_TYPE,
+            &[16],
+            128,
+            &geometry,
+        )
+        .unwrap();
+        assert!(validate_output_entry_len(
+            "x.ngram_heads_offsets",
+            QWEN4_I64_QUANT_TYPE,
+            &[8],
+            64,
+            &geometry
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn ple_row_width_must_tile_the_q8f16_block() {
+        assert!(PleGeometry::new(128, 1_250_028, 128, 16, 512, None).is_ok());
+        let error = PleGeometry::new(128, 1_250_028, 100, 16, 512, None)
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("multiple of the Q8F16 block"), "{error}");
+        assert!(PleGeometry::new(128, 1_250_028, 0, 16, 512, None).is_err());
+        assert_eq!(PleGeometry::flash_next().encoded_row_bytes(), 170);
+    }
+
+    #[test]
+    fn moe_geometry_for_35b_comes_from_the_config() {
+        let moe = MoeGeometry::new(256, 8, 2048, 512).unwrap();
+        assert_eq!(moe.expert_shape(ExpertKind::GateUp), [256, 1024, 2048]);
+        assert_eq!(moe.expert_shape(ExpertKind::Down), [256, 2048, 512]);
+        moe.check_expert_shape("gate_up", ExpertKind::GateUp, &[256, 1024, 2048])
+            .unwrap();
+        moe.check_expert_shape("down", ExpertKind::Down, &[256, 2048, 512])
+            .unwrap();
+        assert!(moe
+            .check_expert_shape("gate_up", ExpertKind::GateUp, &[256, 1280, 2048])
+            .is_err());
+        // gate/up stays MQ4G256V2 and down stays MQ4G128V2, exactly as the
+        // Flash-Next recipe, even though the 35B down K = 512 would also tile
+        // into 256-groups.
+        assert_eq!(
+            quantized_data_len_for_dtype(DType::MQ4G256V2, 256 * 1024, 2048).unwrap(),
+            256 * 1024 * (2048 / 256) * MQ4G256V2_GROUP_BYTES
+        );
+        assert_eq!(
+            quantized_data_len_for_dtype(DType::MQ4G128V2, 256 * 2048, 512).unwrap(),
+            256 * 2048 * (512 / 128) * MQ4G128V2_GROUP_BYTES
+        );
+        let error = MoeGeometry::new(256, 8, 2000, 512).unwrap_err().to_string();
+        assert!(
+            error.contains("not a multiple of its group size 256"),
+            "{error}"
+        );
+        let error = MoeGeometry::new(256, 8, 2048, 200).unwrap_err().to_string();
+        assert!(
+            error.contains("not a multiple of its group size 128"),
+            "{error}"
+        );
+        assert!(MoeGeometry::new(256, 300, 2048, 512).is_err());
+        assert_eq!(
+            FLASH_NEXT_PINS.moe_geometry(),
+            MoeGeometry::new(512, 10, 2560, 640).unwrap()
+        );
+    }
+
+    #[test]
+    fn local_shard_count_comes_from_the_index_and_requires_every_named_shard() {
+        let dir = tempdir().expect("source directory");
+        let shard = |index: u32| format!("model-0000{index}-of-00003.safetensors");
+        let index = json!({"weight_map": {
+            "a": shard(1), "b": shard(2), "c": shard(3), "d": shard(1),
+        }});
+        fs::write(
+            dir.path().join("model.safetensors.index.json"),
+            index.to_string(),
+        )
+        .expect("index");
+        for name in [shard(1), shard(3)] {
+            fs::write(dir.path().join(name), b"x").expect("shard");
+        }
+        let source = source_paths(dir.path()).expect("source paths");
+        let error = validate_source_shards(&source).unwrap_err().to_string();
+        assert!(error.contains(&shard(2)), "{error}");
+        assert!(error.contains("names 3 safetensors shards"), "{error}");
+
+        fs::write(dir.path().join(shard(2)), b"x").expect("shard");
+        let source = source_paths(dir.path()).expect("source paths");
+        assert_eq!(validate_source_shards(&source).unwrap(), 3);
+
+        fs::write(dir.path().join("stray.safetensors"), b"x").expect("stray shard");
+        let source = source_paths(dir.path()).expect("source paths");
+        let error = validate_source_shards(&source).unwrap_err().to_string();
+        assert!(error.contains("stray.safetensors"), "{error}");
+
+        // Without an index a local source is as large as what is on disk.
+        let bare = tempdir().expect("bare directory");
+        fs::write(bare.path().join("a.safetensors"), b"x").expect("shard");
+        fs::write(bare.path().join("b.safetensors"), b"x").expect("shard");
+        let source = source_paths(bare.path()).expect("source paths");
+        assert_eq!(validate_source_shards(&source).unwrap(), 2);
+    }
+
+    fn tokenizer_fixture(extra_token: &str) -> String {
+        serde_json::json!({
+            "model": {
+                "type": "BPE",
+                "vocab": {
+                    "<unk>": 0,
+                    "<|startoftext|>": 1,
+                    "<|endoftext|>": 2,
+                    extra_token: 3,
+                    "i": 4,
+                    "\u{2581}": 5
+                },
+                "merges": []
+            },
+            "added_tokens": [
+                {"id": 1, "content": "<|startoftext|>", "special": true},
+                {"id": 2, "content": "<|endoftext|>", "special": true}
+            ]
+        })
+        .to_string()
+    }
+
+    fn write_under(dir: &Path, relative: &str, contents: &str) {
+        let path = dir.join(relative);
+        fs::create_dir_all(path.parent().expect("parent")).expect("create directory");
+        fs::write(path, contents).expect("write fixture file");
+    }
+
+    #[test]
+    fn tokenizer_lookup_prefers_top_level_files_and_falls_back_to_tokenizer_compat() {
+        // Qwen4-35B-A3B layout: only the converted tokenizer lives under
+        // tokenizer-compat/; tokenizer_config.json / generation_config.json
+        // are top-level and the top-level config stays the base.
+        let compat_only = tempdir().expect("35B-style source");
+        write_under(compat_only.path(), "model.safetensors", "fixture");
+        write_under(
+            compat_only.path(),
+            "tokenizer-compat/tokenizer.json",
+            &tokenizer_fixture("c"),
+        );
+        write_under(
+            compat_only.path(),
+            "tokenizer-compat/chat_template.jinja",
+            "compat-template",
+        );
+        write_under(
+            compat_only.path(),
+            "tokenizer-compat/tokenizer_config.json",
+            r#"{"from":"compat"}"#,
+        );
+        write_under(
+            compat_only.path(),
+            "tokenizer_config.json",
+            r#"{"from":"top"}"#,
+        );
+        write_under(
+            compat_only.path(),
+            "generation_config.json",
+            r#"{"eos_token_id":[2,1]}"#,
+        );
+        let source = source_paths(compat_only.path()).expect("source paths");
+        let metadata = load_tokenizer_metadata(&source).expect("compat tokenizer");
+        assert_eq!(metadata.tokenizer, tokenizer_fixture("c"));
+        let config = metadata.tokenizer_config.expect("tokenizer config");
+        assert_eq!(config["from"], "top");
+        assert_eq!(config["chat_template"], "compat-template");
+        assert_eq!(
+            metadata.generation_config.expect("generation config")["eos_token_id"],
+            json!([2, 1])
+        );
+
+        // Flash-Next layout: top-level files win over a compat directory.
+        let top_level = tempdir().expect("Flash-Next-style source");
+        write_under(top_level.path(), "model.safetensors", "fixture");
+        write_under(top_level.path(), "tokenizer.json", &tokenizer_fixture("t"));
+        write_under(top_level.path(), "chat_template.jinja", "top-template");
+        write_under(
+            top_level.path(),
+            "tokenizer-compat/tokenizer.json",
+            &tokenizer_fixture("c"),
+        );
+        write_under(
+            top_level.path(),
+            "tokenizer-compat/chat_template.jinja",
+            "compat-template",
+        );
+        write_under(
+            top_level.path(),
+            "tokenizer-compat/tokenizer_config.json",
+            r#"{"from":"compat"}"#,
+        );
+        let source = source_paths(top_level.path()).expect("source paths");
+        let metadata = load_tokenizer_metadata(&source).expect("top-level tokenizer");
+        assert_eq!(metadata.tokenizer, tokenizer_fixture("t"));
+        let config = metadata
+            .tokenizer_config
+            .expect("compat config is the fallback");
+        assert_eq!(config["from"], "compat");
+        assert_eq!(config["chat_template"], "top-template");
+
+        // Neither location: the error names both paths.
+        let missing = tempdir().expect("tokenizer-less source");
+        write_under(missing.path(), "model.safetensors", "fixture");
+        let source = source_paths(missing.path()).expect("source paths");
+        let error = load_tokenizer_metadata(&source).unwrap_err().to_string();
+        assert!(
+            error.contains(&missing.path().join("tokenizer.json").display().to_string()),
+            "{error}"
+        );
+        assert!(
+            error.contains(
+                &missing
+                    .path()
+                    .join("tokenizer-compat")
+                    .join("tokenizer.json")
+                    .display()
+                    .to_string()
+            ),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn artifact_model_type_is_the_source_configs_own() {
+        assert_eq!(
+            source_model_type(Some(&json!({"model_type": "qwen4_moe"}))),
+            "qwen4_moe"
+        );
+        assert_eq!(
+            source_model_type(Some(&json!({"model_type": "qwen4_exp"}))),
+            "qwen4_exp"
+        );
+        assert_eq!(source_model_type(Some(&json!({}))), "qwen4_exp");
+        assert_eq!(source_model_type(None), "qwen4_exp");
+        let ple = PleMetadata {
+            multipliers: vec![3, 5, 7],
+            vocab_sizes: vec![127; 16],
+            prefix_offsets: (0..16).map(|index| index * 127).collect(),
+        };
+        let document = build_metadata_document(
+            Some(&json!({"model_type": "qwen4_moe"})),
+            json!({}),
+            json!({}),
+            &ple,
+            &PleGeometry::flash_next(),
+            None,
+        )
+        .expect("metadata document");
+        let root: Value = serde_json::from_str(&document).expect("metadata object");
+        assert_eq!(root["model_type"], "qwen4_moe");
+        assert_eq!(root["config"]["model_type"], "qwen4_moe");
     }
 
     #[test]
@@ -5025,17 +6262,18 @@ mod tests {
 
     #[test]
     fn qwen4_expert_and_trunk_geometry_follow_the_declared_tiers() {
+        let moe = FLASH_NEXT_PINS.moe_geometry();
         // Routed experts: rank-3 blocks flattened to rows-by-K at the group
         // geometry their declared tier uses.
-        let gate_up_rows = ROUTED_EXPERTS * GATE_UP_INTERMEDIATE;
+        let gate_up_rows = moe.experts * moe.gate_up_rows;
         assert_eq!(
-            quantized_data_len_for_dtype(DType::MQ4G256V2, gate_up_rows, HIDDEN_WIDTH).unwrap(),
-            gate_up_rows * (HIDDEN_WIDTH / 256) * MQ4G256V2_GROUP_BYTES
+            quantized_data_len_for_dtype(DType::MQ4G256V2, gate_up_rows, moe.hidden).unwrap(),
+            gate_up_rows * (moe.hidden / 256) * MQ4G256V2_GROUP_BYTES
         );
-        let down_rows = ROUTED_EXPERTS * HIDDEN_WIDTH;
+        let down_rows = moe.experts * moe.hidden;
         assert_eq!(
-            quantized_data_len_for_dtype(DType::MQ4G128V2, down_rows, DOWN_INTERMEDIATE).unwrap(),
-            down_rows * (DOWN_INTERMEDIATE / 128) * MQ4G128V2_GROUP_BYTES
+            quantized_data_len_for_dtype(DType::MQ4G128V2, down_rows, moe.down_k).unwrap(),
+            down_rows * (moe.down_k / 128) * MQ4G128V2_GROUP_BYTES
         );
 
         // The E8 lattice format remains a producer capability, and its geometry
@@ -5045,10 +6283,10 @@ mod tests {
         // and `moe_intermediate_size = 640` is not a multiple of 256.  That is a
         // refusal with a message, not a panic inside the encoder.
         assert_eq!(
-            quantized_data_len_for_dtype(DType::MFP4G32E8SOA, 4, HIDDEN_WIDTH).unwrap(),
+            quantized_data_len_for_dtype(DType::MFP4G32E8SOA, 4, moe.hidden).unwrap(),
             4 * (16 + 80 + 80 * 16)
         );
-        let refused = quantized_data_len_for_dtype(DType::MFP4G32E8SOA, 4, DOWN_INTERMEDIATE)
+        let refused = quantized_data_len_for_dtype(DType::MFP4G32E8SOA, 4, moe.down_k)
             .expect_err("K = 640 is not one FWHT-256 segment");
         assert!(
             refused.to_string().contains("multiple of 256"),
@@ -5061,14 +6299,16 @@ mod tests {
             quantized_data_len_for_dtype(DType::Q8_0, 2, 129).unwrap(),
             2 * 5 * Q8F16_BLOCK_BYTES
         );
-        assert!(validate_expert_shape_stub(&[512, 1280, 2559], ExpertKind::GateUp).is_err());
+        assert!(moe
+            .check_expert_shape("gate_up", ExpertKind::GateUp, &[512, 1280, 2559])
+            .is_err());
     }
     #[test]
     fn compact_plan_preserves_nonexpert_bf16_and_quantizes_only_rank3_experts() {
         let (_ple_file, ple) = named_source(
             "model.language_model.layers.1.ple.ple_embedding.ngram_embedding.shard_0.weight",
-            &vec![0u8; PLE_ROW_WIDTH as usize * 2],
-            vec![1, PLE_ROW_WIDTH],
+            &vec![0u8; FLASH_NEXT_PINS.ple_row_width as usize * 2],
+            vec![1, FLASH_NEXT_PINS.ple_row_width],
             "BF16",
         );
         let (_q_file, q_proj) = named_source(
@@ -5123,8 +6363,8 @@ mod tests {
         assert_eq!(ple.kind, EntryKind::Ple);
         assert_eq!(ple.quant_type, Q8F16_QUANT_TYPE);
         assert_eq!(ple.group_size, Q8F16_BLOCK_SIZE as u32);
-        assert_eq!(ple.data_len, PLE_ENCODED_ROW_BYTES);
-        assert_eq!(PLE_ENCODED_ROW_BYTES, 170);
+        assert_eq!(ple.data_len, PleGeometry::flash_next().encoded_row_bytes());
+        assert_eq!(PleGeometry::flash_next().encoded_row_bytes(), 170);
 
         // Rank-3 experts flatten to four rows of K=256 and carry the tiers the
         // manifest declares for their roles: gate/up takes the aligned-K group
@@ -5146,14 +6386,15 @@ mod tests {
     #[test]
     fn production_chunk_budget_covers_pinned_gate_up_and_rejects_oversized_values() {
         let rows = MAX_ROW_CHUNK as u64;
-        let row_bytes = HIDDEN_WIDTH.checked_mul(2).unwrap();
+        let hidden = FLASH_NEXT_PINS.hidden_width;
+        let row_bytes = hidden.checked_mul(2).unwrap();
         let raw_bytes = rows.checked_mul(row_bytes).unwrap();
         let value_bytes = rows
-            .checked_mul(HIDDEN_WIDTH)
+            .checked_mul(hidden)
             .and_then(|elements| elements.checked_mul(std::mem::size_of::<f32>() as u64))
             .unwrap();
         let encoded_bytes =
-            quantized_data_len_for_dtype(DType::MFP4G32E8SOA, rows, HIDDEN_WIDTH).unwrap();
+            quantized_data_len_for_dtype(DType::MFP4G32E8SOA, rows, hidden).unwrap();
         let worst = raw_bytes
             .checked_add(value_bytes)
             .and_then(|bytes| bytes.checked_add(encoded_bytes))
@@ -5191,7 +6432,7 @@ mod tests {
         // The pinned q_proj width is 24 heads * 256 head_dim = 6,144.
         // o_proj is [hidden=2,560, q_width=6,144], so the old single
         // chunk exceeded the aggregate raw+F32+encoded scratch bound.
-        let rows = HIDDEN_WIDTH;
+        let rows = FLASH_NEXT_PINS.hidden_width;
         let k = 24 * 256;
         let dtype = DType::Q8_0;
         let unsplit = chunk_scratch_bytes(dtype, rows, k).unwrap();
@@ -5246,8 +6487,8 @@ mod tests {
         .to_string();
         let ple = PleMetadata {
             multipliers: vec![3, 5, 7],
-            vocab_sizes: vec![127; PLE_HEAD_COUNT],
-            prefix_offsets: (0..PLE_HEAD_COUNT)
+            vocab_sizes: vec![127; PleGeometry::flash_next().head_count],
+            prefix_offsets: (0..PleGeometry::flash_next().head_count)
                 .map(|index| (index * 127) as i64)
                 .collect(),
         };
@@ -5260,6 +6501,7 @@ mod tests {
             resident_bytes: 0,
             external_ple_bytes: 0,
             ple_shards: 0,
+            geometry: ModelGeometry::flash_next(),
         };
         let tokenizer = TokenizerMetadata {
             tokenizer: tokenizer_json.clone(),
@@ -5354,11 +6596,12 @@ mod tests {
 
     #[test]
     fn pinned_output_prediction_is_exact_before_payload_reads() {
+        let pins = FLASH_NEXT_PINS;
         assert_eq!(
-            PINNED_SOURCE_TENSOR_COUNT - PINNED_VISION_TENSOR_COUNT,
-            PINNED_OUTPUT_ENTRY_COUNT
+            pins.source_tensor_count - pins.vision_tensor_count,
+            pins.output_entry_count
         );
-        let data_start = 32 + PINNED_METADATA_BYTES + PINNED_INDEX_BYTES;
+        let data_start = 32 + pins.metadata_bytes + pins.index_bytes;
         assert_eq!(data_start, 120_450);
         let data_offset = (data_start + 4_095) & !4_095;
         assert_eq!(data_offset, 122_880);
@@ -5368,26 +6611,16 @@ mod tests {
         // 2,500,012 rows are written as Q8F16 rows (170 B) instead of BF16 rows
         // (320 B).
         let trunk_saved = 3_759_329_280u64;
-        let ple_saved = (PLE_SHARD_COUNT as u64)
-            .checked_mul(PLE_ROWS_PER_SHARD)
-            .and_then(|rows| rows.checked_mul(PLE_ROW_WIDTH * 2 - PLE_ENCODED_ROW_BYTES))
+        let ple = PleGeometry::flash_next();
+        let ple_saved = (ple.shard_count as u64)
+            .checked_mul(ple.shard_rows)
+            .and_then(|rows| rows.checked_mul(ple.row_width * 2 - ple.encoded_row_bytes()))
             .expect("PLE saving");
         assert_eq!(ple_saved, 48_000_230_400);
         assert_eq!(
-            data_offset + PINNED_PAYLOAD_BYTES - trunk_saved - ple_saved,
-            PINNED_PREDICTED_OUTPUT_BYTES
+            data_offset + pins.payload_bytes - trunk_saved - ple_saved,
+            pins.predicted_output_bytes
         );
-    }
-
-    fn validate_expert_shape_stub(shape: &[u64], kind: ExpertKind) -> Result<(), Qwen4Error> {
-        let expected = match kind {
-            ExpertKind::GateUp => [ROUTED_EXPERTS, GATE_UP_INTERMEDIATE, HIDDEN_WIDTH],
-            ExpertKind::Down => [ROUTED_EXPERTS, HIDDEN_WIDTH, DOWN_INTERMEDIATE],
-        };
-        if shape != expected {
-            return Err(Qwen4Error::Invalid("shape mismatch".to_string()));
-        }
-        Ok(())
     }
 
     #[test]
@@ -5418,10 +6651,11 @@ mod tests {
     /// Tests compare against this so row order and chunk boundaries are what is
     /// under test, not the encoder internals.
     fn expected_ple_q8_bytes(bytes: &[u8], rows: u64) -> Vec<u8> {
-        let row_bytes = PLE_ROW_WIDTH as usize * 2;
-        let mut out = Vec::with_capacity(rows as usize * PLE_ENCODED_ROW_BYTES as usize);
+        let geometry = PleGeometry::flash_next();
+        let row_bytes = geometry.row_width as usize * 2;
+        let mut out = Vec::with_capacity(rows as usize * geometry.encoded_row_bytes() as usize);
         for row in 0..rows as usize {
-            let mut values = vec![0f32; PLE_ROW_WIDTH as usize];
+            let mut values = vec![0f32; geometry.row_width as usize];
             decode_bf16(&bytes[row * row_bytes..(row + 1) * row_bytes], &mut values)
                 .expect("decode fixture PLE row");
             out.extend_from_slice(&quantize_q8f16(&values));
@@ -5431,24 +6665,25 @@ mod tests {
 
     #[test]
     fn external_ple_stream_uses_bounded_ranges_and_reduces_request_count() {
-        let row_bytes = PLE_ROW_WIDTH * 2;
+        let ple = PleGeometry::flash_next();
+        let row_bytes = ple.row_width * 2;
         let rows = EXTERNAL_PLE_ROW_CHUNK as u64 + 1;
         let total = rows.checked_mul(row_bytes).expect("fixture length");
         let max_range_bytes = (EXTERNAL_PLE_ROW_CHUNK as u64)
             .checked_mul(row_bytes)
             .expect("range length");
-        let requests_per_shard = PLE_ROWS_PER_SHARD.div_ceil(EXTERNAL_PLE_ROW_CHUNK as u64);
-        let default_requests_per_shard = PLE_ROWS_PER_SHARD.div_ceil(DEFAULT_ROW_CHUNK as u64);
+        let requests_per_shard = ple.shard_rows.div_ceil(EXTERNAL_PLE_ROW_CHUNK as u64);
+        let default_requests_per_shard = ple.shard_rows.div_ceil(DEFAULT_ROW_CHUNK as u64);
         assert_eq!(max_range_bytes, 20 * 1024 * 1024);
         assert_eq!(requests_per_shard, 39);
         assert_eq!(default_requests_per_shard, 611);
         assert_eq!(
-            PLE_SHARD_COUNT * requests_per_shard as usize,
+            ple.shard_count * requests_per_shard as usize,
             4_992,
             "all external PLE shards use the larger raw range"
         );
         assert_eq!(
-            PLE_SHARD_COUNT * default_requests_per_shard as usize,
+            ple.shard_count * default_requests_per_shard as usize,
             78_208,
             "the old 4096-row request count remains the comparison baseline"
         );
@@ -5459,7 +6694,7 @@ mod tests {
         let tensor = SourceTensor {
             name: "model.ple.ngram_embedding.shard_0.weight".to_string(),
             dtype: "BF16".to_string(),
-            shape: vec![rows, PLE_ROW_WIDTH],
+            shape: vec![rows, ple.row_width],
             data_start: 0,
             data_end: total,
             shard: Arc::new(SourceShard {
@@ -5476,9 +6711,9 @@ mod tests {
             source: tensor,
             name: "model.ple.ngram_embedding.shard_0.weight".to_string(),
             quant_type: Q8F16_QUANT_TYPE,
-            shape: vec![rows as u32, PLE_ROW_WIDTH as u32],
+            shape: vec![rows as u32, ple.row_width as u32],
             group_size: Q8F16_BLOCK_SIZE as u32,
-            data_len: rows * PLE_ENCODED_ROW_BYTES,
+            data_len: rows * ple.encoded_row_bytes(),
             kind: EntryKind::Ple,
         };
         let mut scratch = ScratchTracker::default();
@@ -5506,7 +6741,7 @@ mod tests {
         let chunk_rows = rows.min(EXTERNAL_PLE_ROW_CHUNK as u64);
         assert_eq!(
             scratch.high_water,
-            chunk_rows * (PLE_ROW_WIDTH * 2 + PLE_ROW_WIDTH * 4 + PLE_ENCODED_ROW_BYTES)
+            chunk_rows * (ple.row_width * 2 + ple.row_width * 4 + ple.encoded_row_bytes())
         );
 
         let ranges = handle.join().expect("range counter");
@@ -5523,17 +6758,18 @@ mod tests {
     #[test]
     fn external_ple_stream_preserves_artifact_bytes_and_plan() {
         let rows: u32 = 3;
-        let row_bytes = PLE_ROW_WIDTH as usize * 2;
+        let geometry = PleGeometry::flash_next();
+        let row_bytes = geometry.row_width as usize * 2;
         let bytes: Vec<u8> = (0..(rows as usize) * row_bytes)
             .map(|offset| (offset % 251) as u8)
             .collect();
-        let (_file, tensor) = source_tensor(&bytes, vec![rows as u64, PLE_ROW_WIDTH], "BF16");
+        let (_file, tensor) = source_tensor(&bytes, vec![rows as u64, geometry.row_width], "BF16");
         let expected = expected_ple_q8_bytes(&bytes, rows as u64);
         let entry = PlannedEntry {
             source: tensor,
             name: "model.ple.ngram_embedding.shard_0.weight".to_string(),
             quant_type: Q8F16_QUANT_TYPE,
-            shape: vec![rows, PLE_ROW_WIDTH as u32],
+            shape: vec![rows, geometry.row_width as u32],
             group_size: Q8F16_BLOCK_SIZE as u32,
             data_len: expected.len() as u64,
             kind: EntryKind::Ple,
@@ -5559,8 +6795,8 @@ mod tests {
 
         let ple = PleMetadata {
             multipliers: vec![3, 5, 7],
-            vocab_sizes: vec![127; PLE_HEAD_COUNT],
-            prefix_offsets: (0..PLE_HEAD_COUNT)
+            vocab_sizes: vec![127; geometry.head_count],
+            prefix_offsets: (0..geometry.head_count)
                 .map(|index| (index * 127) as i64)
                 .collect(),
         };
@@ -5573,6 +6809,7 @@ mod tests {
             resident_bytes: 0,
             external_ple_bytes: expected.len() as u64,
             ple_shards: 1,
+            geometry: ModelGeometry::flash_next(),
         };
         let metadata_json = build_metadata(None, &plan, plan.ple_metadata.as_ref().unwrap(), None)
             .expect("PLE metadata");
@@ -5635,18 +6872,23 @@ mod tests {
         assert_eq!(read_i64_array(&tensor, 3).unwrap(), values);
         assert_eq!(i64_role("x.layer_multipliers"), Some(I64Role::Multipliers));
         assert_eq!(QWEN4_I64_QUANT_TYPE, 54);
-        assert!(
-            validate_output_entry_len("x.layer_multipliers", QWEN4_I64_QUANT_TYPE, &[3], 24,)
-                .is_ok()
-        );
-        assert!(validate_output_entry_len("x.layer_multipliers", 22, &[3], 12).is_err());
+        let ple = PleGeometry::flash_next();
+        assert!(validate_output_entry_len(
+            "x.layer_multipliers",
+            QWEN4_I64_QUANT_TYPE,
+            &[3],
+            24,
+            &ple
+        )
+        .is_ok());
+        assert!(validate_output_entry_len("x.layer_multipliers", 22, &[3], 12, &ple).is_err());
     }
 
     #[test]
     fn reopen_plan_reads_small_fixture_without_mapping_payload() {
         let temp = NamedTempFile::new().unwrap();
         let mut offsets = Vec::new();
-        for head in 0..PLE_HEAD_COUNT {
+        for head in 0..PleGeometry::flash_next().head_count {
             offsets.push((head * 127) as i64);
         }
         let metadata = json!({
@@ -5656,7 +6898,7 @@ mod tests {
                 "multipliers": [3, 5, 7],
                 "head_vocab_sizes": [127,127,127,127,127,127,127,127,127,127,127,127,127,127,127,127],
                 "head_offsets": offsets,
-                "padded_rows": PLE_SHARD_COUNT as u64 * PLE_ROWS_PER_SHARD
+                "padded_rows": PleGeometry::flash_next().physical_rows().unwrap()
             }
         })
         .to_string();
@@ -5687,9 +6929,10 @@ mod tests {
     fn sparse_header_plan(
         tensors: &[SourceTensor],
         inventory: &ManifestIndex,
+        geometry: &ModelGeometry,
     ) -> Result<EntryPlan, Qwen4Error> {
         validate_manifest_inventory_names(tensors, inventory)?;
-        let mut ple_entries = Vec::with_capacity(PLE_SHARD_COUNT);
+        let mut ple_entries = Vec::with_capacity(geometry.ple.shard_count);
         let mut resident = Vec::new();
         let mut metadata_entries = Vec::new();
         let mut expert_entries = 0usize;
@@ -5738,8 +6981,8 @@ mod tests {
                         let index = expected
                             .ple_index
                             .expect("manifest PLE role has a numeric shard index");
-                        let data_len = (PLE_ROWS_PER_SHARD)
-                            .checked_mul(PLE_ROW_WIDTH)
+                        let data_len = (geometry.ple.shard_rows)
+                            .checked_mul(geometry.ple.row_width)
                             .and_then(|elements| elements.checked_mul(2))
                             .ok_or_else(|| {
                                 Qwen4Error::Invalid(
@@ -5832,16 +7075,17 @@ mod tests {
             )));
         }
 
-        if ple_entries.len() != PLE_SHARD_COUNT {
+        if ple_entries.len() != geometry.ple.shard_count {
             return Err(Qwen4Error::Invalid(format!(
-                "sparse header plan found {} PLE shards, expected {PLE_SHARD_COUNT}",
-                ple_entries.len()
+                "sparse header plan found {} PLE shards, expected {}",
+                ple_entries.len(),
+                geometry.ple.shard_count
             )));
         }
         ple_entries.sort_by_key(|entry| ple_shard_index(&entry.name).expect("PLE entry name"));
-        let external_ple_bytes = (PLE_SHARD_COUNT as u64)
-            .checked_mul(PLE_ROWS_PER_SHARD)
-            .and_then(|rows| rows.checked_mul(PLE_ROW_WIDTH as u64))
+        let external_ple_bytes = (geometry.ple.shard_count as u64)
+            .checked_mul(geometry.ple.shard_rows)
+            .and_then(|rows| rows.checked_mul(geometry.ple.row_width))
             .and_then(|elements| elements.checked_mul(2))
             .ok_or_else(|| Qwen4Error::Invalid("sparse PLE bytes overflow".to_string()))?;
         let source_ple_bytes = ple_entries.iter().try_fold(0u64, |sum, entry| {
@@ -5886,7 +7130,8 @@ mod tests {
             expert_entries,
             resident_bytes,
             external_ple_bytes,
-            ple_shards: PLE_SHARD_COUNT,
+            ple_shards: geometry.ple.shard_count,
+            geometry: geometry.clone(),
         })
     }
 
@@ -5899,29 +7144,28 @@ mod tests {
         let source = source_paths(&root).expect("sparse source paths");
         validate_source_shard_count(&source, Qwen4Mode::Production).expect("131 shard admission");
         let tensors = load_inventory(&source).expect("header inventory");
-        assert_eq!(tensors.len(), PINNED_SOURCE_TENSOR_COUNT);
+        assert_eq!(tensors.len(), FLASH_NEXT_PINS.source_tensor_count);
         assert_eq!(
             tensors
                 .iter()
                 .filter(|tensor| tensor.dtype == "BF16")
                 .count(),
-            PINNED_BF16_TENSOR_COUNT
+            FLASH_NEXT_PINS.bf16_tensor_count
         );
         assert_eq!(
             tensors
                 .iter()
                 .filter(|tensor| tensor.dtype == "I64")
                 .count(),
-            PINNED_I64_TENSOR_COUNT
+            FLASH_NEXT_PINS.i64_tensor_count
         );
         assert_eq!(
             tensors
                 .iter()
                 .filter(|tensor| is_vision_tensor(&tensor.name))
                 .count(),
-            PINNED_VISION_TENSOR_COUNT
+            FLASH_NEXT_PINS.vision_tensor_count
         );
-        validate_source_inventory(&tensors, Qwen4Mode::Production).expect("pinned source census");
 
         #[cfg(unix)]
         let blocks_before: Vec<_> = match &source {
@@ -5936,17 +7180,32 @@ mod tests {
             .expect("sparse config.json");
         let config = Qwen4Config::from_value(&config_value).expect("pinned Qwen4 config");
         let manifest = Qwen4Manifest::build(&config).expect("pinned Qwen4 manifest");
-        let inventory = ManifestIndex::build(&manifest).expect("manifest index");
-        let plan = sparse_header_plan(&tensors, &inventory).expect("header-only output plan");
-        assert_eq!(plan.entries.len(), PINNED_OUTPUT_ENTRY_COUNT);
-        assert_eq!(plan.ple_shards, PLE_SHARD_COUNT);
+        let geometry = ModelGeometry::from_config(&config).expect("pinned Qwen4 geometry");
+        let admission = SourceAdmission::derive(
+            &config,
+            &manifest,
+            &config_value,
+            validate_source_shards(&source).expect("index-driven shard count"),
+        )
+        .expect("derived admission");
+        FLASH_NEXT_PINS
+            .check(&admission, &geometry)
+            .expect("Flash-Next pins");
+        admission
+            .validate_inventory(&tensors)
+            .expect("pinned source census");
+        let inventory = ManifestIndex::build(&manifest, &geometry.ple).expect("manifest index");
+        let plan =
+            sparse_header_plan(&tensors, &inventory, &geometry).expect("header-only output plan");
+        assert_eq!(plan.entries.len(), FLASH_NEXT_PINS.output_entry_count);
+        assert_eq!(plan.ple_shards, geometry.ple.shard_count);
         assert_eq!(plan.external_ple_bytes, 102_400_491_520);
         assert_eq!(
             plan.entries
                 .iter()
                 .filter(|entry| matches!(entry.kind, EntryKind::I64(_)))
                 .count(),
-            PINNED_I64_TENSOR_COUNT
+            FLASH_NEXT_PINS.i64_tensor_count
         );
         let ple = plan.ple_metadata.as_ref().expect("pinned PLE metadata");
         let tokenizer = load_tokenizer_metadata(&source).expect("pinned tokenizer metadata");
@@ -5966,22 +7225,22 @@ mod tests {
             .collect();
         let predicted = predicted_output_bytes(&metadata_json, &stream_entries)
             .expect("header-only predicted output bytes");
-        let data_start = 32 + metadata_json.len() as u64 + PINNED_INDEX_BYTES;
+        let data_start = 32 + metadata_json.len() as u64 + FLASH_NEXT_PINS.index_bytes;
         let data_offset = (data_start + 4_095) & !4_095;
-        assert_eq!(predicted, data_offset + PINNED_PAYLOAD_BYTES);
+        assert_eq!(predicted, data_offset + FLASH_NEXT_PINS.payload_bytes);
         assert_eq!(
             plan.entries
                 .iter()
                 .filter(|entry| entry.kind == EntryKind::Ple)
                 .count(),
-            PLE_SHARD_COUNT
+            geometry.ple.shard_count
         );
         assert_eq!(
             plan.entries
                 .iter()
                 .filter(|entry| matches!(entry.kind, EntryKind::I64(_)))
                 .count(),
-            PINNED_I64_TENSOR_COUNT
+            FLASH_NEXT_PINS.i64_tensor_count
         );
         source.verify_identity().expect("sparse source identities");
         #[cfg(unix)]
@@ -5998,10 +7257,10 @@ mod tests {
         println!(
             "PASS sparse production headers: shards=131 source_tensors={} excluded_vision={} output_entries={} ple_shards={} i64={} metadata_bytes={} predicted_output_bytes={} payload_reads=0",
             tensors.len(),
-            PINNED_VISION_TENSOR_COUNT,
+            FLASH_NEXT_PINS.vision_tensor_count,
             plan.entries.len(),
             plan.ple_shards,
-            PINNED_I64_TENSOR_COUNT,
+            FLASH_NEXT_PINS.i64_tensor_count,
             metadata_json.len(),
             predicted
         );

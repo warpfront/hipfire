@@ -185,18 +185,20 @@ fn vision_shards_from_index(index: &Value) -> Result<Vec<String>, Qwen4Error> {
         paths.insert(path.to_string());
         selected += 1;
     }
-    if selected != PINNED_VISION_TENSOR_COUNT {
+    if selected != FLASH_NEXT_PINS.vision_tensor_count {
         return Err(Qwen4Error::Invalid(format!(
-            "Qwen4 vision index requires {PINNED_VISION_TENSOR_COUNT} tensors, found {selected}"
+            "Qwen4 vision index requires {} tensors, found {selected}",
+            FLASH_NEXT_PINS.vision_tensor_count
         )));
     }
     Ok(paths.into_iter().collect())
 }
 
 fn plan_vision_entries(tensors: &[SourceTensor]) -> Result<Vec<HfqStreamEntry>, Qwen4Error> {
-    if tensors.len() != PINNED_VISION_TENSOR_COUNT {
+    if tensors.len() != FLASH_NEXT_PINS.vision_tensor_count {
         return Err(Qwen4Error::Invalid(format!(
-            "Qwen4 vision inventory requires {PINNED_VISION_TENSOR_COUNT} tensors, found {}",
+            "Qwen4 vision inventory requires {} tensors, found {}",
+            FLASH_NEXT_PINS.vision_tensor_count,
             tensors.len()
         )));
     }
@@ -336,7 +338,7 @@ mod tests {
     #[test]
     fn remote_selection_reads_only_visual_shards_and_retains_merger() {
         let mut weight_map = Map::new();
-        for i in 0..PINNED_VISION_TENSOR_COUNT - 1 {
+        for i in 0..FLASH_NEXT_PINS.vision_tensor_count - 1 {
             weight_map.insert(
                 format!("model.visual.block.{i}"),
                 json!("vision.safetensors"),

@@ -327,10 +327,28 @@ thin `hipfire quantize` wrapper does not expose it. Source: `crates/hipfire-quan
   `HF_TOKEN`, else `HUGGING_FACE_HUB_TOKEN` (an empty variable counts as unset).
   A token holding a space, newline, quote or non-ASCII character is refused
   before any request, with an error naming the variable.
-- **Production admission** is the pinned checkpoint: exactly 131 safetensors
-  shards and 1,658 source tensors (1,655 BF16 + 3 I64); the 333 vision-tower tensors
-  are not written, so the output has 1,325 entries.
-- **`--qwen4-component-mode`**: `production` (default) keeps those pinned counts.
+- **Production admission** is derived from the source's own `config.json` and
+  `model.safetensors.index.json`, not from constants: the expected shard count is the
+  number of distinct shards the index names (every named shard must be present in a
+  local directory, and no unnamed shard may be); the expected source tensor count is
+  the arch manifest's text records plus the vision tower implied by
+  `vision_config.depth` (`12 * depth + 9`), of which 3 are I64 and the rest BF16; the
+  vision tensors are not written, so the output has one entry per text record. The
+  PLE geometry (shards, rows per shard, row width, head count, padding) and the routed
+  expert geometry (`[E, 2*I, H]` gate/up as MQ4G256V2, `[E, H, I]` down as MQ4G128V2,
+  so `H % 256 == 0` and `I % 128 == 0`) come from the config, and the PLE row width
+  must be a multiple of 32. When the parsed profile is Flash-Next the pinned
+  checkpoint is additionally asserted exactly: 131 safetensors shards, 1,658 source
+  tensors (1,655 BF16 + 3 I64), 333 vision tensors, 1,325 output entries,
+  128 PLE shards of [2,500,012, 160], 512 experts top-10, hidden 2,560, gate/up 1,280
+  rows, down K 640. Qwen4-35B-A3B (33 shards, 1,466 source tensors, 1,133 output
+  entries, 128 PLE shards of [1,250,028, 128]) is admitted by the same derivation.
+  The tokenizer is `<source>/tokenizer.json`, else `<source>/tokenizer-compat/tokenizer.json`
+  (the 35B repo ships only a tiktoken vocabulary); `chat_template.jinja` and
+  `tokenizer_config.json` likewise fall back to `tokenizer-compat/`, the top-level
+  `tokenizer_config.json` staying the base. The artifact's root `model_type` is the
+  source config's own (`qwen4_exp` or `qwen4_moe`).
+- **`--qwen4-component-mode`**: `production` (default) applies that admission.
   `compact-fixture` is explicitly non-production: a bounded local fixture mode for
   exercising the full transactional writer, with the production admission counts
   (shards, source tensors, output entries) not applied.
