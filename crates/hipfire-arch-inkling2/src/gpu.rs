@@ -178,8 +178,8 @@ pub const VRAM_SLACK_BYTES: u64 = 128 << 20;
 // ── Load helpers (cohere2moe shape) ───────────────────────────────────────
 
 /// Quant type -> GPU dtype. cohere2moe's table plus `44 => MQ4G256V2` (every
-/// dense tensor in `inkling2-mini-mq4.hfq`), `47 => MQ6G256V2` (admitted,
-/// unused by this artifact) and `49 => MQ3G256V2` (symmetric qt49: admitted for
+/// dense tensor in `inkling2-mini-mq4.hfq`), `47 => MQ6G256V2` (the MQ6 rung),
+/// `48 => MQ5G256V2` (the MQ5 rung) and `49 => MQ3G256V2` (symmetric qt49: admitted for
 /// the routed-expert gate_up of the typed layout only, [`wt_from_raw`] refuses it
 /// by tensor name anywhere else).
 fn dtype_for_quant_type(qt: u8) -> Result<DType, String> {
@@ -199,6 +199,7 @@ fn dtype_for_quant_type(qt: u8) -> Result<DType, String> {
         30 => Ok(DType::MQ4G256Lloyd),
         44 => Ok(DType::MQ4G256V2),
         47 => Ok(DType::MQ6G256V2),
+        48 => Ok(DType::MQ5G256V2),
         49 => Ok(DType::MQ3G256V2),
         other => Err(format!("inkling2: unsupported quant_type {other}")),
     }
@@ -217,6 +218,7 @@ fn encoded_row_bytes(dtype: DType, k: usize) -> Result<usize, String> {
         | DType::HFQ6G256
         | DType::MQ6G256
         | DType::MQ6G256V2
+        | DType::MQ5G256V2
         | DType::MQ3G256
         | DType::MQ2G256
         | DType::MQ2G256Lloyd
@@ -2581,9 +2583,9 @@ fn upload_pointer_table(gpu: &Gpu, data: &[u8]) -> Result<GpuTensor, String> {
 }
 
 /// Upload one XTS layer's routed experts directly (gate_up `[2*inter, e]` qt44, qt47 on an MQ6
-/// body, or qt49 for a listed [`crate::config::Qt49Units`] layer, uploaded in the GPU layout
+/// body, qt48 on an MQ5 body, or qt49 for a listed [`crate::config::Qt49Units`] layer, uploaded in the GPU layout
 /// `repack_planes(wire)` while the certified wire bytes stay untouched; down `[e, phys]` rides the
-/// body width (qt44, or qt47 on an MQ6 body), row stride 680 B, NO repack)
+/// body width (qt44, qt47 on an MQ6 body, qt48 on an MQ5 body), row stride 680 B, NO repack)
 /// plus the per-expert F32 AWQ vectors and the four device pointer tables, all held by `tx`.
 /// All 128 experts of the layer's gate_up share one wire quant type (the certifier checked it;
 /// re-checked here per tensor). Returns the `(gate_up, down)` weight slots and the table slots.
@@ -2600,17 +2602,17 @@ fn xts_upload_layer(
     let (_, phys) = crate::weights::xts_down_dims(cfg);
     let n = cfg.n_experts;
     let p = format!("model.llm.layers.{il}.");
-    // Expert wire widths ride the certified body: qt47 on an MQ6 body (gate_up and
-    // down alike), qt49 gate_up on a listed units layer, qt44 otherwise.
+    // Expert wire widths ride the certified body: qt47 on an MQ6 body, qt48
+    // on an MQ5 body, qt49 gate_up on a listed units layer, qt44 otherwise.
     let body_qt = weights.xts.as_ref().map(|c| c.body_qt).unwrap_or(44);
-    let gu_qt: u8 = if body_qt == 47 {
-        47
+    let gu_qt: u8 = if body_qt == 47 || body_qt == 48 {
+        body_qt
     } else if cfg.qt49.gate_up_is_qt49(il) {
         49
     } else {
         44
     };
-    let dn_qt: u8 = if body_qt == 47 { 47 } else { 44 };
+    let dn_qt: u8 = if body_qt == 47 || body_qt == 48 { body_qt } else { 44 };
     let gu_dtype = dtype_for_quant_type(gu_qt)?;
     let mut slots = Vec::with_capacity(n);
     let mut gu_ptrs: Vec<u8> = Vec::with_capacity(8 * n);
@@ -3558,6 +3560,7 @@ mod tests {
     fn dtype_map_adds_44_and_47() {
         assert_eq!(dtype_for_quant_type(44).unwrap(), DType::MQ4G256V2);
         assert_eq!(dtype_for_quant_type(47).unwrap(), DType::MQ6G256V2);
+        assert_eq!(dtype_for_quant_type(48).unwrap(), DType::MQ5G256V2);
         assert_eq!(dtype_for_quant_type(13).unwrap(), DType::MQ4G256);
         assert_eq!(dtype_for_quant_type(1).unwrap(), DType::F16);
         assert!(dtype_for_quant_type(99).is_err());
@@ -3567,6 +3570,8 @@ mod tests {
     fn encoded_rows_reject_ragged_k() {
         assert!(encoded_row_bytes(DType::MQ4G256V2, 1152).is_err());
         assert_eq!(encoded_row_bytes(DType::MQ4G256V2, 1280).unwrap(), 5 * 136);
+        assert_eq!(encoded_row_bytes(DType::MQ5G256V2, 1280).unwrap(), 5 * 168);
+        assert!(encoded_row_bytes(DType::MQ5G256V2, 1152).is_err());
     }
 
     #[test]
