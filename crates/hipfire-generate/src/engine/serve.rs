@@ -23,7 +23,7 @@ use super::sched::{Batch, Ended, Place, Scheduler};
 use super::spec::{DraftForwards, Plan, SpecDone, SpecRequest};
 use super::{admit_budget, DoneMetrics, Exit, Fallback, Finish, Next, RequestRun, Verdict};
 use crate::ar::*;
-use crate::batch::{drain_qwen_batch_inbox, is_vmm_batch_request_eligible};
+use crate::batch::{drain_qwen_batch_inbox, is_vmm_batch_request_eligible, publish_terminal};
 use crate::common::{
     emit_fail_closed_error_for_route, fit_max_tokens_if, RollbackEpilogue,
     UNATTESTED_CANCEL_MESSAGE,
@@ -1339,42 +1339,6 @@ fn commit_terminal(
     );
 }
 
-/// The route emitter claims and stages the terminal before its first write.
-/// Retire the admission at that boundary so the reader can accept a retry.
-fn publish_terminal(
-    stdout: &mut dyn Write,
-    retire: impl FnOnce() -> bool,
-    emit: impl FnOnce(&mut dyn Write),
-) {
-    struct TerminalOutput<'a, F> {
-        stdout: &'a mut dyn Write,
-        retire: Option<F>,
-    }
-
-    impl<F: FnOnce() -> bool> Write for TerminalOutput<'_, F> {
-        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
-            if self.retire.take().is_some_and(|retire| !retire()) {
-                return Err(std::io::Error::other("terminal owner changed"));
-            }
-            self.stdout.write(bytes)
-        }
-
-        fn flush(&mut self) -> std::io::Result<()> {
-            self.stdout.flush()
-        }
-    }
-
-    let mut output = TerminalOutput {
-        stdout,
-        retire: Some(retire),
-    };
-    emit(&mut output);
-    // Keep generation-checked cleanup even if the emitter rejects the claim.
-    if let Some(retire) = output.retire {
-        retire();
-    }
-}
-
 /// A cancel's terminal after its release: the engine `aborted` done when the
 /// release was attested, else the singleton's fail-closed error
 /// (`rolled_back: false`, no `done`) and `Err` so the driver stops serving
@@ -2387,6 +2351,102 @@ mod tests {
             gpu_arch: String::new(),
             poisoned: false,
         }
+    }
+
+    /// Drain one announced generate from the daemon inbox into `out`.
+    fn drain_announced(
+        out: &mut RetryAtTerminal,
+        extra: serde_json::Value,
+        abort: bool,
+        eligible: crate::batch::QwenBatchEligibility,
+    ) -> (ContinuousBatchScheduler, BatchGeneration) {
+        let key = out.key;
+        let admission = batch_announce_terminal(&key.id, key.attempt_id).unwrap();
+        let mut msg = serde_json::json!({
+            "type": "generate",
+            "id": key.id,
+            "attempt_id": key.attempt_id,
+            "prompt": "x",
+            "serve_continuous_batch": true,
+        });
+        msg.as_object_mut()
+            .unwrap()
+            .extend(extra.as_object().unwrap().clone());
+        let (tx, rx) = std::sync::mpsc::channel();
+        tx.send(DaemonMsg::RegularWithAdmission(msg, admission))
+            .unwrap();
+        if abort {
+            batch_apply_terminal_control("abort", &key.id, key.attempt_id);
+        }
+        let mut inbox = DaemonInbox::new(rx);
+        let tokenizer =
+            Tokenizer::from_hf_json(r#"{"model":{"type":"BPE","vocab":{"x":0},"merges":[]}}"#)
+                .unwrap();
+        let model =
+            LoadedModel::skeleton(0, tokenizer, 2, 2, String::new(), Some("x".into()), None);
+        let mut sched = ContinuousBatchScheduler::new(2, 128);
+        assert!(drain_qwen_batch_inbox(
+            &mut sched,
+            &model,
+            2,
+            eligible,
+            model.tokenizer.as_ref().unwrap(),
+            None,
+            GenerationRoute::Qwen4Ar,
+            out,
+            &mut inbox,
+            true,
+        )
+        .unwrap()
+        .is_none());
+        (sched, admission)
+    }
+
+    #[test]
+    fn inbox_cancel_at_first_terminal_line() {
+        let _guard = crate::ar::generation_test_lock();
+        let key = AttemptKey::new("hipf836-inbox-cancel", 1);
+        let mut out = RetryAtTerminal::new(&key);
+        let (sched, admission) = drain_announced(
+            &mut out,
+            serde_json::json!({}),
+            true,
+            is_vmm_batch_request_eligible,
+        );
+
+        let wire = lines(&out.wire);
+        assert_eq!(wire.len(), 3, "{wire:?}");
+        assert_eq!(wire[0]["type"], "gen_start");
+        assert_eq!(wire[1]["type"], "aborted");
+        let done = &wire[2];
+        assert_eq!(done["type"], "done");
+        assert_eq!(done["id"], key.id);
+        assert_eq!(done["attempt_id"], key.attempt_id);
+        assert_eq!(done["loop"], "legacy");
+        assert_eq!(done["finish_reason"], "aborted");
+        assert_eq!(done["completion_tokens"], 0);
+        assert!(done.get("fallback").is_none());
+        out.assert_retry(&sched, admission);
+    }
+
+    #[test]
+    fn inbox_refusal_at_first_terminal_line() {
+        let _guard = crate::ar::generation_test_lock();
+        let key = AttemptKey::new("hipf836-inbox-refusal", 1);
+        let mut out = RetryAtTerminal::new(&key);
+        let (sched, admission) = drain_announced(
+            &mut out,
+            serde_json::json!({"seed": -1}),
+            false,
+            |_, _, _, _| true,
+        );
+
+        let wire = lines(&out.wire);
+        assert_eq!(wire.len(), 1, "{wire:?}");
+        assert_eq!(wire[0]["type"], "error");
+        assert_eq!(wire[0]["id"], key.id);
+        assert_eq!(wire[0]["class"], "validation");
+        out.assert_retry(&sched, admission);
     }
 
     #[test]

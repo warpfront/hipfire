@@ -65,7 +65,8 @@ impl Drop for BatchTerminalCleanup {
 }
 
 /// Emit one correlated terminal error for a request that was already
-/// announced on the batch plane, then retire only that admission generation.
+/// announced on the batch plane. Retire only that admission generation
+/// before the first byte, so the reader accepts a same-key retry at once.
 pub(crate) fn emit_batch_admission_error(
     stdout: &mut impl Write,
     id: &str,
@@ -76,13 +77,53 @@ pub(crate) fn emit_batch_admission_error(
     retryable: bool,
     rolled_back: bool,
 ) {
-    {
-        let _scope = BatchAttemptScope::enter_for_generation(id, attempt_id, admission);
-        emit_active_attempt_error(stdout, Some(id), message, class, retryable, rolled_back);
-        let _ = stdout.flush();
-    }
-    batch_clear_terminal_at_generation(id, attempt_id, admission);
+    let _scope = BatchAttemptScope::enter_for_generation(id, attempt_id, admission);
+    publish_terminal(
+        stdout,
+        || batch_clear_terminal_at_generation(id, attempt_id, admission),
+        |mut out| {
+            emit_active_attempt_error(&mut out, Some(id), message, class, retryable, rolled_back);
+            let _ = out.flush();
+        },
+    );
 }
+
+/// The route emitter claims and stages the terminal before its first write.
+/// Retire the admission at that boundary so the reader can accept a retry.
+pub(crate) fn publish_terminal(
+    stdout: &mut dyn Write,
+    retire: impl FnOnce() -> bool,
+    emit: impl FnOnce(&mut dyn Write),
+) {
+    struct TerminalOutput<'a, F> {
+        stdout: &'a mut dyn Write,
+        retire: Option<F>,
+    }
+
+    impl<F: FnOnce() -> bool> Write for TerminalOutput<'_, F> {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            if self.retire.take().is_some_and(|retire| !retire()) {
+                return Err(std::io::Error::other("terminal owner changed"));
+            }
+            self.stdout.write(bytes)
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            self.stdout.flush()
+        }
+    }
+
+    let mut output = TerminalOutput {
+        stdout,
+        retire: Some(retire),
+    };
+    emit(&mut output);
+    // Keep generation-checked cleanup even if the emitter rejects the claim.
+    if let Some(retire) = output.retire {
+        retire();
+    }
+}
+
 /// Retire one lane whose GPU reset failed before the lane is freed for reuse.
 /// Emits a visible fail-closed error (`rolled_back=false`, never retried)
 /// through the landed AttemptKey claim, then frees the scheduler lane for
@@ -428,7 +469,7 @@ pub(crate) fn drain_qwen_batch_inbox(
     tokenizer: &hipfire_runtime::tokenizer::Tokenizer,
     chat_template: Option<&String>,
     route: GenerationRoute,
-    stdout: &mut std::io::Stdout,
+    stdout: &mut impl Write,
     inbox: &mut DaemonInbox,
     // `true` (VMM route): the caller emits `gen_start` itself once it
     // decides batch vs singleton, so a lonely arrival can still take the
@@ -514,8 +555,13 @@ pub(crate) fn drain_qwen_batch_inbox(
                         let _scope =
                             BatchAttemptScope::enter_for_generation(&id, attempt_id, admission);
                         crate::ar::emit_generation_start(route, stdout, &id, false);
-                        crate::ar::emit_generation_cancel(route, stdout, &id, 0);
-                        batch_clear_terminal_at_generation(&id, attempt_id, admission);
+                        publish_terminal(
+                            stdout,
+                            || batch_clear_terminal_at_generation(&id, attempt_id, admission),
+                            |out| {
+                                crate::ar::emit_generation_cancel(route, out, &id, 0);
+                            },
+                        );
                         continue;
                     }
                     if !eligible(
