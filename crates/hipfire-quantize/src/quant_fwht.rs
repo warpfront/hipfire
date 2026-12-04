@@ -730,6 +730,117 @@ pub(crate) fn quantize_mq6g256v2(
     }
     output
 }
+
+/// MQ6G256V2 with a symmetric per-128 grid in the existing affine wire format.
+///
+/// The stored zero point is exactly `-32*d`, so code 32 reconstructs zero
+/// and shipped decoders stay byte-format compatible. Packing is unchanged
+/// from [`quantize_mq6g256v2`] (only the per-half grid differs).
+pub(crate) fn quantize_mq6g256v2_symmetric(
+    w: &[f32],
+    m: usize,
+    k: usize,
+    signs1: &[f32],
+    signs2: &[f32],
+) -> Vec<u8> {
+    quantize_mq6g256v2_impl(w, m, k, signs1, signs2, true)
+}
+
+fn quantize_mq6g256v2_impl(
+    w: &[f32],
+    m: usize,
+    k: usize,
+    signs1: &[f32],
+    signs2: &[f32],
+    symmetric: bool,
+) -> Vec<u8> {
+    assert!(k % 256 == 0, "MQ6G256V2 requires K % 256 == 0, got K={k}");
+    let n = w.len();
+    assert_eq!(n, m * k, "w.len() {} != m*k {}*{}={}", n, m, k, m * k);
+    let gpr = k / 256;
+    let total_groups = m * gpr;
+    let block_bytes = MQ6V2_GROUP_BYTES;
+    let mut output = vec![0u8; total_groups * block_bytes];
+    for b in 0..total_groups {
+        let start = b * 256;
+        let mut group = [0.0f32; 256];
+        group.copy_from_slice(&w[start..start + 256]);
+        cpu_fwht_256(&mut group, signs1, signs2);
+        let mut scales = [0u16; 2];
+        let mut zeros = [0u16; 2];
+        let mut sts = [0.0f32; 2];
+        let mut zs = [0.0f32; 2];
+        let mut degenerate = [false; 2];
+        let mut q = [0u8; 256];
+        for h in 0..2 {
+            let off = h * 128;
+            if symmetric {
+                let (sc_bits, z_bits) = hipfire_quantize::mq_symmetric::quantize_symmetric_half(
+                    &group[off..off + 128],
+                    63,
+                    &mut q[off..off + 128],
+                );
+                scales[h] = sc_bits;
+                zeros[h] = z_bits;
+                sts[h] = f16_to_f32(sc_bits);
+                zs[h] = f16_to_f32(z_bits);
+                degenerate[h] = sc_bits == 0;
+                continue;
+            }
+            let slice = &group[off..off + 128];
+            let lo = slice.iter().cloned().fold(f32::INFINITY, f32::min);
+            let hi = slice.iter().cloned().fold(f32::NEG_INFINITY, f32::max);
+            let step_f32 = if hi > lo { (hi - lo) / 63.0 } else { 0.0 };
+            let mut sc_bits = f32_to_f16(step_f32);
+            if hi == lo {
+                sc_bits = 0u16;
+            }
+            let z_bits = f32_to_f16(lo);
+            let st = f16_to_f32(sc_bits);
+            let z = f16_to_f32(z_bits);
+            scales[h] = sc_bits;
+            zeros[h] = z_bits;
+            sts[h] = st;
+            zs[h] = z;
+            degenerate[h] = hi == lo || step_f32 == 0.0 || st == 0.0;
+        }
+        let out_off = b * block_bytes;
+        output[out_off..out_off + 2].copy_from_slice(&scales[0].to_le_bytes());
+        output[out_off + 2..out_off + 4].copy_from_slice(&zeros[0].to_le_bytes());
+        output[out_off + 4..out_off + 6].copy_from_slice(&scales[1].to_le_bytes());
+        output[out_off + 6..out_off + 8].copy_from_slice(&zeros[1].to_le_bytes());
+        if !symmetric {
+            for h in 0..2 {
+                let off = h * 128;
+                if degenerate[h] {
+                    for i in 0..128 {
+                        q[off + i] = 0;
+                    }
+                } else {
+                    let st = sts[h];
+                    let z = zs[h];
+                    let inv = 1.0 / st;
+                    for i in 0..128 {
+                        let v = group[off + i];
+                        let qq = ((v - z) * inv + 0.5).floor().clamp(0.0, 63.0) as u8;
+                        q[off + i] = qq;
+                    }
+                }
+            }
+        }
+        for i in (0..256).step_by(4) {
+            let bo = out_off + 8 + (i / 4) * 3;
+            let q0 = q[i] & 63;
+            let q1 = q[i + 1] & 63;
+            let q2 = q[i + 2] & 63;
+            let q3 = q[i + 3] & 63;
+            output[bo] = q0 | (q1 << 6);
+            output[bo + 1] = (q1 >> 2) | (q2 << 4);
+            output[bo + 2] = (q2 >> 4) | (q3 << 2);
+        }
+    }
+    output
+}
 /// MQ5G256V2 encoder — per-128 asymmetric fp16 header, neutral-size.
 ///
 /// Layout per 256-weight group: `[0..2) fp16 s0,[2..4) fp16 z0,[4..6) fp16 s1,[6..8) fp16 z1,[8..168) 160B packed 5-bit`.
@@ -2257,6 +2368,22 @@ mod tests {
         }
     }
 
+    /// Unpack one 200 B MQ6V2 group's 256 6-bit codes (payload `[8..200)`).
+    fn mq6v2_codes(group: &[u8]) -> Vec<u8> {
+        assert_eq!(group.len(), MQ6V2_GROUP_BYTES);
+        let mut codes = Vec::with_capacity(256);
+        for chunk in group[8..].chunks_exact(3) {
+            let b = [chunk[0] as u32, chunk[1] as u32, chunk[2] as u32];
+            codes.extend_from_slice(&[
+                (b[0] & 0x3f) as u8,
+                (((b[0] >> 6) & 0x03) | ((b[1] & 0x0f) << 2)) as u8,
+                (((b[1] >> 4) & 0x0f) | ((b[2] & 0x03) << 4)) as u8,
+                ((b[2] >> 2) & 0x3f) as u8,
+            ]);
+        }
+        codes
+    }
+
     /// Unpack one 168 B MQ5V2 group's 256 5-bit codes (payload `[8..168)`).
     fn mq5v2_codes(group: &[u8]) -> Vec<u8> {
         assert_eq!(group.len(), MQ5V2_GROUP_BYTES);
@@ -2395,6 +2522,117 @@ mod tests {
         // The zero grid point is exact: an all-zero input decodes to all zeros.
         let blob0 = quantize_mq5g256v2_symmetric(&vec![0.0; 256], 1, 256, &s1, &s2);
         let deq0 = hipfire_runtime::weight_backend::dequantize_weight_to_f32(48, &blob0, 256);
+        assert!(deq0.iter().all(|&v| v == 0.0));
+    }
+
+    #[test]
+    fn mq6g256v2_symmetric_header_predicates() {
+        let s1 = gen_fwht_signs(42, 256);
+        let s2 = gen_fwht_signs(1042, 256);
+        // Deterministic pseudo-random weights plus an all-zero row (degenerate).
+        let (m, k) = (3usize, 512usize);
+        let mut w: Vec<f32> = (0..m * k)
+            .map(|i| {
+                let mut s = (i as u32).wrapping_mul(2654435761).wrapping_add(7);
+                s ^= s << 13;
+                s ^= s >> 17;
+                s ^= s << 5;
+                (((s >> 8) as f32) / 8_388_608.0 - 0.5) * 0.4
+            })
+            .collect();
+        for v in &mut w[2 * k..] {
+            *v = 0.0;
+        }
+        let blob = quantize_mq6g256v2_symmetric(&w, m, k, &s1, &s2);
+        assert_eq!(blob.len(), m * (k / 256) * MQ6V2_GROUP_BYTES);
+        assert_eq!(MQ6V2_GROUP_BYTES, 200);
+        for (g, group) in blob.chunks_exact(MQ6V2_GROUP_BYTES).enumerate() {
+            for half in 0..2 {
+                let d_bits = u16::from_le_bytes([group[4 * half], group[4 * half + 1]]);
+                let z_bits = u16::from_le_bytes([group[4 * half + 2], group[4 * half + 3]]);
+                let d = f16_to_f32(d_bits);
+                assert!(
+                    d_bits & 0x8000 == 0 && d.is_finite(),
+                    "g={g} h={half}: d must be >= +0 finite"
+                );
+                assert_eq!(
+                    z_bits,
+                    f32_to_f16(-32.0 * d),
+                    "g={g} h={half}: z must be f16(-32d)"
+                );
+                assert!(
+                    f16_to_f32(z_bits).is_finite(),
+                    "g={g} h={half}: z must be finite"
+                );
+            }
+            assert!(
+                mq6v2_codes(group).iter().all(|&c| c <= 63),
+                "g={g}: every code <= 63"
+            );
+        }
+        // The all-zero row's groups are degenerate: (0, 0x8000) + all-32 codes.
+        for g in 2 * (k / 256)..3 * (k / 256) {
+            let group = &blob[g * MQ6V2_GROUP_BYTES..(g + 1) * MQ6V2_GROUP_BYTES];
+            for half in 0..2 {
+                assert_eq!(
+                    u16::from_le_bytes([group[4 * half], group[4 * half + 1]]),
+                    0,
+                    "g={g} h={half}: degenerate scale"
+                );
+                assert_eq!(
+                    u16::from_le_bytes([group[4 * half + 2], group[4 * half + 3]]),
+                    0x8000,
+                    "g={g} h={half}: degenerate zero"
+                );
+            }
+            assert!(
+                mq6v2_codes(group).iter().all(|&c| c == 32),
+                "g={g}: degenerate codes are the mid code 32"
+            );
+        }
+    }
+
+    #[test]
+    fn mq6g256v2_symmetric_cpu_roundtrip() {
+        let s1 = gen_fwht_signs(42, 256);
+        let s2 = gen_fwht_signs(1042, 256);
+        let (m, k) = (4usize, 512usize);
+        let w: Vec<f32> = (0..m * k)
+            .map(|i| (i as f32 * 0.013).sin() * 1.7 + ((i % 13) as f32 - 6.0) * 0.05)
+            .collect();
+        let blob = quantize_mq6g256v2_symmetric(&w, m, k, &s1, &s2);
+        let deq = hipfire_runtime::weight_backend::dequantize_weight_to_f32(47, &blob, m * k);
+        assert_eq!(deq.len(), m * k);
+        // Same argument as the mq5 roundtrip: the CPU decoder inverse-rotates,
+        // so `deq` compares against `w` in the original domain. A correct 6-bit
+        // grid clears the mq5 test's loose bounds with wide margin.
+        let mut rotated = w.clone();
+        for chunk in rotated.chunks_exact_mut(256) {
+            let mut g = [0.0f32; 256];
+            g.copy_from_slice(chunk);
+            cpu_fwht_256(&mut g, &s1, &s2);
+            chunk.copy_from_slice(&g);
+        }
+        let amax = rotated.iter().fold(0.0f32, |a, &v| a.max(v.abs()));
+        let mut worst = 0.0f32;
+        let mut sum = 0.0f64;
+        for (d, o) in deq.iter().zip(&w) {
+            let e = (d - o).abs();
+            worst = worst.max(e);
+            sum += e as f64;
+        }
+        let mean = sum / (m * k) as f64;
+        assert!(
+            worst <= 0.6 * amax,
+            "worst {worst} > 60% of rotated amax {amax}"
+        );
+        assert!(
+            mean <= 0.02 * amax as f64,
+            "mean {mean} > 2% of rotated amax {amax}"
+        );
+        // The zero grid point is exact: an all-zero input decodes to all zeros.
+        let blob0 = quantize_mq6g256v2_symmetric(&vec![0.0; 256], 1, 256, &s1, &s2);
+        let deq0 = hipfire_runtime::weight_backend::dequantize_weight_to_f32(47, &blob0, 256);
         assert!(deq0.iter().all(|&v| v == 0.0));
     }
 }

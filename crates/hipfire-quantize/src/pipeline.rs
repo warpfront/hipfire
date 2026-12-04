@@ -2520,20 +2520,35 @@ pub(crate) fn run() {
     let inkling2_base = inkling2_recipe.base;
     let inkling2_mq5 = inkling2_recipe.mq5;
     let inkling2_mq3 = inkling2_recipe.mq3;
-    let inkling2_rung = inkling2_xts || inkling2_base || inkling2_mq5 || inkling2_mq3;
+    let inkling2_mq6 = inkling2_recipe.mq6;
+    let inkling2_rung =
+        inkling2_xts || inkling2_base || inkling2_mq5 || inkling2_mq3 || inkling2_mq6;
     let inkling2_f16_router = inkling2_recipe.f16_router;
     let inkling2_layout = if inkling2_mq5 {
         crate::inkling2_xts::Layout::mini_mq5()
     } else if inkling2_mq3 {
         crate::inkling2_xts::Layout::mini_mq3()
+    } else if inkling2_mq6 {
+        crate::inkling2_xts::Layout::mini_mq6()
     } else {
         crate::inkling2_xts::Layout::mini()
+    };
+    // Dense-A8 rung: dense attention stays qt44 symmetric under the lifted
+    // body (the loader certifies the split, the A8 dense path serves it).
+    let inkling2_layout = if inkling2_recipe.dense_44 {
+        let mut l = inkling2_layout;
+        l.dense_qt = 44;
+        l
+    } else {
+        inkling2_layout
     };
     if inkling2_rung {
         let width = if inkling2_mq5 {
             "qt48"
         } else if inkling2_mq3 {
             "qt49"
+        } else if inkling2_mq6 {
+            "qt47"
         } else {
             "qt44"
         };
@@ -2542,15 +2557,19 @@ pub(crate) fn run() {
              unit AWQ sidecars, F16 routers, {} embed{}",
             if inkling2_base { "base" } else { "XTS" },
             inkling2_layout.layout_name(),
-            width,
+            if inkling2_recipe.dense_44 {
+                "qt44 attention + body-width experts"
+            } else {
+                width
+            },
             inkling2_layout.inter,
             inkling2_layout.down_k_phys,
-            if inkling2_base || inkling2_mq5 || inkling2_mq3 {
+            if inkling2_base || inkling2_mq5 || inkling2_mq3 || inkling2_mq6 {
                 "symmetric"
             } else {
                 "affine"
             },
-            if (inkling2_mq5 || inkling2_mq3) && !inkling2_base {
+            if (inkling2_mq5 || inkling2_mq3 || inkling2_mq6) && !inkling2_base {
                 " (BELOW-WIDTH HEAD: the keeper census refuses this at write — use --tier base)"
             } else {
                 ""
@@ -3689,6 +3708,8 @@ pub(crate) fn run() {
                         "qt48"
                     } else if inkling2_mq3 {
                         "qt49"
+                    } else if inkling2_mq6 {
+                        "qt47"
                     } else {
                         "qt44"
                     },
@@ -3762,7 +3783,8 @@ pub(crate) fn run() {
                     &fp8_scale_for,
                     &st_files,
                 );
-                let unembed_qt = if (inkling2_mq5 || inkling2_mq3) && !inkling2_base {
+                let unembed_qt = if (inkling2_mq5 || inkling2_mq3 || inkling2_mq6) && !inkling2_base
+                {
                     44u8
                 } else {
                     inkling2_layout.qt
@@ -3776,7 +3798,7 @@ pub(crate) fn run() {
                         &f32_data,
                         rows,
                         k,
-                        inkling2_base || inkling2_mq5 || inkling2_mq3,
+                        inkling2_base || inkling2_mq5 || inkling2_mq3 || inkling2_mq6,
                     )
                 } else {
                     crate::inkling2_xts::encode_unembed(name, &f32_data, rows, k, unembed_qt)
@@ -3798,6 +3820,12 @@ pub(crate) fn run() {
                     } else {
                         "XTS-qt49"
                     }
+                } else if inkling2_mq6 {
+                    if inkling2_base {
+                        "BASE-qt47"
+                    } else {
+                        "XTS-qt47"
+                    }
                 } else if inkling2_base {
                     "BASE-qt44"
                 } else {
@@ -3810,12 +3838,15 @@ pub(crate) fn run() {
                     meta.shape,
                     n_elements,
                     if embed {
-                        if inkling2_base || inkling2_mq5 || inkling2_mq3 {
+                        if inkling2_base || inkling2_mq5 || inkling2_mq3 || inkling2_mq6 {
                             " [symmetric rung]"
                         } else {
                             " [affine, copied encoder]"
                         }
-                    } else if unembed && (inkling2_mq5 || inkling2_mq3) && !inkling2_base {
+                    } else if unembed
+                        && (inkling2_mq5 || inkling2_mq3 || inkling2_mq6)
+                        && !inkling2_base
+                    {
                         " [retained qt44 unembed]"
                     } else {
                         ""

@@ -334,6 +334,26 @@ pub(crate) struct QuantizeArgs {
     #[arg(long)]
     pub mq5v2_symmetric: bool,
 
+    /// Encode MQ6V2 with a per-128 symmetric grid while retaining the existing
+    /// asymmetric header layout. The stored zero is `-32*d`, so code 32 maps
+    /// to zero. Inkling-2-Mini (arch 24) only: selected by
+    /// `--tier {xt,base} --format mq6v2`. With `--dense-qt44` dense stays
+    /// qt44 (the xts fast-dense arm); without it dense follows the qt47 body
+    /// width (the uniform arm, serving the F16-control slow rung like the
+    /// mq5/mq3 bases).
+    #[arg(long)]
+    pub mq6v2_symmetric: bool,
+
+    /// Inkling-2-Mini (arch 24) only: keep the six dense attention projections
+    /// at qt44 symmetric under an mq5/mq3/mq6 body (the dense-A8 rung) while
+    /// experts, embed and unembed follow the body recipe. Only valid with
+    /// `--format mq5v2` / `--format mq3v2` (the D5/D6 rungs) or `--format
+    /// mq6v2` (the MQ6 xts arm); the D1 rungs already ride qt44 dense. The
+    /// loader certifies the split and the A8 dense path serves it; without
+    /// this flag dense follows the body width.
+    #[arg(long)]
+    pub dense_qt44: bool,
+
     /// Routed-expert down_proj codec override. `mq4g128v2-symmetric` encodes
     /// every routed-expert down_proj (stacked `experts.down_proj` slices and
     /// un-stacked `mlp.experts.N.down_proj`) as symmetric MQ4G128V2 (qt53,
@@ -616,6 +636,8 @@ pub(crate) const FLAG_ROUTES: &[(&str, &[Route])] = &[
     ("awq_a4_source_sha", &[Main]),
     ("mq3v2_symmetric", &[Main]),
     ("mq5v2_symmetric", &[Main]),
+    ("mq6v2_symmetric", &[Main]),
+    ("dense_qt44", &[Main]),
     ("moe_expert_down", &[Main]),
     ("mq4v2_final_codes", &[FinalCodes]),
     ("mq3v2_final_codes", &[FinalCodes]),
