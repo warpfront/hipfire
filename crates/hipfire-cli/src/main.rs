@@ -2175,6 +2175,23 @@ fn pull_with_all_pins(
             args.force,
         );
     }
+    // A DFlash draft's identity manifest is a client pin keyed by the draft
+    // (`DFLASH_MANIFEST_PINS`): it rides with the paired draft, or with the
+    // draft entry itself, and installs beside it where the loader looks.
+    if let Some(manifest) =
+        hipfire_registry::dflash_manifest_in(entry, hipfire_registry::DFLASH_MANIFEST_PINS)
+    {
+        if entry.dflash.is_none() || choice.draft {
+            fetch_registry_sidecar(
+                &VerifiedCache::in_home(&paths.root),
+                "DFlash manifest",
+                manifest.repo,
+                &manifest.sidecar,
+                &paths.models.join(&manifest.sidecar.file),
+                args.force,
+            );
+        }
+    }
     // The trunk overlay and expert hot set are not registry fields: the client
     // carries their pins, keyed by the exact base artifact (`TRUNK_OVERLAY_PINS`,
     // `EXPERT_HOTSET_PINS`). A served grandfathered monolithic is a different
@@ -2697,6 +2714,11 @@ fn rm_with_sidecar_pins(
                     .map(|(other_tag, _)| other_tag.as_str())
                     .collect();
                 if keepers.is_empty() {
+                    // The draft's identity manifest goes with it.
+                    let manifest = hipfire_config::memory::dflash_manifest_path(&sidecar_path);
+                    if manifest.is_file() {
+                        targets.insert(manifest);
+                    }
                     targets.insert(sidecar_path);
                 } else {
                     kept_sidecar = Some((sidecar.file.clone(), keepers.join(", ")));
@@ -5285,7 +5307,12 @@ pub(crate) fn load_params(
         "dflash_mode": config_string(resolved, "speculation.dflash")?,
         "vision_mode": config_string(resolved, "vision.mode")?,
         "dflash_adaptive_b": config_bool(resolved, "speculation.dflash_adaptive_b")?,
-        "inkling_window_tape": config_bool(resolved, "speculation.inkling_window_tape")?,
+        // `auto` (the default; the loader decides per GPU and route) or an
+        // explicit bool.
+        "inkling_window_tape": match config_value(resolved, "speculation.inkling_window_tape")? {
+            hipfire_config::ConfigValue::Bool(on) => serde_json::json!(on),
+            _ => serde_json::json!("auto"),
+        },
         // `auto` or a fixed width (schema-validated); the daemon resolves
         // `auto` against the route it actually stages.
         "dflash_block": match config_value(resolved, "speculation.dflash_block")? {

@@ -2609,12 +2609,15 @@ pub fn build_dspark_speculator(
 /// [`DsparkTapSchema`] rows in [`SpecTarget::verify_block_capture_gpu`].
 /// `copy` arms the n-gram copy lane ([`crate::copy_lane`]); with a body that
 /// [cannot draft](DsparkCommittedBody::can_draft) it is the whole route.
+/// `retire` states the route's measured spec → AR line for this card × KV
+/// codec ([`DsparkDrafter::with_retire_break_even`]; `None` states none).
 pub fn build_dspark_committed_speculator(
     body: Box<dyn DsparkCommittedBody>,
     ctx_capacity: usize,
     copy: Option<crate::copy_lane::CopyLane>,
+    retire: Option<crate::spec_retire::BreakEven>,
 ) -> Result<Box<dyn Speculator>, String> {
-    let drafter = new_dspark_committed_drafter(body, ctx_capacity);
+    let drafter = new_dspark_committed_drafter(body, ctx_capacity).with_retire_break_even(retire);
     let drafter = match copy {
         Some(lane) => drafter.with_copy_lane(lane)?,
         None => drafter,

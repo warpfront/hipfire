@@ -13393,11 +13393,20 @@ impl Carrier for MinimaxCarrier {
 //
 // `--spec dflash` / `speculation.dflash = on` is the second explicit route:
 // Inco's DFlash 2 draft (a `dflash_convert` HFQ named by `--model-draft` /
-// `developer.dflash_draft` / `HIPFIRE_DFLASH_DRAFT`) bound to this trunk by its
-// identity manifest (`HIPFIRE_INKLING_DFLASH2_MANIFEST`). It needs both, never
-// arms under `auto` / `off`, refuses on any identity mismatch, and drafts every
-// window the copy lane does not take; those blocks verify through the exact
-// batched window (mechanism=dflash2).
+// `developer.dflash_draft` / `HIPFIRE_DFLASH_DRAFT`, or the registry draft the
+// CLI wires) bound to this trunk by its identity manifest
+// (`<draft stem>.manifest.json` beside the draft, pulled with it;
+// `HIPFIRE_INKLING_DFLASH2_MANIFEST` overrides). It needs both, refuses on any
+// identity mismatch, and drafts every window the copy lane does not take; those
+// blocks verify through the exact batched window (mechanism=dflash2).
+//
+// `speculation.dflash = auto` (the registry default of `inkling2:mini-mq4-xts`,
+// with no DSpark head asked) arms the same route when the draft is wired and
+// the GPU is one it was measured on (`dflash2_auto_measured`: exact gfx1201,
+// gfx1100, gfx1151), with that GPU × KV codec's measured retirement line and,
+// on gfx1201, the window tape. A missing draft, an unmeasured GPU, a missing
+// manifest or a draft the manifest refuses keeps plain AR with one info line;
+// `off` never arms.
 
 /// Whether the load explicitly asks for an Inkling draft: the paired DSpark
 /// head (`mtp` / `dspark`) or the DFlash 2 draft (`dflash`).
@@ -13407,8 +13416,9 @@ pub(crate) fn inkling2_spec_requested(spec: &SpecLoadCfg) -> bool {
 
 /// What an explicit Inkling speculation ask attaches.
 pub(crate) enum Inkling2SpecPlan {
-    /// Nothing (`auto` / `off`).
-    Off,
+    /// Nothing (`auto` / `off`). `declined`: why `speculation.dflash = auto`
+    /// did not take the wired draft (a missing manifest, an identity refusal).
+    Off { declined: Option<String> },
     /// The validated paired sidecar; the copy lane rides it when armed.
     Dspark {
         path: std::path::PathBuf,
@@ -13434,9 +13444,9 @@ fn inkling2_copy_possible() -> bool {
 
 /// The decision of an Inkling speculation ask, from what is on disk and
 /// whether the n-gram copy lane is armed: nothing (`auto` / `off`), the DFlash
-/// 2 draft (`speculation.dflash = on`), the paired sidecar (the copy lane
-/// riding it when armed), the copy-only route, or a missing sidecar the ask
-/// cannot do without.
+/// 2 draft (`speculation.dflash = on`, or `auto` armed on a measured GPU), the
+/// paired sidecar (the copy lane riding it when armed), the copy-only route,
+/// or a missing sidecar the ask cannot do without.
 #[derive(Debug, PartialEq, Eq)]
 enum Inkling2SpecAsk {
     Off,
@@ -13446,16 +13456,57 @@ enum Inkling2SpecAsk {
     Missing,
 }
 
-/// `--spec dflash` is the DFlash 2 route; `--spec dspark` always needs the
-/// paired sidecar; `--spec mtp` without one is the copy-only route when the
-/// copy lane is armed. A present sidecar is always attached (and validated by
-/// the caller).
+/// What `speculation.dflash = auto` does on an Inkling load.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Inkling2DflashAuto {
+    /// Not an auto ask: `speculation.dflash` is on or off, or the DSpark head
+    /// is asked (`--spec mtp` / `--spec dspark`).
+    NotAuto,
+    /// No DFlash 2 draft is wired: the registry draft is not pulled, or the
+    /// trunk is not the registry tier that pairs it.
+    NoDraft,
+    /// The GPU is not one the route was measured to win on.
+    Unmeasured,
+    /// Arm the DFlash 2 route.
+    Arm,
+}
+
+/// Whether the load leaves `speculation.dflash` on `auto` with no DSpark head
+/// asked: the only ask under which the DFlash 2 route arms by default.
+fn inkling2_dflash_auto_ask(spec: &SpecLoadCfg) -> bool {
+    spec.dflash.is_none() && spec.mtp != Some(true) && spec.dspark != Some(true)
+}
+
+/// [`Inkling2DflashAuto`] for this ask, whether a draft is wired, and the GPU.
+pub(crate) fn inkling2_dflash_auto(
+    spec: &SpecLoadCfg,
+    draft_wired: bool,
+    gpu_arch: &str,
+) -> Inkling2DflashAuto {
+    if !inkling2_dflash_auto_ask(spec) {
+        Inkling2DflashAuto::NotAuto
+    } else if !draft_wired {
+        Inkling2DflashAuto::NoDraft
+    } else if !hipfire_arch_inkling2::dflash2_body::dflash2_auto_measured(gpu_arch) {
+        Inkling2DflashAuto::Unmeasured
+    } else {
+        Inkling2DflashAuto::Arm
+    }
+}
+
+/// `--spec dflash` (or `auto_armed`: [`Inkling2DflashAuto::Arm`]) is the DFlash
+/// 2 route; `--spec dspark` always needs the paired sidecar; `--spec mtp`
+/// without one is the copy-only route when the copy lane is armed. A present
+/// sidecar is always attached (and validated by the caller).
 fn inkling2_spec_ask(
     spec: &SpecLoadCfg,
     sidecar_present: bool,
     copy_armed: bool,
+    auto_armed: bool,
 ) -> Inkling2SpecAsk {
-    if !inkling2_spec_requested(spec) {
+    if auto_armed && inkling2_dflash_auto_ask(spec) {
+        Inkling2SpecAsk::Dflash2
+    } else if !inkling2_spec_requested(spec) {
         Inkling2SpecAsk::Off
     } else if spec.dflash == Some(true) {
         Inkling2SpecAsk::Dflash2
@@ -13468,8 +13519,10 @@ fn inkling2_spec_ask(
     }
 }
 
-/// Resolve what the explicit ask attaches. `copy_armed`: the copy lane is
-/// armed for this GPU (`hipfire_config::mtp_ngram_copy_enabled_for_arch`).
+/// Resolve what the ask attaches. `copy_armed`: the copy lane is armed for
+/// this GPU (`hipfire_config::mtp_ngram_copy_enabled_for_arch`). `auto_armed`:
+/// `speculation.dflash = auto` arms the DFlash 2 route on this GPU
+/// ([`Inkling2DflashAuto::Arm`]).
 ///
 /// * a sidecar beside the trunk is validated (an invalid one always fails the
 ///   load) and attached, the copy lane riding it when armed;
@@ -13477,7 +13530,8 @@ fn inkling2_spec_ask(
 ///   is the copy-only route, else it fails naming both fixes.
 /// * `--spec dflash`: the DFlash 2 draft and its manifest are bound to this
 ///   trunk file ([`inkling2_open_dflash2`]); any mismatch or a missing input
-///   fails the load.
+///   fails the load. Armed by `auto`, the same refusal declines the route
+///   instead (`Off` with the reason) and the load runs plain AR.
 ///
 /// Read-only: nothing is allocated on the GPU, so every refusal leaves the
 /// process as it was.
@@ -13487,17 +13541,18 @@ pub(crate) fn inkling2_spec_plan(
     draft_path: Option<&str>,
     spec: &SpecLoadCfg,
     copy_armed: bool,
+    auto_armed: bool,
 ) -> Result<Inkling2SpecPlan, String> {
     let sidecar = inkling2_dspark_sidecar_path(trunk_path);
-    match inkling2_spec_ask(spec, sidecar.is_ok(), copy_armed) {
-        Inkling2SpecAsk::Off => Ok(Inkling2SpecPlan::Off),
+    match inkling2_spec_ask(spec, sidecar.is_ok(), copy_armed, auto_armed) {
+        Inkling2SpecAsk::Off => Ok(Inkling2SpecPlan::Off { declined: None }),
         Inkling2SpecAsk::Dflash2 => {
-            let manifest = inkling2_dflash2_manifest_path();
-            let dflash = inkling2_open_dflash2(src, draft_path, manifest.as_deref())?;
-            Ok(Inkling2SpecPlan::Dflash2 {
-                dflash: Box::new(dflash),
-                copy: copy_armed,
-            })
+            let manifest = inkling2_dflash2_manifest_path(draft_path);
+            inkling2_dflash2_plan(
+                inkling2_open_dflash2(src, draft_path, manifest.as_deref()),
+                spec.dflash == Some(true),
+                copy_armed,
+            )
         }
         Inkling2SpecAsk::Dspark => {
             let (path, weights) = inkling2_open_dspark(src, trunk_path)?;
@@ -13520,13 +13575,55 @@ pub(crate) fn inkling2_spec_plan(
     }
 }
 
+/// The DFlash 2 plan from the opened draft: a refusal fails the load under an
+/// explicit `speculation.dflash = on`, and declines the route to plain AR (with
+/// the reason) when `auto` armed it.
+fn inkling2_dflash2_plan(
+    opened: Result<Inkling2Dflash2, String>,
+    explicit_on: bool,
+    copy: bool,
+) -> Result<Inkling2SpecPlan, String> {
+    match opened {
+        Ok(dflash) => Ok(Inkling2SpecPlan::Dflash2 {
+            dflash: Box::new(dflash),
+            copy,
+        }),
+        Err(reason) if !explicit_on => Ok(Inkling2SpecPlan::Off {
+            declined: Some(reason),
+        }),
+        Err(error) => Err(error),
+    }
+}
+
 /// The load-summary reason an Inkling load attaches no draft head.
-fn inkling2_spec_off_note(spec: &SpecLoadCfg) -> String {
-    if spec.mtp == Some(false) || spec.dspark == Some(false) {
-        "MTP off: speculation=off".to_string()
-    } else {
-        "MTP off: auto keeps AR (mtp_measured_ar_floor=false); --spec mtp / --spec dspark attaches the paired DSpark head"
-            .to_string()
+fn inkling2_spec_off_note(
+    spec: &SpecLoadCfg,
+    auto: Inkling2DflashAuto,
+    gpu_arch: &str,
+    declined: Option<&str>,
+) -> String {
+    if let Some(reason) = declined {
+        return format!("DFlash 2 off: auto declined the wired draft ({reason}); plain AR");
+    }
+    match auto {
+        Inkling2DflashAuto::NoDraft => {
+            "DFlash 2 off: auto has no draft wired (`hipfire pull inkling2:mini` installs inkling2-mini-dflash2.hfq and its manifest); plain AR"
+                .to_string()
+        }
+        Inkling2DflashAuto::Unmeasured => format!(
+            "DFlash 2 off: auto arms it only on gfx1201 / gfx1100 / gfx1151 where it was measured, not on {gpu_arch}; plain AR (--spec dflash opts in)"
+        ),
+        Inkling2DflashAuto::NotAuto | Inkling2DflashAuto::Arm
+            if spec.mtp == Some(false)
+                || spec.dspark == Some(false)
+                || spec.dflash == Some(false) =>
+        {
+            "MTP off: speculation=off".to_string()
+        }
+        Inkling2DflashAuto::NotAuto | Inkling2DflashAuto::Arm => {
+            "MTP off: auto keeps AR (mtp_measured_ar_floor=false); --spec mtp / --spec dspark attaches the paired DSpark head"
+                .to_string()
+        }
     }
 }
 
@@ -13610,14 +13707,22 @@ pub(crate) fn inkling2_open_dspark(
 }
 
 /// The developer variable naming the DFlash 2 identity manifest
-/// (`spec2-dflash2-identity/1`) the draft is bound by.
+/// (`spec2-dflash2-identity/1`) the draft is bound by, overriding the manifest
+/// beside the draft.
 pub(crate) const INKLING2_DFLASH2_MANIFEST_VAR: &str = "HIPFIRE_INKLING_DFLASH2_MANIFEST";
 
-/// The manifest path the load was given (`None`: unset or empty).
-fn inkling2_dflash2_manifest_path() -> Option<String> {
+/// The manifest the draft is bound by: the developer override when set, else
+/// `<draft stem>.manifest.json` beside the draft (pulled with it) when that
+/// file exists. `None`: neither.
+fn inkling2_dflash2_manifest_path(draft_path: Option<&str>) -> Option<String> {
     hipfire_config::developer_var(INKLING2_DFLASH2_MANIFEST_VAR)
         .ok()
         .filter(|path| !path.is_empty())
+        .or_else(|| {
+            let beside =
+                hipfire_config::memory::dflash_manifest_path(std::path::Path::new(draft_path?));
+            beside.is_file().then(|| beside.display().to_string())
+        })
 }
 
 /// A DFlash 2 draft bound to the trunk it was admitted against.
@@ -13642,8 +13747,10 @@ fn inkling2_dflash2_inputs<'a>(
         return Err(INKLING2_DFLASH2_NEEDS_DRAFT.into());
     };
     let Some(manifest_path) = manifest_path else {
+        let beside = hipfire_config::memory::dflash_manifest_path(std::path::Path::new(draft_path));
         return Err(format!(
-            "inkling2: the DFlash 2 route needs its identity manifest: set {INKLING2_DFLASH2_MANIFEST_VAR} to the `spec2-dflash2-identity/1` manifest that names this trunk and draft"
+            "inkling2: the DFlash 2 route needs its identity manifest `{}` beside the draft (`hipfire pull` installs it with the draft), or {INKLING2_DFLASH2_MANIFEST_VAR} naming the `spec2-dflash2-identity/1` manifest of this trunk and draft",
+            beside.display()
         ));
     };
     Ok((draft_path, manifest_path))
@@ -13766,13 +13873,19 @@ fn inkling2_note_retained_pm4(
     }
 }
 
-/// What an attached DFlash 2 route means for the load, said once.
+/// What an attached DFlash 2 route means for the load, said once: the draft,
+/// whether `auto` or an explicit `on` armed it, the retirement line, and
+/// whether the window tape runs.
+#[allow(clippy::too_many_arguments)]
 fn inkling2_note_dflash2_attached(
     bundle: &hipfire_arch_inkling2::Inkling2Bundle,
     gpu: &rdna_compute::Gpu,
     draft: &std::path::Path,
     copy: Option<(usize, usize, usize)>,
     window_bytes: u64,
+    armed_by_auto: bool,
+    retire: Option<hipfire_runtime::spec_retire::BreakEven>,
+    window_tape: bool,
 ) {
     let name = draft.file_name().map_or_else(
         || draft.display().to_string(),
@@ -13786,9 +13899,38 @@ fn inkling2_note_dflash2_attached(
         "[inkling2] speculation attached: route=dflash mechanism=dflash2 draft={name} K<=7, {lane}, {} MiB window journal arena; windows without a copy hit draft a block and verify it through the exact batched window: greedy exact, sampled by rejection (sparse top-16 q), mtp_measured_ar_floor=false",
         window_bytes >> 20
     );
-    eprintln!(
-        "[inkling2] mechanism=dflash2 is an explicit opt-in: no measured price beats AR on every prompt class, `auto` keeps AR; the route has an AR step, but no measured spec-retire line yet (HIPFIRE_SPEC_RETIRE states one)"
+    let armed = if armed_by_auto {
+        format!(
+            "armed by speculation.dflash = auto on {} (measured faster than plain decode there; speculation.dflash = off opts out)",
+            gpu.arch
+        )
+    } else {
+        "armed by speculation.dflash = on".to_string()
+    };
+    let line = retire.map_or_else(
+        || {
+            format!(
+                "no measured spec-retire line on {} (HIPFIRE_SPEC_RETIRE states one)",
+                gpu.arch
+            )
+        },
+        |line| {
+            format!(
+                "spec-retire line {} + {}·L/1k tokens per window (HIPFIRE_SPEC_RETIRE overrides)",
+                line.base, line.per_1k_ctx
+            )
+        },
     );
+    // The tape is qualified only where it was measured (exact gfx1201); elsewhere
+    // the arch refuses it and the window runs eager.
+    let window = if window_tape
+        && hipfire_arch_inkling2::dflash2_body::dflash2_window_tape_auto(&gpu.arch)
+    {
+        "retained window tape"
+    } else {
+        "eager window"
+    };
+    eprintln!("[inkling2] DFlash 2 {armed}; {line}; {window}");
     inkling2_note_retained_pm4(bundle, gpu);
     let lane_summary = copy.map_or_else(String::new, |(n_match, n_min, n_max)| {
         format!(", copy lane {n_match}/{n_min}/{n_max} (point-mass q, request-local index, exact batched window)")
@@ -13796,7 +13938,8 @@ fn inkling2_note_dflash2_attached(
     hipfire_config::load_summary::note(
         hipfire_config::load_summary::Facet::SpecOn,
         format!(
-            "dflash route, mechanism=dflash2 ({name}), K<=7 blocks through the exact batched window (greedy exact, sampled by rejection){lane_summary}, mtp_measured_ar_floor=false, explicit opt-in"
+            "dflash route, mechanism=dflash2 ({name}), K<=7 blocks through the exact batched window (greedy exact, sampled by rejection){lane_summary}, {window}, {}",
+            if armed_by_auto { "armed by auto" } else { "explicit" }
         ),
     );
 }
@@ -13853,9 +13996,14 @@ impl Carrier for Inkling2Carrier {
             // which knows its GPU, makes the final call); an invalid one always
             // fails.
             let sidecar = inkling2_dspark_sidecar_path(path);
-            match inkling2_spec_ask(&options.spec, sidecar.is_ok(), inkling2_copy_possible()) {
+            match inkling2_spec_ask(
+                &options.spec,
+                sidecar.is_ok(),
+                inkling2_copy_possible(),
+                false,
+            ) {
                 Inkling2SpecAsk::Dflash2 => {
-                    let manifest = inkling2_dflash2_manifest_path();
+                    let manifest = inkling2_dflash2_manifest_path(draft_path);
                     inkling2_open_dflash2(source, draft_path, manifest.as_deref())?;
                 }
                 Inkling2SpecAsk::Dspark => {
@@ -13886,14 +14034,16 @@ impl Carrier for Inkling2Carrier {
         // `speculation.dflash = on` with the draft path); every other spec ask,
         // adaptive KV, or foreign drafter must refuse here — without this,
         // `--spec ngram` would silently run AR (the default `admit_options`
-        // returns `Ok`). A draft path without `speculation.dflash = on` never
-        // arms the DFlash 2 route (`auto` is not an opt-in).
+        // returns `Ok`). A draft path arms the DFlash 2 route under
+        // `speculation.dflash = on`, and under `auto` with no DSpark head asked
+        // on a measured GPU (the load decides; elsewhere it runs AR); with
+        // `off` or beside a DSpark ask it is refused.
         let spec = options.spec;
         let dflash2 = spec.dflash == Some(true);
         let unsupported = [
             (
-                draft_path.is_some() && !dflash2,
-                "draft model (draft_path; inkling2's drafts are the paired DSpark sidecar and, with speculation.dflash = on, the DFlash 2 draft)",
+                draft_path.is_some() && !dflash2 && !inkling2_dflash_auto_ask(&spec),
+                "draft model (draft_path; inkling2's drafts are the paired DSpark sidecar and, with speculation.dflash = on or auto, the DFlash 2 draft)",
             ),
             (
                 spec.ngram_draft == Some(true),
@@ -13957,22 +14107,33 @@ impl Carrier for Inkling2Carrier {
             expert_count_override: ctx.deepseek4_experts_per_token.is_some(),
         };
         self.admit_options(ctx.draft_path, options)?;
-        // The explicit route is resolved against this trunk file BEFORE any
-        // weight is uploaded: a foreign or renamed sidecar fails the load with
-        // nothing allocated, and so does a missing one unless `--spec mtp` runs
-        // copy-only (copy lane armed on this GPU). `auto` / `off` open no file
-        // and arm nothing.
-        let copy_armed = inkling2_spec_requested(&ctx.spec)
+        // The route is resolved against this trunk file BEFORE any weight is
+        // uploaded: a foreign or renamed sidecar fails the load with nothing
+        // allocated, and so does a missing one unless `--spec mtp` runs
+        // copy-only (copy lane armed on this GPU). `off` opens no file and arms
+        // nothing; `auto` opens the wired DFlash 2 draft only on a measured GPU
+        // and runs AR on any refusal.
+        let auto = inkling2_dflash_auto(&ctx.spec, ctx.draft_path.is_some(), &ctx.gpu.arch);
+        let auto_armed = auto == Inkling2DflashAuto::Arm;
+        let copy_armed = (inkling2_spec_requested(&ctx.spec) || auto_armed)
             && hipfire_config::mtp_ngram_copy_enabled_for_arch(
                 hipfire_arch_inkling2::ARCH_ID,
                 &ctx.gpu.arch,
             );
-        let mut plan = inkling2_spec_plan(&src, ctx.path, ctx.draft_path, &ctx.spec, copy_armed)?;
-        if matches!(plan, Inkling2SpecPlan::Off) {
-            hipfire_config::load_summary::note(
-                hipfire_config::load_summary::Facet::SpecOff,
-                inkling2_spec_off_note(&ctx.spec),
-            );
+        let mut plan = inkling2_spec_plan(
+            &src,
+            ctx.path,
+            ctx.draft_path,
+            &ctx.spec,
+            copy_armed,
+            auto_armed,
+        )?;
+        if let Inkling2SpecPlan::Off { declined } = &plan {
+            let note = inkling2_spec_off_note(&ctx.spec, auto, &ctx.gpu.arch, declined.as_deref());
+            if declined.is_some() || auto == Inkling2DflashAuto::Unmeasured {
+                eprintln!("[inkling2] {note}");
+            }
+            hipfire_config::load_summary::note(hipfire_config::load_summary::Facet::SpecOff, note);
         }
         let mut bundle = hipfire_arch_inkling2::load_inkling2_bundle(src, ctx)?;
         // Load summary states the route that actually runs: the KV codec the
@@ -14011,7 +14172,7 @@ impl Carrier for Inkling2Carrier {
             &ctx.gpu.arch,
         );
         let (draft, copy) = match &plan {
-            Inkling2SpecPlan::Off => (None, None),
+            Inkling2SpecPlan::Off { .. } => (None, None),
             Inkling2SpecPlan::Dspark { weights, copy, .. } => (
                 Some(crate::spec_build::Inkling2Draft::Dspark(weights.as_ref())),
                 copy.then_some(copy_triple),
@@ -14029,6 +14190,26 @@ impl Carrier for Inkling2Carrier {
                 Some(copy_triple),
             ),
         };
+        // `speculation.inkling_window_tape = auto` runs the tape where the
+        // DFlash 2 route was measured with it (gfx1201); the measured
+        // retirement line is the route's on this GPU × KV codec.
+        let dflash2 = matches!(plan, Inkling2SpecPlan::Dflash2 { .. });
+        let window_tape = ctx.spec.inkling_window_tape.unwrap_or(
+            dflash2 && hipfire_arch_inkling2::dflash2_body::dflash2_window_tape_auto(&ctx.gpu.arch),
+        );
+        let retire = if dflash2 {
+            hipfire_arch_inkling2::dflash2_body::dflash2_retire_line(
+                &ctx.gpu.arch,
+                bundle
+                    .gpu_state
+                    .as_ref()
+                    .map_or(hipfire_arch_inkling2::Inkling2KvCodec::F16, |gs| {
+                        gs.kv_codec
+                    }),
+            )
+        } else {
+            None
+        };
         let speculator = match draft {
             None => None,
             Some(draft) => {
@@ -14038,7 +14219,8 @@ impl Carrier for Inkling2Carrier {
                     &mut bundle,
                     ctx.max_seq,
                     copy,
-                    ctx.spec.inkling_window_tape.unwrap_or(false),
+                    window_tape,
+                    retire,
                 ) {
                     Ok(speculator) => {
                         let window_bytes = bundle
@@ -14057,6 +14239,9 @@ impl Carrier for Inkling2Carrier {
                                     &dflash.draft_path,
                                     copy,
                                     window_bytes,
+                                    auto_armed,
+                                    retire,
+                                    window_tape,
                                 );
                             }
                             Inkling2SpecPlan::Dspark { path, .. } => inkling2_note_spec_attached(
@@ -20172,33 +20357,39 @@ mod inkling2_spec_tests {
         let auto = cfg(None, None);
         let off = cfg(Some(false), Some(false));
         for copy in [false, true] {
-            // `auto` / `off` open nothing and arm nothing, whatever is on disk.
+            // Unarmed `auto` and `off` open nothing and arm nothing, whatever is on disk.
             for sidecar in [false, true] {
                 assert_eq!(
-                    inkling2_spec_ask(&auto, sidecar, copy),
+                    inkling2_spec_ask(&auto, sidecar, copy, false),
                     Inkling2SpecAsk::Off
                 );
-                assert_eq!(inkling2_spec_ask(&off, sidecar, copy), Inkling2SpecAsk::Off);
+                assert_eq!(
+                    inkling2_spec_ask(&off, sidecar, copy, false),
+                    Inkling2SpecAsk::Off
+                );
             }
             // A sidecar beside the trunk is always the DSpark mechanism.
-            assert_eq!(inkling2_spec_ask(&mtp, true, copy), Inkling2SpecAsk::Dspark);
             assert_eq!(
-                inkling2_spec_ask(&dspark, true, copy),
+                inkling2_spec_ask(&mtp, true, copy, false),
+                Inkling2SpecAsk::Dspark
+            );
+            assert_eq!(
+                inkling2_spec_ask(&dspark, true, copy, false),
                 Inkling2SpecAsk::Dspark
             );
             // `--spec dspark` never runs without its sidecar.
             assert_eq!(
-                inkling2_spec_ask(&dspark, false, copy),
+                inkling2_spec_ask(&dspark, false, copy, false),
                 Inkling2SpecAsk::Missing
             );
         }
         // `--spec mtp` without a sidecar: the copy-only route iff the lane is armed.
         assert_eq!(
-            inkling2_spec_ask(&mtp, false, true),
+            inkling2_spec_ask(&mtp, false, true, false),
             Inkling2SpecAsk::CopyOnly
         );
         assert_eq!(
-            inkling2_spec_ask(&mtp, false, false),
+            inkling2_spec_ask(&mtp, false, false, false),
             Inkling2SpecAsk::Missing
         );
     }
@@ -20251,14 +20442,23 @@ mod inkling2_spec_tests {
             let error = c.admit_options(None, opts).expect_err(name);
             assert!(error.contains(name), "{name}: {error}");
         }
-        let error = c
-            .admit_options(Some("draft.hfq"), options(|_| {}))
-            .expect_err("a foreign draft model");
-        assert!(error.contains("draft model"), "{error}");
+        // A draft path beside `dflash = off`, or beside a DSpark ask, is refused.
+        for opts in [
+            options(|s| s.dflash = Some(false)),
+            options(|s| s.mtp = Some(true)),
+            options(|s| s.dspark = Some(true)),
+        ] {
+            let error = c
+                .admit_options(Some("draft.hfq"), opts)
+                .expect_err("a draft beside off or the DSpark head");
+            assert!(error.contains("draft model"), "{error}");
+        }
+        // Under `auto` the wired DFlash 2 draft is admitted: the load decides per GPU.
+        assert!(c.admit_options(Some("draft.hfq"), options(|_| {})).is_ok());
     }
 
     #[test]
-    fn dflash_is_an_explicit_opt_in_that_needs_its_draft_and_never_arms_under_auto_or_off() {
+    fn dflash_on_needs_its_draft_and_off_never_takes_one() {
         let c = Inkling2Carrier;
         // `speculation.dflash = on` with the draft path is admitted.
         assert!(c
@@ -20272,13 +20472,11 @@ mod inkling2_spec_tests {
             error.contains("DFlash") && error.contains("DFlash 2 draft"),
             "{error}"
         );
-        // A draft path under `auto` (None) or `off` never arms the route.
-        for dflash in [None, Some(false)] {
-            let error = c
-                .admit_options(Some("draft.hfq"), options(|s| s.dflash = dflash))
-                .expect_err("a draft without dflash = on");
-            assert!(error.contains("draft model"), "{dflash:?}: {error}");
-        }
+        // A draft path under `off` never arms the route.
+        let error = c
+            .admit_options(Some("draft.hfq"), options(|s| s.dflash = Some(false)))
+            .expect_err("a draft with dflash = off");
+        assert!(error.contains("draft model"), "{error}");
         // The DSpark head and the DFlash 2 draft are different mechanisms.
         for (mtp, dspark) in [(Some(true), None), (None, Some(true))] {
             let error = c
@@ -20307,7 +20505,7 @@ mod inkling2_spec_tests {
     }
 
     #[test]
-    fn the_dflash_ask_is_its_own_route_and_auto_opens_nothing() {
+    fn the_dflash_ask_is_its_own_route_and_unarmed_auto_opens_nothing() {
         let on = SpecLoadCfg {
             dflash: Some(true),
             ..SpecLoadCfg::default()
@@ -20316,10 +20514,12 @@ mod inkling2_spec_tests {
         // A paired sidecar beside the trunk does not turn it into the DSpark route.
         for sidecar in [false, true] {
             for copy in [false, true] {
-                assert_eq!(
-                    inkling2_spec_ask(&on, sidecar, copy),
-                    Inkling2SpecAsk::Dflash2
-                );
+                for auto_armed in [false, true] {
+                    assert_eq!(
+                        inkling2_spec_ask(&on, sidecar, copy, auto_armed),
+                        Inkling2SpecAsk::Dflash2
+                    );
+                }
             }
         }
         for dflash in [None, Some(false)] {
@@ -20328,8 +20528,139 @@ mod inkling2_spec_tests {
                 ..SpecLoadCfg::default()
             };
             assert!(!inkling2_spec_requested(&cfg));
-            assert_eq!(inkling2_spec_ask(&cfg, true, true), Inkling2SpecAsk::Off);
+            assert_eq!(
+                inkling2_spec_ask(&cfg, true, true, false),
+                Inkling2SpecAsk::Off
+            );
         }
+    }
+
+    #[test]
+    fn dflash_auto_arms_on_the_measured_gpus_with_a_wired_draft_only() {
+        let auto = SpecLoadCfg::default();
+        for arch in ["gfx1201", "gfx1100", "gfx1151"] {
+            assert_eq!(
+                inkling2_dflash_auto(&auto, true, arch),
+                Inkling2DflashAuto::Arm,
+                "{arch}"
+            );
+            // A missing draft keeps AR.
+            assert_eq!(
+                inkling2_dflash_auto(&auto, false, arch),
+                Inkling2DflashAuto::NoDraft,
+                "{arch}"
+            );
+        }
+        for arch in ["gfx1200", "gfx1101", "gfx1150", "gfx1030", "gfx942"] {
+            assert_eq!(
+                inkling2_dflash_auto(&auto, true, arch),
+                Inkling2DflashAuto::Unmeasured,
+                "{arch}"
+            );
+        }
+        // Explicit asks override auto: `off` (`--spec off` lowers every mode
+        // off), `on`, and the DSpark head (`--spec mtp` / `--spec dspark`).
+        let spec_off = SpecLoadCfg {
+            dflash: Some(false),
+            mtp: Some(false),
+            dspark: Some(false),
+            ..SpecLoadCfg::default()
+        };
+        let dflash_off = SpecLoadCfg {
+            dflash: Some(false),
+            ..SpecLoadCfg::default()
+        };
+        let dflash_on = SpecLoadCfg {
+            dflash: Some(true),
+            ..SpecLoadCfg::default()
+        };
+        let spec_mtp = SpecLoadCfg {
+            dflash: None,
+            mtp: Some(true),
+            ..SpecLoadCfg::default()
+        };
+        let spec_dspark = SpecLoadCfg {
+            dspark: Some(true),
+            ..SpecLoadCfg::default()
+        };
+        for (i, cfg) in [&spec_off, &dflash_off, &dflash_on, &spec_mtp, &spec_dspark]
+            .into_iter()
+            .enumerate()
+        {
+            for arch in ["gfx1201", "gfx1100", "gfx1151", "gfx1030"] {
+                assert_eq!(
+                    inkling2_dflash_auto(cfg, true, arch),
+                    Inkling2DflashAuto::NotAuto,
+                    "case {i} {arch}"
+                );
+            }
+        }
+        // Armed auto is the DFlash 2 route whatever sidecar or copy lane is
+        // present; explicit `off` and the DSpark asks never take it.
+        for sidecar in [false, true] {
+            for copy in [false, true] {
+                assert_eq!(
+                    inkling2_spec_ask(&auto, sidecar, copy, true),
+                    Inkling2SpecAsk::Dflash2
+                );
+                assert_eq!(
+                    inkling2_spec_ask(&spec_off, sidecar, copy, true),
+                    Inkling2SpecAsk::Off
+                );
+                assert_eq!(
+                    inkling2_spec_ask(&dflash_off, sidecar, copy, true),
+                    Inkling2SpecAsk::Off
+                );
+            }
+        }
+        assert_eq!(
+            inkling2_spec_ask(&spec_mtp, true, false, true),
+            Inkling2SpecAsk::Dspark
+        );
+        assert_eq!(
+            inkling2_spec_ask(&spec_dspark, true, false, true),
+            Inkling2SpecAsk::Dspark
+        );
+    }
+
+    #[test]
+    fn dflash_auto_declines_to_ar_where_explicit_on_fails() {
+        // No manifest beside the draft (and no override): the inputs refusal
+        // names the expected file; `on` fails the load with it, armed `auto`
+        // declines to plain AR with the same reason.
+        let dir = scratch_dir("auto-decline");
+        let draft = dir.join("inkling2-mini-dflash2.hfq");
+        touch(&draft);
+        let draft_str = draft.to_str().unwrap();
+        assert_eq!(inkling2_dflash2_manifest_path(Some(draft_str)), None);
+        let refusal = || inkling2_dflash2_inputs(Some(draft_str), None).unwrap_err();
+        let error = refusal();
+        assert!(
+            error.contains("inkling2-mini-dflash2.manifest.json"),
+            "{error}"
+        );
+        match inkling2_dflash2_plan(Err(refusal()), true, false) {
+            Err(failed) => assert_eq!(failed, error),
+            Ok(_) => panic!("dflash on without a manifest must fail the load"),
+        }
+        for copy in [false, true] {
+            match inkling2_dflash2_plan(Err(refusal()), false, copy) {
+                Ok(Inkling2SpecPlan::Off {
+                    declined: Some(reason),
+                }) => assert_eq!(reason, error),
+                Ok(_) => panic!("armed auto must decline, not attach"),
+                Err(failed) => panic!("armed auto must not fail the load: {failed}"),
+            }
+        }
+        // With the manifest beside the draft the inputs resolve to it.
+        let manifest = dir.join("inkling2-mini-dflash2.manifest.json");
+        touch(&manifest);
+        assert_eq!(
+            inkling2_dflash2_manifest_path(Some(draft_str)).as_deref(),
+            manifest.to_str()
+        );
+        assert_eq!(inkling2_dflash2_manifest_path(None), None);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -20421,14 +20752,53 @@ mod inkling2_spec_tests {
 
     #[test]
     fn off_and_auto_summaries_say_why_no_file_was_opened() {
-        let off = inkling2_spec_off_note(&SpecLoadCfg {
-            mtp: Some(false),
-            dspark: Some(false),
-            ..SpecLoadCfg::default()
-        });
-        assert!(off.contains("off"), "{off}");
-        let auto = inkling2_spec_off_note(&SpecLoadCfg::default());
-        assert!(auto.contains("mtp_measured_ar_floor=false"), "{auto}");
+        let off = inkling2_spec_off_note(
+            &SpecLoadCfg {
+                mtp: Some(false),
+                dspark: Some(false),
+                dflash: Some(false),
+                ..SpecLoadCfg::default()
+            },
+            Inkling2DflashAuto::NotAuto,
+            "gfx1201",
+            None,
+        );
+        assert!(off.contains("speculation=off"), "{off}");
+        let no_draft = inkling2_spec_off_note(
+            &SpecLoadCfg::default(),
+            Inkling2DflashAuto::NoDraft,
+            "gfx1201",
+            None,
+        );
+        assert!(
+            no_draft.contains("hipfire pull inkling2:mini"),
+            "{no_draft}"
+        );
+        let unmeasured = inkling2_spec_off_note(
+            &SpecLoadCfg::default(),
+            Inkling2DflashAuto::Unmeasured,
+            "gfx1030",
+            None,
+        );
+        assert!(unmeasured.contains("gfx1030"), "{unmeasured}");
+        let declined = inkling2_spec_off_note(
+            &SpecLoadCfg::default(),
+            Inkling2DflashAuto::Arm,
+            "gfx1100",
+            Some("identity mismatch"),
+        );
+        assert!(declined.contains("identity mismatch"), "{declined}");
+        let mtp_auto = inkling2_spec_off_note(
+            &SpecLoadCfg {
+                dflash: Some(false),
+                mtp: None,
+                ..SpecLoadCfg::default()
+            },
+            Inkling2DflashAuto::NotAuto,
+            "gfx1201",
+            None,
+        );
+        assert!(mtp_auto.contains("off"), "{mtp_auto}");
     }
 }
 

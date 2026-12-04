@@ -1811,12 +1811,12 @@ pub static FIELDS: &[ConfigField] = &[
         "inkling_window_tape",
         Speculation,
         ModelLoad,
-        DefaultValue::Bool(false),
-        ValueRule::Bool,
+        DefaultValue::String("auto"),
+        ValueRule::AutoBool,
         true,
         true,
         None,
-        "Opt in to Inkling-2-Mini's retained verify-window tape on exact gfx1201 (default off, eager window)."
+        "Inkling-2-Mini's retained verify-window tape on exact gfx1201: auto (default) runs it under the DFlash 2 route on gfx1201 (the measured configuration) and keeps the eager window elsewhere; true opts in on gfx1201 for any Inkling speculation route; false keeps the eager window."
     ),
     field!(
         "speculation.dflash_block",
@@ -12559,13 +12559,22 @@ mod tests {
     }
 
     #[test]
-    fn inkling_window_tape_is_a_typed_env_less_setting_off_by_default() {
+    fn inkling_window_tape_is_a_typed_env_less_auto_setting() {
         let field = FIELDS
             .iter()
             .find(|field| field.key == "speculation.inkling_window_tape")
             .expect("speculation.inkling_window_tape is in the schema");
         assert_eq!(field.env_compat, None, "typed, no environment spelling");
-        assert!(matches!(field.default, DefaultValue::Bool(false)));
+        assert!(matches!(field.default, DefaultValue::String("auto")));
+        assert!(matches!(field.rule, ValueRule::AutoBool));
+        // Configs written while the key was a plain bool stay valid.
+        for value in [
+            ConfigValue::Bool(true),
+            ConfigValue::Bool(false),
+            ConfigValue::String("auto".into()),
+        ] {
+            assert!(field.validate(&value).is_ok(), "{value:?}");
+        }
     }
 
     #[test]
@@ -15431,6 +15440,19 @@ pub mod memory {
         let mut path = model.as_os_str().to_owned();
         path.push(HC8_SIDECAR_SUFFIX);
         PathBuf::from(path)
+    }
+
+    /// Extension of a DFlash draft's identity manifest (JSON naming the
+    /// draft's source files and the trunk digests it binds to): it replaces
+    /// the draft file's own extension (`inkling2-mini-dflash2.hfq` →
+    /// `inkling2-mini-dflash2.manifest.json`).
+    pub const DFLASH_MANIFEST_EXTENSION: &str = "manifest.json";
+
+    /// Path of the identity manifest of the DFlash draft `draft`, beside it:
+    /// the draft's path with its extension replaced by
+    /// [`DFLASH_MANIFEST_EXTENSION`].
+    pub fn dflash_manifest_path(draft: &Path) -> PathBuf {
+        draft.with_extension(DFLASH_MANIFEST_EXTENSION)
     }
 
     /// Suffix of a Flash-Next expert hot set sidecar: the decode-ranked

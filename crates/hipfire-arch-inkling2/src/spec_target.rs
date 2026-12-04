@@ -792,7 +792,7 @@ const SERVED_WINDOW_DENSE: WindowDense = WindowDense::Hipcc;
 /// state, for the explicit route's n-gram copy lane and the learned drafts'
 /// blocks. Returns the arena's device bytes. Idempotent.
 ///
-/// With `tape` on (the typed `speculation.inkling_window_tape` load key, default off) the load also opts its full eight-row windows in to the retained window tape
+/// With `tape` on (the typed `speculation.inkling_window_tape` load key; `auto`, the default, turns it on for the DFlash 2 route on gfx1201) the load also opts its full eight-row windows in to the retained window tape
 /// ([`VerifyWindow::enable_tape`]). The arch and the frozen body are admitted or refused
 /// here; the retained PM4 route (which the daemon configures after the load) at the first
 /// window. A refusal is a typed reason the turn's proof line reports and leaves the eager

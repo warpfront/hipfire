@@ -11,8 +11,8 @@
 
 use crate::{
     grandfathered_monolithic_in, is_ple_format_token, GrandfatheredMonolithic, RegistryV1, Sidecar,
-    EP_EXPERT_HOTSET_PINS, EXPERT_HOTSET_PINS, HC8_SIDECAR_PINS, HOT_UNITS_SIDECAR_PINS,
-    RETIRED_MODELS, TRUNK_OVERLAY_PINS,
+    DFLASH_MANIFEST_PINS, EP_EXPERT_HOTSET_PINS, EXPERT_HOTSET_PINS, HC8_SIDECAR_PINS,
+    HOT_UNITS_SIDECAR_PINS, RETIRED_MODELS, TRUNK_OVERLAY_PINS,
 };
 use std::collections::BTreeSet;
 use std::fs::File;
@@ -184,6 +184,7 @@ pub fn registry_sidecar_files(registry: &RegistryV1) -> BTreeSet<&str> {
     files.extend(HOT_UNITS_SIDECAR_PINS.iter().map(|pin| pin.file));
     files.extend(EXPERT_HOTSET_PINS.iter().map(|pin| pin.file));
     files.extend(EP_EXPERT_HOTSET_PINS.iter().map(|pin| pin.file));
+    files.extend(DFLASH_MANIFEST_PINS.iter().map(|pin| pin.file));
     files
 }
 

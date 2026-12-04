@@ -372,13 +372,17 @@ pub enum Inkling2Draft<'a> {
 /// not the copy lane is armed.
 /// It cannot sit inside [`build_speculator`]: the body binds the loaded trunk's
 /// device weights, so it needs the bundle and the device, which the generic
-/// cascade (arch id and policy only) never holds. The carrier calls this only
-/// for an explicit `--spec mtp` / `--spec dspark` / `--spec dflash`.
+/// cascade (arch id and policy only) never holds. The carrier calls this for
+/// an explicit `--spec mtp` / `--spec dspark` / `--spec dflash`, and for the
+/// DFlash 2 route `speculation.dflash = auto` arms on a measured GPU.
+/// `retire` is the route's measured spec → AR line for this card × KV codec
+/// (`None` states none).
 ///
 /// The body borrows the trunk's unembed, embed norm and host embedding, so it
 /// must be freed before the bundle: `unload_model` frees `m.speculator` ahead of
 /// `m.state`, and a failed load frees the bundle after this refusal, never the
 /// other way round.
+#[allow(clippy::too_many_arguments)]
 pub fn build_inkling2_speculator(
     gpu: &mut rdna_compute::Gpu,
     draft: Inkling2Draft<'_>,
@@ -386,6 +390,7 @@ pub fn build_inkling2_speculator(
     ctx_capacity: usize,
     copy_triple: Option<(usize, usize, usize)>,
     window_tape: bool,
+    retire: Option<hipfire_runtime::spec_retire::BreakEven>,
 ) -> Result<Box<dyn Speculator>, String> {
     if !hipfire_arch_inkling2::prefill_supported(bundle, gpu) {
         return Err(
@@ -466,5 +471,10 @@ pub fn build_inkling2_speculator(
             position_capacity,
         )),
     };
-    hipfire_runtime::dspark_core::build_dspark_committed_speculator(body, ctx_capacity, copy)
+    hipfire_runtime::dspark_core::build_dspark_committed_speculator(
+        body,
+        ctx_capacity,
+        copy,
+        retire,
+    )
 }

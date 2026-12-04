@@ -1318,6 +1318,80 @@ impl DsparkCommittedBody for InklingDflash2Body {
     }
 }
 
+/// One GPU the DFlash 2 route was measured to win on: its arch, the spec → AR
+/// retirement line (base, per-1k-context tokens per window) per KV codec,
+/// fitted from that cell's measured window and AR clocks, and whether the
+/// measured configuration ran the retained window tape.
+struct Dflash2MeasuredGpu {
+    arch: &'static str,
+    f16_line: (f64, f64),
+    q8_line: (f64, f64),
+    window_tape: bool,
+}
+
+/// The GPUs where served DFlash 2 (with its retirement line, and the window
+/// tape on gfx1201) beat owned plain decode on both KV codecs with a paired
+/// lower-95% bound of at least 1.10 (64-prompt code / math / copy / agentic /
+/// prose / multilingual mix; ratios 1.21-1.40, greedy output identical to
+/// plain decode).
+const DFLASH2_MEASURED: &[Dflash2MeasuredGpu] = &[
+    Dflash2MeasuredGpu {
+        arch: "gfx1201",
+        f16_line: (2.988, 0.156),
+        q8_line: (2.944, 0.228),
+        window_tape: true,
+    },
+    Dflash2MeasuredGpu {
+        arch: "gfx1100",
+        f16_line: (3.002, 0.068),
+        q8_line: (3.087, 0.069),
+        window_tape: false,
+    },
+    Dflash2MeasuredGpu {
+        arch: "gfx1151",
+        f16_line: (2.675, 0.061),
+        q8_line: (2.591, 0.080),
+        window_tape: false,
+    },
+];
+
+fn dflash2_measured(gpu_arch: &str) -> Option<&'static Dflash2MeasuredGpu> {
+    DFLASH2_MEASURED.iter().find(|cell| cell.arch == gpu_arch)
+}
+
+/// Whether `speculation.dflash = auto` arms the DFlash 2 route on `gpu_arch`
+/// (exact arch only, [`DFLASH2_MEASURED`]). Every other GPU keeps plain AR
+/// under `auto`.
+pub fn dflash2_auto_measured(gpu_arch: &str) -> bool {
+    dflash2_measured(gpu_arch).is_some()
+}
+
+/// Whether the DFlash 2 route runs the retained verify-window tape when
+/// `speculation.inkling_window_tape` is `auto`: where the tape was measured
+/// (gfx1201; the eager window ran on gfx1100 and gfx1151).
+pub fn dflash2_window_tape_auto(gpu_arch: &str) -> bool {
+    dflash2_measured(gpu_arch).is_some_and(|cell| cell.window_tape)
+}
+
+/// The measured spec → AR retirement line of the DFlash 2 route for
+/// `gpu_arch` × `codec`. `None` off the measured GPUs.
+/// `HIPFIRE_SPEC_RETIRE` overrides it per run.
+pub fn dflash2_retire_line(
+    gpu_arch: &str,
+    codec: crate::Inkling2KvCodec,
+) -> Option<hipfire_runtime::spec_retire::BreakEven> {
+    let cell = dflash2_measured(gpu_arch)?;
+    let (base, per_1k_ctx) = match codec {
+        crate::Inkling2KvCodec::F16 => cell.f16_line,
+        crate::Inkling2KvCodec::Q8 => cell.q8_line,
+    };
+    Some(hipfire_runtime::spec_retire::BreakEven {
+        base,
+        per_1k_ctx,
+        per_row: 0.0,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1356,6 +1430,39 @@ mod tests {
     fn a_manifest_with_another_schema_is_refused() {
         let text = manifest_text().replace(MANIFEST_SCHEMA, "spec2-dflash2-identity/2");
         assert!(InklingDflash2Manifest::parse(&text).is_err());
+    }
+
+    #[test]
+    fn auto_arms_exactly_the_measured_gpus_with_their_lines() {
+        use crate::Inkling2KvCodec::{F16, Q8};
+        for arch in ["gfx1201", "gfx1100", "gfx1151"] {
+            assert!(dflash2_auto_measured(arch), "{arch}");
+            for codec in [F16, Q8] {
+                let line = dflash2_retire_line(arch, codec).expect("measured cell");
+                assert!(line.base > 2.5 && line.base < 3.2, "{arch} {codec:?}");
+                assert!(line.per_1k_ctx > 0.0 && line.per_row == 0.0);
+            }
+        }
+        let r_q8 = dflash2_retire_line("gfx1201", Q8).unwrap();
+        assert_eq!((r_q8.base, r_q8.per_1k_ctx), (2.944, 0.228));
+        let h_f16 = dflash2_retire_line("gfx1151", F16).unwrap();
+        assert_eq!((h_f16.base, h_f16.per_1k_ctx), (2.675, 0.061));
+        // Exact arch strings only: a sibling or a target-id suffix is not measured.
+        for arch in [
+            "gfx1200",
+            "gfx1101",
+            "gfx1150",
+            "gfx942",
+            "gfx1201:xnack-",
+            "",
+        ] {
+            assert!(!dflash2_auto_measured(arch), "{arch}");
+            assert!(dflash2_retire_line(arch, F16).is_none(), "{arch}");
+            assert!(dflash2_retire_line(arch, Q8).is_none(), "{arch}");
+        }
+        assert!(dflash2_window_tape_auto("gfx1201"));
+        assert!(!dflash2_window_tape_auto("gfx1100"));
+        assert!(!dflash2_window_tape_auto("gfx1151"));
     }
 
     // ── The chain adapter: pure host logic, no device. ──

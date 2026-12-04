@@ -2177,11 +2177,12 @@ fn main() {
                     .and_then(|v| v.as_bool())
                     .unwrap_or(false);
 
+                // `None` = `auto` (absent or "auto"): the Inkling loader
+                // decides per GPU and route.
                 let window_tape = msg
                     .get("params")
                     .and_then(|p| p.get("inkling_window_tape"))
-                    .and_then(|v| v.as_bool())
-                    .unwrap_or(false);
+                    .and_then(|v| v.as_bool());
 
                 let Some((dflash_block, dflash_block_auto)) = request_guards::dflash_block(
                     &mut stdout,
@@ -2231,7 +2232,7 @@ fn main() {
                     mtp: hipfire_config::parse_tri_state(&mtp_mode),
                     mtp_k,
                     dflash_adaptive_b: Some(adaptive_b),
-                    inkling_window_tape: Some(window_tape),
+                    inkling_window_tape: window_tape,
                     dflash_block: Some(dflash_block),
                     dflash_block_auto,
                 };
