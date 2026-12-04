@@ -5010,4 +5010,23 @@ mod moe_35b_tests {
         })
         .dflash2_mixed_read());
     }
+    /// M1 CPU-only: the 35B PLE padding divides evenly (padded rows fill whole
+    /// 512-row multiples and whole 128-shard spans) and the static F16 terms
+    /// hold (128-wide rows address in 32- and 64-value blocks, at most four
+    /// HC streams).
+    #[test]
+    fn the_35b_ple_padding_divides_evenly_and_static_terms_hold() {
+        let config = Qwen4Config::from_nested_json(CONFIG_35B).unwrap();
+        let ple = config.ple.as_ref().expect("PLE");
+        assert_eq!(ple.padded_rows % ple.padding_multiple as u64, 0);
+        assert_eq!(ple.padded_rows % ple.shard_count as u64, 0);
+        assert_eq!(
+            ple.padded_rows,
+            ple.shard_count as u64 * ple.shard_rows as u64
+        );
+        assert_eq!(ple.row_width, 128);
+        assert_eq!(ple.row_width % 32, 0);
+        assert_eq!(ple.row_width % 64, 0);
+        assert!(config.hc_count <= 4);
+    }
 }

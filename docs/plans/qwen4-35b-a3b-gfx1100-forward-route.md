@@ -152,7 +152,39 @@ in the same commit.
 M1 needs no device. M2 through M4 need the card and run on the Linux
 checkout for the `_hw`-gated targets.
 
-## 6. Coordination questions
+## 5a. M1 progress (this branch, CPU-only)
+
+Status: in progress. Added CPU tests locking the admission/decline contracts for the
+non-MoE stages at the 35B dims on gfx1100 (GDN 32 value heads, QSA head_dim 256 /
+2 KV, HC rank 256, PLE 10M base / 512 divisibility, Full scratch mode). All tuned
+routes decline by geometry/arch rather than refusing the load, so no production
+code change was needed. Findings:
+
+- Every 35B non-MoE dim is admitted by a generic, geometry-driven predicate; the
+  one item CPU tests cannot close is the GDN prefill route selection on gfx1100
+  (the gfx11 chunk path pins 16 key / 48 value heads while the generic chunked and
+  single-step kernels are head-generic) — this is the M2 card gate.
+- New tests (all CPU-only, no device):
+  - `state::tests::non_moe_stages_at_35b_dims_resolve_q8_on_gfx1100`
+  - `config::moe_35b_tests::the_35b_ple_padding_divides_evenly_and_static_terms_hold`
+  - `gpu_forward::moe_35b_forward_tests::compact_plan_is_impossible_off_exact_gfx1201_for_35b`
+  - `feature_flags::tests::hc_fusions_are_off_on_gfx1100_test_flags`
+  - (dense-GDN decline and Full-scratch `HcLow`/`Streams` sizing already covered)
+- Env-docs: added the opt-in posture note for the generic route (Qwen4-35B-A3B,
+  arch 16) to `docs/env-vars.md` and `docs/CONFIG.md` — `developer.moe_sym_iu4`
+  (`HIPFIRE_MOE_SYM_IU4`) defaults off, `kernel.qwen4_moe_ep_a8`
+  (`HIPFIRE_QWEN4_MOE_EP_A8`) defaults `auto` (A8 on exact gfx1201 only); MTP is
+  the exception (`auto` arms the 35B head on gfx1100/gfx1151/gfx1201).
+- Known Windows-environment test failures (20 in `hipfire-arch-qwen4`, plus an
+  access violation in `rdna-compute`) reproduce on the clean tree and are
+  unrelated to this change.
+- GPU tests (M2–M4) parked pending the card and the model weights.
+
+Model weights: Qwen4-35B-A3B is being downloaded to
+`C:\Users\Jan\.cache\huggingface\hub\models--Qwen--Qwen4-35B-A3B` for quantization
+and bring-up.
+
+## 6. Coordination questions:
 
 1. Is the gfx1100 A8/IU4 expert-prefill port assigned? If a maintainer
    plans to flip the A8 chain to gfx1100 as was done for gfx1201, this

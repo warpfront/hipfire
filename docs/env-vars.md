@@ -221,6 +221,16 @@ Values and defaults below match `hipfire-config`, the native CLI, and/or `Runtim
 
 Read only by the Qwen4 carrier and its kernels; no other model reads them.
 
+**Opt-in posture for the generic route (Qwen4-35B-A3B, arch 16, non-Flash-Next):**
+unlike the Qwen3.5 MoE symmetric-IU4 route, which is on by capability on
+gfx1100/gfx1151/gfx1201, the generic route's expert-prefill fast paths are
+opt-in. `developer.moe_sym_iu4` (`HIPFIRE_MOE_SYM_IU4`) defaults off (F32
+expert route); `true`/`1` binds the A4 (IU4) numerics, and `kernel.qwen4_moe_ep_a8`
+(`HIPFIRE_QWEN4_MOE_EP_A8`) defaults `auto` (A8 only on exact gfx1201 for a
+layer whose headers verified symmetric; `0` keeps the F32 route). MTP is the
+exception: `speculation.mtp = auto` arms the 35B head on gfx1100/gfx1151/gfx1201
+because that producer declares a measured AR floor.
+
 | Variable | Default / sense | Notes |
 |---|---|---|
 | `HIPFIRE_QWEN4_WIDE_TWIN_MQ4` | **off** (developer); `1` opts in | Exact-wide MQ4G256V2 x4 GEMV candidate on gfx1151/gfx1201: admitted actual rows 9..16 select `_wide_r16`, 17..32 `_wide_r32`. Unset/`0` and unsupported shapes retain S1's exact <=8-row launch groups. Does not raise `Gpu::few_row_limit()` or admit prefill. Default stays off pending architecture-local byte/state/resource/timing gates. |

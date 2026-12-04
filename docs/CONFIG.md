@@ -366,6 +366,15 @@ daemon after changing one.
 | `attention.qwen4_qsa_pooled_bf16` | `HIPFIRE_QWEN4_QSA_POOLED_BF16` | `true` | `false` drops the BF16 mirror of the pooled QSA index keys (exact gfx1151). |
 | `diagnostic.dump_hidden` | `HIPFIRE_DUMP_HIDDEN` | `null` | A file prefix arms the hidden-state / router-logit dumps (the empty string too). |
 
+**Generic route (Qwen4-35B-A3B, arch 16, non-Flash-Next):** its expert-prefill
+fast paths are opt-in, unlike the Qwen3.5 MoE symmetric-IU4 route (on by
+capability on gfx1100/gfx1151/gfx1201). `developer.moe_sym_iu4`
+(`HIPFIRE_MOE_SYM_IU4`) defaults off (F32 expert route); `true`/`1` binds the
+A4 (IU4) numerics. `kernel.qwen4_moe_ep_a8` (`HIPFIRE_QWEN4_MOE_EP_A8`)
+defaults `auto` (A8 only on exact gfx1201 for a symmetric layer; `false` keeps
+F32). MTP is the exception: `speculation.mtp = auto` arms the 35B head on
+gfx1100/gfx1151/gfx1201 (measured AR floor).
+
 The kept flags that already had a key are documented with them:
 `kernel.fp16`, `kernel.rocblas_off`, `kernel.hfq4g128_mmq`, `kernel.iu4_prefill`,
 `diagnostic.compiler.no_device_compiler` and `developer.qwen4_moe_sym_iu4`.
