@@ -161,14 +161,17 @@ request (`Gpu::qwen4_moe_sym_iu4_requested`), so one flag moves both.
 
 A QT44/QT53 layer of a routed-expert geometry the Flash-Next fixed-shape kernels do not
 serve (Qwen4-35B-A3B: 256 experts, top-8, hidden 2048, intermediate 512) declares no sealed
-route policy and lowers through the generic grouped prefill. When its headers verify
-symmetric it binds the A3B-class symmetric IU4 expert capability
-(`MoePrefillParams::expert_iu4`, the route Qwen3.5 symmetric-expert artifacts run), so its
-routed gate/up, SwiGLU, down and combine run the int4-activation grouped kernels instead of
-the qt53 F32 down fallback; the router, shared expert, PLE and HC stages are unchanged.
-Flash-Next layers keep their sealed route and numerics. The route is admitted by both
-`developer.qwen4_moe_sym_iu4` (header verification and scratch) and
-`developer.moe_sym_iu4` (per-call admission); either set to `false` keeps the F32 fallback.
+route policy and lowers through the generic grouped prefill, whose routed experts run the
+F32 expert route by default (no W4A8 grouped kernel serves a qt53 down at that geometry; the
+Flash-Next A8 down kernel is written for K = 640 / top-10). Setting `developer.moe_sym_iu4`
+to `true` (`HIPFIRE_MOE_SYM_IU4=1`) opts the layer into the A3B-class symmetric IU4 expert
+capability (`MoePrefillParams::expert_iu4`, the route Qwen3.5 symmetric-expert artifacts
+run) when its headers verified symmetric at load (`developer.qwen4_moe_sym_iu4`): routed
+gate/up, SwiGLU, down and combine then run the int4-activation grouped kernels, about 25x
+faster than the F32 down fallback but with a measured KLD cost; the router, shared expert,
+PLE and HC stages are unchanged. Flash-Next layers keep their sealed route and numerics.
+The Q8_0 trunk projections of such a profile take the F16 WMMA GEMM in a prefill wider than
+the few-row window (`Gpu::qwen4_q8_prefill_wmma`); Flash-Next keeps the F32-exact scalar one.
 
 On gfx1151, Flash-Next prefill tiles of 48 to 511 rows (agent-turn appends,
 tool results, short prompt tails) run on the >= 512-row kernel family by

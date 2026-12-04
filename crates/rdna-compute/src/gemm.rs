@@ -51149,6 +51149,20 @@ pub(crate) fn moe_sym_iu4_killed(flag: Option<bool>, iu4_prefill: Option<bool>) 
     flag == Some(false) || iu4_prefill == Some(false)
 }
 
+/// Pure form of [`moe_sym_iu4_opted_in`]: only an explicit `true` opts in; unset and `false` do
+/// not (unlike [`moe_sym_iu4_admits`], where unset is on).
+pub fn moe_sym_iu4_opt_in_from(flag: Option<bool>) -> bool {
+    flag == Some(true)
+}
+
+/// The user explicitly requested the symmetric IU4 expert prefill
+/// (`HIPFIRE_MOE_SYM_IU4=1` / `developer.moe_sym_iu4 = true`, read once). The Qwen4 generic
+/// route (a QT44/QT53 layer of a geometry the sealed Flash-Next route does not serve) takes the
+/// int4-activation expert prefill only on this opt-in; its default is the F32 expert route.
+pub fn moe_sym_iu4_opted_in() -> bool {
+    moe_sym_iu4_opt_in_from(*MOE_SYM_IU4)
+}
+
 #[cfg(test)]
 mod moe_sym_iu4_admits_tests {
     use super::{moe_sym_iu4_admits, moe_sym_iu4_killed};
@@ -51223,6 +51237,14 @@ mod moe_sym_iu4_admits_tests {
         assert!(moe_sym_iu4_killed(Some(false), Some(true)));
         assert!(moe_sym_iu4_killed(Some(true), Some(false)));
         assert!(moe_sym_iu4_killed(Some(false), Some(false)));
+    }
+
+    #[test]
+    fn opt_in_is_explicit_true_only() {
+        use super::moe_sym_iu4_opt_in_from;
+        assert!(!moe_sym_iu4_opt_in_from(None));
+        assert!(!moe_sym_iu4_opt_in_from(Some(false)));
+        assert!(moe_sym_iu4_opt_in_from(Some(true)));
     }
 }
 
