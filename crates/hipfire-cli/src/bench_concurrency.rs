@@ -403,6 +403,7 @@ pub struct Driver {
     /// Monotonic sample counter, part of every request id so attempt ids
     /// never repeat.
     sample_seq: usize,
+    tap_warmup_keys: Option<Vec<(String, u64)>>,
 }
 
 impl Driver {
@@ -485,6 +486,7 @@ impl Driver {
             max_concurrency,
             reasoning_on,
             sample_seq: 0,
+            tap_warmup_keys: std::env::var_os("TAP_PENDING_OUT").map(|_| Vec::new()),
         }
     }
 
@@ -509,6 +511,12 @@ impl Driver {
     /// The no-batching baseline serves one request at a time by design.
     pub fn serialized_by_design(&self) -> bool {
         self.kind == DriverKind::Sequential
+    }
+    pub fn take_tap_report(&mut self) -> Option<(Vec<u64>, Vec<(String, u64)>)> {
+        Some((
+            self.engine.take_tap_pending()?,
+            self.tap_warmup_keys.take()?,
+        ))
     }
 
     /// Reject `k` above the started maximum instead of clamping. A clamped
@@ -670,6 +678,19 @@ pub fn closed_loop(
     nonce: &str,
     sample: usize,
 ) -> Result<Sample> {
+    closed_loop_inner(d, items, k, sampling, turns, nonce, sample, None)
+}
+
+fn closed_loop_inner(
+    d: &Driver,
+    items: &[Item],
+    k: usize,
+    sampling: &Sampling,
+    turns: usize,
+    nonce: &str,
+    sample: usize,
+    mut tap_warmup_keys: Option<&mut Vec<(String, u64)>>,
+) -> Result<Sample> {
     let label = d.label();
     let cap = d.max_inflight(k).max(1);
     let (tx, rx) = mpsc::channel::<(usize, Instant, Ev)>();
@@ -734,7 +755,8 @@ pub fn closed_loop(
     let dispatch = |records: &mut Vec<RequestRecord>,
                     wire: &mut Vec<Option<Value>>,
                     ready: &mut VecDeque<usize>,
-                    inflight: &mut HashMap<usize, Inflight>|
+                    inflight: &mut HashMap<usize, Inflight>,
+                    tap_warmup_keys: &mut Option<&mut Vec<(String, u64)>>|
      -> Result<()> {
         while inflight.len() < cap {
             let Some(r) = ready.pop_front() else {
@@ -745,6 +767,9 @@ pub fn closed_loop(
                 .engine
                 .submit_streaming(&req)
                 .map_err(|e| anyhow!("{label} submit (conversation {}): {e}", records[r].conv))?;
+            if let Some(keys) = tap_warmup_keys.as_mut() {
+                keys.push((id.clone(), attempt));
+            }
             inflight.insert(r, Inflight { id, attempt });
             records[r].t_dispatch = Some(secs(Instant::now()));
             let tx = tx.clone();
@@ -773,7 +798,13 @@ pub fn closed_loop(
         }
     };
 
-    if let Err(e) = dispatch(&mut records, &mut wire, &mut ready, &mut inflight) {
+    if let Err(e) = dispatch(
+        &mut records,
+        &mut wire,
+        &mut ready,
+        &mut inflight,
+        &mut tap_warmup_keys,
+    ) {
         cancel_all(&inflight);
         return Err(e);
     }
@@ -876,7 +907,13 @@ pub fn closed_loop(
             let msgs = convs[next].clone();
             push(&mut records, &mut wire, &mut ready, next, 0, &msgs, t);
         }
-        if let Err(e) = dispatch(&mut records, &mut wire, &mut ready, &mut inflight) {
+        if let Err(e) = dispatch(
+            &mut records,
+            &mut wire,
+            &mut ready,
+            &mut inflight,
+            &mut tap_warmup_keys,
+        ) {
             cancel_all(&inflight);
             return Err(e);
         }
@@ -1169,6 +1206,7 @@ impl OverlapVerdict {
 /// The metrics of one sample (`conc_steady.py` `metrics`).
 #[derive(Clone, Debug, Default)]
 pub struct SampleMetrics {
+    pub round: usize,
     pub n: usize,
     pub n_ok: usize,
     pub output_tokens: u64,
@@ -1298,6 +1336,7 @@ impl SampleMetrics {
         });
 
         SampleMetrics {
+            round: 0,
             n: recs.len(),
             n_ok: ok.len(),
             output_tokens,
@@ -1402,6 +1441,7 @@ impl SampleMetrics {
             )
         };
         let mut v = serde_json::json!({
+            "round": self.round,
             "n": self.n,
             "n_ok": self.n_ok,
             "text_md5": self.text_md5,
@@ -1682,7 +1722,9 @@ pub fn sweep_backend(
             // round's repeats differ from the first content token, so they
             // cannot hit the daemon's prompt cache.
             let round = i / points.len() + 1;
-            let warm = closed_loop(
+            let mut warmup_keys = Vec::new();
+            let request_keys = d.tap_warmup_keys.as_ref().map(|_| &mut warmup_keys);
+            let warm = closed_loop_inner(
                 d,
                 &workload.warmup,
                 k,
@@ -1690,9 +1732,13 @@ pub fn sweep_backend(
                 1,
                 &format!("W{round}"),
                 sample,
+                request_keys,
             )?;
             if let Some(e) = warm.records.iter().find_map(|r| r.err.as_ref()) {
                 bail!("{label}/{} k={k} warmup failed: {e}", arm.label());
+            }
+            if let Some(keys) = d.tap_warmup_keys.as_mut() {
+                keys.append(&mut warmup_keys);
             }
             let sample = closed_loop(
                 d,
@@ -1703,7 +1749,8 @@ pub fn sweep_backend(
                 &format!("Q{round}"),
                 sample,
             )?;
-            let m = SampleMetrics::from_sample(&sample);
+            let mut m = SampleMetrics::from_sample(&sample);
+            m.round = round;
             eprintln!(
                 "  {label}/{} k={k} run {}: {}",
                 arm.label(),
@@ -2170,7 +2217,9 @@ mod tests {
 
     #[test]
     fn json_carries_per_stream_times_and_verdict() {
-        let bad = SampleMetrics::from_sample(&serialized_sample(16));
+        let mut bad = SampleMetrics::from_sample(&serialized_sample(16));
+        bad.round = 1;
+        assert_eq!(bad.json(true)["round"], 1);
         let points = vec![Point {
             backend: "batch",
             workload: "stateless",
@@ -2183,6 +2232,7 @@ mod tests {
         let cell = &j["cells"][0];
         assert_eq!(cell["status"], "FAIL (serialized)");
         let rej = &cell["rejected_samples"][0];
+        assert_eq!(rej["round"], 1);
         assert_eq!(rej["overlap"]["pass"], false);
         assert!(rej["overlap"]["frac_all_decoding"].is_number());
         assert!(rej["overlap"]["reason"].is_string());

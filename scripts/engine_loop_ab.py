@@ -21,6 +21,7 @@ import copy
 import fcntl
 import hashlib
 import json
+import math
 import os
 import queue
 import re
@@ -698,8 +699,8 @@ def batch_checks(rows, expect_engine, reuse_mode="turn", ref=None, eos_ids=(), e
 
 def refused_records(lines, log_text, pattern=None):
     """The requests whose lane record the engine logged as not continued (or the
-    requests `pattern` names by tag): tag N is the N-th `gen_start` on the daemon's
-    stdout (see refused_followups)."""
+    requests `pattern` names by tag). Tag N is the N-th `gen_start` on stdout.
+    For a refusal, this identifies the record's owner, not its consumer."""
     starts = [e.get("id") for e in map(json.loads, (ln for ln in lines if '"gen_start"' in ln))
               if e.get("type") == "gen_start"]
     return [starts[t - 1] if 0 < t <= len(starts) else f"tag {t}"
@@ -945,7 +946,7 @@ def tap_self_test():
         for f in (daemon, tap):
             f.chmod(0o755)
         env = {**os.environ, "TAP_DAEMON": str(daemon), "TAP_OUT": str(d / "wire"), "TAP_FILTER": TAP_FILTER,
-               "TAP_LOAD": '{"spec": 3}'}
+               "TAP_LOAD": '{"spec": 3}', "TAP_INVOCATION": "tap-self-test"}
         with subprocess.Popen([str(tap)], stdin=subprocess.PIPE, stdout=subprocess.PIPE, env=env) as p:
             p.stdin.write(b'{"type": "load"}\n')
             p.stdin.flush()
@@ -956,6 +957,8 @@ def tap_self_test():
             p.stdin.close()
         assert json.loads((d / "wire.in").read_text()) == {"type": "load", "params": {"spec": 3}}
         assert (d / "wire").read_text() == "reply\n"
+        assert sealed_tape(d / "wire", env["TAP_INVOCATION"]) == out
+        assert json.loads(sealed_tape(d / "wire.in", env["TAP_INVOCATION"])) == {"type": "load", "params": {"spec": 3}}
 
 
 def self_test():
@@ -1137,16 +1140,18 @@ def conc_self_test():
     # wire parsing: warmups skipped, k from the sample number, turn from attempt_id
     order = bench_order(["stateless", "multiturn"], [1, 4], 2)
     assert order[:3] == [("stateless", 1), ("stateless", 4), ("stateless", 1)] and order[4] == ("multiturn", 1)
-    w = [json.dumps(x) for x in (
-        {"type": "token", "id": "bench-noslots-2-W1-0", "text": "w"},
+    w = [
+        {"type": "token", "id": "bench-noslots-2-W1-0", "attempt_id": 1, "text": "w"},
         {"type": "done", "id": "bench-noslots-2-W1-0", "attempt_id": 1},
-        {"type": "token", "id": "bench-noslots-2-Q1-3", "text": "a"},
-        {"type": "committed", "id": "bench-noslots-2-Q1-3", "tok_id": 7, "pos": 9, "t_ms": 1},
+        {"type": "token", "id": "bench-noslots-2-Q1-3", "attempt_id": 1, "text": "a"},
+        {"type": "committed", "id": "bench-noslots-2-Q1-3", "attempt_id": 1, "tok_id": 7, "pos": 9, "t_ms": 1},
         {"type": "done", "id": "bench-noslots-2-Q1-3", "attempt_id": 1, "cached_tokens": 0},
-        {"type": "token", "id": "bench-noslots-5-Q1-3", "text": "b"},
-        {"type": "done", "id": "bench-noslots-5-Q1-3", "attempt_id": 2, "cached_tokens": 4})] + ["junk"]
-    got = wire_requests(w, order)
-    assert sorted(got) == ["multiturn/1/1/3/1", "stateless/4/1/3/0"], got
+        {"type": "done", "id": "bench-noslots-5-Q1-3", "attempt_id": 1},
+        {"type": "token", "id": "bench-noslots-5-Q1-3", "attempt_id": 2, "text": "b"},
+        {"type": "done", "id": "bench-noslots-5-Q1-3", "attempt_id": 2, "cached_tokens": 4}, None]
+    got = wire_requests(w, order, {("bench-noslots-2-Q1-3", 1), ("bench-noslots-5-Q1-3", 1),
+                                  ("bench-noslots-5-Q1-3", 2)})
+    assert sorted(got) == ["multiturn/1/1/3/0", "multiturn/1/1/3/1", "stateless/4/1/3/0"], got
     assert got["stateless/4/1/3/0"]["ids"] == [[7, 9]] and got["stateless/4/1/3/0"]["text"] == "a"
     # metrics: tok/s over the sample wall, TTFT from t_send (queue wait included)
     s = lambda t_send, t_first, t_end, tokens: {"t_send": t_send, "t_first": t_first, "t_end": t_end,
@@ -1179,7 +1184,8 @@ def conc_self_test():
         return {"loop": loop, "backend": backend, "rc": rc, "cells": cells, "reqs": reqs}
 
     def cj(eng=None, leg=None, batch=None, c=None, expect=True):
-        config = {"k": "1,4", "runs": 1, **({"target": ["legacy", "batch"]} if c is None else c)}
+        config = {"k": "1,4", "runs": 1, "args": ["--num-prompts", "1"],
+                  **({"target": ["legacy", "batch"]} if c is None else c)}
         arms = {"legacy-noslots": leg or conc_arm("legacy", "noslots"),
                 "engine-noslots": eng or conc_arm("engine", "noslots")}
         if batch is not None or config.get("target") == ["legacy", "batch"]:
@@ -1204,11 +1210,62 @@ def conc_self_test():
     assert not verdict["ok"] and "engine-noslots: expected requests missing 3" in verdict["fails"], verdict
     empty = copy.deepcopy(good)
     empty["cells"]["stateless/1"]["samples"] = 0
-    assert "engine-noslots: cells without samples stateless/1" in cj(eng=empty, c=config)["fails"]
+    verdict = cj(eng=empty, c=config)
+    assert "engine-noslots: cells without samples stateless/1" in verdict["fails"], verdict
+    assert "stateless/1" not in verdict["cells"]["engine-noslots"], verdict
+    tau_arms = {f"{loop}-noslots": conc_arm(loop, "noslots", tau=2.0) for loop in ("legacy", "engine")}
+    for arm in tau_arms.values():
+        del arm["reqs"]["multiturn/1/1/0/1"]
+    verdict = judge_conc(tau_arms, {**config, "target": None}, True)
+    engine = verdict["engine"]["engine-noslots"]
+    assert not verdict["ok"] and "multiturn/1" not in engine["tau"] and "multiturn/1" not in engine["g_spec"], verdict
     target = conc_arm("legacy", "batch", tok_s=60.0, ttft=900.0)
     del target["reqs"]["stateless/4/1/0/0"]
     assert "engine-noslots: expected requests missing 1" in cj(eng=good, batch=target, c=config)["fails"]
     key = "stateless/1/1/0/0"
+    for arm, backend in (("leg", "noslots"), ("batch", "batch")):
+        damaged = conc_arm("legacy", backend, tok_s=60.0, ttft=900.0)
+        damaged["reqs"][key]["done"]["loop"] = "engine"
+        verdict = cj(eng=good, c=config, **{arm: damaged})
+        assert not verdict["ok"] and verdict["fails"] == [
+            f"legacy-{backend}: wrong loop stamp 1 (first {key})"], verdict
+
+    meta = {"id": "bench-batch-1-Q1-0", "attempt_id": 1}
+    terminal = {"type": "done", **meta, "loop": "legacy", "finish_reason": "length"}
+    error = {"type": "error", **meta, "message": "request failed"}
+    submitted = {(meta["id"], 1), (meta["id"], 2)}
+    def parsed(*frames):
+        return wire_requests(frames, [("stateless", 1)], submitted)
+
+    for rid in ("bench-batch-01-Q1-0", "bench-noslots-1-Q1-0"):
+        alternate = {**terminal, "id": rid}
+        assert not parsed(alternate)
+        assert parsed(alternate, terminal) == parsed(terminal)
+    control = {"type": "error", "id": meta["id"], "message": "control failed"}
+    for frame in (control, *({**control, "attempt_id": v} for v in (None, "1", True, 1.0, -1, 1 << 64))):
+        assert not parsed(frame)
+        rows = parsed(frame, terminal)
+        assert rows[key]["type"] == "done" and not rows[key].get("duplicate_terminal"), rows
+    for first in (error, terminal):
+        damaged = conc_arm("legacy", "batch", tok_s=60.0, ttft=900.0)
+        damaged["reqs"].update(parsed(first, terminal))
+        verdict = cj(eng=good, batch=damaged, c=config)
+        assert not verdict["ok"] and f"legacy-batch: duplicate terminals 1 (first {key})" in verdict["fails"], verdict
+        if first is error:
+            assert damaged["reqs"][key]["done"]["message"] == "request failed"
+            assert f"legacy-batch: incomplete requests 1 (first {key})" in verdict["fails"]
+    next_token = {"type": "committed", **meta, "attempt_id": 2, "tok_id": 9, "pos": 17}
+    next_terminal = {**terminal, "attempt_id": 2}
+    early = {**error, "attempt_id": 2}
+    assert "stateless/1/1/0/1" not in parsed(error, next_terminal)
+    turns = parsed(early, {**next_token, "tok_id": 999}, terminal, next_token, terminal, next_terminal)
+    assert turns["stateless/1/1/0/1"]["ids"] == [[9, 17]]
+    assert not turns["stateless/1/1/0/1"].get("duplicate_terminal")
+    frames = [terminal, early, next_token, next_terminal]
+    turn2 = "stateless/1/1/0/1"
+    assert wire_requests(frames, [("stateless", 1)], submitted, {1, 3, 4})[turn2]["ids"] == [[9, 17]]
+    row = wire_requests(frames, [("stateless", 1)], submitted, {1, 2})[turn2]
+    assert row["type"] == "error" and row["duplicate_terminal"]
     for arm, loop, backend, typ, finish in (
         ("batch", "legacy", "batch", "error", "length"),
         ("leg", "legacy", "noslots", "done", None),
@@ -1231,7 +1288,8 @@ def conc_self_test():
     assert not cj(eng=conc_arm("engine", "noslots", tok_s=55.0, ttft=900.0))["ok"]
     assert cj(eng=conc_arm("engine", "noslots", tok_s=55.0, ttft=900.0), c=slow)["ok"]
     assert not cj(eng=conc_arm("engine", "noslots", tok_s=55.0, ttft=950.0), c=slow)["ok"]
-    c1 = cj(eng=conc_arm("engine", "noslots", k4=req("ax")), leg=conc_arm("legacy", "noslots", k4=req("ax")), c={})
+    c1 = cj(eng=conc_arm("engine", "noslots", k4=req("ax")),
+            leg=conc_arm("legacy", "noslots", k4=req("ax", loop="legacy")), c={})
     assert c1["fails"] == ["engine-noslots: C1 != CN 1"], c1["fails"]
     assert not cj(eng=conc_arm("engine", "noslots", k4=req("ax")), c={})["ok"]  # != ref
     bad_ids = req()
@@ -1262,21 +1320,30 @@ def conc_self_test():
     both = [conc_arm("engine", "noslots"), conc_arm("legacy", "noslots")]  # missing from both (HIPF-672 S1)
     for a in both:
         del a["reqs"]["multiturn/4/1/0/1"]
-    assert cj(eng=both[0], leg=both[1], c=rr)["fails"] == ["engine-noslots: expected requests missing 1"]
+    absent = cj(eng=both[0], leg=both[1], c=rr)["fails"]
+    assert "engine-noslots: expected requests missing 1" in absent
+    assert "legacy-noslots: wrong measured request population" in absent
     for a in both:
         a["reqs"] = {k: x for k, x in a["reqs"].items() if k.split("/")[1] == "1"}  # no k=4 at all
-    assert cj(eng=both[0], leg=both[1], c=rr)["fails"] == ["engine-noslots: expected requests missing 3"]
+    missing_k = cj(eng=both[0], leg=both[1], c=rr)["fails"]
+    assert "engine-noslots: expected requests missing 3" in missing_k
+    assert "legacy-noslots: wrong measured rounds in multiturn/4, stateless/4" in missing_k
     # a refused follow-up reusing less than ref and C1 (same ids) still fails (Loki HIPF-672 N2)
     ref_ = conc_arm("engine", "noslots", mt4=req("cd", cached=3))
     ref_["refused"] = ["multiturn/4/1/0/1"]
     assert cj(eng=ref_, c=rr)["fails"] == ["engine-noslots: cached_tokens < ref 1",
                                            "engine-noslots: cached_tokens < C1 1"], cj(eng=ref_, c=rr)
-    assert cj(eng=ref_, c={"k": "1,4"})["ok"]  # without require_reuse the refusal exempts it
+    assert cj(eng=ref_, c={"k": "1,4"})["fails"] == cj(eng=ref_, c=rr)["fails"]
     # expected keys come from the route, not from what is present (Loki HIPF-688 N1, N2)
-    assert cj(c={**rr, "runs": 2})["fails"] == ["engine-noslots: expected requests missing 6"]  # round 2 absent
+    assert "engine-noslots: expected requests missing 6" in cj(c={**rr, "runs": 2})["fails"]
+    legacy = {"legacy-noslots": conc_arm("legacy", "noslots")}
+    cfg = {"k": "1,4", "runs": 2, "arms": [["legacy", "noslots"]], "args": ["--num-prompts", "1"]}
+    verdict = judge_conc(legacy, cfg, False)
+    assert not verdict["ok"] and "legacy-noslots: wrong measured rounds" in verdict["fails"][0], verdict
     for count in (["--num-prompts", "2"], ["--num-prompts=2"]):
-        assert cj(c={**rr, "args": count})["fails"] == [
-            "engine-noslots: expected requests missing 6"]  # conversation 1 absent at every k
+        failures = cj(c={**rr, "args": count})["fails"]
+        assert "legacy-noslots: wrong measured request population" in failures
+        assert "engine-noslots: expected requests missing 6" in failures
     assert cj(c={**rr, "args": []})["fails"] == ["require_reuse needs an explicit --num-prompts"]
     assert cj(c={**rr, "args": ["--", "--num-prompts=1"]})["fails"] == [
         "require_reuse needs an explicit --num-prompts"]
@@ -1317,7 +1384,7 @@ def conc_self_test():
     def spec_arm(loop, spec="gemma4_eagle", rounds=3, rejected=0):
         a = conc_arm(loop, "noslots")
         for x in a["reqs"].values():
-            x["done"].update(spec=spec, rounds=rounds)
+            x["done"].update(spec=spec, rounds=rounds, tau=2.0)
             if loop == "engine":  # engine positions continue the prompt (intended diff 6)
                 x["ids"] = [[t, p + x["done"].get("cached_tokens", 0)] for t, p in x["ids"]]
         for m in a["cells"].values():
@@ -1328,11 +1395,19 @@ def conc_self_test():
     assert sj(spec_arm("engine"))["ok"], sj(spec_arm("engine"))
     assert not sj(spec_arm("engine", spec=None))["ok"]
     assert not sj(spec_arm("engine", rounds=0))["ok"]
+    for bad_tau in (None, True, float("inf"), float("nan")):
+        invalid = spec_arm("engine")
+        key = "stateless/1/1/0/0"
+        invalid["reqs"][key]["done"]["tau"] = bad_tau
+        verdict = sj(invalid)
+        assert "engine-noslots: missing or invalid tau 1 (first stateless/1/1/0/0)" in verdict["fails"], verdict
+        assert "stateless/1" not in verdict["engine"]["engine-noslots"]["g_spec"], verdict
     # a noslots arm serializes by design; a serialized batch arm fails (HIPF-642)
     assert sj(spec_arm("engine", rejected=1))["ok"]
     batch = spec_arm("engine", rejected=1)
     batch["backend"] = "batch"
-    batch_grid = {"k": "1,4", "runs": 1, "arms": [["legacy", "noslots"], ["engine", "batch"]]}
+    batch_grid = {"k": "1,4", "runs": 1, "arms": [["legacy", "noslots"], ["engine", "batch"]],
+                  "args": ["--num-prompts", "1"]}
     batch_eagle = {**eagle, **batch_grid}
     ser = judge_conc({"legacy-noslots": spec_arm("legacy"), "engine-batch": batch}, batch_eagle, True)
     assert ser["fails"] == ["engine-batch: serialized ['multiturn/4', 'stateless/4']"], ser["fails"]
@@ -1369,7 +1444,8 @@ def conc_self_test():
     assert not s50(shift)["ok"]
     fb = spec_arm("engine")
     fb["reqs"]["stateless/1/1/0/0"]["done"]["fallback"] = [{"kind": "spec_to_ar"}]
-    assert not sj(fb)["ok"]
+    fallback = sj(fb)
+    assert not fallback["ok"] and "stateless/1" not in fallback["cells"]["engine-noslots"], fallback
     fb["reqs"]["stateless/1/1/0/0"]["done"]["fallback"] = [{"kind": "lane_to_resident"}]
     assert sj(fb)["ok"]  # windows still run on the resident state (Loki HIPF-690 N1)
     # serialized (HIPF-646 S1, HIPF-690 S1/S2): frac < 0.5, or a first-wave stream waits for
@@ -1393,6 +1469,14 @@ def conc_self_test():
     assert judge_conc({"legacy-noslots": spec_arm("legacy"), "engine-batch": wired}, batch_eagle, True)["ok"]
     wired["cells"]["stateless/4"]["serialized_samples"], wired["cells"]["stateless/4"]["overlap_rejected"] = 1, 0
     assert not judge_conc({"legacy-noslots": spec_arm("legacy"), "engine-batch": wired}, batch_eagle, True)["ok"]
+    del wired["cells"]["stateless/4"]["serialized_samples"]
+    old_arms = {"legacy-noslots": spec_arm("legacy"), "engine-batch": wired}
+    gated = judge_conc(old_arms, batch_eagle, True)
+    optional = judge_conc(old_arms, {**batch_eagle, "require_overlap": False}, True)
+    reason = "engine-batch: overlap unexercised in stateless/4"
+    assert reason in gated["fails"] and reason in gated["unexercised"], gated
+    assert optional["ok"] and reason in optional["unexercised"], optional
+    assert "stateless/4" in optional["cells"]["engine-batch"], optional
     assert not cj(eng=conc_arm("engine", "noslots", tau=2.9), leg=conc_arm("legacy", "noslots", tau=3.0), c={})["ok"]
     assert cj(eng=conc_arm("engine", "noslots", tau=2.98), leg=conc_arm("legacy", "noslots", tau=3.0), c={})["ok"]
     # done.tokens (HIPF-572): ids minus a terminal EOS ("b" = 98) passes; the old lane
@@ -1403,7 +1487,7 @@ def conc_self_test():
         return x
     arms = lambda n: {"legacy-noslots": conc_arm("legacy", "noslots"),
                       "engine-noslots": conc_arm("engine", "noslots", k4=counted(n))}
-    grid = {"k": "1,4", "runs": 1}
+    grid = {"k": "1,4", "runs": 1, "args": ["--num-prompts", "1"]}
     assert judge_conc(arms(1), grid, True, [98])["ok"]
     assert "engine-noslots: done.tokens 1" in judge_conc(arms(2), grid, True, [98])["fails"]
     assert "engine-noslots: done.tokens 1" in judge_conc(arms(1), grid, True)["fails"]
@@ -1434,7 +1518,8 @@ def conc_self_test():
             if loop == "engine" and key.split("/")[1] in ("2", "4"):
                 x["done"]["tau"] = tau4 if key.split("/")[1] == "4" else tau2
         return a
-    lt = {"lane_tau": {"bench": bench_params({"k": "1,4", "runs": 3}),
+    prompt_args = ["--num-prompts", "1"]
+    lt = {"lane_tau": {"bench": bench_params({"k": "1,4", "runs": 3, "args": prompt_args}),
                        "arms": {"engine-noslots": {"stateless/4": {"mean": 2.0}, "multiturn/4": {"mean": 2.0}}}}}
     lane = lambda eng, c=lt: cj(eng=eng, leg=runs3("legacy", 3.0), c={"runs": 3, **c})
     assert lane(runs3("engine", 1.71))["ok"]
@@ -1445,10 +1530,10 @@ def conc_self_test():
     assert lane(no_tau)["fails"] == ["engine-noslots: lane tau 1"]  # every lane request must report tau
     short = cj(eng=runs3("engine", 1.0, runs=2), leg=runs3("legacy", 3.0, runs=2), c={**lt, "runs": 2})
     assert short["ok"] and short["unexercised"] == ["engine-noslots: lane tau baseline bench params differ"], short
-    for diff in ({"args": ["--max-tokens", "64"]}, {"workloads": ["stateless"]}):
+    for diff in ({"args": [*prompt_args, "--max-tokens", "64"]}, {"workloads": ["stateless"]}):
         assert lane(runs3("engine", 1.0), {**lt, **diff})["unexercised"] == [
             "engine-noslots: lane tau baseline bench params differ"], diff
-    lt2 = {"k": "1,2,4", "lane_tau": {"bench": bench_params({"k": "1,2,4", "runs": 3}),
+    lt2 = {"k": "1,2,4", "lane_tau": {"bench": bench_params({"k": "1,2,4", "runs": 3, "args": prompt_args}),
            "arms": {"engine-noslots": {**lt["lane_tau"]["arms"]["engine-noslots"],
                                        "stateless/2": {"mean": 2.0}, "multiturn/2": {"mean": 2.0}}}}}
     k2 = lambda t: cj(eng=runs3("engine", 2.0, tau2=t), leg=runs3("legacy", 3.0, tau2=3.0), c={"runs": 3, **lt2})
@@ -1458,8 +1543,9 @@ def conc_self_test():
     assert one["ok"] and one["unexercised"] == ["engine-noslots: lane tau multiturn/4 not in the baseline"], one
     assert lane(runs3("engine", 1.0), {"lane_tau": {**lt["lane_tau"], "arms": {}}})["unexercised"] == [
         "engine-noslots: no lane tau baseline"]
-    assert lane(runs3("engine", 1.0), {**lt, "k": "4"})["unexercised"] == [
-        "engine-noslots: lane tau baseline bench params differ"]
+    no_c1 = lane(runs3("engine", 1.0), {**lt, "k": "4"})["unexercised"]
+    assert "engine-noslots: lane tau baseline bench params differ" in no_c1
+    assert sum("C1 parity unexercised" in why for why in no_c1) == 2, no_c1
     assert not lane(runs3("engine", 1.0), {})["fails"]  # no lane_tau: k>1 tau report-only
     assert not cj(eng=conc_arm("engine", "noslots", tau=None), leg=conc_arm("legacy", "noslots", tau=3.0), c={})["ok"]
     # k>1 tau is report-only: lanes accept fewer drafts per window than the singleton ref (HIPF-604/615)
@@ -1483,42 +1569,24 @@ def conc_self_test():
     assert lost["fails"] == ["engine-noslots: C1 != CN 1", "engine-noslots: cached_tokens < C1 1"], lost["fails"]
     odd = cj(eng=conc_arm("engine", "noslots", mt4=req("cd", cached=7)), leg=cold4, c={})
     assert odd["ok"] and odd["engine"]["engine-noslots"]["ref_reuse_unmatched"] == ["multiturn/4/1/0/1"]
-    # a lost record: the k=4 follow-up reuses less than at k=1 (the legacy ref reused 0 there),
-    # unless the engine logged that it refused the record
+    # An owner-only refusal cannot excuse a token or cache difference.
     shorter = conc_arm("engine", "noslots", mt4=req("cd", cached=3))
     lost_rec = cj(eng=shorter, leg=cold4, c={})
     assert lost_rec["fails"] == ["engine-noslots: cached_tokens < C1 1"], lost_rec["fails"]
     shorter["refused"] = ["multiturn/4/1/0/1"]
-    exempt = cj(eng=shorter, leg=cold4, c={})
-    assert exempt["ok"] and exempt["engine"]["engine-noslots"]["refused"] == ["multiturn/4/1/0/1"]
+    assert cj(eng=shorter, leg=cold4, c={})["fails"] == lost_rec["fails"]
     below_ref = conc_arm("engine", "noslots", cached=0)  # legacy-noslots reused 5 on every follow-up
     assert not cj(eng=below_ref, c={})["ok"]
     below_ref["refused"] = [k for k in below_ref["reqs"] if k.startswith("multiturn") and k.endswith("/1")]
-    assert not [f for f in cj(eng=below_ref, c={})["fails"] if "< ref" in f]  # refused: exempt vs ref too
-    # C1 != CN exemptions: a refused follow-up (cold), or an earlier turn that reused more than at k=1
+    assert any("< ref" in f for f in cj(eng=below_ref, c={})["fails"])
     cold_ref = conc_arm("engine", "noslots", mt4=req("zz", cached=0))
     cold_ref["refused"] = ["multiturn/4/1/0/1"]
     ex = cj(eng=cold_ref, leg=cold4, c={})
-    assert ex["ok"] and ex["engine"]["engine-noslots"]["c1_ne_cn_exempt"] == {"multiturn/4/1/0/1": "refused"}, ex
+    assert not ex["ok"] and not ex["engine"]["engine-noslots"]["c1_ne_cn_exempt"], ex
     shared = conc_arm("engine", "noslots", mt4=req("zz", cached=5))
     shared["reqs"]["multiturn/4/1/0/0"] = req(cached=3)  # turn 0 reused a shared prefix C1 ran cold
     sx = cj(eng=shared, leg=cold4, c={})["engine"]["engine-noslots"]
     assert sx["c1_ne_cn"] == [] and "multiturn/4/1/0/0 reused 3 > C1 0" in sx["c1_ne_cn_exempt"]["multiturn/4/1/0/1"]
-
-    # refusal tags: tag N = the N-th gen_start; the refused request is the record's next turn
-    ev = lambda t, rid, att=1, **kw: json.dumps({"type": t, "id": rid, "attempt_id": att, **kw})
-    bat = {"continuous_batch": {"executed": True}}
-    wire = [ev("gen_start", "bench-batch-1-W1-0"), ev("done", "bench-batch-1-W1-0", **bat),
-            ev("gen_start", "bench-batch-2-Q1-3"), ev("gen_start", "bench-batch-2-Q1-5"),  # tags 2, 3
-            ev("done", "bench-batch-2-Q1-3", **bat), ev("gen_start", "bench-batch-2-Q1-3", 2),
-            ev("done", "bench-batch-2-Q1-5", **bat), ev("done", "bench-batch-2-Q1-3", 2, **bat)]
-    log = ("[engine] lane record 2 not continued: lane record 2: the MTP head is at 7, the trunk at 9\n"
-           "[engine] lane record 3 not continued: x\n[engine] lane record 1 not continued: x\n"
-           "[engine] lane record 99 not continued: x\n")
-    order = bench_order(["multiturn"], [1, 4], 1)
-    assert refused_followups(wire, log, order) == (["multiturn/4/1/3/1"], [3, 99])
-    singleton = wire[:-1] + [ev("done", "bench-batch-2-Q1-3", 2, execution_mode="sequential")]
-    assert refused_followups(singleton, log, order) == ([], [2, 3, 1, 99])  # no tag order to trust
 
     batch_self_test()
 
@@ -1888,8 +1956,15 @@ TAP_FILTER = ('import json, os, sys\np = json.loads(os.environ.get("TAP_LOAD") o
               '    sys.stdout.write(line)\n    sys.stdout.flush()\n')
 # The daemon reads its input through a process substitution: as a pipeline stage, bash would wait
 # for the input tee, which waits for the client, so a daemon exit stayed hidden behind open stdout.
-TAP = ('#!/usr/bin/env bash\n"$TAP_DAEMON" "$@" < <(python3 -u -c "$TAP_FILTER" | tee -a "$TAP_OUT.in") '
-       '| tee -a "$TAP_OUT"\nexit "${PIPESTATUS[0]}"\n')
+TAP = ('#!/usr/bin/env bash\nif [[ $1 == --version ]]; then exec "$TAP_DAEMON" "$@"; fi\n'
+       ': "${TAP_INVOCATION:?missing bench invocation}"\n'
+       'seal() { local digest; digest=$(sha256sum < "$1") && '
+       'printf "%s %s\\n" "$TAP_INVOCATION" "${digest%% *}" > "$1.complete.tmp" '
+       '&& mv -- "$1.complete.tmp" "$1.complete"; }\n'
+       '"$TAP_DAEMON" "$@" < <(set -o pipefail; python3 -u -c "$TAP_FILTER" '
+       '| tee --output-error=warn-nopipe -a "$TAP_OUT.in" && seal "$TAP_OUT.in") '
+       '| (tee --output-error=warn-nopipe -a "$TAP_OUT" && seal "$TAP_OUT")\n'
+       'exit "${PIPESTATUS[0]}"\n')
 WORKLOADS = ("stateless", "multiturn")  # bench's order for `--workload both`
 
 
@@ -1900,79 +1975,151 @@ def bench_order(workloads, points, runs):
     return [(wl, k) for wl in workloads for _ in range(runs) for k in points]
 
 
-def wire_requests(lines, order):
-    """Measured requests from a tapped wire, keyed `workload/k/round/conv/turn`.
-    Bench ids are `bench-<backend>-<sample>-<nonce>-<conv>`, attempt = turn + 1."""
+def wire_generation_key(frame):
+    rid, attempt = frame.get("id"), frame.get("attempt_id")
+    if isinstance(rid, str) and rid and type(attempt) is int and 0 <= attempt < 1 << 64:
+        return rid, attempt
+    return None
+
+
+def sealed_tape(path, invocation):
+    complete = Path(f"{path}.complete")
+    deadline = time.monotonic() + 5
+    while not complete.exists():
+        if time.monotonic() >= deadline:
+            raise ValueError(f"{path.name}: capture did not complete")
+        time.sleep(0.01)
+    marker = complete.read_text().split()
+    if marker[:1] != [invocation]:
+        raise ValueError(f"{path.name}: EOF marker invocation differs from expected bench invocation")
+    data = path.read_bytes()
+    if marker[1:] != [hashlib.sha256(data).hexdigest()]:
+        raise ValueError(f"{path.name}: capture digest differs from EOF marker")
+    return data
+
+
+def parse_wire(cli, data):
+    """Decode LF frames with the exact parser from the bench binary."""
+    parsed = subprocess.run([cli, "__bench-parse-wire"], input=data, capture_output=True)
+    if parsed.returncode:
+        raise ValueError(f"CLI wire parser failed: {parsed.stderr.decode(errors='replace').strip()}")
+    return [json.loads(line) for line in parsed.stdout.splitlines()]
+
+
+def wire_submissions(frames):
+    submitted = set()
+    for frame in frames:
+        if isinstance(frame, dict) and frame.get("type") == "generate":
+            key = wire_generation_key(frame)
+            if key is None:
+                raise ValueError("generate submission has no valid attempt key")
+            if key in submitted:
+                raise ValueError(f"duplicate submission: {key}")
+            submitted.add(key)
+    return submitted
+
+
+def wire_events(lines, submitted, routed):
+    """Keep delivered events plus raw duplicate terminals after the first delivered terminal."""
+    terminals, succeeded = set(), set()
+    for lineno, e in enumerate(lines, 1):
+        generation = wire_generation_key(e) if isinstance(e, dict) else None
+        if generation not in submitted:
+            continue
+        rid, attempt = generation
+        typ = e.get("type")
+        terminal = typ in ("done", "error")
+        if generation in terminals:
+            if terminal:
+                yield e, generation, True
+            continue
+        if routed is not None:
+            if lineno not in routed:
+                continue
+        elif attempt != 1 and (rid, attempt - 1) not in succeeded:
+            # Historical tapes lack the pending-key sidecar.
+            continue
+        if terminal:
+            terminals.add(generation)
+            if typ == "done":
+                succeeded.add(generation)
+        yield e, generation, False
+
+
+def wire_row_key(generation, order):
+    rid, attempt = generation
+    sample, nonce, conv = rid.rsplit("-", 3)[-3:]
+    wl, k = order[int(sample) - 1]
+    return f"{wl}/{k}/{nonce[1:]}/{conv}/{attempt - 1}"
+
+
+def check_wire_submissions(submitted, order, backend):
+    """Validate the bench identity before two wire keys can alias the same receipt row."""
+    rounds, scheduled = {}, []
+    for cell in order:
+        rounds[cell] = rounds.get(cell, 0) + 1
+        scheduled.append(rounds[cell])
+    measured, warmups = set(), set()
+    pattern = re.compile(r"bench-(noslots|batch|slots)-([1-9][0-9]*)-([WQ])([1-9][0-9]*)-(0|[1-9][0-9]*)")
+    for generation in submitted:
+        rid, attempt = generation
+        match = pattern.fullmatch(rid)
+        if not match:
+            raise ValueError(f"invalid bench submission id: {rid}")
+        submitted_backend, sample, phase, rnd, _ = match.groups()
+        if submitted_backend != backend:
+            raise ValueError(f"submission backend differs from configured {backend}: {rid}")
+        n = int(sample)
+        if n > len(order) or int(rnd) != scheduled[n - 1] or attempt < 1:
+            raise ValueError(f"submission does not match the bench schedule: {generation}")
+        if phase == "W":
+            warmups.add(generation)
+        else:
+            key = wire_row_key(generation, order)
+            if key in measured:
+                raise ValueError(f"multiple submissions map to {key}")
+            measured.add(key)
+    return measured, warmups
+
+
+def wire_requests(lines, order, submitted, routed=None, warmups=()):
+    """Measured requests from a tapped wire, keyed `workload/k/round/conv/turn`."""
     live, out = {}, {}
-    for line in lines:
-        try:
-            e = json.loads(line)
-        except json.JSONDecodeError:
-            continue
-        rid = e.get("id")
-        if not isinstance(rid, str) or not rid.startswith("bench-"):
-            continue
-        sample, nonce, conv = rid.split("-")[-3:]
-        if not nonce.startswith("Q"):  # W = warmup
+    finished_warmups = set()
+    warmup_error = None
+    for e, generation, duplicate in wire_events(lines, submitted, routed):
+        rid, _ = generation
+        if not rid.rsplit("-", 2)[-2].startswith("Q"):  # W = warmup
+            if duplicate:
+                warmup_error = warmup_error or f"duplicate warmup terminal: {generation}"
+            elif generation in warmups and e.get("type") in ("done", "error"):
+                if e["type"] != "done" or e.get("finish_reason") not in NORMAL_FINISH:
+                    warmup_error = warmup_error or f"unsuccessful warmup terminal: {generation}"
+                else:
+                    finished_warmups.add(generation)
             continue
         t = e.get("type")
-        cur = live.setdefault(rid, ([], []))
         if t in ("token", "reasoning"):
-            cur[0].append([t[0], e.get("text", "")])
+            text = e.get("text")
+            live.setdefault(generation, ([], []))[0].append([t[0], text if isinstance(text, str) else ""])
         elif t == "committed":
-            cur[1].append([e.get("tok_id"), e.get("pos")])
+            live.setdefault(generation, ([], []))[1].append([e.get("tok_id"), e.get("pos")])
         elif t in ("done", "error"):
-            del live[rid]
-            wl, k = order[int(sample) - 1]
+            key = wire_row_key(generation, order)
+            if duplicate:
+                out[key]["duplicate_terminal"] = True
+                continue
             done = {x: v for x, v in e.items() if x not in ("type", "id", "attempt_id")}
-            out[f"{wl}/{k}/{nonce[1:]}/{conv}/{e.get('attempt_id', 1) - 1}"] = result(t, *cur, None, done)
+            out[key] = result(t, *live.pop(generation, ([], [])), None, done)
+    if warmup_error:
+        raise ConcReconciliationError(warmup_error, out)
+    if finished_warmups != set(warmups):
+        raise ConcReconciliationError("missing routed successful warmup terminals", out)
     return out
 
 
 REFUSAL = re.compile(r"\[engine\] lane record (\d+) not continued")
 RESIDENT_CANCEL = re.compile(r"\[engine\] request (\d+) cancelled on the resident state")
-
-
-def refused_followups(lines, log_text, order):
-    """Measured follow-ups whose lane record the engine logged as not continued
-    (`[engine] lane record <tag> not continued`). A tag is the engine's admission
-    number (engine/serve.rs `NEXT_TAG`, from 1, taken right before the request's
-    `gen_start`), so tag N is the N-th `gen_start` on the wire: the turn that left
-    the record. The refused request is the first later one with the same round
-    nonce and conversation and the next turn. Returns (keys as wire_requests,
-    unmapped tags); every tag is unmapped unless every `done` on the wire ran
-    batched, because a singleton request takes no tag."""
-    starts, all_batched = [], True
-    for line in lines:
-        if '"gen_start"' not in line and '"done"' not in line:
-            continue
-        try:
-            e = json.loads(line)
-        except json.JSONDecodeError:
-            continue
-        if e.get("type") == "gen_start":
-            starts.append((str(e.get("id")), e.get("attempt_id", 1)))
-        elif e.get("type") == "done":
-            all_batched = all_batched and bool((e.get("continuous_batch") or {}).get("executed"))
-    tags = [int(t) for t in REFUSAL.findall(log_text)]
-    if not all_batched:
-        return [], tags
-    keys, unmapped = set(), []
-    for tag in tags:
-        if not 0 < tag <= len(starts):
-            unmapped.append(tag)
-            continue
-        rid, att = starts[tag - 1]
-        nonce, conv = rid.split("-")[-2:]
-        if not nonce.startswith("Q"):  # a warmup's record: no measured follow-up
-            continue
-        nxt = next((r for r, a in starts[tag:] if r.split("-")[-2:] == [nonce, conv] and a == att + 1), None)
-        if nxt is None:
-            unmapped.append(tag)
-            continue
-        wl, k = order[int(nxt.split("-")[-3]) - 1]
-        keys.add(f"{wl}/{k}/{nonce[1:]}/{conv}/{att}")
-    return sorted(keys), unmapped
 
 
 def pctl(xs, p):
@@ -2046,21 +2193,26 @@ def bench_rc(rc, log, cells, c, loop, backend):
     return rc, None
 
 
-def conc_prompt_count(args):
+def conc_prompt_count(args, *, defaults=False):
+    # Match the CLI workload defaults, not the number of captured rows.
+    shape = "steady"
     args = iter(args)
     for arg in args:
         if arg == "--":
             break
         name, eq, value = arg.partition("=")
+        if name == "--bench-shape":
+            shape = value if eq else next(args, "")
         if name == "--num-prompts":
             value = value if eq else next(args, "")
             if not re.fullmatch(r"\+?[0-9]+", value):
                 raise ValueError
             n = int(value)
-            if n < 1:
+            if not 0 < n < 1 << 64:
                 raise ValueError
             return n
-    return None
+    if defaults:
+        return 48 if shape == "betterbench" else 64
 
 
 def conc_axes(c):
@@ -2083,6 +2235,202 @@ def conc_expected(c, keys, n):
     return out
 
 
+def pending_ordinals(lines, submitted, trace):
+    """Validate a single reader's ordered ordinals before looking at any receipt rows."""
+    routed = set()
+    previous = 0
+    for ordinal in trace:
+        n = int(ordinal)
+        if not previous < n <= len(lines):
+            raise ValueError("routing ordinals must increase within the raw tape")
+        frame = lines[n - 1]
+        if (not isinstance(frame, dict) or wire_generation_key(frame) not in submitted
+                or frame.get("type") not in ("gen_start", "token", "reasoning", "committed", "done", "error")):
+            raise ValueError(f"routing ordinal {n} does not name a submitted generation event")
+        routed.add(n)
+        previous = n
+    if not routed:
+        raise ValueError("missing pending routing records")
+    return routed
+
+
+def check_conc_report(report, backend):
+    """Validate the report fields used by capture, schedule, and metrics."""
+    def uint(value):
+        return type(value) is int and 0 <= value < 1 << 64
+
+    def time_value(value):
+        return type(value) in (int, float) and 0 <= value <= sys.float_info.max
+
+    if not isinstance(report, dict) or not isinstance(report.get("cells"), list):
+        raise ValueError("invalid CLI cells")
+    warmups = report.get("tap_warmup_keys")
+    if not isinstance(warmups, list) or any(
+        not isinstance(key, list) or len(key) != 2 or not isinstance(key[0], str) or not uint(key[1])
+        for key in warmups
+    ):
+        raise ValueError("invalid CLI warmup inventory")
+    for cell in report["cells"]:
+        if not isinstance(cell, dict) or cell.get("backend") != backend:
+            raise ValueError(f"CLI report backend differs from configured {backend}")
+        if (cell.get("workload") not in WORKLOADS or not uint(cell.get("k"))
+                or cell.get("status") not in ("ok", "FAIL (serialized)")
+                or not all(isinstance(cell.get(name), list) for name in ("samples", "rejected_samples"))):
+            raise ValueError("invalid CLI cell fields")
+        for sample in cell["samples"] + cell["rejected_samples"]:
+            if (not isinstance(sample, dict) or not all(uint(sample.get(key)) for key in ("round", "n", "n_ok"))
+                    or not isinstance(sample.get("text_md5"), str) or not isinstance(sample.get("streams"), list)
+                    or not isinstance(sample.get("overlap"), dict)):
+                raise ValueError("invalid CLI sample fields")
+            for name in ("frac_all_decoding", "decode_concurrency"):
+                overlap = sample["overlap"]
+                if name not in overlap or (overlap[name] is not None and not time_value(overlap[name])):
+                    raise ValueError(f"invalid CLI overlap field: {name}")
+            for stream in sample["streams"]:
+                if (not isinstance(stream, dict)
+                        or not all(uint(stream.get(key)) for key in ("conv", "turn", "tokens"))
+                        or type(stream.get("ok")) is not bool
+                        or not all(time_value(stream.get(key)) for key in ("t_send", "t_end"))
+                        or any(key not in stream or (stream[key] is not None and not time_value(stream[key]))
+                               for key in ("t_first", "t_dispatch"))):
+                    raise ValueError("invalid CLI stream fields")
+
+
+def reconcile_bench_requests(cells, reqs, order):
+    """Match each round's CLI streams against their routed terminals, including rejected samples."""
+    wire = {}
+    for key, row in reqs.items():
+        work, k, rnd, conv, turn = key.split("/")
+        wire.setdefault((work, int(k), int(rnd)), {})[int(conv), int(turn)] = row
+
+    def terminal_tokens(row):
+        if row["type"] == "done":
+            for name in ("tokens", "completion_tokens"):
+                n = row["done"].get(name)
+                if type(n) is int and 0 <= n < 1 << 64:
+                    if n:
+                        return n
+                    break
+        # The client falls back to counting token events for zero or absent
+        # counts, including errors received after a partial response.
+        return sum(kind == "t" for kind, _ in row["events"])
+
+    scheduled = {}
+    for cell in order:
+        scheduled[cell] = scheduled.get(cell, 0) + 1
+    seen = set()
+    for cell in cells:
+        cell_key = cell["workload"], cell["k"]
+        if cell_key in seen or cell_key not in scheduled:
+            raise ValueError(f"{cell_key}: duplicate or unscheduled CLI cell")
+        seen.add(cell_key)
+        samples = cell["samples"] + cell["rejected_samples"]
+        rounds = [s["round"] for s in samples]
+        if sorted(rounds) != list(range(1, scheduled[cell_key] + 1)):
+            raise ValueError(f"{cell_key}: CLI rounds differ from the bench schedule")
+        for sample in samples:
+            key = cell["workload"], cell["k"], sample["round"]
+            if key not in wire:
+                raise ValueError(f"{key}: CLI sample has no routed round")
+            rows = wire.pop(key)
+            streams = sample["streams"]
+            if (sample["n"] != len(streams)
+                    or sample["n_ok"] != sum(s["ok"] and s["tokens"] > 0 for s in streams)):
+                raise ValueError(f"{key}: inconsistent CLI success counts")
+            measured = [(conv, turn, row["type"] == "done", terminal_tokens(row))
+                        for (conv, turn), row in sorted(rows.items())]
+            reported = sorted((s["conv"], s["turn"], s["ok"], s["tokens"]) for s in streams)
+            text = "\0".join("".join(text for kind, text in row["events"] if kind == "t")
+                             for _, row in sorted(rows.items()))
+            if measured != reported or hashlib.md5(text.encode()).hexdigest() != sample["text_md5"]:
+                raise ValueError(f"{key}: routed keys, success flags, token counts or text differ from CLI")
+            for stream in streams:
+                row = rows[stream["conv"], stream["turn"]]
+                if (stream["t_first"] is not None) != any(kind == "t" for kind, _ in row["events"]):
+                    raise ValueError(f"{key}: CLI t_first differs from routed token presence")
+    if seen != scheduled.keys():
+        raise ValueError("CLI report is missing scheduled cells")
+    if wire:
+        raise ValueError("routed requests have no CLI sample")
+
+
+class ConcReconciliationError(ValueError):
+    """Keep parsed request rows when they cannot corroborate a CLI report."""
+
+    def __init__(self, message, reqs):
+        super().__init__(message)
+        self.reqs = reqs
+
+
+def conc_input_digest(frames):
+    # Follow-ups include generated text. Only initial requests identify the workload.
+    initial = sorted((f for f in frames if isinstance(f, dict) and f.get("type") == "generate"
+                      and wire_generation_key(f)[1] == 1), key=lambda f: f["id"])
+    setup = [f for f in frames if isinstance(f, dict) and f.get("type") in ("configure", "load")]
+    return json_digest([setup, initial])
+
+
+def json_digest(value):
+    return hashlib.sha256(json.dumps(value, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+
+
+def read_conc_capture(wire, order, report, log, cli, backend, invocation, provenance=None):
+    if not isinstance(report, dict) or report.get("tap_invocation") != invocation:
+        raise ValueError("CLI report invocation differs from expected bench invocation")
+    count = report.get("tap_num_prompts")
+    if type(count) is not int or not 0 < count < 1 << 64:
+        raise ValueError("invalid CLI planned prompt count")
+    check_conc_report(report, backend)
+    # Verify both retained byte sequences before replaying either.
+    output = sealed_tape(wire, invocation)
+    requests = sealed_tape(Path(f"{wire}.in"), invocation)
+    inputs = parse_wire(cli, requests)
+    submitted = wire_submissions(inputs)
+    lines = parse_wire(cli, output)
+    with Path(f"{wire}.pending").open() as trace:
+        ordinals = [int(n) for n in trace]
+    expected = report.get("tap_pending")
+    if not isinstance(expected, list) or any(type(n) is not int for n in expected) or ordinals != expected:
+        raise ValueError("routing sequence differs from the CLI report")
+    routed = pending_ordinals(lines, submitted, ordinals)
+    measured, warmups = check_wire_submissions(submitted, order, backend)
+    if len(report["tap_warmup_keys"]) != len(warmups) or warmups != {tuple(key) for key in report["tap_warmup_keys"]}:
+        raise ValueError("CLI warmup inventory differs from submitted warmups")
+    reqs = wire_requests(lines, order, submitted, routed, warmups)
+    try:
+        if reqs.keys() != measured:
+            raise ValueError("measured submissions differ from routed terminals")
+        reconcile_bench_requests(report["cells"], reqs, order)
+    except ValueError as err:
+        raise ConcReconciliationError(str(err), reqs) from err
+    if provenance is not None:
+        provenance["input_sha256"] = conc_input_digest(inputs)
+    # Owner tags cannot identify the requests that selected their records.
+    return reqs, [], [int(tag) for tag in REFUSAL.findall(log)]
+
+
+def canonical_slot(value, minimum, limit):
+    return (0 < len(value) <= 20 and value.isascii() and value.isdecimal()
+            and (value == "0" or value[0] != "0") and minimum <= int(value) < limit)
+
+
+def complete_conc_population(rows, cell, runs, count):
+    turns = 2 if cell.startswith("multiturn/") else 1
+    if len(rows) != count * runs * turns:
+        return False
+    # Unique canonical keys inside the scheduled bounds prove full coverage.
+    return all(canonical_slot(rnd, 1, runs + 1) and canonical_slot(conv, 0, count)
+               and canonical_slot(turn, 0, turns)
+               for _, rnd, conv, turn in (key.rsplit("/", 3) for key in rows))
+
+
+def conc_rows_by_cell(reqs):
+    rows = {}
+    for key, row in reqs.items():
+        rows.setdefault(key.rsplit("/", 3)[0], {})[key] = row
+    return rows
+
+
 def run_conc(args, route, out):
     """One `hipfire bench --concurrency` process per `conc.arms` entry, and per k where
     `conc_groups` says so."""
@@ -2096,16 +2444,24 @@ def run_conc(args, route, out):
     groups = conc_groups(route, points)
     for loop, backend in c.get("arms", CONC_ARMS):
         arm = {"loop": loop, "backend": backend, "rc": 0, "cmd": [], "host": None, "cells": {}, "reqs": {},
-               "refused": [], "refusals_unmapped": [], "bench_overlap_fail": []}
+               "refused": [], "refusals_unmapped": [], "bench_overlap_fail": [], "captures": []}
+        captured = {}
         for ks in groups:
             base = out / (f"{route['name']}.conc.{loop}-{backend}" + ("" if len(groups) == 1 else f".k{ks[0]}"))
+            invocation = os.urandom(16).hex()
+            Path(f"{base}.invocation").write_text(invocation + "\n")
             wire = Path(f"{base}.wire.jsonl")
             wire.write_text("")
             Path(f"{wire}.in").write_text("")
+            pending = Path(f"{wire}.pending")
+            pending.unlink(missing_ok=True)
+            for suffix in (".complete", ".in.complete"):
+                Path(f"{wire}{suffix}").unlink(missing_ok=True)
             env = {**arm_env(route, loop), "HIPFIRE_DAEMON_BIN": str(tap), "TAP_FILTER": TAP_FILTER,
                    "TAP_LOAD": json.dumps({k: os.path.expanduser(v) if isinstance(v, str) else v
                                            for k, v in c.get("load", {}).items()}),
-                   "TAP_DAEMON": os.path.realpath(args.daemon), "TAP_OUT": str(wire)}
+                   "TAP_DAEMON": os.path.realpath(args.daemon), "TAP_OUT": str(wire),
+                   "TAP_PENDING_OUT": str(pending), "TAP_INVOCATION": invocation}
             cmd = [args.hipfire, "bench", route["model"], "--concurrency", ",".join(map(str, ks)),
                    "--backend", backend, "--workload", workloads[0] if len(workloads) == 1 else "both",
                    "--runs", str(runs), "-j", *c.get("args", [])]
@@ -2115,44 +2471,176 @@ def run_conc(args, route, out):
             arm["host"] = arm["host"] or host_state()
             with open(f"{base}.json", "w") as fo, open(f"{base}.log", "w") as fe:
                 rc = subprocess.run(cmd, env=env, stdout=fo, stderr=fe).returncode
-            try:
-                cells = json.loads(Path(f"{base}.json").read_text())["cells"]
-            except (json.JSONDecodeError, KeyError):
-                cells = []
-            with wire.open() as f:
-                reqs = wire_requests(f, bench_order(workloads, ks, runs))
+            arm["cmd"].append(" ".join(cmd))
             log = Path(f"{base}.log").read_text(errors="replace")
-            with wire.open() as f:
-                refused, unmapped = refused_followups(f, log, bench_order(workloads, ks, runs))
+            provenance = {"invocation": invocation, "k": ks}
+            try:
+                report = json.loads(Path(f"{base}.json").read_text())
+                order = bench_order(workloads, ks, runs)
+                reqs, refused, unmapped = read_conc_capture(
+                    wire, order, report, log, args.hipfire, backend, invocation, provenance)
+                configured = conc_prompt_count(c.get("args", []), defaults=True)
+            except (OSError, ValueError, KeyError) as err:
+                if isinstance(err, ConcReconciliationError):
+                    arm["reqs"].update(err.reqs)
+                arm.setdefault("capture_errors", []).append(f"k={','.join(map(str, ks))}: {err}")
+                arm["rc"] = arm["rc"] or rc or 1
+                continue
+            arm["reqs"].update(reqs)
+            arm["refused"] += refused
+            arm["refusals_unmapped"] += unmapped
+            count = report["tap_num_prompts"]
+            if count != configured:
+                arm.setdefault("capture_errors", []).append(f"k={','.join(map(str, ks))}: wrong CLI planned prompt count")
+                arm["rc"] = arm["rc"] or rc or 1
+                continue
+            arm["num_prompts"] = count
+            provenance["env_sha256"] = json_digest({
+                key: value for key, value in env.items()
+                if key != "HIPFIRE_DAEMON_BIN" and key.startswith(("HIPFIRE_", "HSA_", "HIP_", "ROCR_", "ROCM_", "AMD_"))
+            })
+            arm["captures"].append(provenance)
+            cells = report["cells"]
             rc, overlap_err = bench_rc(rc, log, cells, c, loop, backend)
             if overlap_err:
                 arm["bench_overlap_fail"].append(overlap_err)
             arm["rc"] = arm["rc"] or rc
-            arm["cmd"].append(" ".join(cmd))
-            arm["cells"].update({f"{x['workload']}/{x['k']}": cell_metrics(x) for x in cells})
-            arm["reqs"].update(reqs)
-            arm["refused"] += refused
-            arm["refusals_unmapped"] += unmapped
+            rows = conc_rows_by_cell(reqs)
+            for x in cells:
+                cell = f"{x['workload']}/{x['k']}"
+                if complete_conc_population(rows.get(cell, {}), cell, runs, count):
+                    captured[cell] = x
+                else:
+                    arm.setdefault("capture_errors", []).append(f"{cell}: wrong measured request population")
+                    arm["rc"] = arm["rc"] or 1
+        if captured:
+            candidates = {cell: {"samples": 1, "serialized_samples": 0} for cell in captured}
+            for cell in measurement_cells({**arm, "cells": candidates}, c, arm["num_prompts"],
+                                          route.get("expect_engine", False)):
+                metrics = cell_metrics(captured[cell])
+                if metrics["samples"]:
+                    arm["cells"][cell] = metrics
+                else:
+                    arm.setdefault("empty_cells", []).append(cell)
         arm["cmd"] = " ; ".join(arm["cmd"])
         arms[f"{loop}-{backend}"] = arm
     return arms
 
 
+def incomplete_terminal(row):
+    return row["type"] != "done" or row["done"].get("finish_reason") not in NORMAL_FINISH
+
+
+def loop_stamp(done):
+    if "loop" not in done:
+        return None
+    value = done["loop"]
+    return value if isinstance(value, str) and value in ("legacy", "engine") else "invalid"
+
+
+def allowed_loop_stamps(arm, expect_engine):
+    if arm["loop"] == "legacy" or expect_engine:
+        return (arm["loop"],)
+    stamped = any(row["type"] == "done" and loop_stamp(row["done"]) in ("legacy", "engine")
+                  for row in arm["reqs"].values())
+    return ("legacy", "engine") if stamped else (None,)
+
+
+def valid_tau(value):
+    return type(value) in (int, float) and -sys.float_info.max <= value <= sys.float_info.max
+
+
+def spec_tau_required(c, arm):
+    if c.get("spec"):
+        return True
+    # The target can run AR for timing. The selector requires tau on the
+    # compared engine and reference arms, not on an AR-only target.
+    if arm["loop"] != "engine" and [arm["loop"], arm["backend"]] != c.get("ref", ["legacy", "noslots"]):
+        return False
+    args = iter(c.get("args", []))
+    for arg in args:
+        if arg == "--":
+            break
+        name, eq, value = arg.partition("=")
+        if name == "--spec":
+            return (value if eq else next(args, "")) not in ("", "off", "auto")
+    return False
+
+
+def missing_tau(row, required):
+    d = row["done"]
+    return (required or d.get("spec") or d.get("rounds") or "tau" in d) and not valid_tau(d.get("tau"))
+
+
+def receipt_prompt_count_matches(arm, expected):
+    return "num_prompts" not in arm or (type(arm["num_prompts"]) is int and arm["num_prompts"] == expected)
+
+
+def wrong_spec(row, expected):
+    if not expected:
+        return False
+    done = row["done"]
+    rounds = done.get("rounds")
+    fallback = done.get("fallback", [])
+    # lane_to_resident keeps the same speculator on the resident state (HIPF-690).
+    return (done.get("spec") != expected or type(rounds) is not int or rounds <= 0
+            or (fallback is not None and (not isinstance(fallback, list) or any(
+                not isinstance(f, dict) or f.get("kind") != "lane_to_resident" for f in fallback))))
+
+
+def overlap_evidence(metrics):
+    samples = metrics.get("serialized_samples")
+    return type(samples) is int and samples >= 0
+
+
+
+def measurement_cells(arm, c, count, expect_engine):
+    """Admit cells with timings, complete populations, valid stamps and required tau."""
+    if not receipt_prompt_count_matches(arm, count):
+        return {}
+    rows = conc_rows_by_cell(arm["reqs"])
+    points, workloads = conc_axes(c)
+    runs = c.get("runs", 3)
+    schedule = {f"{wl}/{k}" for wl in workloads for k in points}
+    rounds = {str(rnd) for rnd in range(1, runs + 1)}
+    allowed = allowed_loop_stamps(arm, expect_engine)
+    required = spec_tau_required(c, arm)
+    admitted = {}
+    for cell, m in arm["cells"].items():
+        batch = rows.get(cell, {})
+        if cell not in schedule or m["samples"] <= 0 or not batch:
+            continue
+        if {k.rsplit("/", 3)[1] for k in batch} != rounds:
+            continue
+        if count is not None and not complete_conc_population(batch, cell, runs, count):
+            continue
+        if any(incomplete_terminal(row) or row.get("duplicate_terminal")
+               or wrong_spec(row, c.get("spec")) or missing_tau(row, required)
+               for row in batch.values()):
+            continue
+        if any(loop_stamp(row["done"]) not in allowed for row in batch.values()):
+            continue
+        if (c.get("require_overlap") and arm["loop"] == "engine" and arm["backend"] == "batch"
+                and not cell.endswith("/1") and not overlap_evidence(m)):
+            continue
+        admitted[cell] = m
+    return admitted
+
+
 def judge_conc(arms, c, expect_engine, eos_ids=()):
-    """Every measured request needs `done` with a normal finish. Require an engine
-    arm when the route expects one. Legacy arms are reference rows (legacy fn-lanes
-    are not row-exact by default, HIPF-469). Pure: --self-test drives it with fakes.
+    """Every measured request needs one `done` with a normal finish. Require an engine
+    arm when the route expects one. Legacy arms must stamp `legacy` on each `done`.
+    Legacy fn-lanes are not row-exact by default (HIPF-469). Pure: --self-test drives it with fakes.
     Per engine arm:
     - `loop` stamps as in loop_checks
     - C1 == CN: each k>1 request's tokens and ids equal the same request at k=1, except
-      a known reuse difference (`c1_ne_cn_exempt`): the request's lane record was
-      refused, or an earlier turn of its conversation reused more at k>1 than at k=1
-      (a prefix shared across conversations, Loki HIPF-597 N1); a cold prefill is not
-      token-exact with a reused prefix
+      an earlier turn of its conversation reused more at k>1 than at k=1
+      (`c1_ne_cn_exempt`, Loki HIPF-597 N1); a cold prefill is not token-exact
+      with a reused prefix
     - G-tok: tokens and ids equal the `ref` arm's (default legacy-noslots)
     - cache: each multi-turn follow-up reuses at least the ref arm's `cached_tokens`,
-      and at k>1 at least the same request at k=1 (C1), unless the engine logged
-      that it refused to continue its lane record (`refused`, refused_followups)
+      and at k>1 at least the same request at k=1 (C1). The daemon logs only a
+      refused record's owner, so no refusal tag exempts a request.
     - G-spec: mean tau per k=1 cell >= ref - 2 %. k>1 cells are not judged against
       ref: lane tau measures the lane window policy, which differs between engine
       lanes and legacy fn-lanes (HIPF-615)
@@ -2168,6 +2656,8 @@ def judge_conc(arms, c, expect_engine, eos_ids=()):
     ref = arms.get("-".join(c.get("ref", ["legacy", "noslots"])))
     target = arms.get("-".join(c["target"])) if c.get("target") else None
     fails, unexercised, report = [], [], {}
+    fails.extend(f"{tag}: capture: {error}" for tag, arm in arms.items()
+                 for error in arm.get("capture_errors", []))
     strict = c.get("require_reuse")
     n = None
     try:
@@ -2177,6 +2667,8 @@ def judge_conc(arms, c, expect_engine, eos_ids=()):
     else:
         if strict and n is None:
             fails.append("require_reuse needs an explicit --num-prompts")
+        else:
+            n = n or conc_prompt_count(c.get("args", []), defaults=True)
     if ref is None or (c.get("target") and target is None):
         fails.append("ref or target arm missing")
     points, workloads = conc_axes(c)
@@ -2188,59 +2680,91 @@ def judge_conc(arms, c, expect_engine, eos_ids=()):
     if c.get("require_overlap") and not any(a["loop"] == "engine" and a["backend"] == "batch"
                                             for a in arms.values()):
         unexercised.append("require_overlap: no engine batch arm")
+    runs = c.get("runs", 3)
     for tag, a in arms.items():
         if a["rc"] != 0 or not a["cells"] or not a["reqs"]:
             fails.append(f"{tag}: bench rc {a['rc']}, {len(a['cells'])} cells, {len(a['reqs'])} requests")
+        if not receipt_prompt_count_matches(a, n):
+            fails.append(f"{tag}: receipt prompt count differs from the bench schedule")
         missing_cells = sorted(want_cells - a["cells"].keys())
         if missing_cells:
             fails.append(f"{tag}: missing cells {', '.join(missing_cells)}")
-        empty_cells = sorted(cell for cell in want_cells & a["cells"].keys() if not a["cells"][cell]["samples"])
+        empty_cells = sorted(want_cells & (set(a.get("empty_cells", [])) |
+                             {cell for cell, m in a["cells"].items() if not m["samples"]}))
         if empty_cells:
             fails.append(f"{tag}: cells without samples {', '.join(empty_cells)}")
-        incomplete = sorted(k for k, x in a["reqs"].items()
-                            if x["type"] != "done" or x["done"].get("finish_reason") not in NORMAL_FINISH)
+        rows = conc_rows_by_cell(a["reqs"])
+        scheduled_rounds = {str(rnd) for rnd in range(1, runs + 1)}
+        bad_rounds = sorted(cell for cell in want_cells & a["cells"].keys()
+                            if {key.rsplit("/", 3)[1] for key in rows.get(cell, {})} != scheduled_rounds)
+        if bad_rounds:
+            fails.append(f"{tag}: wrong measured rounds in {', '.join(bad_rounds)}")
+        if n is not None and (rows.keys() - want_cells or any(
+            not complete_conc_population(rows.get(cell, {}), cell, runs, n)
+            for cell in want_cells & (rows.keys() | a["cells"].keys())
+        )):
+            fails.append(f"{tag}: wrong measured request population")
+        incomplete = sorted(k for k, x in a["reqs"].items() if incomplete_terminal(x))
         if incomplete:
             fails.append(f"{tag}: incomplete requests {len(incomplete)} (first {incomplete[0]})")
-        # `spec`: every request of every arm ran that speculator with at least one window;
-        # an AR fallback is not a spec row (HIPF-633)
-        # lane_to_resident keeps running windows on the resident state: not a fallback off spec (HIPF-690 N1)
-        off_spec = lambda d: [f for f in d.get("fallback") or [] if f.get("kind") != "lane_to_resident"]
-        not_spec = sorted(k for k, x in a["reqs"].items() if c.get("spec") and (
-            x["done"].get("spec") != c["spec"] or not x["done"].get("rounds") or off_spec(x["done"])))
+        duplicates = sorted(k for k, x in a["reqs"].items() if x.get("duplicate_terminal"))
+        if duplicates:
+            fails.append(f"{tag}: duplicate terminals {len(duplicates)} (first {duplicates[0]})")
+        if a["loop"] == "legacy":
+            wrong_loop = sorted(k for k, x in a["reqs"].items()
+                                if x["type"] == "done" and loop_stamp(x["done"]) != "legacy")
+            if wrong_loop:
+                fails.append(f"{tag}: wrong loop stamp {len(wrong_loop)} (first {wrong_loop[0]})")
+        not_spec = sorted(k for k, x in a["reqs"].items() if wrong_spec(x, c.get("spec")))
         if not_spec:
             fails.append(f"{tag}: not {c['spec']} {len(not_spec)} (first {not_spec[0]})")
+        required = spec_tau_required(c, a)
+        bad_tau = sorted(k for k, x in a["reqs"].items() if not incomplete_terminal(x) and missing_tau(x, required))
+        if bad_tau:
+            fails.append(f"{tag}: missing or invalid tau {len(bad_tau)} (first {bad_tau[0]})")
     same = lambda x, y: x is not None and y is not None and (x["events"], x["ids"]) == (y["events"], y["ids"])
     cached = lambda x: (x or {"done": {}})["done"].get("cached_tokens") or 0
     at = lambda key, k: "/".join([key.split("/")[0], str(k), *key.split("/")[2:]])
-    c1_ne_cn = lambda reqs: sorted(k for k, x in reqs.items()
-                                   if k.split("/")[1] != "1" and not same(x, reqs.get(at(k, 1))))
+    def c1_ne_cn(reqs, cells):
+        return sorted(k for k, x in reqs.items() if k.split("/")[1] != "1"
+                      and at(k, 1).rsplit("/", 3)[0] in cells and not same(x, reqs.get(at(k, 1))))
+
+    measured = {tag: measurement_cells(a, c, n, expect_engine) for tag, a in arms.items()}
+    eligible = lambda rs, cells: {k: v for k, v in rs.items() if k.rsplit("/", 3)[0] in cells}
+    ref_cells = measured.get("-".join(c.get("ref", ["legacy", "noslots"])), {})
+    raw_ref = (ref or {}).get("reqs", {})
+    rr = eligible(raw_ref, ref_cells)
     # every arm's C1 != CN count; legacy rows are reference only (a legacy multi-turn
     # follow-up that loses its prefix at k>1 prefills cold, which is not token-exact
     # with the reused prefix, HIPF-472)
-    reference = {tag: len(c1_ne_cn(a["reqs"])) for tag, a in arms.items() if a["loop"] != "engine"}
+    reference = {tag: len(c1_ne_cn(eligible(a["reqs"], measured[tag]), measured[tag]))
+                 for tag, a in arms.items() if a["loop"] != "engine"}
     for tag, a in arms.items():
         if a["loop"] != "engine":
             continue
-        reqs, rr = a["reqs"], (ref or {}).get("reqs", {})
+        cells = measured[tag]
+        if any(k > 1 for k in points):
+            for wl in workloads:
+                if f"{wl}/1" not in cells:
+                    unexercised.append(f"{tag}: C1 parity unexercised for {wl}: no validated k=1 cell")
+        raw = a["reqs"]
+        reqs = eligible(raw, cells)
         ks = sorted({x.split("/")[1] for x in rr}, key=int)
         r = report[tag] = {}
-        r["errors"] = sorted(k for k, x in reqs.items() if x["type"] != "done")
+        r["errors"] = sorted(k for k, x in raw.items() if x["type"] != "done")
         r["miscounted"] = miscounted(reqs, eos_ids)
-        loops = [x["done"].get("loop") for x in reqs.values() if x["type"] == "done"]
+        loops = [loop_stamp(x["done"]) for x in raw.values() if x["type"] == "done"]
         r["loop"] = {str(v): loops.count(v) for v in set(loops)}
-        loop_bad = (any(v not in (None, "legacy", "engine") for v in loops)
-                    or (None in loops and any(v is not None for v in loops))
-                    or (expect_engine and any(v != "engine" for v in loops)))
-        # `require_reuse` (a route whose follow-ups share a long prefix with their own first
-        # turn, HIPF-632): refusals and earlier-turn reuse are reported, never exempt
-        refused = set() if strict else set(a.get("refused", []))
+        allowed = allowed_loop_stamps(a, expect_engine)
+        loop_bad = any(v not in allowed for v in loops)
+        # Strict reuse reports earlier-turn reuse but grants no exemption.
         r["c1_ne_cn"], r["c1_ne_cn_exempt"] = [], {}
-        for k in c1_ne_cn(reqs):
+        for k in c1_ne_cn(reqs, cells):
             wl, kk, rnd, conv, turn = k.split("/")
             earlier = [f"{wl}/{kk}/{rnd}/{conv}/{t}" for t in range(int(turn))]
-            why = ("refused" if k in refused else
-                   next((f"{e} reused {cached(reqs.get(e))} > C1 {cached(reqs.get(at(e, 1)))}" for e in earlier
-                         if cached(reqs.get(e)) > cached(reqs.get(at(e, 1)))), None))
+            why = next(
+                (f"{e} reused {cached(reqs.get(e))} > C1 {cached(reqs.get(at(e, 1)))}" for e in earlier
+                 if cached(reqs.get(e)) > cached(reqs.get(at(e, 1)))), None)
             if why and not strict:
                 r["c1_ne_cn_exempt"][k] = why
             else:
@@ -2265,51 +2789,61 @@ def judge_conc(arms, c, expect_engine, eos_ids=()):
         tok_eq = ((lambda x, y: x["events"] == y["events"] and x["ids"] == [
                       [t, p + cached(y) + (y["done"].get("prefill_tokens") or 0)] for t, p in y["ids"]])
                   if c.get("spec") == "gemma4_eagle" and (ref or {}).get("loop") == "legacy" else same)
-        r["ne_ref"] = sorted(k for k, x in reqs.items() if k not in rr or (refs[k] and not tok_eq(x, refs[k])))
+        r["ne_ref"] = sorted(k for k, x in reqs.items()
+                             if (k not in rr and k.rsplit("/", 3)[0] in ref_cells)
+                             or (refs[k] and not tok_eq(x, refs[k])))
         r["ref_reuse_unmatched"] = sorted(k for k in reqs if k in rr and refs[k] is None)
         if r["ref_reuse_unmatched"]:
             unexercised.append(f"{tag}: {len(r['ref_reuse_unmatched'])} requests reused a prefix length no ref "
                                f"request did (tokens not compared)")
         follow = [k for k in reqs if k.startswith("multiturn/") and not k.endswith("/0")]
-        r["cache_below_ref"] = sorted(k for k in follow if k not in refused and cached(reqs[k]) < cached(rr.get(k)))
+        paired = [k for k in follow if k in rr]
+        r["cache_below_ref"] = sorted(k for k in paired if cached(reqs[k]) < cached(rr[k]))
         # vs C1: legacy-noslots reuses nothing at k>1, so only C1 sees a lost record (Loki HIPF-586 S3)
-        r["cache_below_c1"] = sorted(k for k in follow if k.split("/")[1] != "1" and k not in refused
-                                     and cached(reqs[k]) < cached(reqs.get(at(k, 1))))
-        r["refused"] = sorted(k for k in follow if k in set(a.get("refused", [])))
+        r["cache_below_c1"] = sorted(k for k in follow if k.split("/")[1] != "1"
+                                     and at(k, 1) in reqs and cached(reqs[k]) < cached(reqs[at(k, 1)]))
+        r["refused"] = []
         r["refusals_unmapped"] = a.get("refusals_unmapped", [])
-        r["cache_hits"] = [sum(cached(reqs[k]) > 0 for k in follow), sum(cached(rr.get(k)) > 0 for k in follow),
-                           len(follow)]
+        r["cache_hits"] = ([sum(cached(reqs[k]) > 0 for k in paired), sum(cached(rr[k]) > 0 for k in paired),
+                            len(paired)] if paired else None)
         # strict: every follow-up of this arm and of ref reuses, both arms have the same requests,
         # and every first turn starts cold (a warm first turn hides a lost own record, Loki HIPF-639)
         r["reused_none"] = sorted({f"{t}:{k}" for t, rs in ((tag, reqs), ("ref", rr)) for k in rs
                                    if k.startswith("multiturn/") and not k.endswith("/0") and not cached(rs[k])})
         r["warm_first"] = sorted({f"{t}:{k}" for t, rs in ((tag, reqs), ("ref", rr)) for k in rs
                                   if k.startswith("multiturn/") and k.endswith("/0") and cached(rs[k])})
-        r["key_mismatch"] = sorted(set(reqs) ^ set(rr))
+        r["key_mismatch"] = sorted(set(raw) ^ set(raw_ref))
         # Every request the route asks for, on the engine, ref and target arms.
         # A request missing from every arm passes key_mismatch (Loki HIPF-672 S1, HIPF-688 N1).
         want = set()
         # A rejected count can be too large to enumerate. Keep the bench failure instead.
         if not (a["rc"] or (ref and ref["rc"])) and (n is not None or not strict):
-            want = conc_expected(c, set(reqs) | set(rr), n)
-        missing = (want - reqs.keys()) | (want - rr.keys())
+            want = conc_expected(c, set(raw) | set(raw_ref), n)
+        missing = (want - raw.keys()) | (want - raw_ref.keys())
         if target is not None:
             missing |= want - target["reqs"].keys()
         r["key_missing"] = sorted(missing)
-        if strict and not follow:
-            fails.append(f"{tag}: require_reuse without multi-turn follow-ups")
-        elif follow and not r["cache_hits"][0] and not strict:
+        if strict and not paired:
+            fails.append(f"{tag}: require_reuse without paired multi-turn follow-ups")
+        elif paired and not r["cache_hits"][0] and not strict:
             unexercised.append(f"{tag}: no multi-turn follow-up reused a prefix")
         # `require_overlap`: a k>1 cell of a batch arm with a serialized sample (`serialized`)
         # fails; the bench reports such a cell `ok` on a serialized_by_design backend
         # (HIPF-633). A noslots arm runs one request at a time by design (HIPF-642).
-        r["serialized"] = sorted(cell for cell, m in a["cells"].items() if int(cell.split("/")[1]) > 1
-                                 and (m["serialized_samples"] or not m.get("samples")))
+        missing_overlap = sorted(cell for cell, m in a["cells"].items()
+                                 if int(cell.split("/")[1]) > 1 and not overlap_evidence(m))
+        if missing_overlap:
+            reason = f"{tag}: overlap unexercised in {', '.join(missing_overlap)}"
+            unexercised.append(reason)
+            if c.get("require_overlap") and a["backend"] == "batch":
+                fails.append(reason)
+        r["serialized"] = sorted(cell for cell, m in cells.items() if int(cell.split("/")[1]) > 1
+                                 and overlap_evidence(m) and m["serialized_samples"])
         if c.get("require_overlap") and a["backend"] == "batch" and r["serialized"]:
             fails.append(f"{tag}: serialized {r['serialized']}")
         r["max_active_lanes"] = {cell: max((x["done"].get("continuous_batch", {}).get("max_active_lanes") or 0
                                             for k, x in reqs.items() if k.startswith(cell + "/")), default=None)
-                                 for cell in a["cells"]}
+                                 for cell in cells}
         r["g_spec"], r["target"] = {}, {}
         r["tau"], r["lane_tau"] = {}, {}
         lt = c.get("lane_tau")
@@ -2320,31 +2854,36 @@ def judge_conc(arms, c, expect_engine, eos_ids=()):
             unexercised.append(f"{tag}: lane tau baseline bench params differ")
             base = None
         mean = lambda t: round(statistics.mean(t), 4) if t else None
-        for cell, m in a["cells"].items():
-            taus = [[x["done"]["tau"] for k, x in rs.items() if k.startswith(cell + "/") and "tau" in x["done"]]
-                    for rs in (reqs, rr)]
+        for cell, m in cells.items():
+            rows, ref_rows = ({k: x for k, x in rs.items() if k.startswith(cell + "/")} for rs in (reqs, rr))
+            tau, ref_tau = ({k: x["done"]["tau"] for k, x in rs.items() if valid_tau(x["done"].get("tau"))}
+                            for rs in (rows, ref_rows))
+            taus = list(tau.values()), list(ref_tau.values())
             if base is not None and int(cell.split("/")[1]) > 1:
-                keys = [k for k in reqs if k.startswith(cell + "/")]
+                complete = tau.keys() == rows.keys()
                 if cell not in base:
                     unexercised.append(f"{tag}: lane tau {cell} not in the baseline")
                 else:
                     # 15 %: clean runs-3 cell means spread up to 3.4 % sd between receipts
                     # (multiturn/2), ~4.2 % sd against a 2-receipt baseline (HIPF-604)
                     r["lane_tau"][cell] = {
-                        "mean": mean(taus[0]), "baseline": base[cell]["mean"], "n": [len(taus[0]), len(keys)],
-                        "pass": bool(taus[0]) and len(taus[0]) == len(keys)
-                        and statistics.mean(taus[0]) >= 0.85 * base[cell]["mean"]}
-            if taus[1]:
-                ok_ = (len(taus[0]) == len(taus[1])
-                       # 2 %: a clean multiturn/1 cell spreads ~2 % per bench run (HIPF-619 S1)
-                       and statistics.mean(taus[0]) >= 0.98 * statistics.mean(taus[1]))
+                        "mean": mean(taus[0]) if complete else None, "baseline": base[cell]["mean"],
+                        "n": [len(tau), len(rows)],
+                        "pass": complete and statistics.mean(taus[0]) >= 0.85 * base[cell]["mean"]}
+            if ref_rows and (tau or ref_tau) and cell.split("/")[1] == "1" and not (
+                tau.keys() == ref_tau.keys() == rows.keys() == ref_rows.keys()
+            ):
+                fails.append(f"{tag}: G-spec incomplete paired tau coverage in {cell}")
+            if ref_tau and tau.keys() == ref_tau.keys() == rows.keys() == ref_rows.keys():
+                # 2 %: a clean multiturn/1 cell spreads ~2 % per bench run (HIPF-619 S1)
+                ok_ = statistics.mean(taus[0]) >= 0.98 * statistics.mean(taus[1])
                 r["tau"][cell] = {"engine_mean": mean(taus[0]), "ref_mean": mean(taus[1]),
                                   "n": [len(taus[0]), len(taus[1])], "pass": ok_}
                 if cell.split("/")[1] == "1":
                     r["g_spec"][cell] = ok_
-            t = (target or {}).get("cells", {}).get(cell)
-            if target and int(cell.split("/")[1]) > 1:
-                r["target"][cell] = bool(t) and all(m[x] is not None and t[x] is not None for x in (
+            t = measured.get("-".join(c.get("target") or ()), {}).get(cell)
+            if t is not None and int(cell.split("/")[1]) > 1:
+                r["target"][cell] = all(m[x] is not None and t[x] is not None for x in (
                     "out_tok_s", "ttft_p50_ms", "ttft_p99_ms")) and (
                     m["out_tok_s"] >= t["out_tok_s"] * (1 - tok_tol)
                     and m["ttft_p50_ms"] <= t["ttft_p50_ms"] * (1 + tol)
@@ -2364,7 +2903,7 @@ def judge_conc(arms, c, expect_engine, eos_ids=()):
             if bad:
                 fails.append(f"{tag}: {name}" + (f" {len(bad)}" if isinstance(bad, list) else ""))
     return {"ok": not fails, "fails": fails, "unexercised": unexercised, "engine": report,
-            "reference_c1_ne_cn": reference, "cells": {tag: a["cells"] for tag, a in arms.items()}}
+            "reference_c1_ne_cn": reference, "cells": measured}
 
 
 def bench_params(c):
@@ -2373,34 +2912,110 @@ def bench_params(c):
     return {x: c.get(x) for x in ("k", "runs", "workloads", "args")}
 
 
+def baseline_capture_identity(arms, route):
+    expected = conc_groups(route, conc_axes(route["conc"])[0])
+    matching, invocations = {}, set()
+    if all("captures" not in a for a in arms.values()):
+        return None, invocations
+    for tag, a in arms.items():
+        captures = a.get("captures")
+        if not isinstance(captures, list) or not all(isinstance(cap, dict) for cap in captures):
+            raise ValueError(f"{tag}: missing capture provenance")
+        if [cap.get("k") for cap in captures] != expected:
+            raise ValueError(f"{tag}: capture provenance does not match the bench schedule")
+        matching[tag] = []
+        for cap in captures:
+            invocation, inputs, env = (cap.get(key) for key in ("invocation", "input_sha256", "env_sha256"))
+            if not all(isinstance(value, str) and re.fullmatch(rf"[0-9a-f]{{{width}}}", value)
+                       for value, width in ((invocation, 32), (inputs, 64), (env, 64))):
+                raise ValueError(f"{tag}: invalid capture provenance")
+            if invocation in invocations:
+                raise ValueError(f"{tag}: duplicate capture invocation")
+            invocations.add(invocation)
+            matching[tag].append((inputs, env))
+    return matching, invocations
+
+
+def historical_variable_workload(c):
+    args = c.get("args", [])
+    for i, arg in enumerate(args):
+        if arg == "--":
+            break
+        if arg == "--bench-shape=betterbench" or arg == "--bench-shape" and args[i + 1:i + 2] == ["betterbench"]:
+            return True
+    return False
+
+
 def lane_tau_baseline(out, source, receipts):
     """Write the k>1 lane tau baseline (`conc.lane_tau`, HIPF-604) from conc receipts
     of one accepted build: per engine arm and k>1 cell, the mean tau over every
     request of every run, with the receipts' provenance."""
-    taus, src, bench = {}, [], set()
-    for p in receipts:
-        x = json.loads(Path(p).read_text())
-        if x["route"]["conc"].get("runs", 3) < 3:
+    taus, src = {}, []
+    seen_paths, seen_bytes, seen_captures = set(), set(), set()
+    identity = None
+    for path in receipts:
+        p = Path(path).resolve()
+        data = p.read_bytes()
+        digest = hashlib.sha256(data).hexdigest()
+        if p in seen_paths or digest in seen_bytes:
+            raise SystemExit(f"{path}: duplicate baseline receipt")
+        seen_paths.add(p)
+        seen_bytes.add(digest)
+        x = json.loads(data)
+        arms = x["conc"]["arms"]
+        if any(a.get("capture_errors") for a in arms.values()):
+            raise SystemExit(f"{p}: lane tau baseline rejects capture errors")
+        c = x["route"]["conc"]
+        if c.get("runs", 3) < 3:
             raise SystemExit(f"{p}: lane tau baseline needs runs >= 3")
-        bench.add(json.dumps(bench_params(x["route"]["conc"])))
-        src.append({"receipt": os.path.realpath(p), "daemon_md5": x["daemon"]["md5"],
-                    "hipfire_md5": x["hipfire"]["md5"], "fixture_sha256": x["fixture_sha256"],
-                    "harness_sha256": x["harness"]["sha256"], "verdict": x["verdict"]})
-        for tag, a in x["conc"]["arms"].items():
+        if x["verdict"] not in ("pass", "pass-partial"):
+            raise SystemExit(f"{p}: lane tau baseline needs a passing receipt")
+        route = x["route"]
+        current = judge_conc(arms, c, route.get("expect_engine", False), route.get("eos_ids", ()))
+        if not current["ok"]:
+            raise SystemExit(f"{p}: lane tau baseline rejects current verdict: {'; '.join(current['fails'])}")
+        try:
+            captures, invocations = baseline_capture_identity(arms, route)
+        except ValueError as err:
+            raise SystemExit(f"{p}: {err}") from err
+        if invocations & seen_captures:
+            raise SystemExit(f"{p}: duplicate capture invocation")
+        seen_captures.update(invocations)
+        provenance = {"daemon_md5": x["daemon"]["md5"], "hipfire_md5": x["hipfire"]["md5"],
+                      "fixture_sha256": x["fixture_sha256"], "harness_sha256": x["harness"]["sha256"]}
+        if any(not isinstance(value, str) or not re.fullmatch(
+            r"[0-9a-f]{32}" if name.endswith("_md5") else r"[0-9a-f]{64}", value
+        ) for name, value in provenance.items()):
+            raise SystemExit(f"{p}: invalid baseline build or fixture digest")
+        route_settings = {key: value for key, value in route.items() if key not in ("name", "model")}
+        key = (provenance, route_settings, captures)
+        if identity is not None and key != identity:
+            raise SystemExit(f"{p}: baseline receipts differ in workload, execution settings or build identity")
+        identity = key
+        # A standalone historical steady receipt has a fixed corpus pinned by its CLI.
+        if captures is None and historical_variable_workload(c):
+            raise SystemExit(f"{p}: baseline requires captured workload and execution identity")
+        contributes = False
+        for tag, a in arms.items():
+            cells = current["cells"][tag]
             for key, q in a["reqs"].items() if a["loop"] == "engine" else ():
                 wl, k, run = key.split("/")[:3]
-                if int(k) > 1:
-                    if "tau" not in q["done"]:
-                        raise SystemExit(f"{p}: {tag} {key} reports no tau")
+                if int(k) > 1 and f"{wl}/{k}" in cells:
+                    contributes = True
+                    if not valid_tau(q["done"].get("tau")):
+                        raise SystemExit(f"{p}: {tag} {key} has missing or invalid tau")
                     taus.setdefault(tag, {}).setdefault(f"{wl}/{k}", {}).setdefault((p, run), []).append(
                         q["done"]["tau"])
-    if len(bench) != 1 or len({(s["daemon_md5"], s["fixture_sha256"]) for s in src}) != 1:
-        raise SystemExit("lane tau baseline: receipts differ in bench params, daemon or fixture")
+        if not contributes:
+            raise SystemExit(f"{p}: lane tau baseline: no validated engine cells at k>1")
+        src.append({"receipt": str(p), **provenance, "verdict": x["verdict"], "capture_identity": captures})
+    if not src or (len(src) > 1 and identity[2] is None):
+        raise SystemExit("baseline requires captured workload and execution identity")
     arms = {tag: {cell: {"mean": round(statistics.mean(t for v in rs.values() for t in v), 4),
                          "n": sum(map(len, rs.values())), "runs": len(rs),
                          "run_means": [round(statistics.mean(v), 4) for v in rs.values()]}
                   for cell, rs in sorted(cells.items())} for tag, cells in taus.items()}
-    Path(out).write_text(json.dumps({"source": source, "bench": json.loads(bench.pop()), "receipts": src,
+    Path(out).write_text(json.dumps({"source": source, "bench": bench_params(c), "receipts": src,
                                      "arms": arms}, indent=1) + "\n")
 
 

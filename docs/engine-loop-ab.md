@@ -261,18 +261,52 @@ still hold it after its bench returned.
   Gemma4, which has no batched route: legacy-noslots). Omitted, no
   throughput/TTFT gate.
 - Each configured arm must contain every workload/k cell. Each cell needs at
-  least one measured sample. Each engine, `ref`, and `target` arm must include
-  the requested keys. Without `--num-prompts`, the judge uses the conversations
-  observed on the engine and `ref` arms.
-  Each measured request on every arm must end with `done` and a `stop`,
-  `length`, or `tool_calls` finish reason. An `expect_engine` route needs
-  at least one engine arm.
+  least one measured sample. Every group must include its full planned
+  population of conversations and turns, including the default prompt count.
+  Each measured attempt on every arm must have one terminal: `done` with a
+  `stop`, `length`, or `tool_calls` finish reason. A second terminal fails the
+  gate; the receipt keeps the first. The first terminal must match an exact
+  submitted `generate` key and the client's pending-key routing decision.
+  The `.wire.jsonl.pending` sidecar lists the output line numbers routed to
+  pending requests. The raw output still exposes late duplicate terminals.
+  The harness writes a new `.invocation` ID for each bench process. Before
+  replay, match it against the CLI report and both `.complete` EOF markers.
+  Then verify each tape's SHA-256 against its marker.
+  The matching CLI parses both tapes with the live client parser, including
+  terminal frames that arrived after release. An offline read error stops
+  replay and invalidates the entire capture. The judge verifies the sidecar's
+  ordered ordinals against the CLI report. It requires one cell per scheduled
+  workload and concurrency, every scheduled round, and a one-to-one match
+  between measured submissions, routed terminals, and CLI streams. It checks
+  the success flags, token counts, token text digest, and whether `t_first`
+  agrees with routed token presence, even for rejected samples. The configured
+  backend must match all report cells and submitted IDs. Each submitted
+  warmup needs one routed successful `done`; any duplicate warmup terminal
+  fails capture. The parser retains the first warmup error and scans the
+  rest of a trusted tape for diagnostic rows. It publishes no metrics from
+  that group. After reconciliation, an incomplete population rejects only
+  its cell; valid sibling cells still count.
+  The population uses the configured count or the CLI shape default (steady: 64;
+  BetterBench: 48), not the number of captured rows. Each configured arm
+  needs the full set of canonical request keys. Keep rejected rows for diagnosis.
+  Historical tapes without this evidence cannot certify a live gate.
+  The traced reader flushes terminal markers before delivery. This can affect
+  benchmark timing; CPU protocol controls do not establish its GPU overhead.
+  Every legacy `done` must stamp `loop: "legacy"`. An `expect_engine` route
+  needs an engine arm with `loop: "engine"`. Other engine arms accept either
+  known stamp, or omit the field throughout the arm. Explicit null is invalid.
 - `lane_tau`: a stored engine baseline for the k>1 lane tau gate, as a path
   relative to the route file. Omitted, k>1 tau is report-only. Write it from
   the `--conc` receipts (`runs` ≥ 3) of the accepted build:
-  `engine_loop_ab.py --lane-tau-baseline OUT SOURCE_SHA RECEIPT...`. The file
-  records the source SHA, daemon and CLI md5, fixture sha256, the bench
-  params and, per engine arm and k>1 cell, the mean, n and per-run means. The
+  `engine_loop_ab.py --lane-tau-baseline OUT SOURCE_SHA RECEIPT...`.
+  Each receipt needs a passing stored verdict, a passing current concurrency
+  verdict, and validated engine measurements at k>1. A capture error rejects
+  the receipt before the file is written. Pooled receipts must match the
+  resolved inputs, execution settings, fixture and build digests. The inputs
+  include first-turn requests, configuration and load parameters. The harness
+  hashes the runtime environment settings and rejects repeated captures.
+  A historical steady receipt without capture identity can export alone.
+  The file records source digests, bench parameters, means and counts.
   Qwen4 MTP route and its baseline are in `benchmarks/engine-loop-ab/`.
 - `require_reuse`: the cache cell is strict. Every multi-turn follow-up on the
   engine arm and on `ref` must reuse a prefix, every first turn must start cold
@@ -294,6 +328,8 @@ still hold it after its bench returned.
   runs one bench (and daemon) per k on such a route, as on a `chat_system`
   route, and judges the merged arms. Add `require_overlap` to keep a
   serialized engine k>1 cell failing.
+  An older receipt without overlap data marks overlap unexercised. A batch
+  arm with a required overlap gate must supply that evidence.
 - `load`: params merged into every `load` request the bench sends, by the wire
   tap (the requests on `<wire>.in` show them; a leading `~` in a string value
   is expanded). For a load knob the bench lacks, e.g. the Gemma 4 EAGLE
@@ -304,6 +340,7 @@ still hold it after its bench returned.
 - `spec`: the `done.spec` every request of every arm must report, with at least
   one window (`rounds` > 0) and no `done.fallback` other than
   `lane_to_resident` (that one keeps running windows on the resident state).
+  A cell that fails this check supplies no measurements.
   An AR fallback fails the run instead of counting as a spec row (e.g.
   `"gemma4_eagle"`, HIPF-633). With `"gemma4_eagle"` and a legacy `ref`, G-tok
   checks the intended diff 6 exactly: engine position = legacy position + the
@@ -348,11 +385,10 @@ rows; legacy fn-lanes are not row-exact by default):
   with a reused prefix (Qwen4 AR mq4-xts, halo: 75 of 96 follow-ups at k=2/4
   differ from k=1, every stateless request and first turn is equal, HIPF-472).
   An engine that keeps each conversation's prefix passes it. Exempt
-  (`c1_ne_cn_exempt`, with the reason): a follow-up whose lane record the
-  engine refused (`refused`, see cache), and a request with an earlier turn
-  of its conversation that reused more at k>1 than at k=1. The second case is
-  a prefix that two conversations share, reused at k>1 while k=1 ran it cold
-  (Loki HIPF-597 N1).
+  (`c1_ne_cn_exempt`, with the reason): an earlier turn of the same
+  conversation reused a shared prefix at k>1 that k=1 ran cold (Loki HIPF-597 N1).
+  Both cells must be valid; a failure in another cell does not affect the exemption.
+  Without a validated k=1 cell, C1 parity is unexercised for that workload.
 - **G-tok:** tokens and ids equal the `ref` arm's request with the same
   `cached_tokens`, at the same k first, else at another k. A request whose
   reuse no `ref` request matched is listed (`ref_reuse_unmatched`) and marks
@@ -360,18 +396,17 @@ rows; legacy fn-lanes are not row-exact by default):
 - **cache:** every multi-turn follow-up reuses at least the `ref` arm's
   `cached_tokens`, and at k>1 at least the same request at k=1
   (`cache_below_c1`; legacy-noslots reuses nothing at k>1, so only C1 sees a
-  lost lane record, Loki HIPF-586 S3). A follow-up exempt from both checks is
-  one whose lane record the engine logged as `[engine] lane record <tag> not
-  continued` (`refused`). The harness maps a tag to its request through the
-  wire: tag N is the N-th `gen_start` (the engine takes the tag right before
-  it), and the refused request is the next turn of that conversation. The
-  mapping needs every request on the wire batched (a singleton request takes
-  no tag); otherwise the tags are listed as `refusals_unmapped` and exempt
-  nothing. No follow-up with a prefix hit on the engine marks the run
-  `pass-partial` (fails it with `require_reuse`)
+  lost lane record, Loki HIPF-586 S3). A daemon refusal log names the record
+  owner, not the consumer. Its tag is `refusals_unmapped` and exempts nothing.
+  `cache_hits` counts paired follow-ups from cells that both arms validated.
+  It is `null` when there is no such measurement. Zero engine hits on measured
+  follow-ups marks the run `pass-partial` (fails it with `require_reuse`).
 - **G-spec:** mean tau per k=1 cell at least the `ref` cell's − 2 % (a
-  clean multiturn/1 cell spreads ~2 % per bench run, HIPF-619; use `runs` ≥ 3). k>1
-  cells are report-only (`tau` in the receipt: both means, n, pass): at k>1
+  clean multiturn/1 cell spreads ~2 % per bench run, HIPF-619; use `runs` ≥ 3).
+  Both cells must be valid and report tau for the same complete request-key population.
+  Every required speculative request needs finite numeric tau. AR-only requests
+  do not need tau.
+  Cells at k>1 are report-only (`tau` in the receipt: both means, n, pass). At k>1,
   tau measures the lane window policy, and engine lanes and legacy fn-lanes
   split tokens between windows and AR rows differently (−9 to −13 % on
   Qwen4 MTP, HIPF-615), while the singleton `ref` is no lane reference at
@@ -393,7 +428,8 @@ rows; legacy fn-lanes are not row-exact by default):
 - **target** (k>1): output tok/s at least the target's − `tok_tol_pct`
   (default `tol_pct`), TTFT p50 and p99 at most the target's + `tol_pct`. Set
   `tok_tol_pct` to the measured same-binary spread on a route whose lanes add
-  no batched compute (Gemma 4 EAGLE: 10 %, HIPF-642)
+  no batched compute (Gemma 4 EAGLE: 10 %, HIPF-642).
+  Both arms must have validated the cell to publish a target comparison.
 
 An arm whose bench exits non-zero or yields no cells fails the run. A
 `noslots` engine arm holds requests client-side, so it cannot overlap them.
@@ -484,10 +520,9 @@ On the legacy singleton path, they must omit `continuous_batch`.
 This check is separate from `conc.require_overlap`. Neither occupancy nor `executed`
 measures the number of rows in one forward pass.
 
-The notes also list the requests whose lane record the engine logged as not
-continued (`refused`, tag N = the N-th `gen_start` on the daemon's stdout), so
-a reuse failure caused by a known refusal (e.g. a retired MTP lane) is
-attributable. Such a failure still fails the gate.
+The notes list the owners of records that the engine did not continue
+(`refused`, tag N = the N-th `gen_start` on the daemon's stdout).
+A refusal log does not identify the consumer or exempt a failure.
 
 Unexercised (`pass-partial`): an abort that did not land, P1, D4 or C0 after
 decode events, D1, D2 or C1 past half its budget, C1 before eight token or
