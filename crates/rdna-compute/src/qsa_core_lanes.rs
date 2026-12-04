@@ -981,9 +981,11 @@ mod tests {
     }
 
     /// The lane route is only admitted where the per-lane attention is the
-    /// per-head kernel: gfx1201 fp8 is, for every row count and policy input.
+    /// per-head kernel: gfx1201 fp8 is for every row count and policy input
+    /// except eight query heads per KV head, which take the FP8 split-K route
+    /// (`admit` then declines, the lanes run as per-lane launches).
     #[test]
-    fn gfx1201_fp8_attention_policy_is_per_head() {
+    fn gfx1201_fp8_attention_policy_is_per_head_except_group_eight() {
         let flags = std::sync::Arc::new(crate::feature_flags::FeatureFlags::for_test("gfx1201"));
         let caps = crate::arch_caps::ArchCaps::new("gfx1201", flags);
         for eager in [true, false] {
@@ -995,9 +997,25 @@ mod tests {
                     24,
                     2,
                     2051,
+                    2051,
                     eager,
                 ),
                 QsaDecodeAttentionPolicy::PerHead
+            );
+            assert_eq!(
+                super::super::qsa_decode_attention_policy_with(
+                    &caps,
+                    QsaKvFormat::Fp8,
+                    256,
+                    16,
+                    2,
+                    2051,
+                    2051,
+                    eager,
+                ),
+                QsaDecodeAttentionPolicy::SplitKFp8 {
+                    splits: super::super::QSA_DECODE_SPLITK_FP8_SPLITS
+                }
             );
         }
     }

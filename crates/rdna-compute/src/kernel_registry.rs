@@ -2507,13 +2507,16 @@ pub fn entries(arch: &str, extra_flags: &str) -> Result<Vec<KernelEntry>, Regist
                 "qsa_pooled_f32_low_nonzero_count"
             ]
         );
-        // Exact-gfx1151 Qwen4 QSA split-K decode (KLD-gated; tensor_ops.rs qsa_decode_splitk_launch).
+        // Qwen4 QSA split-K decode: F32 K/V on exact gfx1151 (KLD-gated; tensor_ops.rs qsa_decode_splitk_launch)
+        // and fp8 K/V, eight query heads per KV head, on exact gfx1201 (tensor_ops.rs qsa_decode_splitk_fp8_launch_run).
         add!(
             "qsa_decode_splitk",
             kernels::QSA_DECODE_SPLITK_SRC,
             [
                 "qsa_decode_splitk_partial_f32",
-                "qsa_decode_splitk_combine_f32"
+                "qsa_decode_splitk_partial_fp8",
+                "qsa_decode_splitk_combine_f32",
+                "qsa_decode_splitk_combine_lds_f32"
             ]
         );
         add!(

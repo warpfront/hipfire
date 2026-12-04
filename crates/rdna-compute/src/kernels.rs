@@ -7904,9 +7904,10 @@ pub const QWEN4_GEMV_BF16_XF32_ALLROWS_SRC: &str =
 /// `qsa_pooled_f32_low_nonzero_count`.
 pub const QSA_POOLED_BF16_MIRROR_SRC: &str =
     include_str!("../../../kernels/src/qsa_pooled_bf16_mirror.hip");
-/// Module `qsa_decode_splitk` (exact gfx1151; F32 K/V, head_dim 256, 1..8 rows, eager
-/// only): split-K QSA decode attention, `qsa_decode_splitk_partial_f32` plus
-/// `qsa_decode_splitk_combine_f32`. KLD-gated, not bit-exact.
+/// Module `qsa_decode_splitk` (F32 K/V on exact gfx1151, head_dim 256, 1..8 rows, eager
+/// only: `qsa_decode_splitk_partial_f32`; fp8 K/V with eight query heads per KV head on
+/// exact gfx1201, recorded or eager: `qsa_decode_splitk_partial_fp8`): split-K QSA decode
+/// attention, each partial plus `qsa_decode_splitk_combine_f32`. KLD-gated, not bit-exact.
 pub const QSA_DECODE_SPLITK_SRC: &str = include_str!("../../../kernels/src/qsa_decode_splitk.hip");
 /// Module `qsa_decode_splitkv_q8` (exact gfx1151 and gfx1100; q8 K/V, 24 query heads over 2 KV heads,
 /// head_dim 256, 1..=`few_row_limit` rows, eager only): split-KV QSA decode

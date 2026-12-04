@@ -1526,7 +1526,7 @@ pub const DECISIONS: &[Decision] = &[
     Decision {
         id: "qwen4-qsa-core-lanes",
         predicates: &[IsRecording, CaptureMode],
-        condition: "qsa_core_lanes_min (qsa_core_lanes.rs): 2..=QSA_CORE_LANES_MAX consecutive QSA Core steps (fp8 K/V, BF16 index keys, 1..=8 rows per lane, fused LDS-resident select below QSA_BF16_SPLIT_MIN_BLOCKS, per-head attention), HIPFIRE_QWEN4_QSA_LANES (exact gfx1201, default on, 0 kills) and `!is_recording() && !capture_mode`",
+        condition: "qsa_core_lanes_min (qsa_core_lanes.rs): 2..=QSA_CORE_LANES_MAX consecutive QSA Core steps (fp8 K/V, BF16 index keys, 1..=8 rows per lane, fused LDS-resident select below QSA_BF16_SPLIT_MIN_BLOCKS, per-head attention: a shape whose attention policy is the fp8 split-K route, eight query heads per KV head, is refused and runs per lane), HIPFIRE_QWEN4_QSA_LANES (exact gfx1201, default on, 0 kills) and `!is_recording() && !capture_mode`",
         effect: KernelSelection,
         switches: "eager lane step: qsa_lanes (indexed_attention_decode_prologue_fp8_lanes, indexed_attention_pool_rope_bf16_lanes, indexed_attention_select_bf16_lanes, indexed_attention_attention_fp8_lanes), one launch per kernel for every lane; with one row per lane, qsa_lanes_fuse (indexed_attention_core_fused_fp8_lanes = prologue + pool + select, indexed_attention_attention_rot_fp8_lanes = attention + the out-projection's mq_rotate_x) instead of those four and the rotation; recorded or captured: the per-lane incumbent launches",
         kernels: &["indexed_attention_decode_prologue_fp8", "indexed_attention_pool_rope_bf16", "indexed_attention_select_bf16_batched", "indexed_attention_attention_fp8_batched"],
