@@ -2476,7 +2476,7 @@ mod tests {
     }
 
     #[test]
-    fn execution_and_rollback_failure_allows_same_key_retry_but_stops_driver() {
+    fn execution_and_rollback_failure_allows_same_key_retry_and_requires_restart() {
         retry_after_failed_execution(Err("reset failed".into()));
     }
 
