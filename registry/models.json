@@ -2109,6 +2109,56 @@
       "recommended_settings": {
         "temperature": 1.0
       }
+    },
+    "inkling2:mini-mq3-xts": {
+      "repo": "Raufaser/Inkling-2-Mini-hipfire-MQ4",
+      "file": "inkling2-mini-mq3-xts.hfq",
+      "size_gb": 11.16,
+      "min_vram_gb": 16,
+      "desc": "Inkling-2-Mini (arch 24) MQ3 rung, dense-split XT shape: symmetric qt44 dense attention through the fast A8 path, qt49 FWHT-rotated symmetric experts (MQ3G256V2; mid-code zero, AWQ sidecars, F16 routers). The only MQ3 tier: the uniform whole-qt49 file measured strictly worse (WT2 KLD 0.1187 vs 0.0737, paired 24/24) with no speed to trade back, so no `-bases` file exists. gfx1100: prefill 3686 / decode 68.9 tok/s (5302-token prompt, spec off). Fast path needs `HIPFIRE_INKLING2_QT49_GROUPED=1` on exact gfx1100; without it the load refuses by name. Text-only; single-stream greedy, speculation off. Requires a branch build from PR #1258 (unmerged); stock releases refuse this file at load cert.",
+      "recommended_settings": {
+        "temperature": 1.0
+      }
+    },
+    "inkling2:mini-mq5-xts": {
+      "repo": "Raufaser/Inkling-2-Mini-hipfire-MQ4",
+      "file": "inkling2-mini-mq5-xts.hfq",
+      "size_gb": 17.73,
+      "min_vram_gb": 24,
+      "desc": "Inkling-2-Mini (arch 24) MQ5 rung, dense-split XT shape: symmetric qt44 dense attention through the fast A8 path, qt48 FWHT-rotated symmetric experts (MQ5G256V2; mid-code zero, AWQ sidecars, F16 routers). The fast MQ5 tier (WT2 KLD 0.0207); the uniform `-bases` twin (0.0112) is the quality pick. gfx1100: prefill 3588 / decode 65.0 tok/s (5302-token prompt, spec off). Fast path needs `HIPFIRE_INKLING2_QT48_GROUPED=1` on exact gfx1100; without it the load refuses by name. Text-only; single-stream greedy, speculation off. Requires a branch build from PR #1258 (unmerged); stock releases refuse this file at load cert.",
+      "recommended_settings": {
+        "temperature": 1.0
+      }
+    },
+    "inkling2:mini-mq5-bases": {
+      "repo": "Raufaser/Inkling-2-Mini-hipfire-MQ4",
+      "file": "inkling2-mini-mq5-bases.hfq",
+      "size_gb": 17.81,
+      "min_vram_gb": 24,
+      "desc": "Inkling-2-Mini (arch 24) MQ5 rung, uniform shape: full qt48 FWHT-rotated symmetric body (MQ5G256V2; mid-code zero, AWQ sidecars) on F16 dense with the same fast experts as `-xts`. The quality MQ5 tier (WT2 KLD 0.0112, bests MQ4 at 0.0291); the `-xts` twin (0.0207) prefills faster. gfx1100: prefill 3311 / decode 63.0 tok/s at top-up measurement grade (5302-token prompt, spec off). Fast path needs `HIPFIRE_INKLING2_QT48_GROUPED=1` on exact gfx1100; without it the load refuses by name. Text-only; single-stream greedy, speculation off. Requires a branch build from PR #1258 (unmerged); stock releases refuse this file at load cert.",
+      "recommended_settings": {
+        "temperature": 1.0
+      }
+    },
+    "inkling2:mini-mq6-xts": {
+      "repo": "Raufaser/Inkling-2-Mini-hipfire-MQ4",
+      "file": "inkling2-mini-mq6-xts.hfq",
+      "size_gb": 21.02,
+      "min_vram_gb": 24,
+      "desc": "Inkling-2-Mini (arch 24) MQ6 rung, dense-split XT shape: symmetric qt44 dense attention through the fast A8 path, qt47 FWHT-rotated symmetric experts (MQ6G256V2; mid-code zero, AWQ sidecars, F16 routers). The fast MQ6 tier (WT2 KLD 0.0176, paired vs mq5-xts delta -0.00308, 24/24); the uniform `-bases` twin (0.0050) is the quality pick. gfx1100 ABBA vs mq4-base: prefill 3610 / decode 60.4 tok/s (5302-token prompt, spec off). Fast path needs `HIPFIRE_INKLING2_QT47_GROUPED=1` on exact gfx1100; without it the load refuses by name. Text-only; single-stream greedy, speculation off. Requires a branch build from PR #1258 (unmerged); stock releases refuse this file at load cert.",
+      "recommended_settings": {
+        "temperature": 1.0
+      }
+    },
+    "inkling2:mini-mq6-bases": {
+      "repo": "Raufaser/Inkling-2-Mini-hipfire-MQ4",
+      "file": "inkling2-mini-mq6-bases.hfq",
+      "size_gb": 21.18,
+      "min_vram_gb": 24,
+      "desc": "Inkling-2-Mini (arch 24) MQ6 rung, uniform shape: full qt47 FWHT-rotated symmetric body (MQ6G256V2; mid-code zero, AWQ sidecars) on F16 dense with the same fast experts as `-xts`. The best quality in the ladder (WT2 KLD 0.0050, paired vs `-xts` delta -0.01265, 24/24); the `-xts` twin prefills faster. gfx1100: prefill 3463 / decode 60.2 tok/s at top-up measurement grade (5302-token prompt, spec off). Fast path needs `HIPFIRE_INKLING2_QT47_GROUPED=1` on exact gfx1100; without it the load refuses by name. Text-only; single-stream greedy, speculation off. Requires a branch build from PR #1258 (unmerged); stock releases refuse this file at load cert.",
+      "recommended_settings": {
+        "temperature": 1.0
+      }
     }
   },
   "aliases": {

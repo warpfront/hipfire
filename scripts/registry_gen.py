@@ -390,6 +390,12 @@ def quant_for(file: str) -> str | None:
     m = re.search(r"\.(mq\d)(?:-(?:xts?(?:-\d+|-symtrunk)?|pro))?$", file)
     if m and m.group(1) in KNOWN_QUANTS:
         return m.group(1)
+    # Inkling-2-Mini rung files name the rung in the stem
+    # (`inkling2-mini-mq3-xts.hfq` → mq3); without this the generic `.hfq`
+    # extension fallback below would file them as "hfq".
+    m = re.search(r"-mq([356])[-.]", file)
+    if m and f"mq{m.group(1)}" in KNOWN_QUANTS:
+        return f"mq{m.group(1)}"
     ext = file.rsplit(".", 1)[-1]
     if ext in KNOWN_QUANTS:
         return ext

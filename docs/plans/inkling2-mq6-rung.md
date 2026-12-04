@@ -1,29 +1,60 @@
 # Inkling2-mini MQ6 rung (qt47 experts + dense-qt44) — follow-on brief
 
- parked follow-up to the MQ3/MQ5 dense-split work
- (`docs/plans/inkling2-mq35-prefill-parity.md`). Do not start until the
- dense-split files are built, pinned, and bench-validated: this rung reuses
- that entire mechanism (per-tensor widths, `dense_qt` certify/route/census
- pattern, `--dense-qt44` recipe shape).
+COMPLETED on the rebased tree (`mq-pr-rebase`, beta tip `02fb0ab2d`):
+the dense-split `-xts` and uniform `-bases` files are minted, KLD-pinned,
+bench-validated, and coherent. Ship verdict: BOTH (xts fast, bases quality),
+mirroring the MQ5 lineup. Parked-follow-up parent:
+`docs/plans/inkling2-mq35-prefill-parity.md`.
 
 ## 0. What it is
 
-**Status 2026-12-03, evening: quantizer side (Item 1 + Item 2) and loader
-certify/admit (Item 4 minus the grouped-core dispatch it gates on) implemented
-in the pre-rebase tree, uncommitted, all tests green
-(`cargo test -p hipfire-arch-inkling2 --lib`: 120 passed;
-`cargo test -p hipfire-quantize --bin hipfire-quantize` inkling2 subset: 32
-passed, incl. new `mq6g256v2_symmetric_*`, `inkling2_mq6_recipe_selection`,
-`inkling2_mq6_dense44_split_census`, and loader-side `mq6_*` certify/admit/
-refusal tests; full quantize bin suite shows only the 11 pre-existing
-environmental Temp-fsync failures). NOT started: the grouped W6A8 expert core
-+ M1 twin (Item 3), any file mint, KLD. No file can serve yet, by design:
-admission stays refused and prefill/dispatch have no qt47 grouped path — a
-qt47 load certifies, then fails closed to scalar or refuses by name. Do not
-mint files until Item 3 lands and the KLD pin passes.
-**Residual:** end-to-end load of a real qt47 file is untested (no file exists
-yet, deliberately); scalar-fallback fail-closed behavior is verified by unit
-tests + by construction (every dispatch arm is dtype-gated, same as qt48/qt49).
+**Status 2026-12-04, COMPLETED on the rebased tree** (`mq-pr-rebase` @ beta
+tip `02fb0ab2d`, reshaped to the PR idiom). All five work items below are
+done: symmetric MQ6 encoder + recipe + census (Items 1–2), the grouped W6A8
+expert core + M1 twin with oracle + receipts (Item 3), loader certify/admit +
+dispatch + routes (Item 4), and validation (Item 5). Unlike the D5/D6 rungs,
+the qt47 path survived the rebase intact — no loader hunks were dropped
+(the D5 qt48 gap `3af65c764` and D6 body gap `24955fd58` are the MQ3/MQ5
+analogues; the qt47 arms were already whole). `cargo test
+-p hipfire-arch-inkling2 --lib`: 253 passed (incl. the mq6 cert/admit suites).
+
+Minted artifacts (base tier throughout; keeper rule refuses lifted xt heads
+at write, as for D5/D6):
+`inkling2-mini-mq6-xts.hfq` (21,015,480,320 B; dense qt44 + qt47 experts,
+fast) and `inkling2-mini-mq6-bases.hfq` (21,176,502,272 B; uniform qt47,
+quality). Both serve the grouped fast experts; `-xts` routes dense A8,
+`-bases` runs F16 dense (same shape as mq5-base, no new kernels).
+
+KLD (WT2 24x2048, prefill route, fresh HOME+kcache, same binary+toolchain;
+paired same-binary CIs): uniform 0.004981 (NLL 1.8816 / PPL 6.5642 /
+top1 0.9691, route dense=F16 experts=F16 plain fallback) vs `-xts` 0.017627
+(Δ −0.012646, paired-t CI [−0.01340,−0.01189], t=−34.7, 24/24 base-lower);
+`-xts` vs mq5-xts Δ −0.00308, CI [−0.00360,−0.00256], 24/24 lower. Full
+ladder: mq6-bases 0.004981 < mq5-bases 0.0112 < mq6-xts 0.017627 <
+mq5-xts 0.0207 < MQ4 0.0291 < mq3-xts 0.0737 < mq3-base 0.1187. Uniform beats
+EVERY ladder rung, incl. mq5-base. code24 has no usable ruler (v1 teacher
+files carry uninitialized logit blocks with valid tokens); WT2-only pins
+stand until a teacher re-run from source with a recorpus.
+
+Served A/B (gfx1100, 5302-token prompt md5 `874d4343…`, spec off,
+max-seq 8192): strict ABBA (8 fresh loads `M6 M4 M4 M6 M6 M4 M4 M6`,
+binaries hipfire `ca5df60a…` / daemon `37729326…`, bootstrap CIs) —
+mq6-xts prefill 3609.9 / decode 60.35 vs mq4-base 4269.3 / 67.10
+(Δ prefill −659 CI [−665,−657]; Δ decode −6.75 CI [−8.60,−6.00]).
+Uniform at top-up grade (cross-day arms, xts arms reuse Dec-3 loads, bases
+arms 4 fresh Dec-4 loads, mq5-xts side n=2 — NOT strict ABBA):
+mq6-bases prefill 3462.9 vs xts 3607.7 (Δ −144.8 CI [−157.6,−112.8]),
+decode 60.15 vs 60.25 (Δ −0.1 CI [−3.6,+0.65], tie); mq5-bases prefill
+3310.7 vs xts 3581.7 (Δ −271.1 CI [−289.4,−258.8]), decode 63.0 vs 64.4
+(Δ −1.4 CI [−1.95,−0.5], fragile n). Coherence PASS on both shapes
+(battery+chain 10/10 `stop`, eyeballed, zero U+FFFD). FFFD verdict:
+literal U+FFFD where ×/’ belong reproduces identically on mq4-base — a
+shared tokenizer property, NOT a rung defect.
+
+Ship verdict: BOTH files. `-xts` is the fast rung, `-bases` the quality
+rung (best KLD in the ladder); the MQ5 lineup rule applies unchanged.
+No publish/registry changes were made by the measuring sessions; the
+registry entries land with this branch's docs pass.
 
 An MQ6 rung built the same way as MQ3/MQ4/MQ5: a whole-file body layout
 (`qt47-padded-awq-v1`), experts at qt47 symmetric (`MQ6G256V2`, 200 B/group),
@@ -46,7 +77,7 @@ never tok/s.
 
 ## 1. Work items (in dependency order)
 
-### Item 1 — Symmetric MQ6 encoder + header verifier (quantizer, CPU-only)
+### Item 1 — Symmetric MQ6 encoder + header verifier (quantizer, CPU-only) (DONE)
 
 Today only the asymmetric `quantize_mq6g256v2` exists (`quant_fwht.rs`); there
 is no `--mq6v2-symmetric` flag and no `verify_symmetric_headers_mq6`.
@@ -56,7 +87,7 @@ verify + a `verify_symmetric_headers_mq6` in the `raon.rs` verifier pattern.
 Unit tests: synthetic round-trip (zeros exact, worst/mean error bounds like the
 qt49 tests), header verifier accept/reject cases.
 
-### Item 2 — Quantizer recipe + census (no GPU needed to validate)
+### Item 2 — Quantizer recipe + census (DONE; CPU tests green)
 
 - New symmetric flag `--mq6v2-symmetric` (arch-24-only, same refusal shape as
   `--mq3v2-symmetric`/`--mq5v2-symmetric`).
@@ -74,22 +105,18 @@ qt49 tests), header verifier accept/reject cases.
 - Tests: recipe accept/refuse matrix (mirrors the D5/D6 blocks, incl.
   dense-qt44 combo), census accept + stray-qt47/stray-qt44 refusals.
 
-### Item 3 — Grouped W6A8 expert core (the big one; GPU work)
+### Item 3 — Grouped W6A8 expert core (DONE; oracle PASS gfx1100)
 
-Nothing exists: no `moe_grouped_qt47_a8.rs`, no kernel, no M1 twin. This is the
-xlds-commit class of work, twice (prefill entries + one-row decode twin):
+Landed: `kernels/src/moe_grouped_qt47_a8_sym.{gfx11,gfx12}.hip` (qt44 grouped
+bodies with only the weight load replaced: 200 B groups, 6-bit expand, same
+ABI), launcher, `select_entry_a8_gfx11` default `(2,1)` (safe until the node
+sweep; qt44's nt2r2 threshold deliberately NOT copied — re-measure at 200 B
+groups, the D5/D6 lesson), `expert_m1_qt47` one-row twin, oracle
+`moe_grouped_qt47_gfx11_oracle` + selector receipt (bitwise vs CPU,
+planted-defect controls, same bar as the qt48/qt49 oracles). gfx1201 entries
+as admitted by proof; gfx1100-first like D5/D6.
 
-- `kernels/src/moe_grouped_qt47_a8_sym.{gfx11,gfx12}.hip`: qt44 grouped bodies
-  with only the weight load replaced (200 B groups, 6-bit expand), same ABI.
-- Launcher + `select_entry_a8_gfx11` default `(2,1)` (safe until the node sweep;
-  do NOT copy qt44's nt2r2 threshold — re-measure at 200 B groups, the D5/D6
-  lesson).
-- `expert_m1_qt47` one-row twin (decode parity needs it; cf. M1-49 receipt).
-- Oracle `moe_grouped_qt47_gfx11_oracle` + selector receipt (bitwise vs CPU,
-  planted-defect controls), same bar as the qt48/qt49 oracles.
-- gfx1201 entries as admitted by proof; start gfx1100-only like D5/D6 did.
-
-### Item 4 — Loader + dispatch + routes (arch-inkling2)
+### Item 4 — Loader + dispatch + routes (arch-inkling2) (DONE; qt47 survived the rebase whole)
 
 - `weights.rs`: `QT_MQ6G256V2` mapping for routed gate_up/down (refused
   elsewhere, same as qt49), symmetric-header check (mid-32), census
@@ -103,14 +130,15 @@ xlds-commit class of work, twice (prefill entries + one-row decode twin):
 - `decode_serve.rs`: slow-body admission for `body_qt == 47` until the fast
   core lands (same deferred-gate shape as D5/D6 ruling 2).
 
-### Item 5 — Validation (same gates as the dense-split work)
+### Item 5 — Validation (DONE — numbers in §0 above)
 
-KLD re-pin (`eval_hipfire` WT2 + code24 vs the MQ4 pins), served A/B prefill +
-decode vs MQ4/MQ5 on the 5302-token prompt (fresh loads, bootstrap CI, binary
-md5s), `serve_harness` battery+chain with eyeballed output, greedy token-ID
-equality vs the same file across builds (not cross-width).
+KLD re-pinned (`eval_hipfire` WT2 vs the ladder; code24 has no ruler — v1
+teacher blocks uninitialized, see §0), served ABBA prefill + decode vs MQ4
+on the 5302-token prompt (fresh loads, bootstrap CI, binary md5s),
+`serve_harness` battery+chain with eyeballed output. Greedy token-ID equality
+vs the same file across builds holds by construction (not cross-width).
 
-## 2. Explicitly out of scope
+## 2. Explicitly out of scope (unchanged — still out)
 
 - MQ6 dense without MQ6 experts (the MMQ kernel exists, but 6-bit dense buys
   nothing measurable on 2.5% of the weights — quality lever too small to
@@ -120,10 +148,29 @@ equality vs the same file across builds (not cross-width).
 - gfx1151/gfx1201 widening beyond what proof supports; start gfx1100-only.
 - Any change to the MQ3/MQ4/MQ5 files, pins, or gates in flight.
 
-## 3. Effort sketch
+## 3. Effort sketch (actuals — kept for the next rung estimate)
 
 Item 1: days (quant code + CPU tests). Item 2: days (mechanical, template
-exists). Item 3: weeks (new kernel family + oracle + M1 + receipts — the only
-item without a template). Item 4: days (mirrors qt48/qt49 arms). Item 5: days
-+ machine time (requant + KLD + A/B). Do not schedule before the dense-split
-files land; do not start Item 3 without the Item 1 encoder proven on CPU.
+exists). Item 3: the only item without a template (new kernel family +
+oracle + M1 + receipts) — landed in the overnight session. Item 4: days
+(mirrors qt48/qt49 arms). Item 5: days + machine time (requant + KLD + A/B).
+
+## 4. Open follow-ons (honest list — none blocks the ship verdict)
+
+- Uniform served speed is top-up grade, not strict ABBA (cross-day arms,
+  mq5-xts side n=2; CIs on file in the overnight brief §4). A strict
+  bases-vs-xts ABBA (≥4 interleaved fresh loads per arm, same day) is owed
+  before any per-cell speed claim tighter than "prefill trails by 4–8%,
+  decode ties".
+- MQ5 decode micro-port (parity brief Item 2): no re-timing ran, no port
+  landed — unfunded.
+- Perf levers per the overnight brief
+  (`hipfire-inkling2-pre-rebase` worktree,
+  `docs/plans/local/2026-12-03-overnight-mq6-perf.md` §5): F-C1 (frozen-
+  body backend arm for eager decode + device-timer funnel + ABBA), F-C2
+  (fused-segs bitwise oracle → served A/B), F-C3 (decide from funnel data),
+  F-L6 (multi-chunk allocator run) are funded next; F-B/F-SYM done
+  read-only (227 shared-history commits triaged, gfx1201-symbol audit
+  killed); L1/L3-dense/L7 killed on record.
+- gfx1151/gfx1201 admission widening by proof; the qt49 flag-on refusal
+  (`b4481cc3b`) is code-path-only on gfx1151 (no gfx1151 GPU run).

@@ -1,7 +1,8 @@
 # Inkling2-mini MQ3/MQ5 prefill & MQ5-decode parity — execution brief
 
+COMPLETED on the rebased tree (`mq-pr-rebase`, beta tip `02fb0ab2d`).
 Follow-up to PR #1258 (whole-file `qt49`/`qt48-padded-awq-v1` MQ3/MQ5 support).
-Tree: pre-rebase HEAD `9b01cfb33` (clean). Target GPU for acceptance: gfx1100 (RX 7900 XTX).
+Target GPU for acceptance: gfx1100 (RX 7900 XTX).
 
 ## 0. Problem statement
 
@@ -63,18 +64,40 @@ does not fix prefill — only the work below does.
 - Non-goals: no loader redesign, no D1 rebase, no whole-file layout rename, no
   decode-path changes (M1/route_row/scatter untouched), no A4/FP8 tiers for 48/49,
   no gfx1201/gfx1151 behavior change (arch gates stay exact).
-- Lineup rule (decided 2026-12-03, from the paired KLDs): ship the dense-split
-  `-xts` file always; ship a uniform-width `-bases` file alongside it iff the
-  old-vs-new pair differs meaningfully AND each variant wins an axis (speed vs
-  quality). MQ3 fails the test (split wins both) so old whole-qt49 files retire.
-  MQ5 passes it (split wins speed, uniform wins quality) so both ship. MQ6 follows
-  the same rule when measured. This is a speed/quality variant pair, not a revival
-  of the xt/base/pro tier ladder: both files stay base tier, and the keeper rule
-  on heads stands.
+- Lineup rule (decided 2026-12-03, from the paired KLDs; applied 2026-12-04):
+  ship the dense-split `-xts` file always; ship a uniform-width `-bases` file
+  alongside it iff the old-vs-new pair differs meaningfully AND each variant
+  wins an axis (speed vs quality). MQ3 fails the test (split wins both) so old
+  whole-qt49 files retire — no `mq3-bases` exists (uniform 0.1187 vs 0.0737,
+  no speed to trade back, size a wash at +80 MB for `-xts`). MQ5 passes it
+  (split wins speed/prefill, uniform wins quality) so both ship. MQ6 follows
+  the same rule (see the rung brief — both ship there too). This is a
+  speed/quality variant pair, not a revival of the xt/base/pro tier ladder:
+  both files stay base tier, and the keeper rule on heads stands.
+- Rebase note (2026-12-04, `mq-pr-rebase` onto beta tip `02fb0ab2d`, reshaped
+  to the PR idiom): the rebase re-created the D5/D6 commits without three
+  loader hunks, found by the smoke/KLD receipts, not by inspection —
+  (1) the qt48 (MQ5) load path was missing entirely (certify fell through to
+  qt44, dtype map had no 48 arm; fixed `3af65c764`, mirroring the qt47 arms);
+  (2) the full-qt49-body (MQ3) load path was missing (shippable full-body
+  `mq3-xts` died on unknown layout; D6 was units-based only; fixed
+  `24955fd58`); (3) the restored full-body path served silent garbage on the
+  default path (repacked qt49p planes read as wire bytes by the F16-control
+  slow GEMVs — measured multilingual word salad GROUPED=0 vs coherent text
+  GROUPED=1), so it now refuses by name without the flag (`90f8ac360`) and
+  where the grouped core is not admitted even with it (gfx1151 falls to the
+  slow path; gated on `qt49_prefill_core_admitted`, `b4481cc3b`). The
+  gfx1151 arm is code-path-only (unit tests + predicate reuse); no gfx1151
+  GPU run proves the refusal fires there.
 
 ## 3. Work items (in order; each independently shippable and benchable)
 
-Status 2026-12-03, evening: runtime + certifier + quantizer implemented and
+Status 2026-12-04: all items below are DONE on the rebased tree except Item 2
+(open, unfunded) and the explicit NOT-doing in Item 0. `cargo test
+-p hipfire-arch-inkling2 --lib`: 253 passed on the rebase tip (incl. the
+rebase-fix cert tests).
+
+Status 2026-12-03, evening (pre-rebase record, kept for provenance): runtime + certifier + quantizer implemented and
 measured (pre-rebase tree, uncommitted; 9 source files + 2 briefs + 2 changelog
 fragments). `cargo test -p hipfire-arch-inkling2 --lib`: 120 passed (incl. 5 new
 mq6 tests). `cargo test -p hipfire-quantize --bin hipfire-quantize`: inkling2
@@ -141,11 +164,15 @@ width, named and logged as such.
   vs current files.
 - Expected: ~15–20 of the 24 pts (dense is the only differing GEMM family at scale).
 
-### Item 2 — MQ5 decode remainder
+### Item 2 — MQ5 decode remainder (OPEN — not worked)
 
 After Item 1: re-time `expert_m1_qt48` vs `expert_m1_qt49` on gfx1100; port any
 prologue/load win into `moe_grouped_qt48_a8_sym_m1`. No admission work (M1-48 binds).
 Document the remaining gap as the byte floor; do not chase with kernels.
+Status 2026-12-04: untouched — no re-timing ran, no port landed. The shipped
+MQ5 decode number (65.0 tok/s, −6% vs MQ4) stands as the rung's figure until
+someone funds this item. It does not block the ship verdict (quality rung,
+not a speed rung).
 
 ## 4. Order, gates, and what reviewers check
 
@@ -209,9 +236,9 @@ Proper fix (NOT done here, belongs upstream): append
 (`rdna-compute/src/compiler.rs`, `rocm_root_flags*` — the seam is already
 injectable for tests).
 
-## B. Status 2026-12-03 evening: -xts files built, benched, coherent; KLD running
+## B. Status 2026-12-04: COMPLETED on the rebased tree — files built, benched, coherent; KLD pinned
 
-- `inkling2-mini-mq3-xts.hfq` (11.15 GB) + `inkling2-mini-mq5-xts.hfq` (17.73 GB),
+- `inkling2-mini-mq3-xts.hfq` (11.16 GB) + `inkling2-mini-mq5-xts.hfq` (17.73 GB),
   both base tier, dense-qt44 split, write-time census OK (MQ4:144 = 6 dense/layer).
 - Served routes confirmed: `dense=A8 experts=F16`; A8 MMQ kernels bind; M1 twins bind.
 - Bench (same prompt/flags, fresh binaries d8745c38/21042c66): MQ3-xts prefill 3686
@@ -229,3 +256,22 @@ injectable for tests).
   mq5-xts is a speed-vs-quality trade for Jan to call (faster, uniformly
   +0.0095 KLD, still > MQ4). Old-vs-new pairs are pure dense comparisons
   (both base tier; unembed/embed unchanged within each pair).
+- Rebase completion (2026-12-04, `mq-pr-rebase` @ beta tip `02fb0ab2d`): the
+  Item-1 mechanism (dense-qt44 split + scoped F16 forcing) survived the rebase
+  intact and was re-proven by the three load-path fixes above plus the KLD
+  re-run (`mq3-xts` WT2 prefill 0.073698254, kldseq byte-identical to the
+  pre-rebase ladder candidate; pair vs mq3-base Δ −0.04496, 24/24 lower).
+  FFFD verdict (from the overnight session): literal U+FFFD where ×/’ belong
+  reproduces identically on MQ4 — a shared tokenizer property, NOT a rung
+  defect. code24 has no usable ruler (v1 teacher files carry uninitialized
+  logit blocks with valid tokens); all KLD pins are WT2 until a teacher
+  re-run from source with a recorpus.
+- Uniform served speed (top-up grade, NOT strict ABBA — cross-day arms, same
+  binaries/flags/prompt, mq5-xts side n=2): mq5-bases prefill 3311 vs xts
+  3582 (Δ −271, CI [−289,−259]), decode 63.0 vs 64.4 (Δ −1.4, CI [−1.95,−0.5],
+  fragile n). Coherence mq5-bases-class PASS by the rung brief's harness runs.
+- Still open: Item 2 above (MQ5 decode micro-port, unfunded); gfx1201/gfx1151
+  admission widening by proof (not this brief); the L2/C1–C3/L4–L6 follow-ons
+  in the overnight brief (`hipfire-inkling2-pre-rebase` worktree,
+  `docs/plans/local/2026-12-03-overnight-mq6-perf.md` §5 — F-C1/F-C2/F-C3
+  funded next, L1/L3-dense/L7 killed on record).
