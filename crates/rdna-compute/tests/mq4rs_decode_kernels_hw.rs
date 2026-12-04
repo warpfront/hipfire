@@ -313,10 +313,7 @@ fn mq4g128v2_ninepath_matches_four_kernel_sequence_hw() {
 #[ignore = "needs a wave32 gfx1100/gfx1151/gfx1201 GPU"]
 fn mq4g128v2_ninepath_bf16rt_matches_bf16_chain_hw() {
     let mut gpu = Gpu::init().expect("GPU required");
-    if !(gpu.arch_caps.is_gfx1201()
-        || gpu.arch_caps.is_gfx1100()
-        || gpu.arch_caps.is_gfx1151())
-    {
+    if !(gpu.arch_caps.is_gfx1201() || gpu.arch_caps.is_gfx1100() || gpu.arch_caps.is_gfx1151()) {
         eprintln!("SKIP — requires gfx1100/gfx1151/gfx1201.");
         return;
     }
@@ -376,7 +373,8 @@ fn mq4g128v2_ninepath_bf16rt_matches_bf16_chain_hw() {
         gpu.silu_mul_f32(&gate_t, &up_t, &rot_t).expect("silu_mul");
         gpu.rotate_x_mq_128_v2(&rot_t, &rot_t, MI, K_TOP)
             .expect("rotate");
-        gpu.bf16_round_trip_f32(&rot_t).expect("activation round trip");
+        gpu.bf16_round_trip_f32(&rot_t)
+            .expect("activation round trip");
         gpu.gemv_mq4g128v2_moe_down_top10_indexed_batched_expanded(
             &expert_ptrs,
             &topk_t,
@@ -389,7 +387,8 @@ fn mq4g128v2_ninepath_bf16rt_matches_bf16_chain_hw() {
             K_TOP,
         )
         .expect("expanded down");
-        gpu.bf16_round_trip_f32(&expanded_t).expect("slot round trip");
+        gpu.bf16_round_trip_f32(&expanded_t)
+            .expect("slot round trip");
         gpu.moe_down_combine_k8_batched(&expanded_t, &w_t, &out_ref, DOWN_M, K_TOP, 1)
             .expect("combine");
 

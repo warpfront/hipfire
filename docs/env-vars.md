@@ -1243,7 +1243,7 @@ Presence in the inventory means the token appears in source; it does **not** mea
 
 **Generation method:** token scan over tracked `*.rs`, `*.py`, and `*.sh` (`scripts/check-lifecycle.py --write`).
 **Columns:** variable; up to two lexical source paths; lifecycle status (see [Lifecycle status](#lifecycle-status)).
-**Count:** 1728
+**Count:** 1729
 
 | Variable | Example source path(s) | Lifecycle |
 |---|---|---|
@@ -2189,7 +2189,8 @@ Presence in the inventory means the token appears in source; it does **not** mea
 | `HIPFIRE_MQ3_MB4` | crates/hipfire-config/src/lib.rs, crates/rdna-compute/examples/test_gemm_hfq3g256_wmma.rs | experimental |
 | `HIPFIRE_MQ4C_RESIDUAL_KERNEL` | crates/rdna-compute/examples/bench_vgpr_cap_sweep.rs, crates/rdna-compute/examples/mq4c_parity.rs | harness |
 | `HIPFIRE_MQ4C_VGPR_CAP` | crates/rdna-compute/examples/bench_vgpr_cap_sweep.rs | harness |
-| `HIPFIRE_MQ4G128V2_NINEPATH_KERNEL` | crates/rdna-compute/src/moe_decode_lanes.rs | developer |
+| `HIPFIRE_MQ4G128V2_NINEPATH_BF16RT` | crates/rdna-compute/src/kernels.rs | developer |
+| `HIPFIRE_MQ4G128V2_NINEPATH_KERNEL` | crates/rdna-compute/src/kernels.rs, crates/rdna-compute/src/moe_decode_lanes.rs | developer |
 | `HIPFIRE_MQ4G256V2_K4096` | crates/rdna-compute/src/kernels.rs | developer |
 | `HIPFIRE_MQ4G256V2_K512` | crates/rdna-compute/src/kernels.rs | developer |
 | `HIPFIRE_MQ4G256V2_K512_R2_KERNEL` | crates/rdna-compute/src/moe_decode_lanes.rs | developer |

@@ -12424,8 +12424,7 @@ mod tests {
             "gemv_mq4g128v2_moe_ninepath_d4_rows",
         ];
         // The Qwen4 35B BF16-recipe twin of the qt53 nine-path routed down.
-        const NINEPATH_BF16RT_ADDED_MODULES: [&str; 1] =
-            ["gemv_mq4g128v2_moe_ninepath_d4_bf16rt"];
+        const NINEPATH_BF16RT_ADDED_MODULES: [&str; 1] = ["gemv_mq4g128v2_moe_ninepath_d4_bf16rt"];
         for module in NINEPATH_BF16RT_ADDED_MODULES {
             assert!(
                 by_name.contains_key(module),

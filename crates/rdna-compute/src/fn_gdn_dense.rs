@@ -1219,7 +1219,15 @@ mod tests {
             GdnStateFormat::Q8.state_bytes(32, 128, 128),
             mid.state_codes() + mid.state_scales()
         );
-        for (kh, vh) in [(8, 48), (16, 24), (4, 12), (32, 96), (8, 16), (16, 16), (0, 0)] {
+        for (kh, vh) in [
+            (8, 48),
+            (16, 24),
+            (4, 12),
+            (32, 96),
+            (8, 16),
+            (16, 16),
+            (0, 0),
+        ] {
             assert_eq!(Geometry::of(kh, vh), None, "{kh}/{vh}");
         }
     }
@@ -1350,14 +1358,7 @@ mod tests {
         assert_eq!(gate_i8_entry(48, 128), Some("fn_gdn_dense_gate_i8"));
         assert_eq!(gate_i8_entry(32, 128), Some("fn_gdn_dense_gate_i8_p16"));
         assert_eq!(gate_i8_entry(24, 128), Some("fn_gdn_dense_gate_i8_p12"));
-        for (heads, dim) in [
-            (48, 64),
-            (32, 64),
-            (24, 64),
-            (12, 128),
-            (0, 128),
-            (16, 128),
-        ] {
+        for (heads, dim) in [(48, 64), (32, 64), (24, 64), (12, 128), (0, 128), (16, 128)] {
             assert_eq!(gate_i8_entry(heads, dim), None, "{heads} x {dim}");
         }
         // Whole 256-wide rotation groups of head pairs, an even number of groups per launch row

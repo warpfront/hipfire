@@ -664,9 +664,7 @@ fn mid_case(g: &Case) -> Case {
         state.extend_from_slice(&g.state[scales + h * DIM * 4..scales + (h + 1) * DIM * 4]);
     }
     let z: Vec<f32> = (0..n)
-        .flat_map(|row| {
-            (0..M_VH).flat_map(move |w| (0..DIM).map(move |d| (row, w, d)))
-        })
+        .flat_map(|row| (0..M_VH).flat_map(move |w| (0..DIM).map(move |d| (row, w, d))))
         .map(|(row, w, d)| g.z[row * G_VW + mid_head(w) * DIM + d])
         .collect();
     Case {
@@ -720,7 +718,11 @@ fn compare_mid(what: &str, rows: usize, g: &Outputs, l: &Outputs) -> usize {
         out
     };
     check("scan out", heads(&g.out, rows, G_VW * 2, DIM, 2), &l.out);
-    check("gated out", heads(&g.gated, rows, G_VW * 4, DIM, 4), &l.gated);
+    check(
+        "gated out",
+        heads(&g.gated, rows, G_VW * 4, DIM, 4),
+        &l.gated,
+    );
     let (gq, gv) = (n64 * G_QK * 2, n64 * G_VW * 2);
     let mut planes = Vec::new();
     planes.extend_from_slice(&g.planes[..2 * gq]);

@@ -5838,7 +5838,11 @@ mod tests {
         assert!(!ok(false, true, false, false, false, false, false, 2048));
         assert!(!ok(false, false, true, false, false, false, false, 2048));
         // BF16 recipe (35B): all three wave32 arches, exact geometry only.
-        for (a, b, c) in [(true, false, false), (false, true, false), (false, false, true)] {
+        for (a, b, c) in [
+            (true, false, false),
+            (false, true, false),
+            (false, false, true),
+        ] {
             assert!(ok(a, b, c, true, true, true, false, 2048));
             assert!(!ok(a, b, c, true, true, true, false, 2560));
             assert!(!ok(a, b, c, true, false, true, false, 2048));
