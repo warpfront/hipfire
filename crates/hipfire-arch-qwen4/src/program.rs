@@ -329,6 +329,15 @@ pub struct Qwen4MoeBinding<'a> {
     /// into the chunk (prefill) MoE of a layer whose compact table runs the
     /// symmetric IU4 route on the owned tiles only. `None` everywhere else.
     pub tile_exchange: Option<hipfire_dispatch::families::moe::MoeTileExchangeParams<'a>>,
+    /// The generic-route symmetric-IU4 routed-expert capability (the A3B-class grouped prefill,
+    /// [`hipfire_dispatch::families::moe::MoePrefillParams::expert_iu4`]): `Some` only for a
+    /// QT44/QT53 layer that declares no sealed [`Self::route_policy`] and whose headers were
+    /// verified symmetric at load; the prefill MoE passes it through unchanged. `None` for the
+    /// sealed Flash-Next route, which owns its own IU4 arm, and for every EP binding.
+    pub expert_iu4: Option<(
+        hipfire_dispatch::families::moe_expert_iu4::ExpertIu4Spec,
+        bool,
+    )>,
 }
 
 /// Family-owned reusable views into the central program's scratch layout.
@@ -1334,7 +1343,11 @@ fn build_moe_prefill<'a>(
         shared_down_out: moe.shared_down_out,
         ep_layer_idx: moe.layer_idx,
         ep_tile_exchange: moe.tile_exchange,
-        expert_iu4: None,
+        // EP (row gather or tile exchange) keeps the full F32 route: the IU4 stages own the
+        // combine and know nothing of a peer exchange.
+        expert_iu4: moe
+            .expert_iu4
+            .filter(|_| moe.row_gather.is_none() && moe.tile_exchange.is_none()),
         mq2_lloyd: None,
     })
 }
@@ -1853,15 +1866,19 @@ mod step_graph_tests {
 
 #[cfg(test)]
 mod expert_iu4_binding_tests {
-    /// Qwen4 binds the FN symmetric route elsewhere; its prefill constructor must
-    /// never carry the Qwen35 expert IU4 capability.
+    /// The prefill constructor binds the expert IU4 capability only from the layer's binding
+    /// (`Qwen4MoeBinding::expert_iu4`, `Some` solely for a generic-route layer verified
+    /// symmetric) and never for an EP binding; it never invents a capability of its own.
     #[test]
-    fn moe_prefill_constructor_binds_no_expert_iu4() {
+    fn moe_prefill_constructor_binds_expert_iu4_only_from_the_binding_and_never_under_ep() {
         let src = include_str!("program.rs");
         let production = src.split(concat!("#[cfg", "(test)]")).next().unwrap();
         assert_eq!(production.matches("MoePrefillParams {").count(), 1);
-        assert_eq!(production.matches("expert_iu4:").count(), 1);
-        assert_eq!(production.matches("expert_iu4: None,").count(), 1);
+        assert_eq!(production.matches(" expert_iu4:").count(), 2);
+        assert_eq!(production.matches(" expert_iu4: None").count(), 0);
+        assert!(production.contains(
+            "expert_iu4: moe\n            .expert_iu4\n            .filter(|_| moe.row_gather.is_none() && moe.tile_exchange.is_none()),"
+        ));
     }
 
     /// The sealed MoE declares its shared expert at the config's own (rank-local, under the

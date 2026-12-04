@@ -49,6 +49,7 @@ use hipfire_dispatch::families::moe::{
     MoeSharedDecode, MoeSharedDtypes, MoeSharedWeights, MoeStageTables, MoeTileExchange,
     MoeTileExchangeParams, RoutedExpertWeights, MOE_GROUPED_BLOCK_M,
 };
+use hipfire_dispatch::families::moe_expert_iu4::{ExpertIu4Spec, ExpertNumerics};
 use hipfire_dispatch::pipeline::gated_mlp::{
     Activation, GatedMlpOp, GatedMlpScratch, MlpLadder, MlpOutput, MlpStorage,
 };
@@ -1377,6 +1378,47 @@ pub(crate) fn qwen4_declares_route_policy(
         || sealed_grouped_route_geometry(geometry)
 }
 
+/// The symmetric-IU4 routed-expert capability of a QT44/QT53 layer that declares NO sealed
+/// route policy ([`qwen4_declares_route_policy`] false: a routed-expert geometry the
+/// Flash-Next fixed-shape kernels were not built for, e.g. Qwen4-35B-A3B's 256 experts / top-8
+/// / hidden 2048 / intermediate 512). Such a layer lowers through the generic Path-2 prefill,
+/// whose QT44/QT53 routed experts otherwise run the ~3.7x slower F32 fallback; the shared
+/// expert-IU4 route (`MoePrefillParams::expert_iu4`, the A3B-class grouped prefill the Qwen3.5
+/// MoE arch binds) replaces exactly its routed gate/up, SwiGLU+rotation, down and combine
+/// stages and leaves the router and shared expert stages untouched.
+///
+/// `Some` only for a layer whose final expert headers were verified symmetric at load
+/// (`symmetric`, which is true only when the route was requested on a capable device and the
+/// scratch was reserved for the chunk cap), and never for a sealed-slab or stock-FP8 layer or a
+/// geometry the sealed route serves (Flash-Next keeps its route and numerics unchanged).
+/// Keyed on geometry and format, not on a profile or model name; the spec's own geometry
+/// requirements (`ExpertIu4Spec::validate`) refuse any extent the kernels cannot take.
+pub(crate) fn generic_route_expert_iu4(
+    slab: bool,
+    fp8: bool,
+    symmetric: bool,
+    geometry: MoeRouteGeometry,
+) -> Option<(ExpertIu4Spec, bool)> {
+    if slab
+        || fp8
+        || !symmetric
+        || qwen4_declares_route_policy(MoeRouteCapability::Qt44Qt53Grouped, geometry)
+    {
+        return None;
+    }
+    let spec = ExpertIu4Spec {
+        experts: u32::try_from(geometry.experts).ok()?,
+        top_k: u32::try_from(geometry.top_k).ok()?,
+        hidden: u32::try_from(geometry.hidden).ok()?,
+        intermediate: u32::try_from(geometry.routed_intermediate).ok()?,
+        gate_up_codec: DType::MQ4G256V2,
+        down_codec: DType::MQ4G128V2,
+        numerics: ExpertNumerics::SymmetricBf16SlotsF32OrderedCombine,
+    };
+    spec.validate().ok()?;
+    Some((spec, true))
+}
+
 pub(crate) fn program_dims(config: &Qwen4Config) -> Qwen4ProgramDims {
     Qwen4ProgramDims {
         hidden: config.hidden_size,
@@ -1657,6 +1699,7 @@ pub(crate) fn layer_desc<'a>(
                 row_gather: None,
                 shared_down_out: None,
                 tile_exchange: None,
+                expert_iu4: moe.expert_iu4(config),
             })
         }
         _ => {
@@ -4900,6 +4943,18 @@ impl Qwen4MoeLayerRuntime {
         )
     }
 
+    /// The generic-route symmetric-IU4 expert capability this layer binds into its prefill
+    /// MoE ([`generic_route_expert_iu4`]): `None` for every layer that declares a sealed route
+    /// policy (Flash-Next geometry, slab, stock FP8) and for any layer not verified symmetric.
+    pub(crate) fn expert_iu4(&self, config: &Qwen4Config) -> Option<(ExpertIu4Spec, bool)> {
+        generic_route_expert_iu4(
+            self.slab.is_some(),
+            self.fp8,
+            self.symmetric,
+            qwen4_route_geometry(config),
+        )
+    }
+
     /// Whether the layer's routed experts are qt=55 stock-FP8 tables (the
     /// gfx942 [`MoeRouteCapability::Fp8B128Grouped`] route).
     pub(crate) fn is_fp8(&self) -> bool {
@@ -8095,6 +8150,7 @@ pub(crate) fn seal_moe_rows<'a>(
             .filter(|_| ep_lane_shared_down(rows))
             .map(|(_, shared_down)| shared_down),
         tile_exchange: None,
+        expert_iu4: runtime.expert_iu4(config),
     };
     let seal_started = qwen4_profile_start();
     let sealed =
@@ -24846,6 +24902,47 @@ mod moe_35b_forward_tests {
             assert!(qwen4_declares_route_policy(capability, flash_next));
             assert!(qwen4_declares_route_policy(capability, moe_35b));
         }
+    }
+
+    /// Route selection of the generic-route symmetric-IU4 expert capability: bound exactly for a
+    /// verified-symmetric QT44/QT53 layer whose geometry declares no sealed route policy (the
+    /// 35B, with the exact spec the A3B-class route validates), and never for the Flash-Next
+    /// geometry (it keeps its sealed route and numerics), a slab or stock-FP8 layer, or a layer
+    /// not verified symmetric.
+    #[test]
+    fn the_generic_route_binds_the_expert_iu4_capability_only_for_a_verified_35b_class_layer() {
+        let flash_next = qwen4_route_geometry(&compact_test_config());
+        let moe_35b = qwen4_route_geometry(&config_35b());
+        let (spec, verified) = generic_route_expert_iu4(false, false, true, moe_35b)
+            .expect("a verified symmetric 35B layer binds the capability");
+        assert!(verified);
+        assert_eq!(
+            (spec.experts, spec.top_k, spec.hidden, spec.intermediate),
+            (256, 8, 2048, 512)
+        );
+        assert_eq!(
+            (spec.gate_up_codec, spec.down_codec),
+            (DType::MQ4G256V2, DType::MQ4G128V2)
+        );
+        assert_eq!(spec.validate(), Ok(()));
+        // Not verified symmetric (including an unrequested route, which verifies nothing).
+        assert_eq!(generic_route_expert_iu4(false, false, false, moe_35b), None);
+        // Flash-Next geometry: the sealed route owns the layer, whatever the verdict.
+        for symmetric in [false, true] {
+            assert_eq!(
+                generic_route_expert_iu4(false, false, symmetric, flash_next),
+                None
+            );
+        }
+        // Slab and stock-FP8 layers are their own routes at every geometry.
+        assert_eq!(generic_route_expert_iu4(true, false, true, moe_35b), None);
+        assert_eq!(generic_route_expert_iu4(false, true, true, moe_35b), None);
+        // A geometry the spec refuses binds nothing (intermediate not a multiple of 128).
+        let odd = MoeRouteGeometry {
+            routed_intermediate: 200,
+            ..moe_35b
+        };
+        assert_eq!(generic_route_expert_iu4(false, false, true, odd), None);
     }
 
     /// The Full forward scratch plan is geometry-driven: it plans for the 35B at the decode,
