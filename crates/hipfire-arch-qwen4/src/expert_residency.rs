@@ -60,6 +60,31 @@ pub const AUTO_VRAM_RESERVE_BYTES: u64 = 6656 << 20;
 /// retired on this route the census carries it as [`ReserveCensus::runtime`].
 pub const QWEN4_RUNTIME_OVERHEAD_GFX1201_BYTES: u64 = 1408 << 20;
 
+/// Device memory the HIP runtime holds on an exact gfx1100 beyond every allocation the load and
+/// the forward make, the same quantity as [`QWEN4_RUNTIME_OVERHEAD_GFX1201_BYTES`] and measured
+/// the same way on a 7900 XTX (24 GiB, discrete, one device): the device-wide sysfs
+/// `mem_info_vram_used` (10 ms samples) minus every live allocation
+/// `rocprofv3 --memory-allocation-trace` reports, beyond the 25 MiB idle baseline. The overhead
+/// follows the load shape, not the context. Qwen4-35B-A3B (symmetric RTN `mq4-xts`):
+/// - default placement (36 of 40 layers resident), 32,768-token context, 768-row chunk, a
+///   31,003-token request: 291 MiB after load, 341 MiB at the peak (receipt
+///   `gfx1100-reserve/m1/def32k`);
+/// - all 40 layers resident, 2,208-token context, 2,208-row chunk, a 1,841-token request:
+///   564 MiB after load, 595 MiB at the peak (receipt `gfx1100-reserve/m1/l40p2k`);
+/// - 40, 39, 38 and 37 layers resident, 16,640-token context, a 16,372-token request (2,048-row
+///   chunk at 40 layers, 4,096 rows below): 520-521 MiB after load, 528, 529, 527 and 539 MiB at
+///   the peak (receipts `gfx1100-reserve/m2/l{40,39,38,37}x16k`).
+///
+/// Flash-Next `mq3-xts` (12-13 layers resident, the rest in pinned host RAM, default placement),
+/// on the bins before and after this term: a 1,830-token request at a 2,208-token context
+/// peaks at 647 and 661 MiB, a 16,361-token request at a 16,640-token context at 657 and
+/// 660 MiB (receipts `gfx1100-reserve/m3` and `m4`); 644-658 MiB after load.
+///
+/// The largest peak, 661 MiB, rounded up to 704 MiB. A request grows the figure by at most
+/// 50 MiB over its after-load value on every receipt. Only the discrete single-device load was
+/// measured; the EP term stays gfx1201's.
+pub const QWEN4_RUNTIME_OVERHEAD_GFX1100_BYTES: u64 = 704 << 20;
+
 /// Device memory the HIP runtime holds per rank of a Flash-Next EP2 load on two exact gfx1201
 /// R9700s, the same quantity as
 /// [`QWEN4_RUNTIME_OVERHEAD_GFX1201_BYTES`] measured on the EP route: the device-wide sysfs
@@ -93,23 +118,25 @@ pub const QWEN4_EP2_RUNTIME_OVERHEAD_GFX1201_BYTES: u64 = 1088 << 20;
 pub const QWEN4_EP2_HOT_LOAN_GFX1201_BYTES: u64 = 768 << 20;
 
 /// The measured HIP runtime overhead the census charges: only where it was
-/// measured, an exact gfx1201 discrete (not unified-memory) single-device
-/// load. `None` elsewhere, where the historical floor still applies. An
-/// expert-parallel load's term is [`runtime_overhead_bytes_ep`].
+/// measured, an exact gfx1201 or gfx1100 discrete (not unified-memory)
+/// single-device load. `None` elsewhere, where the historical floor still
+/// applies. An expert-parallel load's term is [`runtime_overhead_bytes_ep`].
 pub fn runtime_overhead_bytes(arch: &str, unified_memory: bool, ranks: usize) -> Option<u64> {
     runtime_overhead_bytes_ep(arch, unified_memory, ranks).filter(|_| ranks == 1)
 }
 
 /// [`runtime_overhead_bytes`] for a load that may be expert-parallel: an exact gfx1201
 /// discrete two-rank load charges [`QWEN4_EP2_RUNTIME_OVERHEAD_GFX1201_BYTES`] per rank, which
-/// retires the historical floor on it. Three or more ranks stay `None` (not measured).
+/// retires the historical floor on it. Three or more ranks stay `None` (not measured), and so
+/// does every gfx1100 load with more than one rank.
 pub fn runtime_overhead_bytes_ep(arch: &str, unified_memory: bool, ranks: usize) -> Option<u64> {
-    if arch != "gfx1201" || unified_memory {
+    if unified_memory {
         return None;
     }
-    match ranks {
-        1 => Some(QWEN4_RUNTIME_OVERHEAD_GFX1201_BYTES),
-        2 => Some(QWEN4_EP2_RUNTIME_OVERHEAD_GFX1201_BYTES),
+    match (arch, ranks) {
+        ("gfx1201", 1) => Some(QWEN4_RUNTIME_OVERHEAD_GFX1201_BYTES),
+        ("gfx1201", 2) => Some(QWEN4_EP2_RUNTIME_OVERHEAD_GFX1201_BYTES),
+        ("gfx1100", 1) => Some(QWEN4_RUNTIME_OVERHEAD_GFX1100_BYTES),
         _ => None,
     }
 }
@@ -6822,8 +6849,9 @@ mod tests {
     }
 
     #[test]
-    fn runtime_overhead_is_charged_only_on_exact_discrete_single_device_gfx1201() {
+    fn runtime_overhead_is_charged_only_on_exact_discrete_single_device_gfx1201_and_gfx1100() {
         assert_eq!(QWEN4_RUNTIME_OVERHEAD_GFX1201_BYTES, 1408 << 20);
+        assert_eq!(QWEN4_RUNTIME_OVERHEAD_GFX1100_BYTES, 704 << 20);
         assert_eq!(QWEN4_EP2_RUNTIME_OVERHEAD_GFX1201_BYTES, 1088 << 20);
         assert_eq!(
             runtime_overhead_bytes("gfx1201", false, 1),
@@ -6848,7 +6876,22 @@ mod tests {
             runtime_overhead_bytes_ep("gfx1201", false, 2),
             Some(QWEN4_EP2_RUNTIME_OVERHEAD_GFX1201_BYTES)
         );
-        for arch in ["gfx1100", "gfx1151", "gfx1200", "gfx942", "gfx12010", ""] {
+        // gfx1100: the measured single-device term only; the EP entry and the ordinary entry
+        // with more than one rank stay unmeasured, unified memory is never charged.
+        assert_eq!(
+            runtime_overhead_bytes("gfx1100", false, 1),
+            Some(QWEN4_RUNTIME_OVERHEAD_GFX1100_BYTES)
+        );
+        assert_eq!(
+            runtime_overhead_bytes_ep("gfx1100", false, 1),
+            Some(QWEN4_RUNTIME_OVERHEAD_GFX1100_BYTES)
+        );
+        assert_eq!(runtime_overhead_bytes("gfx1100", true, 1), None);
+        for ranks in [0, 2, 3, 4, 8] {
+            assert_eq!(runtime_overhead_bytes("gfx1100", false, ranks), None);
+            assert_eq!(runtime_overhead_bytes_ep("gfx1100", false, ranks), None);
+        }
+        for arch in ["gfx1101", "gfx1151", "gfx1200", "gfx942", "gfx12010", ""] {
             assert_eq!(runtime_overhead_bytes(arch, false, 1), None, "{arch}");
             assert_eq!(runtime_overhead_bytes_ep(arch, false, 2), None, "{arch}");
         }
