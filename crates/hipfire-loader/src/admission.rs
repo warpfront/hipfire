@@ -5034,7 +5034,7 @@ mod tests {
 
     #[test]
     fn qwen4_35b_head_arms_auto_only_where_its_floor_was_measured_and_flash_next_is_unchanged() {
-        use hipfire_arch_qwen4::config::{Qwen4Profile, QWEN4_35B_MTP_FLOOR_ARCH};
+        use hipfire_arch_qwen4::config::{Qwen4Profile, QWEN4_35B_MTP_FLOOR_ARCHS};
         let decide = |profile: &Qwen4Profile, arch: &str, native: bool, spec_mtp: Option<bool>| {
             qwen4_native_mtp_for_head(
                 native,
@@ -5058,12 +5058,12 @@ mod tests {
                 assert_eq!(decide(&profile, arch, false, Some(false)), Ok(false));
             }
         }
-        // Qwen4-35B-A3B: the artifact carries the head, `auto` arms it on the GPU
+        // Qwen4-35B-A3B: the artifact carries the head, `auto` arms it on the GPUs
         // its floor was measured on and keeps plain AR everywhere else.
         let moe = Qwen4Profile::Moe35bA3b;
-        assert_eq!(QWEN4_35B_MTP_FLOOR_ARCH, "gfx1201");
+        assert_eq!(QWEN4_35B_MTP_FLOOR_ARCHS, ["gfx1201", "gfx1151"]);
         for arch in gpus {
-            let measured = arch == QWEN4_35B_MTP_FLOOR_ARCH;
+            let measured = QWEN4_35B_MTP_FLOOR_ARCHS.contains(&arch);
             assert_eq!(moe.mtp_measured_ar_floor(arch), measured, "{arch}");
             assert_eq!(decide(&moe, arch, true, None), Ok(measured), "{arch}");
             // An explicit request ignores the floor; off and an AR-only policy
