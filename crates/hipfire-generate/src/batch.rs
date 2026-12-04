@@ -90,7 +90,7 @@ pub(crate) fn emit_batch_admission_error(
 
 /// The route emitter claims and stages the terminal before its first write.
 /// Retire the admission at that boundary so the reader can accept a retry.
-pub(crate) fn publish_terminal(
+pub fn publish_terminal(
     stdout: &mut dyn Write,
     retire: impl FnOnce() -> bool,
     emit: impl FnOnce(&mut dyn Write),
