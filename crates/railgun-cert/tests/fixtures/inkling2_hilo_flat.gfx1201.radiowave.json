@@ -1,9 +1,9 @@
 {
   "schema_version": 5,
   "compiler": "radiowave",
-  "generated_unix_seconds": 1796167573,
-  "source": "inkling2_hilo_gemm_flat_gfx12.e1156864c6d2a62b.hip",
-  "output": "inkling2_hilo_gemm_flat_gfx12.e1156864c6d2a62b.hsaco",
+  "generated_unix_seconds": 1796344064,
+  "source": "inkling2_hilo_gemm_flat_gfx12.f8d2612ee87923d6.hip",
+  "output": "inkling2_hilo_gemm_flat_gfx12.f8d2612ee87923d6.hsaco",
   "arch": "gfx1201",
   "wavefront": "wave32",
   "scheduler_profile": "default",
@@ -14,9 +14,9 @@
     "hipfire-kernel-cache",
     "inkling2_hilo_gemm_flat_gfx12"
   ],
-  "source_sha256": "79843d10d013ffddf794f2341a092c5c9002f850acd44b563ca787abc182a9a2",
+  "source_sha256": "5bd108de2b2063f1f958537b06d645aa7d3300aada86e2198ac3e7d11117024c",
   "support_header_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
-  "output_sha256": "b51f95c58aa13d3d4875f13b3c237481c51c4a76b78a346512b544d49d99d24e",
+  "output_sha256": "26ba53a91a6c837bdc7696b052298718b53343be49a7bef28d249bc9822be04e",
   "inspection": {
     "bundle_target": "hipv4-amdgcn-amd-amdhsa--gfx1201",
     "identity": {
@@ -537,9 +537,516 @@
         }
       },
       {
+        "name": "inkling2_gemm_hilo_h16",
+        "wavefront_size": 32,
+        "vgpr_count": 117,
+        "sgpr_count": 23,
+        "vgpr_spill_count": 0,
+        "sgpr_spill_count": 0,
+        "private_segment_fixed_size": 0,
+        "mutable_read_cache": "vmem_only",
+        "arguments": [
+          {
+            "offset": 0,
+            "size": 32,
+            "value_kind": "by_value",
+            "address_space": null,
+            "actual_access": null
+          },
+          {
+            "offset": 32,
+            "size": 32,
+            "value_kind": "by_value",
+            "address_space": null,
+            "actual_access": null
+          },
+          {
+            "offset": 64,
+            "size": 32,
+            "value_kind": "by_value",
+            "address_space": null,
+            "actual_access": null
+          },
+          {
+            "offset": 96,
+            "size": 4,
+            "value_kind": "by_value",
+            "address_space": null,
+            "actual_access": null
+          },
+          {
+            "offset": 100,
+            "size": 4,
+            "value_kind": "by_value",
+            "address_space": null,
+            "actual_access": null
+          },
+          {
+            "offset": 104,
+            "size": 4,
+            "value_kind": "by_value",
+            "address_space": null,
+            "actual_access": null
+          },
+          {
+            "offset": 112,
+            "size": 4,
+            "value_kind": "hidden_block_count_x",
+            "address_space": null,
+            "actual_access": null
+          },
+          {
+            "offset": 116,
+            "size": 4,
+            "value_kind": "hidden_block_count_y",
+            "address_space": null,
+            "actual_access": null
+          },
+          {
+            "offset": 120,
+            "size": 4,
+            "value_kind": "hidden_block_count_z",
+            "address_space": null,
+            "actual_access": null
+          },
+          {
+            "offset": 124,
+            "size": 2,
+            "value_kind": "hidden_group_size_x",
+            "address_space": null,
+            "actual_access": null
+          },
+          {
+            "offset": 126,
+            "size": 2,
+            "value_kind": "hidden_group_size_y",
+            "address_space": null,
+            "actual_access": null
+          },
+          {
+            "offset": 128,
+            "size": 2,
+            "value_kind": "hidden_group_size_z",
+            "address_space": null,
+            "actual_access": null
+          },
+          {
+            "offset": 130,
+            "size": 2,
+            "value_kind": "hidden_remainder_x",
+            "address_space": null,
+            "actual_access": null
+          },
+          {
+            "offset": 132,
+            "size": 2,
+            "value_kind": "hidden_remainder_y",
+            "address_space": null,
+            "actual_access": null
+          },
+          {
+            "offset": 134,
+            "size": 2,
+            "value_kind": "hidden_remainder_z",
+            "address_space": null,
+            "actual_access": null
+          },
+          {
+            "offset": 152,
+            "size": 8,
+            "value_kind": "hidden_global_offset_x",
+            "address_space": null,
+            "actual_access": null
+          },
+          {
+            "offset": 160,
+            "size": 8,
+            "value_kind": "hidden_global_offset_y",
+            "address_space": null,
+            "actual_access": null
+          },
+          {
+            "offset": 168,
+            "size": 8,
+            "value_kind": "hidden_global_offset_z",
+            "address_space": null,
+            "actual_access": null
+          },
+          {
+            "offset": 176,
+            "size": 2,
+            "value_kind": "hidden_grid_dims",
+            "address_space": null,
+            "actual_access": null
+          },
+          {
+            "offset": 232,
+            "size": 4,
+            "value_kind": "hidden_dynamic_lds_size",
+            "address_space": null,
+            "actual_access": null
+          }
+        ],
+        "instructions": {
+          "static_instructions": 942,
+          "buffer_loads": 0,
+          "buffer_stores": 0,
+          "global_loads": 16,
+          "global_stores": 16,
+          "flat_loads": 0,
+          "flat_stores": 0,
+          "scalar_loads": 5,
+          "kernarg_scalar_loads": 5,
+          "scalar_buffer_loads": 0,
+          "unknown_scalar_loads": 0,
+          "wait_instructions": 200,
+          "delay_alu_instructions": 90,
+          "memory_clause_instructions": 4,
+          "max_consecutive_vmem_instructions": 4
+        }
+      },
+      {
+        "name": "inkling2_gemm_hilo_h16_n32",
+        "wavefront_size": 32,
+        "vgpr_count": 187,
+        "sgpr_count": 24,
+        "vgpr_spill_count": 0,
+        "sgpr_spill_count": 0,
+        "private_segment_fixed_size": 0,
+        "mutable_read_cache": "vmem_only",
+        "arguments": [
+          {
+            "offset": 0,
+            "size": 32,
+            "value_kind": "by_value",
+            "address_space": null,
+            "actual_access": null
+          },
+          {
+            "offset": 32,
+            "size": 32,
+            "value_kind": "by_value",
+            "address_space": null,
+            "actual_access": null
+          },
+          {
+            "offset": 64,
+            "size": 32,
+            "value_kind": "by_value",
+            "address_space": null,
+            "actual_access": null
+          },
+          {
+            "offset": 96,
+            "size": 4,
+            "value_kind": "by_value",
+            "address_space": null,
+            "actual_access": null
+          },
+          {
+            "offset": 100,
+            "size": 4,
+            "value_kind": "by_value",
+            "address_space": null,
+            "actual_access": null
+          },
+          {
+            "offset": 104,
+            "size": 4,
+            "value_kind": "by_value",
+            "address_space": null,
+            "actual_access": null
+          },
+          {
+            "offset": 112,
+            "size": 4,
+            "value_kind": "hidden_block_count_x",
+            "address_space": null,
+            "actual_access": null
+          },
+          {
+            "offset": 116,
+            "size": 4,
+            "value_kind": "hidden_block_count_y",
+            "address_space": null,
+            "actual_access": null
+          },
+          {
+            "offset": 120,
+            "size": 4,
+            "value_kind": "hidden_block_count_z",
+            "address_space": null,
+            "actual_access": null
+          },
+          {
+            "offset": 124,
+            "size": 2,
+            "value_kind": "hidden_group_size_x",
+            "address_space": null,
+            "actual_access": null
+          },
+          {
+            "offset": 126,
+            "size": 2,
+            "value_kind": "hidden_group_size_y",
+            "address_space": null,
+            "actual_access": null
+          },
+          {
+            "offset": 128,
+            "size": 2,
+            "value_kind": "hidden_group_size_z",
+            "address_space": null,
+            "actual_access": null
+          },
+          {
+            "offset": 130,
+            "size": 2,
+            "value_kind": "hidden_remainder_x",
+            "address_space": null,
+            "actual_access": null
+          },
+          {
+            "offset": 132,
+            "size": 2,
+            "value_kind": "hidden_remainder_y",
+            "address_space": null,
+            "actual_access": null
+          },
+          {
+            "offset": 134,
+            "size": 2,
+            "value_kind": "hidden_remainder_z",
+            "address_space": null,
+            "actual_access": null
+          },
+          {
+            "offset": 152,
+            "size": 8,
+            "value_kind": "hidden_global_offset_x",
+            "address_space": null,
+            "actual_access": null
+          },
+          {
+            "offset": 160,
+            "size": 8,
+            "value_kind": "hidden_global_offset_y",
+            "address_space": null,
+            "actual_access": null
+          },
+          {
+            "offset": 168,
+            "size": 8,
+            "value_kind": "hidden_global_offset_z",
+            "address_space": null,
+            "actual_access": null
+          },
+          {
+            "offset": 176,
+            "size": 2,
+            "value_kind": "hidden_grid_dims",
+            "address_space": null,
+            "actual_access": null
+          },
+          {
+            "offset": 232,
+            "size": 4,
+            "value_kind": "hidden_dynamic_lds_size",
+            "address_space": null,
+            "actual_access": null
+          }
+        ],
+        "instructions": {
+          "static_instructions": 1569,
+          "buffer_loads": 0,
+          "buffer_stores": 0,
+          "global_loads": 24,
+          "global_stores": 32,
+          "flat_loads": 0,
+          "flat_stores": 0,
+          "scalar_loads": 5,
+          "kernarg_scalar_loads": 5,
+          "scalar_buffer_loads": 0,
+          "unknown_scalar_loads": 0,
+          "wait_instructions": 320,
+          "delay_alu_instructions": 141,
+          "memory_clause_instructions": 4,
+          "max_consecutive_vmem_instructions": 6
+        }
+      },
+      {
+        "name": "inkling2_gemm_hilo_h16_r1",
+        "wavefront_size": 32,
+        "vgpr_count": 84,
+        "sgpr_count": 20,
+        "vgpr_spill_count": 0,
+        "sgpr_spill_count": 0,
+        "private_segment_fixed_size": 0,
+        "mutable_read_cache": "vmem_only",
+        "arguments": [
+          {
+            "offset": 0,
+            "size": 32,
+            "value_kind": "by_value",
+            "address_space": null,
+            "actual_access": null
+          },
+          {
+            "offset": 32,
+            "size": 32,
+            "value_kind": "by_value",
+            "address_space": null,
+            "actual_access": null
+          },
+          {
+            "offset": 64,
+            "size": 32,
+            "value_kind": "by_value",
+            "address_space": null,
+            "actual_access": null
+          },
+          {
+            "offset": 96,
+            "size": 4,
+            "value_kind": "by_value",
+            "address_space": null,
+            "actual_access": null
+          },
+          {
+            "offset": 100,
+            "size": 4,
+            "value_kind": "by_value",
+            "address_space": null,
+            "actual_access": null
+          },
+          {
+            "offset": 104,
+            "size": 4,
+            "value_kind": "by_value",
+            "address_space": null,
+            "actual_access": null
+          },
+          {
+            "offset": 112,
+            "size": 4,
+            "value_kind": "hidden_block_count_x",
+            "address_space": null,
+            "actual_access": null
+          },
+          {
+            "offset": 116,
+            "size": 4,
+            "value_kind": "hidden_block_count_y",
+            "address_space": null,
+            "actual_access": null
+          },
+          {
+            "offset": 120,
+            "size": 4,
+            "value_kind": "hidden_block_count_z",
+            "address_space": null,
+            "actual_access": null
+          },
+          {
+            "offset": 124,
+            "size": 2,
+            "value_kind": "hidden_group_size_x",
+            "address_space": null,
+            "actual_access": null
+          },
+          {
+            "offset": 126,
+            "size": 2,
+            "value_kind": "hidden_group_size_y",
+            "address_space": null,
+            "actual_access": null
+          },
+          {
+            "offset": 128,
+            "size": 2,
+            "value_kind": "hidden_group_size_z",
+            "address_space": null,
+            "actual_access": null
+          },
+          {
+            "offset": 130,
+            "size": 2,
+            "value_kind": "hidden_remainder_x",
+            "address_space": null,
+            "actual_access": null
+          },
+          {
+            "offset": 132,
+            "size": 2,
+            "value_kind": "hidden_remainder_y",
+            "address_space": null,
+            "actual_access": null
+          },
+          {
+            "offset": 134,
+            "size": 2,
+            "value_kind": "hidden_remainder_z",
+            "address_space": null,
+            "actual_access": null
+          },
+          {
+            "offset": 152,
+            "size": 8,
+            "value_kind": "hidden_global_offset_x",
+            "address_space": null,
+            "actual_access": null
+          },
+          {
+            "offset": 160,
+            "size": 8,
+            "value_kind": "hidden_global_offset_y",
+            "address_space": null,
+            "actual_access": null
+          },
+          {
+            "offset": 168,
+            "size": 8,
+            "value_kind": "hidden_global_offset_z",
+            "address_space": null,
+            "actual_access": null
+          },
+          {
+            "offset": 176,
+            "size": 2,
+            "value_kind": "hidden_grid_dims",
+            "address_space": null,
+            "actual_access": null
+          },
+          {
+            "offset": 232,
+            "size": 4,
+            "value_kind": "hidden_dynamic_lds_size",
+            "address_space": null,
+            "actual_access": null
+          }
+        ],
+        "instructions": {
+          "static_instructions": 705,
+          "buffer_loads": 0,
+          "buffer_stores": 0,
+          "global_loads": 12,
+          "global_stores": 8,
+          "flat_loads": 0,
+          "flat_stores": 0,
+          "scalar_loads": 5,
+          "kernarg_scalar_loads": 5,
+          "scalar_buffer_loads": 0,
+          "unknown_scalar_loads": 0,
+          "wait_instructions": 148,
+          "delay_alu_instructions": 58,
+          "memory_clause_instructions": 3,
+          "max_consecutive_vmem_instructions": 3
+        }
+      },
+      {
         "name": "inkling2_control_up_blend_hilo",
         "wavefront_size": 32,
-        "vgpr_count": 151,
+        "vgpr_count": 117,
         "sgpr_count": 22,
         "vgpr_spill_count": 0,
         "sgpr_spill_count": 0,
@@ -709,10 +1216,10 @@
           }
         ],
         "instructions": {
-          "static_instructions": 1985,
+          "static_instructions": 1690,
           "buffer_loads": 0,
           "buffer_stores": 0,
-          "global_loads": 40,
+          "global_loads": 32,
           "global_stores": 8,
           "flat_loads": 0,
           "flat_stores": 0,
@@ -720,10 +1227,10 @@
           "kernarg_scalar_loads": 8,
           "scalar_buffer_loads": 0,
           "unknown_scalar_loads": 0,
-          "wait_instructions": 446,
-          "delay_alu_instructions": 209,
-          "memory_clause_instructions": 6,
-          "max_consecutive_vmem_instructions": 6
+          "wait_instructions": 445,
+          "delay_alu_instructions": 215,
+          "memory_clause_instructions": 4,
+          "max_consecutive_vmem_instructions": 4
         }
       },
       {
@@ -959,9 +1466,241 @@
         }
       },
       {
+        "name": "inkling2_gemm_hilo_h16_r1_flat_gfx12",
+        "wavefront_size": 32,
+        "vgpr_count": 84,
+        "sgpr_count": 36,
+        "vgpr_spill_count": 0,
+        "sgpr_spill_count": 0,
+        "private_segment_fixed_size": 0,
+        "mutable_read_cache": "vmem_only",
+        "arguments": [
+          {
+            "offset": 0,
+            "size": 8,
+            "value_kind": "global_buffer",
+            "address_space": "global",
+            "actual_access": null
+          },
+          {
+            "offset": 8,
+            "size": 8,
+            "value_kind": "global_buffer",
+            "address_space": "global",
+            "actual_access": null
+          },
+          {
+            "offset": 16,
+            "size": 8,
+            "value_kind": "global_buffer",
+            "address_space": "global",
+            "actual_access": null
+          },
+          {
+            "offset": 24,
+            "size": 8,
+            "value_kind": "global_buffer",
+            "address_space": "global",
+            "actual_access": null
+          },
+          {
+            "offset": 32,
+            "size": 8,
+            "value_kind": "global_buffer",
+            "address_space": "global",
+            "actual_access": null
+          },
+          {
+            "offset": 40,
+            "size": 8,
+            "value_kind": "global_buffer",
+            "address_space": "global",
+            "actual_access": null
+          },
+          {
+            "offset": 48,
+            "size": 8,
+            "value_kind": "global_buffer",
+            "address_space": "global",
+            "actual_access": null
+          },
+          {
+            "offset": 56,
+            "size": 8,
+            "value_kind": "global_buffer",
+            "address_space": "global",
+            "actual_access": null
+          },
+          {
+            "offset": 64,
+            "size": 8,
+            "value_kind": "global_buffer",
+            "address_space": "global",
+            "actual_access": null
+          },
+          {
+            "offset": 72,
+            "size": 8,
+            "value_kind": "global_buffer",
+            "address_space": "global",
+            "actual_access": null
+          },
+          {
+            "offset": 80,
+            "size": 8,
+            "value_kind": "global_buffer",
+            "address_space": "global",
+            "actual_access": null
+          },
+          {
+            "offset": 88,
+            "size": 8,
+            "value_kind": "global_buffer",
+            "address_space": "global",
+            "actual_access": null
+          },
+          {
+            "offset": 96,
+            "size": 4,
+            "value_kind": "by_value",
+            "address_space": null,
+            "actual_access": null
+          },
+          {
+            "offset": 100,
+            "size": 4,
+            "value_kind": "by_value",
+            "address_space": null,
+            "actual_access": null
+          },
+          {
+            "offset": 104,
+            "size": 4,
+            "value_kind": "by_value",
+            "address_space": null,
+            "actual_access": null
+          },
+          {
+            "offset": 112,
+            "size": 4,
+            "value_kind": "hidden_block_count_x",
+            "address_space": null,
+            "actual_access": null
+          },
+          {
+            "offset": 116,
+            "size": 4,
+            "value_kind": "hidden_block_count_y",
+            "address_space": null,
+            "actual_access": null
+          },
+          {
+            "offset": 120,
+            "size": 4,
+            "value_kind": "hidden_block_count_z",
+            "address_space": null,
+            "actual_access": null
+          },
+          {
+            "offset": 124,
+            "size": 2,
+            "value_kind": "hidden_group_size_x",
+            "address_space": null,
+            "actual_access": null
+          },
+          {
+            "offset": 126,
+            "size": 2,
+            "value_kind": "hidden_group_size_y",
+            "address_space": null,
+            "actual_access": null
+          },
+          {
+            "offset": 128,
+            "size": 2,
+            "value_kind": "hidden_group_size_z",
+            "address_space": null,
+            "actual_access": null
+          },
+          {
+            "offset": 130,
+            "size": 2,
+            "value_kind": "hidden_remainder_x",
+            "address_space": null,
+            "actual_access": null
+          },
+          {
+            "offset": 132,
+            "size": 2,
+            "value_kind": "hidden_remainder_y",
+            "address_space": null,
+            "actual_access": null
+          },
+          {
+            "offset": 134,
+            "size": 2,
+            "value_kind": "hidden_remainder_z",
+            "address_space": null,
+            "actual_access": null
+          },
+          {
+            "offset": 152,
+            "size": 8,
+            "value_kind": "hidden_global_offset_x",
+            "address_space": null,
+            "actual_access": null
+          },
+          {
+            "offset": 160,
+            "size": 8,
+            "value_kind": "hidden_global_offset_y",
+            "address_space": null,
+            "actual_access": null
+          },
+          {
+            "offset": 168,
+            "size": 8,
+            "value_kind": "hidden_global_offset_z",
+            "address_space": null,
+            "actual_access": null
+          },
+          {
+            "offset": 176,
+            "size": 2,
+            "value_kind": "hidden_grid_dims",
+            "address_space": null,
+            "actual_access": null
+          },
+          {
+            "offset": 232,
+            "size": 4,
+            "value_kind": "hidden_dynamic_lds_size",
+            "address_space": null,
+            "actual_access": null
+          }
+        ],
+        "instructions": {
+          "static_instructions": 730,
+          "buffer_loads": 0,
+          "buffer_stores": 0,
+          "global_loads": 0,
+          "global_stores": 0,
+          "flat_loads": 12,
+          "flat_stores": 8,
+          "scalar_loads": 4,
+          "kernarg_scalar_loads": 4,
+          "scalar_buffer_loads": 0,
+          "unknown_scalar_loads": 0,
+          "wait_instructions": 147,
+          "delay_alu_instructions": 53,
+          "memory_clause_instructions": 2,
+          "max_consecutive_vmem_instructions": 3
+        }
+      },
+      {
         "name": "inkling2_control_up_blend_hilo_flat_gfx12",
         "wavefront_size": 32,
-        "vgpr_count": 150,
+        "vgpr_count": 117,
         "sgpr_count": 54,
         "vgpr_spill_count": 0,
         "sgpr_spill_count": 0,
@@ -1257,21 +1996,21 @@
           }
         ],
         "instructions": {
-          "static_instructions": 2031,
+          "static_instructions": 1731,
           "buffer_loads": 0,
           "buffer_stores": 0,
           "global_loads": 0,
           "global_stores": 0,
-          "flat_loads": 40,
+          "flat_loads": 32,
           "flat_stores": 8,
           "scalar_loads": 5,
           "kernarg_scalar_loads": 5,
           "scalar_buffer_loads": 0,
           "unknown_scalar_loads": 0,
-          "wait_instructions": 442,
-          "delay_alu_instructions": 205,
-          "memory_clause_instructions": 4,
-          "max_consecutive_vmem_instructions": 6
+          "wait_instructions": 437,
+          "delay_alu_instructions": 212,
+          "memory_clause_instructions": 2,
+          "max_consecutive_vmem_instructions": 4
         }
       }
     ]

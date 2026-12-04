@@ -360,6 +360,7 @@ fn close_rows(rows: &[Row], split: bool) -> Result<Vec<Row>, String> {
                 out.push(keep("inkling2_control_up_blend_hilo_flat_gfx12"))
             }
             "inkling2_gemm_hilo_f32_r1" => out.push(keep("inkling2_gemm_hilo_f32_r1_flat_gfx12")),
+            "inkling2_gemm_hilo_h16_r1" => out.push(keep("inkling2_gemm_hilo_h16_r1_flat_gfx12")),
             "moe_grouped_qt44_a8_sym_gfx1201_nt2r1" => {
                 // EXPERT-M1 (product default on exact gfx1201): the same 72-byte kernarg image, grid x * 4 (R1 5.1);
                 // K at +52 picks the projection (gate/up 2304, down 1280).

@@ -24,3 +24,8 @@
   `inkling2_gemm_hilo_h16_r1_flat_gfx11` carries the controller down projection and
   `inkling2_control_up_blend_hilo_flat_gfx11` reads the F16 gain / forget; the F32 flat object serves only
   the dynamic conv taps. Outputs stay bit-identical to the F32-weight formulation.
+- On exact gfx1201 (R9700) the owned decode program's flat hi/lo objects read the compact backing as well: the new
+  `inkling2_gemm_hilo_h16_r1_flat_gfx12` carries the controller down projection and
+  `inkling2_control_up_blend_hilo_flat_gfx12` reads the F16 gain / forget; the F32 flat object serves only the
+  attention sinks and the dynamic conv taps. The flat module's loaded object, its certification fixture and the
+  owned-program corpus lists change accordingly. Outputs stay bit-identical to the F32-weight formulation.

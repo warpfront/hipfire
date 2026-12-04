@@ -1891,7 +1891,7 @@ mod tests {
         assert_eq!(red_bytes(split_k(64), 16), 0);
     }
 
-    /// The gfx12 flat object is the stock gfx12 hi/lo source byte for byte with the two flat kernels
+    /// The gfx12 flat object is the stock gfx12 hi/lo source byte for byte with the three flat kernels
     /// appended (the incumbent kernels stay in the object, so the incumbent text is the prefix).
     #[test]
     fn gfx12_flat_source_is_the_stock_source_plus_the_flat_kernels() {
@@ -1900,19 +1900,22 @@ mod tests {
         let tail = &flat[INKLING2_HILO_HIP_SRC.len()..];
         for sym in [
             INKLING2_GEMM_HILO_F32_R1_FLAT_GFX12,
+            INKLING2_GEMM_HILO_H16_R1_FLAT_GFX12,
             INKLING2_CONTROL_UP_BLEND_HILO_FLAT_GFX12,
         ] {
             assert_eq!(tail.matches(&format!("void {sym}(")).count(), 1, "{sym}");
         }
         assert!(!INKLING2_HILO_HIP_SRC.contains("_flat_gfx12"));
-        assert_eq!(tail.matches("__launch_bounds__(256)").count(), 2);
+        assert_eq!(tail.matches("__launch_bounds__(256)").count(), 3);
         // Tile parameters and epilogues of the incumbent kernels.
         let inc = INKLING2_HILO_HIP_SRC;
         assert!(tail.contains("hl_tile<1, 1, 1, 4>("));
-        assert!(tail.contains("hl_tile<1, 1, 2, 4>("));
+        assert!(tail.contains("hl_tile_h16<1, 1, 1, 4>("));
+        assert!(tail.contains("hl_tile_h16<1, 1, 2, 4>("));
         assert!(
             inc.contains("hl_gemm<1, 1, 4>(W, X, Y, M, K, N, red)")
-                && inc.contains("hl_tile<1, 1, 2, 4>(")
+                && inc.contains("hl_gemm_h16<1, 1, 4>(W, X, Y, M, K, N, red)")
+                && inc.contains("hl_tile_h16<1, 1, 2, 4>(")
         );
         for line in [
             "out[i] = c - f * c + a * msg[i];",
@@ -1923,7 +1926,7 @@ mod tests {
         }
     }
 
-    /// The source text is pinned: a change moves the loaded object away from the certified `b51f95c5…`.
+    /// The source text is pinned: a change moves the loaded object away from the certified fixture.
     #[test]
     fn gfx12_flat_source_digest_is_pinned() {
         use sha2::{Digest, Sha256};
@@ -1931,7 +1934,7 @@ mod tests {
         let hex: String = d.iter().map(|b| format!("{b:02x}")).collect();
         assert_eq!(
             hex,
-            "79843d10d013ffddf794f2341a092c5c9002f850acd44b563ca787abc182a9a2"
+            "5bd108de2b2063f1f958537b06d645aa7d3300aada86e2198ac3e7d11117024c"
         );
     }
 
@@ -1950,6 +1953,11 @@ mod tests {
             .zip((0..12).map(|i| 8 * i).chain([96, 100, 104]))
             .collect();
         assert_eq!(gemm, want);
+        let h16 = kernel_params(
+            INKLING2_HILO_FLAT_GFX12_HIP_SRC,
+            INKLING2_GEMM_HILO_H16_R1_FLAT_GFX12,
+        );
+        assert_eq!(h16, want);
         let blend = kernel_params(
             INKLING2_HILO_FLAT_GFX12_HIP_SRC,
             INKLING2_CONTROL_UP_BLEND_HILO_FLAT_GFX12,

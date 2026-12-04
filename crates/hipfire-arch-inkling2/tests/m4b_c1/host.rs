@@ -43,8 +43,10 @@ pub const HILO_DOWN_SYMBOL: &str = "inkling2_hilo_down_pm_gfx1100";
 /// The same node family on exact gfx1151: the by-value flattened hilo down + dyn-tap object (the gfx1100 symbol
 /// above is the PM twin); the grid triples are the same (8 / 24 / 24).
 pub const HALO_HILO_DOWN_SYMBOL: &str = "inkling2_gemm_hilo_f32_r1_flat_gfx11";
-/// The same node family on exact gfx1201 (R9): the flat hi/lo r1 object (48 sinks + 56 down, one symbol).
+/// The same node family on exact gfx1201 (R9): the flat hi/lo r1 object, F32 weights (48 sinks + 8 dynamic taps)
+/// and compact-F16 weights (the 48 controller downs, [`R9_HILO_H_SYMBOL`]).
 pub const R9_HILO_SYMBOL: &str = "inkling2_gemm_hilo_f32_r1_flat_gfx12";
+pub const R9_HILO_H_SYMBOL: &str = "inkling2_gemm_hilo_h16_r1_flat_gfx12";
 pub const HALO_HILO_DOWN_H_SYMBOL: &str = "inkling2_gemm_hilo_h16_r1_flat_gfx11";
 pub const HILO_DOWN_H_SYMBOL: &str = "inkling2_hilo_down_h_pm_gfx1100";
 
@@ -357,7 +359,12 @@ fn census_key_r9(
     let census = census_of_for(arch, symbols.iter().copied());
     let approved = approved_census_route(arch, kv_f16, mode);
     let want_nodes: usize = approved.values().sum();
-    let hilo = nodes.iter().filter(|n| n.symbol == R9_HILO_SYMBOL).count();
+    let hilo_f32 = nodes.iter().filter(|n| n.symbol == R9_HILO_SYMBOL).count();
+    let hilo_h16 = nodes
+        .iter()
+        .filter(|n| n.symbol == R9_HILO_H_SYMBOL)
+        .count();
+    let hilo = hilo_f32 + hilo_h16;
     let discharged = authored.discharged.len();
     let (index_problem, index_shas, index_digest) = corpus_index();
     let mut no_kref = 0usize;
@@ -381,9 +388,9 @@ fn census_key_r9(
     if census != approved {
         why.push("census differs from the approved R9 census".into());
     }
-    if hilo != 104 {
+    if (hilo_f32, hilo_h16) != (56, 48) {
         why.push(format!(
-            "flat hi/lo r1 nodes {hilo} (want 104: 48 sink + 56 down)"
+            "flat hi/lo r1 nodes F32 {hilo_f32} / F16 {hilo_h16} (want 56: 48 sink + 8 dynamic tap, 48: controller down)"
         ));
     }
     if nodes.len() != want_nodes {

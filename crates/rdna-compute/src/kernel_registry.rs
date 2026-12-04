@@ -6681,8 +6681,12 @@ pub fn entries(arch: &str, extra_flags: &str) -> Result<Vec<KernelEntry>, Regist
                 "inkling2_gemm_hilo_f32",
                 "inkling2_gemm_hilo_f32_n32",
                 "inkling2_gemm_hilo_f32_r1",
+                "inkling2_gemm_hilo_h16",
+                "inkling2_gemm_hilo_h16_n32",
+                "inkling2_gemm_hilo_h16_r1",
                 "inkling2_control_up_blend_hilo",
                 "inkling2_gemm_hilo_f32_r1_flat_gfx12",
+                "inkling2_gemm_hilo_h16_r1_flat_gfx12",
                 "inkling2_control_up_blend_hilo_flat_gfx12"
             ]
         );

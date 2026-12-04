@@ -551,8 +551,8 @@ fn the_owned_gfx1151_programs_are_the_stock_body_with_every_open_family_closed()
 /// (`CENSUS.md` section 4, the route row as the owned top-k + producer pair): F16 855 listed + 169 = 1,024;
 /// Q8 951 listed (F16 plus the 96 KV-write launches) + 169 = 1,120.
 const OWNED_R9_PROGRAMS: [(&str, usize, usize, usize); 2] = [
-    ("inkling2-owned-decode-f16-gfx1201", 22, 855, 1024),
-    ("inkling2-owned-decode-q8-gfx1201", 24, 951, 1120),
+    ("inkling2-owned-decode-f16-gfx1201", 23, 855, 1024),
+    ("inkling2-owned-decode-q8-gfx1201", 25, 951, 1120),
 ];
 const OWNED_R9_PM_LAUNCHES: usize = 169;
 
@@ -563,14 +563,14 @@ const OWNED_R9_FUSED_PROGRAMS: [(&str, &str, usize, usize, usize); 2] = [
     (
         "inkling2-owned-decode-f16-fused-gfx1201",
         "inkling2-owned-decode-f16-gfx1201",
-        21,
+        22,
         807,
         976,
     ),
     (
         "inkling2-owned-decode-q8-fused-gfx1201",
         "inkling2-owned-decode-q8-gfx1201",
-        23,
+        24,
         903,
         1072,
     ),
@@ -580,18 +580,19 @@ const OWNED_R9_FUSED_PROGRAMS: [(&str, &str, usize, usize, usize); 2] = [
 fn the_owned_gfx1201_programs_are_the_stock_body_with_every_open_family_closed() {
     // Incumbent nodes of the stock gfx1201 body that are open (Unknown) or merged into a closure object, or
     // are the hipcc mix the pinned twins replace.
-    const DROPPED: [&str; 8] = [
+    const DROPPED: [&str; 9] = [
         "inkling2_fz_mix_norm_rot_split_f32",
         "inkling2_fz_mix_norm_rot_f32",
         "inkling2_fz_gemv_mq4v2_segs",
         "inkling2_gemm_hilo_f32_r1",
+        "inkling2_gemm_hilo_h16_r1",
         "inkling2_control_up_blend_hilo",
         "inkling2_fz_route_row_f32",
         "inkling2_attn_fa2_partial_pos_gfx1201",
         "inkling2_fz_attn_post_decode_f32",
     ];
     // `(symbol, module, launches)` of each closure object; the partial differs per KV codec.
-    const CLOSED: [(&str, &str, usize); 7] = [
+    const CLOSED: [(&str, &str, usize); 8] = [
         (
             "inkling2_fz_gemv_mq4v2_segs_flat",
             "inkling2_fuse_row_segs_flat_gfx12",
@@ -600,7 +601,12 @@ fn the_owned_gfx1201_programs_are_the_stock_body_with_every_open_family_closed()
         (
             "inkling2_gemm_hilo_f32_r1_flat_gfx12",
             "inkling2_hilo_gemm_flat_gfx12",
-            104,
+            56,
+        ),
+        (
+            "inkling2_gemm_hilo_h16_r1_flat_gfx12",
+            "inkling2_hilo_gemm_flat_gfx12",
+            48,
         ),
         (
             "inkling2_control_up_blend_hilo_flat_gfx12",

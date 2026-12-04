@@ -2144,7 +2144,8 @@ mod tests {
     }
 
     /// On gfx1201 the decode shapes and the sink run on the flat gfx12 objects over the gfx1100 PM domain plus the
-    /// sink; every other shape stays the incumbent, and nothing is ever a PM or gfx11 sink launch there.
+    /// sink (the controller down on the compact-F16 object, the sink and dynamic taps on the F32 one); every other
+    /// shape stays the incumbent, and nothing is ever a PM or gfx11 sink launch there.
     #[test]
     fn r9_hilo_decode_shapes_run_on_the_flat_objects() {
         for o in isa::DECODE_STEP {
@@ -2152,7 +2153,12 @@ mod tests {
                 HiloEngine::Pm | HiloEngine::HipccSinkOwned => HiloEngine::HipccFlat,
                 e => e,
             };
-            assert_eq!(r9_hilo_down_engine(o.m, o.k, o.p), want, "{o:?}");
+            let wfmt = if o.kind == isa::LaunchKind::Controller {
+                HiloWeights::F16
+            } else {
+                HiloWeights::F32
+            };
+            assert_eq!(r9_hilo_down_engine(o.m, o.k, o.p, wfmt), want, "{o:?}");
             if o.kind == isa::LaunchKind::Controller {
                 assert_eq!(
                     r9_hilo_blend_engine(2304, 64, o.p),
@@ -2161,49 +2167,80 @@ mod tests {
                 );
             }
         }
-        for m in [0, 8, 16, 24, 32, 48, 64, 80, 128, 2304] {
-            for k in [0, 64, 1152, 2304, 3456, 4608, 5760] {
-                for p in 0..=5 {
-                    let (down, blend) = (hilo_down_engine(m, k, p), hilo_blend_engine(m, k, p));
-                    let (rd, rb) = (r9_hilo_down_engine(m, k, p), r9_hilo_blend_engine(m, k, p));
-                    assert!(rd != HiloEngine::Pm && rd != HiloEngine::HipccSinkOwned);
-                    assert_ne!(rb, HiloEngine::Pm);
-                    assert_eq!(
-                        rd == HiloEngine::HipccFlat,
-                        matches!(down, HiloEngine::Pm | HiloEngine::HipccSinkOwned),
-                        "{m} {k} {p}"
-                    );
-                    assert_eq!(rb == HiloEngine::HipccFlat, blend == HiloEngine::Pm);
-                    if rd != HiloEngine::HipccFlat {
-                        assert_eq!(rd, down);
-                    }
-                    if rb != HiloEngine::HipccFlat {
-                        assert_eq!(rb, blend);
+        for wfmt in [HiloWeights::F32, HiloWeights::F16] {
+            for m in [0, 8, 16, 24, 32, 48, 64, 80, 128, 2304] {
+                for k in [0, 64, 1152, 2304, 3456, 4608, 5760] {
+                    for p in 0..=5 {
+                        let (down, blend) =
+                            (hilo_down_engine(m, k, p, wfmt), hilo_blend_engine(m, k, p));
+                        let (rd, rb) = (
+                            r9_hilo_down_engine(m, k, p, wfmt),
+                            r9_hilo_blend_engine(m, k, p),
+                        );
+                        assert!(rd != HiloEngine::Pm && rd != HiloEngine::HipccSinkOwned);
+                        assert_ne!(rb, HiloEngine::Pm);
+                        assert_eq!(
+                            rd == HiloEngine::HipccFlat,
+                            matches!(down, HiloEngine::Pm | HiloEngine::HipccSinkOwned),
+                            "{m} {k} {p}"
+                        );
+                        assert_eq!(rb == HiloEngine::HipccFlat, blend == HiloEngine::Pm);
+                        if rd != HiloEngine::HipccFlat {
+                            assert_eq!(rd, down);
+                        }
+                        if rb != HiloEngine::HipccFlat {
+                            assert_eq!(rb, blend);
+                        }
                     }
                 }
             }
         }
-        for (m, k, p) in [(64, 4608, 1), (64, 4608, 3), (32, 2304, 2), (24, 2304, 1)] {
+        // The decode occurrences, spelled out: controller down P=1 / P=3 (compact F16), dyn-tap P=2 and the
+        // sink P=1 (F32), blend P=1 / P=3 (compact F16).
+        for p in [1, 3] {
             assert_eq!(
-                r9_hilo_down_engine(m, k, p),
+                r9_hilo_down_engine(64, 4608, p, HiloWeights::F16),
+                HiloEngine::HipccFlat,
+                "{p}"
+            );
+        }
+        for (m, k, p) in [(32, 2304, 2), (24, 2304, 1)] {
+            assert_eq!(
+                r9_hilo_down_engine(m, k, p, HiloWeights::F32),
                 HiloEngine::HipccFlat,
                 "{m} {k} {p}"
             );
         }
+        // A controller down is never an F32 launch and the dynamic taps are never an F16 one.
+        assert_eq!(
+            r9_hilo_down_engine(64, 4608, 1, HiloWeights::F32),
+            HiloEngine::Hipcc
+        );
+        assert_eq!(
+            r9_hilo_down_engine(32, 2304, 2, HiloWeights::F16),
+            HiloEngine::Hipcc
+        );
         for p in [1, 3] {
             assert_eq!(r9_hilo_blend_engine(2304, 64, p), HiloEngine::HipccFlat);
         }
-        assert_eq!(r9_hilo_down_engine(24, 2304, 2), HiloEngine::Hipcc);
-        assert_eq!(r9_hilo_down_engine(16, 2304, 1), HiloEngine::Hipcc);
+        assert_eq!(
+            r9_hilo_down_engine(24, 2304, 2, HiloWeights::F32),
+            HiloEngine::Hipcc
+        );
+        assert_eq!(
+            r9_hilo_down_engine(16, 2304, 1, HiloWeights::F32),
+            HiloEngine::Hipcc
+        );
         assert_eq!(r9_hilo_blend_engine(2304, 128, 1), HiloEngine::Hipcc);
     }
 
-    /// The two gfx12 flat symbols are R9 hipcc objects of one module, owned on gfx1201 and nowhere else.
+    /// The three gfx12 flat symbols are R9 hipcc objects of one module, owned on gfx1201 and nowhere else.
     #[test]
     fn r9_flat_hilo_objects_are_registered_and_r9_only() {
         use crate::inkling2_hilo as hl;
         for sym in [
             hl::INKLING2_GEMM_HILO_F32_R1_FLAT_GFX12,
+            hl::INKLING2_GEMM_HILO_H16_R1_FLAT_GFX12,
             hl::INKLING2_CONTROL_UP_BLEND_HILO_FLAT_GFX12,
         ] {
             let h = R9_HIPCC_OBJECTS

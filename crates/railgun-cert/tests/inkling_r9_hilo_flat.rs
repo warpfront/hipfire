@@ -2,8 +2,9 @@
 // Copyright (c) 2026 Kaden Schutt
 // hipfire — see LICENSE and NOTICE in the project root.
 
-//! The exact-gfx1201 flat hi/lo object (`inkling2_hilo_gemm_flat_gfx12`: the one-row projection for the sink,
-//! controller down and dynamic tap, and the controller up+blend) is the hipcc object the runtime JIT compiles
+//! The exact-gfx1201 flat hi/lo object (`inkling2_hilo_gemm_flat_gfx12`: the one-row projection for the sink and
+//! dynamic tap (F32 weights) and for the controller down (compact F16 weights), and the controller up+blend) is
+//! the hipcc object the runtime JIT compiles
 //! (`--genco --offload-arch=gfx1201 -O3 --no-offload-compress -fuse-cuid=none -mcode-object-version=6`,
 //! byte for byte, sha256 pinned below) with the radiowave sidecar the same compile wrote (file names made
 //! bare). Every flat kernel the owned program launches certifies Proven: no witness, no sealed table, no
@@ -12,10 +13,11 @@ use railgun_cert::{certify, KernelRecord, Receipt, STATUS_PROVEN};
 
 const OBJECT: &[u8] = include_bytes!("fixtures/inkling2_hilo_flat.gfx1201.hsaco");
 const SIDECAR: &str = include_str!("fixtures/inkling2_hilo_flat.gfx1201.radiowave.json");
-const OBJECT_SHA: &str = "b51f95c58aa13d3d4875f13b3c237481c51c4a76b78a346512b544d49d99d24e";
-const ELF_SHA: &str = "7baa3da72664cd8581ddfbb7e890f352b3994cd9097bdebf3c142c2b6388dd5c";
-const SYMBOLS: [&str; 2] = [
+const OBJECT_SHA: &str = "26ba53a91a6c837bdc7696b052298718b53343be49a7bef28d249bc9822be04e";
+const ELF_SHA: &str = "2a85601a572b151225a671c397c63eade0091d2484831601b9cc41a6ed2a0b78";
+const SYMBOLS: [&str; 3] = [
     "inkling2_gemm_hilo_f32_r1_flat_gfx12",
+    "inkling2_gemm_hilo_h16_r1_flat_gfx12",
     "inkling2_control_up_blend_hilo_flat_gfx12",
 ];
 

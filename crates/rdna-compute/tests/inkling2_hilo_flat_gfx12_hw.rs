@@ -3,9 +3,10 @@
 // hipfire — see LICENSE and NOTICE in the project root.
 
 //! Hardware gate (exact gfx1201, R9700) for the by-value-flattened hi/lo decode kernels
-//! `Gpu::inkling2_gemm_hilo_f32_r1_flat` (`inkling2_gemm_hilo_f32_r1_flat_gfx12`) and
-//! `Gpu::inkling2_control_up_blend_hilo_flat` (`inkling2_control_up_blend_hilo_flat_gfx12`, module
-//! `inkling2_hilo_gemm_flat_gfx12`, object `b51f95c5…`) against the
+//! `Gpu::inkling2_gemm_hilo_r1_flat` (`inkling2_gemm_hilo_f32_r1_flat_gfx12` for F32 weights,
+//! `inkling2_gemm_hilo_h16_r1_flat_gfx12` for the compact F16 controller backing) and
+//! `Gpu::inkling2_control_up_blend_hilo_flat` (`inkling2_control_up_blend_hilo_flat_gfx12`, F16 gain / forget,
+//! module `inkling2_hilo_gemm_flat_gfx12`) against the
 //! incumbent `Gpu::inkling2_gemm_hilo_f32` / `Gpu::inkling2_control_up_blend_hilo` (no owned scope active):
 //!
 //! * bitwise (`to_bits`, NaN payloads included) equal outputs for the decode shapes, controller
@@ -26,15 +27,17 @@
 //!   cargo test -p rdna-compute --release --test inkling2_hilo_flat_gfx12_hw -- --ignored --nocapture
 
 use rdna_compute::inkling2_hilo::{
-    Inkling2HiloBlend, Inkling2HiloGemm, INKLING2_CONTROL_UP_BLEND_HILO_FLAT_GFX12,
-    INKLING2_GEMM_HILO_F32_R1_FLAT_GFX12,
+    HiloWeights, Inkling2HiloBlend, Inkling2HiloGemm, INKLING2_CONTROL_UP_BLEND_HILO_FLAT_GFX12,
+    INKLING2_GEMM_HILO_F32_R1_FLAT_GFX12, INKLING2_GEMM_HILO_H16_R1_FLAT_GFX12,
 };
 use rdna_compute::{DType, Gpu, GpuTensor};
 use std::time::Instant;
 
 const GUARD: usize = 64;
 const KINDS: usize = 10;
-const DOWN_SHAPES: [(usize, usize); 3] = [(64, 4608), (32, 2304), (24, 2304)];
+/// `(m, k, compact F16 weights)`: the controller down is the compact backing, the dynamic tap and the sink
+/// stay F32.
+const DOWN_SHAPES: [(usize, usize, bool); 3] = [(64, 4608, true), (32, 2304, false), (24, 2304, false)];
 const BLEND_SHAPE: (usize, usize) = (2304, 64);
 
 struct Lcg(u64);
@@ -97,9 +100,39 @@ fn bits(v: &[f32]) -> Vec<u32> {
     v.iter().map(|f| f.to_bits()).collect()
 }
 
+/// Upload `v` into `t`: F32 words as they are, or (F16 tensor, the compact controller backing) rounded to F16.
 fn upload(gpu: &mut Gpu, t: &GpuTensor, v: &[f32]) {
-    let bytes: Vec<u8> = v.iter().flat_map(|f| f.to_bits().to_le_bytes()).collect();
+    let bytes: Vec<u8> = if t.dtype == DType::F16 {
+        v.iter()
+            .flat_map(|f| half::f16::from_f32(*f).to_bits().to_le_bytes())
+            .collect()
+    } else {
+        v.iter().flat_map(|f| f.to_bits().to_le_bytes()).collect()
+    };
     gpu.hip.memcpy_htod(&t.buf, &bytes).expect("upload");
+}
+
+/// The word the tensor must hold after `upload(v)`, widened to F32 bits for an F16 tensor.
+fn expect_bits(t: &GpuTensor, v: f32) -> u32 {
+    if t.dtype == DType::F16 {
+        half::f16::from_f32(v).to_f32().to_bits()
+    } else {
+        v.to_bits()
+    }
+}
+
+/// The tensor's words as F32 bits (an F16 tensor widened).
+fn download_in(gpu: &Gpu, t: &GpuTensor) -> Vec<u32> {
+    gpu.hip.device_synchronize().expect("sync");
+    if t.dtype == DType::F16 {
+        gpu.download_f16_bits(t)
+            .expect("download f16")
+            .iter()
+            .map(|b| half::f16::from_bits(*b).to_f32().to_bits())
+            .collect()
+    } else {
+        bits(&gpu.download_f32(t).expect("download"))
+    }
 }
 
 fn poison(gpu: &mut Gpu, t: &GpuTensor, word: u32) {
@@ -129,9 +162,11 @@ struct DownProblem {
 }
 
 impl DownProblem {
-    fn new(gpu: &mut Gpu, m: usize, k: usize) -> Self {
+    fn new(gpu: &mut Gpu, m: usize, k: usize, h16: bool) -> Self {
         DownProblem {
-            w: gpu.alloc_tensor(&[m * k], DType::F32).expect("w"),
+            w: gpu
+                .alloc_tensor(&[m * k], if h16 { DType::F16 } else { DType::F32 })
+                .expect("w"),
             x: gpu.alloc_tensor(&[k], DType::F32).expect("x"),
             ybuf: gpu
                 .alloc_tensor(&[GUARD + m + GUARD], DType::F32)
@@ -189,8 +224,14 @@ fn down_case(
             gpu.inkling2_gemm_hilo_f32(&problems, m, k, 1)
                 .expect("incumbent");
         } else {
-            gpu.inkling2_gemm_hilo_f32_r1_flat(&problems, m, k, 1)
-                .expect("flat");
+            gpu.inkling2_gemm_hilo_r1_flat(
+                &problems,
+                m,
+                k,
+                1,
+                HiloWeights::of(&probs[0].w).expect("weights"),
+            )
+            .expect("flat");
         }
         outs.push(probs.iter().map(|pr| download(gpu, &pr.ybuf)).collect());
     }
@@ -222,9 +263,13 @@ fn down_case(
         t.words += m;
     }
     for (pr, (w, x)) in probs.iter().zip(ops) {
-        let wb = bits(&gpu.download_f32(&pr.w).unwrap());
-        let xb = bits(&gpu.download_f32(&pr.x).unwrap());
-        t.inputs_mod += wb.iter().zip(w).filter(|(a, b)| **a != b.to_bits()).count();
+        let wb = download_in(gpu, &pr.w);
+        let xb = download_in(gpu, &pr.x);
+        t.inputs_mod += wb
+            .iter()
+            .zip(w)
+            .filter(|(a, b)| **a != expect_bits(&pr.w, **b))
+            .count();
         t.inputs_mod += xb.iter().zip(x).filter(|(a, b)| **a != b.to_bits()).count();
     }
     // Plant: the incumbent with the problems in swapped order must differ from the flat output.
@@ -276,8 +321,10 @@ fn down_flat_is_bitwise_incumbent() {
         .unwrap_or(1);
     let mut g = Lcg(0xf1a7_0000 + seed);
     let mut t = Tally::default();
-    for (m, k) in DOWN_SHAPES {
-        let probs: Vec<DownProblem> = (0..4).map(|_| DownProblem::new(&mut gpu, m, k)).collect();
+    for (m, k, h16) in DOWN_SHAPES {
+        let probs: Vec<DownProblem> = (0..4)
+            .map(|_| DownProblem::new(&mut gpu, m, k, h16))
+            .collect();
         for p in 1..=4usize {
             // Uniform class pairs over all problems, then a per-problem class rotation so each root slot
             // sees a different operand class, then mixed finite rows.
@@ -309,7 +356,7 @@ fn down_flat_is_bitwise_incumbent() {
         }
     }
     println!(
-        "hilo_flat_down seed={seed} arch={} symbol={INKLING2_GEMM_HILO_F32_R1_FLAT_GFX12} cases={} words={} nonfinite_words={} mismatches={} guard_violations={} unwritten_words={} modified_inputs={} plant_swapped_detected={}/{}",
+        "hilo_flat_down seed={seed} arch={} symbols={INKLING2_GEMM_HILO_F32_R1_FLAT_GFX12},{INKLING2_GEMM_HILO_H16_R1_FLAT_GFX12} cases={} words={} nonfinite_words={} mismatches={} guard_violations={} unwritten_words={} modified_inputs={} plant_swapped_detected={}/{}",
         gpu.arch, t.cases, t.words, t.nonfinite, t.mism, t.guard_bad, t.unwritten, t.inputs_mod, t.plant_diff, t.plant_cases
     );
     assert_eq!(t.mism, 0, "flat != incumbent");
@@ -335,8 +382,8 @@ struct BlendProblem {
 impl BlendProblem {
     fn new(gpu: &mut Gpu, m: usize, k: usize) -> Self {
         BlendProblem {
-            gw: gpu.alloc_tensor(&[m * k], DType::F32).expect("gw"),
-            fw: gpu.alloc_tensor(&[m * k], DType::F32).expect("fw"),
+            gw: gpu.alloc_tensor(&[m * k], DType::F16).expect("gw"),
+            fw: gpu.alloc_tensor(&[m * k], DType::F16).expect("fw"),
             g: gpu.alloc_tensor(&[k], DType::F32).expect("g"),
             cur: gpu.alloc_tensor(&[m], DType::F32).expect("cur"),
             msg: gpu.alloc_tensor(&[m], DType::F32).expect("msg"),
@@ -427,11 +474,11 @@ fn blend_case(
     }
     for (pr, o) in probs.iter().zip(ops) {
         for (tensor, v) in [&pr.gw, &pr.fw, &pr.g, &pr.cur, &pr.msg].into_iter().zip(o) {
-            let back = bits(&gpu.download_f32(tensor).unwrap());
+            let back = download_in(gpu, tensor);
             t.inputs_mod += back
                 .iter()
                 .zip(v)
-                .filter(|(a, b)| **a != b.to_bits())
+                .filter(|(a, b)| **a != expect_bits(tensor, **b))
                 .count();
         }
     }
@@ -533,11 +580,11 @@ fn flat_launchers_refuse_more_than_one_row() {
     if !on_r9(&gpu) {
         return;
     }
-    let (m, k) = DOWN_SHAPES[0];
+    let (m, k, _) = DOWN_SHAPES[0];
     let w = gpu.alloc_tensor(&[m * k], DType::F32).unwrap();
     let x = gpu.alloc_tensor(&[2 * k], DType::F32).unwrap();
     let y = gpu.alloc_tensor(&[2 * m], DType::F32).unwrap();
-    let r = gpu.inkling2_gemm_hilo_f32_r1_flat(
+    let r = gpu.inkling2_gemm_hilo_r1_flat(
         &[Inkling2HiloGemm {
             w: &w,
             x: &x,
@@ -546,9 +593,10 @@ fn flat_launchers_refuse_more_than_one_row() {
         m,
         k,
         2,
+        HiloWeights::F32,
     );
     assert!(r.is_err(), "n = 2 must be refused");
-    let r = gpu.inkling2_gemm_hilo_f32_r1_flat(&[], m, k, 1);
+    let r = gpu.inkling2_gemm_hilo_r1_flat(&[], m, k, 1, HiloWeights::F32);
     assert!(r.is_err(), "no problems must be refused");
 }
 
@@ -561,8 +609,10 @@ fn flat_timing_info() {
     }
     let mut g = Lcg(0x7131_0001);
     // Controller step shapes: down (64, 4608) P=3, blend (2304, 64) P=3.
-    let (m, k) = DOWN_SHAPES[0];
-    let probs: Vec<DownProblem> = (0..3).map(|_| DownProblem::new(&mut gpu, m, k)).collect();
+    let (m, k, _) = DOWN_SHAPES[0];
+    let probs: Vec<DownProblem> = (0..3)
+        .map(|_| DownProblem::new(&mut gpu, m, k, true))
+        .collect();
     for pr in &probs {
         upload(&mut gpu, &pr.w, &fill(&mut g, 0, m * k));
         upload(&mut gpu, &pr.x, &fill(&mut g, 0, k));
@@ -628,7 +678,8 @@ fn flat_timing_info() {
                 }));
             } else {
                 d_flat.push(median(&mut gpu, &mut |gpu| {
-                    gpu.inkling2_gemm_hilo_f32_r1_flat(&down, m, k, 1).unwrap()
+                    gpu.inkling2_gemm_hilo_r1_flat(&down, m, k, 1, HiloWeights::F16)
+                        .unwrap()
                 }));
                 b_flat.push(median(&mut gpu, &mut |gpu| {
                     gpu.inkling2_control_up_blend_hilo_flat(&blend, bm, bk, 1)

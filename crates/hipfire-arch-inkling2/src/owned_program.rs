@@ -516,7 +516,8 @@ pub fn approved_census_gfx1201(kv_f16: bool, fused_route: bool) -> BTreeMap<Stri
         48,
     );
     put("inkling2_fz_attn_post_decode_f32_own_gfx11", 48);
-    put("inkling2_gemm_hilo_f32_r1_flat_gfx12", 104);
+    put("inkling2_gemm_hilo_f32_r1_flat_gfx12", 56);
+    put("inkling2_gemm_hilo_h16_r1_flat_gfx12", 48);
     put("inkling2_control_up_blend_hilo_flat_gfx12", 48);
     put("inkling2_fz_gemv_mq4v2_segs_flat", 48);
     if fused_route {
@@ -3206,6 +3207,7 @@ mod tests {
             "inkling2_fz_route_row_f32",
             "inkling2_fz_gemv_mq4v2_segs",
             "inkling2_gemm_hilo_f32_r1",
+            "inkling2_gemm_hilo_h16_r1",
             "inkling2_fz_attn_post_decode_f32",
         ] {
             assert!(!f16.contains_key(stock), "{stock}");
