@@ -602,6 +602,13 @@ pub(crate) fn hc_mix_fill80_gfx1100_selected(arch: &str, m: usize, k: usize) -> 
 /// three-launch chain wins.
 pub const HC_DOWN_FUSED_MIN_ROWS: usize = 1536;
 
+/// Smallest PHYSICAL row count the gfx1201 fused HC-down + activation kernel takes at the
+/// Qwen4-35B-A3B shape (256 x 8192). The Flash-Next floor above is read off `route_rows`, which
+/// under the canonical prefill recipe is the bulk chunk whatever the prompt length, so a 32-token
+/// prompt took the fused launch: one 64-token tile walking K serially (about 200 us per HC read)
+/// against the split-K chain's ~50 us. The 35B reads its own row count and its own floor.
+pub const HC_DOWN_FUSED_35B_MIN_ROWS: usize = 512;
+
 /// Smallest route-row count the gfx1151 fused HC-down + activation kernel takes. Measured on
 /// Halo (fused vs the chain's GEMM + activation, us per call, 3 runs agree to 1 %): 512 rows
 /// 209 vs 178, 1024 rows 272 vs 309, 1536 rows 508 vs 557, 2048 rows 527 vs 862; the chain
@@ -617,7 +624,8 @@ pub(crate) fn hc_down_fused_shape(m: usize, k: usize) -> bool {
 }
 
 /// gfx1201 / gfx1151 HC-down (320 x 10240 or 256 x 8192) + activation fused into one launch.
-/// The row floors were measured on the 320 x 10240 shape and apply unchanged to 256 x 8192.
+/// `rows` is the route-row count at 320 x 10240 and the physical row count at 256 x 8192
+/// ([`Gpu::qwen4_hc_down_fused_applies`]); gfx1201 has a floor per shape.
 pub(crate) fn hc_down_fused_selected(
     arch: &str,
     m: usize,
@@ -627,6 +635,7 @@ pub(crate) fn hc_down_fused_selected(
     capturing: bool,
 ) -> bool {
     let min_rows = match arch {
+        "gfx1201" if (m, k) == (256, 8192) => HC_DOWN_FUSED_35B_MIN_ROWS,
         "gfx1201" => HC_DOWN_FUSED_MIN_ROWS,
         "gfx1151" => HC_DOWN_FUSED_GFX1151_MIN_ROWS,
         _ => return false,
@@ -30199,7 +30208,11 @@ impl Gpu {
             self.arch.as_str(),
             m,
             k,
-            self.route_rows(rows),
+            if (m, k) == (256, 8192) {
+                rows
+            } else {
+                self.route_rows(rows)
+            },
             self.replay.is_recording(),
             self.graphs.capture_mode,
         )
@@ -54775,12 +54788,15 @@ mod tests {
     fn hc_down_fused_predicate_covers_arch_shape_flags_and_boundaries() {
         let ok = |arch, m, k, rows, rec, cap| hc_down_fused_selected(arch, m, k, rows, rec, cap);
         let min = HC_DOWN_FUSED_MIN_ROWS;
+        let min35 = HC_DOWN_FUSED_35B_MIN_ROWS;
         assert!(ok("gfx1201", 320, 10240, min, false, false));
         // The Qwen4-35B-A3B shape (low rank 256, K = 4 x 2048): same arch / row / flag rules,
         // and neither half of either shape mixes with the other.
-        assert!(ok("gfx1201", 256, 8192, min, false, false));
+        assert!(ok("gfx1201", 256, 8192, min35, false, false));
         assert!(ok("gfx1201", 256, 8192, 4096, false, false));
-        assert!(!ok("gfx1201", 256, 8192, min - 1, false, false));
+        assert!(!ok("gfx1201", 256, 8192, min35 - 1, false, false));
+        assert!(!ok("gfx1201", 256, 8192, 32, false, false));
+        assert!(min35 <= min);
         assert!(!ok("gfx1201", 256, 8192, 4096, true, false));
         assert!(!ok("gfx1201", 256, 8192, 4096, false, true));
         assert!(!ok("gfx1201", 256, 10240, 4096, false, false));
