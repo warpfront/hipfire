@@ -3254,6 +3254,17 @@ mod tests {
         }
     }
 
+    /// M1 CPU-only: the `for_test` baseline on gfx1100 keeps every HC fusion
+    /// off whatever the rank (level 0, no up tile, no v2 entry), matching the
+    /// from-lookup default for the arch.
+    #[test]
+    fn hc_fusions_are_off_on_gfx1100_test_flags() {
+        let flags = FeatureFlags::for_test("gfx1100");
+        assert_eq!(flags.qwen4_hc_fuse_level(), 0);
+        assert!(!flags.qwen4_hc_up_tile_enabled());
+        assert!(!flags.qwen4_hc_up_v2_enabled());
+    }
+
     /// `HIPFIRE_QWEN4_HC_ROW_FOLD`: the gfx1151 accessor is unchanged (gfx1151
     /// only, needs level 3 + zinit); gfx1201 takes its own two accessors, default
     /// on at the gfx1201 default level 1, independent of levels >= 2/3, killed by

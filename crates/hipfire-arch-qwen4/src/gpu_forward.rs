@@ -25239,4 +25239,33 @@ mod moe_35b_forward_tests {
         };
         assert_eq!(terms.mode(), Qwen4ForwardScratchMode::Full);
     }
+
+    /// M1 CPU-only: the compact scratch plan is impossible off exact gfx1201
+    /// for the 35B. With every other compact term held true the plan is still
+    /// Full, so the 35B never takes the Flash-Next-only compact mode; the
+    /// 35B profile flag itself is not the packed Flash-Next one.
+    #[test]
+    fn compact_plan_is_impossible_off_exact_gfx1201_for_35b() {
+        for terms in [
+            CompactScratchTerms {
+                exact_gfx1201: false,
+                sym_iu4_requested: true,
+                source_symmetric: true,
+                source_slab: true,
+                ple_key_value_bf16: true,
+                flash_next_profile: true,
+            },
+            CompactScratchTerms {
+                exact_gfx1201: false,
+                sym_iu4_requested: true,
+                source_symmetric: true,
+                source_slab: false,
+                ple_key_value_bf16: true,
+                flash_next_profile: false,
+            },
+        ] {
+            assert_eq!(terms.mode(), Qwen4ForwardScratchMode::Full);
+        }
+        assert!(!config_35b().profile.is_packed_flash_next());
+    }
 }
