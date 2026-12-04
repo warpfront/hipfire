@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright (c) 2026 Björn Bösel
+// hipfire — see LICENSE and NOTICE in the project root.
+
 use crate::request_guards::emit_first_batch_cancel;
 use crate::{BatchTerminalCleanup, TERMINAL_TEST_LOCK};
 use hipfire_engine::terminal::{
@@ -18,15 +22,29 @@ fn first_batch_cancel_allows_retry_on_aborted_line() {
     }
 
     impl Write for RetryAtAborted<'_> {
+        // One byte per call, so a retirement one byte late is visible.
         fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
-            self.wire.extend_from_slice(bytes);
-            if self.retry.is_none() && self.wire.split(|&byte| byte == b'\n').nth(2).is_some() {
+            let Some(&byte) = bytes.first() else {
+                return Ok(0);
+            };
+            let lines = self.wire.iter().filter(|&&b| b == b'\n').count();
+            if lines == 1 && self.wire.ends_with(b"\n") {
+                assert_eq!(
+                    batch_terminal_generation(self.id, self.attempt),
+                    None,
+                    "the old admission must retire before the first terminal byte"
+                );
+            }
+            self.wire.push(byte);
+            if self.retry.is_none() && lines == 1 && byte == b'\n' {
                 self.retry = Some(
                     batch_announce_terminal(self.id, self.attempt)
                         .expect("the aborted line must permit an immediate same-key retry"),
                 );
+                // The retry's own abort must survive the old cleanup guard.
+                batch_apply_terminal_control("abort", self.id, self.attempt);
             }
-            Ok(bytes.len())
+            Ok(1)
         }
 
         fn flush(&mut self) -> io::Result<()> {
@@ -80,7 +98,7 @@ fn first_batch_cancel_allows_retry_on_aborted_line() {
         let retry = out.retry.expect("retry at the aborted line");
         assert_ne!(retry, admission);
         assert_eq!(batch_terminal_generation(id, attempt), Some(retry));
-        assert!(!batch_check_abort(id, attempt, retry));
+        assert!(batch_check_abort(id, attempt, retry));
         assert!(batch_clear_terminal_at_generation(id, attempt, retry));
     }
 }
