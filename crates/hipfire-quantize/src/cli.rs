@@ -15,6 +15,15 @@ pub(crate) enum MoeExpertDown {
     Mq4g128v2Symmetric,
 }
 
+/// Routed-expert grid of the Qwen4 producer (`--qwen4-expert-grid`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub(crate) enum Qwen4ExpertGrid {
+    /// The production asymmetric per-128 encoder.
+    Asymmetric,
+    /// Symmetric RTN, `z = f16(-8 s)`.
+    Symmetric,
+}
+
 /// Candidate grid for the A4-aware AWQ alpha search (`--awq-a4-grid`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
 pub(crate) enum AwqA4Grid {
@@ -87,6 +96,20 @@ pub(crate) struct QuantizeArgs {
         conflicts_with = "vision_only"
     )]
     pub qwen4_expert_codes: Option<PathBuf>,
+    /// With `--qwen4-flash-next`: the grid of the routed experts. `asymmetric`
+    /// (the default) is the unchanged production encoder. `symmetric` encodes
+    /// every routed expert (trunk and native MTP) with the symmetric RTN encoder
+    /// (`z = f16(-8 s)`, same qt44/qt53 layout) and stamps the calibration
+    /// provenance `rtn-sym` in the artifact metadata. `--qwen4-expert-codes`
+    /// implies `symmetric` and refuses `asymmetric`.
+    #[arg(
+        long,
+        value_enum,
+        value_name = "GRID",
+        requires = "qwen4_flash_next",
+        conflicts_with = "vision_only"
+    )]
+    pub qwen4_expert_grid: Option<Qwen4ExpertGrid>,
     /// Explicit non-production bounded fixture mode for exercising the full
     /// transactional writer with a compact local component. Production remains
     /// the default and keeps the pinned checkpoint admission counts.
@@ -581,6 +604,7 @@ pub(crate) const FLAG_ROUTES: &[(&str, &[Route])] = &[
     ("threads", EVERY),
     ("qwen4_flash_next", &[Qwen4]),
     ("qwen4_expert_codes", &[Qwen4]),
+    ("qwen4_expert_grid", &[Qwen4]),
     ("qwen4_component_mode", &[Qwen4, Qwen4StockFp8]),
     ("recipe", &[Qwen4StockFp8, Qwen4StockMtpSidecar]),
     ("base", &[Qwen4StockMtpSidecar, Inkling2Dspark]),
@@ -771,6 +795,28 @@ mod route_tests {
             "--vision-only",
             "--qwen4-expert-codes",
             "d"
+        ])
+        .is_err());
+    }
+
+    #[test]
+    fn expert_grid_needs_the_qwen4_producer_and_excludes_vision_only() {
+        let parse = |argv: &[&str]| {
+            QuantizeArgs::command().try_get_matches_from(
+                std::iter::once("hipfire-quantize")
+                    .chain(["--input", "i", "--output", "o"])
+                    .chain(argv.iter().copied()),
+            )
+        };
+        assert!(parse(&["--qwen4-expert-grid", "symmetric"]).is_err());
+        assert!(parse(&["--qwen4-flash-next", "--qwen4-expert-grid", "symmetric"]).is_ok());
+        assert!(parse(&["--qwen4-flash-next", "--qwen4-expert-grid", "asymmetric"]).is_ok());
+        assert!(parse(&["--qwen4-flash-next", "--qwen4-expert-grid", "lloyd"]).is_err());
+        assert!(parse(&[
+            "--qwen4-flash-next",
+            "--vision-only",
+            "--qwen4-expert-grid",
+            "symmetric"
         ])
         .is_err());
     }

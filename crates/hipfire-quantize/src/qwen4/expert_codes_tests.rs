@@ -219,10 +219,19 @@ impl Written {
 }
 
 fn write_artifact(fixture: &Fixture, codes: Option<&Path>) -> Result<Written, Qwen4Error> {
+    write_artifact_with(fixture, codes, false)
+}
+
+fn write_artifact_with(
+    fixture: &Fixture,
+    codes: Option<&Path>,
+    symmetric_experts: bool,
+) -> Result<Written, Qwen4Error> {
     let destination = tempdir().unwrap();
     let output = destination.path().join("fixture.hfq");
     let mut options = Qwen4Options::compact_fixture(Path::new("unused"), &output);
     options.expert_codes = codes;
+    options.symmetric_experts = symmetric_experts;
     let summary = write_compact_artifact(
         &options,
         &fixture.source,
@@ -521,4 +530,57 @@ fn a_record_that_no_longer_matches_its_receipt_is_refused_and_nothing_is_publish
     assert!(error.to_string().contains("SHA-256"), "{error}");
     assert!(!output.exists());
     assert_eq!(fs::read_dir(destination.path()).unwrap().count(), 0);
+}
+
+#[test]
+fn symmetric_grid_without_records_equals_the_codes_route_fallback() {
+    let fixture = fixture();
+    let (s1_256, s2_256, s1_128, s2_128) = signs();
+    let symmetric = write_artifact_with(&fixture, None, true).expect("symmetric write");
+
+    // Every routed expert, trunk and MTP, is the symmetric RTN encoder's output.
+    assert_eq!(
+        symmetric.entry(GATE_NAME),
+        quantize_mq4g256v2_symmetric(&fixture.gate, EXPERTS * GATE_ROWS, GATE_K, &s1_256, &s2_256)
+    );
+    assert_eq!(
+        symmetric.entry(DOWN_NAME),
+        quantize_mq4g128v2_symmetric(&fixture.down, EXPERTS * DOWN_ROWS, DOWN_K, &s1_128, &s2_128)
+            .unwrap()
+    );
+    assert_eq!(
+        symmetric.entry(MTP_DOWN_NAME),
+        quantize_mq4g128v2_symmetric(
+            &fixture.mtp_down,
+            EXPERTS * DOWN_ROWS,
+            DOWN_K,
+            &s1_128,
+            &s2_128
+        )
+        .unwrap()
+    );
+
+    // ... and the bytes the codes route writes for experts with no record.
+    let codes = tempdir().unwrap();
+    write_codes(codes.path(), 0, DIMS, &[]);
+    let fallback = write_artifact(&fixture, Some(codes.path())).expect("fallback write");
+    for name in [GATE_NAME, DOWN_NAME, MTP_DOWN_NAME] {
+        assert_eq!(symmetric.entry(name), fallback.entry(name), "{name}");
+    }
+
+    assert_eq!(
+        symmetric.summary.expert_codes,
+        Some(ExpertCodesSummary {
+            measured_matrices: 0,
+            rtn_fallback_matrices: 0,
+            no_record_matrices: 6,
+        })
+    );
+    let metadata = symmetric.metadata();
+    let provenance = &metadata[EXPERT_CALIBRATION_KEY];
+    assert_eq!(provenance["calibration"], "rtn-sym");
+    assert_eq!(provenance["grid"], "symmetric");
+    assert_eq!(provenance["records"], 0);
+    assert_eq!(provenance["expert_matrices_without_record"], 6);
+    assert!(provenance.get("record_set_sha256").is_none());
 }

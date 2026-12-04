@@ -41,6 +41,7 @@ use crate::quant_q4::quantize_q8f16;
 use crate::qwen4_expert_codes::{
     trunk_expert_layer, ExpertCodeSet, ExpertMatrix, RecordStatus,
     CALIBRATION as EXPERT_CALIBRATION, METADATA_KEY as EXPERT_CALIBRATION_KEY,
+    RTN_SYM_CALIBRATION as EXPERT_RTN_SYM_CALIBRATION,
 };
 
 #[cfg(feature = "qwen4-dev-profiles")]
@@ -248,6 +249,9 @@ pub(crate) struct Qwen4Options<'a> {
     /// `--qwen4-expert-codes`: solved routed-expert records to pack instead of
     /// encoding the experts from the BF16 source.
     pub(crate) expert_codes: Option<&'a Path>,
+    /// `--qwen4-expert-grid symmetric`: encode every routed expert with the
+    /// symmetric RTN encoder (implied by `expert_codes`).
+    pub(crate) symmetric_experts: bool,
 }
 
 impl<'a> Qwen4Options<'a> {
@@ -258,6 +262,7 @@ impl<'a> Qwen4Options<'a> {
             row_chunk: DEFAULT_ROW_CHUNK,
             mode: Qwen4Mode::Production,
             expert_codes: None,
+            symmetric_experts: false,
         }
     }
 
@@ -269,6 +274,7 @@ impl<'a> Qwen4Options<'a> {
             row_chunk: 2,
             mode: Qwen4Mode::CompactFixture,
             expert_codes: None,
+            symmetric_experts: false,
         }
     }
 }
@@ -359,7 +365,7 @@ impl std::error::Error for Qwen4Error {}
 /// CLI-facing producer entry point.  The existing quantizer routes do not call
 /// this function unless `--qwen4-flash-next` is explicitly selected.
 pub(crate) fn run_cli(input: &Path, output: &Path) -> Result<Qwen4Summary, Qwen4Error> {
-    run_cli_with_mode(input, output, Qwen4Mode::Production, None)
+    run_cli_with_mode(input, output, Qwen4Mode::Production, None, false)
 }
 
 pub(crate) fn run_cli_with_mode(
@@ -367,10 +373,12 @@ pub(crate) fn run_cli_with_mode(
     output: &Path,
     mode: Qwen4Mode,
     expert_codes: Option<&Path>,
+    symmetric_experts: bool,
 ) -> Result<Qwen4Summary, Qwen4Error> {
     let mut options = Qwen4Options::new(input, output);
     options.mode = mode;
     options.expert_codes = expert_codes;
+    options.symmetric_experts = symmetric_experts;
     write_qwen4_artifact(&options)
 }
 
@@ -425,8 +433,12 @@ pub(crate) fn write_qwen4_artifact(options: &Qwen4Options<'_>) -> Result<Qwen4Su
     })?;
     admission.validate_output(plan.entries.len())?;
     let metadata_json = build_metadata(Some(&config_value), &plan, ple_metadata, Some(&tokenizer))?;
-    let (metadata_json, mut calibration) =
-        plan_expert_calibration(expert_codes.as_ref(), &plan.entries, metadata_json)?;
+    let (metadata_json, mut calibration) = plan_expert_calibration(
+        expert_codes.as_ref(),
+        options.symmetric_experts,
+        &plan.entries,
+        metadata_json,
+    )?;
     if plan.entries.len() > u32::MAX as usize {
         return Err(Qwen4Error::Invalid(format!(
             "Qwen4 artifact has too many entries: {}",
@@ -541,8 +553,12 @@ fn write_compact_artifact(
         .ok_or_else(|| Qwen4Error::Invalid("compact Qwen4 plan has no PLE metadata".to_string()))?;
     let metadata_json = build_metadata(Some(config), &plan, ple, None)?;
     let expert_codes = open_expert_codes(options.expert_codes)?;
-    let (metadata_json, mut calibration) =
-        plan_expert_calibration(expert_codes.as_ref(), &plan.entries, metadata_json)?;
+    let (metadata_json, mut calibration) = plan_expert_calibration(
+        expert_codes.as_ref(),
+        options.symmetric_experts,
+        &plan.entries,
+        metadata_json,
+    )?;
     let stream_entries: Vec<hipfire_runtime::hfq::HfqStreamEntry> = plan
         .entries
         .iter()
@@ -4572,7 +4588,8 @@ fn open_expert_codes(path: Option<&Path>) -> Result<Option<ExpertCodeSet>, Qwen4
 /// The state of one `--qwen4-expert-codes` write: the record index, the counts
 /// the plan promised (and put in the metadata), and the counts streamed so far.
 struct ExpertCalibration<'a> {
-    set: &'a ExpertCodeSet,
+    /// `None`: `--qwen4-expert-grid symmetric` without records.
+    set: Option<&'a ExpertCodeSet>,
     expected: ExpertCodesSummary,
     counted: ExpertCodesSummary,
 }
@@ -4599,12 +4616,13 @@ impl ExpertCalibration<'_> {
 /// qt44 gate/up and qt53 down are all refused rather than skipped.
 fn plan_expert_calibration<'a>(
     set: Option<&'a ExpertCodeSet>,
+    symmetric_rtn: bool,
     entries: &[PlannedEntry],
     metadata_json: String,
 ) -> Result<(String, Option<ExpertCalibration<'a>>), Qwen4Error> {
-    let Some(set) = set else {
+    if set.is_none() && !symmetric_rtn {
         return Ok((metadata_json, None));
-    };
+    }
     let mut expected = ExpertCodesSummary::default();
     let mut planned_layers = BTreeSet::new();
     for entry in entries {
@@ -4634,8 +4652,10 @@ fn plan_expert_calibration<'a>(
                 entry.name
             )));
         }
-        let layer = trunk_expert_layer(&entry.name)
-            .and_then(|(layer, _)| set.layer(layer).map(|codes| (layer, codes)));
+        let layer = trunk_expert_layer(&entry.name).and_then(|(layer, _)| {
+            set.and_then(|set| set.layer(layer))
+                .map(|codes| (layer, codes))
+        });
         match layer {
             Some((layer, codes)) => {
                 let dims = match matrix {
@@ -4659,7 +4679,8 @@ fn plan_expert_calibration<'a>(
         }
     }
     if let Some((layer, _)) = set
-        .layers()
+        .into_iter()
+        .flat_map(|set| set.layers())
         .find(|(layer, _)| !planned_layers.contains(layer))
     {
         return Err(Qwen4Error::Invalid(format!(
@@ -4674,17 +4695,25 @@ fn plan_expert_calibration<'a>(
         .ok_or_else(|| Qwen4Error::Invalid("Qwen4 metadata is not an object".to_string()))?
         .insert(
             EXPERT_CALIBRATION_KEY.to_string(),
-            json!({
-                "calibration": EXPERT_CALIBRATION,
-                "grid": "symmetric",
-                "record_set_sha256": set.record_set_sha256(),
-                "records": set.total_records(),
-                "measured_records": set.measured_records(),
-                "rtn_fallback_records": set.rtn_fallback_records(),
-                "layers": set.layers().map(|(layer, _)| layer).collect::<Vec<_>>(),
-                "expert_matrices_from_records": expected.from_records(),
-                "expert_matrices_without_record": expected.no_record_matrices,
-            }),
+            match set {
+                Some(set) => json!({
+                    "calibration": EXPERT_CALIBRATION,
+                    "grid": "symmetric",
+                    "record_set_sha256": set.record_set_sha256(),
+                    "records": set.total_records(),
+                    "measured_records": set.measured_records(),
+                    "rtn_fallback_records": set.rtn_fallback_records(),
+                    "layers": set.layers().map(|(layer, _)| layer).collect::<Vec<_>>(),
+                    "expert_matrices_from_records": expected.from_records(),
+                    "expert_matrices_without_record": expected.no_record_matrices,
+                }),
+                None => json!({
+                    "calibration": EXPERT_RTN_SYM_CALIBRATION,
+                    "grid": "symmetric",
+                    "records": 0,
+                    "expert_matrices_without_record": expected.no_record_matrices,
+                }),
+            },
         );
     let metadata_json = serde_json::to_string(&metadata).map_err(|error| {
         Qwen4Error::json(
@@ -4743,10 +4772,12 @@ fn stream_calibrated_experts(
     let mut values = Vec::new();
     for expert in 0..experts {
         let record = match layer {
-            Some(layer) => calibration
-                .set
-                .load(layer, expert as usize)
-                .map_err(Qwen4Error::Invalid)?,
+            Some(layer) => match calibration.set {
+                Some(set) => set
+                    .load(layer, expert as usize)
+                    .map_err(Qwen4Error::Invalid)?,
+                None => None,
+            },
             None => None,
         };
         let packed = match record {

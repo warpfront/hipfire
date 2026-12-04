@@ -47,6 +47,8 @@ pub(crate) const RECORD_MAGIC: [u8; 4] = *b"QXC1";
 pub(crate) const RECORD_VERSION: u32 = 1;
 /// Calibration label recorded in the artifact metadata.
 pub(crate) const CALIBRATION: &str = "gptq3-v1";
+/// Provenance label of `--qwen4-expert-grid symmetric` without records.
+pub(crate) const RTN_SYM_CALIBRATION: &str = "rtn-sym";
 pub(crate) const RECEIPT_SCHEMA: &str = "hipfire.qwen4.expert_codes.layer.v1";
 /// Top-level artifact metadata key carrying the calibration provenance.
 pub(crate) const METADATA_KEY: &str = "hipfire_qwen4_expert_calibration";

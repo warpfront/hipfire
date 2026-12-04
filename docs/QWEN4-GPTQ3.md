@@ -117,3 +117,16 @@ provenance is stamped into the artifact metadata under
 `hipfire_qwen4_expert_calibration` (`calibration: gptq3-v1`, `record_set_sha256`
 over every record's hash, record and fallback counts, solved layers). Without
 `--qwen4-expert-codes` the producer is unchanged (asymmetric RTN experts).
+
+## Symmetric RTN control (no records)
+
+```bash
+hipfire-quantize --qwen4-flash-next --input /path/to/Qwen4-35B-A3B \
+  --output qwen4-35b-a3b-rtn-sym.hfq --qwen4-expert-grid symmetric
+```
+
+`--qwen4-expert-grid symmetric` writes every routed expert (trunk and native MTP)
+with the symmetric RTN encoder and stamps `hipfire_qwen4_expert_calibration` with
+`calibration: rtn-sym`. Its expert bytes are exactly the fallback bytes of the
+records route. `asymmetric` (the default) is the unchanged production encoder;
+`--qwen4-expert-codes` implies `symmetric` and refuses `asymmetric`.

@@ -1170,6 +1170,17 @@ pub(crate) fn run() {
             eprintln!("error: --qwen4-flash-next --vision-only requires production component mode");
             std::process::exit(2);
         }
+        if args.qwen4_expert_codes.is_some()
+            && args.qwen4_expert_grid == Some(crate::cli::Qwen4ExpertGrid::Asymmetric)
+        {
+            eprintln!(
+                "error: --qwen4-expert-codes packs symmetric experts; \
+                 --qwen4-expert-grid asymmetric contradicts it"
+            );
+            std::process::exit(2);
+        }
+        let symmetric_experts = args.qwen4_expert_codes.is_some()
+            || args.qwen4_expert_grid == Some(crate::cli::Qwen4ExpertGrid::Symmetric);
         let result = if args.vision_only {
             crate::qwen4::run_vision_cli(Path::new(input), Path::new(&args.output))
         } else {
@@ -1178,6 +1189,7 @@ pub(crate) fn run() {
                 Path::new(&args.output),
                 mode,
                 args.qwen4_expert_codes.as_deref(),
+                symmetric_experts,
             )
         };
         match result {
