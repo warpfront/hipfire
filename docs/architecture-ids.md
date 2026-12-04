@@ -42,6 +42,12 @@ remain fail-closed for every route outside that exact row; source-derived routin
 
 | 24 | Inkling-2-Mini (looped 24-physical/48-visit MoE) | `hipfire-arch-inkling2` | `InklingCarrier` | Inkling-2 port; registry `inkling2:mini` = `inkling2:mini-mq4-xts` (default), `inkling2:mini-mq4` (Raufaser's RTN). `model_type` `inkling2_loop` / `inkling2_loop_text`, class `Inkling2LoopForConditionalGeneration`. |
 
+Arch **16** also carries Qwen4-35B-A3B (`Qwen/Qwen4-35B-A3B`, `qwen4_moe` / `qwen4_moe_text` /
+`Qwen4MoeForConditionalGeneration`, profile `qwen4-35b-a3b`): the same hybrid trunk with a
+config-driven geometry (40 layers, hidden 2,048, 256-expert top-8 MoE with a 512-wide shared
+expert, PLE n-gram rows of width 128, one native MTP layer). Both model types are reserved source
+classifications like the Flash-Next ones; text only.
+
 Ids **2–4** are unused in the carrier registry (not claimed). Do not invent
 assignments without a carrier + source mapping.
 

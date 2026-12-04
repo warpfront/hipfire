@@ -1340,6 +1340,24 @@ fn manifest_for_metadata(
     let manifest_error = |error: WeightError| {
         Qwen4ArtifactError::new(format!("qwen4: manifest admission failed: {error}"))
     };
+    if config.profile.is_moe_35b() {
+        // One recipe, the packed MQ4-XTS production recipe, which carries no id; the
+        // stock-FP8 recipe and its MTP sidecar are Flash-Next-only.
+        if let Some(id) = id {
+            return Err(Qwen4ArtifactError::new(format!(
+                "qwen4: {RECIPE_METADATA_KEY}.id {id:?} is not a Qwen4-35B-A3B recipe; the profile \
+                 has exactly one recipe (packed, no id)"
+            )));
+        }
+        if head_sidecar {
+            return Err(Qwen4ArtifactError::new(
+                "qwen4: the MTP head sidecar is a stock-FP8 Flash-Next form; Qwen4-35B-A3B carries \
+                 its head in the base artifact",
+            ));
+        }
+        let manifest = Qwen4Manifest::build(&config).map_err(manifest_error)?;
+        return Ok((config, manifest));
+    }
     if config.profile.is_flash_next() {
         let Some(id) = id else {
             if head_sidecar {
@@ -4904,5 +4922,86 @@ mod drop_zero_default_tests {
         assert!(!requested(Some(false), None, true, probe));
         assert!(!requested(None, None, false, probe));
         assert!(!requested(None, Some("0"), true, probe));
+    }
+}
+
+/// Qwen4-35B-A3B artifact admission pieces that need no container: the metadata
+/// envelope, the PLE hash metadata and the recipe selection.
+#[cfg(test)]
+mod moe_35b_artifact_tests {
+    use super::*;
+    use crate::config::Qwen4Profile;
+
+    const CONFIG_35B: &str = include_str!("../tests/fixtures/qwen4_35b_a3b_config.json");
+
+    /// The metadata JSON a 35B artifact carries: the checkpoint config envelope plus the
+    /// version-1 `qwen4_ple` object derived from the config's own n-gram geometry.
+    fn metadata_json() -> (Qwen4Config, String) {
+        let config = Qwen4Config::from_nested_json(CONFIG_35B).unwrap();
+        let json = config.developer_metadata_json();
+        (config, json)
+    }
+
+    #[test]
+    fn the_artifact_envelope_round_trips_through_production_admission() {
+        let (config, json) = metadata_json();
+        let parsed = parse_artifact_config(&json).expect("35B metadata envelope admits");
+        assert_eq!(parsed, config);
+        assert_eq!(parsed.profile, Qwen4Profile::Moe35bA3b);
+    }
+
+    #[test]
+    fn ple_metadata_is_checked_against_the_configs_own_geometry() {
+        let (config, json) = metadata_json();
+        let ple = admit_ple_metadata(&json, &config)
+            .expect("35B PLE metadata admits")
+            .expect("35B declares PLE");
+        assert_eq!(ple.padded_rows(), 160_003_584);
+        assert_eq!(ple.valid_rows(), 160_003_086);
+        assert_eq!(ple.head_vocab_sizes().len(), 16);
+        assert_eq!(ple.head_vocab_sizes()[0], 10_000_019);
+        // The Flash-Next canonical metadata is not the 35B's.
+        let mut value: serde_json::Value = serde_json::from_str(&json).unwrap();
+        let canonical = PleHashMetadata::qwen4();
+        value["qwen4_ple"]["head_vocab_sizes"] = serde_json::json!(canonical.head_vocab_sizes());
+        value["qwen4_ple"]["head_offsets"] = serde_json::json!(canonical.head_offsets());
+        value["qwen4_ple"]["padded_rows"] = serde_json::json!(canonical.padded_rows());
+        assert!(admit_ple_metadata(&value.to_string(), &config).is_err());
+        // Missing metadata is refused.
+        let mut value: serde_json::Value = serde_json::from_str(&json).unwrap();
+        value.as_object_mut().unwrap().remove("qwen4_ple");
+        assert!(admit_ple_metadata(&value.to_string(), &config).is_err());
+    }
+
+    #[test]
+    fn the_35b_declares_the_packed_recipe_only() {
+        let (config, json) = metadata_json();
+        let (admitted, manifest) =
+            manifest_for_metadata(config.clone(), &json, false).expect("packed recipe");
+        assert_eq!(admitted, config);
+        assert!(matches!(
+            manifest.identity.recipe,
+            Qwen4TierRecipe::FlashNextPacked { .. }
+        ));
+        assert_eq!(manifest.source_tensor_count(), 1133);
+        // The stock-FP8 recipe, its MTP sidecar and unknown ids are Flash-Next-only.
+        let mut value: serde_json::Value = serde_json::from_str(&json).unwrap();
+        value[RECIPE_METADATA_KEY] = serde_json::json!({"id": "stock-fp8"});
+        let error = manifest_for_metadata(config.clone(), &value.to_string(), false).unwrap_err();
+        assert!(
+            error.to_string().contains("not a Qwen4-35B-A3B recipe"),
+            "{error}"
+        );
+        let error = manifest_for_metadata(config, &json, true).unwrap_err();
+        assert!(error.to_string().contains("MTP head sidecar"), "{error}");
+    }
+
+    #[test]
+    fn the_flash_next_pin_still_rejects_the_35b_metadata() {
+        // A Flash-Next config cannot adopt the 35B's PLE metadata: the pinned canonical
+        // metadata decides for Flash-Next.
+        let (_, json) = metadata_json();
+        let flash = crate::config::compact_test_config();
+        assert!(admit_ple_metadata(&json, &flash).is_err());
     }
 }

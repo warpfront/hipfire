@@ -152,8 +152,12 @@ pub const MODEL_TYPE_TO_ARCH_ID: &[(&str, u32)] = &[
 /// Reserved source classifications with no executable carrier or reset owner.
 /// These strings remain accepted by [`lookup_model_type`] so packers and
 /// safetensors probing can preserve the wire id without publishing a route.
-pub const RESERVED_MODEL_TYPE_TO_ARCH_ID: &[(&str, u32)] =
-    &[("qwen4_exp", 16), ("qwen4_exp_text", 16)];
+pub const RESERVED_MODEL_TYPE_TO_ARCH_ID: &[(&str, u32)] = &[
+    ("qwen4_exp", 16),
+    ("qwen4_exp_text", 16),
+    ("qwen4_moe", 16),
+    ("qwen4_moe_text", 16),
+];
 
 /// Look up an `arch_id` for a `model_type` / GGUF `general.architecture`
 /// string, including reserved source-only classifications.
@@ -242,6 +246,8 @@ mod tests {
     fn qwen4_outer_and_text_model_types_share_reserved_architecture_id() {
         assert_eq!(lookup_model_type("qwen4_exp"), Some(16));
         assert_eq!(lookup_model_type("qwen4_exp_text"), Some(16));
+        assert_eq!(lookup_model_type("qwen4_moe"), Some(16));
+        assert_eq!(lookup_model_type("qwen4_moe_text"), Some(16));
     }
 
     #[test]
@@ -251,7 +257,12 @@ mod tests {
             .all(|(model_type, _)| !model_type.starts_with("qwen4")));
         assert_eq!(
             RESERVED_MODEL_TYPE_TO_ARCH_ID,
-            &[("qwen4_exp", 16), ("qwen4_exp_text", 16)]
+            &[
+                ("qwen4_exp", 16),
+                ("qwen4_exp_text", 16),
+                ("qwen4_moe", 16),
+                ("qwen4_moe_text", 16)
+            ]
         );
     }
 

@@ -289,6 +289,14 @@ fn qwen4_matrix_dtype(shape: &[usize]) -> DType {
 /// expert-slab dtype.  It is infallible by design; every public caller that
 /// can hold such a dtype rejects it first (see [`qwen4_matrix_dtype`]).
 fn qwen4_target_dtype(name: &str, shape: &[usize], requested: DType) -> DType {
+    // Routed experts keep the recipe's declared pair: gate/up MQ4G256V2 over the hidden
+    // width, down MQ4G128V2 over the expert intermediate width, whatever the K alignment.
+    // The expert kernels and the capability table are keyed on that exact (qt44, qt53)
+    // pair, so a down K that would also tile into 256-weight groups (Qwen4-35B-A3B: 512)
+    // must not turn into qt44.
+    if is_routed_expert_tensor(name) && qwen4_quantized_dtype(requested) {
+        return requested;
+    }
     if matches!(requested, DType::BF16 | DType::Q8_0) {
         if name == QWEN4_LM_HEAD {
             return DType::MQ6G256V2;
@@ -840,7 +848,7 @@ impl Qwen4Manifest {
     pub fn build(config: &Qwen4Config) -> Result<Self, WeightError> {
         let tier = if config.profile.is_stock_fp8() {
             Qwen4TierRecipe::StockFp8
-        } else if config.profile.is_flash_next() {
+        } else if config.profile.is_packed_production() {
             Qwen4TierRecipe::FlashNextPacked {
                 trunk_tier: qwen4_trunk_tier(
                     hipfire_config::developer_var("HIPFIRE_QWEN4_TRUNK_TIER")
@@ -895,7 +903,7 @@ impl Qwen4Manifest {
         let stock_fp8 = recipe.is_stock_fp8();
         let profile_admits_recipe = match &recipe {
             Qwen4TierRecipe::FlashNextPacked { .. } | Qwen4TierRecipe::FlashNextSlab { .. } => {
-                config.profile.is_packed_flash_next()
+                config.profile.is_packed_production()
             }
             Qwen4TierRecipe::StockFp8 => config.profile.is_stock_fp8(),
             Qwen4TierRecipe::SyntheticSourceBf16 | Qwen4TierRecipe::SyntheticPacked => {
@@ -4552,7 +4560,8 @@ pub(crate) fn admit_executable_profile(config: &Qwen4Config) -> Result<(), Weigh
     match &config.profile {
         Qwen4Profile::FlashNext
         | Qwen4Profile::FlashNextArOnly
-        | Qwen4Profile::FlashNextStockMtp => {
+        | Qwen4Profile::FlashNextStockMtp
+        | Qwen4Profile::Moe35bA3b => {
             if !matches!(
                 &config.ffn,
                 Qwen4FfnConfig::Moe {
@@ -8901,5 +8910,239 @@ mod weight_store_arena_replacement {
             replace_resident_with(&mut ops, &mut weight, Replacement::Tensor(copy)).unwrap_err();
         assert!(error.contains("not resident"));
         assert_eq!(ops.log, vec![format!("free:{TEMP_BASE:#x}")]);
+    }
+}
+
+/// Qwen4-35B-A3B (`qwen4_moe`): the manifest is config-driven and declares exactly
+/// the checkpoint's text tensors.
+#[cfg(test)]
+mod moe_35b_manifest_tests {
+    use super::*;
+    use std::collections::BTreeMap;
+
+    const CONFIG_35B: &str = include_str!("../tests/fixtures/qwen4_35b_a3b_config.json");
+    /// `name<TAB>dtype<TAB>shape` of every text tensor in the checkpoint's safetensors shard
+    /// headers (the `model.visual.*` tower excluded), sorted by name.
+    const SOURCE_HEADERS_35B: &str =
+        include_str!("../tests/fixtures/qwen4_35b_a3b_source_headers.tsv");
+
+    fn manifest() -> (Qwen4Config, Qwen4Manifest) {
+        let config = Qwen4Config::from_nested_json(CONFIG_35B).expect("35B config");
+        let manifest = Qwen4Manifest::build(&config).expect("35B manifest");
+        (config, manifest)
+    }
+
+    #[test]
+    fn the_manifest_is_the_checkpoints_text_inventory() {
+        let (config, manifest) = manifest();
+        assert_eq!(config.profile, Qwen4Profile::Moe35bA3b);
+        assert_eq!(manifest.identity.profile_id, "qwen4-35b-a3b");
+        assert!(!manifest.identity.developer_only);
+        assert!(matches!(
+            manifest.identity.recipe,
+            Qwen4TierRecipe::FlashNextPacked { .. }
+        ));
+        let expected: BTreeMap<&str, (&str, Vec<usize>)> = SOURCE_HEADERS_35B
+            .lines()
+            .map(|line| {
+                let mut fields = line.split('\t');
+                let name = fields.next().unwrap();
+                let dtype = fields.next().unwrap();
+                let shape = fields
+                    .next()
+                    .unwrap()
+                    .split(',')
+                    .map(|dim| dim.parse().unwrap())
+                    .collect();
+                (name, (dtype, shape))
+            })
+            .collect();
+        assert_eq!(expected.len(), 1133, "1,466 index tensors minus 333 vision");
+        let declared: BTreeMap<String, Vec<usize>> = manifest
+            .weights
+            .iter()
+            .filter(|entry| !matches!(entry.policy, ShardPolicy::Tied { .. }))
+            .map(|entry| (entry.name.clone(), entry.logical_shape.clone()))
+            .chain(
+                manifest
+                    .metadata
+                    .iter()
+                    .map(|record| (record.name.clone(), record.shape.clone())),
+            )
+            .collect();
+        let missing: Vec<&str> = expected
+            .keys()
+            .copied()
+            .filter(|name| !declared.contains_key(*name))
+            .collect();
+        let extra: Vec<&String> = declared
+            .keys()
+            .filter(|name| !expected.contains_key(name.as_str()))
+            .collect();
+        assert!(missing.is_empty(), "declared inventory lacks {missing:?}");
+        assert!(extra.is_empty(), "declared inventory adds {extra:?}");
+        // Every declared logical shape is the shard header's shape; BF16 sources, three
+        // exact I64 PLE metadata arrays.
+        for (name, (dtype, shape)) in &expected {
+            assert_eq!(&declared[*name], shape, "{name}");
+            assert!(matches!(*dtype, "BF16" | "I64"), "{name}: {dtype}");
+        }
+        let i64_names: Vec<&str> = expected
+            .iter()
+            .filter(|(_, (dtype, _))| *dtype == "I64")
+            .map(|(name, _)| *name)
+            .collect();
+        assert_eq!(i64_names.len(), manifest.metadata.len());
+        assert_eq!(manifest.source_tensor_count(), 1133);
+        assert_eq!(manifest.source_tensor_count() + 333, 1466);
+    }
+
+    #[test]
+    fn routed_experts_pack_with_the_flash_next_recipe_at_the_35b_geometry() {
+        let (_, manifest) = manifest();
+        for layer in [0usize, 3, 39] {
+            let gate_up = manifest
+                .entry(
+                    &format!("model.language_model.layers.{layer}.mlp.experts.gate_up_proj"),
+                    Some(layer),
+                )
+                .expect("gate_up");
+            assert_eq!(gate_up.logical_shape, vec![256, 1024, 2048]);
+            assert_eq!(gate_up.dtype, ROUTED_GATE_UP_DTYPE);
+            let down = manifest
+                .entry(
+                    &format!("model.language_model.layers.{layer}.mlp.experts.down_proj"),
+                    Some(layer),
+                )
+                .expect("down");
+            // K = 512 would also tile into 256-weight groups; the recipe keeps qt53 G128.
+            assert_eq!(down.logical_shape, vec![256, 2048, 512]);
+            assert_eq!(down.dtype, ROUTED_DOWN_DTYPE);
+        }
+        let mtp_down = manifest
+            .entry("mtp.layers.0.mlp.experts.down_proj", None)
+            .expect("mtp down");
+        assert_eq!(mtp_down.logical_shape, vec![256, 2048, 512]);
+        assert!(manifest
+            .entry(
+                "model.language_model.layers.40.mlp.experts.down_proj",
+                Some(40)
+            )
+            .is_none());
+    }
+
+    #[test]
+    fn ple_shards_declare_the_checkpoint_row_geometry() {
+        let (config, manifest) = manifest();
+        let ple = config.ple.as_ref().unwrap();
+        let shards: Vec<&WeightEntry> = manifest.external_entries().collect();
+        assert_eq!(shards.len(), 128);
+        assert_eq!(shards.len(), ple.shard_count);
+        for entry in &shards {
+            assert!(is_ple_shard_name(&entry.name), "{}", entry.name);
+            assert_eq!(entry.layer, Some(1));
+            assert_eq!(entry.logical_shape, vec![1_250_028, 128]);
+        }
+        assert_eq!(
+            manifest
+                .metadata
+                .iter()
+                .map(|m| m.name.as_str())
+                .collect::<Vec<_>>(),
+            [
+                "model.language_model.layers.1.ple.ple_embedding.layer_multipliers",
+                "model.language_model.layers.1.ple.ple_embedding.ngram_heads_offsets",
+                "model.language_model.layers.1.ple.ple_embedding.ngram_heads_vocab_sizes",
+            ]
+        );
+        assert_eq!(manifest.metadata[0].shape, vec![3]);
+        assert_eq!(manifest.metadata[1].shape, vec![16]);
+        assert_eq!(manifest.metadata[2].shape, vec![16]);
+    }
+
+    #[test]
+    fn trunk_geometry_follows_the_config() {
+        let (_, manifest) = manifest();
+        let shape = |name: &str, layer: Option<usize>| {
+            manifest
+                .entry(name, layer)
+                .expect(name)
+                .logical_shape
+                .clone()
+        };
+        let layer = |l: usize, suffix: &str| format!("model.language_model.layers.{l}.{suffix}");
+        // GDN: 16 key heads x 128, 32 value heads x 128 -> qkv 2*2048 + 4096.
+        assert_eq!(
+            shape(&layer(0, "linear_attn.in_proj_qkv.weight"), Some(0)),
+            [8192, 2048]
+        );
+        assert_eq!(
+            shape(&layer(0, "linear_attn.in_proj_z.weight"), Some(0)),
+            [4096, 2048]
+        );
+        assert_eq!(
+            shape(&layer(0, "linear_attn.in_proj_a.weight"), Some(0)),
+            [32, 2048]
+        );
+        assert_eq!(
+            shape(&layer(0, "linear_attn.out_proj.weight"), Some(0)),
+            [2048, 4096]
+        );
+        assert_eq!(
+            shape(&layer(0, "linear_attn.conv1d.weight"), Some(0)),
+            [8192, 1, 4]
+        );
+        // QSA: 16 q heads x 256 (x2 with the output gate), 2 kv heads, indexer (4+1) x 128.
+        assert_eq!(
+            shape(&layer(3, "self_attn.q_proj.weight"), Some(3)),
+            [8192, 2048]
+        );
+        assert_eq!(
+            shape(&layer(3, "self_attn.k_proj.weight"), Some(3)),
+            [512, 2048]
+        );
+        assert_eq!(
+            shape(&layer(3, "self_attn.o_proj.weight"), Some(3)),
+            [2048, 4096]
+        );
+        assert_eq!(
+            shape(&layer(3, "self_attn.indexer.index_qk_proj.weight"), Some(3)),
+            [640, 2048]
+        );
+        // Hyper-connections: 4 streams x 2048, low rank 256.
+        assert_eq!(
+            shape(
+                &layer(0, "attn_hyper_connection.input_mix_weight_down.weight"),
+                Some(0)
+            ),
+            [256, 8192]
+        );
+        // Router and shared expert.
+        assert_eq!(shape(&layer(0, "mlp.gate.weight"), Some(0)), [256, 2048]);
+        assert_eq!(
+            shape(&layer(0, "mlp.shared_expert.gate_proj.weight"), Some(0)),
+            [512, 2048]
+        );
+        assert_eq!(
+            shape(&layer(0, "mlp.shared_expert.down_proj.weight"), Some(0)),
+            [2048, 512]
+        );
+        // Head and embeddings.
+        assert_eq!(shape("lm_head.weight", None), [248_320, 2048]);
+        assert_eq!(
+            shape("model.language_model.embed_tokens.weight", None),
+            [248_320, 2048]
+        );
+        // PLE module at layer index 1: projections read the 2048-wide embedding.
+        assert_eq!(
+            shape(&layer(1, "ple.key_proj.weight"), Some(1)),
+            [8192, 2048]
+        );
+    }
+
+    #[test]
+    fn executable_profile_admission_accepts_the_35b_profile() {
+        let (config, _) = manifest();
+        admit_executable_profile(&config).expect("35B is an executable production profile");
     }
 }

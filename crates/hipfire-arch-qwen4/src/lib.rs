@@ -151,9 +151,10 @@ pub use artifact::{
     Qwen4HfqmArtifact, Qwen4InventoryReceipt, Qwen4PleRows, SidecarRows,
 };
 pub use config::{
-    ple_head_vocab_sizes, LayerType, Qwen4Config, Qwen4EquationSource, Qwen4FfnConfig,
+    ple_head_vocab_sizes, LayerType, Qwen4Config, Qwen4EquationSource, Qwen4Family, Qwen4FfnConfig,
     Qwen4MtpConfig, Qwen4PleConfig, Qwen4Profile, Qwen4SyntheticProfile, RecurrentStateDType,
-    SourceDType, ARCHITECTURE_NAME, ARCH_ID, MODEL_TYPE, QWEN4_DEFAULT_CONTEXT, QWEN4_MAX_CONTEXT,
+    SourceDType, ARCHITECTURE_NAME, ARCH_ID, MODEL_TYPE, MOE_ARCHITECTURE_NAME, MOE_MODEL_TYPE,
+    MOE_TEXT_MODEL_TYPE, QWEN4_35B_A3B_PROFILE_ID, QWEN4_DEFAULT_CONTEXT, QWEN4_MAX_CONTEXT,
     TEXT_MODEL_TYPE,
 };
 pub use gpu_forward::{
