@@ -4677,11 +4677,17 @@ pub fn entries(arch: &str, extra_flags: &str) -> Result<Vec<KernelEntry>, Regist
                 "hc_row_write_norm_gate_gfx1201",
             ]
         );
-        // The Qwen4-35B-A3B mixer tail (hidden 2048); the MoE fold stays top-10 / hidden 2560.
+        // The Qwen4-35B-A3B mixer tail (hidden 2048) and its top-8 / E256 MoE tail fold; the
+        // Flash-Next MoE fold stays top-10 / hidden 2560.
         add!(
             "hc_row_fold_h2048",
             crate::hc_row_fold::SRC_H2048,
             ["hc_row_write_norm_gate_h2048_gfx1201"]
+        );
+        add!(
+            "hc_row_fold_h2048_k8",
+            crate::hc_row_fold::SRC_H2048_K8,
+            ["hc_row_fold_moe_k8_gfx1201"]
         );
         // Shared-down combine epilogue: combine, shared-down rows and shared fold in one launch.
         add!(
@@ -12426,7 +12432,7 @@ mod tests {
         }
         // The Qwen4-35B-A3B shapes of the HC prefill kernels: the same sources as the Flash-Next
         // modules built with their shape constants defined ahead of them, one new symbol each.
-        const HC_35B_SHAPE_ADDED_MODULES: [(&str, &str); 3] = [
+        const HC_35B_SHAPE_ADDED_MODULES: [(&str, &str); 4] = [
             (
                 "qwen4_hc_down_fused_m256",
                 "qwen4_hc_down_fused_m256_b64_k32",
@@ -12436,6 +12442,7 @@ mod tests {
                 "hyper_read_up_wmma_bf16_gfx1201_v2_k256",
             ),
             ("hc_row_fold_h2048", "hc_row_write_norm_gate_h2048_gfx1201"),
+            ("hc_row_fold_h2048_k8", "hc_row_fold_moe_k8_gfx1201"),
         ];
         for (module, symbol) in HC_35B_SHAPE_ADDED_MODULES {
             let entry = by_name.get(module).unwrap_or_else(|| {

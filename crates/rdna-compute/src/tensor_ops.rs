@@ -21473,6 +21473,207 @@ mod tests {
         }
     }
 
+    /// Qwen4-35B-A3B MoE-tail row fold: `hc_row_fold_moe_k8_gfx1201` leaves the HC streams, the next
+    /// read's F16 normalized row and its paired write's gate logits bytewise as the 35B chain does:
+    /// the grouped BF16-input combine twin (`moe_down_combine_grouped_bf16in_v2_pm`, and the v1 twin
+    /// where its bundle is the only one) into a zeroed target -> `bf16_scaled_add_batched` (the
+    /// shared down F32 rows) -> `hyper_write` -> `hyper_norm_gate_outputs`. The same four data
+    /// variants as the Flash-Next oracle (clean; row-adversarial NaN / inf / zero / subnormal rows;
+    /// those with specials in the next read's norm and gate weights; isolated specials), unrouted
+    /// slots (negative and `>= grouped_rows`) and a row count of 16, 17, 2048 and 2049.
+    #[test]
+    #[ignore = "requires a gfx1201 GPU and working HIP toolchain"]
+    fn hc_row_fold_moe_k8_gfx1201_is_bytewise_the_a3b_chain() {
+        let Some(mut gpu) = try_gpu() else {
+            eprintln!("skip: no GPU");
+            return;
+        };
+        if !gpu.arch_caps.is_gfx1201() {
+            eprintln!("skip: needs gfx1201");
+            return;
+        }
+        let m = 2048usize;
+        let k_top = 8usize;
+        let wide = 4 * m;
+        let ints = |v: &[i32]| v.iter().flat_map(|x| x.to_le_bytes()).collect::<Vec<u8>>();
+        let v2 = gpu.moe_combine_v2_available();
+        for variant in 0..4usize {
+            let adversarial_data = variant >= 1;
+            let adversarial_weights = variant == 2;
+            for rows in [16usize, 17, 2048, 2049] {
+                let mut rng =
+                    FoldRng(0x517c_c1b7_2722_0a95 ^ ((variant as u64) << 32) ^ rows as u64);
+                let grouped_rows = (rows * k_top + 16).min(6000);
+                let (norm_weight, gate_weight) =
+                    fold_norm_gate_weights(&mut gpu, &mut rng, wide, adversarial_weights);
+                let grouped_bits = fold_bf16_data(&mut rng, grouped_rows, m, variant, 2.0);
+                let grouped = fold_bf16_tensor(&mut gpu, &grouped_bits);
+                let inverse: Vec<i32> = (0..rows * k_top)
+                    .map(|i| match i % 17 {
+                        5 => -1,
+                        11 => (grouped_rows + 3 + i % 7) as i32,
+                        _ => ((i * 7919 + variant) % grouped_rows) as i32,
+                    })
+                    .collect();
+                let inverse = gpu
+                    .upload_raw(&ints(&inverse), &[rows * k_top])
+                    .expect("inverse");
+                let mut weights = fold_f32_rows(&mut rng, rows, k_top, false, 1.0);
+                for w in weights.iter_mut() {
+                    *w = w.abs() / 3.0;
+                }
+                if adversarial_data {
+                    let dirty = if variant == 3 {
+                        (rows / 64).max(1)
+                    } else {
+                        (rows / 4).max(1)
+                    };
+                    for _ in 0..dirty {
+                        let i = rng.below(rows * k_top);
+                        weights[i] = fold_special_f32(&mut rng);
+                    }
+                }
+                let route_weights = gpu.upload_f32(&weights, &[rows * k_top]).expect("weights");
+                let shared_values = fold_f32_data(&mut rng, rows, m, variant, 2.0);
+                let shared = gpu.upload_f32(&shared_values, &[rows * m]).expect("shared");
+                let selector_values = fold_f32_data(&mut rng, rows, 1, variant, 1.0);
+                let selector = gpu.upload_f32(&selector_values, &[rows]).expect("selector");
+                let gate_values = fold_f32_data(&mut rng, rows, 4, variant, 3.0);
+                let gates = gpu.upload_f32(&gate_values, &[rows * 4]).expect("gates");
+                let stream_bits = fold_bf16_data(&mut rng, rows, wide, variant, 3.0);
+
+                // Reference: the 35B chain on the combine twin the route selects (v2, else v1).
+                let routed = gpu.zeros(&[rows * m], DType::F32).expect("routed");
+                if v2 {
+                    gpu.moe_down_combine_grouped_bf16in_v2_pm(
+                        &grouped,
+                        &inverse,
+                        &route_weights,
+                        &routed,
+                        m,
+                        k_top,
+                        rows,
+                        grouped_rows,
+                    )
+                    .expect("combine v2");
+                } else {
+                    gpu.moe_down_combine_grouped_bf16in_pm(
+                        &grouped,
+                        &inverse,
+                        &route_weights,
+                        &routed,
+                        m,
+                        k_top,
+                        rows,
+                        grouped_rows,
+                    )
+                    .expect("combine v1");
+                }
+                bf16_scaled_add_batched(
+                    &mut gpu,
+                    &Bf16ScaledAddBatched {
+                        residual: &routed,
+                        value: &shared,
+                        scalar: &selector,
+                        rows,
+                        elements: m,
+                    },
+                )
+                .expect("scaled add");
+                let ref_streams = fold_streams_tensor(&mut gpu, &stream_bits);
+                let (ref_gates, ref_row) = fold_reference_write_norm(
+                    &mut gpu,
+                    &ref_streams,
+                    &routed,
+                    &gates,
+                    &norm_weight,
+                    &gate_weight,
+                    rows,
+                    m,
+                );
+
+                // Fold: one row kernel (the combine output never exists).
+                let new_streams = fold_streams_tensor(&mut gpu, &stream_bits);
+                let new_gates = gpu.zeros(&[rows * 4], DType::F32).expect("new gates");
+                let new_row = gpu.zeros(&[rows * wide], DType::F16).expect("new row");
+                gpu.hc_row_fold_moe_k8_gfx1201(&crate::hc_row_fold::HcRowFoldMoeK8Gfx1201 {
+                    grouped_down: &grouped,
+                    inverse_perm: &inverse,
+                    topk_weights: &route_weights,
+                    shared_f32: &shared,
+                    selector: &selector,
+                    streams: &new_streams,
+                    gates: &gates,
+                    norm_weight: &norm_weight,
+                    gate_weight: &gate_weight,
+                    next_gates: &new_gates,
+                    normalized_f16: &new_row,
+                    rows,
+                    hidden: m,
+                    grouped_rows,
+                })
+                .expect("moe k8 row fold");
+
+                let words = |gpu: &Gpu, t: &GpuTensor| gpu.download_raw_bytes(t).expect("download");
+                let mut report = String::new();
+                let mut bad = 0usize;
+                for (name, want, got, width) in [
+                    (
+                        "streams",
+                        words(&gpu, &ref_streams),
+                        words(&gpu, &new_streams),
+                        2usize,
+                    ),
+                    (
+                        "gate_logits",
+                        words(&gpu, &ref_gates),
+                        words(&gpu, &new_gates),
+                        4,
+                    ),
+                    ("f16_row", words(&gpu, &ref_row), words(&gpu, &new_row), 2),
+                ] {
+                    assert_ne!(want.len(), 0);
+                    let diff = fold_byte_diff(&want, &got);
+                    bad += diff;
+                    report.push_str(&format!(
+                        " {name}:bytes={} diff={diff} nan_words={}",
+                        want.len(),
+                        if name == "f16_row" {
+                            0
+                        } else {
+                            fold_nan_words(&want, width)
+                        }
+                    ));
+                }
+                fold_receipt(&format!(
+                    "hc_row_fold_moe_k8_gfx1201 variant={variant} rows={rows} combine={}{report} {}",
+                    if v2 { "v2" } else { "v1" },
+                    if bad == 0 { "BYTE-EQUAL" } else { "MISMATCH" }
+                ));
+                assert_eq!(bad, 0, "35B moe fold differs: variant={variant} rows={rows}");
+                for t in [
+                    norm_weight,
+                    gate_weight,
+                    grouped,
+                    inverse,
+                    route_weights,
+                    shared,
+                    selector,
+                    gates,
+                    routed,
+                    ref_streams,
+                    ref_gates,
+                    ref_row,
+                    new_streams,
+                    new_gates,
+                    new_row,
+                ] {
+                    gpu.free_tensor(t).expect("free");
+                }
+            }
+        }
+    }
+
     /// gfx1201 mixer-tail row fold: `hc_row_write_norm_gate_gfx1201` leaves the HC
     /// streams, the next read's F16 row and its paired write's gates bytewise as
     /// `hyper_write` (the x8 gfx1201 kernel, F32 `mixed` of the out projection) followed

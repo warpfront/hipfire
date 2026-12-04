@@ -4189,6 +4189,64 @@ fn natural_shared_prefill(p: &crate::families::moe::MoePrefillParams<'_>) -> boo
     })
 }
 
+/// The Qwen4-35B-A3B row-folded MoE tail ([`moe_program::MoeStepState`]'s `a3b_row_fold_applies`): the
+/// natural-basis BF16 shared down projection into F32 rows (as [`prefill_shared_down_stage`]'s
+/// natural arm leaves them), then one row kernel per token that combines the admitted IU4 grouped
+/// rows (`moe_down_combine_grouped_bf16in_v2_pm`'s law into a zero target), applies the source BF16
+/// scaled add, writes the paired HC write `hc` into the BF16 streams and runs the next read's
+/// norm and its paired write's gate projection. Bytewise the combine + shared down + scaled add +
+/// `hyper_write` + next `hyper_norm_gate_outputs` chain it replaces.
+fn prefill_shared_down_row_fold_k8(
+    gpu: &mut Gpu,
+    p: &crate::families::moe::MoePrefillParams<'_>,
+    plan: &moe_program::ExpertIu4Plan,
+    hc: &qt44_qt53_prefill::HcSharedDown,
+    next: &qt44_qt53_prefill::HcRowFoldNext,
+) -> Result<(), DispatchError> {
+    expert_iu4_require_plan(p, plan)?;
+    let shared = p
+        .prelude
+        .shared
+        .as_ref()
+        .ok_or_else(|| DispatchError::Hip("shared down requires shared weights".into()))?;
+    let down = &shared.weights.down;
+    let y = expert_iu4_bf16_view(
+        p.y_down_grouped,
+        plan.grouped_rows,
+        plan.hidden,
+        "down rows",
+    )?;
+    // The shared rows land in the reused routed scratch (never a residual), like the natural arm.
+    let rows = GpuTensor {
+        buf: unsafe { p.down_expanded.buf.alias() },
+        shape: vec![p.batch_size * p.down_m],
+        dtype: DType::F32,
+    };
+    // The next read's F16 row lives in the shared F16 scratch, which the shared-down GEMM's own
+    // F16 input also uses (dead once the GEMM ran): size it first so nothing reallocates under
+    // the GEMM.
+    let x16 = hip!(gpu.qwen4_f16_x_scratch(hc.rows * 4 * hc.hidden))?;
+    qt44_qt53_prefill::batch_projection(gpu, down, shared.rotated, &rows, p.batch_size)?;
+    hip!(
+        gpu.hc_row_fold_moe_k8_gfx1201(&rdna_compute::hc_row_fold::HcRowFoldMoeK8Gfx1201 {
+            grouped_down: &y,
+            inverse_perm: p.inverse_perm,
+            topk_weights: p.topk_weights,
+            shared_f32: &rows,
+            selector: shared.scalar,
+            streams: &hc.streams,
+            gates: &hc.gates,
+            norm_weight: &next.norm_weight,
+            gate_weight: &next.gate_weight,
+            next_gates: &next.next_gates,
+            normalized_f16: &x16,
+            rows: hc.rows,
+            hidden: hc.hidden,
+            grouped_rows: plan.grouped_rows,
+        })
+    )
+}
+
 fn prefill_shared_gemm_key(dtype: DType) -> Option<KernelKey> {
     Some(match dtype {
         DType::Q8_0 => KernelKey::GemmQ8_0BatchedChunked,

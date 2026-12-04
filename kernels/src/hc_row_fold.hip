@@ -295,6 +295,13 @@ extern "C" __global__ __launch_bounds__(256) void hc_row_fold_norm_gate(
 //   hc_row_write_norm_gate_gfx1201 (MOE = false), the mixer tail:
 //     hyper_write_bf16x8_gfx1201 of the out projection's F32 `mixed`, then
 //     hyper_norm_gate_outputs
+//   hc_row_fold_moe_k8_gfx1201 (MODE 2, HCF_K8_ONLY), the Qwen4-35B-A3B MoE sublayer tail
+//     (top-8 over E256 rows, hidden 2048, the A3B recipe):
+//     moe_down_combine_grouped_bf16in_v2_pm_gfx1201   acc = +0, ascending slots, an unrouted slot
+//                                                     (negative or >= grouped_rows) skipped, acc =
+//                                                     fma(w, bf16 row, acc); target = RN(0 + acc)
+//     bf16_scaled_add_batched_f32                     bf16(bf16(target) + bf16(bf16(sel) * bf16(shared)))
+//     then the mixer tail below
 //
 // Grid [tokens], block 320, dynamic LDS 4 * hidden * 2 + 4 * 256 * 4 + 16 bytes; four
 // branches, hidden == 2560 (the launcher's gate).  `streams` is rewritten in place.
@@ -389,19 +396,24 @@ static __device__ __forceinline__ float hcf_moe_column(
     return hcf_rnd<FAST>(hcw_add(acc, product));
 }
 
-template <bool MOE>
+// MODE 0: the mixer tail; MODE 1: the Flash-Next top-10 MoE tail; MODE 2: the A3B-recipe top-8
+// MoE tail (35B: `moe_down_combine_grouped_bf16in_v2_pm` + `bf16_scaled_add_batched_f32`).
+template <int MODE>
 static __device__ __forceinline__ void hc_row_fold_gfx12_body(
-    const unsigned short* __restrict__ grouped_down,  // MOE: [grouped_rows, hidden] BF16 bits
-    const int2* __restrict__ order,                    // MOE: [tokens * 10] moe_combine_order_top10
-    const float* __restrict__ shared_or_mixed,         // MOE: shared down F32 / else mixed F32 [tokens, hidden]
-    const float* __restrict__ selector,                // MOE: [tokens]
+    const unsigned short* __restrict__ grouped_down,  // MODE 1, 2: [grouped_rows, hidden] BF16 bits
+    const int2* __restrict__ order,                    // MODE 1: [tokens * 10] moe_combine_order_top10
+    const float* __restrict__ shared_or_mixed,         // MODE 1, 2: shared down F32 / else mixed F32 [tokens, hidden]
+    const float* __restrict__ selector,                // MODE 1, 2: [tokens]
     unsigned short* streams,                           // [tokens, 4 * hidden] BF16 bits, in place
     const float* __restrict__ gates,                   // [tokens, 4] this write's gate logits
     const __hip_bfloat16* __restrict__ norm_weight,   // next read's norm weight [4 * hidden]
     const unsigned short* __restrict__ gate_weight,   // next write's BF16 gate weight [4, 4 * hidden]
     float* __restrict__ next_gates,                    // [tokens, 4]
     _Float16* __restrict__ normalized16,               // [tokens, 4 * hidden] F16
-    int hidden) {                                      // == HCF_H
+    int hidden,                                        // == HCF_H
+    const int* __restrict__ inverse_perm,              // MODE 2: [tokens * 8] flat slot -> grouped row
+    const float* __restrict__ topk_weights,            // MODE 2: [tokens * 8]
+    int grouped_rows) {                                // MODE 2
     constexpr int branches = 4;
     constexpr int U = HCF_H / 256;
     extern __shared__ __attribute__((aligned(16))) unsigned char hcf_lds[];
@@ -422,7 +434,20 @@ static __device__ __forceinline__ void hc_row_fold_gfx12_body(
     float shv[8];
     float wts[10];
     bool slow = false;
-    if constexpr (MOE) {
+    bool live[8];
+    if constexpr (MODE == 2) {
+        const size_t route_base = (size_t)row * 8;
+#pragma unroll
+        for (int c = 0; c < 8; ++c) {
+            const int slot = inverse_perm[route_base + c];
+            wts[c] = topk_weights[route_base + c];
+            live[c] = (unsigned int)slot < (unsigned int)grouped_rows;
+            gw[c] = live[c]
+                ? *(const uint4*)(grouped_down + (size_t)slot * HCF_H + c0)
+                : make_uint4(0u, 0u, 0u, 0u);
+        }
+    }
+    if constexpr (MODE == 1) {
         const size_t route_base = (size_t)row * 10;
 #pragma unroll
         for (int c = 0; c < 10; ++c) {
@@ -449,9 +474,36 @@ static __device__ __forceinline__ void hc_row_fold_gfx12_body(
     for (int br = 0; br < branches; ++br)
         g[br] = __int_as_float(__builtin_amdgcn_readlane(__float_as_int(gate_lane), br));
 
-    // --- mixed: MOE, combine (initial_zero) + bf16_scaled_add; else the F32 input ---------
+    // --- mixed: MODE 1, combine (initial_zero) + bf16_scaled_add; MODE 2, the PM v2 combine +
+    // bf16_scaled_add; else the F32 input ----------------------------------------------------
     float m[8];
-    if constexpr (MOE) {
+    if constexpr (MODE == 2) {
+        const float gate = hcf_bf16_full(selector[row]);
+        const unsigned int wcol0[4][8] = {
+            {gw[0].x, gw[1].x, gw[2].x, gw[3].x, gw[4].x, gw[5].x, gw[6].x, gw[7].x},
+            {gw[0].y, gw[1].y, gw[2].y, gw[3].y, gw[4].y, gw[5].y, gw[6].y, gw[7].y},
+            {gw[0].z, gw[1].z, gw[2].z, gw[3].z, gw[4].z, gw[5].z, gw[6].z, gw[7].z},
+            {gw[0].w, gw[1].w, gw[2].w, gw[3].w, gw[4].w, gw[5].w, gw[6].w, gw[7].w}};
+#pragma unroll
+        for (int e = 0; e < 8; ++e) {
+            // moe_down_combine_grouped_bf16in_v2_pm: acc = +0, ascending slots, an unrouted
+            // slot is skipped (no fma at all), acc = fma(w, v, acc); the combine target
+            // (zero-filled) then takes acc: RN(0 + acc).
+            float acc = 0.0f;
+#pragma unroll
+            for (int c = 0; c < 8; ++c) {
+                const unsigned int word = wcol0[e >> 1][c];
+                const float v = __uint_as_float((e & 1) ? (word & 0xFFFF0000u) : (word << 16));
+                if (live[c]) acc = hcw_fma(wts[c], v, acc);
+            }
+            const float residual = hcw_add(0.0f, acc);
+            // bf16_scaled_add_batched_f32 on that target and the shared down F32 row.
+            const float lhs = hcf_bf16_full(residual);
+            const float rhs = hcf_bf16_full(shv[e]);
+            const float product = hcf_bf16_exact(hcw_mul(rhs, gate));
+            m[e] = hcf_bf16_exact(hcw_add(lhs, product));
+        }
+    } else if constexpr (MODE == 1) {
         const float gate = hcf_bf16_full(selector[row]);
         unsigned int wcol[4][10];
 #pragma unroll
@@ -611,11 +663,38 @@ extern "C" __global__ __launch_bounds__(HCF_THREADS) void HCF_NAME_MOE(
     float* __restrict__ next_gates,                    // [tokens, 4]
     _Float16* __restrict__ normalized16,               // [tokens, 4 * hidden] F16
     int hidden) {
-    hc_row_fold_gfx12_body<true>(grouped_down, order, shared_f32, selector, streams, gates,
-                                 norm_weight, gate_weight, next_gates, normalized16, hidden);
+    hc_row_fold_gfx12_body<1>(grouped_down, order, shared_f32, selector, streams, gates,
+                              norm_weight, gate_weight, next_gates, normalized16, hidden, nullptr,
+                              nullptr, 0);
 }
 #endif
 
+#ifdef HCF_K8_ONLY
+// The 35B (A3B-recipe, top-8 / E256) MoE tail: the combine of `moe_down_combine_grouped_bf16in_v2_pm`
+// (inverse permutation + weights, ascending slots, fma accumulation in F32), the shared scaled add
+// of `bf16_scaled_add_batched_f32` and the mixer tail, one block per token.
+#ifndef HCF_NAME_MOE8
+#define HCF_NAME_MOE8 hc_row_fold_moe_k8_gfx1201
+#endif
+extern "C" __global__ __launch_bounds__(HCF_THREADS) void HCF_NAME_MOE8(
+    const unsigned short* __restrict__ grouped_down,  // [grouped_rows, hidden] BF16 bits
+    const int* __restrict__ inverse_perm,              // [tokens * 8] flat slot -> grouped row, negative = unrouted
+    const float* __restrict__ topk_weights,            // [tokens * 8]
+    const float* __restrict__ shared_f32,              // [tokens, hidden] F32 (shared down rows)
+    const float* __restrict__ selector,                // [tokens]
+    unsigned short* streams,                           // [tokens, 4 * hidden] BF16 bits, in place
+    const float* __restrict__ gates,                   // [tokens, 4] this write's gate logits
+    const __hip_bfloat16* __restrict__ norm_weight,   // next read's norm weight [4 * hidden]
+    const unsigned short* __restrict__ gate_weight,   // next write's BF16 gate weight [4, 4 * hidden]
+    float* __restrict__ next_gates,                    // [tokens, 4]
+    _Float16* __restrict__ normalized16,               // [tokens, 4 * hidden] F16
+    int hidden,
+    int grouped_rows) {
+    hc_row_fold_gfx12_body<2>(grouped_down, nullptr, shared_f32, selector, streams, gates,
+                              norm_weight, gate_weight, next_gates, normalized16, hidden,
+                              inverse_perm, topk_weights, grouped_rows);
+}
+#else
 extern "C" __global__ __launch_bounds__(HCF_THREADS) void HCF_NAME_MIXER(
     const float* __restrict__ mixed,                   // [tokens, hidden] F32
     unsigned short* streams,                           // [tokens, 4 * hidden] BF16 bits, in place
@@ -625,7 +704,8 @@ extern "C" __global__ __launch_bounds__(HCF_THREADS) void HCF_NAME_MIXER(
     float* __restrict__ next_gates,                    // [tokens, 4]
     _Float16* __restrict__ normalized16,               // [tokens, 4 * hidden] F16
     int hidden) {
-    hc_row_fold_gfx12_body<false>(nullptr, nullptr, mixed, nullptr, streams, gates, norm_weight,
-                                  gate_weight, next_gates, normalized16, hidden);
+    hc_row_fold_gfx12_body<0>(nullptr, nullptr, mixed, nullptr, streams, gates, norm_weight,
+                              gate_weight, next_gates, normalized16, hidden, nullptr, nullptr, 0);
 }
+#endif
 #endif

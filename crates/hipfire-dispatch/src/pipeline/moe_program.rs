@@ -398,6 +398,10 @@ pub(super) struct MoeStepState<'a> {
     /// `HIPFIRE_QWEN4_HC_ROW_FOLD`: the shared down ran the whole tail as the
     /// HC row fold, including the next HC read's norm.
     hc_row_folded: Cell<bool>,
+    /// The 35B top-8 MoE tail row fold ([`Self::a3b_row_fold_applies`]) is planned: the combine
+    /// stage launches nothing, the target's zero fill is skipped and the shared down stage runs
+    /// the whole tail ([`super::prefill_shared_down_row_fold_k8`]).
+    a3b_fold: Cell<bool>,
     /// The combine stage deferred its launch to the shared
     /// down stage's `moe_shared_down_combine_rows` (taken by that stage).
     combine_deferred: Cell<bool>,
@@ -528,6 +532,7 @@ impl<'a> MoeStepState<'a> {
             hc_write: RefCell::new(None),
             hc_folded: Cell::new(false),
             hc_row_folded: Cell::new(false),
+            a3b_fold: Cell::new(false),
             combine_deferred: Cell::new(false),
             epilogue_fuse_allowed: Cell::new(false),
             split_phase: Cell::new(SplitPhase::Idle),
@@ -586,6 +591,64 @@ impl<'a> MoeStepState<'a> {
                 gpu,
                 params,
                 selection.uses_grouped_rows(),
+            )
+    }
+
+    /// Whether this call's whole MoE tail runs as the 35B row fold
+    /// ([`super::prefill_shared_down_row_fold_k8`], `HIPFIRE_QWEN4_HC_ROW_FOLD`): the admitted
+    /// expert IU4 sequence (top-8, E256 rows of hidden 2048, whose combine is the PM v2 / v1 twin's
+    /// ascending-slot F32 fma law), the natural-basis BF16 shared down with the source BF16 scaled
+    /// add, and the paired HC write `hc` on BF16 streams with its next read's operands offered.
+    /// The fold reproduces, per token, `combine` into the zero-filled target ->
+    /// `bf16_scaled_add_batched_f32` -> `hyper_write_bf16x8` -> `hyper_norm_gate_outputs`.
+    fn a3b_row_fold_applies(
+        &self,
+        gpu: &Gpu,
+        params: &MoePrefillParams<'_>,
+        selection: &MoePrefillSelection,
+        hc: &super::qt44_qt53_prefill::HcSharedDown,
+    ) -> bool {
+        let Some(shared) = params.prelude.shared.as_ref() else {
+            return false;
+        };
+        if selection
+            .route
+            .is_some_and(MoeRouteCapability::is_sealed_grouped)
+            || selection.cpu_split
+            || selection.cpu_deferred_experts
+            || params.ep_tile_exchange.is_some()
+            || params.ep_row_gather.is_some()
+        {
+            return false;
+        }
+        let ExpertIu4Decision::Admitted(plan) = self.expert_iu4_decision(gpu, params, selection)
+        else {
+            return false;
+        };
+        let down = &shared.weights.down;
+        let target = params.routed_out.unwrap_or(params.x_batch);
+        a3b_row_fold_shape(&plan, params.k_top)
+            && gpu.flags.qwen4_hc_row_fold_mixer_gfx1201_enabled()
+            && hc.state_bf16
+            && super::natural_shared_prefill(params)
+            && down.dtype == rdna_compute::DType::BF16
+            && down.awq_scale.is_none()
+            && params.recipe.bf16_round_trip()
+            && params.recipe.shared_after_combine()
+            && down.m == params.down_m
+            && down.k == shared.intermediate
+            && hc.rows == params.batch_size
+            && hc.hidden == params.down_m
+            && hc.mixed == target.buf.as_ptr()
+            && shared.scalar.dtype == rdna_compute::DType::F32
+            && shared.scalar.numel() >= params.batch_size
+            && params.down_expanded.buf.size() >= params.batch_size * params.down_m * 4
+            && (params.y_down_grouped.buf.as_ptr() as usize) % 16 == 0
+            && gpu.hc_row_fold_moe_k8_gfx1201_applies(
+                hc.rows,
+                hc.hidden,
+                &hc.streams,
+                params.down_expanded,
             )
     }
 
@@ -1850,6 +1913,32 @@ impl<'a> SealedMoeOp<'a> {
                 selection.uses_grouped_rows(),
             );
         }
+        if self.state.a3b_fold.get() {
+            // The 35B row fold: the shared down GEMM, then one row kernel per token that combines
+            // the routed rows, folds the shared rows in, writes the HC streams and runs the next
+            // read's norm + gates.
+            let hc = self.state.hc_write.take();
+            let decision = self.state.expert_iu4_decision(gpu, params, selection);
+            return match (hc, decision) {
+                (Some(hc), ExpertIu4Decision::Admitted(plan))
+                    if hc.row_fold.is_some()
+                        && self.state.a3b_row_fold_applies(gpu, params, selection, &hc) =>
+                {
+                    let next = hc.row_fold.as_ref().ok_or_else(|| {
+                        DispatchError::Hip("sealed moe: the 35B row fold lost its next read".into())
+                    })?;
+                    super::prefill_shared_down_row_fold_k8(gpu, params, &plan, &hc, next)?;
+                    self.state.hc_folded.set(true);
+                    self.state.hc_row_folded.set(true);
+                    self.state.a3b_fold.set(false);
+                    Ok(())
+                }
+                _ => Err(DispatchError::Hip(
+                    "sealed moe: the 35B HC row fold was planned but its route no longer applies"
+                        .into(),
+                )),
+            };
+        }
         let prepared = self.state.shared_down_iu4.borrow_mut().take();
         super::prefill_shared_down_stage(self.state.dispatch_ctx(), gpu, params, prepared.as_ref())
     }
@@ -2237,6 +2326,10 @@ impl<'a> SealedMoeOp<'a> {
                 selection.path2_m_total,
                 self.state.initial_zero.take(),
             );
+        }
+        if self.state.a3b_fold.get() {
+            // The row fold combines inside its own kernel, after the shared down GEMM.
+            return Ok(());
         }
         if let ExpertIu4Decision::Admitted(plan) =
             self.state.expert_iu4_decision(gpu, params, selection)
@@ -3566,6 +3659,11 @@ pub(super) fn execute_after_clear(
                     offered.row_fold = Some(super::qt44_qt53_prefill::HcRowFoldNext::offer(
                         read, next_write,
                     ));
+                } else if state.a3b_row_fold_applies(gpu, params, selection, offered) {
+                    offered.row_fold = Some(super::qt44_qt53_prefill::HcRowFoldNext::offer(
+                        read, next_write,
+                    ));
+                    state.a3b_fold.set(true);
                 }
             }
         }
@@ -3573,7 +3671,8 @@ pub(super) fn execute_after_clear(
     }
     // The HC offer is decided above: `absorbs_clear` re-derives the epilogue fuse from it.
     let absorb = state.absorbs_clear(gpu, clear);
-    if absorb == ClearAbsorb::No {
+    // The 35B row fold combines from +0.0 inside its own kernel: nothing reads the zeroed target.
+    if absorb == ClearAbsorb::No && !state.a3b_fold.get() {
         super::layer_ops::execute_clear(gpu, clear)?;
     }
     state.initial_zero.set(absorb != ClearAbsorb::No);
@@ -5760,6 +5859,17 @@ fn expert_iu4_launched_symbols(
     }
 }
 
+/// The shape the 35B row fold ([`MoeStepState::a3b_row_fold_applies`]) is built for: the admitted
+/// plan is top-8 over E256 rows of hidden 2048 / routed width 512, and the call's `k_top` is the
+/// plan's.
+pub(super) fn a3b_row_fold_shape(plan: &ExpertIu4Plan, k_top: usize) -> bool {
+    plan.k_top == rdna_compute::hc_row_fold::HC_ROW_FOLD_K8_TOP_K
+        && k_top == plan.k_top
+        && plan.hidden == 2048
+        && plan.intermediate == 512
+        && plan.rows >= 16
+}
+
 impl MoeStepState<'_> {
     /// The call's one IU4 verdict, decided on first use and cached. Unbound (the
     /// default: the arch bound no capability) returns before any flag, device or
@@ -5850,6 +5960,28 @@ mod tests {
             assert!(!ok(a, b, c, true, true, true, true, 2048));
         }
         assert!(!ok(false, false, false, true, true, true, false, 2048));
+    }
+
+    /// The 35B HC row fold is built for the top-8 / hidden 2048 / routed width 512 plan only, and
+    /// never below the row-fold floor of 16 rows.
+    #[test]
+    fn a3b_row_fold_shape_is_the_35b_top8_plan() {
+        let plan = ExpertIu4Plan {
+            rows: 2048,
+            grouped_rows: 2048 * 8 + 256 * 15,
+            total_slots: 2048 * 8,
+            hidden: 2048,
+            intermediate: 512,
+            k_top: 8,
+            host_mapped: false,
+        };
+        assert!(a3b_row_fold_shape(&plan, 8));
+        assert!(a3b_row_fold_shape(&ExpertIu4Plan { rows: 16, ..plan }, 8));
+        assert!(!a3b_row_fold_shape(&ExpertIu4Plan { rows: 15, ..plan }, 8));
+        assert!(!a3b_row_fold_shape(&plan, 10));
+        assert!(!a3b_row_fold_shape(&ExpertIu4Plan { k_top: 10, ..plan }, 10));
+        assert!(!a3b_row_fold_shape(&ExpertIu4Plan { hidden: 2560, ..plan }, 8));
+        assert!(!a3b_row_fold_shape(&ExpertIu4Plan { intermediate: 640, ..plan }, 8));
     }
 
     #[test]
