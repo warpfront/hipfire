@@ -398,8 +398,8 @@ pub const PINNED_CENSUS: &[PinnedCensus<'static>] = &[
         arch: "gfx1201",
         codec: Codec::Q8,
         route: RouteRow::Fused,
-        owned_digests: &["7c40e94f82b5b89f7f5791a28eb35694d0067a36cc514e570ec97398234cf2fc"],
-        non_origin_digests: &["7c40e94f82b5b89f7f5791a28eb35694d0067a36cc514e570ec97398234cf2fc"],
+        owned_digests: &["8b77ea5e69f9134f0ab58511b92d81921b17f27c50021b227209a24e12aad2b1"],
+        non_origin_digests: &["8b77ea5e69f9134f0ab58511b92d81921b17f27c50021b227209a24e12aad2b1"],
         redline: Some(RedlineProfile {
             nodes: 1072,
             system: &[1069],
@@ -418,7 +418,7 @@ pub const PINNED_CENSUS: &[PinnedCensus<'static>] = &[
             "3b8a55bf80411abc175c53046c3b053cc5cbd00aab15eef0372f6c1a743e5acc",
         ],
         non_origin_digests: &[
-            "dfd5c3291e6951c6b7e19cca487b0145f4fd1fd97601b3ad295b9f8f0a82e0bf",
+            "89bc3ee3b0bb104c8b25efb33f151a7be3ea3b2590325a3f9e396ea32d5b5414",
             "cb2525eb3d447eaf2c9281d8449f00cbcbfd7e4f94d6420ad4cef64bcc4cf5cb",
         ],
         redline: Some(RedlineProfile {
@@ -433,8 +433,8 @@ pub const PINNED_CENSUS: &[PinnedCensus<'static>] = &[
         arch: "gfx1201",
         codec: Codec::F16,
         route: RouteRow::Fused,
-        owned_digests: &["fe5782011c2124153a3c725d00808d97a45c95cd862b9bae298ab5f5c11f14b9"],
-        non_origin_digests: &["fe5782011c2124153a3c725d00808d97a45c95cd862b9bae298ab5f5c11f14b9"],
+        owned_digests: &["0a23d201af5e7cc81e44f9baa2453b99431c0c239f105cbb2c73189eaa3d71cb"],
+        non_origin_digests: &["0a23d201af5e7cc81e44f9baa2453b99431c0c239f105cbb2c73189eaa3d71cb"],
         redline: Some(RedlineProfile {
             nodes: 976,
             system: &[973],
@@ -453,7 +453,7 @@ pub const PINNED_CENSUS: &[PinnedCensus<'static>] = &[
             "4eba40893587dda12bad3e1baa7a6a4a781db4288fbed392b9b518d2308c3c07",
         ],
         non_origin_digests: &[
-            "ad3c556984fffafda6725bbaf9fc051c26a748140892d0eb697c0435c104ee86",
+            "da5e90a0600af5513bf1bc3407b20bed78a0f68f6abfc42cd0df07f68662cf7c",
             "6d0f6df7c20defbedee2d6e7e1c59d9b815a7f5a457f8e99982c2bd559ee7b7d",
         ],
         redline: Some(RedlineProfile {
@@ -951,7 +951,7 @@ mod tests {
                     assert_eq!(
                         c.non_origin_digests,
                         [
-                            "ad3c556984fffafda6725bbaf9fc051c26a748140892d0eb697c0435c104ee86",
+                            "da5e90a0600af5513bf1bc3407b20bed78a0f68f6abfc42cd0df07f68662cf7c",
                             GU49_F16_SPLIT_NON_ORIGIN
                         ]
                     );
@@ -967,7 +967,7 @@ mod tests {
                     assert_eq!(
                         c.non_origin_digests,
                         [
-                            "dfd5c3291e6951c6b7e19cca487b0145f4fd1fd97601b3ad295b9f8f0a82e0bf",
+                            "89bc3ee3b0bb104c8b25efb33f151a7be3ea3b2590325a3f9e396ea32d5b5414",
                             GU49_Q8_SPLIT_NON_ORIGIN
                         ]
                     );

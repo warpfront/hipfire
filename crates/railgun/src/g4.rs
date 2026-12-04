@@ -4956,7 +4956,7 @@ mod tests {
                     "gfx1201",
                     Codec::Q8,
                     RouteRow::Fused,
-                    vec!["7c40e94f82b5b89f7f5791a28eb35694d0067a36cc514e570ec97398234cf2fc"]
+                    vec!["8b77ea5e69f9134f0ab58511b92d81921b17f27c50021b227209a24e12aad2b1"]
                 ),
                 (
                     "gfx1201",
@@ -4971,7 +4971,7 @@ mod tests {
                     "gfx1201",
                     Codec::F16,
                     RouteRow::Fused,
-                    vec!["fe5782011c2124153a3c725d00808d97a45c95cd862b9bae298ab5f5c11f14b9"]
+                    vec!["0a23d201af5e7cc81e44f9baa2453b99431c0c239f105cbb2c73189eaa3d71cb"]
                 ),
                 (
                     "gfx1201",

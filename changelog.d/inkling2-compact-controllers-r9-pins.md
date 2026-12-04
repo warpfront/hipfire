@@ -1,0 +1,3 @@
+### Changes: R9700 owned decode parity pins follow the compact-controller program
+
+- **Changed: the pinned `RedlineParity` census digests of the exact-gfx1201 owned decode program (split and fused route row, F16 and Q8 KV) were recaptured for the compact-controller program.** The fused cells (origin and non-origin) and the non-origin split cells of the qt44 artifact carry the new values; the controller down projection now runs the compact-F16 flat object, which changes the program's node symbols and object digests. The qt49 gate/up cells and the origin split digests are unchanged and need a recapture on the origin board.
