@@ -68,8 +68,9 @@ use hipfire_dispatch::families::gemm::{GemmFamily, GemmParams};
 use hipfire_dispatch::families::gemv::WeightRef;
 use hipfire_dispatch::families::moe::{grouped_moe_m_total_bound, MOE_GROUPED_BLOCK_M};
 use hipfire_dispatch::pipeline::{
-    grouped_qt44_gemm_prepared, grouped_qt44_gemm_tier, grouped_qt48_gemm_tier,
-    grouped_qt49_gemm_tier, run_uniform_moe_down_expanded, GroupedQt44Tables, PrefillActTier,
+    grouped_qt44_gemm_prepared, grouped_qt44_gemm_tier, grouped_qt47_gemm_tier,
+    grouped_qt48_gemm_tier, grouped_qt49_gemm_tier, run_uniform_moe_down_expanded,
+    GroupedQt44Tables, PrefillActTier,
 };
 use hipfire_dispatch::types::KernelKey;
 use hipfire_runtime::llama::{weight_gemm, weight_gemv, weight_gemv_prerotated, WeightTensor};
@@ -1223,18 +1224,21 @@ fn prefill_impl(
     if gw.layers.iter().any(|l| l.xts.is_none()) {
         return Err("inkling2 prefill: needs the typed-XTS layout".into());
     }
-    // The D5/D6 slow rungs (qt48/qt49 bodies) execute F16-control only: no
-    // grouped, A4, A8 or FP8 kernel exists for 168/104 B groups. A quantized
-    // route pinned on top (e.g. the harness `--prefill-routes`) is refused by
-    // name, never silently downgraded — the fast grouped core is a required
-    // follow-up, not this rung (ruling 2).
+    // The D5/D6 slow rungs (qt48/qt49 bodies) and the MQ6 rung (qt47) run F16
+    // experts: no grouped, A4, A8 or FP8 expert kernel exists for 168/104/200 B
+    // groups. Dense follows its certified width instead (A8 MMQ where dense is
+    // qt44). A quantized route pinned on top (e.g. the harness
+    // `--prefill-routes`) that the widths cannot run is refused by name, never
+    // silently downgraded.
     let body_qt = gw.xts_routes.as_ref().map(|c| c.body_qt).unwrap_or(44);
-    if (body_qt == 48 || body_qt == 49)
-        && (routes.dense != PrefillActTier::F16 || routes.experts != PrefillActTier::F16)
+    let dense_qt = gw.xts_routes.as_ref().map(|c| c.dense_qt).unwrap_or(44);
+    if (body_qt == 48 || body_qt == 49 || body_qt == 47)
+        && (routes.experts != PrefillActTier::F16
+            || (routes.dense != PrefillActTier::F16 && dense_qt != 44))
     {
         return Err(format!(
-            "inkling2 prefill: qt{body_qt} slow rung runs F16-control only (requested {routes:?} \
-             has no qt{body_qt} kernel; fast grouped core deferred)"
+            "inkling2 prefill: qt{body_qt} slow rung runs F16 experts (requested {routes:?} \
+             has no qt{body_qt} expert kernel; dense A8 needs certified qt44 dense, got qt{dense_qt})"
         ));
     }
     if start_pos != gs.seq_pos {
@@ -1782,7 +1786,7 @@ fn linear(
 /// [`linear`] of a typed-XTS (body-qt + AWQ) weight over rows whose AWQ
 /// divide + FWHT256 producer already ran (`x_rot [rows, K]`): the GEMM /
 /// GEMV `weight_gemm` / `weight_gemv` run after their own producer. The
-/// pre-rotated batched key follows the weight width (44/48/49); the per-row
+/// pre-rotated batched key follows the weight width (44/47/48/49); the per-row
 /// GEMV is width-generic through the dispatch family.
 fn linear_rot(
     gpu: &mut Gpu,
@@ -1794,6 +1798,7 @@ fn linear_rot(
 ) -> Result<(), String> {
     let key = match w.gpu_dtype {
         DType::MQ4G256V2 => KernelKey::GemmMq4G256V2BatchedLmhead,
+        DType::MQ6G256V2 => KernelKey::GemmMq6G256V2BatchedLmhead,
         DType::MQ5G256V2 => KernelKey::GemmMq5G256V2BatchedLmhead,
         DType::MQ3G256V2 => KernelKey::GemmMq3G256V2BatchedLmhead,
         other => {
@@ -1809,7 +1814,7 @@ fn linear_rot(
         ));
     }
     // The gfx11 weight-only F16 WMMA residual GEMM reads 136 B groups
-    // (qt44-only kernel): a qt48/qt49 body falls through to the
+    // (qt44-only kernel): a qt47/qt48/qt49 body falls through to the
     // width-selected batched key below (explicit slow rung, same contract).
     if gemm && rows > 1 && w.gpu_dtype == DType::MQ4G256V2 && gfx11_dense_f16(gpu) {
         return dense_f16_gfx11(gpu, w, x_rot, y, rows);
@@ -3556,7 +3561,9 @@ fn expanded_gemv_qt(
     gate_up: bool,
 ) -> Result<(), String> {
     let slow = experts.first().is_some_and(|x| {
-        x.gate_up.gpu_dtype == DType::MQ5G256V2 || x.gate_up.gpu_dtype == DType::MQ3G256V2
+        x.gate_up.gpu_dtype == DType::MQ5G256V2
+            || x.gate_up.gpu_dtype == DType::MQ3G256V2
+            || x.gate_up.gpu_dtype == DType::MQ6G256V2
     });
     if !slow {
         return run_uniform_moe_down_expanded(
@@ -3622,9 +3629,12 @@ fn slow_prefill_gemv_slots(
             )
         })?;
         let w = if gate_up { &ex.gate_up } else { &ex.down };
-        if w.gpu_dtype != DType::MQ5G256V2 && w.gpu_dtype != DType::MQ3G256V2 {
+        if w.gpu_dtype != DType::MQ5G256V2
+            && w.gpu_dtype != DType::MQ3G256V2
+            && w.gpu_dtype != DType::MQ6G256V2
+        {
             return Err(format!(
-                "inkling2 prefill: slow experts: expert {id} is {:?}, not qt48/qt49",
+                "inkling2 prefill: slow experts: expert {id} is {:?}, not qt48/qt49/qt47",
                 w.gpu_dtype
             ));
         }
@@ -3721,15 +3731,20 @@ fn experts_rows(
     // qt48 body on gfx1201 or gfx1100 runs the grouped A8 core at the end
     // of the F32-producer path, and under
     // `HIPFIRE_INKLING2_QT49_GROUPED=1` a symmetric-AWQ qt49 body on gfx1201
-    // or gfx1100 does the same at its own width (the fused
+    // or gfx1100 does the same at its own width; under
+    // `HIPFIRE_INKLING2_QT47_GROUPED=1` a symmetric-AWQ qt47 body on exact
+    // gfx1100 does the same at its own width (gfx1201 stays on the slow
+    // path: its twin compiles but is unmeasured). (the fused
     // producer arms stay unreachable: routes stay F16/F16, so the qt44-only
-    // prepared path can never see 168/104 B groups).
+    // prepared path can never see 168/104/200 B groups).
     // (`awq_scale` is never set on expert weights, so gating on it would
     // dead-route the opt-in; both arms gate on the width plus the loader's
-    // symmetric-experts attestation, and the launcher re-checks
-    // `expert_m1_attested` fail-closed.)
+    // symmetric-experts attestation, and the M1 twin re-checks the
+    // width-pinned attestation fail-closed.)
     let slow_body = layer.experts.first().is_some_and(|x| {
-        x.gate_up.gpu_dtype == DType::MQ5G256V2 || x.gate_up.gpu_dtype == DType::MQ3G256V2
+        x.gate_up.gpu_dtype == DType::MQ5G256V2
+            || x.gate_up.gpu_dtype == DType::MQ3G256V2
+            || x.gate_up.gpu_dtype == DType::MQ6G256V2
     });
     let qt48_grouped = gpu.flags.inkling2_qt48_grouped
         && layer
@@ -3748,6 +3763,18 @@ fn experts_rows(
         && c.gw.xts_routes.as_ref().is_some_and(|cap| {
             cap.qt49_prefill_core_admitted(gpu.arch_caps.is_gfx1201() || gpu.arch_caps.is_gfx1100())
         });
+    // The measured qt47 exception: exact gfx1100 only (the gfx1201 twin
+    // compiles but is unmeasured, so it stays admitted nowhere).
+    let qt47_grouped = gpu.flags.inkling2_qt47_grouped
+        && layer
+            .experts
+            .first()
+            .is_some_and(|x| x.gate_up.gpu_dtype == DType::MQ6G256V2)
+        && c.gw
+            .xts_routes
+            .as_ref()
+            .is_some_and(|cap| cap.qt47_prefill_core_admitted(gpu.arch_caps.is_gfx1100()))
+        && gpu.arch_caps.is_gfx1100();
     let route_row = n == 1
         && c.mode.grouped
         && c.routes.experts == PrefillActTier::A8
@@ -3853,7 +3880,7 @@ fn experts_rows(
         gate_beta: cfg.situ_beta,
         value_beta: cfg.situ_linear_beta,
     };
-    match c.mode.grouped && (!slow_body || qt48_grouped || qt49_grouped) {
+    match c.mode.grouped && (!slow_body || qt48_grouped || qt49_grouped || qt47_grouped) {
         false => {
             let x_rot = x_rot.ok_or("inkling2 prefill: no slot producer")?;
             let gu = ar.f32(gpu, slots * 2 * inter, "xts_gate_up")?;
@@ -4067,8 +4094,8 @@ fn experts_rows(
                     )?;
                     // The opt-in only re-routes this F32-producer arm (the
                     // fused/i8-prepared `None` arm needs A8 routes, which the
-                    // F16-control regimen never resolves for qt48/qt49, so the
-                    // qt44-only prepared path can never see 168/104 B groups).
+                    // F16-control regimen never resolves for qt48/qt49/qt47, so the
+                    // qt44-only prepared path can never see 168/104/200 B groups).
                     if qt48_grouped {
                         grouped_qt48_gemm_tier(
                             gpu,
@@ -4084,6 +4111,19 @@ fn experts_rows(
                         )
                     } else if qt49_grouped {
                         grouped_qt49_gemm_tier(
+                            gpu,
+                            PrefillActTier::A8,
+                            &gu_tables,
+                            ar.get(x_rot),
+                            ar.get(y_gu),
+                            2 * inter,
+                            e,
+                            1,
+                            m_total,
+                            slots,
+                        )
+                    } else if qt47_grouped {
+                        grouped_qt47_gemm_tier(
                             gpu,
                             PrefillActTier::A8,
                             &gu_tables,
@@ -4240,7 +4280,7 @@ fn experts_rows(
                     gpu.scratch
                         .invalidate_x_caches_for(ar.get(rot).buf.as_ptr());
                     // Same opt-in as gate_up above: the fused `None` arm needs
-                    // A8 routes (unreachable for qt48/qt49), so only this F32 arm
+                    // A8 routes (unreachable for qt48/qt49/qt47), so only this F32 arm
                     // re-routes.
                     if qt48_grouped {
                         grouped_qt48_gemm_tier(
@@ -4257,6 +4297,19 @@ fn experts_rows(
                         )
                     } else if qt49_grouped {
                         grouped_qt49_gemm_tier(
+                            gpu,
+                            PrefillActTier::A8,
+                            &dn_tables,
+                            ar.get(rot),
+                            ar.get(y_dn),
+                            e,
+                            phys,
+                            1,
+                            m_total,
+                            slots,
+                        )
+                    } else if qt47_grouped {
+                        grouped_qt47_gemm_tier(
                             gpu,
                             PrefillActTier::A8,
                             &dn_tables,
@@ -4474,11 +4527,14 @@ fn drive_block(
     // Embed: the rows' packed bytes gathered on the host (no host decode), one
     // upload into the scratch staging, the body-width decode on the device
     // (bitwise the host decoder) into `x_rot`'s head, batched token RMSNorm.
-    // The device kernel reads 136 B groups (qt44); a qt48/qt49 body decodes
+    // The device kernel reads 136 B groups (qt44); a qt47/qt48/qt49 body decodes
     // rows on the host and uploads F32 instead (explicit slow rung, same values).
     let emb = view(&c.scratch.x_rot, 0, &[n, e])?;
-    if gw.embed_packed.quant_type == 48 || gw.embed_packed.quant_type == 49 {
-        // qt48/qt49 have no device row decoder: decode rows on the host (the
+    if gw.embed_packed.quant_type == 47
+        || gw.embed_packed.quant_type == 48
+        || gw.embed_packed.quant_type == 49
+    {
+        // qt47/qt48/qt49 have no device row decoder: decode rows on the host (the
         // same `row_f32` the scalar path uses) and upload F32 directly into
         // the producer's head view.
         let mut rows = Vec::with_capacity(ne);

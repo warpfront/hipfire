@@ -863,7 +863,11 @@ fn decode_census() {
     let toks = tokens(2100);
     reset(&mut b, &mut gpu);
     prefill(&mut b, &mut gpu, &toks[..186]);
-    let cfg_bytes = hipfire_arch_inkling2::DecodeArena::bytes_for(&b.config).unwrap();
+    let cfg_bytes = hipfire_arch_inkling2::DecodeArena::bytes_for(
+        &b.config,
+        b.gpu_weights.as_ref().unwrap().embed_packed.row_bytes(),
+    )
+    .unwrap();
     let (free0, total) = gpu.hip.get_vram_info().unwrap();
     let c_pre = census(&gpu);
     ensure_decode_arena(&mut gpu, &mut b).expect("arena");

@@ -8572,30 +8572,16 @@ pub fn grouped_qt49_gemm_prepared(
     m_total: usize,
     x_src_rows: usize,
 ) -> Result<(), DispatchError> {
-    use rdna_compute::moe_grouped_qt49_a8 as g49;
+    use rdna_compute::moe_grouped_qt44_iu4 as g44;
     match tier {
         PrefillActTier::A8 => {
-            // EXPERT-M1-qt49 one-row twin: exact gfx1100, attested, registered
-            // tuple (product-default; the incumbent entry below runs on miss).
-            if hip!(gpu.m1_qt49_bind(
-                t.expert_weight_ptrs,
-                t.expert_tile_ids,
-                t.expert_offsets,
-                t.sorted_slot_index,
-                xq,
-                y_grouped,
-                m,
-                k,
-                x_row_div,
-                m_total,
-                x_src_rows,
-            ))? {
-                return Ok(());
-            }
+            // EXPERT-M1-qt49 one-row twin: bound inside the launcher
+            // (`expert_m1_qt49::binds`: exact gfx1100, attested, registered
+            // tuple, product-default); the incumbent entry below runs on miss.
             let (nt, rf) = if gpu.arch.as_str() == "gfx1100" {
-                g49::select_entry_a8_gfx11(&gpu.arch, m_total, m)
+                g44::select_entry_a8_gfx11(&gpu.arch, m_total, m)
             } else {
-                g49::select_entry(m_total, m)
+                g44::select_entry(m_total, m)
             };
             hip!(gpu.gemm_mq3g256v2_moe_grouped_a8_sym(
                 t.expert_weight_ptrs,
@@ -8641,6 +8627,101 @@ pub fn grouped_qt49_gemm_tier(
     }
     let xq = grouped_sym_quantize(gpu, tier, x, x_src_rows, k)?;
     grouped_qt49_gemm_prepared(
+        gpu, tier, t, xq, y_grouped, m, k, x_row_div, m_total, x_src_rows,
+    )
+}
+
+/// The qt47 (200 B, symmetric mid-32 grid) twin of
+/// [`grouped_qt49_gemm_prepared`]: same tables layout (width-free per the MQ6
+/// design), same `block_i8_128` sidecar. Only the A8 tier has a grouped core
+/// (`moe_grouped_qt47_a8`); every other tier is refused fail-closed until its
+/// width-derived core lands with on-hardware proof (F16 included: no qt47
+/// weight-only grouped core exists, the caller keeps the slow path).
+/// EXPERT-M1-qt47 gates on the width-pinned `expert_m1_qt47_attested`
+/// (like qt48); admission is exact gfx1100 only (the gfx1201 twin compiles but
+/// is unmeasured).
+#[allow(clippy::too_many_arguments)]
+pub fn grouped_qt47_gemm_prepared(
+    gpu: &mut Gpu,
+    tier: PrefillActTier,
+    t: &GroupedQt44Tables<'_>,
+    xq: *mut std::ffi::c_void,
+    y_grouped: &GpuTensor,
+    m: usize,
+    k: usize,
+    x_row_div: usize,
+    m_total: usize,
+    x_src_rows: usize,
+) -> Result<(), DispatchError> {
+    use rdna_compute::moe_grouped_qt47_a8 as g47;
+    match tier {
+        PrefillActTier::A8 => {
+            // EXPERT-M1-qt47 one-row twin: exact gfx1100, attested, registered
+            // tuple (product-default; the incumbent entry below runs on miss).
+            if hip!(gpu.m1_qt47_bind(
+                t.expert_weight_ptrs,
+                t.expert_tile_ids,
+                t.expert_offsets,
+                t.sorted_slot_index,
+                xq,
+                y_grouped,
+                m,
+                k,
+                x_row_div,
+                m_total,
+                x_src_rows,
+            ))? {
+                return Ok(());
+            }
+            let (nt, rf) = if gpu.arch.as_str() == "gfx1100" {
+                g47::select_entry_a8_gfx11(&gpu.arch, m_total, m)
+            } else {
+                g47::select_entry(m_total, m)
+            };
+            hip!(gpu.gemm_mq6g256v2_moe_grouped_a8_sym(
+                t.expert_weight_ptrs,
+                t.expert_tile_ids,
+                t.expert_offsets,
+                t.sorted_slot_index,
+                xq,
+                y_grouped,
+                m,
+                k,
+                x_row_div,
+                m_total,
+                x_src_rows,
+                nt,
+                rf,
+            ))
+        }
+        PrefillActTier::A4 | PrefillActTier::Fp8 | PrefillActTier::F16 => {
+            Err(grouped_refusal("grouped-qt47-non-a8-tier", ""))
+        }
+    }
+}
+
+/// [`grouped_qt44_gemm_tier`] for a qt47 body: quantize the F32 rows into the
+/// shared MMQ sidecar, then [`grouped_qt47_gemm_prepared`]. The opt-in arm's
+/// counterpart of the `Some(x_rot)` path (the fused/i8-prepared arm needs A8
+/// routes, which the F16-control regimen never resolves for qt47).
+#[allow(clippy::too_many_arguments)]
+pub fn grouped_qt47_gemm_tier(
+    gpu: &mut Gpu,
+    tier: PrefillActTier,
+    t: &GroupedQt44Tables<'_>,
+    x: &GpuTensor,
+    y_grouped: &GpuTensor,
+    m: usize,
+    k: usize,
+    x_row_div: usize,
+    m_total: usize,
+    x_src_rows: usize,
+) -> Result<(), DispatchError> {
+    if tier != PrefillActTier::A8 {
+        return Err(grouped_refusal("grouped-qt47-non-a8-tier", ""));
+    }
+    let xq = grouped_sym_quantize(gpu, tier, x, x_src_rows, k)?;
+    grouped_qt47_gemm_prepared(
         gpu, tier, t, xq, y_grouped, m, k, x_row_div, m_total, x_src_rows,
     )
 }

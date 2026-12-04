@@ -597,9 +597,9 @@ fn bank_counts(cfg: &Inkling2Config) -> (usize, usize, usize) {
 
 impl DecodeArena {
     /// Exact device bytes [`Self::new`] allocates for `cfg`.
-    pub fn bytes_for(cfg: &Inkling2Config) -> Result<u64, String> {
+    pub fn bytes_for(cfg: &Inkling2Config, embed_row_bytes: usize) -> Result<u64, String> {
         let (a, b, c) = bank_counts(cfg);
-        let (_, bytes) = Self::layout(cfg, a, b, c)?;
+        let (_, bytes) = Self::layout(cfg, a, b, c, embed_row_bytes)?;
         Ok(bytes as u64)
     }
 
@@ -608,6 +608,7 @@ impl DecodeArena {
         n_pre: usize,
         n_prev: usize,
         n_cur: usize,
+        embed_row_bytes: usize,
     ) -> Result<(Vec<ArenaRegion>, usize), String> {
         let e = cfg.n_embd;
         let (f, _) = PrefillScratch::sizes(cfg, 1);
@@ -615,7 +616,9 @@ impl DecodeArena {
             cfg.n_expert_used,
             cfg.n_experts,
         );
-        let row_bytes = e / 256 * 136;
+        // The io record stages one packed embed row: 200 B groups on qt47
+        // bodies, 168/104 B on qt48/qt49, 136 B on qt44.
+        let row_bytes = embed_row_bytes;
         let mut lb = LayoutBuilder::new();
         lb.add("io", REC_HEAD + row_bytes);
         lb.add("emb", e * 4);
@@ -646,12 +649,14 @@ impl DecodeArena {
     ) -> Result<Self, String> {
         let e = cfg.n_embd;
         if embed_row_bytes != e / 256 * 136
+            && embed_row_bytes != e / 256 * 200
             && embed_row_bytes != e / 256 * 168
             && embed_row_bytes != e / 256 * 104
         {
             return Err(format!(
-                "inkling2 decode: embed row {embed_row_bytes} B is not a body-width row ({} or {} or {})",
+                "inkling2 decode: embed row {embed_row_bytes} B is not a body-width row ({} or {} or {} or {})",
                 e / 256 * 136,
+                e / 256 * 200,
                 e / 256 * 168,
                 e / 256 * 104
             ));
@@ -672,7 +677,7 @@ impl DecodeArena {
             schedule.n_prev as usize,
             schedule.n_cur as usize,
         );
-        let (regions, total) = Self::layout(cfg, n_pre, n_prev, n_cur)?;
+        let (regions, total) = Self::layout(cfg, n_pre, n_prev, n_cur, embed_row_bytes)?;
         let slab = gpu
             .alloc_tensor(&[total], DType::Raw)
             .map_err(|e| format!("inkling2 decode: arena alloc ({total} B): {e:?}"))?;
@@ -1286,11 +1291,14 @@ fn body(
         return Err("inkling2 decode: cross_pass length != core_len".into());
     }
     // Embed unpack and token RMSNorm into x[0]: the device kernel reads
-    // 136 B groups (qt44). A qt48/qt49 body decodes its staged packed row on
+    // 136 B groups (qt44). A qt47/qt48/qt49 body decodes its staged packed row on
     // the host and uploads F32 instead (explicit slow rung; the
     // graph/retained paths never reach this branch — admit_row refuses
     // qt48/qt49 — so the H2D never lands inside a capture).
-    if weights.embed_packed.quant_type == 48 || weights.embed_packed.quant_type == 49 {
+    if weights.embed_packed.quant_type == 47
+        || weights.embed_packed.quant_type == 48
+        || weights.embed_packed.quant_type == 49
+    {
         let qt = weights.embed_packed.quant_type;
         let row_bytes = weights.embed_packed.row_bytes();
         let staged = arena
@@ -1705,11 +1713,26 @@ mod tests {
         let c = cfg();
         let (a, b, d) = bank_counts(&c);
         assert_eq!((a, b, d), (1, 3, 4));
-        let (regions, total) = DecodeArena::layout(&c, a, b, d).unwrap();
+        let (regions, total) = DecodeArena::layout(&c, a, b, d, c.n_embd / 256 * 136).unwrap();
         assert!(regions.iter().all(|r| r.offset % ALIGN == 0));
         assert_eq!(total % ALIGN, 0);
-        assert_eq!(DecodeArena::bytes_for(&c).unwrap(), total as u64);
+        assert_eq!(
+            DecodeArena::bytes_for(&c, c.n_embd / 256 * 136).unwrap(),
+            total as u64
+        );
         let io = regions.iter().find(|r| r.name == "io").unwrap();
         assert_eq!(io.bytes, REC_HEAD + c.n_embd / 256 * 136);
+        // A qt47 body stages 200 B embed rows: the io record grows with the width.
+        let (regions47, total47) = DecodeArena::layout(&c, a, b, d, c.n_embd / 256 * 200).unwrap();
+        let io47 = regions47.iter().find(|r| r.name == "io").unwrap();
+        assert_eq!(io47.bytes, REC_HEAD + c.n_embd / 256 * 200);
+        // Every later region keeps its size, so the total moves by exactly the
+        // io end's alignment rounding, not the raw row delta.
+        let end = |row: usize| (REC_HEAD + row).next_multiple_of(ALIGN);
+        assert_eq!(
+            total47 - total,
+            end(c.n_embd / 256 * 200) - end(c.n_embd / 256 * 136),
+            "only the io record moves with the embed width"
+        );
     }
 }

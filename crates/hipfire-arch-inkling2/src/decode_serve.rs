@@ -1025,8 +1025,8 @@ pub fn admit_row(bundle: &Inkling2Bundle, gpu: &Gpu) -> Result<(), String> {
             gpu.arch
         ));
     }
-    // The D5/D6 slow rungs (qt48/qt49 bodies) are functionally served through
-    // the eager F16-control path, but the retained/graph row stays refused
+    // The D5/D6 slow rungs (qt48/qt49 bodies) and the MQ6 rung (qt47) are
+    // functionally served through the eager F16-control path, but the retained/graph row stays refused
     // until the fast core lands (ruling 2: required follow-up,
     // recorded here as a deferred gate — never silently lowered by the F16
     // fallback). The qt49 blocked PREFILL with the fast grouped core is
@@ -1039,8 +1039,13 @@ pub fn admit_row(bundle: &Inkling2Bundle, gpu: &Gpu) -> Result<(), String> {
     // served decode A/B + eyeballed battery+chain,
     // `XtsRouteCapability::qt48_decode_core_admitted`); the qt48 fast grouped
     // prefill is admitted separately (D1: KLD + served TTFT proven,
-    // `XtsRouteCapability::qt48_prefill_core_admitted`). Non-gfx1100 qt48
-    // and non-gfx1100 qt49 stay on this refusal.
+    // `XtsRouteCapability::qt48_prefill_core_admitted`); the qt47 DECODE serve
+    // (retained/graph) is admitted on exact gfx1100 only (M1 oracle proven,
+    // served decode A/B + battery owe Item 5,
+    // `XtsRouteCapability::qt47_decode_core_admitted`); the qt47 fast grouped
+    // prefill is admitted separately (oracle-pinned selector, served proof
+    // owes Item 5, `XtsRouteCapability::qt47_prefill_core_admitted`).
+    // Non-gfx1100 qt48, non-gfx1100 qt49 and non-gfx1100 qt47 stay on this refusal.
     let slow_body = bundle
         .gpu_weights
         .as_ref()
@@ -1048,6 +1053,7 @@ pub fn admit_row(bundle: &Inkling2Bundle, gpu: &Gpu) -> Result<(), String> {
         .is_some_and(|cap| {
             (cap.body_qt == 48 && !cap.qt48_decode_core_admitted(gpu.arch_caps.is_gfx1100()))
                 || (cap.body_qt == 49 && !cap.qt49_decode_core_admitted(gpu.arch_caps.is_gfx1100()))
+                || (cap.body_qt == 47 && !cap.qt47_decode_core_admitted(gpu.arch_caps.is_gfx1100()))
         });
     if slow_body {
         let qt = bundle

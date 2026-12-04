@@ -839,14 +839,20 @@ pub struct EmbedPacked {
 }
 
 impl EmbedPacked {
-    /// Packed bytes of one qt44 row: `cols / 256` groups of 136 bytes.
+    /// Packed bytes of one body-width row: `cols / 256` groups of 136 (qt44),
+    /// 200 (qt47), 168 (qt48) or 104 (qt49) bytes.
     fn packed_row(&self, token: u32) -> Result<&[u8], String> {
-        if self.quant_type != 44 {
-            return Err(format!(
-                "inkling2: embed row decode expects qt44, got qt={}",
-                self.quant_type
-            ));
-        }
+        let group_bytes = match self.quant_type {
+            44 => 136usize,
+            47 => 200usize,
+            48 => 168usize,
+            49 => 104usize,
+            qt => {
+                return Err(format!(
+                    "inkling2: embed row decode expects qt44/qt47/qt48/qt49, got qt={qt}"
+                ));
+            }
+        };
         let row = token as usize;
         if row >= self.rows {
             return Err(format!(
@@ -855,7 +861,7 @@ impl EmbedPacked {
             ));
         }
         // K = 2304 = 9 x 256 groups, rows are group-aligned.
-        let stride = self.cols / 256 * 136;
+        let stride = self.cols / 256 * group_bytes;
         let off = row * stride;
         self.bytes
             .get(off..off + stride)
@@ -873,7 +879,8 @@ impl EmbedPacked {
 
     /// Packed rows of `tokens`, back to back into `out` (cleared first): the
     /// staging bytes [`rdna_compute::Gpu::inkling2_embed_qt44_rows`] decodes on
-    /// the device, bitwise [`Self::row_f32`] per row. No host decode.
+    /// the device (qt44 only; qt47/qt48/qt49 take the host [`Self::row_f32`] loop),
+    /// bitwise [`Self::row_f32`] per row. No host decode on the qt44 path.
     pub fn gather_rows(&self, tokens: &[u32], out: &mut Vec<u8>) -> Result<(), String> {
         out.clear();
         out.reserve(tokens.len() * self.cols / 256 * 136);
@@ -883,10 +890,12 @@ impl EmbedPacked {
         Ok(())
     }
 
-    /// Packed bytes of one body-width row (`cols / 256` groups of 136/168 bytes).
+    /// Packed bytes of one body-width row (`cols / 256` groups of 136/200/168/104 bytes).
     pub fn row_bytes(&self) -> usize {
         let group_bytes = match self.quant_type {
+            47 => 200usize,
             48 => 168usize,
+            49 => 104usize,
             _ => 136usize,
         };
         self.cols / 256 * group_bytes
@@ -1118,8 +1127,16 @@ pub struct XtsRouteCapability {
     pub symmetric_layers: usize,
     /// The standalone unembed is symmetric.
     pub unembed_symmetric: bool,
-    /// Body width of the certified file (44, 48 or 49).
+    /// Body width of the certified file (44, 48, 49 or 47): the *expert* width.
+    /// A qt48/qt49/qt47 body resolves the expert routes to F16 (the explicit
+    /// F16-control slow rung) and stays out of the retained-serve admission
+    /// until the fast grouped core lands. Dense follows `dense_qt` instead
+    /// (A8 MMQ where the dense width is qt44).
     pub body_qt: u8,
+    /// Wire quant type of the file's six-per-layer attention projections (44,
+    /// 48, 49 or 47). Uniform files carry `dense_qt == body_qt`; dense-A8 files
+    /// keep dense at qt44 under a lifted expert body.
+    pub dense_qt: u8,
     pub awq_sidecars: usize,
     pub down_k_logical: usize,
     pub down_k_physical: usize,
@@ -1163,9 +1180,26 @@ impl XtsRouteCapability {
             ),
             None => "scalar prefill + decode (no blocked prefill on this device)".to_string(),
         };
+        // A qt48/qt49/qt47 body always executes F16 experts and says so;
+        // dense follows `dense_qt` (A8 where dense is qt44).
+        let rung = if self.body_qt == 48 || self.body_qt == 49 || self.body_qt == 47 {
+            if self.dense_qt == 44 {
+                format!(
+                    "body qt{} (F16-control experts + dense-qt44, fast grouped core deferred); ",
+                    self.body_qt
+                )
+            } else {
+                format!(
+                    "body qt{} (F16-control slow rung, fast grouped core deferred); ",
+                    self.body_qt
+                )
+            }
+        } else {
+            String::new()
+        };
         format!(
             "inkling2 xts: symmetric {}/{} layers (dense+experts), awq {} sidecars; \
-             routes admitted by capability: {}; {}executing: {executing}",
+             {rung}routes admitted by capability: {}; {}executing: {executing}",
             self.symmetric_layers,
             self.n_layers,
             self.awq_sidecars,
@@ -1244,6 +1278,40 @@ impl XtsRouteCapability {
             && self.expert_symmetric_layers == self.n_layers
             && gfx1100
     }
+
+    /// Prefill-only admission of the fast grouped core for a qt47 body (MQ6):
+    /// the width is qt47, every layer's experts symmetric, on exact gfx1100
+    /// only. The gfx1100 oracle (all 4 entries x 3 token counts bit-identical
+    /// FNV and 128/128 exact vs CPU, `nt2r1` wins at bound >= 4048 rows) pins
+    /// the `(2, 1)` selector
+    /// (`receipts/selectors/qt47_gfx11_a8_default.json`); the served KLD
+    /// re-pin + TTFT A/B still owe Item 5, and dispatch stays opt-in
+    /// (`HIPFIRE_INKLING2_QT47_GROUPED=1`), so nothing runs the core by
+    /// default. The gfx1201 twin compiles but is unmeasured: admitted nowhere.
+    /// The decode serve is admitted separately
+    /// ([`Self::qt47_decode_core_admitted`]).
+    pub fn qt47_prefill_core_admitted(&self, gfx1100: bool) -> bool {
+        self.body_qt == 47
+            && self.n_layers > 0
+            && self.expert_symmetric_layers == self.n_layers
+            && gfx1100
+    }
+
+    /// Decode-serve (retained/graph) admission of the fast grouped core for a
+    /// qt47 body (MQ6): the width is qt47, every layer's experts symmetric,
+    /// on exact gfx1100 only. The M1 oracle (twin == incumbent == CPU,
+    /// 128/128 exact both projections, all 7 plants differ) proves the twin;
+    /// the served decode A/B + eyeballed battery+chain still owe Item 5, and
+    /// dispatch stays opt-in (`HIPFIRE_INKLING2_QT47_GROUPED=1`), so nothing
+    /// runs the twin by default. gfx1201/gfx1151 stay refused (no twin proof
+    /// there: the twin binds exact gfx1100 only). The fast grouped prefill is
+    /// admitted separately ([`Self::qt47_prefill_core_admitted`]).
+    pub fn qt47_decode_core_admitted(&self, gfx1100: bool) -> bool {
+        self.body_qt == 47
+            && self.n_layers > 0
+            && self.expert_symmetric_layers == self.n_layers
+            && gfx1100
+    }
 }
 
 /// Pure route resolution behind [`XtsRouteCapability`]. `dense_all` / `experts_all`:
@@ -1314,6 +1382,27 @@ pub fn resolve_xts_routes(
 
 /// Build the route-capability record of a certified XTS load from the device's
 /// existing flag readers.
+/// Split route resolution for a certified load (pure; `xts_route_capability`
+/// feeds it the device's knob readers). Returns `(dense_ok, experts_ok,
+/// f16_control)`: dense resolves A8 only where every layer certified qt44
+/// dense (the only width with an A8 MMQ consumer) and symmetric; experts
+/// resolve unless the F16-control slow rung (qt47/qt48/qt49 body) applies.
+/// Uniform qt44/47/48/49 files resolve exactly as before; only a certified
+/// dense-qt44 split under a lifted body lifts dense. qt47 bodies have no
+/// grouped core yet, so experts stay F16 there until one lands.
+fn xts_route_args(
+    cert: &crate::weights::XtsCertificate,
+    dense: usize,
+    experts: usize,
+    n: usize,
+    geometry_ok: bool,
+) -> (bool, bool, bool) {
+    let f16_control = cert.body_qt == 48 || cert.body_qt == 49 || cert.body_qt == 47;
+    let dense_ok = dense == n && cert.dense_qt == 44;
+    let experts_ok = experts == n && geometry_ok && !f16_control;
+    (dense_ok, experts_ok, f16_control)
+}
+
 fn xts_route_capability(
     cert: &crate::weights::XtsCertificate,
     cfg: &Inkling2Config,
@@ -1336,8 +1425,13 @@ fn xts_route_capability(
     let experts = cert.layers.iter().filter(|l| l.experts_symmetric).count();
     let n = cert.layers.len();
     let geometry_ok = cfg.n_expert_used <= 8 && cfg.n_embd % 256 == 0 && cfg.inter % 128 == 0;
+    // The D5/D6 slow rungs and the MQ6 rung keep the experts on the explicit
+    // F16-control path; dense follows its certified width instead (A8 MMQ
+    // where dense is qt44). The retained-serve admission stays refused
+    // downstream until the fast grouped core lands (ruling 2).
+    let (dense_ok, experts_ok, f16_control) = xts_route_args(cert, dense, experts, n, geometry_ok);
     let (iu4_prefill, moe_sym_iu4, moe_a8) =
-        resolve_xts_routes(dense == n, experts == n, geometry_ok, &inputs);
+        resolve_xts_routes(dense_ok, experts == n && !f16_control, geometry_ok, &inputs);
     XtsRouteCapability {
         n_layers: n,
         dense_symmetric_layers: dense,
@@ -1345,6 +1439,7 @@ fn xts_route_capability(
         symmetric_layers: cert.symmetric_layers(),
         unembed_symmetric: cert.unembed_symmetric,
         body_qt: cert.body_qt,
+        dense_qt: cert.dense_qt,
         awq_sidecars: cert.awq_sidecars,
         down_k_logical: cert.down_k_logical,
         down_k_physical: cert.down_k_physical,
@@ -1352,11 +1447,23 @@ fn xts_route_capability(
         moe_sym_iu4,
         moe_a8,
         prefill: resolve_prefill_routes(
-            dense == n,
-            experts == n && geometry_ok,
+            dense_ok,
+            experts_ok,
             &inputs,
             crate::gpu_prefill::PREFILL_ROUTES_DEFAULT,
-        ),
+        )
+        .map(|routes| {
+            if f16_control {
+                // Experts stay F16 on the slow rung; dense keeps its resolved
+                // tier (A8 only where every layer certified qt44 dense).
+                crate::gpu_prefill::PrefillRoutes {
+                    dense: routes.dense,
+                    experts: hipfire_dispatch::pipeline::PrefillActTier::F16,
+                }
+            } else {
+                routes
+            }
+        }),
     }
 }
 
@@ -2473,9 +2580,10 @@ fn upload_pointer_table(gpu: &Gpu, data: &[u8]) -> Result<GpuTensor, String> {
     })
 }
 
-/// Upload one XTS layer's routed experts directly (gate_up `[2*inter, e]` qt44, or qt49 for a
-/// listed [`crate::config::Qt49Units`] layer, uploaded in the GPU layout `repack_planes(wire)` while the
-/// certified wire bytes stay untouched; qt44 down `[e, phys]` row stride 680 B, NO repack)
+/// Upload one XTS layer's routed experts directly (gate_up `[2*inter, e]` qt44, qt47 on an MQ6
+/// body, or qt49 for a listed [`crate::config::Qt49Units`] layer, uploaded in the GPU layout
+/// `repack_planes(wire)` while the certified wire bytes stay untouched; down `[e, phys]` rides the
+/// body width (qt44, or qt47 on an MQ6 body), row stride 680 B, NO repack)
 /// plus the per-expert F32 AWQ vectors and the four device pointer tables, all held by `tx`.
 /// All 128 experts of the layer's gate_up share one wire quant type (the certifier checked it;
 /// re-checked here per tensor). Returns the `(gate_up, down)` weight slots and the table slots.
@@ -2492,7 +2600,17 @@ fn xts_upload_layer(
     let (_, phys) = crate::weights::xts_down_dims(cfg);
     let n = cfg.n_experts;
     let p = format!("model.llm.layers.{il}.");
-    let gu_qt: u8 = if cfg.qt49.gate_up_is_qt49(il) { 49 } else { 44 };
+    // Expert wire widths ride the certified body: qt47 on an MQ6 body (gate_up and
+    // down alike), qt49 gate_up on a listed units layer, qt44 otherwise.
+    let body_qt = weights.xts.as_ref().map(|c| c.body_qt).unwrap_or(44);
+    let gu_qt: u8 = if body_qt == 47 {
+        47
+    } else if cfg.qt49.gate_up_is_qt49(il) {
+        49
+    } else {
+        44
+    };
+    let dn_qt: u8 = if body_qt == 47 { 47 } else { 44 };
     let gu_dtype = dtype_for_quant_type(gu_qt)?;
     let mut slots = Vec::with_capacity(n);
     let mut gu_ptrs: Vec<u8> = Vec::with_capacity(8 * n);
@@ -2514,7 +2632,7 @@ fn xts_upload_layer(
     for ex in 0..n {
         let gname = format!("{p}mlp.experts.{ex}.gate_up_proj.weight");
         let dname = format!("{p}mlp.experts.{ex}.down_proj.weight");
-        for (name, qt, m, k) in [(&gname, gu_qt, 2 * cfg.inter, e), (&dname, 44u8, e, phys)] {
+        for (name, qt, m, k) in [(&gname, gu_qt, 2 * cfg.inter, e), (&dname, dn_qt, e, phys)] {
             let t = raw(weights, name)?;
             let shape: Vec<usize> = t.info.shape.iter().map(|&d| d as usize).collect();
             if t.info.quant_type != qt || shape != [m, k] {
@@ -2535,7 +2653,7 @@ fn xts_upload_layer(
         let gs = tx.hold_weight(gate_up);
         let dt = raw(weights, &dname)?;
         let g = unsafe { &mut *tx.gpu };
-        let (down, db) = wt_from_raw(g, &dname, 44, &dt.data, e, phys)?;
+        let (down, db) = wt_from_raw(g, &dname, dn_qt, &dt.data, e, phys)?;
         *bytes += db;
         *tensors += 1;
         dn_ptrs.extend_from_slice(&(down.buf.buf.as_ptr() as u64).to_ne_bytes());
@@ -3121,9 +3239,13 @@ pub fn upload(
     if eshape != [cfg.vocab_size, e] {
         return Err(format!("inkling2: embed shape {eshape:?}"));
     }
-    if et.info.quant_type != 44 {
+    if et.info.quant_type != 44
+        && et.info.quant_type != 48
+        && et.info.quant_type != 49
+        && et.info.quant_type != 47
+    {
         return Err(format!(
-            "inkling2: embed must be packed qt44, got qt={}",
+            "inkling2: embed must be packed body-qt (44/47/48/49), got qt={}",
             et.info.quant_type
         ));
     }
@@ -3150,6 +3272,11 @@ pub fn upload(
     // qt48 width (the qt48 M1 binds only while this holds).
     g.note_m1_qt48_decode(xts_routes.as_ref().is_some_and(|c| {
         c.body_qt == 48 && c.n_layers > 0 && c.expert_symmetric_layers == c.n_layers
+    }));
+    // EXPERT-M1-qt47 decode attestation: the same symmetry, pinned to the
+    // qt47 width (the qt47 M1 binds only while this holds).
+    g.note_m1_qt47_decode(xts_routes.as_ref().is_some_and(|c| {
+        c.body_qt == 47 && c.n_layers > 0 && c.expert_symmetric_layers == c.n_layers
     }));
     let mut state = Inkling2GpuState::new_with_max_seq(g, cfg, max_seq, kv_codec)?;
     let mut prefill_plan = None;
@@ -3863,6 +3990,45 @@ mod tests {
         assert!(packed.row_f32(2).is_err());
     }
 
+    #[test]
+    fn embed_row_stride_is_width_aware_qt47() {
+        // qt47 row stride is 9 x 200 B: row 1 must start exactly there, and a
+        // mid-32 zero grid (d=1, z=-32, all codes 32) decodes to exact zeros.
+        let mut row0 = vec![0x11u8; 9 * 200];
+        let mut row1 = vec![0x22u8; 9 * 200];
+        for grp in row0.chunks_exact_mut(200).chain(row1.chunks_exact_mut(200)) {
+            for half in 0..2 {
+                grp[4 * half..4 * half + 2].copy_from_slice(&0x3C00u16.to_le_bytes());
+                grp[4 * half + 2..4 * half + 4].copy_from_slice(&0xD000u16.to_le_bytes());
+            }
+            // All-32 codes, LSB-first 6-bit pack: bytes 0..6 of each 8-code
+            // run are [0x20, 0x08, 0x82] repeated twice.
+            for chunk in grp[8..].chunks_exact_mut(6) {
+                chunk.copy_from_slice(&[0x20, 0x08, 0x82, 0x20, 0x08, 0x82]);
+            }
+        }
+        let mut bytes = row0.clone();
+        bytes.extend_from_slice(&row1);
+        let packed = EmbedPacked {
+            quant_type: 47,
+            rows: 2,
+            cols: 2304,
+            bytes,
+        };
+        assert_eq!(packed.row_bytes(), 9 * 200);
+        assert_eq!(packed.packed_row(0).unwrap(), &row0[..]);
+        assert_eq!(packed.packed_row(1).unwrap(), &row1[..]);
+        assert!(packed.packed_row(2).is_err());
+        for tok in [0u32, 1] {
+            let got = packed.row_f32(tok).unwrap();
+            assert_eq!(got.len(), 2304);
+            assert!(
+                got.iter().all(|&v| v == 0.0),
+                "token {tok} must decode exact 0"
+            );
+        }
+    }
+
     /// Test-only: encode a 2304-wide row to qt44 (9 groups, same header/code
     /// layout as [`repack_row_mq4g256v2`], no padding).
     fn repack_row_to_2304qt44(row: &[f32]) -> Vec<u8> {
@@ -3994,7 +4160,7 @@ mod tests {
 mod xts_gpu_tests {
     use super::*;
     use crate::weights::xts_tests::{build, f16_vec, put, sym_qt44, tiny_cfg, weights_with};
-    use crate::weights::{certify_xts, AWQ_SIDECAR_SUFFIX, XtsTier};
+    use crate::weights::{certify_xts, XtsTier, AWQ_SIDECAR_SUFFIX};
 
     fn inputs(arch: &str) -> XtsRouteInputs {
         XtsRouteInputs {
@@ -4147,6 +4313,62 @@ mod xts_gpu_tests {
         assert!(matches!(&sym, NotAdmitted(w) if w.contains("geometry")));
     }
 
+    #[test]
+    fn route_args_split_dense_from_experts_on_slow_rungs() {
+        use crate::weights::{XtsCertificate, XtsLayerFacts};
+        fn cert(body_qt: u8, dense_qt: u8, sym: bool) -> XtsCertificate {
+            XtsCertificate {
+                layers: vec![
+                    XtsLayerFacts {
+                        dense_symmetric: sym,
+                        dense_qt,
+                        experts_symmetric: sym,
+                        dense_sidecars: 6,
+                        expert_sidecars: 256,
+                        gate_up_qt: body_qt,
+                    };
+                    24
+                ],
+                unembed_symmetric: sym,
+                awq_sidecars: 6288,
+                down_k_logical: 1152,
+                down_k_physical: 1280,
+                body_qt,
+                dense_qt,
+            }
+        }
+        // Uniform qt44: dense and experts resolve, no forcing.
+        assert_eq!(
+            xts_route_args(&cert(44, 44, true), 24, 24, 24, true),
+            (true, true, false)
+        );
+        // Uniform qt49: both forced off the A8 pair, experts F16-forced.
+        assert_eq!(
+            xts_route_args(&cert(49, 49, true), 24, 24, 24, true),
+            (false, false, true)
+        );
+        // Dense-qt44 split under a qt49 body: dense resolves, experts stay forced.
+        assert_eq!(
+            xts_route_args(&cert(49, 44, true), 24, 24, 24, true),
+            (true, false, true)
+        );
+        // MQ6 bodies behave like the other slow rungs (no grouped core yet):
+        // dense-qt44 resolves, experts stay forced.
+        assert_eq!(
+            xts_route_args(&cert(47, 44, true), 24, 24, 24, true),
+            (true, false, true)
+        );
+        // Asymmetry still refuses on both arms (symmetric counts below n).
+        assert_eq!(
+            xts_route_args(&cert(49, 44, false), 0, 0, 24, true),
+            (false, false, true)
+        );
+        assert_eq!(
+            xts_route_args(&cert(44, 44, true), 24, 24, 24, false),
+            (true, false, false)
+        );
+    }
+
     fn cap(iu4: XtsRouteState, sym: XtsRouteState, a8: XtsRouteState) -> XtsRouteCapability {
         cap_qt(iu4, sym, a8, 44)
     }
@@ -4157,6 +4379,16 @@ mod xts_gpu_tests {
         a8: XtsRouteState,
         body_qt: u8,
     ) -> XtsRouteCapability {
+        cap_split(iu4, sym, a8, body_qt, body_qt)
+    }
+
+    fn cap_split(
+        iu4: XtsRouteState,
+        sym: XtsRouteState,
+        a8: XtsRouteState,
+        body_qt: u8,
+        dense_qt: u8,
+    ) -> XtsRouteCapability {
         XtsRouteCapability {
             n_layers: 24,
             dense_symmetric_layers: 24,
@@ -4164,6 +4396,7 @@ mod xts_gpu_tests {
             symmetric_layers: 24,
             unembed_symmetric: true,
             body_qt,
+            dense_qt,
             awq_sidecars: 6288,
             down_k_logical: 1152,
             down_k_physical: 1280,
@@ -4246,6 +4479,47 @@ mod xts_gpu_tests {
             none.contains("routes admitted by capability: none; executing"),
             "{none}"
         );
+        // A lifted body names the slow-rung deferral at its own width.
+        let slow49 = cap_qt(
+            NotAdmitted("qt49 slow rung (F16-control)".into()),
+            NotAdmitted("qt49 slow rung (F16-control)".into()),
+            NotAdmitted("qt49 slow rung (F16-control)".into()),
+            49,
+        )
+        .load_line();
+        assert!(
+            slow49.contains("body qt49 (F16-control slow rung, fast grouped core deferred)"),
+            "{slow49}"
+        );
+        // The qt47 slow rung names the same deferral at its own width.
+        let slow47 = cap_qt(
+            NotAdmitted("qt47 slow rung (F16-control)".into()),
+            NotAdmitted("qt47 slow rung (F16-control)".into()),
+            NotAdmitted("qt47 slow rung (F16-control)".into()),
+            47,
+        )
+        .load_line();
+        assert!(
+            slow47.contains("body qt47 (F16-control slow rung, fast grouped core deferred)"),
+            "{slow47}"
+        );
+        assert!(
+            slow47.contains("executing: blocked prefill dense=F16 experts=F16, scalar decode"),
+            "{slow47}"
+        );
+        // A dense-qt44 split under a qt49 body names the split on the load line.
+        let split = cap_split(
+            NotAdmitted("qt49 slow rung (F16-control)".into()),
+            NotAdmitted("qt49 slow rung (F16-control)".into()),
+            NotAdmitted("qt49 slow rung (F16-control)".into()),
+            49,
+            44,
+        )
+        .load_line();
+        assert!(
+            split.contains("body qt49 (F16-control experts + dense-qt44"),
+            "{split}"
+        );
     }
 
     #[test]
@@ -4263,15 +4537,13 @@ mod xts_gpu_tests {
         assert!(qt49().qt49_prefill_core_admitted(true));
         // Any other width is not this admission.
         for qt in [44u8, 48] {
-            assert!(
-                !cap_qt(
-                    NotAdmitted("x".into()),
-                    NotAdmitted("x".into()),
-                    NotAdmitted("x".into()),
-                    qt,
-                )
-                .qt49_prefill_core_admitted(true)
-            );
+            assert!(!cap_qt(
+                NotAdmitted("x".into()),
+                NotAdmitted("x".into()),
+                NotAdmitted("x".into()),
+                qt,
+            )
+            .qt49_prefill_core_admitted(true));
         }
         // Asymmetric experts, an empty load, or any other arch: refused.
         let mut asym = qt49();
@@ -4335,15 +4607,13 @@ mod xts_gpu_tests {
         assert!(qt49().qt49_decode_core_admitted(true));
         // Any other width is not this admission.
         for qt in [44u8, 48] {
-            assert!(
-                !cap_qt(
-                    NotAdmitted("x".into()),
-                    NotAdmitted("x".into()),
-                    NotAdmitted("x".into()),
-                    qt,
-                )
-                .qt49_decode_core_admitted(true)
-            );
+            assert!(!cap_qt(
+                NotAdmitted("x".into()),
+                NotAdmitted("x".into()),
+                NotAdmitted("x".into()),
+                qt,
+            )
+            .qt49_decode_core_admitted(true));
         }
         // Asymmetric experts, an empty load, or any other arch: refused.
         let mut asym = qt49();
@@ -4373,15 +4643,13 @@ mod xts_gpu_tests {
         assert!(qt48().qt48_decode_core_admitted(true));
         // Any other width is not this admission.
         for qt in [44u8, 49] {
-            assert!(
-                !cap_qt(
-                    NotAdmitted("x".into()),
-                    NotAdmitted("x".into()),
-                    NotAdmitted("x".into()),
-                    qt,
-                )
-                .qt48_decode_core_admitted(true)
-            );
+            assert!(!cap_qt(
+                NotAdmitted("x".into()),
+                NotAdmitted("x".into()),
+                NotAdmitted("x".into()),
+                qt,
+            )
+            .qt48_decode_core_admitted(true));
         }
         // Asymmetric experts, an empty load, or any other arch: refused.
         let mut asym = qt48();
@@ -4392,6 +4660,77 @@ mod xts_gpu_tests {
         empty.expert_symmetric_layers = 0;
         assert!(!empty.qt48_decode_core_admitted(true));
         assert!(!qt48().qt48_decode_core_admitted(false));
+    }
+
+    #[test]
+    fn qt47_prefill_core_admitted_pins_width_symmetry_and_arch() {
+        use XtsRouteState::*;
+        let qt47 = || {
+            cap_qt(
+                NotAdmitted("qt47 slow rung (F16-control)".into()),
+                NotAdmitted("qt47 slow rung (F16-control)".into()),
+                NotAdmitted("qt47 slow rung (F16-control)".into()),
+                47,
+            )
+        };
+        // The MQ6 proof shape: qt47, 24/24 symmetric experts, exact gfx1100
+        // only (the gfx1201 twin compiles but is unmeasured: admitted nowhere).
+        assert!(qt47().qt47_prefill_core_admitted(true));
+        // Any other width is not this admission.
+        for qt in [44u8, 48, 49] {
+            assert!(!cap_qt(
+                NotAdmitted("x".into()),
+                NotAdmitted("x".into()),
+                NotAdmitted("x".into()),
+                qt,
+            )
+            .qt47_prefill_core_admitted(true));
+        }
+        // Asymmetric experts, an empty load, or any other arch: refused.
+        let mut asym = qt47();
+        asym.expert_symmetric_layers = 23;
+        assert!(!asym.qt47_prefill_core_admitted(true));
+        let mut empty = qt47();
+        empty.n_layers = 0;
+        empty.expert_symmetric_layers = 0;
+        assert!(!empty.qt47_prefill_core_admitted(true));
+        assert!(!qt47().qt47_prefill_core_admitted(false));
+    }
+
+    #[test]
+    fn qt47_decode_core_admitted_pins_width_symmetry_and_arch() {
+        use XtsRouteState::*;
+        let qt47 = || {
+            cap_qt(
+                NotAdmitted("qt47 slow rung (F16-control)".into()),
+                NotAdmitted("qt47 slow rung (F16-control)".into()),
+                NotAdmitted("qt47 slow rung (F16-control)".into()),
+                47,
+            )
+        };
+        // The MQ6 proof shape: qt47, 24/24 symmetric experts, exact gfx1100
+        // only (the M1 twin binds exact gfx1100; gfx1201/gfx1151 have no
+        // decode-twin proof).
+        assert!(qt47().qt47_decode_core_admitted(true));
+        // Any other width is not this admission.
+        for qt in [44u8, 48, 49] {
+            assert!(!cap_qt(
+                NotAdmitted("x".into()),
+                NotAdmitted("x".into()),
+                NotAdmitted("x".into()),
+                qt,
+            )
+            .qt47_decode_core_admitted(true));
+        }
+        // Asymmetric experts, an empty load, or any other arch: refused.
+        let mut asym = qt47();
+        asym.expert_symmetric_layers = 23;
+        assert!(!asym.qt47_decode_core_admitted(true));
+        let mut empty = qt47();
+        empty.n_layers = 0;
+        empty.expert_symmetric_layers = 0;
+        assert!(!empty.qt47_decode_core_admitted(true));
+        assert!(!qt47().qt47_decode_core_admitted(false));
     }
 
     /// Non-unit, per-(expert, column) sidecars so a wrong table / wrong divide shows.
@@ -4486,9 +4825,17 @@ mod xts_gpu_tests {
         gpu.hip.memcpy_htod(&idt.buf, &idb).unwrap();
         let mut tmp = vec![xt, idt];
         let mut capture = None;
-        let di =
-            crate::gpu_forward::xts_expert_stage(&mut gpu, &cfg, &xl, &experts_held, &mut tmp, 0, 1, &mut capture)
-                .expect("xts stage");
+        let di = crate::gpu_forward::xts_expert_stage(
+            &mut gpu,
+            &cfg,
+            &xl,
+            &experts_held,
+            &mut tmp,
+            0,
+            1,
+            &mut capture,
+        )
+        .expect("xts stage");
         let got = gpu.download_f32(&tmp[di]).unwrap();
         assert_eq!(got.len(), 8 * e);
 

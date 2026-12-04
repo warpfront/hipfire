@@ -122,13 +122,14 @@ impl Inkling2Weights {
         // The rung rides in the file metadata; the cert enforces the rung's
         // embed rule (symmetric on `base`, affine allowed on `xt`).
         let xts = if cfg.mq4_layout.is_xts() {
-            let tier: Option<String> = serde_json::from_str::<serde_json::Value>(&hfq.metadata_json)
-                .ok()
-                .and_then(|meta| {
-                    meta.pointer("/hipfire_product_tier")
-                        .and_then(|v| v.as_str())
-                        .map(str::to_string)
-                });
+            let tier: Option<String> =
+                serde_json::from_str::<serde_json::Value>(&hfq.metadata_json)
+                    .ok()
+                    .and_then(|meta| {
+                        meta.pointer("/hipfire_product_tier")
+                            .and_then(|v| v.as_str())
+                            .map(str::to_string)
+                    });
             Some(certify_xts(
                 &tensors,
                 cfg,
@@ -266,8 +267,11 @@ pub const AWQ_SIDECAR_SUFFIX: &str = ".awq_scale.weight";
 const QT_F16: u8 = 1;
 const QT_MQ4G256: u8 = 13;
 const QT_MQ4G256V2: u8 = 44;
+const QT_MQ6G256V2: u8 = 47;
 const QT_MQ3G256V2: u8 = 49;
 const MQ4V2_GROUP_BYTES: usize = 136;
+/// qt47 (`MQ6G256V2`) group: `[d0 z0 d1 z1]` f16 + 192 B of LSB-first 6-bit codes.
+pub const MQ6V2_GROUP_BYTES: usize = 200;
 /// qt49 (`MQ3G256V2`) group: `[d0 z0 d1 z1]` f16 + 96 B of LSB-first 3-bit codes.
 pub const MQ3V2_GROUP_BYTES: usize = 104;
 const F16_ONE_BITS: u16 = 0x3C00;
@@ -304,8 +308,11 @@ pub fn xts_down_dims(cfg: &crate::config::Inkling2Config) -> (usize, usize) {
 /// What the certifier established about one physical layer.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct XtsLayerFacts {
-    /// Every attention projection qt44 half is symmetric.
+    /// Every attention projection (at `dense_qt`) half is symmetric.
     pub dense_symmetric: bool,
+    /// Wire quant type of the layer's six attention projections: qt44, or the
+    /// expert body width on the dense-A8 rung (certified per layer, not assumed).
+    pub dense_qt: u8,
     /// Every routed expert gate_up / down half (qt44, or qt49 for a qt49 gate_up) is symmetric.
     pub experts_symmetric: bool,
     /// Attention sidecars of the layer (6).
@@ -329,6 +336,14 @@ pub struct XtsCertificate {
     pub awq_sidecars: usize,
     pub down_k_logical: usize,
     pub down_k_physical: usize,
+    /// Body width of the certified file (44, or 47 on the MQ6 rung): the
+    /// loader, the prefill routes and the serve admission branch on it. This
+    /// is the *expert* width; dense may differ (see `dense_qt`).
+    pub body_qt: u8,
+    /// Wire quant type shared by every layer's six attention projections (44,
+    /// or 47 on a uniform MQ6 file). Mixed dense-A8 files keep dense at qt44
+    /// under a lifted expert body.
+    pub dense_qt: u8,
 }
 
 impl XtsCertificate {
@@ -416,7 +431,39 @@ fn xts_check_symmetric_qt49(name: &str, data: &[u8]) -> Result<(), String> {
     Ok(())
 }
 
-/// Validate one calibrated tensor (`qt` 44 or 49 `[m, k]`, symmetric, exact bytes) and its
+/// [`xts_check_symmetric`] for a qt47 stream: per half `d >= +0` (sign clear,
+/// finite), `z_bits == f16_bits(-32*d)` bit-for-bit (signed zero included, so
+/// `d == 0` stores `0x8000`). The 6-bit code payload is not read here: the
+/// encoder's own tests pin the `<= 63` bound and the mid-32 degenerate fill.
+fn xts_check_symmetric_qt47(name: &str, data: &[u8]) -> Result<(), String> {
+    if data.len() % MQ6V2_GROUP_BYTES != 0 {
+        return Err(format!(
+            "inkling2 xts: {name}: {} bytes is not a whole number of {MQ6V2_GROUP_BYTES}-byte qt47 groups",
+            data.len()
+        ));
+    }
+    for (g, grp) in data.chunks_exact(MQ6V2_GROUP_BYTES).enumerate() {
+        for h in 0..2 {
+            let d_bits = u16::from_le_bytes([grp[4 * h], grp[4 * h + 1]]);
+            let z_bits = u16::from_le_bytes([grp[4 * h + 2], grp[4 * h + 3]]);
+            let d = half::f16::from_bits(d_bits).to_f32();
+            let want = half::f16::from_f32(-32.0 * d).to_bits();
+            let header_ok = d_bits & 0x8000 == 0
+                && d.is_finite()
+                && z_bits == want
+                && half::f16::from_bits(z_bits).to_f32().is_finite();
+            if !header_ok {
+                return Err(format!(
+                    "inkling2 xts: {name}: group {g} half {h} is not symmetric qt47: d=0x{d_bits:04x} \
+                     z=0x{z_bits:04x} expected z=0x{want:04x} with d finite and >= +0"
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Validate one calibrated tensor (`qt` 44, 47 or 49 `[m, k]`, symmetric, exact bytes) and its
 /// F16 `[k]` sidecar (finite, > 0; for a down projection the tail
 /// `down_logical..k` is exactly 1.0). Returns the sidecar bytes.
 fn xts_check_calibrated<'a>(
@@ -432,6 +479,7 @@ fn xts_check_calibrated<'a>(
         .ok_or_else(|| format!("inkling2 xts: missing {name}"))?;
     let group_bytes = match qt {
         QT_MQ4G256V2 => MQ4V2_GROUP_BYTES,
+        QT_MQ6G256V2 => MQ6V2_GROUP_BYTES,
         QT_MQ3G256V2 => MQ3V2_GROUP_BYTES,
         other => {
             return Err(format!(
@@ -467,6 +515,8 @@ fn xts_check_calibrated<'a>(
     }
     if qt == QT_MQ3G256V2 {
         xts_check_symmetric_qt49(name, &t.data)?;
+    } else if qt == QT_MQ6G256V2 {
+        xts_check_symmetric_qt47(name, &t.data)?;
     } else {
         xts_check_symmetric(name, &t.data)?;
     }
@@ -529,6 +579,7 @@ fn xts_certify_layer(
     d: XtsDims,
     il: usize,
     gate_up_qt: u8,
+    down_qt: u8,
 ) -> Result<XtsLayerFacts, String> {
     use rayon::prelude::*;
     let p = format!("model.llm.layers.{il}.");
@@ -540,10 +591,23 @@ fn xts_certify_layer(
         ("attn.gate_attn.weight", d.eattn, d.e),
         ("attn.wo_ud.weight", d.e, d.eattn),
     ];
+    // Dense width is certified, not assumed: a lifted body may keep dense at
+    // qt44 (the dense-A8 rung) while experts ride the body width. All six
+    // projections must share one width (qt44, or the expert body width).
+    let dense_qt = tensors
+        .get(&format!("{p}attn.wq_du.weight"))
+        .ok_or_else(|| format!("inkling2 xts: missing {p}attn.wq_du.weight"))?
+        .info
+        .quant_type;
+    if dense_qt != QT_MQ4G256V2 && dense_qt != down_qt {
+        return Err(format!(
+            "inkling2 xts: {p}attn.wq_du.weight is qt{dense_qt}; dense must be qt44 or the expert body width qt{down_qt}"
+        ));
+    }
     let mut q_side: Option<&[u8]> = None;
     for (suffix, m, k) in dense {
         let name = format!("{p}{suffix}");
-        let side = xts_check_calibrated(tensors, &name, QT_MQ4G256V2, m, k, None)?;
+        let side = xts_check_calibrated(tensors, &name, dense_qt, m, k, None)?;
         match suffix {
             "attn.wq_du.weight" => q_side = Some(side),
             "attn.wr_du.weight" | "attn.gate_attn.weight" => {
@@ -577,12 +641,13 @@ fn xts_certify_layer(
     }
 
     // One quant type per expert table: a mix is its own diagnostic. The gate_up table is qt44
-    // unless the layer is a listed qt49 unit; the down table is qt44 always.
+    // unless the layer is a listed qt49 unit (or the whole file rides a qt47 body); the down
+    // table is qt44 always, except under a qt47 body where it rides qt47 too.
     let want_qt = |leaf: &str| {
         if leaf == "gate_up_proj" {
             gate_up_qt
         } else {
-            QT_MQ4G256V2
+            down_qt
         }
     };
     let mut qts: Vec<(usize, &str, u8)> = Vec::new();
@@ -634,7 +699,7 @@ fn xts_certify_layer(
             xts_check_calibrated(
                 tensors,
                 &format!("{p}mlp.experts.{ex}.down_proj.weight"),
-                QT_MQ4G256V2,
+                down_qt,
                 d.e,
                 d.phys,
                 Some(d.inter),
@@ -645,6 +710,7 @@ fn xts_certify_layer(
     results.into_iter().collect::<Result<Vec<()>, String>>()?;
     Ok(XtsLayerFacts {
         dense_symmetric: true,
+        dense_qt,
         experts_symmetric: true,
         dense_sidecars: 6,
         expert_sidecars: 2 * d.n_experts,
@@ -698,34 +764,64 @@ pub fn certify_xts(
     let layer_results: Vec<Result<XtsLayerFacts, String>> = (0..d.n_phys)
         .into_par_iter()
         .map(|il| {
-            let gu_qt = if cfg.qt49.gate_up_is_qt49(il) {
+            // Expert body width of this file: qt47 under the MQ6 layout, qt44
+            // otherwise (qt49 rides the per-layer gate_up units, not the body).
+            let lifted_mq6 = matches!(cfg.mq4_layout, crate::config::Mq4Layout::Qt47PaddedAwqV1);
+            let gu_qt = if lifted_mq6 {
+                QT_MQ6G256V2
+            } else if cfg.qt49.gate_up_is_qt49(il) {
                 QT_MQ3G256V2
             } else {
                 QT_MQ4G256V2
             };
-            xts_certify_layer(tensors, d, il, gu_qt)
+            let down_qt = if lifted_mq6 {
+                QT_MQ6G256V2
+            } else {
+                QT_MQ4G256V2
+            };
+            xts_certify_layer(tensors, d, il, gu_qt, down_qt)
         })
         .collect();
     let mut layers = Vec::with_capacity(d.n_phys);
     for r in layer_results {
         layers.push(r?);
     }
+    let body_qt = match cfg.mq4_layout {
+        crate::config::Mq4Layout::Qt47PaddedAwqV1 => QT_MQ6G256V2,
+        _ => QT_MQ4G256V2,
+    };
+    let body_group_bytes = match body_qt {
+        QT_MQ6G256V2 => MQ6V2_GROUP_BYTES,
+        _ => MQ4V2_GROUP_BYTES,
+    };
+    // Width-appropriate symmetric-header check for token IO.
+    fn check_body_symmetric(name: &str, qt: u8, data: &[u8]) -> Result<(), String> {
+        match qt {
+            QT_MQ6G256V2 => xts_check_symmetric_qt47(name, data),
+            QT_MQ3G256V2 => xts_check_symmetric_qt49(name, data),
+            _ => xts_check_symmetric(name, data),
+        }
+    }
 
-    // Token IO: embed qt44 (incumbent affine bytes allowed on `xt`, symmetric
-    // required on `base`; no sidecar), unembed symmetric qt44.
+    // Token IO: embed at the body width (symmetric required on `base` and on
+    // every lifted body; incumbent affine bytes allowed on qt44 `xt` only; no
+    // sidecar). Unembed rides the body width, except the retained qt44 head
+    // the keeper rule pins on a lifted rung.
     fn io<'a>(
         tensors: &'a HashMap<String, RawTensor>,
         d: XtsDims,
         name: &str,
+        qt: u8,
+        group_bytes: usize,
     ) -> Result<&'a RawTensor, String> {
         let t = tensors
             .get(name)
             .ok_or_else(|| format!("inkling2 xts: missing {name}"))?;
         let shape: Vec<usize> = t.info.shape.iter().map(|&x| x as usize).collect();
-        let want = d.vocab * (d.e / 256) * MQ4V2_GROUP_BYTES;
-        if t.info.quant_type != QT_MQ4G256V2 || shape != [d.vocab, d.e] || t.data.len() != want {
+        let want = d.vocab * (d.e / 256) * group_bytes;
+        if t.info.quant_type != qt || shape != [d.vocab, d.e] || t.data.len() != want {
             return Err(format!(
-                "inkling2 xts: {name}: qt {} shape {shape:?} {} bytes, expected qt44 [{}, {}] ({want} bytes)",
+                "inkling2 xts: {name}: qt {} shape {shape:?} {} bytes, expected qt{qt} [{}, {}] ({want} bytes)",
                 t.info.quant_type,
                 t.data.len(),
                 d.vocab,
@@ -734,12 +830,47 @@ pub fn certify_xts(
         }
         Ok(t)
     }
-    let embed = io(tensors, d, "model.llm.embed.weight")?;
-    if tier == XtsTier::Base {
-        xts_check_symmetric("model.llm.embed.weight", &embed.data)?;
+    let embed = io(
+        tensors,
+        d,
+        "model.llm.embed.weight",
+        body_qt,
+        body_group_bytes,
+    )?;
+    if tier == XtsTier::Base || body_qt != QT_MQ4G256V2 {
+        check_body_symmetric("model.llm.embed.weight", body_qt, &embed.data)?;
     }
-    let unembed = io(tensors, d, "model.llm.unembed.weight")?;
-    xts_check_symmetric("model.llm.unembed.weight", &unembed.data)?;
+    // Unembed rides the body width, except the retained qt44 head of a lifted rung.
+    let unembed_qt = tensors
+        .get("model.llm.unembed.weight")
+        .ok_or_else(|| "inkling2 xts: missing model.llm.unembed.weight".to_string())?
+        .info
+        .quant_type;
+    if unembed_qt != body_qt && (unembed_qt != QT_MQ4G256V2 || body_qt == QT_MQ4G256V2) {
+        return Err(format!(
+            "inkling2 xts: model.llm.unembed.weight is qt{unembed_qt}; unembed must ride the body width qt{body_qt} or be the retained qt44 head of a lifted rung"
+        ));
+    }
+    let unembed_group_bytes = match unembed_qt {
+        QT_MQ6G256V2 => MQ6V2_GROUP_BYTES,
+        QT_MQ3G256V2 => MQ3V2_GROUP_BYTES,
+        _ => MQ4V2_GROUP_BYTES,
+    };
+    // The retained qt44 head belongs to the `xt` rung: a `base` file carries
+    // the body-width unembed (the quantizer mints it that way on every rung).
+    if tier == XtsTier::Base && unembed_qt != body_qt {
+        return Err(format!(
+            "inkling2 xts: model.llm.unembed.weight is qt{unembed_qt} on the base tier; base files carry the qt{body_qt} unembed"
+        ));
+    }
+    let unembed = io(
+        tensors,
+        d,
+        "model.llm.unembed.weight",
+        unembed_qt,
+        unembed_group_bytes,
+    )?;
+    check_body_symmetric("model.llm.unembed.weight", unembed_qt, &unembed.data)?;
 
     // Exact census: tensor classes and the sidecar name set.
     let n_calibrated = d.n_phys * (6 + 2 * d.n_experts);
@@ -750,16 +881,44 @@ pub fn certify_xts(
             d.n_phys
         ));
     }
-    let mut qt44 = 0usize;
+    let mut n_body = 0usize;
     let mut qt49 = 0usize;
+    let mut n_dense44 = 0usize;
+    let mut n_retained_unembed = 0usize;
+    // Dense attention projections may ride qt44 under a lifted expert body
+    // (the dense-A8 rung); embed and every other tensor may not.
+    fn is_dense44_candidate(name: &str) -> bool {
+        let mut parts = name.rsplit('.');
+        if parts.next() != Some("weight") {
+            return false;
+        }
+        let leaf = parts.next().unwrap_or("");
+        if !matches!(
+            leaf,
+            "wq_du" | "wk_dv" | "wv_dv" | "wr_du" | "gate_attn" | "wo_ud"
+        ) {
+            return false;
+        }
+        if parts.next() != Some("attn") {
+            return false;
+        }
+        let layer = parts.next().unwrap_or("");
+        if !layer.bytes().all(|b| b.is_ascii_digit()) {
+            return false;
+        }
+        matches!(
+            (parts.next(), parts.next(), parts.next()),
+            (Some("layers"), Some("llm"), Some("model"))
+        ) && parts.next().is_none()
+    }
     let mut first_qt13: Option<&str> = None;
     let mut n_qt13 = 0usize;
     let mut actual_sidecars: BTreeSet<&str> = BTreeSet::new();
     for (name, t) in tensors {
         if name.ends_with(AWQ_SIDECAR_SUFFIX) {
             actual_sidecars.insert(name.as_str());
-        } else if t.info.quant_type == QT_MQ4G256V2 {
-            qt44 += 1;
+        } else if t.info.quant_type == body_qt {
+            n_body += 1;
         } else if t.info.quant_type == QT_MQ3G256V2 {
             // qt49 is admitted for routed-expert gate_up only (by name).
             if routed_gate_up_unit(name).is_none() {
@@ -768,6 +927,22 @@ pub fn certify_xts(
                 ));
             }
             qt49 += 1;
+        } else if t.info.quant_type == QT_MQ4G256V2 && body_qt != QT_MQ4G256V2 {
+            // Two off-body-width residents are allowed on a lifted body: the
+            // retained qt44 unembed (exactly one, named below), and the
+            // dense-A8 rung's qt44 attention projections (exactly six per
+            // physical layer); anything else at qt44 is refused by name.
+            if name == "model.llm.unembed.weight" {
+                n_retained_unembed += 1;
+                continue;
+            }
+            if is_dense44_candidate(name) {
+                n_dense44 += 1;
+                continue;
+            }
+            return Err(format!(
+                "inkling2 xts: qt44 tensor `{name}` is neither the retained unembed nor a dense-A8 attention projection"
+            ));
         } else if t.info.quant_type == QT_MQ4G256 {
             n_qt13 += 1;
             first_qt13.get_or_insert(name.as_str());
@@ -787,12 +962,36 @@ pub fn certify_xts(
             cfg.qt49.gate_up.len()
         ));
     }
-    if qt44 + qt49 != n_calibrated + 2 {
+    // Body census: calibrated tensors + embed + the body-width unembed, minus
+    // dense-A8 projections that ride qt44 (all-or-nothing per the layer
+    // agreement: a partial lift is not a rung).
+    if n_dense44 != 0 && n_dense44 != 6 * d.n_phys {
         return Err(format!(
-            "inkling2 xts: {qt44} qt44 + {qt49} qt49 tensors, expected {} ({n_calibrated} calibrated + embed + unembed)",
-            n_calibrated + 2
+            "inkling2 xts: {n_dense44} qt44 dense attention projections, expected 0 or {} (a partial dense-A8 lift is not a rung)",
+            6 * d.n_phys
         ));
     }
+    let want_body = n_calibrated + 1 + usize::from(unembed_qt == body_qt) - n_dense44;
+    if n_body + qt49 != want_body {
+        return Err(format!(
+            "inkling2 xts: {n_body} qt{body_qt} + {qt49} qt49 tensors, expected {want_body} ({n_calibrated} calibrated + embed{} minus {n_dense44} dense-A8)",
+            if unembed_qt == body_qt {
+                " + body-width unembed"
+            } else {
+                " (retained qt44 unembed)"
+            }
+        ));
+    }
+    if n_retained_unembed != usize::from(unembed_qt == QT_MQ4G256V2 && body_qt != QT_MQ4G256V2) {
+        return Err(format!(
+            "inkling2 xts: {n_retained_unembed} retained qt44 unembeds, expected {}",
+            usize::from(unembed_qt == QT_MQ4G256V2 && body_qt != QT_MQ4G256V2)
+        ));
+    }
+    // Dense width is certified per layer; the census above forces
+    // all-or-nothing, so layer 0 carries the file's dense width. Uniform
+    // files carry dense_qt == body_qt; dense-A8 files dense_qt == 44.
+    let dense_qt = layers.first().map(|l| l.dense_qt).unwrap_or(body_qt);
     let mut expected_sidecars: BTreeSet<String> = BTreeSet::new();
     for il in 0..d.n_phys {
         let p = format!("model.llm.layers.{il}.");
@@ -849,6 +1048,8 @@ pub fn certify_xts(
         awq_sidecars: n_calibrated,
         down_k_logical: down_logical,
         down_k_physical: down_phys,
+        body_qt,
+        dense_qt,
     })
 }
 
@@ -1506,6 +1707,210 @@ pub(crate) mod xts_tests {
         put(map, &awq_sidecar_name(name), 1, &[k], sidecar(k, live));
     }
 
+    /// `m` rows of `k` weights as symmetric qt47 groups (every 5th half has
+    /// d == 0): the 200 B container with the mid-32 grid. Codes are stored
+    /// unpacked (one byte per code, all < 64): the certifier reads headers
+    /// and byte counts only.
+    pub(crate) fn sym_qt47(m: usize, k: usize, salt: usize) -> Vec<u8> {
+        let mut out = Vec::new();
+        for g in 0..m * (k / 256) {
+            let mut grp = [0u8; 200];
+            for h in 0..2 {
+                let d = if (g + h + salt) % 5 == 0 {
+                    0.0
+                } else {
+                    ((g + salt) % 7 + 1) as f32 * 0.01
+                };
+                let d_bits = f16b(d);
+                let dv = half::f16::from_bits(d_bits).to_f32();
+                let z_bits = f16b(-32.0 * dv);
+                grp[4 * h..4 * h + 2].copy_from_slice(&d_bits.to_le_bytes());
+                grp[4 * h + 2..4 * h + 4].copy_from_slice(&z_bits.to_le_bytes());
+            }
+            for i in 0..192 {
+                grp[8 + i] = ((i * 7 + g + salt) % 61) as u8;
+            }
+            out.extend_from_slice(&grp);
+        }
+        out
+    }
+
+    /// Affine qt47 groups: z = 1.0 regardless of d (never emitted by a rung;
+    /// the cert must refuse it wherever symmetry is required).
+    fn affine_qt47(m: usize, k: usize) -> Vec<u8> {
+        let mut out = sym_qt47(m, k, 1);
+        for grp in out.chunks_exact_mut(200) {
+            for h in 0..2 {
+                grp[4 * h + 2..4 * h + 4].copy_from_slice(&f16b(1.0).to_le_bytes());
+            }
+        }
+        out
+    }
+
+    fn put_calibrated_qt(
+        map: &mut HashMap<String, RawTensor>,
+        name: &str,
+        m: usize,
+        k: usize,
+        live: usize,
+        qt: u8,
+    ) {
+        let body = if qt == QT_MQ6G256V2 {
+            sym_qt47(m, k, name.len())
+        } else {
+            sym_qt44(m, k, name.len())
+        };
+        put(map, name, qt, &[m, k], body);
+        put(map, &awq_sidecar_name(name), 1, &[k], sidecar(k, live));
+    }
+
+    /// Tiny census at an explicit body width: `embed_affine` selects the
+    /// incumbent affine embed (qt44 `xt` only); otherwise the embed is
+    /// symmetric at the body width. The unembed rides the body width here;
+    /// the caller replaces it for the retained-qt44 `xt` shape.
+    pub(crate) fn build_qt(
+        cfg: &Inkling2Config,
+        body_qt: u8,
+        embed_affine: bool,
+    ) -> HashMap<String, RawTensor> {
+        let (e, eattn, ekv, erel) = (
+            cfg.n_embd,
+            cfg.n_head * cfg.head_dim,
+            cfg.n_head_kv * cfg.head_dim,
+            cfg.n_head * cfg.n_rel,
+        );
+        let (logical, phys) = xts_down_dims(cfg);
+        let mut map = HashMap::new();
+        for il in 0..cfg.n_phys {
+            let p = format!("model.llm.layers.{il}.");
+            for (s, m, k) in [
+                ("attn.wq_du", eattn, e),
+                ("attn.wk_dv", ekv, e),
+                ("attn.wv_dv", ekv, e),
+                ("attn.wr_du", erel, e),
+                ("attn.gate_attn", eattn, e),
+                ("attn.wo_ud", e, eattn),
+            ] {
+                put_calibrated_qt(&mut map, &format!("{p}{s}.weight"), m, k, k, body_qt);
+            }
+            // wq_du / wr_du / gate_attn share one sidecar: copy wq's bytes.
+            let q = map[&format!("{p}attn.wq_du.awq_scale.weight")].data.clone();
+            for s in ["attn.wr_du", "attn.gate_attn"] {
+                map.get_mut(&format!("{p}{s}.awq_scale.weight"))
+                    .unwrap()
+                    .data = q.clone();
+            }
+            put(
+                &mut map,
+                &format!("{p}mlp.gate.weight"),
+                1,
+                &[cfg.n_experts, e],
+                f16_vec(&vec![0.5; cfg.n_experts * e]),
+            );
+            for ex in 0..cfg.n_experts {
+                put_calibrated_qt(
+                    &mut map,
+                    &format!("{p}mlp.experts.{ex}.gate_up_proj.weight"),
+                    2 * cfg.inter,
+                    e,
+                    e,
+                    body_qt,
+                );
+                put_calibrated_qt(
+                    &mut map,
+                    &format!("{p}mlp.experts.{ex}.down_proj.weight"),
+                    e,
+                    phys,
+                    logical,
+                    body_qt,
+                );
+            }
+        }
+        let embed_body = if embed_affine {
+            debug_assert_eq!(body_qt, QT_MQ4G256V2);
+            affine_qt44(cfg.vocab_size, e)
+        } else if body_qt == QT_MQ6G256V2 {
+            sym_qt47(cfg.vocab_size, e, 5)
+        } else {
+            sym_qt44(cfg.vocab_size, e, 5)
+        };
+        put(
+            &mut map,
+            "model.llm.embed.weight",
+            body_qt,
+            &[cfg.vocab_size, e],
+            embed_body,
+        );
+        let unembed_body = if body_qt == QT_MQ6G256V2 {
+            sym_qt47(cfg.vocab_size, e, 3)
+        } else {
+            sym_qt44(cfg.vocab_size, e, 3)
+        };
+        put(
+            &mut map,
+            "model.llm.unembed.weight",
+            body_qt,
+            &[cfg.vocab_size, e],
+            unembed_body,
+        );
+        map
+    }
+
+    /// Tiny config carrying the qt47 layout tag (MQ6 rungs).
+    fn tiny_cfg_mq6() -> Inkling2Config {
+        let mut cfg = tiny_cfg();
+        cfg.mq4_layout = Mq4Layout::Qt47PaddedAwqV1;
+        cfg
+    }
+
+    /// `build_qt` at qt47 with the MQ6 `xt` IO rule (symmetric embed,
+    /// retained qt44 unembed).
+    pub(crate) fn build_mq6_xt(cfg: &Inkling2Config) -> HashMap<String, RawTensor> {
+        let mut map = build_qt(cfg, QT_MQ6G256V2, false);
+        put(
+            &mut map,
+            "model.llm.unembed.weight",
+            QT_MQ4G256V2,
+            &[cfg.vocab_size, cfg.n_embd],
+            sym_qt44(cfg.vocab_size, cfg.n_embd, 3),
+        );
+        map
+    }
+
+    /// `build_mq6_xt` with the six dense attention projections re-encoded
+    /// qt44-symmetric (the dense-A8 rung): experts stay qt47, the symmetric
+    /// qt47 embed and the retained qt44 unembed stay. Shared sidecars
+    /// (wq_du / wr_du / gate_attn) are re-copied exactly like `build_qt`.
+    pub(crate) fn build_mq6_dense44_xt(cfg: &Inkling2Config) -> HashMap<String, RawTensor> {
+        let mut map = build_mq6_xt(cfg);
+        let (e, eattn, ekv, erel) = (
+            cfg.n_embd,
+            cfg.n_head * cfg.head_dim,
+            cfg.n_head_kv * cfg.head_dim,
+            cfg.n_head * cfg.n_rel,
+        );
+        for il in 0..cfg.n_phys {
+            let p = format!("model.llm.layers.{il}.");
+            for (s, m, k) in [
+                ("attn.wq_du", eattn, e),
+                ("attn.wk_dv", ekv, e),
+                ("attn.wv_dv", ekv, e),
+                ("attn.wr_du", erel, e),
+                ("attn.gate_attn", eattn, e),
+                ("attn.wo_ud", e, eattn),
+            ] {
+                put_calibrated_qt(&mut map, &format!("{p}{s}.weight"), m, k, k, QT_MQ4G256V2);
+            }
+            let q = map[&format!("{p}attn.wq_du.awq_scale.weight")].data.clone();
+            for s in ["attn.wr_du", "attn.gate_attn"] {
+                map.get_mut(&format!("{p}{s}.awq_scale.weight"))
+                    .unwrap()
+                    .data = q.clone();
+            }
+        }
+        map
+    }
+
     pub(crate) fn build(cfg: &Inkling2Config) -> HashMap<String, RawTensor> {
         let (e, eattn, ekv, erel) = (
             cfg.n_embd,
@@ -1593,6 +1998,102 @@ pub(crate) mod xts_tests {
 
     const GU: &str = "model.llm.layers.1.mlp.experts.1.gate_up_proj.weight";
     const DN: &str = "model.llm.layers.0.mlp.experts.0.down_proj.weight";
+
+    #[test]
+    fn mq6_xt_rung_certifies_with_retained_qt44_unembed() {
+        let cfg = tiny_cfg_mq6();
+        let cert = certify_xts(&build_mq6_xt(&cfg), &cfg, XtsTier::Xt).unwrap();
+        assert_eq!(cert.body_qt, QT_MQ6G256V2);
+        assert_eq!(cert.symmetric_layers(), 2);
+        assert!(cert.unembed_symmetric);
+        assert_eq!(cert.awq_sidecars, 2 * (6 + 2 * 2));
+        // A qt44 body on the MQ6 tag is refused (width rides the tag, not the bytes).
+        let e = certify_xts(&build(&cfg), &cfg, XtsTier::Xt)
+            .err()
+            .expect("certification must fail");
+        assert!(e.contains("qt47"), "{e}");
+        // An affine embed is refused on the MQ6 `xt` rung (symmetric required).
+        let mut map = build_mq6_xt(&cfg);
+        map.insert("model.llm.embed.weight".into(), {
+            let mut t = map["model.llm.embed.weight"].clone();
+            t.info.quant_type = QT_MQ6G256V2;
+            t.data = affine_qt47(cfg.vocab_size, cfg.n_embd);
+            t
+        });
+        let e = certify_xts(&map, &cfg, XtsTier::Xt)
+            .err()
+            .expect("certification must fail");
+        assert!(
+            e.contains("model.llm.embed.weight") && e.contains("not symmetric"),
+            "{e}"
+        );
+    }
+
+    #[test]
+    fn mq6_base_rung_requires_qt47_unembed() {
+        let cfg = tiny_cfg_mq6();
+        // Full qt47 file certifies on `base`.
+        let cert = certify_xts(&build_qt(&cfg, QT_MQ6G256V2, false), &cfg, XtsTier::Base).unwrap();
+        assert_eq!(cert.body_qt, QT_MQ6G256V2);
+        // The retained qt44 unembed belongs to `xt`: refused on `base`.
+        let e = certify_xts(&build_mq6_xt(&cfg), &cfg, XtsTier::Base)
+            .err()
+            .expect("certification must fail");
+        assert!(e.contains("unembed") && e.contains("qt47"), "{e}");
+    }
+
+    #[test]
+    fn mq6_dense44_split_certifies_with_qt44_dense() {
+        let cfg = tiny_cfg_mq6();
+        let cert = certify_xts(&build_mq6_dense44_xt(&cfg), &cfg, XtsTier::Xt).unwrap();
+        assert_eq!(cert.body_qt, QT_MQ6G256V2);
+        assert_eq!(cert.dense_qt, QT_MQ4G256V2);
+        assert_eq!(cert.symmetric_layers(), 2);
+        assert_eq!(
+            cert.layers
+                .iter()
+                .filter(|l| l.dense_qt == QT_MQ4G256V2)
+                .count(),
+            2
+        );
+        // Uniform qt47 still certifies with dense_qt == body_qt.
+        let uniform = certify_xts(&build_mq6_xt(&cfg), &cfg, XtsTier::Xt).unwrap();
+        assert_eq!(uniform.dense_qt, QT_MQ6G256V2);
+    }
+
+    #[test]
+    fn mq6_partial_dense44_lift_is_refused() {
+        let cfg = tiny_cfg_mq6();
+        let mut map = build_mq6_dense44_xt(&cfg);
+        // Flip one dense projection back to the body width: 11 of 12 dense-qt44.
+        put_calibrated_qt(
+            &mut map,
+            "model.llm.layers.0.attn.wk_dv.weight",
+            cfg.n_head_kv * cfg.head_dim,
+            cfg.n_embd,
+            cfg.n_embd,
+            QT_MQ6G256V2,
+        );
+        let e = certify_xts(&map, &cfg, XtsTier::Xt)
+            .err()
+            .expect("certification must fail");
+        assert!(e.contains("attn.wk_dv"), "{e}");
+    }
+
+    #[test]
+    fn qt44_expert_under_qt47_body_is_refused() {
+        let cfg = tiny_cfg_mq6();
+        let mut map = build_mq6_xt(&cfg);
+        // A qt44 gate_up outside the dense set: the expert table must be uniform.
+        map.get_mut(GU).unwrap().info.quant_type = QT_MQ4G256V2;
+        let e = certify_xts(&map, &cfg, XtsTier::Xt)
+            .err()
+            .expect("certification must fail");
+        assert!(
+            e.contains("layer 1") && e.contains("gate_up_proj") && e.contains("mixes quant types"),
+            "{e}"
+        );
+    }
 
     #[test]
     fn valid_tiny_layout_certifies() {
@@ -1987,7 +2488,7 @@ mod qt49_tests {
     }
 
     fn err_of(cfg: &crate::config::Inkling2Config, map: &HashMap<String, RawTensor>) -> String {
-        certify_xts(map, cfg)
+        certify_xts(map, cfg, XtsTier::Xt)
             .err()
             .expect("certification must fail")
     }
@@ -1995,7 +2496,7 @@ mod qt49_tests {
     #[test]
     fn a_listed_qt49_gate_up_layer_certifies_and_carries_its_wire() {
         let (cfg, map) = with_qt49(&[1], true);
-        let cert = certify_xts(&map, &cfg).unwrap();
+        let cert = certify_xts(&map, &cfg, XtsTier::Xt).unwrap();
         assert_eq!(cert.symmetric_layers(), 2);
         assert_eq!(
             cert.layers.iter().map(|l| l.gate_up_qt).collect::<Vec<_>>(),
@@ -2005,7 +2506,7 @@ mod qt49_tests {
         // every layer qt49 is fine too; none is the qt44 artifact
         let (cfg, map) = with_qt49(&[0, 1], true);
         assert_eq!(
-            certify_xts(&map, &cfg)
+            certify_xts(&map, &cfg, XtsTier::Xt)
                 .unwrap()
                 .layers
                 .iter()
@@ -2014,7 +2515,7 @@ mod qt49_tests {
             2
         );
         let cfg = tiny_cfg();
-        assert!(certify_xts(&build(&cfg), &cfg)
+        assert!(certify_xts(&build(&cfg), &cfg, XtsTier::Xt)
             .unwrap()
             .layers
             .iter()
@@ -2104,7 +2605,7 @@ mod qt49_tests {
             .unwrap();
         let at = g * MQ3V2_GROUP_BYTES + 4 * h + 2;
         t.data[at..at + 2].copy_from_slice(&0u16.to_le_bytes());
-        certify_xts(&map, &cfg).unwrap();
+        certify_xts(&map, &cfg, XtsTier::Xt).unwrap();
     }
 
     #[test]

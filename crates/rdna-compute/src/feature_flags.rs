@@ -89,6 +89,15 @@ pub struct FeatureFlags {
     /// as [`Self::inkling2_qt48_grouped`] at the qt49 width.
     // shortcut: unmeasured kernel + safe-default selector, remove the gate when the node sweep re-pins entries and the KLD re-pin lands.
     pub inkling2_qt49_grouped: bool,
+    /// Inkling-2-Mini MEASURED qt47 grouped A8 expert core
+    /// (`HIPFIRE_INKLING2_QT47_GROUPED`); opt-in, default off. Same contract
+    /// as [`Self::inkling2_qt48_grouped`] at the qt47 width, except the core
+    /// is measured: the gfx1100 per-entry oracle is bitwise vs CPU and the
+    /// node sweep pins the selector at `(2, 1)`
+    /// (`receipts/selectors/qt47_gfx11_a8_default.json`). The twin binds
+    /// exact gfx1100 only (the gfx1201 twin compiles but is unmeasured).
+    // shortcut: measured core behind an opt-in gate, remove the gate when the KLD re-pin lands.
+    pub inkling2_qt47_grouped: bool,
     /// lloyd-V FA2 Q16 + warp-specialized FILL for gfx11 KMODE4/VMODE4
     /// (`kernel.fa2_lloydv_q16`, `HIPFIRE_FA2_LLOYDV_Q16`); opt-in, default
     /// off. Restores the pre-split perf arms without touching the default
@@ -1221,6 +1230,7 @@ impl FeatureFlags {
             gfx11_a8_prefill: parse_bool("HIPFIRE_GFX11_A8_PREFILL").unwrap_or(false),
             inkling2_qt48_grouped: parse_bool("HIPFIRE_INKLING2_QT48_GROUPED").unwrap_or(false),
             inkling2_qt49_grouped: parse_bool("HIPFIRE_INKLING2_QT49_GROUPED").unwrap_or(false),
+            inkling2_qt47_grouped: parse_bool("HIPFIRE_INKLING2_QT47_GROUPED").unwrap_or(false),
             fa2_lloydv_q16: parse_bool("HIPFIRE_FA2_LLOYDV_Q16").unwrap_or(false),
             qwen4_gdn_conv_qknorm: parse_bool("HIPFIRE_QWEN4_GDN_CONV_QKNORM")
                 .unwrap_or(halo_hyper_default),
@@ -2299,6 +2309,7 @@ impl FeatureFlags {
             gfx11_a8_prefill: false,
             inkling2_qt48_grouped: false,
             inkling2_qt49_grouped: false,
+            inkling2_qt47_grouped: false,
             fa2_lloydv_q16: false,
             qwen4_gdn_conv_qknorm: false,
             qwen4_gdn_q8_inline: false,
