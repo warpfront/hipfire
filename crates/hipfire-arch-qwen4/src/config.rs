@@ -49,11 +49,12 @@ pub const MOE_ARCHITECTURE_NAME: &str = "Qwen4MoeForConditionalGeneration";
 pub const QWEN4_35B_A3B_PROFILE_ID: &str = "qwen4-35b-a3b";
 /// The GPU architectures the Qwen4-35B-A3B native MTP head's measured AR floor
 /// ([`Qwen4Profile::mtp_measured_ar_floor`]) was measured on: greedy decode with the head
-/// on against the same load with it off, over the serve battery and the coding chain,
-/// ahead of plain AR on every turn (gfx1201: 107 / 100 against 72 / 69 tok/s; gfx1151:
-/// 50 / 46 against 37 / 34 tok/s).  Another architecture declares no floor for the
-/// model until the same A/B is measured there.
-pub const QWEN4_35B_MTP_FLOOR_ARCHS: &[&str] = &["gfx1201", "gfx1151"];
+/// on against the same load with it off, over the serve battery and the coding chain
+/// (gfx1201: 107 / 100 against 72 / 69 tok/s; gfx1151: 50 / 46 against 37 / 34 tok/s;
+/// gfx1100 at the fully resident 32K serve load: 75 / 68 against 68 / 58 tok/s, ahead on
+/// nine of ten turns).  Another architecture declares no floor for the model until the
+/// same A/B is measured there.
+pub const QWEN4_35B_MTP_FLOOR_ARCHS: &[&str] = &["gfx1201", "gfx1151", "gfx1100"];
 /// Top-level JSON key of the explicit developer-profile marker.
 pub const PROFILE_KEY: &str = "hipfire_profile";
 /// Spelling current Transformers normalizes `full_attention` to.  It is an

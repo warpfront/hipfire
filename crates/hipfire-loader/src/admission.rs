@@ -5061,7 +5061,7 @@ mod tests {
         // Qwen4-35B-A3B: the artifact carries the head, `auto` arms it on the GPUs
         // its floor was measured on and keeps plain AR everywhere else.
         let moe = Qwen4Profile::Moe35bA3b;
-        assert_eq!(QWEN4_35B_MTP_FLOOR_ARCHS, ["gfx1201", "gfx1151"]);
+        assert_eq!(QWEN4_35B_MTP_FLOOR_ARCHS, ["gfx1201", "gfx1151", "gfx1100"]);
         for arch in gpus {
             let measured = QWEN4_35B_MTP_FLOOR_ARCHS.contains(&arch);
             assert_eq!(moe.mtp_measured_ar_floor(arch), measured, "{arch}");
