@@ -26371,14 +26371,17 @@ mod gfx1151_q8_rows_exact_tests {
             seed
         };
         // 602: not a multiple of the tile's 4 weight rows per wave; 3: fewer
-        // weight rows than one wave serves.
-        for m in [602usize, 3] {
+        // weight rows than one wave serves; 8192: the large-M K=2560 route.
+        for m in [602usize, 3, 8192] {
             // 320/640/1536: staged and wide K; 1568: K % 64 != 0; 1600: a
             // two-block tail after the 8-block chunks; 2560: staged decode K;
             // 2816-8192: Gemma 4 and Qwen4 MTP projections.
             for k in [
                 320usize, 640, 1536, 1568, 1600, 2560, 2816, 3840, 4096, 6144, 8192,
             ] {
+                if m == 8192 && k != 2560 {
+                    continue;
+                }
                 let len = m * k / 32 * 34;
                 let mut bytes = vec![0u8; len + 2];
                 for block in bytes[2..].chunks_exact_mut(34) {
@@ -26397,8 +26400,15 @@ mod gfx1151_q8_rows_exact_tests {
                 if k > Q8_0_DECODE_WIDE_MAX_K && k % 64 == 0 && k != 2560 {
                     bases.push(("2-byte", &misaligned));
                 }
+                let wide_verify = k == 2560;
+                let max_rows = if wide_verify { WIDE_VERIFY_MAX_ROWS } else { 9 };
                 for (base, a) in bases {
-                    for rows in (1..=9).chain([17]) {
+                    for rows in (1..=max_rows).chain((!wide_verify).then_some(17)) {
+                        gpu.set_wide_verify_rows(if wide_verify && rows > FEW_ROW_ROUTE_ROWS {
+                            rows
+                        } else {
+                            0
+                        });
                         let x: Vec<f32> = (0..rows * k)
                             .map(|_| (next() % 8191) as f32 / 4096.0 - 1.0)
                             .collect();
@@ -26411,7 +26421,7 @@ mod gfx1151_q8_rows_exact_tests {
                         let want = gpu.download_f32(&single).expect("download");
                         assert!(want.iter().all(|v| *v != 0.0));
                         let mut entries = vec!["rows_exact"];
-                        if rows <= FEW_ROW_ROUTE_ROWS {
+                        if wide_verify || rows <= FEW_ROW_ROUTE_ROWS {
                             entries.push("f32_chunked");
                         }
                         for entry in entries {

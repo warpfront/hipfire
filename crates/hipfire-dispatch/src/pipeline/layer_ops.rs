@@ -1222,11 +1222,11 @@ fn project_rotated(
     // `gemv_q8_0_rows_exact`, each output row bitwise the rows == 1
     // `gemv_q8_0` decode singleton, weights read once per group of rows. This is the Q8 twin of
     // the MQ6 / MQ4 few-row arms below and what the lane (once-over-all-rows) QSA in / out
-    // stages bind for a Q8F16 trunk-overlay projection. gfx1151 at K <= 1536 keeps its
-    // staged-rows decode kernels in `gemm_q8_0_batched_f32_chunked`; larger row counts keep the
-    // batched GEMM.
+    // stages bind for a Q8F16 trunk-overlay projection. On gfx1151, K <= 1536 and
+    // K = 2560 use the route in `gemm_q8_0_batched_f32_chunked`.
     if weight.dtype == DType::Q8_0
         && (2..=gpu.few_row_limit()).contains(&route)
+        && !(weight.k == 2560 && gpu.arch_caps.is_gfx1151())
         && rdna_compute::gemv::q8_0_rows_exact_route(&gpu.arch, weight.k)
             != rdna_compute::gemv::Q8RowsExactRoute::PerRowSingleton
     {
@@ -1303,10 +1303,11 @@ fn project_rotated(
             gpu.gemm_q8_0_batched_chunked(weight.buf, x, output, weight.m, weight.k, rows)
         }
         // Every other Q8_0 prefill keeps the F32-preserving chunked entry (F32 activations and
-        // dequant: gfx1151 few-row calls run row kernels bitwise `gemv_q8_0`, other calls the
-        // scalar `gemm_q8_0_batched` kernel in 64-row launches). The Flash-Next trunk is Q8 so
-        // these projections write straight into the residual stream in the precision decode
-        // reads them with, and an F16-rounded prefill would disagree with decode.
+        // dequant: gfx1151 few-row calls at K <= 1536 or K = 2560 run row kernels bitwise
+        // `gemv_q8_0`, other calls the scalar `gemm_q8_0_batched` kernel in 64-row launches).
+        // The Flash-Next trunk is Q8 so these projections write straight into the residual
+        // stream in the precision decode reads them with, and an F16-rounded prefill would
+        // disagree with decode.
         (DType::Q8_0, true) => {
             gpu.gemm_q8_0_batched_f32_chunked(weight.buf, x, output, weight.m, weight.k, rows)
         }
