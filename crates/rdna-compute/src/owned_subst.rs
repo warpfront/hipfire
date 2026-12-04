@@ -1919,8 +1919,14 @@ mod tests {
         assert!(active(Subst::Router));
         drop(g);
         assert!(!active(Subst::Router));
-        assert_eq!(router_object(OwnedArch::Gfx1100).sha256, obj::ROUTER_GFX1100.sha256);
-        assert_eq!(router_object(OwnedArch::Gfx1151).sha256, obj::ROUTER_GFX1151.sha256);
+        assert_eq!(
+            router_object(OwnedArch::Gfx1100).sha256,
+            obj::ROUTER_GFX1100.sha256
+        );
+        assert_eq!(
+            router_object(OwnedArch::Gfx1151).sha256,
+            obj::ROUTER_GFX1151.sha256
+        );
         // The gfx1151 object is registered by the Halo scope and recognised as Halo-owned, not M4b.
         let o = &obj::ROUTER_GFX1151;
         assert!(HALO_PINNED_OBJECTS.iter().any(|p| p.sha256 == o.sha256));

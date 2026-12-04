@@ -212,23 +212,34 @@ def main():
         # fused route row: the boundary between the two has no Redline site (railgun parity.rs OWNED_ONLY_PAIRS,
         # RouteTopkProd). Dropping those boundaries must leave exactly Redline's boundary sequence; otherwise
         # dispatch-index alignment is invalid and nothing is compared.
+        ROUTER = "inkling2_router_f16_set_pm"  # the router convert + SET twin node (symbol prefix, any arch)
         skip = []
         if syms:
             if len(syms) != on:
                 die(f"owned: the capture lists {len(syms)} node symbols, the IB has {on} dispatches")
             skip = [j for j in range(1, on) if syms[j - 1].startswith(TOPK) and syms[j].startswith(PROD)]
-        obs = [j for j in range(on) if j not in set(skip)] + [on]  # owned slot of Redline slot k
+        dropped = set(skip)  # boundary j precedes node j: node j is the `route_prod_own`
+        # The router twin is one owned node for Redline's `convert_f32_to_f16` + `gemm_mw16_set_wmma` dispatch pair: the
+        # Redline boundary between the two has no owned counterpart (it is inside one kernel), the twin's own two
+        # boundaries are Redline's boundary before the convert and the one after the SET.
+        rwidth = [0 if i in dropped else (2 if (syms and syms[i].startswith(ROUTER)) else 1) for i in range(on)]
+        rpos = [sum(rwidth[:j]) for j in range(on + 1)]  # Redline boundary of owned boundary j
+        kobs = {rpos[j]: j for j in range(on) if j not in dropped}
+        kobs[rpos[on]] = on
         summary["owned_nosite_boundaries"] = len(skip)
-        if len(obs) != rn + 1:
-            summary["dispatch_count_mismatch"] = {"redline": rn, "owned": on, "owned_minus_nosite": len(obs) - 1}
+        summary["owned_router_twin_nodes"] = sum(1 for w in rwidth if w == 2)
+        if rpos[on] != rn:
+            summary["dispatch_count_mismatch"] = {"redline": rn, "owned": on, "owned_as_redline_dispatches": rpos[on]}
             json.dump(summary, open(base + ".summary.json", "w"), indent=2)
             print(json.dumps(summary, indent=2))
-            die("the owned program minus its route-split boundaries is not Redline's boundary sequence")
-        # Dispatch geometry as an independent check of the alignment: owned node i (not the `prod` half of a split
-        # pair) against Redline dispatch r, in order.
-        dropped = set(skip)  # boundary j precedes node j: node j is the `route_prod_own`
-        onodes = [i for i in range(on) if i not in dropped]
-        geo_bad = [(r, onodes[r]) for r in range(rn) if rdims[r] != odims[onodes[r]]]
+            die("the owned program (route-split boundaries dropped, router twins counted twice) is not Redline's boundary sequence")
+        # Dispatch geometry as an independent check of the alignment: owned node i against Redline dispatch r, in
+        # order (not the `prod` half of a split pair; not a router twin, whose geometry is one kernel for two).
+        geo_bad, r = [], 0
+        for i in range(on):
+            if rwidth[i] == 1 and rdims[r] != odims[i]:
+                geo_bad.append((r, i))
+            r += rwidth[i]
         summary["geometry_mismatches"] = len(geo_bad)
         summary["geometry_mismatch_symbols"] = dict(
             collections.Counter((syms[i] if syms else str(i)) for _, i in geo_bad)
@@ -237,8 +248,8 @@ def main():
         weaker, stronger = [], []
         with open(base + ".align.tsv", "w") as f:
             f.write("boundary\towned_boundary\towned\tredline\trelation\n")
-            for k in range(0, rn + 1):  # 0 = entry, rn = exit
-                oj = obs[k]
+            for k in sorted(kobs):  # 0 = entry, rn = exit; a Redline boundary inside a router twin has no owned one
+                oj = kobs[k]
                 ow_ = (os_[oj][0], rung(os_[oj][1]))
                 rd_ = (rs[k][0], rung(rs[k][1]))
                 geq = (ow_[0] or not rd_[0]) and ow_[1] >= rd_[1]
@@ -280,7 +291,7 @@ def main():
             elif j in dropped:
                 words.append((False, 0, False))
             else:
-                k = obs.index(j)
+                k = rpos[j]
                 w, g = rs[k]
                 words.append((w, rung(g), True))
                 if not w and rung(g) == 0:

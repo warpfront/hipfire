@@ -353,19 +353,19 @@ const F16_SPLIT_NO_SITE: &[usize] = &[
 ];
 
 const X1100_F16_SPLIT_NO_SITE: &[usize] = &[
-    20, 43, 66, 89, 112, 136, 166, 189, 212, 235, 258, 282, 306, 329, 352, 375, 398, 422, 459, 489,
-    519, 549, 579, 610, 641, 671, 701, 731, 761, 792, 829, 859, 889, 919, 949, 980, 1011, 1041,
-    1071, 1101, 1131, 1162, 1186, 1209, 1232, 1255, 1278, 1302,
+    19, 41, 63, 85, 107, 130, 159, 181, 203, 225, 247, 270, 293, 315, 337, 359, 381, 404, 440, 469,
+    498, 527, 556, 586, 616, 645, 674, 703, 732, 762, 798, 827, 856, 885, 914, 944, 974, 1003,
+    1032, 1061, 1090, 1120, 1143, 1165, 1187, 1209, 1231, 1254,
 ];
 const X1100_Q8_SPLIT_NO_SITE: &[usize] = &[
-    22, 47, 72, 97, 122, 148, 180, 205, 230, 255, 280, 306, 332, 357, 382, 407, 432, 458, 497, 529,
-    561, 593, 625, 658, 691, 723, 755, 787, 819, 852, 891, 923, 955, 987, 1019, 1052, 1085, 1117,
-    1149, 1181, 1213, 1246, 1272, 1297, 1322, 1347, 1372, 1398,
+    21, 45, 69, 93, 117, 142, 173, 197, 221, 245, 269, 294, 319, 343, 367, 391, 415, 440, 478, 509,
+    540, 571, 602, 634, 666, 697, 728, 759, 790, 822, 860, 891, 922, 953, 984, 1016, 1048, 1079,
+    1110, 1141, 1172, 1204, 1229, 1253, 1277, 1301, 1325, 1350,
 ];
 const X1100_Q8_SPLIT_EMPTY: &[usize] = &[
-    10, 36, 61, 86, 111, 137, 168, 194, 219, 244, 269, 295, 320, 346, 371, 396, 421, 447, 482, 515,
-    547, 579, 611, 644, 676, 709, 741, 773, 805, 838, 876, 909, 941, 973, 1005, 1038, 1070, 1103,
-    1135, 1167, 1199, 1232, 1260, 1286, 1311, 1336, 1361, 1387,
+    10, 35, 59, 83, 107, 132, 162, 187, 211, 235, 259, 284, 308, 333, 357, 381, 405, 430, 464, 496,
+    527, 558, 589, 621, 652, 684, 715, 746, 777, 809, 846, 878, 909, 940, 971, 1003, 1034, 1066,
+    1097, 1128, 1159, 1191, 1218, 1243, 1267, 1291, 1315, 1340,
 ];
 
 /// The pinned parity censuses, every (arch, codec, route-row mode) cell there is.
@@ -381,11 +381,13 @@ const X1100_Q8_SPLIT_EMPTY: &[usize] = &[
 ///   digest is the one with the 47 route-split writer-side boundaries at System; a fused program has nothing to
 ///   lower.
 /// * gfx1100 F16 / Q8 split: the served owned programs of the XTX (`xtx_g4_parity_capture`,
-///   2026-12-03: bucket A, cap 2053, one process each) censused against the retained Redline tape of the same
-///   body, dispatch-aligned after the 48 route-split boundaries (no Redline site) are dropped, geometry-checked
-///   on every other dispatch (`scripts/railgun/g4-ib-census.py`). Zero owned
-///   boundaries are weaker than Redline's; Q8 is stronger at the 48 K/V writer pairs Redline leaves un-fenced.
-///   gfx1100 has no relaxed writer-side row, so the non-origin digest equals the origin digest. The fused
+///   2026-12-04: bucket A, cap 2053, one process each, the router convert + SET pair one PM twin node) censused
+///   against the retained Redline tape of the same body, dispatch-aligned after the 48 route-split boundaries (no
+///   Redline site) are dropped and each router twin node is counted as the two Redline dispatches it replaces (the
+///   Redline boundary between them has no owned counterpart), geometry-checked on every other dispatch
+///   (`scripts/railgun/g4-ib-census.py`). The Redline profiles are in the owned index domain (1264 / 1360 nodes).
+///   Zero owned boundaries are weaker than Redline's; Q8 is stronger at the 48 K/V writer pairs Redline leaves
+///   un-fenced. gfx1100 has no relaxed writer-side row, so the non-origin digest equals the origin digest. The fused
 ///   route-row program is lab-only on gfx1100, has no capture and stays EMPTY: it refuses under `RedlineParity`.
 /// * The qt49 gate/up programs (`-gu49-`: the qt44 programs with `moe_grouped_qt44_a8_sym_m1_gu` replaced by
 ///   `moe_grouped_qt49_a8_sym_m1_gu`) are pinned beside the qt44 ones in the same SPLIT cells, by the same
@@ -478,22 +480,22 @@ pub const PINNED_CENSUS: &[PinnedCensus<'static>] = &[
         codec: Codec::F16,
         route: RouteRow::Split,
         owned_digests: &[
-            "41de0770b9c0fc35c2446342177b4172d553ca0bbcb1abde4c16a86ce9756ab0",
+            "ddf13274d81221827461d854cb16df15b47b2f31e41f47044bc58f697ba94174",
             // qt49 gate/up (`-gu49-` program).
-            "b870870ee312dfc262912151a381eb90423b1135ea5ad4d4c4b4c554da261453",
+            "e9463b9a1fe011de4bf162a388b47592cef2b181802aacd517e28b8f77c95fdc",
         ],
         // gfx1100 has no relaxed writer-side row: nothing is lowered off the origin card.
         non_origin_digests: &[
-            "41de0770b9c0fc35c2446342177b4172d553ca0bbcb1abde4c16a86ce9756ab0",
-            "b870870ee312dfc262912151a381eb90423b1135ea5ad4d4c4b4c554da261453",
+            "ddf13274d81221827461d854cb16df15b47b2f31e41f47044bc58f697ba94174",
+            "e9463b9a1fe011de4bf162a388b47592cef2b181802aacd517e28b8f77c95fdc",
         ],
         redline: Some(RedlineProfile {
-            nodes: 1312,
+            nodes: 1264,
             system: &[],
             empty: &[],
             no_site: X1100_F16_SPLIT_NO_SITE,
         }),
-        redline_digest: "36bb2bffbd745a850e076845f4fb38f74798550cce7d5cebde9815435674653f",
+        redline_digest: "de205d250b56b3091d07924eb77ce56ff6312e21df770b06562c6f3231e7bc19",
     },
     PinnedCensus {
         arch: "gfx1100",
@@ -509,22 +511,22 @@ pub const PINNED_CENSUS: &[PinnedCensus<'static>] = &[
         codec: Codec::Q8,
         route: RouteRow::Split,
         owned_digests: &[
-            "fe8945fcad5e5f493f5adabd13d1021577b33b42ed58c5ed5fbfcf26b81d0f44",
+            "df6446988ad9aee8d6f0c19314db66e3134c8a1c65bdb5bfda7ca1c8b3ff511b",
             // qt49 gate/up (`-gu49-` program).
-            "28aa10d62c2328d6f3a398497ab71805245e20b6c179565a9934f1b42df3d932",
+            "bfa7014cca0a77bb8325983668ea9878086d47013b485b0b749eff5be6434561",
         ],
         // gfx1100 has no relaxed writer-side row: nothing is lowered off the origin card.
         non_origin_digests: &[
-            "fe8945fcad5e5f493f5adabd13d1021577b33b42ed58c5ed5fbfcf26b81d0f44",
-            "28aa10d62c2328d6f3a398497ab71805245e20b6c179565a9934f1b42df3d932",
+            "df6446988ad9aee8d6f0c19314db66e3134c8a1c65bdb5bfda7ca1c8b3ff511b",
+            "bfa7014cca0a77bb8325983668ea9878086d47013b485b0b749eff5be6434561",
         ],
         redline: Some(RedlineProfile {
-            nodes: 1408,
+            nodes: 1360,
             system: &[],
             empty: X1100_Q8_SPLIT_EMPTY,
             no_site: X1100_Q8_SPLIT_NO_SITE,
         }),
-        redline_digest: "72cb8e3130c8004fd897371e0908d49a461d1c5e2cad57f4b71c58638a2fb50d",
+        redline_digest: "285919e49526849ea8ebdfefd4f6f4765e8ca65e8635e28f345f94c7143b0d99",
     },
 ];
 
@@ -910,13 +912,13 @@ mod tests {
         const GU49_Q8_SPLIT_NON_ORIGIN: &str =
             "0f003def8fc79bd96ad12077fff89829ee7589903e17b003ff49b73991bb7813";
         const GFX1100_F16_SPLIT: &str =
-            "41de0770b9c0fc35c2446342177b4172d553ca0bbcb1abde4c16a86ce9756ab0";
+            "ddf13274d81221827461d854cb16df15b47b2f31e41f47044bc58f697ba94174";
         const GFX1100_Q8_SPLIT: &str =
-            "fe8945fcad5e5f493f5adabd13d1021577b33b42ed58c5ed5fbfcf26b81d0f44";
+            "df6446988ad9aee8d6f0c19314db66e3134c8a1c65bdb5bfda7ca1c8b3ff511b";
         const GU49_GFX1100_F16_SPLIT: &str =
-            "b870870ee312dfc262912151a381eb90423b1135ea5ad4d4c4b4c554da261453";
+            "e9463b9a1fe011de4bf162a388b47592cef2b181802aacd517e28b8f77c95fdc";
         const GU49_GFX1100_Q8_SPLIT: &str =
-            "28aa10d62c2328d6f3a398497ab71805245e20b6c179565a9934f1b42df3d932";
+            "bfa7014cca0a77bb8325983668ea9878086d47013b485b0b749eff5be6434561";
         let pinned: Vec<_> = PINNED_CENSUS
             .iter()
             .map(|c| (c.arch, c.codec, c.route, c.owned_digests.len()))
