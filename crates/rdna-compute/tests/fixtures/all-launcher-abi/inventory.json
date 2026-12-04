@@ -558,6 +558,14 @@
     "crates/rdna-compute/src/moe_decode_lanes.rs::moe_lane_module_source": "assembles the lane-twin module source strings from the singleton kernels' sources (and names the singleton symbols in the entry-header rewrite); compiles source text, never launches the singleton kernel"
   },
   "forwarders": {
+    "crates/rdna-compute/src/gemv.rs::gemv_mq4g128v2_moe_ninepath_d4": {
+      "to": "gemv_mq4g128v2_moe_ninepath_impl",
+      "reason": "passes the base nine-path export through func to the shared launcher; the BF16-recipe twin shares the same 76-byte ABI and launch site"
+    },
+    "crates/rdna-compute/src/gemv.rs::gemv_mq4g128v2_moe_ninepath_d4_bf16rt": {
+      "to": "gemv_mq4g128v2_moe_ninepath_impl",
+      "reason": "passes the BF16-recipe nine-path export through func to the shared launcher; same 76-byte ABI and launch site as the base export"
+    },
     "crates/rdna-compute/src/gemv.rs::gemv_bf16_xf32_k4_rows_tiled": {
       "to": "launch_gemv_k4_raw",
       "reason": "passes each tiled r2..r8 symbol through func to the shared raw launcher; every forwarded entry must retain a checked live ABI site"
