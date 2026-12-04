@@ -2947,6 +2947,12 @@ pub fn upload(
                 if caps.prefill.is_none() {
                     return Err("inkling2: qt49 experts need the blocked body (prefill and one-row decode), but this device/load has no blocked prefill (the scalar loop's expanded expert stage has no qt49 kernel)".into());
                 }
+                // The loader uploads qt49 experts repacked (qt49p planes for the grouped W3A8 core); the
+                // F16-control slow GEMVs read that layout as wire garbage, so without the grouped opt-in
+                // there is no correct route. Refuse by name before any upload.
+                if !gpu.flags.inkling2_qt49_grouped {
+                    return Err("inkling2: qt49 experts need the grouped W3A8 core (HIPFIRE_INKLING2_QT49_GROUPED=1); without it the F16-control slow path reads the repacked qt49p planes as wire bytes".into());
+                }
             } else {
                 qt49_routes_admitted(&caps)?;
             }
