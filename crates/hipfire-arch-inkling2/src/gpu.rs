@@ -1350,7 +1350,7 @@ fn xts_route_capability(
             dense == n,
             experts == n && geometry_ok,
             &inputs,
-            crate::gpu_prefill::PREFILL_ROUTES_DEFAULT,
+            crate::gpu_prefill::prefill_routes_default(&inputs.arch),
         ),
     }
 }
@@ -4097,6 +4097,29 @@ mod xts_gpu_tests {
     }
 
     #[test]
+    fn default_prefill_routes_are_a4_dense_on_gfx11_only() {
+        use crate::gpu_prefill::{prefill_routes_default, PrefillRoutes};
+        use hipfire_dispatch::pipeline::PrefillActTier::*;
+        let rt = |dense, experts| PrefillRoutes { dense, experts };
+        let r = |f: &XtsRouteInputs| {
+            resolve_prefill_routes(true, true, f, prefill_routes_default(&f.arch))
+        };
+        // No knob set: A4/A8 where it is faster, A8/A8 elsewhere.
+        assert_eq!(r(&inputs("gfx1100")), Some(rt(A4, A8)));
+        assert_eq!(r(&inputs("gfx1151")), Some(rt(A4, A8)));
+        assert_eq!(r(&inputs("gfx1201")), Some(rt(A8, A8)));
+        for arch in ["gfx1030", "gfx906", "gfx942", "gfx1200"] {
+            assert_eq!(prefill_routes_default(arch), rt(A8, A8), "{arch}");
+        }
+        // Kill path: the A8 opt-in restores A8/A8 on gfx11.
+        for arch in ["gfx1100", "gfx1151"] {
+            let mut f = inputs(arch);
+            f.a8_prefill_forced = true;
+            assert_eq!(r(&f), Some(rt(A8, A8)), "{arch}");
+        }
+    }
+
+    #[test]
     fn route_resolution_truth_table() {
         use XtsRouteState::*;
         // Capable device, defaults: W4A4 and symmetric-IU4 by capability; A8 is opt-in.
@@ -4194,8 +4217,10 @@ mod xts_gpu_tests {
             experts: T::A8,
         });
         qt49_routes_admitted(&c).unwrap();
-        c.prefill = Some(crate::gpu_prefill::PREFILL_ROUTES_DEFAULT);
-        qt49_routes_admitted(&c).unwrap();
+        for arch in ["gfx1201", "gfx1100", "gfx1151"] {
+            c.prefill = Some(crate::gpu_prefill::prefill_routes_default(arch));
+            qt49_routes_admitted(&c).unwrap();
+        }
     }
 
     #[test]

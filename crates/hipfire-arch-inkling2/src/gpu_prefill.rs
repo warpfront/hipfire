@@ -742,12 +742,22 @@ impl PrefillRoutes {
     }
 }
 
-/// Routes the blocked prefill runs when no Qwen activation knob is set
-/// ([`crate::gpu::resolve_prefill_routes`]).
-pub const PREFILL_ROUTES_DEFAULT: PrefillRoutes = PrefillRoutes {
-    dense: PrefillActTier::A8,
-    experts: PrefillActTier::A8,
-};
+/// Routes the blocked prefill runs on `arch` when no Qwen activation knob is set
+/// ([`crate::gpu::resolve_prefill_routes`]). gfx1100/gfx1151 run dense A4 over
+/// A8 experts: pp2048 ×1.025 (gfx1100) / ×1.045 (gfx1151) over A8/A8 at a KLD
+/// cost inside the Qwen margin. gfx1201 keeps A8/A8: its dense A4 is slower
+/// (×0.91). The gfx11 A8 opt-in (`kernel.gfx11_a8_prefill` /
+/// `HIPFIRE_GFX11_A8_PREFILL`) restores A8/A8.
+pub fn prefill_routes_default(arch: &str) -> PrefillRoutes {
+    let dense = match arch {
+        "gfx1100" | "gfx1151" => PrefillActTier::A4,
+        _ => PrefillActTier::A8,
+    };
+    PrefillRoutes {
+        dense,
+        experts: PrefillActTier::A8,
+    }
+}
 
 /// Whether [`forward_prefill_gpu`] runs the blocked path for this load: gfx1201/gfx1100/gfx1151,
 /// typed-XTS layout (symmetric qt44 + AWQ sidecars, F16 router), Mini geometry,

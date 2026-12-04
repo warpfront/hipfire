@@ -687,7 +687,8 @@ builds the references on the CPU and scores candidates through the product path.
   cards, with fresh HOME and empty kernel caches.
 - **gfx1100 / gfx1151 prefill pins.** The default `inkling2:mini-mq4-xts` artifact
   (`pin:model/inkling2-mini.mq4-xts`, sha256 `3589198d...bc727b`, 14,442,113,024
-  bytes) scored through the blocked-prefill route that gfx11 serves:
+  bytes) scored through the A8/A8 blocked-prefill route (gfx11 serves dense A4 +
+  experts A8 by default; `kernel.gfx11_a8_prefill` selects this one):
   `inkling_kld eval --route prefill --prefill-routes dense=a8,experts=a8`, which
   runs `reset_session_state` + `forward_prefill_gpu` over `[0, 2047)` with the
   head on the scored rows, one fresh process per chunk, F16 KV. Pins
