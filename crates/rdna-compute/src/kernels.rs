@@ -7987,6 +7987,10 @@ pub const RMSNORM_ROWSPLIT_SRC: &str = include_str!("../../../kernels/src/rmsnor
 pub const RMSNORM_RESIDUAL_ADD_SRC: &str =
     include_str!("../../../kernels/src/rmsnorm_residual_add.hip");
 
+/// Exact Gemma4 Q/K/V RMSNorm and residual-add fusion kernels.
+pub const GEMMA4_RMSNORM_F32_SRC: &str =
+    include_str!("../../../kernels/src/gemma4_rmsnorm_f32.hip");
+
 /// gemma4 L3: fused per-head weighted q/k RMSNorm + q prescale + dual RoPE.
 /// Collapses (q_norm + k_norm + scale_f32(q) + rope) 4 launches into 1.
 pub const FUSED_GEMMA4_QK_NORM_ROPE_SRC: &str =
