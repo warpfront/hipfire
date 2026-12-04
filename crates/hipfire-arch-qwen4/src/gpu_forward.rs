@@ -16515,7 +16515,7 @@ impl Qwen4GpuForward {
                 bundle.config.moe_intermediate_size,
                 bundle.config.num_experts_per_tok,
             )
-            && bundle.config.profile.is_flash_next()
+            && bundle.config.profile.is_pinned_production()
             && !self.lane_scope
             && self.qsa_tap.is_none()
             && self.mesh_route_rows.is_none()
@@ -18869,7 +18869,11 @@ impl Qwen4GpuForward {
             // Developer profiles never record: their dense FFN's `silu_f32`
             // launch bypasses the Redline recorder (census 82 launched / 80
             // recorded on tiny-dense-dev-gpu, card B) and the per-row GDN conv
-            // carries a position kernarg linear AQL cannot rebind.
+            // carries a position kernarg linear AQL cannot rebind. The load-time
+            // retained default is decided per model arch, before the profile is
+            // known, so a developer profile's first plain-AR forward refuses the
+            // armed controller through the logged path below instead of staying
+            // silently eager.
             //
             // MTP verify windows move every GDN layer's recurrent state between
             // capture-ring slots (`set_gdn_live`), and a tape bakes the slot it
@@ -18880,7 +18884,8 @@ impl Qwen4GpuForward {
                 .then(|| bundle.state.gdn.first())
                 .flatten()
                 .map(|layer| format!("{:#x}", layer.recurrent.buf.as_ptr() as usize));
-            let eligible = bundle.image_context.is_none()
+            let developer_profile = !config.profile.is_pinned_production();
+            let retained_shape = bundle.image_context.is_none()
                 && n == 1
                 && !self.prefill_scope
                 // ponytail: keep zero-block QSA forwards on HIP until the tape
@@ -18893,7 +18898,6 @@ impl Qwen4GpuForward {
                 && (self.expert_cache.is_none() || self.cache_active)
                 && self.ep.is_none()
                 && !cpu_deferred_experts
-                && config.profile.is_flash_next()
                 && !self.lane_scope
                 && !gpu.prefill_invariant_scope
                 && wide_hidden_capture.is_none()
@@ -18929,6 +18933,7 @@ impl Qwen4GpuForward {
                     )));
                 }
             }
+            let eligible = retained_shape && !developer_profile;
             gpu.replay.set_forward_eligible(eligible);
             // A manual shadow controller states the executor directly: one prepared
             // tape is compared across the exact-kernarg HIP oracle, the retained
@@ -18940,12 +18945,18 @@ impl Qwen4GpuForward {
                 None
             };
             if shadow_route.is_none() {
-                let admission = qwen4_retained_admission(
-                    &gpu.replay,
-                    &gpu.arch_caps,
-                    specialized_sealed_moe_retained_admission(),
-                );
-                match retained_body_action(eligible, gpu.replay.state(), admission) {
+                let admission = if developer_profile {
+                    SpecializedRouteAdmission::Refused {
+                        reason: "developer profiles never record a retained body",
+                    }
+                } else {
+                    qwen4_retained_admission(
+                        &gpu.replay,
+                        &gpu.arch_caps,
+                        specialized_sealed_moe_retained_admission(),
+                    )
+                };
+                match retained_body_action(retained_shape, gpu.replay.state(), admission) {
                     RetainedBodyAction::Ineligible => {}
                     RetainedBodyAction::Refuse { reason } => {
                         // The route cannot be retained: poison before the body so this
