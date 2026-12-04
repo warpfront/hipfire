@@ -17970,7 +17970,73 @@ impl Gpu {
         down_k: usize,
         n_experts: usize,
     ) -> HipResult<()> {
-        const FUNC: &str = "gemv_mq4g128v2_moe_ninepath_d4";
+        self.gemv_mq4g128v2_moe_ninepath_impl(
+            "gemv_mq4g128v2_moe_ninepath_d4",
+            kernels::GEMV_MQ4G128V2_MOE_NINEPATH_D4_SRC,
+            expert_ptrs,
+            topk_indices,
+            topk_weights,
+            gate,
+            up,
+            out,
+            down_m,
+            down_k,
+            n_experts,
+        )
+    }
+
+    /// BF16-recipe twin of [`Self::gemv_mq4g128v2_moe_ninepath_d4`]
+    /// (`gemv_mq4g128v2_moe_ninepath_d4_bf16rt`): same arguments, launch
+    /// contract and recorded ABI. Byte-exact with the BF16 decode chain
+    /// `silu_mul_f32` + `rotate_x_mq_128_v2` + `bf16_round_trip_f32`(rot) +
+    /// `gemv_mq4g128v2_moe_down_top10_indexed_batched_expanded` +
+    /// `bf16_round_trip_f32`(expanded) + `moe_down_combine_k8_batched`:
+    /// the rotated activation and every slot's down output are rounded to BF16;
+    /// `out` is accumulated unrounded (the shared-expert add that follows
+    /// rounds the residual it reads).
+    #[allow(clippy::too_many_arguments)]
+    pub fn gemv_mq4g128v2_moe_ninepath_d4_bf16rt(
+        &mut self,
+        expert_ptrs: &GpuTensor,
+        topk_indices: &GpuTensor,
+        topk_weights: &GpuTensor,
+        gate: &GpuTensor,
+        up: &GpuTensor,
+        out: &GpuTensor,
+        down_m: usize,
+        down_k: usize,
+        n_experts: usize,
+    ) -> HipResult<()> {
+        self.gemv_mq4g128v2_moe_ninepath_impl(
+            "gemv_mq4g128v2_moe_ninepath_d4_bf16rt",
+            kernels::GEMV_MQ4G128V2_MOE_NINEPATH_D4_BF16RT_SRC,
+            expert_ptrs,
+            topk_indices,
+            topk_weights,
+            gate,
+            up,
+            out,
+            down_m,
+            down_k,
+            n_experts,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn gemv_mq4g128v2_moe_ninepath_impl(
+        &mut self,
+        func: &'static str,
+        src: &'static str,
+        expert_ptrs: &GpuTensor,
+        topk_indices: &GpuTensor,
+        topk_weights: &GpuTensor,
+        gate: &GpuTensor,
+        up: &GpuTensor,
+        out: &GpuTensor,
+        down_m: usize,
+        down_k: usize,
+        n_experts: usize,
+    ) -> HipResult<()> {
         const RPB: usize = 16;
         self.bind_thread()?;
         if !(self.arch_caps.is_gfx1100()
@@ -18001,7 +18067,7 @@ impl Gpu {
                 "gemv_mq4g128v2_moe_ninepath_d4: operand spans too small",
             ));
         }
-        self.ensure_kernel(FUNC, kernels::GEMV_MQ4G128V2_MOE_NINEPATH_D4_SRC, FUNC)?;
+        self.ensure_kernel(func, src, func)?;
         self.ensure_mq_signs_128()?;
         let pp = expert_ptrs.buf.as_ptr();
         let ip = topk_indices.buf.as_ptr();
@@ -18028,9 +18094,9 @@ impl Gpu {
             &n_experts_val as *const _ as *mut c_void,
         ];
         let bytes = 8 * down_m * (down_k / 128) * 68 + 2 * 8 * down_k * 4 + down_m * 4;
-        let timer = crate::profile::begin_timer(&self.hip, "gemv", FUNC, bytes);
+        let timer = crate::profile::begin_timer(&self.hip, "gemv", func, bytes);
         let result = self.launch_maybe_blob(
-            FUNC,
+            func,
             [(down_m / RPB) as u32, 1, 1],
             [256, 1, 1],
             0,

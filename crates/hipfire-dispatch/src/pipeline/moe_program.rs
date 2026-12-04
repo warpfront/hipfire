@@ -179,6 +179,34 @@ fn down_last_combine_allowed(
         && env_enabled()
 }
 
+/// Arch/recipe admission of the qt53 nine-path routed down (`ninepath_mq4g128v2`).
+/// The F32 recipe rides the base kernel on gfx1201 only. The BF16 recipe of the
+/// Qwen4 35B (`hidden == 2048`) rides the `_bf16rt` twin, which reproduces the
+/// chain's BF16 storage boundaries and leaves `out` unrounded: that is exact only
+/// when the shared-expert add follows the routed fold (`shared_after_combine`,
+/// natural shared layout, not skipped). gfx1100/gfx1151 are admitted for the twin
+/// where the kernel launcher admits wave32.
+#[allow(clippy::too_many_arguments)]
+fn ninepath_mq4g128v2_arch_recipe_ok(
+    is_gfx1201: bool,
+    is_gfx1100: bool,
+    is_gfx1151: bool,
+    bf16_round_trip: bool,
+    shared_after_combine: bool,
+    natural_shared: bool,
+    skip_shared: bool,
+    hidden: usize,
+) -> bool {
+    if !bf16_round_trip {
+        return is_gfx1201;
+    }
+    (is_gfx1201 || is_gfx1100 || is_gfx1151)
+        && hidden == 2048
+        && shared_after_combine
+        && natural_shared
+        && !skip_shared
+}
+
 /// Static decode choices resolved while sealing, before the call is published.
 /// This record contains no borrowed call data and no executable instruction
 /// sequence.
@@ -3943,11 +3971,21 @@ pub(super) fn select_decode(
         && params.dtypes.routed_down == rdna_compute::DType::MQ6G256V2;
     // qwen35 qt53 routed-down typed fallback (A3B mq4rs): MQ4G256V2 gate/up and
     // MQ4G128V2 down, F32 recipe, no specialized route. wave32 gfx1201 only
-    // (the kernel is exact-shaped: down_k 512, down_m % 16 == 0).
+    // (the kernel is exact-shaped: down_k 512, down_m % 16 == 0). Under the
+    // BF16 recipe the same flag selects the `_bf16rt` twin (see
+    // `ninepath_mq4g128v2_arch_recipe_ok`; `decode_down_stage` picks the entry).
     let ninepath_mq4g128v2 = ninepath_shape_ok
         && route.is_none()
-        && !params.recipe.bf16_round_trip()
-        && ctx.arch.is_gfx1201()
+        && ninepath_mq4g128v2_arch_recipe_ok(
+            ctx.arch.is_gfx1201(),
+            ctx.arch.is_gfx1100(),
+            ctx.arch.is_gfx1151(),
+            params.recipe.bf16_round_trip(),
+            params.recipe.shared_after_combine(),
+            super::natural_shared_decode(params),
+            params.skip_shared,
+            params.hidden,
+        )
         && params.routed_down_k == 512
         && params.routed_down_m % 16 == 0
         && params.dtypes.routed_gate_up == rdna_compute::DType::MQ4G256V2
@@ -5788,6 +5826,27 @@ pub(super) fn expert_iu4_combine_v2_selected(gpu: &Gpu, plan: &ExpertIu4Plan) ->
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ninepath_mq4g128v2_admission_by_recipe_and_arch() {
+        // (1201, 1100, 1151, bf16, after_combine, natural, skip, hidden)
+        let ok = |a, b, c, bf, ac, nat, skip, h| {
+            ninepath_mq4g128v2_arch_recipe_ok(a, b, c, bf, ac, nat, skip, h)
+        };
+        // F32 recipe (A3B): gfx1201 only, shared flags irrelevant.
+        assert!(ok(true, false, false, false, false, false, false, 2048));
+        assert!(!ok(false, true, false, false, false, false, false, 2048));
+        assert!(!ok(false, false, true, false, false, false, false, 2048));
+        // BF16 recipe (35B): all three wave32 arches, exact geometry only.
+        for (a, b, c) in [(true, false, false), (false, true, false), (false, false, true)] {
+            assert!(ok(a, b, c, true, true, true, false, 2048));
+            assert!(!ok(a, b, c, true, true, true, false, 2560));
+            assert!(!ok(a, b, c, true, false, true, false, 2048));
+            assert!(!ok(a, b, c, true, true, false, false, 2048));
+            assert!(!ok(a, b, c, true, true, true, true, 2048));
+        }
+        assert!(!ok(false, false, false, true, true, true, false, 2048));
+    }
 
     #[test]
     fn cpu_topk_disables_router_shared_fuse() {

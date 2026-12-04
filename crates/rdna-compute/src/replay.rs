@@ -1122,7 +1122,10 @@ fn pointer_effects(kernel: &str) -> Option<Vec<PointerEffect>> {
         // expert_ptrs, topk_indices, topk_weights, act (read); out is RMW.
         return Some(vec![read(0), read(8), read(16), read(24), write(32)]);
     }
-    if kernel == "gemv_mq4g128v2_moe_ninepath_d4" {
+    if matches!(
+        kernel,
+        "gemv_mq4g128v2_moe_ninepath_d4" | "gemv_mq4g128v2_moe_ninepath_d4_bf16rt"
+    ) {
         // expert_ptrs, topk_indices, topk_weights, gate, up, signs1, signs2
         // (read); out is RMW.
         return Some(vec![
@@ -2079,7 +2082,10 @@ fn expected_kernarg_bytes(kernel: &str) -> Option<usize> {
     ) {
         return Some(64);
     }
-    if kernel == "gemv_mq4g128v2_moe_ninepath_d4" {
+    if matches!(
+        kernel,
+        "gemv_mq4g128v2_moe_ninepath_d4" | "gemv_mq4g128v2_moe_ninepath_d4_bf16rt"
+    ) {
         // 8 ptr + down_m,down_k,n_experts = 76 explicit bytes, padded to 16 B.
         return Some(80);
     }

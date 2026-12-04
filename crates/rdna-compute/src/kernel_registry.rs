@@ -5353,6 +5353,11 @@ pub fn entries(arch: &str, extra_flags: &str) -> Result<Vec<KernelEntry>, Regist
             ["gemv_mq4g128v2_moe_ninepath_d4"]
         );
         add!(
+            "gemv_mq4g128v2_moe_ninepath_d4_bf16rt",
+            kernels::GEMV_MQ4G128V2_MOE_NINEPATH_D4_BF16RT_SRC,
+            ["gemv_mq4g128v2_moe_ninepath_d4_bf16rt"]
+        );
+        add!(
             "gemv_mq6g256v2_moe_ninepath_d4",
             kernels::GEMV_MQ6G256V2_MOE_NINEPATH_D4_SRC,
             ["gemv_mq6g256v2_moe_ninepath_d4"]
@@ -12418,6 +12423,21 @@ mod tests {
             "gemv_mq4g256v2_moe_gate_up_k8_indexed_rows",
             "gemv_mq4g128v2_moe_ninepath_d4_rows",
         ];
+        // The Qwen4 35B BF16-recipe twin of the qt53 nine-path routed down.
+        const NINEPATH_BF16RT_ADDED_MODULES: [&str; 1] =
+            ["gemv_mq4g128v2_moe_ninepath_d4_bf16rt"];
+        for module in NINEPATH_BF16RT_ADDED_MODULES {
+            assert!(
+                by_name.contains_key(module),
+                "missing ninepath bf16rt module {module}"
+            );
+            assert!(
+                !expected
+                    .lines()
+                    .any(|l| l.split('\t').next() == Some(module)),
+                "{module} must not be a P0 module"
+            );
+        }
         for module in MQ4RS_DECODE_ADDED_MODULES {
             assert!(
                 by_name.contains_key(module),
@@ -13104,6 +13124,7 @@ mod tests {
                 + HC_ROW_FOLD_ADDED_MODULES.len()
                 + MOE_FRONT_ADDED_MODULES.len()
                 + MQ4RS_DECODE_ADDED_MODULES.len()
+                + NINEPATH_BF16RT_ADDED_MODULES.len()
                 + HD64_FLASH_TILE_ADDED_MODULES.len()
                 + FP8_SPLIT_LSE_ADDED_MODULES.len()
                 + SHARED_LAUNCHER_ADDED_MODULES.len()

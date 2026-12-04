@@ -3138,6 +3138,17 @@ pub const GEMV_MQ4G128V2_MOE_DOWN_TOP10_INDEXED_BATCHED_EXPANDED_SRC: &str =
 pub const GEMV_MQ4G128V2_MOE_NINEPATH_D4_SRC: &str =
     include_str!("../../../kernels/src/gemv_mq4g128v2_moe_ninepath_d4.hip");
 
+/// BF16-recipe twin of [`GEMV_MQ4G128V2_MOE_NINEPATH_D4_SRC`]: the same source
+/// with `HIPFIRE_MQ4G128V2_NINEPATH_BF16RT` defined, which rounds the rotated
+/// activation and every slot's down output to BF16 exactly like the BF16
+/// decode chain's `bf16_round_trip_f32` launches. Export
+/// `gemv_mq4g128v2_moe_ninepath_d4_bf16rt`.
+pub const GEMV_MQ4G128V2_MOE_NINEPATH_D4_BF16RT_SRC: &str = concat!(
+    "#define HIPFIRE_MQ4G128V2_NINEPATH_BF16RT 1\n",
+    "#define HIPFIRE_MQ4G128V2_NINEPATH_KERNEL gemv_mq4g128v2_moe_ninepath_d4_bf16rt\n",
+    include_str!("../../../kernels/src/gemv_mq4g128v2_moe_ninepath_d4.hip")
+);
+
 /// Exact K640/top-10 QT53 indexed down: the original 48-byte ABI, wave32
 /// reduction, flat output and asymmetric scale/zero arithmetic. The generic
 /// entry additionally accepts runtime `k_top` (52 explicit bytes).

@@ -300,6 +300,169 @@ fn mq4g128v2_ninepath_matches_four_kernel_sequence_hw() {
 }
 
 // ---------------------------------------------------------------------------
+// gemv_mq4g128v2_moe_ninepath_d4_bf16rt (BF16-recipe twin, Qwen4 35B decode)
+// ---------------------------------------------------------------------------
+
+/// The twin must equal the BF16 decode chain bit for bit up to (and including)
+/// the routed fold: `silu_mul_f32` -> `rotate_x_mq_128_v2` ->
+/// `bf16_round_trip_f32` (activation) -> expanded down ->
+/// `bf16_round_trip_f32` (slot rows) -> `moe_down_combine_k8_batched`. `out` is
+/// left unrounded: the shared-expert `bf16_scaled_add` that follows rounds the
+/// residual it reads. Any wave32 gfx1100/gfx1151/gfx1201 device.
+#[test]
+#[ignore = "needs a wave32 gfx1100/gfx1151/gfx1201 GPU"]
+fn mq4g128v2_ninepath_bf16rt_matches_bf16_chain_hw() {
+    let mut gpu = Gpu::init().expect("GPU required");
+    if !(gpu.arch_caps.is_gfx1201()
+        || gpu.arch_caps.is_gfx1100()
+        || gpu.arch_caps.is_gfx1151())
+    {
+        eprintln!("SKIP — requires gfx1100/gfx1151/gfx1201.");
+        return;
+    }
+    let mut keep: Vec<GpuTensor> = Vec::new();
+    let mut ptrs: Vec<u64> = Vec::new();
+    for e in 0..N_EXP {
+        let blob = synth_qt53_expert(0x5133_0000 + e as u64, e % 2 == 0);
+        let t = upload_u8(&mut gpu, &blob);
+        ptrs.push(t.buf.as_ptr() as u64);
+        keep.push(t);
+    }
+    let expert_ptrs = upload_u64(&mut gpu, &ptrs);
+
+    let mut total_mismatch = 0usize;
+    let mut differs_from_f32_twin = 0usize;
+    for trial in 0..7u64 {
+        let mut rng = Lcg(0xB16B_4400 ^ trial.wrapping_mul(0x9E37_79B9));
+        let mag = [0.5f32, 1.0, 2.0, 4.0, 8.0, 3.0, 6.0][trial as usize];
+        let mut gate: Vec<f32> = (0..K_TOP * MI).map(|_| rng.f32_signed() * mag).collect();
+        let mut up: Vec<f32> = (0..K_TOP * MI).map(|_| rng.f32_signed() * mag).collect();
+        if trial == 6 {
+            for i in (0..K_TOP * MI).step_by(7) {
+                gate[i] = 0.0;
+            }
+            for i in (3..K_TOP * MI).step_by(11) {
+                up[i] = 0.0;
+                gate[i] = rng.f32_signed() * 40.0;
+            }
+        }
+        let mut topk: Vec<i32> = Vec::new();
+        while topk.len() < K_TOP {
+            let e = (rng.next_u32() as usize % N_EXP) as i32;
+            if !topk.contains(&e) {
+                topk.push(e);
+            }
+        }
+        if trial == 5 {
+            topk[2] = -1;
+            topk[6] = N_EXP as i32 + 3;
+        }
+        let mut weights: Vec<f32> = (0..K_TOP).map(|_| rng.f32_signed().abs() + 0.01).collect();
+        let wsum: f32 = weights.iter().sum();
+        for w in &mut weights {
+            *w /= wsum;
+        }
+        let resid: Vec<f32> = (0..DOWN_M).map(|_| rng.f32_signed() * 3.0).collect();
+
+        let gate_t = upload_f32(&mut gpu, &gate);
+        let up_t = upload_f32(&mut gpu, &up);
+        let topk_t = upload_i32(&mut gpu, &topk);
+        let w_t = upload_f32(&mut gpu, &weights);
+
+        // Oracle: the BF16 decode chain.
+        let rot_t = upload_f32(&mut gpu, &vec![0.0f32; K_TOP * MI]);
+        let expanded_t = upload_f32(&mut gpu, &vec![0.0f32; K_TOP * DOWN_M]);
+        let out_ref = upload_f32(&mut gpu, &resid);
+        gpu.silu_mul_f32(&gate_t, &up_t, &rot_t).expect("silu_mul");
+        gpu.rotate_x_mq_128_v2(&rot_t, &rot_t, MI, K_TOP)
+            .expect("rotate");
+        gpu.bf16_round_trip_f32(&rot_t).expect("activation round trip");
+        gpu.gemv_mq4g128v2_moe_down_top10_indexed_batched_expanded(
+            &expert_ptrs,
+            &topk_t,
+            &rot_t,
+            &expanded_t,
+            DOWN_M,
+            DOWN_K,
+            1,
+            N_EXP,
+            K_TOP,
+        )
+        .expect("expanded down");
+        gpu.bf16_round_trip_f32(&expanded_t).expect("slot round trip");
+        gpu.moe_down_combine_k8_batched(&expanded_t, &w_t, &out_ref, DOWN_M, K_TOP, 1)
+            .expect("combine");
+
+        // Candidate, with a canary row past `out` to catch overruns.
+        let mut cand = resid.clone();
+        cand.extend(std::iter::repeat(f32::from_bits(0x7FC0_DEAD)).take(64));
+        let out_new = upload_f32(&mut gpu, &cand);
+        gpu.gemv_mq4g128v2_moe_ninepath_d4_bf16rt(
+            &expert_ptrs,
+            &topk_t,
+            &w_t,
+            &gate_t,
+            &up_t,
+            &out_new,
+            DOWN_M,
+            DOWN_K,
+            N_EXP,
+        )
+        .expect("ninepath bf16rt");
+        // Non-vacuity: the F32 base kernel must differ (the rounds matter).
+        let out_f32 = upload_f32(&mut gpu, &resid);
+        gpu.gemv_mq4g128v2_moe_ninepath_d4(
+            &expert_ptrs,
+            &topk_t,
+            &w_t,
+            &gate_t,
+            &up_t,
+            &out_f32,
+            DOWN_M,
+            DOWN_K,
+            N_EXP,
+        )
+        .expect("ninepath f32");
+        gpu.hip.device_synchronize().expect("sync");
+
+        let want = download_f32(&gpu, &out_ref, DOWN_M);
+        let got_all = download_f32(&gpu, &out_new, DOWN_M + 64);
+        let f32_twin = download_f32(&gpu, &out_f32, DOWN_M);
+        let canary_ok = got_all[DOWN_M..].iter().all(|v| v.to_bits() == 0x7FC0_DEAD);
+        let cmp = compare(&got_all[..DOWN_M], &want);
+        let moved = want
+            .iter()
+            .zip(&resid)
+            .filter(|(a, b)| a.to_bits() != b.to_bits())
+            .count();
+        let differs = want
+            .iter()
+            .zip(&f32_twin)
+            .filter(|(a, b)| a.to_bits() != b.to_bits())
+            .count();
+        eprintln!(
+            "bf16rt trial {trial}: mismatches={}/{DOWN_M} max_abs={:e} first={:x?} canary_ok={canary_ok} residual_moved={moved} differs_from_f32_twin={differs}",
+            cmp.mismatches, cmp.max_abs, cmp.first
+        );
+        assert!(canary_ok, "trial {trial}: bf16rt wrote past out[down_m]");
+        assert!(
+            moved > DOWN_M / 2,
+            "trial {trial}: oracle did not move the residual"
+        );
+        differs_from_f32_twin += differs;
+        total_mismatch += cmp.mismatches;
+    }
+    assert!(
+        differs_from_f32_twin > 0,
+        "the BF16 rounds never changed a bit: the oracle cannot tell the twins apart"
+    );
+    assert_eq!(
+        total_mismatch, 0,
+        "gemv_mq4g128v2_moe_ninepath_d4_bf16rt is not byte-exact with the BF16 decode chain"
+    );
+}
+
+// ---------------------------------------------------------------------------
 // gemv_mq4g256v2_residual_sigmoid_scaled_k512 (two-row vs one-row)
 // ---------------------------------------------------------------------------
 
