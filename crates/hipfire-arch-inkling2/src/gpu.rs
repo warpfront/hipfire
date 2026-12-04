@@ -179,9 +179,10 @@ pub const VRAM_SLACK_BYTES: u64 = 128 << 20;
 
 /// Quant type -> GPU dtype. cohere2moe's table plus `44 => MQ4G256V2` (every
 /// dense tensor in `inkling2-mini-mq4.hfq`), `47 => MQ6G256V2` (the MQ6 rung),
-/// `48 => MQ5G256V2` (the MQ5 rung) and `49 => MQ3G256V2` (symmetric qt49: admitted for
-/// the routed-expert gate_up of the typed layout only, [`wt_from_raw`] refuses it
-/// by tensor name anywhere else).
+/// `48 => MQ5G256V2` (the MQ5 rung) and `49 => MQ3G256V2` (symmetric qt49:
+/// the routed-expert gate_up of a units-based load, or gate_up/down/unembed
+/// of a full qt49 body — [`wt_from_raw`] refuses it by tensor name and body
+/// width anywhere else).
 fn dtype_for_quant_type(qt: u8) -> Result<DType, String> {
     match qt {
         1 => Ok(DType::F16),
@@ -281,8 +282,12 @@ fn repack_qt49_tensors(wires: &[&[u8]], out: &mut Vec<u8>) -> Result<(), String>
 }
 
 /// Validate + upload one packed tensor. Returns the weight and the exact GPU
-/// bytes (the accounting source of truth, not allocator rounding). A qt49 tensor is uploaded in the
-/// GPU layout (`moe_grouped_qt49_a8::repack_planes` of the wire bytes, same length).
+/// bytes (the accounting source of truth, not allocator rounding). A qt49 tensor uploads
+/// the caller-repacked GPU layout ([`repack_qt49_tensors`], for the expert tables the grouped
+/// core reads); without pre-repacked planes the wire bytes upload as is (the unembed LM head).
+/// `body_qt` is the certified body width: on a full qt49 body the census
+/// already pins every qt49 tensor, so the name gate below opens; anywhere
+/// else qt49 stays admitted for routed-expert gate_up tensors only.
 fn wt_from_raw(
     gpu: &mut Gpu,
     name: &str,
@@ -290,12 +295,16 @@ fn wt_from_raw(
     data: &[u8],
     m: usize,
     k: usize,
+    body_qt: u8,
 ) -> Result<(WeightTensor, u64), String> {
-    wt_from_raw_in(gpu, name, qt, data, None, m, k)
+    wt_from_raw_in(gpu, name, qt, data, None, m, k, body_qt)
 }
 
 /// [`wt_from_raw`] with the qt49 GPU-layout bytes already repacked by the caller (`qt49_planes`, same length as
-/// `data`: a slice of [`repack_qt49_tensors`]); `None` repacks `data` here. Ignored for every other wire type.
+/// `data`: a slice of [`repack_qt49_tensors`]). Every other wire type uploads
+/// `data` as is; a qt49 tensor WITHOUT pre-repacked planes is refused — only
+/// expert tables run the repacked-layout grouped core, every other qt49
+/// consumer (the unembed LM head) reads the wire bytes.
 fn wt_from_raw_in(
     gpu: &mut Gpu,
     name: &str,
@@ -304,11 +313,15 @@ fn wt_from_raw_in(
     qt49_planes: Option<&[u8]>,
     m: usize,
     k: usize,
+    body_qt: u8,
 ) -> Result<(WeightTensor, u64), String> {
     let dtype = dtype_for_quant_type(qt)?;
-    if dtype == DType::MQ3G256V2 && crate::weights::routed_gate_up_unit(name).is_none() {
+    if dtype == DType::MQ3G256V2
+        && body_qt != 49
+        && crate::weights::routed_gate_up_unit(name).is_none()
+    {
         return Err(format!(
-            "inkling2: {name} is qt49; qt49 is admitted only for routed-expert gate_up tensors"
+            "inkling2: {name} is qt49; qt49 is admitted only for routed-expert gate_up tensors (or anywhere on a full qt49 body)"
         ));
     }
     let row_stride = encoded_row_bytes(dtype, k)?;
@@ -321,7 +334,6 @@ fn wt_from_raw_in(
             data.len()
         ));
     }
-    let repacked: Vec<u8>;
     let device_bytes: &[u8] = match (dtype, qt49_planes) {
         (DType::MQ3G256V2, Some(p)) if p.len() == data.len() => p,
         (DType::MQ3G256V2, Some(p)) => {
@@ -331,12 +343,10 @@ fn wt_from_raw_in(
                 data.len()
             ))
         }
-        (DType::MQ3G256V2, None) => {
-            let mut v = vec![0u8; data.len()];
-            rdna_compute::moe_grouped_qt49_a8::repack_planes(data, &mut v);
-            repacked = v;
-            &repacked
-        }
+        // No silent repack: a qt49 tensor without caller-repacked planes is a
+        // wire-layout consumer (today only the unembed LM head). Repacking it
+        // would feed the wire readers repacked bytes.
+        (DType::MQ3G256V2, None) => data,
         _ => data,
     };
     let buf = gpu
@@ -1182,17 +1192,18 @@ impl XtsRouteCapability {
             ),
             None => "scalar prefill + decode (no blocked prefill on this device)".to_string(),
         };
-        // A qt48/qt49/qt47 body always executes F16 experts and says so;
-        // dense follows `dense_qt` (A8 where dense is qt44).
+        // A qt48/qt49/qt47 body executes F16 experts by default and says so;
+        // dense follows `dense_qt` (A8 where dense is qt44). The fast grouped
+        // core is admitted under its opt-in (it binds at runtime), not deferred.
         let rung = if self.body_qt == 48 || self.body_qt == 49 || self.body_qt == 47 {
             if self.dense_qt == 44 {
                 format!(
-                    "body qt{} (F16-control experts + dense-qt44, fast grouped core deferred); ",
+                    "body qt{} (F16-control experts + dense-qt44, fast grouped core opt-in); ",
                     self.body_qt
                 )
             } else {
                 format!(
-                    "body qt{} (F16-control slow rung, fast grouped core deferred); ",
+                    "body qt{} (F16-control slow rung, fast grouped core opt-in); ",
                     self.body_qt
                 )
             }
@@ -2583,12 +2594,14 @@ fn upload_pointer_table(gpu: &Gpu, data: &[u8]) -> Result<GpuTensor, String> {
 }
 
 /// Upload one XTS layer's routed experts directly (gate_up `[2*inter, e]` qt44, qt47 on an MQ6
-/// body, qt48 on an MQ5 body, or qt49 for a listed [`crate::config::Qt49Units`] layer, uploaded in the GPU layout
-/// `repack_planes(wire)` while the certified wire bytes stay untouched; down `[e, phys]` rides the
-/// body width (qt44, qt47 on an MQ6 body, qt48 on an MQ5 body), row stride 680 B, NO repack)
+/// body, qt48 on an MQ5 body, qt49 on the D6 body or for a listed [`crate::config::Qt49Units`] layer,
+/// uploaded in the GPU layout `repack_planes(wire)` while the certified wire bytes stay untouched;
+/// down `[e, phys]` rides the body width (qt44, qt47/48/49 on a lifted body; qt49 down is repacked
+/// like gate_up, other widths upload wire-direct, row stride 680 B)
 /// plus the per-expert F32 AWQ vectors and the four device pointer tables, all held by `tx`.
 /// All 128 experts of the layer's gate_up share one wire quant type (the certifier checked it;
 /// re-checked here per tensor). Returns the `(gate_up, down)` weight slots and the table slots.
+#[allow(clippy::too_many_arguments)]
 fn xts_upload_layer(
     tx: &mut LoadTx,
     weights: &Inkling2Weights,
@@ -2597,30 +2610,38 @@ fn xts_upload_layer(
     bytes: &mut u64,
     tensors: &mut usize,
     qt49_planes: &mut Vec<u8>,
+    qt49_dn_planes: &mut Vec<u8>,
 ) -> Result<(Vec<(usize, usize)>, XtsTableSlots), String> {
     let e = cfg.n_embd;
     let (_, phys) = crate::weights::xts_down_dims(cfg);
     let n = cfg.n_experts;
     let p = format!("model.llm.layers.{il}.");
     // Expert wire widths ride the certified body: qt47 on an MQ6 body, qt48
-    // on an MQ5 body, qt49 gate_up on a listed units layer, qt44 otherwise.
+    // on an MQ5 body, qt49 on the D6 body, qt49 gate_up on a listed units
+    // layer, qt44 otherwise.
     let body_qt = weights.xts.as_ref().map(|c| c.body_qt).unwrap_or(44);
-    let gu_qt: u8 = if body_qt == 47 || body_qt == 48 {
+    let gu_qt: u8 = if body_qt == 47 || body_qt == 48 || body_qt == 49 {
         body_qt
     } else if cfg.qt49.gate_up_is_qt49(il) {
         49
     } else {
         44
     };
-    let dn_qt: u8 = if body_qt == 47 || body_qt == 48 { body_qt } else { 44 };
+    let dn_qt: u8 = if body_qt == 47 || body_qt == 48 || body_qt == 49 {
+        body_qt
+    } else {
+        44
+    };
     let gu_dtype = dtype_for_quant_type(gu_qt)?;
     let mut slots = Vec::with_capacity(n);
     let mut gu_ptrs: Vec<u8> = Vec::with_capacity(8 * n);
     let mut dn_ptrs: Vec<u8> = Vec::with_capacity(8 * n);
-    // qt49: the layer's 128 gate_up tensors in the GPU layout (`repack_planes` of the wire bytes, repacked across
-    // threads into `qt49_planes`, one buffer the caller reuses across layers); the certified wire bytes in
-    // `weights` are never touched.
+    // qt49: the layer's 128 gate_up tensors (and, on a full qt49 body, the 128
+    // down tensors) in the GPU layout (`repack_planes` of the wire bytes, repacked across
+    // threads into `qt49_planes` / `qt49_dn_planes`, one buffer each the caller reuses across layers);
+    // the certified wire bytes in `weights` are never touched.
     let mut qt49_per = 0usize;
+    let mut qt49_dn_per = 0usize;
     if gu_dtype == DType::MQ3G256V2 {
         let mut wires: Vec<&[u8]> = Vec::with_capacity(n);
         for ex in 0..n {
@@ -2628,6 +2649,15 @@ fn xts_upload_layer(
         }
         repack_qt49_tensors(&wires, qt49_planes)?;
         qt49_per = wires.first().map_or(0, |w| w.len());
+    }
+    let dn_dtype = dtype_for_quant_type(dn_qt)?;
+    if dn_dtype == DType::MQ3G256V2 {
+        let mut wires: Vec<&[u8]> = Vec::with_capacity(n);
+        for ex in 0..n {
+            wires.push(&raw(weights, &format!("{p}mlp.experts.{ex}.down_proj.weight"))?.data);
+        }
+        repack_qt49_tensors(&wires, qt49_dn_planes)?;
+        qt49_dn_per = wires.first().map_or(0, |w| w.len());
     }
     let mut gu_awq: Vec<f32> = Vec::with_capacity(n * e);
     let mut dn_awq: Vec<f32> = Vec::with_capacity(n * phys);
@@ -2648,14 +2678,25 @@ fn xts_upload_layer(
         let g = unsafe { &mut *tx.gpu };
         let planes = (gu_dtype == DType::MQ3G256V2)
             .then(|| &qt49_planes[ex * qt49_per..(ex + 1) * qt49_per]);
-        let (gate_up, gb) = wt_from_raw_in(g, &gname, gu_qt, &gt.data, planes, 2 * cfg.inter, e)?;
+        let (gate_up, gb) = wt_from_raw_in(
+            g,
+            &gname,
+            gu_qt,
+            &gt.data,
+            planes,
+            2 * cfg.inter,
+            e,
+            body_qt,
+        )?;
         *bytes += gb;
         *tensors += 1;
         gu_ptrs.extend_from_slice(&(gate_up.buf.buf.as_ptr() as u64).to_ne_bytes());
         let gs = tx.hold_weight(gate_up);
         let dt = raw(weights, &dname)?;
         let g = unsafe { &mut *tx.gpu };
-        let (down, db) = wt_from_raw(g, &dname, dn_qt, &dt.data, e, phys)?;
+        let dn_planes = (dn_dtype == DType::MQ3G256V2)
+            .then(|| &qt49_dn_planes[ex * qt49_dn_per..(ex + 1) * qt49_dn_per]);
+        let (down, db) = wt_from_raw_in(g, &dname, dn_qt, &dt.data, dn_planes, e, phys, body_qt)?;
         *bytes += db;
         *tensors += 1;
         dn_ptrs.extend_from_slice(&(down.buf.buf.as_ptr() as u64).to_ne_bytes());
@@ -2817,7 +2858,8 @@ pub fn upload(
             k: usize,
         ) -> Result<WeightTensor, String> {
             let t = raw(weights, name)?;
-            let (w, bytes) = wt_from_raw(gpu, name, t.info.quant_type, &t.data, m, k)?;
+            let body_qt = weights.xts.as_ref().map(|c| c.body_qt).unwrap_or(44);
+            let (w, bytes) = wt_from_raw(gpu, name, t.info.quant_type, &t.data, m, k, body_qt)?;
             self.bytes += bytes;
             self.tensors += 1;
             Ok(w)
@@ -2882,8 +2924,9 @@ pub fn upload(
     // NOTE: each `let g = ...` shadows the previous borrow, which ends at
     // the `up_*` call that consumes it.
     let mut layer_slots = Vec::with_capacity(cfg.n_phys);
-    // host buffer of one layer's qt49 gate_up tensors in the GPU layout, reused across layers
+    // host buffer of one layer's qt49 gate_up / down tensors in the GPU layout, reused across layers
     let mut qt49_planes: Vec<u8> = Vec::new();
+    let mut qt49_dn_planes: Vec<u8> = Vec::new();
     let xts = cfg.mq4_layout.is_xts();
     if xts && weights.xts.is_none() {
         return Err(
@@ -2893,10 +2936,20 @@ pub fn upload(
     }
     // qt49 gate_up has exactly one executing route (grouped W3A8 in the blocked body, prefill and
     // one-row decode); refuse the load before any upload when this device/flag set cannot run it.
+    // On a units-based load the capability pins experts to A8, so the route
+    // check below applies as written; on a full qt49 body the capability pins
+    // experts to F16 (the grouped opt-in re-routes at execution), so only the
+    // blocked-body prerequisite is checked here.
     if let Some(cert) = weights.xts.as_ref() {
         if cert.layers.iter().any(|l| l.gate_up_qt == 49) {
             let caps = xts_route_capability(cert, cfg, &*gpu);
-            qt49_routes_admitted(&caps)?;
+            if cert.body_qt == 49 {
+                if caps.prefill.is_none() {
+                    return Err("inkling2: qt49 experts need the blocked body (prefill and one-row decode), but this device/load has no blocked prefill (the scalar loop's expanded expert stage has no qt49 kernel)".into());
+                }
+            } else {
+                qt49_routes_admitted(&caps)?;
+            }
         }
     }
     // Certified (`weights.xts`): every qt44 attention / expert / unembed header
@@ -3132,6 +3185,7 @@ pub fn upload(
                 &mut acc.bytes,
                 &mut acc.tensors,
                 &mut qt49_planes,
+                &mut qt49_dn_planes,
             )?;
             experts.extend(slots);
             Some(tables)
@@ -3146,8 +3200,15 @@ pub fn upload(
                 return Err(format!("inkling2: {gname} shape {gshape:?}"));
             }
             let g = unsafe { &mut *tx.gpu };
-            let (gate_up, gb) =
-                wt_from_raw(g, &gname, gt.info.quant_type, &gt.data, 2 * cfg.inter, e)?;
+            let (gate_up, gb) = wt_from_raw(
+                g,
+                &gname,
+                gt.info.quant_type,
+                &gt.data,
+                2 * cfg.inter,
+                e,
+                44,
+            )?;
             acc.bytes += gb;
             acc.tensors += 1;
             let gs = tx.hold_weight(gate_up);
@@ -4493,7 +4554,7 @@ mod xts_gpu_tests {
         )
         .load_line();
         assert!(
-            slow49.contains("body qt49 (F16-control slow rung, fast grouped core deferred)"),
+            slow49.contains("body qt49 (F16-control slow rung, fast grouped core opt-in)"),
             "{slow49}"
         );
         // The qt47 slow rung names the same deferral at its own width.
@@ -4505,7 +4566,7 @@ mod xts_gpu_tests {
         )
         .load_line();
         assert!(
-            slow47.contains("body qt47 (F16-control slow rung, fast grouped core deferred)"),
+            slow47.contains("body qt47 (F16-control slow rung, fast grouped core opt-in)"),
             "{slow47}"
         );
         assert!(
@@ -4791,7 +4852,7 @@ mod xts_gpu_tests {
         let mut tx = LoadTx::new(&mut gpu);
         let (mut bytes, mut nt) = (0u64, 0usize);
         let (slots, tabs) =
-            xts_upload_layer(&mut tx, &w, &cfg, 0, &mut bytes, &mut nt, &mut Vec::new())
+            xts_upload_layer(&mut tx, &w, &cfg, 0, &mut bytes, &mut nt, &mut Vec::new(), &mut Vec::new())
                 .expect("xts upload");
         let mut weights_held = Vec::new();
         for (g, d) in slots {
@@ -4915,7 +4976,7 @@ mod xts_gpu_tests {
         {
             let mut tx = LoadTx::new(&mut gpu);
             let (mut bytes, mut nt) = (0u64, 0usize);
-            let err = xts_upload_layer(&mut tx, &w, &cfg, 0, &mut bytes, &mut nt, &mut Vec::new())
+            let err = xts_upload_layer(&mut tx, &w, &cfg, 0, &mut bytes, &mut nt, &mut Vec::new(), &mut Vec::new())
                 .err()
                 .expect("must fail");
             assert!(
@@ -4974,7 +5035,7 @@ mod xts_gpu_tests {
         // Dense qt44 + sidecar.
         let mut tx = LoadTx::new(&mut gpu);
         let t = raw(&w, name).unwrap();
-        let (wt, _) = wt_from_raw(&mut gpu, name, 44, &t.data, m, k).unwrap();
+        let (wt, _) = wt_from_raw(&mut gpu, name, 44, &t.data, m, k, 44).unwrap();
         let slot = tx.hold_weight(wt);
         let (mut b, mut n) = (0u64, 0usize);
         xts_attach_awq(&mut tx, &w, slot, name, k, &mut b, &mut n).unwrap();
@@ -5016,7 +5077,7 @@ mod xts_gpu_tests {
         // F16 router [128, 2304] through the F16 GEMV dispatch.
         let rvals: Vec<f32> = (0..128 * k).map(|_| rnd() * 0.5).collect();
         let rbytes = f16_vec(&rvals);
-        let (router, _) = wt_from_raw(&mut gpu, "router", 1, &rbytes, 128, k).unwrap();
+        let (router, _) = wt_from_raw(&mut gpu, "router", 1, &rbytes, 128, k, 44).unwrap();
         assert_eq!(router.gpu_dtype, DType::F16);
         let ry = gpu.alloc_tensor(&[128], DType::F32).unwrap();
         weight_gemv(&mut gpu, &router, &xt, &ry).unwrap();

@@ -3703,10 +3703,19 @@ fn experts_rows(
         .xts
         .as_ref()
         .ok_or("inkling2 prefill: layer without the typed-XTS tables")?;
-    // qt49 (`MQ3G256V2`) gate_up runs the grouped W3A8 core only: the expanded indexed chain of the
-    // row-exact mode and the grouped A4 / FP8 / F16 tiers have no qt49 kernel and are not product
-    // routes for a 3-bit-GU artifact (the load refuses them: `gpu::qt49_routes_admitted`).
+    // qt49 (`MQ3G256V2`) gate_up on a units-based load runs the grouped W3A8 core only: the expanded
+    // indexed chain of the row-exact mode and the grouped A4 / FP8 / F16 tiers have no qt49 kernel
+    // and are not product routes for a 3-bit-GU artifact (the load refuses them:
+    // `gpu::qt49_routes_admitted`). A full qt49 body instead resolves F16 experts in its
+    // capability (the grouped opt-in re-routes at execution, guarded below by
+    // `qt49_grouped`), so this gate does not apply to it: the slow per-slot
+    // path and the grouped core both read qt49 natively.
+    let full_qt49_body =
+        c.gw.xts_routes
+            .as_ref()
+            .is_some_and(|cap| cap.body_qt == 49);
     if xl.gu_dtype == DType::MQ3G256V2
+        && !full_qt49_body
         && !(c.mode.grouped && c.routes.experts == PrefillActTier::A8)
     {
         return Err(format!(
