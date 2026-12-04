@@ -597,6 +597,9 @@ pub struct ReserveCensus {
     pub f16_shadows: u64,
     /// The shared-expert INT8 weight shadows ([`shared_i8_shadow_bytes`]).
     pub shared_i8_shadows: u64,
+    /// The Q8_0 decode copies the forward builds after expert placement
+    /// ([`decode_q8_charge_at`], 0 where it builds none).
+    pub decode_q8_copies: u64,
     pub workspace: [(&'static str, u64); WORKSPACE_TERM_COUNT],
     pub qsa_selector: u64,
     pub mtp: u64,
@@ -614,6 +617,7 @@ impl ReserveCensus {
             ("forward", self.forward),
             ("F16 weight shadows", self.f16_shadows),
             ("INT8 shared-expert shadows", self.shared_i8_shadows),
+            ("Q8 decode copies", self.decode_q8_copies),
             ("QSA selector", self.qsa_selector),
             ("native MTP", self.mtp),
             ("QSA gather", self.gather),
@@ -1768,6 +1772,95 @@ pub fn shared_i8_charge_at(
 ) -> Result<u64, String> {
     if enabled && route_rows >= rdna_compute::gemm::QWEN4_F16_WMMA_MIN_TOKENS {
         shared_i8_shadow_bytes_at(weights, num_layers, local_width)
+    } else {
+        Ok(0)
+    }
+}
+
+/// Name suffixes, below a trunk layer's `model.language_model.layers.{i}.` prefix, of the
+/// seven BF16 sources of the Q8_0 decode copies (`Qwen4GpuForward::decode_q8`), in slot
+/// order: attn HC down / up, mlp HC down / up, shared gate / up / down.
+pub(crate) const DECODE_Q8_LAYER_SUFFIXES: [&str; crate::gpu_forward::DECODE_Q8_PER_LAYER] = [
+    "attn_hyper_connection.input_mix_weight_down.weight",
+    "attn_hyper_connection.input_mix_weight_up.weight",
+    "mlp_hyper_connection.input_mix_weight_down.weight",
+    "mlp_hyper_connection.input_mix_weight_up.weight",
+    "mlp.shared_expert.gate_proj.weight",
+    "mlp.shared_expert.up_proj.weight",
+    "mlp.shared_expert.down_proj.weight",
+];
+
+/// Device bytes of one Q8_0 decode copy of an `[m, k]` BF16 matrix: what
+/// `Gpu::quantize_bf16_q8_0` allocates (`m * k / 32 * 34` Q8_0 elements, one byte each).
+/// `None` for a shape it refuses (`k % 32 != 0`) or an overflow.
+pub(crate) fn decode_q8_copy_bytes(m: usize, k: usize) -> Option<u64> {
+    if k % 32 != 0 {
+        return None;
+    }
+    m.checked_mul(k / 32)?
+        .checked_mul(34)?
+        .checked_mul(rdna_compute::DType::Q8_0.size())
+        .and_then(|bytes| u64::try_from(bytes).ok())
+}
+
+/// Device bytes of the Q8_0 decode copies a forward over `weights` builds for trunk layers
+/// `0..num_layers`: [`decode_q8_copy_bytes`] summed over the seven sources of every layer.
+/// All or nothing, as the build is: 0 unless every layer owns all seven resident, non-tied,
+/// rank-2 BF16 sources and every `k % 32 == 0`. `local_width` narrows the shared expert's
+/// intermediate (gate / up rows, down columns) to the widest slice a trunk-shard rank keeps
+/// ([`shared_i8_shadow_layers_at`]); `None` is the manifest's own width.
+pub fn decode_q8_copy_bytes_at(
+    weights: &[WeightEntry],
+    num_layers: usize,
+    local_width: Option<usize>,
+) -> Result<u64, String> {
+    use rdna_compute::DType;
+    let mut total = 0u64;
+    for layer in 0..num_layers {
+        for (slot, suffix) in DECODE_Q8_LAYER_SUFFIXES.iter().enumerate() {
+            let name = format!("model.language_model.layers.{layer}.{suffix}");
+            let Some(entry) = weights.iter().find(|entry| {
+                entry.name == name
+                    && entry.dtype == DType::BF16
+                    && entry.logical_shape.len() == 2
+                    && !entry.residency.is_external()
+                    && !matches!(entry.policy, ShardPolicy::Tied { .. })
+            }) else {
+                return Ok(0);
+            };
+            let (mut m, mut k) = (entry.logical_shape[0], entry.logical_shape[1]);
+            if let Some(width) = local_width {
+                match slot {
+                    4 | 5 => m = m.min(width),
+                    6 => k = k.min(width),
+                    _ => {}
+                }
+            }
+            let Some(bytes) = decode_q8_copy_bytes(m, k) else {
+                return Ok(0);
+            };
+            total = total
+                .checked_add(bytes)
+                .ok_or_else(|| format!("Q8 decode copy bytes of layer {layer} overflow"))?;
+        }
+    }
+    Ok(total)
+}
+
+/// The census charge of the Q8_0 decode copies the forward builds after expert placement:
+/// [`decode_q8_copy_bytes_at`] where [`crate::gpu_forward::qwen4_decode_q8_copies`] holds (the
+/// forward's own rule, over a whole single-scope model, which is what a census describes) for
+/// the Qwen4-35B-A3B profile; 0 otherwise. Flash-Next's gfx1151 copies are the existing
+/// recipe and stay as they were: not charged here.
+pub fn decode_q8_charge_at(
+    profile: &crate::config::Qwen4Profile,
+    caps: &rdna_compute::arch_caps::ArchCaps,
+    weights: &[WeightEntry],
+    num_layers: usize,
+    local_width: Option<usize>,
+) -> Result<u64, String> {
+    if profile.is_moe_35b() && crate::gpu_forward::qwen4_decode_q8_copies(profile, caps, true) {
+        decode_q8_copy_bytes_at(weights, num_layers, local_width)
     } else {
         Ok(0)
     }
@@ -4958,6 +5051,18 @@ fn placement_inputs_charged(
         local.shared_width,
     )
     .map_err(|error| format!("qwen4: {error}"))?;
+    // The Q8_0 decode copies the forward allocates after expert placement
+    // (`Qwen4GpuForward::decode_q8`): the same rule (`qwen4_decode_q8_copies`) the forward
+    // builds them by, so census and allocation cannot disagree. They are ordinary resident
+    // allocations (never donor-hosted), so no `ForwardCharge` variant discounts them.
+    let decode_q8_copies = decode_q8_charge_at(
+        &config.profile,
+        &gpu.arch_caps,
+        weights,
+        config.num_hidden_layers,
+        local.shared_width,
+    )
+    .map_err(|error| format!("qwen4: {error}"))?;
     // A decode-share load that keeps the shadows in the donor tail
     // ([`DecodeShareForward::shadows_borrowed`]) or an EP reserve that hosts them in its
     // donor segments ([`ForwardCharge::EpReserveShadowsInDonors`]) never holds them
@@ -5016,6 +5121,7 @@ fn placement_inputs_charged(
         forward: state.forward,
         f16_shadows,
         shared_i8_shadows,
+        decode_q8_copies,
         workspace,
         // The QSA selector's score/filter scratch at the pooled bound (0
         // unless a route that records into it can run).
@@ -5785,6 +5891,7 @@ mod tests {
             forward,
             f16_shadows,
             shared_i8_shadows: 0,
+            decode_q8_copies: 0,
             workspace,
             qsa_selector,
             mtp: 0,
@@ -5902,6 +6009,7 @@ mod tests {
             forward: state.forward,
             f16_shadows,
             shared_i8_shadows: 0,
+            decode_q8_copies: 0,
             workspace: rdna_compute::scratch::qwen4_prefill_workspace_terms(chunk, &dims).unwrap(),
             qsa_selector: rdna_compute::tensor_ops::qsa_bf16_split_capacity_bytes() as u64,
             mtp: 0,
@@ -7160,6 +7268,7 @@ mod tests {
             forward: state.forward,
             f16_shadows: 0,
             shared_i8_shadows: 0,
+            decode_q8_copies: 0,
             workspace: rdna_compute::scratch::qwen4_prefill_workspace_terms(chunk, &dims).unwrap(),
             qsa_selector: 0,
             mtp: 0,
@@ -7453,6 +7562,111 @@ mod tests {
         assert!(!qwen4_f16_wmma_applies_for(&caps, true, 512, 640, false));
     }
 
+    /// The Q8_0 decode copies of the Qwen4-35B-A3B (40 layers x [2 HC down + 2 HC up +
+    /// shared gate / up / down]) are charged exactly where the forward builds them
+    /// (`qwen4_decode_q8_copies`: gfx1201 and gfx1151, a whole single-scope model) and
+    /// nowhere else: not on gfx1100, not for Flash-Next, not for a band. The expectation is
+    /// written from the checkpoint's geometry (hidden 2048, HC wide 4 x 2048, lowrank 256,
+    /// shared intermediate 512), never from the function under test.
+    #[test]
+    fn decode_q8_census_charges_the_35b_where_the_forward_builds_the_copies() {
+        use crate::config::Qwen4Profile;
+        use crate::gpu_forward::qwen4_decode_q8_copies;
+        use rdna_compute::arch_caps::ArchCaps;
+        use rdna_compute::feature_flags::FeatureFlags;
+        let config = Qwen4Config::from_nested_json(include_str!(
+            "../tests/fixtures/qwen4_35b_a3b_config.json"
+        ))
+        .unwrap();
+        assert_eq!(config.profile, Qwen4Profile::Moe35bA3b);
+        let manifest = crate::weights::Qwen4Manifest::build(&config).unwrap();
+        let layers = config.num_hidden_layers;
+        assert_eq!(layers, 40);
+        // Q8_0: 34 bytes per 32 weights.
+        let q8 = |m: u64, k: u64| m * k / 32 * 34;
+        let per_layer = 4 * q8(256, 8192) + 3 * q8(512, 2048);
+        assert_eq!(per_layer, 12_255_232);
+        let expected = layers as u64 * per_layer;
+        assert_eq!(expected, 490_209_280);
+        let caps =
+            |arch: &str| ArchCaps::new(arch, std::sync::Arc::new(FeatureFlags::for_test(arch)));
+        let charge = |profile: &Qwen4Profile, arch: &str| {
+            decode_q8_charge_at(profile, &caps(arch), &manifest.weights, layers, None).unwrap()
+        };
+        for arch in ["gfx1201", "gfx1151"] {
+            assert_eq!(charge(&Qwen4Profile::Moe35bA3b, arch), expected, "{arch}");
+            assert!(qwen4_decode_q8_copies(
+                &Qwen4Profile::Moe35bA3b,
+                &caps(arch),
+                true
+            ));
+            // A pipeline-parallel band builds none, so the rule is false for it.
+            assert!(!qwen4_decode_q8_copies(
+                &Qwen4Profile::Moe35bA3b,
+                &caps(arch),
+                false
+            ));
+        }
+        for arch in ["gfx1100", "gfx1101", "gfx1200", "gfx942", "gfx1030"] {
+            assert_eq!(charge(&Qwen4Profile::Moe35bA3b, arch), 0, "{arch}");
+            assert!(!qwen4_decode_q8_copies(
+                &Qwen4Profile::Moe35bA3b,
+                &caps(arch),
+                true
+            ));
+        }
+        // Flash-Next keeps its own recipe (gfx1151 only) and is never charged here.
+        for arch in ["gfx1201", "gfx1100", "gfx1151"] {
+            for profile in [
+                Qwen4Profile::FlashNext,
+                Qwen4Profile::FlashNextArOnly,
+                Qwen4Profile::FlashNextStockMtp,
+            ] {
+                assert_eq!(charge(&profile, arch), 0, "{arch} {}", profile.id());
+                assert_eq!(
+                    qwen4_decode_q8_copies(&profile, &caps(arch), true),
+                    arch == "gfx1151",
+                    "{arch} {}",
+                    profile.id()
+                );
+            }
+        }
+        // A manifest missing one source (or one that is not BF16) builds, hence charges, none.
+        let mut dtype_drift = manifest.weights.clone();
+        dtype_drift
+            .iter_mut()
+            .find(|entry| {
+                entry.name == "model.language_model.layers.39.mlp.shared_expert.down_proj.weight"
+            })
+            .unwrap()
+            .dtype = rdna_compute::DType::MQ4G256V2;
+        assert_eq!(
+            decode_q8_charge_at(
+                &Qwen4Profile::Moe35bA3b,
+                &caps("gfx1201"),
+                &dtype_drift,
+                layers,
+                None
+            ),
+            Ok(0)
+        );
+        // An EP trunk-shard rank's shared slice (384 of 512) narrows only the shared
+        // projections: gate / up rows and down columns.
+        assert_eq!(
+            decode_q8_charge_at(
+                &Qwen4Profile::Moe35bA3b,
+                &caps("gfx1201"),
+                &manifest.weights,
+                layers,
+                Some(384),
+            ),
+            Ok(layers as u64 * (4 * q8(256, 8192) + 2 * q8(384, 2048) + q8(2048, 384)))
+        );
+        // The allocation the census mirrors is `Gpu::quantize_bf16_q8_0`'s.
+        assert!(include_str!("../../rdna-compute/src/gemv.rs")
+            .contains("self.alloc_tensor(&[m * k / 32 * 34], DType::Q8_0)?;"));
+    }
+
     /// The shadows are physical owners DUPLICATING the original BF16 weights:
     /// the weights base (`resident_split`'s non-expert bytes) already holds the
     /// originals once; the cold bound adds only the F16 copies, once, in the
@@ -7546,6 +7760,7 @@ mod tests {
                 forward: state.forward,
                 f16_shadows,
                 shared_i8_shadows: 0,
+                decode_q8_copies: 0,
                 workspace: rdna_compute::scratch::qwen4_prefill_workspace_terms(chunk, &dims)
                     .unwrap(),
                 qsa_selector: 0,
@@ -11199,6 +11414,7 @@ mod tests {
                 local.shared_width,
             )
             .unwrap(),
+            decode_q8_copies: 0,
             workspace: rdna_compute::scratch::qwen4_prefill_workspace_terms(chunk, &dims).unwrap(),
             qsa_selector: rdna_compute::tensor_ops::qsa_bf16_split_capacity_bytes() as u64,
             mtp,

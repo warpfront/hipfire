@@ -387,6 +387,18 @@ fn fixture_reserve(
         config.num_hidden_layers,
     )
     .map_err(|x| format!("qwen4: {x}"))?;
+    // The Q8_0 decode copies the forward builds (Qwen4-35B-A3B on gfx1201 / gfx1151).
+    let decode_q8_copies = residency::decode_q8_charge_at(
+        &config.profile,
+        &rdna_compute::arch_caps::ArchCaps::new(
+            fx.arch,
+            std::sync::Arc::new(rdna_compute::feature_flags::FeatureFlags::for_test(fx.arch)),
+        ),
+        fx.weights,
+        config.num_hidden_layers,
+        None,
+    )
+    .map_err(|x| format!("qwen4: {x}"))?;
     let dense_gdn = dense_gdn_applies(fx.arch, gdn, config);
     let routed_experts = !config.ffn.is_dense();
     let routed_i4 = routed_experts
@@ -414,6 +426,7 @@ fn fixture_reserve(
         forward: state.forward,
         f16_shadows,
         shared_i8_shadows,
+        decode_q8_copies,
         workspace,
         qsa_selector: 0,
         mtp: 0,

@@ -9224,4 +9224,38 @@ mod moe_35b_manifest_tests {
         let (config, _) = manifest();
         admit_executable_profile(&config).expect("35B is an executable production profile");
     }
+
+    /// The reserve census charges the Q8_0 decode copies of exactly the tensors the forward
+    /// builds them from (`decode_q8_layer_sources`, slot order included): the same names,
+    /// the same shapes, so the census bytes are the bytes the forward allocates.
+    #[test]
+    fn the_decode_q8_census_is_the_forward_source_set() {
+        use crate::expert_residency::{
+            decode_q8_copy_bytes, decode_q8_copy_bytes_at, DECODE_Q8_LAYER_SUFFIXES,
+        };
+        let (config, manifest) = manifest();
+        let layers = build_layer_refs(&config).expect("35B layer references");
+        assert_eq!(layers.len(), 40);
+        let mut forward = 0u64;
+        for layer in &layers {
+            let sources = crate::gpu_forward::decode_q8_layer_sources(layer)
+                .expect("every 35B trunk layer is MoE");
+            for (slot, source) in sources.iter().enumerate() {
+                assert_eq!(
+                    source.name,
+                    format!(
+                        "model.language_model.layers.{}.{}",
+                        layer.layer, DECODE_Q8_LAYER_SUFFIXES[slot]
+                    )
+                );
+                assert_eq!(source.dtype, DType::BF16, "{}", source.name);
+                forward += decode_q8_copy_bytes(source.shape[0], source.shape[1]).unwrap();
+            }
+        }
+        assert_eq!(forward, 490_209_280);
+        assert_eq!(
+            decode_q8_copy_bytes_at(&manifest.weights, config.num_hidden_layers, None),
+            Ok(forward)
+        );
+    }
 }

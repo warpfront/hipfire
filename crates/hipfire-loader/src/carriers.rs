@@ -18539,6 +18539,7 @@ mod qwen4_preload_plan_tests {
                 forward: 0,
                 f16_shadows: 0,
                 shared_i8_shadows: 0,
+                decode_q8_copies: 0,
                 workspace: std::array::from_fn(|_| ("fixture", 0)),
                 qsa_selector: 0,
                 mtp: 0,
@@ -20850,6 +20851,7 @@ mod qwen4_residency_first_tests {
                 .ok_or("forward bytes overflow")?,
             f16_shadows: 644 * MIB,
             shared_i8_shadows: 0,
+            decode_q8_copies: 0,
             workspace: rdna_compute::scratch::qwen4_prefill_workspace_terms(rows, &dims)
                 .ok_or("workspace bytes overflow")?,
             qsa_selector: 80 * MIB,

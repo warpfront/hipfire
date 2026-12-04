@@ -1,0 +1,4 @@
+### Qwen4-35B-A3B: Q8_0 decode copies of the HC mixers and shared expert
+
+- The Qwen4-35B-A3B builds, on gfx1201 and gfx1151, the same per-layer Q8_0 decode copies Flash-Next builds on gfx1151: the attention and MLP hyper-connection down/up mixers and the shared expert's gate, up and down (seven per layer, 40 layers). Single-token decode and the few-row verify bind the copies (half the bytes of the BF16 sources) through the existing Q8_0 GEMV routes; prefill and wider verify keep the BF16 sources. The rule is one named predicate, `qwen4_decode_q8_copies`; gfx1100, every Flash-Next profile on any other arch, and a pipeline-parallel band are unchanged and build none.
+- The expert-placement reserve census gains a `Q8 decode copies` term charged by the same predicate, so the copies' device bytes are accounted before expert placement instead of landing on the headroom after it (and are reported as `decode_q8_copies` in the measured-resources receipt).

@@ -21,7 +21,7 @@
 //! prefill route, one row included (`program::seal_moe_for_layer`).
 
 use crate::bundle::Qwen4Bundle;
-use crate::config::{LayerType, Qwen4Config, Qwen4FfnConfig};
+use crate::config::{LayerType, Qwen4Config, Qwen4FfnConfig, Qwen4Profile};
 use crate::ep_seal::Qwen4EpRankSeal;
 use crate::expert_ep_units::{
     ep_unit_layer_balance, ep_unit_pin_plane, EpLayerState, EpUnitLayerBalance, EpUnitLayerMap,
@@ -1505,6 +1505,46 @@ pub(crate) fn router_columns(dims: Qwen4ProgramDims) -> usize {
 
 /// Q8_0 decode copies per layer (`Qwen4GpuForward::decode_q8`).
 pub(crate) const DECODE_Q8_PER_LAYER: usize = 7;
+
+/// Whether a forward of `profile` on `caps` builds the per-layer Q8_0 decode
+/// copies ([`Qwen4GpuForward::decode_q8`], [`DECODE_Q8_PER_LAYER`] per trunk
+/// layer). The one rule both the forward's allocation and the reserve census
+/// ([`crate::expert_residency::decode_q8_charge_at`]) read, so they cannot
+/// disagree.
+///
+/// - Flash-Next: gfx1151 only (the packed non-stock recipe additionally gates
+///   the sources at the build site, and a band refuses the copies there).
+/// - Qwen4-35B-A3B: gfx1201 and gfx1151, over a whole single-scope model; a
+///   pipeline-parallel band builds none (it neither errors nor charges).
+///
+/// Every other profile or architecture (gfx1100 included) builds none. The
+/// build site still requires every source to be BF16 with `k % 32 == 0`.
+pub(crate) fn qwen4_decode_q8_copies(
+    profile: &Qwen4Profile,
+    caps: &rdna_compute::arch_caps::ArchCaps,
+    single_scope: bool,
+) -> bool {
+    (profile.is_flash_next() && caps.is_gfx1151())
+        || (profile.is_moe_35b() && single_scope && (caps.is_gfx1201() || caps.is_gfx1151()))
+}
+
+/// The seven BF16 sources of one MoE trunk layer's decode copies, in
+/// `decode_q8` slot order (attn HC down / up, mlp HC down / up, shared gate /
+/// up / down); `None` for a layer without an MoE FFN.
+pub(crate) fn decode_q8_layer_sources(
+    layer: &Qwen4LayerWeights,
+) -> Option<[&TensorRef; DECODE_Q8_PER_LAYER]> {
+    let moe = layer.ffn.moe()?;
+    Some([
+        &layer.attn_hyper.input_mix_down,
+        &layer.attn_hyper.input_mix_up,
+        &layer.mlp_hyper.input_mix_down,
+        &layer.mlp_hyper.input_mix_up,
+        &moe.shared_gate,
+        &moe.shared_up,
+        &moe.shared_down,
+    ])
+}
 
 /// A decode-shaped forward's projection (one token, or the few rows of a
 /// speculative verify, which must match it bitwise): its Q8_0 decode copy
@@ -11506,9 +11546,10 @@ pub struct Qwen4GpuForward {
     pub(crate) ep: Option<Qwen4ForwardEp>,
     /// `DECODE_Q8_PER_LAYER` per layer [HC attn down, attn up, mlp down, mlp
     /// up, shared gate, up, down]: BF16 matrices requantized to Q8_0 for
-    /// single-token forwards (gfx1151). Batch-1 decode streams every weight
-    /// once per token, and these are ~1.7 GB of it; Q8_0 halves that at a
-    /// decode KLD inside the noise band (HC 0.0743 -> 0.0754, shared +0.0007
+    /// single-token forwards ([`qwen4_decode_q8_copies`]: Flash-Next on gfx1151,
+    /// Qwen4-35B-A3B on gfx1201 / gfx1151). Batch-1 decode streams every weight
+    /// once per token, and these are ~1.7 GB of it on Flash-Next; Q8_0 halves that at a
+    /// decode KLD inside the noise band (Flash-Next: HC 0.0743 -> 0.0754, shared +0.0007
     /// over 32 chunks). Prefill keeps the BF16 source for its WMMA routes and
     /// the exact multi-row arms short prompts take.
     pub(crate) decode_q8: Vec<GpuTensor>,
@@ -13859,30 +13900,35 @@ impl Qwen4GpuForward {
                 )?;
             }
             // Stock-FP8 always reads source BF16 for decode and prefill.
-            // Q8 copies remain the gfx1151 packed Flash-Next bandwidth recipe.
+            // Q8 copies are the gfx1151 packed Flash-Next bandwidth recipe and
+            // the Qwen4-35B-A3B decode bandwidth recipe on gfx1201 / gfx1151
+            // ([`qwen4_decode_q8_copies`]; the census reads the same rule).
+            let copies =
+                qwen4_decode_q8_copies(&bundle.config.profile, &gpu.arch_caps, single_scope);
             let mut source_refs = Vec::new();
             if flash_next && !bundle.weights.manifest.identity.recipe.is_stock_fp8() {
                 for layer in &bundle.weights.layer_refs {
-                    let moe = layer
-                        .ffn
-                        .moe()
-                        .ok_or_else(|| invalid("Flash-Next layer without an MoE FFN"))?;
-                    source_refs.extend([
-                        &layer.attn_hyper.input_mix_down,
-                        &layer.attn_hyper.input_mix_up,
-                        &layer.mlp_hyper.input_mix_down,
-                        &layer.mlp_hyper.input_mix_up,
-                        &moe.shared_gate,
-                        &moe.shared_up,
-                        &moe.shared_down,
-                    ]);
+                    source_refs.extend(
+                        decode_q8_layer_sources(layer)
+                            .ok_or_else(|| invalid("Flash-Next layer without an MoE FFN"))?,
+                    );
                 }
+            } else if copies && bundle.config.profile.is_moe_35b() {
+                // All or nothing: the slot index is `layer * DECODE_Q8_PER_LAYER + slot`, so a
+                // layer without an MoE FFN builds no copies at all.
+                let layers = bundle
+                    .weights
+                    .layer_refs
+                    .iter()
+                    .map(decode_q8_layer_sources)
+                    .collect::<Option<Vec<_>>>();
+                source_refs.extend(layers.into_iter().flatten().flatten());
             }
             let sources = source_refs
                 .into_iter()
                 .map(|reference| dense_ref(&bundle.weights, reference))
                 .collect::<Result<Vec<_>, _>>()?;
-            if gpu.arch_caps.is_gfx1151()
+            if copies
                 && sources
                     .iter()
                     .all(|weight| weight.dtype == DType::BF16 && weight.k % 32 == 0)

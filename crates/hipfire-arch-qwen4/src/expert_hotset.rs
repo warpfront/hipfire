@@ -1872,6 +1872,7 @@ mod tests {
             forward: 8603 * mib,
             f16_shadows: 1238 * mib,
             shared_i8_shadows: 0,
+            decode_q8_copies: 0,
             workspace,
             qsa_selector: 80 * mib,
             mtp: 0,
