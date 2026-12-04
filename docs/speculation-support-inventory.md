@@ -194,7 +194,7 @@ through MTP. Penalties are applied to every verify row.
 - **qwen4 / Flash-Next (arch 16):** `Qwen4Carrier` builds a native MTP speculator
   (`hipfire_arch_qwen4::mtp_spec::build_qwen4_mtp_speculator`) when
   `qwen4_native_mtp` admits it (default on because Qwen4 declares a measured AR floor, `MTP_MEASURED_AR_FLOOR = true`, unchanged; off for a retained-Redline MQ4R-SKU load; `--spec mtp`
-  forced on is refused on that load and on a profile with no MTP head). K via `mtp_k`
+  forced on is refused on that load and on a profile with no MTP head). Qwen4-35B-A3B (the same carrier, its own one-layer head in the checkpoint) refines the declaration per profile and GPU (`Qwen4Profile::mtp_measured_ar_floor`): `auto` arms its head on gfx1201 only, the GPU its A/B was measured on (head on 102-106 tok/s against 65-70 tok/s off), and keeps AR elsewhere; `on` attaches it on any GPU. Its greedy output with the head on is not bitwise the AR stream (the generic E256/top-8 routed-expert verify route has no row-exact twin). K via `mtp_k`
   (`auto` = `min(row-exact verify rows, CPU-owned-expert window) − 1`: 7 with no CPU-owned experts, 3 on a CPU-placed load). Sampled requests use speculative rejection sampling. MTP+ngram-mod takeover windows are a separate switch
   (`speculation.mtp_ngram`).
 - **deepseek4:** `Deepseek4MtpDrafter` reports `requires_greedy() == true`.

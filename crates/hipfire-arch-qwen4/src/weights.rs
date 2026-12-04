@@ -9032,6 +9032,59 @@ mod moe_35b_manifest_tests {
     }
 
     #[test]
+    fn the_native_mtp_head_binds_with_flash_next_names_over_the_generic_e256_top8_moe() {
+        let (config, manifest) = manifest();
+        // The checkpoint ships the head: 31 `mtp.*` tensors, the profile declares it, and
+        // the manifest carries the fused routed experts at the checkpoint's own geometry.
+        let in_checkpoint = SOURCE_HEADERS_35B
+            .lines()
+            .filter(|line| line.starts_with("mtp."))
+            .count();
+        assert_eq!(in_checkpoint, 31);
+        assert!(config.mtp.is_some() && config.mtp_num_hidden_layers == 1);
+        let gate_up = manifest
+            .entry("mtp.layers.0.mlp.experts.gate_up_proj", None)
+            .expect("mtp gate_up");
+        assert_eq!(gate_up.logical_shape, vec![256, 1024, 2048]);
+        assert_eq!(gate_up.dtype, ROUTED_GATE_UP_DTYPE);
+        // The head binds by the same names and layout as Flash-Next's: the one
+        // `build_mtp_refs` serves both, with the routed MoE at this checkpoint's
+        // 256-expert top-8 shape (no pinned width).
+        let head_names = |config: &Qwen4Config| -> Vec<String> {
+            let head = build_mtp_refs(config).expect("head refs");
+            let Qwen4FfnWeights::Moe(moe) = &head.ffn else {
+                panic!("the head's FFN is the MoE");
+            };
+            [
+                &head.fc_embedding,
+                &head.fc_hidden,
+                &head.pre_fc_norm_embedding,
+                &head.pre_fc_norm_hidden,
+                &moe.experts_gate_up,
+                &moe.experts_down,
+                &moe.gate,
+                &moe.shared_gate,
+                &moe.shared_up,
+                &moe.shared_down,
+                &moe.shared_gate_scalar,
+            ]
+            .iter()
+            .map(|tensor| tensor.name.clone())
+            .collect()
+        };
+        assert_eq!(
+            head_names(&config),
+            head_names(&crate::config::compact_test_config())
+        );
+        let head = build_mtp_refs(&config).expect("head refs");
+        let Qwen4FfnWeights::Moe(moe) = &head.ffn else {
+            panic!("the head's FFN is the MoE");
+        };
+        assert_eq!(moe.experts_gate_up.shape, vec![256, 1024, 2048]);
+        assert_eq!(moe.experts_down.shape, vec![256, 2048, 512]);
+    }
+
+    #[test]
     fn ple_shards_declare_the_checkpoint_row_geometry() {
         let (config, manifest) = manifest();
         let ple = config.ple.as_ref().unwrap();

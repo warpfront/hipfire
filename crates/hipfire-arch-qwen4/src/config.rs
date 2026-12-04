@@ -47,6 +47,12 @@ pub const MOE_TEXT_MODEL_TYPE: &str = "qwen4_moe_text";
 pub const MOE_ARCHITECTURE_NAME: &str = "Qwen4MoeForConditionalGeneration";
 /// Stable profile id of the Qwen4-35B-A3B checkpoint ([`Qwen4Profile::Moe35bA3b`]).
 pub const QWEN4_35B_A3B_PROFILE_ID: &str = "qwen4-35b-a3b";
+/// The one GPU architecture the Qwen4-35B-A3B native MTP head's measured AR floor
+/// ([`Qwen4Profile::mtp_measured_ar_floor`]) was measured on: greedy decode with the head
+/// on against the same load with it off on gfx1201, over the serve battery and the
+/// coding chain, both ahead of plain AR.  Another architecture declares no floor for the
+/// model until the same A/B is measured there.
+pub const QWEN4_35B_MTP_FLOOR_ARCH: &str = "gfx1201";
 /// Top-level JSON key of the explicit developer-profile marker.
 pub const PROFILE_KEY: &str = "hipfire_profile";
 /// Spelling current Transformers normalizes `full_attention` to.  It is an
@@ -300,6 +306,24 @@ impl Qwen4Profile {
     /// The Qwen4-35B-A3B profile ([`Self::Moe35bA3b`]).
     pub const fn is_moe_35b(&self) -> bool {
         matches!(self, Self::Moe35bA3b)
+    }
+
+    /// Whether this profile declares a measured autoregressive floor for native MTP on
+    /// `gpu_arch`: the per-model refinement of the producer-wide
+    /// [`crate::MTP_MEASURED_AR_FLOOR`] that `speculation.mtp = auto` consults once the
+    /// profile is known (`hipfire_config::mtp_mode_admits`).  Flash-Next and the
+    /// developer profiles keep the producer declaration on every GPU.  The
+    /// Qwen4-35B-A3B declaration is its own measurement and covers only the GPU it was
+    /// measured on ([`QWEN4_35B_MTP_FLOOR_ARCH`]); every other GPU keeps `auto` on plain
+    /// AR for it until measured there (an explicit `on` still attaches the head).
+    pub fn mtp_measured_ar_floor(&self, gpu_arch: &str) -> bool {
+        match self {
+            Self::Moe35bA3b => gpu_arch == QWEN4_35B_MTP_FLOOR_ARCH,
+            Self::FlashNext
+            | Self::FlashNextArOnly
+            | Self::FlashNextStockMtp
+            | Self::Synthetic(_) => crate::MTP_MEASURED_AR_FLOOR,
+        }
     }
 
     /// A pinned production profile: any non-synthetic profile, Flash-Next or

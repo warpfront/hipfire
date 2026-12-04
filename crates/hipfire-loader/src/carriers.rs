@@ -5567,6 +5567,7 @@ pub fn qwen4_preload_resource_plan(
                     shared.spec.mtp,
                     config.mtp.is_some(),
                     config.profile.id(),
+                    config.profile.mtp_measured_ar_floor(&gpu.arch),
                 )
             })
             .map_err(|error| format!("qwen4 preload plan: native MTP: {error}"))?;
@@ -7109,22 +7110,34 @@ fn load_qwen4_rank_unscoped(
         ctx.spec.mtp,
         receipt.config.mtp.is_some(),
         receipt.config.profile.id(),
+        receipt.config.profile.mtp_measured_ar_floor(&ctx.gpu.arch),
     )?;
     // Only the output band of a PP load attaches the head (and only its
     // manifest declares the MTP weights it binds).
     native_mtp = qwen4_rank_native_mtp(head_native_mtp, band);
     if requested_native_mtp && !head_native_mtp {
-        eprintln!(
-            "  qwen4 native MTP: off (profile {} has no MTP head)",
-            receipt.config.profile.id()
-        );
-        hipfire_config::load_summary::note(
-            hipfire_config::load_summary::Facet::SpecOff,
-            format!(
-                "MTP off: profile {} has no MTP head",
+        if receipt.config.mtp.is_none() {
+            eprintln!(
+                "  qwen4 native MTP: off (profile {} has no MTP head)",
                 receipt.config.profile.id()
-            ),
-        );
+            );
+            hipfire_config::load_summary::note(
+                hipfire_config::load_summary::Facet::SpecOff,
+                format!(
+                    "MTP off: profile {} has no MTP head",
+                    receipt.config.profile.id()
+                ),
+            );
+        } else {
+            // The head is present and `speculation.mtp` is auto: the profile
+            // declares no measured AR floor on this GPU (the load-summary note
+            // is recorded by the policy itself).
+            eprintln!(
+                "  qwen4 native MTP: off (profile {} declares no measured AR floor on {}; speculation.mtp = on attaches the head)",
+                receipt.config.profile.id(),
+                ctx.gpu.arch
+            );
+        }
     }
     if let Some(note) = crate::admission::qwen4_developer_ple_policy(
         receipt.config.profile.is_flash_next(),
@@ -11215,6 +11228,7 @@ fn load_qwen4_pp_bundle(
             shared.spec.mtp,
             config.mtp.is_some(),
             config.profile.id(),
+            config.profile.mtp_measured_ar_floor(&daemon.arch),
         )?;
         let native_mtp_inputs = native_mtp.then(|| q4::expert_residency::NativeMtpCensusInputs {
             max_k: shared.max_k,

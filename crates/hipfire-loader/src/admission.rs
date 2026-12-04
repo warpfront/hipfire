@@ -344,14 +344,29 @@ pub(crate) fn qwen4_native_mtp_for_floor(
 /// profile declares one (`config.mtp`).  `auto` turns off for a head-free
 /// profile; an explicit `speculation.mtp = "on"` (`--spec mtp`) is refused
 /// rather than guessed, before any allocation.  A profile with the head keeps
-/// the policy decision [`qwen4_native_mtp`] made.
+/// the policy decision [`qwen4_native_mtp`] made, except that `auto` follows
+/// the profile's own declared measured AR floor on the loaded GPU
+/// (`Qwen4Profile::mtp_measured_ar_floor`, `measured_ar_floor` here): the
+/// producer-wide declaration [`qwen4_native_mtp`] reads covers Flash-Next,
+/// while a model measured separately (Qwen4-35B-A3B) arms `auto` only where its
+/// own A/B was measured.  An explicit `on` ignores the floor.
 pub(crate) fn qwen4_native_mtp_for_head(
     native_mtp: bool,
     spec_mtp: Option<bool>,
     has_mtp_head: bool,
     profile: &str,
+    measured_ar_floor: bool,
 ) -> Result<bool, String> {
     match (has_mtp_head, spec_mtp) {
+        (true, None) if native_mtp && !measured_ar_floor => {
+            hipfire_config::load_summary::note(
+                hipfire_config::load_summary::Facet::SpecOff,
+                format!(
+                    "MTP off: no measured AR floor for {profile} on this GPU (speculation.mtp=auto)"
+                ),
+            );
+            Ok(false)
+        }
         (true, _) => Ok(native_mtp),
         (false, Some(true)) => Err(format!(
             "qwen4: native MTP (--spec mtp) was requested, but profile {profile} has no MTP head; \
@@ -1303,6 +1318,7 @@ pub fn admit_qwen4_source(
         spec_mtp,
         receipt.config.mtp.is_some(),
         receipt.config.profile.id(),
+        receipt.config.profile.mtp_measured_ar_floor(gpu_arch),
     )?;
     // The recipe's device admission: a stock-FP8 artifact needs FP8 expert
     // kernels (gfx942 only), one device and every routed expert resident.
@@ -4984,29 +5000,78 @@ mod tests {
 
     #[test]
     fn qwen4_head_free_profile_turns_auto_mtp_off_and_refuses_an_explicit_request() {
-        // A profile with the head keeps the policy decision.
-        assert_eq!(qwen4_native_mtp_for_head(true, None, true, "p"), Ok(true));
+        // A profile with the head (and a declared floor) keeps the policy decision.
         assert_eq!(
-            qwen4_native_mtp_for_head(false, Some(false), true, "p"),
+            qwen4_native_mtp_for_head(true, None, true, "p", true),
+            Ok(true)
+        );
+        assert_eq!(
+            qwen4_native_mtp_for_head(false, Some(false), true, "p", true),
             Ok(false)
         );
         assert_eq!(
-            qwen4_native_mtp_for_head(true, Some(true), true, "p"),
+            qwen4_native_mtp_for_head(true, Some(true), true, "p", true),
             Ok(true)
         );
         // No head: auto and `off` resolve to AR, `--spec mtp` is refused.
-        assert_eq!(qwen4_native_mtp_for_head(true, None, false, "p"), Ok(false));
         assert_eq!(
-            qwen4_native_mtp_for_head(false, Some(false), false, "p"),
+            qwen4_native_mtp_for_head(true, None, false, "p", true),
             Ok(false)
         );
-        let error = qwen4_native_mtp_for_head(true, Some(true), false, "tiny-dense").unwrap_err();
+        assert_eq!(
+            qwen4_native_mtp_for_head(false, Some(false), false, "p", true),
+            Ok(false)
+        );
+        let error =
+            qwen4_native_mtp_for_head(true, Some(true), false, "tiny-dense", true).unwrap_err();
         assert!(
             error.contains("--spec mtp")
                 && error.contains("tiny-dense")
                 && error.contains("no MTP head"),
             "{error}"
         );
+    }
+
+    #[test]
+    fn qwen4_35b_head_arms_auto_only_where_its_floor_was_measured_and_flash_next_is_unchanged() {
+        use hipfire_arch_qwen4::config::{Qwen4Profile, QWEN4_35B_MTP_FLOOR_ARCH};
+        let decide = |profile: &Qwen4Profile, arch: &str, native: bool, spec_mtp: Option<bool>| {
+            qwen4_native_mtp_for_head(
+                native,
+                spec_mtp,
+                true,
+                profile.id(),
+                profile.mtp_measured_ar_floor(arch),
+            )
+        };
+        let gpus = ["gfx1201", "gfx1151", "gfx1100", "gfx942"];
+        // Flash-Next: the producer's declaration on every GPU, `auto` arms the head.
+        for profile in [
+            Qwen4Profile::FlashNext,
+            Qwen4Profile::FlashNextArOnly,
+            Qwen4Profile::FlashNextStockMtp,
+        ] {
+            for arch in gpus {
+                assert!(profile.mtp_measured_ar_floor(arch), "{arch}");
+                assert_eq!(decide(&profile, arch, true, None), Ok(true), "{arch}");
+                assert_eq!(decide(&profile, arch, true, Some(true)), Ok(true));
+                assert_eq!(decide(&profile, arch, false, Some(false)), Ok(false));
+            }
+        }
+        // Qwen4-35B-A3B: the artifact carries the head, `auto` arms it on the GPU
+        // its floor was measured on and keeps plain AR everywhere else.
+        let moe = Qwen4Profile::Moe35bA3b;
+        assert_eq!(QWEN4_35B_MTP_FLOOR_ARCH, "gfx1201");
+        for arch in gpus {
+            let measured = arch == QWEN4_35B_MTP_FLOOR_ARCH;
+            assert_eq!(moe.mtp_measured_ar_floor(arch), measured, "{arch}");
+            assert_eq!(decide(&moe, arch, true, None), Ok(measured), "{arch}");
+            // An explicit request ignores the floor; off and an AR-only policy
+            // verdict (retained route, EP/PP topology) stay AR.
+            assert_eq!(decide(&moe, arch, true, Some(true)), Ok(true), "{arch}");
+            assert_eq!(decide(&moe, arch, false, Some(false)), Ok(false), "{arch}");
+            assert_eq!(decide(&moe, arch, false, None), Ok(false), "{arch}");
+        }
     }
 
     #[test]
