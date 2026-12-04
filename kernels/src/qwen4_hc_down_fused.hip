@@ -31,6 +31,11 @@
 // workgroup is the whole M = 320 (four M waves) by 64 rows of B (two B waves): X is read from
 // DRAM once and the 6.5 MB weight shadow stays L2-resident (every workgroup walks the same K
 // quarter at about the same time).  Grid [ceil(B / 64)], block 256, 49664 B of LDS.
+// The 35B build splits the workgroup along M (HD_MSPLIT_DEF 4: grid [ceil(B / 64), 4], block 64,
+// one 64-row M wave by two B waves, 16896 B of LDS): with the whole M in one workgroup
+// only 32 of the 64 CUs worked and each workgroup's X loads sat one DRAM latency ahead of use;
+// 128 small workgroups keep every CU streaming (X re-read once per M group, from L2).  Every
+// output keeps its accumulator chain, so the bytes are the whole-M kernel's.
 //
 // Main loop.  K is staged 32 per barrier through a double-buffered LDS tile.  The tile layout
 // is one plane per (K substep, lane half) 16-byte chunk column, [plane][row][8 halves]
@@ -75,7 +80,16 @@ typedef float    __attribute__((ext_vector_type(8)))  hd_float8_t;
 #ifndef HD_ENTRY
 #define HD_ENTRY qwen4_hc_down_fused_b64_k32
 #endif
-constexpr int HD_M     = HD_M_DEF;     // HC low rank: the whole M in one workgroup
+// Workgroup shape: HD_NWN_DEF B waves per workgroup (32 rows of B each) and HD_MSPLIT_DEF
+// workgroups along M (grid.y; each owns HD_M / HD_MSPLIT rows of the low rank).  Every output
+// keeps its own accumulator chain whatever the split, so the bytes do not change with it.
+#ifndef HD_NWN_DEF
+#define HD_NWN_DEF 2
+#endif
+#ifndef HD_MSPLIT_DEF
+#define HD_MSPLIT_DEF 1
+#endif
+constexpr int HD_M     = HD_M_DEF;     // HC low rank
 constexpr int HD_K     = HD_K_DEF;     // 4 x hidden: the only K the route admits
 constexpr int HD_SPLIT = 4;       // the incumbent tile's K splits
 constexpr int HD_KLEN  = HD_K / HD_SPLIT;
@@ -83,24 +97,26 @@ constexpr int HD_KS    = 32;      // K elements staged per barrier
 constexpr int HD_SPS   = HD_KLEN / HD_KS;   // stages per split (even)
 constexpr int HD_WP    = HD_WP_DEF;   // A fragments per wave (80 rows at M 320, 64 at M 256)
 constexpr int HD_WQ    = 2;       // X fragments per wave (32 rows of B)
-constexpr int HD_NWM   = 4;       // M waves
-constexpr int HD_NWN   = 2;       // B waves
+constexpr int HD_MSPLIT = HD_MSPLIT_DEF;      // workgroups along M
+constexpr int HD_MW    = HD_M / HD_MSPLIT;    // low-rank rows per workgroup
+constexpr int HD_NWM   = HD_MW / (16 * HD_WP);   // M waves (4 at the default shapes)
+constexpr int HD_NWN   = HD_NWN_DEF;          // B waves
 constexpr int HD_BN    = 32 * HD_NWN;
 constexpr int HD_NT    = HD_NWM * HD_NWN * 32;
 constexpr int HD_PADROWS = 2;     // plane pitch = 2 (mod 8) rows
-constexpr int HD_A_PS  = HD_M + HD_PADROWS;   // rows per A plane
+constexpr int HD_A_PS  = HD_MW + HD_PADROWS;  // rows per A plane
 constexpr int HD_X_PS  = HD_BN + HD_PADROWS;
 constexpr int HD_PLANES = 2 * (HD_KS / 16);   // (substep, lane half) chunk columns per stage
 constexpr int HD_A_BUF = HD_PLANES * HD_A_PS * 8;   // halves per A buffer
 constexpr int HD_X_BUF = HD_PLANES * HD_X_PS * 8;
 constexpr int HD_ROWS2 = HD_NT / 8;           // rows per pair-load pass (8 lanes per row)
-constexpr int HD_A_PASS = HD_M * 8 / HD_NT;   // 10
+constexpr int HD_A_PASS = HD_MW * 8 / HD_NT;  // 10 at M 320
 constexpr int HD_X_PASS = HD_BN * 8 / HD_NT;  // 2
 
 static_assert(HD_SPS % 2 == 0, "stages per split must be even (static buffer parity)");
 static_assert(HD_KLEN % (2 * HD_KS) == 0, "pairs of stages must not straddle a split");
-static_assert((HD_M * 8) % HD_NT == 0 && (HD_BN * 8) % HD_NT == 0, "pair chunks must divide");
-static_assert(HD_M == HD_NWM * 16 * HD_WP && HD_BN == HD_NWN * 16 * HD_WQ, "tile geometry");
+static_assert((HD_MW * 8) % HD_NT == 0 && (HD_BN * 8) % HD_NT == 0, "pair chunks must divide");
+static_assert(HD_M % HD_MSPLIT == 0 && HD_MW == HD_NWM * 16 * HD_WP && HD_BN == HD_NWN * 16 * HD_WQ, "tile geometry");
 
 // hc_activation_fused_f32 (tensor_ops.hip) with `bf16_out`, same expression, same casts.
 static __device__ __forceinline__ unsigned short hd_hc_act(float v, float scale) {
@@ -136,6 +152,8 @@ void HD_ENTRY(
 
     const int n_block = blockIdx.x * HD_BN;
     if (n_block >= B) return;
+    int m_blk = 0;                  // first low-rank row of this workgroup
+    if constexpr (HD_MSPLIT > 1) m_blk = (int)blockIdx.y * HD_MW;
 
     const int tid     = threadIdx.x;
     const int lane    = tid & 31;
@@ -162,7 +180,7 @@ void HD_ENTRY(
         px_off[p] = (unsigned)(((r < B) ? r : (B - 1)) * HD_K + p_q * 8) * 2u;
         px_dst[p] = (unsigned)(p_part * HD_X_PS + p_row + p * HD_ROWS2) * 16u;
     }
-    const char* a_base   = (const char*)A;
+    const char* a_base   = (const char*)A + (long long)m_blk * HD_K * 2;
     const char* x_base   = (const char*)X;
     char*       a_lds_b  = (char*)a_lds;
     char*       x_lds_b  = (char*)x_lds;
@@ -296,7 +314,7 @@ void HD_ENTRY(
         unsigned short* orow = out + (long long)out_b * HD_M;
         #pragma unroll
         for (int i = 0; i < HD_WP; i++) {
-            const int m0 = wave_m * (16 * HD_WP) + i * 16 + 8 * kh;
+            const int m0 = m_blk + wave_m * (16 * HD_WP) + i * 16 + 8 * kh;
             const hd_float8_t v = run[i * HD_WQ + j];
             unsigned int w[4];
             #pragma unroll

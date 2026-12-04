@@ -38,9 +38,6 @@ const SCALE: f32 = 0.25;
 const CALLS: usize = 40;
 const BATCHES: usize = 9;
 
-const BYTES_BEFORE_1201: usize = K * 2 + 4 * M * 4 + 4 * M * 4 + M * 4 + M * 4 + M * 2;
-const BYTES_BEFORE_1151: usize = 2 * K * 2 + M * 4 + M * 4 + M * 2;
-const BYTES_AFTER: usize = K * 2 + M * 2;
 
 fn lcg(n: usize, seed: u64, scale: f32) -> Vec<f32> {
     let mut s = seed | 1;
@@ -126,20 +123,29 @@ fn single(gpu: &mut Gpu, mut f: impl FnMut(&mut Gpu)) -> f64 {
 
 fn main() {
     let mut gpu = Gpu::init().expect("gpu init");
-    let bytes_before = if gpu.arch == "gfx1151" {
-        BYTES_BEFORE_1151
+    // `HC_SHAPE=35b` benches the Qwen4-35B-A3B shape (M 256, K 8192); the default is Flash-Next.
+    let (m, k) = if std::env::var("HC_SHAPE").as_deref() == Ok("35b") {
+        (256usize, 8192usize)
     } else {
-        BYTES_BEFORE_1201
+        (M, K)
+    };
+    let bytes_1201 = k * 2 + 4 * m * 4 + 4 * m * 4 + m * 4 + m * 4 + m * 2;
+    let bytes_1151 = 2 * k * 2 + m * 4 + m * 4 + m * 2;
+    let bytes_after = k * 2 + m * 2;
+    let bytes_before = if gpu.arch == "gfx1151" {
+        bytes_1151
+    } else {
+        bytes_1201
     };
     println!(
         "arch {} applies(320,10240,4096)={}",
         gpu.arch,
-        gpu.qwen4_hc_down_fused_applies(M, K, 4096)
+        gpu.qwen4_hc_down_fused_applies(m, k, 4096)
     );
     println!(
         "bytes/row accounting (weight shadow excluded, see the header): before = {bytes_before} B; \
-         after = X 10240*2 + bf16 wr 320*2 = {BYTES_AFTER} B ({:.3}x fewer)",
-        bytes_before as f64 / BYTES_AFTER as f64
+         after = X K*2 + bf16 wr M*2 = {bytes_after} B ({:.3}x fewer)",
+        bytes_before as f64 / bytes_after as f64
     );
     println!("timing: {CALLS} calls/batch x {BATCHES} batches (min/med per call); gemm/act/fused1 = median of {CALLS} single event pairs");
 
@@ -154,9 +160,9 @@ fn main() {
         .unwrap_or_else(|| vec![256, 512, 1024, 1536, 2048, 4096, 8192, 16384]);
     let max_rows = *rows_list.iter().max().unwrap();
 
-    let wb: Vec<u16> = lcg(M * K, 11, 0.05).iter().map(|&v| bf16_bits(v)).collect();
+    let wb: Vec<u16> = lcg(m * k, 11, 0.05).iter().map(|&v| bf16_bits(v)).collect();
     let weight = upload_u16(&mut gpu, &wb, DType::BF16);
-    let xb: Vec<u16> = lcg(max_rows * K, 23, 2.0)
+    let xb: Vec<u16> = lcg(max_rows * k, 23, 2.0)
         .iter()
         .map(|&v| half::f16::from_f32(v).to_bits())
         .collect();
@@ -177,15 +183,15 @@ fn main() {
         "B/row_aft"
     );
     for &rows in &rows_list {
-        let n = rows * M;
-        let x = upload_u16(&mut gpu, &xb[..rows * K], DType::F16);
+        let n = rows * m;
+        let x = upload_u16(&mut gpu, &xb[..rows * k], DType::F16);
         let y = gpu.zeros(&[n], DType::F32).unwrap();
         let low = gpu.zeros(&[n], DType::BF16).unwrap();
         let fused_out = gpu.zeros(&[n], DType::BF16).unwrap();
-        let applies = gpu.qwen4_hc_down_fused_applies(M, K, rows);
+        let applies = gpu.qwen4_hc_down_fused_applies(m, k, rows);
 
         let (cmin, cmed) = batched(&mut gpu, |g| {
-            g.gemm_bf16_xf16_f16_wmma(&weight, &x, &y, M, K, rows)
+            g.gemm_bf16_xf16_f16_wmma(&weight, &x, &y, m, k, rows)
                 .unwrap();
             hc_activation_fused_f32(
                 g,
@@ -198,7 +204,7 @@ fn main() {
             .unwrap();
         });
         let gemm = single(&mut gpu, |g| {
-            g.gemm_bf16_xf16_f16_wmma(&weight, &x, &y, M, K, rows)
+            g.gemm_bf16_xf16_f16_wmma(&weight, &x, &y, m, k, rows)
                 .unwrap();
         });
         let act = single(&mut gpu, |g| {
@@ -219,15 +225,15 @@ fn main() {
                 "qwen4_hc_down_fused_b64_k32"
             };
             let fused_ok = gpu
-                .gemm_bf16_xf16_hc_down_fused(&weight, &x, &fused_out, M, K, rows, SCALE)
+                .gemm_bf16_xf16_hc_down_fused(&weight, &x, &fused_out, m, k, rows, SCALE)
                 .is_ok();
             let (fmin, fmed, f1) = if fused_ok {
                 let (a, b) = batched(&mut gpu, |g| {
-                    g.gemm_bf16_xf16_hc_down_fused(&weight, &x, &fused_out, M, K, rows, SCALE)
+                    g.gemm_bf16_xf16_hc_down_fused(&weight, &x, &fused_out, m, k, rows, SCALE)
                         .unwrap();
                 });
                 let s = single(&mut gpu, |g| {
-                    g.gemm_bf16_xf16_hc_down_fused(&weight, &x, &fused_out, M, K, rows, SCALE)
+                    g.gemm_bf16_xf16_hc_down_fused(&weight, &x, &fused_out, m, k, rows, SCALE)
                         .unwrap();
                 });
                 (a, b, s)
@@ -235,7 +241,7 @@ fn main() {
                 (f64::NAN, f64::NAN, f64::NAN)
             };
             println!(
-                "{rows:>6} {cmin:>8.1} {cmed:>8.1} {gemm:>7.1} {act:>7.1} {fmin:>8.1} {fmed:>8.1} {f1:>8.1} {applies:>8} {:>6.3}x {bytes_before:>9} {BYTES_AFTER:>9}  {name}",
+                "{rows:>6} {cmin:>8.1} {cmed:>8.1} {gemm:>7.1} {act:>7.1} {fmin:>8.1} {fmed:>8.1} {f1:>8.1} {applies:>8} {:>6.3}x {bytes_before:>9} {bytes_after:>9}  {name}",
                 cmin / fmin
             );
         }

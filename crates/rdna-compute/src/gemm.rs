@@ -623,6 +623,64 @@ pub(crate) fn hc_down_fused_shape(m: usize, k: usize) -> bool {
     matches!((m, k), (320, 10240) | (256, 8192))
 }
 
+/// Launch geometry of one HC-down fused entry: tokens per workgroup, threads per workgroup and
+/// workgroups along M (`grid.y`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct HcDownFusedGeometry {
+    pub(crate) tile_rows: usize,
+    pub(crate) threads: u32,
+    pub(crate) m_groups: u32,
+}
+
+impl HcDownFusedGeometry {
+    pub(crate) fn grid(&self, rows: usize) -> [u32; 3] {
+        [rows.div_ceil(self.tile_rows) as u32, self.m_groups, 1]
+    }
+}
+
+/// `(module, source, entry, geometry)` of the fused HC-down kernel for the arch and shape.
+/// gfx1151 runs five (M = 320) or four (M = 256) 64-row M waves over 32 tokens. gfx1201 runs four
+/// 80-row waves over the whole M = 320 and 64 tokens per workgroup; at M = 256 the workgroup is
+/// split along M (`HD_MSPLIT_DEF` of the kernel module, four groups): the whole-M workgroup left
+/// half the CUs idle and ran its X loads one DRAM latency apart, so each group is one 64-row M
+/// wave by two 32-token B waves over the same 64 tokens.
+pub(crate) fn hc_down_fused_entry(
+    gfx1151: bool,
+    m256: bool,
+) -> (&'static str, &'static str, &'static str, HcDownFusedGeometry) {
+    let geometry = |tile_rows, threads, m_groups| HcDownFusedGeometry {
+        tile_rows,
+        threads,
+        m_groups,
+    };
+    match (gfx1151, m256) {
+        (true, false) => (
+            "qwen4_hc_down_fused_gfx1151",
+            kernels::QWEN4_HC_DOWN_FUSED_GFX1151_SRC,
+            "qwen4_hc_down_fused_gfx1151",
+            geometry(32, 160, 1),
+        ),
+        (true, true) => (
+            "qwen4_hc_down_fused_gfx1151_m256",
+            kernels::QWEN4_HC_DOWN_FUSED_GFX1151_M256_SRC,
+            "qwen4_hc_down_fused_m256_gfx1151",
+            geometry(32, 128, 1),
+        ),
+        (false, false) => (
+            "qwen4_hc_down_fused",
+            kernels::QWEN4_HC_DOWN_FUSED_SRC,
+            "qwen4_hc_down_fused_b64_k32",
+            geometry(64, 256, 1),
+        ),
+        (false, true) => (
+            "qwen4_hc_down_fused_m256",
+            kernels::QWEN4_HC_DOWN_FUSED_M256_SRC,
+            "qwen4_hc_down_fused_m256_b64_k32",
+            geometry(64, 64, 4),
+        ),
+    }
+}
+
 /// gfx1201 / gfx1151 HC-down (320 x 10240 or 256 x 8192) + activation fused into one launch.
 /// `rows` is the route-row count at 320 x 10240 and the physical row count at 256 x 8192
 /// ([`Gpu::qwen4_hc_down_fused_applies`]); gfx1201 has a floor per shape.
@@ -30288,41 +30346,7 @@ impl Gpu {
             (w16 as usize) % 16 == 0 && (xp as usize) % 16 == 0 && (op as usize) % 16 == 0,
             "gemm_bf16_xf16_hc_down_fused: operands must be 16-byte aligned"
         );
-        // (module, source, entry, tokens per workgroup, threads per workgroup): gfx1151 runs
-        // five (M = 320) or four (M = 256) 64-row M waves over 32 tokens, gfx1201 four 80-row
-        // (M = 320) or 64-row (M = 256) waves over 64.
-        let m256 = m == 256;
-        let (module, src, entry, tile_rows, threads): (&str, &str, &str, usize, u32) =
-            match (self.arch == "gfx1151", m256) {
-                (true, false) => (
-                    "qwen4_hc_down_fused_gfx1151",
-                    kernels::QWEN4_HC_DOWN_FUSED_GFX1151_SRC,
-                    "qwen4_hc_down_fused_gfx1151",
-                    32,
-                    160,
-                ),
-                (true, true) => (
-                    "qwen4_hc_down_fused_gfx1151_m256",
-                    kernels::QWEN4_HC_DOWN_FUSED_GFX1151_M256_SRC,
-                    "qwen4_hc_down_fused_m256_gfx1151",
-                    32,
-                    128,
-                ),
-                (false, false) => (
-                    "qwen4_hc_down_fused",
-                    kernels::QWEN4_HC_DOWN_FUSED_SRC,
-                    "qwen4_hc_down_fused_b64_k32",
-                    64,
-                    256,
-                ),
-                (false, true) => (
-                    "qwen4_hc_down_fused_m256",
-                    kernels::QWEN4_HC_DOWN_FUSED_M256_SRC,
-                    "qwen4_hc_down_fused_m256_b64_k32",
-                    64,
-                    256,
-                ),
-            };
+        let (module, src, entry, geometry) = hc_down_fused_entry(self.arch == "gfx1151", m == 256);
         self.ensure_kernel(module, src, entry)?;
         let ap = w16;
         let ki = k as i32;
@@ -30337,8 +30361,8 @@ impl Gpu {
         ];
         self.launch_maybe_blob(
             entry,
-            [batch_size.div_ceil(tile_rows) as u32, 1, 1],
-            [threads, 1, 1],
+            geometry.grid(batch_size),
+            [geometry.threads, 1, 1],
             0,
             &mut params,
             || {
@@ -54809,6 +54833,32 @@ impl Gpu {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The fused HC-down launch geometry per arch and shape: Flash-Next and the gfx1151 entries
+    /// keep their whole-M workgroups (grid.y 1); the gfx1201 35B entry splits M into four groups of
+    /// one 64-row wave by two B waves, and the kernel module defines the same split.
+    #[test]
+    fn hc_down_fused_geometry_matches_the_kernel_modules() {
+        let rows = 2048;
+        let (_, _, entry, fn_1201) = hc_down_fused_entry(false, false);
+        assert_eq!(entry, "qwen4_hc_down_fused_b64_k32");
+        assert_eq!(fn_1201.grid(rows), [32, 1, 1]);
+        assert_eq!(fn_1201.threads, 256);
+        assert_eq!(fn_1201.grid(2049), [33, 1, 1]);
+        let (_, src, entry, a35) = hc_down_fused_entry(false, true);
+        assert_eq!(entry, "qwen4_hc_down_fused_m256_b64_k32");
+        assert_eq!(a35.grid(rows), [32, 4, 1]);
+        assert_eq!(a35.grid(2049), [33, 4, 1]);
+        // One 64-row M wave by two B waves: 64 threads, the module's own HD_MSPLIT_DEF.
+        assert_eq!(a35.threads, 64);
+        assert!(src.contains("#define HD_MSPLIT_DEF 4\n"));
+        assert!(src.contains("#define HD_WP_DEF 4\n") && src.contains("#define HD_M_DEF 256\n"));
+        assert!(!kernels::QWEN4_HC_DOWN_FUSED_SRC.contains("#define HD_MSPLIT_DEF 4"));
+        for (gfx1151, m256) in [(true, false), (true, true)] {
+            let (_, _, _, g) = hc_down_fused_entry(gfx1151, m256);
+            assert_eq!(g.grid(rows), [64, 1, 1], "gfx1151 m256={m256}");
+        }
+    }
 
     #[test]
     fn hc_down_fused_predicate_covers_arch_shape_flags_and_boundaries() {
