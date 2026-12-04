@@ -18235,6 +18235,15 @@ impl Qwen4GpuForward {
         // Layer index of each `Step::Moe` of this program, kept only while the routed-expert
         // Hessian capture is attached (`crate::hessian_capture`).
         let mut hessian_layers: Vec<usize> = Vec::new();
+        // Hessian capture stops the program after the last layer it observes (the later layers
+        // and the head feed nothing the capture reads). Not with a staged expert set, whose
+        // later-layer refills the program would leave unjoined.
+        let hessian_stop = self
+            .hessian
+            .as_ref()
+            .filter(|_| expert_stage.is_none() && segment.is_none())
+            .and_then(|capture| capture.last_layer());
+        let mut hessian_truncated = false;
         // `HIPFIRE_QWEN4_CUT_LAYERS`: step index at which each listed layer starts.
         let cut_layers = self.cut_layers;
         let mut cut_steps = [0usize; MAX_CUT_LAYERS];
@@ -18434,6 +18443,11 @@ impl Qwen4GpuForward {
                 }
             }
 
+            if hessian_stop == Some(layer_index) {
+                // Hessian capture: nothing after this layer's MoE step is observed.
+                hessian_truncated = true;
+                break;
+            }
             steps.push(layer_env.mlp_write_step(&description, &self.scratch.ffn_output));
             if chunk_dump.is_some_and(|dump| dump.wants(layer_index)) {
                 let bf16_grouped = layer_moe.is_some_and(|moe| moe.symmetric)
@@ -19346,7 +19360,7 @@ impl Qwen4GpuForward {
             // top-1, whose addresses change per request, and it runs on HIP below on
             // every route, so the tape must not replay it a second time.
             gpu.replay.mark_body_end();
-            if let Some(requested_rows) = requested_rows.filter(|_| last) {
+            if let Some(requested_rows) = requested_rows.filter(|_| last && !hessian_truncated) {
                 let final_hyper = final_hyper
                     .as_ref()
                     .ok_or_else(|| invalid("Qwen4 final hyper disappeared before execution"))?;

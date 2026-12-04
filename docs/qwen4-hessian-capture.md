@@ -52,9 +52,11 @@ One layer at a time, into `--output DIR` (never overwriting an existing `L{LL}.j
   file sizes and SHA-256, geometry, capture settings, window counts, and per expert
   - `count`: routed tokens of the accumulated windows (divide the matrices by it),
   - `sum_p`, `sum_p2`: sums over the accumulated entries,
-  - `count_even`, `count_odd`: routed tokens of even / odd window indices over **all**
-    windows regardless of `--hess-split` (the solver's "≥ 128 routed tokens per half"
-    admission test of its chunk-parity train/test split),
+  - `count_even`, `count_odd`: routed tokens of even / odd window indices of the windows
+    that were run (the solver's "≥ 128 routed tokens per half" admission test of its
+    chunk-parity train/test split). With `--hess-split even|odd` the other parity's windows
+    are skipped, so its count is 0 here and the sidecar carries `windows_skipped` and
+    `parity_counts_complete: false`; take each parity's count from the run that accumulated it,
   - a `run` block with the model and token-file SHA-256 and the engine commit.
 
 ### Size per layer: 256 experts, `K = 2048` (gate/up) and `K = 512` (down)
@@ -92,11 +94,18 @@ qwen4_kld hessian --model MODEL.hfq --tokens CALIB.u32 --output DIR \
   accumulators). The tool refuses a pass whose accumulators do not fit the card's free
   memory; use `--hess-weights p2` to halve them.
 * The solver's chunk-parity split: `--hess-split even --n-ctx 512` accumulates the even
-  windows (the solver's train half) while `count_even` / `count_odd` still count every window.
-  Run it again with `--hess-split odd` for the held-out half if needed.
+  windows (the solver's train half) and does not run the odd ones, so that run's
+  `count_odd` is zero and its sidecar says `parity_counts_complete: false` (with
+  `windows_skipped`). The two parity counts of a layer come from the even run
+  (`count_even`) and the odd run (`count_odd`); run `--hess-split odd` for the held-out half.
 * Run it where the model is resident enough to run the chunk-major prefill; the capture
   asserts every selected layer saw exactly `--n-ctx` routed rows per window, which also
   catches a prefill that bypassed the hook (the S1 layer-major route — set the S1 prefill
   selector off — or a non-MoE layer index).
 * The capture is eager (no retained replay) and synchronizes the device at every selected
   MoE layer of every chunk, so it is a calibration run, not a speed measurement.
+* Two pure skips keep a pass cheap (the captured bytes are unchanged): with
+  `--hess-split even|odd` the windows of the other parity are not run at all, and each
+  window's forward stops right after the MoE step of the pass's last layer (no later
+  layers, no final hyper, no LM head). The cost of a window is therefore proportional to
+  the pass's last layer index. The truncation is off with a staged (non-resident) expert set.

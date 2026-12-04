@@ -46,9 +46,10 @@
 //!   UNNORMALIZED sums; divide by the sidecar's per-expert `count` for the mean.
 //! * `L{LL}.json`, written last (its presence marks the layer complete): per-expert
 //!   routed-token `count` (the accumulated windows) and `sum_p` / `sum_p2`, plus
-//!   `count_even` / `count_odd` — the routed tokens of even / odd window indices over
-//!   all windows regardless of the split, which is the "≥ 128 tokens per half"
-//!   admission count of the solver's chunk-parity train/test split.
+//!   `count_even` / `count_odd` — the routed tokens of even / odd window indices of the
+//!   windows that were run, the "≥ 128 tokens per half" admission count of the solver's
+//!   chunk-parity train/test split (a split run skips the other parity's windows, so that
+//!   half reads 0 and the sidecar says `parity_counts_complete: false`).
 //!
 //! Files are written to `*.partial` and renamed, so a visible `.hfhs` is complete.
 
@@ -618,6 +619,7 @@ struct Inner {
     scratch: Option<Scratch>,
     window: usize,
     windows_seen: usize,
+    windows_skipped: usize,
     /// Layer of the MoE call in flight that wants its rows.
     armed: Option<usize>,
     swiglu_ready: Option<(usize, usize)>,
@@ -697,6 +699,7 @@ impl HessianCapture {
                 scratch: None,
                 window: 0,
                 windows_seen: 0,
+                windows_skipped: 0,
                 armed: None,
                 swiglu_ready: None,
                 swiglu_route: None,
@@ -780,8 +783,23 @@ impl HessianCapture {
         }
         inner.pass = acc_layers;
         inner.windows_seen = 0;
+        inner.windows_skipped = 0;
         inner.window = 0;
         Ok(())
+    }
+
+    /// The window `index` is not run: under `--hess-split even|odd` a window of the other
+    /// parity contributes nothing, so the driver skips its forward entirely (the receipt
+    /// then reports `windows_skipped` and incomplete parity counts).
+    pub fn skip_window(&self, index: usize) {
+        let mut inner = lock(&self.inner);
+        debug_assert!(!inner.cfg.split.accumulates(index));
+        inner.windows_skipped += 1;
+    }
+
+    /// The last layer of the open pass: a forward may stop after it (`None` without a pass).
+    pub fn last_layer(&self) -> Option<usize> {
+        lock(&self.inner).pass.keys().next_back().copied()
     }
 
     /// Start window `index` (its parity decides whether it is accumulated).
@@ -970,12 +988,23 @@ impl HessianCapture {
         let geo = inner.geo;
         let cfg = inner.cfg;
         let windows_seen = inner.windows_seen;
+        let windows_skipped = inner.windows_skipped;
         let pass = std::mem::take(&mut inner.pass);
         let mut receipts = Vec::new();
         let mut failure: Option<String> = None;
         for (layer, acc) in pass {
             let result = if failure.is_none() {
-                write_layer(gpu, out_dir, layer, &acc, &geo, &cfg, windows_seen, run)
+                write_layer(
+                    gpu,
+                    out_dir,
+                    layer,
+                    &acc,
+                    &geo,
+                    &cfg,
+                    windows_seen,
+                    windows_skipped,
+                    run,
+                )
             } else {
                 Err("skipped after an earlier layer failed".into())
             };
@@ -1020,6 +1049,7 @@ fn write_layer(
     geo: &HessianGeometry,
     cfg: &HessianCaptureConfig,
     windows_seen: usize,
+    windows_skipped: usize,
     run: &serde_json::Value,
 ) -> Result<serde_json::Value, String> {
     let mut files = serde_json::Map::new();
@@ -1057,7 +1087,16 @@ fn write_layer(
             json!({"file": name, "bytes": size, "sha256": sha}),
         );
     }
-    let receipt = layer_receipt(layer, geo, cfg, windows_seen, acc, files, run);
+    let receipt = layer_receipt(
+        layer,
+        geo,
+        cfg,
+        windows_seen,
+        windows_skipped,
+        acc,
+        files,
+        run,
+    );
     let json_path = out_dir.join(layer_json_name(layer));
     let partial = PathBuf::from(format!("{}.partial", json_path.display()));
     std::fs::write(
@@ -1071,11 +1110,13 @@ fn write_layer(
 }
 
 /// The sidecar JSON of one layer.
+#[allow(clippy::too_many_arguments)]
 pub fn layer_receipt(
     layer: usize,
     geo: &HessianGeometry,
     cfg: &HessianCaptureConfig,
     windows_seen: usize,
+    windows_skipped: usize,
     acc_view: &impl AccView,
     files: serde_json::Map<String, serde_json::Value>,
     run: &serde_json::Value,
@@ -1100,6 +1141,8 @@ pub fn layer_receipt(
         "split": cfg.split.name(),
         "window_tokens": cfg.window_tokens,
         "windows_seen": windows_seen,
+        "windows_skipped": windows_skipped,
+        "parity_counts_complete": windows_skipped == 0,
         "windows_accumulated": acc_view.windows_accumulated(),
         "tokens_accumulated": acc_view.tokens_accumulated(),
         "gate_up_input": "scratch.hc_mixed rows (normalized MoE input, pre-FWHT)",
@@ -1636,6 +1679,7 @@ mod tests {
             &geo,
             &cfg,
             4,
+            2,
             &View(stats),
             serde_json::Map::new(),
             &json!({"tokens": "t.u32"}),
@@ -1649,6 +1693,8 @@ mod tests {
         assert_eq!(receipt["window_tokens"], 512);
         assert_eq!(receipt["geometry"]["experts"], 2);
         assert_eq!(receipt["windows_accumulated"], 2);
+        assert_eq!(receipt["windows_skipped"], 2);
+        assert_eq!(receipt["parity_counts_complete"], false);
     }
 
     #[test]

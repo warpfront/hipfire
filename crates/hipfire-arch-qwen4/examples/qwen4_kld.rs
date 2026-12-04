@@ -2254,6 +2254,12 @@ fn hessian(
         for (index, pass) in passes.iter().enumerate() {
             capture.begin_pass(&mut m.gpu, pass)?;
             for (window, chunk) in tokens.chunks_exact(args.n_ctx).enumerate() {
+                // A window of the other parity contributes nothing to the accumulators: no
+                // forward at all (the parity counts of the skipped half are then unknown).
+                if !args.split.accumulates(window) {
+                    capture.skip_window(window);
+                    continue;
+                }
                 capture.begin_window(window);
                 m.bundle.reset(&mut m.gpu).map_err(|e| e.to_string())?;
                 m.bundle
@@ -2261,7 +2267,7 @@ fn hessian(
                     .map_err(|e| e.to_string())?;
                 capture.end_window(chunk.len())?;
                 eprintln!(
-                    "  pass {}/{} window {}/{n_chunk}  {:.0}s",
+                    "  pass {}/{} window {}/{n_chunk}  {:.1}s",
                     index + 1,
                     passes.len(),
                     window + 1,
