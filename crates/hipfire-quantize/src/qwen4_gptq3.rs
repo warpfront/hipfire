@@ -80,7 +80,9 @@ const DEFAULT_ALPHAS: [f64; 10] = [0.0, 0.1, 0.15, 0.2, 0.25, 0.3, 0.35, 0.4, 0.
 const DAMP_FRACTION: f64 = 1.0;
 const GPTQ_BLOCK: usize = 128;
 const MAX_REFIT_ROUNDS: usize = 3;
-const DEFAULT_MIN_TOKENS: u64 = 128;
+/// kill.py's per-parity-half routed-token floor for a calibrated solve (a solver
+/// admission rule, not a dispatch row selector).
+const DEFAULT_TOKEN_FLOOR: u64 = 128;
 
 #[derive(Debug, Parser)]
 #[command(
@@ -129,7 +131,7 @@ struct SolveArgs {
     workers: usize,
     /// Minimum routed tokens required on BOTH window-parity halves (the
     /// capture's `count_even` / `count_odd`) for a calibrated solve.
-    #[arg(long, default_value_t = DEFAULT_MIN_TOKENS)]
+    #[arg(long, default_value_t = DEFAULT_TOKEN_FLOOR)]
     min_tokens: u64,
     /// Comma list of AWQ alphas searched per expert.
     #[arg(long, value_delimiter = ',', default_values_t = DEFAULT_ALPHAS)]
