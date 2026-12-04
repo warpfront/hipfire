@@ -1,6 +1,6 @@
 {
   "name": "qwen4-mq4xts-mtp",
-  "eos_ids": [248046],
+  "eos_ids": [248046, 248044],
   "model": "~/mesh-validation/HIPF-522/fixtures/qwen3.8-flash-next-base.mq4-xts",
   "load": {
     "max_seq": 16384,
