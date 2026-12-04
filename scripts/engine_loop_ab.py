@@ -746,11 +746,19 @@ def toks(r):
 def miscounted(rows, eos_ids):
     """Finished engine requests whose `done.tokens` is not their committed ids
     minus a terminal EOS in `eos_ids` (intended diff 2: the engine counts the
-    same on the resident state and in a lane, HIPF-572). Rows without ids or a
-    count are skipped."""
-    return sorted(k for k, r in rows.items() if isinstance(r, dict) and r.get("type") == "done" and r.get("ids")
-                  and r["done"].get("finish_reason") != "aborted" and r["done"].get("tokens") is not None
-                  and r["done"]["tokens"] != len(r["ids"]) - (toks(r)[-1] in eos_ids))
+    same on the resident state and in a lane, HIPF-572). A `length` finish
+    counts every id: an EOS below `min_tokens` is an ordinary token, and an EOS
+    above it ends the engine request with `stop`. A finished row with a count
+    but no ids (the id tap is off) fails: nothing could be checked."""
+    def bad(r):
+        d = r["done"]
+        if d.get("finish_reason") == "aborted" or d.get("tokens") is None:
+            return False
+        ids = toks(r)
+        if not ids:
+            return d["tokens"] != 0
+        return d["tokens"] != len(ids) - (d.get("finish_reason") != "length" and ids[-1] in eos_ids)
+    return sorted(k for k, r in rows.items() if isinstance(r, dict) and r.get("type") == "done" and bad(r))
 
 
 def compare(sc, a, b, spec_noise=False, positions=False, eos_ids=()):
@@ -820,10 +828,11 @@ def compare(sc, a, b, spec_noise=False, positions=False, eos_ids=()):
                 continue
             # Intended diff 2: the engine does not count a terminal EOS in
             # `tokens` (resident or lane, HIPF-572). Judged on the ids, not the
-            # finish reason: a stop string or a length finish gets no allowance.
+            # finish reason: a stop string gets no allowance, and neither does an
+            # engine `length` finish (an EOS below `min_tokens` is an ordinary token).
             ids = toks(x)
             if (key == "tokens" and ids and ids == toks(y) and ids[-1] in eos_ids
-                    and (vx, vy) == (len(ids), len(ids) - 1)):
+                    and dy.get("finish_reason") != "length" and (vx, vy) == (len(ids), len(ids) - 1)):
                 note(INTENDED, f"[{i}] tokens {vx}->{vy} (terminal EOS {ids[-1]} not counted)")
             # Intended diff 3: a stop on the last budget token is `stop`.
             elif key == "finish_reason" and sc == "eos_budget" and (vx, vy) == ("length", "stop"):
@@ -991,6 +1000,22 @@ def self_test():
     legacy = [{**r("ab", tokens=3, finish_reason="stop"), "ids": ids(1, 2, 3)}]
     assert st("cold", legacy, [{**r("ab", tokens=2, finish_reason="stop"), "ids": ids(1, 2, 3)}], **eos) == "diff"
     assert st("cold", same, [r("ab", tokens=2, finish_reason="stop")], **eos) == "diff"  # no ids
+    # the allowance is exactly ids -> ids - 1, not any one-token drop
+    assert st("cold", [{**r("ab", tokens=2, finish_reason="stop"), "ids": ids(1, 2, 9)}],
+              [{**r("ab", tokens=1, finish_reason="stop"), "ids": ids(1, 2, 9)}], **eos) == "diff"
+    # an EOS below min_tokens on an engine length finish is counted (HIPF-669 N1)
+    eos_len = [{**r("ab", tokens=3, finish_reason="length"), "ids": ids(1, 9, 9)}]
+    assert st("cold", eos_len, eos_len, **eos) == "equal"
+    assert st("cold", eos_len, [{**eos_len[0], "done": {"tokens": 2, "finish_reason": "length"}}], **eos) == "diff"
+    # legacy `length` on its last budget token vs engine `stop`: the EOS still is not counted
+    stop9 = {**r("ab", tokens=2, finish_reason="stop"), "ids": ids(1, 2, 9)}
+    assert st("eos_budget", [stop9, {**r("ab", tokens=3, finish_reason="length"), "ids": ids(1, 2, 9)}],
+              [stop9, stop9], **eos) == "intended"
+    # Qwen4 declares two terminators; min_tokens makes the first one ordinary (HIPF-669 S1)
+    qwen = {"eos_ids": [248046, 248044]}
+    two = ids(9405, 248046, 198, 248044)
+    assert st("cold", [{**r("ab", tokens=4, finish_reason="stop"), "ids": two}],
+              [{**r("ab", tokens=3, finish_reason="stop"), "ids": two}], **qwen) == "intended"
     assert st("cold", same, [r("ab", tokens=1, finish_reason="stop")]) == "diff"
     assert st("cold", [r("ab", tokens=3, finish_reason="length")],
               [r("ab", tokens=2, finish_reason="length")]) == "diff"
@@ -1497,7 +1522,7 @@ def conc_self_test():
     # count (EOS counted) fails, and so does an EOS the route does not declare
     def counted(n):
         x = req()
-        x["done"]["tokens"] = n
+        x["done"].update(tokens=n, finish_reason="stop")
         return x
     arms = lambda n: {"legacy-noslots": conc_arm("legacy", "noslots"),
                       "engine-noslots": conc_arm("engine", "noslots", k4=counted(n))}
@@ -1505,6 +1530,10 @@ def conc_self_test():
     assert judge_conc(arms(1), grid, True, [98])["ok"]
     assert "engine-noslots: done.tokens 1" in judge_conc(arms(2), grid, True, [98])["fails"]
     assert "engine-noslots: done.tokens 1" in judge_conc(arms(1), grid, True)["fails"]
+    # every k is counted: k=1 multi-turn follow-ups also run in a lane (HIPF-669 N2)
+    k1 = arms(1)
+    k1["engine-noslots"]["reqs"]["stateless/1/1/0/0"] = counted(2)
+    assert "engine-noslots: done.tokens 1" in judge_conc(k1, grid, True, [98])["fails"]
     # k=1 bound is 2 % (HIPF-619 S1)
     assert not cj(eng=conc_arm("engine", "noslots", tau=2.93), leg=conc_arm("legacy", "noslots", tau=3.0), c={})["ok"]
     assert cj(eng=conc_arm("engine", "noslots", tau=2.95), leg=conc_arm("legacy", "noslots", tau=3.0), c={})["ok"]
@@ -1730,6 +1759,18 @@ def batch_self_test():
     p0["done"]["tokens"] = 1
     assert batch_checks(rows(P0=p0), True, eos_ids=[98])["ok"]
     assert batch_checks(rows(P0=p0), False, eos_ids=[])["ok"]  # the legacy reference is not counted
+    # negative controls (HIPF-669): a stop-string terminal gets no allowance; a length
+    # finish counts its EOS (below min_tokens); a count without ids fails
+    def counted_row(text, n, finish="stop", ids=None):
+        x = row(text, finish=finish)
+        x["done"]["tokens"] = n
+        if ids is not None:
+            x["ids"] = ids
+        return x
+    for p0, ok in ((counted_row("ac", 1), False), (counted_row("ac", 2), True),
+                   (counted_row("ab", 2, "length"), True), (counted_row("ab", 1, "length"), False),
+                   (counted_row("ab", 2, ids=[]), False), (counted_row("", 0, ids=[]), True)):
+        assert (miscounted({"P0": p0}, [98]) == []) == ok, (p0, ok)
     assert batch_checks(rows(P1r=row("cd", cached=0)), True)["fails"] == [
         "P1r reused 0 < 7 (its committed turn 0)", "P1r reused 0 < control P~1 7 (the abort lost reuse)"]
     assert batch_checks(rows(**{"D~1": row("ef", cached=3)}), True)["fails"] == ["D~1 reused 3 < 7 (its committed turn 0)"]
