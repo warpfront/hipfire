@@ -10,7 +10,9 @@ use crate::tables::KernelRegistry;
 use crate::types::*;
 #[allow(unused_imports)]
 use hip_bridge;
-use rdna_compute::tensor_ops::{bf16_scaled_add, Bf16ScaledAdd};
+use rdna_compute::tensor_ops::{
+    bf16_scaled_add, bf16_scaled_add_batched, Bf16ScaledAdd, Bf16ScaledAddBatched,
+};
 use rdna_compute::{DType, Gpu, GpuTensor};
 use std::cell::OnceCell;
 use std::sync::{LazyLock, OnceLock};
@@ -4133,6 +4135,59 @@ mod mixed_dispatch_tests {
         // and assert equality against the per-rank mixed reference.
     }
 }
+
+/// The BF16-recipe shared expert whose router, selector and shared projections all read the
+/// natural (unrotated) activation: a BF16 router and selector, BF16 or Q8_0 gate/up (one dtype,
+/// no AWQ divide) and a BF16 or Q8_0 down, under the `shared_after_combine` BF16 recipe. These
+/// layers run on the generic route's k8 router and routed kernels with the shared expert added
+/// after the combine, exactly as the sealed grouped route orders it.
+fn natural_shared_dtypes(
+    recipe: crate::families::moe::MoeRecipe,
+    router: &WeightRef<'_>,
+    selector: &WeightRef<'_>,
+    gate: &WeightRef<'_>,
+    up: &WeightRef<'_>,
+    down: &WeightRef<'_>,
+) -> bool {
+    recipe.bf16_round_trip()
+        && recipe.shared_after_combine()
+        && [router.dtype, selector.dtype] == [DType::BF16; 2]
+        && matches!(gate.dtype, DType::BF16 | DType::Q8_0)
+        && up.dtype == gate.dtype
+        && matches!(down.dtype, DType::BF16 | DType::Q8_0)
+        && [router, selector, gate, up, down]
+            .iter()
+            .all(|w| w.awq_scale.is_none())
+}
+
+/// [`natural_shared_dtypes`] of a decode call.
+fn natural_shared_decode(p: &crate::families::moe::MoeParams<'_>) -> bool {
+    p.shared.as_ref().is_some_and(|shared| {
+        natural_shared_dtypes(
+            p.recipe,
+            &p.router,
+            &shared.weights.selector,
+            &shared.weights.gate,
+            &shared.weights.up,
+            &shared.weights.down,
+        )
+    })
+}
+
+/// [`natural_shared_dtypes`] of a prefill call.
+fn natural_shared_prefill(p: &crate::families::moe::MoePrefillParams<'_>) -> bool {
+    p.prelude.shared.as_ref().is_some_and(|shared| {
+        natural_shared_dtypes(
+            p.recipe,
+            &p.prelude.router,
+            &shared.weights.selector,
+            &shared.weights.gate,
+            &shared.weights.up,
+            &shared.weights.down,
+        )
+    })
+}
+
 fn prefill_shared_gemm_key(dtype: DType) -> Option<KernelKey> {
     Some(match dtype {
         DType::Q8_0 => KernelKey::GemmQ8_0BatchedChunked,
@@ -4266,6 +4321,19 @@ pub(super) fn prefill_shared_gate_up_stage(
         return Err(DispatchError::Hip(
             "shared gate/up received a prepared IU4 token but the route is not admitted".into(),
         ));
+    }
+    if natural_shared_prefill(p) {
+        // BF16 recipe: the selector and the shared gate/up are batched projections of the
+        // natural activation (BF16 rows through the native BF16 x F32 GEMM, a Q8_0 gate/up
+        // pair through the batched Q8_0 GEMM). Their readers round what they read.
+        for (weight, out) in [
+            (&shared.weights.selector, shared.scalar),
+            (&shared.weights.gate, shared.gate_out),
+            (&shared.weights.up, shared.up_out),
+        ] {
+            qt44_qt53_prefill::batch_projection(gpu, weight, p.x_norm_batch, out, n)?;
+        }
+        return Ok(());
     }
     let selector_x = match shared.weights.selector.dtype {
         DType::Q8_0 | DType::F32 => p.x_norm_batch,
@@ -4742,6 +4810,19 @@ fn prefill_shared_activation_stage(
             DispatchError::Hip("shared activation requires shared weights".into())
         })?;
     let down = &shared.weights.down;
+    if natural_shared_prefill(p) {
+        // BF16 recipe: SwiGLU of the rounded gate/up in the natural basis (no rotation for a
+        // BF16 or Q8_0 down) with the selector's round trip and sigmoid in the same launch.
+        let live = p.batch_size * shared.intermediate;
+        let (gate, up, hidden) = (
+            shared.gate_out.sub_offset(0, live),
+            shared.up_out.sub_offset(0, live),
+            shared.rotated.sub_offset(0, live),
+        );
+        gpu.shared_expert_activation_bf16_f32(&gate, &up, &hidden, shared.scalar, p.batch_size)
+            .map_err(|e| DispatchError::Hip(e.to_string()))?;
+        return Ok(None);
+    }
     if prefill_shared_down_producer_fused_admitted(gpu, p) {
         let (k, n) = (shared.intermediate, p.batch_size);
         let reservation = gpu
@@ -4812,6 +4893,24 @@ fn prefill_shared_down_stage(
         shape: vec![p.batch_size * dim],
         dtype: DType::F32,
     };
+    if natural_shared_prefill(p) {
+        // BF16-recipe shared down over the natural-basis activation the shared activation
+        // stage left in `rotated`: the projection into F32 rows, then the source BF16 scaled
+        // add (it rounds the residual, the rows and the selector it reads).
+        let out = down_tmp();
+        qt44_qt53_prefill::batch_projection(gpu, down, shared.rotated, &out, p.batch_size)?;
+        return bf16_scaled_add_batched(
+            gpu,
+            &Bf16ScaledAddBatched {
+                residual: p.routed_out.unwrap_or(p.x_batch),
+                value: &out,
+                scalar: shared.scalar,
+                rows: p.batch_size,
+                elements: dim,
+            },
+        )
+        .map_err(|error| DispatchError::Hip(error.to_string()));
+    }
     match down.dtype {
         DType::MQ4G256 => gpu
             .gemv_hfq4g256_residual_sigmoid_scaled_gpu_batched(
@@ -5074,7 +5173,8 @@ fn decode_gate_side_stage(
                 shared_up_w.m,
                 p.router.k,
             ))?;
-        } else if route.is_some_and(MoeRouteCapability::is_qt44_qt53_grouped)
+        } else if (route.is_some_and(MoeRouteCapability::is_qt44_qt53_grouped)
+            || natural_shared_decode(p))
             && [&p.router, shared_expert_gate, shared_gate_w, shared_up_w]
                 .iter()
                 .all(|w| w.awq_scale.is_none() && w.k == p.router.k)
@@ -5474,7 +5574,9 @@ fn decode_shared_down_stage(
     // still ran above (fused with the router GEMV) — only the down/accumulate
     // is skipped here. Accumulates into `out_target` (= the EP partial when
     // `routed_out` is set, else `x_residual`).
-    if route.is_some_and(MoeRouteCapability::is_qt44_qt53_grouped) && !p.skip_shared {
+    if (route.is_some_and(MoeRouteCapability::is_qt44_qt53_grouped) || natural_shared_decode(p))
+        && !p.skip_shared
+    {
         #[cfg(feature = "deltanet")]
         {
             // Single-row decode consumes only selector scalar[0] for the
@@ -6910,7 +7012,8 @@ fn decode_combine_stage(
     // The grouped route's shared stage then adds into this same target with
     // `bf16_scaled_add`, which rounds the residual it reads: the round trip is
     // owed only when nothing follows (mirrors the grouped prefill combine).
-    let shared_add_follows = route.is_some_and(MoeRouteCapability::is_qt44_qt53_grouped)
+    let shared_add_follows = (route.is_some_and(MoeRouteCapability::is_qt44_qt53_grouped)
+        || natural_shared_decode(p))
         && p.recipe.shared_after_combine()
         && !p.skip_shared
         && p.ep_mode == crate::families::moe::MoeEpMode::None;

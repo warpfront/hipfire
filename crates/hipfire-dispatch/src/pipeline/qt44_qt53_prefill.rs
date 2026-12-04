@@ -638,7 +638,7 @@ fn gateup_rotates_f16(gpu: &Gpu, p: &MoePrefillParams<'_>, use_path2: bool) -> b
         })
 }
 
-fn batch_projection(
+pub(super) fn batch_projection(
     gpu: &mut Gpu,
     weight: &WeightRef<'_>,
     x: &GpuTensor,

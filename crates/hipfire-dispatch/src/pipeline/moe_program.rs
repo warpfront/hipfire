@@ -1306,11 +1306,25 @@ impl<'a> SealedMoeOp<'a> {
                 let carry = self.prefill_router_carries_shared_iu4(gpu, params);
                 let prelude = &params.prelude;
                 let x = match prelude.router.dtype {
-                    rdna_compute::DType::Q8_0 | rdna_compute::DType::F32 => params.x_norm_batch,
+                    rdna_compute::DType::Q8_0
+                    | rdna_compute::DType::F32
+                    | rdna_compute::DType::BF16 => params.x_norm_batch,
                     _ => params.x_rot_batch,
                 };
                 let result = match prelude.q8_router_policy {
                     _ if carry => self.router_projection_carrying_shared_iu4(gpu, params),
+                    // A BF16 router reads the natural activation (the BF16 recipe's router
+                    // projection, as the grouped route's `batch_projection`).
+                    _ if prelude.router.dtype == rdna_compute::DType::BF16 => {
+                        super::project_weight(
+                            gpu,
+                            &prelude.router,
+                            x,
+                            prelude.router_logits,
+                            params.batch_size,
+                            None,
+                        )
+                    }
                     // F16 router mirror over the F16 input basis (Maple).
                     _ if prelude.router.dtype == rdna_compute::DType::F16 => gpu
                         .gemm_f16_x_f16_wmma(

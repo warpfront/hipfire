@@ -19,3 +19,12 @@
   sidecar, the NPU trunk, the trunk overlay, EP reserve sharing, the PLE hot
   store and the batched MTP append) stay off for the new profile. The Flash-Next
   route declaration, its kernels and its numerics are unchanged.
+
+- **Added: the generic MoE route runs the BF16-recipe shared expert.** A MoE
+  layer with a BF16 router and selector, BF16 or Q8_0 shared gate/up and a BF16
+  or Q8_0 shared down under the `shared_after_combine` BF16 recipe now runs on the
+  generic route without a sealed-route declaration: the router and shared
+  projections read the natural activation, the shared activation applies the
+  selector round trip and sigmoid, and the shared down folds in with the source
+  BF16 scaled add after the combine, for decode and prefill. Layers on the sealed
+  grouped route take the same stages as before.
