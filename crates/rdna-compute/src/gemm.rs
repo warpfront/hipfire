@@ -651,6 +651,32 @@ pub(crate) fn hc_down_fused_selected(
 /// arm is slower below ~450; the others break even or win).
 pub const QWEN4_F16_WMMA_MIN_TOKENS: usize = 512;
 
+/// Top-k of the 35B-A3B Qwen4 routed experts (one X row per pick on the down).
+pub(crate) const QWEN4_MOE_DOWN_WMMA_35B_TOP_K: usize = 8;
+
+/// Whether the generic grouped qt53 down of the 35B geometry (`m == 2048`,
+/// `k == 512`, top-8) takes the gfx11 F16 WMMA grouped down
+/// (`gemm_mq4g128v2_moe_grouped_wmma_gfx1151`, F32 Y rows) instead of the
+/// portable `Multirow` kernel: gfx11 wave32 WMMA, shipped expert layout, one X
+/// row per slot, and at least [`QWEN4_F16_WMMA_MIN_TOKENS`] tokens of
+/// `route_slots` (raw slots, `tokens * 8` here). The Flash-Next geometry
+/// (2560 / 640 / top-10) keeps its own predicate.
+pub(crate) fn qwen4_moe_down_wmma_35b_applies(
+    wmma_w32: bool,
+    planar: bool,
+    m: usize,
+    k: usize,
+    x_row_div: usize,
+    route_slots: usize,
+) -> bool {
+    wmma_w32
+        && !planar
+        && m == 2048
+        && k == 512
+        && x_row_div == 1
+        && route_slots >= QWEN4_F16_WMMA_MIN_TOKENS * QWEN4_MOE_DOWN_WMMA_35B_TOP_K
+}
+
 /// The capability half of the Qwen4 F16 WMMA route, the ONE predicate behind
 /// both the runtime ([`Gpu::qwen4_f16_wmma_applies`]) and the placement census
 /// of the model-lifetime BF16 -> F16 weight shadows
@@ -57134,6 +57160,30 @@ mod lds_epi_tests {
 #[cfg(test)]
 mod route_selector_tests {
     use super::*;
+
+    #[test]
+    fn qwen4_moe_down_wmma_35b_geometry_and_window_table() {
+        // (wmma_w32, planar, m, k, x_row_div, tokens, expected); slots = tokens * 8
+        for (wmma, planar, m, k, row_div, tokens, want) in [
+            (true, false, 2048, 512, 1, 512, true),
+            (true, false, 2048, 512, 1, 2048, true),
+            (true, false, 2048, 512, 1, 511, false),
+            (true, false, 2048, 512, 1, 8, false),
+            (false, false, 2048, 512, 1, 2048, false),
+            (true, true, 2048, 512, 1, 2048, false),
+            (true, false, 2048, 512, 8, 2048, false),
+            (true, false, 2560, 640, 1, 2048, false),
+            (true, false, 2048, 640, 1, 2048, false),
+            (true, false, 2560, 512, 1, 2048, false),
+            (true, false, 4096, 512, 1, 2048, false),
+        ] {
+            assert_eq!(
+                qwen4_moe_down_wmma_35b_applies(wmma, planar, m, k, row_div, tokens * 8),
+                want,
+                "wmma={wmma} planar={planar} m={m} k={k} x_row_div={row_div} tokens={tokens}",
+            );
+        }
+    }
 
     #[test]
     fn qwen4_moe_down_twin_window_and_shape_table() {

@@ -3573,9 +3573,10 @@ fn dispatch_grouped_gemm_role(
         // grouped slot -> `sorted_slot_index` flat (skipped when -1) ->
         // `x_row = flat / x_row_div`, F32 X/Y (:27-28), unweighted F32 grouped
         // rows (:116) that the existing `moe_down_combine_grouped_k8` folds.
-        // A3B m=2048/k=512 is neither the 2560/640 WMMA / twin / O8R16
-        // specialization (rdna-compute moe.rs `gemm_mq4g128v2_moe_grouped_top10`),
-        // so it runs Multirow.
+        // A3B m=2048/k=512 is not the 2560/640 WMMA / twin / O8R16
+        // specialization; on gfx11 at >= 512 tokens (top-8) it takes the F16
+        // WMMA grouped down (rdna-compute `qwen4_moe_down_wmma_35b_applies`),
+        // otherwise it runs Multirow.
         return hip!(gpu.gemm_mq4g128v2_moe_grouped_top10(
             ptrs,
             tile_ids,

@@ -4097,7 +4097,17 @@ impl Gpu {
         // F16 WMMA grouped down, 8.6 -> 5.4 ms at 1131 tokens.  Not
         // bit-exact (F16 dequant/inputs); gated by KLD against the BF16
         // source like the gate/up arm.
-        if x_row_div == 1 && self.qwen4_moe_down_wmma_applies(m, k, x_src_rows) {
+        if x_row_div == 1
+            && (self.qwen4_moe_down_wmma_applies(m, k, x_src_rows)
+                || crate::gemm::qwen4_moe_down_wmma_35b_applies(
+                    self.arch_caps.has_wmma_w32(),
+                    self.mq4_experts_planar,
+                    m,
+                    k,
+                    x_row_div,
+                    self.route_rows(x_src_rows),
+                ))
+        {
             // Uncached: the activation buffer is reused with new contents per layer.
             let xp = self.convert_fp16_x_uncached(x_src, x_src_rows * k)?;
             return self.gemm_mq4g128v2_moe_grouped_wmma_gfx1151(
