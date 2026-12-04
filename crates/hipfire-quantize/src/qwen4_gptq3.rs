@@ -1169,15 +1169,17 @@ fn write_atomic(path: &Path, bytes: &[u8]) -> Result<(), String> {
 }
 
 fn peak_rss_kib() -> u64 {
-    // SAFETY: `getrusage` only writes the zero-initialized struct we pass.
-    unsafe {
-        let mut usage: libc::rusage = std::mem::zeroed();
-        if libc::getrusage(libc::RUSAGE_SELF, &mut usage) == 0 {
-            usage.ru_maxrss as u64
-        } else {
-            0
+    #[cfg(unix)]
+    {
+        // SAFETY: `getrusage` only writes the zero-initialized struct we pass.
+        unsafe {
+            let mut usage: libc::rusage = std::mem::zeroed();
+            if libc::getrusage(libc::RUSAGE_SELF, &mut usage) == 0 {
+                return usage.ru_maxrss as u64;
+            }
         }
     }
+    0
 }
 
 struct LayerContext<'a> {
