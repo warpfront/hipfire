@@ -118,6 +118,7 @@ def test_flash_next_xts_wire_contract():
         "qwen3.8:flash-next-mq6q8-pleq8",
         "qwen3.6:27b",
         "qwen3.6:27b-draft",
+        "inkling2:mini-mq4",
     ):
         assert tag not in models and tag not in curated
     for retired_file in (
@@ -125,6 +126,7 @@ def test_flash_next_xts_wire_contract():
         "qwen3.8-flash-next.mq6q8-pleq8",
         "qwen3.6-27b.mq4",
         "qwen36-27b-dflash-mq4.hfq",
+        "inkling2-mini-mq4.hfq",
     ):
         assert not any(entry.get("file") == retired_file for entry in models.values())
         assert not any(

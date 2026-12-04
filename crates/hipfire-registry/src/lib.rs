@@ -845,6 +845,28 @@ pub const RETIRED_MODELS: &[RetiredModel] = &[
         min_p: Some(0.0),
         replacement: "qwen3.8:27b-draft-mq4",
     },
+    // Retired 2026-12: the uniform MQ4 RTN, superseded by the MQ4 XT default.
+    // The file was pruned from Raufaser/Inkling-2-Mini-hipfire-MQ4, so the tag
+    // no longer resolves to a download; the pin keeps a verified local copy
+    // runnable. Digest is the local artifact's SHA-256, presumed byte-identical
+    // to the pruned upload (size matches the published 13927188480 B).
+    RetiredModel {
+        tag: "inkling2:mini-mq4",
+        repo: "Raufaser/Inkling-2-Mini-hipfire-MQ4",
+        file: "inkling2-mini-mq4.hfq",
+        sha256: "9536b3fde8f38511032df41aaf1124cc81cb839a9deeb333c650a0b2961eebe3",
+        size_bytes: 13_927_188_480,
+        size_gb: 13.93,
+        min_vram_gb: 16.0,
+        desc: "Inkling-2-Mini (arch 24) uniform MQ4 RTN (MQ4G256V2 dense, MQ4G256 \
+               experts), by Raufaser; retired 2026-12, superseded by \
+               inkling2:mini-mq4-xts. Replaced by inkling2:mini-mq4-xts.",
+        arch_id: 24,
+        quant: "mq4",
+        default_kv_mode: None,
+        min_p: None,
+        replacement: "inkling2:mini-mq4-xts",
+    },
 ];
 
 /// The pin in `pins` named by `input`: its exact tag or its bare file name. A
@@ -3586,7 +3608,8 @@ mod tests {
                 "qwen3.8:flash-next-rtn-asym",
                 "qwen3.8:flash-next-mq6q8-pleq8",
                 "qwen3.6:27b",
-                "qwen3.6:27b-draft"
+                "qwen3.6:27b-draft",
+                "inkling2:mini-mq4"
             ]
         );
         let rtn = &RETIRED_MODELS[0];
@@ -3618,6 +3641,14 @@ mod tests {
             draft.sha256,
             "bd8c4f07ae80fe1385bf2606af9a7ba0daa18ca8daec50916f2a489054c44e70"
         );
+        let mini = &RETIRED_MODELS[4];
+        assert_eq!(mini.file, "inkling2-mini-mq4.hfq");
+        assert_eq!(mini.size_bytes, 13_927_188_480);
+        assert_eq!(
+            mini.sha256,
+            "9536b3fde8f38511032df41aaf1124cc81cb839a9deeb333c650a0b2961eebe3"
+        );
+        assert_eq!(mini.entry().default_kv_mode, None);
         for (pin, repo, replacement, arch_id) in [
             (rtn, FLASH_NEXT_XTS_REPO, "qwen3.8:flash-next", 16),
             (pleq8, FLASH_NEXT_XTS_REPO, "qwen3.8:flash-next", 16),
@@ -3627,6 +3658,12 @@ mod tests {
                 "hipfire-models/qwen3.6-27b",
                 "qwen3.8:27b-draft-mq4",
                 20,
+            ),
+            (
+                mini,
+                "Raufaser/Inkling-2-Mini-hipfire-MQ4",
+                "inkling2:mini-mq4-xts",
+                24,
             ),
         ] {
             assert_eq!(pin.repo, repo, "{}", pin.tag);

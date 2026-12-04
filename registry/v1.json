@@ -2542,20 +2542,6 @@
       "arch_id": 24,
       "quant": "mq4"
     },
-    "inkling2:mini-mq4": {
-      "repo": "Raufaser/Inkling-2-Mini-hipfire-MQ4",
-      "file": "inkling2-mini-mq4.hfq",
-      "size_gb": 13.93,
-      "min_vram_gb": 16,
-      "desc": "Inkling-2-Mini (arch 24) uniform MQ4 RTN (MQ4G256V2 dense, MQ4G256 experts), the first Inkling-2 artifact, by Raufaser. Superseded as the default by `inkling2:mini-mq4-xts` (WT2 KLD 0.0328 vs 0.0202 on gfx1201). Text-only; single-stream greedy, speculation off.",
-      "recommended_settings": {
-        "temperature": 1.0
-      },
-      "sha256": "9536b3fde8f38511032df41aaf1124cc81cb839a9deeb333c650a0b2961eebe3",
-      "size_bytes": 13927188480,
-      "arch_id": 24,
-      "quant": "mq4"
-    },
     "inkling2:mini-mq3-xts": {
       "repo": "Raufaser/Inkling-2-Mini-hipfire-MQ4",
       "file": "inkling2-mini-mq3-xts.hfq",
