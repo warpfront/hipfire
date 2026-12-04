@@ -150,22 +150,6 @@ impl Drop for BatchTerminalCleanup {
     }
 }
 
-fn emit_first_batch_cancel(
-    stdout: &mut dyn Write,
-    route: hipfire_generate::ar::GenerationRoute,
-    id: &str,
-    attempt_id: u64,
-    admission: BatchGeneration,
-) {
-    let _scope = BatchAttemptScope::enter_for_generation(id, attempt_id, admission);
-    hipfire_generate::ar::emit_generation_start(route, stdout, id, false);
-    hipfire_generate::batch::publish_terminal(
-        stdout,
-        || batch_clear_terminal_at_generation(id, attempt_id, admission),
-        |out| hipfire_generate::ar::emit_active_route_cancel(out, id, 0),
-    );
-}
-
 /// Emit a terminal error for a generate key announced by the reader.
 ///
 /// Admission failures happen before the singleton terminal transaction is
@@ -4239,7 +4223,7 @@ fn main() {
                         let _ = batch_transition_to_queued(id, gen_attempt_id, admission);
                         // If already aborted, emit cancelled and do not enqueue.
                         if batch_check_abort(id, gen_attempt_id, admission) {
-                            emit_first_batch_cancel(
+                            request_guards::emit_first_batch_cancel(
                                 &mut stdout,
                                 if qwen4_lanes {
                                     engine_route

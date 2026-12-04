@@ -1,4 +1,5 @@
-use crate::{emit_first_batch_cancel, BatchTerminalCleanup, TERMINAL_TEST_LOCK};
+use crate::request_guards::emit_first_batch_cancel;
+use crate::{BatchTerminalCleanup, TERMINAL_TEST_LOCK};
 use hipfire_engine::terminal::{
     batch_announce_terminal, batch_apply_terminal_control, batch_check_abort,
     batch_clear_terminal_at_generation, batch_terminal_generation, batch_transition_to_queued,
