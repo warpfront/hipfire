@@ -7765,6 +7765,16 @@ fn expert_iu4_require_plan(
     Ok(())
 }
 
+/// Whether the call's admitted capability computes the A8 (int8 per-128 activation) numerics:
+/// the stages launch the int8 producers and signed-IU8 GEMMs of `qwen4_moe_ep_a8` over the same
+/// operands, tile contracts and BF16 grouped rows as the A4 chain (the combine stage is shared).
+fn expert_iu4_is_a8(p: &crate::families::moe::MoePrefillParams<'_>) -> bool {
+    p.expert_iu4.is_some_and(|(spec, _)| {
+        spec.numerics
+            == crate::families::moe_expert_iu4::ExpertNumerics::SymmetricA8Bf16SlotsF32OrderedCombine
+    })
+}
+
 /// F32 `x_norm_batch` (not `x_rot_batch`) -> FWHT256/C2 A4 -> symmetric gate/up
 /// with the SwiGLU epilogue into BF16 `y_gate_up_grouped [grouped_rows, I]`.
 fn prefill_expert_iu4_gate_up_stage(
@@ -7779,6 +7789,21 @@ fn prefill_expert_iu4_gate_up_stage(
         plan.intermediate,
         "gate/up rows",
     )?;
+    if expert_iu4_is_a8(p) {
+        let xq = hip!(gpu.qwen4_moe_rotate256_i8(p.x_norm_batch, plan.hidden, plan.rows))?;
+        return hip!(gpu.gemm_qwen4_moe_gate_up_silu_a8_sym(
+            p.expert_gate_up_ptrs,
+            p.expert_tile_ids,
+            p.sorted_slot_index,
+            &xq,
+            &y,
+            2 * plan.intermediate,
+            plan.hidden,
+            plan.k_top,
+            plan.grouped_rows,
+            plan.rows,
+        ));
+    }
     let xq = hip!(gpu.qwen4_moe_rotate256_i4(p.x_norm_batch, plan.hidden, plan.rows))?;
     hip!(gpu.gemm_qwen4_moe_gate_up_silu_iu4_sym(
         p.expert_gate_up_ptrs,
@@ -7816,6 +7841,27 @@ fn prefill_expert_iu4_down_stage(
         plan.hidden,
         "down rows",
     )?;
+    if expert_iu4_is_a8(p) {
+        let xq = hip!(gpu.qwen4_moe_rotate128_i8(
+            &h,
+            p.sorted_slot_index,
+            plan.intermediate,
+            plan.grouped_rows,
+            plan.total_slots,
+        ))?;
+        return hip!(gpu.gemm_qwen4_moe_down_a8_sym(
+            p.expert_down_ptrs,
+            p.expert_tile_ids,
+            p.sorted_slot_index,
+            &xq,
+            &y,
+            plan.hidden,
+            plan.intermediate,
+            1,
+            plan.grouped_rows,
+            plan.total_slots,
+        ));
+    }
     let xq = hip!(gpu.qwen4_moe_rotate128_i4_gp(
         &h,
         p.sorted_slot_index,

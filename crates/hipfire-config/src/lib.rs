@@ -3133,7 +3133,7 @@ pub static FIELDS: &[ConfigField] = &[
         Kernel,
         true,
         "HIPFIRE_QWEN4_MOE_EP_A8",
-        "Qwen4 Flash-Next A8 routed-MoE chain on exact gfx1201: auto (default) runs it only inside expert-parallel forwards below the owner-routed floor; true runs it in every forward it serves; false keeps the A4 chain everywhere."
+        "Qwen4 A8 routed-MoE chain on exact gfx1201: auto (default) runs it inside expert-parallel forwards below the owner-routed floor (Flash-Next) and in the generic-route expert prefill of a non-Flash-Next geometry (Qwen4-35B-A3B); true runs it in every forward it serves; false keeps the A4 chain (Flash-Next) and the F32 expert route (generic route)."
     ),
     process_auto_bool_field!(
         "kernel.mq6_i8",

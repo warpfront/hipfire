@@ -361,7 +361,7 @@ daemon after changing one.
 | `kernel.hidden_scatter_fuse_off` | `HIPFIRE_HIDDEN_SCATTER_FUSE_OFF` | `false` | `true` restores the DFlash hidden-ring row-copy loops (reference arm). |
 | `kernel.gate_up_bt` | `HIPFIRE_GATE_UP_BT` | `true` | `false` keeps the one-tile (bt1) gfx12 MQ V2 WMMA projection kernel at every batch; pinned by `docs/configs/batched-redline-pm4-product.toml`. |
 | `kernel.a4_slab` | `HIPFIRE_A4_SLAB` | `true` | `false` keeps the token-order gfx1201 A4 activation layout instead of the B-1 slab layout (byte-identical values). |
-| `kernel.qwen4_moe_ep_a8` | `HIPFIRE_QWEN4_MOE_EP_A8` | `"auto"` | Qwen4 A8 routed-MoE chain on exact gfx1201: `auto` inside EP prefill below the owner-routed floor only, `true` in every forward it serves, `false` never. |
+| `kernel.qwen4_moe_ep_a8` | `HIPFIRE_QWEN4_MOE_EP_A8` | `"auto"` | Qwen4 A8 routed-MoE chain on exact gfx1201: `auto` inside EP prefill below the owner-routed floor only, `true` in every forward it serves, `false` never. The generic-route prefill of a non-Flash-Next geometry (Qwen4-35B-A3B) runs it on `auto` and `true`; `false` keeps its F32 expert route. |
 | `attention.qwen4_qsa_wmma_gather` | `HIPFIRE_QWEN4_QSA_WMMA_GATHER` | `true` | `false` keeps Qwen4 QSA prefill attention on the hg4 kernel instead of the gathered F16 WMMA route. |
 | `attention.qwen4_qsa_pooled_bf16` | `HIPFIRE_QWEN4_QSA_POOLED_BF16` | `true` | `false` drops the BF16 mirror of the pooled QSA index keys (exact gfx1151). |
 | `diagnostic.dump_hidden` | `HIPFIRE_DUMP_HIDDEN` | `null` | A file prefix arms the hidden-state / router-logit dumps (the empty string too). |

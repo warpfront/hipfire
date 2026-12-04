@@ -161,17 +161,24 @@ request (`Gpu::qwen4_moe_sym_iu4_requested`), so one flag moves both.
 
 A QT44/QT53 layer of a routed-expert geometry the Flash-Next fixed-shape kernels do not
 serve (Qwen4-35B-A3B: 256 experts, top-8, hidden 2048, intermediate 512) declares no sealed
-route policy and lowers through the generic grouped prefill, whose routed experts run the
-F32 expert route by default (no W4A8 grouped kernel serves a qt53 down at that geometry; the
-Flash-Next A8 down kernel is written for K = 640 / top-10). Setting `developer.moe_sym_iu4`
-to `true` (`HIPFIRE_MOE_SYM_IU4=1`) opts the layer into the A3B-class symmetric IU4 expert
-capability (`MoePrefillParams::expert_iu4`, the route Qwen3.5 symmetric-expert artifacts
-run) when its headers verified symmetric at load (`developer.qwen4_moe_sym_iu4`): routed
-gate/up, SwiGLU, down and combine then run the int4-activation grouped kernels, about 25x
-faster than the F32 down fallback but with a measured KLD cost; the router, shared expert,
-PLE and HC stages are unchanged. Flash-Next layers keep their sealed route and numerics.
-The Q8_0 trunk projections of such a profile take the F16 WMMA GEMM in a prefill wider than
-the few-row window (`Gpu::qwen4_q8_prefill_wmma`); Flash-Next keeps the F32-exact scalar one.
+route policy and lowers through the generic grouped prefill. When its headers verified
+symmetric at load (`developer.qwen4_moe_sym_iu4`) it binds the A3B-class expert capability
+(`MoePrefillParams::expert_iu4`, the route Qwen3.5 symmetric-expert artifacts run) with
+**A8 numerics** on exact gfx1201: routed gate/up, SwiGLU, down and combine run the int8
+per-128 activation chain of `qwen4_moe_ep_a8` (FWHT256 / FWHT128 `block_i8_128` producers,
+signed-IU8 grouped GEMMs over the shipped qt44 / qt53 groups, BF16 grouped rows into the
+ordered combine; the kernels read K, M and the tile table at run time and bake no
+Flash-Next extent) instead of the qt53 F32 down fallback. The route is eager-only and
+resident-only (a hipGraph capture or host-mapped experts keep the F32 route), needs the int8
+sidecar reserved at load for the chunk cap, and is withheld on any other architecture.
+`kernel.qwen4_moe_ep_a8` (`HIPFIRE_QWEN4_MOE_EP_A8`) `false`, or the IU4 kill
+(`developer.moe_sym_iu4=false` / `kernel.iu4_prefill=false`), keeps the F32 expert route.
+Setting `developer.moe_sym_iu4` to `true` (`HIPFIRE_MOE_SYM_IU4=1`) selects the int4
+activation (A4) numerics of the same capability instead: faster, but its measured KLD cost
+is why it is opt-in. The router, shared expert, PLE and HC stages are unchanged and
+Flash-Next layers keep their sealed route and numerics. The Q8_0 trunk projections of such
+a profile take the F16 WMMA GEMM in a prefill wider than the few-row window
+(`Gpu::qwen4_q8_prefill_wmma`); Flash-Next keeps the F32-exact scalar one.
 
 On gfx1151, Flash-Next prefill tiles of 48 to 511 rows (agent-turn appends,
 tool results, short prompt tails) run on the >= 512-row kernel family by

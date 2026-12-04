@@ -4944,7 +4944,8 @@ pub(super) fn select_prefill(
 // host-mapped experts are admitted, only Redline recording is excluded.
 
 use crate::families::moe_expert_iu4::{
-    expert_iu4_admission, ExpertIu4Inputs, ExpertIu4Reject, ExpertIu4Spec, EXPERT_IU4_MIN_ROWS,
+    expert_iu4_admission, ExpertIu4Inputs, ExpertIu4Reject, ExpertIu4Spec, ExpertNumerics,
+    EXPERT_IU4_MIN_ROWS,
 };
 
 /// Grouped-row tile of the symmetric GEMM launchers (`grouped_rows % 16 == 0`).
@@ -4993,6 +4994,14 @@ pub(super) enum ExpertIu4Exclusion {
     /// which is admitted). Plain-AR decode is the only recorded forward, so a
     /// prefill-sized call never meets it in the shipped lifecycle.
     RedlineRecording,
+    /// The A8 chain launches only eagerly: a hipGraph capture (capture, verify or replay) is
+    /// excluded, the int8 producers' sidecar generation is host state a captured launch cannot replay.
+    A8GraphCapture,
+    /// The A8 GEMMs have no host-mapped entries: host-mapped routed experts keep the F32 route.
+    A8HostMapped,
+    /// An activation capture (`HIPFIRE_MOE_ACT_CAPTURE`) or a SwiGLU tap (the Hessian capture) observes the
+    /// F32 grouped chain's intermediates, which the A8 chain never materializes: the F32 route runs.
+    A8ObserverHook,
 }
 
 impl ExpertIu4Exclusion {
@@ -5010,6 +5019,11 @@ impl ExpertIu4Exclusion {
             Self::ActivationDtype => "normalized activation is not F32",
             Self::Capacity(_) => "a buffer, scratch or kernel limit is below the route's need",
             Self::RedlineRecording => "a Redline recording is active",
+            Self::A8GraphCapture => "the A8 chain does not run under a hipGraph capture",
+            Self::A8HostMapped => "the A8 chain has no host-mapped expert entries",
+            Self::A8ObserverHook => {
+                "an activation capture or SwiGLU tap needs the F32 grouped chain"
+            }
         }
     }
 
@@ -5028,6 +5042,9 @@ impl ExpertIu4Exclusion {
             Self::ActivationDtype => 30,
             Self::Capacity(_) => 31,
             Self::RedlineRecording => 32,
+            Self::A8GraphCapture => 35,
+            Self::A8HostMapped => 36,
+            Self::A8ObserverHook => 37,
         }
     }
 }
@@ -5105,6 +5122,9 @@ pub(super) struct ExpertIu4CallShape {
     pub(super) staged_expert_tables: bool,
     /// A Redline recording is capturing this call (not a hipGraph capture).
     pub(super) redline_recording: bool,
+    /// An activation capture or SwiGLU tap is installed: refuses the A8 numerics only (the opt-in A4
+    /// numerics keep their own, long-standing behavior under a tap).
+    pub(super) observer_hook: bool,
 }
 
 /// Extents of the call.
@@ -5143,6 +5163,10 @@ pub(super) struct ExpertIu4Scratch {
     pub(super) gate_x: Option<usize>,
     /// `qwen4_moe_down_i4_scratch`: the down A4 record `[intermediate / 128, slots]`.
     pub(super) down_i4: Option<usize>,
+    /// `int8_mmq_x_scratch`: the shared `block_i8_128` sidecar of the A8 numerics, one buffer for the
+    /// gate/up record `[hidden / 128, rows]` and the down record `[intermediate / 128, slots]` (the two
+    /// producers run one after the other). Unused by the A4 numerics.
+    pub(super) int8_x: Option<usize>,
 }
 
 /// Pure scratch preflight: both sidecars exist and hold the producers' exact
@@ -5164,6 +5188,37 @@ pub(super) fn expert_iu4_scratch_ready(
     match scratch.down_i4 {
         Some(have) if have >= down => {}
         _ => return Err("qwen4_moe_down_i4_scratch"),
+    }
+    Ok(())
+}
+
+/// Pure A8 preflight: the gate/up and down GEMM launch shapes the kernels admit and a shared int8
+/// sidecar that already holds both producers' records, so neither producer grows scratch inside the
+/// sequence. `Err` names the first failing item.
+pub(super) fn expert_a8_ready(
+    dims: &ExpertIu4Dims,
+    scratch: &ExpertIu4Scratch,
+) -> Result<(), &'static str> {
+    use rdna_compute::qwen4_moe_ep_a8 as a8;
+    if !a8::ep_a8_gate_up_shape_ok(
+        dims.intermediate.checked_mul(2).ok_or("a8_gate_up_shape")?,
+        dims.hidden,
+        dims.grouped_rows,
+        dims.k_top,
+    ) {
+        return Err("a8_gate_up_shape");
+    }
+    if !a8::ep_a8_down_shape_ok(dims.down_m, dims.down_k, dims.grouped_rows, 1) {
+        return Err("a8_down_shape");
+    }
+    if !a8::ep_a8_scratch_ready(
+        scratch.int8_x,
+        dims.rows,
+        dims.k_top,
+        dims.hidden,
+        dims.intermediate,
+    ) {
+        return Err("int8_mmq_x_scratch");
     }
     Ok(())
 }
@@ -5317,10 +5372,27 @@ pub(super) fn decide_expert_iu4(f: &ExpertIu4Facts) -> ExpertIu4Decision {
     if !f.x_norm_f32 {
         return exclude(X::ActivationDtype);
     }
+    if spec.numerics == ExpertNumerics::SymmetricA8Bf16SlotsF32OrderedCombine {
+        if f.capturing_graph {
+            return exclude(X::A8GraphCapture);
+        }
+        if f.host_mapped {
+            return exclude(X::A8HostMapped);
+        }
+        if f.shape.observer_hook {
+            return exclude(X::A8ObserverHook);
+        }
+    }
     if let Err(name) = expert_iu4_capacity(d, &f.held) {
         return exclude(X::Capacity(name));
     }
-    if let Err(name) = expert_iu4_scratch_ready(d, &f.scratch) {
+    let scratch_ready = match spec.numerics {
+        ExpertNumerics::SymmetricBf16SlotsF32OrderedCombine => {
+            expert_iu4_scratch_ready(d, &f.scratch)
+        }
+        ExpertNumerics::SymmetricA8Bf16SlotsF32OrderedCombine => expert_a8_ready(d, &f.scratch),
+    };
+    if let Err(name) = scratch_ready {
         return exclude(X::Capacity(name));
     }
     ExpertIu4Decision::Admitted(ExpertIu4Plan {
@@ -5377,7 +5449,12 @@ fn expert_iu4_facts(
     };
     ExpertIu4Facts {
         capability: p.expert_iu4,
-        requested: gpu.moe_sym_iu4_requested(),
+        requested: match p.expert_iu4.map(|(spec, _)| spec.numerics) {
+            Some(ExpertNumerics::SymmetricA8Bf16SlotsF32OrderedCombine) => {
+                gpu.qwen4_generic_moe_a8_requested()
+            }
+            _ => gpu.moe_sym_iu4_requested(),
+        },
         route_rows: gpu.route_rows(p.batch_size),
         min_rows: EXPERT_IU4_MIN_ROWS,
         use_path2: selection.resolution.use_path2,
@@ -5398,6 +5475,8 @@ fn expert_iu4_facts(
             ),
             staged_expert_tables: p.expert_stage_ptrs.is_some(),
             redline_recording: expert_iu4_redline_active(gpu),
+            observer_hook: super::moe_capture::act_capture_enabled()
+                || super::moe_capture::swiglu_tap_installed(),
         },
         routed_gate_up: p.dtypes.routed_gate_up,
         routed_down: p.dtypes.routed_down,
@@ -5430,12 +5509,16 @@ fn expert_iu4_facts(
                 &gpu.scratch.qwen4_moe_down_i4_scratch,
                 gpu.scratch.qwen4_moe_down_i4_scratch_bytes,
             ),
+            int8_x: usable(
+                &gpu.scratch.int8_mmq_x_scratch,
+                gpu.scratch.int8_mmq_x_scratch_bytes,
+            ),
         },
     }
 }
 
 /// Log classes (one rate-limit counter each): admitted 0, each
-/// [`ExpertIu4Reject`] `1 + index`, each exclusion 19..=32, admitted host-mapped 33, admitted
+/// [`ExpertIu4Reject`] `1 + index`, each exclusion 19..=37, admitted host-mapped 33, admitted
 /// resident with the NT8 gate/up entry and the NT4 down entry (the `MoeIu4WideTiles` route) 34.
 const EXPERT_IU4_LOG_CLASSES: usize = 64;
 const EXPERT_IU4_CLASS_ADMITTED_HOST_MAPPED: usize = 33;
@@ -5514,7 +5597,14 @@ pub(super) fn expert_iu4_log_line(
         "arch={arch} rows={} route_rows={} gate_up={:?} down={:?} numerics={:?}",
         f.dims.rows, f.route_rows, spec.gate_up_codec, spec.down_codec, spec.numerics
     );
-    let head = "  moe expert IU4 prefill (HIPFIRE_MOE_SYM_IU4):";
+    let head = match spec.numerics {
+        ExpertNumerics::SymmetricBf16SlotsF32OrderedCombine => {
+            "  moe expert IU4 prefill (HIPFIRE_MOE_SYM_IU4):"
+        }
+        ExpertNumerics::SymmetricA8Bf16SlotsF32OrderedCombine => {
+            "  moe expert A8 prefill (kernel.qwen4_moe_ep_a8):"
+        }
+    };
     match decision {
         ExpertIu4Decision::Unbound => None,
         ExpertIu4Decision::Admitted(plan) => {
@@ -5587,8 +5677,14 @@ fn log_expert_iu4(gpu: &Gpu, f: &ExpertIu4Facts, decision: &ExpertIu4Decision) {
     if expert_iu4_should_log(level, occurrence) {
         if let Some(line) = expert_iu4_log_line(
             gpu.arch.as_str(),
-            gpu.qwen4_moe_sym_kernel()
-                .map_or("unreported", |k| k.module),
+            match f.capability.map(|(spec, _)| spec.numerics) {
+                Some(ExpertNumerics::SymmetricA8Bf16SlotsF32OrderedCombine) => {
+                    rdna_compute::qwen4_moe_ep_a8::EP_A8_GEMM_MODULE
+                }
+                _ => gpu
+                    .qwen4_moe_sym_kernel()
+                    .map_or("unreported", |k| k.module),
+            },
             f,
             decision,
             occurrence + 1,
@@ -5609,9 +5705,19 @@ fn expert_iu4_launched_symbols(
     decision: &ExpertIu4Decision,
 ) -> Option<[&'static str; 2]> {
     match decision {
-        ExpertIu4Decision::Admitted(plan) => {
-            gpu.qwen4_moe_sym_gemm_symbols_wide(plan.host_mapped, plan.total_slots, f.dims.n_exp)
-        }
+        ExpertIu4Decision::Admitted(plan) => match f.capability.map(|(spec, _)| spec.numerics) {
+            Some(ExpertNumerics::SymmetricA8Bf16SlotsF32OrderedCombine) => {
+                rdna_compute::qwen4_moe_ep_a8::ep_a8_chain_symbols(
+                    gpu.mq4_experts_planar(),
+                    plan.grouped_rows,
+                )
+            }
+            _ => gpu.qwen4_moe_sym_gemm_symbols_wide(
+                plan.host_mapped,
+                plan.total_slots,
+                f.dims.n_exp,
+            ),
+        },
         _ => None,
     }
 }
@@ -5901,7 +6007,195 @@ mod tests {
         ExpertIu4Scratch {
             gate_x: rdna_compute::scratch::int4_mmq_reservation_bytes(2048, A3B_ROWS),
             down_i4: rdna_compute::scratch::qwen4_moe_down_i4_bytes(512, A3B_ROWS * A3B_TOP_K),
+            int8_x: None,
         }
+    }
+
+    fn a8_spec() -> ExpertIu4Spec {
+        ExpertIu4Spec {
+            numerics: ExpertNumerics::SymmetricA8Bf16SlotsF32OrderedCombine,
+            ..a3b_spec()
+        }
+    }
+
+    /// The 35B-geometry facts of an A8 call: only the shared int8 sidecar is reserved (the A4
+    /// sidecars are absent), sized for the whole chunk.
+    fn a8_facts() -> ExpertIu4Facts {
+        ExpertIu4Facts {
+            capability: Some((a8_spec(), true)),
+            scratch: ExpertIu4Scratch {
+                gate_x: None,
+                down_i4: None,
+                int8_x: rdna_compute::qwen4_moe_ep_a8::ep_a8_scratch_bytes(
+                    A3B_ROWS, A3B_TOP_K, 2048, 512,
+                ),
+            },
+            ..admitted_facts()
+        }
+    }
+
+    #[test]
+    fn expert_a8_admits_the_35b_prefill_chunk_without_the_a4_sidecars() {
+        assert_eq!(
+            decide_expert_iu4(&a8_facts()),
+            ExpertIu4Decision::Admitted(ExpertIu4Plan {
+                rows: A3B_ROWS,
+                grouped_rows: A3B_GROUPED,
+                total_slots: A3B_ROWS * A3B_TOP_K,
+                hidden: 2048,
+                intermediate: 512,
+                k_top: 8,
+                host_mapped: false,
+            })
+        );
+        // Small prompts: the whole row range is admitted from the one-row floor up.
+        for rows in [1usize, 2, 7, 16, 100, 511, 512, 4096] {
+            let grouped = (rows * A3B_TOP_K + 256 * 15).next_multiple_of(EXPERT_IU4_TILE_ROWS);
+            let facts = ExpertIu4Facts {
+                route_rows: rows,
+                dims: ExpertIu4Dims {
+                    rows,
+                    grouped_rows: grouped,
+                    ..a3b_dims()
+                },
+                ..a8_facts()
+            };
+            assert!(
+                matches!(decide_expert_iu4(&facts), ExpertIu4Decision::Admitted(_)),
+                "{rows} rows: {:?}",
+                decide_expert_iu4(&facts)
+            );
+        }
+    }
+
+    #[test]
+    fn expert_a8_refuses_by_name_and_never_reads_the_a4_sidecars() {
+        use ExpertIu4Fallback::{Admission, Exclusion};
+        // The A8 request is the call's own flag, not the A4 one.
+        assert_eq!(
+            fallback(ExpertIu4Facts {
+                requested: false,
+                ..a8_facts()
+            }),
+            Admission(ExpertIu4Reject::NotRequested)
+        );
+        // A hipGraph capture and host-mapped experts keep the F32 route (the int8 sidecar
+        // generation and the NT8 entries do not exist for A8), unlike the A4 numerics.
+        assert_eq!(
+            fallback(ExpertIu4Facts {
+                capturing_graph: true,
+                ..a8_facts()
+            }),
+            Exclusion(ExpertIu4Exclusion::A8GraphCapture)
+        );
+        assert_eq!(
+            fallback(ExpertIu4Facts {
+                host_mapped: true,
+                ..a8_facts()
+            }),
+            Exclusion(ExpertIu4Exclusion::A8HostMapped)
+        );
+        // An activation capture or SwiGLU tap needs the F32 grouped chain's intermediates; the A4
+        // numerics (opt-in) are unchanged by it.
+        let observed = ExpertIu4CallShape {
+            observer_hook: true,
+            ..ExpertIu4CallShape::default()
+        };
+        assert_eq!(
+            fallback(ExpertIu4Facts {
+                shape: observed,
+                ..a8_facts()
+            }),
+            Exclusion(ExpertIu4Exclusion::A8ObserverHook)
+        );
+        assert!(matches!(
+            decide_expert_iu4(&ExpertIu4Facts {
+                shape: observed,
+                ..admitted_facts()
+            }),
+            ExpertIu4Decision::Admitted(_)
+        ));
+        // The int8 sidecar must exist and cover both producers: never grown inside the sequence.
+        let need =
+            rdna_compute::qwen4_moe_ep_a8::ep_a8_scratch_bytes(A3B_ROWS, A3B_TOP_K, 2048, 512)
+                .unwrap();
+        for int8_x in [None, Some(0), Some(need - 1)] {
+            assert_eq!(
+                fallback(ExpertIu4Facts {
+                    scratch: ExpertIu4Scratch {
+                        int8_x,
+                        ..a8_facts().scratch
+                    },
+                    ..a8_facts()
+                }),
+                Exclusion(ExpertIu4Exclusion::Capacity("int8_mmq_x_scratch"))
+            );
+        }
+        // The A4 numerics never read the int8 sidecar.
+        assert!(matches!(
+            decide_expert_iu4(&ExpertIu4Facts {
+                scratch: ExpertIu4Scratch {
+                    int8_x: None,
+                    ..a3b_scratch()
+                },
+                ..admitted_facts()
+            }),
+            ExpertIu4Decision::Admitted(_)
+        ));
+        // Pure launch-shape preflight of the kernels (m % 128, k % 256, k_down % 128).
+        let dims = a3b_dims();
+        let scratch = a8_facts().scratch;
+        assert_eq!(expert_a8_ready(&dims, &scratch), Ok(()));
+        assert_eq!(
+            expert_a8_ready(
+                &ExpertIu4Dims {
+                    hidden: 2000,
+                    ..dims
+                },
+                &scratch
+            ),
+            Err("a8_gate_up_shape")
+        );
+        assert_eq!(
+            expert_a8_ready(
+                &ExpertIu4Dims {
+                    down_k: 500,
+                    ..dims
+                },
+                &scratch
+            ),
+            Err("a8_down_shape")
+        );
+        // The new exclusions have their own log classes.
+        let classes = [
+            ExpertIu4Exclusion::A8GraphCapture.class(),
+            ExpertIu4Exclusion::A8HostMapped.class(),
+            ExpertIu4Exclusion::A8ObserverHook.class(),
+        ];
+        assert_eq!(classes, [35, 36, 37]);
+        assert!(classes.iter().all(|c| *c < EXPERT_IU4_LOG_CLASSES));
+    }
+
+    #[test]
+    fn expert_a8_log_line_names_the_a8_chain() {
+        let facts = a8_facts();
+        let decision = decide_expert_iu4(&facts);
+        let line = expert_iu4_log_line(
+            "gfx1201",
+            rdna_compute::qwen4_moe_ep_a8::EP_A8_GEMM_MODULE,
+            &facts,
+            &decision,
+            1,
+            rdna_compute::qwen4_moe_ep_a8::ep_a8_chain_symbols(false, A3B_GROUPED),
+        )
+        .expect("an admitted A8 verdict logs");
+        assert!(line.contains("moe expert A8 prefill"), "{line}");
+        assert!(
+            line.contains("SymmetricA8Bf16SlotsF32OrderedCombine"),
+            "{line}"
+        );
+        assert!(line.contains("qwen4_moe_ep_a8_gate_up_nt2"), "{line}");
+        assert!(line.contains("qwen4_moe_ep_a8_down_nt2"), "{line}");
     }
 
     /// An admitted A3B prefill chunk on a device that requested the route.
@@ -6017,6 +6311,7 @@ mod tests {
             scratch: ExpertIu4Scratch {
                 gate_x: rdna_compute::scratch::int4_mmq_reservation_bytes(2048, rows),
                 down_i4: rdna_compute::scratch::qwen4_moe_down_i4_bytes(512, rows * A3B_TOP_K),
+                int8_x: None,
             },
             ..admitted_facts()
         }
@@ -6398,6 +6693,7 @@ mod tests {
             scratch: ExpertIu4Scratch {
                 gate_x: rdna_compute::scratch::int4_mmq_reservation_bytes(2048, physical),
                 down_i4: rdna_compute::scratch::qwen4_moe_down_i4_bytes(512, physical * A3B_TOP_K),
+                int8_x: None,
             },
             ..admitted_facts()
         };
@@ -6559,7 +6855,8 @@ mod tests {
                 &d,
                 &ExpertIu4Scratch {
                     gate_x: Some(gate * 2),
-                    down_i4: Some(down * 2)
+                    down_i4: Some(down * 2),
+                    int8_x: None,
                 }
             ),
             Ok(())
