@@ -37,7 +37,8 @@ const GUARD: usize = 64;
 const KINDS: usize = 10;
 /// `(m, k, compact F16 weights)`: the controller down is the compact backing, the dynamic tap and the sink
 /// stay F32.
-const DOWN_SHAPES: [(usize, usize, bool); 3] = [(64, 4608, true), (32, 2304, false), (24, 2304, false)];
+const DOWN_SHAPES: [(usize, usize, bool); 3] =
+    [(64, 4608, true), (32, 2304, false), (24, 2304, false)];
 const BLEND_SHAPE: (usize, usize) = (2304, 64);
 
 struct Lcg(u64);

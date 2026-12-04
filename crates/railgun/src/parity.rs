@@ -413,13 +413,13 @@ pub const PINNED_CENSUS: &[PinnedCensus<'static>] = &[
         codec: Codec::Q8,
         route: RouteRow::Split,
         owned_digests: &[
-            "dae3eb1c8be428705f6fa9714bb3161fe5818c6e3f2c6d29d8465d0dc4852fb8",
+            "d36881526ecd71cea836cd565706cf7a8c72006707948c22be38f765642229a4",
             // qt49 gate/up (`-gu49-` program).
-            "3b8a55bf80411abc175c53046c3b053cc5cbd00aab15eef0372f6c1a743e5acc",
+            "16a96b2aab845ffc7634302229ba526c6e89679a833fb489a9592a155fdc7526",
         ],
         non_origin_digests: &[
             "89bc3ee3b0bb104c8b25efb33f151a7be3ea3b2590325a3f9e396ea32d5b5414",
-            "cb2525eb3d447eaf2c9281d8449f00cbcbfd7e4f94d6420ad4cef64bcc4cf5cb",
+            "0f003def8fc79bd96ad12077fff89829ee7589903e17b003ff49b73991bb7813",
         ],
         redline: Some(RedlineProfile {
             nodes: 1120,
@@ -448,13 +448,13 @@ pub const PINNED_CENSUS: &[PinnedCensus<'static>] = &[
         codec: Codec::F16,
         route: RouteRow::Split,
         owned_digests: &[
-            "3c6b174070097222df9b05f09be2e3d3b02771608f36f005d61197cd5e07d0c1",
+            "fd93a950e5604c1ea9c6e8ecd516aebd8593f463c14dda476111b46f3bdadd1b",
             // qt49 gate/up (`-gu49-` program).
-            "4eba40893587dda12bad3e1baa7a6a4a781db4288fbed392b9b518d2308c3c07",
+            "17280383309bd33df8bd4fb6b31546d6931aee6299c214f2213a92b2dce6d4e1",
         ],
         non_origin_digests: &[
             "da5e90a0600af5513bf1bc3407b20bed78a0f68f6abfc42cd0df07f68662cf7c",
-            "6d0f6df7c20defbedee2d6e7e1c59d9b815a7f5a457f8e99982c2bd559ee7b7d",
+            "bee2e38d021399bff3eab46b3887af738d5f9092427480f5dd6dc1b8764a559a",
         ],
         redline: Some(RedlineProfile {
             nodes: 1024,
@@ -478,14 +478,14 @@ pub const PINNED_CENSUS: &[PinnedCensus<'static>] = &[
         codec: Codec::F16,
         route: RouteRow::Split,
         owned_digests: &[
-            "0702568a4e8e6b77df5d1624bed0d63af75aa08427534f738760e5055a478736",
+            "41de0770b9c0fc35c2446342177b4172d553ca0bbcb1abde4c16a86ce9756ab0",
             // qt49 gate/up (`-gu49-` program).
-            "c0303fa5aa65e40f72d329e282cb46931263a505f777100e56b34885a26dd3d3",
+            "b870870ee312dfc262912151a381eb90423b1135ea5ad4d4c4b4c554da261453",
         ],
         // gfx1100 has no relaxed writer-side row: nothing is lowered off the origin card.
         non_origin_digests: &[
-            "0702568a4e8e6b77df5d1624bed0d63af75aa08427534f738760e5055a478736",
-            "c0303fa5aa65e40f72d329e282cb46931263a505f777100e56b34885a26dd3d3",
+            "41de0770b9c0fc35c2446342177b4172d553ca0bbcb1abde4c16a86ce9756ab0",
+            "b870870ee312dfc262912151a381eb90423b1135ea5ad4d4c4b4c554da261453",
         ],
         redline: Some(RedlineProfile {
             nodes: 1312,
@@ -509,14 +509,14 @@ pub const PINNED_CENSUS: &[PinnedCensus<'static>] = &[
         codec: Codec::Q8,
         route: RouteRow::Split,
         owned_digests: &[
-            "2e80f00d1ca633d91a3bce2b4f2bfaf843af201bd48df6672a25ccb456fe3d5b",
+            "fe8945fcad5e5f493f5adabd13d1021577b33b42ed58c5ed5fbfcf26b81d0f44",
             // qt49 gate/up (`-gu49-` program).
-            "0c1c743b3ea7fc9abc0552de07a2fb731a69f43b8ace41512c32bde6e8c662ae",
+            "28aa10d62c2328d6f3a398497ab71805245e20b6c179565a9934f1b42df3d932",
         ],
         // gfx1100 has no relaxed writer-side row: nothing is lowered off the origin card.
         non_origin_digests: &[
-            "2e80f00d1ca633d91a3bce2b4f2bfaf843af201bd48df6672a25ccb456fe3d5b",
-            "0c1c743b3ea7fc9abc0552de07a2fb731a69f43b8ace41512c32bde6e8c662ae",
+            "fe8945fcad5e5f493f5adabd13d1021577b33b42ed58c5ed5fbfcf26b81d0f44",
+            "28aa10d62c2328d6f3a398497ab71805245e20b6c179565a9934f1b42df3d932",
         ],
         redline: Some(RedlineProfile {
             nodes: 1408,
@@ -902,21 +902,21 @@ mod tests {
         // The qt49 gate/up (`-gu49-`) programs are pinned beside the qt44 ones in the same split cells (owned and
         // non-origin digest slices); their FUSED programs (a lab-only route-row mode) stay unpinned.
         const GU49_F16_SPLIT: &str =
-            "4eba40893587dda12bad3e1baa7a6a4a781db4288fbed392b9b518d2308c3c07";
+            "17280383309bd33df8bd4fb6b31546d6931aee6299c214f2213a92b2dce6d4e1";
         const GU49_F16_SPLIT_NON_ORIGIN: &str =
-            "6d0f6df7c20defbedee2d6e7e1c59d9b815a7f5a457f8e99982c2bd559ee7b7d";
+            "bee2e38d021399bff3eab46b3887af738d5f9092427480f5dd6dc1b8764a559a";
         const GU49_Q8_SPLIT: &str =
-            "3b8a55bf80411abc175c53046c3b053cc5cbd00aab15eef0372f6c1a743e5acc";
+            "16a96b2aab845ffc7634302229ba526c6e89679a833fb489a9592a155fdc7526";
         const GU49_Q8_SPLIT_NON_ORIGIN: &str =
-            "cb2525eb3d447eaf2c9281d8449f00cbcbfd7e4f94d6420ad4cef64bcc4cf5cb";
+            "0f003def8fc79bd96ad12077fff89829ee7589903e17b003ff49b73991bb7813";
         const GFX1100_F16_SPLIT: &str =
-            "0702568a4e8e6b77df5d1624bed0d63af75aa08427534f738760e5055a478736";
+            "41de0770b9c0fc35c2446342177b4172d553ca0bbcb1abde4c16a86ce9756ab0";
         const GFX1100_Q8_SPLIT: &str =
-            "2e80f00d1ca633d91a3bce2b4f2bfaf843af201bd48df6672a25ccb456fe3d5b";
+            "fe8945fcad5e5f493f5adabd13d1021577b33b42ed58c5ed5fbfcf26b81d0f44";
         const GU49_GFX1100_F16_SPLIT: &str =
-            "c0303fa5aa65e40f72d329e282cb46931263a505f777100e56b34885a26dd3d3";
+            "b870870ee312dfc262912151a381eb90423b1135ea5ad4d4c4b4c554da261453";
         const GU49_GFX1100_Q8_SPLIT: &str =
-            "0c1c743b3ea7fc9abc0552de07a2fb731a69f43b8ace41512c32bde6e8c662ae";
+            "28aa10d62c2328d6f3a398497ab71805245e20b6c179565a9934f1b42df3d932";
         let pinned: Vec<_> = PINNED_CENSUS
             .iter()
             .map(|c| (c.arch, c.codec, c.route, c.owned_digests.len()))
@@ -944,7 +944,7 @@ mod tests {
                     assert_eq!(
                         c.owned_digests,
                         [
-                            "3c6b174070097222df9b05f09be2e3d3b02771608f36f005d61197cd5e07d0c1",
+                            "fd93a950e5604c1ea9c6e8ecd516aebd8593f463c14dda476111b46f3bdadd1b",
                             GU49_F16_SPLIT
                         ]
                     );
@@ -960,7 +960,7 @@ mod tests {
                     assert_eq!(
                         c.owned_digests,
                         [
-                            "dae3eb1c8be428705f6fa9714bb3161fe5818c6e3f2c6d29d8465d0dc4852fb8",
+                            "d36881526ecd71cea836cd565706cf7a8c72006707948c22be38f765642229a4",
                             GU49_Q8_SPLIT
                         ]
                     );

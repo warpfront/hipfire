@@ -4963,8 +4963,8 @@ mod tests {
                     Codec::Q8,
                     RouteRow::Split,
                     vec![
-                        "dae3eb1c8be428705f6fa9714bb3161fe5818c6e3f2c6d29d8465d0dc4852fb8",
-                        "3b8a55bf80411abc175c53046c3b053cc5cbd00aab15eef0372f6c1a743e5acc"
+                        "d36881526ecd71cea836cd565706cf7a8c72006707948c22be38f765642229a4",
+                        "16a96b2aab845ffc7634302229ba526c6e89679a833fb489a9592a155fdc7526"
                     ]
                 ),
                 (
@@ -4978,8 +4978,8 @@ mod tests {
                     Codec::F16,
                     RouteRow::Split,
                     vec![
-                        "3c6b174070097222df9b05f09be2e3d3b02771608f36f005d61197cd5e07d0c1",
-                        "4eba40893587dda12bad3e1baa7a6a4a781db4288fbed392b9b518d2308c3c07"
+                        "fd93a950e5604c1ea9c6e8ecd516aebd8593f463c14dda476111b46f3bdadd1b",
+                        "17280383309bd33df8bd4fb6b31546d6931aee6299c214f2213a92b2dce6d4e1"
                     ]
                 ),
             ]
