@@ -1514,8 +1514,11 @@ pub(crate) const DECODE_Q8_PER_LAYER: usize = 7;
 ///
 /// - Flash-Next: gfx1151 only (the packed non-stock recipe additionally gates
 ///   the sources at the build site, and a band refuses the copies there).
-/// - Qwen4-35B-A3B: gfx1201 and gfx1151, over a whole single-scope model; a
-///   pipeline-parallel band builds none (it neither errors nor charges).
+/// - Qwen4-35B-A3B: gfx1151 only, over a whole single-scope model; a
+///   pipeline-parallel band builds none (it neither errors nor charges). On
+///   gfx1201 the copies measured decode-neutral on the retained body and cost
+///   the MTP verify windows (served battery 144 -> 118 tok/s), so it keeps
+///   the BF16 sources there.
 ///
 /// Every other profile or architecture (gfx1100 included) builds none. The
 /// build site still requires every source to be BF16 with `k % 32 == 0`.
@@ -1524,8 +1527,7 @@ pub(crate) fn qwen4_decode_q8_copies(
     caps: &rdna_compute::arch_caps::ArchCaps,
     single_scope: bool,
 ) -> bool {
-    (profile.is_flash_next() && caps.is_gfx1151())
-        || (profile.is_moe_35b() && single_scope && (caps.is_gfx1201() || caps.is_gfx1151()))
+    caps.is_gfx1151() && (profile.is_flash_next() || (profile.is_moe_35b() && single_scope))
 }
 
 /// The seven BF16 sources of one MoE trunk layer's decode copies, in
@@ -11547,7 +11549,7 @@ pub struct Qwen4GpuForward {
     /// `DECODE_Q8_PER_LAYER` per layer [HC attn down, attn up, mlp down, mlp
     /// up, shared gate, up, down]: BF16 matrices requantized to Q8_0 for
     /// single-token forwards ([`qwen4_decode_q8_copies`]: Flash-Next on gfx1151,
-    /// Qwen4-35B-A3B on gfx1201 / gfx1151). Batch-1 decode streams every weight
+    /// Qwen4-35B-A3B on gfx1151). Batch-1 decode streams every weight
     /// once per token, and these are ~1.7 GB of it on Flash-Next; Q8_0 halves that at a
     /// decode KLD inside the noise band (Flash-Next: HC 0.0743 -> 0.0754, shared +0.0007
     /// over 32 chunks). Prefill keeps the BF16 source for its WMMA routes and
@@ -13900,9 +13902,9 @@ impl Qwen4GpuForward {
                 )?;
             }
             // Stock-FP8 always reads source BF16 for decode and prefill.
-            // Q8 copies are the gfx1151 packed Flash-Next bandwidth recipe and
-            // the Qwen4-35B-A3B decode bandwidth recipe on gfx1201 / gfx1151
-            // ([`qwen4_decode_q8_copies`]; the census reads the same rule).
+            // Q8 copies are the gfx1151 packed Flash-Next and Qwen4-35B-A3B
+            // decode bandwidth recipe ([`qwen4_decode_q8_copies`]; the census
+            // reads the same rule).
             let copies =
                 qwen4_decode_q8_copies(&bundle.config.profile, &gpu.arch_caps, single_scope);
             let mut source_refs = Vec::new();

@@ -7564,8 +7564,8 @@ mod tests {
 
     /// The Q8_0 decode copies of the Qwen4-35B-A3B (40 layers x [2 HC down + 2 HC up +
     /// shared gate / up / down]) are charged exactly where the forward builds them
-    /// (`qwen4_decode_q8_copies`: gfx1201 and gfx1151, a whole single-scope model) and
-    /// nowhere else: not on gfx1100, not for Flash-Next, not for a band. The expectation is
+    /// (`qwen4_decode_q8_copies`: gfx1151, a whole single-scope model) and nowhere else:
+    /// not on gfx1201 or gfx1100, not for Flash-Next, not for a band. The expectation is
     /// written from the checkpoint's geometry (hidden 2048, HC wide 4 x 2048, lowrank 256,
     /// shared intermediate 512), never from the function under test.
     #[test]
@@ -7593,7 +7593,7 @@ mod tests {
         let charge = |profile: &Qwen4Profile, arch: &str| {
             decode_q8_charge_at(profile, &caps(arch), &manifest.weights, layers, None).unwrap()
         };
-        for arch in ["gfx1201", "gfx1151"] {
+        for arch in ["gfx1151"] {
             assert_eq!(charge(&Qwen4Profile::Moe35bA3b, arch), expected, "{arch}");
             assert!(qwen4_decode_q8_copies(
                 &Qwen4Profile::Moe35bA3b,
@@ -7607,7 +7607,9 @@ mod tests {
                 false
             ));
         }
-        for arch in ["gfx1100", "gfx1101", "gfx1200", "gfx942", "gfx1030"] {
+        for arch in [
+            "gfx1201", "gfx1100", "gfx1101", "gfx1200", "gfx942", "gfx1030",
+        ] {
             assert_eq!(charge(&Qwen4Profile::Moe35bA3b, arch), 0, "{arch}");
             assert!(!qwen4_decode_q8_copies(
                 &Qwen4Profile::Moe35bA3b,
@@ -7643,7 +7645,7 @@ mod tests {
         assert_eq!(
             decode_q8_charge_at(
                 &Qwen4Profile::Moe35bA3b,
-                &caps("gfx1201"),
+                &caps("gfx1151"),
                 &dtype_drift,
                 layers,
                 None
@@ -7655,7 +7657,7 @@ mod tests {
         assert_eq!(
             decode_q8_charge_at(
                 &Qwen4Profile::Moe35bA3b,
-                &caps("gfx1201"),
+                &caps("gfx1151"),
                 &manifest.weights,
                 layers,
                 Some(384),
