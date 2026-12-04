@@ -19,6 +19,7 @@ fn first_batch_cancel_allows_retry_on_aborted_line() {
         attempt: u64,
         wire: Vec<u8>,
         retry: Option<BatchGeneration>,
+        retry_abort: bool,
     }
 
     impl Write for RetryAtAborted<'_> {
@@ -37,12 +38,13 @@ fn first_batch_cancel_allows_retry_on_aborted_line() {
             }
             self.wire.push(byte);
             if self.retry.is_none() && lines == 1 && byte == b'\n' {
-                self.retry = Some(
-                    batch_announce_terminal(self.id, self.attempt)
-                        .expect("the aborted line must permit an immediate same-key retry"),
-                );
-                // The retry's own abort must survive the old cleanup guard.
-                batch_apply_terminal_control("abort", self.id, self.attempt);
+                let retry = batch_announce_terminal(self.id, self.attempt)
+                    .expect("the aborted line must permit an immediate same-key retry");
+                assert!(!batch_check_abort(self.id, self.attempt, retry));
+                self.retry = Some(retry);
+                if self.retry_abort {
+                    batch_apply_terminal_control("abort", self.id, self.attempt);
+                }
             }
             Ok(1)
         }
@@ -56,10 +58,18 @@ fn first_batch_cancel_allows_retry_on_aborted_line() {
     }
 
     let _lock = TERMINAL_TEST_LOCK.lock().unwrap();
-    for (id, route) in [
+    let routes = [
         ("hipf842-qwen4", GenerationRoute::Qwen4Ar),
         ("hipf842-gemma4", GenerationRoute::Gemma4Ar),
-    ] {
+        ("hipf842-qwen35", GenerationRoute::QwenAr),
+        ("hipf842-glimmer", GenerationRoute::GlimmerAr),
+    ];
+    // The retry's own abort must survive the old cleanup guard, and the
+    // guard must not latch one on it.
+    for (retry_abort, (id, route)) in [false, true]
+        .into_iter()
+        .flat_map(|abort| routes.map(|route| (abort, route)))
+    {
         let attempt = 842;
         let admission = batch_announce_terminal(id, attempt).unwrap();
         batch_apply_terminal_control("abort", id, attempt);
@@ -75,6 +85,7 @@ fn first_batch_cancel_allows_retry_on_aborted_line() {
             attempt,
             wire: Vec::new(),
             retry: None,
+            retry_abort,
         };
         emit_first_batch_cancel(&mut out, route, id, attempt, admission);
         drop(cleanup);
@@ -98,7 +109,7 @@ fn first_batch_cancel_allows_retry_on_aborted_line() {
         let retry = out.retry.expect("retry at the aborted line");
         assert_ne!(retry, admission);
         assert_eq!(batch_terminal_generation(id, attempt), Some(retry));
-        assert!(batch_check_abort(id, attempt, retry));
+        assert_eq!(batch_check_abort(id, attempt, retry), retry_abort);
         assert!(batch_clear_terminal_at_generation(id, attempt, retry));
     }
 }
