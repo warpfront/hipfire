@@ -1607,7 +1607,7 @@ fn row_fold_gfx1201_applies(
         && p.k_top == 10
         && p.down_expanded.buf.size() >= p.batch_size * 10 * 8
         && (p.y_down_grouped.buf.as_ptr() as usize) % 16 == 0
-        && gpu.hc_row_fold_gfx1201_applies(hc.rows, hc.hidden, &hc.streams, target)
+        && gpu.hc_row_fold_moe_gfx1201_applies(hc.rows, hc.hidden, &hc.streams, target)
 }
 
 /// The row-folded combine stage: only the rank order (the row kernel reads the

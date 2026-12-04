@@ -608,7 +608,16 @@ pub const HC_DOWN_FUSED_MIN_ROWS: usize = 1536;
 /// (64 x 64 tile below 2048 rows, 160 x 64 from there) stays below 1024.
 pub const HC_DOWN_FUSED_GFX1151_MIN_ROWS: usize = 1024;
 
-/// gfx1201 / gfx1151 HC-down (320 x 10240) + activation fused into one launch.
+/// Whether `(m, k)` is an HC-down shape the fused kernels are built for: the Flash-Next
+/// 320 x 10240 (low rank 320, 4 x hidden 2560) or the Qwen4-35B-A3B 256 x 8192 (low rank 256,
+/// 4 x hidden 2048). Each shape has its own entry of the same kernel text
+/// ([`Gpu::gemm_bf16_xf16_hc_down_fused`]).
+pub(crate) fn hc_down_fused_shape(m: usize, k: usize) -> bool {
+    matches!((m, k), (320, 10240) | (256, 8192))
+}
+
+/// gfx1201 / gfx1151 HC-down (320 x 10240 or 256 x 8192) + activation fused into one launch.
+/// The row floors were measured on the 320 x 10240 shape and apply unchanged to 256 x 8192.
 pub(crate) fn hc_down_fused_selected(
     arch: &str,
     m: usize,
@@ -622,8 +631,7 @@ pub(crate) fn hc_down_fused_selected(
         "gfx1151" => HC_DOWN_FUSED_GFX1151_MIN_ROWS,
         _ => return false,
     };
-    m == 320
-        && k == 10240
+    hc_down_fused_shape(m, k)
         && rows >= min_rows
         && rows.checked_mul(k * 2).is_some_and(|b| b < (1usize << 32))
         && !recording
@@ -30214,8 +30222,8 @@ impl Gpu {
     ) -> HipResult<()> {
         self.bind_thread()?;
         assert!(
-            matches!(self.arch.as_str(), "gfx1201" | "gfx1151") && m == 320 && k == 10240,
-            "gemm_bf16_xf16_hc_down_fused: gfx1201/gfx1151 M=320 K=10240 only (arch {}, m {m}, k {k})",
+            matches!(self.arch.as_str(), "gfx1201" | "gfx1151") && hc_down_fused_shape(m, k),
+            "gemm_bf16_xf16_hc_down_fused: gfx1201/gfx1151 M=320 K=10240 or M=256 K=8192 only (arch {}, m {m}, k {k})",
             self.arch
         );
         assert!(
@@ -30242,24 +30250,39 @@ impl Gpu {
             "gemm_bf16_xf16_hc_down_fused: operands must be 16-byte aligned"
         );
         // (module, source, entry, tokens per workgroup, threads per workgroup): gfx1151 runs
-        // five 64-row M waves over 32 tokens, gfx1201 four 80-row waves over 64.
+        // five (M = 320) or four (M = 256) 64-row M waves over 32 tokens, gfx1201 four 80-row
+        // (M = 320) or 64-row (M = 256) waves over 64.
+        let m256 = m == 256;
         let (module, src, entry, tile_rows, threads): (&str, &str, &str, usize, u32) =
-            if self.arch == "gfx1151" {
-                (
+            match (self.arch == "gfx1151", m256) {
+                (true, false) => (
                     "qwen4_hc_down_fused_gfx1151",
                     kernels::QWEN4_HC_DOWN_FUSED_GFX1151_SRC,
                     "qwen4_hc_down_fused_gfx1151",
                     32,
                     160,
-                )
-            } else {
-                (
+                ),
+                (true, true) => (
+                    "qwen4_hc_down_fused_gfx1151_m256",
+                    kernels::QWEN4_HC_DOWN_FUSED_GFX1151_M256_SRC,
+                    "qwen4_hc_down_fused_m256_gfx1151",
+                    32,
+                    128,
+                ),
+                (false, false) => (
                     "qwen4_hc_down_fused",
                     kernels::QWEN4_HC_DOWN_FUSED_SRC,
                     "qwen4_hc_down_fused_b64_k32",
                     64,
                     256,
-                )
+                ),
+                (false, true) => (
+                    "qwen4_hc_down_fused_m256",
+                    kernels::QWEN4_HC_DOWN_FUSED_M256_SRC,
+                    "qwen4_hc_down_fused_m256_b64_k32",
+                    64,
+                    256,
+                ),
             };
         self.ensure_kernel(module, src, entry)?;
         let ap = w16;
@@ -54753,6 +54776,45 @@ mod tests {
         let ok = |arch, m, k, rows, rec, cap| hc_down_fused_selected(arch, m, k, rows, rec, cap);
         let min = HC_DOWN_FUSED_MIN_ROWS;
         assert!(ok("gfx1201", 320, 10240, min, false, false));
+        // The Qwen4-35B-A3B shape (low rank 256, K = 4 x 2048): same arch / row / flag rules,
+        // and neither half of either shape mixes with the other.
+        assert!(ok("gfx1201", 256, 8192, min, false, false));
+        assert!(ok("gfx1201", 256, 8192, 4096, false, false));
+        assert!(!ok("gfx1201", 256, 8192, min - 1, false, false));
+        assert!(!ok("gfx1201", 256, 8192, 4096, true, false));
+        assert!(!ok("gfx1201", 256, 8192, 4096, false, true));
+        assert!(!ok("gfx1201", 256, 10240, 4096, false, false));
+        assert!(!ok("gfx1201", 320, 8192, 4096, false, false));
+        assert!(!ok("gfx1201", 255, 8192, 4096, false, false));
+        assert!(!ok("gfx1201", 256, 8191, 4096, false, false));
+        assert!(!ok("gfx1201", 256, 8448, 4096, false, false));
+        assert!(ok(
+            "gfx1151",
+            256,
+            8192,
+            HC_DOWN_FUSED_GFX1151_MIN_ROWS,
+            false,
+            false
+        ));
+        assert!(!ok(
+            "gfx1151",
+            256,
+            8192,
+            HC_DOWN_FUSED_GFX1151_MIN_ROWS - 1,
+            false,
+            false
+        ));
+        assert!(!ok("gfx1151", 256, 8192, 8192, true, false));
+        assert!(!ok("gfx1151", 256, 8192, 8192, false, true));
+        assert!(!ok("gfx1151", 256, 10240, 8192, false, false));
+        for arch in ["gfx1200", "gfx1100", "gfx1030", ""] {
+            assert!(!ok(arch, 256, 8192, 4096, false, false), "{arch}");
+        }
+        // rows * k * 2 < 2^32 at K = 8192: 262143 rows * 16384 B is under, 262144 rows is 2^32.
+        assert!(ok("gfx1201", 256, 8192, 262_143, false, false));
+        assert!(!ok("gfx1201", 256, 8192, 262_144, false, false));
+        assert!(hc_down_fused_shape(320, 10240) && hc_down_fused_shape(256, 8192));
+        assert!(!hc_down_fused_shape(256, 10240) && !hc_down_fused_shape(320, 8192));
         assert!(ok("gfx1201", 320, 10240, 4096, false, false));
         assert!(!ok("gfx1201", 320, 10240, min - 1, false, false));
         assert!(!ok("gfx1201", 320, 10240, 0, false, false));
@@ -56384,12 +56446,18 @@ mod tests {
                 return;
             }
         };
+        // Flash-Next (320 x 10240) and the Qwen4-35B-A3B HC down (256 x 8192).
+        for (m, k) in [(320usize, 10240usize), (256, 8192)] {
+            hc_down_fused_chain_bytes_at(&mut gpu, m, k);
+        }
+    }
+
+    fn hc_down_fused_chain_bytes_at(gpu: &mut Gpu, m: usize, k: usize) {
         let min_rows = if gpu.arch.as_str() == "gfx1151" {
             HC_DOWN_FUSED_GFX1151_MIN_ROWS
         } else {
             HC_DOWN_FUSED_MIN_ROWS
         };
-        let (m, k) = (320usize, 10240usize);
         let bytes = |v: &[u16]| v.iter().flat_map(|x| x.to_le_bytes()).collect::<Vec<u8>>();
         // BF16 weights |w| in [2^-9, 2^-6) and F16 inputs |x| in [0.25, 1), mixed signs;
         // some rows carry NaN / inf / +-0 / F16 subnormal inputs.
@@ -56432,7 +56500,7 @@ mod tests {
             gpu.gemm_bf16_xf16_f16_wmma(&weight, &x, &y, m, k, rows)
                 .expect("chain GEMM");
             crate::tensor_ops::hc_activation_fused_f32(
-                &mut gpu,
+                gpu,
                 &crate::tensor_ops::HcActivationFused {
                     values: &y,
                     scale: 0.25,

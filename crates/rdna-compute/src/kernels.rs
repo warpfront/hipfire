@@ -10913,6 +10913,28 @@ pub const QWEN4_HC_DOWN_FUSED_SRC: &str =
 pub const QWEN4_HC_DOWN_FUSED_GFX1151_SRC: &str =
     include_str!("../../../kernels/src/qwen4_hc_down_fused.gfx1151.hip");
 
+/// `QWEN4_HC_DOWN_FUSED_SRC` built for the Qwen4-35B-A3B HC down (low rank M = 256, K = 4 x 2048 =
+/// 8192; four 64-row M waves): the same kernel text with its shape constants defined ahead of it,
+/// entry `qwen4_hc_down_fused_m256_b64_k32`. Byte-identical to the gfx1201 split-K=4 chain at that
+/// shape. Exact-arch gfx1201.
+pub const QWEN4_HC_DOWN_FUSED_M256_SRC: &str = concat!(
+    "#define HD_M_DEF 256\n",
+    "#define HD_K_DEF 8192\n",
+    "#define HD_WP_DEF 4\n",
+    "#define HD_ENTRY qwen4_hc_down_fused_m256_b64_k32\n",
+    include_str!("../../../kernels/src/qwen4_hc_down_fused.hip")
+);
+
+/// `QWEN4_HC_DOWN_FUSED_GFX1151_SRC` built for the 35B HC down (M = 256, K = 8192, four M waves),
+/// entry `qwen4_hc_down_fused_m256_gfx1151`. Exact-arch gfx1151.
+pub const QWEN4_HC_DOWN_FUSED_GFX1151_M256_SRC: &str = concat!(
+    "#define HG_M_DEF 256\n",
+    "#define HG_K_DEF 8192\n",
+    "#define HG_NWAVE_DEF 4\n",
+    "#define HG_ENTRY qwen4_hc_down_fused_m256_gfx1151\n",
+    include_str!("../../../kernels/src/qwen4_hc_down_fused.gfx1151.hip")
+);
+
 /// LDS-staged 128×128 macro-tile sibling of `GEMM_F16_X_F16_WMMA_SRC`, with
 /// the bias fused into the epilogue. Raises arithmetic intensity from
 /// 8 to 64 FLOP/byte for the dense FLUX MMDiT linears. Requires K % 64 == 0.

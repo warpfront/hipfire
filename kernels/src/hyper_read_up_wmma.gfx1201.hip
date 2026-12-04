@@ -31,6 +31,9 @@ static __device__ __forceinline__ float hru12_bf16r(float v) {
 __device__ float* hru12_dump_ptr;
 #endif
 
+// HRU2_V2_ONLY (the 35B low-rank-256 build) keeps only the `_v2` entry: the baseline and `_t128`
+// entries below are rank-generic and already exist in the Flash-Next module.
+#ifndef HRU2_V2_ONLY
 extern "C" __global__ __launch_bounds__(256) void hyper_read_up_wmma_bf16_gfx1201(
     const unsigned short* __restrict__ W,
     const unsigned short* __restrict__ X,
@@ -195,6 +198,7 @@ extern "C" __global__ __launch_bounds__(256) void hyper_read_up_wmma_bf16_gfx120
     mp[0] = float4{out[0], out[1], out[2], out[3]};
     mp[1] = float4{out[4], out[5], out[6], out[7]};
 }
+#endif
 
 // ---------------------------------------------------------------------------
 // v2 (HIPFIRE_QWEN4_HC_UP_V2): bytewise the `_t128` entry's output, built for the 300 W power cap
@@ -220,10 +224,23 @@ extern "C" __global__ __launch_bounds__(256) void hyper_read_up_wmma_bf16_gfx120
 //     with the baseline expression, with the operand order of the baseline's compiled
 //     v_fma_mix_f32 / v_add_f32 pinned so NaN payload selection matches.
 // Grid [hidden / 16, G], G <= ceil(N / 16); block 512 threads; dynamic LDS
-// 64 * (K + 8) * 2 + 16384 bytes.  hidden % 16 == 0, K == 320.
-#define HRU2_K 320
+// 64 * (K + 8) * 2 + 16384 bytes.  hidden % 16 == 0, K == HRU2_K (320: Flash-Next).  The 35B
+// (low rank 256) builds this source with HRU2_K_DEF 256, HRU2_XB_DEF 4 (XB, the K steps whose X
+// loads are in flight, must divide K / 16; it only paces the loads, the WMMA chain is the same
+// ascending K) and HRU2_ENTRY renamed (`HYPER_READ_UP_WMMA_GFX1201_K256_SRC`).
+#ifndef HRU2_K_DEF
+#define HRU2_K_DEF 320
+#endif
+#ifndef HRU2_XB_DEF
+#define HRU2_XB_DEF 5
+#endif
+#ifndef HRU2_ENTRY
+#define HRU2_ENTRY hyper_read_up_wmma_bf16_gfx1201_v2
+#endif
+#define HRU2_K HRU2_K_DEF
 #define HRU2_KSTEPS (HRU2_K / 16)
-#define HRU2_XB 5
+#define HRU2_XB HRU2_XB_DEF
+static_assert((HRU2_K / 16) % HRU2_XB == 0, "HRU2_XB must divide the K steps");
 #define HRU2_WAVES 16
 #define HRU2_LUT_LO 0x3b80u
 #define HRU2_LUT_HI 0x42b2u
@@ -274,7 +291,7 @@ static __device__ __forceinline__ void hru2_baseline_epilogue(
     }
 }
 
-extern "C" __global__ __launch_bounds__(HRU2_WAVES * 32) void hyper_read_up_wmma_bf16_gfx1201_v2(
+extern "C" __global__ __launch_bounds__(HRU2_WAVES * 32) void HRU2_ENTRY(
     const unsigned short* __restrict__ W,
     const unsigned short* __restrict__ X,
     const _Float16* __restrict__ normalized,

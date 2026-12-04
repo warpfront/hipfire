@@ -21,6 +21,15 @@ use crate::kernels;
 use hip_bridge::{HipError, HipResult, KernargBlob};
 
 pub(crate) const SRC: &str = include_str!("../../../kernels/src/hc_row_fold.hip");
+/// [`SRC`] built for the Qwen4-35B-A3B mixer tail (hidden 2048, 256 threads per row): only the
+/// `hc_row_write_norm_gate_gfx1201` entry, renamed `hc_row_write_norm_gate_h2048_gfx1201` (the MoE
+/// fold is top-10 / E512 only).
+pub(crate) const SRC_H2048: &str = concat!(
+    "#define HCF_H_DEF 2048\n",
+    "#define HCF_MIXER_ONLY 1\n",
+    "#define HCF_NAME_MIXER hc_row_write_norm_gate_h2048_gfx1201\n",
+    include_str!("../../../kernels/src/hc_row_fold.hip")
+);
 const ENTRY: &str = "hc_row_fold_norm_gate";
 
 /// Operands of [`Gpu::hc_row_fold_norm_gate`].
@@ -284,6 +293,7 @@ impl Gpu {
 
 const ENTRY_MOE_GFX1201: &str = "hc_row_fold_moe_gfx1201";
 const ENTRY_MIXER_GFX1201: &str = "hc_row_write_norm_gate_gfx1201";
+const ENTRY_MIXER_H2048_GFX1201: &str = "hc_row_write_norm_gate_h2048_gfx1201";
 
 /// Operands of [`Gpu::hc_row_fold_moe_gfx1201`]: the MoE sublayer tail of the
 /// gfx1201 prefill chain as one row kernel.  Bytewise `moe_down_combine_grouped_top10_bf16in_zinit`
@@ -337,9 +347,11 @@ pub struct HcRowWriteNormGateGfx1201<'a> {
 }
 
 impl Gpu {
-    /// Whether the gfx1201 row folds ([`Gpu::hc_row_fold_moe_gfx1201`],
-    /// [`Gpu::hc_row_write_norm_gate_gfx1201`]) take this launch: exact gfx1201,
-    /// four branches of `hidden == 2560`, and exactly the launches
+    /// Whether the gfx1201 row folds ([`Gpu::hc_row_write_norm_gate_gfx1201`] at hidden 2560 or
+    /// 2048, [`Gpu::hc_row_fold_moe_gfx1201`] at 2560 only, see
+    /// [`Gpu::hc_row_fold_moe_gfx1201_applies`]) take this launch: exact gfx1201,
+    /// four branches of `hidden == 2560` (Flash-Next) or `hidden == 2048` (the 35B mixer tail),
+    /// and exactly the launches
     /// `hyper_write` gives `hyper_write_bf16x8_gfx1201` (`rows >= 16`, 16-byte
     /// aligned streams and `mixed`), so the fold replaces the same kernel the
     /// default chain runs.  `mixed` is the HC write's `mixed` tensor (for the
@@ -353,12 +365,24 @@ impl Gpu {
         mixed: &GpuTensor,
     ) -> bool {
         self.arch_caps.is_gfx1201()
-            && hidden == 2560
+            && matches!(hidden, 2560 | 2048)
             && rows >= 16
             && (streams.buf.as_ptr() as usize) % 16 == 0
             && (mixed.buf.as_ptr() as usize) % 16 == 0
             && !self.replay.is_recording()
             && !self.graphs.capture_mode
+    }
+
+    /// [`Gpu::hc_row_fold_gfx1201_applies`] for the MoE tail fold: its combine is top-10 over
+    /// E512 rows of hidden 2560 only (no 2048 entry exists), so any other hidden never applies.
+    pub fn hc_row_fold_moe_gfx1201_applies(
+        &self,
+        rows: usize,
+        hidden: usize,
+        streams: &GpuTensor,
+        mixed: &GpuTensor,
+    ) -> bool {
+        hidden == 2560 && self.hc_row_fold_gfx1201_applies(rows, hidden, streams, mixed)
     }
 
     /// The shared tail of both gfx1201 launches' operand checks.
@@ -387,7 +411,7 @@ impl Gpu {
 
     /// The gfx1201 MoE tail row kernel (see [`HcRowFoldMoeGfx1201`]).
     pub fn hc_row_fold_moe_gfx1201(&mut self, p: &HcRowFoldMoeGfx1201<'_>) -> HipResult<()> {
-        if !self.hc_row_fold_gfx1201_applies(p.rows, p.hidden, p.streams, p.shared_f32)
+        if !self.hc_row_fold_moe_gfx1201_applies(p.rows, p.hidden, p.streams, p.shared_f32)
             || p.shared_f32.dtype != DType::F32
             || p.shared_f32.numel() < p.rows * p.hidden
             || (p.grouped_down.buf.as_ptr() as usize) % 16 != 0
@@ -485,7 +509,18 @@ impl Gpu {
             ));
         }
         self.bind_thread()?;
-        self.ensure_kernel("hc_row_fold", SRC, ENTRY_MIXER_GFX1201)?;
+        // (module, source, entry, threads per row): one thread per eight columns.
+        let (module, source, entry, threads) = if p.hidden == 2048 {
+            (
+                "hc_row_fold_h2048",
+                SRC_H2048,
+                ENTRY_MIXER_H2048_GFX1201,
+                256u32,
+            )
+        } else {
+            ("hc_row_fold", SRC, ENTRY_MIXER_GFX1201, 320u32)
+        };
+        self.ensure_kernel(module, source, entry)?;
         let mp = p.mixed.buf.as_ptr();
         let stp = p.streams.buf.as_ptr();
         let gtp = p.gates.buf.as_ptr();
@@ -506,9 +541,9 @@ impl Gpu {
             &hv as *const _ as *mut c_void,
         ];
         self.launch_maybe_blob(
-            ENTRY_MIXER_GFX1201,
+            entry,
             [p.rows as u32, 1, 1],
-            [320, 1, 1],
+            [threads, 1, 1],
             lds,
             &mut params,
             || {

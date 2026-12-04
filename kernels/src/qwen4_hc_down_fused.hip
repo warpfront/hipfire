@@ -59,13 +59,29 @@
 typedef _Float16 __attribute__((ext_vector_type(8)))  hd_half8_t;
 typedef float    __attribute__((ext_vector_type(8)))  hd_float8_t;
 
-constexpr int HD_M     = 320;     // HC low rank: the whole M in one workgroup
-constexpr int HD_K     = 10240;   // 4 x hidden (2560): the only K the route admits
+// The Flash-Next shape is the default (M 320, K 10240, entry qwen4_hc_down_fused_b64_k32).  The
+// 35B (low rank 256, K = 4 x 2048 = 8192) is this same source built with HD_M_DEF / HD_K_DEF /
+// HD_WP_DEF / HD_ENTRY defined ahead of it (`QWEN4_HC_DOWN_FUSED_M256_SRC`): the tile, the
+// staging passes and the split / stage counts all derive from these, nothing else changes.
+#ifndef HD_M_DEF
+#define HD_M_DEF 320
+#endif
+#ifndef HD_K_DEF
+#define HD_K_DEF 10240
+#endif
+#ifndef HD_WP_DEF
+#define HD_WP_DEF 5
+#endif
+#ifndef HD_ENTRY
+#define HD_ENTRY qwen4_hc_down_fused_b64_k32
+#endif
+constexpr int HD_M     = HD_M_DEF;     // HC low rank: the whole M in one workgroup
+constexpr int HD_K     = HD_K_DEF;     // 4 x hidden: the only K the route admits
 constexpr int HD_SPLIT = 4;       // the incumbent tile's K splits
 constexpr int HD_KLEN  = HD_K / HD_SPLIT;
 constexpr int HD_KS    = 32;      // K elements staged per barrier
 constexpr int HD_SPS   = HD_KLEN / HD_KS;   // stages per split (even)
-constexpr int HD_WP    = 5;       // A fragments per wave (80 rows)
+constexpr int HD_WP    = HD_WP_DEF;   // A fragments per wave (80 rows at M 320, 64 at M 256)
 constexpr int HD_WQ    = 2;       // X fragments per wave (32 rows of B)
 constexpr int HD_NWM   = 4;       // M waves
 constexpr int HD_NWN   = 2;       // B waves
@@ -108,7 +124,7 @@ extern "C" __device__ void hd_wait_dscnt(unsigned short) __asm("llvm.amdgcn.s.wa
 #define HD_WMMA(a, b, c) __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(a, b, c)
 
 extern "C" __global__ __launch_bounds__(HD_NT, 1)
-void qwen4_hc_down_fused_b64_k32(
+void HD_ENTRY(
     const _Float16* __restrict__ A,       // [320][10240] F16 weight shadow
     const _Float16* __restrict__ X,       // [B][10240] F16
     unsigned short* __restrict__ out,     // [B][320] packed BF16 bits (activated)

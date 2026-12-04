@@ -1671,6 +1671,17 @@ fn hc_decode_partitions(dtype: DType, k: usize, route: usize, limit: usize) -> O
     }
 }
 
+/// Low ranks the HC read's fused up projection takes: 257..=512 on the SIMT fused read and the F16
+/// WMMA read tails (`hidden % 8 == 0`), and 256 (the Qwen4-35B-A3B HC low rank) on the F16 WMMA
+/// read tail alone (`hidden % 16 == 0`): the `hyper_read_up_wmma*` entries serve any
+/// `low_rank % 16 == 0 <= 504`, the SIMT kernel's tile does not reach 256. The callers therefore
+/// take rank 256 only together with their F16 WMMA route.
+fn hc_up_fused_shape(low_rank: usize, hidden: usize) -> bool {
+    low_rank % 8 == 0
+        && ((257..=512).contains(&low_rank) && hidden % 8 == 0
+            || low_rank == 256 && hidden % 16 == 0)
+}
+
 /// The F16 WMMA read route of [`execute_hyper_read_inner`]: the norm writes
 /// the F16 down input directly and the BF16 WMMA up read reuses it.
 fn hyper_read_wmma_route(gpu: &Gpu, op: &HyperReadOp<'_>) -> bool {
@@ -1681,9 +1692,7 @@ fn hyper_read_wmma_route(gpu: &Gpu, op: &HyperReadOp<'_>) -> bool {
         && matches!(op.input_mix_up.dtype, DType::BF16 | DType::HC8E4M3Row)
         && op.input_mix_up.m == wide
         && op.input_mix_up.k == op.low_rank
-        && op.low_rank % 8 == 0
-        && (257..=512).contains(&op.low_rank)
-        && op.hidden % 8 == 0;
+        && hc_up_fused_shape(op.low_rank, op.hidden);
     let f16 = !wide_exact_rows(gpu, op.rows)
         && up_fused
         && matches!(op.input_mix_down.dtype, DType::BF16 | DType::HC8E4M3Row)
@@ -1741,9 +1750,7 @@ fn hyper_read_f16_route(gpu: &Gpu, op: &HyperReadOp<'_>) -> bool {
         && op.input_mix_up.dtype == DType::BF16
         && op.input_mix_up.m == wide
         && op.input_mix_up.k == op.low_rank
-        && op.low_rank % 8 == 0
-        && (257..=512).contains(&op.low_rank)
-        && op.hidden % 8 == 0;
+        && hc_up_fused_shape(op.low_rank, op.hidden);
     !wide_exact_rows(gpu, op.rows)
         && up_fused
         && matches!(op.input_mix_down.dtype, DType::BF16 | DType::HC8E4M3Row)
@@ -2067,9 +2074,7 @@ fn execute_hyper_read_core(
         && op.input_mix_up.dtype == DType::BF16
         && op.input_mix_up.m == wide
         && op.input_mix_up.k == op.low_rank
-        && op.low_rank % 8 == 0
-        && (257..=512).contains(&op.low_rank)
-        && op.hidden % 8 == 0;
+        && hc_up_fused_shape(op.low_rank, op.hidden);
     // F16 WMMA down projection: the norm writes its F16 input directly.  The
     // BF16 WMMA up read reuses that F16 copy; the SIMT fused read instead
     // takes `normalized` as BF16 bits, which only it reads.
@@ -2077,6 +2082,8 @@ fn execute_hyper_read_core(
         && up_fused
         && matches!(op.input_mix_down.dtype, DType::BF16 | DType::HC8E4M3Row)
         && gpu.qwen4_f16_wmma_applies(op.input_mix_down.buf, op.input_mix_down.k, op.rows);
+    // Rank 256 has no SIMT fused read: it is `up_fused` only on the F16 WMMA read route.
+    let up_fused = up_fused && (op.low_rank != 256 || f16);
     let wmma_read = f16 && op.low_rank % 16 == 0 && op.low_rank <= 504 && op.hidden % 16 == 0;
     let mut normalized_f16 = None;
     let mut activated = false;
@@ -8025,6 +8032,27 @@ mod tests {
         assert_eq!(hc_decode_partitions(DType::Q8_0, 320, 64, 64), None);
         assert_eq!(hc_decode_partitions(DType::F32, 10240, 64, 64), None);
         assert_eq!(hc_decode_partitions(DType::BF16, 10240, 5, 4), None);
+    }
+
+    /// The fused HC up projection takes the Flash-Next rank 320 and, on the F16 WMMA read tail
+    /// alone, the Qwen4-35B-A3B rank 256 (hidden 2048): never a rank the WMMA read cannot launch.
+    #[test]
+    fn hc_up_fused_shape_admits_rank_256_only_with_wmma_hidden() {
+        assert!(hc_up_fused_shape(320, 2560));
+        assert!(hc_up_fused_shape(320, 2568));
+        assert!(hc_up_fused_shape(264, 2560));
+        assert!(hc_up_fused_shape(512, 2560));
+        assert!(hc_up_fused_shape(256, 2048));
+        assert!(hc_up_fused_shape(256, 2560));
+        // rank 256 needs the WMMA read's hidden % 16.
+        assert!(!hc_up_fused_shape(256, 2056));
+        assert!(!hc_up_fused_shape(256, 2052));
+        // below 256 and above 512 stay on the unfused chain; ranks off a multiple of 8 never fuse.
+        assert!(!hc_up_fused_shape(248, 2048));
+        assert!(!hc_up_fused_shape(128, 2048));
+        assert!(!hc_up_fused_shape(520, 2048));
+        assert!(!hc_up_fused_shape(321, 2560));
+        assert!(!hc_up_fused_shape(0, 2048));
     }
 
     /// gfx942 unfused HC gates take the quarters-equivalent k4 route exactly where

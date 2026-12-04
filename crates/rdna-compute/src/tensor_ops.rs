@@ -62,6 +62,23 @@ pub(crate) const HYPER_READ_UP_WMMA_GFX1201_SRC: &str =
     include_str!("../../../kernels/src/hyper_read_up_wmma.gfx1201.hip");
 pub(crate) const HYPER_READ_UP_WMMA_GFX1151_V2_SRC: &str =
     include_str!("../../../kernels/src/hyper_read_up_v2.gfx1151.hip");
+/// `HYPER_READ_UP_WMMA_GFX1201_SRC` built for the 35B HC read (low rank 256: 16 K steps, X loads
+/// four steps ahead), only its `_v2` entry, renamed `hyper_read_up_wmma_bf16_gfx1201_v2_k256`.
+pub(crate) const HYPER_READ_UP_WMMA_GFX1201_K256_SRC: &str = concat!(
+    "#define HRU2_V2_ONLY 1\n",
+    "#define HRU2_K_DEF 256\n",
+    "#define HRU2_XB_DEF 4\n",
+    "#define HRU2_ENTRY hyper_read_up_wmma_bf16_gfx1201_v2_k256\n",
+    include_str!("../../../kernels/src/hyper_read_up_wmma.gfx1201.hip")
+);
+/// `HYPER_READ_UP_WMMA_GFX1151_V2_SRC` built for the 35B HC read (low rank 256), entry
+/// `hyper_read_up_wmma_bf16_gfx1151_v2_k256`.
+pub(crate) const HYPER_READ_UP_WMMA_GFX1151_K256_SRC: &str = concat!(
+    "#define HRU3_K_DEF 256\n",
+    "#define HRU3_XB 4\n",
+    "#define HRU3_ENTRY hyper_read_up_wmma_bf16_gfx1151_v2_k256\n",
+    include_str!("../../../kernels/src/hyper_read_up_v2.gfx1151.hip")
+);
 pub(crate) const GATED_DELTA_CHUNK_WMMA_SRC: &str =
     include_str!("../../../kernels/src/gated_delta_chunk_wmma.gfx1151.hip");
 pub(crate) const GATED_DELTA_CHUNK_Q8_WMMA_SRC: &str =
@@ -3351,8 +3368,8 @@ pub enum HcUpRoute {
     /// `hyper_read_up_wmma_bf16_gfx1201_t128`: retiled, 128 rows per block
     /// (`low_rank % 64 == 0`).
     T128,
-    /// `hyper_read_up_wmma_bf16_gfx1201_v2`: persistent W-stationary
-    /// (`low_rank == 320`), bytewise `T128`'s output.
+    /// `hyper_read_up_wmma_bf16_gfx1201_v2` (`_v2_k256` at low rank 256): persistent
+    /// W-stationary (`low_rank` 320 or 256), bytewise `T128`'s output.
     V2,
 }
 
@@ -3365,9 +3382,16 @@ pub fn hc_up_v2_groups(rows: usize) -> usize {
     rows.div_ceil(8192).clamp(1, 4)
 }
 
-/// Dynamic LDS of the `_v2` entry: the 64 x (320 + 8) BF16 weight tile and the
+/// Low ranks the persistent `_v2` entries are built for: 320 (Flash-Next) and 256 (the 35B).
+pub(crate) fn hc_up_v2_rank_ok(low_rank: usize) -> bool {
+    matches!(low_rank, 320 | 256)
+}
+
+/// Dynamic LDS of the `_v2` entry: the 64 x (K + 8) BF16 weight tile and the
 /// 2 x 2048-entry gate table.
-const HC_UP_V2_LDS_BYTES: u32 = 64 * (320 + 8) * 2 + 16384;
+const fn hc_up_v2_lds_bytes(low_rank: usize) -> u32 {
+    (64 * (low_rank + 8) * 2 + 16384) as u32
+}
 
 /// Waves per block of the gfx1151 `_v2` entry (`HRU3_WAVES` in
 /// `hyper_read_up_v2.gfx1151.hip`).
@@ -3381,7 +3405,8 @@ pub fn hc_up_v2_1151_groups(rows: usize) -> usize {
 
 /// Whether [`hyper_read_up_wmma`] takes the persistent `_v2` entry: exact
 /// gfx1201 / gfx1151 with the tiled path admitted (`tiled`: `_t128` on gfx1201,
-/// `_swap` on gfx1151), `HIPFIRE_QWEN4_HC_UP_V2` on, `low_rank == 320`,
+/// `_swap` on gfx1151), `HIPFIRE_QWEN4_HC_UP_V2` on, `low_rank` 320 or 256 (the row floor was
+/// measured at 320 and applies unchanged to 256),
 /// `hidden % 16 == 0`, at least [`HC_UP_V2_MIN_ROWS`] rows, not recording and
 /// not capturing.
 #[allow(clippy::too_many_arguments)]
@@ -3398,7 +3423,7 @@ pub(crate) fn hc_up_v2_selected(
     enabled
         && matches!(arch, "gfx1201" | "gfx1151")
         && tiled
-        && low_rank == 320
+        && hc_up_v2_rank_ok(low_rank)
         && hidden != 0
         && hidden % 16 == 0
         && rows >= HC_UP_V2_MIN_ROWS
@@ -3506,11 +3531,16 @@ fn hyper_read_up_wmma_launch(
         HcUpSelect::Forced(HcUpRoute::T128) if !tile_1201 && !is_1151 => {
             return Err(wrong_shape());
         }
-        HcUpSelect::Forced(HcUpRoute::V2) if p.low_rank != 320 => return Err(wrong_shape()),
+        HcUpSelect::Forced(HcUpRoute::V2) if !hc_up_v2_rank_ok(p.low_rank) => {
+            return Err(wrong_shape())
+        }
         _ => {}
     }
+    let k256 = p.low_rank == 256;
     let entry = match (tiled, entry) {
+        _ if v2 && is_1151 && k256 => "hyper_read_up_wmma_bf16_gfx1151_v2_k256",
         _ if v2 && is_1151 => "hyper_read_up_wmma_bf16_gfx1151_v2",
+        _ if v2 && k256 => "hyper_read_up_wmma_bf16_gfx1201_v2_k256",
         _ if v2 => "hyper_read_up_wmma_bf16_gfx1201_v2",
         (true, "hyper_read_up_wmma_bf16") => "hyper_read_up_wmma_bf16_swap",
         (true, "hyper_read_up_wmma_bf16_gfx1201") if tile_1201 => {
@@ -3518,16 +3548,17 @@ fn hyper_read_up_wmma_launch(
         }
         (_, entry) => entry,
     };
+    let v2_lds = hc_up_v2_lds_bytes(p.low_rank);
     let (grid, block, lds_bytes) = if v2 && is_1151 {
         let groups = checked_u32(hc_up_v2_1151_groups(p.rows), "HC read row groups")?;
         (
             [column_grid, groups, 1],
             [HC_UP_V2_1151_WAVES * 32, 1, 1],
-            HC_UP_V2_LDS_BYTES,
+            v2_lds,
         )
     } else if v2 {
         let groups = checked_u32(hc_up_v2_groups(p.rows), "HC read row groups")?;
-        ([column_grid, groups, 1], [512, 1, 1], HC_UP_V2_LDS_BYTES)
+        ([column_grid, groups, 1], [512, 1, 1], v2_lds)
     } else if tile_1201 {
         let row_grid = checked_u32(p.rows.div_ceil(128), "HC read row grid")?;
         ([column_grid, row_grid, 1], [256, 1, 1], 0)
@@ -3536,13 +3567,20 @@ fn hyper_read_up_wmma_launch(
         let lds = checked_u32(64 * (p.low_rank + 8) * 2, "HC read LDS")?;
         ([column_grid, row_grid, 1], [256, 1, 1], lds)
     };
-    let (module, source) = if v2 && is_1151 {
-        (
+    let (module, source) = match (v2, is_1151, k256) {
+        (true, true, false) => (
             "hyper_read_up_wmma_gfx1151_v2",
             HYPER_READ_UP_WMMA_GFX1151_V2_SRC,
-        )
-    } else {
-        (module, source)
+        ),
+        (true, true, true) => (
+            "hyper_read_up_wmma_gfx1151_v2_k256",
+            HYPER_READ_UP_WMMA_GFX1151_K256_SRC,
+        ),
+        (true, false, true) => (
+            "hyper_read_up_wmma_gfx1201_k256",
+            HYPER_READ_UP_WMMA_GFX1201_K256_SRC,
+        ),
+        _ => (module, source),
     };
     gpu.ensure_kernel_public(module, source, entry)?;
     let mut args = KernargBlob::new();
@@ -14738,7 +14776,23 @@ mod tests {
         assert!(!ok("gfx1201", true, false, 320, 2560, 4096, false, false));
         assert!(!ok("gfx1201", true, true, 320, 2560, 4096, true, false));
         assert!(!ok("gfx1201", true, true, 320, 2560, 4096, false, true));
-        assert!(!ok("gfx1201", true, true, 256, 2560, 4096, false, false));
+        // The 35B (low rank 256, hidden 2048): admitted on the same terms as 320.
+        assert!(ok("gfx1201", true, true, 256, 2048, min, false, false));
+        assert!(ok("gfx1201", true, true, 256, 2048, 16384, false, false));
+        assert!(!ok("gfx1201", true, true, 256, 2048, min - 1, false, false));
+        assert!(!ok("gfx1201", false, true, 256, 2048, 4096, false, false));
+        assert!(!ok("gfx1201", true, false, 256, 2048, 4096, false, false));
+        assert!(!ok("gfx1201", true, true, 256, 2048, 4096, true, false));
+        assert!(!ok("gfx1201", true, true, 256, 2048, 4096, false, true));
+        assert!(!ok("gfx1201", true, true, 256, 2056, 4096, false, false));
+        assert!(ok("gfx1151", true, true, 256, 2048, min, false, false));
+        assert!(!ok("gfx1151", true, false, 256, 2048, 4096, false, false));
+        assert!(!ok("gfx1100", true, true, 256, 2048, 4096, false, false));
+        assert!(!ok("gfx1201", true, true, 192, 2560, 4096, false, false));
+        assert!(!ok("gfx1201", true, true, 288, 2560, 4096, false, false));
+        assert!(hc_up_v2_rank_ok(320) && hc_up_v2_rank_ok(256));
+        assert_eq!(hc_up_v2_lds_bytes(320), 64 * (320 + 8) * 2 + 16384);
+        assert_eq!(hc_up_v2_lds_bytes(256), 64 * (256 + 8) * 2 + 16384);
         assert!(!ok("gfx1201", true, true, 384, 2560, 4096, false, false));
         assert!(!ok("gfx1201", true, true, 320, 2568, 4096, false, false));
         assert!(!ok("gfx1201", true, true, 320, 0, 4096, false, false));
@@ -14769,16 +14823,20 @@ mod tests {
     /// (gfx1201), on random and on special (NaN, inf, zero, subnormal) operand bits.
     #[test]
     fn hyper_read_up_v2_is_bytewise_t128() {
-        hyper_read_up_v2_bytewise("gfx1201");
+        for (hidden, low_rank) in [(2560, 320), (2048, 256)] {
+            hyper_read_up_v2_bytewise("gfx1201", hidden, low_rank);
+        }
     }
 
     /// gfx1151 twin: `_gfx1151_v2` is bytewise the retiled `_swap` entry's.
     #[test]
     fn hyper_read_up_v2_is_bytewise_swap_gfx1151() {
-        hyper_read_up_v2_bytewise("gfx1151");
+        for (hidden, low_rank) in [(2560, 320), (2048, 256)] {
+            hyper_read_up_v2_bytewise("gfx1151", hidden, low_rank);
+        }
     }
 
-    fn hyper_read_up_v2_bytewise(want_arch: &str) {
+    fn hyper_read_up_v2_bytewise(want_arch: &str, hidden: usize, low_rank: usize) {
         let Some(mut gpu) = try_gpu() else {
             eprintln!("skip: no GPU");
             return;
@@ -14792,7 +14850,6 @@ mod tests {
             eprintln!("skip: needs exact {want_arch}");
             return;
         }
-        let (hidden, low_rank) = (2560usize, 320usize);
         let wide = 4 * hidden;
         let mut state = 0x9E37_79B9_7F4A_7C15u64;
         let mut next = move || {
@@ -21419,9 +21476,17 @@ mod tests {
     /// gfx1201 mixer-tail row fold: `hc_row_write_norm_gate_gfx1201` leaves the HC
     /// streams, the next read's F16 row and its paired write's gates bytewise as
     /// `hyper_write` (the x8 gfx1201 kernel, F32 `mixed` of the out projection) followed
-    /// by `hyper_norm_gate_outputs` do; rows below 16 and other widths fail closed.
+    /// by `hyper_norm_gate_outputs` do; rows below 16 and other widths fail closed.  Run at
+    /// hidden 2560 (Flash-Next) and 2048 (Qwen4-35B-A3B, entry
+    /// `hc_row_write_norm_gate_h2048_gfx1201`).
     #[test]
     fn hc_row_write_norm_gate_gfx1201_is_bytewise_the_default_chain() {
+        for m in [2560usize, 2048] {
+            hc_row_write_norm_gate_gfx1201_bytes_at(m);
+        }
+    }
+
+    fn hc_row_write_norm_gate_gfx1201_bytes_at(m: usize) {
         let Some(mut gpu) = try_gpu() else {
             eprintln!("skip: no GPU");
             return;
@@ -21430,7 +21495,6 @@ mod tests {
             eprintln!("skip: needs gfx1201");
             return;
         }
-        let m = 2560usize;
         let wide = 4 * m;
         for variant in 0..4usize {
             let adversarial_weights = variant == 2;
@@ -21546,8 +21610,8 @@ mod tests {
             }
         }
         // Another width never takes the kernel.
-        let wide_bad = 4 * 2048;
-        let mixed = gpu.zeros(&[32 * 2048], DType::F32).expect("mixed");
+        let wide_bad = 4 * 1536;
+        let mixed = gpu.zeros(&[32 * 1536], DType::F32).expect("mixed");
         let gates = gpu.zeros(&[32 * 4], DType::F32).expect("gates");
         let streams = gpu.zeros(&[32 * wide_bad], DType::F32).expect("streams");
         let gate_logits = gpu.zeros(&[32 * 4], DType::F32).expect("gate logits");
@@ -21566,7 +21630,7 @@ mod tests {
                 next_gates: &gate_logits,
                 normalized_f16: &row,
                 rows: 32,
-                hidden: 2048,
+                hidden: 1536,
             })
             .is_err());
     }

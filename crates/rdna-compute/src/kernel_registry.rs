@@ -2186,6 +2186,17 @@ pub fn entries(arch: &str, extra_flags: &str) -> Result<Vec<KernelEntry>, Regist
             crate::tensor_ops::HYPER_READ_UP_WMMA_GFX1151_V2_SRC,
             ["hyper_read_up_wmma_bf16_gfx1151_v2"]
         );
+        // The same two kernels built for the Qwen4-35B-A3B shape (low rank 256, K = 8192).
+        add!(
+            "qwen4_hc_down_fused_gfx1151_m256",
+            kernels::QWEN4_HC_DOWN_FUSED_GFX1151_M256_SRC,
+            ["qwen4_hc_down_fused_m256_gfx1151"]
+        );
+        add!(
+            "hyper_read_up_wmma_gfx1151_v2_k256",
+            crate::tensor_ops::HYPER_READ_UP_WMMA_GFX1151_K256_SRC,
+            ["hyper_read_up_wmma_bf16_gfx1151_v2_k256"]
+        );
         // QSA gathered F16 WMMA attention (`tensor_ops::qsa_gathered_wmma_launch_with`
         // and the QSA F16 arena producer): the route is gfx1151-only for F32/Q8
         // K/V (`qsa_gathered_wmma_enabled`); the Q8 converter stays HIP even when
@@ -3987,6 +3998,12 @@ pub fn entries(arch: &str, extra_flags: &str) -> Result<Vec<KernelEntry>, Regist
             kernels::QWEN4_HC_DOWN_FUSED_SRC,
             ["qwen4_hc_down_fused_b64_k32"]
         );
+        // The Qwen4-35B-A3B shape of the same kernel (M = 256, K = 8192).
+        add!(
+            "qwen4_hc_down_fused_m256",
+            kernels::QWEN4_HC_DOWN_FUSED_M256_SRC,
+            ["qwen4_hc_down_fused_m256_b64_k32"]
+        );
         add!(
             "hyper_read_up_wmma_gfx1201",
             crate::tensor_ops::HYPER_READ_UP_WMMA_GFX1201_SRC,
@@ -3995,6 +4012,11 @@ pub fn entries(arch: &str, extra_flags: &str) -> Result<Vec<KernelEntry>, Regist
                 "hyper_read_up_wmma_bf16_gfx1201_t128",
                 "hyper_read_up_wmma_bf16_gfx1201_v2",
             ]
+        );
+        add!(
+            "hyper_read_up_wmma_gfx1201_k256",
+            crate::tensor_ops::HYPER_READ_UP_WMMA_GFX1201_K256_SRC,
+            ["hyper_read_up_wmma_bf16_gfx1201_v2_k256"]
         );
         add!(
             "mq_rotate_x_i4",
@@ -4654,6 +4676,12 @@ pub fn entries(arch: &str, extra_flags: &str) -> Result<Vec<KernelEntry>, Regist
                 "hc_row_fold_moe_gfx1201",
                 "hc_row_write_norm_gate_gfx1201",
             ]
+        );
+        // The Qwen4-35B-A3B mixer tail (hidden 2048); the MoE fold stays top-10 / hidden 2560.
+        add!(
+            "hc_row_fold_h2048",
+            crate::hc_row_fold::SRC_H2048,
+            ["hc_row_write_norm_gate_h2048_gfx1201"]
         );
         // Shared-down combine epilogue: combine, shared-down rows and shared fold in one launch.
         add!(
@@ -12396,6 +12424,31 @@ mod tests {
                 "{module} must not be a P0 module"
             );
         }
+        // The Qwen4-35B-A3B shapes of the HC prefill kernels: the same sources as the Flash-Next
+        // modules built with their shape constants defined ahead of them, one new symbol each.
+        const HC_35B_SHAPE_ADDED_MODULES: [(&str, &str); 3] = [
+            (
+                "qwen4_hc_down_fused_m256",
+                "qwen4_hc_down_fused_m256_b64_k32",
+            ),
+            (
+                "hyper_read_up_wmma_gfx1201_k256",
+                "hyper_read_up_wmma_bf16_gfx1201_v2_k256",
+            ),
+            ("hc_row_fold_h2048", "hc_row_write_norm_gate_h2048_gfx1201"),
+        ];
+        for (module, symbol) in HC_35B_SHAPE_ADDED_MODULES {
+            let entry = by_name.get(module).unwrap_or_else(|| {
+                panic!("missing gfx1201 35B-shape HC module {module}");
+            });
+            assert_eq!(entry.symbols, [symbol], "{module}");
+            assert!(
+                !expected
+                    .lines()
+                    .any(|l| l.split('\t').next() == Some(module)),
+                "{module} must not be a P0 module"
+            );
+        }
         // The Qwen4 MoE front producer adds the
         // `mq_rotate_x_i4` source's F16-output twin.
         const MOE_FRONT_ADDED_MODULES: [&str; 1] = ["mq_rotate_x_i4_f16out"];
@@ -13121,6 +13174,7 @@ mod tests {
                 + SHARED_I8_ADDED_MODULES.len()
                 + HC_CAPTURE_ADDED_MODULES.len()
                 + HC_ROW_FOLD_ADDED_MODULES.len()
+                + HC_35B_SHAPE_ADDED_MODULES.len()
                 + MOE_FRONT_ADDED_MODULES.len()
                 + MQ4RS_DECODE_ADDED_MODULES.len()
                 + NINEPATH_BF16RT_ADDED_MODULES.len()

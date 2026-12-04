@@ -76,6 +76,9 @@ static __device__ __forceinline__ float hc_lane0_tree_sum(float v) {
     return v;
 }
 
+// HCF_MIXER_ONLY (the 35B hidden-2048 build) keeps only the mixer-tail entry: this gfx1151 entry
+// and the top-10 MoE fold are Flash-Next (hidden 2560) only.
+#ifndef HCF_MIXER_ONLY
 extern "C" __global__ __launch_bounds__(256) void hc_row_fold_norm_gate(
     const unsigned short* __restrict__ grouped_down,  // [grouped_rows, hidden] BF16 bits
     const int2* __restrict__ order,                    // [tokens * 10] moe_combine_order_top10
@@ -273,6 +276,7 @@ extern "C" __global__ __launch_bounds__(256) void hc_row_fold_norm_gate(
     const float sum = hc_lane0_tree_sum(hcw_add(hcw_add(a3, a2), hcw_add(a1, a0)));
     if (lane == 0) next_gates[(size_t)row * branches + wave] = sum;
 }
+#endif
 
 #if defined(__GFX12__)
 // ---------------------------------------------------------------------------------------
@@ -311,7 +315,21 @@ extern "C" __global__ __launch_bounds__(256) void hc_row_fold_norm_gate(
 // F32 values with arbitrary payloads are the route weights (checked per token: a NaN weight
 // with bits in its low half sends the block through the reference rounding), the shared /
 // mixed rows, the selector and the gate logits (rounded once, by the reference rounding).
-constexpr int HCF_H = 2560;
+// Flash-Next (hidden 2560) by default.  The 35B mixer tail (hidden 2048, 256 threads) is this
+// same source with HCF_H_DEF 2048, HCF_MIXER_ONLY (the MoE entry is top-10, E512 only) and
+// HCF_NAME_MIXER renamed (`HC_ROW_FOLD_H2048_SRC`).  The gate projection's 256-wide units
+// then do not divide HCF_WIDE by the 10-unit batch; the remainder runs one unit at a time in
+// the same ascending order as `hyper_norm_gate_outputs`' `i += 32 * 8` tail.
+#ifndef HCF_H_DEF
+#define HCF_H_DEF 2560
+#endif
+#ifndef HCF_NAME_MOE
+#define HCF_NAME_MOE hc_row_fold_moe_gfx1201
+#endif
+#ifndef HCF_NAME_MIXER
+#define HCF_NAME_MIXER hc_row_write_norm_gate_gfx1201
+#endif
+constexpr int HCF_H = HCF_H_DEF;
 constexpr int HCF_WIDE = 4 * HCF_H;
 constexpr int HCF_THREADS = HCF_H / 8;
 
@@ -559,11 +577,29 @@ static __device__ __forceinline__ void hc_row_fold_gfx12_body(
             a3 = hcw_fma(__uint_as_float(wv.w & 0xFFFF0000u), xb.w, a3);
         }
     }
+    if constexpr (HCF_WIDE % (BATCH * 256) != 0) {
+#pragma unroll 1
+        for (; i + 8 <= HCF_WIDE; i += 256) {
+            const uint4 wv = *(const uint4*)(w_row + i);
+            const uint4 xv = *(const uint4*)(xsb + i);
+            const float4 xa = {__uint_as_float(xv.x << 16), __uint_as_float(xv.x & 0xFFFF0000u), __uint_as_float(xv.y << 16), __uint_as_float(xv.y & 0xFFFF0000u)};
+            const float4 xb = {__uint_as_float(xv.z << 16), __uint_as_float(xv.z & 0xFFFF0000u), __uint_as_float(xv.w << 16), __uint_as_float(xv.w & 0xFFFF0000u)};
+            a0 = hcw_fma(__uint_as_float(wv.x << 16), xa.x, a0);
+            a1 = hcw_fma(__uint_as_float(wv.x & 0xFFFF0000u), xa.y, a1);
+            a2 = hcw_fma(__uint_as_float(wv.y << 16), xa.z, a2);
+            a3 = hcw_fma(__uint_as_float(wv.y & 0xFFFF0000u), xa.w, a3);
+            a0 = hcw_fma(__uint_as_float(wv.z << 16), xb.x, a0);
+            a1 = hcw_fma(__uint_as_float(wv.z & 0xFFFF0000u), xb.y, a1);
+            a2 = hcw_fma(__uint_as_float(wv.w << 16), xb.z, a2);
+            a3 = hcw_fma(__uint_as_float(wv.w & 0xFFFF0000u), xb.w, a3);
+        }
+    }
     const float sum = hc_lane0_tree_sum(hcw_add(hcw_add(a3, a2), hcw_add(a1, a0)));
     if (lane == 0) next_gates[(size_t)row * branches + wave] = sum;
 }
 
-extern "C" __global__ __launch_bounds__(HCF_THREADS) void hc_row_fold_moe_gfx1201(
+#ifndef HCF_MIXER_ONLY
+extern "C" __global__ __launch_bounds__(HCF_THREADS) void HCF_NAME_MOE(
     const unsigned short* __restrict__ grouped_down,  // [grouped_rows, hidden] BF16 bits
     const int2* __restrict__ order,                    // [tokens * 10] moe_combine_order_top10
     const float* __restrict__ shared_f32,              // [tokens, hidden] F32 (shared down)
@@ -578,8 +614,9 @@ extern "C" __global__ __launch_bounds__(HCF_THREADS) void hc_row_fold_moe_gfx120
     hc_row_fold_gfx12_body<true>(grouped_down, order, shared_f32, selector, streams, gates,
                                  norm_weight, gate_weight, next_gates, normalized16, hidden);
 }
+#endif
 
-extern "C" __global__ __launch_bounds__(HCF_THREADS) void hc_row_write_norm_gate_gfx1201(
+extern "C" __global__ __launch_bounds__(HCF_THREADS) void HCF_NAME_MIXER(
     const float* __restrict__ mixed,                   // [tokens, hidden] F32
     unsigned short* streams,                           // [tokens, 4 * hidden] BF16 bits, in place
     const float* __restrict__ gates,                   // [tokens, 4] this write's gate logits
