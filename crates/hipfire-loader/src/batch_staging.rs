@@ -104,6 +104,44 @@ pub fn stage_continuous_batch(
     let mut out = BatchStaging::default();
     if let Some(req) = vmm {
         if requested > 1 {
+            // Gemma 4 batches only on the engine loop: its N-request
+            // scheduler over whole-step lanes (no legacy batch driver). With
+            // an EAGLE drafter (`serve_vmm_batch.spec`) the lanes run its
+            // windows.
+            if hipfire_runtime::config::get().engine_loop {
+                let max_seq = m.max_seq;
+                let mut speculator = m.speculator.take();
+                let drafter = speculator
+                    .as_deref_mut()
+                    .filter(|_| req.spec)
+                    .map(|spec| spec as &mut dyn hipfire_runtime::spec::Speculator);
+                let windows = drafter.is_some();
+                let staged = m
+                    .gemma4_mut()
+                    .map(|bundle| bundle.stage_engine_lanes(gpu, requested, req.sampled, drafter));
+                m.speculator = speculator;
+                if let Some(staged) = staged {
+                    return Ok(match staged {
+                        Ok(()) => {
+                            eprintln!("[daemon] gemma4 engine lanes staged: lanes={requested} windows={windows}");
+                            BatchStaging {
+                                capable: true,
+                                slots: requested,
+                                lane_capacity: max_seq,
+                                vmm: true,
+                                row_budget: req.row_budget,
+                                ..BatchStaging::default()
+                            }
+                        }
+                        Err(error) => {
+                            eprintln!(
+                                "[daemon] gemma4 engine lanes refused: {error} — fallback to sequential"
+                            );
+                            BatchStaging::default()
+                        }
+                    });
+                }
+            }
             match crate::continuous_batch_route(m.arch_id) {
                 // Qwen35's VMM route stays single-device only.
                 Some(crate::ContinuousBatchRoute::Qwen35) if m.pp == 1 && m.ep.is_none() => {
@@ -642,13 +680,22 @@ fn stage_qwen4_lanes(
         other => other.to_string(),
     };
     // PP stages AR lanes only: a spec config is never forwarded there. EP
-    // stages native-MTP lanes.
+    // stages native-MTP lanes. A single card on the engine loop stages
+    // native-MTP lanes only under the native MTP drafter (its scheduler runs
+    // their windows); any other drafter's requests verify on the resident
+    // state beside AR lanes.
     let spec_off_reason: Option<String> = match (natural_spec_off, topology) {
         (None, "pp") => {
             eprintln!(
                 "[daemon] qwen4 fn-lanes: native-MTP lanes are not supported under topology.pp yet; staging AR lanes"
             );
             Some("native-MTP unsupported under topology.pp".to_string())
+        }
+        (None, "single")
+            if hipfire_runtime::config::get().engine_loop
+                && !m.speculator.as_ref().is_some_and(|s| s.name() == "mtp") =>
+        {
+            Some("engine loop: speculative requests verify on the resident state".to_string())
         }
         (reason, _) => reason.map(str::to_string),
     };
@@ -672,6 +719,23 @@ fn stage_qwen4_lanes(
             }),
         });
     let spec_on_k = spec.as_ref().map(|s| s.k);
+    // A single card on the engine loop under the DFlash2 drafter stages AR
+    // lanes that also verify its drafts: one draft block per lane window.
+    let external_rows = (req.spec
+        && spec.is_none()
+        && topology == "single"
+        && hipfire_runtime::config::get().engine_loop)
+        .then(|| {
+            m.speculator
+                .as_ref()
+                .filter(|s| s.name() == "dflash2")
+                .map(|s| {
+                    s.block_size()
+                        .min(hipfire_arch_qwen4::gpu_forward_lanes::LANE_MAX_ROWS)
+                })
+        })
+        .flatten()
+        .filter(|&rows| rows > 1);
     if bundle.state.qsa_backend() != Qwen4KvBackend::Vmm {
         return refuse("QSA context backend is not VMM");
     }
@@ -694,10 +758,24 @@ fn stage_qwen4_lanes(
             gpu.vmm_recommended_granularity().unwrap_or(1),
             requested,
             row_budget,
-            spec_on_k,
+            // The external-verify ring is sized as a native-MTP lane's.
+            spec_on_k.or(external_rows.map(|rows| rows - 1)),
             None,
         ) else {
             return refuse("lane store device bytes overflow");
+        };
+        // The native-MTP estimate does not charge the carry unless batch_exact
+        // is on. External lanes keep it for dormant resident records.
+        let need = if external_rows.is_some() {
+            let Some(need) = bundle
+                .external_lane_carry_bytes(requested)
+                .and_then(|carry| need.checked_add(carry))
+            else {
+                return refuse("lane store device bytes overflow");
+            };
+            need
+        } else {
+            need
         };
         let free = match gpu.device_mem_info() {
             Ok((free, _)) => free as u64,
@@ -735,6 +813,13 @@ fn stage_qwen4_lanes(
         bundle.pp_stage_lanes(gpus, requested, row_budget, spec)
     } else {
         match m.qwen4_mut() {
+            Some(bundle) if external_rows.is_some() => bundle.stage_lanes_external(
+                gpu,
+                requested,
+                row_budget,
+                external_rows.unwrap_or_default(),
+                end_of_turn,
+            ),
             Some(bundle) => {
                 match bundle.stage_lanes_with_copy(gpu, requested, row_budget, spec, copy) {
                     // A native-MTP EP store that does not fit (or is refused) is
@@ -780,6 +865,34 @@ fn stage_qwen4_lanes(
     match m.qwen4_mut() {
         Some(bundle) => bundle.set_lanes_sampled(req.sampled),
         None => return refuse("model state not Qwen4"),
+    }
+    // Engine window lanes draw sampled windows naive on the host; the resident
+    // windows of the same requests verify naive too, so a parked request
+    // continues the singleton's seeded stream. Device lane draws (gfx1201)
+    // are another rule: there sampled requests stay resident.
+    if topology == "single"
+        && hipfire_runtime::config::get().engine_loop
+        && spec_on_k.is_some()
+        && req.sampled
+    {
+        if hipfire_arch_qwen4::lane::lane_device_sample(gpu) {
+            eprintln!(
+                "[daemon] qwen4 engine lanes: device lane draws; sampled speculative requests stay resident"
+            );
+            if let Some(store) = m.qwen4_mut().and_then(|bundle| bundle.lanes_mut()) {
+                store.set_promote_sampled(false);
+            }
+        } else if let Some(drafter) = m
+            .speculator
+            .as_mut()
+            .and_then(|s| s.drafter_any_mut())
+            .and_then(|any| any.downcast_mut::<hipfire_arch_qwen4::mtp_spec::Qwen4MtpDrafter>())
+        {
+            eprintln!(
+                "[daemon] qwen4 engine lanes: sampled MTP verify = naive (HIPFIRE_MTP_SAMPLED_MODE ignored)"
+            );
+            drafter.force_sampled_naive();
+        }
     }
     let Some(store) = m.qwen4().and_then(|bundle| bundle.lanes()) else {
         return refuse("lane store missing after staging");

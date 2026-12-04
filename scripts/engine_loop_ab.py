@@ -17,8 +17,11 @@ DIR/EVIDENCE.md.
 """
 
 import argparse
+import copy
+import fcntl
 import hashlib
 import json
+import math
 import os
 import queue
 import re
@@ -30,6 +33,8 @@ import time
 from pathlib import Path
 
 ARMS = ("legacy", "engine")
+CONC_ARMS = (("legacy", "noslots"), ("engine", "noslots"))
+NORMAL_FINISH = ("stop", "length", "tool_calls")
 # Done-envelope keys that are wall-clock measurements, never compared (at any depth).
 TIMING = re.compile(r"(_ms|_s|tok_s|_us|_ns|wall|time|timings?|elapsed)$")
 # Speculation bookkeeping. Compared exactly unless the route sets "spec_noise": true
@@ -39,7 +44,32 @@ TIMING = re.compile(r"(_ms|_s|tok_s|_us|_ns|wall|time|timings?|elapsed)$")
 SPEC = re.compile(r"^(tau|cycles|rounds|accepted|mtp_windows|floor_ar_windows|ar_windows|mtp_retired"
                   r"|ngram_mod_.*|dflash_profit_ratio|dflash_retired|dflash_retire_cycle)$")
 # Greedy scenarios whose done envelopes feed G-spec (aborted requests excluded).
-GREEDY = ("cold", "multi_turn", "abort_prefill", "abort_decode", "eos_budget")
+GREEDY = ("cold", "multi_turn", "interleaved", "abort_prefill", "abort_decode", "eos_budget", "isolation")
+COLD = "Write one sentence about the sea."
+# Route key `chat_system`: this system message opens every multi-turn, interleaved
+# and batch conversation, so each prompt is longer than the 256-row prefill chunk
+# (a Gemma 4 follow-up reuses the previous prompt rounded down to the chunk).
+CHAT_SYSTEM = "You are a concise assistant. Reference notes, not to be quoted:\n" + "".join(
+    f"Note {i}: the {w} sensor on rack {i % 7} reported {i * 13 % 97} units. "
+    for i, w in enumerate(["thermal", "power", "fan", "humidity"] * 6))
+
+
+def chat_start(route, conv):
+    """The messages conversation `conv` starts with (the route's `chat_system`). The
+    first line names the conversation, so a reuse inside the first prefill chunk
+    comes only from the same conversation (twins share a name)."""
+    if not route.get("chat_system"):
+        return []
+    return [{"role": "system", "content": f"Conversation {conv}.\n{CHAT_SYSTEM}"}]
+
+
+def chat_turn(route, conv, user, max_tokens, **kw):
+    """A greedy request of one user turn, opened by `chat_start` on a `chat_system` route."""
+    if not route.get("chat_system"):
+        return greedy(user, max_tokens, **kw)
+    msgs = chat_start(route, conv) + [{"role": "user", "content": user}]
+    return greedy(user, max_tokens, messages=msgs, thinking_enabled=False, **kw)
+COUNT = "List the numbers from 1 to 100, one per line, as digits."  # decodes long: aborts land mid-decode
 LONG = (
     "Summarize the following notes in two sentences.\n"
     + "".join(f"Note {i}: the {w} sensor on rack {i % 7} reported {i * 13 % 97} units. "
@@ -88,30 +118,66 @@ class Daemon:
 
     def generate(self, rid, req, abort_at_token=None, abort_now=False):
         """Run one request to its terminal event. abort_now sends the abort right
-        behind the request (lands before or during prefill); abort_at_token sends
-        it after that many token or reasoning events (mid-decode)."""
-        msg = {"type": "generate", "id": rid, "attempt_id": 1, **req}
-        self.send(msg)
-        if abort_now:
+        behind it (lands before or during prefill); `abort_at_token` sends after N
+        token/reasoning events, or `"prefill"` at the first correlated progress event."""
+        return self.generate_many([(rid, req, "now" if abort_now else abort_at_token)])[rid]
+
+    def generate_many(self, specs, then=None, after=None):
+        """Run several requests at once to their terminal events; returns {rid: result}.
+        specs: [(rid, req, abort)]; abort is None, "now", "start", "prefill"
+        (first correlated intermediate prefill_progress), or N (after N token events).
+        then sends a request after an abort; after sends one after N token events."""
+        live = {}
+
+        def generate(rid, req, abort):
+            self.send({"type": "generate", "id": rid, "attempt_id": 1, **req})
+            live[rid] = {"req": req, "abort": abort, "events": [], "ids": [], "prefill_progress": None}
+            if abort == "now":
+                abort_(rid)
+
+        def abort_(rid):
             self.send({"type": "abort", "id": rid, "attempt_id": 1})
-        events, n = [], 0
-        while True:
+            if rid in (then or {}):
+                generate(*then[rid], None)
+
+        for spec in specs:
+            generate(*spec)
+        out = {}
+        while len(out) < len(live):
             e = self.recv()
-            if e.get("id") != rid:
+            rid, t = e.get("id"), e.get("type")
+            s = live.get(rid)
+            if s is None or rid in out:
                 continue
-            t = e.get("type")
-            if t in ("token", "reasoning"):
-                events.append([t[0], e.get("text", "")])
-                n += 1
-                if abort_at_token is not None and n == abort_at_token:
-                    self.send({"type": "abort", "id": rid, "attempt_id": 1})
+            if t == "gen_start" and s["abort"] == "start":
+                abort_(rid)
+            elif (t == "prefill_progress" and s["abort"] == "prefill"
+                  and e.get("attempt_id") == 1 and s["prefill_progress"] is None):
+                done, total = e.get("done"), e.get("total")
+                if type(done) is int and type(total) is int and 0 < done < total:
+                    s["prefill_progress"] = {k: e.get(k) for k in ("id", "attempt_id", "done", "total")}
+                    abort_(rid)
+            elif t in ("token", "reasoning"):
+                s["events"].append([t[0], e.get("text", "")])
+                if isinstance(s["abort"], int) and len(s["events"]) == s["abort"]:
+                    abort_(rid)
+                if rid in (after or {}) and len(s["events"]) == after[rid][0]:
+                    generate(*after[rid][1:], None)
+            elif t == "committed":  # HIPFIRE_EMIT_TOKEN_IDS=1: exact token ids
+                s["ids"].append([e.get("tok_id"), e.get("pos")])
             elif t == "commit_ready":
-                self.send({"type": "commit", "id": rid, "attempt_id": 1})
+                if s["abort"] == "ready":  # the turn finished; the client leaves it
+                    abort_(rid)
+                else:
+                    self.send({"type": "commit", "id": rid, "attempt_id": 1})
             elif t in ("done", "error"):
-                done = {k: v for k, v in e.items() if k not in ("type", "id", "attempt_id")}
-                text = "".join(x[1] for x in events)
-                return {"type": t, "events": events, "text": text, "max_tokens": req.get("max_tokens"),
-                        "sha": hashlib.sha256(text.encode()).hexdigest()[:16], "done": done}
+                r = result(t, s["events"], s["ids"], s["req"].get("max_tokens"),
+                           {k: v for k, v in e.items() if k not in ("type", "id", "attempt_id")})
+                if s["abort"] == "prefill":
+                    r.update(abort_sent=s["prefill_progress"] is not None,
+                             prefill_progress=s["prefill_progress"])
+                out[rid] = r
+        return out
 
     def close(self):
         try:
@@ -125,26 +191,38 @@ class Daemon:
             self.p.wait(timeout=120)
         except subprocess.TimeoutExpired:
             self.p.kill()
+        self.log.close()
         return self.p.returncode
+
+
+def result(typ, events, ids, max_tokens, done):
+    text = "".join(x[1] for x in events)
+    return {"type": typ, "events": events, "ids": ids, "text": text, "max_tokens": max_tokens,
+            "sha": hashlib.sha256(text.encode()).hexdigest()[:16], "done": done}
 
 
 def greedy(prompt, max_tokens, **kw):
     return {"prompt": prompt, "temperature": 0.0, "max_tokens": max_tokens, **kw}
 
 
+def arm_env(route, arm):
+    # committed token-id events make G-tok exact on ids, not only on decoded text
+    return {**os.environ, "HIPFIRE_EMIT_TOKEN_IDS": "1", **route.get("env", {}), "HIPFIRE_ENGINE_LOOP": arm}
+
+
 def run_arm(args, route, arm, out, eos_n=None):
     """All scenarios on one fresh daemon. Returns {scenario: [result, ...]}.
     eos_n: the eos_budget length to rerun with (default: this arm's own probe)."""
-    env = dict(os.environ, **route.get("env", {}), HIPFIRE_ENGINE_LOOP=arm)
+    env = arm_env(route, arm)
     d = Daemon(args.daemon, env, f"{out}/{route['name']}.{arm}", args.timeout)
     res = {}
     mt = route.get("max_tokens", 64)
     try:
         res["load"] = [{"done": d.load(route["model"], route.get("load", {}))}]
         # cold start: first request on a fresh load
-        res["cold"] = [d.generate("cold", greedy("Write one sentence about the sea.", mt))]
+        res["cold"] = [d.generate("cold", greedy(COLD, mt))]
         # multi-turn reuse: each turn resends the history; cached_tokens must match
-        hist, turns = [], []
+        hist, turns = chat_start(route, "M"), []
         for k, user in enumerate(["Name three primes.", "Now add them up.",
                                   "Is the sum prime?", "Answer in one word."]):
             hist.append({"role": "user", "content": user})
@@ -154,14 +232,24 @@ def run_arm(args, route, arm, out, eos_n=None):
             hist.append({"role": "assistant", "content": r["text"]})
             turns.append(r)
         res["multi_turn"] = turns
+        # two conversations interleaved A1 B1 A2 B2: a turn must reuse its own
+        # conversation's prefix with the other one's state live in between (N records)
+        convs = {c: chat_start(route, c) for c in "AB"}
+        res["interleaved"] = []
+        for t, user in enumerate(["Name a {} fruit.", "Why is it {}?"]):
+            for c, color in (("A", "red"), ("B", "yellow")):
+                convs[c].append({"role": "user", "content": user.format(color)})
+                r = d.generate(f"il{c}{t}", greedy(convs[c][-1]["content"], mt, messages=list(convs[c]),
+                                                    thinking_enabled=False))
+                convs[c].append({"role": "assistant", "content": r["text"]})
+                res["interleaved"].append(r)
         # abort mid-prefill (long prompt, abort queued behind the request), then the
         # same prompt again: a partially prefilled prefix must not be reused wrongly
-        res["abort_prefill"] = [d.generate("ap", greedy(LONG, mt), abort_now=True),
-                                d.generate("ap-next", greedy(LONG, mt))]
+        res["abort_prefill"] = [d.generate("ap", chat_turn(route, "AP", LONG, mt), abort_now=True),
+                                d.generate("ap-next", chat_turn(route, "AP", LONG, mt))]
         # abort mid-decode after 8 tokens, then the same prompt again (prefix reuse)
-        cnt = "List the numbers from 1 to 100, one per line, as digits."
-        res["abort_decode"] = [d.generate("ad", greedy(cnt, 4 * mt), abort_at_token=8),
-                               d.generate("ad-next", greedy(cnt, mt))]
+        res["abort_decode"] = [d.generate("ad", chat_turn(route, "AD", COUNT, 4 * mt), abort_at_token=8),
+                               d.generate("ad-next", chat_turn(route, "AD", COUNT, mt))]
         # stop on the last budget token: probe the natural length, then rerun with
         # the budget ending exactly at the EOS (both tokens-counting conventions).
         # Both arms rerun at the legacy n: the engine does not count EOS, so its own
@@ -178,9 +266,445 @@ def run_arm(args, route, arm, out, eos_n=None):
         res["seeded_repro"] = [d.generate(f"s{k}", {"prompt": q, "seed": 1234, **sp}) for k in range(2)]
         res["seeded_sweep"] = [d.generate(f"sw{s}", {"prompt": q, "seed": s, **sp})
                                for s in range(args.seeds)]
+        # state leak: the cold prompt again after every scenario above (aborts,
+        # interleaved records, sampled requests) must give the cold tokens
+        res["isolation"] = [d.generate("iso", greedy(COLD, mt))]
     finally:
         res["daemon_rc"] = d.close()
     return res
+
+
+# ── Batch-path cache scenario (`--batch`, HIPF-472) ─────────────────────────
+# Plain `generate` requests run the singleton route, which keeps one session
+# record; the N records live behind the continuous-batch route (`serve.vmm_batch`).
+BATCH_LOAD = {"continuous_batch_size": 4, "serve_vmm_batch": {}}
+C1_ABORT_EVENTS = 8
+# Twin conversation pairs (identical messages): P aborts its second turn in the
+# prompt, D in decode; the twin's second turn is the control the retry must match.
+# D's third turn is aborted in decode on the resident state, P's third turn right behind it.
+BATCH_TURNS = {"P": ("Explain how a hash map resolves collisions.", LONG, COLD),
+               "D": ("Name five rivers in Europe.", COUNT, COUNT)}
+MTP_PREFILL_TURN0 = "For this conversation, reply with exactly: amber."
+MTP_PREFILL_B = "For a different conversation, reply with exactly: cobalt."
+MTP_PREFILL_LONG = LONG
+MTP_PREFILL_ABORT_PREFIX = "[engine] speculative prefill abort: "
+
+
+
+def batch_req(messages, max_tokens):
+    """A greedy chat turn as `hipfire bench --backend batch` sends it
+    (bench_concurrency.rs build_request): neutral penalties keep it batch-eligible."""
+    return {"messages": messages, "prompt": messages[-1]["content"], "temperature": 0.0, "top_p": 1.0,
+            "max_tokens": max_tokens, "repeat_penalty": 1.0, "presence_penalty": 0.0, "min_p": 0.0,
+            "thinking_enabled": False, "assistant_prefix": "closed_think", "serve_continuous_batch": True}
+
+
+def run_batch(args, route, arm, out):
+    """One fresh daemon on the continuous-batch route: turn 0 of P, P~, D, D~ at once;
+    then their turn 1 at once, P's aborted on `gen_start` (in the prompt), D's after
+    8 tokens; then P's and D's turn 1 again; then D's turn 2 alone (resident), aborted
+    after 8 tokens with P's turn 2 sent right behind the abort; then D's and D~'s turn 2;
+    D's turn 3 rejected at its terminal with P's turn 3 behind it, then D's and D~'s turn 3;
+    D's turn 4 alone aborted in its prompt with P's turn 4 behind it, then D~'s and D's turn 4,
+    each alone; a cold conversation C aborted in its prompt with P's turn 5 behind it; a cold
+    C1 aborted after 8 tokens, then P~'s turn 2 alone (the oldest record survived);
+    then D's and P's turn 0 again, each alone (S0c, S1c: the controls); then D's turn 0
+    (S0) with P's turn 0 (S1) arriving after its 8th token, so S0 moves into a lane
+    mid-decode. Returns {request: result}."""
+    prefix = f"{out}/{route['name']}.batch.{arm}"
+    wait_gpu_released()  # a `--conc` bench's daemon can still hold the reservation (HIPF-472 r4)
+    d = Daemon(args.daemon, arm_env(route, arm), prefix, args.timeout)
+    mt = route.get("max_tokens", 64)
+    res = {}
+    try:
+        res["loaded"] = d.load(route["model"], {**route.get("load", {}), **route.get("batch_load", BATCH_LOAD)})
+        hist = {c: chat_start(route, c[0]) + [{"role": "user", "content": BATCH_TURNS[c[0]][0]}]
+                for c in ("P", "P~", "D", "D~")}
+        first = {c: batch_req(list(hist[c]), mt) for c in ("P", "D")}
+        res.update(d.generate_many([(c + "0", batch_req(hist[c], mt), None) for c in hist]))
+        for c in hist:
+            hist[c] += [{"role": "assistant", "content": res[c + "0"]["text"]},
+                        {"role": "user", "content": BATCH_TURNS[c[0]][1]}]
+        res.update(d.generate_many([("P1", batch_req(hist["P"], mt), "start"), ("P~1", batch_req(hist["P~"], mt), None),
+                                    ("D1", batch_req(hist["D"], 4 * mt), 8), ("D~1", batch_req(hist["D~"], mt), None)]))
+        res.update(d.generate_many([("P1r", batch_req(hist["P"], mt), None), ("D1r", batch_req(hist["D"], mt), None)]))
+        for c, turn in (("P", "P1r"), ("D", "D1r"), ("D~", "D~1")):
+            hist[c] += [{"role": "assistant", "content": res[turn]["text"]},
+                        {"role": "user", "content": BATCH_TURNS[c[0]][2]}]
+        res.update(d.generate_many([("D2", batch_req(hist["D"], 4 * mt), 8)],
+                                   then={"D2": ("P2", batch_req(hist["P"], mt))}))
+        res.update(d.generate_many([("D2r", batch_req(hist["D"], mt), None), ("D~2", batch_req(hist["D~"], mt), None)]))
+        for c, turn in (("P", "P2"), ("D", "D2r"), ("D~", "D~2")):
+            hist[c] += [{"role": "assistant", "content": res[turn]["text"]},
+                        {"role": "user", "content": BATCH_TURNS[c[0]][2]}]
+        res.update(d.generate_many([("D3", batch_req(hist["D"], mt), "ready")],
+                                   then={"D3": ("P3", batch_req(hist["P"], mt))}))
+        res.update(d.generate_many([("D3r", batch_req(hist["D"], mt), None), ("D~3", batch_req(hist["D~"], mt), None)]))
+        # D's turn 4 alone (resident), aborted on `gen_start` (in its long prompt), with
+        # P's turn 4 right behind the abort; then D's and D~'s turn 4 (HIPF-610).
+        for c, turn in (("P", "P3"), ("D", "D3r"), ("D~", "D~3")):
+            hist[c] += [{"role": "assistant", "content": res[turn]["text"]},
+                        {"role": "user", "content": LONG if c[0] == "D" else BATCH_TURNS["P"][2]}]
+        res.update(d.generate_many([("D4", batch_req(hist["D"], mt), "start")],
+                                   then={"D4": ("P4", batch_req(hist["P"], mt))}))
+        # D~4 first, alone, then D4r alone. The twins' turn-3 records hold equal tokens, so
+        # D~4 may continue the record D4's cancel rewound (`continued_record` takes the last
+        # of equal records) and D4r D3r's record; either way both must reuse turn 3.
+        res.update(d.generate_many([("D~4", batch_req(hist["D~"], mt), None)]))
+        res.update(d.generate_many([("D4r", batch_req(hist["D"], mt), None)]))
+        # A cold conversation aborted in its prompt keeps nothing and rolls back; the
+        # rollback must keep P's rendering of its replies (the assistant-turn cache), so
+        # P5, right behind the abort, reuses its committed turn 4 (HIPF-610, Loki HIPF-683 S1).
+        hist["P"] += [{"role": "assistant", "content": res["P4"]["text"]},
+                      {"role": "user", "content": BATCH_TURNS["P"][2]}]
+        res.update(d.generate_many([("C0", batch_req(chat_start(route, "C") + [{"role": "user", "content": LONG}], mt),
+                                     "start")], then={"C0": ("P5", batch_req(hist["P"], mt))}))
+        # A cold conversation cancelled in decode (no mark, past its prompt: its lane would
+        # keep nothing) while the lanes hold records must evict none: P~'s next turn alone
+        # continues the oldest record, P~1 (HIPF-610, Loki HIPF-687 S1).
+        hist["P~"] += [{"role": "assistant", "content": res["P~1"]["text"]},
+                       {"role": "user", "content": BATCH_TURNS["P"][2]}]
+        res.update(d.generate_many([("C1", batch_req(chat_start(route, "C") + [{"role": "user", "content": "Once more. " + LONG}],
+                                                     4 * mt), C1_ABORT_EVENTS)]))
+        res.update(d.generate_many([("P~2", batch_req(hist["P~"], mt), None)]))
+        res.update(d.generate_many([("S0c", first["D"], None)]))
+        res.update(d.generate_many([("S1c", first["P"], None)]))
+        res.update(d.generate_many([("S0", first["D"], None)], after={"S0": (8, "S1", first["P"])}))
+    finally:
+        res["daemon_rc"] = d.close()
+    lines = Path(f"{prefix}.jsonl").read_text().splitlines()
+    log = Path(f"{prefix}.stderr").read_text(errors="replace")
+    res["refused"] = refused_records(lines, log)
+    res["resident_cancels"] = refused_records(lines, log, RESIDENT_CANCEL)
+    return res
+
+def batch_occupancy_checks(lines, arm):
+    """Check the staggered S0/S1 pair and its isolated controls on one MTP arm."""
+    pair, controls = ("S0", "S1"), ("S0c", "S1c")
+    done, seen = {}, set()
+    previous, overlap = None, False
+    for line in lines:
+        if '"committed"' not in line and '"done"' not in line:
+            continue
+        event = json.loads(line)
+        rid, kind = event.get("id"), event.get("type")
+        if event.get("attempt_id") != 1 or rid in done:
+            continue
+        if kind == "committed" and rid in pair:
+            # A commit from one request between two commits from the other proves overlap.
+            overlap |= rid != previous and rid in seen
+            seen.add(rid)
+            previous = rid
+        elif kind == "done" and rid in pair + controls:
+            done[rid] = event
+
+    fails = [f"{rid}: missing done" for rid in pair + controls if rid not in done]
+    for rid in pair + controls:
+        if rid not in done:
+            continue
+        peak = (done[rid].get("continuous_batch") or {}).get("max_active_lanes")
+        if rid in pair:
+            if overlap and (type(peak) is not int or peak < 2):
+                fails.append(f"{rid}: max_active_lanes {peak!r}, expected >= 2")
+        elif arm == "engine":
+            if type(peak) is not int or peak != 1:
+                fails.append(f"{rid}: max_active_lanes {peak!r}, expected 1")
+        elif "continuous_batch" in done[rid]:
+            fails.append(f"{rid}: legacy singleton reported continuous_batch")
+    return {"ok": not fails, "fails": fails, "overlap": overlap}
+
+
+def native_mtp_batch_loaded(loaded):
+    engine = loaded.get("engine") or {}
+    verify, lanes = engine.get("verify") or {}, engine.get("lanes") or {}
+    return (loaded.get("arch") == "qwen4" and verify.get("engine") is True
+            and verify.get("drafter") == "mtp" and verify.get("route") == "qwen4_spec"
+            and lanes.get("windows") is True and lanes.get("records") is True)
+
+
+def native_mtp_batch_candidate(route, loaded):
+    load = route.get("load", {})
+    other_drafter = any(route.get(k) or load.get(k) for k in ("draft", "drafter"))
+    return (not other_drafter and loaded.get("arch") == "qwen4"
+            and (load.get("mtp_mode") == "on" or native_mtp_batch_loaded(loaded)))
+
+
+def native_mtp_batch_identity(loaded):
+    engine = loaded.get("engine") or {}
+    return loaded.get("arch"), engine.get("verify"), engine.get("lanes")
+
+
+def parse_prefill_abort_witnesses(log_text):
+    """Read phase witnesses carrying their exact request ID and attempt."""
+    witnesses = []
+    for line in log_text.splitlines():
+        if not line.startswith(MTP_PREFILL_ABORT_PREFIX):
+            continue
+        try:
+            witness = json.loads(line[len(MTP_PREFILL_ABORT_PREFIX):])
+        except json.JSONDecodeError:
+            continue
+        if (isinstance(witness, dict) and set(witness) == {"id", "attempt_id"}
+                and type(witness["id"]) is str and type(witness["attempt_id"]) is int):
+            witnesses.append(witness)
+    return witnesses
+
+
+def run_native_mtp_prefill_sequence(args, route, out, name, abort):
+    prefix = f"{out}/{route['name']}.batch.mtp-prefill.{name}"
+    wait_gpu_released()
+    env = {**arm_env(route, "engine"), "HIPFIRE_PREFILL_CHUNK_ROWS": "512"}
+    d = Daemon(args.daemon, env, prefix, args.timeout)
+    res = {}
+    try:
+        res["loaded"] = d.load(route["model"], {**route.get("load", {}),
+                                                **route.get("batch_load", BATCH_LOAD)})
+        res["native_mtp_loaded"] = native_mtp_batch_loaded(res["loaded"])
+        if res["native_mtp_loaded"]:
+            mt = route.get("max_tokens", 64)
+            a = chat_start(route, "MTP-A") + [{"role": "user", "content": MTP_PREFILL_TURN0}]
+            res["A0"] = d.generate("A0", batch_req(a, mt))
+            a += [{"role": "assistant", "content": res["A0"]["text"]},
+                  {"role": "user", "content": MTP_PREFILL_LONG}]
+            a1 = batch_req(a, mt)
+            if abort:
+                res["A1_abort"] = d.generate("A1", a1, abort_at_token="prefill")
+            b = chat_start(route, "MTP-B") + [{"role": "user", "content": MTP_PREFILL_B}]
+            res["B0"] = d.generate("B0", batch_req(b, mt))
+            res["A1_retry" if abort else "A1_control"] = d.generate(
+                "A1r" if abort else "A1", a1)
+    finally:
+        res["daemon_rc"] = d.close()
+    log = Path(f"{prefix}.stderr").read_text(errors="replace")
+    res["prefill_abort_witnesses"] = parse_prefill_abort_witnesses(log)
+    return res
+
+
+def native_mtp_prefill_checks(batch_loaded, test, control):
+    fails, reuse = [], {}
+    if not native_mtp_batch_loaded(batch_loaded):
+        fails.append("engine batch load ack is not Qwen4 native MTP")
+    for label, run in (("test", test), ("control", control)):
+        if not run or not native_mtp_batch_loaded(run.get("loaded", {})):
+            fails.append(f"{label} load ack is not Qwen4 native MTP")
+        if not run or run.get("daemon_rc") != 0:
+            fails.append(f"{label} daemon did not exit 0")
+        if run:
+            names = ("A0", "B0", "A1_retry") if label == "test" else ("A0", "B0", "A1_control")
+            for name in names:
+                r = run.get(name)
+                if not r or r["type"] != "done" or r["done"].get("loop") != "engine":
+                    fails.append(f"{label} {name} did not finish on engine")
+                elif r["done"].get("finish_reason") not in NORMAL_FINISH:
+                    fails.append(f"{label} {name} did not finish normally")
+                if name == "B0" and r:
+                    b0_ids = toks(r)
+                    if not b0_ids or any(type(token) is not int for token in b0_ids):
+                        fails.append(f"{label} B0 has no committed token IDs")
+    if test and control:
+        loads = [native_mtp_batch_identity(run.get("loaded") or {}) for run in (test, control)]
+        if loads[0] != loads[1]:
+            fails.append("independent test/control load acks differ")
+    test_a0, control_a0 = (toks((run or {}).get("A0")) for run in (test, control))
+    if not test_a0 or test_a0 != control_a0:
+        fails.append("test/control A0 token ids differ")
+    test_b0, control_b0 = (toks((run or {}).get("B0")) for run in (test, control))
+    if test_b0 and control_b0 and test_b0 != control_b0:
+        fails.append("test/control B0 token ids differ")
+
+    abort = test.get("A1_abort") if test else None
+    p = abort.get("prefill_progress") if abort else None
+    if not abort or abort["type"] != "done" or abort["done"].get("finish_reason") != "aborted":
+        fails.append("A1_abort did not finish aborted")
+    elif (abort["done"].get("loop") != "engine" or abort["done"].get("completion_tokens") != 0
+          or abort["events"] or abort["ids"]):
+        fails.append("A1_abort was not a zero-token engine abort")
+    if not (p and p.get("id") == "A1" and p.get("attempt_id") == 1
+            and type(p.get("done")) is int and type(p.get("total")) is int
+            and 0 < p["done"] < p["total"] and abort.get("abort_sent") is True):
+        fails.append("A1_abort missed its first correlated intermediate prefill_progress")
+    control_a1 = control.get("A1_control") if control else None
+    if not (p and control_a1 and control_a1["type"] == "done"
+            and p.get("total") == control_a1["done"].get("prefill_tokens")):
+        fails.append("A1_abort progress total differs from warm control A1 prefill_tokens")
+    phase_witness = bool(test and {"id": "A1", "attempt_id": 1}
+                         in test.get("prefill_abort_witnesses", []))
+    if not phase_witness:
+        fails.append("A1_abort missing speculative-prefill phase witness")
+
+    for label, run, name in (("test", test, "A1_retry"), ("control", control, "A1_control")):
+        if run:
+            prev, retry = run.get("A0"), run.get(name)
+            required = hist_len(prev) if prev and prev["type"] == "done" else 0
+            cached = retry["done"].get("cached_tokens") or 0 if retry and retry["type"] == "done" else 0
+            reuse[label] = {"cached": cached, "required": required}
+            if not required or cached < required:
+                fails.append(f"{label} {name} reused {cached} < full A0 turn {required}")
+    a = toks(test.get("A1_retry")) if test else []
+    b = toks(control.get("A1_control")) if control else []
+    ids_exact = bool(a and b and all(type(t) is int for t in a + b) and a == b)
+    if not ids_exact:
+        fails.append("A1 retry/control token ids are empty or differ")
+    return {"ok": not fails, "fails": fails, "reuse": reuse,
+            "checks": {"retry_control_ids_exact": ids_exact,
+                       "phase_witness": phase_witness}}
+
+
+def run_native_mtp_prefill(args, route, out, batch_loaded):
+    test = run_native_mtp_prefill_sequence(args, route, out, "abort", True)
+    control = run_native_mtp_prefill_sequence(args, route, out, "control", False)
+    return {**native_mtp_prefill_checks(batch_loaded, test, control), "test": test, "control": control}
+
+
+
+def hist_len(r):
+    """Tokens a finished turn commits to its conversation: the prompt plus every
+    committed id (EOS included; legacy `tokens` counts it, the engine's does not).
+    A follow-up that reuses the whole turn reports exactly this as `cached_tokens`."""
+    d = r["done"]
+    n = len(r["ids"]) if r["ids"] else (d.get("tokens") or 0) + (d.get("finish_reason") == "stop")
+    return (d.get("cached_tokens") or 0) + (d.get("prefill_tokens") or 0) + n
+
+
+def batch_checks(rows, expect_engine, reuse_mode="turn", ref=None, eos_ids=(), exact_rounds=False):
+    """The `--batch` gates on one arm's rows (the run gates the engine arm only;
+    legacy fn-lanes keep no records). Pure: --self-test drives it with fakes.
+    - every request ends in `done`; the aborted ones `aborted`, the others batched
+    - the twins' turn 0 are token-exact (identical prompts at once)
+    - reuse_mode "turn": every turn 1 that finished (P~1, D~1, and the retries P1r,
+      D1r after the aborts) reuses at least its conversation's committed turn 0;
+      P2, D~2 and D2r (after D2's resident abort and P2's turn) their committed
+      turn 1; P3, D~3, D3r their committed turn 2; P4 (behind D4's prompt abort), D~4
+      and D4r their committed turn 3; P5 (behind cold C0's prompt abort, a rollback) its
+      committed turn 4; P~2 (after a cold decode abort) its committed turn 1.
+      P~2 tests eviction only with four Qwen4 AR or native MTP record lanes and a decode abort.
+    - reuse_mode "prompt" (a template that re-renders earlier replies, Gemma 4): the
+      reply is never reusable, so every follow-up reuses more than 0 and at least
+      the `ref` arm's (legacy) reuse of the same request. P~2 tests snapshot reuse.
+    - a retry reuses at least its control (the abort lost nothing), and with the
+      control's reuse gives the control's tokens and ids
+    - expect_engine: D2, D3, D4, C0 and C1 need a resident cancel log, except when
+      C1 finishes before the abort trigger. Finished requests count their IDs minus a terminal EOS.
+    - expect_engine: S0, which moved into a lane mid-decode, and S1 equal their
+      controls S0c and S1c (each run alone) at the same reuse; with `exact_rounds`
+      (`conc.exact_rounds`) they and the twins also ran as many spec windows"""
+    fails, unex, notes = [], [], []
+    cached = lambda r: r["done"].get("cached_tokens") or 0
+    same = lambda a, b: (a["events"], a["ids"]) == (b["events"], b["ids"])
+    c1 = rows["C1"]
+    c1_events = len(c1["events"])
+    c1_finished_early = (c1_events < C1_ABORT_EVENTS and c1["type"] == "done"
+                         and c1["done"].get("finish_reason") in ("stop", "length"))
+    for name in ("P0", "P~0", "D0", "D~0", "P1", "P~1", "D1", "D~1", "P1r", "D1r", "D2", "P2", "D2r", "D~2",
+                 "D3", "P3", "D3r", "D~3", "D4", "P4", "D4r", "D~4", "C0", "P5", "C1", "P~2",
+                 "S0c", "S1c", "S0", "S1"):
+        r, aborted = rows[name], name in ("P1", "D1", "D2", "D3", "D4", "C0", "C1")
+        if ref and not aborted:
+            control = ref[name]
+            if control["type"] != "done" or control["done"].get("finish_reason") not in NORMAL_FINISH:
+                fails.append(f"reference {name} did not finish normally")
+        if r["type"] != "done":
+            fails.append(f"{name} error: {r['done'].get('message')}")
+            continue
+        if expect_engine and r["done"].get("loop") != "engine":
+            fails.append(f"{name} loop {r['done'].get('loop')!r}")
+        if aborted and r["done"].get("finish_reason") != "aborted" and not (name == "C1" and c1_finished_early):
+            unex.append(f"{name}: the abort did not land (finish_reason {r['done'].get('finish_reason')})")
+        if not aborted and r["done"].get("finish_reason") not in NORMAL_FINISH:
+            fails.append(f"{name} did not finish normally (finish_reason {r['done'].get('finish_reason')!r})")
+        if not aborted and not (r["done"].get("continuous_batch") or {}).get("executed"):
+            unex.append(f"{name} ran on the singleton route, not batched")
+    for name in ("P1", "D4", "C0"):
+        if rows[name]["events"]:
+            unex.append(f"{name}: the abort landed after {len(rows[name]['events'])} decode events, not in the prompt")
+    for name in ("D1", "D2", "C1"):
+        if len(rows[name]["events"]) > rows[name]["max_tokens"] // 2:
+            unex.append(f"{name}: the abort landed at {len(rows[name]['events'])}/{rows[name]['max_tokens']} events")
+    if c1_finished_early:
+        unex.append(f"C1: finished after {c1_events} decode events, before the {C1_ABORT_EVENTS}-event abort trigger")
+    elif c1_events < C1_ABORT_EVENTS:
+        unex.append(f"C1: the abort landed after {c1_events} decode events, before the {C1_ABORT_EVENTS}-event trigger")
+    if expect_engine:
+        for name in ("D2", "D3", "D4", "C0", "C1"):
+            if name == "C1" and c1_finished_early:
+                continue
+            if name not in rows.get("resident_cancels", []):
+                fails.append(f"{name}: the abort did not land on the resident state (engine log)")
+        if reuse_mode == "turn":
+            loaded = rows.get("loaded") or {}
+            engine = loaded.get("engine") or {}
+            lanes = engine.get("lanes") or {}
+            ar = engine.get("ar") or {}
+            plain_ar = (ar.get("engine") is True and ar.get("route") == "qwen4_ar"
+                        and engine.get("verify") is None and lanes.get("windows") is False)
+            if loaded.get("arch") != "qwen4" or lanes.get("capacity") != 4 or not lanes.get("records"):
+                unex.append("C1: eviction needs four Qwen4 record lanes")
+            elif not (plain_ar or native_mtp_batch_loaded(loaded)):
+                unex.append("C1: eviction needs Qwen4 AR or native MTP")
+    for a, b in (("P0", "P~0"), ("D0", "D~0")):
+        if not same(rows[a], rows[b]):
+            fails.append(f"twins {a}/{b} differ at turn 0")
+    # S0 moved into a lane mid-decode (S1 arrived after its 8th token): the engine's
+    # lanes are row-exact, so it equals its control run alone at the same reuse (HIPF-642)
+    if expect_engine:
+        if (not native_mtp_batch_loaded(rows.get("loaded", {}))
+                and ((rows["S0"]["done"].get("continuous_batch") or {}).get("max_active_lanes") or 0) < 2):
+            unex.append("S0: S1 did not overlap it")
+        for a, b in (("S0", "S0c"), ("S1", "S1c")):
+            if cached(rows[a]) != cached(rows[b]):
+                notes.append(f"{a} reused {cached(rows[a])}, {b} {cached(rows[b])}: tokens not compared")
+            elif not same(rows[a], rows[b]):
+                fails.append(f"{a} differs from {b} at the same reuse")
+            elif exact_rounds and rows[a]["done"].get("rounds") != rows[b]["done"].get("rounds"):
+                fails.append(f"{a} ran {rows[a]['done'].get('rounds')} windows, {b} {rows[b]['done'].get('rounds')}")
+    if exact_rounds and expect_engine:
+        for a, b in (("P0", "P~0"), ("D0", "D~0")):
+            if rows[a]["done"].get("rounds") != rows[b]["done"].get("rounds"):
+                fails.append(f"twins {a}/{b} ran {rows[a]['done'].get('rounds')} and {rows[b]['done'].get('rounds')} windows")
+    reuse = {}
+    for turn, prev, n in (("P~1", "P~0", 0), ("D~1", "D~0", 0), ("P1r", "P0", 0), ("D1r", "D0", 0),
+                          ("P2", "P1r", 1), ("D~2", "D~1", 1), ("D2r", "D1r", 1),
+                          ("P3", "P2", 2), ("D~3", "D~2", 2), ("D3r", "D2r", 2),
+                          ("P4", "P3", 3), ("D~4", "D~3", 3), ("D4r", "D3r", 3), ("P5", "P4", 4),
+                          ("P~2", "P~1", 1)):
+        reuse[turn] = [cached(rows[turn]), hist_len(rows[prev])]
+        if reuse_mode == "turn" and reuse[turn][0] < reuse[turn][1]:
+            fails.append(f"{turn} reused {reuse[turn][0]} < {reuse[turn][1]} (its committed turn {n})")
+        elif reuse_mode == "prompt":
+            floor = cached(ref[turn]) if ref else 0
+            reuse[turn].append(floor)
+            if not reuse[turn][0]:
+                fails.append(f"{turn} reused no prefix")
+            elif reuse[turn][0] < floor:
+                fails.append(f"{turn} reused {reuse[turn][0]} < legacy {floor}")
+    for retry, ctrl in (("P1r", "P~1"), ("D1r", "D~1"), ("D2r", "D~2"), ("D3r", "D~3"), ("D4r", "D~4")):
+        # "prompt" mode: a control past its own committed turn reused its twin's prompt
+        # snapshots (the twin ran first, the template re-renders replies): it controls nothing.
+        if reuse_mode == "prompt" and cached(rows[ctrl]) > reuse[ctrl][1]:
+            notes.append(f"control {ctrl} reused {cached(rows[ctrl])} > its committed {reuse[ctrl][1]}: {retry} not compared")
+        elif cached(rows[retry]) < cached(rows[ctrl]):
+            fails.append(f"{retry} reused {cached(rows[retry])} < control {ctrl} {cached(rows[ctrl])} (the abort lost reuse)")
+        elif cached(rows[retry]) != cached(rows[ctrl]):
+            notes.append(f"{retry} reused {cached(rows[retry])}, control {ctrl} {cached(rows[ctrl])}: tokens not compared")
+        elif not same(rows[retry], rows[ctrl]):
+            fails.append(f"{retry} tokens differ from {ctrl} at the same reuse")
+    if expect_engine:
+        fails += [f"{k} done.tokens {rows[k]['done']['tokens']} != its ids minus a terminal EOS"
+                  for k in miscounted(rows, eos_ids)]
+    if rows.get("daemon_rc") != 0:
+        fails.append(f"daemon rc {rows.get('daemon_rc')}")
+    if rows.get("refused"):  # the engine's own reason for a cold turn (e.g. a retired MTP lane)
+        notes.append(f"lane records not continued (engine log): {', '.join(rows['refused'])}")
+    return {"ok": not fails, "fails": fails, "unexercised": unex, "notes": notes, "reuse": reuse}
+
+def refused_records(lines, log_text, pattern=None):
+    """The requests whose lane record the engine logged as not continued (or the
+    requests `pattern` names by tag). Tag N is the N-th `gen_start` on stdout.
+    For a refusal, this identifies the record's owner, not its consumer."""
+    starts = [e.get("id") for e in map(json.loads, (ln for ln in lines if '"gen_start"' in ln))
+              if e.get("type") == "gen_start"]
+    return [starts[t - 1] if 0 < t <= len(starts) else f"tag {t}"
+            for t in map(int, (pattern or REFUSAL).findall(log_text))]
 
 
 def strip_timing(v):
@@ -191,8 +715,13 @@ def strip_timing(v):
     return v
 
 
+# Route metadata, not output: `loop`, the engine `fallback` steps and the load
+# ack's `engine` capabilities differ by arm by design (HIPF-631).
+ROUTE_KEYS = ("loop", "fallback", "engine")
+
+
 def done_view(done):
-    return {k: v for k, v in strip_timing(done).items() if k != "loop"}
+    return {k: v for k, v in strip_timing(done).items() if k not in ROUTE_KEYS}
 
 
 # Note kinds. Only DIFF fails a scenario; UNEXERCISED marks a scenario that did not
@@ -200,9 +729,27 @@ def done_view(done):
 DIFF, INTENDED, SPEC_STAT, UNEXERCISED = "diff", "intended", "spec-stat", "unexercised"
 # Prompt-side done fields, compared on sampled requests too.
 PROMPT_SIDE = ("cached_tokens", "prefill_tokens")
+# Scenario -> index of its first follow-up that should reuse a prefix the legacy
+# loop drops (another conversation in between, an abort before it).
+MORE_REUSE = {"interleaved": 2, "abort_prefill": 1, "abort_decode": 1}
 
 
-def compare(sc, a, b, spec_noise=False):
+def toks(r):
+    """A result's committed token ids, without their positions."""
+    return [t for t, _ in (r or {}).get("ids", [])]
+
+
+def miscounted(rows, eos_ids):
+    """Finished engine requests whose `done.tokens` is not their committed ids
+    minus a terminal EOS in `eos_ids` (intended diff 2: the engine counts the
+    same on the resident state and in a lane, HIPF-572). Rows without ids or a
+    count are skipped."""
+    return sorted(k for k, r in rows.items() if isinstance(r, dict) and r.get("type") == "done" and r.get("ids")
+                  and r["done"].get("finish_reason") != "aborted" and r["done"].get("tokens") is not None
+                  and r["done"]["tokens"] != len(r["ids"]) - (toks(r)[-1] in eos_ids))
+
+
+def compare(sc, a, b, spec_noise=False, positions=False, eos_ids=()):
     """Diff two result lists (a = legacy, b = engine). Returns (status, notes);
     notes are [kind, text]; status is diff|unexercised|intended|equal."""
     notes = []
@@ -231,6 +778,15 @@ def compare(sc, a, b, spec_noise=False):
             note(UNEXERCISED, "the probe hit its budget before EOS")
         if sc == "multi_turn" and i > 0 and not dx.get("cached_tokens"):
             note(UNEXERCISED, f"[{i}] turn reused no prefix (cached_tokens {dx.get('cached_tokens')!r})")
+        # reuse the legacy loop may lack (one live session record): judged on the
+        # engine arm; more reuse than legacy over the same prompt is intended
+        if sc in MORE_REUSE and i >= MORE_REUSE[sc]:
+            cx, cy = dx.get("cached_tokens") or 0, dy.get("cached_tokens") or 0
+            if not cy:
+                note(UNEXERCISED, f"[{i}] the engine reused no prefix")
+            if cy > cx and cx + (dx.get("prefill_tokens") or 0) == cy + (dy.get("prefill_tokens") or 0):
+                note(INTENDED, f"[{i}] engine reused {cy} cached tokens, legacy {cx}")
+                dx, dy = ({k: v for k, v in d.items() if k not in PROMPT_SIDE} for d in (dx, dy))
         if sc == "abort_prefill" and i == 0 and x["events"]:
             note(UNEXERCISED, f"abort landed after {len(x['events'])} decode events, not in prefill")
         if sc == "abort_decode" and i == 0:
@@ -241,19 +797,30 @@ def compare(sc, a, b, spec_noise=False):
             if dx.get("finish_reason") != dy.get("finish_reason"):
                 note(DIFF, f"finish_reason {dx.get('finish_reason')} vs {dy.get('finish_reason')}")
             # the abort lands asynchronously: only the common prefix is compared
-            k = min(len(x["events"]), len(y["events"]))
-            if x["events"][:k] != y["events"][:k]:
-                note(DIFF, "streams diverge before the abort")
+            for f, xs, ys in (("events", x["events"], y["events"]), ("ids", toks(x), toks(y))):
+                if xs[:len(ys)] != ys[:len(xs)]:
+                    note(DIFF, f"{f} diverge before the abort")
             continue
         if x["events"] != y["events"]:
             note(DIFF, f"[{i}] tokens differ ({x['sha']} vs {y['sha']})")
+        if toks(x) != toks(y):
+            note(DIFF, f"[{i}] token ids differ")
+        elif x.get("ids", []) != y.get("ids", []):
+            # Intended diff 6 (`positions`, Gemma 4 EAGLE only): the engine
+            # stamps every committed token with its conversation position;
+            # legacy Gemma 4 EAGLE counts from the first generated token.
+            note(INTENDED if positions else DIFF, f"[{i}] committed positions differ, token ids equal")
         for key in sorted(set(dx) | set(dy)):
             vx, vy = dx.get(key), dy.get(key)
             if vx == vy:
                 continue
-            # Intended diff 2: EOS is not counted in `tokens` on the engine.
-            if key == "tokens" and isinstance(vx, int) and vy == vx - 1 and dx.get("finish_reason") == "stop":
-                note(INTENDED, f"[{i}] tokens {vx}->{vy} (EOS not counted)")
+            # Intended diff 2: the engine does not count a terminal EOS in
+            # `tokens` (resident or lane, HIPF-572). Judged on the ids, not the
+            # finish reason: a stop string or a length finish gets no allowance.
+            ids = toks(x)
+            if (key == "tokens" and ids and ids == toks(y) and ids[-1] in eos_ids
+                    and (vx, vy) == (len(ids), len(ids) - 1)):
+                note(INTENDED, f"[{i}] tokens {vx}->{vy} (terminal EOS {ids[-1]} not counted)")
             # Intended diff 3: a stop on the last budget token is `stop`.
             elif key == "finish_reason" and sc == "eos_budget" and (vx, vy) == ("length", "stop"):
                 note(INTENDED, f"[{i}] finish_reason length->stop on last budget token")
@@ -295,17 +862,32 @@ def sampled_checks(res):
 def loop_checks(res, expect_engine):
     """Every done envelope carries `loop` once an arm emits it at all; the value is
     `legacy` or the arm's own; with expect_engine, every engine-arm done is `engine`
-    (catches an engine arm that silently fell back to legacy)."""
+    (catches an engine arm that silently fell back to legacy). A load whose ack declares
+    an engine route (HIPF-631: `engine.ar` or `engine.verify` with `engine: true`) names
+    every engine-arm fallback: a legacy done there must carry `fallback`, unless it is
+    an abort with an explicit integer zero `completion_tokens`."""
+    def zero_token_abort(d):
+        return (d.get("finish_reason") == "aborted"
+                and type(d.get("completion_tokens")) is int
+                and d["completion_tokens"] == 0)
     out, ok = {}, True
     for arm in ARMS:
-        vals = [r["done"].get("loop") for sc, rows in res[arm].items() if sc not in ("load", "daemon_rc")
-                for r in rows if r["type"] == "done"]
+        dones = [r["done"] for sc, rows in res[arm].items() if sc not in ("load", "daemon_rc")
+                 for r in rows if r["type"] == "done"]
+        vals = [d.get("loop") for d in dones]
         out[arm] = {str(v): vals.count(v) for v in set(vals)}
         bad = [v for v in vals if v not in (None, "legacy", arm)]
         missing = None in vals and any(v is not None for v in vals)
         fell_back = arm == "engine" and expect_engine and any(v != "engine" for v in vals)
-        ok = ok and not bad and not missing and not fell_back
+        eng = ((res[arm].get("load") or [{}])[0].get("done") or {}).get("engine") or {}
+        declares = any((eng.get(k) or {}).get("engine") for k in ("ar", "verify"))
+        silent = arm == "engine" and declares and any(
+            d.get("loop") == "legacy" and not zero_token_abort(d) and not d.get("fallback") for d in dones)
+        if silent:
+            out[arm]["silent_fallback"] = True
+        ok = ok and not bad and not missing and not fell_back and not silent
     return ok, out
+
 
 
 def judge(res, route, tvd_max, perf=None):
@@ -314,13 +896,16 @@ def judge(res, route, tvd_max, perf=None):
     for sc in res["legacy"]:
         if sc == "daemon_rc":
             continue
-        status, notes = compare(sc, res["legacy"][sc], res["engine"][sc], route.get("spec_noise", False))
+        status, notes = compare(sc, res["legacy"][sc], res["engine"][sc], route.get("spec_noise", False),
+                                "drafter" in route.get("load", {}), route.get("eos_ids", ()))
         scenarios[sc] = {"status": status, "notes": notes}
     sampled = sampled_checks(res)
     sampled["ok"] = (sampled["legacy_reproducible"] and sampled["engine_reproducible"]
                      and sampled["engine_distinct"] >= sampled["legacy_distinct"]
                      and sampled["tvd_first8"] <= tvd_max)
-    # G-spec: engine mean tau >= legacy - 1 %; an engine that drops tau fails.
+    # G-spec: engine mean tau >= legacy - 1 %; an engine that drops tau fails. On a spec_noise
+    # route ~150 windows spread ~1 % sd run to run (HIPF-615), so G-spec is report-only there
+    # and the conc k=1 cells (500+ windows each) gate tau.
     taus = {arm: [r["done"]["tau"] for sc in GREEDY if sc in res[arm]
                   for r in res[arm][sc][int(sc.startswith("abort")):] if "tau" in r["done"]] for arm in ARMS}
     g_spec = None
@@ -328,11 +913,52 @@ def judge(res, route, tvd_max, perf=None):
         g_spec = (len(taus["engine"]) == len(taus["legacy"])
                   and statistics.mean(taus["engine"]) >= 0.99 * statistics.mean(taus["legacy"]))
     loop_ok, loops = loop_checks(res, route.get("expect_engine", False))
+    isolation = {arm: isolation_check(res[arm]) for arm in ARMS if "isolation" in res[arm]}
     g_perf = perf["median"]["g_perf"] if perf else None
-    ok = (all(s["status"] != DIFF for s in scenarios.values()) and sampled["ok"] and g_spec is not False
-          and loop_ok and g_perf is not False and res["legacy"]["daemon_rc"] == res["engine"]["daemon_rc"] == 0)
+    ok = (all(s["status"] != DIFF for s in scenarios.values()) and sampled["ok"]
+          and (g_spec is not False or route.get("spec_noise", False))
+          and loop_ok and False not in isolation.values() and g_perf is not False
+          and res["legacy"]["daemon_rc"] == res["engine"]["daemon_rc"] == 0)
     return {"ok": ok, "scenarios": scenarios, "sampled": sampled, "tau": taus, "g_spec": g_spec,
-            "loop_ok": loop_ok, "loop": loops, "g_perf": g_perf}
+            "loop_ok": loop_ok, "loop": loops, "isolation": isolation, "g_perf": g_perf}
+
+
+def isolation_check(rows):
+    """No state leak: the cold prompt rerun last gives the cold tokens and ids. Judged
+    when the rerun prefilled cold or restored the whole prompt; a partial prefix reuse
+    is not token-exact with a cold prefill, so it is `unexercised`."""
+    c, i = rows["cold"][0], rows["isolation"][0]
+    prompt = (c["done"].get("cached_tokens") or 0) + (c["done"].get("prefill_tokens") or 0)
+    if 0 < (i["done"].get("cached_tokens") or 0) < prompt:
+        return UNEXERCISED
+    return (c["events"], c.get("ids", [])) == (i["events"], i.get("ids", []))
+
+
+def tap_self_test():
+    """The wire tap shows a daemon exit while the client keeps stdin open (HIPF-644)."""
+    import select
+    import tempfile
+    with tempfile.TemporaryDirectory() as tmp:
+        d = Path(tmp)
+        daemon, tap = d / "daemon", d / "tap"
+        daemon.write_text('#!/usr/bin/env bash\nIFS= read -r request\necho reply\nexit 71\n')
+        tap.write_text(TAP)
+        for f in (daemon, tap):
+            f.chmod(0o755)
+        env = {**os.environ, "TAP_DAEMON": str(daemon), "TAP_OUT": str(d / "wire"), "TAP_FILTER": TAP_FILTER,
+               "TAP_LOAD": '{"spec": 3}', "TAP_INVOCATION": "tap-self-test"}
+        with subprocess.Popen([str(tap)], stdin=subprocess.PIPE, stdout=subprocess.PIPE, env=env) as p:
+            p.stdin.write(b'{"type": "load"}\n')
+            p.stdin.flush()
+            out = b""
+            while select.select([p.stdout], [], [], 5)[0] and (c := os.read(p.stdout.fileno(), 4096)):
+                out += c
+            assert out == b"reply\n" and p.wait(timeout=5) == 71, out  # EOF and status before stdin closes
+            p.stdin.close()
+        assert json.loads((d / "wire.in").read_text()) == {"type": "load", "params": {"spec": 3}}
+        assert (d / "wire").read_text() == "reply\n"
+        assert sealed_tape(d / "wire", env["TAP_INVOCATION"]) == out
+        assert json.loads(sealed_tape(d / "wire.in", env["TAP_INVOCATION"])) == {"type": "load", "params": {"spec": 3}}
 
 
 def self_test():
@@ -348,7 +974,19 @@ def self_test():
     assert st("cold", [r("ab", floor={"x_ms": 1, "k": 2})], [r("ab", floor={"x_ms": 1, "k": 3})]) == "diff"
     assert st("cold", [r("ab", w=[{"t_ms": 1}])], [r("ab", w=[{"t_ms": 2}])]) == "equal"
     assert st("cold", same, [r("ac", tokens=3, finish_reason="stop")]) == "diff"
-    assert st("cold", same, [r("ab", tokens=2, finish_reason="stop")]) == "intended"
+    # Intended diff 2 needs the terminal id (HIPF-666 repro): a counted EOS
+    # (stop or tool_calls) is intended, an uncounted stop-string token is not.
+    def ids(*t):
+        return [[x, p] for p, x in enumerate(t)]
+    eos = {"eos_ids": [9]}
+    for fin in ("stop", "tool_calls"):
+        legacy = [{**r("ab", tokens=3, finish_reason=fin), "ids": ids(1, 2, 9)}]
+        engine = [{**r("ab", tokens=2, finish_reason=fin), "ids": ids(1, 2, 9)}]
+        assert st("cold", legacy, engine, **eos) == "intended"
+        assert st("cold", legacy, engine) == "diff"  # route declares no EOS id
+    legacy = [{**r("ab", tokens=3, finish_reason="stop"), "ids": ids(1, 2, 3)}]
+    assert st("cold", legacy, [{**r("ab", tokens=2, finish_reason="stop"), "ids": ids(1, 2, 3)}], **eos) == "diff"
+    assert st("cold", same, [r("ab", tokens=2, finish_reason="stop")], **eos) == "diff"  # no ids
     assert st("cold", same, [r("ab", tokens=1, finish_reason="stop")]) == "diff"
     assert st("cold", [r("ab", tokens=3, finish_reason="length")],
               [r("ab", tokens=2, finish_reason="length")]) == "diff"
@@ -370,38 +1008,62 @@ def self_test():
     assert st("cold", sx, sy, spec_noise=True) == "equal"
     assert st("cold", sx, [r("ab", cycles=5)], spec_noise=True) == "diff"
     # aborts
-    ab = [r("abcd", finish_reason="aborted"), r("x")]
-    assert st("abort_decode", ab, [r("abc", finish_reason="aborted"), r("x")]) == "equal"
-    assert st("abort_decode", ab, [r("abX", finish_reason="aborted"), r("x")]) == "diff"
-    assert st("abort_decode", ab, [r("abcd", finish_reason="stop"), r("x")]) == "diff"
-    assert st("abort_decode", ab, [r("abcd", finish_reason="aborted"), r("y")]) == "diff"
-    assert st("abort_decode", [r("ab", finish_reason="stop"), r("x")],
-              [r("ab", finish_reason="stop"), r("x")]) == "diff"
-    assert st("abort_decode", [r("a" * 40, finish_reason="aborted"), r("x")],
-              [r("a" * 40, finish_reason="aborted"), r("x")]) == "unexercised"
+    fx = r("x", cached_tokens=3)  # a follow-up that reused the prompt prefix
+    ab = [r("abcd", finish_reason="aborted"), fx]
+    assert st("abort_decode", ab, [r("abc", finish_reason="aborted"), fx]) == "equal"
+    assert st("abort_decode", ab, [r("abX", finish_reason="aborted"), fx]) == "diff"
+    assert st("abort_decode", ab, [r("abcd", finish_reason="stop"), fx]) == "diff"
+    assert st("abort_decode", ab, [r("abcd", finish_reason="aborted"), r("y", cached_tokens=3)]) == "diff"
+    assert st("abort_decode", [r("ab", finish_reason="stop"), fx],
+              [r("ab", finish_reason="stop"), fx]) == "diff"
+    assert st("abort_decode", [r("a" * 40, finish_reason="aborted"), fx],
+              [r("a" * 40, finish_reason="aborted"), fx]) == "unexercised"
+    assert st("abort_decode", [ab[0], r("x")], [ab[0], r("x")]) == "unexercised"  # no reuse after the abort
     assert st("abort_prefill", [r("", "error", message="m"), r("x")], [r("", "error", message="m"), r("x")]) != "diff"
     assert st("abort_decode", ab, [ab[0], r("", "error", message="m")]) == "diff"
     assert st("abort_decode", [ab[0], r("", "error", message="m")], [ab[0], r("", "error", message="m")]) == "diff"
+    assert st("abort_prefill", [r("", finish_reason="aborted"), fx],
+              [r("", finish_reason="aborted"), fx]) == "equal"
     assert st("abort_prefill", [r("", finish_reason="aborted"), r("x")],
-              [r("", finish_reason="aborted"), r("x")]) == "equal"
-    assert st("abort_prefill", [r("ab", finish_reason="aborted"), r("x")],
-              [r("ab", finish_reason="aborted"), r("x")]) == "unexercised"
+              [r("", finish_reason="aborted"), r("x")]) == "unexercised"
+    assert st("abort_prefill", [r("ab", finish_reason="aborted"), fx],
+              [r("ab", finish_reason="aborted"), fx]) == "unexercised"
     mt = [r("a", cached_tokens=0), r("b", cached_tokens=0)]
     assert st("multi_turn", mt, mt) == "unexercised"
     assert st("multi_turn", mt, [mt[0], r("b", cached_tokens=0, tokens=-1)]) == "diff"
     mt2 = [r("a", cached_tokens=0), r("b", cached_tokens=0, tokens=3, finish_reason="stop")]
-    assert st("multi_turn", mt2, [mt2[0], r("b", cached_tokens=0, tokens=2, finish_reason="stop")]) == "unexercised"
+    assert st("multi_turn", mt2, [mt2[0], r("b", cached_tokens=0, tokens=3, finish_reason="stop")]) == "unexercised"
     # sampled requests: tokens free, prompt-side fields exact
     assert st("seeded_sweep", [r("ab", cached_tokens=0)], [r("xy", cached_tokens=0)]) == "equal"
     assert st("seeded_sweep", [r("ab", cached_tokens=0)], [r("xy", cached_tokens=5)]) == "diff"
+    # token ids: exact, aborts on the common prefix
+    ids = lambda x, i: {**x, "ids": i}
+    assert st("cold", [ids(r("ab"), [[1, 0]])], [ids(r("ab"), [[2, 0]])]) == "diff"
+    # positions: intended only on a Gemma 4 EAGLE route
+    assert st("cold", [ids(r("ab"), [[1, 0]])], [ids(r("ab"), [[1, 5]])]) == "diff"
+    assert st("cold", [ids(r("ab"), [[1, 0]])], [ids(r("ab"), [[1, 5]])], positions=True) == "intended"
+    assert st("abort_decode", [ids(ab[0], [[1, 0], [2, 1]]), r("x", cached_tokens=3)],
+              [ids(ab[0], [[1, 0]]), r("x", cached_tokens=3)]) == "equal"
+    assert st("abort_decode", [ids(ab[0], [[1, 0], [2, 1]]), r("x", cached_tokens=3)],
+              [ids(ab[0], [[1, 0], [3, 1]]), r("x", cached_tokens=3)]) == "diff"
+    il = [r("a", cached_tokens=0), r("b", cached_tokens=0), r("c", cached_tokens=5), r("d", cached_tokens=0)]
+    assert st("interleaved", il, il) == "unexercised"
+    assert st("interleaved", il[:3], il[:3]) == "equal"
+    assert st("interleaved", il[:3], il[:2] + [r("c", cached_tokens=4)]) == "diff"
+    # the engine's N live records reuse what one legacy record dropped: intended, if the prompt is the same
+    lx = il[:2] + [r("c", cached_tokens=0, prefill_tokens=10)]
+    assert st("interleaved", lx, il[:2] + [r("c", cached_tokens=6, prefill_tokens=4)]) == "intended"
+    assert st("interleaved", lx, il[:2] + [r("c", cached_tokens=6, prefill_tokens=5)]) == "diff"
+    assert st("abort_decode", [ab[0], r("x", cached_tokens=0, prefill_tokens=9)],
+              [ab[0], r("x", cached_tokens=8, prefill_tokens=1)]) == "intended"
 
     # gates
-    def arm(loop=None, tau=1.0, sweep=("abc", "bcd", "cde", "def"), repro=("p", "p"), rc=0):
+    def arm(loop=None, tau=1.0, sweep=("abc", "bcd", "cde", "def"), repro=("p", "p"), rc=0, iso="ab"):
         def d(text):
             g = r(text, finish_reason="stop", tokens=len(text), cached_tokens=0, tau=tau, loop=loop)
             g["done"] = {k: v for k, v in g["done"].items() if v is not None}
             return g
-        return {"load": [{"done": {"arch": "x"}}], "cold": [d("ab")],
+        return {"load": [{"done": {"arch": "x"}}], "cold": [d("ab")], "isolation": [d(iso)],
                 "seeded_repro": [d(repro[0]), d(repro[1])], "seeded_sweep": [d(s) for s in sweep], "daemon_rc": rc}
 
     def ok(eng, leg=None, route=None, perf=None):
@@ -413,23 +1075,787 @@ def self_test():
     assert not ok(arm(sweep=("xyz", "yzx", "zxy", "xzy")))  # distribution moved
     assert not ok(arm(sweep=("abc",) * 4))  # seed ignored
     assert not ok(arm(sweep=("abc",) * 4), leg=arm(sweep=("abc", "abd", "abe", "abf")))  # seed ignored, tvd 0.25
-    assert not ok(arm(tau=0.5), route={"spec_noise": True})
-    assert not ok(arm(tau=0.985), route={"spec_noise": True})  # G-spec bound is 1 %
-    assert ok(arm(tau=0.995), route={"spec_noise": True})
+    assert not ok(arm(tau=0.5))  # exact spec counters
     assert not ok(arm(tau=None), route={"spec_noise": True})
+    assert ok(arm(tau=0.5), route={"spec_noise": True})  # report-only; conc k=1 gates tau (HIPF-615)
+    assert judge({"legacy": arm(), "engine": arm(tau=0.985)}, {}, 0.35)["g_spec"] is False  # 1 % A/B bound
+    assert judge({"legacy": arm(), "engine": arm(tau=0.995)}, {}, 0.35)["g_spec"] is True
     assert not ok(arm(loop="legacy"), route={"expect_engine": True})  # silent fallback
     assert not ok(arm(loop="bogus"))
     assert not ok(arm(), leg=arm(loop="engine"))
     mixed = arm(loop="engine")
     mixed["cold"][0]["done"].pop("loop")
     assert not ok(mixed)
+    # Each engine route independently requires a reason for a legacy finish.
+    for caps in ({"ar": {"engine": True}, "verify": None},
+                 {"ar": {"engine": False}, "verify": {"engine": True, "drafter": "mtp"}}):
+        named = arm(loop="engine")
+        named["load"][0]["done"]["engine"] = caps
+        assert ok(named)
+        done = named["cold"][0]["done"]
+        done.update(loop="legacy", fallback=[{"kind": "engine_to_legacy", "reason": "x"}])
+        assert ok(named)
+        done.pop("fallback")
+        assert not ok(named)  # silent fallback
+    aborted = arm()
+    aborted["cold"][0]["done"].update(finish_reason="aborted", completion_tokens=0)
+    named["cold"][0]["done"].update(finish_reason="aborted", completion_tokens=0)
+    assert ok(named, leg=aborted)  # explicit zero-token abort is exempt
+    named["cold"][0]["done"].pop("completion_tokens")
+    aborted["cold"][0]["done"].pop("completion_tokens")
+    assert not ok(named, leg=aborted)  # missing count is not an exemption
+    named["cold"][0]["done"]["completion_tokens"] = 5
+    aborted["cold"][0]["done"]["completion_tokens"] = 5
+    assert not ok(named, leg=aborted)  # a positive count is not an exemption
+    # A load with no engine route (ack `engine: false`) or no ack runs legacy without fallback.
+    for ack in ({"engine": {"ar": {"engine": False, "reason": "route lfm_ar has no engine loop"}}}, {}):
+        off = arm(loop="legacy")
+        off["load"][0]["done"].update(ack)
+        assert ok(off), ack
     assert not ok(arm(), perf={"median": {"g_perf": False}})
     assert ok(arm(), perf={"median": {"g_perf": True}})
     assert perf_ok({"prefill_tok_s_delta_pct": -1.9, "decode_tok_s_delta_pct": 1.9})
     assert not perf_ok({"prefill_tok_s_delta_pct": -2.1, "decode_tok_s_delta_pct": 0.0})
     assert not perf_ok({"prefill_tok_s_delta_pct": 0.0, "decode_tok_s_delta_pct": 2.1})
     assert not perf_ok({"prefill_tok_s_delta_pct": None, "decode_tok_s_delta_pct": 0.0})
+    assert ok(arm(), perf={"median": {"g_perf": "intended"}})
+    gain = {"prefill_tok_s_delta_pct": 0.0, "decode_tok_s_delta_pct": 2.3}
+    assert perf_ok(gain, decode_gain=True) == "intended" and not perf_ok(gain)
+    assert not perf_ok({"prefill_tok_s_delta_pct": 0.0, "decode_tok_s_delta_pct": -2.1}, decode_gain=True)
+    assert not perf_ok({"prefill_tok_s_delta_pct": -2.1, "decode_tok_s_delta_pct": 2.3}, decode_gain=True)
+    assert not ok(arm(iso="ax"), leg=arm(iso="ax"))  # state leaked into a later request
+    part = arm(iso="ax")
+    part["cold"][0]["done"]["prefill_tokens"] = 5
+    part["isolation"][0]["done"]["cached_tokens"] = 1  # partial reuse: not judged
+    assert isolation_check(part) == UNEXERCISED and ok(part, leg=part)
+    part["isolation"][0]["done"]["cached_tokens"] = 5  # the whole prompt restored: judged
+    assert isolation_check(part) is False
+    tap_self_test()
+    conc_self_test()
+    batch_occupancy_self_test()
     print("self-test ok")
+
+
+def conc_self_test():
+    # wire parsing: warmups skipped, k from the sample number, turn from attempt_id
+    order = bench_order(["stateless", "multiturn"], [1, 4], 2)
+    assert order[:3] == [("stateless", 1), ("stateless", 4), ("stateless", 1)] and order[4] == ("multiturn", 1)
+    w = [
+        {"type": "token", "id": "bench-noslots-2-W1-0", "attempt_id": 1, "text": "w"},
+        {"type": "done", "id": "bench-noslots-2-W1-0", "attempt_id": 1},
+        {"type": "token", "id": "bench-noslots-2-Q1-3", "attempt_id": 1, "text": "a"},
+        {"type": "committed", "id": "bench-noslots-2-Q1-3", "attempt_id": 1, "tok_id": 7, "pos": 9, "t_ms": 1},
+        {"type": "done", "id": "bench-noslots-2-Q1-3", "attempt_id": 1, "cached_tokens": 0},
+        {"type": "done", "id": "bench-noslots-5-Q1-3", "attempt_id": 1},
+        {"type": "token", "id": "bench-noslots-5-Q1-3", "attempt_id": 2, "text": "b"},
+        {"type": "done", "id": "bench-noslots-5-Q1-3", "attempt_id": 2, "cached_tokens": 4}, None]
+    got = wire_requests(w, order, {("bench-noslots-2-Q1-3", 1), ("bench-noslots-5-Q1-3", 1),
+                                  ("bench-noslots-5-Q1-3", 2)})
+    assert sorted(got) == ["multiturn/1/1/3/0", "multiturn/1/1/3/1", "stateless/4/1/3/0"], got
+    assert got["stateless/4/1/3/0"]["ids"] == [[7, 9]] and got["stateless/4/1/3/0"]["text"] == "a"
+    # metrics: tok/s over the sample wall, TTFT from t_send (queue wait included)
+    s = lambda t_send, t_first, t_end, tokens: {"t_send": t_send, "t_first": t_first, "t_end": t_end,
+                                                 "tokens": tokens, "ok": True}
+    m = cell_metrics({"status": "ok", "k": 2, "rejected_samples": [], "samples": [
+        {"overlap": {}, "streams": [s(0, 1, 3, 11), s(0, 2, 4, 11)]}]})
+    assert (m["out_tok_s"], m["ttft_p50_ms"], m["tpot_p50_ms"]) == (5.5, 1500.0, 200.0), m
+    assert abs(pctl([1, 2, 3, 4], 0.99) - 3.97) < 1e-9
+
+    # gates
+    def req(text="ab", cached=0, tau=None, loop="engine", typ="done"):
+        done = {k: v for k, v in (("cached_tokens", cached), ("tau", tau), ("loop", loop)) if v is not None}
+        done["finish_reason"] = "length"
+        return result(typ, [["t", c] for c in text], [[ord(c), i] for i, c in enumerate(text)], None, done)
+
+    def conc_arm(loop, backend, tok_s=30.0, ttft=1000.0, k4=None, cached=5, tau=None, rc=0, stamp=None, mt4=None):
+        reqs, stamp = {}, stamp or loop
+        for wl in ("stateless", "multiturn"):
+            for k in (1, 4):
+                reqs[f"{wl}/{k}/1/0/0"] = req(tau=tau, loop=stamp)
+                if wl == "multiturn":
+                    reqs[f"{wl}/{k}/1/0/1"] = req("cd", cached=cached, tau=tau, loop=stamp)
+        if k4:
+            reqs["stateless/4/1/0/0"] = k4
+        if mt4:
+            reqs["multiturn/4/1/0/1"] = mt4
+        cells = {f"{wl}/{k}": {"out_tok_s": tok_s, "ttft_p50_ms": ttft, "ttft_p99_ms": ttft,
+                              "samples": 1, "serialized_samples": 0}
+                 for wl in ("stateless", "multiturn") for k in (1, 4)}
+        return {"loop": loop, "backend": backend, "rc": rc, "cells": cells, "reqs": reqs}
+
+    def cj(eng=None, leg=None, batch=None, c=None, expect=True):
+        config = {"k": "1,4", "runs": 1, "args": ["--num-prompts", "1"],
+                  **({"target": ["legacy", "batch"]} if c is None else c)}
+        arms = {"legacy-noslots": leg or conc_arm("legacy", "noslots"),
+                "engine-noslots": eng or conc_arm("engine", "noslots")}
+        if batch is not None or config.get("target") == ["legacy", "batch"]:
+            # The legacy concurrency results need not be row-exact.
+            arms["legacy-batch"] = batch or conc_arm("legacy", "batch", tok_s=60.0, ttft=900.0,
+                                                    k4=req("XY", loop="legacy"))
+        return judge_conc(arms, config, expect)
+    good = conc_arm("engine", "noslots", tok_s=61.0, ttft=900.0)
+    assert cj(eng=good)["ok"], cj(eng=good)
+    config = {"k": "1,4", "runs": 1, "args": ["--num-prompts", "1"], "target": ["legacy", "batch"]}
+    assert cj(eng=good, c=config)["ok"]
+    for arm, loop, backend in (("eng", "engine", "noslots"), ("leg", "legacy", "noslots"),
+                               ("batch", "legacy", "batch")):
+        incomplete = conc_arm(loop, backend, tok_s=61.0, ttft=900.0)
+        incomplete["cells"].pop("stateless/4")
+        verdict = cj(**({"eng": good} | {arm: incomplete}), c=config)
+        assert not verdict["ok"] and f"{loop}-{backend}: missing cells stateless/4" in verdict["fails"], verdict
+    missing = copy.deepcopy(good)
+    missing["cells"] = {k: v for k, v in missing["cells"].items() if not k.endswith("/4")}
+    missing["reqs"] = {k: v for k, v in missing["reqs"].items() if k.split("/")[1] != "4"}
+    verdict = cj(eng=missing, c=config)
+    assert not verdict["ok"] and "engine-noslots: expected requests missing 3" in verdict["fails"], verdict
+    empty = copy.deepcopy(good)
+    empty["cells"]["stateless/1"]["samples"] = 0
+    verdict = cj(eng=empty, c=config)
+    assert "engine-noslots: cells without samples stateless/1" in verdict["fails"], verdict
+    assert "stateless/1" not in verdict["cells"]["engine-noslots"], verdict
+    tau_arms = {f"{loop}-noslots": conc_arm(loop, "noslots", tau=2.0) for loop in ("legacy", "engine")}
+    for arm in tau_arms.values():
+        del arm["reqs"]["multiturn/1/1/0/1"]
+    verdict = judge_conc(tau_arms, {**config, "target": None}, True)
+    engine = verdict["engine"]["engine-noslots"]
+    assert not verdict["ok"] and "multiturn/1" not in engine["tau"] and "multiturn/1" not in engine["g_spec"], verdict
+    target = conc_arm("legacy", "batch", tok_s=60.0, ttft=900.0)
+    del target["reqs"]["stateless/4/1/0/0"]
+    assert "engine-noslots: expected requests missing 1" in cj(eng=good, batch=target, c=config)["fails"]
+    key = "stateless/1/1/0/0"
+    for arm, backend in (("leg", "noslots"), ("batch", "batch")):
+        damaged = conc_arm("legacy", backend, tok_s=60.0, ttft=900.0)
+        damaged["reqs"][key]["done"]["loop"] = "engine"
+        verdict = cj(eng=good, c=config, **{arm: damaged})
+        assert not verdict["ok"] and verdict["fails"] == [
+            f"legacy-{backend}: wrong loop stamp 1 (first {key})"], verdict
+
+    meta = {"id": "bench-batch-1-Q1-0", "attempt_id": 1}
+    terminal = {"type": "done", **meta, "loop": "legacy", "finish_reason": "length"}
+    error = {"type": "error", **meta, "message": "request failed"}
+    submitted = {(meta["id"], 1), (meta["id"], 2)}
+    def parsed(*frames):
+        return wire_requests(frames, [("stateless", 1)], submitted)
+
+    for rid in ("bench-batch-01-Q1-0", "bench-noslots-1-Q1-0"):
+        alternate = {**terminal, "id": rid}
+        assert not parsed(alternate)
+        assert parsed(alternate, terminal) == parsed(terminal)
+    control = {"type": "error", "id": meta["id"], "message": "control failed"}
+    for frame in (control, *({**control, "attempt_id": v} for v in (None, "1", True, 1.0, -1, 1 << 64))):
+        assert not parsed(frame)
+        rows = parsed(frame, terminal)
+        assert rows[key]["type"] == "done" and not rows[key].get("duplicate_terminal"), rows
+    for first in (error, terminal):
+        damaged = conc_arm("legacy", "batch", tok_s=60.0, ttft=900.0)
+        damaged["reqs"].update(parsed(first, terminal))
+        verdict = cj(eng=good, batch=damaged, c=config)
+        assert not verdict["ok"] and f"legacy-batch: duplicate terminals 1 (first {key})" in verdict["fails"], verdict
+        if first is error:
+            assert damaged["reqs"][key]["done"]["message"] == "request failed"
+            assert f"legacy-batch: incomplete requests 1 (first {key})" in verdict["fails"]
+    next_token = {"type": "committed", **meta, "attempt_id": 2, "tok_id": 9, "pos": 17}
+    next_terminal = {**terminal, "attempt_id": 2}
+    early = {**error, "attempt_id": 2}
+    assert "stateless/1/1/0/1" not in parsed(error, next_terminal)
+    turns = parsed(early, {**next_token, "tok_id": 999}, terminal, next_token, terminal, next_terminal)
+    assert turns["stateless/1/1/0/1"]["ids"] == [[9, 17]]
+    assert not turns["stateless/1/1/0/1"].get("duplicate_terminal")
+    frames = [terminal, early, next_token, next_terminal]
+    turn2 = "stateless/1/1/0/1"
+    assert wire_requests(frames, [("stateless", 1)], submitted, {1, 3, 4})[turn2]["ids"] == [[9, 17]]
+    row = wire_requests(frames, [("stateless", 1)], submitted, {1, 2})[turn2]
+    assert row["type"] == "error" and row["duplicate_terminal"]
+    for arm, loop, backend, typ, finish in (
+        ("batch", "legacy", "batch", "error", "length"),
+        ("leg", "legacy", "noslots", "done", None),
+        ("eng", "engine", "noslots", "done", "aborted"),
+    ):
+        damaged = conc_arm(loop, backend, tok_s=61.0, ttft=900.0)
+        damaged["reqs"][key]["type"] = typ
+        damaged["reqs"][key]["done"]["finish_reason"] = finish
+        verdict = cj(**({"eng": good} | {arm: damaged}), c=config)
+        assert not verdict["ok"] and any(f.startswith(f"{loop}-{backend}: incomplete requests 1")
+                                         and key in f for f in verdict["fails"]), verdict
+    legacy_only = {"legacy-noslots": conc_arm("legacy", "noslots")}
+    legacy_grid = {**config, "arms": [["legacy", "noslots"]], "target": None}
+    assert judge_conc(legacy_only, legacy_grid, False)["ok"]
+    assert not judge_conc(legacy_only, legacy_grid, True)["ok"]
+    assert not cj()["ok"]  # serialized engine: below the fn-lanes target
+    assert cj(c={})["ok"]  # no target: correctness gates only
+    # tok_tol_pct loosens out tok/s only, never TTFT (HIPF-642)
+    slow = {"target": ["legacy", "batch"], "tok_tol_pct": 10.0}
+    assert not cj(eng=conc_arm("engine", "noslots", tok_s=55.0, ttft=900.0))["ok"]
+    assert cj(eng=conc_arm("engine", "noslots", tok_s=55.0, ttft=900.0), c=slow)["ok"]
+    assert not cj(eng=conc_arm("engine", "noslots", tok_s=55.0, ttft=950.0), c=slow)["ok"]
+    c1 = cj(eng=conc_arm("engine", "noslots", k4=req("ax")),
+            leg=conc_arm("legacy", "noslots", k4=req("ax", loop="legacy")), c={})
+    assert c1["fails"] == ["engine-noslots: C1 != CN 1"], c1["fails"]
+    assert not cj(eng=conc_arm("engine", "noslots", k4=req("ax")), c={})["ok"]  # != ref
+    bad_ids = req()
+    bad_ids["ids"] = [[0, 0]]
+    assert not cj(eng=conc_arm("engine", "noslots", k4=bad_ids), c={})["ok"]
+    assert not cj(eng=conc_arm("engine", "noslots", stamp="legacy"), c={})["ok"]  # silent fallback
+    assert cj(eng=conc_arm("engine", "noslots", stamp="legacy"), c={}, expect=False)["ok"]
+    assert not cj(eng=conc_arm("engine", "noslots", k4=req(typ="error")), c={})["ok"]
+    assert not cj(eng=conc_arm("engine", "noslots", cached=4), c={})["ok"]  # reuses less than legacy
+    assert cj(eng=conc_arm("engine", "noslots", cached=9), c={})["ok"]
+    unex = cj(eng=conc_arm("engine", "noslots", cached=0), leg=conc_arm("legacy", "noslots", cached=0), c={})
+    assert unex["ok"] and unex["unexercised"]
+    rr = {"require_reuse": True, "k": "1,4", "runs": 1, "args": ["--num-prompts", "1"]}
+    zero = cj(eng=conc_arm("engine", "noslots", cached=0), leg=conc_arm("legacy", "noslots", cached=0),
+              c=rr)
+    assert zero["fails"] == ["engine-noslots: follow-up reused 0 4"], zero["fails"]
+    # require_reuse is strict on each request and on ref too, never exempts (Loki HIPF-639 S2)
+    assert cj(c=rr)["ok"], cj(c=rr)
+    one = conc_arm("engine", "noslots")
+    one["reqs"]["multiturn/4/1/0/1"] = req("cd", cached=0)
+    assert "engine-noslots: follow-up reused 0 1" in cj(eng=one, c=rr)["fails"]
+    leg0 = conc_arm("legacy", "noslots")
+    leg0["reqs"]["multiturn/1/1/0/1"] = req("cd", cached=0, loop="legacy")
+    assert "engine-noslots: follow-up reused 0 1" in cj(leg=leg0, c=rr)["fails"]
+    gone = conc_arm("engine", "noslots")  # a k>1 request missing from the engine arm only (Loki HIPF-672 N1)
+    del gone["reqs"]["multiturn/4/1/0/1"]
+    assert "engine-noslots: requests not in both arms 1" in cj(eng=gone, c=rr)["fails"]
+    both = [conc_arm("engine", "noslots"), conc_arm("legacy", "noslots")]  # missing from both (HIPF-672 S1)
+    for a in both:
+        del a["reqs"]["multiturn/4/1/0/1"]
+    absent = cj(eng=both[0], leg=both[1], c=rr)["fails"]
+    assert "engine-noslots: expected requests missing 1" in absent
+    assert "legacy-noslots: wrong measured request population" in absent
+    for a in both:
+        a["reqs"] = {k: x for k, x in a["reqs"].items() if k.split("/")[1] == "1"}  # no k=4 at all
+    missing_k = cj(eng=both[0], leg=both[1], c=rr)["fails"]
+    assert "engine-noslots: expected requests missing 3" in missing_k
+    assert "legacy-noslots: wrong measured rounds in multiturn/4, stateless/4" in missing_k
+    # a refused follow-up reusing less than ref and C1 (same ids) still fails (Loki HIPF-672 N2)
+    ref_ = conc_arm("engine", "noslots", mt4=req("cd", cached=3))
+    ref_["refused"] = ["multiturn/4/1/0/1"]
+    assert cj(eng=ref_, c=rr)["fails"] == ["engine-noslots: cached_tokens < ref 1",
+                                           "engine-noslots: cached_tokens < C1 1"], cj(eng=ref_, c=rr)
+    assert cj(eng=ref_, c={"k": "1,4"})["fails"] == cj(eng=ref_, c=rr)["fails"]
+    # expected keys come from the route, not from what is present (Loki HIPF-688 N1, N2)
+    assert "engine-noslots: expected requests missing 6" in cj(c={**rr, "runs": 2})["fails"]
+    legacy = {"legacy-noslots": conc_arm("legacy", "noslots")}
+    cfg = {"k": "1,4", "runs": 2, "arms": [["legacy", "noslots"]], "args": ["--num-prompts", "1"]}
+    verdict = judge_conc(legacy, cfg, False)
+    assert not verdict["ok"] and "legacy-noslots: wrong measured rounds" in verdict["fails"][0], verdict
+    for count in (["--num-prompts", "2"], ["--num-prompts=2"]):
+        failures = cj(c={**rr, "args": count})["fails"]
+        assert "legacy-noslots: wrong measured request population" in failures
+        assert "engine-noslots: expected requests missing 6" in failures
+    assert cj(c={**rr, "args": []})["fails"] == ["require_reuse needs an explicit --num-prompts"]
+    assert cj(c={**rr, "args": ["--", "--num-prompts=1"]})["fails"] == [
+        "require_reuse needs an explicit --num-prompts"]
+    assert cj(c={**rr, "args": ["--num-prompts=1_0"]})["fails"] == [
+        "--num-prompts must be a positive integer"]
+    failed = {**conc_arm("engine", "noslots"), "rc": 2, "cells": {}, "reqs": {}}
+    for count in (["--num-prompts", "bad"], ["--num-prompts"], ["--num-prompts=0"]):
+        verdict = cj(eng=failed, c={**rr, "args": count})
+        assert not verdict["ok"] and "--num-prompts must be a positive integer" in verdict["fails"]
+        assert "engine-noslots: bench rc 2, 0 cells, 0 requests" in verdict["fails"]
+    overflow = cj(eng=failed, c={**rr, "args": ["--num-prompts=18446744073709551616"]})
+    assert not overflow["ok"] and "engine-noslots: bench rc 2, 0 cells, 0 requests" in overflow["fails"]
+    nofollow = [conc_arm("engine", "noslots"), conc_arm("legacy", "noslots")]
+    for a in nofollow:  # a follow-up missing at every k on both arms
+        a["reqs"] = {k: x for k, x in a["reqs"].items() if not (k.startswith("multiturn/") and k.endswith("/1"))}
+    assert "engine-noslots: expected requests missing 2" in cj(eng=nofollow[0], leg=nofollow[1], c=rr)["fails"]
+    # one bench per k on a require_reuse or chat_system route (Loki HIPF-688 N2)
+    assert conc_groups({"conc": {"require_reuse": True}}, [1, 2, 4]) == [[1], [2], [4]]
+    assert conc_groups({"conc": {}, "chat_system": True}, [1, 4]) == [[1], [4]]
+    assert conc_groups({"conc": {}}, [1, 4]) == [[1, 4]]
+    # the bench's overlap-only rc 1 is tolerated only where `serialized` judges overlap (HIPF-688 S1)
+    olog = "x\nhipfire: overlap check failed (streams did not decode simultaneously): batch/multiturn k=4\n"
+    ro = {"require_overlap": True}
+    assert bench_rc(1, olog, [{}], ro, "engine", "batch") == (0, olog.splitlines()[1][9:])
+    for args in ((1, olog, [{}], {}, "engine", "batch"), (1, olog, [{}], ro, "legacy", "batch"),
+                 (1, olog, [{}], ro, "engine", "noslots"), (1, olog, [], ro, "engine", "batch"),
+                 (1, olog + "hipfire: other\n", [{}], ro, "engine", "batch"), (2, olog, [{}], ro, "engine", "batch")):
+        assert bench_rc(*args) == (args[0], None), args
+    def warm(loop):
+        a = conc_arm(loop, "noslots", mt4=req("xx", cached=5, loop=loop))
+        a["reqs"]["multiturn/4/1/0/0"] = req(cached=5, loop=loop)
+        return a
+    w = cj(eng=warm("engine"), leg=warm("legacy"), c={})
+    assert w["ok"], w  # same wrong k=4 ids on both loops, exempt after a warm first turn
+    w = cj(eng=warm("engine"), leg=warm("legacy"), c=rr)
+    assert "engine-noslots: C1 != CN 1" in w["fails"] and "engine-noslots: warm first turn 2" in w["fails"], w
+    # spec: an AR fallback (no spec, or no window) fails; require_overlap: a serialized k>1 cell fails (HIPF-633)
+    def spec_arm(loop, spec="gemma4_eagle", rounds=3, rejected=0):
+        a = conc_arm(loop, "noslots")
+        for x in a["reqs"].values():
+            x["done"].update(spec=spec, rounds=rounds, tau=2.0)
+            if loop == "engine":  # engine positions continue the prompt (intended diff 6)
+                x["ids"] = [[t, p + x["done"].get("cached_tokens", 0)] for t, p in x["ids"]]
+        for m in a["cells"].values():
+            m.update(samples=1, overlap_rejected=rejected, serialized_samples=rejected)
+        return a
+    eagle = {"spec": "gemma4_eagle", "require_overlap": True}
+    sj = lambda eng, c=eagle: cj(eng=eng, leg=spec_arm("legacy"), batch=spec_arm("legacy"), c=c)
+    assert sj(spec_arm("engine"))["ok"], sj(spec_arm("engine"))
+    assert not sj(spec_arm("engine", spec=None))["ok"]
+    assert not sj(spec_arm("engine", rounds=0))["ok"]
+    for bad_tau in (None, True, float("inf"), float("nan")):
+        invalid = spec_arm("engine")
+        key = "stateless/1/1/0/0"
+        invalid["reqs"][key]["done"]["tau"] = bad_tau
+        verdict = sj(invalid)
+        assert "engine-noslots: missing or invalid tau 1 (first stateless/1/1/0/0)" in verdict["fails"], verdict
+        assert "stateless/1" not in verdict["engine"]["engine-noslots"]["g_spec"], verdict
+    # a noslots arm serializes by design; a serialized batch arm fails (HIPF-642)
+    assert sj(spec_arm("engine", rejected=1))["ok"]
+    batch = spec_arm("engine", rejected=1)
+    batch["backend"] = "batch"
+    batch_grid = {"k": "1,4", "runs": 1, "arms": [["legacy", "noslots"], ["engine", "batch"]],
+                  "args": ["--num-prompts", "1"]}
+    batch_eagle = {**eagle, **batch_grid}
+    ser = judge_conc({"legacy-noslots": spec_arm("legacy"), "engine-batch": batch}, batch_eagle, True)
+    assert ser["fails"] == ["engine-batch: serialized ['multiturn/4', 'stateless/4']"], ser["fails"]
+    batch["backend"] = "noslots"
+    assert judge_conc({"legacy-noslots": spec_arm("legacy"), "engine-batch": batch}, batch_eagle, True)["ok"]
+    batch["backend"] = "batch"
+    assert judge_conc({"legacy-noslots": spec_arm("legacy"), "engine-batch": batch},
+                      {**batch_grid, "spec": "gemma4_eagle"}, True)["ok"]
+    assert "require_overlap: no engine batch arm" in sj(spec_arm("engine"))["unexercised"]
+    # exact_rounds: a k>1 request that equals C1 ran as many windows (Loki HIPF-660 S2)
+    more = spec_arm("engine")
+    more["reqs"]["stateless/4/1/0/0"]["done"]["rounds"] = 4
+    assert sj(more, {**eagle, "exact_rounds": True})["fails"] == ["engine-noslots: rounds != C1 1"]
+    assert sj(more)["ok"] and sj(spec_arm("engine"), {**eagle, "exact_rounds": True})["ok"]
+    # intended diff 6 on an EAGLE route: positions may differ from legacy, ids may not
+    shift = spec_arm("engine")
+    leg50 = spec_arm("legacy")
+    for x in leg50["reqs"].values():
+        x["done"]["prefill_tokens"] = 50
+    for x in shift["reqs"].values():
+        x["done"]["prefill_tokens"] = 50
+        x["ids"] = [[t, p + 50] for t, p in x["ids"]]
+    s50 = lambda eng, c=eagle: cj(eng=eng, leg=leg50, batch=spec_arm("legacy"), c=c)
+    assert s50(shift)["ok"] and not s50(shift, {})["ok"]
+    off = copy.deepcopy(shift)  # a position error common to every engine path (Loki HIPF-646 S2)
+    off["reqs"]["stateless/1/1/0/0"]["ids"][0][1] += 1
+    assert not s50(off)["ok"]
+    off = copy.deepcopy(shift)  # engine prefill_tokens +1 with every position +1 (Loki HIPF-690 N2)
+    for x in off["reqs"].values():
+        x["done"]["prefill_tokens"] += 1
+        x["ids"] = [[t, p + 1] for t, p in x["ids"]]
+    assert not s50(off)["ok"]
+    shift["reqs"]["stateless/1/1/0/0"]["ids"][0][0] += 1
+    assert not s50(shift)["ok"]
+    fb = spec_arm("engine")
+    fb["reqs"]["stateless/1/1/0/0"]["done"]["fallback"] = [{"kind": "spec_to_ar"}]
+    fallback = sj(fb)
+    assert not fallback["ok"] and "stateless/1" not in fallback["cells"]["engine-noslots"], fallback
+    fb["reqs"]["stateless/1/1/0/0"]["done"]["fallback"] = [{"kind": "lane_to_resident"}]
+    assert sj(fb)["ok"]  # windows still run on the resident state (Loki HIPF-690 N1)
+    # serialized (HIPF-646 S1, HIPF-690 S1/S2): frac < 0.5, or a first-wave stream waits for
+    # another first-wave stream's whole decode; the bench's TTFT rule (overlap-rejected) is not used
+    st_ = lambda d, f, e, n=8: {"conv": d, "t_send": 0.0, "t_dispatch": d * 0.01, "t_first": f, "t_end": e,
+                                "tokens": n, "ok": True}
+    smp = lambda frac, streams: {"streams": streams, "overlap": {"frac_all_decoding": frac}}
+    together = [st_(0, 0.2, 2.0), st_(1, 0.3, 2.1)]
+    waits = [st_(0, 0.25, 1.11), st_(1, 1.34, 2.5)]  # HIPF-471 conc6 MTP stateless/2 shape
+    eos = [st_(0, 0.25, 0.3, n=1), st_(1, 1.34, 2.5)]  # a 1-token stream ended early: no witness
+    cm = lambda frac, streams, rej: cell_metrics({"status": "ok", "k": 2, "samples": [] if rej else [smp(frac, streams)],
+                                                   "rejected_samples": [smp(frac, streams)] if rej else []})
+    assert [cm(f, s, r)["serialized_samples"] for f, s, r in (
+        (0.8, together, True), (0.45, together, False), (0.0, together, False), (0.71, waits, False),
+        (0.71, eos, False))] == [0, 1, 1, 1, 0]
+    # judge wiring: the batch arm gates on serialized_samples, not on the bench's rejection
+    wired = spec_arm("engine", rejected=1)
+    wired["backend"] = "batch"
+    for m in wired["cells"].values():
+        m["serialized_samples"] = 0
+    assert judge_conc({"legacy-noslots": spec_arm("legacy"), "engine-batch": wired}, batch_eagle, True)["ok"]
+    wired["cells"]["stateless/4"]["serialized_samples"], wired["cells"]["stateless/4"]["overlap_rejected"] = 1, 0
+    assert not judge_conc({"legacy-noslots": spec_arm("legacy"), "engine-batch": wired}, batch_eagle, True)["ok"]
+    del wired["cells"]["stateless/4"]["serialized_samples"]
+    old_arms = {"legacy-noslots": spec_arm("legacy"), "engine-batch": wired}
+    gated = judge_conc(old_arms, batch_eagle, True)
+    optional = judge_conc(old_arms, {**batch_eagle, "require_overlap": False}, True)
+    reason = "engine-batch: overlap unexercised in stateless/4"
+    assert reason in gated["fails"] and reason in gated["unexercised"], gated
+    assert optional["ok"] and reason in optional["unexercised"], optional
+    assert "stateless/4" in optional["cells"]["engine-batch"], optional
+    assert not cj(eng=conc_arm("engine", "noslots", tau=2.9), leg=conc_arm("legacy", "noslots", tau=3.0), c={})["ok"]
+    assert cj(eng=conc_arm("engine", "noslots", tau=2.98), leg=conc_arm("legacy", "noslots", tau=3.0), c={})["ok"]
+    # done.tokens (HIPF-572): ids minus a terminal EOS ("b" = 98) passes; the old lane
+    # count (EOS counted) fails, and so does an EOS the route does not declare
+    def counted(n):
+        x = req()
+        x["done"]["tokens"] = n
+        return x
+    arms = lambda n: {"legacy-noslots": conc_arm("legacy", "noslots"),
+                      "engine-noslots": conc_arm("engine", "noslots", k4=counted(n))}
+    grid = {"k": "1,4", "runs": 1, "args": ["--num-prompts", "1"]}
+    assert judge_conc(arms(1), grid, True, [98])["ok"]
+    assert "engine-noslots: done.tokens 1" in judge_conc(arms(2), grid, True, [98])["fails"]
+    assert "engine-noslots: done.tokens 1" in judge_conc(arms(1), grid, True)["fails"]
+    # k=1 bound is 2 % (HIPF-619 S1)
+    assert not cj(eng=conc_arm("engine", "noslots", tau=2.93), leg=conc_arm("legacy", "noslots", tau=3.0), c={})["ok"]
+    assert cj(eng=conc_arm("engine", "noslots", tau=2.95), leg=conc_arm("legacy", "noslots", tau=3.0), c={})["ok"]
+    # report-only A/B G-spec needs a gating conc k=1 cell (HIPF-619 B1, HIPF-624 S1)
+    sn, jab = {"spec_noise": True}, {"g_spec": True}
+    gated = cj(eng=conc_arm("engine", "noslots", tau=3.0), leg=conc_arm("legacy", "noslots", tau=3.0), c={})
+    no_k1 = {"engine": {"engine-noslots": {"g_spec": {}}}}
+    assert spec_unexercised(sn, jab, None) == ["G-spec: report-only and no conc k=1 cell"]
+    assert spec_unexercised(sn, jab, gated) == []
+    assert spec_unexercised(sn, jab, no_k1) == ["G-spec: report-only and no conc k=1 cell"]
+    assert spec_unexercised({}, jab, None) == [] and spec_unexercised(sn, {"g_spec": None}, None) == []
+
+    # k>1 lane tau vs a stored engine baseline (HIPF-604): bound -15 %
+    def runs3(loop, tau4, runs=3, tau2=None):
+        a = conc_arm(loop, "noslots", tau=3.0)
+        for wl in WORKLOADS:
+            for k in ((1, 4) if tau2 is None else (1, 2, 4)):
+                for n in range(1, runs + 1):
+                    a["reqs"][f"{wl}/{k}/{n}/0/0"] = req(tau=3.0, loop=loop)
+                    if wl == "multiturn":
+                        a["reqs"][f"{wl}/{k}/{n}/0/1"] = req("cd", cached=5, tau=3.0, loop=loop)
+        if tau2 is not None:
+            a["cells"].update({f"{wl}/2": a["cells"][f"{wl}/4"] for wl in ("stateless", "multiturn")})
+        for key, x in a["reqs"].items():
+            if loop == "engine" and key.split("/")[1] in ("2", "4"):
+                x["done"]["tau"] = tau4 if key.split("/")[1] == "4" else tau2
+        return a
+    prompt_args = ["--num-prompts", "1"]
+    lt = {"lane_tau": {"bench": bench_params({"k": "1,4", "runs": 3, "args": prompt_args}),
+                       "arms": {"engine-noslots": {"stateless/4": {"mean": 2.0}, "multiturn/4": {"mean": 2.0}}}}}
+    lane = lambda eng, c=lt: cj(eng=eng, leg=runs3("legacy", 3.0), c={"runs": 3, **c})
+    assert lane(runs3("engine", 1.71))["ok"]
+    assert lane(runs3("engine", 1.69))["fails"] == ["engine-noslots: lane tau 2"]
+    assert lane(runs3("engine", 2.0))["engine"]["engine-noslots"]["lane_tau"]["multiturn/4"]["n"] == [6, 6]
+    no_tau = runs3("engine", 2.0)
+    no_tau["reqs"]["multiturn/4/2/0/0"]["done"].pop("tau")
+    assert lane(no_tau)["fails"] == ["engine-noslots: lane tau 1"]  # every lane request must report tau
+    short = cj(eng=runs3("engine", 1.0, runs=2), leg=runs3("legacy", 3.0, runs=2), c={**lt, "runs": 2})
+    assert short["ok"] and short["unexercised"] == ["engine-noslots: lane tau baseline bench params differ"], short
+    for diff in ({"args": [*prompt_args, "--max-tokens", "64"]}, {"workloads": ["stateless"]}):
+        assert lane(runs3("engine", 1.0), {**lt, **diff})["unexercised"] == [
+            "engine-noslots: lane tau baseline bench params differ"], diff
+    lt2 = {"k": "1,2,4", "lane_tau": {"bench": bench_params({"k": "1,2,4", "runs": 3, "args": prompt_args}),
+           "arms": {"engine-noslots": {**lt["lane_tau"]["arms"]["engine-noslots"],
+                                       "stateless/2": {"mean": 2.0}, "multiturn/2": {"mean": 2.0}}}}}
+    k2 = lambda t: cj(eng=runs3("engine", 2.0, tau2=t), leg=runs3("legacy", 3.0, tau2=3.0), c={"runs": 3, **lt2})
+    assert k2(1.71)["ok"] and k2(1.69)["fails"] == ["engine-noslots: lane tau 2"]  # k=2 cells gate too
+    one = lane(runs3("engine", 1.0), {"lane_tau": {**lt["lane_tau"], "arms": {"engine-noslots": {
+        "stateless/4": {"mean": 1.0}}}}})
+    assert one["ok"] and one["unexercised"] == ["engine-noslots: lane tau multiturn/4 not in the baseline"], one
+    assert lane(runs3("engine", 1.0), {"lane_tau": {**lt["lane_tau"], "arms": {}}})["unexercised"] == [
+        "engine-noslots: no lane tau baseline"]
+    no_c1 = lane(runs3("engine", 1.0), {**lt, "k": "4"})["unexercised"]
+    assert "engine-noslots: lane tau baseline bench params differ" in no_c1
+    assert sum("C1 parity unexercised" in why for why in no_c1) == 2, no_c1
+    assert not lane(runs3("engine", 1.0), {})["fails"]  # no lane_tau: k>1 tau report-only
+    assert not cj(eng=conc_arm("engine", "noslots", tau=None), leg=conc_arm("legacy", "noslots", tau=3.0), c={})["ok"]
+    # k>1 tau is report-only: lanes accept fewer drafts per window than the singleton ref (HIPF-604/615)
+    lanes4 = conc_arm("engine", "noslots", tau=2.9)
+    for wl in ("stateless", "multiturn"):
+        for k, x in lanes4["reqs"].items():
+            if k.startswith(f"{wl}/4/"):
+                x["done"]["tau"] = 2.2
+    k4 = cj(eng=lanes4, leg=conc_arm("legacy", "noslots", tau=2.9), c={})
+    assert k4["ok"] and k4["engine"]["engine-noslots"]["tau"]["stateless/4"]["pass"] is False, k4
+    assert not cj(eng=conc_arm("engine", "noslots", tok_s=58.0, ttft=900.0))["ok"]  # throughput below target
+    assert not cj(eng=conc_arm("engine", "noslots", tok_s=61.0, ttft=950.0))["ok"]  # TTFT above target
+    assert not cj(eng=good, batch=conc_arm("legacy", "batch", rc=1))["ok"]  # an arm that did not run
+    assert cj(eng=good)["engine"]["engine-noslots"]["target"] == {"stateless/4": True, "multiturn/4": True}
+    # legacy drops the follow-up's prefix at k=4 and prefills it cold (other tokens); an
+    # engine that keeps it is compared with the legacy request that reused as much (k=1)
+    cold4 = conc_arm("legacy", "noslots", mt4=req("zz", cached=0, loop="legacy"))
+    kept = cj(leg=cold4, c={})
+    assert kept["ok"] and not kept["unexercised"] and kept["reference_c1_ne_cn"]["legacy-noslots"] == 1, kept
+    lost = cj(eng=conc_arm("engine", "noslots", mt4=req("zz", cached=0)), leg=cold4, c={})
+    assert lost["fails"] == ["engine-noslots: C1 != CN 1", "engine-noslots: cached_tokens < C1 1"], lost["fails"]
+    odd = cj(eng=conc_arm("engine", "noslots", mt4=req("cd", cached=7)), leg=cold4, c={})
+    assert odd["ok"] and odd["engine"]["engine-noslots"]["ref_reuse_unmatched"] == ["multiturn/4/1/0/1"]
+    # An owner-only refusal cannot excuse a token or cache difference.
+    shorter = conc_arm("engine", "noslots", mt4=req("cd", cached=3))
+    lost_rec = cj(eng=shorter, leg=cold4, c={})
+    assert lost_rec["fails"] == ["engine-noslots: cached_tokens < C1 1"], lost_rec["fails"]
+    shorter["refused"] = ["multiturn/4/1/0/1"]
+    assert cj(eng=shorter, leg=cold4, c={})["fails"] == lost_rec["fails"]
+    below_ref = conc_arm("engine", "noslots", cached=0)  # legacy-noslots reused 5 on every follow-up
+    assert not cj(eng=below_ref, c={})["ok"]
+    below_ref["refused"] = [k for k in below_ref["reqs"] if k.startswith("multiturn") and k.endswith("/1")]
+    assert any("< ref" in f for f in cj(eng=below_ref, c={})["fails"])
+    cold_ref = conc_arm("engine", "noslots", mt4=req("zz", cached=0))
+    cold_ref["refused"] = ["multiturn/4/1/0/1"]
+    ex = cj(eng=cold_ref, leg=cold4, c={})
+    assert not ex["ok"] and not ex["engine"]["engine-noslots"]["c1_ne_cn_exempt"], ex
+    shared = conc_arm("engine", "noslots", mt4=req("zz", cached=5))
+    shared["reqs"]["multiturn/4/1/0/0"] = req(cached=3)  # turn 0 reused a shared prefix C1 ran cold
+    sx = cj(eng=shared, leg=cold4, c={})["engine"]["engine-noslots"]
+    assert sx["c1_ne_cn"] == [] and "multiturn/4/1/0/0 reused 3 > C1 0" in sx["c1_ne_cn_exempt"]["multiturn/4/1/0/1"]
+
+    batch_self_test()
+
+
+def batch_occupancy_self_test():
+    def event(kind, rid, **fields):
+        return {"type": kind, "id": rid, "attempt_id": 1, **fields}
+
+    a, b = (event("committed", rid, tok_id=17, pos=0) for rid in ("S0", "S1"))
+    a2 = {**a, "pos": 1}
+    for arm in ARMS:
+        singleton = {"continuous_batch": {"max_active_lanes": 1}} if arm == "engine" else {}
+        controls = [event("done", rid, **singleton) for rid in ("S0c", "S1c")]
+        a_done, b_done = (event("done", rid, continuous_batch={"max_active_lanes": 2})
+                          for rid in ("S0", "S1"))
+        wire = [*controls, a, b, b_done, a2, a_done]
+
+        def judge(trace):
+            return batch_occupancy_checks(map(json.dumps, trace), arm)
+
+        assert judge(wire) == {"ok": True, "fails": [], "overlap": True}
+        for terminal in (a_done, b_done):
+            bad = {**terminal, "continuous_batch": {"max_active_lanes": 1}}
+            result = judge(bad if e is terminal else e for e in wire)
+            assert not result["ok"] and result["overlap"]
+            assert result["fails"] == [f"{terminal['id']}: max_active_lanes 1, expected >= 2"]
+        low = {"continuous_batch": {"max_active_lanes": 1}}
+        serialized = [*controls, a, a2, {**a_done, **low}, b, {**b_done, **low}]
+        assert judge(serialized) == {"ok": True, "fails": [], "overlap": False}
+        bad_control = {**controls[0], "continuous_batch": {"max_active_lanes": 2}}
+        assert not judge([bad_control, *wire[1:]])["ok"]
+        # A peer's commit for a different attempt does not prove overlap.
+        assert not judge({**b, "attempt_id": 2} if e is b else e for e in wire)["overlap"]
+
+
+def batch_self_test():
+    def row(text="ab", typ="done", cached=0, prefill=5, finish="stop", batched=True, loop="engine", mt=64):
+        done = {"cached_tokens": cached, "prefill_tokens": prefill, "finish_reason": finish, "loop": loop,
+                "continuous_batch": {"executed": batched}}
+        return result(typ, [["t", c] for c in text], [[ord(c), i] for i, c in enumerate(text)], mt, done)
+    assert hist_len(row("abc", cached=2, prefill=5)) == 10  # prompt 7 + 3 committed ids
+    assert hist_len({"ids": [], "done": {"prefill_tokens": 5, "tokens": 3, "finish_reason": "stop"}}) == 9
+
+    def rows(**over):
+        base = {"P0": row(), "P~0": row(), "D0": row(), "D~0": row(),  # turn 0 commits 5 + 2 = 7
+                "P1": row("", finish="aborted"), "D1": row("x" * 8, finish="aborted", mt=256),
+                "P~1": row("cd", cached=7), "D~1": row("ef", cached=7),
+                "P1r": row("cd", cached=7), "D1r": row("ef", cached=7),  # turn 1 commits 7 + 5 + 2 = 14
+                "D2": row("x" * 8, finish="aborted", mt=256), "P2": row("gh", cached=14),
+                "D2r": row("ij", cached=14), "D~2": row("ij", cached=14),  # turn 2 commits 14 + 5 + 2 = 21
+                "D3": row("kl", finish="aborted"), "P3": row("mn", cached=21),
+                "D3r": row("kl", cached=21), "D~3": row("kl", cached=21),  # turn 3 commits 21 + 5 + 2 = 28
+                "D4": row("", finish="aborted"), "P4": row("op", cached=28),
+                "D4r": row("qr", cached=28), "D~4": row("qr", cached=28),  # P4 commits 28 + 5 + 2 = 35
+                "C0": row("", finish="aborted"), "P5": row("st", cached=35), "daemon_rc": 0,
+                "C1": row("x" * 8, finish="aborted", mt=256), "P~2": row("uv", cached=14),
+                "resident_cancels": ["D2", "D3", "D4", "C0", "C1"],
+                "loaded": {"arch": "qwen4", "engine": {
+                    "ar": {"engine": True, "route": "qwen4_ar"}, "verify": None,
+                    "lanes": {"capacity": 4, "records": True, "windows": False}}},
+                "S0": row(), "S1": row(), "S0c": row(), "S1c": row()}
+        base["S0"]["done"]["continuous_batch"]["max_active_lanes"] = 2
+        return {**base, **over}
+    good = batch_checks(rows(), True)
+    assert good["ok"] and not good["unexercised"] and not good["notes"], good
+    assert good["reuse"]["P1r"] == [7, 7]
+    for reason in ("aborted", None):
+        assert batch_checks(rows(P5=row("st", cached=35, finish=reason)), True)["fails"] == [
+            f"P5 did not finish normally (finish_reason {reason!r})"]
+    broken_ref = rows(P5=row("st", cached=35, finish="aborted"))
+    assert batch_checks(rows(), True, ref=broken_ref)["fails"] == ["reference P5 did not finish normally"]
+    # Spare or unreported record slots cannot prove that C1 would evict a record (HIPF-708).
+    for loaded in ({"arch": "qwen4", "engine": {"lanes": {"capacity": 5, "records": True}}},
+                   {"arch": "qwen4", "engine": {"lanes": {"capacity": 4, "records": False}}},
+                   {"arch": "qwen4"}):
+        partial = batch_checks(rows(loaded=loaded), True)
+        assert partial["ok"] and partial["unexercised"] == [
+            "C1: eviction needs four Qwen4 record lanes"], partial
+    # A prompt abort never reached the no-mark park decision (HIPF-708).
+    for n in (0, 7):
+        partial = batch_checks(rows(C1=row("x" * n, finish="aborted", mt=256)), True)
+        assert partial["ok"] and partial["unexercised"] == [
+            f"C1: the abort landed after {n} decode events, before the 8-event trigger"], partial
+    # Window support alone does not distinguish native MTP from DFlash2 (HIPF-735).
+    w = rows()
+    engine = w["loaded"]["engine"]
+    engine["lanes"]["windows"] = True
+    engine.update(ar={"engine": False, "route": "qwen4_ar"},
+                  verify={"engine": True, "route": "qwen4_spec", "drafter": "mtp"})
+    full = batch_checks(w, True)
+    assert full["ok"] and not full["unexercised"], full
+    engine["verify"]["drafter"] = "dflash2"
+    partial = batch_checks(w, True)
+    assert partial["ok"] and partial["unexercised"] == [
+        "C1: eviction needs Qwen4 AR or native MTP"], partial
+    # No cancel is sent when C1 stops before the trigger. Reuse is still mandatory.
+    for finish in ("stop", "length"):
+        w = rows(C1=row("", finish=finish, mt=256), resident_cancels=["D2", "D3", "D4", "C0"])
+        partial = batch_checks(w, True)
+        assert partial["ok"] and partial["unexercised"] == [
+            "C1: finished after 0 decode events, before the 8-event abort trigger"], partial
+        lost = batch_checks({**w, "P~2": row("uv", cached=0)}, True)
+        assert not lost["ok"] and lost["fails"] == ["P~2 reused 0 < 14 (its committed turn 1)"]
+        assert lost["unexercised"] == partial["unexercised"], lost
+    w["C1"]["done"]["finish_reason"] = "aborted"
+    assert batch_checks(w, True)["fails"] == [
+        "C1: the abort did not land on the resident state (engine log)"]
+    w = rows(**{"P~2": row("uv", cached=0)})
+    w["loaded"]["engine"]["lanes"]["capacity"] = 5
+    lost = batch_checks(w, True)
+    assert not lost["ok"] and lost["fails"] == ["P~2 reused 0 < 14 (its committed turn 1)"]
+    assert lost["unexercised"] == ["C1: eviction needs four Qwen4 record lanes"], lost
+    # a lane that a peer's arrival moved mid-decode equals its twin, also in windows (HIPF-642)
+    assert batch_checks(rows(S0=row("aX")), True)["fails"] == ["S0 differs from S0c at the same reuse"]
+    assert batch_checks(rows(S0=row()), True)["unexercised"] == ["S0: S1 did not overlap it"]
+    assert batch_checks(rows(S1=row("aX", cached=3)), True)["notes"] == [
+        "S1 reused 3, S1c 0: tokens not compared"]
+    w = rows()
+    w["S1"]["done"]["rounds"], w["D~0"]["done"]["rounds"] = 3, 2
+    assert batch_checks(w, True)["ok"]
+    assert batch_checks(w, True, exact_rounds=True)["fails"] == [
+        "S1 ran 3 windows, S1c None", "twins D0/D~0 ran None and 2 windows"], batch_checks(w, True, exact_rounds=True)
+    p0 = row()
+    p0["done"]["tokens"] = 2  # the old lane count: EOS "b" (98) counted
+    assert batch_checks(rows(P0=p0), True, eos_ids=[98])["fails"] == [
+        "P0 done.tokens 2 != its ids minus a terminal EOS"]
+    p0["done"]["tokens"] = 1
+    assert batch_checks(rows(P0=p0), True, eos_ids=[98])["ok"]
+    assert batch_checks(rows(P0=p0), False, eos_ids=[])["ok"]  # the legacy reference is not counted
+    assert batch_checks(rows(P1r=row("cd", cached=0)), True)["fails"] == [
+        "P1r reused 0 < 7 (its committed turn 0)", "P1r reused 0 < control P~1 7 (the abort lost reuse)"]
+    assert batch_checks(rows(**{"D~1": row("ef", cached=3)}), True)["fails"] == ["D~1 reused 3 < 7 (its committed turn 0)"]
+    assert batch_checks(rows(D1r=row("eX", cached=7)), True)["fails"] == ["D1r tokens differ from D~1 at the same reuse"]
+    assert batch_checks(rows(D2r=row("ij", cached=0)), True)["fails"] == [
+        "D2r reused 0 < 14 (its committed turn 1)", "D2r reused 0 < control D~2 14 (the abort lost reuse)"]
+    # a retry below its control fails even where the turn floor holds (a control that reused more)
+    assert batch_checks(rows(**{"D~3": row("kl", cached=30), "D~4": row("qr", cached=37),
+                                "D4r": row("qr", cached=37)}), True)["fails"] == [
+        "D3r reused 21 < control D~3 30 (the abort lost reuse)"]
+    # a prompt abort loses its own conversation or the next conversation's reuse (HIPF-610)
+    assert batch_checks(rows(D4r=row("qr", cached=0), P4=row("op", cached=0)), True)["fails"] == [
+        "P4 reused 0 < 28 (its committed turn 3)", "D4r reused 0 < 28 (its committed turn 3)",
+        "D4r reused 0 < control D~4 28 (the abort lost reuse)"]
+    # the rollback of a cold prompt abort dropped P's rendering of its replies (HIPF-683 S1)
+    assert batch_checks(rows(P5=row("st", cached=0)), True)["fails"] == ["P5 reused 0 < 35 (its committed turn 4)"]
+    # a cancel that kept nothing evicted the oldest record, P~1 (Loki HIPF-687 S1)
+    assert batch_checks(rows(**{"P~2": row("uv", cached=0)}), True)["fails"] == [
+        "P~2 reused 0 < 14 (its committed turn 1)"]
+    assert batch_checks(rows(D4=row("x", finish="aborted")), True)["unexercised"] == [
+        "D4: the abort landed after 1 decode events, not in the prompt"]
+    # "prompt" mode: a control that reused its twin's prompt past its own turn controls nothing
+    twin = rows(**{"D~4": row("qr", cached=40)})
+    assert batch_checks(twin, True)["fails"] == ["D4r reused 28 < control D~4 40 (the abort lost reuse)"]
+    tw = batch_checks(twin, True, "prompt", rows())
+    assert tw["ok"] and "control D~4 reused 40 > its committed 28: D4r not compared" in tw["notes"], tw
+    # "prompt" mode (Gemma 4): any reuse > 0 and >= legacy's; the committed turn is not required
+    gem = rows(**{"P~1": row("cd", cached=3), "P1r": row("cd", cached=3)})
+    leg = rows(**{"P~1": row("cd", cached=3), "D~1": row("ef", cached=2), "P1r": row("cd", cached=3)})
+    assert batch_checks(gem, True)["fails"] == ["P~1 reused 3 < 7 (its committed turn 0)",
+                                                "P1r reused 3 < 7 (its committed turn 0)"]
+    gem["loaded"] = {"arch": "gemma4"}
+    ok_g = batch_checks(gem, True, "prompt", leg)
+    assert ok_g["ok"] and not ok_g["unexercised"] and ok_g["reuse"]["D~1"] == [7, 7, 2], ok_g
+    assert batch_checks(rows(**{"D~1": row("ef", cached=1), "D1r": row("ef", cached=1)}), True, "prompt", leg
+                        )["fails"] == ["D~1 reused 1 < legacy 2", "D1r reused 1 < legacy 7"]
+    assert batch_checks(rows(**{"P~1": row("cd", cached=0)}), True, "prompt")["fails"] == ["P~1 reused no prefix"]
+    assert batch_checks(rows(D2r=row("iX", cached=14)), True)["fails"] == ["D2r tokens differ from D~2 at the same reuse"]
+    more = batch_checks(rows(D1r=row("eX", cached=9), D2r=row("ij", cached=16), D3r=row("kl", cached=23),
+                             D4r=row("qX", cached=30)),
+                        True)  # more than the control: not compared
+    assert more["ok"] and more["notes"]
+    assert batch_checks(rows(**{"P~0": row("aX")}), True)["fails"] == ["twins P0/P~0 differ at turn 0"]
+    assert not batch_checks(rows(P0=row(loop="legacy")), True)["ok"]
+    assert batch_checks(rows(P0=row(loop="legacy")), False)["ok"]
+    assert not batch_checks(rows(D1r=row(typ="error")), True)["ok"]
+    assert not batch_checks(rows(daemon_rc=1), True)["ok"]
+    # D2's abort taken in a lane (the timing changed): the reuse gates pass, this one fails
+    assert batch_checks(rows(resident_cancels=["D3", "D4", "C0", "C1"]), True)["fails"] == [
+        "D2: the abort did not land on the resident state (engine log)"]
+    assert batch_checks(rows(resident_cancels=[]), False)["ok"]  # the legacy reference logs none
+    late = batch_checks(rows(P1=row("ab", finish="aborted"), D1=row("x" * 200, finish="aborted", mt=256)), True)
+    assert late["ok"] and len(late["unexercised"]) == 2
+    assert batch_checks(rows(D1=row("x" * 9, finish="length", mt=256)), True)["unexercised"]
+    assert batch_checks(rows(P1r=row("cd", cached=7, batched=False)), True)["unexercised"]
+    noted = batch_checks(rows(refused=["P0", "P~0"]), True)
+    assert noted["ok"] and noted["notes"] == ["lane records not continued (engine log): P0, P~0"]
+    starts = [json.dumps({"type": "gen_start", "id": i}) for i in ("P0", "P~0", "D0")] + ['{"type":"token","id":"P0"}']
+    assert refused_records(starts, "[engine] lane record 2 not continued: x\n[engine] lane record 7 not continued: y\n"
+                           ) == ["P~0", "tag 7"]
+    assert refused_records(starts, "[engine] request 3 cancelled on the resident state\n", RESIDENT_CANCEL) == ["D0"]
+    loaded = {"arch": "qwen4", "engine": {"verify": {"engine": True, "drafter": "mtp",
+                                                       "route": "qwen4_spec"},
+                                          "lanes": {"windows": True, "records": True}}}
+    def mtp_rows():
+        a0 = row("warm", prefill=10)
+        a1 = row("retry", cached=hist_len(a0), prefill=12)
+        abort = row("", finish="aborted")
+        abort["done"]["completion_tokens"] = 0
+        abort.update(abort_sent=True, prefill_progress={"id": "A1", "attempt_id": 1,
+                                                         "done": 4, "total": 12})
+        return ({"loaded": loaded, "native_mtp_loaded": True, "daemon_rc": 0, "A0": a0,
+                 "B0": row("other"), "A1_abort": abort, "A1_retry": a1,
+                 "prefill_abort_witnesses": [{"id": "A1", "attempt_id": 1}]},
+                {"loaded": loaded, "native_mtp_loaded": True, "daemon_rc": 0, "A0": a0,
+                 "B0": row("other"), "A1_control": a1})
+    test, control = mtp_rows()
+    assert native_mtp_prefill_checks(loaded, test, control)["ok"]
+    test, control = mtp_rows()
+    test["B0"]["ids"][0][0] += 1
+    assert native_mtp_prefill_checks(loaded, test, control)["fails"] == ["test/control B0 token ids differ"]
+    for label, name in (("test", "A0"), ("test", "A1_retry"), ("control", "A1_control")):
+        test, control = mtp_rows()
+        run = test if label == "test" else control
+        run[name] = {**run[name], "done": {**run[name]["done"], "finish_reason": "aborted"}}
+        assert native_mtp_prefill_checks(loaded, test, control)["fails"] == [
+            f"{label} {name} did not finish normally"]
+    for label in ("test", "control"):
+        test, control = mtp_rows()
+        run = test if label == "test" else control
+        run["B0"]["done"]["finish_reason"] = "aborted"
+        assert f"{label} B0 did not finish normally" in native_mtp_prefill_checks(
+            loaded, test, control)["fails"]
+    for label in ("test", "control"):
+        test, control = mtp_rows()
+        run = test if label == "test" else control
+        run["B0"]["ids"] = []
+        assert f"{label} B0 has no committed token IDs" in native_mtp_prefill_checks(
+            loaded, test, control)["fails"]
+    assert parse_prefill_abort_witnesses(
+        '[engine] speculative prefill abort: {"id":"A1","attempt_id":1}\n'
+    ) == [{"id": "A1", "attempt_id": 1}]
+    test, control = mtp_rows()
+    test["prefill_abort_witnesses"] = []
+    test["A1_retry"]["done"]["cached_tokens"] = 0
+    red = native_mtp_prefill_checks(loaded, test, control)
+    assert any("phase witness" in f for f in red["fails"]) and any("full A0 turn" in f for f in red["fails"])
+    for witness in ({"id": "A1", "attempt_id": 2}, {"id": "other", "attempt_id": 1}):
+        test, control = mtp_rows()
+        test["prefill_abort_witnesses"] = [witness]
+        assert any("phase witness" in f for f in native_mtp_prefill_checks(
+            loaded, test, control)["fails"])
+    test, control = mtp_rows()
+    test["A1_abort"]["events"] = [["t", "late"]]
+    test["A1_abort"]["done"]["completion_tokens"] = 1
+    assert not native_mtp_prefill_checks(loaded, test, control)["ok"]
+    test, control = mtp_rows()
+    test["A1_retry"] = row("different", cached=hist_len(test["A0"]))
+    assert any("token ids" in f for f in native_mtp_prefill_checks(loaded, test, control)["fails"])
+    test, control = mtp_rows()
+    control["A0"] = row("cold")
+    assert any("A0 token ids" in f for f in native_mtp_prefill_checks(loaded, test, control)["fails"])
+    test, control = mtp_rows()
+    test["A1_abort"]["prefill_progress"]["total"] = 11
+    assert any("warm control A1" in f for f in native_mtp_prefill_checks(loaded, test, control)["fails"])
+    test, control = mtp_rows()
+    test["A1_abort"]["prefill_progress"]["attempt_id"] = 2
+    assert any("prefill_progress" in f for f in native_mtp_prefill_checks(loaded, test, control)["fails"])
+    assert not native_mtp_batch_loaded({"arch": "gemma4", "engine": loaded["engine"]})
+    assert native_mtp_batch_candidate({"load": {"mtp_mode": "on"}}, {"arch": "qwen4"})
+    assert native_mtp_batch_candidate({"load": {"mtp_mode": "auto"}}, loaded)
+    assert not native_mtp_batch_candidate({"load": {"mtp_mode": "on"}},
+                                          {"arch": "gemma4", "engine": loaded["engine"]})
+    assert not native_mtp_batch_candidate({"load": {"mtp_mode": "on", "drafter": "other"}},
+                                          {"arch": "qwen4"})
+    test, control = mtp_rows()
+    assert not native_mtp_prefill_checks({"arch": "qwen4"}, test, control)["ok"]
+    absent = {"loaded": {"arch": "qwen4"}, "daemon_rc": 0}
+    verdict = native_mtp_prefill_checks(absent["loaded"], absent, absent)
+    assert not verdict["ok"] and "test load ack is not Qwen4 native MTP" in verdict["fails"]
 
 
 def host_state(own_pid=None):
@@ -447,10 +1873,34 @@ def host_state(own_pid=None):
     return {"loadavg": os.getloadavg(), "kfd": kfd, "gfxclk": sclk}
 
 
-def perf_ok(m):
-    """G-perf: both median tok/s deltas within +-2 %."""
-    return all(m.get(k) is not None and abs(m[k]) <= 2.0
-               for k in ("prefill_tok_s_delta_pct", "decode_tok_s_delta_pct"))
+def wait_gpu_released(timeout_s=120):
+    """Wait until no hipfire GPU reservation lock is held: the previous arm's daemon can still
+    hold it after its bench returned (`FATAL ... already reserved`, Loki HIPF-557 N3)."""
+    deadline = time.time() + timeout_s
+    for path in [*Path("/run/lock/hipfire").glob("gpu-*.lock"), *Path("/tmp/hipfire-locks").glob("gpu-*.lock")]:
+        try:
+            f = open(path)
+        except OSError:
+            continue
+        with f:
+            while True:
+                try:
+                    fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    fcntl.flock(f, fcntl.LOCK_UN)
+                    break
+                except BlockingIOError:
+                    if time.time() > deadline:
+                        return
+                    time.sleep(0.5)
+
+
+def perf_ok(m, decode_gain=False):
+    """G-perf: both median tok/s deltas within +-2 %. With the route's
+    `perf_decode_gain` (intended diff 7) a decode gain above +2 % is "intended"."""
+    p, d = m.get("prefill_tok_s_delta_pct"), m.get("decode_tok_s_delta_pct")
+    if p is None or d is None or abs(p) > 2.0 or d < -2.0:
+        return False
+    return True if d <= 2.0 else ("intended" if decode_gain else False)
 
 
 def run_perf(args, route, out):
@@ -484,8 +1934,1098 @@ def run_perf(args, route, out):
     for k in ("prefill_tok_s", "decode_tok_s"):
         lg, en = summary["legacy"][k], summary["engine"][k]
         summary[f"{k}_delta_pct"] = round(100 * (en - lg) / lg, 2) if lg and en else None
-    summary["g_perf"] = perf_ok(summary)
+    summary["g_perf"] = perf_ok(summary, route.get("perf_decode_gain", False))
     return {"reps": rows, "median": summary}
+
+
+# ── Concurrency matrix (`--conc`, HIPF-472) ─────────────────────────────────
+# `hipfire bench --concurrency` per (loop, backend) arm, the daemon behind a wire
+# tap: the bench JSON gives the timing, the tapped wire every request's tokens,
+# token ids and done envelope.
+# the tap also keeps the requests the bench sent (`<wire>.in`): what reached the daemon, not config.
+# `TAP_LOAD` (the route's `conc.load`) is merged into every `load` request's params: the bench has no
+# knob for e.g. the Gemma 4 EAGLE drafter (HIPF-633)
+TAP_FILTER = ('import json, os, sys\np = json.loads(os.environ.get("TAP_LOAD") or "{}")\n'
+              'for line in sys.stdin:\n'
+              '    m = None\n'
+              '    if p:\n'
+              '        try:\n            m = json.loads(line)\n        except ValueError:\n            pass\n'
+              '    if isinstance(m, dict) and m.get("type") == "load":\n'
+              '        m["params"] = {**(m.get("params") or {}), **p}\n'
+              '        line = json.dumps(m) + "\\n"\n'
+              '    sys.stdout.write(line)\n    sys.stdout.flush()\n')
+# The daemon reads its input through a process substitution: as a pipeline stage, bash would wait
+# for the input tee, which waits for the client, so a daemon exit stayed hidden behind open stdout.
+TAP = ('#!/usr/bin/env bash\nif [[ $1 == --version ]]; then exec "$TAP_DAEMON" "$@"; fi\n'
+       ': "${TAP_INVOCATION:?missing bench invocation}"\n'
+       'seal() { local digest; digest=$(sha256sum < "$1") && '
+       'printf "%s %s\\n" "$TAP_INVOCATION" "${digest%% *}" > "$1.complete.tmp" '
+       '&& mv -- "$1.complete.tmp" "$1.complete"; }\n'
+       '"$TAP_DAEMON" "$@" < <(set -o pipefail; python3 -u -c "$TAP_FILTER" '
+       '| tee --output-error=warn-nopipe -a "$TAP_OUT.in" && seal "$TAP_OUT.in") '
+       '| (tee --output-error=warn-nopipe -a "$TAP_OUT" && seal "$TAP_OUT")\n'
+       'exit "${PIPESTATUS[0]}"\n')
+WORKLOADS = ("stateless", "multiturn")  # bench's order for `--workload both`
+
+
+def bench_order(workloads, points, runs):
+    """(workload, k) of bench sample n at index n-1: one backend per bench process,
+    workloads in turn, k interleaved within each round (bench_concurrency.rs
+    sweep_backend / sweep_order)."""
+    return [(wl, k) for wl in workloads for _ in range(runs) for k in points]
+
+
+def wire_generation_key(frame):
+    rid, attempt = frame.get("id"), frame.get("attempt_id")
+    if isinstance(rid, str) and rid and type(attempt) is int and 0 <= attempt < 1 << 64:
+        return rid, attempt
+    return None
+
+
+def sealed_tape(path, invocation):
+    complete = Path(f"{path}.complete")
+    deadline = time.monotonic() + 5
+    while not complete.exists():
+        if time.monotonic() >= deadline:
+            raise ValueError(f"{path.name}: capture did not complete")
+        time.sleep(0.01)
+    marker = complete.read_text().split()
+    if marker[:1] != [invocation]:
+        raise ValueError(f"{path.name}: EOF marker invocation differs from expected bench invocation")
+    data = path.read_bytes()
+    if marker[1:] != [hashlib.sha256(data).hexdigest()]:
+        raise ValueError(f"{path.name}: capture digest differs from EOF marker")
+    return data
+
+
+def parse_wire(cli, data):
+    """Decode LF frames with the exact parser from the bench binary."""
+    parsed = subprocess.run([cli, "__bench-parse-wire"], input=data, capture_output=True)
+    if parsed.returncode:
+        raise ValueError(f"CLI wire parser failed: {parsed.stderr.decode(errors='replace').strip()}")
+    return [json.loads(line) for line in parsed.stdout.splitlines()]
+
+
+def wire_submissions(frames):
+    submitted = set()
+    for frame in frames:
+        if isinstance(frame, dict) and frame.get("type") == "generate":
+            key = wire_generation_key(frame)
+            if key is None:
+                raise ValueError("generate submission has no valid attempt key")
+            if key in submitted:
+                raise ValueError(f"duplicate submission: {key}")
+            submitted.add(key)
+    return submitted
+
+
+def wire_events(lines, submitted, routed):
+    """Keep delivered events plus raw duplicate terminals after the first delivered terminal."""
+    terminals, succeeded = set(), set()
+    for lineno, e in enumerate(lines, 1):
+        generation = wire_generation_key(e) if isinstance(e, dict) else None
+        if generation not in submitted:
+            continue
+        rid, attempt = generation
+        typ = e.get("type")
+        terminal = typ in ("done", "error")
+        if generation in terminals:
+            if terminal:
+                yield e, generation, True
+            continue
+        if routed is not None:
+            if lineno not in routed:
+                continue
+        elif attempt != 1 and (rid, attempt - 1) not in succeeded:
+            # Historical tapes lack the pending-key sidecar.
+            continue
+        if terminal:
+            terminals.add(generation)
+            if typ == "done":
+                succeeded.add(generation)
+        yield e, generation, False
+
+
+def wire_row_key(generation, order):
+    rid, attempt = generation
+    sample, nonce, conv = rid.rsplit("-", 3)[-3:]
+    wl, k = order[int(sample) - 1]
+    return f"{wl}/{k}/{nonce[1:]}/{conv}/{attempt - 1}"
+
+
+def check_wire_submissions(submitted, order, backend):
+    """Validate the bench identity before two wire keys can alias the same receipt row."""
+    rounds, scheduled = {}, []
+    for cell in order:
+        rounds[cell] = rounds.get(cell, 0) + 1
+        scheduled.append(rounds[cell])
+    measured, warmups = set(), set()
+    pattern = re.compile(r"bench-(noslots|batch|slots)-([1-9][0-9]*)-([WQ])([1-9][0-9]*)-(0|[1-9][0-9]*)")
+    for generation in submitted:
+        rid, attempt = generation
+        match = pattern.fullmatch(rid)
+        if not match:
+            raise ValueError(f"invalid bench submission id: {rid}")
+        submitted_backend, sample, phase, rnd, _ = match.groups()
+        if submitted_backend != backend:
+            raise ValueError(f"submission backend differs from configured {backend}: {rid}")
+        n = int(sample)
+        if n > len(order) or int(rnd) != scheduled[n - 1] or attempt < 1:
+            raise ValueError(f"submission does not match the bench schedule: {generation}")
+        if phase == "W":
+            warmups.add(generation)
+        else:
+            key = wire_row_key(generation, order)
+            if key in measured:
+                raise ValueError(f"multiple submissions map to {key}")
+            measured.add(key)
+    return measured, warmups
+
+
+def wire_requests(lines, order, submitted, routed=None, warmups=()):
+    """Measured requests from a tapped wire, keyed `workload/k/round/conv/turn`."""
+    live, out = {}, {}
+    finished_warmups = set()
+    warmup_error = None
+    for e, generation, duplicate in wire_events(lines, submitted, routed):
+        rid, _ = generation
+        if not rid.rsplit("-", 2)[-2].startswith("Q"):  # W = warmup
+            if duplicate:
+                warmup_error = warmup_error or f"duplicate warmup terminal: {generation}"
+            elif generation in warmups and e.get("type") in ("done", "error"):
+                if e["type"] != "done" or e.get("finish_reason") not in NORMAL_FINISH:
+                    warmup_error = warmup_error or f"unsuccessful warmup terminal: {generation}"
+                else:
+                    finished_warmups.add(generation)
+            continue
+        t = e.get("type")
+        if t in ("token", "reasoning"):
+            text = e.get("text")
+            live.setdefault(generation, ([], []))[0].append([t[0], text if isinstance(text, str) else ""])
+        elif t == "committed":
+            live.setdefault(generation, ([], []))[1].append([e.get("tok_id"), e.get("pos")])
+        elif t in ("done", "error"):
+            key = wire_row_key(generation, order)
+            if duplicate:
+                out[key]["duplicate_terminal"] = True
+                continue
+            done = {x: v for x, v in e.items() if x not in ("type", "id", "attempt_id")}
+            out[key] = result(t, *live.pop(generation, ([], [])), None, done)
+    if warmup_error:
+        raise ConcReconciliationError(warmup_error, out)
+    if finished_warmups != set(warmups):
+        raise ConcReconciliationError("missing routed successful warmup terminals", out)
+    return out
+
+
+REFUSAL = re.compile(r"\[engine\] lane record (\d+) not continued")
+RESIDENT_CANCEL = re.compile(r"\[engine\] request (\d+) cancelled on the resident state")
+
+
+def pctl(xs, p):
+    """Linear-interpolated percentile (numpy's default, as bench_concurrency.rs)."""
+    xs = sorted(xs)
+    if not xs:
+        return None
+    i = (len(xs) - 1) * p
+    lo = int(i)
+    return xs[lo] + (xs[min(lo + 1, len(xs) - 1)] - xs[lo]) * (i - lo)
+
+
+def serialized(s, k):
+    """A bench sample whose streams ran one after another: all k streams decode together
+    for under half the steady window (bench OVERLAP_MIN_FRAC), or a first-wave stream (the
+    first k dispatched) gets its first token only after another first-wave stream that
+    decoded more than one token has ended (Loki HIPF-690 S1: later waves overlap, frac
+    passes). The bench's TTFT-linearity rule rejects a correct engine at R2 0.898 (HIPF-646 S1)."""
+    if (s["overlap"].get("frac_all_decoding") or 0) < 0.5:
+        return True
+    wave = sorted((x for x in s["streams"] if x.get("t_dispatch") is not None),
+                  key=lambda x: x["t_dispatch"])[:k]
+    return any(b["t_first"] is None or b["t_first"] > a["t_end"]
+               for a in wave if a["t_first"] is not None and a.get("tokens", 0) > 1 for b in wave if b is not a)
+
+
+def cell_metrics(cell):
+    """Median over a bench cell's samples of output tok/s and per-sample TTFT/TPOT
+    p50/p99 (ms). Overlap-rejected samples count too: a loop that serializes is
+    measured as it is. TTFT runs from t_send, so a client-side queue wait counts."""
+    rows = []
+    for s in cell["samples"] + cell["rejected_samples"]:
+        st = [x for x in s["streams"] if x["ok"] and x["t_first"] is not None]
+        if not st:
+            continue
+        ttft = [x["t_first"] - x["t_send"] for x in st]
+        tpot = [(x["t_end"] - x["t_first"]) / (x["tokens"] - 1) for x in st if x["tokens"] > 1]
+        wall = max(x["t_end"] for x in s["streams"]) - min(x["t_send"] for x in s["streams"])
+        row = {"out_tok_s": sum(x["tokens"] for x in st) / wall if wall > 0 else None,
+               "decode_concurrency": s["overlap"].get("decode_concurrency")}
+        for name, xs in (("ttft", ttft), ("tpot", tpot)):
+            for p in (50, 99):
+                v = pctl(xs, p / 100)
+                row[f"{name}_p{p}_ms"] = None if v is None else 1000 * v
+        rows.append(row)
+    m = {"status": cell["status"], "samples": len(rows), "overlap_rejected": len(cell["rejected_samples"]),
+         "serialized_samples": sum(serialized(s, cell["k"]) for s in cell["samples"] + cell["rejected_samples"])}
+    for key in ("out_tok_s", "ttft_p50_ms", "ttft_p99_ms", "tpot_p50_ms", "tpot_p99_ms", "decode_concurrency"):
+        xs = [r[key] for r in rows if r[key] is not None]
+        m[key] = round(statistics.median(xs), 2) if xs else None
+    return m
+
+
+def conc_groups(route, points):
+    """The k points of each bench process: one bench (and daemon) per k on a `chat_system`
+    or `require_reuse` route, where a round's k>1 conversation would otherwise reuse its
+    k=1 twin's long prefix (Loki HIPF-645 B1, HIPF-639 B1); else one bench for all k."""
+    return [[k] for k in points] if route.get("chat_system") or route["conc"].get("require_reuse") else [points]
+
+
+def bench_rc(rc, log, cells, c, loop, backend):
+    """(rc, tolerated error) of one bench process. The bench exits 1 last on `overlap check
+    failed` when every sample of a k>1 cell was rejected, by frac_all_decoding < 0.5 or by its
+    TTFT-linearity rule; the latter also rejects a correct engine whose first-wave prefills
+    are long (Loki HIPF-646 S1, HIPF-672 B1). Tolerated only where `serialized` judges overlap
+    instead: `require_overlap` on an engine batch arm (Loki HIPF-688 S1)."""
+    errs = re.findall(r"^hipfire: (.*)$", log, re.M)
+    if (rc == 1 and cells and errs and errs[-1].startswith("overlap check failed")
+            and c.get("require_overlap") and loop == "engine" and backend == "batch"):
+        return 0, errs[-1]
+    return rc, None
+
+
+def conc_prompt_count(args, *, defaults=False):
+    # Match the CLI workload defaults, not the number of captured rows.
+    shape = "steady"
+    args = iter(args)
+    for arg in args:
+        if arg == "--":
+            break
+        name, eq, value = arg.partition("=")
+        if name == "--bench-shape":
+            shape = value if eq else next(args, "")
+        if name == "--num-prompts":
+            value = value if eq else next(args, "")
+            if not re.fullmatch(r"\+?[0-9]+", value):
+                raise ValueError
+            n = int(value)
+            if not 0 < n < 1 << 64:
+                raise ValueError
+            return n
+    if defaults:
+        return 48 if shape == "betterbench" else 64
+
+
+def conc_axes(c):
+    points = sorted({int(x) for x in str(c.get("k", "1,2,4")).split(",")})
+    return points, [w for w in WORKLOADS if w in c.get("workloads", WORKLOADS)]
+
+
+def conc_expected(c, keys, n):
+    """Every request key (`workload/k/round/conv/turn`) a conc route asks for: each route k,
+    round 1..runs, conversation 0..n-1 (else the conversations seen in `keys`),
+    turn 0 and, on multiturn, turn 1 plus any later turn seen (Loki HIPF-688 N1)."""
+    pts, workloads = conc_axes(c)
+    convs = range(n) if n is not None else sorted({k.split("/")[3] for k in keys})
+    out = set()
+    for wl in workloads:
+        turns = {"0", "1"} if wl == "multiturn" else {"0"}
+        turns |= {k.split("/")[4] for k in keys if k.startswith(wl + "/")}
+        out |= {f"{wl}/{p}/{rnd}/{cv}/{t}" for p in pts for rnd in range(1, c.get("runs", 3) + 1)
+                for cv in convs for t in turns}
+    return out
+
+
+def pending_ordinals(lines, submitted, trace):
+    """Validate a single reader's ordered ordinals before looking at any receipt rows."""
+    routed = set()
+    previous = 0
+    for ordinal in trace:
+        n = int(ordinal)
+        if not previous < n <= len(lines):
+            raise ValueError("routing ordinals must increase within the raw tape")
+        frame = lines[n - 1]
+        if (not isinstance(frame, dict) or wire_generation_key(frame) not in submitted
+                or frame.get("type") not in ("gen_start", "token", "reasoning", "committed", "done", "error")):
+            raise ValueError(f"routing ordinal {n} does not name a submitted generation event")
+        routed.add(n)
+        previous = n
+    if not routed:
+        raise ValueError("missing pending routing records")
+    return routed
+
+
+def check_conc_report(report, backend):
+    """Validate the report fields used by capture, schedule, and metrics."""
+    def uint(value):
+        return type(value) is int and 0 <= value < 1 << 64
+
+    def time_value(value):
+        return type(value) in (int, float) and 0 <= value <= sys.float_info.max
+
+    if not isinstance(report, dict) or not isinstance(report.get("cells"), list):
+        raise ValueError("invalid CLI cells")
+    warmups = report.get("tap_warmup_keys")
+    if not isinstance(warmups, list) or any(
+        not isinstance(key, list) or len(key) != 2 or not isinstance(key[0], str) or not uint(key[1])
+        for key in warmups
+    ):
+        raise ValueError("invalid CLI warmup inventory")
+    for cell in report["cells"]:
+        if not isinstance(cell, dict) or cell.get("backend") != backend:
+            raise ValueError(f"CLI report backend differs from configured {backend}")
+        if (cell.get("workload") not in WORKLOADS or not uint(cell.get("k"))
+                or cell.get("status") not in ("ok", "FAIL (serialized)")
+                or not all(isinstance(cell.get(name), list) for name in ("samples", "rejected_samples"))):
+            raise ValueError("invalid CLI cell fields")
+        for sample in cell["samples"] + cell["rejected_samples"]:
+            if (not isinstance(sample, dict) or not all(uint(sample.get(key)) for key in ("round", "n", "n_ok"))
+                    or not isinstance(sample.get("text_md5"), str) or not isinstance(sample.get("streams"), list)
+                    or not isinstance(sample.get("overlap"), dict)):
+                raise ValueError("invalid CLI sample fields")
+            for name in ("frac_all_decoding", "decode_concurrency"):
+                overlap = sample["overlap"]
+                if name not in overlap or (overlap[name] is not None and not time_value(overlap[name])):
+                    raise ValueError(f"invalid CLI overlap field: {name}")
+            for stream in sample["streams"]:
+                if (not isinstance(stream, dict)
+                        or not all(uint(stream.get(key)) for key in ("conv", "turn", "tokens"))
+                        or type(stream.get("ok")) is not bool
+                        or not all(time_value(stream.get(key)) for key in ("t_send", "t_end"))
+                        or any(key not in stream or (stream[key] is not None and not time_value(stream[key]))
+                               for key in ("t_first", "t_dispatch"))):
+                    raise ValueError("invalid CLI stream fields")
+
+
+def reconcile_bench_requests(cells, reqs, order):
+    """Match each round's CLI streams against their routed terminals, including rejected samples."""
+    wire = {}
+    for key, row in reqs.items():
+        work, k, rnd, conv, turn = key.split("/")
+        wire.setdefault((work, int(k), int(rnd)), {})[int(conv), int(turn)] = row
+
+    def terminal_tokens(row):
+        if row["type"] == "done":
+            for name in ("tokens", "completion_tokens"):
+                n = row["done"].get(name)
+                if type(n) is int and 0 <= n < 1 << 64:
+                    if n:
+                        return n
+                    break
+        # The client falls back to counting token events for zero or absent
+        # counts, including errors received after a partial response.
+        return sum(kind == "t" for kind, _ in row["events"])
+
+    scheduled = {}
+    for cell in order:
+        scheduled[cell] = scheduled.get(cell, 0) + 1
+    seen = set()
+    for cell in cells:
+        cell_key = cell["workload"], cell["k"]
+        if cell_key in seen or cell_key not in scheduled:
+            raise ValueError(f"{cell_key}: duplicate or unscheduled CLI cell")
+        seen.add(cell_key)
+        samples = cell["samples"] + cell["rejected_samples"]
+        rounds = [s["round"] for s in samples]
+        if sorted(rounds) != list(range(1, scheduled[cell_key] + 1)):
+            raise ValueError(f"{cell_key}: CLI rounds differ from the bench schedule")
+        for sample in samples:
+            key = cell["workload"], cell["k"], sample["round"]
+            if key not in wire:
+                raise ValueError(f"{key}: CLI sample has no routed round")
+            rows = wire.pop(key)
+            streams = sample["streams"]
+            if (sample["n"] != len(streams)
+                    or sample["n_ok"] != sum(s["ok"] and s["tokens"] > 0 for s in streams)):
+                raise ValueError(f"{key}: inconsistent CLI success counts")
+            measured = [(conv, turn, row["type"] == "done", terminal_tokens(row))
+                        for (conv, turn), row in sorted(rows.items())]
+            reported = sorted((s["conv"], s["turn"], s["ok"], s["tokens"]) for s in streams)
+            text = "\0".join("".join(text for kind, text in row["events"] if kind == "t")
+                             for _, row in sorted(rows.items()))
+            if measured != reported or hashlib.md5(text.encode()).hexdigest() != sample["text_md5"]:
+                raise ValueError(f"{key}: routed keys, success flags, token counts or text differ from CLI")
+            for stream in streams:
+                row = rows[stream["conv"], stream["turn"]]
+                if (stream["t_first"] is not None) != any(kind == "t" for kind, _ in row["events"]):
+                    raise ValueError(f"{key}: CLI t_first differs from routed token presence")
+    if seen != scheduled.keys():
+        raise ValueError("CLI report is missing scheduled cells")
+    if wire:
+        raise ValueError("routed requests have no CLI sample")
+
+
+class ConcReconciliationError(ValueError):
+    """Keep parsed request rows when they cannot corroborate a CLI report."""
+
+    def __init__(self, message, reqs):
+        super().__init__(message)
+        self.reqs = reqs
+
+
+def conc_input_digest(frames):
+    # Follow-ups include generated text. Only initial requests identify the workload.
+    initial = sorted((f for f in frames if isinstance(f, dict) and f.get("type") == "generate"
+                      and wire_generation_key(f)[1] == 1), key=lambda f: f["id"])
+    setup = [f for f in frames if isinstance(f, dict) and f.get("type") in ("configure", "load")]
+    return json_digest([setup, initial])
+
+
+def json_digest(value):
+    return hashlib.sha256(json.dumps(value, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+
+
+def read_conc_capture(wire, order, report, log, cli, backend, invocation, provenance=None):
+    if not isinstance(report, dict) or report.get("tap_invocation") != invocation:
+        raise ValueError("CLI report invocation differs from expected bench invocation")
+    count = report.get("tap_num_prompts")
+    if type(count) is not int or not 0 < count < 1 << 64:
+        raise ValueError("invalid CLI planned prompt count")
+    check_conc_report(report, backend)
+    # Verify both retained byte sequences before replaying either.
+    output = sealed_tape(wire, invocation)
+    requests = sealed_tape(Path(f"{wire}.in"), invocation)
+    inputs = parse_wire(cli, requests)
+    submitted = wire_submissions(inputs)
+    lines = parse_wire(cli, output)
+    with Path(f"{wire}.pending").open() as trace:
+        ordinals = [int(n) for n in trace]
+    expected = report.get("tap_pending")
+    if not isinstance(expected, list) or any(type(n) is not int for n in expected) or ordinals != expected:
+        raise ValueError("routing sequence differs from the CLI report")
+    routed = pending_ordinals(lines, submitted, ordinals)
+    measured, warmups = check_wire_submissions(submitted, order, backend)
+    if len(report["tap_warmup_keys"]) != len(warmups) or warmups != {tuple(key) for key in report["tap_warmup_keys"]}:
+        raise ValueError("CLI warmup inventory differs from submitted warmups")
+    reqs = wire_requests(lines, order, submitted, routed, warmups)
+    try:
+        if reqs.keys() != measured:
+            raise ValueError("measured submissions differ from routed terminals")
+        reconcile_bench_requests(report["cells"], reqs, order)
+    except ValueError as err:
+        raise ConcReconciliationError(str(err), reqs) from err
+    if provenance is not None:
+        provenance["input_sha256"] = conc_input_digest(inputs)
+    # Owner tags cannot identify the requests that selected their records.
+    return reqs, [], [int(tag) for tag in REFUSAL.findall(log)]
+
+
+def canonical_slot(value, minimum, limit):
+    return (0 < len(value) <= 20 and value.isascii() and value.isdecimal()
+            and (value == "0" or value[0] != "0") and minimum <= int(value) < limit)
+
+
+def complete_conc_population(rows, cell, runs, count):
+    turns = 2 if cell.startswith("multiturn/") else 1
+    if len(rows) != count * runs * turns:
+        return False
+    # Unique canonical keys inside the scheduled bounds prove full coverage.
+    return all(canonical_slot(rnd, 1, runs + 1) and canonical_slot(conv, 0, count)
+               and canonical_slot(turn, 0, turns)
+               for _, rnd, conv, turn in (key.rsplit("/", 3) for key in rows))
+
+
+def conc_rows_by_cell(reqs):
+    rows = {}
+    for key, row in reqs.items():
+        rows.setdefault(key.rsplit("/", 3)[0], {})[key] = row
+    return rows
+
+
+def run_conc(args, route, out):
+    """One `hipfire bench --concurrency` process per `conc.arms` entry, and per k where
+    `conc_groups` says so."""
+    c = route["conc"]
+    points, workloads = conc_axes(c)
+    runs = c.get("runs", 3)
+    tap = out / "daemon-tap.sh"
+    tap.write_text(TAP)
+    tap.chmod(0o755)
+    arms = {}
+    groups = conc_groups(route, points)
+    for loop, backend in c.get("arms", CONC_ARMS):
+        arm = {"loop": loop, "backend": backend, "rc": 0, "cmd": [], "host": None, "cells": {}, "reqs": {},
+               "refused": [], "refusals_unmapped": [], "bench_overlap_fail": [], "captures": []}
+        captured = {}
+        for ks in groups:
+            base = out / (f"{route['name']}.conc.{loop}-{backend}" + ("" if len(groups) == 1 else f".k{ks[0]}"))
+            invocation = os.urandom(16).hex()
+            Path(f"{base}.invocation").write_text(invocation + "\n")
+            wire = Path(f"{base}.wire.jsonl")
+            wire.write_text("")
+            Path(f"{wire}.in").write_text("")
+            pending = Path(f"{wire}.pending")
+            pending.unlink(missing_ok=True)
+            for suffix in (".complete", ".in.complete"):
+                Path(f"{wire}{suffix}").unlink(missing_ok=True)
+            env = {**arm_env(route, loop), "HIPFIRE_DAEMON_BIN": str(tap), "TAP_FILTER": TAP_FILTER,
+                   "TAP_LOAD": json.dumps({k: os.path.expanduser(v) if isinstance(v, str) else v
+                                           for k, v in c.get("load", {}).items()}),
+                   "TAP_DAEMON": os.path.realpath(args.daemon), "TAP_OUT": str(wire),
+                   "TAP_PENDING_OUT": str(pending), "TAP_INVOCATION": invocation}
+            cmd = [args.hipfire, "bench", route["model"], "--concurrency", ",".join(map(str, ks)),
+                   "--backend", backend, "--workload", workloads[0] if len(workloads) == 1 else "both",
+                   "--runs", str(runs), "-j", *c.get("args", [])]
+            if route.get("chat_system"):  # the bench's Q<round>-<i>. tag opens it, naming the conversation
+                cmd += ["--system", CHAT_SYSTEM]
+            wait_gpu_released()
+            arm["host"] = arm["host"] or host_state()
+            with open(f"{base}.json", "w") as fo, open(f"{base}.log", "w") as fe:
+                rc = subprocess.run(cmd, env=env, stdout=fo, stderr=fe).returncode
+            arm["cmd"].append(" ".join(cmd))
+            log = Path(f"{base}.log").read_text(errors="replace")
+            provenance = {"invocation": invocation, "k": ks}
+            try:
+                report = json.loads(Path(f"{base}.json").read_text())
+                order = bench_order(workloads, ks, runs)
+                reqs, refused, unmapped = read_conc_capture(
+                    wire, order, report, log, args.hipfire, backend, invocation, provenance)
+                configured = conc_prompt_count(c.get("args", []), defaults=True)
+            except (OSError, ValueError, KeyError) as err:
+                if isinstance(err, ConcReconciliationError):
+                    arm["reqs"].update(err.reqs)
+                arm.setdefault("capture_errors", []).append(f"k={','.join(map(str, ks))}: {err}")
+                arm["rc"] = arm["rc"] or rc or 1
+                continue
+            arm["reqs"].update(reqs)
+            arm["refused"] += refused
+            arm["refusals_unmapped"] += unmapped
+            count = report["tap_num_prompts"]
+            if count != configured:
+                arm.setdefault("capture_errors", []).append(f"k={','.join(map(str, ks))}: wrong CLI planned prompt count")
+                arm["rc"] = arm["rc"] or rc or 1
+                continue
+            arm["num_prompts"] = count
+            provenance["env_sha256"] = json_digest({
+                key: value for key, value in env.items()
+                if key != "HIPFIRE_DAEMON_BIN" and key.startswith(("HIPFIRE_", "HSA_", "HIP_", "ROCR_", "ROCM_", "AMD_"))
+            })
+            arm["captures"].append(provenance)
+            cells = report["cells"]
+            rc, overlap_err = bench_rc(rc, log, cells, c, loop, backend)
+            if overlap_err:
+                arm["bench_overlap_fail"].append(overlap_err)
+            arm["rc"] = arm["rc"] or rc
+            rows = conc_rows_by_cell(reqs)
+            for x in cells:
+                cell = f"{x['workload']}/{x['k']}"
+                if complete_conc_population(rows.get(cell, {}), cell, runs, count):
+                    captured[cell] = x
+                else:
+                    arm.setdefault("capture_errors", []).append(f"{cell}: wrong measured request population")
+                    arm["rc"] = arm["rc"] or 1
+        if captured:
+            candidates = {cell: {"samples": 1, "serialized_samples": 0} for cell in captured}
+            for cell in measurement_cells({**arm, "cells": candidates}, c, arm["num_prompts"],
+                                          route.get("expect_engine", False)):
+                metrics = cell_metrics(captured[cell])
+                if metrics["samples"]:
+                    arm["cells"][cell] = metrics
+                else:
+                    arm.setdefault("empty_cells", []).append(cell)
+        arm["cmd"] = " ; ".join(arm["cmd"])
+        arms[f"{loop}-{backend}"] = arm
+    return arms
+
+
+def incomplete_terminal(row):
+    return row["type"] != "done" or row["done"].get("finish_reason") not in NORMAL_FINISH
+
+
+def loop_stamp(done):
+    if "loop" not in done:
+        return None
+    value = done["loop"]
+    return value if isinstance(value, str) and value in ("legacy", "engine") else "invalid"
+
+
+def allowed_loop_stamps(arm, expect_engine):
+    if arm["loop"] == "legacy" or expect_engine:
+        return (arm["loop"],)
+    stamped = any(row["type"] == "done" and loop_stamp(row["done"]) in ("legacy", "engine")
+                  for row in arm["reqs"].values())
+    return ("legacy", "engine") if stamped else (None,)
+
+
+def valid_tau(value):
+    return type(value) in (int, float) and -sys.float_info.max <= value <= sys.float_info.max
+
+
+def spec_tau_required(c, arm):
+    if c.get("spec"):
+        return True
+    # The target can run AR for timing. The selector requires tau on the
+    # compared engine and reference arms, not on an AR-only target.
+    if arm["loop"] != "engine" and [arm["loop"], arm["backend"]] != c.get("ref", ["legacy", "noslots"]):
+        return False
+    args = iter(c.get("args", []))
+    for arg in args:
+        if arg == "--":
+            break
+        name, eq, value = arg.partition("=")
+        if name == "--spec":
+            return (value if eq else next(args, "")) not in ("", "off", "auto")
+    return False
+
+
+def missing_tau(row, required):
+    d = row["done"]
+    return (required or d.get("spec") or d.get("rounds") or "tau" in d) and not valid_tau(d.get("tau"))
+
+
+def receipt_prompt_count_matches(arm, expected):
+    return "num_prompts" not in arm or (type(arm["num_prompts"]) is int and arm["num_prompts"] == expected)
+
+
+def wrong_spec(row, expected):
+    if not expected:
+        return False
+    done = row["done"]
+    rounds = done.get("rounds")
+    fallback = done.get("fallback", [])
+    # lane_to_resident keeps the same speculator on the resident state (HIPF-690).
+    return (done.get("spec") != expected or type(rounds) is not int or rounds <= 0
+            or (fallback is not None and (not isinstance(fallback, list) or any(
+                not isinstance(f, dict) or f.get("kind") != "lane_to_resident" for f in fallback))))
+
+
+def overlap_evidence(metrics):
+    samples = metrics.get("serialized_samples")
+    return type(samples) is int and samples >= 0
+
+
+
+def measurement_cells(arm, c, count, expect_engine):
+    """Admit cells with timings, complete populations, valid stamps and required tau."""
+    if not receipt_prompt_count_matches(arm, count):
+        return {}
+    rows = conc_rows_by_cell(arm["reqs"])
+    points, workloads = conc_axes(c)
+    runs = c.get("runs", 3)
+    schedule = {f"{wl}/{k}" for wl in workloads for k in points}
+    rounds = {str(rnd) for rnd in range(1, runs + 1)}
+    allowed = allowed_loop_stamps(arm, expect_engine)
+    required = spec_tau_required(c, arm)
+    admitted = {}
+    for cell, m in arm["cells"].items():
+        batch = rows.get(cell, {})
+        if cell not in schedule or m["samples"] <= 0 or not batch:
+            continue
+        if {k.rsplit("/", 3)[1] for k in batch} != rounds:
+            continue
+        if count is not None and not complete_conc_population(batch, cell, runs, count):
+            continue
+        if any(incomplete_terminal(row) or row.get("duplicate_terminal")
+               or wrong_spec(row, c.get("spec")) or missing_tau(row, required)
+               for row in batch.values()):
+            continue
+        if any(loop_stamp(row["done"]) not in allowed for row in batch.values()):
+            continue
+        if (c.get("require_overlap") and arm["loop"] == "engine" and arm["backend"] == "batch"
+                and not cell.endswith("/1") and not overlap_evidence(m)):
+            continue
+        admitted[cell] = m
+    return admitted
+
+
+def judge_conc(arms, c, expect_engine, eos_ids=()):
+    """Every measured request needs one `done` with a normal finish. Require an engine
+    arm when the route expects one. Legacy arms must stamp `legacy` on each `done`.
+    Legacy fn-lanes are not row-exact by default (HIPF-469). Pure: --self-test drives it with fakes.
+    Per engine arm:
+    - `loop` stamps as in loop_checks
+    - C1 == CN: each k>1 request's tokens and ids equal the same request at k=1, except
+      an earlier turn of its conversation reused more at k>1 than at k=1
+      (`c1_ne_cn_exempt`, Loki HIPF-597 N1); a cold prefill is not token-exact
+      with a reused prefix
+    - G-tok: tokens and ids equal the `ref` arm's (default legacy-noslots)
+    - cache: each multi-turn follow-up reuses at least the ref arm's `cached_tokens`,
+      and at k>1 at least the same request at k=1 (C1). The daemon logs only a
+      refused record's owner, so no refusal tag exempts a request.
+    - G-spec: mean tau per k=1 cell >= ref - 2 %. k>1 cells are not judged against
+      ref: lane tau measures the lane window policy, which differs between engine
+      lanes and legacy fn-lanes (HIPF-615)
+    - lane tau (k>1, with `lane_tau`, a stored engine baseline): every request of the
+      cell reports tau, and the mean over its runs is >= the baseline mean - 15 %
+    - target (k>1): out tok/s >= target - tol, TTFT p50 and p99 <= target + tol
+    - count: every finished request's `done.tokens` is its ids minus a terminal EOS
+      (`eos_ids`)"""
+    tol = c.get("tol_pct", 2.0) / 100
+    # out tok/s may get its own tolerance: the measured same-binary spread of a route
+    # whose lanes add no batched compute (Gemma 4 EAGLE, HIPF-642)
+    tok_tol = c.get("tok_tol_pct", c.get("tol_pct", 2.0)) / 100
+    ref = arms.get("-".join(c.get("ref", ["legacy", "noslots"])))
+    target = arms.get("-".join(c["target"])) if c.get("target") else None
+    fails, unexercised, report = [], [], {}
+    fails.extend(f"{tag}: capture: {error}" for tag, arm in arms.items()
+                 for error in arm.get("capture_errors", []))
+    strict = c.get("require_reuse")
+    n = None
+    try:
+        n = conc_prompt_count(c.get("args", []))
+    except ValueError:
+        fails.append("--num-prompts must be a positive integer")
+    else:
+        if strict and n is None:
+            fails.append("require_reuse needs an explicit --num-prompts")
+        else:
+            n = n or conc_prompt_count(c.get("args", []), defaults=True)
+    if ref is None or (c.get("target") and target is None):
+        fails.append("ref or target arm missing")
+    points, workloads = conc_axes(c)
+    want_cells = {f"{wl}/{k}" for wl in workloads for k in points}
+    for tag in sorted({"-".join(arm) for arm in c.get("arms", CONC_ARMS)} - arms.keys()):
+        fails.append(f"{tag}: configured arm missing")
+    if expect_engine and not any(a["loop"] == "engine" for a in arms.values()):
+        fails.append("expected engine arm missing")
+    if c.get("require_overlap") and not any(a["loop"] == "engine" and a["backend"] == "batch"
+                                            for a in arms.values()):
+        unexercised.append("require_overlap: no engine batch arm")
+    runs = c.get("runs", 3)
+    for tag, a in arms.items():
+        if a["rc"] != 0 or not a["cells"] or not a["reqs"]:
+            fails.append(f"{tag}: bench rc {a['rc']}, {len(a['cells'])} cells, {len(a['reqs'])} requests")
+        if not receipt_prompt_count_matches(a, n):
+            fails.append(f"{tag}: receipt prompt count differs from the bench schedule")
+        missing_cells = sorted(want_cells - a["cells"].keys())
+        if missing_cells:
+            fails.append(f"{tag}: missing cells {', '.join(missing_cells)}")
+        empty_cells = sorted(want_cells & (set(a.get("empty_cells", [])) |
+                             {cell for cell, m in a["cells"].items() if not m["samples"]}))
+        if empty_cells:
+            fails.append(f"{tag}: cells without samples {', '.join(empty_cells)}")
+        rows = conc_rows_by_cell(a["reqs"])
+        scheduled_rounds = {str(rnd) for rnd in range(1, runs + 1)}
+        bad_rounds = sorted(cell for cell in want_cells & a["cells"].keys()
+                            if {key.rsplit("/", 3)[1] for key in rows.get(cell, {})} != scheduled_rounds)
+        if bad_rounds:
+            fails.append(f"{tag}: wrong measured rounds in {', '.join(bad_rounds)}")
+        if n is not None and (rows.keys() - want_cells or any(
+            not complete_conc_population(rows.get(cell, {}), cell, runs, n)
+            for cell in want_cells & (rows.keys() | a["cells"].keys())
+        )):
+            fails.append(f"{tag}: wrong measured request population")
+        incomplete = sorted(k for k, x in a["reqs"].items() if incomplete_terminal(x))
+        if incomplete:
+            fails.append(f"{tag}: incomplete requests {len(incomplete)} (first {incomplete[0]})")
+        duplicates = sorted(k for k, x in a["reqs"].items() if x.get("duplicate_terminal"))
+        if duplicates:
+            fails.append(f"{tag}: duplicate terminals {len(duplicates)} (first {duplicates[0]})")
+        if a["loop"] == "legacy":
+            wrong_loop = sorted(k for k, x in a["reqs"].items()
+                                if x["type"] == "done" and loop_stamp(x["done"]) != "legacy")
+            if wrong_loop:
+                fails.append(f"{tag}: wrong loop stamp {len(wrong_loop)} (first {wrong_loop[0]})")
+        not_spec = sorted(k for k, x in a["reqs"].items() if wrong_spec(x, c.get("spec")))
+        if not_spec:
+            fails.append(f"{tag}: not {c['spec']} {len(not_spec)} (first {not_spec[0]})")
+        required = spec_tau_required(c, a)
+        bad_tau = sorted(k for k, x in a["reqs"].items() if not incomplete_terminal(x) and missing_tau(x, required))
+        if bad_tau:
+            fails.append(f"{tag}: missing or invalid tau {len(bad_tau)} (first {bad_tau[0]})")
+    same = lambda x, y: x is not None and y is not None and (x["events"], x["ids"]) == (y["events"], y["ids"])
+    cached = lambda x: (x or {"done": {}})["done"].get("cached_tokens") or 0
+    at = lambda key, k: "/".join([key.split("/")[0], str(k), *key.split("/")[2:]])
+    def c1_ne_cn(reqs, cells):
+        return sorted(k for k, x in reqs.items() if k.split("/")[1] != "1"
+                      and at(k, 1).rsplit("/", 3)[0] in cells and not same(x, reqs.get(at(k, 1))))
+
+    measured = {tag: measurement_cells(a, c, n, expect_engine) for tag, a in arms.items()}
+    eligible = lambda rs, cells: {k: v for k, v in rs.items() if k.rsplit("/", 3)[0] in cells}
+    ref_cells = measured.get("-".join(c.get("ref", ["legacy", "noslots"])), {})
+    raw_ref = (ref or {}).get("reqs", {})
+    rr = eligible(raw_ref, ref_cells)
+    # every arm's C1 != CN count; legacy rows are reference only (a legacy multi-turn
+    # follow-up that loses its prefix at k>1 prefills cold, which is not token-exact
+    # with the reused prefix, HIPF-472)
+    reference = {tag: len(c1_ne_cn(eligible(a["reqs"], measured[tag]), measured[tag]))
+                 for tag, a in arms.items() if a["loop"] != "engine"}
+    for tag, a in arms.items():
+        if a["loop"] != "engine":
+            continue
+        cells = measured[tag]
+        if any(k > 1 for k in points):
+            for wl in workloads:
+                if f"{wl}/1" not in cells:
+                    unexercised.append(f"{tag}: C1 parity unexercised for {wl}: no validated k=1 cell")
+        raw = a["reqs"]
+        reqs = eligible(raw, cells)
+        ks = sorted({x.split("/")[1] for x in rr}, key=int)
+        r = report[tag] = {}
+        r["errors"] = sorted(k for k, x in raw.items() if x["type"] != "done")
+        r["miscounted"] = miscounted(reqs, eos_ids)
+        loops = [loop_stamp(x["done"]) for x in raw.values() if x["type"] == "done"]
+        r["loop"] = {str(v): loops.count(v) for v in set(loops)}
+        allowed = allowed_loop_stamps(a, expect_engine)
+        loop_bad = any(v not in allowed for v in loops)
+        # Strict reuse reports earlier-turn reuse but grants no exemption.
+        r["c1_ne_cn"], r["c1_ne_cn_exempt"] = [], {}
+        for k in c1_ne_cn(reqs, cells):
+            wl, kk, rnd, conv, turn = k.split("/")
+            earlier = [f"{wl}/{kk}/{rnd}/{conv}/{t}" for t in range(int(turn))]
+            why = next(
+                (f"{e} reused {cached(reqs.get(e))} > C1 {cached(reqs.get(at(e, 1)))}" for e in earlier
+                 if cached(reqs.get(e)) > cached(reqs.get(at(e, 1)))), None)
+            if why and not strict:
+                r["c1_ne_cn_exempt"][k] = why
+            else:
+                r["c1_ne_cn"].append(k)
+                if why:
+                    r["c1_ne_cn_exempt"][k] = why
+        # `exact_rounds` (lanes that run the singleton's windows, Gemma 4 EAGLE, HIPF-642):
+        # each k>1 request that equals its C1 request also ran as many windows; greedy
+        # verify keeps ids exact whatever the drafter proposes, so this catches lane
+        # drafter-state defects (Loki HIPF-660 S2)
+        r["rounds_ne_c1"] = sorted(
+            k for k, x in reqs.items() if c.get("exact_rounds") and k.split("/")[1] != "1"
+            and k not in r["c1_ne_cn"] and k not in r["c1_ne_cn_exempt"] and reqs.get(at(k, 1)) is not None
+            and x["done"].get("rounds") != reqs[at(k, 1)]["done"].get("rounds"))
+        # G-tok: against the ref request with the same prefix reuse (same k first),
+        # since a reused prefix and a cold prefill are not token-exact
+        refs = {k: next((y for y in (rr.get(at(k, kk)) for kk in [k.split("/")[1], *ks])
+                         if y is not None and cached(y) == cached(x)), None) for k, x in reqs.items()}
+        # intended diff 6: legacy Gemma 4 EAGLE stamps positions from the first generated token, the
+        # engine from the prompt end: engine pos == legacy pos + the ref's cached + prefill, the
+        # same prompt length (Loki HIPF-646 S2, HIPF-690 N2)
+        tok_eq = ((lambda x, y: x["events"] == y["events"] and x["ids"] == [
+                      [t, p + cached(y) + (y["done"].get("prefill_tokens") or 0)] for t, p in y["ids"]])
+                  if c.get("spec") == "gemma4_eagle" and (ref or {}).get("loop") == "legacy" else same)
+        r["ne_ref"] = sorted(k for k, x in reqs.items()
+                             if (k not in rr and k.rsplit("/", 3)[0] in ref_cells)
+                             or (refs[k] and not tok_eq(x, refs[k])))
+        r["ref_reuse_unmatched"] = sorted(k for k in reqs if k in rr and refs[k] is None)
+        if r["ref_reuse_unmatched"]:
+            unexercised.append(f"{tag}: {len(r['ref_reuse_unmatched'])} requests reused a prefix length no ref "
+                               f"request did (tokens not compared)")
+        follow = [k for k in reqs if k.startswith("multiturn/") and not k.endswith("/0")]
+        paired = [k for k in follow if k in rr]
+        r["cache_below_ref"] = sorted(k for k in paired if cached(reqs[k]) < cached(rr[k]))
+        # vs C1: legacy-noslots reuses nothing at k>1, so only C1 sees a lost record (Loki HIPF-586 S3)
+        r["cache_below_c1"] = sorted(k for k in follow if k.split("/")[1] != "1"
+                                     and at(k, 1) in reqs and cached(reqs[k]) < cached(reqs[at(k, 1)]))
+        r["refused"] = []
+        r["refusals_unmapped"] = a.get("refusals_unmapped", [])
+        r["cache_hits"] = ([sum(cached(reqs[k]) > 0 for k in paired), sum(cached(rr[k]) > 0 for k in paired),
+                            len(paired)] if paired else None)
+        # strict: every follow-up of this arm and of ref reuses, both arms have the same requests,
+        # and every first turn starts cold (a warm first turn hides a lost own record, Loki HIPF-639)
+        r["reused_none"] = sorted({f"{t}:{k}" for t, rs in ((tag, reqs), ("ref", rr)) for k in rs
+                                   if k.startswith("multiturn/") and not k.endswith("/0") and not cached(rs[k])})
+        r["warm_first"] = sorted({f"{t}:{k}" for t, rs in ((tag, reqs), ("ref", rr)) for k in rs
+                                  if k.startswith("multiturn/") and k.endswith("/0") and cached(rs[k])})
+        r["key_mismatch"] = sorted(set(raw) ^ set(raw_ref))
+        # Every request the route asks for, on the engine, ref and target arms.
+        # A request missing from every arm passes key_mismatch (Loki HIPF-672 S1, HIPF-688 N1).
+        want = set()
+        # A rejected count can be too large to enumerate. Keep the bench failure instead.
+        if not (a["rc"] or (ref and ref["rc"])) and (n is not None or not strict):
+            want = conc_expected(c, set(raw) | set(raw_ref), n)
+        missing = (want - raw.keys()) | (want - raw_ref.keys())
+        if target is not None:
+            missing |= want - target["reqs"].keys()
+        r["key_missing"] = sorted(missing)
+        if strict and not paired:
+            fails.append(f"{tag}: require_reuse without paired multi-turn follow-ups")
+        elif paired and not r["cache_hits"][0] and not strict:
+            unexercised.append(f"{tag}: no multi-turn follow-up reused a prefix")
+        # `require_overlap`: a k>1 cell of a batch arm with a serialized sample (`serialized`)
+        # fails; the bench reports such a cell `ok` on a serialized_by_design backend
+        # (HIPF-633). A noslots arm runs one request at a time by design (HIPF-642).
+        missing_overlap = sorted(cell for cell, m in a["cells"].items()
+                                 if int(cell.split("/")[1]) > 1 and not overlap_evidence(m))
+        if missing_overlap:
+            reason = f"{tag}: overlap unexercised in {', '.join(missing_overlap)}"
+            unexercised.append(reason)
+            if c.get("require_overlap") and a["backend"] == "batch":
+                fails.append(reason)
+        r["serialized"] = sorted(cell for cell, m in cells.items() if int(cell.split("/")[1]) > 1
+                                 and overlap_evidence(m) and m["serialized_samples"])
+        if c.get("require_overlap") and a["backend"] == "batch" and r["serialized"]:
+            fails.append(f"{tag}: serialized {r['serialized']}")
+        r["max_active_lanes"] = {cell: max((x["done"].get("continuous_batch", {}).get("max_active_lanes") or 0
+                                            for k, x in reqs.items() if k.startswith(cell + "/")), default=None)
+                                 for cell in cells}
+        r["g_spec"], r["target"] = {}, {}
+        r["tau"], r["lane_tau"] = {}, {}
+        lt = c.get("lane_tau")
+        base = (lt or {}).get("arms", {}).get(tag)
+        if lt and base is None:
+            unexercised.append(f"{tag}: no lane tau baseline")
+        elif lt and lt.get("bench") != bench_params(c):  # the cell sequence moves lane tau (HIPF-604)
+            unexercised.append(f"{tag}: lane tau baseline bench params differ")
+            base = None
+        mean = lambda t: round(statistics.mean(t), 4) if t else None
+        for cell, m in cells.items():
+            rows, ref_rows = ({k: x for k, x in rs.items() if k.startswith(cell + "/")} for rs in (reqs, rr))
+            tau, ref_tau = ({k: x["done"]["tau"] for k, x in rs.items() if valid_tau(x["done"].get("tau"))}
+                            for rs in (rows, ref_rows))
+            taus = list(tau.values()), list(ref_tau.values())
+            if base is not None and int(cell.split("/")[1]) > 1:
+                complete = tau.keys() == rows.keys()
+                if cell not in base:
+                    unexercised.append(f"{tag}: lane tau {cell} not in the baseline")
+                else:
+                    # 15 %: clean runs-3 cell means spread up to 3.4 % sd between receipts
+                    # (multiturn/2), ~4.2 % sd against a 2-receipt baseline (HIPF-604)
+                    r["lane_tau"][cell] = {
+                        "mean": mean(taus[0]) if complete else None, "baseline": base[cell]["mean"],
+                        "n": [len(tau), len(rows)],
+                        "pass": complete and statistics.mean(taus[0]) >= 0.85 * base[cell]["mean"]}
+            if ref_rows and (tau or ref_tau) and cell.split("/")[1] == "1" and not (
+                tau.keys() == ref_tau.keys() == rows.keys() == ref_rows.keys()
+            ):
+                fails.append(f"{tag}: G-spec incomplete paired tau coverage in {cell}")
+            if ref_tau and tau.keys() == ref_tau.keys() == rows.keys() == ref_rows.keys():
+                # 2 %: a clean multiturn/1 cell spreads ~2 % per bench run (HIPF-619 S1)
+                ok_ = statistics.mean(taus[0]) >= 0.98 * statistics.mean(taus[1])
+                r["tau"][cell] = {"engine_mean": mean(taus[0]), "ref_mean": mean(taus[1]),
+                                  "n": [len(taus[0]), len(taus[1])], "pass": ok_}
+                if cell.split("/")[1] == "1":
+                    r["g_spec"][cell] = ok_
+            t = measured.get("-".join(c.get("target") or ()), {}).get(cell)
+            if t is not None and int(cell.split("/")[1]) > 1:
+                r["target"][cell] = all(m[x] is not None and t[x] is not None for x in (
+                    "out_tok_s", "ttft_p50_ms", "ttft_p99_ms")) and (
+                    m["out_tok_s"] >= t["out_tok_s"] * (1 - tok_tol)
+                    and m["ttft_p50_ms"] <= t["ttft_p50_ms"] * (1 + tol)
+                    and m["ttft_p99_ms"] <= t["ttft_p99_ms"] * (1 + tol))
+        for name, bad in (("loop", loop_bad), ("C1 != CN", r["c1_ne_cn"]),
+                          ("rounds != C1", r["rounds_ne_c1"]),
+                          ("done.tokens", r["miscounted"]),
+                          ("tokens != ref", r["ne_ref"]), ("cached_tokens < ref", r["cache_below_ref"]),
+                          ("cached_tokens < C1", r["cache_below_c1"]),
+                          ("follow-up reused 0", strict and r["reused_none"]),
+                          ("warm first turn", strict and r["warm_first"]),
+                          ("requests not in both arms", strict and r["key_mismatch"]),
+                          ("expected requests missing", r["key_missing"]),
+                          ("G-spec", not all(r["g_spec"].values())),
+                          ("lane tau", [k for k, v in r["lane_tau"].items() if not v["pass"]]),
+                          ("target", [k for k, v in r["target"].items() if not v])):
+            if bad:
+                fails.append(f"{tag}: {name}" + (f" {len(bad)}" if isinstance(bad, list) else ""))
+    return {"ok": not fails, "fails": fails, "unexercised": unexercised, "engine": report,
+            "reference_c1_ne_cn": reference, "cells": measured}
+
+
+def bench_params(c):
+    """The conc settings that move a cell's lane tau: cell order, run count (in multiturn
+    cells the first run drafts highest), prompts and lengths (HIPF-604)."""
+    return {x: c.get(x) for x in ("k", "runs", "workloads", "args")}
+
+
+def baseline_capture_identity(arms, route):
+    expected = conc_groups(route, conc_axes(route["conc"])[0])
+    matching, invocations = {}, set()
+    if all("captures" not in a for a in arms.values()):
+        return None, invocations
+    for tag, a in arms.items():
+        captures = a.get("captures")
+        if not isinstance(captures, list) or not all(isinstance(cap, dict) for cap in captures):
+            raise ValueError(f"{tag}: missing capture provenance")
+        if [cap.get("k") for cap in captures] != expected:
+            raise ValueError(f"{tag}: capture provenance does not match the bench schedule")
+        matching[tag] = []
+        for cap in captures:
+            invocation, inputs, env = (cap.get(key) for key in ("invocation", "input_sha256", "env_sha256"))
+            if not all(isinstance(value, str) and re.fullmatch(rf"[0-9a-f]{{{width}}}", value)
+                       for value, width in ((invocation, 32), (inputs, 64), (env, 64))):
+                raise ValueError(f"{tag}: invalid capture provenance")
+            if invocation in invocations:
+                raise ValueError(f"{tag}: duplicate capture invocation")
+            invocations.add(invocation)
+            matching[tag].append((inputs, env))
+    return matching, invocations
+
+
+def historical_variable_workload(c):
+    args = c.get("args", [])
+    for i, arg in enumerate(args):
+        if arg == "--":
+            break
+        if arg == "--bench-shape=betterbench" or arg == "--bench-shape" and args[i + 1:i + 2] == ["betterbench"]:
+            return True
+    return False
+
+
+def lane_tau_baseline(out, source, receipts):
+    """Write the k>1 lane tau baseline (`conc.lane_tau`, HIPF-604) from conc receipts
+    of one accepted build: per engine arm and k>1 cell, the mean tau over every
+    request of every run, with the receipts' provenance."""
+    taus, src = {}, []
+    seen_paths, seen_bytes, seen_captures = set(), set(), set()
+    identity = None
+    for path in receipts:
+        p = Path(path).resolve()
+        data = p.read_bytes()
+        digest = hashlib.sha256(data).hexdigest()
+        if p in seen_paths or digest in seen_bytes:
+            raise SystemExit(f"{path}: duplicate baseline receipt")
+        seen_paths.add(p)
+        seen_bytes.add(digest)
+        x = json.loads(data)
+        arms = x["conc"]["arms"]
+        if any(a.get("capture_errors") for a in arms.values()):
+            raise SystemExit(f"{p}: lane tau baseline rejects capture errors")
+        c = x["route"]["conc"]
+        if c.get("runs", 3) < 3:
+            raise SystemExit(f"{p}: lane tau baseline needs runs >= 3")
+        if x["verdict"] not in ("pass", "pass-partial"):
+            raise SystemExit(f"{p}: lane tau baseline needs a passing receipt")
+        route = x["route"]
+        current = judge_conc(arms, c, route.get("expect_engine", False), route.get("eos_ids", ()))
+        if not current["ok"]:
+            raise SystemExit(f"{p}: lane tau baseline rejects current verdict: {'; '.join(current['fails'])}")
+        try:
+            captures, invocations = baseline_capture_identity(arms, route)
+        except ValueError as err:
+            raise SystemExit(f"{p}: {err}") from err
+        if invocations & seen_captures:
+            raise SystemExit(f"{p}: duplicate capture invocation")
+        seen_captures.update(invocations)
+        provenance = {"daemon_md5": x["daemon"]["md5"], "hipfire_md5": x["hipfire"]["md5"],
+                      "fixture_sha256": x["fixture_sha256"], "harness_sha256": x["harness"]["sha256"]}
+        if any(not isinstance(value, str) or not re.fullmatch(
+            r"[0-9a-f]{32}" if name.endswith("_md5") else r"[0-9a-f]{64}", value
+        ) for name, value in provenance.items()):
+            raise SystemExit(f"{p}: invalid baseline build or fixture digest")
+        route_settings = {key: value for key, value in route.items() if key not in ("name", "model")}
+        key = (provenance, route_settings, captures)
+        if identity is not None and key != identity:
+            raise SystemExit(f"{p}: baseline receipts differ in workload, execution settings or build identity")
+        identity = key
+        # A standalone historical steady receipt has a fixed corpus pinned by its CLI.
+        if captures is None and historical_variable_workload(c):
+            raise SystemExit(f"{p}: baseline requires captured workload and execution identity")
+        contributes = False
+        for tag, a in arms.items():
+            cells = current["cells"][tag]
+            for key, q in a["reqs"].items() if a["loop"] == "engine" else ():
+                wl, k, run = key.split("/")[:3]
+                if int(k) > 1 and f"{wl}/{k}" in cells:
+                    contributes = True
+                    if not valid_tau(q["done"].get("tau")):
+                        raise SystemExit(f"{p}: {tag} {key} has missing or invalid tau")
+                    taus.setdefault(tag, {}).setdefault(f"{wl}/{k}", {}).setdefault((p, run), []).append(
+                        q["done"]["tau"])
+        if not contributes:
+            raise SystemExit(f"{p}: lane tau baseline: no validated engine cells at k>1")
+        src.append({"receipt": str(p), **provenance, "verdict": x["verdict"], "capture_identity": captures})
+    if not src or (len(src) > 1 and identity[2] is None):
+        raise SystemExit("baseline requires captured workload and execution identity")
+    arms = {tag: {cell: {"mean": round(statistics.mean(t for v in rs.values() for t in v), 4),
+                         "n": sum(map(len, rs.values())), "runs": len(rs),
+                         "run_means": [round(statistics.mean(v), 4) for v in rs.values()]}
+                  for cell, rs in sorted(cells.items())} for tag, cells in taus.items()}
+    Path(out).write_text(json.dumps({"source": source, "bench": bench_params(c), "receipts": src,
+                                     "arms": arms}, indent=1) + "\n")
+
+
+def spec_unexercised(route, j, conc):
+    """A report-only A/B G-spec (spec_noise) must not pass silently: some conc k=1
+    cell has to gate tau (Loki HIPF-619 B1). conc is None without --conc."""
+    if route.get("spec_noise") and j["g_spec"] is not None and not (
+            conc and any(c["g_spec"] for c in conc["engine"].values())):
+        return ["G-spec: report-only and no conc k=1 cell"]
+    return []
 
 
 def sha256_cached(path, out):
@@ -515,60 +3055,135 @@ def main():
     ap.add_argument("--perf", action="store_true", help="also run the perf arm")
     ap.add_argument("--perf-reps", type=int, default=3)
     ap.add_argument("--timeout", type=float, default=1800, help="per-event timeout, seconds")
+    ap.add_argument("--conc", action="store_true", help="also run the route's concurrency matrix (`conc`)")
+    ap.add_argument("--conc-only", action="store_true", help="skip the A/B scenarios; run the concurrency matrix")
+    ap.add_argument("--batch", action="store_true", help="also run the batch-path cache scenario")
+    ap.add_argument("--batch-only", action="store_true", help="skip the A/B scenarios; run the batch-path scenario")
+    ap.add_argument("--hipfire", help="hipfire CLI for --conc (default: next to --daemon)")
+    ap.add_argument("--lane-tau-baseline", nargs="+", metavar="ARG",
+                    help="OUT SOURCE_SHA CONC_RECEIPT...: write a k>1 lane tau baseline and exit")
     args = ap.parse_args()
     if args.self_test:
         return self_test()
+    if args.lane_tau_baseline:
+        if len(args.lane_tau_baseline) < 3:
+            ap.error("--lane-tau-baseline needs OUT SOURCE_SHA CONC_RECEIPT...")
+        return lane_tau_baseline(*args.lane_tau_baseline[:2], args.lane_tau_baseline[2:])
     if not (args.daemon and args.route and args.out):
         ap.error("--daemon, --route and --out are required")
     route = json.loads(Path(args.route).read_text())
     route.setdefault("name", Path(args.route).stem)
+    if isinstance((route.get("conc") or {}).get("lane_tau"), str):  # relative to the route file
+        route["conc"]["lane_tau"] = json.loads(
+            (Path(args.route).parent / os.path.expanduser(route["conc"]["lane_tau"])).read_text())
+    conc_on, batch_on = args.conc or args.conc_only, args.batch or args.batch_only
+    ab_on = not (args.conc_only or args.batch_only)
+    if conc_on and "conc" not in route:
+        ap.error("--conc needs a `conc` block in the route file")
+    args.hipfire = args.hipfire or str(Path(args.daemon).with_name("hipfire"))
     out = Path(args.out)
     out.mkdir(parents=True, exist_ok=True)
     model = os.path.expanduser(route["model"])
     route["model"] = model
+    # load paths (an EAGLE drafter) expand like the model, for the A/B and --batch daemons
+    route["load"] = {k: os.path.expanduser(v) if isinstance(v, str) else v for k, v in route.get("load", {}).items()}
 
-    res, t0 = {}, time.time()
-    for arm in ARMS:
-        res[arm] = run_arm(args, route, arm, out,
-                           None if arm == "legacy" else res["legacy"]["eos_budget"][0]["done"].get("tokens", 0))
-    perf = run_perf(args, route, out) if args.perf else None
-    j = judge(res, route, args.tvd_max, perf)
-    ok = j["ok"]
-    # a pass with unexercised scenarios must not be citable as covering them
-    unex = [k for k, v in j["scenarios"].items() if v["status"] == UNEXERCISED]
-    verdict = ("pass-partial" if unex else "pass") if ok else "fail"
-
+    # identify the harness when it starts: a run takes hours and the file may change under it
     me = Path(__file__).resolve()
     git = lambda *a: subprocess.run(["git", "-C", str(me.parent), *a], capture_output=True, text=True).stdout.strip()
+    harness = {"sha256": hashlib.sha256(me.read_bytes()).hexdigest(), "git_head": git("rev-parse", "HEAD"),
+               "dirty": bool(git("status", "--porcelain", "--", str(me)))}
+    res, t0, j, perf, conc, unex, summary = {}, time.time(), {"ok": True}, None, None, [], []
+    if ab_on:
+        for arm in ARMS:
+            res[arm] = run_arm(args, route, arm, out,
+                               None if arm == "legacy" else res["legacy"]["eos_budget"][0]["done"].get("tokens", 0))
+        perf = run_perf(args, route, out) if args.perf else None
+        j = judge(res, route, args.tvd_max, perf)
+        # a pass with unexercised scenarios must not be citable as covering them
+        unex = [k for k, v in j["scenarios"].items() if v["status"] == UNEXERCISED]
+        unex += [f"isolation ({arm})" for arm, v in j["isolation"].items() if v == UNEXERCISED]
+        sampled = j["sampled"]
+        summary.append(", ".join(f"{k}={v['status']}" for k, v in j["scenarios"].items()))
+        summary.append(f"sampled tvd={sampled['tvd_first8']} repro={sampled['legacy_reproducible']}/"
+                       f"{sampled['engine_reproducible']} distinct={sampled['legacy_distinct']}/{sampled['engine_distinct']}")
+        summary.append(f"loop={j['loop']['engine']}" + ("" if j["loop_ok"] else " (FAIL)"))
+        summary.append(f"isolation={j['isolation']}")
+        if j["g_spec"] is not None:
+            summary.append(f"G-spec={j['g_spec']}" + (" (report-only)" if route.get("spec_noise") else ""))
+        if perf:
+            m = perf["median"]
+            summary.append(f"G-perf={m['g_perf']} prefill {m['prefill_tok_s_delta_pct']}% "
+                           f"decode {m['decode_tok_s_delta_pct']}%")
+    if conc_on:
+        arms = run_conc(args, route, out)
+        conc = judge_conc(arms, route["conc"], route.get("expect_engine", False), route.get("eos_ids", ()))
+        unex += conc["unexercised"]
+        summary.append("conc=" + ("pass" if conc["ok"] else "FAIL: " + "; ".join(conc["fails"])))
+    if ab_on:
+        unex += spec_unexercised(route, j, conc)
+    batch = None
+    if batch_on:
+        brows = {arm: run_batch(args, route, arm, out) for arm in ARMS}
+        # gated on the engine arm; legacy fn-lanes keep no lane records (reference row)
+        mode = route.get("batch_reuse", "turn")
+        batch = {"engine": batch_checks(brows["engine"], route.get("expect_engine", False), mode, brows["legacy"],
+                                        route.get("eos_ids", ()), route.get("conc", {}).get("exact_rounds", False)),
+                 "legacy_reference": batch_checks(brows["legacy"], False, mode), "arms": brows}
+        loaded = brows["engine"]["loaded"]
+        native_mtp = native_mtp_batch_candidate(route, loaded)
+        if native_mtp:
+            batch["occupancy"] = occupancy = {
+                arm: batch_occupancy_checks(
+                    (out / f"{route['name']}.batch.{arm}.jsonl").read_text().splitlines(), arm)
+                for arm in ARMS
+            }
+            for arm, check in occupancy.items():
+                if not check["overlap"]:
+                    unex.append(f"batch: {arm} S0/S1 commits did not overlap")
+                state = "pass" if check["overlap"] else "unexercised"
+                if not check["ok"]:
+                    state = "FAIL: " + "; ".join(check["fails"])
+                summary.append(f"{arm} batch occupancy={state}")
+        batch["native_mtp_prefill"] = run_native_mtp_prefill(args, route, out, loaded) if native_mtp else None
+        unex += [f"batch: {u}" for u in batch["engine"]["unexercised"]]
+        summary.append(f"batch reuse={batch['engine']['reuse']} "
+                       + ("pass" if batch["engine"]["ok"] else "FAIL: " + "; ".join(batch["engine"]["fails"])))
+        if batch["native_mtp_prefill"] is not None:
+            mtp = batch["native_mtp_prefill"]
+            summary.append("native MTP prefill=" + ("pass" if mtp["ok"] else "FAIL: " + "; ".join(mtp["fails"])))
+    ok = (j["ok"] and (conc is None or conc["ok"])
+          and (batch is None or (batch["engine"]["ok"]
+                                 and all(check["ok"] for check in batch.get("occupancy", {}).values())
+                                 and (batch["native_mtp_prefill"] is None or batch["native_mtp_prefill"]["ok"]))))
+    verdict = ("pass-partial" if unex else "pass") if ok else "fail"
+    summary = ", ".join(summary)
+
     receipt = {
         "route": route, "verdict": verdict, "unexercised": unex, **{k: v for k, v in j.items() if k != "ok"},
         "daemon": {"path": os.path.realpath(args.daemon),
                    "md5": hashlib.md5(Path(args.daemon).read_bytes()).hexdigest()},
         "fixture_sha256": sha256_cached(model, out),
         # identifies the harness bytes even when run from a copy outside the repo
-        "harness": {"sha256": hashlib.sha256(me.read_bytes()).hexdigest(), "git_head": git("rev-parse", "HEAD"),
-                    "dirty": bool(git("status", "--porcelain", "--", str(me)))},
+        "harness": harness,
         "host": host_state(), "wall_s": round(time.time() - t0, 1), "arms": res,
     }
     if perf:
         receipt["perf"] = perf
-    rpath = out / f"{route['name']}.json"
+    if conc:
+        receipt["hipfire"] = {"path": os.path.realpath(args.hipfire),
+                              "md5": hashlib.md5(Path(args.hipfire).read_bytes()).hexdigest()}
+        receipt["conc"] = {**conc, "arms": arms}
+    if batch:
+        receipt["batch"] = batch
+    parts = [p for p, on in (("conc", conc_on), ("batch", batch_on)) if on]
+    rpath = out / f"{route['name']}{'' if ab_on else '.' + '-'.join(parts)}.json"
     rpath.write_text(json.dumps(receipt, indent=1))
 
     ev = out / "EVIDENCE.md"
     if not ev.exists():
         ev.write_text("| route | harness sha256 | daemon md5 | fixture sha256 | command | receipt | result | disposition |\n"
                       "|---|---|---|---|---|---|---|---|\n")
-    sampled = j["sampled"]
-    summary = ", ".join(f"{k}={v['status']}" for k, v in j["scenarios"].items())
-    summary += (f", sampled tvd={sampled['tvd_first8']} repro={sampled['legacy_reproducible']}/"
-                f"{sampled['engine_reproducible']} distinct={sampled['legacy_distinct']}/{sampled['engine_distinct']}")
-    summary += f", loop={j['loop']['engine']}" + ("" if j["loop_ok"] else " (FAIL)")
-    if j["g_spec"] is not None:
-        summary += f", G-spec={j['g_spec']}"
-    if perf:
-        m = perf["median"]
-        summary += f", G-perf={m['g_perf']} prefill {m['prefill_tok_s_delta_pct']}% decode {m['decode_tok_s_delta_pct']}%"
     with ev.open("a") as f:
         f.write(f"| {route['name']} | {receipt['harness']['sha256'][:12]} | {receipt['daemon']['md5'][:8]} | "
                 f"{receipt['fixture_sha256'][:16]} | `{' '.join(sys.argv)}` | {rpath} | {summary} | "

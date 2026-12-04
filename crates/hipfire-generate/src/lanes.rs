@@ -549,6 +549,7 @@ pub fn drive_lane_continuous_batch(
                             barrier = Some(daemon_regular_with_admission(json, None));
                             break;
                         };
+                        hipfire_runtime::semantic::begin_fallback(&id, attempt_id);
                         if batch_check_abort(&id, attempt_id, admission) {
                             let _scope =
                                 BatchAttemptScope::enter_for_generation(&id, attempt_id, admission);

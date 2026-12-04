@@ -441,9 +441,10 @@ pub fn wire_aborted(id: &str, reason: &str, attempt_id: u64) -> serde_json::Valu
 ///
 /// Field set matches the Qwen AR cancellation writer (prompt/decode timings
 /// zeroed; completion_tokens carries tokens generated before cancel). G12:
-/// `loop` is `legacy`; the engine loop's cancel writer overrides it.
+/// `loop` is `legacy`; the engine loop's cancel writer overrides it. The
+/// request's engine fallbacks ([`note_fallback`]) are stamped.
 pub fn wire_aborted_done(id: &str, completion_tokens: usize, attempt_id: u64) -> serde_json::Value {
-    serde_json::json!({
+    let mut done = serde_json::json!({
         "type": "done",
         "id": id,
         "finish_reason": "aborted",
@@ -453,12 +454,124 @@ pub fn wire_aborted_done(id: &str, completion_tokens: usize, attempt_id: u64) ->
         "decode_ms": 0,
         "attempt_id": attempt_id,
         "loop": "legacy",
-    })
+    });
+    if let Some(obj) = done.as_object_mut() {
+        stamp_fallback(obj, attempt_id);
+    }
+    done
+}
+
+thread_local! {
+    /// G12: fallback steps of the request that owns the slot (`id`, `attempt`).
+    static FALLBACK: std::cell::RefCell<Option<(String, u64, Vec<serde_json::Value>)>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// Clear old steps for a reused key without touching a distinct live request.
+pub fn begin_fallback(id: &str, attempt_id: u64) {
+    FALLBACK.with(|cell| {
+        let mut slot = cell.borrow_mut();
+        if matches!(&*slot, Some((owner, attempt, _)) if owner == id && *attempt == attempt_id) {
+            *slot = None;
+        }
+    });
+}
+
+/// Request `id` (`attempt_id`) left the route it asked for (`kind`, e.g.
+/// `engine_to_legacy`) because of `reason`. Its terminals list every such
+/// step as `fallback` ([`stamp_fallback`]); a request without one carries no
+/// `fallback`.
+pub fn note_fallback(id: &str, attempt_id: u64, kind: &str, reason: &str) {
+    let step = serde_json::json!({ "kind": kind, "reason": reason });
+    FALLBACK.with(|cell| match &mut *cell.borrow_mut() {
+        Some((at, attempt, steps)) if at == id && *attempt == attempt_id => steps.push(step),
+        slot => *slot = Some((id.to_owned(), attempt_id, vec![step])),
+    });
+}
+
+/// The fallbacks of request `id` (`attempt_id`) are exactly `steps` (none
+/// when empty): for a driver that holds many requests on one thread and sets
+/// the current one before each terminal it emits.
+pub fn set_fallback(id: &str, attempt_id: u64, steps: Vec<serde_json::Value>) {
+    FALLBACK.with(|cell| {
+        *cell.borrow_mut() = (!steps.is_empty()).then(|| (id.to_owned(), attempt_id, steps));
+    });
+}
+
+/// Add the fallbacks noted for this terminal's request (`id` of `obj`,
+/// `attempt_id`) as `fallback`, unless `obj` carries its own.
+pub fn stamp_fallback(obj: &mut serde_json::Map<String, serde_json::Value>, attempt_id: u64) {
+    let Some(id) = obj.get("id").and_then(|v| v.as_str()) else {
+        return;
+    };
+    let steps = FALLBACK.with(|cell| match &*cell.borrow() {
+        Some((at, attempt, steps)) if at == id && *attempt == attempt_id => Some(steps.clone()),
+        _ => None,
+    });
+    if let Some(steps) = steps {
+        obj.entry("fallback").or_insert(steps.into());
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn stamped(id: &str, attempt: u64) -> Option<serde_json::Value> {
+        wire_aborted_done(id, 0, attempt).get("fallback").cloned()
+    }
+
+    /// HIPF-631 / Loki HIPF-654 S1: a terminal carries only its own
+    /// request's fallbacks, and a reused `(id, attempt)` inherits none.
+    #[test]
+    fn fallback_belongs_to_one_request() {
+        begin_fallback("a", 1);
+        note_fallback("a", 1, "spec_to_ar", "r1");
+        note_fallback("a", 1, "engine_to_legacy", "r2");
+        let kinds = |v: serde_json::Value| -> Vec<String> {
+            v.as_array()
+                .unwrap()
+                .iter()
+                .map(|s| s["kind"].as_str().unwrap().to_owned())
+                .collect()
+        };
+        assert_eq!(
+            kinds(stamped("a", 1).unwrap()),
+            ["spec_to_ar", "engine_to_legacy"]
+        );
+        // Another request or attempt sees nothing.
+        assert_eq!(stamped("b", 1), None);
+        assert_eq!(stamped("a", 2), None);
+        for (id, attempt) in [("b", 1), ("a", 2)] {
+            begin_fallback(id, attempt);
+            assert_eq!(
+                kinds(stamped("a", 1).unwrap()),
+                ["spec_to_ar", "engine_to_legacy"]
+            );
+        }
+        // The terminal's own field wins.
+        let mut own = serde_json::Map::new();
+        own.insert("id".into(), "a".into());
+        own.insert("fallback".into(), json!([]));
+        stamp_fallback(&mut own, 1);
+        assert_eq!(own["fallback"], json!([]));
+        // The same (id, attempt) again, as a new request: no inherited step,
+        // and its own steps do not merge with the earlier ones.
+        begin_fallback("a", 1);
+        assert_eq!(stamped("a", 1), None);
+        note_fallback("a", 1, "spec_to_ar", "r3");
+        assert_eq!(kinds(stamped("a", 1).unwrap()), ["spec_to_ar"]);
+        // A driver sets the current request exactly; empty clears.
+        set_fallback(
+            "c",
+            4,
+            vec![json!({"kind": "lane_to_resident", "reason": "r"})],
+        );
+        assert_eq!(stamped("a", 1), None);
+        assert_eq!(kinds(stamped("c", 4).unwrap()), ["lane_to_resident"]);
+        set_fallback("c", 4, Vec::new());
+        assert_eq!(stamped("c", 4), None);
+    }
     use crate::prompt_frame::ToolCall;
     use serde_json::json;
 

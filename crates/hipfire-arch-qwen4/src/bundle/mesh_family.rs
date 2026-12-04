@@ -12,13 +12,28 @@ use crate::gpu_forward::Qwen4MeshHead;
 use crate::mesh_bindings::{Qwen4MeshBindings, Qwen4RankBand};
 use crate::program::qwen4_step_graph_with_output;
 use hipfire_dispatch::pipeline::step_graph::StepGraph;
-use hipfire_runtime::mesh_family::{EpochInput, MeshFamily};
+use hipfire_runtime::dflash2_spec::Dflash2Speculator;
+use hipfire_runtime::mesh_family::{
+    DecodeOut, EpochInput, LaneTransferError, LaneTransferFault, LaneWindow, MeshFamily, MeshLanes,
+};
 use hipfire_runtime::multi_gpu::executor::{MeshStepBindings, Result};
 use hipfire_runtime::multi_gpu::Gpus;
+use hipfire_runtime::slot_batch::{
+    BatchStepPlan, RequestEpoch, RequestRows, RequestStepKind, RowRange,
+};
 use hipfire_runtime::weight_manifest::{StateEntry, WeightEntry};
 
 fn text(error: impl std::fmt::Display) -> String {
     error.to_string()
+}
+
+fn lane_error(mutated: bool, error: impl std::fmt::Display) -> LaneTransferError {
+    let message = error.to_string();
+    if mutated {
+        LaneTransferError::Transferred(message)
+    } else {
+        LaneTransferError::Refused(message)
+    }
 }
 
 /// The one band of a one-owner mesh: device 0.
@@ -43,6 +58,350 @@ impl Qwen4Bundle {
         let result = body(self, &mut forward);
         self.execution = Some(forward);
         result
+    }
+
+    /// Move the resident request into lane `tag` ([`Self::prepare_promotion`]
+    /// with `generated` ending in its pending seed, then the swap); its
+    /// context is mapped for `remaining` decode rows. A `sampling` lane
+    /// draws from that sampler's stream.
+    fn promote(
+        &mut self,
+        gpu: &mut Gpu,
+        tag: u64,
+        prompt: &[u32],
+        generated: Vec<u32>,
+        remaining: usize,
+        parts: Option<crate::mtp_spec::Qwen4PromotionParts<'_>>,
+        sampling: Option<crate::lane::LaneSampling>,
+    ) -> std::result::Result<(), LaneTransferError> {
+        let epoch = lane_epoch(tag);
+        let seed = *generated.last().ok_or("park: no pending seed")?;
+        let position = prompt.len() + generated.len() - 1;
+        if self.state.position != position {
+            return Err(format!(
+                "park: the resident state sits at {}, not after its {position} tokens",
+                self.state.position
+            )
+            .into());
+        }
+        self.prepare_promotion(
+            gpu,
+            epoch,
+            prompt.to_vec(),
+            generated,
+            seed,
+            position,
+            parts,
+        )
+        .map_err(text)?;
+        if let Some(sampling) = sampling {
+            if let Err(error) =
+                self.with_lanes(|store, _| store.set_promoted_sampling(&epoch, sampling))
+            {
+                let _ = self.abort_promotion(&epoch);
+                return Err(LaneTransferError::Refused(text(error)));
+            }
+        }
+        // The prompt's boundary snapshots stay published: the reset that
+        // follows the swap drops the resident turn.
+        self.session_publish_captures();
+        // A lane takes its turn's resident snapshot along (an MTP lane's
+        // holds its head too): its rows move into the lane, so a cancel can
+        // rewind the lane to it. Marks of lanes released elsewhere (poisoned
+        // steps) go first.
+        let held: Vec<u64> = self.lanes().map_or_else(Vec::new, |store| {
+            store.epochs().iter().map(|e| e.request_tag).collect()
+        });
+        if let Some(session) = self.session.as_mut() {
+            session.mark_lane(tag, prompt, &held);
+        }
+        // A dormant record never verifies in its lane. Keep its open GDN
+        // tile so the next resident prefill extends the same stream.
+        let keep_stream = remaining == 0 && self.dflash_windows();
+        match self.commit_promotion_local_swap(gpu, &epoch, keep_stream) {
+            Ok(()) => {}
+            Err(PromotionFailure::Refused(error)) => {
+                let _ = self.release_lane(&epoch);
+                if let Some(session) = self.session.as_mut() {
+                    session.drop_lane_mark(tag);
+                }
+                return Err(LaneTransferError::Refused(format!(
+                    "lane promotion: {error}"
+                )));
+            }
+            Err(PromotionFailure::Transferred(error)) => {
+                if let Some(session) = self.session.as_mut() {
+                    session.drop_lane_mark(tag);
+                }
+                return Err(LaneTransferError::Transferred(format!(
+                    "lane promotion: {error}"
+                )));
+            }
+        }
+        if hipfire_runtime::mesh_family::take_lane_transfer_fault(LaneTransferFault::Park) {
+            if let Some(session) = self.session.as_mut() {
+                session.drop_lane_mark(tag);
+            }
+            return Err(LaneTransferError::Transferred(
+                "injected failure after lane park swap".to_string(),
+            ));
+        }
+        if let Err(error) = self.reset(gpu) {
+            if let Some(session) = self.session.as_mut() {
+                session.drop_lane_mark(tag);
+            }
+            return Err(LaneTransferError::Transferred(format!(
+                "lane promotion reset: {error}"
+            )));
+        }
+        if remaining > 0 {
+            self.lane_executor()
+                .map_err(|error| lane_error(true, error))?
+                .map_ahead_decode(gpu, &epoch, remaining);
+        }
+        Ok(())
+    }
+
+    /// [`MeshLanes::step_windows`] with emitter-forced advances
+    /// ([`crate::lane_exec::Qwen4LaneExecutor::draft_step_forced`]).
+    fn windows(
+        &mut self,
+        gpu: &mut Gpu,
+        rows: &[(u64, usize)],
+        forced: &[(RequestEpoch, Vec<u32>)],
+    ) -> Result<Vec<LaneWindow>> {
+        let requests: Vec<RequestEpoch> = rows.iter().map(|&(tag, _)| lane_epoch(tag)).collect();
+        let budgets: Vec<(RequestEpoch, usize)> = rows
+            .iter()
+            .map(|&(tag, drafts)| (lane_epoch(tag), drafts))
+            .collect();
+        let drafted = self
+            .lane_executor()
+            .map_err(text)?
+            .draft_step_forced(gpu, &budgets, forced)?;
+        Ok(self.verify_drafted(gpu, &requests, &drafted, None)?.0)
+    }
+
+    /// The lane step of the drafted windows of `requests`: one verify over
+    /// every lane commits each lane's greedy accept. With `features`, the
+    /// step's DFlash2 feature rows are appended to it (plan row order) and
+    /// each request's first plan row is returned with its window.
+    fn verify_drafted(
+        &mut self,
+        gpu: &mut Gpu,
+        requests: &[RequestEpoch],
+        drafted: &[crate::lane_exec::LaneDraft],
+        features: Option<&mut Vec<f32>>,
+    ) -> Result<(Vec<LaneWindow>, Vec<usize>)> {
+        let store = self.lanes().ok_or("Qwen4 lanes are not staged")?;
+        let mut slotted = Vec::with_capacity(requests.len());
+        for epoch in requests {
+            let slot = store
+                .slot_of(epoch)
+                .ok_or_else(|| format!("engine lane {} is not admitted", epoch.request_tag))?;
+            let window = drafted
+                .iter()
+                .find(|window| window.epoch == *epoch)
+                .ok_or("the draft step omitted a lane")?;
+            if matches!(window.route, crate::lane_exec::LaneRoute::Batched { .. })
+                && window.drafts.is_empty()
+            {
+                return Err("a batched lane window drafted no tokens".into());
+            }
+            slotted.push((slot, *epoch, window.drafts.as_slice()));
+        }
+        slotted.sort_unstable_by_key(|&(slot, ..)| slot);
+        let mut plan = BatchStepPlan::default();
+        plan.batch.m_per_slot = vec![0; store.max_lanes()];
+        for &(slot, epoch, drafts) in &slotted {
+            let lane = store
+                .lane(&epoch)
+                .ok_or_else(|| format!("engine lane {} disappeared", epoch.request_tag))?;
+            let seed = store
+                .root_seed(&epoch)
+                .or(lane.host.pending_seed)
+                .ok_or("a decoding lane has no pending seed")?;
+            let begin = plan.batch.tokens.len();
+            let len = 1 + drafts.len();
+            plan.batch.tokens.push(seed);
+            plan.batch.tokens.extend_from_slice(drafts);
+            for j in 0..len {
+                plan.batch
+                    .positions
+                    .push(i32::try_from(lane.state.position + j).map_err(text)?);
+                plan.batch.row_slot.push(i32::try_from(slot).map_err(text)?);
+            }
+            plan.batch.m_per_slot[slot] = len;
+            plan.requests.push(RequestRows {
+                epoch,
+                rows: RowRange { begin, len },
+                kind: if drafts.is_empty() {
+                    RequestStepKind::Ar
+                } else {
+                    RequestStepKind::Verify {
+                        draft_len: drafts.len(),
+                    }
+                },
+            });
+            plan.decode_rows += len;
+        }
+        let stepped = {
+            let mut executor = self.lane_executor().map_err(text)?;
+            let out = executor
+                .provision_step(gpu, &plan)
+                .and_then(|()| executor.forward_step(gpu, &plan));
+            if out.is_err() {
+                executor.abort_step(&plan);
+            }
+            out?
+        };
+        // The step's feature rows are read before the commit's rollback.
+        if let Some(features) = features {
+            if let Err(error) = self.read_dflash_capture(gpu, plan.decode_rows, features) {
+                if let Ok(mut executor) = self.lane_executor() {
+                    executor.abort_step(&plan);
+                }
+                return Err(format!("DFlash2 lane features: {error}"));
+            }
+        }
+        let advances = {
+            let mut executor = self.lane_executor().map_err(text)?;
+            let out = executor.commit_step(gpu, &plan, stepped);
+            if out.is_err() {
+                executor.abort_step(&plan);
+            }
+            out?
+        };
+        requests
+            .iter()
+            .map(|epoch| {
+                let begin = plan
+                    .requests
+                    .iter()
+                    .find(|r| r.epoch == *epoch)
+                    .map_or(0, |r| r.rows.begin);
+                advances
+                    .iter()
+                    .find(|advance| advance.epoch == *epoch && !advance.committed_ids.is_empty())
+                    .map(|advance| {
+                        (
+                            LaneWindow {
+                                committed: advance.committed_ids.clone(),
+                                ar: advance.verified_rows <= 1,
+                                accepted: advance.accepted_drafts,
+                            },
+                            begin,
+                        )
+                    })
+                    .ok_or_else(|| format!("lane {} committed nothing", epoch.request_tag))
+            })
+            .collect::<Result<Vec<_>>>()
+            .map(|windows| windows.into_iter().unzip())
+    }
+
+    /// Whether the engine lanes run DFlash2 windows: an external-verify store
+    /// ([`Self::stage_lanes_external`]) under an armed DFlash2 drafter.
+    pub(super) fn dflash_windows(&self) -> bool {
+        self.dflash.is_some() && self.lanes().is_some_and(|store| store.external_rows() > 1)
+    }
+
+    /// DFlash2 contexts of lanes released elsewhere (a poisoned step) become
+    /// spares.
+    fn settle_dflash_lanes(&mut self) {
+        let mut i = 0;
+        while i < self.dflash_lanes.len() {
+            let tag = self.dflash_lanes[i].0;
+            if self
+                .lanes()
+                .and_then(|store| store.lane(&lane_epoch(tag)))
+                .is_none()
+            {
+                let (_, lane) = self.dflash_lanes.swap_remove(i);
+                self.dflash_spare.push(lane);
+            } else {
+                i += 1;
+            }
+        }
+    }
+
+    /// One epoch of DFlash2 windows: every `(tag, drafts)` lane drafts at
+    /// most `drafts` on its own context (one draft forward each), then one
+    /// lane step verifies every lane's drafts and each lane's context takes
+    /// the feature rows of the rows its lane kept.
+    fn dflash_step(&mut self, gpu: &mut Gpu, rows: &[(u64, usize)]) -> Result<Vec<LaneWindow>> {
+        let max_drafts = self
+            .lanes()
+            .map_or(0, |store| store.external_rows())
+            .saturating_sub(1);
+        let model_eos = self.config.eos_token_id;
+        let eos = self
+            .lanes()
+            .map_or(model_eos, |store| store.lane_eos(model_eos));
+        let mut requests = Vec::with_capacity(rows.len());
+        let mut external = Vec::with_capacity(rows.len());
+        let mut starts = Vec::with_capacity(rows.len());
+        for &(tag, cap) in rows {
+            let epoch = lane_epoch(tag);
+            let (position, seed) = {
+                let store = self.lanes().ok_or("Qwen4 lanes are not staged")?;
+                let lane = store
+                    .lane(&epoch)
+                    .ok_or_else(|| format!("engine lane {tag} is not admitted"))?;
+                let seed = store
+                    .root_seed(&epoch)
+                    .or(lane.host.pending_seed)
+                    .ok_or("a decoding lane has no pending seed")?;
+                (lane.state.position, seed)
+            };
+            let at = self
+                .dflash_lanes
+                .iter()
+                .position(|(t, _)| *t == tag)
+                .ok_or_else(|| format!("engine lane {tag} has no DFlash2 context"))?;
+            let (_, mut lane) = self.dflash_lanes.swap_remove(at);
+            let drafts = lane.draft(gpu, self, position, seed, cap.min(max_drafts));
+            self.dflash_lanes.push((tag, lane));
+            let mut drafts = drafts?;
+            // A window ends before a drafted end of turn: the singleton
+            // replays a stop inside its window as a forward of the rows
+            // before it, which is exactly this window's verify.
+            if let Some(stop) = drafts.iter().position(|&t| t == eos) {
+                drafts.truncate(stop);
+            }
+            let mut block = Vec::with_capacity(1 + drafts.len());
+            block.push(seed);
+            block.extend_from_slice(&drafts);
+            requests.push(epoch);
+            external.push((epoch, drafts));
+            starts.push((position, block));
+        }
+        let drafted = self
+            .lane_executor()
+            .map_err(text)?
+            .draft_step_external(gpu, &external)?;
+        let mut features = Vec::new();
+        let (windows, begins) =
+            self.verify_drafted(gpu, &requests, &drafted, Some(&mut features))?;
+        let width = self.dflash_row_width();
+        for ((&(tag, _), (position, block)), begin) in rows.iter().zip(&starts).zip(begins) {
+            // The rows the lane kept: its accepted drafts and its seed (an
+            // accepted end-of-turn draft keeps no bonus row).
+            let kept = self
+                .lanes()
+                .and_then(|store| store.lane(&lane_epoch(tag)))
+                .map(|lane| lane.state.position)
+                .and_then(|end| end.checked_sub(*position))
+                .filter(|&kept| (1..=block.len()).contains(&kept))
+                .ok_or_else(|| format!("engine lane {tag} kept no rows of its window"))?;
+            let lane = self
+                .dflash_lanes
+                .iter_mut()
+                .find(|(t, _)| *t == tag)
+                .map(|(_, lane)| lane)
+                .ok_or_else(|| format!("engine lane {tag} has no DFlash2 context"))?;
+            lane.commit(&features[begin * width..], &block[..kept])?;
+        }
+        Ok(windows)
     }
 }
 
@@ -182,5 +541,549 @@ impl MeshFamily for Qwen4Bundle {
             }));
             run(&mut bindings)
         })
+    }
+
+    /// The staged lanes of a Single load: AR lanes, or MTP lanes that run
+    /// speculative windows ([`MeshLanes::step_windows`]).
+    fn mesh_lanes(&mut self) -> Option<&mut dyn MeshLanes> {
+        self.lanes()?;
+        (self.lane_topology() == "single").then_some(self as &mut dyn MeshLanes)
+    }
+}
+
+/// The lane of an engine request: its tag, admitted once.
+fn lane_epoch(tag: u64) -> RequestEpoch {
+    RequestEpoch {
+        request_tag: tag,
+        owner_generation: 1,
+    }
+}
+
+/// Qwen4's multi-request decode epoch: the fn-lanes executor's mixed-row step,
+/// AR rows on an AR store, native-MTP windows on an MTP store. A request
+/// enters through promotion (the resident state, and on an MTP store the
+/// drafter's state, swaps into the lane), the legacy promotion path.
+impl MeshLanes for Qwen4Bundle {
+    fn lane_capacity(&self) -> usize {
+        self.lanes().map_or(0, |store| store.max_lanes())
+    }
+
+    fn lane_rows(&self) -> usize {
+        self.lanes().map_or(0, |store| store.row_budget())
+    }
+
+    fn free_lanes(&self) -> usize {
+        self.lanes()
+            .map_or(0, |store| store.max_lanes() - store.epochs().len())
+    }
+
+    fn park(
+        &mut self,
+        gpus: &mut Gpus,
+        tag: u64,
+        prompt: &[u32],
+        ran: &[u32],
+        seed: u32,
+        remaining: usize,
+    ) -> std::result::Result<(), LaneTransferError> {
+        // The lane's committed picks end with its pending seed.
+        let mut generated = ran.to_vec();
+        generated.push(seed);
+        self.promote(device(gpus)?, tag, prompt, generated, remaining, None, None)
+    }
+
+    fn windows(&self) -> bool {
+        self.lanes().is_some_and(|store| store.spec().is_some()) || self.dflash_windows()
+    }
+
+    fn ar_lanes(&self) -> bool {
+        self.lanes().is_some_and(|store| store.spec().is_none())
+    }
+    fn can_park_record(
+        &self,
+        position: usize,
+        drafter: Option<&mut (dyn hipfire_runtime::spec::Speculator + 'static)>,
+    ) -> bool {
+        if self.state.position != position {
+            return false;
+        }
+        let native_mtp = self.lanes().is_some_and(|store| store.spec().is_some());
+        match drafter {
+            None => !native_mtp,
+            Some(drafter) if self.dflash_windows() => drafter
+                .drafter_any_mut()
+                .and_then(|any| any.downcast_mut::<Dflash2Speculator>())
+                .is_some_and(|drafter| drafter.can_park_lane(position)),
+            Some(_) => native_mtp,
+        }
+    }
+
+    fn park_window(
+        &mut self,
+        gpus: &mut Gpus,
+        tag: u64,
+        prompt: &[u32],
+        emitted: &[u32],
+        drafter: &mut dyn hipfire_runtime::spec::Speculator,
+        remaining: usize,
+    ) -> std::result::Result<(), LaneTransferError> {
+        let gpu = device(gpus)?;
+        if self.dflash_windows() {
+            // The request's draft context moves into the lane; its trunk
+            // state promotes like an AR lane's.
+            let drafter = drafter
+                .drafter_any_mut()
+                .and_then(|any| any.downcast_mut::<Dflash2Speculator>())
+                .ok_or("a DFlash2 lane takes the DFlash2 drafter")?;
+            self.settle_dflash_lanes();
+            let position = (prompt.len() + emitted.len())
+                .checked_sub(1)
+                .ok_or("park: no pending seed")?;
+            let lane = drafter.take_lane(gpu, position, self.dflash_spare.pop())?;
+            let promoted = self.promote(gpu, tag, prompt, emitted.to_vec(), remaining, None, None);
+            match &promoted {
+                Ok(()) => self.dflash_lanes.push((tag, lane)),
+                Err(LaneTransferError::Refused(_)) => {
+                    self.dflash_spare.push(drafter.adopt_lane(lane));
+                }
+                Err(LaneTransferError::Transferred(_)) => self.dflash_lanes.push((tag, lane)),
+            }
+            return promoted;
+        }
+        let drafter = drafter
+            .drafter_any_mut()
+            .and_then(|any| any.downcast_mut::<crate::mtp_spec::Qwen4MtpDrafter>())
+            .ok_or("an MTP lane takes a native Qwen4 MTP drafter")?;
+        // A lane that owes head rows starts with its head at the target.
+        if self.lanes().is_some_and(|store| store.head_lag_rows() > 0) {
+            drafter
+                .catch_up_head_for_promotion(gpu, self)
+                .map_err(|error| lane_error(true, error))?;
+        }
+        let sampling = drafter.naive_lane_sampling()?;
+        let parts = drafter.promotion_parts()?;
+        self.promote(
+            gpu,
+            tag,
+            prompt,
+            emitted.to_vec(),
+            remaining,
+            Some(parts),
+            sampling,
+        )
+    }
+
+    fn sampled_windows(&self) -> bool {
+        self.windows()
+            && !self.dflash_windows()
+            && self.lanes().is_some_and(|store| store.promotes_sampled())
+    }
+
+    /// The legacy fn-lanes window ([`crate::lane_exec::Qwen4LaneExecutor`]):
+    /// the root routes and drafts every lane, then one verify step over all
+    /// of them commits each lane's greedy accept. DFlash2 lanes draft on
+    /// their own contexts first ([`Self::dflash_step`]).
+    fn step_windows(&mut self, gpus: &mut Gpus, rows: &[(u64, usize)]) -> Result<Vec<LaneWindow>> {
+        if self.dflash_windows() {
+            return self.dflash_step(device(gpus)?, rows);
+        }
+        self.windows(device(gpus)?, rows, &[])
+    }
+
+    /// The reverse of the promotion's swap: the lane's request states (on an
+    /// MTP lane also its head, draft policy and pending hidden, into the
+    /// drafter) move into the resident slot, and the session keeps them as
+    /// its live state.
+    fn unpark(
+        &mut self,
+        gpus: &mut Gpus,
+        tag: u64,
+        tokens: &[u32],
+        mut drafter: Option<&mut dyn hipfire_runtime::spec::Speculator>,
+    ) -> std::result::Result<(), LaneTransferError> {
+        let gpu = device(gpus)?;
+        let epoch = lane_epoch(tag);
+        let session = self
+            .session
+            .as_ref()
+            .ok_or("no session cache: a lane record cannot continue live")?;
+        // A window lane stops with its last pick unrun, which the singleton's
+        // terminal flush runs: a forced one-row window runs it here, so the
+        // record continues at the same row a resident turn would.
+        let (head, owed, at, seed) = {
+            let store = self.lanes().ok_or("Qwen4 lanes are not staged")?;
+            let lane = store
+                .lane(&epoch)
+                .ok_or_else(|| format!("lane record {tag} disappeared"))?;
+            (
+                lane.spec.as_ref().map(|spec| spec.head.position()),
+                lane.spec
+                    .as_ref()
+                    .and_then(|spec| spec.lag.as_ref())
+                    .map_or(0, crate::mesh_rank_copy::HeadLagStore::owed),
+                lane.state.position,
+                store.root_seed(&epoch).or(lane.host.pending_seed),
+            )
+        };
+        let dflash = self.dflash_lanes.iter().any(|(t, _)| *t == tag);
+        // A native MTP record needs its drafter even when rewinding; refuse
+        // before a forced row, owed flush, or swap can mutate the record.
+        let mtp_drafter = if head.is_some() {
+            Some(
+                drafter
+                    .as_deref_mut()
+                    .and_then(|d| d.drafter_any_mut())
+                    .and_then(|any| any.downcast_mut::<crate::mtp_spec::Qwen4MtpDrafter>())
+                    .ok_or("an MTP lane record continues with a native Qwen4 MTP drafter")?,
+            )
+        } else {
+            None
+        };
+
+        // A DFlash2 record's unrun pick runs on the resident state after the
+        // swap, through the drafter's forced advance: the singleton's terminal
+        // flush, row for row (a lane row is not that forward).
+        let mut flush = None;
+        let mut owners_may_be_mutated = false;
+        // A cancelled lane past its tokens rewinds to its mark of them (the
+        // mark restores the head too: nothing of the lane's head is kept).
+        let rewind = session.lane_rewinds(tag, at, tokens)?;
+        if !rewind {
+            // A retired lane's head lags by exactly its owed rows; a lane
+            // without owed-row storage cannot catch up and is refused before
+            // the forced row, which it could not use.
+            if head.is_some_and(|head| head + owed != at) {
+                return Err(format!(
+                    "lane record {tag}: the MTP head is at {head:?} with {owed} owed rows, the trunk at {at}"
+                )
+                .into());
+            }
+            // The forced row appends the owed rows first.
+            if let Some(seed) = unrun_seed(head.is_some() || dflash, at, seed, tokens) {
+                if dflash {
+                    flush = Some(seed);
+                } else {
+                    owners_may_be_mutated = true;
+                    self.windows(gpu, &[(tag, 0)], &[(epoch, vec![seed])])
+                        .map_err(|error| lane_error(true, error))?;
+                }
+            }
+            // A record that ran no forced row catches its head up here.
+            self.with_lanes(|store, bundle| {
+                let lane = store
+                    .lane_mut(&epoch)
+                    .ok_or_else(|| format!("lane record {tag} disappeared"))?;
+                if lane.spec.is_some() {
+                    owners_may_be_mutated = true;
+                    crate::mesh_rank_copy::flush_owed_head_rows(bundle, gpu, lane)?;
+                }
+                Ok::<(), String>(())
+            })
+            .map_err(|error| lane_error(owners_may_be_mutated, error))?;
+        }
+        let lane = self
+            .lanes()
+            .and_then(|store| store.lane(&epoch))
+            .ok_or_else(|| {
+                lane_error(
+                    owners_may_be_mutated,
+                    format!("lane record {tag} disappeared"),
+                )
+            })?;
+        let position = lane.state.position;
+        let mtp = match &lane.spec {
+            None => false,
+            // The mark restores the head with the trunk.
+            Some(_) if rewind => true,
+            Some(spec) => {
+                if spec.head.position() != position {
+                    return Err(lane_error(
+                        owners_may_be_mutated,
+                        format!(
+                            "lane record {tag}: the MTP head is at {}, the trunk at {position}",
+                            spec.head.position()
+                        ),
+                    ));
+                }
+                let drafter = mtp_drafter.ok_or_else(|| {
+                    lane_error(owners_may_be_mutated, "the lane's MTP state changed")
+                })?;
+                owners_may_be_mutated = true;
+                drafter
+                    .adopt_pending_hidden(gpu, &spec.pending_hidden)
+                    .map_err(|error| lane_error(true, error))?;
+                true
+            }
+        };
+        // A DFlash2 lane record's draft context goes back to the drafter that
+        // continues it (cut to a cancelled lane's rewind); an AR request
+        // continues without it.
+        if let Some(at) = self.dflash_lanes.iter().position(|(t, _)| *t == tag) {
+            let (_, mut context) = self.dflash_lanes.swap_remove(at);
+            let speculator = drafter
+                .as_deref_mut()
+                .and_then(|d| d.drafter_any_mut())
+                .and_then(|any| any.downcast_mut::<Dflash2Speculator>());
+            match speculator {
+                Some(speculator) if context.truncate(position.min(tokens.len())) => {
+                    owners_may_be_mutated = true;
+                    self.dflash_spare.push(speculator.adopt_lane(context));
+                }
+                Some(_) => {
+                    self.dflash_spare.push(context);
+                    return Err(lane_error(
+                        owners_may_be_mutated,
+                        format!(
+                            "lane record {tag}: its DFlash2 context does not hold position {position}"
+                        ),
+                    ));
+                }
+                None => self.dflash_spare.push(context),
+            }
+        }
+        // As the promotion: the resident request moves sealed.
+        owners_may_be_mutated = true;
+        self.seal_gdn_streams(gpu)
+            .map_err(|error| lane_error(true, error))?;
+        self.with_lanes(|store, bundle| {
+            let lane = store
+                .lane_mut(&epoch)
+                .ok_or_else(|| format!("lane record {tag} disappeared"))?;
+            bundle.state.clamp_f16_valid();
+            lane.state.clamp_f16_valid();
+            bundle.state.swap_requests(&mut lane.state);
+            owners_may_be_mutated = true;
+            if let (Some(spec), Some(mtp)) = (lane.spec.as_mut(), bundle.mtp.as_mut()) {
+                std::mem::swap(&mut mtp.state, &mut spec.head);
+                mtp.draft.set_request_state(spec.draft);
+            }
+            store.release(&epoch)
+        })
+        .map_err(|error| lane_error(owners_may_be_mutated, error))?;
+        if hipfire_runtime::mesh_family::take_lane_transfer_fault(LaneTransferFault::Unpark) {
+            return Err(LaneTransferError::Transferred(
+                "injected failure after lane unpark swap".to_string(),
+            ));
+        }
+        // The kept state continues: request-local PLE work of an earlier
+        // request must not publish into it (`session_begin`'s live rule).
+        self.invalidate_ple_epoch()
+            .map_err(|error| lane_error(true, error))?;
+        let position = match flush {
+            Some(seed) => {
+                let speculator = drafter
+                    .as_deref_mut()
+                    .and_then(|d| d.drafter_any_mut())
+                    .and_then(|any| any.downcast_mut::<Dflash2Speculator>());
+                match speculator {
+                    Some(speculator) => {
+                        hipfire_runtime::spec::Speculator::on_forced_advance(
+                            speculator,
+                            gpu,
+                            self,
+                            &[seed],
+                            position,
+                            &|| false,
+                        )
+                        .map_err(|error| lane_error(true, error))?;
+                    }
+                    None => {
+                        let advanced = hipfire_runtime::spec::SpecTarget::spec_advance(
+                            self,
+                            gpu,
+                            &[seed],
+                            position,
+                            false,
+                            &|| false,
+                            None,
+                        )
+                        .map_err(|error| lane_error(true, error))?;
+                        if matches!(advanced, hipfire_runtime::spec::SpecAdvance::Aborted) {
+                            return Err(LaneTransferError::Transferred(format!(
+                                "lane record {tag}: the flush aborted"
+                            )));
+                        }
+                    }
+                }
+                position + 1
+            }
+            None => position,
+        };
+        let route = if mtp {
+            SessionRoute::Mtp
+        } else {
+            SessionRoute::Ar
+        };
+        let mut session = self
+            .session
+            .take()
+            .ok_or_else(|| lane_error(true, "a lane record without a session"))?;
+        let continued = session.continue_lane(gpu, self, tag, tokens, position, route, rewind);
+        self.session = Some(session);
+        continued.map_err(|error| lane_error(true, error))
+    }
+
+    fn step_lanes(&mut self, gpus: &mut Gpus, rows: &[(u64, u32, bool)]) -> Result<Vec<DecodeOut>> {
+        let gpu = device(gpus)?;
+        let store = self.lanes().ok_or("Qwen4 lanes are not staged")?;
+        if store.spec().is_some() {
+            return Err("MTP lanes step in windows".into());
+        }
+        // The executor takes a plan's requests in stable slot order.
+        let mut slotted = Vec::with_capacity(rows.len());
+        for &(tag, token, _) in rows {
+            let epoch = lane_epoch(tag);
+            let slot = store
+                .slot_of(&epoch)
+                .ok_or_else(|| format!("engine lane {tag} is not admitted"))?;
+            slotted.push((slot, epoch, token));
+        }
+        slotted.sort_unstable_by_key(|&(slot, ..)| slot);
+        let mut plan = BatchStepPlan::default();
+        plan.batch.m_per_slot = vec![0; store.max_lanes()];
+        let mut forced = Vec::new();
+        for (begin, &(slot, epoch, token)) in slotted.iter().enumerate() {
+            let lane = store
+                .lane(&epoch)
+                .ok_or_else(|| format!("engine lane {} disappeared", epoch.request_tag))?;
+            // A token other than the lane's last pick (a forced template
+            // token, or the request's own sampled draw) becomes its pending
+            // seed first.
+            if store.root_seed(&epoch).or(lane.host.pending_seed) != Some(token) {
+                forced.push((epoch, token));
+            }
+            let position = i32::try_from(lane.state.position).map_err(text)?;
+            plan.batch.tokens.push(token);
+            plan.batch.positions.push(position);
+            plan.batch.row_slot.push(i32::try_from(slot).map_err(text)?);
+            plan.batch.m_per_slot[slot] = 1;
+            plan.requests.push(RequestRows {
+                epoch,
+                rows: RowRange { begin, len: 1 },
+                kind: RequestStepKind::Ar,
+            });
+        }
+        plan.decode_rows = rows.len();
+        for (epoch, token) in forced {
+            self.force_lane_seed(&epoch, token).map_err(text)?;
+        }
+        let stepped = {
+            let mut executor = self.lane_executor().map_err(text)?;
+            let out = executor
+                .provision_step(gpu, &plan)
+                .and_then(|()| executor.forward_step(gpu, &plan));
+            if out.is_err() {
+                executor.abort_step(&plan);
+            }
+            out?
+        };
+        // A sampling request's row is read before the commit (the step's
+        // logits are valid until the next forward): decode row `r` of the
+        // plan is logits row `r`.
+        let vocab = self.config.vocab_size;
+        let mut rows_out = Vec::with_capacity(rows.len());
+        for &(tag, _, logits) in rows {
+            if !logits {
+                rows_out.push(None);
+                continue;
+            }
+            let row = plan
+                .requests
+                .iter()
+                .position(|request| request.epoch == lane_epoch(tag))
+                .ok_or_else(|| format!("lane {tag} is not in its step"))?;
+            let read = self
+                .lanes()
+                .and_then(|store| store.logits())
+                .ok_or_else(|| "the lane store has no step logits".to_string())
+                .and_then(|all| {
+                    let view = all.sub_offset(row * vocab, vocab);
+                    let mut bytes = vec![0u8; vocab * 4];
+                    gpu.dtoh_stream_ordered(&mut bytes, &view.buf)
+                        .map_err(text)?;
+                    gpu.take_device_wait_error().map_err(text)?;
+                    Ok(bytes
+                        .chunks_exact(4)
+                        .map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+                        .collect::<Vec<f32>>())
+                });
+            match read {
+                Ok(row) => rows_out.push(Some(row)),
+                Err(error) => {
+                    if let Ok(mut executor) = self.lane_executor() {
+                        executor.abort_step(&plan);
+                    }
+                    return Err(format!("lane {tag} logits: {error}"));
+                }
+            }
+        }
+        let advances = {
+            let mut executor = self.lane_executor().map_err(text)?;
+            let advances = executor.commit_step(gpu, &plan, stepped);
+            if advances.is_err() {
+                executor.abort_step(&plan);
+            }
+            advances?
+        };
+        rows.iter()
+            .zip(rows_out)
+            .map(|(&(tag, _, _), row)| match row {
+                Some(row) => Ok(DecodeOut::Logits(row)),
+                None => advances
+                    .iter()
+                    .find(|advance| advance.epoch == lane_epoch(tag))
+                    .and_then(|advance| advance.committed_ids.last().copied())
+                    .map(DecodeOut::Top1)
+                    .ok_or_else(|| format!("lane {tag} committed no pick")),
+            })
+            .collect()
+    }
+
+    fn free_lane(&mut self, tag: u64) {
+        if let Some(session) = self.session.as_mut() {
+            session.drop_lane_mark(tag);
+        }
+        if let Err(error) = self.release_lane(&lane_epoch(tag)) {
+            eprintln!("[engine] lane {tag} release: {error}");
+        }
+        if let Some(at) = self.dflash_lanes.iter().position(|(t, _)| *t == tag) {
+            let (_, context) = self.dflash_lanes.swap_remove(at);
+            self.dflash_spare.push(context);
+        }
+    }
+
+    fn rewind_point(&self, tag: u64) -> Option<usize> {
+        self.session.as_ref()?.lane_mark(tag)
+    }
+
+    fn mark_for(&self, ran: &[u32]) -> Option<usize> {
+        self.session.as_ref()?.mark_len(ran)
+    }
+}
+
+/// The unrun last pick of a window lane record at `at` (its pending `seed`)
+/// that holds `tokens`: `Some` only when exactly that one pick is left. An
+/// AR lane, or a lane at or past its tokens, has none.
+fn unrun_seed(window: bool, at: usize, seed: Option<u32>, tokens: &[u32]) -> Option<u32> {
+    let last = *tokens.get(at)?;
+    (window && at + 1 == tokens.len() && seed == Some(last)).then_some(last)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::unrun_seed;
+
+    #[test]
+    fn only_a_window_lane_one_pick_short_runs_its_seed() {
+        let tokens = [1, 2, 3];
+        assert_eq!(unrun_seed(true, 2, Some(3), &tokens), Some(3));
+        // At or past its tokens (HIPF-591 B1: indexed out of bounds).
+        assert_eq!(unrun_seed(true, 3, Some(3), &tokens), None);
+        assert_eq!(unrun_seed(true, 4, Some(3), &tokens), None);
+        assert_eq!(unrun_seed(false, 3, Some(3), &tokens), None);
+        // AR lane, another seed, or more than one pick short.
+        assert_eq!(unrun_seed(false, 2, Some(3), &tokens), None);
+        assert_eq!(unrun_seed(true, 2, Some(9), &tokens), None);
+        assert_eq!(unrun_seed(true, 1, Some(2), &tokens), None);
     }
 }

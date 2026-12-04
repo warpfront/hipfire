@@ -1187,6 +1187,11 @@ pub trait Speculator {
     /// uses it for capacity checks and the decode-loop overflow guard.
     fn block_size(&self) -> usize;
 
+    /// Proposal margin for an incoming request, before it owns the drafter.
+    fn request_block_size(&self, _cfg: &SpecRequestConfig) -> usize {
+        self.block_size()
+    }
+
     /// The target's usable context capacity (for the loop overflow guard).
     fn ctx_capacity(&self) -> usize;
 
@@ -1817,6 +1822,11 @@ pub trait MtpDrafter {
         self.k()
     }
 
+    /// Proposal margin for admission, independent of the preceding request.
+    fn request_proposal_capacity(&self, _cfg: &SpecRequestConfig) -> usize {
+        self.proposal_capacity()
+    }
+
     /// Target context capacity (for the loop overflow guard).
     fn ctx_capacity(&self) -> usize;
 
@@ -2090,6 +2100,10 @@ impl<A: MtpDrafter + 'static> Speculator for MtpSpeculator<A> {
         // Context admission must track the live proposal ceiling (ngram n_max
         // when armed), not the structural MTP head width alone.
         self.arch.proposal_capacity()
+    }
+
+    fn request_block_size(&self, cfg: &SpecRequestConfig) -> usize {
+        self.arch.request_proposal_capacity(cfg)
     }
     fn ctx_capacity(&self) -> usize {
         self.arch.ctx_capacity()

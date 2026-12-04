@@ -65,7 +65,8 @@ impl Drop for BatchTerminalCleanup {
 }
 
 /// Emit one correlated terminal error for a request that was already
-/// announced on the batch plane, then retire only that admission generation.
+/// announced on the batch plane. Retire only that admission generation
+/// before the first byte, so the reader accepts a same-key retry at once.
 pub(crate) fn emit_batch_admission_error(
     stdout: &mut impl Write,
     id: &str,
@@ -76,13 +77,53 @@ pub(crate) fn emit_batch_admission_error(
     retryable: bool,
     rolled_back: bool,
 ) {
-    {
-        let _scope = BatchAttemptScope::enter_for_generation(id, attempt_id, admission);
-        emit_active_attempt_error(stdout, Some(id), message, class, retryable, rolled_back);
-        let _ = stdout.flush();
-    }
-    batch_clear_terminal_at_generation(id, attempt_id, admission);
+    let _scope = BatchAttemptScope::enter_for_generation(id, attempt_id, admission);
+    publish_terminal(
+        stdout,
+        || batch_clear_terminal_at_generation(id, attempt_id, admission),
+        |mut out| {
+            emit_active_attempt_error(&mut out, Some(id), message, class, retryable, rolled_back);
+            let _ = out.flush();
+        },
+    );
 }
+
+/// The route emitter claims and stages the terminal before its first write.
+/// Retire the admission at that boundary so the reader can accept a retry.
+pub fn publish_terminal(
+    stdout: &mut dyn Write,
+    retire: impl FnOnce() -> bool,
+    emit: impl FnOnce(&mut dyn Write),
+) {
+    struct TerminalOutput<'a, F> {
+        stdout: &'a mut dyn Write,
+        retire: Option<F>,
+    }
+
+    impl<F: FnOnce() -> bool> Write for TerminalOutput<'_, F> {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            if self.retire.take().is_some_and(|retire| !retire()) {
+                return Err(std::io::Error::other("terminal owner changed"));
+            }
+            self.stdout.write(bytes)
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            self.stdout.flush()
+        }
+    }
+
+    let mut output = TerminalOutput {
+        stdout,
+        retire: Some(retire),
+    };
+    emit(&mut output);
+    // Keep generation-checked cleanup even if the emitter rejects the claim.
+    if let Some(retire) = output.retire {
+        retire();
+    }
+}
+
 /// Retire one lane whose GPU reset failed before the lane is freed for reuse.
 /// Emits a visible fail-closed error (`rolled_back=false`, never retried)
 /// through the landed AttemptKey claim, then frees the scheduler lane for
@@ -285,60 +326,7 @@ pub fn is_batch_request_eligible(
     let caps = hipfire_loader::carrier_for(m.arch_id)
         .map(|c| c.caps())
         .unwrap_or_default();
-    // For route check we need temp etc to compute GenerationRoute; use resolved sampling temp
-    let sampling = resolve_batch_sampling(msg, m);
-    let user_explicit = [
-        "top_p",
-        "top_k",
-        "min_p",
-        "repeat_penalty",
-        "presence_penalty",
-        "frequency_penalty",
-    ]
-    .iter()
-    .any(|k| msg.get(*k).is_some());
-    let ngram_can_sample = m
-        .speculator
-        .as_ref()
-        .map(|s| !s.requires_greedy())
-        .unwrap_or(false);
-    let supports_temp_verify = m
-        .speculator
-        .as_ref()
-        .is_some_and(|s| s.supports_temp_verify());
-    let supports_chain_nucleus_verify = m
-        .speculator
-        .as_ref()
-        .is_some_and(|s| s.supports_chain_nucleus_verify());
-    let route_inputs = GenerationRouteInputs {
-        arch_id: m.arch_id,
-        ep: m.ep.is_some(),
-        dense_tp: matches!(
-            m.ep.as_ref().map(|e| &e.inner),
-            Some(hipfire_loader::EpArch::Qwen35DenseTp { .. })
-        ),
-        pp: m.pp,
-        has_speculator: has_spec,
-        speculator_is_mtp: m.speculator.as_ref().is_some_and(|s| s.name() == "mtp"),
-        speculator_is_dflash2: m.speculator.as_ref().is_some_and(|s| s.name() == "dflash2"),
-        speculator_supports_penalties: m
-            .speculator
-            .as_ref()
-            .is_some_and(|s| s.supports_penalties()),
-        deepseek4_spec_requested: false,
-        ngram_can_sample,
-        temp: sampling.temp,
-        user_explicit_sampling: user_explicit,
-        min_p: sampling.min_p,
-        nonneutral_penalties: sampling.repeat_penalty != 1.0
-            || sampling.presence_penalty != 0.0
-            || sampling.frequency_penalty != 0.0,
-        force_ar_chat: false,
-        supports_temp_verify,
-        supports_chain_nucleus_verify,
-        kv_adaptive: has_adaptive,
-    };
-    let route = select_generation_route(&route_inputs);
+    let route = batch_generation_route(msg, m, m.speculator.as_deref());
     if caps.supports_continuous_batch {
         // Qwen4 continuous batching is the fn-lanes route only; the fixed
         // Qwen35 lanes must never take a Qwen4Bundle.
@@ -401,6 +389,68 @@ pub fn is_batch_request_eligible(
     true
 }
 
+/// The generation route a batched request would take as a singleton
+/// ([`select_generation_route`] over [`batch_route_inputs`]).
+pub(crate) fn batch_generation_route(
+    msg: &serde_json::Value,
+    m: &LoadedModel,
+    drafter: Option<&dyn hipfire_runtime::spec::Speculator>,
+) -> GenerationRoute {
+    select_generation_route(&batch_route_inputs(msg, m, drafter))
+}
+
+/// The route inputs of a batched request (its resolved sampling) with
+/// `drafter` as the load's speculator (passed explicitly: a speculative
+/// request on the engine holds the load's drafter while it runs).
+pub(crate) fn batch_route_inputs(
+    msg: &serde_json::Value,
+    m: &LoadedModel,
+    drafter: Option<&dyn hipfire_runtime::spec::Speculator>,
+) -> GenerationRouteInputs {
+    let sampling = resolve_batch_sampling(msg, m);
+    let user_explicit = [
+        "top_p",
+        "top_k",
+        "min_p",
+        "repeat_penalty",
+        "presence_penalty",
+        "frequency_penalty",
+    ]
+    .iter()
+    .any(|k| msg.get(*k).is_some());
+    let ngram_can_sample = drafter.map(|s| !s.requires_greedy()).unwrap_or(false);
+    let supports_temp_verify = drafter.is_some_and(|s| s.supports_temp_verify());
+    let supports_chain_nucleus_verify = drafter.is_some_and(|s| s.supports_chain_nucleus_verify());
+    GenerationRouteInputs {
+        arch_id: m.arch_id,
+        ep: m.ep.is_some(),
+        dense_tp: matches!(
+            m.ep.as_ref().map(|e| &e.inner),
+            Some(hipfire_loader::EpArch::Qwen35DenseTp { .. })
+        ),
+        pp: m.pp,
+        has_speculator: drafter.is_some(),
+        speculator_is_mtp: drafter.is_some_and(|s| s.name() == "mtp"),
+        speculator_is_dflash2: drafter.is_some_and(|s| s.name() == "dflash2"),
+        speculator_supports_penalties: drafter.is_some_and(|s| s.supports_penalties()),
+        deepseek4_spec_requested: false,
+        ngram_can_sample,
+        temp: sampling.temp,
+        user_explicit_sampling: user_explicit,
+        min_p: sampling.min_p,
+        nonneutral_penalties: sampling.repeat_penalty != 1.0
+            || sampling.presence_penalty != 0.0
+            || sampling.frequency_penalty != 0.0,
+        force_ar_chat: hipfire_config::developer_var("HIPFIRE_DFLASH_CHAT")
+            .ok()
+            .as_deref()
+            == Some("0"),
+        supports_temp_verify,
+        supports_chain_nucleus_verify,
+        kv_adaptive: m.kv_adaptive.is_some(),
+    }
+}
+
 /// Batch eligibility predicate shape shared by the Qwen continuous-batch
 /// drivers (fixed-lane and VMM).
 pub(crate) type QwenBatchEligibility = fn(&serde_json::Value, &LoadedModel, usize, bool) -> bool;
@@ -419,7 +469,7 @@ pub(crate) fn drain_qwen_batch_inbox(
     tokenizer: &hipfire_runtime::tokenizer::Tokenizer,
     chat_template: Option<&String>,
     route: GenerationRoute,
-    stdout: &mut std::io::Stdout,
+    stdout: &mut impl Write,
     inbox: &mut DaemonInbox,
     // `true` (VMM route): the caller emits `gen_start` itself once it
     // decides batch vs singleton, so a lonely arrival can still take the
@@ -500,12 +550,18 @@ pub(crate) fn drain_qwen_batch_inbox(
                         barrier = Some(daemon_regular_with_admission(json, None));
                         break;
                     };
+                    hipfire_runtime::semantic::begin_fallback(&id, attempt_id);
                     if batch_check_abort(&id, attempt_id, admission) {
                         let _scope =
                             BatchAttemptScope::enter_for_generation(&id, attempt_id, admission);
                         crate::ar::emit_generation_start(route, stdout, &id, false);
-                        crate::ar::emit_generation_cancel(route, stdout, &id, 0);
-                        batch_clear_terminal_at_generation(&id, attempt_id, admission);
+                        publish_terminal(
+                            stdout,
+                            || batch_clear_terminal_at_generation(&id, attempt_id, admission),
+                            |out| {
+                                crate::ar::emit_generation_cancel(route, out, &id, 0);
+                            },
+                        );
                         continue;
                     }
                     if !eligible(
@@ -585,10 +641,12 @@ pub(crate) fn drain_qwen_batch_inbox(
                     let thinking_enabled = json.get("thinking_enabled").and_then(|v| v.as_bool());
                     let (batch_enable_thinking, batch_reasoning_effort) =
                         qwen_jinja_reasoning(thinking_enabled, raw_effort, max_think);
-                    // Qwen4Ar: the lane driver renders the exact qwen4 prompt
-                    // at assignment (its own template/think handling), so the
-                    // shared qwen35 render must neither run nor reject here.
-                    let rendered = if route == GenerationRoute::Qwen4Ar {
+                    // Qwen4Ar / Gemma4Ar: the engine driver renders the exact
+                    // prompt at assignment (its own template/think handling),
+                    // so the shared qwen35 render must neither run nor reject.
+                    let renders_at_assignment =
+                        matches!(route, GenerationRoute::Qwen4Ar | GenerationRoute::Gemma4Ar);
+                    let rendered = if renders_at_assignment {
                         Ok((Vec::new(), false))
                     } else {
                         batch_render_prompt_tokens(
@@ -633,9 +691,9 @@ pub(crate) fn drain_qwen_batch_inbox(
                         barrier = Some(handoff);
                         break;
                     }
-                    // Qwen4Ar defers rendering to the lane driver, so the
-                    // prompt-length gate runs there (before store admit).
-                    if route != GenerationRoute::Qwen4Ar
+                    // The driver that renders at assignment also runs the
+                    // prompt-length gate (before store admit).
+                    if !renders_at_assignment
                         && (prompt_tokens.is_empty() || prompt_tokens.len() >= sched.lane_capacity)
                     {
                         emit_batch_admission_error(
@@ -2812,15 +2870,55 @@ pub fn is_vmm_batch_request_eligible(
     continuous_batch_size: usize,
     serve_continuous_batch: bool,
 ) -> bool {
+    if !serve_continuous_batch || continuous_batch_size <= 1 {
+        return false;
+    }
+    if let Some(route) = engine_lanes_route(m) {
+        return engine_lane_request_eligible(msg, m, route);
+    }
     let staged = qwen4_lanes_staged(m)
+        || gemma4_engine_lanes_staged(m)
         || m.state.as_ref().is_some_and(|s| {
             (s.as_ref() as &dyn Any)
                 .downcast_ref::<hipfire_arch_qwen35::Qwen35Bundle>()
                 .is_some_and(|b| b.vmm_store.is_some())
         });
-    if !staged || !serve_continuous_batch || continuous_batch_size <= 1 {
+    if !staged || !lane_request_shape_ok(msg, m) {
         return false;
     }
+    // Flash-Next fn-lanes hold EOS and stops inactive below `min_tokens` (the
+    // lane's windows run through an EOS and the driver decides); the Qwen3.5
+    // VMM lanes' EOS checks know nothing of it, so such a request decodes on
+    // the singleton route.
+    if m.qwen4().is_none() && request_sets_min_tokens(msg) {
+        return false;
+    }
+    if !lane_batch_topology_supported(qwen4_lanes_staged(m), m.pp, m.ep.is_some()) {
+        return false;
+    }
+    let sampling = resolve_batch_sampling(msg, m);
+    // Gemma 4 lanes take sampled requests only when the store is sampled
+    // (`serve.batch_sampled`); the singleton route refuses stop sequences
+    // and min_tokens, so do they.
+    if let Some(sampled) = m.gemma4().and_then(|b| b.engine_lanes_sampled()) {
+        return (sampling.temp <= 0.0 || sampled)
+            && hipfire_runtime::stop_sequence::parse_stop_field(msg.get("stop"))
+                .is_ok_and(|stop| stop.is_empty());
+    }
+    if m.qwen4().is_some() {
+        let store_sampled = m
+            .qwen4()
+            .and_then(|b| b.lanes())
+            .is_some_and(|s| s.sampled());
+        return qwen4_lane_sampling_admits(msg, &sampling, store_sampled);
+    }
+    sampling.temp <= 0.0 || vmm_sampled_lane(msg, m, &sampling).is_some()
+}
+
+/// The request checks every lane route shares: a text chat without tools,
+/// images, logprobs, budget alerts or an invalid stop, on a load without
+/// adaptive KV.
+fn lane_request_shape_ok(msg: &serde_json::Value, m: &LoadedModel) -> bool {
     let has_image = hipfire_engine::prompt::wire_has_image(msg);
     let has_tools = msg
         .get("tools")
@@ -2838,41 +2936,57 @@ pub fn is_vmm_batch_request_eligible(
         .get("logprobs")
         .and_then(|v| v.as_bool())
         .unwrap_or(false);
-    if !shape_ok || has_tools || has_image || !stop_ok || logprobs {
+    shape_ok
+        && !has_tools
+        && !has_image
+        && stop_ok
+        && !logprobs
+        && m.kv_adaptive.is_none()
+        && msg.get("budget_alert_at_tok").is_none()
+        && msg.get("budget_alert_text").is_none()
+}
+
+/// [`is_vmm_batch_request_eligible`] on the engine's lanes
+/// ([`engine_lanes_route`]): the model's lane facts come through
+/// `ArchModel`, so an engine arrival reaches no bundle downcast. Gemma 4
+/// lanes refuse `min_tokens` and stop sequences, as its singleton route
+/// does, and take sampled requests only when the lanes are sampled; Qwen4
+/// lanes admit as [`qwen4_lane_sampling_admits`].
+fn engine_lane_request_eligible(
+    msg: &serde_json::Value,
+    m: &LoadedModel,
+    route: GenerationRoute,
+) -> bool {
+    let Some(sampled) = m.state.as_deref().and_then(|s| s.engine_lanes_sampled()) else {
         return false;
-    }
-    // Flash-Next fn-lanes hold EOS and stops inactive below `min_tokens` (the
-    // lane's windows run through an EOS and the driver decides); the Qwen3.5
-    // VMM lanes' EOS checks know nothing of it, so such a request decodes on
-    // the singleton route.
-    if m.qwen4().is_none() && request_sets_min_tokens(msg) {
-        return false;
-    }
-    if m.kv_adaptive.is_some() {
-        return false;
-    }
-    if !lane_batch_topology_supported(qwen4_lanes_staged(m), m.pp, m.ep.is_some()) {
-        return false;
-    }
-    if msg.get("budget_alert_at_tok").is_some() || msg.get("budget_alert_text").is_some() {
+    };
+    let qwen4 = route == GenerationRoute::Qwen4Ar;
+    if !lane_request_shape_ok(msg, m) || !lane_batch_topology_supported(qwen4, m.pp, m.ep.is_some())
+    {
         return false;
     }
     let sampling = resolve_batch_sampling(msg, m);
-    if m.qwen4().is_some() {
-        let store_sampled = m
-            .qwen4()
-            .and_then(|b| b.lanes())
-            .is_some_and(|s| s.sampled());
-        return qwen4_lane_sampling_admits(msg, &sampling, store_sampled);
+    if qwen4 {
+        return qwen4_lane_sampling_admits(msg, &sampling, sampled);
     }
-    sampling.temp <= 0.0 || vmm_sampled_lane(msg, m, &sampling).is_some()
+    !request_sets_min_tokens(msg)
+        && (sampling.temp <= 0.0 || sampled)
+        && hipfire_runtime::stop_sequence::parse_stop_field(msg.get("stop"))
+            .is_ok_and(|stop| stop.is_empty())
 }
 
 /// Daemon: the VMM route serves this model (params parsed at load and
 /// `vmm_store` staged).
 pub fn vmm_route_active(vmm_batch: Option<VmmBatchParams>, m: &LoadedModel) -> bool {
     vmm_batch.is_some()
-        && (m.qwen35().is_some_and(|b| b.vmm_store.is_some()) || qwen4_lanes_staged(m))
+        && (m.qwen35().is_some_and(|b| b.vmm_store.is_some())
+            || qwen4_lanes_staged(m)
+            || gemma4_engine_lanes_staged(m))
+}
+
+/// A Gemma 4 model whose engine lanes are staged (engine loop only).
+fn gemma4_engine_lanes_staged(m: &LoadedModel) -> bool {
+    m.gemma4().is_some_and(|b| b.engine_lanes_staged())
 }
 
 /// A Qwen4 model whose AR lane store is staged (`Qwen4Bundle::stage_lanes`).
@@ -2927,16 +3041,43 @@ pub(crate) fn qwen4_lone_lane_for_request(
 }
 
 /// [`qwen4_lone_lane_for_request`] for the loaded model and message
-/// (requires a staged lane store).
+/// (requires a staged lane store); every request the engine's scheduler
+/// serves ([`engine_lanes_route`]).
 fn qwen4_lone_request_takes_lane_for(msg: &serde_json::Value, m: &LoadedModel) -> bool {
-    m.qwen4().is_some_and(|b| {
-        b.lanes().is_some()
-            && qwen4_lone_lane_for_request(
-                b.lane_topology(),
-                m.speculator.is_some(),
-                request_sets_min_tokens(msg),
-            )
-    })
+    engine_lanes_route(m).is_some()
+        || m.qwen4().is_some_and(|b| {
+            b.lanes().is_some()
+                && qwen4_lone_lane_for_request(
+                    b.lane_topology(),
+                    m.speculator.is_some(),
+                    request_sets_min_tokens(msg),
+                )
+        })
+}
+
+/// An eligible sampled AR request cannot import its sampler from a singleton.
+pub(crate) fn qwen4_sampled_ar_lone_lane(
+    caps: &rdna_compute::arch_caps::ArchCaps,
+    m: &LoadedModel,
+) -> bool {
+    caps.is_gfx1151()
+        && m.speculator.is_none()
+        && m.qwen4().is_some_and(|b| {
+            b.lane_topology() == "single" && b.lanes().is_some_and(|s| s.sampled())
+        })
+}
+
+/// The route whose staged lanes the engine's N-request scheduler serves on
+/// this load (G12): the load's AR route, when the model staged engine lanes
+/// (Qwen4 single-card lanes; Gemma 4 lanes, staged only on the engine loop)
+/// and that route runs on the engine. A lone request enters it too: it
+/// decodes on the resident state, as the singleton does, until a peer
+/// arrives. Native-MTP lanes run the native MTP drafter's windows and Gemma 4
+/// lanes the EAGLE drafter's; DFlash2 requests verify on the resident state.
+pub fn engine_lanes_route(m: &LoadedModel) -> Option<GenerationRoute> {
+    m.state.as_deref()?.engine_lanes_sampled()?;
+    let route = batch_generation_route(&serde_json::Value::Null, m, None);
+    crate::engine::runs_on_engine(route).then_some(route)
 }
 
 /// Qwen4 lane admission: greedy requests, or sampled ones when the store is
@@ -3110,6 +3251,24 @@ pub fn vmm_loaded_ack(
     let Some(p) = vmm_batch else {
         return ack;
     };
+    if gemma4_engine_lanes_staged(m) {
+        let Ok(mut v) = serde_json::from_str::<serde_json::Value>(&ack) else {
+            return ack;
+        };
+        v["continuous_batch_route"] = serde_json::json!("engine-lanes");
+        v["continuous_batch_history_capable"] = serde_json::json!(true);
+        v["continuous_batch_slots"] = serde_json::json!(slots);
+        v["continuous_batch_row_budget"] = serde_json::json!(row_budget);
+        v["continuous_batch_row_budget_requested"] = serde_json::json!(p.max_batch_tokens);
+        v["continuous_batch_exact"] = serde_json::json!(true);
+        // An EAGLE drafter's requests run their windows in the lanes.
+        let windows = m
+            .gemma4()
+            .is_some_and(hipfire_runtime::mesh_family::MeshLanes::windows);
+        v["continuous_batch_spec"] = serde_json::json!(windows);
+        v["continuous_batch_spec_mode"] = serde_json::json!(if windows { "eagle" } else { "off" });
+        return v.to_string();
+    }
     if m.qwen4().is_some() {
         if !qwen4_lanes_staged(m) {
             return ack;
@@ -3207,14 +3366,13 @@ pub fn vmm_loaded_ack(
 /// Daemon: batch admission for a staged scheduler. On the VMM route
 /// (`vmm_route`) only when another batched generate is already waiting — a
 /// lonely request keeps the unchanged singleton route (exact singleton
-/// arithmetic/spec) — except on a Qwen4 EP/PP lane store, where a running
-/// singleton can never be promoted into a lane (`qwen4_lone_request_takes_lane`),
-/// and for a Flash-Next `min_tokens` request on any topology
-/// (`qwen4_lone_lane_for_request`): there the lone request enters the lane
-/// driver as a cohort of one and later arrivals join at the next step;
-/// otherwise the fixed-lane predicate.
+/// arithmetic/spec) — except when it must enter a lane to meet later peers:
+/// on an unpromotable Qwen4 topology, for Qwen4 `min_tokens`, for eligible
+/// sampled Qwen4 AR on single gfx1151, or on an engine lane route.
+/// Otherwise use the fixed-lane predicate.
 pub fn batch_request_eligible_for_route(
     vmm_route: bool,
+    caps: &rdna_compute::arch_caps::ArchCaps,
     msg: &serde_json::Value,
     m: &LoadedModel,
     continuous_batch_size: usize,
@@ -3224,6 +3382,8 @@ pub fn batch_request_eligible_for_route(
     if vmm_route {
         is_vmm_batch_request_eligible(msg, m, continuous_batch_size, serve_continuous_batch)
             && (qwen4_lone_request_takes_lane_for(msg, m)
+                || (qwen4_sampled_ar_lone_lane(caps, m)
+                    && resolve_temp_top_p(msg, m.arch_id, m.rec_temperature, m.rec_top_p).0 > 0.0)
                 || inbox.has_pending_batch_generate()
                 || g942_burst_peer(m, inbox))
     } else {
@@ -3264,6 +3424,9 @@ pub fn drive_staged_continuous_batch(
     stdout: &mut std::io::Stdout,
     inbox: &mut DaemonInbox,
 ) -> Result<(), BatchDriveError> {
+    if let (Some(params), Some(route)) = (vmm_batch, engine_lanes_route(m)) {
+        return crate::engine::serve::drive(sched, gpu, m, params, route, stdout, inbox);
+    }
     if m.qwen4().is_some() {
         return match vmm_batch {
             Some(params) => {

@@ -235,3 +235,106 @@ fn interrupt_leaves_an_unrelated_daemon_alone() {
     assert!(!owned_alive, "the owned daemon must be killed");
     let _ = fs::remove_dir_all(root);
 }
+
+/// The HIPF-651 stall: a wire tap in front of the daemon keeps reading stdin
+/// after the daemon's stdout is gone, so a request written after that EOF
+/// gets no reply and the sweep waits out the 300 s stall deadline. The fake
+/// daemon does the same: on the first `generate` it writes `tokens` token
+/// frames, then `done` if `tokens > 0`, then closes stdout and keeps
+/// reading. Two queued requests at `k=1`. Returns the bench status and the
+/// number of `generate` requests the daemon received.
+fn bench_after_stdout_eof(label: &str, tokens: usize) -> (std::process::ExitStatus, usize) {
+    use std::os::unix::fs::PermissionsExt;
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let root = root(label);
+    let pid_file = root.join("daemon.pid");
+    let gens = root.join("generates");
+    let script = format!(
+        r#"#!/usr/bin/env python3
+import json, os, signal, sys
+signal.signal(signal.SIGTERM, signal.SIG_IGN)
+reply = {{"configure": "configured", "ping": "pong", "diag": "diag", "load": "loaded"}}
+stdout_closed = False
+for line in sys.stdin:
+    req = json.loads(line)
+    kind = req.get("type")
+    if kind == "generate":
+        with open({gens:?}, "a") as f:
+            f.write("g\n")
+        if stdout_closed:
+            continue
+        with open({pid_file:?}, "w") as f:
+            f.write(str(os.getpid()))
+        if {tokens}:
+            key = {{"id": req["id"], "attempt_id": req["attempt_id"]}}
+            for _ in range({tokens}):
+                sys.stdout.write(json.dumps({{"type": "token", "text": "x", **key}}) + "\n")
+            sys.stdout.write(json.dumps({{"type": "done", "tokens": {tokens}, "finish_reason": "length", **key}}) + "\n")
+            sys.stdout.flush()
+        os.close(1)
+        stdout_closed = True
+        continue
+    if kind in reply:
+        sys.stdout.write(json.dumps({{"type": reply[kind], "arch": "gfx1151", "vram_free_mb": 1, "retry_reset_eligible": False}}) + "\n")
+        sys.stdout.flush()
+"#,
+        gens = gens.display().to_string(),
+        pid_file = pid_file.display().to_string(),
+    );
+    let daemon = root.join("daemon-eof.py");
+    fs::write(&daemon, script).unwrap();
+    fs::set_permissions(&daemon, fs::Permissions::from_mode(0o755)).unwrap();
+    let model = fixture_model(&root);
+    let mut cli = Command::new(env!("CARGO_BIN_EXE_hipfire"))
+        .env("HIPFIRE_HOME", &root)
+        .env("HIPFIRE_NO_REGISTRY_FETCH", "1")
+        .env("ROCR_VISIBLE_DEVICES", "-1")
+        .env("HIP_VISIBLE_DEVICES", "-1")
+        .env("HIPFIRE_LOCAL", "1")
+        .env("HIPFIRE_DAEMON_BIN", &daemon)
+        .arg("bench")
+        .arg(&model)
+        .args(["--runs", "1", "--concurrency", "1", "--backend", "noslots"])
+        .args(["--workload", "stateless", "-j"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let status = wait_for_exit(&mut cli, label);
+    if let Some(pid) = fs::read_to_string(&pid_file)
+        .ok()
+        .and_then(|t| t.trim().parse::<libc::pid_t>().ok())
+    {
+        if alive(pid) {
+            force_kill(pid);
+        }
+    }
+    let count = fs::read_to_string(&gens)
+        .unwrap_or_default()
+        .lines()
+        .count();
+    let _ = fs::remove_dir_all(root);
+    (status, count)
+}
+
+/// The stream closes without `done`: the sweep must not dispatch the next
+/// queued request.
+#[test]
+fn stdout_eof_during_generate_fails_the_sweep_without_another_request() {
+    let (status, gens) = bench_after_stdout_eof("stdout-eof", 0);
+    assert!(!status.success(), "a lost daemon stream fails the sweep");
+    assert_eq!(
+        gens, 1,
+        "no request is written after the daemon's stdout EOF"
+    );
+}
+
+/// EOF after `done` must fail the sweep without a stall. A second request can
+/// reach the daemon if the bench handles `done` before the reader sees EOF.
+#[test]
+fn stdout_eof_after_done_fails_the_sweep_without_stalling() {
+    let (status, gens) = bench_after_stdout_eof("stdout-eof-backlog", 1000);
+    assert!(!status.success(), "a lost daemon stream fails the sweep");
+    assert!(gens > 0, "the daemon received a generate request");
+}

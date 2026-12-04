@@ -1,6 +1,11 @@
 //! Daemon-loop helpers kept out of main.rs: guards that answer or end the
 //! process before a request runs, and small load/generate message readers.
 
+use hipfire_engine::terminal::{
+    batch_clear_terminal_at_generation, BatchAttemptScope, BatchGeneration,
+};
+use hipfire_generate::ar::{emit_active_route_cancel, emit_generation_start, GenerationRoute};
+use hipfire_generate::batch::publish_terminal;
 use std::io::Write;
 use std::path::PathBuf;
 
@@ -59,16 +64,39 @@ pub(crate) fn dflash_block(
     }
 }
 
+pub(crate) fn emit_first_batch_cancel(
+    stdout: &mut dyn Write,
+    route: GenerationRoute,
+    id: &str,
+    attempt_id: u64,
+    admission: BatchGeneration,
+) {
+    let _scope = BatchAttemptScope::enter_for_generation(id, attempt_id, admission);
+    emit_generation_start(route, stdout, id, false);
+    publish_terminal(
+        stdout,
+        || batch_clear_terminal_at_generation(id, attempt_id, admission),
+        |out| emit_active_route_cancel(out, id, 0),
+    );
+}
+
 /// A sticky GPU fault (HipError 700/719) leaves the HIP context dead; only a
 /// new process gets a live one. The request that hit it has already been
 /// answered, so exit 75 (EX_TEMPFAIL): `hipfire serve` respawns the daemon
 /// and reloads the model instead of failing every later request.
-pub(crate) fn exit_if_gpu_poisoned(stdout: &mut impl Write) {
+pub(crate) fn exit_if_gpu_poisoned(stdout: &mut impl Write, gpu: &rdna_compute::Gpu) {
     if let Some(poison) = hipfire_runtime::reset_core::gpu_poison() {
         eprintln!(
             "[daemon] GPU context dead after sticky HipError({}) at {}; exiting (75) for a process restart",
             poison.code, poison.site,
         );
+        let _ = stdout.flush();
+        std::process::exit(75);
+    }
+    // A quarantined device refuses all work, frees included, until restart;
+    // exit skips `Gpu::drop`, so nothing it guards is freed.
+    if let Some(reason) = gpu.quarantined() {
+        eprintln!("[daemon] {reason}; exiting (75) for a process restart");
         let _ = stdout.flush();
         std::process::exit(75);
     }

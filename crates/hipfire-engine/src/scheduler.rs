@@ -421,9 +421,8 @@ impl ContinuousBatchScheduler {
 
     /// Commit a ready lane while retaining its keyed terminal registry entry.
     ///
-    /// Continuous-batch callers use this when a staged `done` still needs to
-    /// claim the request-owned terminal slot. They must clear the entry after
-    /// the terminal writer has claimed and emitted the envelope.
+    /// For a staged `done`, claim the request-owned terminal slot, retire
+    /// the matching registry entry, then publish the envelope.
     pub fn commit_lane_retain_terminal(
         &mut self,
         lane: usize,

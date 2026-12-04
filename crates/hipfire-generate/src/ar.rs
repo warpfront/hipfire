@@ -1162,6 +1162,8 @@ pub enum RouteTerminalEvent<'a> {
     },
     Cancel {
         completion_tokens: usize,
+        /// The G12 engine loop served the request (a declined one ran legacy).
+        engine: bool,
     },
 }
 
@@ -1285,6 +1287,7 @@ impl GenerationRouteAdapter {
             },
             RouteTerminal::Cancel => RouteTerminalEvent::Cancel {
                 completion_tokens: 0,
+                engine: false,
             },
         };
         self.emit_terminal_event(output, id, attempt, event)
@@ -1337,12 +1340,16 @@ impl GenerationRouteAdapter {
         id: &str,
         attempt: u64,
         completion_tokens: usize,
+        engine: bool,
     ) -> bool {
         self.emit_terminal_event(
             output,
             id,
             attempt,
-            RouteTerminalEvent::Cancel { completion_tokens },
+            RouteTerminalEvent::Cancel {
+                completion_tokens,
+                engine,
+            },
         )
     }
 
@@ -1406,12 +1413,11 @@ fn emit_route_terminal(
                 rolled_back,
             )
         }
-        RouteTerminalEvent::Cancel { completion_tokens } => {
-            let loop_name = if crate::engine::runs_on_engine(route) {
-                "engine"
-            } else {
-                "legacy"
-            };
+        RouteTerminalEvent::Cancel {
+            completion_tokens,
+            engine,
+        } => {
+            let loop_name = if engine { "engine" } else { "legacy" };
             emit_qwen_ar_cancelled_outcome(&mut buffer, id, completion_tokens, loop_name)
         }
     };
@@ -1747,11 +1753,33 @@ pub fn emit_generation_cancel(
     id: &str,
     completion_tokens: usize,
 ) -> bool {
+    emit_route_cancel(route, output, id, completion_tokens, false)
+}
+
+/// [`emit_generation_cancel`] for a request the G12 engine loop served: its
+/// aborted `done` says `loop: engine`.
+pub fn emit_engine_cancel(
+    route: GenerationRoute,
+    output: &mut dyn Write,
+    id: &str,
+    completion_tokens: usize,
+) -> bool {
+    emit_route_cancel(route, output, id, completion_tokens, true)
+}
+
+fn emit_route_cancel(
+    route: GenerationRoute,
+    output: &mut dyn Write,
+    id: &str,
+    completion_tokens: usize,
+    engine: bool,
+) -> bool {
     let delivered = production_route_adapter(route).emit_cancel(
         output,
         id,
         active_attempt_id(),
         completion_tokens,
+        engine,
     );
     clear_generation_route();
     delivered
@@ -1852,6 +1880,70 @@ pub struct GenerationRouteInputs {
     pub kv_adaptive: bool,
 }
 
+/// Why a Qwen4 request (`i.arch_id` 16, not EP) decodes AR instead of
+/// verifying drafts; `None`: it takes `Qwen4Spec`. One decision for the
+/// route and the engine's `spec_to_ar` reason.
+///
+/// Qwen4 native MTP verifies greedy picks, and sampled requests too when the
+/// drafter reports `supports_temp_verify`: speculative rejection sampling
+/// against the AR sampler's own distribution (`llama::sample_top_k_p`:
+/// temperature, the request's top_k and min_p, top_p; the verifier's target
+/// applies the same cuts, so they do not demote the request). At temperature
+/// 0 the AR producer reduces to argmax and ignores top_p/top_k/min_p (see
+/// `greedy_on_gpu` in `generate_ar_with_forward`), so their presence on the
+/// wire must not demote the request: serve forwards top_p/top_k whenever the
+/// client or the registry sets one. Sampled verification applies the
+/// request's penalties to every target row against the full prompt + emitted
+/// history (`hipfire_runtime::spec_sampling::PenaltyHistory`), so a penalized
+/// sampled request keeps the MTP route. A penalized greedy request, adaptive
+/// KV, or a force-AR switch keeps the request on the ordinary Qwen4 producer
+/// (penalize-then-argmax). Qwen4 PP uses the same native driver for greedy
+/// requests and for unpenalized sampled Leviathan requests
+/// (distribution-exact; `supports_temp_verify` is false under the Q8-EF state
+/// gate and, under PP, for `HIPFIRE_MTP_SAMPLED_MODE=naive`, whose draws come
+/// from the process-wide sampler: those stay on the PP AR producer).
+/// Penalized requests stay on the PP AR producer too: the GPU penalty prepass
+/// refuses the mesh. Neither enters the Qwen3.5-only PP route.
+///
+/// The other Qwen4 speculator is DFlash2 (`--spec dflash`, single card): it
+/// verifies greedy picks, or sampled rows with the AR sampler's law
+/// (temperature, top_k, top_p, min_p), and applies no token penalties, so a
+/// penalized request keeps the AR producer. Any other speculator stays on AR.
+pub(crate) fn qwen4_spec_declines(i: &GenerationRouteInputs) -> Option<&'static str> {
+    if !i.has_speculator {
+        return Some("no speculator is attached");
+    }
+    if i.force_ar_chat {
+        return Some("HIPFIRE_DFLASH_CHAT=0 forces AR");
+    }
+    if i.kv_adaptive {
+        return Some("adaptive KV decodes AR");
+    }
+    let sampled = i.temp > 1e-6;
+    if sampled && !i.supports_temp_verify {
+        return Some("the drafter cannot verify this sampled request");
+    }
+    if i.speculator_is_mtp {
+        if i.nonneutral_penalties && i.pp > 1 {
+            return Some("a penalized request on a pipeline mesh decodes AR");
+        }
+        if i.nonneutral_penalties && !sampled {
+            return Some("a penalized greedy request decodes AR");
+        }
+        return None;
+    }
+    if i.speculator_is_dflash2 {
+        if i.pp > 1 {
+            return Some("DFlash2 runs on one card");
+        }
+        if i.nonneutral_penalties {
+            return Some("DFlash2 applies no token penalties");
+        }
+        return None;
+    }
+    Some("the drafter is neither native MTP nor DFlash2")
+}
+
 /// Pure production route selector. Precedence is intentional and exhaustive.
 pub fn select_generation_route(i: &GenerationRouteInputs) -> GenerationRoute {
     // 1. Expert-parallel first (before any arch short-circuit). Dense TP is the
@@ -1882,47 +1974,7 @@ pub fn select_generation_route(i: &GenerationRouteInputs) -> GenerationRoute {
     // 2. Arch short-circuits (Qwen2, DeepSeek4, LFM, Cohere, MiniMax, dots).
     match i.arch_id {
         16 => {
-            // Qwen4 native MTP verifies greedy picks, and sampled requests
-            // too when the drafter reports `supports_temp_verify`:
-            // speculative rejection sampling
-            // against the AR sampler's own distribution
-            // (`llama::sample_top_k_p`: temperature, the request's top_k and
-            // min_p, top_p; the verifier's target applies the same cuts, so
-            // they do not demote the request). At temperature 0 the AR producer
-            // reduces to argmax and ignores top_p/top_k/min_p (see
-            // `greedy_on_gpu` in `generate_ar_with_forward`), so their
-            // presence on the wire must not demote the request: serve
-            // forwards top_p/top_k whenever the client or the registry sets
-            // one. Sampled verification applies the request's penalties to
-            // every target row against the full prompt + emitted history
-            // (`hipfire_runtime::spec_sampling::PenaltyHistory`), so a
-            // penalized sampled request keeps the MTP route. A penalized
-            // greedy request, adaptive KV, or a force-AR switch keeps the
-            // request on the ordinary Qwen4 producer (penalize-then-argmax).
-            // Qwen4 PP uses the same native driver for greedy requests and
-            // for unpenalized sampled Leviathan requests (distribution-exact;
-            // `supports_temp_verify` is false under the Q8-EF state gate
-            // and, under PP, for `HIPFIRE_MTP_SAMPLED_MODE=naive`, whose draws
-            // come from the process-wide sampler: those stay on the PP AR
-            // producer). Penalized requests stay on the PP AR producer too:
-            // the GPU penalty prepass refuses the mesh. Neither enters the
-            // Qwen3.5-only PP route.
-            let mtp_ok = i.speculator_is_mtp
-                && (i.pp <= 1 || !i.nonneutral_penalties)
-                && (i.temp <= 1e-6 || i.supports_temp_verify)
-                && (!i.nonneutral_penalties || (i.temp > 1e-6 && i.supports_temp_verify));
-            // The other Qwen4 speculator is DFlash2 (`--spec dflash`, single
-            // card): it verifies greedy picks, or sampled rows with the AR
-            // sampler's law (temperature, top_k, top_p, min_p), and applies
-            // no token penalties, so a penalized request keeps the AR
-            // producer. Any other speculator stays on AR.
-            let dflash2_ok = i.speculator_is_dflash2
-                && i.pp <= 1
-                && !i.nonneutral_penalties
-                && (i.temp <= 1e-6 || i.supports_temp_verify);
-            let spec_ok =
-                i.has_speculator && (mtp_ok || dflash2_ok) && !i.force_ar_chat && !i.kv_adaptive;
-            return if spec_ok {
+            return if qwen4_spec_declines(i).is_none() {
                 GenerationRoute::Qwen4Spec
             } else {
                 GenerationRoute::Qwen4Ar
@@ -2750,24 +2802,26 @@ pub fn generate(
         min_p,
         // Raon: the AR producer adds the card's presence default to an unset
         // sampled request, so those are penalized as far as route selection
-        // (which speculators may serve them) is concerned.
+        // (which speculators may serve them) is concerned. The arch id gates
+        // the bundle downcast, so other models' requests never reach it.
         nonneutral_penalties: repeat_penalty != 1.0
             || presence_penalty != 0.0
             || frequency_penalty != 0.0
-            || m.raon().is_some_and(|b| {
-                crate::raon::RaonSampling {
-                    temp,
-                    top_p,
-                    top_k,
-                    min_p,
-                    repeat_penalty,
-                    repeat_window,
-                    presence_penalty,
-                    frequency_penalty,
-                    user_explicit: user_explicit_sampling,
-                }
-                .penalized_after_defaults(&b.config.generation)
-            }),
+            || (m.arch_id == hipfire_arch_raon::ARCH_ID
+                && m.raon().is_some_and(|b| {
+                    crate::raon::RaonSampling {
+                        temp,
+                        top_p,
+                        top_k,
+                        min_p,
+                        repeat_penalty,
+                        repeat_window,
+                        presence_penalty,
+                        frequency_penalty,
+                        user_explicit: user_explicit_sampling,
+                    }
+                    .penalized_after_defaults(&b.config.generation)
+                })),
         force_ar_chat: hipfire_config::developer_var("HIPFIRE_DFLASH_CHAT")
             .ok()
             .as_deref()
@@ -2791,6 +2845,14 @@ pub fn generate(
                  HIPFIRE_MTP_SAMPLED_MODE=naive \
                  decode AR (greedy and unpenalized sampled leviathan requests run MTP)"
             );
+        }
+    }
+    // G12: a Qwen4 request the drafter does not verify says so on its
+    // terminal. A route without an engine loop is the load's, declared on
+    // its ack (`engine.ar`), not a fallback of the request.
+    if selected_route == GenerationRoute::Qwen4Ar && route_inputs.has_speculator {
+        if let Some(reason) = qwen4_spec_declines(&route_inputs) {
+            crate::engine::fell_back(id, crate::engine::Fallback::SpecToAr, reason);
         }
     }
     let tools_nonempty = tools.map(|t| !t.is_empty()).unwrap_or(false);
@@ -2999,6 +3061,7 @@ pub fn generate(
                 request_seed as u64,
                 reasoning_effort,
                 enable_thinking,
+                true,
             ) {
                 return;
             }
@@ -3159,6 +3222,7 @@ pub fn generate(
                 request_seed as u64,
                 reasoning_effort,
                 enable_thinking,
+                false,
             ) {
                 return;
             }
@@ -3447,6 +3511,7 @@ pub fn generate(
                 request_seed as u64,
                 reasoning_effort,
                 enable_thinking,
+                false,
             ) {
                 return;
             }
@@ -3547,6 +3612,7 @@ pub fn generate(
                 request_seed as u64,
                 reasoning_effort,
                 enable_thinking,
+                false,
             ) {
                 return;
             }
@@ -3626,6 +3692,7 @@ pub fn generate(
                 request_seed as u64,
                 reasoning_effort,
                 enable_thinking,
+                false,
             ) {
                 return;
             }
@@ -3775,6 +3842,7 @@ pub fn generate(
                 request_seed as u64,
                 reasoning_effort,
                 enable_thinking,
+                false,
             ) {
                 let _ = (budget_alert_at_tok, budget_alert_text);
                 return;
@@ -7097,6 +7165,33 @@ mod route_scope_tests {
         clear_terminal_control();
         set_active_attempt_id(0);
     }
+
+    #[test]
+    fn cancel_stamps_the_loop_that_served() {
+        let _guard = route_lock();
+        let route = GenerationRoute::Qwen4Ar;
+        for (engine, expected) in [(true, "engine"), (false, "legacy")] {
+            let id = "loop-stamp";
+            let mut sink = Vec::new();
+            clear_generation_route();
+            set_active_attempt_id(91_303);
+            clear_terminal_control();
+            activate_terminal_control(id, 91_303);
+            let _scope = GenerationRouteScope::enter(route, id);
+            emit_generation_start(route, &mut sink, id, false);
+            if engine {
+                emit_engine_cancel(route, &mut sink, id, 1);
+            } else {
+                emit_generation_cancel(route, &mut sink, id, 1);
+            }
+            let events = parse_events(&sink);
+            let done = events.iter().find(|e| e["type"] == "done").expect("done");
+            assert_eq!(done["loop"], expected);
+        }
+        clear_generation_route();
+        clear_terminal_control();
+        set_active_attempt_id(0);
+    }
 }
 
 #[cfg(test)]
@@ -7138,6 +7233,35 @@ mod qwen4_pp_route_tests {
             supports_temp_verify: false,
             supports_chain_nucleus_verify: false,
             kv_adaptive: false,
+        }
+    }
+
+    /// `qwen4_spec_declines` gives a reason exactly when the route formula
+    /// it replaced kept a Qwen4 request on AR.
+    #[test]
+    fn qwen4_spec_declines_matches_the_route_formula() {
+        for bits in 0u32..1 << 9 {
+            let b = |n: u32| bits & (1 << n) != 0;
+            let mut i = inputs(16, if b(0) { 2 } else { 1 });
+            i.has_speculator = b(1);
+            i.speculator_is_mtp = b(2);
+            i.speculator_is_dflash2 = b(3) && !b(2);
+            i.temp = if b(4) { 0.7 } else { 0.0 };
+            i.nonneutral_penalties = b(5);
+            i.supports_temp_verify = b(6);
+            i.force_ar_chat = b(7);
+            i.kv_adaptive = b(8);
+            let mtp_ok = i.speculator_is_mtp
+                && (i.pp <= 1 || !i.nonneutral_penalties)
+                && (i.temp <= 1e-6 || i.supports_temp_verify)
+                && (!i.nonneutral_penalties || (i.temp > 1e-6 && i.supports_temp_verify));
+            let dflash2_ok = i.speculator_is_dflash2
+                && i.pp <= 1
+                && !i.nonneutral_penalties
+                && (i.temp <= 1e-6 || i.supports_temp_verify);
+            let spec_ok =
+                i.has_speculator && (mtp_ok || dflash2_ok) && !i.force_ar_chat && !i.kv_adaptive;
+            assert_eq!(qwen4_spec_declines(&i).is_none(), spec_ok, "{i:?}");
         }
     }
 

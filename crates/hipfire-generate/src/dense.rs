@@ -2284,133 +2284,38 @@ pub fn generate_gemma4(
         id,
         false,
     );
-    let Some(bundle) = m
+    let Some(cfg_eos_tok) = m
         .state
-        .as_mut()
-        .and_then(|s| (s.as_mut() as &mut dyn Any).downcast_mut::<hipfire_loader::Gemma4Bundle>())
+        .as_deref()
+        .and_then(|state| state.eos_ids().first().copied())
     else {
         emit_error_with_id(stdout, id, "gemma4 bundle missing on arch_id=13 generate");
         return;
     };
-
-    let bos_tok = bundle.config.bos_token;
-    let cfg_eos_tok = bundle.config.eos_token;
-
-    // ── Prompt build (same two-path branch as the lfm2moe AR path) ──
-    let prompt_ids: Vec<u32> = {
-        let tokenizer = m.tokenizer.as_ref().unwrap();
-        let try_jinja = m.chat_template.is_some();
-        let mut ids: Vec<u32> = if try_jinja {
-            let template = m.chat_template.as_ref().unwrap();
-            let frame = hipfire_runtime::prompt_frame::JinjaChatFrame {
-                tokenizer,
-                template,
-                system: system_prompt,
-                user: prompt,
-                enable_thinking,
-                bos_token: Some("<bos>"),
-                reasoning_strength: None,
-                reasoning_effort: None,
-            };
-            let render_result = if tools.is_some() || messages_history.is_some() {
-                let synthesized: Vec<hipfire_runtime::prompt_frame::Message>;
-                let messages_slice: &[hipfire_runtime::prompt_frame::Message] =
-                    match messages_history {
-                        Some(h) => h,
-                        None => {
-                            let mut v = Vec::new();
-                            if let Some(sys) = system_prompt {
-                                v.push(hipfire_runtime::prompt_frame::Message {
-                                    role: hipfire_runtime::prompt_frame::Role::System,
-                                    content: sys.to_string(),
-                                    reasoning_content: None,
-                                    name: None,
-                                    rendered_name: None,
-                                    tool_calls: Vec::new(),
-                                    tool_call_id: None,
-                                    tool_plan: String::new(),
-                                });
-                            }
-                            v.push(hipfire_runtime::prompt_frame::Message {
-                                role: hipfire_runtime::prompt_frame::Role::User,
-                                content: prompt.to_string(),
-                                reasoning_content: None,
-                                name: None,
-                                rendered_name: None,
-                                tool_calls: Vec::new(),
-                                tool_call_id: None,
-                                tool_plan: String::new(),
-                            });
-                            synthesized = v;
-                            &synthesized
-                        }
-                    };
-                openai_template_messages(messages_slice)
-                    .and_then(|values| frame.render_message_values(values, tools, None))
-            } else {
-                frame.render()
-            };
-            match render_result {
-                Ok(rendered) => tokenizer.encode(&rendered),
-                // A raw-prompt fallback would silently drop the tool
-                // declarations and history the client sent.
-                Err(e) if tools_nonempty => {
-                    emit_active_attempt_error(
-                        stdout,
-                        Some(id),
-                        &format!("gemma4 chat template render failed for a tools request: {e}"),
-                        "validation",
-                        false,
-                        false,
-                    );
-                    let _ = stdout.flush();
-                    return;
-                }
-                Err(e) => {
-                    eprintln!(
-                        "[daemon] jinja render failed in gemma4 path ({e}) —                          falling back to BOS + raw prompt"
-                    );
-                    tokenizer.encode(prompt)
-                }
-            }
-        } else {
-            tokenizer.encode(prompt)
-        };
-        if ids.first() != Some(&bos_tok) {
-            ids.insert(0, bos_tok);
+    let prompt_ids = match gemma4_prompt_ids(
+        m,
+        prompt,
+        system_prompt,
+        enable_thinking,
+        tools,
+        messages_history,
+    ) {
+        Ok(ids) => ids,
+        Err(message) => {
+            emit_active_attempt_error(stdout, Some(id), &message, "validation", false, false);
+            let _ = stdout.flush();
+            return;
         }
-        ids
     };
-
     if prompt_ids.is_empty() {
         emit_error_with_id(stdout, id, "empty prompt after tokenize");
         return;
     }
-
-    // Stop set (see doc comment item 4). `bundle.eos_tok` already resolved
-    // `<end_of_turn>` / `<turn|>` at load; union with config.eos_token
-    // (`<eos>`, id 1), the documented 106, and `<|tool_response>`, which
-    // ends a tool-call turn (the client sends the response).
-    let stop_set: Vec<u32> = {
-        let mut s = vec![cfg_eos_tok, bundle.eos_tok];
-        if !s.contains(&106) {
-            s.push(106);
-        }
-        if let Some(tool_response) = m
-            .tokenizer
-            .as_ref()
-            .and_then(|t| t.special_token_id("<|tool_response>"))
-        {
-            s.push(tool_response);
-        }
-        s.sort_unstable();
-        s.dedup();
-        s
-    };
+    let stop_set = gemma4_stop_set(m);
 
     // Hard refusal: the prompt alone must fit (KV writes at pos >= max_seq
-    // would be out of bounds).
-    let cache_cap = bundle.state.max_seq;
+    // would be out of bounds). The load sizes the state to `max_seq`.
+    let cache_cap = m.max_seq;
     if prompt_ids.len() >= cache_cap {
         emit_error_with_id(
             stdout,
@@ -2423,19 +2328,18 @@ pub fn generate_gemma4(
         return;
     }
 
-    // Tool-free requests that fit one verify block past their budget go to
-    // the EAGLE speculator. Greedy ones commit the target's batched verify
-    // argmax, which can differ from AR decode on near-tied logits; sampled
-    // and penalized ones draw each verify row with the AR sampler.
-    let spec = !tools_nonempty
-        && hipfire_config::developer_var("HIPFIRE_GEMMA4_EAGLE")
-            .ok()
-            .as_deref()
-            == Some("1")
-        && m.speculator.as_ref().is_some_and(|s| {
-            (temp <= 1e-6 || !s.requires_greedy())
-                && spec_ctx_request_fits(prompt_ids.len(), max_tokens, s.block_size(), cache_cap)
-        });
+    let spec_declined = gemma4_eagle_declines(
+        m.speculator.as_deref(),
+        tools_nonempty,
+        temp,
+        prompt_ids.len(),
+        max_tokens,
+        cache_cap,
+    );
+    if let (Some(reason), Some(_)) = (spec_declined, m.speculator.as_ref()) {
+        crate::engine::fell_back(id, crate::engine::Fallback::SpecToAr, reason);
+    }
+    let spec = spec_declined.is_none();
     let route = if spec {
         hipfire_runtime::session_cache::SessionRoute::Mtp
     } else {
@@ -2444,7 +2348,54 @@ pub fn generate_gemma4(
     // Plan against the canonical render: the previous turn's prompt on the
     // prefill grid or a cached snapshot. Prefill resumes there and computes
     // only the rest.
-    let reused = hipfire_runtime::arch_model::ArchModel::session_plan(&*bundle, &prompt_ids, route);
+    let reused = m
+        .state
+        .as_deref()
+        .map_or(0, |state| state.session_plan(&prompt_ids, route));
+    // G12: on the engine loop when the flag is set and the load admits it,
+    // AR and EAGLE alike; a decline (nothing emitted) keeps the loops below.
+    // Logprobs stay legacy.
+    if logprobs_top_k.is_some() {
+        crate::engine::fell_back(
+            id,
+            crate::engine::Fallback::NoAdmission,
+            "logprobs run on the legacy loop",
+        );
+    } else if crate::engine::runs_on_engine(crate::ar::GenerationRoute::Gemma4Ar) {
+        let protocol = crate::engine::gemma::Gemma4Wire {
+            enable_thinking,
+            max_think_tokens,
+            tools: tools_nonempty,
+            stop: &stop_set,
+        };
+        let request = crate::engine::run::Request {
+            sampler: sampler_cfg.clone(),
+            max_tokens,
+            seed: request_seed,
+            opened: true,
+            // A speculative request fits one window past its budget already.
+            context_fit: !spec,
+            spec: spec.then(|| crate::engine::spec::SpecRequest {
+                config: gemma4_spec_config(&sampler_cfg, request_seed, false),
+                stamp: gemma4_eagle_engine_done,
+            }),
+        };
+        match crate::engine::run::run(
+            m,
+            gpu,
+            stdout,
+            id,
+            crate::ar::GenerationRoute::Gemma4Ar,
+            &prompt_ids,
+            &protocol,
+            request,
+        ) {
+            crate::engine::run::Outcome::Served => return,
+            crate::engine::run::Outcome::Declined(reason) => {
+                crate::engine::fell_back(id, crate::engine::Fallback::EngineToLegacy, &reason);
+            }
+        }
+    }
     if spec {
         generate_gemma4_spec(
             m,
@@ -2463,6 +2414,11 @@ pub fn generate_gemma4(
         );
         return;
     }
+    let bundle = m
+        .state
+        .as_mut()
+        .and_then(|s| (s.as_mut() as &mut dyn Any).downcast_mut::<hipfire_loader::Gemma4Bundle>())
+        .expect("the gemma4 bundle was resolved above");
     m.seq_pos = 0;
     m.conversation_tokens.clear();
     let t0 = Instant::now();
@@ -2526,6 +2482,13 @@ pub fn generate_gemma4(
             emit_gemma4_malformed_tool_call(stdout, id, &error);
             return;
         }
+        crate::common::emit_committed_event(
+            stdout,
+            id,
+            next_tok,
+            m.conversation_tokens.len(),
+            t0.elapsed().as_millis() as u64,
+        );
         m.conversation_tokens.push(next_tok);
         generated_count += 1;
 
@@ -2576,6 +2539,123 @@ pub fn generate_gemma4(
     if gemma4_commit_terminal(stdout, id, pending_done, turn_text.calls(), generated_count) {
         hipfire_runtime::arch_model::ArchModel::session_commit(bundle);
     }
+}
+
+/// The Gemma 4 prompt ids of a request (same two-path branch as the lfm2moe
+/// AR path): the chat template rendered with an explicit `<bos>`, or the raw
+/// prompt when the template fails (a tools request fails instead: a raw
+/// fallback would drop its tool declarations and history), BOS-prefixed.
+pub(crate) fn gemma4_prompt_ids(
+    m: &LoadedModel,
+    prompt: &str,
+    system_prompt: Option<&str>,
+    enable_thinking: bool,
+    tools: Option<&[serde_json::Value]>,
+    messages_history: Option<&[hipfire_runtime::prompt_frame::Message]>,
+) -> Result<Vec<u32>, String> {
+    let bos_tok = m
+        .state
+        .as_deref()
+        .and_then(|state| state.bos_id())
+        .ok_or("gemma4 bundle missing")?;
+    let tokenizer = m.tokenizer.as_ref().ok_or("tokenizer not loaded")?;
+    let tools_nonempty = tools.is_some_and(|t| !t.is_empty());
+    let mut ids: Vec<u32> = if let Some(template) = m.chat_template.as_ref() {
+        let frame = hipfire_runtime::prompt_frame::JinjaChatFrame {
+            tokenizer,
+            template,
+            system: system_prompt,
+            user: prompt,
+            enable_thinking,
+            bos_token: Some("<bos>"),
+            reasoning_strength: None,
+            reasoning_effort: None,
+        };
+        let render_result = if tools.is_some() || messages_history.is_some() {
+            let synthesized: Vec<hipfire_runtime::prompt_frame::Message>;
+            let messages_slice: &[hipfire_runtime::prompt_frame::Message] = match messages_history {
+                Some(h) => h,
+                None => {
+                    let mut v = Vec::new();
+                    if let Some(sys) = system_prompt {
+                        v.push(hipfire_runtime::prompt_frame::Message {
+                            role: hipfire_runtime::prompt_frame::Role::System,
+                            content: sys.to_string(),
+                            reasoning_content: None,
+                            name: None,
+                            rendered_name: None,
+                            tool_calls: Vec::new(),
+                            tool_call_id: None,
+                            tool_plan: String::new(),
+                        });
+                    }
+                    v.push(hipfire_runtime::prompt_frame::Message {
+                        role: hipfire_runtime::prompt_frame::Role::User,
+                        content: prompt.to_string(),
+                        reasoning_content: None,
+                        name: None,
+                        rendered_name: None,
+                        tool_calls: Vec::new(),
+                        tool_call_id: None,
+                        tool_plan: String::new(),
+                    });
+                    synthesized = v;
+                    &synthesized
+                }
+            };
+            openai_template_messages(messages_slice)
+                .and_then(|values| frame.render_message_values(values, tools, None))
+        } else {
+            frame.render()
+        };
+        match render_result {
+            Ok(rendered) => tokenizer.encode(&rendered),
+            Err(e) if tools_nonempty => {
+                return Err(format!(
+                    "gemma4 chat template render failed for a tools request: {e}"
+                ))
+            }
+            Err(e) => {
+                eprintln!(
+                    "[daemon] jinja render failed in gemma4 path ({e}) —                          falling back to BOS + raw prompt"
+                );
+                tokenizer.encode(prompt)
+            }
+        }
+    } else {
+        tokenizer.encode(prompt)
+    };
+    if ids.first() != Some(&bos_tok) {
+        ids.insert(0, bos_tok);
+    }
+    Ok(ids)
+}
+
+/// The ids that end a Gemma 4 turn (see `generate_gemma4` item 4):
+/// `bundle.eos_tok` (`<end_of_turn>` / `<turn|>`, resolved at load), the
+/// config's `<eos>` (id 1), the documented 106, and `<|tool_response>`,
+/// which ends a tool-call turn (the client sends the response).
+pub(crate) fn gemma4_stop_set(m: &LoadedModel) -> Vec<u32> {
+    let mut s = m
+        .state
+        .as_deref()
+        .map_or_else(Vec::new, |state| state.eos_ids());
+    if s.is_empty() {
+        return s;
+    }
+    if !s.contains(&106) {
+        s.push(106);
+    }
+    if let Some(tool_response) = m
+        .tokenizer
+        .as_ref()
+        .and_then(|t| t.special_token_id("<|tool_response>"))
+    {
+        s.push(tool_response);
+    }
+    s.sort_unstable();
+    s.dedup();
+    s
 }
 
 /// Why a Gemma 4 load cannot serve `tools`, or `None` when it can. Tools need
@@ -2878,19 +2958,11 @@ fn generate_gemma4_spec(
     logprobs_top_k: Option<usize>,
 ) {
     if let Some(spec) = m.speculator.as_mut() {
-        spec.configure_request(SpecRequestConfig {
-            temp: sampler_cfg.temperature,
-            top_p: sampler_cfg.top_p,
-            top_k: sampler_cfg.top_k,
-            min_p: sampler_cfg.min_p.unwrap_or(0.0),
-            rng_seed: request_seed as u64,
-            repeat_penalty: sampler_cfg.repeat_penalty,
-            repeat_window: sampler_cfg.repeat_window,
-            presence_penalty: sampler_cfg.presence_penalty,
-            frequency_penalty: sampler_cfg.frequency_penalty,
-            logprobs: logprobs_top_k.is_some(),
-            ..SpecRequestConfig::default()
-        });
+        spec.configure_request(gemma4_spec_config(
+            sampler_cfg,
+            request_seed,
+            logprobs_top_k.is_some(),
+        ));
     }
     // Host mirrors match the reused prefix; the bundle owns device state.
     let prompt_tokens = prompt_ids.len();
@@ -2959,6 +3031,82 @@ fn generate_gemma4_spec(
             state.session_commit();
         }
     }
+}
+
+/// The EAGLE drafter's request configuration: the request's sampler
+/// (temperature, top-p/k, min-p, penalties, seed) and logprobs.
+pub(crate) fn gemma4_spec_config(
+    sampler_cfg: &hipfire_runtime::sampler::SamplerConfig,
+    request_seed: u32,
+    logprobs: bool,
+) -> SpecRequestConfig {
+    SpecRequestConfig {
+        temp: sampler_cfg.temperature,
+        top_p: sampler_cfg.top_p,
+        top_k: sampler_cfg.top_k,
+        min_p: sampler_cfg.min_p.unwrap_or(0.0),
+        rng_seed: request_seed as u64,
+        repeat_penalty: sampler_cfg.repeat_penalty,
+        repeat_window: sampler_cfg.repeat_window,
+        presence_penalty: sampler_cfg.presence_penalty,
+        frequency_penalty: sampler_cfg.frequency_penalty,
+        logprobs,
+        ..SpecRequestConfig::default()
+    }
+}
+
+/// The EAGLE route's `done` fields for an engine-loop request, as
+/// [`generate_gemma4_spec`] writes them (`tau`: tokens committed per window).
+pub(crate) fn gemma4_eagle_engine_done(
+    done: &mut serde_json::Value,
+    s: &crate::engine::spec::SpecDone,
+) {
+    let t = &s.tally;
+    let tau = if t.windows > 0 {
+        (t.accepted + t.windows) as f64 / t.windows as f64
+    } else {
+        0.0
+    };
+    done["spec"] = "gemma4_eagle".into();
+    done["rounds"] = t.windows.into();
+    done["tau"] = ((tau * 1000.0).round() / 1000.0).into();
+    done["draft_len"] = s.block.into();
+}
+
+/// Why a Gemma 4 request does not go to the EAGLE speculator (`drafter`);
+/// `None`: it does. It needs the developer opt-in `HIPFIRE_GEMMA4_EAGLE=1`,
+/// no tools, and one verify block past its budget within `cache_cap`. Greedy
+/// ones commit the target's batched verify argmax, which can differ from AR
+/// decode on near-tied logits; sampled and penalized ones draw each verify
+/// row with the AR sampler.
+pub(crate) fn gemma4_eagle_declines(
+    drafter: Option<&dyn hipfire_runtime::spec::Speculator>,
+    tools: bool,
+    temp: f32,
+    prompt_len: usize,
+    max_tokens: usize,
+    cache_cap: usize,
+) -> Option<&'static str> {
+    if tools {
+        return Some("a request with tools decodes AR");
+    }
+    if hipfire_config::developer_var("HIPFIRE_GEMMA4_EAGLE")
+        .ok()
+        .as_deref()
+        != Some("1")
+    {
+        return Some("EAGLE verify needs HIPFIRE_GEMMA4_EAGLE=1");
+    }
+    let Some(s) = drafter else {
+        return Some("no speculator is attached");
+    };
+    if temp > 1e-6 && s.requires_greedy() {
+        return Some("the drafter verifies greedy requests only");
+    }
+    if !spec_ctx_request_fits(prompt_len, max_tokens, s.block_size(), cache_cap) {
+        return Some("prompt + budget + one verify block exceed max_seq");
+    }
+    None
 }
 
 /// Muse Glimmer dense text (arch_id=14) eager AR path.

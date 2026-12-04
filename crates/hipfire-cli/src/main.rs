@@ -36,9 +36,9 @@ use std::os::unix::process::CommandExt;
 use std::{
     collections::{BTreeMap, BTreeSet},
     env,
-    ffi::OsString,
+    ffi::{OsStr, OsString},
     fs,
-    io::{self, IsTerminal, Read, Write},
+    io::{self, BufRead, IsTerminal, Read, Write},
     path::{Path, PathBuf},
     process::{Child, Command},
     sync::{
@@ -819,8 +819,8 @@ pub(crate) struct BenchArgs {
     /// unchanged.
     #[arg(long = "min-tokens")]
     min_tokens: Option<usize>,
-    /// Send this wire `seed` on every standard-bench generate request
-    /// (warmups and measured runs). Absent sends no seed.
+    /// Send this wire `seed` on every generate request (warmups and measured
+    /// runs, the `--concurrency` sweep included). Absent sends no seed.
     #[arg(long, value_name = "U64")]
     seed: Option<u64>,
     /// Sweep closed-loop concurrency levels, e.g. `1,2,4,8`: at each level K,
@@ -850,6 +850,10 @@ pub(crate) struct BenchArgs {
     /// 48 `betterbench`); request i is prompt i modulo the shape's list.
     #[arg(long, value_name = "N")]
     num_prompts: Option<usize>,
+    /// `--concurrency` system message for every conversation (overrides
+    /// `prompt.system`).
+    #[arg(long)]
+    system: Option<String>,
     /// `--concurrency` sampling temperature (default 0 `steady`, 0.7
     /// `betterbench`).
     #[arg(long)]
@@ -1081,7 +1085,16 @@ impl Paths {
 }
 
 fn main() {
-    finish_command(run());
+    if env::args_os().nth(1).as_deref() == Some(OsStr::new("__bench-parse-wire")) {
+        let stdin = io::stdin();
+        let stdout = io::stdout();
+        finish_command(parse_wire_lines(
+            stdin.lock(),
+            io::BufWriter::new(stdout.lock()),
+        ));
+    } else {
+        finish_command(run());
+    }
 }
 
 fn finish_command(result: Result<()>) {
@@ -1099,6 +1112,30 @@ fn finish_command(result: Result<()>) {
         std::process::exit(code);
     }
 }
+
+fn parse_wire_lines(mut reader: impl BufRead, mut writer: impl Write) -> Result<()> {
+    let mut line = String::new();
+    loop {
+        line.clear();
+        // Stop at the same read error as the live reader, but fail offline
+        // replay: a prefix cannot rule out terminals later in the sealed tape.
+        if reader
+            .read_line(&mut line)
+            .context("read complete wire tape")?
+            == 0
+        {
+            break;
+        }
+        serde_json::to_writer(
+            &mut writer,
+            &hipfire_client::parse_wire_line(&line).unwrap_or(serde_json::Value::Null),
+        )?;
+        writer.write_all(b"\n")?;
+    }
+    writer.flush()?;
+    Ok(())
+}
+
 fn run() -> Result<()> {
     let cli = Cli::parse_from(env::args_os().map(|argument| {
         if argument == "-md" {
@@ -7319,6 +7356,9 @@ fn bench_concurrency_command(paths: &Paths, args: &BenchArgs, spec: &str) -> Res
         "batch" => BackendSel::Batch,
         _ => BackendSel::Both,
     };
+    if std::env::var_os("TAP_PENDING_OUT").is_some() && matches!(backend_sel, BackendSel::Both) {
+        bail!("TAP_PENDING_OUT requires selecting one concurrency backend");
+    }
     let arms: Vec<WorkloadSel> = match args.workload.as_str() {
         "stateless" => vec![WorkloadSel::Stateless],
         "multiturn" => vec![WorkloadSel::Multiturn],
@@ -7354,14 +7394,18 @@ fn bench_concurrency_command(paths: &Paths, args: &BenchArgs, spec: &str) -> Res
     if let Some(t) = args.temperature {
         workload.sampling.temperature = t;
     }
-    // The load-time knobs `hipfire serve` reads from the same configuration:
-    // its default system prompt and the VMM batch route parameters.
+    // `--seed` reaches the concurrency sweep too: a seeded sampled sweep is
+    // reproducible per request (C1 == CN is checkable at temperature > 0).
+    if args.seed.is_some() {
+        workload.sampling.seed = args.seed;
+    }
+    // Resolve `prompt.system` and the VMM batch settings the same way as `serve`.
     let registry = load_registry(&paths.registry).registry;
     let (tag, entry) = registry_entry_for_path(paths, &registry, &args.model)
         .map(|(tag, entry)| (Some(tag.to_owned()), Some(entry.clone())))
         .unwrap_or((None, None));
     let resolved = resolved_for_model(paths, &args.model, tag.as_deref(), entry.as_ref())?;
-    if let Some(system) = request_string(&resolved, "prompt.system", None)? {
+    if let Some(system) = request_string(&resolved, "prompt.system", args.system.clone())? {
         workload.inject_system(&system);
     }
 
@@ -7383,6 +7427,7 @@ fn bench_concurrency_command(paths: &Paths, args: &BenchArgs, spec: &str) -> Res
     eprintln!("  sampling:    {:?}", workload.sampling);
 
     let mut out: Vec<Point> = Vec::new();
+    let mut tap_report = None;
 
     // The backends run STRICTLY SEQUENTIALLY, and the scopes below enforce
     // it. Each holds a full copy of the model's weights -- 18.7 GB for a
@@ -7411,6 +7456,7 @@ fn bench_concurrency_command(paths: &Paths, args: &BenchArgs, spec: &str) -> Res
             Ok(mut d) => {
                 eprintln!("  slots backend up ({max_k} slots)");
                 let r = sweep_backend(&mut d, &workload, &arms, &points, args.runs, &mut out);
+                tap_report = d.take_tap_report();
                 // Free the weights before the next backend loads its own copy,
                 // even on the error path.
                 drop(d);
@@ -7434,6 +7480,7 @@ fn bench_concurrency_command(paths: &Paths, args: &BenchArgs, spec: &str) -> Res
         let mut d = Driver::sequential(engine, max_k, args.reasoning_on);
         eprintln!("  noslots backend up (one request at a time)");
         let r = sweep_backend(&mut d, &workload, &arms, &points, args.runs, &mut out);
+        tap_report = d.take_tap_report();
         drop(d);
         r?;
     }
@@ -7460,17 +7507,23 @@ fn bench_concurrency_command(paths: &Paths, args: &BenchArgs, spec: &str) -> Res
                     field("continuous_batch_spec_mode"),
                     field("continuous_batch_row_budget"),
                 );
-                sweep_backend(&mut d, &workload, &arms, &points, args.runs, &mut out)?;
+                let r = sweep_backend(&mut d, &workload, &arms, &points, args.runs, &mut out);
+                tap_report = d.take_tap_report();
+                r?;
             }
             Err(e) => eprintln!("  batch backend unavailable: {e}"),
         }
     }
 
     if args.json {
-        println!(
-            "{}",
-            serde_json::to_string_pretty(&render_json(&out, shape))?
-        );
+        let mut report = render_json(&out, shape);
+        if let Some((tap_pending, tap_warmup_keys)) = tap_report {
+            report["tap_pending"] = serde_json::json!(tap_pending);
+            report["tap_warmup_keys"] = serde_json::json!(tap_warmup_keys);
+            report["tap_invocation"] = serde_json::json!(env::var("TAP_INVOCATION")?);
+            report["tap_num_prompts"] = serde_json::json!(workload.measure.len());
+        }
+        println!("{}", serde_json::to_string_pretty(&report)?);
     } else {
         println!("{}", render_table(&out, shape));
     }
@@ -8678,6 +8731,7 @@ fn profile_command(paths: &Paths, args: ProfileArgs) -> Result<()> {
             bench_shape: "steady".to_owned(),
             bb_corpus: None,
             num_prompts: None,
+            system: None,
             temperature: None,
             prompt: Vec::new(),
             prompt_file: None,
@@ -11027,6 +11081,29 @@ fn registry_source(source: RegistrySource) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn bench_wire_parser_preserves_lines_and_stops_at_invalid_utf8() {
+        let mut output = Vec::new();
+        parse_wire_lines(
+            std::io::Cursor::new(&b" {\"a\":1} \n\nnot-json\n{\"b\":2}\n"[..]),
+            &mut output,
+        )
+        .unwrap();
+        assert_eq!(output, b"{\"a\":1}\nnull\nnull\n{\"b\":2}\n");
+
+        output.clear();
+        let err = parse_wire_lines(
+            std::io::Cursor::new(&b"{\"a\":1}\n\xff\n{\"b\":2}\n"[..]),
+            &mut output,
+        )
+        .unwrap_err();
+        assert_eq!(
+            err.downcast_ref::<io::Error>().unwrap().kind(),
+            io::ErrorKind::InvalidData
+        );
+        assert_eq!(output, b"{\"a\":1}\n");
+    }
 
     /// The Givens asym KV names and the `asymN`/`turboN` aliases were removed in
     /// 0.5.0: `--kv-k` rejects them naming the removal and the replacement,
@@ -20195,6 +20272,7 @@ effort = "high"
             bench_shape: "steady".to_owned(),
             bb_corpus: None,
             num_prompts: None,
+            system: None,
             temperature: None,
             prompt,
             prompt_file,

@@ -1092,6 +1092,7 @@ impl Carrier for Qwen4Carrier {
                         meta.tokenizer.special_token_id("</think>"),
                         true,
                         verify_rows,
+                        loaded.bundle.spec_verify_rows_cap(),
                         loaded.bundle.state_format().gdn,
                         loaded.measured_load_identity.clone(),
                     )
@@ -1437,6 +1438,7 @@ fn qwen4_native_mtp_speculator(
     think_close: Option<u32>,
     ngram_modifier: bool,
     verify_rows: usize,
+    physical_verify_rows: usize,
     gdn: hipfire_arch_qwen4::GdnStateFormat,
     measured_load_identity: Option<
         std::sync::Arc<hipfire_arch_qwen4::measured_identity::Qwen4MeasuredLoadIdentity>,
@@ -1505,6 +1507,7 @@ fn qwen4_native_mtp_speculator(
         think_close,
         ngram,
         copy_lane,
+        (verify_rows, physical_verify_rows),
         gdn,
         measured_load_identity,
     )
@@ -11751,6 +11754,7 @@ fn load_qwen4_pp_model(src: ModelSource, ctx: &mut LoadCtx) -> Result<LoadedMode
             meta.tokenizer.special_token_id("</think>"),
             false,
             rdna_compute::prefill_invariant::qwen4_row_exact_verify_rows(&ctx.gpu.arch),
+            bundle.spec_verify_rows_cap(),
             bundle.state_format().gdn,
             None,
         )

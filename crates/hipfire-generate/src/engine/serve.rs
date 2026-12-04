@@ -1,0 +1,2597 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright (c) 2026 Kaden Schutt
+// hipfire — see LICENSE and NOTICE in the project root.
+
+//! The daemon side of the engine's N-request scheduler: the staged
+//! continuous-batch admissions (`ContinuousBatchScheduler`) feed
+//! [`Scheduler`], whose ticks run on the load's one-owner mesh through its
+//! family ([`MeshFamily`]) and the family's lanes ([`MeshLanes`]). Every
+//! request keeps the singleton engine route's contract: its own RNG, the
+//! batch of one's prompt cadence and session restore on the resident state,
+//! `loop: engine` on its terminal. Between ticks the driver settles client
+//! terminals, aborts queued requests, drains the inbox and admits arrivals.
+//!
+//! A request that finished on the resident state keeps it until the client
+//! commits its terminal: the commit then keeps its conversation live in the
+//! session cache, as the singleton does, and moves it into a lane record. A
+//! request that finished in a lane keeps that lane as its conversation's
+//! record once committed ([`LaneRecord`]); a cancel frees it.
+
+use super::chatml::{ChatMl, ChatMlStream, Host, WireProtocol};
+use super::gemma::{Gemma4Stream, Gemma4Wire};
+use super::sched::{Batch, Ended, Place, Scheduler};
+use super::spec::{DraftForwards, Plan, SpecDone, SpecRequest};
+use super::{admit_budget, DoneMetrics, Exit, Fallback, Finish, Next, RequestRun, Verdict};
+use crate::ar::*;
+use crate::batch::{drain_qwen_batch_inbox, is_vmm_batch_request_eligible, publish_terminal};
+use crate::common::{
+    emit_fail_closed_error_for_route, fit_max_tokens_if, RollbackEpilogue,
+    UNATTESTED_CANCEL_MESSAGE,
+};
+use hipfire_engine::emit::*;
+use hipfire_engine::scheduler::*;
+use hipfire_engine::terminal::*;
+use hipfire_loader::{AsstTurnCache, LoadedModel};
+use hipfire_runtime::arch_model::ArchModel;
+use hipfire_runtime::mesh_family::{
+    DecodeOut, LaneRecord, LaneTransferError, MeshFamily, MeshLanes, MeshRequest, MeshRunner,
+};
+use hipfire_runtime::multi_gpu::Gpus;
+use hipfire_runtime::sampler::SamplerConfig;
+use hipfire_runtime::session_cache::SessionRoute;
+use hipfire_runtime::spec::Speculator;
+use hipfire_runtime::tokenizer::Tokenizer;
+use std::io::{Stdout, Write};
+use std::ops::Range;
+use std::time::{Duration, Instant};
+
+/// Serve the staged continuous batch of `route` (Qwen4 AR or Gemma 4 AR) on
+/// the engine loop until no request is queued or live. `Err`: a
+/// driver-level failure; every request it held got its terminal.
+pub fn drive(
+    sched: &mut ContinuousBatchScheduler,
+    gpu: &mut rdna_compute::Gpu,
+    m: &mut LoadedModel,
+    params: VmmBatchParams,
+    route: GenerationRoute,
+    stdout: &mut Stdout,
+    inbox: &mut DaemonInbox,
+) -> Result<(), BatchDriveError> {
+    let _serving = m.ple_serving_guard();
+    // Every RequestRun samples with its own config and RNG: no cohort gate.
+    sched.per_lane_sampling = true;
+    let n_layers = m
+        .state
+        .as_deref_mut()
+        .and_then(|state| state.mesh_family())
+        .map(|family| family.n_layers())
+        .ok_or("the model declares no engine family")
+        .map_err(|e| BatchDriveError::Gpu(e.into()))?;
+    let mut driver = Driver {
+        lives: (0..sched.max_batch).map(|_| None).collect(),
+        core: Scheduler::new(
+            route == GenerationRoute::Qwen4Ar
+                && m.speculator.as_ref().is_some_and(|d| d.name() == "mtp"),
+        ),
+        max_batch_tokens: params.max_batch_tokens,
+        route,
+        gpu_arch: gpu.arch.clone(),
+        poisoned: false,
+    };
+    let result = super::run::on_one_owner(m, gpu, n_layers, |m, runner, gpus| {
+        let result = driver.serve(sched, m, runner, gpus, stdout, inbox);
+        if let Err(error) = &result {
+            driver.fail_all(sched, m, runner, gpus, stdout, error);
+        }
+        result
+    })
+    .and_then(|result| result);
+    // An unattested rollback poisons the batch: the daemon drops the scheduler.
+    result.map_err(|error| match driver.poisoned {
+        true => BatchDriveError::Poisoned(error),
+        false => BatchDriveError::Gpu(error),
+    })
+}
+
+/// One admitted request's host side.
+struct Live {
+    key: AttemptKey,
+    admission: BatchGeneration,
+    prompt: Vec<u32>,
+    budget: usize,
+    sampler: SamplerConfig,
+    seed: u32,
+    wire: Wire,
+    /// Lane identity (unique per request).
+    tag: u64,
+    t0: Instant,
+    reused: usize,
+    prompt_done: Option<Instant>,
+    /// Its outputs while it is on the resident state.
+    request: Option<MeshRequest>,
+    /// Finished, its state still where it ran (`Resident` or `Lane`) until
+    /// the terminal settles.
+    held: Option<Place>,
+    /// The committed conversation and stream kept past `commit_ready`.
+    history: Vec<u32>,
+    streamed: Vec<u32>,
+    /// A speculative request: its drafter's configuration and `done` fields.
+    spec: Option<SpecRequest>,
+    /// The session route its drafter resumes on.
+    spec_route: Option<SessionRoute>,
+    /// An unrepaired terminal window reset its live state.
+    invalidated: bool,
+    /// A speculative request in a window lane: its drafter's `done` fields
+    /// at the park, its lane windows counted on.
+    lane_spec: Option<SpecDone>,
+    /// The steps by which it left the route it asked for, once each.
+    fallback: Vec<(Fallback, String)>,
+}
+
+impl Live {
+    fn fell_back(&mut self, step: Fallback, reason: &str) {
+        if self.fallback.iter().all(|(s, _)| *s != step) {
+            eprintln!("[engine] {}: {} ({reason})", self.key.id, step.kind());
+            self.fallback.push((step, reason.to_string()));
+        }
+    }
+
+    fn fallback_steps(&self) -> Vec<serde_json::Value> {
+        self.fallback
+            .iter()
+            .map(|(step, reason)| serde_json::json!({ "kind": step.kind(), "reason": reason }))
+            .collect()
+    }
+
+    /// Its fallbacks on `done` (and so on its `commit_ready`).
+    fn stamp_fallback(&self, done: &mut serde_json::Value) {
+        if !self.fallback.is_empty() {
+            done["fallback"] = self.fallback_steps().into();
+        }
+    }
+
+    /// It is the thread's current request for terminal stamping, with
+    /// exactly its fallbacks (a cancel's `done`, [`emit_engine_cancel`]).
+    fn publish_fallback(&self) {
+        hipfire_runtime::semantic::set_fallback(
+            &self.key.id,
+            self.key.attempt_id,
+            self.fallback_steps(),
+        );
+    }
+}
+
+/// A request's wire protocol and its stream state, as its route declares it.
+enum Wire {
+    /// Qwen4 AR.
+    ChatMl {
+        started_in_think: bool,
+        stop: Vec<String>,
+        min_tokens: usize,
+        max_think_tokens: usize,
+        eos: u32,
+        stream: Box<ChatMlStream>,
+    },
+    /// Gemma 4 AR.
+    Gemma {
+        enable_thinking: bool,
+        max_think_tokens: usize,
+        stop: Vec<u32>,
+        stream: Gemma4Stream,
+    },
+}
+
+impl Wire {
+    /// Whether the request sets a minimum token count or a think budget: the
+    /// driver then forces tokens, which a lane's windows never are.
+    fn forces_tokens(&self) -> bool {
+        match self {
+            Wire::ChatMl {
+                min_tokens,
+                max_think_tokens,
+                ..
+            } => *min_tokens > 0 || *max_think_tokens > 0,
+            Wire::Gemma {
+                max_think_tokens, ..
+            } => *max_think_tokens > 0,
+        }
+    }
+
+    fn emit(
+        &mut self,
+        host: &mut Host<'_>,
+        streamed: &mut Vec<u32>,
+        token: u32,
+    ) -> Result<(Verdict, Vec<u32>), String> {
+        match self {
+            Wire::ChatMl {
+                started_in_think,
+                stop,
+                min_tokens,
+                max_think_tokens,
+                eos,
+                stream,
+            } => {
+                let spec = ChatMl {
+                    started_in_think: *started_in_think,
+                    tools: false,
+                    stop,
+                    min_tokens: *min_tokens,
+                    max_think_tokens: *max_think_tokens,
+                    eos: std::slice::from_ref(eos),
+                };
+                stream.emit(&spec, host, streamed, token)
+            }
+            Wire::Gemma {
+                enable_thinking,
+                max_think_tokens,
+                stop,
+                stream,
+            } => {
+                let spec = Gemma4Wire {
+                    enable_thinking: *enable_thinking,
+                    max_think_tokens: *max_think_tokens,
+                    tools: false,
+                    stop,
+                };
+                let out = stream.emit(&spec, host, token)?;
+                if out.0 != Verdict::Eos {
+                    streamed.push(token);
+                }
+                Ok(out)
+            }
+        }
+    }
+
+    /// [`super::Emit::window_cap`] of the request's stream.
+    fn window_cap(&self) -> Option<usize> {
+        match self {
+            Wire::ChatMl {
+                started_in_think,
+                stream,
+                ..
+            } => stream.window_cap(*started_in_think),
+            Wire::Gemma { .. } => None,
+        }
+    }
+
+    fn finish(
+        &mut self,
+        out: &mut Stdout,
+        id: &str,
+        length: bool,
+    ) -> Result<(&'static str, Vec<hipfire_runtime::prompt_frame::ToolCall>), String> {
+        match self {
+            Wire::ChatMl { stream, .. } => stream.finish(out, length),
+            Wire::Gemma { stream, .. } => stream.finish(out, id, length),
+        }
+    }
+
+    /// After the client committed: store the turn for reuse (ChatML only).
+    fn commit_turn(&self, tokenizer: &Tokenizer, streamed: &[u32], cache: &mut AsstTurnCache) {
+        if let Wire::ChatMl {
+            started_in_think,
+            stop,
+            min_tokens,
+            max_think_tokens,
+            eos,
+            stream,
+        } = self
+        {
+            let spec = ChatMl {
+                started_in_think: *started_in_think,
+                tools: false,
+                stop,
+                min_tokens: *min_tokens,
+                max_think_tokens: *max_think_tokens,
+                eos: std::slice::from_ref(eos),
+            };
+            stream.commit_turn(&spec, tokenizer, streamed, cache);
+        }
+    }
+
+    fn stamp_done(&self, done: &mut serde_json::Value, metrics: &DoneMetrics) {
+        if let Wire::Gemma {
+            enable_thinking,
+            max_think_tokens,
+            stop,
+            ..
+        } = self
+        {
+            Gemma4Wire {
+                enable_thinking: *enable_thinking,
+                max_think_tokens: *max_think_tokens,
+                tools: false,
+                stop,
+            }
+            .stamp_done(done, metrics);
+        }
+    }
+}
+
+struct Driver {
+    lives: Vec<Option<Live>>,
+    core: Scheduler,
+    max_batch_tokens: usize,
+    route: GenerationRoute,
+    /// The device's arch (a drafter's n-gram takeover is per GPU).
+    gpu_arch: String,
+    /// A rollback was not attested: the resident state must never serve again.
+    poisoned: bool,
+}
+
+/// One tick's view of the model, the devices and the requests.
+struct Ctx<'a> {
+    sched: &'a mut ContinuousBatchScheduler,
+    lives: &'a mut [Option<Live>],
+    runner: &'a mut MeshRunner,
+    state: &'a mut dyn ArchModel,
+    gpus: &'a mut Gpus,
+    tokenizer: &'a Tokenizer,
+    stdout: &'a mut Stdout,
+    conversation: &'a mut Vec<u32>,
+    seq_pos: &'a mut usize,
+    spec_deferred_seed: &'a mut Option<hipfire_loader::DeferredSpecSeed>,
+    /// The load's drafter, while no speculative request owns it.
+    speculator: &'a mut Option<Box<dyn Speculator>>,
+    max_batch_tokens: usize,
+    route: GenerationRoute,
+    /// State moved and its reset did not complete. Stop before the next epoch.
+    transfer_failure: Option<String>,
+}
+
+static NEXT_TAG: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+impl Driver {
+    fn serve(
+        &mut self,
+        sched: &mut ContinuousBatchScheduler,
+        m: &mut LoadedModel,
+        runner: &mut MeshRunner,
+        gpus: &mut Gpus,
+        stdout: &mut Stdout,
+        inbox: &mut DaemonInbox,
+    ) -> Result<(), String> {
+        loop {
+            if let Some(reason) = runner.quarantined() {
+                return Err(format!(
+                    "engine mesh quarantined; process restart required: {reason}"
+                ));
+            }
+            let window_lane_committed = self.settle_terminals(sched, m, runner, gpus, stdout)?;
+            self.arrivals(sched, m, stdout, inbox)?;
+            // A client can refill the freed slot as soon as it reads `done`.
+            // Give it one inbox wait before the next long DFlash2 window.
+            if window_lane_committed
+                && sched.inbox.is_empty()
+                && sched.active_count() < sched.max_batch
+                && self.core.waits_for_refill()
+                && m.speculator.as_ref().is_some_and(|d| d.name() == "dflash2")
+            {
+                if let Ok(msg) = inbox.recv_timeout(Duration::from_millis(1)) {
+                    inbox.push_front(msg);
+                    self.arrivals(sched, m, stdout, inbox)?;
+                }
+            }
+            if sched.active_count() == 0 && sched.inbox.is_empty() {
+                return Ok(());
+            }
+            if !self.core.busy() {
+                // Only terminals awaiting their client are left.
+                std::thread::sleep(Duration::from_millis(1));
+                continue;
+            }
+            let mut ended = Vec::new();
+            if let Err(error) = self.tick(sched, m, runner, gpus, stdout, inbox, &mut ended) {
+                // Requests that ended before the error and were not settled
+                // hand their drafter back here: `fail_all` only reaches live
+                // runs.
+                for drafting in ended.into_iter().filter_map(|ended| ended.drafting) {
+                    m.speculator.get_or_insert(drafting.drafter);
+                }
+                return Err(error);
+            }
+        }
+    }
+
+    /// One tick: the prompt epochs, with requests that arrive while the
+    /// resident state is free joining its burst, then the lane epoch; every
+    /// request that ended is settled (and leaves `ended`).
+    #[allow(clippy::too_many_arguments)]
+    fn tick(
+        &mut self,
+        sched: &mut ContinuousBatchScheduler,
+        m: &mut LoadedModel,
+        runner: &mut MeshRunner,
+        gpus: &mut Gpus,
+        stdout: &mut Stdout,
+        inbox: &mut DaemonInbox,
+        ended: &mut Vec<Ended>,
+    ) -> Result<(), String> {
+        loop {
+            let mut ctx = Ctx::of(
+                &mut self.lives,
+                self.max_batch_tokens,
+                self.route,
+                sched,
+                m,
+                runner,
+                gpus,
+                stdout,
+            )?;
+            ended.extend(self.core.prompts(&mut ctx));
+            if let Some(error) = ctx.transfer_failure {
+                self.poisoned = true;
+                return Err(error);
+            }
+            if !self.core.takes_arrivals() || !self.arrivals(sched, m, stdout, inbox)? {
+                break;
+            }
+        }
+        let mut ctx = Ctx::of(
+            &mut self.lives,
+            self.max_batch_tokens,
+            self.route,
+            sched,
+            m,
+            runner,
+            gpus,
+            stdout,
+        )?;
+        ended.extend(self.core.lanes_step(&mut ctx));
+        let mut attested = Ok(());
+        for ended in ended.drain(..) {
+            attested = attested.and(ctx.settle(&mut self.core, ended));
+        }
+        attested.inspect_err(|_| self.poisoned = true)
+    }
+
+    /// Cancel the queued requests the client aborted, drain the inbox and
+    /// admit what the batch scheduler assigns. Whether it admitted any.
+    fn arrivals(
+        &mut self,
+        sched: &mut ContinuousBatchScheduler,
+        m: &mut LoadedModel,
+        stdout: &mut Stdout,
+        inbox: &mut DaemonInbox,
+    ) -> Result<bool, String> {
+        self.cancel_queued(sched, stdout);
+        let tokenizer = m.tokenizer.as_ref().ok_or("tokenizer missing")?;
+        let batch_size = sched.max_batch;
+        let barrier = drain_qwen_batch_inbox(
+            sched,
+            m,
+            batch_size,
+            is_vmm_batch_request_eligible,
+            tokenizer,
+            m.chat_template.as_ref(),
+            self.route,
+            stdout,
+            inbox,
+            true,
+        )?;
+        if let Some(barrier) = barrier {
+            inbox.push_front(barrier);
+        }
+        let mut admitted = false;
+        while let Some((key, ticket)) = sched.try_assign_one() {
+            self.admit(sched, m, stdout, key, ticket)?;
+            admitted = true;
+        }
+        Ok(admitted)
+    }
+
+    fn cancel_queued(&self, sched: &mut ContinuousBatchScheduler, stdout: &mut dyn Write) {
+        for key in sched.inbox.iter().cloned().collect::<Vec<_>>() {
+            let Some(admission) = sched.pending.get(&key).map(|req| req.admission) else {
+                continue;
+            };
+            if batch_check_abort(&key.id, key.attempt_id, admission) {
+                let _scope =
+                    BatchAttemptScope::enter_for_generation(&key.id, key.attempt_id, admission);
+                emit_generation_start(self.route, stdout, &key.id, false);
+                // Never admitted: a pre-admission cancel is legacy, as at the
+                // inbox drain, with no fallback (it left no route).
+                hipfire_runtime::semantic::set_fallback(&key.id, key.attempt_id, Vec::new());
+                publish_terminal(
+                    stdout,
+                    || sched.abort_queued(&key, admission),
+                    |out| {
+                        emit_generation_cancel(self.route, out, &key.id, 0);
+                    },
+                );
+            }
+        }
+    }
+
+    /// Render and admit `key` (its scheduler lane `ticket.lane` is Running);
+    /// a refusal is its terminal.
+    fn admit(
+        &mut self,
+        sched: &mut ContinuousBatchScheduler,
+        m: &mut LoadedModel,
+        stdout: &mut dyn Write,
+        key: AttemptKey,
+        ticket: LaneTicket,
+    ) -> Result<(), String> {
+        let idx = ticket.lane;
+        let req = sched
+            .pending
+            .get(&key)
+            .cloned()
+            .ok_or("assigned request missing")?;
+        let _scope =
+            BatchAttemptScope::enter_for_generation(&key.id, key.attempt_id, ticket.admission);
+        let route = self.route;
+        let refuse = |sched: &mut ContinuousBatchScheduler,
+                      stdout: &mut dyn Write,
+                      message: &str,
+                      class: &str| {
+            publish_terminal(
+                stdout,
+                || sched.abort_lane(idx, &key, ticket.admission),
+                |out| {
+                    emit_generation_error(route, out, Some(&key.id), message, class, false, true);
+                },
+            );
+        };
+        let rendered = match route {
+            GenerationRoute::Gemma4Ar => {
+                super::gemma::render_request(m, &req).map(|ids| (ids, false))
+            }
+            _ => crate::fn_batch::render_request(m, &req),
+        };
+        let (prompt, started_in_think) = match rendered {
+            Ok(rendered) => rendered,
+            Err((message, class)) => {
+                refuse(sched, stdout, &message, class);
+                return Ok(());
+            }
+        };
+        if prompt.is_empty() {
+            let message = format!("{} prompt rendered to zero tokens", route.name());
+            refuse(sched, stdout, &message, "validation");
+            return Ok(());
+        }
+        // A running speculative request holds the load's drafter.
+        let drafter = m.speculator.as_deref().or(self.core.drafter());
+        let qwen_inputs = (route == GenerationRoute::Qwen4Ar && drafter.is_some())
+            .then(|| crate::batch::batch_route_inputs(&req.original_msg, m, drafter));
+        let request_route = qwen_inputs.as_ref().map_or(route, select_generation_route);
+        let fit = req
+            .original_msg
+            .get("max_tokens_fit")
+            .and_then(|v| v.as_bool())
+            == Some(true);
+        let budget = match admit_lane_budget(
+            request_route,
+            fit,
+            prompt.len(),
+            req.max_tokens,
+            m.max_seq,
+            m.physical_cap,
+        ) {
+            Ok(budget) => budget,
+            Err(message) => {
+                let class = if req.max_tokens == 0 {
+                    "validation"
+                } else {
+                    "context_length"
+                };
+                refuse(sched, stdout, &message, class);
+                return Ok(());
+            }
+        };
+        let wire = if route == GenerationRoute::Gemma4Ar {
+            let spec = Gemma4Wire {
+                enable_thinking: super::gemma::enable_thinking(&req),
+                max_think_tokens: req.max_think_tokens,
+                tools: false,
+                stop: &[],
+            };
+            Wire::Gemma {
+                stream: Gemma4Stream::new(&spec),
+                enable_thinking: spec.enable_thinking,
+                max_think_tokens: spec.max_think_tokens,
+                stop: crate::dense::gemma4_stop_set(m),
+            }
+        } else {
+            let min_tokens = hipfire_runtime::stop_sequence::parse_min_tokens_field(
+                req.original_msg.get("min_tokens"),
+                req.max_tokens,
+            );
+            let stop =
+                hipfire_runtime::stop_sequence::parse_stop_field(req.original_msg.get("stop"))
+                    .map_err(|e| e.to_string());
+            let (min_tokens, stop) = match (min_tokens, stop) {
+                (Ok(min_tokens), Ok(stop)) => (min_tokens, stop),
+                (Err(message), _) | (_, Err(message)) => {
+                    refuse(sched, stdout, &message, "validation");
+                    return Ok(());
+                }
+            };
+            let eos = m
+                .state
+                .as_deref()
+                .and_then(|state| state.eos_ids().first().copied())
+                .ok_or("engine lanes need a model that declares its eos")?;
+            let stream = ChatMlStream::new(
+                &ChatMl {
+                    started_in_think,
+                    tools: false,
+                    stop: &stop,
+                    min_tokens,
+                    max_think_tokens: req.max_think_tokens,
+                    eos: &[eos],
+                },
+                &key.id,
+            );
+            Wire::ChatMl {
+                started_in_think,
+                stop,
+                min_tokens,
+                max_think_tokens: req.max_think_tokens,
+                eos,
+                stream: Box::new(stream),
+            }
+        };
+        let s = &req.sampling;
+        let sampler = SamplerConfig {
+            temperature: s.temp,
+            top_p: s.top_p,
+            repeat_penalty: s.repeat_penalty,
+            repeat_window: s.repeat_window,
+            presence_penalty: s.presence_penalty,
+            frequency_penalty: s.frequency_penalty,
+            blocked_tokens: Vec::new(),
+            top_k: s.top_k,
+            min_p: s.min_p,
+        };
+        let seed = request_seed_for(&key, req.client_seed);
+        let stops = matches!(&wire, Wire::ChatMl { stop, .. } if !stop.is_empty());
+        let spec = speculative(
+            m,
+            request_route,
+            qwen_inputs.as_ref(),
+            &sampler,
+            seed,
+            prompt.len(),
+            budget,
+            stops,
+            &self.gpu_arch,
+            drafter,
+        );
+        let (spec, declined) = match spec {
+            Ok(spec) => (Some(spec), None),
+            Err(declined) => (None, declined),
+        };
+        let tag = NEXT_TAG
+            .fetch_update(
+                std::sync::atomic::Ordering::Relaxed,
+                std::sync::atomic::Ordering::Relaxed,
+                |n| n.checked_add(1),
+            )
+            .map_err(|_| "engine lane tags are exhausted")?;
+        emit_generation_start(route, stdout, &key.id, started_in_think);
+        if let BatchLane::Running(lane) = &mut sched.lanes[idx] {
+            lane.prompt_len = prompt.len();
+        }
+        let live = Live {
+            seed,
+            key,
+            admission: ticket.admission,
+            prompt,
+            budget,
+            sampler,
+            wire,
+            tag,
+            t0: Instant::now(),
+            reused: 0,
+            prompt_done: None,
+            request: None,
+            held: None,
+            history: Vec::new(),
+            streamed: Vec::new(),
+            spec,
+            spec_route: None,
+            invalidated: false,
+            lane_spec: None,
+            fallback: Vec::new(),
+        };
+        let live = self.lives[idx].insert(live);
+        if let Some(reason) = declined {
+            live.fell_back(Fallback::SpecToAr, &reason);
+        }
+        self.core.admit(idx);
+        Ok(())
+    }
+
+    /// Settle every terminal awaiting its client: a commit emits `done` (and
+    /// keeps a resident request's conversation live), an abort or a deadline
+    /// cancels it.
+    fn settle_terminals(
+        &mut self,
+        sched: &mut ContinuousBatchScheduler,
+        m: &mut LoadedModel,
+        runner: &mut MeshRunner,
+        gpus: &mut Gpus,
+        stdout: &mut Stdout,
+    ) -> Result<bool, String> {
+        let mut window_lane_committed = false;
+        for idx in 0..sched.max_batch {
+            let BatchLane::AwaitingClient(t) = &sched.lanes[idx] else {
+                continue;
+            };
+            let (key, admission) = (t.key.clone(), t.ticket.admission);
+            let commit = if batch_check_abort(&key.id, key.attempt_id, admission)
+                || Instant::now() >= t.deadline
+            {
+                false
+            } else if batch_poll_decision(&key.id, key.attempt_id, admission)
+                == Some(ClientTerminalDecision::Commit)
+            {
+                true
+            } else {
+                continue;
+            };
+            let done = t.pending_done.clone();
+            #[cfg(feature = "serve-fault-inject")]
+            if commit {
+                inject_before_commit(&key, admission);
+            }
+            // A cancellation that wins the commit check still owns its state.
+            let commit = if commit && !sched.commit_lane_retain_terminal(idx, &key, admission) {
+                if batch_poll_decision(&key.id, key.attempt_id, admission)
+                    != Some(ClientTerminalDecision::Abort)
+                {
+                    self.poisoned = true;
+                    return Err("engine commit lost its terminal owner".into());
+                }
+                false
+            } else {
+                commit
+            };
+            let live = self.lives[idx]
+                .take()
+                .ok_or("awaiting terminal has no request")?;
+            // A cancel's `done` carries the request's fallbacks too.
+            live.publish_fallback();
+            let _scope =
+                BatchAttemptScope::enter_for_generation(&key.id, key.attempt_id, admission);
+            if !commit {
+                let released = match live.held {
+                    Some(Place::Resident) => {
+                        log_resident_cancel(live.tag);
+                        let LoadedModel {
+                            state,
+                            spec_deferred_seed,
+                            speculator,
+                            ..
+                        } = &mut *m;
+                        let state = state.as_deref_mut().ok_or("the model has no state")?;
+                        // An unrepaired terminal window left no live state to keep.
+                        let fed = if live.invalidated {
+                            0
+                        } else {
+                            live.history.len()
+                        };
+                        release_cancelled(
+                            state,
+                            runner,
+                            gpus,
+                            spec_deferred_seed,
+                            speculator,
+                            live.spec.is_some(),
+                            live.tag,
+                            &live.prompt,
+                            &live.history,
+                            fed,
+                            None,
+                        )
+                    }
+                    _ => {
+                        if let Some(lanes) = lanes_of(m) {
+                            cancel_lane(lanes, &mut runner.records, live.tag, &live.prompt);
+                        }
+                        Ok(())
+                    }
+                };
+                let generated = done.get("tokens").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
+                // An unattested state is never handed to the next request.
+                cancel(self.route, stdout, &key.id, generated, released, || {
+                    sched.abort_lane(idx, &key, admission)
+                })
+                .inspect_err(|_| self.poisoned = true)?;
+                if live.held == Some(Place::Resident) {
+                    self.core.release_resident();
+                }
+                continue;
+            }
+            let keeps_records = lanes_of(m).is_some_and(|lanes| lanes.keeps_records());
+            match live.held {
+                Some(Place::Resident) => {
+                    // The singleton's commit, then the conversation moves into
+                    // a lane record so another conversation's turn on the
+                    // resident state does not drop it. An unrepaired terminal
+                    // window left no live state: its snapshots only.
+                    let kept: &[u32] = if live.invalidated { &[] } else { &live.history };
+                    let LoadedModel {
+                        state, speculator, ..
+                    } = &mut *m;
+                    let state = state.as_deref_mut().ok_or("the model has no state")?;
+                    state.session_commit_live_mesh(gpus, kept);
+                    if keeps_records && !live.invalidated {
+                        if let Some(lanes) = state.mesh_family().and_then(|f| f.mesh_lanes()) {
+                            if let Err(error) = keep_record(
+                                lanes,
+                                runner,
+                                gpus,
+                                live.tag,
+                                &live.history,
+                                speculator.as_deref_mut().filter(|_| live.spec.is_some()),
+                            ) {
+                                self.poisoned = true;
+                                let error =
+                                    format!("engine record park failed; reload required: {error}");
+                                emit_generation_error(
+                                    self.route,
+                                    stdout,
+                                    Some(&key.id),
+                                    &error,
+                                    "gpu",
+                                    false,
+                                    false,
+                                );
+                                batch_clear_terminal_at_generation(
+                                    &key.id,
+                                    key.attempt_id,
+                                    admission,
+                                );
+                                return Err(error);
+                            }
+                        }
+                    }
+                    self.core.release_resident();
+                }
+                _ if keeps_records => runner.records.push(LaneRecord {
+                    tag: live.tag,
+                    tokens: live.history,
+                }),
+                _ => {
+                    if let Some(lanes) = lanes_of(m) {
+                        lanes.free_lane(live.tag);
+                    }
+                }
+            }
+            let tokenizer = m.tokenizer.as_ref().ok_or("tokenizer disappeared")?;
+            live.wire
+                .commit_turn(tokenizer, &live.streamed, &mut m.asst_turn_cache);
+            commit_terminal(self.route, stdout, &key, admission, &done);
+            window_lane_committed |= live.held == Some(Place::Lane) && live.spec.is_some();
+        }
+        Ok(window_lane_committed)
+    }
+
+    /// A driver-level failure: every request it holds gets its terminal.
+    fn fail_all(
+        &mut self,
+        sched: &mut ContinuousBatchScheduler,
+        m: &mut LoadedModel,
+        runner: &mut MeshRunner,
+        gpus: &mut Gpus,
+        stdout: &mut Stdout,
+        error: &str,
+    ) {
+        // A speculative request's drafter goes back to the load.
+        for drafting in self.core.take_drafting() {
+            m.speculator.get_or_insert(drafting.drafter);
+        }
+        for idx in 0..self.lives.len() {
+            let Some(live) = self.lives[idx].take() else {
+                continue;
+            };
+            if let Some(request) = live.request {
+                let _ = runner.end(request, gpus);
+            }
+            if let Some(lanes) = m
+                .state
+                .as_deref_mut()
+                .and_then(|state| state.mesh_family())
+                .and_then(|family| family.mesh_lanes())
+            {
+                lanes.free_lane(live.tag);
+            }
+            let _scope = BatchAttemptScope::enter_for_generation(
+                &live.key.id,
+                live.key.attempt_id,
+                live.admission,
+            );
+            emit_generation_error(
+                self.route,
+                stdout,
+                Some(&live.key.id),
+                error,
+                "gpu",
+                false,
+                false,
+            );
+        }
+        for (key, req) in &sched.pending {
+            let _scope =
+                BatchAttemptScope::enter_for_generation(&key.id, key.attempt_id, req.admission);
+            emit_generation_error(
+                self.route,
+                stdout,
+                Some(&key.id),
+                error,
+                "gpu",
+                false,
+                false,
+            );
+        }
+        sched.fail_all_active();
+    }
+}
+
+/// Free every conversation the engine keeps in a lane (a full reset).
+pub fn forget_records(m: &mut LoadedModel) {
+    let Some(records) = m
+        .engine
+        .as_mut()
+        .map(|runner| std::mem::take(&mut runner.records))
+    else {
+        return;
+    };
+    if let Some(lanes) = lanes_of(m) {
+        for record in records {
+            lanes.free_lane(record.tag);
+        }
+    }
+}
+
+/// The load's engine lanes, when its family staged them.
+fn lanes_of(m: &mut LoadedModel) -> Option<&mut dyn MeshLanes> {
+    m.state
+        .as_deref_mut()
+        .and_then(|state| state.mesh_family())
+        .and_then(|family| family.mesh_lanes())
+}
+
+fn admit_lane_budget(
+    route: GenerationRoute,
+    fit: bool,
+    prompt_len: usize,
+    max_tokens: usize,
+    max_seq: usize,
+    physical_cap: usize,
+) -> Result<usize, String> {
+    admit_budget(
+        prompt_len,
+        max_tokens,
+        max_seq,
+        |n, used, cap| match route {
+            // Gemma 4 emits two fewer tokens than legacy at the cap.
+            GenerationRoute::Gemma4Ar => n.min(cap.saturating_sub(used)),
+            // The singleton fits on the prompt alone; admission still checks the trailer.
+            GenerationRoute::Qwen4Spec => fit_max_tokens_if(fit, n, prompt_len, physical_cap),
+            _ => fit_max_tokens_if(fit, n, used, cap),
+        },
+    )
+}
+
+/// The speculative route a batched request takes on this load, as its
+/// singleton would: native Qwen4 MTP or DFlash2 (the route selector picks
+/// `Qwen4Spec`), or Gemma 4 EAGLE (the opt-in, one window past the budget
+/// fits). `Err(Some(reason))`: it decodes AR; `Err(None)`: no drafter.
+#[allow(clippy::too_many_arguments)]
+fn speculative(
+    m: &LoadedModel,
+    route: GenerationRoute,
+    qwen_inputs: Option<&GenerationRouteInputs>,
+    sampler: &SamplerConfig,
+    seed: u32,
+    prompt_len: usize,
+    budget: usize,
+    stops: bool,
+    gpu_arch: &str,
+    drafter: Option<&dyn Speculator>,
+) -> Result<SpecRequest, Option<String>> {
+    // `Err(None)`: no drafter; `Err(Some(reason))`: the request decodes AR.
+    let drafter = drafter.ok_or(None)?;
+    if route == GenerationRoute::Gemma4Ar {
+        // The Gemma 4 load sizes its state to `max_seq` (`load_gemma4_bundle`).
+        let cache_cap = m.max_seq;
+        if let Some(reason) = crate::dense::gemma4_eagle_declines(
+            Some(drafter),
+            false,
+            sampler.temperature,
+            prompt_len,
+            budget,
+            cache_cap,
+        ) {
+            return Err(Some(reason.to_string()));
+        }
+        return Ok(SpecRequest {
+            config: crate::dense::gemma4_spec_config(sampler, seed, false),
+            stamp: crate::dense::gemma4_eagle_engine_done,
+        });
+    }
+    match route {
+        GenerationRoute::Qwen4Spec => {
+            // Engine lanes stage on one card. Only Raon penalizes generated tokens alone.
+            let config = crate::qwen::qwen_spec_config(
+                m.arch_id,
+                false,
+                false,
+                drafter,
+                gpu_arch,
+                sampler,
+                u64::from(seed),
+                stops,
+                0.0,
+            );
+            if !crate::common::spec_ctx_request_fits(
+                prompt_len,
+                budget,
+                drafter.request_block_size(&config),
+                drafter.ctx_capacity().min(m.physical_cap),
+            ) {
+                return Err(Some(
+                    "prompt + budget + one draft block exceed the drafter's context".into(),
+                ));
+            }
+            Ok(SpecRequest {
+                config,
+                stamp: crate::qwen::qwen_spec_engine_done,
+            })
+        }
+        other => Err(Some(qwen_inputs.and_then(qwen4_spec_declines).map_or_else(
+            || format!("route {} does not verify drafts", other.name()),
+            str::to_string,
+        ))),
+    }
+}
+
+/// The record whose conversation `prompt` continues (the longest): its
+/// tokens are a proper prefix of `prompt`, the live-continuation rule.
+fn continued_record(records: &[LaneRecord], prompt: &[u32]) -> Option<usize> {
+    records
+        .iter()
+        .enumerate()
+        .filter(|(_, r)| r.tokens.len() < prompt.len() && prompt.starts_with(&r.tokens))
+        .max_by_key(|(_, r)| r.tokens.len())
+        .map(|(at, _)| at)
+}
+
+/// A cancelled lane request: its lane rewinds to its turn start and stays its
+/// conversation's record, as a resident cancel rolls back to the prior turn;
+/// a lane that cannot rewind is freed.
+fn cancel_lane(lanes: &mut dyn MeshLanes, records: &mut Vec<LaneRecord>, tag: u64, prompt: &[u32]) {
+    match lanes.rewind_point(tag) {
+        Some(at) if lanes.keeps_records() && at < prompt.len() => records.push(LaneRecord {
+            tag,
+            tokens: prompt[..at].to_vec(),
+        }),
+        _ => lanes.free_lane(tag),
+    }
+}
+
+/// Free a lane for a park when none is free: the oldest record gives its
+/// lane up. `false`: none is free and no record holds one.
+fn make_room(lanes: &mut dyn MeshLanes, records: &mut Vec<LaneRecord>) -> bool {
+    if lanes.free_lanes() > 0 {
+        return true;
+    }
+    if records.is_empty() {
+        return false;
+    }
+    lanes.free_lane(records.remove(0).tag);
+    true
+}
+
+/// Keep the resident conversation that just committed (`tokens`, live) as a
+/// lane record; without room it stays the resident live state alone.
+/// `drafter`: a speculative request's, whose state a window lane takes.
+fn keep_record(
+    lanes: &mut dyn MeshLanes,
+    runner: &mut MeshRunner,
+    gpus: &mut Gpus,
+    tag: u64,
+    tokens: &[u32],
+    drafter: Option<&mut (dyn Speculator + 'static)>,
+) -> Result<(), String> {
+    if park_record(lanes, gpus, &mut runner.records, tag, tokens, drafter)? {
+        runner.records.push(LaneRecord {
+            tag,
+            tokens: tokens.to_vec(),
+        });
+    }
+    Ok(())
+}
+
+/// Move the drained resident state into a conversation record. The record
+/// never decodes, so its seed is never run. The caller must quarantine the load
+/// after an unattested transfer or drafter reset.
+fn park_record(
+    lanes: &mut dyn MeshLanes,
+    gpus: &mut Gpus,
+    records: &mut Vec<LaneRecord>,
+    tag: u64,
+    ran: &[u32],
+    mut drafter: Option<&mut (dyn Speculator + 'static)>,
+) -> Result<bool, String> {
+    if !lanes.can_park_record(ran.len(), drafter.as_deref_mut()) || !make_room(lanes, records) {
+        return Ok(false);
+    }
+    let parked = match drafter {
+        Some(drafter) => lanes
+            .park_window(gpus, tag, ran, &[0], &mut *drafter, 0)
+            .map(|()| Some(drafter)),
+        None => lanes.park(gpus, tag, ran, &[], 0, 0).map(|()| None),
+    };
+    match parked {
+        Ok(Some(drafter)) => reset_parked_drafter(&mut gpus.devices[0], drafter)
+            .map(|()| true)
+            .inspect_err(|_| lanes.free_lane(tag)),
+        Ok(None) => Ok(true),
+        Err(LaneTransferError::Refused(error)) => {
+            eprintln!("[engine] conversation not kept in a lane: {error}");
+            Ok(false)
+        }
+        Err(LaneTransferError::Transferred(error)) => Err(error),
+    }
+}
+
+#[cfg(feature = "serve-fault-inject")]
+static PARKED_DRAFTER_RESET_FAULT: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+#[cfg(feature = "serve-fault-inject")]
+static BEFORE_COMMIT_FAULT: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+
+/// Test-only stdin controls for one-shot faults in the engine driver or a lane transfer.
+#[cfg(feature = "serve-fault-inject")]
+#[doc(hidden)]
+pub fn arm_test_faults(msg: &serde_json::Value) {
+    use hipfire_runtime::mesh_family::{arm_lane_transfer_fault, LaneTransferFault};
+    use std::sync::atomic::Ordering::Relaxed;
+    if msg.get("test_fault_engine_reset").and_then(|v| v.as_bool()) == Some(true) {
+        ENGINE_RESET_FAULT.store(true, Relaxed);
+    }
+    match msg.get("test_fault_engine").and_then(|v| v.as_str()) {
+        Some("after_park") => arm_lane_transfer_fault(LaneTransferFault::Park),
+        Some("after_unpark") => arm_lane_transfer_fault(LaneTransferFault::Unpark),
+        Some("parked_drafter_reset") => PARKED_DRAFTER_RESET_FAULT.store(true, Relaxed),
+        Some("late_abort") => BEFORE_COMMIT_FAULT.store(1, Relaxed),
+        Some("late_deadline") => BEFORE_COMMIT_FAULT.store(2, Relaxed),
+        _ => {}
+    }
+}
+
+#[cfg(feature = "serve-fault-inject")]
+fn inject_before_commit(key: &AttemptKey, admission: BatchGeneration) {
+    match BEFORE_COMMIT_FAULT.swap(0, std::sync::atomic::Ordering::Relaxed) {
+        1 => batch_apply_terminal_control("abort", &key.id, key.attempt_id),
+        2 => {
+            let deadline = batch_pending_deadline(&key.id, key.attempt_id, admission)
+                .expect("ready terminal has a deadline");
+            while Instant::now() < deadline {
+                std::thread::sleep(deadline.saturating_duration_since(Instant::now()));
+            }
+        }
+        _ => {}
+    }
+}
+
+fn transfer_failure(failed: &mut Option<String>, error: LaneTransferError) -> String {
+    match error {
+        LaneTransferError::Refused(error) => error,
+        LaneTransferError::Transferred(error) => {
+            *failed = Some(error);
+            "lane transfer left state unattested".into()
+        }
+    }
+}
+
+/// The drafter after its state moved into a lane: reset for the next
+/// request, the resident graphs re-captured (the legacy promotion's release).
+fn reset_parked_drafter(
+    gpu: &mut rdna_compute::Gpu,
+    drafter: &mut dyn Speculator,
+) -> Result<(), String> {
+    #[cfg(feature = "serve-fault-inject")]
+    if PARKED_DRAFTER_RESET_FAULT.swap(false, std::sync::atomic::Ordering::Relaxed) {
+        return Err("injected parked drafter reset fault".into());
+    }
+    let reset = drafter.reset(gpu);
+    crate::common::fail_closed_invalidate_graphs_and_replay(gpu);
+    gpu.replay.rearm_after_layout_growth();
+    reset.map_err(|error| format!("drafter reset after its park: {error}"))
+}
+
+/// `engine_loop_ab.py --batch` reads this line to prove which path a cancel
+/// took (tag N = the N-th `gen_start`): a lane cancel logs nothing.
+fn log_resident_cancel(tag: u64) {
+    eprintln!("[engine] request {tag} cancelled on the resident state");
+}
+
+/// A resident request the client cancelled, while it ran or at its terminal:
+/// one release for both, so the cancel keeps its own conversation at its
+/// turn's mark where it can. `history`: the
+/// tokens its turn committed (empty inside its prompt); `fed`: the rows its
+/// state ran. The state rewinds in a lane ([`park_cancelled`]); else a
+/// speculative target that keeps sessions keeps what it ran past the prompt
+/// live, as the legacy cancel does; else the resident state rolls back.
+/// After `keep_fed`, the next MTP request can run fewer AR-floor windows
+/// without a change in reuse or token IDs (HIPF-687).
+#[allow(clippy::too_many_arguments)]
+fn release_cancelled(
+    state: &mut dyn ArchModel,
+    runner: &mut MeshRunner,
+    gpus: &mut Gpus,
+    spec_deferred_seed: &mut Option<hipfire_loader::DeferredSpecSeed>,
+    speculator: &mut Option<Box<dyn Speculator>>,
+    spec: bool,
+    tag: u64,
+    prompt: &[u32],
+    history: &[u32],
+    fed: usize,
+    mut request: Option<MeshRequest>,
+) -> Result<(), String> {
+    // Inside its prompt the state holds the prompt rows it ran. Past it, a
+    // speculative state sits at its window's seed (`fed`); an AR run counts
+    // no decode rows in `fed`, and its drained state holds its whole turn.
+    let ran = match (history.len() >= prompt.len(), spec) {
+        (true, true) => &history[..fed.min(history.len())],
+        (true, false) => history,
+        (false, _) => &prompt[..fed.min(prompt.len())],
+    };
+    let drafter = speculator.as_deref_mut().filter(|_| spec);
+    let parked = state
+        .mesh_family()
+        .and_then(|family| family.mesh_lanes())
+        .and_then(|lanes| {
+            park_cancelled(lanes, runner, gpus, tag, prompt, ran, &mut request, drafter)
+        });
+    if let Some(parked) = parked {
+        return parked;
+    }
+    if spec {
+        if super::spec::keep_fed(state, gpus, history, fed, prompt.len()) {
+            return Ok(());
+        }
+        match speculator.as_deref_mut() {
+            Some(drafter) => reset_drafting(state, gpus, drafter, true)?,
+            None => return Err("the drafter did not come back".into()),
+        }
+    } else {
+        // The turn's prompt snapshots stay published, as `reset_drafting`
+        // keeps a speculative one's.
+        state.session_commit_live_mesh(gpus, &[]);
+    }
+    rollback(state, runner, gpus, spec_deferred_seed, request)
+}
+
+/// A resident request the client cancelled, its state drained after `ran`
+/// (its prompt's rows so far, or its whole turn): the state (a speculative
+/// request's with its `drafter`'s, [`park_record`]) moves into a lane, which
+/// rewinds to its turn's mark as a cancelled lane request's does
+/// ([`cancel_lane`]), so another conversation's turn on the resident state
+/// does not drop it. `None`: the request did not move to a lane. The caller
+/// tries `keep_fed` for speculative requests, then rolls back if it cannot
+/// keep the state. If all lanes were full, a park refused after `make_room`
+/// can still cost the oldest record.
+#[allow(clippy::too_many_arguments)]
+fn park_cancelled(
+    lanes: &mut dyn MeshLanes,
+    runner: &mut MeshRunner,
+    gpus: &mut Gpus,
+    tag: u64,
+    prompt: &[u32],
+    ran: &[u32],
+    request: &mut Option<MeshRequest>,
+    drafter: Option<&mut (dyn Speculator + 'static)>,
+) -> Option<Result<(), String>> {
+    // What the lane keeps after the park: the prompt up to its mark, or
+    // without a mark `ran` itself; a park that keeps nothing frees no record.
+    let keeps = match lanes.mark_for(ran) {
+        Some(at) => at < prompt.len(),
+        None => ran.len() < prompt.len(),
+    };
+    if !lanes.keeps_records() || ran.is_empty() || !keeps {
+        return None;
+    }
+    match park_record(lanes, gpus, &mut runner.records, tag, ran, drafter) {
+        Ok(true) => {}
+        Ok(false) => return None,
+        Err(error) => return Some(Err(error)),
+    }
+    if let Some(request) = request.take() {
+        if let Err(error) = runner.end(request, gpus) {
+            lanes.free_lane(tag);
+            return Some(Err(error));
+        }
+    }
+    if lanes.rewind_point(tag).is_none() && ran.len() < prompt.len() {
+        // Without a mark, keep only the prompt prefix that the park attested.
+        runner.records.push(LaneRecord {
+            tag,
+            tokens: ran.to_vec(),
+        });
+    } else {
+        cancel_lane(lanes, &mut runner.records, tag, prompt);
+    }
+    Some(Ok(()))
+}
+
+fn commit_terminal(
+    route: GenerationRoute,
+    stdout: &mut dyn Write,
+    key: &AttemptKey,
+    admission: BatchGeneration,
+    done: &serde_json::Value,
+) {
+    publish_terminal(
+        stdout,
+        || batch_clear_terminal_at_generation(&key.id, key.attempt_id, admission),
+        |out| {
+            emit_generation_done_value(route, out, done);
+        },
+    );
+}
+
+/// A cancel's terminal after its release: the engine `aborted` done when the
+/// release was attested, else the singleton's fail-closed error
+/// (`rolled_back: false`, no `done`) and `Err` so the driver stops serving
+/// the unattested state.
+fn cancel(
+    route: GenerationRoute,
+    stdout: &mut impl Write,
+    id: &str,
+    generated: usize,
+    released: Result<(), String>,
+    retire: impl FnOnce() -> bool,
+) -> Result<(), String> {
+    match released {
+        Ok(()) => {
+            publish_terminal(stdout, retire, |out| {
+                emit_engine_cancel(route, out, id, generated);
+            });
+            Ok(())
+        }
+        Err(error) => {
+            let epilogue = RollbackEpilogue {
+                rolled_back: false,
+                context: Some(error.clone()),
+            };
+            publish_terminal(stdout, retire, |mut out| {
+                emit_fail_closed_error_for_route(
+                    route,
+                    &mut out,
+                    Some(id),
+                    UNATTESTED_CANCEL_MESSAGE,
+                    "validation",
+                    false,
+                    &epilogue,
+                );
+            });
+            Err(unattested(error))
+        }
+    }
+}
+
+fn fail_execution(
+    route: GenerationRoute,
+    stdout: &mut dyn Write,
+    id: &str,
+    error: &str,
+    released: Result<(), String>,
+    retire: impl FnOnce() -> bool,
+) -> Result<(), String> {
+    publish_terminal(stdout, retire, |out| {
+        emit_generation_error(
+            route,
+            out,
+            Some(id),
+            &format!("{} engine: {error}", route.name()),
+            "gpu",
+            false,
+            released.is_ok(),
+        );
+    });
+    released.map_err(unattested)
+}
+
+fn unattested(error: String) -> String {
+    format!("engine rollback not attested; process restart required: {error}")
+}
+
+/// The speculative half of a resident rollback, ahead of [`rollback`]: a
+/// client `cancel` keeps the snapshots its prompt captured; the target's
+/// session state and the drafter reset.
+fn reset_drafting(
+    state: &mut dyn ArchModel,
+    gpus: &mut Gpus,
+    drafter: &mut dyn Speculator,
+    cancel: bool,
+) -> Result<(), String> {
+    if cancel {
+        state.session_commit_live_mesh(gpus, &[]);
+    }
+    let gpu = &mut gpus.devices[0];
+    state.reset_session_state(gpu)?;
+    drafter.reset(gpu)
+}
+
+/// Test-only (`serve-fault-inject`): the next [`rollback`] fails before any
+/// owner reset. Process-global and one-shot: the daemon's stdin reader arms
+/// it from an `abort` carrying `test_fault_engine_reset: true`.
+#[cfg(feature = "serve-fault-inject")]
+static ENGINE_RESET_FAULT: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+/// The attested rollback of the resident state (the singleton's): the
+/// request's outputs drained and freed, the deferred seed dropped, every
+/// owner reset. The assistant-turn cache stays: a turn that rolls back
+/// added nothing to it, and the prompts of other conversations render
+/// through it.
+fn rollback(
+    state: &mut dyn ArchModel,
+    runner: &mut MeshRunner,
+    gpus: &mut Gpus,
+    spec_deferred_seed: &mut Option<hipfire_loader::DeferredSpecSeed>,
+    request: Option<MeshRequest>,
+) -> Result<(), String> {
+    if let Some(request) = request {
+        let _ = runner.end(request, gpus);
+    }
+    *spec_deferred_seed = None;
+    let family = state
+        .mesh_family()
+        .ok_or("the model declares no engine family")?;
+    #[cfg(feature = "serve-fault-inject")]
+    if ENGINE_RESET_FAULT.swap(false, std::sync::atomic::Ordering::SeqCst) {
+        return Err("injected engine reset fault".into());
+    }
+    runner.reset(family, gpus)
+}
+
+impl<'a> Ctx<'a> {
+    #[allow(clippy::too_many_arguments)]
+    fn of(
+        lives: &'a mut [Option<Live>],
+        max_batch_tokens: usize,
+        route: GenerationRoute,
+        sched: &'a mut ContinuousBatchScheduler,
+        m: &'a mut LoadedModel,
+        runner: &'a mut MeshRunner,
+        gpus: &'a mut Gpus,
+        stdout: &'a mut Stdout,
+    ) -> Result<Self, String> {
+        let LoadedModel {
+            state,
+            tokenizer,
+            seq_pos,
+            conversation_tokens,
+            spec_deferred_seed,
+            speculator,
+            ..
+        } = m;
+        Ok(Self {
+            sched,
+            lives,
+            runner,
+            state: state.as_deref_mut().ok_or("the model has no state")?,
+            gpus,
+            tokenizer: tokenizer.as_ref().ok_or("tokenizer missing")?,
+            stdout,
+            conversation: conversation_tokens,
+            seq_pos,
+            spec_deferred_seed,
+            speculator,
+            max_batch_tokens,
+            route,
+            transfer_failure: None,
+        })
+    }
+
+    fn family(&mut self) -> Result<&mut dyn MeshFamily, String> {
+        self.state
+            .mesh_family()
+            .ok_or_else(|| "the model declares no engine family".to_string())
+    }
+
+    fn lanes(&mut self) -> Result<&mut dyn MeshLanes, String> {
+        self.family()?
+            .mesh_lanes()
+            .ok_or_else(|| "the load staged no engine lanes".to_string())
+    }
+
+    fn live(&mut self, idx: usize) -> &mut Live {
+        self.lives[idx]
+            .as_mut()
+            .expect("the scheduler names admitted requests")
+    }
+
+    /// [`rollback`] on this tick's borrows.
+    fn rollback(&mut self, request: Option<MeshRequest>) -> Result<(), String> {
+        rollback(
+            &mut *self.state,
+            self.runner,
+            self.gpus,
+            self.spec_deferred_seed,
+            request,
+        )
+    }
+
+    /// Give an ended request its terminal: release what its state held, then
+    /// `commit_ready` (finished) or the cancel / error.
+    /// `Err`: the resident rollback was not attested; the driver fails closed.
+    fn settle(&mut self, core: &mut Scheduler, ended: Ended) -> Result<(), String> {
+        let Ended {
+            idx,
+            place,
+            exit,
+            generated,
+            drafting,
+            fed,
+        } = ended;
+        let (key, admission) = {
+            let live = self.live(idx);
+            (live.key.clone(), live.admission)
+        };
+        let _scope = BatchAttemptScope::enter_for_generation(&key.id, key.attempt_id, admission);
+        // A speculative request's drafter goes back to the load, its windows
+        // stamped on a finished request's `done`.
+        let (done_spec, spec_reset) = match drafting {
+            Some(drafting) => {
+                let done_spec = (SpecDone::of(&drafting), drafting.invalidated);
+                *self.speculator = Some(drafting.drafter);
+                (Some(done_spec), true)
+            }
+            // A window lane's drafter went back at its park.
+            None => (self.live(idx).lane_spec.take().map(|s| (s, false)), false),
+        };
+        let exit = match exit {
+            Exit::Finished(finish) => match self.finish(idx, place, finish, generated, done_spec) {
+                Ok(()) => return Ok(()),
+                Err(error) => Exit::Failed(error),
+            },
+            exit => exit,
+        };
+        // An aborted resident request may leave epochs in flight; a failed
+        // drain of them is a device failure, not a client cancel.
+        let exit = match exit {
+            Exit::Aborted if place == Place::Resident => match self.runner.settle(self.gpus) {
+                Ok(()) => {
+                    log_resident_cancel(self.live(idx).tag);
+                    Exit::Aborted
+                }
+                Err(error) => Exit::Failed(format!("drain failed: {error}")),
+            },
+            exit => exit,
+        };
+        let live = self.lives[idx]
+            .take()
+            .expect("an ended request is admitted");
+        live.publish_fallback();
+        let released = match place {
+            Place::Resident if matches!(exit, Exit::Aborted) => {
+                let history = match &self.sched.lanes[idx] {
+                    BatchLane::Running(lane) => lane.conversation_tokens.as_slice(),
+                    _ => &[],
+                };
+                release_cancelled(
+                    &mut *self.state,
+                    self.runner,
+                    self.gpus,
+                    self.spec_deferred_seed,
+                    self.speculator,
+                    spec_reset,
+                    live.tag,
+                    &live.prompt,
+                    history,
+                    fed,
+                    live.request,
+                )
+            }
+            // A failed speculative request: target and drafter reset.
+            Place::Resident if spec_reset => match self.speculator.as_deref_mut() {
+                Some(drafter) => reset_drafting(&mut *self.state, self.gpus, drafter, false),
+                None => Err("the drafter did not come back".into()),
+            }
+            .and_then(|()| self.rollback(live.request)),
+            Place::Resident => self.rollback(live.request),
+            Place::Lane if matches!(exit, Exit::Aborted) => {
+                match self.state.mesh_family().and_then(|f| f.mesh_lanes()) {
+                    Some(lanes) => {
+                        cancel_lane(lanes, &mut self.runner.records, live.tag, &live.prompt);
+                        Ok(())
+                    }
+                    None => Err("the load staged no engine lanes".to_string()),
+                }
+            }
+            Place::Lane => self.lanes().map(|lanes| lanes.free_lane(live.tag)),
+            Place::Queued => Ok(()),
+        };
+        // Rolled back (or kept): the next request may take the resident state.
+        if place == Place::Resident {
+            core.release_resident();
+        }
+        match exit {
+            Exit::Aborted => cancel(
+                self.route,
+                self.stdout,
+                &key.id,
+                generated,
+                released,
+                || self.sched.abort_lane(idx, &key, admission),
+            ),
+            Exit::Failed(error) => {
+                fail_execution(self.route, self.stdout, &key.id, &error, released, || {
+                    self.sched.abort_lane(idx, &key, admission)
+                })
+            }
+            Exit::Finished(_) => unreachable!("handled above"),
+        }
+    }
+
+    /// A finished request: its stream flushed, its state kept where it ran
+    /// until the terminal settles (a lane then becomes its conversation's
+    /// record), its `done` staged and `commit_ready` written.
+    fn finish(
+        &mut self,
+        idx: usize,
+        place: Place,
+        finish: Finish,
+        generated: usize,
+        spec: Option<(SpecDone, bool)>,
+    ) -> Result<(), String> {
+        if place == Place::Resident {
+            // Greedy decode leaves its last epochs in flight.
+            if let Some(request) = self.live(idx).request.take() {
+                self.runner
+                    .end(request, self.gpus)
+                    .map_err(|error| format!("drain failed: {error}"))?;
+            }
+        }
+        let (slots, lane_capacity) = (self.sched.lanes.len(), self.sched.lane_capacity);
+        let stdout = &mut *self.stdout;
+        let live = self.lives[idx].as_mut().ok_or("finished request missing")?;
+        let (finish_reason, tool_calls) =
+            live.wire
+                .finish(stdout, &live.key.id, finish == Finish::Length)?;
+        let BatchLane::Running(lane) = &mut self.sched.lanes[idx] else {
+            return Err("a finished request's lane is not running".into());
+        };
+        let end = Instant::now();
+        let prompt_done = live.prompt_done.unwrap_or(end);
+        let millis = |d: Duration| d.as_secs_f64() * 1000.0;
+        let metrics = DoneMetrics {
+            prompt_tokens: live.prompt.len(),
+            cached_tokens: live.reused,
+            // The run's count (EOS excluded), as on a singleton: the lane's
+            // stream also holds the EOS id.
+            generated,
+            prefill_ms: millis(prompt_done - live.t0),
+            decode_ms: millis(end - prompt_done),
+            total_ms: millis(end - live.t0),
+        };
+        let mut done = metrics.done_value(&live.key.id, finish_reason);
+        live.wire.stamp_done(&mut done, &metrics);
+        live.stamp_fallback(&mut done);
+        live.publish_fallback();
+        if let (Some((spec_done, invalidated)), Some(spec)) = (spec, live.spec.as_ref()) {
+            (spec.stamp)(&mut done, &spec_done);
+            live.invalidated = invalidated;
+        }
+        stage_terminal_tool_calls(&mut done, finish_reason, &tool_calls);
+        attach_continuous_batch_route_evidence(
+            &mut done,
+            slots,
+            idx,
+            lane_capacity,
+            lane.max_active_lanes.max(1),
+        );
+        live.history = std::mem::take(&mut lane.conversation_tokens);
+        live.streamed = std::mem::take(&mut lane.streamed_tokens);
+        live.held = Some(place);
+        let ready = commit_ready_envelope(&done).ok_or("staged done is not an object")?;
+        if !self.sched.mark_awaiting_commit(idx, done) {
+            return Err("mark_awaiting_commit failed".into());
+        }
+        writeln!(self.stdout, "{ready}")
+            .and_then(|()| self.stdout.flush())
+            .map_err(|e| e.to_string())
+    }
+}
+
+impl Batch for Ctx<'_> {
+    /// The lanes minus those finished requests hold until their terminal
+    /// settles (records give their lane up on demand).
+    fn lane_capacity(&mut self) -> usize {
+        let held = self
+            .lives
+            .iter()
+            .flatten()
+            .filter(|live| live.held == Some(Place::Lane))
+            .count();
+        self.lanes()
+            .map_or(0, |lanes| lanes.lane_capacity().saturating_sub(held))
+    }
+
+    fn lane_rows(&mut self) -> usize {
+        let cap = self.max_batch_tokens;
+        self.lanes().map_or(0, |lanes| lanes.lane_rows().min(cap))
+    }
+
+    fn note_active_lanes(&mut self, idx: usize, active: usize) {
+        if let Some(BatchLane::Running(lane)) = self.sched.lanes.get_mut(idx) {
+            lane.max_active_lanes = lane.max_active_lanes.max(active);
+        }
+    }
+
+    fn row_budget(&mut self) -> usize {
+        self.max_batch_tokens
+    }
+
+    /// The singleton's request start on the resident state: the session plan
+    /// picks the reused prefix (restore, live continuation or reset).
+    fn begin(&mut self, idx: usize) -> Result<RequestRun, String> {
+        self.conversation.clear();
+        *self.seq_pos = 0;
+        let live = self.lives[idx]
+            .as_mut()
+            .ok_or("begin of a missing request")?;
+        let (prompt, budget) = (&live.prompt, live.budget);
+        // A parked lane must not displace a longer resident continuation.
+        let mut resident_reuse = None;
+        if let Some(at) = continued_record(&self.runner.records, prompt) {
+            let reused = match (live.spec.as_ref(), self.speculator.as_deref()) {
+                (Some(_), Some(drafter)) => Plan::reuse(&*self.state, drafter, prompt),
+                (Some(_), None) => 0,
+                (None, _) => self.state.session_plan(prompt, SessionRoute::Ar),
+            };
+            if reused > self.runner.records[at].tokens.len() {
+                resident_reuse = Some(reused);
+            } else {
+                let record = self.runner.records.remove(at);
+                if let Some(lanes) = self
+                    .state
+                    .mesh_family()
+                    .and_then(|family| family.mesh_lanes())
+                {
+                    let drafter: Option<&mut dyn Speculator> =
+                        match (&live.spec, self.speculator.as_mut()) {
+                            (Some(_), Some(drafter)) => Some(&mut **drafter),
+                            _ => None,
+                        };
+                    match lanes.unpark(self.gpus, record.tag, &record.tokens, drafter) {
+                        Ok(()) => {}
+                        Err(LaneTransferError::Refused(error)) => {
+                            eprintln!("[engine] lane record {} not continued: {error}", record.tag);
+                            lanes.free_lane(record.tag);
+                        }
+                        Err(error) => {
+                            return Err(transfer_failure(&mut self.transfer_failure, error));
+                        }
+                    }
+                }
+            }
+        }
+        if let Some(spec) = live.spec.as_ref() {
+            // Speculative: the drafter's session plan; the request owns the
+            // load's drafter until it ends ([`Ended::drafting`]).
+            if let Some(reason) = self.runner.quarantined() {
+                return Err(format!(
+                    "engine mesh quarantined; process restart required: {reason}"
+                ));
+            }
+            let drafter = self
+                .speculator
+                .as_deref_mut()
+                .ok_or("the load's drafter is held by another request")?;
+            let reused =
+                resident_reuse.unwrap_or_else(|| Plan::reuse(&*self.state, drafter, prompt));
+            let plan = Plan::new(drafter, reused, &spec.config, live.sampler.temperature)?;
+            let drafter = self.speculator.take().expect("checked above");
+            live.reused = plan.reused;
+            live.spec_route = plan.route;
+            return Ok(RequestRun::new(
+                prompt.len(),
+                plan.reused,
+                budget,
+                live.sampler.clone(),
+                live.seed,
+            )
+            .with_drafting(plan.drafting(drafter)));
+        }
+        self.state
+            .session_request_write_limit(prompt.len().saturating_add(budget).saturating_add(1));
+        let reused =
+            resident_reuse.unwrap_or_else(|| self.state.session_plan(prompt, SessionRoute::Ar));
+        let family = self
+            .state
+            .mesh_family()
+            .ok_or("the model declares no engine family")?;
+        // Kept from here on: a failed begin rolls back through it.
+        live.request = Some(self.runner.begin(&*family, self.gpus)?);
+        family.begin_prompt(self.gpus, &live.prompt, reused)?;
+        live.reused = reused;
+        Ok(RequestRun::new(
+            live.prompt.len(),
+            reused,
+            budget,
+            live.sampler.clone(),
+            live.seed,
+        ))
+    }
+
+    fn prefill(
+        &mut self,
+        idx: usize,
+        rows: Range<usize>,
+    ) -> Result<(usize, Option<Vec<f32>>), String> {
+        let live = self.lives[idx]
+            .as_mut()
+            .ok_or("prefill of a missing request")?;
+        let _progress =
+            hipfire_runtime::prefill_progress::scope(&live.key.id, Some(live.key.attempt_id));
+        let request = live
+            .request
+            .as_ref()
+            .ok_or("prefill off the resident state")?;
+        let family = self
+            .state
+            .mesh_family()
+            .ok_or("the model declares no engine family")?;
+        let done = {
+            let mut forwards = super::mesh::MeshForwards {
+                runner: &mut *self.runner,
+                request,
+                family,
+                gpus: &mut *self.gpus,
+                prompt: &live.prompt,
+                budget: live.budget,
+                prompt_done: None,
+            };
+            let out = super::Forwards::prefill(&mut forwards, rows);
+            (out, forwards.prompt_done)
+        };
+        if done.1.is_some() {
+            live.prompt_done = done.1;
+        }
+        done.0
+    }
+
+    fn prefill_rerun(&mut self, idx: usize) -> Result<Option<usize>, String> {
+        let live = self.lives[idx]
+            .as_mut()
+            .ok_or("rerun of a missing request")?;
+        let request = live
+            .request
+            .as_ref()
+            .ok_or("rerun off the resident state")?;
+        let family = self
+            .state
+            .mesh_family()
+            .ok_or("the model declares no engine family")?;
+        super::Forwards::prefill_rerun(&mut super::mesh::MeshForwards {
+            runner: &mut *self.runner,
+            request,
+            family,
+            gpus: &mut *self.gpus,
+            prompt: &live.prompt,
+            budget: live.budget,
+            prompt_done: None,
+        })
+    }
+
+    fn decode(
+        &mut self,
+        idx: usize,
+        token: Option<u32>,
+        top1: bool,
+        keep: bool,
+    ) -> Result<(u32, Next), String> {
+        let live = self.lives[idx]
+            .as_mut()
+            .ok_or("decode of a missing request")?;
+        let request = live
+            .request
+            .as_ref()
+            .ok_or("decode off the resident state")?;
+        let family = self
+            .state
+            .mesh_family()
+            .ok_or("the model declares no engine family")?;
+        let (ran, out) = self
+            .runner
+            .decode_epoch(request, family, self.gpus, token, top1, keep)?;
+        Ok((
+            ran,
+            match out {
+                DecodeOut::Top1(id) => Next::Top1(id),
+                DecodeOut::Logits(row) => Next::Logits(row),
+                DecodeOut::Device => Next::Device,
+            },
+        ))
+    }
+
+    /// The resident epochs drain, the state moves into the request's lane,
+    /// and its resident outputs are freed.
+    fn park(&mut self, idx: usize, seed: u32, remaining: usize) -> Result<(), String> {
+        self.runner.settle(self.gpus)?;
+        let BatchLane::Running(lane) = &self.sched.lanes[idx] else {
+            return Err("a parked request's lane is not running".into());
+        };
+        let live = self.lives[idx]
+            .as_mut()
+            .ok_or("park of a missing request")?;
+        let lanes = self
+            .state
+            .mesh_family()
+            .and_then(|family| family.mesh_lanes())
+            .ok_or("the load staged no engine lanes")?;
+        make_room(lanes, &mut self.runner.records);
+        if let Err(error) = lanes.park(
+            self.gpus,
+            live.tag,
+            &live.prompt,
+            &lane.streamed_tokens,
+            seed,
+            remaining,
+        ) {
+            return Err(transfer_failure(&mut self.transfer_failure, error));
+        }
+        if let Some(request) = live.request.take() {
+            if let Err(error) = self.runner.end(request, self.gpus) {
+                let error = LaneTransferError::Transferred(error);
+                return Err(transfer_failure(&mut self.transfer_failure, error));
+            }
+        }
+        Ok(())
+    }
+
+    /// Speculative requests on lanes that run windows (their windows are the
+    /// singleton's greedy or naive sampled accept; sampled only on lanes that
+    /// continue the seeded stream), AR ones on lanes that take AR requests.
+    /// A minimum token count or a think budget keeps a speculative request
+    /// resident: the lane's windows stop at EOS and are never forced.
+    fn lane_takes(&mut self, idx: usize) -> bool {
+        let (windows, sampled, ar) = self.lanes().map_or((false, false, false), |lanes| {
+            (lanes.windows(), lanes.sampled_windows(), lanes.ar_lanes())
+        });
+        let live = self.live(idx);
+        let declined = match &live.spec {
+            None if !ar => Some("the lanes take no AR requests"),
+            None => None,
+            Some(_) if !windows => Some("the lanes run no speculative windows"),
+            Some(_) if live.sampler.temperature > 0.0 && !sampled => {
+                Some("the lanes do not continue a sampled window stream")
+            }
+            Some(_) if hipfire_runtime::sampler::PenaltyTable::flags_for(&live.sampler) != 0 => {
+                Some("lane windows apply no penalties")
+            }
+            Some(_) if live.wire.forces_tokens() => {
+                Some("a minimum token count or think budget forces tokens, lane windows do not")
+            }
+            Some(_) => None,
+        };
+        if let Some(reason) = declined {
+            live.fell_back(Fallback::LaneToResident, reason);
+        }
+        declined.is_none()
+    }
+
+    /// The drafter's state moves into the lane with the resident state; the
+    /// drafter, reset, goes back to the load for the next request (the
+    /// legacy promotion's release: the resident graphs are re-captured).
+    fn park_window(&mut self, idx: usize, run: &mut RequestRun) -> Result<(), String> {
+        // Checked before the swap: a refused boundary leaves `run` unchanged.
+        if !matches!(run.next_work(), super::Work::Verify { ar: false, .. }) {
+            return Err("a parked speculative request was not at a window boundary".into());
+        }
+        let remaining = run.remaining();
+        let live = self.lives[idx]
+            .as_mut()
+            .ok_or("park of a missing request")?;
+        let d = run.draft.as_mut().ok_or("a window lane needs a drafter")?;
+        let lanes = self
+            .state
+            .mesh_family()
+            .and_then(|family| family.mesh_lanes())
+            .ok_or("the load staged no engine lanes")?;
+        make_room(lanes, &mut self.runner.records);
+        if let Err(error) = lanes.park_window(
+            self.gpus,
+            live.tag,
+            &live.prompt,
+            &d.emitted,
+            &mut *d.drafter,
+            remaining,
+        ) {
+            return Err(transfer_failure(&mut self.transfer_failure, error));
+        }
+        let Some(mut d) = run.take_window_drafting() else {
+            let error = LaneTransferError::Transferred("parked request lost its drafter".into());
+            return Err(transfer_failure(&mut self.transfer_failure, error));
+        };
+        live.lane_spec = Some(SpecDone {
+            stats: None,
+            ..SpecDone::of(&d)
+        });
+        let reset = reset_parked_drafter(&mut self.gpus.devices[0], &mut *d.drafter);
+        *self.speculator = Some(d.drafter);
+        if let Err(error) = reset {
+            let error = LaneTransferError::Transferred(error);
+            return Err(transfer_failure(&mut self.transfer_failure, error));
+        }
+        Ok(())
+    }
+
+    fn step_lanes(&mut self, rows: &[(usize, u32, bool)]) -> Result<Vec<Next>, String> {
+        let tagged: Vec<(u64, u32, bool)> = rows
+            .iter()
+            .map(|&(idx, token, logits)| (self.live(idx).tag, token, logits))
+            .collect();
+        let gpus = &mut *self.gpus;
+        let outs = self
+            .state
+            .mesh_family()
+            .and_then(|family| family.mesh_lanes())
+            .ok_or("the load staged no engine lanes")?
+            .step_lanes(gpus, &tagged)?;
+        Ok(outs
+            .into_iter()
+            .map(|out| match out {
+                DecodeOut::Top1(id) => Next::Top1(id),
+                DecodeOut::Logits(row) => Next::Logits(row),
+                DecodeOut::Device => unreachable!("lane rows come back to the host"),
+            })
+            .collect())
+    }
+
+    fn step_windows(&mut self, rows: &[(usize, usize)]) -> Result<Vec<Vec<u32>>, String> {
+        let tagged: Vec<(u64, usize)> = rows
+            .iter()
+            .map(|&(idx, drafts)| (self.live(idx).tag, drafts))
+            .collect();
+        let windows = self
+            .state
+            .mesh_family()
+            .and_then(|family| family.mesh_lanes())
+            .ok_or("the load staged no engine lanes")?
+            .step_windows(self.gpus, &tagged)?;
+        Ok(rows
+            .iter()
+            .zip(windows)
+            .map(|(&(idx, _), window)| {
+                if let Some(spec) = self.live(idx).lane_spec.as_mut() {
+                    if !window.ar {
+                        spec.tally.windows += 1;
+                        spec.tally.accepted += window.accepted;
+                    } else {
+                        spec.tally.ar_steps += 1;
+                    }
+                }
+                window.committed
+            })
+            .collect())
+    }
+
+    fn commit_prompt(&mut self, idx: usize) {
+        let prompt_len = self.live(idx).prompt.len();
+        let BatchLane::Running(lane) = &mut self.sched.lanes[idx] else {
+            return;
+        };
+        let prompt = &self.lives[idx].as_ref().expect("admitted").prompt;
+        lane.seq_pos = prompt_len;
+        lane.conversation_tokens.extend_from_slice(prompt);
+    }
+
+    fn emit(&mut self, idx: usize, token: u32) -> Result<(Verdict, Vec<u32>), String> {
+        let BatchLane::Running(lane) = &mut self.sched.lanes[idx] else {
+            return Err("an emitting request's lane is not running".into());
+        };
+        let live = self.lives[idx]
+            .as_mut()
+            .ok_or("emit of a missing request")?;
+        let _scope = BatchAttemptScope::enter_for_generation(
+            &live.key.id,
+            live.key.attempt_id,
+            live.admission,
+        );
+        lane.first_token_at.get_or_insert_with(Instant::now);
+        let QwenBatchLane {
+            key,
+            conversation_tokens,
+            streamed_tokens,
+            seq_pos,
+            ..
+        } = lane;
+        let mut host = Host {
+            id: &key.id,
+            out: self.stdout,
+            conversation: conversation_tokens,
+            seq_pos,
+            tokenizer: self.tokenizer,
+            prompt: &live.prompt,
+            t0: live.t0,
+        };
+        live.wire.emit(&mut host, streamed_tokens, token)
+    }
+
+    fn history(&self, idx: usize) -> &[u32] {
+        match &self.sched.lanes[idx] {
+            BatchLane::Running(lane) => &lane.conversation_tokens,
+            _ => &[],
+        }
+    }
+
+    fn aborted(&self, idx: usize) -> bool {
+        self.lives[idx].as_ref().is_some_and(|live| {
+            batch_check_abort(&live.key.id, live.key.attempt_id, live.admission)
+        })
+    }
+
+    fn window_cap(&self, idx: usize) -> Option<usize> {
+        self.lives[idx]
+            .as_ref()
+            .and_then(|live| live.wire.window_cap())
+    }
+
+    type Draft<'b>
+        = DraftForwards<'b>
+    where
+        Self: 'b;
+
+    /// The resident speculative request's forwards on the one device.
+    fn draft(&mut self, idx: usize) -> Result<DraftForwards<'_>, String> {
+        let live = self.lives[idx]
+            .as_mut()
+            .ok_or("draft of a missing request")?;
+        let target = self
+            .state
+            .spec_target()
+            .ok_or("the model is no speculative target")?;
+        Ok(DraftForwards {
+            gpu: &mut self.gpus.devices[0],
+            target,
+            id: &live.key.id,
+            prompt: &live.prompt,
+            route: live.spec_route,
+            budget: live.budget,
+            temperature: live.sampler.temperature,
+            prompt_done: &mut live.prompt_done,
+            batch_admission: Some((&live.key, live.admission)),
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn qwen_spec_lane_budget_at_the_fit_margin() {
+        let admit = |prompt_len, ceiling, fit| {
+            admit_lane_budget(
+                GenerationRoute::Qwen4Spec,
+                fit,
+                prompt_len,
+                ceiling,
+                512,
+                512,
+            )
+        };
+        assert_eq!(admit(447, 4096, true), Ok(1));
+        assert_eq!(admit(446, 4096, true), Ok(2));
+        assert_eq!(admit(447, 1, false), Ok(1));
+        assert!(admit(447, 4096, false).is_err());
+        assert!(admit(511, 1, false).is_err());
+    }
+
+    struct RetryAtTerminal<'a> {
+        key: &'a AttemptKey,
+        wire: Vec<u8>,
+        retry: Option<BatchGeneration>,
+    }
+
+    impl<'a> RetryAtTerminal<'a> {
+        fn new(key: &'a AttemptKey) -> Self {
+            Self {
+                key,
+                wire: Vec::new(),
+                retry: None,
+            }
+        }
+
+        fn assert_retry(&self, sched: &ContinuousBatchScheduler, admission: BatchGeneration) {
+            let retry = self
+                .retry
+                .expect("the complete terminal line must permit an immediate retry");
+            assert_ne!(retry, admission);
+            assert!(sched.inbox.is_empty());
+            assert!(sched.pending.is_empty());
+            assert!(sched.lanes[0].is_empty());
+            let key = self.key;
+            assert!(!batch_clear_terminal_at_generation(
+                &key.id,
+                key.attempt_id,
+                admission,
+            ));
+            assert!(batch_announce_terminal(&key.id, key.attempt_id).is_none());
+            assert!(batch_clear_terminal_at_generation(
+                &key.id,
+                key.attempt_id,
+                retry
+            ));
+        }
+    }
+
+    impl Write for RetryAtTerminal<'_> {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.wire.extend_from_slice(bytes);
+            if self.wire.ends_with(b"\n")
+                && lines(&self.wire)
+                    .last()
+                    .is_some_and(|event| matches!(event["type"].as_str(), Some("done" | "error")))
+            {
+                self.retry = batch_announce_terminal(&self.key.id, self.key.attempt_id);
+            }
+            Ok(bytes.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    fn queued_attempt(id: &str) -> (ContinuousBatchScheduler, AttemptKey, BatchGeneration) {
+        let key = AttemptKey::new(id, 1);
+        let admission = batch_announce_terminal(&key.id, key.attempt_id).unwrap();
+        let mut sched = ContinuousBatchScheduler::new(1, 128);
+        assert!(sched.enqueue(BatchPendingRequest {
+            key: key.clone(),
+            admission,
+            original_msg: serde_json::json!({}),
+            prompt: String::new(),
+            prompt_tokens: vec![1],
+            started_in_think: false,
+            system: None,
+            assistant_prefix: hipfire_runtime::prompt_frame::AssistantPrefix::Plain,
+            max_think_tokens: 0,
+            max_tokens: 1,
+            client_seed: None,
+            sampling: BatchSampling {
+                temp: 0.0,
+                top_p: 1.0,
+                top_k: None,
+                min_p: None,
+                repeat_penalty: 1.0,
+                presence_penalty: 0.0,
+                frequency_penalty: 0.0,
+                repeat_window: 0,
+            },
+        }));
+        assert!(batch_announce_terminal(&key.id, key.attempt_id).is_none());
+        (sched, key, admission)
+    }
+
+    fn retry_after_done(aborted: bool) {
+        let guard = crate::ar::generation_test_lock();
+        let (mut sched, key, admission) = queued_attempt("hipf824-retry");
+        let (_, ticket) = sched.try_assign_one().unwrap();
+        let done = serde_json::json!({
+            "type": "done", "loop": "engine", "id": key.id, "attempt_id": key.attempt_id,
+            "tokens": 1, "finish_reason": "stop",
+        });
+        assert!(sched.mark_awaiting_commit(ticket.lane, done.clone()));
+        assert!(batch_announce_terminal(&key.id, key.attempt_id).is_none());
+        let route = GenerationRoute::Qwen4Ar;
+        let _scope = BatchAttemptScope::enter_for_generation(&key.id, key.attempt_id, admission);
+        let mut out = RetryAtTerminal::new(&key);
+        if aborted {
+            batch_apply_terminal_control("abort", &key.id, key.attempt_id);
+            cancel(route, &mut out, &key.id, 1, Ok(()), || {
+                sched.abort_lane(ticket.lane, &key, admission)
+            })
+            .unwrap();
+        } else {
+            batch_apply_terminal_control("commit", &key.id, key.attempt_id);
+            assert!(sched.commit_lane_retain_terminal(ticket.lane, &key, admission));
+            commit_terminal(route, &mut out, &key, admission, &done);
+        }
+        let wire = lines(&out.wire);
+        assert_eq!(wire.len(), if aborted { 2 } else { 1 }, "{wire:?}");
+        let terminal = wire.last().unwrap();
+        assert_eq!(terminal["type"], "done");
+        assert_eq!(terminal["id"], key.id);
+        assert_eq!(terminal["attempt_id"], key.attempt_id);
+        assert_eq!(terminal["loop"], "engine");
+        assert_eq!(
+            terminal["finish_reason"],
+            if aborted { "aborted" } else { "stop" }
+        );
+        if let Some(retry) = out.retry {
+            assert_ne!(retry, admission);
+            assert!(sched.lanes[ticket.lane].is_empty());
+            let mut stale = Vec::new();
+            commit_terminal(route, &mut stale, &key, admission, &done);
+            assert!(stale.is_empty());
+            assert!(batch_clear_terminal_at_generation(
+                &key.id,
+                key.attempt_id,
+                retry
+            ));
+        }
+        drop(guard);
+        assert!(
+            out.retry.is_some(),
+            "the complete done line must permit an immediate retry"
+        );
+    }
+
+    #[test]
+    fn committed_done_allows_same_key_retry() {
+        retry_after_done(false);
+    }
+
+    #[test]
+    fn cancelled_done_allows_same_key_retry() {
+        retry_after_done(true);
+    }
+
+    fn qwen_driver() -> Driver {
+        Driver {
+            lives: vec![None],
+            core: Scheduler::new(false),
+            max_batch_tokens: 128,
+            route: GenerationRoute::Qwen4Ar,
+            gpu_arch: String::new(),
+            poisoned: false,
+        }
+    }
+
+    /// Drain one announced generate from the daemon inbox into `out`.
+    fn drain_announced(
+        out: &mut RetryAtTerminal,
+        extra: serde_json::Value,
+        abort: bool,
+        eligible: crate::batch::QwenBatchEligibility,
+    ) -> (ContinuousBatchScheduler, BatchGeneration) {
+        let key = out.key;
+        let admission = batch_announce_terminal(&key.id, key.attempt_id).unwrap();
+        let mut msg = serde_json::json!({
+            "type": "generate",
+            "id": key.id,
+            "attempt_id": key.attempt_id,
+            "prompt": "x",
+            "serve_continuous_batch": true,
+        });
+        msg.as_object_mut()
+            .unwrap()
+            .extend(extra.as_object().unwrap().clone());
+        let (tx, rx) = std::sync::mpsc::channel();
+        tx.send(DaemonMsg::RegularWithAdmission(msg, admission))
+            .unwrap();
+        if abort {
+            batch_apply_terminal_control("abort", &key.id, key.attempt_id);
+        }
+        let mut inbox = DaemonInbox::new(rx);
+        let tokenizer =
+            Tokenizer::from_hf_json(r#"{"model":{"type":"BPE","vocab":{"x":0},"merges":[]}}"#)
+                .unwrap();
+        let model =
+            LoadedModel::skeleton(0, tokenizer, 2, 2, String::new(), Some("x".into()), None);
+        let mut sched = ContinuousBatchScheduler::new(2, 128);
+        assert!(drain_qwen_batch_inbox(
+            &mut sched,
+            &model,
+            2,
+            eligible,
+            model.tokenizer.as_ref().unwrap(),
+            None,
+            GenerationRoute::Qwen4Ar,
+            out,
+            &mut inbox,
+            true,
+        )
+        .unwrap()
+        .is_none());
+        (sched, admission)
+    }
+
+    #[test]
+    fn inbox_cancel_at_first_terminal_line() {
+        let _guard = crate::ar::generation_test_lock();
+        let key = AttemptKey::new("hipf836-inbox-cancel", 1);
+        let mut out = RetryAtTerminal::new(&key);
+        let (sched, admission) = drain_announced(
+            &mut out,
+            serde_json::json!({}),
+            true,
+            is_vmm_batch_request_eligible,
+        );
+
+        let wire = lines(&out.wire);
+        assert_eq!(wire.len(), 3, "{wire:?}");
+        assert_eq!(wire[0]["type"], "gen_start");
+        assert_eq!(wire[1]["type"], "aborted");
+        let done = &wire[2];
+        assert_eq!(done["type"], "done");
+        assert_eq!(done["id"], key.id);
+        assert_eq!(done["attempt_id"], key.attempt_id);
+        assert_eq!(done["loop"], "legacy");
+        assert_eq!(done["finish_reason"], "aborted");
+        assert_eq!(done["completion_tokens"], 0);
+        assert!(done.get("fallback").is_none());
+        out.assert_retry(&sched, admission);
+    }
+
+    #[test]
+    fn inbox_refusal_at_first_terminal_line() {
+        let _guard = crate::ar::generation_test_lock();
+        let key = AttemptKey::new("hipf836-inbox-refusal", 1);
+        let mut out = RetryAtTerminal::new(&key);
+        let (sched, admission) = drain_announced(
+            &mut out,
+            serde_json::json!({"seed": -1}),
+            false,
+            |_, _, _, _| true,
+        );
+
+        let wire = lines(&out.wire);
+        assert_eq!(wire.len(), 1, "{wire:?}");
+        assert_eq!(wire[0]["type"], "error");
+        assert_eq!(wire[0]["id"], key.id);
+        assert_eq!(wire[0]["class"], "validation");
+        out.assert_retry(&sched, admission);
+    }
+
+    #[test]
+    fn queued_cancel_allows_same_key_retry() {
+        let _guard = crate::ar::generation_test_lock();
+        let (mut sched, key, admission) = queued_attempt("hipf833-queued-cancel");
+        batch_apply_terminal_control("abort", &key.id, key.attempt_id);
+        let mut out = RetryAtTerminal::new(&key);
+        qwen_driver().cancel_queued(&mut sched, &mut out);
+
+        let wire = lines(&out.wire);
+        assert_eq!(wire.len(), 3, "{wire:?}");
+        assert_eq!(wire[0]["type"], "gen_start");
+        assert_eq!(wire[1]["type"], "aborted");
+        let done = &wire[2];
+        assert_eq!(done["type"], "done");
+        assert_eq!(done["id"], key.id);
+        assert_eq!(done["attempt_id"], key.attempt_id);
+        assert_eq!(done["loop"], "legacy");
+        assert_eq!(done["finish_reason"], "aborted");
+        assert_eq!(done["completion_tokens"], 0);
+        assert!(done.get("fallback").is_none());
+        out.assert_retry(&sched, admission);
+    }
+
+    #[test]
+    fn capacity_refusal_allows_same_key_retry() {
+        let _guard = crate::ar::generation_test_lock();
+        let (mut sched, key, admission) = queued_attempt("hipf833-capacity");
+        let (_, ticket) = sched.try_assign_one().unwrap();
+        let tokenizer =
+            Tokenizer::from_hf_json(r#"{"model":{"type":"BPE","vocab":{"x":0},"merges":[]}}"#)
+                .unwrap();
+        // One prompt row and one decode row fit, but the trailer does not.
+        let mut model =
+            LoadedModel::skeleton(0, tokenizer, 2, 2, String::new(), Some("x".into()), None);
+        let mut out = RetryAtTerminal::new(&key);
+        qwen_driver()
+            .admit(&mut sched, &mut model, &mut out, key.clone(), ticket)
+            .unwrap();
+
+        assert_error(&out, "context_length", true);
+        out.assert_retry(&sched, admission);
+    }
+
+    fn assert_error(out: &RetryAtTerminal<'_>, class: &str, rolled_back: bool) {
+        let wire = lines(&out.wire);
+        assert_eq!(wire.len(), 1, "{wire:?}");
+        assert_eq!(wire[0]["type"], "error");
+        assert_eq!(wire[0]["class"], class);
+        assert_eq!(wire[0]["id"], out.key.id);
+        assert_eq!(wire[0]["attempt_id"], out.key.attempt_id);
+        assert_eq!(wire[0]["retryable"], false);
+        assert_eq!(wire[0]["rolled_back"], rolled_back);
+    }
+
+    fn retry_after_failed_execution(released: Result<(), String>) {
+        let _guard = crate::ar::generation_test_lock();
+        let (mut sched, key, admission) = queued_attempt("hipf833-execution");
+        let (_, ticket) = sched.try_assign_one().unwrap();
+        let _scope = BatchAttemptScope::enter_for_generation(&key.id, key.attempt_id, admission);
+        let mut out = RetryAtTerminal::new(&key);
+        let rolled_back = released.is_ok();
+        let result = fail_execution(
+            GenerationRoute::Qwen4Ar,
+            &mut out,
+            &key.id,
+            "execution failed",
+            released,
+            || sched.abort_lane(ticket.lane, &key, admission),
+        );
+        if rolled_back {
+            result.unwrap();
+        } else {
+            assert_eq!(
+                result.unwrap_err(),
+                "engine rollback not attested; process restart required: reset failed",
+            );
+        }
+        assert_error(&out, "gpu", rolled_back);
+        out.assert_retry(&sched, admission);
+    }
+
+    #[test]
+    fn execution_failure_allows_same_key_retry() {
+        retry_after_failed_execution(Ok(()));
+    }
+
+    #[test]
+    fn execution_and_rollback_failure_allows_same_key_retry_and_requires_restart() {
+        retry_after_failed_execution(Err("reset failed".into()));
+    }
+
+    fn lines(out: &[u8]) -> Vec<serde_json::Value> {
+        String::from_utf8_lossy(out)
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect()
+    }
+
+    /// Emit `id`'s start then its cancel after `released`, as the driver
+    /// does inside an admitted attempt's scope; the wire after the start.
+    fn cancelled(
+        id: &str,
+        attempt: u64,
+        released: Result<(), String>,
+    ) -> (Result<(), String>, Vec<serde_json::Value>) {
+        let admission = batch_announce_terminal(id, attempt).expect("batch admission");
+        let _scope = BatchAttemptScope::enter_for_generation(id, attempt, admission);
+        let key = AttemptKey::new(id, attempt);
+        let mut out = RetryAtTerminal {
+            key: &key,
+            wire: Vec::new(),
+            retry: None,
+        };
+        emit_generation_start(GenerationRoute::Qwen4Ar, &mut out, id, false);
+        let started = out.wire.len();
+        let result = cancel(GenerationRoute::Qwen4Ar, &mut out, id, 3, released, || {
+            batch_clear_terminal_at_generation(id, attempt, admission)
+        });
+        let wire = lines(&out.wire[started..]);
+        let retry = out.retry.expect("a new admission at the terminal line");
+        assert_ne!(retry, admission);
+        assert!(batch_clear_terminal_at_generation(id, attempt, retry));
+        (result, wire)
+    }
+
+    #[test]
+    fn a_cancel_whose_rollback_fails_fails_closed_without_done() {
+        let _guard = crate::ar::generation_test_lock();
+        let (result, wire) = cancelled("hipf533-unattested", 5331, Err("reset failed".into()));
+        let error = result.unwrap_err();
+        assert!(error.contains("process restart required"), "{error}");
+        assert_eq!(wire.len(), 1, "one terminal, no done: {wire:?}");
+        assert_eq!(wire[0]["type"], "error", "{wire:?}");
+        assert_eq!(wire[0]["rolled_back"], false, "{wire:?}");
+        assert!(wire[0]["message"].as_str().is_some_and(|m| m
+            .starts_with(UNATTESTED_CANCEL_MESSAGE)
+            && m.contains("reset failed")));
+
+        let (result, wire) = cancelled("hipf533-attested", 5332, Ok(()));
+        result.unwrap();
+        assert!(
+            wire.iter().any(|line| line["finish_reason"] == "aborted"),
+            "{wire:?}"
+        );
+    }
+}

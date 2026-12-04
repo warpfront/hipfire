@@ -72,15 +72,30 @@ impl Qwen4Bundle {
         }
     }
 
-    /// Drop leading rows of the drafter's feature sink past its window.
-    pub(crate) fn trim_dflash_rows(&self, out: &mut Vec<f32>) {
-        if let Some(window) = self.dflash.as_ref().and_then(|target| target.window) {
-            hipfire_runtime::dflash2_spec::trim_feature_rows(out, self.dflash_row_width(), window);
+    /// Drop leading rows of the drafter's feature sink past its window,
+    /// preserving `prefix_rows` while a staged prefill can still rewind there.
+    pub(crate) fn trim_dflash_rows(&self, out: &mut Vec<f32>, prefix_rows: usize) -> bool {
+        let Some(window) = self.dflash.as_ref().and_then(|target| target.window) else {
+            return false;
+        };
+        let row_elems = self.dflash_row_width();
+        if prefix_rows == 0 {
+            hipfire_runtime::dflash2_spec::trim_feature_rows(out, row_elems, window);
+            return false;
+        }
+        let held = out.len() / row_elems;
+        let suffix_rows = held.saturating_sub(prefix_rows);
+        if suffix_rows > 2 * window {
+            let drop = suffix_rows - window;
+            out.drain(prefix_rows * row_elems..(prefix_rows + drop) * row_elems);
+            true
+        } else {
+            false
         }
     }
 
     /// Feature row width: `layers × hidden` F32.
-    fn dflash_row_width(&self) -> usize {
+    pub(crate) fn dflash_row_width(&self) -> usize {
         self.dflash
             .as_ref()
             .map_or(0, |target| target.layers.len() * self.config.hidden_size)
@@ -197,6 +212,22 @@ impl Qwen4Bundle {
             rows: capture.sub_offset(0, rows * self.dflash_row_width()),
             row: 0,
         }))
+    }
+
+    /// [`Self::dflash_layer_capture`] of a lane step: `None` until a DFlash2
+    /// request allocated the capture (no lane holds a draft context before).
+    pub(crate) fn dflash_lane_capture(
+        &self,
+        rows: usize,
+    ) -> Result<Option<Qwen4LayerCapture>, BundleError> {
+        if self
+            .dflash
+            .as_ref()
+            .is_none_or(|target| target.capture.is_none())
+        {
+            return Ok(None);
+        }
+        self.dflash_layer_capture(rows)
     }
 
     /// Append the first `rows` captured feature rows (`layers × hidden` F32

@@ -228,6 +228,11 @@ pub struct Qwen4Bundle {
     /// off. Message-end snapshots of a live continuation live in their own
     /// `/turns` scope (`HIPFIRE_QWEN4_TURN_SNAPSHOTS`).
     session: Option<SessionDriver>,
+    /// The DFlash2 draft context of every engine lane whose request drafts
+    /// with the DFlash2 drafter (its lane record included), by lane tag.
+    pub(crate) dflash_lanes: Vec<(u64, hipfire_runtime::dflash2_spec::Dflash2Lane)>,
+    /// Freed DFlash2 lanes' draft scratches, for the next park.
+    pub(crate) dflash_spare: Vec<hipfire_runtime::dflash2_spec::Dflash2Lane>,
     pub(crate) pair_session_stage: Option<PairSessionStage>,
     /// Slow-link (S1) layer-major prompt transaction owner: admitted profile,
     /// boundary stages, the open window, receipt and failure injection.
@@ -1058,6 +1063,8 @@ impl Qwen4Bundle {
             lab_logits: crate::lab_window::LabLogitsTap::default(),
             penalty_stage: None,
             session: None,
+            dflash_lanes: Vec::new(),
+            dflash_spare: Vec::new(),
             pair_session_stage: None,
             slowlink: SlowlinkOwner::default(),
             turn_snapshots: hipfire_config::developer_bool(TURN_SNAPSHOTS_ENV, false),
@@ -5194,6 +5201,53 @@ impl Qwen4Bundle {
         result
     }
 
+    /// Retain the prefill start on a native MTP lane store that can park it.
+    pub(crate) fn session_hold_mtp_prefill_start(&mut self, prefix: &[u32]) -> bool {
+        self.lane_topology() == "single"
+            && self.lanes().is_some_and(|store| store.spec().is_some())
+            && self
+                .with_session(|session, bundle| session.retain_prefill_start(bundle, prefix))
+                .unwrap_or(false)
+    }
+
+    pub(crate) fn session_rewind_mtp_prefill(
+        &mut self,
+        gpu: &mut Gpu,
+        prefix: &[u32],
+        pending: &GpuTensor,
+    ) -> Result<(), String> {
+        self.with_session(|session, bundle| session.rewind_prefill_start(gpu, bundle, prefix))
+            .ok_or("MTP prefill rewind has no session")??;
+        if !self
+            .session_restore_boundary_hidden(gpu, pending)
+            .map_err(|err| err.to_string())?
+        {
+            return Err("MTP prefill rewind did not restore the pending hidden row".into());
+        }
+        Ok(())
+    }
+
+    pub(crate) fn session_hold_dflash_prefill_start(&mut self, start: usize, end: usize) -> bool {
+        self.dflash_windows()
+            && self
+                .with_session(|session, bundle| {
+                    session.retain_turn_prefill_start(bundle, start, end)
+                })
+                .unwrap_or(false)
+    }
+
+    pub(crate) fn session_rewind_dflash_prefill_start(
+        &mut self,
+        gpu: &mut Gpu,
+        start: usize,
+        end: usize,
+    ) -> Result<(), String> {
+        self.with_session(|session, bundle| {
+            session.rewind_turn_prefill_start(gpu, bundle, start, end)
+        })
+        .ok_or("DFlash2 prefill rewind has no session")?
+    }
+
     /// Next absolute position the running prefill must stop at and report.
     pub(crate) fn session_next_boundary(&self) -> Option<usize> {
         self.session.as_ref()?.next_boundary()
@@ -5661,12 +5715,49 @@ impl Qwen4Bundle {
         spec: Option<crate::lane::LaneSpecConfig>,
         copy: Option<crate::lane::LaneCopyConfig>,
     ) -> Result<(), BundleError> {
+        self.stage_lane_store(gpu, max_lanes, row_budget, spec, copy, 0)
+    }
+
+    /// Stage a single-card AR lane store whose lanes verify externally drafted
+    /// point-mass windows ([`crate::lane_exec::Qwen4LaneExecutor::draft_step_external`]):
+    /// each lane holds an `external_rows`-row GDN capture ring and the snapshot mirror
+    /// a rollback needs. `external_rows == 0` stages the plain AR store.
+    pub fn stage_lanes_external(
+        &mut self,
+        gpu: &mut Gpu,
+        max_lanes: usize,
+        row_budget: usize,
+        external_rows: usize,
+        end_of_turn: Option<u32>,
+    ) -> Result<(), BundleError> {
+        self.stage_lane_store(gpu, max_lanes, row_budget, None, None, external_rows)?;
+        if let Some(store) = self.lanes.as_mut() {
+            store.set_external_eos(end_of_turn);
+        }
+        Ok(())
+    }
+
+    fn stage_lane_store(
+        &mut self,
+        gpu: &mut Gpu,
+        max_lanes: usize,
+        row_budget: usize,
+        spec: Option<crate::lane::LaneSpecConfig>,
+        copy: Option<crate::lane::LaneCopyConfig>,
+        external_rows: usize,
+    ) -> Result<(), BundleError> {
         if self.expert_cache.is_some() {
             return Err(BundleError::Forward(
                 "exact expert cache does not support continuous-batch lanes".into(),
             ));
         }
         self.pp_refuse("continuous-batch lanes")?;
+        if external_rows > 0 && (self.ep.is_some() || self.has_cpu_deferred_experts()) {
+            return Err(BundleError::Forward(
+                "Qwen4 external-verify lanes need a single-card load without CPU-spliced experts"
+                    .to_string(),
+            ));
+        }
         // An EP reserve-sharing load runs lane decode steps on the 512-row
         // resident bank (prefill tiles borrow like a singleton prompt), so a
         // store with more lanes than resident rows cannot step.
@@ -5739,8 +5830,16 @@ impl Qwen4Bundle {
             let chunk = self.spec_chunk_rows().unwrap_or(1).max(1);
             self.ensure_spec_hidden(gpu, (spec.k + 1).max(chunk))?;
         }
-        let store = crate::lane::Qwen4LaneStore::new(gpu, self, max_lanes, row_budget, spec, copy)
-            .map_err(BundleError::Forward)?;
+        let store = crate::lane::Qwen4LaneStore::new(
+            gpu,
+            self,
+            max_lanes,
+            row_budget,
+            spec,
+            copy,
+            external_rows,
+        )
+        .map_err(BundleError::Forward)?;
         self.lanes = Some(store);
         Ok(())
     }
@@ -6113,10 +6212,10 @@ impl Qwen4Bundle {
     /// singleton request ([`Self::reset`]: session live record and turn
     /// dropped). The trunk states swap through [`Qwen4State::swap_requests`]:
     /// an AR lane has no snapshot mirror, so the resident state keeps its own
-    /// mirror and the lane takes the request alone. Every refusal comes
-    /// before the swap and leaves both sides
-    /// untouched; once the lane holds the moved states only the reset can
-    /// fail, and its error is returned with the lane already live.
+    /// mirror and the lane takes the request alone. Validation refusals happen
+    /// before the swap; sealing may commit earlier GDN layers if a later
+    /// launch fails. After the swap, only reset can fail, with the lane already
+    /// holding the moved states.
     pub fn commit_promotion(
         &mut self,
         gpu: &mut Gpu,
@@ -6125,7 +6224,23 @@ impl Qwen4Bundle {
         if self.ep.is_some() {
             return self.ep_commit_promotion(gpu, epoch);
         }
-        self.with_lanes(|store, bundle| {
+        match self.commit_promotion_local_swap(gpu, epoch, false) {
+            Ok(()) => self.reset(gpu),
+            Err(error) => Err(error.into_bundle_error()),
+        }
+    }
+
+    /// Swap a locally staged lane into the resident request. The legacy
+    /// wrapper resets afterward; engine parking classifies reset failures as
+    /// transferred rather than releasing the lane.
+    fn commit_promotion_local_swap(
+        &mut self,
+        gpu: &mut Gpu,
+        epoch: &hipfire_runtime::slot_batch::RequestEpoch,
+        keep_stream: bool,
+    ) -> std::result::Result<(), PromotionFailure> {
+        let mut sealing = false;
+        let result = self.with_lanes(|store, bundle| {
             if store.phase != crate::lane_exec::LanePhase::Idle {
                 return Err("promotion: a lane step is in flight".to_string());
             }
@@ -6154,11 +6269,17 @@ impl Qwen4Bundle {
                     ));
                 }
             }
-            // The request moves sealed: its stream carry stays with the resident slot when the
-            // lane carries none ([`Qwen4State::swap_requests`]).
-            bundle
-                .seal_gdn_streams(gpu)
-                .map_err(|error| error.to_string())?;
+            if keep_stream {
+                if bundle.state.gdn_stream_plan() != lane.state.gdn_stream_plan() {
+                    return Err("promotion: lane record has a different GDN stream".to_string());
+                }
+            } else {
+                // A failed seal can leave earlier layers committed.
+                sealing = true;
+                bundle
+                    .seal_gdn_streams(gpu)
+                    .map_err(|error| error.to_string())?;
+            }
             bundle.state.clamp_f16_valid();
             lane.state.clamp_f16_valid();
             bundle.state.swap_requests(&mut lane.state);
@@ -6168,8 +6289,14 @@ impl Qwen4Bundle {
                 mtp.draft.reset_request_state();
             }
             Ok(())
-        })?;
-        self.reset(gpu)
+        });
+        result.map_err(|error| {
+            if sealing {
+                PromotionFailure::Transferred(error)
+            } else {
+                PromotionFailure::Refused(error)
+            }
+        })
     }
 
     /// A fresh lane trunk state: the resident state's formats, QSA backend
@@ -6181,6 +6308,7 @@ impl Qwen4Bundle {
         &self,
         gpu: &mut Gpu,
         mirror: StateMirror,
+        retain_stream: bool,
     ) -> Result<Qwen4State, BundleError> {
         // Attached roots need the mesh owner; detached band/rank calls
         // allocate the state local to their weight scope.
@@ -6191,12 +6319,31 @@ impl Qwen4Bundle {
             gpu,
             &self.config,
             self.state.max_seq_len,
-            self.state_format.lane(),
+            if retain_stream {
+                self.state_format
+            } else {
+                self.state_format.lane()
+            },
             self.state.qsa_backend(),
             self.weights.band_scope(),
             mirror,
         )
         .map_err(BundleError::State)
+    }
+
+    /// Carry bytes external lanes need beyond the native-MTP admission estimate.
+    pub fn external_lane_carry_bytes(&self, lanes: usize) -> Option<u64> {
+        let kind = self.state_format.gdn_stream;
+        if self.state_format.lane().gdn_stream == kind {
+            return Some(0);
+        }
+        let per_lane = Qwen4State::gdn_stream_device_bytes(
+            &self.config,
+            kind,
+            self.weights.band_scope(),
+            StateMirror::Snapshot,
+        )?;
+        u64::try_from(per_lane.checked_mul(lanes)?).ok()
     }
 
     pub(crate) fn lane_vocab(&self) -> usize {
@@ -6364,7 +6511,7 @@ impl Qwen4Bundle {
     /// store's states (the resident state's formats, QSA backend and context
     /// bound), snapshot-capable like the resident state.
     pub fn new_wave_state(&self, gpu: &mut Gpu) -> Result<Qwen4State, BundleError> {
-        self.new_lane_state(gpu, StateMirror::Snapshot)
+        self.new_lane_state(gpu, StateMirror::Snapshot, false)
     }
 
     /// One prefill wave: every lane's rows forwarded together
@@ -6665,6 +6812,8 @@ impl Qwen4Bundle {
             spec_hidden,
             dflash,
             session,
+            dflash_lanes,
+            dflash_spare,
             pair_session_stage,
             slowlink,
             penalty_stage,
@@ -6684,6 +6833,13 @@ impl Qwen4Bundle {
         });
         if let Some(mut session) = session {
             session.clear(gpu);
+        }
+        for lane in dflash_lanes
+            .into_iter()
+            .map(|(_, lane)| lane)
+            .chain(dflash_spare)
+        {
+            lane.free(gpu);
         }
         let mut pair_stage_error = None;
         if let Some(stage) = pair_session_stage {
@@ -6764,6 +6920,23 @@ impl hipfire_runtime::arch_model::ArchModel for Qwen4Bundle {
 
     fn arch_key(&self) -> &'static str {
         "qwen4"
+    }
+
+    fn eos_ids(&self) -> Vec<u32> {
+        vec![self.config.eos_token_id]
+    }
+
+    fn serving_guard(&self) -> Option<hipfire_runtime::external_rows::ServingGuard> {
+        self.ple_serving_guard()
+    }
+
+    fn engine_lanes_sampled(&self) -> Option<bool> {
+        let lanes = self.lanes().filter(|_| self.lane_topology() == "single")?;
+        Some(lanes.sampled())
+    }
+
+    fn pipeline_mesh(&self) -> bool {
+        self.pp_mesh_active()
     }
 
     fn kv_cache_mut(&mut self) -> Option<&mut hipfire_runtime::llama::KvCache> {
@@ -6876,6 +7049,10 @@ impl hipfire_runtime::arch_model::ArchModel for Qwen4Bundle {
         if self.pp.is_some() || self.ep.is_some() {
             return None;
         }
+        Some(self)
+    }
+
+    fn spec_target(&mut self) -> Option<&mut dyn hipfire_runtime::spec::SpecTarget> {
         Some(self)
     }
 
@@ -7586,6 +7763,19 @@ pub enum BundleError {
     NoMtpHead {
         profile: String,
     },
+}
+
+enum PromotionFailure {
+    Refused(BundleError),
+    Transferred(BundleError),
+}
+
+impl PromotionFailure {
+    fn into_bundle_error(self) -> BundleError {
+        match self {
+            Self::Refused(error) | Self::Transferred(error) => error,
+        }
+    }
 }
 
 impl From<WeightError> for BundleError {

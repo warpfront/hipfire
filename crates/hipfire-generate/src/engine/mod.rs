@@ -8,21 +8,30 @@
 //! [`RequestRun`] is one request's state machine. It never touches a GPU:
 //! [`RequestRun::next_work`] names the next forward and the `apply_*` calls
 //! fold each forward's result back in (sample with the request's own RNG,
-//! count, stop, finish). [`drive`] runs it as a batch of one over two seams:
+//! count, stop, finish). [`step`] runs one forward of it over two seams:
 //! [`Forwards`] (the model on its mesh, [`mesh::MeshForwards`] over any
-//! `MeshFamily`) and [`Emit`] (the wire protocol, [`chatml::ChatMlEmit`]).
-//! [`run::run`] owns admission, the budget, metrics, the terminal and the one
-//! attested rollback for every error and abort exit.
+//! `MeshFamily`) and [`Emit`] (the wire protocol, [`chatml::ChatMlStream`]).
+//! [`drive`] steps one request to its end; [`run::run`] owns its admission,
+//! the budget, metrics, the terminal and the one attested rollback for every
+//! error and abort exit. [`sched::Scheduler`] steps N requests at once
+//! (mixed prompt and decode epochs); [`serve::drive`] serves it to the
+//! daemon's continuous batch. A speculative request owns its drafter
+//! ([`spec::Drafting`]) and decodes in windows ([`Work::Verify`]).
 //!
 //! Intended differences from the legacy loops: the RNG is per request (not
 //! the process-global sampler state), an EOS token is not counted in
 //! `tokens`, and a stop on the last budget token finishes `stop`.
 
 pub mod chatml;
+pub mod gemma;
 pub mod mesh;
 pub mod run;
+pub mod sched;
+pub mod serve;
+pub mod spec;
 
 use hipfire_runtime::sampler::{apply_logit_policy_cpu, SamplerConfig};
+use hipfire_runtime::spec::{SpecStep, Speculator};
 use std::collections::VecDeque;
 use std::ops::Range;
 
@@ -32,7 +41,158 @@ pub fn runs_on_engine(route: crate::ar::GenerationRoute) -> bool {
     hipfire_runtime::config::get().engine_loop && ENGINE_ROUTES.contains(&route)
 }
 
-const ENGINE_ROUTES: &[crate::ar::GenerationRoute] = &[crate::ar::GenerationRoute::Qwen4Ar];
+const ENGINE_ROUTES: &[crate::ar::GenerationRoute] = &[
+    crate::ar::GenerationRoute::Qwen4Ar,
+    crate::ar::GenerationRoute::Qwen4Spec,
+    crate::ar::GenerationRoute::Gemma4Ar,
+];
+
+/// How a request left the route it asked for on the engine loop. Each step is
+/// listed, in order, as `fallback` on its terminals (`done`, `commit_ready`,
+/// the cancel's `done`); a request that took its route lists none.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Fallback {
+    /// The request's own settings (e.g. logprobs) keep it off the engine route
+    /// its load runs.
+    NoAdmission,
+    /// The engine declined the request; a legacy loop serves it.
+    EngineToLegacy,
+    /// A drafter is attached, but the request decodes AR.
+    SpecToAr,
+    /// The request stays on the resident state while peers decode in lanes.
+    LaneToResident,
+}
+
+impl Fallback {
+    pub fn kind(self) -> &'static str {
+        match self {
+            Self::NoAdmission => "no_admission",
+            Self::EngineToLegacy => "engine_to_legacy",
+            Self::SpecToAr => "spec_to_ar",
+            Self::LaneToResident => "lane_to_resident",
+        }
+    }
+}
+
+/// The active singleton request `id` fell back (`step`) for `reason`: its
+/// terminals carry it (engine loop only).
+pub fn fell_back(id: &str, step: Fallback, reason: &str) {
+    if !hipfire_runtime::config::get().engine_loop {
+        return;
+    }
+    eprintln!("[engine] {id}: {} ({reason})", step.kind());
+    hipfire_runtime::semantic::note_fallback(
+        id,
+        hipfire_engine::terminal::active_attempt_id(),
+        step.kind(),
+        reason,
+    );
+}
+
+/// The load ack with `engine`: what this load runs on the engine loop, by
+/// the same admission a request meets, for a greedy request without
+/// constraints. `ar` and `verify` (`null` without a drafter) each say whether
+/// that route runs on the engine and, if not, why; `session_reuse` whether a
+/// follow-up turn can restore its prefix; `lanes` (`null` unless the engine
+/// scheduler serves lanes) what its lanes hold and run. A request's own
+/// constraints can still decline it; its terminal then names the step
+/// ([`Fallback`]).
+pub fn loaded_ack(
+    ack: String,
+    m: &mut hipfire_loader::LoadedModel,
+    gpu: &mut rdna_compute::Gpu,
+) -> String {
+    let Ok(mut v) = serde_json::from_str::<serde_json::Value>(&ack) else {
+        return ack;
+    };
+    v["engine"] = capabilities(m, gpu);
+    v.to_string()
+}
+
+fn capabilities(
+    m: &mut hipfire_loader::LoadedModel,
+    gpu: &mut rdna_compute::Gpu,
+) -> serde_json::Value {
+    use crate::ar::GenerationRoute;
+    let greedy = serde_json::json!({
+        "temperature": 0.0,
+        "repeat_penalty": 1.0,
+        "presence_penalty": 0.0,
+    });
+    let route = |m: &hipfire_loader::LoadedModel, drafter| {
+        crate::batch::batch_generation_route(&greedy, m, drafter)
+    };
+    let decision = |engine: Result<(), String>| match engine {
+        Ok(()) => serde_json::json!({ "engine": true }),
+        Err(reason) => serde_json::json!({ "engine": false, "reason": reason }),
+    };
+    let on_engine = |route: GenerationRoute| {
+        if !hipfire_runtime::config::get().engine_loop {
+            Err("generation.engine_loop is legacy".to_string())
+        } else if runs_on_engine(route) {
+            Ok(())
+        } else {
+            Err(format!("route {} has no engine loop", route.name()))
+        }
+    };
+    let ar_route = route(m, None);
+    let ar = on_engine(ar_route).and_then(|()| run::load_admits(m, gpu, false));
+    let mut ar = decision(ar);
+    ar["route"] = ar_route.name().into();
+    let drafter = m.speculator.as_deref().map(|drafter| {
+        let spec_route = route(m, Some(drafter));
+        let admits = if spec_route == GenerationRoute::Gemma4Ar {
+            // A Gemma 4 request verifies inside its AR route.
+            let cap = m.max_seq;
+            match crate::dense::gemma4_eagle_declines(Some(drafter), false, 0.0, 0, 1, cap) {
+                Some(reason) => Err(reason.to_string()),
+                None => Ok(()),
+            }
+        } else if spec_route == GenerationRoute::Qwen4Spec {
+            Ok(())
+        } else {
+            Err(format!(
+                "route {} does not verify drafts",
+                spec_route.name()
+            ))
+        };
+        (drafter.name().to_string(), spec_route, admits)
+    });
+    let verify = match drafter {
+        None => serde_json::Value::Null,
+        Some((name, spec_route, admits)) => {
+            let verify = admits
+                .and_then(|()| on_engine(spec_route))
+                .and_then(|()| run::load_admits(m, gpu, true));
+            let mut verify = decision(verify);
+            verify["drafter"] = name.into();
+            verify["route"] = spec_route.name().into();
+            verify
+        }
+    };
+    let session_reuse = m
+        .state
+        .as_deref()
+        .is_some_and(|state| state.session_cache_attached());
+    let lanes = crate::batch::engine_lanes_route(m)
+        .and_then(|_| m.state.as_deref_mut()?.mesh_family()?.mesh_lanes())
+        .map_or(serde_json::Value::Null, |lanes| {
+            serde_json::json!({
+                "capacity": lanes.lane_capacity(),
+                "step_rows": lanes.lane_rows(),
+                "windows": lanes.windows(),
+                "sampled_windows": lanes.sampled_windows(),
+                "records": lanes.keeps_records(),
+            })
+        });
+    serde_json::json!({
+        "loop": if hipfire_runtime::config::get().engine_loop { "engine" } else { "legacy" },
+        "ar": ar,
+        "verify": verify,
+        "session_reuse": session_reuse,
+        "lanes": lanes,
+    })
+}
 
 /// The budget a request may decode, or the `context_length` refusal, decided
 /// before `gen_start`: `prompt + max_tokens + 1` trailer row must fit `max_seq`.
@@ -49,9 +209,10 @@ pub fn admit_budget(
     let required = prompt_len
         .checked_add(budget)
         .and_then(|n| n.checked_add(1));
-    if required.is_none_or(|n| n > max_seq) {
+    // A fit that leaves no decode row is a refusal too.
+    if budget == 0 || required.is_none_or(|n| n > max_seq) {
         return Err(format!(
-            "request exceeds context window: prompt={prompt_len} + max_tokens={budget} + trailer=1 > max_seq={max_seq}"
+            "request exceeds context window: prompt={prompt_len} + max_tokens={max_tokens} + trailer=1 > max_seq={max_seq}"
         ));
     }
     Ok(budget)
@@ -68,6 +229,19 @@ pub enum Work {
     /// of the last row, known on the host once the forward ran.
     Decode {
         token: Option<u32>,
+    },
+    /// One speculative window from the target's position on `seed`, the
+    /// last committed token (not yet run), committing at most `max_emit`
+    /// tokens; with `ar` the drafter's one-token AR step (retired).
+    Verify {
+        seed: u32,
+        max_emit: usize,
+        ar: bool,
+    },
+    /// Run committed `tokens` through target and drafter: forced template
+    /// tokens ahead of the seed, or the terminal flush.
+    Advance {
+        tokens: Vec<u32>,
     },
     Done(Finish),
 }
@@ -129,8 +303,16 @@ pub struct RequestRun {
     /// Template tokens forced ahead of sampling (think-budget close).
     forced: VecDeque<u32>,
     finish: Option<Finish>,
+    interrupted: bool,
     sampler: SamplerConfig,
     rng: u32,
+    /// Prompt rows resident when this prefill (re)started: progress counts
+    /// from here.
+    prompt_base: usize,
+    /// A contained prompt fault already reran the prompt (once at most).
+    reran: bool,
+    /// A speculative request's drafter and windows.
+    draft: Option<spec::Drafting>,
 }
 
 impl RequestRun {
@@ -151,13 +333,54 @@ impl RequestRun {
             pending: None,
             forced: VecDeque::new(),
             finish: None,
+            interrupted: false,
             sampler,
             // xorshift32 has a fixed point at 0.
             rng: seed.max(1),
+            prompt_base: reused,
+            reran: false,
+            draft: None,
         }
     }
 
+    /// A speculative request: it decodes in windows of `drafting`'s drafter,
+    /// which it owns until [`Self::into_drafting`].
+    pub fn with_drafting(mut self, drafting: spec::Drafting) -> Self {
+        self.draft = Some(drafting);
+        self
+    }
+
+    pub fn drafting(&self) -> Option<&spec::Drafting> {
+        self.draft.as_ref()
+    }
+
+    pub fn into_drafting(self) -> Option<spec::Drafting> {
+        self.draft
+    }
+
     pub fn next_work(&self) -> Work {
+        if let Some(d) = &self.draft {
+            return match self.finish {
+                Some(finish) if d.owed.is_empty() => Work::Done(finish),
+                Some(_) => Work::Advance {
+                    tokens: d.owed.clone(),
+                },
+                // Nothing is committed before the drafter's prompt fill, which
+                // runs even when the session restores the whole prompt (it
+                // then only picks the first token).
+                None if d.owed.is_empty() => Work::Prefill {
+                    rows: self.position..self.prompt_len,
+                },
+                None if d.owed.len() > 1 => Work::Advance {
+                    tokens: d.owed[..d.owed.len() - 1].to_vec(),
+                },
+                None => Work::Verify {
+                    seed: d.owed[0],
+                    max_emit: self.remaining(),
+                    ar: d.retire.is_retired(),
+                },
+            };
+        }
         if let Some(finish) = self.finish {
             Work::Done(finish)
         } else if self.position < self.prompt_len {
@@ -174,10 +397,20 @@ impl RequestRun {
     /// Whether the next token comes from the device argmax: plain greedy, no
     /// penalty or blocked token, and no forced token queued.
     pub fn wants_top1(&self) -> bool {
-        self.forced.is_empty()
-            && self.sampler.temperature <= 0.0
+        self.forced.is_empty() && self.greedy()
+    }
+
+    /// Whether every token this request picks is the row's argmax (forced
+    /// template tokens aside): no temperature, penalty or blocked token.
+    pub fn greedy(&self) -> bool {
+        self.sampler.temperature <= 0.0
             && self.sampler.blocked_tokens.is_empty()
             && hipfire_runtime::sampler::PenaltyTable::flags_for(&self.sampler) == 0
+    }
+
+    /// Decode rows this request may still run.
+    pub fn remaining(&self) -> usize {
+        self.budget - self.generated
     }
 
     /// A prefill tile ended at `end`; the final one hands its logits row,
@@ -236,16 +469,130 @@ impl RequestRun {
         self.generated
     }
 
-    /// The prompt reruns from `start` (a contained prompt fault): only while
-    /// still prefilling.
+    /// The prompt reruns from `start` (a contained prompt fault): once, and
+    /// only while still prefilling.
     pub fn restart_prefill(&mut self, start: usize) -> Result<(), String> {
-        if self.pending.is_some() || start >= self.prompt_len {
+        if self.reran || self.pending.is_some() || start >= self.prompt_len {
             return Err(format!(
-                "prompt rerun from {start} after prefill finished or past the prompt"
+                "prompt rerun from {start} after a rerun, after prefill finished or past the prompt"
             ));
         }
         self.position = start;
+        self.prompt_base = start;
+        self.reran = true;
         Ok(())
+    }
+
+    /// A speculative request committed and emitted `token` as `verdict`;
+    /// `close` are template tokens forced next. It is owed to the target
+    /// until a forward runs it. Whether the request continues without a
+    /// forced token.
+    fn spec_commit(&mut self, token: u32, verdict: Verdict, close: &[u32]) -> bool {
+        let d = self.draft.as_mut().expect("a speculative request");
+        d.owed.push(token);
+        d.emitted.push(token);
+        if verdict != Verdict::Eos {
+            self.generated += 1;
+        }
+        if verdict != Verdict::Continue {
+            self.finish = Some(Finish::of(true));
+            return false;
+        }
+        if self.generated >= self.budget {
+            self.finish = Some(Finish::of(false));
+            return false;
+        }
+        self.forced.extend(close);
+        close.is_empty()
+    }
+
+    /// A speculative request at a window boundary leaves its drafting for a
+    /// lane that runs its windows: its next row is its seed (emitted, or a
+    /// held first token, [`Emit::holds_first`]). `None`: not at a window
+    /// boundary, nothing changed.
+    fn take_window_drafting(&mut self) -> Option<spec::Drafting> {
+        let d = self.draft.as_ref()?;
+        if self.finish.is_some() || d.owed.len() != 1 || !self.forced.is_empty() {
+            return None;
+        }
+        let d = self.draft.take()?;
+        self.pending = Some(Some(d.owed[0]));
+        Some(d)
+    }
+
+    /// A lane window committed `token` (or a held first token streams) and
+    /// the driver emitted it as `verdict`; while the request continues it is
+    /// the next row's seed. Whether it continues.
+    fn apply_window_token(&mut self, token: u32, verdict: Verdict) -> bool {
+        self.pending = None;
+        if verdict != Verdict::Eos {
+            self.generated += 1;
+        }
+        if verdict != Verdict::Continue {
+            self.finish = Some(Finish::of(true));
+            return false;
+        }
+        if self.generated >= self.budget {
+            self.finish = Some(Finish::of(false));
+            return false;
+        }
+        self.pending = Some(Some(token));
+        true
+    }
+
+    /// The window from `start` committed `step.emit`, of which the request
+    /// kept the first `kept`; `trim` is what became of the rest.
+    fn apply_window(
+        &mut self,
+        start: usize,
+        step: &SpecStep,
+        kept: usize,
+        ar: bool,
+        trim: Option<spec::Trim>,
+    ) {
+        let prompt_len = self.prompt_len;
+        let d = self.draft.as_mut().expect("a speculative request");
+        match trim {
+            // The window ran its seed and every kept token but the last.
+            None | Some(spec::Trim::Repaired) => {
+                self.position = start + kept;
+                d.owed.drain(..kept);
+            }
+            Some(spec::Trim::Reset) => {
+                self.position = 0;
+                d.owed.clear();
+                d.invalidated = true;
+            }
+            Some(spec::Trim::Realigned) => {
+                self.position = prompt_len + d.emitted.len() - 1;
+                d.owed.drain(..d.owed.len() - 1);
+            }
+            // The interrupted realignment attests no reusable prefix.
+            Some(spec::Trim::Aborted) => {
+                self.interrupted = true;
+                self.position = 0;
+                d.owed.clear();
+                return;
+            }
+        }
+        if ar {
+            d.tally.ar_steps += 1;
+            return;
+        }
+        d.tally.windows += 1;
+        d.tally.accepted += step.accepted;
+        // A window verifies its seed row plus the drafts it proposed.
+        if d.retire
+            .observe(step.emit.len(), step.proposed + 1, self.position)
+        {
+            eprintln!(
+                "[spec-retire] drafter={} retired to AR at position {} (generated {}, {} windows)",
+                d.drafter.name(),
+                self.position,
+                self.generated,
+                d.tally.windows,
+            );
+        }
     }
 
     fn sample(&mut self, row: &mut [f32], history: &[u32]) -> u32 {
@@ -316,7 +663,61 @@ pub trait Forwards {
     fn prefill_rerun(&mut self) -> Result<Option<usize>, String> {
         Ok(None)
     }
+    /// Speculative: the prompt from `start` through the request's drafter
+    /// (which owns its chunking); its first pick, `None` when aborted.
+    fn draft_prefill(
+        &mut self,
+        _d: &mut dyn Speculator,
+        _start: usize,
+    ) -> Result<Option<u32>, String> {
+        Err(NO_DRAFTER.into())
+    }
+    /// Speculative: the drafter's prompt fill it left owed behind the first
+    /// token, after that token went out.
+    fn finish_prefill(&mut self, _d: &mut dyn Speculator) -> Result<(), String> {
+        Err(NO_DRAFTER.into())
+    }
+    /// Speculative: one window ([`Work::Verify`]) from `position`; `emitted`
+    /// is the request's decode history.
+    fn verify(
+        &mut self,
+        _d: &mut dyn Speculator,
+        _position: usize,
+        _seed: u32,
+        _emitted: &[u32],
+        _max_emit: usize,
+        _ar: bool,
+    ) -> Result<SpecStep, String> {
+        Err(NO_DRAFTER.into())
+    }
+    /// Speculative: run committed `tokens` from `position` ([`Work::Advance`]);
+    /// `false`: a client abort stopped it part way.
+    fn advance(
+        &mut self,
+        _d: &mut dyn Speculator,
+        _tokens: &[u32],
+        _position: usize,
+    ) -> Result<bool, String> {
+        Err(NO_DRAFTER.into())
+    }
+    /// Speculative: the window from `start` on `seed` committed past `kept`:
+    /// repair it, else reset the live state (a terminal, `replay` `None`) or
+    /// re-prefill the prompt plus `replay` (the decode tokens the target
+    /// must hold).
+    fn trim(
+        &mut self,
+        _d: &mut dyn Speculator,
+        _start: usize,
+        _seed: u32,
+        _kept: &[u32],
+        _ar: bool,
+        _replay: Option<&[u32]>,
+    ) -> Result<spec::Trim, String> {
+        Err(NO_DRAFTER.into())
+    }
 }
+
+const NO_DRAFTER: &str = "these forwards run no drafter";
 
 /// A request's wire side for [`drive`]: commits and classifies tokens.
 pub trait Emit {
@@ -328,6 +729,18 @@ pub trait Emit {
     /// Committed conversation the host sampler penalizes over.
     fn history(&self) -> &[u32];
     fn aborted(&self) -> bool;
+    /// The most tokens a speculative window may commit so that a forced
+    /// intervention (think-budget close) can only fall on its last one.
+    fn window_cap(&self) -> Option<usize> {
+        None
+    }
+
+    /// A speculative request's first token is held, not emitted: it moves
+    /// into a window lane at this boundary and its caller streams the token
+    /// with the burst it prefilled in ([`sched`]).
+    fn holds_first(&self) -> bool {
+        false
+    }
 }
 
 /// How [`drive`] left a request: finished (still uncommitted), or an exit
@@ -339,67 +752,265 @@ pub enum Exit {
     Failed(String),
 }
 
-/// The batch-of-one loop: `next_work -> forwards -> apply` until done,
-/// polling abort before every forward (each prompt epoch included) and
-/// reporting `prefill_progress` after every prompt epoch. A contained prompt
-/// fault reruns the prompt once from the model's re-planned start.
+/// The batch-of-one loop: [`step`] until done, polling abort before every
+/// forward (each prompt epoch included).
 pub fn drive(
     run: &mut RequestRun,
     forwards: &mut impl Forwards,
     emit: &mut (impl Emit + ?Sized),
 ) -> Exit {
-    let mut reused = run.position;
-    let mut rerun = false;
     loop {
-        let work = run.next_work();
-        if let Work::Done(finish) = work {
+        if run.interrupted {
+            return Exit::Aborted;
+        }
+        if let Work::Done(finish) = run.next_work() {
             return Exit::Finished(finish);
         }
         if emit.aborted() {
             return Exit::Aborted;
         }
-        let step = match work {
-            Work::Prefill { rows } => {
-                let _phase = hipfire_runtime::prefill_progress::prompt_phase();
-                match forwards.prefill(rows) {
-                    Ok((end, logits)) => {
-                        if logits.is_some() {
-                            emit.commit_prompt();
-                        }
-                        let applied = run.apply_prefill(end, logits, emit.history());
-                        hipfire_runtime::prefill_progress::report(
-                            end - reused,
-                            run.prompt_len - reused,
-                        );
-                        applied
-                    }
-                    Err(error) if !rerun => match forwards.prefill_rerun() {
-                        Ok(Some(start)) => {
-                            eprintln!("[engine] prompt reruns from {start}: {error}");
-                            rerun = true;
-                            reused = start;
-                            run.restart_prefill(start)
-                        }
-                        Ok(None) => Err(error),
-                        Err(recover) => Err(format!("{error}; rerun failed: {recover}")),
-                    },
-                    Err(error) => Err(error),
-                }
-            }
-            Work::Decode { token } => {
-                forwards
-                    .decode(token, run.wants_top1())
-                    .and_then(|(ran, next)| {
-                        let (verdict, close) = emit.emit(ran)?;
-                        run.apply_decode(next, verdict, &close, emit.history());
-                        Ok(())
-                    })
-            }
-            Work::Done(_) => unreachable!(),
-        };
-        if let Err(error) = step {
+        if let Err(error) = step(run, &mut Both(forwards, emit)) {
             return Exit::Failed(error);
         }
+    }
+}
+
+/// One forward of a request and its apply: the next prompt epoch (reporting
+/// `prefill_progress`; a contained fault reruns the prompt once from the
+/// model's re-planned start), one decode, whose token is emitted, or one
+/// speculative window or advance ([`spec_step`]). `Err`: the request failed.
+pub fn step(run: &mut RequestRun, io: &mut (impl Forwards + Emit + ?Sized)) -> Result<(), String> {
+    if run.draft.is_some() {
+        return spec_step(run, io);
+    }
+    match run.next_work() {
+        Work::Prefill { rows } => {
+            let _phase = hipfire_runtime::prefill_progress::prompt_phase();
+            match io.prefill(rows) {
+                Ok((end, logits)) => {
+                    if logits.is_some() {
+                        io.commit_prompt();
+                    }
+                    run.apply_prefill(end, logits, io.history())?;
+                    hipfire_runtime::prefill_progress::report(
+                        end - run.prompt_base,
+                        run.prompt_len - run.prompt_base,
+                    );
+                    Ok(())
+                }
+                Err(error) if !run.reran => match io.prefill_rerun() {
+                    Ok(Some(start)) => {
+                        eprintln!("[engine] prompt reruns from {start}: {error}");
+                        run.restart_prefill(start)
+                    }
+                    Ok(None) => Err(error),
+                    Err(recover) => Err(format!("{error}; rerun failed: {recover}")),
+                },
+                Err(error) => Err(error),
+            }
+        }
+        Work::Decode { token } => {
+            let (ran, next) = io.decode(token, run.wants_top1())?;
+            let (verdict, close) = io.emit(ran)?;
+            run.apply_decode(next, verdict, &close, io.history());
+            Ok(())
+        }
+        Work::Verify { .. } | Work::Advance { .. } => Err("an AR request has no drafter".into()),
+        Work::Done(_) => Ok(()),
+    }
+}
+
+/// [`step`] of a speculative request. The prompt runs through the drafter,
+/// whose first pick goes out at once (before the fill it left owed). A
+/// window's tokens are emitted in order until one stops or forces template
+/// tokens; a window committed past that point is trimmed back
+/// ([`Forwards::trim`]). Forced tokens are emitted when forced and run ahead
+/// of the next window; the terminal flush runs the tokens still owed.
+fn spec_step(run: &mut RequestRun, io: &mut (impl Forwards + Emit + ?Sized)) -> Result<(), String> {
+    match run.next_work() {
+        Work::Prefill { rows } => {
+            let first = {
+                let _phase = hipfire_runtime::prefill_progress::prompt_phase();
+                let d = run.draft.as_mut().expect("a speculative request");
+                io.draft_prefill(&mut *d.drafter, rows.start)?
+            };
+            // Aborted: the next poll ends the request.
+            let Some(first) = first else {
+                return Ok(());
+            };
+            io.commit_prompt();
+            run.position = run.prompt_len;
+            let d = run.draft.as_mut().expect("a speculative request");
+            // Held only where the next work is a window boundary (the park).
+            if io.holds_first() && !d.retire.is_retired() {
+                d.owed.push(first);
+                d.emitted.push(first);
+                return io.finish_prefill(&mut *d.drafter);
+            }
+            let (verdict, close) = io.emit(first)?;
+            run.spec_commit(first, verdict, &close);
+            let d = run.draft.as_mut().expect("a speculative request");
+            io.finish_prefill(&mut *d.drafter)?;
+            spec_emit_forced(run, io)
+        }
+        Work::Verify { seed, max_emit, ar } => {
+            let max_emit = io.window_cap().map_or(max_emit, |cap| max_emit.min(cap));
+            let start = run.position;
+            let d = run.draft.as_mut().expect("a speculative request");
+            let window = io.verify(&mut *d.drafter, start, seed, &d.emitted, max_emit, ar)?;
+            if window.emit.is_empty() || window.emit.len() > max_emit {
+                return Err(format!(
+                    "a window of at most {max_emit} committed {} tokens",
+                    window.emit.len()
+                ));
+            }
+            let mut kept = 0;
+            for &token in &window.emit {
+                let (verdict, close) = io.emit(token)?;
+                kept += 1;
+                if !run.spec_commit(token, verdict, &close) {
+                    break;
+                }
+            }
+            let trim = if kept < window.emit.len() {
+                let finishing = run.finish.is_some();
+                let d = run.draft.as_mut().expect("a speculative request");
+                // A continuing request re-prefills every committed token
+                // but the next seed.
+                let replay = (!finishing).then(|| &d.emitted[..d.emitted.len() - 1]);
+                Some(io.trim(
+                    &mut *d.drafter,
+                    start,
+                    seed,
+                    &window.emit[..kept],
+                    ar,
+                    replay,
+                )?)
+            } else {
+                None
+            };
+            run.apply_window(start, &window, kept, ar, trim);
+            if run.interrupted {
+                return Ok(());
+            }
+            spec_emit_forced(run, io)
+        }
+        Work::Advance { tokens } => {
+            let d = run.draft.as_mut().expect("a speculative request");
+            if !io.advance(&mut *d.drafter, &tokens, run.position)? {
+                // A part-run advance attests no reusable prefix.
+                run.interrupted = true;
+                run.position = 0;
+                d.owed.clear();
+                return Ok(());
+            }
+            run.position += tokens.len();
+            d.owed.drain(..tokens.len());
+            Ok(())
+        }
+        Work::Decode { .. } => Err("a speculative request decodes in windows".into()),
+        Work::Done(_) => Ok(()),
+    }
+}
+
+/// Emit the template tokens the last emission forced (they run ahead of the
+/// next window), until the request finishes.
+fn spec_emit_forced(run: &mut RequestRun, io: &mut (impl Emit + ?Sized)) -> Result<(), String> {
+    while run.finish.is_none() {
+        let Some(token) = run.forced.pop_front() else {
+            break;
+        };
+        let (verdict, close) = io.emit(token)?;
+        run.spec_commit(token, verdict, &close);
+    }
+    Ok(())
+}
+
+/// A request's [`Forwards`] and [`Emit`] as one [`step`] seam.
+struct Both<'a, F, E: ?Sized>(&'a mut F, &'a mut E);
+
+impl<F: Forwards, E: ?Sized> Forwards for Both<'_, F, E> {
+    fn prefill(&mut self, rows: Range<usize>) -> Result<(usize, Option<Vec<f32>>), String> {
+        self.0.prefill(rows)
+    }
+
+    fn decode(&mut self, token: Option<u32>, top1: bool) -> Result<(u32, Next), String> {
+        self.0.decode(token, top1)
+    }
+
+    fn prefill_rerun(&mut self) -> Result<Option<usize>, String> {
+        self.0.prefill_rerun()
+    }
+
+    fn draft_prefill(
+        &mut self,
+        d: &mut dyn Speculator,
+        start: usize,
+    ) -> Result<Option<u32>, String> {
+        self.0.draft_prefill(d, start)
+    }
+
+    fn finish_prefill(&mut self, d: &mut dyn Speculator) -> Result<(), String> {
+        self.0.finish_prefill(d)
+    }
+
+    fn verify(
+        &mut self,
+        d: &mut dyn Speculator,
+        position: usize,
+        seed: u32,
+        emitted: &[u32],
+        max_emit: usize,
+        ar: bool,
+    ) -> Result<SpecStep, String> {
+        self.0.verify(d, position, seed, emitted, max_emit, ar)
+    }
+
+    fn advance(
+        &mut self,
+        d: &mut dyn Speculator,
+        tokens: &[u32],
+        position: usize,
+    ) -> Result<bool, String> {
+        self.0.advance(d, tokens, position)
+    }
+
+    fn trim(
+        &mut self,
+        d: &mut dyn Speculator,
+        start: usize,
+        seed: u32,
+        kept: &[u32],
+        ar: bool,
+        replay: Option<&[u32]>,
+    ) -> Result<spec::Trim, String> {
+        self.0.trim(d, start, seed, kept, ar, replay)
+    }
+}
+
+impl<F, E: Emit + ?Sized> Emit for Both<'_, F, E> {
+    fn commit_prompt(&mut self) {
+        self.1.commit_prompt();
+    }
+
+    fn emit(&mut self, token: u32) -> Result<(Verdict, Vec<u32>), String> {
+        self.1.emit(token)
+    }
+
+    fn history(&self) -> &[u32] {
+        self.1.history()
+    }
+
+    fn aborted(&self) -> bool {
+        self.1.aborted()
+    }
+
+    fn window_cap(&self) -> Option<usize> {
+        self.1.window_cap()
+    }
+
+    fn holds_first(&self) -> bool {
+        self.1.holds_first()
     }
 }
 
@@ -578,6 +1189,10 @@ mod tests {
         assert!(admit_budget(10, 0, 64, no_fit).is_err());
         let fit = |max: usize, used: usize, cap: usize| max.min(cap - used);
         assert_eq!(admit_budget(10, 100, 16, fit), Ok(5));
+        assert!(
+            admit_budget(15, 100, 16, fit).is_err(),
+            "a fit that leaves no decode row is refused"
+        );
     }
 
     use std::cell::Cell;

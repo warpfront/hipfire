@@ -173,6 +173,35 @@ fn emit_batch_admission_error(
     }
     batch_clear_terminal_at_generation(id, attempt_id, admission);
 }
+
+/// A returned singleton owns its refusal even if generation never starts.
+fn emit_poisoned_admission_error(
+    stdout: &mut impl Write,
+    id: &str,
+    attempt_id: u64,
+    admission: BatchGeneration,
+    transfer: Option<SingletonTransfer>,
+    message: &str,
+) {
+    let Some(transfer) = transfer else {
+        emit_retiring_gpu_refusal(stdout, id, attempt_id, Some(admission), message);
+        return;
+    };
+    if !adopt_singleton_transfer(id, attempt_id, transfer) {
+        emit_uncorrelated_error(
+            stdout,
+            Some(id),
+            "singleton handoff ownership is invalid",
+            "internal",
+            false,
+            false,
+        );
+        let _ = stdout.flush();
+        return;
+    }
+    emit_retiring_gpu_refusal(stdout, id, attempt_id, None, message);
+}
+
 /// Parse attempt_id from a JSON number only (u64 or non-neg i64).
 /// Decimal strings are rejected — no further coercion.
 fn parse_wire_attempt_id(value: Option<&serde_json::Value>) -> Option<u64> {
@@ -566,9 +595,9 @@ fn write_typed_error(
 /// The request's wire `seed`, or `None` after refusing an out-of-domain one
 /// (negative, fractional, non-numeric) with a typed `validation` error — a
 /// client fault, never an `internal` one.
-/// Report a batch drive result; a poisoned (unattested) drive retires the
-/// scheduler until unload/reload. Checked teardown: reset_all was already
-/// attempted in fail_all.
+/// Retire the poisoned scheduler until unload/reload. Its driver has already
+/// retired the admissions it owned. Preserve the daemon inbox admissions so
+/// the generate handler can claim each request's poison refusal.
 fn apply_batch_drive_result(
     res: Result<(), BatchDriveError>,
     tag: &str,
@@ -586,7 +615,6 @@ fn apply_batch_drive_result(
             *batch_scheduler = None;
             *continuous_batch_size = 1;
             *batch_poisoned = Some(e);
-            batch_clear_all_terminals();
         }
     }
 }
@@ -1271,6 +1299,8 @@ fn main() {
             match serde_json::from_str::<serde_json::Value>(&line) {
                 Ok(msg) => {
                     let msg_type = msg.get("type").and_then(|v| v.as_str());
+                    #[cfg(feature = "serve-fault-inject")]
+                    hipfire_generate::engine::serve::arm_test_faults(&msg);
                     if msg_type == Some("abort") || msg_type == Some("commit") {
                         // Correlated terminal control: require exact id + numeric
                         // attempt_id. Stale/malformed controls are ignored.
@@ -1333,7 +1363,7 @@ fn main() {
     });
     let mut inbox = DaemonInbox::new(msg_rx);
     loop {
-        request_guards::exit_if_gpu_poisoned(&mut stdout);
+        request_guards::exit_if_gpu_poisoned(&mut stdout, &gpu);
         let Ok(daemon_msg) = recv_settling_deferred_seed(&mut inbox, &mut model, &mut gpu) else {
             break;
         };
@@ -2999,6 +3029,7 @@ fn main() {
                                 seq_kv,
                             );
                             let ack = load_summary::ack_with_summary(ack, &summary);
+                            let ack = hipfire_generate::engine::loaded_ack(ack, &mut m, &mut gpu);
                             let _ = writeln!(stdout, "{ack}");
                         } else {
                             let ack = format!(
@@ -3041,6 +3072,7 @@ fn main() {
                                 staging.row_budget,
                                 &mut gpu,
                             );
+                            let ack = hipfire_generate::engine::loaded_ack(ack, &mut m, &mut gpu);
                             emit_load_phases();
                             let _ = writeln!(stdout, "{ack}");
                         }
@@ -3089,6 +3121,7 @@ fn main() {
                 set_active_attempt_id(gen_attempt_id);
                 let _attempt_guard = ActiveAttemptGuard;
                 let id = msg.get("id").and_then(|v| v.as_str()).unwrap_or("0");
+                hipfire_runtime::semantic::begin_fallback(id, gen_attempt_id);
                 let singleton_handoff = singleton_transfer_from_message.is_some();
                 let admission = match admission_from_message {
                     Some(admission) => admission,
@@ -3223,17 +3256,15 @@ fn main() {
                     continue;
                 }
                 if let Some(reason) = batch_poisoned.as_ref() {
-                    emit_batch_admission_error(
+                    emit_poisoned_admission_error(
                         &mut stdout,
                         id,
                         gen_attempt_id,
                         admission,
+                        singleton_transfer_from_message.take(),
                         &format!(
                             "continuous batch GPU state poisoned; unload/reload required: {reason}"
                         ),
-                        "gpu",
-                        false,
-                        false,
                     );
                     continue;
                 }
@@ -3245,18 +3276,16 @@ fn main() {
                 // re-establishes a live context (model reload does not reset
                 // the primary context), so the latch is never cleared here.
                 if let Some(poison) = hipfire_runtime::reset_core::gpu_poison() {
-                    emit_batch_admission_error(
+                    emit_poisoned_admission_error(
                         &mut stdout,
                         id,
                         gen_attempt_id,
                         admission,
+                        singleton_transfer_from_message.take(),
                         &format!(
                             "GPU context dead after sticky HipError({}) at {}; process restart required",
                             poison.code, poison.site,
                         ),
-                        "gpu",
-                        false,
-                        false,
                     );
                     continue;
                 }
@@ -4160,7 +4189,10 @@ fn main() {
                     // Qwen4 batches only through its staged fn-lanes route.
                     let qwen4_batch = hipfire_loader::continuous_batch_route(m.arch_id)
                         == Some(hipfire_loader::ContinuousBatchRoute::Qwen4);
-                    let qwen4_lanes = qwen4_batch && vmm_route;
+                    // The engine's scheduler, or Qwen4 fn-lanes: the driver
+                    // renders each request and announces its own start.
+                    let engine_route = hipfire_generate::batch::engine_lanes_route(m);
+                    let qwen4_lanes = (qwen4_batch && vmm_route) || engine_route.is_some();
                     // Fixed-lane families on the shared lane driver.
                     let (lane_family, lane_route) =
                         match hipfire_generate::lanes::lane_family_route(m) {
@@ -4173,6 +4205,7 @@ fn main() {
                     {
                         hipfire_generate::batch::batch_request_eligible_for_route(
                             vmm_route,
+                            &gpu.arch_caps,
                             &msg,
                             m,
                             continuous_batch_size,
@@ -4190,25 +4223,20 @@ fn main() {
                         let _ = batch_transition_to_queued(id, gen_attempt_id, admission);
                         // If already aborted, emit cancelled and do not enqueue.
                         if batch_check_abort(id, gen_attempt_id, admission) {
-                            let _scope = BatchAttemptScope::enter_for_generation(
-                                id,
-                                gen_attempt_id,
-                                admission,
-                            );
-                            hipfire_generate::ar::emit_generation_start(
+                            request_guards::emit_first_batch_cancel(
+                                &mut stdout,
                                 if qwen4_lanes {
-                                    hipfire_generate::ar::GenerationRoute::Qwen4Ar
+                                    engine_route
+                                        .unwrap_or(hipfire_generate::ar::GenerationRoute::Qwen4Ar)
                                 } else if lane_family {
                                     lane_route
                                 } else {
                                     hipfire_generate::ar::GenerationRoute::QwenAr
                                 },
-                                &mut stdout,
                                 id,
-                                false,
+                                gen_attempt_id,
+                                admission,
                             );
-                            hipfire_generate::ar::emit_active_route_cancel(&mut stdout, id, 0);
-                            batch_clear_terminal_at_generation(id, gen_attempt_id, admission);
                             continue;
                         }
                         let sampling = resolve_batch_sampling(&msg, m);
@@ -5206,6 +5234,9 @@ fn main() {
 
 #[cfg(test)]
 mod tests {
+    mod first_batch_cancel;
+    mod poisoned_admission;
+
     /// The load receipt is exactly two stderr lines, human summary first,
     /// then the compact `hipfire.load_phases.v1` JSON, from one snapshot.
     #[test]

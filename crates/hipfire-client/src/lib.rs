@@ -675,6 +675,7 @@ static FIXTURE_PROCESS_GATE: Mutex<()> = Mutex::new(());
 struct Dispatch {
     pending: Arc<Mutex<HashMap<(String, u64), mpsc::Sender<Value>>>>,
     control: Arc<Mutex<Option<mpsc::Sender<Value>>>>,
+    tap_pending: Option<Arc<Mutex<Vec<u64>>>>,
     // Keep handle to avoid detached thread being killed early; not joined on drop
     _handle: Option<thread::JoinHandle<()>>,
 }
@@ -808,6 +809,11 @@ impl EngineInner {
     }
 }
 
+/// Parse one daemon JSONL line with the live client's whitespace and JSON rules.
+pub fn parse_wire_line(line: &str) -> Option<Value> {
+    serde_json::from_str(line.trim()).ok()
+}
+
 #[derive(Clone)]
 pub struct Engine {
     inner: Arc<EngineInner>,
@@ -846,6 +852,14 @@ impl Engine {
             return Err(ClientError::MissingDaemon(daemon.to_owned()));
         }
         check_daemon_build_matches(daemon, DAEMON_VERSION_PROBE_DEADLINE)?;
+        // The benchmark tap records the same stdout lines. Only it requests this sidecar.
+        let mut tap_pending = std::env::var_os("TAP_PENDING_OUT")
+            .map(std::fs::File::create)
+            .transpose()?
+            .map(std::io::BufWriter::new);
+        let tap_pending_ordinals = tap_pending
+            .as_ref()
+            .map(|_| Arc::new(Mutex::new(Vec::new())));
         let mut command = Command::new(daemon);
         command
             .stdin(Stdio::piped())
@@ -867,11 +881,13 @@ impl Engine {
         let control: Arc<Mutex<Option<mpsc::Sender<Value>>>> = Arc::new(Mutex::new(None));
         let pending_clone = Arc::clone(&pending);
         let control_clone = Arc::clone(&control);
+        let tap_pending_ordinals_reader = tap_pending_ordinals.clone();
         let stdout_closed = Arc::new(AtomicBool::new(false));
         let stdout_closed_reader = Arc::clone(&stdout_closed);
         let handle = thread::spawn(move || {
             let mut reader = BufReader::new(stdout);
             let mut line = String::new();
+            let mut line_number = 0u64;
             loop {
                 line.clear();
                 let n = match reader.read_line(&mut line) {
@@ -881,13 +897,9 @@ impl Engine {
                 if n == 0 {
                     break;
                 }
-                let trimmed = line.trim();
-                if trimmed.is_empty() {
+                line_number += 1;
+                let Some(value) = parse_wire_line(&line) else {
                     continue;
-                }
-                let value: Value = match serde_json::from_str(trimmed) {
-                    Ok(v) => v,
-                    Err(_) => continue,
                 };
                 let ty = value.get("type").and_then(|v| v.as_str()).unwrap_or("");
                 let is_lifecycle = matches!(
@@ -925,8 +937,34 @@ impl Engine {
                     match route_lifecycle_event(ty, &value) {
                         LifecycleRoute::Pending(key) => {
                             let sender_opt = {
+                                // The snapshot takes this same lock before reading the trace,
+                                // so a released terminal cannot race its ordinal append.
                                 let map = pending_clone.lock().unwrap();
-                                map.get(&key).cloned()
+                                let sender = map.get(&key).cloned();
+                                if sender.is_some()
+                                    && matches!(
+                                        ty,
+                                        "gen_start"
+                                            | "token"
+                                            | "reasoning"
+                                            | "committed"
+                                            | "done"
+                                            | "error"
+                                    )
+                                {
+                                    if let Some(trace) = tap_pending.as_mut() {
+                                        if writeln!(trace, "{line_number}").is_err()
+                                            || (matches!(ty, "done" | "error")
+                                                && trace.flush().is_err())
+                                        {
+                                            break;
+                                        }
+                                    }
+                                    if let Some(ordinals) = tap_pending_ordinals_reader.as_ref() {
+                                        ordinals.lock().unwrap().push(line_number);
+                                    }
+                                }
+                                sender
                             };
                             if let Some(sender) = sender_opt {
                                 let _ = sender.send(value);
@@ -973,6 +1011,7 @@ impl Engine {
             dispatch: Dispatch {
                 pending,
                 control,
+                tap_pending: tap_pending_ordinals,
                 _handle: Some(handle),
             },
             last_state_epoch: Mutex::new(None),
@@ -1036,8 +1075,27 @@ impl Engine {
     pub fn take_stderr(&self) -> Option<std::process::ChildStderr> {
         self.inner.child.lock().unwrap().stderr.take()
     }
+    /// Take this engine's accepted stdout line ordinals, if tracing is enabled.
+    ///
+    /// The pending-map lock pairs with the reader's append lock.
+    pub fn take_tap_pending(&self) -> Option<Vec<u64>> {
+        let _pending = self.inner.dispatch.pending.lock().unwrap();
+        self.inner
+            .dispatch
+            .tap_pending
+            .as_ref()
+            .map(|ordinals| std::mem::take(&mut *ordinals.lock().unwrap()))
+    }
 
     pub fn send(&self, message: &Value) -> Result<()> {
+        // Every caller registers its reply channel before it sends. The reader
+        // publishes EOF before it drops those channels, under the same locks,
+        // so a channel registered after EOF is caught here, not left to wait
+        // forever for a reply (a process between us and the daemon can still
+        // accept the write).
+        if self.inner.stdout_closed.load(Ordering::Acquire) {
+            return Err(self.recv_closed_error());
+        }
         let mut stdin = self.inner.stdin.lock().unwrap();
         serde_json::to_writer(&mut *stdin, message).map_err(|error| {
             ClientError::Protocol(format!("failed to serialize request: {error}"))
@@ -2501,6 +2559,7 @@ mod tests {
             dispatch: Dispatch {
                 pending,
                 control,
+                tap_pending: None,
                 _handle: None,
             },
             last_state_epoch: std::sync::Mutex::new(None),
@@ -3728,6 +3787,8 @@ done
     #[cfg(unix)]
     #[test]
     fn generate_closed_implies_exited_before_reader_resumes() {
+        use std::time::{Duration, Instant};
+
         let root = env::temp_dir().join(format!(
             "hipfire-client-eof-exited-{}-{}",
             std::process::id(),
@@ -3741,11 +3802,15 @@ while IFS= read -r line; do
     *'"close_stdout"'*)
       exec 1>&-
       ;;
-    *'"unload"'*)
+    *'"generate"'*)
+      exit 42
+      ;;
+    finish-eof-test)
       exit 0
       ;;
   esac
 done
+exit 1
 "#,
         );
         let gate = Arc::new((Mutex::new(false), std::sync::Condvar::new()));
@@ -3788,6 +3853,26 @@ done
             .try_wait()
             .unwrap()
             .is_none();
+        let submit = engine.submit_streaming(&serde_json::json!({
+            "type": "generate",
+            "id": "req-after-eof",
+            "attempt_id": 1,
+        }));
+        // The marker follows any bytes from submit on the same pipe.
+        let marker = engine
+            .inner
+            .stdin
+            .lock()
+            .unwrap()
+            .write_all(b"finish-eof-test\n");
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let daemon_exit = loop {
+            let status = engine.inner.child.lock().unwrap().try_wait();
+            match status {
+                Ok(None) if Instant::now() < deadline => thread::sleep(Duration::from_millis(10)),
+                status => break status,
+            }
+        };
 
         // Release the parked reader and reap the child before asserting so a
         // failure cannot leak either.
@@ -3801,10 +3886,21 @@ done
 
         let err = result.unwrap_err();
         assert!(matches!(err, ClientError::Closed { .. }), "{err}");
+        assert!(
+            matches!(submit, Err(ClientError::Closed { .. })),
+            "{submit:?}"
+        );
         assert!(child_running, "child must still be alive for this test");
         assert!(
             exited,
             "Closed reached the waiter before the engine published stdout EOF"
+        );
+        let status = daemon_exit
+            .unwrap()
+            .expect("daemon did not exit after the stdin marker");
+        assert!(
+            status.success(),
+            "daemon rejected input after stdout EOF: {status}; marker write: {marker:?}"
         );
     }
 

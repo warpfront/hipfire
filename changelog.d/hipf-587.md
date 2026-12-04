@@ -1,0 +1,6 @@
+### Engine loop: Qwen4 DFlash2 window lanes
+
+- **Concurrent Qwen4 DFlash2 requests verify their windows together on the engine loop.** A single-card Qwen4 load with the DFlash2 drafter now stages AR lanes that also verify external drafts (`Qwen4Bundle::stage_lanes_external`, one draft block per lane window). A greedy DFlash2 request parks into a lane at a window boundary with its draft context (`Dflash2Speculator::take_lane`): each lane drafts on its own context, then one lane step verifies the drafts of every lane (a `Copy`-source window with greedy accept and GDN row rollback) and captures the DFlash2 feature rows of the kept rows (`LaneOutputs::layer_capture`). A lane record keeps its draft context, so a follow-up turn continues live. Sampled or penalized DFlash2 requests stay on the resident state.
+- A DFlash2 follow-up uses the longer resumable prefix when the resident state and a lane record both match. An older lane record no longer replaces the resident turn.
+- After a DFlash2 lane finishes, the engine gives a prompt that arrives immediately a short chance to start before it runs another lane window.
+- A refused request does not cancel the DFlash2 refill wait if no prompt is ready.
