@@ -51,7 +51,10 @@ const BUDGET_BLOCKS: usize = 512;
 const COMPRESS: usize = 4;
 const CAPACITY: usize = 2051;
 
-/// The selector arm an unset `developer.qwen4_qsa_long_arm` takes on the qualified shape.
+/// The selector arm an unset `developer.qwen4_qsa_long_arm` takes on the qualified shape. `select` is
+/// the exact arm: the incumbent's logits bit for bit. `select-set` is faster but measures an 18K-token
+/// KL against the incumbent of 0.005 (held-out code) to 0.016 (WikiText-2) mean, over the 0.001 gate,
+/// so it stays a lab arm.
 pub const QSA_LONG_DEFAULT_ARM: QsaLongArm = QsaLongArm::Select;
 
 /// Why a call keeps the incumbent route.
