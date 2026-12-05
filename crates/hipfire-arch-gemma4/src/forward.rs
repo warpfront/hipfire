@@ -719,10 +719,6 @@ fn checked_batch_seq_len(start_pos: usize, batch: usize, max_seq: usize) -> Resu
 /// (1..=`GEMMA4_FORWARD_BATCH_MAX`). Returns
 /// the LAST token's logits. Side effect: writes both KV caches for positions
 /// [start_pos, start_pos+B) and sets `state.n_tokens = start_pos + B`.
-///
-/// Thin wrapper over `forward_batch_spec` with both spec out-params off:
-/// behaviour is BYTE-IDENTICAL to the original `forward_batch` (the eager /
-/// verify path). All existing callers stay on this signature unchanged.
 pub fn forward_batch(
     cfg: &Gemma4Config,
     weights: &Gemma4Weights,
@@ -731,15 +727,16 @@ pub fn forward_batch(
     tokens: &[u32],
     start_pos: usize,
 ) -> Result<Vec<f32>, String> {
-    forward_batch_spec(
-        cfg, weights, state, gpu, tokens, start_pos, None, None, None,
-    )
+    forward_rows(
+        cfg, weights, state, gpu, tokens, start_pos, None, None, None, true,
+    )?;
+    gpu.download_f32(&state.logits)
+        .map_err(|e| format!("gemma4 forward_batch download logits: {e:?}"))
 }
 
-/// Batched verify forward with optional spec-decode out-params (Part A of the
-/// EAGLE wiring). Identical body to `forward_batch`; the two optional outputs
-/// are computed ADDITIVELY after the layer loop and do not alter the returned
-/// last-token logits, the KV writes, or `state.n_tokens`.
+/// Batched verify with the same KV and cursor updates as `forward_batch`.
+/// The per-position outputs include the full-acceptance bonus row. Do not
+/// project that row a second time for a separate last-token result.
 ///
 /// * `per_token_hidden_out` — when `Some`, receives each of the B positions'
 ///   POST-`model.norm` hidden ([B × dim], row-major). Row `i` is exactly the
@@ -748,16 +745,12 @@ pub fn forward_batch(
 ///   spec round at the accepted-bonus row.
 /// * `per_pos_argmax_out` — when `Some`, receives the target's greedy argmax at
 ///   each block position ([B], `argmax_per_pos[i]` = the target's prediction
-///   AFTER block position `i`). Computed by running the SAME lm_head + final
-///   logit softcap the eager path uses, per row. Required for greedy accept.
+///   AFTER block position `i`). Required for greedy accept.
 /// * `per_pos_logits_out` — when `Some`, receives the same rows' logits
 ///   `[B × vocab]` on the host, softcapped like the eager `decode_step`'s
 ///   (sampled or penalized verify, logprobs).
-///
-/// When all three are `None` this is byte-identical to `forward_batch` (only
-/// the last-row final-norm + lm_head + softcap + download runs, as before).
 #[allow(clippy::too_many_arguments)]
-pub fn forward_batch_spec(
+pub(crate) fn forward_batch_spec(
     cfg: &Gemma4Config,
     weights: &Gemma4Weights,
     state: &mut Gemma4State,
@@ -767,7 +760,7 @@ pub fn forward_batch_spec(
     per_token_hidden_out: Option<&GpuTensor>,
     per_pos_argmax_out: Option<&mut Vec<u32>>,
     per_pos_logits_out: Option<&mut Vec<f32>>,
-) -> Result<Vec<f32>, String> {
+) -> Result<(), String> {
     forward_rows(
         cfg,
         weights,
@@ -778,10 +771,8 @@ pub fn forward_batch_spec(
         per_token_hidden_out,
         per_pos_argmax_out,
         per_pos_logits_out,
-        true,
-    )?;
-    gpu.download_f32(&state.logits)
-        .map_err(|e| format!("gemma4 forward_batch download logits: {e:?}"))
+        false,
+    )
 }
 
 /// The batched program over `tokens` at `[start_pos, start_pos + B)` (B up
@@ -1180,8 +1171,7 @@ fn forward_rows(
     if !last_logits {
         return Ok(());
     }
-    // ── Final RMSNorm + tied lm_head on the LAST row only (verify needs the
-    //    last position's logits). ──
+    // Spec verify skips this row; its per-position outputs already include it.
     let x_last = bufs.alloc(dim, "x_last")?;
     gpu.hip
         .memcpy_dtod_at(&x_last.buf, 0, &x.buf, (b - 1) * dim * 4, dim * 4)
