@@ -4731,6 +4731,12 @@ pub fn entries(arch: &str, extra_flags: &str) -> Result<Vec<KernelEntry>, Regist
             crate::hc_row_fold::SRC_H2048_K8,
             ["hc_row_fold_moe_k8_gfx1201"]
         );
+        // The Qwen4-35B-A3B pair-block GDN decode step (tensor_ops.rs gated_delta_step_launch).
+        add!(
+            "gdn_step_pair",
+            crate::tensor_ops::GDN_STEP_PAIR_SRC,
+            ["gated_delta_step_gate_norm128_q8_pair"]
+        );
         // Shared-down combine epilogue: combine, shared-down rows and shared fold in one launch.
         add!(
             "moe_shared_down_combine",
@@ -12502,6 +12508,22 @@ mod tests {
                 "{module} must not be a P0 module"
             );
         }
+        // The Qwen4-35B-A3B pair-block GDN decode step: a standalone gfx1201 module (the
+        // tensor_ops source stays untouched).
+        const GDN_STEP_PAIR_ADDED_MODULES: [(&str, &str); 1] =
+            [("gdn_step_pair", "gated_delta_step_gate_norm128_q8_pair")];
+        for (module, symbol) in GDN_STEP_PAIR_ADDED_MODULES {
+            let entry = by_name.get(module).unwrap_or_else(|| {
+                panic!("missing gfx1201 GDN pair step module {module}");
+            });
+            assert_eq!(entry.symbols, [symbol], "{module}");
+            assert!(
+                !expected
+                    .lines()
+                    .any(|l| l.split('\t').next() == Some(module)),
+                "{module} must not be a P0 module"
+            );
+        }
         // The Qwen4 MoE front producer adds the
         // `mq_rotate_x_i4` source's F16-output twin.
         const MOE_FRONT_ADDED_MODULES: [&str; 1] = ["mq_rotate_x_i4_f16out"];
@@ -13271,6 +13293,7 @@ mod tests {
                 + HC_CAPTURE_ADDED_MODULES.len()
                 + HC_ROW_FOLD_ADDED_MODULES.len()
                 + HC_35B_SHAPE_ADDED_MODULES.len()
+                + GDN_STEP_PAIR_ADDED_MODULES.len()
                 + MOE_FRONT_ADDED_MODULES.len()
                 + MQ4RS_DECODE_ADDED_MODULES.len()
                 + NINEPATH_BF16RT_ADDED_MODULES.len()

@@ -616,6 +616,43 @@ fn gdn_step_single_kernel(
     }
 }
 
+/// Module, symbol and source of the Qwen4-35B-A3B pair-block decode step (exact gfx1201): one
+/// block per head pair runs the Q8 recurrence, the gated RMSNorm and the pair's 256-wide
+/// rotation. Bytewise `gated_delta_step_gate_norm128_q8` (same float expressions, fused
+/// multiply-adds and serial chains; only the schedule differs), with the kernel arguments of
+/// that kernel; the arrival counters are unused.
+pub(crate) const GDN_STEP_PAIR_MODULE: &str = "gdn_step_pair";
+pub(crate) const GDN_STEP_PAIR_KERNEL: &str = "gated_delta_step_gate_norm128_q8_pair";
+pub(crate) const GDN_STEP_PAIR_SRC: &str = concat!(
+    include_str!("../../../kernels/src/mq_fwht256.h"),
+    include_str!("../../../kernels/src/gdn_step_pair.gfx1201.hip")
+);
+
+/// Threads of a pair block: two heads of 128 row threads plus the reduction / epilogue wave.
+const GDN_STEP_PAIR_BLOCK: u32 = 288;
+
+/// Whether a single-token GDN step launch takes [`GDN_STEP_PAIR_KERNEL`]: the fused (gated)
+/// plain-Q8 step of the Qwen4-35B-A3B geometry (16 key / 32 value heads of 128) on exact
+/// gfx1201. Every other geometry (Flash-Next's 48 value heads included), format and arch
+/// keeps the per-head kernels.
+pub(crate) fn gdn_step_pair_applies(
+    arch: &str,
+    format: GdnStateFormat,
+    gated: bool,
+    key_heads: usize,
+    value_heads: usize,
+    key_dim: usize,
+    value_dim: usize,
+) -> bool {
+    arch == "gfx1201"
+        && gated
+        && format == GdnStateFormat::Q8
+        && key_heads == 16
+        && value_heads == 32
+        && key_dim == 128
+        && value_dim == 128
+}
+
 /// Output arguments of a single-token GDN step launch.
 #[derive(Clone, Copy, Debug)]
 pub(crate) enum GdnStepOutput {
@@ -741,12 +778,43 @@ fn gated_delta_step_launch(
     rotate_into: Option<&GpuTensor>,
 ) -> HipResult<()> {
     let (format, [key_heads, value_heads, key_dim, value_dim]) = validate_gated_delta_step(p)?;
-    let value_heads_grid = checked_u32(p.value_heads, "GDN value-head grid")?;
     let value_dim_grid = blocks(p.value_dim)?;
     let gfx11_128 = gpu.arch_caps.has_gfx11_plus_simt() && p.key_dim == 128 && p.value_dim == 128;
-    let (kernel, shared_norm128) = gdn_step_single_kernel(format, gated.is_some(), gfx11_128);
-    let block_x = if shared_norm128 { 128 } else { 256 };
-    gpu.ensure_kernel_public("tensor_ops", TENSOR_OPS_SRC, kernel)?;
+    let pair = gdn_step_pair_applies(
+        &gpu.arch,
+        format,
+        gated.is_some(),
+        p.key_heads,
+        p.value_heads,
+        p.key_dim,
+        p.value_dim,
+    );
+    let (kernel, shared_norm128) = if pair {
+        (GDN_STEP_PAIR_KERNEL, true)
+    } else {
+        gdn_step_single_kernel(format, gated.is_some(), gfx11_128)
+    };
+    // One block per value head, or per head pair for the pair kernel.
+    let value_heads_grid = checked_u32(
+        if pair {
+            p.value_heads / 2
+        } else {
+            p.value_heads
+        },
+        "GDN value-head grid",
+    )?;
+    let block_x = if pair {
+        GDN_STEP_PAIR_BLOCK
+    } else if shared_norm128 {
+        128
+    } else {
+        256
+    };
+    if pair {
+        gpu.ensure_kernel_public(GDN_STEP_PAIR_MODULE, GDN_STEP_PAIR_SRC, kernel)?;
+    } else {
+        gpu.ensure_kernel_public("tensor_ops", TENSOR_OPS_SRC, kernel)?;
+    }
     let output = match gated {
         Some(g) => {
             let rotate = if shared_norm128 {
@@ -754,15 +822,21 @@ fn gated_delta_step_launch(
                 Some(match rotate_into {
                     Some(rotated) => {
                         gpu.ensure_mq_signs()?;
-                        ensure_gdn_pair_counters(gpu)?;
-                        if p.value_heads / 2 > GDN_PAIR_COUNTERS {
-                            return Err(HipError::new(0, "GDN rotate: too many head pairs"));
-                        }
+                        // The pair kernel rotates from LDS: it takes no arrival counters.
+                        let counters = if pair {
+                            null
+                        } else {
+                            ensure_gdn_pair_counters(gpu)?;
+                            if p.value_heads / 2 > GDN_PAIR_COUNTERS {
+                                return Err(HipError::new(0, "GDN rotate: too many head pairs"));
+                            }
+                            gpu.scratch.gdn_pair_counters.as_ref().unwrap().as_ptr()
+                        };
                         [
                             rotated.buf.as_ptr(),
                             gpu.scratch.mq_signs1.as_ref().unwrap().buf.as_ptr(),
                             gpu.scratch.mq_signs2.as_ref().unwrap().buf.as_ptr(),
-                            gpu.scratch.gdn_pair_counters.as_ref().unwrap().as_ptr(),
+                            counters,
                         ]
                     }
                     None => [null, null, null, null],
@@ -23791,6 +23865,336 @@ mod tests {
             gpu.free_tensor(keys).expect("free");
             gpu.free_tensor(values).expect("free");
         }
+    }
+
+    /// The pair-block step is the 35B (16 key / 32 value heads of 128) fused plain-Q8 step on
+    /// exact gfx1201 and nothing else: Flash-Next (48 value heads), the unfused step, the Q8Ef
+    /// and F32 states and every other arch keep the per-head kernels.
+    #[test]
+    fn gdn_step_pair_applies_only_to_the_35b_fused_q8_step_on_gfx1201() {
+        let applies = |arch: &str, format, gated, kh, vh, kd, vd| {
+            gdn_step_pair_applies(arch, format, gated, kh, vh, kd, vd)
+        };
+        let q8 = GdnStateFormat::Q8;
+        assert!(applies("gfx1201", q8, true, 16, 32, 128, 128));
+        assert!(!applies("gfx1201", q8, false, 16, 32, 128, 128));
+        assert!(!applies(
+            "gfx1201",
+            GdnStateFormat::Q8Ef,
+            true,
+            16,
+            32,
+            128,
+            128
+        ));
+        assert!(!applies(
+            "gfx1201",
+            GdnStateFormat::F32,
+            true,
+            16,
+            32,
+            128,
+            128
+        ));
+        for arch in ["gfx1100", "gfx1151", "gfx942", "gfx906"] {
+            assert!(!applies(arch, q8, true, 16, 32, 128, 128), "{arch}");
+        }
+        // Flash-Next (16 key / 48 value heads) and other head counts or widths.
+        for (kh, vh, kd, vd) in [
+            (16, 48, 128, 128),
+            (16, 31, 128, 128),
+            (8, 32, 128, 128),
+            (16, 32, 64, 128),
+            (16, 32, 128, 64),
+        ] {
+            assert!(
+                !applies("gfx1201", q8, true, kh, vh, kd, vd),
+                "{kh}/{vh}/{kd}/{vd}"
+            );
+        }
+        // The kernel is a block of two row heads and the epilogue wave.
+        assert_eq!(GDN_STEP_PAIR_BLOCK, 2 * 128 + 32);
+    }
+
+    /// The pair-block decode step of the Qwen4-35B-A3B geometry (`gated_delta_step_gated` on
+    /// exact gfx1201 launches `gated_delta_step_gate_norm128_q8_pair`) leaves the Q8 state slot
+    /// (codes and scales), the gated output and the head-pair rotation bytewise as the per-head
+    /// fused kernel `gated_delta_step_gate_norm128_q8` does (launched here with its own
+    /// kernargs), with and without the rotation, at several requantization frames. Data
+    /// variants: clean; wide dynamic range (heads scaled by up to 1e3, rows of zero scale and
+    /// all-zero rows); NaN / inf / subnormal elements in every input and in the norm weight and
+    /// the state scales; and all-zero heads (zero peak).
+    #[test]
+    #[ignore = "requires a gfx1201 GPU and working HIP toolchain"]
+    fn gdn_step_pair_is_bytewise_the_per_head_gate_norm_kernel() {
+        let Some(mut gpu) = try_gpu() else {
+            eprintln!("skip: no GPU");
+            return;
+        };
+        if !gpu.arch_caps.is_gfx1201() {
+            eprintln!("skip: needs gfx1201");
+            return;
+        }
+        let (key_heads, value_heads, dim) = (16usize, 32usize, 128usize);
+        let (qk, value) = (key_heads * dim, value_heads * dim);
+        let slot_bytes = GdnStateFormat::Q8.state_bytes(value_heads, dim, dim);
+        assert!(gdn_step_pair_applies(
+            &gpu.arch,
+            GdnStateFormat::Q8,
+            true,
+            key_heads,
+            value_heads,
+            dim,
+            dim
+        ));
+        for geometry in [(16usize, 48usize), (16, 31), (8, 32)] {
+            assert!(
+                !gdn_step_pair_applies(
+                    &gpu.arch,
+                    GdnStateFormat::Q8,
+                    true,
+                    geometry.0,
+                    geometry.1,
+                    dim,
+                    dim
+                ),
+                "{geometry:?} must keep the per-head kernel"
+            );
+        }
+        gpu.ensure_mq_signs().expect("signs");
+        ensure_gdn_pair_counters(&mut gpu).expect("counters");
+        gpu.ensure_kernel_public(
+            "tensor_ops",
+            TENSOR_OPS_SRC,
+            "gated_delta_step_gate_norm128_q8",
+        )
+        .expect("per-head kernel");
+        let query_scale = (dim as f32).sqrt().recip();
+        let mut cases = 0usize;
+        for variant in 0..4usize {
+            for seed in 0..3u64 {
+                let mut rng = FoldRng(0x9e37_79b9_7f4a_7c15 ^ ((variant as u64) << 40) ^ seed);
+                let head_scale = |rng: &mut FoldRng, heads: usize| -> Vec<f32> {
+                    (0..heads)
+                        .map(|_| match variant {
+                            1 => 10f32.powf(3.0 * rng.unit()),
+                            _ => 1.0,
+                        })
+                        .collect()
+                };
+                let wide = |rng: &mut FoldRng, heads: usize, amp: f32| -> Vec<f32> {
+                    let scales = head_scale(rng, heads);
+                    (0..heads * dim)
+                        .map(|i| {
+                            if variant == 3 {
+                                0.0
+                            } else {
+                                amp * rng.unit() * scales[i / dim]
+                            }
+                        })
+                        .collect()
+                };
+                let mut q_data = wide(&mut rng, key_heads, 3.0);
+                let mut k_data = wide(&mut rng, key_heads, 3.0);
+                let mut v_data = wide(&mut rng, value_heads, 2.0);
+                let mut z_data = wide(&mut rng, value_heads, 6.0);
+                let mut gate_data: Vec<f32> = (0..value_heads)
+                    .map(|_| -0.3 * (rng.unit() * 0.5 + 0.5) - 0.001)
+                    .collect();
+                let mut beta_data: Vec<f32> =
+                    (0..value_heads).map(|_| rng.unit() * 0.5 + 0.5).collect();
+                let mut norm_bits: Vec<u16> = (0..dim)
+                    .map(|_| ((0.5 + (rng.unit() * 0.5 + 0.5)).to_bits() >> 16) as u16)
+                    .collect();
+                let mut codes: Vec<u8> = (0..value_heads * dim * dim)
+                    .map(|_| rng.next() as u8)
+                    .collect();
+                let mut scales: Vec<f32> = (0..value_heads * dim)
+                    .map(|_| {
+                        let s = 0.002 + 0.05 * (rng.unit() * 0.5 + 0.5);
+                        if rng.below(100) == 0 {
+                            s * 100.0
+                        } else {
+                            s
+                        }
+                    })
+                    .collect();
+                if variant == 1 {
+                    for row in 0..value_heads * dim {
+                        match rng.below(40) {
+                            0 => scales[row] = 0.0,
+                            1 => codes[row * dim..(row + 1) * dim].fill(0),
+                            2 => codes[row * dim..(row + 1) * dim].fill(0x80),
+                            3 => codes[row * dim..(row + 1) * dim].fill(0x7f),
+                            _ => {}
+                        }
+                    }
+                }
+                if variant == 2 {
+                    for _ in 0..6 {
+                        q_data[rng.below(qk)] = fold_special_f32(&mut rng);
+                        k_data[rng.below(qk)] = fold_special_f32(&mut rng);
+                        v_data[rng.below(value)] = fold_special_f32(&mut rng);
+                        z_data[rng.below(value)] = fold_special_f32(&mut rng);
+                        gate_data[rng.below(value_heads)] = fold_special_f32(&mut rng);
+                        beta_data[rng.below(value_heads)] = fold_special_f32(&mut rng);
+                        scales[rng.below(value_heads * dim)] = fold_special_f32(&mut rng);
+                    }
+                    for _ in 0..3 {
+                        norm_bits[rng.below(dim)] = FOLD_BF16_SPECIALS[rng.below(22)];
+                    }
+                }
+                if variant == 3 {
+                    // Zero peaks: all-zero rows, with and without a zero scale.
+                    codes.fill(0);
+                    for s in scales.iter_mut().step_by(3) {
+                        *s = 0.0;
+                    }
+                }
+                let mut state_bytes = codes;
+                state_bytes.extend(scales.iter().flat_map(|s| s.to_le_bytes()));
+                assert_eq!(state_bytes.len(), slot_bytes);
+
+                let q = gpu.upload_f32(&q_data, &[qk]).expect("q");
+                let k = gpu.upload_f32(&k_data, &[qk]).expect("k");
+                let v = gpu.upload_f32(&v_data, &[value]).expect("v");
+                let z = gpu.upload_f32(&z_data, &[value]).expect("z");
+                let gate = gpu.upload_f32(&gate_data, &[value_heads]).expect("gate");
+                let beta = gpu.upload_f32(&beta_data, &[value_heads]).expect("beta");
+                let norm = fold_bf16_tensor(&mut gpu, &norm_bits);
+                let recurrent = gpu.zeros(&[value], DType::F32).expect("recurrent");
+                for rotate in [true, false] {
+                    for frame in [0usize, 1, 4093, 0x7fff_fff0] {
+                        let state_ref = gpu
+                            .upload_raw(&state_bytes, &[slot_bytes])
+                            .expect("state ref");
+                        let state_new = gpu
+                            .upload_raw(&state_bytes, &[slot_bytes])
+                            .expect("state new");
+                        let out_ref = gpu.zeros(&[value], DType::F32).expect("out ref");
+                        let out_new = gpu.zeros(&[value], DType::F32).expect("out new");
+                        let rot_ref = gpu.zeros(&[value], DType::F32).expect("rot ref");
+                        let rot_new = gpu.zeros(&[value], DType::F32).expect("rot new");
+
+                        // Reference: the per-head kernel, its own kernargs.
+                        let null = std::ptr::null_mut();
+                        let rotation = if rotate {
+                            [
+                                rot_ref.buf.as_ptr(),
+                                gpu.scratch.mq_signs1.as_ref().unwrap().buf.as_ptr(),
+                                gpu.scratch.mq_signs2.as_ref().unwrap().buf.as_ptr(),
+                                gpu.scratch.gdn_pair_counters.as_ref().unwrap().as_ptr(),
+                            ]
+                        } else {
+                            [null, null, null, null]
+                        };
+                        let (mut args, _) = gdn_step_kernargs(&GdnStepKernargs {
+                            q: q.buf.as_ptr(),
+                            k: k.buf.as_ptr(),
+                            v: v.buf.as_ptr(),
+                            gate: gate.buf.as_ptr(),
+                            beta: beta.buf.as_ptr(),
+                            state: GdnStateKernarg::new(
+                                GdnStateFormat::Q8,
+                                state_ref.buf.as_ptr(),
+                                None,
+                            )
+                            .expect("state kernarg"),
+                            output: GdnStepOutput::Gated {
+                                z: z.buf.as_ptr(),
+                                norm: norm.buf.as_ptr(),
+                                output: out_ref.buf.as_ptr(),
+                                rotate: Some(rotation),
+                            },
+                            key_heads: key_heads as i32,
+                            value_heads: value_heads as i32,
+                            key_dim: dim as i32,
+                            value_dim: dim as i32,
+                            query_scale,
+                            frame: frame as u32,
+                        });
+                        args.pad_to(16);
+                        gpu.launch_blob_recorded(
+                            "gated_delta_step_gate_norm128_q8",
+                            [value_heads as u32, 1, 1],
+                            [128, 1, 1],
+                            0,
+                            args.as_mut_slice(),
+                            crate::dispatch::ReplayLaunchBindings::NONE,
+                        )
+                        .expect("per-head launch");
+
+                        // Candidate: the public launcher (the pair kernel on this geometry).
+                        let rotated = gated_delta_step_gated(
+                            &mut gpu,
+                            &GatedDeltaStep {
+                                q: &q,
+                                k: &k,
+                                v: &v,
+                                gate: &gate,
+                                beta: &beta,
+                                state: &state_new,
+                                format: GdnStateFormat::Q8,
+                                residual: None,
+                                output: &recurrent,
+                                key_heads,
+                                value_heads,
+                                key_dim: dim,
+                                value_dim: dim,
+                                position: frame,
+                            },
+                            &GatedDeltaGate {
+                                recurrent_output: &recurrent,
+                                z: &z,
+                                norm: &norm,
+                                output: &out_new,
+                                value_heads,
+                                value_dim: dim,
+                            },
+                            rotate.then_some(&rot_new),
+                        )
+                        .expect("pair launch");
+                        assert_eq!(rotated, rotate);
+                        assert!(
+                            gpu.functions.contains_key(GDN_STEP_PAIR_KERNEL),
+                            "the launcher did not take the pair kernel"
+                        );
+                        gpu.hip.device_synchronize().expect("sync");
+
+                        let bits = |gpu: &Gpu, t: &GpuTensor| -> Vec<u32> {
+                            gpu.download_f32(t)
+                                .expect("download")
+                                .into_iter()
+                                .map(f32::to_bits)
+                                .collect()
+                        };
+                        let tag =
+                            format!("variant={variant} seed={seed} rotate={rotate} frame={frame}");
+                        assert_eq!(
+                            gpu.download_raw_bytes(&state_ref).expect("state ref"),
+                            gpu.download_raw_bytes(&state_new).expect("state new"),
+                            "state {tag}"
+                        );
+                        assert_eq!(bits(&gpu, &out_ref), bits(&gpu, &out_new), "output {tag}");
+                        if rotate {
+                            assert_eq!(
+                                bits(&gpu, &rot_ref),
+                                bits(&gpu, &rot_new),
+                                "rotation {tag}"
+                            );
+                        }
+                        cases += 1;
+                        for t in [state_ref, state_new, out_ref, out_new, rot_ref, rot_new] {
+                            gpu.free_tensor(t).expect("free");
+                        }
+                    }
+                }
+                for t in [q, k, v, z, gate, beta, norm, recurrent] {
+                    gpu.free_tensor(t).expect("free");
+                }
+            }
+        }
+        eprintln!("gdn_step_pair: {cases} cases bytewise identical to the per-head kernel");
     }
 }
 
