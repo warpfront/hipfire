@@ -141,10 +141,26 @@ fn copy_rows(gpu: &mut Gpu, dst: &KvCache, src: &KvCache, rows: usize) -> Result
 }
 
 /// Fewest window lanes whose blocks share one verify forward; fewer run the
-/// singleton's window each. halo 26B-A4B, draft 3 (HIPF-700 step 0): one
-/// window 8.3 ms drafts + 49.5 ms verify; the lane forward body at 8 rows
-/// about 85 ms, at 16 rows about 117 ms.
+/// singleton's window each. halo 26B-A4B, draft 3 (HIPF-700): one window
+/// 7.8 ms drafts + 44.2 ms 4-row verify; a shared verify of 2 lanes x 4 rows
+/// 58.1 ms, of 4 lanes 86.5 ms.
 const SHARED_VERIFY_MIN_LANES: usize = 2;
+
+/// Whether a window epoch of `lanes` lanes, `block_rows` verify rows in all,
+/// verifies in one forward ([`Gemma4Bundle::shared_windows`]); else each lane
+/// runs the singleton's window. The forward takes at most 64 rows.
+fn shares_verify(mixed: bool, exact: LaneRowExact, lanes: usize, block_rows: usize) -> bool {
+    mixed && exact == LaneRowExact::Off && lanes >= SHARED_VERIFY_MIN_LANES && block_rows <= 64
+}
+
+/// [`Gemma4Bundle::engine_lanes_exact`] of staged lanes: whether every row
+/// they run is the singleton's row. Window lanes are greedy, so they are
+/// exact unless they can share a verify ([`shares_verify`]).
+fn lanes_exact(mixed: bool, windows: bool, sampled: bool, exact: LaneRowExact) -> bool {
+    !mixed
+        || exact == LaneRowExact::GreedySeeded
+        || (exact == LaneRowExact::Greedy && (windows || !sampled))
+}
 
 impl Gemma4Bundle {
     /// Stage `n` engine lanes, each a KV set shaped like the resident caches
@@ -257,14 +273,10 @@ impl Gemma4Bundle {
     }
 
     /// Whether all requests admitted to the staged lanes use the exact row.
-    /// Window lanes are greedy: they share a verify forward only when
-    /// `serve.batch_exact` is `off`.
     pub fn engine_lanes_exact(&self) -> Option<bool> {
         self.lanes.as_ref().map(|staged| {
             let windows = staged.lanes.iter().all(|lane| lane.drafter.is_some());
-            !staged.mixed
-                || staged.exact == LaneRowExact::GreedySeeded
-                || (staged.exact == LaneRowExact::Greedy && (windows || !staged.sampled))
+            lanes_exact(staged.mixed, windows, staged.sampled, staged.exact)
         })
     }
 
@@ -326,11 +338,7 @@ impl Gemma4Bundle {
             .iter()
             .map(|&(_, drafts)| drafts.min(fork.map_or(0, |d| d.k())) + 1)
             .sum();
-        if staged.mixed
-            && staged.exact == LaneRowExact::Off
-            && rows.len() >= SHARED_VERIFY_MIN_LANES
-            && block_rows <= 64
-        {
+        if shares_verify(staged.mixed, staged.exact, rows.len(), block_rows) {
             return self.shared_windows(gpu, staged, rows);
         }
         let resident = self.state.n_tokens;
@@ -724,4 +732,44 @@ fn step_one(
     let out = out?;
     lane.n_tokens += 1;
     Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{lanes_exact, shares_verify};
+    use hipfire_config::LaneRowExact::{self, Greedy, GreedySeeded, Off};
+
+    const MODES: [LaneRowExact; 3] = [Off, Greedy, GreedySeeded];
+
+    /// The load ack's `continuous_batch_exact` must be false exactly when
+    /// EAGLE window lanes can share a verify (whose rows drift).
+    #[test]
+    fn window_lanes_report_exact_unless_they_share_a_verify() {
+        for mixed in [false, true] {
+            for exact in MODES {
+                for sampled in [false, true] {
+                    assert_eq!(
+                        lanes_exact(mixed, true, sampled, exact),
+                        !shares_verify(mixed, exact, 2, 8),
+                        "mixed {mixed}, {exact:?}, sampled {sampled}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_shared_verify_needs_two_lanes_and_fits_one_forward() {
+        assert!(shares_verify(true, Off, 2, 8));
+        assert!(shares_verify(true, Off, 16, 64));
+        assert!(
+            !shares_verify(true, Off, 1, 4),
+            "a lone lane runs the singleton window"
+        );
+        assert!(!shares_verify(true, Off, 17, 68), "past 64 rows");
+        assert!(
+            !shares_verify(false, Off, 4, 16),
+            "no batched rows on this load"
+        );
+    }
 }

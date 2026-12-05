@@ -6,7 +6,8 @@
   "spec": 3
  },
  "env": {
-  "HIPFIRE_GEMMA4_EAGLE": "1"
+  "HIPFIRE_GEMMA4_EAGLE": "1",
+  "HIPFIRE_QWEN4_LANE_ROW_EXACT": "greedy"
  },
  "max_tokens": 64,
  "expect_engine": true,
