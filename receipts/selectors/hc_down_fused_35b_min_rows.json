@@ -1,0 +1,12 @@
+{
+  "schema": "pm.selector_receipt.v1",
+  "constant": "HC_DOWN_FUSED_35B_MIN_ROWS",
+  "value": 512,
+  "covers": true,
+  "arch": "gfx1201",
+  "card": "R9700 (exclusive timing class, confounded=false)",
+  "summary": "Qwen4-35B-A3B pp32..pp2048 ABBA sweeps (fresh process per arm): with the fused HC down taken at every prompt length the build is slower than the split-K chain build at 32/64/128/256 rows (e.g. pp32 792 vs 897-900 tok/s) and faster from 512 rows (pp512 6512-6654 vs 6121-6183); with the floor at 512 physical rows the build is faster than the chain build at every length (pp32 1010-1013 vs 891-901, pp512 6549-6623 vs 6185-6213, pp2048 9781-9998 vs 7387-7487). The floor sits between the last losing (256) and the first winning (512) row class.",
+  "records": [
+    {"path": "receipts/selectors/evidence/hc_down_fused_35b_rows_sweep_gfx1201.txt", "sha256": "2354f729ebe3aaec8745ca10eb6d51d6241c634dbfe9c4ad3b5925228b35e5a4"}
+  ]
+}

@@ -607,6 +607,7 @@ pub const HC_DOWN_FUSED_MIN_ROWS: usize = 1536;
 /// under the canonical prefill recipe is the bulk chunk whatever the prompt length, so a 32-token
 /// prompt took the fused launch: one 64-token tile walking K serially (about 200 us per HC read)
 /// against the split-K chain's ~50 us. The 35B reads its own row count and its own floor.
+// selector-receipt: receipts/selectors/hc_down_fused_35b_min_rows.json
 pub const HC_DOWN_FUSED_35B_MIN_ROWS: usize = 512;
 
 /// Smallest route-row count the gfx1151 fused HC-down + activation kernel takes. Measured on
