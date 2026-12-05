@@ -558,6 +558,23 @@ pub fn window_route_of(weights: &[hipfire_runtime::weight_manifest::WeightEntry]
         WindowRoute::Aggregate
     }
 }
+
+/// Whether the sealed route of `layout` serves the routed-expert geometry of `config`: a slab
+/// artifact's expert-slab route always declares its route policy, the aggregate QT44/QT53 route
+/// only for the geometry the sealed grouped kernels were built for
+/// ([`hipfire_dispatch::families::moe::sealed_grouped_route_geometry`]: Flash-Next, 512 experts,
+/// top-10, hidden 2560, routed width 640). A QT44/QT53 layer of any other geometry
+/// (Qwen4-35B-A3B: 256 experts, top-8, hidden 2048, routed width 512) declares no route policy,
+/// so every S1 tile call refuses it ("the call declares neither the sealed expert-slab nor the
+/// aggregate QT44/QT53 route") and the load would run the incumbent route at the S1 tile's chunk
+/// while still paying the S1 census. S1 is declined for it before any charge.
+pub fn window_route_serves_geometry(layout: WindowRoute, config: &Qwen4Config) -> bool {
+    layout == WindowRoute::SlabIu4
+        || hipfire_dispatch::families::moe::sealed_grouped_route_geometry(
+            crate::gpu_forward::qwen4_route_geometry(config),
+        )
+}
+
 /// The Qwen4 MoE programs' recipe keeps the BF16 storage boundaries the symmetric IU4 kernels
 /// implement (`MoeRecipe::SoftmaxGatedShared { bf16_round_trip: true, .. }` in `program.rs` and
 /// the forward's own params): the recipe fact of [`SymIu4RouteFacts`]. Every tile call still
@@ -2562,6 +2579,11 @@ pub fn load_admission_inputs(
         return Err(SlowlinkDecline::Geometry(format!(
             "the resolved window route {route:?} is not the artifact layout {layout:?}'s"
         )));
+    }
+    if !window_route_serves_geometry(layout, facts.config) {
+        return Err(SlowlinkDecline::Unsupported(
+            "routed-expert geometry with no sealed grouped route: the S1 window runs the sealed expert-slab or the sealed-geometry aggregate QT44/QT53 route only",
+        ));
     }
     if mixed_source_priced_mq2r2_e8p(facts.weights, facts.bytes_of) {
         return Err(SlowlinkDecline::Geometry(
@@ -5243,6 +5265,47 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// The S1 window runs the sealed expert-slab route or the aggregate QT44/QT53 route of the
+    /// sealed geometry only: the Flash-Next geometry (512 experts, top-10, hidden 2560, routed
+    /// width 640) is served on every route, the Qwen4-35B-A3B geometry (256 experts, top-8,
+    /// hidden 2048, routed width 512) declares no sealed route policy, so its aggregate
+    /// layout is declined before any S1 charge (a slab layout would still declare one) and
+    /// `load_admission_inputs` names the decline as an unsupported mode, never a capacity refusal.
+    #[test]
+    fn slowlink_admission_declines_a_geometry_with_no_sealed_grouped_route() {
+        let flash_next = crate::config::compact_test_config();
+        assert_eq!(flash_next.num_experts, 512);
+        for layout in [WindowRoute::SlabIu4, WindowRoute::Aggregate] {
+            assert!(
+                window_route_serves_geometry(layout, &flash_next),
+                "{layout:?}"
+            );
+        }
+        let mut a3b = flash_next.clone();
+        a3b.hidden_size = 2048;
+        a3b.num_experts = 256;
+        a3b.num_experts_per_tok = 8;
+        a3b.moe_intermediate_size = 512;
+        a3b.shared_expert_intermediate_size = 512;
+        assert!(window_route_serves_geometry(WindowRoute::SlabIu4, &a3b));
+        assert!(!window_route_serves_geometry(WindowRoute::Aggregate, &a3b));
+        // One field off the sealed geometry is enough.
+        for edit in [
+            |c: &mut Qwen4Config| c.num_experts_per_tok = 8,
+            |c: &mut Qwen4Config| c.num_experts = 256,
+            |c: &mut Qwen4Config| c.moe_intermediate_size = 512,
+            |c: &mut Qwen4Config| c.hidden_size = 2048,
+        ] {
+            let mut config = flash_next.clone();
+            edit(&mut config);
+            assert!(
+                !window_route_serves_geometry(WindowRoute::Aggregate, &config),
+                "{config:?}"
+            );
+        }
+        assert!(!SlowlinkDecline::Unsupported("no sealed route").is_capacity());
     }
 
     /// The fixture every layout test sizes from is the real MQ4 model, not a
