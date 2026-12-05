@@ -9290,6 +9290,104 @@ fn qsa_filter_launch_shaped(
     Ok(())
 }
 
+/// Crate-private surface of the exact filter trio for `qsa_long_select`: the
+/// scratch plan of one score + trio group, and the eager trio launch over
+/// caller-owned scores. Same layout, knobs and kernels as the split route.
+pub(crate) struct QsaLongTrioPlan {
+    /// Rows per group.
+    pub group: usize,
+    pub cand_off: usize,
+    pub ctl_off: usize,
+    /// Bytes of one group's scratch (scores, candidates, control rows).
+    pub total: usize,
+}
+
+/// Largest group (a multiple of 16, or all `rows` when fewer) whose scratch for a
+/// `bound`-block score stride fits the reserved selector scratch
+/// ([`qsa_bf16_split_capacity_bytes`]).
+pub(crate) fn qsa_long_trio_plan(bound: usize, rows: usize) -> HipResult<QsaLongTrioPlan> {
+    let cap = QSA_FILTER_PRODUCTION.cap;
+    let budget = qsa_bf16_split_capacity_bytes();
+    let layout = |group: usize| -> HipResult<QsaBf16SplitLayout> {
+        let score_bytes = group
+            .checked_mul(bound)
+            .and_then(|n| n.checked_mul(std::mem::size_of::<f32>()))
+            .ok_or_else(qsa_filter_overflow)?;
+        qsa_bf16_split_layout(score_bytes, group, cap)
+    };
+    let per_row = bound
+        .checked_mul(std::mem::size_of::<f32>())
+        .and_then(|n| n.checked_add(cap * std::mem::size_of::<u64>() + 16))
+        .ok_or_else(qsa_filter_overflow)?;
+    // Three 256-byte alignment pads at most.
+    let mut group = (budget.saturating_sub(768) / per_row.max(1)).min(rows);
+    if group >= 16 {
+        group = group.min(qsa_filter_group_limit(cap)) / 16 * 16;
+    }
+    while group > 0 && layout(group)?.total > budget {
+        group = if group > 16 {
+            (group - 1) / 16 * 16
+        } else {
+            group - 1
+        };
+    }
+    if group == 0 {
+        return Err(HipError::new(
+            0,
+            "QSA long select: one score row exceeds the selector scratch",
+        ));
+    }
+    let l = layout(group)?;
+    Ok(QsaLongTrioPlan {
+        group,
+        cand_off: l.cand_off,
+        ctl_off: l.ctl_off,
+        total: l.total,
+    })
+}
+
+/// One eager filter-trio launch over `rows` rows of caller-owned `scores`
+/// (row stride `stride` words); `mirror` is null except for the last group.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn qsa_long_trio_launch(
+    gpu: &mut Gpu,
+    scores: *mut std::ffi::c_void,
+    ctl: *mut std::ffi::c_void,
+    cand: *mut std::ffi::c_void,
+    selected: *mut std::ffi::c_void,
+    mirror: *mut std::ffi::c_void,
+    stride: usize,
+    rows: usize,
+    p: &IndexedAttentionSelectBatch<'_>,
+    position_start: usize,
+) -> HipResult<()> {
+    qsa_filter_ensure_kernels(gpu)?;
+    qsa_filter_launch(
+        gpu,
+        &QsaFilterTrio {
+            scores,
+            stride,
+            ctl,
+            cand,
+            selected,
+            mirror,
+            rows,
+            block_count: p.block_count,
+            budget: p.budget_blocks,
+            compress: p.compress,
+            position_start,
+            capacity: p.capacity,
+            knobs: QSA_FILTER_PRODUCTION,
+            extent: None,
+        },
+    )
+}
+
+/// [`qsa_select_batch_validate`] for `qsa_long_select`.
+pub(crate) fn qsa_long_select_validate(p: &IndexedAttentionSelectBatch<'_>) -> HipResult<()> {
+    qsa_select_batch_validate(p)
+}
+
 /// Downloads `rows` control rows `[threshold, count | repaired << 32]`
 /// (a host sync: labs only).
 fn qsa_filter_read_ctl(
