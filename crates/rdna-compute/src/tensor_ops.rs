@@ -21650,7 +21650,10 @@ mod tests {
                     if v2 { "v2" } else { "v1" },
                     if bad == 0 { "BYTE-EQUAL" } else { "MISMATCH" }
                 ));
-                assert_eq!(bad, 0, "35B moe fold differs: variant={variant} rows={rows}");
+                assert_eq!(
+                    bad, 0,
+                    "35B moe fold differs: variant={variant} rows={rows}"
+                );
                 for t in [
                     norm_weight,
                     gate_weight,

@@ -38,7 +38,6 @@ const SCALE: f32 = 0.25;
 const CALLS: usize = 40;
 const BATCHES: usize = 9;
 
-
 fn lcg(n: usize, seed: u64, scale: f32) -> Vec<f32> {
     let mut s = seed | 1;
     (0..n)

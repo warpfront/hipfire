@@ -5979,9 +5979,24 @@ mod tests {
         assert!(a3b_row_fold_shape(&ExpertIu4Plan { rows: 16, ..plan }, 8));
         assert!(!a3b_row_fold_shape(&ExpertIu4Plan { rows: 15, ..plan }, 8));
         assert!(!a3b_row_fold_shape(&plan, 10));
-        assert!(!a3b_row_fold_shape(&ExpertIu4Plan { k_top: 10, ..plan }, 10));
-        assert!(!a3b_row_fold_shape(&ExpertIu4Plan { hidden: 2560, ..plan }, 8));
-        assert!(!a3b_row_fold_shape(&ExpertIu4Plan { intermediate: 640, ..plan }, 8));
+        assert!(!a3b_row_fold_shape(
+            &ExpertIu4Plan { k_top: 10, ..plan },
+            10
+        ));
+        assert!(!a3b_row_fold_shape(
+            &ExpertIu4Plan {
+                hidden: 2560,
+                ..plan
+            },
+            8
+        ));
+        assert!(!a3b_row_fold_shape(
+            &ExpertIu4Plan {
+                intermediate: 640,
+                ..plan
+            },
+            8
+        ));
     }
 
     #[test]

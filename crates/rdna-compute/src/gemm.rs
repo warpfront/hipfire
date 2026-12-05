@@ -648,7 +648,12 @@ impl HcDownFusedGeometry {
 pub(crate) fn hc_down_fused_entry(
     gfx1151: bool,
     m256: bool,
-) -> (&'static str, &'static str, &'static str, HcDownFusedGeometry) {
+) -> (
+    &'static str,
+    &'static str,
+    &'static str,
+    HcDownFusedGeometry,
+) {
     let geometry = |tile_rows, threads, m_groups| HcDownFusedGeometry {
         tile_rows,
         threads,
