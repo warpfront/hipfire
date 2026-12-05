@@ -14,4 +14,10 @@
   partials live in the selector's score slot.
 - **Changed: QSA lane grouping declines for that shape.** The multi-lane QSA core
   requires the per-lane attention to be the per-head kernel, so eight query heads per
-  KV head now run the lanes one by one (other shapes keep lane grouping).
+  KV head now run the lanes one by one (other shapes keep lane grouping). No served
+  load takes this path today: the lane store stages only the Flash-Next profile, so a
+  Qwen4-35B-A3B load queues concurrent requests on the single-stream route, which the
+  split-K attention speeds up.
+- **Measured (R9700, 35B-A3B MQ6 trunk, retained PM4 decode):** decode at a 2048-token
+  context rises from 101.9 to 113.4 tokens/s (+11%); decode at 128 tokens and prefill
+  at 2048 tokens are unchanged within run-to-run noise.
