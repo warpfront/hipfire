@@ -1,0 +1,3 @@
+### Changes
+
+- **Added: a standalone selected-set FP8 FlashAttention kernel for long-prompt QSA prefill (`qsa_long_fa_gfx1201`, lab launch only).** One workgroup per (row, KV head) treats a row's selected ids as a set, enumerates them in ascending physical block order from an LDS bitmap (so the output bytes do not depend on the order of ids inside a row), runs QK in native E4M3 on the matrix cores with the per-head E4M3 query law and PV in F16 with wave-local softmax, and writes the gated F32 output once. It is not routed from any forward; `rdna_compute::qsa_long_fa::attend_long` and the `qsa_long_fa` test crate launch it against the incumbent gathered route on frozen selections.
