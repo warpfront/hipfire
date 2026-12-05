@@ -2379,6 +2379,7 @@ pub fn generate_gemma4(
                 config: gemma4_spec_config(&sampler_cfg, request_seed, false),
                 stamp: gemma4_eagle_engine_done,
             }),
+            generated_only_penalties: false,
         };
         match crate::engine::run::run(
             m,

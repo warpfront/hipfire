@@ -170,6 +170,9 @@ pub struct RaonBundle {
     /// corpus; `1` forces it; `0` never). `None` keeps the decode route
     /// byte-identical and allocation-free.
     pub(crate) railgun: Option<Box<RaonRailgunOwner>>,
+    /// The per-layer state the engine loop's one-owner mesh plans
+    /// ([`crate::mesh::raon_state_manifest`]).
+    pub(crate) mesh_state: Vec<hipfire_runtime::weight_manifest::StateEntry>,
 }
 
 impl RaonBundle {
@@ -224,6 +227,7 @@ impl RaonBundle {
                     Err(e) => eprintln!("raon1_mini: mirror budget refit failed ({e}); keeping the admission estimate"),
                 }
                 let eos = config.eos_token_ids.clone();
+                let mesh_state = crate::mesh::raon_state_manifest(&config);
                 let mut bundle = Self {
                     config,
                     weights,
@@ -239,6 +243,7 @@ impl RaonBundle {
                     gpu_arch: arch,
                     session: None,
                     railgun: None,
+                    mesh_state,
                 };
                 bundle.railgun = RaonRailgunOwner::from_config(&bundle, gpu);
                 Ok(bundle)
@@ -413,6 +418,19 @@ impl RaonBundle {
             PrefillMode::Serial => 1,
             PrefillMode::Batched => self.prefill_chunk_rows(),
         }
+    }
+
+    /// One prompt epoch of the engine loop: the step
+    /// [`session_prefill`](Self::session_prefill) runs for the same piece
+    /// (decode stream drained first), so the rows are the legacy prefill's.
+    pub(crate) fn engine_prompt_chunk(
+        &mut self,
+        gpu: &mut Gpu,
+        piece: &[u32],
+        want_logits: bool,
+    ) -> Result<(), String> {
+        drain_decode_stream(gpu)?;
+        self.forward_chunk(gpu, piece, want_logits)
     }
 
     /// One prefill step: `piece` (1..=[`prefill_step_rows`](Self::prefill_step_rows)
@@ -1084,6 +1102,7 @@ impl RaonBundle {
             gpu_arch: _,
             session,
             railgun,
+            mesh_state: _,
         } = self;
         if railgun.as_ref().is_some_and(|o| o.is_quarantined()) {
             // The railgun queue may still be executing against these tensors:

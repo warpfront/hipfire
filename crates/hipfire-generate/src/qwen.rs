@@ -3852,23 +3852,30 @@ pub fn generate_dflash(
             !cache_disabled && prompt_end_exact(conversation_tokens, &prompt_tokens, prompt_end)
         }
     };
-    // G12: native Qwen4 MTP / DFlash2 on the engine loop when the flag is set
-    // and the load admits it; a decline (nothing emitted) keeps the loop below.
-    if let Some(config) = spec_config.filter(|_| {
-        is_qwen4 && crate::engine::runs_on_engine(crate::ar::GenerationRoute::Qwen4Spec)
-    }) {
-        let eos = m
-            .state
-            .as_deref()
-            .and_then(|state| state.eos_ids().first().copied())
-            .unwrap_or(0);
+    // G12: native Qwen4 MTP / DFlash2 and Raon DFlash2 on the engine loop
+    // when the flag is set and the load admits it; a decline (nothing
+    // emitted) keeps the loop below.
+    let engine_route = if is_qwen4 {
+        Some(crate::ar::GenerationRoute::Qwen4Spec)
+    } else if m.raon().is_some() {
+        Some(crate::ar::GenerationRoute::RaonSpec)
+    } else {
+        None
+    }
+    .filter(|&route| crate::engine::runs_on_engine(route));
+    if let (Some(config), Some(route)) = (spec_config, engine_route) {
+        let raon = route == crate::ar::GenerationRoute::RaonSpec;
+        let mut eos = m.state.as_deref().map_or_else(Vec::new, |s| s.eos_ids());
+        if !raon {
+            eos = vec![eos.first().copied().unwrap_or(0)];
+        }
         let protocol = crate::engine::chatml::ChatMl {
             started_in_think,
             tools: tools.is_some(),
             stop,
             min_tokens,
             max_think_tokens,
-            eos: &[eos],
+            eos: &eos,
         };
         let request = crate::engine::run::Request {
             sampler,
@@ -3880,13 +3887,16 @@ pub fn generate_dflash(
                 config,
                 stamp: qwen_spec_engine_done,
             }),
+            // The drafter samples a speculative request and applies
+            // `SpecRequestConfig::penalty_generated_only` itself.
+            generated_only_penalties: false,
         };
         match crate::engine::run::run(
             m,
             gpu,
             stdout,
             id,
-            crate::ar::GenerationRoute::Qwen4Spec,
+            route,
             &prompt_tokens,
             &protocol,
             request,
@@ -11983,6 +11993,7 @@ pub fn generate_qwen4_ar(
             opened: false,
             context_fit: false,
             spec: None,
+            generated_only_penalties: false,
         };
         match crate::engine::run::run(
             m,

@@ -51,6 +51,8 @@ pub struct Request {
     /// A speculative route: the request decodes in windows of the load's
     /// drafter, which it owns while it runs.
     pub spec: Option<SpecRequest>,
+    /// Penalties see the generated tokens only, not the prompt (Raon).
+    pub generated_only_penalties: bool,
 }
 
 /// Serve `prompt` on the engine loop.
@@ -316,7 +318,8 @@ impl Job<'_> {
                 return Outcome::Served;
             }
         };
-        let mut run = RequestRun::new(prompt.len(), reused, budget, request.sampler, request.seed);
+        let mut run = RequestRun::new(prompt.len(), reused, budget, request.sampler, request.seed)
+            .with_generated_only_penalties(request.generated_only_penalties);
         let (exit, prompt_done) = match family.begin_prompt(gpus, prompt, reused) {
             Err(error) => (Exit::Failed(error), None),
             Ok(()) => {
@@ -458,8 +461,11 @@ impl Job<'_> {
             request.max_tokens,
             *max_seq,
             |n, used, cap| {
-                if route == GenerationRoute::Qwen4Spec {
-                    // The Qwen handler already fitted the final prompt.
+                if matches!(
+                    route,
+                    GenerationRoute::Qwen4Spec | GenerationRoute::RaonSpec
+                ) {
+                    // The DFlash handler already fitted the final prompt.
                     n
                 } else {
                     crate::common::fit_max_tokens(n, used, cap)
@@ -514,6 +520,7 @@ impl Job<'_> {
         let drafter = speculator.take().expect("checked above");
         let reused = plan.reused;
         let mut run = RequestRun::new(prompt.len(), reused, budget, request.sampler, request.seed)
+            .with_generated_only_penalties(request.generated_only_penalties)
             .with_drafting(plan.drafting(drafter));
         let mut prompt_done = None;
         let target = model.spec_target().expect("admitted above");
