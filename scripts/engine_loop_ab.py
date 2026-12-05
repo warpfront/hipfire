@@ -1537,7 +1537,19 @@ def conc_self_test():
             a["reqs"][key]["done"]["finish_reason"] = "stop"
         drifted(a)
     assert bad_req in sj(shared(stop_same_end), lane_drift)["fails"], "stop with another last id"
-    assert "engine-noslots: drifted k>1 requests over 25 %" in dj(drifted, {**lane_drift, "lane_drift_max_frac": 0.25})["fails"]
+    over = "engine-noslots: drifted k>1 requests over 25%"
+    assert over in dj(drifted, {**lane_drift, "lane_drift_max_frac": 0.25})["fails"]
+    default = {k: v for k, v in lane_drift.items() if k != "lane_drift_max_frac"}  # 1 of 3 drifted > the default 0.25
+    assert over in dj(drifted, default)["fails"]
+    # a follow-up whose turn 0 drifted has another prompt: another first id is legal there (HIPF-931 S1)
+    def follow_up(a):
+        a["reqs"]["multiturn/4/1/0/0"]["ids"][1][0] += 1
+        a["reqs"]["multiturn/4/1/0/1"]["ids"][0][0] += 1
+    legal = dj(follow_up, {**lane_drift, "lane_drift_max_frac": 0.9})
+    assert legal["ok"] and legal["engine"]["engine-noslots"]["lane_drift"]["c1_ne_cn"] == 2, legal
+    def turn0_ok(a):  # turn 0 equal to C1: the follow-up's first id must match
+        a["reqs"]["multiturn/4/1/0/1"]["ids"][0][0] += 1
+    assert bad_req in dj(turn0_ok, {**lane_drift, "lane_drift_max_frac": 0.9})["fails"]
     def k1_drift(a):
         a["reqs"]["stateless/1/1/0/0"]["ids"][0][0] += 1
     # the k=1 request is also the C1 of its k=4 twin, which then no longer starts like it
@@ -2984,7 +2996,9 @@ def judge_conc(arms, c, expect_engine, eos_ids=()):
             first_last = lambda x: ([t for t, _ in x["ids"]][:1], [t for t, _ in x["ids"]][-1:], len(x["ids"]),
                                     x["done"].get("finish_reason"))
             for k in r["c1_ne_cn"]:
-                if not drift_k(k):
+                wl, kk, rnd, conv, turn = k.split("/")
+                # a follow-up whose earlier turn drifted answers another prompt than its C1 twin
+                if not drift_k(k) or any(f"{wl}/{kk}/{rnd}/{conv}/{t}" in r["c1_ne_cn"] for t in range(int(turn))):
                     continue
                 (f, l, n_, fin), (f1, l1, n1, fin1) = first_last(reqs[k]), first_last(reqs[at(k, 1)])
                 if f != f1 or fin != fin1 or (fin == "stop" and l != l1) or (fin == "length" and n_ != n1):
@@ -3106,7 +3120,7 @@ def judge_conc(arms, c, expect_engine, eos_ids=()):
                           ("done.tokens", r["miscounted"]),
                           ("max_active_lanes != k", short),
                           ("drifted k>1 request differs from C1 in first id or ending", r["lane_drift_bad"]),
-                          ("drifted k>1 requests over 25 %", r["lane_drift_over"]),
+                          (f"drifted k>1 requests over {c.get('lane_drift_max_frac', 0.25):.0%}", r["lane_drift_over"]),
                           ("exact floor", [k for k, v in r["exact_floor"].items() if not v]),
                           ("tokens != ref", [k for k in r["ne_ref"] if not drift_k(k) or k not in rr]),
                           ("cached_tokens < ref", r["cache_below_ref"]),
