@@ -2164,6 +2164,11 @@ pub fn entries(arch: &str, extra_flags: &str) -> Result<Vec<KernelEntry>, Regist
         );
     }
     if arch == "gfx1151" {
+        add!(
+            "gemma4_rmsnorm_f32",
+            kernels::GEMMA4_RMSNORM_F32_SRC,
+            ["gemma4_rmsnorm_qkv_f32", "gemma4_rmsnorm_residual_f32"]
+        );
         // Qwen4 HC input_mix_down (320 x 10240) + activation, one launch
         // (gemm.rs gemm_bf16_xf16_hc_down_fused).
         add!(

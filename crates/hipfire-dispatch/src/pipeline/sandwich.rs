@@ -545,6 +545,10 @@ impl SandwichStream<'_> {
         self.kernels == SandwichRoute::Wide && *EAGLE_STRICT
     }
 
+    fn fuse_batched_norms(&self, gpu: &Gpu) -> bool {
+        self.batched() && self.strict() && gpu.arch_caps.is_gfx1151()
+    }
+
     fn steps_route(&self) -> Option<StepsRoute> {
         match self.kernels {
             SandwichRoute::Wide => None,
@@ -624,6 +628,19 @@ impl SandwichStream<'_> {
         let (x, out_rows) = (self.x.sub_offset(0, n), out.sub_offset(0, n));
         match (post_norm, self.out) {
             (Some(post_norm), None) => {
+                if self.fuse_batched_norms(gpu) {
+                    return gpu
+                        .gemma4_rmsnorm_residual_f32(
+                            out,
+                            post_norm,
+                            self.residual,
+                            self.x,
+                            self.rows,
+                            self.hidden,
+                            self.post_eps,
+                        )
+                        .map_err(hip);
+                }
                 if !self.batched() && !self.strict() {
                     return gpu
                         .rmsnorm_residual_add_f32(
@@ -1480,34 +1497,50 @@ impl SandwichAttentionOp<'_> {
         let eps = s.eps;
         let rows = s.rows;
         let (n_heads, n_kv, hd) = (self.n_heads, self.n_kv_heads, self.head_dim);
-        if let Some(ones) = self.kv_proj.as_ref().and_then(|p| p.v_norm) {
-            gpu.rmsnorm_batched(self.v, ones, self.v, rows * n_kv, hd, eps)
-                .map_err(hip)?;
-        }
-        let fused_pairs = self.rope.halved_pairs(hd).filter(|_| !s.strict());
-        if let (false, Some(p), Some(rot_pairs)) = (s.batched(), &self.kv_proj, fused_pairs) {
-            return gpu
-                .fused_gemma4_qk_norm_rope_f32(
-                    self.q,
-                    self.k,
-                    self.q_norm,
-                    p.k_norm,
-                    self.pos_buf,
-                    n_heads,
-                    n_kv,
-                    hd,
-                    rot_pairs,
-                    self.q_scale,
-                    self.rope.theta,
-                    eps,
-                )
-                .map_err(hip);
-        }
-        gpu.rmsnorm_batched(self.q, self.q_norm, self.q, rows * n_heads, hd, eps)
+        if let Some(p) = self.kv_proj.as_ref().filter(|_| s.fuse_batched_norms(gpu)) {
+            gpu.gemma4_rmsnorm_qkv_f32(
+                self.q,
+                self.q_norm,
+                self.k,
+                p.k_norm,
+                self.v,
+                p.v_norm,
+                rows * n_heads,
+                rows * n_kv,
+                hd,
+                eps,
+            )
             .map_err(hip)?;
-        if let Some(p) = &self.kv_proj {
-            gpu.rmsnorm_batched(self.k, p.k_norm, self.k, rows * n_kv, hd, eps)
+        } else {
+            if let Some(ones) = self.kv_proj.as_ref().and_then(|p| p.v_norm) {
+                gpu.rmsnorm_batched(self.v, ones, self.v, rows * n_kv, hd, eps)
+                    .map_err(hip)?;
+            }
+            let fused_pairs = self.rope.halved_pairs(hd).filter(|_| !s.strict());
+            if let (false, Some(p), Some(rot_pairs)) = (s.batched(), &self.kv_proj, fused_pairs) {
+                return gpu
+                    .fused_gemma4_qk_norm_rope_f32(
+                        self.q,
+                        self.k,
+                        self.q_norm,
+                        p.k_norm,
+                        self.pos_buf,
+                        n_heads,
+                        n_kv,
+                        hd,
+                        rot_pairs,
+                        self.q_scale,
+                        self.rope.theta,
+                        eps,
+                    )
+                    .map_err(hip);
+            }
+            gpu.rmsnorm_batched(self.q, self.q_norm, self.q, rows * n_heads, hd, eps)
                 .map_err(hip)?;
+            if let Some(p) = &self.kv_proj {
+                gpu.rmsnorm_batched(self.k, p.k_norm, self.k, rows * n_kv, hd, eps)
+                    .map_err(hip)?;
+            }
         }
         scale(gpu, self.q, self.q_scale)?;
         let rope_kv = if self.kv_proj.is_some() { n_kv } else { 0 };
@@ -2554,6 +2587,19 @@ pub fn execute_parallel_moe_mlp(
                     gpu.add_inplace_f32(&out, r.out).map_err(hip)?;
                 }
             }
+        }
+        if s.fuse_batched_norms(gpu) {
+            return gpu
+                .gemma4_rmsnorm_residual_f32(
+                    dense_out,
+                    op.post_norm,
+                    s.residual,
+                    s.x,
+                    s.rows,
+                    s.hidden,
+                    s.eps,
+                )
+                .map_err(hip);
         }
         s.norm(gpu, dense_out, op.post_norm, s.normed)?;
     }
