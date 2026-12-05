@@ -3999,6 +3999,9 @@ pub struct GdnCoreLanesPlan<'a, 'l> {
     conv: [i32; 3],
     /// `[key_heads, value_heads, key_dim, value_dim]` of the shared step.
     step: [i32; 4],
+    /// The lanes' shared state format: [`GdnStateFormat::Q8`], or [`GdnStateFormat::F32`] on
+    /// exact gfx1151.
+    format: GdnStateFormat,
 }
 
 /// Whether no two entries of `keys` are equal.
@@ -4009,7 +4012,8 @@ fn pairwise_distinct(keys: &[usize]) -> bool {
 /// Admission of the per-lane [`gated_delta_conv_params`] + unrotated
 /// [`gated_delta_step_gated`] calls of 2..=[`GDN_CORE_LANES_MAX`] lanes as two
 /// launches (see [`GdnCoreLanesPlan::launch`]). Lanes share the weights and
-/// shapes, hold Q8 state slots on the gfx11+ 128x128 route, and each step reads
+/// shapes, hold Q8 state slots (or F32 state slots on exact gfx1151) on the gfx11+ 128x128
+/// route, and each step reads
 /// q | k | v contiguously from its convolution output. Every shape,
 /// route and flag refusal happens here, before anything launches: `Ok(None)`
 /// means the set does not take this route (nothing launched; run the lanes one
@@ -4037,7 +4041,7 @@ pub fn gated_delta_core_lanes<'a, 'l>(
     }
     let (s0, c0, p0, g0) = (&first.step, &first.conv, &first.params, &first.gate);
     let qk = s0.key_heads * s0.key_dim;
-    let mut shape: Option<([i32; 3], [i32; 4])> = None;
+    let mut shape: Option<([i32; 3], [i32; 4], GdnStateFormat)> = None;
     for lane in lanes {
         let [channels, history_rows, kernel_size, _cursor] = validate_gated_delta_conv(&lane.conv)?;
         validate_gated_delta_params(&lane.params, heads)?;
@@ -4047,7 +4051,9 @@ pub fn gated_delta_core_lanes<'a, 'l>(
         let f32_at = |t: &GpuTensor, elements: usize| {
             c.output.buf.as_ptr() as usize + elements * 4 == t.buf.as_ptr() as usize
         };
-        let fits = format == GdnStateFormat::Q8
+        let format_fits = format == GdnStateFormat::Q8
+            || (format == GdnStateFormat::F32 && gpu.arch_caps.is_gfx1151());
+        let fits = format_fits
             && s.key_dim == 128
             && s.value_dim == 128
             && heads == s.value_heads
@@ -4063,7 +4069,7 @@ pub fn gated_delta_core_lanes<'a, 'l>(
             && p.a_log.buf.as_ptr() == p0.a_log.buf.as_ptr()
             && p.dt_bias.buf.as_ptr() == p0.dt_bias.buf.as_ptr()
             && g.norm.buf.as_ptr() == g0.norm.buf.as_ptr();
-        let lane_shape = ([channels, history_rows, kernel_size], step_args);
+        let lane_shape = ([channels, history_rows, kernel_size], step_args, format);
         if !fits || *shape.get_or_insert(lane_shape) != lane_shape {
             return Ok(None);
         }
@@ -4088,7 +4094,7 @@ pub fn gated_delta_core_lanes<'a, 'l>(
             return Ok(None);
         }
     }
-    let Some((conv, step)) = shape else {
+    let Some((conv, step, format)) = shape else {
         return Ok(None);
     };
     Ok(Some(GdnCoreLanesPlan {
@@ -4096,6 +4102,7 @@ pub fn gated_delta_core_lanes<'a, 'l>(
         heads,
         conv,
         step,
+        format,
     }))
 }
 
@@ -4109,7 +4116,15 @@ impl GdnCoreLanesPlan<'_, '_> {
             heads,
             conv: [channels, history_rows, kernel_size],
             step: [key_heads, value_heads, key_dim, value_dim],
+            format,
         } = self;
+        // The step kernel of the lanes' state format (the F32 twin passes frame 0, as the
+        // singleton F32 launch does).
+        let step_kernel = if format == GdnStateFormat::F32 {
+            "gated_delta_step_gate_norm128_f32_lanes"
+        } else {
+            "gated_delta_step_gate_norm128_q8_lanes"
+        };
         let first = &lanes[0];
         let (s0, c0, p0, g0) = (&first.step, &first.conv, &first.params, &first.gate);
         let qk = s0.key_heads * s0.key_dim;
@@ -4176,11 +4191,7 @@ impl GdnCoreLanesPlan<'_, '_> {
             crate::dispatch::ReplayLaunchBindings::NONE,
         )?;
 
-        gpu.ensure_kernel_public(
-            "gdn_lanes",
-            GDN_LANES_SRC,
-            "gated_delta_step_gate_norm128_q8_lanes",
-        )?;
+        gpu.ensure_kernel_public("gdn_lanes", GDN_LANES_SRC, step_kernel)?;
         let mut args = KernargBlob::new();
         args.push_ptr(g0.norm.buf.as_ptr());
         for v in [key_heads, value_heads, key_dim, value_dim] {
@@ -4209,7 +4220,7 @@ impl GdnCoreLanesPlan<'_, '_> {
         pad(&mut args, n, false);
         args.pad_to(16);
         gpu.launch_blob_recorded(
-            "gated_delta_step_gate_norm128_q8_lanes",
+            step_kernel,
             [
                 checked_u32(s0.value_heads, "GDN lane value-head grid")?,
                 1,
@@ -4252,6 +4263,7 @@ impl GdnCoreLanesPlan<'_, '_> {
         let pairs = value_heads as usize / 2;
         let counters_needed = n * (pairs + key_heads as usize);
         let fits = gpu.flags.qwen4_gdn_lanes_fuse_enabled()
+            && self.format == GdnStateFormat::Q8
             && history_rows == 3
             && kernel_size == 4
             && key_dim == 128
