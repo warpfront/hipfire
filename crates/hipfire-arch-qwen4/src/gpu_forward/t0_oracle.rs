@@ -485,7 +485,7 @@ fn run_arm(gpu: &mut Gpu, bundle: &mut Qwen4Bundle, arm: Arm) -> Result<ArmRun, 
                 // proposal is a pure function of the hidden and the token.
                 draft = Some(
                     bundle
-                        .mtp_forward_token(gpu, ar_token(ar), Some(&hidden_dst), head_position, false)
+                        .mtp_forward_token(gpu, ar_token(ar), Some(&hidden_dst), head_position, true)
                         .map_err(|e| format!("head draft {ar}: {e}"))?,
                 );
                 head_position += 1;
