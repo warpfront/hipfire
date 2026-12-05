@@ -3887,7 +3887,9 @@ pub fn generate_dflash(
                 config,
                 stamp: qwen_spec_engine_done,
             }),
-            generated_only_penalties: raon,
+            // The drafter samples a speculative request and applies
+            // `SpecRequestConfig::penalty_generated_only` itself.
+            generated_only_penalties: false,
         };
         match crate::engine::run::run(
             m,
