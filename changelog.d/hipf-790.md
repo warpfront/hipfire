@@ -8,5 +8,7 @@
   inside the first 256-row chunk (26B-A4B MQ4, Q8 KV, default width) take F16
   WMMA projections at every row count on both prefill loops. On the HIPF-791
   prompt set, cold logits are closer to the single-row path than before. Cold
-  prefill time stays within ±2%. `HIPFIRE_Q8_BATCHED_LEGACY=1` keeps the
-  previous path (HIPF-796).
+  prefill time stays within ±2% for prompts of 2 or more rows. A one-row prompt
+  or suffix takes the batched route too, about 26 ms against 19.5 ms for one
+  decode step. `HIPFIRE_Q8_BATCHED_LEGACY=1` keeps the previous path
+  (HIPF-796).

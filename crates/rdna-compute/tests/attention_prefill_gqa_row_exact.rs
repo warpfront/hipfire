@@ -6,7 +6,8 @@
 //! earlier rows. The gfx11 WMMA sums key pairs, so the default entries read
 //! the V of the masked key after a row at an even position. The test changes
 //! or drops the rows after a cut and requires equal bits for the rows before
-//! it, at even and odd cuts, for both Gemma 4 26B-A4B head shapes.
+//! it, at even and odd cuts, for both Gemma 4 26B-A4B head shapes. The values
+//! must stay within 1e-2 of the default entries.
 //!
 //! `#[ignore]`d: needs a gfx1151 GPU. Run explicitly:
 //!
@@ -93,8 +94,19 @@ fn short_prefill_attention_rows_do_not_read_later_rows() {
         q8(&mut rng, &mut k);
         q8(&mut rng, &mut v);
         let prior = gpu.short_prefill_scope;
+        gpu.short_prefill_scope = false;
+        let default = attend(&mut gpu, &q, &k, &v, shape, ROWS);
         gpu.short_prefill_scope = true;
         let full = attend(&mut gpu, &q, &k, &v, shape, ROWS);
+        // Same attention values as the default entries; only the rounding of
+        // the diagonal key moves (both are within 1e-3 of an f64 reference).
+        // Dropping the diagonal key costs several units (Loki HIPF-899 M4).
+        let worst = full
+            .iter()
+            .zip(&default)
+            .map(|(&a, &b)| (f32::from_bits(a) - f32::from_bits(b)).abs())
+            .fold(0.0f32, f32::max);
+        assert!(worst < 1e-2, "hd {hd}: exact vs default max |diff| {worst}");
         for cut in [1, 2, 11, 18, 63, 64, 81, 88, 174, 181, 254] {
             let (mut k2, mut v2) = (k.clone(), v.clone());
             q8(&mut rng, &mut k2[cut * row_bytes..]);
