@@ -815,8 +815,10 @@ pub(crate) struct BenchArgs {
     /// Hold EOS and stop sequences inactive until this many tokens were
     /// generated (the daemon's vLLM-compatible `min_tokens`), so every measured
     /// run decodes a fixed length even on a prompt the model would end early.
-    /// Clamped to each request's own `max_tokens`. Absent leaves the request
-    /// unchanged.
+    /// Clamped to each request's own `max_tokens`. The `--concurrency` sweep
+    /// sends it on every request (warmups included). The daemon refuses it on
+    /// the multi-slot engine and on batch routes that have no such gate, and
+    /// that refusal fails the run. Absent leaves the request unchanged.
     #[arg(long = "min-tokens")]
     min_tokens: Option<usize>,
     /// Send this wire `seed` on every generate request (warmups and measured
@@ -7426,6 +7428,7 @@ fn bench_concurrency_command(paths: &Paths, args: &BenchArgs, spec: &str) -> Res
     if args.seed.is_some() {
         workload.sampling.seed = args.seed;
     }
+    workload.sampling.min_tokens = args.min_tokens.map_or(0, |n| n as u64);
     // Resolve `prompt.system` and the VMM batch settings the same way as `serve`.
     let registry = load_registry(&paths.registry).registry;
     let (tag, entry) = registry_entry_for_path(paths, &registry, &args.model)
