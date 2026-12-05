@@ -835,11 +835,33 @@ fn read_exact_at(file: &File, mut buffer: &mut [u8], mut offset: u64) -> io::Res
 }
 
 #[cfg(not(unix))]
-fn read_exact_at(file: &File, buffer: &mut [u8], offset: u64) -> io::Result<()> {
-    use std::io::{Read, Seek, SeekFrom};
-    let mut file = file.try_clone()?;
-    file.seek(SeekFrom::Start(offset))?;
-    file.read_exact(buffer)
+fn read_exact_at(file: &File, buffer: &mut [u8], mut offset: u64) -> io::Result<()> {
+    // Positional reads (overlapped I/O): unlike `try_clone` + `seek` +
+    // `read`, cloned Windows handles share one file cursor, so concurrent
+    // lanes would race on the seek position and silently land 2 MiB chunks
+    // at wrong data (observed as NaN scales / "!" output on gfx1100).
+    use std::os::windows::fs::FileExt;
+    let mut buffer = buffer;
+    while !buffer.is_empty() {
+        let read = match file.seek_read(buffer, offset) {
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+            result => result.map_err(|error| {
+                io::Error::new(
+                    error.kind(),
+                    format!("HFQ seek_read at offset {offset}: {error}"),
+                )
+            })?,
+        };
+        if read == 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                format!("short parallel HFQ seek_read at offset {offset}"),
+            ));
+        }
+        offset += read as u64;
+        buffer = &mut buffer[read..];
+    }
+    Ok(())
 }
 
 #[cfg(unix)]
@@ -927,6 +949,49 @@ mod tests {
         let error =
             read_jobs_from_path(source.path(), &[job("short", &[(2, 8)])], 1, false).unwrap_err();
         assert_eq!(error.kind(), io::ErrorKind::UnexpectedEof);
+    }
+
+    #[test]
+    fn concurrent_positional_reads_are_byte_exact() {
+        // Regression: the non-unix `read_exact_at` used `try_clone` + `seek`
+        // + `read`, but cloned Windows handles share one file cursor, so
+        // concurrent lanes silently landed 2 MiB chunks at wrong data (35B
+        // gfx1100 "!" degenerate output from NaN weight scales). Positional
+        // reads must be exact no matter how the lanes interleave.
+        const LANES: usize = 16;
+        const CHUNK: usize = 256 * 1024;
+        let bytes: Vec<u8> = (0..LANES * CHUNK)
+            .map(|i| (i.wrapping_mul(37) ^ (i >> 13)) as u8)
+            .collect();
+        let mut source = tempfile::NamedTempFile::new().unwrap();
+        source.write_all(&bytes).unwrap();
+        source.flush().unwrap();
+        let file = source.as_file();
+        let expected = &bytes;
+        std::thread::scope(|scope| {
+            let mut workers = Vec::new();
+            for lane in 0..LANES {
+                workers.push(scope.spawn(move || {
+                    // Small reads to force cursor interleaving on a shared handle.
+                    let mut got = vec![0u8; CHUNK];
+                    let mut done = 0usize;
+                    while done < CHUNK {
+                        let n = (done % 7 + 1).min(CHUNK - done);
+                        let mut piece = vec![0u8; n];
+                        read_exact_at(file, &mut piece, (lane * CHUNK + done) as u64).unwrap();
+                        got[done..done + n].copy_from_slice(&piece);
+                        done += n;
+                    }
+                    assert_eq!(
+                        got, expected[lane * CHUNK..(lane + 1) * CHUNK],
+                        "lane {lane} read wrong data"
+                    );
+                }));
+            }
+            for worker in workers {
+                worker.join().unwrap();
+            }
+        });
     }
 
     fn direct_fixture(dir: Option<&Path>) -> (tempfile::NamedTempFile, Vec<u8>) {
