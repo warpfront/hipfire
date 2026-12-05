@@ -6198,7 +6198,9 @@ mod tests {
         assert!(refused(|f| f.iu4_admitted = true));
         assert!(refused(|f| f.mixed_or_scaled_experts = true));
         assert!(refused(|f| f.mq2_lloyd = true));
-        assert!(refused(|f| f.routed_gate_up = rdna_compute::DType::MQ6G256V2));
+        assert!(refused(
+            |f| f.routed_gate_up = rdna_compute::DType::MQ6G256V2
+        ));
         assert!(refused(|f| f.routed_down = rdna_compute::DType::MQ4G256V2));
         assert!(refused(|f| f.bf16_recipe = false));
         assert!(refused(|f| f.wide_exact = true));
