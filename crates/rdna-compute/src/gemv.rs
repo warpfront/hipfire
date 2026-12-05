@@ -20763,12 +20763,29 @@ impl Gpu {
         partial: &GpuTensor,
         out: &GpuTensor,
     ) -> HipResult<()> {
+        self.topk8_rescore_k(logits, n, order, head, x, 2560, partial, out)
+    }
+
+    /// [`Gpu::topk8_rescore_k2560`] for a head of width `k`: 2560 (Q8_0 or
+    /// MQ6G256V2) or 2048 (MQ6G256V2 only, the Qwen4-35B-A3B head).
+    #[allow(clippy::too_many_arguments)]
+    pub fn topk8_rescore_k(
+        &mut self,
+        logits: &GpuTensor,
+        n: usize,
+        order: (usize, usize, usize),
+        head: &GpuTensor,
+        x: &GpuTensor,
+        k: usize,
+        partial: &GpuTensor,
+        out: &GpuTensor,
+    ) -> HipResult<()> {
         let chunk = n.div_ceil(TOPK8_GROUPS);
-        let (module, src, rescore) = Self::topk8_rescore_target(head)?;
+        let (module, src, rescore) = Self::topk8_rescore_target(head, k)?;
         if chunk > 2048
             || partial.buf.size() < Self::TOPK8_PARTIAL_BYTES
             || out.buf.size() < Self::TOPK8_OUT_BYTES
-            || x.numel() < 2560
+            || x.numel() < k
         {
             return Err(hip_bridge::HipError::new(1, "topk8_rescore_k2560 shape"));
         }
@@ -20815,7 +20832,7 @@ impl Gpu {
                 b
             },
         )?;
-        self.topk8_rescore_only(partial, head, x, out)
+        self.topk8_rescore_only_k(partial, head, x, k, out)
     }
 
     /// The first launch of [`Gpu::topk8_rescore_k2560_rows`] alone: `topk8_partial_f32_rows` over
@@ -20977,6 +20994,21 @@ impl Gpu {
     /// (module, source, entry) of the exact re-score kernel for `head`'s dtype.
     fn topk8_rescore_target(
         head: &GpuTensor,
+        k: usize,
+    ) -> HipResult<(&'static str, &'static str, &'static str)> {
+        match (head.dtype, k) {
+            (DType::MQ6G256V2, 2048) => Ok((
+                "topk8_rescore_mq6g256v2_k2048",
+                kernels::TOPK8_RESCORE_MQ6G256V2_K2048_SRC,
+                "topk8_rescore_mq6g256v2_k2048",
+            )),
+            (_, 2560) => Self::topk8_rescore_target_k2560(head),
+            _ => Err(hip_bridge::HipError::new(1, "topk8_rescore head width")),
+        }
+    }
+
+    fn topk8_rescore_target_k2560(
+        head: &GpuTensor,
     ) -> HipResult<(&'static str, &'static str, &'static str)> {
         match head.dtype {
             DType::Q8_0 => Ok((
@@ -21098,10 +21130,22 @@ impl Gpu {
         x: &GpuTensor,
         out: &GpuTensor,
     ) -> HipResult<()> {
-        let (module, src, rescore) = Self::topk8_rescore_target(head)?;
+        self.topk8_rescore_only_k(partial, head, x, 2560, out)
+    }
+
+    /// [`Gpu::topk8_rescore_only`] for a head of width `k` (see [`Gpu::topk8_rescore_k`]).
+    pub fn topk8_rescore_only_k(
+        &mut self,
+        partial: &GpuTensor,
+        head: &GpuTensor,
+        x: &GpuTensor,
+        k: usize,
+        out: &GpuTensor,
+    ) -> HipResult<()> {
+        let (module, src, rescore) = Self::topk8_rescore_target(head, k)?;
         if partial.buf.size() < Self::TOPK8_PARTIAL_BYTES
             || out.buf.size() < Self::TOPK8_OUT_BYTES
-            || x.numel() < 2560
+            || x.numel() < k
         {
             return Err(hip_bridge::HipError::new(1, "topk8_rescore_only shape"));
         }

@@ -3165,6 +3165,15 @@ pub fn entries(arch: &str, extra_flags: &str) -> Result<Vec<KernelEntry>, Regist
                 "topk8_rescore_mq6g256v2_k2560"
             ]
         );
+        add!(
+            "topk8_rescore_mq6g256v2_k2048",
+            kernels::TOPK8_RESCORE_MQ6G256V2_K2048_SRC,
+            [
+                "gemv_mq6g256v2",
+                "gemv_mq6g256v2_x4",
+                "topk8_rescore_mq6g256v2_k2048"
+            ]
+        );
         add!("zero_f32", kernels::ZERO_F32_SRC, ["zero_f32"]);
     }
     if arch == "gfx1201" {

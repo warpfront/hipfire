@@ -7935,6 +7935,13 @@ pub const TOPK8_RESCORE_MQ6G256V2_SRC: &str = concat!(
     include_str!("../../../kernels/src/topk8_select.hip"),
     include_str!("../../../kernels/src/qwen4_gemv_mq6g256v2.hip")
 );
+/// The MQ6G256V2 draft-head re-score at K = 2048 (the Qwen4-35B-A3B head,
+/// `Gpu::topk8_rescore_k`): `topk8_rescore_mq6g256v2_k2048`.
+pub const TOPK8_RESCORE_MQ6G256V2_K2048_SRC: &str = concat!(
+    include_str!("../../../kernels/src/topk8_select.hip"),
+    include_str!("../../../kernels/src/qwen4_gemv_mq6g256v2.hip"),
+    include_str!("../../../kernels/src/topk8_rescore_mq6g256v2_k2048.hip")
+);
 /// Module `topk8_rows_mq6g256v2` (`HIPFIRE_QWEN4_DRAFT_TOPK8_ROWS`, exact gfx1201): the row-batched
 /// MQ6G256V2 draft-head re-score (`Gpu::topk8_rescore_k2560_rows`), `topk8_partial_f32_rows` and
 /// `topk8_rescore_mq6g256v2_k2560_rows`, whose per-row bodies are the one-row entries'. The

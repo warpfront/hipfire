@@ -59,6 +59,8 @@ const MTP_APPEND_HIDDEN: usize = 2560;
 /// Hidden width the draft head's quantized ranking copy and exact re-score
 /// kernels are built for (K = 2560).
 const DRAFT_RANK_COPY_HIDDEN: usize = 2560;
+/// The Qwen4-35B-A3B head's width, which has its own K = 2048 exact re-score.
+const DRAFT_RANK_COPY_HIDDEN_35B: usize = 2048;
 /// Rows of every MTP HC read and write: one token.
 const MTP_HC_ROWS: usize = 1;
 /// Most lanes one batched head round (`Qwen4MtpGpu::forward_rows_deferred`) carries in one
@@ -2920,11 +2922,13 @@ enum MtpFfnCall<'a> {
 /// Draft ranking policy (`HIPFIRE_MTP_DRAFT_HEAD`, default `mq2r`) and row
 /// layout of the MTP draft head. The head takes the quantized ranking copy
 /// only when the geometry fits its kernels (the requant and
-/// re-score kernels are K = [`DRAFT_RANK_COPY_HIDDEN`] / 256-group shaped); any
-/// other width (a developer profile, the Qwen4-35B-A3B head's 2048) ranks the
-/// model's own head.
+/// re-score kernels are K = [`DRAFT_RANK_COPY_HIDDEN`] / 256-group shaped, and
+/// the MQ6G256V2 re-score also has a K = 2048 entry for the Qwen4-35B-A3B head);
+/// any other width (a developer profile) ranks the model's own head.
 fn draft_head_config(config: &Qwen4Config) -> (DraftHeadPolicy, DraftHeadLayout) {
-    let policy = if config.hidden_size == DRAFT_RANK_COPY_HIDDEN {
+    let policy = if config.hidden_size == DRAFT_RANK_COPY_HIDDEN
+        || (config.profile.is_moe_35b() && config.hidden_size == DRAFT_RANK_COPY_HIDDEN_35B)
+    {
         DraftHeadPolicy::parse(
             &hipfire_config::developer_var("HIPFIRE_MTP_DRAFT_HEAD")
                 .unwrap_or_else(|_| "mq2r".to_string()),
@@ -5002,8 +5006,8 @@ mod tests {
         assert_eq!(
             moe_policy,
             DraftHeadPolicy {
-                copy: None,
-                rescore: false
+                copy: Some(DType::MQ2G256V2),
+                rescore: true
             }
         );
         assert_eq!(moe_layout.hidden, moe.hidden_size);
