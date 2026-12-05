@@ -1238,6 +1238,7 @@ dynamic	crates/rdna-compute/src/gemv.rs::gemv_mq2g256v2_residual	codec-outside-c
 dynamic	crates/rdna-compute/src/gemv.rs::gemv_mq3g256v2	dynamic-enumerated	Forwarded finite variants are enumerated by kernel_registry::entries and checked at scanned callers; rdna-compute/src/gemv.rs:12206
 dynamic	crates/rdna-compute/src/gemv.rs::gemv_mq3g256v2_residual	dynamic-enumerated	Forwarded finite variants are enumerated by kernel_registry::entries and checked at scanned callers; rdna-compute/src/gemv.rs:11746
 dynamic	crates/rdna-compute/src/gemv.rs::gemv_mq4cg256_residual	codec-outside-core-rungs	MQ4CG256/MQ4C route absent from admitted core artifact rungs; gemv.rs:12886-12899
+dynamic	crates/rdna-compute/src/gemv.rs::gemv_mq4g128v2_moe_ninepath_impl	dynamic-lazy	Forwards a caller module; the two callers pass the literals gemv_mq4g128v2_moe_ninepath_d4 and gemv_mq4g128v2_moe_ninepath_d4_bf16rt (gemv.rs:17974,18011) which are checked statically; rdna-compute/src/gemv.rs:18070
 dynamic	crates/rdna-compute/src/gemv.rs::gemv_mq4g256v2	dynamic-enumerated	Arch/codec/tile-name composition; current default variants are enumerated by kernel_registry::entries; gemv.rs:11836-11838
 dynamic	crates/rdna-compute/src/gemv.rs::gemv_mq4g256v2_multirow	dynamic-enumerated	Forwarded finite variants are enumerated by kernel_registry::entries and checked at scanned callers; gemv.rs:12508-12510
 dynamic	crates/rdna-compute/src/gemv.rs::gemv_mq5g256v2	codec-outside-core-rungs	MQ5G256V2/MQ4 route absent from admitted core artifact rungs; gemv.rs:22618
