@@ -1480,6 +1480,60 @@ pub(crate) fn note_scratch_growth() {
     SCRATCH_GROWTH_EPOCH.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
 }
 
+/// Freed scratch ranges `(epoch after the free, base, bytes)`, newest last,
+/// so a holder of retained pointers can tell whether a growth freed memory it
+/// names ([`freed_scratch_since`]). Bounded; the oldest entries drop first.
+static FREED_SCRATCH: std::sync::Mutex<std::collections::VecDeque<(u64, u64, u64)>> =
+    std::sync::Mutex::new(std::collections::VecDeque::new());
+const FREED_SCRATCH_CAP: usize = 1024;
+
+/// The scratch ranges freed by growths after `epoch`, or `None` when the log
+/// no longer reaches back that far (treat every pointer as possibly freed).
+pub fn freed_scratch_since(epoch: u64) -> Option<Vec<(u64, u64)>> {
+    let log = FREED_SCRATCH.lock().unwrap_or_else(|e| e.into_inner());
+    freed_after(&log, log.len() == FREED_SCRATCH_CAP, epoch)
+}
+
+/// [`freed_scratch_since`] over a log snapshot; `full` says older entries
+/// may have dropped.
+fn freed_after(
+    log: &std::collections::VecDeque<(u64, u64, u64)>,
+    full: bool,
+    epoch: u64,
+) -> Option<Vec<(u64, u64)>> {
+    if full && log.front().is_some_and(|&(e, _, _)| e > epoch + 1) {
+        return None;
+    }
+    Some(
+        log.iter()
+            .filter(|&&(e, _, _)| e > epoch)
+            .map(|&(_, base, bytes)| (base, bytes))
+            .collect(),
+    )
+}
+
+#[cfg(test)]
+#[test]
+fn freed_after_keeps_only_later_epochs_and_refuses_a_dropped_prefix() {
+    let log: std::collections::VecDeque<_> = [(3, 0x10, 1), (4, 0x20, 2), (6, 0x30, 3)].into();
+    assert_eq!(
+        freed_after(&log, false, 3),
+        Some(vec![(0x20, 2), (0x30, 3)])
+    );
+    assert_eq!(freed_after(&log, false, 6), Some(vec![]));
+    assert_eq!(
+        freed_after(&log, false, 0),
+        Some(vec![(0x10, 1), (0x20, 2), (0x30, 3)])
+    );
+    // A full log whose oldest entry is newer than epoch + 1 may have dropped
+    // a free the caller needs.
+    assert_eq!(freed_after(&log, true, 1), None);
+    assert_eq!(
+        freed_after(&log, true, 2),
+        Some(vec![(0x10, 1), (0x20, 2), (0x30, 3)])
+    );
+}
+
 fn grow_scratch_buffer(
     hip: &HipRuntime,
     slot: &mut Option<DeviceBuffer>,
@@ -1496,7 +1550,13 @@ fn grow_scratch_buffer(
         // The caller invalidated captured graphs before delegating (see the
         // doc comment): no live graph embeds `old`, so sync + free is safe.
         hip.device_synchronize()?;
+        let (base, bytes) = (old.as_ptr() as u64, *have_bytes as u64);
         let _ = hip.free(old);
+        let mut log = FREED_SCRATCH.lock().unwrap_or_else(|e| e.into_inner());
+        if log.len() == FREED_SCRATCH_CAP {
+            log.pop_front();
+        }
+        log.push_back((scratch_growth_epoch(), base, bytes));
     }
     *have_bytes = 0;
     let fresh = hip.malloc(needed)?;
