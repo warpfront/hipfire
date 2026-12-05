@@ -2777,6 +2777,12 @@ pub const SITES: &[Site] = &[
     },
     Site {
         file: "hipfire-arch-qwen4/src/gpu_forward.rs",
+        function: "select_retained_tape",
+        occurrences: 1,
+        decisions: &["qwen4-gdn-slot-retained-identity"],
+    },
+    Site {
+        file: "hipfire-arch-qwen4/src/gpu_forward.rs",
         function: "forward_chunk_scoped",
         occurrences: 15,
         decisions: &[
