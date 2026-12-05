@@ -3251,7 +3251,7 @@ pub fn vmm_loaded_ack(
     let Some(p) = vmm_batch else {
         return ack;
     };
-    if gemma4_engine_lanes_staged(m) {
+    if let Some(exact) = m.gemma4().and_then(|b| b.engine_lanes_exact()) {
         let Ok(mut v) = serde_json::from_str::<serde_json::Value>(&ack) else {
             return ack;
         };
@@ -3260,7 +3260,9 @@ pub fn vmm_loaded_ack(
         v["continuous_batch_slots"] = serde_json::json!(slots);
         v["continuous_batch_row_budget"] = serde_json::json!(row_budget);
         v["continuous_batch_row_budget_requested"] = serde_json::json!(p.max_batch_tokens);
-        v["continuous_batch_exact"] = serde_json::json!(true);
+        let exact = row_budget == 1 || exact;
+        v["continuous_batch_exact"] = serde_json::json!(exact);
+        v["continuous_batch_nonexact"] = serde_json::json!(!exact);
         // An EAGLE drafter's requests run their windows in the lanes.
         let windows = m
             .gemma4()
