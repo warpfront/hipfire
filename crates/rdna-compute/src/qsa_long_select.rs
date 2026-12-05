@@ -28,8 +28,11 @@ use std::ffi::c_void;
 
 use hip_bridge::{HipError, HipResult, KernargBlob};
 
+use crate::qsa_long_setemit::{qsa_long_set_emit, QsaLongSetEmit, QSA_LONG_SETEMIT_MAX_BLOCKS};
 use crate::tensor_ops::{
-    qsa_long_select_validate, qsa_long_trio_launch, qsa_long_trio_plan, IndexedAttentionSelectBatch,
+    indexed_attention_select_batch, indexed_attention_select_batch_mirrored,
+    qsa_bf16_split_capacity_bytes, qsa_long_select_validate, qsa_long_trio_launch,
+    qsa_long_trio_plan, IndexedAttentionSelectBatch,
 };
 use crate::{DType, Gpu, GpuTensor};
 
@@ -303,6 +306,141 @@ pub fn select_long(
         g0 += n;
     }
     Ok(mirror.is_some())
+}
+
+/// Bytes of score rows one set-select group may use: the slot the split route reserves holds this
+/// many (the set arm needs no candidate or control rows).
+const SET_SCORE_BYTES: usize = 64 << 20;
+
+/// Why [`select_long_set`] declines a call (`None` = admitted): the scorer's own conditions plus the
+/// set-emit kernel's limits (at most 32768 pooled blocks, the whole budget fits a row).
+pub fn qsa_long_set_select_decline(
+    gpu: &Gpu,
+    p: &IndexedAttentionSelectBatch<'_>,
+) -> Option<&'static str> {
+    if let Some(why) = qsa_long_select_decline(gpu, p) {
+        return Some(why);
+    }
+    if p.block_count > QSA_LONG_SETEMIT_MAX_BLOCKS {
+        return Some("more than 32768 pooled blocks (set emit bitmap)");
+    }
+    if p.budget_blocks
+        .checked_mul(p.compress)
+        .is_none_or(|w| w > p.capacity)
+    {
+        return Some("budget * compress exceeds the selected row capacity");
+    }
+    None
+}
+
+/// Score row stride (a multiple of 32 words) and rows per group of a set-select call over `bound`
+/// pooled blocks and `rows` rows.
+fn set_plan(bound: usize, rows: usize) -> HipResult<(usize, usize)> {
+    let stride = bound.max(1).div_ceil(32) * 32;
+    let budget = SET_SCORE_BYTES.min(qsa_bf16_split_capacity_bytes());
+    let fit = budget / (stride * std::mem::size_of::<f32>());
+    if fit == 0 {
+        return Err(HipError::new(
+            0,
+            "QSA long set select: one score row exceeds the selector scratch",
+        ));
+    }
+    let group = if fit >= 16 { fit / 16 * 16 } else { fit };
+    Ok((stride, group.min(rows)))
+}
+
+/// Launches [`select_long_set`] issues for `rows` rows over `block_count` pooled blocks: a scorer
+/// and a set-emit launch per group, plus the one-row final selection (at most 4 launches).
+pub fn qsa_long_set_select_group_launches(rows: usize, block_count: usize) -> HipResult<usize> {
+    let (_, group) = set_plan(block_count, rows)?;
+    Ok(rows.div_ceil(group) * (if block_count > 0 { 2 } else { 1 }))
+}
+
+/// Set-form block selection: the tiled exact scorer, then the set-emit rank stage per group. Every
+/// row of `p.selected` is the exact set of the incumbent's row (same winners, same tail, same `-1`
+/// padded length) in ascending token id, which an order-independent consumer reads equally; only the
+/// order inside a row differs. The final row is selected once more, in the incumbent's ordered form,
+/// by the existing one-row mirrored call into the last row of `p.selected` and the persistent
+/// `mirror`, so the persisted selection, the mirror and that row are byte-identical to the incumbent's.
+/// Returns whether `mirror` was written.
+pub fn select_long_set(
+    gpu: &mut Gpu,
+    p: &IndexedAttentionSelectBatch<'_>,
+    mirror: Option<&GpuTensor>,
+) -> HipResult<bool> {
+    qsa_long_select_validate(p)?;
+    if let Some(why) = qsa_long_set_select_decline(gpu, p) {
+        return Err(HipError::new(
+            0,
+            &format!("QSA long set select declined: {why}"),
+        ));
+    }
+    let bound = p.block_count;
+    let (stride, group) = set_plan(bound, p.rows)?;
+    let scores = gpu.qsa_select_scores(group * stride * std::mem::size_of::<f32>())?;
+    let mut g0 = 0usize;
+    while g0 < p.rows {
+        let n = group.min(p.rows - g0);
+        if bound > 0 {
+            launch_score(
+                gpu,
+                MODULE,
+                SCORE,
+                QSA_LONG_SELECT_GFX1201_SRC,
+                (ROWS_PER_WG, BLOCKS_PER_WG),
+                p,
+                g0,
+                n,
+                scores,
+                stride,
+            )?;
+        }
+        // SAFETY: `selected` holds `rows * capacity` words (validated); `g0 < rows`.
+        let selected =
+            unsafe { (p.selected.buf.as_ptr() as *mut i32).add(g0 * p.capacity) as *mut c_void };
+        qsa_long_set_emit(
+            gpu,
+            &QsaLongSetEmit {
+                scores,
+                selected,
+                stats: std::ptr::null_mut(),
+                score_stride: stride,
+                rows: n,
+                block_count: p.block_count,
+                budget_blocks: p.budget_blocks,
+                compress: p.compress,
+                position_start: p.position_start + g0,
+                capacity: p.capacity,
+            },
+        )?;
+        g0 += n;
+    }
+    let row_bytes = p.capacity * std::mem::size_of::<i32>();
+    let last_query = p
+        .query
+        .sub_offset((p.rows - 1) * p.query_row_stride, p.query_row_stride);
+    let last_selected = p.selected.sub_offset((p.rows - 1) * row_bytes, row_bytes);
+    let one = IndexedAttentionSelectBatch {
+        query: &last_query,
+        pooled: p.pooled,
+        pooled_bf16: p.pooled_bf16,
+        pooled_bf16_valid_blocks: p.pooled_bf16_valid_blocks,
+        selected: &last_selected,
+        rows: 1,
+        query_row_stride: p.query_row_stride,
+        block_count: p.block_count,
+        index_heads: p.index_heads,
+        index_dim: p.index_dim,
+        budget_blocks: p.budget_blocks,
+        compress: p.compress,
+        position_start: p.position_start + p.rows - 1,
+        capacity: p.capacity,
+        shape_blocks: p.shape_blocks,
+    };
+    match mirror {
+        Some(m) => indexed_attention_select_batch_mirrored(gpu, &one, m),
+        None => indexed_attention_select_batch(gpu, &one).map(|()| false),
+    }
 }
 
 /// Launches `select_long` would issue for a call of `rows` rows over `block_count` pooled blocks

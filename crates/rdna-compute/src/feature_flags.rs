@@ -26,14 +26,18 @@ pub enum RouterW64Mode {
 }
 
 /// Lab arm of the Qwen4 35B long-prompt QSA route (`developer.qwen4_qsa_long_arm`): which of the
-/// two long-prompt operators a call may take. Unset (`None` in [`FeatureFlags`]) is the
-/// default policy: the exact selector on the qualified shape, the incumbent route elsewhere.
+/// long-prompt operators a call may take. Unset (`None` in [`FeatureFlags`]) is the default
+/// policy: the default selector arm on the qualified shape, the incumbent route elsewhere.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum QsaLongArm {
     /// Neither operator: the incumbent selector and gathered attention.
     Incumbent,
-    /// The tiled exact selector only.
+    /// The tiled exact scorer and the exact filter trio: the incumbent's ordered selection, byte for
+    /// byte.
     Select,
+    /// The tiled exact scorer and the set-emit rank stage: every row's selected set is the
+    /// incumbent's, in ascending token id; the final row and the mirror stay the incumbent's bytes.
+    SelectSet,
     /// The long-prompt attention only.
     Attend,
     /// Both operators.
@@ -42,12 +46,13 @@ pub enum QsaLongArm {
 
 impl QsaLongArm {
     /// The accepted spellings of `developer.qwen4_qsa_long_arm`.
-    pub const SPELLINGS: &'static str = "incumbent, select, attend, both";
+    pub const SPELLINGS: &'static str = "incumbent, select, select-set, attend, both";
 
     pub fn parse(raw: &str) -> Option<Self> {
         match raw.trim() {
             "incumbent" => Some(Self::Incumbent),
             "select" => Some(Self::Select),
+            "select-set" => Some(Self::SelectSet),
             "attend" => Some(Self::Attend),
             "both" => Some(Self::Both),
             _ => None,
@@ -58,6 +63,7 @@ impl QsaLongArm {
         match self {
             Self::Incumbent => "incumbent",
             Self::Select => "select",
+            Self::SelectSet => "select-set",
             Self::Attend => "attend",
             Self::Both => "both",
         }

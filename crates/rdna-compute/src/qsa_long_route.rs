@@ -5,16 +5,22 @@
 //! Route of the Qwen4 35B long-prompt QSA selector on gfx1201.
 //!
 //! A QSA layer whose context is past the selection budget ranks every pooled block for
-//! every prompt row. [`indexed_attention_select_routed`] sends that call to
-//! [`select_long`](crate::qsa_long_select::select_long) (the tiled exact scorer in front of the
-//! exact filter trio) where [`qsa_long_select_admission`] admits the shape, and to the
-//! incumbent selector otherwise. The two write the same ordered ids, tail, `-1` fill and
-//! final-row mirror byte for byte, so the route never changes a logit; it is a speed route.
+//! every prompt row. [`indexed_attention_select_routed`] sends that call to one of two
+//! selector arms where [`qsa_long_select_admission`] admits the shape, and to the incumbent
+//! selector otherwise:
+//!
+//! * `select` ([`select_long`]): the tiled exact scorer in front of the exact filter trio. The
+//!   ordered ids, tail, `-1` fill and final-row mirror are the incumbent's bytes, so the arm never
+//!   changes a logit.
+//! * `select-set` ([`select_long_set`]): the tiled exact scorer, then the set-emit rank stage. Each
+//!   row is the incumbent's exact selected set in ascending token id (the order inside a row
+//!   differs, which can change the gathered attention's summation order); the final row and the
+//!   mirror are the incumbent's bytes again.
 //!
 //! The lab arm (`developer.qwen4_qsa_long_arm`, [`QsaLongArm`]) picks which long-prompt
-//! operators a call may take. Unset, the default policy takes the selector on the qualified
-//! shape and the incumbent everywhere else. The attention operators are not part of this
-//! build, so the `attend` and `both` arms decline to the incumbent route.
+//! operators a call may take. Unset, the default policy takes [`QSA_LONG_DEFAULT_ARM`] on the
+//! qualified shape and the incumbent everywhere else. The attention operators are not part of
+//! this build, so the `attend` and `both` arms decline to the incumbent route.
 //!
 //! Every decline falls back to the incumbent and is logged once per process and reason. A
 //! decline that only says "this call is not a long-prompt call on the 35B geometry" stays
@@ -27,7 +33,10 @@ use hip_bridge::HipResult;
 
 use crate::feature_flags::QsaLongArm;
 use crate::qsa_dense_fa::{qsa_selection_is_dense, QSA_DENSE_FA_MIN_ROWS};
-use crate::qsa_long_select::{qsa_long_select_decline, select_long};
+use crate::qsa_long_select::{
+    qsa_long_select_decline, qsa_long_set_select_decline, qsa_long_set_select_group_launches,
+    select_long, select_long_set,
+};
 use crate::tensor_ops::{
     indexed_attention_select_batch_mirrored, qsa_long_trio_plan, IndexedAttentionAttentionBatch,
     IndexedAttentionSelectBatch, QsaKvFormat,
@@ -42,12 +51,15 @@ const BUDGET_BLOCKS: usize = 512;
 const COMPRESS: usize = 4;
 const CAPACITY: usize = 2051;
 
+/// The selector arm an unset `developer.qwen4_qsa_long_arm` takes on the qualified shape.
+pub const QSA_LONG_DEFAULT_ARM: QsaLongArm = QsaLongArm::Select;
+
 /// Why a call keeps the incumbent route.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum QsaLongDecline {
     /// Not exact gfx1201.
     Arch,
-    /// The arm does not take the selector (`incumbent`, or `attend` alone).
+    /// The arm does not take the selector (`incumbent`).
     Arm,
     /// The arm needs the long-prompt attention operator, which this build does not have.
     AttentionUnavailable,
@@ -79,10 +91,7 @@ impl QsaLongDecline {
 
     /// Declines that only mean "an ordinary call": silent unless the arm was requested.
     fn ordinary(self) -> bool {
-        matches!(
-            self,
-            Self::Arch | Self::Geometry | Self::Dense | Self::Rows
-        )
+        matches!(self, Self::Arch | Self::Geometry | Self::Dense | Self::Rows)
     }
 
     fn bit(self) -> u32 {
@@ -114,23 +123,28 @@ pub struct QsaLongShape {
     pub budget_blocks: usize,
     pub compress: usize,
     pub capacity: usize,
-    /// [`qsa_long_select_decline`] of the select call.
+    /// The selector decline of the arm's entry ([`qsa_long_select_decline`] for `select`,
+    /// [`qsa_long_set_select_decline`] for `select-set`).
     pub select_decline: Option<&'static str>,
-    /// The score row plan of the call fits the selector scratch.
+    /// The score row plan of the arm's entry fits the selector scratch.
     pub scratch_fits: bool,
 }
 
-/// Whether the long-prompt selector takes the call (`Ok`) or why the incumbent does.
-pub fn qsa_long_select_admission(s: &QsaLongShape) -> Result<(), QsaLongDecline> {
+/// The arm an `arm` flag value resolves to (`None` is [`QSA_LONG_DEFAULT_ARM`]).
+pub fn qsa_long_effective_arm(arm: Option<QsaLongArm>) -> QsaLongArm {
+    arm.unwrap_or(QSA_LONG_DEFAULT_ARM)
+}
+
+/// The selector arm that takes the call (`Ok`: `Select` or `SelectSet`) or why the incumbent does.
+pub fn qsa_long_select_admission(s: &QsaLongShape) -> Result<QsaLongArm, QsaLongDecline> {
     if !s.gfx1201 {
         return Err(QsaLongDecline::Arch);
     }
-    match s.arm {
-        None | Some(QsaLongArm::Select) => {}
-        Some(QsaLongArm::Incumbent) => return Err(QsaLongDecline::Arm),
-        Some(QsaLongArm::Attend | QsaLongArm::Both) => {
-            return Err(QsaLongDecline::AttentionUnavailable)
-        }
+    let arm = qsa_long_effective_arm(s.arm);
+    match arm {
+        QsaLongArm::Select | QsaLongArm::SelectSet => {}
+        QsaLongArm::Incumbent => return Err(QsaLongDecline::Arm),
+        QsaLongArm::Attend | QsaLongArm::Both => return Err(QsaLongDecline::AttentionUnavailable),
     }
     if s.format != QsaKvFormat::Fp8
         || (s.n_heads, s.n_kv_heads, s.head_dim) != (HEADS, KV_HEADS, HEAD_DIM)
@@ -156,7 +170,7 @@ pub fn qsa_long_select_admission(s: &QsaLongShape) -> Result<(), QsaLongDecline>
     if !s.scratch_fits {
         return Err(QsaLongDecline::Scratch);
     }
-    Ok(())
+    Ok(arm)
 }
 
 fn shape_of(
@@ -164,9 +178,11 @@ fn shape_of(
     select: &IndexedAttentionSelectBatch<'_>,
     attention: &IndexedAttentionAttentionBatch<'_>,
 ) -> QsaLongShape {
+    let arm = gpu.flags.qwen4_qsa_long_arm;
+    let set = qsa_long_effective_arm(arm) == QsaLongArm::SelectSet;
     QsaLongShape {
         gfx1201: gpu.arch_caps.is_gfx1201(),
-        arm: gpu.flags.qwen4_qsa_long_arm,
+        arm,
         format: attention.format,
         n_heads: attention.n_heads,
         n_kv_heads: attention.n_kv_heads,
@@ -176,8 +192,16 @@ fn shape_of(
         budget_blocks: select.budget_blocks,
         compress: select.compress,
         capacity: select.capacity,
-        select_decline: qsa_long_select_decline(gpu, select),
-        scratch_fits: qsa_long_trio_plan(select.block_count.max(1), select.rows).is_ok(),
+        select_decline: if set {
+            qsa_long_set_select_decline(gpu, select)
+        } else {
+            qsa_long_select_decline(gpu, select)
+        },
+        scratch_fits: if set {
+            qsa_long_set_select_group_launches(select.rows, select.block_count).is_ok()
+        } else {
+            qsa_long_trio_plan(select.block_count.max(1), select.rows).is_ok()
+        },
     }
 }
 
@@ -186,7 +210,7 @@ pub fn qsa_long_select_admits(
     gpu: &Gpu,
     select: &IndexedAttentionSelectBatch<'_>,
     attention: &IndexedAttentionAttentionBatch<'_>,
-) -> Result<(), QsaLongDecline> {
+) -> Result<QsaLongArm, QsaLongDecline> {
     qsa_long_select_admission(&shape_of(gpu, select, attention))
 }
 
@@ -198,11 +222,11 @@ fn first_time(bit: u32) -> bool {
     LOGGED.fetch_or(bit, Ordering::Relaxed) & bit == 0
 }
 
-/// Select the ordered block ids of `select` (final row also into `mirror`) with the
-/// long-prompt selector where [`qsa_long_select_admission`] admits the call, else with the
-/// incumbent selector. `attention` is the same layer call's attention batch (its geometry
-/// qualifies the shape). Returns whether `mirror` was written, as
-/// [`indexed_attention_select_batch_mirrored`] does.
+/// Select the block ids of `select` (final row also into `mirror`) with the long-prompt
+/// selector arm [`qsa_long_select_admission`] admits, else with the incumbent selector.
+/// `attention` is the same layer call's attention batch (its geometry qualifies the shape). The
+/// persistent final row and `mirror` are the incumbent's bytes on every arm. Returns whether
+/// `mirror` was written, as [`indexed_attention_select_batch_mirrored`] does.
 pub fn indexed_attention_select_routed(
     gpu: &mut Gpu,
     select: &IndexedAttentionSelectBatch<'_>,
@@ -211,14 +235,23 @@ pub fn indexed_attention_select_routed(
 ) -> HipResult<bool> {
     let shape = shape_of(gpu, select, attention);
     match qsa_long_select_admission(&shape) {
-        Ok(()) => {
+        Ok(arm) => {
             if first_time(ACTIVE_BIT) {
                 eprintln!(
-                    "[qsa-long] selector arm {}: tiled exact scorer + exact filter trio",
-                    shape.arm.map_or("default", QsaLongArm::name)
+                    "[qsa-long] selector arm {}: tiled exact scorer + {}",
+                    arm.name(),
+                    if arm == QsaLongArm::SelectSet {
+                        "set-emit rank stage (final row ordered)"
+                    } else {
+                        "exact filter trio"
+                    }
                 );
             }
-            select_long(gpu, select, Some(mirror))
+            if arm == QsaLongArm::SelectSet {
+                select_long_set(gpu, select, Some(mirror))
+            } else {
+                select_long(gpu, select, Some(mirror))
+            }
         }
         Err(decline) => {
             if (shape.arm.is_some() || !decline.ordinary()) && first_time(decline.bit()) {
@@ -255,16 +288,27 @@ mod tests {
         }
     }
 
-    fn declines(edit: impl FnOnce(&mut QsaLongShape)) -> Option<QsaLongDecline> {
+    fn admission(edit: impl FnOnce(&mut QsaLongShape)) -> Result<QsaLongArm, QsaLongDecline> {
         let mut s = qualified();
         edit(&mut s);
-        qsa_long_select_admission(&s).err()
+        qsa_long_select_admission(&s)
+    }
+
+    fn declines(edit: impl FnOnce(&mut QsaLongShape)) -> Option<QsaLongDecline> {
+        admission(edit).err()
     }
 
     #[test]
-    fn qualified_shape_takes_the_selector_by_default_and_on_the_select_arm() {
-        assert_eq!(declines(|_| {}), None);
-        assert_eq!(declines(|s| s.arm = Some(QsaLongArm::Select)), None);
+    fn qualified_shape_takes_the_default_arm_and_each_selector_arm() {
+        assert_eq!(admission(|_| {}), Ok(QSA_LONG_DEFAULT_ARM));
+        assert_eq!(
+            admission(|s| s.arm = Some(QsaLongArm::Select)),
+            Ok(QsaLongArm::Select)
+        );
+        assert_eq!(
+            admission(|s| s.arm = Some(QsaLongArm::SelectSet)),
+            Ok(QsaLongArm::SelectSet)
+        );
     }
 
     #[test]
@@ -283,46 +327,79 @@ mod tests {
 
     #[test]
     fn each_condition_of_the_qualified_shape_declines_alone() {
-        assert_eq!(declines(|s| s.gfx1201 = false), Some(QsaLongDecline::Arch));
-        assert_eq!(
-            declines(|s| s.format = QsaKvFormat::Q8),
-            Some(QsaLongDecline::Geometry)
-        );
-        assert_eq!(
-            declines(|s| s.n_heads = 8),
-            Some(QsaLongDecline::Geometry)
-        );
-        assert_eq!(
-            declines(|s| s.budget_blocks = 256),
-            Some(QsaLongDecline::Geometry)
-        );
-        assert_eq!(
-            declines(|s| s.capacity = 2052),
-            Some(QsaLongDecline::Geometry)
-        );
-        assert_eq!(
-            declines(|s| s.compress = 8),
-            Some(QsaLongDecline::Geometry)
-        );
-        assert_eq!(
-            declines(|s| {
-                s.position_start = 0;
-                s.rows = 2048;
-            }),
-            Some(QsaLongDecline::Dense)
-        );
-        assert_eq!(
-            declines(|s| s.rows = QSA_DENSE_FA_MIN_ROWS - 1),
-            Some(QsaLongDecline::Rows)
-        );
-        assert_eq!(
-            declines(|s| s.select_decline = Some("query rows are not 16-byte aligned")),
-            Some(QsaLongDecline::Select("query rows are not 16-byte aligned"))
-        );
-        assert_eq!(
-            declines(|s| s.scratch_fits = false),
-            Some(QsaLongDecline::Scratch)
-        );
+        for arm in [None, Some(QsaLongArm::Select), Some(QsaLongArm::SelectSet)] {
+            assert_eq!(
+                declines(|s| {
+                    s.arm = arm;
+                    s.gfx1201 = false;
+                }),
+                Some(QsaLongDecline::Arch)
+            );
+            assert_eq!(
+                declines(|s| {
+                    s.arm = arm;
+                    s.format = QsaKvFormat::Q8;
+                }),
+                Some(QsaLongDecline::Geometry)
+            );
+            assert_eq!(
+                declines(|s| {
+                    s.arm = arm;
+                    s.n_heads = 8;
+                }),
+                Some(QsaLongDecline::Geometry)
+            );
+            assert_eq!(
+                declines(|s| {
+                    s.arm = arm;
+                    s.budget_blocks = 256;
+                }),
+                Some(QsaLongDecline::Geometry)
+            );
+            assert_eq!(
+                declines(|s| {
+                    s.arm = arm;
+                    s.capacity = 2052;
+                }),
+                Some(QsaLongDecline::Geometry)
+            );
+            assert_eq!(
+                declines(|s| {
+                    s.arm = arm;
+                    s.compress = 8;
+                }),
+                Some(QsaLongDecline::Geometry)
+            );
+            assert_eq!(
+                declines(|s| {
+                    s.arm = arm;
+                    s.position_start = 0;
+                    s.rows = 2048;
+                }),
+                Some(QsaLongDecline::Dense)
+            );
+            assert_eq!(
+                declines(|s| {
+                    s.arm = arm;
+                    s.rows = QSA_DENSE_FA_MIN_ROWS - 1;
+                }),
+                Some(QsaLongDecline::Rows)
+            );
+            assert_eq!(
+                declines(|s| {
+                    s.arm = arm;
+                    s.select_decline = Some("query rows are not 16-byte aligned");
+                }),
+                Some(QsaLongDecline::Select("query rows are not 16-byte aligned"))
+            );
+            assert_eq!(
+                declines(|s| {
+                    s.arm = arm;
+                    s.scratch_fits = false;
+                }),
+                Some(QsaLongDecline::Scratch)
+            );
+        }
     }
 
     #[test]
@@ -382,5 +459,19 @@ mod tests {
             seen |= d.bit();
         }
         assert_eq!(seen & ACTIVE_BIT, 0);
+    }
+
+    #[test]
+    fn arm_spellings_round_trip() {
+        for arm in [
+            QsaLongArm::Incumbent,
+            QsaLongArm::Select,
+            QsaLongArm::SelectSet,
+            QsaLongArm::Attend,
+            QsaLongArm::Both,
+        ] {
+            assert_eq!(QsaLongArm::parse(arm.name()), Some(arm));
+        }
+        assert_eq!(QsaLongArm::parse("set"), None);
     }
 }

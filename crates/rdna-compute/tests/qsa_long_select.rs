@@ -29,7 +29,7 @@ use rdna_compute::feature_flags::QsaLongArm;
 use rdna_compute::qsa_long_route::{indexed_attention_select_routed, qsa_long_select_admits};
 use rdna_compute::qsa_long_select::{
     qsa_long_score_group, qsa_long_score_group_with, qsa_long_select_launches, select_long,
-    QSA_LONG_SELECT_GFX1201_SRC,
+    select_long_set, QSA_LONG_SELECT_GFX1201_SRC,
 };
 use rdna_compute::tensor_ops::{
     indexed_attention_select_batch_mirrored, indexed_attention_select_batch_pm_arm,
@@ -454,6 +454,7 @@ enum Route {
     Fused,
     Public,
     Long,
+    Set,
 }
 
 struct SelOut {
@@ -475,6 +476,7 @@ fn run_select(gpu: &mut Gpu, sg: &SelGpu, s: &Sel, route: Route) -> SelOut {
             indexed_attention_select_batch_mirrored(gpu, &p, &mirror).expect("public select")
         }
         Route::Long => select_long(gpu, &p, Some(&mirror)).expect("long select"),
+        Route::Set => select_long_set(gpu, &p, Some(&mirror)).expect("long set select"),
     };
     gpu.hip.device_synchronize().expect("sync");
     let out = SelOut {
@@ -489,6 +491,38 @@ fn run_select(gpu: &mut Gpu, sg: &SelGpu, s: &Sel, route: Route) -> SelOut {
 
 fn first_diff(a: &[u8], b: &[u8]) -> Option<usize> {
     a.iter().zip(b).position(|(x, y)| x != y)
+}
+
+/// Every row of `got` (set form: ascending live ids, then `-1`) holds the same set of token ids and the
+/// same live length as the same row of `want` (the incumbent's ordered form).
+fn assert_set_rows(want: &[u8], got: &[u8], rows: usize, name: &str) {
+    let words = |b: &[u8], row: usize| -> Vec<i32> {
+        b[row * CAP * 4..(row + 1) * CAP * 4]
+            .chunks_exact(4)
+            .map(|c| i32::from_le_bytes(c.try_into().unwrap()))
+            .collect()
+    };
+    for row in 0..rows {
+        let (w, g) = (words(want, row), words(got, row));
+        let live = w.iter().take_while(|&&x| x >= 0).count();
+        assert!(
+            w[live..].iter().all(|&x| x == -1),
+            "{name}: row {row}: incumbent row is not live ids then -1"
+        );
+        let glive = g.iter().take_while(|&&x| x >= 0).count();
+        assert_eq!(glive, live, "{name}: row {row}: live length");
+        assert!(
+            g[glive..].iter().all(|&x| x == -1),
+            "{name}: row {row}: set row is not live ids then -1"
+        );
+        assert!(
+            g[..glive].windows(2).all(|p| p[0] < p[1]),
+            "{name}: row {row}: set row is not strictly ascending"
+        );
+        let mut sorted = w[..live].to_vec();
+        sorted.sort_unstable();
+        assert_eq!(sorted, g[..glive], "{name}: row {row}: selected set");
+    }
 }
 
 fn select_gate(gpu: &mut Gpu, s: &Sel, name: &str, captured: Option<(&[u8], &[u8])>) {
@@ -562,6 +596,44 @@ fn select_gate(gpu: &mut Gpu, s: &Sel, name: &str, captured: Option<(&[u8], &[u8
         );
         println!("select_long == captured selection and mirror: {name}");
     }
+    // The set arm: every row is the incumbent's set (ascending ids), the final row, the mirror and the
+    // persisted flag are the incumbent's bytes.
+    let set = run_select(gpu, &sg, s, Route::Set);
+    let set2 = run_select(gpu, &sg, s, Route::Set);
+    assert_eq!(
+        digest(&set.selected),
+        digest(&set2.selected),
+        "{name}: select_long_set repeat digest"
+    );
+    assert_set_rows(&fused.selected[..n], &set.selected[..n], s.r, name);
+    let last = (s.r - 1) * CAP * 4;
+    assert_eq!(
+        first_diff(&fused.selected[last..n], &set.selected[last..n]),
+        None,
+        "{name}: set arm final row is not the incumbent's ordered row"
+    );
+    assert!(
+        set.selected[n..].iter().all(|&x| x == POISON),
+        "{name}: select_long_set wrote past the selected rows"
+    );
+    assert_eq!(
+        first_diff(&fused.mirror, &set.mirror),
+        None,
+        "{name}: set arm mirror differs (incl. guard)"
+    );
+    assert!(
+        set.persisted,
+        "{name}: select_long_set did not report the mirror write"
+    );
+    if let Some((sel, _)) = captured {
+        assert_set_rows(
+            &sel[..n],
+            &set.selected[..n],
+            s.r,
+            &format!("{name} vs captured"),
+        );
+        println!("select_long_set rows == captured selection sets: {name}");
+    }
     println!(
         "selection bytes identical: {name} (P={} R={} B={}; {n} bytes, {} launches/call)",
         s.p,
@@ -618,7 +690,8 @@ fn select_long_matches_production_bytes() {
 }
 
 /// The routed selector (`indexed_attention_select_routed`) under every lab arm: admitted exactly
-/// where the design admits it, and the same bytes as the incumbent selector either way.
+/// where the design admits it; the `select` arm and every decline are the incumbent's bytes, the
+/// `select-set` arm is the incumbent's sets with its final row and mirror bytes.
 #[test]
 fn routed_select_follows_the_arm_and_keeps_the_bytes() {
     let mut gpu = gpu_for_gate();
@@ -636,6 +709,7 @@ fn routed_select_follows_the_arm_and_keeps_the_bytes() {
     let arms = [
         None,
         Some(QsaLongArm::Select),
+        Some(QsaLongArm::SelectSet),
         Some(QsaLongArm::Incumbent),
         Some(QsaLongArm::Attend),
         Some(QsaLongArm::Both),
@@ -671,12 +745,17 @@ fn routed_select_follows_the_arm_and_keeps_the_bytes() {
                 shape_selected: CAP,
             };
             let admits = qsa_long_select_admits(&gpu, &params, &attention);
-            let want = qualified && matches!(arm, None | Some(QsaLongArm::Select));
+            let want = qualified
+                && matches!(
+                    arm,
+                    None | Some(QsaLongArm::Select) | Some(QsaLongArm::SelectSet)
+                );
             assert_eq!(
                 admits.is_ok(),
                 want,
                 "case {i} arm {arm:?}: admission {admits:?}"
             );
+            let set_form = admits == Ok(QsaLongArm::SelectSet);
             let persisted = indexed_attention_select_routed(&mut gpu, &params, &attention, &mirror)
                 .expect("routed select");
             gpu.hip.device_synchronize().expect("sync");
@@ -685,11 +764,21 @@ fn routed_select_follows_the_arm_and_keeps_the_bytes() {
             if want {
                 assert!(persisted, "case {i} arm {arm:?}: mirror not reported");
             }
-            assert_eq!(
-                first_diff(&fused.selected[..n], &got[..n]),
-                None,
-                "case {i} arm {arm:?}: selection bytes"
-            );
+            if set_form {
+                assert_set_rows(&fused.selected[..n], &got[..n], s.r, &format!("case {i}"));
+                let last = (s.r - 1) * CAP * 4;
+                assert_eq!(
+                    first_diff(&fused.selected[last..n], &got[last..n]),
+                    None,
+                    "case {i} arm {arm:?}: final row bytes"
+                );
+            } else {
+                assert_eq!(
+                    first_diff(&fused.selected[..n], &got[..n]),
+                    None,
+                    "case {i} arm {arm:?}: selection bytes"
+                );
+            }
             assert!(
                 got[n..].iter().all(|&x| x == POISON),
                 "case {i} arm {arm:?}: wrote past the selected rows"
@@ -702,7 +791,9 @@ fn routed_select_follows_the_arm_and_keeps_the_bytes() {
             gpu.free_tensor(selected).unwrap();
             gpu.free_tensor(mirror).unwrap();
         }
-        println!("routed select: case {i} (P={p} R={r}) admitted={qualified} bytes identical on every arm");
+        println!(
+            "routed select: case {i} (P={p} R={r}) admitted={qualified}: every arm as specified"
+        );
         sg.free(&mut gpu);
     }
     Arc::make_mut(&mut gpu.flags).qwen4_qsa_long_arm = None;
