@@ -1607,6 +1607,11 @@ pub struct Inkling2GpuState {
     /// A request's spec target moves it out for the request and back at its
     /// end.
     pub spec_window: Option<crate::spec_target::verify_window::VerifyWindow>,
+    /// The engine-loop manifest of this state: per visit slot its KV rows and
+    /// its conv history ([`crate::mesh_family`]).
+    pub mesh_state: Vec<hipfire_runtime::weight_manifest::StateEntry>,
+    /// The host logits row of the engine loop's epochs, reused per epoch.
+    pub engine_logits: Vec<f32>,
     /// Lab fault seam ([`Self::lab_plant_eager_fault`]): `(pos, visit)`.
     #[cfg(any(test, feature = "lab"))]
     planted_eager_fault: Option<(usize, usize)>,
@@ -2083,6 +2088,8 @@ impl Inkling2GpuState {
             verify_open: false,
             decode_health: DecodeHealthLatch::default(),
             spec_window: None,
+            mesh_state: crate::mesh_family::inkling2_state_manifest(cfg, kv_codec.name()),
+            engine_logits: Vec::new(),
             #[cfg(any(test, feature = "lab"))]
             planted_eager_fault: None,
         })
@@ -2238,6 +2245,8 @@ impl Inkling2GpuState {
             verify_open: false,
             decode_health: DecodeHealthLatch::default(),
             spec_window: None,
+            mesh_state: Vec::new(),
+            engine_logits: Vec::new(),
             planted_eager_fault: None,
         }
     }

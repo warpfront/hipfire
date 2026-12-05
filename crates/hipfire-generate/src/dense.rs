@@ -6912,6 +6912,104 @@ pub fn inkling_terminal(
     ))
 }
 
+/// The prompt ids of an Inkling-2-Mini turn, as `generate_inkling` renders
+/// them: the model's chat template over `messages_history` (or the system
+/// and user turn), raw encode when the template is absent or a tool-free
+/// render fails. `Err` is the validation message.
+pub fn inkling_prompt_ids(
+    m: &LoadedModel,
+    prompt: &str,
+    system_prompt: Option<&str>,
+    reasoning_effort: Option<&str>,
+    tools: Option<&[serde_json::Value]>,
+    messages_history: Option<&[hipfire_runtime::prompt_frame::Message]>,
+) -> Result<Vec<u32>, String> {
+    if m.tokenizer.is_none() {
+        return Err("tokenizer not loaded".to_owned());
+    }
+    // A turn that declares tools or replays tool history must render exactly;
+    // the raw-encode fallback would silently drop the tool protocol.
+    let tool_turn = tools.is_some_and(|t| !t.is_empty())
+        || messages_history.is_some_and(|h| {
+            h.iter().any(|msg| {
+                !msg.tool_calls.is_empty()
+                    || matches!(msg.role, hipfire_runtime::prompt_frame::Role::Tool)
+            })
+        });
+
+    // Prompt build (same two-path branch as the lfm2moe AR path): the model
+    // carries an embedded chat template (brief 07 serves with it), so render
+    // through `JinjaChatFrame`; fall back to raw encode when absent.
+    {
+        let tokenizer = m.tokenizer.as_ref().unwrap();
+        let try_jinja = m.chat_template.is_some();
+        if try_jinja {
+            let template = m.chat_template.as_ref().unwrap();
+            let frame = hipfire_runtime::prompt_frame::JinjaChatFrame {
+                tokenizer,
+                template,
+                system: system_prompt,
+                user: prompt,
+                // The template reads only `reasoning_effort`.
+                enable_thinking: true,
+                bos_token: None,
+                reasoning_strength: None,
+                reasoning_effort,
+            };
+            let render_result = if tools.is_some() || messages_history.is_some() {
+                let synthesized: Vec<hipfire_runtime::prompt_frame::Message>;
+                let messages_slice: &[hipfire_runtime::prompt_frame::Message] =
+                    match messages_history {
+                        Some(h) => h,
+                        None => {
+                            let mut v = Vec::new();
+                            if let Some(sys) = system_prompt {
+                                v.push(hipfire_runtime::prompt_frame::Message {
+                                    role: hipfire_runtime::prompt_frame::Role::System,
+                                    content: sys.to_string(),
+                                    reasoning_content: None,
+                                    name: None,
+                                    rendered_name: None,
+                                    tool_calls: Vec::new(),
+                                    tool_call_id: None,
+                                    tool_plan: String::new(),
+                                });
+                            }
+                            v.push(hipfire_runtime::prompt_frame::Message {
+                                role: hipfire_runtime::prompt_frame::Role::User,
+                                content: prompt.to_string(),
+                                reasoning_content: None,
+                                name: None,
+                                rendered_name: None,
+                                tool_calls: Vec::new(),
+                                tool_call_id: None,
+                                tool_plan: String::new(),
+                            });
+                            synthesized = v;
+                            &synthesized
+                        }
+                    };
+                inkling_template_messages(messages_slice)
+                    .and_then(|values| frame.render_message_values(values, tools, None))
+            } else {
+                frame.render()
+            };
+            match render_result {
+                Ok(rendered) => Ok(tokenizer.encode(&rendered)),
+                Err(e) if tool_turn => Err(format!("inkling2 tool prompt render failed: {e}")),
+                Err(e) => {
+                    eprintln!("[daemon] jinja render failed in inkling2 path ({e}) — falling back to raw encode");
+                    Ok(tokenizer.encode(prompt))
+                }
+            }
+        } else if tool_turn {
+            Err("inkling2 tools need the model's chat template".to_owned())
+        } else {
+            Ok(tokenizer.encode(prompt))
+        }
+    }
+}
+
 /// Inkling-2-Mini (arch_id=24) generate path — plain GPU AR.
 ///
 /// Stateless like `generate_maple`: every turn cold-resets the GPU session
@@ -6997,87 +7095,14 @@ pub fn generate_inkling(
         return;
     };
 
-    // A turn that declares tools or replays tool history must render exactly;
-    // the raw-encode fallback would silently drop the tool protocol.
-    let tool_turn = tools.is_some_and(|t| !t.is_empty())
-        || messages_history.is_some_and(|h| {
-            h.iter().any(|msg| {
-                !msg.tool_calls.is_empty()
-                    || matches!(msg.role, hipfire_runtime::prompt_frame::Role::Tool)
-            })
-        });
-
-    // Prompt build (same two-path branch as the lfm2moe AR path): the model
-    // carries an embedded chat template (brief 07 serves with it), so render
-    // through `JinjaChatFrame`; fall back to raw encode when absent.
-    let prompt_ids: Result<Vec<u32>, String> = {
-        let tokenizer = m.tokenizer.as_ref().unwrap();
-        let try_jinja = m.chat_template.is_some();
-        if try_jinja {
-            let template = m.chat_template.as_ref().unwrap();
-            let frame = hipfire_runtime::prompt_frame::JinjaChatFrame {
-                tokenizer,
-                template,
-                system: system_prompt,
-                user: prompt,
-                // The template reads only `reasoning_effort`.
-                enable_thinking: true,
-                bos_token: None,
-                reasoning_strength: None,
-                reasoning_effort,
-            };
-            let render_result = if tools.is_some() || messages_history.is_some() {
-                let synthesized: Vec<hipfire_runtime::prompt_frame::Message>;
-                let messages_slice: &[hipfire_runtime::prompt_frame::Message] =
-                    match messages_history {
-                        Some(h) => h,
-                        None => {
-                            let mut v = Vec::new();
-                            if let Some(sys) = system_prompt {
-                                v.push(hipfire_runtime::prompt_frame::Message {
-                                    role: hipfire_runtime::prompt_frame::Role::System,
-                                    content: sys.to_string(),
-                                    reasoning_content: None,
-                                    name: None,
-                                    rendered_name: None,
-                                    tool_calls: Vec::new(),
-                                    tool_call_id: None,
-                                    tool_plan: String::new(),
-                                });
-                            }
-                            v.push(hipfire_runtime::prompt_frame::Message {
-                                role: hipfire_runtime::prompt_frame::Role::User,
-                                content: prompt.to_string(),
-                                reasoning_content: None,
-                                name: None,
-                                rendered_name: None,
-                                tool_calls: Vec::new(),
-                                tool_call_id: None,
-                                tool_plan: String::new(),
-                            });
-                            synthesized = v;
-                            &synthesized
-                        }
-                    };
-                inkling_template_messages(messages_slice)
-                    .and_then(|values| frame.render_message_values(values, tools, None))
-            } else {
-                frame.render()
-            };
-            match render_result {
-                Ok(rendered) => Ok(tokenizer.encode(&rendered)),
-                Err(e) if tool_turn => Err(format!("inkling2 tool prompt render failed: {e}")),
-                Err(e) => {
-                    eprintln!("[daemon] jinja render failed in inkling2 path ({e}) — falling back to raw encode");
-                    Ok(tokenizer.encode(prompt))
-                }
-            }
-        } else if tool_turn {
-            Err("inkling2 tools need the model's chat template".to_owned())
-        } else {
-            Ok(tokenizer.encode(prompt))
-        }
-    };
+    let prompt_ids = inkling_prompt_ids(
+        m,
+        prompt,
+        system_prompt,
+        reasoning_effort,
+        tools,
+        messages_history,
+    );
     let prompt_ids = match prompt_ids {
         Ok(ids) => ids,
         Err(message) => {
@@ -7123,6 +7148,69 @@ pub fn generate_inkling(
         false,
     );
 
+    let spec = inkling_spec_route(
+        m,
+        temp,
+        repeat_penalty,
+        repeat_window,
+        presence_penalty,
+        frequency_penalty,
+    );
+    // G12: plain AR turns run on the engine loop when the flag is set and the
+    // load admits it; a decline (nothing emitted) keeps the loop below. The
+    // speculative routes stay on their legacy loops.
+    if crate::engine::runs_on_engine(crate::ar::GenerationRoute::InklingAr) {
+        if spec {
+            crate::engine::fell_back(
+                id,
+                crate::engine::Fallback::EngineToLegacy,
+                "the Inkling-2 speculative route has no engine loop",
+            );
+        } else {
+            let protocol = crate::engine::inkling::InklingWire {
+                markers: frame_markers.clone(),
+                tools,
+                eos: eos_tok,
+            };
+            let request = crate::engine::run::Request {
+                sampler: hipfire_runtime::sampler::SamplerConfig {
+                    temperature: temp,
+                    top_p,
+                    repeat_penalty,
+                    repeat_window,
+                    presence_penalty,
+                    frequency_penalty,
+                    blocked_tokens: Vec::new(),
+                    top_k,
+                    min_p,
+                },
+                max_tokens,
+                seed: request_seed,
+                opened: true,
+                // The legacy admission above checked prompt + max_tokens <=
+                // max_seq; the engine keeps one trailer row, so at the cap it
+                // decodes one token less instead of refusing.
+                context_fit: true,
+                spec: None,
+            };
+            match crate::engine::run::run(
+                m,
+                gpu,
+                stdout,
+                id,
+                crate::ar::GenerationRoute::InklingAr,
+                &prompt_ids,
+                &protocol,
+                request,
+            ) {
+                crate::engine::run::Outcome::Served => return,
+                crate::engine::run::Outcome::Declined(reason) => {
+                    crate::engine::fell_back(id, crate::engine::Fallback::EngineToLegacy, &reason);
+                }
+            }
+        }
+    }
+
     // Stateless turn: cold-reset the GPU session (conv states, KV cursors,
     // `seq_pos`) and re-prefill the full prompt from position 0, so
     // sequential bench requests on one loaded model stay independent.
@@ -7146,14 +7234,7 @@ pub fn generate_inkling(
     // penalty-free turns, and sampled turns (law-equivalent to the AR below,
     // not draw-equivalent). A penalized greedy turn runs the plain AR below,
     // said on stderr.
-    if inkling_spec_route(
-        m,
-        temp,
-        repeat_penalty,
-        repeat_window,
-        presence_penalty,
-        frequency_penalty,
-    ) {
+    if spec {
         generate_inkling_spec(
             m,
             gpu,
