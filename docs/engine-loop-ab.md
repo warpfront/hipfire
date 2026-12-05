@@ -60,7 +60,7 @@ only.
   "max_tokens": 64,
   "perf_decode_tokens": 256,
   "spec_noise": true,
-  "eos_ids": [248046],
+  "eos_ids": [248046, 248044],
   "expect_engine": true
 }
 ```
@@ -98,10 +98,16 @@ own route files: Qwen4 native MTP via `"mtp_mode": "on"`, a DFlash drafter via
   `intended` (intended diff 7). Set it only on a Gemma 4 AR route.
 - `eos_ids` (default `[]`): the terminal EOS ids of the route's model, which a
   committed-id stream ends with and the engine does not count in `tokens`
-  (intended diff 2). Set `[248046]` (`<|im_end|>`) on every Qwen4 route. A
-  Gemma 4 route needs none: its stream never commits the EOS. The `--batch`
-  and `--conc` gates check that every finished engine request has
-  `tokens` = its committed ids minus a terminal EOS id.
+  (intended diff 2). Set it to the `eos_token_id` list of the model's
+  generation_config. On Qwen4 that is `[248046, 248044]` (`<|im_end|>` and
+  `<|endoftext|>`): both loops stop on either one. A Gemma 4 route needs
+  none, because its stream never commits the EOS. The `--batch` and `--conc`
+  gates check that every finished engine request has `tokens` = its
+  committed ids minus a terminal EOS id. The last id is a terminal EOS when
+  it is in `eos_ids` and the request ran past its `min_tokens` (default 0).
+  The request decides this, not the engine `finish_reason`. A finished
+  request with a count but no committed ids fails. `compare` also checks
+  this for every engine row that has ids.
 
 ## Scenarios
 
@@ -158,10 +164,13 @@ These are reported as `intended` and do not fail the run:
    arms are equal and end with an id in the route's `eos_ids`, engine
    `tokens` = legacy `tokens - 1` = the number of ids − 1. The finish reason
    does not decide it: a `tool_calls` finish on EOS gets the allowance, and a
-   stop string or a length finish does not. This applies to every engine
-   request, on the resident state or in a lane (`serve.vmm_batch`), because
-   both count the request's run, not the lane's stream (HIPF-572). Legacy
-   counts the EOS on the singleton and in the batch.
+   stop string does not. An EOS below the request's `min_tokens` does not get
+   it either: it is an ordinary token, which both loops count (HIPF-669).
+   The finish reason of the engine does not matter, so a `length` finish on
+   a terminal EOS is counted like a `stop` finish (HIPF-903). This applies to every engine request, on the resident state or
+   in a lane (`serve.vmm_batch`), because both count the request's run, not
+   the lane's stream (HIPF-572). Legacy counts the EOS on the singleton and in
+   the batch.
 3. **Stop on the last budget token** is `finish_reason: "stop"` on the engine,
    following the `qwen_dflash_hit_length_cap` semantics. Legacy `length` vs
    engine `stop` is allowed in `eos_budget`.
