@@ -1557,6 +1557,17 @@ pub const DECISIONS: &[Decision] = &[
         reaches: &[],
     },
     Decision {
+        id: "qwen4-qsa-core-lanes-gfx1151",
+        predicates: &[IsRecording, CaptureMode],
+        condition: "rdna-compute qsa_core_lanes_gfx1151.rs `qsa_core_lanes_gfx1151_min` declines the group when `gpu.replay.is_recording()` or `gpu.graphs.capture_mode` is set (exact gfx1151, HIPFIRE_QWEN4_QSA_LANES default on, 0 kills; 2..=QSA_CORE_LANES_GFX1151_MAX one-row q8 K/V lanes on the q8 split-KV attention policy, itself eager only)",
+        effect: KernelSelection,
+        switches: "eager lane step: qsa_lanes_gfx1151 (qsa_lanes_decode_prologue_q8_gfx1151, qsa_lanes_pool_rope_bf16_gfx1151, qsa_lanes_select_bf16_gfx1151) and qsa_decode_splitkv_q8_lanes (qsa_lanes_splitkv_partial_q8_gfx1151) once over every lane and the incumbent qsa_decode_splitkv_merge_f32 once over the lanes' rows, instead of six launches per lane; recorded or captured: the per-lane incumbent QSA launches",
+        kernels: &["indexed_attention_decode_prologue_q8", "indexed_attention_pool_rope_bf16", "indexed_attention_select_scores_rows16_bf16_pm_gfx1151", "indexed_attention_select_from_scores_pm_gfx1151", "qsa_decode_splitkv_partial_q8", "qsa_decode_splitkv_merge_f32"],
+        verdict: ByteExact,
+        evidence: "by construction: the lane kernels call the incumbent device code (qsa_decode_prologue<QSA_KV_Q8, bf16>, qsa_pool_rope<bf16>, the fused selector qsa_select_batched<bf16>, qsa_skv_partial_body<QsaSkvQ8>) on lane-derived pointers and positions in the incumbent translation units, and the merge is the incumbent kernel; the per-lane PM score / select pair's selection and mirror bytes equal the fused selector's (qsa_select_pm_check --g3-bf16). The GPU byte gate is hipfire-arch-qwen4 examples/fn_lane_oracle on gfx1151 (every lane's logits and state bytes vs the singleton forward, HIPF-699). Admission declines under recording or capture, so no recorded or captured program reaches the lane kernels",
+        reaches: &[],
+    },
+    Decision {
         id: "qwen4-moe-down-r4",
         predicates: &[IsRecording, CaptureMode],
         condition: "gemv_mq4g128v2_moe_down_top10_indexed_batched_expanded (moe.rs): K = 640, HIPFIRE_QWEN4_MOE_DOWN_R4 (exact gfx1100 / gfx1151 / gfx1201 default on, 0 kills; gfx1100 byte-identical per Kaden on #1130) and `!blocks_eager_verify_routes() && !capture_mode` (`is_recording()` unless the recording controller is a Qwen4 verify key, HIPF-297)",
@@ -4538,6 +4549,12 @@ pub const SITES: &[Site] = &[
         function: "qsa_core_lanes_gfx942_min",
         occurrences: 2,
         decisions: &["qwen4-qsa-core-lanes-gfx942"],
+    },
+    Site {
+        file: "rdna-compute/src/qsa_core_lanes_gfx1151.rs",
+        function: "qsa_core_lanes_gfx1151_min",
+        occurrences: 2,
+        decisions: &["qwen4-qsa-core-lanes-gfx1151"],
     },
     Site {
         file: "rdna-compute/src/qsa_core_lanes.rs",

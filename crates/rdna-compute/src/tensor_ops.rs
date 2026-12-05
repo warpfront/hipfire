@@ -41,6 +41,18 @@ pub(crate) use qsa_core_lanes::{QSA_LANES_FUSE_SRC, QSA_LANES_SRC};
 mod qsa_core_lanes_gfx942;
 pub use qsa_core_lanes_gfx942::{qsa_core_lanes_gfx942, qsa_core_lanes_gfx942_min};
 
+// The same core on exact gfx1151 (q8 K/V, BF16 index keys, one-row AR lanes): five launches
+// over every lane (prologue, pool, select, split-KV partial and merge).
+#[path = "qsa_core_lanes_gfx1151.rs"]
+mod qsa_core_lanes_gfx1151;
+pub use qsa_core_lanes_gfx1151::{
+    qsa_core_lanes_gfx1151, qsa_core_lanes_gfx1151_min, QsaCoreLanesGfx1151Plan,
+    QSA_CORE_LANES_GFX1151_MAX, QSA_LANES_GFX1151_MODULE, QSA_LANES_GFX1151_POOL,
+    QSA_LANES_GFX1151_PROLOGUE, QSA_LANES_GFX1151_SELECT, QSA_SPLITKV_Q8_LANES_MODULE,
+    QSA_SPLITKV_Q8_LANES_PARTIAL,
+};
+pub(crate) use qsa_core_lanes_gfx1151::{QSA_LANES_GFX1151_SRC, QSA_SPLITKV_Q8_LANES_SRC};
+
 pub(crate) const TENSOR_OPS_SRC: &str = concat!(
     include_str!("../../../kernels/src/mq_fwht256.h"),
     include_str!("../../../kernels/src/rope_yarn.h"),
