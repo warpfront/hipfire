@@ -1100,13 +1100,11 @@ fn main() {
             .unwrap_or_else(|e| panic!("cannot read target config {}: {e}", path.display()));
         serde_json::from_str(&text).expect("target config parse failed")
     });
-    let num_target_layers =
-        resolve_num_target_layers(&dflash_cfg, &config, target_config.as_ref()).unwrap_or_else(
-            |e| {
-                eprintln!("error: {e}");
-                std::process::exit(1);
-            },
-        );
+    let num_target_layers = resolve_num_target_layers(&dflash_cfg, &config, target_config.as_ref())
+        .unwrap_or_else(|e| {
+            eprintln!("error: {e}");
+            std::process::exit(1);
+        });
     let conv_group_size = dflash_u64(&dflash_cfg, &config, "conv_group_size");
     let conv_kernel_size = dflash_u64(&dflash_cfg, &config, "conv_kernel_size");
     let selector_rank = dflash_u64(&dflash_cfg, &config, "selector_rank");
