@@ -4189,6 +4189,50 @@ fn natural_shared_prefill(p: &crate::families::moe::MoePrefillParams<'_>) -> boo
     })
 }
 
+/// Whether the natural BF16 shared expert of this prefill call runs on the F16 WMMA route over ONE
+/// F16 conversion of `x_norm_batch` shared by the router, the selector and the shared gate/up:
+/// the Qwen4-35B-A3B shape (hidden 2048, 256 experts of top 8, shared intermediate 512), a BF16
+/// router, selector, gate and up of the router's K all admitted by the F16 WMMA route, an F32
+/// activation and more routed rows than the few-row window (verify and decode keep their
+/// row-exact launches). Pure over the call and device, so the router stage and the shared
+/// gate/up stage agree.
+pub(super) fn natural_f16_shared_x(
+    gpu: &Gpu,
+    p: &crate::families::moe::MoePrefillParams<'_>,
+) -> bool {
+    let router = &p.prelude.router;
+    p.gate_up_k == 2048
+        && p.mi == 512
+        && p.n_exp == 256
+        && p.k_top == 8
+        && p.x_norm_batch.dtype == DType::F32
+        && gpu.route_rows(p.batch_size) > gpu.few_row_limit()
+        && !layer_ops::wide_exact_rows(gpu, p.batch_size)
+        && router.dtype == DType::BF16
+        && natural_shared_prefill(p)
+        && p.prelude.shared.as_ref().is_some_and(|shared| {
+            [
+                &shared.weights.selector,
+                &shared.weights.gate,
+                &shared.weights.up,
+            ]
+            .iter()
+            .all(|w| w.dtype == DType::BF16 && w.k == router.k)
+                && shared.weights.gate.m == shared.intermediate
+                && shared.weights.up.m == shared.intermediate
+        })
+        && p.prelude.shared.as_ref().is_some_and(|shared| {
+            [
+                router,
+                &shared.weights.selector,
+                &shared.weights.gate,
+                &shared.weights.up,
+            ]
+            .iter()
+            .all(|w| gpu.qwen4_f16_wmma_applies(w.buf, w.k, p.batch_size))
+        })
+}
+
 /// The Qwen4-35B-A3B row-folded MoE tail ([`moe_program::MoeStepState`]'s `a3b_row_fold_applies`): the
 /// natural-basis BF16 shared down projection into F32 rows (as [`prefill_shared_down_stage`]'s
 /// natural arm leaves them), then one row kernel per token that combines the admitted IU4 grouped
@@ -4339,6 +4383,7 @@ pub(super) fn prefill_shared_gate_up_stage(
     gpu: &mut Gpu,
     p: &crate::families::moe::MoePrefillParams<'_>,
     prepared: Option<&rdna_compute::scratch::Int4MmqPrepared>,
+    x16: Option<&GpuTensor>,
 ) -> Result<(), DispatchError> {
     reject_fp8_moe_unless_routed(&p.dtypes, p.route_policy.map(|policy| policy.capability))?;
     let shared =
@@ -4382,6 +4427,41 @@ pub(super) fn prefill_shared_gate_up_stage(
         ));
     }
     if natural_shared_prefill(p) {
+        if natural_f16_shared_x(gpu, p) {
+            // The 35B BF16 shared expert: the selector (one row, the exact multirow kernel) and the
+            // gate/up WMMA GEMMs read one F16 conversion of `x_norm_batch`: the router stage's, when
+            // it left it in `x16`, else the one this launch converts. Bytes of three separate
+            // projections (each of which converted the same activation again).
+            let (selector, gate, up) = (
+                &shared.weights.selector,
+                &shared.weights.gate,
+                &shared.weights.up,
+            );
+            let launched = gpu
+                .gemm_bf16_xf32_f16_wmma_qwen4_groups_x16(
+                    &[&[
+                        (selector.buf, shared.scalar, selector.m),
+                        (gate.buf, shared.gate_out, gate.m),
+                        (up.buf, shared.up_out, up.m),
+                    ]],
+                    p.x_norm_batch,
+                    x16,
+                    selector.k,
+                    n,
+                )
+                .map_err(|e| DispatchError::Hip(e.to_string()))?;
+            if !launched {
+                return Err(DispatchError::Hip(
+                    "natural shared gate/up F16 WMMA route admitted but the GPU declined".into(),
+                ));
+            }
+            return Ok(());
+        }
+        if x16.is_some() {
+            return Err(DispatchError::Hip(
+                "natural shared gate/up received an F16 X but the route is not admitted".into(),
+            ));
+        }
         // BF16 recipe: the selector and the shared gate/up are batched projections of the
         // natural activation (BF16 rows through the native BF16 x F32 GEMM, a Q8_0 gate/up
         // pair through the batched Q8_0 GEMM). Their readers round what they read.

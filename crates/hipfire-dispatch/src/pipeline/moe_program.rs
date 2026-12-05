@@ -431,6 +431,10 @@ pub(super) struct MoeStepState<'a> {
     /// ([`super::qt44_qt53_prefill::input_basis_front`]): written by the input-basis stage,
     /// borrowed by the shared gate/up, taken by the routed gate/up of the same invocation.
     front: RefCell<Option<super::qt44_qt53_prefill::MoeFront>>,
+    /// The 35B natural BF16 route's F16 conversion of `x_norm_batch` (in the shared F16 scratch),
+    /// written by the router stage ([`super::natural_f16_shared_x`]), consumed by the shared
+    /// gate/up stage that follows it directly (no other conversion runs between the two).
+    natural_x16: RefCell<Option<GpuTensor>>,
     /// The normalize stage skipped the plain norm because the gate-side launch
     /// recomputes it ([`a3b_norm_fold_admitted`]).
     norm_fold_active: Cell<bool>,
@@ -541,6 +545,7 @@ impl<'a> MoeStepState<'a> {
             norm_basis_folded: Cell::new(false),
             front_allowed: Cell::new(false),
             front: RefCell::new(None),
+            natural_x16: RefCell::new(None),
             norm_fold_active: Cell::new(false),
             route_scatter_allowed: Cell::new(false),
             route_scatter_done: Cell::new(false),
@@ -1173,6 +1178,12 @@ impl<'a> SealedMoeOp<'a> {
             // The normalize stage produced the F32 basis and the token (L4 fold).
             return Ok(());
         }
+        if self.state.a3b_x_rot_unread(gpu, params, selection) {
+            // The 35B natural route: the admitted expert IU4 chain quantizes `x_norm_batch`
+            // itself and the router and BF16 shared expert read it as is, so the F32 FWHT basis
+            // `x_rot_batch` has no reader.
+            return Ok(());
+        }
         if selection.cpu_split {
             // The CPU computes from the F32 rotated basis. The grouped stage may
             // skip it when the GPU gate/up rotates to F16 itself, so the split
@@ -1407,14 +1418,44 @@ impl<'a> SealedMoeOp<'a> {
                     // A BF16 router reads the natural activation (the BF16 recipe's router
                     // projection, as the grouped route's `batch_projection`).
                     _ if prelude.router.dtype == rdna_compute::DType::BF16 => {
-                        super::project_weight(
-                            gpu,
-                            &prelude.router,
-                            x,
-                            prelude.router_logits,
-                            params.batch_size,
-                            None,
-                        )
+                        if super::natural_f16_shared_x(gpu, params) {
+                            // One F16 conversion of `x_norm_batch` for the router, the selector and
+                            // the shared gate/up; the shared gate/up stage reads it from the state.
+                            let (k, n) = (prelude.router.k, params.batch_size);
+                            let x16 = gpu
+                                .qwen4_convert_f16_x(params.x_norm_batch, n * k)
+                                .map_err(|e| DispatchError::Hip(e.to_string()))?;
+                            let launched = gpu
+                                .gemm_bf16_xf32_f16_wmma_qwen4_groups_x16(
+                                    &[&[(
+                                        prelude.router.buf,
+                                        prelude.router_logits,
+                                        prelude.router.m,
+                                    )]],
+                                    params.x_norm_batch,
+                                    Some(&x16),
+                                    k,
+                                    n,
+                                )
+                                .map_err(|e| DispatchError::Hip(e.to_string()))?;
+                            if !launched {
+                                return Err(DispatchError::Hip(
+                                    "natural router F16 WMMA route admitted but the GPU declined"
+                                        .into(),
+                                ));
+                            }
+                            *self.state.natural_x16.borrow_mut() = Some(x16);
+                            Ok(())
+                        } else {
+                            super::project_weight(
+                                gpu,
+                                &prelude.router,
+                                x,
+                                prelude.router_logits,
+                                params.batch_size,
+                                None,
+                            )
+                        }
                     }
                     // F16 router mirror over the F16 input basis (Maple).
                     _ if prelude.router.dtype == rdna_compute::DType::F16 => gpu
@@ -1774,11 +1815,13 @@ impl<'a> SealedMoeOp<'a> {
         // The router stage's IU4 token (if any) is consumed by exactly this
         // stage; it never outlives the shared gate/up of its invocation.
         let prepared = self.state.shared_iu4.borrow_mut().take();
+        let x16 = self.state.natural_x16.borrow_mut().take();
         super::prefill_shared_gate_up_stage(
             self.state.dispatch_ctx(),
             gpu,
             params,
             prepared.as_ref(),
+            x16.as_ref(),
         )
     }
 
@@ -5889,6 +5932,35 @@ impl MoeStepState<'_> {
             log_expert_iu4(gpu, &facts, &decision);
             decision
         })
+    }
+
+    /// Whether nothing reads the F32 FWHT basis `x_rot_batch` of this prefill call, so the
+    /// input-basis stage may skip its `mq_rotate_x`: the 35B top-8 plan ([`a3b_row_fold_shape`])
+    /// admitted through the expert IU4 verdict (its gate/up producer quantizes `x_norm_batch`
+    /// itself, and the verdict excludes CPU split / deferral and the activation observers, the
+    /// other readers of `x_rot_batch`), with every shared projection and the router on the
+    /// natural activation ([`super::natural_shared_prefill`]) and no declared-unrotated basis.
+    fn a3b_x_rot_unread(
+        &self,
+        gpu: &Gpu,
+        params: &MoePrefillParams<'_>,
+        selection: &MoePrefillSelection,
+    ) -> bool {
+        if selection.cpu_split
+            || selection.cpu_deferred_experts
+            || params.cpu_deferred_experts
+            || params.mq2_lloyd.is_some()
+            || selection
+                .route
+                .is_some_and(MoeRouteCapability::is_sealed_grouped)
+            || !super::natural_shared_prefill(params)
+        {
+            return false;
+        }
+        matches!(
+            self.expert_iu4_decision(gpu, params, selection),
+            ExpertIu4Decision::Admitted(plan) if a3b_row_fold_shape(&plan, params.k_top)
+        )
     }
 }
 
