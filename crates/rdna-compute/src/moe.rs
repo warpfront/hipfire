@@ -4163,10 +4163,10 @@ impl Gpu {
     }
 
     /// Whether the 35B-A3B grouped k8 prefill of `tokens` rows runs the F16 WMMA SwiGLU-epilogue
-    /// chain ([`crate::gemm::qwen4_moe_wmma_chain_35b_shape`]) on this device: exact gfx1151 with
-    /// the BF16-input slot-ops combine object, eager (no Redline recording, no graph capture).
-    /// The operand and policy half (dtypes, recipe, call shape, the typed developer key) is the
-    /// dispatch decision's.
+    /// chain ([`crate::gemm::qwen4_moe_wmma_chain_35b_shape`]) on this device: exact gfx1151 or
+    /// exact gfx1100 with the BF16-input slot-ops combine object, eager (no Redline recording, no
+    /// graph capture). The operand and policy half (dtypes, recipe, call shape, the typed developer
+    /// key) is the dispatch decision's.
     pub fn qwen4_moe_wmma_chain_35b_applies(
         &self,
         gate_up: (usize, usize),
@@ -4175,7 +4175,7 @@ impl Gpu {
         tokens: usize,
     ) -> bool {
         crate::gemm::qwen4_moe_wmma_chain_35b_shape(
-            self.arch_caps.is_gfx1151(),
+            crate::gemm::qwen4_moe_wmma_chain_arch(&self.arch_caps),
             self.arch_caps.has_wmma_w32(),
             self.mq4_experts_planar,
             gate_up,

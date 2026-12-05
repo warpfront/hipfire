@@ -743,16 +743,18 @@ pub(crate) fn qwen4_moe_down_wmma_35b_applies(
 
 /// Whether the generic grouped k8 route of the 35B geometry (gate/up `m == 2 * 512`, `k == 2048`,
 /// down `m == 2048`, `k == 512`, top-8) runs the F16 WMMA SwiGLU-epilogue chain of the sealed
-/// Flash-Next route on exact gfx1151: gate/up with the SwiGLU in its epilogue and BF16 grouped
-/// rows (`gemm_mq4g256v2_moe_grouped_wmma_k2_silu_bf16out_x4`), the fused unscatter + FWHT128 to
-/// F16 rows (`moe_unscatter_rotate128_f16`), the BF16-row WMMA down
-/// (`gemm_mq4g128v2_moe_grouped_wmma_gfx1151_x8_bf16out`) and the BF16-input slot-ops combine.
+/// Flash-Next route on exact gfx1151 and exact gfx1100 (`chain_arch`): gate/up with the SwiGLU in
+/// its epilogue and BF16 grouped rows (`gemm_mq4g256v2_moe_grouped_wmma_k2_silu_bf16out_x4` on
+/// gfx1151, its bitwise per-wave entry `..._silu_bf16out` on gfx1100), the fused unscatter + FWHT128
+/// to F16 rows (`moe_unscatter_rotate128_f16`), the BF16-row WMMA down
+/// (`gemm_mq4g128v2_moe_grouped_wmma_gfx1151_x8_bf16out` on gfx1151, `..._bf16out` on gfx1100) and
+/// the BF16-input slot-ops combine.
 /// It replaces the F32 grouped rows, `moe_gate_up_unscatter_k8`, `silu_mul_f32` and
 /// `rotate_x_mq_128_v2`. Shipped expert layout only (the planar twins have no WMMA entries),
 /// at least [`QWEN4_F16_WMMA_MIN_TOKENS`] route tokens (the F16 WMMA break-even), and the
 /// kernels' own shape contract (`m % 64`, `k % 256`, `mi % 128`).
 pub(crate) fn qwen4_moe_wmma_chain_35b_shape(
-    exact_gfx1151: bool,
+    chain_arch: bool,
     wmma_w32: bool,
     planar: bool,
     gate_up: (usize, usize),
@@ -760,13 +762,21 @@ pub(crate) fn qwen4_moe_wmma_chain_35b_shape(
     k_top: usize,
     route_tokens: usize,
 ) -> bool {
-    exact_gfx1151
+    chain_arch
         && wmma_w32
         && !planar
         && gate_up == (1024, 2048)
         && down == (2048, 512)
         && k_top == QWEN4_MOE_DOWN_WMMA_35B_TOP_K
         && route_tokens >= QWEN4_F16_WMMA_MIN_TOKENS
+}
+
+/// The architectures that run the 35B F16 WMMA SwiGLU-epilogue chain
+/// ([`qwen4_moe_wmma_chain_35b_shape`]): exact gfx1151 (the X-LDS `_x4`/`_x8` entries) and exact
+/// gfx1100 (the bitwise per-wave entries, as the Flash-Next owner-routed prefill already runs
+/// them). Every sibling part keeps the F32 grouped-row chain.
+pub(crate) fn qwen4_moe_wmma_chain_arch(caps: &crate::arch_caps::ArchCaps) -> bool {
+    caps.is_gfx1151() || caps.is_gfx1100()
 }
 
 /// The capability half of the Qwen4 F16 WMMA route, the ONE predicate behind
@@ -57247,8 +57257,8 @@ mod route_selector_tests {
 
     #[test]
     fn qwen4_moe_wmma_chain_35b_shape_table() {
-        // (gfx1151, wmma_w32, planar, gate_up, down, k_top, tokens, expected)
-        for (gfx1151, wmma, planar, gu, down, top, tokens, want) in [
+        // (chain_arch, wmma_w32, planar, gate_up, down, k_top, tokens, expected)
+        for (chain_arch, wmma, planar, gu, down, top, tokens, want) in [
             (true, true, false, (1024, 2048), (2048, 512), 8, 512, true),
             (true, true, false, (1024, 2048), (2048, 512), 8, 2048, true),
             (true, true, false, (1024, 2048), (2048, 512), 8, 511, false),
@@ -57300,9 +57310,27 @@ mod route_selector_tests {
             (true, true, false, (1024, 2048), (2560, 512), 8, 2048, false),
         ] {
             assert_eq!(
-                qwen4_moe_wmma_chain_35b_shape(gfx1151, wmma, planar, gu, down, top, tokens),
+                qwen4_moe_wmma_chain_35b_shape(chain_arch, wmma, planar, gu, down, top, tokens),
                 want,
-                "gfx1151={gfx1151} wmma={wmma} planar={planar} gu={gu:?} down={down:?} top={top} tokens={tokens}",
+                "chain_arch={chain_arch} wmma={wmma} planar={planar} gu={gu:?} down={down:?} top={top} tokens={tokens}",
+            );
+        }
+    }
+
+    #[test]
+    fn qwen4_moe_wmma_chain_arch_is_exactly_gfx1100_and_gfx1151() {
+        for arch in [
+            "gfx1100", "gfx1101", "gfx1102", "gfx1103", "gfx1150", "gfx1151", "gfx1152", "gfx1200",
+            "gfx1201", "gfx906", "gfx942", "",
+        ] {
+            let caps = crate::arch_caps::ArchCaps::new(
+                arch,
+                std::sync::Arc::new(crate::feature_flags::FeatureFlags::for_test(arch)),
+            );
+            assert_eq!(
+                qwen4_moe_wmma_chain_arch(&caps),
+                matches!(arch, "gfx1100" | "gfx1151"),
+                "{arch}"
             );
         }
     }

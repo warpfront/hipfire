@@ -8179,10 +8179,10 @@ fn prefill_expert_iu4_combine_stage(
 
 // ───────────────────── F16 WMMA SwiGLU-epilogue chain stages ─────────────────────
 //
-// The 35B grouped k8 route on exact gfx1151 ([`moe_program::wmma_chain_admits`]): the sealed
-// Flash-Next route's gate/up, down and combine kernels over BF16 grouped rows, instead of F32
-// grouped rows + `moe_gate_up_unscatter_k8` + `silu_mul_f32` + `rotate_x_mq_128_v2` + the F32
-// combine. The scatter, the shared expert and everything around the five stages are the
+// The 35B grouped k8 route on exact gfx1151 and gfx1100 ([`moe_program::wmma_chain_admits`]):
+// the sealed Flash-Next route's gate/up, down and combine kernels over BF16 grouped rows, instead
+// of F32 grouped rows + `moe_gate_up_unscatter_k8` + `silu_mul_f32` + `rotate_x_mq_128_v2` + the
+// F32 combine. The scatter, the shared expert and everything around the five stages are the
 // generic route's.
 
 /// F16 WMMA gate/up with the SwiGLU in its epilogue: BF16 `rt(silu(rt(g)) * rt(u))` rows

@@ -5616,8 +5616,8 @@ pub(super) fn decide_expert_iu4(f: &ExpertIu4Facts) -> ExpertIu4Decision {
 }
 
 /// `HIPFIRE_QWEN4_MOE_WMMA_CHAIN` (`developer.qwen4_moe_wmma_chain`, a typed boolean): the F16
-/// WMMA SwiGLU-epilogue chain of the 35B grouped k8 prefill on exact gfx1151. Unset is on
-/// wherever [`wmma_chain_admits`] holds; `0` / `false` restores the F32 grouped-row chain
+/// WMMA SwiGLU-epilogue chain of the 35B grouped k8 prefill on exact gfx1151 and gfx1100. Unset
+/// is on wherever [`wmma_chain_admits`] holds; `0` / `false` restores the F32 grouped-row chain
 /// exactly. Read once.
 static WMMA_CHAIN_POLICY: std::sync::LazyLock<Option<bool>> = std::sync::LazyLock::new(|| {
     hipfire_config::developer_typed_bool("HIPFIRE_QWEN4_MOE_WMMA_CHAIN")
@@ -5651,8 +5651,8 @@ pub(super) struct WmmaChainFacts {
     pub(super) capacity_ok: bool,
     /// `mi % 128 == 0` (the fused unscatter + FWHT128).
     pub(super) mi_aligned: bool,
-    /// [`Gpu::qwen4_moe_wmma_chain_35b_applies`]: exact gfx1151, the 35B shape, 512+ tokens,
-    /// shipped layout, the slot-ops combine object, eager.
+    /// [`Gpu::qwen4_moe_wmma_chain_35b_applies`]: exact gfx1151 or gfx1100, the 35B shape, 512+
+    /// tokens, shipped layout, the slot-ops combine object, eager.
     pub(super) device_applies: bool,
 }
 
