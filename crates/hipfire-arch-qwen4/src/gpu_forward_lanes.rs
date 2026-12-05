@@ -2847,11 +2847,21 @@ fn forward_wave_with(
         .ok_or_else(|| invalid("Qwen4 forward resources are not attached"))?;
     // gfx942 single device (P2): the lane tile's canonical prefill routing and F16 clamp.
     let g942 = crate::lane_exec::g942_wave::wave_applies(gpu, bundle);
-    if g942 {
+    // gfx1151 exact lanes (`serve.batch_exact`, or a joint lane prompt: `lane_exact`): the wave
+    // enters the serial exact lane tile's own scopes (`Qwen4GpuForward::enter_tile_scopes`, the
+    // ordinary-prefill intent), so every lane's rows take the singleton chunk program's recipe
+    // whatever the wave's total rows.
+    let exact_tile = !g942
+        && forward.ep.is_none()
+        && gpu.arch_caps.is_gfx1151()
+        && (forward.lane_exact
+            || hipfire_config::qwen4_lane_row_exact() != hipfire_config::LaneRowExact::Off);
+    if g942 || exact_tile {
         lanes
             .iter_mut()
             .for_each(|lane| lane.state.clamp_f16_valid());
     }
+    let total_rows: usize = lanes.iter().map(|lane| lane.tokens.len()).sum();
     let mut rows: Vec<LaneRows<'_>> = lanes
         .iter_mut()
         .map(|lane| LaneRows {
@@ -2864,16 +2874,32 @@ fn forward_wave_with(
         })
         .collect();
     let scope = std::mem::replace(&mut gpu.qwen4_scope, true);
-    let invariant = (rdna_compute::prefill_invariant::prefill_pm_invariant_enabled()
-        && gpu.arch == "gfx1151")
-        || g942;
-    let invariant = std::mem::replace(&mut gpu.prefill_invariant_scope, invariant);
+    let tile = exact_tile.then(|| {
+        let prior = (
+            std::mem::replace(&mut forward.prefill_scope, true),
+            std::mem::replace(&mut forward.lane_scope, true),
+        );
+        (prior, forward.enter_tile_scopes(gpu, total_rows).0)
+    });
+    let invariant = tile.is_none().then(|| {
+        let on = (rdna_compute::prefill_invariant::prefill_pm_invariant_enabled()
+            && gpu.arch == "gfx1151")
+            || g942;
+        std::mem::replace(&mut gpu.prefill_invariant_scope, on)
+    });
     let result = if forward.ep.is_some() {
         forward_wave_ep(gpu, &mut forward, bundle, &mut rows, out)
     } else {
         forward_lanes_scoped(gpu, &mut forward, bundle, &mut rows, out, policy)
     };
-    gpu.prefill_invariant_scope = invariant;
+    if let Some(prior) = invariant {
+        gpu.prefill_invariant_scope = prior;
+    }
+    if let Some(((prefill, lane), saved)) = tile {
+        crate::gpu_forward::Qwen4GpuForward::leave_tile_scopes(gpu, saved);
+        forward.prefill_scope = prefill;
+        forward.lane_scope = lane;
+    }
     gpu.qwen4_scope = scope;
     bundle.execution = Some(forward);
     result

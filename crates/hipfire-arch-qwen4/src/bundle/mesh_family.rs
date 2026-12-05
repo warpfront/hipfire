@@ -464,8 +464,10 @@ impl MeshFamily for Qwen4Bundle {
 
     /// The Single prompt schedule: with the NPU trunk planned, its pair
     /// groups and session cuts (`prefill_schedule_rows`); otherwise the next
-    /// session boundary, one forward chunk at most.
-    fn next_prompt_rows(&mut self, gpus: &mut Gpus, prompt: &[u32]) -> Result<usize> {
+    /// session boundary, one forward chunk at most, and `limit` rows at most
+    /// where ordinary prefill runs (its bytes do not follow the outer cut:
+    /// canonical routing at every extent, the GDN stream carry).
+    fn next_prompt_rows(&mut self, gpus: &mut Gpus, prompt: &[u32], limit: usize) -> Result<usize> {
         let gpu = device(gpus)?;
         self.poll_npu_trunk(gpu).map_err(text)?;
         let position = self.state.position;
@@ -475,9 +477,15 @@ impl MeshFamily for Qwen4Bundle {
         let end = if self.npu_trunk_planned() {
             position + self.prefill_schedule_rows(position, prompt.len(), chunk)
         } else {
+            let cut = if crate::gpu_forward::ordinary_prefill_applies(true, false, false, &gpu.arch)
+            {
+                chunk.min(limit.max(1))
+            } else {
+                chunk
+            };
             self.session_next_boundary()
                 .unwrap_or(prompt.len())
-                .min(position + chunk)
+                .min(position + cut)
         };
         self.set_ple_lookahead(&prompt[end.min(prompt.len())..]);
         Ok(end.saturating_sub(position))
@@ -606,6 +614,89 @@ impl MeshLanes for Qwen4Bundle {
         let mut generated = ran.to_vec();
         generated.push(seed);
         self.promote(device(gpus)?, tag, prompt, generated, remaining, None, None)
+    }
+
+    /// A Single gfx1151 AR store (no NPU trunk prompt route): a prompt of at most the
+    /// forward's chunk rows prefills whole in one exact wave ([`crate::lane_exec::prefill_joint`]).
+    fn joint_prompt_rows(&self, gpus: &Gpus) -> usize {
+        let joint = matches!(gpus.devices.as_slice(), [gpu] if gpu.arch_caps.is_gfx1151())
+            && self.lane_topology() == "single"
+            && self.lanes().is_some_and(|store| store.spec().is_none())
+            && !self.dflash_windows()
+            && !self.npu_trunk_planned();
+        if joint {
+            self.spec_chunk_rows().unwrap_or(0)
+        } else {
+            0
+        }
+    }
+
+    /// Each prompt admitted into a free lane, then the prompts in waves of at most the chunk
+    /// rows; each lane is mapped ahead for its decode rows. A refused admission frees the lanes
+    /// taken so far; a failed wave frees them too and reports a transfer failure.
+    fn prefill_joint(
+        &mut self,
+        gpus: &mut Gpus,
+        prompts: &[(u64, &[u32], usize)],
+    ) -> std::result::Result<Vec<Vec<f32>>, LaneTransferError> {
+        let rows = self.joint_prompt_rows(gpus);
+        if prompts
+            .iter()
+            .any(|(_, prompt, _)| !(1..=rows).contains(&prompt.len()))
+        {
+            return Err("a joint prompt does not fit one wave".into());
+        }
+        if self.free_lanes() < prompts.len() {
+            return Err("no free lane for every joint prompt".into());
+        }
+        let gpu = device(gpus)?;
+        let mut admitted = Vec::with_capacity(prompts.len());
+        for &(tag, prompt, _) in prompts {
+            let epoch = lane_epoch(tag);
+            if let Err(error) = self.admit_lane(gpu, epoch, prompt.to_vec()) {
+                for epoch in &admitted {
+                    let _ = self.release_lane(epoch);
+                }
+                return Err(LaneTransferError::Refused(format!(
+                    "joint prompt lane: {error}"
+                )));
+            }
+            admitted.push(epoch);
+        }
+        let mut out = Vec::with_capacity(prompts.len());
+        let mut start = 0;
+        while start < prompts.len() {
+            let mut end = start;
+            let mut total = 0;
+            while end < prompts.len() && total + prompts[end].1.len() <= rows {
+                total += prompts[end].1.len();
+                end += 1;
+            }
+            let wave: Vec<(RequestEpoch, &[u32])> = prompts[start..end]
+                .iter()
+                .map(|&(tag, prompt, _)| (lane_epoch(tag), prompt))
+                .collect();
+            match crate::lane_exec::prefill_joint(self, gpu, &wave) {
+                Ok(rows) => out.extend(rows),
+                Err(error) => {
+                    for epoch in &admitted {
+                        let _ = self.release_lane(epoch);
+                    }
+                    return Err(LaneTransferError::Transferred(format!(
+                        "joint prefill: {error}"
+                    )));
+                }
+            }
+            start = end;
+        }
+        for &(tag, _, remaining) in prompts {
+            if remaining > 0 {
+                self.lane_executor()
+                    .map_err(|error| lane_error(true, error))?
+                    .map_ahead_decode(gpu, &lane_epoch(tag), remaining);
+            }
+        }
+        Ok(out)
     }
 
     fn windows(&self) -> bool {
