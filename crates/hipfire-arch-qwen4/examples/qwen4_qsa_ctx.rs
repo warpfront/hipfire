@@ -370,6 +370,8 @@ struct Probe {
     last_full_decode: bool,
     /// `QSA_DUMP_SELECTOR_ONLY`: selector snapshots for every state format.
     selector_only: bool,
+    /// Per slot: the selected-index mirror after the previous chunk.
+    last_mirror: Vec<Option<Vec<u8>>>,
     /// `qwen4_prefill_chunk_requested` for the arch: the chunk size when the
     /// whole tapped prefill is a single tile and the real rung cannot be read.
     requested_chunk: usize,
@@ -469,6 +471,225 @@ impl Probe {
             );
         }
         result
+    }
+
+    /// Launch-relative pair (rows `2i`, `2i+1`) union / intersection of the ordered `[rows, cap]` selection, split
+    /// into 8 row buckets, plus overlap of row `r` with row `r+d` (d in 1,2,4,16), over token ids.
+    fn selection_stats(
+        selected: &[u8],
+        rows: usize,
+        cap: usize,
+        start: usize,
+        c: usize,
+        k: usize,
+    ) -> Value {
+        let all: Vec<i32> = selected
+            .chunks_exact(4)
+            .map(|b| i32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+            .collect();
+        let row = |r: usize| all[r * cap..(r + 1) * cap].iter().copied().filter(|&t| t >= 0);
+        let mut stamp = vec![0u32; start + rows + 1];
+        let mut tag = 0u32;
+        // per bucket: [pairs, union, len_a+len_b, inter, full_pairs, full_union, full_len]
+        let mut buckets = vec![[0f64; 7]; 8];
+        let bucket_rows = rows.div_ceil(8).max(1);
+        let mut below_budget = 0usize;
+        let mut len_sum = 0f64;
+        for r in 0..rows {
+            let v = start + r + 1;
+            if v / c < k {
+                below_budget += 1;
+            }
+            len_sum += row(r).count() as f64;
+        }
+        let mut i = 0;
+        while 2 * i + 1 < rows {
+            let (ra, rb) = (2 * i, 2 * i + 1);
+            tag += 1;
+            let mut la = 0usize;
+            for t in row(ra) {
+                stamp[t as usize] = tag;
+                la += 1;
+            }
+            let (mut lb, mut inter) = (0usize, 0usize);
+            for t in row(rb) {
+                lb += 1;
+                if stamp[t as usize] == tag {
+                    inter += 1;
+                }
+            }
+            let union = la + lb - inter;
+            let b = &mut buckets[(ra / bucket_rows).min(7)];
+            b[0] += 1.0;
+            b[1] += union as f64;
+            b[2] += (la + lb) as f64;
+            b[3] += inter as f64;
+            if (start + ra + 1) / c >= k {
+                b[4] += 1.0;
+                b[5] += union as f64;
+                b[6] += (la + lb) as f64;
+            }
+            i += 1;
+        }
+        // neighbour overlap |A ∩ B| / |B| of row r (A) and row r+d (B), rows with a full budget, r stepping by 4
+        let mut dist = serde_json::Map::new();
+        for d in [1usize, 2, 4, 16] {
+            let (mut inter_sum, mut len_b_sum, mut n) = (0f64, 0f64, 0usize);
+            let mut r = 0;
+            while r + d < rows {
+                if (start + r + 1) / c >= k {
+                    tag += 1;
+                    for t in row(r) {
+                        stamp[t as usize] = tag;
+                    }
+                    let (mut lb, mut inter) = (0usize, 0usize);
+                    for t in row(r + d) {
+                        lb += 1;
+                        if stamp[t as usize] == tag {
+                            inter += 1;
+                        }
+                    }
+                    inter_sum += inter as f64;
+                    len_b_sum += lb as f64;
+                    n += 1;
+                }
+                r += 4;
+            }
+            dist.insert(
+                format!("d{d}"),
+                json!({"n":n,"inter_sum":inter_sum,"len_sum":len_b_sum}),
+            );
+        }
+        json!({"bucket_rows":bucket_rows,"buckets":buckets,"below_budget_rows":below_budget,
+            "len_sum":len_sum,"neighbour":dist})
+    }
+
+    /// `QSA_LONG_FIXTURE` (slice O of the long-prompt QSA design): write one self-contained fixture directory per
+    /// admitted `(layer, all-prefill chunk)`: manifest, Q/gate, index query rows (stride 640), pooled BF16 prefix,
+    /// FP8 K/V prefix `[0, P+R)`, original and new mirrors, the ordered `[R, C]` selection and the incumbent's
+    /// gated output. `last_mirror[slot]` is the persistent mirror the previous chunk left, i.e. this chunk's
+    /// original mirror (read for every chunk, admitted or not).
+    fn long_fixture(
+        &mut self,
+        gpu: &mut Gpu,
+        slot: usize,
+        op: &IndexedAttentionOp<'_>,
+    ) -> Result<()> {
+        gpu.hip.device_synchronize().map_err(err)?;
+        let capacity = op.state.selected_capacity;
+        let mirror = read_bytes(gpu, op.state.selected_indices, 0, capacity * 4)?;
+        if self.last_mirror.len() <= slot {
+            self.last_mirror.resize(slot + 1, None);
+        }
+        let original = self.last_mirror[slot].replace(mirror.clone());
+        {
+            // Full-grid selection statistics for every (layer, chunk): pair union, neighbour overlap, lengths.
+            let sel = read_bytes(gpu, op.selected_scratch, 0, op.rows * capacity * 4)?;
+            let stats = Self::selection_stats(
+                &sel,
+                op.rows,
+                capacity,
+                op.state.position,
+                op.compress,
+                op.budget / op.compress,
+            );
+            self.rows.push(json!({"kind":"selection_stats","slot":slot,"P":op.state.position,
+                "R":op.rows,"ctx":self.ctx,"stats":stats}));
+        }
+        self.trace_position(slot, op);
+        if !self.admits(slot, op) {
+            return Ok(());
+        }
+        if op.state.format != QsaKvFormat::Fp8 {
+            return Err(format!(
+                "QSA_LONG_FIXTURE covers the RDNA fp8 state only (got {})",
+                op.state.format.name()
+            ));
+        }
+        let Some(root) = self.dump_dir.clone() else {
+            return Ok(());
+        };
+        let (rows, start, compress) = (op.rows, op.state.position, op.compress);
+        let end = start + rows;
+        let blocks_end = end / compress;
+        let index_stride = (op.index_heads + op.index_kv_heads) * op.index_dim;
+        let kv_row = op.state.format.kv_row_bytes(op.kv_heads, op.head_dim);
+        let q = read_f32(gpu, op.qgate_scratch, 0, rows * op.heads * op.head_dim * 2)?;
+        let output = read_f32(gpu, op.qsa_output, 0, rows * op.heads * op.head_dim)?;
+        let keys = read_bytes(gpu, op.state.full_keys, 0, end * kv_row)?;
+        let values = read_bytes(gpu, op.state.full_values, 0, end * kv_row)?;
+        let selected = read_bytes(gpu, op.selected_scratch, 0, rows * capacity * 4)?;
+        let pooled = read_raw(gpu, op.state.pooled_keys, 0, blocks_end * op.index_dim)?;
+        let index_projection = read_raw(gpu, op.index_scratch, 0, rows * index_stride)?;
+        let qbytes = evidence::f32_bytes(&q);
+        let obytes = evidence::f32_bytes(&output);
+        let original_bytes = original.clone().unwrap_or_default();
+        let dir = root.join(format!(
+            "p{}-l{slot}-P{start}-R{rows}",
+            self.ctx
+        ));
+        std::fs::create_dir_all(&dir).map_err(err)?;
+        let mut files = serde_json::Map::new();
+        for (name, bytes) in [
+            ("qgate.f32", qbytes.as_slice()),
+            ("index-projection.f32", index_projection.as_slice()),
+            ("pooled.bf16", pooled.as_slice()),
+            ("keys.fp8", keys.as_slice()),
+            ("values.fp8", values.as_slice()),
+            ("orig-mirror.i32", original_bytes.as_slice()),
+            ("selected.i32", selected.as_slice()),
+            ("new-mirror.i32", mirror.as_slice()),
+            ("output.f32", obytes.as_slice()),
+        ] {
+            std::fs::write(dir.join(name), bytes).map_err(err)?;
+            files.insert(
+                name.into(),
+                json!({"bytes":bytes.len(),"sha256":evidence::sha256(bytes)}),
+            );
+        }
+        let next = op.next_lengths_after(rows).map_err(err)?;
+        let exe = std::env::current_exe()
+            .ok()
+            .and_then(|p| std::fs::read(p).ok())
+            .map(|b| evidence::sha256(&b));
+        let manifest = json!({
+            "schema": "qsa-long-fixture-v1",
+            "identity": {
+                "artifact": self.artifact_id,
+                "build_commit": option_env!("HIPFIRE_BUILD_COMMIT_OVERRIDE"),
+                "capture_exe_sha256": exe,
+                "arch": gpu.arch,
+                "objects": {
+                    "gathered_pm_gfx1201_sha256": evidence::sha256(rdna_compute::kernels::QSA_GATHER_PM_GFX1201),
+                    "tensor_ops_hip_sha256": evidence::sha256(include_bytes!("../../../kernels/src/tensor_ops.hip")),
+                    "gathered_wmma_hip_sha256": evidence::sha256(include_bytes!("../../../kernels/src/indexed_attention_gathered_wmma.gfx1201.hip")),
+                },
+                "route_gathered_wmma": self.wmma_gather,
+            },
+            "ctx": self.ctx, "layer_slot": slot, "phase": self.phase,
+            "P": start, "R": rows, "c": compress, "k": op.budget / compress,
+            "token_budget": op.budget, "C": capacity, "B": blocks_end,
+            "full_capacity": op.state.full_capacity, "pooled_capacity": op.state.pooled_capacity,
+            "qstride": index_stride, "format": op.state.format.name(),
+            "heads": op.heads, "kv_heads": op.kv_heads, "head_dim": op.head_dim,
+            "index_heads": op.index_heads, "index_kv_heads": op.index_kv_heads, "index_dim": op.index_dim,
+            "kv_row_bytes": kv_row, "pooled_dtype": format!("{:?}", op.state.pooled_keys.dtype),
+            "marks_before": {"full_len": op.state.full_len, "raw_len": op.state.raw_len,
+                "pooled_len": op.state.pooled_len, "selected_len": op.state.selected_len,
+                "position": op.state.position},
+            "marks_after": {"full_len": next.0, "raw_len": next.1, "pooled_len": next.2,
+                "selected_len": next.3, "position": next.4},
+            "orig_mirror_present": original.is_some(),
+            "files": files,
+        });
+        std::fs::write(
+            dir.join("manifest.json"),
+            serde_json::to_vec_pretty(&manifest).map_err(err)?,
+        )
+        .map_err(err)?;
+        self.rows.push(json!({"kind":"long_fixture","slot":slot,"P":start,"R":rows,"ctx":self.ctx,
+            "dir":dir.display().to_string()}));
+        Ok(())
     }
 
     fn projection_evidence(
@@ -1180,6 +1401,10 @@ fn main() -> Result<()> {
     }
     let dump_enabled = dump_dir.is_some();
     let capture_filtered = dump_layers.is_some() || last_full_decode;
+    let long_fixture = env_flag("QSA_LONG_FIXTURE")?;
+    if long_fixture && (dump_dir.is_none() || dump_positions.is_none() || selector_only || last_full_decode) {
+        return Err("QSA_LONG_FIXTURE needs QSA_DUMP_DIR and QSA_DUMP_POSITIONS and excludes QSA_DUMP_SELECTOR_ONLY / QSA_DUMP_LAST_FULL_DECODE".into());
+    }
     // Room for the 24 greedy tokens after the largest context, within the
     // model's native 262,144 positions. A selector-only capture may fill the
     // whole window and then skips the greedy continuation.
@@ -1428,6 +1653,7 @@ fn main() -> Result<()> {
         dump_layers,
         last_full_decode,
         selector_only,
+        last_mirror: Vec::new(),
         requested_chunk,
         chunk_rows: 0,
         artifact_id: std::env::var("QSA_ARTIFACT_ID").unwrap_or_else(|_| args[1].clone()),
@@ -1444,6 +1670,63 @@ fn main() -> Result<()> {
             return Err(format!("text has {} tokens, need {ctx}", tokens.len()));
         }
         let prompt = &tokens[..ctx];
+        if long_fixture {
+            // Slice-O capture: the real all-prefill pass only (the engine's own chunk rung and routes), one
+            // self-contained fixture per admitted (layer, chunk). No CPU parity taps, no decode, no repeat.
+            bundle.reset(&mut gpu).map_err(err)?;
+            gpu.hip.device_synchronize().map_err(err)?;
+            {
+                let mut p = probe.lock().map_err(err)?;
+                p.phase = "all_prefill";
+                p.ctx = ctx;
+                p.last_mirror.clear();
+            }
+            let fixture_probe = Arc::clone(&probe);
+            bundle
+                .set_qsa_tap(Some(Box::new(move |gpu, slot, op| {
+                    fixture_probe
+                        .lock()
+                        .map_err(err)?
+                        .long_fixture(gpu, slot, op)
+                })))
+                .map_err(err)?;
+            let t = Instant::now();
+            // `QSA_LONG_SPLIT=n`: prefill `[0, n)` then `[n, ctx)` as two calls, so the second call's first chunk
+            // starts at position `n` (an odd `n` is the odd-start seam fixture; production chunks are even).
+            let split = std::env::var("QSA_LONG_SPLIT")
+                .ok()
+                .and_then(|v| v.parse::<usize>().ok())
+                .filter(|&n| n > 0 && n < ctx);
+            if let Some(n) = split {
+                bundle
+                    .forward_chunk_final(&mut gpu, &prompt[..n], &logits, None)
+                    .map_err(err)?;
+                bundle
+                    .forward_chunk_final(&mut gpu, &prompt[n..], &logits, None)
+                    .map_err(err)?;
+            } else {
+                bundle
+                    .forward_chunk_final(&mut gpu, prompt, &logits, None)
+                    .map_err(err)?;
+            }
+            gpu.hip.device_synchronize().map_err(err)?;
+            let prefill_s = t.elapsed().as_secs_f64();
+            bundle.set_qsa_tap(None).map_err(err)?;
+            let rows = std::mem::take(&mut probe.lock().map_err(err)?.rows);
+            if rows.is_empty() {
+                return Err(format!(
+                    "ctx {ctx}: QSA_LONG_FIXTURE admitted no capture (check QSA_DUMP_LAYERS / QSA_DUMP_POSITIONS against the chunk geometry)"
+                ));
+            }
+            let summary = json!({"kind":"long_fixture_run","ctx":ctx,"captures":rows.len(),
+                "prefill_s":prefill_s,"tapped_prefill_tok_s":ctx as f64 / prefill_s});
+            eprintln!("{summary}");
+            for row in rows.iter().chain(std::iter::once(&summary)) {
+                writeln!(out, "{row}").map_err(err)?;
+            }
+            out.flush().map_err(err)?;
+            continue;
+        }
         // Tapped: prefill then teacher-forced decode.
         bundle.reset(&mut gpu).map_err(err)?;
         {
