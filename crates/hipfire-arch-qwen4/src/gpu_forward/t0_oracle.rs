@@ -22,7 +22,10 @@
 //! reference unchanged), the candidate arm runs the production lifecycle (the
 //! controller records a tape per ring half and replays it). After every `AR`
 //! the logits, the captured wide hidden row and every live GDN, QSA and PLE
-//! region are compared byte for byte.
+//! region are compared byte for byte. Odd steps are the drafter's own AR step
+//! instead (`spec_ar_token`, the hidden read back with `copy_ar_hidden_to`
+//! after the step, the head's first proposal from it): the hidden bytes and the
+//! proposal token are compared at every such step.
 //!
 //! Census: every tape the candidate recorded must be typed (no untyped launch),
 //! non-empty, equal in length across ring halves and no longer than the
@@ -83,6 +86,10 @@ fn slice_bytes(gpu: &Gpu, tensor: &GpuTensor, len: usize) -> Result<Vec<u8>, Str
 struct Observation {
     logits: Vec<u8>,
     hidden: Vec<u8>,
+    /// The MTP route's AR hidden (`copy_ar_hidden_to`, read after the step)
+    /// and the head's first proposal from it; empty/`None` on capture steps.
+    ar_hidden: Vec<u8>,
+    draft: Option<u32>,
     position: usize,
     lengths: Vec<(usize, usize, usize, usize, usize)>,
     regions: Vec<(String, Vec<u8>)>,
@@ -160,6 +167,8 @@ fn observe(gpu: &Gpu, bundle: &Qwen4Bundle) -> Result<Observation, String> {
     Ok(Observation {
         logits,
         hidden,
+        ar_hidden: Vec::new(),
+        draft: None,
         position: state.position,
         lengths,
         regions,
@@ -176,6 +185,7 @@ fn diff(a: &[u8], b: &[u8]) -> u64 {
 struct Mismatch {
     logits: u64,
     hidden: u64,
+    draft: u64,
     gdn: u64,
     qsa: u64,
     ple: u64,
@@ -184,12 +194,13 @@ struct Mismatch {
 
 impl Mismatch {
     fn total(&self) -> u64 {
-        self.logits + self.hidden + self.gdn + self.qsa + self.ple + self.lengths
+        self.logits + self.hidden + self.draft + self.gdn + self.qsa + self.ple + self.lengths
     }
 
     fn add(&mut self, other: Mismatch) {
         self.logits += other.logits;
         self.hidden += other.hidden;
+        self.draft += other.draft;
         self.gdn += other.gdn;
         self.qsa += other.qsa;
         self.ple += other.ple;
@@ -200,7 +211,9 @@ impl Mismatch {
 fn compare(candidate: &Observation, baseline: &Observation) -> Mismatch {
     let mut out = Mismatch {
         logits: diff(&candidate.logits, &baseline.logits),
-        hidden: diff(&candidate.hidden, &baseline.hidden),
+        hidden: diff(&candidate.hidden, &baseline.hidden)
+            + diff(&candidate.ar_hidden, &baseline.ar_hidden),
+        draft: u64::from(candidate.draft != baseline.draft),
         lengths: candidate
             .lengths
             .iter()
@@ -421,6 +434,10 @@ fn run_arm(gpu: &mut Gpu, bundle: &mut Qwen4Bundle, arm: Arm) -> Result<ArmRun, 
     let mut observations = Vec::new();
     let mut ar_launches = Vec::new();
     let mut ar = 0usize;
+    let mut head_position = 0usize;
+    let hidden_dst = gpu
+        .zeros(&[bundle.config.hc_count * bundle.config.hidden_size], DType::F32)
+        .map_err(|e| e.to_string())?;
     for visit in 0..VISITS {
         if visit > 0 {
             // An armed verify window moves the live recurrent state into the
@@ -443,18 +460,47 @@ fn run_arm(gpu: &mut Gpu, bundle: &mut Qwen4Bundle, arm: Arm) -> Result<ArmRun, 
         }
         for _ in 0..AR_PER_VISIT {
             let before = hip_bridge::launch_counters::launch_kernel::count();
-            bundle
-                .spec_forward_rows(gpu, &[ar_token(ar)], true)
-                .map_err(|e| {
-                    format!("AR {ar} at position {}: {e}", bundle.state.position)
-                })?;
+            let mut ar_hidden = Vec::new();
+            let mut draft = None;
+            if ar % 2 == 0 {
+                // The wide-hidden capture step.
+                bundle
+                    .spec_forward_rows(gpu, &[ar_token(ar)], true)
+                    .map_err(|e| {
+                        format!("AR {ar} at position {}: {e}", bundle.state.position)
+                    })?;
+            } else {
+                // The MTP drafter's AR step: no in-forward capture, the hidden is
+                // copied after the step and the head drafts from it.
+                let position = bundle.state.position;
+                bundle
+                    .spec_ar_token(gpu, ar_token(ar))
+                    .map_err(|e| format!("MTP AR {ar} at position {position}: {e}"))?;
+                bundle
+                    .copy_ar_hidden_to(gpu, &hidden_dst)
+                    .map_err(|e| format!("AR hidden {ar}: {e}"))?;
+                gpu.hip.device_synchronize().map_err(|e| e.to_string())?;
+                ar_hidden = slice_bytes(gpu, &hidden_dst, bundle.config.hc_count * bundle.config.hidden_size)?;
+                // The head runs its own position line (no prompt fill): the
+                // proposal is a pure function of the hidden and the token.
+                draft = Some(
+                    bundle
+                        .mtp_forward_token(gpu, ar_token(ar), Some(&hidden_dst), head_position, false)
+                        .map_err(|e| format!("head draft {ar}: {e}"))?,
+                );
+                head_position += 1;
+            }
             ar_launches
                 .push(hip_bridge::launch_counters::launch_kernel::count().saturating_sub(before));
             gpu.hip.device_synchronize().map_err(|e| e.to_string())?;
-            observations.push(observe(gpu, bundle)?);
+            let mut observation = observe(gpu, bundle)?;
+            observation.ar_hidden = ar_hidden;
+            observation.draft = draft;
+            observations.push(observation);
             ar += 1;
         }
     }
+    let _ = gpu.free_tensor(hidden_dst);
     let mut censuses = Vec::new();
     if arm == Arm::Candidate {
         let active = gpu
@@ -504,6 +550,7 @@ fn retained_ar_with_capture_is_byte_identical_across_both_ring_halves() {
     bundle
         .ensure_spec_hidden(&mut gpu, 8)
         .expect("spec hidden rows");
+    bundle.attach_mtp(&mut gpu, max_seq).expect("attach the MTP head");
     bundle
         .state
         .ensure_row_capture(&mut gpu, RING_ROWS, bundle.config.linear_conv_kernel_dim - 1)
