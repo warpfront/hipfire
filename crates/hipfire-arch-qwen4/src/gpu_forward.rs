@@ -1452,6 +1452,16 @@ pub(crate) fn q8_trunk_prefill_wmma_declared(config: &Qwen4Config) -> bool {
         && !sealed_grouped_route_geometry(qwen4_route_geometry(config))
 }
 
+/// `HIPFIRE_QWEN4_Q8_PREFILL_I8`: opt the 35B-class Q8_0 trunk prefill (the geometry
+/// [`q8_trunk_prefill_wmma_declared`] admits) into the W8A8 i8-MMQ GEMM. Default off
+/// (unset or anything but `1`): the F16 WMMA route stays. The kill switch is the tier
+/// default, the same convention as the stacked levers.
+pub(crate) const QWEN4_Q8_PREFILL_I8_ENV: &str = "HIPFIRE_QWEN4_Q8_PREFILL_I8";
+
+pub(crate) fn qwen4_q8_prefill_i8_requested() -> bool {
+    hipfire_config::developer_bool(QWEN4_Q8_PREFILL_I8_ENV, false)
+}
+
 pub(crate) fn program_dims(config: &Qwen4Config) -> Qwen4ProgramDims {
     Qwen4ProgramDims {
         hidden: config.hidden_size,
@@ -13816,6 +13826,7 @@ impl Qwen4GpuForward {
                 }
             }
             gpu.qwen4_q8_prefill_wmma = q8_trunk_prefill_wmma_declared(&bundle.config);
+            gpu.qwen4_q8_prefill_i8 = gpu.qwen4_q8_prefill_wmma && qwen4_q8_prefill_i8_requested();
             if flash_next {
                 (trunk_zba, trunk_a4) = prepare_trunk_iu4(gpu, bundle)?;
                 if ep.is_none()
@@ -15858,6 +15869,7 @@ impl Qwen4GpuForward {
         }
         gpu.qwen4_trunk_iu4 = false;
         gpu.qwen4_q8_prefill_wmma = false;
+        gpu.qwen4_q8_prefill_i8 = false;
         for tensor in decode_q8.into_iter().chain(trunk_zba.into_iter().flatten()) {
             if let Err(error) = gpu.free_tensor(tensor) {
                 first.get_or_insert(error);
@@ -25205,6 +25217,18 @@ mod moe_35b_forward_tests {
         assert!(!q8_trunk_prefill_wmma_declared(&compact_test_config()));
     }
 
+    /// The W8A8 i8-MMQ trunk prefill is the same 35B-class declaration plus the opt-in: the
+    /// geometry half is CPU-tested here (35B declares, Flash-Next and dense do not declare via
+    /// the shared predicate); the switch half defaults off so an unset environment keeps the
+    /// incumbent F16 route.
+    #[test]
+    fn the_q8_prefill_i8_route_needs_the_35b_geometry_and_the_opt_in() {
+        assert!(q8_trunk_prefill_wmma_declared(&config_35b()));
+        assert!(!q8_trunk_prefill_wmma_declared(&compact_test_config()));
+        std::env::remove_var(QWEN4_Q8_PREFILL_I8_ENV);
+        assert!(!qwen4_q8_prefill_i8_requested());
+    }
+
     /// The Full forward scratch plan is geometry-driven: it plans for the 35B at the decode,
     /// verify and prefill chunk widths with the routed buffers sized from top-8 / 512, and
     /// the 35B never takes the compact (Flash-Next-only) mode's terms.
@@ -25238,5 +25262,34 @@ mod moe_35b_forward_tests {
             flash_next_profile: config.profile.is_packed_flash_next(),
         };
         assert_eq!(terms.mode(), Qwen4ForwardScratchMode::Full);
+    }
+
+    /// M1 CPU-only: the compact scratch plan is impossible off exact gfx1201
+    /// for the 35B. With every other compact term held true the plan is still
+    /// Full, so the 35B never takes the Flash-Next-only compact mode; the
+    /// 35B profile flag itself is not the packed Flash-Next one.
+    #[test]
+    fn compact_plan_is_impossible_off_exact_gfx1201_for_35b() {
+        for terms in [
+            CompactScratchTerms {
+                exact_gfx1201: false,
+                sym_iu4_requested: true,
+                source_symmetric: true,
+                source_slab: true,
+                ple_key_value_bf16: true,
+                flash_next_profile: true,
+            },
+            CompactScratchTerms {
+                exact_gfx1201: false,
+                sym_iu4_requested: true,
+                source_symmetric: true,
+                source_slab: false,
+                ple_key_value_bf16: true,
+                flash_next_profile: false,
+            },
+        ] {
+            assert_eq!(terms.mode(), Qwen4ForwardScratchMode::Full);
+        }
+        assert!(!config_35b().profile.is_packed_flash_next());
     }
 }

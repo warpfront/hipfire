@@ -1424,7 +1424,14 @@ impl FeatureFlags {
             moe_grouped_i8_k4_gfx12: value("HIPFIRE_MOE_GROUPED_I8_K4_GFX12").as_deref() == Ok("1"),
             moe_grouped_m2: value("HIPFIRE_MOE_GROUPED_M2").as_deref() == Ok("1"),
             moe_grouped_4w: value("HIPFIRE_MOE_GROUPED_4W").as_deref() == Ok("1"),
-            moe_down_combine_vec4: value("HIPFIRE_MOE_DOWN_COMBINE_VEC4").as_deref() == Ok("1"),
+            moe_down_combine_vec4: match value("HIPFIRE_MOE_DOWN_COMBINE_VEC4").ok().as_deref() {
+                Some("1") => true,
+                Some("0") => false,
+                // Default on for exact gfx1100: the vec4 twin preserves the
+                // scalar kernel's k=0..7 accumulation order per column
+                // (sub-%, no arithmetic change). Other arches stay opt-in.
+                _ => arch == "gfx1100",
+            },
             moe_hfq6_i8: value("HIPFIRE_MOE_HFQ6_I8").as_deref() == Ok("1"),
             moe_hfq6_v2: value("HIPFIRE_MOE_HFQ6_V2").as_deref() == Ok("1"),
             // Graph / capture / deterministic
@@ -3252,6 +3259,17 @@ mod tests {
                 default_level
             );
         }
+    }
+
+    /// M1 CPU-only: the `for_test` baseline on gfx1100 keeps every HC fusion
+    /// off whatever the rank (level 0, no up tile, no v2 entry), matching the
+    /// from-lookup default for the arch.
+    #[test]
+    fn hc_fusions_are_off_on_gfx1100_test_flags() {
+        let flags = FeatureFlags::for_test("gfx1100");
+        assert_eq!(flags.qwen4_hc_fuse_level(), 0);
+        assert!(!flags.qwen4_hc_up_tile_enabled());
+        assert!(!flags.qwen4_hc_up_v2_enabled());
     }
 
     /// `HIPFIRE_QWEN4_HC_ROW_FOLD`: the gfx1151 accessor is unchanged (gfx1151

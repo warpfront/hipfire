@@ -1926,6 +1926,12 @@ pub struct Gpu {
     /// the Qwen4 load from the routed-expert geometry (false for the sealed Flash-Next
     /// geometry, whose Q8F16 trunk overlay keeps the F32 route); false otherwise.
     pub qwen4_q8_prefill_wmma: bool,
+    /// Qwen4 Q8_0 trunk prefill takes the W8A8 i8-MMQ GEMM (`q8_0_prefill_gemm_prepared` at
+    /// `PrefillActTier::A8`, one shared activation quantization per input) instead of the F16
+    /// WMMA route above. Declared by the Qwen4 load from the routed-expert geometry AND the
+    /// opt-in `HIPFIRE_QWEN4_Q8_PREFILL_I8=1` (default off: the F16 route stays); false
+    /// otherwise. Never moves Flash-Next numerics (that geometry never declares it).
+    pub qwen4_q8_prefill_i8: bool,
     /// Artifact-level MQ3V2 (qt49) symmetric grid contract. Set by the model
     /// loader from HFQ `mq3v2.symmetric` metadata after group validation;
     /// false for legacy/asymmetric artifacts.
@@ -3550,6 +3556,7 @@ impl Gpu {
             qwen4_trunk_iu4: false,
             qwen4_trunk_iu4_prefill_scope: false,
             qwen4_q8_prefill_wmma: false,
+            qwen4_q8_prefill_i8: false,
             mq3v2_symmetric: false,
             residual_fold_arm: None,
             residual_fold_pending: None,
