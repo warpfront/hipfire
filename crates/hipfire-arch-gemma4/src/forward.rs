@@ -55,12 +55,14 @@
 use crate::config::Gemma4Config;
 use crate::gemma4::{Gemma4State, Gemma4Weights, LayerWeights, GEMMA4_FORWARD_BATCH_MAX};
 use crate::program::{
-    eager_layer_kv, head, Geometry, LayerRefs, LayerScratch, PleScratch, ProgramBinding, Resident,
-    RowActivations, RowBuffers, RowWidths,
+    eager_layer_kv, head, Geometry, LaneKv, LayerRefs, LayerScratch, PleScratch, ProgramBinding,
+    Resident, RowActivations, RowBuffers, RowWidths,
 };
 use hipfire_dispatch::context::DispatchCtx;
+use hipfire_dispatch::pipeline::sandwich::RowLanes;
 use hipfire_dispatch::pipeline::{execute_steps, Step};
 use hipfire_dispatch::types::RotationPlan;
+use hipfire_runtime::llama::KvCache;
 use hipfire_runtime::llama::{weight_gemv, WeightTensor};
 use rdna_compute::{DType, Gpu, GpuTensor};
 
@@ -571,6 +573,7 @@ fn eager_resident(state: &Gemma4State) -> Resident<'_> {
         attend_through: None,
         v_norm_ones: &state.v_norm_ones,
         flash_partials: &state.q8_flash_partials,
+        lanes: None,
     }
 }
 
@@ -779,6 +782,7 @@ pub fn forward_batch_spec(
         per_pos_argmax_out,
         per_pos_logits_out,
         true,
+        None,
     )?;
     gpu.download_f32(&state.logits)
         .map_err(|e| format!("gemma4 forward_batch download logits: {e:?}"))
@@ -797,7 +801,7 @@ pub fn forward_rows_device(
     head: bool,
 ) -> Result<(), String> {
     forward_rows(
-        cfg, weights, state, gpu, tokens, start_pos, None, None, None, head,
+        cfg, weights, state, gpu, tokens, start_pos, None, None, None, head, None,
     )
 }
 
@@ -820,14 +824,64 @@ pub fn forward_prefill_batch(
             continue;
         }
         forward_rows(
-            cfg, weights, state, gpu, chunk, pos, None, None, None, false,
+            cfg, weights, state, gpu, chunk, pos, None, None, None, false, None,
         )?;
     }
     Ok(())
 }
 
-/// The batched program over `tokens` at `[start_pos, start_pos + B)`; with
-/// `last_logits` the last row's logits are computed into `state.logits`.
+/// Engine-lane rows of [`forward_lane_rows`]: row `r` decodes lane `r` (or
+/// lane `row_lanes[r]`) at `positions[r]` over the lane-major arenas, whose
+/// lanes hold `max_seq` rows each (the resident caches' shape). Rows outside
+/// `active_mask` run the GEMMs on their (ignored) token but neither write
+/// nor attend. Rows of one lane write their K/V rows before any row attends,
+/// so a lane's rows at consecutive positions are one causal block.
+pub struct LaneRows<'a> {
+    pub kv_sliding: &'a KvCache,
+    pub kv_full: &'a KvCache,
+    pub positions: &'a [usize],
+    pub active_mask: u64,
+    pub row_lanes: Option<&'a [usize]>,
+}
+
+/// One forward over `tokens.len()` engine-lane rows (weights read once):
+/// each row's argmax (`argmax_out`) and/or soft-capped logits row
+/// (`logits_out`, `[rows, vocab]`). With `hidden_out` (`[rows, dim]`) each
+/// row's post-norm hidden lands there and the rows share one batched head,
+/// as a speculative verify's do ([`forward_batch_spec`]). The resident
+/// state's position is not touched. A row is not bit-identical to the
+/// one-row decode of the same lane (batched GEMMs; grouped MoE past
+/// `LANE_ROW_MOE_MAX` rows).
+#[allow(clippy::too_many_arguments)]
+pub fn forward_lane_rows(
+    cfg: &Gemma4Config,
+    weights: &Gemma4Weights,
+    state: &mut Gemma4State,
+    gpu: &mut Gpu,
+    tokens: &[u32],
+    lanes: &LaneRows<'_>,
+    hidden_out: Option<&GpuTensor>,
+    argmax_out: Option<&mut Vec<u32>>,
+    logits_out: Option<&mut Vec<f32>>,
+) -> Result<(), String> {
+    forward_rows(
+        cfg,
+        weights,
+        state,
+        gpu,
+        tokens,
+        0,
+        hidden_out,
+        argmax_out,
+        logits_out,
+        false,
+        Some(lanes),
+    )
+}
+
+/// The batched program over `tokens` at `[start_pos, start_pos + B)` (or,
+/// with `lanes`, each row at its lane's position); with `last_logits` the
+/// last row's logits are computed into `state.logits`.
 #[allow(clippy::too_many_arguments)]
 fn forward_rows(
     cfg: &Gemma4Config,
@@ -840,6 +894,7 @@ fn forward_rows(
     mut per_pos_argmax_out: Option<&mut Vec<u32>>,
     mut per_pos_logits_out: Option<&mut Vec<f32>>,
     last_logits: bool,
+    lanes: Option<&LaneRows<'_>>,
 ) -> Result<(), String> {
     let b = tokens.len();
     if b == 0 {
@@ -857,8 +912,27 @@ fn forward_rows(
     let max_kv = cfg.max_kv_dim();
     let ple_dim = cfg.hidden_size_per_layer_input;
     let ple_packed = cfg.n_layers * ple_dim;
-    // seq_len after this batch = absolute positions [start_pos, start_pos+B).
-    checked_batch_seq_len(start_pos, b, state.max_seq)?;
+    // Lanes of the arenas: each holds `max_seq` rows.
+    let arena_lanes = lanes.map_or(0, |l| l.kv_sliding.max_seq / state.max_seq);
+    match lanes {
+        Some(l) => {
+            let rows_ok = l.positions.len() == b && (b >= 64 || l.active_mask >> b == 0);
+            let past = l.positions.iter().find(|&&p| p >= state.max_seq);
+            let map_ok = l
+                .row_lanes
+                .is_none_or(|m| m.len() == b && m.iter().all(|&lane| lane < arena_lanes));
+            if !rows_ok || past.is_some() || !map_ok {
+                return Err(format!(
+                    "gemma4 lane rows: {b} rows, positions {:?}, lanes {:?}, mask {:#x} outside {arena_lanes} lanes of {} rows",
+                    l.positions, l.row_lanes, l.active_mask, state.max_seq
+                ));
+            }
+        }
+        // seq_len after this batch = absolute positions [start_pos, start_pos+B).
+        None => {
+            checked_batch_seq_len(start_pos, b, state.max_seq)?;
+        }
+    }
     if !(state.kv_sliding.quant_q8 && state.kv_full.quant_q8) {
         return Err("gemma4 forward_batch: batched attention needs Q8 caches".to_string());
     }
@@ -871,6 +945,27 @@ fn forward_rows(
         ffn: ffn_hd,
     };
     let acts = RowActivations::new(&mut bufs, gpu, b, start_pos, widths)?;
+    let row_lanes = match lanes.and_then(|l| l.row_lanes) {
+        None => None,
+        Some(map) => {
+            let t = bufs.alloc(b, "lane_row_lanes")?;
+            let bytes: Vec<u8> = map.iter().flat_map(|&l| (l as i32).to_ne_bytes()).collect();
+            gpu.hip
+                .memcpy_htod(&t.buf, &bytes)
+                .map_err(|e| format!("gemma4 lane rows htod lanes: {e:?}"))?;
+            Some(t)
+        }
+    };
+    if let Some(l) = lanes {
+        let bytes: Vec<u8> = l
+            .positions
+            .iter()
+            .flat_map(|&p| (p as i32).to_ne_bytes())
+            .collect();
+        gpu.hip
+            .memcpy_htod(&acts.positions.buf, &bytes)
+            .map_err(|e| format!("gemma4 lane rows htod positions: {e:?}"))?;
+    }
     let (x, x_rot) = (&acts.x, &acts.attn_rot);
     let mut ple_buf =
         |n: usize, label: &str| (ple_dim != 0).then(|| bufs.alloc(n, label)).transpose();
@@ -959,9 +1054,15 @@ fn forward_rows(
         _ => None,
     };
     // Grouped routed-expert scratch for the batched rows (index buffers are
-    // i32 in F32-sized slots).
+    // i32 in F32-sized slots). Up to LANE_ROW_MOE_MAX lane rows run the
+    // one-row indexed expert kernels row by row instead: the rows rarely
+    // share an expert, and the grouped kernel pads each expert to a 16-slot
+    // tile. halo 26B-A4B lane forward: 2 rows 39.7 -> 36.6 ms, 3 rows 48.1
+    // -> 45.5, 4 rows 55.7 -> 54.6, 8 rows 80.7 -> 90.0 (HIPF-545).
+    const LANE_ROW_MOE_MAX: usize = 4;
+    let grouped = b > 1 && !(lanes.is_some() && b <= LANE_ROW_MOE_MAX);
     let routed_batch = match state.moe.as_ref() {
-        Some(_) if b > 1 => {
+        Some(_) if grouped => {
             let (k, ne, mi) = (
                 cfg.top_k_experts,
                 cfg.num_experts,
@@ -1014,7 +1115,22 @@ fn forward_rows(
     });
     let binding = ProgramBinding {
         geo: Geometry::eager(cfg),
-        resident: eager_resident(state),
+        resident: match lanes {
+            Some(l) => Resident {
+                kv_sliding: l.kv_sliding,
+                kv_full: l.kv_full,
+                lanes: Some(LaneKv {
+                    capacity: state.max_seq,
+                    active_mask: l.active_mask,
+                    row_lanes: row_lanes.as_ref().map(|map| RowLanes {
+                        map,
+                        lanes: arena_lanes,
+                    }),
+                }),
+                ..eager_resident(state)
+            },
+            None => eager_resident(state),
+        },
         rows: b,
         position: start_pos,
         positions: Some(&acts.positions),
@@ -1031,7 +1147,59 @@ fn forward_rows(
     }
     execute_steps(gpu, &ctx, &steps).map_err(|e| format!("gemma4 forward_batch: {e}"))?;
     drop(steps);
-    state.n_tokens = start_pos + b;
+    if lanes.is_none() {
+        state.n_tokens = start_pos + b;
+    } else if per_token_hidden_out.is_none() {
+        // Lane rows take the one-row decode's head per row (its gemv, not the
+        // batched/per-row-download head below): 2.4 ms a row instead of 7.6
+        // on halo 26B-A4B (HIPF-545), and the argmax stays on the device.
+        let vocab = cfg.vocab_size;
+        let logits_b = bufs.alloc(b * vocab, "lane_logits")?;
+        let lm_head = weights.lm_head.dispatch_ref();
+        let geo = Geometry::eager(cfg);
+        let rows: Vec<_> = (0..b)
+            .map(|i| {
+                (
+                    x.sub_offset(i * dim, dim),
+                    logits_b.sub_offset(i * vocab, vocab),
+                )
+            })
+            .collect();
+        let mut head_steps = Vec::with_capacity(3 * b);
+        for (x_row, logits_row) in &rows {
+            head(
+                &geo,
+                &weights.final_norm,
+                &lm_head,
+                x_row,
+                &state.tmp,
+                logits_row,
+                &mut head_steps,
+            );
+        }
+        execute_steps(gpu, &ctx, &head_steps).map_err(|e| format!("gemma4 lane head: {e}"))?;
+        if let Some(out) = per_pos_argmax_out {
+            let idx = bufs.alloc(b, "lane_argmax")?;
+            gpu.argmax_f32_batched(&logits_b, &idx, vocab, b)
+                .map_err(|e| format!("gemma4 lane argmax: {e:?}"))?;
+            let bytes = gpu
+                .download_raw_bytes(&idx)
+                .map_err(|e| format!("gemma4 lane argmax dtoh: {e:?}"))?;
+            out.clear();
+            out.extend(
+                bytes[..4 * b]
+                    .chunks_exact(4)
+                    .map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]])),
+            );
+        }
+        if let Some(out) = per_pos_logits_out {
+            *out = gpu
+                .download_f32(&logits_b)
+                .map_err(|e| format!("gemma4 lane logits dtoh: {e:?}"))?;
+            out.truncate(b * vocab);
+        }
+        return Ok(());
+    }
 
     // ── Spec-decode out-params (ADDITIVE; all default-off). ──
     // `x` here holds the [B, dim] post-residual hidden for all B positions.
@@ -1094,16 +1262,30 @@ fn forward_rows(
                 // `_f32_chunked` keeps decode's arithmetic, a few-row decode
                 // GEMV on gfx1151, else the scalar kernel split at its 64-row
                 // cap, so a block wider than 64 rows cannot assert (#732).
-                let lm_result = gpu.gemm_q8_0_batched_f32_chunked(
-                    &weights.lm_head.buf,
-                    normed_hidden,
-                    &logits_b,
-                    weights.lm_head.m,
-                    weights.lm_head.k,
-                    b,
-                );
-                lm_result
+                // On gfx1151 a lane verify block wider than the few-row route
+                // runs in chunks of it: halo 26B-A4B 8 rows 4.8 ms, 12 rows
+                // 57.8 ms in one call (HIPF-700). Other arches take
+                // `gemm_q8_0_batched` at any row count, which reads the head
+                // once, and other blocks keep one call.
+                let chunk = match lanes {
+                    Some(_) if gpu.arch_caps.is_gfx1151() => {
+                        rdna_compute::prefill_invariant::FEW_ROW_ROUTE_ROWS
+                    }
+                    _ => b,
+                };
+                for start in (0..b).step_by(chunk) {
+                    let n = chunk.min(b - start);
+                    let (k, m) = (weights.lm_head.k, weights.lm_head.m);
+                    gpu.gemm_q8_0_batched_f32_chunked(
+                        &weights.lm_head.buf,
+                        &normed_hidden.sub_offset(start * k, n * k),
+                        &logits_b.sub_offset(start * m, n * m),
+                        m,
+                        k,
+                        n,
+                    )
                     .map_err(|e| format!("gemma4 forward_batch_spec batched lm_head: {e:?}"))?;
+                }
                 if let Some(out) = per_pos_argmax_out {
                     out.clear();
                     out.reserve(b);
