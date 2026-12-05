@@ -221,3 +221,5 @@ attractors plus one literal-substring retrieval miss under sampling
 (recorded as-is). Ninepath oracle: 0 mismatches over 2048 rows across
 7 trials. MTP paired: +52 percent decode with tau about 1.6 to 1.7 and
 the recorded non-row-exact divergence caveat.
+
+Correction, 2026-12-05: the FULL arm above ran with symmetric IU4 on, and a WT2 F32-vs-IU4 KLD pair (qwen4_kld, 24 chunks, paired bootstrap 95 percent CI) fails the runbook margin on both routes, prefill mean 0.0586 CI [0.0547, 0.0629], decode mean 0.0355 CI [0.0331, 0.0382], against +0.0035. IU4 stays opt-in diagnostic only and is excluded from every default below. The shippable stack is F32 prefill plus the decode levers plus the L1 i8-MMQ admission: re-measured pp2048 prefill +1083 tok/s, CI [+1068, +1111], +27.7 percent over BASE (4 interleaved loads per arm, same method). L1's own KLD is still owed before it can move from opt-in.
