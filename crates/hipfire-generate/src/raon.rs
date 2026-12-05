@@ -236,6 +236,7 @@ pub fn generate_raon(
     stop: &[String],
     min_tokens: usize,
     enable_thinking: bool,
+    request_seed: u32,
 ) {
     let Some((vocab, eos_tokens, defaults, cap)) = m
         .raon()
@@ -375,6 +376,52 @@ pub fn generate_raon(
          pool_mib={pool_mib} resident_mib={resident_mib} budget_mib={budget_mib}",
         prompt_tokens.len(),
     );
+    // G12: on the engine loop when the flag is set and the load admits it; a
+    // decline (nothing emitted) keeps the loop below.
+    if crate::engine::runs_on_engine(GenerationRoute::RaonAr) {
+        let protocol = crate::engine::chatml::ChatMl {
+            started_in_think,
+            tools: tools.is_some_and(|t| !t.is_empty()),
+            stop,
+            min_tokens,
+            max_think_tokens,
+            eos: &eos_tokens,
+        };
+        let request = crate::engine::run::Request {
+            sampler: hipfire_runtime::sampler::SamplerConfig {
+                temperature: sampling.temp,
+                top_p: sampling.top_p,
+                repeat_penalty: sampling.repeat_penalty,
+                repeat_window: resolved.repeat_window,
+                presence_penalty: resolved.presence_penalty,
+                frequency_penalty: sampling.frequency_penalty,
+                blocked_tokens: Vec::new(),
+                top_k: resolved.top_k,
+                min_p: sampling.min_p,
+            },
+            max_tokens,
+            seed: request_seed,
+            opened: false,
+            context_fit: false,
+            spec: None,
+            generated_only_penalties: true,
+        };
+        match crate::engine::run::run(
+            m,
+            gpu,
+            stdout,
+            id,
+            GenerationRoute::RaonAr,
+            &prompt_tokens,
+            &protocol,
+            request,
+        ) {
+            crate::engine::run::Outcome::Served => return,
+            crate::engine::run::Outcome::Declined(reason) => {
+                crate::engine::fell_back(id, crate::engine::Fallback::EngineToLegacy, &reason);
+            }
+        }
+    }
     // The device restore/reset itself runs inside the prefill callback, after
     // `gen_start`, so a failed restore takes the one fail-closed terminal.
     m.seq_pos = 0;
@@ -561,6 +608,7 @@ pub fn generate_raon_spec(
             stop,
             min_tokens,
             enable_thinking,
+            request_seed as u32,
         )
     };
     let Some(defaults) = m.raon().map(|b| b.config.generation.clone()) else {
@@ -574,6 +622,11 @@ pub fn generate_raon_spec(
         tools,
         enable_thinking,
     ) {
+        crate::engine::fell_back(
+            id,
+            crate::engine::Fallback::SpecToAr,
+            "the speculative render opens a different channel than AR",
+        );
         return ar(m, gpu, stdout);
     }
     let resolved = sampling.resolve(&defaults, max_tokens);

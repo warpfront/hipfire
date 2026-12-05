@@ -280,6 +280,12 @@ pub fn raon_manifest(cfg: &RaonConfig) -> (Vec<WeightEntry>, Vec<StateEntry>) {
             }
         })
         .collect();
+    (weights, raon_state_manifest(cfg))
+}
+
+/// The per-layer state of [`raon_manifest`]: recurrent + conv per RDA layer,
+/// the latent cache per MLA layer.
+pub fn raon_state_manifest(cfg: &RaonConfig) -> Vec<StateEntry> {
     let mut state = Vec::new();
     for (layer, kind) in cfg.layer_kinds.iter().copied().enumerate() {
         match kind {
@@ -295,7 +301,7 @@ pub fn raon_manifest(cfg: &RaonConfig) -> (Vec<WeightEntry>, Vec<StateEntry>) {
             )),
         }
     }
-    (weights, state)
+    state
 }
 
 /// One output mode's compiled program: the graph, its split and each rank's
