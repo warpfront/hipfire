@@ -5867,6 +5867,10 @@ pub fn execute_indexed_attention_core_lanes(
             || op.index_dim > 256
             || op.head_dim > 256
             || !prologue_rotary
+            // The per-lane path takes the image-mRoPE launches or the sequence-parallel
+            // select there; no lane form twins them.
+            || op.mrope.is_some()
+            || op.sp_select.is_some()
         {
             return Ok(false);
         }
@@ -5993,6 +5997,10 @@ pub fn execute_indexed_attention_core_lanes(
     // (`pipeline/qsa.rs`); the gfx1201 kernels below are not admitted there.
     if gpu.arch_caps.is_gfx942() {
         return super::qsa::execute_core_lanes_gfx942(gpu, &lanes, before_launch);
+    }
+    // Exact gfx1151: prologue, pool and split-KV partial over every lane, per-lane PM select.
+    if gpu.arch_caps.is_gfx1151() {
+        return super::qsa::execute_core_lanes_gfx1151(gpu, &lanes, before_launch);
     }
     let Some(plan) = hip(qsa_core_lanes(gpu, &lanes))? else {
         return Ok(false);
