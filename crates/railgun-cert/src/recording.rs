@@ -1618,6 +1618,21 @@ pub const DECISIONS: &[Decision] = &[
         reaches: &[],
     },
     Decision {
+        id: "qwen4-qsa-long-pair",
+        predicates: &[IsRecording, CaptureMode],
+        condition: "qsa_long_select_decline (qsa_long_select.rs) through qsa_long_set_select_decline, consulted by the lab arm `select-set-pair` of the long-prompt route (qsa_long_route.rs qsa_long_select_admission, `select_decline`; the attention half adds qsa_long_pair_decline, qsa_long_fa.rs, which reads only shape, extents and dtypes): `!is_recording() && !capture_mode` and the rest of the selector's admission. indexed_attention_select_routed returns `pair_attention` only for a call the selector route took, and indexed_attention_attend_routed runs qsa_long_fa_pair_gfx1201 (a plain launch with no replay bindings) only then; a recorded or captured call declines the whole arm to the incumbent selector and gathered attention. The arm is a developer lab arm of `developer.qwen4_qsa_long_arm`, never the default",
+        effect: KernelSelection,
+        switches: "eager prompt chunk on the qualified shape under the lab arm: qsa_long_score + qsa_long_set_emit_gfx1201 selector and qsa_long_fa_pair_gfx1201 attention (E4M3 queries, F16 values, one softmax state per row); recorded, captured, any other arm or anything else: the incumbent selector and gathered attention",
+        kernels: &[
+            "qsa_long_score",
+            "qsa_long_set_emit_gfx1201",
+            "qsa_long_fa_pair_gfx1201",
+        ],
+        verdict: NotEquivalent,
+        evidence: "rdna-compute tests/qsa_long_fa.rs (pair engine: union lists, causality, group-permutation byte identity, planted mutants, 27 real captures within the dense route's 0.042 max_abs/max|ref| of the f64 reference) and tests/qsa_long_prefill.rs (routed select-set-pair arm end to end: set-identical rows, incumbent final row and mirror, attention against f64 on synthetic and real captures). The attention is not the incumbent's arithmetic, so the arm is not byte-equal to the incumbent; no default program reaches it, since the route is eager prompt-chunk only and off unless requested",
+        reaches: &[],
+    },
+    Decision {
         id: "qwen4-qsa-rows8-recorded",
         predicates: &[IsRecording, CaptureMode],
         condition: "indexed_attention_select_batch_impl (tensor_ops.rs): the score/select pair is admitted under a recorder on exact gfx1151 only (`!is_recording() || is_gfx1151()`; hipGraph capture keeps the fused selector). qsa_rows8_extent: under a recorder the pair's score stride, score grid ceil(shape_blocks/256) and PM-fit check read `shape_blocks`, not the live block count. indexed_attention_select_rows8_core: block_count (PositionDivU32 {rows, compress}) and position_start (PositionPlusU32 {group row offset}) of the score and select launches are declared, the score grid declares PositionCeilDiv {axis 0, rows, 256 * compress} under HIPFIRE_REPLAY_PM4_DYNAMIC_GRID, the BF16 pooled mirror is never read (its converter does not run under a recorder), and scores live in the qsa_select_scores slot reserved at load (reserve_qsa_bf16_split_scratch), never the shared fp16_x scratch",
@@ -4601,7 +4616,7 @@ pub const SITES: &[Site] = &[
         file: "rdna-compute/src/qsa_long_select.rs",
         function: "qsa_long_select_decline",
         occurrences: 2,
-        decisions: &["qwen4-qsa-long-select"],
+        decisions: &["qwen4-qsa-long-select", "qwen4-qsa-long-pair"],
     },
     Site {
         file: "rdna-compute/src/tensor_ops.rs",

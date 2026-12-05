@@ -1759,6 +1759,18 @@ pub fn entries(arch: &str, extra_flags: &str) -> Result<Vec<KernelEntry>, Regist
             crate::qsa_long_setemit::QSA_LONG_SETEMIT_GFX1201_SRC,
             ["qsa_long_set_emit_gfx1201"]
         );
+        // Qwen4-35B long-prompt QSA selected-set FP8 FlashAttention, single-row and paired-union
+        // engines (qsa_long_fa.rs; the visit-list dumps are lab entries of the same module).
+        add!(
+            "qsa_long_fa_gfx1201",
+            crate::qsa_long_fa::QSA_LONG_FA_GFX1201_SRC,
+            [
+                "qsa_long_fa_gfx1201",
+                "qsa_long_fa_pair_gfx1201",
+                "qsa_long_fa_visits_lab",
+                "qsa_long_fa_pair_visits_lab"
+            ]
+        );
         add!(
             "dflash_gdn_replay_pre_ml",
             crate::dflash_gdn_replay::DFLASH_GDN_REPLAY_PRE_ML_SRC,
@@ -12643,9 +12655,13 @@ mod tests {
                 "{module} must not be a P0 module"
             );
         }
-        // The Qwen4 35B long-prompt QSA tiled scorer and set-emit rank stage (gfx1201).
-        const QSA_LONG_ADDED_MODULES: [&str; 2] =
-            ["qsa_long_select_gfx1201", "qsa_long_setemit_gfx1201"];
+        // The Qwen4 35B long-prompt QSA tiled scorer, set-emit rank stage and selected-set FP8
+        // FlashAttention (gfx1201).
+        const QSA_LONG_ADDED_MODULES: [&str; 3] = [
+            "qsa_long_select_gfx1201",
+            "qsa_long_setemit_gfx1201",
+            "qsa_long_fa_gfx1201",
+        ];
         for module in QSA_LONG_ADDED_MODULES {
             assert!(
                 by_name.contains_key(module),

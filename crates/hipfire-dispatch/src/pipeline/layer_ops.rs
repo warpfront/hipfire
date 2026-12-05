@@ -21,7 +21,9 @@ use crate::types::DispatchError;
 use crate::types::KernelKey;
 use rdna_compute::gdn_stream::GdnStreamPhase;
 use rdna_compute::qsa_dense_fa::{indexed_attention_dense_fa, qsa_dense_fa_applies};
-use rdna_compute::qsa_long_route::indexed_attention_select_routed;
+use rdna_compute::qsa_long_route::{
+    indexed_attention_attend_routed, indexed_attention_select_routed,
+};
 use rdna_compute::qsa_sp_select::QsaSpBlocks;
 use rdna_compute::tensor_ops::gdn_wy_stream::{
     gdn_wy_stream_append, gdn_wy_stream_seal, wy_stream_admitted, GdnWyAppend, GdnWyCarry,
@@ -36,15 +38,14 @@ use rdna_compute::tensor_ops::{
     hyper_norm, hyper_norm_f16, hyper_norm_gate, hyper_norm_gate_k4_outputs,
     hyper_norm_gate_outputs, hyper_read_projected, hyper_read_up_fused, hyper_read_up_fused_rotate,
     hyper_read_up_wmma, hyper_write, hyper_write_norm, indexed_attention_attention,
-    indexed_attention_attention_batch_with_arena, indexed_attention_cache_append_batch,
-    indexed_attention_decode_prologue, indexed_attention_index_key_append_batch,
-    indexed_attention_norm_rope_batch, indexed_attention_pool_rope_incremental,
-    indexed_attention_reuse_selection, indexed_attention_select_batch,
-    indexed_attention_select_batch_mirrored, scale_f32, ArgmaxF32, Bf16Roundtrip, GatedDeltaConv,
-    GatedDeltaConvBatched, GatedDeltaGate, GatedDeltaGateBatched, GatedDeltaParams,
-    GatedDeltaParamsBatched, GatedDeltaStep, GatedDeltaStepBatched, GdnStateFormat,
-    HcActivationFused, HyperNextGates, HyperNorm, HyperNormGate, HyperNormGateK4Outputs,
-    HyperNormGateOutputs, HyperReadProjected, HyperReadUpFused, HyperWrite,
+    indexed_attention_cache_append_batch, indexed_attention_decode_prologue,
+    indexed_attention_index_key_append_batch, indexed_attention_norm_rope_batch,
+    indexed_attention_pool_rope_incremental, indexed_attention_reuse_selection,
+    indexed_attention_select_batch, indexed_attention_select_batch_mirrored, scale_f32, ArgmaxF32,
+    Bf16Roundtrip, GatedDeltaConv, GatedDeltaConvBatched, GatedDeltaGate, GatedDeltaGateBatched,
+    GatedDeltaParams, GatedDeltaParamsBatched, GatedDeltaStep, GatedDeltaStepBatched,
+    GdnStateFormat, HcActivationFused, HyperNextGates, HyperNorm, HyperNormGate,
+    HyperNormGateK4Outputs, HyperNormGateOutputs, HyperReadProjected, HyperReadUpFused, HyperWrite,
     IndexedAttentionAttention, IndexedAttentionAttentionBatch, IndexedAttentionCacheAppendBatch,
     IndexedAttentionDecodePrologue, IndexedAttentionIndexKeyAppendBatch,
     IndexedAttentionNormRopeBatch, IndexedAttentionPoolRope, IndexedAttentionReuseSelection,
@@ -6744,40 +6745,48 @@ fn execute_indexed_attention_hc_impl(
     // The final row's selection also lands in the persistent selected indices
     // (the copy at the end is then skipped). Under the sequence-parallel selection the rank
     // holding the tile's last row does that.
-    let selection_persisted = if dense {
+    let (selection_persisted, pair_attention) = if dense {
         let last_query = view(&index_batch, (rows - 1) * index_width, index_width);
-        hip(indexed_attention_select_batch_mirrored(
+        let persisted = hip(indexed_attention_select_batch_mirrored(
             gpu,
             &select_for!(&last_query, &final_selected, 1, initial_position + rows - 1),
             op.state.selected_indices,
-        ))?
+        ))?;
+        (persisted, false)
     } else {
         let select = select_for!(&index_batch, &selected_batch, rows, initial_position);
         match op.sp_select {
-            None => hip(indexed_attention_select_routed(
-                gpu,
-                &select,
-                &attention,
-                op.state.selected_indices,
-            ))?,
-            Some(sp) => qsa_sp_select(
-                gpu,
-                op,
-                &select,
-                &selected_batch,
-                &index_batch,
-                index_width,
-                &sp,
-            )?,
+            None => {
+                let routed = hip(indexed_attention_select_routed(
+                    gpu,
+                    &select,
+                    &attention,
+                    op.state.selected_indices,
+                ))?;
+                (routed.mirror_written, routed.pair_attention)
+            }
+            Some(sp) => (
+                qsa_sp_select(
+                    gpu,
+                    op,
+                    &select,
+                    &selected_batch,
+                    &index_batch,
+                    index_width,
+                    &sp,
+                )?,
+                false,
+            ),
         }
     };
     if dense {
         hip(indexed_attention_dense_fa(gpu, &attention))?;
     } else {
-        hip(indexed_attention_attention_batch_with_arena(
+        hip(indexed_attention_attend_routed(
             gpu,
             &attention,
             op.state.f16_arena.as_ref(),
+            pair_attention,
         ))?;
     }
     if phase != MixerPhase::Core {

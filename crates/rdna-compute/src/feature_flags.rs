@@ -38,21 +38,26 @@ pub enum QsaLongArm {
     /// The tiled exact scorer and the set-emit rank stage: every row's selected set is the
     /// incumbent's, in ascending token id; the final row and the mirror stay the incumbent's bytes.
     SelectSet,
-    /// The long-prompt attention only.
+    /// The `select-set` selector, then the paired-union selected-set FP8 FlashAttention in place of
+    /// the incumbent's gathered attention for those rows: not exact (E4M3 queries, F16 values).
+    SelectSetPair,
+    /// Reserved for a long-prompt attention behind the incumbent selector; not built.
     Attend,
-    /// Both operators.
+    /// Reserved for a long-prompt selector and attention pair other than `select-set-pair`; not built.
     Both,
 }
 
 impl QsaLongArm {
     /// The accepted spellings of `developer.qwen4_qsa_long_arm`.
-    pub const SPELLINGS: &'static str = "incumbent, select, select-set, attend, both";
+    pub const SPELLINGS: &'static str =
+        "incumbent, select, select-set, select-set-pair, attend, both";
 
     pub fn parse(raw: &str) -> Option<Self> {
         match raw.trim() {
             "incumbent" => Some(Self::Incumbent),
             "select" => Some(Self::Select),
             "select-set" => Some(Self::SelectSet),
+            "select-set-pair" => Some(Self::SelectSetPair),
             "attend" => Some(Self::Attend),
             "both" => Some(Self::Both),
             _ => None,
@@ -64,6 +69,7 @@ impl QsaLongArm {
             Self::Incumbent => "incumbent",
             Self::Select => "select",
             Self::SelectSet => "select-set",
+            Self::SelectSetPair => "select-set-pair",
             Self::Attend => "attend",
             Self::Both => "both",
         }
@@ -871,8 +877,8 @@ pub struct FeatureFlags {
     /// Developer CPU-visible loaded-code snapshot; exactly `1`, default off.
     pub qwen4_qsa_code_check: bool,
     /// Lab arm of the Qwen4 35B long-prompt QSA route (`developer.qwen4_qsa_long_arm`:
-    /// `incumbent`, `select`, `attend`, `both`). `None` (unset) is the default policy: the
-    /// exact selector on the qualified shape, the incumbent route elsewhere.
+    /// `incumbent`, `select`, `select-set`, `select-set-pair`, `attend`, `both`). `None` (unset) is the
+    /// default policy: the exact selector on the qualified shape, the incumbent route elsewhere.
     pub qwen4_qsa_long_arm: Option<QsaLongArm>,
     /// `HIPFIRE_FWHT4_GQA_GFX1100`: the gfx1100/gfx1151 fwht4 decode attention
     /// runs the GQA-shared tile (`attention_flash_fwht4_tile_gqa_gfx11`) for

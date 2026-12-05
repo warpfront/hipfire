@@ -41,6 +41,10 @@
 #![cfg(feature = "lab")]
 
 use hip_bridge::KernargBlob;
+use rdna_compute::feature_flags::QsaLongArm;
+use rdna_compute::qsa_long_route::{
+    indexed_attention_attend_routed, indexed_attention_select_routed,
+};
 use rdna_compute::tensor_ops::{
     indexed_attention_attention_batch, indexed_attention_attention_batch_exact,
     indexed_attention_gathered_batch, indexed_attention_select_batch_bf16_split_arm,
@@ -52,6 +56,7 @@ use rdna_compute::tensor_ops::{
 };
 use rdna_compute::{DType, Gpu, GpuTensor};
 use sha2::{Digest, Sha256};
+use std::sync::Arc;
 
 const TENSOR_OPS_SRC: &str = concat!(
     include_str!("../../../kernels/src/mq_fwht256.h"),
@@ -1600,6 +1605,266 @@ fn incumbent_attention_matches_the_high_precision_reference_on_the_real_selectio
     ] {
         attention_case(&mut gpu, p, r, seed);
     }
+}
+
+// ---------------------------------------------------------------------------------------------
+// routed `select-set-pair` arm (S1 scorer -> S2 set emit -> F2 paired-union FP8 attention)
+
+/// Bounds of the pair arm against the independent f64 reference on the ids it actually selected: the dense
+/// route's measured 0.042 for `max_abs / max|ref|` (F2's 27 real captures measure at most 0.0279), and an
+/// `rms_rel` ceiling of 0.02 (F2 measures at most 0.0092 on real captures); the worst row stays inside the
+/// inherited 0.09 screen.
+const PAIR_MAX_ABS_OVER_MAX_REF: f64 = 0.042;
+const PAIR_RMS_REL: f64 = 0.02;
+
+struct Routed {
+    selected: Vec<u8>,
+    mirror: Vec<u8>,
+    out: Vec<f32>,
+    pair: bool,
+    persisted: bool,
+}
+
+/// `indexed_attention_select_routed` then `indexed_attention_attend_routed` of one launch under lab arm `arm`
+/// (the production call order of the layer), selected / mirror / attention output downloaded.
+fn run_routed(
+    gpu: &mut Gpu,
+    sg: &SelGpu,
+    s: &Sel,
+    ag: &AttnGpu,
+    arm: Option<QsaLongArm>,
+) -> Routed {
+    Arc::make_mut(&mut gpu.flags).qwen4_qsa_long_arm = arm;
+    reserve_qsa_gathered_wmma_scratch(gpu, QsaKvFormat::Fp8, KVH, ag.full_capacity)
+        .expect("gather scratch");
+    let selected = poisoned(gpu, s.r * CAP * 4 + CANARY);
+    let mirror = poisoned(gpu, CAP * 4 + CANARY);
+    let out = gpu.zeros(&[s.r * AH * HD], DType::F32).expect("out");
+    let params = sg.params(s, &selected);
+    let attention = ag.batch(&selected, &out, s.r, s.p);
+    let routed =
+        indexed_attention_select_routed(gpu, &params, &attention, &mirror).expect("routed select");
+    indexed_attention_attend_routed(gpu, &attention, None, routed.pair_attention)
+        .expect("routed attention");
+    gpu.hip.device_synchronize().expect("sync");
+    let mut got = Routed {
+        selected: gpu.download_raw_bytes(&selected).expect("selected"),
+        mirror: gpu.download_raw_bytes(&mirror).expect("mirror"),
+        out: gpu.download_f32(&out).expect("out"),
+        pair: routed.pair_attention,
+        persisted: routed.mirror_written,
+    };
+    if !got.persisted {
+        // the caller's copy (`if !selection_persisted` in the production arm)
+        let last = got.selected[(s.r - 1) * CAP * 4..s.r * CAP * 4].to_vec();
+        got.mirror[..CAP * 4].copy_from_slice(&last);
+    }
+    for t in [selected, mirror, out] {
+        gpu.free_tensor(t).unwrap();
+    }
+    Arc::make_mut(&mut gpu.flags).qwen4_qsa_long_arm = None;
+    got
+}
+
+/// The routed pair arm on one launch against the routed incumbent arm: the same selected SETS (final row and mirror
+/// in the incumbent's bytes, nothing written past the rows), the pair attention within the f64 bounds on the ids it
+/// read, deterministic on a repeat, and the default policy (unset) keeping the incumbent's attention bytes.
+/// `cap_selected` / `cap_mirror` are a frozen capture's bytes (real runs).
+#[allow(clippy::too_many_arguments)]
+fn pair_route_case(
+    gpu: &mut Gpu,
+    s: &Sel,
+    layer: &Layer,
+    label: &str,
+    cap: Option<(&[u8], &[u8])>,
+    arows: usize,
+) -> (AttnMetrics, AttnMetrics) {
+    let (p, r) = (s.p, s.r);
+    let sg = SelGpu::new(gpu, s);
+    let ag = AttnGpu::new(gpu, layer);
+    let inc = run_routed(gpu, &sg, s, &ag, Some(QsaLongArm::Incumbent));
+    let dflt = run_routed(gpu, &sg, s, &ag, None);
+    let pair = run_routed(gpu, &sg, s, &ag, Some(QsaLongArm::SelectSetPair));
+    let pair2 = run_routed(gpu, &sg, s, &ag, Some(QsaLongArm::SelectSetPair));
+    let n = r * CAP * 4;
+    assert!(
+        pair.pair && pair2.pair,
+        "{label}: the pair arm did not take the qualified shape"
+    );
+    assert!(
+        !inc.pair && !dflt.pair,
+        "{label}: incumbent / default took the pair attention"
+    );
+    assert!(
+        pair.persisted,
+        "{label}: the pair arm did not report the mirror written"
+    );
+    // default policy = the exact selector arm: the incumbent's selection and attention bytes
+    assert_eq!(
+        dflt.selected[..n],
+        inc.selected[..n],
+        "{label}: default policy selection bytes"
+    );
+    assert_eq!(
+        digest(&f32_bytes(&dflt.out)),
+        digest(&f32_bytes(&inc.out)),
+        "{label}: default policy attention bytes"
+    );
+    // selection: the incumbent's sets in ascending id, final row + mirror in the incumbent's bytes
+    let want_sets = to_set_form(&inc.selected, r);
+    assert_eq!(
+        pair.selected[..(r - 1) * CAP * 4],
+        want_sets[..(r - 1) * CAP * 4],
+        "{label}: pair-arm rows are not the incumbent's sets in ascending id"
+    );
+    check_final_row(&pair.selected[(r - 1) * CAP * 4..n], &inc.selected, s)
+        .unwrap_or_else(|f| panic!("{label}: {f:?}"));
+    assert_eq!(
+        pair.mirror, inc.mirror,
+        "{label}: mirror bytes (and the canary past it)"
+    );
+    assert!(
+        pair.selected[n..].iter().all(|&x| x == POISON),
+        "{label}: wrote past the selected rows"
+    );
+    if let Some((cap_selected, cap_mirror)) = cap {
+        assert_eq!(
+            inc.selected[..n],
+            cap_selected[..n],
+            "{label}: routed incumbent selection vs the captured one"
+        );
+        assert_eq!(
+            pair.mirror[..CAP * 4],
+            cap_mirror[..CAP * 4],
+            "{label}: pair mirror vs the captured mirror"
+        );
+        assert_eq!(
+            pair.selected[..(r - 1) * CAP * 4],
+            to_set_form(cap_selected, r)[..(r - 1) * CAP * 4],
+            "{label}: pair rows vs the captured selection's sets"
+        );
+    }
+    // attention: deterministic, and inside the f64 bounds on the ids the pair arm itself selected
+    assert_eq!(
+        digest(&f32_bytes(&pair.out)),
+        digest(&f32_bytes(&pair2.out)),
+        "{label}: repeat digest of the pair arm"
+    );
+    let ids = bytes_i32(&pair.selected[..n]);
+    let rows = sample_rows(r, arows);
+    let refs = attention_refs(layer, p, &ids, &rows, DecodeMut::None);
+    let mp = compare_attention(&pair.out, &refs).unwrap_or_else(|f| panic!("{label}: pair: {f:?}"));
+    let inc_ids = bytes_i32(&inc.selected[..n]);
+    let inc_refs = attention_refs(layer, p, &inc_ids, &rows, DecodeMut::None);
+    let mi = compare_attention(&inc.out, &inc_refs)
+        .unwrap_or_else(|f| panic!("{label}: incumbent: {f:?}"));
+    // The kernel's own arithmetic law (E4M3 Q per head, F16 P and V, four-wave partitions) evaluated in f64 on the
+    // ids the arm selected: tight on any data, so a visit, address or decode fault shows on synthetic rows too.
+    let lrows = sample_rows(r, 16);
+    let law = candidate_refs(layer, p, &ids, &lrows, LAW);
+    check_law(&pair.out, &law)
+        .unwrap_or_else(|f| panic!("{label}: pair vs its arithmetic law: {f:?}"));
+    // The f64 bounds hold on real captures only: random-code synthetic softmaxes amplify the E4M3 Q law (the same
+    // reason the incumbent oracle enforces its screening limits on the real captures).
+    if cap.is_some() {
+        assert!(
+            mp.max_abs <= PAIR_MAX_ABS_OVER_MAX_REF * mp.max_ref.max(ABS_FLOOR),
+            "{label}: pair max_abs/max|ref| {:.4} > {PAIR_MAX_ABS_OVER_MAX_REF}",
+            mp.max_abs / mp.max_ref
+        );
+        assert!(
+            mp.rms_rel <= PAIR_RMS_REL && mp.worst_row_rel <= WORST_ROW_RMS_REL,
+            "{label}: pair rms_rel {:.4} (ceiling {PAIR_RMS_REL}) worst_row {:.4} (ceiling {WORST_ROW_RMS_REL})",
+            mp.rms_rel,
+            mp.worst_row_rel
+        );
+    }
+    println!(
+        "{label}: routed select-set-pair vs f64 ({} rows): max_abs/max|ref| {:.4} rms_rel {:.5} worst_row {:.4} | incumbent max_abs/max|ref| {:.4} rms_rel {:.5}",
+        rows.len(),
+        mp.max_abs / mp.max_ref,
+        mp.rms_rel,
+        mp.worst_row_rel,
+        mi.max_abs / mi.max_ref,
+        mi.rms_rel
+    );
+    ag.free(gpu);
+    sg.free(gpu);
+    (mp, mi)
+}
+
+#[test]
+fn routed_pair_arm_selects_the_incumbent_sets_and_attends_within_the_f64_bounds() {
+    let mut gpu = gpu_for_gate();
+    reserve_qsa_bf16_split_scratch(&mut gpu, DType::BF16, 32768 + 64).expect("reserve");
+    // (keys, P, R): the qualified shape needs a context past 2051 tokens and at least 512 rows; odd starts and an
+    // odd row count (the pair engine's single final row) are included.
+    for (i, (kind, p, r)) in [
+        (Keys::Dense, 0usize, 2052usize),
+        (Keys::Dense, 4096, 600),
+        (Keys::Ties, 4097, 701),
+        (Keys::Dense, 8189, 520),
+        (Keys::Ties, 12288, 1024),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let seed = 0x9a1d + i as u64;
+        let s = Sel::new(kind, p, r, seed);
+        let layer = random_layer(p + r, r, seed ^ 0xabc);
+        pair_route_case(
+            &mut gpu,
+            &s,
+            &layer,
+            &format!("pair route P={p} R={r}"),
+            None,
+            24,
+        );
+    }
+}
+
+#[test]
+#[ignore = "needs QSA_LONG_FIXTURES"]
+fn real_routed_pair_arm_on_captures() {
+    let mut gpu = gpu_for_gate();
+    reserve_qsa_bf16_split_scratch(&mut gpu, DType::BF16, 32768 + 64).expect("reserve");
+    let (mut worst_abs, mut worst_rms) = (0f64, 0f64);
+    for dir in fixture_dirs() {
+        let cap = load_capture(&dir);
+        let (p, r) = (cap.p, cap.r);
+        let s = Sel {
+            p,
+            r,
+            b: cap.b,
+            query: cap.index.clone(),
+            pooled: cap.pooled.clone(),
+        };
+        let layer = Layer {
+            end: p + r,
+            keys: cap.keys.clone(),
+            values: cap.values.clone(),
+            qgate: cap.qgate.clone(),
+        };
+        let (mp, mi) = pair_route_case(
+            &mut gpu,
+            &s,
+            &layer,
+            &format!("{} P={p} R={r}", cap.name),
+            Some((&cap.selected, &cap.new_mirror)),
+            48,
+        );
+        worst_abs = worst_abs.max(mp.max_abs / mp.max_ref);
+        worst_rms = worst_rms.max(mp.rms_rel);
+        println!(
+            "RESULT {} P={p} R={r} pair_max_abs_over_max_ref={:.4} pair_rms_rel={:.5} incumbent_max_abs_over_max_ref={:.4} incumbent_rms_rel={:.5}",
+            cap.name,
+            mp.max_abs / mp.max_ref,
+            mp.rms_rel,
+            mi.max_abs / mi.max_ref,
+            mi.rms_rel
+        );
+    }
+    println!("worst over captures: pair max_abs/max|ref| {worst_abs:.4}, rms_rel {worst_rms:.5}");
 }
 
 #[test]

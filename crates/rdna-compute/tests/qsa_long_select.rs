@@ -26,7 +26,9 @@ use std::sync::Arc;
 
 use hip_bridge::KernargBlob;
 use rdna_compute::feature_flags::QsaLongArm;
-use rdna_compute::qsa_long_route::{indexed_attention_select_routed, qsa_long_select_admits};
+use rdna_compute::qsa_long_route::{
+    indexed_attention_select_routed, qsa_long_select_admits, QsaLongDecline,
+};
 use rdna_compute::qsa_long_select::{
     qsa_long_score_group, qsa_long_score_group_with, qsa_long_select_launches, select_long,
     select_long_set, QSA_LONG_SELECT_GFX1201_SRC,
@@ -697,7 +699,10 @@ fn select_long_matches_production_bytes() {
 
 /// The routed selector (`indexed_attention_select_routed`) under every lab arm: admitted exactly
 /// where the design admits it; the `select` arm and every decline are the incumbent's bytes, the
-/// `select-set` arm is the incumbent's sets with its final row and mirror bytes.
+/// `select-set` arm is the incumbent's sets with its final row and mirror bytes. The attention
+/// operands here are placeholders that the pair attention refuses, so `select-set-pair` must
+/// decline the whole arm to the incumbent's bytes (its admitted form is
+/// `routed_pair_arm_*` in qsa_long_prefill.rs).
 #[test]
 fn routed_select_follows_the_arm_and_keeps_the_bytes() {
     let mut gpu = gpu_for_gate();
@@ -717,6 +722,7 @@ fn routed_select_follows_the_arm_and_keeps_the_bytes() {
         Some(QsaLongArm::Select),
         Some(QsaLongArm::SelectSet),
         Some(QsaLongArm::Incumbent),
+        Some(QsaLongArm::SelectSetPair),
         Some(QsaLongArm::Attend),
         Some(QsaLongArm::Both),
     ];
@@ -762,8 +768,20 @@ fn routed_select_follows_the_arm_and_keeps_the_bytes() {
                 "case {i} arm {arm:?}: admission {admits:?}"
             );
             let set_form = admits == Ok(QsaLongArm::SelectSet);
-            let persisted = indexed_attention_select_routed(&mut gpu, &params, &attention, &mirror)
+            let routed = indexed_attention_select_routed(&mut gpu, &params, &attention, &mirror)
                 .expect("routed select");
+            let persisted = routed.mirror_written;
+            assert!(
+                !routed.pair_attention,
+                "case {i} arm {arm:?}: the pair attention was admitted on placeholder operands"
+            );
+            if arm == Some(QsaLongArm::SelectSetPair) {
+                assert_eq!(
+                    matches!(admits, Err(QsaLongDecline::Attend(_))),
+                    qualified,
+                    "case {i}: pair arm admission {admits:?}"
+                );
+            }
             gpu.hip.device_synchronize().expect("sync");
             let got = gpu.download_raw_bytes(&selected).expect("selected");
             let got_mirror = gpu.download_raw_bytes(&mirror).expect("mirror");

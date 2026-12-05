@@ -98,55 +98,51 @@ fn wrong(what: &str) -> HipError {
     HipError::new(0, &format!("QSA long FA: {what}"))
 }
 
-/// Shape/extent admission of `p` for this kernel (everything the kernel assumes, nothing about routing).
-fn admit(
+/// Shape/extent admission of `p` for this kernel (everything the kernel assumes, nothing about routing):
+/// the launch operands, or why the kernel cannot take the call.
+#[allow(clippy::type_complexity)]
+fn admit_why(
     gpu: &Gpu,
     p: &IndexedAttentionAttentionBatch<'_>,
     lds_of: fn(usize, usize) -> Option<usize>,
-) -> HipResult<(i32, i32, i32, i32, u32)> {
+) -> Result<(i32, i32, i32, i32, u32), &'static str> {
     if !gpu.arch_caps.is_gfx1201() {
-        return Err(wrong("gfx1201 only"));
+        return Err("gfx1201 only");
     }
     if p.format != QsaKvFormat::Fp8
         || (p.n_heads, p.n_kv_heads, p.head_dim) != (HEADS, KV_HEADS, HEAD_DIM)
         || p.compress != COMPRESS
         || p.budget_blocks != BUDGET_BLOCKS
     {
-        return Err(wrong(
-            "geometry is not fp8 16/2x256, compress 4, budget 512",
-        ));
+        return Err("geometry is not fp8 16/2x256, compress 4, budget 512");
     }
     if p.rows == 0 || p.capacity < 4 || p.capacity > BUDGET_BLOCKS * COMPRESS + COMPRESS - 1 {
-        return Err(wrong("rows or selected capacity"));
+        return Err("rows or selected capacity");
     }
     let end = p
         .position_start
         .checked_add(p.rows)
         .filter(|&e| e <= p.full_capacity && e < (1 << 27))
-        .ok_or_else(|| wrong("position_start + rows beyond the cache"))?;
-    let lds =
-        lds_of(end, p.capacity).ok_or_else(|| wrong("context needs more than 32 KiB of LDS"))?;
+        .ok_or("position_start + rows beyond the cache")?;
+    let lds = lds_of(end, p.capacity).ok_or("context needs more than 32 KiB of LDS")?;
     if p.selected.dtype != DType::Raw
         || p.output.dtype != DType::F32
         || p.q_with_gate.dtype != DType::F32
         || p.full_keys.dtype != DType::Raw
         || p.full_values.dtype != DType::Raw
     {
-        return Err(wrong("operand dtype"));
+        return Err("operand dtype");
     }
-    let kv_bytes = p
-        .full_capacity
-        .checked_mul(KV_ROW)
-        .ok_or_else(|| wrong("cache extent"))?;
+    let kv_bytes = p.full_capacity.checked_mul(KV_ROW).ok_or("cache extent")?;
     if p.selected.buf.size() < p.rows * p.capacity * 4
         || p.output.numel() < p.rows * HEADS * HEAD_DIM
         || p.q_with_gate.numel() < p.rows * HEADS * HEAD_DIM * 2
         || p.full_keys.buf.size() < kv_bytes
         || p.full_values.buf.size() < kv_bytes
     {
-        return Err(wrong("operand extent"));
+        return Err("operand extent");
     }
-    let i = |x: usize, w: &str| i32::try_from(x).map_err(|_| wrong(w));
+    let i = |x: usize, w: &'static str| i32::try_from(x).map_err(|_| w);
     Ok((
         i(p.rows, "rows")?,
         i(p.position_start, "position")?,
@@ -154,6 +150,26 @@ fn admit(
         i(p.capacity, "capacity")?,
         lds as u32,
     ))
+}
+
+/// [`admit_why`] as the launchers' error.
+#[allow(clippy::type_complexity)]
+fn admit(
+    gpu: &Gpu,
+    p: &IndexedAttentionAttentionBatch<'_>,
+    lds_of: fn(usize, usize) -> Option<usize>,
+) -> HipResult<(i32, i32, i32, i32, u32)> {
+    admit_why(gpu, p, lds_of).map_err(wrong)
+}
+
+/// Why [`attend_long_pair`] cannot take `p` (`None`: it can). Pure over the call's shape, extents and operand
+/// dtypes, so a router asks before it commits the layer to the pair arm. Recording and capture are not read
+/// here: the routed arm is taken only where the selector route (which declines them) took the call.
+pub fn qsa_long_pair_decline(
+    gpu: &Gpu,
+    p: &IndexedAttentionAttentionBatch<'_>,
+) -> Option<&'static str> {
+    admit_why(gpu, p, qsa_long_fa_pair_lds_bytes).err()
 }
 
 /// Standalone forced launch of the selected-set FP8 FlashAttention for `p` (module docs): `p.selected` holds the
