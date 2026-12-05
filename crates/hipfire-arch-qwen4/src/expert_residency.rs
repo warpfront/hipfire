@@ -5933,6 +5933,42 @@ mod tests {
         assert!(census.describe().contains("INT8 shared-expert shadows"));
     }
 
+    /// The Qwen4-35B-A3B shared expert (hidden 2048, intermediate 512, 40 layers) is charged by the
+    /// same census term its INT8 route builds against: the planes of each layer are
+    /// `16 * 1024` gate/up and `4 * 2048` down blocks of 136 B, taken on exact gfx1201 at the
+    /// route-rows threshold.
+    #[test]
+    fn shared_i8_shadows_are_charged_for_the_qwen4_35b_shared_expert() {
+        let layer = |i: usize, suffix: &str| format!("model.language_model.layers.{i}.{suffix}");
+        let mut weights = Vec::new();
+        for i in 0..40 {
+            weights.push(bf16(
+                &layer(i, "mlp.shared_expert.gate_proj.weight"),
+                &[512, 2048],
+            ));
+            weights.push(bf16(
+                &layer(i, "mlp.shared_expert.up_proj.weight"),
+                &[512, 2048],
+            ));
+            weights.push(bf16(
+                &layer(i, "mlp.shared_expert.down_proj.weight"),
+                &[2048, 512],
+            ));
+        }
+        let per_layer = (16 * 1024 + 4 * 2048) * 136u64;
+        assert_eq!(
+            rdna_compute::shared_i8::shared_i8_shadow_layer_bytes(512, 2048, 2048),
+            Some(per_layer)
+        );
+        assert_eq!(shared_i8_shadow_layers(&weights, 40).unwrap().len(), 40);
+        assert_eq!(
+            shared_i8_charge(true, 2048, &weights, 40).unwrap(),
+            40 * per_layer
+        );
+        assert_eq!(shared_i8_charge(false, 2048, &weights, 40).unwrap(), 0);
+        assert_eq!(shared_i8_charge(true, 511, &weights, 40).unwrap(), 0);
+    }
+
     /// The 48-layer target's F16-shadowed owners (BF16, rank 2): the final
     /// and every layer's two hyper-connection down mixes (97), each router
     /// and shared gate/up/down (48 + 144), and the PLE layer's key/value.

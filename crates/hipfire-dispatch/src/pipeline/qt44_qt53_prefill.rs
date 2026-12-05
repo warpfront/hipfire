@@ -865,7 +865,7 @@ fn shared_down_input(
 
 /// The shared expert's weights as the INT8 route reads them
 /// ([`Gpu::qwen4_shared_i8_applies`]).
-fn shared_i8_weights<'a>(shared: &MoeSharedPrefill<'a>) -> SharedI8Weights<'a> {
+pub(super) fn shared_i8_weights<'a>(shared: &MoeSharedPrefill<'a>) -> SharedI8Weights<'a> {
     let w = &shared.weights;
     SharedI8Weights {
         gate: w.gate.buf,

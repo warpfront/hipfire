@@ -4233,6 +4233,35 @@ pub(super) fn natural_f16_shared_x(
         })
 }
 
+/// Whether the Qwen4-35B-A3B natural shared expert of this prefill call runs the INT8 route
+/// ([`Gpu::qwen4_shared_i8_applies`]: exact gfx1201, eager, BF16 weights with 16-byte aligned bases,
+/// `hidden % 256`, `intermediate % 128`, at least `QWEN4_F16_WMMA_MIN_TOKENS` route rows) that the
+/// sealed Flash-Next route already runs: the F16 WMMA route's gate and up (and its activation and
+/// down) become the INT8 gate/up GEMM with the SwiGLU epilogue (BF16 hidden in `gate_out`'s
+/// bytes), the FWHT-128 + A8 quantization of that hidden into `rotated`'s bytes (with the
+/// selector's sigmoid in place) and the INT8 down GEMM into the same F32 rows the F16 down
+/// produced. Numeric, KLD-gated: int8 weights and activations with per-128 scales, not bytewise the
+/// F16 route. The selector still reads the router's F16 conversion
+/// ([`natural_f16_shared_x`], whose Qwen4-35B-A3B geometry is this route's geometry). A BF16 down
+/// of the shared intermediate's width into the call's residual width, and no collector that reads
+/// the F32 shared intermediate the INT8 route never materializes. Pure over the call and device,
+/// so the gate/up, activation and down stages agree.
+pub(super) fn natural_shared_i8(gpu: &Gpu, p: &crate::families::moe::MoePrefillParams<'_>) -> bool {
+    natural_f16_shared_x(gpu, p)
+        && !shared_down_collectors_active(gpu)
+        && p.prelude.shared.as_ref().is_some_and(|shared| {
+            let w = &shared.weights;
+            w.down.dtype == DType::BF16
+                && w.down.k == shared.intermediate
+                && w.down.m == p.down_m
+                && w.down.awq_scale.is_none()
+                && gpu.qwen4_shared_i8_applies(
+                    &qt44_qt53_prefill::shared_i8_weights(shared),
+                    p.batch_size,
+                )
+        })
+}
+
 /// The Qwen4-35B-A3B row-folded MoE tail ([`moe_program::MoeStepState`]'s `a3b_row_fold_applies`): the
 /// natural-basis BF16 shared down projection into F32 rows (as [`prefill_shared_down_stage`]'s
 /// natural arm leaves them), then one row kernel per token that combines the admitted IU4 grouped
@@ -4270,7 +4299,17 @@ fn prefill_shared_down_row_fold_k8(
     // F16 input also uses (dead once the GEMM ran): size it first so nothing reallocates under
     // the GEMM.
     let x16 = hip!(gpu.qwen4_f16_x_scratch(hc.rows * 4 * hc.hidden))?;
-    qt44_qt53_prefill::batch_projection(gpu, down, shared.rotated, &rows, p.batch_size)?;
+    if natural_shared_i8(gpu, p) {
+        // The INT8 route's A8 blocks (in `rotated`'s bytes) into the same F32 rows.
+        hip!(gpu.qwen4_shared_i8_down(
+            &qt44_qt53_prefill::shared_i8_weights(shared),
+            shared.rotated,
+            &rows,
+            p.batch_size,
+        ))?;
+    } else {
+        qt44_qt53_prefill::batch_projection(gpu, down, shared.rotated, &rows, p.batch_size)?;
+    }
     hip!(
         gpu.hc_row_fold_moe_k8_gfx1201(&rdna_compute::hc_row_fold::HcRowFoldMoeK8Gfx1201 {
             grouped_down: &y,
@@ -4432,6 +4471,36 @@ pub(super) fn prefill_shared_gate_up_stage(
             // gate/up WMMA GEMMs read one F16 conversion of `x_norm_batch`: the router stage's, when
             // it left it in `x16`, else the one this launch converts. Bytes of three separate
             // projections (each of which converted the same activation again).
+            if natural_shared_i8(gpu, p) {
+                // INT8 shared expert (the sealed Flash-Next route's, now on the 35B geometry): the
+                // selector alone on the F16 group (off the router's conversion), then the INT8 gate/up
+                // GEMM, whose A8 producer quantizes the F32 `x_norm_batch` itself and whose SwiGLU
+                // epilogue leaves the BF16 hidden in `gate_out`'s bytes.
+                let selector = &shared.weights.selector;
+                let launched = gpu
+                    .gemm_bf16_xf32_f16_wmma_qwen4_groups_x16(
+                        &[&[(selector.buf, shared.scalar, selector.m)]],
+                        p.x_norm_batch,
+                        x16,
+                        selector.k,
+                        n,
+                    )
+                    .map_err(|e| DispatchError::Hip(e.to_string()))?;
+                if !launched {
+                    return Err(DispatchError::Hip(
+                        "natural shared selector F16 WMMA route admitted but the GPU declined"
+                            .into(),
+                    ));
+                }
+                return gpu
+                    .qwen4_shared_i8_gate_up(
+                        &qt44_qt53_prefill::shared_i8_weights(shared),
+                        p.x_norm_batch,
+                        shared.gate_out,
+                        n,
+                    )
+                    .map_err(|e| DispatchError::Hip(e.to_string()));
+            }
             let (selector, gate, up) = (
                 &shared.weights.selector,
                 &shared.weights.gate,
@@ -4950,6 +5019,19 @@ fn prefill_shared_activation_stage(
         })?;
     let down = &shared.weights.down;
     if natural_shared_prefill(p) {
+        if natural_shared_i8(gpu, p) {
+            // The INT8 gate/up GEMM left the BF16 SwiGLU hidden in `gate_out`: FWHT-128 + A8
+            // blocks into `rotated`'s bytes, the selector's round trip and sigmoid in place.
+            gpu.qwen4_shared_i8_hidden(
+                &qt44_qt53_prefill::shared_i8_weights(shared),
+                shared.gate_out,
+                shared.rotated,
+                shared.scalar,
+                p.batch_size,
+            )
+            .map_err(|e| DispatchError::Hip(e.to_string()))?;
+            return Ok(None);
+        }
         // BF16 recipe: SwiGLU of the rounded gate/up in the natural basis (no rotation for a
         // BF16 or Q8_0 down) with the selector's round trip and sigmoid in the same launch.
         let live = p.batch_size * shared.intermediate;
@@ -5037,7 +5119,18 @@ fn prefill_shared_down_stage(
         // stage left in `rotated`: the projection into F32 rows, then the source BF16 scaled
         // add (it rounds the residual, the rows and the selector it reads).
         let out = down_tmp();
-        qt44_qt53_prefill::batch_projection(gpu, down, shared.rotated, &out, p.batch_size)?;
+        if natural_shared_i8(gpu, p) {
+            // The A8 blocks of the hidden the activation stage left in `rotated`'s bytes.
+            gpu.qwen4_shared_i8_down(
+                &qt44_qt53_prefill::shared_i8_weights(shared),
+                shared.rotated,
+                &out,
+                p.batch_size,
+            )
+            .map_err(|e| DispatchError::Hip(e.to_string()))?;
+        } else {
+            qt44_qt53_prefill::batch_projection(gpu, down, shared.rotated, &out, p.batch_size)?;
+        }
         return bf16_scaled_add_batched(
             gpu,
             &Bf16ScaledAddBatched {
