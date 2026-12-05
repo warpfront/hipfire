@@ -4839,12 +4839,18 @@ pub const SITES: &[Site] = &[
     },
     Site {
         file: "rdna-compute/src/tensor_ops.rs",
-        function: "hyper_read_up_wmma_launch",
+        function: "hyper_read_up_wmma_launch_x16",
         occurrences: 2,
         decisions: &[
             "qwen4-flash-next-gfx1201-eager-fusions",
             "qwen4-flash-next-gfx1151-eager-fusions",
         ],
+    },
+    Site {
+        file: "rdna-compute/src/tensor_ops.rs",
+        function: "hyper_read_up_wmma_x16_applies",
+        occurrences: 2,
+        decisions: &["qwen4-flash-next-gfx1201-eager-fusions"],
     },
     Site {
         file: "rdna-compute/src/shared_i8.rs",
