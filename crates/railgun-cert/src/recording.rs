@@ -1482,9 +1482,9 @@ pub const DECISIONS: &[Decision] = &[
     Decision {
         id: "qwen4-f16-wmma-prefill",
         predicates: &[IsRecording, CaptureMode],
-        condition: "QWEN4_F16_WMMA routes at rows >= QWEN4_F16_WMMA_MIN_TOKENS and `!is_recording() && !capture_mode`: qwen4_f16_wmma_applies, qwen4_bf16_streams (gemm.rs:27873-27902), gated_delta_chunk_route (tensor_ops.rs:559), qsa_dense_wmma_applies (tensor_ops.rs:3685), qsa_gathered_wmma_applies (tensor_ops.rs:3858, on unless HIPFIRE_QWEN4_QSA_WMMA_GATHER=0); gfx1201 fn_gdn_dense::applies (fn_gdn_dense.rs:46, rows >= 64)",
+        condition: "QWEN4_F16_WMMA routes at rows >= QWEN4_F16_WMMA_MIN_TOKENS and `!is_recording() && !capture_mode`: qwen4_f16_wmma_applies, qwen4_bf16_streams (gemm.rs:27873-27902), gated_delta_chunk_route (tensor_ops.rs:559), qsa_dense_wmma_applies (tensor_ops.rs:3685), qsa_gathered_wmma_applies (tensor_ops.rs:3858, on unless HIPFIRE_QWEN4_QSA_WMMA_GATHER=0); gfx1201 fn_gdn_dense::applies (fn_gdn_dense.rs:46, rows >= 64); gfx1201 qsa_dense_fa_admits (qsa_dense_fa.rs, route rows >= QSA_DENSE_FA_MIN_ROWS, every row's context inside the selection budget; shape_of folds recording/capture into `recording`)",
         effect: KernelSelection,
-        switches: "eager: F16 WMMA BF16 GEMM / chunked GDN / dense C64 GDN chunk scan (gfx1201) / dense or gathered QSA WMMA; recorded: incumbent qwen4 kernels",
+        switches: "eager: F16 WMMA BF16 GEMM / chunked GDN / dense C64 GDN chunk scan (gfx1201) / dense or gathered QSA WMMA / dense fp8 FA2 QSA prefill (gfx1201); recorded: incumbent qwen4 kernels",
         kernels: &[],
         verdict: NotEquivalent,
         evidence: "different kernels, no byte oracle. Prefill-only (row threshold), and no railgun default program is a qwen4 program",
@@ -4524,6 +4524,12 @@ pub const SITES: &[Site] = &[
     Site {
         file: "rdna-compute/src/tensor_ops.rs",
         function: "qsa_dense_wmma_applies",
+        occurrences: 2,
+        decisions: &["qwen4-f16-wmma-prefill"],
+    },
+    Site {
+        file: "rdna-compute/src/qsa_dense_fa.rs",
+        function: "shape_of",
         occurrences: 2,
         decisions: &["qwen4-f16-wmma-prefill"],
     },
