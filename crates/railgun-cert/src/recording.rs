@@ -1633,6 +1633,22 @@ pub const DECISIONS: &[Decision] = &[
         reaches: &[],
     },
     Decision {
+        id: "qwen4-moe-wmma-chain-eager-only",
+        predicates: &[IsRecording, CaptureMode],
+        condition: "the 35B grouped k8 prefill F16 WMMA SwiGLU-epilogue chain on exact gfx1151 is taken only eagerly: hipfire-dispatch moe_program.rs wmma_chain_admits excludes the call shape's redline_recording, and rdna-compute moe.rs Gpu::qwen4_moe_wmma_chain_35b_applies requires `!replay.is_recording()` and `!graphs.capture_mode`",
+        effect: KernelSelection,
+        switches: "eager: gemm_mq4g256v2_moe_grouped_wmma_k2_silu_bf16out_x4 + moe_unscatter_rotate128_f16 + gemm_mq4g128v2_moe_grouped_wmma_gfx1151_x8_bf16out + moe_down_combine_grouped_bf16in_pm_gfx1151; recorded/captured: the F32 grouped-row chain",
+        kernels: &[
+            "gemm_mq4g256v2_moe_grouped_wmma_k2_silu_bf16out_x4",
+            "moe_unscatter_rotate128_f16",
+            "gemm_mq4g128v2_moe_grouped_wmma_gfx1151_x8_bf16out",
+            "moe_down_combine_grouped_bf16in_pm_gfx1151",
+        ],
+        verdict: NotEquivalent,
+        evidence: "the chain rounds gate/up, the SwiGLU rows and the down rows to BF16 where the F32 chain keeps F32 until the combine, so its output differs from the F32 chain's (BF16-reference KLD gated); gfx1151 prefill chunks of at least 512 tokens only, which is never Redline-recorded or graph-captured, so no recorded program reaches the chain; the excluded branch is the unchanged F32 chain",
+        reaches: &[],
+    },
+    Decision {
         id: "prefill-act-tier-eager-only",
         predicates: &[IsRecording, CaptureMode],
         condition: "quantized-activation prefill tiers (A4/A8/FP8), taken only eagerly: hipfire-dispatch q8_prefill.rs prefill_quant_admitted admits a caller's tier only when rows >= 64, `!gpu.graphs.capture_mode` and `!gpu.replay.is_recording()`; it gates the grouped routed-expert sites (moe_program.rs grouped_moe_site_tiers, plus load-verified symmetric qt44 experts and the grouped IU4 shape), the shared/dense gated FFN (gated_ffn_from_basis) and the tiered Q8_0 GEMM (q8_0_prefill_gemm); the arch half is per call site (grouped_sym_tier_admits: grouped W4A8 on gfx1201/gfx1100/gfx1151, W4A4/FP8 on gfx1201; q8_0_weight_admits / q8_0_prefill_runs: W8A8 on gfx1201 and, for K % 128 == 0, gfx1100 and gfx1151 (i8-MMQ), FP8 on exact gfx1201); otherwise every site runs its F16 route",
@@ -3074,6 +3090,18 @@ pub const SITES: &[Site] = &[
         function: "prefill_quant_admitted",
         occurrences: 2,
         decisions: &["prefill-act-tier-eager-only"],
+    },
+    Site {
+        file: "hipfire-dispatch/src/pipeline/moe_program.rs",
+        function: "wmma_chain_admits",
+        occurrences: 1,
+        decisions: &["qwen4-moe-wmma-chain-eager-only"],
+    },
+    Site {
+        file: "rdna-compute/src/moe.rs",
+        function: "qwen4_moe_wmma_chain_35b_applies",
+        occurrences: 2,
+        decisions: &["qwen4-moe-wmma-chain-eager-only"],
     },
     Site {
         file: "hipfire-dispatch/src/pipeline/moe_program.rs",
