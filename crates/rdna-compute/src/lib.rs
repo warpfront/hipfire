@@ -67,6 +67,7 @@ mod gemma4_ext;
 mod gemma4_ops;
 pub mod gemv;
 pub mod gemv_mq8_rows;
+pub mod gemv_q8g;
 mod gemv_q8x;
 pub mod ggml_convert;
 pub mod ggml_mmvq;

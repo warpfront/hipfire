@@ -9254,7 +9254,12 @@ mod moe_35b_manifest_tests {
         }
         assert_eq!(forward, 490_209_280);
         assert_eq!(
-            decode_q8_copy_bytes_at(&manifest.weights, config.num_hidden_layers, None),
+            decode_q8_copy_bytes_at(
+                &manifest.weights,
+                config.num_hidden_layers,
+                None,
+                crate::gpu_forward::DECODE_Q8_PER_LAYER
+            ),
             Ok(forward)
         );
     }

@@ -7884,6 +7884,11 @@ pub const QWEN4_DECODE_HEAD_FUSE_SRC: &str =
 /// outputs). Standalone source.
 pub const QWEN4_GEMV_BF16_XF32_OTILE_SRC: &str =
     include_str!("../../../kernels/src/qwen4_gemv_bf16_xf32_otile.hip");
+/// Module `qwen4_gemv_q8g` (exact gfx1201): the Q8G256 decode-copy GEMVs of the Qwen4-35B-A3B
+/// HC mixers (K-split HC down with the HC activation epilogue, plain rows GEMV) for one to eight
+/// activation rows, and the BF16 -> Q8G256 requantizer. Every output row is bitwise the R = 1
+/// launch's on that activation row. Standalone source.
+pub const QWEN4_GEMV_Q8G_SRC: &str = include_str!("../../../kernels/src/qwen4_gemv_q8g.hip");
 /// Module `qwen4_gemv_bf16_xf32_lane_allrows` (on for exact gfx1201 and gfx942 only):
 /// `gemv_bf16_xf32_k4_rows_lane_t8`, the HC k4 rows GEMV of 9..=64
 /// rows (the lane step's all-rows HC read down / write gates) in ONE launch, grid

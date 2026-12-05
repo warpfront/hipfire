@@ -100,6 +100,7 @@ fn projection_weight_dtype(dtype: DType) -> bool {
         dtype,
         DType::BF16
             | DType::Q8_0
+            | DType::Q8G256
             | DType::MQ4G256V2
             | DType::MQ4G128V2
             | DType::MQ6G256V2
@@ -1154,9 +1155,9 @@ fn rotate_input(
     rotation: Option<&GpuTensor>,
 ) -> Result<Option<GpuTensor>, DispatchError> {
     let basis = match weight.dtype {
-        // BF16 and Q8F16 read the natural activation: neither carries an FWHT
-        // basis, so no rotation is owed and the scratch stays untouched.
-        DType::BF16 | DType::Q8_0 => return Ok(None),
+        // BF16, Q8F16 and the Q8G256 decode copies read the natural activation: none carries an
+        // FWHT basis, so no rotation is owed and the scratch stays untouched.
+        DType::BF16 | DType::Q8_0 | DType::Q8G256 => return Ok(None),
         dtype => rotation_basis(dtype).ok_or(DispatchError::UnsupportedVariant {
             family: "layer-operations",
             variant: "unprojectable-payload",
@@ -1218,6 +1219,22 @@ fn project_rotated(
             })?;
         }
         return Ok(());
+    }
+    // The Q8G256 decode copy (the Qwen4-35B-A3B HC mixers on gfx1201): one launch for the
+    // `1..=few_row_limit` route rows of a decode or verify forward (groups of eight past eight),
+    // each output row bitwise the rows == 1 launch on that activation row.
+    if weight.dtype == DType::Q8G256 {
+        if !(1..=gpu.few_row_limit()).contains(&route)
+            || !Gpu::gemv_q8g_rows_admits(weight.m, weight.k, rows)
+        {
+            return Err(DispatchError::UnsupportedVariant {
+                family: "layer-operations",
+                variant: "q8g256-projection-shape",
+                arch: "",
+                quant: "Q8G256",
+            });
+        }
+        return hip(gpu.gemv_q8g_rows(weight.buf, x, output, weight.m, weight.k, rows));
     }
     // Few-row Q8F16 (2..=`few_row_limit` route rows) where the multi-row hipcc kernels exist
     // (gfx1100 / gfx1201, and gfx1151 at K > 1536 with its `gemv_q8_0_rows` tile):
@@ -1683,6 +1700,7 @@ fn hc_decode_partitions(dtype: DType, k: usize, route: usize, limit: usize) -> O
     match dtype {
         DType::BF16 if k.is_multiple_of(32) => Some(4),
         DType::Q8_0 if k.is_multiple_of(256) => Some(8),
+        DType::Q8G256 if k.is_multiple_of(256) => Some(4),
         _ => None,
     }
 }
@@ -2247,10 +2265,28 @@ fn execute_hyper_read_core(
         // row-tile twins past eight rows whole: they admit only full shapes).
         let launch = |gpu: &mut Gpu, projections: &[(&WeightRef<'_>, &GpuTensor)]| {
             let (down, low) = projections[0];
-            hip(if down.dtype == DType::Q8_0 {
-                gpu.gemv_q8_0_k8_rows(down.buf, &normalized, low, down.m, down.k, act, op.rows)
-            } else {
-                gpu.gemv_bf16_xf32_k4_rows(down.buf, &normalized, low, down.m, down.k, act, op.rows)
+            hip(match down.dtype {
+                DType::Q8_0 => {
+                    gpu.gemv_q8_0_k8_rows(down.buf, &normalized, low, down.m, down.k, act, op.rows)
+                }
+                DType::Q8G256 => gpu.gemv_q8g_hc_down_rows(
+                    down.buf,
+                    &normalized,
+                    low,
+                    down.m,
+                    down.k,
+                    act,
+                    op.rows,
+                ),
+                _ => gpu.gemv_bf16_xf32_k4_rows(
+                    down.buf,
+                    &normalized,
+                    low,
+                    down.m,
+                    down.k,
+                    act,
+                    op.rows,
+                ),
             })
         };
         if gpu.lane_wmma_applies(op.rows)

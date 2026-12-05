@@ -1790,9 +1790,11 @@ pub(crate) const DECODE_Q8_LAYER_SUFFIXES: [&str; crate::gpu_forward::DECODE_Q8_
     "mlp.shared_expert.down_proj.weight",
 ];
 
-/// Device bytes of one Q8_0 decode copy of an `[m, k]` BF16 matrix: what
-/// `Gpu::quantize_bf16_q8_0` allocates (`m * k / 32 * 34` Q8_0 elements, one byte each).
-/// `None` for a shape it refuses (`k % 32 != 0`) or an overflow.
+/// Device bytes of one decode copy of an `[m, k]` BF16 matrix: what
+/// `Gpu::quantize_bf16_q8_0` allocates (`m * k / 32 * 34` Q8_0 elements, one byte each) and,
+/// for `k % 256 == 0`, what `Gpu::quantize_bf16_q8g256` allocates (`k / 256` records of 272
+/// bytes per row: the same count). `None` for a shape it refuses (`k % 32 != 0`) or an
+/// overflow.
 pub(crate) fn decode_q8_copy_bytes(m: usize, k: usize) -> Option<u64> {
     if k % 32 != 0 {
         return None;
@@ -1803,9 +1805,10 @@ pub(crate) fn decode_q8_copy_bytes(m: usize, k: usize) -> Option<u64> {
         .and_then(|bytes| u64::try_from(bytes).ok())
 }
 
-/// Device bytes of the Q8_0 decode copies a forward over `weights` builds for trunk layers
-/// `0..num_layers`: [`decode_q8_copy_bytes`] summed over the seven sources of every layer.
-/// All or nothing, as the build is: 0 unless every layer owns all seven resident, non-tied,
+/// Device bytes of the decode copies a forward over `weights` builds for trunk layers
+/// `0..num_layers`: [`decode_q8_copy_bytes`] summed over the first `slots` sources of every
+/// layer ([`crate::gpu_forward::DecodeCopyKind::slots`]: seven, or the four HC mixers).
+/// All or nothing, as the build is: 0 unless every layer owns all `slots` resident, non-tied,
 /// rank-2 BF16 sources and every `k % 32 == 0`. `local_width` narrows the shared expert's
 /// intermediate (gate / up rows, down columns) to the widest slice a trunk-shard rank keeps
 /// ([`shared_i8_shadow_layers_at`]); `None` is the manifest's own width.
@@ -1813,11 +1816,12 @@ pub fn decode_q8_copy_bytes_at(
     weights: &[WeightEntry],
     num_layers: usize,
     local_width: Option<usize>,
+    slots: usize,
 ) -> Result<u64, String> {
     use rdna_compute::DType;
     let mut total = 0u64;
     for layer in 0..num_layers {
-        for (slot, suffix) in DECODE_Q8_LAYER_SUFFIXES.iter().enumerate() {
+        for (slot, suffix) in DECODE_Q8_LAYER_SUFFIXES.iter().enumerate().take(slots) {
             let name = format!("model.language_model.layers.{layer}.{suffix}");
             let Some(entry) = weights.iter().find(|entry| {
                 entry.name == name
@@ -1847,11 +1851,11 @@ pub fn decode_q8_copy_bytes_at(
     Ok(total)
 }
 
-/// The census charge of the Q8_0 decode copies the forward builds after expert placement:
-/// [`decode_q8_copy_bytes_at`] where [`crate::gpu_forward::qwen4_decode_q8_copies`] holds (the
-/// forward's own rule, over a whole single-scope model, which is what a census describes) for
-/// the Qwen4-35B-A3B profile; 0 otherwise. Flash-Next's gfx1151 copies are the existing
-/// recipe and stay as they were: not charged here.
+/// The census charge of the decode copies the forward builds after expert placement:
+/// [`decode_q8_copy_bytes_at`] over the slots of the kind [`crate::gpu_forward::qwen4_decode_q8_copies`]
+/// returns (the forward's own rule, over a whole single-scope model, which is what a census
+/// describes) for the Qwen4-35B-A3B profile; 0 otherwise. Flash-Next's gfx1151 copies are the
+/// existing recipe and stay as they were: not charged here.
 pub fn decode_q8_charge_at(
     profile: &crate::config::Qwen4Profile,
     caps: &rdna_compute::arch_caps::ArchCaps,
@@ -1859,10 +1863,11 @@ pub fn decode_q8_charge_at(
     num_layers: usize,
     local_width: Option<usize>,
 ) -> Result<u64, String> {
-    if profile.is_moe_35b() && crate::gpu_forward::qwen4_decode_q8_copies(profile, caps, true) {
-        decode_q8_copy_bytes_at(weights, num_layers, local_width)
-    } else {
-        Ok(0)
+    match crate::gpu_forward::qwen4_decode_q8_copies(profile, caps, true) {
+        Some(kind) if profile.is_moe_35b() => {
+            decode_q8_copy_bytes_at(weights, num_layers, local_width, kind.slots())
+        }
+        _ => Ok(0),
     }
 }
 
@@ -7640,16 +7645,16 @@ mod tests {
         assert!(!qwen4_f16_wmma_applies_for(&caps, true, 512, 640, false));
     }
 
-    /// The Q8_0 decode copies of the Qwen4-35B-A3B (40 layers x [2 HC down + 2 HC up +
-    /// shared gate / up / down]) are charged exactly where the forward builds them
-    /// (`qwen4_decode_q8_copies`: gfx1151, a whole single-scope model) and nowhere else:
-    /// not on gfx1201 or gfx1100, not for Flash-Next, not for a band. The expectation is
-    /// written from the checkpoint's geometry (hidden 2048, HC wide 4 x 2048, lowrank 256,
-    /// shared intermediate 512), never from the function under test.
+    /// The decode copies of the Qwen4-35B-A3B (40 layers) are charged exactly where the forward
+    /// builds them (`qwen4_decode_q8_copies`, a whole single-scope model) and nowhere else: on
+    /// gfx1151 all seven per layer (2 HC down + 2 HC up + shared gate / up / down) as Q8_0, on
+    /// gfx1201 the four HC mixers as Q8G256; not on gfx1100, not for Flash-Next off gfx1151, not
+    /// for a band. The expectation is written from the checkpoint's geometry (hidden 2048, HC
+    /// wide 4 x 2048, lowrank 256, shared intermediate 512), never from the function under test.
     #[test]
     fn decode_q8_census_charges_the_35b_where_the_forward_builds_the_copies() {
         use crate::config::Qwen4Profile;
-        use crate::gpu_forward::qwen4_decode_q8_copies;
+        use crate::gpu_forward::{qwen4_decode_q8_copies, DecodeCopyKind};
         use rdna_compute::arch_caps::ArchCaps;
         use rdna_compute::feature_flags::FeatureFlags;
         let config = Qwen4Config::from_nested_json(include_str!(
@@ -7660,40 +7665,47 @@ mod tests {
         let manifest = crate::weights::Qwen4Manifest::build(&config).unwrap();
         let layers = config.num_hidden_layers;
         assert_eq!(layers, 40);
-        // Q8_0: 34 bytes per 32 weights.
+        // Q8_0: 34 bytes per 32 weights; Q8G256: 272 bytes per 256 (the same count).
         let q8 = |m: u64, k: u64| m * k / 32 * 34;
-        let per_layer = 4 * q8(256, 8192) + 3 * q8(512, 2048);
-        assert_eq!(per_layer, 12_255_232);
-        let expected = layers as u64 * per_layer;
-        assert_eq!(expected, 490_209_280);
+        let hc_per_layer = 4 * q8(256, 8192);
+        assert_eq!(hc_per_layer, 8_912_896);
+        let full_per_layer = hc_per_layer + 3 * q8(512, 2048);
+        assert_eq!(full_per_layer, 12_255_232);
+        let full = layers as u64 * full_per_layer;
+        assert_eq!(full, 490_209_280);
+        let hc = layers as u64 * hc_per_layer;
+        assert_eq!(hc, 356_515_840);
         let caps =
             |arch: &str| ArchCaps::new(arch, std::sync::Arc::new(FeatureFlags::for_test(arch)));
         let charge = |profile: &Qwen4Profile, arch: &str| {
             decode_q8_charge_at(profile, &caps(arch), &manifest.weights, layers, None).unwrap()
         };
-        for arch in ["gfx1151"] {
-            assert_eq!(charge(&Qwen4Profile::Moe35bA3b, arch), expected, "{arch}");
-            assert!(qwen4_decode_q8_copies(
-                &Qwen4Profile::Moe35bA3b,
-                &caps(arch),
-                true
-            ));
-            // A pipeline-parallel band builds none, so the rule is false for it.
-            assert!(!qwen4_decode_q8_copies(
-                &Qwen4Profile::Moe35bA3b,
-                &caps(arch),
-                false
-            ));
-        }
-        for arch in [
-            "gfx1201", "gfx1100", "gfx1101", "gfx1200", "gfx942", "gfx1030",
+        for (arch, kind, expected) in [
+            ("gfx1151", DecodeCopyKind::Q8Full, full),
+            ("gfx1201", DecodeCopyKind::Q8gHc, hc),
         ] {
+            assert_eq!(charge(&Qwen4Profile::Moe35bA3b, arch), expected, "{arch}");
+            assert_eq!(
+                qwen4_decode_q8_copies(&Qwen4Profile::Moe35bA3b, &caps(arch), true),
+                Some(kind),
+                "{arch}"
+            );
+            // A pipeline-parallel band builds none, so the rule is empty for it.
+            assert_eq!(
+                qwen4_decode_q8_copies(&Qwen4Profile::Moe35bA3b, &caps(arch), false),
+                None,
+                "{arch}"
+            );
+        }
+        assert_eq!(DecodeCopyKind::Q8Full.slots(), 7);
+        assert_eq!(DecodeCopyKind::Q8gHc.slots(), 4);
+        for arch in ["gfx1100", "gfx1101", "gfx1200", "gfx942", "gfx1030"] {
             assert_eq!(charge(&Qwen4Profile::Moe35bA3b, arch), 0, "{arch}");
-            assert!(!qwen4_decode_q8_copies(
-                &Qwen4Profile::Moe35bA3b,
-                &caps(arch),
-                true
-            ));
+            assert_eq!(
+                qwen4_decode_q8_copies(&Qwen4Profile::Moe35bA3b, &caps(arch), true),
+                None,
+                "{arch}"
+            );
         }
         // Flash-Next keeps its own recipe (gfx1151 only) and is never charged here.
         for arch in ["gfx1201", "gfx1100", "gfx1151"] {
@@ -7705,7 +7717,7 @@ mod tests {
                 assert_eq!(charge(&profile, arch), 0, "{arch} {}", profile.id());
                 assert_eq!(
                     qwen4_decode_q8_copies(&profile, &caps(arch), true),
-                    arch == "gfx1151",
+                    (arch == "gfx1151").then_some(DecodeCopyKind::Q8Full),
                     "{arch} {}",
                     profile.id()
                 );
@@ -7730,6 +7742,18 @@ mod tests {
             ),
             Ok(0)
         );
+        // The gfx1201 HC-only census never reads the shared expert: the same drift charges the
+        // four HC mixers all the same.
+        assert_eq!(
+            decode_q8_charge_at(
+                &Qwen4Profile::Moe35bA3b,
+                &caps("gfx1201"),
+                &dtype_drift,
+                layers,
+                None
+            ),
+            Ok(hc)
+        );
         // An EP trunk-shard rank's shared slice (384 of 512) narrows only the shared
         // projections: gate / up rows and down columns.
         assert_eq!(
@@ -7742,9 +7766,11 @@ mod tests {
             ),
             Ok(layers as u64 * (4 * q8(256, 8192) + 2 * q8(384, 2048) + q8(2048, 384)))
         );
-        // The allocation the census mirrors is `Gpu::quantize_bf16_q8_0`'s.
+        // The allocations the census mirrors are `Gpu::quantize_bf16_q8_0`'s and
+        // `Gpu::quantize_bf16_q8g256`'s.
         assert!(include_str!("../../rdna-compute/src/gemv.rs")
             .contains("self.alloc_tensor(&[m * k / 32 * 34], DType::Q8_0)?;"));
+        assert!(include_str!("../../rdna-compute/src/gemv_q8g.rs").contains("q8g256_bytes(m, k)"));
     }
 
     /// The shadows are physical owners DUPLICATING the original BF16 weights:

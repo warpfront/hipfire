@@ -788,6 +788,7 @@ mod residual_coverage_tests {
             FP8E4M3B128,
             FP8E4M3PT,
             HC8E4M3Row,
+            Q8G256,
             Raw,
             MQ3I4G128R256,
             MQ3I4G128R128,

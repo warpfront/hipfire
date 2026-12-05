@@ -1,0 +1,249 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright (c) 2026 Kaden Schutt
+// hipfire — see LICENSE and NOTICE in the project root.
+//
+// Q8G256 decode-copy GEMVs (module `qwen4_gemv_q8g`, exact gfx1201): the Qwen4-35B-A3B
+// hyper-connection mixers read at decode and in the few-row (<= 8 rows) verify.
+//
+// Q8G256 holds the same values the Q8_0 decode copy holds (per 32 elements: f16 scale
+// amax / 127, int8 round-to-nearest) regrouped for wide loads. A row is K / 256 records of
+// 272 bytes: 256 offset-binary codes (u = q + 128, q in [-127, 127]) followed by the eight f16
+// scales of the record's 32-element blocks. Every record starts on a 16-byte boundary, so a
+// wave reads one record with a single 8-byte load per lane (lane l owns elements [8l, 8l + 8),
+// all in block l / 4) plus one 2-byte scale load, where the 34-byte Q8_0 block made every lane
+// issue one byte load and one scale load per 32 elements (the Q8_0 kernels are bound by load
+// instructions, not by bytes).
+//
+// Per-(row, output) arithmetic, identical for every row count R (row r of an R-row launch is
+// bitwise the R = 1 launch on x row r, which is the decode kernel):
+//   w_j  = fma(d, (float)u_j, -128 d)      exact: d * (u_j - 128), |u_j - 128| <= 127
+//   chains a0..a3: a_{j & 3} = fma(w_j, x_j, a_{j & 3}) over a lane's eight elements in
+//   element order, then over the record's in record order; acc = (a0 + a1) + (a2 + a3);
+//   wave tree `v += __shfl_down(v, o)`, o = 16, 8, 4, 2, 1.
+// The HC down additionally splits K over four waves (quarter fold (q0 + q1) + (q2 + q3)) and
+// applies the HC activation in its epilogue, as gemv_bf16_xf32_k4 does.
+
+#include <hip/hip_runtime.h>
+#include <hip/hip_bfloat16.h>
+
+#define Q8G_REC 272
+// Byte k of a dword as a float (selected into v_cvt_f32_ubyte<k>).
+#define Q8G_U8(v, k) ((float)(((v) >> (8 * (k))) & 0xffu))
+
+// One wave's slice of G records of NO weight rows against R activation rows (activation row
+// stride `x_stride`, `x` already offset to the slice). The partial sum stays per lane:
+// acc[o][r] = (a0 + a1) + (a2 + a3), before the wave tree.
+template <int R, int NO, int G>
+static __device__ __forceinline__ void q8g_dot(
+    const unsigned char* const (&w)[NO],
+    const float* __restrict__ x,
+    int x_stride,
+    int lane,
+    float (&acc)[NO][R]
+) {
+    uint2 q[G][NO];
+    float d[G][NO];
+#pragma unroll
+    for (int g = 0; g < G; ++g) {
+#pragma unroll
+        for (int o = 0; o < NO; ++o) {
+            const unsigned char* rec = w[o] + (size_t)g * Q8G_REC;
+            q[g][o] = *reinterpret_cast<const uint2*>(rec + 8 * lane);
+            d[g][o] = (float)*reinterpret_cast<const _Float16*>(rec + 256 + 2 * (lane >> 2));
+        }
+    }
+    float a0[NO][R], a1[NO][R], a2[NO][R], a3[NO][R];
+#pragma unroll
+    for (int o = 0; o < NO; ++o) {
+#pragma unroll
+        for (int r = 0; r < R; ++r) a0[o][r] = a1[o][r] = a2[o][r] = a3[o][r] = 0.0f;
+    }
+#pragma unroll
+    for (int g = 0; g < G; ++g) {
+        float4 xa[R], xb[R];
+#pragma unroll
+        for (int r = 0; r < R; ++r) {
+            xa[r] = *reinterpret_cast<const float4*>(x + (size_t)r * x_stride + g * 256 + 8 * lane);
+            xb[r] = *reinterpret_cast<const float4*>(x + (size_t)r * x_stride + g * 256 + 8 * lane + 4);
+        }
+#pragma unroll
+        for (int o = 0; o < NO; ++o) {
+            const float dd = d[g][o];
+            const float nd = -128.0f * dd;
+            float wf[8];
+            wf[0] = __builtin_fmaf(dd, Q8G_U8(q[g][o].x, 0), nd);
+            wf[1] = __builtin_fmaf(dd, Q8G_U8(q[g][o].x, 1), nd);
+            wf[2] = __builtin_fmaf(dd, Q8G_U8(q[g][o].x, 2), nd);
+            wf[3] = __builtin_fmaf(dd, Q8G_U8(q[g][o].x, 3), nd);
+            wf[4] = __builtin_fmaf(dd, Q8G_U8(q[g][o].y, 0), nd);
+            wf[5] = __builtin_fmaf(dd, Q8G_U8(q[g][o].y, 1), nd);
+            wf[6] = __builtin_fmaf(dd, Q8G_U8(q[g][o].y, 2), nd);
+            wf[7] = __builtin_fmaf(dd, Q8G_U8(q[g][o].y, 3), nd);
+#pragma unroll
+            for (int r = 0; r < R; ++r) {
+                a0[o][r] = __builtin_fmaf(wf[0], xa[r].x, a0[o][r]);
+                a1[o][r] = __builtin_fmaf(wf[1], xa[r].y, a1[o][r]);
+                a2[o][r] = __builtin_fmaf(wf[2], xa[r].z, a2[o][r]);
+                a3[o][r] = __builtin_fmaf(wf[3], xa[r].w, a3[o][r]);
+                a0[o][r] = __builtin_fmaf(wf[4], xb[r].x, a0[o][r]);
+                a1[o][r] = __builtin_fmaf(wf[5], xb[r].y, a1[o][r]);
+                a2[o][r] = __builtin_fmaf(wf[6], xb[r].z, a2[o][r]);
+                a3[o][r] = __builtin_fmaf(wf[7], xb[r].w, a3[o][r]);
+            }
+        }
+    }
+#pragma unroll
+    for (int o = 0; o < NO; ++o) {
+#pragma unroll
+        for (int r = 0; r < R; ++r) acc[o][r] = (a0[o][r] + a1[o][r]) + (a2[o][r] + a3[o][r]);
+    }
+}
+
+// Plain rows GEMV: NO consecutive weight rows per wave, WPB waves per workgroup, the whole row
+// (G records, K = 256 G) per wave. y row r at y + r * M.
+template <int R, int NO, int G, int WPB>
+static __device__ __forceinline__ void q8g_rows_body(
+    const unsigned char* __restrict__ W,
+    const float* __restrict__ x,
+    float* __restrict__ y,
+    int M
+) {
+    const int tile = blockIdx.x * WPB + (threadIdx.x >> 5);
+    const int lane = threadIdx.x & 31;
+    const int row0 = tile * NO;
+    if (row0 >= M) return;
+    const unsigned char* w[NO];
+#pragma unroll
+    for (int o = 0; o < NO; ++o) {
+        const int row = row0 + o < M ? row0 + o : M - 1;
+        w[o] = W + (size_t)row * G * Q8G_REC;
+    }
+    float s[NO][R];
+    q8g_dot<R, NO, G>(w, x, G * 256, lane, s);
+#pragma unroll
+    for (int o = 0; o < NO; ++o) {
+#pragma unroll
+        for (int r = 0; r < R; ++r) {
+            float v = s[o][r];
+            for (int offset = 16; offset > 0; offset >>= 1) v += __shfl_down(v, offset);
+            if (lane == 0 && row0 + o < M) y[(size_t)r * M + row0 + o] = v;
+        }
+    }
+}
+
+// K-split rows GEMV with the HC activation epilogue (the HC read down): four waves split each
+// row's K = 1024 G in quarters of G records, NO rows per workgroup (block 128).
+template <int R, int NO, int G>
+static __device__ __forceinline__ void q8g_k4_rows_body(
+    const unsigned char* __restrict__ W,
+    const float* __restrict__ x,
+    float* __restrict__ y,
+    int M,
+    float scale,
+    int hc_act
+) {
+    __shared__ float quarter[NO][R][4];
+    const int row0 = blockIdx.x * NO;
+    const int wave = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+    const unsigned char* w[NO];
+#pragma unroll
+    for (int o = 0; o < NO; ++o) {
+        const int row = row0 + o < M ? row0 + o : M - 1;
+        w[o] = W + ((size_t)row * 4 + wave) * G * Q8G_REC;
+    }
+    float s[NO][R];
+    q8g_dot<R, NO, G>(w, x + (size_t)wave * G * 256, 4 * G * 256, lane, s);
+#pragma unroll
+    for (int o = 0; o < NO; ++o) {
+#pragma unroll
+        for (int r = 0; r < R; ++r) {
+            float v = s[o][r];
+            for (int offset = 16; offset > 0; offset >>= 1) v += __shfl_down(v, offset);
+            s[o][r] = v;
+        }
+    }
+    if (lane == 0) {
+#pragma unroll
+        for (int o = 0; o < NO; ++o) {
+#pragma unroll
+            for (int r = 0; r < R; ++r) quarter[o][r][wave] = s[o][r];
+        }
+    }
+    __syncthreads();
+    const int t = threadIdx.x;
+    if (t >= NO * R) return;
+    const int o = t / R;
+    const int r = t - o * R;
+    if (row0 + o >= M) return;
+    float value = (quarter[o][r][0] + quarter[o][r][1]) + (quarter[o][r][2] + quarter[o][r][3]);
+    if (hc_act) {
+        value = static_cast<float>(static_cast<hip_bfloat16>(value));
+        value *= scale;
+        value = static_cast<float>(static_cast<hip_bfloat16>(value));
+        value = value / (1.0f + expf(-value));
+        value = static_cast<float>(static_cast<hip_bfloat16>(value));
+    }
+    y[(size_t)r * M + row0 + o] = value;
+}
+
+// ---- entries ---------------------------------------------------------------
+// gemv_q8g_k4_rows_o<NO>_r<R>: K = 8192 (G = 8 records per wave), grid [ceil(M / NO)], block 128.
+#define Q8G_K4(R, NO)                                                                     \
+    __launch_bounds__(128) extern "C" __global__ void gemv_q8g_k4_rows_o##NO##_r##R(      \
+        const unsigned char* __restrict__ W, const float* __restrict__ x,                 \
+        float* __restrict__ y, int M, float scale, int hc_act) {                          \
+        q8g_k4_rows_body<R, NO, 8>(W, x, y, M, scale, hc_act);                            \
+    }
+// gemv_q8g_rows_g<G>_o<NO>_r<R>: K = 256 G, WPB = 2 waves per workgroup (block 64),
+// grid [ceil(M / (2 NO))].
+#define Q8G_ROWS(R, G, NO)                                                                \
+    __launch_bounds__(64) extern "C" __global__ void gemv_q8g_rows_g##G##_o##NO##_r##R(   \
+        const unsigned char* __restrict__ W, const float* __restrict__ x,                 \
+        float* __restrict__ y, int M) {                                                   \
+        q8g_rows_body<R, NO, G, 2>(W, x, y, M);                                           \
+    }
+#define Q8G_K4_ALL(NO) \
+    Q8G_K4(1, NO) Q8G_K4(2, NO) Q8G_K4(3, NO) Q8G_K4(4, NO) Q8G_K4(5, NO) Q8G_K4(6, NO) \
+    Q8G_K4(7, NO) Q8G_K4(8, NO)
+#define Q8G_ROWS_ALL(G, NO) \
+    Q8G_ROWS(1, G, NO) Q8G_ROWS(2, G, NO) Q8G_ROWS(3, G, NO) Q8G_ROWS(4, G, NO) \
+    Q8G_ROWS(5, G, NO) Q8G_ROWS(6, G, NO) Q8G_ROWS(7, G, NO) Q8G_ROWS(8, G, NO)
+Q8G_K4_ALL(1)
+Q8G_ROWS_ALL(1, 1)
+Q8G_ROWS_ALL(1, 2)
+#undef Q8G_K4_ALL
+#undef Q8G_ROWS_ALL
+#undef Q8G_ROWS
+#undef Q8G_K4
+
+// Requantize a row-major BF16 [rows, K] weight (K % 256 == 0) to Q8G256, one thread per
+// 32-element block: scale = f16(amax / 127), u = q + 128 with q = round(w / scale) against the
+// stored (f16) scale: the values `quantize_bf16_q8_0` stores, regrouped.
+extern "C" __global__ void quantize_bf16_q8g256(
+    const unsigned short* __restrict__ w,
+    unsigned char* __restrict__ out,
+    int blocks,
+    int blocks_per_row
+) {
+    const int b = blockIdx.x * blockDim.x + threadIdx.x;
+    if (b >= blocks) return;
+    float v[32];
+    float amax = 0.0f;
+#pragma unroll
+    for (int i = 0; i < 32; ++i) {
+        v[i] = __uint_as_float((unsigned int)w[(size_t)b * 32 + i] << 16);
+        amax = fmaxf(amax, fabsf(v[i]));
+    }
+    const _Float16 d16 = (_Float16)(amax / 127.0f);
+    const float d = (float)d16;
+    const int row = b / blocks_per_row;
+    const int blk = b - row * blocks_per_row;
+    unsigned char* rec = out + ((size_t)row * (blocks_per_row >> 3) + (blk >> 3)) * Q8G_REC;
+    *reinterpret_cast<_Float16*>(rec + 256 + 2 * (blk & 7)) = d16;
+#pragma unroll
+    for (int i = 0; i < 32; ++i) {
+        const int q = d == 0.0f ? 0 : max(-127, min(127, (int)rintf(v[i] / d)));
+        rec[(blk & 7) * 32 + i] = (unsigned char)(q + 128);
+    }
+}

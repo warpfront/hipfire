@@ -3239,6 +3239,38 @@ pub fn entries(arch: &str, extra_flags: &str) -> Result<Vec<KernelEntry>, Regist
                     "gemv_bf16_xf32_x4_rows_otile_r8"
                 ]
             );
+            // Q8G256 decode-copy GEMVs of the Qwen4-35B-A3B HC mixers and their requantizer.
+            add!(
+                "qwen4_gemv_q8g",
+                kernels::QWEN4_GEMV_Q8G_SRC,
+                [
+                    "gemv_q8g_k4_rows_o1_r1",
+                    "gemv_q8g_k4_rows_o1_r2",
+                    "gemv_q8g_k4_rows_o1_r3",
+                    "gemv_q8g_k4_rows_o1_r4",
+                    "gemv_q8g_k4_rows_o1_r5",
+                    "gemv_q8g_k4_rows_o1_r6",
+                    "gemv_q8g_k4_rows_o1_r7",
+                    "gemv_q8g_k4_rows_o1_r8",
+                    "gemv_q8g_rows_g1_o1_r1",
+                    "gemv_q8g_rows_g1_o1_r2",
+                    "gemv_q8g_rows_g1_o1_r3",
+                    "gemv_q8g_rows_g1_o1_r4",
+                    "gemv_q8g_rows_g1_o1_r5",
+                    "gemv_q8g_rows_g1_o1_r6",
+                    "gemv_q8g_rows_g1_o1_r7",
+                    "gemv_q8g_rows_g1_o1_r8",
+                    "gemv_q8g_rows_g1_o2_r1",
+                    "gemv_q8g_rows_g1_o2_r2",
+                    "gemv_q8g_rows_g1_o2_r3",
+                    "gemv_q8g_rows_g1_o2_r4",
+                    "gemv_q8g_rows_g1_o2_r5",
+                    "gemv_q8g_rows_g1_o2_r6",
+                    "gemv_q8g_rows_g1_o2_r7",
+                    "gemv_q8g_rows_g1_o2_r8",
+                    "quantize_bf16_q8g256"
+                ]
+            );
             // The lane step's all-rows HC k4 GEMV, on for exact gfx1201 and gfx942 only.
             add!(
                 "qwen4_gemv_bf16_xf32_lane_allrows",

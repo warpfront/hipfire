@@ -1038,6 +1038,9 @@ impl KernelKey {
             // implementation (only the typed Qwen4 HC route reads it, gated by
             // `qwen4_hc8_enabled()` = exact gfx1201). Same stance as qt=55/56.
             HC8E4M3Row => ArchPredicate::Always,
+            // Q8G256 (Qwen4 gfx1201 HC decode copy): no generic family implementation (only the
+            // typed Qwen4 HC read and its few-row verify read it). Same stance as qt=57.
+            Q8G256 => ArchPredicate::Always,
             // MQ-I4 (qt=131..=136): typed-qwen4-only, no generic kernel; same
             // explicit stance as qt=53.
             MQ3I4G128R256 | MQ3I4G128R128 | MQ2I4G128R256 | MQ2I4G128R128 | E8PI4G128R256

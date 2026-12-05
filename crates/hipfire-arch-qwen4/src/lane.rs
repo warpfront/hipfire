@@ -589,6 +589,7 @@ fn gather_stage_facts(bundle: &Qwen4Bundle) -> StageFacts {
         Some(
             copies
                 .get(layer * DECODE_Q8_PER_LAYER + slot)
+                .filter(|copy| crate::gpu_forward::decode_copy_is_built(copy))
                 .map_or(source_dtype, |copy| copy.dtype),
         )
     };

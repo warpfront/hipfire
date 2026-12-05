@@ -1033,6 +1033,12 @@ pub enum DType {
     /// BF16 / F16 (`Gpu::hc8_dequant_bf16`, the F16 shadow): every other consumer must refuse
     /// it by name.
     HC8E4M3Row,
+    /// Q8_0 values regrouped for wide decode loads (the Qwen4-35B-A3B decode copies of the HC
+    /// mixers, exact gfx1201). A row is `K / 256` records of 272 bytes: 256 offset-binary codes
+    /// (`u = q + 128`, `q` in `[-127, 127]`), then the eight f16 scales of the record's 32-element
+    /// blocks. Same values and bytes as `Q8_0` (34 B per 32), records 16-byte aligned. `K % 256
+    /// == 0`. Read only by the `qwen4_gemv_q8g` routes: every other consumer must refuse it.
+    Q8G256,
 }
 
 impl DType {
@@ -1101,7 +1107,8 @@ impl DType {
             | DType::GgmlQ6K
             | DType::GgmlQ8_0
             | DType::GgmlIQ4XS
-            | DType::HC8E4M3Row => 1, // byte-level
+            | DType::HC8E4M3Row
+            | DType::Q8G256 => 1, // byte-level
         }
     }
 
@@ -1150,6 +1157,8 @@ impl DType {
             DType::GgmlQ6K => grouped(256, 210),
             DType::GgmlQ8_0 => grouped(32, 34),
             DType::GgmlIQ4XS => grouped(256, 136),
+            // Q8G256: whole 272-byte records (256 codes + eight f16 scales).
+            DType::Q8G256 => grouped(256, 272),
             // MQ-I4 is planar (codes plane, then scale plane): no per-row
             // stride exists, and the size needs M as well as K.
             DType::MQ3I4G128R256
