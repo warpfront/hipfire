@@ -493,8 +493,9 @@ fn first_diff(a: &[u8], b: &[u8]) -> Option<usize> {
     a.iter().zip(b).position(|(x, y)| x != y)
 }
 
-/// Every row of `got` (set form: ascending live ids, then `-1`) holds the same set of token ids and the
-/// same live length as the same row of `want` (the incumbent's ordered form).
+/// Every row of `got` but the last (set form: ascending live ids, then `-1`) holds the same set of token ids and
+/// the same live length as the same row of `want` (the incumbent's ordered form); the last row is the incumbent's
+/// ordered row itself.
 fn assert_set_rows(want: &[u8], got: &[u8], rows: usize, name: &str) {
     let words = |b: &[u8], row: usize| -> Vec<i32> {
         b[row * CAP * 4..(row + 1) * CAP * 4]
@@ -515,6 +516,11 @@ fn assert_set_rows(want: &[u8], got: &[u8], rows: usize, name: &str) {
             g[glive..].iter().all(|&x| x == -1),
             "{name}: row {row}: set row is not live ids then -1"
         );
+        if row + 1 == rows {
+            // The final row is the incumbent's ordered row, byte for byte.
+            assert_eq!(w[..live], g[..glive], "{name}: row {row}: final row order");
+            continue;
+        }
         assert!(
             g[..glive].windows(2).all(|p| p[0] < p[1]),
             "{name}: row {row}: set row is not strictly ascending"
