@@ -6,7 +6,7 @@
 //! into a hipfire `.hfq` file with a dflash metadata section.
 //!
 //! Usage:
-//!     dflash_convert --input <dir_or_hf_id> --output <file.hfq> [--keep-f32]
+//!     dflash_convert --input <dir_or_hf_id> --output <file.hfq> [--target-config <target dir|config.json>] [--keep-f32]
 //!     dflash_convert --input <dir_or_hf_id> --output <file.hfq> --mq4v2 --mq4v2-symmetric
 //!     dflash_convert --input <dir_or_hf_id> --output <file.hfq> --mq3v2 --mq3v2-symmetric
 //!
@@ -808,6 +808,37 @@ fn dflash_u64(
     json_u64(dflash_cfg, key).or_else(|| json_u64(config, key))
 }
 
+/// Layer count of the target model from its `config.json` (top level, or
+/// nested under `text_config` for multimodal wrappers).
+fn target_config_layer_count(target_config: &serde_json::Value) -> Option<u64> {
+    json_u64(target_config, "num_hidden_layers").or_else(|| {
+        target_config
+            .get("text_config")
+            .and_then(|t| json_u64(t, "num_hidden_layers"))
+    })
+}
+
+/// Resolve `num_target_layers`: the draft config value (nested, then top
+/// level) when it is a number; otherwise (null/absent) the layer count of the
+/// target model config supplied via `--target-config`.
+fn resolve_num_target_layers(
+    dflash_cfg: &serde_json::Value,
+    config: &serde_json::Value,
+    target_config: Option<&serde_json::Value>,
+) -> Result<u64, String> {
+    if let Some(n) = dflash_u64(dflash_cfg, config, "num_target_layers") {
+        return Ok(n);
+    }
+    target_config
+        .and_then(target_config_layer_count)
+        .ok_or_else(|| {
+            "num_target_layers is null/absent in the draft config and no target layer count \
+             is available; pass --target-config <target model dir or config.json> \
+             (must contain num_hidden_layers)"
+                .to_string()
+        })
+}
+
 fn parse_int_array(json: &serde_json::Value) -> Vec<i64> {
     json.as_array()
         .map(|a| a.iter().filter_map(|v| v.as_i64()).collect())
@@ -880,6 +911,7 @@ fn main() {
     let args: Vec<String> = std::env::args().collect();
     let mut input_dir: Option<String> = None;
     let mut output_path: Option<String> = None;
+    let mut target_config_arg: Option<String> = None;
     let mut keep_f32 = false;
     let mut use_mq4 = false;
     let mut use_mq4v2 = false;
@@ -901,6 +933,10 @@ fn main() {
             }
             "--output" | "-o" => {
                 output_path = Some(args[i + 1].clone());
+                i += 2;
+            }
+            "--target-config" => {
+                target_config_arg = Some(args[i + 1].clone());
                 i += 2;
             }
             "--keep-f32" => {
@@ -1054,8 +1090,23 @@ fn main() {
             .expect("missing target_layer_ids (dflash_config or top-level)");
         parse_int_array(arr)
     };
-    let num_target_layers = dflash_u64(&dflash_cfg, &config, "num_target_layers")
-        .expect("config.json missing num_target_layers");
+    let target_config: Option<serde_json::Value> = target_config_arg.map(|p| {
+        let p = resolve_model_path(&p);
+        let mut path = std::path::PathBuf::from(&p);
+        if path.is_dir() {
+            path = path.join("config.json");
+        }
+        let text = std::fs::read_to_string(&path)
+            .unwrap_or_else(|e| panic!("cannot read target config {}: {e}", path.display()));
+        serde_json::from_str(&text).expect("target config parse failed")
+    });
+    let num_target_layers =
+        resolve_num_target_layers(&dflash_cfg, &config, target_config.as_ref()).unwrap_or_else(
+            |e| {
+                eprintln!("error: {e}");
+                std::process::exit(1);
+            },
+        );
     let conv_group_size = dflash_u64(&dflash_cfg, &config, "conv_group_size");
     let conv_kernel_size = dflash_u64(&dflash_cfg, &config, "conv_kernel_size");
     let selector_rank = dflash_u64(&dflash_cfg, &config, "selector_rank");
@@ -1530,5 +1581,60 @@ mod fc_geometry_tests {
         assert!(validate_fc_geometry(&bad_hidden)
             .unwrap_err()
             .contains("target_hidden_size"));
+    }
+
+    fn dflash2_null_target_layers_config() -> serde_json::Value {
+        serde_json::json!({
+            "architectures": ["DFlash2DraftModel"],
+            "model_type": "qwen3",
+            "num_hidden_layers": 5,
+            "layer_types": vec!["sliding_attention"; 5],
+            "num_target_layers": null,
+            "dflash_config": {
+                "target_layer_ids": [19, 23, 27, 31, 35],
+                "block_size": 8,
+                "num_target_layers": null,
+                "selector_rank": 256,
+                "selector_top_k": 16
+            }
+        })
+    }
+
+    #[test]
+    fn null_num_target_layers_falls_back_to_target_config() {
+        let config = dflash2_null_target_layers_config();
+        let dcfg = config["dflash_config"].clone();
+        let target = serde_json::json!({ "num_hidden_layers": 48 });
+        assert_eq!(
+            resolve_num_target_layers(&dcfg, &config, Some(&target)),
+            Ok(48)
+        );
+        let nested = serde_json::json!({ "text_config": { "num_hidden_layers": 40 } });
+        assert_eq!(
+            resolve_num_target_layers(&dcfg, &config, Some(&nested)),
+            Ok(40)
+        );
+    }
+
+    #[test]
+    fn explicit_num_target_layers_wins_over_target_config() {
+        let mut config = dflash2_null_target_layers_config();
+        config["dflash_config"]["num_target_layers"] = serde_json::json!(32);
+        let dcfg = config["dflash_config"].clone();
+        let target = serde_json::json!({ "num_hidden_layers": 48 });
+        assert_eq!(
+            resolve_num_target_layers(&dcfg, &config, Some(&target)),
+            Ok(32)
+        );
+    }
+
+    #[test]
+    fn null_num_target_layers_without_source_is_clear_error() {
+        let config = dflash2_null_target_layers_config();
+        let dcfg = config["dflash_config"].clone();
+        let err = resolve_num_target_layers(&dcfg, &config, None).unwrap_err();
+        assert!(err.contains("--target-config"), "{err}");
+        let empty = serde_json::json!({});
+        assert!(resolve_num_target_layers(&dcfg, &config, Some(&empty)).is_err());
     }
 }
