@@ -486,7 +486,7 @@ pub(crate) fn write_qwen4_artifact(options: &Qwen4Options<'_>) -> Result<Qwen4Su
         },
     );
     if let Err(error) = write_result {
-        let _ = fs::remove_file(&temporary);
+        rollback_temporary(&temporary);
         return Err(Qwen4Error::io(
             format!("write Qwen4 artifact {}", options.output.display()),
             error,
@@ -495,16 +495,16 @@ pub(crate) fn write_qwen4_artifact(options: &Qwen4Options<'_>) -> Result<Qwen4Su
     let expert_codes_summary = match calibration.map(ExpertCalibration::finish).transpose() {
         Ok(summary) => summary,
         Err(error) => {
-            let _ = fs::remove_file(&temporary);
+            rollback_temporary(&temporary);
             return Err(error);
         }
     };
     if let Err(error) = sync_file(&temporary) {
-        let _ = fs::remove_file(&temporary);
+        rollback_temporary(&temporary);
         return Err(error);
     }
     if let Err(error) = source.verify_identity() {
-        let _ = fs::remove_file(&temporary);
+        rollback_temporary(&temporary);
         return Err(error);
     }
 
@@ -514,16 +514,16 @@ pub(crate) fn write_qwen4_artifact(options: &Qwen4Options<'_>) -> Result<Qwen4Su
     let reopened = match Qwen4ReopenPlan::open_for(&temporary, &plan.geometry.ple) {
         Ok(plan) => plan,
         Err(error) => {
-            let _ = fs::remove_file(&temporary);
+            rollback_temporary(&temporary);
             return Err(error);
         }
     };
     if let Err(error) = reopened.validate_against(&metadata_json, &stream_entries) {
-        let _ = fs::remove_file(&temporary);
+        rollback_temporary(&temporary);
         return Err(error);
     }
     if let Err(error) = publish_qwen4(&temporary, options.output) {
-        let _ = fs::remove_file(&temporary);
+        rollback_temporary(&temporary);
         return Err(error);
     }
 
@@ -599,7 +599,7 @@ fn write_compact_artifact(
         },
     );
     if let Err(error) = write_result {
-        let _ = fs::remove_file(&temporary);
+        rollback_temporary(&temporary);
         return Err(Qwen4Error::io(
             format!("write compact Qwen4 artifact {}", options.output.display()),
             error,
@@ -608,31 +608,31 @@ fn write_compact_artifact(
     let expert_codes_summary = match calibration.map(ExpertCalibration::finish).transpose() {
         Ok(summary) => summary,
         Err(error) => {
-            let _ = fs::remove_file(&temporary);
+            rollback_temporary(&temporary);
             return Err(error);
         }
     };
     if let Err(error) = sync_file(&temporary) {
-        let _ = fs::remove_file(&temporary);
+        rollback_temporary(&temporary);
         return Err(error);
     }
     if let Err(error) = source.verify_identity() {
-        let _ = fs::remove_file(&temporary);
+        rollback_temporary(&temporary);
         return Err(error);
     }
     let reopened = match Qwen4ReopenPlan::open(&temporary) {
         Ok(plan) => plan,
         Err(error) => {
-            let _ = fs::remove_file(&temporary);
+            rollback_temporary(&temporary);
             return Err(error);
         }
     };
     if let Err(error) = reopened.validate_against(&metadata_json, &stream_entries) {
-        let _ = fs::remove_file(&temporary);
+        rollback_temporary(&temporary);
         return Err(error);
     }
     if let Err(error) = publish_qwen4(&temporary, options.output) {
-        let _ = fs::remove_file(&temporary);
+        rollback_temporary(&temporary);
         return Err(error);
     }
     Ok(Qwen4Summary {
@@ -868,6 +868,28 @@ fn plan_compact_entries(
     })
 }
 
+/// Roll back a failed transaction, optionally keeping the bytes.
+///
+/// A full Qwen4 pack streams tens of gigabytes over hours, so
+/// `HIPFIRE_QWEN4_KEEP_TEMP=1` keeps the temporary artifact when a transaction
+/// fails after the bytes exist — an fsync or publication problem, say — and
+/// reports where it is, so the run can be inspected or finished by hand instead
+/// of being repeated. The default deletes the temporary file.
+fn rollback_temporary(temporary: &Path) {
+    let keep = std::env::var_os("HIPFIRE_QWEN4_KEEP_TEMP")
+        .is_some_and(|value| !value.is_empty() && value != "0");
+    if keep {
+        let size = fs::metadata(temporary).map_or(0, |meta| meta.len());
+        eprintln!(
+            "warning: HIPFIRE_QWEN4_KEEP_TEMP set: keeping temporary Qwen4 artifact {} \
+             ({size} bytes); delete it to reclaim the space",
+            temporary.display()
+        );
+        return;
+    }
+    let _ = fs::remove_file(temporary);
+}
+
 fn temporary_output_path(output: &Path) -> Result<PathBuf, Qwen4Error> {
     let parent = output.parent().unwrap_or_else(|| Path::new("."));
     let file_name = output
@@ -908,8 +930,19 @@ fn temporary_output_path(output: &Path) -> Result<PathBuf, Qwen4Error> {
     )))
 }
 
+/// Commit a completed temporary artifact to disk before publishing it.
+///
+/// The handle is reopened for **writing**, not reading: Windows
+/// `FlushFileBuffers` — what `sync_all` calls — requires `GENERIC_WRITE` on the
+/// handle and fails with `ERROR_ACCESS_DENIED` (os error 5) on a read-only one,
+/// while POSIX `fsync` accepts a read-only descriptor. A read-only open
+/// therefore made every Windows Qwen4 pack fail on the last step. No bytes are
+/// written through this handle, and `write(true)` without `truncate(true)`
+/// leaves the existing length untouched.
 fn sync_file(path: &Path) -> Result<(), Qwen4Error> {
-    let file = File::open(path)
+    let file = OpenOptions::new()
+        .write(true)
+        .open(path)
         .map_err(|error| Qwen4Error::io(format!("open {} for fsync", path.display()), error))?;
     file.sync_all()
         .map_err(|error| Qwen4Error::io(format!("fsync {}", path.display()), error))
@@ -5970,6 +6003,20 @@ mod tests {
             io::ErrorKind::Other,
             "missing errno",
         )));
+    }
+
+    #[test]
+    fn qwen4_fsync_reopens_the_producers_file_for_writing() {
+        // Windows `FlushFileBuffers` — what `sync_all` calls — needs a writable
+        // handle and fails with `ERROR_ACCESS_DENIED` on a read-only one, which
+        // aborted the transactional pack as the final step of a multi-hour run.
+        let destination = tempdir().expect("fsync tempdir");
+        let path = destination.path().join(".fixture.hfq.qwen4-tmp-1-2-0");
+        fs::write(&path, b"complete artifact").expect("temporary artifact");
+
+        sync_file(&path).expect("fsync a producer-written temporary artifact");
+
+        assert_eq!(fs::read(&path).expect("read fixture"), b"complete artifact");
     }
 
     #[test]
