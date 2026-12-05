@@ -1262,12 +1262,16 @@ fn forward_rows(
                 // `_f32_chunked` keeps decode's arithmetic, a few-row decode
                 // GEMV on gfx1151, else the scalar kernel split at its 64-row
                 // cap, so a block wider than 64 rows cannot assert (#732).
-                // Lane verify blocks wider than the few-row route run in
-                // chunks of it: halo 26B-A4B 8 rows 4.8 ms, 12 rows 57.8 ms
-                // in one call (HIPF-700). Other blocks keep one call.
+                // On gfx1151 a lane verify block wider than the few-row route
+                // runs in chunks of it: halo 26B-A4B 8 rows 4.8 ms, 12 rows
+                // 57.8 ms in one call (HIPF-700). Other arches take
+                // `gemm_q8_0_batched` at any row count, which reads the head
+                // once, and other blocks keep one call.
                 let chunk = match lanes {
-                    Some(_) => rdna_compute::prefill_invariant::FEW_ROW_ROUTE_ROWS,
-                    None => b,
+                    Some(_) if gpu.arch_caps.is_gfx1151() => {
+                        rdna_compute::prefill_invariant::FEW_ROW_ROUTE_ROWS
+                    }
+                    _ => b,
                 };
                 for start in (0..b).step_by(chunk) {
                     let n = chunk.min(b - start);
