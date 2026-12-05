@@ -792,6 +792,70 @@ pub fn forward_rows_device(
     )
 }
 
+/// Largest prompt end a split-exact short AR prefill admits on this load; 0
+/// when it admits none. The route is gfx1151, the default 256-row width, Q8
+/// KV, grouped MoE experts and no PLE; the prompt stays inside the first
+/// chunk and the sliding window. `HIPFIRE_Q8_BATCHED_LEGACY` changes the
+/// Q8 arithmetic with the row count, so it admits none (HIPF-796).
+pub fn short_ar_prefill_limit(
+    cfg: &Gemma4Config,
+    weights: &Gemma4Weights,
+    state: &Gemma4State,
+    gpu: &Gpu,
+    width: usize,
+) -> usize {
+    let grouped_moe = cfg.enable_moe_block
+        && weights.layers.iter().all(|layer| {
+            layer.moe().is_some_and(|moe| {
+                matches!(moe.router_proj.gpu_dtype, DType::Q8_0 | DType::MQ6G256)
+                    && hipfire_dispatch::pipeline::sandwich::RoutedExperts::grouped_rows(
+                        moe.gate_up_dtype,
+                        moe.down_dtype,
+                    )
+            })
+        });
+    if gpu.arch_caps.is_gfx1151()
+        && !gpu.flags.q8_batched_legacy
+        && width == GEMMA4_FORWARD_BATCH_MAX
+        && grouped_moe
+        && cfg.hidden_size_per_layer_input == 0
+        && state.kv_sliding.quant_q8
+        && state.kv_full.quant_q8
+    {
+        (width - 1).min(cfg.sliding_window)
+    } else {
+        0
+    }
+}
+
+/// Run the final AR prompt rows `[start_pos, start_pos + tokens.len())` as a
+/// split-exact short prefill and leave the last row's logits in
+/// `state.logits`. Every prompt of this route takes one recipe (F16 WMMA
+/// projections at every row count, row-exact GQA attention), so each row's KV
+/// and logits depend only on the rows up to it, and the prefix of any earlier
+/// prompt of this route resumes bitwise. Decode rows are never such a prefix.
+/// `Ok(false)`, with the state untouched, when [`short_ar_prefill_limit`] does
+/// not admit the prompt end.
+pub fn try_short_ar_prefill_device(
+    cfg: &Gemma4Config,
+    weights: &Gemma4Weights,
+    state: &mut Gemma4State,
+    gpu: &mut Gpu,
+    tokens: &[u32],
+    start_pos: usize,
+    width: usize,
+) -> Result<bool, String> {
+    let limit = short_ar_prefill_limit(cfg, weights, state, gpu, width);
+    let end = start_pos + tokens.len();
+    if tokens.is_empty() || end > limit {
+        return Ok(false);
+    }
+    let prior = std::mem::replace(&mut gpu.short_prefill_scope, true);
+    let result = forward_rows_device(cfg, weights, state, gpu, tokens, start_pos, true);
+    gpu.short_prefill_scope = prior;
+    result.map(|()| true)
+}
+
 /// Prefill `tokens` from `start_pos` through the batched program in chunks of
 /// [`GEMMA4_FORWARD_BATCH_MAX`] rows, writing both KV caches and computing no
 /// logits. A calibration collector, when armed, sees every projection input.
@@ -841,6 +905,8 @@ fn forward_rows(
             "gemma4 forward_batch: B={b} exceeds kernel cap {GEMMA4_FORWARD_BATCH_MAX}"
         ));
     }
+    // A short prompt prefill takes the batched route at one row too.
+    let batched = b > 1 || gpu.short_prefill_scope;
     let dim = cfg.dim;
     let eps = cfg.norm_eps;
     let ffn_hd = cfg.max_ffn_hidden_dim();
@@ -873,7 +939,7 @@ fn forward_rows(
 
     let batched_embedding_requested = supports_gemma4_batched_prefill_arch(&gpu.arch)
         && gpu.flags.gemma4_batched_embedding_prefill
-        && b > 1
+        && batched
         && (has_batched_embedding_lookup(weights.embd_format)
             || weights
                 .per_layer_input
@@ -952,7 +1018,7 @@ fn forward_rows(
     // Grouped routed-expert scratch for the batched rows (index buffers are
     // i32 in F32-sized slots).
     let routed_batch = match state.moe.as_ref() {
-        Some(_) if b > 1 => {
+        Some(_) if batched => {
             let (k, ne, mi) = (
                 cfg.top_k_experts,
                 cfg.num_experts,
@@ -1008,7 +1074,7 @@ fn forward_rows(
         resident: eager_resident(state),
         rows: b,
         position: start_pos,
-        positions: Some(&acts.positions),
+        positions: batched.then_some(&acts.positions),
         scratch: acts.scratch(ple, routed),
     };
     let mut steps = Vec::with_capacity(4 * cfg.n_layers);

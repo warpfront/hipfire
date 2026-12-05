@@ -11978,10 +11978,12 @@ impl Gpu {
             ));
         }
         self.bind_thread()?;
-        let func = if head_dim == 256 {
-            "attention_q8_0_prefill_gqa_wmma_d256"
-        } else {
-            "attention_q8_0_prefill_gqa_wmma_d512"
+        // The short prompt prefill needs row-independent bits (HIPF-790).
+        let func = match (self.short_prefill_scope, head_dim) {
+            (false, 256) => "attention_q8_0_prefill_gqa_wmma_d256",
+            (false, _) => "attention_q8_0_prefill_gqa_wmma_d512",
+            (true, 256) => "attention_q8_0_prefill_gqa_wmma_exact_d256",
+            (true, _) => "attention_q8_0_prefill_gqa_wmma_exact_d512",
         };
         self.ensure_kernel(
             "attention_q8_0_prefill_gqa_wmma",
