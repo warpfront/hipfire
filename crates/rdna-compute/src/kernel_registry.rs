@@ -9541,6 +9541,7 @@ const WALKED_ROUTE_PLAN_FILES: &[&str] = &[
     include_str!("route_plans/qwen3.8-flash-next.gfx1201.tsv"),
     include_str!("route_plans/qwen3.8-flash-next-base.mq4-xts.gfx1201.tsv"),
     include_str!("route_plans/qwen3.8-flash-next-base.mq2-xts.gfx1201.tsv"),
+    include_str!("route_plans/qwen4-35b-a3b-gptq3.gfx1201.tsv"),
     include_str!("route_plans/qwen3.8-flash-next.gfx1100.tsv"),
     include_str!("route_plans/qwen3.8-flash-next-base.mq4-xts.gfx1100.tsv"),
     include_str!("route_plans/qwen3.8-flash-next-base.mq3-xts.gfx1100.tsv"),
@@ -10007,10 +10008,9 @@ fn walked_route_entries_in(
         .iter()
         .filter(|plan| plan.model_arch == input.model_arch && plan.arch == input.arch)
         .collect();
-    let Some(family) = candidates.first().map(|plan| plan.family) else {
+    if candidates.is_empty() {
         return Ok(None);
-    };
-    let refuse = |why: String| Err(RegistryError::UnsupportedRoute(format!("{family}: {why}")));
+    }
     let layout = route_layout_sha256(input.tensors);
     // A sidecar-head family (Qwen3.5) walks its native-MTP route over the
     // trunk plus head tensors, whose layout `mtp_layout` records; every
@@ -10023,11 +10023,13 @@ fn walked_route_entries_in(
         .into_iter()
         .find(|plan| walked_layout(plan) == layout)
     else {
-        return refuse(format!(
-            "header layout {layout} has no walked route on {} ({:?})",
-            input.arch, input.spec
-        ));
+        return Err(RegistryError::UnsupportedRoute(format!(
+            "model arch {}: header layout {layout} has no walked route on {} ({:?})",
+            input.model_arch, input.arch, input.spec
+        )));
     };
+    let family = plan.family;
+    let refuse = |why: String| Err(RegistryError::UnsupportedRoute(format!("{family}: {why}")));
     if input.max_seq > plan.max_seq {
         return refuse(format!(
             "max_seq {} above the walked {}",
