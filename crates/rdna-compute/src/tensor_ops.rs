@@ -71,6 +71,16 @@ pub(crate) const HYPER_READ_UP_WMMA_GFX1201_K256_SRC: &str = concat!(
     "#define HRU2_ENTRY hyper_read_up_wmma_bf16_gfx1201_v2_k256\n",
     include_str!("../../../kernels/src/hyper_read_up_wmma.gfx1201.hip")
 );
+/// [`HYPER_READ_UP_WMMA_GFX1201_K256_SRC`] with its trailing `mixed16` operand (`HRU2_X16`): the F16
+/// copy of `mixed`, entry `hyper_read_up_wmma_bf16_gfx1201_v2_k256_x16`.
+pub(crate) const HYPER_READ_UP_WMMA_GFX1201_K256_X16_SRC: &str = concat!(
+    "#define HRU2_V2_ONLY 1\n",
+    "#define HRU2_X16 1\n",
+    "#define HRU2_K_DEF 256\n",
+    "#define HRU2_XB_DEF 4\n",
+    "#define HRU2_ENTRY hyper_read_up_wmma_bf16_gfx1201_v2_k256_x16\n",
+    include_str!("../../../kernels/src/hyper_read_up_wmma.gfx1201.hip")
+);
 /// `HYPER_READ_UP_WMMA_GFX1151_V2_SRC` built for the 35B HC read (low rank 256), entry
 /// `hyper_read_up_wmma_bf16_gfx1151_v2_k256`.
 pub(crate) const HYPER_READ_UP_WMMA_GFX1151_K256_SRC: &str = concat!(
@@ -3360,6 +3370,109 @@ pub fn hyper_read_up_wmma(gpu: &mut Gpu, p: &HyperReadUpFused<'_>) -> HipResult<
     hyper_read_up_wmma_launch(gpu, p, select)
 }
 
+/// Whether [`Gpu::hyper_read_up_wmma_into_f16`] takes its F16-output entry for a read of `rows` rows:
+/// the arm [`hyper_read_up_wmma`] would launch is the gfx1201 persistent `_v2` entry at the 35B's
+/// low rank 256 (`HIPFIRE_QWEN4_HC_UP_V2` and the tiled route admitted, not recording, not capturing).
+pub fn hyper_read_up_wmma_x16_applies(
+    gpu: &Gpu,
+    rows: usize,
+    hidden: usize,
+    low_rank: usize,
+) -> bool {
+    gpu.arch == "gfx1201"
+        && !gpu.arch_caps.has_wmma_w32()
+        && gpu.qwen4_f16_wmma_gfx1201()
+        && low_rank == 256
+        && hc_up_v2_selected(
+            "gfx1201",
+            gpu.flags.qwen4_hc_up_v2_enabled(),
+            gpu.flags.qwen4_hc_up_tile_enabled() && low_rank % 64 == 0,
+            low_rank,
+            hidden,
+            rows,
+            gpu.replay.is_recording(),
+            gpu.graphs.capture_mode,
+        )
+}
+
+/// [`hyper_read_up_wmma`] that also stores the F16 copy of `mixed` into `x16` (an F16 tensor of at
+/// least `rows * hidden` elements): `convert_f32_to_f16` of the stored F32 rows, byte for byte, with
+/// the F32 rows bytewise [`hyper_read_up_wmma`]'s. Errors unless [`hyper_read_up_wmma_x16_applies`].
+pub fn hyper_read_up_wmma_x16(
+    gpu: &mut Gpu,
+    p: &HyperReadUpFused<'_>,
+    x16: &GpuTensor,
+) -> HipResult<()> {
+    let select = HcUpSelect::Auto {
+        tiled: gpu.flags.qwen4_hc_up_tile_enabled(),
+        v2: gpu.flags.qwen4_hc_up_v2_enabled(),
+    };
+    hyper_read_up_wmma_launch_x16(gpu, p, select, Some(x16))
+}
+
+impl Gpu {
+    /// [`hyper_read_up_wmma`] storing its F16 copy of `mixed` in the model-lifetime `hc_mixed_f16`
+    /// scratch and recording which F32 buffer it belongs to, for [`Gpu::take_hc_mixed_f16`].
+    /// Returns `false`, having launched nothing, when [`hyper_read_up_wmma_x16_applies`] does not
+    /// hold (the caller then runs [`hyper_read_up_wmma`]).
+    pub fn hyper_read_up_wmma_into_f16(&mut self, p: &HyperReadUpFused<'_>) -> HipResult<bool> {
+        if !hyper_read_up_wmma_x16_applies(self, p.rows, p.hidden, p.low_rank) {
+            return Ok(false);
+        }
+        let elems = checked_product(p.rows, p.hidden, "HC read mixed extent")?;
+        let grows = self
+            .scratch
+            .hc_mixed_f16
+            .as_ref()
+            .is_none_or(|t| t.buf.size() < elems * 2);
+        if grows {
+            self.invalidate_for_scratch_growth();
+        }
+        self.scratch
+            .ensure_hc_mixed_f16(&self.hip, self.device_id, elems)?;
+        let x16 = self
+            .scratch
+            .hc_mixed_f16
+            .take()
+            .ok_or_else(|| HipError::new(0, "HC mixed F16 scratch missing"))?;
+        let launched = hyper_read_up_wmma_x16(self, p, &x16);
+        self.scratch.hc_mixed_f16 = Some(x16);
+        launched?;
+        self.scratch.hc_mixed_f16_of = Some((p.mixed.buf.as_ptr() as usize, elems));
+        Ok(true)
+    }
+
+    /// The F16 copy [`Gpu::hyper_read_up_wmma_into_f16`] left of `x` (the F32 `[elems]` buffer that
+    /// launch wrote as `mixed`), as an F16 view, and retires it: `None` unless the last HC read tail
+    /// launched was that one for exactly this buffer and extent (any other tail launch, and
+    /// [`Gpu::clear_hc_mixed_f16`], retire it first). The view is valid until the next
+    /// [`Gpu::hyper_read_up_wmma_into_f16`].
+    pub fn take_hc_mixed_f16(&mut self, x: &GpuTensor, elems: usize) -> Option<GpuTensor> {
+        if x.dtype != DType::F32
+            || self.scratch.hc_mixed_f16_of != Some((x.buf.as_ptr() as usize, elems))
+        {
+            return None;
+        }
+        self.scratch.hc_mixed_f16_of = None;
+        let scratch = self.scratch.hc_mixed_f16.as_ref()?;
+        if scratch.buf.size() < elems * 2 {
+            return None;
+        }
+        Some(GpuTensor {
+            buf: unsafe { hip_bridge::DeviceBuffer::from_raw(scratch.buf.as_ptr(), elems * 2) },
+            shape: vec![elems],
+            dtype: DType::F16,
+        })
+    }
+
+    /// Retires the copy [`Gpu::take_hc_mixed_f16`] could hand out: the dispatcher calls it at every
+    /// step that is not the HC read tail or the MoE it feeds, because anything else may rewrite the
+    /// F32 `mixed` rows.
+    pub fn clear_hc_mixed_f16(&mut self) {
+        self.scratch.hc_mixed_f16_of = None;
+    }
+}
+
 /// Which launch of the gfx1201 HC read tail ([`hyper_read_up_wmma_route`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum HcUpRoute {
@@ -3463,6 +3576,20 @@ fn hyper_read_up_wmma_launch(
     p: &HyperReadUpFused<'_>,
     select: HcUpSelect,
 ) -> HipResult<()> {
+    hyper_read_up_wmma_launch_x16(gpu, p, select, None)
+}
+
+/// [`hyper_read_up_wmma_launch`], optionally also storing the F16 copy of `mixed` into `x16`
+/// (`hyper_read_up_wmma_bf16_gfx1201_v2_k256_x16`: `convert_f32_to_f16` of the stored rows, byte for
+/// byte). A launch without `x16` rewrites `mixed` without refreshing the copy, so it also retires
+/// the one [`Gpu::take_hc_mixed_f16`] could hand out.
+fn hyper_read_up_wmma_launch_x16(
+    gpu: &mut Gpu,
+    p: &HyperReadUpFused<'_>,
+    select: HcUpSelect,
+    x16: Option<&GpuTensor>,
+) -> HipResult<()> {
+    gpu.scratch.hc_mixed_f16_of = None;
     ensure_f32(p.mixed)?;
     let wide = checked_product(4, p.hidden, "HC read width")?;
     let wrong_shape = || HipError::new(0, &ComputeError::WrongShape.to_string());
@@ -3548,6 +3675,17 @@ fn hyper_read_up_wmma_launch(
         }
         (_, entry) => entry,
     };
+    // The F16 copy of `mixed` exists in one build only: the gfx1201 persistent `_v2` entry at the
+    // 35B's low rank. A caller asking for it elsewhere has not checked
+    // [`hyper_read_up_wmma_x16_applies`].
+    if let Some(x16) = x16 {
+        if !(v2 && !is_1151 && p.low_rank == 256)
+            || x16.dtype != DType::F16
+            || x16.numel() < p.rows * p.hidden
+        {
+            return Err(wrong_shape());
+        }
+    }
     let v2_lds = hc_up_v2_lds_bytes(p.low_rank);
     let (grid, block, lds_bytes) = if v2 && is_1151 {
         let groups = checked_u32(hc_up_v2_1151_groups(p.rows), "HC read row groups")?;
@@ -3582,6 +3720,15 @@ fn hyper_read_up_wmma_launch(
         ),
         _ => (module, source),
     };
+    let (module, source, entry) = if x16.is_some() {
+        (
+            "hyper_read_up_wmma_gfx1201_k256_x16",
+            HYPER_READ_UP_WMMA_GFX1201_K256_X16_SRC,
+            "hyper_read_up_wmma_bf16_gfx1201_v2_k256_x16",
+        )
+    } else {
+        (module, source, entry)
+    };
     gpu.ensure_kernel_public(module, source, entry)?;
     let mut args = KernargBlob::new();
     args.push_ptr(p.up_weight.buf.as_ptr());
@@ -3591,6 +3738,9 @@ fn hyper_read_up_wmma_launch(
     args.push_i32(hidden);
     args.push_i32(low_rank);
     args.push_i32(rows);
+    if let Some(x16) = x16 {
+        args.push_ptr(x16.buf.as_ptr());
+    }
     args.pad_to(16);
     gpu.launch_blob_recorded(
         entry,
@@ -15323,6 +15473,170 @@ mod tests {
                 );
                 gpu.free_tensor(low).expect("free");
                 gpu.free_tensor(normalized).expect("free");
+            }
+            gpu.free_tensor(up_weight).expect("free");
+        }
+    }
+
+    /// The F16-output HC read tail (`hyper_read_up_wmma_bf16_gfx1201_v2_k256_x16`, the Qwen4-35B MoE
+    /// input's F16 copy) stores the F32 rows the plain `_v2_k256` entry stores and an F16 row that is
+    /// `convert_f32_to_f16` of those rows bit for bit, on random and on special (NaN, inf, zero,
+    /// subnormal, F16-overflow) operand bits at ragged row counts; `take_hc_mixed_f16` hands the
+    /// copy out once, for exactly the buffer the launch wrote, and a later plain launch retires it.
+    #[test]
+    fn hyper_read_up_x16_is_bytewise_convert_f32_to_f16() {
+        let Some(mut gpu) = try_gpu() else {
+            eprintln!("skip: no GPU");
+            return;
+        };
+        if !(gpu.arch == "gfx1201" && gpu.qwen4_f16_wmma_gfx1201()) {
+            eprintln!("skip: needs exact gfx1201");
+            return;
+        }
+        let (hidden, low_rank) = (2048usize, 256usize);
+        let wide = 4 * hidden;
+        let mut state = 0x2545_F491_4F6C_DD1Du64;
+        let mut next = move || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state
+        };
+        const BF16_SPECIAL: [u16; 8] = [
+            0x7fc0, 0xff80, 0x7f80, 0x0000, 0x8000, 0x0001, 0x807f, 0x7f7f,
+        ];
+        const F16_SPECIAL: [u16; 8] = [
+            0x7e00, 0xfc00, 0x7c00, 0x0000, 0x8000, 0x0001, 0x03ff, 0xfbff,
+        ];
+        let bf16 = |next: &mut dyn FnMut() -> u64, special: bool| -> u16 {
+            let r = next();
+            if special && r % 97 == 0 {
+                return BF16_SPECIAL[(r >> 20) as usize % BF16_SPECIAL.len()];
+            }
+            let sign = ((r >> 8) & 1) as u16;
+            let exp = 120 + ((r >> 9) % 8) as u16;
+            (sign << 15) | (exp << 7) | ((r >> 16) & 0x7f) as u16
+        };
+        let f16 = |next: &mut dyn FnMut() -> u64, special: bool| -> u16 {
+            let r = next();
+            if special && r % 53 == 0 {
+                return F16_SPECIAL[(r >> 20) as usize % F16_SPECIAL.len()];
+            }
+            let sign = ((r >> 8) & 1) as u16;
+            // The special run spans the whole F16 exponent range, so the stored rows reach the F16
+            // subnormal range and (after the BF16 rounding of a 65504-class sum) its overflow.
+            let exp = if special {
+                ((r >> 9) % 31) as u16
+            } else {
+                12 + ((r >> 9) % 6) as u16
+            };
+            (sign << 15) | (exp << 10) | ((r >> 16) & 0x3ff) as u16
+        };
+        let upload = |gpu: &Gpu, bits: &[u16], dtype: DType| -> GpuTensor {
+            let bytes: Vec<u8> = bits.iter().flat_map(|b| b.to_le_bytes()).collect();
+            let mut t = gpu.upload_raw(&bytes, &[bytes.len()]).expect("upload");
+            t.dtype = dtype;
+            t.shape = vec![bits.len()];
+            t
+        };
+        for special in [false, true] {
+            let w: Vec<u16> = (0..wide * low_rank)
+                .map(|_| bf16(&mut next, special))
+                .collect();
+            let up_weight = upload(&gpu, &w, DType::BF16);
+            for rows in [128usize, 129, 2048, 4099] {
+                assert!(
+                    hyper_read_up_wmma_x16_applies(&gpu, rows, hidden, low_rank),
+                    "the F16 output entry is admitted at rows {rows}"
+                );
+                let l: Vec<u16> = (0..rows * low_rank)
+                    .map(|_| bf16(&mut next, special))
+                    .collect();
+                let n: Vec<u16> = (0..rows * wide).map(|_| f16(&mut next, special)).collect();
+                let low = upload(&gpu, &l, DType::BF16);
+                let normalized = upload(&gpu, &n, DType::F16);
+                let elems = rows * hidden;
+                macro_rules! read {
+                    ($mixed:expr) => {
+                        HyperReadUpFused {
+                            up_weight: &up_weight,
+                            low: &low,
+                            normalized: &normalized,
+                            mixed: $mixed,
+                            rows,
+                            hidden,
+                            low_rank,
+                            normalized_bf16: true,
+                        }
+                    };
+                }
+                let f32_bits = |gpu: &Gpu, t: &GpuTensor| -> Vec<u32> {
+                    gpu.download_f32(t)
+                        .expect("download")
+                        .iter()
+                        .map(|v| v.to_bits())
+                        .collect()
+                };
+                // The plain `_v2_k256` entry.
+                let plain = gpu.zeros(&[elems], DType::F32).expect("plain");
+                hyper_read_up_wmma(&mut gpu, &read!(&plain)).expect("plain launch");
+                let plain_bits = f32_bits(&gpu, &plain);
+                // The F16-output entry into a caller buffer, against the real convert launch.
+                let mixed = gpu.zeros(&[elems], DType::F32).expect("mixed");
+                let x16 = gpu.zeros(&[elems], DType::F16).expect("x16");
+                hyper_read_up_wmma_x16(&mut gpu, &read!(&mixed), &x16).expect("x16 launch");
+                assert!(
+                    f32_bits(&gpu, &mixed) == plain_bits,
+                    "x16 entry stores different F32 rows (rows {rows}, special {special})"
+                );
+                let converted = gpu.zeros(&[elems], DType::F16).expect("converted");
+                gpu.convert_f32_to_f16_into(&mixed, &converted, elems)
+                    .expect("convert");
+                let got = gpu.download_f16_bits(&x16).expect("download");
+                let want = gpu.download_f16_bits(&converted).expect("download");
+                let differ = got.iter().zip(&want).filter(|(g, w)| g != w).count();
+                assert_eq!(
+                    differ, 0,
+                    "F16 copy differs from convert_f32_to_f16 in {differ} of {elems} words \
+                     (rows {rows}, special {special})"
+                );
+                println!(
+                    "hyper_read_up_x16 rows={rows} special={special} {elems} words byte-equal ({} NaN, {} inf rows words)",
+                    want.iter().filter(|b| (**b & 0x7c00) == 0x7c00 && (**b & 0x3ff) != 0).count(),
+                    want.iter().filter(|b| (**b & 0x7fff) == 0x7c00).count()
+                );
+                // The scratch path the MoE takes.
+                let scratch_mixed = gpu.zeros(&[elems], DType::F32).expect("scratch mixed");
+                assert!(gpu
+                    .hyper_read_up_wmma_into_f16(&read!(&scratch_mixed))
+                    .expect("scratch launch"));
+                assert!(
+                    gpu.take_hc_mixed_f16(&mixed, elems).is_none(),
+                    "the copy is only for the buffer the launch wrote"
+                );
+                let view = gpu
+                    .take_hc_mixed_f16(&scratch_mixed, elems)
+                    .expect("the copy of the launched buffer");
+                assert_eq!(view.dtype, DType::F16);
+                assert_eq!(gpu.download_f16_bits(&view).expect("download"), want);
+                assert!(
+                    gpu.take_hc_mixed_f16(&scratch_mixed, elems).is_none(),
+                    "the copy is handed out once"
+                );
+                // A plain launch (or the dispatcher's clear) retires the copy.
+                assert!(gpu
+                    .hyper_read_up_wmma_into_f16(&read!(&scratch_mixed))
+                    .expect("scratch launch"));
+                hyper_read_up_wmma(&mut gpu, &read!(&plain)).expect("plain launch");
+                assert!(gpu.take_hc_mixed_f16(&scratch_mixed, elems).is_none());
+                assert!(gpu
+                    .hyper_read_up_wmma_into_f16(&read!(&scratch_mixed))
+                    .expect("scratch launch"));
+                gpu.clear_hc_mixed_f16();
+                assert!(gpu.take_hc_mixed_f16(&scratch_mixed, elems).is_none());
+                for t in [plain, mixed, x16, converted, scratch_mixed, low, normalized] {
+                    gpu.free_tensor(t).expect("free");
+                }
             }
             gpu.free_tensor(up_weight).expect("free");
         }

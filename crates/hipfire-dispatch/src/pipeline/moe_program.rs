@@ -1421,10 +1421,16 @@ impl<'a> SealedMoeOp<'a> {
                         if super::natural_f16_shared_x(gpu, params) {
                             // One F16 conversion of `x_norm_batch` for the router, the selector and
                             // the shared gate/up; the shared gate/up stage reads it from the state.
+                            // The HC read tail that produced `x_norm_batch` may have stored the
+                            // conversion already (bytewise `convert_f32_to_f16` of it): then no
+                            // convert launches here.
                             let (k, n) = (prelude.router.k, params.batch_size);
-                            let x16 = gpu
-                                .qwen4_convert_f16_x(params.x_norm_batch, n * k)
-                                .map_err(|e| DispatchError::Hip(e.to_string()))?;
+                            let x16 = match gpu.take_hc_mixed_f16(params.x_norm_batch, n * k) {
+                                Some(x16) => x16,
+                                None => gpu
+                                    .qwen4_convert_f16_x(params.x_norm_batch, n * k)
+                                    .map_err(|e| DispatchError::Hip(e.to_string()))?,
+                            };
                             let launched = gpu
                                 .gemm_bf16_xf32_f16_wmma_qwen4_groups_x16(
                                     &[&[(

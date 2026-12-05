@@ -3468,6 +3468,8 @@ impl Gpu {
                 ggml: Default::default(),
                 q8x_act: None,
                 mq6_fp8_x_rot: None,
+                hc_mixed_f16: None,
+                hc_mixed_f16_of: None,
                 fp16_x_scratch: None,
                 fp16_x_scratch_bytes: 0,
                 lane_wmma_scratch: None,

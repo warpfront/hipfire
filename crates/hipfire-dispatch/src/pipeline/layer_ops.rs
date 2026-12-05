@@ -1643,14 +1643,28 @@ pub fn hyper_read_prenorm_applies(
 
 /// [`execute_hyper_read_paired`] for a read whose `hyper_norm_gate_outputs`
 /// already ran (the HC row fold wrote its F16 normalized row and `write`'s
-/// gates).  Requires [`hyper_read_prenorm_applies`].
+/// gates).  Requires [`hyper_read_prenorm_applies`].  `mixed_f16`: the read's
+/// F32 `mixed` rows feed a MoE that converts them to F16, so the read tail also
+/// stores that copy when its route admits (`Gpu::take_hc_mixed_f16` hands it on;
+/// nothing changes when the route declines).
 pub fn execute_hyper_read_prenormed(
     gpu: &mut Gpu,
     read: &HyperReadOp<'_>,
     write: &HyperWriteOp<'_>,
+    mixed_f16: bool,
 ) -> Result<(), DispatchError> {
     let mut written = false;
-    execute_hyper_read_inner(gpu, read, false, None, Some(write), &mut written, true)?;
+    execute_hyper_read_core(
+        gpu,
+        read,
+        false,
+        None,
+        Some(write),
+        &mut written,
+        true,
+        None,
+        mixed_f16,
+    )?;
     if written {
         Ok(())
     } else {
@@ -2008,6 +2022,7 @@ fn execute_hyper_read_inner(
         gates_written,
         prenormed,
         None,
+        false,
     )
 }
 
@@ -2024,6 +2039,7 @@ fn execute_hyper_read_core(
     gates_written: &mut bool,
     prenormed: bool,
     staged_norm: Option<GpuTensor>,
+    mixed_f16: bool,
 ) -> Result<(), DispatchError> {
     // The HC8 sidecar (`DType::HC8E4M3Row`, exact gfx1201): decode / verify rows read the E4M3
     // weights through the PeaceMaker `hc8_gemm`; prefill-class rows get exact BF16 operands.
@@ -2436,6 +2452,11 @@ fn execute_hyper_read_core(
             normalized_bf16,
         };
         if wmma_read {
+            // The MoE this read feeds converts `mixed` to F16 itself unless the read tail stores the
+            // F16 copy (`mixed_f16`): bytewise `convert_f32_to_f16` of the same F32 rows.
+            if mixed_f16 && hip(gpu.hyper_read_up_wmma_into_f16(&read))? {
+                return Ok(());
+            }
             return hip(hyper_read_up_wmma(gpu, &read));
         }
         // The next step rotates `mixed` into `rotated` first: the HC read tail writes that
@@ -3029,6 +3050,7 @@ pub fn execute_hyper_write_then_read(
         &mut false,
         false,
         staged_norm,
+        false,
     )?;
     Ok(Some(next_gates.is_some()))
 }

@@ -692,7 +692,8 @@ impl Gpu {
             mq_x_rot,
             argmax_host,
             gemv_residual_tmp,
-            mq6_fp8_x_rot
+            mq6_fp8_x_rot,
+            hc_mixed_f16
         );
         buf!(
             mq_x_rot_fp8,

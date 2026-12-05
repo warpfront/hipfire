@@ -370,6 +370,13 @@ pub struct ScratchState {
     /// producer's rotated-row output, `[batch * k]`; the in-register producer
     /// never writes it). Lazily allocated, grown on demand, never shrunk.
     pub mq6_fp8_x_rot: Option<GpuTensor>,
+    /// F16 copy of the F32 `mixed` rows the gfx1201 HC read tail stores for the Qwen4-35B MoE input
+    /// (`Gpu::hyper_read_up_wmma_into_f16`), `[rows * hidden]`. Lazily allocated, grown on demand,
+    /// never shrunk.
+    pub hc_mixed_f16: Option<GpuTensor>,
+    /// The F32 buffer address and element count [`Self::hc_mixed_f16`] is the copy of, while no
+    /// launch rewrote it (`Gpu::take_hc_mixed_f16`).
+    pub hc_mixed_f16_of: Option<(usize, usize)>,
     pub fp16_x_scratch: Option<DeviceBuffer>,
     pub fp16_x_scratch_bytes: usize,
     /// Fixed-size split-K scratch of the lane WMMA route (`crate::lane_wmma`): allocated lazily on
@@ -2199,6 +2206,38 @@ impl ScratchState {
                 buf: hip.malloc(needed_bytes)?,
                 shape: vec![min_elems],
                 dtype: DType::F32,
+            });
+        }
+        Ok(())
+    }
+
+    /// Ensure the HC read tail's F16 copy of `mixed` ([`Self::hc_mixed_f16`]) holds at least
+    /// `min_elems` F16 values (grow-on-demand like [`Self::ensure_mq6_fp8_x_rot`]: the `Gpu` caller
+    /// invalidated captured graphs first when it will grow). A growth drops the record of the old
+    /// contents.
+    pub fn ensure_hc_mixed_f16(
+        &mut self,
+        hip: &HipRuntime,
+        device_id: i32,
+        min_elems: usize,
+    ) -> HipResult<()> {
+        crate::graph::bind_thread(hip, device_id)?;
+        let needed_bytes = min_elems * 2;
+        let needs_grow = self
+            .hc_mixed_f16
+            .as_ref()
+            .is_none_or(|t| t.buf.size() < needed_bytes);
+        if needs_grow {
+            self.hc_mixed_f16_of = None;
+            if let Some(old) = self.hc_mixed_f16.take() {
+                hip.device_synchronize()?;
+                note_scratch_growth();
+                let _ = hip.free(old.buf);
+            }
+            self.hc_mixed_f16 = Some(GpuTensor {
+                buf: hip.malloc(needed_bytes)?,
+                shape: vec![min_elems],
+                dtype: DType::F16,
             });
         }
         Ok(())

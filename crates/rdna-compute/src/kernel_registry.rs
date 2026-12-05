@@ -4042,6 +4042,12 @@ pub fn entries(arch: &str, extra_flags: &str) -> Result<Vec<KernelEntry>, Regist
             crate::tensor_ops::HYPER_READ_UP_WMMA_GFX1201_K256_SRC,
             ["hyper_read_up_wmma_bf16_gfx1201_v2_k256"]
         );
+        // The same entry with a trailing F16 output of `mixed` (the 35B MoE input's F16 copy).
+        add!(
+            "hyper_read_up_wmma_gfx1201_k256_x16",
+            crate::tensor_ops::HYPER_READ_UP_WMMA_GFX1201_K256_X16_SRC,
+            ["hyper_read_up_wmma_bf16_gfx1201_v2_k256_x16"]
+        );
         add!(
             "mq_rotate_x_i4",
             kernels::MQ_ROTATE_X_I4_SRC,
@@ -12456,7 +12462,7 @@ mod tests {
         }
         // The Qwen4-35B-A3B shapes of the HC prefill kernels: the same sources as the Flash-Next
         // modules built with their shape constants defined ahead of them, one new symbol each.
-        const HC_35B_SHAPE_ADDED_MODULES: [(&str, &str); 4] = [
+        const HC_35B_SHAPE_ADDED_MODULES: [(&str, &str); 5] = [
             (
                 "qwen4_hc_down_fused_m256",
                 "qwen4_hc_down_fused_m256_b64_k32",
@@ -12464,6 +12470,10 @@ mod tests {
             (
                 "hyper_read_up_wmma_gfx1201_k256",
                 "hyper_read_up_wmma_bf16_gfx1201_v2_k256",
+            ),
+            (
+                "hyper_read_up_wmma_gfx1201_k256_x16",
+                "hyper_read_up_wmma_bf16_gfx1201_v2_k256_x16",
             ),
             ("hc_row_fold_h2048", "hc_row_write_norm_gate_h2048_gfx1201"),
             ("hc_row_fold_h2048_k8", "hc_row_fold_moe_k8_gfx1201"),
