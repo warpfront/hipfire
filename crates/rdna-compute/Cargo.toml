@@ -1443,3 +1443,8 @@ required-features = ["lab"]
 [[example]]
 name = "q8_flash_head96_test"
 required-features = ["lab"]
+
+# Gemma 4 lane kernel oracle (HIPF-545); run with --features lab.
+[[example]]
+name = "verify_gemma4_lanes"
+required-features = ["lab"]
