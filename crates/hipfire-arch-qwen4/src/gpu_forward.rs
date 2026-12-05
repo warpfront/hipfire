@@ -2397,6 +2397,8 @@ pub(crate) mod ep_reserve_scratch;
 pub(crate) mod ep_tail_borrow;
 pub(crate) mod ep_wave;
 pub mod g942_lanes;
+#[cfg(test)]
+mod t0_oracle;
 pub use ep_tail_borrow::{
     parse_ep_tail_borrow_knob, qwen4_ep_tail_borrow_forward_bytes, qwen4_ep_tail_borrow_plan,
     qwen4_set_ep_tail_borrow_plan, resolve_ep_tail_borrow, EpTailBorrowFacts, EpTailBorrowKnob,
@@ -11574,6 +11576,23 @@ fn qwen4_verify_tapes_from_env() -> Option<rdna_compute::retained_keys::Retained
     ))
 }
 
+/// Test-only planted fault: bind the ring-half tape of the first half to every
+/// half (no tape selection, no identity gate). Only the T0 oracle sets it.
+#[cfg(test)]
+pub(crate) static PLANT_WRONG_HALF_TAPE: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+fn plant_wrong_half_tape() -> bool {
+    #[cfg(test)]
+    {
+        PLANT_WRONG_HALF_TAPE.load(std::sync::atomic::Ordering::SeqCst)
+    }
+    #[cfg(not(test))]
+    {
+        false
+    }
+}
+
 /// A retained-tape controller parked off `Gpu::replay`.
 struct ParkedTape(rdna_compute::replay::ReplayController);
 
@@ -16707,6 +16726,25 @@ impl Qwen4GpuForward {
     /// capture.
     const MAX_PARKED_RETAINED_TAPES: usize = 3;
 
+    /// The tapes parked beside the one on `Gpu::replay`, by identity.
+    #[cfg(test)]
+    pub(crate) fn parked_retained_tapes(
+        &self,
+    ) -> impl Iterator<Item = (&str, &rdna_compute::replay::ReplayController)> {
+        self.retained_tapes
+            .iter()
+            .map(|(identity, tape)| (identity.as_str(), &tape.0))
+    }
+
+    /// Release every parked tape (test: a fresh lifecycle per arm).
+    #[cfg(test)]
+    pub(crate) fn reset_parked_retained_tapes(&mut self) {
+        for (_, tape) in &mut self.retained_tapes {
+            let _ = tape.0.shutdown();
+        }
+        self.retained_tapes.clear();
+    }
+
     /// Put the retained tape recorded under `identity` on `Gpu::replay`.
     ///
     /// A tape bakes the GDN ring slot it was recorded at and the wide-hidden
@@ -16724,6 +16762,9 @@ impl Qwen4GpuForward {
         identity: Option<&str>,
     ) {
         let Some(identity) = identity else { return };
+        if plant_wrong_half_tape() {
+            return;
+        }
         let Some(active) = gpu
             .replay
             .route_identity(QWEN4_GDN_SLOT_IDENTITY_KEY)
@@ -19226,7 +19267,9 @@ impl Qwen4GpuForward {
                 && gpu
                     .replay
                     .route_identity(QWEN4_GDN_SLOT_IDENTITY_KEY)
-                    .is_none_or(|latched| gdn_slot.as_deref() == Some(latched));
+                    .is_none_or(|latched| {
+                        plant_wrong_half_tape() || gdn_slot.as_deref() == Some(latched)
+                    });
             // `HIPFIRE_QWEN4_CUT_LAYERS` is the cut-safe eager schedule: refuse
             // every route that would execute the program some other way.
             if cut_layers.is_some() {
@@ -19343,15 +19386,20 @@ impl Qwen4GpuForward {
                 for layer in moe.iter().flatten() {
                     layer.validate_cache_replay_binding()?;
                 }
-                if let Err(reason) = gpu.replay.validate_route_identities(|key| {
-                    if key == QWEN4_GDN_SLOT_IDENTITY_KEY {
-                        return gdn_slot.as_deref();
-                    }
-                    moe.iter().flatten()
-                        .flat_map(|layer| layer.retained_identities.iter())
-                        .find(|(bound, _)| *bound == key)
-                        .map(|(_, identity)| identity.as_str())
-                }) {
+                let identities = if plant_wrong_half_tape() {
+                    Ok(())
+                } else {
+                    gpu.replay.validate_route_identities(|key| {
+                        if key == QWEN4_GDN_SLOT_IDENTITY_KEY {
+                            return gdn_slot.as_deref();
+                        }
+                        moe.iter().flatten()
+                            .flat_map(|layer| layer.retained_identities.iter())
+                            .find(|(bound, _)| *bound == key)
+                            .map(|(_, identity)| identity.as_str())
+                    })
+                };
+                if let Err(reason) = identities {
                     gpu.replay.poison(format!("Qwen4 retained route binding changed: {reason}"));
                     return Err(invalid(format!("Qwen4 retained replay refused: {reason}")));
                 }
