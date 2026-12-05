@@ -360,10 +360,9 @@ dense-TP route now runs its decode mixers through this arm.
 
 ### What stays on the hand route
 
-The product dense-TP route (`EpArch::Qwen35DenseTp` serve, bench, MTP and
-DFlash dense TP) stays on `forward_{scratch,prefill}_dense_tp*` until the
-generic engine has what it uses: per-segment hipGraph capture and replay of
-decode, the uneven TP3/TP5 layouts (Q-group splits and replicated KV heads),
-the peer-rooted reduction route, and the verify captures (hidden-state ring,
-GDN tape, row capture and state rollback) that MTP and DFlash need. Each is
-an executor capability, not a Qwen3.5 one.
+The generic route serves AR by default for even layouts. On qualified TP2
+and TP4 pairs, it uses whole-token hipGraphs instead of per-segment graphs.
+The `mesh` override also accepts uneven layouts for comparison. `auto`
+keeps those layouts and MTP on the hand route. The TP2 DFlash diagnostic,
+not the daemon, still uses the hand verify path. Keep the hand route until
+the verify and physical gates in HIPF-147 pass.

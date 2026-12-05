@@ -5,12 +5,11 @@
 //! Qwen3.5/3.6/3.8 dense tensor parallelism on the generic mesh executor
 //! (#927 item 4).
 //!
-//! Each TP rank holds an even contiguous block of every head set (query, KV,
-//! DeltaNet key and value heads) and of the FFN intermediate
-//! ([`tp_rank_layouts`], the hand route's `dense_tp_rank_layouts` restricted
-//! to even splits). The split plan ([`qwen35_tp_plan`]) runs the embedding
-//! replicated and the head on rank 0 only (`Pin(Output)`). Per layer the
-//! mixer (`SplitRule::HeadMixer`)
+//! Each TP rank holds the hand route's balanced whole-unit head and FFN ranges
+//! ([`tp_rank_layouts`]); uneven plans declare exact weight slices, while even
+//! plans keep contiguous splits. The split plan ([`qwen35_tp_plan`]) runs the
+//! embedding replicated and the head on rank 0 only (`Pin(Output)`). Per layer
+//! the mixer (`SplitRule::HeadMixer`)
 //! writes this rank's output-projection partial into
 //! [`QWEN35_MIX_OUT_RESOURCE`] and the FFN (`SplitRule::GatedMlp`, `Product`
 //! ladder) into [`QWEN35_FFN_OUT_RESOURCE`]; the residual `Accumulate` after
@@ -68,8 +67,16 @@ use hipfire_runtime::multi_gpu::executor::{
 use hipfire_runtime::multi_gpu::transport::EdgeDescriptor;
 use hipfire_runtime::multi_gpu::{Gpus, TpGraphStep};
 use hipfire_runtime::tp_shard::{ExpertAssign, ShardConfig};
-use hipfire_runtime::weight_manifest::{plan_manifest, PinTarget, ShardPolicy, WeightEntry};
+use hipfire_runtime::weight_manifest::{
+    plan_manifest, PinTarget, ShardPolicy, TpSlices, WeightEntry,
+};
 use rdna_compute::{DType, Gpu};
+
+mod verify;
+#[cfg(test)]
+mod verify_oracle;
+
+use verify::VerifyBuffers;
 
 type Result<T, E = String> = std::result::Result<T, E>;
 
@@ -363,34 +370,155 @@ fn tp_program(
     Ok((graph, ops, entries))
 }
 
-/// Rank layouts of a `parts`-way dense TP mesh: the hand route's static
-/// layouts (`dense_tp_rank_layouts`), admitted only when every split is an
-/// even contiguous block (the splitter's `Split` layout): query, KV, key and
-/// value heads and the FFN intermediate each divide by `parts`.
+/// Rank layouts of a `parts`-way dense TP mesh, including uneven and
+/// replicated ranges from [`dense_tp_rank_layouts`].
 pub fn tp_rank_layouts(config: &Qwen35Config, parts: usize) -> Result<Vec<DenseTpRankLayout>> {
     let shard =
         ShardConfig::new(parts, false, 0, ExpertAssign::Stride).map_err(|e| format!("{e:?}"))?;
-    let layouts = dense_tp_rank_layouts(config, &shard)?;
-    let even = |range: &std::ops::Range<usize>, total: usize, rank: usize| {
-        total % parts == 0 && *range == (rank * total / parts..(rank + 1) * total / parts)
-    };
-    for (rank, l) in layouts.iter().enumerate() {
-        if !(even(&l.q_head_range, config.n_heads, rank)
-            && even(&l.kv_head_range, config.n_kv_heads, rank)
-            && even(&l.delta_key_head_range, config.linear_num_key_heads, rank)
-            && even(
-                &l.delta_value_head_range,
-                config.linear_num_value_heads,
-                rank,
-            )
-            && even(&l.ffn_hidden_range, config.hidden_dim, rank))
-        {
-            return Err(format!(
-                "Qwen3.5 TP{parts}: rank {rank} layout {l:?} is not an even head/FFN split"
-            ));
+    dense_tp_rank_layouts(config, &shard)
+}
+
+/// Whether these layouts use the hand route's original even contiguous split.
+pub fn tp_layouts_are_even(config: &Qwen35Config, layouts: &[DenseTpRankLayout]) -> bool {
+    let parts = layouts.len();
+    parts >= 2
+        && layouts.iter().enumerate().all(|(rank, layout)| {
+            let even = |range: &std::ops::Range<usize>, total: usize| {
+                total % parts == 0 && *range == (rank * total / parts..(rank + 1) * total / parts)
+            };
+            layout.rank == rank
+                && even(&layout.q_head_range, config.n_heads)
+                && even(&layout.kv_head_range, config.n_kv_heads)
+                && even(&layout.delta_key_head_range, config.linear_num_key_heads)
+                && even(
+                    &layout.delta_value_head_range,
+                    config.linear_num_value_heads,
+                )
+                && even(&layout.ffn_hidden_range, config.hidden_dim)
+        })
+}
+
+fn tp_slices(
+    layouts: &[DenseTpRankLayout],
+    ranges: impl Fn(&DenseTpRankLayout) -> Vec<std::ops::Range<usize>>,
+) -> TpSlices {
+    layouts.iter().map(ranges).collect::<Vec<_>>().into()
+}
+
+fn column_slice_policy(
+    layouts: &[DenseTpRankLayout],
+    range: impl Fn(&DenseTpRankLayout) -> std::ops::Range<usize>,
+) -> ShardPolicy {
+    ShardPolicy::ColumnSlices(tp_slices(layouts, |layout| vec![range(layout)]))
+}
+
+fn row_slice_policy(
+    layouts: &[DenseTpRankLayout],
+    range: impl Fn(&DenseTpRankLayout) -> std::ops::Range<usize>,
+) -> ShardPolicy {
+    ShardPolicy::RowSlices(tp_slices(layouts, |layout| vec![range(layout)]))
+}
+
+fn uneven_weight_policy(
+    config: &Qwen35Config,
+    kind: LayerType,
+    layouts: &[DenseTpRankLayout],
+    name: &str,
+) -> Option<ShardPolicy> {
+    match (kind, name) {
+        (LayerType::LinearAttention, "linear_attn.in_proj_qkv") => {
+            let key_width = config.linear_key_head_dim;
+            let value_width = config.linear_value_head_dim;
+            let key_dim = config.linear_num_key_heads * key_width;
+            Some(ShardPolicy::ColumnSlices(tp_slices(layouts, |layout| {
+                let key = &layout.delta_key_head_range;
+                let value = &layout.delta_value_head_range;
+                vec![
+                    key.start * key_width..key.end * key_width,
+                    key_dim + key.start * key_width..key_dim + key.end * key_width,
+                    2 * key_dim + value.start * value_width..2 * key_dim + value.end * value_width,
+                ]
+            })))
+        }
+        (LayerType::LinearAttention, "linear_attn.in_proj_z") => {
+            let width = config.linear_value_head_dim;
+            Some(column_slice_policy(layouts, |layout| {
+                layout.delta_value_head_range.start * width
+                    ..layout.delta_value_head_range.end * width
+            }))
+        }
+        (LayerType::LinearAttention, "linear_attn.in_proj_b" | "linear_attn.in_proj_a") => {
+            Some(column_slice_policy(layouts, |layout| {
+                layout.delta_value_head_range.clone()
+            }))
+        }
+        (LayerType::LinearAttention, "linear_attn.out_proj") => {
+            let width = config.linear_value_head_dim;
+            Some(row_slice_policy(layouts, |layout| {
+                layout.delta_value_head_range.start * width
+                    ..layout.delta_value_head_range.end * width
+            }))
+        }
+        (LayerType::FullAttention, "self_attn.q_proj") => {
+            let width = 2 * config.head_dim;
+            Some(column_slice_policy(layouts, |layout| {
+                layout.q_head_range.start * width..layout.q_head_range.end * width
+            }))
+        }
+        (LayerType::FullAttention, "self_attn.k_proj" | "self_attn.v_proj") => {
+            let width = config.head_dim;
+            Some(column_slice_policy(layouts, |layout| {
+                layout.kv_head_range.start * width..layout.kv_head_range.end * width
+            }))
+        }
+        (LayerType::FullAttention, "self_attn.o_proj") => {
+            let width = config.head_dim;
+            Some(row_slice_policy(layouts, |layout| {
+                layout.q_head_range.start * width..layout.q_head_range.end * width
+            }))
+        }
+        (_, "mlp.gate_proj" | "mlp.up_proj") => Some(column_slice_policy(layouts, |layout| {
+            layout.ffn_hidden_range.clone()
+        })),
+        (_, "mlp.down_proj") => Some(row_slice_policy(layouts, |layout| {
+            layout.ffn_hidden_range.clone()
+        })),
+        _ => None,
+    }
+}
+
+fn qwen35_tp_plan_with_layouts(
+    config: &Qwen35Config,
+    dtypes: &[Vec<DType>],
+    mesh: &DeviceMesh,
+    layouts: &[DenseTpRankLayout],
+) -> Result<SplitPlan> {
+    if mesh.n_devices() < 2 || mesh.size_of(DimKind::Tp) != mesh.n_devices() {
+        return Err("Qwen3.5 TP plan needs a pure TP mesh of two or more devices".into());
+    }
+    if layouts.len() != mesh.n_devices() {
+        return Err("Qwen3.5 TP layout count does not match the mesh".into());
+    }
+    let (graph, _, mut entries) = tp_program(config, dtypes)?;
+    if !tp_layouts_are_even(config, layouts) {
+        for entry in &mut entries {
+            let Some(layer) = entry.layer else {
+                continue;
+            };
+            let Some(policy) =
+                uneven_weight_policy(config, config.layer_types[layer], layouts, &entry.name)
+            else {
+                return Err(format!(
+                    "Qwen3.5 TP has no uneven slice map for {} layer {layer}",
+                    entry.name
+                ));
+            };
+            entry.policy = policy;
         }
     }
-    Ok(layouts)
+    let placement = BandPlacement::uniform(mesh, config.n_layers)?;
+    let plan = plan_manifest(&entries, &[], mesh, config.n_layers, &placement)?;
+    split_program(&graph, &plan, mesh).map_err(|error| format!("Qwen3.5 TP split: {error}"))
 }
 
 /// The TP split plan of the program on a pure TP `mesh`; `dtypes` as
@@ -403,10 +531,8 @@ pub fn qwen35_tp_plan(
     if mesh.n_devices() < 2 || mesh.size_of(DimKind::Tp) != mesh.n_devices() {
         return Err("Qwen3.5 TP plan needs a pure TP mesh of two or more devices".into());
     }
-    let (graph, _, entries) = tp_program(config, dtypes)?;
-    let placement = BandPlacement::uniform(mesh, config.n_layers)?;
-    let plan = plan_manifest(&entries, &[], mesh, config.n_layers, &placement)?;
-    split_program(&graph, &plan, mesh).map_err(|error| format!("Qwen3.5 TP split: {error}"))
+    let layouts = tp_rank_layouts(config, mesh.n_devices())?;
+    qwen35_tp_plan_with_layouts(config, dtypes, mesh, &layouts)
 }
 
 /// [`qwen35_tp_plan`] of the shards `ranks` hold on the pure TP `mesh`.
@@ -418,7 +544,9 @@ pub fn qwen35_tp_plan_for_ranks(
     let first = ranks
         .first()
         .ok_or("Qwen3.5 TP plan needs at least one rank")?;
-    qwen35_tp_plan(config, &layer_dtypes(&first.weights)?, mesh)
+    let dtypes = layer_dtypes(&first.weights)?;
+    let layouts: Vec<_> = ranks.iter().map(|rank| rank.layout.clone()).collect();
+    qwen35_tp_plan_with_layouts(config, &dtypes, mesh, &layouts)
 }
 
 /// Per layer, the payload dtypes of the declared weights in [`tp_program`]
@@ -567,7 +695,7 @@ impl Qwen35TpRank {
         &self.scratch.logits
     }
 
-    /// Tokens committed so far.
+    /// Forwarded tokens. A verify epoch includes its tentative rows.
     pub fn position(&self) -> usize {
         self.position
     }
@@ -620,10 +748,9 @@ pub struct Qwen35TpProgram {
 
 impl Qwen35TpProgram {
     /// Validate before any submission: two or more ranks of one global config,
-    /// rank `i` loaded (by [`Qwen35TpRank::load`]) as the `i`-th even head
-    /// and FFN block ([`tp_rank_layouts`]), one weight dtype set, and `plan`
-    /// the TP plan of exactly these shards. `tp_epoch` is
-    /// `Gpus::mesh_tp_epoch()`.
+    /// rank `i` loaded (by [`Qwen35TpRank::load`]) with the `i`-th layout
+    /// ([`tp_rank_layouts`]), one weight dtype set, and `plan` the TP plan of
+    /// exactly these shards. `tp_epoch` is `Gpus::mesh_tp_epoch()`.
     pub fn new(
         global: &Qwen35Config,
         ranks: &[Qwen35TpRank],
@@ -646,9 +773,15 @@ impl Qwen35TpProgram {
         }
         let (_, ops, _) = tp_program(global, &dtypes)?;
         let mesh = DeviceMesh::rect(&[(DimKind::Tp, parts)]).map_err(|e| format!("{e:?}"))?;
-        let expected = qwen35_tp_plan(global, &dtypes, &mesh)?;
+        let expected = qwen35_tp_plan_with_layouts(global, &dtypes, &mesh, &layouts)?;
         if expected.ranks != plan.ranks || expected.collectives != plan.collectives {
             return Err("Qwen3.5 TP plan is not the plan of these shards".into());
+        }
+        if expected.resources != plan.resources {
+            return Err("Qwen3.5 TP resource layouts do not match these shards".into());
+        }
+        if expected.weight_slices != plan.weight_slices {
+            return Err("Qwen3.5 TP weight slices do not match these shards".into());
         }
         let segments: Vec<Vec<std::ops::Range<u32>>> = plan
             .ranks
@@ -756,7 +889,7 @@ impl Qwen35TpProgram {
         for (owner, rank) in ranks.iter_mut().enumerate() {
             let gpu = &mut gpus.devices[owner];
             gpu.bind_thread().map_err(|e| e.to_string())?;
-            Qwen35TpBindings::run_op(rank, gpu, TpOp::Embed, epoch, tokens)?;
+            Qwen35TpBindings::run_op(rank, gpu, TpOp::Embed, epoch, tokens, None, None)?;
         }
         let barriers = plan.collectives.len();
         let mut ticket = None;
@@ -888,13 +1021,14 @@ fn validate_epoch(
     }
     let admitted = match epoch.route {
         MeshRoute::Decode => rows == 1,
-        MeshRoute::Prefill => rows >= 1 && ranks.iter().all(|rank| rows <= rank.pbs.max_batch),
-        _ => false,
+        MeshRoute::Prefill | MeshRoute::Verify => {
+            rows >= 1 && ranks.iter().all(|rank| rows <= rank.pbs.max_batch)
+        }
     };
     if !admitted || epoch.route_rows != rows {
         return Err(format!(
-            "Qwen3.5 TP admits single-token decode and prefill epochs within the batch \
-             scratch only, got {:?} over {rows} rows",
+            "Qwen3.5 TP admits single-token decode, prefill and verify epochs within the batch \
+             scratch, got {:?} over {rows} rows",
             epoch.route
         ));
     }
@@ -934,6 +1068,7 @@ pub struct Qwen35TpBindings<'a> {
     tokens: &'a [u32],
     tp_epoch: u64,
     prepared: Option<ForwardEpoch>,
+    verify: Option<VerifyBuffers<'a>>,
     /// The embeds already ran outside the whole-token graph this epoch runs
     /// in ([`Self::embedded_whole_token`]).
     embedded: bool,
@@ -956,6 +1091,7 @@ impl<'a> Qwen35TpBindings<'a> {
             tokens: &[],
             tp_epoch: program.tp_epoch,
             prepared: None,
+            verify: None,
             embedded: false,
         }
     }
@@ -992,21 +1128,23 @@ impl<'a> Qwen35TpBindings<'a> {
         op: TpOp,
         epoch: &ForwardEpoch,
         tokens: &[u32],
+        tape: Option<&crate::speculative::GdnTape>,
+        post_norm: Option<&rdna_compute::GpuTensor>,
     ) -> Result<()> {
         let hip = |e: hip_bridge::HipError| e.to_string();
         let dispatch = |e: hipfire_dispatch::types::DispatchError| e.to_string();
         let ctx = DispatchCtx::new(gpu);
         let dims = program::hybrid_dims(&rank.config);
         let (s, n, start) = (&rank.scratch, epoch.actual_rows, rank.position);
-        let prefill = epoch.route == MeshRoute::Prefill;
+        let batched = epoch.route != MeshRoute::Decode;
         let dim = rank.config.dim;
         let q8 = q8_prefill_wmma_enabled(gpu);
-        match (op, prefill) {
+        match (op, batched) {
             (TpOp::Embed, _) => {
                 rank.kv
                     .ensure_mapped_capacity(gpu, start + n)
                     .map_err(hip)?;
-                if !prefill {
+                if !batched {
                     let w = &rank.weights;
                     return prepare_scratch_inputs(gpu, w, &rank.config, tokens[0], start, s)
                         .map_err(hip);
@@ -1066,7 +1204,7 @@ impl<'a> Qwen35TpBindings<'a> {
                         cfg.linear_num_value_heads,
                         cfg.linear_key_head_dim,
                         BatchSemantics::Sequential,
-                        None,
+                        tape.map(program::gdn_tape_view).as_ref(),
                         0,
                         index,
                         q8,
@@ -1126,8 +1264,22 @@ impl<'a> Qwen35TpBindings<'a> {
             }
             (TpOp::Residual, _) => Err("Qwen3.5 TP residual add must be the AllReduceAdd".into()),
             (TpOp::Head, _) => {
+                if let Some(dst) = post_norm {
+                    let src = rank.pbs.x_batch.sub_offset(0, n * dim);
+                    let dst = dst.sub_offset(0, n * dim);
+                    return gpu
+                        .rmsnorm_batched(
+                            &src,
+                            &rank.weights.output_norm,
+                            &dst,
+                            n,
+                            dim,
+                            rank.config.norm_eps,
+                        )
+                        .map_err(hip);
+                }
                 let last;
-                let x = if prefill {
+                let x = if batched {
                     last = rank.pbs.x_batch.sub_offset((n - 1) * dim, dim);
                     &last
                 } else {
@@ -1151,6 +1303,12 @@ impl MeshStepBindings for Qwen35TpBindings<'_> {
     fn prepare_epoch(&mut self, epoch: &ForwardEpoch) -> Result<()> {
         self.prepared = None;
         validate_epoch(self.ranks, self.segments.len(), epoch, self.tokens)?;
+        if epoch.route == MeshRoute::Verify {
+            self.verify
+                .as_ref()
+                .ok_or("Qwen3.5 TP verify needs capture buffers")?
+                .validate(self.ranks, epoch.actual_rows)?;
+        }
         self.cursor.fill(0);
         self.prepared = Some(*epoch);
         Ok(())
@@ -1178,11 +1336,14 @@ impl MeshStepBindings for Qwen35TpBindings<'_> {
         }
         let rank = &mut self.ranks[owner];
         let (table, tokens) = (self.ops, self.tokens);
+        let (tape, post_norm) = self.verify.as_ref().map_or((None, None), |capture| {
+            (capture.tapes.get(owner), Some(capture.post_norm))
+        });
         for op in ops {
             let op = table[op.0 as usize];
             // Inside the whole-token graph the embeds already ran.
             if !(self.embedded && op == TpOp::Embed) {
-                Self::run_op(rank, gpu, op, epoch, tokens)?;
+                Self::run_op(rank, gpu, op, epoch, tokens, tape, post_norm)?;
             }
         }
         self.cursor[owner] = index + 1;
@@ -1212,9 +1373,10 @@ impl MeshStepBindings for Qwen35TpBindings<'_> {
         let (view, into, partial_slot) = match (epoch.route, collective.operand) {
             (MeshRoute::Decode, QWEN35_MIX_OUT_RESOURCE) => (&s.o, &s.x, Some(0)),
             (MeshRoute::Decode, QWEN35_FFN_OUT_RESOURCE) => (&s.ffn_out, &s.x, Some(1)),
-            (MeshRoute::Prefill, QWEN35_MIX_OUT_RESOURCE | QWEN35_FFN_OUT_RESOURCE) => {
-                (&rank.partial, &rank.pbs.x_batch, None)
-            }
+            (
+                MeshRoute::Prefill | MeshRoute::Verify,
+                QWEN35_MIX_OUT_RESOURCE | QWEN35_FFN_OUT_RESOURCE,
+            ) => (&rank.partial, &rank.pbs.x_batch, None),
             _ => return Err("Qwen3.5 TP collective operand is not a mixer or FFN partial".into()),
         };
         Ok(BoundaryIo {
@@ -1413,7 +1575,9 @@ mod tests {
                 }
                 assert_eq!(rank.items, want, "rank {}", rank.device);
             }
-            for (rank, layout) in tp_rank_layouts(&config, parts).unwrap().iter().enumerate() {
+            let layouts = tp_rank_layouts(&config, parts).unwrap();
+            assert!(tp_layouts_are_even(&config, &layouts));
+            for (rank, layout) in layouts.iter().enumerate() {
                 let block = |n: usize| rank * n / parts..(rank + 1) * n / parts;
                 assert_eq!(layout.q_head_range, block(8));
                 assert_eq!(layout.kv_head_range, block(4));
@@ -1423,23 +1587,265 @@ mod tests {
         }
     }
 
-    /// Three parts split no head count evenly: the rank layout and the
-    /// splitter refuse them. MoE models and a one-device mesh are refused.
+    /// The mesh planner accepts uneven TP3; it refuses MoE and unsupported geometry.
     #[test]
-    fn tp_plan_refusals() {
+    fn tp_plan_accepts_uneven_and_refuses_unsupported() {
         let config = dense_config(0);
+        let layouts = tp_rank_layouts(&config, 3).unwrap();
+        assert!(!tp_layouts_are_even(&config, &layouts));
         let mesh = DeviceMesh::rect(&[(DimKind::Tp, 3)]).unwrap();
-        let error = qwen35_tp_plan(&config, &dtypes(&config), &mesh).unwrap_err();
-        assert!(error.contains("not divisible by Tp=3"), "{error}");
-        let error = tp_rank_layouts(&config, 3).unwrap_err();
-        assert!(error.contains("not an even head/FFN split"), "{error}");
+        let plan = qwen35_tp_plan(&config, &dtypes(&config), &mesh).unwrap();
+        assert_eq!(plan.weight_slices.len(), 31);
+        assert!(tp_rank_layouts(&config, 5).is_err());
 
         let mesh = DeviceMesh::rect(&[(DimKind::Tp, 2)]).unwrap();
         let moe = dense_config(8);
-        let error = qwen35_tp_plan(&moe, &dtypes(&moe), &mesh).unwrap_err();
-        assert!(error.contains("dense models only"), "{error}");
+        assert!(qwen35_tp_plan(&moe, &dtypes(&moe), &mesh).is_err());
         let single = DeviceMesh::single().unwrap();
         assert!(qwen35_tp_plan(&config, &dtypes(&config), &single).is_err());
+    }
+
+    fn uneven_dense_config() -> Qwen35Config {
+        let linear = "linear_attention";
+        let inner = serde_json::json!({ "config": {
+            "hidden_size": 2048,
+            "intermediate_size": 1280,
+            "num_hidden_layers": 4,
+            "num_attention_heads": 8,
+            "num_key_value_heads": 4,
+            "head_dim": 256,
+            "vocab_size": 512,
+            "linear_num_key_heads": 10,
+            "linear_num_value_heads": 20,
+            "linear_key_head_dim": 128,
+            "linear_value_head_dim": 128,
+            "num_experts": 0,
+            "layer_types": [linear, linear, linear, "full_attention"],
+        }});
+        super::super::config::config_from_metadata_json(&inner.to_string()).unwrap()
+    }
+
+    fn expected_policy(column: bool, ranges: Vec<Vec<(usize, usize)>>) -> ShardPolicy {
+        let slices: TpSlices = ranges
+            .into_iter()
+            .map(|rank| rank.into_iter().map(|(start, end)| start..end).collect())
+            .collect::<Vec<Vec<std::ops::Range<usize>>>>()
+            .into();
+        if column {
+            ShardPolicy::ColumnSlices(slices)
+        } else {
+            ShardPolicy::RowSlices(slices)
+        }
+    }
+
+    fn assert_slice_policy(
+        plan: &SplitPlan,
+        graph: &StepGraph,
+        layer: usize,
+        name: &str,
+        column: bool,
+        ranges: Vec<Vec<(usize, usize)>>,
+    ) {
+        if !column {
+            for (start, end) in ranges.iter().flatten() {
+                assert_eq!(*start % ROW_GROUP, 0, "{name} start {start}");
+                assert_eq!(*end % ROW_GROUP, 0, "{name} end {end}");
+            }
+        }
+        let id = graph
+            .resources()
+            .iter()
+            .position(|resource| {
+                matches!(
+                    &resource.class,
+                    ResourceClass::Weight {
+                        name: actual,
+                        layer: Some(actual_layer),
+                        ..
+                    } if actual.as_str() == name && *actual_layer == layer
+                )
+            })
+            .unwrap_or_else(|| panic!("missing {name} layer {layer}"));
+        let policy = plan
+            .weight_slices
+            .iter()
+            .find(|(resource, _)| resource.0 as usize == id)
+            .map(|(_, policy)| policy)
+            .unwrap_or_else(|| panic!("missing slices for {name} layer {layer}"));
+        assert_eq!(
+            policy,
+            &expected_policy(column, ranges),
+            "{name} layer {layer}"
+        );
+    }
+
+    #[test]
+    fn uneven_tp_plans_map_packed_weights_to_exact_rank_ranges() {
+        let config = uneven_dense_config();
+        for parts in [3, 5] {
+            let layouts = tp_rank_layouts(&config, parts).unwrap();
+            assert!(!tp_layouts_are_even(&config, &layouts));
+            for layout in &layouts {
+                let local = super::super::config::local_dense_tp_config(&config, layout);
+                assert_eq!(
+                    (
+                        local.n_heads,
+                        local.n_kv_heads,
+                        local.linear_num_key_heads,
+                        local.linear_num_value_heads,
+                        local.hidden_dim,
+                    ),
+                    (
+                        layout.q_head_range.end - layout.q_head_range.start,
+                        layout.kv_head_range.end - layout.kv_head_range.start,
+                        layout.delta_key_head_range.end - layout.delta_key_head_range.start,
+                        layout.delta_value_head_range.end - layout.delta_value_head_range.start,
+                        layout.ffn_hidden_range.end - layout.ffn_hidden_range.start,
+                    )
+                );
+            }
+            let mesh = DeviceMesh::rect(&[(DimKind::Tp, parts)]).unwrap();
+            let plan = qwen35_tp_plan(&config, &dtypes(&config), &mesh).unwrap();
+            let (graph, _, _) = tp_program(&config, &dtypes(&config)).unwrap();
+            assert_eq!(plan.weight_slices.len(), 31);
+
+            let (
+                delta_qkv,
+                delta_z,
+                delta_heads,
+                delta_out,
+                attention_q,
+                attention_kv,
+                attention_out,
+                ffn,
+            ) = match parts {
+                3 => (
+                    vec![
+                        vec![(0, 512), (1280, 1792), (2560, 3584)],
+                        vec![(512, 896), (1792, 2176), (3584, 4352)],
+                        vec![(896, 1280), (2176, 2560), (4352, 5120)],
+                    ],
+                    vec![vec![(0, 1024)], vec![(1024, 1792)], vec![(1792, 2560)]],
+                    vec![vec![(0, 8)], vec![(8, 14)], vec![(14, 20)]],
+                    vec![vec![(0, 1024)], vec![(1024, 1792)], vec![(1792, 2560)]],
+                    vec![vec![(0, 2048)], vec![(2048, 3072)], vec![(3072, 4096)]],
+                    vec![vec![(0, 512)], vec![(512, 768)], vec![(768, 1024)]],
+                    vec![vec![(0, 1024)], vec![(1024, 1536)], vec![(1536, 2048)]],
+                    vec![vec![(0, 512)], vec![(512, 1024)], vec![(1024, 1280)]],
+                ),
+                5 => (
+                    vec![
+                        vec![(0, 256), (1280, 1536), (2560, 3072)],
+                        vec![(256, 512), (1536, 1792), (3072, 3584)],
+                        vec![(512, 768), (1792, 2048), (3584, 4096)],
+                        vec![(768, 1024), (2048, 2304), (4096, 4608)],
+                        vec![(1024, 1280), (2304, 2560), (4608, 5120)],
+                    ],
+                    vec![
+                        vec![(0, 512)],
+                        vec![(512, 1024)],
+                        vec![(1024, 1536)],
+                        vec![(1536, 2048)],
+                        vec![(2048, 2560)],
+                    ],
+                    vec![
+                        vec![(0, 4)],
+                        vec![(4, 8)],
+                        vec![(8, 12)],
+                        vec![(12, 16)],
+                        vec![(16, 20)],
+                    ],
+                    vec![
+                        vec![(0, 512)],
+                        vec![(512, 1024)],
+                        vec![(1024, 1536)],
+                        vec![(1536, 2048)],
+                        vec![(2048, 2560)],
+                    ],
+                    vec![
+                        vec![(0, 512)],
+                        vec![(512, 1024)],
+                        vec![(1024, 2048)],
+                        vec![(2048, 3072)],
+                        vec![(3072, 4096)],
+                    ],
+                    vec![
+                        vec![(0, 256)],
+                        vec![(0, 256)],
+                        vec![(256, 512)],
+                        vec![(512, 768)],
+                        vec![(768, 1024)],
+                    ],
+                    vec![
+                        vec![(0, 256)],
+                        vec![(256, 512)],
+                        vec![(512, 1024)],
+                        vec![(1024, 1536)],
+                        vec![(1536, 2048)],
+                    ],
+                    vec![
+                        vec![(0, 256)],
+                        vec![(256, 512)],
+                        vec![(512, 768)],
+                        vec![(768, 1024)],
+                        vec![(1024, 1280)],
+                    ],
+                ),
+                _ => unreachable!(),
+            };
+
+            for layer in 0..3 {
+                assert_slice_policy(
+                    &plan,
+                    &graph,
+                    layer,
+                    "linear_attn.in_proj_qkv",
+                    true,
+                    delta_qkv.clone(),
+                );
+                assert_slice_policy(
+                    &plan,
+                    &graph,
+                    layer,
+                    "linear_attn.in_proj_z",
+                    true,
+                    delta_z.clone(),
+                );
+                for name in ["linear_attn.in_proj_b", "linear_attn.in_proj_a"] {
+                    assert_slice_policy(&plan, &graph, layer, name, true, delta_heads.clone());
+                }
+                assert_slice_policy(
+                    &plan,
+                    &graph,
+                    layer,
+                    "linear_attn.out_proj",
+                    false,
+                    delta_out.clone(),
+                );
+                for (name, column) in [
+                    ("mlp.gate_proj", true),
+                    ("mlp.up_proj", true),
+                    ("mlp.down_proj", false),
+                ] {
+                    assert_slice_policy(&plan, &graph, layer, name, column, ffn.clone());
+                }
+            }
+            for (name, column, ranges) in [
+                ("self_attn.q_proj", true, attention_q),
+                ("self_attn.k_proj", true, attention_kv.clone()),
+                ("self_attn.v_proj", true, attention_kv),
+                ("self_attn.o_proj", false, attention_out),
+            ] {
+                assert_slice_policy(&plan, &graph, 3, name, column, ranges);
+            }
+            for (name, column) in [
+                ("mlp.gate_proj", true),
+                ("mlp.up_proj", true),
+                ("mlp.down_proj", false),
+            ] {
+                assert_slice_policy(&plan, &graph, 3, name, column, ffn.clone());
+            }
+        }
     }
 }
 
@@ -1665,9 +2071,9 @@ mod hw_tests {
         // The hand dense-TP route (`forward_prefill_dense_tp`,
         // `forward_scratch_dense_tp`) over the same shards on its own mesh.
         drop(gpu);
-        let hand_rows = {
+        let (hand_rows, verify_reference) = {
             let shard = ShardConfig::new(parts, false, 0, ExpertAssign::Stride).unwrap();
-            let layouts = tp_rank_layouts(&global, parts).unwrap();
+            let layouts = super::super::config::dense_tp_rank_layouts(&global, &shard).unwrap();
             let configs: Vec<_> = layouts
                 .iter()
                 .map(|l| local_dense_tp_config(&global, l))
@@ -1705,6 +2111,19 @@ mod hw_tests {
                 .unwrap();
                 download(&gpus.devices[0], &scratches[0].logits, vocab)
             });
+            let verify_reference = (chunk >= 4).then(|| {
+                super::verify_oracle::capture_hand_reference(
+                    &mut gpus,
+                    &shard,
+                    &weights,
+                    &configs,
+                    &forced[..4],
+                    &mut kvs,
+                    &mut dns,
+                    &scratches,
+                )
+                .unwrap()
+            });
             gpus.free_peer_reduce_scratch().unwrap();
             let parts = weights.into_iter().zip(scratches).zip(kvs).zip(dns);
             for (rank, (((w, s), kv), dn)) in parts.enumerate() {
@@ -1721,7 +2140,7 @@ mod hw_tests {
                 gpu.invalidate_graph_state();
             }
             gpus.free_tp_graph_signals().unwrap();
-            rows
+            (rows, verify_reference)
         };
 
         // The same shards, one per emulated device, through the executor.
@@ -1818,6 +2237,19 @@ mod hw_tests {
         let whole_token = Qwen35TpProgram::whole_token_admitted(&gpus, &ranks, &tp_plan, &decode);
         eprintln!("TP{parts} whole-token graph admitted: {whole_token}");
         let mut op_id = 1;
+        if let Some(reference) = verify_reference {
+            super::verify_oracle::check_mesh_capture(
+                &mut gpus,
+                &mut ranks,
+                &program,
+                &tp_plan,
+                &epoch(&tp_mesh, 2, MeshRoute::Verify, 0, 4),
+                &forced[..4],
+                &reference,
+            )
+            .unwrap();
+            op_id = 3;
+        }
         let tp_rows = rows_of(&prompt, chunk, &forced, |tokens, route, start| {
             op_id += 1;
             let e = epoch(&tp_mesh, op_id, route, start, tokens.len());

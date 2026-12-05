@@ -43,7 +43,9 @@
 //!   and its output Whole, so no one-device reduction is emitted.
 
 use crate::device_mesh::{CollectiveHint, DeviceMesh, DimKind, MeshEpoch};
-use crate::weight_manifest::{ManifestPlan, ShardPolicy, StateKind, WeightPlacement};
+use crate::weight_manifest::{
+    valid_tp_slices, ManifestPlan, ShardPolicy, StateKind, WeightPlacement,
+};
 use hipfire_dispatch::pipeline::step_graph::{
     OpDecl, OpId, OpKind, ResourceClass, ResourceId, SplitRule, StateClass, StepGraph,
 };
@@ -58,6 +60,8 @@ pub enum ShardSpec {
     /// Contiguous even blocks in group rank order along the resource's split
     /// dim (last dim / heads).
     Split { kind: DimKind, parts: usize },
+    /// Explicit TP weight intervals recorded in `SplitPlan::weight_slices`.
+    WeightSlices,
     /// Full-shape addend per rank; true value = rank-ordered sum.
     Partial { kind: DimKind },
     /// Only on one global device (pinned output stage).
@@ -125,6 +129,8 @@ pub struct SplitPlan {
     pub collectives: Vec<PlannedCollective>,
     /// Index == `ResourceId`.
     pub resources: Vec<ResourceShard>,
+    /// Explicit weight intervals by resource. Other weights use their ordinary shard policy.
+    pub weight_slices: Vec<(ResourceId, ShardPolicy)>,
 }
 
 /// Splitter refusal. `Copy`: ids and numbers only.
@@ -295,6 +301,13 @@ fn splits_target(policy: &ShardPolicy) -> bool {
     )
 }
 
+fn explicit_slices(policy: &ShardPolicy) -> bool {
+    matches!(
+        policy,
+        ShardPolicy::ColumnSlices(_) | ShardPolicy::RowSlices(_)
+    )
+}
+
 fn weight_geometry(
     graph: &StepGraph,
     plan: &ManifestPlan,
@@ -335,6 +348,19 @@ fn weight_geometry(
             };
             if extent % unit != 0 {
                 return Err(bad(extent, group));
+            }
+        }
+        ShardPolicy::ColumnSlices(slices) | ShardPolicy::RowSlices(slices) => {
+            let columns = matches!(w.policy, ShardPolicy::ColumnSlices(_));
+            let align = if columns { 1 } else { group };
+            let extent = w
+                .logical_shape
+                .get(usize::from(!columns))
+                .copied()
+                .unwrap_or(0);
+            if w.logical_shape.len() != 2 || !valid_tp_slices(slices, parts, extent, align, columns)
+            {
+                return Err(bad(extent, align));
             }
         }
         ShardPolicy::FusedQkv {
@@ -382,14 +408,22 @@ fn gated_mlp_admission(
     if placed.iter().all(|w| w.policy == ShardPolicy::Replicate) {
         return Ok(());
     }
-    let split = [
-        ShardPolicy::ColumnShard { axis: 0 },
-        ShardPolicy::ColumnShard { axis: 0 },
-        ShardPolicy::RowShard { axis: 1 },
-    ];
-    for ((w, placement), want) in weights.iter().zip(placed).zip(&split) {
-        if placement.policy != *want {
-            return Err(SplitError::UnsupportedPolicy { op, resource: *w });
+    if let ShardPolicy::RowSlices(ranges) = &down.policy {
+        for (&resource, p) in weights[..2].iter().zip([gate, up]) {
+            if !matches!(&p.policy, ShardPolicy::ColumnSlices(columns) if columns == ranges) {
+                return Err(SplitError::LayoutMismatch { op, resource });
+            }
+        }
+    } else {
+        let split = [
+            ShardPolicy::ColumnShard { axis: 0 },
+            ShardPolicy::ColumnShard { axis: 0 },
+            ShardPolicy::RowShard { axis: 1 },
+        ];
+        for ((w, placement), want) in weights.iter().zip(placed).zip(&split) {
+            if placement.policy != *want {
+                return Err(SplitError::UnsupportedPolicy { op, resource: *w });
+            }
         }
     }
     let intermediate = gate.logical_shape.first();
@@ -460,25 +494,30 @@ fn head_mixer_admission(
             None => Ok(()),
         };
     }
-    if out.policy != (ShardPolicy::RowShard { axis: 1 }) {
+    let sliced = matches!(out.policy, ShardPolicy::RowSlices(_));
+    if !sliced && out.policy != (ShardPolicy::RowShard { axis: 1 }) {
         return Err(SplitError::UnsupportedPolicy {
             op,
             resource: out_proj,
         });
     }
     for (resource, p) in weights() {
-        let head_split = matches!(
-            p.policy,
-            ShardPolicy::HeadSharded { .. }
-                | ShardPolicy::FusedQkv { .. }
-                | ShardPolicy::ColumnShard { axis: 0 }
-        );
+        let head_split = if sliced {
+            matches!(p.policy, ShardPolicy::ColumnSlices(_))
+        } else {
+            matches!(
+                p.policy,
+                ShardPolicy::HeadSharded { .. }
+                    | ShardPolicy::FusedQkv { .. }
+                    | ShardPolicy::ColumnShard { axis: 0 }
+            )
+        };
         if !head_split {
             return Err(SplitError::UnsupportedPolicy { op, resource });
         }
     }
     for extent in [heads, kv_heads] {
-        if extent == 0 || extent % parts != 0 {
+        if extent == 0 || (!sliced && extent % parts != 0) {
             return Err(SplitError::Geometry {
                 resource: out_proj,
                 extent,
@@ -597,6 +636,11 @@ fn admit(graph: &StepGraph, plan: &ManifestPlan, mesh: &DeviceMesh) -> Result<()
         let Some(w) = find_weight(plan, &target.class) else {
             continue;
         };
+        if explicit_slices(&w.policy) {
+            return Err(SplitError::Alias {
+                resource: ResourceId(index as u32),
+            });
+        }
         if !splits_target(&w.policy) {
             continue;
         }
@@ -640,6 +684,7 @@ fn weight_layout(policy: &ShardPolicy, devices: &[usize], tp: usize) -> ShardSpe
         | ShardPolicy::FusedQkv { .. }
         | ShardPolicy::HeadSharded { .. }
         | ShardPolicy::ExpertTensorSharded { .. } => tp_split(tp),
+        ShardPolicy::ColumnSlices(_) | ShardPolicy::RowSlices(_) => ShardSpec::WeightSlices,
         ShardPolicy::Pin(_) | ShardPolicy::Tied { .. } => match devices {
             [device] if tp > 1 => ShardSpec::Owner { device: *device },
             _ => ShardSpec::Whole,
@@ -716,6 +761,7 @@ struct Walk<'a> {
     partial: Vec<Option<PartialInfo>>,
     ranks: Vec<RankProgram>,
     collectives: Vec<PlannedCollective>,
+    weight_slices: Vec<(ResourceId, ShardPolicy)>,
     sched_used: Vec<bool>,
     sched_done: Vec<bool>,
     band_done: Vec<bool>,
@@ -744,10 +790,17 @@ impl<'a> Walk<'a> {
         }
 
         let mut cur = Vec::with_capacity(graph.resources().len());
-        for decl in graph.resources() {
+        let mut weight_slices = Vec::new();
+        for (index, decl) in graph.resources().iter().enumerate() {
             let initial = match &decl.class {
                 ResourceClass::Weight { .. } => Some(match find_weight(plan, &decl.class) {
-                    Some(w) => weight_layout(&w.policy, &w.devices, tp),
+                    Some(w) => {
+                        let layout = weight_layout(&w.policy, &w.devices, tp);
+                        if layout == ShardSpec::WeightSlices {
+                            weight_slices.push((ResourceId(index as u32), w.policy.clone()));
+                        }
+                        layout
+                    }
                     None => ShardSpec::Whole,
                 }),
                 ResourceClass::State { .. } => None,
@@ -774,6 +827,7 @@ impl<'a> Walk<'a> {
                 })
                 .collect(),
             collectives: Vec::new(),
+            weight_slices,
             sched_used: vec![false; plan.collective_schedule.len()],
             sched_done: vec![false; plan.collective_schedule.len()],
             band_done: vec![false; plan.band_xfers.len()],
@@ -1082,7 +1136,9 @@ impl<'a> Walk<'a> {
             Some(ShardSpec::Whole) => Ok(()),
             Some(ShardSpec::Owner { device }) if run == Run::One(device) => Ok(()),
             Some(ShardSpec::Owner { .. }) => Err(SplitError::LayoutMismatch { op: opid, resource }),
-            Some(ShardSpec::Split { .. }) => Err(SplitError::NeedsGather { op: opid, resource }),
+            Some(ShardSpec::Split { .. } | ShardSpec::WeightSlices) => {
+                Err(SplitError::NeedsGather { op: opid, resource })
+            }
             Some(ShardSpec::Partial { .. }) => Err(SplitError::UnreducedPartial { resource }),
         }
     }
@@ -1327,7 +1383,12 @@ impl<'a> Walk<'a> {
                 let down = placed(down)?;
                 // The pre-norm (or the gate/up projections) read complete rows.
                 self.require_input_whole(opid, input, run)?;
-                if self.tp > 1 && matches!(down.policy, ShardPolicy::RowShard { .. }) {
+                if self.tp > 1
+                    && matches!(
+                        down.policy,
+                        ShardPolicy::RowShard { .. } | ShardPolicy::RowSlices(_)
+                    )
+                {
                     let sched = self.sched_entry(down);
                     if let Some(entry) = sched {
                         self.sched_used[entry] = true;
@@ -1356,7 +1417,9 @@ impl<'a> Walk<'a> {
                 })?;
                 // The pre-norm reads complete rows.
                 self.require_input_whole(opid, input, run)?;
-                let split = self.tp > 1 && matches!(out.policy, ShardPolicy::RowShard { .. });
+                let sliced = matches!(out.policy, ShardPolicy::RowSlices(_));
+                let split =
+                    self.tp > 1 && (sliced || matches!(out.policy, ShardPolicy::RowShard { .. }));
                 // Each rank keeps the state of exactly its heads.
                 let state = if split {
                     tp_split(self.tp)
@@ -1366,6 +1429,10 @@ impl<'a> Walk<'a> {
                 for resource in operands_of(op) {
                     if self.kind_of(resource) != Kind::State {
                         continue;
+                    }
+                    if sliced {
+                        // The weight intervals do not describe the state axes.
+                        return Err(SplitError::LayoutMismatch { op: opid, resource });
                     }
                     match self.cur[resource.0 as usize] {
                         None => self.adopt(resource, state),
@@ -1457,6 +1524,7 @@ impl<'a> Walk<'a> {
             ranks: self.ranks,
             collectives: self.collectives,
             resources,
+            weight_slices: self.weight_slices,
         })
     }
 }
@@ -1471,6 +1539,7 @@ fn identity(graph: &StepGraph, plan: &ManifestPlan) -> SplitPlan {
                 .collect(),
         }],
         collectives: Vec::new(),
+        weight_slices: Vec::new(),
         resources: vec![
             ResourceShard {
                 entry: ShardSpec::Whole,
@@ -2451,6 +2520,38 @@ mod tests {
             }
             assert_eq!(sp.resources[x.0 as usize].exit, ShardSpec::Whole);
         }
+    }
+
+    #[test]
+    fn gated_mlp_refuses_different_intermediate_slices_with_full_extent() {
+        let mesh = DeviceMesh::rect(&[(DimKind::Tp, 3)]).unwrap();
+        let mut b = B::new();
+        let x = b.act(MLP_H);
+        let ranges = vec![vec![0..12], vec![12..22], vec![22..32]].into();
+        let gate = ShardPolicy::ColumnSlices(ranges);
+        let other: crate::weight_manifest::TpSlices =
+            vec![vec![0..10], vec![10..22], vec![22..32]].into();
+        let (op, out, _) = gated_mlp(
+            &mut b,
+            0,
+            x,
+            [
+                gate,
+                ShardPolicy::ColumnSlices(other.clone()),
+                ShardPolicy::RowSlices(other),
+            ],
+            MLP_INTER,
+            MlpLadder::Product,
+        );
+        b.accumulate(Some(0), x, out);
+        let plan = b.plan(&mesh, 1);
+        let SplitRule::GatedMlp { gate, .. } = b.g.ops()[op.0 as usize].rule else {
+            unreachable!();
+        };
+        assert_eq!(
+            split_program(&b.g, &plan, &mesh),
+            Err(SplitError::LayoutMismatch { op, resource: gate })
+        );
     }
 
     /// Every ladder's partial is reduced before a whole reader: for the
