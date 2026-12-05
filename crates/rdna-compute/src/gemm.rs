@@ -26844,15 +26844,12 @@ impl Gpu {
 
     /// Explicit F32-precision Q8_0 batched GEMM, unlike the automatic F16 WMMA
     /// selector in [`Self::gemm_q8_0_batched_chunked`]. On gfx1151 few-row
-    /// calls every row is bitwise [`Self::gemv_q8_0`]: the staged / wide row
-    /// kernels ([`Self::gemv_q8_0_staged_rows`]) at K <= 1536 and at K = 2560
-    /// for 1 or 2 rows or past 8 route rows, else [`Self::gemv_q8_0_rows_exact`]
-    /// (its `gemv_q8_0_rows` tile) at K > 1536 up to 8 route rows. In admitted
-    /// eager verify, other shapes use an admitted architecture's actual row
-    /// tile when supported, otherwise [`Self::gemv_q8_0`] for each row; the
-    /// tile method owns architecture, family, scope, K-domain, and full-window
-    /// validation. Every other call runs scalar `gemm_q8_0_batched` (F32
-    /// activations/dequant), which owns the physical 64-row split.
+    /// calls every row is bitwise [`Self::gemv_q8_0`]. K = 2560 shares its
+    /// few-row route with the trunk projection; other shapes use staged / wide
+    /// row kernels at K <= 1536 or the row tile at K > 1536 up to 8 route rows.
+    /// In admitted eager verify, the fallthrough uses a supported row tile
+    /// or [`Self::gemv_q8_0`] for each row. Every other call runs scalar
+    /// `gemm_q8_0_batched` (F32 activations/dequant) in chunks of up to 64 rows.
     /// Y[n, m] = X[n, k] @ A_q8[m, k]^T.
     pub fn gemm_q8_0_batched_f32_chunked(
         &mut self,
@@ -26863,6 +26860,23 @@ impl Gpu {
         k: usize,
         n: usize,
     ) -> HipResult<()> {
+        let route_rows = self.route_rows(n);
+        let staged_rows = self.gemv_q8_0_staged_rows_supported(k, route_rows);
+        let shared_k2560 = k == 2560 && staged_rows && route_rows > 1;
+        if shared_k2560
+            && (match route_rows {
+                // At two rows the tile wins only on smaller matrices.
+                2 => m <= 4096,
+                3..=crate::prefill_invariant::FEW_ROW_ROUTE_ROWS => true,
+                // At nine rows the tile and singleton tail win even at small M.
+                rows => {
+                    (rows == crate::prefill_invariant::FEW_ROW_ROUTE_ROWS + 1 || m >= 1024)
+                        && !self.gemv_q8_0_rowtile_supported(k, n)
+                }
+            } || !(a_raw.buf.as_ptr() as usize).is_multiple_of(4))
+        {
+            return self.gemv_q8_0_rows_exact(a_raw, x, y, m, k, n);
+        }
         let exact_verify = q8_0_exact_verify_scope(
             n,
             self.wide_verify_rows,
@@ -26870,7 +26884,8 @@ impl Gpu {
             self.replay.is_recording(),
             self.graphs.capture_mode,
         );
-        if exact_verify {
+        // Keep the projection's full-window checks when the shared route stages rows.
+        if exact_verify || shared_k2560 {
             let bytes = q8_0_verify_extents(m, k, n).ok_or_else(|| {
                 hip_bridge::HipError::new(1, "Q8 verify dimensions or byte extents overflow")
             })?;
@@ -26886,15 +26901,7 @@ impl Gpu {
                 ));
             }
         }
-        // Few rows (speculative verify) on gfx1151: the decode kernels over
-        // every row, weights read once. K = 2560 takes the `gemv_q8_0_rows`
-        // tile below from 3 rows (same bits; at 2 rows it is up to 3% slower
-        // on a large M, at 3 to 8 rows 2-45% faster).
-        let route_rows = self.route_rows(n);
-        if self.gemv_q8_0_staged_rows_supported(k, route_rows)
-            && !(k == 2560
-                && (3..=crate::prefill_invariant::FEW_ROW_ROUTE_ROWS).contains(&route_rows))
-        {
+        if staged_rows {
             return self.gemv_q8_0_staged_rows(a_raw, x, y, m, k, n);
         }
         if self.arch_caps.is_gfx1151()
