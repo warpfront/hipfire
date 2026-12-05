@@ -36,6 +36,21 @@ fn lane_error(mutated: bool, error: impl std::fmt::Display) -> LaneTransferError
     }
 }
 
+/// The engine loop runs only the Flash-Next profiles, the same rule as the
+/// lane store (`Qwen4LaneStore::new`): no receipt covers another profile
+/// (Qwen4-35B-A3B) on it, so the engine declines it and `legacy` serves it.
+/// Engine admission only: the legacy PP route also reaches
+/// `check_mesh_admission` and keeps every profile.
+fn engine_profile(config: &Qwen4Config) -> Result<()> {
+    if config.profile.is_flash_next() {
+        return Ok(());
+    }
+    Err(format!(
+        "the Qwen4 engine runs only the Flash-Next profile, not {}",
+        config.profile.id()
+    ))
+}
+
 /// The one band of a one-owner mesh: device 0.
 fn device(gpus: &mut Gpus) -> Result<&mut Gpu> {
     match gpus.devices.as_mut_slice() {
@@ -424,6 +439,7 @@ impl MeshFamily for Qwen4Bundle {
     }
 
     fn admit(&self, gpus: &Gpus) -> Result<()> {
+        engine_profile(&self.config)?;
         let [gpu] = gpus.devices.as_slice() else {
             return Err("a Qwen4 Single load runs on a one-owner mesh".into());
         };
@@ -1071,7 +1087,35 @@ fn unrun_seed(window: bool, at: usize, seed: Option<u32>, tokens: &[u32]) -> Opt
 
 #[cfg(test)]
 mod tests {
-    use super::unrun_seed;
+    use super::{engine_profile, unrun_seed};
+    use crate::config::{
+        compact_test_config, Qwen4Config, Qwen4EquationSource, Qwen4Profile, Qwen4SyntheticProfile,
+    };
+
+    /// HIPF-869: the engine admits every Flash-Next profile (with MTP, AR-only,
+    /// stock-FP8 MTP) and nothing else. Qwen4-35B-A3B gets a decline reason
+    /// that names its profile; the request runs on `legacy` with it.
+    #[test]
+    fn the_engine_declines_a_non_flash_next_profile() {
+        let flash = compact_test_config();
+        assert_eq!(engine_profile(&flash), Ok(()));
+        let ar_only = flash.clone().into_ar_only().expect("AR-only");
+        assert_eq!(engine_profile(&ar_only), Ok(()));
+        let stock_mtp = flash.clone().into_stock_mtp().expect("stock MTP");
+        assert_eq!(engine_profile(&stock_mtp), Ok(()));
+        let moe = Qwen4Config::from_nested_json(include_str!(
+            "../../tests/fixtures/qwen4_35b_a3b_config.json"
+        ))
+        .expect("35B config");
+        let reason = engine_profile(&moe).expect_err("35B-A3B is declined");
+        assert!(reason.contains(moe.profile.id()), "{reason}");
+        let mut synthetic = flash;
+        synthetic.profile = Qwen4Profile::Synthetic(Qwen4SyntheticProfile {
+            id: "dev".into(),
+            equation_source: Qwen4EquationSource::PinnedUpstream,
+        });
+        assert!(engine_profile(&synthetic).is_err());
+    }
 
     #[test]
     fn only_a_window_lane_one_pick_short_runs_its_seed() {
