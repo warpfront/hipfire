@@ -1443,3 +1443,7 @@ required-features = ["lab"]
 [[example]]
 name = "q8_flash_head96_test"
 required-features = ["lab"]
+
+[[example]]
+name = "bench_q8_decode35"
+required-features = ["lab"]
