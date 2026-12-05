@@ -2827,11 +2827,14 @@ impl Gpu {
             },
         )
     }
-    /// Masked independent-sequence Q8_0 KV write. Derives physical lane from
+    /// Masked independent-sequence Q8_0 KV write. Takes the batch row from
     /// grid y (blockIdx.y, same as the unmasked independent kernel) and
-    /// returns before any inactive-lane read/write. Full-mask callers are
-    /// routed through the existing unmasked `kv_cache_write_q8_0_independent`
-    /// for exact ABI parity. Supports up to 64 lanes without unsafe shift.
+    /// returns before any inactive-row read/write. Row `i` writes lane
+    /// `row_lane[i]` (`None`: lane `i`), so one lane can take several rows.
+    /// Full-mask callers without `row_lane` are routed through the existing
+    /// unmasked `kv_cache_write_q8_0_independent` for exact ABI parity.
+    /// Supports up to 64 rows without unsafe shift.
+    #[allow(clippy::too_many_arguments)]
     pub fn kv_cache_write_q8_0_independent_masked(
         &mut self,
         dst: &GpuTensor,
@@ -2842,6 +2845,7 @@ impl Gpu {
         batch_size: usize,
         lane_capacity: usize,
         active_mask: u64,
+        row_lane: Option<&GpuTensor>,
     ) -> HipResult<()> {
         let full_mask = if batch_size >= 64 {
             u64::MAX
@@ -2850,7 +2854,7 @@ impl Gpu {
         } else {
             (1u64 << batch_size) - 1
         };
-        if active_mask == full_mask {
+        if active_mask == full_mask && row_lane.is_none() {
             return self.kv_cache_write_q8_0_independent(
                 dst,
                 src,
@@ -2892,6 +2896,7 @@ impl Gpu {
         let mut bs = batch_size as i32;
         let mut cap = lane_capacity as i32;
         let mut mask = active_mask;
+        let mut rl: *mut c_void = row_lane.map_or(std::ptr::null_mut(), |t| t.buf.as_ptr());
         let mut params: Vec<*mut c_void> = vec![
             &mut d as *mut _ as *mut c_void,
             &mut s as *mut _ as *mut c_void,
@@ -2901,6 +2906,7 @@ impl Gpu {
             &mut bs as *mut _ as *mut c_void,
             &mut cap as *mut _ as *mut c_void,
             &mut mask as *mut _ as *mut c_void,
+            &mut rl as *mut _ as *mut c_void,
         ];
         let total_blocks = (n_kv_heads * head_dim / 32) as u32;
         self.launch_maybe_blob(
@@ -2919,6 +2925,7 @@ impl Gpu {
                 b.push_i32(bs);
                 b.push_i32(cap);
                 b.push_u64(mask);
+                b.push_ptr(rl);
                 b
             },
         )
@@ -5440,11 +5447,12 @@ impl Gpu {
 
     /// Independent-sequence Q8 attention with active-mask and sliding window.
     ///
-    /// Additive path for continuous-batch Glimmer decode. Physical lane index
-    /// is grid y; inactive lanes return before any Q/KV dereference. Lane-major
-    /// absolute Q8 cache with positive `lane_capacity`. `window == 0` is full
-    /// causal; otherwise `t_lo = max(0, positions[b] + 1 - window)`.
-    /// Full-mask + window-zero routes through existing
+    /// Additive path for continuous-batch Glimmer decode. The batch row is
+    /// grid y; inactive rows return before any Q/KV dereference. Row `b`
+    /// reads lane `row_lane[b]` (`None`: lane `b`) of a lane-major absolute
+    /// Q8 cache with positive `lane_capacity`. `window == 0` is full causal;
+    /// otherwise `t_lo = max(0, positions[b] + 1 - window)`.
+    /// Full-mask + window-zero without `row_lane` routes through existing
     /// [`Self::attention_q8_0_kv_independent`] for exact ABI parity.
     #[allow(clippy::too_many_arguments)]
     pub fn attention_q8_0_kv_independent_masked_windowed(
@@ -5462,6 +5470,7 @@ impl Gpu {
         batch_size: usize,
         active_mask: u64,
         window: usize,
+        row_lane: Option<&GpuTensor>,
     ) -> HipResult<()> {
         if batch_size == 0 {
             return Err(hip_bridge::HipError::new(
@@ -5534,7 +5543,7 @@ impl Gpu {
             ));
         }
         // Full-mask + full-causal may reuse the existing independent API.
-        if active_mask == full_mask && window == 0 {
+        if active_mask == full_mask && window == 0 && row_lane.is_none() {
             return self.attention_q8_0_kv_independent(
                 q,
                 k_cache,
@@ -5589,6 +5598,7 @@ impl Gpu {
         let mut bs = batch_size as i32;
         let mut mask = active_mask;
         let mut win = window as i32;
+        let mut rl: *mut c_void = row_lane.map_or(std::ptr::null_mut(), |t| t.buf.as_ptr());
         let mut params: Vec<*mut c_void> = vec![
             &mut q_ptr as *mut _ as *mut c_void,
             &mut k_ptr as *mut _ as *mut c_void,
@@ -5603,6 +5613,7 @@ impl Gpu {
             &mut bs as *mut _ as *mut c_void,
             &mut mask as *mut _ as *mut c_void,
             &mut win as *mut _ as *mut c_void,
+            &mut rl as *mut _ as *mut c_void,
         ];
         let block_size = (lane_capacity.max(head_dim) as u32)
             .next_power_of_two()
@@ -5638,6 +5649,7 @@ impl Gpu {
                 b.push_i32(bs);
                 b.push_u64(mask);
                 b.push_i32(win);
+                b.push_ptr(rl);
                 b
             },
         );

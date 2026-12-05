@@ -23,8 +23,8 @@ use hipfire_dispatch::pipeline::gated_mlp::{
 };
 use hipfire_dispatch::pipeline::sandwich::{
     KvProjection, KvRoute, ParallelMoeMlpOp, PerLayerInputOp, Rope, RopeKind, RoutedExperts,
-    RoutedScratch, SandwichAttentionOp, SandwichKv, SandwichRoute, SandwichStream, ScaleOp,
-    SoftcapOp,
+    RoutedScratch, RowLanes, SandwichAttentionOp, SandwichKv, SandwichRoute, SandwichStream,
+    ScaleOp, SoftcapOp,
 };
 use hipfire_dispatch::pipeline::{GemvInput, RowsRoute, Step};
 use hipfire_dispatch::types::RotationPlan;
@@ -271,18 +271,19 @@ pub(crate) struct Resident<'a> {
     pub v_norm_ones: &'a GpuTensor,
     pub flash_partials: &'a GpuTensor,
     /// Engine lanes: the caches are lane-major arenas and batch row `r` is
-    /// lane `r` at its own position (`KvRoute::Lanes`); `None` = one
-    /// position-indexed sequence.
-    pub lanes: Option<LaneKv>,
+    /// lane `r` (or the lane `row_lanes` names) at its own position
+    /// (`KvRoute::Lanes`); `None` = one position-indexed sequence.
+    pub lanes: Option<LaneKv<'a>>,
 }
 
-/// Lane layout of [`Resident::lanes`]: lane `r` owns the `capacity` rows
-/// from row `r * capacity`; rows outside `active_mask` neither write nor
+/// Lane layout of [`Resident::lanes`]: lane `l` owns the `capacity` rows
+/// from row `l * capacity`; rows outside `active_mask` neither write nor
 /// attend.
 #[derive(Clone, Copy)]
-pub(crate) struct LaneKv {
+pub(crate) struct LaneKv<'a> {
     pub capacity: usize,
     pub active_mask: u64,
+    pub row_lanes: Option<RowLanes<'a>>,
 }
 
 /// Which cache slot a layer attends, and whether it writes its own row.
@@ -610,6 +611,7 @@ impl<'a> ProgramBinding<'a> {
                     Some(lanes) => KvRoute::Lanes {
                         lane_capacity: lanes.capacity,
                         active_mask: lanes.active_mask,
+                        row_lanes: lanes.row_lanes,
                     },
                     None => KvRoute::Tier {
                         tier: kv.tier_inputs(),

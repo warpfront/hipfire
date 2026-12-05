@@ -1030,17 +1030,29 @@ pub enum KvRoute<'a> {
         context: Option<DraftContext<'a>>,
     },
     /// Continuous-batch lanes over a lane-major absolute-position Q8 cache:
-    /// row `r` is lane `r` at its own position `positions[r]`, and lane `r`'s
-    /// cache is the `lane_capacity` rows from row `r * lane_capacity`. Lanes
-    /// outside `active_mask` neither write nor attend. A K=V sublayer writes
-    /// its K rows as V; a query-only sublayer (KV sharing) attends the lanes
-    /// its source layer wrote. The per-head kernel sizes its LDS by
-    /// `lane_capacity` (see
+    /// row `r` is lane `r` (or lane `row_lanes.map[r]`) at its own position
+    /// `positions[r]`, and lane `l`'s cache is the `lane_capacity` rows from
+    /// row `l * lane_capacity`. Rows outside `active_mask` neither write nor
+    /// attend. A K=V sublayer writes its K rows as V; a query-only sublayer
+    /// (KV sharing) attends the lanes its source layer wrote. The per-head
+    /// kernel sizes its LDS by `lane_capacity` (see
     /// `Gpu::attention_q8_0_kv_independent_max_lane_capacity`).
     Lanes {
         lane_capacity: usize,
         active_mask: u64,
+        row_lanes: Option<RowLanes<'a>>,
     },
+}
+
+/// The lane of each row of a [`KvRoute::Lanes`] attention, so a lane can take
+/// several rows at consecutive positions (a speculative verify block): every
+/// row writes its K/V row and then attends its lane through its own position.
+/// The caller keeps every `map` entry below `lanes`.
+#[derive(Clone, Copy)]
+pub struct RowLanes<'a> {
+    /// `[rows]` i32 lane indices.
+    pub map: &'a GpuTensor,
+    pub lanes: usize,
 }
 
 /// Context rows of a [`KvRoute::Draft`] attention: `delta` rows new since
@@ -1334,21 +1346,26 @@ impl SandwichAttentionOp<'_> {
             KvRoute::Lanes {
                 lane_capacity,
                 active_mask,
+                row_lanes,
             } => {
                 if !s.batched() || rows > 64 {
                     return Err(invalid(format!(
                         "{L}: lanes need 1..=64 batched rows, got {rows}"
                     )));
                 }
-                if *lane_capacity == 0 || rows * lane_capacity > kv.physical_cap {
+                if let Some(m) = row_lanes {
+                    need(m.map, rows, L, "row lanes")?;
+                }
+                let lanes = row_lanes.map_or(rows, |m| m.lanes);
+                if *lane_capacity == 0 || lanes * lane_capacity > kv.physical_cap {
                     return Err(invalid(format!(
-                        "{L}: {rows} lanes of {lane_capacity} rows outside a cache of {} rows",
+                        "{L}: {lanes} lanes of {lane_capacity} rows outside a cache of {} rows",
                         kv.physical_cap
                     )));
                 }
                 if rows < 64 && active_mask >> rows != 0 {
                     return Err(invalid(format!(
-                        "{L}: active mask {active_mask:#x} names lanes past {rows}"
+                        "{L}: active mask {active_mask:#x} names rows past {rows}"
                     )));
                 }
                 Ok(())
@@ -1590,7 +1607,8 @@ impl SandwichAttentionOp<'_> {
             KvRoute::Lanes {
                 lane_capacity,
                 active_mask,
-            } => self.attend_lanes(gpu, *lane_capacity, *active_mask),
+                row_lanes,
+            } => self.attend_lanes(gpu, *lane_capacity, *active_mask, row_lanes.map(|m| m.map)),
         }
     }
 
@@ -1921,12 +1939,13 @@ impl SandwichAttentionOp<'_> {
 
     /// [`KvRoute::Lanes`]: masked per-lane K/V writes (a query-only sublayer
     /// writes none), then per-lane causal attention, windowed on sliding
-    /// layers.
+    /// layers. With `row_lane`, row `r` belongs to lane `row_lane[r]`.
     fn attend_lanes(
         &self,
         gpu: &mut Gpu,
         lane_capacity: usize,
         active_mask: u64,
+        row_lane: Option<&GpuTensor>,
     ) -> Result<(), DispatchError> {
         let kv = &self.kv;
         let (n_heads, n_kv, hd, rows) = (
@@ -1947,6 +1966,7 @@ impl SandwichAttentionOp<'_> {
                 rows,
                 lane_capacity,
                 active_mask,
+                row_lane,
             )
             .map_err(hip)?;
         }
@@ -1964,6 +1984,7 @@ impl SandwichAttentionOp<'_> {
             rows,
             active_mask,
             kv.window,
+            row_lane,
         )
         .map_err(hip)
     }
@@ -3547,6 +3568,7 @@ mod validation_tests {
         let lanes = |lane_capacity, active_mask| KvRoute::Lanes {
             lane_capacity,
             active_mask,
+            row_lanes: None,
         };
         assert!(check_kv(RowsRoute::Prefill, STEPS, 0, 4, lanes(CAP / 4, 0b1011)).is_ok());
         // Gemma 4 runs its rows on the Wide ladder.
@@ -3558,11 +3580,38 @@ mod validation_tests {
         );
         refused(
             check_kv(RowsRoute::Prefill, STEPS, 0, 4, lanes(CAP / 4, 0b10001)),
-            "names lanes past 4",
+            "names rows past 4",
         );
         refused(
             check_kv(RowsRoute::Decode, STEPS, 0, 1, lanes(CAP, 1)),
             "lanes need 1..=64 batched rows",
+        );
+    }
+
+    #[test]
+    fn mapped_rows_bound_the_arena_by_their_lane_count() {
+        let map = tensor(4);
+        let mapped = |lane_capacity, lanes, map| KvRoute::Lanes {
+            lane_capacity,
+            active_mask: 0b1111,
+            row_lanes: Some(RowLanes { map, lanes }),
+        };
+        // Four rows of two lanes fit lanes twice as long as four lanes.
+        assert!(check_kv(RowsRoute::Prefill, STEPS, 0, 4, mapped(CAP / 2, 2, &map)).is_ok());
+        refused(
+            check_kv(
+                RowsRoute::Prefill,
+                STEPS,
+                0,
+                4,
+                mapped(CAP / 2 + 1, 2, &map),
+            ),
+            "2 lanes of 33 rows outside a cache of 64 rows",
+        );
+        let short = tensor(3);
+        refused(
+            check_kv(RowsRoute::Prefill, STEPS, 0, 4, mapped(CAP / 2, 2, &short)),
+            "row lanes holds 3 elements, needs 4",
         );
     }
 }
