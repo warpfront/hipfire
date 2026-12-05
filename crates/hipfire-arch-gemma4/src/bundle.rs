@@ -218,7 +218,21 @@ impl Gemma4Bundle {
             let boundary = self.session.as_ref().and_then(SessionDriver::next_boundary);
             let stop = boundary.unwrap_or(prompt.len()).min(prompt.len());
             if stop == prompt.len() {
-                let logits = self.forward_rows(gpu, &prompt[pos..], pos)?;
+                let logits = if route == SessionRoute::Ar
+                    && forward::try_short_ar_prefill_device(
+                        &self.config,
+                        &self.weights,
+                        &mut self.state,
+                        gpu,
+                        &prompt[pos..],
+                        pos,
+                        self.prefill_rows,
+                    )? {
+                    gpu.download_f32(&self.state.logits)
+                        .map_err(|e| format!("gemma4 short prefill download logits: {e:?}"))?
+                } else {
+                    self.forward_rows(gpu, &prompt[pos..], pos)?
+                };
                 if boundary == Some(stop) {
                     self.with_session(|session, bundle| session.at_boundary(gpu, bundle, prompt))
                         .unwrap_or(Ok(()))?;
