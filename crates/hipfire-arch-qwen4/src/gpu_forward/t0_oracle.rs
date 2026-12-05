@@ -9,7 +9,7 @@
 //! One real model, one process, `#[ignore]` (GPU and model required):
 //!
 //! ```text
-//! HIPFIRE_T0_MODEL=/path/to/qwen4.hfq [HIPFIRE_T0_VRAM_LAYERS=20|all] \
+//! QWEN4_T0_TEST_MODEL=/path/to/qwen4.hfq [QWEN4_T0_TEST_VRAM_LAYERS=20|all] \
 //!   cargo test --release -p hipfire-arch-qwen4 --lib t0_oracle -- --ignored --nocapture
 //! ```
 //!
@@ -177,7 +177,11 @@ fn observe(gpu: &Gpu, bundle: &Qwen4Bundle) -> Result<Observation, String> {
 
 fn diff(a: &[u8], b: &[u8]) -> u64 {
     let common = a.len().min(b.len());
-    (a[..common].iter().zip(&b[..common]).filter(|(x, y)| x != y).count()
+    (a[..common]
+        .iter()
+        .zip(&b[..common])
+        .filter(|(x, y)| x != y)
+        .count()
         + a.len().abs_diff(b.len())) as u64
 }
 
@@ -246,7 +250,12 @@ struct Load {
     bundle: Qwen4Bundle,
 }
 
-fn load_bundle(gpu: &mut Gpu, path: &Path, max_seq: usize, vram_layers: Option<usize>) -> Result<Load, String> {
+fn load_bundle(
+    gpu: &mut Gpu,
+    path: &Path,
+    max_seq: usize,
+    vram_layers: Option<usize>,
+) -> Result<Load, String> {
     let mut hfq = HfqFile::open(path).map_err(|e| format!("open {}: {e}", path.display()))?;
     let choice = attach_validation_ple_rows(
         &mut hfq,
@@ -259,20 +268,12 @@ fn load_bundle(gpu: &mut Gpu, path: &Path, max_seq: usize, vram_layers: Option<u
         .map_err(|e| format!("admission: {e}"))?;
     let trunk_overlay = crate::resolve_trunk_overlay(&hfq, path, &gpu.arch, &receipt.config)
         .map_err(|e| format!("trunk overlay: {e}"))?;
-    let hc8_sidecar = crate::resolve_hc8_sidecar(
-        &hfq,
-        path,
-        gpu.flags.qwen4_hc8_enabled(),
-        &receipt.config,
-    )
-    .map_err(|e| format!("hc8 sidecar: {e}"))?;
-    let scratch_mode = crate::artifact::source_forward_scratch_mode(
-        gpu,
-        &hfq,
-        &receipt.config,
-        &receipt.manifest,
-    )
-    .map_err(|e| e.to_string())?;
+    let hc8_sidecar =
+        crate::resolve_hc8_sidecar(&hfq, path, gpu.flags.qwen4_hc8_enabled(), &receipt.config)
+            .map_err(|e| format!("hc8 sidecar: {e}"))?;
+    let scratch_mode =
+        crate::artifact::source_forward_scratch_mode(gpu, &hfq, &receipt.config, &receipt.manifest)
+            .map_err(|e| e.to_string())?;
     if gpu.is_uma() {
         hfq.drop_mmap();
     }
@@ -283,7 +284,9 @@ fn load_bundle(gpu: &mut Gpu, path: &Path, max_seq: usize, vram_layers: Option<u
     let mut weights = receipt.manifest.weights.clone();
     if let Some(layers) = vram_layers {
         let moved = crate::expert_residency::place_routed_experts(&mut weights, layers);
-        eprintln!("t0_oracle: routed experts: layers 0..{layers} in VRAM, {moved} tensors host-mapped");
+        eprintln!(
+            "t0_oracle: routed experts: layers 0..{layers} in VRAM, {moved} tensors host-mapped"
+        );
     }
     let transaction = fulfill_manifest_from_payloads(
         &weights,
@@ -315,7 +318,7 @@ fn load_bundle(gpu: &mut Gpu, path: &Path, max_seq: usize, vram_layers: Option<u
     .map_err(|e| format!("manifest fulfillment: {e}"))?;
     let state_format = crate::resolve_state_format(
         &hipfire_runtime::config::get().kv_mode,
-        &std::env::var("HIPFIRE_STATE_QUANT").unwrap_or_default(),
+        &std::env::var("QWEN4_T0_TEST_STATE_QUANT").unwrap_or_default(),
         gpu,
         &receipt.config,
     )?;
@@ -381,7 +384,9 @@ fn ar_token(i: usize) -> u32 {
 }
 
 fn verify_block(i: usize) -> Vec<u32> {
-    (0..VERIFY_ROWS as u32).map(|r| 500 + (i as u32 * 7 + r) % 1000).collect()
+    (0..VERIFY_ROWS as u32)
+        .map(|r| 500 + (i as u32 * 7 + r) % 1000)
+        .collect()
 }
 
 fn tape_census(identity: String, controller: &ReplayController) -> TapeCensus {
@@ -405,7 +410,9 @@ fn reset_controllers(gpu: &mut Gpu, bundle: &mut Qwen4Bundle) -> Result<(), Stri
     }
     gpu.replay = ReplayController::from_config();
     if !gpu.replay.configure_model_default(true) {
-        return Err("configure_model_default refused: an explicit replay setting is in effect".into());
+        return Err(
+            "configure_model_default refused: an explicit replay setting is in effect".into(),
+        );
     }
     gpu.replay.set_host_cpu_weights(gpu.owns_host_cpu_weights());
     Ok(())
@@ -436,7 +443,10 @@ fn run_arm(gpu: &mut Gpu, bundle: &mut Qwen4Bundle, arm: Arm) -> Result<ArmRun, 
     let mut ar = 0usize;
     let mut head_position = 0usize;
     let hidden_dst = gpu
-        .zeros(&[bundle.config.hc_count * bundle.config.hidden_size], DType::F32)
+        .zeros(
+            &[bundle.config.hc_count * bundle.config.hidden_size],
+            DType::F32,
+        )
         .map_err(|e| e.to_string())?;
     for visit in 0..VISITS {
         if visit > 0 {
@@ -466,9 +476,7 @@ fn run_arm(gpu: &mut Gpu, bundle: &mut Qwen4Bundle, arm: Arm) -> Result<ArmRun, 
                 // The wide-hidden capture step.
                 bundle
                     .spec_forward_rows(gpu, &[ar_token(ar)], true)
-                    .map_err(|e| {
-                        format!("AR {ar} at position {}: {e}", bundle.state.position)
-                    })?;
+                    .map_err(|e| format!("AR {ar} at position {}: {e}", bundle.state.position))?;
             } else {
                 // The MTP drafter's AR step: no in-forward capture, the hidden is
                 // copied after the step and the head drafts from it.
@@ -480,12 +488,22 @@ fn run_arm(gpu: &mut Gpu, bundle: &mut Qwen4Bundle, arm: Arm) -> Result<ArmRun, 
                     .copy_ar_hidden_to(gpu, &hidden_dst)
                     .map_err(|e| format!("AR hidden {ar}: {e}"))?;
                 gpu.hip.device_synchronize().map_err(|e| e.to_string())?;
-                ar_hidden = slice_bytes(gpu, &hidden_dst, bundle.config.hc_count * bundle.config.hidden_size)?;
+                ar_hidden = slice_bytes(
+                    gpu,
+                    &hidden_dst,
+                    bundle.config.hc_count * bundle.config.hidden_size,
+                )?;
                 // The head runs its own position line (no prompt fill): the
                 // proposal is a pure function of the hidden and the token.
                 draft = Some(
                     bundle
-                        .mtp_forward_token(gpu, ar_token(ar), Some(&hidden_dst), head_position, true)
+                        .mtp_forward_token(
+                            gpu,
+                            ar_token(ar),
+                            Some(&hidden_dst),
+                            head_position,
+                            true,
+                        )
                         .map_err(|e| format!("head draft {ar}: {e}"))?,
                 );
                 head_position += 1;
@@ -535,12 +553,12 @@ fn compare_runs(candidate: &ArmRun, baseline: &ArmRun) -> Mismatch {
 }
 
 #[test]
-#[ignore = "needs a GPU and HIPFIRE_T0_MODEL (a Flash-Next / 35B-A3B HFQM artifact)"]
+#[ignore = "needs a GPU and QWEN4_T0_TEST_MODEL (a Flash-Next / 35B-A3B HFQM artifact)"]
 fn retained_ar_with_capture_is_byte_identical_across_both_ring_halves() {
-    let model = std::env::var("HIPFIRE_T0_MODEL").expect("HIPFIRE_T0_MODEL");
-    let layers = match std::env::var("HIPFIRE_T0_VRAM_LAYERS").as_deref() {
+    let model = std::env::var("QWEN4_T0_TEST_MODEL").expect("QWEN4_T0_TEST_MODEL");
+    let layers = match std::env::var("QWEN4_T0_TEST_VRAM_LAYERS").as_deref() {
         Ok("all") => None,
-        Ok(n) => Some(n.parse::<usize>().expect("HIPFIRE_T0_VRAM_LAYERS")),
+        Ok(n) => Some(n.parse::<usize>().expect("QWEN4_T0_TEST_VRAM_LAYERS")),
         Err(_) => Some(20),
     };
     let mut gpu = Gpu::init().expect("GPU");
@@ -550,10 +568,16 @@ fn retained_ar_with_capture_is_byte_identical_across_both_ring_halves() {
     bundle
         .ensure_spec_hidden(&mut gpu, 8)
         .expect("spec hidden rows");
-    bundle.attach_mtp(&mut gpu, max_seq).expect("attach the MTP head");
+    bundle
+        .attach_mtp(&mut gpu, max_seq)
+        .expect("attach the MTP head");
     bundle
         .state
-        .ensure_row_capture(&mut gpu, RING_ROWS, bundle.config.linear_conv_kernel_dim - 1)
+        .ensure_row_capture(
+            &mut gpu,
+            RING_ROWS,
+            bundle.config.linear_conv_kernel_dim - 1,
+        )
         .expect("arm the GDN capture ring");
 
     let baseline = run_arm(&mut gpu, &mut bundle, Arm::Baseline).expect("baseline arm");
@@ -562,7 +586,11 @@ fn retained_ar_with_capture_is_byte_identical_across_both_ring_halves() {
 
     let clean = compare_runs(&candidate, &baseline);
     eprintln!("t0_oracle: candidate vs baseline mismatch {clean:?}");
-    assert_eq!(clean.total(), 0, "retained AR-with-capture differs from the HIP body: {clean:?}");
+    assert_eq!(
+        clean.total(),
+        0,
+        "retained AR-with-capture differs from the HIP body: {clean:?}"
+    );
 
     // Census: the controller's own capture census (computed == recorded, no
     // device copy, readback or memset in the window) must have prepared a plan
@@ -572,18 +600,52 @@ fn retained_ar_with_capture_is_byte_identical_across_both_ring_halves() {
     for tape in &candidate.censuses {
         eprintln!(
             "t0_oracle: tape {} recorded={} body={} typed={} untyped={} replays={} plan_ready={}",
-            tape.identity, tape.recorded, tape.body, tape.typed, tape.untyped, tape.replays,
+            tape.identity,
+            tape.recorded,
+            tape.body,
+            tape.typed,
+            tape.untyped,
+            tape.replays,
             tape.plan_ready
         );
     }
-    let tapes: Vec<&TapeCensus> = candidate.censuses.iter().filter(|c| c.recorded > 0).collect();
-    assert!(tapes.len() >= 2, "expected a tape per ring half, got {}", tapes.len());
+    let tapes: Vec<&TapeCensus> = candidate
+        .censuses
+        .iter()
+        .filter(|c| c.recorded > 0)
+        .collect();
+    assert!(
+        tapes.len() >= 2,
+        "expected a tape per ring half, got {}",
+        tapes.len()
+    );
     for tape in &tapes {
-        assert_eq!(tape.untyped, 0, "untyped launches in tape {}", tape.identity);
-        assert_eq!(tape.typed, tape.recorded, "tape {} typed census", tape.identity);
-        assert!(tape.plan_ready, "tape {} never prepared a plan", tape.identity);
-        assert!(tape.replays >= 2, "tape {} replayed {} times", tape.identity, tape.replays);
-        assert!(tape.body > 0 && tape.body <= tape.recorded, "tape {} body census", tape.identity);
+        assert_eq!(
+            tape.untyped, 0,
+            "untyped launches in tape {}",
+            tape.identity
+        );
+        assert_eq!(
+            tape.typed, tape.recorded,
+            "tape {} typed census",
+            tape.identity
+        );
+        assert!(
+            tape.plan_ready,
+            "tape {} never prepared a plan",
+            tape.identity
+        );
+        assert!(
+            tape.replays >= 2,
+            "tape {} replayed {} times",
+            tape.identity,
+            tape.replays
+        );
+        assert!(
+            tape.body > 0 && tape.body <= tape.recorded,
+            "tape {} body census",
+            tape.identity
+        );
     }
     assert!(
         tapes.windows(2).all(|pair| pair[0].body == pair[1].body),
@@ -599,7 +661,10 @@ fn retained_ar_with_capture_is_byte_identical_across_both_ring_halves() {
         Ok(run) => {
             let fault = compare_runs(&run, &baseline);
             eprintln!("t0_oracle: planted wrong-half tape mismatch {fault:?}");
-            assert!(fault.total() > 0, "the oracle missed a tape bound to the wrong ring half");
+            assert!(
+                fault.total() > 0,
+                "the oracle missed a tape bound to the wrong ring half"
+            );
         }
     }
 }
