@@ -338,6 +338,11 @@ impl Scheduler {
     fn joint(&mut self, b: &mut impl Batch, ended: &mut Vec<Ended>) {
         let held = self.lanes().count() + usize::from(self.resident.is_some());
         let free = b.lane_capacity().saturating_sub(held);
+        // A lone queued prompt never joins: it starts on the resident state
+        // without the per-prompt admission checks.
+        if self.queue.len() < 2 || free < 2 {
+            return;
+        }
         let budget = b.row_budget().saturating_sub(self.prompt_rows);
         let (mut picked, mut rows) = (Vec::new(), 0);
         let queue: Vec<usize> = self.queue.iter().copied().collect();
@@ -922,6 +927,8 @@ mod tests {
         abort_during_joint: Option<usize>,
         /// Each resident prompt epoch's `(idx, rows asked)`.
         asks: Vec<(usize, usize)>,
+        /// [`Batch::joins`] calls.
+        joins_asked: usize,
         calls: Vec<Call>,
     }
 
@@ -1145,6 +1152,7 @@ mod tests {
         }
 
         fn joins(&mut self, idx: usize) -> Option<usize> {
+            self.joins_asked += 1;
             (self.joint && !self.spec.contains(&idx)).then(|| self.prompts[&idx].len())
         }
 
@@ -1445,6 +1453,7 @@ mod tests {
         s.admit(2);
         run_all(&mut s, &mut b);
         assert!(joints(&b).is_empty());
+        assert_eq!(b.joins_asked, 0, "a lone prompt is never asked to join");
         assert!(b.calls.contains(&Call::Prefill(2)));
         assert_eq!(b.emitted[&2], alone()[2]);
     }
