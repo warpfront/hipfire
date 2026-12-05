@@ -6,8 +6,11 @@
 //! rows vs the one-row decode (eager and captured graph), for HIPF-545.
 //!
 //! Usage: bench_lane_rows_gemma4 --model M.mq4 [--rows 2,3,4] [--pos 800] [--iters 20]
-//! Lane `r` decodes at `pos + 37 * r`; the KV rows are whatever the arena holds
-//! (zeros), which does not change the work.
+//!        [--max-seq 2048] [--profile]
+//! Lane `r` decodes at `pos + 37 * r` in lanes of `max_seq` rows; the KV rows
+//! are whatever the arena holds (zeros), which does not change the work.
+//! `--profile` also prints the synchronized per-kernel time of the attention
+//! category for one lane forward per row count.
 
 use hipfire_arch_gemma4::config::Gemma4Config;
 use hipfire_arch_gemma4::forward::{
@@ -33,7 +36,8 @@ fn main() {
         .collect();
     let pos: usize = arg("--pos").map_or(800, |s| s.parse().unwrap());
     let iters: usize = arg("--iters").map_or(20, |s| s.parse().unwrap());
-    let max_seq = 2048;
+    let max_seq: usize = arg("--max-seq").map_or(2048, |s| s.parse().unwrap());
+    let profile = argv.iter().any(|a| a == "--profile");
     let lanes = *rows.iter().max().unwrap();
 
     let mut gpu = rdna_compute::Gpu::init().expect("gpu");
@@ -85,7 +89,7 @@ fn main() {
         let positions: Vec<usize> = (0..n).map(|r| pos + 37 * r).collect();
         let tokens: Vec<u32> = (0..n as u32).map(|r| token + r).collect();
         let mut top1 = Vec::new();
-        let ms = time(&mut gpu, &mut |gpu| {
+        let mut step = |gpu: &mut rdna_compute::Gpu| {
             forward_lane_rows(
                 &cfg,
                 &weights,
@@ -102,11 +106,29 @@ fn main() {
                 None,
             )
             .unwrap();
-        });
+        };
+        let ms = time(&mut gpu, &mut step);
         println!(
             "lane forward {n} rows: {ms:.2} ms ({:.2} ms/row; graph one-row x{n} = {:.2} ms)",
             ms / n as f64,
             graph * n as f64
         );
+        if profile {
+            rdna_compute::profile::start();
+            step(&mut gpu);
+            let mut per_kernel = std::collections::BTreeMap::<&str, (f64, usize)>::new();
+            for e in rdna_compute::profile::stop().unwrap_or_default() {
+                if e.category == "attention" {
+                    let k = per_kernel.entry(e.kernel).or_default();
+                    k.0 += e.time_us / 1e3;
+                    k.1 += 1;
+                }
+            }
+            let total: f64 = per_kernel.values().map(|k| k.0).sum();
+            println!("  attention kernels {n} rows: {total:.3} ms");
+            for (kernel, (kms, launches)) in per_kernel {
+                println!("    {kernel}: {kms:.3} ms over {launches} launches");
+            }
+        }
     }
 }

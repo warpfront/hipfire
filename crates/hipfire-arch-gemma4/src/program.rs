@@ -610,6 +610,8 @@ impl<'a> ProgramBinding<'a> {
                     Some(lanes) => KvRoute::Lanes {
                         lane_capacity: lanes.capacity,
                         active_mask: lanes.active_mask,
+                        // Sized for 64 rows at the lane capacity (`max_seq`).
+                        flash_partials: Some(r.flash_partials),
                     },
                     None => KvRoute::Tier {
                         tier: kv.tier_inputs(),
