@@ -527,6 +527,7 @@ developer_callsite	*	HIPFIRE_QWEN4_MOE_DOWN_C8_PM_BLOCKS#developer_var=ok.and_th
 developer_callsite	*	HIPFIRE_QWEN4_MOE_EP_A8_NT#developer_var=ok.and_then
 developer_callsite	*	HIPFIRE_QWEN4_MOE_GU_C8_PM_BLOCKS#developer_var=ok.and_then.map
 developer_callsite	*	HIPFIRE_QWEN4_MOE_SYM_DOWN_RR#developer_var=ok.as_deref
+developer_callsite	*	HIPFIRE_QWEN4_MOE_WMMA_CHAIN#developer_typed_bool=-
 developer_callsite	*	HIPFIRE_QWEN4_MTP_DERIVED_K#developer_var=as_deref.==Ok("1")
 developer_callsite	*	HIPFIRE_QWEN4_MTP_DEVICE_ACCEPT#developer_var=as_deref.==Ok("1")
 developer_callsite	*	HIPFIRE_QWEN4_MTP_G942_DEPTH#developer_var=ok.as_deref

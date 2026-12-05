@@ -8084,6 +8084,100 @@ fn prefill_expert_iu4_combine_stage(
     ))
 }
 
+// ───────────────────── F16 WMMA SwiGLU-epilogue chain stages ─────────────────────
+//
+// The 35B grouped k8 route on exact gfx1151 ([`moe_program::wmma_chain_admits`]): the sealed
+// Flash-Next route's gate/up, down and combine kernels over BF16 grouped rows, instead of F32
+// grouped rows + `moe_gate_up_unscatter_k8` + `silu_mul_f32` + `rotate_x_mq_128_v2` + the F32
+// combine. The scatter, the shared expert and everything around the five stages are the
+// generic route's.
+
+/// F16 WMMA gate/up with the SwiGLU in its epilogue: BF16 `rt(silu(rt(g)) * rt(u))` rows
+/// `[grouped_rows, mi]` over the front of `y_gate_up_grouped`.
+fn prefill_wmma_chain_gate_up_stage(
+    gpu: &mut Gpu,
+    p: &crate::families::moe::MoePrefillParams<'_>,
+    grouped_rows: usize,
+) -> Result<(), DispatchError> {
+    reject_fp8_moe(&p.dtypes)?;
+    check_qt53_prefill_fallback(p)?;
+    let y = expert_iu4_bf16_view(p.y_gate_up_grouped, grouped_rows, p.mi, "WMMA gate/up rows")?;
+    hip!(gpu.gemm_mq4g256v2_moe_grouped_top10_silu_bf16out(
+        p.expert_gate_up_ptrs,
+        p.expert_tile_ids,
+        p.sorted_slot_index,
+        p.x_rot_batch,
+        &y,
+        2 * p.mi,
+        p.gate_up_k,
+        p.k_top,
+        grouped_rows,
+        p.batch_size,
+    ))
+}
+
+/// BF16 grouped SwiGLU rows -> unscatter + FWHT128 to the shared F16 X scratch -> F16 WMMA
+/// qt53 down with BF16 rows `[grouped_rows, hidden]` over the front of `y_down_grouped`. The
+/// rotated F16 rows live in the shared FP16 scratch until the next conversion, which is the
+/// combine's successor, not a stage between.
+fn prefill_wmma_chain_down_stage(
+    gpu: &mut Gpu,
+    p: &crate::families::moe::MoePrefillParams<'_>,
+    grouped_rows: usize,
+) -> Result<(), DispatchError> {
+    reject_fp8_moe(&p.dtypes)?;
+    check_qt53_prefill_fallback(p)?;
+    let total_slots = p
+        .batch_size
+        .checked_mul(p.k_top)
+        .ok_or_else(|| DispatchError::Hip("WMMA chain: prefill slot count overflows".into()))?;
+    let act = expert_iu4_bf16_view(p.y_gate_up_grouped, grouped_rows, p.mi, "WMMA SwiGLU rows")?;
+    let x_f16 = hip!(gpu.moe_unscatter_rotate128_f16(
+        &act,
+        p.sorted_slot_index,
+        p.mi,
+        grouped_rows,
+        total_slots,
+    ))?;
+    let y = expert_iu4_bf16_view(p.y_down_grouped, grouped_rows, p.down_m, "WMMA down rows")?;
+    hip!(gpu.gemm_mq4g128v2_moe_grouped_top10_xf16(
+        p.expert_down_ptrs,
+        p.expert_tile_ids,
+        p.sorted_slot_index,
+        &x_f16,
+        &y,
+        p.down_m,
+        p.down_k,
+        grouped_rows,
+        true,
+    ))
+}
+
+/// BF16 grouped down rows widened to F32 and combined in ascending top-k slot order
+/// (`fma(w, v, acc)`), then `+=` into the target the Path-2 combine
+/// (`moe_down_combine_grouped_k8`) would use: the slot-ops BF16-input combine twin of the
+/// arch.
+fn prefill_wmma_chain_combine_stage(
+    gpu: &mut Gpu,
+    p: &crate::families::moe::MoePrefillParams<'_>,
+    res: &crate::families::moe::MoePrefillResolution,
+    grouped_rows: usize,
+) -> Result<(), DispatchError> {
+    res.check_generic_route(None)?;
+    let y = expert_iu4_bf16_view(p.y_down_grouped, grouped_rows, p.down_m, "WMMA down rows")?;
+    let target = p.routed_out.unwrap_or(p.x_batch);
+    hip!(gpu.moe_down_combine_grouped_bf16in_pm(
+        &y,
+        p.inverse_perm,
+        p.topk_weights,
+        target,
+        p.down_m,
+        p.k_top,
+        p.batch_size,
+        grouped_rows,
+    ))
+}
+
 fn prefill_mutation_fence_stage() -> Result<(), DispatchError> {
     #[cfg(feature = "serve-fault-inject")]
     if crate::pipeline::sealed_moe::take_fault_after_expert_mutation() {

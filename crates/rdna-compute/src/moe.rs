@@ -4162,6 +4162,31 @@ impl Gpu {
             && self.route_rows(x_src_rows) >= 10 * crate::gemm::QWEN4_F16_WMMA_MIN_TOKENS
     }
 
+    /// Whether the 35B-A3B grouped k8 prefill of `tokens` rows runs the F16 WMMA SwiGLU-epilogue
+    /// chain ([`crate::gemm::qwen4_moe_wmma_chain_35b_shape`]) on this device: exact gfx1151 with
+    /// the BF16-input slot-ops combine object, eager (no Redline recording, no graph capture).
+    /// The operand and policy half (dtypes, recipe, call shape, the typed developer key) is the
+    /// dispatch decision's.
+    pub fn qwen4_moe_wmma_chain_35b_applies(
+        &self,
+        gate_up: (usize, usize),
+        down: (usize, usize),
+        k_top: usize,
+        tokens: usize,
+    ) -> bool {
+        crate::gemm::qwen4_moe_wmma_chain_35b_shape(
+            self.arch_caps.is_gfx1151(),
+            self.arch_caps.has_wmma_w32(),
+            self.mq4_experts_planar,
+            gate_up,
+            down,
+            k_top,
+            self.route_rows(tokens),
+        ) && self.moe_slot_ops_available()
+            && !self.replay.is_recording()
+            && !self.graphs.capture_mode
+    }
+
     /// Whether a `rows`-row grouped Flash-Next MoE prefill takes the F16 WMMA arm end to
     /// end with SwiGLU in the gate/up epilogue and BF16 grouped down rows (gfx11 BF16-out
     /// entries): the gate/up and down predicates together, `mi % 128 == 0`. The EP

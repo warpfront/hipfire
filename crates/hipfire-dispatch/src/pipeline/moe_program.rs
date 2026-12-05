@@ -2061,6 +2061,9 @@ impl<'a> SealedMoeOp<'a> {
         {
             return super::prefill_expert_iu4_gate_up_stage(gpu, params, &plan);
         }
+        if self.state.wmma_chain_applies(gpu, params, selection) {
+            return super::prefill_wmma_chain_gate_up_stage(gpu, params, selection.path2_m_total);
+        }
         super::moe_capture::act_capture(
             gpu,
             super::moe_capture::SITE_GATE_UP,
@@ -2110,6 +2113,10 @@ impl<'a> SealedMoeOp<'a> {
             // The gate/up epilogue already wrote the SwiGLU rows grouped.
             return Ok(());
         }
+        if self.state.wmma_chain_applies(gpu, params, selection) {
+            // The gate/up epilogue already wrote the SwiGLU rows grouped.
+            return Ok(());
+        }
         super::prefill_gate_up_unscatter_stage(gpu, params, selection.path2_m_total)
     }
 
@@ -2150,6 +2157,11 @@ impl<'a> SealedMoeOp<'a> {
             // The SwiGLU is the gate/up epilogue and the rotation is the down A4
             // producer: nothing is owed between them.
             super::moe_capture::swiglu_tap_unavailable("expert IU4 epilogue");
+            return Ok(());
+        }
+        if self.state.wmma_chain_applies(gpu, params, selection) {
+            // The SwiGLU is the gate/up epilogue; the unscatter and the FWHT128 rotation are the
+            // down stage's one producer: nothing is owed between them.
             return Ok(());
         }
         let total_slots = params
@@ -2263,6 +2275,9 @@ impl<'a> SealedMoeOp<'a> {
             self.state.expert_iu4_decision(gpu, params, selection)
         {
             return super::prefill_expert_iu4_down_stage(gpu, params, &plan);
+        }
+        if self.state.wmma_chain_applies(gpu, params, selection) {
+            return super::prefill_wmma_chain_down_stage(gpu, params, selection.path2_m_total);
         }
         super::moe_capture::act_capture(
             gpu,
@@ -2378,6 +2393,14 @@ impl<'a> SealedMoeOp<'a> {
             self.state.expert_iu4_decision(gpu, params, selection)
         {
             return super::prefill_expert_iu4_combine_stage(gpu, params, &plan);
+        }
+        if self.state.wmma_chain_applies(gpu, params, selection) {
+            return super::prefill_wmma_chain_combine_stage(
+                gpu,
+                params,
+                &selection.resolution,
+                selection.path2_m_total,
+            );
         }
         let canonical_slot_order = matches!(
             &params.prelude.route,
@@ -5586,6 +5609,82 @@ pub(super) fn decide_expert_iu4(f: &ExpertIu4Facts) -> ExpertIu4Decision {
     })
 }
 
+/// `HIPFIRE_QWEN4_MOE_WMMA_CHAIN` (`developer.qwen4_moe_wmma_chain`, a typed boolean): the F16
+/// WMMA SwiGLU-epilogue chain of the 35B grouped k8 prefill on exact gfx1151. Unset is on
+/// wherever [`wmma_chain_admits`] holds; `0` / `false` restores the F32 grouped-row chain
+/// exactly. Read once.
+static WMMA_CHAIN_POLICY: std::sync::LazyLock<Option<bool>> = std::sync::LazyLock::new(|| {
+    hipfire_config::developer_typed_bool("HIPFIRE_QWEN4_MOE_WMMA_CHAIN")
+});
+
+/// Everything [`wmma_chain_admits`] reads.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct WmmaChainFacts {
+    /// The typed developer policy is not off.
+    pub(super) policy_on: bool,
+    /// Grouped prefill path 2 (the scatter produced tile ids and a sorted slot index).
+    pub(super) uses_grouped_rows: bool,
+    /// The expert IU4 call-shape exclusions (specialized route, CPU split / deferral, routed-out
+    /// target, EP gather / exchange, canonical slot order, staged expert tables, Redline
+    /// recording, activation observers): any one keeps the F32 chain.
+    pub(super) shape: ExpertIu4CallShape,
+    pub(super) capturing_graph: bool,
+    /// An admitted expert IU4 / A8 plan owns the call.
+    pub(super) iu4_admitted: bool,
+    /// Per-expert dtype tags or a down AWQ scale: the WMMA entries read uniform plain layers.
+    pub(super) mixed_or_scaled_experts: bool,
+    pub(super) mq2_lloyd: bool,
+    pub(super) routed_gate_up: rdna_compute::DType,
+    pub(super) routed_down: rdna_compute::DType,
+    /// The BF16-source recipe: the chain rounds gate/up, the SwiGLU rows and the down rows to
+    /// BF16, which only a recipe that rounds those values anyway may do.
+    pub(super) bf16_recipe: bool,
+    pub(super) wide_exact: bool,
+    pub(super) x_norm_f32: bool,
+    /// [`expert_iu4_capacity`] holds (the BF16 views and the combine's operands fit).
+    pub(super) capacity_ok: bool,
+    /// `mi % 128 == 0` (the fused unscatter + FWHT128).
+    pub(super) mi_aligned: bool,
+    /// [`Gpu::qwen4_moe_wmma_chain_35b_applies`]: exact gfx1151, the 35B shape, 512+ tokens,
+    /// shipped layout, the slot-ops combine object, eager.
+    pub(super) device_applies: bool,
+}
+
+/// Pure admission of the 35B F16 WMMA SwiGLU-epilogue chain over the generic grouped k8 route
+/// (qt44 gate/up + qt53 down experts, no sealed route policy): gate/up
+/// `gemm_mq4g256v2_moe_grouped_wmma_k2_silu_bf16out_x4` writes BF16 SwiGLU rows,
+/// `moe_unscatter_rotate128_f16` unscatters them and rotates to F16, `gemm_mq4g128v2_moe_grouped_wmma_gfx1151_x8_bf16out`
+/// writes BF16 down rows and `moe_down_combine_grouped_bf16in_pm` combines them: the F32
+/// grouped rows, `moe_gate_up_unscatter_k8`, `silu_mul_f32`, `rotate_x_mq_128_v2` and the F32
+/// combine are not launched.
+pub(super) fn wmma_chain_admits(f: &WmmaChainFacts) -> bool {
+    let s = &f.shape;
+    f.policy_on
+        && f.uses_grouped_rows
+        && !(s.specialized_route
+            || s.cpu_deferred
+            || s.cpu_split
+            || s.routed_out
+            || s.ep_row_gather
+            || s.ep_tile_exchange
+            || s.canonical_slot_order
+            || s.staged_expert_tables
+            || s.redline_recording
+            || s.observer_hook)
+        && !f.capturing_graph
+        && !f.iu4_admitted
+        && !f.mixed_or_scaled_experts
+        && !f.mq2_lloyd
+        && f.routed_gate_up == rdna_compute::DType::MQ4G256V2
+        && f.routed_down == rdna_compute::DType::MQ4G128V2
+        && f.bf16_recipe
+        && !f.wide_exact
+        && f.x_norm_f32
+        && f.capacity_ok
+        && f.mi_aligned
+        && f.device_applies
+}
+
 /// Whether a hipGraph capture is active (`graphs.capture_mode`, verify capture or
 /// replay capture). Informational: the route is capture-safe (one cached plan, a
 /// preflight that never grows scratch, fixed-pointer launches) and admitted.
@@ -5934,6 +6033,49 @@ impl MoeStepState<'_> {
         })
     }
 
+    /// Whether this prefill call runs the F16 WMMA SwiGLU-epilogue chain on the 35B grouped k8
+    /// route ([`wmma_chain_admits`]): decided from the call's facts, so the gate/up, unscatter,
+    /// activation, down and combine stages agree without a cached verdict. An admitted expert
+    /// IU4 plan keeps precedence.
+    pub(super) fn wmma_chain_applies(
+        &self,
+        gpu: &Gpu,
+        params: &MoePrefillParams<'_>,
+        selection: &MoePrefillSelection,
+    ) -> bool {
+        let policy_on = WMMA_CHAIN_POLICY.unwrap_or(true);
+        if !policy_on || !selection.uses_grouped_rows() {
+            return false;
+        }
+        let facts = expert_iu4_facts(gpu, params, selection);
+        let iu4_admitted = matches!(
+            self.expert_iu4_decision(gpu, params, selection),
+            ExpertIu4Decision::Admitted(_)
+        );
+        wmma_chain_admits(&WmmaChainFacts {
+            policy_on,
+            uses_grouped_rows: selection.uses_grouped_rows(),
+            shape: facts.shape,
+            capturing_graph: facts.capturing_graph,
+            iu4_admitted,
+            mixed_or_scaled_experts: facts.has_dtype_tags || facts.has_down_awq,
+            mq2_lloyd: params.mq2_lloyd.is_some(),
+            routed_gate_up: facts.routed_gate_up,
+            routed_down: facts.routed_down,
+            bf16_recipe: params.recipe.bf16_round_trip(),
+            wide_exact: super::layer_ops::wide_exact_moe_rows(gpu, params.batch_size),
+            x_norm_f32: facts.x_norm_f32,
+            capacity_ok: expert_iu4_capacity(&facts.dims, &facts.held).is_ok(),
+            mi_aligned: params.mi % 128 == 0,
+            device_applies: gpu.qwen4_moe_wmma_chain_35b_applies(
+                (2 * params.mi, params.gate_up_k),
+                (params.down_m, params.down_k),
+                params.k_top,
+                params.batch_size,
+            ),
+        })
+    }
+
     /// Whether nothing reads the F32 FWHT basis `x_rot_batch` of this prefill call, so the
     /// input-basis stage may skip its `mq_rotate_x`: the 35B top-8 plan ([`a3b_row_fold_shape`])
     /// admitted through the expert IU4 verdict (its gate/up producer quantizes `x_norm_batch`
@@ -6008,6 +6150,63 @@ pub(super) fn expert_iu4_combine_v2_selected(gpu: &Gpu, plan: &ExpertIu4Plan) ->
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn wmma_chain_facts() -> WmmaChainFacts {
+        WmmaChainFacts {
+            policy_on: true,
+            uses_grouped_rows: true,
+            shape: ExpertIu4CallShape::default(),
+            capturing_graph: false,
+            iu4_admitted: false,
+            mixed_or_scaled_experts: false,
+            mq2_lloyd: false,
+            routed_gate_up: rdna_compute::DType::MQ4G256V2,
+            routed_down: rdna_compute::DType::MQ4G128V2,
+            bf16_recipe: true,
+            wide_exact: false,
+            x_norm_f32: true,
+            capacity_ok: true,
+            mi_aligned: true,
+            device_applies: true,
+        }
+    }
+
+    /// The 35B F16 WMMA chain is the generic k8 qt44 + qt53 route's default on a device that
+    /// qualifies; every exclusion, the typed policy, an admitted IU4 plan and a missing recipe /
+    /// capacity / device fact keeps the F32 chain.
+    #[test]
+    fn wmma_chain_admits_only_the_plain_generic_route() {
+        assert!(wmma_chain_admits(&wmma_chain_facts()));
+        let refused = |f: fn(&mut WmmaChainFacts)| {
+            let mut facts = wmma_chain_facts();
+            f(&mut facts);
+            !wmma_chain_admits(&facts)
+        };
+        assert!(refused(|f| f.policy_on = false));
+        assert!(refused(|f| f.uses_grouped_rows = false));
+        assert!(refused(|f| f.shape.specialized_route = true));
+        assert!(refused(|f| f.shape.cpu_deferred = true));
+        assert!(refused(|f| f.shape.cpu_split = true));
+        assert!(refused(|f| f.shape.routed_out = true));
+        assert!(refused(|f| f.shape.ep_row_gather = true));
+        assert!(refused(|f| f.shape.ep_tile_exchange = true));
+        assert!(refused(|f| f.shape.canonical_slot_order = true));
+        assert!(refused(|f| f.shape.staged_expert_tables = true));
+        assert!(refused(|f| f.shape.redline_recording = true));
+        assert!(refused(|f| f.shape.observer_hook = true));
+        assert!(refused(|f| f.capturing_graph = true));
+        assert!(refused(|f| f.iu4_admitted = true));
+        assert!(refused(|f| f.mixed_or_scaled_experts = true));
+        assert!(refused(|f| f.mq2_lloyd = true));
+        assert!(refused(|f| f.routed_gate_up = rdna_compute::DType::MQ6G256V2));
+        assert!(refused(|f| f.routed_down = rdna_compute::DType::MQ4G256V2));
+        assert!(refused(|f| f.bf16_recipe = false));
+        assert!(refused(|f| f.wide_exact = true));
+        assert!(refused(|f| f.x_norm_f32 = false));
+        assert!(refused(|f| f.capacity_ok = false));
+        assert!(refused(|f| f.mi_aligned = false));
+        assert!(refused(|f| f.device_applies = false));
+    }
 
     #[test]
     fn ninepath_mq4g128v2_admission_by_recipe_and_arch() {
