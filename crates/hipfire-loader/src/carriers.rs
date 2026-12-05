@@ -6711,6 +6711,7 @@ fn preload_s1_union(
         expert_parallel: false,
         pipeline_band: false,
         routed_experts,
+        sealed_route: s1::load_has_sealed_route(weights, config),
         expert_keep: config.expert_keep.is_some(),
         explicit_vram_layers: explicit,
         hotset_sidecar,
@@ -8118,8 +8119,8 @@ fn load_qwen4_rank_unscoped(
         // The 35B-A3B declares no sealed S1 route (`window_route_serves_geometry`), so no S1
         // profile can take the load: its residency-first search runs the layers-first policy
         // (down to 1024 rows, the rung placing the most layers when none places them all).
-        let policy = if hipfire_arch_qwen4::slowlink_admission::window_route_serves_geometry(
-            hipfire_arch_qwen4::slowlink_admission::window_route_of(&manifest.weights),
+        let policy = if hipfire_arch_qwen4::slowlink_admission::load_has_sealed_route(
+            &manifest.weights,
             &config,
         ) {
             hipfire_arch_qwen4::expert_residency::ResidencyFirstPolicy::ALL_OR_NOTHING
@@ -8228,6 +8229,7 @@ fn load_qwen4_rank_unscoped(
             expert_parallel: ep.is_some() || expert_vram_layers.is_some(),
             pipeline_band: band.is_some(),
             routed_experts,
+            sealed_route: s1::load_has_sealed_route(&manifest.weights, &config),
             expert_keep: config.expert_keep.is_some(),
             explicit_vram_layers: explicit.is_some(),
             hotset_sidecar: hotset_path.is_some(),
@@ -17537,6 +17539,7 @@ mod qwen4_slowlink_tests {
             expert_parallel: false,
             pipeline_band: false,
             routed_experts: true,
+            sealed_route: true,
             expert_keep: false,
             explicit_vram_layers: false,
             hotset_sidecar: false,
