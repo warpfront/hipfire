@@ -3165,8 +3165,9 @@ mod tests {
 
     /// Sampled AR on single gfx1151 keeps a lone request in a lane. Each negative row changes one
     /// input of the positive row, so dropping any condition of the helper flips a row. `lane` is
-    /// the lone request's route: at dispatch with an empty inbox (the daemon sees no peer) and as
-    /// a lone arrival after the driver entry (the coalescing arm and the singleton hand-back).
+    /// the lone request's route. The row models dispatch with an empty inbox (the daemon sees no
+    /// peer) as `lone_lane || got`, the term of `batch_request_eligible_for_route`. It calls the
+    /// real `coalesce_arms` and `lone_arrival_hands_back` for a lone arrival after the driver entry.
     /// EP/PP lone requests are lanes through the topology rule, not through the sampled rule.
     #[test]
     fn sampled_ar_lone_lane_admission_needs_every_condition() {
