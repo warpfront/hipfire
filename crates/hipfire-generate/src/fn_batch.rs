@@ -867,7 +867,6 @@ fn page_budget_gate(
     controls: &[Option<LaneCtl>],
     initial: &HashSet<AttemptKey>,
     requeued: &RequeueBook,
-    sampled_ar_lone_lane: bool,
     wait: &mut Option<PageWait>,
 ) -> Result<PageGate, String> {
     let Some(key) = sched.assignable_front().cloned() else {
@@ -900,7 +899,7 @@ fn page_budget_gate(
         lone,
         takes_lane,
         initial.contains(&key) || requeued.started.contains(&key),
-        sampled_ar_lone_lane && req.sampling.temp > 0.0,
+        qwen4_sampled_ar_lone_lane(&gpu.arch_caps, m, req.sampling.temp),
         || {
             rendered.as_ref().is_ok_and(|(prompt, _)| {
                 crate::qwen::plan_qwen4_session(m, prompt, SessionRoute::Ar) > 0
@@ -1779,7 +1778,6 @@ pub fn drive_qwen4_lane_batch(
     // Requests a failed step put back in line (see `lane_step_failed`).
     let mut requeue = RequeueBook::default();
     let batch_size = sched.max_batch;
-    let sampled_ar_lone_lane = qwen4_sampled_ar_lone_lane(&gpu.arch_caps, m);
     // Requests already queued at entry; the promoted lane never passes the
     // inbox, so it is never handed back to the singleton.
     let initial: HashSet<_> = sched.inbox.iter().cloned().collect();
@@ -1908,12 +1906,13 @@ pub fn drive_qwen4_lane_batch(
             if let Some(gap) = admit_coalesce_gap().filter(|_| barrier.is_none()) {
                 if coalesce_arms(sched.inbox.len(), page_wait.is_some(), || {
                     qwen4_lone_request_takes_lane(m)
-                        || (sampled_ar_lone_lane
-                            && sched
-                                .inbox
-                                .front()
-                                .and_then(|key| sched.pending.get(key))
-                                .is_some_and(|req| req.sampling.temp > 0.0))
+                        || sched
+                            .inbox
+                            .front()
+                            .and_then(|key| sched.pending.get(key))
+                            .is_some_and(|req| {
+                                qwen4_sampled_ar_lone_lane(&gpu.arch_caps, m, req.sampling.temp)
+                            })
                 }) && sched.assignable_front().is_some()
                 {
                     let started = Instant::now();
@@ -1956,7 +1955,6 @@ pub fn drive_qwen4_lane_batch(
                     &controls,
                     &initial,
                     &requeue,
-                    sampled_ar_lone_lane,
                     &mut page_wait,
                 )? {
                     PageGate::Wait => break,
@@ -1983,7 +1981,7 @@ pub fn drive_qwen4_lane_batch(
                     lone,
                     qwen4_lone_request_takes_lane(m),
                     initial.contains(&key) || requeue.started.contains(&key),
-                    sampled_ar_lone_lane && req.sampling.temp > 0.0,
+                    qwen4_sampled_ar_lone_lane(&gpu.arch_caps, m, req.sampling.temp),
                     || {
                         let rendered = probed.take().unwrap_or_else(|| render_request(m, &req));
                         let reusable = rendered.as_ref().is_ok_and(|(prompt, _)| {
@@ -3162,6 +3160,80 @@ mod tests {
                     "{topology} speculator={speculator}: a lone arrival without a wait takes the singleton route"
                 );
             }
+        }
+    }
+
+    /// Sampled AR on single gfx1151 keeps a lone request in a lane. Each negative row changes one
+    /// input of the positive row, so dropping any condition of the helper flips a row. `lane` is
+    /// the lone request's route: at dispatch with an empty inbox (the daemon sees no peer) and as
+    /// a lone arrival after the driver entry (the coalescing arm and the singleton hand-back).
+    /// EP/PP lone requests are lanes through the topology rule, not through the sampled rule.
+    #[test]
+    fn sampled_ar_lone_lane_admission_needs_every_condition() {
+        use super::{coalesce_arms, lone_arrival_hands_back};
+        use crate::batch::{qwen4_lone_lane_for_request, sampled_ar_lone_lane_admits};
+        #[derive(Clone, Copy)]
+        struct Case {
+            gfx1151: bool,
+            speculator: bool,
+            topology: &'static str,
+            store_sampled: bool,
+            temp: f32,
+        }
+        let ok = Case {
+            gfx1151: true,
+            speculator: false,
+            topology: "single",
+            store_sampled: true,
+            temp: 0.7,
+        };
+        let with = |change: fn(&mut Case)| {
+            let mut c = ok;
+            change(&mut c);
+            c
+        };
+        // (row, case, admits, lane)
+        for (row, c, admits, lane) in [
+            ("sampled single gfx1151", ok, true, true),
+            ("greedy", with(|c| c.temp = 0.0), false, false),
+            (
+                "unsampled store",
+                with(|c| c.store_sampled = false),
+                false,
+                false,
+            ),
+            (
+                "speculator attached",
+                with(|c| c.speculator = true),
+                false,
+                false,
+            ),
+            ("ep", with(|c| c.topology = "ep"), false, true),
+            ("pp", with(|c| c.topology = "pp"), false, true),
+            ("not gfx1151", with(|c| c.gfx1151 = false), false, false),
+        ] {
+            let got = sampled_ar_lone_lane_admits(
+                c.gfx1151,
+                c.speculator,
+                c.topology,
+                c.store_sampled,
+                c.temp,
+            );
+            assert_eq!(got, admits, "{row}");
+            let lone_lane = qwen4_lone_lane_for_request(c.topology, c.speculator, false);
+            // Dispatch, empty inbox: only a lane-bound request is eligible.
+            assert_eq!(lone_lane || got, lane, "{row}: dispatch");
+            // A lone arrival after entry: waits for peers and stays a lane, or goes back.
+            assert_eq!(
+                coalesce_arms(1, false, || lone_lane || got),
+                lane,
+                "{row}: wait"
+            );
+            assert_eq!(
+                !lone_arrival_hands_back(true, lone_lane, false, got, || false),
+                lane,
+                "{row}: hand-back"
+            );
         }
     }
 
