@@ -3097,7 +3097,7 @@ mod tests {
                 activation: Activation::GeluTanh,
                 storage: MlpStorage::F32,
                 output: MlpOutput::Write(t),
-                ladder: MlpLadder::SandwichWide,
+                ladder: MlpLadder::SandwichWide(RowsRoute::Prefill),
                 scratch: GatedMlpScratch {
                     gate: t,
                     up: t,

@@ -10989,7 +10989,8 @@ pub const GEMV_HFQ4G128_MOE_DOWN_RESIDUAL_SCALED_K8_INDEXED_SRC: &str =
 pub const GEMV_HFQ4G128_MOE_DOWN_GROUPED_SRC: &str =
     include_str!("../../../kernels/src/gemv_hfq4g128_moe_down_grouped.hip");
 /// GQA-shared Q8_0 prefill attention on gfx11 wave32 WMMA, optional sliding
-/// window (`attention_q8_0_prefill_gqa_wmma_d256` / `_d512`).
+/// window (`attention_q8_0_prefill_gqa_wmma_d256` / `_d512`, and the row-exact
+/// `attention_q8_0_prefill_gqa_wmma_exact_d256` / `_d512`).
 pub const ATTENTION_Q8_0_PREFILL_GQA_WMMA_GFX11_SRC: &str =
     include_str!("../../../kernels/src/attention_q8_0_prefill_gqa_wmma.gfx11.hip");
 /// gfx11 wave32-WMMA twin of [`GEMV_HFQ4G128_MOE_DOWN_GROUPED_SRC`] (F16 X).
