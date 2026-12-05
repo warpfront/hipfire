@@ -31,6 +31,7 @@ pub const Q8G_RECORD_BYTES: usize = 272;
 /// Most activation rows one kernel launch serves; the public launchers split more rows
 /// (up to [`crate::prefill_invariant::WIDE_VERIFY_MAX_ROWS`]) into groups of this many, every group
 /// exact (rows never interact).
+// selector-receipt: receipts/selectors/q8g_max_rows.json
 pub const Q8G_MAX_ROWS: usize = 8;
 
 /// K of the K-split HC down (four waves of eight records).

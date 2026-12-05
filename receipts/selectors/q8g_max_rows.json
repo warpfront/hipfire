@@ -1,0 +1,12 @@
+{
+  "schema": "pm.selector_receipt.v1",
+  "constant": "Q8G_MAX_ROWS",
+  "value": 8,
+  "covers": true,
+  "arch": "gfx1201",
+  "card": "R9700 (bench_q8_decode35 micro-bench; device times)",
+  "summary": "bench_q8_decode35 device times, Q8G256 vs BF16: HC down 5.7 us at 1 row vs 17.9; 6.6-8.7 us at 2..6 rows vs 9.1-9.5 (BF16 otile); 10.4 vs 10.2 at 8 rows (parity). HC up 5.1-5.8 us at 1..3 rows vs 8.4; 7.4-9.2 at 4..6; 11.0 vs 13.7 at 8. Q8G256 is at or ahead of the BF16 incumbent through 8 rows, so one launch serves up to 8 rows; more rows are split into groups of 8, each group exact (rows never interact).",
+  "records": [
+    {"path": "receipts/selectors/evidence/q8g_max_rows.txt", "sha256": "b5d6d7af742c53cc3fe37a6efffbb1f0f8dcd82098c9ae25672b863296f62d97"}
+  ]
+}
