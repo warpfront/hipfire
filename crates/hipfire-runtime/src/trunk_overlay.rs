@@ -37,7 +37,7 @@
 //! ```
 
 use std::collections::HashMap;
-use std::fs::File;
+use std::fs::{File, OpenOptions};
 use std::io::Read;
 use std::path::{Path, PathBuf};
 
@@ -601,7 +601,9 @@ pub fn write_trunk_overlay(
             }
             Ok(())
         })
-        .and_then(|()| File::open(&partial)?.sync_all());
+        // Reopened for writing: Windows `FlushFileBuffers` needs `GENERIC_WRITE`
+        // and fails with `ERROR_ACCESS_DENIED` on a read-only handle.
+        .and_then(|()| OpenOptions::new().write(true).open(&partial)?.sync_all());
     if let Err(e) = written {
         let _ = std::fs::remove_file(&partial);
         return Err(format!("write {}: {e}", partial.display()));
