@@ -113,6 +113,7 @@ pub mod latent_attention_absorb;
 pub mod latent_attention_decode;
 pub mod latent_attention_flash;
 pub mod latent_attention_tiled;
+pub mod layer_set;
 pub mod launch_authority;
 pub mod load_phases;
 mod loaded_code_check;
@@ -243,6 +244,7 @@ pub use dispatch::{
 #[cfg(feature = "lab")]
 pub use dispatch::{LabLaunchWitness, LabProjectionLaunch};
 pub use feature_flags::FeatureFlags;
+pub use layer_set::LayerSet;
 pub use hip_bridge::{HipError, HipResult};
 use hipfire_config::developer_bool;
 pub use plan_sink::{PlanSink, PlannedKernel, PlannedOp};

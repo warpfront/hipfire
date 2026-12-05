@@ -493,6 +493,12 @@ fn partition_digest_hex(digest: [u8; 32]) -> String {
     hex
 }
 
+/// `--iu4-layers none|all|A-B,C,...`: the layers whose routed-expert prefill runs the A4
+/// (int4-activation) numerics on the Qwen4 generic MoE route, replacing the profile's own
+/// set for this process (`none` is every layer A8, `all` every layer A4). An explicit
+/// `developer.moe_sym_iu4` still outranks it. Unset follows the profile.
+static IU4_LAYERS: std::sync::OnceLock<rdna_compute::LayerSet> = std::sync::OnceLock::new();
+
 struct Model {
     gpu: Gpu,
     bundle: Qwen4Bundle,
@@ -539,6 +545,11 @@ impl Model {
         // Daemon parity: keep host-mapped expert memory out of reclaim before the first HIP call (KFD userptr eviction stalls, ROCm/rocm-systems#12528).
         hipfire_loader::prepare_host_memory_for(path);
         let mut gpu = Gpu::init().map_err(|e| e.to_string())?;
+        if let Some(set) = IU4_LAYERS.get() {
+            // Lab override of the profile's per-layer A4 set; read at load, so it is set before
+            // any loader path (the slowlink loader included) sees the flags.
+            std::sync::Arc::make_mut(&mut gpu.flags).qwen4_moe_iu4_layers = Some(*set);
+        }
         if s1_mode != hipfire_arch_qwen4::slowlink_admission::SlowlinkMode::Off
             && !hot_flags
             && pin.untiered.is_none()
@@ -3222,6 +3233,13 @@ fn run_args(mut args: impl Iterator<Item = String>) -> Result<(), String> {
             "--hotset" => pin.sidecar = Some(PathBuf::from(value()?)),
             "--hot-budget-mib" => pin.budget_mib = Some(HotsetPin::parse_budget(&value()?)?),
             "--untiered" => pin.untiered = Some(UntieredArm::parse(&value()?)?),
+            "--iu4-layers" => {
+                let set = rdna_compute::LayerSet::parse(&value()?)
+                    .map_err(|e| format!("--iu4-layers: {e}"))?;
+                IU4_LAYERS
+                    .set(set)
+                    .map_err(|_| "--iu4-layers given twice".to_string())?;
+            }
             "--append-rows" => {
                 for rows in value()?.split(',') {
                     match number(rows.to_string())? {

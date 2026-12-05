@@ -55,6 +55,11 @@ pub const QWEN4_35B_A3B_PROFILE_ID: &str = "qwen4-35b-a3b";
 /// nine of ten turns).  Another architecture declares no floor for the model until the
 /// same A/B is measured there.
 pub const QWEN4_35B_MTP_FLOOR_ARCHS: &[&str] = &["gfx1201", "gfx1151", "gfx1100"];
+/// The Qwen4-35B-A3B layers whose routed-expert prefill runs the A4 (int4 activation)
+/// numerics on gfx1201 ([`Qwen4Profile::moe_iu4_layers`]); the rest run A8.  A4 is faster
+/// but costs quality, so the set is only what the per-layer KLD sweep measured affordable.
+/// Empty until measured: every layer runs A8.
+pub const QWEN4_35B_IU4_LAYERS_GFX1201: rdna_compute::LayerSet = rdna_compute::LayerSet::EMPTY;
 /// Top-level JSON key of the explicit developer-profile marker.
 pub const PROFILE_KEY: &str = "hipfire_profile";
 /// Spelling current Transformers normalizes `full_attention` to.  It is an
@@ -325,6 +330,18 @@ impl Qwen4Profile {
             | Self::FlashNextArOnly
             | Self::FlashNextStockMtp
             | Self::Synthetic(_) => crate::MTP_MEASURED_AR_FLOOR,
+        }
+    }
+
+    /// The layers whose routed-expert prefill takes the A4 (int4-activation) numerics on
+    /// `gpu_arch` (the generic MoE route; every other layer runs the A8 numerics on gfx1201).
+    /// Only the Qwen4-35B-A3B profile on gfx1201 declares a set
+    /// ([`QWEN4_35B_IU4_LAYERS_GFX1201`]); every other profile and GPU is empty.  An explicit
+    /// `developer.moe_sym_iu4` outranks it (`true`: every layer A4, `false`: none).
+    pub fn moe_iu4_layers(&self, gpu_arch: &str) -> rdna_compute::LayerSet {
+        match self {
+            Self::Moe35bA3b if gpu_arch == "gfx1201" => QWEN4_35B_IU4_LAYERS_GFX1201,
+            _ => rdna_compute::LayerSet::EMPTY,
         }
     }
 

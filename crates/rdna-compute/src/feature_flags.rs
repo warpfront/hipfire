@@ -918,6 +918,12 @@ pub struct FeatureFlags {
     /// boolean: `None` unset (the arch descriptor's `default_requested`), else
     /// the value (`Gpu::qwen4_moe_sym_iu4_requested`).
     pub qwen4_moe_sym_iu4: Option<bool>,
+    /// Lab override of the layers whose routed-expert prefill takes the A4 (int4-activation)
+    /// numerics on the Qwen4 generic MoE route (`qwen4_kld --iu4-layers`). `None` follows the
+    /// model profile's own declaration (`Qwen4Profile::moe_iu4_layers`); `Some` replaces it. An
+    /// explicit `developer.moe_sym_iu4` still wins over either. Never read from a config key or
+    /// the environment.
+    pub qwen4_moe_iu4_layers: Option<crate::layer_set::LayerSet>,
     /// `HIPFIRE_NO_DEVICE_COMPILER` / `diagnostic.compiler.no_device_compiler`:
     /// treat the device compiler as absent. The compiler probe runs without a
     /// `Gpu`, so it reads [`Self::no_device_compiler_from_active_config`].
@@ -1699,6 +1705,7 @@ impl FeatureFlags {
                 "HIPFIRE_QWEN4_MOE_SYM_IU4",
                 value("HIPFIRE_QWEN4_MOE_SYM_IU4").ok().as_deref(),
             ),
+            qwen4_moe_iu4_layers: None,
             no_device_compiler: value("HIPFIRE_NO_DEVICE_COMPILER").as_deref() == Ok("1"),
             dump_hidden: value("HIPFIRE_DUMP_HIDDEN").ok(),
             glimmer_spec_profit_guard: on_unless_zero("HIPFIRE_GLIMMER_SPEC_PROFIT_GUARD"),
@@ -2557,6 +2564,7 @@ impl FeatureFlags {
             qwen4_qsa_wmma_gather: false,
             qwen4_qsa_pooled_bf16: false,
             qwen4_moe_sym_iu4: None,
+            qwen4_moe_iu4_layers: None,
             no_device_compiler: false,
             dump_hidden: None,
             glimmer_spec_profit_guard: false,

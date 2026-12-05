@@ -1393,15 +1393,17 @@ pub(crate) fn qwen4_declares_route_policy(
 /// Two numerics are available, both over the same symmetric grid and the same BF16 slot
 /// boundaries and ordered combine:
 ///
-/// * A4 (int4 per-128 activations), only on the explicit opt-in (`developer.moe_sym_iu4 =
-///   true`, [`rdna_compute::gemm::moe_sym_iu4_opted_in`], `opted_in`): its activations
-///   measurably cost quality.
+/// * A4 (int4 per-128 activations), on the explicit opt-in (`developer.moe_sym_iu4 = true`,
+///   [`rdna_compute::gemm::moe_sym_iu4_opted_in`]) for every layer, or, with that key unset,
+///   for the layers of the profile's A4 set ([`generic_layer_a4`]): its activations
+///   measurably cost quality, so the set is what the per-layer KLD sweep allows. `opted_in`
+///   is the layer's verdict.
 /// * A8 (int8 per-128 activations, the `qwen4_moe_ep_a8` chain kernels, shape-generic in
 ///   K / M / top-k), when `a8` ([`Gpu::qwen4_generic_moe_a8_requested`] taken at load: exact
 ///   gfx1201 and `kernel.qwen4_moe_ep_a8` not off) and the layer's int8 scratch was reserved
 ///   for the chunk cap.
 ///
-/// The A4 opt-in is an explicit request and wins when both are set.
+/// The A4 selection is an explicit request and wins over A8 when both are set.
 ///
 /// `Some` only for a layer whose final expert headers were verified symmetric at load
 /// (`symmetric`, which is true only when the route was requested on a capable device and the
@@ -1440,6 +1442,18 @@ pub(crate) fn generic_route_expert_iu4(
     };
     spec.validate().ok()?;
     Some((spec, true))
+}
+
+/// Whether a layer of the generic route takes the A4 numerics when the A4 selection is made
+/// per layer: an explicit `developer.moe_sym_iu4` (`global`) is the layer-wide verdict (`true`
+/// every layer A4, `false` none), and only when it is unset does `set` (the profile's layer
+/// set, or the lab override) choose, layer by layer. A layer outside the set runs A8.
+pub(crate) fn generic_layer_a4(
+    global: Option<bool>,
+    set: rdna_compute::LayerSet,
+    layer: usize,
+) -> bool {
+    global.unwrap_or_else(|| set.contains(layer))
 }
 
 /// Whether the Q8_0 trunk projections of a prefill wider than the few-row window take the F16
@@ -1922,6 +1936,12 @@ pub(crate) struct Qwen4MoeLayerRuntime {
     /// the single-card load after [`Self::verify_symmetric`], which also reserves the int8 sidecar;
     /// false for every layer that load never reached (EP ranks, borrowed tiers).
     generic_a8: bool,
+    /// The layer takes the A4 (int4-activation) numerics of the generic route: the per-layer
+    /// selection of [`generic_layer_a4`] (the profile's layer set or the lab override, never
+    /// against an explicit `developer.moe_sym_iu4`) AND the layer verified symmetric. Set once
+    /// by the single-card load beside [`Self::generic_a8`]; an explicit `developer.moe_sym_iu4 =
+    /// true` binds A4 on every layer regardless (read live in [`Self::expert_iu4`]).
+    generic_a4: bool,
     /// The layer's routed experts are the stock-FP8 recipe's qt=55
     /// `FP8E4M3B128` blocks (set by `build` from the immutable accessor
     /// tables). Such a layer always declares
@@ -5083,7 +5103,7 @@ impl Qwen4MoeLayerRuntime {
             self.slab.is_some(),
             self.fp8,
             self.symmetric,
-            rdna_compute::gemm::moe_sym_iu4_opted_in(),
+            rdna_compute::gemm::moe_sym_iu4_opted_in() || self.generic_a4,
             self.generic_a8,
             qwen4_route_geometry(config),
         )
@@ -6338,6 +6358,7 @@ impl Qwen4MoeLayerRuntime {
             expert_down_entries: down_entries,
             symmetric: false,
             generic_a8: false,
+            generic_a4: false,
             fp8: fp8_tables.is_some(),
             host_mapped: local_host_mapped,
             static_owners,
@@ -6790,6 +6811,7 @@ impl Qwen4MoeLayerRuntime {
             expert_down_entries: down_entries,
             symmetric: false,
             generic_a8: false,
+            generic_a4: false,
             fp8: false,
             host_mapped,
             static_owners: false,
@@ -13814,19 +13836,37 @@ impl Qwen4GpuForward {
             {
                 let mut verified = 0usize;
                 let a8_wanted = gpu.qwen4_generic_moe_a8_requested();
+                let a4_set = gpu.flags.qwen4_moe_iu4_layers.unwrap_or_else(|| {
+                    bundle.config.profile.moe_iu4_layers(&gpu.arch)
+                });
+                let a4_global = rdna_compute::gemm::moe_sym_iu4_global();
                 let mut a8_layers = 0usize;
+                let mut a4_layers = 0usize;
                 for layer in moe.iter_mut().flatten() {
                     verified += usize::from(layer.verify_symmetric(gpu, &bundle.config)?);
                     layer.generic_a8 = a8_wanted && layer.symmetric;
-                    a8_layers +=
-                        usize::from(layer.expert_iu4(&bundle.config).is_some_and(|(spec, _)| {
-                            spec.numerics == ExpertNumerics::SymmetricA8Bf16SlotsF32OrderedCombine
-                        }));
+                    layer.generic_a4 =
+                        layer.symmetric && generic_layer_a4(a4_global, a4_set, layer.label);
+                    // Both numerics' int8/int4 scratch is reserved below for whichever layers
+                    // bind it: the A4 sidecars always, the int8 sidecar when any layer is A8.
+                    if let Some((spec, _)) = layer.expert_iu4(&bundle.config) {
+                        match spec.numerics {
+                            ExpertNumerics::SymmetricA8Bf16SlotsF32OrderedCombine => a8_layers += 1,
+                            ExpertNumerics::SymmetricBf16SlotsF32OrderedCombine => a4_layers += 1,
+                        }
+                    }
                 }
                 eprintln!(
                     "  qwen4 symmetric IU4 MoE: {verified}/{} layers verified symmetric",
                     moe_count
                 );
+                if a4_layers + a8_layers > 0 {
+                    eprintln!(
+                        "  qwen4 generic MoE expert prefill numerics: A4 {a4_layers}/{moe_count} \
+                         layers, A8 {a8_layers}/{moe_count} layers (A4 layer set {a4_set}, \
+                         developer.moe_sym_iu4 {a4_global:?})"
+                    );
+                }
                 // The compact scratch has no buffer for the F32 route of a
                 // layer that is not symmetric: never run it silently.  An
                 // all-slab load is not on the symmetric route (its K2 GEMMs
@@ -25464,6 +25504,54 @@ mod moe_35b_forward_tests {
             generic_route_expert_iu4(false, false, true, true, false, odd),
             None
         );
+    }
+
+    /// Per-layer A4 selection precedence: an explicit `developer.moe_sym_iu4` is the layer-wide
+    /// verdict (`true` every layer, `false` none, whatever the set says); only an unset key lets
+    /// the layer set choose. The chosen verdict then picks the numerics layer by layer: a layer in
+    /// the set binds A4, the others A8, and the profile's default set is empty (every layer A8).
+    #[test]
+    fn the_a4_selection_is_per_layer_and_an_explicit_global_key_outranks_the_set() {
+        use rdna_compute::LayerSet;
+        let set = LayerSet::parse("0-4,10").unwrap();
+        for layer in 0..40 {
+            let member = layer <= 4 || layer == 10;
+            assert_eq!(generic_layer_a4(None, set, layer), member, "{layer}");
+            assert!(generic_layer_a4(Some(true), LayerSet::EMPTY, layer), "{layer}");
+            assert!(generic_layer_a4(Some(true), set, layer), "{layer}");
+            assert!(!generic_layer_a4(Some(false), LayerSet::ALL, layer), "{layer}");
+            assert!(!generic_layer_a4(Some(false), set, layer), "{layer}");
+            assert!(!generic_layer_a4(None, LayerSet::EMPTY, layer), "{layer}");
+            assert!(generic_layer_a4(None, LayerSet::ALL, layer), "{layer}");
+        }
+        // The layer verdict reaches the bound numerics.
+        let moe_35b = qwen4_route_geometry(&config_35b());
+        let numerics = |a4: bool| {
+            generic_route_expert_iu4(false, false, true, a4, true, moe_35b)
+                .expect("a verified 35B layer binds")
+                .0
+                .numerics
+        };
+        for layer in 0..40usize {
+            let want = if generic_layer_a4(None, set, layer) {
+                ExpertNumerics::SymmetricBf16SlotsF32OrderedCombine
+            } else {
+                ExpertNumerics::SymmetricA8Bf16SlotsF32OrderedCombine
+            };
+            assert_eq!(numerics(generic_layer_a4(None, set, layer)), want, "{layer}");
+        }
+        // The profile declares its set on gfx1201 only, and only for the 35B.
+        let profile = crate::config::Qwen4Profile::Moe35bA3b;
+        assert_eq!(
+            profile.moe_iu4_layers("gfx1201"),
+            crate::config::QWEN4_35B_IU4_LAYERS_GFX1201
+        );
+        for arch in ["gfx1100", "gfx1151"] {
+            assert!(profile.moe_iu4_layers(arch).is_empty(), "{arch}");
+        }
+        assert!(crate::config::Qwen4Profile::FlashNext
+            .moe_iu4_layers("gfx1201")
+            .is_empty());
     }
 
     /// Route selection of the generic-route A8 expert capability: bound for a verified-symmetric

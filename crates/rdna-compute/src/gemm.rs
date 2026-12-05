@@ -51300,6 +51300,13 @@ pub fn moe_sym_iu4_opted_in() -> bool {
     moe_sym_iu4_opt_in_from(*MOE_SYM_IU4)
 }
 
+/// `developer.moe_sym_iu4` as set (`None` = unset), read once. The Qwen4 generic route reads it
+/// as the layer-wide verdict that outranks a per-layer A4 selection: `Some(true)` is every layer
+/// on A4, `Some(false)` none ([`moe_sym_iu4_opted_in`] is the `Some(true)` case).
+pub fn moe_sym_iu4_global() -> Option<bool> {
+    *MOE_SYM_IU4
+}
+
 #[cfg(test)]
 mod moe_sym_iu4_admits_tests {
     use super::{moe_sym_iu4_admits, moe_sym_iu4_killed};
