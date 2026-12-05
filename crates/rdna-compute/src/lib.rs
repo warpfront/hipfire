@@ -156,6 +156,7 @@ pub mod profile;
 pub mod profile_rocprof;
 pub mod profiler;
 pub mod qsa_dense_fa;
+pub mod qsa_long_route;
 pub mod qsa_long_select;
 pub mod qsa_long_setemit;
 pub mod qsa_mrope;

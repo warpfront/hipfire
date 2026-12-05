@@ -1607,6 +1607,17 @@ pub const DECISIONS: &[Decision] = &[
         reaches: &[],
     },
     Decision {
+        id: "qwen4-qsa-long-select",
+        predicates: &[IsRecording, CaptureMode],
+        condition: "qsa_long_select_decline (qsa_long_select.rs), consulted by the long-prompt selector route (qsa_long_route.rs qsa_long_select_admission, folded into `select_decline`): exact gfx1201, `!is_recording() && !capture_mode`, BF16 pooled keys, 4 x 128 index geometry, a 16-byte aligned query and pooled base, in addition to the 35B shape (fp8 KV, 16 / 2 heads of 256, 512-block budget of 4-token blocks, a context past the selection budget, at least QSA_DENSE_FA_MIN_ROWS rows) and the lab arm. A declined call keeps the incumbent selector (indexed_attention_select_batch_mirrored), which is the recorded and captured route",
+        effect: KernelSelection,
+        switches: "eager prompt chunk on the qualified shape: qsa_long_score tiled scorer + the exact filter trio (select_long); recorded, captured or anything else: the incumbent selector (fused BF16 below the crossover, rows16 scorer + filter trio above it)",
+        kernels: &["qsa_long_score"],
+        verdict: ByteExact,
+        evidence: "rdna-compute tests/qsa_long_select.rs on gfx1201: every score word, all R * C * 4 selection bytes, the final-row mirror, the persisted flag and the canary past the selected rows equal the fused selector and the public production route on synthetic shapes (random and tied keys, odd starts, 1..4101 rows, up to 126976 positions) and on frozen real per-layer captures at pp18432 and pp131072; routed_select_follows_the_arm_and_keeps_the_bytes runs the same bytes through every lab arm. The route is eager prompt-chunk only, so no recorded or captured program reaches it",
+        reaches: &[],
+    },
+    Decision {
         id: "qwen4-qsa-rows8-recorded",
         predicates: &[IsRecording, CaptureMode],
         condition: "indexed_attention_select_batch_impl (tensor_ops.rs): the score/select pair is admitted under a recorder on exact gfx1151 only (`!is_recording() || is_gfx1151()`; hipGraph capture keeps the fused selector). qsa_rows8_extent: under a recorder the pair's score stride, score grid ceil(shape_blocks/256) and PM-fit check read `shape_blocks`, not the live block count. indexed_attention_select_rows8_core: block_count (PositionDivU32 {rows, compress}) and position_start (PositionPlusU32 {group row offset}) of the score and select launches are declared, the score grid declares PositionCeilDiv {axis 0, rows, 256 * compress} under HIPFIRE_REPLAY_PM4_DYNAMIC_GRID, the BF16 pooled mirror is never read (its converter does not run under a recorder), and scores live in the qsa_select_scores slot reserved at load (reserve_qsa_bf16_split_scratch), never the shared fp16_x scratch",
@@ -4576,6 +4587,12 @@ pub const SITES: &[Site] = &[
         function: "shape_of",
         occurrences: 2,
         decisions: &["qwen4-f16-wmma-prefill"],
+    },
+    Site {
+        file: "rdna-compute/src/qsa_long_select.rs",
+        function: "qsa_long_select_decline",
+        occurrences: 2,
+        decisions: &["qwen4-qsa-long-select"],
     },
     Site {
         file: "rdna-compute/src/tensor_ops.rs",

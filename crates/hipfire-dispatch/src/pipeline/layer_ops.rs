@@ -21,6 +21,7 @@ use crate::types::DispatchError;
 use crate::types::KernelKey;
 use rdna_compute::gdn_stream::GdnStreamPhase;
 use rdna_compute::qsa_dense_fa::{indexed_attention_dense_fa, qsa_dense_fa_applies};
+use rdna_compute::qsa_long_route::indexed_attention_select_routed;
 use rdna_compute::qsa_sp_select::QsaSpBlocks;
 use rdna_compute::tensor_ops::gdn_wy_stream::{
     gdn_wy_stream_append, gdn_wy_stream_seal, wy_stream_admitted, GdnWyAppend, GdnWyCarry,
@@ -6717,9 +6718,10 @@ fn execute_indexed_attention_hc_impl(
     } else {
         let select = select_for!(&index_batch, &selected_batch, rows, initial_position);
         match op.sp_select {
-            None => hip(indexed_attention_select_batch_mirrored(
+            None => hip(indexed_attention_select_routed(
                 gpu,
                 &select,
+                &attention,
                 op.state.selected_indices,
             ))?,
             Some(sp) => qsa_sp_select(

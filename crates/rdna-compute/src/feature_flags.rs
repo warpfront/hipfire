@@ -25,6 +25,45 @@ pub enum RouterW64Mode {
     Approx,
 }
 
+/// Lab arm of the Qwen4 35B long-prompt QSA route (`developer.qwen4_qsa_long_arm`): which of the
+/// two long-prompt operators a call may take. Unset (`None` in [`FeatureFlags`]) is the
+/// default policy: the exact selector on the qualified shape, the incumbent route elsewhere.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum QsaLongArm {
+    /// Neither operator: the incumbent selector and gathered attention.
+    Incumbent,
+    /// The tiled exact selector only.
+    Select,
+    /// The long-prompt attention only.
+    Attend,
+    /// Both operators.
+    Both,
+}
+
+impl QsaLongArm {
+    /// The accepted spellings of `developer.qwen4_qsa_long_arm`.
+    pub const SPELLINGS: &'static str = "incumbent, select, attend, both";
+
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim() {
+            "incumbent" => Some(Self::Incumbent),
+            "select" => Some(Self::Select),
+            "attend" => Some(Self::Attend),
+            "both" => Some(Self::Both),
+            _ => None,
+        }
+    }
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Incumbent => "incumbent",
+            Self::Select => "select",
+            Self::Attend => "attend",
+            Self::Both => "both",
+        }
+    }
+}
+
 /// Fewest rows of an EP prefill wave lane that take the prefill lane WMMA entries and the joint
 /// dense stages.
 pub const QWEN4_PREFILL_LWMMA_WAVE_FLOOR_ROWS: usize = 49;
@@ -825,6 +864,10 @@ pub struct FeatureFlags {
     pub qwen4_qsa_extent_sync: bool,
     /// Developer CPU-visible loaded-code snapshot; exactly `1`, default off.
     pub qwen4_qsa_code_check: bool,
+    /// Lab arm of the Qwen4 35B long-prompt QSA route (`developer.qwen4_qsa_long_arm`:
+    /// `incumbent`, `select`, `attend`, `both`). `None` (unset) is the default policy: the
+    /// exact selector on the qualified shape, the incumbent route elsewhere.
+    pub qwen4_qsa_long_arm: Option<QsaLongArm>,
     /// `HIPFIRE_FWHT4_GQA_GFX1100`: the gfx1100/gfx1151 fwht4 decode attention
     /// runs the GQA-shared tile (`attention_flash_fwht4_tile_gqa_gfx11`) for
     /// Q8_0 V at H24/KV4/D256. Parsed on unless the value is exactly `0`
@@ -1614,6 +1657,17 @@ impl FeatureFlags {
             qwen4_qsa_extent_sync: qsa_extent_mode.as_deref() == Some("2"),
             qwen4_qsa_code_check: value("HIPFIRE_QWEN4_QSA_CODE_CHECK").ok().as_deref()
                 == Some("1"),
+            qwen4_qsa_long_arm: value("HIPFIRE_QWEN4_QSA_LONG_ARM")
+                .ok()
+                .filter(|raw| !raw.trim().is_empty())
+                .map(|raw| {
+                    QsaLongArm::parse(&raw).unwrap_or_else(|| {
+                        panic!(
+                            "developer.qwen4_qsa_long_arm={raw:?} is not an arm: expected {}",
+                            QsaLongArm::SPELLINGS
+                        )
+                    })
+                }),
             fwht4_gqa_decode_gfx1100: value("HIPFIRE_FWHT4_GQA_GFX1100")
                 .ok()
                 .as_deref()
@@ -2485,6 +2539,7 @@ impl FeatureFlags {
             qwen4_qsa_extent_check: false,
             qwen4_qsa_extent_sync: false,
             qwen4_qsa_code_check: false,
+            qwen4_qsa_long_arm: None,
             fwht4_gqa_decode_gfx1100: false,
             lloyd_mmq_off: false,
             lloyd_mmq_a4: false,

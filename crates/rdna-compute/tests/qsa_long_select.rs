@@ -22,14 +22,19 @@
 //!   QSA_LONG_FIXTURES=<dir> cargo test -p rdna-compute --release --features lab --test qsa_long_select -- --ignored --nocapture real_
 #![cfg(feature = "lab")]
 
+use std::sync::Arc;
+
 use hip_bridge::KernargBlob;
+use rdna_compute::feature_flags::QsaLongArm;
+use rdna_compute::qsa_long_route::{indexed_attention_select_routed, qsa_long_select_admits};
 use rdna_compute::qsa_long_select::{
     qsa_long_score_group, qsa_long_score_group_with, qsa_long_select_launches, select_long,
     QSA_LONG_SELECT_GFX1201_SRC,
 };
 use rdna_compute::tensor_ops::{
     indexed_attention_select_batch_mirrored, indexed_attention_select_batch_pm_arm,
-    reserve_qsa_bf16_split_scratch, IndexedAttentionSelectBatch, QsaSelectPmArm,
+    reserve_qsa_bf16_split_scratch, IndexedAttentionAttentionBatch, IndexedAttentionSelectBatch,
+    QsaKvFormat, QsaSelectPmArm,
 };
 use rdna_compute::{DType, Gpu, GpuTensor};
 use sha2::{Digest, Sha256};
@@ -610,6 +615,98 @@ fn select_long_matches_production_bytes() {
             None,
         );
     }
+}
+
+/// The routed selector (`indexed_attention_select_routed`) under every lab arm: admitted exactly
+/// where the design admits it, and the same bytes as the incumbent selector either way.
+#[test]
+fn routed_select_follows_the_arm_and_keeps_the_bytes() {
+    let mut gpu = gpu_for_gate();
+    reserve_qsa_bf16_split_scratch(&mut gpu, DType::BF16, 32768 + 64).expect("reserve");
+    let cases = [
+        (Keys::Ties, 8192, 4096),
+        (Keys::Random, 12288, 4096),
+        (Keys::Random, 2048, 2048),
+        (Keys::Ties, 126976, 640),
+        // Not admitted: dense (the whole prefix is selected) and fewer rows than a chunk.
+        (Keys::Random, 3, 517),
+        (Keys::Random, 100, 1000),
+        (Keys::Random, 8192, 100),
+    ];
+    let arms = [
+        None,
+        Some(QsaLongArm::Select),
+        Some(QsaLongArm::Incumbent),
+        Some(QsaLongArm::Attend),
+        Some(QsaLongArm::Both),
+    ];
+    let scratch = poisoned(&mut gpu, 4096);
+    for (i, (kind, p, r)) in cases.into_iter().enumerate() {
+        let s = synthetic(kind, p, r, 0x7041 + i as u64);
+        let sg = SelGpu::new(&mut gpu, &s);
+        let fused = run_select(&mut gpu, &sg, &s, Route::Fused);
+        let qualified = p + r > CAP && r >= 512;
+        let n = s.r * CAP * 4;
+        for arm in arms {
+            Arc::make_mut(&mut gpu.flags).qwen4_qsa_long_arm = arm;
+            let selected = poisoned(&mut gpu, s.r * CAP * 4 + CANARY);
+            let mirror = poisoned(&mut gpu, CAP * 4 + CANARY);
+            let params = sg.params(&s, &selected);
+            let attention = IndexedAttentionAttentionBatch {
+                q_with_gate: &scratch,
+                full_keys: &scratch,
+                full_values: &scratch,
+                selected: &scratch,
+                output: &scratch,
+                rows: s.r,
+                position_start: s.p,
+                n_heads: 16,
+                n_kv_heads: 2,
+                head_dim: 256,
+                budget_blocks: K,
+                compress: C,
+                capacity: CAP,
+                full_capacity: s.p + s.r,
+                format: QsaKvFormat::Fp8,
+                shape_selected: CAP,
+            };
+            let admits = qsa_long_select_admits(&gpu, &params, &attention);
+            let want = qualified && matches!(arm, None | Some(QsaLongArm::Select));
+            assert_eq!(
+                admits.is_ok(),
+                want,
+                "case {i} arm {arm:?}: admission {admits:?}"
+            );
+            let persisted = indexed_attention_select_routed(&mut gpu, &params, &attention, &mirror)
+                .expect("routed select");
+            gpu.hip.device_synchronize().expect("sync");
+            let got = gpu.download_raw_bytes(&selected).expect("selected");
+            let got_mirror = gpu.download_raw_bytes(&mirror).expect("mirror");
+            if want {
+                assert!(persisted, "case {i} arm {arm:?}: mirror not reported");
+            }
+            assert_eq!(
+                first_diff(&fused.selected[..n], &got[..n]),
+                None,
+                "case {i} arm {arm:?}: selection bytes"
+            );
+            assert!(
+                got[n..].iter().all(|&x| x == POISON),
+                "case {i} arm {arm:?}: wrote past the selected rows"
+            );
+            assert_eq!(
+                first_diff(&fused.mirror, &got_mirror),
+                None,
+                "case {i} arm {arm:?}: mirror bytes"
+            );
+            gpu.free_tensor(selected).unwrap();
+            gpu.free_tensor(mirror).unwrap();
+        }
+        println!("routed select: case {i} (P={p} R={r}) admitted={qualified} bytes identical on every arm");
+        sg.free(&mut gpu);
+    }
+    Arc::make_mut(&mut gpu.flags).qwen4_qsa_long_arm = None;
+    gpu.free_tensor(scratch).unwrap();
 }
 
 #[test]

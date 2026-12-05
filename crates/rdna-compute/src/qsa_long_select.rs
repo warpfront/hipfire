@@ -35,8 +35,8 @@ use crate::{DType, Gpu, GpuTensor};
 
 const MODULE: &str = "qsa_long_select_gfx1201";
 const SCORE: &str = "qsa_long_score";
-/// Source of the `qsa_long_select_gfx1201` module (loaded as a runtime module until the
-/// integration slice registers it).
+/// Source of the `qsa_long_select_gfx1201` module (registered for gfx1201 in the kernel
+/// registry).
 pub const QSA_LONG_SELECT_GFX1201_SRC: &str =
     include_str!("../../../kernels/src/qsa_long_select.gfx1201.hip");
 
