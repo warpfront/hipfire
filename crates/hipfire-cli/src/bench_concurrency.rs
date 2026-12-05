@@ -54,6 +54,20 @@ pub enum BackendSel {
     Both,
 }
 
+/// Refuse `--min-tokens` for the multi-slot engine, and for `both`, which
+/// includes it. The daemon refuses `min_tokens` above zero there for every
+/// model (`slots.rs`), so the sweep fails here, before any model load, and a
+/// completed `noslots` sweep is never discarded by a later refusal.
+pub fn check_min_tokens_backend(min_tokens: u64, backend: BackendSel) -> Result<()> {
+    if min_tokens > 0 && matches!(backend, BackendSel::Slots | BackendSel::Both) {
+        bail!(
+            "--min-tokens: the multi-slot engine refuses min_tokens, and --backend both \
+             includes it; use --backend noslots or --backend batch"
+        );
+    }
+    Ok(())
+}
+
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum WorkloadSel {
     Stateless,
@@ -1975,6 +1989,18 @@ mod tests {
             let r = build_request(kind, false, &msgs, 512, &Sampling::GREEDY, "c", 1);
             assert!(r.get("min_tokens").is_none());
         }
+    }
+
+    /// The multi-slot engine refuses `min_tokens` above zero, and `both`
+    /// includes it: both fail at argument check, before any model load.
+    /// `noslots` and `batch` take the flag.
+    #[test]
+    fn min_tokens_is_refused_up_front_on_slots_and_both() {
+        assert!(check_min_tokens_backend(4, BackendSel::Slots).is_err());
+        assert!(check_min_tokens_backend(4, BackendSel::Both).is_err());
+        assert!(check_min_tokens_backend(4, BackendSel::Sequential).is_ok());
+        assert!(check_min_tokens_backend(4, BackendSel::Batch).is_ok());
+        assert!(check_min_tokens_backend(0, BackendSel::Both).is_ok());
     }
 
     fn rec(t_send: f64, t_first: f64, t_end: f64, tokens: u64) -> RequestRecord {
