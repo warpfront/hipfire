@@ -2012,6 +2012,71 @@ impl Batch for Ctx<'_> {
         Ok(())
     }
 
+    /// A cold AR prompt (no session reuse, no record it continues) the lanes
+    /// prefill whole.
+    fn joins(&mut self, idx: usize) -> Option<usize> {
+        let live = self.lives[idx].as_ref()?;
+        let rows = live.prompt.len();
+        let cold = live.spec.is_none()
+            && continued_record(&self.runner.records, &live.prompt).is_none()
+            && self.state.session_plan(&live.prompt, SessionRoute::Ar) == 0;
+        let lanes = self.state.mesh_family()?.mesh_lanes()?;
+        let fits = lanes.ar_lanes() && (1..=lanes.joint_prompt_rows(self.gpus)).contains(&rows);
+        (cold && fits).then_some(rows)
+    }
+
+    /// Records give their lanes up until every prompt has one; the prompts'
+    /// runs start cold, their prompts done.
+    fn prefill_joint(
+        &mut self,
+        idxs: &[usize],
+    ) -> Result<Option<Vec<(RequestRun, Vec<f32>)>>, String> {
+        let lanes = self
+            .state
+            .mesh_family()
+            .and_then(|family| family.mesh_lanes())
+            .ok_or("the load staged no engine lanes")?;
+        while lanes.free_lanes() < idxs.len() && !self.runner.records.is_empty() {
+            lanes.free_lane(self.runner.records.remove(0).tag);
+        }
+        let prompts: Vec<(u64, &[u32], usize)> = idxs
+            .iter()
+            .map(|&idx| {
+                let live = self.lives[idx]
+                    .as_ref()
+                    .expect("a queued request is admitted");
+                (live.tag, live.prompt.as_slice(), live.budget)
+            })
+            .collect();
+        let rows = match lanes.prefill_joint(self.gpus, &prompts) {
+            Ok(rows) => rows,
+            Err(LaneTransferError::Refused(error)) => {
+                eprintln!("[engine] joint prefill refused: {error}");
+                return Ok(None);
+            }
+            Err(error) => return Err(transfer_failure(&mut self.transfer_failure, error)),
+        };
+        let done = Instant::now();
+        Ok(Some(
+            idxs.iter()
+                .zip(rows)
+                .map(|(&idx, row)| {
+                    let live = self.live(idx);
+                    live.reused = 0;
+                    live.prompt_done = Some(done);
+                    let run = RequestRun::new(
+                        live.prompt.len(),
+                        0,
+                        live.budget,
+                        live.sampler.clone(),
+                        live.seed,
+                    );
+                    (run, row)
+                })
+                .collect(),
+        ))
+    }
+
     /// Speculative requests on lanes that run windows (their windows are the
     /// singleton's greedy or naive sampled accept; sampled only on lanes that
     /// continue the seeded stream), AR ones on lanes that take AR requests.

@@ -11766,6 +11766,10 @@ pub struct Qwen4GpuForward {
     /// then never a retained-body candidate, so it neither records nor
     /// replays the singleton's tape (whose pointers name the resident state).
     pub(crate) lane_scope: bool,
+    /// Set only while a joint lane prompt runs ([`crate::lane_exec::prefill_joint`]): its lane
+    /// prefill takes the ordinary-prefill intent whatever `serve.batch_exact` says, so every
+    /// lane's rows are the singleton chunk program's.
+    pub(crate) lane_exact: bool,
     /// The route the most recent EP lane prefill tile took (`lane_scope` forwards under EP
     /// only): diagnostic for the `HIPFIRE_CB_PHASES` per-tile line, never read by a decision.
     pub(crate) lane_tile_note: Option<ep_reserve_forward::LaneTileNote>,
@@ -14328,6 +14332,7 @@ impl Qwen4GpuForward {
             layer_capture: None,
             hessian: None,
             lane_scope: false,
+            lane_exact: false,
             lane_tile_note: None,
             wave_route: None,
             prefill_scope: false,
@@ -17451,6 +17456,7 @@ impl Qwen4GpuForward {
         // prefill wave (`wave_route` set) keeps the product routes under its routing-row cap, and
         // a distribution-equivalent lane tile (`serve.batch_exact` off) the product routes.
         let lane_distribution = self.lane_scope
+            && !self.lane_exact
             && hipfire_config::qwen4_lane_row_exact() == hipfire_config::LaneRowExact::Off;
         let ordinary_scope = ordinary_prefill_applies(
             self.prefill_scope,

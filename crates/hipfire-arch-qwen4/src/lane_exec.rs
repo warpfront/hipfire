@@ -1997,6 +1997,158 @@ fn commit_with_proto(
     Ok(advances)
 }
 
+/// The stage share of a joint lane prompt ([`prefill_joint`]): every row-local stage once over
+/// all rows but the GDN projections, which run per lane. The gfx1151 receipt (HIPF-675
+/// `fn_prefill_g0` p3/p4: concat waves of 1..1350-row prompts byte-equal to the product
+/// singleton) covers exactly this share.
+pub(crate) fn joint_prompt_policy() -> Result<crate::gpu_forward_lanes::LaneStagePolicy, String> {
+    use crate::gpu_forward_lanes::{LaneStagePolicy, StageName, StageShare};
+    LaneStagePolicy::production()
+        .with(StageName::GdnInProj, StageShare::PerLane)?
+        .with(StageName::GdnOutProj, StageShare::PerLane)
+}
+
+/// Prefill every `(epoch, prompt)` (admitted, cold, `Prefilling`) whole on its own lane, the
+/// prompts together in one [`Qwen4Bundle::prefill_wave`] under the ordinary-prefill intent
+/// (`Qwen4GpuForward::lane_exact`), so each lane's state and final logits row are the
+/// singleton chunk program's for that prompt. Each lane then decodes: its prompt-final pick is
+/// its pending seed and the root learns it, as a prompt-completing tile commits. Returns each
+/// prompt's final logits row, in order. The total rows must fit the forward's chunk rows.
+pub(crate) fn prefill_joint(
+    bundle: &mut Qwen4Bundle,
+    gpu: &mut Gpu,
+    prompts: &[(RequestEpoch, &[u32])],
+) -> Result<Vec<Vec<f32>>, String> {
+    let vocab = bundle.lane_vocab();
+    let policy = joint_prompt_policy()?;
+    let count = prompts.len();
+    let epochs: Vec<RequestEpoch> = prompts.iter().map(|&(epoch, _)| epoch).collect();
+    let mut store = bundle
+        .lanes
+        .take()
+        .ok_or_else(|| "Qwen4 lanes are not staged".to_string())?;
+    let ran = (|| {
+        store.phase.check_idle()?;
+        let eos = store.lane_eos(bundle.config.eos_token_id);
+        let StepParts {
+            mut lanes,
+            logits,
+            top1,
+            rows_cap,
+            ..
+        } = store.step_parts(&epochs)?;
+        for (lane, &(epoch, prompt)) in lanes.iter().zip(prompts) {
+            if lane.host.status != LaneStatus::Prefilling
+                || lane.host.prefilled != 0
+                || lane.host.prompt != prompt
+            {
+                return Err(format!(
+                    "joint prefill: lane {epoch:?} is not a cold prompt"
+                ));
+            }
+        }
+        let (row0, top1_off, top1_len) = wave_head_slots(rows_cap, 0, count);
+        let logits_view = logits.sub_offset(row0 * vocab, count * vocab);
+        let top1_view = top1.sub_offset(top1_off, top1_len);
+        {
+            let mut wave: Vec<WaveLane<'_>> = lanes
+                .iter_mut()
+                .zip(prompts)
+                .map(|(lane, &(_, tokens))| WaveLane {
+                    state: &mut lane.state,
+                    tokens,
+                })
+                .collect();
+            let forward = bundle
+                .execution
+                .as_mut()
+                .ok_or_else(|| "Qwen4 forward resources are not attached".to_string())?;
+            let prior = std::mem::replace(&mut forward.lane_exact, true);
+            let waved = bundle.prefill_wave(
+                gpu,
+                &mut wave,
+                WaveHead::Final,
+                &logits_view,
+                Some(&top1_view),
+                &policy,
+            );
+            if let Some(forward) = bundle.execution.as_mut() {
+                forward.lane_exact = prior;
+            }
+            waved.map_err(|e| e.to_string())?;
+        }
+        let mut picks = vec![0u8; top1_len];
+        gpu.dtoh_stream_ordered(&mut picks, &top1_view.buf)
+            .map_err(|e| e.to_string())?;
+        let mut rows = Vec::with_capacity(count);
+        for lane in 0..count {
+            rows.push(download_row(gpu, &logits_view, lane, vocab)?);
+        }
+        gpu.take_device_wait_error().map_err(|e| e.to_string())?;
+        let mut admitted = Vec::with_capacity(count);
+        for (i, (lane, &(epoch, prompt))) in lanes.iter_mut().zip(prompts).enumerate() {
+            if lane.state.position != prompt.len() {
+                return Err(format!(
+                    "joint prefill: lane {epoch:?} sits at {}, not after its {} prompt rows",
+                    lane.state.position,
+                    prompt.len()
+                ));
+            }
+            let tile = RequestRows {
+                epoch,
+                rows: hipfire_runtime::slot_batch::RowRange {
+                    begin: 0,
+                    len: prompt.len(),
+                },
+                kind: RequestStepKind::Prefill,
+            };
+            let pick = pick_at(&picks, i);
+            commit_host(&mut lane.host, &tile, pick);
+            admitted.push((
+                epoch,
+                pick,
+                (!lane.host.ignore_eos).then_some(eos),
+                lane.host.sampling.map_or(0, |s| u64::from(s.seed)),
+            ));
+        }
+        drop(lanes);
+        let proto = store.proto_mut()?;
+        for (&(epoch, prompt), (_, seed, eos, rng_seed)) in prompts.iter().zip(admitted) {
+            proto.admit_decoding(DecodeAdmission {
+                epoch,
+                position: prompt.len(),
+                seed,
+                eos,
+                rng_seed,
+                prompt,
+                spec_k: None,
+                promoted: None,
+                owes_rows: false,
+            })?;
+        }
+        Ok(rows)
+    })();
+    bundle.lanes = Some(store);
+    ran
+}
+
+/// Logits row `row` of `logits` (F32, `vocab` per row) on the host.
+fn download_row(
+    gpu: &Gpu,
+    logits: &GpuTensor,
+    row: usize,
+    vocab: usize,
+) -> Result<Vec<f32>, String> {
+    let view = logits.sub_offset(row * vocab, vocab);
+    let mut bytes = vec![0u8; vocab * 4];
+    gpu.dtoh_stream_ordered(&mut bytes, &view.buf)
+        .map_err(|e| e.to_string())?;
+    Ok(bytes
+        .chunks_exact(4)
+        .map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+        .collect())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2590,6 +2742,18 @@ mod wave_tests {
                 PrefillPart::Serial(_) => None,
             })
             .collect()
+    }
+
+    /// HIPF-675: a joint lane prompt runs exactly the stage share its gfx1151 receipt covers
+    /// (`fn_prefill_g0 --policy` below); a change to the production share must not move it.
+    #[test]
+    fn the_joint_prompt_share_is_the_receipt_share() {
+        let receipt = crate::gpu_forward_lanes::LaneStagePolicy::parse(
+            "per-lane:embed=once,ple_rows=once,hc_read=once,hc_write=once,qsa_in=once,\
+             qsa_out=once,moe=once,final_hyper=once,head=once,argmax=once,ple_project=once",
+        )
+        .unwrap();
+        assert_eq!(joint_prompt_policy().unwrap(), receipt);
     }
 
     #[test]
