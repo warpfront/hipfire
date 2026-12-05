@@ -2190,10 +2190,10 @@ impl FeatureFlags {
         self.arch == "gfx1201"
     }
 
-    /// Lane-wide PLE projection. Exact gfx1201 (the row-exact BF16 GEMV) and exact gfx942 (the
-    /// BF16 MFMA trunk route, whose every output row is independent of the row count).
+    /// Lane-wide PLE projection. Exact gfx1151 and gfx1201 (the row-exact BF16 GEMV) and exact
+    /// gfx942 (the BF16 MFMA trunk route, whose every output row is independent of the row count).
     pub fn qwen4_lane_ple_project_enabled(&self) -> bool {
-        matches!(self.arch.as_str(), "gfx1201" | "gfx942")
+        matches!(self.arch.as_str(), "gfx1151" | "gfx1201" | "gfx942")
     }
 
     /// E4M3 HC mixer sidecar. Exact gfx1201 only: the PeaceMaker `hc8_wmma_pm_gfx1201` module
@@ -3890,7 +3890,7 @@ mod tests {
     }
 
     /// The MTP one-launch fc_hidden projection reaches exact gfx1201 only; the lane PLE
-    /// projection reaches exact gfx1201 and gfx942 only.
+    /// projection reaches exact gfx1151, gfx1201 and gfx942 only.
     #[test]
     fn qwen4_mtp_fc_and_lane_ple_project_exact_arch() {
         for arch in [
@@ -3904,7 +3904,7 @@ mod tests {
             );
             assert_eq!(
                 unset.qwen4_lane_ple_project_enabled(),
-                arch == "gfx1201",
+                matches!(arch, "gfx1151" | "gfx1201"),
                 "{arch}: unset"
             );
         }
