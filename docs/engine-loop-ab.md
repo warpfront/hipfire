@@ -103,8 +103,11 @@ own route files: Qwen4 native MTP via `"mtp_mode": "on"`, a DFlash drafter via
   `<|endoftext|>`): both loops stop on either one. A Gemma 4 route needs
   none, because its stream never commits the EOS. The `--batch` and `--conc`
   gates check that every finished engine request has `tokens` = its
-  committed ids minus a terminal EOS id, and every id on a `length` finish.
-  A finished request with a count but no committed ids fails.
+  committed ids minus a terminal EOS id. The last id is a terminal EOS when
+  it is in `eos_ids` and the request ran past its `min_tokens` (default 0).
+  The request decides this, not the engine `finish_reason`. A finished
+  request with a count but no committed ids fails. `compare` also checks
+  this for every engine row that has ids.
 
 ## Scenarios
 
@@ -161,9 +164,10 @@ These are reported as `intended` and do not fail the run:
    arms are equal and end with an id in the route's `eos_ids`, engine
    `tokens` = legacy `tokens - 1` = the number of ids − 1. The finish reason
    does not decide it: a `tool_calls` finish on EOS gets the allowance, and a
-   stop string does not. An engine `length` finish does not get it either: an
-   EOS below `min_tokens` is an ordinary token, which both loops count
-   (HIPF-669). This applies to every engine request, on the resident state or
+   stop string does not. An EOS below the request's `min_tokens` does not get
+   it either: it is an ordinary token, which both loops count (HIPF-669).
+   The finish reason of the engine does not matter, so a `length` finish on
+   a terminal EOS is counted like a `stop` finish (HIPF-903). This applies to every engine request, on the resident state or
    in a lane (`serve.vmm_batch`), because both count the request's run, not
    the lane's stream (HIPF-572). Legacy counts the EOS on the singleton and in
    the batch.
