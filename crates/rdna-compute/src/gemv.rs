@@ -12299,8 +12299,9 @@ impl Gpu {
     /// `y[row] += sigmoid(c_buf[0]) * acc`. Fail-closed to exact
     /// gfx1100|gfx1201, M=2048, K=512. 40-byte ABI (A/x/y/c_buf/M/K); block
     /// 32, LDS 0. gfx1201 runs two rows per wave (grid M/2, byte-exact with
-    /// the one-row kernel); gfx1100 keeps the one-row kernel. Does not mutate
-    /// `c_buf`.
+    /// the one-row kernel); gfx1100 keeps the one-row kernel unless the
+    /// `HIPFIRE_QWEN4_MOE_K512_R2` opt-in (default off) admits the twin.
+    /// Does not mutate `c_buf`.
     pub fn gemv_mq4g256v2_residual_sigmoid_scaled_k512(
         &mut self,
         a_raw: &GpuTensor,
@@ -12310,8 +12311,19 @@ impl Gpu {
         m: usize,
         k: usize,
     ) -> HipResult<()> {
-        let two_row = self.arch_caps.is_gfx1201();
+        let two_row = self.arch_caps.is_gfx1201()
+            || (self.arch_caps.is_gfx1100() && Self::qwen4_moe_k512_r2_opt_in());
         self.gemv_mq4g256v2_residual_sigmoid_scaled_k512_dispatch(a_raw, x, y, c_buf, m, k, two_row)
+    }
+
+    /// Opt-in behind `HIPFIRE_QWEN4_MOE_K512_R2=1` (default off): admits the
+    /// two-row-per-wave shared k512 twin on exact gfx1100 (grid M/2,
+    /// byte-exact with the one-row kernel). gfx1201 needs no opt-in.
+    fn qwen4_moe_k512_r2_opt_in() -> bool {
+        static QWEN4_MOE_K512_R2: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *QWEN4_MOE_K512_R2.get_or_init(|| {
+            hipfire_config::developer_var("HIPFIRE_QWEN4_MOE_K512_R2").as_deref() == Ok("1")
+        })
     }
 
     /// One-row-per-wave oracle of the shared-expert k512 GEMV (the kernel
@@ -12329,7 +12341,8 @@ impl Gpu {
         self.gemv_mq4g256v2_residual_sigmoid_scaled_k512_dispatch(a_raw, x, y, c_buf, m, k, false)
     }
 
-    /// Two-row-per-wave twin of the shared-expert k512 GEMV (exact gfx1201).
+    /// Two-row-per-wave twin of the shared-expert k512 GEMV (exact gfx1201;
+    /// gfx1100 only behind the `HIPFIRE_QWEN4_MOE_K512_R2` opt-in).
     #[doc(hidden)]
     pub fn gemv_mq4g256v2_residual_sigmoid_scaled_k512_two_row(
         &mut self,
@@ -12361,10 +12374,12 @@ impl Gpu {
                 "gemv_mq4g256v2_residual_sigmoid_scaled_k512: requires exact gfx1100|gfx1201 M=2048 K=512",
             ));
         }
-        if two_row && !self.arch_caps.is_gfx1201() {
+        let r2_admitted = self.arch_caps.is_gfx1201()
+            || (self.arch_caps.is_gfx1100() && Self::qwen4_moe_k512_r2_opt_in());
+        if two_row && !r2_admitted {
             return Err(hip_bridge::HipError::new(
                 0,
-                "gemv_mq4g256v2_residual_sigmoid_scaled_k512_r2: requires exact gfx1201",
+                "gemv_mq4g256v2_residual_sigmoid_scaled_k512_r2: requires exact gfx1201 (gfx1100 behind HIPFIRE_QWEN4_MOE_K512_R2=1)",
             ));
         }
         let (func, src, rows_per_wave) = if two_row {

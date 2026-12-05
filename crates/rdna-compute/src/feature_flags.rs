@@ -1486,7 +1486,14 @@ impl FeatureFlags {
             moe_grouped_i8_k4_gfx12: value("HIPFIRE_MOE_GROUPED_I8_K4_GFX12").as_deref() == Ok("1"),
             moe_grouped_m2: value("HIPFIRE_MOE_GROUPED_M2").as_deref() == Ok("1"),
             moe_grouped_4w: value("HIPFIRE_MOE_GROUPED_4W").as_deref() == Ok("1"),
-            moe_down_combine_vec4: value("HIPFIRE_MOE_DOWN_COMBINE_VEC4").as_deref() == Ok("1"),
+            moe_down_combine_vec4: match value("HIPFIRE_MOE_DOWN_COMBINE_VEC4").ok().as_deref() {
+                Some("1") => true,
+                Some("0") => false,
+                // Default on for exact gfx1100: the vec4 twin preserves the
+                // scalar kernel's k=0..7 accumulation order per column
+                // (sub-%, no arithmetic change). Other arches stay opt-in.
+                _ => arch == "gfx1100",
+            },
             moe_hfq6_i8: value("HIPFIRE_MOE_HFQ6_I8").as_deref() == Ok("1"),
             moe_hfq6_v2: value("HIPFIRE_MOE_HFQ6_V2").as_deref() == Ok("1"),
             // Graph / capture / deterministic
