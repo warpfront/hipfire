@@ -2073,8 +2073,8 @@ fn set_emit_checks_and_their_mutants() {
         let row = s.r - 1;
         let v = s.visible(row);
         let len = row_len(v);
-        // reverse tie-break (descending block id among equals): set differs on tie-rich fixtures
-        if matches!(kind, Keys::Ties | Keys::Cutoff(_) | Keys::Const) {
+        // reverse tie-break (descending block id among equals): the SET differs only when a tie straddles the cutoff
+        if matches!(kind, Keys::Cutoff(_) | Keys::Const) {
             let mut m = ids.clone();
             let mut changed = false;
             for r in 0..s.r {
