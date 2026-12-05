@@ -132,8 +132,12 @@ review.
 ## Baseline (measured, this box)
 
 Fixture: `~/.hipfire/models/qwen3.8-flash-next.mq4r` (`.mq4r` + gfx1151 + single
-GPU; Qwen4 on gfx1151 is a `retained_redline_default` for plain AR, while gfx1100
-is not (HIPF-254), so set `HIPFIRE_REPLAY_BACKEND=redline` there).
+GPU; Qwen4 on gfx1151 is a `retained_redline_default` for plain AR, so this route
+needs no setting there. gfx1100 is not a default (HIPF-254), and it refuses a forced
+route before it records: decode parity vs HIP is validated on exact gfx1151 only
+(HIPF-663). A forced route needs `HIPFIRE_REPLAY_BACKEND=redline` and
+`HIPFIRE_REPLAY_TRANSPORT=pm4`: the explicit backend alone selects linear AQL, which
+refuses the Qwen4 tape).
 
 ```bash
 # Reproduced 2026-09-20. Isolated HOME is required: the daemon takes an flock on

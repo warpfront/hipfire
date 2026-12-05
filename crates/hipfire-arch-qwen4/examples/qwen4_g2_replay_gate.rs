@@ -25,14 +25,19 @@
 //!    on the eligible suffix, as is the oracle's recorded-body launch count.
 //! 3. **Changed binding.** The bundle (weights, expert tables, forward scratch) is
 //!    freed and rebuilt on the same `Gpu` between capture and replay, so every
-//!    expert table id and pointer mapping the tape latched is gone. The prepared
-//!    plan is still `Ready`. The rebuilt bundle is primed through the prefix,
-//!    then a forward at the first eligible position through the production
-//!    route, the plan and the oracle must each be refused by
-//!    `ReplayController::validate_route_identities` (error `Qwen4 retained replay
-//!    refused: retained route identity ...`) before any retained submit: no
-//!    replay observed, no recorded body launched. The refusal poisons the route
-//!    (`retained route binding changed`) and the next forward runs on HIP.
+//!    expert table id and pointer mapping the tape latched is gone. The GDN
+//!    states move into the rebuilt bundle: a GDN ring slot other than the
+//!    latched one makes the forward ineligible (HIPF-294) before the validation
+//!    this phase tests. The prepared plan is still `Ready`. The rebuilt bundle
+//!    is primed through the prefix, then a forward at the first eligible
+//!    position through the production route, the plan and the oracle must each
+//!    be refused by `ReplayController::validate_route_identities` (error `Qwen4
+//!    retained replay refused: retained route identity ...`) before any retained
+//!    submit: no replay observed, no recorded body launched. The refusal poisons
+//!    the route (`retained route binding changed`). A poisoned route makes every
+//!    later forward ineligible, so the plan and the oracle each capture again on
+//!    the binding the previous executor was refused on, and the bundle is
+//!    rebuilt once more. After the last refusal the next forward runs on HIP.
 //!
 //! Route admission. The gate is required only where the product itself takes
 //! the retained Redline route by default: after the load, the loaded model's
@@ -48,17 +53,30 @@
 //! PASS: it carries no check rows, and no result on a forced route is evidence
 //! about the default one.
 //!
-//! On a default route, a check that cannot be evaluated is a failing check
-//! with its error, never a skipped one. Exit status is 0 only when every check
-//! passes (or the route is not the default and the report is a SKIP).
+//! Forced mode (`--forced`). Where the default is not Redline but an explicit
+//! backend selects it (for example Qwen4 on exact gfx1151 with
+//! `HIPFIRE_REPLAY_BACKEND=redline` and `HIPFIRE_REPLAY_TRANSPORT=pm4`), the
+//! gate runs the three phases on that forced route instead of the SKIP. The
+//! environment must select the route: `configure_model_default` must refuse the
+//! default for the explicit backend and leave the controller `Auto` and `Armed`
+//! (check `replay_forced_configured`). A forced run does not require an
+//! expert-slab artifact; the report records the recipe (`expert_slab`). Every
+//! report has `"forced"`; a forced report's status is `forced_pass` or
+//! `forced_fail`, never `pass`. It is evidence for the forced route only, never
+//! for the default route.
+//!
+//! On a default or forced route, a check that cannot be evaluated is a failing
+//! check with its error, never a skipped one. Exit status is 0 only when every
+//! check passes (or the route is not the default, `--forced` is not given and
+//! the report is a SKIP).
 //!
 //! Usage (gfx1201, discrete GPU; the host-mapped layer split is the same one
 //! `HIPFIRE_QWEN4_EXPERT_VRAM_LAYERS` selects for the other harnesses):
 //!   qwen4_g2_replay_gate --model ctl3-hot.hfq [--output gate.json|-]
 //!       [--expert-vram-layers 20|all] [--context 128] [--iterations 5]
-//!       [--max-seq 1024]
+//!       [--max-seq 1024] [--forced]
 //!
-//! The replay backend must not be pinned by the environment
+//! Without `--forced`, the replay backend must not be pinned by the environment
 //! (`HIPFIRE_REPLAY_BACKEND` other than `auto`, `HIPFIRE_REPLAY_MANUAL_CAPTURE`):
 //! an explicit setting is a failing `replay_default_configured` check.
 //! `HIPFIRE_REPLAY_TRANSPORT=aql` runs the AQL twin of the same gate.
@@ -70,14 +88,14 @@ use hipfire_runtime::hfq::{HfqFile, HfqModelSource};
 use hipfire_runtime::model_source::{ModelSource as _, SourcePayload};
 use hipfire_runtime::ple_sidecar::attach_validation_ple_rows;
 use hipfire_runtime::weight_store::{fulfill_manifest_from_payloads, WeightOrigin};
-use rdna_compute::replay::{ReplayObservation, ReplayState, ShadowBodyRoute};
+use rdna_compute::replay::{ReplayBackendRequest, ReplayObservation, ReplayState, ShadowBodyRoute};
 use rdna_compute::{DType, Gpu, GpuTensor};
 use serde_json::{json, Value};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
-const USAGE: &str = "usage: qwen4_g2_replay_gate --model CTL3-HOT.hfq [--output gate.json|-] [--expert-vram-layers N|all] [--context 128] [--iterations 5] [--max-seq 1024]";
+const USAGE: &str = "usage: qwen4_g2_replay_gate --model CTL3-HOT.hfq [--output gate.json|-] [--expert-vram-layers N|all] [--context 128] [--iterations 5] [--max-seq 1024] [--forced]";
 
 const DEFAULT_EXPERT_VRAM_LAYERS: usize = 20;
 const DEFAULT_CONTEXT: usize = 128;
@@ -101,6 +119,8 @@ struct Args {
     context: usize,
     iterations: usize,
     max_seq: usize,
+    /// Run on a route the environment forces (`--forced`), not only the default.
+    forced: bool,
 }
 
 fn parse_count(flag: &str, value: &str) -> Result<usize, String> {
@@ -114,7 +134,12 @@ fn parse_args<I: IntoIterator<Item = String>>(args: I) -> Result<Args, String> {
     let mut vram_layers = VramLayers::Layers(DEFAULT_EXPERT_VRAM_LAYERS);
     let (mut context, mut iterations, mut max_seq) =
         (DEFAULT_CONTEXT, DEFAULT_ITERATIONS, DEFAULT_MAX_SEQ);
+    let mut forced = false;
     while let Some(flag) = args.next() {
+        if flag == "--forced" {
+            forced = true;
+            continue;
+        }
         let mut value = || args.next().ok_or_else(|| format!("{flag} needs a value"));
         match flag.as_str() {
             "--model" => model = Some(PathBuf::from(value()?)),
@@ -159,6 +184,7 @@ fn parse_args<I: IntoIterator<Item = String>>(args: I) -> Result<Args, String> {
         context,
         iterations,
         max_seq,
+        forced,
     })
 }
 
@@ -990,7 +1016,7 @@ fn positive_phase(
     capture: &Capture,
     context: usize,
     iterations: usize,
-) {
+) -> Option<u64> {
     let recorded = capture.recorded as u64;
     let first_eligible_index = capture.first_eligible_index;
     let first_eligible_position = context + first_eligible_index;
@@ -1006,7 +1032,7 @@ fn positive_phase(
         Ok(arm) => arm,
         Err(error) => {
             gate.error("hip_baseline", error);
-            return;
+            return None;
         }
     };
     let (non_finite, non_zero) = hip
@@ -1020,16 +1046,23 @@ fn positive_phase(
         non_finite + silent,
         json!({"non_finite_values": non_finite, "all_zero_positions": silent}),
     );
-    let short = hip
-        .launched
+    // A body that ran on HIP issues at least the baseline's smallest eligible
+    // forward. The tape length is no floor: gfx1151 eager decode fuses launches
+    // that the recorded route keeps separate (railgun-cert ZBA_X3, HEAD_FUSE).
+    let hip_floor = hip.launched[first_eligible_index..]
         .iter()
-        .skip(first_eligible_index)
-        .filter(|&&n| n < recorded)
-        .count() as u64;
+        .copied()
+        .min()
+        .expect("run() keeps one eligible decode forward");
     gate.count(
-        "hip_baseline_ran_recorded_body",
-        short,
-        json!({"recorded_launches": recorded, "launched_per_forward": hip.launched}),
+        "hip_baseline_ran_on_hip",
+        u64::from(hip.observed != ReplayObservation::default()),
+        json!({
+            "replays_observed": hip.observed.count,
+            "hip_launch_floor": hip_floor,
+            "recorded_launches": recorded,
+            "launched_per_forward": hip.launched,
+        }),
     );
     // The capture snapshot and ordinary HIP baseline use the same decode id
     // at the first eligible position from the same primed state.
@@ -1077,7 +1110,7 @@ fn positive_phase(
             }
         };
         // It ran: the plan executors were counted by the controller and issued
-        // fewer HIP kernels than the recorded body; the oracle re-issued it.
+        // fewer HIP kernels than a HIP body; the oracle re-issued the tape.
         let last = context + iterations - 1;
         let (executed_mismatch, evidence) = match executor {
             Executor::Production | Executor::Plan => {
@@ -1090,7 +1123,7 @@ fn positive_phase(
                     .launched
                     .iter()
                     .skip(first_eligible_index)
-                    .filter(|&&n| n >= recorded)
+                    .filter(|&&n| n >= hip_floor)
                     .count() as u64;
                 (
                     count_off + first_off + last_off + failed + body_ran,
@@ -1103,6 +1136,7 @@ fn positive_phase(
                         "replay_failed": arm.observed.failed,
                         "hip_launches_per_forward": arm.launched,
                         "recorded_launches": recorded,
+                        "hip_launch_floor": hip_floor,
                     }),
                 )
             }
@@ -1179,6 +1213,7 @@ fn positive_phase(
             );
         }
     }
+    Some(hip_floor)
 }
 
 // ── phase 3: changed binding ───────────────────────────────────────────
@@ -1223,21 +1258,30 @@ fn attempt(
     }
 }
 
-/// `bundle` is the rebuilt one; `gpu.replay` still holds the plan captured on
-/// the bundle it replaced.
-fn negative_phase(
+/// `QWEN4_GDN_SLOT_IDENTITY_KEY` (gpu_forward.rs): the latched GDN ring slot.
+const GDN_SLOT_IDENTITY_KEY: u64 = u64::from_be_bytes(*b"qwen4gdn");
+
+/// The changed-binding attempt of one executor. `bundle` is a rebuilt one;
+/// `gpu.replay` holds a plan captured on the bundle it replaced. The refusal
+/// poisons the controller, and a poisoned controller makes every later forward
+/// ineligible (no GDN slot), so each executor needs its own capture.
+#[allow(clippy::too_many_arguments)]
+fn negative_attempt(
     gate: &mut Gate,
     gpu: &mut Gpu,
     bundle: &mut Qwen4Bundle,
-    capture: &Capture,
-    context: usize,
+    executor: Executor,
+    recorded: u64,
+    position: usize,
+    hip_floor: Option<u64>,
+    recover: bool,
 ) {
-    let recorded = capture.recorded as u64;
+    let name = executor.name();
     let state = gpu.replay.state();
     let identities = gpu.replay.route_identity_count();
     let survived = state == ReplayState::Ready && plan_ready(gpu) && identities > 0;
     gate.push(
-        "rebuild_kept_prepared_plan",
+        &format!("negative_{name}_rebuild_kept_plan"),
         survived,
         Some(u64::from(!survived)),
         (!survived).then(|| {
@@ -1253,6 +1297,9 @@ fn negative_phase(
             "state": format!("{state:?}"),
             "plan_ready": plan_ready(gpu),
             "route_identities": identities,
+            "gdn_slot_latched": gpu.replay.route_identity(GDN_SLOT_IDENTITY_KEY),
+            "gdn_slot_rebuilt": bundle.state.gdn.first()
+                .map(|layer| format!("{:#x}", layer.recurrent.buf.as_ptr() as usize)),
         }),
     );
     if !survived {
@@ -1261,118 +1308,153 @@ fn negative_phase(
 
     let vocab = bundle.config.vocab_size;
     if let Err(error) = bundle.reset(gpu) {
-        gate.error("negative_prime", format!("reset: {error}"));
+        gate.error(&format!("negative_{name}_prime"), format!("reset: {error}"));
         return;
     }
     let logits = match gpu.zeros(&[vocab], DType::F32) {
         Ok(logits) => logits,
         Err(error) => {
-            gate.error("negative_prime", format!("logits alloc: {error}"));
+            gate.error(
+                &format!("negative_{name}_prime"),
+                format!("logits alloc: {error}"),
+            );
             return;
         }
     };
-    let position = context + capture.first_eligible_index;
     if let Err(error) = bundle
         .forward_chunk_final(gpu, &prime_tokens(position), &logits, None)
         .map_err(|e| e.to_string())
         .and_then(|()| gpu.hip.device_synchronize().map_err(|e| e.to_string()))
     {
-        gate.error("negative_prime", format!("prime: {error}"));
+        gate.error(&format!("negative_{name}_prime"), format!("prime: {error}"));
         let _ = gpu.free_tensor(logits);
         return;
     }
 
-    let mut first_poison: Option<(ReplayState, Option<String>)> = None;
-    for executor in [Executor::Production, Executor::Plan, Executor::HipOracle] {
-        let name = executor.name();
-        let tried = attempt(gpu, bundle, &logits, executor.route());
-        if first_poison.is_none() {
-            first_poison = Some((tried.state_after, tried.reason_after.clone()));
-        }
-        let (refused, why) = match tried.error.as_deref() {
-            Some(error) if is_binding_refusal(error) => (true, None),
-            Some(error) => (
-                false,
-                Some(format!("forward failed, but not with the binding refusal: {error}")),
+    let tried = attempt(gpu, bundle, &logits, executor.route());
+    let (refused, why) = match tried.error.as_deref() {
+        Some(error) if is_binding_refusal(error) => (true, None),
+        Some(error) => (
+            false,
+            Some(format!(
+                "forward failed, but not with the binding refusal: {error}"
+            )),
+        ),
+        None => (
+            false,
+            Some(
+                "forward succeeded against a rebuilt binding: the changed binding was not refused"
+                    .to_string(),
             ),
-            None => (
-                false,
-                Some(
-                    "forward succeeded against a rebuilt binding: the changed binding was not refused"
-                        .to_string(),
-                ),
-            ),
-        };
-        gate.push(
-            &format!("negative_{name}_refused"),
-            refused,
-            Some(u64::from(!refused)),
-            why,
-            json!({"forward_error": tried.error}),
-        );
-        let replays = tried
-            .observed_after
-            .count
-            .abs_diff(tried.observed_before.count);
-        let body = u64::from(tried.launched >= recorded);
-        let flagged = u64::from(tried.observed_after.failed != tried.observed_before.failed);
-        gate.count(
-            &format!("negative_{name}_no_retained_execution"),
-            replays + body + flagged,
-            json!({
-                "replays_observed": replays,
-                "hip_launches": tried.launched,
-                "recorded_launches": recorded,
-                "replay_failed_flag_changed": flagged == 1,
-            }),
-        );
-    }
-    if let Some((state, reason)) = first_poison {
-        let poisoned = state == ReplayState::Fallback
-            && reason
-                .as_deref()
-                .is_some_and(|reason| reason.contains("retained route binding changed"));
-        gate.push(
-            "negative_refusal_poisons_route",
-            poisoned,
-            Some(u64::from(!poisoned)),
-            (!poisoned).then(|| {
-                format!("after the refusal the controller is {state:?}, fallback_reason={reason:?}")
-            }),
-            json!({"state": format!("{state:?}"), "fallback_reason": reason}),
-        );
-    }
-
-    // The poisoned route runs the next forward on HIP, over the same state.
-    let recovered = attempt(gpu, bundle, &logits, None);
-    let logits_ok = whole_bytes(gpu, &logits)
-        .map(|bytes| f32_stats(&bytes))
-        .map_err(|e| e.to_string());
-    let (bad, detail_error) = match (&recovered.error, &logits_ok) {
-        (Some(error), _) => (1, Some(format!("recovery forward failed: {error}"))),
-        (None, Err(error)) => (1, Some(format!("recovery logits read failed: {error}"))),
-        (None, Ok((non_finite, non_zero))) => {
-            let ran_hip = recovered.launched >= recorded;
-            let still_poisoned = recovered.state_after == ReplayState::Fallback;
-            let clean = *non_finite == 0 && *non_zero > 0;
-            (
-                u64::from(!ran_hip) + u64::from(!still_poisoned) + u64::from(!clean),
-                None,
-            )
-        }
+        ),
     };
     gate.push(
-        "negative_recovers_on_hip",
-        bad == 0,
-        Some(bad),
-        detail_error,
+        &format!("negative_{name}_refused"),
+        refused,
+        Some(u64::from(!refused)),
+        why,
+        json!({"forward_error": tried.error}),
+    );
+    let replays = tried
+        .observed_after
+        .count
+        .abs_diff(tried.observed_before.count);
+    let body = u64::from(tried.launched >= recorded);
+    let flagged = u64::from(tried.observed_after.failed != tried.observed_before.failed);
+    gate.count(
+        &format!("negative_{name}_no_retained_execution"),
+        replays + body + flagged,
         json!({
-            "state": format!("{:?}", recovered.state_after),
-            "hip_launches": recovered.launched,
+            "replays_observed": replays,
+            "hip_launches": tried.launched,
             "recorded_launches": recorded,
+            "replay_failed_flag_changed": flagged == 1,
         }),
     );
+    let (state, reason) = (tried.state_after, tried.reason_after);
+    let poisoned = state == ReplayState::Fallback
+        && reason
+            .as_deref()
+            .is_some_and(|reason| reason.contains("retained route binding changed"));
+    gate.push(
+        &format!("negative_{name}_poisons_route"),
+        poisoned,
+        Some(u64::from(!poisoned)),
+        (!poisoned).then(|| {
+            format!("after the refusal the controller is {state:?}, fallback_reason={reason:?}")
+        }),
+        json!({"state": format!("{state:?}"), "fallback_reason": reason}),
+    );
+
+    if recover {
+        // The poisoned route runs the next forward on HIP, over the same state.
+        let hip_floor = hip_floor.unwrap_or(recorded);
+        let recovered = attempt(gpu, bundle, &logits, None);
+        let logits_ok = whole_bytes(gpu, &logits)
+            .map(|bytes| f32_stats(&bytes))
+            .map_err(|e| e.to_string());
+        let (bad, detail_error) = match (&recovered.error, &logits_ok) {
+            (Some(error), _) => (1, Some(format!("recovery forward failed: {error}"))),
+            (None, Err(error)) => (1, Some(format!("recovery logits read failed: {error}"))),
+            (None, Ok((non_finite, non_zero))) => {
+                let ran_hip = recovered.launched >= hip_floor;
+                let still_poisoned = recovered.state_after == ReplayState::Fallback;
+                let clean = *non_finite == 0 && *non_zero > 0;
+                (
+                    u64::from(!ran_hip) + u64::from(!still_poisoned) + u64::from(!clean),
+                    None,
+                )
+            }
+        };
+        gate.push(
+            "negative_recovers_on_hip",
+            bad == 0,
+            Some(bad),
+            detail_error,
+            json!({
+                "state": format!("{:?}", recovered.state_after),
+                "hip_launches": recovered.launched,
+                "recorded_launches": recorded,
+                "hip_launch_floor": hip_floor,
+            }),
+        );
+    }
     let _ = gpu.free_tensor(logits);
+}
+
+/// Configure the controller again (as the first capture did) and capture on
+/// `bundle`'s binding, closing it into a prepared plan. Returns the recorded
+/// launch count.
+fn recapture(
+    gpu: &mut Gpu,
+    bundle: &mut Qwen4Bundle,
+    context: usize,
+    first_eligible_index: usize,
+    forced: bool,
+) -> Result<u64, String> {
+    gpu.replay.configure_model_default(!forced);
+    if gpu.replay.state() != ReplayState::Armed {
+        return Err(format!(
+            "replay state {:?} after configure_model_default (want Armed)",
+            gpu.replay.state()
+        ));
+    }
+    run_arm(
+        gpu,
+        bundle,
+        None,
+        context,
+        first_eligible_index + 1,
+        first_eligible_index,
+    )?;
+    if gpu.replay.state() != ReplayState::Ready || !plan_ready(gpu) {
+        return Err(format!(
+            "capture did not close into a prepared plan: state {:?}, fallback_reason={:?}",
+            gpu.replay.state(),
+            gpu.replay.fallback_reason()
+        ));
+    }
+    Ok(gpu.replay.recorded_launches().len() as u64)
 }
 
 // ── driver ─────────────────────────────────────────────────────────────
@@ -1394,10 +1476,11 @@ fn run(args: &Args) -> Result<(Value, bool), String> {
         };
     // The gate is required only where the product takes the retained Redline
     // route by default, decided from the loaded model's facts by the daemon's
-    // own admission. Elsewhere it does not force the route: no capture,
-    // positive or negative phase runs, and the report is a successful SKIP.
+    // own admission. Elsewhere it does not force the route unless `--forced`:
+    // no capture, positive or negative phase runs, and the report is a
+    // successful SKIP.
     let route = RouteFacts::from_load(&arch, &args.model, &facts);
-    if !route.default_route() {
+    if !route.default_route() && !args.forced {
         eprintln!(
             "qwen4_g2_replay_gate: SKIP: {NOT_DEFAULT_REASON} \
              (gpu_arch={}, model_arch={}, model={}, pp={}, tp={}, ep={}, drafter={}, \
@@ -1418,17 +1501,20 @@ fn run(args: &Args) -> Result<(Value, bool), String> {
         return Ok((skip_report(&gate, &route, args, &arch, started), true));
     }
     report.insert("route".into(), route.to_json());
-    gate.push(
-        "artifact_is_expert_slab",
-        facts.slab_recipe,
-        Some(u64::from(!facts.slab_recipe)),
-        (!facts.slab_recipe).then(|| {
-            "the artifact's manifest recipe is not FlashNextSlab: this gate is for ctl3-hot \
-             slab artifacts"
-                .to_string()
-        }),
-        json!({"host_mapped_tensors": facts.host_mapped_tensors, "vocab": facts.vocab}),
-    );
+    report.insert("expert_slab".into(), json!(facts.slab_recipe));
+    if !args.forced {
+        gate.push(
+            "artifact_is_expert_slab",
+            facts.slab_recipe,
+            Some(u64::from(!facts.slab_recipe)),
+            (!facts.slab_recipe).then(|| {
+                "the artifact's manifest recipe is not FlashNextSlab: this gate is for ctl3-hot \
+                 slab artifacts"
+                    .to_string()
+            }),
+            json!({"host_mapped_tensors": facts.host_mapped_tensors, "vocab": facts.vocab}),
+        );
+    }
     let first_eligible_position = args.context.max(bundle.config.indexer_compress_ratio - 1);
     let first_eligible_index = first_eligible_position - args.context;
     if first_eligible_index >= args.iterations {
@@ -1442,25 +1528,42 @@ fn run(args: &Args) -> Result<(Value, bool), String> {
         return Ok((finish(&gate, &report, args, &arch, started), false));
     }
 
-    // The daemon's post-load default on a default route: Auto backend,
-    // retained PM4 transport, state Armed, automatic lifecycle (the first
-    // eligible forward captures).
-    let configured = gpu.replay.configure_model_default(true);
-    let armed = gpu.replay.state() == ReplayState::Armed;
+    // Default: the daemon's post-load default on a default route (Auto backend,
+    // retained PM4 transport, state Armed, automatic lifecycle: the first
+    // eligible forward captures). Forced: the explicit backend and transport of
+    // the environment; `configure_model_default` refuses the default for them
+    // and applies them with the same lifecycle.
+    let configured = gpu.replay.configure_model_default(!args.forced);
+    let armed = gpu.replay.state() == ReplayState::Armed
+        && gpu.replay.request() == ReplayBackendRequest::Auto;
+    let (check, cause) = if args.forced {
+        (
+            "replay_forced_configured",
+            "set HIPFIRE_REPLAY_BACKEND=redline (Qwen4 also needs HIPFIRE_REPLAY_TRANSPORT=pm4)",
+        )
+    } else {
+        (
+            "replay_default_configured",
+            "an explicit HIPFIRE_REPLAY_BACKEND / HIPFIRE_REPLAY_MANUAL_CAPTURE is in effect",
+        )
+    };
+    let selected = configured != args.forced && armed;
     gate.push(
-        "replay_default_configured",
-        configured && armed,
-        Some(u64::from(!configured) + u64::from(!armed)),
-        (!(configured && armed)).then(|| {
+        check,
+        selected,
+        Some(u64::from(configured == args.forced) + u64::from(!armed)),
+        (!selected).then(|| {
             format!(
-                "configure_model_default(true) returned {configured}, state {:?}: an explicit \
-                 HIPFIRE_REPLAY_BACKEND / HIPFIRE_REPLAY_MANUAL_CAPTURE is in effect",
+                "configure_model_default({}) returned {configured}, request {:?}, state {:?}: \
+                 {cause}",
+                !args.forced,
+                gpu.replay.request(),
                 gpu.replay.state()
             )
         }),
         json!({"transport": gpu.replay.transport_name(), "state": format!("{:?}", gpu.replay.state())}),
     );
-    if !(configured && armed) {
+    if !selected {
         return Ok((finish(&gate, &report, args, &arch, started), false));
     }
 
@@ -1480,7 +1583,7 @@ fn run(args: &Args) -> Result<(Value, bool), String> {
         let _ = bundle.free_gpu(&mut gpu);
         return Ok((finish(&gate, &report, args, &arch, started), false));
     };
-    positive_phase(
+    let hip_floor = positive_phase(
         &mut gate,
         &mut gpu,
         &mut bundle,
@@ -1491,21 +1594,68 @@ fn run(args: &Args) -> Result<(Value, bool), String> {
 
     // Rebuild between capture and replay: every table id and pointer mapping the
     // tape latched is gone; the prepared plan stays installed on `gpu.replay`.
-    match bundle.free_gpu(&mut gpu) {
-        Ok(()) => {}
-        Err(error) => {
-            gate.error("rebuild_free_old_bundle", error.to_string());
-            return Ok((finish(&gate, &report, args, &arch, started), false));
-        }
+    // The GDN states move into each rebuilt bundle, so its GDN ring slot is the
+    // latched one and the forward reaches the route-identity validation (the
+    // gate loads no drafter, so `recurrent` is owned, not a capture-ring view).
+    // Each executor after the first captures again on the binding the previous
+    // one was refused on, then the bundle is rebuilt once more.
+    let mut gdn = std::mem::take(&mut bundle.state.gdn);
+    if let Err(error) = bundle.free_gpu(&mut gpu) {
+        gate.error("rebuild_free_old_bundle", error.to_string());
+        return Ok((finish(&gate, &report, args, &arch, started), false));
     }
-    match load_bundle(&mut gpu, &args.model, args.max_seq, args.vram_layers) {
-        Ok((mut rebuilt, _)) => {
-            negative_phase(&mut gate, &mut gpu, &mut rebuilt, &capture, args.context);
-            if let Err(error) = rebuilt.free_gpu(&mut gpu) {
-                gate.error("rebuild_free_new_bundle", error.to_string());
+    let position = args.context + first_eligible_index;
+    let mut recorded = capture.recorded as u64;
+    let executors = [Executor::Production, Executor::Plan, Executor::HipOracle];
+    for (index, executor) in executors.into_iter().enumerate() {
+        let mut rebuilt = match load_bundle(&mut gpu, &args.model, args.max_seq, args.vram_layers) {
+            Ok((rebuilt, _)) => rebuilt,
+            Err(error) => {
+                gate.error("rebuild_load_bundle", error);
+                break;
             }
+        };
+        std::mem::swap(&mut rebuilt.state.gdn, &mut gdn);
+        let last = index + 1 == executors.len();
+        negative_attempt(
+            &mut gate,
+            &mut gpu,
+            &mut rebuilt,
+            executor,
+            recorded,
+            position,
+            hip_floor,
+            last,
+        );
+        let recaptured = if last {
+            None
+        } else {
+            Some(recapture(
+                &mut gpu,
+                &mut rebuilt,
+                args.context,
+                first_eligible_index,
+                args.forced,
+            ))
+        };
+        // Give the carried GDN states back; `free_gpu` frees the bundle's own.
+        std::mem::swap(&mut rebuilt.state.gdn, &mut gdn);
+        if last {
+            rebuilt.state.gdn.append(&mut gdn);
         }
-        Err(error) => gate.error("rebuild_load_bundle", error),
+        if let Err(error) = rebuilt.free_gpu(&mut gpu) {
+            gate.error("rebuild_free_new_bundle", error.to_string());
+            break;
+        }
+        match recaptured {
+            Some(Ok(launches)) => recorded = launches,
+            Some(Err(error)) => {
+                let next = executors[index + 1].name();
+                gate.error(&format!("negative_{next}_recapture"), error);
+                break;
+            }
+            None => {}
+        }
     }
     let ok = gate.all_pass();
     Ok((finish(&gate, &report, args, &arch, started), ok))
@@ -1521,10 +1671,17 @@ fn finish(
     let mut out = serde_json::Map::new();
     out.insert("gate".into(), json!("qwen4_g2_replay_gate"));
     out.insert("ok".into(), json!(gate.all_pass()));
+    // A forced run is never read as a default-route pass.
+    let status = if gate.all_pass() { "pass" } else { "fail" };
     out.insert(
         "status".into(),
-        json!(if gate.all_pass() { "pass" } else { "fail" }),
+        json!(if args.forced {
+            format!("forced_{status}")
+        } else {
+            status.to_string()
+        }),
     );
+    out.insert("forced".into(), json!(args.forced));
     out.insert("model".into(), json!(args.model.display().to_string()));
     out.insert("arch".into(), json!(arch));
     let layers = match args.vram_layers {
@@ -1635,6 +1792,7 @@ mod tests {
                 context: 128,
                 iterations: 5,
                 max_seq: 1024,
+                forced: false,
             }
         );
         assert!(parse_args(argv("--context 64")).is_err());
@@ -1643,12 +1801,13 @@ mod tests {
     #[test]
     fn args_full_and_bad() {
         let a = parse_args(argv(
-            "--model m --output o.json --expert-vram-layers all --context 64 --iterations 3 --max-seq 128",
+            "--model m --output o.json --forced --expert-vram-layers all --context 64 --iterations 3 --max-seq 128",
         ))
         .unwrap();
         assert_eq!(a.output, Some("o.json".into()));
         assert_eq!(a.vram_layers, VramLayers::All);
         assert_eq!((a.context, a.iterations, a.max_seq), (64, 3, 128));
+        assert!(a.forced);
         for bad in [
             "--model m --context 1",
             "--model m --iterations 0",
@@ -1827,8 +1986,9 @@ mod tests {
         assert!(route("gfx1201", "/m/ctl3-hot.hfq", false).default_route());
         assert!(route("gfx1201", "/m/flash-next.mq3", false).default_route());
         assert!(!route("gfx1201", "/m/ctl3-hot.hfq", true).default_route());
-        // An `.mq4r` is the extension route: a drafter does not take it off.
-        assert!(route("gfx1201", "/m/flash-next.mq4r", true).default_route());
+        // The file extension does not select the MQ4R SKU (d32fb6cd1): a
+        // drafter takes an `.mq4r` path without SKU metadata off the route.
+        assert!(!route("gfx1201", "/m/flash-next.mq4r", true).default_route());
     }
 
     #[test]
@@ -1901,6 +2061,7 @@ mod tests {
             (json!(true), json!("pass"))
         );
         assert!(ok.get("skipped").is_none() && ok.get("reason").is_none());
+        assert_eq!(ok["forced"], false);
         gate.count("positive_production_logits_exact", 3, Value::Null);
         let bad = finish(
             &gate,
@@ -1912,6 +2073,36 @@ mod tests {
         assert_eq!(
             (bad["ok"].clone(), bad["status"].clone()),
             (json!(false), json!("fail"))
+        );
+    }
+
+    #[test]
+    fn a_forced_report_is_never_a_default_pass() {
+        let args = parse_args(argv("--model /m/halo.mq4r --forced")).unwrap();
+        let mut gate = Gate::default();
+        gate.count("replay_forced_configured", 0, Value::Null);
+        let ok = finish(
+            &gate,
+            &serde_json::Map::new(),
+            &args,
+            "gfx1151",
+            Instant::now(),
+        );
+        assert_eq!(
+            (ok["ok"].clone(), ok["status"].clone(), ok["forced"].clone()),
+            (json!(true), json!("forced_pass"), json!(true))
+        );
+        gate.count("positive_production_logits_exact", 3, Value::Null);
+        let bad = finish(
+            &gate,
+            &serde_json::Map::new(),
+            &args,
+            "gfx1151",
+            Instant::now(),
+        );
+        assert_eq!(
+            (bad["ok"].clone(), bad["status"].clone()),
+            (json!(false), json!("forced_fail"))
         );
     }
 }
