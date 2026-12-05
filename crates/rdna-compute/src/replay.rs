@@ -79,8 +79,8 @@ pub(crate) enum Pm4Architecture {
 pub struct RetainedTapeNeeds {
     /// Kernargs derived from the decode position (rebinding needs PM4).
     pub position_kernargs: bool,
-    /// Not validated on GFX10/GFX11 PM4 (scratch kernels, or decode parity vs HIP
-    /// not yet shown).
+    /// Decode parity vs HIP is not validated on this GFX10/GFX11 part (the
+    /// caller clears the flag per validated arch).
     pub gfx10_11_pm4_unvalidated: bool,
 }
 
@@ -8894,8 +8894,8 @@ impl ReplayController {
                     if needs.gfx10_11_pm4_unvalidated =>
                 {
                     Some(
-                        "GFX10/GFX11 PM4 replay of this tape is unvalidated (scratch dispatch: \
-                         HIPF-253; decode parity vs HIP: HIPF-254)",
+                        "GFX10/GFX11 PM4 replay of this tape is unvalidated: decode parity vs \
+                         HIP is validated on exact gfx1151 only (HIPF-254, HIPF-663)",
                     )
                 }
                 Ok(_) => None,
