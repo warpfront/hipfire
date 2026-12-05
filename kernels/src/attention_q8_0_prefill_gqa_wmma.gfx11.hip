@@ -27,7 +27,8 @@
 // entries take that diagonal key out of the WMMA and add it as one FMA after
 // the pair sums, so each row depends only on its own and earlier keys.
 // `_exact_d256` uses 256 VGPRs with 2 spills (12-byte private segment) on
-// gfx1151; the whole short prefill stays inside the timing noise (HIPF-790).
+// gfx1151; a short prefill of 2 or more rows stays inside the timing noise
+// (HIPF-790).
 //
 // Grid: [ceil(batch * G / 16), n_kv_heads]. Block: [128]. Requires
 // head_dim in {256, 512}, G in {1, 2, 4, 8, 16}, K/V rows position-indexed
