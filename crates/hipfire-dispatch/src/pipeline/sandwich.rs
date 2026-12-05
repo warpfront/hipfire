@@ -1032,12 +1032,19 @@ pub enum KvRoute<'a> {
     /// Continuous-batch lanes over a lane-major absolute-position Q8 cache:
     /// row `r` is lane `r` at its own position `positions[r]`, and lane `r`'s
     /// cache is the `lane_capacity` rows from row `r * lane_capacity`. Lanes
-    /// outside `active_mask` neither write nor attend. The per-head kernel
-    /// sizes its LDS by `lane_capacity` (see
-    /// `Gpu::attention_q8_0_kv_independent_max_lane_capacity`).
+    /// outside `active_mask` neither write nor attend. A K=V sublayer writes
+    /// its K rows as V; a query-only sublayer (KV sharing) attends the lanes
+    /// its source layer wrote. The per-head kernel sizes its LDS by
+    /// `lane_capacity` (see
+    /// `Gpu::attention_q8_0_kv_independent_max_lane_capacity`). With
+    /// `flash_partials`, a geometry that
+    /// `Gpu::attention_flash_q8_0_lanes_gemma_admitted` admits takes the
+    /// split-K lane pair instead (the buffer holds
+    /// `attention_flash_q8_0_lanes_gemma_partials_len` floats).
     Lanes {
         lane_capacity: usize,
         active_mask: u64,
+        flash_partials: Option<&'a GpuTensor>,
     },
 }
 
@@ -1332,14 +1339,12 @@ impl SandwichAttentionOp<'_> {
             KvRoute::Lanes {
                 lane_capacity,
                 active_mask,
+                ..
             } => {
-                if s.steps_route().is_none() || !s.batched() || rows > 64 {
+                if !s.batched() || rows > 64 {
                     return Err(invalid(format!(
-                        "{L}: lanes need 1..=64 batched rows on the steps route, got {rows}"
+                        "{L}: lanes need 1..=64 batched rows, got {rows}"
                     )));
-                }
-                if !matches!(&self.kv_proj, Some(KvProjection { wv: Some(_), .. })) {
-                    return Err(invalid(format!("{L}: lanes need K and V projections")));
                 }
                 if *lane_capacity == 0 || rows * lane_capacity > kv.physical_cap {
                     return Err(invalid(format!(
@@ -1591,7 +1596,8 @@ impl SandwichAttentionOp<'_> {
             KvRoute::Lanes {
                 lane_capacity,
                 active_mask,
-            } => self.attend_lanes(gpu, *lane_capacity, *active_mask),
+                flash_partials,
+            } => self.attend_lanes(gpu, *lane_capacity, *active_mask, *flash_partials),
         }
     }
 
@@ -1920,13 +1926,15 @@ impl SandwichAttentionOp<'_> {
         .map_err(hip)
     }
 
-    /// [`KvRoute::Lanes`]: masked per-lane K/V writes, then per-lane causal
-    /// attention, windowed on sliding layers.
+    /// [`KvRoute::Lanes`]: masked per-lane K/V writes (a query-only sublayer
+    /// writes none), then per-lane causal attention, windowed on sliding
+    /// layers: the split-K lane pair where admitted, else the per-head kernel.
     fn attend_lanes(
         &self,
         gpu: &mut Gpu,
         lane_capacity: usize,
         active_mask: u64,
+        flash_partials: Option<&GpuTensor>,
     ) -> Result<(), DispatchError> {
         let kv = &self.kv;
         let (n_heads, n_kv, hd, rows) = (
@@ -1936,7 +1944,8 @@ impl SandwichAttentionOp<'_> {
             self.stream.rows,
         );
         let positions = self.positions()?;
-        for (cache, src) in [(kv.k_cache, self.k), (kv.v_cache, self.v)] {
+        let writes = [(kv.k_cache, self.k), (kv.v_cache, self.v)];
+        for (cache, src) in writes.into_iter().filter(|_| self.kv_proj.is_some()) {
             gpu.kv_cache_write_q8_0_independent_masked(
                 cache,
                 src,
@@ -1948,6 +1957,27 @@ impl SandwichAttentionOp<'_> {
                 active_mask,
             )
             .map_err(hip)?;
+        }
+        if let Some(partials) = flash_partials.filter(|_| {
+            gpu.attention_flash_q8_0_lanes_gemma_admitted(n_heads, n_kv, hd, lane_capacity)
+        }) {
+            return gpu
+                .attention_flash_q8_0_lanes_gemma(
+                    self.q,
+                    kv.k_cache,
+                    kv.v_cache,
+                    self.attn_out,
+                    positions,
+                    n_heads,
+                    n_kv,
+                    hd,
+                    lane_capacity,
+                    rows,
+                    active_mask,
+                    kv.window,
+                    partials,
+                )
+                .map_err(hip);
         }
         gpu.attention_q8_0_kv_independent_masked_windowed(
             self.q,
@@ -3546,8 +3576,12 @@ mod validation_tests {
         let lanes = |lane_capacity, active_mask| KvRoute::Lanes {
             lane_capacity,
             active_mask,
+            flash_partials: None,
         };
         assert!(check_kv(RowsRoute::Prefill, STEPS, 0, 4, lanes(CAP / 4, 0b1011)).is_ok());
+        // Gemma 4 runs its rows on the Wide ladder.
+        let wide = SandwichRoute::Wide;
+        assert!(check_kv(RowsRoute::Prefill, wide, 0, 4, lanes(CAP / 4, 0b1111)).is_ok());
         refused(
             check_kv(RowsRoute::Prefill, STEPS, 0, 4, lanes(CAP / 4 + 1, 0b1111)),
             "4 lanes of 17 rows outside a cache of 64 rows",

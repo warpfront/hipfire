@@ -35,22 +35,20 @@
 // - global_sum = Σ tile_sum * exp(tile_max - global_max) — exact
 #include <hip/hip_runtime.h>
 
-extern "C" __launch_bounds__(256, 4)
-__global__ void attention_flash_q8_0_reduce_skip(
+// One head's reduce over tiles [tile_lo, n_tiles). Every tile below tile_lo
+// must have zero weight (the one-row entry passes 0). Such a tile adds
+// exactly +0 to both sums, so starting past it gives the same bits.
+static __device__ __forceinline__ void reduce_skip_head(
     const float* __restrict__ partials,  // [n_heads, max_tiles, 2 + head_dim]
     float* __restrict__ out,             // [n_heads, head_dim]
-    int n_heads,
+    int h,
     int head_dim,
-    const int* __restrict__ pos_buf,     // device buffer: pos_buf[0] = last position
-    int tile_size,                       // tile_size used by tile kernel (= blockDim.x of tile)
-    int max_tiles                        // partials buffer capacity per head
+    int tile_lo,
+    int n_tiles,
+    int max_tiles
 ) {
-    const int h = blockIdx.x;
-    if (h >= n_heads) return;
     const int tid = threadIdx.x;
     const int stride = 2 + head_dim;
-    const int seq_len = pos_buf[0] + 1;
-    const int n_tiles = min((seq_len + tile_size - 1) / tile_size, max_tiles);
 
     extern __shared__ float corr_lut[]; // [max_tiles]
     __shared__ float global_max_shared;
@@ -61,7 +59,7 @@ __global__ void attention_flash_q8_0_reduce_skip(
     // order-independent, so a parallel reduction equals the reference's
     // increasing-tile serial order; it avoids a serial chain of global loads.
     float local_max = -1e30f;
-    for (int tile = tid; tile < n_tiles; tile += blockDim.x) {
+    for (int tile = tile_lo + tid; tile < n_tiles; tile += blockDim.x) {
         const float* p = partials + (h * max_tiles + tile) * stride;
         if (p[1] > 0.0f)
             local_max = fmaxf(local_max, p[0]);
@@ -80,7 +78,7 @@ __global__ void attention_flash_q8_0_reduce_skip(
 
     // Compute each correction once. The old 32-thread kernel recomputed the
     // same exp for every lane and for both 128-dimension halves.
-    for (int tile = tid; tile < n_tiles; tile += blockDim.x) {
+    for (int tile = tile_lo + tid; tile < n_tiles; tile += blockDim.x) {
         const float* p = partials + (h * max_tiles + tile) * stride;
         corr_lut[tile] = p[1] > 0.0f ? expf(p[0] - global_max_shared) : 0.0f;
     }
@@ -90,7 +88,7 @@ __global__ void attention_flash_q8_0_reduce_skip(
     // p[1] loads are issued eight at a time so they overlap.
     if (tid == 0) {
         float global_sum = 0.0f;
-        int tile = 0;
+        int tile = tile_lo;
         for (; tile + 8 <= n_tiles; tile += 8) {
             float s[8];
 #pragma unroll
@@ -114,7 +112,7 @@ __global__ void attention_flash_q8_0_reduce_skip(
         // Zero-weight tiles (empty or fully masked) add exactly 0; their V
         // partials may be unwritten, so do not read them. Loads are issued
         // eight tiles at a time; the adds keep increasing-tile order.
-        int tile = 0;
+        int tile = tile_lo;
         for (; tile + 8 <= n_tiles; tile += 8) {
             float c[8], v[8];
 #pragma unroll
@@ -134,4 +132,50 @@ __global__ void attention_flash_q8_0_reduce_skip(
         }
         out[h * head_dim + d] = g * inv_sum;
     }
+}
+
+extern "C" __launch_bounds__(256, 4)
+__global__ void attention_flash_q8_0_reduce_skip(
+    const float* __restrict__ partials,  // [n_heads, max_tiles, 2 + head_dim]
+    float* __restrict__ out,             // [n_heads, head_dim]
+    int n_heads,
+    int head_dim,
+    const int* __restrict__ pos_buf,     // device buffer: pos_buf[0] = last position
+    int tile_size,                       // tile_size used by tile kernel (= blockDim.x of tile)
+    int max_tiles                        // partials buffer capacity per head
+) {
+    const int h = blockIdx.x;
+    if (h >= n_heads) return;
+    const int seq_len = pos_buf[0] + 1;
+    const int n_tiles = min((seq_len + tile_size - 1) / tile_size, max_tiles);
+    reduce_skip_head(partials, out, h, head_dim, 0, n_tiles, max_tiles);
+}
+
+// Engine lanes twin (HIPF-697), paired with the gfx1151 Gemma GQA lane tile:
+// grid [n_heads, rows]; batch row `lane` = blockIdx.y reduces its own
+// `[n_heads, max_tiles, 2 + head_dim]` partials at `positions[lane]` into its
+// output row. It starts at the first tile with a key inside the window, the
+// first tile the lane tile writes. Lanes outside `active_mask` return before
+// any read or write.
+extern "C" __launch_bounds__(256, 4)
+__global__ void attention_flash_q8_0_reduce_skip_lanes(
+    const float* __restrict__ partials,  // [rows, n_heads, max_tiles, 2 + head_dim]
+    float* __restrict__ out,             // [rows, n_heads, head_dim]
+    int n_heads,
+    int head_dim,
+    const int* __restrict__ positions,   // [rows] lane positions
+    int tile_size,
+    int max_tiles,
+    int window,
+    unsigned long long active_mask
+) {
+    const int h = blockIdx.x;
+    const int lane = blockIdx.y;
+    if (h >= n_heads || ((active_mask >> lane) & 1ULL) == 0) return;
+    const int seq_len = positions[lane] + 1;
+    const int n_tiles = min((seq_len + tile_size - 1) / tile_size, max_tiles);
+    const int tile_lo = window > 0 && seq_len > window ? (seq_len - window) / tile_size : 0;
+    const size_t lane_heads = (size_t)lane * n_heads;
+    reduce_skip_head(partials + lane_heads * max_tiles * (2 + head_dim),
+                     out + lane_heads * head_dim, h, head_dim, tile_lo, n_tiles, max_tiles);
 }

@@ -230,3 +230,80 @@ __global__ void attention_flash_q8_0_tile_gqa_d512g8_gfx1151(
     (void)n_heads; (void)head_dim; (void)tile_size; (void)effective_seq_len;
     gg_kernel<512, 8>(q, k_cache, v_cache, partials, pos_buf, n_kv_heads, max_seq, scale_attn, window);
 }
+
+// Engine lanes (`KvRoute::Lanes`, HIPF-697): batch row `lane` = blockIdx.z
+// decodes its own sequence at `positions[lane]` over the lane-major cache
+// slice of `lane_capacity` rows from row `lane * lane_capacity`. Its tiles
+// run the one-row `gg_tile` above on the same tile boundaries, so a lane's
+// partials equal the one-row decode's over a cache of `lane_capacity` rows.
+// Partials are `[rows, n_heads, max_tiles, 2 + HD]`. Tiles wholly below the
+// window are neither visited nor written; `attention_flash_q8_0_reduce_skip_lanes`
+// starts at the same first tile. Lanes outside `active_mask` return before
+// any read. Workgroup y serves tiles tile_lo + y, tile_lo + y + gridDim.y, ...
+//
+// Only the lane module (`GG_LANES`) compiles these entries: a
+// second `gg_tile<256, 2>` caller in this TU changes the codegen of the
+// one-row d256g2 entry above, which must stay as it is.
+#ifdef GG_LANES
+template <int HD, int G>
+__device__ __forceinline__ void gg_lanes_kernel(
+    const float* __restrict__ q, const unsigned char* __restrict__ k_cache,
+    const unsigned char* __restrict__ v_cache, float* __restrict__ partials,
+    const int* __restrict__ positions, int n_kv_heads, int lane_capacity, float scale_attn,
+    int window, unsigned long long active_mask) {
+    __shared__ __attribute__((aligned(16))) float q_lds[G * HD];
+    __shared__ __attribute__((aligned(16))) float sc[G * GG_TILE];
+    const int lane = blockIdx.z;
+    const int kv_h = blockIdx.x;
+    if (((active_mask >> lane) & 1ULL) == 0 || kv_h >= n_kv_heads) return;
+    const int seq_len = positions[lane] + 1;
+    const int win_lo = window > 0 ? seq_len - window : 0;
+    const int max_tiles = (lane_capacity + GG_TILE - 1) / GG_TILE;
+    const int n_tiles = min((seq_len + GG_TILE - 1) / GG_TILE, max_tiles);
+    const int tile_lo = max(win_lo, 0) / GG_TILE;
+    const int n_heads = n_kv_heads * G;
+    const size_t lane_rows = (size_t)lane * lane_capacity;
+    const size_t row_stride = (size_t)n_kv_heads * (HD / 32) * GG_BLK;
+    const unsigned char* k_lane = k_cache + lane_rows * row_stride;
+    const unsigned char* v_lane = v_cache + lane_rows * row_stride;
+    float* p_lane = partials + (size_t)lane * n_heads * max_tiles * (2 + HD);
+    const float* q_kv = q + ((size_t)lane * n_heads + (size_t)kv_h * G) * HD;
+    const int tid = threadIdx.x;
+
+    bool q_loaded = false;
+    for (int tile_id = tile_lo + blockIdx.y; tile_id < n_tiles; tile_id += gridDim.y) {
+        if (!q_loaded) {
+            for (int i = tid; i < G * HD / 4; i += GG_THREADS)
+                ((float4*)q_lds)[i] = ((const float4*)q_kv)[i];
+            q_loaded = true;
+        } else {
+            __syncthreads();  // previous tile's sc readers are done
+        }
+        __syncthreads();
+        gg_tile<HD, G>(q_lds, k_lane, v_lane, p_lane, sc, n_kv_heads, lane_capacity, max_tiles,
+                       scale_attn, window, seq_len, win_lo, kv_h, tile_id);
+    }
+}
+
+// Host admits the d256g2 shape (as above), tile 128, rows <= 64.
+extern "C" __launch_bounds__(GG_THREADS, 1)
+__global__ void attention_flash_q8_0_tile_gqa_lanes_d256g2_gfx1151(
+    const float* __restrict__ q, const unsigned char* __restrict__ k_cache,
+    const unsigned char* __restrict__ v_cache, float* __restrict__ partials,
+    const int* __restrict__ positions, int n_kv_heads, int lane_capacity, float scale_attn,
+    int window, unsigned long long active_mask) {
+    gg_lanes_kernel<256, 2>(q, k_cache, v_cache, partials, positions, n_kv_heads, lane_capacity,
+                            scale_attn, window, active_mask);
+}
+
+// Host admits the d512g8 shape (as above), tile 128, rows <= 64.
+extern "C" __launch_bounds__(GG_THREADS, 1)
+__global__ void attention_flash_q8_0_tile_gqa_lanes_d512g8_gfx1151(
+    const float* __restrict__ q, const unsigned char* __restrict__ k_cache,
+    const unsigned char* __restrict__ v_cache, float* __restrict__ partials,
+    const int* __restrict__ positions, int n_kv_heads, int lane_capacity, float scale_attn,
+    int window, unsigned long long active_mask) {
+    gg_lanes_kernel<512, 8>(q, k_cache, v_cache, partials, positions, n_kv_heads, lane_capacity,
+                            scale_attn, window, active_mask);
+}
+#endif  // GG_LANES

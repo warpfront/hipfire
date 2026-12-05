@@ -711,7 +711,10 @@ pub fn entries(arch: &str, extra_flags: &str) -> Result<Vec<KernelEntry>, Regist
     add!(
         "attention_flash_q8_0_reduce_skip",
         kernels::ATTENTION_FLASH_Q8_0_REDUCE_SKIP_SRC,
-        ["attention_flash_q8_0_reduce_skip"]
+        [
+            "attention_flash_q8_0_reduce_skip",
+            "attention_flash_q8_0_reduce_skip_lanes"
+        ]
     );
     // Multi-slot (slot-descriptor) launches of the q8 KV route run
     // separately named `*_paged` modules (attention.rs `ensure_kv_slot_kernel`,
@@ -2231,6 +2234,16 @@ pub fn entries(arch: &str, extra_flags: &str) -> Result<Vec<KernelEntry>, Regist
             [
                 "attention_flash_q8_0_tile_gqa_d256g2_gfx1151",
                 "attention_flash_q8_0_tile_gqa_d512g8_gfx1151"
+            ]
+        );
+        // Engine-lane twins of the module above (attention.rs
+        // `attention_flash_q8_0_lanes_gemma`).
+        add!(
+            "attention_flash_q8_0_tile_gqa_gemma_lanes_gfx1151",
+            kernels::ATTENTION_FLASH_Q8_0_TILE_GQA_GEMMA_LANES_GFX1151_SRC,
+            [
+                "attention_flash_q8_0_tile_gqa_lanes_d256g2_gfx1151",
+                "attention_flash_q8_0_tile_gqa_lanes_d512g8_gfx1151"
             ]
         );
         add!(
