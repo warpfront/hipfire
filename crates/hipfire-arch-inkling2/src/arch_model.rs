@@ -83,6 +83,10 @@ impl ArchModel for Inkling2Bundle {
         Ok(())
     }
 
+    fn mesh_family(&mut self) -> Option<&mut dyn hipfire_runtime::mesh_family::MeshFamily> {
+        Some(self)
+    }
+
     fn free_gpu(mut self: Box<Self>, gpu: &mut Gpu) {
         // The active decode graph names the weights, KV, conv, arena and
         // scratch below: quiesce and destroy it before any of them is freed.
