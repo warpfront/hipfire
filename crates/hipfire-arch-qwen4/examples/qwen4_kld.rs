@@ -1510,6 +1510,11 @@ fn score(
                 kld_sum / scored as f64,
                 started.elapsed().as_secs_f64()
             );
+            eprintln!(
+                "  chunk {}/{n_chunk}  scored rows {n}  p99 KLD {p99_kld:.6}  max KLD {:.6}",
+                c + 1,
+                klds[n - 1]
+            );
         }
         kldseq::write(&output, &chunks).map_err(|e| e.to_string())?;
         if let Some(k) = score_tail {
