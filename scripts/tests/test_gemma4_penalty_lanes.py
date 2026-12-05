@@ -4,7 +4,7 @@
 """Halo C1/C4 regression for Gemma 4 lane row-exactness.
 
 Run under the halo GPU lock, for example:
-  flock ~/.halo-gpu.lock python3 scripts/test_gemma4_penalty_lanes.py \
+  flock ~/.halo-gpu.lock python3 scripts/tests/test_gemma4_penalty_lanes.py \
       --daemon target/release/daemon \
       --fixture ~/mesh-validation/HIPF-522/fixtures/gemma-4-26b-a4b-it.mq4 \
       --out ~/mesh-validation/HIPF-753/regression
@@ -18,7 +18,7 @@ import sys
 from collections import Counter
 from pathlib import Path
 
-sys.path.insert(0, str(Path(__file__).resolve().parent))
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import engine_loop_ab as h
 
 BATCH = 4
@@ -45,7 +45,7 @@ def make_request(text, max_tokens, *, temperature=0.0, seed=None, repeat_penalty
 
 
 def penalty_requests():
-    prompt_file = Path(__file__).resolve().parents[1] / "crates/hipfire-cli/src/bench_concurrency_prompts.json"
+    prompt_file = Path(__file__).resolve().parents[2] / "crates/hipfire-cli/src/bench_concurrency_prompts.json"
     measure = json.loads(prompt_file.read_text())["measure"][:16]
     if len(measure) != 16:
         raise ValueError(f"expected 16 measure prompts, found {len(measure)}")
