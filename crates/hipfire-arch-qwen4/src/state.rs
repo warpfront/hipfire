@@ -6130,6 +6130,34 @@ mod tests {
         }
     }
 
+    /// M1 CPU-only: the non-MoE stage contracts at the Qwen4-35B-A3B geometry
+    /// on gfx1100. GDN `auto` stays Q8 (only exact gfx1151 diverts a
+    /// non-stock profile to F32), the Q8 state scales with the 32 value
+    /// heads, and QSA `auto` is Q8 with a 544-byte row (the F16 arena needs
+    /// the F32 reference state, so a Q8 resolution keeps it off).
+    #[test]
+    fn non_moe_stages_at_35b_dims_resolve_q8_on_gfx1100() {
+        let config = Qwen4Config::from_nested_json(include_str!(
+            "../tests/fixtures/qwen4_35b_a3b_config.json"
+        ))
+        .expect("35B fixture admits");
+        // GDN: 16 key heads, 32 value heads, 128x128.
+        assert_eq!(resolve_gdn_format("auto", &config), Ok(GdnStateFormat::Q8));
+        assert_eq!(
+            resolve_gdn_format_for_arch("auto", &config, "gfx1100", false),
+            Ok(GdnStateFormat::Q8)
+        );
+        assert_eq!(GdnStateFormat::Q8.state_bytes(32, 128, 128), 32 * 128 * 132);
+        // QSA: 2 KV heads x head_dim 256.
+        assert!(QsaKvFormat::Fp8.supports(2, 256));
+        assert!(QsaKvFormat::Q8.supports(2, 256));
+        assert_eq!(QsaKvFormat::Q8.kv_row_bytes(2, 256), 544);
+        assert_eq!(
+            resolve_qsa_format_for_arch("auto", "gfx1100", &config),
+            Ok(QsaKvFormat::Q8)
+        );
+    }
+
     #[test]
     fn f16_arena_bytes_are_counted_for_legacy_and_vmm_states() {
         let config = crate::config::compact_test_config();
