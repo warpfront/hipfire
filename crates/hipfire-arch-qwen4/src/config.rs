@@ -57,9 +57,10 @@ pub const QWEN4_35B_A3B_PROFILE_ID: &str = "qwen4-35b-a3b";
 pub const QWEN4_35B_MTP_FLOOR_ARCHS: &[&str] = &["gfx1201", "gfx1151", "gfx1100"];
 /// The Qwen4-35B-A3B layers whose routed-expert prefill runs the A4 (int4 activation)
 /// numerics on gfx1201 ([`Qwen4Profile::moe_iu4_layers`]); the rest run A8.  A4 is faster
-/// but costs quality, so the set is only what the per-layer KLD sweep measured affordable.
-/// Empty until measured: every layer runs A8.
-pub const QWEN4_35B_IU4_LAYERS_GFX1201: rdna_compute::LayerSet = rdna_compute::LayerSet::EMPTY;
+/// but costs quality, so the set is only what the per-layer KLD sweep measured affordable:
+/// layers 0-24 and 35-39, the largest measured set inside the quality budget.
+pub const QWEN4_35B_IU4_LAYERS_GFX1201: rdna_compute::LayerSet =
+    rdna_compute::LayerSet::from_ranges(&[(0, 24), (35, 39)]);
 /// Top-level JSON key of the explicit developer-profile marker.
 pub const PROFILE_KEY: &str = "hipfire_profile";
 /// Spelling current Transformers normalizes `full_attention` to.  It is an

@@ -1,0 +1,3 @@
+### Qwen4-35B-A3B: int4-activation expert prefill on 30 layers by default (gfx1201)
+
+- **Changed: on gfx1201 the Qwen4-35B-A3B routed-expert prefill now runs the faster int4-activation (A4) numerics on layers 0-24 and 35-39 and the int8-activation (A8) numerics on layers 25-34 by default.** This is the largest layer set measured inside the quality budget: prompt-route KLD against the BF16 reference stays under the 0.0608 (code) / 0.0891 (WikiText-2) limits, and prefill throughput rises about 10% at 2048 and 18432 tokens with decode unchanged. `developer.moe_sym_iu4` still outranks the set (`true` every layer on A4, `false` none).
