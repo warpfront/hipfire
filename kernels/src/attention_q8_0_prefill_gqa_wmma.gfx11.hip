@@ -21,6 +21,14 @@
 //               contiguous.
 // Q, K, P and V enter WMMA as f16; S, the softmax state and O are f32.
 //
+// The gfx11 WMMA sums the K dimension in pairs, and a pair with one zero P
+// still depends on the V of its masked partner. So a row at an even key index
+// reads the next row's V, and its bits depend on later rows. The `_exact`
+// entries take that diagonal key out of the WMMA and add it as one FMA after
+// the pair sums, so each row depends only on its own and earlier keys.
+// `_exact_d256` uses 256 VGPRs with 2 spills (12-byte private segment) on
+// gfx1151; the whole short prefill stays inside the timing noise (HIPF-790).
+//
 // Grid: [ceil(batch * G / 16), n_kv_heads]. Block: [128]. Requires
 // head_dim in {256, 512}, G in {1, 2, 4, 8, 16}, K/V rows position-indexed
 // (no ring), positions[] increasing within a launch.
@@ -43,7 +51,7 @@ __device__ __forceinline__ float pg_f16(const unsigned char* p) {
     return (float)__builtin_bit_cast(_Float16, pg_u16(p));
 }
 
-template <int D>
+template <int D, bool EXACT>
 __device__ __forceinline__ void pg_body(
     const float* __restrict__ q, const unsigned char* __restrict__ k_cache,
     const unsigned char* __restrict__ v_cache, float* __restrict__ out,
@@ -57,6 +65,7 @@ __device__ __forceinline__ void pg_body(
     __shared__ __attribute__((aligned(32))) _Float16 vt[D][PG_KT];
     __shared__ float alpha_lds[16];
     __shared__ float l_lds[16];
+    __shared__ _Float16 pdiag[EXACT ? 16 : 1];
 
     const int tid = threadIdx.x;
     const int wave = tid >> 5;
@@ -98,6 +107,17 @@ __device__ __forceinline__ void pg_body(
     float8_t acc[KS];
 #pragma unroll
     for (int c = 0; c < KS; ++c) acc[c] = float8_t{0, 0, 0, 0, 0, 0, 0, 0};
+
+    // EXACT: the position of each accumulator row, whose own (diagonal) key
+    // leaves the WMMA when it starts a key pair.
+    int dpos[8];
+    if constexpr (EXACT) {
+#pragma unroll
+        for (int j = 0; j < 8; ++j) {
+            const int brow = row0 + (2 * j + (lane >> 4)) / g;
+            dpos[j] = brow < batch ? positions[brow] : -1;
+        }
+    }
 
     for (int kt0 = k_lo; kt0 <= k_hi; kt0 += PG_KT) {
         // ── V tile, transposed into LDS (keys clamped into the range).
@@ -164,7 +184,14 @@ __device__ __forceinline__ void pg_body(
 #pragma unroll
             for (int i = 0; i < 4; ++i) {
                 const float p = sv[i] > -1e29f ? __expf(sv[i] - m_new) : 0.0f;
-                p_lds[sm_row][sm_k0 + i] = (_Float16)p;
+                _Float16 ph = (_Float16)p;
+                if constexpr (EXACT) {
+                    if (kt0 + sm_k0 + i == sm_pos && ((sm_k0 + i) & 1) == 0) {
+                        pdiag[sm_row] = ph;
+                        ph = (_Float16)0.0f;
+                    }
+                }
+                p_lds[sm_row][sm_k0 + i] = ph;
                 psum += p;
             }
             psum += __shfl_xor(psum, 1);
@@ -195,6 +222,20 @@ __device__ __forceinline__ void pg_body(
                     acc[c] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(pa, vb, acc[c]);
                 }
             }
+            if constexpr (EXACT) {
+#pragma unroll
+                for (int j = 0; j < 8; ++j) {
+                    const int dk = dpos[j] - kt0;
+                    if (dk >= 0 && dk < PG_KT && (dk & 1) == 0) {
+                        const float pd = (float)pdiag[2 * j + (lane >> 4)];
+#pragma unroll
+                        for (int c = 0; c < KS; ++c) {
+                            const int d = wave * DW + c * 16 + (lane & 15);
+                            acc[c][j] = __builtin_fmaf(pd, (float)vt[d][dk], acc[c][j]);
+                        }
+                    }
+                }
+            }
         }
         __syncthreads();
     }
@@ -214,15 +255,17 @@ __device__ __forceinline__ void pg_body(
     }
 }
 
-#define PG_ENTRY(NAME, D)                                                                       \
+#define PG_ENTRY(NAME, D, EXACT)                                                                \
     extern "C" __launch_bounds__(PG_THREADS, 1) __global__ void NAME(                           \
         const float* __restrict__ q, const unsigned char* __restrict__ k_cache,                 \
         const unsigned char* __restrict__ v_cache, float* __restrict__ out,                     \
         const int* __restrict__ positions, int n_heads, int n_kv_heads, int batch, float scale, \
         int window) {                                                                           \
-        pg_body<D>(q, k_cache, v_cache, out, positions, n_heads, n_kv_heads, batch, scale,      \
-                   window);                                                                     \
+        pg_body<D, EXACT>(q, k_cache, v_cache, out, positions, n_heads, n_kv_heads, batch,      \
+                          scale, window);                                                       \
     }
 
-PG_ENTRY(attention_q8_0_prefill_gqa_wmma_d256, 256)
-PG_ENTRY(attention_q8_0_prefill_gqa_wmma_d512, 512)
+PG_ENTRY(attention_q8_0_prefill_gqa_wmma_d256, 256, false)
+PG_ENTRY(attention_q8_0_prefill_gqa_wmma_d512, 512, false)
+PG_ENTRY(attention_q8_0_prefill_gqa_wmma_exact_d256, 256, true)
+PG_ENTRY(attention_q8_0_prefill_gqa_wmma_exact_d512, 512, true)

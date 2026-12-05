@@ -2058,6 +2058,12 @@ pub struct Gpu {
     /// bulk recipe for every actual row count, and the Qwen4 route rows are the canonical
     /// chunk ([`Gpu::route_rows`]) WITHOUT the invariant profile's IU4 suppression.
     pub ordinary_prefill_scope: bool,
+    /// True while a split-exact short prompt prefill runs (Gemma 4 AR, HIPF-790): every
+    /// row's bits depend only on the rows up to it, so any prefix written by one such
+    /// prefill resumes another. No bulk prefill producer runs at any row count (the F16
+    /// WMMA projections stay row-independent), and the batched GQA attention takes its
+    /// row-exact entries.
+    pub short_prefill_scope: bool,
     /// Row-exact rows of the verify forward in flight (`0` = not a verify
     /// forward). Widens the few-row routes (`Gpu::few_row_limit`) so an
     /// n-row verify is bitwise the sequential decode rows; prefill and every
@@ -3610,6 +3616,7 @@ impl Gpu {
             prefill_invariant_scope: false,
             slots_decode_scope: false,
             ordinary_prefill_scope: false,
+            short_prefill_scope: false,
             wide_verify_rows: 0,
             lane_row_exact_scope: false,
             prefill_lwmma_dense_hold: false,
@@ -6186,9 +6193,13 @@ impl Gpu {
 
     /// Row admission of a bulk prefill producer: the historic `n >= 64` outside the ordinary
     /// prefill intent; any positive actual extent inside it (the physical-extent half of the
-    /// decision stays with the callee's own bounds).
+    /// decision stays with the callee's own bounds). None inside the short prompt prefill
+    /// ([`Self::short_prefill_scope`]).
     #[inline]
     pub(crate) fn prefill_rows_admit(&self, n: usize) -> bool {
+        if self.short_prefill_scope {
+            return false;
+        }
         n >= 64 || (n > 0 && self.ordinary_prefill_active())
     }
 
