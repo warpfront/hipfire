@@ -13318,6 +13318,22 @@ mod tests {
                 "{module} must not be a P0 module"
             );
         }
+        // Exact gfx1201 Qwen4 35B-A3B Q8G256 decode copies of the HC mixers.
+        const Q8G_ADDED_MODULES: [&str; 1] = ["qwen4_gemv_q8g"];
+        // The K=2048 draft-head top-8 re-score (shares the MQ6G256V2 source family).
+        const TOPK8_K2048_ADDED_MODULES: [&str; 1] = ["topk8_rescore_mq6g256v2_k2048"];
+        for module in Q8G_ADDED_MODULES.iter().chain(&TOPK8_K2048_ADDED_MODULES) {
+            assert!(
+                by_name.contains_key(module),
+                "missing added module {module}"
+            );
+            assert!(
+                !expected
+                    .lines()
+                    .any(|l| l.split('\t').next() == Some(*module)),
+                "{module} must not be a P0 module"
+            );
+        }
         assert_eq!(
             registry.len(),
             count
@@ -13378,7 +13394,9 @@ mod tests {
                 + INK_PF_PRODUCERS_ADDED_MODULES.len()
                 + R9_FA2_FLAT_ADDED_MODULES.len()
                 + R9_OWNED_BODY_ADDED_MODULES.len()
-                + BF16_DEC35_ADDED_MODULES.len(),
+                + BF16_DEC35_ADDED_MODULES.len()
+                + Q8G_ADDED_MODULES.len()
+                + TOPK8_K2048_ADDED_MODULES.len(),
             "unexpected gfx1201 inventory size"
         );
         let default_prefill = by_name
