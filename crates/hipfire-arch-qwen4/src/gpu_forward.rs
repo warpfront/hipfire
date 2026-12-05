@@ -11646,8 +11646,8 @@ pub struct Qwen4GpuForward {
     cache_prompt_active: bool,
     cache_replay_quiescent: Cell<bool>,
     /// Retained tapes parked while another tape owns `Gpu::replay`, keyed by
-    /// the tape identity they were recorded under (GDN ring slot and wide
-    /// capture destination). See [`Self::select_retained_tape`].
+    /// the tape identity they were recorded under (the GDN ring slot). See
+    /// [`Self::select_retained_tape`].
     retained_tapes: Vec<(String, ParkedTape)>,
     cpu_deferred_experts: bool,
     /// Trunk layers armed for the D2 tier split (a distinct numerical mode:
@@ -16721,9 +16721,8 @@ impl Qwen4GpuForward {
         qwen4_scoped_verify_rows(rows, eligible_single_fn, self.native_mtp_cpu_window_rows())
     }
 
-    /// Most tapes parked beside the one on `Gpu::replay`: both GDN ring
-    /// halves of an attached drafter, each with and without the wide-hidden
-    /// capture.
+    /// Most tapes parked beside the one on `Gpu::replay`: a GDN ring has two
+    /// halves, and a spare covers a slot the ring does not name.
     const MAX_PARKED_RETAINED_TAPES: usize = 3;
 
     /// The tapes parked beside the one on `Gpu::replay`, by identity.
@@ -16747,8 +16746,7 @@ impl Qwen4GpuForward {
 
     /// Put the retained tape recorded under `identity` on `Gpu::replay`.
     ///
-    /// A tape bakes the GDN ring slot it was recorded at and the wide-hidden
-    /// capture destination it copies into, so a native MTP drafter that moves
+    /// A tape bakes the GDN ring slot it was recorded at, so a native MTP drafter that moves
     /// the live ring half between windows needs one tape per half. Each tape
     /// is a whole controller with its own lifecycle; the parked ones wait in
     /// `retained_tapes`. A forward whose identity no tape holds records a
@@ -19207,9 +19205,9 @@ impl Qwen4GpuForward {
             // benchmark carrier — leaves the controller in a defined state.
             //
             // Eligible only for a single-token continuation, with or without the
-            // wide-hidden capture (its copy is the tape's last launch, to a fixed
-            // destination named by the tape identity); a multi-row verify never
-            // enters the tape.
+            // wide-hidden capture (a one-row forward copies its wide row after the
+            // window closes, so the capture is outside the tape); a multi-row
+            // verify never enters the tape.
             // Developer profiles never record: their dense FFN's `silu_f32`
             // launch bypasses the Redline recorder (census 82 launched / 80
             // recorded on tiny-dense-dev-gpu, card B) and the per-row GDN conv
@@ -19228,12 +19226,6 @@ impl Qwen4GpuForward {
                 .then(|| bundle.state.gdn.first())
                 .flatten()
                 .map(|layer| format!("{:#x}", layer.recurrent.buf.as_ptr() as usize));
-            // The wide-hidden capture's destination is baked into the tape the
-            // same way, so it is part of the tape identity.
-            let gdn_slot = gdn_slot.map(|slot| match wide_hidden_capture {
-                Some(capture) => format!("{slot}+wide:{:#x}", capture.buf.as_ptr() as usize),
-                None => slot,
-            });
             let developer_profile = !config.profile.is_pinned_production();
             let retained_body_shape = bundle.image_context.is_none()
                 && (n == 1 || self.verify_tape_active)
@@ -19793,7 +19785,13 @@ impl Qwen4GpuForward {
                 }
             }
 
-            if let Some(capture) = wide_hidden_capture.as_ref().filter(|_| last) {
+            // A one-row forward copies its wide row after the window closes (below):
+            // the copy is a device copy on the f32 stream path, which the tape cannot
+            // replay, and its destination would otherwise be part of the tape.
+            if let Some(capture) = wide_hidden_capture
+                .as_ref()
+                .filter(|_| last && n != 1)
+            {
                 let wide_elements = n * wide;
                 let source = view(&self.scratch.streams, 0, wide_elements);
                 let destination = f32_view(capture, 0, wide_elements);
@@ -19962,6 +19960,13 @@ impl Qwen4GpuForward {
                     {
                         Some(tapes) => tapes.finish_capture(gpu, next_position),
                         None => finish_qwen4_capture(gpu, diagnostic_capture),
+                    }
+                }
+                if n == 1 {
+                    if let Some(capture) = wide_hidden_capture {
+                        let wide = dims.wide();
+                        let destination = f32_view(capture, 0, wide);
+                        self.copy_last_wide_hidden_to(gpu, &config, &destination)?;
                     }
                 }
                 if traced {

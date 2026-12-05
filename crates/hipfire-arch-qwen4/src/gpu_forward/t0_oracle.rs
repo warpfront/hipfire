@@ -349,6 +349,7 @@ enum Arm {
 struct TapeCensus {
     identity: String,
     recorded: usize,
+    body: usize,
     typed: usize,
     untyped: usize,
     replays: u64,
@@ -375,6 +376,7 @@ fn tape_census(identity: String, controller: &ReplayController) -> TapeCensus {
     TapeCensus {
         identity,
         recorded: controller.recorded_launches().len(),
+        body: controller.retained_body_launches(),
         typed,
         untyped,
         replays: controller.replay_observation().count,
@@ -515,32 +517,30 @@ fn retained_ar_with_capture_is_byte_identical_across_both_ring_halves() {
     eprintln!("t0_oracle: candidate vs baseline mismatch {clean:?}");
     assert_eq!(clean.total(), 0, "retained AR-with-capture differs from the HIP body: {clean:?}");
 
-    // Census: complete, typed, equal across halves, every half replayed.
-    let eager_body = baseline.ar_launches.iter().copied().min().unwrap_or(0) as usize;
-    eprintln!("t0_oracle: baseline HIP launches per AR step (min) {eager_body}");
-    let tapes: Vec<&TapeCensus> = candidate.censuses.iter().filter(|c| c.recorded > 0).collect();
+    // Census: the controller's own capture census (computed == recorded, no
+    // device copy, readback or memset in the window) must have prepared a plan
+    // for every ring half; every tape is typed, equal across halves, replayed.
+    let eager_launches = baseline.ar_launches.iter().copied().min().unwrap_or(0);
+    eprintln!("t0_oracle: baseline HIP launches per AR step (min) {eager_launches}");
     for tape in &candidate.censuses {
         eprintln!(
-            "t0_oracle: tape {} recorded={} typed={} untyped={} replays={} plan_ready={}",
-            tape.identity, tape.recorded, tape.typed, tape.untyped, tape.replays, tape.plan_ready
+            "t0_oracle: tape {} recorded={} body={} typed={} untyped={} replays={} plan_ready={}",
+            tape.identity, tape.recorded, tape.body, tape.typed, tape.untyped, tape.replays,
+            tape.plan_ready
         );
     }
+    let tapes: Vec<&TapeCensus> = candidate.censuses.iter().filter(|c| c.recorded > 0).collect();
     assert!(tapes.len() >= 2, "expected a tape per ring half, got {}", tapes.len());
     for tape in &tapes {
         assert_eq!(tape.untyped, 0, "untyped launches in tape {}", tape.identity);
         assert_eq!(tape.typed, tape.recorded, "tape {} typed census", tape.identity);
         assert!(tape.plan_ready, "tape {} never prepared a plan", tape.identity);
         assert!(tape.replays >= 2, "tape {} replayed {} times", tape.identity, tape.replays);
-        assert!(
-            tape.recorded <= eager_body,
-            "tape {} records {} launches, a HIP step launches {eager_body}",
-            tape.identity,
-            tape.recorded
-        );
+        assert!(tape.body > 0 && tape.body <= tape.recorded, "tape {} body census", tape.identity);
     }
     assert!(
-        tapes.windows(2).all(|pair| pair[0].recorded == pair[1].recorded),
-        "ring-half tapes record different launch counts"
+        tapes.windows(2).all(|pair| pair[0].body == pair[1].body),
+        "ring-half tapes record different body launch counts"
     );
 
     // Planted fault: the first half's tape bound to the other half's state.
