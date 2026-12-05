@@ -28,12 +28,8 @@
 //     is F32.
 //   * Epilogue: Osum / lsum / (1 + exp(-gate)), +0 for an empty row, written once.
 //
-// Pairing hooks (not built; the engine is arranged for them): a launch-relative pair (r >> 1) shares one
-// workgroup: the bitmap grows a second plane for the odd row, phase I visits the even row's blocks with columns
-// 0-7 live, phase II the odd-only blocks masked (0, 1); the visit entry's 4-bit mask becomes two 4-bit masks
-// (even, odd), the K/V loads and the tile numbering (wave w owns tiles w, w+4, ...) do not change, and B
-// columns 8-15 of the QK / PV WMMAs (zero padding today) carry the odd row's eight heads. The odd row's
-// m / l / O are a second register set per column group, so the per-lane accumulators stay 128 VGPR.
+// The paired union engine (F2, `qsa_long_fa_pair_gfx1201`, below the single-row kernel) shares this arithmetic law
+// per row; the single-row kernel stays as the fallback and as the byte reference of the even row of a pair.
 //
 // Lab-only variants (compile-time macros, not the frozen law, measured for the record): QLF_FAST_EXP (hardware
 // 2^x instead of expf) and QLF_FOLD_VS (V scale folded into P instead of into the decoded V).
@@ -421,6 +417,439 @@ extern "C" __global__ __launch_bounds__(128) void qsa_long_fa_gfx1201(
                 r = osum / lsum / (1.0f + expf(-g));
             }
             out[((size_t)row * QLF_HEADS + head) * QLF_HD + dim] = r;
+        }
+    }
+}
+
+// =============================================================================================================
+// Paired union visit (F2): one workgroup per (launch-relative row pair, KV head).
+//
+// Pair p = rows (2p, 2p + 1) of the launch (no absolute-parity seam: the pairing restarts at every launch). The
+// rows' selections are canonical selector rows: aligned four-id groups (a complete block each, ids in any order
+// inside the group, groups in any order) followed by the ids of the row's incomplete tail block, -1 fill. A group
+// that is not one complete block of valid ids is not a block; its valid ids inside the row's own tail block are
+// tail tokens, everything else in it is dropped (it is never addressed). Duplicates collapse, so the bytes do not
+// depend on the order of the ids.
+//
+//   * Union list. Two block-granular planes (one bit per block per row) in LDS; the tail block of a row (<= 3 tokens)
+//     carries its nibble in a scalar. Entries are `block << 8 | maskB << 4 | maskA` (the token presence of the
+//     block for the even row A and the odd row B). Phase I lists the blocks of A in ascending order, phase II the
+//     blocks of B that A does not have, also ascending: the two-way merge of the two ascending lists, produced by
+//     one popcount scan over the planes. Each phase is padded with zero entries to a multiple of four.
+//   * Tiles. A tile is four consecutive entries of one phase (16 key slots). Every phase numbers its tiles from
+//     zero and wave w owns tiles w, w + 4, ... of each phase (phase I first), independent of the partner. K tokens
+//     and V tokens are the union tokens of an entry; presence per column group is the entry's maskA (columns 0-7,
+//     the heads of A) or maskB (columns 8-15, the heads of B). A masked slot has P = 0 exactly, so a row's state is
+//     the identity on every slot and tile it does not own: phase I is exactly the single-row engine's tile
+//     sequence of A (same entries, same tile boundaries, same waves, same arithmetic), phase II leaves A's state
+//     untouched, so A's output bytes equal the single-row engine's and do not depend on B. B visits its blocks
+//     in A-shared-then-B-only order; its bytes depend on A's list but not on any later row.
+//   * Odd final row of a launch: B is absent (zero Q codes, empty planes, nothing stored), the pair runs as the
+//     single row A.
+//
+// ABI as the single-row engine (56 bytes); grid [ceil(R / 2), 2, 1], block [128, 1, 1], dynamic LDS
+// qsa_long_fa_pair_lds_bytes(P + R, C) (rdna-compute). LDS arena: [0,256) scale exchange, [256,768) merge stats
+// [4][2][16], [768,1024) scan totals + tail nibbles, [1024,1536) merge weights [16][8], then one region in two
+// epochs: the entry list (2 x round4(ceil(C / 4) + 1) words, 256-aligned) followed by the two block planes while
+// the tiles run, and from the first merge barrier on the merge stripe (4 * 16 * 68 floats) over the same bytes.
+
+// Entry-list build of one pair (all 128 threads). Returns na | nb << 16 (A blocks, B-only blocks); phase I is
+// vis[0, round4(na)), phase II vis[round4(na), round4(na) + round4(nb)).
+static __device__ __forceinline__ unsigned qlf2_build(
+    const int* __restrict__ ids_a, int la, int va, const int* __restrict__ ids_b, int lb, int vb,
+    int full_capacity, unsigned* pa, int words, unsigned* vis, int vis_words, unsigned* scan_lds) {
+    const int tid = (int)threadIdx.x;
+    const int lane = tid & 31, wave = tid >> 5;
+    unsigned* pb = pa + words;
+    for (int w = tid; w < 2 * words; w += 128) pa[w] = 0u;
+    if (tid < 2) scan_lds[4 + tid] = 0u;
+    __syncthreads();
+    const int ga = (la + 3) >> 2, gb = (lb + 3) >> 2;
+    // every id group this thread owns (g = tid + 128 k, both rows: at most 2 x 513 groups) is loaded before the
+    // first LDS atomic, so the global latencies overlap
+    int ts[9][4];
+#pragma unroll
+    for (int k = 0; k < 9; ++k) {
+        const int g = tid + 128 * k;
+        const bool rb = g >= ga;
+        const int gi = rb ? g - ga : g;
+        const int* ids = rb ? ids_b : ids_a;
+        const int l = rb ? lb : la;
+        const bool live = g < ga + gb;
+#pragma unroll
+        for (int j = 0; j < 4; ++j) ts[k][j] = (live && 4 * gi + j < l) ? ids[4 * gi + j] : -1;
+    }
+#pragma unroll
+    for (int k = 0; k < 9; ++k) {
+        const bool rb = tid + 128 * k >= ga;
+        const int v = rb ? vb : va;
+        const int lim = v < full_capacity ? v : full_capacity;
+        unsigned* plane = rb ? pb : pa;
+        const int tb = v >> 2;
+        const int* t = ts[k];
+        const int blk = t[0] >> 2;
+        bool full = true;
+        unsigned mm = 0u;
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            full = full && t[j] >= 0 && t[j] < lim && (t[j] >> 2) == blk;
+            mm |= 1u << (t[j] & 3);
+        }
+        if (full && mm == 15u) {
+            atomicOr(&plane[blk >> 5], 1u << (blk & 31));
+        } else {
+#pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                if (t[j] >= 0 && t[j] < lim && (t[j] >> 2) == tb) {
+                    atomicOr(&scan_lds[4 + (rb ? 1 : 0)], 1u << (t[j] & 3));
+                    atomicOr(&plane[tb >> 5], 1u << (tb & 31));
+                }
+            }
+        }
+    }
+    __syncthreads();
+    // contiguous word range per thread: A blocks and B-only blocks counted as two packed 16-bit fields
+    const int per = (words + 127) >> 7;
+    const int w0 = tid * per;
+    const int w1 = w0 + per < words ? w0 + per : words;
+    unsigned c = 0u;
+    for (int w = w0; w < w1; ++w) {
+        const unsigned xa = pa[w], xb = pb[w];
+        c += (unsigned)__builtin_popcount(xa) + ((unsigned)__builtin_popcount(xb & ~xa) << 16);
+    }
+    unsigned incl = c;
+#pragma unroll
+    for (int o = 1; o < 32; o <<= 1) {
+        const unsigned n = __shfl_up(incl, o, 32);
+        if (lane >= o) incl += n;
+    }
+    if (lane == 31) scan_lds[wave] = incl;
+    __syncthreads();
+    unsigned base = 0u;
+    for (int w = 0; w < wave; ++w) base += scan_lds[w];
+    unsigned total = 0u;
+#pragma unroll
+    for (int w = 0; w < 4; ++w) total += scan_lds[w];
+    const unsigned na = total & 0xffffu, nb = total >> 16;
+    const unsigned r4a = (na + 3u) & ~3u, r4b = (nb + 3u) & ~3u;
+    const unsigned excl = base + incl - c;
+    unsigned posa = excl & 0xffffu;
+    unsigned posb = r4a + (excl >> 16);
+    const int tba = va >> 2, tbb = vb >> 2;
+    const unsigned tna = scan_lds[4], tnb = scan_lds[5];
+    for (int w = w0; w < w1; ++w) {
+        const unsigned xa = pa[w], xb = pb[w];
+        unsigned x = xa;
+        while (x) {
+            const int n = __builtin_ctz(x);
+            x &= x - 1u;
+            const int b = w * 32 + n;
+            const unsigned ma = (b == tba) ? tna : 15u;
+            const unsigned mb = ((xb >> n) & 1u) ? ((b == tbb) ? tnb : 15u) : 0u;
+            if (posa < (unsigned)vis_words) vis[posa] = ((unsigned)b << 8) | (mb << 4) | ma;
+            ++posa;
+        }
+        unsigned y = xb & ~xa;
+        while (y) {
+            const int n = __builtin_ctz(y);
+            y &= y - 1u;
+            const int b = w * 32 + n;
+            const unsigned mb = (b == tbb) ? tnb : 15u;
+            if (posb < (unsigned)vis_words) vis[posb] = ((unsigned)b << 8) | (mb << 4);
+            ++posb;
+        }
+    }
+    for (unsigned e = na + (unsigned)tid; e < r4a && e < (unsigned)vis_words; e += 128) vis[e] = 0u;
+    for (unsigned e = r4a + nb + (unsigned)tid; e < r4a + r4b && e < (unsigned)vis_words; e += 128) vis[e] = 0u;
+    __syncthreads();
+    return total;
+}
+
+// Lab: the union entry list of every pair. Grid [ceil(R / 2)], block [128]. entries: pairs x vis_words u32,
+// counts: pairs x 2 i32 (na, nb).
+extern "C" __global__ __launch_bounds__(128) void qsa_long_fa_pair_visits_lab(
+    const int* __restrict__ selected, unsigned* __restrict__ entries, int* __restrict__ counts, int R, int P,
+    int full_capacity, int C, int vis_words) {
+    extern __shared__ __attribute__((aligned(256))) unsigned char qlf_arena[];
+    unsigned* scan_lds = (unsigned*)(qlf_arena + 768);
+    unsigned* vis = (unsigned*)(qlf_arena + 1536);
+    unsigned* pa = (unsigned*)(qlf_arena + 1536 + (((size_t)vis_words * 4 + 255) & ~(size_t)255));
+    const int pair = (int)blockIdx.x;
+    const int ra = 2 * pair, rb = ra + 1;
+    if (ra >= R) return;
+    const int va = P + ra + 1, vb = va + 1;
+    const int la = qlf_row_len(va, C), lb = (rb < R) ? qlf_row_len(vb, C) : 0;
+    const int wpl = (((vb + 3) >> 2) + 31) >> 5;
+    const unsigned total = qlf2_build(selected + (size_t)ra * C, la, va,
+                                      selected + (size_t)(rb < R ? rb : ra) * C, lb, vb, full_capacity, pa,
+                                      wpl, vis, vis_words, scan_lds);
+    const int e_end = (int)((((total & 0xffffu) + 3u) & ~3u) + ((((total >> 16) + 3u) & ~3u)));
+    for (int e = (int)threadIdx.x; e < vis_words; e += 128) entries[(size_t)pair * vis_words + e] = e < e_end ? vis[e] : 0u;
+    if (threadIdx.x == 0) {
+        counts[2 * pair] = (int)(total & 0xffffu);
+        counts[2 * pair + 1] = (int)(total >> 16);
+    }
+}
+
+extern "C" __global__ __launch_bounds__(128) void qsa_long_fa_pair_gfx1201(
+    const float* __restrict__ qgate, const unsigned char* __restrict__ kb,
+    const unsigned char* __restrict__ vb, const int* __restrict__ selected, float* __restrict__ out,
+    int R, int P, int full_capacity, int C) {
+    extern __shared__ __attribute__((aligned(256))) unsigned char qlf_arena[];
+    const int pair = (int)blockIdx.x, kvh = (int)blockIdx.y;
+    const int rowa = 2 * pair, rowb = rowa + 1;
+    if (rowa >= R) return;
+    const int tid = (int)threadIdx.x, wave = tid >> 5, lane = tid & 31, l16 = lane & 15, half = lane >> 4;
+    const int vis_words = 2 * ((((C + 3) >> 2) + 1 + 3) & ~3);
+    unsigned* sx = (unsigned*)qlf_arena;                    // [4][16] {kscale | vscale << 16}
+    float* st = (float*)(qlf_arena + 256);                  // [4][2][16] m, l
+    unsigned* scan_lds = (unsigned*)(qlf_arena + 768);
+    float* wt = (float*)(qlf_arena + 1024);                  // [16][8] merge weights: e0..e3, lsum, 1 / lsum
+    unsigned* vis = (unsigned*)(qlf_arena + 1536);
+    unsigned char* region = qlf_arena + 1536 + (((size_t)vis_words * 4 + 255) & ~(size_t)255);
+    unsigned* pa = (unsigned*)region;
+    float* ob = (float*)vis;                                 // [4][16][68], overlays the entry list and planes
+
+    const int v_a = P + rowa + 1, v_b = v_a + 1;
+    const bool hasb = rowb < R;
+    const int la = qlf_row_len(v_a, C), lb = hasb ? qlf_row_len(v_b, C) : 0;
+    const int wpl = (((v_b + 3) >> 2) + 31) >> 5;
+    const unsigned total = qlf2_build(selected + (size_t)rowa * C, la, v_a,
+                                      selected + (size_t)(hasb ? rowb : rowa) * C, lb, v_b, full_capacity, pa,
+                                      wpl, vis, vis_words, scan_lds);
+    const int na = (int)(total & 0xffffu), nbo = (int)(total >> 16);
+    const int r4a = (na + 3) & ~3;
+    const int nt1 = r4a >> 2, nt2 = (nbo + 3) >> 2;
+
+    // ---- resident Q fragments (fp8): column l16 is head (l16 & 7) of row A (l16 < 8) or row B, this lane's half of
+    // the depth axis
+    const int lrow = (l16 < 8) ? rowa : rowb;
+    const bool lvalid = lrow < R;
+    qlf_v2i qf[16];
+    float qscale = 1.0f;
+#pragma unroll
+    for (int f = 0; f < 16; ++f) qf[f] = qlf_v2i{0, 0};
+    if (lvalid) {
+        const float4* qp = (const float4*)(qgate + ((size_t)lrow * QLF_HEADS + kvh * 8 + (l16 & 7)) * (2 * QLF_HD) +
+                                           128 * half);
+        float a = 0.0f;
+#pragma unroll
+        for (int i = 0; i < 32; ++i) {
+            const float4 x = qp[i];
+            a = fmaxf(a, fmaxf(fmaxf(fabsf(x.x), fabsf(x.y)), fmaxf(fabsf(x.z), fabsf(x.w))));
+        }
+        a = fmaxf(a, qlf_other_half(a));
+        qscale = (a == 0.0f) ? 1.0f : a / 448.0f;
+        const float rq = 1.0f / qscale;
+#pragma unroll
+        for (int f = 0; f < 16; ++f) {
+            const float4 x0 = qp[2 * f], x1 = qp[2 * f + 1];
+            unsigned w0 = __builtin_amdgcn_cvt_pk_fp8_f32(qlf_div(x0.x, qscale, rq), qlf_div(x0.y, qscale, rq), 0u, false);
+            w0 = __builtin_amdgcn_cvt_pk_fp8_f32(qlf_div(x0.z, qscale, rq), qlf_div(x0.w, qscale, rq), w0, true);
+            unsigned w1 = __builtin_amdgcn_cvt_pk_fp8_f32(qlf_div(x1.x, qscale, rq), qlf_div(x1.y, qscale, rq), 0u, false);
+            w1 = __builtin_amdgcn_cvt_pk_fp8_f32(qlf_div(x1.z, qscale, rq), qlf_div(x1.w, qscale, rq), w1, true);
+            qf[f] = qlf_v2i{(int)w0, (int)w1};
+        }
+    }
+    const float qs16 = qscale * 0.0625f;
+    const int csh = (l16 >> 3) * 4;  // this column's nibble in an entry: 0 = A, 4 = B
+
+    float m_run = -INFINITY, l_run = 0.0f;
+    qlf_f8 o[16];
+#pragma unroll
+    for (int dc = 0; dc < 16; ++dc) o[dc] = qlf_f8{0, 0, 0, 0, 0, 0, 0, 0};
+
+    qlf_u4 kv[8];
+    unsigned ksb = 0, vsb = 0;
+    // token of slot j of entry e: the slot's own token when either row has it, else the first present one. A
+    // padding entry (zero) names token 0 (ctz(0 | 16) & 3), a real row whose probability is masked to exactly 0
+    auto tok = [](unsigned e, int j) -> unsigned {
+        const unsigned mu = (e | (e >> 4)) & 15u;
+        return (e >> 8) * 4u + (((mu >> j) & 1u) ? (unsigned)j : ((unsigned)__builtin_ctz(mu | 16u) & 3u));
+    };
+    auto load_k = [&](int e0) {
+        const unsigned ek = vis[e0 + (l16 >> 2)];
+        const unsigned row_off = tok(ek, l16 & 3) * (unsigned)QLF_ROW;
+        const unsigned char* kp = kb + (size_t)(row_off + (unsigned)(kvh * QLF_HD + 128 * half));
+#pragma unroll
+        for (int m = 0; m < 8; ++m) kv[m] = *(const qlf_u4*)(kp + 16 * m);
+        ksb = *(const unsigned short*)(kb + (size_t)(row_off + (unsigned)(512 + 2 * kvh)));
+        vsb = *(const unsigned short*)(vb + (size_t)(row_off + (unsigned)(512 + 2 * kvh)));
+    };
+
+#pragma unroll 1
+    for (int ph = 0; ph < 2; ++ph) {
+        const int nt = ph ? nt2 : nt1;
+        const int ebase = ph ? r4a : 0;
+        for (int tile = wave; tile < nt; tile += 4) {
+            const int e0 = ebase + 4 * tile;
+            load_k(e0);
+            // per-token F16 scales of the lane's own token, exchanged through wave-private LDS
+            if (half == 0) sx[wave * 16 + l16] = ksb | (vsb << 16);
+            __builtin_amdgcn_wave_barrier();
+            asm volatile("" ::: "memory");
+            const qlf_u4a xa = *(const qlf_u4a*)(sx + wave * 16 + 8 * half);
+            const qlf_u4a xb = *(const qlf_u4a*)(sx + wave * 16 + 8 * half + 4);
+            const unsigned xw[8] = {xa[0], xa[1], xa[2], xa[3], xb[0], xb[1], xb[2], xb[3]};
+
+            // -- QK
+            qlf_f8 sacc = qlf_f8{0, 0, 0, 0, 0, 0, 0, 0};
+#pragma unroll
+            for (int f = 0; f < 16; ++f) {
+                const qlf_v2i kf = qlf_v2i{(int)kv[f >> 1][(f & 1) * 2], (int)kv[f >> 1][(f & 1) * 2 + 1]};
+                sacc = __builtin_amdgcn_wmma_f32_16x16x16_fp8_fp8_w32_gfx12(kf, qf[f], sacc);
+            }
+            asm volatile("" ::: "memory");
+            // -- V: entries 2 half, 2 half + 1 of the tile, 16 bytes (dims 16 l16 ..) of each of 4 token rows
+            qlf_u4 vv[2][4];
+            unsigned eb[2];
+#pragma unroll
+            for (int b = 0; b < 2; ++b) {
+                const unsigned e = vis[e0 + 2 * half + b];
+                eb[b] = e;
+#pragma unroll
+                for (int j = 0; j < 4; ++j) {
+                    const unsigned off = tok(e, j) * (unsigned)QLF_ROW + (unsigned)(kvh * QLF_HD + 16 * l16);
+                    vv[b][j] = *(const qlf_u4*)(vb + (size_t)off);
+                }
+            }
+            // presence of key slots 8 half + i for this lane's column
+            const unsigned pm = ((eb[0] >> csh) & 15u) | (((eb[1] >> csh) & 15u) << 4);
+            float sv[8];
+            float mt = -INFINITY;
+#pragma unroll
+            for (int i = 0; i < 8; ++i) {
+                const float ks = (float)__builtin_bit_cast(_Float16, (unsigned short)(xw[i] & 0xffffu));
+                const float s = sacc[i] * ks * qs16;
+                sv[i] = ((pm >> i) & 1u) ? s : -INFINITY;
+                mt = fmaxf(mt, sv[i]);
+            }
+            mt = fmaxf(mt, qlf_other_half(mt));
+            const float m_new = fmaxf(m_run, mt);
+            const float msh = (m_new == -INFINITY) ? 0.0f : m_new;
+            // alpha = exp(m_run - msh) is exactly 1 on every lane unless the running max moved
+            float alpha = 1.0f;
+            if (__any(m_new != m_run)) alpha = QLF_EXP(m_run - msh);
+            float lsum = 0.0f;
+            qlf_h8 pb;
+#pragma unroll
+            for (int i = 0; i < 8; ++i) {
+                const float p = QLF_EXP(sv[i] - msh);
+                lsum += p;
+                pb[i] = (_Float16)p;
+            }
+            lsum += qlf_other_half(lsum);
+            l_run = l_run * alpha + lsum;
+            m_run = m_new;
+            if (__any(alpha != 1.0f)) {
+#pragma unroll
+                for (int dc = 0; dc < 16; ++dc) o[dc] *= alpha;
+            }
+            // -- PV: per-token F16 V scales of slots 8 half + i as F16 pairs
+            qlf_h2 vsp[4];
+#pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                const unsigned pr = (xw[2 * j] >> 16) | (xw[2 * j + 1] & 0xffff0000u);
+                vsp[j] = __builtin_bit_cast(qlf_h2, pr);
+            }
+#pragma unroll
+            for (int q = 0; q < 4; ++q) {
+                qlf_f2 fa[8], fb[8];
+#pragma unroll
+                for (int b = 0; b < 2; ++b) {
+#pragma unroll
+                    for (int j = 0; j < 4; ++j) {
+                        const unsigned wq = vv[b][j][q];
+                        fa[4 * b + j] = __builtin_amdgcn_cvt_pk_f32_fp8(wq, false);
+                        fb[4 * b + j] = __builtin_amdgcn_cvt_pk_f32_fp8(wq, true);
+                    }
+                }
+#pragma unroll
+                for (int c = 0; c < 4; ++c) {
+                    float val[8];
+#pragma unroll
+                    for (int t = 0; t < 8; ++t)
+                        val[t] = (c == 0) ? fa[t].x : (c == 1) ? fa[t].y : (c == 2) ? fb[t].x : fb[t].y;
+                    const qlf_h2 h0 = qlf_pk(val[0], val[1]) * vsp[0];
+                    const qlf_h2 h1 = qlf_pk(val[2], val[3]) * vsp[1];
+                    const qlf_h2 h2 = qlf_pk(val[4], val[5]) * vsp[2];
+                    const qlf_h2 h3 = qlf_pk(val[6], val[7]) * vsp[3];
+                    const qlf_h8 a = qlf_h8{h0.x, h0.y, h1.x, h1.y, h2.x, h2.y, h3.x, h3.y};
+                    o[4 * q + c] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(a, pb, o[4 * q + c]);
+                }
+            }
+        }
+    }
+
+    // ---- four-wave merge in four 64-dim stripes (stripe sp: lane half sp >> 1, i in [4 (sp & 1), +4): dims
+    // 128 half + 16 i + dc), all 16 columns at once. The per-head weights (M, e_w, lsum, 1 / lsum) do not depend
+    // on the stripe: one thread per head computes them once, after the barrier that publishes the stats (and
+    // retires every wave's use of the entry list the stripe overlays); the first stripe barrier publishes them.
+    if (half == 0) {
+        st[wave * 32 + l16] = m_run;
+        st[wave * 32 + 16 + l16] = l_run;
+    }
+    __syncthreads();
+    if (tid < 16) {  // column tid: heads 0-7 of A, 8-15 of B
+        float mw[4], lw[4];
+        float M = -INFINITY;
+#pragma unroll
+        for (int w = 0; w < 4; ++w) {
+            mw[w] = st[w * 32 + tid];
+            lw[w] = st[w * 32 + 16 + tid];
+            if (lw[w] > 0.0f) M = fmaxf(M, mw[w]);
+        }
+        float lsum = 0.0f;
+        float e[4];
+#pragma unroll
+        for (int w = 0; w < 4; ++w) {
+            e[w] = lw[w] > 0.0f ? expf(mw[w] - M) : 0.0f;
+            lsum += e[w] * lw[w];
+        }
+        *(float4*)(wt + tid * 8) = make_float4(e[0], e[1], e[2], e[3]);
+        // 1 / lsum is correctly rounded: the seed of qlf_div below
+        *(float2*)(wt + tid * 8 + 4) = make_float2(lsum, lsum > 0.0f ? 1.0f / lsum : 0.0f);
+    }
+    const int d = tid & 63;  // dim within the stripe
+    const int hb = tid >> 6;
+#pragma unroll
+    for (int sp = 0; sp < 4; ++sp) {
+        const int hs = sp >> 1, qq = sp & 1;
+        if (sp > 0) __syncthreads();
+        if (half == hs) {
+            float* dst = ob + (wave * 16 + l16) * 68;
+#pragma unroll
+            for (int ii = 0; ii < 4; ++ii) {
+#pragma unroll
+                for (int k = 0; k < 4; ++k) {
+                    *(float4*)(dst + 16 * ii + 4 * k) = make_float4(
+                        o[4 * k][4 * qq + ii], o[4 * k + 1][4 * qq + ii], o[4 * k + 2][4 * qq + ii],
+                        o[4 * k + 3][4 * qq + ii]);
+                }
+            }
+        }
+        __syncthreads();
+#pragma unroll
+        for (int hh = 0; hh < 8; ++hh) {
+            const int h = hb + 2 * hh;  // column
+            const float4 e = *(const float4*)(wt + h * 8);
+            const float2 lr = *(const float2*)(wt + h * 8 + 4);
+            float osum = 0.0f;
+            osum += e.x * ob[(0 * 16 + h) * 68 + d];
+            osum += e.y * ob[(1 * 16 + h) * 68 + d];
+            osum += e.z * ob[(2 * 16 + h) * 68 + d];
+            osum += e.w * ob[(3 * 16 + h) * 68 + d];
+            const int row = (h < 8) ? rowa : rowb;
+            const int head = kvh * 8 + (h & 7);
+            const int dim = 128 * hs + 64 * qq + d;
+            if (row < R) {
+                float r = 0.0f;
+                if (lr.x > 0.0f) {
+                    const float g = qgate[((size_t)row * QLF_HEADS + head) * (2 * QLF_HD) + QLF_HD + dim];
+                    r = qlf_div(osum, lr.x, lr.y) / (1.0f + expf(-g));
+                }
+                out[((size_t)row * QLF_HEADS + head) * QLF_HD + dim] = r;
+            }
         }
     }
 }
