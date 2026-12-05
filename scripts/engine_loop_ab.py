@@ -1440,6 +1440,12 @@ def conc_self_test():
         x["done"]["prefill_tokens"] += 1
         x["ids"] = [[t, p + 1] for t, p in x["ids"]]
     assert not s50(off)["ok"]
+    off = copy.deepcopy(shift)  # engine prefill_tokens +1 alone, positions right (Loki HIPF-710 S2)
+    off["reqs"]["stateless/1/1/0/0"]["done"]["prefill_tokens"] += 1
+    assert not s50(off)["ok"]
+    off = copy.deepcopy(shift)  # engine prefill_tokens -1 alone (Loki HIPF-881 N1)
+    off["reqs"]["stateless/1/1/0/0"]["done"]["prefill_tokens"] -= 1
+    assert not s50(off)["ok"]
     shift["reqs"]["stateless/1/1/0/0"]["ids"][0][0] += 1
     assert not s50(shift)["ok"]
     fb = spec_arm("engine")
@@ -1456,11 +1462,15 @@ def conc_self_test():
     together = [st_(0, 0.2, 2.0), st_(1, 0.3, 2.1)]
     waits = [st_(0, 0.25, 1.11), st_(1, 1.34, 2.5)]  # HIPF-471 conc6 MTP stateless/2 shape
     eos = [st_(0, 0.25, 0.3, n=1), st_(1, 1.34, 2.5)]  # a 1-token stream ended early: no witness
+    # B ends with no token while A still decodes (HIPF-710 S1): not a wait
+    early = [st_(0, 0.1, 4.0), st_(1, None, 0.2, n=0)]
+    # B waits behind A's whole decode, then ends with no text (HIPF-881 S1): a wait
+    wait0 = [st_(0, 0.1, 4.0), st_(1, None, 4.2, n=0)]
     cm = lambda frac, streams, rej: cell_metrics({"status": "ok", "k": 2, "samples": [] if rej else [smp(frac, streams)],
                                                    "rejected_samples": [smp(frac, streams)] if rej else []})
     assert [cm(f, s, r)["serialized_samples"] for f, s, r in (
         (0.8, together, True), (0.45, together, False), (0.0, together, False), (0.71, waits, False),
-        (0.71, eos, False))] == [0, 1, 1, 1, 0]
+        (0.71, eos, False), (0.97, early, False), (0.45, early, False), (0.95, wait0, False))] == [0, 1, 1, 1, 0, 0, 1, 1]
     # judge wiring: the batch arm gates on serialized_samples, not on the bench's rejection
     wired = spec_arm("engine", rejected=1)
     wired["backend"] = "batch"
@@ -2142,7 +2152,10 @@ def serialized(s, k):
         return True
     wave = sorted((x for x in s["streams"] if x.get("t_dispatch") is not None),
                   key=lambda x: x["t_dispatch"])[:k]
-    return any(b["t_first"] is None or b["t_first"] > a["t_end"]
+    # A stream with no text token counts at its end, as the bench does (`t_first.unwrap_or(t_end)`):
+    # an early EOS before `a` ends is not a wait (Loki HIPF-710 S1), one behind `a`'s whole
+    # decode is (Loki HIPF-881 S1).
+    return any((b["t_first"] if b["t_first"] is not None else b["t_end"]) > a["t_end"]
                for a in wave if a["t_first"] is not None and a.get("tokens", 0) > 1 for b in wave if b is not a)
 
 
@@ -2784,10 +2797,14 @@ def judge_conc(arms, c, expect_engine, eos_ids=()):
         refs = {k: next((y for y in (rr.get(at(k, kk)) for kk in [k.split("/")[1], *ks])
                          if y is not None and cached(y) == cached(x)), None) for k, x in reqs.items()}
         # intended diff 6: legacy Gemma 4 EAGLE stamps positions from the first generated token, the
-        # engine from the prompt end: engine pos == legacy pos + the ref's cached + prefill, the
-        # same prompt length (Loki HIPF-646 S2, HIPF-690 N2)
-        tok_eq = ((lambda x, y: x["events"] == y["events"] and x["ids"] == [
-                      [t, p + cached(y) + (y["done"].get("prefill_tokens") or 0)] for t, p in y["ids"]])
+        # engine from the prompt end: engine pos == legacy pos + the ref's cached + prefill. The
+        # prompt total (cached + prefill) must also equal the ref's, so a wrong engine prefill count
+        # cannot pass through positions the engine stamps from its own count (HIPF-710 S2).
+        tok_eq = ((lambda x, y: x["events"] == y["events"]
+                   and cached(x) + (x["done"].get("prefill_tokens") or 0)
+                   == cached(y) + (y["done"].get("prefill_tokens") or 0)
+                   and x["ids"] == [[t, p + cached(y) + (y["done"].get("prefill_tokens") or 0)]
+                                    for t, p in y["ids"]])
                   if c.get("spec") == "gemma4_eagle" and (ref or {}).get("loop") == "legacy" else same)
         r["ne_ref"] = sorted(k for k, x in reqs.items()
                              if (k not in rr and k.rsplit("/", 3)[0] in ref_cells)

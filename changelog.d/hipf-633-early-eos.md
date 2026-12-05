@@ -1,0 +1,3 @@
+### Fixes: Engine-loop A/B harness
+
+- **Fixed: the `require_overlap` first-wave witness no longer fails a stream that ends with no token, and the Gemma 4 EAGLE check compares the prompt total (HIPF-633, Loki HIPF-710).** A stream that ends by EOS before any token was counted as a first-wave wait, so a correct overlapping run failed. The witness now needs an observed first token on the waiting stream. On a `gemma4_eagle` route with a legacy ref, the engine's `cached_tokens + prefill_tokens` must also equal the ref's. Before, the positions took the ref's count, so a wrong engine prefill count passed. Over 1133 stored k>1 engine-batch samples, no `serialized` verdict changes.
