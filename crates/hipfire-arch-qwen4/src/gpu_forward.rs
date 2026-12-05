@@ -16784,10 +16784,7 @@ impl Qwen4GpuForward {
             }
             return;
         }
-        let incoming = match parked
-            .iter()
-            .position(|(held, _)| held == identity)
-        {
+        let incoming = match parked.iter().position(|(held, _)| held == identity) {
             Some(index) => parked.swap_remove(index).1 .0,
             None if parked.len() < Qwen4GpuForward::MAX_PARKED_RETAINED_TAPES => {
                 let mut tape = rdna_compute::replay::ReplayController::from_config();
