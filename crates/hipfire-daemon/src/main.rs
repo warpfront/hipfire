@@ -4095,11 +4095,21 @@ fn main() {
                             // Explicit wire `seed` must reach the lane RNG on
                             // the batched route too; out-of-domain values are
                             // rejected loudly, never silently unseeded.
-                            let Some(client_seed) =
-                                client_seed_or_refuse(&mut stdout, id, msg.get("seed"))
-                            else {
-                                batch_clear_terminal_at_generation(id, gen_attempt_id, admission);
-                                continue;
+                            let client_seed = match parse_wire_seed(msg.get("seed")) {
+                                Ok(seed) => seed,
+                                Err(reason) => {
+                                    emit_batch_admission_error(
+                                        &mut stdout,
+                                        id,
+                                        gen_attempt_id,
+                                        admission,
+                                        &reason,
+                                        "validation",
+                                        false,
+                                        false,
+                                    );
+                                    continue;
+                                }
                             };
                             let pending = BatchPendingRequest {
                                 key: AttemptKey::new(id, gen_attempt_id),
@@ -4314,11 +4324,21 @@ fn main() {
                             // Explicit wire `seed` must reach the lane RNG on
                             // the batched route too; out-of-domain values are
                             // rejected loudly, never silently unseeded.
-                            let Some(client_seed) =
-                                client_seed_or_refuse(&mut stdout, id, msg.get("seed"))
-                            else {
-                                batch_clear_terminal_at_generation(id, gen_attempt_id, admission);
-                                continue;
+                            let client_seed = match parse_wire_seed(msg.get("seed")) {
+                                Ok(seed) => seed,
+                                Err(reason) => {
+                                    emit_batch_admission_error(
+                                        &mut stdout,
+                                        id,
+                                        gen_attempt_id,
+                                        admission,
+                                        &reason,
+                                        "validation",
+                                        false,
+                                        false,
+                                    );
+                                    continue;
+                                }
                             };
                             let pending = BatchPendingRequest {
                                 key: AttemptKey::new(id, gen_attempt_id),
@@ -5687,7 +5707,7 @@ mod tests {
             assert_eq!(events[0]["class"], "validation");
             assert!(
                 batch_announce_terminal(&id, attempt).is_some(),
-                "key must be retired only after the emitted terminal"
+                "key must be retired by the time the terminal is emitted"
             );
             batch_clear_terminal(&id, attempt);
         }
