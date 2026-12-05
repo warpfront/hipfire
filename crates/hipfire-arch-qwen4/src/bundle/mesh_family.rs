@@ -464,9 +464,12 @@ impl MeshFamily for Qwen4Bundle {
 
     /// The Single prompt schedule: with the NPU trunk planned, its pair
     /// groups and session cuts (`prefill_schedule_rows`); otherwise the next
-    /// session boundary, one forward chunk at most, and `limit` rows at most
+    /// session boundary, one forward chunk at most. Then `limit` rows at most
     /// where ordinary prefill runs (its bytes do not follow the outer cut:
-    /// canonical routing at every extent, the GDN stream carry).
+    /// canonical routing at every extent, the GDN stream carry) and no NPU
+    /// pair can follow: the planner pairs only a prompt of two chunks or more,
+    /// at offsets a cut epoch could step over, so such a prompt keeps its
+    /// schedule.
     fn next_prompt_rows(&mut self, gpus: &mut Gpus, prompt: &[u32], limit: usize) -> Result<usize> {
         let gpu = device(gpus)?;
         self.poll_npu_trunk(gpu).map_err(text)?;
@@ -474,18 +477,20 @@ impl MeshFamily for Qwen4Bundle {
         let chunk = self
             .spec_chunk_rows()
             .ok_or("Qwen4 forward resources are not attached")?;
-        let end = if self.npu_trunk_planned() {
+        let npu = self.npu_trunk_planned();
+        let end = if npu {
             position + self.prefill_schedule_rows(position, prompt.len(), chunk)
         } else {
-            let cut = if crate::gpu_forward::ordinary_prefill_applies(true, false, false, &gpu.arch)
-            {
-                chunk.min(limit.max(1))
-            } else {
-                chunk
-            };
             self.session_next_boundary()
                 .unwrap_or(prompt.len())
-                .min(position + cut)
+                .min(position + chunk)
+        };
+        let cuts = crate::gpu_forward::ordinary_prefill_applies(true, false, false, &gpu.arch)
+            && !(npu && prompt.len() > chunk);
+        let end = if cuts {
+            end.min(position + limit.max(1))
+        } else {
+            end
         };
         self.set_ple_lookahead(&prompt[end.min(prompt.len())..]);
         Ok(end.saturating_sub(position))
@@ -616,14 +621,15 @@ impl MeshLanes for Qwen4Bundle {
         self.promote(device(gpus)?, tag, prompt, generated, remaining, None, None)
     }
 
-    /// A Single gfx1151 AR store (no NPU trunk prompt route): a prompt of at most the
-    /// forward's chunk rows prefills whole in one exact wave ([`crate::lane_exec::prefill_joint`]).
+    /// A Single gfx1151 AR store: a prompt of at most the forward's chunk rows prefills whole
+    /// in one exact wave ([`crate::lane_exec::prefill_joint`]). Such a prompt never runs an
+    /// NPU trunk pair (the planner pairs only two chunks or more), so a loaded trunk does not
+    /// change its singleton program.
     fn joint_prompt_rows(&self, gpus: &Gpus) -> usize {
         let joint = matches!(gpus.devices.as_slice(), [gpu] if gpu.arch_caps.is_gfx1151())
             && self.lane_topology() == "single"
             && self.lanes().is_some_and(|store| store.spec().is_none())
-            && !self.dflash_windows()
-            && !self.npu_trunk_planned();
+            && !self.dflash_windows();
         if joint {
             self.spec_chunk_rows().unwrap_or(0)
         } else {

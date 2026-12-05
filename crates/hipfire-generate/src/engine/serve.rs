@@ -1997,6 +1997,11 @@ impl Batch for Ctx<'_> {
             Err(error) => return Err(transfer_failure(&mut self.transfer_failure, error)),
         };
         let done = Instant::now();
+        let total: usize = prompts.iter().map(|(_, prompt, _)| prompt.len()).sum();
+        eprintln!(
+            "[engine] joint prefill: {} prompts, {total} rows",
+            idxs.len()
+        );
         Ok(Some(
             idxs.iter()
                 .zip(rows)
