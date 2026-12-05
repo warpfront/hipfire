@@ -619,7 +619,7 @@ impl MeshLanes for Qwen4Bundle {
     /// A Single gfx1151 AR store (no NPU trunk prompt route): a prompt of at most the
     /// forward's chunk rows prefills whole in one exact wave ([`crate::lane_exec::prefill_joint`]).
     fn joint_prompt_rows(&self, gpus: &Gpus) -> usize {
-        let joint = matches!(gpus.devices.as_slice(), [gpu] if gpu.arch == "gfx1151")
+        let joint = matches!(gpus.devices.as_slice(), [gpu] if gpu.arch_caps.is_gfx1151())
             && self.lane_topology() == "single"
             && self.lanes().is_some_and(|store| store.spec().is_none())
             && !self.dflash_windows()
