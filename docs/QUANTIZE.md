@@ -377,9 +377,15 @@ thin `hipfire quantize` wrapper does not expose it. Source: `crates/hipfire-quan
   and validated against the plan, then published without replacing an existing
   file (an existing `--output` is refused). A destination-capacity preflight
   runs first; `HIPFIRE_QWEN4_CAPACITY_BYTES` overrides the available-bytes figure it
-  compares against. On success one `qwen4: wrote …` summary line (entries, experts,
-  PLE shards, resident / external PLE bytes, predicted size, scratch high-water) goes
-  to stderr.
+  compares against. The fsync reopens the temporary file for **writing**: Windows
+  `FlushFileBuffers`, which is what `sync_all` calls, requires `GENERIC_WRITE` and
+  reports `ERROR_ACCESS_DENIED` on a read-only handle (POSIX `fsync` does not, so
+  a read-only reopen fails only on Windows). A failed transaction deletes the
+  temporary; `HIPFIRE_QWEN4_KEEP_TEMP=1` keeps it in place instead, since a full
+  pack streams tens of gigabytes over hours and a late failure leaves complete
+  bytes that only the publish step still needs. On success one `qwen4: wrote …`
+  summary line (entries, experts, PLE shards, resident / external PLE bytes,
+  predicted size, scratch high-water) goes to stderr.
 
 The direct producer does not claim to reproduce the shipped XTS file: the pinned
 Flash-Next XTS artifact is defined by size and SHA-256 in
