@@ -1211,7 +1211,7 @@ def conc_self_test():
     got = wire_requests(w, order, {("bench-noslots-2-Q1-3", 1): 0, ("bench-noslots-5-Q1-3", 1): 0,
                                   ("bench-noslots-5-Q1-3", 2): 0})
     assert sorted(got) == ["multiturn/1/1/3/0", "multiturn/1/1/3/1", "stateless/4/1/3/0"], got
-    # bench --min-tokens reaches the row: an EOS below it is an ordinary token (HIPF-910 S1)
+    # the generate frame's min_tokens reaches the row: an EOS below it is an ordinary token (HIPF-910 S1)
     rid = "bench-batch-1-Q1-0"
     gen = {"type": "generate", "id": rid, "attempt_id": 1, "max_tokens": 4, "min_tokens": 4}
     tape = [{"type": "committed", "id": rid, "attempt_id": 1, "tok_id": t, "pos": p}
@@ -1219,8 +1219,9 @@ def conc_self_test():
     tape.append({"type": "done", "id": rid, "attempt_id": 1, "tokens": 4, "finish_reason": "length"})
     held = wire_requests(tape, [("stateless", 1)], wire_submissions([gen]))
     assert miscounted(held, [248046]) == []
-    assert len(miscounted(wire_requests(tape, [("stateless", 1)], wire_submissions([{**gen, "min_tokens": 0}])),
-                          [248046])) == 1
+    # a frame without min_tokens counts 0; min 3 on the same 4 ids makes the last id terminal
+    for frame in ({k: v for k, v in gen.items() if k != "min_tokens"}, {**gen, "min_tokens": 0}, {**gen, "min_tokens": 3}):
+        assert len(miscounted(wire_requests(tape, [("stateless", 1)], wire_submissions([frame])), [248046])) == 1, frame
     assert got["stateless/4/1/3/0"]["ids"] == [[7, 9]] and got["stateless/4/1/3/0"]["text"] == "a"
     # metrics: tok/s over the sample wall, TTFT from t_send (queue wait included)
     s = lambda t_send, t_first, t_end, tokens: {"t_send": t_send, "t_first": t_first, "t_end": t_end,
