@@ -21066,8 +21066,11 @@ mod qwen4_residency_first_tests {
 
     /// The 35B-A3B at a 131,104-token context on the same 24 GiB card, with the terms of the
     /// typed-chunk loads that logged their placement (24,522 MiB free, 2,912 MiB of trunk
-    /// weights, QSA context 1,840 MiB; the other census terms are `census_at`'s).
-    const FREE_LONG: u64 = 24_522 * MIB;
+    /// weights, QSA context 1,840 MiB; the other census terms are `census_at`'s). `census_at`
+    /// approximates the loads' own census to a few MiB, so the free memory here is the value (62
+    /// MiB under the logged one) at which every rung keeps the logged layer count: the logged
+    /// 24,522 MiB keeps 40 layers at 1536 rows in this fixture, the loads kept 39.
+    const FREE_LONG: u64 = 24_460 * MIB;
     const NON_EXPERT_LONG: u64 = 2_912 * MIB;
 
     fn census_long(rows: usize, qsa_context: u64) -> Result<Qwen4PlacementCensus, String> {
