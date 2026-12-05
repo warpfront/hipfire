@@ -2853,7 +2853,7 @@ fn forward_wave_with(
     // whatever the wave's total rows.
     let exact_tile = !g942
         && forward.ep.is_none()
-        && gpu.arch == "gfx1151"
+        && gpu.arch_caps.is_gfx1151()
         && (forward.lane_exact
             || hipfire_config::qwen4_lane_row_exact() != hipfire_config::LaneRowExact::Off);
     if g942 || exact_tile {
