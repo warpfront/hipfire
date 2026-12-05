@@ -2985,12 +2985,28 @@ pub fn entries(arch: &str, extra_flags: &str) -> Result<Vec<KernelEntry>, Regist
                 "moe_down_combine_grouped_top10_bf16in_ordered_zinit"
             ]
         );
-        // Glue fold c (exact gfx1201): the wide-verify A8 gate/up GEMM with
-        // the down producer folded into its epilogue, a module of its own over the unchanged legacy A8
-        // GEMM source. The module therefore also defines the legacy entries (never requested from it:
-        // the launchers load those from `qwen4_moe_ep_a8_gfx12`); the registry declares what the
-        // source defines.
         if arch == "gfx1201" {
+            add!(
+                "qwen4_moe_ep_a8_gfx12",
+                kernels::QWEN4_MOE_EP_A8_SRC,
+                [
+                    "qwen4_moe_ep_a8_down_nt1",
+                    "qwen4_moe_ep_a8_down_nt2",
+                    "qwen4_moe_ep_a8_down_planar_nt1",
+                    "qwen4_moe_ep_a8_down_planar_nt2",
+                    "qwen4_moe_ep_a8_gate_up_nt1",
+                    "qwen4_moe_ep_a8_gate_up_nt2",
+                    "qwen4_moe_ep_a8_gate_up_planar_nt1",
+                    "qwen4_moe_ep_a8_gate_up_planar_nt2",
+                ]
+            );
+            add!(
+                "qwen4_moe_rotate128_i8_gfx12",
+                kernels::QWEN4_MOE_ROTATE128_I8_SRC,
+                ["qwen4_moe_rotate128_i8"]
+            );
+            // The wide-verify fused producer has its own recipe. Its source also
+            // exports the unfused entries, which launchers bind from the base module.
             add!(
                 "qwen4_moe_ep_a8_rot_gfx12",
                 kernels::QWEN4_MOE_EP_A8_ROT_SRC,
@@ -9785,6 +9801,8 @@ fn walked_arch_images(arch: &str) -> &'static [&'static [u8]] {
             kernels::QWEN4_MOE_IU4_SYM_W3_PM_GFX1201,
             kernels::QWEN4_MOE_IU4_SYM_E8P_PM_GFX1201,
             kernels::QSA_GATHER_PM_GFX1201,
+            crate::fa_qresident_pm::IMAGE,
+            kernels::MOE_SLOT_OPS_V2_PM_GFX1201,
             kernels::DFLASH_SAMPLED_ACCEPT_PM_GFX1201,
             kernels::SPEC_SAMPLING_ROWS_PARALLEL_PM_GFX1201,
             kernels::SPEC_ACCEPT_ORDERED_PM_GFX1201,
@@ -12480,6 +12498,19 @@ mod tests {
                 "{module} must not be a P0 module"
             );
         }
+        const QWEN4_A8_ADDED_MODULES: [(&str, &str); 2] = [
+            (
+                crate::qwen4_moe_ep_a8::EP_A8_GEMM_MODULE,
+                "qwen4_moe_ep_a8_gate_up_nt2",
+            ),
+            (
+                crate::qwen4_moe_ep_a8::EP_A8_ROTATE128_MODULE,
+                crate::qwen4_moe_ep_a8::EP_A8_ROTATE128_SYMBOL,
+            ),
+        ];
+        for (module, symbol) in QWEN4_A8_ADDED_MODULES {
+            assert!(by_name[module].symbols.contains(&symbol), "{module}");
+        }
         // The Qwen4 MoE front producer adds the
         // `mq_rotate_x_i4` source's F16-output twin.
         const MOE_FRONT_ADDED_MODULES: [&str; 1] = ["mq_rotate_x_i4_f16out"];
@@ -13234,6 +13265,7 @@ mod tests {
                 + HC_CAPTURE_ADDED_MODULES.len()
                 + HC_ROW_FOLD_ADDED_MODULES.len()
                 + HC_35B_SHAPE_ADDED_MODULES.len()
+                + QWEN4_A8_ADDED_MODULES.len()
                 + MOE_FRONT_ADDED_MODULES.len()
                 + MQ4RS_DECODE_ADDED_MODULES.len()
                 + NINEPATH_BF16RT_ADDED_MODULES.len()
