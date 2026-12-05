@@ -1,0 +1,3 @@
+### Qwen4 35B long-prompt QSA: set-emit rank stage (lab)
+
+- **Added: `qsa_long_setemit` (gfx1201, lab-only, not routed).** One kernel per row group replaces the exact filter trio as the rank stage of a long-prompt QSA prefill: it radix-selects the chosen-th block key per row (ties to the lower block id) and writes the row as the exact set of winning blocks plus the unscored tail in ascending physical token id, `-1` padded to the row capacity. The persistent final row is still selected once more by the existing one-row mirrored call, as the dense route does, so persisted state and the mirror stay byte-identical. Standalone forced launch `qsa_long_set_select_lab`; the per-row set equals the incumbent's on real 18K and 128K captures.

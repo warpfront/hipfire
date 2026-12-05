@@ -1734,6 +1734,12 @@ pub fn entries(arch: &str, extra_flags: &str) -> Result<Vec<KernelEntry>, Regist
                 "qsa_dense_fa_gate_mul_gfx1201"
             ]
         );
+        // Qwen4-35B long-prompt QSA set-emit rank stage (qsa_long_setemit.rs).
+        add!(
+            "qsa_long_setemit_gfx1201",
+            crate::qsa_long_setemit::QSA_LONG_SETEMIT_GFX1201_SRC,
+            ["qsa_long_set_emit_gfx1201"]
+        );
         add!(
             "dflash_gdn_replay_pre_ml",
             crate::dflash_gdn_replay::DFLASH_GDN_REPLAY_PRE_ML_SRC,
@@ -12545,6 +12551,20 @@ mod tests {
                 "{module} must not be a P0 module"
             );
         }
+        // The Qwen4 35B long-prompt QSA set-emit rank stage (gfx1201).
+        const QSA_LONG_SETEMIT_ADDED_MODULES: [&str; 1] = ["qsa_long_setemit_gfx1201"];
+        for module in QSA_LONG_SETEMIT_ADDED_MODULES {
+            assert!(
+                by_name.contains_key(module),
+                "missing QSA long set-emit module {module}"
+            );
+            assert!(
+                !expected
+                    .lines()
+                    .any(|l| l.split('\t').next() == Some(module)),
+                "{module} must not be a P0 module"
+            );
+        }
         for module in MQ4RS_DECODE_ADDED_MODULES {
             assert!(
                 by_name.contains_key(module),
@@ -13248,6 +13268,7 @@ mod tests {
                 + MQ4RS_DECODE_ADDED_MODULES.len()
                 + NINEPATH_BF16RT_ADDED_MODULES.len()
                 + QSA_DENSE_FA_ADDED_MODULES.len()
+                + QSA_LONG_SETEMIT_ADDED_MODULES.len()
                 + HD64_FLASH_TILE_ADDED_MODULES.len()
                 + FP8_SPLIT_LSE_ADDED_MODULES.len()
                 + SHARED_LAUNCHER_ADDED_MODULES.len()

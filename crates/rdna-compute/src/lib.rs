@@ -157,6 +157,7 @@ pub mod profile_rocprof;
 pub mod profiler;
 pub mod qsa_dense_fa;
 pub mod qsa_long_select;
+pub mod qsa_long_setemit;
 pub mod qsa_mrope;
 pub mod qsa_pooled_mirror;
 pub mod qsa_sp_select;
