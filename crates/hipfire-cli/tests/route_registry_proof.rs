@@ -81,8 +81,16 @@ fn legacy_retained_redline_default(
     {
         return false;
     }
-    if model_arch.eq_ignore_ascii_case("qwen4") && matches!(gpu_arch, "gfx1100" | "gfx1151") {
+    if model_arch.eq_ignore_ascii_case("qwen4") && gpu_arch == "gfx1100" {
         return false;
+    }
+    if model_arch.eq_ignore_ascii_case("qwen4")
+        && gpu_arch.eq_ignore_ascii_case("gfx1151")
+        && pp == 1
+        && tp == 1
+        && !has_drafter
+    {
+        return true;
     }
     // (gfx1100 Qwen3.5-dense `.mq3-xt` rule: see the doc comment.)
     if matches!(gpu_arch, "gfx1100" | "gfx1151" | "gfx1201") && pp == 1 && tp == 1 && ext("mq4r") {

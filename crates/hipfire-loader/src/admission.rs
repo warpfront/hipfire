@@ -4703,10 +4703,10 @@ mod tests {
         };
         assert_eq!(routed(None, "gfx1201", sku), Ok(false));
         assert!(routed(Some(true), "gfx1201", sku).is_err());
-        // gfx1100/gfx1151 never retain Qwen4 (HIPF-254): the head stays on.
-        for gpu_arch in ["gfx1100", "gfx1151"] {
-            assert_eq!(routed(None, gpu_arch, sku), Ok(true));
-        }
+        // gfx1100 never retains Qwen4 (HIPF-254): the head stays on. gfx1151
+        // retains the MQ4R SKU like gfx1201.
+        assert_eq!(routed(None, "gfx1100", sku), Ok(true));
+        assert_eq!(routed(None, "gfx1151", sku), Ok(false));
         // Off the retained-default GPUs the SKU does not claim the load.
         assert_eq!(routed(None, "gfx1030", sku), Ok(true));
         // The file name never claims it: a `.mq4r` name with no SKU is not the

@@ -1812,8 +1812,9 @@ mod tests {
     fn mq4r_default_arches_run_the_gate() {
         assert!(route("gfx1201", "/m/flash-next.mq4r", false).default_route());
         assert!(route("gfx1201", "/m/FLASH-NEXT.MQ4R", false).default_route());
-        // HIPF-254: Qwen4 is carved out of the MQ4R default on gfx1100/gfx1151.
-        for gpu_arch in ["gfx1100", "gfx1151"] {
+        // HIPF-254: Qwen4 is carved out of the MQ4R default on gfx1100.
+        assert!(route("gfx1151", "/m/flash-next.mq4r", false).default_route());
+        for gpu_arch in ["gfx1100"] {
             assert!(
                 !route(gpu_arch, "/m/flash-next.mq4r", false).default_route(),
                 "{gpu_arch}"
