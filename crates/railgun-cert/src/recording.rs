@@ -1646,17 +1646,20 @@ pub const DECISIONS: &[Decision] = &[
     Decision {
         id: "qwen4-moe-wmma-chain-eager-only",
         predicates: &[IsRecording, CaptureMode],
-        condition: "the 35B grouped k8 prefill F16 WMMA SwiGLU-epilogue chain on exact gfx1151 is taken only eagerly: hipfire-dispatch moe_program.rs wmma_chain_admits excludes the call shape's redline_recording, and rdna-compute moe.rs Gpu::qwen4_moe_wmma_chain_35b_applies requires `!replay.is_recording()` and `!graphs.capture_mode`",
+        condition: "the 35B grouped k8 prefill F16 WMMA SwiGLU-epilogue chain on exact gfx1151 and exact gfx1100 is taken only eagerly: hipfire-dispatch moe_program.rs wmma_chain_admits excludes the call shape's redline_recording, and rdna-compute moe.rs Gpu::qwen4_moe_wmma_chain_35b_applies requires `!replay.is_recording()` and `!graphs.capture_mode`",
         effect: KernelSelection,
-        switches: "eager: gemm_mq4g256v2_moe_grouped_wmma_k2_silu_bf16out_x4 + moe_unscatter_rotate128_f16 + gemm_mq4g128v2_moe_grouped_wmma_gfx1151_x8_bf16out + moe_down_combine_grouped_bf16in_pm_gfx1151; recorded/captured: the F32 grouped-row chain",
+        switches: "eager: gfx1151 gemm_mq4g256v2_moe_grouped_wmma_k2_silu_bf16out_x4 (gfx1100 the per-wave gemm_mq4g256v2_moe_grouped_wmma_k2_silu_bf16out) + moe_unscatter_rotate128_f16 + gemm_mq4g128v2_moe_grouped_wmma_gfx1151_x8_bf16out (gfx1100 gemm_mq4g128v2_moe_grouped_wmma_gfx1151_bf16out) + moe_down_combine_grouped_bf16in_pm_gfx1151 (gfx1100 moe_down_combine_grouped_bf16in_pm_gfx1100); recorded/captured: the F32 grouped-row chain",
         kernels: &[
             "gemm_mq4g256v2_moe_grouped_wmma_k2_silu_bf16out_x4",
             "moe_unscatter_rotate128_f16",
             "gemm_mq4g128v2_moe_grouped_wmma_gfx1151_x8_bf16out",
             "moe_down_combine_grouped_bf16in_pm_gfx1151",
+            "gemm_mq4g256v2_moe_grouped_wmma_k2_silu_bf16out",
+            "gemm_mq4g128v2_moe_grouped_wmma_gfx1151_bf16out",
+            "moe_down_combine_grouped_bf16in_pm_gfx1100",
         ],
         verdict: NotEquivalent,
-        evidence: "the chain rounds gate/up, the SwiGLU rows and the down rows to BF16 where the F32 chain keeps F32 until the combine, so its output differs from the F32 chain's (BF16-reference KLD gated); gfx1151 prefill chunks of at least 512 tokens only, which is never Redline-recorded or graph-captured, so no recorded program reaches the chain; the excluded branch is the unchanged F32 chain",
+        evidence: "the chain rounds gate/up, the SwiGLU rows and the down rows to BF16 where the F32 chain keeps F32 until the combine, so its output differs from the F32 chain's (BF16-reference KLD gated); gfx1151 and gfx1100 prefill chunks of at least 512 tokens only, which is never Redline-recorded or graph-captured, so no recorded program reaches the chain; the excluded branch is the unchanged F32 chain",
         reaches: &[],
     },
     Decision {
