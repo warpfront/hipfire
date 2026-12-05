@@ -1289,7 +1289,7 @@ impl Engine {
                     "duplicate live embed id={request_id} attempt_id=0"
                 )));
             }
-            map.insert(key.clone(), tx.clone());
+            map.insert(key.clone(), tx);
         }
         let cleanup = |inner: &EngineInner| {
             inner.dispatch.pending.lock().unwrap().remove(&key);
@@ -3775,6 +3775,39 @@ done
         assert!(matches!(err, ClientError::Closed { .. }), "{err}");
         assert_eq!(engine.active_attempt_id(), None);
         let _ = fs::remove_dir_all(root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn embed_returns_closed_on_stdout_eof() {
+        let root = env::temp_dir().join(format!("hipfire-client-embed-eof-{}", std::process::id()));
+        let daemon = write_fake_daemon(
+            &root,
+            r#"#!/bin/sh
+while IFS= read -r line; do
+  case "$line" in
+    *'"embed"'*) exec 1>&- ;;
+  esac
+done
+"#,
+        );
+        let engine = spawn_fake_engine(&daemon);
+        let worker_engine = engine.clone();
+        let (tx, rx) = mpsc::channel();
+        thread::spawn(move || {
+            let result =
+                worker_engine.embed(&serde_json::json!({"type": "embed", "id": "req-eof"}));
+            let _ = tx.send(result);
+        });
+
+        let result = rx.recv_timeout(Duration::from_secs(5));
+        engine.terminate();
+        let _ = fs::remove_dir_all(root);
+
+        let err = result
+            .expect("embed did not return after stdout EOF")
+            .unwrap_err();
+        assert!(matches!(err, ClientError::Closed { .. }), "{err}");
     }
 
     /// Deterministic regression for the serve respawn flake: a waiter that
