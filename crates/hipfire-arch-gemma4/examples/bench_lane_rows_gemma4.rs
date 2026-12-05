@@ -3,19 +3,27 @@
 // hipfire — see LICENSE and NOTICE in the project root.
 
 //! Step time of the Gemma 4 engine-lane forward (`forward_lane_rows`) at 2..=N
-//! rows vs the one-row decode (eager and captured graph), for HIPF-545.
+//! rows vs the one-row decode (eager and captured graph), for HIPF-545; with
+//! `--drafter`, the parts of one singleton EAGLE window (HIPF-700): `--draft`
+//! draft steps, the `--draft + 1`-row verify, and the Q8 lm_head alone.
 //!
 //! Usage: bench_lane_rows_gemma4 --model M.mq4 [--rows 2,3,4] [--pos 800] [--iters 20]
+//!        [--drafter D.hfq] [--draft 3]
 //! Lane `r` decodes at `pos + 37 * r`; the KV rows are whatever the arena holds
 //! (zeros), which does not change the work.
 
 use hipfire_arch_gemma4::config::Gemma4Config;
+use hipfire_arch_gemma4::drafter::{
+    draft_step, Gemma4DrafterConfig, Gemma4DrafterScratch, Gemma4DrafterWeights,
+};
 use hipfire_arch_gemma4::forward::{
     decode_step_device, decode_step_with_graph_device, forward_lane_rows, LaneRows,
 };
+use hipfire_arch_gemma4::forward_batch;
 use hipfire_arch_gemma4::gemma4::{Gemma4State, Gemma4Weights};
 use hipfire_runtime::hfq::HfqFile;
 use hipfire_runtime::llama::KvCache;
+use rdna_compute::DType;
 use std::time::Instant;
 
 fn main() {
@@ -97,7 +105,9 @@ fn main() {
                     kv_full: &full,
                     positions: &positions,
                     active_mask: (1u64 << n) - 1,
+                    row_lanes: None,
                 },
+                None,
                 Some(&mut top1),
                 None,
             )
@@ -108,5 +118,82 @@ fn main() {
             ms / n as f64,
             graph * n as f64
         );
+    }
+    // Shared verify of `rows / (draft + 1)` lanes' blocks: `draft + 1` rows
+    // per lane at consecutive positions, post-norm rows and argmax out.
+    let block = arg("--draft").map_or(3, |s| s.parse::<usize>().unwrap()) + 1;
+    let verify_rows = gpu
+        .zeros(&[lanes * cfg.dim], DType::F32)
+        .expect("verify hidden");
+    for &n in rows.iter().filter(|&&n| n % block == 0) {
+        let row_lanes: Vec<usize> = (0..n).map(|r| r / block).collect();
+        let positions: Vec<usize> = (0..n).map(|r| pos + 37 * (r / block) + r % block).collect();
+        let tokens: Vec<u32> = (0..n as u32).map(|r| token + r).collect();
+        let mut picks = Vec::new();
+        let ms = time(&mut gpu, &mut |gpu| {
+            forward_lane_rows(
+                &cfg,
+                &weights,
+                &mut state,
+                gpu,
+                &tokens,
+                &LaneRows {
+                    kv_sliding: &sliding,
+                    kv_full: &full,
+                    positions: &positions,
+                    active_mask: u64::MAX >> (64 - n),
+                    row_lanes: Some(&row_lanes),
+                },
+                Some(&verify_rows),
+                Some(&mut picks),
+                None,
+            )
+            .unwrap();
+        });
+        println!(
+            "shared verify {} lanes x {block} rows: {ms:.2} ms",
+            n / block
+        );
+    }
+
+    // The singleton EAGLE window's parts (`Gemma4Drafter::mtp_step`).
+    println!("lm_head dtype {:?}", weights.lm_head.gpu_dtype);
+    let Some(path) = arg("--drafter") else {
+        return;
+    };
+    let draft: usize = arg("--draft").map_or(3, |s| s.parse().unwrap());
+    let dhfq = HfqFile::open(std::path::Path::new(&path)).expect("open drafter");
+    let dcfg = Gemma4DrafterConfig::from_hfq(&dhfq).expect("drafter config");
+    let dw = Gemma4DrafterWeights::load(&dhfq, &dcfg, &mut gpu).expect("drafter weights");
+    let mut ds = Gemma4DrafterScratch::new(&mut gpu, &dcfg, &dw).expect("drafter scratch");
+    let dim = cfg.dim;
+    let hidden = gpu.zeros(&[dim], DType::F32).unwrap();
+    let drafts = time(&mut gpu, &mut |gpu| {
+        ds.begin_round(gpu, &hidden, pos, false).unwrap();
+        let mut prev = token;
+        for _ in 0..draft {
+            prev = draft_step(gpu, &dw, &dcfg, &mut ds, &weights, &state, &cfg, prev, pos).unwrap();
+        }
+    });
+    let block: Vec<u32> = (0..=draft as u32).map(|r| token + r).collect();
+    let verify = time(&mut gpu, &mut |gpu| {
+        forward_batch(&cfg, &weights, &mut state, gpu, &block, pos).unwrap();
+    });
+    println!(
+        "singleton window: {draft} draft steps {drafts:.2} ms, {}-row verify {verify:.2} ms",
+        block.len()
+    );
+    if weights.lm_head.gpu_dtype != DType::Q8_0 {
+        return;
+    }
+    let (m, k) = (weights.lm_head.m, weights.lm_head.k);
+    for &b in &[1usize, 4, 8, 12, 16] {
+        let x = gpu.zeros(&[b * k], DType::F32).unwrap();
+        let y = gpu.zeros(&[b * m], DType::F32).unwrap();
+        let ms = time(&mut gpu, &mut |gpu| {
+            gpu.gemm_q8_0_batched_f32_chunked(&weights.lm_head.buf, &x, &y, m, k, b)
+                .unwrap();
+        });
+        println!("batched Q8 lm_head {b} rows: {ms:.2} ms");
     }
 }

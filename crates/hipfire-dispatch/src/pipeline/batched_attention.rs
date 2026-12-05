@@ -340,6 +340,7 @@ fn run_independent_q8_attention(
             batch_size,
             lane_capacity,
             active_mask,
+            None,
         )?;
         gpu.kv_cache_write_q8_0_independent_masked(
             &kv_cache.v_gpu[layer_idx],
@@ -350,6 +351,7 @@ fn run_independent_q8_attention(
             batch_size,
             lane_capacity,
             active_mask,
+            None,
         )?;
     }
     // Attention is scratch-only; keep unmasked but fixed-slot positions already range-checked
