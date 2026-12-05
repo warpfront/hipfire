@@ -487,7 +487,12 @@ impl Probe {
             .chunks_exact(4)
             .map(|b| i32::from_le_bytes([b[0], b[1], b[2], b[3]]))
             .collect();
-        let row = |r: usize| all[r * cap..(r + 1) * cap].iter().copied().filter(|&t| t >= 0);
+        let row = |r: usize| {
+            all[r * cap..(r + 1) * cap]
+                .iter()
+                .copied()
+                .filter(|&t| t >= 0)
+        };
         let mut stamp = vec![0u32; start + rows + 1];
         let mut tag = 0u32;
         // per bucket: [pairs, union, len_a+len_b, inter, full_pairs, full_union, full_len]
@@ -593,8 +598,10 @@ impl Probe {
                 op.compress,
                 op.budget / op.compress,
             );
-            self.rows.push(json!({"kind":"selection_stats","slot":slot,"P":op.state.position,
-                "R":op.rows,"ctx":self.ctx,"stats":stats}));
+            self.rows.push(
+                json!({"kind":"selection_stats","slot":slot,"P":op.state.position,
+                "R":op.rows,"ctx":self.ctx,"stats":stats}),
+            );
         }
         self.trace_position(slot, op);
         if !self.admits(slot, op) {
@@ -624,10 +631,7 @@ impl Probe {
         let qbytes = evidence::f32_bytes(&q);
         let obytes = evidence::f32_bytes(&output);
         let original_bytes = original.clone().unwrap_or_default();
-        let dir = root.join(format!(
-            "p{}-l{slot}-P{start}-R{rows}",
-            self.ctx
-        ));
+        let dir = root.join(format!("p{}-l{slot}-P{start}-R{rows}", self.ctx));
         std::fs::create_dir_all(&dir).map_err(err)?;
         let mut files = serde_json::Map::new();
         for (name, bytes) in [
@@ -687,8 +691,10 @@ impl Probe {
             serde_json::to_vec_pretty(&manifest).map_err(err)?,
         )
         .map_err(err)?;
-        self.rows.push(json!({"kind":"long_fixture","slot":slot,"P":start,"R":rows,"ctx":self.ctx,
-            "dir":dir.display().to_string()}));
+        self.rows.push(
+            json!({"kind":"long_fixture","slot":slot,"P":start,"R":rows,"ctx":self.ctx,
+            "dir":dir.display().to_string()}),
+        );
         Ok(())
     }
 
@@ -1402,7 +1408,9 @@ fn main() -> Result<()> {
     let dump_enabled = dump_dir.is_some();
     let capture_filtered = dump_layers.is_some() || last_full_decode;
     let long_fixture = env_flag("QSA_LONG_FIXTURE")?;
-    if long_fixture && (dump_dir.is_none() || dump_positions.is_none() || selector_only || last_full_decode) {
+    if long_fixture
+        && (dump_dir.is_none() || dump_positions.is_none() || selector_only || last_full_decode)
+    {
         return Err("QSA_LONG_FIXTURE needs QSA_DUMP_DIR and QSA_DUMP_POSITIONS and excludes QSA_DUMP_SELECTOR_ONLY / QSA_DUMP_LAST_FULL_DECODE".into());
     }
     // Room for the 24 greedy tokens after the largest context, within the

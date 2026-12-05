@@ -225,7 +225,8 @@ fn par_rows<T: Send>(n: usize, f: impl Fn(usize) -> T + Sync) -> Vec<T> {
         .map(|t| t.get())
         .unwrap_or(4)
         .min(32);
-    let out: Vec<std::sync::Mutex<Option<T>>> = (0..n).map(|_| std::sync::Mutex::new(None)).collect();
+    let out: Vec<std::sync::Mutex<Option<T>>> =
+        (0..n).map(|_| std::sync::Mutex::new(None)).collect();
     let next = std::sync::atomic::AtomicUsize::new(0);
     std::thread::scope(|s| {
         for _ in 0..threads {
@@ -244,7 +245,9 @@ fn par_rows<T: Send>(n: usize, f: impl Fn(usize) -> T + Sync) -> Vec<T> {
 }
 
 fn poisoned(gpu: &mut Gpu, len: usize) -> GpuTensor {
-    let t = gpu.alloc_tensor(&[len], DType::Raw).expect("alloc poisoned");
+    let t = gpu
+        .alloc_tensor(&[len], DType::Raw)
+        .expect("alloc poisoned");
     poison(gpu, &t);
     t
 }
@@ -308,14 +311,19 @@ fn fail<T>(name: &'static str, detail: String) -> Result<T, Fail> {
 /// A planted mutation must fail `want`; any other outcome (pass or a different name) is an error of the harness.
 fn must_fail(mutation: &str, want: &str, got: Check) {
     match got {
-        Ok(()) => panic!("negative control `{mutation}`: expected `{want}`, the checker PASSED the mutant"),
+        Ok(()) => panic!(
+            "negative control `{mutation}`: expected `{want}`, the checker PASSED the mutant"
+        ),
         Err(f) => {
             assert_eq!(
                 f.name, want,
                 "negative control `{mutation}`: failed `{}` ({}) instead of `{want}`",
                 f.name, f.detail
             );
-            println!("negative control {mutation:<44} -> {} ({})", f.name, f.detail);
+            println!(
+                "negative control {mutation:<44} -> {} ({})",
+                f.name, f.detail
+            );
         }
     }
 }
@@ -349,7 +357,11 @@ fn keys_bf16(kind: Keys, blocks: usize) -> Vec<u16> {
             Keys::Dense => {
                 let neg = h % 10 == 0;
                 for v in row {
-                    *v = if neg { -(rng.unit() + 0.01) } else { rng.unit() - 0.25 };
+                    *v = if neg {
+                        -(rng.unit() + 0.01)
+                    } else {
+                        rng.unit() - 0.25
+                    };
                 }
             }
             Keys::Ties => match h % 10 {
@@ -378,7 +390,9 @@ fn keys_bf16(kind: Keys, blocks: usize) -> Vec<u16> {
                     row.iter_mut().for_each(|v| *v = rng.unit() - 0.25);
                 }
             }
-            Keys::Subnormal => row.iter_mut().for_each(|v| *v = (rng.unit() - 0.25) * 1.0e-19),
+            Keys::Subnormal => row
+                .iter_mut()
+                .for_each(|v| *v = (rng.unit() - 0.25) * 1.0e-19),
             Keys::Cutoff(highs) => {
                 // blocks [blocks-highs-8, blocks-8) distinct high; everything else one constant.
                 let hi = blocks.saturating_sub(8);
@@ -454,7 +468,9 @@ fn cpu_scores(s: &Sel, rows: &[usize]) -> Vec<Vec<f32>> {
     par_rows(rows.len(), |i| {
         let r = rows[i];
         let q = &s.query[r * QSTRIDE..r * QSTRIDE + QWIDTH];
-        (0..s.blocks_of(r)).map(|b| cpu_score(q, &s.pooled, b)).collect()
+        (0..s.blocks_of(r))
+            .map(|b| cpu_score(q, &s.pooled, b))
+            .collect()
     })
 }
 
@@ -466,10 +482,16 @@ fn rank_key(score: f32, block: usize) -> u64 {
 
 /// Winners of one row, in rank order (first `min(K, b)` by descending score, ascending block).
 fn cpu_winners(scores: &[f32]) -> Vec<usize> {
-    let mut keys: Vec<u64> = scores.iter().enumerate().map(|(b, &s)| rank_key(s, b)).collect();
+    let mut keys: Vec<u64> = scores
+        .iter()
+        .enumerate()
+        .map(|(b, &s)| rank_key(s, b))
+        .collect();
     keys.sort_unstable_by(|a, b| b.cmp(a));
     keys.truncate(K.min(scores.len()));
-    keys.iter().map(|k| (0xffff_ffffu64 - (k & 0xffff_ffff)) as usize).collect()
+    keys.iter()
+        .map(|k| (0xffff_ffffu64 - (k & 0xffff_ffff)) as usize)
+        .collect()
 }
 
 /// `[CAP]` ids: winners' tokens in rank order, the unscored tail `C*b .. v`, then -1.
@@ -518,7 +540,10 @@ fn row_len(visible: usize) -> usize {
 /// Candidate `[R, CAP]` bytes against the independent CPU expansion of `scores` (live per-row blocks).
 fn check_selection(s: &Sel, rows: &[usize], scores: &[Vec<f32>], cand: &[u8]) -> Check {
     if cand.len() < s.r * CAP * 4 {
-        return fail("sel.extent", format!("{} bytes < {}", cand.len(), s.r * CAP * 4));
+        return fail(
+            "sel.extent",
+            format!("{} bytes < {}", cand.len(), s.r * CAP * 4),
+        );
     }
     let got = bytes_i32(&cand[..s.r * CAP * 4]);
     let mut bad: Vec<(usize, &'static str, usize)> = Vec::new();
@@ -574,7 +599,10 @@ fn check_selection(s: &Sel, rows: &[usize], scores: &[Vec<f32>], cand: &[u8]) ->
 
 fn check_mirror(cand_mirror: &[u8], cand_sel: &[u8], s: &Sel) -> Check {
     if cand_mirror.len() < CAP * 4 + CANARY {
-        return fail("mirror.extent", "mirror allocation shorter than C*4 + canary".into());
+        return fail(
+            "mirror.extent",
+            "mirror allocation shorter than C*4 + canary".into(),
+        );
     }
     let last = &cand_sel[(s.r - 1) * CAP * 4..s.r * CAP * 4];
     if cand_mirror[..CAP * 4] != *last {
@@ -594,7 +622,10 @@ fn check_mirror(cand_mirror: &[u8], cand_sel: &[u8], s: &Sel) -> Check {
 
 fn check_guard(cand: &[u8], from: usize) -> Check {
     if cand[from..].iter().any(|&b| b != POISON) {
-        return fail("sel.guard", format!("bytes past R*C*4 (from {from}) changed"));
+        return fail(
+            "sel.guard",
+            format!("bytes past R*C*4 (from {from}) changed"),
+        );
     }
     Ok(())
 }
@@ -661,28 +692,34 @@ fn run_select(gpu: &mut Gpu, sg: &SelGpu, s: &Sel, route: Route) -> SelOut {
     let mirror = poisoned(gpu, CAP * 4 + CANARY);
     let p = sg.params(s, &selected);
     let persisted = match route {
-        Route::Fused => indexed_attention_select_batch_pm_arm(gpu, &p, Some(&mirror), QsaSelectPmArm::Hipcc)
-            .expect("fused select"),
-        Route::SplitFilter => indexed_attention_select_batch_bf16_split_arm(
-            gpu,
-            &p,
-            Some(&mirror),
-            QsaBf16SplitArm::Filter(QsaFilterKnobs::default()),
-            false,
-            false,
-        )
-        .expect("split filter select")
-        .0,
-        Route::SplitSelect => indexed_attention_select_batch_bf16_split_arm(
-            gpu,
-            &p,
-            Some(&mirror),
-            QsaBf16SplitArm::Select,
-            false,
-            false,
-        )
-        .expect("split select")
-        .0,
+        Route::Fused => {
+            indexed_attention_select_batch_pm_arm(gpu, &p, Some(&mirror), QsaSelectPmArm::Hipcc)
+                .expect("fused select")
+        }
+        Route::SplitFilter => {
+            indexed_attention_select_batch_bf16_split_arm(
+                gpu,
+                &p,
+                Some(&mirror),
+                QsaBf16SplitArm::Filter(QsaFilterKnobs::default()),
+                false,
+                false,
+            )
+            .expect("split filter select")
+            .0
+        }
+        Route::SplitSelect => {
+            indexed_attention_select_batch_bf16_split_arm(
+                gpu,
+                &p,
+                Some(&mirror),
+                QsaBf16SplitArm::Select,
+                false,
+                false,
+            )
+            .expect("split select")
+            .0
+        }
         Route::Public => {
             indexed_attention_select_batch_mirrored(gpu, &p, &mirror).expect("public select")
         }
@@ -843,7 +880,12 @@ fn random_layer(end: usize, rows: usize, seed: u64) -> Layer {
         let v = (rng.unit() * 2.0 - 1.0) * 2.0;
         *x = if (i / HD) % 2 == 1 { v * 1.5 } else { v };
     }
-    Layer { end, keys, values, qgate }
+    Layer {
+        end,
+        keys,
+        values,
+        qgate,
+    }
 }
 
 /// Decode / address mutations of the reference (the planted attention-input mutants).
@@ -864,21 +906,44 @@ enum DecodeMut {
 
 fn decode_row(row: &[u8], other: &[u8], kvh: usize, m: DecodeMut, out: &mut [f32]) {
     let (codes, scales) = row.split_at(KVH * HD);
-    let scale_bytes = if m == DecodeMut::SwapScales { &other[KVH * HD..] } else { scales };
-    let h = if m == DecodeMut::HeadSwap { 1 - kvh } else { kvh };
-    let scale = f16_f32(u16::from_le_bytes([scale_bytes[2 * kvh], scale_bytes[2 * kvh + 1]]));
+    let scale_bytes = if m == DecodeMut::SwapScales {
+        &other[KVH * HD..]
+    } else {
+        scales
+    };
+    let h = if m == DecodeMut::HeadSwap {
+        1 - kvh
+    } else {
+        kvh
+    };
+    let scale = f16_f32(u16::from_le_bytes([
+        scale_bytes[2 * kvh],
+        scale_bytes[2 * kvh + 1],
+    ]));
     for d in 0..HD {
         let dd = if m == DecodeMut::HalfSwap { d ^ 8 } else { d };
         let code = codes[h * HD + dd];
-        let v = if m == DecodeMut::Fnuz { e4m3_fnuz(code) } else { e4m3(code) };
+        let v = if m == DecodeMut::Fnuz {
+            e4m3_fnuz(code)
+        } else {
+            e4m3(code)
+        };
         out[d] = v * scale;
     }
 }
 
 /// f64 attention of one row for all 16 heads over `ids` (the row's ordered selection, valid ids only).
 fn cpu_attention_row(l: &Layer, row: usize, ids: &[i32], v: usize, m: DecodeMut) -> Vec<f64> {
-    let stride = if m == DecodeMut::Stride512 { 512 } else { KV_ROW };
-    let toks: Vec<usize> = ids.iter().filter(|&&t| t >= 0 && (t as usize) < v).map(|&t| t as usize).collect();
+    let stride = if m == DecodeMut::Stride512 {
+        512
+    } else {
+        KV_ROW
+    };
+    let toks: Vec<usize> = ids
+        .iter()
+        .filter(|&&t| t >= 0 && (t as usize) < v)
+        .map(|&t| t as usize)
+        .collect();
     let group = AH / KVH;
     let mut kd = vec![0f32; HD];
     let mut out = vec![0f64; AH * HD];
@@ -891,8 +956,16 @@ fn cpu_attention_row(l: &Layer, row: usize, ids: &[i32], v: usize, m: DecodeMut)
         for (i, &t) in toks.iter().enumerate() {
             let kr = &l.keys[t * stride..t * stride + KV_ROW.min(l.keys.len() - t * stride)];
             let vr = &l.values[t * stride..t * stride + KV_ROW.min(l.values.len() - t * stride)];
-            let kr = if kr.len() < KV_ROW { &l.keys[t * KV_ROW..(t + 1) * KV_ROW] } else { kr };
-            let vr = if vr.len() < KV_ROW { &l.values[t * KV_ROW..(t + 1) * KV_ROW] } else { vr };
+            let kr = if kr.len() < KV_ROW {
+                &l.keys[t * KV_ROW..(t + 1) * KV_ROW]
+            } else {
+                kr
+            };
+            let vr = if vr.len() < KV_ROW {
+                &l.values[t * KV_ROW..(t + 1) * KV_ROW]
+            } else {
+                vr
+            };
             decode_row(kr, vr, kvh, m, &mut kd);
             kk[i * HD..(i + 1) * HD].copy_from_slice(&kd);
             decode_row(vr, kr, kvh, m, &mut kd);
@@ -904,14 +977,20 @@ fn cpu_attention_row(l: &Layer, row: usize, ids: &[i32], v: usize, m: DecodeMut)
     for h in 0..AH {
         let kvh = h / group;
         let q = &l.qgate[row * AH * 2 * HD + h * 2 * HD..row * AH * 2 * HD + h * 2 * HD + HD];
-        let gate = &l.qgate[row * AH * 2 * HD + h * 2 * HD + HD..row * AH * 2 * HD + (h + 1) * 2 * HD];
+        let gate =
+            &l.qgate[row * AH * 2 * HD + h * 2 * HD + HD..row * AH * 2 * HD + (h + 1) * 2 * HD];
         if toks.is_empty() {
             continue;
         }
         let mut sc = vec![0f64; toks.len()];
         for i in 0..toks.len() {
             let k = &kcache[kvh][i * HD..(i + 1) * HD];
-            sc[i] = q.iter().zip(k).map(|(a, b)| *a as f64 * *b as f64).sum::<f64>() / 16.0;
+            sc[i] = q
+                .iter()
+                .zip(k)
+                .map(|(a, b)| *a as f64 * *b as f64)
+                .sum::<f64>()
+                / 16.0;
         }
         let mx = sc.iter().cloned().fold(f64::NEG_INFINITY, f64::max);
         let mut den = 0f64;
@@ -945,10 +1024,20 @@ fn compare_attention(got: &[f32], refs: &[(usize, Vec<f64>)]) -> Result<AttnMetr
         let (mut e, mut r) = (0f64, 0f64);
         for (i, (&a, &w)) in g.iter().zip(want).enumerate() {
             if !a.is_finite() {
-                return fail("attn.nonfinite", format!("row {row} elem {i} (head {} dim {}) = {a}", i / HD, i % HD));
+                return fail(
+                    "attn.nonfinite",
+                    format!("row {row} elem {i} (head {} dim {}) = {a}", i / HD, i % HD),
+                );
             }
             if !w.is_finite() {
-                return fail("attn.nonfinite_ref", format!("row {row} elem {i} (head {} dim {}): reference = {w}", i / HD, i % HD));
+                return fail(
+                    "attn.nonfinite_ref",
+                    format!(
+                        "row {row} elem {i} (head {} dim {}): reference = {w}",
+                        i / HD,
+                        i % HD
+                    ),
+                );
             }
             let d = (a as f64 - w).abs();
             max_abs = max_abs.max(d);
@@ -971,13 +1060,22 @@ fn compare_attention(got: &[f32], refs: &[(usize, Vec<f64>)]) -> Result<AttnMetr
 fn check_attention(got: &[f32], refs: &[(usize, Vec<f64>)]) -> Result<AttnMetrics, Fail> {
     let m = compare_attention(got, refs)?;
     if m.max_abs > MAX_ABS_OVER_MAX_REF * m.max_ref.max(ABS_FLOOR) {
-        return fail("attn.max_abs", format!("{:.4e} > {} x {:.4e}", m.max_abs, MAX_ABS_OVER_MAX_REF, m.max_ref));
+        return fail(
+            "attn.max_abs",
+            format!(
+                "{:.4e} > {} x {:.4e}",
+                m.max_abs, MAX_ABS_OVER_MAX_REF, m.max_ref
+            ),
+        );
     }
     if m.rms_rel > RMS_OVER_REF_RMS {
         return fail("attn.rms", format!("{:.4} > {RMS_OVER_REF_RMS}", m.rms_rel));
     }
     if m.worst_row_rel > WORST_ROW_RMS_REL {
-        return fail("attn.worst_row", format!("{:.4} > {WORST_ROW_RMS_REL}", m.worst_row_rel));
+        return fail(
+            "attn.worst_row",
+            format!("{:.4} > {WORST_ROW_RMS_REL}", m.worst_row_rel),
+        );
     }
     Ok(m)
 }
@@ -1046,8 +1144,16 @@ enum Attn {
     Exact,
 }
 
-fn run_attention(gpu: &mut Gpu, ag: &AttnGpu, sel: &[u8], rows: usize, p: usize, which: Attn) -> Vec<f32> {
-    reserve_qsa_gathered_wmma_scratch(gpu, QsaKvFormat::Fp8, KVH, ag.full_capacity).expect("gather scratch");
+fn run_attention(
+    gpu: &mut Gpu,
+    ag: &AttnGpu,
+    sel: &[u8],
+    rows: usize,
+    p: usize,
+    which: Attn,
+) -> Vec<f32> {
+    reserve_qsa_gathered_wmma_scratch(gpu, QsaKvFormat::Fp8, KVH, ag.full_capacity)
+        .expect("gather scratch");
     let selected = upload_raw(gpu, sel);
     let out = gpu.zeros(&[rows * AH * HD], DType::F32).expect("out");
     let b = ag.batch(&selected, &out, rows, p);
@@ -1063,10 +1169,19 @@ fn run_attention(gpu: &mut Gpu, ag: &AttnGpu, sel: &[u8], rows: usize, p: usize,
     got
 }
 
-fn attention_refs(l: &Layer, p: usize, sel: &[i32], rows: &[usize], m: DecodeMut) -> Vec<(usize, Vec<f64>)> {
+fn attention_refs(
+    l: &Layer,
+    p: usize,
+    sel: &[i32],
+    rows: &[usize],
+    m: DecodeMut,
+) -> Vec<(usize, Vec<f64>)> {
     par_rows(rows.len(), |i| {
         let r = rows[i];
-        (r, cpu_attention_row(l, r, &sel[r * CAP..(r + 1) * CAP], p + r + 1, m))
+        (
+            r,
+            cpu_attention_row(l, r, &sel[r * CAP..(r + 1) * CAP], p + r + 1, m),
+        )
     })
 }
 
@@ -1087,10 +1202,16 @@ fn check_row_ids(row: &[i32], visible: usize, full_capacity: usize) -> Result<us
             return fail("visit.hole", format!("slot {slot} live after -1 fill"));
         }
         if t as usize >= visible {
-            return fail("visit.future", format!("slot {slot} id {t} >= visible {visible}"));
+            return fail(
+                "visit.future",
+                format!("slot {slot} id {t} >= visible {visible}"),
+            );
         }
         if t as usize >= full_capacity {
-            return fail("visit.invalid", format!("slot {slot} id {t} >= capacity {full_capacity}"));
+            return fail(
+                "visit.invalid",
+                format!("slot {slot} id {t} >= capacity {full_capacity}"),
+            );
         }
         if !seen.insert(t) {
             return fail("visit.duplicate", format!("slot {slot} id {t} repeated"));
@@ -1113,9 +1234,17 @@ struct PairStat {
 fn pair_stats(sel: &[i32], rows: usize) -> Vec<PairStat> {
     (0..rows.div_ceil(2))
         .map(|i| {
-            let a: Vec<i32> = sel[2 * i * CAP..(2 * i + 1) * CAP].iter().copied().filter(|&t| t >= 0).collect();
+            let a: Vec<i32> = sel[2 * i * CAP..(2 * i + 1) * CAP]
+                .iter()
+                .copied()
+                .filter(|&t| t >= 0)
+                .collect();
             let b: Vec<i32> = if 2 * i + 1 < rows {
-                sel[(2 * i + 1) * CAP..(2 * i + 2) * CAP].iter().copied().filter(|&t| t >= 0).collect()
+                sel[(2 * i + 1) * CAP..(2 * i + 2) * CAP]
+                    .iter()
+                    .copied()
+                    .filter(|&t| t >= 0)
+                    .collect()
             } else {
                 Vec::new()
             };
@@ -1136,8 +1265,16 @@ fn pair_stats(sel: &[i32], rows: usize) -> Vec<PairStat> {
                     }
                 }
             }
-            assert_eq!(inter_hash, inter_merge, "pair {i}: intersection enumerations disagree");
-            PairStat { len_a: a.len(), len_b: b.len(), union: a.len() + b.len() - inter_hash, inter: inter_hash }
+            assert_eq!(
+                inter_hash, inter_merge,
+                "pair {i}: intersection enumerations disagree"
+            );
+            PairStat {
+                len_a: a.len(),
+                len_b: b.len(),
+                union: a.len() + b.len() - inter_hash,
+                inter: inter_hash,
+            }
         })
         .collect()
 }
@@ -1171,7 +1308,10 @@ fn check_pair_visits(a: &[i32], b: &[i32], va: usize, mask_a_from_b: bool) -> Ch
         return fail("visit.mask", format!("A visit set differs from its own selection (first extra {extra:?}, A sees tokens < {va})"));
     }
     if let Some(&t) = got.iter().find(|&&t| t as usize >= va) {
-        return fail("visit.future", format!("A visits token {t} >= its visible end {va}"));
+        return fail(
+            "visit.future",
+            format!("A visits token {t} >= its visible end {va}"),
+        );
     }
     Ok(())
 }
@@ -1180,14 +1320,26 @@ fn check_pair_visits(a: &[i32], b: &[i32], va: usize, mask_a_from_b: bool) -> Ch
 /// token / head / dim.
 fn check_converter(k16: &[u8], vb16: &[u8], l: &Layer, tokens: usize, m: DecodeMut) -> Check {
     let width = KVH * HD;
-    let stride = if m == DecodeMut::Stride512 { 512 } else { KV_ROW };
+    let stride = if m == DecodeMut::Stride512 {
+        512
+    } else {
+        KV_ROW
+    };
     let mut kd = vec![0f32; HD];
     for t in 0..tokens {
         for h in 0..KVH {
             let kr = &l.keys[t * stride..t * stride + KV_ROW.min(l.keys.len() - t * stride)];
             let vr = &l.values[t * stride..t * stride + KV_ROW.min(l.values.len() - t * stride)];
-            let kr = if kr.len() < KV_ROW { &l.keys[t * KV_ROW..(t + 1) * KV_ROW] } else { kr };
-            let vr = if vr.len() < KV_ROW { &l.values[t * KV_ROW..(t + 1) * KV_ROW] } else { vr };
+            let kr = if kr.len() < KV_ROW {
+                &l.keys[t * KV_ROW..(t + 1) * KV_ROW]
+            } else {
+                kr
+            };
+            let vr = if vr.len() < KV_ROW {
+                &l.values[t * KV_ROW..(t + 1) * KV_ROW]
+            } else {
+                vr
+            };
             decode_row(kr, vr, h, m, &mut kd);
             for d in 0..HD {
                 let want = kd[d] as f64;
@@ -1195,7 +1347,10 @@ fn check_converter(k16: &[u8], vb16: &[u8], l: &Layer, tokens: usize, m: DecodeM
                 let got = f16_f32(u16::from_le_bytes([k16[off], k16[off + 1]])) as f64;
                 // CPU decode rounded to F16 as the converter does
                 if (got - want).abs() > want.abs() * 1.0e-3 + 1e-9 {
-                    return fail("decode.k16", format!("token {t} head {h} dim {d}: got {got:e} want {want:e}"));
+                    return fail(
+                        "decode.k16",
+                        format!("token {t} head {h} dim {d}: got {got:e} want {want:e}"),
+                    );
                 }
             }
             decode_row(vr, kr, h, m, &mut kd);
@@ -1204,7 +1359,10 @@ fn check_converter(k16: &[u8], vb16: &[u8], l: &Layer, tokens: usize, m: DecodeM
                 let off = (((t >> 2) * width + h * HD + d) * 4 + (t & 3)) * 2;
                 let got = f16_f32(u16::from_le_bytes([vb16[off], vb16[off + 1]])) as f64;
                 if (got - want).abs() > want.abs() * 1.0e-3 + 1e-9 {
-                    return fail("decode.vb16", format!("token {t} head {h} dim {d}: got {got:e} want {want:e}"));
+                    return fail(
+                        "decode.vb16",
+                        format!("token {t} head {h} dim {d}: got {got:e} want {want:e}"),
+                    );
                 }
             }
         }
@@ -1214,7 +1372,8 @@ fn check_converter(k16: &[u8], vb16: &[u8], l: &Layer, tokens: usize, m: DecodeM
 
 /// Run the hipcc converter twin on the layer and read back K F16 / V block-transposed bytes.
 fn gpu_converter(gpu: &mut Gpu, ag: &AttnGpu, tokens: usize) -> (Vec<u8>, Vec<u8>) {
-    gpu.ensure_kernel_public(GATHER_MODULE, GATHER_SRC, CONVERT).expect("converter twin");
+    gpu.ensure_kernel_public(GATHER_MODULE, GATHER_SRC, CONVERT)
+        .expect("converter twin");
     let width = KVH * HD;
     let k16 = poisoned(gpu, tokens * width * 2);
     let vbytes = tokens.div_ceil(4) * 4 * width * 2;
@@ -1227,8 +1386,14 @@ fn gpu_converter(gpu: &mut Gpu, ag: &AttnGpu, tokens: usize) -> (Vec<u8>, Vec<u8
     args.push_i32(tokens as i32);
     args.push_i32(KVH as i32);
     args.pad_to(16);
-    gpu.launch_kernel_blob(CONVERT, [tokens as u32, KVH as u32, 1], [256, 1, 1], 0, args.as_mut_slice())
-        .expect("converter launch");
+    gpu.launch_kernel_blob(
+        CONVERT,
+        [tokens as u32, KVH as u32, 1],
+        [256, 1, 1],
+        0,
+        args.as_mut_slice(),
+    )
+    .expect("converter launch");
     gpu.hip.device_synchronize().expect("sync");
     let out = (
         gpu.download_raw_bytes(&k16).unwrap(),
@@ -1246,9 +1411,9 @@ fn gpu_converter(gpu: &mut Gpu, ag: &AttnGpu, tokens: usize) -> (Vec<u8>, Vec<u8
 fn selector_cases() -> Vec<(Keys, usize, usize)> {
     vec![
         (Keys::Dense, 0, 37),
-        (Keys::Dense, 2000, 100),   // v crosses 2048..2052
+        (Keys::Dense, 2000, 100), // v crosses 2048..2052
         (Keys::Ties, 2040, 20),
-        (Keys::Dense, 8189, 16),    // odd start, 8193 boundary
+        (Keys::Dense, 8189, 16), // odd start, 8193 boundary
         (Keys::Ties, 8191, 9),
         (Keys::Const, 4096, 255),
         (Keys::Dense, 4097, 256),
@@ -1260,13 +1425,13 @@ fn selector_cases() -> Vec<(Keys, usize, usize)> {
         (Keys::Subnormal, 5001, 18),
         (Keys::Cutoff(3), 5003, 12),
         (Keys::Cutoff(1), 4103, 16),
-        (Keys::Dense, 1020, 513),   // all blocks chosen, permuted by score
-        (Keys::Ties, 4090, 1030),   // leaf list odd counts (>= 1024-block region)
-        (Keys::Dense, 16383, 17),   // v = 16384..16400: the 4096-block pooled boundary region
-        (Keys::Const, 4090, 30),    // all-way tie across the 1023/1024-block leaf boundary
-        (Keys::Ties, 8185, 20),     // v crosses 8192 / 8193 / 8196 (2048 and 2049 blocks)
-        (Keys::Ties, 32000, 800),   // 8200 blocks, > 256 rows: the public route is the split filter (8192-block crossover)
-        (Keys::Dense, 32767, 300),  // odd start, 8192 blocks, > 256 rows
+        (Keys::Dense, 1020, 513),  // all blocks chosen, permuted by score
+        (Keys::Ties, 4090, 1030),  // leaf list odd counts (>= 1024-block region)
+        (Keys::Dense, 16383, 17),  // v = 16384..16400: the 4096-block pooled boundary region
+        (Keys::Const, 4090, 30),   // all-way tie across the 1023/1024-block leaf boundary
+        (Keys::Ties, 8185, 20),    // v crosses 8192 / 8193 / 8196 (2048 and 2049 blocks)
+        (Keys::Ties, 32000, 800), // 8200 blocks, > 256 rows: the public route is the split filter (8192-block crossover)
+        (Keys::Dense, 32767, 300), // odd start, 8192 blocks, > 256 rows
     ]
 }
 
@@ -1279,7 +1444,8 @@ fn selector_scores_match_cpu_fma_and_inactive_cells_stay_poisoned() {
         let rows = sample_rows(s.r, 40);
         let cpu = cpu_scores(&s, &rows);
         let got = gpu_scores(&mut gpu, &sg, &s, None);
-        check_scores(&s, &rows, &got, &cpu).unwrap_or_else(|f| panic!("{kind:?} P={p} R={r}: {f:?}"));
+        check_scores(&s, &rows, &got, &cpu)
+            .unwrap_or_else(|f| panic!("{kind:?} P={p} R={r}: {f:?}"));
         sg.free(&mut gpu);
     }
 }
@@ -1287,7 +1453,8 @@ fn selector_scores_match_cpu_fma_and_inactive_cells_stay_poisoned() {
 #[test]
 fn selector_routes_agree_and_match_the_independent_cpu_ranking() {
     let mut gpu = gpu_for_gate();
-    reserve_qsa_bf16_split_scratch(&mut gpu, DType::BF16, 32832).expect("split scratch reservation");
+    reserve_qsa_bf16_split_scratch(&mut gpu, DType::BF16, 32832)
+        .expect("split scratch reservation");
     for (kind, p, r) in selector_cases() {
         let s = Sel::new(kind, p, r, (p * 31 + r) as u64);
         let sg = SelGpu::new(&mut gpu, &s);
@@ -1295,12 +1462,23 @@ fn selector_routes_agree_and_match_the_independent_cpu_ranking() {
         // positive control + unchanged-repeat digest BEFORE any comparison to a mutant
         let fused = run_select(&mut gpu, &sg, &s, Route::Fused);
         let fused2 = run_select(&mut gpu, &sg, &s, Route::Fused);
-        assert_eq!(digest(&fused.selected), digest(&fused2.selected), "{label}: repeat digest (fused)");
+        assert_eq!(
+            digest(&fused.selected),
+            digest(&fused2.selected),
+            "{label}: repeat digest (fused)"
+        );
         let split = run_select(&mut gpu, &sg, &s, Route::SplitFilter);
         let split_sel = run_select(&mut gpu, &sg, &s, Route::SplitSelect);
         let public = run_select(&mut gpu, &sg, &s, Route::Public);
-        for (name, o) in [("split filter", &split), ("split select", &split_sel), ("public", &public)] {
-            assert_eq!(fused.selected, o.selected, "{label}: {name} route differs from the fused incumbent (all R*C*4 bytes)");
+        for (name, o) in [
+            ("split filter", &split),
+            ("split select", &split_sel),
+            ("public", &public),
+        ] {
+            assert_eq!(
+                fused.selected, o.selected,
+                "{label}: {name} route differs from the fused incumbent (all R*C*4 bytes)"
+            );
             assert_eq!(fused.mirror, o.mirror, "{label}: {name} mirror differs");
         }
         // CPU ranking of the GPU's own scores (all rows)
@@ -1308,20 +1486,33 @@ fn selector_routes_agree_and_match_the_independent_cpu_ranking() {
         let stride = s.b + 3;
         let w = bytes_f32(&sc[..s.r * stride * 4]);
         let rows = all_rows(&s);
-        let scores: Vec<Vec<f32>> = rows.iter().map(|&r| w[r * stride..r * stride + s.blocks_of(r)].to_vec()).collect();
-        check_selection(&s, &rows, &scores, &fused.selected).unwrap_or_else(|f| panic!("{label}: {f:?}"));
+        let scores: Vec<Vec<f32>> = rows
+            .iter()
+            .map(|&r| w[r * stride..r * stride + s.blocks_of(r)].to_vec())
+            .collect();
+        check_selection(&s, &rows, &scores, &fused.selected)
+            .unwrap_or_else(|f| panic!("{label}: {f:?}"));
         check_guard(&fused.selected, s.r * CAP * 4).unwrap_or_else(|f| panic!("{label}: {f:?}"));
-        check_mirror(&fused.mirror, &fused.selected, &s).unwrap_or_else(|f| panic!("{label}: {f:?}"));
+        check_mirror(&fused.mirror, &fused.selected, &s)
+            .unwrap_or_else(|f| panic!("{label}: {f:?}"));
         for row in 0..s.r {
-            check_row_ids(&bytes_i32(&fused.selected)[row * CAP..(row + 1) * CAP], s.visible(row), usize::MAX)
-                .unwrap_or_else(|f| panic!("{label} row {row}: {f:?}"));
+            check_row_ids(
+                &bytes_i32(&fused.selected)[row * CAP..(row + 1) * CAP],
+                s.visible(row),
+                usize::MAX,
+            )
+            .unwrap_or_else(|f| panic!("{label} row {row}: {f:?}"));
         }
         // CPU scores agree with the GPU helper on the checked rows (the independent equation)
         let cr = sample_rows(s.r, 24);
         let cpu = cpu_scores(&s, &cr);
         for (i, &row) in cr.iter().enumerate() {
             for b in 0..s.blocks_of(row) {
-                assert_eq!(cpu[i][b].to_bits(), scores[row][b].to_bits(), "{label}: cpu vs gpu score row {row} block {b}");
+                assert_eq!(
+                    cpu[i][b].to_bits(),
+                    scores[row][b].to_bits(),
+                    "{label}: cpu vs gpu score row {row} block {b}"
+                );
             }
         }
         sg.free(&mut gpu);
@@ -1341,27 +1532,57 @@ fn attention_case(gpu: &mut Gpu, p: usize, r: usize, seed: u64) {
     let ag = AttnGpu::new(gpu, &layer);
     let rows = sample_rows(r, 24);
     let refs = attention_refs(&layer, p, &ids, &rows, DecodeMut::None);
-    let pm = run_attention(gpu, &ag, &sel.selected[..r * CAP * 4], r, p, Attn::GatheredPm);
-    let pm2 = run_attention(gpu, &ag, &sel.selected[..r * CAP * 4], r, p, Attn::GatheredPm);
-    assert_eq!(digest(&f32_bytes(&pm)), digest(&f32_bytes(&pm2)), "P={p} R={r}: gathered repeat digest");
-    let m = check_attention(&pm, &refs).unwrap_or_else(|f| panic!("P={p} R={r}: gathered PM vs f64: {f:?}"));
+    let pm = run_attention(
+        gpu,
+        &ag,
+        &sel.selected[..r * CAP * 4],
+        r,
+        p,
+        Attn::GatheredPm,
+    );
+    let pm2 = run_attention(
+        gpu,
+        &ag,
+        &sel.selected[..r * CAP * 4],
+        r,
+        p,
+        Attn::GatheredPm,
+    );
+    assert_eq!(
+        digest(&f32_bytes(&pm)),
+        digest(&f32_bytes(&pm2)),
+        "P={p} R={r}: gathered repeat digest"
+    );
+    let m = check_attention(&pm, &refs)
+        .unwrap_or_else(|f| panic!("P={p} R={r}: gathered PM vs f64: {f:?}"));
     println!(
         "attention P={p} R={r}: gathered-PM vs f64 max_abs {:.3e} (max|ref| {:.3e}) rms_rel {:.4} worst_row {:.4}",
         m.max_abs, m.max_ref, m.rms_rel, m.worst_row_rel
     );
     let exact = run_attention(gpu, &ag, &sel.selected[..r * CAP * 4], r, p, Attn::Exact);
-    let me = check_attention(&exact, &refs).unwrap_or_else(|f| panic!("P={p} R={r}: exact per-head vs f64: {f:?}"));
-    println!("attention P={p} R={r}: exact per-head vs f64 max_abs {:.3e} rms_rel {:.4}", me.max_abs, me.rms_rel);
+    let me = check_attention(&exact, &refs)
+        .unwrap_or_else(|f| panic!("P={p} R={r}: exact per-head vs f64: {f:?}"));
+    println!(
+        "attention P={p} R={r}: exact per-head vs f64 max_abs {:.3e} rms_rel {:.4}",
+        me.max_abs, me.rms_rel
+    );
     let public = run_attention(gpu, &ag, &sel.selected[..r * CAP * 4], r, p, Attn::Public);
-    check_attention_ok(&public, &refs).unwrap_or_else(|f| panic!("P={p} R={r}: public attention vs f64: {f:?}"));
+    check_attention_ok(&public, &refs)
+        .unwrap_or_else(|f| panic!("P={p} R={r}: public attention vs f64: {f:?}"));
     // visits: every row's ids valid; pair stats via two enumerations
     for row in 0..r {
-        check_row_ids(&ids[row * CAP..(row + 1) * CAP], s.visible(row), ag.full_capacity).unwrap_or_else(|f| panic!("row {row}: {f:?}"));
+        check_row_ids(
+            &ids[row * CAP..(row + 1) * CAP],
+            s.visible(row),
+            ag.full_capacity,
+        )
+        .unwrap_or_else(|f| panic!("row {row}: {f:?}"));
     }
     let _ = pair_stats(&ids, r);
     // converter layout against the CPU decode (all tokens of the prefix)
     let (k16, vb16) = gpu_converter(gpu, &ag, end);
-    check_converter(&k16, &vb16, &layer, end, DecodeMut::None).unwrap_or_else(|f| panic!("P={p} R={r}: {f:?}"));
+    check_converter(&k16, &vb16, &layer, end, DecodeMut::None)
+        .unwrap_or_else(|f| panic!("P={p} R={r}: {f:?}"));
     ag.free(gpu);
     sg.free(gpu);
 }
@@ -1369,7 +1590,14 @@ fn attention_case(gpu: &mut Gpu, p: usize, r: usize, seed: u64) {
 #[test]
 fn incumbent_attention_matches_the_high_precision_reference_on_the_real_selection() {
     let mut gpu = gpu_for_gate();
-    for (p, r, seed) in [(0, 64, 1u64), (2040, 40, 2), (5001, 33, 3), (4097, 130, 4), (8189, 24, 5), (512, 640, 6)] {
+    for (p, r, seed) in [
+        (0, 64, 1u64),
+        (2040, 40, 2),
+        (5001, 33, 3),
+        (4097, 130, 4),
+        (8189, 24, 5),
+        (512, 640, 6),
+    ] {
         attention_case(&mut gpu, p, r, seed);
     }
 }
@@ -1386,7 +1614,8 @@ fn pair_union_enumerations_are_independent_and_leak_free() {
         assert_eq!(st.union, st.len_a + st.len_b - st.inter, "pair {i}");
         let a = &ids[2 * i * CAP..(2 * i + 1) * CAP];
         let b = &ids[(2 * i + 1) * CAP..(2 * i + 2) * CAP];
-        check_pair_visits(a, b, s.visible(2 * i), false).unwrap_or_else(|f| panic!("pair {i}: {f:?}"));
+        check_pair_visits(a, b, s.visible(2 * i), false)
+            .unwrap_or_else(|f| panic!("pair {i}: {f:?}"));
     }
     sg.free(&mut gpu);
 }
@@ -1420,20 +1649,48 @@ fn causality_and_chunk_seams_on_the_incumbent() {
         &pert.selected[..(r0 + 1) * CAP * 4],
         "selector: rows <= {r0} changed when only future pooled blocks / later queries changed"
     );
-    assert_ne!(&base.selected[(r0 + 1) * CAP * 4..r * CAP * 4], &pert.selected[(r0 + 1) * CAP * 4..r * CAP * 4], "perturbation had no effect on later rows (vacuous control)");
+    assert_ne!(
+        &base.selected[(r0 + 1) * CAP * 4..r * CAP * 4],
+        &pert.selected[(r0 + 1) * CAP * 4..r * CAP * 4],
+        "perturbation had no effect on later rows (vacuous control)"
+    );
     // chunk seam at an odd start: [P, R) in one call == (P, R1) + (P + R1, R2)
     let r1 = 53usize;
     for route in [Route::Fused, Route::Public] {
         let whole = run_select(&mut gpu, &sg, &s, route);
         let ba = (p + r1) / C;
-        let s_a = Sel { p, r: r1, b: ba, query: s.query[..r1 * QSTRIDE].to_vec(), pooled: s.pooled[..ba * IDIM].to_vec() };
-        let s_b = Sel { p: p + r1, r: r - r1, b: s.b, query: s.query[r1 * QSTRIDE..].to_vec(), pooled: s.pooled.clone() };
+        let s_a = Sel {
+            p,
+            r: r1,
+            b: ba,
+            query: s.query[..r1 * QSTRIDE].to_vec(),
+            pooled: s.pooled[..ba * IDIM].to_vec(),
+        };
+        let s_b = Sel {
+            p: p + r1,
+            r: r - r1,
+            b: s.b,
+            query: s.query[r1 * QSTRIDE..].to_vec(),
+            pooled: s.pooled.clone(),
+        };
         let (ga, gb) = (SelGpu::new(&mut gpu, &s_a), SelGpu::new(&mut gpu, &s_b));
         let oa = run_select(&mut gpu, &ga, &s_a, route);
         let ob = run_select(&mut gpu, &gb, &s_b, route);
-        assert_eq!(&whole.selected[..r1 * CAP * 4], &oa.selected[..r1 * CAP * 4], "{route:?}: seam first chunk rows");
-        assert_eq!(&whole.selected[r1 * CAP * 4..r * CAP * 4], &ob.selected[..(r - r1) * CAP * 4], "{route:?}: seam second chunk rows");
-        assert_eq!(&whole.mirror[..CAP * 4], &ob.mirror[..CAP * 4], "{route:?}: final mirror after the split equals the single call");
+        assert_eq!(
+            &whole.selected[..r1 * CAP * 4],
+            &oa.selected[..r1 * CAP * 4],
+            "{route:?}: seam first chunk rows"
+        );
+        assert_eq!(
+            &whole.selected[r1 * CAP * 4..r * CAP * 4],
+            &ob.selected[..(r - r1) * CAP * 4],
+            "{route:?}: seam second chunk rows"
+        );
+        assert_eq!(
+            &whole.mirror[..CAP * 4],
+            &ob.mirror[..CAP * 4],
+            "{route:?}: final mirror after the split equals the single call"
+        );
         ga.free(&mut gpu);
         gb.free(&mut gpu);
     }
@@ -1469,17 +1726,59 @@ fn causality_and_chunk_seams_on_the_incumbent() {
         f32_bytes(&pert[..(r0 + 1) * AH * HD]),
         "attention: rows <= {r0} changed when only future K/V or later Q changed"
     );
-    assert_ne!(f32_bytes(&base[(r0 + 1) * AH * HD..]), f32_bytes(&pert[(r0 + 1) * AH * HD..]), "attention perturbation vacuous");
+    assert_ne!(
+        f32_bytes(&base[(r0 + 1) * AH * HD..]),
+        f32_bytes(&pert[(r0 + 1) * AH * HD..]),
+        "attention perturbation vacuous"
+    );
     // chunk split at an odd row: rows reproduce byte for byte
     let r1 = 31usize;
     let mut ql = layer.qgate.clone();
     let tail_q: Vec<f32> = ql.split_off(r1 * AH * 2 * HD);
-    let ag_a = AttnGpu::new(&mut gpu, &Layer { end: p + r1, keys: layer.keys[..(p + r1) * KV_ROW].to_vec(), values: layer.values[..(p + r1) * KV_ROW].to_vec(), qgate: ql });
-    let ag_b = AttnGpu::new(&mut gpu, &Layer { end: p + r, keys: layer.keys.clone(), values: layer.values.clone(), qgate: tail_q });
-    let out_a = run_attention(&mut gpu, &ag_a, &sel_b[..r1 * CAP * 4], r1, p, Attn::GatheredPm);
-    let out_b = run_attention(&mut gpu, &ag_b, &sel_b[r1 * CAP * 4..], r - r1, p + r1, Attn::GatheredPm);
-    assert_eq!(f32_bytes(&base[..r1 * AH * HD]), f32_bytes(&out_a), "attention seam: first chunk");
-    assert_eq!(f32_bytes(&base[r1 * AH * HD..]), f32_bytes(&out_b), "attention seam: second chunk (odd start)");
+    let ag_a = AttnGpu::new(
+        &mut gpu,
+        &Layer {
+            end: p + r1,
+            keys: layer.keys[..(p + r1) * KV_ROW].to_vec(),
+            values: layer.values[..(p + r1) * KV_ROW].to_vec(),
+            qgate: ql,
+        },
+    );
+    let ag_b = AttnGpu::new(
+        &mut gpu,
+        &Layer {
+            end: p + r,
+            keys: layer.keys.clone(),
+            values: layer.values.clone(),
+            qgate: tail_q,
+        },
+    );
+    let out_a = run_attention(
+        &mut gpu,
+        &ag_a,
+        &sel_b[..r1 * CAP * 4],
+        r1,
+        p,
+        Attn::GatheredPm,
+    );
+    let out_b = run_attention(
+        &mut gpu,
+        &ag_b,
+        &sel_b[r1 * CAP * 4..],
+        r - r1,
+        p + r1,
+        Attn::GatheredPm,
+    );
+    assert_eq!(
+        f32_bytes(&base[..r1 * AH * HD]),
+        f32_bytes(&out_a),
+        "attention seam: first chunk"
+    );
+    assert_eq!(
+        f32_bytes(&base[r1 * AH * HD..]),
+        f32_bytes(&out_b),
+        "attention seam: second chunk (odd start)"
+    );
     // launch-relative pairing at odd P: pairs of the split second chunk are (r1, r1+1), (r1+2, r1+3)... of the
     // chunk, not of the absolute id; the union stats are those of the chunk-relative rows.
     let ids = bytes_i32(sel_b);
@@ -1507,21 +1806,37 @@ fn negative_controls_fail_their_named_assertions() {
     let got = gpu_scores(&mut gpu, &sg, &s, None);
     check_scores(&s, &rows, &got, &cpu).expect("positive control: scores");
     let got2 = gpu_scores(&mut gpu, &sg, &s, None);
-    assert_eq!(digest(&got), digest(&got2), "unchanged repeat digest (scores)");
+    assert_eq!(
+        digest(&got),
+        digest(&got2),
+        "unchanged repeat digest (scores)"
+    );
     // one ULP at the cutoff: perturb the CPU score of a live cell by one ULP; the word check must name it
     let mut c1 = cpu.clone();
     let r_mut = 17;
     let cell = c1[r_mut].len() / 2;
     c1[r_mut][cell] = f32::from_bits(c1[r_mut][cell].to_bits() + 1);
-    must_fail("flip one score ULP", "score.word", check_scores(&s, &rows, &got, &c1));
+    must_fail(
+        "flip one score ULP",
+        "score.word",
+        check_scores(&s, &rows, &got, &c1),
+    );
     // query stride 640 -> 512: GPU helper reads the wrong rows
     let bad = gpu_scores(&mut gpu, &sg, &s, Some(512));
-    must_fail("query stride 640 -> 512", "score.word", check_scores(&s, &rows, &bad, &cpu));
+    must_fail(
+        "query stride 640 -> 512",
+        "score.word",
+        check_scores(&s, &rows, &bad, &cpu),
+    );
     // shifted pooled index: CPU reads block+1
     let mut shifted = s.clone();
     shifted.pooled.rotate_left(IDIM);
     let cpu_sh = cpu_scores(&shifted, &rows);
-    must_fail("shift pooled index by one block", "score.word", check_scores(&s, &rows, &got, &cpu_sh));
+    must_fail(
+        "shift pooled index by one block",
+        "score.word",
+        check_scores(&s, &rows, &got, &cpu_sh),
+    );
     // future block with a planted huge score: reference visibility b+1 sees it
     let mut fut = s.clone();
     let blk = (fut.p + 5 + 1) / C; // first block invisible to row 5
@@ -1529,15 +1844,24 @@ fn negative_controls_fail_their_named_assertions() {
     let sgf = SelGpu::new(&mut gpu, &fut);
     let gf = gpu_scores(&mut gpu, &sgf, &fut, None);
     let cf = cpu_scores(&fut, &rows);
-    check_scores(&fut, &rows, &gf, &cf).expect("positive control: future-hot scores (live extent excludes the planted block)");
+    check_scores(&fut, &rows, &gf, &cf)
+        .expect("positive control: future-hot scores (live extent excludes the planted block)");
     let mut over = cf.clone();
-    over[5].push(cpu_score(&fut.query[5 * QSTRIDE..5 * QSTRIDE + QWIDTH], &fut.pooled, blk));
+    over[5].push(cpu_score(
+        &fut.query[5 * QSTRIDE..5 * QSTRIDE + QWIDTH],
+        &fut.pooled,
+        blk,
+    ));
     // a scorer that read one block past the row's visible end writes that cell: the inactive-cell check must name it
     let mut written = bytes_f32(&gf[..fut.r * (fut.b + 3) * 4]);
     written[5 * (fut.b + 3) + blk] = over[5][over[5].len() - 1];
     let mut wb = f32_bytes(&written);
     wb.extend_from_slice(&gf[fut.r * (fut.b + 3) * 4..]);
-    must_fail("score of a future block written", "score.inactive", check_scores(&fut, &rows, &wb, &cf));
+    must_fail(
+        "score of a future block written",
+        "score.inactive",
+        check_scores(&fut, &rows, &wb, &cf),
+    );
     sgf.free(&mut gpu);
     sg.free(&mut gpu);
 
@@ -1550,12 +1874,19 @@ fn negative_controls_fail_their_named_assertions() {
         let stride = s.b + 3;
         let w = bytes_f32(&sc[..s.r * stride * 4]);
         let rows = all_rows(&s);
-        let scores: Vec<Vec<f32>> = rows.iter().map(|&r| w[r * stride..r * stride + s.blocks_of(r)].to_vec()).collect();
+        let scores: Vec<Vec<f32>> = rows
+            .iter()
+            .map(|&r| w[r * stride..r * stride + s.blocks_of(r)].to_vec())
+            .collect();
         check_selection(&s, &rows, &scores, &out.selected).expect("positive control: selection");
         check_mirror(&out.mirror, &out.selected, &s).expect("positive control: mirror");
         check_guard(&out.selected, s.r * CAP * 4).expect("positive control: guard");
         let out2 = run_select(&mut gpu, &sg, &s, Route::Fused);
-        assert_eq!(digest(&out.selected), digest(&out2.selected), "unchanged repeat digest ({kind:?})");
+        assert_eq!(
+            digest(&out.selected),
+            digest(&out2.selected),
+            "unchanged repeat digest ({kind:?})"
+        );
         let ids = bytes_i32(&out.selected[..s.r * CAP * 4]);
         let row = s.r - 1;
         let v = s.visible(row);
@@ -1571,10 +1902,16 @@ fn negative_controls_fail_their_named_assertions() {
                 changed |= rv != m[r * CAP..(r + 1) * CAP];
                 m[r * CAP..(r + 1) * CAP].copy_from_slice(&rv);
             }
-            assert!(changed, "{kind:?}: the fixture has no ties at the cutoff: reverse tie-break is vacuous");
+            assert!(
+                changed,
+                "{kind:?}: the fixture has no ties at the cutoff: reverse tie-break is vacuous"
+            );
             let mb = i32_bytes(&m);
             let r = must_fail_name(check_selection(&s, &rows, &scores, &mb));
-            assert!(r == "sel.rank_order" || r == "sel.set", "reverse tie-break failed `{r}`");
+            assert!(
+                r == "sel.rank_order" || r == "sel.set",
+                "reverse tie-break failed `{r}`"
+            );
             println!("negative control reverse tie-break ({kind:?}) -> {r}");
         }
         if matches!(kind, Keys::Dense) {
@@ -1589,46 +1926,85 @@ fn negative_controls_fail_their_named_assertions() {
                 w = blocks_v.concat();
                 m[r * CAP..r * CAP + b * C].copy_from_slice(&w);
             }
-            must_fail("unsorted winner append (same set)", "sel.rank_order", check_selection(&s, &rows, &scores, &i32_bytes(&m)));
+            must_fail(
+                "unsorted winner append (same set)",
+                "sel.rank_order",
+                check_selection(&s, &rows, &scores, &i32_bytes(&m)),
+            );
             // omit the tail
             let mut m = ids.clone();
             let tail_start = blocks * C;
             assert!(len > tail_start, "fixture row has a tail");
             m[row * CAP + tail_start] = -1;
-            must_fail("omit tail", "sel.tail", check_selection(&s, &rows, &scores, &i32_bytes(&m)));
+            must_fail(
+                "omit tail",
+                "sel.tail",
+                check_selection(&s, &rows, &scores, &i32_bytes(&m)),
+            );
             // dirty padding word
             let mut m = ids.clone();
             m[row * CAP + CAP - 1] = 7;
-            must_fail("dirty last padding word", "sel.padding", check_selection(&s, &rows, &scores, &i32_bytes(&m)));
+            must_fail(
+                "dirty last padding word",
+                "sel.padding",
+                check_selection(&s, &rows, &scores, &i32_bytes(&m)),
+            );
             // swap two winners' ranks (rank-only)
             let mut m = ids.clone();
             for j in 0..C {
                 m.swap(row * CAP + j, row * CAP + C + j);
             }
-            must_fail("swap rank 0 and 1", "sel.rank_order", check_selection(&s, &rows, &scores, &i32_bytes(&m)));
+            must_fail(
+                "swap rank 0 and 1",
+                "sel.rank_order",
+                check_selection(&s, &rows, &scores, &i32_bytes(&m)),
+            );
             // replace the lowest winner with a non-winner block (set change)
             let mut m = ids.clone();
             let last_slot = (blocks - 1) * C;
             let worst = m[row * CAP + last_slot] / C as i32;
-            let replace = (0..s.blocks_of(row) as i32).find(|b| !m[row * CAP..row * CAP + blocks * C].iter().any(|t| t / C as i32 == *b) && *b != worst).unwrap();
+            let replace = (0..s.blocks_of(row) as i32)
+                .find(|b| {
+                    !m[row * CAP..row * CAP + blocks * C]
+                        .iter()
+                        .any(|t| t / C as i32 == *b)
+                        && *b != worst
+                })
+                .unwrap();
             for j in 0..C {
                 m[row * CAP + last_slot + j] = replace * C as i32 + j as i32;
             }
-            must_fail("lowest winner replaced", "sel.set", check_selection(&s, &rows, &scores, &i32_bytes(&m)));
+            must_fail(
+                "lowest winner replaced",
+                "sel.set",
+                check_selection(&s, &rows, &scores, &i32_bytes(&m)),
+            );
             // mirror taken from the end of the first group instead of the final row
             let mut bad_mirror = out.mirror.clone();
             let g = (s.r / 2).min(s.r - 2);
             bad_mirror[..CAP * 4].copy_from_slice(&out.selected[g * CAP * 4..(g + 1) * CAP * 4]);
-            must_fail("mirror = end of first group", "mirror.final_row", check_mirror(&bad_mirror, &out.selected, &s));
+            must_fail(
+                "mirror = end of first group",
+                "mirror.final_row",
+                check_mirror(&bad_mirror, &out.selected, &s),
+            );
             // last padding word of the mirror left dirty
             let mut dirty = out.mirror.clone();
             dirty[CAP * 4 - 4..CAP * 4].copy_from_slice(&7i32.to_le_bytes());
-            must_fail("mirror padding word dirty", "mirror.final_row", check_mirror(&dirty, &out.selected, &s));
+            must_fail(
+                "mirror padding word dirty",
+                "mirror.final_row",
+                check_mirror(&dirty, &out.selected, &s),
+            );
             // guard past the selected rows
             let mut g2 = out.selected.clone();
             let n = g2.len();
             g2[n - 1] ^= 1;
-            must_fail("write past selected rows", "sel.guard", check_guard(&g2, s.r * CAP * 4));
+            must_fail(
+                "write past selected rows",
+                "sel.guard",
+                check_guard(&g2, s.r * CAP * 4),
+            );
         }
         sg.free(&mut gpu);
     }
@@ -1642,7 +2018,8 @@ fn negative_controls_fail_their_named_assertions() {
     let ids = bytes_i32(&sel.selected[..r * CAP * 4]);
     let ag = AttnGpu::new(&mut gpu, &layer);
     let (k16, vb16) = gpu_converter(&mut gpu, &ag, p + r);
-    check_converter(&k16, &vb16, &layer, p + r, DecodeMut::None).expect("positive control: converter decode");
+    check_converter(&k16, &vb16, &layer, p + r, DecodeMut::None)
+        .expect("positive control: converter decode");
     for (m, want) in [
         (DecodeMut::Stride512, "decode.k16"),
         (DecodeMut::SwapScales, "decode.k16"),
@@ -1650,36 +2027,72 @@ fn negative_controls_fail_their_named_assertions() {
         (DecodeMut::HalfSwap, "decode.k16"),
         (DecodeMut::HeadSwap, "decode.k16"),
     ] {
-        must_fail(&format!("converter decode mutant {m:?}"), want, check_converter(&k16, &vb16, &layer, p + r, m));
+        must_fail(
+            &format!("converter decode mutant {m:?}"),
+            want,
+            check_converter(&k16, &vb16, &layer, p + r, m),
+        );
     }
     // attention outputs against mutated references (aggregate limits must trip as well)
     let rows = sample_rows(r, 12);
     let good_refs = attention_refs(&layer, p, &ids, &rows, DecodeMut::None);
-    let out = run_attention(&mut gpu, &ag, &sel.selected[..r * CAP * 4], r, p, Attn::GatheredPm);
+    let out = run_attention(
+        &mut gpu,
+        &ag,
+        &sel.selected[..r * CAP * 4],
+        r,
+        p,
+        Attn::GatheredPm,
+    );
     check_attention_ok(&out, &good_refs).expect("positive control: attention");
-    for m in [DecodeMut::Stride512, DecodeMut::SwapScales, DecodeMut::Fnuz, DecodeMut::HalfSwap, DecodeMut::HeadSwap] {
+    for m in [
+        DecodeMut::Stride512,
+        DecodeMut::SwapScales,
+        DecodeMut::Fnuz,
+        DecodeMut::HalfSwap,
+        DecodeMut::HeadSwap,
+    ] {
         let bad = attention_refs(&layer, p, &ids, &rows, m);
         let f = check_attention(&out, &bad).expect_err(&format!("attention mutant {m:?} passed"));
         assert!(f.name.starts_with("attn."), "{m:?}: {f:?}");
-        println!("negative control attention reference mutant {m:<10?}-> {} ({})", f.name, f.detail);
+        println!(
+            "negative control attention reference mutant {m:<10?}-> {} ({})",
+            f.name, f.detail
+        );
     }
     // transposed output halves and a NaN
     let mut nan = out.clone();
     nan[rows[0] * AH * HD + 5] = f32::NAN;
-    must_fail("NaN in output", "attn.nonfinite", check_attention_ok(&nan, &good_refs));
+    must_fail(
+        "NaN in output",
+        "attn.nonfinite",
+        check_attention_ok(&nan, &good_refs),
+    );
     // visit mutants
     let row = r - 1;
     let v = s.visible(row);
     let mut dup = ids[row * CAP..(row + 1) * CAP].to_vec();
     dup[1] = dup[0];
-    must_fail("duplicate id in a row", "visit.duplicate", check_row_ids(&dup, v, usize::MAX).map(|_| ()));
+    must_fail(
+        "duplicate id in a row",
+        "visit.duplicate",
+        check_row_ids(&dup, v, usize::MAX).map(|_| ()),
+    );
     let mut fut = ids[row * CAP..(row + 1) * CAP].to_vec();
     fut[3] = v as i32;
-    must_fail("future id in a row", "visit.future", check_row_ids(&fut, v, usize::MAX).map(|_| ()));
+    must_fail(
+        "future id in a row",
+        "visit.future",
+        check_row_ids(&fut, v, usize::MAX).map(|_| ()),
+    );
     let mut hole = ids[row * CAP..(row + 1) * CAP].to_vec();
     let l = row_len(v);
     hole[(l + 1).min(CAP - 1)] = 5;
-    must_fail("live id after the -1 fill", "visit.hole", check_row_ids(&hole, v, usize::MAX).map(|_| ()));
+    must_fail(
+        "live id after the -1 fill",
+        "visit.hole",
+        check_row_ids(&hole, v, usize::MAX).map(|_| ()),
+    );
     let a = &ids[(r - 2) * CAP..(r - 1) * CAP];
     let b = &ids[(r - 1) * CAP..r * CAP];
     check_pair_visits(a, b, s.visible(r - 2), false).expect("positive control: pair visits");
@@ -1688,15 +2101,25 @@ fn negative_controls_fail_their_named_assertions() {
         let (visit_leak, _) = pair_visit_lists(a, b, true);
         visit_leak.len() > a.iter().filter(|&&t| t >= 0).count()
     };
-    assert!(leaks, "fixture pair has no B-only tokens: the mask-A-from-B control is vacuous");
-    must_fail("mask A from B", "visit.mask", check_pair_visits(a, b, s.visible(r - 2), true));
+    assert!(
+        leaks,
+        "fixture pair has no B-only tokens: the mask-A-from-B control is vacuous"
+    );
+    must_fail(
+        "mask A from B",
+        "visit.mask",
+        check_pair_visits(a, b, s.visible(r - 2), true),
+    );
 
     // ---- causality mutant: a candidate row that sees one future block
     let rows = all_rows(&s);
     let sc = gpu_scores(&mut gpu, &sg, &s, None);
     let stride = s.b + 3;
     let w = bytes_f32(&sc[..s.r * stride * 4]);
-    let mut scores: Vec<Vec<f32>> = rows.iter().map(|&r| w[r * stride..r * stride + s.blocks_of(r)].to_vec()).collect();
+    let mut scores: Vec<Vec<f32>> = rows
+        .iter()
+        .map(|&r| w[r * stride..r * stride + s.blocks_of(r)].to_vec())
+        .collect();
     check_selection(&s, &rows, &scores, &sel.selected).expect("positive control: selection");
     // reference whose row 3 (v around a block boundary) includes the next block's planted huge score
     let next_block = s.blocks_of(3);
@@ -1705,7 +2128,10 @@ fn negative_controls_fail_their_named_assertions() {
         // winners now include the future block; a causal candidate cannot match it
         let c = check_selection(&s, &rows, &scores, &sel.selected);
         assert!(c.is_err(), "a reference that lets row 3 see a future block must disagree with the causal GPU selection");
-        println!("negative control row sees one future block -> {}", c.unwrap_err().name);
+        println!(
+            "negative control row sees one future block -> {}",
+            c.unwrap_err().name
+        );
     }
     ag.free(&mut gpu);
     sg.free(&mut gpu);
@@ -1722,7 +2148,8 @@ fn must_fail_name(c: Check) -> &'static str {
 #[ignore = "timing table; run on an idle card"]
 fn qsa_long_stage_split_table() {
     let mut gpu = gpu_for_gate();
-    gpu.ensure_kernel_public(SCORES_MODULE, SCORES_SRC, ROWS16).expect("score kernel");
+    gpu.ensure_kernel_public(SCORES_MODULE, SCORES_SRC, ROWS16)
+        .expect("score kernel");
     let knobs = QsaFilterKnobs::default();
     println!("arch={} stage split of the incumbent exact selector (event-timed median of 7, ms per call)", gpu.arch);
     println!("rows  blocks  fused_ms  score_rows16_ms  filter_from_scores_ms  select_from_scores_ms  split_filter_total_ms  score_TFs");
@@ -1734,13 +2161,29 @@ fn qsa_long_stage_split_table() {
             let selected = poisoned(&mut gpu, rows * CAP * 4 + CANARY);
             let mirror = poisoned(&mut gpu, CAP * 4 + CANARY);
             let stride = blocks + 7;
-            let scores = gpu.zeros(&[rows * stride + CANARY / 4], DType::F32).expect("scores");
+            let scores = gpu
+                .zeros(&[rows * stride + CANARY / 4], DType::F32)
+                .expect("scores");
             let params = sg.params(&s, &selected);
             let fused = time_ms(&mut gpu, &mut |g| {
-                indexed_attention_select_batch_pm_arm(g, &params, Some(&mirror), QsaSelectPmArm::Hipcc).expect("fused");
+                indexed_attention_select_batch_pm_arm(
+                    g,
+                    &params,
+                    Some(&mirror),
+                    QsaSelectPmArm::Hipcc,
+                )
+                .expect("fused");
             });
             let split = time_ms(&mut gpu, &mut |g| {
-                indexed_attention_select_batch_bf16_split_arm(g, &params, Some(&mirror), QsaBf16SplitArm::Filter(knobs), false, false).expect("split");
+                indexed_attention_select_batch_bf16_split_arm(
+                    g,
+                    &params,
+                    Some(&mirror),
+                    QsaBf16SplitArm::Filter(knobs),
+                    false,
+                    false,
+                )
+                .expect("split");
             });
             let score = time_ms(&mut gpu, &mut |g| {
                 let mut args = KernargBlob::new();
@@ -1751,10 +2194,27 @@ fn qsa_long_stage_split_table() {
                     args.push_i32(v as i32);
                 }
                 args.pad_to(16);
-                g.launch_kernel_blob(ROWS16, [blocks.div_ceil(256) as u32, rows.div_ceil(16) as u32, 1], [256, 1, 1], 0, args.as_mut_slice()).expect("score");
+                g.launch_kernel_blob(
+                    ROWS16,
+                    [blocks.div_ceil(256) as u32, rows.div_ceil(16) as u32, 1],
+                    [256, 1, 1],
+                    0,
+                    args.as_mut_slice(),
+                )
+                .expect("score");
             });
             // scores are now filled; time the stages that read them
-            let fs = QsaFromScores { scores: &scores, score_stride: stride, selected: &selected, rows, block_count: blocks, budget_blocks: K, compress: C, position_start: p, capacity: CAP };
+            let fs = QsaFromScores {
+                scores: &scores,
+                score_stride: stride,
+                selected: &selected,
+                rows,
+                block_count: blocks,
+                budget_blocks: K,
+                compress: C,
+                position_start: p,
+                capacity: CAP,
+            };
             let filter = time_ms(&mut gpu, &mut |g| {
                 qsa_filter_select_from_scores_lab(g, &fs, Some(&mirror), knobs).expect("filter");
             });
@@ -1777,15 +2237,19 @@ fn qsa_long_stage_split_table() {
 // real captures
 
 fn fixture_dirs() -> Vec<std::path::PathBuf> {
-    let root = std::env::var("QSA_LONG_FIXTURES")
-        .expect("real_* tests need QSA_LONG_FIXTURES=<dir of qwen4_qsa_ctx QSA_LONG_FIXTURE captures>");
+    let root = std::env::var("QSA_LONG_FIXTURES").expect(
+        "real_* tests need QSA_LONG_FIXTURES=<dir of qwen4_qsa_ctx QSA_LONG_FIXTURE captures>",
+    );
     let mut dirs: Vec<_> = std::fs::read_dir(&root)
         .unwrap_or_else(|e| panic!("{root}: {e}"))
         .filter_map(|e| e.ok().map(|e| e.path()))
         .filter(|p| p.join("manifest.json").exists())
         .collect();
     dirs.sort();
-    assert!(!dirs.is_empty(), "{root}: no fixtures (a missing capture is not a pass)");
+    assert!(
+        !dirs.is_empty(),
+        "{root}: no fixtures (a missing capture is not a pass)"
+    );
     dirs
 }
 
@@ -1808,15 +2272,33 @@ struct Capture {
 
 fn load_capture(dir: &std::path::Path) -> Capture {
     let manifest: serde_json::Value =
-        serde_json::from_slice(&std::fs::read(dir.join("manifest.json")).expect("manifest")).expect("manifest json");
-    let u = |k: &str| manifest[k].as_u64().unwrap_or_else(|| panic!("manifest.{k}")) as usize;
+        serde_json::from_slice(&std::fs::read(dir.join("manifest.json")).expect("manifest"))
+            .expect("manifest json");
+    let u = |k: &str| {
+        manifest[k]
+            .as_u64()
+            .unwrap_or_else(|| panic!("manifest.{k}")) as usize
+    };
     assert_eq!(manifest["schema"], "qsa-long-fixture-v1");
-    assert_eq!((u("c"), u("k"), u("C"), u("qstride")), (C, K, CAP, QSTRIDE), "{}: geometry is not the production one", dir.display());
+    assert_eq!(
+        (u("c"), u("k"), u("C"), u("qstride")),
+        (C, K, CAP, QSTRIDE),
+        "{}: geometry is not the production one",
+        dir.display()
+    );
     assert_eq!(manifest["format"], "fp8", "{}: format", dir.display());
     let file = |n: &str| {
-        let bytes = std::fs::read(dir.join(n)).unwrap_or_else(|e| panic!("{}: {n}: {e}", dir.display()));
-        let want = manifest["files"][n]["sha256"].as_str().unwrap_or_else(|| panic!("manifest hash for {n}"));
-        assert_eq!(digest(&bytes), want, "{}: {n} hash differs from the manifest", dir.display());
+        let bytes =
+            std::fs::read(dir.join(n)).unwrap_or_else(|e| panic!("{}: {n}: {e}", dir.display()));
+        let want = manifest["files"][n]["sha256"]
+            .as_str()
+            .unwrap_or_else(|| panic!("manifest hash for {n}"));
+        assert_eq!(
+            digest(&bytes),
+            want,
+            "{}: {n} hash differs from the manifest",
+            dir.display()
+        );
         bytes
     };
     Capture {
@@ -1841,60 +2323,120 @@ fn load_capture(dir: &std::path::Path) -> Capture {
 #[ignore = "needs QSA_LONG_FIXTURES"]
 fn real_capture_controls_union_and_bandwidth() {
     let mut gpu = gpu_for_gate();
-    gpu.ensure_kernel_public(SCORES_MODULE, SCORES_SRC, ROWS16).expect("score kernel");
+    gpu.ensure_kernel_public(SCORES_MODULE, SCORES_SRC, ROWS16)
+        .expect("score kernel");
     reserve_qsa_bf16_split_scratch(&mut gpu, DType::BF16, 32768 + 64).ok();
     for dir in fixture_dirs() {
         let cap = load_capture(&dir);
         let (p, r) = (cap.p, cap.r);
         let end = p + r;
-        let s = Sel { p, r, b: cap.b, query: cap.index.clone(), pooled: cap.pooled.clone() };
+        let s = Sel {
+            p,
+            r,
+            b: cap.b,
+            query: cap.index.clone(),
+            pooled: cap.pooled.clone(),
+        };
         let sg = SelGpu::new(&mut gpu, &s);
-        println!("== {} P={p} R={r} B={} layer-slot={}", cap.name, cap.b, cap.manifest["layer_slot"]);
+        println!(
+            "== {} P={p} R={r} B={} layer-slot={}",
+            cap.name, cap.b, cap.manifest["layer_slot"]
+        );
         // ---- selector controls on the frozen operands
         let fused = run_select(&mut gpu, &sg, &s, Route::Fused);
         let fused2 = run_select(&mut gpu, &sg, &s, Route::Fused);
-        assert_eq!(digest(&fused.selected), digest(&fused2.selected), "{}: repeat digest", cap.name);
+        assert_eq!(
+            digest(&fused.selected),
+            digest(&fused2.selected),
+            "{}: repeat digest",
+            cap.name
+        );
         let split = run_select(&mut gpu, &sg, &s, Route::SplitFilter);
         let public = run_select(&mut gpu, &sg, &s, Route::Public);
-        assert_eq!(fused.selected, split.selected, "{}: fused vs split filter differ", cap.name);
-        assert_eq!(fused.selected, public.selected, "{}: fused vs public differ", cap.name);
+        assert_eq!(
+            fused.selected, split.selected,
+            "{}: fused vs split filter differ",
+            cap.name
+        );
+        assert_eq!(
+            fused.selected, public.selected,
+            "{}: fused vs public differ",
+            cap.name
+        );
         assert_eq!(
             fused.selected[..r * CAP * 4],
             cap.selected[..r * CAP * 4],
             "{}: rerun of the incumbent selector on the frozen operands differs from the captured selection",
             cap.name
         );
-        assert_eq!(fused.mirror[..CAP * 4], cap.new_mirror[..CAP * 4], "{}: mirror vs capture", cap.name);
+        assert_eq!(
+            fused.mirror[..CAP * 4],
+            cap.new_mirror[..CAP * 4],
+            "{}: mirror vs capture",
+            cap.name
+        );
         let sc = gpu_scores(&mut gpu, &sg, &s, None);
         let stride = s.b + 3;
         let w = bytes_f32(&sc[..r * stride * 4]);
         let rows = all_rows(&s);
-        let scores: Vec<Vec<f32>> = rows.iter().map(|&x| w[x * stride..x * stride + s.blocks_of(x)].to_vec()).collect();
-        check_selection(&s, &rows, &scores, &cap.selected).unwrap_or_else(|f| panic!("{}: captured selection vs CPU ranking: {f:?}", cap.name));
-        check_selection_set(&s, &rows, &scores, &to_set_form(&cap.selected, r)).unwrap_or_else(|f| panic!("{}: captured selection, set form: {f:?}", cap.name));
+        let scores: Vec<Vec<f32>> = rows
+            .iter()
+            .map(|&x| w[x * stride..x * stride + s.blocks_of(x)].to_vec())
+            .collect();
+        check_selection(&s, &rows, &scores, &cap.selected)
+            .unwrap_or_else(|f| panic!("{}: captured selection vs CPU ranking: {f:?}", cap.name));
+        check_selection_set(&s, &rows, &scores, &to_set_form(&cap.selected, r))
+            .unwrap_or_else(|f| panic!("{}: captured selection, set form: {f:?}", cap.name));
         let cr = sample_rows(r, 32);
         let cpu = cpu_scores(&s, &cr);
         for (i, &x) in cr.iter().enumerate() {
             for b in 0..s.blocks_of(x) {
-                assert_eq!(cpu[i][b].to_bits(), scores[x][b].to_bits(), "{}: cpu vs gpu score row {x} block {b}", cap.name);
+                assert_eq!(
+                    cpu[i][b].to_bits(),
+                    scores[x][b].to_bits(),
+                    "{}: cpu vs gpu score row {x} block {b}",
+                    cap.name
+                );
             }
         }
         let ids = bytes_i32(&cap.selected[..r * CAP * 4]);
         for x in 0..r {
-            check_row_ids(&ids[x * CAP..(x + 1) * CAP], s.visible(x), p + r + 8).unwrap_or_else(|f| panic!("{} row {x}: {f:?}", cap.name));
+            check_row_ids(&ids[x * CAP..(x + 1) * CAP], s.visible(x), p + r + 8)
+                .unwrap_or_else(|f| panic!("{} row {x}: {f:?}", cap.name));
         }
         // ---- attention on the frozen selection
-        let layer = Layer { end, keys: cap.keys.clone(), values: cap.values.clone(), qgate: cap.qgate.clone() };
+        let layer = Layer {
+            end,
+            keys: cap.keys.clone(),
+            values: cap.values.clone(),
+            qgate: cap.qgate.clone(),
+        };
         let ag = AttnGpu::new(&mut gpu, &layer);
-        let out = run_attention(&mut gpu, &ag, &cap.selected[..r * CAP * 4], r, p, Attn::GatheredPm);
-        let pub_out = run_attention(&mut gpu, &ag, &cap.selected[..r * CAP * 4], r, p, Attn::Public);
+        let out = run_attention(
+            &mut gpu,
+            &ag,
+            &cap.selected[..r * CAP * 4],
+            r,
+            p,
+            Attn::GatheredPm,
+        );
+        let pub_out = run_attention(
+            &mut gpu,
+            &ag,
+            &cap.selected[..r * CAP * 4],
+            r,
+            p,
+            Attn::Public,
+        );
         let same_as_capture = f32_bytes(&out) == f32_bytes(&cap.output);
         let public_same = f32_bytes(&pub_out) == f32_bytes(&cap.output);
         println!("   incumbent attention bytes == captured output: gathered-PM {same_as_capture}, public {public_same}");
         let arows = sample_rows(r, 48);
         let refs = attention_refs(&layer, p, &ids, &arows, DecodeMut::None);
-        let m = check_attention(&out, &refs).unwrap_or_else(|f| panic!("{}: gathered PM vs f64: {f:?}", cap.name));
-        let mc = check_attention(&cap.output, &refs).unwrap_or_else(|f| panic!("{}: captured output vs f64: {f:?}", cap.name));
+        let m = check_attention(&out, &refs)
+            .unwrap_or_else(|f| panic!("{}: gathered PM vs f64: {f:?}", cap.name));
+        let mc = check_attention(&cap.output, &refs)
+            .unwrap_or_else(|f| panic!("{}: captured output vs f64: {f:?}", cap.name));
         println!(
             "   attention vs f64 (rows {}): max_abs {:.3e} max|ref| {:.3e} rms_rel {:.4} worst_row {:.4}; captured: rms_rel {:.4}",
             arows.len(), m.max_abs, m.max_ref, m.rms_rel, m.worst_row_rel, mc.rms_rel
@@ -1904,7 +2446,8 @@ fn real_capture_controls_union_and_bandwidth() {
             let lrows = sample_rows(r, 16);
             let f64r = attention_refs(&layer, p, &ids, &lrows, DecodeMut::None);
             let law = candidate_refs(&layer, p, &ids, &lrows, LAW);
-            let ml = check_attention(&to_f32(&law, r), &f64r).unwrap_or_else(|f| panic!("{}: candidate law vs f64: {f:?}", cap.name));
+            let ml = check_attention(&to_f32(&law, r), &f64r)
+                .unwrap_or_else(|f| panic!("{}: candidate law vs f64: {f:?}", cap.name));
             let mi = compare_attention(&out, &f64r).expect("incumbent vs f64");
             println!(
                 "   side by side vs f64 ({} rows): incumbent max_abs/max|ref| {:.4} rms_rel {:.5} | candidate law max_abs/max|ref| {:.4} rms_rel {:.5} worst_row {:.4}",
@@ -1913,7 +2456,8 @@ fn real_capture_controls_union_and_bandwidth() {
             // order fixture on the real selection: permuted ids stay within the screen, bytes may move (incumbent)
             let perm = permute_rows(&cap.selected, r, 5);
             let po = run_attention(&mut gpu, &ag, &perm, r, p, Attn::GatheredPm);
-            let mp = check_attention(&po, &f64r).unwrap_or_else(|f| panic!("{}: permuted ids vs f64: {f:?}", cap.name));
+            let mp = check_attention(&po, &f64r)
+                .unwrap_or_else(|f| panic!("{}: permuted ids vs f64: {f:?}", cap.name));
             println!("   permuted-id attention vs f64 rms_rel {:.5}; bytes equal to list-order output: {}", mp.rms_rel, f32_bytes(&po) == f32_bytes(&out));
         }
         // ---- pair union and bandwidth
@@ -1925,7 +2469,14 @@ fn real_capture_controls_union_and_bandwidth() {
             it += st.inter as f64;
         }
         let u = un / ln;
-        let total_len: f64 = (0..r).map(|x| ids[x * CAP..(x + 1) * CAP].iter().filter(|&&t| t >= 0).count() as f64).sum();
+        let total_len: f64 = (0..r)
+            .map(|x| {
+                ids[x * CAP..(x + 1) * CAP]
+                    .iter()
+                    .filter(|&&t| t >= 0)
+                    .count() as f64
+            })
+            .sum();
         let mut distinct = std::collections::HashSet::new();
         for &t in &ids {
             if t >= 0 {
@@ -1981,7 +2532,11 @@ fn to_set_form(sel: &[u8], rows: usize) -> Vec<u8> {
     let ids = bytes_i32(&sel[..rows * CAP * 4]);
     let mut out = vec![-1i32; rows * CAP];
     for r in 0..rows {
-        let mut v: Vec<i32> = ids[r * CAP..(r + 1) * CAP].iter().copied().filter(|&t| t >= 0).collect();
+        let mut v: Vec<i32> = ids[r * CAP..(r + 1) * CAP]
+            .iter()
+            .copied()
+            .filter(|&t| t >= 0)
+            .collect();
         v.sort_unstable();
         out[r * CAP..r * CAP + v.len()].copy_from_slice(&v);
     }
@@ -1994,18 +2549,29 @@ fn to_set_form(sel: &[u8], rows: usize) -> Vec<u8> {
 fn check_selection_set(s: &Sel, rows: &[usize], scores: &[Vec<f32>], cand: &[u8]) -> Check {
     let got = bytes_i32(&cand[..s.r * CAP * 4]);
     let mut first: Option<(&'static str, String)> = None;
-    let rank = |n: &str| ["set.padding", "set.tail", "set.ids", "set.order"].iter().position(|x| *x == n).unwrap();
+    let rank = |n: &str| {
+        ["set.padding", "set.tail", "set.ids", "set.order"]
+            .iter()
+            .position(|x| *x == n)
+            .unwrap()
+    };
     let mut bad = 0usize;
     for (i, &r) in rows.iter().enumerate() {
         let v = s.visible(r);
         let len = row_len(v);
-        let mut want: Vec<i32> = cpu_selection_row(&scores[i], v).into_iter().filter(|&t| t >= 0).collect();
+        let mut want: Vec<i32> = cpu_selection_row(&scores[i], v)
+            .into_iter()
+            .filter(|&t| t >= 0)
+            .collect();
         want.sort_unstable();
         let g = &got[r * CAP..(r + 1) * CAP];
         let tail_from = (K.min(v / C) * C) as i32; // first tail token is `C * (v / C)`, handled below
         let _ = tail_from;
         let class = if g[len..].iter().any(|&t| t != -1) {
-            Some(("set.padding", format!("row {r}: a slot past L={len} is not -1")))
+            Some((
+                "set.padding",
+                format!("row {r}: a slot past L={len} is not -1"),
+            ))
         } else {
             let live: Vec<i32> = g[..len].to_vec();
             let tail_start = (v / C * C) as i32;
@@ -2014,14 +2580,28 @@ fn check_selection_set(s: &Sel, rows: &[usize], scores: &[Vec<f32>], cand: &[u8]
             let mut sorted = live.clone();
             sorted.sort_unstable();
             if want_tail != got_tail {
-                Some(("set.tail", format!("row {r}: tail ids {got_tail:?} want {want_tail:?}")))
+                Some((
+                    "set.tail",
+                    format!("row {r}: tail ids {got_tail:?} want {want_tail:?}"),
+                ))
             } else if sorted != want {
                 let extra = sorted.iter().find(|t| !want.contains(t)).copied();
                 let missing = want.iter().find(|t| !sorted.contains(t)).copied();
-                Some(("set.ids", format!("row {r}: first extra id {extra:?}, first missing id {missing:?}")))
+                Some((
+                    "set.ids",
+                    format!("row {r}: first extra id {extra:?}, first missing id {missing:?}"),
+                ))
             } else if live.windows(2).any(|w| w[0] >= w[1]) {
                 let k = live.windows(2).position(|w| w[0] >= w[1]).unwrap();
-                Some(("set.order", format!("row {r}: slot {k} id {} not below slot {} id {}", live[k], k + 1, live[k + 1])))
+                Some((
+                    "set.order",
+                    format!(
+                        "row {r}: slot {k} id {} not below slot {} id {}",
+                        live[k],
+                        k + 1,
+                        live[k + 1]
+                    ),
+                ))
             } else {
                 None
             }
@@ -2045,7 +2625,10 @@ fn check_final_row(cand_final_row: &[u8], ordered_sel: &[u8], s: &Sel) -> Check 
     if cand_final_row != want {
         let (g, w) = (bytes_i32(cand_final_row), bytes_i32(want));
         let k = (0..CAP).find(|&j| g[j] != w[j]).unwrap();
-        return fail("final.row_bytes", format!("slot {k} got {} want {}", g[k], w[k]));
+        return fail(
+            "final.row_bytes",
+            format!("slot {k} got {} want {}", g[k], w[k]),
+        );
     }
     Ok(())
 }
@@ -2061,13 +2644,23 @@ fn set_emit_checks_and_their_mutants() {
         let stride = s.b + 3;
         let w = bytes_f32(&sc[..s.r * stride * 4]);
         let rows = all_rows(&s);
-        let scores: Vec<Vec<f32>> = rows.iter().map(|&r| w[r * stride..r * stride + s.blocks_of(r)].to_vec()).collect();
+        let scores: Vec<Vec<f32>> = rows
+            .iter()
+            .map(|&r| w[r * stride..r * stride + s.blocks_of(r)].to_vec())
+            .collect();
         let ordered = &out.selected[..s.r * CAP * 4];
         let set = to_set_form(ordered, s.r);
         // positive controls and repeat digest before any mutant
-        check_selection_set(&s, &rows, &scores, &set).unwrap_or_else(|f| panic!("{kind:?}: positive control (set form of the incumbent): {f:?}"));
-        assert_eq!(digest(&to_set_form(ordered, s.r)), digest(&set), "{kind:?}: set-form repeat digest");
-        check_final_row(&ordered[(s.r - 1) * CAP * 4..], ordered, &s).expect("positive control: final row");
+        check_selection_set(&s, &rows, &scores, &set).unwrap_or_else(|f| {
+            panic!("{kind:?}: positive control (set form of the incumbent): {f:?}")
+        });
+        assert_eq!(
+            digest(&to_set_form(ordered, s.r)),
+            digest(&set),
+            "{kind:?}: set-form repeat digest"
+        );
+        check_final_row(&ordered[(s.r - 1) * CAP * 4..], ordered, &s)
+            .expect("positive control: final row");
         check_mirror(&out.mirror, &out.selected, &s).expect("positive control: mirror");
         let ids = bytes_i32(&set);
         let row = s.r - 1;
@@ -2078,36 +2671,65 @@ fn set_emit_checks_and_their_mutants() {
             let mut m = ids.clone();
             let mut changed = false;
             for r in 0..s.r {
-                let mut rv: Vec<i32> = cpu_selection_row_reverse_tie(&scores[r], s.visible(r)).into_iter().filter(|&t| t >= 0).collect();
+                let mut rv: Vec<i32> = cpu_selection_row_reverse_tie(&scores[r], s.visible(r))
+                    .into_iter()
+                    .filter(|&t| t >= 0)
+                    .collect();
                 rv.sort_unstable();
                 rv.resize(CAP, -1);
                 changed |= rv != m[r * CAP..(r + 1) * CAP];
                 m[r * CAP..(r + 1) * CAP].copy_from_slice(&rv);
             }
-            assert!(changed, "{kind:?}: no tie at the cutoff, reverse tie-break is vacuous");
-            must_fail(&format!("set: ties to the higher block id ({kind:?})"), "set.ids", check_selection_set(&s, &rows, &scores, &i32_bytes(&m)));
+            assert!(
+                changed,
+                "{kind:?}: no tie at the cutoff, reverse tie-break is vacuous"
+            );
+            must_fail(
+                &format!("set: ties to the higher block id ({kind:?})"),
+                "set.ids",
+                check_selection_set(&s, &rows, &scores, &i32_bytes(&m)),
+            );
         }
         if matches!(kind, Keys::Dense) {
             // descending physical order (same set)
             let mut m = ids.clone();
             m[row * CAP..row * CAP + len].reverse();
-            must_fail("set: ids descending (same set)", "set.order", check_selection_set(&s, &rows, &scores, &i32_bytes(&m)));
+            must_fail(
+                "set: ids descending (same set)",
+                "set.order",
+                check_selection_set(&s, &rows, &scores, &i32_bytes(&m)),
+            );
             // incumbent ORDERED rows presented as the set form (rank order, not ascending)
-            must_fail("set: ordered (rank) rows instead of ascending", "set.order", check_selection_set(&s, &rows, &scores, ordered));
+            must_fail(
+                "set: ordered (rank) rows instead of ascending",
+                "set.order",
+                check_selection_set(&s, &rows, &scores, ordered),
+            );
             // tail dropped
             let mut m = ids.clone();
             m[row * CAP + len - 1] = -1;
-            must_fail("set: tail token dropped", "set.tail", check_selection_set(&s, &rows, &scores, &i32_bytes(&m)));
+            must_fail(
+                "set: tail token dropped",
+                "set.tail",
+                check_selection_set(&s, &rows, &scores, &i32_bytes(&m)),
+            );
             // one winner replaced by a non-winner
             let mut m = ids.clone();
             m[row * CAP + 5] = (v / C * C) as i32 - 3 - 4 * 200; // some block id, off the winner set with high probability
             let c = check_selection_set(&s, &rows, &scores, &i32_bytes(&m));
             assert!(c.is_err(), "winner replaced: mutant passed");
-            println!("negative control set: one id replaced -> {}", c.unwrap_err().name);
+            println!(
+                "negative control set: one id replaced -> {}",
+                c.unwrap_err().name
+            );
             // dirty padding
             let mut m = ids.clone();
             m[row * CAP + CAP - 1] = 9;
-            must_fail("set: dirty padding", "set.padding", check_selection_set(&s, &rows, &scores, &i32_bytes(&m)));
+            must_fail(
+                "set: dirty padding",
+                "set.padding",
+                check_selection_set(&s, &rows, &scores, &i32_bytes(&m)),
+            );
             // final row delivered in set form instead of the ordered bytes
             must_fail(
                 "final row in set form, not ordered bytes",
@@ -2117,7 +2739,11 @@ fn set_emit_checks_and_their_mutants() {
             // mirror persisted from the set form
             let mut bad_mirror = out.mirror.clone();
             bad_mirror[..CAP * 4].copy_from_slice(&set[(s.r - 1) * CAP * 4..]);
-            must_fail("mirror from the set-form final row", "mirror.final_row", check_mirror(&bad_mirror, ordered, &s));
+            must_fail(
+                "mirror from the set-form final row",
+                "mirror.final_row",
+                check_mirror(&bad_mirror, ordered, &s),
+            );
         }
         sg.free(&mut gpu);
     }
@@ -2142,19 +2768,32 @@ fn permute_rows(sel: &[u8], rows: usize, seed: u64) -> Vec<u8> {
 
 /// `attend(selection bytes)` must return the same output bytes for the canonical selection and any permutation of
 /// each row's ids (three seeds). The first differing row / head / dim is reported.
-fn check_order_independent(attend: &mut dyn FnMut(&[u8]) -> Vec<f32>, sel: &[u8], rows: usize) -> Check {
+fn check_order_independent(
+    attend: &mut dyn FnMut(&[u8]) -> Vec<f32>,
+    sel: &[u8],
+    rows: usize,
+) -> Check {
     let base = attend(&sel[..rows * CAP * 4]);
     for seed in [1u64, 2, 3] {
         let perm = permute_rows(sel, rows, seed);
         if perm == sel[..rows * CAP * 4] {
-            return fail("order.vacuous", "permutation left the selection unchanged".into());
+            return fail(
+                "order.vacuous",
+                "permutation left the selection unchanged".into(),
+            );
         }
         let got = attend(&perm);
         if let Some(i) = (0..base.len()).find(|&i| base[i].to_bits() != got[i].to_bits()) {
             let (row, rem) = (i / (AH * HD), i % (AH * HD));
             return fail(
                 "order.bytes",
-                format!("seed {seed}: row {row} head {} dim {}: {:e} vs {:e}", rem / HD, rem % HD, base[i], got[i]),
+                format!(
+                    "seed {seed}: row {row} head {} dim {}: {:e} vs {:e}",
+                    rem / HD,
+                    rem % HD,
+                    base[i],
+                    got[i]
+                ),
             );
         }
     }
@@ -2174,7 +2813,11 @@ fn order_independence_fixture_on_the_incumbent() {
     // (a) the incumbent attends in list order: it is order-DEPENDENT, which makes the fixture non-vacuous
     {
         let mut att = |bytes: &[u8]| run_attention(&mut gpu, &ag, bytes, r, p, Attn::GatheredPm);
-        must_fail("incumbent attends in list order", "order.bytes", check_order_independent(&mut att, &sel_b, r));
+        must_fail(
+            "incumbent attends in list order",
+            "order.bytes",
+            check_order_independent(&mut att, &sel_b, r),
+        );
     }
     // ... but every permutation stays within the screening limits of the f64 reference (rounding order only)
     let ids = bytes_i32(&sel_b);
@@ -2183,7 +2826,8 @@ fn order_independence_fixture_on_the_incumbent() {
     for seed in [1u64, 2] {
         let perm = permute_rows(&sel_b, r, seed);
         let out = run_attention(&mut gpu, &ag, &perm, r, p, Attn::GatheredPm);
-        let m = check_attention(&out, &refs).unwrap_or_else(|f| panic!("permuted ids vs f64: {f:?}"));
+        let m =
+            check_attention(&out, &refs).unwrap_or_else(|f| panic!("permuted ids vs f64: {f:?}"));
         println!("order fixture: permuted (seed {seed}) vs f64 rms_rel {:.5} (list order rms_rel is the same class)", m.rms_rel);
     }
     // (b) positive control of the checker: sort each row ascending before attending (what F must do internally)
@@ -2192,7 +2836,8 @@ fn order_independence_fixture_on_the_incumbent() {
             let sorted = to_set_form(bytes, r);
             run_attention(&mut gpu, &ag, &sorted, r, p, Attn::GatheredPm)
         };
-        check_order_independent(&mut att, &sel_b, r).expect("positive control: ascending-visit wrapper is order independent");
+        check_order_independent(&mut att, &sel_b, r)
+            .expect("positive control: ascending-visit wrapper is order independent");
     }
     ag.free(&mut gpu);
     sg.free(&mut gpu);
@@ -2251,7 +2896,11 @@ fn e4m3_encode(x: f32) -> u8 {
             best_err = err;
         }
     }
-    best | if x.is_sign_negative() && best != 0 { 0x80 } else { 0 }
+    best | if x.is_sign_negative() && best != 0 {
+        0x80
+    } else {
+        0
+    }
 }
 
 /// The frozen candidate law and its planted violations.
@@ -2266,14 +2915,23 @@ struct Law {
     /// sigmoid gate divisions applied to the merged output; 1 is the law
     gate_times: usize,
 }
-const LAW: Law = Law { alpha: true, mask_pad: true, waves: 4, gate_times: 1 };
+const LAW: Law = Law {
+    alpha: true,
+    mask_pad: true,
+    waves: 4,
+    gate_times: 1,
+};
 
 /// One row, all 16 heads: Q quantised per head to E4M3 (`maxabs / 448`, 1 for an all-zero head), K codes exact with the
 /// per-token F16 scale applied after the F32 dot (`* kscale * qscale / 16`), tiles of 16 keys in ASCENDING physical
 /// token order, wave `w` owns tiles `w, w+4, ...` with its own online softmax `(m, l, O)`, `P` rounded to F16 for PV
 /// against `round_f16(code * vscale)`, the four partitions merged once in wave order, gate applied once.
 fn cpu_candidate_row(l: &Layer, row: usize, ids: &[i32], v: usize, law: Law) -> Vec<f64> {
-    let mut toks: Vec<usize> = ids.iter().filter(|&&t| t >= 0 && (t as usize) < v).map(|&t| t as usize).collect();
+    let mut toks: Vec<usize> = ids
+        .iter()
+        .filter(|&&t| t >= 0 && (t as usize) < v)
+        .map(|&t| t as usize)
+        .collect();
     toks.sort_unstable();
     let group = AH / KVH;
     let mut out = vec![0f64; AH * HD];
@@ -2283,23 +2941,31 @@ fn cpu_candidate_row(l: &Layer, row: usize, ids: &[i32], v: usize, law: Law) -> 
     for h in 0..AH {
         let kvh = h / group;
         let qrow = &l.qgate[row * AH * 2 * HD + h * 2 * HD..row * AH * 2 * HD + h * 2 * HD + HD];
-        let gate = &l.qgate[row * AH * 2 * HD + h * 2 * HD + HD..row * AH * 2 * HD + (h + 1) * 2 * HD];
+        let gate =
+            &l.qgate[row * AH * 2 * HD + h * 2 * HD + HD..row * AH * 2 * HD + (h + 1) * 2 * HD];
         let maxabs = qrow.iter().fold(0f32, |m, x| m.max(x.abs()));
         let qscale = if maxabs == 0.0 { 1.0 } else { maxabs / 448.0 };
-        let qd: Vec<f32> = qrow.iter().map(|&x| e4m3(e4m3_encode(x / qscale))).collect();
+        let qd: Vec<f32> = qrow
+            .iter()
+            .map(|&x| e4m3(e4m3_encode(x / qscale)))
+            .collect();
         let tiles = toks.len().div_ceil(16);
         let mut m = [f64::NEG_INFINITY; 4];
         let mut lsum = [0f64; 4];
         let mut o = vec![[0f64; HD]; 4];
         for t in 0..tiles {
             let w = t % 4;
-            let slots: Vec<Option<usize>> = (0..16).map(|i| toks.get(t * 16 + i).copied()).collect();
+            let slots: Vec<Option<usize>> =
+                (0..16).map(|i| toks.get(t * 16 + i).copied()).collect();
             let mut s = [f64::NEG_INFINITY; 16];
             for (i, tok) in slots.iter().enumerate() {
                 match *tok {
                     Some(tk) => {
                         let kr = &l.keys[tk * KV_ROW..(tk + 1) * KV_ROW];
-                        let ks = f16_f32(u16::from_le_bytes([kr[KVH * HD + 2 * kvh], kr[KVH * HD + 2 * kvh + 1]]));
+                        let ks = f16_f32(u16::from_le_bytes([
+                            kr[KVH * HD + 2 * kvh],
+                            kr[KVH * HD + 2 * kvh + 1],
+                        ]));
                         let mut dot = 0f32;
                         for d in 0..HD {
                             dot += e4m3(kr[kvh * HD + d]) * qd[d];
@@ -2315,9 +2981,19 @@ fn cpu_candidate_row(l: &Layer, row: usize, ids: &[i32], v: usize, law: Law) -> 
             }
             let mt = s.iter().cloned().fold(f64::NEG_INFINITY, f64::max);
             let m_new = m[w].max(mt);
-            let a = if law.alpha && m[w] != f64::NEG_INFINITY { (m[w] - m_new).exp() } else if m[w] == f64::NEG_INFINITY { 0.0 } else { 1.0 };
+            let a = if law.alpha && m[w] != f64::NEG_INFINITY {
+                (m[w] - m_new).exp()
+            } else if m[w] == f64::NEG_INFINITY {
+                0.0
+            } else {
+                1.0
+            };
             // `alpha` omitted: l is still rescaled by the true factor, O is not (the planted fault is on O only)
-            let a_l = if m[w] == f64::NEG_INFINITY { 0.0 } else { (m[w] - m_new).exp() };
+            let a_l = if m[w] == f64::NEG_INFINITY {
+                0.0
+            } else {
+                (m[w] - m_new).exp()
+            };
             let mut tl = 0f64;
             let mut acc = vec![0f64; HD];
             for (i, tok) in slots.iter().enumerate() {
@@ -2329,7 +3005,10 @@ fn cpu_candidate_row(l: &Layer, row: usize, ids: &[i32], v: usize, law: Law) -> 
                 if let Some(tk) = *tok {
                     let ph = round_f16(p as f32) as f64;
                     let vr = &l.values[tk * KV_ROW..(tk + 1) * KV_ROW];
-                    let vs = f16_f32(u16::from_le_bytes([vr[KVH * HD + 2 * kvh], vr[KVH * HD + 2 * kvh + 1]]));
+                    let vs = f16_f32(u16::from_le_bytes([
+                        vr[KVH * HD + 2 * kvh],
+                        vr[KVH * HD + 2 * kvh + 1],
+                    ]));
                     for d in 0..HD {
                         acc[d] += ph * round_f16(e4m3(vr[kvh * HD + d]) * vs) as f64;
                     }
@@ -2362,10 +3041,19 @@ fn cpu_candidate_row(l: &Layer, row: usize, ids: &[i32], v: usize, law: Law) -> 
     out
 }
 
-fn candidate_refs(l: &Layer, p: usize, sel: &[i32], rows: &[usize], law: Law) -> Vec<(usize, Vec<f64>)> {
+fn candidate_refs(
+    l: &Layer,
+    p: usize,
+    sel: &[i32],
+    rows: &[usize],
+    law: Law,
+) -> Vec<(usize, Vec<f64>)> {
     par_rows(rows.len(), |i| {
         let r = rows[i];
-        (r, cpu_candidate_row(l, r, &sel[r * CAP..(r + 1) * CAP], p + r + 1, law))
+        (
+            r,
+            cpu_candidate_row(l, r, &sel[r * CAP..(r + 1) * CAP], p + r + 1, law),
+        )
     })
 }
 
@@ -2377,7 +3065,10 @@ const LAW_RMS: f64 = 1.0e-3;
 fn check_law(got: &[f32], law_refs: &[(usize, Vec<f64>)]) -> Check {
     let m = compare_attention(got, law_refs)?;
     if m.max_abs > LAW_MAX_ABS * m.max_ref.max(ABS_FLOOR) {
-        return fail("law.max_abs", format!("{:.3e} > {LAW_MAX_ABS} x {:.3e}", m.max_abs, m.max_ref));
+        return fail(
+            "law.max_abs",
+            format!("{:.3e} > {LAW_MAX_ABS} x {:.3e}", m.max_abs, m.max_ref),
+        );
     }
     if m.rms_rel > LAW_RMS {
         return fail("law.rms", format!("{:.3e} > {LAW_RMS}", m.rms_rel));
@@ -2414,17 +3105,32 @@ fn candidate_law_reference_and_tile_law_mutants() {
     let sel = run_select(&mut gpu, &sg, &s, Route::Fused);
     let ids = bytes_i32(&sel.selected[..r * CAP * 4]);
     let ag = AttnGpu::new(&mut gpu, &layer);
-    let rows: Vec<usize> = (0..r).step_by(3).chain([r - 1, 79, 80, 81, 95, 96, 97]).collect();
+    let rows: Vec<usize> = (0..r)
+        .step_by(3)
+        .chain([r - 1, 79, 80, 81, 95, 96, 97])
+        .collect();
     let f64_refs = attention_refs(&layer, p, &ids, &rows, DecodeMut::None);
     let cand = candidate_refs(&layer, p, &ids, &rows, LAW);
     let cand2 = candidate_refs(&layer, p, &ids, &rows, LAW);
-    assert_eq!(f32_bytes(&to_f32(&cand, r)), f32_bytes(&to_f32(&cand2, r)), "law reference repeat digest");
+    assert_eq!(
+        f32_bytes(&to_f32(&cand, r)),
+        f32_bytes(&to_f32(&cand2, r)),
+        "law reference repeat digest"
+    );
     // positive controls: the law agrees with the f64 reference within the screening limits (quantised Q), the
     // incumbent agrees with the f64 reference far tighter; both reported side by side
-    let inc = run_attention(&mut gpu, &ag, &sel.selected[..r * CAP * 4], r, p, Attn::GatheredPm);
+    let inc = run_attention(
+        &mut gpu,
+        &ag,
+        &sel.selected[..r * CAP * 4],
+        r,
+        p,
+        Attn::GatheredPm,
+    );
     let mi = check_attention(&inc, &f64_refs).expect("positive control: incumbent vs f64");
     let law_as_out = to_f32(&cand, r);
-    let mc = check_attention(&law_as_out, &f64_refs).unwrap_or_else(|f| panic!("positive control: candidate law vs f64: {f:?}"));
+    let mc = check_attention(&law_as_out, &f64_refs)
+        .unwrap_or_else(|f| panic!("positive control: candidate law vs f64: {f:?}"));
     println!(
         "error vs f64 (low-score short-row layer): incumbent gathered-PM max_abs/max|ref| {:.4} rms_rel {:.5} worst_row {:.5} | candidate law max_abs/max|ref| {:.4} rms_rel {:.5} worst_row {:.5}",
         mi.max_abs / mi.max_ref, mi.rms_rel, mi.worst_row_rel, mc.max_abs / mc.max_ref, mc.rms_rel, mc.worst_row_rel
@@ -2432,17 +3138,42 @@ fn candidate_law_reference_and_tile_law_mutants() {
     check_law(&law_as_out, &cand).expect("positive control: law vs itself");
     // the planted tile-law violations: each must trip the law check (and the screening limits where large enough)
     for (name, law) in [
-        ("alpha omitted on O", Law { alpha: false, ..LAW }),
-        ("padded zeros in the softmax", Law { mask_pad: false, ..LAW }),
+        (
+            "alpha omitted on O",
+            Law {
+                alpha: false,
+                ..LAW
+            },
+        ),
+        (
+            "padded zeros in the softmax",
+            Law {
+                mask_pad: false,
+                ..LAW
+            },
+        ),
         ("a dropped wave", Law { waves: 3, ..LAW }),
-        ("double sigmoid", Law { gate_times: 2, ..LAW }),
+        (
+            "double sigmoid",
+            Law {
+                gate_times: 2,
+                ..LAW
+            },
+        ),
     ] {
         let bad = candidate_refs(&layer, p, &ids, &rows, law);
         let bad_out = to_f32(&bad, r);
-        let f = check_law(&bad_out, &cand).expect_err(&format!("tile-law mutant `{name}` passed the law check"));
+        let f = check_law(&bad_out, &cand)
+            .expect_err(&format!("tile-law mutant `{name}` passed the law check"));
         assert!(f.name.starts_with("law."), "{name}: {f:?}");
-        let screen = check_attention(&bad_out, &f64_refs).err().map(|f| f.name).unwrap_or("passes screening");
-        println!("negative control tile law: {name:<28} -> {} ({}); screening limits: {screen}", f.name, f.detail);
+        let screen = check_attention(&bad_out, &f64_refs)
+            .err()
+            .map(|f| f.name)
+            .unwrap_or("passes screening");
+        println!(
+            "negative control tile law: {name:<28} -> {} ({}); screening limits: {screen}",
+            f.name, f.detail
+        );
     }
     ag.free(&mut gpu);
     sg.free(&mut gpu);
