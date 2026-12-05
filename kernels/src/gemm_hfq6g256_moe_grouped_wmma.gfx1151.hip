@@ -20,6 +20,30 @@
 
 typedef _Float16 __attribute__((ext_vector_type(16))) half16_t;
 typedef float    __attribute__((ext_vector_type(8)))  float8_t;
+typedef _Float16 __attribute__((ext_vector_type(2))) hfq6_half2_t;
+typedef unsigned int __attribute__((ext_vector_type(8))) hfq6_uint8_t;
+
+__device__ __forceinline__ hfq6_half2_t dequant_pair(unsigned int mantissas, hfq6_half2_t sc,
+                                                    hfq6_half2_t zp) {
+    // At 1024, each FP16 mantissa increment represents one integer.
+    const auto codes = __builtin_bit_cast(hfq6_half2_t, 0x64006400u | mantissas) - (_Float16)1024;
+    return sc * codes + zp;
+}
+
+__device__ __forceinline__ half16_t dequant_tile(const unsigned int* p, hfq6_half2_t sc, hfq6_half2_t zp) {
+    const unsigned int a = p[0], b = p[1], c = p[2];
+    const unsigned int bytes[4] = {a, (b << 8) | (a >> 24), (c << 16) | (b >> 16), c >> 8};
+    hfq6_uint8_t tile;
+    #pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        const unsigned int d = bytes[i];
+        const unsigned int lo = (d & 0x3fu) | ((d & 0xfc0u) << 10);
+        const unsigned int hi = ((d >> 12) & 0x3fu) | ((d >> 2) & 0x003f0000u);
+        tile[2*i] = __builtin_bit_cast(unsigned int, dequant_pair(lo, sc, zp));
+        tile[2*i+1] = __builtin_bit_cast(unsigned int, dequant_pair(hi, sc, zp));
+    }
+    return __builtin_bit_cast(half16_t, tile);
+}
 
 // `x_row_div` controls how sorted_slot_index maps to X_src rows:
 //   gate_up: X_src = x_rot_batch[N x K], x_row_div = K_TOP -> x_row = flat / K_TOP
@@ -66,50 +90,20 @@ extern "C" __global__ void gemm_hfq6g256_moe_grouped_wmma_gfx1151(
 
     for (int g = 0; g < groups_per_row; g++) {
         const char* gp = row_base + g * 200;
-        _Float16 sc_h = (_Float16)__builtin_bit_cast(float, *(const unsigned int*)(gp));
-        _Float16 zp_h = (_Float16)__builtin_bit_cast(float, *(const unsigned int*)(gp + 4));
+        hfq6_half2_t sc = (_Float16)__builtin_bit_cast(float, *(const unsigned int*)(gp));
+        hfq6_half2_t zp = (_Float16)__builtin_bit_cast(float, *(const unsigned int*)(gp + 4));
         const _Float16* xg = (x_base != nullptr) ? (x_base + g * 256) : nullptr;
 
-        for (int kt = 0; kt < 16; kt += 2) {
-            const int byte_off_a = kt * 12;
-            const int byte_off_b = (kt + 1) * 12;
-            const unsigned char* dp_a = (const unsigned char*)(gp + 8 + byte_off_a);
-            const unsigned char* dp_b = (const unsigned char*)(gp + 8 + byte_off_b);
-
-            unsigned int d0a = *(const unsigned int*)(dp_a);
-            unsigned int d1a = *(const unsigned int*)(dp_a + 3);
-            unsigned int d2a = *(const unsigned int*)(dp_a + 6);
-            unsigned int d3a = *(const unsigned int*)(dp_a + 9);
-            unsigned int d0b = *(const unsigned int*)(dp_b);
-            unsigned int d1b = *(const unsigned int*)(dp_b + 3);
-            unsigned int d2b = *(const unsigned int*)(dp_b + 6);
-            unsigned int d3b = *(const unsigned int*)(dp_b + 9);
-
-            half16_t b_a, b_b;
-            if (xg != nullptr) {
-                b_a = *(const half16_t*)(xg + kt * 16);
-                b_b = *(const half16_t*)(xg + (kt + 1) * 16);
-            } else {
-                b_a = zero_b;
-                b_b = zero_b;
+        for (int kt = 0; kt < 16; kt += 4) {
+            // Read four K tiles ahead without crossing the end of the packed group.
+            unsigned int p[12];
+            __builtin_memcpy(p, gp + 8 + kt * 12, sizeof(p));
+            #pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                half16_t b = xg ? *(const half16_t*)(xg + (kt + j) * 16) : zero_b;
+                const half16_t a = dequant_tile(p + 3*j, sc, zp);
+                acc = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a, b, acc);
             }
-
-            half16_t a_reg;
-            #define DQ6(reg, i, dw, sh) reg[i] = sc_h * (_Float16)(float)(((dw) >> (sh)) & 63u) + zp_h
-            DQ6(a_reg, 0,  d0a, 0);  DQ6(a_reg, 1,  d0a, 6);  DQ6(a_reg, 2,  d0a, 12); DQ6(a_reg, 3,  d0a, 18);
-            DQ6(a_reg, 4,  d1a, 0);  DQ6(a_reg, 5,  d1a, 6);  DQ6(a_reg, 6,  d1a, 12); DQ6(a_reg, 7,  d1a, 18);
-            DQ6(a_reg, 8,  d2a, 0);  DQ6(a_reg, 9,  d2a, 6);  DQ6(a_reg, 10, d2a, 12); DQ6(a_reg, 11, d2a, 18);
-            DQ6(a_reg, 12, d3a, 0);  DQ6(a_reg, 13, d3a, 6);  DQ6(a_reg, 14, d3a, 12); DQ6(a_reg, 15, d3a, 18);
-
-            acc = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a_reg, b_a, acc);
-
-            DQ6(a_reg, 0,  d0b, 0);  DQ6(a_reg, 1,  d0b, 6);  DQ6(a_reg, 2,  d0b, 12); DQ6(a_reg, 3,  d0b, 18);
-            DQ6(a_reg, 4,  d1b, 0);  DQ6(a_reg, 5,  d1b, 6);  DQ6(a_reg, 6,  d1b, 12); DQ6(a_reg, 7,  d1b, 18);
-            DQ6(a_reg, 8,  d2b, 0);  DQ6(a_reg, 9,  d2b, 6);  DQ6(a_reg, 10, d2b, 12); DQ6(a_reg, 11, d2b, 18);
-            DQ6(a_reg, 12, d3b, 0);  DQ6(a_reg, 13, d3b, 6);  DQ6(a_reg, 14, d3b, 12); DQ6(a_reg, 15, d3b, 18);
-            #undef DQ6
-
-            acc = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a_reg, b_b, acc);
         }
     }
 
