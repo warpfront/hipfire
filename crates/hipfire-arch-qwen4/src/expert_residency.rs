@@ -4402,42 +4402,84 @@ pub fn ep_chunk_fit_pick(
     best.filter(|(_, plan)| plan.layers >= current_layers + EP_CHUNK_FIT_MIN_GAIN_LAYERS)
 }
 
-/// The smallest prefill chunk a residency-first single-device placement
-/// ([`residency_first_rungs`]) may take: the rung the post-load chunk search
-/// settles on when every expert layer is resident and the forward scratch is
-/// what the leftover VRAM must hold. Below it a prompt pays more chunk
-/// launches for no further residency.
-pub const RESIDENCY_FIRST_MIN_CHUNK_ROWS: usize = 2048;
-
-/// The chunk rungs a residency-first placement tries below `requested`,
-/// largest first: the admission ladder's own rungs
-/// ([`crate::gpu_forward::qwen4_prefill_chunk_rungs`]) strictly below the
-/// request and no smaller than [`RESIDENCY_FIRST_MIN_CHUNK_ROWS`]. Empty when
-/// the request is already at or below that floor.
-pub fn residency_first_rungs(requested: usize) -> impl Iterator<Item = usize> {
-    crate::gpu_forward::qwen4_prefill_chunk_rungs(requested)
-        .skip(1)
-        .filter(|&rows| rows >= RESIDENCY_FIRST_MIN_CHUNK_ROWS)
+/// How a residency-first single-device placement ([`residency_first_chunk`]) trades the prefill
+/// chunk for resident expert layers.
+///
+/// A routed-expert layer left in host RAM is read in place by the grouped GEMMs and costs about
+/// 0.2-0.4 ms per prompt row per layer on a narrow link, whatever the chunk (measured on a 24 GiB
+/// gfx1100 running the 35B-A3B at a 131K-token context: pp18432 4,412 tok/s with all 40 trunk
+/// layers resident, 2,114 with 39, 700 with 37, 409 with 27), so one layer costs more than any
+/// chunk shrink: a 1024-row chunk with every layer resident runs 4,049 tok/s on the same load.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ResidencyFirstPolicy {
+    /// The smallest chunk a rung may take.
+    pub min_chunk_rows: usize,
+    /// When no rung places every layer, still take the rung that places the most (the request's
+    /// own count excluded), rather than keep the request.
+    pub layers_first: bool,
 }
 
-/// The largest chunk below `requested` at which `resident_at` holds every
-/// expert layer resident, or `None` when the request itself already does (the
-/// placement is then unchanged) or no rung does (the placement keeps the
-/// request, whatever it places). `resident_at(rows)` is the placement's own
-/// all-layers verdict from the census sized at `rows`.
+impl ResidencyFirstPolicy {
+    /// Geometries the sealed S1 slow-link prefill serves (Flash-Next): the largest rung of the
+    /// post-load chunk search's own ladder (no smaller than 2048 rows, below which a prompt pays
+    /// more chunk launches for no further residency) that places every layer, else the request.
+    pub const ALL_OR_NOTHING: Self = Self {
+        min_chunk_rows: 2048,
+        layers_first: false,
+    };
+    /// Geometries with no sealed S1 route (the 35B-A3B): the same search down to 1024 rows, and
+    /// the rung placing the most layers when none places them all.
+    pub const LAYERS_FIRST: Self = Self {
+        min_chunk_rows: 1024,
+        layers_first: true,
+    };
+}
+
+/// The chunk rungs a residency-first placement tries below `requested`, largest first: the
+/// admission ladder's own rungs ([`crate::gpu_forward::qwen4_prefill_chunk_rungs`]) strictly
+/// below the request, then 1024 rows, none smaller than `policy.min_chunk_rows`. Empty when the
+/// request is already at or below that floor.
+pub fn residency_first_rungs(
+    requested: usize,
+    policy: ResidencyFirstPolicy,
+) -> impl Iterator<Item = usize> {
+    crate::gpu_forward::qwen4_prefill_chunk_rungs(requested)
+        .skip(1)
+        .chain(std::iter::once(1024).filter(move |&rows| rows < requested))
+        .filter(move |&rows| rows >= policy.min_chunk_rows)
+}
+
+/// The chunk below `requested` a residency-first placement takes, or `None` when the request
+/// keeps its placement. `layers_at(rows)` is the number of trunk expert layers the placement
+/// keeps resident from the census sized at `rows` (`all_layers` or more: every layer). `None`
+/// when the request already places every layer, or no rung improves on it
+/// ([`ResidencyFirstPolicy::layers_first`] off: no rung places every layer). Otherwise the
+/// largest rung that places every layer, or under `layers_first` the rung placing the most
+/// (the larger rung on a tie).
 pub fn residency_first_chunk(
     requested: usize,
-    mut resident_at: impl FnMut(usize) -> Result<bool, String>,
+    all_layers: usize,
+    policy: ResidencyFirstPolicy,
+    mut layers_at: impl FnMut(usize) -> Result<usize, String>,
 ) -> Result<Option<usize>, String> {
-    if residency_first_rungs(requested).next().is_none() || resident_at(requested)? {
+    if residency_first_rungs(requested, policy).next().is_none() {
         return Ok(None);
     }
-    for rows in residency_first_rungs(requested) {
-        if resident_at(rows)? {
+    let held = layers_at(requested)?;
+    if held >= all_layers {
+        return Ok(None);
+    }
+    let mut best: Option<(usize, usize)> = None;
+    for rows in residency_first_rungs(requested, policy) {
+        let layers = layers_at(rows)?;
+        if layers >= all_layers {
             return Ok(Some(rows));
         }
+        if policy.layers_first && layers > held && best.map_or(true, |(_, most)| layers > most) {
+            best = Some((rows, layers));
+        }
     }
-    Ok(None)
+    Ok(best.map(|(rows, _)| rows))
 }
 
 /// The one load line of an auto-fit that moved the chunk.
@@ -11844,55 +11886,159 @@ mod decode_share_stage_tests {
 mod residency_first_tests {
     use super::*;
 
+    const ALL: usize = 40;
+    const SEALED: ResidencyFirstPolicy = ResidencyFirstPolicy::ALL_OR_NOTHING;
+    const A3B: ResidencyFirstPolicy = ResidencyFirstPolicy::LAYERS_FIRST;
+
     #[test]
     fn rungs_are_the_admission_ladder_below_the_request_and_never_under_the_floor() {
-        let rungs = |requested| residency_first_rungs(requested).collect::<Vec<_>>();
-        assert_eq!(rungs(8192), [4096, 2048]);
-        assert_eq!(rungs(16384), [8192, 4096, 2048]);
-        assert_eq!(rungs(4096), [2048]);
+        let rungs =
+            |requested, policy| residency_first_rungs(requested, policy).collect::<Vec<_>>();
+        assert_eq!(rungs(8192, SEALED), [4096, 2048]);
+        assert_eq!(rungs(16384, SEALED), [8192, 4096, 2048]);
+        assert_eq!(rungs(4096, SEALED), [2048]);
         // At or below the floor there is nothing to try.
-        assert!(rungs(2048).is_empty());
-        assert!(rungs(1536).is_empty());
-        assert!(rungs(256).is_empty());
-        // Every rung is one of the admission search's own.
+        assert!(rungs(2048, SEALED).is_empty());
+        assert!(rungs(1536, SEALED).is_empty());
+        assert!(rungs(256, SEALED).is_empty());
+        // The layers-first floor adds the 1536 rung of the ladder and the 1024-row rung.
+        assert_eq!(rungs(8192, A3B), [4096, 2048, 1536, 1024]);
+        assert_eq!(rungs(16384, A3B), [8192, 4096, 2048, 1536, 1024]);
+        assert_eq!(rungs(4096, A3B), [2048, 1536, 1024]);
+        assert_eq!(rungs(2048, A3B), [1536, 1024]);
+        assert_eq!(rungs(1536, A3B), [1024]);
+        assert!(rungs(1024, A3B).is_empty());
+        assert!(rungs(768, A3B).is_empty());
+        // Every rung above the layers-first floor is one of the admission search's own.
         for requested in [3072, 8192, 16384] {
             let admission: Vec<_> =
                 crate::gpu_forward::qwen4_prefill_chunk_rungs(requested).collect();
-            for rows in rungs(requested) {
+            for rows in rungs(requested, SEALED) {
                 assert!(admission.contains(&rows), "{rows} of {requested}");
-                assert!(rows >= RESIDENCY_FIRST_MIN_CHUNK_ROWS && rows < requested);
+                assert!(rows >= SEALED.min_chunk_rows && rows < requested);
+            }
+            for rows in rungs(requested, A3B) {
+                assert!(rows >= A3B.min_chunk_rows && rows < requested);
             }
         }
     }
 
     #[test]
     fn the_chunk_is_the_largest_rung_that_places_every_layer() {
-        let pick = |fits_from: usize| {
-            let mut asked = Vec::new();
-            let picked = residency_first_chunk(8192, |rows| {
-                asked.push(rows);
-                Ok(rows <= fits_from)
-            })
-            .unwrap();
-            (picked, asked)
+        for policy in [SEALED, A3B] {
+            let pick = |fits_from: usize| {
+                let mut asked = Vec::new();
+                let picked = residency_first_chunk(8192, ALL, policy, |rows| {
+                    asked.push(rows);
+                    Ok(if rows <= fits_from { ALL } else { 30 })
+                })
+                .unwrap();
+                (picked, asked)
+            };
+            // The request already places every layer: unchanged, no rung is asked.
+            assert_eq!(pick(8192), (None, vec![8192]));
+            // Only 4096 fits: the largest fitting rung.
+            assert_eq!(pick(4096), (Some(4096), vec![8192, 4096]));
+            // Only 2048 fits.
+            assert_eq!(pick(2048), (Some(2048), vec![8192, 4096, 2048]));
+        }
+        // 1024 rows is a rung of the layers-first policy only.
+        let mut asked = Vec::new();
+        let picked = residency_first_chunk(8192, ALL, A3B, |rows| {
+            asked.push(rows);
+            Ok(if rows <= 1024 { ALL } else { 39 })
+        })
+        .unwrap();
+        assert_eq!(picked, Some(1024));
+        assert_eq!(asked, [8192, 4096, 2048, 1536, 1024]);
+        let picked = residency_first_chunk(8192, ALL, SEALED, |rows| {
+            Ok(if rows <= 1024 { ALL } else { 39 })
+        })
+        .unwrap();
+        assert_eq!(
+            picked, None,
+            "the sealed policy keeps the request when 2048 does not fit"
+        );
+    }
+
+    /// The 35B-A3B on a 24 GiB gfx1100 at a 131K-token context, layers kept by the placement at
+    /// each chunk (the logged loads: 27 at the 8192-row request, 35 at 4096, 39 at 2048 and 1536,
+    /// 40 at 1024).
+    fn a3b_131k_layers(rows: usize) -> usize {
+        match rows {
+            8192 => 27,
+            4096 => 35,
+            2048 | 1536 => 39,
+            1024 => 40,
+            other => panic!("no rung {other}"),
+        }
+    }
+
+    #[test]
+    fn the_131k_context_load_takes_the_1024_rung_under_layers_first_and_keeps_the_request_otherwise(
+    ) {
+        let picked =
+            residency_first_chunk(8192, ALL, A3B, |rows| Ok(a3b_131k_layers(rows))).unwrap();
+        assert_eq!(picked, Some(1024));
+        // 4096 and 2048 are asked in order; the floor of the sealed policy never reaches 1024.
+        let mut asked = Vec::new();
+        let picked = residency_first_chunk(8192, ALL, SEALED, |rows| {
+            asked.push(rows);
+            Ok(a3b_131k_layers(rows))
+        })
+        .unwrap();
+        assert_eq!(picked, None);
+        assert_eq!(asked, [8192, 4096, 2048]);
+    }
+
+    #[test]
+    fn when_no_rung_places_every_layer_layers_first_takes_the_rung_placing_the_most() {
+        // A longer context: 27 at the request, then 35, 37, 38, 38.
+        let layers = |rows: usize| match rows {
+            8192 => 27,
+            4096 => 35,
+            2048 => 37,
+            1536 | 1024 => 38,
+            other => panic!("no rung {other}"),
         };
-        // The request already places every layer: unchanged, no rung is asked.
-        assert_eq!(pick(8192), (None, vec![8192]));
-        // Only 4096 fits: the largest fitting rung.
-        assert_eq!(pick(4096), (Some(4096), vec![8192, 4096]));
-        // Only 2048 fits.
-        assert_eq!(pick(2048), (Some(2048), vec![8192, 4096, 2048]));
-        // No rung fits: the request stays.
-        assert_eq!(pick(1536), (None, vec![8192, 4096, 2048]));
+        // The larger rung wins the 38-layer tie: nothing is gained by shrinking further.
+        assert_eq!(
+            residency_first_chunk(8192, ALL, A3B, |r| Ok(layers(r))).unwrap(),
+            Some(1536)
+        );
+        // Under the all-or-nothing policy no rung is taken.
+        assert_eq!(
+            residency_first_chunk(8192, ALL, SEALED, |r| Ok(layers(r))).unwrap(),
+            None
+        );
+        // A rung that gains no layer is never taken.
+        assert_eq!(
+            residency_first_chunk(8192, ALL, A3B, |_| Ok(27)).unwrap(),
+            None
+        );
+        // The request itself being the best is never replaced.
+        let layers = |rows: usize| if rows == 8192 { 36 } else { 30 };
+        assert_eq!(
+            residency_first_chunk(8192, ALL, A3B, |r| Ok(layers(r))).unwrap(),
+            None
+        );
     }
 
     #[test]
     fn a_request_at_the_floor_asks_nothing() {
         let mut asked = 0;
         for requested in [2048, 1536, 768] {
-            let picked = residency_first_chunk(requested, |_| {
+            let picked = residency_first_chunk(requested, ALL, SEALED, |_| {
                 asked += 1;
-                Ok(true)
+                Ok(ALL)
+            })
+            .unwrap();
+            assert_eq!(picked, None);
+        }
+        for requested in [1024, 768] {
+            let picked = residency_first_chunk(requested, ALL, A3B, |_| {
+                asked += 1;
+                Ok(ALL)
             })
             .unwrap();
             assert_eq!(picked, None);
@@ -11902,9 +12048,9 @@ mod residency_first_tests {
 
     #[test]
     fn a_failed_census_fails_the_choice() {
-        let error = residency_first_chunk(8192, |rows| {
+        let error = residency_first_chunk(8192, ALL, SEALED, |rows| {
             if rows == 8192 {
-                Ok(false)
+                Ok(30)
             } else {
                 Err(format!("census at {rows}"))
             }
