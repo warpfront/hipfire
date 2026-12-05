@@ -19931,11 +19931,16 @@ impl Gpu {
         k: usize,
     ) -> HipResult<()> {
         self.bind_thread()?;
-        self.ensure_kernel(
-            "gemv_bf16_xf32",
-            kernels::gemv_bf16_xf32_src(self.arch_caps.is_gfx1151()),
-            "gemv_bf16_xf32",
-        )?;
+        // Qwen4 35B-A3B single-token PLE projections (M = 2048 / 8192 at K = 2048, exact
+        // gfx1201): the K = 2048 decode kernel over one matrix, byte-identical to the incumbent.
+        let dec35 = self.arch_caps.is_gfx1201() && k == 2048 && matches!(m, 2048 | 8192);
+        if !dec35 {
+            self.ensure_kernel(
+                "gemv_bf16_xf32",
+                kernels::gemv_bf16_xf32_src(self.arch_caps.is_gfx1151()),
+                "gemv_bf16_xf32",
+            )?;
+        }
         #[cfg(feature = "lab")]
         self.lab_observe_projection(crate::dispatch::LabProjectionLaunch {
             symbol: "gemv_bf16_xf32",
@@ -19951,6 +19956,17 @@ impl Gpu {
             block: [32, 1, 1],
             shared_mem: 0,
         })?;
+        if dec35 {
+            return self.launch_bf16_x4_k2048_dec(
+                [
+                    (weight, y, m),
+                    (weight, y, 0),
+                    (weight, y, 0),
+                    (weight, y, 0),
+                ],
+                x,
+            );
+        }
 
         let w_ptr = weight.buf.as_ptr();
         let x_ptr = x.buf.as_ptr();
@@ -20006,6 +20022,11 @@ impl Gpu {
             ));
         }
         self.bind_thread()?;
+        // Qwen4 35B-A3B HC down (256 x 8192, `hc_act`) and block-inject (4 x 8192), exact
+        // gfx1201: the K = 8192 decode kernel, byte-identical to the incumbent.
+        if self.arch_caps.is_gfx1201() && k == 8192 && matches!(m, 4 | 256) {
+            return self.launch_bf16_k4_k8192_dec(weight, x, y, m, hc_act_scale);
+        }
         self.ensure_kernel(
             "qwen4_gemv_bf16_xf32",
             kernels::QWEN4_GEMV_BF16_XF32_SRC,
@@ -22400,6 +22421,11 @@ impl Gpu {
         k: usize,
     ) -> HipResult<()> {
         self.bind_thread()?;
+        // Qwen4 35B-A3B shared-expert down (2048 x 512), exact gfx1201: the K = 512 decode
+        // kernel, byte-identical to the incumbent.
+        if self.arch_caps.is_gfx1201() && m == 2048 && k == 512 {
+            return self.launch_bf16_scaled_add_k512_dec(weight, x, residual, scalar, m);
+        }
         const FUNC: &str = "gemv_bf16_xf32_bf16_scaled_add";
         self.ensure_kernel(
             "qwen4_gemv_bf16_xf32",
@@ -22506,11 +22532,18 @@ impl Gpu {
         k: usize,
     ) -> HipResult<()> {
         self.bind_thread()?;
-        self.ensure_kernel(
-            "qwen4_gemv_bf16_xf32",
-            kernels::QWEN4_GEMV_BF16_XF32_SRC,
-            "gemv_bf16_xf32_x4",
-        )?;
+        // Qwen4 35B-A3B router, selector and shared gate/up (256 + 1 + 512 + 512 rows at
+        // K = 2048), exact gfx1201: the K = 2048 decode kernel, byte-identical to the incumbent.
+        let dec35 = self.arch_caps.is_gfx1201()
+            && k == 2048
+            && parts.map(|(_, _, m)| m) == [256, 1, 512, 512];
+        if !dec35 {
+            self.ensure_kernel(
+                "qwen4_gemv_bf16_xf32",
+                kernels::QWEN4_GEMV_BF16_XF32_SRC,
+                "gemv_bf16_xf32_x4",
+            )?;
+        }
         #[cfg(feature = "lab")]
         self.lab_observe_projection(crate::dispatch::LabProjectionLaunch {
             symbol: "gemv_bf16_xf32_x4",
@@ -22526,6 +22559,9 @@ impl Gpu {
             block: [32, 1, 1],
             shared_mem: 0,
         })?;
+        if dec35 {
+            return self.launch_bf16_x4_k2048_dec(parts, x);
+        }
         let w = parts.map(|(w, _, _)| w.buf.as_ptr());
         let y = parts.map(|(_, y, _)| y.buf.as_ptr());
         let m = parts.map(|(_, _, m)| m as i32);
@@ -22566,6 +22602,163 @@ impl Gpu {
             0,
             &mut params,
             blob_builder,
+        )
+    }
+
+    /// Module `qwen4_gemv_bf16_xf32_dec35` entry `gemv_bf16_xf32_x4_k2048_dec`: four BF16
+    /// matrices of width 2048 over the same `x` in one launch, one wave per output row. Every row
+    /// is bitwise the [`Gpu::gemv_bf16_xf32_x4`] / [`Gpu::gemv_bf16_xf32`] value.
+    fn launch_bf16_x4_k2048_dec(
+        &mut self,
+        parts: [(&GpuTensor, &GpuTensor, usize); 4],
+        x: &GpuTensor,
+    ) -> HipResult<()> {
+        const FUNC: &str = "gemv_bf16_xf32_x4_k2048_dec";
+        self.ensure_kernel(
+            "qwen4_gemv_bf16_xf32_dec35",
+            kernels::QWEN4_GEMV_BF16_XF32_DEC35_SRC,
+            FUNC,
+        )?;
+        let w = parts.map(|(w, _, _)| w.buf.as_ptr());
+        let y = parts.map(|(_, y, _)| y.buf.as_ptr());
+        let m = parts.map(|(_, _, m)| m as i32);
+        let x_ptr = x.buf.as_ptr();
+        let rows: usize = parts.iter().map(|(_, _, m)| m).sum();
+        let mut params: Vec<*mut c_void> = Vec::with_capacity(13);
+        for p in &w {
+            params.push(p as *const _ as *mut c_void);
+        }
+        params.push(&x_ptr as *const _ as *mut c_void);
+        for p in &y {
+            params.push(p as *const _ as *mut c_void);
+        }
+        for v in &m {
+            params.push(v as *const _ as *mut c_void);
+        }
+        self.launch_maybe_blob(
+            FUNC,
+            [rows as u32, 1, 1],
+            [32, 1, 1],
+            0,
+            &mut params,
+            || {
+                let mut b = hip_bridge::KernargBlob::new();
+                for p in w {
+                    b.push_ptr(p);
+                }
+                b.push_ptr(x_ptr);
+                for p in y {
+                    b.push_ptr(p);
+                }
+                for v in m {
+                    b.push_i32(v);
+                }
+                b
+            },
+        )
+    }
+
+    /// Module `qwen4_gemv_bf16_xf32_dec35` entry `gemv_bf16_xf32_k4_k8192_dec`: the quarter-split
+    /// HC projection at K = 8192, bitwise [`Gpu::gemv_bf16_xf32_k4`] there.
+    fn launch_bf16_k4_k8192_dec(
+        &mut self,
+        weight: &GpuTensor,
+        x: &GpuTensor,
+        y: &GpuTensor,
+        m: usize,
+        hc_act_scale: Option<f32>,
+    ) -> HipResult<()> {
+        const FUNC: &str = "gemv_bf16_xf32_k4_k8192_dec";
+        self.ensure_kernel(
+            "qwen4_gemv_bf16_xf32_dec35",
+            kernels::QWEN4_GEMV_BF16_XF32_DEC35_SRC,
+            FUNC,
+        )?;
+        #[cfg(feature = "lab")]
+        self.lab_observe_projection(crate::dispatch::LabProjectionLaunch {
+            symbol: "gemv_bf16_xf32_k4",
+            family: WideTwinFamily::Bf16,
+            form: "hc_k4",
+            weights: [Some((weight, m)), None, None, None],
+            x,
+            rows: 1,
+            k: 8192,
+            scale: hc_act_scale,
+            hc_act: hc_act_scale.is_some(),
+            grid: [m as u32, 1, 1],
+            block: [128, 1, 1],
+            shared_mem: 0,
+        })?;
+        let w_ptr = weight.buf.as_ptr();
+        let x_ptr = x.buf.as_ptr();
+        let y_ptr = y.buf.as_ptr();
+        let m_val = m as i32;
+        let scale = hc_act_scale.unwrap_or(1.0);
+        let hc_act = i32::from(hc_act_scale.is_some());
+        let mut params: Vec<*mut c_void> = vec![
+            &w_ptr as *const _ as *mut c_void,
+            &x_ptr as *const _ as *mut c_void,
+            &y_ptr as *const _ as *mut c_void,
+            &m_val as *const _ as *mut c_void,
+            &scale as *const _ as *mut c_void,
+            &hc_act as *const _ as *mut c_void,
+        ];
+        self.launch_maybe_blob(FUNC, [m as u32, 1, 1], [128, 1, 1], 0, &mut params, || {
+            let mut b = hip_bridge::KernargBlob::new();
+            b.push_ptr(w_ptr);
+            b.push_ptr(x_ptr);
+            b.push_ptr(y_ptr);
+            b.push_i32(m_val);
+            b.push_f32(scale);
+            b.push_i32(hc_act);
+            b
+        })
+    }
+
+    /// Module `qwen4_gemv_bf16_xf32_dec35` entry `gemv_bf16_xf32_bf16_scaled_add_k512_dec`: the
+    /// shared-expert down fold at K = 512, two rows per wave, bitwise
+    /// [`Gpu::gemv_bf16_xf32_bf16_scaled_add`] there.
+    fn launch_bf16_scaled_add_k512_dec(
+        &mut self,
+        weight: &GpuTensor,
+        x: &GpuTensor,
+        residual: &GpuTensor,
+        scalar: &GpuTensor,
+        m: usize,
+    ) -> HipResult<()> {
+        const FUNC: &str = "gemv_bf16_xf32_bf16_scaled_add_k512_dec";
+        self.ensure_kernel(
+            "qwen4_gemv_bf16_xf32_dec35",
+            kernels::QWEN4_GEMV_BF16_XF32_DEC35_SRC,
+            FUNC,
+        )?;
+        let w_ptr = weight.buf.as_ptr();
+        let x_ptr = x.buf.as_ptr();
+        let r_ptr = residual.buf.as_ptr();
+        let s_ptr = scalar.buf.as_ptr();
+        let m_val = m as i32;
+        let mut params: Vec<*mut c_void> = vec![
+            &w_ptr as *const _ as *mut c_void,
+            &x_ptr as *const _ as *mut c_void,
+            &r_ptr as *const _ as *mut c_void,
+            &s_ptr as *const _ as *mut c_void,
+            &m_val as *const _ as *mut c_void,
+        ];
+        self.launch_maybe_blob(
+            FUNC,
+            [m.div_ceil(2) as u32, 1, 1],
+            [32, 1, 1],
+            0,
+            &mut params,
+            || {
+                let mut b = hip_bridge::KernargBlob::new();
+                b.push_ptr(w_ptr);
+                b.push_ptr(x_ptr);
+                b.push_ptr(r_ptr);
+                b.push_ptr(s_ptr);
+                b.push_i32(m_val);
+                b
+            },
         )
     }
 

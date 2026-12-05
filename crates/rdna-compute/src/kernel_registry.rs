@@ -3246,6 +3246,17 @@ pub fn entries(arch: &str, extra_flags: &str) -> Result<Vec<KernelEntry>, Regist
                     "gemv_bf16_xf32_k4_rows_allrows_m4u5"
                 ]
             );
+            // The Qwen4 35B-A3B single-token BF16 decode GEMVs (HC down / inject, router and
+            // shared gate/up, shared-expert down, PLE projections).
+            add!(
+                "qwen4_gemv_bf16_xf32_dec35",
+                kernels::QWEN4_GEMV_BF16_XF32_DEC35_SRC,
+                [
+                    "gemv_bf16_xf32_k4_k8192_dec",
+                    "gemv_bf16_xf32_x4_k2048_dec",
+                    "gemv_bf16_xf32_bf16_scaled_add_k512_dec"
+                ]
+            );
             add!(
                 "moe_route_scatter_top10_f32",
                 kernels::MOE_ROUTE_SCATTER_TOP10_F32_SRC,
@@ -13193,6 +13204,20 @@ mod tests {
                 "{module} must not be a P0 module"
             );
         }
+        // Exact gfx1201 Qwen4 35B-A3B single-token BF16 decode GEMVs.
+        const BF16_DEC35_ADDED_MODULES: [&str; 1] = ["qwen4_gemv_bf16_xf32_dec35"];
+        for module in BF16_DEC35_ADDED_MODULES {
+            assert!(
+                by_name.contains_key(module),
+                "missing BF16 dec35 module {module}"
+            );
+            assert!(
+                !expected
+                    .lines()
+                    .any(|l| l.split('\t').next() == Some(module)),
+                "{module} must not be a P0 module"
+            );
+        }
         assert_eq!(
             registry.len(),
             count
@@ -13250,7 +13275,8 @@ mod tests {
                 + INK_ROUTER_FUSED_ADDED_MODULES.len()
                 + INK_PF_PRODUCERS_ADDED_MODULES.len()
                 + R9_FA2_FLAT_ADDED_MODULES.len()
-                + R9_OWNED_BODY_ADDED_MODULES.len(),
+                + R9_OWNED_BODY_ADDED_MODULES.len()
+                + BF16_DEC35_ADDED_MODULES.len(),
             "unexpected gfx1201 inventory size"
         );
         let default_prefill = by_name
