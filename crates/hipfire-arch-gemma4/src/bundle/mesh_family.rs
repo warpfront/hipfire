@@ -205,12 +205,15 @@ impl MeshFamily for Gemma4Bundle {
     }
 
     fn prompt_rows_done(&mut self, gpus: &mut Gpus, prompt: &[u32], end: usize) -> Result<()> {
-        if self.session.as_ref().and_then(SessionDriver::next_boundary) != Some(end) {
-            return Ok(());
+        if self.session.as_ref().and_then(SessionDriver::next_boundary) == Some(end) {
+            let gpu = device(gpus)?;
+            self.with_session(|session, bundle| session.at_boundary(gpu, bundle, &prompt[..end]))
+                .unwrap_or(Ok(()))?;
         }
-        let gpu = device(gpus)?;
-        self.with_session(|session, bundle| session.at_boundary(gpu, bundle, &prompt[..end]))
-            .unwrap_or(Ok(()))
+        if end == prompt.len() {
+            self.capture_prompt_prefix(device(gpus)?)?;
+        }
+        Ok(())
     }
 
     /// Only a snapshot boundary needs the drain; the chunks between queue back
