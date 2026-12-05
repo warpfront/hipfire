@@ -3055,16 +3055,35 @@ fn qwen4_lone_request_takes_lane_for(msg: &serde_json::Value, m: &LoadedModel) -
         })
 }
 
-/// An eligible sampled AR request cannot import its sampler from a singleton.
+/// An eligible sampled AR request cannot import its sampler from a singleton:
+/// on single gfx1151 with a sampled lane store and no speculator, a lone
+/// request (`temp` > 0, resolved) enters a lane. Every condition is required.
+pub(crate) fn sampled_ar_lone_lane_admits(
+    gfx1151: bool,
+    has_speculator: bool,
+    topology: &str,
+    store_sampled: bool,
+    temp: f32,
+) -> bool {
+    gfx1151 && !has_speculator && topology == "single" && store_sampled && temp > 0.0
+}
+
+/// [`sampled_ar_lone_lane_admits`] for the loaded model and a request's
+/// resolved temperature.
 pub(crate) fn qwen4_sampled_ar_lone_lane(
     caps: &rdna_compute::arch_caps::ArchCaps,
     m: &LoadedModel,
+    temp: f32,
 ) -> bool {
-    caps.is_gfx1151()
-        && m.speculator.is_none()
-        && m.qwen4().is_some_and(|b| {
-            b.lane_topology() == "single" && b.lanes().is_some_and(|s| s.sampled())
-        })
+    m.qwen4().is_some_and(|b| {
+        sampled_ar_lone_lane_admits(
+            caps.is_gfx1151(),
+            m.speculator.is_some(),
+            b.lane_topology(),
+            b.lanes().is_some_and(|s| s.sampled()),
+            temp,
+        )
+    })
 }
 
 /// The route whose staged lanes the engine's N-request scheduler serves on
@@ -3382,8 +3401,11 @@ pub fn batch_request_eligible_for_route(
     if vmm_route {
         is_vmm_batch_request_eligible(msg, m, continuous_batch_size, serve_continuous_batch)
             && (qwen4_lone_request_takes_lane_for(msg, m)
-                || (qwen4_sampled_ar_lone_lane(caps, m)
-                    && resolve_temp_top_p(msg, m.arch_id, m.rec_temperature, m.rec_top_p).0 > 0.0)
+                || qwen4_sampled_ar_lone_lane(
+                    caps,
+                    m,
+                    resolve_temp_top_p(msg, m.arch_id, m.rec_temperature, m.rec_top_p).0,
+                )
                 || inbox.has_pending_batch_generate()
                 || g942_burst_peer(m, inbox))
     } else {
