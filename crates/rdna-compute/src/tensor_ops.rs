@@ -24196,6 +24196,212 @@ mod tests {
         }
         eprintln!("gdn_step_pair: {cases} cases bytewise identical to the per-head kernel");
     }
+
+    /// The pair-block step records into a retained PM4 body (a dispatch with a private segment
+    /// is refused, so the code object must stay scratch-free) and the body replays bytewise as
+    /// the eager launch: two layers' steps (distinct states) are captured at one position,
+    /// lowered by `prepare_pm4_prefix`, and replayed at a different position over restored
+    /// states and poisoned outputs; the Q8 state, gated output and rotation must equal the eager
+    /// launches at the replay position (the frame is a position-bound kernarg).
+    #[test]
+    #[ignore = "requires a gfx1201 GPU and working HIP toolchain"]
+    fn gdn_step_pair_retained_pm4_replay_is_bytewise_the_eager_launch() {
+        use crate::replay::{ReplayBackendRequest, ReplayController, ReplayQuiescence};
+        let Some(mut gpu) = try_gpu() else {
+            eprintln!("skip: no GPU");
+            return;
+        };
+        if !gpu.arch_caps.is_gfx1201() {
+            eprintln!("skip: needs gfx1201");
+            return;
+        }
+        let (key_heads, value_heads, dim) = (16usize, 32usize, 128usize);
+        let (qk, value) = (key_heads * dim, value_heads * dim);
+        let slot_bytes = GdnStateFormat::Q8.state_bytes(value_heads, dim, dim);
+        gpu.ensure_mq_signs().expect("signs");
+        struct Layer {
+            q: GpuTensor,
+            k: GpuTensor,
+            v: GpuTensor,
+            z: GpuTensor,
+            gate: GpuTensor,
+            beta: GpuTensor,
+            state: GpuTensor,
+            recurrent: GpuTensor,
+            out: GpuTensor,
+            rot: GpuTensor,
+            state_bytes: Vec<u8>,
+        }
+        let mut rng = FoldRng(0x5851_f42d_4c95_7f2d);
+        let norm_bits: Vec<u16> = (0..dim)
+            .map(|_| ((0.5 + (rng.unit() * 0.5 + 0.5)).to_bits() >> 16) as u16)
+            .collect();
+        let norm = fold_bf16_tensor(&mut gpu, &norm_bits);
+        let mut layers: Vec<Layer> = Vec::new();
+        for _ in 0..2 {
+            let mut data =
+                |n: usize, amp: f32| -> Vec<f32> { (0..n).map(|_| amp * rng.unit()).collect() };
+            let q = data(qk, 3.0);
+            let k = data(qk, 3.0);
+            let v = data(value, 2.0);
+            let z = data(value, 6.0);
+            let gate: Vec<f32> = (0..value_heads)
+                .map(|_| -0.3 * (rng.unit() * 0.5 + 0.5) - 0.001)
+                .collect();
+            let beta: Vec<f32> = (0..value_heads).map(|_| rng.unit() * 0.5 + 0.5).collect();
+            let mut state_bytes: Vec<u8> = (0..value_heads * dim * dim)
+                .map(|_| rng.next() as u8)
+                .collect();
+            for _ in 0..value_heads * dim {
+                let s = 0.002 + 0.05 * (rng.unit() * 0.5 + 0.5);
+                state_bytes.extend(s.to_le_bytes());
+            }
+            assert_eq!(state_bytes.len(), slot_bytes);
+            layers.push(Layer {
+                q: gpu.upload_f32(&q, &[qk]).expect("q"),
+                k: gpu.upload_f32(&k, &[qk]).expect("k"),
+                v: gpu.upload_f32(&v, &[value]).expect("v"),
+                z: gpu.upload_f32(&z, &[value]).expect("z"),
+                gate: gpu.upload_f32(&gate, &[value_heads]).expect("gate"),
+                beta: gpu.upload_f32(&beta, &[value_heads]).expect("beta"),
+                state: gpu.upload_raw(&state_bytes, &[slot_bytes]).expect("state"),
+                recurrent: gpu.zeros(&[value], DType::F32).expect("recurrent"),
+                out: gpu.zeros(&[value], DType::F32).expect("out"),
+                rot: gpu.zeros(&[value], DType::F32).expect("rot"),
+                state_bytes,
+            });
+        }
+        let step = |gpu: &mut Gpu, position: usize| {
+            for l in &layers {
+                gated_delta_step_gated(
+                    gpu,
+                    &GatedDeltaStep {
+                        q: &l.q,
+                        k: &l.k,
+                        v: &l.v,
+                        gate: &l.gate,
+                        beta: &l.beta,
+                        state: &l.state,
+                        format: GdnStateFormat::Q8,
+                        residual: None,
+                        output: &l.recurrent,
+                        key_heads,
+                        value_heads,
+                        key_dim: dim,
+                        value_dim: dim,
+                        position,
+                    },
+                    &GatedDeltaGate {
+                        recurrent_output: &l.recurrent,
+                        z: &l.z,
+                        norm: &norm,
+                        output: &l.out,
+                        value_heads,
+                        value_dim: dim,
+                    },
+                    Some(&l.rot),
+                )
+                .expect("pair step");
+            }
+        };
+        let restore = |gpu: &Gpu| {
+            for l in &layers {
+                gpu.hip
+                    .memcpy_htod(&l.state.buf, &l.state_bytes)
+                    .expect("restore state");
+            }
+        };
+        let poison = |gpu: &Gpu| {
+            let junk = vec![0xa5u8; value * 4];
+            for l in &layers {
+                for t in [&l.out, &l.rot] {
+                    gpu.hip.memcpy_htod(&t.buf, &junk).expect("poison");
+                }
+            }
+        };
+        let fetch = |gpu: &Gpu| -> Vec<Vec<u8>> {
+            let mut all = Vec::new();
+            for l in &layers {
+                all.push(gpu.download_raw_bytes(&l.state).expect("state"));
+                for t in [&l.out, &l.rot] {
+                    all.push(
+                        gpu.download_f32(t)
+                            .expect("download")
+                            .iter()
+                            .flat_map(|f| f.to_bits().to_le_bytes())
+                            .collect(),
+                    );
+                }
+            }
+            all
+        };
+        let (record_position, replay_position) = (5usize, 9usize);
+
+        // Eager truth at the replay position (also loads the kernels before the capture opens).
+        gpu.replay = ReplayController::new(ReplayBackendRequest::Hip);
+        step(&mut gpu, replay_position);
+        gpu.hip.device_synchronize().expect("sync");
+        let truth = fetch(&gpu);
+
+        restore(&gpu);
+        gpu.replay = ReplayController::new_manual_pm4();
+        gpu.replay.set_forward_eligible(true);
+        gpu.replay.begin_capture().expect("begin capture");
+        step(&mut gpu, record_position);
+        gpu.replay.finish_capture().expect("finish capture");
+        gpu.hip.device_synchronize().expect("sync");
+        let recorded: Vec<String> = gpu
+            .replay
+            .recorded_launches()
+            .iter()
+            .map(|l| l.kernel.clone())
+            .collect();
+        assert_eq!(recorded, [GDN_STEP_PAIR_KERNEL, GDN_STEP_PAIR_KERNEL]);
+        let n = recorded.len();
+        let device = gpu.device_id as usize;
+        let (dispatches, _, _) = gpu
+            .replay
+            .prepare_pm4_prefix(device, n)
+            .expect("prepare_pm4_prefix (a private segment is refused here)");
+        assert_eq!(dispatches, n);
+        assert!(gpu.replay.prepared_pm4_plan_ready());
+        // The capture ran the launches: restore the states, poison the outputs, replay only the body.
+        restore(&gpu);
+        poison(&gpu);
+        // SAFETY: every captured operand stays allocated and unmoved until after synchronisation.
+        match unsafe { gpu.replay.replay_pm4_checked(replay_position) } {
+            Ok(_) => {}
+            Err(failure) => panic!(
+                "PM4 replay: {}; quiescence proven {}",
+                failure.error,
+                failure.quiescence == ReplayQuiescence::Proven
+            ),
+        }
+        gpu.hip.device_synchronize().expect("sync");
+        let replayed = fetch(&gpu);
+        for (i, (a, b)) in truth.iter().zip(&replayed).enumerate() {
+            assert_eq!(a, b, "retained replay buffer {i} (layer {})", i / 3);
+        }
+        gpu.replay = ReplayController::new(ReplayBackendRequest::Hip);
+        eprintln!("gdn_step_pair: {n} launches recorded, retained PM4 body replayed bytewise");
+        for l in layers {
+            for t in [
+                l.q,
+                l.k,
+                l.v,
+                l.z,
+                l.gate,
+                l.beta,
+                l.state,
+                l.recurrent,
+                l.out,
+                l.rot,
+            ] {
+                gpu.free_tensor(t).expect("free");
+            }
+        }
+        gpu.free_tensor(norm).expect("free");
+    }
 }
 
 #[cfg(test)]

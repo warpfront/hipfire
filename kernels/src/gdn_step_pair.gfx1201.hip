@@ -25,6 +25,10 @@
 //     passes (the original recomputes it per pass), and stores the post-update value
 //     back for the requantization.
 //   * LDS-only barriers: the blocks' global reads need no fence.
+//   * No scratch: the dequantized row is 128 live registers, and without the scheduling
+//     barriers after each 16-element word the compiler hoists the LDS reads of all
+//     words ahead of the arithmetic and spills (a PM4 dispatch cannot carry a private
+//     segment).  The code object must keep private_segment_fixed_size 0.
 //
 // Grid [value_heads / 2], block 288 (value_heads even, key_dim = value_dim = 128; the
 // kernel returns early otherwise, and for `rotated == nullptr` it skips the rotation).
@@ -270,6 +274,7 @@ extern "C" __global__ __launch_bounds__(288) void gated_delta_step_gate_norm128_
                 kv_mem = fmaf(decayed, kk[e], kv_mem);
             }
         }
+        __builtin_amdgcn_sched_barrier(0);
     }
     const float delta = (bf16_to_f32(v_value) - kv_mem) * beta_value;
 
@@ -291,6 +296,7 @@ extern "C" __global__ __launch_bounds__(288) void gated_delta_step_gate_norm128_
                 out = fmaf(decayed, qq[e], out);
             }
         }
+        __builtin_amdgcn_sched_barrier(0);
     }
     const float inv = gdn_q8_inv(peak);
     head_values[half][row_i] = bf16_to_f32(bf16_round(out));
@@ -307,6 +313,7 @@ extern "C" __global__ __launch_bounds__(288) void gated_delta_step_gate_norm128_
             packed[b >> 2] |= (code & 0xff) << ((b & 3) * 8);
         }
         row[word] = make_int4(packed[0], packed[1], packed[2], packed[3]);
+        __builtin_amdgcn_sched_barrier(0);
     }
     *scale_slot = gdn_q8_scale(peak);
 }
