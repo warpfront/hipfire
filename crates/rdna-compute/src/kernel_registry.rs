@@ -1361,6 +1361,17 @@ pub fn entries(arch: &str, extra_flags: &str) -> Result<Vec<KernelEntry>, Regist
         );
     }
     if matches!(arch, "gfx1201" | "gfx1151") {
+        // Qwen4 QSA split-K decode uses FP8 K/V on gfx1201 and F32 K/V on gfx1151.
+        add!(
+            "qsa_decode_splitk",
+            kernels::QSA_DECODE_SPLITK_SRC,
+            [
+                "qsa_decode_splitk_partial_f32",
+                "qsa_decode_splitk_partial_fp8",
+                "qsa_decode_splitk_combine_f32",
+                "qsa_decode_splitk_combine_lds_f32"
+            ]
+        );
         add!(
             "add",
             kernels::ADD_SRC,
@@ -2507,18 +2518,6 @@ pub fn entries(arch: &str, extra_flags: &str) -> Result<Vec<KernelEntry>, Regist
                 "qsa_pooled_f32_low_nonzero_count"
             ]
         );
-        // Qwen4 QSA split-K decode: F32 K/V on exact gfx1151 (KLD-gated; tensor_ops.rs qsa_decode_splitk_launch)
-        // and fp8 K/V, eight query heads per KV head, on exact gfx1201 (tensor_ops.rs qsa_decode_splitk_fp8_launch_run).
-        add!(
-            "qsa_decode_splitk",
-            kernels::QSA_DECODE_SPLITK_SRC,
-            [
-                "qsa_decode_splitk_partial_f32",
-                "qsa_decode_splitk_partial_fp8",
-                "qsa_decode_splitk_combine_f32",
-                "qsa_decode_splitk_combine_lds_f32"
-            ]
-        );
         add!(
             "repeat_interleave_qk_batched",
             kernels::REPEAT_INTERLEAVE_QK_BATCHED_SRC,
@@ -2985,12 +2984,28 @@ pub fn entries(arch: &str, extra_flags: &str) -> Result<Vec<KernelEntry>, Regist
                 "moe_down_combine_grouped_top10_bf16in_ordered_zinit"
             ]
         );
-        // Glue fold c (exact gfx1201): the wide-verify A8 gate/up GEMM with
-        // the down producer folded into its epilogue, a module of its own over the unchanged legacy A8
-        // GEMM source. The module therefore also defines the legacy entries (never requested from it:
-        // the launchers load those from `qwen4_moe_ep_a8_gfx12`); the registry declares what the
-        // source defines.
         if arch == "gfx1201" {
+            add!(
+                "qwen4_moe_ep_a8_gfx12",
+                kernels::QWEN4_MOE_EP_A8_SRC,
+                [
+                    "qwen4_moe_ep_a8_down_nt1",
+                    "qwen4_moe_ep_a8_down_nt2",
+                    "qwen4_moe_ep_a8_down_planar_nt1",
+                    "qwen4_moe_ep_a8_down_planar_nt2",
+                    "qwen4_moe_ep_a8_gate_up_nt1",
+                    "qwen4_moe_ep_a8_gate_up_nt2",
+                    "qwen4_moe_ep_a8_gate_up_planar_nt1",
+                    "qwen4_moe_ep_a8_gate_up_planar_nt2",
+                ]
+            );
+            add!(
+                "qwen4_moe_rotate128_i8_gfx12",
+                kernels::QWEN4_MOE_ROTATE128_I8_SRC,
+                ["qwen4_moe_rotate128_i8"]
+            );
+            // The wide-verify fused producer has its own recipe. Its source also
+            // exports the unfused entries, which launchers bind from the base module.
             add!(
                 "qwen4_moe_ep_a8_rot_gfx12",
                 kernels::QWEN4_MOE_EP_A8_ROT_SRC,
@@ -9526,6 +9541,7 @@ const WALKED_ROUTE_PLAN_FILES: &[&str] = &[
     include_str!("route_plans/qwen3.8-flash-next.gfx1201.tsv"),
     include_str!("route_plans/qwen3.8-flash-next-base.mq4-xts.gfx1201.tsv"),
     include_str!("route_plans/qwen3.8-flash-next-base.mq2-xts.gfx1201.tsv"),
+    include_str!("route_plans/qwen4-35b-a3b-gptq3.gfx1201.tsv"),
     include_str!("route_plans/qwen3.8-flash-next.gfx1100.tsv"),
     include_str!("route_plans/qwen3.8-flash-next-base.mq4-xts.gfx1100.tsv"),
     include_str!("route_plans/qwen3.8-flash-next-base.mq3-xts.gfx1100.tsv"),
@@ -9785,6 +9801,8 @@ fn walked_arch_images(arch: &str) -> &'static [&'static [u8]] {
             kernels::QWEN4_MOE_IU4_SYM_W3_PM_GFX1201,
             kernels::QWEN4_MOE_IU4_SYM_E8P_PM_GFX1201,
             kernels::QSA_GATHER_PM_GFX1201,
+            crate::fa_qresident_pm::IMAGE,
+            kernels::MOE_SLOT_OPS_V2_PM_GFX1201,
             kernels::DFLASH_SAMPLED_ACCEPT_PM_GFX1201,
             kernels::SPEC_SAMPLING_ROWS_PARALLEL_PM_GFX1201,
             kernels::SPEC_ACCEPT_ORDERED_PM_GFX1201,
@@ -9990,10 +10008,9 @@ fn walked_route_entries_in(
         .iter()
         .filter(|plan| plan.model_arch == input.model_arch && plan.arch == input.arch)
         .collect();
-    let Some(family) = candidates.first().map(|plan| plan.family) else {
+    if candidates.is_empty() {
         return Ok(None);
-    };
-    let refuse = |why: String| Err(RegistryError::UnsupportedRoute(format!("{family}: {why}")));
+    }
     let layout = route_layout_sha256(input.tensors);
     // A sidecar-head family (Qwen3.5) walks its native-MTP route over the
     // trunk plus head tensors, whose layout `mtp_layout` records; every
@@ -10006,11 +10023,13 @@ fn walked_route_entries_in(
         .into_iter()
         .find(|plan| walked_layout(plan) == layout)
     else {
-        return refuse(format!(
-            "header layout {layout} has no walked route on {} ({:?})",
-            input.arch, input.spec
-        ));
+        return Err(RegistryError::UnsupportedRoute(format!(
+            "model arch {}: header layout {layout} has no walked route on {} ({:?})",
+            input.model_arch, input.arch, input.spec
+        )));
     };
+    let family = plan.family;
+    let refuse = |why: String| Err(RegistryError::UnsupportedRoute(format!("{family}: {why}")));
     if input.max_seq > plan.max_seq {
         return refuse(format!(
             "max_seq {} above the walked {}",
@@ -12480,6 +12499,19 @@ mod tests {
                 "{module} must not be a P0 module"
             );
         }
+        const QWEN4_A8_ADDED_MODULES: [(&str, &str); 2] = [
+            (
+                crate::qwen4_moe_ep_a8::EP_A8_GEMM_MODULE,
+                "qwen4_moe_ep_a8_gate_up_nt2",
+            ),
+            (
+                crate::qwen4_moe_ep_a8::EP_A8_ROTATE128_MODULE,
+                crate::qwen4_moe_ep_a8::EP_A8_ROTATE128_SYMBOL,
+            ),
+        ];
+        for (module, symbol) in QWEN4_A8_ADDED_MODULES {
+            assert!(by_name[module].symbols.contains(&symbol), "{module}");
+        }
         // The Qwen4 MoE front producer adds the
         // `mq_rotate_x_i4` source's F16-output twin.
         const MOE_FRONT_ADDED_MODULES: [&str; 1] = ["mq_rotate_x_i4_f16out"];
@@ -13204,12 +13236,12 @@ mod tests {
                 "{module} must not be a P0 module"
             );
         }
-        // Exact gfx1201 Qwen4 35B-A3B single-token BF16 decode GEMVs.
-        const BF16_DEC35_ADDED_MODULES: [&str; 1] = ["qwen4_gemv_bf16_xf32_dec35"];
-        for module in BF16_DEC35_ADDED_MODULES {
+        // Exact gfx1201 Qwen4 35B-A3B decode kernels.
+        const DEC35_ADDED_MODULES: [&str; 2] = ["qwen4_gemv_bf16_xf32_dec35", "qsa_decode_splitk"];
+        for module in DEC35_ADDED_MODULES {
             assert!(
                 by_name.contains_key(module),
-                "missing BF16 dec35 module {module}"
+                "missing Qwen4 35B decode module {module}"
             );
             assert!(
                 !expected
@@ -13234,6 +13266,7 @@ mod tests {
                 + HC_CAPTURE_ADDED_MODULES.len()
                 + HC_ROW_FOLD_ADDED_MODULES.len()
                 + HC_35B_SHAPE_ADDED_MODULES.len()
+                + QWEN4_A8_ADDED_MODULES.len()
                 + MOE_FRONT_ADDED_MODULES.len()
                 + MQ4RS_DECODE_ADDED_MODULES.len()
                 + NINEPATH_BF16RT_ADDED_MODULES.len()
@@ -13276,7 +13309,7 @@ mod tests {
                 + INK_PF_PRODUCERS_ADDED_MODULES.len()
                 + R9_FA2_FLAT_ADDED_MODULES.len()
                 + R9_OWNED_BODY_ADDED_MODULES.len()
-                + BF16_DEC35_ADDED_MODULES.len(),
+                + DEC35_ADDED_MODULES.len(),
             "unexpected gfx1201 inventory size"
         );
         let default_prefill = by_name
