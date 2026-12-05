@@ -318,7 +318,11 @@ def run_batch(args, route, arm, out):
     res = {}
     try:
         res["loaded"] = d.load(route["model"], {**route.get("load", {}), **route.get("batch_load", BATCH_LOAD)})
-        hist = {c: chat_start(route, c[0]) + [{"role": "user", "content": BATCH_TURNS[c[0]][0]}]
+        # A long P follow-up can only reuse a grid snapshot. Keep D's short
+        # turns unchanged so they still exercise short-prompt reuse.
+        p_route = {**route, "chat_system": True} if route.get("batch_reuse") == "prompt" else route
+        hist = {c: chat_start(p_route if c[0] == "P" else route, c[0])
+                + [{"role": "user", "content": BATCH_TURNS[c[0]][0]}]
                 for c in ("P", "P~", "D", "D~")}
         first = {c: batch_req(list(hist[c]), mt) for c in ("P", "D")}
         res.update(d.generate_many([(c + "0", batch_req(hist[c], mt), None) for c in hist]))
