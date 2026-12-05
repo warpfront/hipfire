@@ -1493,7 +1493,8 @@ def conc_self_test():
     assert sj(more, {**eagle, "exact_rounds": True})["fails"] == ["engine-noslots: rounds != C1 1"]
     assert sj(more)["ok"] and sj(spec_arm("engine"), {**eagle, "exact_rounds": True})["ok"]
     # lane_drift (HIPF-911): k>1 may drift and is counted; k=1, tau, lane count and the floor gate
-    lane_drift = {**eagle, "lane_drift": True, "exact_floor_tok_s": {"stateless/4": 25.0, "multiturn/4": 25.0}}
+    lane_drift = {**eagle, "lane_drift": True, "lane_drift_max_frac": 0.5,
+                  "exact_floor_tok_s": {"stateless/4": 25.0, "multiturn/4": 25.0}}
     def shared(mutate=lambda a: None):
         a = spec_arm("engine")
         for k, x in a["reqs"].items():
@@ -1502,8 +1503,8 @@ def conc_self_test():
         return a
     def dj(mutate=lambda a: None, c=lane_drift):
         return sj(shared(mutate), c)
-    def drifted(a):  # stateless/4 request: other ids, other window count
-        a["reqs"]["stateless/4/1/0/0"]["ids"][0][0] += 1
+    def drifted(a):  # stateless/4 request: other last id, same first id, length and finish; other window count
+        a["reqs"]["stateless/4/1/0/0"]["ids"][1][0] += 1
         a["reqs"]["stateless/4/1/0/0"]["done"]["rounds"] = 4
     def more_rounds(a):  # same ids as C1, more windows
         a["reqs"]["multiturn/4/1/0/0"]["done"]["rounds"] = 4
@@ -1516,9 +1517,31 @@ def conc_self_test():
     assert not dj(drifted, eagle)["ok"]  # without the key the same run fails on drift
     rounds = dj(more_rounds)
     assert rounds["ok"] and rounds["engine"]["engine-noslots"]["lane_drift"]["rounds_ne_c1"] == 1, rounds
+    # a drifted k>1 request must keep C1's first id, finish_reason and ending (HIPF-929 S1)
+    def drift_then(f):
+        def go(a):
+            drifted(a)
+            f(a["reqs"]["stateless/4/1/0/0"])
+        return go
+    bad_req = "engine-noslots: drifted k>1 request differs from C1 in first id or ending 1"
+    for name, f in (("first id", lambda x: x["ids"][0].__setitem__(0, 1)),
+                    ("finish", lambda x: x["done"].update(finish_reason="stop")),
+                    ("length", lambda x: x["ids"].pop()),
+                    # the decoded text differs, the ids and the ending equal C1's: only finish_reason is bad
+                    ("finish only", lambda x: (x["ids"][1].__setitem__(0, 98), x["events"][0].__setitem__(1, "Z"),
+                                               x["done"].update(finish_reason="stop")))):
+        fails = dj(drift_then(f))["fails"]
+        assert bad_req in fails, (name, fails)
+    def stop_same_end(a):  # C1 and CN both stop; the last id differs
+        for key in ("stateless/1/1/0/0", "stateless/4/1/0/0"):
+            a["reqs"][key]["done"]["finish_reason"] = "stop"
+        drifted(a)
+    assert bad_req in sj(shared(stop_same_end), lane_drift)["fails"], "stop with another last id"
+    assert "engine-noslots: drifted k>1 requests over 25 %" in dj(drifted, {**lane_drift, "lane_drift_max_frac": 0.25})["fails"]
     def k1_drift(a):
         a["reqs"]["stateless/1/1/0/0"]["ids"][0][0] += 1
-    assert dj(k1_drift)["fails"] == ["engine-noslots: tokens != ref 1"], dj(k1_drift)
+    # the k=1 request is also the C1 of its k=4 twin, which then no longer starts like it
+    assert dj(k1_drift)["fails"] == [bad_req, "engine-noslots: tokens != ref 1"], dj(k1_drift)
     def low_tau(a, tau=1.9):  # 1.96 is ref 2.0 - 2 %
         a["reqs"]["stateless/4/1/0/0"]["done"]["tau"] = tau
     assert dj(low_tau)["fails"] == ["engine-noslots: G-spec"], dj(low_tau)
@@ -1528,7 +1551,7 @@ def conc_self_test():
     assert dj(one_lane)["fails"] == ["engine-noslots: max_active_lanes != k 1"], dj(one_lane)
     more_lanes = lambda a: a["reqs"]["stateless/4/1/0/0"]["done"]["continuous_batch"].update(max_active_lanes=5)
     assert dj(more_lanes)["fails"] == ["engine-noslots: max_active_lanes != k 1"]
-    slow = {**lane_drift, "exact_floor_tok_s": {"stateless/4": 31.0, "multiturn/4": 25.0}}
+    slow = {**lane_drift, "exact_floor_tok_s": {"stateless/4": 28.6, "multiturn/4": 25.0}}  # 28.6 x 1.05 > 30
     assert dj(c=slow)["fails"] == ["engine-noslots: exact floor 1"], dj(c=slow)
     assert "engine-noslots: no exact floor for multiturn/4" in dj(c={**lane_drift, "exact_floor_tok_s": {}})["unexercised"]
     # intended diff 6 on an EAGLE route: positions may differ from legacy, ids may not
@@ -2798,7 +2821,10 @@ def judge_conc(arms, c, expect_engine, eos_ids=()):
     - `lane_drift` (Gemma 4 EAGLE lanes that share one verify forward, HIPF-700): k>1 may
       drift. C1 != CN, rounds != C1 and tokens != ref at k>1 are counted in
       `lane_drift`, not failed; k=1 stays token-exact; tau >= ref - 2 % in every cell;
-      max_active_lanes == k at k>1; out tok/s at k>1 >= `exact_floor_tok_s[cell]`
+      max_active_lanes == k at k>1; out tok/s at k>1 >= `exact_floor_tok_s[cell]` x 1.05.
+      A drifted k>1 request still starts with C1's first id and ends like C1 (same
+      finish_reason; stop: same last id; length: same length), and at most
+      `lane_drift_max_frac` (0.25) of the k>1 requests drift (HIPF-929 S1)
     - lane tau (k>1, with `lane_tau`, a stored engine baseline): every request of the
       cell reports tau, and the mean over its runs is >= the baseline mean - 15 %
     - target (k>1): out tok/s >= target - tol, TTFT p50 and p99 <= target + tol
@@ -2953,7 +2979,18 @@ def judge_conc(arms, c, expect_engine, eos_ids=()):
         r["ne_ref"] = sorted(k for k, x in reqs.items()
                              if (k not in rr and k.rsplit("/", 3)[0] in ref_cells)
                              or (refs[k] and not tok_eq(x, refs[k])))
+        r["lane_drift_bad"], r["lane_drift_over"] = [], False
         if drift:
+            first_last = lambda x: ([t for t, _ in x["ids"]][:1], [t for t, _ in x["ids"]][-1:], len(x["ids"]),
+                                    x["done"].get("finish_reason"))
+            for k in r["c1_ne_cn"]:
+                if not drift_k(k):
+                    continue
+                (f, l, n_, fin), (f1, l1, n1, fin1) = first_last(reqs[k]), first_last(reqs[at(k, 1)])
+                if f != f1 or fin != fin1 or (fin == "stop" and l != l1) or (fin == "length" and n_ != n1):
+                    r["lane_drift_bad"].append(k)
+            # observed 14.6 % (HIPF-700, HIPF-911); the drift is deterministic, so the bound costs nothing
+            r["lane_drift_over"] = len(r["c1_ne_cn"]) > c.get("lane_drift_max_frac", 0.25) * max(1, sum(drift_k(k) for k in reqs))
             r["lane_drift"] = {"requests": sum(drift_k(k) for k in reqs), "c1_ne_cn": len(r["c1_ne_cn"]),
                                "rounds_ne_c1": len(r["rounds_ne_c1"]),
                                "ne_ref": sum(drift_k(k) and k in rr for k in r["ne_ref"])}
@@ -3051,7 +3088,7 @@ def judge_conc(arms, c, expect_engine, eos_ids=()):
                 if floor is None:
                     unexercised.append(f"{tag}: no exact floor for {cell}")
                 else:
-                    r["exact_floor"][cell] = m["out_tok_s"] is not None and m["out_tok_s"] >= floor
+                    r["exact_floor"][cell] = m["out_tok_s"] is not None and m["out_tok_s"] >= 1.05 * floor
             t = measured.get("-".join(c.get("target") or ()), {}).get(cell)
             if t is not None and int(cell.split("/")[1]) > 1:
                 r["target"][cell] = all(m[x] is not None and t[x] is not None for x in (
@@ -3068,6 +3105,8 @@ def judge_conc(arms, c, expect_engine, eos_ids=()):
                           ("rounds != C1", counted(r["rounds_ne_c1"])),
                           ("done.tokens", r["miscounted"]),
                           ("max_active_lanes != k", short),
+                          ("drifted k>1 request differs from C1 in first id or ending", r["lane_drift_bad"]),
+                          ("drifted k>1 requests over 25 %", r["lane_drift_over"]),
                           ("exact floor", [k for k, v in r["exact_floor"].items() if not v]),
                           ("tokens != ref", [k for k in r["ne_ref"] if not drift_k(k) or k not in rr]),
                           ("cached_tokens < ref", r["cache_below_ref"]),

@@ -388,12 +388,16 @@ still hold it after its bench returned.
   them. It fails: any k=1 request that differs from `ref`; tau below the
   `ref` cell − 2 % in any cell (not only k=1); a k>1 cell whose
   `max_active_lanes` is not k; out tok/s of a k>1 cell below
-  `exact_floor_tok_s[cell]`. `exact_floor_tok_s` holds the engine `batch`
+  1.05 × `exact_floor_tok_s[cell]`. `exact_floor_tok_s` holds the engine `batch`
   out tok/s of the exact-mode route (`gemma4-26b-eagle.json`), so the shared
-  verify must beat singleton windows. A k>1 cell with no floor marks the run
-  `pass-partial`. The route sets no `serve.batch_exact` pin and no
-  `HIPFIRE_QWEN4_LANE_ROW_EXACT`. There is no bound on the drift count
-  (HIPF-700 receipt: 63 of 432 k>1 requests differ from k=1).
+  verify must beat singleton windows by 5 %. A k>1 cell with no floor marks
+  the run `pass-partial`. A drifted k>1 request (C1 != CN) must still start
+  with the first id of its k=1 request and end like it: the same
+  `finish_reason`, and for `stop` the same last id, for `length` the same
+  length. More than `lane_drift_max_frac` (default 0.25) of the k>1 requests
+  drifted fails the run (HIPF-700 receipt: 63 of 432, 14.6 %; the drift is
+  deterministic). The route pins `HIPFIRE_QWEN4_LANE_ROW_EXACT=off`, so a
+  caller env or `~/.hipfire/config.toml` cannot switch it to exact mode.
 
 Per cell (workload, k) the receipt reports the median over runs of output
 tok/s (Σ tokens / sample wall), TTFT p50/p99 from `t_send` (a client-side queue
