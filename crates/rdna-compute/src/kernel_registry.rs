@@ -1724,6 +1724,16 @@ pub fn entries(arch: &str, extra_flags: &str) -> Result<Vec<KernelEntry>, Regist
                 "attention_fp8_e4m3_fa2_q_preconvert_lse_gfx1201"
             ]
         );
+        // Qwen4-35B QSA prefill inside the selection budget (qsa_dense_fa.rs): the fp8 Q pack
+        // and the output gate around the A3B FA2 kernel.
+        add!(
+            "qsa_dense_fa_gfx1201",
+            crate::qsa_dense_fa::QSA_DENSE_FA_GFX1201_SRC,
+            [
+                "qsa_dense_fa_q_pack_gfx1201",
+                "qsa_dense_fa_gate_mul_gfx1201"
+            ]
+        );
         add!(
             "dflash_gdn_replay_pre_ml",
             crate::dflash_gdn_replay::DFLASH_GDN_REPLAY_PRE_ML_SRC,
@@ -12497,6 +12507,20 @@ mod tests {
                 "{module} must not be a P0 module"
             );
         }
+        // The Qwen4 35B QSA prefill inside the selection budget: fp8 Q pack + output gate.
+        const QSA_DENSE_FA_ADDED_MODULES: [&str; 1] = ["qsa_dense_fa_gfx1201"];
+        for module in QSA_DENSE_FA_ADDED_MODULES {
+            assert!(
+                by_name.contains_key(module),
+                "missing QSA dense FA module {module}"
+            );
+            assert!(
+                !expected
+                    .lines()
+                    .any(|l| l.split('\t').next() == Some(module)),
+                "{module} must not be a P0 module"
+            );
+        }
         for module in MQ4RS_DECODE_ADDED_MODULES {
             assert!(
                 by_name.contains_key(module),
@@ -13185,6 +13209,7 @@ mod tests {
                 + MOE_FRONT_ADDED_MODULES.len()
                 + MQ4RS_DECODE_ADDED_MODULES.len()
                 + NINEPATH_BF16RT_ADDED_MODULES.len()
+                + QSA_DENSE_FA_ADDED_MODULES.len()
                 + HD64_FLASH_TILE_ADDED_MODULES.len()
                 + FP8_SPLIT_LSE_ADDED_MODULES.len()
                 + SHARED_LAUNCHER_ADDED_MODULES.len()

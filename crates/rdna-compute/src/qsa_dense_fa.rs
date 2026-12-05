@@ -40,7 +40,9 @@ use crate::tensor_ops::{IndexedAttentionAttentionBatch, QsaKvFormat};
 use crate::{DType, Gpu};
 
 const MODULE: &str = "qsa_dense_fa_gfx1201";
-const SRC: &str = include_str!("../../../kernels/src/qsa_dense_fa.gfx1201.hip");
+/// Source of the `qsa_dense_fa_gfx1201` module (registered for gfx1201 in the kernel registry).
+pub const QSA_DENSE_FA_GFX1201_SRC: &str =
+    include_str!("../../../kernels/src/qsa_dense_fa.gfx1201.hip");
 const PACK: &str = "qsa_dense_fa_q_pack_gfx1201";
 const GATE_MUL: &str = "qsa_dense_fa_gate_mul_gfx1201";
 
@@ -202,8 +204,8 @@ pub fn indexed_attention_dense_fa(
     let end = p.position_start + p.rows;
     let q = p.selected.sub_offset(layout.q_offset, layout.q_bytes);
     let positions = p.selected.sub_offset(layout.positions_offset, p.rows * 4);
-    gpu.ensure_kernel_public(MODULE, SRC, PACK)?;
-    gpu.ensure_kernel_public(MODULE, SRC, GATE_MUL)?;
+    gpu.ensure_kernel_public(MODULE, QSA_DENSE_FA_GFX1201_SRC, PACK)?;
+    gpu.ensure_kernel_public(MODULE, QSA_DENSE_FA_GFX1201_SRC, GATE_MUL)?;
     let rows = i32::try_from(p.rows).map_err(|_| wrong("rows"))?;
     let position_start = i32::try_from(p.position_start).map_err(|_| wrong("position"))?;
     let mut args = KernargBlob::new();
