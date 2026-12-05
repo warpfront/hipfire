@@ -602,6 +602,7 @@ impl MeshLanes for Qwen4Bundle {
     fn can_park_record(
         &self,
         position: usize,
+        keep: usize,
         drafter: Option<&mut (dyn hipfire_runtime::spec::Speculator + 'static)>,
     ) -> bool {
         if self.state.position != position {
@@ -613,7 +614,7 @@ impl MeshLanes for Qwen4Bundle {
             Some(drafter) if self.dflash_windows() => drafter
                 .drafter_any_mut()
                 .and_then(|any| any.downcast_mut::<Dflash2Speculator>())
-                .is_some_and(|drafter| drafter.can_park_lane(position)),
+                .is_some_and(|drafter| drafter.can_park_lane(position, keep)),
             Some(_) => native_mtp,
         }
     }
@@ -1052,8 +1053,14 @@ impl MeshLanes for Qwen4Bundle {
         }
     }
 
+    /// A DFlash2 lane whose draft context no longer holds the mark (its
+    /// feature window moved past it) cannot rewind: `unpark` would refuse it.
     fn rewind_point(&self, tag: u64) -> Option<usize> {
-        self.session.as_ref()?.lane_mark(tag)
+        let at = self.session.as_ref()?.lane_mark(tag)?;
+        match self.dflash_lanes.iter().find(|(t, _)| *t == tag) {
+            Some((_, context)) => context.holds(at).then_some(at),
+            None => Some(at),
+        }
     }
 
     fn mark_for(&self, ran: &[u32]) -> Option<usize> {
