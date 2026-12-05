@@ -379,6 +379,21 @@ still hold it after its bench returned.
   `done.rounds`. Greedy verify keeps the ids exact whatever the drafter
   proposes, so only the window count shows a lane drafter-state defect (Loki
   HIPF-660 S2). `--batch` applies it to the twins and to S0/S1.
+- `lane_drift` (lanes that share one verify forward, Gemma 4 EAGLE at
+  `serve.batch_exact = off`, HIPF-700; route
+  `benchmarks/engine-loop-ab/gemma4-26b-eagle-shared.json`, run with
+  `--conc-only`): the accepted tokens of a k>1 request may differ from the
+  k=1 request and from `ref`. The receipt counts them under `lane_drift`
+  (`requests` at k>1, `c1_ne_cn`, `rounds_ne_c1`, `ne_ref`) and fails none of
+  them. It fails: any k=1 request that differs from `ref`; tau below the
+  `ref` cell − 2 % in any cell (not only k=1); a k>1 cell whose
+  `max_active_lanes` is not k; out tok/s of a k>1 cell below
+  `exact_floor_tok_s[cell]`. `exact_floor_tok_s` holds the engine `batch`
+  out tok/s of the exact-mode route (`gemma4-26b-eagle.json`), so the shared
+  verify must beat singleton windows. A k>1 cell with no floor marks the run
+  `pass-partial`. The route sets no `serve.batch_exact` pin and no
+  `HIPFIRE_QWEN4_LANE_ROW_EXACT`. There is no bound on the drift count
+  (HIPF-700 receipt: 63 of 432 k>1 requests differ from k=1).
 
 Per cell (workload, k) the receipt reports the median over runs of output
 tok/s (Σ tokens / sample wall), TTFT p50/p99 from `t_send` (a client-side queue

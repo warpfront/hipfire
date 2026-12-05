@@ -1,0 +1,3 @@
+### Changes: G12 engine loop, Gemma 4 EAGLE window lanes
+
+- **`benchmarks/engine-loop-ab/gemma4-26b-eagle-shared.json` gates the default shared lane verify (HIPF-911; `conc.lane_drift`).** The route has no `LANE_ROW_EXACT` pin. `engine_loop_ab.py` counts C1 != CN, rounds != C1 and tokens != ref at k>1 under `lane_drift` and fails none of them. It still fails a k=1 request that differs from legacy, tau below ref − 2 % in any cell, a k>1 cell whose `max_active_lanes` is not k, and out tok/s of a k>1 cell below `exact_floor_tok_s` (the exact-mode route, HIPF-700). The stored HIPF-700 drift receipt (576 requests, 63 drifted) judges `pass`.

@@ -1492,6 +1492,45 @@ def conc_self_test():
     more["reqs"]["stateless/4/1/0/0"]["done"]["rounds"] = 4
     assert sj(more, {**eagle, "exact_rounds": True})["fails"] == ["engine-noslots: rounds != C1 1"]
     assert sj(more)["ok"] and sj(spec_arm("engine"), {**eagle, "exact_rounds": True})["ok"]
+    # lane_drift (HIPF-911): k>1 may drift and is counted; k=1, tau, lane count and the floor gate
+    lane_drift = {**eagle, "lane_drift": True, "exact_floor_tok_s": {"stateless/4": 25.0, "multiturn/4": 25.0}}
+    def shared(mutate=lambda a: None):
+        a = spec_arm("engine")
+        for k, x in a["reqs"].items():
+            x["done"]["continuous_batch"] = {"max_active_lanes": int(k.split("/")[1])}
+        mutate(a)
+        return a
+    def dj(mutate=lambda a: None, c=lane_drift):
+        return sj(shared(mutate), c)
+    def drifted(a):  # stateless/4 request: other ids, other window count
+        a["reqs"]["stateless/4/1/0/0"]["ids"][0][0] += 1
+        a["reqs"]["stateless/4/1/0/0"]["done"]["rounds"] = 4
+    def more_rounds(a):  # same ids as C1, more windows
+        a["reqs"]["multiturn/4/1/0/0"]["done"]["rounds"] = 4
+    ok = dj()
+    assert ok["ok"] and ok["engine"]["engine-noslots"]["lane_drift"] == {
+        "requests": 3, "c1_ne_cn": 0, "rounds_ne_c1": 0, "ne_ref": 0}, ok
+    both = dj(drifted)
+    assert both["ok"] and both["engine"]["engine-noslots"]["lane_drift"] == {
+        "requests": 3, "c1_ne_cn": 1, "rounds_ne_c1": 0, "ne_ref": 1}, both
+    assert not dj(drifted, eagle)["ok"]  # without the key the same run fails on drift
+    rounds = dj(more_rounds)
+    assert rounds["ok"] and rounds["engine"]["engine-noslots"]["lane_drift"]["rounds_ne_c1"] == 1, rounds
+    def k1_drift(a):
+        a["reqs"]["stateless/1/1/0/0"]["ids"][0][0] += 1
+    assert dj(k1_drift)["fails"] == ["engine-noslots: tokens != ref 1"], dj(k1_drift)
+    def low_tau(a, tau=1.9):  # 1.96 is ref 2.0 - 2 %
+        a["reqs"]["stateless/4/1/0/0"]["done"]["tau"] = tau
+    assert dj(low_tau)["fails"] == ["engine-noslots: G-spec"], dj(low_tau)
+    assert dj(lambda a: low_tau(a, 1.97))["ok"]
+    def one_lane(a):
+        a["reqs"]["stateless/4/1/0/0"]["done"]["continuous_batch"]["max_active_lanes"] = 3
+    assert dj(one_lane)["fails"] == ["engine-noslots: max_active_lanes != k 1"], dj(one_lane)
+    more_lanes = lambda a: a["reqs"]["stateless/4/1/0/0"]["done"]["continuous_batch"].update(max_active_lanes=5)
+    assert dj(more_lanes)["fails"] == ["engine-noslots: max_active_lanes != k 1"]
+    slow = {**lane_drift, "exact_floor_tok_s": {"stateless/4": 31.0, "multiturn/4": 25.0}}
+    assert dj(c=slow)["fails"] == ["engine-noslots: exact floor 1"], dj(c=slow)
+    assert "engine-noslots: no exact floor for multiturn/4" in dj(c={**lane_drift, "exact_floor_tok_s": {}})["unexercised"]
     # intended diff 6 on an EAGLE route: positions may differ from legacy, ids may not
     shift = spec_arm("engine")
     leg50 = spec_arm("legacy")
@@ -2756,6 +2795,10 @@ def judge_conc(arms, c, expect_engine, eos_ids=()):
     - G-spec: mean tau per k=1 cell >= ref - 2 %. k>1 cells are not judged against
       ref: lane tau measures the lane window policy, which differs between engine
       lanes and legacy fn-lanes (HIPF-615)
+    - `lane_drift` (Gemma 4 EAGLE lanes that share one verify forward, HIPF-700): k>1 may
+      drift. C1 != CN, rounds != C1 and tokens != ref at k>1 are counted in
+      `lane_drift`, not failed; k=1 stays token-exact; tau >= ref - 2 % in every cell;
+      max_active_lanes == k at k>1; out tok/s at k>1 >= `exact_floor_tok_s[cell]`
     - lane tau (k>1, with `lane_tau`, a stored engine baseline): every request of the
       cell reports tau, and the mean over its runs is >= the baseline mean - 15 %
     - target (k>1): out tok/s >= target - tol, TTFT p50 and p99 <= target + tol
@@ -2844,6 +2887,8 @@ def judge_conc(arms, c, expect_engine, eos_ids=()):
     measured = {tag: measurement_cells(a, c, n, expect_engine) for tag, a in arms.items()}
     eligible = lambda rs, cells: {k: v for k, v in rs.items() if k.rsplit("/", 3)[0] in cells}
     ref_cells = measured.get("-".join(c.get("ref", ["legacy", "noslots"])), {})
+    drift = c.get("lane_drift", False)
+    drift_k = lambda key: drift and key.split("/")[1] != "1"
     raw_ref = (ref or {}).get("reqs", {})
     rr = eligible(raw_ref, ref_cells)
     # every arm's C1 != CN count; legacy rows are reference only (a legacy multi-turn
@@ -2888,7 +2933,7 @@ def judge_conc(arms, c, expect_engine, eos_ids=()):
         # verify keeps ids exact whatever the drafter proposes, so this catches lane
         # drafter-state defects (Loki HIPF-660 S2)
         r["rounds_ne_c1"] = sorted(
-            k for k, x in reqs.items() if c.get("exact_rounds") and k.split("/")[1] != "1"
+            k for k, x in reqs.items() if (c.get("exact_rounds") or drift) and k.split("/")[1] != "1"
             and k not in r["c1_ne_cn"] and k not in r["c1_ne_cn_exempt"] and reqs.get(at(k, 1)) is not None
             and x["done"].get("rounds") != reqs[at(k, 1)]["done"].get("rounds"))
         # G-tok: against the ref request with the same prefix reuse (same k first),
@@ -2908,6 +2953,10 @@ def judge_conc(arms, c, expect_engine, eos_ids=()):
         r["ne_ref"] = sorted(k for k, x in reqs.items()
                              if (k not in rr and k.rsplit("/", 3)[0] in ref_cells)
                              or (refs[k] and not tok_eq(x, refs[k])))
+        if drift:
+            r["lane_drift"] = {"requests": sum(drift_k(k) for k in reqs), "c1_ne_cn": len(r["c1_ne_cn"]),
+                               "rounds_ne_c1": len(r["rounds_ne_c1"]),
+                               "ne_ref": sum(drift_k(k) and k in rr for k in r["ne_ref"])}
         r["ref_reuse_unmatched"] = sorted(k for k in reqs if k in rr and refs[k] is None)
         if r["ref_reuse_unmatched"]:
             unexercised.append(f"{tag}: {len(r['ref_reuse_unmatched'])} requests reused a prefix length no ref "
@@ -2960,7 +3009,7 @@ def judge_conc(arms, c, expect_engine, eos_ids=()):
         r["max_active_lanes"] = {cell: max((x["done"].get("continuous_batch", {}).get("max_active_lanes") or 0
                                             for k, x in reqs.items() if k.startswith(cell + "/")), default=None)
                                  for cell in cells}
-        r["g_spec"], r["target"] = {}, {}
+        r["g_spec"], r["target"], r["exact_floor"] = {}, {}, {}
         r["tau"], r["lane_tau"] = {}, {}
         lt = c.get("lane_tau")
         base = (lt or {}).get("arms", {}).get(tag)
@@ -2995,8 +3044,14 @@ def judge_conc(arms, c, expect_engine, eos_ids=()):
                 ok_ = statistics.mean(taus[0]) >= 0.98 * statistics.mean(taus[1])
                 r["tau"][cell] = {"engine_mean": mean(taus[0]), "ref_mean": mean(taus[1]),
                                   "n": [len(taus[0]), len(taus[1])], "pass": ok_}
-                if cell.split("/")[1] == "1":
+                if cell.split("/")[1] == "1" or drift:
                     r["g_spec"][cell] = ok_
+            if drift and int(cell.split("/")[1]) > 1:
+                floor = (c.get("exact_floor_tok_s") or {}).get(cell)
+                if floor is None:
+                    unexercised.append(f"{tag}: no exact floor for {cell}")
+                else:
+                    r["exact_floor"][cell] = m["out_tok_s"] is not None and m["out_tok_s"] >= floor
             t = measured.get("-".join(c.get("target") or ()), {}).get(cell)
             if t is not None and int(cell.split("/")[1]) > 1:
                 r["target"][cell] = all(m[x] is not None and t[x] is not None for x in (
@@ -3004,10 +3059,18 @@ def judge_conc(arms, c, expect_engine, eos_ids=()):
                     m["out_tok_s"] >= t["out_tok_s"] * (1 - tok_tol)
                     and m["ttft_p50_ms"] <= t["ttft_p50_ms"] * (1 + tol)
                     and m["ttft_p99_ms"] <= t["ttft_p99_ms"] * (1 + tol))
-        for name, bad in (("loop", loop_bad), ("C1 != CN", r["c1_ne_cn"]),
-                          ("rounds != C1", r["rounds_ne_c1"]),
+        # `lane_drift` counts k>1 drift (r["lane_drift"]) and fails none of it; a lane count
+        # below k means the cell never shared a verify
+        counted = lambda keys: [] if drift else keys
+        short = [cell for cell, peak in r["max_active_lanes"].items()
+                 if drift_k(cell) and peak != int(cell.split("/")[1])]
+        for name, bad in (("loop", loop_bad), ("C1 != CN", counted(r["c1_ne_cn"])),
+                          ("rounds != C1", counted(r["rounds_ne_c1"])),
                           ("done.tokens", r["miscounted"]),
-                          ("tokens != ref", r["ne_ref"]), ("cached_tokens < ref", r["cache_below_ref"]),
+                          ("max_active_lanes != k", short),
+                          ("exact floor", [k for k, v in r["exact_floor"].items() if not v]),
+                          ("tokens != ref", [k for k in r["ne_ref"] if not drift_k(k) or k not in rr]),
+                          ("cached_tokens < ref", r["cache_below_ref"]),
                           ("cached_tokens < C1", r["cache_below_c1"]),
                           ("follow-up reused 0", strict and r["reused_none"]),
                           ("warm first turn", strict and r["warm_first"]),
