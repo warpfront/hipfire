@@ -772,8 +772,11 @@ impl PinnableHostRam {
 pub fn pinnable_host_ram(gpu: Option<&rdna_compute::Gpu>) -> PinnableHostRam {
     let pool_counts = gpu.is_some_and(rdna_compute::Gpu::is_gtt_backed_apu) || host_mapped_is_gtt();
     let Ok(meminfo) = std::fs::read_to_string("/proc/meminfo") else {
+        // No /proc/meminfo (notably Windows): fall back to the platform host
+        // snapshot instead of refusing every spill. No TTM page pool there.
+        let available = hipfire_config::host_memory().map(|m| m.available_physical_bytes);
         return PinnableHostRam {
-            mem_available: None,
+            mem_available: available,
             ttm_pool: 0,
         };
     };
