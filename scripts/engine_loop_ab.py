@@ -834,9 +834,9 @@ def compare(sc, a, b, spec_noise=False, positions=False, eos_ids=()):
             if vx == vy:
                 continue
             # Intended diff 2: the engine does not count a terminal EOS in
-            # `tokens` (resident or lane, HIPF-572). Judged on the ids, not the
-            # finish reason: a stop string gets no allowance, and neither does an
-            # engine `length` finish (an EOS below `min_tokens` is an ordinary token).
+            # `tokens` (resident or lane, HIPF-572). Judged on the ids and the
+            # request's `min_tokens`, not the finish reason: a stop string gets no
+            # allowance, and neither does an EOS below `min_tokens` (an ordinary token).
             ids = toks(x)
             if (key == "tokens" and ids == toks(y) and terminal_eos(x, eos_ids)
                     and (vx, vy) == (len(ids), len(ids) - 1)):
@@ -1040,6 +1040,9 @@ def self_test():
               [{**r("ab", tokens=2, finish_reason="stop"), "ids": ids(1, 2, 9)}], **eos) == "diff"
     assert st("cold", [{**r("ab", tokens=3, finish_reason="stop"), "ids": ids(1, 2, 9)}],
               [{**r("ab", tokens=2, finish_reason="stop"), "ids": ids(1, 5, 9)}], **eos) == "diff"
+    # a correct engine `length` finish on a terminal EOS past min_tokens gets the allowance (HIPF-910 S2)
+    assert st("cold", [{**r("ab", tokens=2, finish_reason="length"), "ids": ids(9405, 248046)}],
+              [{**r("ab", tokens=1, finish_reason="length"), "ids": ids(9405, 248046)}], **qwen) == "intended"
     # the engine count follows its own ids even when legacy is equal (HIPF-903 N1)
     stop_eos = {**r("ab", tokens=3, finish_reason="stop"), "ids": ids(1, 2, 9)}
     assert st("eos_budget", [stop_eos], [stop_eos], **eos) == "diff"
@@ -1205,9 +1208,19 @@ def conc_self_test():
         {"type": "done", "id": "bench-noslots-5-Q1-3", "attempt_id": 1},
         {"type": "token", "id": "bench-noslots-5-Q1-3", "attempt_id": 2, "text": "b"},
         {"type": "done", "id": "bench-noslots-5-Q1-3", "attempt_id": 2, "cached_tokens": 4}, None]
-    got = wire_requests(w, order, {("bench-noslots-2-Q1-3", 1), ("bench-noslots-5-Q1-3", 1),
-                                  ("bench-noslots-5-Q1-3", 2)})
+    got = wire_requests(w, order, {("bench-noslots-2-Q1-3", 1): 0, ("bench-noslots-5-Q1-3", 1): 0,
+                                  ("bench-noslots-5-Q1-3", 2): 0})
     assert sorted(got) == ["multiturn/1/1/3/0", "multiturn/1/1/3/1", "stateless/4/1/3/0"], got
+    # bench --min-tokens reaches the row: an EOS below it is an ordinary token (HIPF-910 S1)
+    rid = "bench-batch-1-Q1-0"
+    gen = {"type": "generate", "id": rid, "attempt_id": 1, "max_tokens": 4, "min_tokens": 4}
+    tape = [{"type": "committed", "id": rid, "attempt_id": 1, "tok_id": t, "pos": p}
+            for p, t in enumerate((9405, 248046, 198, 248046))]
+    tape.append({"type": "done", "id": rid, "attempt_id": 1, "tokens": 4, "finish_reason": "length"})
+    held = wire_requests(tape, [("stateless", 1)], wire_submissions([gen]))
+    assert miscounted(held, [248046]) == []
+    assert len(miscounted(wire_requests(tape, [("stateless", 1)], wire_submissions([{**gen, "min_tokens": 0}])),
+                          [248046])) == 1
     assert got["stateless/4/1/3/0"]["ids"] == [[7, 9]] and got["stateless/4/1/3/0"]["text"] == "a"
     # metrics: tok/s over the sample wall, TTFT from t_send (queue wait included)
     s = lambda t_send, t_first, t_end, tokens: {"t_send": t_send, "t_first": t_first, "t_end": t_end,
@@ -1289,7 +1302,7 @@ def conc_self_test():
     meta = {"id": "bench-batch-1-Q1-0", "attempt_id": 1}
     terminal = {"type": "done", **meta, "loop": "legacy", "finish_reason": "length"}
     error = {"type": "error", **meta, "message": "request failed"}
-    submitted = {(meta["id"], 1), (meta["id"], 2)}
+    submitted = {(meta["id"], 1): 0, (meta["id"], 2): 0}
     def parsed(*frames):
         return wire_requests(frames, [("stateless", 1)], submitted)
 
@@ -1796,6 +1809,7 @@ def batch_self_test():
             x["ids"] = ids
         return x
     for p0, ok in ((counted_row("ac", 1), False), (counted_row("ac", 2), True),
+                   (counted_row("ab", 1, min_tokens=1), True), (counted_row("ab", 2, min_tokens=1), False),
                    (counted_row("ab", 2, "length", min_tokens=2), True),
                    (counted_row("ab", 1, "length", min_tokens=2), False),
                    # the terminal EOS comes from the request: length on an EOS past min_tokens is not counted
@@ -2100,7 +2114,8 @@ def parse_wire(cli, data):
 
 
 def wire_submissions(frames):
-    submitted = set()
+    """Submitted generation keys, each with its frame's `min_tokens` (bench --min-tokens)."""
+    submitted = {}
     for frame in frames:
         if isinstance(frame, dict) and frame.get("type") == "generate":
             key = wire_generation_key(frame)
@@ -2108,7 +2123,7 @@ def wire_submissions(frames):
                 raise ValueError("generate submission has no valid attempt key")
             if key in submitted:
                 raise ValueError(f"duplicate submission: {key}")
-            submitted.add(key)
+            submitted[key] = frame.get("min_tokens") or 0
     return submitted
 
 
@@ -2203,7 +2218,7 @@ def wire_requests(lines, order, submitted, routed=None, warmups=()):
                 out[key]["duplicate_terminal"] = True
                 continue
             done = {x: v for x, v in e.items() if x not in ("type", "id", "attempt_id")}
-            out[key] = result(t, *live.pop(generation, ([], [])), None, 0, done)
+            out[key] = result(t, *live.pop(generation, ([], [])), None, submitted[generation], done)
     if warmup_error:
         raise ConcReconciliationError(warmup_error, out)
     if finished_warmups != set(warmups):
