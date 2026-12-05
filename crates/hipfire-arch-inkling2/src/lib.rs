@@ -24,6 +24,7 @@ pub mod forward;
 pub mod gpu;
 pub mod gpu_forward;
 pub mod gpu_prefill;
+pub mod mesh_family;
 pub mod oracle;
 pub mod owned_load_report;
 pub mod owned_program;

@@ -24,6 +24,7 @@
 
 pub mod chatml;
 pub mod gemma;
+pub mod inkling;
 pub mod mesh;
 pub mod run;
 pub mod sched;
@@ -47,6 +48,7 @@ const ENGINE_ROUTES: &[crate::ar::GenerationRoute] = &[
     crate::ar::GenerationRoute::Gemma4Ar,
     crate::ar::GenerationRoute::RaonAr,
     crate::ar::GenerationRoute::RaonSpec,
+    crate::ar::GenerationRoute::InklingAr,
 ];
 
 /// How a request left the route it asked for on the engine loop. Each step is
