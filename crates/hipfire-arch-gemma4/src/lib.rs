@@ -46,6 +46,6 @@ pub use drafter::{
     draft_step, drafter_step_from_concat, DrafterLayerWeights, DrafterStepOut, Gemma4DrafterConfig,
     Gemma4DrafterScratch, Gemma4DrafterWeights, DRAFTER_ARCH_ID,
 };
-pub use forward::{forward_batch, forward_batch_spec};
+pub use forward::forward_batch;
 pub use gemma4::{FullLayerWeights, Gemma4State, Gemma4Weights, LayerWeights, SlidingLayerWeights};
 pub use mtp::Gemma4Drafter;
