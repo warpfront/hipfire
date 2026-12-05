@@ -1361,6 +1361,17 @@ pub fn entries(arch: &str, extra_flags: &str) -> Result<Vec<KernelEntry>, Regist
         );
     }
     if matches!(arch, "gfx1201" | "gfx1151") {
+        // Qwen4 QSA split-K decode uses FP8 K/V on gfx1201 and F32 K/V on gfx1151.
+        add!(
+            "qsa_decode_splitk",
+            kernels::QSA_DECODE_SPLITK_SRC,
+            [
+                "qsa_decode_splitk_partial_f32",
+                "qsa_decode_splitk_partial_fp8",
+                "qsa_decode_splitk_combine_f32",
+                "qsa_decode_splitk_combine_lds_f32"
+            ]
+        );
         add!(
             "add",
             kernels::ADD_SRC,
@@ -2505,18 +2516,6 @@ pub fn entries(arch: &str, extra_flags: &str) -> Result<Vec<KernelEntry>, Regist
             [
                 "qsa_pooled_f32_to_bf16_mirror",
                 "qsa_pooled_f32_low_nonzero_count"
-            ]
-        );
-        // Qwen4 QSA split-K decode: F32 K/V on exact gfx1151 (KLD-gated; tensor_ops.rs qsa_decode_splitk_launch)
-        // and fp8 K/V, eight query heads per KV head, on exact gfx1201 (tensor_ops.rs qsa_decode_splitk_fp8_launch_run).
-        add!(
-            "qsa_decode_splitk",
-            kernels::QSA_DECODE_SPLITK_SRC,
-            [
-                "qsa_decode_splitk_partial_f32",
-                "qsa_decode_splitk_partial_fp8",
-                "qsa_decode_splitk_combine_f32",
-                "qsa_decode_splitk_combine_lds_f32"
             ]
         );
         add!(
@@ -13235,12 +13234,12 @@ mod tests {
                 "{module} must not be a P0 module"
             );
         }
-        // Exact gfx1201 Qwen4 35B-A3B single-token BF16 decode GEMVs.
-        const BF16_DEC35_ADDED_MODULES: [&str; 1] = ["qwen4_gemv_bf16_xf32_dec35"];
-        for module in BF16_DEC35_ADDED_MODULES {
+        // Exact gfx1201 Qwen4 35B-A3B decode kernels.
+        const DEC35_ADDED_MODULES: [&str; 2] = ["qwen4_gemv_bf16_xf32_dec35", "qsa_decode_splitk"];
+        for module in DEC35_ADDED_MODULES {
             assert!(
                 by_name.contains_key(module),
-                "missing BF16 dec35 module {module}"
+                "missing Qwen4 35B decode module {module}"
             );
             assert!(
                 !expected
@@ -13308,7 +13307,7 @@ mod tests {
                 + INK_PF_PRODUCERS_ADDED_MODULES.len()
                 + R9_FA2_FLAT_ADDED_MODULES.len()
                 + R9_OWNED_BODY_ADDED_MODULES.len()
-                + BF16_DEC35_ADDED_MODULES.len(),
+                + DEC35_ADDED_MODULES.len(),
             "unexpected gfx1201 inventory size"
         );
         let default_prefill = by_name
