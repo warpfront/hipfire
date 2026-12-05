@@ -205,12 +205,15 @@ impl MeshFamily for Gemma4Bundle {
     }
 
     fn prompt_rows_done(&mut self, gpus: &mut Gpus, prompt: &[u32], end: usize) -> Result<()> {
-        if self.session.as_ref().and_then(SessionDriver::next_boundary) != Some(end) {
-            return Ok(());
+        if self.session.as_ref().and_then(SessionDriver::next_boundary) == Some(end) {
+            let gpu = device(gpus)?;
+            self.with_session(|session, bundle| session.at_boundary(gpu, bundle, &prompt[..end]))
+                .unwrap_or(Ok(()))?;
         }
-        let gpu = device(gpus)?;
-        self.with_session(|session, bundle| session.at_boundary(gpu, bundle, &prompt[..end]))
-            .unwrap_or(Ok(()))
+        if end == prompt.len() {
+            self.capture_prompt_prefix(device(gpus)?)?;
+        }
+        Ok(())
     }
 
     /// Only a snapshot boundary needs the drain; the chunks between queue back
@@ -313,11 +316,26 @@ impl MeshStepBindings for Gemma4MeshBindings<'_> {
             config,
             weights,
             state,
+            prefill_rows,
             ..
         } = &mut *self.bundle;
         let position = epoch.start_position;
-        match (epoch.route, self.tokens) {
-            (MeshRoute::Decode, &[token]) => {
+        // The final AR prompt epoch takes the split-exact short prefill when
+        // the load admits it, as the legacy loop does.
+        let short = epoch.route == MeshRoute::Prefill
+            && self.head.is_some()
+            && forward::try_short_ar_prefill_device(
+                config,
+                weights,
+                state,
+                gpu,
+                self.tokens,
+                position,
+                *prefill_rows,
+            )?;
+        match (short, epoch.route, self.tokens) {
+            (true, ..) => {}
+            (_, MeshRoute::Decode, &[token]) => {
                 forward::decode_step_with_graph_device(
                     config,
                     weights,
@@ -327,10 +345,10 @@ impl MeshStepBindings for Gemma4MeshBindings<'_> {
                     position as u32,
                 )?;
             }
-            (_, &[token]) => {
+            (_, _, &[token]) => {
                 forward::decode_step_device(config, weights, state, gpu, token, position as u32)?
             }
-            (_, tokens) => forward::forward_rows_device(
+            (_, _, tokens) => forward::forward_rows_device(
                 config,
                 weights,
                 state,
