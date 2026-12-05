@@ -618,7 +618,7 @@ pub(super) fn preload_retained_default(gpu_arch: &str, model_path: &str) -> bool
         1,
         1,
         hipfire_runtime::config::AttachedDraft::NativeMtp,
-    )
+    ) && hipfire_runtime::config::mq4r_redline_default(gpu_arch, route, 1, 1)
 }
 
 /// The ordinary floor policy for a single-device Qwen4 planning load: the

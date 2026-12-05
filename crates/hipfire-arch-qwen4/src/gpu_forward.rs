@@ -372,8 +372,8 @@ pub(crate) enum Qwen4ArLaunch {
 ///
 /// `retained_candidate` is the bundle-level part of `forward_chunk_scoped`'s
 /// `eligible` predicate (no EP, Flash-Next profile, no lane scope, no QSA tap,
-/// no QSA projection hook); the per-call parts (`n == 1`, no wide-hidden
-/// capture, no invariant scope) are assumed to hold for the AR forward this
+/// no QSA projection hook); the per-call parts (`n == 1`, no
+/// invariant scope) are assumed to hold for the AR forward this
 /// verify is compared against. Only [`ReplayState::Hip`] /
 /// [`ReplayState::Fallback`] (the `hip_body` states) or `request == Hip` run AR
 /// eager; every other state (`Armed`: the next eligible forward records;
@@ -11574,6 +11574,15 @@ fn qwen4_verify_tapes_from_env() -> Option<rdna_compute::retained_keys::Retained
     ))
 }
 
+/// A retained-tape controller parked off `Gpu::replay`.
+struct ParkedTape(rdna_compute::replay::ReplayController);
+
+// SAFETY: a parked tape is only driven from the thread that owns the load's
+// `Gpu` (every entry point takes `&mut Gpu`); it crosses threads only together
+// with the forward that holds it and is never aliased. Teardown proves it idle
+// before release (`Qwen4GpuForward::free_gpu`).
+unsafe impl Send for ParkedTape {}
+
 /// Reusable production forward owner.  Construct it once per assembled bundle
 /// and use `forward_token`/`forward_chunk` repeatedly; both methods share the
 /// exact same chunk implementation.
@@ -11617,6 +11626,10 @@ pub struct Qwen4GpuForward {
     /// route-free token, with no route collection.
     cache_prompt_active: bool,
     cache_replay_quiescent: Cell<bool>,
+    /// Retained tapes parked while another tape owns `Gpu::replay`, keyed by
+    /// the tape identity they were recorded under (GDN ring slot and wide
+    /// capture destination). See [`Self::select_retained_tape`].
+    retained_tapes: Vec<(String, ParkedTape)>,
     cpu_deferred_experts: bool,
     /// Trunk layers armed for the D2 tier split (a distinct numerical mode:
     /// never counted in `cpu_deferred_experts`).
@@ -14190,6 +14203,7 @@ impl Qwen4GpuForward {
             cache_host_prefill_active: false,
             cache_prompt_active: false,
             cache_replay_quiescent: Cell::new(true),
+            retained_tapes: Vec::new(),
             borrow_class_rows,
             borrow_runtimes_active: false,
             verify_tape: qwen4_verify_tapes_from_env(),
@@ -15839,6 +15853,21 @@ impl Qwen4GpuForward {
         // uploads: the device is drained once, before any layer releases its
         // executor (the layers drain again before freeing their buffers).
         let cpu_split_layers = self.cpu_split_layers;
+        // Parked retained tapes hold prepared queues: prove them idle and
+        // release them before the scratch their tapes name goes.
+        let mut retained_tapes = std::mem::take(&mut self.retained_tapes);
+        if !retained_tapes.is_empty() {
+            gpu.hip.device_synchronize()?;
+            for (identity, tape) in &mut retained_tapes {
+                if let Err(failure) = tape.0.shutdown() {
+                    tracing::warn!(
+                        "qwen4 parked retained tape {identity} did not quiesce: {}",
+                        failure.error
+                    );
+                }
+            }
+        }
+        drop(retained_tapes);
         // EP tail borrow: an open epoch is closed (restored locally, no rendezvous) and the
         // resident bank put back BEFORE the tail pool the borrowed bank views is released with
         // `ep` below (`Qwen4ForwardEp::free_gpu`).
@@ -16671,6 +16700,66 @@ impl Qwen4GpuForward {
             && bundle.pp_band.is_none()
             && !hipfire_dispatch::pipeline::qsa_projection_hook_installed();
         qwen4_scoped_verify_rows(rows, eligible_single_fn, self.native_mtp_cpu_window_rows())
+    }
+
+    /// Most tapes parked beside the one on `Gpu::replay`: both GDN ring
+    /// halves of an attached drafter, each with and without the wide-hidden
+    /// capture.
+    const MAX_PARKED_RETAINED_TAPES: usize = 3;
+
+    /// Put the retained tape recorded under `identity` on `Gpu::replay`.
+    ///
+    /// A tape bakes the GDN ring slot it was recorded at and the wide-hidden
+    /// capture destination it copies into, so a native MTP drafter that moves
+    /// the live ring half between windows needs one tape per half. Each tape
+    /// is a whole controller with its own lifecycle; the parked ones wait in
+    /// `retained_tapes`. A forward whose identity no tape holds records a
+    /// fresh controller's tape while room remains, else it runs on HIP as
+    /// before. The active tape being unlatched means it records at this
+    /// identity itself, so nothing swaps. A poisoned active tape poisons every
+    /// parked one: one route per load, never a half that keeps replaying.
+    fn select_retained_tape(
+        parked: &mut Vec<(String, ParkedTape)>,
+        gpu: &mut Gpu,
+        identity: Option<&str>,
+    ) {
+        let Some(identity) = identity else { return };
+        let Some(active) = gpu
+            .replay
+            .route_identity(QWEN4_GDN_SLOT_IDENTITY_KEY)
+            .map(str::to_owned)
+        else {
+            return;
+        };
+        if active == identity {
+            return;
+        }
+        if gpu.replay.state() == ReplayState::Fallback {
+            let reason = gpu
+                .replay
+                .fallback_reason()
+                .unwrap_or("the active retained tape was poisoned")
+                .to_owned();
+            for (_, tape) in parked.iter_mut() {
+                tape.0.poison(reason.clone());
+            }
+            return;
+        }
+        let incoming = match parked
+            .iter()
+            .position(|(held, _)| held == identity)
+        {
+            Some(index) => parked.swap_remove(index).1 .0,
+            None if parked.len() < Qwen4GpuForward::MAX_PARKED_RETAINED_TAPES => {
+                let mut tape = rdna_compute::replay::ReplayController::from_config();
+                tape.configure_model_default(true);
+                tape.set_host_cpu_weights(gpu.owns_host_cpu_weights());
+                tape
+            }
+            None => return,
+        };
+        let outgoing = std::mem::replace(&mut gpu.replay, incoming);
+        parked.push((active, ParkedTape(outgoing)));
     }
 
     /// The singleton continuation's eligibility, not this multi-row call's.
@@ -19076,8 +19165,10 @@ impl Qwen4GpuForward {
             // route, close, prepare) so any driver — the generation loop, a
             // benchmark carrier — leaves the controller in a defined state.
             //
-            // Eligible only for a plain single-token continuation: the wide-hidden
-            // capture is the speculative-verify shape and must never enter the tape.
+            // Eligible only for a single-token continuation, with or without the
+            // wide-hidden capture (its copy is the tape's last launch, to a fixed
+            // destination named by the tape identity); a multi-row verify never
+            // enters the tape.
             // Developer profiles never record: their dense FFN's `silu_f32`
             // launch bypasses the Redline recorder (census 82 launched / 80
             // recorded on tiny-dense-dev-gpu, card B) and the per-row GDN conv
@@ -19096,23 +19187,26 @@ impl Qwen4GpuForward {
                 .then(|| bundle.state.gdn.first())
                 .flatten()
                 .map(|layer| format!("{:#x}", layer.recurrent.buf.as_ptr() as usize));
+            // The wide-hidden capture's destination is baked into the tape the
+            // same way, so it is part of the tape identity.
+            let gdn_slot = gdn_slot.map(|slot| match wide_hidden_capture {
+                Some(capture) => format!("{slot}+wide:{:#x}", capture.buf.as_ptr() as usize),
+                None => slot,
+            });
             let developer_profile = !config.profile.is_pinned_production();
-            let retained_shape = bundle.image_context.is_none()
+            let retained_body_shape = bundle.image_context.is_none()
                 && (n == 1 || self.verify_tape_active)
                 && !self.prefill_scope
                 // ponytail: keep zero-block QSA forwards on HIP until the tape
                 // can record and replay pooling with zero complete blocks.
                 && next_position >= config.indexer_compress_ratio - 1
-                && gpu
-                    .replay
-                    .route_identity(QWEN4_GDN_SLOT_IDENTITY_KEY)
-                    .is_none_or(|latched| gdn_slot.as_deref() == Some(latched))
                 && (self.expert_cache.is_none() || self.cache_active)
                 && self.ep.is_none()
                 && !cpu_deferred_experts
                 && !self.lane_scope
                 && !gpu.prefill_invariant_scope
-                && (wide_hidden_capture.is_none() || self.verify_tape_active)
+                // The wide-hidden capture rides the tape on a one-row forward
+                // (T0) and on an admitted verify key (HIPF-297).
                 && self.qsa_tap.is_none()
                 && !mesh_run
                 && self.cut_layers.is_none()
@@ -19123,6 +19217,16 @@ impl Qwen4GpuForward {
                 // dirty epoch included) never replays or records a decode
                 // body: its tape names canonical donor addresses.
                 && !self.borrow_runtimes_active;
+            // An admitted verify key already owns `Gpu::replay` (HIPF-297):
+            // the ring-half selector picks only among one-row AR tapes.
+            if retained_body_shape && !self.verify_tape_active {
+                Self::select_retained_tape(&mut self.retained_tapes, gpu, gdn_slot.as_deref());
+            }
+            let retained_shape = retained_body_shape
+                && gpu
+                    .replay
+                    .route_identity(QWEN4_GDN_SLOT_IDENTITY_KEY)
+                    .is_none_or(|latched| gdn_slot.as_deref() == Some(latched));
             // `HIPFIRE_QWEN4_CUT_LAYERS` is the cut-safe eager schedule: refuse
             // every route that would execute the program some other way.
             if cut_layers.is_some() {

@@ -92,7 +92,8 @@ fn legacy_retained_redline_default(
         && pp == 1
         && tp == 1
         && ((model_arch.eq_ignore_ascii_case("qwen3_5") && draft == AttachedDraft::None)
-            || (model_arch.eq_ignore_ascii_case("qwen4") && !has_drafter))
+            || (model_arch.eq_ignore_ascii_case("qwen4")
+                && matches!(draft, AttachedDraft::None | AttachedDraft::NativeMtp)))
     {
         return true;
     }

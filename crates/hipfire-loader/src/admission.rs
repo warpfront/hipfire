@@ -271,6 +271,9 @@ pub(crate) fn qwen4_native_mtp_routed(
     use hipfire_config::load_summary::{note, Facet};
     // Qwen4 is not a Qwen3.5-dense trunk: no dense-weights admission applies.
     // The question is whether a native-MTP load would take the retained route.
+    // The retained default admits the one-row AR step under the MTP head, so
+    // it no longer answers "does MTP lose to a retained load": that is the
+    // MQ4R SKU's whole-forward replay only.
     let retained = hipfire_runtime::config::retained_redline_default(
         gpu_arch,
         "qwen4",
@@ -280,7 +283,7 @@ pub(crate) fn qwen4_native_mtp_routed(
         tp,
         ep,
         hipfire_runtime::config::AttachedDraft::NativeMtp,
-    );
+    ) && hipfire_runtime::config::mq4r_redline_default(gpu_arch, route, pp, tp);
     let floor = hipfire_arch_qwen4::MTP_MEASURED_AR_FLOOR;
     let verdict = qwen4_native_mtp_for_floor(spec.mtp, retained, floor);
     if verdict == Ok(false) {

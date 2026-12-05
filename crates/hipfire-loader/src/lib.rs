@@ -4096,6 +4096,8 @@ fn resolve_qwen4_route_plan(
         .map_err(|error| format!("route identity: {error}"))?
         .map(|route| route.sku);
     // Qwen4 is not a Qwen3.5-dense trunk: no dense-weights admission applies.
+    // The MQ4R SKU's whole-forward retained replay (the one-row AR step the
+    // retained default admits under the MTP head does not exclude the walk).
     if hipfire_runtime::config::retained_redline_default(
         &gpu.arch,
         "qwen4",
@@ -4105,7 +4107,8 @@ fn resolve_qwen4_route_plan(
         1,
         ep,
         hipfire_runtime::config::AttachedDraft::NativeMtp,
-    ) {
+    ) && hipfire_runtime::config::mq4r_redline_default(&gpu.arch, route, req.pp, 1)
+    {
         return Err("retained Redline route".into());
     }
     let default_k = hipfire_config::mtp_k_default(

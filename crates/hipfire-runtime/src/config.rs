@@ -91,7 +91,8 @@ impl AttachedDraft {
 /// symmetric MQ4G256V2 ([`dflash_pm4_weights_qualified`]): its
 /// retained PM4 decode tape is byte-identical to the HIP AR graph. Qwen4
 /// (Flash-Next) on exact gfx1201 is admitted the same way but with no drafter
-/// only (a native MTP head is a drafter, so only an MTP-off load replays),
+/// for plain AR and, with a native MTP head ([`AttachedDraft::NativeMtp`]),
+/// for the one-row AR step only (the multi-row verify stays eager),
 /// byte-identical greedy text to the HIP graph.
 /// The symmetric-expert A3B SKU (`qwen3_5_moe`, [`RouteSku::Mq4rs`]) on exact gfx1100 or
 /// gfx1201 (`A3B_MQ4RS_RETAINED_ARCHES`) is admitted the same way (single
@@ -176,7 +177,12 @@ pub fn retained_redline_default(
         {
             return true;
         }
-        if model_arch.eq_ignore_ascii_case("qwen4") && !has_drafter {
+        // The native MTP head is admitted for the one-row retained AR step
+        // only (`Qwen4GpuForward::retained_shape`): a window verify forward
+        // never enters the tape, and every other drafter kind keeps HIP.
+        if model_arch.eq_ignore_ascii_case("qwen4")
+            && matches!(draft, AttachedDraft::None | AttachedDraft::NativeMtp)
+        {
             return true;
         }
     }
@@ -1298,9 +1304,17 @@ mod tests {
             1,
             D::None
         ));
-        // The native MTP head is a drafter: an MTP load keeps its spec path.
-        // The DFlash admission is Qwen3.5-dense only.
-        for draft in [D::Dflash, D::NativeMtp, D::Other] {
+        // The native MTP head admits the one-row retained AR step; the
+        // DFlash admission is Qwen3.5-dense only.
+        assert!(retained_redline_default(
+            "gfx1201",
+            "qwen4",
+            fn_xts,
+            1,
+            1,
+            D::NativeMtp
+        ));
+        for draft in [D::Dflash, D::Other] {
             assert!(!retained_redline_default(
                 "gfx1201", "qwen4", fn_xts, 1, 1, draft
             ));
@@ -1386,7 +1400,7 @@ mod tests {
             ("gfx1100", "qwen3_5", None, mq3_asym, &[D::None, D::Dflash]),
             ("gfx1100", "qwen3_5", None, unqualified, &[]),
             ("gfx1151", "qwen3_5", None, mq4, &[]),
-            ("gfx1201", "qwen4", None, None, &[D::None]),
+            ("gfx1201", "qwen4", None, None, &[D::None, D::NativeMtp]),
             ("gfx1201", "qwen3_6_moe", Some(RouteSku::Mq4r), None, &KINDS),
             (
                 "gfx1201",
