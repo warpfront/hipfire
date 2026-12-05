@@ -51,8 +51,8 @@ use hipfire_generate::ar::{
 };
 use hipfire_generate::batch::{
     attach_qwen_ep_batch_receipt_evidence, drive_qwen35_ep_continuous_batch,
-    drive_qwen_continuous_batch, emit_uncorrelated_error, is_batch_request_eligible,
-    is_qwen_ep_batch_request_eligible,
+    drive_qwen_continuous_batch, emit_batch_admission_error, emit_uncorrelated_error,
+    is_batch_request_eligible, is_qwen_ep_batch_request_eligible,
 };
 use hipfire_generate::lanes::drive_lane_continuous_batch;
 use hipfire_generate::redline::{
@@ -148,30 +148,6 @@ impl Drop for BatchTerminalCleanup {
             batch_clear_terminal_at_generation(&self.id, self.attempt_id, admission);
         }
     }
-}
-
-/// Emit a terminal error for a generate key announced by the reader.
-///
-/// Admission failures happen before the singleton terminal transaction is
-/// activated, so bind the existing keyed registry entry through
-/// [`BatchAttemptScope`] and let the normal active-attempt writer claim it.
-/// Retire the key only after the writer has claimed and emitted the error.
-fn emit_batch_admission_error(
-    stdout: &mut impl std::io::Write,
-    id: &str,
-    attempt_id: u64,
-    admission: BatchGeneration,
-    message: &str,
-    class: &str,
-    retryable: bool,
-    rolled_back: bool,
-) {
-    {
-        let _scope = BatchAttemptScope::enter_for_generation(id, attempt_id, admission);
-        emit_active_attempt_error(stdout, Some(id), message, class, retryable, rolled_back);
-        let _ = stdout.flush();
-    }
-    batch_clear_terminal_at_generation(id, attempt_id, admission);
 }
 
 /// A returned singleton owns its refusal even if generation never starts.
@@ -4058,19 +4034,13 @@ fn main() {
                     if ep_batch_eligible {
                         let _ = batch_transition_to_queued(id, gen_attempt_id, admission);
                         if batch_check_abort(id, gen_attempt_id, admission) {
-                            let _scope = BatchAttemptScope::enter_for_generation(
+                            request_guards::emit_first_batch_cancel(
+                                &mut stdout,
+                                hipfire_generate::ar::GenerationRoute::QwenAr,
                                 id,
                                 gen_attempt_id,
                                 admission,
                             );
-                            hipfire_generate::ar::emit_generation_start(
-                                hipfire_generate::ar::GenerationRoute::QwenAr,
-                                &mut stdout,
-                                id,
-                                false,
-                            );
-                            hipfire_generate::ar::emit_active_route_cancel(&mut stdout, id, 0);
-                            batch_clear_terminal_at_generation(id, gen_attempt_id, admission);
                             continue;
                         }
                         let sampling = resolve_batch_sampling(&msg, m);

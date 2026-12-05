@@ -12,8 +12,8 @@
 use crate::ar::*;
 use crate::batch::{
     emit_batch_admission_error, emit_uncorrelated_error, handoff_admitted_started_in_think,
-    handoff_started_in_think, is_batch_request_eligible, retire_lane_after_reset_failure,
-    BatchTerminalCleanup,
+    handoff_started_in_think, is_batch_request_eligible, publish_inbox_cancel,
+    retire_lane_after_reset_failure, BatchTerminalCleanup,
 };
 use hipfire_arch_deepseek4::sampling::{sample_token, Xorshift};
 use hipfire_engine::emit::*;
@@ -551,11 +551,7 @@ pub fn drive_lane_continuous_batch(
                         };
                         hipfire_runtime::semantic::begin_fallback(&id, attempt_id);
                         if batch_check_abort(&id, attempt_id, admission) {
-                            let _scope =
-                                BatchAttemptScope::enter_for_generation(&id, attempt_id, admission);
-                            crate::ar::emit_generation_start(route, stdout, &id, false);
-                            crate::ar::emit_generation_cancel(route, stdout, &id, 0);
-                            batch_clear_terminal_at_generation(&id, attempt_id, admission);
+                            publish_inbox_cancel(stdout, route, &id, attempt_id, admission);
                             continue;
                         }
                         if !is_batch_request_eligible(
