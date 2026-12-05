@@ -228,6 +228,17 @@ fn assert_poison_error(terminals: &[Value], attempt_id: u64) {
     );
 }
 
+/// HIPF-867: the failed key is free when its error arrives. A same-key retry
+/// gets the poisoned batch's error, not silence.
+fn assert_retry_poisoned(d: &mut Daemon, id: &str, attempt_id: u64) {
+    d.generate_attempt(id, attempt_id, YES, 8);
+    d.send(json!({"type": "ping"}));
+    let mut retry = Vec::new();
+    d.terminals_through_pongs(1, &mut retry);
+    assert_poison_error(&retry, attempt_id);
+    assert_eq!(retry[0]["id"], id, "{retry:?}");
+}
+
 /// The request's one fail-closed terminal, then the poisoned batch.
 fn assert_fail_closed_then_poisoned(d: &mut Daemon, terminals: &[Value], fault: &str) {
     assert_fault_error(terminals, 1, fault);
@@ -329,6 +340,7 @@ fn engine_commit_with_failed_parked_drafter_reset_poisons_the_batch() {
     assert_fault_error(&wire[..1], 101, "injected parked drafter reset fault");
     assert_poison_error(&wire[1..2], 103);
     assert_poison_error(&wire[2..], 102);
+    assert_retry_poisoned(&mut d, "MTP1", 101);
 }
 
 #[test]
@@ -387,6 +399,7 @@ fn qwen4_transfer_faults_quarantine_the_load() {
         assert_fault_error(&terminals, 1, message);
         assert_eq!(terminals[0]["id"], affected);
         assert_fail_closed_then_poisoned(&mut d, &terminals, message);
+        assert_retry_poisoned(&mut d, affected, 1);
     }
 }
 

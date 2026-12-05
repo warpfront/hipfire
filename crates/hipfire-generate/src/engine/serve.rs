@@ -833,20 +833,7 @@ impl Driver {
                                 self.poisoned = true;
                                 let error =
                                     format!("engine record park failed; reload required: {error}");
-                                emit_generation_error(
-                                    self.route,
-                                    stdout,
-                                    Some(&key.id),
-                                    &error,
-                                    "gpu",
-                                    false,
-                                    false,
-                                );
-                                batch_clear_terminal_at_generation(
-                                    &key.id,
-                                    key.attempt_id,
-                                    admission,
-                                );
+                                fail_terminal(self.route, stdout, &key, admission, &error);
                                 return Err(error);
                             }
                         }
@@ -886,6 +873,7 @@ impl Driver {
         for drafting in self.core.take_drafting() {
             m.speculator.get_or_insert(drafting.drafter);
         }
+        let mut held = Vec::new();
         for idx in 0..self.lives.len() {
             let Some(live) = self.lives[idx].take() else {
                 continue;
@@ -901,35 +889,9 @@ impl Driver {
             {
                 lanes.free_lane(live.tag);
             }
-            let _scope = BatchAttemptScope::enter_for_generation(
-                &live.key.id,
-                live.key.attempt_id,
-                live.admission,
-            );
-            emit_generation_error(
-                self.route,
-                stdout,
-                Some(&live.key.id),
-                error,
-                "gpu",
-                false,
-                false,
-            );
+            held.push((live.key, live.admission));
         }
-        for (key, req) in &sched.pending {
-            let _scope =
-                BatchAttemptScope::enter_for_generation(&key.id, key.attempt_id, req.admission);
-            emit_generation_error(
-                self.route,
-                stdout,
-                Some(&key.id),
-                error,
-                "gpu",
-                false,
-                false,
-            );
-        }
-        sched.fail_all_active();
+        fail_terminals(self.route, sched, stdout, held, error);
     }
 }
 
@@ -1335,6 +1297,47 @@ fn commit_terminal(
         || batch_clear_terminal_at_generation(&key.id, key.attempt_id, admission),
         |out| {
             emit_generation_done_value(route, out, done);
+        },
+    );
+}
+
+/// A driver failure's terminals: an error for every request the driver held
+/// (`held`) or queued, then the scheduler drops them all.
+fn fail_terminals(
+    route: GenerationRoute,
+    sched: &mut ContinuousBatchScheduler,
+    stdout: &mut dyn Write,
+    held: Vec<(AttemptKey, BatchGeneration)>,
+    error: &str,
+) {
+    // An assigned request stays in `pending`: its admission already retired,
+    // so `publish_terminal` writes no second line for it.
+    let queued = sched
+        .pending
+        .iter()
+        .map(|(key, req)| (key.clone(), req.admission))
+        .collect::<Vec<_>>();
+    for (key, admission) in held.into_iter().chain(queued) {
+        fail_terminal(route, stdout, &key, admission, error);
+    }
+    sched.fail_all_active();
+}
+
+/// A driver error as `key`'s terminal. Its admission retires as the line
+/// goes out, so the reader admits a same-key retry sent on that line.
+fn fail_terminal(
+    route: GenerationRoute,
+    stdout: &mut dyn Write,
+    key: &AttemptKey,
+    admission: BatchGeneration,
+    error: &str,
+) {
+    let _scope = BatchAttemptScope::enter_for_generation(&key.id, key.attempt_id, admission);
+    publish_terminal(
+        stdout,
+        || batch_clear_terminal_at_generation(&key.id, key.attempt_id, admission),
+        |out| {
+            emit_generation_error(route, out, Some(&key.id), error, "gpu", false, false);
         },
     );
 }
@@ -2538,6 +2541,58 @@ mod tests {
     #[test]
     fn execution_and_rollback_failure_allows_same_key_retry_and_requires_restart() {
         retry_after_failed_execution(Err("reset failed".into()));
+    }
+
+    fn retry_after_driver_failure(held: bool) {
+        let _guard = crate::ar::generation_test_lock();
+        let (mut sched, key, admission) = queued_attempt("hipf867-driver-failure");
+        let held = match held {
+            true => {
+                sched.try_assign_one().unwrap();
+                vec![(key.clone(), admission)]
+            }
+            false => Vec::new(),
+        };
+        let mut out = RetryAtTerminal::new(&key);
+        fail_terminals(
+            GenerationRoute::Qwen4Ar,
+            &mut sched,
+            &mut out,
+            held,
+            "failed",
+        );
+        assert_error(&out, "gpu", false);
+        out.assert_retry(&sched, admission);
+    }
+
+    #[test]
+    fn driver_failure_allows_same_key_retry_of_a_held_request() {
+        retry_after_driver_failure(true);
+    }
+
+    #[test]
+    fn driver_failure_allows_same_key_retry_of_a_queued_request() {
+        retry_after_driver_failure(false);
+    }
+
+    #[test]
+    fn record_park_failure_allows_same_key_retry() {
+        let _guard = crate::ar::generation_test_lock();
+        let (mut sched, key, admission) = queued_attempt("hipf867-park-failure");
+        let (_, ticket) = sched.try_assign_one().unwrap();
+        assert!(sched.mark_awaiting_commit(ticket.lane, serde_json::json!({"type": "done"})));
+        batch_apply_terminal_control("commit", &key.id, key.attempt_id);
+        assert!(sched.commit_lane_retain_terminal(ticket.lane, &key, admission));
+        let mut out = RetryAtTerminal::new(&key);
+        fail_terminal(
+            GenerationRoute::Qwen4Ar,
+            &mut out,
+            &key,
+            admission,
+            "park failed",
+        );
+        assert_error(&out, "gpu", false);
+        out.assert_retry(&sched, admission);
     }
 
     fn lines(out: &[u8]) -> Vec<serde_json::Value> {
