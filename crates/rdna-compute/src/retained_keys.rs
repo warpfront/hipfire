@@ -136,7 +136,8 @@ impl RetainedKey {
 /// Model-owned storage identity, stable for one forward.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub struct RetainedStorageLayout {
-    pub ring_generation: usize,
+    pub state_id: u64,
+    pub ring_rows: usize,
     pub output_generation: u64,
     pub output_base: usize,
 }
@@ -696,7 +697,8 @@ mod tests {
         let mut keys = RetainedKeys::new(vec![3], true, 100);
         let before = crate::scratch::scratch_growth_epoch();
         let layout = RetainedStorageLayout {
-            ring_generation: 8,
+            state_id: 1,
+            ring_rows: 8,
             output_generation: 1,
             output_base: 0x1000,
         };
@@ -715,7 +717,7 @@ mod tests {
 
         for changed in [
             RetainedStorageLayout {
-                ring_generation: 16,
+                ring_rows: 16,
                 ..layout
             },
             RetainedStorageLayout {
@@ -729,5 +731,34 @@ mod tests {
             keys.observe_parked_generations(scratch, changed);
             assert!(keys.keys.is_empty());
         }
+    }
+
+    #[test]
+    fn equal_capacity_replacement_admits_the_new_rings_slots() {
+        let mut keys = RetainedKeys::new(vec![3], true, 1);
+        let layout = RetainedStorageLayout {
+            state_id: 1,
+            ring_rows: 8,
+            output_generation: 1,
+            output_base: 0x1000,
+        };
+        keys.observe_parked_generations(0, layout);
+        for identity in [1, 2] {
+            keys.keys.push(RetainedKey {
+                identity,
+                ..key(true, None)
+            });
+        }
+        assert!(!keys.has_room(3, &CaptureKind::WideHidden));
+        keys.observe_parked_generations(
+            0,
+            RetainedStorageLayout {
+                state_id: 2,
+                ..layout
+            },
+        );
+        assert!(keys.has_room(3, &CaptureKind::WideHidden));
+        assert!(keys.find(3, 1, &CaptureKind::WideHidden).is_none());
+        assert!(keys.find(3, 2, &CaptureKind::WideHidden).is_none());
     }
 }

@@ -3334,7 +3334,8 @@ impl Qwen4Bundle {
             layer_capture.as_ref(),
         )?;
         let layout = hipfire_dispatch::retained_bodies::RetainedStorageLayout {
-            ring_generation: self.state.row_capture_rows(),
+            state_id: self.state.retained_state_id(),
+            ring_rows: self.state.row_capture_rows(),
             output_generation: self.spec_hidden_generation,
             output_base: match capture {
                 rdna_compute::retained_keys::CaptureKind::WideHidden => self

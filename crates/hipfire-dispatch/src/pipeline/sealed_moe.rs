@@ -6457,9 +6457,39 @@ mod tests {
 
     #[test]
     fn retained_binding_checks_every_frozen_gate_up_and_down_entry() {
-        let table = table(3, DType::MQ4G256);
+        let table = ExpertTable::new(
+            [
+                (DType::MQ4G256V2, DType::MQ4G128V2),
+                (DType::MQ3I4G128R256, DType::MQ3I4G128R128),
+            ]
+            .into_iter()
+            .enumerate()
+            .map(|(index, (gate_up, down))| {
+                ExpertMetadata::new(
+                    index,
+                    0,
+                    index,
+                    ExpertResources::fused(
+                        resource(&format!("gate_up_{index}"), gate_up, &[8, 256]),
+                        resource(&format!("down_{index}"), down, &[4, 256]),
+                    )
+                    .unwrap(),
+                )
+                .unwrap()
+            })
+            .collect(),
+        )
+        .unwrap();
+        let mut fixture = live_fixture(&table, 0x5A00_0000);
+        let n_experts = table.n_experts();
+        let tag_bytes = n_experts + dtype_tag_tail_bytes(&table).unwrap();
+        fixture.dtype_tags = Some(live_tensor(
+            0x5B00_0000,
+            tag_bytes,
+            &[n_experts],
+            DType::Raw,
+        ));
         let mut cache = table.prepare_binding(0, 1, 0).unwrap();
-        let fixture = live_fixture(&table, 0x5A00_0000);
         bind_fixture(&table, &mut cache, &fixture);
         let bound = BoundMoeExperts::from_cache(&table, &cache).unwrap();
         let gate_up = fixture
@@ -6474,26 +6504,33 @@ mod tests {
             .iter()
             .map(|expert| expert.down.buf.buf.as_ptr() as usize)
             .collect::<Vec<_>>();
-        let validate = |gate_up: &[usize], down: &[usize]| {
+        let validate = |gate_up: &[usize], down: &[usize], dtype_tags: Option<&GpuTensor>| {
             validate_retained_frozen_moe_binding(
                 &bound,
                 &fixture.routed,
                 &fixture.gate_up_ptrs,
                 &fixture.down_ptrs,
                 None,
-                None,
+                dtype_tags,
                 MoePointerEntries { gate_up, down },
             )
         };
-        validate(&gate_up, &down).unwrap();
+        validate(&gate_up, &down, fixture.dtype_tags.as_ref()).unwrap();
+
+        let missing_tags = validate(&gate_up, &down, None).unwrap_err();
+        assert!(format!("{missing_tags:?}").contains("dtype tag table is missing from the call"));
+
+        let wrong_tags = live_tensor(0x5B00_1000, tag_bytes, &[n_experts], DType::Raw);
+        let wrong_tag = validate(&gate_up, &down, Some(&wrong_tags)).unwrap_err();
+        assert!(format!("{wrong_tag:?}").contains("dtype tag table live buffer identity differs"));
 
         let mut changed_gate_up = gate_up.clone();
         *changed_gate_up.last_mut().unwrap() ^= 0x100;
-        assert!(validate(&changed_gate_up, &down).is_err());
+        assert!(validate(&changed_gate_up, &down, fixture.dtype_tags.as_ref()).is_err());
 
         let mut changed_down = down.clone();
         *changed_down.last_mut().unwrap() ^= 0x100;
-        assert!(validate(&gate_up, &changed_down).is_err());
+        assert!(validate(&gate_up, &changed_down, fixture.dtype_tags.as_ref()).is_err());
     }
 
     fn bound_mutable_cache(
