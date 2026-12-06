@@ -193,13 +193,20 @@ pub trait MeshFamily {
     }
 }
 
+/// How a request picks the next token from its lane row.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum LanePick {
+    Top1,
+    GreedyLogits,
+    SampledLogits,
+}
+
 /// One decode epoch over N requests, each in its own state slot (a lane) at
 /// its own position. Prompts never run here: they run on the resident state
 /// at the singleton's prompt cadence (hybrid state is chunking-sensitive), and
-/// a request moves into a lane once it decodes ([`Self::park`]). A lane row
-/// is byte-identical to the singleton's decode row of the same state, so a
-/// finished request's lane is also its conversation's live state
-/// ([`LaneRecord`], [`Self::unpark`]).
+/// a request moves into a lane once it decodes ([`Self::park`]). Families
+/// whose lane rows reproduce the singleton can also keep a finished lane as
+/// its conversation's live state ([`LaneRecord`], [`Self::unpark`]).
 /// A `Refused` transfer error leaves owners intact; `Transferred` means they
 /// may have changed and the caller must quarantine rather than retry.
 pub trait MeshLanes {
@@ -235,11 +242,13 @@ pub trait MeshLanes {
         tokens: &[u32],
         drafter: Option<&mut dyn crate::spec::Speculator>,
     ) -> std::result::Result<(), LaneTransferError>;
-    /// One epoch: every `(tag, token, logits)` lane runs `token`; returns, in
-    /// order, each lane's argmax of that row ([`DecodeOut::Top1`]) or, with
-    /// `logits`, the row itself ([`DecodeOut::Logits`], for the request's
-    /// own sampler). On `Err` the step's lanes are poisoned (free them).
-    fn step_lanes(&mut self, gpus: &mut Gpus, rows: &[(u64, u32, bool)]) -> Result<Vec<DecodeOut>>;
+    /// Run one epoch of `(tag, token, pick)` lanes. Return each lane's argmax
+    /// or logits in input order. On `Err` the step's lanes are poisoned.
+    fn step_lanes(
+        &mut self,
+        gpus: &mut Gpus,
+        rows: &[(u64, u32, LanePick)],
+    ) -> Result<Vec<DecodeOut>>;
     /// Free `tag`'s lane (host only; the next park reuses its state).
     fn free_lane(&mut self, tag: u64);
     /// The position a cancelled request's lane rewinds to (its turn-start
