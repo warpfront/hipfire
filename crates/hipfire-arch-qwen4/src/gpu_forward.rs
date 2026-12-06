@@ -416,6 +416,13 @@ pub(crate) fn qwen4_spec_logit_rows(max_chunk: usize) -> usize {
     QWEN4_SPEC_VERIFY_ROWS.min(max_chunk)
 }
 
+// Below this point the QSA program omits the pool launch.
+fn retained_pool_ready(position: usize, rows: usize, compress: usize) -> bool {
+    position
+        .checked_add(rows)
+        .is_some_and(|end| end >= compress)
+}
+
 /// Qualified numeric verify width: the Single Flash-Next scope keeps `rows`;
 /// every other scope clamps to the proven `FEW_ROW_ROUTE_ROWS` bound. The CPU
 /// window still narrows either case. Pure numeric cap only: the caller owns
@@ -2024,25 +2031,42 @@ impl Qwen4MoeLayerRuntime {
             .map_err(invalid)
     }
 
-    fn validate_cache_replay_binding(&self) -> Result<(), Qwen4GpuForwardError> {
-        if self.mutable_residency.is_none() {
+    fn validate_retained_binding(&self, verify: bool) -> Result<(), Qwen4GpuForwardError> {
+        if !verify && self.mutable_residency.is_none() {
             return Ok(());
         }
         let bound = BoundMoeExperts::from_cache(&self.table, &self.cache)
-            .map_err(|error| invalid(format!("exact-cache retained binding: {error:?}")))?;
-        hipfire_dispatch::pipeline::sealed_moe::validate_retained_moe_binding(
-            &bound,
-            self,
-            &self.expert_gate_up_ptrs,
-            &self.expert_down_ptrs,
-            None,
-            None,
-            Some(hipfire_dispatch::families::moe::MoePointerEntries {
-                gate_up: &self.expert_gate_up_entries,
-                down: &self.expert_down_entries,
-            }),
-        )
-        .map_err(|error| invalid(format!("exact-cache retained binding: {error:?}")))
+            .map_err(|error| invalid(format!("retained expert binding: {error:?}")))?;
+        use hipfire_dispatch::pipeline::sealed_moe::{
+            validate_retained_frozen_moe_binding, validate_retained_moe_binding,
+        };
+        let entries = hipfire_dispatch::families::moe::MoePointerEntries {
+            gate_up: &self.expert_gate_up_entries,
+            down: &self.expert_down_entries,
+        };
+        let result = if verify {
+            // Frozen pointer tables are uploaded from these mirrors and have no writers.
+            validate_retained_frozen_moe_binding(
+                &bound,
+                self,
+                &self.expert_gate_up_ptrs,
+                &self.expert_down_ptrs,
+                None,
+                None,
+                entries,
+            )
+        } else {
+            validate_retained_moe_binding(
+                &bound,
+                self,
+                &self.expert_gate_up_ptrs,
+                &self.expert_down_ptrs,
+                None,
+                None,
+                Some(entries),
+            )
+        };
+        result.map_err(|error| invalid(format!("retained expert binding: {error:?}")))
     }
 
     /// The layer's routed experts live in pinned host memory (every expert of
@@ -16660,6 +16684,10 @@ impl Qwen4GpuForward {
         final_chunk
     }
 
+    pub(crate) fn retained_record_serial(&self) -> u64 {
+        self.retained.record_serial()
+    }
+
     /// Effective arithmetic/storage limit for eager verify. QSA follows the
     /// actual AR reference bound at window entry, including recorded AR; it
     /// does not impose an eager/recorded mismatch fallback. Nondefault MQ4
@@ -17904,7 +17932,16 @@ impl Qwen4GpuForward {
         let prior_rows_scope = gpu.lane_rows_scope;
         gpu.lane_rows_scope |= wide_verify > 0;
         let prior_verify_reference = gpu.set_qwen4_verify_reference(verify_reference);
-        if !self.prefill_scope && wide_hidden_capture.is_some() && self.mesh_segment.is_none() {
+        if let Some(hidden) = wide_hidden_capture.filter(|_| {
+            !self.prefill_scope
+                && self.expert_cache.is_none()
+                && self.mesh_segment.is_none()
+                && retained_pool_ready(
+                    bundle.state.position,
+                    tokens.len(),
+                    bundle.config.indexer_compress_ratio,
+                )
+        }) {
             self.retained.admit_verify(
                 gpu,
                 BodyKey {
@@ -17916,6 +17953,12 @@ impl Qwen4GpuForward {
                         .map(|layer| layer.recurrent.buf.as_ptr() as usize),
                 },
                 bundle.state.position,
+                hipfire_dispatch::retained_bodies::RetainedStorageLayout {
+                    // This capacity only increases on successful ring replacement.
+                    ring_generation: bundle.state.row_capture_rows(),
+                    output_generation: bundle.spec_hidden_generation,
+                    output_base: hidden.buf.as_ptr() as usize,
+                },
             );
         }
         let result = self.forward_chunk_scoped(
@@ -19171,9 +19214,7 @@ impl Qwen4GpuForward {
             let developer_profile = !config.profile.is_pinned_production();
             let eligible = bundle.image_context.is_none()
                 && !self.prefill_scope
-                // ponytail: keep zero-block QSA forwards on HIP until the tape
-                // can record and replay pooling with zero complete blocks.
-                && next_position >= config.indexer_compress_ratio - 1
+                && retained_pool_ready(next_position, n, config.indexer_compress_ratio)
                 && (self.expert_cache.is_none() || self.cache_active)
                 && self.ep.is_none()
                 && !cpu_deferred_experts
@@ -19245,17 +19286,16 @@ impl Qwen4GpuForward {
                     invalid,
                     || {
                         for layer in tile_moe.iter().flatten() {
-                            layer.validate_cache_replay_binding()?;
+                            layer.validate_retained_binding(verify)?;
                         }
                         Ok(())
                     },
-                    |key| {
+                    || {
                         tile_moe
                             .iter()
                             .flatten()
                             .flat_map(|layer| layer.retained_identities.iter())
-                            .find(|(bound, _)| *bound == key)
-                            .map(|(_, identity)| identity.as_str())
+                            .map(|(key, identity)| (*key, identity.as_str()))
                     },
                 )
             }?;
@@ -19792,6 +19832,15 @@ mod wide_verify_guard_tests {
     use rdna_compute::replay::{
         ReplayBackendRequest as Request, ReplayController, ReplayState as State,
     };
+
+    #[test]
+    fn retained_body_requires_the_first_pool_launch() {
+        use super::retained_pool_ready;
+        assert!(!retained_pool_ready(2, 1, 4));
+        assert!(retained_pool_ready(3, 1, 4));
+        assert!(!retained_pool_ready(0, 3, 4));
+        assert!(retained_pool_ready(1, 3, 4));
+    }
 
     /// HIPF-225: the transports that cannot prepare the Qwen4 tape are refused
     /// before recording; the diagnostic census still records.
