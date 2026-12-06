@@ -3,8 +3,9 @@
 // hipfire — see LICENSE and NOTICE in the project root.
 
 //! Selected-set FlashAttention launcher for long-prompt QSA prefill (gfx1201, E4M3 K/V, 16 query / 2 KV
-//! heads of 256, compress 4, budget 512 blocks). Standalone lab launches of `kernels/src/qsa_long_fa.gfx1201.hip`
-//! (JIT-loaded by name, not routed from anywhere); both read the selected-id rows the selector wrote, treat each
+//! heads of 256, compress 4, budget 512 blocks). Launches of `kernels/src/qsa_long_fa.gfx1201.hip` (JIT-loaded by
+//! name; the module is in the kernel registry). The production forward reaches [`attend_long_pair`] only through
+//! the lab arm `select-set-pair` of the long-prompt route (`qsa_long_route`); [`attend_long`] is a lab launch. Both read the selected-id rows the selector wrote, treat each
 //! row's selection as a set (ascending physical block order, so the output bytes do not depend on the order of the
 //! ids inside a row) and write the gated F32 attention; neither touches any other state.
 //!
@@ -27,7 +28,7 @@ use crate::tensor_ops::{IndexedAttentionAttentionBatch, QsaKvFormat};
 use crate::{DType, Gpu, GpuTensor};
 
 const MODULE: &str = "qsa_long_fa_gfx1201";
-/// Source of the `qsa_long_fa_gfx1201` module (lab launch: JIT-loaded by name, no registry entry).
+/// Source of the `qsa_long_fa_gfx1201` module (registered for gfx1201 in the kernel registry).
 pub const QSA_LONG_FA_GFX1201_SRC: &str =
     include_str!("../../../kernels/src/qsa_long_fa.gfx1201.hip");
 pub const QSA_LONG_FA_SYMBOL: &str = "qsa_long_fa_gfx1201";
