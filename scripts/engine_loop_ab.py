@@ -1563,6 +1563,29 @@ def conc_self_test():
     two = {**lane_drift, "lane_drift_max_frac": 0.9, "args": ["--num-prompts", "2"]}
     assert bad_req in judge_conc({"legacy-noslots": two_prompts(spec_arm("legacy")),
                                   "engine-noslots": shared_two()}, {"k": "1,4", "runs": 1, **two}, True)["fails"]
+    # the exemption keys on round and k too: a drifted turn 0 of another k or round exempts nothing here
+    def with_k2(a, drift=False):  # a complete k=2 cell, copied from k=4
+        for key in list(a["reqs"]):
+            if "/4/" in key:
+                a["reqs"][key.replace("/4/", "/2/")] = copy.deepcopy(a["reqs"][key])
+        for cell in [c_ for c_ in a["cells"] if c_.endswith("/4")]:
+            a["cells"][cell.replace("/4", "/2")] = dict(a["cells"][cell])
+        if drift:
+            a["reqs"]["multiturn/2/1/0/0"]["ids"][1][0] += 1  # k=2 turn 0 drifted
+            a["reqs"]["multiturn/4/1/0/1"]["ids"][0][0] += 1  # k=4 follow-up of an equal turn 0
+        return a
+    k2 = {"k": "1,2,4", "runs": 1, "args": ["--num-prompts", "1"], **{**lane_drift, "lane_drift_max_frac": 0.9}}
+    assert bad_req in judge_conc({"legacy-noslots": with_k2(spec_arm("legacy")),
+                                  "engine-noslots": with_k2(shared(), True)}, k2, True)["fails"]
+    def two_rounds(a):
+        for key in list(a["reqs"]):
+            a["reqs"][key.replace("/1/0/", "/2/0/")] = copy.deepcopy(a["reqs"][key])
+        a["reqs"]["multiturn/4/2/0/0"]["ids"][1][0] += 1  # round 2 turn 0 drifted
+        a["reqs"]["multiturn/4/1/0/1"]["ids"][0][0] += 1  # round 1 follow-up of an equal turn 0
+        return a
+    assert bad_req in judge_conc({"legacy-noslots": two_rounds(spec_arm("legacy")), "engine-noslots": two_rounds(shared())},
+                                 {"k": "1,4", "runs": 2, "args": ["--num-prompts", "1"], **{**lane_drift, "lane_drift_max_frac": 0.9}},
+                                 True)["fails"]
     def turn0_ok(a):  # turn 0 equal to C1: the follow-up's first id must match
         a["reqs"]["multiturn/4/1/0/1"]["ids"][0][0] += 1
     assert bad_req in dj(turn0_ok, {**lane_drift, "lane_drift_max_frac": 0.9})["fails"]
