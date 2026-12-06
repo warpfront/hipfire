@@ -398,8 +398,11 @@ still hold it after its bench returned.
   `lane_drift_busy_s` (default 5) seconds of foreign build, or no record,
   leaves the clause unexercised (`pass-partial`), because it inflates the
   ratio. A busy k>1 phase that still beats the gain passes, because a build
-  only lowers its tok/s. A busy k>1 phase below the gain is unexercised: it
-  neither passes nor fails, so rerun on a quiet host. A bench that runs all k
+  only lowers its tok/s; so does a k>1 phase with no record. A busy or
+  unrecorded k>1 phase below the gain is unexercised: it neither passes nor
+  fails, so rerun on a quiet host. The gate compares the unrounded ratio.
+  The `target` clause (engine against legacy) reads no host record: a busy
+  legacy phase makes it easier to pass. A bench that runs all k
   in one process (a route without `chat_system` or `require_reuse`) gives every
   k the same seconds. The count sees only `rustc` and `cargo`, not other CPU
   load. The receipt lists `shared_gain_ratio` per cell.

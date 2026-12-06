@@ -1587,6 +1587,15 @@ def conc_self_test():
                        "engine-noslots": with_k2(shared(), True)}, k2, True)["fails"] == [bad_req]
     assert judge_conc({"legacy-noslots": with_k2(spec_arm("legacy")),
                        "engine-noslots": with_k2(shared())}, k2, True)["ok"]  # the clean k=2 fixture passes
+    def busy_k2(a):  # the k=2 phase is busy and its ratio is below the gain; k=4 is quiet and passes
+        a = with_k2(a)
+        a["cells"]["multiturn/2"]["out_tok_s"] = 31.0
+        a["phases"]["k2"] = {"foreign_build_s": 30.0}
+        return a
+    v = judge_conc({"legacy-noslots": with_k2(spec_arm("legacy")), "engine-noslots": busy_k2(shared())}, k2, True)
+    assert v["ok"] and any(u.startswith("engine-noslots: shared gain of multiturn/2 unexercised") and "k2 (30 s)" in u
+                           for u in v["unexercised"]), v
+    assert "multiturn/2" not in v["engine"]["engine-noslots"]["shared_gain"]
     def two_rounds(a):
         for key in list(a["reqs"]):
             a["reqs"][key.replace("/1/0/", "/2/0/")] = copy.deepcopy(a["reqs"][key])
@@ -1640,6 +1649,9 @@ def conc_self_test():
     assert v["ok"] and unex(v), v
     v = dj(busy("k4", 30.0, 45.0))  # above the gain it passes: a foreign build only lowers tok/s
     assert v["ok"] and not unex(v) and v["engine"]["engine-noslots"]["shared_gain"]["stateless/4"], v
+    assert "stateless/4" not in dj(busy("k4", 30.0))["engine"]["engine-noslots"]["shared_gain"]  # unexercised: no verdict
+    assert "stateless/4" not in dj(busy("k1", 30.0, 45.0))["engine"]["engine-noslots"]["shared_gain"]
+    assert "k1 (30 s)" in unex(dj(busy("k1", 30.0)))[0] and "k4 (30 s)" in unex(dj(busy("k4", 30.0)))[0]
     assert dj(busy("k4", 5.0))["fails"] == [gain]  # 5 s is still quiet (limit is exclusive)
     assert not unex(dj(busy("k1", 5.0, 40.0)))  # the same for a k=1 phase
     assert dj(tok("stateless/4", 31.4))["fails"] == [gain]  # 1.047 < the default gain 1.05
@@ -1650,6 +1662,17 @@ def conc_self_test():
         tok("stateless/4", 31.0)(a)
         del a["phases"]
     assert dj(no_host)["ok"] and any("no host record" in u for u in dj(no_host)["unexercised"])
+    def no_k4(a, v):  # no record for the k>1 phase: passes at or above the gain, unexercised below it
+        tok("stateless/4", v)(a)
+        a["phases"].pop("k4")
+    assert not unex(dj(lambda a: no_k4(a, 45.0))) and dj(lambda a: no_k4(a, 45.0))["engine"]["engine-noslots"]["shared_gain"]["stateless/4"]
+    assert unex(dj(lambda a: no_k4(a, 31.0))) and "k4 (no record)" in unex(dj(lambda a: no_k4(a, 31.0)))[0]
+    assert dj(tok("stateless/4", 31.4999))["fails"] == [gain]  # raw 1.04999 is below the gate, though it rounds to 1.05
+    assert unex(dj(busy("k4", 30.0, 31.4999)))  # a busy k>1 phase just below the gate is unexercised, not a pass
+    def no_k1(a):  # no record for the k=1 phase: unexercised even above the gain
+        tok("stateless/4", 45.0)(a)
+        a["phases"].pop("k1")
+    assert "k1 (no record)" in unex(dj(no_k1))[0] and "stateless/4" not in dj(no_k1)["engine"]["engine-noslots"]["shared_gain"]
     zero = dj(tok("stateless/1", 0.0))  # no k=1 throughput to compare with: a fail, not a crash
     assert gain in zero["fails"], zero["fails"]
     assert run_timed(["true"], None, None, None)[0] == 0
@@ -2972,8 +2995,9 @@ def judge_conc(arms, c, expect_engine, eos_ids=()):
       drift. C1 != CN, rounds != C1 and tokens != ref at k>1 are counted in
       `lane_drift`, not failed; k=1 stays token-exact; tau >= ref - 2 % in every cell;
       max_active_lanes == k at k>1; out tok/s at k>1 >= (1 + `lane_drift_min_gain`, 0.05)
-      x the k=1 cell of the same run, unless a foreign build ran in either bench phase
-      (more than `lane_drift_busy_s`, 5 s; then the clause is unexercised).
+      x the k=1 cell of the same run. A busy (more than `lane_drift_busy_s`, 5 s) or
+      unrecorded k=1 phase leaves the clause unexercised; a busy or unrecorded k>1 phase
+      passes when the ratio reaches the gain and is unexercised below it (HIPF-965 S1).
       A drifted k>1 request still starts with C1's first id and ends like C1 (same
       finish_reason; stop: same last id; length: same length), and at most
       `lane_drift_max_frac` (0.25) of the k>1 requests drift (HIPF-929 S1). A follow-up
@@ -3241,8 +3265,8 @@ def judge_conc(arms, c, expect_engine, eos_ids=()):
                     r["g_spec"][cell] = ok_
             if drift and int(cell.split("/")[1]) > 1:
                 # same-run gain over the k=1 cell: a stored exact-mode number varies 11 % between
-                # receipts and between builds (HIPF-964 S1). A phase with a foreign build, or none
-                # recorded, leaves the clause unexercised: it never passes or fails on a busy host.
+                # receipts and between builds (HIPF-964 S1). A busy or unrecorded k=1 phase inflates
+                # the ratio; a busy or unrecorded k>1 phase only lowers it. Details below.
                 wl, kk = cell.split("/")
                 one = cells.get(f"{wl}/1")
                 if one is None or not one["out_tok_s"] or m["out_tok_s"] is None:
@@ -3253,15 +3277,20 @@ def judge_conc(arms, c, expect_engine, eos_ids=()):
                     busy_s = {x: (phases.get(f"k{x}") or {}).get("foreign_build_s") for x in ("1", kk)}
                     limit, gain = c.get("lane_drift_busy_s", 5), 1 + c.get("lane_drift_min_gain", 0.05)
                     ratio = r["shared_gain_ratio"][cell]
+                    raw = m["out_tok_s"] / one["out_tok_s"]  # the gate reads the unrounded ratio (HIPF-970 N3)
                     # A foreign build only lowers a phase's tok/s. A busy k>1 phase that still beats
                     # the gain passes; one below it proves nothing. A busy or unrecorded k=1 phase
-                    # inflates the ratio, so it proves nothing either (HIPF-965 S1).
-                    if busy_s["1"] is None or busy_s["1"] > limit or busy_s[kk] is None or (
-                            busy_s[kk] > limit and ratio < gain):
+                    # inflates the ratio, so it proves nothing either (HIPF-965 S1). A k>1 phase with no
+                    # record is treated like a busy one (HIPF-970 N4).
+                    k1_bad = busy_s["1"] is None or busy_s["1"] > limit
+                    kk_bad = busy_s[kk] is None or busy_s[kk] > limit
+                    if k1_bad or (kk_bad and raw < gain):
+                        why = [f"k{x}" + (" (no record)" if busy_s[x] is None else f" ({busy_s[x]:.0f} s)")
+                               for x, bad in (("1", k1_bad), (kk, kk_bad and raw < gain)) if bad]
                         unexercised.append(f"{tag}: shared gain of {cell} unexercised: foreign build or no host "
-                                           f"record in k1 or k{kk}")
+                                           f"record in {', '.join(why)}")
                     else:
-                        r["shared_gain"][cell] = ratio >= gain
+                        r["shared_gain"][cell] = raw >= gain
             t = measured.get("-".join(c.get("target") or ()), {}).get(cell)
             if t is not None and int(cell.split("/")[1]) > 1:
                 r["target"][cell] = all(m[x] is not None and t[x] is not None for x in (
