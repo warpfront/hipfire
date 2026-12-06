@@ -77,6 +77,14 @@ const INLINE_FETCH_MAX_READS: usize = 64;
 /// Pages inserted into the cache per state-lock hold when a multi-group
 /// request's reads are published.
 const PUBLISH_BATCH: usize = 512;
+/// Pages each reader task of a cached-page scan decodes at least (a request below twice this
+/// stays on the calling thread), and the most tasks one scan uses.
+const SCAN_PAGES_PER_TASK: usize = 512;
+const SCAN_MAX_TASKS: usize = 32;
+/// Leases of at least this many bytes are staged in [`STAGE_COPY_CHUNK_BYTES`] pieces on the
+/// reader threads ([`RowLease::stage_into`]).
+const STAGE_COPY_PARALLEL_MIN_BYTES: usize = 4 << 20;
+const STAGE_COPY_CHUNK_BYTES: usize = 1 << 20;
 /// Longest run of consecutive hot-row pack rows read with one `pread`.
 const HOT_RUN_MAX_BYTES: u64 = 16 * 1024;
 
@@ -142,6 +150,15 @@ struct ReaderShare {
     pages: Vec<(PageKey, Vec<u8>)>,
     /// When this reader found the source groups exhausted.
     groups_done: Duration,
+}
+
+/// One task's result of a cached-page scan ([`RowStoreInner::scan_cached_pages`]).
+#[derive(Default)]
+struct ScanShare {
+    /// Pages the cache held, whose rows are decoded into the output (ascending).
+    hits: Vec<PageKey>,
+    /// Pages the cache did not hold (ascending).
+    missing: Vec<PageKey>,
 }
 
 /// Per-fetch timing of a large PLE fetch, logged under
@@ -871,7 +888,10 @@ impl RowLease {
     /// storage.  This is the CPU staging boundary; callers must not copy one
     /// row at a time into separate device allocations.  The epoch is checked
     /// both before and after the copy so a reset racing this operation is
-    /// reported instead of publishing stale bytes.
+    /// reported instead of publishing stale bytes.  A prefill chunk's lease
+    /// (megabytes) is copied in 1 MiB pieces on the store's reader threads: one
+    /// thread's copy into pinned memory is the longest step between the fetch
+    /// and the upload.
     pub fn stage_into(&self, destination: &mut [u8]) -> Result<(), RowStoreError> {
         self.validate()?;
         if destination.len() != self.bytes.len() {
@@ -883,7 +903,17 @@ impl RowLease {
                 ),
             });
         }
-        destination.copy_from_slice(&self.bytes);
+        if destination.len() >= STAGE_COPY_PARALLEL_MIN_BYTES {
+            use rayon::prelude::*;
+            self.inner.reader_pool().install(|| {
+                destination
+                    .par_chunks_mut(STAGE_COPY_CHUNK_BYTES)
+                    .zip(self.bytes.par_chunks(STAGE_COPY_CHUNK_BYTES))
+                    .for_each(|(to, from)| to.copy_from_slice(from));
+            });
+        } else {
+            destination.copy_from_slice(&self.bytes);
+        }
         self.validate_after_upload()
     }
 }
@@ -1124,7 +1154,20 @@ impl RowStore {
             cv: Condvar::new(),
             hot_store: OnceLock::new(),
             activity: Arc::new(FetchActivity::new()),
+            readers: OnceLock::new(),
         });
+        if inline_fetch {
+            // A production store starts its reader threads now: the first prefill chunk's fetch
+            // has no earlier chunk to hide behind, and spawning a couple of hundred threads on
+            // that fetch's own critical path cost more than its reads.
+            let pool = build_reader_pool(MAX_PARALLEL_READERS).map_err(|error| {
+                RowStoreError::Descriptor {
+                    index: 0,
+                    reason: format!("cannot start row reader pool: {error}"),
+                }
+            })?;
+            inner.readers.set(pool).ok();
+        }
         let weak = Arc::downgrade(&inner);
         let worker = thread::Builder::new()
             .name(name.to_string())
@@ -1841,9 +1884,50 @@ struct RowStoreInner {
     /// Fetch idle/busy tracking shared with background readers (see
     /// [`RowStore::activity`]).
     activity: Arc<FetchActivity>,
+    /// The persistent threads of a large fetch's scattered reads and cached-page decodes. A
+    /// production store builds them at construction ([`RowStore::spawn`]); a store built for a
+    /// test builds them on first use.
+    readers: OnceLock<rayon::ThreadPool>,
+}
+
+/// `threads` persistent reader threads: a fetch runs its reader tasks on them instead of
+/// spawning a thread per reader per fetch (a couple of hundred spawns cost ~8 ms on a 64-thread
+/// host, more than the cached reads they carried).
+fn build_reader_pool(threads: usize) -> Result<rayon::ThreadPool, rayon::ThreadPoolBuildError> {
+    rayon::ThreadPoolBuilder::new()
+        .num_threads(threads)
+        .thread_name(|index| format!("row-reader-{index}"))
+        .build()
 }
 
 impl RowStoreInner {
+    /// The store's reader threads, started on first use unless the constructor started them.
+    fn reader_pool(&self) -> &rayon::ThreadPool {
+        self.readers.get_or_init(|| {
+            build_reader_pool(self.max_readers).expect("cannot start row reader threads")
+        })
+    }
+
+    /// Run `job(0..tasks)` on the reader threads and return the results in task order. With one
+    /// task, or none, nothing leaves the calling thread. Returns once every task has finished,
+    /// so `job` may borrow the caller's frame; a panicking task panics the caller.
+    fn run_on_readers<T: Send>(&self, tasks: usize, job: impl Fn(usize) -> T + Sync) -> Vec<T> {
+        if tasks <= 1 {
+            return (0..tasks).map(job).collect();
+        }
+        let mut results: Vec<Option<T>> = (0..tasks).map(|_| None).collect();
+        self.reader_pool().scope(|scope| {
+            for (index, slot) in results.iter_mut().enumerate() {
+                let job = &job;
+                scope.spawn(move |_| *slot = Some(job(index)));
+            }
+        });
+        results
+            .into_iter()
+            .map(|result| result.expect("reader task finished"))
+            .collect()
+    }
+
     /// The shard scale [`RowEncoding::Fp8PerTensor`] rows decode with; `None`
     /// for every other encoding (they carry their scales in-row).
     fn shard_scale(&self, shard: usize) -> Option<u16> {
@@ -2044,6 +2128,77 @@ impl RowStoreInner {
         }
     }
 
+    /// Decode the requested rows of every page of `pages` (strictly ascending) that the page
+    /// cache holds into `output`, and return the pages it does not hold, still ascending.
+    ///
+    /// A large request splits `pages` into contiguous slices that the reader threads decode at
+    /// once under a single hold of the state lock (the tasks only read the cache, each page is
+    /// one task's, so the output rows they write are disjoint). Recency and the hit/miss counts
+    /// are applied afterwards in page order, so the cache ends as if every page had been touched
+    /// one at a time. A small request is one slice on the calling thread.
+    fn scan_cached_pages(
+        &self,
+        pages: &[PageKey],
+        requested: &HashMap<PageKey, Vec<RowCopy>>,
+        output: &mut [u8],
+        canceled: &AtomicBool,
+    ) -> Result<Vec<PageKey>, RowStoreError> {
+        let tasks = (pages.len() / SCAN_PAGES_PER_TASK).clamp(1, SCAN_MAX_TASKS);
+        let slice = pages.len().div_ceil(tasks).max(1);
+        let shared = SharedOutput::new(output);
+        let shared = &shared;
+        let mut state = self.state.lock().expect("row store state mutex poisoned");
+        let cache = &state.cache;
+        let shares = self.run_on_readers(tasks, |task| -> Result<ScanShare, RowStoreError> {
+            let start = (task * slice).min(pages.len());
+            let end = ((task + 1) * slice).min(pages.len());
+            let mut share = ScanShare::default();
+            for &page in &pages[start..end] {
+                if canceled.load(Ordering::Acquire) {
+                    return Err(RowStoreError::Canceled);
+                }
+                match cache.pages.get(&page) {
+                    Some(cached) => {
+                        copy_requested_rows_shared(
+                            self.encoding,
+                            self.shard_scale(page.shard),
+                            self.encoded_row_bytes,
+                            self.decoded_row_bytes,
+                            page,
+                            &cached.bytes,
+                            requested.get(&page).map(Vec::as_slice).unwrap_or(&[]),
+                            shared,
+                        )?;
+                        share.hits.push(page);
+                    }
+                    None => share.missing.push(page),
+                }
+            }
+            Ok(share)
+        });
+        let mut missing = Vec::new();
+        let mut failure = None;
+        for share in shares {
+            match share {
+                Ok(share) => {
+                    for &page in &share.hits {
+                        state.cache.touch(page);
+                    }
+                    state.cache.hits += share.hits.len() as u64;
+                    state.cache.misses += share.missing.len() as u64;
+                    missing.extend_from_slice(&share.missing);
+                }
+                Err(error) => {
+                    failure.get_or_insert(error);
+                }
+            }
+        }
+        match failure {
+            Some(error) => Err(error),
+            None => Ok(missing),
+        }
+    }
+
     /// Fill the final bounded lease directly while each page group is
     /// available.  Requested page sets may be much larger than the cache;
     /// no second pass assumes all pages remain resident.
@@ -2119,30 +2274,7 @@ impl RowStoreInner {
             trace.mark_classified(&hot);
         }
 
-        let mut missing = Vec::new();
-        for &page in pages {
-            if canceled.load(Ordering::Acquire) {
-                return Err(RowStoreError::Canceled);
-            }
-            let mut state = self.state.lock().expect("row store state mutex poisoned");
-            if let Some(cached) = state.cache.pages.get(&page) {
-                copy_requested_rows(
-                    self.encoding,
-                    self.shard_scale(page.shard),
-                    self.encoded_row_bytes,
-                    self.decoded_row_bytes,
-                    page,
-                    &cached.bytes,
-                    requested.get(&page).map(Vec::as_slice).unwrap_or(&[]),
-                    output,
-                )?;
-                state.cache.touch(page);
-                state.cache.hits += 1;
-            } else {
-                state.cache.misses += 1;
-                missing.push(page);
-            }
-        }
+        let missing = self.scan_cached_pages(pages, &requested, output, canceled)?;
 
         let groups = self.coalesce_pages(&missing)?;
         if let Some(trace) = trace.as_mut() {
@@ -2190,15 +2322,12 @@ impl RowStoreInner {
             let shared = &shared;
             let requested = &requested;
             let started = Instant::now();
-            let shares = std::thread::scope(|scope| -> Result<Vec<ReaderShare>, RowStoreError> {
-                let handles: Vec<_> = (0..readers)
-                    .map(|_| scope.spawn(move || self.run_reader(work, requested, shared, started)))
-                    .collect();
-                handles
-                    .into_iter()
-                    .map(|handle| handle.join().expect("row reader thread panicked"))
-                    .collect()
-            })?;
+            let shares = self
+                .run_on_readers(readers, |_| {
+                    self.run_reader(work, requested, shared, started)
+                })
+                .into_iter()
+                .collect::<Result<Vec<ReaderShare>, RowStoreError>>()?;
             let read_bytes: usize = shares
                 .iter()
                 .flat_map(|share| share.pages.iter())
@@ -2838,25 +2967,13 @@ impl RowStoreInner {
                 runs_done,
             };
             let work = &work;
-            if readers == 1 {
-                shares.push(self.run_reader(work, requested, shared, started)?);
-            } else {
-                let more =
-                    std::thread::scope(|scope| -> Result<Vec<ReaderShare>, RowStoreError> {
-                        let handles: Vec<_> = (0..readers)
-                            .map(|_| {
-                                scope.spawn(move || {
-                                    self.run_reader(work, requested, shared, started)
-                                })
-                            })
-                            .collect();
-                        handles
-                            .into_iter()
-                            .map(|handle| handle.join().expect("row reader thread panicked"))
-                            .collect()
-                    })?;
-                shares.extend(more);
-            }
+            let more = self
+                .run_on_readers(readers, |_| {
+                    self.run_reader(work, requested, shared, started)
+                })
+                .into_iter()
+                .collect::<Result<Vec<ReaderShare>, RowStoreError>>()?;
+            shares.extend(more);
         }
         let read_bytes: usize = shares
             .iter()
@@ -3400,15 +3517,22 @@ impl PositionalRowSource for TableRowSource {
 
 struct CachedPage {
     bytes: Vec<u8>,
+    /// Recency stamp of the last use ([`PageCache::touch`] moves it, the recency index lags it).
     last_used: u64,
+    /// The stamp this page is filed under in [`PageCache::by_stamp`]: never above `last_used`.
+    indexed: u64,
 }
 
 struct PageCache {
     capacity_bytes: usize,
     pages: HashMap<PageKey, CachedPage>,
-    /// Recency index over [`CachedPage::last_used`]: stamp -> page.  A page is
-    /// small, so the cache holds tens of thousands of entries and the least
-    /// recently used page must be found without scanning the map.
+    /// Lazy recency index: stamp -> page, one entry per cached page, filed under
+    /// [`CachedPage::indexed`].  A page is small, so the cache holds tens of thousands of entries
+    /// and the least recently used page must be found without scanning the map.  A hit only
+    /// moves [`CachedPage::last_used`] (a prefill chunk hits thousands of pages in a row, and a
+    /// BTreeMap remove + insert per hit cost more than the hit's own row decode); eviction
+    /// refiles a page it finds touched since it was indexed and takes the first one that was
+    /// not, which is the least recently used page exactly.
     by_stamp: BTreeMap<u64, PageKey>,
     resident_bytes: usize,
     clock: u64,
@@ -3440,9 +3564,7 @@ impl PageCache {
     fn touch(&mut self, key: PageKey) {
         self.clock = self.clock.wrapping_add(1);
         if let Some(page) = self.pages.get_mut(&key) {
-            self.by_stamp.remove(&page.last_used);
             page.last_used = self.clock;
-            self.by_stamp.insert(self.clock, key);
         }
     }
 
@@ -3451,14 +3573,22 @@ impl PageCache {
             return;
         }
         if let Some(previous) = self.pages.remove(&key) {
-            self.by_stamp.remove(&previous.last_used);
+            self.by_stamp.remove(&previous.indexed);
             self.resident_bytes = self.resident_bytes.saturating_sub(previous.bytes.len());
         }
         while self.resident_bytes.saturating_add(bytes.len()) > self.capacity_bytes {
-            let Some((&stamp, &victim)) = self.by_stamp.iter().next() else {
+            let Some((stamp, victim)) = self.by_stamp.pop_first() else {
                 break;
             };
-            self.by_stamp.remove(&stamp);
+            let Some(page) = self.pages.get_mut(&victim) else {
+                continue;
+            };
+            if page.last_used != stamp {
+                // Used since it was filed: file it where its last use puts it and look on.
+                page.indexed = page.last_used;
+                self.by_stamp.insert(page.last_used, victim);
+                continue;
+            }
             if let Some(page) = self.pages.remove(&victim) {
                 self.resident_bytes = self.resident_bytes.saturating_sub(page.bytes.len());
                 self.evictions += 1;
@@ -3472,6 +3602,7 @@ impl PageCache {
             CachedPage {
                 bytes,
                 last_used: self.clock,
+                indexed: self.clock,
             },
         );
     }
@@ -4110,6 +4241,69 @@ mod tests {
         assert_eq!(cache.pages.len(), 2);
         assert!(!cache.pages.contains_key(&PageKey { shard: 0, page: 1 }));
         assert_eq!(cache.evictions, 1);
+    }
+
+    /// The lazy recency index (a hit moves only `last_used`; eviction refiles a touched page)
+    /// must pick the victim an exact LRU would, for any mix of inserts, replacements and touches
+    /// of cached and uncached pages, including pages touched several times before an eviction
+    /// reaches them.
+    #[test]
+    fn lazy_recency_index_evicts_exactly_the_least_recently_used() {
+        // Capacity of 12 one-row pages; the model keeps pages in recency order, oldest first.
+        let capacity_pages = 12usize;
+        let mut cache = PageCache::new(ROW_BYTES * capacity_pages);
+        let mut model: Vec<PageKey> = Vec::new();
+        let mut state = 0x9e37_79b9_7f4a_7c15u64;
+        let mut next = move || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state
+        };
+        let mut evictions = 0u64;
+        for step in 0..4000u32 {
+            let key = PageKey {
+                shard: (next() % 2) as usize,
+                page: (next() % 24) as usize,
+            };
+            match next() % 5 {
+                // Touch (a hit on a cached page, a no-op on an absent one).
+                0..=2 => {
+                    cache.touch(key);
+                    if let Some(at) = model.iter().position(|k| *k == key) {
+                        model.remove(at);
+                        model.push(key);
+                    }
+                }
+                // Insert, replacing a cached page of the same key.
+                _ => {
+                    cache.insert(key, vec![step as u8; ROW_BYTES]);
+                    if let Some(at) = model.iter().position(|k| *k == key) {
+                        model.remove(at);
+                    }
+                    while model.len() >= capacity_pages {
+                        model.remove(0);
+                        evictions += 1;
+                    }
+                    model.push(key);
+                }
+            }
+            let mut held: Vec<PageKey> = cache.pages.keys().copied().collect();
+            let mut want = model.clone();
+            held.sort();
+            want.sort();
+            assert_eq!(held, want, "step {step}");
+            assert_eq!(cache.resident_bytes, held.len() * ROW_BYTES, "step {step}");
+            assert_eq!(cache.by_stamp.len(), held.len(), "step {step}");
+            // Every page is filed at a stamp no newer than its last use.
+            for (stamp, key) in &cache.by_stamp {
+                let page = &cache.pages[key];
+                assert_eq!(page.indexed, *stamp, "step {step}");
+                assert!(page.indexed <= page.last_used, "step {step}");
+            }
+        }
+        assert_eq!(cache.evictions, evictions);
+        assert!(evictions > 100);
     }
 
     #[test]
@@ -5342,6 +5536,83 @@ mod tests {
         assert_eq!(source.reads.load(Ordering::Acquire) as u64, first.reads);
         assert_eq!(stats.resident_pages, distinct.len());
         assert_eq!(stats.resident_bytes, distinct.len() * ROW_BYTES);
+        assert!(rows.unload().unwrap().is_clean());
+    }
+
+    /// A prefill-sized chunk (16384 one-row pages, a 5 MB lease) fetched cold, warm (every page a
+    /// cache hit, scanned in parallel on the reader threads) and half cached, then staged in
+    /// parallel: every lease and every staged copy is the expected bytes, the hit/miss counts are
+    /// exact, and no page is read twice.
+    #[test]
+    fn warm_scan_and_parallel_stage_are_byte_identical_at_prefill_scale() {
+        let rows_per_shard = 65536;
+        let source = Arc::new(MemoryRowSource {
+            shards: rows_source(2, rows_per_shard),
+            reads: AtomicUsize::new(0),
+            fail: None,
+        });
+        let rows = RowStore::from_test_source_with_page_rows(
+            metadata_with_head_size(8192, 131072),
+            rows_per_shard,
+            1,
+            source.clone(),
+        )
+        .unwrap();
+        let expected_of = |ids: &[u64]| -> Vec<u8> {
+            ids.iter()
+                .flat_map(|&id| {
+                    let shard = id as usize / rows_per_shard;
+                    let row = id as usize % rows_per_shard;
+                    source.shards[shard][row * ROW_BYTES..(row + 1) * ROW_BYTES].to_vec()
+                })
+                .collect()
+        };
+        let cached: Vec<u64> = (0..16384u64).map(|index| index * 8).collect();
+        assert!(cached.len() * ROW_BYTES >= STAGE_COPY_PARALLEL_MIN_BYTES);
+        assert!(cached.len() <= rows.max_rows_per_prefetch());
+        assert!(cached.len() / SCAN_PAGES_PER_TASK >= 2);
+
+        let fetch_all = |ids: &[u64]| -> (Vec<u8>, Vec<u8>) {
+            let ticket = rows.prefetch(0, ids.to_vec()).unwrap();
+            let lease = rows.wait_completed_lease(&ticket).unwrap();
+            let bytes = lease.as_bytes().unwrap().to_vec();
+            let mut staged = vec![0u8; bytes.len()];
+            lease.stage_into(&mut staged).unwrap();
+            (bytes, staged)
+        };
+
+        let want = expected_of(&cached);
+        let (bytes, staged) = fetch_all(&cached);
+        assert!(bytes == want && staged == want, "cold fetch");
+        let cold = settled_stats(&rows);
+        assert_eq!(cold.cache_hits, 0);
+        assert_eq!(cold.cache_misses as usize, cached.len());
+        let cold_reads = source.reads.load(Ordering::Acquire);
+
+        let (bytes, staged) = fetch_all(&cached);
+        assert!(bytes == want && staged == want, "warm fetch");
+        let warm = settled_stats(&rows);
+        assert_eq!(warm.cache_hits as usize, cached.len());
+        assert_eq!(warm.cache_misses, cold.cache_misses);
+        assert_eq!(source.reads.load(Ordering::Acquire), cold_reads);
+
+        // Every other page cached: the scan splits hits from misses across its tasks and the
+        // misses still go to the readers.
+        let mixed: Vec<u64> = (0..16384u64)
+            .map(|index| index * 8 + (index % 2) * 4)
+            .collect();
+        let want = expected_of(&mixed);
+        let (bytes, staged) = fetch_all(&mixed);
+        assert!(bytes == want && staged == want, "mixed fetch");
+        let after = settled_stats(&rows);
+        assert_eq!(
+            (after.cache_hits - warm.cache_hits) as usize,
+            mixed.len() / 2
+        );
+        assert_eq!(
+            (after.cache_misses - warm.cache_misses) as usize,
+            mixed.len() / 2
+        );
         assert!(rows.unload().unwrap().is_clean());
     }
 

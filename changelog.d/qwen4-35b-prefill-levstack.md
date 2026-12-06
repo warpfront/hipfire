@@ -9,3 +9,12 @@
   output keeps its accumulator chain, so the packed BF16 bytes are unchanged (hash-equal per-call
   sweep at 512-4608 rows; the fused-vs-chain byte test walks both entries). The selector is
   `HC_DOWN_FUSED_35B_WIDE_MIN_ROWS` with a selector receipt.
+- **Changed: the PLE row store keeps its reader threads and decodes cached pages in parallel.**
+  The first prefill chunk of a request has no earlier chunk to hide its per-token embedding fetch
+  behind. That fetch spawned and joined up to 250 reader threads per call (4.8-11 ms on a 64-thread
+  host), took a state lock and a recency-tree move per cached page (3.5-6.5 ms for 16K pages), decoded
+  the cached rows on one thread and copied the lease into pinned staging on one thread. A production
+  store now starts a persistent reader pool at construction, a warm fetch decodes its cached pages
+  in parallel slices under one lock hold, a cache hit only stamps the page (eviction refiles a page
+  used since it was indexed, which is exact LRU), and a lease of 4 MiB or more is staged in 1 MiB
+  pieces on the reader threads. The rows, their order and the cache's eviction order are unchanged.
