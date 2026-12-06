@@ -1920,6 +1920,14 @@ impl Batch for Ctx<'_> {
         if done.1.is_some() {
             live.prompt_done = done.1;
         }
+        // Reported here, inside this request's progress scope: `step` reports after this
+        // returns, when no scope is installed (the batch thread serves many requests).
+        if let Ok((end, _)) = &done.0 {
+            hipfire_runtime::prefill_progress::report(
+                end.saturating_sub(live.reused),
+                live.prompt.len().saturating_sub(live.reused),
+            );
+        }
         done.0
     }
 
