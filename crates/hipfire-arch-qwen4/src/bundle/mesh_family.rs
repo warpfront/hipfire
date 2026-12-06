@@ -621,17 +621,21 @@ impl MeshLanes for Qwen4Bundle {
         self.promote(device(gpus)?, tag, prompt, generated, remaining, None, None)
     }
 
-    /// A Single gfx1151 AR store: a prompt of at most the forward's chunk rows prefills whole
-    /// in one exact wave ([`crate::lane_exec::prefill_joint`]). Such a prompt never runs an
-    /// NPU trunk pair (the planner pairs only two chunks or more), so a loaded trunk does not
-    /// change its singleton program.
+    /// A Single gfx1151 AR store: a prompt of at most
+    /// [`crate::lane_exec::JOINT_PROMPT_MAX_ROWS`] (and the forward's chunk) rows prefills
+    /// whole in one exact wave ([`crate::lane_exec::prefill_joint`]); a longer one gets a
+    /// lower mean time to first token alone. Such a prompt never runs an NPU trunk pair (the
+    /// planner pairs only two chunks or more), so a loaded trunk does not change its singleton
+    /// program.
     fn joint_prompt_rows(&self, gpus: &Gpus) -> usize {
         let joint = matches!(gpus.devices.as_slice(), [gpu] if gpu.arch_caps.is_gfx1151())
             && self.lane_topology() == "single"
             && self.lanes().is_some_and(|store| store.spec().is_none())
             && !self.dflash_windows();
         if joint {
-            self.spec_chunk_rows().unwrap_or(0)
+            self.spec_chunk_rows()
+                .unwrap_or(0)
+                .min(crate::lane_exec::JOINT_PROMPT_MAX_ROWS)
         } else {
             0
         }
@@ -645,13 +649,14 @@ impl MeshLanes for Qwen4Bundle {
         gpus: &mut Gpus,
         prompts: &[(u64, &[u32], usize)],
     ) -> std::result::Result<Vec<Vec<f32>>, LaneTransferError> {
-        let rows = self.joint_prompt_rows(gpus);
+        let most = self.joint_prompt_rows(gpus);
         if prompts
             .iter()
-            .any(|(_, prompt, _)| !(1..=rows).contains(&prompt.len()))
+            .any(|(_, prompt, _)| !(1..=most).contains(&prompt.len()))
         {
-            return Err("a joint prompt does not fit one wave".into());
+            return Err(format!("a joint prompt must have 1..={most} rows").into());
         }
+        let rows = self.spec_chunk_rows().unwrap_or(0);
         if self.free_lanes() < prompts.len() {
             return Err("no free lane for every joint prompt".into());
         }
