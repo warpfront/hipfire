@@ -1,0 +1,11 @@
+{
+  "name": "qwen4-35b-a3b-ar",
+  "eos_ids": [248046, 248044],
+  "model": "~/mesh-validation/HIPF-843/fixtures/qwen4-35b-a3b.mq4-xts-rtn-sym",
+  "load": {
+    "max_seq": 16384,
+    "mtp_mode": "off"
+  },
+  "max_tokens": 64,
+  "expect_engine": true
+}
