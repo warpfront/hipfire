@@ -28,8 +28,10 @@ import re
 import statistics
 import subprocess
 import sys
+import tempfile
 import threading
 import time
+import types
 from pathlib import Path
 
 ARMS = ("legacy", "engine")
@@ -1492,6 +1494,207 @@ def conc_self_test():
     more["reqs"]["stateless/4/1/0/0"]["done"]["rounds"] = 4
     assert sj(more, {**eagle, "exact_rounds": True})["fails"] == ["engine-noslots: rounds != C1 1"]
     assert sj(more)["ok"] and sj(spec_arm("engine"), {**eagle, "exact_rounds": True})["ok"]
+    # lane_drift (HIPF-911): k>1 may drift and is counted; k=1, tau, lane count and the floor gate
+    lane_drift = {**eagle, "lane_drift": True, "lane_drift_max_frac": 0.5}
+    def shared(mutate=lambda a: None):
+        a = spec_arm("engine")
+        for k, x in a["reqs"].items():
+            x["done"]["continuous_batch"] = {"max_active_lanes": int(k.split("/")[1])}
+        for cell, m in a["cells"].items():  # a shared verify gains 33 % over k=1 (30 -> 40 tok/s), on a quiet host
+            m["out_tok_s"] = 30.0 if cell.endswith("/1") else 40.0
+        a["phases"] = {"k1": {"foreign_build_s": 0.0}, "k4": {"foreign_build_s": 0.0}}
+        mutate(a)
+        return a
+    def dj(mutate=lambda a: None, c=lane_drift):
+        return sj(shared(mutate), c)
+    def drifted(a):  # stateless/4 request: other last id, same first id, length and finish; other window count
+        a["reqs"]["stateless/4/1/0/0"]["ids"][1][0] += 1
+        a["reqs"]["stateless/4/1/0/0"]["done"]["rounds"] = 4
+    def more_rounds(a):  # same ids as C1, more windows
+        a["reqs"]["multiturn/4/1/0/0"]["done"]["rounds"] = 4
+    ok = dj()
+    assert ok["ok"] and ok["engine"]["engine-noslots"]["lane_drift"] == {
+        "requests": 3, "c1_ne_cn": 0, "rounds_ne_c1": 0, "ne_ref": 0}, ok
+    both = dj(drifted)
+    assert both["ok"] and both["engine"]["engine-noslots"]["lane_drift"] == {
+        "requests": 3, "c1_ne_cn": 1, "rounds_ne_c1": 0, "ne_ref": 1}, both
+    assert not dj(drifted, eagle)["ok"]  # without the key the same run fails on drift
+    rounds = dj(more_rounds)
+    assert rounds["ok"] and rounds["engine"]["engine-noslots"]["lane_drift"]["rounds_ne_c1"] == 1, rounds
+    # a drifted k>1 request must keep C1's first id, finish_reason and ending (HIPF-929 S1)
+    def drift_then(f):
+        def go(a):
+            drifted(a)
+            f(a["reqs"]["stateless/4/1/0/0"])
+        return go
+    bad_req = "engine-noslots: drifted k>1 request differs from C1 in first id or ending 1"
+    for name, f in (("first id", lambda x: x["ids"][0].__setitem__(0, 1)),
+                    ("finish", lambda x: x["done"].update(finish_reason="stop")),
+                    ("length", lambda x: x["ids"].pop()),
+                    # the decoded text differs, the ids and the ending equal C1's: only finish_reason is bad
+                    ("finish only", lambda x: (x["ids"][1].__setitem__(0, 98), x["events"][0].__setitem__(1, "Z"),
+                                               x["done"].update(finish_reason="stop")))):
+        fails = dj(drift_then(f))["fails"]
+        assert bad_req in fails, (name, fails)
+    def stop_same_end(a):  # C1 and CN both stop; the last id differs
+        for key in ("stateless/1/1/0/0", "stateless/4/1/0/0"):
+            a["reqs"][key]["done"]["finish_reason"] = "stop"
+        drifted(a)
+    assert bad_req in sj(shared(stop_same_end), lane_drift)["fails"], "stop with another last id"
+    over = "engine-noslots: drifted k>1 requests over 25%"
+    assert over in dj(drifted, {**lane_drift, "lane_drift_max_frac": 0.25})["fails"]
+    default = {k: v for k, v in lane_drift.items() if k != "lane_drift_max_frac"}  # 1 of 3 drifted > the default 0.25
+    assert over in dj(drifted, default)["fails"]
+    # a follow-up whose turn 0 drifted has another prompt: another first id is legal there (HIPF-931 S1)
+    def follow_up(a):
+        a["reqs"]["multiturn/4/1/0/0"]["ids"][1][0] += 1
+        a["reqs"]["multiturn/4/1/0/1"]["ids"][0][0] += 1
+    assert "engine-noslots: drifted k>1 requests over 50%" in dj(follow_up, {**lane_drift, "lane_drift_max_frac": 0.5})["fails"]
+    legal = dj(follow_up, {**lane_drift, "lane_drift_max_frac": 0.9})
+    assert legal["ok"] and legal["engine"]["engine-noslots"]["lane_drift"]["c1_ne_cn"] == 2, legal
+    # the exemption keys on the same conversation: another conversation's follow-up is still checked
+    def two_prompts(a):
+        for key in list(a["reqs"]):
+            a["reqs"][key.replace("/1/0/", "/1/1/")] = copy.deepcopy(a["reqs"][key])
+        return a
+    def conv1(a):
+        follow_up(a)  # conv 0: turn 0 drifted, its follow-up is exempt
+        a["reqs"]["multiturn/4/1/1/1"]["ids"][0][0] += 1  # conv 1: turn 0 equal to C1, follow-up must fail
+    def shared_two():
+        a = two_prompts(shared())
+        conv1(a)
+        return a
+    two = {**lane_drift, "lane_drift_max_frac": 0.9, "args": ["--num-prompts", "2"]}
+    assert bad_req in judge_conc({"legacy-noslots": two_prompts(spec_arm("legacy")),
+                                  "engine-noslots": shared_two()}, {"k": "1,4", "runs": 1, **two}, True)["fails"]
+    # the exemption keys on round and k too: a drifted turn 0 of another k or round exempts nothing here
+    def with_k2(a, drift=False):  # a complete k=2 cell, copied from k=4
+        for key in list(a["reqs"]):
+            if "/4/" in key:
+                a["reqs"][key.replace("/4/", "/2/")] = copy.deepcopy(a["reqs"][key])
+        for key, x in a["reqs"].items():  # a k=2 cell holds 2 lanes, not the 4 copied from k=4
+            if "/2/" in key:
+                x["done"]["continuous_batch"] = {"max_active_lanes": 2}
+        for cell in [c_ for c_ in a["cells"] if c_.endswith("/4")]:
+            a["cells"][cell.replace("/4", "/2")] = dict(a["cells"][cell])
+        a["phases"] = {**a.get("phases", {}), "k2": {"foreign_build_s": 0.0}}
+        if drift:
+            a["reqs"]["multiturn/2/1/0/0"]["ids"][1][0] += 1  # k=2 turn 0 drifted
+            a["reqs"]["multiturn/4/1/0/1"]["ids"][0][0] += 1  # k=4 follow-up of an equal turn 0
+        return a
+    k2 = {"k": "1,2,4", "runs": 1, "args": ["--num-prompts", "1"], **{**lane_drift, "lane_drift_max_frac": 0.9}}
+    assert judge_conc({"legacy-noslots": with_k2(spec_arm("legacy")),
+                       "engine-noslots": with_k2(shared(), True)}, k2, True)["fails"] == [bad_req]
+    assert judge_conc({"legacy-noslots": with_k2(spec_arm("legacy")),
+                       "engine-noslots": with_k2(shared())}, k2, True)["ok"]  # the clean k=2 fixture passes
+    def busy_k2(a):  # the k=2 phase is busy and its ratio is below the gain; k=4 is quiet and passes
+        a = with_k2(a)
+        a["cells"]["multiturn/2"]["out_tok_s"] = 31.0
+        a["phases"]["k2"] = {"foreign_build_s": 30.0}
+        return a
+    v = judge_conc({"legacy-noslots": with_k2(spec_arm("legacy")), "engine-noslots": busy_k2(shared())}, k2, True)
+    assert v["ok"] and any(u.startswith("engine-noslots: shared gain of multiturn/2 unexercised") and "k2 (30.0 s)" in u
+                           for u in v["unexercised"]), v
+    assert "multiturn/2" not in v["engine"]["engine-noslots"]["shared_gain"]
+    def two_rounds(a):
+        for key in list(a["reqs"]):
+            a["reqs"][key.replace("/1/0/", "/2/0/")] = copy.deepcopy(a["reqs"][key])
+        a["reqs"]["multiturn/4/2/0/0"]["ids"][1][0] += 1  # round 2 turn 0 drifted
+        a["reqs"]["multiturn/4/1/0/1"]["ids"][0][0] += 1  # round 1 follow-up of an equal turn 0
+        return a
+    assert bad_req in judge_conc({"legacy-noslots": two_rounds(spec_arm("legacy")), "engine-noslots": two_rounds(shared())},
+                                 {"k": "1,4", "runs": 2, "args": ["--num-prompts", "1"], **{**lane_drift, "lane_drift_max_frac": 0.9}},
+                                 True)["fails"]
+    # the exemption keys on the workload: a drifted stateless request exempts no multiturn follow-up
+    def other_workload(a):
+        drifted(a)  # stateless/4/1/0/0 drifted
+        a["reqs"]["multiturn/4/1/0/1"]["ids"][0][0] += 1  # multiturn turn 0 equal to C1
+    assert dj(other_workload, {**lane_drift, "lane_drift_max_frac": 0.9})["fails"] == [bad_req]
+    def turn0_ok(a):  # turn 0 equal to C1: the follow-up's first id must match
+        a["reqs"]["multiturn/4/1/0/1"]["ids"][0][0] += 1
+    assert bad_req in dj(turn0_ok, {**lane_drift, "lane_drift_max_frac": 0.9})["fails"]
+    def k1_drift(a):
+        a["reqs"]["stateless/1/1/0/0"]["ids"][0][0] += 1
+    # the k=1 request is also the C1 of its k=4 twin, which then no longer starts like it
+    assert dj(k1_drift)["fails"] == [bad_req, "engine-noslots: tokens != ref 1"], dj(k1_drift)
+    def low_tau(a, tau=1.9):  # 1.96 is ref 2.0 - 2 %
+        a["reqs"]["stateless/4/1/0/0"]["done"]["tau"] = tau
+    assert dj(low_tau)["fails"] == ["engine-noslots: G-spec"], dj(low_tau)
+    assert dj(lambda a: low_tau(a, 1.97))["ok"]
+    def one_lane(a):
+        a["reqs"]["stateless/4/1/0/0"]["done"]["continuous_batch"]["max_active_lanes"] = 3
+    assert dj(one_lane)["fails"] == ["engine-noslots: max_active_lanes != k 1"], dj(one_lane)
+    more_lanes = lambda a: a["reqs"]["stateless/4/1/0/0"]["done"]["continuous_batch"].update(max_active_lanes=5)
+    assert dj(more_lanes)["fails"] == ["engine-noslots: max_active_lanes != k 1"]
+    # shared gain: k>1 out tok/s over the k=1 cell of the same run (HIPF-964 S1)
+    def tok(cell, v):
+        return lambda a: a["cells"][cell].update(out_tok_s=v)
+    gain = "engine-noslots: shared gain over k=1 1"
+    assert dj(tok("stateless/4", 31.0))["fails"] == [gain], dj(tok("stateless/4", 31.0))  # 1.033 < 1.05
+    assert dj(tok("stateless/4", 31.5))["ok"]  # exactly 1.05
+    ratios = dj()["engine"]["engine-noslots"]["shared_gain_ratio"]
+    assert ratios == {"stateless/4": 1.33333, "multiturn/4": 1.33333}, ratios
+    assert dj(c={**lane_drift, "lane_drift_min_gain": 0.5})["fails"] == [gain.replace(" 1", " 2")]
+    def busy(cell_k, secs, v=31.0):
+        def go(a):
+            tok("stateless/4", v)(a)
+            a["phases"][cell_k] = {"foreign_build_s": secs}
+        return go
+    unex = lambda v: [u for u in v["unexercised"] if u.startswith("engine-noslots: shared gain of stateless/4 unexercised")]
+    v = dj(busy("k1", 30.0))  # a busy k=1 phase inflates the ratio: unexercised even when the ratio passes
+    assert v["ok"] and unex(v), v
+    v = dj(busy("k1", 30.0, 45.0))
+    assert v["ok"] and unex(v), v
+    v = dj(busy("k4", 30.0))  # a busy k>1 phase below the gain proves nothing
+    assert v["ok"] and unex(v), v
+    v = dj(busy("k4", 30.0, 45.0))  # above the gain it passes: a foreign build only lowers tok/s
+    assert v["ok"] and not unex(v) and v["engine"]["engine-noslots"]["shared_gain"]["stateless/4"], v
+    assert "stateless/4" not in dj(busy("k4", 30.0))["engine"]["engine-noslots"]["shared_gain"]  # unexercised: no verdict
+    assert "stateless/4" not in dj(busy("k1", 30.0, 45.0))["engine"]["engine-noslots"]["shared_gain"]
+    pre = "engine-noslots: shared gain of stateless/4 unexercised: foreign build or no host record in "
+    assert unex(dj(busy("k1", 30.0))) == [pre + "k1 (30.0 s)"], unex(dj(busy("k1", 30.0)))
+    assert unex(dj(busy("k4", 30.0))) == [pre + "k4 (30.0 s)"], unex(dj(busy("k4", 30.0)))
+    assert unex(dj(busy("k4", 5.4)))[0].endswith("k4 (5.4 s)")
+    def both_bad(a):
+        busy("k1", 30.0)(a)
+        a["phases"]["k4"] = {"foreign_build_s": 30.0}
+    assert unex(dj(both_bad)) == [pre + "k1 (30.0 s), k4 (30.0 s)"], unex(dj(both_bad))
+    def k1_bad_kk_passes(a):  # k=1 busy, k>1 busy above the gain: only k1 is named
+        busy("k1", 30.0, 45.0)(a)
+        a["phases"]["k4"] = {"foreign_build_s": 30.0}
+    assert unex(dj(k1_bad_kk_passes)) == [pre + "k1 (30.0 s)"], unex(dj(k1_bad_kk_passes))
+    assert dj(busy("k4", 5.0))["fails"] == [gain]  # 5 s is still quiet (limit is exclusive)
+    assert not unex(dj(busy("k1", 5.0, 40.0)))  # the same for a k=1 phase
+    assert dj(tok("stateless/4", 31.4))["fails"] == [gain]  # 1.047 < the default gain 1.05
+    assert unex(dj(busy("k4", 5.5)))  # 5.5 s is busy
+    assert dj(busy("k4", 29.0, 31.5))["ok"] is True and not unex(dj(busy("k4", 29.0, 31.5)))
+    assert unex(dj(lambda a: (tok("stateless/4", 31.0)(a), a["phases"].pop("k4"))))  # no record for k4
+    def no_host(a):
+        tok("stateless/4", 31.0)(a)
+        del a["phases"]
+    assert dj(no_host)["ok"] and any("no host record" in u for u in dj(no_host)["unexercised"])
+    def no_k4(a, v):  # no record for the k>1 phase: passes at or above the gain, unexercised below it
+        tok("stateless/4", v)(a)
+        a["phases"].pop("k4")
+    assert not unex(dj(lambda a: no_k4(a, 45.0))) and dj(lambda a: no_k4(a, 45.0))["engine"]["engine-noslots"]["shared_gain"]["stateless/4"]
+    assert unex(dj(lambda a: no_k4(a, 31.0))) and "k4 (no record)" in unex(dj(lambda a: no_k4(a, 31.0)))[0]
+    assert dj(tok("stateless/4", 31.4999))["fails"] == [gain]  # raw 1.04999 is below the gate, though it rounds to 1.05
+    assert unex(dj(busy("k4", 30.0, 31.4999)))  # a busy k>1 phase just below the gate is unexercised, not a pass
+    def no_k1(a):  # no record for the k=1 phase: unexercised even above the gain
+        tok("stateless/4", 45.0)(a)
+        a["phases"].pop("k1")
+    assert "k1 (no record)" in unex(dj(no_k1))[0] and "stateless/4" not in dj(no_k1)["engine"]["engine-noslots"]["shared_gain"]
+    zero = dj(tok("stateless/1", 0.0))  # no k=1 throughput to compare with: a fail, not a crash
+    assert gain in zero["fails"], zero["fails"]
+    assert run_timed(["true"], None, None, None)[0] == 0
+    conc_phases_self_test()
+    import tempfile
+    for names, busy_ in ((["python3", "bash"], False), (["bash", "rustc"], True), (["cargo"], True)):
+        with tempfile.TemporaryDirectory() as tmp:  # a process named rustc or cargo is a foreign build
+            for i, name in enumerate(names):
+                (Path(tmp) / str(100 + i)).mkdir()
+                (Path(tmp) / str(100 + i) / "comm").write_text(name + "\n")
+            assert foreign_build_running(tmp) is busy_, names
     # intended diff 6 on an EAGLE route: positions may differ from legacy, ids may not
     shift = spec_arm("engine")
     leg50 = spec_arm("legacy")
@@ -1964,6 +2167,48 @@ def batch_self_test():
     absent = {"loaded": {"arch": "qwen4"}, "daemon_rc": 0}
     verdict = native_mtp_prefill_checks(absent["loaded"], absent, absent)
     assert not verdict["ok"] and "test load ack is not Qwen4 native MTP" in verdict["fails"]
+
+
+def foreign_build_running(proc="/proc"):
+    """A rustc or cargo process runs on the host: a foreign build costs a bench phase 10-24 % tok/s."""
+    for comm in Path(proc).glob("[0-9]*/comm"):
+        try:
+            if comm.read_text().strip() in ("rustc", "cargo"):
+                return True
+        except OSError:
+            pass
+    return False
+
+
+def run_timed(cmd, env, stdout, stderr, period=1.0):
+    """Run cmd; return (rc, seconds of the run in which a foreign build ran, sampled every `period`)."""
+    proc, busy = subprocess.Popen(cmd, env=env, stdout=stdout, stderr=stderr), 0.0
+    while True:
+        try:
+            return proc.wait(timeout=period), busy
+        except subprocess.TimeoutExpired:
+            busy += period * foreign_build_running()
+
+
+def conc_phases_self_test():
+    """run_conc records the foreign-build seconds per bench phase: a fake `hipfire` is busy in k=2 only."""
+    global foreign_build_running, wait_gpu_released
+    saved = foreign_build_running, wait_gpu_released
+    with tempfile.TemporaryDirectory() as tmp:
+        tmp = Path(tmp)
+        fake = tmp / "hipfire"
+        fake.write_text('#!/bin/sh\nk=""; while [ $# -gt 0 ]; do [ "$1" = --concurrency ] && k=$2; shift; done\n'
+                        f'[ "$k" = 2 ] && touch {tmp}/busy\nsleep 2.5; rm -f {tmp}/busy; exit 1\n')
+        fake.chmod(0o755)
+        foreign_build_running, wait_gpu_released = (lambda: (tmp / "busy").exists()), (lambda *a, **k: None)
+        try:
+            route = {"model": "m", "name": "t", "chat_system": True, "conc": {"k": "1,2", "runs": 1, "arms": [["engine", "batch"]],
+                                                         "args": ["--num-prompts", "1"]}}
+            arms = run_conc(types.SimpleNamespace(hipfire=str(fake), daemon="/bin/true"), route, tmp)
+        finally:
+            foreign_build_running, wait_gpu_released = saved
+    phases = arms["engine-batch"]["phases"]
+    assert phases["k1"]["foreign_build_s"] == 0.0 and 2.0 <= phases["k2"]["foreign_build_s"] <= 3.0, phases
 
 
 def host_state(own_pid=None):
@@ -2582,7 +2827,8 @@ def run_conc(args, route, out):
             wait_gpu_released()
             arm["host"] = arm["host"] or host_state()
             with open(f"{base}.json", "w") as fo, open(f"{base}.log", "w") as fe:
-                rc = subprocess.run(cmd, env=env, stdout=fo, stderr=fe).returncode
+                rc, busy_s = run_timed(cmd, env, fo, fe)
+            arm.setdefault("phases", {}).update({f"k{k}": {"foreign_build_s": busy_s} for k in ks})
             arm["cmd"].append(" ".join(cmd))
             log = Path(f"{base}.log").read_text(errors="replace")
             provenance = {"invocation": invocation, "k": ks}
@@ -2756,6 +3002,18 @@ def judge_conc(arms, c, expect_engine, eos_ids=()):
     - G-spec: mean tau per k=1 cell >= ref - 2 %. k>1 cells are not judged against
       ref: lane tau measures the lane window policy, which differs between engine
       lanes and legacy fn-lanes (HIPF-615)
+    - `lane_drift` (Gemma 4 EAGLE lanes that share one verify forward, HIPF-700): k>1 may
+      drift. C1 != CN, rounds != C1 and tokens != ref at k>1 are counted in
+      `lane_drift`, not failed; k=1 stays token-exact; tau >= ref - 2 % in every cell;
+      max_active_lanes == k at k>1; out tok/s at k>1 >= (1 + `lane_drift_min_gain`, 0.05)
+      x the k=1 cell of the same run. A busy (more than `lane_drift_busy_s`, 5 s) or
+      unrecorded k=1 phase leaves the clause unexercised; a busy or unrecorded k>1 phase
+      passes when the ratio reaches the gain and is unexercised below it (HIPF-965 S1).
+      A drifted k>1 request still starts with C1's first id and ends like C1 (same
+      finish_reason; stop: same last id; length: same length), and at most
+      `lane_drift_max_frac` (0.25) of the k>1 requests drift (HIPF-929 S1). A follow-up
+      whose earlier turn in the same conversation drifted answers another prompt: the
+      per-request check skips it, the bound counts it (HIPF-931 S1)
     - lane tau (k>1, with `lane_tau`, a stored engine baseline): every request of the
       cell reports tau, and the mean over its runs is >= the baseline mean - 15 %
     - target (k>1): out tok/s >= target - tol, TTFT p50 and p99 <= target + tol
@@ -2844,6 +3102,8 @@ def judge_conc(arms, c, expect_engine, eos_ids=()):
     measured = {tag: measurement_cells(a, c, n, expect_engine) for tag, a in arms.items()}
     eligible = lambda rs, cells: {k: v for k, v in rs.items() if k.rsplit("/", 3)[0] in cells}
     ref_cells = measured.get("-".join(c.get("ref", ["legacy", "noslots"])), {})
+    drift = c.get("lane_drift", False)
+    drift_k = lambda key: drift and key.split("/")[1] != "1"
     raw_ref = (ref or {}).get("reqs", {})
     rr = eligible(raw_ref, ref_cells)
     # every arm's C1 != CN count; legacy rows are reference only (a legacy multi-turn
@@ -2888,7 +3148,7 @@ def judge_conc(arms, c, expect_engine, eos_ids=()):
         # verify keeps ids exact whatever the drafter proposes, so this catches lane
         # drafter-state defects (Loki HIPF-660 S2)
         r["rounds_ne_c1"] = sorted(
-            k for k, x in reqs.items() if c.get("exact_rounds") and k.split("/")[1] != "1"
+            k for k, x in reqs.items() if (c.get("exact_rounds") or drift) and k.split("/")[1] != "1"
             and k not in r["c1_ne_cn"] and k not in r["c1_ne_cn_exempt"] and reqs.get(at(k, 1)) is not None
             and x["done"].get("rounds") != reqs[at(k, 1)]["done"].get("rounds"))
         # G-tok: against the ref request with the same prefix reuse (same k first),
@@ -2908,6 +3168,23 @@ def judge_conc(arms, c, expect_engine, eos_ids=()):
         r["ne_ref"] = sorted(k for k, x in reqs.items()
                              if (k not in rr and k.rsplit("/", 3)[0] in ref_cells)
                              or (refs[k] and not tok_eq(x, refs[k])))
+        r["lane_drift_bad"], r["lane_drift_over"] = [], False
+        if drift:
+            first_last = lambda x: ([t for t, _ in x["ids"]][:1], [t for t, _ in x["ids"]][-1:], len(x["ids"]),
+                                    x["done"].get("finish_reason"))
+            for k in r["c1_ne_cn"]:
+                wl, kk, rnd, conv, turn = k.split("/")
+                # a follow-up whose earlier turn drifted answers another prompt than its C1 twin
+                if not drift_k(k) or any(f"{wl}/{kk}/{rnd}/{conv}/{t}" in r["c1_ne_cn"] for t in range(int(turn))):
+                    continue
+                (f, l, n_, fin), (f1, l1, n1, fin1) = first_last(reqs[k]), first_last(reqs[at(k, 1)])
+                if f != f1 or fin != fin1 or (fin == "stop" and l != l1) or (fin == "length" and n_ != n1):
+                    r["lane_drift_bad"].append(k)
+            # observed 14.6 % (HIPF-700, HIPF-911); the drift is deterministic, so the bound costs nothing
+            r["lane_drift_over"] = len(r["c1_ne_cn"]) > c.get("lane_drift_max_frac", 0.25) * max(1, sum(drift_k(k) for k in reqs))
+            r["lane_drift"] = {"requests": sum(drift_k(k) for k in reqs), "c1_ne_cn": len(r["c1_ne_cn"]),
+                               "rounds_ne_c1": len(r["rounds_ne_c1"]),
+                               "ne_ref": sum(drift_k(k) and k in rr for k in r["ne_ref"])}
         r["ref_reuse_unmatched"] = sorted(k for k in reqs if k in rr and refs[k] is None)
         if r["ref_reuse_unmatched"]:
             unexercised.append(f"{tag}: {len(r['ref_reuse_unmatched'])} requests reused a prefix length no ref "
@@ -2960,7 +3237,7 @@ def judge_conc(arms, c, expect_engine, eos_ids=()):
         r["max_active_lanes"] = {cell: max((x["done"].get("continuous_batch", {}).get("max_active_lanes") or 0
                                             for k, x in reqs.items() if k.startswith(cell + "/")), default=None)
                                  for cell in cells}
-        r["g_spec"], r["target"] = {}, {}
+        r["g_spec"], r["target"], r["shared_gain"], r["shared_gain_ratio"] = {}, {}, {}, {}
         r["tau"], r["lane_tau"] = {}, {}
         lt = c.get("lane_tau")
         base = (lt or {}).get("arms", {}).get(tag)
@@ -2995,8 +3272,35 @@ def judge_conc(arms, c, expect_engine, eos_ids=()):
                 ok_ = statistics.mean(taus[0]) >= 0.98 * statistics.mean(taus[1])
                 r["tau"][cell] = {"engine_mean": mean(taus[0]), "ref_mean": mean(taus[1]),
                                   "n": [len(taus[0]), len(taus[1])], "pass": ok_}
-                if cell.split("/")[1] == "1":
+                if cell.split("/")[1] == "1" or drift:
                     r["g_spec"][cell] = ok_
+            if drift and int(cell.split("/")[1]) > 1:
+                # same-run gain over the k=1 cell: a stored exact-mode number varies 11 % between
+                # receipts and between builds (HIPF-964 S1). A busy or unrecorded k=1 phase inflates
+                # the ratio; a busy or unrecorded k>1 phase only lowers it. Details below.
+                wl, kk = cell.split("/")
+                one = cells.get(f"{wl}/1")
+                if one is None or not one["out_tok_s"] or m["out_tok_s"] is None:
+                    r["shared_gain"][cell] = False
+                else:
+                    r["shared_gain_ratio"][cell] = round(m["out_tok_s"] / one["out_tok_s"], 5)
+                    phases = a.get("phases") or {}
+                    busy_s = {x: (phases.get(f"k{x}") or {}).get("foreign_build_s") for x in ("1", kk)}
+                    limit, gain = c.get("lane_drift_busy_s", 5), 1 + c.get("lane_drift_min_gain", 0.05)
+                    raw = m["out_tok_s"] / one["out_tok_s"]  # the gate reads the unrounded ratio (HIPF-970 N3)
+                    # A foreign build only lowers a phase's tok/s. A busy k>1 phase that still beats
+                    # the gain passes; one below it proves nothing. A busy or unrecorded k=1 phase
+                    # inflates the ratio, so it proves nothing either (HIPF-965 S1). A k>1 phase with no
+                    # record is treated like a busy one (HIPF-970 N4).
+                    k1_bad = busy_s["1"] is None or busy_s["1"] > limit
+                    kk_bad = busy_s[kk] is None or busy_s[kk] > limit
+                    if k1_bad or (kk_bad and raw < gain):
+                        why = [f"k{x}" + (" (no record)" if busy_s[x] is None else f" ({busy_s[x]:.1f} s)")
+                               for x, bad in (("1", k1_bad), (kk, kk_bad and raw < gain)) if bad]
+                        unexercised.append(f"{tag}: shared gain of {cell} unexercised: foreign build or no host "
+                                           f"record in {', '.join(why)}")
+                    else:
+                        r["shared_gain"][cell] = raw >= gain
             t = measured.get("-".join(c.get("target") or ()), {}).get(cell)
             if t is not None and int(cell.split("/")[1]) > 1:
                 r["target"][cell] = all(m[x] is not None and t[x] is not None for x in (
@@ -3004,10 +3308,20 @@ def judge_conc(arms, c, expect_engine, eos_ids=()):
                     m["out_tok_s"] >= t["out_tok_s"] * (1 - tok_tol)
                     and m["ttft_p50_ms"] <= t["ttft_p50_ms"] * (1 + tol)
                     and m["ttft_p99_ms"] <= t["ttft_p99_ms"] * (1 + tol))
-        for name, bad in (("loop", loop_bad), ("C1 != CN", r["c1_ne_cn"]),
-                          ("rounds != C1", r["rounds_ne_c1"]),
+        # `lane_drift` counts k>1 drift (r["lane_drift"]) and fails none of it; a lane count
+        # below k means the cell never shared a verify
+        counted = lambda keys: [] if drift else keys
+        short = [cell for cell, peak in r["max_active_lanes"].items()
+                 if drift_k(cell) and peak != int(cell.split("/")[1])]
+        for name, bad in (("loop", loop_bad), ("C1 != CN", counted(r["c1_ne_cn"])),
+                          ("rounds != C1", counted(r["rounds_ne_c1"])),
                           ("done.tokens", r["miscounted"]),
-                          ("tokens != ref", r["ne_ref"]), ("cached_tokens < ref", r["cache_below_ref"]),
+                          ("max_active_lanes != k", short),
+                          ("drifted k>1 request differs from C1 in first id or ending", r["lane_drift_bad"]),
+                          (f"drifted k>1 requests over {c.get('lane_drift_max_frac', 0.25):.0%}", r["lane_drift_over"]),
+                          ("shared gain over k=1", [k for k, v in r["shared_gain"].items() if not v]),
+                          ("tokens != ref", [k for k in r["ne_ref"] if not drift_k(k) or k not in rr]),
+                          ("cached_tokens < ref", r["cache_below_ref"]),
                           ("cached_tokens < C1", r["cache_below_c1"]),
                           ("follow-up reused 0", strict and r["reused_none"]),
                           ("warm first turn", strict and r["warm_first"]),

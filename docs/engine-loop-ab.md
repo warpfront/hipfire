@@ -379,6 +379,42 @@ still hold it after its bench returned.
   `done.rounds`. Greedy verify keeps the ids exact whatever the drafter
   proposes, so only the window count shows a lane drafter-state defect (Loki
   HIPF-660 S2). `--batch` applies it to the twins and to S0/S1.
+- `lane_drift` (lanes that share one verify forward, Gemma 4 EAGLE at
+  `serve.batch_exact = off`, HIPF-700; route
+  `benchmarks/engine-loop-ab/gemma4-26b-eagle-shared.json`, run with
+  `--conc-only`): the accepted tokens of a k>1 request may differ from the
+  k=1 request and from `ref`. The receipt counts them under `lane_drift`
+  (`requests` at k>1, `c1_ne_cn`, `rounds_ne_c1`, `ne_ref`) and fails none of
+  them. It fails: any k=1 request that differs from `ref`; tau below the
+  `ref` cell − 2 % in any cell (not only k=1); a k>1 cell whose
+  `max_active_lanes` is not k; out tok/s of a k>1 cell below
+  (1 + `lane_drift_min_gain`, default 0.05) × the k=1 cell of the same
+  workload in the same run, so the shared verify must beat one lane by 5 %.
+  The harness counts the seconds in which a `rustc` or `cargo` process ran
+  during each bench phase (`phases.k<k>.foreign_build_s` in the arm). A foreign
+  build costs a phase 10-24 % tok/s (halo, HIPF-964), and a build ran in about
+  half of a halo day (HIPF-965). So a foreign build only lowers the clause
+  when it hits the k=1 phase. Rules per cell: a k=1 phase with more than
+  `lane_drift_busy_s` (default 5) seconds of foreign build, or no record,
+  leaves the clause unexercised (`pass-partial`), because it inflates the
+  ratio. A busy k>1 phase that still beats the gain passes, because a build
+  only lowers its tok/s; so does a k>1 phase with no record. A busy or
+  unrecorded k>1 phase below the gain is unexercised: it neither passes nor
+  fails, so rerun on a quiet host. The gate compares the unrounded ratio.
+  The `target` clause (engine against legacy) reads no host record: a busy
+  legacy phase makes it easier to pass. A bench that runs all k
+  in one process (a route without `chat_system` or `require_reuse`) gives every
+  k the same seconds. The count sees only `rustc` and `cargo`, not other CPU
+  load. The receipt lists `shared_gain_ratio` per cell.
+  A drifted k>1 request (C1 != CN) must still start
+  with the first id of its k=1 request and end like it: the same
+  `finish_reason`, and for `stop` the same last id, for `length` the same
+  length. A follow-up whose earlier turn in the same conversation drifted
+  is exempt from this check, because it answers another prompt; it still
+  counts in the bound. More than `lane_drift_max_frac` (default 0.25) of the
+  k>1 requests drifted fails the run (HIPF-700 receipt: 63 of 432, 14.6 %; the
+  drift is deterministic). The route pins `HIPFIRE_QWEN4_LANE_ROW_EXACT=off`,
+  so a caller env or `~/.hipfire/config.toml` cannot switch it to exact mode.
 
 Per cell (workload, k) the receipt reports the median over runs of output
 tok/s (Σ tokens / sample wall), TTFT p50/p99 from `t_send` (a client-side queue
