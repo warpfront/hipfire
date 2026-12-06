@@ -18,6 +18,7 @@ pub mod families;
 pub mod offload_split;
 pub mod ops;
 pub mod pipeline;
+pub mod retained_bodies;
 pub use cpu_exec::{
     cpu_exec_counters, cpu_exec_enabled, cpu_exec_redline_conflict, cpu_offload_active,
     cpu_quant_for, host_mapped_cpu_capable, log_capture_disabled_once, moe_cpu_experts,
