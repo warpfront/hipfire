@@ -2788,9 +2788,12 @@ pub(crate) fn complete_request_attempt(
         None => engine_clone.generate(&generate, &mut on_event),
     };
     if let Err(error) = &gen_result {
-        if error.to_string().contains("process restart required") {
+        let error = error.to_string();
+        if error.contains("process restart required") || error.contains("unload/reload required") {
             // The daemon exits after reporting a sticky GPU fault. Reap it now
-            // so the next request respawns it instead of racing that exit.
+            // so the next request respawns it instead of racing that exit. A
+            // poisoned or quarantined load stays alive and refuses every
+            // generate; the respawn is the unload/reload it asks for.
             drop(engine_clone);
             shared
                 .runtime

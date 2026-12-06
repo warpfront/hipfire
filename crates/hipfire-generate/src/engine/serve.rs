@@ -354,10 +354,8 @@ impl Driver {
         inbox: &mut DaemonInbox,
     ) -> Result<(), String> {
         loop {
-            if let Some(reason) = runner.quarantined() {
-                return Err(format!(
-                    "engine mesh quarantined; process restart required: {reason}"
-                ));
+            if let Some(message) = runner.quarantined() {
+                return Err(message.to_owned());
             }
             let window_lane_committed = self.settle_terminals(sched, m, runner, gpus, stdout)?;
             self.arrivals(sched, m, stdout, inbox)?;
@@ -1798,10 +1796,8 @@ impl Batch for Ctx<'_> {
             // Speculative: the drafter's session plan; the request owns the
             // load's drafter until it ends ([`Ended::drafting`]). Refuse
             // before a record moves onto the resident state.
-            if let Some(reason) = self.runner.quarantined() {
-                return Err(format!(
-                    "engine mesh quarantined; process restart required: {reason}"
-                ));
+            if let Some(message) = self.runner.quarantined() {
+                return Err(message.to_owned());
             }
             if self.speculator.is_none() {
                 return Err("the load's drafter is held by another request".into());

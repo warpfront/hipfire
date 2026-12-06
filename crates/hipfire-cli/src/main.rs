@@ -18134,22 +18134,34 @@ effort = "high"
     }
 
     /// A daemon that exits (crash, or a sticky GPU fault after which it exits
-    /// 75) is respawned and the next request is served.
+    /// 75) is respawned and the next request is served. A daemon whose load is
+    /// quarantined or poisoned stays up but refuses every generate: serve
+    /// reaps it, so the next request runs on a fresh load.
     #[cfg(unix)]
     #[test]
     fn serve_respawns_a_daemon_that_exited() {
         let h = Task11HttpHarness::spawn("respawn");
         let ok = h.base_body("t11-stop-text", false);
         assert_eq!(post_status(h.port(), &ok).0, 200);
-        for fault in ["t11-premature-eof", "t20-gpu-poison"] {
+        let faults = [
+            "t11-premature-eof",
+            "t20-gpu-poison",
+            "t20-engine-quarantine",
+            "t20-batch-poison",
+        ];
+        for fault in faults {
             let (status, _, text) = post_status(h.port(), &h.base_body(fault, false));
             assert_ne!(status, 200, "{fault}: {text}");
             let (status, _, text) = post_status(h.port(), &ok);
             assert_eq!(status, 200, "after {fault}: {text}");
         }
         let log = h.read_requests_log();
-        assert_eq!(Task11HttpHarness::ops_of_type(&log, "configure").len(), 3);
-        assert_eq!(Task11HttpHarness::ops_of_type(&log, "load").len(), 3);
+        let spawns = 1 + faults.len();
+        assert_eq!(
+            Task11HttpHarness::ops_of_type(&log, "configure").len(),
+            spawns
+        );
+        assert_eq!(Task11HttpHarness::ops_of_type(&log, "load").len(), spawns);
         assert_eq!(serve_health(h.port()).0, 200);
     }
 
