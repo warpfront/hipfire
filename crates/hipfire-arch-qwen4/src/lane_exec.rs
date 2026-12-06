@@ -1997,6 +1997,14 @@ fn commit_with_proto(
     Ok(advances)
 }
 
+/// The most rows a cold prompt may have to join a joint prefill ([`prefill_joint`]). A joint
+/// wave of k prompts saves the fixed per-forward cost of k - 1 singletons, but every prompt
+/// waits for the whole wave: it lowers the mean time to first token only while that wave is
+/// shorter than the singletons' mean wait, `s * (k + 1) / 2`. gfx1151 (HIPF-675 `fn_prefill_g0`
+/// bench, joint wave over the mean serial wait): k=2 at 45/128/256 rows 0.95/0.96/0.97, k=4 at
+/// 45/178/256 rows 0.82/0.84/0.88; at 384..1100 rows 1.00..1.25 (Loki HIPF-957 S1: 3x1.1k).
+pub(crate) const JOINT_PROMPT_MAX_ROWS: usize = 256;
+
 /// The stage share of a joint lane prompt ([`prefill_joint`]): every row-local stage once over
 /// all rows but the GDN projections, which run per lane. The gfx1151 receipt (HIPF-675
 /// `fn_prefill_g0` p3/p4: concat waves of 1..1350-row prompts byte-equal to the product
