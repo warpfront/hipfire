@@ -62,17 +62,7 @@ impl Daemon {
         } else {
             "off"
         };
-        d.send(json!({"type": "load", "model": model, "params": {
-            "max_seq": 4096, "mtp_mode": mtp_mode, "continuous_batch_size": 4,
-            "serve_vmm_batch": {"sampled": true}}}));
-        loop {
-            let e = d.recv();
-            match e["type"].as_str() {
-                Some("loaded") => break,
-                Some("error") => panic!("load failed: {e}"),
-                _ => {}
-            }
-        }
+        d.load_model(model, mtp_mode);
         if fail_parked_drafter_reset {
             return d;
         }
@@ -86,6 +76,46 @@ impl Daemon {
              Flash-Next file + HIPFIRE_ENGINE_LOOP=engine): {w}"
         );
         d
+    }
+
+    fn load_model(&mut self, model: &str, mtp_mode: &str) {
+        self.send(json!({"type": "load", "model": model, "params": {
+            "max_seq": 4096, "mtp_mode": mtp_mode, "continuous_batch_size": 4,
+            "serve_vmm_batch": {"sampled": true}}}));
+        loop {
+            let e = self.recv();
+            match e["type"].as_str() {
+                Some("loaded") => break,
+                Some("error") => panic!("load failed: {e}"),
+                _ => {}
+            }
+        }
+    }
+
+    /// Commit every `commit_ready` until each id in `ids` has its terminal.
+    /// Returns each id's terminal and token text.
+    fn texts(&mut self, ids: &[&str]) -> Vec<(Value, String)> {
+        let mut out = vec![(Value::Null, String::new()); ids.len()];
+        let mut pending = ids.len();
+        while pending > 0 {
+            let e = self.recv();
+            let Some(i) = ids.iter().position(|id| e["id"] == *id) else {
+                continue;
+            };
+            match e["type"].as_str().unwrap_or("") {
+                "token" => out[i].1.push_str(e["text"].as_str().unwrap_or("")),
+                "commit_ready" => {
+                    self.send(json!({"type": "commit", "id": ids[i], "attempt_id": 1}))
+                }
+                "done" | "error" => {
+                    assert!(out[i].0.is_null(), "second terminal: {e}");
+                    out[i].0 = e;
+                    pending -= 1;
+                }
+                _ => {}
+            }
+        }
+        out
     }
 
     fn send(&mut self, msg: Value) {
@@ -463,4 +493,75 @@ fn late_abort_and_deadline_release_resident_state() {
         assert_eq!(done["finish_reason"], "stop", "{done}");
         assert_eq!(done["continuous_batch"]["lane"], slot, "{done}");
     }
+}
+
+/// HIPF-969: a failed singleton lane-record move quarantines the load. The
+/// generate gate refuses every later request, also one the engine loop
+/// declines (a penalized request on a speculative load runs the legacy loop
+/// on that state). Unload and load clear the quarantine.
+#[test]
+#[ignore = "real GPU + Qwen4 native MTP fixture"]
+fn singleton_transfer_quarantine_refuses_every_generate_until_reload() {
+    let model = fixture();
+    let mut d = Daemon::load(&model, true);
+    let chat = |name: &str, user: &str| {
+        vec![
+            json!({"role": "system", "content": format!("Conversation {name}.")}),
+            json!({"role": "user", "content": user}),
+        ]
+    };
+    let request = |id: &str, messages: &[Value], batch: bool| {
+        json!({"type": "generate", "id": id, "attempt_id": 1, "messages": messages,
+            "temperature": 0.0, "max_tokens": 32, "thinking_enabled": false,
+            "serve_continuous_batch": batch})
+    };
+    let one = |d: &mut Daemon, id: &str, msg: Value| {
+        d.send(msg);
+        d.texts(&[id]).pop().unwrap().0
+    };
+    // A0's conversation ends in a lane record, not on the resident state.
+    let a = chat("A", "Name three primes.");
+    d.send(request("A0", &a, true));
+    d.send(request("B0", &chat("B", "Name three colours."), true));
+    let r = d.texts(&["A0", "B0"]);
+    assert_eq!(r[0].0["type"], "done", "{:?}", r[0]);
+    assert_eq!(r[1].0["type"], "done", "{:?}", r[1]);
+    let c0 = one(
+        &mut d,
+        "C0",
+        request("C0", &chat("C", "Name three trees."), true),
+    );
+    assert_eq!(c0["type"], "done", "{c0}");
+
+    // A1 on the singleton route moves A0's record; the unpark fails.
+    let mut a1 = a.clone();
+    a1.push(json!({"role": "assistant", "content": r[0].1}));
+    a1.push(json!({"role": "user", "content": "Now add them up."}));
+    let mut msg = request("A1", &a1, false);
+    msg["test_fault_engine"] = json!("after_unpark");
+    let quarantined = "engine mesh quarantined; unload/reload required: lane record \
+                       transfer: injected failure after lane unpark swap";
+    let e = one(&mut d, "A1", msg);
+    assert_eq!(e["type"], "error", "{e}");
+    assert_eq!(e["message"], quarantined, "{e}");
+
+    // The engine declines a penalized request on this load; the gate refuses
+    // it before the legacy loop runs.
+    let mut msg = request("P", &chat("D", "Name three birds."), false);
+    msg["repeat_penalty"] = json!(1.1);
+    let p = one(&mut d, "P", msg);
+    assert_eq!(p["type"], "error", "{p}");
+    assert_eq!(p["class"], "gpu", "{p}");
+    assert_eq!(p["message"], quarantined, "{p}");
+
+    d.send(json!({"type": "unload"}));
+    while d.recv()["type"] != "unloaded" {}
+    d.load_model(&model, "on");
+    let g = one(
+        &mut d,
+        "G",
+        request("G", &chat("G", "Name three birds."), false),
+    );
+    assert_eq!(g["type"], "done", "{g}");
+    assert_eq!(g["loop"], "engine", "{g}");
 }

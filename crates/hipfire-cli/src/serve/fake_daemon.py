@@ -77,6 +77,8 @@ def scenario_from(req):
         "t22-gemma4-length",
         "t22-gemma4-tool",
         "t20-gpu-poison",
+        "t20-engine-quarantine",
+        "t20-batch-poison",
         "t11-capability-denial",
         "t11-dirty-markers",
         "t11-length-withhold",
@@ -338,6 +340,17 @@ def handle_generate(req):
         emit_typed_error(rid, aid, "GPU context dead after sticky HipError(719) at fixture; "
                          "process restart required", cls="gpu", retryable=False)
         sys.exit(75)
+
+    if scenario in ("t20-engine-quarantine", "t20-batch-poison"):
+        # A quarantined / poisoned load: the daemon stays up and would refuse
+        # every later generate until an unload/reload.
+        message = {
+            "t20-engine-quarantine": "engine mesh quarantined; unload/reload required: "
+                                     "lane record transfer: fixture",
+            "t20-batch-poison": "continuous batch GPU state poisoned; unload/reload required: fixture",
+        }[scenario]
+        emit_typed_error(rid, aid, message, cls="gpu", retryable=False)
+        return
 
     if scenario == "t11-stop-text":
         success_stop(rid, aid)
