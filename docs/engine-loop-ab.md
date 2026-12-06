@@ -388,10 +388,15 @@ still hold it after its bench returned.
   them. It fails: any k=1 request that differs from `ref`; tau below the
   `ref` cell − 2 % in any cell (not only k=1); a k>1 cell whose
   `max_active_lanes` is not k; out tok/s of a k>1 cell below
-  1.05 × `exact_floor_tok_s[cell]`. `exact_floor_tok_s` holds the engine
-  `batch` out tok/s of the exact-mode route (`gemma4-26b-eagle.json`), so the
-  shared verify must beat singleton windows by 5 %. A k>1 cell with no floor marks
-  the run `pass-partial`. A drifted k>1 request (C1 != CN) must still start
+  (1 + `lane_drift_min_gain`, default 0.05) × the k=1 cell of the same
+  workload in the same run, so the shared verify must beat one lane by 5 %.
+  The harness counts the seconds in which a `rustc` or `cargo` process ran
+  during each bench phase (`phases.k<k>.foreign_build_s` in the arm). A foreign
+  build costs a phase 10-24 % tok/s (halo, HIPF-964). When either phase of the
+  cell has more than `lane_drift_busy_s` (default 5) seconds of foreign build,
+  or no record, the clause is unexercised (`pass-partial`): it neither passes
+  nor fails. Rerun on a quiet host. The receipt lists `shared_gain_ratio` per cell.
+  A drifted k>1 request (C1 != CN) must still start
   with the first id of its k=1 request and end like it: the same
   `finish_reason`, and for `stop` the same last id, for `length` the same
   length. A follow-up whose earlier turn in the same conversation drifted
@@ -400,9 +405,6 @@ still hold it after its bench returned.
   k>1 requests drifted fails the run (HIPF-700 receipt: 63 of 432, 14.6 %; the
   drift is deterministic). The route pins `HIPFIRE_QWEN4_LANE_ROW_EXACT=off`,
   so a caller env or `~/.hipfire/config.toml` cannot switch it to exact mode.
-  The floor margin is thin in one cell: HIPF-700 multiturn/2 was 1.074 x the
-  floor, so foreign builds on halo (about ±5 %) can fail it. Read the receipt
-  `host` before a rerun.
 
 Per cell (workload, k) the receipt reports the median over runs of output
 tok/s (Σ tokens / sample wall), TTFT p50/p99 from `t_send` (a client-side queue

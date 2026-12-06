@@ -1493,12 +1493,14 @@ def conc_self_test():
     assert sj(more, {**eagle, "exact_rounds": True})["fails"] == ["engine-noslots: rounds != C1 1"]
     assert sj(more)["ok"] and sj(spec_arm("engine"), {**eagle, "exact_rounds": True})["ok"]
     # lane_drift (HIPF-911): k>1 may drift and is counted; k=1, tau, lane count and the floor gate
-    lane_drift = {**eagle, "lane_drift": True, "lane_drift_max_frac": 0.5,
-                  "exact_floor_tok_s": {"stateless/4": 25.0, "multiturn/4": 25.0}}
+    lane_drift = {**eagle, "lane_drift": True, "lane_drift_max_frac": 0.5}
     def shared(mutate=lambda a: None):
         a = spec_arm("engine")
         for k, x in a["reqs"].items():
             x["done"]["continuous_batch"] = {"max_active_lanes": int(k.split("/")[1])}
+        for cell, m in a["cells"].items():  # a shared verify gains 33 % over k=1 (30 -> 40 tok/s), on a quiet host
+            m["out_tok_s"] = 30.0 if cell.endswith("/1") else 40.0
+        a["phases"] = {"k1": {"foreign_build_s": 0.0}, "k4": {"foreign_build_s": 0.0}}
         mutate(a)
         return a
     def dj(mutate=lambda a: None, c=lane_drift):
@@ -1573,6 +1575,7 @@ def conc_self_test():
                 x["done"]["continuous_batch"] = {"max_active_lanes": 2}
         for cell in [c_ for c_ in a["cells"] if c_.endswith("/4")]:
             a["cells"][cell.replace("/4", "/2")] = dict(a["cells"][cell])
+        a["phases"] = {**a.get("phases", {}), "k2": {"foreign_build_s": 0.0}}
         if drift:
             a["reqs"]["multiturn/2/1/0/0"]["ids"][1][0] += 1  # k=2 turn 0 drifted
             a["reqs"]["multiturn/4/1/0/1"]["ids"][0][0] += 1  # k=4 follow-up of an equal turn 0
@@ -1612,9 +1615,39 @@ def conc_self_test():
     assert dj(one_lane)["fails"] == ["engine-noslots: max_active_lanes != k 1"], dj(one_lane)
     more_lanes = lambda a: a["reqs"]["stateless/4/1/0/0"]["done"]["continuous_batch"].update(max_active_lanes=5)
     assert dj(more_lanes)["fails"] == ["engine-noslots: max_active_lanes != k 1"]
-    slow = {**lane_drift, "exact_floor_tok_s": {"stateless/4": 28.6, "multiturn/4": 25.0}}  # 28.6 x 1.05 > 30
-    assert dj(c=slow)["fails"] == ["engine-noslots: exact floor 1"], dj(c=slow)
-    assert "engine-noslots: no exact floor for multiturn/4" in dj(c={**lane_drift, "exact_floor_tok_s": {}})["unexercised"]
+    # shared gain: k>1 out tok/s over the k=1 cell of the same run (HIPF-964 S1)
+    def tok(cell, v):
+        return lambda a: a["cells"][cell].update(out_tok_s=v)
+    gain = "engine-noslots: shared gain over k=1 1"
+    assert dj(tok("stateless/4", 31.0))["fails"] == [gain], dj(tok("stateless/4", 31.0))  # 1.033 < 1.05
+    assert dj(tok("stateless/4", 31.5))["ok"]  # exactly 1.05
+    ratios = dj()["engine"]["engine-noslots"]["shared_gain_ratio"]
+    assert ratios == {"stateless/4": 1.333, "multiturn/4": 1.333}, ratios
+    assert dj(c={**lane_drift, "lane_drift_min_gain": 0.5})["fails"] == [gain.replace(" 1", " 2")]
+    def busy(cell_k, secs):
+        def go(a):
+            tok("stateless/4", 31.0)(a)
+            a["phases"][cell_k] = {"foreign_build_s": secs}
+        return go
+    for phase in ("k1", "k4"):  # a foreign build in either phase: unexercised, neither pass nor fail
+        v = dj(busy(phase, 30.0))
+        assert v["ok"], v
+        assert any(u.startswith("engine-noslots: shared gain of stateless/4 unexercised") and phase in u
+                   for u in v["unexercised"]), v["unexercised"]
+    assert dj(busy("k4", 4.0))["fails"] == [gain]  # below lane_drift_busy_s the phase counts as quiet
+    def no_host(a):
+        tok("stateless/4", 31.0)(a)
+        del a["phases"]
+    assert dj(no_host)["ok"] and any("no host record" in u for u in dj(no_host)["unexercised"])
+    zero = dj(tok("stateless/1", 0.0))  # no k=1 throughput to compare with: a fail, not a crash
+    assert gain in zero["fails"], zero["fails"]
+    assert run_timed(["true"], None, None, None) == (0, 0.0)
+    import tempfile
+    with tempfile.TemporaryDirectory() as tmp:  # a process named rustc counts as a foreign build
+        fake = Path(tmp) / "rustc"
+        fake.symlink_to(sys.executable)
+        rc_, busy_s = run_timed([str(fake), "-c", "import time; time.sleep(2)"], None, None, None, period=0.5)
+        assert rc_ == 0 and busy_s >= 1.0, (rc_, busy_s)
     # intended diff 6 on an EAGLE route: positions may differ from legacy, ids may not
     shift = spec_arm("engine")
     leg50 = spec_arm("legacy")
@@ -2087,6 +2120,27 @@ def batch_self_test():
     absent = {"loaded": {"arch": "qwen4"}, "daemon_rc": 0}
     verdict = native_mtp_prefill_checks(absent["loaded"], absent, absent)
     assert not verdict["ok"] and "test load ack is not Qwen4 native MTP" in verdict["fails"]
+
+
+def foreign_build_running():
+    """A rustc or cargo process runs on the host: a foreign build costs a bench phase 10-24 % tok/s."""
+    for comm in Path("/proc").glob("[0-9]*/comm"):
+        try:
+            if comm.read_text().strip() in ("rustc", "cargo"):
+                return True
+        except OSError:
+            pass
+    return False
+
+
+def run_timed(cmd, env, stdout, stderr, period=1.0):
+    """Run cmd; return (rc, seconds of the run in which a foreign build ran, sampled every `period`)."""
+    proc, busy = subprocess.Popen(cmd, env=env, stdout=stdout, stderr=stderr), 0.0
+    while True:
+        try:
+            return proc.wait(timeout=period), busy
+        except subprocess.TimeoutExpired:
+            busy += period * foreign_build_running()
 
 
 def host_state(own_pid=None):
@@ -2705,7 +2759,8 @@ def run_conc(args, route, out):
             wait_gpu_released()
             arm["host"] = arm["host"] or host_state()
             with open(f"{base}.json", "w") as fo, open(f"{base}.log", "w") as fe:
-                rc = subprocess.run(cmd, env=env, stdout=fo, stderr=fe).returncode
+                rc, busy_s = run_timed(cmd, env, fo, fe)
+            arm.setdefault("phases", {}).update({f"k{k}": {"foreign_build_s": busy_s} for k in ks})
             arm["cmd"].append(" ".join(cmd))
             log = Path(f"{base}.log").read_text(errors="replace")
             provenance = {"invocation": invocation, "k": ks}
@@ -2882,7 +2937,9 @@ def judge_conc(arms, c, expect_engine, eos_ids=()):
     - `lane_drift` (Gemma 4 EAGLE lanes that share one verify forward, HIPF-700): k>1 may
       drift. C1 != CN, rounds != C1 and tokens != ref at k>1 are counted in
       `lane_drift`, not failed; k=1 stays token-exact; tau >= ref - 2 % in every cell;
-      max_active_lanes == k at k>1; out tok/s at k>1 >= `exact_floor_tok_s[cell]` x 1.05.
+      max_active_lanes == k at k>1; out tok/s at k>1 >= (1 + `lane_drift_min_gain`, 0.05)
+      x the k=1 cell of the same run, unless a foreign build ran in either bench phase
+      (more than `lane_drift_busy_s`, 5 s; then the clause is unexercised).
       A drifted k>1 request still starts with C1's first id and ends like C1 (same
       finish_reason; stop: same last id; length: same length), and at most
       `lane_drift_max_frac` (0.25) of the k>1 requests drift (HIPF-929 S1). A follow-up
@@ -3111,7 +3168,7 @@ def judge_conc(arms, c, expect_engine, eos_ids=()):
         r["max_active_lanes"] = {cell: max((x["done"].get("continuous_batch", {}).get("max_active_lanes") or 0
                                             for k, x in reqs.items() if k.startswith(cell + "/")), default=None)
                                  for cell in cells}
-        r["g_spec"], r["target"], r["exact_floor"] = {}, {}, {}
+        r["g_spec"], r["target"], r["shared_gain"], r["shared_gain_ratio"] = {}, {}, {}, {}
         r["tau"], r["lane_tau"] = {}, {}
         lt = c.get("lane_tau")
         base = (lt or {}).get("arms", {}).get(tag)
@@ -3149,11 +3206,23 @@ def judge_conc(arms, c, expect_engine, eos_ids=()):
                 if cell.split("/")[1] == "1" or drift:
                     r["g_spec"][cell] = ok_
             if drift and int(cell.split("/")[1]) > 1:
-                floor = (c.get("exact_floor_tok_s") or {}).get(cell)
-                if floor is None:
-                    unexercised.append(f"{tag}: no exact floor for {cell}")
+                # same-run gain over the k=1 cell: a stored exact-mode number varies 11 % between
+                # receipts and between builds (HIPF-964 S1). A phase with a foreign build, or none
+                # recorded, leaves the clause unexercised: it never passes or fails on a busy host.
+                wl, kk = cell.split("/")
+                one = cells.get(f"{wl}/1")
+                if one is None or not one["out_tok_s"] or m["out_tok_s"] is None:
+                    r["shared_gain"][cell] = False
                 else:
-                    r["exact_floor"][cell] = m["out_tok_s"] is not None and m["out_tok_s"] >= 1.05 * floor
+                    r["shared_gain_ratio"][cell] = round(m["out_tok_s"] / one["out_tok_s"], 3)
+                    phases = a.get("phases") or {}
+                    busy = [f"k{x}" for x in ("1", kk) if (phases.get(f"k{x}") or {}).get("foreign_build_s") is None
+                            or phases[f"k{x}"]["foreign_build_s"] > c.get("lane_drift_busy_s", 5)]
+                    if busy:
+                        unexercised.append(f"{tag}: shared gain of {cell} unexercised: foreign build or no host "
+                                           f"record in {', '.join(busy)}")
+                    else:
+                        r["shared_gain"][cell] = r["shared_gain_ratio"][cell] >= 1 + c.get("lane_drift_min_gain", 0.05)
             t = measured.get("-".join(c.get("target") or ()), {}).get(cell)
             if t is not None and int(cell.split("/")[1]) > 1:
                 r["target"][cell] = all(m[x] is not None and t[x] is not None for x in (
@@ -3172,7 +3241,7 @@ def judge_conc(arms, c, expect_engine, eos_ids=()):
                           ("max_active_lanes != k", short),
                           ("drifted k>1 request differs from C1 in first id or ending", r["lane_drift_bad"]),
                           (f"drifted k>1 requests over {c.get('lane_drift_max_frac', 0.25):.0%}", r["lane_drift_over"]),
-                          ("exact floor", [k for k, v in r["exact_floor"].items() if not v]),
+                          ("shared gain over k=1", [k for k, v in r["shared_gain"].items() if not v]),
                           ("tokens != ref", [k for k in r["ne_ref"] if not drift_k(k) or k not in rr]),
                           ("cached_tokens < ref", r["cache_below_ref"]),
                           ("cached_tokens < C1", r["cache_below_c1"]),

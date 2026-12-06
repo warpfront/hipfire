@@ -48,14 +48,6 @@
    "--spec",
    "off"
   ],
-  "lane_drift": true,
-  "exact_floor_tok_s": {
-   "stateless/2": 46.29,
-   "stateless/3": 46.29,
-   "stateless/4": 47.03,
-   "multiturn/2": 44.23,
-   "multiturn/3": 44.23,
-   "multiturn/4": 44.37
-  }
+  "lane_drift": true
  }
 }
