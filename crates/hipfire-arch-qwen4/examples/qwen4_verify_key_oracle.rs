@@ -474,7 +474,6 @@ fn key_report(rig: &Rig) -> Value {
             "rows": rows, "identity": format!("{identity:#x}"),
             "records": s.records, "rearms": s.rearms, "replays": s.replays,
             "replay_hip_launches": s.replay_hip_launches,
-            "growths_survived": s.growths_survived,
             "synthesized_bindings": s.synthesized_bindings,
             "calibrated_at": s.calibrated_at, "prepare_ms": s.prepare_ms,
         })).collect::<Vec<_>>(),

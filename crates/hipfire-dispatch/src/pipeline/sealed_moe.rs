@@ -5541,6 +5541,35 @@ pub fn validate_retained_moe_binding(
     )
 }
 
+/// Validate the full frozen pointer-table mirrors for a retained verify body.
+/// Mutable Prefill remains eager-only and cannot use this proof.
+/// Both complete host mirrors are required: retained bodies bypass the sealer,
+/// so every live entry must still match the mapping bound before capture.
+pub fn validate_retained_frozen_moe_binding(
+    experts: &BoundMoeExperts<'_>,
+    routed_experts: &dyn RoutedExpertWeights,
+    gate_up_ptrs: &GpuTensor,
+    down_ptrs: &GpuTensor,
+    down_awq_ptrs: Option<&GpuTensor>,
+    dtype_tags: Option<&GpuTensor>,
+    host_entries: MoePointerEntries<'_>,
+) -> Result<(), DispatchError> {
+    if routed_experts.mutable_residency().is_some() {
+        return Err(invalid(
+            "mutable residency cannot use the frozen retained MoE binding proof",
+        ));
+    }
+    validate_retained_moe_binding(
+        experts,
+        routed_experts,
+        gate_up_ptrs,
+        down_ptrs,
+        down_awq_ptrs,
+        dtype_tags,
+        Some(host_entries),
+    )
+}
+
 fn validate_live_binding(
     experts: &BoundMoeExperts<'_>,
     routed_experts: Option<&dyn RoutedExpertWeights>,
@@ -6303,7 +6332,7 @@ mod tests {
                 Some(MoePointerEntries {
                     gate_up: &initial.gate_up,
                     down: &initial.down,
-                })
+                }),
             )
             .is_err(),
             "unacquired tables cannot launch"
@@ -6358,7 +6387,7 @@ mod tests {
                 Some(MoePointerEntries {
                     gate_up: &[0xdead, snapshot.gate_up[1]],
                     down: &snapshot.down,
-                })
+                }),
             )
             .is_err(),
             "unapproved host pointer must be rejected"
@@ -6371,7 +6400,7 @@ mod tests {
             &fixture.down_ptrs,
             None,
             None,
-            Some(entries())
+            Some(entries()),
         )
         .is_err());
         let changed = MutableRouted {
@@ -6386,7 +6415,7 @@ mod tests {
             &fixture.down_ptrs,
             None,
             None,
-            Some(entries())
+            Some(entries()),
         )
         .is_err());
         let changed_source = MutableRouted {
@@ -6401,7 +6430,7 @@ mod tests {
             &fixture.down_ptrs,
             None,
             None,
-            Some(entries())
+            Some(entries()),
         )
         .is_err());
 
@@ -6417,13 +6446,54 @@ mod tests {
                 &fixture.down_ptrs,
                 None,
                 None,
-                Some(entries())
+                Some(entries()),
             )
             .is_err(),
             "frozen binding cannot adopt a slot"
         );
         // SAFETY: no GPU work was submitted.
         unsafe { guard.retire_after_gpu_wait() }.unwrap();
+    }
+
+    #[test]
+    fn retained_binding_checks_every_frozen_gate_up_and_down_entry() {
+        let table = table(3, DType::MQ4G256);
+        let mut cache = table.prepare_binding(0, 1, 0).unwrap();
+        let fixture = live_fixture(&table, 0x5A00_0000);
+        bind_fixture(&table, &mut cache, &fixture);
+        let bound = BoundMoeExperts::from_cache(&table, &cache).unwrap();
+        let gate_up = fixture
+            .routed
+            .experts
+            .iter()
+            .map(|expert| expert.gate_up.buf.buf.as_ptr() as usize)
+            .collect::<Vec<_>>();
+        let down = fixture
+            .routed
+            .experts
+            .iter()
+            .map(|expert| expert.down.buf.buf.as_ptr() as usize)
+            .collect::<Vec<_>>();
+        let validate = |gate_up: &[usize], down: &[usize]| {
+            validate_retained_frozen_moe_binding(
+                &bound,
+                &fixture.routed,
+                &fixture.gate_up_ptrs,
+                &fixture.down_ptrs,
+                None,
+                None,
+                MoePointerEntries { gate_up, down },
+            )
+        };
+        validate(&gate_up, &down).unwrap();
+
+        let mut changed_gate_up = gate_up.clone();
+        *changed_gate_up.last_mut().unwrap() ^= 0x100;
+        assert!(validate(&changed_gate_up, &down).is_err());
+
+        let mut changed_down = down.clone();
+        *changed_down.last_mut().unwrap() ^= 0x100;
+        assert!(validate(&gate_up, &changed_down).is_err());
     }
 
     fn bound_mutable_cache(
