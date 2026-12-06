@@ -3020,6 +3020,28 @@ pub fn entries(arch: &str, extra_flags: &str) -> Result<Vec<KernelEntry>, Regist
                     "qwen4_moe_ep_a8_gate_up_rot_planar_nt2",
                 ]
             );
+            // The legacy A8 expert chain itself (`Gpu::gemm_qwen4_moe_{gate_up_silu,down}_a8_sym`,
+            // `Gpu::qwen4_moe_rotate128_i8`): the 35B-A3B default prefill and verify route on
+            // gfx1201, so both modules compile before ready, not in the first request.
+            add!(
+                "qwen4_moe_ep_a8_gfx12",
+                kernels::QWEN4_MOE_EP_A8_SRC,
+                [
+                    "qwen4_moe_ep_a8_down_nt1",
+                    "qwen4_moe_ep_a8_down_nt2",
+                    "qwen4_moe_ep_a8_down_planar_nt1",
+                    "qwen4_moe_ep_a8_down_planar_nt2",
+                    "qwen4_moe_ep_a8_gate_up_nt1",
+                    "qwen4_moe_ep_a8_gate_up_nt2",
+                    "qwen4_moe_ep_a8_gate_up_planar_nt1",
+                    "qwen4_moe_ep_a8_gate_up_planar_nt2",
+                ]
+            );
+            add!(
+                "qwen4_moe_rotate128_i8_gfx12",
+                kernels::QWEN4_MOE_ROTATE128_I8_SRC,
+                ["qwen4_moe_rotate128_i8"]
+            );
         }
         add!(
             "moe_down_combine_top10_batched",
@@ -13326,10 +13348,15 @@ mod tests {
         // The fp8 split-K QSA decode attention of the 35B-A3B shape (selected at
         // the first decode step, so it must compile before ready).
         const QSA_SPLITK_FP8_ADDED_MODULES: [&str; 1] = ["qsa_decode_splitk"];
+        // The legacy A8 expert chain (default 35B-A3B prefill and verify route): compiled
+        // before ready like the split-K attention.
+        const EP_A8_CHAIN_ADDED_MODULES: [&str; 2] =
+            ["qwen4_moe_ep_a8_gfx12", "qwen4_moe_rotate128_i8_gfx12"];
         for module in Q8G_ADDED_MODULES
             .iter()
             .chain(&TOPK8_K2048_ADDED_MODULES)
             .chain(&QSA_SPLITK_FP8_ADDED_MODULES)
+            .chain(&EP_A8_CHAIN_ADDED_MODULES)
         {
             assert!(
                 by_name.contains_key(module),
@@ -13405,7 +13432,8 @@ mod tests {
                 + BF16_DEC35_ADDED_MODULES.len()
                 + Q8G_ADDED_MODULES.len()
                 + TOPK8_K2048_ADDED_MODULES.len()
-                + QSA_SPLITK_FP8_ADDED_MODULES.len(),
+                + QSA_SPLITK_FP8_ADDED_MODULES.len()
+                + EP_A8_CHAIN_ADDED_MODULES.len(),
             "unexpected gfx1201 inventory size"
         );
         let default_prefill = by_name
