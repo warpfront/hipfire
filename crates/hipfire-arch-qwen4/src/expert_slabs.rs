@@ -43,6 +43,61 @@ pub const GATE_UP_SHAPE: [u32; 2] = [1280, 2560];
 /// Rank-2 shape `[rows, K]` of every expert's down entry.
 pub const DOWN_SHAPE: [u32; 2] = [2560, 640];
 
+/// A slab container's model geometry: trunk layer and expert counts plus the
+/// per-expert projection shapes. Version 1 is exactly [`Self::fn_v1`]; a
+/// version-2 container declares the same six metadata fields against
+/// [`Self::qwen4_35b`]. The shapes are derived from the counts, never stored.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SlabGeometry {
+    pub trunk_layers: u32,
+    pub experts_per_layer: u32,
+    pub gate_up_shape: [u32; 2],
+    pub down_shape: [u32; 2],
+}
+
+impl SlabGeometry {
+    /// Flash-Next: 48 layers x 512 experts, `[1280,2560]` / `[2560,640]`.
+    pub const fn fn_v1() -> Self {
+        Self {
+            trunk_layers: TRUNK_LAYERS,
+            experts_per_layer: EXPERTS_PER_LAYER,
+            gate_up_shape: GATE_UP_SHAPE,
+            down_shape: DOWN_SHAPE,
+        }
+    }
+
+    /// Qwen4-35B-A3B: 40 layers x 256 experts, hidden 2048 / moe_inter 512, so
+    /// `[1024,2048]` / `[2048,512]`.
+    pub const fn qwen4_35b() -> Self {
+        Self {
+            trunk_layers: 40,
+            experts_per_layer: 256,
+            gate_up_shape: [1024, 2048],
+            down_shape: [2048, 512],
+        }
+    }
+
+    /// Every geometry a slab container may declare.
+    pub const ALL: [Self; 2] = [Self::fn_v1(), Self::qwen4_35b()];
+
+    /// The geometry of `(trunk_layers, experts_per_layer)`; `None` for any
+    /// other pair.
+    pub fn from_counts(trunk_layers: u32, experts_per_layer: u32) -> Option<Self> {
+        Self::ALL
+            .into_iter()
+            .find(|g| g.trunk_layers == trunk_layers && g.experts_per_layer == experts_per_layer)
+    }
+
+    /// The metadata `version` this geometry is declared under.
+    pub const fn version(self) -> u32 {
+        if self.trunk_layers == TRUNK_LAYERS {
+            1
+        } else {
+            2
+        }
+    }
+}
+
 /// Failure parsing or validating the `qwen4.expert_slabs` metadata.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ExpertSlabsError {
@@ -61,12 +116,14 @@ pub enum ExpertSlabsError {
         field: &'static str,
         expected: &'static str,
     },
-    /// A known field differs from its frozen v1 value.
+    /// A known field differs from the value its declared version requires.
     Mismatch {
         field: &'static str,
         expected: String,
         found: String,
     },
+    /// The declared container version has no geometry.
+    UnsupportedVersion(u64),
 }
 
 impl fmt::Display for ExpertSlabsError {
@@ -97,7 +154,11 @@ impl fmt::Display for ExpertSlabsError {
                 found,
             } => write!(
                 f,
-                "`{EXPERT_SLABS_METADATA_KEY}.{field}` is {found}, version 1 requires {expected}"
+                "`{EXPERT_SLABS_METADATA_KEY}.{field}` is {found}, the declared version requires {expected}"
+            ),
+            Self::UnsupportedVersion(v) => write!(
+                f,
+                "`{EXPERT_SLABS_METADATA_KEY}.version` is {v}; known versions are 1 (Flash-Next) and 2 (Qwen4-35B-A3B)"
             ),
         }
     }
@@ -105,10 +166,10 @@ impl fmt::Display for ExpertSlabsError {
 
 impl std::error::Error for ExpertSlabsError {}
 
-/// The version-1 expert-slab declaration. Every field is frozen; see
-/// [`ExpertSlabsV1::fn_v1`].
+/// The expert-slab declaration of one container version. Every field is
+/// frozen per version; see [`ExpertSlabs::fn_v1`] and [`ExpertSlabs::fn_35b_v2`].
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct ExpertSlabsV1 {
+pub struct ExpertSlabs {
     pub version: u32,
     pub trunk_layers: u32,
     pub experts_per_layer: u32,
@@ -117,17 +178,37 @@ pub struct ExpertSlabsV1 {
     pub mtp_layout: String,
 }
 
-impl ExpertSlabsV1 {
+/// The historical name of the declaration, kept for call sites written
+/// against version 1.
+pub type ExpertSlabsV1 = ExpertSlabs;
+
+impl ExpertSlabs {
     /// The one legal version-1 value (Flash-Next geometry).
     pub fn fn_v1() -> Self {
+        Self::for_geometry(SlabGeometry::fn_v1())
+    }
+
+    /// The one legal version-2 value (Qwen4-35B-A3B geometry).
+    pub fn fn_35b_v2() -> Self {
+        Self::for_geometry(SlabGeometry::qwen4_35b())
+    }
+
+    /// The declaration of `geometry` under its own version.
+    pub fn for_geometry(geometry: SlabGeometry) -> Self {
         Self {
-            version: 1,
-            trunk_layers: TRUNK_LAYERS,
-            experts_per_layer: EXPERTS_PER_LAYER,
+            version: geometry.version(),
+            trunk_layers: geometry.trunk_layers,
+            experts_per_layer: geometry.experts_per_layer,
             payload_order: PAYLOAD_ORDER.to_string(),
             payload_alignment: PAYLOAD_ALIGNMENT,
             mtp_layout: MTP_LAYOUT.to_string(),
         }
+    }
+
+    /// This declaration's geometry; `None` when its counts match no known
+    /// geometry (only reachable by constructing the struct by hand).
+    pub fn geometry(&self) -> Option<SlabGeometry> {
+        SlabGeometry::from_counts(self.trunk_layers, self.experts_per_layer)
     }
 
     /// JSON object to store under [`EXPERT_SLABS_METADATA_KEY`].
@@ -151,6 +232,19 @@ const V1_FIELDS: [&str; 6] = [
     "payload_alignment",
     "mtp_layout",
 ];
+
+fn field_u64(
+    obj: &serde_json::Map<String, serde_json::Value>,
+    field: &'static str,
+) -> Result<u64, ExpertSlabsError> {
+    obj.get(field)
+        .ok_or(ExpertSlabsError::MissingField(field))?
+        .as_u64()
+        .ok_or(ExpertSlabsError::WrongType {
+            field,
+            expected: "a non-negative integer",
+        })
+}
 
 fn expect_u64(
     obj: &serde_json::Map<String, serde_json::Value>,
@@ -197,10 +291,10 @@ fn expect_str(
 }
 
 /// Parse the HFQM metadata JSON. `Ok(None)` when [`EXPERT_SLABS_METADATA_KEY`]
-/// is absent (a legacy artifact); `Err` when present but anything other than
-/// the exact version-1 object: unknown or missing fields, wrong types, or any
-/// value that differs from v1 (including `version != 1`).
-pub fn parse(metadata_json: &str) -> Result<Option<ExpertSlabsV1>, ExpertSlabsError> {
+/// is absent (a legacy artifact); `Err` when present but not exactly the
+/// object of its declared version: unknown or missing fields, wrong types, an
+/// unknown version, or any value that differs from that version's geometry.
+pub fn parse(metadata_json: &str) -> Result<Option<ExpertSlabs>, ExpertSlabsError> {
     let root: serde_json::Value = serde_json::from_str(metadata_json)
         .map_err(|e| ExpertSlabsError::InvalidJson(e.to_string()))?;
     let root = root
@@ -215,11 +309,20 @@ pub fn parse(metadata_json: &str) -> Result<Option<ExpertSlabsV1>, ExpertSlabsEr
     }
     // `version` first so a future-version object reports the version, not
     // whichever other field happens to differ.
-    let version = expect_u64(obj, "version", 1)?;
-    Ok(Some(ExpertSlabsV1 {
-        version,
-        trunk_layers: expect_u64(obj, "trunk_layers", u64::from(TRUNK_LAYERS))?,
-        experts_per_layer: expect_u64(obj, "experts_per_layer", u64::from(EXPERTS_PER_LAYER))?,
+    let version = field_u64(obj, "version")?;
+    let geometry = match version {
+        1 => SlabGeometry::fn_v1(),
+        2 => SlabGeometry::qwen4_35b(),
+        other => return Err(ExpertSlabsError::UnsupportedVersion(other)),
+    };
+    Ok(Some(ExpertSlabs {
+        version: version as u32,
+        trunk_layers: expect_u64(obj, "trunk_layers", u64::from(geometry.trunk_layers))?,
+        experts_per_layer: expect_u64(
+            obj,
+            "experts_per_layer",
+            u64::from(geometry.experts_per_layer),
+        )?,
         payload_order: expect_str(obj, "payload_order", PAYLOAD_ORDER)?,
         payload_alignment: expect_u64(obj, "payload_alignment", u64::from(PAYLOAD_ALIGNMENT))?,
         mtp_layout: expect_str(obj, "mtp_layout", MTP_LAYOUT)?,
@@ -452,8 +555,6 @@ mod tests {
     #[test]
     fn parse_rejects_every_value_that_differs_from_v1() {
         for (field, value) in [
-            ("version", json!(2)),
-            ("version", json!(0)),
             ("trunk_layers", json!(47)),
             ("experts_per_layer", json!(256)),
             ("payload_order", json!("layer,expert,down,gate_up")),
@@ -466,6 +567,20 @@ mod tests {
                 "{field}={value}: {err:?}"
             );
         }
+        // Version 2 is a known version now: it selects the 35B geometry, so
+        // the v1 counts are refused as a geometry mismatch, and version 0 is
+        // simply unknown.
+        assert!(matches!(
+            parse(&metadata_with(mutated("version", json!(2)))),
+            Err(ExpertSlabsError::Mismatch {
+                field: "trunk_layers",
+                ..
+            })
+        ));
+        assert!(matches!(
+            parse(&metadata_with(mutated("version", json!(0)))),
+            Err(ExpertSlabsError::UnsupportedVersion(0))
+        ));
     }
 
     #[test]
@@ -521,17 +636,14 @@ mod tests {
     }
 
     #[test]
-    fn version_2_reports_the_version_first() {
-        let mut v = mutated("version", json!(2));
+    fn an_unknown_version_reports_the_version_first() {
+        let mut v = mutated("version", json!(9));
         v.as_object_mut()
             .unwrap()
             .insert("trunk_layers".to_string(), json!(47));
         assert!(matches!(
             parse(&metadata_with(v)),
-            Err(ExpertSlabsError::Mismatch {
-                field: "version",
-                ..
-            })
+            Err(ExpertSlabsError::UnsupportedVersion(9))
         ));
     }
 
@@ -675,5 +787,56 @@ mod tests {
         assert_eq!(DOWN_SHAPE, [2560, 640]);
         assert_eq!(ExpertProj::GateUp.suffix(), "gate_up_proj");
         assert_eq!(ExpertProj::Down.suffix(), "down_proj");
+    }
+
+    #[test]
+    fn v2_35b_metadata_parses_to_the_35b_geometry() {
+        let slabs = ExpertSlabs::fn_35b_v2();
+        assert_eq!(slabs.version, 2);
+        assert_eq!(slabs.trunk_layers, 40);
+        assert_eq!(slabs.experts_per_layer, 256);
+        let parsed = parse(&metadata_with(slabs.to_json_value()))
+            .unwrap()
+            .expect("v2 object");
+        assert_eq!(parsed, slabs);
+        let geometry = parsed.geometry().unwrap();
+        assert_eq!(geometry, SlabGeometry::qwen4_35b());
+        assert_eq!(geometry.gate_up_shape, [1024, 2048]);
+        assert_eq!(geometry.down_shape, [2048, 512]);
+        // v1 is unchanged and still resolves to the Flash-Next geometry.
+        let v1 = parse(&metadata_with(v1_json())).unwrap().unwrap();
+        assert_eq!(v1.geometry(), Some(SlabGeometry::fn_v1()));
+        assert_eq!(v1.version, 1);
+    }
+
+    #[test]
+    fn v2_rejects_the_fn_counts_and_unknown_versions() {
+        // The version selects the geometry: 48 x 512 under version 2 fails.
+        let mixed = json!({
+            "version": 2,
+            "trunk_layers": 48,
+            "experts_per_layer": 512,
+            "payload_order": "layer,expert,gate_up,down",
+            "payload_alignment": 256,
+            "mtp_layout": "legacy_aggregate_unchanged"
+        });
+        assert!(matches!(
+            parse(&metadata_with(mixed)),
+            Err(ExpertSlabsError::Mismatch {
+                field: "trunk_layers",
+                ..
+            })
+        ));
+        let mut unknown = v1_json();
+        unknown["version"] = json!(3);
+        assert!(matches!(
+            parse(&metadata_with(unknown)),
+            Err(ExpertSlabsError::UnsupportedVersion(3))
+        ));
+        // Counts that match no geometry are not a known version's object.
+        assert_eq!(SlabGeometry::from_counts(40, 512), None);
+        assert_eq!(SlabGeometry::from_counts(48, 256), None);
+        assert_eq!(SlabGeometry::fn_v1().version(), 1);
+        assert_eq!(SlabGeometry::qwen4_35b().version(), 2);
     }
 }
