@@ -1248,10 +1248,15 @@ impl Dflash2Lane {
         Ok(())
     }
 
+    /// Whether the context holds every row through committed position `end`.
+    pub fn holds(&self, end: usize) -> bool {
+        (self.base..=self.position()).contains(&end)
+    }
+
     /// Keep the context through committed position `end` (a cancelled lane
     /// rewound to it). Whether it holds every row through `end`.
     pub fn truncate(&mut self, end: usize) -> bool {
-        if end < self.base || end > self.position() {
+        if !self.holds(end) {
             return false;
         }
         if end < self.position() {
@@ -1339,6 +1344,7 @@ impl Dflash2Speculator {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn lane_context_is_parkable(
     sampled: bool,
     penalized: bool,
@@ -1347,6 +1353,7 @@ fn lane_context_is_parkable(
     host_base: usize,
     tokens_len: usize,
     position: usize,
+    keep: usize,
 ) -> bool {
     !sampled
         && !penalized
@@ -1354,11 +1361,14 @@ fn lane_context_is_parkable(
         && rows_len % row_elems == 0
         && host_base.checked_add(rows_len / row_elems) == Some(position)
         && tokens_len == position
+        // The lane must still hold the rows through `keep` to rewind to it.
+        && (host_base..=position).contains(&keep)
 }
 
 impl Dflash2Speculator {
-    /// Whether this greedy, neutral context is aligned for a lane at `position`.
-    pub fn can_park_lane(&self, position: usize) -> bool {
+    /// Whether this greedy, neutral context is aligned for a lane at
+    /// `position` that keeps (rewinds to) its first `keep` rows.
+    pub fn can_park_lane(&self, position: usize, keep: usize) -> bool {
         lane_context_is_parkable(
             self.sampled(),
             self.request.penalties_active(),
@@ -1367,6 +1377,7 @@ impl Dflash2Speculator {
             self.host_base,
             self.host_tokens.len(),
             position,
+            keep,
         )
     }
 }
@@ -1652,12 +1663,33 @@ mod tests {
     }
     #[test]
     fn lane_parking_requires_a_greedy_neutral_aligned_context() {
-        assert!(lane_context_is_parkable(false, false, 4, 0, 20, 20, 20));
-        assert!(lane_context_is_parkable(false, false, 4, 12, 17, 20, 20));
-        assert!(!lane_context_is_parkable(true, false, 4, 12, 17, 20, 20));
-        assert!(!lane_context_is_parkable(false, true, 4, 12, 17, 20, 20));
-        assert!(!lane_context_is_parkable(false, false, 4, 11, 17, 20, 20));
-        assert!(!lane_context_is_parkable(false, false, 4, 12, 17, 19, 20));
+        assert!(lane_context_is_parkable(false, false, 4, 0, 20, 20, 20, 20));
+        assert!(lane_context_is_parkable(
+            false, false, 4, 12, 17, 20, 20, 20
+        ));
+        assert!(!lane_context_is_parkable(
+            true, false, 4, 12, 17, 20, 20, 20
+        ));
+        assert!(!lane_context_is_parkable(
+            false, true, 4, 12, 17, 20, 20, 20
+        ));
+        assert!(!lane_context_is_parkable(
+            false, false, 4, 11, 17, 20, 20, 20
+        ));
+        assert!(!lane_context_is_parkable(
+            false, false, 4, 12, 17, 19, 20, 20
+        ));
+        // A record that keeps a mark below the trimmed rows' base cannot
+        // rewind to it (HIPF-868).
+        assert!(lane_context_is_parkable(
+            false, false, 4, 12, 17, 20, 20, 17
+        ));
+        assert!(!lane_context_is_parkable(
+            false, false, 4, 12, 17, 20, 20, 16
+        ));
+        assert!(!lane_context_is_parkable(
+            false, false, 4, 12, 17, 20, 20, 21
+        ));
     }
 
     /// A session reuse keeps the host rows only when they were committed for

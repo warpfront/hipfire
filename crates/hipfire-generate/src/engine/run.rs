@@ -22,7 +22,6 @@ use hipfire_runtime::device_mesh::DeviceMesh;
 use hipfire_runtime::mesh_family::MeshRunner;
 use hipfire_runtime::multi_gpu::Gpus;
 use hipfire_runtime::sampler::SamplerConfig;
-use hipfire_runtime::session_cache::SessionRoute;
 use std::io::Stdout;
 use std::time::Instant;
 
@@ -247,8 +246,12 @@ impl Job<'_> {
                 return Outcome::Served;
             }
         };
+        let reused = match super::serve::plan_reuse(state, &mut runner.records, gpus, prompt, None)
+        {
+            Ok(reused) => reused,
+            Err(error) => return unattested_record(stdout, id, runner, error),
+        };
         state.session_request_write_limit(prompt.len().saturating_add(budget).saturating_add(1));
-        let reused = state.session_plan(prompt, SessionRoute::Ar);
         let t0 = Instant::now();
         let mut emitter = protocol.open(Host {
             id,
@@ -492,7 +495,16 @@ impl Job<'_> {
             ));
         }
         let temperature = request.sampler.temperature;
-        let reused = Plan::reuse(&*model, &**drafter, prompt);
+        let reused = match super::serve::plan_reuse(
+            &mut *model,
+            &mut runner.records,
+            gpus,
+            prompt,
+            Some(&mut **drafter),
+        ) {
+            Ok(reused) => reused,
+            Err(error) => return unattested_record(stdout, id, runner, error),
+        };
         let plan = match Plan::new(&mut **drafter, reused, &spec.config, temperature) {
             Ok(plan) => plan,
             Err(reason) => return Outcome::Declined(reason),
@@ -555,6 +567,23 @@ impl Job<'_> {
         *speculator = run.into_drafting().map(|d| d.drafter);
         outcome
     }
+}
+
+/// A lane record's move onto the resident state left state unattested: the
+/// load refuses all further engine work, as the batch driver's poison does.
+fn unattested_record(
+    stdout: &mut Stdout,
+    id: &str,
+    runner: &mut MeshRunner,
+    error: hipfire_runtime::mesh_family::LaneTransferError,
+) -> Outcome {
+    runner.quarantine(format!("lane record transfer: {error}"));
+    let message = format!(
+        "engine mesh quarantined; process restart required: {}",
+        runner.quarantined().unwrap_or_default()
+    );
+    emit_active_attempt_error(stdout, Some(id), &message, "gpu", false, false);
+    Outcome::Served
 }
 
 /// How a speculative request ends: its terminal, the session commit or the

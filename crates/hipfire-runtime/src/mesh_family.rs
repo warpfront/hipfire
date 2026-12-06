@@ -271,11 +271,14 @@ pub trait MeshLanes {
     fn ar_lanes(&self) -> bool {
         !self.windows()
     }
-    /// Whether a drained resident request can move to a conversation record.
-    /// Refuse before the engine gives up another record to make room.
+    /// Whether a drained resident request at `position` can move to a
+    /// conversation record that keeps its first `keep` tokens (its turn's
+    /// mark, or `position`). Refuse before the engine gives up another record
+    /// to make room.
     fn can_park_record(
         &self,
         _position: usize,
+        _keep: usize,
         drafter: Option<&mut (dyn crate::spec::Speculator + 'static)>,
     ) -> bool {
         self.windows() == drafter.is_some()
@@ -401,6 +404,12 @@ impl MeshRunner {
     /// Why this load's mesh refuses all work (a failed synchronization).
     pub fn quarantined(&self) -> Option<&str> {
         self.quarantined.as_deref()
+    }
+
+    /// Refuse all further work on this load: state moved outside an epoch
+    /// (a lane transfer) and was not attested.
+    pub fn quarantine(&mut self, reason: String) {
+        self.quarantined.get_or_insert(reason);
     }
 
     /// Record a quarantine `gpus` reports, so it outlives this request's lend.

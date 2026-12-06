@@ -1025,6 +1025,45 @@ fn continued_record(records: &[LaneRecord], prompt: &[u32]) -> Option<usize> {
         .map(|(at, _)| at)
 }
 
+/// The prefix `prompt` reuses on the resident state. The longest record whose
+/// conversation `prompt` continues moves onto the resident state first,
+/// unless the resident state continues it further; a refused move frees the
+/// record's lane. `drafter`: a speculative request's (its session plan).
+/// `Err`: a move left state unattested.
+pub(super) fn plan_reuse(
+    state: &mut dyn ArchModel,
+    records: &mut Vec<LaneRecord>,
+    gpus: &mut Gpus,
+    prompt: &[u32],
+    mut drafter: Option<&mut (dyn Speculator + 'static)>,
+) -> Result<usize, LaneTransferError> {
+    let plan = |state: &dyn ArchModel, drafter: Option<&dyn Speculator>| match drafter {
+        Some(drafter) => Plan::reuse(state, drafter, prompt),
+        None => state.session_plan(prompt, SessionRoute::Ar),
+    };
+    let resident = plan(&*state, drafter.as_deref());
+    let Some(at) = continued_record(records, prompt) else {
+        return Ok(resident);
+    };
+    // A parked lane must not displace a longer resident continuation.
+    if resident > records[at].tokens.len() {
+        return Ok(resident);
+    }
+    let record = records.remove(at);
+    if let Some(lanes) = state.mesh_family().and_then(|family| family.mesh_lanes()) {
+        let unpark_drafter = drafter.as_deref_mut().map(|d| d as &mut dyn Speculator);
+        match lanes.unpark(gpus, record.tag, &record.tokens, unpark_drafter) {
+            Ok(()) => {}
+            Err(LaneTransferError::Refused(error)) => {
+                eprintln!("[engine] lane record {} not continued: {error}", record.tag);
+                lanes.free_lane(record.tag);
+            }
+            Err(error) => return Err(error),
+        }
+    }
+    Ok(plan(&*state, drafter.as_deref()))
+}
+
 /// A cancelled lane request: its lane rewinds to its turn start and stays its
 /// conversation's record, as a resident cancel rolls back to the prior turn;
 /// a lane that cannot rewind is freed.
@@ -1062,7 +1101,15 @@ fn keep_record(
     tokens: &[u32],
     drafter: Option<&mut (dyn Speculator + 'static)>,
 ) -> Result<(), String> {
-    if park_record(lanes, gpus, &mut runner.records, tag, tokens, drafter)? {
+    if park_record(
+        lanes,
+        gpus,
+        &mut runner.records,
+        tag,
+        tokens,
+        tokens.len(),
+        drafter,
+    )? {
         runner.records.push(LaneRecord {
             tag,
             tokens: tokens.to_vec(),
@@ -1071,18 +1118,21 @@ fn keep_record(
     Ok(())
 }
 
-/// Move the drained resident state into a conversation record. The record
-/// never decodes, so its seed is never run. The caller must quarantine the load
-/// after an unattested transfer or drafter reset.
+/// Move the drained resident state into a conversation record that keeps
+/// its first `keep` tokens of `ran`. The record never decodes, so its seed is
+/// never run. The caller must quarantine the load after an unattested
+/// transfer or drafter reset.
 fn park_record(
     lanes: &mut dyn MeshLanes,
     gpus: &mut Gpus,
     records: &mut Vec<LaneRecord>,
     tag: u64,
     ran: &[u32],
+    keep: usize,
     mut drafter: Option<&mut (dyn Speculator + 'static)>,
 ) -> Result<bool, String> {
-    if !lanes.can_park_record(ran.len(), drafter.as_deref_mut()) || !make_room(lanes, records) {
+    if !lanes.can_park_record(ran.len(), keep, drafter.as_deref_mut()) || !make_room(lanes, records)
+    {
         return Ok(false);
     }
     let parked = match drafter {
@@ -1255,14 +1305,11 @@ fn park_cancelled(
 ) -> Option<Result<(), String>> {
     // What the lane keeps after the park: the prompt up to its mark, or
     // without a mark `ran` itself; a park that keeps nothing frees no record.
-    let keeps = match lanes.mark_for(ran) {
-        Some(at) => at < prompt.len(),
-        None => ran.len() < prompt.len(),
-    };
-    if !lanes.keeps_records() || ran.is_empty() || !keeps {
+    let keep = lanes.mark_for(ran).unwrap_or(ran.len());
+    if !lanes.keeps_records() || ran.is_empty() || keep >= prompt.len() {
         return None;
     }
-    match park_record(lanes, gpus, &mut runner.records, tag, ran, drafter) {
+    match park_record(lanes, gpus, &mut runner.records, tag, ran, keep, drafter) {
         Ok(true) => {}
         Ok(false) => return None,
         Err(error) => return Some(Err(error)),
@@ -1746,55 +1793,33 @@ impl Batch for Ctx<'_> {
             .as_mut()
             .ok_or("begin of a missing request")?;
         let (prompt, budget) = (&live.prompt, live.budget);
-        // A parked lane must not displace a longer resident continuation.
-        let mut resident_reuse = None;
-        if let Some(at) = continued_record(&self.runner.records, prompt) {
-            let reused = match (live.spec.as_ref(), self.speculator.as_deref()) {
-                (Some(_), Some(drafter)) => Plan::reuse(&*self.state, drafter, prompt),
-                (Some(_), None) => 0,
-                (None, _) => self.state.session_plan(prompt, SessionRoute::Ar),
-            };
-            if reused > self.runner.records[at].tokens.len() {
-                resident_reuse = Some(reused);
-            } else {
-                let record = self.runner.records.remove(at);
-                if let Some(lanes) = self
-                    .state
-                    .mesh_family()
-                    .and_then(|family| family.mesh_lanes())
-                {
-                    let drafter: Option<&mut dyn Speculator> =
-                        match (&live.spec, self.speculator.as_mut()) {
-                            (Some(_), Some(drafter)) => Some(&mut **drafter),
-                            _ => None,
-                        };
-                    match lanes.unpark(self.gpus, record.tag, &record.tokens, drafter) {
-                        Ok(()) => {}
-                        Err(LaneTransferError::Refused(error)) => {
-                            eprintln!("[engine] lane record {} not continued: {error}", record.tag);
-                            lanes.free_lane(record.tag);
-                        }
-                        Err(error) => {
-                            return Err(transfer_failure(&mut self.transfer_failure, error));
-                        }
-                    }
-                }
-            }
-        }
-        if let Some(spec) = live.spec.as_ref() {
+        if live.spec.is_some() {
             // Speculative: the drafter's session plan; the request owns the
-            // load's drafter until it ends ([`Ended::drafting`]).
+            // load's drafter until it ends ([`Ended::drafting`]). Refuse
+            // before a record moves onto the resident state.
             if let Some(reason) = self.runner.quarantined() {
                 return Err(format!(
                     "engine mesh quarantined; process restart required: {reason}"
                 ));
             }
-            let drafter = self
-                .speculator
-                .as_deref_mut()
-                .ok_or("the load's drafter is held by another request")?;
-            let reused =
-                resident_reuse.unwrap_or_else(|| Plan::reuse(&*self.state, drafter, prompt));
+            if self.speculator.is_none() {
+                return Err("the load's drafter is held by another request".into());
+            }
+        }
+        let drafter = match (&live.spec, self.speculator.as_mut()) {
+            (Some(_), Some(drafter)) => Some(&mut **drafter),
+            _ => None,
+        };
+        let reused = plan_reuse(
+            &mut *self.state,
+            &mut self.runner.records,
+            self.gpus,
+            prompt,
+            drafter,
+        )
+        .map_err(|error| transfer_failure(&mut self.transfer_failure, error))?;
+        if let Some(spec) = live.spec.as_ref() {
+            let drafter = self.speculator.as_deref_mut().expect("checked above");
             let plan = Plan::new(drafter, reused, &spec.config, live.sampler.temperature)?;
             let drafter = self.speculator.take().expect("checked above");
             live.reused = plan.reused;
@@ -1808,10 +1833,9 @@ impl Batch for Ctx<'_> {
             )
             .with_drafting(plan.drafting(drafter)));
         }
+        // After the record move: an unpark's adopt_live clears the limit.
         self.state
             .session_request_write_limit(prompt.len().saturating_add(budget).saturating_add(1));
-        let reused =
-            resident_reuse.unwrap_or_else(|| self.state.session_plan(prompt, SessionRoute::Ar));
         let family = self
             .state
             .mesh_family()
