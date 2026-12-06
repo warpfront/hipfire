@@ -1958,6 +1958,8 @@ impl SandwichAttentionOp<'_> {
             )
             .map_err(hip)?;
         }
+        // The split-K pair indexes q, output, partials and positions by lane
+        // (grid z), so it needs batch row `r` to be lane `r`.
         if let Some(partials) = flash_partials.filter(|_| {
             gpu.attention_flash_q8_0_lanes_gemma_admitted(n_heads, n_kv, hd, lane_capacity)
         }) {
