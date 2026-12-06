@@ -2,7 +2,7 @@
 // Copyright (c) 2026 Björn Bösel
 // hipfire — see LICENSE and NOTICE in the project root.
 
-use crate::request_guards::emit_first_batch_cancel;
+use crate::request_guards::{batch_seed_or_refuse, emit_first_batch_cancel};
 use crate::{BatchTerminalCleanup, TERMINAL_TEST_LOCK};
 use hipfire_engine::terminal::{
     batch_announce_terminal, batch_apply_terminal_control, batch_check_abort,
@@ -10,7 +10,7 @@ use hipfire_engine::terminal::{
     BatchGeneration,
 };
 use hipfire_generate::ar::GenerationRoute;
-use hipfire_generate::batch::{emit_batch_admission_error, publish_inbox_cancel};
+use hipfire_generate::batch::publish_inbox_cancel;
 use std::io::{self, Write};
 
 /// Accepts a same-key retry at the end of line `terminal`, the first
@@ -130,11 +130,22 @@ fn first_batch_cancel_allows_retry_on_aborted_line() {
 }
 
 #[test]
-fn batch_admission_error_allows_retry_on_error_line() {
+fn batch_seed_refusal_allows_retry_on_error_line() {
     let _lock = TERMINAL_TEST_LOCK.lock().unwrap();
-    let (id, attempt) = ("hipf863-admission-error", 863);
+    let (id, attempt) = ("hipf863-seed-refusal", 863);
+    let mut valid = Vec::new();
+    let seed = serde_json::json!(7);
+    let admission = batch_announce_terminal(id, attempt).unwrap();
+    assert_eq!(
+        batch_seed_or_refuse(&mut valid, id, attempt, admission, Some(&seed)),
+        Some(Some(7))
+    );
+    assert!(valid.is_empty());
+    assert!(batch_clear_terminal_at_generation(id, attempt, admission));
+    // Both batch arms move the admission to queued before the seed check.
     for retry_abort in [false, true] {
         let admission = batch_announce_terminal(id, attempt).unwrap();
+        assert!(batch_transition_to_queued(id, attempt, admission));
         let cleanup = BatchTerminalCleanup {
             id: id.into(),
             attempt_id: attempt,
@@ -148,15 +159,10 @@ fn batch_admission_error_allows_retry_on_error_line() {
             retry: None,
             retry_abort,
         };
-        emit_batch_admission_error(
-            &mut out,
-            id,
-            attempt,
-            admission,
-            "seed must fit in a u32",
-            "validation",
-            false,
-            false,
+        let seed = serde_json::json!(-1);
+        assert_eq!(
+            batch_seed_or_refuse(&mut out, id, attempt, admission, Some(&seed)),
+            None
         );
         drop(cleanup);
 
@@ -169,6 +175,8 @@ fn batch_admission_error_allows_retry_on_error_line() {
         assert_eq!(wire[0]["id"], id);
         assert_eq!(wire[0]["attempt_id"], attempt);
         assert_eq!(wire[0]["class"], "validation");
+        assert_eq!(wire[0]["retryable"], false);
+        assert_eq!(wire[0]["rolled_back"], false);
 
         let retry = out.retry.expect("retry at the error line");
         assert_ne!(retry, admission);

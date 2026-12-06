@@ -4095,21 +4095,14 @@ fn main() {
                             // Explicit wire `seed` must reach the lane RNG on
                             // the batched route too; out-of-domain values are
                             // rejected loudly, never silently unseeded.
-                            let client_seed = match parse_wire_seed(msg.get("seed")) {
-                                Ok(seed) => seed,
-                                Err(reason) => {
-                                    emit_batch_admission_error(
-                                        &mut stdout,
-                                        id,
-                                        gen_attempt_id,
-                                        admission,
-                                        &reason,
-                                        "validation",
-                                        false,
-                                        false,
-                                    );
-                                    continue;
-                                }
+                            let Some(client_seed) = request_guards::batch_seed_or_refuse(
+                                &mut stdout,
+                                id,
+                                gen_attempt_id,
+                                admission,
+                                msg.get("seed"),
+                            ) else {
+                                continue;
                             };
                             let pending = BatchPendingRequest {
                                 key: AttemptKey::new(id, gen_attempt_id),
@@ -4324,21 +4317,14 @@ fn main() {
                             // Explicit wire `seed` must reach the lane RNG on
                             // the batched route too; out-of-domain values are
                             // rejected loudly, never silently unseeded.
-                            let client_seed = match parse_wire_seed(msg.get("seed")) {
-                                Ok(seed) => seed,
-                                Err(reason) => {
-                                    emit_batch_admission_error(
-                                        &mut stdout,
-                                        id,
-                                        gen_attempt_id,
-                                        admission,
-                                        &reason,
-                                        "validation",
-                                        false,
-                                        false,
-                                    );
-                                    continue;
-                                }
+                            let Some(client_seed) = request_guards::batch_seed_or_refuse(
+                                &mut stdout,
+                                id,
+                                gen_attempt_id,
+                                admission,
+                                msg.get("seed"),
+                            ) else {
+                                continue;
                             };
                             let pending = BatchPendingRequest {
                                 key: AttemptKey::new(id, gen_attempt_id),
