@@ -34,8 +34,8 @@ use hipfire_runtime::llama::{argmax, reset_cpu_sampler_rng, sample_top_k_p};
 use hipfire_runtime::sampler::{sample_cpu, SamplerConfig};
 use hipfire_runtime::session_cache::SessionRoute;
 use hipfire_runtime::spec::{
-    accept_greedy_prefix, MtpDrafter, MtpWindow, PrefillOutcome, SpecAdvance, SpecGrammar,
-    SpecRequestConfig, SpecScratch, SpecTarget,
+    accept_greedy_prefix, GreedyAccept, MtpDrafter, MtpWindow, PrefillOutcome, SpecAdvance,
+    SpecGrammar, SpecRequestConfig, SpecScratch, SpecTarget,
 };
 use hipfire_runtime::spec_sampling::{accept_naive_prefix, naive_target_sampler, PenaltyHistory};
 use rdna_compute::{DType, Gpu, GpuTensor};
@@ -295,6 +295,84 @@ impl Gemma4Drafter {
             self.rows = logits;
         }
     }
+
+    /// The verify block `[seed, drafts..]` of a window at `position`: `k`
+    /// draft steps on `bundle`'s caches (a lane's, when it runs in one).
+    pub(crate) fn draft_block(
+        &mut self,
+        gpu: &mut Gpu,
+        bundle: &Gemma4Bundle,
+        position: usize,
+        seed: u32,
+        k: usize,
+    ) -> Result<Vec<u32>, String> {
+        let mut core = self
+            .core
+            .lock()
+            .map_err(|_| "gemma4 drafter: a panicked window poisoned the drafter")?;
+        let DraftCore {
+            weights, scratch, ..
+        } = &mut *core;
+        scratch.begin_round(gpu, &self.pending_hidden, position, self.seed_row_cached)?;
+        let mut block = Vec::with_capacity(k + 1);
+        block.push(seed);
+        for _ in 0..k {
+            let prev = *block.last().expect("seeded block");
+            block.push(draft_step(
+                gpu,
+                weights,
+                &self.config,
+                scratch,
+                &bundle.weights,
+                &bundle.state,
+                &bundle.config,
+                prev,
+                position,
+            )?);
+        }
+        Ok(block)
+    }
+
+    /// Commit a greedy window whose `block` the target verified elsewhere
+    /// (an engine lane epoch): `picks` and post-norm `hidden` rows are the
+    /// block's. The caller advances the target to `position + committed`.
+    pub(crate) fn commit_greedy(
+        &mut self,
+        gpu: &mut Gpu,
+        block: &[u32],
+        picks: &[u32],
+        hidden: &GpuTensor,
+        dim: usize,
+        eos: u32,
+    ) -> Result<MtpWindow, String> {
+        let accept = accept_greedy_prefix(&block[1..], picks, Some(eos));
+        self.finish_window(gpu, accept, block.len(), hidden, dim, block.len() - 1)
+    }
+
+    /// The last committed token stays pending, conditioned on the verify
+    /// hidden of the row before it; its own row is cached when the block
+    /// verified past it.
+    fn finish_window(
+        &mut self,
+        gpu: &mut Gpu,
+        accept: GreedyAccept,
+        block_len: usize,
+        hidden: &GpuTensor,
+        dim: usize,
+        drafts: usize,
+    ) -> Result<MtpWindow, String> {
+        let committed = accept.committed.len();
+        self.seed_row_cached = committed < block_len;
+        let row = hidden.sub_offset((committed - 1) * dim, dim);
+        gpu.hip
+            .memcpy_dtod_at(&self.pending_hidden.buf, 0, &row.buf, 0, dim * 4)
+            .map_err(|e| format!("gemma4 drafter: capture verify hidden: {e:?}"))?;
+        Ok(MtpWindow {
+            committed: accept.committed,
+            accepted: accept.accepted,
+            drafts_generated: drafts,
+        })
+    }
 }
 
 impl MtpDrafter for Gemma4Drafter {
@@ -371,33 +449,12 @@ impl MtpDrafter for Gemma4Drafter {
             });
         }
         let k = k.min(self.k);
-        let mut core = self
+        let block = self.draft_block(gpu, bundle, position, seed, k)?;
+        let core = self
             .core
             .lock()
             .map_err(|_| "gemma4 drafter: a panicked window poisoned the drafter")?;
-        let DraftCore {
-            weights,
-            scratch,
-            verify_hidden,
-        } = &mut *core;
-        scratch.begin_round(gpu, &self.pending_hidden, position, self.seed_row_cached)?;
-        let mut block = Vec::with_capacity(k + 1);
-        block.push(seed);
-        for _ in 0..k {
-            let prev = *block.last().expect("seeded block");
-            block.push(draft_step(
-                gpu,
-                weights,
-                &self.config,
-                scratch,
-                &bundle.weights,
-                &bundle.state,
-                &bundle.config,
-                prev,
-                position,
-            )?);
-        }
-        let hidden = verify_hidden.sub_offset(0, block.len() * dim);
+        let hidden = core.verify_hidden.sub_offset(0, block.len() * dim);
         let mut picks = Vec::with_capacity(block.len());
         let greedy = self.policy.is_none();
         let want_rows = !greedy || self.logprobs;
@@ -424,20 +481,11 @@ impl MtpDrafter for Gemma4Drafter {
                 })?
             }
         };
-        let committed = accept.committed.len();
+        drop(core);
         // The seed and every committed token but the last are in the KV; the
         // last stays pending, conditioned on the hidden of the row before it.
-        bundle.state.n_tokens = position + committed;
-        self.seed_row_cached = committed < block.len();
-        let row = hidden.sub_offset((committed - 1) * dim, dim);
-        gpu.hip
-            .memcpy_dtod_at(&self.pending_hidden.buf, 0, &row.buf, 0, dim * 4)
-            .map_err(|e| format!("gemma4 drafter: capture verify hidden: {e:?}"))?;
-        Ok(MtpWindow {
-            committed: accept.committed,
-            accepted: accept.accepted,
-            drafts_generated: k,
-        })
+        bundle.state.n_tokens = position + accept.committed.len();
+        self.finish_window(gpu, accept, block.len(), &hidden, dim, k)
     }
 
     fn mtp_forced_advance(

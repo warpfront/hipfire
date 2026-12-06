@@ -113,10 +113,12 @@ extern "C" __global__ void kv_cache_write_q8_0_independent(
     out[2 + tid] = (unsigned char)(signed char)q;
 }
 
-// Masked independent-sequence sibling. `active_mask` bit i selects lane i.
-// Derives physical lane from grid y (blockIdx.y) and returns before any
-// inactive-lane read/write. Full-mask callers route through the unmasked
-// `kv_cache_write_q8_0_independent` wrapper for exact ABI parity.
+// Masked independent-sequence sibling. `active_mask` bit i selects row i.
+// Takes the row from grid y (blockIdx.y) and returns before any
+// inactive-row read/write. Row i writes lane `row_lane ? row_lane[i] : i`,
+// so several rows of one lane (a speculative verify block) write their own
+// positions. Full-mask callers without `row_lane` route through the
+// unmasked `kv_cache_write_q8_0_independent` wrapper for exact ABI parity.
 extern "C" __global__ void kv_cache_write_q8_0_independent_masked(
     unsigned char* __restrict__ dst,
     const float* __restrict__ src,
@@ -125,7 +127,8 @@ extern "C" __global__ void kv_cache_write_q8_0_independent_masked(
     int head_dim,
     int batch_size,
     int lane_capacity,
-    unsigned long long active_mask
+    unsigned long long active_mask,
+    const int* __restrict__ row_lane    // [batch_size] or nullptr = row i
 ) {
     const int gid = blockIdx.x;
     const int bid = blockIdx.y;
@@ -156,7 +159,8 @@ extern "C" __global__ void kv_cache_write_q8_0_independent_masked(
     int q = __float2int_rn(val * inv_scale);
     q = max(-127, min(127, q));
 
-    const size_t flat_pos = (size_t)bid * lane_capacity + pos;
+    const size_t lane = (row_lane != nullptr) ? (size_t)row_lane[bid] : (size_t)bid;
+    const size_t flat_pos = lane * lane_capacity + pos;
     unsigned char* out = dst + flat_pos * total_blocks * 34 + gid * 34;
     if (tid == 0) *((_Float16*)(out)) = (_Float16)scale;
     out[2 + tid] = (unsigned char)(signed char)q;

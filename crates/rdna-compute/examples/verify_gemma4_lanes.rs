@@ -10,6 +10,8 @@
 //     (`kv_cache_write_q8_0`) into a separate per-request cache.
 //   - The lane attention matches a CPU reference over the dequantized cache.
 //   - An inactive lane neither writes its region nor its output row.
+//   - Verify blocks through a row-to-lane map (HIPF-700): several rows of
+//     one lane write their own positions and attend causally per row.
 //
 // Exit 0 = all pass, 1 = mismatch. Skips without a GPU.
 
@@ -183,12 +185,13 @@ fn check(gpu: &mut Gpu, s: &Shape, mask: u64) -> bool {
     let pos_t = upload_i32(gpu, &pos);
     for (cache, src) in [(&k_arena, &k_src), (&v_arena, &v_src)] {
         gpu.kv_cache_write_q8_0_independent_masked(
-            cache, src, &pos_t, s.n_kv, s.hd, lanes, CAP, mask,
+            cache, src, &pos_t, s.n_kv, s.hd, lanes, CAP, mask, None,
         )
         .expect("lane write");
     }
     gpu.attention_q8_0_kv_independent_masked_windowed(
-        &q_t, &k_arena, &v_arena, &out_t, &pos_t, NH, s.n_kv, s.hd, CAP, CAP, lanes, mask, s.window,
+        &q_t, &k_arena, &v_arena, &out_t, &pos_t, NH, s.n_kv, s.hd, CAP, CAP, lanes, mask,
+        s.window, None,
     )
     .expect("lane attention");
     let k_lanes = gpu.download_raw_bytes(&k_arena).expect("dl k");
@@ -247,6 +250,142 @@ fn check(gpu: &mut Gpu, s: &Shape, mask: u64) -> bool {
     ok
 }
 
+/// Verify blocks through the row-to-lane map (HIPF-700): lane 0 takes rows
+/// 0..4 across the sliding window edge, lane 2 rows 4..8 at the cache end,
+/// lane 1 takes none, and row 7 is masked off. Each lane's cache must equal
+/// its history plus one-row decode writes of its active rows, and each
+/// active row must attend its lane through its own position.
+fn check_mapped(gpu: &mut Gpu, s: &Shape) -> bool {
+    const LANES: usize = 3;
+    const MAP: [usize; 8] = [0, 0, 0, 0, 2, 2, 2, 2];
+    const MASK: u64 = 0b0111_1111;
+    let pos = [1021, 1022, 1023, 1024, CAP - 4, CAP - 3, CAP - 2, CAP - 1];
+    let rows = MAP.len();
+    let row_bytes = s.n_kv * s.hd / 32 * 34;
+    let lane_bytes = CAP * row_bytes;
+    let kv_dim = s.n_kv * s.hd;
+    let mut rng = Rng(0x700 ^ s.hd as u32);
+    let k_hist = q8_rows(&mut rng, LANES * CAP, row_bytes);
+    let v_hist = if s.window == 0 {
+        k_hist.clone()
+    } else {
+        q8_rows(&mut rng, LANES * CAP, row_bytes)
+    };
+    let k_new: Vec<f32> = (0..rows * kv_dim).map(|_| rng.f()).collect();
+    let v_new: Vec<f32> = if s.window == 0 {
+        k_new.clone()
+    } else {
+        (0..rows * kv_dim).map(|_| rng.f()).collect()
+    };
+    let q: Vec<f32> = (0..rows * NH * s.hd).map(|_| rng.f() * 4.0).collect();
+    let canary = -7.25f32;
+
+    let k_arena = gpu.upload_raw(&k_hist, &[k_hist.len()]).expect("k arena");
+    let v_arena = gpu.upload_raw(&v_hist, &[v_hist.len()]).expect("v arena");
+    let k_src = gpu.upload_f32(&k_new, &[k_new.len()]).expect("k src");
+    let v_src = gpu.upload_f32(&v_new, &[v_new.len()]).expect("v src");
+    let q_t = gpu.upload_f32(&q, &[q.len()]).expect("q");
+    let out_t = gpu
+        .upload_f32(&vec![canary; q.len()], &[q.len()])
+        .expect("out");
+    let pos_t = upload_i32(gpu, &pos.map(|p| p as i32));
+    let map_t = upload_i32(gpu, &MAP.map(|l| l as i32));
+    for (cache, src) in [(&k_arena, &k_src), (&v_arena, &v_src)] {
+        gpu.kv_cache_write_q8_0_independent_masked(
+            cache,
+            src,
+            &pos_t,
+            s.n_kv,
+            s.hd,
+            rows,
+            CAP,
+            MASK,
+            Some(&map_t),
+        )
+        .expect("mapped lane write");
+    }
+    gpu.attention_q8_0_kv_independent_masked_windowed(
+        &q_t,
+        &k_arena,
+        &v_arena,
+        &out_t,
+        &pos_t,
+        NH,
+        s.n_kv,
+        s.hd,
+        CAP,
+        CAP,
+        rows,
+        MASK,
+        s.window,
+        Some(&map_t),
+    )
+    .expect("mapped lane attention");
+    let k_lanes = gpu.download_raw_bytes(&k_arena).expect("dl k");
+    let v_lanes = gpu.download_raw_bytes(&v_arena).expect("dl v");
+    let out = gpu.download_f32(&out_t).expect("dl out");
+
+    let mut ok = true;
+    for lane in 0..LANES {
+        let region = lane * lane_bytes..(lane + 1) * lane_bytes;
+        // One-row decode writes of this lane's active rows, in row order.
+        let mut expect = |hist: &[u8], new: &[f32]| {
+            let cache = gpu
+                .upload_raw(&hist[region.clone()], &[lane_bytes])
+                .unwrap();
+            for r in (0..rows).filter(|&r| MAP[r] == lane && MASK >> r & 1 == 1) {
+                let src = gpu
+                    .upload_f32(&new[r * kv_dim..(r + 1) * kv_dim], &[kv_dim])
+                    .unwrap();
+                let p_t = upload_i32(gpu, &[pos[r] as i32]);
+                gpu.kv_cache_write_q8_0(&cache, &src, &p_t.buf, s.n_kv, s.hd)
+                    .expect("one-row write");
+                let _ = gpu.free_tensor(src);
+                let _ = gpu.free_tensor(p_t);
+            }
+            let bytes = gpu.download_raw_bytes(&cache).unwrap();
+            let _ = gpu.free_tensor(cache);
+            bytes
+        };
+        let k_one = expect(&k_hist, &k_new);
+        let v_one = expect(&v_hist, &v_new);
+        let write_eq = k_lanes[region.clone()] == k_one[..] && v_lanes[region.clone()] == v_one[..];
+        println!(
+            "  {} {} mapped lane {lane}: cache byte-equal={write_eq}",
+            if write_eq { "PASS" } else { "FAIL" },
+            s.name
+        );
+        ok &= write_eq;
+        for r in (0..rows).filter(|&r| MAP[r] == lane) {
+            let got = &out[r * NH * s.hd..(r + 1) * NH * s.hd];
+            if MASK >> r & 1 == 0 {
+                let same = got.iter().all(|&x| x == canary);
+                println!(
+                    "  {} {} mapped row {r} inactive: untouched",
+                    if same { "PASS" } else { "FAIL" },
+                    s.name
+                );
+                ok &= same;
+                continue;
+            }
+            let q_row = &q[r * NH * s.hd..(r + 1) * NH * s.hd];
+            let want = reference(s, q_row, &k_one, &v_one, pos[r]);
+            let (attn_ok, mad, finite) = attention_check(got, &want);
+            println!(
+                "  {} {} mapped row {r} lane {lane} pos {}: attention max_abs={mad:.3e} finite={finite}",
+                if attn_ok { "PASS" } else { "FAIL" },
+                s.name,
+                pos[r]
+            );
+            ok &= attn_ok;
+        }
+    }
+    for t in [k_arena, v_arena, k_src, v_src, q_t, out_t, pos_t, map_t] {
+        let _ = gpu.free_tensor(t);
+    }
+    ok
+}
+
 fn main() {
     let mut gpu = match Gpu::init() {
         Ok(g) => g,
@@ -266,6 +405,7 @@ fn main() {
         }
         ok &= check(&mut gpu, s, 0b1111);
         ok &= check(&mut gpu, s, 0b1011);
+        ok &= check_mapped(&mut gpu, s);
     }
     if !ok {
         eprintln!("FAIL");

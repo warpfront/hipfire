@@ -23,8 +23,12 @@
 //!
 //! On a load with the EAGLE drafter the lanes run speculative windows
 //! ([`MeshLanes::windows`]): each lane holds a fork of the drafter (shared
-//! weights, its own conditioning hidden), and a window epoch runs each lane's
-//! greedy window, the singleton's `mtp_step`, on its swapped-in caches.
+//! weights, its own conditioning hidden). A window epoch drafts each lane's
+//! block on its swapped-in caches, then verifies every lane's block in one
+//! forward over the arenas (row `r` belongs to the lane its block came
+//! from), and each lane commits its greedy prefix as the singleton does
+//! ([`Gemma4Bundle::shared_windows`]). Under `serve.batch_exact` and on loads
+//! without batched rows each lane runs the singleton's own `mtp_step`.
 
 use super::mesh_family::device;
 use super::{q8_row_bytes, Gemma4Bundle};
@@ -61,6 +65,9 @@ pub(super) struct Gemma4Lanes {
     arena_full: KvCache,
     lanes: Vec<Lane>,
     top1: GpuTensor,
+    /// Window lanes: the post-norm hidden rows of a shared verify,
+    /// `[lanes * (K + 1), dim]`.
+    verify_hidden: Option<GpuTensor>,
     /// Sampled requests may take a lane (`serve.batch_sampled`).
     sampled: bool,
     /// The load runs batched rows, so an epoch of 2+ shared rows is one
@@ -81,6 +88,9 @@ impl Gemma4Lanes {
         let _ = self.arena_sliding.free_gpu(gpu);
         let _ = self.arena_full.free_gpu(gpu);
         let _ = gpu.free_tensor(self.top1);
+        if let Some(hidden) = self.verify_hidden {
+            let _ = gpu.free_tensor(hidden);
+        }
     }
 }
 
@@ -130,6 +140,29 @@ fn copy_rows(gpu: &mut Gpu, dst: &KvCache, src: &KvCache, rows: usize) -> Result
     Ok(())
 }
 
+/// Fewest window lanes whose blocks share one verify forward; fewer run the
+/// singleton's window each. halo 26B-A4B, draft 3 (HIPF-700 r4,
+/// `bench_lane_rows_gemma4`): one window 7.45 ms drafts + about 38.8 ms
+/// 4-row verify; a shared verify of 2 lanes x 4 rows 56.75 ms, of 4 lanes
+/// 84.34 ms. 2 lanes: 2 x 46.3 = 92.5 ms singleton vs 71.7 ms shared.
+const SHARED_VERIFY_MIN_LANES: usize = 2;
+
+/// Whether a window epoch of `lanes` lanes, `block_rows` verify rows in all,
+/// verifies in one forward ([`Gemma4Bundle::shared_windows`]); else each lane
+/// runs the singleton's window. The forward takes at most 64 rows.
+fn shares_verify(mixed: bool, exact: LaneRowExact, lanes: usize, block_rows: usize) -> bool {
+    mixed && exact == LaneRowExact::Off && lanes >= SHARED_VERIFY_MIN_LANES && block_rows <= 64
+}
+
+/// [`Gemma4Bundle::engine_lanes_exact`] of staged lanes: whether every row
+/// they run is the singleton's row. Window lanes are greedy, so they are
+/// exact unless they can share a verify ([`shares_verify`]).
+fn lanes_exact(mixed: bool, windows: bool, sampled: bool, exact: LaneRowExact) -> bool {
+    !mixed
+        || exact == LaneRowExact::GreedySeeded
+        || (exact == LaneRowExact::Greedy && (windows || !sampled))
+}
+
 impl Gemma4Bundle {
     /// Stage `n` engine lanes, each a KV set shaped like the resident caches
     /// in lane-major arenas; `sampled` admits sampled requests to them. With
@@ -177,13 +210,30 @@ impl Gemma4Bundle {
         let head_dim = sliding.head_dim.max(full.head_dim);
         let lds_ok =
             gpu.attention_q8_0_kv_independent_max_lane_capacity(head_dim) >= sliding.max_seq;
+        let mixed = self.prefill_rows > 1 && (2..=64).contains(&n) && lds_ok;
+        let verify_hidden = match drafter.as_deref() {
+            Some(drafter) if mixed => {
+                let rows = n * (drafter.k() + 1);
+                match gpu.zeros(&[rows * self.config.dim], DType::F32) {
+                    Ok(hidden) => Some(hidden),
+                    Err(error) => {
+                        let _ = arena_sliding.free_gpu(gpu);
+                        let _ = arena_full.free_gpu(gpu);
+                        let _ = gpu.free_tensor(top1);
+                        return Err(format!("gemma4 lane verify hidden: {error:?}"));
+                    }
+                }
+            }
+            _ => None,
+        };
         let mut staged = Gemma4Lanes {
             arena_sliding,
             arena_full,
             lanes: Vec::with_capacity(n),
             top1,
+            verify_hidden,
             sampled,
-            mixed: self.prefill_rows > 1 && (2..=64).contains(&n) && lds_ok,
+            mixed,
             exact: hipfire_config::qwen4_lane_row_exact(),
         };
         for i in 0..n {
@@ -224,13 +274,10 @@ impl Gemma4Bundle {
     }
 
     /// Whether all requests admitted to the staged lanes use the exact row.
-    /// Window lanes run the singleton's window on swapped-in caches.
     pub fn engine_lanes_exact(&self) -> Option<bool> {
         self.lanes.as_ref().map(|staged| {
-            !staged.mixed
-                || staged.lanes.iter().all(|lane| lane.drafter.is_some())
-                || staged.exact == LaneRowExact::GreedySeeded
-                || (staged.exact == LaneRowExact::Greedy && !staged.sampled)
+            let windows = staged.lanes.iter().all(|lane| lane.drafter.is_some());
+            lanes_exact(staged.mixed, windows, staged.sampled, staged.exact)
         })
     }
 
@@ -286,6 +333,15 @@ impl Gemma4Bundle {
         staged: &mut Gemma4Lanes,
         rows: &[(u64, usize)],
     ) -> Result<Vec<LaneWindow>> {
+        // Every fork drafts the load's K; the shared forward takes 64 rows.
+        let fork = staged.lanes.first().and_then(|lane| lane.drafter.as_ref());
+        let block_rows: usize = rows
+            .iter()
+            .map(|&(_, drafts)| drafts.min(fork.map_or(0, |d| d.k())) + 1)
+            .sum();
+        if shares_verify(staged.mixed, staged.exact, rows.len(), block_rows) {
+            return self.shared_windows(gpu, staged, rows);
+        }
         let resident = self.state.n_tokens;
         let eos = self.eos_tok;
         let mut windows = Vec::with_capacity(rows.len());
@@ -316,6 +372,101 @@ impl Gemma4Bundle {
                 .last()
                 .ok_or("a gemma4 lane window committed no token")?;
             lane.n_tokens = advanced;
+            windows.push(LaneWindow {
+                committed: window.committed,
+                ar: false,
+                accepted: window.accepted,
+            });
+        }
+        Ok(windows)
+    }
+
+    /// One window epoch whose lanes share one verify forward: each lane
+    /// drafts its block `[seed, drafts..]` on its swapped-in caches, one
+    /// forward over the arenas verifies every block (its rows map to its
+    /// lane), and each lane commits its greedy prefix from its block's rows
+    /// as the singleton's window does. A row is not bit-identical to the
+    /// singleton's verify (accepted lane-row drift, `serve.batch_exact`).
+    fn shared_windows(
+        &mut self,
+        gpu: &mut Gpu,
+        staged: &mut Gemma4Lanes,
+        rows: &[(u64, usize)],
+    ) -> Result<Vec<LaneWindow>> {
+        let resident = self.state.n_tokens;
+        let mut blocks = Vec::with_capacity(rows.len());
+        for &(tag, drafts) in rows {
+            let index = staged
+                .lanes
+                .iter()
+                .position(|lane| lane.tag == Some(tag))
+                .ok_or_else(|| format!("no gemma4 lane holds request {tag}"))?;
+            let lane = &mut staged.lanes[index];
+            let drafter = lane
+                .drafter
+                .as_mut()
+                .ok_or("these gemma4 lanes run no speculative windows")?;
+            let k = drafts.min(drafter.k());
+            std::mem::swap(&mut self.state.kv_sliding, &mut lane.kv_sliding);
+            std::mem::swap(&mut self.state.kv_full, &mut lane.kv_full);
+            self.state.n_tokens = lane.n_tokens;
+            let block = drafter.draft_block(gpu, self, lane.n_tokens, lane.seed, k);
+            std::mem::swap(&mut self.state.kv_sliding, &mut lane.kv_sliding);
+            std::mem::swap(&mut self.state.kv_full, &mut lane.kv_full);
+            self.state.n_tokens = resident;
+            blocks.push((index, block?));
+        }
+        let (mut tokens, mut positions, mut row_lanes) = (Vec::new(), Vec::new(), Vec::new());
+        for (index, block) in &blocks {
+            let at = staged.lanes[*index].n_tokens;
+            tokens.extend_from_slice(block);
+            positions.extend(at..at + block.len());
+            row_lanes.extend(std::iter::repeat_n(*index, block.len()));
+        }
+        let n = tokens.len();
+        let dim = self.config.dim;
+        let hidden = staged
+            .verify_hidden
+            .as_ref()
+            .ok_or("gemma4 window lanes have no shared verify rows")?
+            .try_sub_offset(0, n * dim)?;
+        let mut picks = Vec::with_capacity(n);
+        forward::forward_lane_rows(
+            &self.config,
+            &self.weights,
+            &mut self.state,
+            gpu,
+            &tokens,
+            &forward::LaneRows {
+                kv_sliding: &staged.arena_sliding,
+                kv_full: &staged.arena_full,
+                positions: &positions,
+                active_mask: u64::MAX >> (64 - n),
+                row_lanes: Some(&row_lanes),
+            },
+            Some(&hidden),
+            Some(&mut picks),
+            None,
+        )?;
+        let eos = self.eos_tok;
+        let mut windows = Vec::with_capacity(blocks.len());
+        let mut row = 0;
+        for (index, block) in blocks {
+            let lane = &mut staged.lanes[index];
+            let drafter = lane
+                .drafter
+                .as_mut()
+                .ok_or("these gemma4 lanes run no speculative windows")?;
+            let rows = row..row + block.len();
+            let block_hidden = hidden.sub_offset(row * dim, block.len() * dim);
+            let window =
+                drafter.commit_greedy(gpu, &block, &picks[rows], &block_hidden, dim, eos)?;
+            row += block.len();
+            lane.n_tokens += window.committed.len();
+            lane.seed = *window
+                .committed
+                .last()
+                .ok_or("a gemma4 lane window committed no token")?;
             windows.push(LaneWindow {
                 committed: window.committed,
                 ar: false,
@@ -520,7 +671,9 @@ fn step_mixed(
             kv_full: &staged.arena_full,
             positions: &positions,
             active_mask: mask,
+            row_lanes: None,
         },
+        None,
         want_top1.then_some(&mut top1),
         want_logits.then_some(&mut logits),
     )?;
@@ -580,4 +733,64 @@ fn step_one(
     let out = out?;
     lane.n_tokens += 1;
     Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{lanes_exact, shares_verify};
+    use hipfire_config::LaneRowExact::{self, Greedy, GreedySeeded, Off};
+
+    const MODES: [LaneRowExact; 3] = [Off, Greedy, GreedySeeded];
+
+    /// The load ack's `continuous_batch_exact` must be false exactly when
+    /// EAGLE window lanes can share a verify (whose rows drift).
+    #[test]
+    fn window_lanes_report_exact_unless_they_share_a_verify() {
+        for mixed in [false, true] {
+            for exact in MODES {
+                for sampled in [false, true] {
+                    assert_eq!(
+                        lanes_exact(mixed, true, sampled, exact),
+                        !shares_verify(mixed, exact, 2, 8),
+                        "mixed {mixed}, {exact:?}, sampled {sampled}"
+                    );
+                }
+            }
+        }
+    }
+
+    /// AR lanes (HIPF-545): mixed rows drift unless the mode keeps every
+    /// admitted row on the one-row decode; `greedy` does only when sampled
+    /// requests stay out of the lanes.
+    #[test]
+    fn ar_lanes_report_exact_only_when_every_row_is_one_row() {
+        for (mixed, exact, sampled, want) in [
+            (false, Off, true, true),
+            (true, Off, false, false),
+            (true, Greedy, false, true),
+            (true, Greedy, true, false),
+            (true, GreedySeeded, true, true),
+        ] {
+            assert_eq!(
+                lanes_exact(mixed, false, sampled, exact),
+                want,
+                "mixed {mixed}, {exact:?}, sampled {sampled}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_shared_verify_needs_two_lanes_and_fits_one_forward() {
+        assert!(shares_verify(true, Off, 2, 8));
+        assert!(shares_verify(true, Off, 16, 64));
+        assert!(
+            !shares_verify(true, Off, 1, 4),
+            "a lone lane runs the singleton window"
+        );
+        assert!(!shares_verify(true, Off, 17, 68), "past 64 rows");
+        assert!(
+            !shares_verify(false, Off, 4, 16),
+            "no batched rows on this load"
+        );
+    }
 }

@@ -145,6 +145,7 @@ fn run_b1_windowed(gpu: &mut Gpu, pos: usize, window: usize, q: &[f32], kv: &[u8
         1,
         0b1,
         window,
+        None,
     )
     .expect("masked windowed B=1");
     gpu.download_f32(&out).expect("dl")
@@ -274,7 +275,7 @@ fn main() {
     let max_ctx = pos0.max(pos2) + 1;
 
     gpu.attention_q8_0_kv_independent_masked_windowed(
-        &q_t, &k_t, &v_t, &out_t, &pos_t, NH, NKV, HD, LANE_CAP, max_ctx, B, mask, WINDOW,
+        &q_t, &k_t, &v_t, &out_t, &pos_t, NH, NKV, HD, LANE_CAP, max_ctx, B, mask, WINDOW, None,
     )
     .expect("B=3 masked windowed");
 
