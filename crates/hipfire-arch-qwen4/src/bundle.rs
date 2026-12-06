@@ -78,6 +78,24 @@ fn pp_owner_required() -> BundleError {
     )
 }
 
+/// Seal every open GDN stream of `state` with `weights`' resident GDN weights.
+fn seal_with_weights(
+    weights: &Qwen4Weights,
+    gpu: &mut Gpu,
+    state: &mut Qwen4State,
+) -> Result<(), BundleError> {
+    state
+        .seal_gdn_streams(gpu, &|abs| {
+            let gdn = weights.layer(abs)?.gdn.as_ref()?;
+            Some(crate::state::gdn_carry::GdnSealWeights {
+                conv: weights.resident(&gdn.conv).ok()?,
+                a_log: weights.resident(&gdn.a_log).ok()?,
+                dt_bias: weights.resident(&gdn.dt_bias).ok()?,
+            })
+        })
+        .map_err(BundleError::State)
+}
+
 /// Architecture-private owner for the fulfilled manifest census.
 ///
 /// Assembly takes logical resident handles into [`Qwen4Weights`]. Arena
@@ -5579,18 +5597,18 @@ impl Qwen4Bundle {
     /// Seal every open GDN stream of the resident state ([`Qwen4State::seal_gdn_streams`] with
     /// this bundle's resident GDN weights). A no-op on a sealed or carry-less state. Also the
     /// eager seal every decode/verify forward runs before its (recordable) body begins.
-    pub(crate) fn seal_gdn_streams(&mut self, gpu: &mut Gpu) -> Result<(), BundleError> {
-        let weights = &self.weights;
-        self.state
-            .seal_gdn_streams(gpu, &|abs| {
-                let gdn = weights.layer(abs)?.gdn.as_ref()?;
-                Some(crate::state::gdn_carry::GdnSealWeights {
-                    conv: weights.resident(&gdn.conv).ok()?,
-                    a_log: weights.resident(&gdn.a_log).ok()?,
-                    dt_bias: weights.resident(&gdn.dt_bias).ok()?,
-                })
-            })
-            .map_err(BundleError::State)
+    pub fn seal_gdn_streams(&mut self, gpu: &mut Gpu) -> Result<(), BundleError> {
+        seal_with_weights(&self.weights, gpu, &mut self.state)
+    }
+
+    /// [`Self::seal_gdn_streams`] of any state of this bundle (a prompt slot or a lane):
+    /// its stream carry is folded into its live slot, as a prompt's terminal fence does.
+    pub fn seal_state_gdn_streams(
+        &self,
+        gpu: &mut Gpu,
+        state: &mut Qwen4State,
+    ) -> Result<(), BundleError> {
+        seal_with_weights(&self.weights, gpu, state)
     }
 
     /// The chunk loop of [`Self::prefill_final_from`].
@@ -6512,6 +6530,22 @@ impl Qwen4Bundle {
     /// bound), snapshot-capable like the resident state.
     pub fn new_wave_state(&self, gpu: &mut Gpu) -> Result<Qwen4State, BundleError> {
         self.new_lane_state(gpu, StateMirror::Snapshot, false)
+    }
+
+    /// Lab: a fresh AR lane state (no snapshot mirror, so no GDN stream carry), the payload
+    /// of an AR lane store slot.
+    #[cfg(feature = "lab")]
+    pub fn new_ar_lane_state(&self, gpu: &mut Gpu) -> Result<Qwen4State, BundleError> {
+        self.new_lane_state(gpu, StateMirror::Absent, false)
+    }
+
+    /// Lab: prefill waves under the ordinary-prefill intent whatever `serve.batch_exact` says,
+    /// as a joint lane prompt runs them (`Qwen4GpuForward::lane_exact`).
+    #[cfg(feature = "lab")]
+    pub fn lab_set_lane_exact(&mut self, on: bool) {
+        if let Some(forward) = self.execution.as_mut() {
+            forward.lane_exact = on;
+        }
     }
 
     /// One prefill wave: every lane's rows forwarded together
