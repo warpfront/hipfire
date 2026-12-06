@@ -282,8 +282,16 @@ fn segment_of(
     fingerprint: &str,
 ) -> Result<SegmentSpec, CatalogError> {
     let (expect, qt, dtype) = match proj {
-        ExpertProj::GateUp => (format.gate_up_bytes(), format.pair().0, format.dtypes().0),
-        ExpertProj::Down => (format.down_bytes(), format.pair().1, format.dtypes().1),
+        ExpertProj::GateUp => (
+            format.gate_up_bytes(crate::expert_slabs::SlabGeometry::fn_v1()),
+            format.pair().0,
+            format.dtypes().0,
+        ),
+        ExpertProj::Down => (
+            format.down_bytes(crate::expert_slabs::SlabGeometry::fn_v1()),
+            format.pair().1,
+            format.dtypes().1,
+        ),
     };
     let source_name = expert_entry_name(layer, expert, proj);
     if span.len != expect {
@@ -292,7 +300,9 @@ fn segment_of(
             why: "a source span differs from its format's exact payload bytes",
         });
     }
-    let [rows, k] = proj.shape().map(|dim| dim as usize);
+    let [rows, k] = proj
+        .shape(crate::expert_slabs::SlabGeometry::fn_v1())
+        .map(|dim| dim as usize);
     let len = span.len as u64;
     let rows_u64 = rows as u64;
     if len % rows_u64 != 0 {
@@ -568,14 +578,14 @@ mod tests {
             .map(|_| {
                 let gate_up = ExpertSlabSpan {
                     offset: cursor,
-                    len: format.gate_up_bytes(),
+                    len: format.gate_up_bytes(crate::expert_slabs::SlabGeometry::fn_v1()),
                 };
-                cursor += format.gate_up_bytes();
+                cursor += format.gate_up_bytes(crate::expert_slabs::SlabGeometry::fn_v1());
                 let down = ExpertSlabSpan {
                     offset: cursor,
-                    len: format.down_bytes(),
+                    len: format.down_bytes(crate::expert_slabs::SlabGeometry::fn_v1()),
                 };
-                cursor += format.down_bytes();
+                cursor += format.down_bytes(crate::expert_slabs::SlabGeometry::fn_v1());
                 ExpertSlab {
                     format,
                     gate_up,

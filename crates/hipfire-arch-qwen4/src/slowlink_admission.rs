@@ -3765,7 +3765,7 @@ mod tests {
         let mq4_slot = crate::expert_slabs::ExpertFormat::Mq4Xts;
         assert_eq!(
             ((gate_up / 512) as usize, (down / 512) as usize),
-            (mq4_slot.gate_up_bytes(), mq4_slot.down_bytes())
+            (mq4_slot.gate_up_bytes(crate::expert_slabs::SlabGeometry::fn_v1()), mq4_slot.down_bytes(crate::expert_slabs::SlabGeometry::fn_v1()))
         );
         let pages = PanelPageLayout::new(512, gate_up, down).unwrap();
         assert_eq!(pages.experts_per_page, 32);

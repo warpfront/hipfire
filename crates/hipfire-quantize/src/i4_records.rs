@@ -1478,8 +1478,15 @@ mod tests {
         // 2.125 bits per weight over gate_up + down.
         assert_eq!(1_305_600 * 8 * 8, (1280 * 2560 + 2560 * 640) * 17);
         assert_eq!(ExpertFormat::E8pI4.pair(), (135, 136));
-        assert_eq!(ExpertFormat::E8pI4.gate_up_bytes(), 870_400);
-        assert_eq!(ExpertFormat::E8pI4.down_bytes(), 435_200);
+        assert_eq!(
+            ExpertFormat::E8pI4
+                .gate_up_bytes(hipfire_arch_qwen4::expert_slabs::SlabGeometry::fn_v1()),
+            870_400
+        );
+        assert_eq!(
+            ExpertFormat::E8pI4.down_bytes(hipfire_arch_qwen4::expert_slabs::SlabGeometry::fn_v1()),
+            435_200
+        );
     }
 
     #[test]

@@ -47,7 +47,10 @@ pub fn codec_slot_bytes(codec: u8) -> Option<(usize, usize)> {
         CODEC_E8P => ExpertFormat::E8pI4,
         _ => return None,
     };
-    Some((format.gate_up_bytes(), format.down_bytes()))
+    Some((
+        format.gate_up_bytes(crate::expert_slabs::SlabGeometry::fn_v1()),
+        format.down_bytes(crate::expert_slabs::SlabGeometry::fn_v1()),
+    ))
 }
 
 /// One expert inside its layer's arena. Offsets are relative to the arena base.
@@ -422,9 +425,9 @@ mod tests {
                 let entry = ArenaExpert {
                     format,
                     gate_up_offset: cursor,
-                    down_offset: cursor + format.gate_up_bytes(),
+                    down_offset: cursor + format.gate_up_bytes(crate::expert_slabs::SlabGeometry::fn_v1()),
                 };
-                cursor += format.slab_bytes();
+                cursor += format.slab_bytes(crate::expert_slabs::SlabGeometry::fn_v1());
                 entry
             })
             .collect();
@@ -613,12 +616,12 @@ mod tests {
     fn w3_read_model_overreads_the_scale_plane_of_a_k640_down_by_two_bytes() {
         // Down [2560, 640]: 5 epochs, trips (5-1)/2 = 2, scale run 10 B per row,
         // the final scale dword at byte 8 of the last row.
-        let size = ExpertFormat::Mq3I4.down_bytes();
+        let size = ExpertFormat::Mq3I4.down_bytes(crate::expert_slabs::SlabGeometry::fn_v1());
         assert_eq!(size, 640_000);
         assert_eq!(w3_max_read_end(2560, 640), size + 2);
         // Gate/up K2560 (20 epochs, 40 B scale rows): its last scale dword
         // (bytes 36..40) stays inside the tensor.
-        assert!(w3_max_read_end(1280, 2560) <= ExpertFormat::Mq3I4.gate_up_bytes() + 1);
+        assert!(w3_max_read_end(1280, 2560) <= ExpertFormat::Mq3I4.gate_up_bytes(crate::expert_slabs::SlabGeometry::fn_v1()) + 1);
     }
 
     #[test]
@@ -661,12 +664,12 @@ mod tests {
     fn e8p_extents_are_the_planar_tensor_and_need_no_extra_pad() {
         let e8p = ExpertFormat::E8pI4;
         for (m, k, bytes) in [
-            (1280usize, 2560usize, e8p.gate_up_bytes()),
-            (2560, 640, e8p.down_bytes()),
+            (1280usize, 2560usize, e8p.gate_up_bytes(crate::expert_slabs::SlabGeometry::fn_v1())),
+            (2560, 640, e8p.down_bytes(crate::expert_slabs::SlabGeometry::fn_v1())),
         ] {
             assert_eq!(bytes, m * k / 8 * 2 + m * (k / 128) * 2);
         }
-        assert_eq!((e8p.gate_up_bytes(), e8p.down_bytes()), (870_400, 435_200));
+        assert_eq!((e8p.gate_up_bytes(crate::expert_slabs::SlabGeometry::fn_v1()), e8p.down_bytes(crate::expert_slabs::SlabGeometry::fn_v1())), (870_400, 435_200));
         assert!(ARENA_TAIL_PAD_BYTES >= 256);
     }
 

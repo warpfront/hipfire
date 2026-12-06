@@ -452,7 +452,7 @@ fn expect_entry(
 }
 
 fn check_shape(entry: ExpertEntryId, info: &HfqTensorInfo) -> Result<(), ExpertSlabTableError> {
-    let expected = entry.proj.shape();
+    let expected = entry.proj.shape(crate::expert_slabs::SlabGeometry::fn_v1());
     if info.shape.as_slice() != expected {
         return Err(ExpertSlabTableError::Shape {
             entry,
@@ -472,7 +472,12 @@ fn format_sizes() -> [[usize; 2]; 4] {
         ExpertFormat::Mq4Xts,
         ExpertFormat::E8pI4,
     ]
-    .map(|f| [f.gate_up_bytes(), f.down_bytes()])
+    .map(|f| {
+        [
+            f.gate_up_bytes(crate::expert_slabs::SlabGeometry::fn_v1()),
+            f.down_bytes(crate::expert_slabs::SlabGeometry::fn_v1()),
+        ]
+    })
 }
 
 fn format_slot(format: ExpertFormat) -> usize {
@@ -793,7 +798,9 @@ pub fn validate_expert_slab_scales<'a>(
                     span,
                 });
             };
-            let [m, k] = projection.shape().map(|d| d as usize);
+            let [m, k] = projection
+                .shape(crate::expert_slabs::SlabGeometry::fn_v1())
+                .map(|d| d as usize);
             mq_i4::decode_tensor(profile, m, k, bytes).map_err(|source| {
                 ExpertSlabScaleError::Codec {
                     layer,
@@ -822,13 +829,23 @@ pub(crate) fn full_fn_headers(
             let format = formats(layer, expert);
             let (gate_qt, down_qt) = format.pair();
             for (proj, qt, bytes) in [
-                (ExpertProj::GateUp, gate_qt, format.gate_up_bytes()),
-                (ExpertProj::Down, down_qt, format.down_bytes()),
+                (
+                    ExpertProj::GateUp,
+                    gate_qt,
+                    format.gate_up_bytes(crate::expert_slabs::SlabGeometry::fn_v1()),
+                ),
+                (
+                    ExpertProj::Down,
+                    down_qt,
+                    format.down_bytes(crate::expert_slabs::SlabGeometry::fn_v1()),
+                ),
             ] {
                 out.push(HfqTensorInfo {
                     name: crate::expert_slabs::expert_entry_name(layer, expert, proj),
                     quant_type: qt,
-                    shape: proj.shape().to_vec(),
+                    shape: proj
+                        .shape(crate::expert_slabs::SlabGeometry::fn_v1())
+                        .to_vec(),
                     group_size: expected_group(qt),
                     data_offset: cursor,
                     data_size: bytes,
@@ -889,7 +906,8 @@ mod tests {
         let plan = crate::expert_arena::ExpertArenaPlan::from_table(&table).unwrap();
         assert_eq!(
             plan.physical_bytes(),
-            (48 * 16 * ExpertFormat::Mq3I4.slab_bytes()) as u64
+            (48 * 16 * ExpertFormat::Mq3I4.slab_bytes(crate::expert_slabs::SlabGeometry::fn_v1()))
+                as u64
         );
     }
 
@@ -996,10 +1014,19 @@ mod tests {
                 let slab = table.slab(layer, expert).unwrap();
                 assert_eq!(slab.format, format);
                 assert_eq!(slab.gate_up.offset, cursor);
-                assert_eq!(slab.gate_up.len, format.gate_up_bytes());
-                assert_eq!(slab.down.offset, cursor + format.gate_up_bytes());
-                assert_eq!(slab.down.len, format.down_bytes());
-                cursor += format.slab_bytes();
+                assert_eq!(
+                    slab.gate_up.len,
+                    format.gate_up_bytes(crate::expert_slabs::SlabGeometry::fn_v1())
+                );
+                assert_eq!(
+                    slab.down.offset,
+                    cursor + format.gate_up_bytes(crate::expert_slabs::SlabGeometry::fn_v1())
+                );
+                assert_eq!(
+                    slab.down.len,
+                    format.down_bytes(crate::expert_slabs::SlabGeometry::fn_v1())
+                );
+                cursor += format.slab_bytes(crate::expert_slabs::SlabGeometry::fn_v1());
             }
         }
         assert_eq!(table.counts(), expect);
@@ -1523,13 +1550,23 @@ mod tests {
     impl OneExpert {
         fn new(format: ExpertFormat) -> Self {
             let (gp, dp) = mq_i4_profiles(format).unwrap();
-            let [gm, gk] = G.shape().map(|d| d as usize);
-            let [dm, dk] = D.shape().map(|d| d as usize);
+            let [gm, gk] = G
+                .shape(crate::expert_slabs::SlabGeometry::fn_v1())
+                .map(|d| d as usize);
+            let [dm, dk] = D
+                .shape(crate::expert_slabs::SlabGeometry::fn_v1())
+                .map(|d| d as usize);
             let mut arena = good_tensor(gp, gm, gk);
             let gate_len = arena.len();
             arena.extend(good_tensor(dp, dm, dk));
-            assert_eq!(gate_len, format.gate_up_bytes());
-            assert_eq!(arena.len(), format.slab_bytes());
+            assert_eq!(
+                gate_len,
+                format.gate_up_bytes(crate::expert_slabs::SlabGeometry::fn_v1())
+            );
+            assert_eq!(
+                arena.len(),
+                format.slab_bytes(crate::expert_slabs::SlabGeometry::fn_v1())
+            );
             Self {
                 table: table_of(vec![slab_at(format, 0)]),
                 arena,
@@ -1566,11 +1603,11 @@ mod tests {
             format,
             gate_up: ExpertSlabSpan {
                 offset,
-                len: format.gate_up_bytes(),
+                len: format.gate_up_bytes(crate::expert_slabs::SlabGeometry::fn_v1()),
             },
             down: ExpertSlabSpan {
-                offset: offset + format.gate_up_bytes(),
-                len: format.down_bytes(),
+                offset: offset + format.gate_up_bytes(crate::expert_slabs::SlabGeometry::fn_v1()),
+                len: format.down_bytes(crate::expert_slabs::SlabGeometry::fn_v1()),
             },
         }
     }
@@ -1610,8 +1647,12 @@ mod tests {
         let case = OneExpert::new(format);
         assert_eq!(case.validate(&case.arena), Ok(()));
         let (gp, dp) = mq_i4_profiles(format).unwrap();
-        let [gm, gk] = G.shape().map(|d| d as usize);
-        let [dm, dk] = D.shape().map(|d| d as usize);
+        let [gm, gk] = G
+            .shape(crate::expert_slabs::SlabGeometry::fn_v1())
+            .map(|d| d as usize);
+        let [dm, dk] = D
+            .shape(crate::expert_slabs::SlabGeometry::fn_v1())
+            .map(|d| d as usize);
         // Group 11 of each projection holds non-midpoint codes.
         let index = 11;
         for (proj, base, codec, m, k) in [

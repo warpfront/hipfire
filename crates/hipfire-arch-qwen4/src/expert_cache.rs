@@ -1993,14 +1993,14 @@ mod tests {
             .map(|_| {
                 let gate_up = ExpertSlabSpan {
                     offset: cursor,
-                    len: format.gate_up_bytes(),
+                    len: format.gate_up_bytes(crate::expert_slabs::SlabGeometry::fn_v1()),
                 };
-                cursor += format.gate_up_bytes();
+                cursor += format.gate_up_bytes(crate::expert_slabs::SlabGeometry::fn_v1());
                 let down = ExpertSlabSpan {
                     offset: cursor,
-                    len: format.down_bytes(),
+                    len: format.down_bytes(crate::expert_slabs::SlabGeometry::fn_v1()),
                 };
-                cursor += format.down_bytes();
+                cursor += format.down_bytes(crate::expert_slabs::SlabGeometry::fn_v1());
                 ExpertSlab {
                     format,
                     gate_up,

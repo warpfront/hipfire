@@ -4313,9 +4313,9 @@ mod tests {
                 let entry = ArenaExpert {
                     format,
                     gate_up_offset: cursor,
-                    down_offset: cursor + format.gate_up_bytes(),
+                    down_offset: cursor + format.gate_up_bytes(crate::expert_slabs::SlabGeometry::fn_v1()),
                 };
-                cursor += format.slab_bytes();
+                cursor += format.slab_bytes(crate::expert_slabs::SlabGeometry::fn_v1());
                 entry
             })
             .collect();

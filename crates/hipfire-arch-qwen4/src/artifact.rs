@@ -2173,8 +2173,10 @@ pub fn hotset_aggregate_slabs(
     }
 
     let (gate_up_qt, down_qt) = ExpertFormat::Mq4Xts.pair();
-    let gate_up_len = ExpertFormat::Mq4Xts.gate_up_bytes() * experts;
-    let down_len = ExpertFormat::Mq4Xts.down_bytes() * experts;
+    let gate_up_len =
+        ExpertFormat::Mq4Xts.gate_up_bytes(crate::expert_slabs::SlabGeometry::fn_v1()) * experts;
+    let down_len =
+        ExpertFormat::Mq4Xts.down_bytes(crate::expert_slabs::SlabGeometry::fn_v1()) * experts;
     let projection = |layer: usize,
                       suffix: &str,
                       qt: u8,
@@ -2762,9 +2764,7 @@ mod tests {
         let metadata = json!({(expert_slabs::EXPERT_SLABS_METADATA_KEY): {"version": 2}});
         assert!(matches!(
             container_refusal("slab-bad-key", &metadata.to_string(), &[]),
-            Qwen4ArtifactError::ExpertSlabsMetadata(ExpertSlabsError::MissingField(
-                "trunk_layers"
-            ))
+            Qwen4ArtifactError::ExpertSlabsMetadata(ExpertSlabsError::MissingField("trunk_layers"))
         ));
         // An unknown version is refused by version.
         let metadata = json!({(expert_slabs::EXPERT_SLABS_METADATA_KEY): {"version": 9}});
@@ -2980,7 +2980,7 @@ mod tests {
             .unwrap();
         assert_eq!(
             plan.physical_bytes(),
-            (keep.total_kept() * ExpertFormat::Mq3I4.slab_bytes()) as u64,
+            (keep.total_kept() * ExpertFormat::Mq3I4.slab_bytes(crate::expert_slabs::SlabGeometry::fn_v1())) as u64,
         );
         let table = build_expert_slab_table_with_keep(
             &expert_slabs::ExpertSlabsV1::fn_v1(),
@@ -3001,7 +3001,7 @@ mod tests {
                 .unwrap();
             assert_eq!(
                 plan.physical_bytes(),
-                (keep.total_kept() * ExpertFormat::Mq3I4.slab_bytes()) as u64,
+                (keep.total_kept() * ExpertFormat::Mq3I4.slab_bytes(crate::expert_slabs::SlabGeometry::fn_v1())) as u64,
             );
         }
         // An absent (zero-byte) expert carries the MQ4 codec and never names a cold

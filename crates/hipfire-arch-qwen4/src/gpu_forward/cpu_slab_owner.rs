@@ -260,9 +260,9 @@ pub(super) fn plan_entries(
             Ok(SlabSpanEntry {
                 absent,
                 gate_up_offset: entry.gate_up_offset,
-                gate_up_len: format.gate_up_bytes(),
+                gate_up_len: format.gate_up_bytes(crate::expert_slabs::SlabGeometry::fn_v1()),
                 down_offset: entry.down_offset,
-                down_len: format.down_bytes(),
+                down_len: format.down_bytes(crate::expert_slabs::SlabGeometry::fn_v1()),
                 gate_up_dtype,
                 down_dtype,
             })
@@ -284,7 +284,14 @@ pub(super) fn gpu_read_bytes(plan: &crate::expert_arena::ExpertArenaLayer) -> Ve
         .iter()
         .map(|entry| {
             (!entry.is_absent())
-                .then(|| u64::try_from(entry.effective_format().slab_bytes()).ok())
+                .then(|| {
+                    u64::try_from(
+                        entry
+                            .effective_format()
+                            .slab_bytes(crate::expert_slabs::SlabGeometry::fn_v1()),
+                    )
+                    .ok()
+                })
                 .flatten()
         })
         .collect()
@@ -343,7 +350,7 @@ mod tests {
     fn mixed_layer_resolves_per_expert_formats_and_spans() {
         for (format, (gu, dn)) in [(ExpertFormat::E8pI4, E8P), (ExpertFormat::Mq4Xts, MQ4)] {
             assert_eq!(
-                (format.gate_up_bytes(), format.down_bytes()),
+                (format.gate_up_bytes(crate::expert_slabs::SlabGeometry::fn_v1()), format.down_bytes(crate::expert_slabs::SlabGeometry::fn_v1())),
                 (gu, dn),
                 "{format:?}"
             );
@@ -473,9 +480,9 @@ mod tests {
             experts.push(ArenaExpert {
                 format,
                 gate_up_offset: at,
-                down_offset: at + format.gate_up_bytes(),
+                down_offset: at + format.gate_up_bytes(crate::expert_slabs::SlabGeometry::fn_v1()),
             });
-            at += format.slab_bytes();
+            at += format.slab_bytes(crate::expert_slabs::SlabGeometry::fn_v1());
         }
         experts.push(ArenaExpert {
             format: ExpertFormat::Mq4Xts,

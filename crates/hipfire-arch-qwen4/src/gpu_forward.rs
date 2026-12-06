@@ -6610,7 +6610,10 @@ impl Qwen4MoeLayerRuntime {
         let mut down_dtypes = Vec::with_capacity(config.num_experts);
         for (expert, (entry, format)) in plan.experts.iter().zip(&formats).enumerate() {
             let (gate_up_dtype, down_dtype) = dtypes_of(*format)?;
-            let (gate_up_bytes, down_bytes) = (format.gate_up_bytes(), format.down_bytes());
+            let (gate_up_bytes, down_bytes) = (
+                format.gate_up_bytes(crate::expert_slabs::SlabGeometry::fn_v1()),
+                format.down_bytes(crate::expert_slabs::SlabGeometry::fn_v1()),
+            );
             let absent = expert_pruned(config.kept_expert_ids(layer_label, false), expert)
                 && entry.gate_up_offset == entry.down_offset;
             if !absent

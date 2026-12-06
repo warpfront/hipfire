@@ -220,13 +220,24 @@ mod tests {
                 let format = format_at(layer, expert);
                 let (gate_qt, down_qt) = format.pair();
                 for (proj, qt, bytes) in [
-                    (ExpertProj::GateUp, gate_qt, format.gate_up_bytes()),
-                    (ExpertProj::Down, down_qt, format.down_bytes()),
+                    (
+                        ExpertProj::GateUp,
+                        gate_qt,
+                        format
+                            .gate_up_bytes(hipfire_arch_qwen4::expert_slabs::SlabGeometry::fn_v1()),
+                    ),
+                    (
+                        ExpertProj::Down,
+                        down_qt,
+                        format.down_bytes(hipfire_arch_qwen4::expert_slabs::SlabGeometry::fn_v1()),
+                    ),
                 ] {
                     out.push(HfqTensorInfo {
                         name: expert_entry_name(layer, expert, proj),
                         quant_type: qt,
-                        shape: proj.shape().to_vec(),
+                        shape: proj
+                            .shape(hipfire_arch_qwen4::expert_slabs::SlabGeometry::fn_v1())
+                            .to_vec(),
                         group_size: if qt == 44 { 256 } else { 128 },
                         data_offset: cursor,
                         data_size: bytes,

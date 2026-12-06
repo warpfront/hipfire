@@ -364,9 +364,9 @@ impl ExpertFormat {
         }
     }
 
-    /// Payload bytes of one expert's gate_up entry (`[1280, 2560]`).
-    pub fn gate_up_bytes(self) -> usize {
-        let [m, k] = GATE_UP_SHAPE.map(|d| d as usize);
+    /// Payload bytes of one expert's gate_up entry at `geometry`.
+    pub fn gate_up_bytes(self, geometry: SlabGeometry) -> usize {
+        let [m, k] = geometry.gate_up_shape.map(|d| d as usize);
         match self {
             Self::Mq3I4 => mq_i4_bytes(MqI4Profile::MQ3_R256, m, k),
             Self::Mq2I4 => mq_i4_bytes(MqI4Profile::MQ2_R256, m, k),
@@ -376,9 +376,9 @@ impl ExpertFormat {
         }
     }
 
-    /// Payload bytes of one expert's down entry (`[2560, 640]`).
-    pub fn down_bytes(self) -> usize {
-        let [m, k] = DOWN_SHAPE.map(|d| d as usize);
+    /// Payload bytes of one expert's down entry at `geometry`.
+    pub fn down_bytes(self, geometry: SlabGeometry) -> usize {
+        let [m, k] = geometry.down_shape.map(|d| d as usize);
         match self {
             Self::Mq3I4 => mq_i4_bytes(MqI4Profile::MQ3_R128, m, k),
             Self::Mq2I4 => mq_i4_bytes(MqI4Profile::MQ2_R128, m, k),
@@ -388,9 +388,10 @@ impl ExpertFormat {
         }
     }
 
-    /// Payload bytes of one expert slab: gate_up tensor then down tensor.
-    pub fn slab_bytes(self) -> usize {
-        self.gate_up_bytes() + self.down_bytes()
+    /// Payload bytes of one expert slab at `geometry`: gate_up tensor then
+    /// down tensor.
+    pub fn slab_bytes(self, geometry: SlabGeometry) -> usize {
+        self.gate_up_bytes(geometry) + self.down_bytes(geometry)
     }
 
     /// The `(gate_up, down)` dtypes of this format's two tensors (the
@@ -429,11 +430,11 @@ impl ExpertProj {
         }
     }
 
-    /// The frozen rank-2 shape of this projection.
-    pub const fn shape(self) -> [u32; 2] {
+    /// The rank-2 shape of this projection at `geometry`.
+    pub const fn shape(self, geometry: SlabGeometry) -> [u32; 2] {
         match self {
-            Self::GateUp => GATE_UP_SHAPE,
-            Self::Down => DOWN_SHAPE,
+            Self::GateUp => geometry.gate_up_shape,
+            Self::Down => geometry.down_shape,
         }
     }
 }
@@ -755,34 +756,73 @@ mod tests {
 
     #[test]
     fn expert_slab_sizes_match_the_design_and_are_256_aligned() {
-        assert_eq!(ExpertFormat::Mq3I4.gate_up_bytes(), 1_280_000);
-        assert_eq!(ExpertFormat::Mq3I4.down_bytes(), 640_000);
-        assert_eq!(ExpertFormat::Mq3I4.slab_bytes(), 1_920_000);
-        assert_eq!(ExpertFormat::Mq2I4.gate_up_bytes(), 870_400);
-        assert_eq!(ExpertFormat::Mq2I4.down_bytes(), 435_200);
-        assert_eq!(ExpertFormat::Mq2I4.slab_bytes(), 1_305_600);
-        assert_eq!(ExpertFormat::E8pI4.gate_up_bytes(), 870_400);
-        assert_eq!(ExpertFormat::E8pI4.down_bytes(), 435_200);
-        assert_eq!(ExpertFormat::E8pI4.slab_bytes(), 1_305_600);
-        assert_eq!(ExpertFormat::Mq4Xts.gate_up_bytes(), 1_740_800);
-        assert_eq!(ExpertFormat::Mq4Xts.down_bytes(), 870_400);
-        assert_eq!(ExpertFormat::Mq4Xts.slab_bytes(), 2_611_200);
+        assert_eq!(
+            ExpertFormat::Mq3I4.gate_up_bytes(SlabGeometry::fn_v1()),
+            1_280_000
+        );
+        assert_eq!(
+            ExpertFormat::Mq3I4.down_bytes(SlabGeometry::fn_v1()),
+            640_000
+        );
+        assert_eq!(
+            ExpertFormat::Mq3I4.slab_bytes(SlabGeometry::fn_v1()),
+            1_920_000
+        );
+        assert_eq!(
+            ExpertFormat::Mq2I4.gate_up_bytes(SlabGeometry::fn_v1()),
+            870_400
+        );
+        assert_eq!(
+            ExpertFormat::Mq2I4.down_bytes(SlabGeometry::fn_v1()),
+            435_200
+        );
+        assert_eq!(
+            ExpertFormat::Mq2I4.slab_bytes(SlabGeometry::fn_v1()),
+            1_305_600
+        );
+        assert_eq!(
+            ExpertFormat::E8pI4.gate_up_bytes(SlabGeometry::fn_v1()),
+            870_400
+        );
+        assert_eq!(
+            ExpertFormat::E8pI4.down_bytes(SlabGeometry::fn_v1()),
+            435_200
+        );
+        assert_eq!(
+            ExpertFormat::E8pI4.slab_bytes(SlabGeometry::fn_v1()),
+            1_305_600
+        );
+        assert_eq!(
+            ExpertFormat::Mq4Xts.gate_up_bytes(SlabGeometry::fn_v1()),
+            1_740_800
+        );
+        assert_eq!(
+            ExpertFormat::Mq4Xts.down_bytes(SlabGeometry::fn_v1()),
+            870_400
+        );
+        assert_eq!(
+            ExpertFormat::Mq4Xts.slab_bytes(SlabGeometry::fn_v1()),
+            2_611_200
+        );
         for fmt in [
             ExpertFormat::Mq3I4,
             ExpertFormat::Mq2I4,
             ExpertFormat::E8pI4,
             ExpertFormat::Mq4Xts,
         ] {
-            assert_eq!(fmt.slab_bytes() % 256, 0, "{fmt:?}");
-            assert_eq!(fmt.gate_up_bytes() % 256, 0, "{fmt:?}");
-            assert_eq!(fmt.down_bytes() % 256, 0, "{fmt:?}");
+            assert_eq!(fmt.slab_bytes(SlabGeometry::fn_v1()) % 256, 0, "{fmt:?}");
+            assert_eq!(fmt.gate_up_bytes(SlabGeometry::fn_v1()) % 256, 0, "{fmt:?}");
+            assert_eq!(fmt.down_bytes(SlabGeometry::fn_v1()) % 256, 0, "{fmt:?}");
         }
     }
 
     #[test]
     fn projection_shapes_and_suffixes() {
-        assert_eq!(ExpertProj::GateUp.shape(), [1280, 2560]);
-        assert_eq!(ExpertProj::Down.shape(), [2560, 640]);
+        assert_eq!(
+            ExpertProj::GateUp.shape(SlabGeometry::fn_v1()),
+            [1280, 2560]
+        );
+        assert_eq!(ExpertProj::Down.shape(SlabGeometry::fn_v1()), [2560, 640]);
         assert_eq!(GATE_UP_SHAPE, [1280, 2560]);
         assert_eq!(DOWN_SHAPE, [2560, 640]);
         assert_eq!(ExpertProj::GateUp.suffix(), "gate_up_proj");

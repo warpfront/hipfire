@@ -3308,7 +3308,10 @@ mod tests {
                 .unwrap(),
             435_200
         );
-        assert_eq!(ExpertFormat::E8pI4.slab_bytes(), 1_305_600);
+        assert_eq!(
+            ExpertFormat::E8pI4.slab_bytes(hipfire_arch_qwen4::expert_slabs::SlabGeometry::fn_v1()),
+            1_305_600
+        );
         for f in [
             ExpertFormat::Mq3I4,
             ExpertFormat::Mq2I4,
@@ -3318,7 +3321,7 @@ mod tests {
             assert_eq!(
                 g.entry_bytes(f, ExpertProj::GateUp).unwrap()
                     + g.entry_bytes(f, ExpertProj::Down).unwrap(),
-                f.slab_bytes()
+                f.slab_bytes(hipfire_arch_qwen4::expert_slabs::SlabGeometry::fn_v1())
             );
         }
     }
