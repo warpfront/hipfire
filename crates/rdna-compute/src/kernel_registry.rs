@@ -1392,6 +1392,19 @@ pub fn entries(arch: &str, extra_flags: &str) -> Result<Vec<KernelEntry>, Regist
             kernels::GREEDY_ACCEPT_SRC,
             ["greedy_accept_from_argmax_i32"]
         );
+        // Qwen4 QSA split-K decode: F32 K/V on exact gfx1151 (KLD-gated; tensor_ops.rs qsa_decode_splitk_launch)
+        // and fp8 K/V, eight query heads per KV head, on exact gfx1201 (tensor_ops.rs qsa_decode_splitk_fp8_launch_run).
+        // Both arches inventory it, so the module compiles before ready, not in the first decode step.
+        add!(
+            "qsa_decode_splitk",
+            kernels::QSA_DECODE_SPLITK_SRC,
+            [
+                "qsa_decode_splitk_partial_f32",
+                "qsa_decode_splitk_partial_fp8",
+                "qsa_decode_splitk_combine_f32",
+                "qsa_decode_splitk_combine_lds_f32"
+            ]
+        );
     }
     if matches!(arch, "gfx1100" | "gfx1151") {
         add!(
@@ -2517,18 +2530,6 @@ pub fn entries(arch: &str, extra_flags: &str) -> Result<Vec<KernelEntry>, Regist
             [
                 "qsa_pooled_f32_to_bf16_mirror",
                 "qsa_pooled_f32_low_nonzero_count"
-            ]
-        );
-        // Qwen4 QSA split-K decode: F32 K/V on exact gfx1151 (KLD-gated; tensor_ops.rs qsa_decode_splitk_launch)
-        // and fp8 K/V, eight query heads per KV head, on exact gfx1201 (tensor_ops.rs qsa_decode_splitk_fp8_launch_run).
-        add!(
-            "qsa_decode_splitk",
-            kernels::QSA_DECODE_SPLITK_SRC,
-            [
-                "qsa_decode_splitk_partial_f32",
-                "qsa_decode_splitk_partial_fp8",
-                "qsa_decode_splitk_combine_f32",
-                "qsa_decode_splitk_combine_lds_f32"
             ]
         );
         add!(
@@ -13322,7 +13323,14 @@ mod tests {
         const Q8G_ADDED_MODULES: [&str; 1] = ["qwen4_gemv_q8g"];
         // The K=2048 draft-head top-8 re-score (shares the MQ6G256V2 source family).
         const TOPK8_K2048_ADDED_MODULES: [&str; 1] = ["topk8_rescore_mq6g256v2_k2048"];
-        for module in Q8G_ADDED_MODULES.iter().chain(&TOPK8_K2048_ADDED_MODULES) {
+        // The fp8 split-K QSA decode attention of the 35B-A3B shape (selected at
+        // the first decode step, so it must compile before ready).
+        const QSA_SPLITK_FP8_ADDED_MODULES: [&str; 1] = ["qsa_decode_splitk"];
+        for module in Q8G_ADDED_MODULES
+            .iter()
+            .chain(&TOPK8_K2048_ADDED_MODULES)
+            .chain(&QSA_SPLITK_FP8_ADDED_MODULES)
+        {
             assert!(
                 by_name.contains_key(module),
                 "missing added module {module}"
@@ -13396,7 +13404,8 @@ mod tests {
                 + R9_OWNED_BODY_ADDED_MODULES.len()
                 + BF16_DEC35_ADDED_MODULES.len()
                 + Q8G_ADDED_MODULES.len()
-                + TOPK8_K2048_ADDED_MODULES.len(),
+                + TOPK8_K2048_ADDED_MODULES.len()
+                + QSA_SPLITK_FP8_ADDED_MODULES.len(),
             "unexpected gfx1201 inventory size"
         );
         let default_prefill = by_name
