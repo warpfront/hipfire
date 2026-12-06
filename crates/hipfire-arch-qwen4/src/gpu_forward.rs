@@ -13836,9 +13836,10 @@ impl Qwen4GpuForward {
             {
                 let mut verified = 0usize;
                 let a8_wanted = gpu.qwen4_generic_moe_a8_requested();
-                let a4_set = gpu.flags.qwen4_moe_iu4_layers.unwrap_or_else(|| {
-                    bundle.config.profile.moe_iu4_layers(&gpu.arch)
-                });
+                let a4_set = gpu
+                    .flags
+                    .qwen4_moe_iu4_layers
+                    .unwrap_or_else(|| bundle.config.profile.moe_iu4_layers(&gpu.arch));
                 let a4_global = rdna_compute::gemm::moe_sym_iu4_global();
                 let mut a8_layers = 0usize;
                 let mut a4_layers = 0usize;
@@ -25517,9 +25518,15 @@ mod moe_35b_forward_tests {
         for layer in 0..40 {
             let member = layer <= 4 || layer == 10;
             assert_eq!(generic_layer_a4(None, set, layer), member, "{layer}");
-            assert!(generic_layer_a4(Some(true), LayerSet::EMPTY, layer), "{layer}");
+            assert!(
+                generic_layer_a4(Some(true), LayerSet::EMPTY, layer),
+                "{layer}"
+            );
             assert!(generic_layer_a4(Some(true), set, layer), "{layer}");
-            assert!(!generic_layer_a4(Some(false), LayerSet::ALL, layer), "{layer}");
+            assert!(
+                !generic_layer_a4(Some(false), LayerSet::ALL, layer),
+                "{layer}"
+            );
             assert!(!generic_layer_a4(Some(false), set, layer), "{layer}");
             assert!(!generic_layer_a4(None, LayerSet::EMPTY, layer), "{layer}");
             assert!(generic_layer_a4(None, LayerSet::ALL, layer), "{layer}");
@@ -25538,7 +25545,11 @@ mod moe_35b_forward_tests {
             } else {
                 ExpertNumerics::SymmetricA8Bf16SlotsF32OrderedCombine
             };
-            assert_eq!(numerics(generic_layer_a4(None, set, layer)), want, "{layer}");
+            assert_eq!(
+                numerics(generic_layer_a4(None, set, layer)),
+                want,
+                "{layer}"
+            );
         }
         // The profile declares its set on gfx1201 only, and only for the 35B.
         let profile = crate::config::Qwen4Profile::Moe35bA3b;

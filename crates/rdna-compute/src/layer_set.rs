@@ -22,7 +22,10 @@ impl LayerSet {
         let mut i = 0;
         while i < ranges.len() {
             let (first, last) = ranges[i];
-            assert!(first <= last && last < Self::CAPACITY, "layer range out of bounds");
+            assert!(
+                first <= last && last < Self::CAPACITY,
+                "layer range out of bounds"
+            );
             let mut layer = first;
             while layer <= last {
                 bits |= 1u64 << layer;
@@ -89,7 +92,10 @@ impl LayerSet {
                 }
             };
             if first > last {
-                return Err(format!("reversed range '{}' in layer set '{text}'", item.trim()));
+                return Err(format!(
+                    "reversed range '{}' in layer set '{text}'",
+                    item.trim()
+                ));
             }
             for l in first..=last {
                 bits |= 1u64 << l;
@@ -156,7 +162,9 @@ mod tests {
 
     #[test]
     fn parse_rejects_malformed() {
-        for bad in ["", ",", "1,", "a", "4-2", "64", "0-64", "1--2", "-3", "all,1", "none,1"] {
+        for bad in [
+            "", ",", "1,", "a", "4-2", "64", "0-64", "1--2", "-3", "all,1", "none,1",
+        ] {
             assert!(LayerSet::parse(bad).is_err(), "{bad:?}");
         }
     }
