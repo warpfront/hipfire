@@ -13820,11 +13820,13 @@ mod tests {
             QsaKvFormat::Fp8,
             QsaKvFormat::Q8,
             QsaKvFormat::Fp8Fnuz,
+            QsaKvFormat::Q4,
         ] {
             for arch in ["gfx1100", "gfx1101", "gfx1151", "gfx1201", "gfx942"] {
                 let flags = std::sync::Arc::new(crate::feature_flags::FeatureFlags::for_test(arch));
                 let caps = crate::arch_caps::ArchCaps::new(arch, flags);
-                let expect = format == QsaKvFormat::Q8 && arch == "gfx1100";
+                let expect =
+                    matches!(format, QsaKvFormat::Q8 | QsaKvFormat::Q4) && arch == "gfx1100";
                 assert_eq!(
                     qsa_attention_hg4_lite(&caps, format),
                     expect,
@@ -13905,6 +13907,9 @@ mod tests {
         );
         // gfx1100 takes q8 split-KV (eager) but never the F32 split-K.
         assert_eq!(policy("gfx1100", QsaKvFormat::Q8, 24, 2, 256, true), q8);
+        // q4 shares the q8 split-KV geometry on the same arches.
+        assert_eq!(policy("gfx1100", QsaKvFormat::Q4, 24, 2, 256, true), q8);
+        assert_eq!(policy("gfx1151", QsaKvFormat::Q4, 24, 2, 256, true), q8);
         assert_eq!(
             policy("gfx1100", QsaKvFormat::Q8, 24, 2, 256, false),
             per_head
