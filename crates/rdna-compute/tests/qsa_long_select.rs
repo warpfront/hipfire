@@ -757,11 +757,8 @@ fn routed_select_follows_the_arm_and_keeps_the_bytes() {
                 shape_selected: CAP,
             };
             let admits = qsa_long_select_admits(&gpu, &params, &attention);
-            let want = qualified
-                && matches!(
-                    arm,
-                    None | Some(QsaLongArm::Select) | Some(QsaLongArm::SelectSet)
-                );
+            let want =
+                qualified && matches!(arm, Some(QsaLongArm::Select) | Some(QsaLongArm::SelectSet));
             assert_eq!(
                 admits.is_ok(),
                 want,
@@ -775,11 +772,11 @@ fn routed_select_follows_the_arm_and_keeps_the_bytes() {
                 !routed.pair_attention,
                 "case {i} arm {arm:?}: the pair attention was admitted on placeholder operands"
             );
-            if arm == Some(QsaLongArm::SelectSetPair) {
+            if matches!(arm, None | Some(QsaLongArm::SelectSetPair)) {
                 assert_eq!(
                     matches!(admits, Err(QsaLongDecline::Attend(_))),
                     qualified,
-                    "case {i}: pair arm admission {admits:?}"
+                    "case {i}: pair arm (the default policy) admission {admits:?}"
                 );
             }
             gpu.hip.device_synchronize().expect("sync");

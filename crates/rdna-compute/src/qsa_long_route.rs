@@ -61,11 +61,11 @@ const BUDGET_BLOCKS: usize = 512;
 const COMPRESS: usize = 4;
 const CAPACITY: usize = 2051;
 
-/// The selector arm an unset `developer.qwen4_qsa_long_arm` takes on the qualified shape. `select` is
-/// the exact arm: the incumbent's logits bit for bit. `select-set` is faster but measures an 18K-token
-/// KL against the incumbent of 0.005 (held-out code) to 0.016 (WikiText-2) mean, over the 0.001 gate,
-/// so it stays a lab arm.
-pub const QSA_LONG_DEFAULT_ARM: QsaLongArm = QsaLongArm::Select;
+/// The arm an unset `developer.qwen4_qsa_long_arm` takes on the qualified shape: `select-set-pair`.
+/// It is not the incumbent's arithmetic (the selected sets are the incumbent's, the attention is the
+/// paired-union FP8 FlashAttention), and its added BF16 KL against `select` is negative on the 18K
+/// code and WikiText-2 references. `select` (the exact arm) and `select-set` stay selectable.
+pub const QSA_LONG_DEFAULT_ARM: QsaLongArm = QsaLongArm::SelectSetPair;
 
 /// Why a call keeps the incumbent route.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -381,7 +381,7 @@ mod tests {
 
     #[test]
     fn only_the_pair_arm_reads_the_attention_decline() {
-        for arm in [None, Some(QsaLongArm::Select), Some(QsaLongArm::SelectSet)] {
+        for arm in [Some(QsaLongArm::Select), Some(QsaLongArm::SelectSet)] {
             assert!(
                 admission(|s| {
                     s.arm = arm;
@@ -391,13 +391,15 @@ mod tests {
                 "{arm:?}"
             );
         }
-        assert_eq!(
-            declines(|s| {
-                s.arm = Some(QsaLongArm::SelectSetPair);
-                s.attend_decline = Some("operand extent");
-            }),
-            Some(QsaLongDecline::Attend("operand extent"))
-        );
+        for arm in [None, Some(QsaLongArm::SelectSetPair)] {
+            assert_eq!(
+                declines(|s| {
+                    s.arm = arm;
+                    s.attend_decline = Some("operand extent");
+                }),
+                Some(QsaLongDecline::Attend("operand extent"))
+            );
+        }
     }
 
     #[test]

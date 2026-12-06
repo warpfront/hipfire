@@ -878,7 +878,7 @@ pub struct FeatureFlags {
     pub qwen4_qsa_code_check: bool,
     /// Lab arm of the Qwen4 35B long-prompt QSA route (`developer.qwen4_qsa_long_arm`:
     /// `incumbent`, `select`, `select-set`, `select-set-pair`, `attend`, `both`). `None` (unset) is the
-    /// default policy: the exact selector on the qualified shape, the incumbent route elsewhere.
+    /// default policy: the `select-set-pair` arm on the qualified shape, the incumbent route elsewhere.
     pub qwen4_qsa_long_arm: Option<QsaLongArm>,
     /// `HIPFIRE_FWHT4_GQA_GFX1100`: the gfx1100/gfx1151 fwht4 decode attention
     /// runs the GQA-shared tile (`attention_flash_fwht4_tile_gqa_gfx11`) for

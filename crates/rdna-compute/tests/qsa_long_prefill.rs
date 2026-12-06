@@ -1668,7 +1668,7 @@ fn run_routed(
 
 /// The routed pair arm on one launch against the routed incumbent arm: the same selected SETS (final row and mirror
 /// in the incumbent's bytes, nothing written past the rows), the pair attention within the f64 bounds on the ids it
-/// read, deterministic on a repeat, and the default policy (unset) keeping the incumbent's attention bytes.
+/// read, deterministic on a repeat, and the default policy (unset) equal to the pair arm, with the `select` arm keeping the incumbent's attention bytes.
 /// `cap_selected` / `cap_mirror` are a frozen capture's bytes (real runs).
 #[allow(clippy::too_many_arguments)]
 fn pair_route_case(
@@ -1683,6 +1683,7 @@ fn pair_route_case(
     let sg = SelGpu::new(gpu, s);
     let ag = AttnGpu::new(gpu, layer);
     let inc = run_routed(gpu, &sg, s, &ag, Some(QsaLongArm::Incumbent));
+    let exact = run_routed(gpu, &sg, s, &ag, Some(QsaLongArm::Select));
     let dflt = run_routed(gpu, &sg, s, &ag, None);
     let pair = run_routed(gpu, &sg, s, &ag, Some(QsaLongArm::SelectSetPair));
     let pair2 = run_routed(gpu, &sg, s, &ag, Some(QsaLongArm::SelectSetPair));
@@ -1692,22 +1693,37 @@ fn pair_route_case(
         "{label}: the pair arm did not take the qualified shape"
     );
     assert!(
-        !inc.pair && !dflt.pair,
-        "{label}: incumbent / default took the pair attention"
+        !inc.pair && !exact.pair,
+        "{label}: incumbent / select took the pair attention"
+    );
+    assert!(
+        dflt.pair,
+        "{label}: the default policy did not take the pair attention"
     );
     assert!(
         pair.persisted,
         "{label}: the pair arm did not report the mirror written"
     );
-    // default policy = the exact selector arm: the incumbent's selection and attention bytes
+    // `select` = the exact selector arm: the incumbent's selection and attention bytes
+    assert_eq!(
+        exact.selected[..n],
+        inc.selected[..n],
+        "{label}: select arm selection bytes"
+    );
+    assert_eq!(
+        digest(&f32_bytes(&exact.out)),
+        digest(&f32_bytes(&inc.out)),
+        "{label}: select arm attention bytes"
+    );
+    // default policy = the pair arm
     assert_eq!(
         dflt.selected[..n],
-        inc.selected[..n],
+        pair.selected[..n],
         "{label}: default policy selection bytes"
     );
     assert_eq!(
         digest(&f32_bytes(&dflt.out)),
-        digest(&f32_bytes(&inc.out)),
+        digest(&f32_bytes(&pair.out)),
         "{label}: default policy attention bytes"
     );
     // selection: the incumbent's sets in ascending id, final row + mirror in the incumbent's bytes
