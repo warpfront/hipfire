@@ -1545,8 +1545,24 @@ def conc_self_test():
     def follow_up(a):
         a["reqs"]["multiturn/4/1/0/0"]["ids"][1][0] += 1
         a["reqs"]["multiturn/4/1/0/1"]["ids"][0][0] += 1
+    assert "engine-noslots: drifted k>1 requests over 50%" in dj(follow_up, {**lane_drift, "lane_drift_max_frac": 0.5})["fails"]
     legal = dj(follow_up, {**lane_drift, "lane_drift_max_frac": 0.9})
     assert legal["ok"] and legal["engine"]["engine-noslots"]["lane_drift"]["c1_ne_cn"] == 2, legal
+    # the exemption keys on the same conversation: another conversation's follow-up is still checked
+    def two_prompts(a):
+        for key in list(a["reqs"]):
+            a["reqs"][key.replace("/1/0/", "/1/1/")] = copy.deepcopy(a["reqs"][key])
+        return a
+    def conv1(a):
+        follow_up(a)  # conv 0: turn 0 drifted, its follow-up is exempt
+        a["reqs"]["multiturn/4/1/1/1"]["ids"][0][0] += 1  # conv 1: turn 0 equal to C1, follow-up must fail
+    def shared_two():
+        a = two_prompts(shared())
+        conv1(a)
+        return a
+    two = {**lane_drift, "lane_drift_max_frac": 0.9, "args": ["--num-prompts", "2"]}
+    assert bad_req in judge_conc({"legacy-noslots": two_prompts(spec_arm("legacy")),
+                                  "engine-noslots": shared_two()}, {"k": "1,4", "runs": 1, **two}, True)["fails"]
     def turn0_ok(a):  # turn 0 equal to C1: the follow-up's first id must match
         a["reqs"]["multiturn/4/1/0/1"]["ids"][0][0] += 1
     assert bad_req in dj(turn0_ok, {**lane_drift, "lane_drift_max_frac": 0.9})["fails"]
@@ -2836,7 +2852,9 @@ def judge_conc(arms, c, expect_engine, eos_ids=()):
       max_active_lanes == k at k>1; out tok/s at k>1 >= `exact_floor_tok_s[cell]` x 1.05.
       A drifted k>1 request still starts with C1's first id and ends like C1 (same
       finish_reason; stop: same last id; length: same length), and at most
-      `lane_drift_max_frac` (0.25) of the k>1 requests drift (HIPF-929 S1)
+      `lane_drift_max_frac` (0.25) of the k>1 requests drift (HIPF-929 S1). A follow-up
+      whose earlier turn in the same conversation drifted answers another prompt: the
+      per-request check skips it, the bound counts it (HIPF-931 S1)
     - lane tau (k>1, with `lane_tau`, a stored engine baseline): every request of the
       cell reports tau, and the mean over its runs is >= the baseline mean - 15 %
     - target (k>1): out tok/s >= target - tol, TTFT p50 and p99 <= target + tol
