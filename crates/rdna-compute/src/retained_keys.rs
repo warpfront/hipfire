@@ -401,6 +401,21 @@ impl RetainedKeys {
                 .synthesize_position_bindings(&earlier, earlier_position, position);
         if let Ok(count) = compared {
             key.stats.synthesized_bindings = count;
+            if count > 0 {
+                // Name the kernels whose scalars track the position: the
+                // comparator fails the key on any of them.
+                let launches = gpu.replay.recorded_launches();
+                let mut by_kernel = std::collections::BTreeMap::<&str, usize>::new();
+                for (index, _) in gpu.replay.synthesized_position_bindings() {
+                    if let Some(launch) = launches.get(*index) {
+                        *by_kernel.entry(launch.kernel.as_str()).or_default() += 1;
+                    }
+                }
+                eprintln!(
+                    "[retained-keys] rows={rows} identity={identity:#x} position-derived \
+                     kernargs by kernel: {by_kernel:?}"
+                );
+            }
         }
         eprintln!(
             "[retained-keys] rows={rows} identity={identity:#x} position comparator \
