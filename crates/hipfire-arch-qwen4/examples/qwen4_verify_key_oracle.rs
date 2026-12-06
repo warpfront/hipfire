@@ -63,6 +63,10 @@ fn es<E: std::fmt::Display>(error: E) -> String {
     error.to_string()
 }
 
+/// The census gate is exact only without the HC pair fusion.
+fn census_strict() -> bool {
+    std::env::var("HIPFIRE_QWEN4_HC_FUSE").is_ok_and(|v| v == "0")
+}
 struct Args {
     model: PathBuf,
     prompt_file: Option<PathBuf>,
@@ -97,7 +101,7 @@ fn parse_args() -> Result<Args, String> {
     if args.model.as_os_str().is_empty() {
         return Err("--model is required".into());
     }
-    if !matches!(args.phase.as_str(), "walk" | "fault") {
+    if !matches!(args.phase.as_str(), "walk" | "fault" | "det") {
         return Err(format!("unknown phase {}", args.phase));
     }
     Ok(args)
@@ -268,6 +272,16 @@ fn launch_diff(want: &[String], got: &[String]) -> Vec<String> {
         .into_iter()
         .filter(|(_, (a, b))| a != b)
         .map(|(s, (a, b))| format!("{s} {a}->{b}"))
+        .collect()
+}
+
+/// [`launch_diff`] without the one device-copy substitution a recording
+/// makes by design (`copy_d2d` of the wide hidden becomes the recordable
+/// `copy_f32_buffer` kernel: bitwise the same bytes).
+fn census_diff(want: &[String], got: &[String]) -> Vec<String> {
+    launch_diff(want, got)
+        .into_iter()
+        .filter(|d| d != "copy_f32_buffer 1->2")
         .collect()
 }
 
@@ -451,12 +465,37 @@ fn step_json(eager: &Step, key: &Step, bad: &[String], ring_rows: usize) -> Valu
     })
 }
 
+/// Eager against a determinism twin: the same trajectory twice on the
+/// keys-armed eager route. Any difference is nondeterminism of the eager
+/// route itself (not the key); the walk's per-window digests are only
+/// meaningful where this passes.
+fn det_phase(
+    rig: &mut Rig,
+    scratch: &mut dyn SpecScratch,
+    args: &Args,
+    ring_rows: usize,
+) -> Result<(bool, Value), String> {
+    let first = pass(rig, scratch, &ROWS, args.windows, true)?;
+    let second = pass(rig, scratch, &ROWS, args.windows, true)?;
+    let mut ok = true;
+    let mut windows = Vec::new();
+    for (a, b) in first.iter().zip(&second) {
+        let bad = diff_step(a, b);
+        ok &= bad.is_empty();
+        windows.push(step_json(a, b, &bad, ring_rows));
+    }
+    Ok((ok, json!({"ok": ok, "windows": windows})))
+}
+
 fn walk_phase(
     rig: &mut Rig,
     scratch: &mut dyn SpecScratch,
     args: &Args,
     ring_rows: usize,
 ) -> Result<(bool, Value), String> {
+    // Warm-up pass (see `fault_phase`): reference and key pass start from the
+    // ring remainder an identical eager pass leaves.
+    pass(rig, scratch, &ROWS, args.windows, true)?;
     let eager = pass(rig, scratch, &ROWS, args.windows, true)?;
     let eager_report = rig.replays();
     let keys = pass(rig, scratch, &ROWS, args.windows, false)?;
@@ -486,7 +525,7 @@ fn walk_phase(
                 "record" => {
                     records += 1;
                     record_census_equal &=
-                        launch_diff(&eager[i].out.launches, &keys[i].out.launches).is_empty();
+                        census_diff(&eager[i].out.launches, &keys[i].out.launches).is_empty();
                 }
                 "replay" => {
                     replays += 1;
@@ -502,8 +541,11 @@ fn walk_phase(
             }
             windows.push(step_json(&eager[i], &keys[i], &bad, ring_rows));
         }
+        // The launch census gates only with the HC pair fusion off
+        // (`HIPFIRE_QWEN4_HC_FUSE=0`): fused eager windows launch 80 fewer
+        // (bitwise-neutral) norm kernels than any recording.
         let cell_ok = identical
-            && record_census_equal
+            && (record_census_equal || !census_strict())
             && replays > 0
             && body_hip == 0
             && halves_replayed.0
@@ -552,6 +594,10 @@ fn fault_phase(
 ) -> Result<(bool, Value), String> {
     const R: usize = 3;
     let windows = args.windows.max(8);
+    // Warm-up: a pass leaves the unpoisoned remainder of the capture ring
+    // behind; the reference and the key pass must both start from the
+    // remainder an identical pass leaves.
+    pass(rig, scratch, &[R], windows, true)?;
     let eager = pass(rig, scratch, &[R], windows, true)?;
     rig.prefill()?;
     let mut idx = 0;
@@ -720,6 +766,7 @@ fn run() -> Result<bool, String> {
     });
     let (ok, phase) = match args.phase.as_str() {
         "walk" => walk_phase(&mut rig, &mut *scratch, &args, ring_rows)?,
+        "det" => det_phase(&mut rig, &mut *scratch, &args, ring_rows)?,
         _ => fault_phase(&mut rig, &mut *scratch, &args, ring_rows)?,
     };
     out[args.phase.as_str()] = phase;
