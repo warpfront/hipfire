@@ -557,7 +557,7 @@ Opt-out and fail-closed behavior are as for Qwen3.5 above. Qwen4 on gfx1100 and
 gfx1151 stays on the HIP graph, the MQ4R SKU included (HIPF-254). On exact gfx1151,
 `HIPFIRE_REPLAY_BACKEND=redline` with `HIPFIRE_REPLAY_TRANSPORT=pm4` forces the
 retained PM4 route (HIPF-663); gfx1100 refuses it before it records. Every other
-arch stays on the HIP graph unless the file is the MQ4R SKU.
+arch except gfx1201 stays on the HIP graph, the MQ4R SKU included.
 
 #### LFM registry evidence (not a runtime default)
 

@@ -1534,12 +1534,16 @@ fn run(args: &Args) -> Result<(Value, bool), String> {
     // the environment; `configure_model_default` refuses the default for them
     // and applies them with the same lifecycle.
     let configured = gpu.replay.configure_model_default(!args.forced);
+    // A manual-capture controller is also `Auto` and `Armed`, but it never
+    // records through the production lifecycle the capture phase tests.
     let armed = gpu.replay.state() == ReplayState::Armed
-        && gpu.replay.request() == ReplayBackendRequest::Auto;
+        && gpu.replay.request() == ReplayBackendRequest::Auto
+        && gpu.replay.automatic_lifecycle_enabled();
     let (check, cause) = if args.forced {
         (
             "replay_forced_configured",
-            "set HIPFIRE_REPLAY_BACKEND=redline (Qwen4 also needs HIPFIRE_REPLAY_TRANSPORT=pm4)",
+            "set HIPFIRE_REPLAY_BACKEND=redline without HIPFIRE_REPLAY_MANUAL_CAPTURE \
+             (Qwen4 also needs HIPFIRE_REPLAY_TRANSPORT=pm4)",
         )
     } else {
         (
@@ -1655,6 +1659,20 @@ fn run(args: &Args) -> Result<(Value, bool), String> {
                 break;
             }
             None => {}
+        }
+    }
+    // Only an error break above leaves carried GDN states here.
+    for layer in gdn {
+        let carry = layer
+            .carry
+            .into_iter()
+            .flat_map(|c| [c.tile_entry, c.pending_conv, c.pending_params]);
+        for tensor in [Some(layer.recurrent), layer.ef_residual, Some(layer.conv)]
+            .into_iter()
+            .flatten()
+            .chain(carry)
+        {
+            let _ = gpu.free_tensor(tensor);
         }
     }
     let ok = gate.all_pass();
