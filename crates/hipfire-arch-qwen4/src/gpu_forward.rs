@@ -10917,9 +10917,10 @@ pub type Qwen4QsaTap =
 /// DFlash2 target features of the forwards that run while it is set
 /// ([`Qwen4Bundle`]'s capturing spec entries arm and clear it): the completed
 /// output of each listed trunk layer, averaged over its hyper-connection
-/// streams, into that layer's slot of `rows[row..]` (F32, `layers.len() *
-/// hidden` per row). Captured eagerly between the interpreter's steps, so the
-/// step program and its fusions are the ones the forward runs without it.
+/// streams (or, with `mixed_read`, the next layer's HC mixed read), into that
+/// layer's slot of `rows[row..]` (F32, `layers.len() * hidden` per row).
+/// Captured eagerly between the interpreter's steps, so the step program and
+/// its fusions are the ones the forward runs without it.
 pub(crate) struct Qwen4LayerCapture {
     /// Zero-based trunk layers, ascending; `layer + 1` is never the PLE layer.
     pub(crate) layers: SmallVec<[usize; 8]>,
@@ -10927,6 +10928,10 @@ pub(crate) struct Qwen4LayerCapture {
     pub(crate) rows: GpuTensor,
     /// Request row the running tile starts at (the tile loops set it).
     pub(crate) row: usize,
+    /// Capture `hc_mixed` (the read of layer `layer + 1`, written by the HC
+    /// read step right before the capture point) instead of the stream mean
+    /// ([`crate::config::Qwen4Profile::dflash2_mixed_read`]).
+    pub(crate) mixed_read: bool,
 }
 
 /// The interpreter hook of a [`Qwen4LayerCapture`] forward: right before
@@ -19671,16 +19676,21 @@ impl Qwen4GpuForward {
                             .map(|&(at, slot)| (&steps[at] as *const Step<'_> as *const (), slot))
                             .collect(),
                         fired: 0,
-                        streams: &self.scratch.streams,
+                        // The mixed read is one F32 row per position: a one-stream mean.
+                        streams: if capture.mixed_read {
+                            &self.scratch.hc_mixed
+                        } else {
+                            &self.scratch.streams
+                        },
                         rows: capture.rows.sub_offset(
                             capture.row * capture_layers.len() * config.hidden_size,
                             n * capture_layers.len() * config.hidden_size,
                         ),
                         n,
-                        hc: dims.hc_count,
+                        hc: if capture.mixed_read { 1 } else { dims.hc_count },
                         hidden: config.hidden_size,
                         slots: capture_layers.len(),
-                        bf16: bf16_state,
+                        bf16: bf16_state && !capture.mixed_read,
                     });
                 let mut execute = |gpu: &mut Gpu, steps: &[Step<'_>]| {
                     match (capture_hooks.as_mut(), hess_hooks.as_mut()) {

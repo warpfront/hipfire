@@ -163,6 +163,10 @@ pub struct DflashConfig {
     /// (`dflash_config.target_streams_per_layer`, default 1). A multi-stream
     /// residual target (e.g. Raon's 4 mHC streams) contributes every stream.
     pub target_streams_per_layer: usize,
+    /// Draft block attention hides keys after the query: the artifact sets
+    /// `is_causal: true` (RadixArk's Qwen4-35B-A3B draft). Absent or false
+    /// keeps the bidirectional block every earlier DFlash draft runs.
+    pub causal: bool,
 }
 
 impl DflashConfig {
@@ -321,6 +325,12 @@ impl DflashConfig {
         let target_streams_per_layer = dflash_u64("target_streams_per_layer")
             .filter(|&s| s >= 1)
             .unwrap_or(1);
+        let causal = meta
+            .get("config")
+            .and_then(|c| c.get("is_causal"))
+            .or_else(|| df.get("is_causal"))
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
 
         Some(DflashConfig {
             n_layers,
@@ -343,6 +353,7 @@ impl DflashConfig {
             selector_rank,
             selector_top_k,
             target_streams_per_layer,
+            causal,
         })
     }
 }
@@ -4342,7 +4353,7 @@ fn draft_forward_based_inner(
         // All-sliding DFlash2: every layer sliding with same W.
         let is_swa_layer = windowed && (is_all_sliding_windowed || !is_full_layer);
         if is_swa_layer {
-            // Faithful non-causal SWA: window= swa_w, ctx_span= span
+            // Faithful SWA: window= swa_w, ctx_span= span (causal per the draft)
             gpu.attention_dflash_sliding_f32(
                 &scratch.q,
                 k_cat_l,
@@ -4355,7 +4366,14 @@ fn draft_forward_based_inner(
                 hd,
                 span,
                 swa_w,
+                cfg.causal,
             )?;
+        } else if cfg.causal {
+            // The full-attention family has no causal draft-block mask.
+            return Err(hip_bridge::HipError::new(
+                0,
+                "DFlash draft: a causal draft runs only on the windowed sliding route",
+            ));
         } else {
             use crate::llama::{attention_family, DispatchCtx, FullAttnParams, KernelKey};
             let ctx = DispatchCtx::new(gpu);
@@ -4901,6 +4919,7 @@ mod block_policy_tests {
             selector_rank: Some(256),
             selector_top_k: Some(16),
             target_streams_per_layer: 1,
+            causal: false,
         };
         assert_eq!(cfg.runtime_block_size(DFLASH_BLOCK_UNBATCHED), 16);
         assert_eq!(cfg.runtime_block_size(8), 8);
@@ -4949,6 +4968,17 @@ mod block_policy_tests {
         assert_eq!(cfg.target_streams_per_layer, 1);
         assert_eq!(cfg.feature_width(), cfg.num_extract() * cfg.hidden);
     }
+
+    #[test]
+    fn causal_reads_is_causal_and_defaults_off() {
+        let parse = |meta: serde_json::Value| DflashConfig::from_metadata(&meta).unwrap().causal;
+        assert!(parse(meta_with(json!({"is_causal": true}))));
+        let mut nested = meta_with(json!({}));
+        nested["config"] = json!({"is_causal": true});
+        assert!(parse(nested));
+        assert!(!parse(meta_with(json!({"is_causal": false}))));
+        assert!(!parse(meta_with(json!({}))));
+    }
 }
 
 #[cfg(test)]
@@ -4978,6 +5008,7 @@ mod construction_tests {
             selector_rank: Some(8),
             selector_top_k: Some(2),
             target_streams_per_layer: 1,
+            causal: false,
         }
     }
 

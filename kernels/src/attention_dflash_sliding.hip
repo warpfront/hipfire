@@ -30,6 +30,8 @@
 //   This is bidirectional within-block and window-limited cross to context,
 //   matching upstream DFlash2's non-causal mask. Context positions are
 //   contiguous (KV is never evicted under windowed draft mode).
+//   `causal` != 0 (a draft with `is_causal: true`) also hides every key
+//   after the query: visible iff 0 <= ctx_span + qi - kj < sliding_window.
 //
 // Numerical structure: GQA mapping, dot-product unroll, cooperative
 // V-accumulation, and tiled online-softmax are preserved verbatim from
@@ -54,7 +56,8 @@ extern "C" __global__ void attention_dflash_sliding_f32(
     float scale,
     int tile_size,
     int ctx_span,
-    int sliding_window
+    int sliding_window,
+    int causal
 ) {
     extern __shared__ float sdata[];
     int head = blockIdx.x;
@@ -106,7 +109,8 @@ extern "C" __global__ void attention_dflash_sliding_f32(
         // multiples of 8.
         //
         // Visibility: key kj = tile_start + j is visible iff
-        //   abs(ctx_span + qi - kj) < sliding_window.
+        //   abs(ctx_span + qi - kj) < sliding_window
+        // and, when `causal`, kj is not after the query.
         // Invisible scores are forced to -INFINITY before the max
         // reduction, preserving the exact online-softmax structure for
         // visible scores only.
@@ -114,8 +118,9 @@ extern "C" __global__ void attention_dflash_sliding_f32(
         for (int j = tid; j < tile_len; j += nthreads) {
             int abs_j = tile_start + j;
             int diff = ctx_span + qi - abs_j;
-            if (diff < 0) diff = -diff;
-            bool visible = diff < sliding_window;
+            bool future = diff < 0;
+            if (future) diff = -diff;
+            bool visible = diff < sliding_window && !(causal && future);
             const float* k_ptr = k + abs_j * kv_stride + kv_head * head_dim;
             float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
             float a4 = 0.0f, a5 = 0.0f, a6 = 0.0f, a7 = 0.0f;

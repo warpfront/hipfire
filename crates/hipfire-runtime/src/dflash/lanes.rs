@@ -777,7 +777,14 @@ fn lane_attention(
             hd,
             span,
             swa_w,
+            cfg.causal,
         )?;
+    } else if cfg.causal {
+        // The full-attention family has no causal draft-block mask.
+        return Err(hip_bridge::HipError::new(
+            0,
+            "DFlash draft: a causal draft runs only on the windowed sliding route",
+        ));
     } else {
         use crate::llama::{attention_family, DispatchCtx, FullAttnParams, KernelKey};
         let ctx = DispatchCtx::new(gpu);

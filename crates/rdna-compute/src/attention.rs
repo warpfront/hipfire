@@ -16921,6 +16921,8 @@ impl Gpu {
     ///   visible to query qi iff `abs((ctx_span + qi) - kj) < sliding_window`.
     ///   This retains bidirectional within-block attention and matches
     ///   DFlash2's non-causal window. Context positions are contiguous.
+    ///   `causal` (a draft with `is_causal: true`) also hides every key
+    ///   after the query: `0 <= (ctx_span + qi) - kj < sliding_window`.
     /// - GQA: n_heads must be divisible by n_kv_heads.
     /// - Numerical structure: dot-product unroll, cooperative
     ///   V-accumulation, and tiled online-softmax are preserved verbatim
@@ -16946,6 +16948,7 @@ impl Gpu {
         head_dim: usize,
         ctx_span: usize,
         sliding_window: usize,
+        causal: bool,
     ) -> HipResult<()> {
         self.bind_thread()?;
         // ── Validation: dimensions and window ─────────────────────────
@@ -17022,6 +17025,7 @@ impl Gpu {
         let ts = tile_size as i32;
         let cs = ctx_span as i32;
         let sw = sliding_window as i32;
+        let causal_i = i32::from(causal);
         let mut params: Vec<*mut c_void> = vec![
             &q_ptr as *const _ as *mut c_void,
             &k_ptr as *const _ as *mut c_void,
@@ -17036,6 +17040,7 @@ impl Gpu {
             &ts as *const _ as *mut c_void,
             &cs as *const _ as *mut c_void,
             &sw as *const _ as *mut c_void,
+            &causal_i as *const _ as *mut c_void,
         ];
         self.launch_maybe_blob(
             "attention_dflash_sliding_f32",
@@ -17058,6 +17063,7 @@ impl Gpu {
                 blob.push_i32(ts);
                 blob.push_i32(cs);
                 blob.push_i32(sw);
+                blob.push_i32(causal_i);
                 blob
             },
         )
@@ -17094,6 +17100,7 @@ impl Gpu {
             head_dim,
             ctx_span,
             sliding_window,
+            false,
         )
     }
 

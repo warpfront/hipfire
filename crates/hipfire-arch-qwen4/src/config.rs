@@ -316,6 +316,15 @@ impl Qwen4Profile {
         matches!(self, Self::Moe35bA3b)
     }
 
+    /// The DFlash2 target feature of this checkpoint's drafter. `true`: the
+    /// hyper-connection mixed read of the layer after each target layer (the
+    /// input the attention of layer `L + 1` consumes), the feature RadixArk's
+    /// Qwen4-35B-A3B drafter was trained on. `false`: the target layer's
+    /// output averaged over its streams (incoai's Flash-Next drafter).
+    pub const fn dflash2_mixed_read(&self) -> bool {
+        matches!(self, Self::Moe35bA3b)
+    }
+
     /// Whether this profile declares a measured autoregressive floor for native MTP on
     /// `gpu_arch`: the per-model refinement of the producer-wide
     /// [`crate::MTP_MEASURED_AR_FLOOR`] that `speculation.mtp = auto` consults once the
@@ -4983,5 +4992,18 @@ mod moe_35b_tests {
         assert_eq!(config.trunk_shard, None);
         // expert_keep's masked router kernel is the 512/10 geometry.
         assert!(config.profile.is_packed_production());
+    }
+
+    #[test]
+    fn dflash2_mixed_read_selects_only_moe_35b() {
+        assert!(Qwen4Profile::Moe35bA3b.dflash2_mixed_read());
+        assert!(!Qwen4Profile::FlashNext.dflash2_mixed_read());
+        assert!(!Qwen4Profile::FlashNextArOnly.dflash2_mixed_read());
+        assert!(!Qwen4Profile::FlashNextStockMtp.dflash2_mixed_read());
+        assert!(!Qwen4Profile::Synthetic(Qwen4SyntheticProfile {
+            id: "dev".into(),
+            equation_source: Qwen4EquationSource::PinnedUpstream,
+        })
+        .dflash2_mixed_read());
     }
 }
