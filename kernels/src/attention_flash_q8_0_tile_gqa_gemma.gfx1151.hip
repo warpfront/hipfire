@@ -209,6 +209,11 @@ __device__ __forceinline__ void gg_kernel(
     }
 }
 
+// The one-row module compiles only the two entries below and the lane module
+// (`GG_LANES`) only the lane entries after them: each module defines exactly
+// the entries its registry row declares, and a second `gg_tile<256, 2>`
+// caller in one TU changes the codegen of the one-row d256g2 entry.
+#ifndef GG_LANES
 // Host admits head_dim 256 with n_heads == 2 * n_kv_heads, tile 128.
 extern "C" __launch_bounds__(GG_THREADS, 1)
 __global__ void attention_flash_q8_0_tile_gqa_d256g2_gfx1151(
@@ -230,6 +235,7 @@ __global__ void attention_flash_q8_0_tile_gqa_d512g8_gfx1151(
     (void)n_heads; (void)head_dim; (void)tile_size; (void)effective_seq_len;
     gg_kernel<512, 8>(q, k_cache, v_cache, partials, pos_buf, n_kv_heads, max_seq, scale_attn, window);
 }
+#endif  // !GG_LANES
 
 // Engine lanes (`KvRoute::Lanes`, HIPF-697): batch row `lane` = blockIdx.z
 // decodes its own sequence at `positions[lane]` over the lane-major cache
@@ -240,10 +246,6 @@ __global__ void attention_flash_q8_0_tile_gqa_d512g8_gfx1151(
 // window are neither visited nor written; `attention_flash_q8_0_reduce_skip_lanes`
 // starts at the same first tile. Lanes outside `active_mask` return before
 // any read. Workgroup y serves tiles tile_lo + y, tile_lo + y + gridDim.y, ...
-//
-// Only the lane module (`GG_LANES`) compiles these entries: a
-// second `gg_tile<256, 2>` caller in this TU changes the codegen of the
-// one-row d256g2 entry above, which must stay as it is.
 #ifdef GG_LANES
 template <int HD, int G>
 __device__ __forceinline__ void gg_lanes_kernel(

@@ -3,9 +3,10 @@
 // hipfire — see LICENSE and NOTICE in the project root.
 //
 // Gate for the lane kernels of `KvRoute::Lanes` at the Gemma 4 attention
-// shapes (HIPF-545): sliding (head_dim 256, window 1024) and full (head_dim
-// 512, K=V), 4 lanes of 8192 rows in one lane-major arena, at positions
-// 0, 1023, 1500 and 8191 (window edge and cache end).
+// shapes (HIPF-545): 26B-A4B and 31B sliding (head_dim 256, GQA group 2,
+// window 1024) and full (head_dim 512, GQA group 8, K=V), 4 lanes of 8192
+// rows in one lane-major arena, at positions 0, 1023, 1500 and 8191 (window
+// edge and cache end).
 //   - The masked lane K/V write is byte-equal to the one-row decode write
 //     (`kv_cache_write_q8_0`) into a separate per-request cache.
 //   - The lane attention matches a CPU reference over the dequantized cache.
@@ -16,34 +17,51 @@
 //     HIPF-697) is bit-equal per lane to the one-row Gemma decode
 //     (`attention_flash_q8_0_windowed_gemma`) over that lane's slice, for
 //     1..=9 lanes, masks with holes, tile and window edges, and a capacity
-//     that is not a whole number of tiles. Its partials start as NaN, so a
-//     read of a partial it did not write shows in the output.
+//     that is not a whole number of tiles. Its partials start as a finite
+//     poison record (max 80, sum 1), which outweighs every real tile, so a
+//     read of a partial it did not write changes the output.
 //
 // Exit 0 = all pass, 1 = mismatch. Skips without a GPU.
 
 use rdna_compute::{Gpu, GpuTensor};
 
-const NH: usize = 16;
 const CAP: usize = 8192;
 const POS: [usize; 4] = [0, 1023, 1500, CAP - 1];
 
 struct Shape {
     name: &'static str,
+    nh: usize,
     n_kv: usize,
     hd: usize,
     window: usize,
 }
 
-const SHAPES: [Shape; 2] = [
+const SHAPES: [Shape; 4] = [
     Shape {
-        name: "sliding hd256 w1024",
+        name: "26B sliding hd256 w1024",
+        nh: 16,
         n_kv: 8,
         hd: 256,
         window: 1024,
     },
     Shape {
-        name: "full hd512 K=V",
+        name: "26B full hd512 K=V",
+        nh: 16,
         n_kv: 2,
+        hd: 512,
+        window: 0,
+    },
+    Shape {
+        name: "31B sliding hd256 w1024",
+        nh: 32,
+        n_kv: 16,
+        hd: 256,
+        window: 1024,
+    },
+    Shape {
+        name: "31B full hd512 K=V",
+        nh: 32,
+        n_kv: 4,
         hd: 512,
         window: 0,
     },
@@ -101,9 +119,9 @@ fn reference(s: &Shape, q: &[f32], k: &[u8], v: &[u8], pos: usize) -> Vec<f32> {
         0
     };
     let scale = 1.0 / (s.hd as f32).sqrt();
-    let mut out = vec![0f32; NH * s.hd];
-    for h in 0..NH {
-        let kv_h = h / (NH / s.n_kv);
+    let mut out = vec![0f32; s.nh * s.hd];
+    for h in 0..s.nh {
+        let kv_h = h / (s.nh / s.n_kv);
         let qh = &q[h * s.hd..(h + 1) * s.hd];
         let scores: Vec<f64> = (lo..=pos)
             .map(|t| {
@@ -175,7 +193,7 @@ fn check(gpu: &mut Gpu, s: &Shape, mask: u64) -> bool {
     } else {
         (0..lanes * kv_dim).map(|_| rng.f()).collect()
     };
-    let q: Vec<f32> = (0..lanes * NH * s.hd).map(|_| rng.f() * 4.0).collect();
+    let q: Vec<f32> = (0..lanes * s.nh * s.hd).map(|_| rng.f() * 4.0).collect();
     let canary = -7.25f32;
 
     // Lane path: one arena, one masked write per K/V, one attention launch.
@@ -196,7 +214,7 @@ fn check(gpu: &mut Gpu, s: &Shape, mask: u64) -> bool {
         .expect("lane write");
     }
     gpu.attention_q8_0_kv_independent_masked_windowed(
-        &q_t, &k_arena, &v_arena, &out_t, &pos_t, NH, s.n_kv, s.hd, CAP, CAP, lanes, mask,
+        &q_t, &k_arena, &v_arena, &out_t, &pos_t, s.nh, s.n_kv, s.hd, CAP, CAP, lanes, mask,
         s.window, None,
     )
     .expect("lane attention");
@@ -207,7 +225,7 @@ fn check(gpu: &mut Gpu, s: &Shape, mask: u64) -> bool {
     for (lane, &p) in POS.iter().enumerate() {
         let active = mask >> lane & 1 == 1;
         let region = lane * lane_bytes..(lane + 1) * lane_bytes;
-        let row = lane * NH * s.hd..(lane + 1) * NH * s.hd;
+        let row = lane * s.nh * s.hd..(lane + 1) * s.nh * s.hd;
         if !active {
             let same = k_lanes[region.clone()] == k_hist[region.clone()]
                 && v_lanes[region.clone()] == v_hist[region.clone()]
@@ -283,7 +301,7 @@ fn check_mapped(gpu: &mut Gpu, s: &Shape) -> bool {
     } else {
         (0..rows * kv_dim).map(|_| rng.f()).collect()
     };
-    let q: Vec<f32> = (0..rows * NH * s.hd).map(|_| rng.f() * 4.0).collect();
+    let q: Vec<f32> = (0..rows * s.nh * s.hd).map(|_| rng.f() * 4.0).collect();
     let canary = -7.25f32;
 
     let k_arena = gpu.upload_raw(&k_hist, &[k_hist.len()]).expect("k arena");
@@ -316,7 +334,7 @@ fn check_mapped(gpu: &mut Gpu, s: &Shape) -> bool {
         &v_arena,
         &out_t,
         &pos_t,
-        NH,
+        s.nh,
         s.n_kv,
         s.hd,
         CAP,
@@ -363,7 +381,7 @@ fn check_mapped(gpu: &mut Gpu, s: &Shape) -> bool {
         );
         ok &= write_eq;
         for r in (0..rows).filter(|&r| MAP[r] == lane) {
-            let got = &out[r * NH * s.hd..(r + 1) * NH * s.hd];
+            let got = &out[r * s.nh * s.hd..(r + 1) * s.nh * s.hd];
             if MASK >> r & 1 == 0 {
                 let same = got.iter().all(|&x| x == canary);
                 println!(
@@ -374,7 +392,7 @@ fn check_mapped(gpu: &mut Gpu, s: &Shape) -> bool {
                 ok &= same;
                 continue;
             }
-            let q_row = &q[r * NH * s.hd..(r + 1) * NH * s.hd];
+            let q_row = &q[r * s.nh * s.hd..(r + 1) * s.nh * s.hd];
             let want = reference(s, q_row, &k_one, &v_one, pos[r]);
             let (attn_ok, mad, finite) = attention_check(got, &want);
             println!(
@@ -413,7 +431,7 @@ fn check_split_k(gpu: &mut Gpu, s: &Shape, cap: usize, rows: usize, mask: u64) -
     let row_bytes = s.n_kv * s.hd / 32 * 34;
     let lane_bytes = cap * row_bytes;
     let kv_dim = s.n_kv * s.hd;
-    let q_dim = NH * s.hd;
+    let q_dim = s.nh * s.hd;
     let mut rng = Rng(0x697 ^ s.hd as u32 ^ (cap as u32) << 8 ^ mask as u32);
     let positions: Vec<usize> = (0..rows)
         .map(|i| POS_SPLIT[(i + rows) % POS_SPLIT.len()].min(cap - 1))
@@ -446,11 +464,21 @@ fn check_split_k(gpu: &mut Gpu, s: &Shape, cap: usize, rows: usize, mask: u64) -
         .expect("per-head out");
     let pos: Vec<i32> = positions.iter().map(|&p| p as i32).collect();
     let pos_t = upload_i32(gpu, &pos);
-    let n_part =
-        rdna_compute::attention::attention_flash_q8_0_lanes_gemma_partials_len(NH, s.hd, cap, rows);
-    let part_t = gpu
-        .upload_f32(&vec![f32::NAN; n_part], &[n_part])
-        .expect("partials");
+    let n_part = rdna_compute::attention::attention_flash_q8_0_lanes_gemma_partials_len(
+        s.nh, s.hd, cap, rows,
+    );
+    // Finite poison: each `[max, sum, V...]` record reads as a tile with
+    // max 80 and sum 1, far above every real score here, so a reduce that
+    // reads an unwritten record changes the output (a NaN record has no
+    // positive sum and the reduce would skip it).
+    let poison: Vec<f32> = (0..n_part)
+        .map(|i| match i % (2 + s.hd) {
+            0 => 80.0,
+            1 => 1.0,
+            _ => 1000.0,
+        })
+        .collect();
+    let part_t = gpu.upload_f32(&poison, &[n_part]).expect("partials");
     for (cache, src) in [(&k_arena, &k_src), (&v_arena, &v_src)] {
         gpu.kv_cache_write_q8_0_independent_masked(
             cache, src, &pos_t, s.n_kv, s.hd, rows, cap, mask, None,
@@ -458,7 +486,7 @@ fn check_split_k(gpu: &mut Gpu, s: &Shape, cap: usize, rows: usize, mask: u64) -
         .expect("lane write");
     }
     gpu.attention_flash_q8_0_lanes_gemma(
-        &q_t, &k_arena, &v_arena, &out_t, &pos_t, NH, s.n_kv, s.hd, cap, rows, mask, s.window,
+        &q_t, &k_arena, &v_arena, &out_t, &pos_t, s.nh, s.n_kv, s.hd, cap, rows, mask, s.window,
         &part_t,
     )
     .expect("split-K lane attention");
@@ -468,7 +496,7 @@ fn check_split_k(gpu: &mut Gpu, s: &Shape, cap: usize, rows: usize, mask: u64) -
         &v_arena,
         &per_head_t,
         &pos_t,
-        NH,
+        s.nh,
         s.n_kv,
         s.hd,
         cap,
@@ -510,7 +538,7 @@ fn check_split_k(gpu: &mut Gpu, s: &Shape, cap: usize, rows: usize, mask: u64) -
         let q1 = gpu.upload_f32(&q[row.clone()], &[q_dim]).unwrap();
         let o1 = gpu.zeros(&[q_dim], rdna_compute::DType::F32).unwrap();
         let p1 = upload_i32(gpu, &[p as i32]);
-        let n1 = NH * max_tiles * (2 + s.hd);
+        let n1 = s.nh * max_tiles * (2 + s.hd);
         let part1 = gpu.zeros(&[n1], rdna_compute::DType::F32).unwrap();
         gpu.attention_flash_q8_0_windowed_gemma(
             &q1,
@@ -519,7 +547,7 @@ fn check_split_k(gpu: &mut Gpu, s: &Shape, cap: usize, rows: usize, mask: u64) -
             &o1,
             &p1.buf,
             p + 1,
-            NH,
+            s.nh,
             s.n_kv,
             s.hd,
             cap,
@@ -584,7 +612,7 @@ fn main() {
         ok &= check(&mut gpu, s, 0b1111);
         ok &= check(&mut gpu, s, 0b1011);
         ok &= check_mapped(&mut gpu, s);
-        if !gpu.attention_flash_q8_0_lanes_gemma_admitted(NH, s.n_kv, s.hd, CAP) {
+        if !gpu.attention_flash_q8_0_lanes_gemma_admitted(s.nh, s.n_kv, s.hd, CAP) {
             println!("  SKIP split-K lane pair: not admitted on {}", gpu.arch);
             continue;
         }
