@@ -636,7 +636,7 @@ const GDN_STEP_PAIR_BLOCK: u32 = 288;
 /// gfx1201. Every other geometry (Flash-Next's 48 value heads included), format and arch
 /// keeps the per-head kernels.
 pub(crate) fn gdn_step_pair_applies(
-    arch: &str,
+    is_gfx1201: bool,
     format: GdnStateFormat,
     gated: bool,
     key_heads: usize,
@@ -644,7 +644,7 @@ pub(crate) fn gdn_step_pair_applies(
     key_dim: usize,
     value_dim: usize,
 ) -> bool {
-    arch == "gfx1201"
+    is_gfx1201
         && gated
         && format == GdnStateFormat::Q8
         && key_heads == 16
@@ -781,7 +781,7 @@ fn gated_delta_step_launch(
     let value_dim_grid = blocks(p.value_dim)?;
     let gfx11_128 = gpu.arch_caps.has_gfx11_plus_simt() && p.key_dim == 128 && p.value_dim == 128;
     let pair = gdn_step_pair_applies(
-        &gpu.arch,
+        gpu.arch_caps.is_gfx1201(),
         format,
         gated.is_some(),
         p.key_heads,
@@ -23873,7 +23873,7 @@ mod tests {
     #[test]
     fn gdn_step_pair_applies_only_to_the_35b_fused_q8_step_on_gfx1201() {
         let applies = |arch: &str, format, gated, kh, vh, kd, vd| {
-            gdn_step_pair_applies(arch, format, gated, kh, vh, kd, vd)
+            gdn_step_pair_applies(arch == "gfx1201", format, gated, kh, vh, kd, vd)
         };
         let q8 = GdnStateFormat::Q8;
         assert!(applies("gfx1201", q8, true, 16, 32, 128, 128));
@@ -23939,7 +23939,7 @@ mod tests {
         let (qk, value) = (key_heads * dim, value_heads * dim);
         let slot_bytes = GdnStateFormat::Q8.state_bytes(value_heads, dim, dim);
         assert!(gdn_step_pair_applies(
-            &gpu.arch,
+            gpu.arch_caps.is_gfx1201(),
             GdnStateFormat::Q8,
             true,
             key_heads,
@@ -23950,7 +23950,7 @@ mod tests {
         for geometry in [(16usize, 48usize), (16, 31), (8, 32)] {
             assert!(
                 !gdn_step_pair_applies(
-                    &gpu.arch,
+                    gpu.arch_caps.is_gfx1201(),
                     GdnStateFormat::Q8,
                     true,
                     geometry.0,
