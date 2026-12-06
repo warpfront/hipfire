@@ -410,10 +410,12 @@ pub(crate) fn qwen4_retained_admission(
     admission: SpecializedRouteAdmission,
 ) -> SpecializedRouteAdmission {
     // The GDN conv carries a position kernarg. Exact gfx1151 PM4 decode equals the
-    // recorded-HIP route byte for byte (HIPF-663); other gfx10/gfx11 parts are unvalidated.
+    // recorded-HIP route byte for byte (HIPF-663). gfx1150 and gfx1152, the other
+    // RDNA3.5 APUs, are admitted with it without a hardware run (HIPF-270, maintainer
+    // decision HIPF-963 D4); every other gfx10/gfx11 part is unvalidated.
     let needs = rdna_compute::replay::RetainedTapeNeeds {
         position_kernargs: true,
-        gfx10_11_pm4_unvalidated: !caps.is_gfx1151(),
+        gfx10_11_pm4_unvalidated: !caps.is_rdna35_apu(),
     };
     match (admission, replay.transport_refusal(caps.arch(), needs)) {
         (SpecializedRouteAdmission::Admitted, Some(reason)) => {
@@ -20228,8 +20230,12 @@ mod wide_verify_guard_tests {
             ReplayController::new_manual_pm4(),
         );
         assert!(refused(&aql, "gfx1151") && refused(&aql, "gfx1201"));
-        assert!(refused(&pm4, "gfx1100") && refused(&pm4, "gfx1150"));
-        assert!(!refused(&pm4, "gfx1151") && !refused(&pm4, "gfx1201"));
+        for arch in ["gfx1100", "gfx1101", "gfx1103", "gfx1030"] {
+            assert!(refused(&pm4, arch), "{arch}");
+        }
+        for arch in ["gfx1150", "gfx1151", "gfx1152", "gfx1201"] {
+            assert!(!refused(&pm4, arch), "{arch}");
+        }
         assert_eq!(
             qwen4_retained_admission(&aql, &caps("gfx1151"), Admission::DiagnosticCapture),
             Admission::DiagnosticCapture
