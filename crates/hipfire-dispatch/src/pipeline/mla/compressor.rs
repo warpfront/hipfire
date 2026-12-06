@@ -241,8 +241,9 @@ pub enum KvCompressRoute<'a> {
         debug: Option<CompressorDebug>,
     },
     /// Per-slot APE, then either the aligned pool of every window event (pool,
-    /// RMSNorm, tail RoPE, F32 or F16 store, overlap ring update) or, when the
-    /// window closes no event, the batched ring write.
+    /// RMSNorm, tail RoPE, F32 or F16 store, overlap ring update) and the ring
+    /// write of the rows after the last close, or, when the window closes no
+    /// event, the batched ring write.
     Batched {
         kv: &'a GpuTensor,
         score: &'a GpuTensor,
@@ -497,6 +498,9 @@ fn execute_batched(gpu: &mut Gpu, op: &KvCompressOp<'_>) -> Result<(), DispatchE
     .map_err(|e| hip_err(format_args!("comp ape batched l{l}"), e))?;
     stash_rows(gpu, op, kv, score, proj_dim)?;
     let slot_base = start_pos as usize % ratio;
+    // First row the ring write below stores: all rows, or on the aligned
+    // pool route the rows after the last close (they open the next window).
+    let mut first = 0;
     if slot_base == 0 && events > 0 {
         if let Some(local_row) = local_row {
             // Event 0 pools against the ring's previous window (zeros at 0).
@@ -582,14 +586,18 @@ fn execute_batched(gpu: &mut Gpu, op: &KvCompressOp<'_>) -> Result<(), DispatchE
                     .map_err(|e| hip_err(format_args!("comp state update {what} l{l}"), e))?;
             }
         }
-        return Ok(());
+        first = rows - rows % ratio;
+        if first == rows {
+            return Ok(());
+        }
     }
+    let n = rows - first;
     gpu.compressor_ring_write_batched_f32(
-        kv,
-        score,
+        &kv.sub_offset(first * proj_dim, n * proj_dim),
+        &score.sub_offset(first * proj_dim, n * proj_dim),
         op.kv_state,
         op.score_state,
-        rows as i32,
+        n as i32,
         proj_dim as i32,
         ratio as i32,
         slot_base as i32,
