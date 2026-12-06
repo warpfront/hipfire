@@ -1593,7 +1593,7 @@ def conc_self_test():
         a["phases"]["k2"] = {"foreign_build_s": 30.0}
         return a
     v = judge_conc({"legacy-noslots": with_k2(spec_arm("legacy")), "engine-noslots": busy_k2(shared())}, k2, True)
-    assert v["ok"] and any(u.startswith("engine-noslots: shared gain of multiturn/2 unexercised") and "k2 (30 s)" in u
+    assert v["ok"] and any(u.startswith("engine-noslots: shared gain of multiturn/2 unexercised") and "k2 (30.0 s)" in u
                            for u in v["unexercised"]), v
     assert "multiturn/2" not in v["engine"]["engine-noslots"]["shared_gain"]
     def two_rounds(a):
@@ -1633,7 +1633,7 @@ def conc_self_test():
     assert dj(tok("stateless/4", 31.0))["fails"] == [gain], dj(tok("stateless/4", 31.0))  # 1.033 < 1.05
     assert dj(tok("stateless/4", 31.5))["ok"]  # exactly 1.05
     ratios = dj()["engine"]["engine-noslots"]["shared_gain_ratio"]
-    assert ratios == {"stateless/4": 1.333, "multiturn/4": 1.333}, ratios
+    assert ratios == {"stateless/4": 1.33333, "multiturn/4": 1.33333}, ratios
     assert dj(c={**lane_drift, "lane_drift_min_gain": 0.5})["fails"] == [gain.replace(" 1", " 2")]
     def busy(cell_k, secs, v=31.0):
         def go(a):
@@ -1651,7 +1651,18 @@ def conc_self_test():
     assert v["ok"] and not unex(v) and v["engine"]["engine-noslots"]["shared_gain"]["stateless/4"], v
     assert "stateless/4" not in dj(busy("k4", 30.0))["engine"]["engine-noslots"]["shared_gain"]  # unexercised: no verdict
     assert "stateless/4" not in dj(busy("k1", 30.0, 45.0))["engine"]["engine-noslots"]["shared_gain"]
-    assert "k1 (30 s)" in unex(dj(busy("k1", 30.0)))[0] and "k4 (30 s)" in unex(dj(busy("k4", 30.0)))[0]
+    pre = "engine-noslots: shared gain of stateless/4 unexercised: foreign build or no host record in "
+    assert unex(dj(busy("k1", 30.0))) == [pre + "k1 (30.0 s)"], unex(dj(busy("k1", 30.0)))
+    assert unex(dj(busy("k4", 30.0))) == [pre + "k4 (30.0 s)"], unex(dj(busy("k4", 30.0)))
+    assert unex(dj(busy("k4", 5.4)))[0].endswith("k4 (5.4 s)")
+    def both_bad(a):
+        busy("k1", 30.0)(a)
+        a["phases"]["k4"] = {"foreign_build_s": 30.0}
+    assert unex(dj(both_bad)) == [pre + "k1 (30.0 s), k4 (30.0 s)"], unex(dj(both_bad))
+    def k1_bad_kk_passes(a):  # k=1 busy, k>1 busy above the gain: only k1 is named
+        busy("k1", 30.0, 45.0)(a)
+        a["phases"]["k4"] = {"foreign_build_s": 30.0}
+    assert unex(dj(k1_bad_kk_passes)) == [pre + "k1 (30.0 s)"], unex(dj(k1_bad_kk_passes))
     assert dj(busy("k4", 5.0))["fails"] == [gain]  # 5 s is still quiet (limit is exclusive)
     assert not unex(dj(busy("k1", 5.0, 40.0)))  # the same for a k=1 phase
     assert dj(tok("stateless/4", 31.4))["fails"] == [gain]  # 1.047 < the default gain 1.05
@@ -3272,11 +3283,10 @@ def judge_conc(arms, c, expect_engine, eos_ids=()):
                 if one is None or not one["out_tok_s"] or m["out_tok_s"] is None:
                     r["shared_gain"][cell] = False
                 else:
-                    r["shared_gain_ratio"][cell] = round(m["out_tok_s"] / one["out_tok_s"], 3)
+                    r["shared_gain_ratio"][cell] = round(m["out_tok_s"] / one["out_tok_s"], 5)
                     phases = a.get("phases") or {}
                     busy_s = {x: (phases.get(f"k{x}") or {}).get("foreign_build_s") for x in ("1", kk)}
                     limit, gain = c.get("lane_drift_busy_s", 5), 1 + c.get("lane_drift_min_gain", 0.05)
-                    ratio = r["shared_gain_ratio"][cell]
                     raw = m["out_tok_s"] / one["out_tok_s"]  # the gate reads the unrounded ratio (HIPF-970 N3)
                     # A foreign build only lowers a phase's tok/s. A busy k>1 phase that still beats
                     # the gain passes; one below it proves nothing. A busy or unrecorded k=1 phase
@@ -3285,7 +3295,7 @@ def judge_conc(arms, c, expect_engine, eos_ids=()):
                     k1_bad = busy_s["1"] is None or busy_s["1"] > limit
                     kk_bad = busy_s[kk] is None or busy_s[kk] > limit
                     if k1_bad or (kk_bad and raw < gain):
-                        why = [f"k{x}" + (" (no record)" if busy_s[x] is None else f" ({busy_s[x]:.0f} s)")
+                        why = [f"k{x}" + (" (no record)" if busy_s[x] is None else f" ({busy_s[x]:.1f} s)")
                                for x, bad in (("1", k1_bad), (kk, kk_bad and raw < gain)) if bad]
                         unexercised.append(f"{tag}: shared gain of {cell} unexercised: foreign build or no host "
                                            f"record in {', '.join(why)}")
