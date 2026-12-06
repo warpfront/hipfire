@@ -53,3 +53,7 @@ required-features = ["lab"]
 name = "verify_drafter_gemma4"
 required-features = ["lab"]
 
+# Lane forward step time vs the one-row decode (HIPF-545).
+[[example]]
+name = "bench_lane_rows_gemma4"
+required-features = ["lab"]
