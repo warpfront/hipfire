@@ -12549,7 +12549,7 @@ fn qsa_decode_splitkv_q8_launch_run(
     }
     merge.pad_to(16);
     gpu.launch_blob_recorded(
-        QSA_DECODE_SPLITKV_Q8_PARTIAL,
+        qsa_decode_splitkv_partial_name(p.format),
         [kv_grid, split_grid, row_grid],
         [QSA_DECODE_SPLITKV_Q8_PARTIAL_THREADS, 1, 1],
         QSA_DECODE_SPLITKV_Q8_LDS_BYTES as u32,

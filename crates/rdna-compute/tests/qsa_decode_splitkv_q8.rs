@@ -284,29 +284,71 @@ struct Dev {
 
 /// Q8 K/V of `full_cap` rows (`kv_row_bytes` = 544 per token and tensor).
 fn make_dev_q8(gpu: &mut Gpu, full_cap: usize, seed: u64) -> Dev {
-    let row_bytes = QsaKvFormat::Q8.kv_row_bytes(NKV, HD);
-    assert_eq!(row_bytes, NKV * (HD / 32) * 34);
-    assert_eq!(row_bytes, 544);
+    make_dev(gpu, QsaKvFormat::Q8, full_cap, seed)
+}
+
+fn make_dev(gpu: &mut Gpu, format: QsaKvFormat, full_cap: usize, seed: u64) -> Dev {
+    let row_bytes = format.kv_row_bytes(NKV, HD);
+    match format {
+        QsaKvFormat::Q8 => assert_eq!(row_bytes, NKV * (HD / 32) * 34),
+        QsaKvFormat::Q4 => assert_eq!(row_bytes, NKV * (HD / 32) * 18),
+        other => panic!("no test encoder for {other:?}"),
+    }
+    assert_eq!(row_bytes, if format == QsaKvFormat::Q8 { 544 } else { 288 });
     let mut rng = Rng(seed);
     let mut tensors = Vec::with_capacity(2);
     for _ in 0..2 {
         let mut bytes = Vec::with_capacity(full_cap * row_bytes);
         for _ in 0..full_cap {
-            q8_row(&mut rng, &mut bytes);
+            match format {
+                QsaKvFormat::Q8 => q8_row(&mut rng, &mut bytes),
+                QsaKvFormat::Q4 => q4_row(&mut rng, &mut bytes),
+                other => panic!("no test encoder for {other:?}"),
+            }
         }
         assert_eq!(bytes.len(), full_cap * row_bytes);
         tensors.push(
             gpu.upload_raw(&bytes, &[bytes.len()])
-                .expect("upload q8 kv"),
+                .expect("upload quantized kv"),
         );
     }
     let values = tensors.pop().unwrap();
     let keys = tensors.pop().unwrap();
     Dev {
-        format: QsaKvFormat::Q8,
+        format,
         full_cap,
         keys,
         values,
+    }
+}
+
+/// One Q4 token row of K or of V, the `qsa_kv_store<Q4>` layout: per KV head
+/// eight 18-byte groups (little-endian f16 scale, then 16 bytes packing 32
+/// signed 4-bit codes two per byte, even element = low nibble),
+/// `scale = amax / 7`, `code = clamp(round(x / scale), -7, 7)`. The same
+/// magnitude spread as [`q8_row`] so the scales vary and one group in 64 is
+/// all zero.
+fn q4_row(rng: &mut Rng, out: &mut Vec<u8>) {
+    for _ in 0..NKV * (HD / 32) {
+        let amp = if rng.below(64) == 0 {
+            0.0
+        } else {
+            0.8 + rng.value(0.7)
+        };
+        let x: Vec<f32> = (0..32).map(|_| rng.value(amp)).collect();
+        let amax = x.iter().fold(0.0f32, |m, v| m.max(v.abs()));
+        let d = amax / 7.0;
+        out.extend_from_slice(&f32_to_f16_bits(d).to_le_bytes());
+        for i in 0..16 {
+            let code = |v: f32| -> u8 {
+                if d == 0.0 {
+                    0
+                } else {
+                    ((v / d).round().clamp(-7.0, 7.0) as i8 as u8) & 0x0F
+                }
+            };
+            out.push(code(x[2 * i]) | (code(x[2 * i + 1]) << 4));
+        }
     }
 }
 
@@ -751,6 +793,18 @@ fn qsa_splitk_q8_rows1_matches_exact() {
     rows1_sweep(&mut gpu, &dev, "q8 rows1 matches exact (8K cache)");
 }
 
+/// The Q4 twin of [`qsa_splitk_q8_rows1_matches_exact`]: the split-KV Q4
+/// partial kernel against the exact per-head reference over the same Q4
+/// cache bytes.
+#[test]
+#[ignore = "needs a HIP device"]
+fn qsa_splitk_q4_rows1_matches_exact() {
+    let mut gpu = Gpu::init().expect("gpu init");
+    println!("arch={} default splits={}", gpu.arch, QSA_DECODE_SPLITK_SPLITS);
+    let dev = make_dev(&mut gpu, QsaKvFormat::Q4, FULL_CAP, 0x5a5a_0004);
+    rows1_sweep(&mut gpu, &dev, "q4 rows1 matches exact (8K cache)");
+}
+
 // ---------------------------------------------------------------------------
 // Batched configurations
 // ---------------------------------------------------------------------------
@@ -1083,7 +1137,7 @@ fn strict_dispatch(
         "{label}: reference scope"
     );
     let expected = if reference == Qwen4VerifyReference::Eager && gpu.arch == "gfx1151" {
-        QsaDecodeAttentionPolicy::SplitKvQ8 {
+        QsaDecodeAttentionPolicy::SplitKv {
             splits: QSA_DECODE_SPLITK_SPLITS,
         }
     } else {
@@ -1102,7 +1156,7 @@ fn strict_dispatch(
     );
     indexed_attention_attention_batch(gpu, &p)
         .unwrap_or_else(|e| panic!("{label}: production candidate refused: {e:?}"));
-    let expected_terminal = if matches!(expected, QsaDecodeAttentionPolicy::SplitKvQ8 { .. }) {
+    let expected_terminal = if matches!(expected, QsaDecodeAttentionPolicy::SplitKv { .. }) {
         "qsa_decode_splitkv_merge_f32"
     } else {
         let bound = cfg.budget * cfg.compress + cfg.compress - 1;
