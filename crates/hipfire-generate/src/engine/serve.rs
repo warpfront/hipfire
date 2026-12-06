@@ -2033,8 +2033,9 @@ impl Batch for Ctx<'_> {
         (cold && fits).then_some(rows)
     }
 
-    /// Records give their lanes up until every prompt has one; the prompts'
-    /// runs start cold, their prompts done.
+    /// Records give their lanes up until every prompt has one (none when the
+    /// free lanes and the records cannot hold them all: the refusal then keeps
+    /// every record); the prompts' runs start cold, their prompts done.
     fn prefill_joint(
         &mut self,
         idxs: &[usize],
@@ -2044,6 +2045,9 @@ impl Batch for Ctx<'_> {
             .mesh_family()
             .and_then(|family| family.mesh_lanes())
             .ok_or("the load staged no engine lanes")?;
+        if lanes.free_lanes() + self.runner.records.len() < idxs.len() {
+            return Ok(None);
+        }
         while lanes.free_lanes() < idxs.len() && !self.runner.records.is_empty() {
             lanes.free_lane(self.runner.records.remove(0).tag);
         }
