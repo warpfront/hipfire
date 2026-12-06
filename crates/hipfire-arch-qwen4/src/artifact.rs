@@ -2757,13 +2757,20 @@ mod tests {
 
     #[test]
     fn slab_container_malformed_metadata_is_a_typed_refusal() {
+        // Version 2 is a known geometry now; an object that declares it
+        // without the geometry fields is still a typed refusal.
         let metadata = json!({(expert_slabs::EXPERT_SLABS_METADATA_KEY): {"version": 2}});
         assert!(matches!(
             container_refusal("slab-bad-key", &metadata.to_string(), &[]),
-            Qwen4ArtifactError::ExpertSlabsMetadata(ExpertSlabsError::Mismatch {
-                field: "version",
-                ..
-            })
+            Qwen4ArtifactError::ExpertSlabsMetadata(ExpertSlabsError::MissingField(
+                "trunk_layers"
+            ))
+        ));
+        // An unknown version is refused by version.
+        let metadata = json!({(expert_slabs::EXPERT_SLABS_METADATA_KEY): {"version": 9}});
+        assert!(matches!(
+            container_refusal("slab-bad-key", &metadata.to_string(), &[]),
+            Qwen4ArtifactError::ExpertSlabsMetadata(ExpertSlabsError::UnsupportedVersion(9))
         ));
     }
 
