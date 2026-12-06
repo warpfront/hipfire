@@ -4116,6 +4116,12 @@ pub fn entries(arch: &str, extra_flags: &str) -> Result<Vec<KernelEntry>, Regist
             kernels::QWEN4_HC_DOWN_FUSED_M256_SRC,
             ["qwen4_hc_down_fused_m256_b64_k32"]
         );
+        // Its whole-M 512-thread workgroup entry, taken from `HC_DOWN_FUSED_35B_WIDE_MIN_ROWS` rows.
+        add!(
+            "qwen4_hc_down_fused_m256_wide",
+            kernels::QWEN4_HC_DOWN_FUSED_M256_WIDE_SRC,
+            ["qwen4_hc_down_fused_m256_b128_k32"]
+        );
         add!(
             "hyper_read_up_wmma_gfx1201",
             crate::tensor_ops::HYPER_READ_UP_WMMA_GFX1201_SRC,
@@ -12556,10 +12562,14 @@ mod tests {
         }
         // The Qwen4-35B-A3B shapes of the HC prefill kernels: the same sources as the Flash-Next
         // modules built with their shape constants defined ahead of them, one new symbol each.
-        const HC_35B_SHAPE_ADDED_MODULES: [(&str, &str); 5] = [
+        const HC_35B_SHAPE_ADDED_MODULES: [(&str, &str); 6] = [
             (
                 "qwen4_hc_down_fused_m256",
                 "qwen4_hc_down_fused_m256_b64_k32",
+            ),
+            (
+                "qwen4_hc_down_fused_m256_wide",
+                "qwen4_hc_down_fused_m256_b128_k32",
             ),
             (
                 "hyper_read_up_wmma_gfx1201_k256",

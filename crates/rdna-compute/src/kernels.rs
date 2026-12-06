@@ -10947,6 +10947,21 @@ pub const QWEN4_HC_DOWN_FUSED_M256_SRC: &str = concat!(
     include_str!("../../../kernels/src/qwen4_hc_down_fused.hip")
 );
 
+/// `QWEN4_HC_DOWN_FUSED_M256_SRC` with the whole low rank in one 512-thread workgroup (HD_MSPLIT_DEF 1,
+/// four 64-row M waves by four 32-row B waves, 128 tokens per workgroup), entry
+/// `qwen4_hc_down_fused_m256_b128_k32`. The same accumulator chain per output as the four-group
+/// entry, so the bytes are identical; it is the faster entry from
+/// `HC_DOWN_FUSED_35B_WIDE_MIN_ROWS` rows. Exact-arch gfx1201.
+pub const QWEN4_HC_DOWN_FUSED_M256_WIDE_SRC: &str = concat!(
+    "#define HD_M_DEF 256\n",
+    "#define HD_K_DEF 8192\n",
+    "#define HD_WP_DEF 4\n",
+    "#define HD_NWN_DEF 4\n",
+    "#define HD_MSPLIT_DEF 1\n",
+    "#define HD_ENTRY qwen4_hc_down_fused_m256_b128_k32\n",
+    include_str!("../../../kernels/src/qwen4_hc_down_fused.hip")
+);
+
 /// `QWEN4_HC_DOWN_FUSED_GFX1151_SRC` built for the 35B HC down (M = 256, K = 8192, four M waves),
 /// entry `qwen4_hc_down_fused_m256_gfx1151`. Exact-arch gfx1151.
 pub const QWEN4_HC_DOWN_FUSED_GFX1151_M256_SRC: &str = concat!(

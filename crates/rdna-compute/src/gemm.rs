@@ -610,6 +610,15 @@ pub const HC_DOWN_FUSED_MIN_ROWS: usize = 1536;
 // selector-receipt: receipts/selectors/hc_down_fused_35b_min_rows.json
 pub const HC_DOWN_FUSED_35B_MIN_ROWS: usize = 512;
 
+/// Smallest PHYSICAL row count at which the Qwen4-35B-A3B fused HC-down launch takes its whole-M
+/// 512-thread entry (`qwen4_hc_down_fused_m256_b128_k32`, 128 tokens per workgroup) instead of the
+/// four M-group 64-thread entry. Same bytes (the accumulator chain per output is the same), the
+/// four-group grid is 128 workgroups at 2048 rows and one more 64-token tile (2049 rows) costs it
+/// ~65 us per call, while the wide entry is flat there: 2048 rows 116 vs 139 us (four-group wins),
+/// 2049 rows 182 vs 136 us, 4096 rows 354 vs 186 us (receipt evidence).
+// selector-receipt: receipts/selectors/hc_down_fused_35b_wide_min_rows.json
+pub const HC_DOWN_FUSED_35B_WIDE_MIN_ROWS: usize = 2049;
+
 /// Smallest route-row count the gfx1151 fused HC-down + activation kernel takes. Measured on
 /// Halo (fused vs the chain's GEMM + activation, us per call, 3 runs agree to 1 %): 512 rows
 /// 209 vs 178, 1024 rows 272 vs 309, 1536 rows 508 vs 557, 2048 rows 527 vs 862; the chain
@@ -639,15 +648,20 @@ impl HcDownFusedGeometry {
     }
 }
 
-/// `(module, source, entry, geometry)` of the fused HC-down kernel for the arch and shape.
-/// gfx1151 runs five (M = 320) or four (M = 256) 64-row M waves over 32 tokens. gfx1201 runs four
-/// 80-row waves over the whole M = 320 and 64 tokens per workgroup; at M = 256 the workgroup is
-/// split along M (`HD_MSPLIT_DEF` of the kernel module, four groups): the whole-M workgroup left
-/// half the CUs idle and ran its X loads one DRAM latency apart, so each group is one 64-row M
-/// wave by two 32-token B waves over the same 64 tokens.
+/// `(module, source, entry, geometry)` of the fused HC-down kernel for the arch, shape and
+/// physical row count. gfx1151 runs five (M = 320) or four (M = 256) 64-row M waves over 32 tokens.
+/// gfx1201 runs four 80-row waves over the whole M = 320 and 64 tokens per workgroup; at M = 256
+/// the workgroup is split along M (`HD_MSPLIT_DEF` of the kernel module, four groups): the
+/// whole-M workgroup left half the CUs idle and ran its X loads one DRAM latency apart, so each
+/// group is one 64-row M wave by two 32-token B waves over the same 64 tokens. From
+/// [`HC_DOWN_FUSED_35B_WIDE_MIN_ROWS`] rows the 35B launch takes the whole-M 512-thread
+/// workgroup of 128 tokens instead (`HD_MSPLIT_DEF` 1, `HD_NWN_DEF` 4): the four-group entry's
+/// per-call time climbs steeply once its grid passes 128 workgroups, the wide entry's does not.
+/// Both entries run every output's accumulator chain in the same order.
 pub(crate) fn hc_down_fused_entry(
     gfx1151: bool,
     m256: bool,
+    rows: usize,
 ) -> (
     &'static str,
     &'static str,
@@ -677,6 +691,12 @@ pub(crate) fn hc_down_fused_entry(
             kernels::QWEN4_HC_DOWN_FUSED_SRC,
             "qwen4_hc_down_fused_b64_k32",
             geometry(64, 256, 1),
+        ),
+        (false, true) if rows >= HC_DOWN_FUSED_35B_WIDE_MIN_ROWS => (
+            "qwen4_hc_down_fused_m256_wide",
+            kernels::QWEN4_HC_DOWN_FUSED_M256_WIDE_SRC,
+            "qwen4_hc_down_fused_m256_b128_k32",
+            geometry(128, 512, 1),
         ),
         (false, true) => (
             "qwen4_hc_down_fused_m256",
@@ -30390,7 +30410,8 @@ impl Gpu {
             (w16 as usize) % 16 == 0 && (xp as usize) % 16 == 0 && (op as usize) % 16 == 0,
             "gemm_bf16_xf16_hc_down_fused: operands must be 16-byte aligned"
         );
-        let (module, src, entry, geometry) = hc_down_fused_entry(self.arch == "gfx1151", m == 256);
+        let (module, src, entry, geometry) =
+            hc_down_fused_entry(self.arch == "gfx1151", m == 256, batch_size);
         self.ensure_kernel(module, src, entry)?;
         let ap = w16;
         let ki = k as i32;
@@ -54885,18 +54906,23 @@ impl Gpu {
 mod tests {
     use super::*;
 
-    /// The fused HC-down launch geometry per arch and shape: Flash-Next and the gfx1151 entries
-    /// keep their whole-M workgroups (grid.y 1); the gfx1201 35B entry splits M into four groups of
-    /// one 64-row wave by two B waves, and the kernel module defines the same split.
+    /// The fused HC-down launch geometry per arch, shape and row count: Flash-Next and the gfx1151
+    /// entries keep their whole-M workgroups (grid.y 1); the gfx1201 35B entry splits M into four
+    /// groups of one 64-row wave by two B waves up to `HC_DOWN_FUSED_35B_WIDE_MIN_ROWS - 1` rows,
+    /// and the kernel module defines the same split; from there on the 35B launch is the whole-M
+    /// 512-thread entry of 128 tokens per workgroup.
     #[test]
     fn hc_down_fused_geometry_matches_the_kernel_modules() {
         let rows = 2048;
-        let (_, _, entry, fn_1201) = hc_down_fused_entry(false, false);
+        let (_, _, entry, fn_1201) = hc_down_fused_entry(false, false, rows);
         assert_eq!(entry, "qwen4_hc_down_fused_b64_k32");
         assert_eq!(fn_1201.grid(rows), [32, 1, 1]);
         assert_eq!(fn_1201.threads, 256);
         assert_eq!(fn_1201.grid(2049), [33, 1, 1]);
-        let (_, src, entry, a35) = hc_down_fused_entry(false, true);
+        // The Flash-Next shape never takes the 35B wide entry, whatever the rows.
+        let (_, _, entry, _) = hc_down_fused_entry(false, false, 4096);
+        assert_eq!(entry, "qwen4_hc_down_fused_b64_k32");
+        let (_, src, entry, a35) = hc_down_fused_entry(false, true, rows);
         assert_eq!(entry, "qwen4_hc_down_fused_m256_b64_k32");
         assert_eq!(a35.grid(rows), [32, 4, 1]);
         assert_eq!(a35.grid(2049), [33, 4, 1]);
@@ -54905,8 +54931,34 @@ mod tests {
         assert!(src.contains("#define HD_MSPLIT_DEF 4\n"));
         assert!(src.contains("#define HD_WP_DEF 4\n") && src.contains("#define HD_M_DEF 256\n"));
         assert!(!kernels::QWEN4_HC_DOWN_FUSED_SRC.contains("#define HD_MSPLIT_DEF 4"));
+        // The four-group entry is taken at every row count below the wide floor, the wide one from it.
+        for rows in [1, 512, 1536, HC_DOWN_FUSED_35B_WIDE_MIN_ROWS - 1] {
+            let (_, _, entry, _) = hc_down_fused_entry(false, true, rows);
+            assert_eq!(entry, "qwen4_hc_down_fused_m256_b64_k32", "rows {rows}");
+        }
+        let wide_floor = HC_DOWN_FUSED_35B_WIDE_MIN_ROWS;
+        assert_eq!(wide_floor, 2049);
+        for rows in [wide_floor, 3072, 4096, 4097, 8192] {
+            let (module, wide_src, entry, wide) = hc_down_fused_entry(false, true, rows);
+            assert_eq!(module, "qwen4_hc_down_fused_m256_wide", "rows {rows}");
+            assert_eq!(entry, "qwen4_hc_down_fused_m256_b128_k32", "rows {rows}");
+            // Whole-M workgroup of four 64-row M waves by four 32-token B waves: 512 threads,
+            // 128 tokens per workgroup, the module's own HD_MSPLIT_DEF 1 / HD_NWN_DEF 4.
+            assert_eq!((wide.tile_rows, wide.threads, wide.m_groups), (128, 512, 1));
+            assert_eq!(wide.grid(rows)[1..], [1, 1]);
+            assert!(wide_src.contains("#define HD_MSPLIT_DEF 1\n"));
+            assert!(wide_src.contains("#define HD_NWN_DEF 4\n"));
+            assert!(wide_src.contains("#define HD_WP_DEF 4\n") && wide_src.contains("#define HD_M_DEF 256\n"));
+        }
+        assert_eq!(hc_down_fused_entry(false, true, 4096).3.grid(4096), [32, 1, 1]);
+        assert_eq!(hc_down_fused_entry(false, true, 4097).3.grid(4097), [33, 1, 1]);
         for (gfx1151, m256) in [(true, false), (true, true)] {
-            let (_, _, _, g) = hc_down_fused_entry(gfx1151, m256);
+            // gfx1151 keeps its whole-M entries at any row count.
+            for rows in [rows, 4096] {
+                let (_, _, _, g) = hc_down_fused_entry(gfx1151, m256, rows);
+                assert_eq!(g.grid(rows)[1..], [1, 1], "gfx1151 m256={m256}");
+            }
+            let (_, _, _, g) = hc_down_fused_entry(gfx1151, m256, rows);
             assert_eq!(g.grid(rows), [64, 1, 1], "gfx1151 m256={m256}");
         }
     }
@@ -56612,7 +56664,15 @@ mod tests {
             .expect("weight upload");
         weight.dtype = DType::BF16;
         let specials = [0x7e00u16, 0xfc00, 0x7c00, 0x0000, 0x8000, 0x0001, 0x83ff];
-        for rows in [min_rows, 4099usize] {
+        // The 35B shape also walks both gfx1201 entries of the launch: the four-group entry up to
+        // 2048 rows, the whole-M 512-thread entry from `HC_DOWN_FUSED_35B_WIDE_MIN_ROWS` (ragged
+        // last tiles at 2049 / 3073 / 4099, whole tiles at 4096, more than one 4096-row chunk at 4608).
+        let rows_list: &[usize] = if m == 256 && gpu.arch.as_str() == "gfx1201" {
+            &[min_rows, 2048, 2049, 3073, 4096, 4099, 4608]
+        } else {
+            &[min_rows, 4099]
+        };
+        for &rows in rows_list {
             let x_bits: Vec<u16> = (0..rows * k)
                 .map(|i| {
                     let row = i / k;

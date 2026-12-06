@@ -1,0 +1,77 @@
+Qwen4-35B-A3B HC down + activation (M 256, K 8192) on R9700 (gfx1201): per-call microbench of the fused kernel
+`kernels/src/qwen4_hc_down_fused.hip` compiled with hipcc at two tile geometries, each cell the min / median of
+9 batches x 40 back-to-back launches (us), two passes in fresh processes, exclusive-card diagnostic run.
+  base = shipped four M groups (HD_MSPLIT 4, HD_WP 4, HD_NWN 2: grid [ceil(rows/64), 4], 64 threads)
+  wide = whole-M workgroup (HD_MSPLIT 1, HD_WP 4, HD_NWN 4: grid [ceil(rows/128), 1], 512 threads)
+`fnv` is the FNV-1a hash of the output bytes of the cell: every row count has the same hash in both geometries.
+=> base wins at 512..2048 rows (2048: 114-116 vs 137-140 us); wide wins from 2049 rows (182 vs 136 us) and
+   from 2304 rows by 30%; at 4096 rows 353 vs 184-188 us. HC_DOWN_FUSED_35B_WIDE_MIN_ROWS = 2049.
+
+[1] base
+HDV M=256 MSPLIT=4 WP=4 NWN=2 NT=64 rows=512 grid=(8,4) us min=75.5 med=76.5  fnv=0539f30bae729baa
+HDV M=256 MSPLIT=4 WP=4 NWN=2 NT=64 rows=1024 grid=(16,4) us min=85.9 med=90.3  fnv=244b17cef92f26d6
+HDV M=256 MSPLIT=4 WP=4 NWN=2 NT=64 rows=1536 grid=(24,4) us min=123.0 med=126.5  fnv=be9f63b3a8179a0c
+HDV M=256 MSPLIT=4 WP=4 NWN=2 NT=64 rows=2048 grid=(32,4) us min=114.1 med=115.7  fnv=d291e13eaaf742b3
+HDV M=256 MSPLIT=4 WP=4 NWN=2 NT=64 rows=2304 grid=(36,4) us min=201.6 med=205.4  fnv=2c2e4a2689ec875e
+HDV M=256 MSPLIT=4 WP=4 NWN=2 NT=64 rows=2560 grid=(40,4) us min=240.3 med=243.8  fnv=b790a01b3f62f752
+HDV M=256 MSPLIT=4 WP=4 NWN=2 NT=64 rows=2816 grid=(44,4) us min=260.6 med=262.5  fnv=81f541c7f2168a65
+HDV M=256 MSPLIT=4 WP=4 NWN=2 NT=64 rows=3072 grid=(48,4) us min=291.6 med=295.6  fnv=6663839adc750cc3
+HDV M=256 MSPLIT=4 WP=4 NWN=2 NT=64 rows=3073 grid=(49,4) us min=300.9 med=322.1  fnv=e36fd3dd24920d42
+HDV M=256 MSPLIT=4 WP=4 NWN=2 NT=64 rows=3328 grid=(52,4) us min=339.2 med=343.8  fnv=2495dfb501ff2ebe
+HDV M=256 MSPLIT=4 WP=4 NWN=2 NT=64 rows=3584 grid=(56,4) us min=350.2 med=352.1  fnv=0af7d512b8498e56
+HDV M=256 MSPLIT=4 WP=4 NWN=2 NT=64 rows=3840 grid=(60,4) us min=378.5 med=380.4  fnv=5e5b5f546557a702
+HDV M=256 MSPLIT=4 WP=4 NWN=2 NT=64 rows=4096 grid=(64,4) us min=344.4 med=353.4  fnv=a12837de36c6cf2d
+HDV M=256 MSPLIT=4 WP=4 NWN=2 NT=64 rows=4097 grid=(65,4) us min=415.0 med=417.9  fnv=2997fddd54df924d
+HDV M=256 MSPLIT=4 WP=4 NWN=2 NT=64 rows=4608 grid=(72,4) us min=438.1 med=440.4  fnv=a784fe7ec194d4e8
+HDV M=256 MSPLIT=4 WP=4 NWN=2 NT=64 rows=2049 grid=(33,4) us min=178.2 med=182.3  fnv=19300f70c008bdce
+[1] wide
+HDV M=256 MSPLIT=1 WP=4 NWN=4 NT=512 rows=512 grid=(4,1) us min=135.5 med=135.9  fnv=0539f30bae729baa
+HDV M=256 MSPLIT=1 WP=4 NWN=4 NT=512 rows=1024 grid=(8,1) us min=138.8 med=139.7  fnv=244b17cef92f26d6
+HDV M=256 MSPLIT=1 WP=4 NWN=4 NT=512 rows=1536 grid=(12,1) us min=137.0 med=137.4  fnv=be9f63b3a8179a0c
+HDV M=256 MSPLIT=1 WP=4 NWN=4 NT=512 rows=2048 grid=(16,1) us min=136.7 med=138.9  fnv=d291e13eaaf742b3
+HDV M=256 MSPLIT=1 WP=4 NWN=4 NT=512 rows=2304 grid=(18,1) us min=140.8 med=141.7  fnv=2c2e4a2689ec875e
+HDV M=256 MSPLIT=1 WP=4 NWN=4 NT=512 rows=2560 grid=(20,1) us min=142.6 med=143.3  fnv=b790a01b3f62f752
+HDV M=256 MSPLIT=1 WP=4 NWN=4 NT=512 rows=2816 grid=(22,1) us min=144.2 med=147.1  fnv=81f541c7f2168a65
+HDV M=256 MSPLIT=1 WP=4 NWN=4 NT=512 rows=3072 grid=(24,1) us min=153.4 med=157.4  fnv=6663839adc750cc3
+HDV M=256 MSPLIT=1 WP=4 NWN=4 NT=512 rows=3073 grid=(25,1) us min=158.2 med=167.7  fnv=e36fd3dd24920d42
+HDV M=256 MSPLIT=1 WP=4 NWN=4 NT=512 rows=3328 grid=(26,1) us min=168.3 med=171.9  fnv=2495dfb501ff2ebe
+HDV M=256 MSPLIT=1 WP=4 NWN=4 NT=512 rows=3584 grid=(28,1) us min=167.7 med=169.1  fnv=0af7d512b8498e56
+HDV M=256 MSPLIT=1 WP=4 NWN=4 NT=512 rows=3840 grid=(30,1) us min=173.7 med=175.8  fnv=5e5b5f546557a702
+HDV M=256 MSPLIT=1 WP=4 NWN=4 NT=512 rows=4096 grid=(32,1) us min=181.6 med=184.4  fnv=a12837de36c6cf2d
+HDV M=256 MSPLIT=1 WP=4 NWN=4 NT=512 rows=4097 grid=(33,1) us min=261.0 med=262.6  fnv=2997fddd54df924d
+HDV M=256 MSPLIT=1 WP=4 NWN=4 NT=512 rows=4608 grid=(36,1) us min=272.9 med=281.9  fnv=a784fe7ec194d4e8
+HDV M=256 MSPLIT=1 WP=4 NWN=4 NT=512 rows=2049 grid=(17,1) us min=134.1 med=135.7  fnv=19300f70c008bdce
+[2] base
+HDV M=256 MSPLIT=4 WP=4 NWN=2 NT=64 rows=512 grid=(8,4) us min=75.4 med=77.3  fnv=0539f30bae729baa
+HDV M=256 MSPLIT=4 WP=4 NWN=2 NT=64 rows=1024 grid=(16,4) us min=86.4 med=91.4  fnv=244b17cef92f26d6
+HDV M=256 MSPLIT=4 WP=4 NWN=2 NT=64 rows=1536 grid=(24,4) us min=126.5 med=128.0  fnv=be9f63b3a8179a0c
+HDV M=256 MSPLIT=4 WP=4 NWN=2 NT=64 rows=2048 grid=(32,4) us min=114.9 med=117.8  fnv=d291e13eaaf742b3
+HDV M=256 MSPLIT=4 WP=4 NWN=2 NT=64 rows=2304 grid=(36,4) us min=204.0 med=205.3  fnv=2c2e4a2689ec875e
+HDV M=256 MSPLIT=4 WP=4 NWN=2 NT=64 rows=2560 grid=(40,4) us min=240.6 med=242.9  fnv=b790a01b3f62f752
+HDV M=256 MSPLIT=4 WP=4 NWN=2 NT=64 rows=2816 grid=(44,4) us min=260.8 med=263.1  fnv=81f541c7f2168a65
+HDV M=256 MSPLIT=4 WP=4 NWN=2 NT=64 rows=3072 grid=(48,4) us min=291.1 med=298.0  fnv=6663839adc750cc3
+HDV M=256 MSPLIT=4 WP=4 NWN=2 NT=64 rows=3073 grid=(49,4) us min=302.0 med=322.7  fnv=e36fd3dd24920d42
+HDV M=256 MSPLIT=4 WP=4 NWN=2 NT=64 rows=3328 grid=(52,4) us min=340.0 med=345.5  fnv=2495dfb501ff2ebe
+HDV M=256 MSPLIT=4 WP=4 NWN=2 NT=64 rows=3584 grid=(56,4) us min=348.3 med=353.6  fnv=0af7d512b8498e56
+HDV M=256 MSPLIT=4 WP=4 NWN=2 NT=64 rows=3840 grid=(60,4) us min=378.3 med=380.6  fnv=5e5b5f546557a702
+HDV M=256 MSPLIT=4 WP=4 NWN=2 NT=64 rows=4096 grid=(64,4) us min=345.7 med=353.8  fnv=a12837de36c6cf2d
+HDV M=256 MSPLIT=4 WP=4 NWN=2 NT=64 rows=4097 grid=(65,4) us min=415.2 med=417.6  fnv=2997fddd54df924d
+HDV M=256 MSPLIT=4 WP=4 NWN=2 NT=64 rows=4608 grid=(72,4) us min=436.1 med=439.9  fnv=a784fe7ec194d4e8
+HDV M=256 MSPLIT=4 WP=4 NWN=2 NT=64 rows=2049 grid=(33,4) us min=181.1 med=183.7  fnv=19300f70c008bdce
+[2] wide
+HDV M=256 MSPLIT=1 WP=4 NWN=4 NT=512 rows=512 grid=(4,1) us min=135.5 med=135.7  fnv=0539f30bae729baa
+HDV M=256 MSPLIT=1 WP=4 NWN=4 NT=512 rows=1024 grid=(8,1) us min=137.5 med=137.8  fnv=244b17cef92f26d6
+HDV M=256 MSPLIT=1 WP=4 NWN=4 NT=512 rows=1536 grid=(12,1) us min=138.3 med=138.8  fnv=be9f63b3a8179a0c
+HDV M=256 MSPLIT=1 WP=4 NWN=4 NT=512 rows=2048 grid=(16,1) us min=139.3 med=140.8  fnv=d291e13eaaf742b3
+HDV M=256 MSPLIT=1 WP=4 NWN=4 NT=512 rows=2304 grid=(18,1) us min=140.1 med=141.8  fnv=2c2e4a2689ec875e
+HDV M=256 MSPLIT=1 WP=4 NWN=4 NT=512 rows=2560 grid=(20,1) us min=141.5 med=143.7  fnv=b790a01b3f62f752
+HDV M=256 MSPLIT=1 WP=4 NWN=4 NT=512 rows=2816 grid=(22,1) us min=145.4 med=147.9  fnv=81f541c7f2168a65
+HDV M=256 MSPLIT=1 WP=4 NWN=4 NT=512 rows=3072 grid=(24,1) us min=150.5 med=157.9  fnv=6663839adc750cc3
+HDV M=256 MSPLIT=1 WP=4 NWN=4 NT=512 rows=3073 grid=(25,1) us min=155.1 med=168.6  fnv=e36fd3dd24920d42
+HDV M=256 MSPLIT=1 WP=4 NWN=4 NT=512 rows=3328 grid=(26,1) us min=169.2 med=172.7  fnv=2495dfb501ff2ebe
+HDV M=256 MSPLIT=1 WP=4 NWN=4 NT=512 rows=3584 grid=(28,1) us min=168.8 med=171.0  fnv=0af7d512b8498e56
+HDV M=256 MSPLIT=1 WP=4 NWN=4 NT=512 rows=3840 grid=(30,1) us min=175.8 med=176.4  fnv=5e5b5f546557a702
+HDV M=256 MSPLIT=1 WP=4 NWN=4 NT=512 rows=4096 grid=(32,1) us min=185.4 med=188.1  fnv=a12837de36c6cf2d
+HDV M=256 MSPLIT=1 WP=4 NWN=4 NT=512 rows=4097 grid=(33,1) us min=257.8 med=263.7  fnv=2997fddd54df924d
+HDV M=256 MSPLIT=1 WP=4 NWN=4 NT=512 rows=4608 grid=(36,1) us min=275.8 med=282.9  fnv=a784fe7ec194d4e8
+HDV M=256 MSPLIT=1 WP=4 NWN=4 NT=512 rows=2049 grid=(17,1) us min=133.3 med=137.8  fnv=19300f70c008bdce
