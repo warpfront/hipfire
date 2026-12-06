@@ -3298,7 +3298,7 @@ pub static FIELDS: &[ConfigField] = &[
         Kernel,
         true,
         "HIPFIRE_QWEN4_QSA_LANES",
-        "Qwen4 batched-lane QSA route: auto (default) is on exact gfx1201 only; true / false force it; exact gfx942 is always on."
+        "Qwen4 batched-lane QSA route: auto (default) is on exact gfx1151 / gfx1201; true / false force it; exact gfx942 is always on."
     ),
     process_auto_bool_field!(
         "kernel.qwen4_lane_prepare_async",

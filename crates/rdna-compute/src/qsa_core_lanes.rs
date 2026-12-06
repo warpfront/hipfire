@@ -938,24 +938,22 @@ mod tests {
     }
 
     #[test]
-    fn flag_is_off_by_default_and_exact_gfx1201_and_gfx942_only() {
+    fn flag_is_off_by_default_and_exact_gfx1151_gfx1201_and_gfx942_only() {
         for arch in ["gfx1100", "gfx1151", "gfx1201", "gfx942"] {
             let flags = crate::feature_flags::FeatureFlags::for_test(arch);
             assert!(!flags.qwen4_qsa_lanes_enabled(), "{arch}: default off");
         }
-        for arch in ["gfx1201", "gfx942"] {
+        for arch in ["gfx1151", "gfx1201", "gfx942"] {
             let mut flags = crate::feature_flags::FeatureFlags::for_test(arch);
             flags.qwen4_qsa_lanes = true;
             assert!(flags.qwen4_qsa_lanes_enabled(), "{arch}");
         }
-        for arch in ["gfx1100", "gfx1151"] {
-            let mut flags = crate::feature_flags::FeatureFlags::for_test(arch);
-            flags.qwen4_qsa_lanes = true;
-            assert!(
-                !flags.qwen4_qsa_lanes_enabled(),
-                "{arch}: gfx1201 and gfx942 only"
-            );
-        }
+        let mut flags = crate::feature_flags::FeatureFlags::for_test("gfx1100");
+        flags.qwen4_qsa_lanes = true;
+        assert!(
+            !flags.qwen4_qsa_lanes_enabled(),
+            "gfx1100: gfx1151, gfx1201 and gfx942 only"
+        );
     }
 
     #[test]
