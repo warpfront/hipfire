@@ -3686,7 +3686,15 @@ mod tests {
                         .copied()
                         .chain([
                             "copy_regions_bf16_f32",
+                            "indexed_attention_attention_q4",
+                            "indexed_attention_attention_q4_batched",
+                            "indexed_attention_attention_q4_batched_hg4",
+                            "indexed_attention_attention_q4_batched_hg4_lite",
+                            "indexed_attention_attention_q4_batched_serial",
+                            "indexed_attention_attention_q4_serial",
                             "indexed_attention_attention_q8_batched_hg4_lite",
+                            "indexed_attention_cache_append_q4_batched",
+                            "indexed_attention_decode_prologue_q4",
                             "indexed_attention_rope_table_f32",
                         ])
                         .collect::<std::collections::BTreeSet<_>>()

@@ -971,6 +971,9 @@ fn slot_snapshot_kv_tag(kv_mode: hipfire_runtime::kv_mode::KvMode) -> u32 {
         KvMode::Fp8 => 11,
         KvMode::Bf16 => 12,
         KvMode::F16 => 13,
+        // QSA-only: a Qwen35 slots engine can never be built with q4, so a
+        // tag here would only ever mask a bug.
+        KvMode::Q4 => panic!("q4 KV is QSA-only (Qwen4); no Qwen35 slot snapshot tier"),
     }
 }
 

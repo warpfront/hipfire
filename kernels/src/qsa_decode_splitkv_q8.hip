@@ -285,6 +285,88 @@ struct QsaSkvQ8 {
     }
 };
 
+// Q4 cache [token][n_kv_heads][8 groups][18 B]: group = f16 scale (2 B) then
+// 32 packed 4-bit codes (16 B, even channel = low nibble); head row 144 B,
+// token row n_kv_heads * 144 B. Same lane geometry as Q8 (4 lanes per key,
+// one group each): a group starts at blk * 18, which is 4 B aligned only for
+// even blk, so each lane loads the enclosing aligned 20 B window (5 dwords)
+// and reads its 16 code bytes at window offset off + 2 (off = start & 3).
+struct QsaSkvQ4 {
+    struct Stage {
+        uint32_t e[5];  // the aligned 20-byte window covering this group
+        int tk;         // validated token of this lane's key (-1 invalid)
+    };
+    typedef const unsigned char* Ptr;
+    static __device__ __forceinline__ Ptr head(const void* base, int kv_head) {
+        return reinterpret_cast<const unsigned char*>(base) +
+               (size_t)kv_head * 144;
+    }
+    static __device__ __forceinline__ size_t row_stride(int n_kv_heads) {
+        return (size_t)n_kv_heads * 144;
+    }
+
+    template <bool FROM_LDS>
+    static __device__ __forceinline__ void issue(
+        Stage& st, Ptr cache, const int* __restrict__ sel_row, const int* lds_tokens, int rank0,
+        int len, int visible, int full_capacity, size_t stride, int half) {
+        const int tid = (int)threadIdx.x;
+        int t = -1;
+#pragma unroll
+        for (int i = 0; i < 5; ++i) st.e[i] = 0u;
+        if (tid < QSA_SKV_KT * 4) {
+            const int key = tid >> 2;
+            if constexpr (FROM_LDS) {
+                t = lds_tokens[key];
+            } else {
+                const int rank = rank0 + key;
+                if (rank < len) {
+                    const int s = sel_row[rank];
+                    if (s >= 0 && s < full_capacity && s < visible) t = s;
+                }
+            }
+            if (t >= 0) {
+                const int blk = tid & 3;
+                const int start = blk * 18;
+                const int base = start & ~3;
+                const uint32_t* p = reinterpret_cast<const uint32_t*>(
+                    cache + (size_t)t * stride + half * 72 + base);
+#pragma unroll
+                for (int i = 0; i < 5; ++i) st.e[i] = p[i];
+            }
+        }
+        st.tk = t;
+    }
+
+    template <bool WRITE_TOKENS>
+    static __device__ __forceinline__ void store(float4* __restrict__ bank4,
+                                                 int* __restrict__ lds_tokens, const Stage& st) {
+        const int tid = (int)threadIdx.x;
+        if (tid < QSA_SKV_KT * 4) {
+            const int key = tid >> 2;
+            const int blk = tid & 3;
+            if constexpr (WRITE_TOKENS) {
+                if (blk == 0) lds_tokens[key] = st.tk;
+            }
+            const int off = (blk & 1) * 2;
+            const unsigned char* b = reinterpret_cast<const unsigned char*>(st.e);
+            const float s = qsa_skv_h2f(off == 0 ? (st.e[0] & 0xffffu) : (st.e[0] >> 16));
+            float4* out = bank4 + key * 32 + blk * 8;
+            const int rot = tid & 7;
+#pragma unroll
+            for (int i = 0; i < 8; ++i) {
+                const int j = (i + rot) & 7;
+                const int c0 = b[off + 2 + 2 * j];
+                const int c1 = b[off + 3 + 2 * j];
+                out[j] = make_float4(
+                    (float)((c0 & 0x0F) >= 8 ? (c0 & 0x0F) - 16 : (c0 & 0x0F)) * s,
+                    (float)((c0 >> 4) >= 8 ? (c0 >> 4) - 16 : (c0 >> 4)) * s,
+                    (float)((c1 & 0x0F) >= 8 ? (c1 & 0x0F) - 16 : (c1 & 0x0F)) * s,
+                    (float)((c1 >> 4) >= 8 ? (c1 >> 4) - 16 : (c1 >> 4)) * s);
+            }
+        }
+    }
+};
+
 // Dynamic LDS: one extern array for every entry point (no static LDS).
 extern __shared__ float4 qsa_skv_lds4[];
 
@@ -468,6 +550,29 @@ extern "C" __global__ __launch_bounds__(QSA_SKV_THREADS) void qsa_decode_splitkv
     int full_capacity,
     int n_splits) {
     qsa_skv_partial_body<QsaSkvQ8>(q_with_gate, full_keys, full_values, selected, partials, rows,
+                                   position_start, n_heads, n_kv_heads, head_dim, budget_blocks,
+                                   compress, capacity, full_capacity, n_splits);
+}
+
+// Q4 cache twin: identical grid/block/LDS contract and partial-record ABI;
+// full_keys / full_values point at [token][n_kv_heads][8][18 B] Q4 groups.
+extern "C" __global__ __launch_bounds__(QSA_SKV_THREADS) void qsa_decode_splitkv_partial_q4(
+    const float* __restrict__ q_with_gate,
+    const unsigned char* __restrict__ full_keys,
+    const unsigned char* __restrict__ full_values,
+    const int* __restrict__ selected,
+    float* __restrict__ partials,
+    int rows,
+    int position_start,
+    int n_heads,
+    int n_kv_heads,
+    int head_dim,
+    int budget_blocks,
+    int compress,
+    int capacity,
+    int full_capacity,
+    int n_splits) {
+    qsa_skv_partial_body<QsaSkvQ4>(q_with_gate, full_keys, full_values, selected, partials, rows,
                                    position_start, n_heads, n_kv_heads, head_dim, budget_blocks,
                                    compress, capacity, full_capacity, n_splits);
 }

@@ -5697,6 +5697,10 @@ pub enum QsaKvFormat {
     /// row layout with the gfx942 FNUZ code points; gfx942 only), F32 index
     /// keys.
     Fp8Fnuz,
+    /// Q4 K/V: 32-element blocks of one f16 scale and 32 packed 4-bit codes
+    /// (16 bytes), the Q8_0 row at half the code width; gfx11 and gfx12,
+    /// BF16 index keys.
+    Q4,
 }
 
 impl QsaKvFormat {
@@ -5706,6 +5710,7 @@ impl QsaKvFormat {
             Self::Fp8 => "fp8",
             Self::Q8 => "q8",
             Self::Fp8Fnuz => "fp8_fnuz",
+            Self::Q4 => "q4",
         }
     }
 
@@ -5719,6 +5724,9 @@ impl QsaKvFormat {
             // One 256-thread block per head, eight 32-lane Q8_0 blocks, and
             // 4-byte aligned block pairs (272-byte heads).
             Self::Q8 => head_dim == 256 && kv_heads > 0,
+            // Same block geometry as Q8: eight 32-lane groups per head, and
+            // 4-byte aligned group pairs (36-byte pairs, 144-byte heads).
+            Self::Q4 => head_dim == 256 && kv_heads > 0,
         }
     }
 
@@ -5726,7 +5734,7 @@ impl QsaKvFormat {
     pub const fn kv_dtype(self) -> DType {
         match self {
             Self::F32 => DType::F32,
-            Self::Fp8 | Self::Q8 | Self::Fp8Fnuz => DType::Raw,
+            Self::Fp8 | Self::Q8 | Self::Fp8Fnuz | Self::Q4 => DType::Raw,
         }
     }
 
@@ -5736,6 +5744,9 @@ impl QsaKvFormat {
             Self::F32 => kv_heads * head_dim,
             Self::Fp8 | Self::Fp8Fnuz => kv_heads * (head_dim + 2),
             Self::Q8 => kv_heads * (head_dim / 32) * 34,
+            // 32-element groups: one f16 scale (2 bytes) and 32 packed 4-bit
+            // codes (16 bytes).
+            Self::Q4 => kv_heads * (head_dim / 32) * 18,
         }
     }
 
@@ -5743,7 +5754,9 @@ impl QsaKvFormat {
     pub const fn kv_row_bytes(self, kv_heads: usize, head_dim: usize) -> usize {
         match self {
             Self::F32 => kv_heads * head_dim * 4,
-            Self::Fp8 | Self::Q8 | Self::Fp8Fnuz => self.kv_row_units(kv_heads, head_dim),
+            Self::Fp8 | Self::Q8 | Self::Fp8Fnuz | Self::Q4 => {
+                self.kv_row_units(kv_heads, head_dim)
+            }
         }
     }
 
@@ -5751,12 +5764,12 @@ impl QsaKvFormat {
     pub const fn index_dtype(self) -> DType {
         match self {
             Self::F32 | Self::Fp8Fnuz => DType::F32,
-            Self::Fp8 | Self::Q8 => DType::BF16,
+            Self::Fp8 | Self::Q8 | Self::Q4 => DType::BF16,
         }
     }
 
-    /// This format's entry of a `[f32, fp8, q8, fp8_fnuz]` kernel-name table.
-    fn kernel(self, names: [&'static str; 4]) -> &'static str {
+    /// This format's entry of a `[f32, fp8, q8, fp8_fnuz, q4]` kernel-name table.
+    fn kernel(self, names: [&'static str; 5]) -> &'static str {
         names[self as usize]
     }
 }
@@ -6024,6 +6037,7 @@ pub fn indexed_attention_decode_prologue(
         "indexed_attention_decode_prologue_fp8",
         "indexed_attention_decode_prologue_q8",
         "indexed_attention_decode_prologue_fp8_fnuz",
+        "indexed_attention_decode_prologue_q4",
     ]);
     gpu.ensure_kernel_public("tensor_ops", TENSOR_OPS_SRC, kernel)?;
     let mut args = KernargBlob::new();
@@ -6222,6 +6236,7 @@ pub fn indexed_attention_append_prologue(
         "indexed_attention_decode_prologue_fp8",
         "indexed_attention_decode_prologue_q8",
         "indexed_attention_decode_prologue_fp8_fnuz",
+        "indexed_attention_decode_prologue_q4",
     ]);
     gpu.ensure_kernel_public("tensor_ops", TENSOR_OPS_SRC, kernel)?;
     let mut args = KernargBlob::new();
@@ -6654,6 +6669,7 @@ pub fn indexed_attention_cache_append_batch(
         "indexed_attention_cache_append_fp8_batched",
         "indexed_attention_cache_append_q8_batched",
         "indexed_attention_cache_append_fp8_fnuz_batched",
+        "indexed_attention_cache_append_q4_batched",
     ]);
     gpu.ensure_kernel_public("tensor_ops", TENSOR_OPS_SRC, kernel)?;
     let mut args = KernargBlob::new();
@@ -10741,12 +10757,14 @@ pub fn indexed_attention_attention(
             "indexed_attention_attention_fp8",
             "indexed_attention_attention_q8",
             "indexed_attention_attention_fp8_fnuz",
+            "indexed_attention_attention_q4",
         ]),
         p.format.kernel([
             "indexed_attention_attention_f32_serial",
             "indexed_attention_attention_fp8_serial",
             "indexed_attention_attention_q8_serial",
             "indexed_attention_attention_fp8_fnuz_serial",
+            "indexed_attention_attention_q4_serial",
         ]),
     ];
     let (kernel_name, shared_mem) =
@@ -10925,7 +10943,15 @@ const QSA_ATTENTION_HG4_MIN_ROWS: usize = 2;
 /// (`indexed_attention_attention_q8_batched_hg4_lite`): q8 K/V on exact gfx1100.
 /// The kernel symbol and the dynamic-LDS size both follow from this one decision.
 fn qsa_attention_hg4_lite(caps: &crate::arch_caps::ArchCaps, format: QsaKvFormat) -> bool {
-    format == QsaKvFormat::Q8 && caps.is_gfx1100()
+    matches!(format, QsaKvFormat::Q8 | QsaKvFormat::Q4) && caps.is_gfx1100()
+}
+
+/// The lite hg4 kernel of a K/V format ([`qsa_attention_hg4_lite`] admits it).
+fn qsa_attention_hg4_lite_kernel(format: QsaKvFormat) -> &'static str {
+    match format {
+        QsaKvFormat::Q4 => "indexed_attention_attention_q4_batched_hg4_lite",
+        _ => "indexed_attention_attention_q8_batched_hg4_lite",
+    }
 }
 
 /// Which GQA-group-specialised batch attention routes a (`n_heads`, `n_kv_heads`) shape
@@ -11202,7 +11228,7 @@ fn indexed_attention_attention_batch_launch(
                     run_rows,
                 );
             }
-            Some(QsaDecodeAttentionPolicy::SplitKvQ8 { splits }) => {
+            Some(QsaDecodeAttentionPolicy::SplitKv { splits }) => {
                 return qsa_decode_splitkv_q8_launch_run(gpu, p, splits, first, run_rows);
             }
             Some(QsaDecodeAttentionPolicy::SplitKFp8 { splits }) => {
@@ -11255,13 +11281,14 @@ fn indexed_attention_attention_batch_launch(
     } else if let Some(bytes) = hg4_bytes {
         (
             if qsa_attention_hg4_lite(&gpu.arch_caps, p.format) {
-                "indexed_attention_attention_q8_batched_hg4_lite"
+                qsa_attention_hg4_lite_kernel(p.format)
             } else {
                 p.format.kernel([
                     "indexed_attention_attention_f32_batched_hg4",
                     "indexed_attention_attention_fp8_batched_hg4",
                     "indexed_attention_attention_q8_batched_hg4",
                     "indexed_attention_attention_fp8_fnuz_batched_hg4",
+                    "indexed_attention_attention_q4_batched_hg4",
                 ])
             },
             [
@@ -11291,6 +11318,7 @@ fn indexed_attention_attention_batch_launch(
                         "indexed_attention_attention_fp8_batched",
                         "indexed_attention_attention_q8_batched",
                         "indexed_attention_attention_fp8_fnuz_batched",
+                        "indexed_attention_attention_q4_batched",
                     ]),
                     [head_grid, dim_grid, row_grid],
                     bytes as u32,
@@ -11302,6 +11330,7 @@ fn indexed_attention_attention_batch_launch(
                     "indexed_attention_attention_fp8_batched_serial",
                     "indexed_attention_attention_q8_batched_serial",
                     "indexed_attention_attention_fp8_fnuz_batched_serial",
+                    "indexed_attention_attention_q4_batched_serial",
                 ]),
                 [head_grid, dim_grid, row_grid],
                 0,
@@ -11527,10 +11556,10 @@ pub enum QsaDecodeAttentionPolicy {
     /// `qsa_decode_splitk_{partial,combine}_f32`; every row partitions its own
     /// selected length `ell_r` into `splits` slices.
     SplitK { splits: usize, layout: usize },
-    /// `qsa_decode_splitkv_{partial_q8,merge_f32}`; every row splits its own
-    /// selected list into `splits` slices. q8 K/V, 24 query heads over 2 KV
-    /// heads, head_dim 256; the LDS is fixed, so no `max_selected` term.
-    SplitKvQ8 { splits: usize },
+    /// `qsa_decode_splitkv_{partial_q8|partial_q4,merge_f32}`; every row splits
+    /// its own selected list into `splits` slices. q8 or q4 K/V, 24 query heads
+    /// over 2 KV heads, head_dim 256; the LDS is fixed, so no `max_selected` term.
+    SplitKv { splits: usize },
     /// `qsa_decode_splitk_partial_fp8` + `qsa_decode_splitk_combine_lds_f32`; every
     /// row partitions its own selected length into `splits` slices. fp8 K/V,
     /// head_dim 256, eight query heads per KV head, exact gfx1201. Unlike the
@@ -11626,7 +11655,7 @@ fn qsa_decode_attention_policy_with(
         && (arch_caps.is_gfx1151() || arch_caps.is_gfx1100())
         && qsa_decode_splitkv_q8_geometry_fits(format, head_dim, n_heads, n_kv_heads);
     if split_kv_q8 {
-        QsaDecodeAttentionPolicy::SplitKvQ8 {
+        QsaDecodeAttentionPolicy::SplitKv {
             splits: QSA_DECODE_SPLITK_SPLITS,
         }
     } else {
@@ -12361,18 +12390,26 @@ const QSA_DECODE_SPLITKV_Q8_MODULE: &str = "qsa_decode_splitkv_q8";
 const QSA_DECODE_SPLITKV_Q8_PARTIAL: &str = "qsa_decode_splitkv_partial_q8";
 const QSA_DECODE_SPLITKV_Q8_MERGE: &str = "qsa_decode_splitkv_merge_f32";
 
-/// Whether a call of this format and geometry is one the q8 split-KV kernels
-/// implement: q8 K/V, head_dim 256, 24 query heads over exactly 2 KV heads.
+/// Whether a call of this format and geometry is one the split-KV kernels
+/// implement: q8 or q4 K/V, head_dim 256, 24 query heads over exactly 2 KV heads.
 fn qsa_decode_splitkv_q8_geometry_fits(
     format: QsaKvFormat,
     head_dim: usize,
     n_heads: usize,
     n_kv_heads: usize,
 ) -> bool {
-    format == QsaKvFormat::Q8
+    matches!(format, QsaKvFormat::Q8 | QsaKvFormat::Q4)
         && head_dim == QSA_DECODE_SPLITKV_Q8_HEAD_DIM
         && n_kv_heads == QSA_DECODE_SPLITKV_Q8_KV_HEADS
         && n_heads == QSA_DECODE_SPLITKV_Q8_HEADS
+}
+
+/// The format's split-KV partial kernel (the merge is shared).
+fn qsa_decode_splitkv_partial_name(format: QsaKvFormat) -> &'static str {
+    match format {
+        QsaKvFormat::Q4 => "qsa_decode_splitkv_partial_q4",
+        _ => QSA_DECODE_SPLITKV_Q8_PARTIAL,
+    }
 }
 
 /// [`qsa_decode_splitkv_q8_geometry_fits`] for `p`.
@@ -12445,7 +12482,10 @@ fn qsa_decode_splitkv_q8_launch_run(
         (run_rows * p.n_heads).div_ceil(QSA_DECODE_SPLITKV_Q8_MERGE_RECORDS_PER_BLOCK),
         "QSA q8 split-KV merge grid",
     )?;
-    for kernel in [QSA_DECODE_SPLITKV_Q8_PARTIAL, QSA_DECODE_SPLITKV_Q8_MERGE] {
+    for kernel in [
+        qsa_decode_splitkv_partial_name(p.format),
+        QSA_DECODE_SPLITKV_Q8_MERGE,
+    ] {
         gpu.ensure_kernel_public(
             QSA_DECODE_SPLITKV_Q8_MODULE,
             crate::kernels::QSA_DECODE_SPLITKV_Q8_SRC,
@@ -12851,6 +12891,7 @@ pub fn qsa_gathered_wmma_enabled(gpu: &Gpu, format: QsaKvFormat) -> bool {
             QsaKvFormat::Fp8 => gpu.arch_caps.is_gfx1201(),
             QsaKvFormat::Q8 => gpu.arch_caps.is_gfx1151(),
             QsaKvFormat::Fp8Fnuz => false,
+            QsaKvFormat::Q4 => false,
         }
 }
 
@@ -13087,6 +13128,9 @@ fn qsa_gathered_wmma_launch_with(
                 0,
                 "QSA fp8 FNUZ K/V has no gathered WMMA route",
             ));
+        }
+        (QsaKvFormat::Q4, _) => {
+            return Err(HipError::new(0, "QSA q4 K/V has no gathered WMMA route"));
         }
     };
     let width = checked_product(p.n_kv_heads, 256, "QSA gathered KV width")?;
@@ -13790,6 +13834,28 @@ mod tests {
         }
     }
 
+    /// Q4 K/V rows: 32-element groups of one f16 scale and 16 packed bytes
+    /// (18 B), half the Q8_0 code width; index keys stay BF16.
+    #[test]
+    fn qsa_kv_row_bytes_q4_is_18_per_32_value_group() {
+        let (heads, dim) = (2, 256);
+        assert_eq!(QsaKvFormat::Q8.kv_row_bytes(heads, dim), 2 * 8 * 34);
+        assert_eq!(QsaKvFormat::Q4.kv_row_bytes(heads, dim), 2 * 8 * 18);
+        assert_eq!(QsaKvFormat::Q4.kv_row_units(heads, dim), 2 * 8 * 18);
+        assert_eq!(QsaKvFormat::Q4.kv_dtype(), DType::Raw);
+        assert_eq!(QsaKvFormat::Q4.index_dtype(), DType::BF16);
+        assert!(QsaKvFormat::Q4.supports(heads, dim));
+        assert!(!QsaKvFormat::Q4.supports(heads, 128));
+        // Per QSA layer and token: K + V rows plus the raw/pooled BF16 index
+        // keys (256 + 64 B, fixed by the indexer geometry) = 896 B; ten QSA
+        // layers is 8,960 B against q8's 14,080.
+        let q4_kv = 2 * QsaKvFormat::Q4.kv_row_bytes(heads, dim);
+        let q8_kv = 2 * QsaKvFormat::Q8.kv_row_bytes(heads, dim);
+        assert_eq!((q4_kv, q8_kv), (576, 1088));
+        assert_eq!(10 * (q4_kv + 320), 8960);
+        assert_eq!(10 * (q8_kv + 320), 14080);
+    }
+
     /// The decode attention policy over the flags and architecture alone:
     /// F32 K/V keeps split-K (exact gfx1151), q8 K/V at 24 query heads over 2
     /// KV heads takes split-KV (exact gfx1151 and gfx1100), everything else (recorded/captured,
@@ -13804,7 +13870,7 @@ mod tests {
                     &caps, format, head_dim, heads, kv_heads, 2051, 2051, eager,
                 )
             };
-        let q8 = QsaDecodeAttentionPolicy::SplitKvQ8 {
+        let q8 = QsaDecodeAttentionPolicy::SplitKv {
             splits: QSA_DECODE_SPLITK_SPLITS,
         };
         let f32_split_k = QsaDecodeAttentionPolicy::SplitK {
@@ -20872,6 +20938,14 @@ mod tests {
                         let (head, d) = (element / head_dim, element % head_dim);
                         let block = base + (head * (head_dim / 32) + d / 32) * 34;
                         bytes[block + 2 + d % 32] as i8 as f32 * half(block)
+                    }
+                    QsaKvFormat::Q4 => {
+                        let (head, d) = (element / head_dim, element % head_dim);
+                        let group = base + (head * (head_dim / 32) + d / 32) * 18;
+                        let byte = bytes[group + 2 + (d % 32) / 2];
+                        let nibble = if d % 2 == 0 { byte & 0x0f } else { byte >> 4 };
+                        // Signed 4-bit code: the even element is the low nibble.
+                        (nibble as i8).wrapping_shl(4).wrapping_shr(4) as f32 * half(group)
                     }
                     QsaKvFormat::F32 => unreachable!("F32 rows are not quantized"),
                 });

@@ -2939,6 +2939,12 @@ fn kv_write_slots(
         ));
     }
     match kv.mode {
+        KvMode::Q4 => {
+            return Err(rdna_compute::HipError::new(
+                0,
+                "q4 KV is QSA-only (Qwen4); no Qwen35 slot KV write",
+            ));
+        }
         KvMode::Q8 => {
             if vmm_paged {
                 gpu.kv_cache_write_q8_0_batched_slots_vmm_paged(
@@ -3174,6 +3180,12 @@ fn tier_attend_slots(
     let d = Some(descs_dev);
     let r = Some(row_slot_dev);
     match kv.mode {
+        KvMode::Q4 => {
+            return Err(rdna_compute::HipError::new(
+                0,
+                "q4 KV is QSA-only (Qwen4); no Qwen35 slot attention",
+            ));
+        }
         KvMode::Fwht2 => gpu.attention_flash_fwht2_batched_slots(
             q,
             k_cache,

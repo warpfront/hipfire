@@ -225,6 +225,7 @@ pub fn parse_qwen_v_name(raw: &str) -> Result<VMode, KvPairError> {
 pub fn qwen_k_display_name(k: KvMode) -> &'static str {
     match k {
         Q8 => "q8",
+        Q4 => "q4",
         Fwht2 => "fwht2",
         Fwht3 => "fwht3",
         Fwht4 => "fwht4",
@@ -582,9 +583,15 @@ pub fn resolve_qwen4(raw: &str, arch: &str) -> Result<ResolveResult, String> {
                 "qwen4 kv mode \"q8\" needs a gfx11 or gfx12 GPU (have {arch}); use bf16 or auto"
             ))
         }
+        "q4" if q8_arch => Q4,
+        "q4" => {
+            return Err(format!(
+                "qwen4 kv mode \"q4\" needs a gfx11 or gfx12 GPU (have {arch}); use bf16 or auto"
+            ))
+        }
         other => {
             return Err(format!(
-                "unsupported qwen4 kv mode {other:?}; --kv-mode (memory.kv_cache) must be one of: auto, bf16, fp8, q8"
+                "unsupported qwen4 kv mode {other:?}; --kv-mode (memory.kv_cache) must be one of: auto, bf16, fp8, q8, q4"
             ))
         }
     };

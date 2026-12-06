@@ -3673,11 +3673,13 @@ extern "C" __global__ void indexed_attention_norm_rope_f32(
 #define QSA_KV_FP8 1
 #define QSA_KV_Q8 2
 #define QSA_KV_FP8_FNUZ 3
+#define QSA_KV_Q4 4
 #if defined(__GFX12__) || defined(__gfx942__)
 #define QSA_HAS_FP8 1
 #endif
 #if defined(__GFX11__) || defined(__GFX12__)
 #define QSA_HAS_Q8 1
+#define QSA_HAS_Q4 1
 #endif
 
 typedef float qsa_f32x2 __attribute__((ext_vector_type(2)));
@@ -3688,6 +3690,8 @@ static __device__ __forceinline__ int qsa_kv_row_bytes(int kv_heads, int head_di
         return kv_heads * head_dim * 4;
     } else if constexpr (F == QSA_KV_FP8 || F == QSA_KV_FP8_FNUZ) {
         return kv_heads * (head_dim + 2);
+    } else if constexpr (F == QSA_KV_Q4) {
+        return kv_heads * (head_dim / 32) * 18;
     } else {
         return kv_heads * (head_dim / 32) * 34;
     }
@@ -3696,6 +3700,12 @@ static __device__ __forceinline__ int qsa_kv_row_bytes(int kv_heads, int head_di
 // Signed int8 code `byte` (0..3) of a little-endian word, as a float.
 static __device__ __forceinline__ float qsa_q8_code(unsigned int word, int byte) {
     return (float)((int)(word << (24 - 8 * byte)) >> 24);
+}
+
+// Signed 4-bit code of a packed nibble byte: `high` selects the high nibble.
+static __device__ __forceinline__ float qsa_q4_code(unsigned char byte, int high) {
+    const int code = high ? (int)(byte >> 4) : (int)(byte & 0x0F);
+    return (float)(code >= 8 ? code - 16 : code);
 }
 
 static __device__ __forceinline__ float qsa_half_bits(unsigned int bits) {
@@ -3722,6 +3732,10 @@ static __device__ __forceinline__ float qsa_kv_value(
         const unsigned char* block = row + (kv_head * (head_dim / 32) + channel / 32) * 34;
         return (float)(signed char)block[2 + (channel & 31)]
             * qsa_half_bits(*reinterpret_cast<const unsigned short*>(block));
+    } else if constexpr (F == QSA_KV_Q4) {
+        const unsigned char* group = row + (kv_head * (head_dim / 32) + channel / 32) * 18;
+        return qsa_q4_code(group[2 + (channel & 31) / 2], channel & 1)
+            * qsa_half_bits(*reinterpret_cast<const unsigned short*>(group));
     } else {
 #if defined(QSA_HAS_FP8)
     const float scale = qsa_half_bits(*reinterpret_cast<const unsigned short*>(
@@ -3801,6 +3815,42 @@ static __device__ __forceinline__ void qsa_kv_key_dots(
         }
 #pragma unroll
         for (int h = 0; h < HEADS; ++h) score[h] += total[h];
+    } else if constexpr (F == QSA_KV_Q4) {
+        // A group pair is 36 bytes (9 words, 4-byte aligned): group 0 is the
+        // f16 scale then 16 packed nibble bytes (even element = low nibble),
+        // group 1 follows at byte 18.
+        const unsigned int* pairs =
+            reinterpret_cast<const unsigned int*>(row + kv_head * (head_dim / 32) * 18);
+        float total[HEADS];
+#pragma unroll
+        for (int h = 0; h < HEADS; ++h) total[h] = 0.0f;
+        for (int pair = 0; pair < head_dim / 64; ++pair) {
+            unsigned int w[9];
+#pragma unroll
+            for (int i = 0; i < 9; ++i) w[i] = pairs[pair * 9 + i];
+            const unsigned char* b = reinterpret_cast<const unsigned char*>(w);
+            const float scale0 = qsa_half_bits(w[0] & 0xFFFFu);
+            const float scale1 = qsa_half_bits(w[4] >> 16);
+            float code[64];
+#pragma unroll
+            for (int d = 0; d < 32; ++d) code[d] = qsa_q4_code(b[2 + d / 2], d & 1);
+#pragma unroll
+            for (int d = 0; d < 32; ++d) code[32 + d] = qsa_q4_code(b[20 + d / 2], d & 1);
+#pragma unroll
+            for (int h = 0; h < HEADS; ++h) {
+                const float* qh = q + h * q_stride + pair * 64;
+                float dot0 = 0.0f;
+                float dot1 = 0.0f;
+#pragma unroll
+                for (int d = 0; d < 32; ++d) dot0 += qh[d] * code[d];
+#pragma unroll
+                for (int d = 0; d < 32; ++d) dot1 += qh[32 + d] * code[32 + d];
+                total[h] += dot0 * scale0;
+                total[h] += dot1 * scale1;
+            }
+        }
+#pragma unroll
+        for (int h = 0; h < HEADS; ++h) score[h] += total[h];
     } else {
 #if defined(QSA_HAS_FP8)
     // Codes are 4-byte aligned: the host admits fp8 for head_dim 256 and an
@@ -3865,6 +3915,24 @@ static __device__ __forceinline__ void qsa_kv_store(
         unsigned char* block = row + (kv_head * (head_dim / 32) + channel / 32) * 34;
         if ((channel & 31) == 0) *reinterpret_cast<_Float16*>(block) = (_Float16)scale;
         block[2 + (channel & 31)] = (unsigned char)(signed char)q;
+    } else if constexpr (F == QSA_KV_Q4) {
+        const bool active = channel < head_dim;
+        float amax = active ? fabsf(value) : 0.0f;
+        for (int offset = 16; offset > 0; offset >>= 1) {
+            amax = fmaxf(amax, __shfl_xor(amax, offset, 32));
+        }
+        const float scale = amax / 7.0f;
+        const float inv_scale = amax > 0.0f ? 7.0f / amax : 0.0f;
+        int q = __float2int_rn(value * inv_scale);
+        q = max(-7, min(7, q));
+        const int other = __shfl_xor(q, 1, 32);  // the odd lane's code for the packed byte
+        if (!active) return;
+        unsigned char* group = row + (kv_head * (head_dim / 32) + channel / 32) * 18;
+        if ((channel & 31) == 0) *reinterpret_cast<_Float16*>(group) = (_Float16)scale;
+        if ((channel & 1) == 0) {
+            group[2 + (channel & 31) / 2] =
+                (unsigned char)((q & 0x0F) | ((other & 0x0F) << 4));
+        }
     } else {
 #if defined(QSA_HAS_FP8)
     const bool active = channel < head_dim;
@@ -4142,6 +4210,10 @@ QSA_DECODE_PROLOGUE(indexed_attention_decode_prologue_fp8_fnuz, QSA_KV_FP8_FNUZ,
 QSA_DECODE_PROLOGUE(indexed_attention_decode_prologue_q8, QSA_KV_Q8, unsigned char,
                     __hip_bfloat16)
 #endif
+#if defined(QSA_HAS_Q4)
+QSA_DECODE_PROLOGUE(indexed_attention_decode_prologue_q4, QSA_KV_Q4, unsigned char,
+                    __hip_bfloat16)
+#endif
 #undef QSA_DECODE_PROLOGUE
  
 
@@ -4222,6 +4294,14 @@ extern "C" __global__ __launch_bounds__(256) void indexed_attention_cache_append
     const float* key, const float* value, unsigned char* full_keys, unsigned char* full_values,
     int rows, int position_start, int kv_heads, int head_dim) {
     qsa_cache_append_batched<QSA_KV_Q8>(key, value, full_keys, full_values, rows,
+                                        position_start, kv_heads, head_dim);
+}
+#endif
+#if defined(QSA_HAS_Q4)
+extern "C" __global__ __launch_bounds__(256) void indexed_attention_cache_append_q4_batched(
+    const float* key, const float* value, unsigned char* full_keys, unsigned char* full_values,
+    int rows, int position_start, int kv_heads, int head_dim) {
+    qsa_cache_append_batched<QSA_KV_Q4>(key, value, full_keys, full_values, rows,
                                         position_start, kv_heads, head_dim);
 }
 #endif
@@ -5734,27 +5814,40 @@ struct qsa_bool {
     static constexpr bool value = B;
 };
 
-// One 64-wide pair (17 words, 68 bytes) of a Q8 key row against HG query heads: the incumbent's code[] decode and
-// dot chains. `total[h]` carries across pairs exactly like qsa_kv_key_dots<Q8, HG>.
-template <int HG>
+// One 64-wide pair of a quantized key row against HG query heads: the incumbent's code[] decode and
+// dot chains. Q8 pairs are 17 words (68 bytes); Q4 pairs are 9 words (36 bytes). `total[h]` carries
+// across pairs exactly like qsa_kv_key_dots<F, HG>.
+template <int HG, int F>
 static __device__ __forceinline__ void qsa_lite_key_pair(
     const unsigned int* w, const float* __restrict__ q, int q_stride, int pair, float (&total)[HG]) {
-    const float scale0 = qsa_half_bits(w[0] & 0xFFFFu);
-    const float scale1 = qsa_half_bits(w[8] >> 16);
+    float scale0;
+    float scale1;
     float code[64];
-    code[0] = qsa_q8_code(w[0], 2);
-    code[1] = qsa_q8_code(w[0], 3);
+    if constexpr (F == QSA_KV_Q4) {
+        const unsigned char* b = reinterpret_cast<const unsigned char*>(w);
+        scale0 = qsa_half_bits(w[0] & 0xFFFFu);
+        scale1 = qsa_half_bits(w[4] >> 16);
 #pragma unroll
-    for (int i = 1; i < 8; ++i) {
+        for (int d = 0; d < 32; ++d) code[d] = qsa_q4_code(b[2 + d / 2], d & 1);
 #pragma unroll
-        for (int b = 0; b < 4; ++b) code[4 * i - 2 + b] = qsa_q8_code(w[i], b);
-    }
-    code[30] = qsa_q8_code(w[8], 0);
-    code[31] = qsa_q8_code(w[8], 1);
+        for (int d = 0; d < 32; ++d) code[32 + d] = qsa_q4_code(b[20 + d / 2], d & 1);
+    } else {
+        scale0 = qsa_half_bits(w[0] & 0xFFFFu);
+        scale1 = qsa_half_bits(w[8] >> 16);
+        code[0] = qsa_q8_code(w[0], 2);
+        code[1] = qsa_q8_code(w[0], 3);
 #pragma unroll
-    for (int i = 0; i < 8; ++i) {
+        for (int i = 1; i < 8; ++i) {
 #pragma unroll
-        for (int b = 0; b < 4; ++b) code[32 + 4 * i + b] = qsa_q8_code(w[9 + i], b);
+            for (int b = 0; b < 4; ++b) code[4 * i - 2 + b] = qsa_q8_code(w[i], b);
+        }
+        code[30] = qsa_q8_code(w[8], 0);
+        code[31] = qsa_q8_code(w[8], 1);
+#pragma unroll
+        for (int i = 0; i < 8; ++i) {
+#pragma unroll
+            for (int b = 0; b < 4; ++b) code[32 + 4 * i + b] = qsa_q8_code(w[9 + i], b);
+        }
     }
     const float* qbase = q;
 #pragma unroll
@@ -5789,7 +5882,10 @@ static __device__ __forceinline__ void qsa_attention_batched_hg4_lite(
     int compress,
     int capacity,
     int full_capacity) {
-    static_assert(F == QSA_KV_Q8, "the lite hg4 kernel is the Q8 K/V twin");
+    static_assert(F == QSA_KV_Q8 || F == QSA_KV_Q4,
+                  "the lite hg4 kernel is the Q8/Q4 K/V twin");
+    constexpr int PAIR_WORDS = F == QSA_KV_Q4 ? 9 : 17;
+    constexpr int GROUP_BYTES = F == QSA_KV_Q4 ? 18 : 34;
     constexpr int HG = QSA_HG;
     int row = (int)blockIdx.z;
     if (row >= rows) return;
@@ -5831,24 +5927,24 @@ static __device__ __forceinline__ void qsa_attention_batched_hg4_lite(
     // decoded, so no tile waits on a dependent global load chain (index -> row -> key words).
     int tok0 = token_at(tid);
     int raw1 = row_selected[min(tid + 256, selected_len - 1)];  // next tile's raw index, validated one tile later
-    unsigned int wt[17];  // pair 0 of this tile's key row
+    unsigned int wt[PAIR_WORDS];  // pair 0 of this tile's key row
     {
         const unsigned int* p0 = reinterpret_cast<const unsigned int*>(
-            full_keys + (size_t)(tok0 >= 0 ? tok0 : 0) * row_bytes + kv_head * (QSA_HD / 32) * 34);
+            full_keys + (size_t)(tok0 >= 0 ? tok0 : 0) * row_bytes + kv_head * (QSA_HD / 32) * GROUP_BYTES);
 #pragma unroll
-        for (int i = 0; i < 17; ++i) wt[i] = p0[i];
+        for (int i = 0; i < PAIR_WORDS; ++i) wt[i] = p0[i];
     }
     for (int base = 0; base < selected_len; base += 256) {
         const int index = base + tid;
         const int token = tok0;
         tok0 = (index + 256 < selected_len && QSA_TOK_OK(raw1)) ? raw1 : -1;  // next tile's token
         raw1 = row_selected[min(index + 512, selected_len - 1)];            // the tile after: stays in flight
-        unsigned int wx[17];  // pair 0 of the next tile's key row (row 0 stands in for a dead lane)
+        unsigned int wx[PAIR_WORDS];  // pair 0 of the next tile's key row (row 0 stands in for a dead lane)
         {
             const unsigned int* px = reinterpret_cast<const unsigned int*>(
-                full_keys + (size_t)(tok0 >= 0 ? tok0 : 0) * row_bytes + kv_head * (QSA_HD / 32) * 34);
+                full_keys + (size_t)(tok0 >= 0 ? tok0 : 0) * row_bytes + kv_head * (QSA_HD / 32) * GROUP_BYTES);
 #pragma unroll
-            for (int i = 0; i < 17; ++i) wx[i] = px[i];
+            for (int i = 0; i < PAIR_WORDS; ++i) wx[i] = px[i];
         }
         __builtin_amdgcn_sched_barrier(0);
         float score[HG];
@@ -5856,21 +5952,21 @@ static __device__ __forceinline__ void qsa_attention_batched_hg4_lite(
         for (int h = 0; h < HG; ++h) score[h] = 0.0f;
         if (token >= 0) {
             const unsigned int* pairs = reinterpret_cast<const unsigned int*>(
-                full_keys + (size_t)token * row_bytes + kv_head * (QSA_HD / 32) * 34);
+                full_keys + (size_t)token * row_bytes + kv_head * (QSA_HD / 32) * GROUP_BYTES);
             float total[HG];
 #pragma unroll
             for (int h = 0; h < HG; ++h) total[h] = 0.0f;
-            unsigned int wc[17];
+            unsigned int wc[PAIR_WORDS];
 #pragma unroll
-            for (int i = 0; i < 17; ++i) wc[i] = wt[i];
+            for (int i = 0; i < PAIR_WORDS; ++i) wc[i] = wt[i];
 #pragma unroll 1
             for (int pair = 0; pair < QSA_HD / 64; ++pair) {
-                unsigned int wn[17];
+                unsigned int wn[PAIR_WORDS];
                 const int next_pair = pair + 1 < QSA_HD / 64 ? pair + 1 : QSA_HD / 64 - 1;
 #pragma unroll
-                for (int i = 0; i < 17; ++i) wn[i] = pairs[next_pair * 17 + i];
+                for (int i = 0; i < PAIR_WORDS; ++i) wn[i] = pairs[next_pair * PAIR_WORDS + i];
                 __builtin_amdgcn_sched_barrier(0);
-                qsa_lite_key_pair<HG>(wc, qg, QSA_HD * 2, pair, total);
+                qsa_lite_key_pair<HG, F>(wc, qg, QSA_HD * 2, pair, total);
                 __builtin_amdgcn_sched_barrier(0);
 #pragma unroll
                 for (int i = 0; i < 17; ++i) wc[i] = wn[i];
@@ -5931,15 +6027,25 @@ static __device__ __forceinline__ void qsa_attention_batched_hg4_lite(
 #pragma unroll
     for (int h = 0; h < HG; ++h) numerator[h] = 0.0f;
     const __amdgpu_buffer_rsrc_t qrsrc = __builtin_amdgcn_make_buffer_rsrc(
-        (void*)(full_values + (size_t)(kv_head * (QSA_HD / 32) + wave_id) * 34), 0,
+        (void*)(full_values + (size_t)(kv_head * (QSA_HD / 32) + wave_id) * GROUP_BYTES), 0,
         0x7FFFFFFF, 0x31004000);
     auto value_at = [&](int index) {
         const int token = __builtin_amdgcn_readfirstlane(row_selected[index]);
         const bool ok = QSA_TOK_OK(token);
         const unsigned soff = ok ? (unsigned)token * (unsigned)row_bytes : 0u;
-        const unsigned char code = __builtin_amdgcn_raw_buffer_load_b8(qrsrc, lane + 2, soff, 0);
-        const unsigned short scale = __builtin_amdgcn_raw_buffer_load_b16(qrsrc, 0, soff, 0);
-        const float v = (float)(signed char)code * qsa_half_bits(scale);
+        float v;
+        if constexpr (F == QSA_KV_Q4) {
+            // lane = channel of this wave's 32-channel group: 16 packed bytes.
+            const unsigned char byte =
+                __builtin_amdgcn_raw_buffer_load_b8(qrsrc, 2 + lane / 2, soff, 0);
+            const int nib = (lane & 1) ? (int)(byte >> 4) : (int)(byte & 0x0F);
+            const unsigned short scale = __builtin_amdgcn_raw_buffer_load_b16(qrsrc, 0, soff, 0);
+            v = (float)(nib >= 8 ? nib - 16 : nib) * qsa_half_bits(scale);
+        } else {
+            const unsigned char code = __builtin_amdgcn_raw_buffer_load_b8(qrsrc, lane + 2, soff, 0);
+            const unsigned short scale = __builtin_amdgcn_raw_buffer_load_b16(qrsrc, 0, soff, 0);
+            v = (float)(signed char)code * qsa_half_bits(scale);
+        }
         return ok ? v : 0.0f;
     };
     // Wave 0, lane l runs head l's denominator chain (every channel's denominator is the same in-order sum).
@@ -6333,6 +6439,12 @@ QSA_ATTENTION_KERNELS(q8, QSA_KV_Q8, unsigned char)
 // exact gfx1100 prefill only.
 QSA_ATTENTION_BATCHED(indexed_attention_attention_q8_batched_hg4_lite,
                       qsa_attention_batched_hg4_lite, __launch_bounds__(256), QSA_KV_Q8,
+                      unsigned char)
+#endif
+#if defined(QSA_HAS_Q4)
+QSA_ATTENTION_KERNELS(q4, QSA_KV_Q4, unsigned char)
+QSA_ATTENTION_BATCHED(indexed_attention_attention_q4_batched_hg4_lite,
+                      qsa_attention_batched_hg4_lite, __launch_bounds__(256), QSA_KV_Q4,
                       unsigned char)
 #endif
 #undef QSA_ATTENTION_KERNELS

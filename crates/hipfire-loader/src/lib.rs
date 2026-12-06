@@ -4168,6 +4168,7 @@ fn resolve_qwen4_route_plan(
         QsaKvFormat::Fp8 => "fp8",
         QsaKvFormat::Fp8Fnuz => "fp8-fnuz",
         QsaKvFormat::Q8 => "q8",
+        QsaKvFormat::Q4 => "q4",
         QsaKvFormat::F32 => "f32",
     };
     let on_off = |on: bool| if on { "on" } else { "off" }.to_owned();

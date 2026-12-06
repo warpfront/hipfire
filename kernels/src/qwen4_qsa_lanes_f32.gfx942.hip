@@ -80,11 +80,13 @@ static __device__ __forceinline__ void rope_yarn_sincos(
 #define QSA_KV_FP8 1
 #define QSA_KV_Q8 2
 #define QSA_KV_FP8_FNUZ 3
+#define QSA_KV_Q4 4
 #if defined(__GFX12__) || defined(__gfx942__)
 #define QSA_HAS_FP8 1
 #endif
 #if defined(__GFX11__) || defined(__GFX12__)
 #define QSA_HAS_Q8 1
+#define QSA_HAS_Q4 1
 #endif
 
 typedef float qsa_f32x2 __attribute__((ext_vector_type(2)));
@@ -95,6 +97,8 @@ static __device__ __forceinline__ int qsa_kv_row_bytes(int kv_heads, int head_di
         return kv_heads * head_dim * 4;
     } else if constexpr (F == QSA_KV_FP8 || F == QSA_KV_FP8_FNUZ) {
         return kv_heads * (head_dim + 2);
+    } else if constexpr (F == QSA_KV_Q4) {
+        return kv_heads * (head_dim / 32) * 18;
     } else {
         return kv_heads * (head_dim / 32) * 34;
     }
@@ -103,6 +107,12 @@ static __device__ __forceinline__ int qsa_kv_row_bytes(int kv_heads, int head_di
 // Signed int8 code `byte` (0..3) of a little-endian word, as a float.
 static __device__ __forceinline__ float qsa_q8_code(unsigned int word, int byte) {
     return (float)((int)(word << (24 - 8 * byte)) >> 24);
+}
+
+// Signed 4-bit code of a packed nibble byte: `high` selects the high nibble.
+static __device__ __forceinline__ float qsa_q4_code(unsigned char byte, int high) {
+    const int code = high ? (int)(byte >> 4) : (int)(byte & 0x0F);
+    return (float)(code >= 8 ? code - 16 : code);
 }
 
 static __device__ __forceinline__ float qsa_half_bits(unsigned int bits) {
@@ -129,6 +139,10 @@ static __device__ __forceinline__ float qsa_kv_value(
         const unsigned char* block = row + (kv_head * (head_dim / 32) + channel / 32) * 34;
         return (float)(signed char)block[2 + (channel & 31)]
             * qsa_half_bits(*reinterpret_cast<const unsigned short*>(block));
+    } else if constexpr (F == QSA_KV_Q4) {
+        const unsigned char* group = row + (kv_head * (head_dim / 32) + channel / 32) * 18;
+        return qsa_q4_code(group[2 + (channel & 31) / 2], channel & 1)
+            * qsa_half_bits(*reinterpret_cast<const unsigned short*>(group));
     } else {
 #if defined(QSA_HAS_FP8)
     const float scale = qsa_half_bits(*reinterpret_cast<const unsigned short*>(
@@ -208,6 +222,42 @@ static __device__ __forceinline__ void qsa_kv_key_dots(
         }
 #pragma unroll
         for (int h = 0; h < HEADS; ++h) score[h] += total[h];
+    } else if constexpr (F == QSA_KV_Q4) {
+        // A group pair is 36 bytes (9 words, 4-byte aligned): group 0 is the
+        // f16 scale then 16 packed nibble bytes (even element = low nibble),
+        // group 1 follows at byte 18.
+        const unsigned int* pairs =
+            reinterpret_cast<const unsigned int*>(row + kv_head * (head_dim / 32) * 18);
+        float total[HEADS];
+#pragma unroll
+        for (int h = 0; h < HEADS; ++h) total[h] = 0.0f;
+        for (int pair = 0; pair < head_dim / 64; ++pair) {
+            unsigned int w[9];
+#pragma unroll
+            for (int i = 0; i < 9; ++i) w[i] = pairs[pair * 9 + i];
+            const unsigned char* b = reinterpret_cast<const unsigned char*>(w);
+            const float scale0 = qsa_half_bits(w[0] & 0xFFFFu);
+            const float scale1 = qsa_half_bits(w[4] >> 16);
+            float code[64];
+#pragma unroll
+            for (int d = 0; d < 32; ++d) code[d] = qsa_q4_code(b[2 + d / 2], d & 1);
+#pragma unroll
+            for (int d = 0; d < 32; ++d) code[32 + d] = qsa_q4_code(b[20 + d / 2], d & 1);
+#pragma unroll
+            for (int h = 0; h < HEADS; ++h) {
+                const float* qh = q + h * q_stride + pair * 64;
+                float dot0 = 0.0f;
+                float dot1 = 0.0f;
+#pragma unroll
+                for (int d = 0; d < 32; ++d) dot0 += qh[d] * code[d];
+#pragma unroll
+                for (int d = 0; d < 32; ++d) dot1 += qh[32 + d] * code[32 + d];
+                total[h] += dot0 * scale0;
+                total[h] += dot1 * scale1;
+            }
+        }
+#pragma unroll
+        for (int h = 0; h < HEADS; ++h) score[h] += total[h];
     } else {
 #if defined(QSA_HAS_FP8)
     // Codes are 4-byte aligned: the host admits fp8 for head_dim 256 and an
@@ -272,6 +322,24 @@ static __device__ __forceinline__ void qsa_kv_store(
         unsigned char* block = row + (kv_head * (head_dim / 32) + channel / 32) * 34;
         if ((channel & 31) == 0) *reinterpret_cast<_Float16*>(block) = (_Float16)scale;
         block[2 + (channel & 31)] = (unsigned char)(signed char)q;
+    } else if constexpr (F == QSA_KV_Q4) {
+        const bool active = channel < head_dim;
+        float amax = active ? fabsf(value) : 0.0f;
+        for (int offset = 16; offset > 0; offset >>= 1) {
+            amax = fmaxf(amax, __shfl_xor(amax, offset, 32));
+        }
+        const float scale = amax / 7.0f;
+        const float inv_scale = amax > 0.0f ? 7.0f / amax : 0.0f;
+        int q = __float2int_rn(value * inv_scale);
+        q = max(-7, min(7, q));
+        const int other = __shfl_xor(q, 1, 32);  // the odd lane's code for the packed byte
+        if (!active) return;
+        unsigned char* group = row + (kv_head * (head_dim / 32) + channel / 32) * 18;
+        if ((channel & 31) == 0) *reinterpret_cast<_Float16*>(group) = (_Float16)scale;
+        if ((channel & 1) == 0) {
+            group[2 + (channel & 31) / 2] =
+                (unsigned char)((q & 0x0F) | ((other & 0x0F) << 4));
+        }
     } else {
 #if defined(QSA_HAS_FP8)
     const bool active = channel < head_dim;

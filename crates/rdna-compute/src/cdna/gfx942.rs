@@ -5095,7 +5095,7 @@ mod tests {
     fn g942_qsa_row_anchor_and_source_are_pinned() {
         use sha2::{Digest, Sha256};
         const SOURCE_SHA256: &str =
-            "e95e554a7f939feaa2d9a80393edb9a4d1df0596149afb3b4cc54e9599a06b6e";
+            "4d9315bd641201f468561bad5cd1037c5ac6e9e85787ea2d98aaa4ead21fd5b3";
         const ANCHOR_SHA256: &str =
             "bbc9fbcfe6a2cd5ebc830fc82ffc9a6a360d7efe3c15c5824d93eda5513e4d9c";
         let hex = |bytes: &[u8]| -> String {

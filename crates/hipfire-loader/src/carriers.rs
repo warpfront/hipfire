@@ -7576,6 +7576,7 @@ fn load_qwen4_rank_unscoped(
             hipfire_arch_qwen4::QsaKvFormat::Fp8 => "fp8",
             hipfire_arch_qwen4::QsaKvFormat::Fp8Fnuz => "fp8 (gfx942 FNUZ codes, F32 index keys)",
             hipfire_arch_qwen4::QsaKvFormat::Q8 => "q8 (Q8_0 blocks of 32)",
+            hipfire_arch_qwen4::QsaKvFormat::Q4 => "q4 (4-bit blocks of 32)",
             hipfire_arch_qwen4::QsaKvFormat::F32 => "bf16 (exact F32 state)",
         },
         backend.name(),

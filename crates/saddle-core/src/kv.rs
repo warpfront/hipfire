@@ -38,6 +38,10 @@ pub enum KvMode {
     /// the slot engine (head_dim 256 only), and every non-gfx1201 entry
     /// point fails closed with a named error before any allocation.
     Fp8,
+    /// 4-bit QSA K/V (32-element groups of one f16 scale and 32 packed
+    /// codes; BF16 index keys). Qwen4 QSA on gfx11/gfx12 only; every other
+    /// site refuses it by name.
+    Q4,
 }
 
 /// KV storage backend selection.
@@ -450,6 +454,13 @@ impl SlotKvTierPlan {
             Ok(())
         };
         let k_bph = match mode {
+            // QSA-only 4-bit K/V has no slot KV layout.
+            KvMode::Q4 => {
+                return Err(hip_bridge::HipError::new(
+                    0,
+                    "q4 KV is QSA-only (Qwen4); no slot KV layout exists",
+                ));
+            }
             KvMode::Q8 => {
                 if head_dim == 0 || !head_dim.is_multiple_of(32) {
                     return Err(hip_bridge::HipError::new(
@@ -644,6 +655,11 @@ impl KvCache {
     /// Packed K bytes-per-head for Q8 / fwht{2,3,4}.
     fn vmm_k_bytes_per_head(mode: KvMode, head_dim: usize) -> HipResult<usize> {
         match mode {
+            // QSA-only 4-bit K/V has no dense VMM layout.
+            KvMode::Q4 => Err(hip_bridge::HipError::new(
+                0,
+                "q4 KV is QSA-only (Qwen4); no VMM KV layout exists",
+            )),
             KvMode::Q8 => {
                 if head_dim == 0 || !head_dim.is_multiple_of(32) {
                     return Err(hip_bridge::HipError::new(
@@ -726,6 +742,12 @@ impl KvCache {
             ));
         }
         match mode {
+            KvMode::Q4 => {
+                return Err(hip_bridge::HipError::new(
+                    0,
+                    "q4 KV is QSA-only (Qwen4); no VMM KV layout exists",
+                ));
+            }
             KvMode::Q8 => {
                 if head_dim == 0 || !head_dim.is_multiple_of(32) {
                     return Err(hip_bridge::HipError::new(
@@ -847,6 +869,8 @@ impl KvCache {
         let v_reserve_bytes =
             Self::checked_vmm_product("V reserve", &[physical_cap, v_bytes_per_token])?;
         let rotation_table_len = match mode {
+            // Unreachable: the VMM constructor validates the mode and refuses q4.
+            KvMode::Q4 => 0,
             KvMode::Q8 => 0,
             // Unrotated, like Q8. None of these tiers uses a rotation table,
             // so 0 is the honest answer for all of them.
@@ -999,6 +1023,9 @@ impl KvCache {
                 "vmm_mode_flags: bf16 has no 5-flag VMM bundle representation — \
                  use new_gpu_bf16_vmm_capped_filtered"
             ),
+            KvMode::Q4 => {
+                panic!("vmm_mode_flags: q4 KV is QSA-only (Qwen4) and has no dense VMM bundle")
+            }
             // F16 likewise: slots-only tier with no VMM bundle. Panic loudly
             // rather than return a lie.
             KvMode::F16 => panic!(

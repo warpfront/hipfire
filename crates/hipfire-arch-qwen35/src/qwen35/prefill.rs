@@ -2225,6 +2225,8 @@ pub fn vmm_kv_token_bytes(
         head / 2 + 4 // FWHT4 start, not a future adaptive floor
     } else {
         match pair.k() {
+            // QSA-only 4-bit K/V has no Qwen35 token-row layout.
+            KvMode::Q4 => return None,
             KvMode::Fp8 => head + 2,
             KvMode::Bf16 | KvMode::F16 => head.checked_mul(2)?,
             KvMode::Q8 => head / 32 * 34,

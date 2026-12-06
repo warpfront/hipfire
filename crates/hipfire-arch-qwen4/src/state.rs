@@ -916,6 +916,10 @@ fn resolve_qsa_format_for_arch(
         KvMode::Q8 => Err(format!(
             "qwen4: q8 QSA K/V needs head_dim 256 (have {kv_heads} x {head_dim}); use bf16"
         )),
+        KvMode::Q4 if QsaKvFormat::Q4.supports(kv_heads, head_dim) => Ok(QsaKvFormat::Q4),
+        KvMode::Q4 => Err(format!(
+            "qwen4: q4 QSA K/V needs head_dim 256 (have {kv_heads} x {head_dim}); use bf16"
+        )),
         _ => Ok(QsaKvFormat::F32),
     }
 }
