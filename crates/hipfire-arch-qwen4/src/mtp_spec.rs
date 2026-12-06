@@ -4242,6 +4242,8 @@ struct FloorPending {
     k: usize,
     /// The drafter's first batched window at this drafted depth.
     first_use: bool,
+    /// This verify opened a retained-body recording.
+    recorded: bool,
 }
 
 /// What [`Qwen4MtpDrafter::ngram_hit`] decided for one window that had a pool
@@ -6844,6 +6846,8 @@ impl Qwen4MtpDrafter {
     /// binds, `HIPFIRE_MODULE_LOAD_AUDIT`) and would otherwise price its
     /// depth out for the whole request; a later first use of a row count
     /// binds five row-specialised symbols (~0-2 ms).
+    /// A verify that opens a retained-body recording is also observed
+    /// unpriced because setup time cannot price steady-state replays.
     fn finish_floor_window(
         &mut self,
         bypass: bool,
@@ -6851,6 +6855,7 @@ impl Qwen4MtpDrafter {
         window: WindowStats,
         k: usize,
         start: Instant,
+        recorded: bool,
     ) {
         self.stats.mtp_windows += 1;
         let first_use = route == NativeWindow::Batched && {
@@ -6870,6 +6875,7 @@ impl Qwen4MtpDrafter {
             window,
             k,
             first_use,
+            recorded,
         });
     }
 
@@ -6886,7 +6892,11 @@ impl Qwen4MtpDrafter {
         let Some(pending) = self.floor_pending.take() else {
             return;
         };
-        let priced_us = if pending.first_use { f32::NAN } else { us };
+        let priced_us = if pending.first_use || pending.recorded {
+            f32::NAN
+        } else {
+            us
+        };
         self.floor.observe_window(
             pending.route,
             pending.window,
@@ -6897,6 +6907,7 @@ impl Qwen4MtpDrafter {
         if floor_trace_enabled() {
             let event = match pending.route {
                 NativeWindow::Interleaved => "native_interleaved",
+                NativeWindow::Batched if pending.recorded => "native_batched_record",
                 NativeWindow::Batched if pending.first_use => "native_batched_first_use",
                 NativeWindow::Batched => "native_batched",
             };
@@ -6927,7 +6938,7 @@ impl Qwen4MtpDrafter {
         k: usize,
     ) {
         let stats = WindowStats::of(window, window.drafts_generated);
-        self.finish_floor_window(bypass, route, stats, k, Instant::now());
+        self.finish_floor_window(bypass, route, stats, k, Instant::now(), false);
         self.price_floor_window(us);
     }
 
@@ -7016,7 +7027,9 @@ impl Qwen4MtpDrafter {
 
     /// Report one finished external window: `drafts` offered, `emitted`
     /// tokens committed, `wall_us` of its whole window (drafting, verify and
-    /// commit).  Counts toward the shared probe budget, prices external
+    /// commit).  A window that records or prepares a retained verify body is
+    /// observed unpriced; its later replay is priced normally.
+    /// Counts toward the shared probe budget, prices external
     /// windows separately from the native agreement, and feeds the realized
     /// mixture of all windows.  A request stays alive on a losing native
     /// route only while external windows are measured and unblocked and the
@@ -7030,6 +7043,7 @@ impl Qwen4MtpDrafter {
         emitted: usize,
         wall_us: f32,
         drafts: usize,
+        recorded: bool,
     ) -> bool {
         // With the copy lane, the first takeover of a candidate count binds
         // that row count's specialised verify symbols, as the first native
@@ -7047,21 +7061,30 @@ impl Qwen4MtpDrafter {
         if !self.floor_enabled || self.follower {
             return false;
         }
+        let priced_us = if first_use || recorded {
+            f32::NAN
+        } else {
+            wall_us
+        };
         let stop = if self.copy_lane {
-            let priced_us = if first_use { f32::NAN } else { wall_us };
             self.floor
                 .observe_external_copy(emitted, priced_us, drafts, &self.agreement)
         } else {
             self.floor
-                .observe_external(emitted, wall_us, drafts, &self.agreement)
+                .observe_external(emitted, priced_us, drafts, &self.agreement)
         };
         if floor_trace_enabled() {
+            let event = if recorded {
+                "external_record"
+            } else {
+                "external"
+            };
             eprintln!(
                 "{}",
                 self.floor.trace_line(
                     FLOOR_TRACE_PREFIX,
                     &self.agreement,
-                    "external",
+                    event,
                     wall_us,
                     emitted,
                     drafts
@@ -7452,6 +7475,10 @@ impl Qwen4MtpDrafter {
         let wall_start = probe
             .as_ref()
             .map_or_else(Instant::now, |probe| probe.start);
+        let record_serial_before = Self::bundle(target)?
+            .execution
+            .as_ref()
+            .map_or(0, |forward| forward.retained_record_serial());
         let candidates = std::mem::take(&mut self.ngram_candidates);
         let window = self.takeover_window(
             gpu,
@@ -7465,12 +7492,17 @@ impl Qwen4MtpDrafter {
         );
         self.ngram_candidates = candidates;
         let window = window?;
+        let recorded = Self::bundle(target)?
+            .execution
+            .as_ref()
+            .map_or(0, |forward| forward.retained_record_serial())
+            != record_serial_before;
         let wall_us = if self.floor_enabled && !Self::floor_forced() {
             synced_elapsed_us(gpu, wall_start)?
         } else {
             f32::NAN
         };
-        self.finish_takeover(&window, wall_us);
+        self.finish_takeover(&window, wall_us, recorded);
         Ok(window)
     }
 
@@ -7480,7 +7512,7 @@ impl Qwen4MtpDrafter {
     /// takeovers for the rest of the request. Without the copy lane it also
     /// updates the takeover yield (`ngram_yield`) and feeds the pool's
     /// low-acceptance clear (`observe_result`).
-    fn finish_takeover(&mut self, window: &MtpWindow, wall_us: f32) {
+    fn finish_takeover(&mut self, window: &MtpWindow, wall_us: f32, recorded: bool) {
         if !self.copy_lane {
             let decay = self.agreement_decay;
             self.ngram_yield.0 = self.ngram_yield.0 * decay + window.committed.len() as f32;
@@ -7500,6 +7532,7 @@ impl Qwen4MtpDrafter {
                 window.committed.len(),
                 wall_us,
                 window.drafts_generated,
+                recorded,
             )
         {
             self.ngram_active = false;
@@ -9278,6 +9311,7 @@ impl Qwen4MtpDrafter {
                 stats,
                 k,
                 window_start,
+                false,
             );
             return Ok(window);
         }
@@ -9334,6 +9368,7 @@ impl Qwen4MtpDrafter {
         let mut accepted_drafts = 0usize;
         let mut drafts_verified = 0usize;
         let mut emitted_len = 0usize;
+        let mut verify_recorded = false;
         let mut sampled = self.sampled.take();
         let result = (|| -> Result<NativeOutcome, String> {
             if self.derived_margins_active() {
@@ -9401,6 +9436,8 @@ impl Qwen4MtpDrafter {
                 }
                 margins.push(margin);
                 drafts.push(input);
+                known.push(input);
+                Self::bundle(target)?.warm_ple_rows(&known);
                 let drafted = drafts.len();
                 // The actual head-step margin is causal evidence the moment it
                 // is read: store it before any prune or re-solve, so the lab
@@ -9419,10 +9456,6 @@ impl Qwen4MtpDrafter {
                 }
                 if self.derived_loop_active() && !self.derived_resolve(drafted) {
                     break;
-                }
-                if index + 1 < k_max {
-                    known.push(input);
-                    Self::bundle(target)?.warm_ple_rows(&known);
                 }
             }
             let k = drafts.len();
@@ -9446,6 +9479,10 @@ impl Qwen4MtpDrafter {
                 .scratch
                 .as_mut()
                 .ok_or_else(|| "Qwen4 native MTP verify scratch is not allocated".to_string())?;
+            let verify_serial_before = picks
+                .execution
+                .as_ref()
+                .map_or(0, |forward| forward.retained_record_serial());
             let mut target_picks = if skip_picks {
                 // Resident acceptance reads this window's logits on the
                 // device: no argmax pick is downloaded or consulted.
@@ -9465,6 +9502,11 @@ impl Qwen4MtpDrafter {
                 }
                 target_picks
             };
+            verify_recorded = picks
+                .execution
+                .as_ref()
+                .map_or(0, |forward| forward.retained_record_serial())
+                != verify_serial_before;
             // `accept`: the target-row work (penalty prepass, row downloads,
             // host distributions) apart from the verify forward.
             timers.mark(ops.gpu()?, "accept");
@@ -9607,7 +9649,14 @@ impl Qwen4MtpDrafter {
                 k_max
             };
             let stats = WindowStats::of(window, cap);
-            self.finish_floor_window(!floor_active, NativeWindow::Batched, stats, k, window_start);
+            self.finish_floor_window(
+                !floor_active,
+                NativeWindow::Batched,
+                stats,
+                k,
+                window_start,
+                verify_recorded,
+            );
         }
         if timers.enabled() {
             let window_us = synced_wall_us(ops.gpu()?, window_start);
@@ -12989,7 +13038,7 @@ mod tests {
         for drafter in [&mut leader, &mut replica] {
             drafter.floor.seed_calibrated(1_000_000.0);
             drafter.floor_observe_native(false, NativeWindow::Interleaved, &window, 10.0, 1);
-            assert!(!drafter.floor_observe_external_window(2, 10.0, 1));
+            assert!(!drafter.floor_observe_external_window(2, 10.0, 1, false));
         }
         assert_eq!(leader.floor.diagnostics().observed, 2);
         assert_eq!(replica.floor.diagnostics().observed, 0);
@@ -13572,8 +13621,8 @@ mod tests {
     fn floor_optout_external_windows_never_stop_takeover_or_retire() {
         let mut drafter = floor_drafter(false);
         for _ in 0..(4 * FLOOR_PROBE_WINDOWS) {
-            assert!(!drafter.floor_observe_external_window(0, f32::INFINITY, 4));
-            assert!(!drafter.floor_observe_external_window(1, 1.0e9, 4));
+            assert!(!drafter.floor_observe_external_window(0, f32::INFINITY, 4, false));
+            assert!(!drafter.floor_observe_external_window(1, 1.0e9, 4, false));
         }
         assert!(!drafter.floor.retired());
         assert_eq!(drafter.floor.diagnostics().probes, 0);
@@ -13611,6 +13660,18 @@ mod tests {
         assert_eq!(drafter.floor.diagnostics().batched[3], (0.0, 0.0));
         assert_eq!(drafter.floor.diagnostics().fit, [0.0; 5]);
         assert_eq!(drafter.floor.diagnostics().probes, 1);
+        let recorded = window(3, 3);
+        drafter.finish_floor_window(
+            false,
+            NativeWindow::Batched,
+            WindowStats::of(&recorded, 3),
+            7,
+            Instant::now(),
+            true,
+        );
+        drafter.price_floor_window(60_000.0);
+        assert_eq!(drafter.floor.diagnostics().batched[3], (0.0, 0.0));
+        assert_eq!(drafter.floor.diagnostics().probes, 2);
         drafter.floor_observe_native(false, NativeWindow::Batched, &window(3, 3), 75_000.0, 7);
         assert_eq!(drafter.floor.diagnostics().batched[3], (75_000.0, 1.0));
         drafter.floor_observe_native(false, NativeWindow::Interleaved, &window(1, 2), 40_000.0, 7);
@@ -13642,7 +13703,7 @@ mod tests {
         drafter.floor.observe_calibration(30.0, &bad);
         let mut stopped = false;
         for _ in 0..30 {
-            if drafter.floor_observe_external_window(1, 1.0e9, 4) {
+            if drafter.floor_observe_external_window(1, 1.0e9, 4, false) {
                 stopped = true;
                 break;
             }
@@ -14783,7 +14844,7 @@ mod tests {
                     drafts_generated: candidates.len(),
                 };
                 let us = halo_takeover_us(candidates.len());
-                drafter.finish_takeover(&window, us);
+                drafter.finish_takeover(&window, us, false);
                 let take = candidates.len();
                 (
                     CopyWindow::Takeover {
@@ -15241,13 +15302,49 @@ mod tests {
         drafter.copy_lane = true;
         drafter.floor.observe_calibration(ar, &drafter.agreement);
         for _ in 0..3 {
-            drafter.floor_observe_external_window(8, 90_000.0, 7);
+            drafter.floor_observe_external_window(8, 90_000.0, 7, false);
         }
         let decay = drafter.floor.diagnostics().decay;
         let (sum, windows) = drafter.floor.diagnostics().external_depth[7];
         assert!((windows - (1.0 + decay)).abs() < 1e-5, "{windows}");
         assert!((sum - 90_000.0 * (1.0 + decay)).abs() < 1.0, "{sum}");
         assert_eq!(drafter.ngram_warm_depths, 1 << 7);
+    }
+
+    #[test]
+    fn takeover_record_or_prepare_at_a_depth_is_unpriced_but_replay_is_priced() {
+        let window = window(1, 3);
+        for copy_lane in [false, true] {
+            let mut drafter = floor_drafter(true).with_copy_lane(copy_lane);
+            drafter.floor.seed_calibrated(1_000_000.0);
+
+            // The first use keeps its existing price/warm-depth behavior.
+            drafter.finish_takeover(&window, 100_000.0, false);
+            let first = drafter.floor.diagnostics();
+            if copy_lane {
+                assert_eq!(first.external, (0.0, 0.0));
+                assert_eq!(drafter.ngram_warm_depths, 1 << 3);
+            } else {
+                assert_eq!(first.external, (100_000.0, 2.0));
+            }
+
+            // Preparing a retained record at the same depth spends a probe
+            // but must not contaminate the steady-state price.
+            drafter.finish_takeover(&window, 900_000.0, true);
+            let recorded = drafter.floor.diagnostics();
+            assert_eq!(recorded.external, first.external);
+            assert_eq!(recorded.probes, first.probes + 1);
+
+            // The same-depth replay is an ordinary priced external window.
+            drafter.finish_takeover(&window, 80_000.0, false);
+            let replay = drafter.floor.diagnostics();
+            assert!(replay.external.0 > recorded.external.0);
+            assert!(replay.external.1 > recorded.external.1);
+            assert_eq!(replay.probes, recorded.probes + 1);
+            assert_eq!(drafter.request_stats().ngram_mod_windows, 3);
+            assert_eq!(drafter.request_stats().ngram_mod_drafts, 9);
+            assert_eq!(drafter.request_stats().ngram_mod_accepted, 3);
+        }
     }
 
     /// A prompt holding `span`, and for every five-token window of
@@ -15396,12 +15493,12 @@ mod tests {
             accepted: 0,
             drafts_generated: 4,
         };
-        drafter.finish_takeover(&wasted, halo_takeover_us(4));
+        drafter.finish_takeover(&wasted, halo_takeover_us(4), false);
         assert!(
             drafter.ngram_active,
             "an unpriced takeover cannot block the lane"
         );
-        drafter.finish_takeover(&wasted, halo_takeover_us(4));
+        drafter.finish_takeover(&wasted, halo_takeover_us(4), false);
         assert!(!drafter.ngram_active && drafter.floor.retired());
         assert_eq!(drafter.request_stats().ngram_mod_windows, 2);
         assert!(drafter.request_stats().mtp_retired);
