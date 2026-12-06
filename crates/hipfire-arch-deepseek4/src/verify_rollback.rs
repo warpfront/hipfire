@@ -1138,4 +1138,54 @@ mod tests {
         // Full accept leaves the forward's state as is.
         assert!(!compressor_case(&mut gpu, 4, 5, 4, 3, false), "full accept");
     }
+
+    /// #1216: the batched aligned route keeps the rows after its last close in
+    /// the ring. Reference: the batched route over the closed windows only,
+    /// then the decode route over the rest (the same kernel pools each
+    /// window, so the results are bit-equal). Both decode through the next close.
+    #[test]
+    fn compressor_batched_aligned_keeps_rows_after_the_last_close() {
+        let Ok(mut gpu) = Gpu::init() else {
+            eprintln!("skip: no GPU");
+            return;
+        };
+        let gpu = &mut gpu;
+        for (ratio, start, rows) in [(4, 0, 6), (4, 8, 11), (128, 0, 130), (128, 128, 255usize)] {
+            let comp = Compressor::new(gpu, ratio);
+            let proj = comp.proj;
+            let end = (start + rows).div_ceil(ratio) * ratio;
+            let closed = start + rows / ratio * ratio;
+            let (kv, score) = (values(11, 0, end, proj), values(12, 0, end, proj));
+            let run = |gpu: &mut Gpu, rings: &Rings, from: usize, to: usize, batched: bool| {
+                let span = from * proj..to * proj;
+                comp.run(
+                    gpu,
+                    rings,
+                    from,
+                    &kv[span.clone()],
+                    &score[span],
+                    batched,
+                    None,
+                );
+            };
+            let (got, want) = (comp.rings(gpu), comp.rings(gpu));
+            for (rings, split) in [(&got, start + rows), (&want, closed)] {
+                if start > 0 {
+                    run(gpu, rings, 0, start, false);
+                }
+                run(gpu, rings, start, split, true);
+                run(gpu, rings, split, end, false);
+            }
+            let [got, want] = [&got, &want].map(|r| comp.snapshot(gpu, r));
+            for (i, what) in ["kv ring", "score ring", "compressed cache"]
+                .iter()
+                .enumerate()
+            {
+                assert_eq!(
+                    got[i], want[i],
+                    "{what}, ratio={ratio} start={start} rows={rows}"
+                );
+            }
+        }
+    }
 }
