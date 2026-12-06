@@ -54948,10 +54948,19 @@ mod tests {
             assert_eq!(wide.grid(rows)[1..], [1, 1]);
             assert!(wide_src.contains("#define HD_MSPLIT_DEF 1\n"));
             assert!(wide_src.contains("#define HD_NWN_DEF 4\n"));
-            assert!(wide_src.contains("#define HD_WP_DEF 4\n") && wide_src.contains("#define HD_M_DEF 256\n"));
+            assert!(
+                wide_src.contains("#define HD_WP_DEF 4\n")
+                    && wide_src.contains("#define HD_M_DEF 256\n")
+            );
         }
-        assert_eq!(hc_down_fused_entry(false, true, 4096).3.grid(4096), [32, 1, 1]);
-        assert_eq!(hc_down_fused_entry(false, true, 4097).3.grid(4097), [33, 1, 1]);
+        assert_eq!(
+            hc_down_fused_entry(false, true, 4096).3.grid(4096),
+            [32, 1, 1]
+        );
+        assert_eq!(
+            hc_down_fused_entry(false, true, 4097).3.grid(4097),
+            [33, 1, 1]
+        );
         for (gfx1151, m256) in [(true, false), (true, true)] {
             // gfx1151 keeps its whole-M entries at any row count.
             for rows in [rows, 4096] {
