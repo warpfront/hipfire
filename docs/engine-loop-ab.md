@@ -392,10 +392,17 @@ still hold it after its bench returned.
   workload in the same run, so the shared verify must beat one lane by 5 %.
   The harness counts the seconds in which a `rustc` or `cargo` process ran
   during each bench phase (`phases.k<k>.foreign_build_s` in the arm). A foreign
-  build costs a phase 10-24 % tok/s (halo, HIPF-964). When either phase of the
-  cell has more than `lane_drift_busy_s` (default 5) seconds of foreign build,
-  or no record, the clause is unexercised (`pass-partial`): it neither passes
-  nor fails. Rerun on a quiet host. The receipt lists `shared_gain_ratio` per cell.
+  build costs a phase 10-24 % tok/s (halo, HIPF-964), and a build ran in about
+  half of a halo day (HIPF-965). So a foreign build only lowers the clause
+  when it hits the k=1 phase. Rules per cell: a k=1 phase with more than
+  `lane_drift_busy_s` (default 5) seconds of foreign build, or no record,
+  leaves the clause unexercised (`pass-partial`), because it inflates the
+  ratio. A busy k>1 phase that still beats the gain passes, because a build
+  only lowers its tok/s. A busy k>1 phase below the gain is unexercised: it
+  neither passes nor fails, so rerun on a quiet host. A bench that runs all k
+  in one process (a route without `chat_system` or `require_reuse`) gives every
+  k the same seconds. The count sees only `rustc` and `cargo`, not other CPU
+  load. The receipt lists `shared_gain_ratio` per cell.
   A drifted k>1 request (C1 != CN) must still start
   with the first id of its k=1 request and end like it: the same
   `finish_reason`, and for `stop` the same last id, for `length` the same

@@ -28,8 +28,10 @@ import re
 import statistics
 import subprocess
 import sys
+import tempfile
 import threading
 import time
+import types
 from pathlib import Path
 
 ARMS = ("legacy", "engine")
@@ -1624,30 +1626,41 @@ def conc_self_test():
     ratios = dj()["engine"]["engine-noslots"]["shared_gain_ratio"]
     assert ratios == {"stateless/4": 1.333, "multiturn/4": 1.333}, ratios
     assert dj(c={**lane_drift, "lane_drift_min_gain": 0.5})["fails"] == [gain.replace(" 1", " 2")]
-    def busy(cell_k, secs):
+    def busy(cell_k, secs, v=31.0):
         def go(a):
-            tok("stateless/4", 31.0)(a)
+            tok("stateless/4", v)(a)
             a["phases"][cell_k] = {"foreign_build_s": secs}
         return go
-    for phase in ("k1", "k4"):  # a foreign build in either phase: unexercised, neither pass nor fail
-        v = dj(busy(phase, 30.0))
-        assert v["ok"], v
-        assert any(u.startswith("engine-noslots: shared gain of stateless/4 unexercised") and phase in u
-                   for u in v["unexercised"]), v["unexercised"]
-    assert dj(busy("k4", 4.0))["fails"] == [gain]  # below lane_drift_busy_s the phase counts as quiet
+    unex = lambda v: [u for u in v["unexercised"] if u.startswith("engine-noslots: shared gain of stateless/4 unexercised")]
+    v = dj(busy("k1", 30.0))  # a busy k=1 phase inflates the ratio: unexercised even when the ratio passes
+    assert v["ok"] and unex(v), v
+    v = dj(busy("k1", 30.0, 45.0))
+    assert v["ok"] and unex(v), v
+    v = dj(busy("k4", 30.0))  # a busy k>1 phase below the gain proves nothing
+    assert v["ok"] and unex(v), v
+    v = dj(busy("k4", 30.0, 45.0))  # above the gain it passes: a foreign build only lowers tok/s
+    assert v["ok"] and not unex(v) and v["engine"]["engine-noslots"]["shared_gain"]["stateless/4"], v
+    assert dj(busy("k4", 5.0))["fails"] == [gain]  # 5 s is still quiet (limit is exclusive)
+    assert not unex(dj(busy("k1", 5.0, 40.0)))  # the same for a k=1 phase
+    assert dj(tok("stateless/4", 31.4))["fails"] == [gain]  # 1.047 < the default gain 1.05
+    assert unex(dj(busy("k4", 5.5)))  # 5.5 s is busy
+    assert dj(busy("k4", 29.0, 31.5))["ok"] is True and not unex(dj(busy("k4", 29.0, 31.5)))
+    assert unex(dj(lambda a: (tok("stateless/4", 31.0)(a), a["phases"].pop("k4"))))  # no record for k4
     def no_host(a):
         tok("stateless/4", 31.0)(a)
         del a["phases"]
     assert dj(no_host)["ok"] and any("no host record" in u for u in dj(no_host)["unexercised"])
     zero = dj(tok("stateless/1", 0.0))  # no k=1 throughput to compare with: a fail, not a crash
     assert gain in zero["fails"], zero["fails"]
-    assert run_timed(["true"], None, None, None) == (0, 0.0)
+    assert run_timed(["true"], None, None, None)[0] == 0
+    conc_phases_self_test()
     import tempfile
-    with tempfile.TemporaryDirectory() as tmp:  # a process named rustc counts as a foreign build
-        fake = Path(tmp) / "rustc"
-        fake.symlink_to(sys.executable)
-        rc_, busy_s = run_timed([str(fake), "-c", "import time; time.sleep(2)"], None, None, None, period=0.5)
-        assert rc_ == 0 and busy_s >= 1.0, (rc_, busy_s)
+    for names, busy_ in ((["python3", "bash"], False), (["bash", "rustc"], True), (["cargo"], True)):
+        with tempfile.TemporaryDirectory() as tmp:  # a process named rustc or cargo is a foreign build
+            for i, name in enumerate(names):
+                (Path(tmp) / str(100 + i)).mkdir()
+                (Path(tmp) / str(100 + i) / "comm").write_text(name + "\n")
+            assert foreign_build_running(tmp) is busy_, names
     # intended diff 6 on an EAGLE route: positions may differ from legacy, ids may not
     shift = spec_arm("engine")
     leg50 = spec_arm("legacy")
@@ -2122,9 +2135,9 @@ def batch_self_test():
     assert not verdict["ok"] and "test load ack is not Qwen4 native MTP" in verdict["fails"]
 
 
-def foreign_build_running():
+def foreign_build_running(proc="/proc"):
     """A rustc or cargo process runs on the host: a foreign build costs a bench phase 10-24 % tok/s."""
-    for comm in Path("/proc").glob("[0-9]*/comm"):
+    for comm in Path(proc).glob("[0-9]*/comm"):
         try:
             if comm.read_text().strip() in ("rustc", "cargo"):
                 return True
@@ -2141,6 +2154,27 @@ def run_timed(cmd, env, stdout, stderr, period=1.0):
             return proc.wait(timeout=period), busy
         except subprocess.TimeoutExpired:
             busy += period * foreign_build_running()
+
+
+def conc_phases_self_test():
+    """run_conc records the foreign-build seconds per bench phase: a fake `hipfire` is busy in k=2 only."""
+    global foreign_build_running, wait_gpu_released
+    saved = foreign_build_running, wait_gpu_released
+    with tempfile.TemporaryDirectory() as tmp:
+        tmp = Path(tmp)
+        fake = tmp / "hipfire"
+        fake.write_text('#!/bin/sh\nk=""; while [ $# -gt 0 ]; do [ "$1" = --concurrency ] && k=$2; shift; done\n'
+                        f'[ "$k" = 2 ] && touch {tmp}/busy\nsleep 2.5; rm -f {tmp}/busy; exit 1\n')
+        fake.chmod(0o755)
+        foreign_build_running, wait_gpu_released = (lambda: (tmp / "busy").exists()), (lambda *a, **k: None)
+        try:
+            route = {"model": "m", "name": "t", "chat_system": True, "conc": {"k": "1,2", "runs": 1, "arms": [["engine", "batch"]],
+                                                         "args": ["--num-prompts", "1"]}}
+            arms = run_conc(types.SimpleNamespace(hipfire=str(fake), daemon="/bin/true"), route, tmp)
+        finally:
+            foreign_build_running, wait_gpu_released = saved
+    phases = arms["engine-batch"]["phases"]
+    assert phases["k1"]["foreign_build_s"] == 0.0 and 2.0 <= phases["k2"]["foreign_build_s"] <= 3.0, phases
 
 
 def host_state(own_pid=None):
@@ -3216,13 +3250,18 @@ def judge_conc(arms, c, expect_engine, eos_ids=()):
                 else:
                     r["shared_gain_ratio"][cell] = round(m["out_tok_s"] / one["out_tok_s"], 3)
                     phases = a.get("phases") or {}
-                    busy = [f"k{x}" for x in ("1", kk) if (phases.get(f"k{x}") or {}).get("foreign_build_s") is None
-                            or phases[f"k{x}"]["foreign_build_s"] > c.get("lane_drift_busy_s", 5)]
-                    if busy:
+                    busy_s = {x: (phases.get(f"k{x}") or {}).get("foreign_build_s") for x in ("1", kk)}
+                    limit, gain = c.get("lane_drift_busy_s", 5), 1 + c.get("lane_drift_min_gain", 0.05)
+                    ratio = r["shared_gain_ratio"][cell]
+                    # A foreign build only lowers a phase's tok/s. A busy k>1 phase that still beats
+                    # the gain passes; one below it proves nothing. A busy or unrecorded k=1 phase
+                    # inflates the ratio, so it proves nothing either (HIPF-965 S1).
+                    if busy_s["1"] is None or busy_s["1"] > limit or busy_s[kk] is None or (
+                            busy_s[kk] > limit and ratio < gain):
                         unexercised.append(f"{tag}: shared gain of {cell} unexercised: foreign build or no host "
-                                           f"record in {', '.join(busy)}")
+                                           f"record in k1 or k{kk}")
                     else:
-                        r["shared_gain"][cell] = r["shared_gain_ratio"][cell] >= 1 + c.get("lane_drift_min_gain", 0.05)
+                        r["shared_gain"][cell] = ratio >= gain
             t = measured.get("-".join(c.get("target") or ()), {}).get(cell)
             if t is not None and int(cell.split("/")[1]) > 1:
                 r["target"][cell] = all(m[x] is not None and t[x] is not None for x in (
