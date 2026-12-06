@@ -78,9 +78,46 @@ impl ArchModel for Inkling2Bundle {
         // record where the device state is.
         if let Some(gs) = self.gpu_state.as_mut() {
             gs.reset_session_state(gpu)?;
+            if let Some(session) = gs.session.as_mut() {
+                session.forget_live();
+            }
         }
         self.state.seq_pos = 0;
         Ok(())
+    }
+
+    fn engine_lanes_sampled(&self) -> Option<bool> {
+        Inkling2Bundle::engine_lanes_sampled(self)
+    }
+
+    fn session_cache_attached(&self) -> bool {
+        self.session().is_some()
+    }
+
+    fn session_plan_capped(
+        &self,
+        prompt: &[u32],
+        route: hipfire_runtime::session_cache::SessionRoute,
+        cap: usize,
+    ) -> usize {
+        self.session()
+            .map_or(0, |session| session.plan_capped(self, prompt, route, cap))
+    }
+
+    fn session_plan_is_live(
+        &self,
+        prompt: &[u32],
+        route: hipfire_runtime::session_cache::SessionRoute,
+        reused: usize,
+    ) -> bool {
+        self.session()
+            .is_some_and(|session| session.plan_is_live(self, prompt, route, reused))
+    }
+
+    fn session_commit(&mut self) {
+        if let Some(session) = self.gpu_state.as_mut().and_then(|gs| gs.session.as_mut()) {
+            session.commit();
+        }
     }
 
     fn mesh_family(&mut self) -> Option<&mut dyn hipfire_runtime::mesh_family::MeshFamily> {

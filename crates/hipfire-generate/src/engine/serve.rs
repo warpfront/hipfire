@@ -19,6 +19,7 @@
 
 use super::chatml::{ChatMl, ChatMlStream, Host, WireProtocol};
 use super::gemma::{Gemma4Stream, Gemma4Wire};
+use super::inkling::{InklingStream, InklingWire};
 use super::sched::{Batch, Ended, Place, Scheduler};
 use super::spec::{DraftForwards, Plan, SpecDone, SpecRequest};
 use super::{admit_budget, DoneMetrics, Exit, Fallback, Finish, Next, RequestRun, Verdict};
@@ -180,6 +181,11 @@ enum Wire {
         stop: Vec<u32>,
         stream: Gemma4Stream,
     },
+    /// Inkling-2 AR.
+    Inkling {
+        spec: InklingWire<'static>,
+        stream: InklingStream,
+    },
 }
 
 impl Wire {
@@ -195,6 +201,7 @@ impl Wire {
             Wire::Gemma {
                 max_think_tokens, ..
             } => *max_think_tokens > 0,
+            Wire::Inkling { .. } => false,
         }
     }
 
@@ -241,6 +248,13 @@ impl Wire {
                 }
                 Ok(out)
             }
+            Wire::Inkling { spec, stream } => {
+                let out = stream.emit(spec, host, token)?;
+                if out.0 != Verdict::Eos {
+                    streamed.push(token);
+                }
+                Ok(out)
+            }
         }
     }
 
@@ -252,7 +266,7 @@ impl Wire {
                 stream,
                 ..
             } => stream.window_cap(*started_in_think),
-            Wire::Gemma { .. } => None,
+            Wire::Gemma { .. } | Wire::Inkling { .. } => None,
         }
     }
 
@@ -265,6 +279,7 @@ impl Wire {
         match self {
             Wire::ChatMl { stream, .. } => stream.finish(out, length),
             Wire::Gemma { stream, .. } => stream.finish(out, id, length),
+            Wire::Inkling { stream, .. } => stream.finish(out, id, length),
         }
     }
 
@@ -292,6 +307,9 @@ impl Wire {
     }
 
     fn stamp_done(&self, done: &mut serde_json::Value, metrics: &DoneMetrics) {
+        if let Wire::Inkling { spec, .. } = self {
+            spec.stamp_done(done, metrics);
+        }
         if let Wire::Gemma {
             enable_thinking,
             max_think_tokens,
@@ -538,6 +556,9 @@ impl Driver {
             GenerationRoute::Gemma4Ar => {
                 super::gemma::render_request(m, &req).map(|ids| (ids, false))
             }
+            GenerationRoute::InklingAr => {
+                super::inkling::render_request(m, &req).map(|ids| (ids, false))
+            }
             _ => crate::fn_batch::render_request(m, &req),
         };
         let (prompt, started_in_think) = match rendered {
@@ -581,7 +602,19 @@ impl Driver {
                 return Ok(());
             }
         };
-        let wire = if route == GenerationRoute::Gemma4Ar {
+        let wire = if route == GenerationRoute::InklingAr {
+            let spec = match super::inkling::lane_wire(m) {
+                Ok(spec) => spec,
+                Err(message) => {
+                    refuse(sched, stdout, &message, "validation");
+                    return Ok(());
+                }
+            };
+            Wire::Inkling {
+                stream: InklingStream::new(&spec),
+                spec,
+            }
+        } else if route == GenerationRoute::Gemma4Ar {
             let spec = Gemma4Wire {
                 enable_thinking: super::gemma::enable_thinking(&req),
                 max_think_tokens: req.max_think_tokens,
@@ -931,8 +964,11 @@ fn admit_lane_budget(
         max_tokens,
         max_seq,
         |n, used, cap| match route {
-            // Gemma 4 emits two fewer tokens than legacy at the cap.
-            GenerationRoute::Gemma4Ar => n.min(cap.saturating_sub(used)),
+            // Gemma 4 emits two fewer tokens than legacy at the cap; Inkling-2
+            // fits as its engine singleton does (`context_fit`).
+            GenerationRoute::Gemma4Ar | GenerationRoute::InklingAr => {
+                n.min(cap.saturating_sub(used))
+            }
             // The singleton fits on the prompt alone; admission still checks the trailer.
             GenerationRoute::Qwen4Spec => fit_max_tokens_if(fit, n, prompt_len, physical_cap),
             _ => fit_max_tokens_if(fit, n, used, cap),

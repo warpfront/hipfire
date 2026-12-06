@@ -652,11 +652,15 @@ pub(crate) fn drain_qwen_batch_inbox(
                     let thinking_enabled = json.get("thinking_enabled").and_then(|v| v.as_bool());
                     let (batch_enable_thinking, batch_reasoning_effort) =
                         qwen_jinja_reasoning(thinking_enabled, raw_effort, max_think);
-                    // Qwen4Ar / Gemma4Ar: the engine driver renders the exact
+                    // Qwen4Ar / Gemma4Ar / InklingAr: the engine driver renders the exact
                     // prompt at assignment (its own template/think handling),
                     // so the shared qwen35 render must neither run nor reject.
-                    let renders_at_assignment =
-                        matches!(route, GenerationRoute::Qwen4Ar | GenerationRoute::Gemma4Ar);
+                    let renders_at_assignment = matches!(
+                        route,
+                        GenerationRoute::Qwen4Ar
+                            | GenerationRoute::Gemma4Ar
+                            | GenerationRoute::InklingAr
+                    );
                     let rendered = if renders_at_assignment {
                         Ok((Vec::new(), false))
                     } else {
@@ -2888,7 +2892,7 @@ pub fn is_vmm_batch_request_eligible(
         return engine_lane_request_eligible(msg, m, route);
     }
     let staged = qwen4_lanes_staged(m)
-        || gemma4_engine_lanes_staged(m)
+        || family_engine_lanes_staged(m)
         || m.state.as_ref().is_some_and(|s| {
             (s.as_ref() as &dyn Any)
                 .downcast_ref::<hipfire_arch_qwen35::Qwen35Bundle>()
@@ -2992,12 +2996,21 @@ pub fn vmm_route_active(vmm_batch: Option<VmmBatchParams>, m: &LoadedModel) -> b
     vmm_batch.is_some()
         && (m.qwen35().is_some_and(|b| b.vmm_store.is_some())
             || qwen4_lanes_staged(m)
-            || gemma4_engine_lanes_staged(m))
+            || family_engine_lanes_staged(m))
 }
 
-/// A Gemma 4 model whose engine lanes are staged (engine loop only).
-fn gemma4_engine_lanes_staged(m: &LoadedModel) -> bool {
-    m.gemma4().is_some_and(|b| b.engine_lanes_staged())
+/// A Gemma 4 or Inkling-2 model whose engine lanes are staged (engine loop
+/// only).
+fn family_engine_lanes_staged(m: &LoadedModel) -> bool {
+    family_engine_lanes_exact(m).is_some()
+}
+
+/// Whether every request admitted to a Gemma 4 or Inkling-2 model's staged
+/// engine lanes uses the exact one-row path; `None` without staged lanes.
+fn family_engine_lanes_exact(m: &LoadedModel) -> Option<bool> {
+    m.gemma4()
+        .and_then(|b| b.engine_lanes_exact())
+        .or_else(|| m.inkling2().and_then(|b| b.engine_lanes_exact()))
 }
 
 /// A Qwen4 model whose AR lane store is staged (`Qwen4Bundle::stage_lanes`).
@@ -3281,7 +3294,7 @@ pub fn vmm_loaded_ack(
     let Some(p) = vmm_batch else {
         return ack;
     };
-    if let Some(exact) = m.gemma4().and_then(|b| b.engine_lanes_exact()) {
+    if let Some(exact) = family_engine_lanes_exact(m) {
         let Ok(mut v) = serde_json::from_str::<serde_json::Value>(&ack) else {
             return ack;
         };

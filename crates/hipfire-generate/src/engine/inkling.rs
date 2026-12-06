@@ -80,7 +80,7 @@ impl InklingStream {
             host.id,
             token,
             // Legacy stamps the decode index, not the conversation position.
-            host.conversation.len() - host.prompt.len(),
+            host.conversation.len().saturating_sub(host.prompt.len()),
             host.t0.elapsed().as_millis() as u64,
         );
         self.frames
@@ -149,4 +149,59 @@ impl ProtocolEmit for InklingEmit<'_> {
 
     /// The Inkling-2 route keeps no assistant-turn cache.
     fn commit_turn(&mut self, _cache: &mut AsstTurnCache) {}
+}
+
+/// A batched request's prompt ids, rendered as the singleton renders them
+/// (`generate_inkling`): tool-free text chat (lane admission excludes tools).
+pub fn render_request(
+    m: &hipfire_loader::LoadedModel,
+    req: &hipfire_engine::scheduler::BatchPendingRequest,
+) -> Result<Vec<u32>, (String, &'static str)> {
+    if req.max_tokens == 0 {
+        return Err(("max_tokens must be > 0".to_string(), "validation"));
+    }
+    let msg = &req.original_msg;
+    let prompt = hipfire_runtime::tokenizer::maybe_normalize_prompt(
+        msg.get("prompt")
+            .and_then(|v| v.as_str())
+            .unwrap_or("Hello"),
+    );
+    let history = hipfire_engine::prompt::parse_generate_messages(msg)
+        .map_err(|e| (format!("invalid messages field: {e}"), "validation"))?;
+    let raw_effort = msg
+        .get("reasoning_effort")
+        .or_else(|| msg.get("thinking_mode"))
+        .and_then(|v| v.as_str());
+    let (enable_thinking, effort) = hipfire_engine::prompt::qwen_jinja_reasoning(
+        msg.get("thinking_enabled").and_then(|v| v.as_bool()),
+        raw_effort,
+        req.max_think_tokens,
+    );
+    let effort = hipfire_engine::prompt::message_frames_effort(enable_thinking, effort.as_deref());
+    crate::dense::inkling_prompt_ids(
+        m,
+        &prompt,
+        msg.get("system").and_then(|v| v.as_str()),
+        effort,
+        None,
+        history.as_deref(),
+    )
+    .map_err(|message| (message, "validation"))
+}
+
+/// The wire of a batched Inkling-2 request: no tools (lane admission
+/// excludes them), the load's frame markers and EOS.
+pub fn lane_wire(m: &hipfire_loader::LoadedModel) -> Result<InklingWire<'static>, String> {
+    let tokenizer = m.tokenizer.as_ref().ok_or("tokenizer not loaded")?;
+    let markers = MessageFrameMarkers::from_tokenizer(tokenizer)
+        .ok_or("inkling2 tokenizer lacks the message-frame protocol tokens")?;
+    let eos = m
+        .inkling2()
+        .map(|b| b.eos_tok)
+        .ok_or("inkling2 state missing")?;
+    Ok(InklingWire {
+        markers,
+        tools: None,
+        eos,
+    })
 }

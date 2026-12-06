@@ -767,10 +767,13 @@ def miscounted(rows, eos_ids):
     return sorted(k for k, r in rows.items() if isinstance(r, dict) and r.get("type") == "done" and bad(r))
 
 
-def compare(sc, a, b, spec_noise=False, positions=False, eos_ids=()):
+def compare(sc, a, b, spec_noise=False, positions=False, eos_ids=(), legacy_cold=False):
     """Diff two result lists (a = legacy, b = engine). Returns (status, notes);
-    notes are [kind, text]; status is diff|unexercised|intended|equal."""
+    notes are [kind, text]; status is diff|unexercised|intended|equal. legacy_cold:
+    the legacy loop restarts every turn cold (route key `legacy_cold`), so the
+    multi_turn reuse is judged on the engine arm, as MORE_REUSE."""
     notes = []
+    more_reuse = {**MORE_REUSE, "multi_turn": 1} if legacy_cold else MORE_REUSE
 
     def note(kind, text):
         notes.append([kind, text])
@@ -797,11 +800,11 @@ def compare(sc, a, b, spec_noise=False, positions=False, eos_ids=()):
         # coverage, judged on the legacy arm
         if sc == "eos_budget" and i == 0 and dx.get("finish_reason") != "stop":
             note(UNEXERCISED, "the probe hit its budget before EOS")
-        if sc == "multi_turn" and i > 0 and not dx.get("cached_tokens"):
+        if sc == "multi_turn" and i > 0 and not legacy_cold and not dx.get("cached_tokens"):
             note(UNEXERCISED, f"[{i}] turn reused no prefix (cached_tokens {dx.get('cached_tokens')!r})")
         # reuse the legacy loop may lack (one live session record): judged on the
         # engine arm; more reuse than legacy over the same prompt is intended
-        if sc in MORE_REUSE and i >= MORE_REUSE[sc]:
+        if sc in more_reuse and i >= more_reuse[sc]:
             cx, cy = dx.get("cached_tokens") or 0, dy.get("cached_tokens") or 0
             if not cy:
                 note(UNEXERCISED, f"[{i}] the engine reused no prefix")
@@ -919,7 +922,8 @@ def judge(res, route, tvd_max, perf=None):
         if sc == "daemon_rc":
             continue
         status, notes = compare(sc, res["legacy"][sc], res["engine"][sc], route.get("spec_noise", False),
-                                "drafter" in route.get("load", {}), route.get("eos_ids", ()))
+                                "drafter" in route.get("load", {}), route.get("eos_ids", ()),
+                                route.get("legacy_cold", False))
         scenarios[sc] = {"status": status, "notes": notes}
     sampled = sampled_checks(res)
     sampled["ok"] = (sampled["legacy_reproducible"] and sampled["engine_reproducible"]
@@ -1117,6 +1121,13 @@ def self_test():
     assert st("interleaved", lx, il[:2] + [r("c", cached_tokens=6, prefill_tokens=5)]) == "diff"
     assert st("abort_decode", [ab[0], r("x", cached_tokens=0, prefill_tokens=9)],
               [ab[0], r("x", cached_tokens=8, prefill_tokens=1)]) == "intended"
+    # legacy_cold: a legacy loop that restarts every turn cold; engine multi_turn reuse is intended
+    mc = [r("a", cached_tokens=0, prefill_tokens=5), r("b", cached_tokens=0, prefill_tokens=9)]
+    mw = [mc[0], r("b", cached_tokens=8, prefill_tokens=1)]
+    assert st("multi_turn", mc, mw) == "diff"
+    assert st("multi_turn", mc, mw, legacy_cold=True) == "intended"
+    assert st("multi_turn", mc, mc, legacy_cold=True) == "unexercised"
+    assert st("multi_turn", mc, [mc[0], r("b", cached_tokens=8, prefill_tokens=2)], legacy_cold=True) == "diff"
 
     # gates
     def arm(loop=None, tau=1.0, sweep=("abc", "bcd", "cde", "def"), repro=("p", "p"), rc=0, iso="ab"):

@@ -19,8 +19,11 @@
 
 use crate::arch_model::Inkling2Bundle;
 use crate::config::Inkling2Config;
-use crate::decode_serve::forward_plain_ar_gpu;
-use crate::gpu_prefill::{forward_prefill_gpu, prefill_chunk_rows, PrefillLogits};
+use crate::decode_serve::forward_plain_ar_device_gpu;
+use crate::gpu_prefill::{
+    forward_decode_device_head, forward_prefill_device_head, forward_prefill_gpu,
+    prefill_chunk_rows, PrefillLogits,
+};
 use hipfire_dispatch::pipeline::step_graph::{
     OpDecl, OpId, OpKind, ResourceClass, ResourceDecl, SplitRule, StateClass, StepGraph,
 };
@@ -32,11 +35,12 @@ use hipfire_runtime::multi_gpu::executor::{
     Result,
 };
 use hipfire_runtime::multi_gpu::Gpus;
+use hipfire_runtime::session_cache::{SessionDriver, SessionRoute};
 use hipfire_runtime::weight_manifest::{StateEntry, StateKind, WeightEntry};
 use rdna_compute::Gpu;
 
 /// The one band of a one-owner mesh: device 0.
-fn device(gpus: &mut Gpus) -> Result<&mut Gpu> {
+pub(crate) fn device(gpus: &mut Gpus) -> Result<&mut Gpu> {
     match gpus.devices.as_mut_slice() {
         [gpu] => Ok(gpu),
         _ => Err("an Inkling-2 load runs on a one-owner mesh".into()),
@@ -173,33 +177,54 @@ impl MeshFamily for Inkling2Bundle {
         self.gpu_state.as_ref().map_or(0, |gs| gs.seq_pos)
     }
 
-    /// As `generate_inkling` begins a turn: a cold reset (no session reuse).
+    /// Resume a restored snapshot of `reused` rows ([`crate::session`]) or,
+    /// at 0, start cold as `generate_inkling` does.
     fn begin_prompt(&mut self, gpus: &mut Gpus, prompt: &[u32], reused: usize) -> Result<()> {
-        if reused != 0 {
+        if reused >= prompt.len() {
             return Err(format!(
-                "inkling2 keeps no session state; cannot reuse {reused} of {} prompt tokens",
+                "inkling2 prefill: reusing {reused} of {} prompt tokens leaves nothing to compute",
                 prompt.len()
             ));
         }
         let gpu = device(gpus)?;
-        self.reset_session_state(gpu)
+        match self.with_session(|session, bundle| {
+            session.begin(gpu, bundle, prompt, SessionRoute::Ar, reused, false)
+        }) {
+            Some(result) => result.map(drop),
+            None if reused == 0 => self.reset_session_state(gpu),
+            None => Err(format!(
+                "inkling2 session cache is not attached; cannot reuse {reused} tokens"
+            )),
+        }
     }
 
-    /// The legacy chunk: the load's prefill block rows (one row without the
-    /// blocked prefill), so the same chunks run the same forwards.
+    /// The legacy chunk (the load's prefill block rows, one row without the
+    /// blocked prefill), cut at the next snapshot boundary.
     fn next_prompt_rows(&mut self, gpus: &mut Gpus, prompt: &[u32]) -> Result<usize> {
         let gpu = device(gpus)?;
         let chunk = prefill_chunk_rows(self, gpu).max(1);
-        Ok(chunk.min(prompt.len().saturating_sub(self.position())))
+        let position = self.position();
+        let stop = self
+            .session()
+            .and_then(SessionDriver::next_boundary)
+            .unwrap_or(prompt.len())
+            .min(prompt.len());
+        Ok(chunk.min(stop.saturating_sub(position)))
     }
 
-    fn prompt_rows_done(&mut self, _gpus: &mut Gpus, _prompt: &[u32], _end: usize) -> Result<()> {
-        Ok(())
+    fn prompt_rows_done(&mut self, gpus: &mut Gpus, prompt: &[u32], end: usize) -> Result<()> {
+        if self.session().and_then(SessionDriver::next_boundary) != Some(end) {
+            return Ok(());
+        }
+        let gpu = device(gpus)?;
+        self.with_session(|session, bundle| session.at_boundary(gpu, bundle, &prompt[..end]))
+            .unwrap_or(Ok(()))
     }
 
-    /// No session boundary: the chunks between queue back to back.
-    fn prompt_epoch_drains(&self, _end: usize) -> bool {
-        false
+    /// Only a snapshot boundary needs the drain; the chunks between queue back
+    /// to back.
+    fn prompt_epoch_drains(&self, end: usize) -> bool {
+        self.session().and_then(SessionDriver::next_boundary) == Some(end)
     }
 
     fn prepare_epoch(&mut self, _gpus: &mut Gpus, _route: MeshRoute, rows: usize) -> Result<usize> {
@@ -230,6 +255,13 @@ impl MeshFamily for Inkling2Bundle {
             gs.engine_logits = logits;
         }
         r
+    }
+
+    /// The staged engine lanes (`serve.vmm_batch` on the engine loop).
+    fn mesh_lanes(&mut self) -> Option<&mut dyn hipfire_runtime::mesh_family::MeshLanes> {
+        self.engine_lanes_sampled()
+            .is_some()
+            .then_some(self as &mut dyn hipfire_runtime::mesh_family::MeshLanes)
     }
 }
 
@@ -295,35 +327,34 @@ impl MeshStepBindings for Inkling2MeshBindings<'_> {
         }
         self.ran = true;
         let position = epoch.start_position;
-        match (epoch.route, self.tokens) {
-            (MeshRoute::Decode, &[token]) => {
-                forward_plain_ar_gpu(self.bundle, gpu, token, position, self.logits)?
-            }
-            (_, tokens) => {
-                let logits = match self.head {
-                    Some(_) => PrefillLogits::Last(&mut *self.logits),
-                    None => PrefillLogits::None,
-                };
-                forward_prefill_gpu(self.bundle, gpu, tokens, position, logits)?
-            }
-        }
         if let Some(head) = self.head {
-            let vocab = self.bundle.config.unpadded_vocab_size;
-            if self.logits.len() != vocab {
-                return Err(format!(
-                    "inkling2 mesh head: {} logits, vocabulary {vocab}",
-                    self.logits.len()
-                ));
+            match (epoch.route, self.tokens) {
+                // A load with lanes decodes the eager row its lanes run
+                // (`crate::lanes`), so a one-row lane step is the resident row.
+                (MeshRoute::Decode, &[token]) if self.bundle.engine_lanes_sampled().is_some() => {
+                    forward_decode_device_head(self.bundle, gpu, token, position, head.logits)?;
+                }
+                (MeshRoute::Decode, &[token]) => {
+                    forward_plain_ar_device_gpu(
+                        self.bundle,
+                        gpu,
+                        token,
+                        position,
+                        head.logits,
+                        self.logits,
+                    )?;
+                }
+                (_, tokens) => {
+                    forward_prefill_device_head(self.bundle, gpu, tokens, position, head.logits)?;
+                }
             }
-            // SAFETY: an f32 slice viewed as its bytes (no padding, u8 align 1).
-            let bytes =
-                unsafe { std::slice::from_raw_parts(self.logits.as_ptr().cast::<u8>(), vocab * 4) };
-            gpu.memcpy_htod_auto(&head.logits.buf, bytes)
-                .map_err(|e| format!("inkling2 mesh head logits: {e:?}"))?;
             if let Some(top1) = head.top1 {
+                let vocab = self.bundle.config.unpadded_vocab_size;
                 gpu.argmax_f32_batched(head.logits, top1, vocab, 1)
                     .map_err(|e| format!("inkling2 mesh head argmax: {e:?}"))?;
             }
+        } else {
+            forward_prefill_gpu(self.bundle, gpu, self.tokens, position, PrefillLogits::None)?;
         }
         Ok(())
     }

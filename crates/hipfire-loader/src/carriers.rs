@@ -14184,7 +14184,37 @@ impl Carrier for Inkling2Carrier {
             }
             hipfire_config::load_summary::note(hipfire_config::load_summary::Facet::SpecOff, note);
         }
+        let session_domain = match &src {
+            ModelSource::Hfq(hfq) => Some(hipfire_runtime::serve_contract::CacheDomain::for_model(
+                hfq,
+                &meta.tokenizer,
+                meta.chat_template.as_deref(),
+                "inkling2",
+                ctx.gpu.device_id,
+            )),
+            ModelSource::Dir(_) => None,
+        };
         let mut bundle = hipfire_arch_inkling2::load_inkling2_bundle(src, ctx)?;
+        // The engine loop's prompt snapshots (the legacy route restarts cold
+        // every turn and never reads them).
+        let session_budget = hipfire_config::memory::session_cache_bytes();
+        let snapshots = hipfire_runtime::session_cache::SessionState::snapshot_scope(
+            &bundle,
+            hipfire_runtime::session_cache::SessionRoute::Ar,
+        )
+        .is_some();
+        if let Some(domain) = session_domain.filter(|_| session_budget > 0 && snapshots) {
+            bundle.attach_session_cache(hipfire_runtime::session_cache::SessionCache::new(
+                domain,
+                session_budget,
+            ));
+            eprintln!(
+                "  inkling2 session cache: {} MiB budget, {} MiB per {}-token snapshot",
+                session_budget >> 20,
+                bundle.session_snapshot_bytes() >> 20,
+                hipfire_arch_inkling2::session::SESSION_STRIDE,
+            );
+        }
         // Load summary states the route that actually runs: the KV codec the
         // load holds (F16 unless `--kv-mode q8` was admitted) and the prefill
         // route (blocked at the rung the load's VRAM admitted, or one prompt
