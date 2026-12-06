@@ -2085,13 +2085,13 @@ for n in 2 4; do HIPFIRE_EMULATE_GPUS=$n HIPFIRE_QWEN4_DEV_ARTIFACT=<tiny-dense-
 ```
 
 The second use is Qwen3.5/3.6/3.8 dense prefill and decode (`qwen35::mesh_tp`,
-#927 item 4), with the hand dense-TP route's work split. Each rank holds an
-even contiguous block of the query, KV, DeltaNet key and value heads and of
-the FFN intermediate (`tp_rank_layouts`, loaded through
-`load_weights_dense_tp_rank`; uneven TP3/TP5 layouts are refused). Each
-layer's mixer (`SplitRule::HeadMixer`: whole input, head-split input
-projections and state, `RowShard { axis: 1 }` output projection) and its
-`GatedMlp` each write the rank's partial, and the residual `Accumulate` after
+#927 item 4), with the hand dense-TP route's work split. Each rank holds a
+contiguous slice of the query, KV, DeltaNet key and value heads and of
+the FFN intermediate. The loader uses the hand route's rank layouts and
+weight slices. On uneven layouts, the manifest records the exact intervals.
+If ranks share a query group, each rank keeps a copy of that group's KV head.
+Each layer's mixer (`SplitRule::HeadMixer`) and `GatedMlp` read the full
+residual and write a partial result. The residual `Accumulate` after
 each becomes one rank-ordered `AllReduceAdd` into `x`: two reductions per
 layer, as in the hand route. A decode epoch is one token; a prefill epoch is
 up to the rank's batch-scratch rows (the provisioned `max_bytes` must hold
@@ -2153,10 +2153,10 @@ default; also unset or empty) loads the generic mesh route whenever it admits
 the load, else the hand route (`load_model_tp_qwen35_dense`,
 `EpArch::Qwen35DenseTp`) with the log line
 `[loader] dense qwen TP route=auto -> hand: <reason>`; the reasons are
-`speculation.mtp = on` (the mesh route has no MTP verify) and an uneven
-head/FFN split (TP3/TP5). `mesh` forces the mesh route and refuses MTP and
-uneven splits; `hand` is the rollback to the hand route. Any other value is a
-load error naming the accepted values (`parse_dense_tp_route` /
+`speculation.mtp = on` (the mesh route does not serve MTP) and an uneven
+head/FFN split (TP3/TP5). `mesh` forces the mesh route, including uneven
+layouts, but still refuses MTP. Use `hand` to select the reference route.
+Any other value is a load error (`parse_dense_tp_route` /
 `resolve_dense_tp_route`, `crates/hipfire-loader/src/lib.rs`). The mesh load
 builds one `Qwen35TpRank` per device (`EpArch::Qwen35MeshTp`),
 prepares the TP2 whole-token graph exactly as the hand loader does (signal
