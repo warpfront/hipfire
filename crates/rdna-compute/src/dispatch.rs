@@ -1854,6 +1854,8 @@ pub struct Gpu {
     #[cfg(feature = "lab")]
     lab_kernel_fault: LabKernelFaultCountdown,
     #[cfg(feature = "lab")]
+    pub(crate) lab_a8_stale_down_sidecar: bool,
+    #[cfg(feature = "lab")]
     lab_projection_observer: Option<Arc<LabProjectionObserver>>,
     #[cfg(feature = "lab")]
     lab_launch_observer: Option<Arc<LabLaunchObserver>>,
@@ -2855,6 +2857,15 @@ impl Gpu {
         self.lab_kernel_fault.disarm()
     }
 
+    /// Planted fault (oracle positive control): while armed, the A8 down producer
+    /// ([`Gpu::qwen4_moe_rotate128_i8`]) reserves its sidecar generation but launches nothing, so the
+    /// down GEMM consumes the bytes the previous generation (the gate/up sidecar) left in the shared
+    /// int8 scratch: a stale scratch generation.
+    #[cfg(feature = "lab")]
+    pub fn lab_plant_a8_stale_down_sidecar(&mut self, armed: bool) {
+        self.lab_a8_stale_down_sidecar = armed;
+    }
+
     /// Allocate the strict kernel-timing event pool outside the measured
     /// window. Errors when a pool is already held so a prepared pool is never
     /// silently dropped (event-destroy errors would be unobservable under Drop).
@@ -3448,6 +3459,8 @@ impl Gpu {
             last_kernel: None,
             #[cfg(feature = "lab")]
             lab_kernel_fault: LabKernelFaultCountdown::default(),
+            #[cfg(feature = "lab")]
+            lab_a8_stale_down_sidecar: false,
             #[cfg(feature = "lab")]
             lab_projection_observer: None,
             #[cfg(feature = "lab")]

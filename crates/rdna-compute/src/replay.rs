@@ -1139,6 +1139,45 @@ fn pointer_effects(kernel: &str) -> Option<Vec<PointerEffect>> {
             write(56),
         ]);
     }
+    // Qwen4 A8 (int8 per-128 activation) expert chain. The FWHT256 gate/up producer
+    // (`mq_rotate_x_i8_*`: x_in, x_out [nullable, then skipped], signs1, signs2, Xq, K, N)
+    // and the FWHT128 down producer (`qwen4_moe_rotate128_i8`: h, sorted, Xq, signs1, signs2,
+    // K, P, L) read their inputs and write the `block_i8_128` sidecar; the grouped GEMMs
+    // (`qwen4_moe_ep_a8_{gate_up,down}[_planar]_nt{1,2}`: expert_weight_ptrs, tile_ids,
+    // sorted_slot_index, Xq read; Y_grouped write, then M, K, x_row_div, m_total, x_src_rows,
+    // n_experts) are the same ABI for both stages and both weight layouts.
+    if matches!(kernel, "mq_rotate_x_i8_gfx12" | "mq_rotate_x_i8_gfx11") {
+        return Some(vec![read(0), write(8), read(16), read(24), write(32)]);
+    }
+    if kernel == "qwen4_moe_rotate128_i8" {
+        return Some(vec![read(0), read(8), write(16), read(24), read(32)]);
+    }
+    if matches!(
+        kernel,
+        "qwen4_moe_ep_a8_gate_up_nt1"
+            | "qwen4_moe_ep_a8_gate_up_nt2"
+            | "qwen4_moe_ep_a8_gate_up_planar_nt1"
+            | "qwen4_moe_ep_a8_gate_up_planar_nt2"
+            | "qwen4_moe_ep_a8_down_nt1"
+            | "qwen4_moe_ep_a8_down_nt2"
+            | "qwen4_moe_ep_a8_down_planar_nt1"
+            | "qwen4_moe_ep_a8_down_planar_nt2"
+    ) {
+        return Some(vec![read(0), read(8), read(16), read(24), write(32)]);
+    }
+    // Grouped BF16-input down combine (v1 and v2 twins, all arches): y_grouped, inverse_perm,
+    // topk_weights read; x_residual is updated in place (`+=`), recorded as a write; then
+    // dim, k_top, grouped_rows, n_tokens.
+    if matches!(
+        kernel,
+        "moe_down_combine_grouped_bf16in_pm_gfx1201"
+            | "moe_down_combine_grouped_bf16in_pm_gfx1100"
+            | "moe_down_combine_grouped_bf16in_pm_gfx1151"
+            | "moe_down_combine_grouped_bf16in_pm_gfx1150"
+            | "moe_down_combine_grouped_bf16in_v2_pm_gfx1201"
+    ) {
+        return Some(vec![read(0), read(8), read(16), write(24)]);
+    }
     if kernel == "fused_rmsnorm_proj4_mq4g256v2_fold_gfx1201" {
         // A0..A3 weights, x, norm weight, signs1, signs2 (read); y0..y3 and
         // the rotated x_rot (write). A qkv (3-source) launch passes A3/y3 as
@@ -2109,6 +2148,38 @@ fn expected_kernarg_bytes(kernel: &str) -> Option<usize> {
             | "gemv_mixed_moe_down_k8_indexed_batched_expanded"
     ) {
         return Some(64);
+    }
+    // Qwen4 A8 expert chain: 5 ptr + K,N = 48 explicit bytes; 5 ptr + K,P,L = 52, padded to 16 B;
+    // 5 ptr + M,K,x_row_div,m_total,x_src_rows,n_experts = 64 (already 16 B aligned).
+    if matches!(kernel, "mq_rotate_x_i8_gfx12" | "mq_rotate_x_i8_gfx11") {
+        return Some(48);
+    }
+    if kernel == "qwen4_moe_rotate128_i8" {
+        return Some(64);
+    }
+    if matches!(
+        kernel,
+        "qwen4_moe_ep_a8_gate_up_nt1"
+            | "qwen4_moe_ep_a8_gate_up_nt2"
+            | "qwen4_moe_ep_a8_gate_up_planar_nt1"
+            | "qwen4_moe_ep_a8_gate_up_planar_nt2"
+            | "qwen4_moe_ep_a8_down_nt1"
+            | "qwen4_moe_ep_a8_down_nt2"
+            | "qwen4_moe_ep_a8_down_planar_nt1"
+            | "qwen4_moe_ep_a8_down_planar_nt2"
+    ) {
+        return Some(64);
+    }
+    // Grouped BF16-input down combine: 4 ptr + dim,k_top,grouped_rows,n_tokens = 48 bytes.
+    if matches!(
+        kernel,
+        "moe_down_combine_grouped_bf16in_pm_gfx1201"
+            | "moe_down_combine_grouped_bf16in_pm_gfx1100"
+            | "moe_down_combine_grouped_bf16in_pm_gfx1151"
+            | "moe_down_combine_grouped_bf16in_pm_gfx1150"
+            | "moe_down_combine_grouped_bf16in_v2_pm_gfx1201"
+    ) {
+        return Some(48);
     }
     if kernel == "fused_rmsnorm_proj4_mq4g256v2_fold_gfx1201" {
         // 13 ptr + m0..m3 + nw + eps = 128 explicit bytes (no hidden arguments).
@@ -6065,6 +6136,12 @@ impl ReplayController {
 
     pub fn set_verify_routes_recordable(&mut self, on: bool) {
         self.verify_routes_recordable = on;
+    }
+
+    /// Whether this controller admits the eager-only verify routes into its recording
+    /// ([`Self::set_verify_routes_recordable`]): true only for a Qwen4 verify key.
+    pub fn verify_routes_recordable(&self) -> bool {
+        self.verify_routes_recordable
     }
 
     /// A recording that must keep the incumbent kernels of the eager-only
@@ -10876,6 +10953,98 @@ mod tests {
             } else {
                 assert_eq!(got[3].mode, RecordedAccessMode::Read);
             }
+        }
+    }
+
+    // The Qwen4 A8 expert chain is recordable only with a typed contract per producer and GEMM
+    // entry: the padded recorded kernarg length is the real blob the launchers build.
+    #[test]
+    fn qwen4_a8_chain_symbols_have_resource_contracts() {
+        fn blob(ptrs: usize, scalars: usize) -> usize {
+            let mut b = hip_bridge::KernargBlob::new();
+            for _ in 0..ptrs {
+                b.push_ptr(std::ptr::null());
+            }
+            for _ in 0..scalars {
+                b.push_i32(0);
+            }
+            b.pad_to(16);
+            b.len()
+        }
+        let modes = |kernel: &str| -> Vec<(usize, RecordedAccessMode)> {
+            pointer_effects(kernel)
+                .unwrap_or_else(|| panic!("{kernel}: no pointer contract"))
+                .iter()
+                .map(|e| (e.offset, e.mode))
+                .collect()
+        };
+        use RecordedAccessMode::{Read, Write};
+        for kernel in ["mq_rotate_x_i8_gfx12", "mq_rotate_x_i8_gfx11"] {
+            assert_eq!(expected_kernarg_bytes(kernel), Some(blob(5, 2)));
+            assert_eq!(
+                modes(kernel),
+                [(0, Read), (8, Write), (16, Read), (24, Read), (32, Write)]
+            );
+        }
+        assert_eq!(
+            expected_kernarg_bytes("qwen4_moe_rotate128_i8"),
+            Some(blob(5, 3))
+        );
+        assert_eq!(
+            modes("qwen4_moe_rotate128_i8"),
+            [(0, Read), (8, Read), (16, Write), (24, Read), (32, Read)]
+        );
+        for planar in [false, true] {
+            for nt in crate::qwen4_moe_ep_a8::EP_A8_GATE_UP_NTS {
+                let kernel = crate::qwen4_moe_ep_a8::ep_a8_gate_up_symbol(planar, nt).unwrap();
+                assert_eq!(expected_kernarg_bytes(kernel), Some(blob(5, 6)), "{kernel}");
+                assert_eq!(
+                    modes(kernel),
+                    [(0, Read), (8, Read), (16, Read), (24, Read), (32, Write)]
+                );
+            }
+            for nt in crate::qwen4_moe_ep_a8::EP_A8_DOWN_NTS {
+                let kernel = crate::qwen4_moe_ep_a8::ep_a8_down_symbol(planar, nt).unwrap();
+                assert_eq!(expected_kernarg_bytes(kernel), Some(blob(5, 6)), "{kernel}");
+                assert_eq!(
+                    modes(kernel),
+                    [(0, Read), (8, Read), (16, Read), (24, Read), (32, Write)]
+                );
+            }
+        }
+    }
+
+    // The grouped BF16-input down combine twins carry a typed contract: the A8 verify window
+    // records the v2 entry once per layer.
+    #[test]
+    fn moe_down_combine_grouped_bf16in_has_resource_contract() {
+        use RecordedAccessMode::{Read, Write};
+        let mut b = hip_bridge::KernargBlob::new();
+        for _ in 0..4 {
+            b.push_ptr(std::ptr::null());
+        }
+        for _ in 0..4 {
+            b.push_i32(0);
+        }
+        b.pad_to(16);
+        for kernel in [
+            crate::moe_slot_ops::MOE_DOWN_COMBINE_BF16IN_PM_GFX1201_SYMBOL,
+            crate::moe_slot_ops::MOE_DOWN_COMBINE_BF16IN_PM_GFX1100_SYMBOL,
+            crate::moe_slot_ops::MOE_DOWN_COMBINE_BF16IN_PM_GFX1151_SYMBOL,
+            crate::moe_slot_ops::MOE_DOWN_COMBINE_BF16IN_PM_GFX1150_SYMBOL,
+            crate::moe_slot_ops::MOE_DOWN_COMBINE_BF16IN_V2_PM_GFX1201_SYMBOL,
+        ] {
+            assert_eq!(expected_kernarg_bytes(kernel), Some(b.len()), "{kernel}");
+            let modes: Vec<_> = pointer_effects(kernel)
+                .unwrap_or_else(|| panic!("{kernel}: no pointer contract"))
+                .iter()
+                .map(|e| (e.offset, e.mode))
+                .collect();
+            assert_eq!(
+                modes,
+                [(0, Read), (8, Read), (16, Read), (24, Write)],
+                "{kernel}"
+            );
         }
     }
 

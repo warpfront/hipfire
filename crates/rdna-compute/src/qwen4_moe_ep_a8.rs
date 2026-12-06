@@ -418,7 +418,44 @@ impl Gpu {
                 crate::prefill_invariant::WIDE_VERIFY_MAX_ROWS.saturating_mul(k_top),
             )?;
         }
-        Ok(())
+        // Everything the chain would otherwise compile, load or upload on first use (module
+        // builds, the FWHT sign tables) happens here, never inside a Redline recording window.
+        self.prewarm_qwen4_moe_ep_a8()
+    }
+
+    /// Load every kernel entry of the A8 chain (both producers and the eight GEMM entries, planar
+    /// or not) and the FWHT sign tables of both producers, so a first launch inside a recording
+    /// window compiles nothing, allocates nothing and records no upload. Exact gfx1201 only.
+    pub fn prewarm_qwen4_moe_ep_a8(&mut self) -> HipResult<()> {
+        if !self.arch_caps.is_gfx1201() {
+            return Ok(());
+        }
+        self.bind_thread()?;
+        self.ensure_mq_signs()?;
+        self.ensure_mq_signs_128()?;
+        self.ensure_kernel(
+            "mq_rotate_x_i8_gfx12",
+            kernels::MQ_ROTATE_X_I8_GFX12_SRC,
+            "mq_rotate_x_i8_gfx12",
+        )?;
+        self.ensure_kernel(
+            EP_A8_ROTATE128_MODULE,
+            kernels::QWEN4_MOE_ROTATE128_I8_SRC,
+            EP_A8_ROTATE128_SYMBOL,
+        )?;
+        for planar in [false, true] {
+            for nt in EP_A8_GATE_UP_NTS {
+                let func = ep_a8_gate_up_symbol(planar, nt)
+                    .ok_or_else(|| err("prewarm: unbuilt gate/up tile-run width"))?;
+                self.ensure_kernel(EP_A8_GEMM_MODULE, kernels::QWEN4_MOE_EP_A8_SRC, func)?;
+            }
+            for nt in EP_A8_DOWN_NTS {
+                let func = ep_a8_down_symbol(planar, nt)
+                    .ok_or_else(|| err("prewarm: unbuilt down tile-run width"))?;
+                self.ensure_kernel(EP_A8_GEMM_MODULE, kernels::QWEN4_MOE_EP_A8_SRC, func)?;
+            }
+        }
+        self.prewarm_moe_down_combine()
     }
 
     /// Gate/up A8 producer of the EP chain: [`Gpu::qwen4_moe_rotate256_i4`]'s FWHT256 with the
@@ -478,6 +515,10 @@ impl Gpu {
             EP_A8_ROTATE128_SYMBOL,
         )?;
         let reservation = self.reserve_int8_mmq(ep_a8_down_reserve_k(k), total_slots)?;
+        #[cfg(feature = "lab")]
+        if self.lab_a8_stale_down_sidecar {
+            return Ok(Int8MmqPrepared::from_reservation(reservation));
+        }
         let hp = h.buf.as_ptr();
         let sp = sorted.buf.as_ptr();
         let xp = reservation.ptr();

@@ -5015,6 +5015,43 @@ impl Qwen4State {
         self.row_capture_rows
     }
 
+    /// Lab: every region an armed `rows`-row verify writes beyond the live
+    /// state, as views: per GDN layer the write-half state slots, the conv
+    /// inputs and the recurrence inputs; per QSA slot the selection capture.
+    /// The verify-key oracle poisons them before a run and digests them
+    /// after it, so a write the retained route skipped cannot hide.
+    #[cfg(feature = "lab")]
+    pub fn lab_capture_regions(&mut self, rows: usize) -> Vec<(String, GpuTensor)> {
+        let armed = std::mem::replace(&mut self.row_capture_armed, true);
+        let mut out = Vec::new();
+        for slot in 0..self.gdn.len() {
+            if let Some(capture) = self.gdn_row_capture(slot, rows) {
+                out.push((
+                    format!("gdn{slot}.states"),
+                    capture.states.sub_offset(0, capture.states.numel()),
+                ));
+                out.push((
+                    format!("gdn{slot}.inputs"),
+                    capture.inputs.sub_offset(0, capture.inputs.numel()),
+                ));
+                out.push((
+                    format!("gdn{slot}.recurrence"),
+                    capture.recurrence.sub_offset(0, capture.recurrence.numel()),
+                ));
+            }
+        }
+        for slot in 0..self.qsa.len() {
+            if let Some(selection) = self.qsa_selection_capture(slot, rows) {
+                out.push((
+                    format!("qsa{slot}.selection"),
+                    selection.sub_offset(0, selection.numel()),
+                ));
+            }
+        }
+        self.row_capture_armed = armed;
+        out
+    }
+
     /// First ring slot an armed verify writes: the half without the live slot.
     fn capture_base(&self, live: usize) -> usize {
         if live < self.row_capture_rows {

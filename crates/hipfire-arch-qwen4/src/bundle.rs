@@ -3258,6 +3258,123 @@ impl Qwen4Bundle {
             .and_then(|forward| forward.last_verify_reference)
     }
 
+    /// Lab: pause (`true`) or resume the verify keys (`HIPFIRE_QWEN4_VERIFY_TAPE_ROWS`):
+    /// paused, a verify window is the keys-armed eager route (every tile still latches the
+    /// recorded QSA reference). Errors when the knob armed no keys.
+    #[cfg(feature = "lab")]
+    pub fn lab_pause_verify_keys(&mut self, paused: bool) -> Result<(), String> {
+        let forward = self.execution.as_mut().ok_or("no forward resources")?;
+        if forward.lab_pause_verify_keys(paused) {
+            Ok(())
+        } else {
+            Err("HIPFIRE_QWEN4_VERIFY_TAPE_ROWS armed no verify keys".into())
+        }
+    }
+
+    /// Lab: what the verify key of `rows` at the live GDN slot does with its next
+    /// forward at the live position.
+    #[cfg(feature = "lab")]
+    pub fn lab_verify_key_window(
+        &self,
+        gpu: &Gpu,
+        rows: usize,
+    ) -> Option<rdna_compute::retained_keys::KeyWindow> {
+        let slot = self
+            .state
+            .gdn
+            .first()
+            .map(|layer| layer.recurrent.buf.as_ptr() as usize)?;
+        self.execution
+            .as_ref()?
+            .lab_verify_key_window(gpu, rows, slot, self.state.position)
+    }
+
+    /// Lab: `(rows, identity, stats)` of every verify key and the `(rows, identity)` of the keys
+    /// still pending a recording.
+    #[cfg(feature = "lab")]
+    #[allow(clippy::type_complexity)]
+    pub fn lab_verify_key_report(
+        &self,
+    ) -> Option<(
+        Vec<(usize, usize, rdna_compute::retained_keys::KeyStats)>,
+        Vec<(usize, usize)>,
+    )> {
+        self.execution.as_ref()?.lab_verify_key_report()
+    }
+
+    /// Lab: every region a `rows`-row verify writes besides the live state (capture-ring write
+    /// half, conv / recurrence inputs, QSA selection capture, speculative logits / argmax / wide
+    /// hidden rows, PLE normed rows), as `(name, view)`.
+    #[cfg(feature = "lab")]
+    pub fn lab_window_regions(&mut self, rows: usize) -> Vec<(String, GpuTensor)> {
+        let mut regions = self.state.lab_capture_regions(rows);
+        let vocab = self.config.vocab_size;
+        let wide = self.config.hc_count * self.config.hidden_size;
+        if let Some(t) = &self.spec_logits {
+            regions.push(("spec_logits".into(), t.sub_offset(0, rows * vocab)));
+        }
+        if let Some(t) = &self.spec_top1 {
+            regions.push((
+                "spec_top1".into(),
+                t.sub_offset(0, rows * std::mem::size_of::<i32>() / t.dtype.size()),
+            ));
+        }
+        if let Some(t) = &self.spec_hidden {
+            regions.push(("spec_hidden".into(), t.sub_offset(0, rows * wide)));
+        }
+        if let Some(forward) = self.execution.as_ref() {
+            for (name, t) in forward.lab_window_scratch() {
+                regions.push((name.into(), t.sub_offset(0, t.numel())));
+            }
+        }
+        regions
+    }
+
+    /// Lab: fill every [`Self::lab_window_regions`] byte with `byte`. The regions of the live
+    /// state are never in it (the write half is the half the live slot is not in). Returns the
+    /// bytes poisoned.
+    #[cfg(feature = "lab")]
+    pub fn lab_window_poison(
+        &mut self,
+        gpu: &mut Gpu,
+        rows: usize,
+        byte: u8,
+    ) -> Result<usize, String> {
+        gpu.hip.device_synchronize().map_err(|e| e.to_string())?;
+        let mut total = 0;
+        for (name, t) in self.lab_window_regions(rows) {
+            gpu.hip
+                .memset(&t.buf, i32::from(byte), t.byte_size())
+                .map_err(|e| format!("poison {name}: {e}"))?;
+            total += t.byte_size();
+        }
+        gpu.hip.device_synchronize().map_err(|e| e.to_string())?;
+        Ok(total)
+    }
+
+    /// Lab: SHA-256 of every [`Self::lab_window_regions`] region, `(name, hex)`.
+    #[cfg(feature = "lab")]
+    pub fn lab_window_digest(
+        &mut self,
+        gpu: &mut Gpu,
+        rows: usize,
+    ) -> Result<Vec<(String, String)>, String> {
+        use sha2::{Digest, Sha256};
+        gpu.hip.device_synchronize().map_err(|e| e.to_string())?;
+        let mut out = Vec::new();
+        for (name, t) in self.lab_window_regions(rows) {
+            let bytes = gpu
+                .download_raw_bytes(&t)
+                .map_err(|e| format!("digest {name}: {e}"))?;
+            let hex: String = Sha256::digest(&bytes)
+                .iter()
+                .map(|b| format!("{b:02x}"))
+                .collect();
+            out.push((name, hex));
+        }
+        Ok(out)
+    }
+
     /// Checked device allocation plan for this loaded owner's capture ring,
     /// both halves and all retained inputs/output/table, not a measured peak.
     #[cfg(feature = "lab")]

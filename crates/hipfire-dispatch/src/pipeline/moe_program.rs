@@ -5150,7 +5150,7 @@ pub(super) fn select_prefill(
 // the scatter, gate/up, down and combine can never disagree and no stage falls
 // back after an expert IU4 launch. Every capacity, scratch and shape check is part
 // of that one pure decision and precedes the first IU4 launch; hipGraph capture and
-// host-mapped experts are admitted, only Redline recording is excluded.
+// host-mapped experts are admitted, a Redline recording only for the A8 few-row verify window.
 
 use crate::families::moe_expert_iu4::{
     expert_iu4_admission, ExpertIu4Inputs, ExpertIu4Reject, ExpertIu4Spec, ExpertNumerics,
@@ -5200,8 +5200,8 @@ pub(super) enum ExpertIu4Exclusion {
     /// route needs.
     Capacity(&'static str),
     /// A Redline replay recording is capturing this call (not a hipGraph capture,
-    /// which is admitted). Plain-AR decode is the only recorded forward, so a
-    /// prefill-sized call never meets it in the shipped lifecycle.
+    /// which is admitted) and the call is not the A8 few-row verify window
+    /// ([`EXPERT_A8_RECORDED_VERIFY_ROWS`]), the one recorded shape of this route.
     RedlineRecording,
     /// The A8 chain launches only eagerly: a hipGraph capture (capture, verify or replay) is
     /// excluded, the int8 producers' sidecar generation is host state a captured launch cannot replay.
@@ -5331,6 +5331,10 @@ pub(super) struct ExpertIu4CallShape {
     pub(super) staged_expert_tables: bool,
     /// A Redline recording is capturing this call (not a hipGraph capture).
     pub(super) redline_recording: bool,
+    /// The recording is a Qwen4 verify key's controller ([`Gpu::replay`] admits the eager-only
+    /// verify routes, `ReplayController::verify_routes_recordable`): the only recording the A8
+    /// few-row verify shape is admitted into.
+    pub(super) verify_key_recording: bool,
     /// An activation capture or SwiGLU tap is installed: refuses the A8 numerics only (the opt-in A4
     /// numerics keep their own, long-standing behavior under a tap).
     pub(super) observer_hook: bool,
@@ -5523,10 +5527,26 @@ pub(super) fn expert_iu4_capacity(
     Ok(())
 }
 
+/// The few-row verify window the A8 expert chain may run inside a verify key's recording: the
+/// native-MTP verify forward (`R = 1 + K`, 2..=8 rows). Its launch list is the eager one (fixed
+/// worst-case grids, no host readback, scratch reserved and kernels loaded at load) and every kernel
+/// of it has a typed replay contract. Any other row count under a recording, and any recording that
+/// is not a verify key's (the AR tape), keeps the incumbent route.
+pub(super) const EXPERT_A8_RECORDED_VERIFY_ROWS: std::ops::RangeInclusive<usize> = 2..=8;
+
+/// Whether a call under a live Redline recording is the recordable A8 verify shape: a verify
+/// key's controller, the A8 numerics, 2..=8 rows.
+fn a8_recorded_verify(shape: &ExpertIu4CallShape, spec: &ExpertIu4Spec, rows: usize) -> bool {
+    shape.verify_key_recording
+        && spec.numerics == ExpertNumerics::SymmetricA8Bf16SlotsF32OrderedCombine
+        && EXPERT_A8_RECORDED_VERIFY_ROWS.contains(&rows)
+}
+
 /// The pure verdict. Order: unbound; [`expert_iu4_admission`] (requested, spec,
 /// headers verified, Path 2, row floor [`EXPERT_IU4_MIN_ROWS`], tags, AWQ; hipGraph
 /// capture and host-mapped experts are admitted); the call-shape exclusions (incl.
-/// Redline recording); spec/geometry agreement; activation dtype; operand
+/// Redline recording, except the A8 few-row verify shape of a verify key, [`a8_recorded_verify`]);
+/// spec/geometry agreement; activation dtype; operand
 /// capacity; reserved scratch. An exclusion is reported only after admission
 /// accepted, so a Path-2 EP call is never labelled `NotPath2`.
 pub(super) fn decide_expert_iu4(f: &ExpertIu4Facts) -> ExpertIu4Decision {
@@ -5550,6 +5570,7 @@ pub(super) fn decide_expert_iu4(f: &ExpertIu4Facts) -> ExpertIu4Decision {
     }
     let exclude = |x| ExpertIu4Decision::Fallback(ExpertIu4Fallback::Exclusion(x));
     let s = &f.shape;
+    let d = &f.dims;
     if let Some((_, x)) = [
         (s.specialized_route, X::SpecializedRoute),
         (s.cpu_deferred, X::CpuDeferred),
@@ -5559,14 +5580,16 @@ pub(super) fn decide_expert_iu4(f: &ExpertIu4Facts) -> ExpertIu4Decision {
         (s.ep_tile_exchange, X::EpTileExchange),
         (s.canonical_slot_order, X::CanonicalSlotOrder),
         (s.staged_expert_tables, X::StagedExpertTables),
-        (s.redline_recording, X::RedlineRecording),
+        (
+            s.redline_recording && !a8_recorded_verify(s, &spec, d.rows),
+            X::RedlineRecording,
+        ),
     ]
     .into_iter()
     .find(|(on, _)| *on)
     {
         return exclude(x);
     }
-    let d = &f.dims;
     let agrees = spec.experts as usize == d.n_exp
         && spec.top_k as usize == d.k_top
         && spec.hidden as usize == d.hidden
@@ -5701,7 +5724,8 @@ fn expert_iu4_graph_capturing(gpu: &Gpu) -> bool {
 }
 
 /// A Redline recording would capture this call (not a hipGraph capture): the
-/// route has no retained-tape proof, so the call is excluded by name.
+/// route is excluded by name unless it is the A8 few-row verify window on a verify key
+/// ([`a8_recorded_verify`]), the one shape with typed replay contracts and a byte-identity oracle.
 ///
 /// Deliberately `is_recording()` alone, not `retained_body_active()`: a prepared
 /// PM4/AQL route replaces the whole plain-AR forward before any layer program
@@ -5760,6 +5784,7 @@ fn expert_iu4_facts(
             ),
             staged_expert_tables: p.expert_stage_ptrs.is_some(),
             redline_recording: expert_iu4_redline_active(gpu),
+            verify_key_recording: gpu.replay.verify_routes_recordable(),
             observer_hook: super::moe_capture::act_capture_enabled()
                 || super::moe_capture::swiglu_tap_installed(),
         },
@@ -6555,6 +6580,73 @@ mod tests {
                 decide_expert_iu4(&facts)
             );
         }
+    }
+
+    #[test]
+    fn expert_a8_runs_under_a_recording_only_for_the_few_row_verify_window() {
+        use ExpertIu4Fallback::Exclusion;
+        let key = true;
+        let recording = |rows: usize, facts: ExpertIu4Facts| ExpertIu4Facts {
+            route_rows: rows,
+            dims: ExpertIu4Dims { rows, ..facts.dims },
+            shape: ExpertIu4CallShape {
+                redline_recording: true,
+                verify_key_recording: key,
+                ..ExpertIu4CallShape::default()
+            },
+            ..facts
+        };
+        for rows in 2..=8 {
+            assert!(
+                matches!(
+                    decide_expert_iu4(&recording(rows, a8_facts())),
+                    ExpertIu4Decision::Admitted(_)
+                ),
+                "{rows} rows"
+            );
+        }
+        for rows in [1, 9, 64, 512] {
+            assert_eq!(
+                fallback(recording(rows, a8_facts())),
+                Exclusion(ExpertIu4Exclusion::RedlineRecording),
+                "{rows} rows"
+            );
+        }
+        // The AR tape (a recording that is not a verify key's) keeps the incumbent route at every
+        // row count.
+        for rows in 2..=8 {
+            let facts = recording(rows, a8_facts());
+            let facts = ExpertIu4Facts {
+                shape: ExpertIu4CallShape {
+                    verify_key_recording: false,
+                    ..facts.shape
+                },
+                ..facts
+            };
+            assert_eq!(
+                fallback(facts),
+                Exclusion(ExpertIu4Exclusion::RedlineRecording),
+                "{rows} rows, not a verify key"
+            );
+        }
+        // The A4 route has no recorded form at any row count.
+        assert_eq!(
+            fallback(recording(3, admitted_facts())),
+            Exclusion(ExpertIu4Exclusion::RedlineRecording)
+        );
+        // Every other exclusion still wins over the recorded admission.
+        assert_eq!(
+            fallback(ExpertIu4Facts {
+                shape: ExpertIu4CallShape {
+                    redline_recording: true,
+                    verify_key_recording: true,
+                    observer_hook: true,
+                    ..ExpertIu4CallShape::default()
+                },
+                ..recording(3, a8_facts())
+            }),
+            Exclusion(ExpertIu4Exclusion::A8ObserverHook)
+        );
     }
 
     #[test]

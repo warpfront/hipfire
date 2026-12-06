@@ -55,6 +55,11 @@ kernel-timing = ["lab", "rdna-compute/kernel-timing"]
 name = "hc_pair_decode_oracle"
 required-features = ["lab"]
 
+# Retained verify-body key oracle (keys-armed eager vs replayed key, same trajectory).
+[[example]]
+name = "qwen4_verify_key_oracle"
+required-features = ["lab", "reference-parity"]
+
 [[example]]
 name = "qwen4_parity"
 required-features = ["reference-parity"]

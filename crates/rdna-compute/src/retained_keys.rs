@@ -67,6 +67,11 @@ pub struct KeyStats {
     pub synthesized_bindings: usize,
     /// Positions the prepared tape was calibrated at.
     pub calibrated_at: Option<(usize, usize)>,
+    /// Forwards that replayed the prepared tape.
+    pub replays: u32,
+    /// HIP kernel launches those replays made (the tape's body is a PM4
+    /// submission, so a clean replay adds none).
+    pub replay_hip_launches: u64,
 }
 
 struct RetainedKey {
@@ -180,8 +185,8 @@ impl RetainedKeys {
     }
 
     fn admits_shape(&self, gpu: &Gpu, rows: usize) -> bool {
-        // PM4 retained verify is validated on exact gfx1151 only (HIPF-297).
-        gpu.arch_caps.is_gfx1151() && self.rows.contains(&rows)
+        verify_arch_admitted(gpu.arch_caps.is_gfx1151(), gpu.arch_caps.is_gfx1201())
+            && self.rows.contains(&rows)
     }
 
     fn has_room(&self, rows: usize) -> bool {
@@ -324,6 +329,16 @@ impl RetainedKeys {
             .iter()
             .map(|key| (key.rows, key.identity, key.stats))
             .collect()
+    }
+
+    /// Count one replayed forward of the active key and the HIP kernel
+    /// launches it made.
+    pub fn note_replay(&mut self, hip_launches: u64) {
+        if let Some(index) = self.active {
+            let stats = &mut self.keys[index].stats;
+            stats.replays += 1;
+            stats.replay_hip_launches += hip_launches;
+        }
     }
 
     /// Close the recording window of the active key's forward at `position`.
@@ -523,9 +538,23 @@ fn comparator_action(
     }
 }
 
+/// PM4 retained verify is admitted on exact gfx1151 (HIPF-297) and exact
+/// gfx1201 (the A8 expert verify route is recordable there).
+fn verify_arch_admitted(is_gfx1151: bool, is_gfx1201: bool) -> bool {
+    is_gfx1151 || is_gfx1201
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Exact gfx1151 and exact gfx1201 admit keys; no other arch does.
+    #[test]
+    fn verify_keys_admit_exact_gfx1151_and_gfx1201_only() {
+        assert!(verify_arch_admitted(true, false));
+        assert!(verify_arch_admitted(false, true));
+        assert!(!verify_arch_admitted(false, false));
+    }
 
     fn key(prepared: bool, calibration_at: Option<usize>) -> RetainedKey {
         RetainedKey {

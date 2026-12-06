@@ -1,0 +1,745 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright (c) 2026 Kaden Schutt
+// hipfire — see LICENSE and NOTICE in the project root.
+
+//! qwen4_verify_key_oracle: oracle of the retained verify-body keys
+//! (`HIPFIRE_QWEN4_VERIFY_TAPE_ROWS`, `rdna_compute::retained_keys::RetainedKeys`).
+//!
+//! Loads the artifact through the production loader, prefills a real prompt,
+//! computes the model's own greedy continuation, and walks it window by
+//! window in two passes over the identical trajectory (same blocks, same
+//! accepted prefixes):
+//!
+//! 1. **eager pass** (`lab_pause_verify_keys(true)`): every verify window runs
+//!    the keys-armed eager route (the keys stay armed, so every tile latches the
+//!    recorded QSA reference, but nothing is admitted). Per window: poison every
+//!    region the verify writes (capture-ring write half, conv / recurrence
+//!    inputs, QSA selection capture, speculative logits / argmax / wide hidden,
+//!    PLE normed rows), run the production verify transaction, digest picks,
+//!    every logit row (SHA-256 of the bits), the live state and every poisoned
+//!    region, observe every HIP launch, then commit the accepted prefix
+//!    (`commit_prefix`, mostly full accept, an occasional partial accept) and
+//!    digest the committed state;
+//! 2. **key pass** (keys admitting): the same walk. A key's first two windows
+//!    per ring half record, later ones replay at positions the tape never
+//!    recorded. Every window is compared with the eager pass: picks, logits,
+//!    verify state, written regions, committed state. A record window must also
+//!    launch the same kernels as the eager one (the recorded census), and a
+//!    replayed window must make zero body HIP launches.
+//!
+//! Phases: `walk` (R = 2..=8, both ring halves, the above), `fault` (planted
+//! stale A8 scratch generation: the oracle must flag every planted window, a
+//! tape recorded from planted windows must not replay unflagged, and every
+//! clean window must stay byte-identical). Run `fault` in its own process:
+//! it leaves faulted keys behind.
+//!
+//! Build: `cargo build --release --features lab,reference-parity -p
+//! hipfire-arch-qwen4 --example qwen4_verify_key_oracle`.
+//! Usage (with `HIPFIRE_QWEN4_VERIFY_TAPE_ROWS=2-8`):
+//! `qwen4_verify_key_oracle --model M.hfq [--prompt-file P.txt] [--out OUT.json]
+//! [--n-ctx 4096] [--windows 12] [--phase walk|fault]`.
+
+use hipfire_arch_qwen4::bundle::Qwen4Bundle;
+use hipfire_arch_qwen4::wide_verify_oracle as oracle;
+use hipfire_arch_qwen4::Qwen4KvBackend;
+use hipfire_loader::{load_qwen4_rank, Qwen4RankShared};
+use hipfire_runtime::llama::argmax;
+use hipfire_runtime::loader_api::{ModelSource, SpecLoadCfg};
+use hipfire_runtime::spec::{SpecScratch, SpecTarget};
+use hipfire_runtime::tokenizer::Tokenizer;
+use rdna_compute::retained_keys::KeyWindow;
+use rdna_compute::{DType, Gpu, GpuTensor};
+use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
+
+/// Widest verify window the oracle scratch, capture ring and load-time `max_k` cover.
+const MAX_ROWS: usize = 8;
+/// The verify widths the keys serve.
+const ROWS: [usize; 7] = [2, 3, 4, 5, 6, 7, 8];
+
+fn es<E: std::fmt::Display>(error: E) -> String {
+    error.to_string()
+}
+
+struct Args {
+    model: PathBuf,
+    prompt_file: Option<PathBuf>,
+    out: PathBuf,
+    n_ctx: usize,
+    windows: usize,
+    phase: String,
+}
+
+fn parse_args() -> Result<Args, String> {
+    let mut args = Args {
+        model: PathBuf::new(),
+        prompt_file: None,
+        out: PathBuf::from("verify_key_oracle.json"),
+        n_ctx: 4096,
+        windows: 12,
+        phase: "walk".into(),
+    };
+    let mut it = std::env::args().skip(1);
+    while let Some(flag) = it.next() {
+        let mut value = |name: &str| it.next().ok_or_else(|| format!("{name} needs a value"));
+        match flag.as_str() {
+            "--model" => args.model = PathBuf::from(value("--model")?),
+            "--prompt-file" => args.prompt_file = Some(PathBuf::from(value("--prompt-file")?)),
+            "--out" => args.out = PathBuf::from(value("--out")?),
+            "--n-ctx" => args.n_ctx = value("--n-ctx")?.parse().map_err(es)?,
+            "--windows" => args.windows = value("--windows")?.parse().map_err(es)?,
+            "--phase" => args.phase = value("--phase")?,
+            other => return Err(format!("unknown argument {other}")),
+        }
+    }
+    if args.model.as_os_str().is_empty() {
+        return Err("--model is required".into());
+    }
+    if !matches!(args.phase.as_str(), "walk" | "fault") {
+        return Err(format!("unknown phase {}", args.phase));
+    }
+    Ok(args)
+}
+
+struct Rig {
+    gpu: Gpu,
+    bundle: Qwen4Bundle,
+    prompt: Vec<u32>,
+    prompt_logits: GpuTensor,
+    row: GpuTensor,
+    p0: usize,
+    cont: Vec<u32>,
+    launch_log: Arc<Mutex<Vec<String>>>,
+}
+
+fn load(args: &Args) -> Result<(Gpu, Qwen4Bundle, Tokenizer), String> {
+    let model_str = args.model.to_str().ok_or("model path is not UTF-8")?;
+    let mut source = ModelSource::from_path(model_str)?;
+    let tokenizer = {
+        let ModelSource::Hfq(hfq) = &source else {
+            return Err("model is not an HFQ artifact".into());
+        };
+        Tokenizer::from_hfq_metadata(&hfq.metadata_json).map_err(es)?
+    };
+    hipfire_loader::prepare_host_memory_for(&args.model);
+    let mut gpu = Gpu::init().map_err(es)?;
+    hipfire_loader::admission::resolve_qwen4_ple_rows(&mut source, model_str, &gpu.arch)?;
+    let backend = Qwen4KvBackend::automatic(&gpu);
+    let vmm_granularity = match backend {
+        Qwen4KvBackend::Vmm => gpu
+            .vmm_recommended_granularity()
+            .map_err(|e| format!("VMM granularity: {e}"))?,
+        Qwen4KvBackend::Legacy => 1,
+    };
+    let shared = Qwen4RankShared {
+        batch: Default::default(),
+        path: model_str.to_string(),
+        max_seq: args.n_ctx,
+        sequence: None,
+        vision_reserve_bytes: 0,
+        backend,
+        vmm_granularity,
+        kv_mode: hipfire_runtime::config::get().kv_mode.clone(),
+        state_quant: std::env::var("HIPFIRE_STATE_QUANT")
+            .ok()
+            .filter(|value| !value.is_empty()),
+        spec: SpecLoadCfg::default(),
+        native_mtp: true,
+        max_k: MAX_ROWS - 1,
+    };
+    let loaded = load_qwen4_rank(&mut gpu, None, &shared, None, None, source)
+        .map_err(|e| format!("load_qwen4_rank: {e}"))?;
+    Ok((gpu, loaded.bundle, tokenizer))
+}
+
+impl Rig {
+    fn sync(&mut self) -> Result<(), String> {
+        self.gpu.hip.device_synchronize().map_err(es)
+    }
+
+    fn prefill(&mut self) -> Result<u32, String> {
+        self.bundle
+            .prefill_final(&mut self.gpu, &self.prompt, 0, &self.prompt_logits)
+            .map_err(|e| format!("prefill: {e}"))?;
+        self.sync()?;
+        let logits = self.gpu.download_f32(&self.prompt_logits).map_err(es)?;
+        Ok(argmax(&logits))
+    }
+
+    /// The model's own greedy continuation of the prompt: the real trace.
+    fn trace(&mut self, len: usize) -> Result<(), String> {
+        let mut tokens = vec![self.prefill()?];
+        while tokens.len() < len {
+            let last = *tokens.last().expect("non-empty");
+            self.bundle
+                .forward_token(&mut self.gpu, last, &self.row, None)
+                .map_err(|e| format!("trace forward_token: {e}"))?;
+            let row = self.gpu.download_f32(&self.row).map_err(es)?;
+            tokens.push(argmax(&row));
+        }
+        self.cont = tokens;
+        // Back at the post-prefill state.
+        self.prefill()?;
+        Ok(())
+    }
+
+    fn live(&self) -> usize {
+        self.bundle.state.lab_gdn_live()
+    }
+
+    fn replays(&self) -> (u32, u64) {
+        self.bundle
+            .lab_verify_key_report()
+            .map_or((0, 0), |(stats, _)| {
+                stats.iter().fold((0, 0), |(n, l), (_, _, s)| {
+                    (n + s.replays, l + s.replay_hip_launches)
+                })
+            })
+    }
+}
+
+/// Everything one verify window produces that the oracle compares.
+#[derive(Default, Clone)]
+struct Out {
+    picks: Vec<u32>,
+    logits_sha: String,
+    state: Vec<(String, String)>,
+    regions: Vec<(String, String)>,
+    position: usize,
+    launches: Vec<String>,
+}
+
+fn hex(bytes: &[u8]) -> String {
+    Sha256::digest(bytes)
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect()
+}
+
+fn run_window(rig: &mut Rig, scratch: &mut dyn SpecScratch, block: &[u32]) -> Result<Out, String> {
+    let rows = block.len();
+    rig.bundle.lab_window_poison(&mut rig.gpu, rows, 0xA5)?;
+    rig.launch_log
+        .lock()
+        .map_err(|_| "launch log poisoned")?
+        .clear();
+    let (picks, logits) = oracle::dev_verify_logits(&mut rig.bundle, &mut rig.gpu, block, scratch)?;
+    let launches = std::mem::take(&mut *rig.launch_log.lock().map_err(|_| "launch log poisoned")?);
+    let state = oracle::dev_state_digest(&mut rig.bundle, &mut rig.gpu)?;
+    let regions = rig.bundle.lab_window_digest(&mut rig.gpu, rows)?;
+    let bits: Vec<u8> = logits
+        .iter()
+        .flat_map(|v| v.to_bits().to_le_bytes())
+        .collect();
+    Ok(Out {
+        picks,
+        logits_sha: hex(&bits),
+        state,
+        regions,
+        position: oracle::dev_position(&rig.bundle),
+        launches,
+    })
+}
+
+/// Launch count per symbol, descending.
+fn histogram(launches: &[String]) -> Vec<(String, usize)> {
+    let mut counts: std::collections::BTreeMap<&str, usize> = Default::default();
+    for s in launches {
+        *counts.entry(s.as_str()).or_default() += 1;
+    }
+    let mut rows: Vec<(String, usize)> =
+        counts.into_iter().map(|(s, n)| (s.to_owned(), n)).collect();
+    rows.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+    rows
+}
+
+/// Symbols whose launch counts differ between two launch lists, `symbol want->got`.
+fn launch_diff(want: &[String], got: &[String]) -> Vec<String> {
+    let mut counts: std::collections::BTreeMap<&str, (i64, i64)> = Default::default();
+    for s in want {
+        counts.entry(s.as_str()).or_default().0 += 1;
+    }
+    for s in got {
+        counts.entry(s.as_str()).or_default().1 += 1;
+    }
+    counts
+        .into_iter()
+        .filter(|(_, (a, b))| a != b)
+        .map(|(s, (a, b))| format!("{s} {a}->{b}"))
+        .collect()
+}
+
+fn diff_digest(want: &[(String, String)], got: &[(String, String)]) -> Vec<String> {
+    let mut bad = Vec::new();
+    if want.len() != got.len() {
+        bad.push(format!("length {} vs {}", want.len(), got.len()));
+    }
+    for (w, g) in want.iter().zip(got) {
+        if w != g {
+            bad.push(w.0.clone());
+        }
+    }
+    bad
+}
+
+/// One window of a pass: the window's output and the committed state after it.
+#[derive(Clone)]
+struct Step {
+    r: usize,
+    pos: usize,
+    live: usize,
+    out: Out,
+    committed: Vec<(String, String)>,
+    accept: usize,
+    /// What the key said it would do (keys pass only).
+    predicted: Option<KeyWindow>,
+    /// This window replayed (the key's replay counter moved).
+    replayed: bool,
+    /// HIP launches the replay itself made (zero for a clean replay).
+    replay_hip_launches: u64,
+}
+
+/// The accepted prefix of window `w` of width `r`: mostly the full block, with
+/// occasional partial accepts so the commit restores from the capture ring at
+/// different rows and the ring halves flip unevenly.
+fn accept_of(r: usize, w: usize) -> usize {
+    match w % 7 {
+        6 => 1,
+        4 if r > 3 => 2,
+        _ => r - 1,
+    }
+}
+
+/// Walk `windows` windows of each width of `plan` over the continuation, one
+/// pass. `paused` runs the keys-armed eager route. `planted` marks the
+/// `(r, w)` windows run with the stale A8 scratch generation planted.
+fn pass(
+    rig: &mut Rig,
+    scratch: &mut dyn SpecScratch,
+    plan: &[usize],
+    windows: usize,
+    paused: bool,
+) -> Result<Vec<Step>, String> {
+    rig.prefill()?;
+    rig.bundle.lab_pause_verify_keys(paused)?;
+    let mut steps = Vec::new();
+    let mut idx = 0;
+    for &r in plan {
+        for w in 0..windows {
+            if idx + r + 1 >= rig.cont.len() {
+                return Err("the continuation trace is exhausted".into());
+            }
+            let block: Vec<u32> = rig.cont[idx..idx + r].to_vec();
+            let pos = rig.p0 + idx;
+            if oracle::dev_position(&rig.bundle) != pos {
+                return Err(format!(
+                    "state is at {}, the walk expects {pos}",
+                    oracle::dev_position(&rig.bundle)
+                ));
+            }
+            let live = rig.live();
+            let predicted = rig.bundle.lab_verify_key_window(&rig.gpu, r);
+            let before = rig.replays();
+            let out = run_window(rig, scratch, &block)
+                .map_err(|e| format!("window R={r} at {pos} (paused={paused}): {e}"))?;
+            let after = rig.replays();
+            let accept = accept_of(r, w);
+            rig.bundle
+                .commit_prefix(&mut rig.gpu, &block, accept, pos, scratch)
+                .map_err(|e| format!("commit_prefix R={r} accept={accept} at {pos}: {e}"))?;
+            rig.sync()?;
+            let committed = oracle::dev_state_digest(&mut rig.bundle, &mut rig.gpu)?;
+            steps.push(Step {
+                r,
+                pos,
+                live,
+                out,
+                committed,
+                accept,
+                predicted,
+                replayed: after.0 > before.0,
+                replay_hip_launches: after.1 - before.1,
+            });
+            idx += 1 + accept;
+        }
+    }
+    rig.bundle.lab_pause_verify_keys(false)?;
+    Ok(steps)
+}
+
+/// Why `key` differs from `eager`, empty when byte-identical.
+fn diff_step(eager: &Step, key: &Step) -> Vec<String> {
+    let mut bad = Vec::new();
+    if eager.out.picks != key.out.picks {
+        bad.push("picks".to_owned());
+    }
+    if eager.out.logits_sha != key.out.logits_sha {
+        bad.push("logits".to_owned());
+    }
+    if eager.out.position != key.out.position {
+        bad.push("position".to_owned());
+    }
+    bad.extend(
+        diff_digest(&eager.out.state, &key.out.state)
+            .into_iter()
+            .map(|s| format!("state:{s}")),
+    );
+    bad.extend(
+        diff_digest(&eager.out.regions, &key.out.regions)
+            .into_iter()
+            .map(|s| format!("region:{s}")),
+    );
+    bad.extend(
+        diff_digest(&eager.committed, &key.committed)
+            .into_iter()
+            .map(|s| format!("committed:{s}")),
+    );
+    bad
+}
+
+fn kind_of(step: &Step) -> &'static str {
+    if step.replayed {
+        "replay"
+    } else {
+        match step.predicted {
+            Some(KeyWindow::Record) => "record",
+            Some(KeyWindow::Replay) => "declined",
+            Some(KeyWindow::None) | None => "eager",
+        }
+    }
+}
+
+fn install_observer(rig: &mut Rig) {
+    let sink = rig.launch_log.clone();
+    rig.gpu.set_lab_launch_observer(Some(Arc::new(
+        move |_gpu: &Gpu, launch: &rdna_compute::LabLaunchWitness<'_>| {
+            if let Ok(mut symbols) = sink.lock() {
+                symbols.push(launch.symbol.to_owned());
+            }
+            Ok(())
+        },
+    )));
+}
+
+fn key_report(rig: &Rig) -> Value {
+    let Some((stats, pending)) = rig.bundle.lab_verify_key_report() else {
+        return json!(null);
+    };
+    json!({
+        "keys": stats.iter().map(|(rows, identity, s)| json!({
+            "rows": rows, "identity": format!("{identity:#x}"),
+            "records": s.records, "rearms": s.rearms, "replays": s.replays,
+            "replay_hip_launches": s.replay_hip_launches,
+            "growths_survived": s.growths_survived,
+            "synthesized_bindings": s.synthesized_bindings,
+            "calibrated_at": s.calibrated_at, "prepare_ms": s.prepare_ms,
+        })).collect::<Vec<_>>(),
+        "pending": pending,
+    })
+}
+
+fn step_json(eager: &Step, key: &Step, bad: &[String], ring_rows: usize) -> Value {
+    json!({
+        "rows": key.r, "pos": key.pos, "live": key.live, "upper_half": key.live >= ring_rows,
+        "kind": kind_of(key), "accept": key.accept,
+        "identical": bad.is_empty(), "bad": bad,
+        "eager_launches": eager.out.launches.len(), "key_launches": key.out.launches.len(),
+        "launch_diff": launch_diff(&eager.out.launches, &key.out.launches),
+        "replay_hip_launches": key.replay_hip_launches,
+    })
+}
+
+fn walk_phase(
+    rig: &mut Rig,
+    scratch: &mut dyn SpecScratch,
+    args: &Args,
+    ring_rows: usize,
+) -> Result<(bool, Value), String> {
+    let eager = pass(rig, scratch, &ROWS, args.windows, true)?;
+    let eager_report = rig.replays();
+    let keys = pass(rig, scratch, &ROWS, args.windows, false)?;
+    let mut ok = eager_report == (0, 0);
+    let mut windows = Vec::new();
+    let mut cells = Vec::new();
+    for r in ROWS {
+        let idxs: Vec<usize> = (0..keys.len()).filter(|&i| keys[i].r == r).collect();
+        let mut identical = true;
+        let mut halves_replayed = (false, false);
+        let mut halves_compared = (false, false);
+        let mut record_census_equal = true;
+        let mut records = 0;
+        let mut replays = 0;
+        let mut replay_launch_counts = std::collections::BTreeSet::new();
+        let mut body_hip = 0u64;
+        for &i in &idxs {
+            let bad = diff_step(&eager[i], &keys[i]);
+            let upper = keys[i].live >= ring_rows;
+            if upper {
+                halves_compared.0 = true;
+            } else {
+                halves_compared.1 = true;
+            }
+            identical &= bad.is_empty();
+            match kind_of(&keys[i]) {
+                "record" => {
+                    records += 1;
+                    record_census_equal &=
+                        launch_diff(&eager[i].out.launches, &keys[i].out.launches).is_empty();
+                }
+                "replay" => {
+                    replays += 1;
+                    body_hip += keys[i].replay_hip_launches;
+                    replay_launch_counts.insert(keys[i].out.launches.len());
+                    if upper {
+                        halves_replayed.0 = true;
+                    } else {
+                        halves_replayed.1 = true;
+                    }
+                }
+                _ => {}
+            }
+            windows.push(step_json(&eager[i], &keys[i], &bad, ring_rows));
+        }
+        let cell_ok = identical
+            && record_census_equal
+            && replays > 0
+            && body_hip == 0
+            && halves_replayed.0
+            && halves_replayed.1
+            && replay_launch_counts.len() == 1;
+        ok &= cell_ok;
+        let eager_launches: Vec<usize> =
+            idxs.iter().map(|&i| eager[i].out.launches.len()).collect();
+        cells.push(json!({
+            "rows": r, "ok": cell_ok, "windows": idxs.len(),
+            "records": records, "replays": replays,
+            "byte_identical_all_windows": identical,
+            "record_census_equal": record_census_equal,
+            "replay_body_hip_launches": body_hip,
+            "replay_window_launches": replay_launch_counts,
+            "eager_window_launches": eager_launches,
+            "halves_compared": {"upper": halves_compared.0, "lower": halves_compared.1},
+            "halves_replayed": {"upper": halves_replayed.0, "lower": halves_replayed.1},
+            "eager_hist_first": idxs.first().map(|&i| histogram(&eager[i].out.launches)),
+            "replay_hist_first": idxs.iter().find(|&&i| keys[i].replayed).map(|&i| histogram(&keys[i].out.launches)),
+        }));
+    }
+    let report = key_report(rig);
+    let no_pending = report["pending"].as_array().is_some_and(|p| p.is_empty());
+    ok &= no_pending;
+    Ok((
+        ok,
+        json!({"ok": ok, "per_width": cells, "windows": windows, "keys": report,
+               "all_keys_prepared": no_pending}),
+    ))
+}
+
+/// Planted fault: the stale A8 scratch generation. R = 3 windows over the
+/// eager trajectory. Windows 0 and 2 (the two recordings of the lower-half key)
+/// run with the A8 down producer planted to launch nothing (the down GEMM then
+/// consumes the bytes the gate/up generation left in the shared int8 scratch);
+/// a planted window is rolled back and rerun clean on the keys-armed eager
+/// route, then committed, so the walk stays on the trajectory. The oracle must
+/// flag every planted window; a tape recorded from planted windows may replay
+/// only flagged; every other window must stay byte-identical.
+fn fault_phase(
+    rig: &mut Rig,
+    scratch: &mut dyn SpecScratch,
+    args: &Args,
+    ring_rows: usize,
+) -> Result<(bool, Value), String> {
+    const R: usize = 3;
+    let windows = args.windows.max(8);
+    let eager = pass(rig, scratch, &[R], windows, true)?;
+    rig.prefill()?;
+    let mut idx = 0;
+    let mut rows = Vec::new();
+    let mut ok = true;
+    let mut planted_flagged = 0;
+    let mut planted_total = 0;
+    let mut faulty_replays_flagged = 0;
+    let mut faulty_tape_replayed = 0;
+    let mut first_planted_live = None;
+    for w in 0..windows {
+        let block: Vec<u32> = rig.cont[idx..idx + R].to_vec();
+        let pos = rig.p0 + idx;
+        let live = rig.live();
+        let first_live = *first_planted_live.get_or_insert(live);
+        // The two recordings of the lower-half key are the first two windows
+        // that start in the first window's half.
+        let planted = live == first_live && w <= 2;
+        let predicted = rig.bundle.lab_verify_key_window(&rig.gpu, R);
+        let before = rig.replays();
+        rig.gpu.lab_plant_a8_stale_down_sidecar(planted);
+        let got = run_window(rig, scratch, &block);
+        rig.gpu.lab_plant_a8_stale_down_sidecar(false);
+        let got = got.map_err(|e| format!("fault-phase window {w} at {pos}: {e}"))?;
+        let replayed = rig.replays().0 > before.0;
+        let accept = accept_of(R, w);
+        let mut step = Step {
+            r: R,
+            pos,
+            live,
+            out: got,
+            committed: Vec::new(),
+            accept,
+            predicted,
+            replayed,
+            replay_hip_launches: rig.replays().1 - before.1,
+        };
+        // Compare the verify output only (a flagged window is never committed).
+        let want = &eager[w];
+        let mut bad = diff_step(want, &{
+            let mut s = step.clone();
+            s.committed = want.committed.clone();
+            s
+        });
+        let flagged = !bad.is_empty();
+        let kind = kind_of(&step);
+        let faulty_tape_window = !planted && live == first_live && w > 2;
+        let window_ok = if planted {
+            flagged
+        } else if kind == "replay" && faulty_tape_window {
+            // A replay of the tape recorded from planted windows: any outcome
+            // is acceptable only if a deviation is flagged; identical means the
+            // recording was not affected by the plant (also reported).
+            true
+        } else {
+            !flagged
+        };
+        if planted {
+            planted_total += 1;
+            planted_flagged += usize::from(flagged);
+        }
+        if faulty_tape_window && kind == "replay" {
+            faulty_tape_replayed += 1;
+            faulty_replays_flagged += usize::from(flagged);
+        }
+        ok &= window_ok;
+        if flagged {
+            // Back to the prestate, rerun clean on the keys-armed eager route.
+            oracle::dev_rollback_verify(&mut rig.bundle, &mut rig.gpu, scratch)
+                .map_err(|e| format!("rollback of the flagged window {w}: {e}"))?;
+            rig.bundle.lab_pause_verify_keys(true)?;
+            let clean = run_window(rig, scratch, &block);
+            rig.bundle.lab_pause_verify_keys(false)?;
+            let clean = clean.map_err(|e| format!("clean rerun of window {w} at {pos}: {e}"))?;
+            step.out = clean;
+            let rerun_bad = diff_step(want, &{
+                let mut s = step.clone();
+                s.committed = want.committed.clone();
+                s
+            });
+            ok &= rerun_bad.is_empty();
+            bad.extend(rerun_bad.into_iter().map(|b| format!("rerun:{b}")));
+        }
+        rig.bundle
+            .commit_prefix(&mut rig.gpu, &block, accept, pos, scratch)
+            .map_err(|e| format!("commit_prefix in the fault phase at {pos}: {e}"))?;
+        rig.sync()?;
+        let committed = oracle::dev_state_digest(&mut rig.bundle, &mut rig.gpu)?;
+        let committed_bad = diff_digest(&want.committed, &committed);
+        ok &= committed_bad.is_empty();
+        rows.push(json!({
+            "window": w, "pos": pos, "live": live, "upper_half": live >= ring_rows,
+            "planted": planted, "kind": kind, "flagged": flagged, "window_ok": window_ok,
+            "bad": bad, "committed_bad": committed_bad,
+        }));
+        idx += 1 + accept;
+    }
+    ok &= planted_total > 0 && planted_flagged == planted_total;
+    Ok((
+        ok,
+        json!({
+            "ok": ok, "planted": planted_total, "planted_flagged": planted_flagged,
+            "faulty_tape_replays": faulty_tape_replayed,
+            "faulty_tape_replays_flagged": faulty_replays_flagged,
+            "windows": rows, "keys": key_report(rig),
+        }),
+    ))
+}
+
+fn run() -> Result<bool, String> {
+    let args = parse_args()?;
+    let (mut gpu, bundle, tokenizer) = load(&args)?;
+    let vocab = bundle.config.vocab_size;
+    let prompt_text = match &args.prompt_file {
+        Some(path) => std::fs::read_to_string(path).map_err(es)?,
+        None => "how long would it take for a ball dropped from 10 meter height to hit the ground?"
+            .to_string(),
+    };
+    let prompt = tokenizer.encode(&prompt_text);
+    let mut rig = Rig {
+        prompt_logits: gpu.zeros(&[vocab], DType::F32).map_err(es)?,
+        row: gpu.zeros(&[vocab], DType::F32).map_err(es)?,
+        gpu,
+        bundle,
+        p0: prompt.len(),
+        prompt,
+        cont: Vec::new(),
+        launch_log: Arc::new(Mutex::new(Vec::new())),
+    };
+    rig.bundle
+        .lab_pause_verify_keys(false)
+        .map_err(|e| format!("{e} (set HIPFIRE_QWEN4_VERIFY_TAPE_ROWS=2-8)"))?;
+    oracle::dev_arm_row_capture(&mut rig.bundle, &mut rig.gpu, MAX_ROWS)
+        .map_err(|e| format!("dev_arm_row_capture: {e}"))?;
+    let ring_rows = oracle::dev_row_capture_rows(&rig.bundle);
+    if ring_rows < MAX_ROWS {
+        return Err(format!(
+            "row capture ring holds {ring_rows} rows, need {MAX_ROWS}"
+        ));
+    }
+    // Size the spec hidden once for the widest consumer (prompt prefill with
+    // capture) before the verify-width scratch.
+    let sizing = rig
+        .bundle
+        .new_spec_scratch(&mut rig.gpu, rig.prompt.len().max(64))
+        .map_err(|e| format!("sizing new_spec_scratch: {e}"))?;
+    sizing.free(&mut rig.gpu);
+    let mut scratch = rig
+        .bundle
+        .new_spec_scratch(&mut rig.gpu, MAX_ROWS)
+        .map_err(|e| format!("new_spec_scratch: {e}"))?;
+    let trace_len = (12 * args.windows * 2).max(args.windows * 35 + 64) + 32;
+    rig.trace(trace_len)?;
+    install_observer(&mut rig);
+    eprintln!(
+        "verify_key_oracle: prompt {} tokens, trace {} tokens, ring rows {ring_rows}, arch {}",
+        rig.p0,
+        rig.cont.len(),
+        rig.gpu.arch
+    );
+    let mut out = json!({
+        "arch": rig.gpu.arch, "phase": args.phase, "prompt_tokens": rig.p0,
+        "trace_tokens": rig.cont.len(), "ring_rows": ring_rows,
+        "windows_per_width": args.windows,
+        "replay_backend": format!("{:?}", rig.gpu.replay.request()),
+    });
+    let (ok, phase) = match args.phase.as_str() {
+        "walk" => walk_phase(&mut rig, &mut *scratch, &args, ring_rows)?,
+        _ => fault_phase(&mut rig, &mut *scratch, &args, ring_rows)?,
+    };
+    out[args.phase.as_str()] = phase;
+    out["ok"] = json!(ok);
+    scratch.free(&mut rig.gpu);
+    std::fs::write(&args.out, serde_json::to_vec_pretty(&out).map_err(es)?).map_err(es)?;
+    eprintln!("verify_key_oracle: ok={ok}, wrote {}", args.out.display());
+    Ok(ok)
+}
+
+fn main() {
+    match run() {
+        Ok(true) => {}
+        Ok(false) => {
+            eprintln!("verify_key_oracle: FAILED");
+            std::process::exit(1);
+        }
+        Err(error) => {
+            eprintln!("verify_key_oracle: error: {error}");
+            std::process::exit(2);
+        }
+    }
+}

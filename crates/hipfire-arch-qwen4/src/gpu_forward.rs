@@ -11567,7 +11567,7 @@ impl DonorLoan {
 /// `HIPFIRE_QWEN4_VERIFY_TAPE_CAL_GAP` sets the positions between a key's two
 /// calibration recordings (default 1).
 /// Any parsed knob, even one that can never admit a key (`ROWS=9`, `ROWS=1`, or
-/// a GPU that is not exact gfx1151), latches the recorded QSA reference for
+/// a GPU that is not exact gfx1151 or gfx1201), latches the recorded QSA reference for
 /// every decode tile: that is the keys-armed eager reference the evidence
 /// compares against.
 /// ponytail: developer knob; HIPF-298 owns the default and the pre-warm.
@@ -11788,6 +11788,11 @@ pub struct Qwen4GpuForward {
     pub(crate) verify_tape: Option<rdna_compute::retained_keys::RetainedKeys>,
     /// The forward in flight runs on a `verify_tape` key's controller.
     pub(crate) verify_tape_active: bool,
+    /// Lab oracle seam: the keys stay armed (every tile still latches the
+    /// recorded QSA reference) but admit nothing, so a window runs the
+    /// keys-armed eager route from the same prestate.
+    #[cfg(feature = "lab")]
+    pub(crate) lab_verify_tape_paused: bool,
     /// The class view of the running prompt tile.
     pub(crate) borrow_view: usize,
     /// `Some` on an `HIPFIRE_EP_RESERVE_DECOUPLE=1` load: the 4096-row prompt plan,
@@ -14268,6 +14273,8 @@ impl Qwen4GpuForward {
             borrow_runtimes_active: false,
             verify_tape: qwen4_verify_tapes_from_env(),
             verify_tape_active: false,
+            #[cfg(feature = "lab")]
+            lab_verify_tape_paused: false,
             borrow_view: 0,
             decode_q8,
             route_trace,
@@ -15489,6 +15496,50 @@ impl Qwen4GpuForward {
                 })))
             }
         }
+    }
+
+    /// Lab: the verify keys stop admitting (`paused`) or resume; `false`
+    /// when no knob armed keys. Every tile keeps the recorded QSA reference
+    /// either way, so a paused window is the keys-armed eager route.
+    #[cfg(feature = "lab")]
+    pub(crate) fn lab_pause_verify_keys(&mut self, paused: bool) -> bool {
+        self.lab_verify_tape_paused = paused;
+        self.verify_tape.is_some()
+    }
+
+    /// Lab: what the verify key of this shape does with its next forward.
+    #[cfg(feature = "lab")]
+    pub(crate) fn lab_verify_key_window(
+        &self,
+        gpu: &Gpu,
+        rows: usize,
+        identity: usize,
+        position: usize,
+    ) -> Option<rdna_compute::retained_keys::KeyWindow> {
+        self.verify_tape
+            .as_ref()
+            .map(|tapes| tapes.window(gpu, rows, identity, position))
+    }
+
+    /// Lab: `(rows, identity, stats)` of every verify key and the keys still
+    /// pending a recording.
+    #[cfg(feature = "lab")]
+    pub(crate) fn lab_verify_key_report(
+        &self,
+    ) -> Option<(
+        Vec<(usize, usize, rdna_compute::retained_keys::KeyStats)>,
+        Vec<(usize, usize)>,
+    )> {
+        self.verify_tape
+            .as_ref()
+            .map(|tapes| (tapes.stats(), tapes.pending()))
+    }
+
+    /// The scratch a verify window writes besides the capture state, for the
+    /// lab poison / digest oracle.
+    #[cfg(feature = "lab")]
+    pub(crate) fn lab_window_scratch(&self) -> Vec<(&'static str, &GpuTensor)> {
+        vec![("ple_normed", &self.scratch.ple_normed)]
     }
 
     fn cache_prefill_stage_min_rows(&self, gpu: &Gpu) -> usize {
@@ -17988,13 +18039,25 @@ impl Qwen4GpuForward {
             .first()
             .map(|layer| layer.recurrent.buf.as_ptr() as usize);
         let position = bundle.state.position;
+        #[cfg(feature = "lab")]
+        let tapes_paused = self.lab_verify_tape_paused;
+        #[cfg(not(feature = "lab"))]
+        let tapes_paused = false;
         let admitted = match (self.verify_tape.as_mut(), slot) {
             (Some(tapes), Some(slot))
-                if !self.prefill_scope
+                if !tapes_paused
+                    && !self.prefill_scope
                     && wide_hidden_capture.is_some()
                     && self.mesh_segment.is_none() =>
             {
-                tapes.admit(gpu, tokens.len(), slot, position)
+                let admitted = tapes.admit(gpu, tokens.len(), slot, position);
+                if tokens.len() >= 2 {
+                    eprintln!(
+                        "[qwen4-verify-tape] window rows={} position={position} admitted={admitted}",
+                        tokens.len()
+                    );
+                }
+                admitted
             }
             _ => false,
         };
@@ -19466,11 +19529,20 @@ impl Qwen4GpuForward {
                 // plain PM4 replay unless railgun check mode
                 // (`HIPFIRE_RAILGUN_CHECK`) is on.
                 self.cache_replay_quiescent.set(false);
+                let replay_fx0 = self
+                    .verify_tape_active
+                    .then(hip_bridge::memory_effects::snapshot);
                 match unsafe { gpu.replay_pm4_routed_checked(next_position) } {
                     Ok(_) => {
                         self.cache_replay_quiescent.set(true);
-                        if self.verify_tape_active {
-                            eprintln!("[qwen4-verify-tape] replay rows={n} position={next_position}");
+                        if let Some(fx0) = replay_fx0 {
+                            let hip_launches = hip_bridge::memory_effects::snapshot()
+                                .since(fx0)
+                                .launches;
+                            if let Some(tapes) = self.verify_tape.as_mut() {
+                                tapes.note_replay(hip_launches);
+                            }
+                            eprintln!("[qwen4-verify-tape] replay rows={n} position={next_position} hip_launches={hip_launches}");
                         }
                         true
                     },
