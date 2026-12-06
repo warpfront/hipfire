@@ -1150,6 +1150,17 @@ pub fn gated_delta_step_batched(gpu: &mut Gpu, p: &GatedDeltaStepBatched<'_>) ->
         query_scale: (p.key_dim as f32).sqrt().recip(),
         frame,
     });
+    // The requantization frame is `position + rows - 1`: declared, so a retained
+    // body replays it at the replay position instead of leaving it to be
+    // synthesized from two recordings.
+    let frame_binding = if format.has_frame_kernarg() {
+        Some([crate::replay::ReplayKernargBinding::PositionPlusU32 {
+            offset: args.len() - 4,
+            addend: checked_u32(p.rows - 1, "GDN Q8 frame addend")?,
+        }])
+    } else {
+        None
+    };
     args.pad_to(16);
     gpu.launch_blob_recorded(
         kernel,
@@ -1157,7 +1168,13 @@ pub fn gated_delta_step_batched(gpu: &mut Gpu, p: &GatedDeltaStepBatched<'_>) ->
         [if pipe128 { 128 } else { 256 }, 1, 1],
         0,
         args.as_mut_slice(),
-        crate::dispatch::ReplayLaunchBindings::NONE,
+        match &frame_binding {
+            Some(bindings) => crate::dispatch::ReplayLaunchBindings {
+                grid: None,
+                kernargs: bindings,
+            },
+            None => crate::dispatch::ReplayLaunchBindings::NONE,
+        },
     )
 }
 
