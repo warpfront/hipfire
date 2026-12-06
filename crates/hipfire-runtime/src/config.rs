@@ -708,6 +708,7 @@ mod tests {
     use super::{
         gfx1100_dense_weights_qualified, mq4r_redline_default as mq4r_with_route,
         retained_redline_default as redline_with_route, AttachedDraft as D, RuntimeConfig,
+        QWEN4_RETAINED_ARCHES,
     };
     use crate::route_sku::{DenseWeights, RouteSku};
     use hipfire_config::{resolve, ConfigLayer, ConfigSource, NamedLayer, ProcessConfig};
@@ -1315,8 +1316,29 @@ mod tests {
         }
     }
 
+    /// `QWEN4_RETAINED_ARCHES` is the `ArchCaps::is_rdna35_apu` set, which the
+    /// Qwen4 PM4 transport gate (`qwen4_retained_admission`) admits: a default
+    /// armed outside it refuses the tape on every load and decodes on HIP.
     #[test]
-    fn qwen4_redline_default_requires_gfx1201_single_gpu_without_mtp() {
+    fn qwen4_retained_arches_are_the_rdna35_apus() {
+        for arch in [
+            "gfx906", "gfx90c", "gfx1010", "gfx1030", "gfx1036", "gfx1100", "gfx1101", "gfx1102",
+            "gfx1103", "gfx1150", "gfx1151", "gfx1152", "gfx1153", "gfx1200", "gfx1201", "gfx942",
+        ] {
+            let caps = rdna_compute::arch_caps::ArchCaps::new(
+                arch,
+                std::sync::Arc::new(rdna_compute::feature_flags::FeatureFlags::for_test(arch)),
+            );
+            assert_eq!(
+                QWEN4_RETAINED_ARCHES.contains(&arch),
+                caps.is_rdna35_apu(),
+                "{arch}"
+            );
+        }
+    }
+
+    #[test]
+    fn qwen4_redline_default_admits_gfx1201_and_the_rdna35_apus_single_gpu() {
         let fn_xts = "/models/qwen3.8-flash-next-gptq3.mq4";
         assert!(retained_redline_default(
             "gfx1201",
