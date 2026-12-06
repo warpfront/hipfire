@@ -7052,7 +7052,13 @@ impl hipfire_runtime::arch_model::ArchModel for Qwen4Bundle {
         Some(self)
     }
 
+    /// The engine's speculative target: only a profile the engine verifies
+    /// drafts for (`mesh_family::engine_profile`); a 35B-A3B MTP load keeps
+    /// its legacy speculative loop.
     fn spec_target(&mut self) -> Option<&mut dyn hipfire_runtime::spec::SpecTarget> {
+        if mesh_family::engine_profile(&self.config, true).is_err() {
+            return None;
+        }
         Some(self)
     }
 

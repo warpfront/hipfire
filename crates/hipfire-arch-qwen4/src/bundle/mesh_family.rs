@@ -36,18 +36,21 @@ fn lane_error(mutated: bool, error: impl std::fmt::Display) -> LaneTransferError
     }
 }
 
-/// The engine loop runs only the Flash-Next profiles, the same rule as the
-/// lane store (`Qwen4LaneStore::new`): no receipt covers another profile
-/// (Qwen4-35B-A3B) on it, so the engine declines it and `legacy` serves it.
-/// Engine admission only: the legacy PP route also reaches
-/// `check_mesh_admission` and keeps every profile.
-fn engine_profile(config: &Qwen4Config) -> Result<()> {
-    if config.profile.is_flash_next() {
+/// The profiles the engine loop runs: every Flash-Next profile on every
+/// route, and Qwen4-35B-A3B on the AR route only (`spec` false). No receipt
+/// covers the 35B verify window on the engine (HIPF-523), so its MTP loads
+/// stay on `legacy`; synthetic profiles never run on the engine. Engine
+/// admission only: the legacy PP route also reaches `check_mesh_admission`
+/// and keeps every profile.
+pub(super) fn engine_profile(config: &Qwen4Config, spec: bool) -> Result<()> {
+    let profile = &config.profile;
+    if profile.is_flash_next() || (profile.is_moe_35b() && !spec) {
         return Ok(());
     }
+    let route = if spec { "speculative" } else { "AR" };
     Err(format!(
-        "the Qwen4 engine runs only the Flash-Next profile, not {}",
-        config.profile.id()
+        "the Qwen4 engine does not run the {} profile on the {route} route",
+        profile.id()
     ))
 }
 
@@ -439,7 +442,7 @@ impl MeshFamily for Qwen4Bundle {
     }
 
     fn admit(&self, gpus: &Gpus) -> Result<()> {
-        engine_profile(&self.config)?;
+        engine_profile(&self.config, false)?;
         let [gpu] = gpus.devices.as_slice() else {
             return Err("a Qwen4 Single load runs on a one-owner mesh".into());
         };
@@ -1092,29 +1095,35 @@ mod tests {
         compact_test_config, Qwen4Config, Qwen4EquationSource, Qwen4Profile, Qwen4SyntheticProfile,
     };
 
-    /// HIPF-869: the engine admits every Flash-Next profile (with MTP, AR-only,
-    /// stock-FP8 MTP) and nothing else. Qwen4-35B-A3B gets a decline reason
-    /// that names its profile; the request runs on `legacy` with it.
+    /// HIPF-869/HIPF-843: the engine runs every Flash-Next profile (with MTP,
+    /// AR-only, stock-FP8 MTP) on both routes, and Qwen4-35B-A3B on the AR
+    /// route only: its speculative route gets a decline reason that names its
+    /// profile and stays on `legacy`. A synthetic profile is declined on both.
     #[test]
-    fn the_engine_declines_a_non_flash_next_profile() {
+    fn the_engine_runs_flash_next_and_the_35b_ar_route_only() {
         let flash = compact_test_config();
-        assert_eq!(engine_profile(&flash), Ok(()));
         let ar_only = flash.clone().into_ar_only().expect("AR-only");
-        assert_eq!(engine_profile(&ar_only), Ok(()));
         let stock_mtp = flash.clone().into_stock_mtp().expect("stock MTP");
-        assert_eq!(engine_profile(&stock_mtp), Ok(()));
+        for config in [&flash, &ar_only, &stock_mtp] {
+            for spec in [false, true] {
+                assert_eq!(engine_profile(config, spec), Ok(()), "{spec}");
+            }
+        }
         let moe = Qwen4Config::from_nested_json(include_str!(
             "../../tests/fixtures/qwen4_35b_a3b_config.json"
         ))
         .expect("35B config");
-        let reason = engine_profile(&moe).expect_err("35B-A3B is declined");
+        assert_eq!(engine_profile(&moe, false), Ok(()));
+        let reason = engine_profile(&moe, true).expect_err("35B-A3B spec is declined");
         assert!(reason.contains(moe.profile.id()), "{reason}");
         let mut synthetic = flash;
         synthetic.profile = Qwen4Profile::Synthetic(Qwen4SyntheticProfile {
             id: "dev".into(),
             equation_source: Qwen4EquationSource::PinnedUpstream,
         });
-        assert!(engine_profile(&synthetic).is_err());
+        for spec in [false, true] {
+            assert!(engine_profile(&synthetic, spec).is_err(), "{spec}");
+        }
     }
 
     #[test]

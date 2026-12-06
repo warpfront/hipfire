@@ -815,8 +815,12 @@ pub(crate) struct BenchArgs {
     /// Hold EOS and stop sequences inactive until this many tokens were
     /// generated (the daemon's vLLM-compatible `min_tokens`), so every measured
     /// run decodes a fixed length even on a prompt the model would end early.
-    /// Clamped to each request's own `max_tokens`. Absent leaves the request
-    /// unchanged.
+    /// Clamped to each request's own `max_tokens`. The `--concurrency` sweep
+    /// sends it on every request (warmups included) and refuses it with
+    /// `--backend slots` and `both`: the multi-slot engine has no such gate.
+    /// The daemon also refuses it on `--backend batch` routes that have no
+    /// such gate (for example the VMM lanes); that refusal fails the run at
+    /// the first warmup. Absent leaves the request unchanged.
     #[arg(long = "min-tokens")]
     min_tokens: Option<usize>,
     /// Send this wire `seed` on every generate request (warmups and measured
@@ -7370,9 +7374,9 @@ fn bench_command(paths: &Paths, args: BenchArgs) -> Result<()> {
 /// when `--concurrency` is given; the single-stream path above is untouched.
 fn bench_concurrency_command(paths: &Paths, args: &BenchArgs, spec: &str) -> Result<()> {
     use crate::bench_concurrency::{
-        betterbench_workload, failed_overlap_cells, parse_concurrency, render_json, render_table,
-        steady_workload, sweep_backend, BackendSel, BenchShape, Driver, Point, WorkloadSel,
-        STEADY_DEFAULT_MAX_TOKENS,
+        betterbench_workload, check_min_tokens_backend, failed_overlap_cells, parse_concurrency,
+        render_json, render_table, steady_workload, sweep_backend, BackendSel, BenchShape, Driver,
+        Point, WorkloadSel, STEADY_DEFAULT_MAX_TOKENS,
     };
 
     let points = parse_concurrency(spec)?;
@@ -7386,6 +7390,7 @@ fn bench_concurrency_command(paths: &Paths, args: &BenchArgs, spec: &str) -> Res
     if std::env::var_os("TAP_PENDING_OUT").is_some() && matches!(backend_sel, BackendSel::Both) {
         bail!("TAP_PENDING_OUT requires selecting one concurrency backend");
     }
+    check_min_tokens_backend(args.min_tokens.map_or(0, |n| n as u64), backend_sel)?;
     let arms: Vec<WorkloadSel> = match args.workload.as_str() {
         "stateless" => vec![WorkloadSel::Stateless],
         "multiturn" => vec![WorkloadSel::Multiturn],
@@ -7426,6 +7431,7 @@ fn bench_concurrency_command(paths: &Paths, args: &BenchArgs, spec: &str) -> Res
     if args.seed.is_some() {
         workload.sampling.seed = args.seed;
     }
+    workload.sampling.min_tokens = args.min_tokens.map_or(0, |n| n as u64);
     // Resolve `prompt.system` and the VMM batch settings the same way as `serve`.
     let registry = load_registry(&paths.registry).registry;
     let (tag, entry) = registry_entry_for_path(paths, &registry, &args.model)

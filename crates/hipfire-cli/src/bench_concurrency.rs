@@ -54,6 +54,20 @@ pub enum BackendSel {
     Both,
 }
 
+/// Refuse `--min-tokens` for the multi-slot engine, and for `both`, which
+/// includes it. The daemon refuses `min_tokens` above zero there for every
+/// model (`slots.rs`), so the sweep fails here, before any model load, and a
+/// completed `noslots` sweep is never discarded by a later refusal.
+pub fn check_min_tokens_backend(min_tokens: u64, backend: BackendSel) -> Result<()> {
+    if min_tokens > 0 && matches!(backend, BackendSel::Slots | BackendSel::Both) {
+        bail!(
+            "--min-tokens: the multi-slot engine refuses min_tokens, and --backend both \
+             includes it; use --backend noslots or --backend batch"
+        );
+    }
+    Ok(())
+}
+
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum WorkloadSel {
     Stateless,
@@ -194,6 +208,9 @@ pub struct Sampling {
     pub top_p: f64,
     pub top_k: Option<u64>,
     pub seed: Option<u64>,
+    /// `--min-tokens` flag, 0 when unset; each request carries it clamped to
+    /// its own `max_tokens` (`bench_min_tokens_field`).
+    pub min_tokens: u64,
 }
 
 impl Sampling {
@@ -202,6 +219,7 @@ impl Sampling {
         top_p: 1.0,
         top_k: None,
         seed: None,
+        min_tokens: 0,
     };
     /// BetterBench's request sampling (temperature 0.7, top-p 0.95, top-k
     /// 20, seed 42 on every request).
@@ -210,6 +228,7 @@ impl Sampling {
         top_p: 0.95,
         top_k: Some(20),
         seed: Some(42),
+        min_tokens: 0,
     };
 }
 
@@ -585,6 +604,9 @@ pub fn build_request(
     }
     if let Some(seed) = s.seed {
         r["seed"] = serde_json::json!(seed);
+    }
+    if let Some(min_tokens) = crate::bench_min_tokens_field(s.min_tokens, max_tokens) {
+        r["min_tokens"] = serde_json::json!(min_tokens);
     }
     match kind {
         DriverKind::Slots => {
@@ -1948,6 +1970,37 @@ mod tests {
         assert!(r.get("serve_continuous_batch").is_none());
         assert_eq!(r["max_think_tokens"], 1);
         assert_eq!(r["repeat_penalty"], 1.0);
+    }
+
+    /// `--min-tokens` rides every request kind, clamped to the request's own
+    /// budget; unset leaves the frame without the key.
+    #[test]
+    fn min_tokens_is_sent_clamped_and_only_when_set() {
+        let msgs = user_turn("hello");
+        let with = Sampling {
+            min_tokens: 256,
+            ..Sampling::GREEDY
+        };
+        for kind in [DriverKind::Slots, DriverKind::Sequential, DriverKind::Batch] {
+            let r = build_request(kind, false, &msgs, 512, &with, "c", 1);
+            assert_eq!(r["min_tokens"], 256);
+            let r = build_request(kind, false, &msgs, 64, &with, "c", 1);
+            assert_eq!(r["min_tokens"], 64);
+            let r = build_request(kind, false, &msgs, 512, &Sampling::GREEDY, "c", 1);
+            assert!(r.get("min_tokens").is_none());
+        }
+    }
+
+    /// The multi-slot engine refuses `min_tokens` above zero, and `both`
+    /// includes it: both fail at argument check, before any model load.
+    /// `noslots` and `batch` take the flag.
+    #[test]
+    fn min_tokens_is_refused_up_front_on_slots_and_both() {
+        assert!(check_min_tokens_backend(4, BackendSel::Slots).is_err());
+        assert!(check_min_tokens_backend(4, BackendSel::Both).is_err());
+        assert!(check_min_tokens_backend(4, BackendSel::Sequential).is_ok());
+        assert!(check_min_tokens_backend(4, BackendSel::Batch).is_ok());
+        assert!(check_min_tokens_backend(0, BackendSel::Both).is_ok());
     }
 
     fn rec(t_send: f64, t_first: f64, t_end: f64, tokens: u64) -> RequestRecord {
