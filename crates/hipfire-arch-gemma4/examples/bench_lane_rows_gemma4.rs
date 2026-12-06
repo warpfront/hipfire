@@ -3,9 +3,14 @@
 // hipfire — see LICENSE and NOTICE in the project root.
 
 //! Step time of the Gemma 4 engine-lane forward (`forward_lane_rows`) at 2..=N
-//! rows vs the one-row decode (eager and captured graph), for HIPF-545; with
-//! `--drafter`, the parts of one singleton EAGLE window (HIPF-700): `--draft`
-//! draft steps, the `--draft + 1`-row verify, and the Q8 lm_head alone.
+//! rows vs the one-row decode (eager and captured graph), for HIPF-545; the
+//! shared verify of whole `--draft + 1`-row lane blocks with the all-row head
+//! (HIPF-700; it runs the lane program even at 1 lane: lane KV views, and
+//! one-row MoE up to 4 rows); with `--drafter`, `--draft` draft steps, the
+//! `--draft + 1`-row `forward_batch` (last-row head only), and the Q8 lm_head
+//! alone. The singleton window's verify (`forward_batch_spec`, crate-private)
+//! is not timed; it is about the `forward_batch` line plus the batched head
+//! at `--draft + 1` rows minus 1 row.
 //!
 //! Usage: bench_lane_rows_gemma4 --model M.mq4 [--rows 2,3,4] [--pos 800] [--iters 20]
 //!        [--drafter D.hfq] [--draft 3]
@@ -156,7 +161,8 @@ fn main() {
         );
     }
 
-    // The singleton EAGLE window's parts (`Gemma4Drafter::mtp_step`).
+    // The singleton EAGLE window's drafts, and the same rows through
+    // `forward_batch` (the head on the last row only).
     println!("lm_head dtype {:?}", weights.lm_head.gpu_dtype);
     let Some(path) = arg("--drafter") else {
         return;
@@ -180,7 +186,7 @@ fn main() {
         forward_batch(&cfg, &weights, &mut state, gpu, &block, pos).unwrap();
     });
     println!(
-        "singleton window: {draft} draft steps {drafts:.2} ms, {}-row verify {verify:.2} ms",
+        "singleton window: {draft} draft steps {drafts:.2} ms; {}-row forward_batch (last-row head) {verify:.2} ms",
         block.len()
     );
     if weights.lm_head.gpu_dtype != DType::Q8_0 {

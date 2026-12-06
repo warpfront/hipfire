@@ -141,9 +141,10 @@ fn copy_rows(gpu: &mut Gpu, dst: &KvCache, src: &KvCache, rows: usize) -> Result
 }
 
 /// Fewest window lanes whose blocks share one verify forward; fewer run the
-/// singleton's window each. halo 26B-A4B, draft 3 (HIPF-700): one window
-/// 7.8 ms drafts + 44.2 ms 4-row verify; a shared verify of 2 lanes x 4 rows
-/// 58.1 ms, of 4 lanes 86.5 ms.
+/// singleton's window each. halo 26B-A4B, draft 3 (HIPF-700 r4,
+/// `bench_lane_rows_gemma4`): one window 7.45 ms drafts + about 38.8 ms
+/// 4-row verify; a shared verify of 2 lanes x 4 rows 56.75 ms, of 4 lanes
+/// 84.34 ms. 2 lanes: 2 x 46.3 = 92.5 ms singleton vs 71.7 ms shared.
 const SHARED_VERIFY_MIN_LANES: usize = 2;
 
 /// Whether a window epoch of `lanes` lanes, `block_rows` verify rows in all,
@@ -755,6 +756,26 @@ mod tests {
                     );
                 }
             }
+        }
+    }
+
+    /// AR lanes (HIPF-545): mixed rows drift unless the mode keeps every
+    /// admitted row on the one-row decode; `greedy` does only when sampled
+    /// requests stay out of the lanes.
+    #[test]
+    fn ar_lanes_report_exact_only_when_every_row_is_one_row() {
+        for (mixed, exact, sampled, want) in [
+            (false, Off, true, true),
+            (true, Off, false, false),
+            (true, Greedy, false, true),
+            (true, Greedy, true, false),
+            (true, GreedySeeded, true, true),
+        ] {
+            assert_eq!(
+                lanes_exact(mixed, false, sampled, exact),
+                want,
+                "mixed {mixed}, {exact:?}, sampled {sampled}"
+            );
         }
     }
 
