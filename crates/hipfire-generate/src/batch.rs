@@ -67,7 +67,7 @@ impl Drop for BatchTerminalCleanup {
 /// Emit one correlated terminal error for a request that was already
 /// announced on the batch plane. Retire only that admission generation
 /// before the first byte, so the reader accepts a same-key retry at once.
-pub(crate) fn emit_batch_admission_error(
+pub fn emit_batch_admission_error(
     stdout: &mut impl Write,
     id: &str,
     attempt_id: u64,
@@ -122,6 +122,26 @@ pub fn publish_terminal(
     if let Some(retire) = output.retire {
         retire();
     }
+}
+
+/// Cancel an aborted inbox arrival before it is queued. Retire its admission
+/// at the first terminal byte, so the reader accepts a same-key retry at once.
+pub fn publish_inbox_cancel(
+    stdout: &mut dyn Write,
+    route: GenerationRoute,
+    id: &str,
+    attempt_id: u64,
+    admission: BatchGeneration,
+) {
+    let _scope = BatchAttemptScope::enter_for_generation(id, attempt_id, admission);
+    crate::ar::emit_generation_start(route, stdout, id, false);
+    publish_terminal(
+        stdout,
+        || batch_clear_terminal_at_generation(id, attempt_id, admission),
+        |out| {
+            crate::ar::emit_generation_cancel(route, out, id, 0);
+        },
+    );
 }
 
 /// Retire one lane whose GPU reset failed before the lane is freed for reuse.
@@ -552,16 +572,7 @@ pub(crate) fn drain_qwen_batch_inbox(
                     };
                     hipfire_runtime::semantic::begin_fallback(&id, attempt_id);
                     if batch_check_abort(&id, attempt_id, admission) {
-                        let _scope =
-                            BatchAttemptScope::enter_for_generation(&id, attempt_id, admission);
-                        crate::ar::emit_generation_start(route, stdout, &id, false);
-                        publish_terminal(
-                            stdout,
-                            || batch_clear_terminal_at_generation(&id, attempt_id, admission),
-                            |out| {
-                                crate::ar::emit_generation_cancel(route, out, &id, 0);
-                            },
-                        );
+                        publish_inbox_cancel(stdout, route, &id, attempt_id, admission);
                         continue;
                     }
                     if !eligible(
@@ -6002,16 +6013,7 @@ pub fn drive_qwen35_ep_continuous_batch(
                             break;
                         };
                         if batch_check_abort(&id, attempt_id, admission) {
-                            let _scope =
-                                BatchAttemptScope::enter_for_generation(&id, attempt_id, admission);
-                            crate::ar::emit_generation_start(
-                                crate::ar::GenerationRoute::QwenAr,
-                                stdout,
-                                &id,
-                                false,
-                            );
-                            crate::ar::emit_generation_cancel(route, stdout, &id, 0);
-                            batch_clear_terminal_at_generation(&id, attempt_id, admission);
+                            publish_inbox_cancel(stdout, route, &id, attempt_id, admission);
                             continue;
                         }
                         // EP batch-only admission; non-eligible becomes a

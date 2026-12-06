@@ -4,8 +4,9 @@
 use hipfire_engine::terminal::{
     batch_clear_terminal_at_generation, BatchAttemptScope, BatchGeneration,
 };
+use hipfire_engine::wire_seed::parse_wire_seed;
 use hipfire_generate::ar::{emit_active_route_cancel, emit_generation_start, GenerationRoute};
-use hipfire_generate::batch::publish_terminal;
+use hipfire_generate::batch::{emit_batch_admission_error, publish_terminal};
 use std::io::Write;
 use std::path::PathBuf;
 
@@ -78,6 +79,34 @@ pub(crate) fn emit_first_batch_cancel(
         || batch_clear_terminal_at_generation(id, attempt_id, admission),
         |out| emit_active_route_cancel(out, id, 0),
     );
+}
+
+/// Parse the wire `seed` of a batch admission. Refuse a value that is not
+/// valid through [`emit_batch_admission_error`], which retires the admission
+/// before the first byte, so the reader accepts a same-key retry at once.
+pub(crate) fn batch_seed_or_refuse(
+    stdout: &mut impl Write,
+    id: &str,
+    attempt_id: u64,
+    admission: BatchGeneration,
+    seed: Option<&serde_json::Value>,
+) -> Option<Option<u64>> {
+    match parse_wire_seed(seed) {
+        Ok(seed) => Some(seed),
+        Err(reason) => {
+            emit_batch_admission_error(
+                stdout,
+                id,
+                attempt_id,
+                admission,
+                &reason,
+                "validation",
+                false,
+                false,
+            );
+            None
+        }
+    }
 }
 
 /// A sticky GPU fault (HipError 700/719) leaves the HIP context dead; only a
