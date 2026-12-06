@@ -44,8 +44,10 @@
 //! facts (GPU arch, `qwen4`, route SKU identity, single-GPU mesh, no drafter
 //! installed, expert parallelism, platform refusal) are passed to
 //! `hipfire_runtime::config::retained_redline_default`, the daemon's own
-//! admission (the MQ4R SKU on gfx1100/gfx1151/gfx1201, or Qwen4 on exact gfx1201
-//! with no drafter). Where the product does not take that route the gate
+//! admission (the MQ4R SKU on gfx1100/gfx1151/gfx1201; for Qwen4 also any file on
+//! exact gfx1151 with no drafter or on exact gfx1201 with no drafter or the
+//! native MTP head, and never gfx1100). Where the product does not take that
+//! route the gate
 //! does not force it: it frees the bundle, runs no capture, positive or
 //! negative phase, and writes a successful structured SKIP report
 //! (`"status": "skip"`, `"ok": true`, no checks, reason
@@ -54,7 +56,7 @@
 //! about the default one.
 //!
 //! Forced mode (`--forced`). Where the default is not Redline but an explicit
-//! backend selects it (for example Qwen4 on exact gfx1151 with
+//! backend selects it (for example Qwen4 on gfx1200 with
 //! `HIPFIRE_REPLAY_BACKEND=redline` and `HIPFIRE_REPLAY_TRANSPORT=pm4`), the
 //! gate runs the three phases on that forced route instead of the SKIP. The
 //! environment must select the route: `configure_model_default` must refuse the
@@ -1968,20 +1970,16 @@ mod tests {
     }
 
     #[test]
-    fn halo_mq3_is_not_the_default_route() {
-        // Strix Halo (gfx1151) takes Redline by default only for `.mq4r`; the
-        // gfx1201 Qwen4 exception does not apply to it.
+    fn halo_qwen4_is_the_default_route_without_a_drafter() {
+        // Strix Halo (gfx1151) takes Redline by default for plain-AR Qwen4 of
+        // any file (2d3444197); an attached drafter keeps HIP.
         for path in [
             "/m/flash-next-halo.mq3",
             "/m/flash-next-ctl3-hot.hfq",
             "/m/x.mq4",
         ] {
-            for has_drafter in [false, true] {
-                assert!(
-                    !route("gfx1151", path, has_drafter).default_route(),
-                    "{path} drafter={has_drafter}"
-                );
-            }
+            assert!(route("gfx1151", path, false).default_route(), "{path}");
+            assert!(!route("gfx1151", path, true).default_route(), "{path}");
         }
     }
 
@@ -2000,13 +1998,14 @@ mod tests {
     }
 
     #[test]
-    fn gfx1201_exception_runs_without_a_drafter_and_skips_with_one() {
-        assert!(route("gfx1201", "/m/ctl3-hot.hfq", false).default_route());
-        assert!(route("gfx1201", "/m/flash-next.mq3", false).default_route());
-        assert!(!route("gfx1201", "/m/ctl3-hot.hfq", true).default_route());
-        // The file extension does not select the MQ4R SKU (d32fb6cd1): a
-        // drafter takes an `.mq4r` path without SKU metadata off the route.
-        assert!(!route("gfx1201", "/m/flash-next.mq4r", true).default_route());
+    fn gfx1201_exception_runs_with_or_without_the_native_mtp_head() {
+        // Since 680058b0b the native MTP head (the only drafter this bundle
+        // can carry) keeps the one-row tape on gfx1201.
+        for has_drafter in [false, true] {
+            assert!(route("gfx1201", "/m/ctl3-hot.hfq", has_drafter).default_route());
+            assert!(route("gfx1201", "/m/flash-next.mq3", has_drafter).default_route());
+            assert!(route("gfx1201", "/m/flash-next.mq4r", has_drafter).default_route());
+        }
     }
 
     #[test]
@@ -2044,9 +2043,9 @@ mod tests {
 
     #[test]
     fn skip_report_is_ok_checkless_and_names_the_exact_reason() {
-        let args = parse_args(argv("--model /m/halo.mq3")).unwrap();
-        let facts = route("gfx1151", "/m/halo.mq3", false);
-        let report = skip_report(&Gate::default(), &facts, &args, "gfx1151", Instant::now());
+        let args = parse_args(argv("--model /m/flash-next.mq3")).unwrap();
+        let facts = route("gfx1100", "/m/flash-next.mq3", false);
+        let report = skip_report(&Gate::default(), &facts, &args, "gfx1100", Instant::now());
         assert_eq!(report["gate"], "qwen4_g2_replay_gate");
         assert_eq!(report["ok"], true);
         assert_eq!(report["status"], "skip");
@@ -2058,7 +2057,7 @@ mod tests {
         assert_eq!(report["failed_checks"], json!([]));
         assert_eq!(report["checks"], json!([]), "no replay phase ran");
         assert_eq!(report["route"]["default_route"], false);
-        assert_eq!(report["route"]["gpu_arch"], "gfx1151");
+        assert_eq!(report["route"]["gpu_arch"], "gfx1100");
         assert_eq!(report["params"]["expert_vram_layers"], 20);
     }
 
