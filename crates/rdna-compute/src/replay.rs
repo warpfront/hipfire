@@ -8888,8 +8888,8 @@ impl ReplayController {
             ReplayTransport::AqlPackets => None,
             ReplayTransport::Pm4Ib => match Pm4Architecture::from_name(arch) {
                 Err(_) => Some("retained PM4 has no register map for this arch"),
-                // ponytail: the caller clears the flag per validated arch (Qwen4: exact
-                // gfx1151, HIPF-663); gfx1100 needs its own parity run first.
+                // ponytail: the caller clears the flag per admitted arch (Qwen4: the RDNA3.5
+                // APUs; only gfx1151 has a parity run, HIPF-663); gfx1100 needs its own first.
                 Ok(Pm4Architecture::Gfx10 | Pm4Architecture::Gfx11)
                     if needs.gfx10_11_pm4_unvalidated =>
                 {

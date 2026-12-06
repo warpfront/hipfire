@@ -16,6 +16,13 @@ use std::sync::OnceLock;
 /// (REDLINE.md §11.6). gfx1151 is not one of them.
 const A3B_MQ4RS_RETAINED_ARCHES: [&str; 2] = ["gfx1100", "gfx1201"];
 
+/// Exact GPU arches where single-GPU, drafter-free Qwen4 (Flash-Next) plain-AR
+/// decode takes the retained PM4 default: the RDNA3.5 APUs, the set that
+/// `ArchCaps::is_rdna35_apu` names and `qwen4_retained_admission` admits to the
+/// PM4 transport. Only gfx1151 has a hardware A/B (HIPF-270); gfx1150 and
+/// gfx1152 follow it without a hardware run (maintainer decision, HIPF-963 D4).
+const QWEN4_RETAINED_ARCHES: [&str; 3] = ["gfx1150", "gfx1151", "gfx1152"];
+
 /// Automatic Redline runtime default for single-GPU MQ4R models. The SKU is
 /// the file's identity ([`RouteSku::Mq4r`], see [`crate::route_sku`]); the
 /// file name is never read.
@@ -116,10 +123,11 @@ impl AttachedDraft {
 ///
 /// Qwen4 (Flash-Next) on gfx1100 is never admitted automatically, the MQ4R SKU
 /// included (HIPF-254): recording closes the eager-only QSA split-KV decode
-/// attention, so the replay differs from the HIP route. On gfx1151 the plain-AR
-/// (no drafter) body is admitted: measured against the HIP route it decodes
-/// about 17% faster at 128 tokens and 13% at 2048 with greedy text identical;
-/// an attached drafter (native MTP) keeps the HIP route there.
+/// attention, so the replay differs from the HIP route. On the RDNA3.5 APUs
+/// ([`QWEN4_RETAINED_ARCHES`]) the plain-AR (no drafter) body is admitted: on
+/// gfx1151, measured against the HIP route, it decodes about 17% faster at 128
+/// tokens and 13% at 2048; gfx1150 and gfx1152 have no hardware run. An
+/// attached drafter (native MTP) keeps the HIP route there.
 pub fn retained_redline_default(
     gpu_arch: &str,
     model_arch: &str,
@@ -143,13 +151,16 @@ pub fn retained_redline_default(
     }
     // HIPF-254: recording a Qwen4 body closes the eager-only QSA split-KV decode
     // attention, so the replay differs from default HIP. gfx1151 is lifted by a
-    // perf A/B that wins (plain AR +17% @128, +13% @2048, greedy text identical);
+    // perf A/B that wins (plain AR +17% @128, +13% @2048; HIPF-270 +5-7% at
+    // 22-9901 tokens), gfx1150/gfx1152 with it without a hardware run;
     // gfx1100 stays on HIP until it has its own winning A/B.
     if model_arch.eq_ignore_ascii_case("qwen4") && gpu_arch == "gfx1100" {
         return false;
     }
     if model_arch.eq_ignore_ascii_case("qwen4")
-        && gpu_arch.eq_ignore_ascii_case("gfx1151")
+        && QWEN4_RETAINED_ARCHES
+            .iter()
+            .any(|arch| gpu_arch.eq_ignore_ascii_case(arch))
         && pp == 1
         && tp == 1
         && !has_drafter
@@ -1346,55 +1357,38 @@ mod tests {
             2,
             D::None
         ));
-        // A plain `.mq4` Flash-Next stays on HIP off gfx1201/gfx1151.
-        for gpu_arch in ["gfx1100", "gfx1200"] {
-            assert!(!retained_redline_default(
-                gpu_arch,
-                "qwen4",
-                fn_xts,
-                1,
-                1,
-                D::None
-            ));
+        // A plain `.mq4` Flash-Next stays on HIP off gfx1201 and the RDNA3.5
+        // APUs: the other RDNA3 parts, gfx1200, and gfx1153 (no arch hipfire knows).
+        for gpu_arch in ["gfx1100", "gfx1101", "gfx1103", "gfx1153", "gfx1200"] {
+            assert!(
+                !retained_redline_default(gpu_arch, "qwen4", fn_xts, 1, 1, D::None),
+                "{gpu_arch}"
+            );
         }
-        let halo = "gfx1151";
-        // gfx1151 retains plain-AR Qwen4 (measured win); an attached drafter
+        let fn_mq4r = "/models/qwen3.8-flash-next.mq4r";
+        // The RDNA3.5 APUs retain plain-AR Qwen4 whatever the route SKU (gfx1151
+        // measured, gfx1150/gfx1152 without a hardware run); an attached drafter
         // keeps HIP there, and pp/tp > 1 never retains.
-        assert!(retained_redline_default(
-            halo,
-            "qwen4",
-            fn_xts,
-            1,
-            1,
-            D::None
-        ));
-        assert!(!retained_redline_default(
-            halo,
-            "qwen4",
-            fn_xts,
-            1,
-            1,
-            D::NativeMtp
-        ));
-        assert!(!retained_redline_default(
-            halo,
-            "qwen4",
-            fn_xts,
-            2,
-            1,
-            D::None
-        ));
+        for gpu_arch in ["gfx1150", "gfx1151", "gfx1152"] {
+            for model in [fn_xts, fn_mq4r] {
+                assert!(
+                    retained_redline_default(gpu_arch, "qwen4", model, 1, 1, D::None),
+                    "{gpu_arch} {model}"
+                );
+                for (pp, tp) in [(2, 1), (1, 2)] {
+                    assert!(
+                        !retained_redline_default(gpu_arch, "qwen4", model, pp, tp, D::None),
+                        "{gpu_arch} {model} pp={pp} tp={tp}"
+                    );
+                }
+            }
+            assert!(
+                !retained_redline_default(gpu_arch, "qwen4", fn_xts, 1, 1, D::NativeMtp),
+                "{gpu_arch}"
+            );
+        }
         // HIPF-254: a Flash-Next `.mq4r` stays on HIP on gfx1100; the
         // extension route still admits it on gfx1201 and admits other archs.
-        let fn_mq4r = "/models/qwen3.8-flash-next.mq4r";
-        assert!(retained_redline_default(
-            halo,
-            "qwen4",
-            fn_mq4r,
-            1,
-            1,
-            D::None
-        ));
         for gpu_arch in ["gfx1100"] {
             assert!(!retained_redline_default(
                 gpu_arch,

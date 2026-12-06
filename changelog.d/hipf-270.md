@@ -1,0 +1,3 @@
+### Qwen4 decode
+
+- **Changed: single-GPU Flash-Next (Qwen4) plain-AR decode on gfx1150 and gfx1152 takes the retained PM4 default, like gfx1151 (HIPF-270).** These two RDNA3.5 APUs have no hardware run. The maintainer admitted them on the gfx1151 result (HIPF-963 D4). On gfx1151 the retained route decodes 4.6-6.9 % faster than HIP at 22, 3311 and 9901 tokens (beta `53471fed9`, 4 runs per arm). The Qwen4 tape now also passes the PM4 transport admission on gfx1150 and gfx1152, so a forced `HIPFIRE_REPLAY_BACKEND=redline` with `HIPFIRE_REPLAY_TRANSPORT=pm4` records there instead of falling back to HIP. A load with native MTP attached keeps the HIP route. gfx1100 and the other gfx10/gfx11 parts do not change. `replay.backend = "hip"` opts out.
