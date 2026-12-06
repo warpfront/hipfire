@@ -559,10 +559,10 @@ gfx1151 (`2d3444197`, matched A/B in HIPF-270), and gfx1150 and gfx1152, which
 have no hardware run. A load with native MTP attached keeps the HIP route there.
 Qwen4 on gfx1100 stays on the HIP graph, the MQ4R SKU included (HIPF-254), and
 refuses a forced route before it records: decode parity vs HIP is validated on
-exact gfx1151 only (HIPF-663). On the admitted RDNA3.5 APUs,
-`HIPFIRE_REPLAY_BACKEND=redline` with `HIPFIRE_REPLAY_TRANSPORT=pm4` forces the
-retained PM4 route. Every other arch except gfx1201 stays on the HIP graph, the
-MQ4R SKU included.
+exact gfx1151 only (HIPF-663). A forced route needs
+`HIPFIRE_REPLAY_BACKEND=redline` and `HIPFIRE_REPLAY_TRANSPORT=pm4`; the backend
+alone selects linear AQL, which refuses the Qwen4 tape, so decode runs on HIP.
+Every other arch except gfx1201 stays on the HIP graph, the MQ4R SKU included.
 
 #### LFM registry evidence (not a runtime default)
 
