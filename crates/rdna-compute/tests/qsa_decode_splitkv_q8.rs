@@ -800,7 +800,10 @@ fn qsa_splitk_q8_rows1_matches_exact() {
 #[ignore = "needs a HIP device"]
 fn qsa_splitk_q4_rows1_matches_exact() {
     let mut gpu = Gpu::init().expect("gpu init");
-    println!("arch={} default splits={}", gpu.arch, QSA_DECODE_SPLITK_SPLITS);
+    println!(
+        "arch={} default splits={}",
+        gpu.arch, QSA_DECODE_SPLITK_SPLITS
+    );
     let dev = make_dev(&mut gpu, QsaKvFormat::Q4, FULL_CAP, 0x5a5a_0004);
     rows1_sweep(&mut gpu, &dev, "q4 rows1 matches exact (8K cache)");
 }
