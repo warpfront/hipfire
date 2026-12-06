@@ -106,6 +106,7 @@ pub(super) fn build_program<'a>(
             few_row_limit,
             rdna_compute::gemm::QWEN4_MOE_SYM_IU4_MIN_ROWS,
             expert_stage,
+            false,
         )?;
         if let (Some(gather), Qwen4FfnBinding::Moe(binding)) = (ep_gather, &mut description.ffn) {
             binding.row_gather = Some(gather);

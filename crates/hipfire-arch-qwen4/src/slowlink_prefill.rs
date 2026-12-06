@@ -3207,6 +3207,7 @@ fn with_tile_frames<T>(
                 geo.few_row_limit,
                 rdna_compute::gemm::QWEN4_MOE_SYM_IU4_MIN_ROWS,
                 None,
+                false,
             )?;
             if let Qwen4FfnBinding::Moe(moe) = &mut description.ffn {
                 // S1 runs no host arithmetic: `layer_desc` copied the layer's D1

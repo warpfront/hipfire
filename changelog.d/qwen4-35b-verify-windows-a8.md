@@ -1,0 +1,5 @@
+### Qwen4-35B-A3B: verify and append windows keep the A8 expert numerics on every layer
+
+- **Changed: the profile's per-layer A4 expert set is now a prompt-prefill choice.** A native-MTP verify or agent-turn append window (a forward of 2..=`Gpu::few_row_limit` physical rows, the few-row route bound, never a prompt prefill chunk) binds the A8 numerics on every layer that can run them, instead of A4 on layers 0-24 and 35-39: A4 in those windows added about +0.009 (code) / +0.010 (WT2) to the verify-window KLD, over the +0.005 budget. Prompt prefill keeps the per-layer A4 set unchanged; an explicit `developer.moe_sym_iu4` opt-in still applies layer-wide to every window.
+- **Changed: the int8 expert sidecar is reserved at load whenever the A8 route is wanted**, including a load whose every layer is in the A4 set, so the verify windows never grow scratch.
+- **Effect on retained verify keys (`HIPFIRE_QWEN4_VERIFY_TAPE_ROWS`, default off):** the verify window is now the A8 chain on all layers, the shape the keys already record, so a recorded window no longer falls back to another expert route and its greedy text matches the knob-off text.

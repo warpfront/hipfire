@@ -3720,6 +3720,7 @@ fn forward_lanes_scoped(
                         rdna_compute::gemm::QWEN4_MOE_SYM_IU4_MIN_ROWS
                     },
                     None,
+                    false,
                 )?);
             }
             desc_sets.push(descs);
@@ -5192,6 +5193,7 @@ fn ep_moe_probe_scoped(
             gpu.few_row_limit(),
             rdna_compute::gemm::QWEN4_MOE_SYM_IU4_MIN_ROWS,
             None,
+            false,
         )?;
         let Qwen4FfnBinding::Moe(moe) = desc.ffn else {
             return Err(invalid(format!(

@@ -1456,6 +1456,19 @@ pub(crate) fn generic_layer_a4(
     global.unwrap_or_else(|| set.contains(layer))
 }
 
+/// Whether a layer's expert capability takes the A4 numerics in a call: an explicit layer-wide
+/// opt-in always; the per-layer A4 choice ([`generic_layer_a4`]) for a prompt prefill, but not
+/// for a verify / append window (`verify_window`) when the layer can run A8 (`a8`): that window
+/// stays on the A8 numerics, the A4 set being a prefill choice.
+pub(crate) fn generic_window_a4(
+    opted_in: bool,
+    layer_a4: bool,
+    a8: bool,
+    verify_window: bool,
+) -> bool {
+    opted_in || (layer_a4 && !(verify_window && a8))
+}
+
 /// Whether the Q8_0 trunk projections of a prefill wider than the few-row window take the F16
 /// WMMA GEMM ([`Gpu::qwen4_q8_prefill_wmma`]): a MoE profile whose routed-expert geometry the
 /// sealed Flash-Next kernels do not serve ([`sealed_grouped_route_geometry`]; Qwen4-35B-A3B).
@@ -1743,7 +1756,8 @@ pub(crate) fn qwen4_ple_rows_f16(
 /// `decode_q8` / `rows`: the forward's Q8_0 decode copies and row count; a
 /// forward of at most `few_row_limit` rows (`Gpu::few_row_limit`) binds this
 /// layer's shared-expert copies.  `moe` is the
-/// layer's MoE runtime and is `Some` exactly for a MoE FFN.
+/// layer's MoE runtime and is `Some` exactly for a MoE FFN. `verify_window`: the forward is a
+/// few-row verify / append window, not a prompt prefill chunk ([`Qwen4MoeLayerRuntime::expert_iu4`]).
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn layer_desc<'a>(
     weights: &'a Qwen4Weights,
@@ -1755,6 +1769,7 @@ pub(crate) fn layer_desc<'a>(
     few_row_limit: usize,
     sym_floor: usize,
     stage: Option<&'a Qwen4ExpertStage>,
+    verify_window: bool,
 ) -> Result<Qwen4LayerDescription<'a>, Qwen4GpuForwardError> {
     let attention = match layer.kind {
         LayerType::LinearAttention => Qwen4AttentionWeights::Linear(gdn_desc(
@@ -1838,7 +1853,7 @@ pub(crate) fn layer_desc<'a>(
                 row_gather: None,
                 shared_down_out: None,
                 tile_exchange: None,
-                expert_iu4: moe.expert_iu4(config),
+                expert_iu4: moe.expert_iu4(config, verify_window),
             })
         }
         _ => {
@@ -5098,12 +5113,31 @@ impl Qwen4MoeLayerRuntime {
     /// The generic-route symmetric expert capability this layer binds into its prefill MoE
     /// ([`generic_route_expert_iu4`]): `None` for every layer that declares a sealed route
     /// policy (Flash-Next geometry, slab, stock FP8) and for any layer not verified symmetric.
-    pub(crate) fn expert_iu4(&self, config: &Qwen4Config) -> Option<(ExpertIu4Spec, bool)> {
+    ///
+    /// `verify_window` is a few-row window: 2..=`Gpu::few_row_limit` physical rows, the bound of
+    /// the decode-exact few-row routes (8, or the eager verify scope's wider rows). That is the
+    /// native-MTP verify window and the agent-turn append (both reach this route through
+    /// forwards of at most that many rows); a prompt prefill chunk is far wider, and only its
+    /// final ragged tail can fall inside. The profile's per-layer A4 set is a prompt-prefill
+    /// choice: its added verify KLD is over the verify budget, so such a window keeps the A8
+    /// numerics on every layer that can run them. An explicit `developer.moe_sym_iu4` opt-in is
+    /// the developer's layer-wide verdict and still holds.
+    pub(crate) fn expert_iu4(
+        &self,
+        config: &Qwen4Config,
+        verify_window: bool,
+    ) -> Option<(ExpertIu4Spec, bool)> {
+        let a4 = generic_window_a4(
+            rdna_compute::gemm::moe_sym_iu4_opted_in(),
+            self.generic_a4,
+            self.generic_a8,
+            verify_window,
+        );
         generic_route_expert_iu4(
             self.slab.is_some(),
             self.fp8,
             self.symmetric,
-            rdna_compute::gemm::moe_sym_iu4_opted_in() || self.generic_a4,
+            a4,
             self.generic_a8,
             qwen4_route_geometry(config),
         )
@@ -8308,7 +8342,7 @@ pub(crate) fn seal_moe_rows<'a>(
             .filter(|_| ep_lane_shared_down(rows))
             .map(|(_, shared_down)| shared_down),
         tile_exchange: None,
-        expert_iu4: runtime.expert_iu4(config),
+        expert_iu4: runtime.expert_iu4(config, false),
     };
     let seal_started = qwen4_profile_start();
     let sealed =
@@ -13855,7 +13889,7 @@ impl Qwen4GpuForward {
                         layer.symmetric && generic_layer_a4(a4_global, a4_set, layer.label);
                     // Both numerics' int8/int4 scratch is reserved below for whichever layers
                     // bind it: the A4 sidecars always, the int8 sidecar when any layer is A8.
-                    if let Some((spec, _)) = layer.expert_iu4(&bundle.config) {
+                    if let Some((spec, _)) = layer.expert_iu4(&bundle.config, false) {
                         match spec.numerics {
                             ExpertNumerics::SymmetricA8Bf16SlotsF32OrderedCombine => a8_layers += 1,
                             ExpertNumerics::SymmetricBf16SlotsF32OrderedCombine => a4_layers += 1,
@@ -13900,7 +13934,9 @@ impl Qwen4GpuForward {
                         bundle.config.hidden_size,
                         bundle.config.moe_intermediate_size,
                     )?;
-                    if a8_layers > 0 {
+                    // The int8 sidecar also serves the verify / append windows of every layer
+                    // that can run A8, the profile's A4-set layers included.
+                    if a8_layers > 0 || a8_wanted {
                         // The generic-route A8 expert prefill's int8 sidecar, load-bound like the
                         // A4 one (no lazy growth inside a forward).
                         gpu.reserve_qwen4_moe_ep_a8(
@@ -18850,6 +18886,12 @@ impl Qwen4GpuForward {
                 gpu.qwen4_moe_sym_iu4_floor,
                 // Staged expert tables never replace the live table.
                 expert_stage.filter(|_| balanced_live.is_none()),
+                // A few-row window (2..=`Gpu::few_row_limit` physical rows: the native-MTP verify
+                // window and the agent-turn append, never a prompt prefill chunk) keeps the A8
+                // numerics on every layer; the profile's per-layer A4 set is for prefill. The
+                // physical row count, not `route_n`: the invariant prefill scope reports the
+                // canonical chunk as the routing rows of a short append.
+                (2..=few_row_limit).contains(&n),
             )?;
             if let (Some(gather), Qwen4FfnBinding::Moe(binding)) = (ep_gather, &mut description.ffn)
             {
@@ -25647,6 +25689,30 @@ mod moe_35b_forward_tests {
         assert!(crate::config::Qwen4Profile::FlashNext
             .moe_iu4_layers(&caps("gfx1201"))
             .is_empty());
+    }
+
+    /// A native-MTP verify / append window keeps the A8 numerics on every A8-capable layer: the
+    /// profile's per-layer A4 set is a prompt-prefill choice (its added verify KLD is over the
+    /// verify budget). An explicit layer-wide opt-in still holds, and a layer that cannot run A8
+    /// keeps its A4 numerics rather than losing the route.
+    #[test]
+    fn a_verify_window_takes_a8_where_the_a4_set_would_apply() {
+        // (explicit opt-in, layer in the A4 set, A8 available, verify window) -> A4
+        for (opt_in, a4, a8, window, want) in [
+            (false, true, true, false, true),
+            (false, true, true, true, false),
+            (false, true, false, true, true),
+            (false, false, true, true, false),
+            (false, false, true, false, false),
+            (true, true, true, true, true),
+            (true, false, true, true, true),
+        ] {
+            assert_eq!(
+                generic_window_a4(opt_in, a4, a8, window),
+                want,
+                "opt_in={opt_in} a4={a4} a8={a8} window={window}"
+            );
+        }
     }
 
     /// Route selection of the generic-route A8 expert capability: bound for a verified-symmetric
