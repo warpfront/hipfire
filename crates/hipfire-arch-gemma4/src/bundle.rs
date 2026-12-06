@@ -11,12 +11,10 @@
 //! position-indexed and never rewritten below the position, so a snapshot
 //! stores only the rows above its parent.
 //!
-//! Every reuse point is a position on the cold prefill chunk grid whose rows
-//! a cold prefill wrote, so a cached turn is byte-identical to a cold one:
-//! a conversation's next turn resumes at the previous prompt rounded down to
-//! the prefill width (the resident snapshot) and recomputes the rest of that
-//! prompt and the decoded reply. Decode and batched prefill write different
-//! KV bits, so the decoded rows are never reused.
+//! The grid path reuses prompt KV up to a prefill chunk boundary. Short AR
+//! prompts on gfx1151 can also reuse the prefix through a prior turn marker.
+//! The short recipe captures that prefix at the natural prompt end and keeps
+//! it separate from grid snapshots. Neither path captures decoded rows.
 
 mod lanes;
 mod mesh_family;
@@ -89,6 +87,7 @@ pub struct Gemma4Bundle {
     pub eos_tok: u32,
     /// Rows per prefill forward (1 = per-token decode).
     prefill_rows: usize,
+    short_ar_prefill_limit: usize,
     /// Prefill snapshot cache shared by every session plus this
     /// conversation's committed live state; `None` = off.
     session: Option<SessionDriver>,
@@ -126,6 +125,8 @@ impl Gemma4Bundle {
                 "  gemma4: prefill width {prefill_rows} is not 1 or a multiple of 64; session cache off"
             );
         }
+        let short_ar_prefill_limit =
+            forward::short_ar_prefill_limit(&config, &weights, &state, gpu, prefill_rows);
         Self {
             eos_tok: config.eos_token,
             mesh_state: mesh_family::gemma4_state_manifest(&config),
@@ -133,6 +134,7 @@ impl Gemma4Bundle {
             weights,
             state,
             prefill_rows,
+            short_ar_prefill_limit,
             session: None,
             lanes: None,
         }
@@ -162,6 +164,11 @@ impl Gemma4Bundle {
         let result = f(&mut session, self);
         self.session = Some(session);
         Some(result)
+    }
+
+    fn capture_prompt_prefix(&mut self, gpu: &mut Gpu) -> Result<(), String> {
+        self.with_session(|session, bundle| session.capture_deferred_prefill(gpu, bundle))
+            .unwrap_or(Ok(()))
     }
 
     /// Prefill the canonical `prompt` on `route`, skipping the `reused`
@@ -237,6 +244,7 @@ impl Gemma4Bundle {
                     self.with_session(|session, bundle| session.at_boundary(gpu, bundle, prompt))
                         .unwrap_or(Ok(()))?;
                 }
+                self.capture_prompt_prefix(gpu)?;
                 return Ok(Some(logits));
             }
             self.forward_rows_silent(gpu, &prompt[pos..stop], pos)?;
@@ -340,9 +348,8 @@ fn meta_position(meta: &[u8]) -> Result<usize, String> {
 }
 
 impl SessionState for Gemma4Bundle {
-    /// One scope for both routes: the drafter keeps no state and the target
-    /// prefills the same way on either. The prefill width is part of it
-    /// because batched and per-token prefill write different KV bits.
+    /// The grid paths share a scope. The short AR recipe uses a separate
+    /// scope because its KV bytes can differ from the grid path.
     fn snapshot_scope(&self, _route: SessionRoute) -> Option<String> {
         (self.state.kv_sliding.quant_q8
             && self.state.kv_full.quant_q8
@@ -352,6 +359,31 @@ impl SessionState for Gemma4Bundle {
 
     fn snapshot_boundaries(&self, prompt: &[u32], after: usize, up_to: usize) -> Vec<usize> {
         grid_boundaries(self.prefill_rows, prompt, after, up_to)
+    }
+
+    fn deferred_prefill_marker(&self, route: SessionRoute, prompt_len: usize) -> Option<u32> {
+        (route == SessionRoute::Ar && prompt_len <= self.short_ar_prefill_limit)
+            .then_some(self.eos_tok)
+    }
+
+    fn deferred_prefill_parts(
+        &mut self,
+        route: SessionRoute,
+        position: usize,
+        end: usize,
+    ) -> Result<SnapshotParts<'_>, String> {
+        if self.deferred_prefill_marker(route, end).is_none()
+            || self.state.n_tokens != end
+            || position > end
+        {
+            return Err(format!(
+                "gemma4 session capture: invalid short prompt at {position}/{end}"
+            ));
+        }
+        Ok(SnapshotParts {
+            meta: (position as u64).to_le_bytes().to_vec(),
+            layout: self.layout(position),
+        })
     }
 
     fn snapshot_parts(
