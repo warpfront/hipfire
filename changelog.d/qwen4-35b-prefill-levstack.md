@@ -18,3 +18,10 @@
   in parallel slices under one lock hold, a cache hit only stamps the page (eviction refiles a page
   used since it was indexed, which is exact LRU), and a lease of 4 MiB or more is staged in 1 MiB
   pieces on the reader threads. The rows, their order and the cache's eviction order are unchanged.
+- Measured against the base it was rebased on (R9700, GPTQ3-MQ6T 35B, spec off, ABBAABBAABBA with six
+  fresh processes per arm, no lazy compiles inside any arm): pp2048 165.07 to 161.10 ms (12,407 to
+  12,713 tok/s, +2.5%), pp18432 1505.59 to 1496.72 ms (12,242 to 12,315 tok/s, +0.6%). Measured per lever
+  on the previous base, the HC-down tile is -5.6 to -7.2 ms at pp18432 (unchanged at pp2048) and the
+  PLE reader change is -4.3 ms at pp2048 and -5.7 ms at pp18432. The logits (self-teacher KLD eval at 2048
+  and 18432, code and WikiText-2) and the greedy text of three prompts, default and HIP replay, are
+  byte-identical to the base.
