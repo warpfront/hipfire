@@ -922,6 +922,8 @@ mod tests {
         /// The lanes prefill cold AR prompts ([`Batch::joins`]); with
         /// `joint_refused` they refuse every joint prefill.
         joint: bool,
+        /// Requests the lanes never take cold.
+        no_join: Vec<usize>,
         joint_refused: bool,
         /// The client aborts this request while the joint prefill runs.
         abort_during_joint: Option<usize>,
@@ -1153,7 +1155,8 @@ mod tests {
 
         fn joins(&mut self, idx: usize) -> Option<usize> {
             self.joins_asked += 1;
-            (self.joint && !self.spec.contains(&idx)).then(|| self.prompts[&idx].len())
+            (self.joint && !self.spec.contains(&idx) && !self.no_join.contains(&idx))
+                .then(|| self.prompts[&idx].len())
         }
 
         fn prefill_joint(
@@ -1471,6 +1474,17 @@ mod tests {
     }
 
     #[test]
+    fn one_joinable_prompt_among_others_keeps_the_resident_state() {
+        let reference = alone();
+        let (b, ended) = joint_burst(|b| b.no_join = vec![0, 2, 3]);
+        assert!(ended.iter().all(|e| matches!(e.exit, Exit::Finished(_))));
+        assert!(joints(&b).is_empty(), "a joint of one: {:?}", joints(&b));
+        for (idx, tokens) in reference.iter().enumerate() {
+            assert_eq!(&b.emitted[&idx], tokens, "request {idx}");
+        }
+    }
+
+    #[test]
     fn the_row_budget_and_the_free_lanes_bound_a_joint_prefill() {
         let reference = alone();
         // 7 + 5 rows fit 12, the next 10 do not: that prompt takes the
@@ -1487,6 +1501,51 @@ mod tests {
         }
         let (b, _) = joint_burst(|b| b.capacity = 2);
         assert_eq!(joints(&b)[0], [0, 1]);
+        for (idx, tokens) in reference.iter().enumerate() {
+            assert_eq!(&b.emitted[&idx], tokens, "request {idx}");
+        }
+    }
+
+    #[test]
+    fn joint_prompts_join_in_arrival_order_up_to_the_first_that_does_not_fit() {
+        let reference = alone();
+        // 7 rows, then 10 past the 12-row budget: no smaller later prompt
+        // overtakes it, so 0 runs alone on the resident state.
+        let prompts = prompts();
+        let mut b = fake(&prompts, 4, 4);
+        (b.joint, b.row_budget) = (true, 12);
+        let mut s = Scheduler::default();
+        for idx in [0, 2, 1, 3] {
+            s.admit(idx);
+        }
+        run_all(&mut s, &mut b);
+        assert_eq!(b.calls[0], Call::Prefill(0));
+        assert!(!joints(&b).contains(&vec![0, 1]), "{:?}", joints(&b));
+        for (idx, tokens) in reference.iter().enumerate() {
+            assert_eq!(&b.emitted[&idx], tokens, "request {idx}");
+        }
+    }
+
+    #[test]
+    fn a_later_joint_in_the_tick_counts_the_rows_the_tick_ran() {
+        let reference = alone();
+        let prompts = prompts();
+        let mut b = fake(&prompts, 4, 4);
+        (b.joint, b.row_budget) = (true, 13);
+        let mut s = Scheduler::default();
+        s.admit(0);
+        s.admit(1);
+        s.prompts(&mut b);
+        assert_eq!(joints(&b), [vec![0, 1]]);
+        assert!(s.takes_arrivals());
+        // Arrivals in the same tick: 12 of 13 rows are spent, so 10 + 1 rows
+        // do not join.
+        s.admit(2);
+        s.admit(3);
+        s.prompts(&mut b);
+        assert_eq!(joints(&b), [vec![0, 1]]);
+        s.lanes_step(&mut b);
+        run_all(&mut s, &mut b);
         for (idx, tokens) in reference.iter().enumerate() {
             assert_eq!(&b.emitted[&idx], tokens, "request {idx}");
         }
