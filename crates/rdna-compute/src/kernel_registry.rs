@@ -8336,9 +8336,9 @@ static SLAB_GFX1100_W3_K1_SYMBOLS: std::sync::LazyLock<Vec<&str>> =
 ///
 /// gfx1100 `cold_codec == 0` (no cold bucket, MQ4-only) lists the hot K1, the MQ4 K2, K3 and the
 /// mask only: no cold module. `cold_codec == 3` (E8P) additionally lists the cold K1 and the E8P
-/// K2 once each. `cold_codec == 1` (W3, the lossy opt-in tier) is decode-only: it lists the cold
-/// W3 K1 (its own narrow + t8 exports) and no K2, because gfx1100 has no W3 K2. Registry presence
-/// is not permission: the cold K1 comes only from the K1-admission-gated
+/// K2 once each. `cold_codec == 1` (W3, the lossy opt-in tier) is served on gfx1100: it lists the cold
+/// W3 K1 (its own narrow + t8 exports) AND the W3 K2, because gfx1100 admits W3 K2 (`slab_k2_metadata`).
+/// Registry presence is not permission: the cold K1 comes only from the K1-admission-gated
 /// [`crate::slab_moe::slab_cold_kernels`] and the cold K2 only from `slab_k2_entry`, so every other
 /// codec (W2, unknown) is an [`RegistryError::UnsupportedRoute`].
 pub fn slab_embedded_entries(
@@ -11277,7 +11277,7 @@ mod tests {
             ]
         );
         // Registry presence is not permission: W2 (2) and unknown codecs are refused. W3 (1) on gfx1100 is the
-        // decode-only lossy tier: the cold W3 K1 (its own narrow + t8 exports) and no K2.
+        // admitted lossy tier: it serves the cold W3 K1 (its own narrow + t8 exports) AND the W3 K2.
         for codec in [2u8, 4, 255] {
             assert!(
                 matches!(
@@ -12540,7 +12540,7 @@ mod tests {
         for &arch in SUPPORTED_ARCHES {
             for codec in 0u8..=4 {
                 // Slab serving (K1 AND K2) versus decode (K1 alone, `qwen4_slab_codec_admitted`):
-                // gfx1100 W3 decodes and has no K2.
+                // gfx1100 W3 is slab-served — it decodes AND has a K2 (asserted in the match below).
                 let admitted = crate::expert_capabilities::slab_serves_codec(arch, codec);
                 let decodes = crate::qwen4_slab_codec_admitted(arch, codec);
                 let k1_meta = crate::slab_moe::slab_cold_k1_metadata(arch, codec).is_some();

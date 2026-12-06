@@ -49,7 +49,7 @@
 //! |---|---|---|---|---|
 //! | gfx1201 | K2 K1 Stage Tier | K2 K1 Stage Tier | none | K2 K1 Stage (Tier held) |
 //! | gfx1151 | K2 K1 Stage Tier | K2 K1 Stage (Tier held) | none | K2 K1 Stage (Tier held) |
-//! | gfx1100 | K2 K1 Stage Tier | K1 only (no K2: no prefill, stage or tier) | none | K2 K1 Stage (Tier held) |
+//! | gfx1100 | K2 K1 Stage Tier | K2 K1 Stage (Tier held) | none | K2 K1 Stage (Tier held) |
 //! | other | Tier only (arch-neutral) | none | none | none |
 //!
 //! Every registry-present / refused cell is a named row of [`HOLD_CELLS`].
