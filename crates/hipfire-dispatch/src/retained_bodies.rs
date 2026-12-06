@@ -9,8 +9,8 @@ use crate::pipeline::sealed_moe::{
     SpecializedRouteAdmission,
 };
 use rdna_compute::replay::{ReplayController, ShadowBodyRoute};
-use rdna_compute::retained_keys::{CaptureKind, KeyStats, KeyWindow, RetainedKeys};
 pub use rdna_compute::retained_keys::RetainedStorageLayout;
+use rdna_compute::retained_keys::{CaptureKind, KeyStats, KeyWindow, RetainedKeys};
 use rdna_compute::Gpu;
 use std::cell::Cell;
 
@@ -33,6 +33,16 @@ pub struct BodyReplay {
     pub developer_profile: bool,
     /// Test-only planted fault (T0 oracle): bind the active tape to any GDN half.
     pub planted_wrong_half: bool,
+    /// The forward stages host experts through per-layer stage hooks.
+    pub staged: bool,
+}
+
+/// Whether a forward may record or replay a retained body, before the GDN slot latch.
+pub fn body_eligible(replay: &BodyReplay, rows: usize, verify_active: bool) -> bool {
+    replay.eligible
+        // A replay skips the stage hooks that refill the shared expert buffers for each layer.
+        && !replay.staged
+        && (rows == 1 || verify_active)
 }
 
 /// Owns optional verify-body keys; the canonical row-one AR controller stays in `Gpu::replay`.
@@ -163,8 +173,7 @@ impl RetainedBodies {
         } else {
             None
         };
-        let eligible = replay.eligible
-            && (key.rows == 1 || verify_active)
+        let eligible = body_eligible(&replay, key.rows, verify_active)
             && gpu
                 .replay
                 .route_identity(QWEN4_GDN_SLOT_IDENTITY_KEY)

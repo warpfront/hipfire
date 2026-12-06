@@ -19533,6 +19533,7 @@ impl Qwen4GpuForward {
                         wait_aql: self.expert_cache.is_some(),
                         developer_profile,
                         planted_wrong_half: plant_wrong_half_tape(),
+                        staged: expert_stage.is_some(),
                     },
                     &mut diagnostic_capture,
                     &self.cache_replay_quiescent,
@@ -20098,6 +20099,39 @@ mod wide_verify_guard_tests {
         assert!(retained_pool_ready(3, 1, 4));
         assert!(!retained_pool_ready(0, 3, 4));
         assert!(retained_pool_ready(1, 3, 4));
+    }
+
+    /// HIPF-783: a forced stage threshold stages a verify wider than the
+    /// eight-row recording limit. The staged forward neither records nor routes
+    /// a replay, because a replay skips the per-layer stage refills.
+    #[test]
+    fn staged_wide_verify_neither_records_nor_replays() {
+        use hipfire_dispatch::retained_bodies::{body_eligible, BodyReplay};
+        let (min_rows, _) = super::resolve_expert_stage_min_rows("gfx1151", 8192, false, Some("9"));
+        assert_eq!(min_rows, 9);
+        // Every verify of `min_rows` rows or more stages at this threshold.
+        for rows in min_rows..=rdna_compute::prefill_invariant::WIDE_VERIFY_MAX_ROWS {
+            for staged in [false, true] {
+                let replay = BodyReplay {
+                    position: 64,
+                    eligible: true,
+                    deferred_ple: false,
+                    donor_resident: true,
+                    wait_aql: false,
+                    developer_profile: false,
+                    planted_wrong_half: false,
+                    staged,
+                };
+                let eligible = body_eligible(&replay, rows, true);
+                assert_eq!(eligible, !staged, "rows {rows}");
+                // The verify-key controller: the eligibility gates both the
+                // window open and `should_route_pm4`/`should_route_aql`.
+                let mut verify = ReplayController::new_auto_pm4();
+                verify.set_forward_eligible(eligible);
+                verify.begin_auto_capture_if_armed().unwrap();
+                assert_eq!(verify.is_recording(), !staged, "rows {rows}");
+            }
+        }
     }
 
     /// HIPF-225: the transports that cannot prepare the Qwen4 tape are refused
