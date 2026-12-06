@@ -972,6 +972,24 @@ fn keep_pageable_copies_out_of_reclaim() {
     );
 }
 
+/// ROCm's agent-scope fences can expose stale inputs between copies and
+/// kernels on gfx1036 (HIPF-766). CLR reads this process-wide flag at startup.
+fn use_system_fences_on_gfx1036() {
+    static INIT: std::sync::Once = std::sync::Once::new();
+    INIT.call_once(|| {
+        use hipfire_config::devices::{kfd_gpu_gfx_target_versions, KFD_TOPOLOGY_NODES};
+
+        if cfg!(target_os = "linux")
+            && std::env::var_os("AMD_OPT_FLUSH").is_none()
+            && kfd_gpu_gfx_target_versions(std::path::Path::new(KFD_TOPOLOGY_NODES))
+                .is_some_and(|versions| versions.contains(&100306))
+        {
+            std::env::set_var("AMD_OPT_FLUSH", "0");
+            eprintln!("[hip-bridge] AMD_OPT_FLUSH=0: use system-scope fences on gfx1036");
+        }
+    });
+}
+
 /// What [`HipRuntime::load`] found when the HIP runtime was first loaded in this process:
 /// libhsakmt and clr read `HSA_USERPTR_FOR_PAGED_MEM` once, at that moment.
 const RECLAIM_NOT_LOADED: u8 = 0;
@@ -1111,6 +1129,7 @@ impl HipRuntime {
         hipfire_config::devices::cu_mask_env_guard()
             .map_err(|message| HipError::new(0, &message))?;
         keep_pageable_copies_out_of_reclaim();
+        use_system_fences_on_gfx1036();
         if host_maps_qwen4_experts() {
             keep_host_memory_out_of_reclaim(&format!("{QWEN4_EXPERT_VRAM_LAYERS_ENV} set"));
         }
