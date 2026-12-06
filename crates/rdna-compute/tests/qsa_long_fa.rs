@@ -30,7 +30,7 @@ use hip_bridge::KernargBlob;
 use rdna_compute::qsa_long_fa::{
     attend_long, attend_long_pair, attend_long_pair_visits_lab, attend_long_visits_lab,
     qsa_long_fa_lds_bytes, qsa_long_fa_pair_lds_bytes, qsa_long_fa_pair_vis_words,
-    qsa_long_fa_vis_words,
+    qsa_long_fa_vis_words, qsa_long_pair_decline,
 };
 use rdna_compute::tensor_ops::{
     indexed_attention_gathered_batch, reserve_qsa_gathered_wmma_scratch,
@@ -2385,4 +2385,52 @@ fn real_pair_capture_controls_and_timing() {
         gpu.free_tensor(selected).unwrap();
         ag.free(&mut gpu);
     }
+}
+
+/// The serve state maps its K/V arenas on demand: a buffer covers the context so far (`end` rows rounded up to the
+/// mapping granule), far below `full_capacity` rows. The pair route must take such a call (the kernel reads rows
+/// below `end` only) and give the bytes of a full-capacity buffer; a buffer short of `end` rows must be declined.
+#[test]
+fn pair_takes_kv_buffers_covering_the_context_not_the_capacity() {
+    let mut gpu = gpu_for_gate();
+    let (p, r) = (4096usize, 64usize);
+    let end = p + r;
+    let fc = end + 16384;
+    let layer = random_layer(end, r, 77);
+    let ids = synthetic_lists(p, r, 78, true);
+    let full = AttnGpu::new(&mut gpu, &layer, fc);
+    let want = run_pair(&mut gpu, &full, &ids, r, p);
+    // the same rows in buffers of exactly `end` rows
+    let mut tight = AttnGpu::new(&mut gpu, &layer, end);
+    tight.full_capacity = fc;
+    let selected = upload_raw(&mut gpu, &i32_bytes(&ids[..r * CAP]));
+    let out = gpu.zeros(&[r * AH * HD], DType::F32).expect("out");
+    {
+        let b = tight.batch(&selected, &out, r, p);
+        assert_eq!(
+            qsa_long_pair_decline(&gpu, &b),
+            None,
+            "a buffer of `end` rows is declined"
+        );
+    }
+    let got = run_pair(&mut gpu, &tight, &ids, r, p);
+    assert_eq!(
+        digest(&f32_bytes(&got)),
+        digest(&f32_bytes(&want)),
+        "output depends on the unread capacity tail of the K/V buffers"
+    );
+    // one row short of `end`: declined for either buffer
+    let mut short = AttnGpu::new(&mut gpu, &layer, end - 1);
+    short.full_capacity = fc;
+    let b = short.batch(&selected, &out, r, p);
+    assert_eq!(
+        qsa_long_pair_decline(&gpu, &b),
+        Some("operand extent"),
+        "a buffer short of `end` rows is admitted"
+    );
+    gpu.free_tensor(out).unwrap();
+    gpu.free_tensor(selected).unwrap();
+    short.free(&mut gpu);
+    tight.free(&mut gpu);
+    full.free(&mut gpu);
 }

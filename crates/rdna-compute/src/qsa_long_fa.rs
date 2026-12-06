@@ -134,7 +134,10 @@ fn admit_why(
     {
         return Err("operand dtype");
     }
-    let kv_bytes = p.full_capacity.checked_mul(KV_ROW).ok_or("cache extent")?;
+    // The kernel reads token rows below `end` only (ids are clamped to the visible prefix, `end <= full_capacity`).
+    // The serve state maps its K/V arenas on demand, so a buffer covers the context so far, not `full_capacity`:
+    // the extent that must exist is `end` rows, not the capacity.
+    let kv_bytes = end.checked_mul(KV_ROW).ok_or("cache extent")?;
     if p.selected.buf.size() < p.rows * p.capacity * 4
         || p.output.numel() < p.rows * HEADS * HEAD_DIM
         || p.q_with_gate.numel() < p.rows * HEADS * HEAD_DIM * 2
