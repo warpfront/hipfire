@@ -45,6 +45,8 @@ const ENGINE_ROUTES: &[crate::ar::GenerationRoute] = &[
     crate::ar::GenerationRoute::Qwen4Ar,
     crate::ar::GenerationRoute::Qwen4Spec,
     crate::ar::GenerationRoute::Gemma4Ar,
+    crate::ar::GenerationRoute::RaonAr,
+    crate::ar::GenerationRoute::RaonSpec,
 ];
 
 /// How a request left the route it asked for on the engine loop. Each step is
@@ -148,7 +150,10 @@ fn capabilities(
                 Some(reason) => Err(reason.to_string()),
                 None => Ok(()),
             }
-        } else if spec_route == GenerationRoute::Qwen4Spec {
+        } else if matches!(
+            spec_route,
+            GenerationRoute::Qwen4Spec | GenerationRoute::RaonSpec
+        ) {
             Ok(())
         } else {
             Err(format!(
@@ -305,6 +310,8 @@ pub struct RequestRun {
     finish: Option<Finish>,
     interrupted: bool,
     sampler: SamplerConfig,
+    /// Penalties see the generated tokens only, not the prompt (Raon).
+    generated_only_penalties: bool,
     rng: u32,
     /// Prompt rows resident when this prefill (re)started: progress counts
     /// from here.
@@ -335,6 +342,7 @@ impl RequestRun {
             finish: None,
             interrupted: false,
             sampler,
+            generated_only_penalties: false,
             // xorshift32 has a fixed point at 0.
             rng: seed.max(1),
             prompt_base: reused,
@@ -347,6 +355,13 @@ impl RequestRun {
     /// which it owns until [`Self::into_drafting`].
     pub fn with_drafting(mut self, drafting: spec::Drafting) -> Self {
         self.draft = Some(drafting);
+        self
+    }
+
+    /// Penalize repeats of generated tokens only: the sampler's history
+    /// starts after the prompt.
+    pub fn with_generated_only_penalties(mut self, on: bool) -> Self {
+        self.generated_only_penalties = on;
         self
     }
 
@@ -596,6 +611,11 @@ impl RequestRun {
     }
 
     fn sample(&mut self, row: &mut [f32], history: &[u32]) -> u32 {
+        let history = if self.generated_only_penalties {
+            &history[self.prompt_len.min(history.len())..]
+        } else {
+            history
+        };
         apply_logit_policy_cpu(row, history, &self.sampler);
         hipfire_runtime::llama::sample_top_k_p_with_state(
             row,
@@ -1178,6 +1198,25 @@ mod tests {
         let mut first = row(3);
         first[2] = 0.9;
         run.apply_prefill(1, Some(first), &[3]).unwrap();
+        assert_eq!(run.next_work(), Work::Decode { token: Some(2) });
+    }
+
+    /// Raon: the prompt's tokens are not penalized, generated ones are.
+    #[test]
+    fn generated_only_penalties_skip_the_prompt() {
+        let penalized = SamplerConfig {
+            repeat_penalty: 100.0,
+            repeat_window: 8,
+            ..greedy()
+        };
+        let mut run = RequestRun::new(1, 0, 4, penalized, 1).with_generated_only_penalties(true);
+        let mut first = row(3);
+        first[2] = 0.9;
+        run.apply_prefill(1, Some(first), &[3]).unwrap();
+        assert_eq!(run.next_work(), Work::Decode { token: Some(3) });
+        let mut next = row(3);
+        next[2] = 0.9;
+        run.apply_decode(Next::Logits(next), Verdict::Continue, &[], &[3, 3]);
         assert_eq!(run.next_work(), Work::Decode { token: Some(2) });
     }
 

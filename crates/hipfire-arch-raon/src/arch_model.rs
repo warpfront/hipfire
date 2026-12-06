@@ -98,6 +98,27 @@ impl ArchModel for RaonBundle {
     fn free_gpu(self: Box<Self>, gpu: &mut Gpu) {
         (*self).free_all(gpu);
     }
+
+    fn eos_ids(&self) -> Vec<u32> {
+        self.eos.clone()
+    }
+
+    /// The engine loop's family contract on a one-owner mesh
+    /// ([`crate::engine`]); a pipeline band declares none.
+    fn mesh_family(&mut self) -> Option<&mut dyn hipfire_runtime::mesh_family::MeshFamily> {
+        self.weights
+            .band
+            .is_whole()
+            .then_some(self as &mut dyn hipfire_runtime::mesh_family::MeshFamily)
+    }
+
+    /// The DFlash2 verifier the engine's speculative route drives.
+    fn spec_target(&mut self) -> Option<&mut dyn hipfire_runtime::spec::SpecTarget> {
+        self.weights
+            .band
+            .is_whole()
+            .then_some(self as &mut dyn hipfire_runtime::spec::SpecTarget)
+    }
 }
 
 /// The pipeline mesh: whole-model scalars from the band views, and a
