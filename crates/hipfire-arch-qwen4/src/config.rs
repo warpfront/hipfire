@@ -335,13 +335,16 @@ impl Qwen4Profile {
     }
 
     /// The layers whose routed-expert prefill takes the A4 (int4-activation) numerics on
-    /// `gpu_arch` (the generic MoE route; every other layer runs the A8 numerics on gfx1201).
+    /// the GPU of `caps` (the generic MoE route; every other layer runs the A8 numerics on gfx1201).
     /// Only the Qwen4-35B-A3B profile on gfx1201 declares a set
     /// ([`QWEN4_35B_IU4_LAYERS_GFX1201`]); every other profile and GPU is empty.  An explicit
     /// `developer.moe_sym_iu4` outranks it (`true`: every layer A4, `false`: none).
-    pub fn moe_iu4_layers(&self, gpu_arch: &str) -> rdna_compute::LayerSet {
+    pub fn moe_iu4_layers(
+        &self,
+        caps: &rdna_compute::arch_caps::ArchCaps,
+    ) -> rdna_compute::LayerSet {
         match self {
-            Self::Moe35bA3b if gpu_arch == "gfx1201" => QWEN4_35B_IU4_LAYERS_GFX1201,
+            Self::Moe35bA3b if caps.is_gfx1201() => QWEN4_35B_IU4_LAYERS_GFX1201,
             _ => rdna_compute::LayerSet::EMPTY,
         }
     }

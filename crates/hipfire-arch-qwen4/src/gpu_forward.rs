@@ -13839,7 +13839,7 @@ impl Qwen4GpuForward {
                 let a4_set = gpu
                     .flags
                     .qwen4_moe_iu4_layers
-                    .unwrap_or_else(|| bundle.config.profile.moe_iu4_layers(&gpu.arch));
+                    .unwrap_or_else(|| bundle.config.profile.moe_iu4_layers(&gpu.arch_caps));
                 let a4_global = rdna_compute::gemm::moe_sym_iu4_global();
                 let mut a8_layers = 0usize;
                 let mut a4_layers = 0usize;
@@ -25553,21 +25553,27 @@ mod moe_35b_forward_tests {
         }
         // The profile declares its set on gfx1201 only, and only for the 35B.
         let profile = crate::config::Qwen4Profile::Moe35bA3b;
+        let caps = |arch: &str| {
+            rdna_compute::arch_caps::ArchCaps::new(
+                arch,
+                std::sync::Arc::new(rdna_compute::feature_flags::FeatureFlags::for_test(arch)),
+            )
+        };
         assert_eq!(
-            profile.moe_iu4_layers("gfx1201"),
+            profile.moe_iu4_layers(&caps("gfx1201")),
             crate::config::QWEN4_35B_IU4_LAYERS_GFX1201
         );
-        let default = profile.moe_iu4_layers("gfx1201");
+        let default = profile.moe_iu4_layers(&caps("gfx1201"));
         for layer in 0..40usize {
             let member = layer <= 24 || layer >= 35;
             assert_eq!(generic_layer_a4(None, default, layer), member, "{layer}");
         }
         assert_eq!(default.len(), 30);
         for arch in ["gfx1100", "gfx1151"] {
-            assert!(profile.moe_iu4_layers(arch).is_empty(), "{arch}");
+            assert!(profile.moe_iu4_layers(&caps(arch)).is_empty(), "{arch}");
         }
         assert!(crate::config::Qwen4Profile::FlashNext
-            .moe_iu4_layers("gfx1201")
+            .moe_iu4_layers(&caps("gfx1201"))
             .is_empty());
     }
 
