@@ -246,12 +246,12 @@ impl Job<'_> {
                 return Outcome::Served;
             }
         };
-        state.session_request_write_limit(prompt.len().saturating_add(budget).saturating_add(1));
         let reused = match super::serve::plan_reuse(state, &mut runner.records, gpus, prompt, None)
         {
             Ok(reused) => reused,
             Err(error) => return unattested_record(stdout, id, runner, error),
         };
+        state.session_request_write_limit(prompt.len().saturating_add(budget).saturating_add(1));
         let t0 = Instant::now();
         let mut emitter = protocol.open(Host {
             id,

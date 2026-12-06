@@ -1802,9 +1802,6 @@ impl Batch for Ctx<'_> {
             if self.speculator.is_none() {
                 return Err("the load's drafter is held by another request".into());
             }
-        } else {
-            self.state
-                .session_request_write_limit(prompt.len().saturating_add(budget).saturating_add(1));
         }
         let drafter = match (&live.spec, self.speculator.as_mut()) {
             (Some(_), Some(drafter)) => Some(&mut **drafter),
@@ -1833,6 +1830,9 @@ impl Batch for Ctx<'_> {
             )
             .with_drafting(plan.drafting(drafter)));
         }
+        // After the record move: an unpark's adopt_live clears the limit.
+        self.state
+            .session_request_write_limit(prompt.len().saturating_add(budget).saturating_add(1));
         let family = self
             .state
             .mesh_family()
