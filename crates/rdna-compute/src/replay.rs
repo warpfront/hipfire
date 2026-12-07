@@ -1181,6 +1181,32 @@ fn pointer_effects(kernel: &str) -> Option<Vec<PointerEffect>> {
     ) {
         return Some(vec![read(0), read(8), read(16), write(24)]);
     }
+    // Qwen4 QSA block score kernels (embedded PeaceMaker gfx1151 modules and hipcc twins):
+    // query (0), pooled (8) read; scores (16) write; then 7 i32 scalars (52 B, padded to 64 B).
+    if matches!(
+        kernel,
+        "indexed_attention_select_scores_rows16_bf16_pm_gfx1151"
+            | "indexed_attention_select_scores_rows32_bf16_pm_gfx1151"
+            | "indexed_attention_select_scores_rows16_f32_pm_gfx1151"
+            | "indexed_attention_select_scores_rows32_f32_pm_gfx1151"
+            | "indexed_attention_select_scores_rows8_f32"
+            | "indexed_attention_select_scores_rows16_f32"
+            | "indexed_attention_select_scores_rows32_f32"
+            | "indexed_attention_select_scores_rows8_bf16"
+            | "indexed_attention_select_scores_rows16_bf16"
+            | "indexed_attention_select_scores_rows32_bf16"
+    ) {
+        return Some(vec![read(0), read(8), write(16)]);
+    }
+    // Qwen4 QSA top-k block selector (embedded PeaceMaker gfx1151 module and hipcc twin):
+    // scores (0) read; score_stride (8, i32 + 4 B pad); selected (16) write; 6 i32 scalars;
+    // nullable mirror (48) write (56 B, padded to 64 B).
+    if matches!(
+        kernel,
+        "indexed_attention_select_from_scores_pm_gfx1151" | "indexed_attention_select_from_scores"
+    ) {
+        return Some(vec![read(0), write(16), write(48)]);
+    }
     if kernel == "fused_rmsnorm_proj4_mq4g256v2_fold_gfx1201" {
         // A0..A3 weights, x, norm weight, signs1, signs2 (read); y0..y3 and
         // the rotated x_rot (write). A qkv (3-source) launch passes A3/y3 as
@@ -2237,6 +2263,25 @@ fn expected_kernarg_bytes(kernel: &str) -> Option<usize> {
             | "moe_down_combine_grouped_bf16in_v2_pm_gfx1201"
     ) {
         return Some(48);
+    }
+    // Qwen4 QSA score (3 ptr + 7 i32 = 52 B) and select (ptr + i32 + pad + ptr + 6 i32 + ptr = 56 B),
+    // both padded to 16 B = 64 bytes.
+    if matches!(
+        kernel,
+        "indexed_attention_select_scores_rows16_bf16_pm_gfx1151"
+            | "indexed_attention_select_scores_rows32_bf16_pm_gfx1151"
+            | "indexed_attention_select_scores_rows16_f32_pm_gfx1151"
+            | "indexed_attention_select_scores_rows32_f32_pm_gfx1151"
+            | "indexed_attention_select_scores_rows8_f32"
+            | "indexed_attention_select_scores_rows16_f32"
+            | "indexed_attention_select_scores_rows32_f32"
+            | "indexed_attention_select_scores_rows8_bf16"
+            | "indexed_attention_select_scores_rows16_bf16"
+            | "indexed_attention_select_scores_rows32_bf16"
+            | "indexed_attention_select_from_scores_pm_gfx1151"
+            | "indexed_attention_select_from_scores"
+    ) {
+        return Some(64);
     }
     if kernel == "fused_rmsnorm_proj4_mq4g256v2_fold_gfx1201" {
         // 13 ptr + m0..m3 + nw + eps = 128 explicit bytes (no hidden arguments).
@@ -11163,6 +11208,71 @@ mod tests {
                 [(0, Read), (8, Read), (16, Read), (24, Write)],
                 "{kernel}"
             );
+        }
+    }
+
+    // QSA score and top-k selector contracts cover the embedded gfx1151 PeaceMaker images
+    // (which load without a Radiowave sidecar) and their hipcc twins.
+    #[test]
+    fn qsa_select_score_and_from_scores_have_resource_contracts() {
+        use RecordedAccessMode::{Read, Write};
+        let mut score_blob = hip_bridge::KernargBlob::new();
+        for _ in 0..3 {
+            score_blob.push_ptr(std::ptr::null());
+        }
+        for _ in 0..7 {
+            score_blob.push_i32(0);
+        }
+        score_blob.pad_to(16);
+        for kernel in [
+            "indexed_attention_select_scores_rows16_bf16_pm_gfx1151",
+            "indexed_attention_select_scores_rows32_bf16_pm_gfx1151",
+            "indexed_attention_select_scores_rows16_f32_pm_gfx1151",
+            "indexed_attention_select_scores_rows32_f32_pm_gfx1151",
+            "indexed_attention_select_scores_rows8_f32",
+            "indexed_attention_select_scores_rows16_f32",
+            "indexed_attention_select_scores_rows32_f32",
+            "indexed_attention_select_scores_rows8_bf16",
+            "indexed_attention_select_scores_rows16_bf16",
+            "indexed_attention_select_scores_rows32_bf16",
+        ] {
+            assert_eq!(
+                expected_kernarg_bytes(kernel),
+                Some(score_blob.len()),
+                "{kernel}"
+            );
+            let modes: Vec<_> = pointer_effects(kernel)
+                .unwrap_or_else(|| panic!("{kernel}: no pointer contract"))
+                .iter()
+                .map(|e| (e.offset, e.mode))
+                .collect();
+            assert_eq!(modes, [(0, Read), (8, Read), (16, Write)], "{kernel}");
+        }
+
+        let mut select_blob = hip_bridge::KernargBlob::new();
+        select_blob.push_ptr(std::ptr::null());
+        select_blob.push_i32(0);
+        select_blob.push_ptr(std::ptr::null());
+        for _ in 0..6 {
+            select_blob.push_i32(0);
+        }
+        select_blob.push_ptr(std::ptr::null());
+        select_blob.pad_to(16);
+        for kernel in [
+            "indexed_attention_select_from_scores_pm_gfx1151",
+            "indexed_attention_select_from_scores",
+        ] {
+            assert_eq!(
+                expected_kernarg_bytes(kernel),
+                Some(select_blob.len()),
+                "{kernel}"
+            );
+            let modes: Vec<_> = pointer_effects(kernel)
+                .unwrap_or_else(|| panic!("{kernel}: no pointer contract"))
+                .iter()
+                .map(|e| (e.offset, e.mode))
+                .collect();
+            assert_eq!(modes, [(0, Read), (16, Write), (48, Write)], "{kernel}");
         }
     }
 
