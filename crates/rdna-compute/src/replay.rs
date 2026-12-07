@@ -892,6 +892,29 @@ fn embeds_unnamed_pointers(kernel: &str) -> bool {
 /// their compute-idle boundaries. Offsets are the naturally aligned HIP
 /// kernarg ABI offsets verified by the captured-blob/loader parity gate.
 fn pointer_effects(kernel: &str) -> Option<Vec<PointerEffect>> {
+    // Q8G256 decode-copy GEMVs (`qwen4_gemv_q8g`): weight and activation read, the output rows
+    // (the HC k4 down's and the plain rows') written. The multi-segment launch carries four
+    // `(weight, y)` segments and one activation; an unused segment's null pointers are skipped.
+    // The shared down's scaled-add fold is a read-modify-write of the residual (recorded as Write).
+    if kernel.starts_with("gemv_q8g_k4_rows_") || kernel.starts_with("gemv_q8g_rows_g") {
+        return Some(vec![read(0), read(8), write(16)]);
+    }
+    if kernel.starts_with("gemv_q8g_multi_g8_") {
+        return Some(vec![
+            read(0),
+            read(8),
+            read(16),
+            read(24),
+            write(32),
+            write(40),
+            write(48),
+            write(56),
+            read(64),
+        ]);
+    }
+    if kernel.starts_with("gemv_q8g_sadd_g2_") {
+        return Some(vec![read(0), read(8), write(16), read(24)]);
+    }
     // Shared-pool `_vmm_paged` decode. Descriptor bytes live in `descs_dev`
     // (kernarg holds the pointer); positions/row_slot are the same. Offsets
     // match `attention.rs` blob builders after natural alignment + pad_to(16).
@@ -1914,6 +1937,18 @@ fn pointer_effects(kernel: &str) -> Option<Vec<PointerEffect>> {
 }
 
 fn expected_kernarg_bytes(kernel: &str) -> Option<usize> {
+    // Q8G256 GEMVs: `W, x, y, M` (28 B), the HC k4 down `W, x, y, M, scale, hc_act` (36 B), the
+    // multi-segment `W0..3, y0..3, x, M0..3` (88 B), the shared down `W, x, residual, scalar, M`
+    // (36 B); the recorded block is padded to 16 B.
+    if kernel.starts_with("gemv_q8g_rows_g") {
+        return Some(32);
+    }
+    if kernel.starts_with("gemv_q8g_k4_rows_") || kernel.starts_with("gemv_q8g_sadd_g2_") {
+        return Some(48);
+    }
+    if kernel.starts_with("gemv_q8g_multi_g8_") {
+        return Some(96);
+    }
     if kernel == "kv_cache_write_q8_0_batched_vmm_paged" {
         return Some(64);
     }

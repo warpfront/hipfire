@@ -1778,8 +1778,8 @@ pub fn shared_i8_charge_at(
 }
 
 /// Name suffixes, below a trunk layer's `model.language_model.layers.{i}.` prefix, of the
-/// seven BF16 sources of the Q8_0 decode copies (`Qwen4GpuForward::decode_q8`), in slot
-/// order: attn HC down / up, mlp HC down / up, shared gate / up / down.
+/// BF16 sources of the decode copies (`Qwen4GpuForward::decode_q8`), in slot order: attn HC
+/// down / up, mlp HC down / up, shared gate / up / down, router, shared-expert selector.
 pub(crate) const DECODE_Q8_LAYER_SUFFIXES: [&str; crate::gpu_forward::DECODE_Q8_PER_LAYER] = [
     "attn_hyper_connection.input_mix_weight_down.weight",
     "attn_hyper_connection.input_mix_weight_up.weight",
@@ -1788,6 +1788,8 @@ pub(crate) const DECODE_Q8_LAYER_SUFFIXES: [&str; crate::gpu_forward::DECODE_Q8_
     "mlp.shared_expert.gate_proj.weight",
     "mlp.shared_expert.up_proj.weight",
     "mlp.shared_expert.down_proj.weight",
+    "mlp.gate.weight",
+    "mlp.shared_expert_gate.weight",
 ];
 
 /// Device bytes of one decode copy of an `[m, k]` BF16 matrix: what
@@ -1807,7 +1809,7 @@ pub(crate) fn decode_q8_copy_bytes(m: usize, k: usize) -> Option<u64> {
 
 /// Device bytes of the decode copies a forward over `weights` builds for trunk layers
 /// `0..num_layers`: [`decode_q8_copy_bytes`] summed over the first `slots` sources of every
-/// layer ([`crate::gpu_forward::DecodeCopyKind::slots`]: seven, or the four HC mixers).
+/// layer ([`crate::gpu_forward::DecodeCopyKind::slots`]).
 /// All or nothing, as the build is: 0 unless every layer owns all `slots` resident, non-tied,
 /// rank-2 BF16 sources and every `k % 32 == 0`. `local_width` narrows the shared expert's
 /// intermediate (gate / up rows, down columns) to the widest slice a trunk-shard rank keeps
@@ -7648,7 +7650,7 @@ mod tests {
     /// The decode copies of the Qwen4-35B-A3B (40 layers) are charged exactly where the forward
     /// builds them (`qwen4_decode_q8_copies`, a whole single-scope model) and nowhere else: on
     /// gfx1151 all seven per layer (2 HC down + 2 HC up + shared gate / up / down) as Q8_0, on
-    /// gfx1201 the four HC mixers as Q8G256; not on gfx1100, not for Flash-Next off gfx1151, not
+    /// gfx1201 those seven plus the router and the shared-expert selector as Q8G256; not on gfx1100, not for Flash-Next off gfx1151, not
     /// for a band. The expectation is written from the checkpoint's geometry (hidden 2048, HC
     /// wide 4 x 2048, lowrank 256, shared intermediate 512), never from the function under test.
     #[test]
@@ -7675,6 +7677,11 @@ mod tests {
         assert_eq!(full, 490_209_280);
         let hc = layers as u64 * hc_per_layer;
         assert_eq!(hc, 356_515_840);
+        // The shared expert's three Q8G256 copies of one layer: 3 * 512 * 2048 / 32 * 34 bytes.
+        assert_eq!(full - hc, 133_693_440);
+        // gfx1201 adds the router [256, 2048] and the selector [1, 2048] per layer.
+        let g1201 = full + layers as u64 * (q8(256, 2048) + q8(1, 2048));
+        assert_eq!(g1201, 512_578_560);
         let caps =
             |arch: &str| ArchCaps::new(arch, std::sync::Arc::new(FeatureFlags::for_test(arch)));
         let charge = |profile: &Qwen4Profile, arch: &str| {
@@ -7682,7 +7689,7 @@ mod tests {
         };
         for (arch, kind, expected) in [
             ("gfx1151", DecodeCopyKind::Q8Full, full),
-            ("gfx1201", DecodeCopyKind::Q8gHc, hc),
+            ("gfx1201", DecodeCopyKind::Q8g, g1201),
         ] {
             assert_eq!(charge(&Qwen4Profile::Moe35bA3b, arch), expected, "{arch}");
             assert_eq!(
@@ -7698,7 +7705,7 @@ mod tests {
             );
         }
         assert_eq!(DecodeCopyKind::Q8Full.slots(), 7);
-        assert_eq!(DecodeCopyKind::Q8gHc.slots(), 4);
+        assert_eq!(DecodeCopyKind::Q8g.slots(), 9);
         for arch in ["gfx1100", "gfx1101", "gfx1200", "gfx942", "gfx1030"] {
             assert_eq!(charge(&Qwen4Profile::Moe35bA3b, arch), 0, "{arch}");
             assert_eq!(
@@ -7742,8 +7749,8 @@ mod tests {
             ),
             Ok(0)
         );
-        // The gfx1201 HC-only census never reads the shared expert: the same drift charges the
-        // four HC mixers all the same.
+        // The gfx1201 census reads the shared expert too: the same drift builds, hence charges,
+        // none.
         assert_eq!(
             decode_q8_charge_at(
                 &Qwen4Profile::Moe35bA3b,
@@ -7752,7 +7759,7 @@ mod tests {
                 layers,
                 None
             ),
-            Ok(hc)
+            Ok(0)
         );
         // An EP trunk-shard rank's shared slice (384 of 512) narrows only the shared
         // projections: gate / up rows and down columns.

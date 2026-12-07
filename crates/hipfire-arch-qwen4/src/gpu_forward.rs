@@ -1533,28 +1533,29 @@ pub(crate) fn router_columns(dims: Qwen4ProgramDims) -> usize {
 }
 
 /// Decode copies per layer (`Qwen4GpuForward::decode_q8`): [HC attn down, attn up, mlp down,
-/// mlp up, shared gate, up, down].
-pub(crate) const DECODE_Q8_PER_LAYER: usize = 7;
+/// mlp up, shared gate, up, down, router, shared-expert selector].
+pub(crate) const DECODE_Q8_PER_LAYER: usize = 9;
 
-/// The leading [`DECODE_Q8_PER_LAYER`] slots that are the HC mixers.
-pub(crate) const DECODE_Q8_HC_SLOTS: usize = 4;
+/// The leading slots (HC mixers and shared expert) the `Q8_0` kind builds.
+pub(crate) const DECODE_Q8_BASE_SLOTS: usize = 7;
 
 /// Which decode copies a forward builds ([`qwen4_decode_q8_copies`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum DecodeCopyKind {
-    /// All [`DECODE_Q8_PER_LAYER`] sources as `Q8_0` (gfx1151).
+    /// The first [`DECODE_Q8_BASE_SLOTS`] sources as `Q8_0` (gfx1151).
     Q8Full,
-    /// The four HC mixers as `Q8G256` ([`rdna_compute::gemv_q8g`]); the shared expert keeps its
-    /// BF16 sources, and its three slots hold [`absent_decode_copy`] (exact gfx1201).
-    Q8gHc,
+    /// All [`DECODE_Q8_PER_LAYER`] sources as `Q8G256` ([`rdna_compute::gemv_q8g`]): the four HC
+    /// mixers, the shared expert's gate, up and down, the router and the shared-expert selector
+    /// (exact gfx1201).
+    Q8g,
 }
 
 impl DecodeCopyKind {
     /// The leading slots of each layer this kind fills.
     pub(crate) const fn slots(self) -> usize {
         match self {
-            DecodeCopyKind::Q8Full => DECODE_Q8_PER_LAYER,
-            DecodeCopyKind::Q8gHc => DECODE_Q8_HC_SLOTS,
+            DecodeCopyKind::Q8Full => DECODE_Q8_BASE_SLOTS,
+            DecodeCopyKind::Q8g => DECODE_Q8_PER_LAYER,
         }
     }
 }
@@ -1568,9 +1569,10 @@ impl DecodeCopyKind {
 ///   gates the sources at the build site, and a band refuses the copies there).
 /// - Qwen4-35B-A3B on gfx1151: the same seven `Q8_0` copies, over a whole single-scope model; a
 ///   pipeline-parallel band builds none (it neither errors nor charges).
-/// - Qwen4-35B-A3B on gfx1201: the four HC mixers as `Q8G256` (the Q8_0 kernels lose to the BF16
-///   ones there: one byte load per lane per block), over a whole single-scope model and no
-///   expert-parallel load (the lane routes admit BF16 HC mixers on gfx1201).
+/// - Qwen4-35B-A3B on gfx1201: the four HC mixers, the shared expert's gate, up and down, the
+///   router and the shared-expert selector as `Q8G256` (the Q8_0 kernels lose to the BF16 ones
+///   there: one byte load per lane per block), over a whole single-scope model and no
+///   expert-parallel load (the lane routes admit BF16 HC mixers and shared experts on gfx1201).
 ///
 /// Every other profile or architecture (gfx1100 included) builds none. The build site still
 /// requires every source to be BF16 with `k % 32 == 0` (`k % 256 == 0` for `Q8G256`).
@@ -1586,15 +1588,15 @@ pub(crate) fn qwen4_decode_q8_copies(
         && single_scope
         && !hipfire_config::topology::qwen4_ep().is_ok_and(|ep| ep >= 2)
     {
-        Some(DecodeCopyKind::Q8gHc)
+        Some(DecodeCopyKind::Q8g)
     } else {
         None
     }
 }
 
-/// The seven BF16 sources of one MoE trunk layer's decode copies, in
-/// `decode_q8` slot order (attn HC down / up, mlp HC down / up, shared gate /
-/// up / down); `None` for a layer without an MoE FFN.
+/// The BF16 sources of one MoE trunk layer's decode copies, in `decode_q8` slot order (attn HC
+/// down / up, mlp HC down / up, shared gate / up / down, router, selector); `None` for a layer
+/// without an MoE FFN.
 pub(crate) fn decode_q8_layer_sources(
     layer: &Qwen4LayerWeights,
 ) -> Option<[&TensorRef; DECODE_Q8_PER_LAYER]> {
@@ -1607,12 +1609,13 @@ pub(crate) fn decode_q8_layer_sources(
         &moe.shared_gate,
         &moe.shared_up,
         &moe.shared_down,
+        &moe.gate,
+        &moe.shared_gate_scalar,
     ])
 }
 
-/// The placeholder of a decode-copy slot the forward does not build ([`DecodeCopyKind::Q8gHc`]'s
-/// shared-expert slots): an empty, non-owning tensor that [`decode_copy`] never binds and the
-/// teardown never frees.
+/// The placeholder of a decode-copy slot the forward does not build: an empty, non-owning tensor
+/// that [`decode_copy`] never binds and the teardown never frees.
 pub(crate) fn absent_decode_copy() -> GpuTensor {
     GpuTensor {
         // SAFETY: owns no allocation, is never read or freed.
@@ -1810,7 +1813,7 @@ pub(crate) fn layer_desc<'a>(
                 )
             };
             let shared = MoeSharedWeights {
-                selector: moe.shared_scalar.dispatch_ref(),
+                selector: copy(8, &moe.shared_scalar),
                 gate: copy(4, &moe.shared_gate),
                 up: copy(5, &moe.shared_up),
                 down: copy(6, &moe.shared_down),
@@ -1829,7 +1832,7 @@ pub(crate) fn layer_desc<'a>(
                 table: &moe.table,
                 cache: &moe.cache,
                 routed_experts: moe,
-                router: moe.router.dispatch_ref(),
+                router: copy(7, &moe.router),
                 shared,
                 experts_all_gate_up_mq4: moe.experts_all_gate_up_mq4,
                 expert_gate_up_dtypes: moe
@@ -11731,10 +11734,10 @@ pub struct Qwen4GpuForward {
     /// and no forward records or replays a retained body.
     pub(crate) ep: Option<Qwen4ForwardEp>,
     /// `DECODE_Q8_PER_LAYER` slots per layer [HC attn down, attn up, mlp down, mlp
-    /// up, shared gate, up, down]: BF16 matrices requantized for single-token forwards and the
+    /// up, shared gate, up, down, router, selector]: BF16 matrices requantized for single-token forwards and the
     /// few-row verify ([`qwen4_decode_q8_copies`]: all seven as Q8_0 for Flash-Next and the
-    /// Qwen4-35B-A3B on gfx1151; the four HC mixers as Q8G256 for the Qwen4-35B-A3B on gfx1201,
-    /// whose shared-expert slots hold [`absent_decode_copy`]). Batch-1 decode streams every weight
+    /// Qwen4-35B-A3B on gfx1151; all seven as Q8G256 for the Qwen4-35B-A3B on gfx1201). Batch-1
+    /// decode streams every weight
     /// once per token, and these are ~1.7 GB of it on Flash-Next; Q8_0 halves that at a
     /// decode KLD inside the noise band (Flash-Next: HC 0.0743 -> 0.0754, shared +0.0007
     /// over 32 chunks). Prefill keeps the BF16 source for its WMMA routes and
@@ -14118,16 +14121,20 @@ impl Qwen4GpuForward {
             }
             // Stock-FP8 always reads source BF16 for decode and prefill.
             // The decode copies are the gfx1151 packed Flash-Next and Qwen4-35B-A3B
-            // decode bandwidth recipe, and the Qwen4-35B-A3B HC mixers on gfx1201
-            // ([`qwen4_decode_q8_copies`]; the census reads the same rule).
+            // decode bandwidth recipe, and the Qwen4-35B-A3B HC mixers and shared expert on
+            // gfx1201 ([`qwen4_decode_q8_copies`]; the census reads the same rule).
             let copies =
                 qwen4_decode_q8_copies(&bundle.config.profile, &gpu.arch_caps, single_scope);
+            // The sources of the slots the kind builds (the leading `slots()` of every layer).
+            let built_slots = copies.map_or(0, DecodeCopyKind::slots);
             let mut source_refs = Vec::new();
             if flash_next && !bundle.weights.manifest.identity.recipe.is_stock_fp8() {
                 for layer in &bundle.weights.layer_refs {
                     source_refs.extend(
                         decode_q8_layer_sources(layer)
-                            .ok_or_else(|| invalid("Flash-Next layer without an MoE FFN"))?,
+                            .ok_or_else(|| invalid("Flash-Next layer without an MoE FFN"))?
+                            .into_iter()
+                            .take(built_slots),
                     );
                 }
             } else if copies.is_some() && bundle.config.profile.is_moe_35b() {
@@ -14139,28 +14146,40 @@ impl Qwen4GpuForward {
                     .iter()
                     .map(decode_q8_layer_sources)
                     .collect::<Option<Vec<_>>>();
-                source_refs.extend(layers.into_iter().flatten().flatten());
+                source_refs.extend(
+                    layers
+                        .into_iter()
+                        .flatten()
+                        .flat_map(|layer| layer.into_iter().take(built_slots)),
+                );
             }
             let sources = source_refs
                 .into_iter()
                 .map(|reference| dense_ref(&bundle.weights, reference))
                 .collect::<Result<Vec<_>, _>>()?;
-            // Every source BF16 with `k % 32 == 0`; the `Q8G256` HC mixers also the shapes its
-            // kernels serve (HC down `[256, 8192]`, HC up `[8192, 256]`).
+            // Every source BF16 with `k % 32 == 0`; the `Q8G256` copies also the shapes its
+            // kernels serve (HC down `[256, 8192]`, HC up `[8192, 256]`, shared gate / up
+            // `[512, 2048]`, shared down `[2048, 512]`).
             let admitted = |kind: DecodeCopyKind| {
                 sources.iter().enumerate().all(|(index, weight)| {
-                    let slot = index % DECODE_Q8_PER_LAYER;
+                    let slot = index % kind.slots();
                     weight.dtype == DType::BF16
                         && weight.k % 32 == 0
                         && match (kind, slot) {
                             (DecodeCopyKind::Q8Full, _) => true,
-                            (DecodeCopyKind::Q8gHc, 0 | 2) => {
+                            (DecodeCopyKind::Q8g, 0 | 2) => {
                                 Gpu::gemv_q8g_hc_down_admits(weight.m, weight.k, 1)
                             }
-                            (DecodeCopyKind::Q8gHc, 1 | 3) => {
+                            (DecodeCopyKind::Q8g, 1 | 3) => {
                                 Gpu::gemv_q8g_rows_admits(weight.m, weight.k, 1)
                             }
-                            (DecodeCopyKind::Q8gHc, _) => true,
+                            (DecodeCopyKind::Q8g, 6) => {
+                                Gpu::gemv_q8g_sadd_admits(weight.m, weight.k)
+                                    && Gpu::gemv_q8g_rows_admits(weight.m, weight.k, 1)
+                            }
+                            (DecodeCopyKind::Q8g, _) => {
+                                Gpu::gemv_q8g_multi_admits(weight.m, weight.k, 1)
+                            }
                         }
                 })
             };
@@ -14170,16 +14189,22 @@ impl Qwen4GpuForward {
                         "a pipeline-parallel band refuses the Q8 decode copies",
                     ));
                 }
+                let built = kind.slots();
                 for (index, weight) in sources.into_iter().enumerate() {
-                    decode_q8.push(match (kind, index % DECODE_Q8_PER_LAYER < kind.slots()) {
-                        (DecodeCopyKind::Q8Full, _) => {
+                    decode_q8.push(match kind {
+                        DecodeCopyKind::Q8Full => {
                             gpu.quantize_bf16_q8_0(weight.buf, weight.m, weight.k)?
                         }
-                        (DecodeCopyKind::Q8gHc, true) => {
+                        DecodeCopyKind::Q8g => {
                             gpu.quantize_bf16_q8g256(weight.buf, weight.m, weight.k)?
                         }
-                        (DecodeCopyKind::Q8gHc, false) => absent_decode_copy(),
                     });
+                    // The slots past the kind's own hold placeholders, so a layer's copies sit
+                    // at `layer * DECODE_Q8_PER_LAYER + slot`.
+                    if index % built == built - 1 {
+                        decode_q8
+                            .extend((built..DECODE_Q8_PER_LAYER).map(|_| absent_decode_copy()));
+                    }
                 }
             }
             if let Some(path) = hipfire_config::developer_var(ROUTE_TRACE_ENV)

@@ -1447,6 +1447,7 @@ impl<'a> SealedMoeOp<'a> {
                 let prelude = &params.prelude;
                 let x = match prelude.router.dtype {
                     rdna_compute::DType::Q8_0
+                    | rdna_compute::DType::Q8G256
                     | rdna_compute::DType::F32
                     | rdna_compute::DType::BF16 => params.x_norm_batch,
                     _ => params.x_rot_batch,
@@ -1504,6 +1505,18 @@ impl<'a> SealedMoeOp<'a> {
                                 None,
                             )
                         }
+                    }
+                    // The exact gfx1201 Q8G256 router decode copy: the few-row launch of the verify
+                    // scope, each row bitwise the one-row launch's.
+                    _ if prelude.router.dtype == rdna_compute::DType::Q8G256 => {
+                        super::project_weight(
+                            gpu,
+                            &prelude.router,
+                            x,
+                            prelude.router_logits,
+                            params.batch_size,
+                            None,
+                        )
                     }
                     // F16 router mirror over the F16 input basis (Maple).
                     _ if prelude.router.dtype == rdna_compute::DType::F16 => gpu

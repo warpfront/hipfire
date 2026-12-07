@@ -4138,10 +4138,11 @@ mod mixed_dispatch_tests {
 }
 
 /// The BF16-recipe shared expert whose router, selector and shared projections all read the
-/// natural (unrotated) activation: a BF16 router and selector, BF16 or Q8_0 gate/up (one dtype,
-/// no AWQ divide) and a BF16 or Q8_0 down, under the `shared_after_combine` BF16 recipe. These
-/// layers run on the generic route's k8 router and routed kernels with the shared expert added
-/// after the combine, exactly as the sealed grouped route orders it.
+/// natural (unrotated) activation: a BF16 (or Q8G256) router and selector, BF16, Q8_0 or Q8G256
+/// gate/up (one dtype, no AWQ divide) and a BF16, Q8_0 or Q8G256 down, under the
+/// `shared_after_combine` BF16 recipe. These layers run on the generic route's k8 router and
+/// routed kernels with the shared expert added after the combine, exactly as the sealed grouped
+/// route orders it.
 fn natural_shared_dtypes(
     recipe: crate::families::moe::MoeRecipe,
     router: &WeightRef<'_>,
@@ -4152,10 +4153,10 @@ fn natural_shared_dtypes(
 ) -> bool {
     recipe.bf16_round_trip()
         && recipe.shared_after_combine()
-        && [router.dtype, selector.dtype] == [DType::BF16; 2]
-        && matches!(gate.dtype, DType::BF16 | DType::Q8_0)
+        && (router.dtype == selector.dtype && matches!(router.dtype, DType::BF16 | DType::Q8G256))
+        && matches!(gate.dtype, DType::BF16 | DType::Q8_0 | DType::Q8G256)
         && up.dtype == gate.dtype
-        && matches!(down.dtype, DType::BF16 | DType::Q8_0)
+        && matches!(down.dtype, DType::BF16 | DType::Q8_0 | DType::Q8G256)
         && [router, selector, gate, up, down]
             .iter()
             .all(|w| w.awq_scale.is_none())
@@ -4240,7 +4241,9 @@ pub(super) fn natural_f16_shared_x(
 /// output bitwise its own single-matrix launch's) instead of four launches. The router stage then
 /// leaves its projection to that launch: the stages are adjacent in the lowering and nothing in
 /// between reads the logits or writes the activation. Pure over the call and device, so the
-/// router stage and the shared gate/up stage agree.
+/// router stage and the shared gate/up stage agree. Every member must be BF16, so a call that
+/// binds the Q8G256 decode copies (`DecodeCopyKind::Q8g`) never takes it: those run their own
+/// multi-segment launch in the shared gate/up stage.
 pub(super) fn natural_few_row_gate_side_x4(
     gpu: &Gpu,
     p: &crate::families::moe::MoePrefillParams<'_>,
@@ -4591,12 +4594,49 @@ pub(super) fn prefill_shared_gate_up_stage(
         // BF16 recipe: the selector and the shared gate/up are batched projections of the
         // natural activation (BF16 rows through the native BF16 x F32 GEMM, a Q8_0 gate/up
         // pair through the batched Q8_0 GEMM). Their readers round what they read.
-        for (weight, out) in [
-            (&shared.weights.selector, shared.scalar),
-            (&shared.weights.gate, shared.gate_out),
-            (&shared.weights.up, shared.up_out),
-        ] {
-            qt44_qt53_prefill::batch_projection(gpu, weight, p.x_norm_batch, out, n)?;
+        let (selector, gate, up) = (
+            &shared.weights.selector,
+            &shared.weights.gate,
+            &shared.weights.up,
+        );
+        if gate.dtype == DType::Q8G256
+            && gate.m == up.m
+            && gate.k == up.k
+            && selector.k == gate.k
+            && Gpu::gemv_q8g_multi_admits(gate.m, gate.k, n)
+            && gpu.route_rows(n) <= gpu.few_row_limit()
+        {
+            // The Q8G256 decode copies (exact gfx1201) of the shared gate and up read the same
+            // rows: one launch, each output row bitwise the one-row launch's. A Q8G256 selector
+            // rides it; a BF16 one keeps its own projection.
+            let q8g_selector = selector.dtype == DType::Q8G256;
+            if !q8g_selector {
+                qt44_qt53_prefill::batch_projection(
+                    gpu,
+                    selector,
+                    p.x_norm_batch,
+                    shared.scalar,
+                    n,
+                )?;
+            }
+            let selector_part = (selector.buf, shared.scalar, selector.m);
+            let gate_part = (gate.buf, shared.gate_out, gate.m);
+            let up_part = (up.buf, shared.up_out, up.m);
+            let parts = [gate_part, up_part, selector_part];
+            hip!(gpu.gemv_q8g_multi(
+                &parts[..if q8g_selector { 3 } else { 2 }],
+                p.x_norm_batch,
+                gate.k,
+                n,
+            ))?;
+        } else {
+            for (weight, out) in [
+                (selector, shared.scalar),
+                (gate, shared.gate_out),
+                (up, shared.up_out),
+            ] {
+                qt44_qt53_prefill::batch_projection(gpu, weight, p.x_norm_batch, out, n)?;
+            }
         }
         return Ok(());
     }
@@ -5468,8 +5508,12 @@ fn decode_gate_side_stage(
             && [&p.router, shared_expert_gate, shared_gate_w, shared_up_w]
                 .iter()
                 .all(|w| w.awq_scale.is_none() && w.k == p.router.k)
-            && [p.router.dtype, shared_expert_gate.dtype] == [DType::BF16; 2]
-            && matches!(shared_gate_w.dtype, DType::BF16 | DType::Q8_0)
+            && p.router.dtype == shared_expert_gate.dtype
+            && matches!(p.router.dtype, DType::BF16 | DType::Q8G256)
+            && matches!(
+                shared_gate_w.dtype,
+                DType::BF16 | DType::Q8_0 | DType::Q8G256
+            )
             && shared_up_w.dtype == shared_gate_w.dtype
         {
             // Router, selector and shared gate/up are projections of the same
@@ -5477,11 +5521,37 @@ fn decode_gate_side_stage(
             // would: the BF16 ones share one launch, a Q8_0 gate/up pair
             // (recipe r2) shares another.
             let bf16_shared = shared_gate_w.dtype == DType::BF16;
-            // Exact gfx1151 decode (flag `qwen4_decode_head_fuse`): with a Q8_0
-            // gate/up pair at K = 2560 the two launches become one, every
-            // output row the incumbent's bitwise. Never under a recorder or a
-            // graph capture.
-            if !bf16_shared
+            let q8g_shared = shared_gate_w.dtype == DType::Q8G256;
+            if p.router.dtype == DType::Q8G256 {
+                // The Q8G256 router and selector (exact gfx1201) with the shared gate and up: the
+                // four projections of the natural activation in one launch, each output row
+                // bitwise the one-row Q8G256 GEMV's.
+                if !q8g_shared
+                    || shared_gate_w.m != shared_up_w.m
+                    || ![&p.router, shared_expert_gate, shared_gate_w, shared_up_w]
+                        .iter()
+                        .all(|w| Gpu::gemv_q8g_multi_admits(w.m, w.k, 1))
+                {
+                    return Err(DispatchError::UnsupportedVariant {
+                        family: "moe",
+                        variant: "q8g256-gate-side-shape",
+                        arch: "",
+                        quant: "Q8G256",
+                    });
+                }
+                hip!(gpu.gemv_q8g_multi(
+                    &[
+                        (p.router.buf, p.router_logits, p.router.m),
+                        (shared_expert_gate.buf, scalar_buf, shared_expert_gate.m),
+                        (shared_gate_w.buf, shared_gate, shared_gate_w.m),
+                        (shared_up_w.buf, shared_up, shared_up_w.m),
+                    ],
+                    p.x_norm,
+                    p.router.k,
+                    1,
+                ))?;
+            } else if !bf16_shared
+                && !q8g_shared
                 && gpu.flags.qwen4_decode_head_fuse_enabled()
                 && p.batch_size == 1
                 && p.router.k == 2560
@@ -5495,6 +5565,9 @@ fn decode_gate_side_stage(
                 && p.ep_mode == crate::families::moe::MoeEpMode::None
                 && p.ep_row_gather.is_none()
             {
+                // Exact gfx1151 decode (flag `qwen4_decode_head_fuse`): with a Q8_0 gate/up pair
+                // at K = 2560 the two launches become one, every output row the incumbent's
+                // bitwise. Never under a recorder or a graph capture.
                 hip!(gpu.gemv_bf16_xf32_x2_q8_0_k2560_staged_pair(
                     [
                         (p.router.buf, p.router_logits, p.router.m),
@@ -5520,7 +5593,29 @@ fn decode_gate_side_stage(
                     p.x_norm,
                     p.router.k,
                 ))?;
-                if !bf16_shared {
+                if q8g_shared {
+                    // The Q8G256 decode copies (exact gfx1201): the shared gate and up in one
+                    // launch, each row bitwise the one-row Q8G256 GEMV's.
+                    if shared_gate_w.m != shared_up_w.m
+                        || !Gpu::gemv_q8g_multi_admits(shared_gate_w.m, shared_gate_w.k, 1)
+                    {
+                        return Err(DispatchError::UnsupportedVariant {
+                            family: "moe",
+                            variant: "q8g256-shared-gate-up-shape",
+                            arch: "",
+                            quant: "Q8G256",
+                        });
+                    }
+                    hip!(gpu.gemv_q8g_multi(
+                        &[
+                            (shared_gate_w.buf, shared_gate, shared_gate_w.m),
+                            (shared_up_w.buf, shared_up, shared_up_w.m),
+                        ],
+                        p.x_norm,
+                        shared_gate_w.k,
+                        1,
+                    ))?;
+                } else if !bf16_shared {
                     hip!(gpu.gemv_q8_0_pair(
                         shared_gate_w.buf,
                         shared_up_w.buf,
@@ -5915,6 +6010,30 @@ fn decode_shared_down_stage(
             }
             static GEMV_QT44_QT53_SHARED_DOWN: LazyLock<GemvFamily> =
                 LazyLock::new(GemvFamily::new);
+            if shared_down_w.dtype == DType::Q8G256 {
+                // The Q8G256 decode copy (exact gfx1201): the GEMV folded into the residual by
+                // the same BF16 scaled add, one launch, bitwise the GEMV + `bf16_scaled_add`.
+                if !p.recipe.bf16_round_trip()
+                    || shared_down_w.awq_scale.is_some()
+                    || !Gpu::gemv_q8g_sadd_admits(shared_down_w.m, shared_down_w.k)
+                {
+                    return Err(DispatchError::UnsupportedVariant {
+                        family: "moe",
+                        variant: "q8g256-shared-down-shape",
+                        arch: "",
+                        quant: "Q8G256",
+                    });
+                }
+                hip!(gpu.gemv_q8g_sadd(
+                    shared_down_w.buf,
+                    &shared_hid,
+                    out_target,
+                    scalar_buf,
+                    shared_down_w.m,
+                    shared_down_w.k,
+                ))?;
+                return Ok(());
+            }
             if p.recipe.bf16_round_trip()
                 && shared_down_w.dtype == DType::BF16
                 && shared_down_w.awq_scale.is_none()

@@ -2,8 +2,8 @@
 // Copyright (c) 2026 Kaden Schutt
 // hipfire — see LICENSE and NOTICE in the project root.
 
-//! Q8G256 decode-copy GEMVs (exact gfx1201): the Qwen4-35B-A3B hyper-connection mixers at decode
-//! and in the few-row verify.
+//! Q8G256 decode-copy GEMVs (exact gfx1201): the Qwen4-35B-A3B hyper-connection mixers, shared
+//! expert and router at decode and in the few-row verify.
 //!
 //! [`DType::Q8G256`] holds the values the Q8_0 decode copy holds (per 32 elements an f16 scale
 //! `amax / 127` and int8 codes) regrouped for wide loads: a row is `K / 256` records of 272 bytes,
@@ -37,6 +37,13 @@ pub const Q8G_MAX_ROWS: usize = 8;
 /// K of the K-split HC down (four waves of eight records).
 const Q8G_K4_K: usize = 8192;
 
+/// K of the multi-segment launch (router, selector, shared gate / up).
+const Q8G_MULTI_K: usize = 2048;
+
+/// K of the one-row shared down with the scaled-add epilogue, and its output tile (rows per wave).
+const Q8G_SADD_K: usize = 512;
+const Q8G_SADD_TILE: usize = 2;
+
 /// Weight bytes of an `[m, k]` Q8G256 tensor, or `None` for `k % 256 != 0` or an overflow.
 pub fn q8g256_bytes(m: usize, k: usize) -> Option<usize> {
     if m == 0 || k == 0 || !k.is_multiple_of(256) {
@@ -45,22 +52,45 @@ pub fn q8g256_bytes(m: usize, k: usize) -> Option<usize> {
     m.checked_mul(k / 256)?.checked_mul(Q8G_RECORD_BYTES)
 }
 
-/// Records per row of the plain rows GEMV kernels (`K = 256 G`): the HC up (`K = 256`).
+/// Records per row of the plain rows GEMV kernels (`K = 256 G`): the HC up (`K = 256`), the shared
+/// expert's down (`K = 512`) and its gate / up, the router and the selector (`K = 2048`).
 fn plain_records(k: usize) -> Option<usize> {
     match k {
         256 => Some(1),
+        512 => Some(2),
+        2048 => Some(8),
         _ => None,
     }
 }
 
-/// Output rows per wave of the plain rows GEMV for `rows` activation rows (what the microbench
-/// measured fastest: two weight rows per wave up to three activation rows, one past them).
-fn plain_tile(rows: usize) -> usize {
-    if rows <= 3 {
+/// Output rows per wave of the plain rows GEMV for `rows` activation rows at `k` (what the
+/// microbench measured fastest: two weight rows per wave up to three activation rows, one past
+/// them; one at K = 2048, whose two-row tile spills registers).
+fn plain_tile(k: usize, rows: usize) -> usize {
+    if rows <= 3 && k != Q8G_MULTI_K {
         2
     } else {
         1
     }
+}
+
+/// Activation rows per launch of the K = 2048 kernels (eight records per wave: past three rows
+/// the register file spills, and the launch is slower than two smaller ones); eight elsewhere.
+/// Every row is bitwise independent of its group.
+fn launch_rows(k: usize) -> usize {
+    if k == Q8G_MULTI_K {
+        3
+    } else {
+        Q8G_MAX_ROWS
+    }
+}
+
+/// `(first, n)` groups of `rows` activation rows of at most [`launch_rows`] each.
+fn row_groups(k: usize, rows: usize) -> impl Iterator<Item = (usize, usize)> {
+    let step = launch_rows(k);
+    (0..rows)
+        .step_by(step)
+        .map(move |first| (first, step.min(rows - first)))
 }
 
 /// Output rows per workgroup of the K-split HC down.
@@ -76,6 +106,16 @@ impl Gpu {
         m > 0
             && plain_records(k).is_some()
             && (1..=crate::prefill_invariant::WIDE_VERIFY_MAX_ROWS).contains(&rows)
+    }
+
+    /// Whether [`Gpu::gemv_q8g_multi`] serves an `[m, 2048]` weight over `rows` activation rows.
+    pub fn gemv_q8g_multi_admits(m: usize, k: usize, rows: usize) -> bool {
+        k == Q8G_MULTI_K && Self::gemv_q8g_rows_admits(m, k, rows)
+    }
+
+    /// Whether [`Gpu::gemv_q8g_sadd`] serves an `[m, k]` shared down (one activation row).
+    pub fn gemv_q8g_sadd_admits(m: usize, k: usize) -> bool {
+        k == Q8G_SADD_K && m > 0
     }
 
     /// Whether [`Gpu::gemv_q8g_hc_down_rows`] serves an `[m, k]` weight over `rows` activation rows.
@@ -179,18 +219,18 @@ impl Gpu {
         k: usize,
         rows: usize,
     ) -> HipResult<()> {
-        if rows > Q8G_MAX_ROWS {
+        if rows > launch_rows(k) {
             if rows > crate::prefill_invariant::WIDE_VERIFY_MAX_ROWS {
                 return Err(invalid("Q8G256 GEMV serves at most 64 activation rows"));
             }
-            for (first, n) in crate::prefill_invariant::few_row_groups(rows) {
+            for (first, n) in row_groups(k, rows) {
                 let xg = x.sub_offset(first * k, n * k);
                 let yg = y.sub_offset(first * m, n * m);
-                self.gemv_q8g_rows_tile(weight, &xg, &yg, m, k, n, plain_tile(n))?;
+                self.gemv_q8g_rows_tile(weight, &xg, &yg, m, k, n, plain_tile(k, n))?;
             }
             return Ok(());
         }
-        self.gemv_q8g_rows_tile(weight, x, y, m, k, rows, plain_tile(rows))
+        self.gemv_q8g_rows_tile(weight, x, y, m, k, rows, plain_tile(k, rows))
     }
 
     /// [`Gpu::gemv_q8g_rows`] with an explicit output tile `no` (weight rows per wave, 1 or 2):
@@ -207,8 +247,9 @@ impl Gpu {
         no: usize,
     ) -> HipResult<()> {
         Self::q8g_check(weight, x, y, m, k, rows)?;
-        let g = plain_records(k).ok_or_else(|| invalid("Q8G256 rows GEMV needs K == 256"))?;
-        if !matches!((g, no), (1, 1 | 2)) {
+        let g = plain_records(k)
+            .ok_or_else(|| invalid("Q8G256 rows GEMV needs K in {256, 512, 2048}"))?;
+        if !matches!((g, no), (1 | 2 | 8, 1 | 2)) {
             return Err(invalid("Q8G256 rows GEMV: no such output tile"));
         }
         self.bind_thread()?;
@@ -330,6 +371,163 @@ impl Gpu {
                 b.push_i32(m_val);
                 b.push_f32(scale);
                 b.push_i32(hc_act);
+                b
+            },
+        )
+    }
+    /// Up to four Q8G256 `[m_s, 2048]` weights (`parts`: `(weight, y, m_s)`, the router, selector,
+    /// shared gate and shared up) over the same `rows` (1..=64) F32 activation rows in one launch:
+    /// every output row bitwise [`Gpu::gemv_q8g_rows`] on that weight and row. `y_s` is
+    /// `[rows, m_s]`. One launch up to eight rows, groups of eight past them.
+    pub fn gemv_q8g_multi(
+        &mut self,
+        parts: &[(&GpuTensor, &GpuTensor, usize)],
+        x: &GpuTensor,
+        k: usize,
+        rows: usize,
+    ) -> HipResult<()> {
+        if rows > launch_rows(k) {
+            if rows > crate::prefill_invariant::WIDE_VERIFY_MAX_ROWS {
+                return Err(invalid("Q8G256 GEMV serves at most 64 activation rows"));
+            }
+            for (first, n) in row_groups(k, rows) {
+                let xg = x.sub_offset(first * k, n * k);
+                let ys: Vec<GpuTensor> = parts
+                    .iter()
+                    .map(|(_, y, m)| y.sub_offset(first * m, n * m))
+                    .collect();
+                let group: Vec<(&GpuTensor, &GpuTensor, usize)> = parts
+                    .iter()
+                    .zip(&ys)
+                    .map(|((w, _, m), y)| (*w, y, *m))
+                    .collect();
+                self.gemv_q8g_multi_tile(&group, &xg, k, n, plain_tile(k, n))?;
+            }
+            return Ok(());
+        }
+        self.gemv_q8g_multi_tile(parts, x, k, rows, plain_tile(k, rows))
+    }
+
+    /// [`Gpu::gemv_q8g_multi`] with an explicit output tile `no` (weight rows per wave, 1 or 2):
+    /// the microbench's sweep. Every tile gives the same bits.
+    pub fn gemv_q8g_multi_tile(
+        &mut self,
+        parts: &[(&GpuTensor, &GpuTensor, usize)],
+        x: &GpuTensor,
+        k: usize,
+        rows: usize,
+        no: usize,
+    ) -> HipResult<()> {
+        if parts.is_empty() || parts.len() > 4 || k != Q8G_MULTI_K || !matches!(no, 1 | 2) {
+            return Err(invalid(
+                "Q8G256 multi GEMV needs one to four K == 2048 weights and an output tile of 1 or 2",
+            ));
+        }
+        for (weight, y, m) in parts {
+            Self::q8g_check(weight, x, y, *m, k, rows)?;
+        }
+        self.bind_thread()?;
+        let func = format!("gemv_q8g_multi_g8_o{no}_r{rows}");
+        self.ensure_kernel(Q8G_MODULE, kernels::QWEN4_GEMV_Q8G_SRC, &func)?;
+        let part = |i: usize| {
+            parts.get(i).map_or(
+                (std::ptr::null_mut(), std::ptr::null_mut(), 0i32),
+                |(w, y, m)| (w.buf.as_ptr(), y.buf.as_ptr(), *m as i32),
+            )
+        };
+        let [(w0, y0, m0), (w1, y1, m1), (w2, y2, m2), (w3, y3, m3)] =
+            [part(0), part(1), part(2), part(3)];
+        let x_ptr = x.buf.as_ptr();
+        let tiles: usize = parts.iter().map(|(_, _, m)| m.div_ceil(no)).sum();
+        let mut params: Vec<*mut c_void> = vec![
+            &w0 as *const _ as *mut c_void,
+            &w1 as *const _ as *mut c_void,
+            &w2 as *const _ as *mut c_void,
+            &w3 as *const _ as *mut c_void,
+            &y0 as *const _ as *mut c_void,
+            &y1 as *const _ as *mut c_void,
+            &y2 as *const _ as *mut c_void,
+            &y3 as *const _ as *mut c_void,
+            &x_ptr as *const _ as *mut c_void,
+            &m0 as *const _ as *mut c_void,
+            &m1 as *const _ as *mut c_void,
+            &m2 as *const _ as *mut c_void,
+            &m3 as *const _ as *mut c_void,
+        ];
+        self.launch_maybe_blob(
+            &func,
+            [tiles.div_ceil(2) as u32, 1, 1],
+            [64, 1, 1],
+            0,
+            &mut params,
+            || {
+                let mut b = hip_bridge::KernargBlob::new();
+                b.push_ptr(w0);
+                b.push_ptr(w1);
+                b.push_ptr(w2);
+                b.push_ptr(w3);
+                b.push_ptr(y0);
+                b.push_ptr(y1);
+                b.push_ptr(y2);
+                b.push_ptr(y3);
+                b.push_ptr(x_ptr);
+                b.push_i32(m0);
+                b.push_i32(m1);
+                b.push_i32(m2);
+                b.push_i32(m3);
+                b
+            },
+        )
+    }
+
+    /// The one-row shared down: [`Gpu::gemv_q8g_rows`] of a Q8G256 `[m, 512]` weight on `x` folded
+    /// into `residual` as `bf16_scaled_add_f32` (with `scalar[0]`) does, one launch, bitwise the
+    /// two launches (the GEMV output is not stored).
+    pub fn gemv_q8g_sadd(
+        &mut self,
+        weight: &GpuTensor,
+        x: &GpuTensor,
+        residual: &GpuTensor,
+        scalar: &GpuTensor,
+        m: usize,
+        k: usize,
+    ) -> HipResult<()> {
+        if k != Q8G_SADD_K {
+            return Err(invalid("Q8G256 shared down needs K == 512"));
+        }
+        Self::q8g_check(weight, x, residual, m, k, 1)?;
+        if scalar.dtype != DType::F32 || scalar.buf.size() < 4 {
+            return Err(invalid("Q8G256 shared down needs an F32 scalar"));
+        }
+        self.bind_thread()?;
+        let no = Q8G_SADD_TILE;
+        let func = format!("gemv_q8g_sadd_g2_o{no}");
+        self.ensure_kernel(Q8G_MODULE, kernels::QWEN4_GEMV_Q8G_SRC, &func)?;
+        let w_ptr = weight.buf.as_ptr();
+        let x_ptr = x.buf.as_ptr();
+        let r_ptr = residual.buf.as_ptr();
+        let s_ptr = scalar.buf.as_ptr();
+        let m_val = m as i32;
+        let mut params: Vec<*mut c_void> = vec![
+            &w_ptr as *const _ as *mut c_void,
+            &x_ptr as *const _ as *mut c_void,
+            &r_ptr as *const _ as *mut c_void,
+            &s_ptr as *const _ as *mut c_void,
+            &m_val as *const _ as *mut c_void,
+        ];
+        self.launch_maybe_blob(
+            &func,
+            [m.div_ceil(2 * no) as u32, 1, 1],
+            [64, 1, 1],
+            0,
+            &mut params,
+            || {
+                let mut b = hip_bridge::KernargBlob::new();
+                b.push_ptr(w_ptr);
+                b.push_ptr(x_ptr);
+                b.push_ptr(r_ptr);
+                b.push_ptr(s_ptr);
+                b.push_i32(m_val);
                 b
             },
         )

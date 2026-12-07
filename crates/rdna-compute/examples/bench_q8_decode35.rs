@@ -3,8 +3,8 @@
 // hipfire — see LICENSE and NOTICE in the project root.
 
 //! Qwen4-35B-A3B decode / few-row verify projections of the decode copies (HC down / up, shared
-//! gate+up, shared down) against the BF16 sources they replace: BF16 route, Q8_0 route and Q8G256
-//! route (every output tile), one launch family per (shape, rows). Diagnostic only: run under
+//! gate+up, shared down, router) against the BF16 sources they replace: BF16 route, Q8_0 route and
+//! Q8G256 route (every output tile), one launch family per (shape, rows). Diagnostic only: run under
 //! `rocprofv3 --kernel-trace`, whose per-launch device times are the figure of merit (host launch
 //! time is not: the retained decode body replays these launches gap-free). Exits 2 on a failed
 //! Q8G256 check.
@@ -126,7 +126,11 @@ fn main() {
     };
     let r_down = make_ring(&mut gpu, 256, 8192, 1);
     let r_up = make_ring(&mut gpu, 8192, 256, 2);
-    // (no shared-expert rings: the gfx1201 copies are the HC mixers only)
+    let r_gu = make_ring(&mut gpu, 512, 2048, 3);
+    let r_gu2 = make_ring(&mut gpu, 512, 2048, 4);
+    let r_sd = make_ring(&mut gpu, 2048, 512, 5);
+    let r_router = make_ring(&mut gpu, 256, 2048, 6);
+    let r_sel = make_ring(&mut gpu, 1, 2048, 7);
     let max_rows = *rows_list.iter().max().unwrap();
     let mut s = 77u64;
     let xmax = max_rows * 8192;
@@ -147,7 +151,9 @@ fn main() {
     for (label, ring, act) in [
         ("hc_down", &r_down, Some(0.25f32)),
         ("hc_up", &r_up, None),
-        // (the shared expert keeps its BF16 sources on gfx1201: no shared decode copies)
+        ("shared_gate", &r_gu, None),
+        ("shared_down", &r_sd, None),
+        ("router", &r_router, None),
     ] {
         let (m, k) = (ring.m, ring.k);
         // The Q8_0 oracle through its own singleton (K % 256 == 0 here, no activation).
@@ -225,6 +231,115 @@ fn main() {
         println!("CHECK {label} rows-vs-1 done");
     }
 
+    // ---- checks: the multi-segment launch against the plain rows launches, bitwise ----
+    for &rows in &rows_list {
+        let k = 2048usize;
+        let xr = x.sub_offset(0, rows * k);
+        let (gm, rm) = (512usize, 256usize);
+        let (ga, gb, gc, gd) = (
+            y1.sub_offset(0, rows * gm),
+            y1.sub_offset(rows * gm, rows * gm),
+            y1.sub_offset(2 * rows * gm, rows * rm),
+            y1.sub_offset(2 * rows * gm + rows * rm, rows),
+        );
+        let (oa, ob, oc, od) = (
+            y2.sub_offset(0, rows * gm),
+            y2.sub_offset(rows * gm, rows * gm),
+            y2.sub_offset(2 * rows * gm, rows * rm),
+            y2.sub_offset(2 * rows * gm + rows * rm, rows),
+        );
+        gpu.gemv_q8g_rows(&r_gu.q8g[0], &xr, &oa, gm, k, rows)
+            .unwrap();
+        gpu.gemv_q8g_rows(&r_gu2.q8g[0], &xr, &ob, gm, k, rows)
+            .unwrap();
+        gpu.gemv_q8g_rows(&r_router.q8g[0], &xr, &oc, rm, k, rows)
+            .unwrap();
+        gpu.gemv_q8g_rows(&r_sel.q8g[0], &xr, &od, 1, k, rows)
+            .unwrap();
+        let want: Vec<Vec<f32>> = [(&oa, gm), (&ob, gm), (&oc, rm), (&od, 1)]
+            .iter()
+            .map(|(t, m)| download_f32(&gpu, t, rows * m))
+            .collect();
+        for no in [1usize, 2] {
+            gpu.gemv_q8g_multi_tile(
+                &[
+                    (&r_gu.q8g[0], &ga, gm),
+                    (&r_gu2.q8g[0], &gb, gm),
+                    (&r_router.q8g[0], &gc, rm),
+                    (&r_sel.q8g[0], &gd, 1),
+                ],
+                &xr,
+                k,
+                rows,
+                no,
+            )
+            .unwrap();
+            let got: Vec<Vec<f32>> = [(&ga, gm), (&gb, gm), (&gc, rm), (&gd, 1)]
+                .iter()
+                .map(|(t, m)| download_f32(&gpu, t, rows * m))
+                .collect();
+            let mism: usize = got
+                .iter()
+                .zip(&want)
+                .map(|(g, w)| {
+                    g.iter()
+                        .zip(w)
+                        .filter(|(p, q)| p.to_bits() != q.to_bits())
+                        .count()
+                })
+                .sum();
+            if mism != 0 {
+                bad += 1;
+                println!(
+                    "CHECK multi rows={rows} tile={no}: {mism} words differ from the rows launches"
+                );
+            }
+        }
+    }
+    println!("CHECK multi vs rows done");
+    // ---- check: the shared down's scaled-add launch against the rows launch + bf16_scaled_add ----
+    {
+        let (m, k) = (2048usize, 512usize);
+        let x1 = x.sub_offset(0, k);
+        let tmp = y2.sub_offset(0, m);
+        let scalar = y3.sub_offset(0, 1);
+        let mut s2 = 5u64;
+        let host: Vec<u8> = (0..m)
+            .flat_map(|_| (lcg(&mut s2) * 3.0).to_le_bytes())
+            .collect();
+        let res_a = y1.sub_offset(0, m);
+        let res_b = y3.sub_offset(8, m);
+        gpu.hip.memcpy_htod(&res_a.buf, &host).unwrap();
+        gpu.hip.memcpy_htod(&res_b.buf, &host).unwrap();
+        gpu.hip
+            .memcpy_htod(&scalar.buf, &0.37f32.to_le_bytes())
+            .unwrap();
+        gpu.gemv_q8g_rows(&r_sd.q8g[0], &x1, &tmp, m, k, 1).unwrap();
+        rdna_compute::tensor_ops::bf16_scaled_add(
+            &mut gpu,
+            &rdna_compute::tensor_ops::Bf16ScaledAdd {
+                residual: &res_b,
+                value: &tmp,
+                scalar: &scalar,
+                elements: m,
+            },
+        )
+        .unwrap();
+        gpu.gemv_q8g_sadd(&r_sd.q8g[0], &x1, &res_a, &scalar, m, k)
+            .unwrap();
+        let a = download_f32(&gpu, &res_a, m);
+        let b = download_f32(&gpu, &res_b, m);
+        let mism = a
+            .iter()
+            .zip(&b)
+            .filter(|(p, q)| p.to_bits() != q.to_bits())
+            .count();
+        println!("CHECK sadd vs rows + bf16_scaled_add: {mism} words differ");
+        if mism != 0 {
+            bad += 1;
+        }
+    }
+
     for &rows in &rows_list {
         // ---- HC down (m 256, K 8192, hc_act epilogue) ----
         let (m, k) = (256usize, 8192usize);
@@ -287,10 +402,112 @@ fn main() {
                 gpu.gemv_q8g_rows_tile(w, &xr, &yr, m, k, rows, no).unwrap();
             }
         }
+        // ---- gate side (K 2048): BF16 x4 (router + selector + gate + up) vs Q8G multi ----
+        let k = 2048usize;
+        let xr = x.sub_offset(0, rows * k);
+        let (ra, rb, rc, rd) = (
+            y1.sub_offset(0, rows * 256),
+            y1.sub_offset(rows * 256, rows),
+            y1.sub_offset(rows * 257, rows * 512),
+            y1.sub_offset(rows * 769, rows * 512),
+        );
+        let sel = &r_router.bf16[0];
+        mark(&mut gpu, &format!("gate_side bf16 x4 rows={rows}"));
+        for i in 0..WARM + REPS {
+            let (g, u) = (
+                &r_gu.bf16[i % r_gu.bf16.len()],
+                &r_gu2.bf16[i % r_gu2.bf16.len()],
+            );
+            let rt = &r_router.bf16[i % r_router.bf16.len()];
+            let parts = [(rt, &ra, 256), (sel, &rb, 1), (g, &rc, 512), (u, &rd, 512)];
+            if rows == 1 {
+                gpu.gemv_bf16_xf32_x4(parts, &xr, k).unwrap();
+            } else {
+                gpu.gemv_bf16_xf32_x4_rows(parts, &xr, k, rows).unwrap();
+            }
+        }
+        mark(
+            &mut gpu,
+            &format!("gate_side bf16 router+selector only rows={rows}"),
+        );
+        for i in 0..WARM + REPS {
+            let rt = &r_router.bf16[i % r_router.bf16.len()];
+            let parts = [(rt, &ra, 256), (sel, &rb, 1), (sel, &rb, 0), (sel, &rb, 0)];
+            if rows == 1 {
+                gpu.gemv_bf16_xf32_x4(parts, &xr, k).unwrap();
+            } else {
+                gpu.gemv_bf16_xf32_x4_rows(parts, &xr, k, rows).unwrap();
+            }
+        }
+        for no in [1usize, 2] {
+            mark(&mut gpu, &format!("gate_up q8g multi o{no} rows={rows}"));
+            for i in 0..WARM + REPS {
+                let (g, u) = (
+                    &r_gu.q8g[i % r_gu.q8g.len()],
+                    &r_gu2.q8g[i % r_gu2.q8g.len()],
+                );
+                gpu.gemv_q8g_multi_tile(&[(g, &rc, 512), (u, &rd, 512)], &xr, k, rows, no)
+                    .unwrap();
+            }
+        }
+        for no in [1usize, 2] {
+            mark(
+                &mut gpu,
+                &format!("router+gate_up q8g multi o{no} rows={rows}"),
+            );
+            for i in 0..WARM + REPS {
+                let (g, u) = (
+                    &r_gu.q8g[i % r_gu.q8g.len()],
+                    &r_gu2.q8g[i % r_gu2.q8g.len()],
+                );
+                let rt = &r_router.q8g[i % r_router.q8g.len()];
+                gpu.gemv_q8g_multi_tile(
+                    &[(rt, &ra, 256), (g, &rc, 512), (u, &rd, 512)],
+                    &xr,
+                    k,
+                    rows,
+                    no,
+                )
+                .unwrap();
+            }
+        }
+        // ---- shared down (m 2048, K 512) ----
+        let (m, k) = (2048usize, 512usize);
+        let xr = x.sub_offset(0, rows * k);
+        let yr = y2.sub_offset(0, rows * m);
+        let scalar = y3.sub_offset(0, 1);
+        let res = y1.sub_offset(0, rows * m);
+        mark(&mut gpu, &format!("shared_down bf16 rows={rows}"));
+        for i in 0..WARM + REPS {
+            let w = &r_sd.bf16[i % r_sd.bf16.len()];
+            if rows == 1 {
+                gpu.gemv_bf16_xf32_bf16_scaled_add(w, &xr, &res, &scalar, m, k)
+                    .unwrap();
+            } else {
+                let part = (w, &yr, m);
+                let none = (w, &yr, 0);
+                gpu.gemv_bf16_xf32_x4_rows([part, none, none, none], &xr, k, rows)
+                    .unwrap();
+            }
+        }
+        if rows == 1 {
+            mark(&mut gpu, "shared_down q8g sadd rows=1");
+            for i in 0..WARM + REPS {
+                let w = &r_sd.q8g[i % r_sd.q8g.len()];
+                gpu.gemv_q8g_sadd(w, &xr, &res, &scalar, m, k).unwrap();
+            }
+        }
+        for no in [1usize, 2] {
+            mark(&mut gpu, &format!("shared_down q8g rows o{no} rows={rows}"));
+            for i in 0..WARM + REPS {
+                let w = &r_sd.q8g[i % r_sd.q8g.len()];
+                gpu.gemv_q8g_rows_tile(w, &xr, &yr, m, k, rows, no).unwrap();
+            }
+        }
     }
     mark(&mut gpu, "end");
     println!("CHECKS FAILED: {bad}");
-    for r in [r_down, r_up] {
+    for r in [r_down, r_up, r_gu, r_gu2, r_sd, r_router, r_sel] {
         for t in r.bf16.into_iter().chain(r.q8).chain(r.q8g) {
             gpu.free_tensor(t).ok();
         }

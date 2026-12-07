@@ -3,7 +3,8 @@
 // hipfire — see LICENSE and NOTICE in the project root.
 //
 // Q8G256 decode-copy GEMVs (module `qwen4_gemv_q8g`, exact gfx1201): the Qwen4-35B-A3B
-// hyper-connection mixers read at decode and in the few-row (<= 8 rows) verify.
+// hyper-connection mixers, shared expert (gate / up K = 2048, down K = 512) and router (K = 2048)
+// read at decode and in the few-row (<= 8 rows) verify.
 //
 // Q8G256 holds the same values the Q8_0 decode copy holds (per 32 elements: f16 scale
 // amax / 127, int8 round-to-nearest) regrouped for wide loads. A row is K / 256 records of
@@ -212,10 +213,131 @@ static __device__ __forceinline__ void q8g_k4_rows_body(
 Q8G_K4_ALL(1)
 Q8G_ROWS_ALL(1, 1)
 Q8G_ROWS_ALL(1, 2)
+// K = 512 (the shared expert's down) and K = 2048 (the router, the selector, the shared gate / up).
+Q8G_ROWS_ALL(2, 1)
+Q8G_ROWS_ALL(2, 2)
+Q8G_ROWS_ALL(8, 1)
+Q8G_ROWS_ALL(8, 2)
 #undef Q8G_K4_ALL
 #undef Q8G_ROWS_ALL
 #undef Q8G_ROWS
 #undef Q8G_K4
+
+// Up to four K = 2048 weights (segments, each [M_s, 2048]) over the same R activation rows in one
+// launch: wave tile t of segment s computes NO consecutive rows of it, every output row bitwise the
+// plain rows GEMV's (gemv_q8g_rows_g8_o*_r*) on that row. y_s row r at y_s + r * M_s. A segment of
+// M_s = 0 owns no tiles. Grid [ceil(sum_s ceil(M_s / NO) / 2)], block 64.
+template <int R, int NO, int G>
+static __device__ __forceinline__ void q8g_multi_body(
+    const unsigned char* __restrict__ W0, const unsigned char* __restrict__ W1,
+    const unsigned char* __restrict__ W2, const unsigned char* __restrict__ W3,
+    float* __restrict__ y0, float* __restrict__ y1, float* __restrict__ y2, float* __restrict__ y3,
+    const float* __restrict__ x, int M0, int M1, int M2, int M3
+) {
+    int tile = blockIdx.x * 2 + (threadIdx.x >> 5);
+    const int lane = threadIdx.x & 31;
+    const unsigned char* W;
+    float* y;
+    int M;
+    const int t0 = (M0 + NO - 1) / NO;
+    const int t1 = (M1 + NO - 1) / NO;
+    const int t2 = (M2 + NO - 1) / NO;
+    const int t3 = (M3 + NO - 1) / NO;
+    if (tile < t0) {
+        W = W0; y = y0; M = M0;
+    } else if ((tile -= t0) < t1) {
+        W = W1; y = y1; M = M1;
+    } else if ((tile -= t1) < t2) {
+        W = W2; y = y2; M = M2;
+    } else if ((tile -= t2) < t3) {
+        W = W3; y = y3; M = M3;
+    } else {
+        return;
+    }
+    const int row0 = tile * NO;
+    const unsigned char* w[NO];
+#pragma unroll
+    for (int o = 0; o < NO; ++o) {
+        const int row = row0 + o < M ? row0 + o : M - 1;
+        w[o] = W + (size_t)row * G * Q8G_REC;
+    }
+    float s[NO][R];
+    q8g_dot<R, NO, G>(w, x, G * 256, lane, s);
+#pragma unroll
+    for (int o = 0; o < NO; ++o) {
+#pragma unroll
+        for (int r = 0; r < R; ++r) {
+            float v = s[o][r];
+            for (int offset = 16; offset > 0; offset >>= 1) v += __shfl_down(v, offset);
+            if (lane == 0 && row0 + o < M) y[(size_t)r * M + row0 + o] = v;
+        }
+    }
+}
+
+#define Q8G_MULTI(R, NO)                                                                          \
+    __launch_bounds__(64) extern "C" __global__ void gemv_q8g_multi_g8_o##NO##_r##R(              \
+        const unsigned char* __restrict__ W0, const unsigned char* __restrict__ W1,               \
+        const unsigned char* __restrict__ W2, const unsigned char* __restrict__ W3,               \
+        float* __restrict__ y0, float* __restrict__ y1, float* __restrict__ y2,                   \
+        float* __restrict__ y3, const float* __restrict__ x, int M0, int M1, int M2, int M3) {    \
+        q8g_multi_body<R, NO, 8>(W0, W1, W2, W3, y0, y1, y2, y3, x, M0, M1, M2, M3);              \
+    }
+#define Q8G_MULTI_ALL(NO) \
+    Q8G_MULTI(1, NO) Q8G_MULTI(2, NO) Q8G_MULTI(3, NO) Q8G_MULTI(4, NO) \
+    Q8G_MULTI(5, NO) Q8G_MULTI(6, NO) Q8G_MULTI(7, NO) Q8G_MULTI(8, NO)
+Q8G_MULTI_ALL(1)
+Q8G_MULTI_ALL(2)
+#undef Q8G_MULTI_ALL
+#undef Q8G_MULTI
+
+// The one-row shared down (K = 512, G = 2) folded into the residual as bf16_scaled_add_f32 does:
+// residual[row] = bf16(bf16(residual) + bf16(bf16(scalar[0]) * bf16(v))), v the plain rows GEMV's
+// output row, which is not stored. Grid [ceil(M / (2 NO))], block 64.
+static __device__ __forceinline__ float q8g_bf16(float v) {
+    return static_cast<float>(static_cast<hip_bfloat16>(v));
+}
+template <int NO, int G>
+static __device__ __forceinline__ void q8g_sadd_body(
+    const unsigned char* __restrict__ W,
+    const float* __restrict__ x,
+    float* __restrict__ residual,
+    const float* __restrict__ scalar,
+    int M
+) {
+    const int tile = blockIdx.x * 2 + (threadIdx.x >> 5);
+    const int lane = threadIdx.x & 31;
+    const int row0 = tile * NO;
+    if (row0 >= M) return;
+    const unsigned char* w[NO];
+#pragma unroll
+    for (int o = 0; o < NO; ++o) {
+        const int row = row0 + o < M ? row0 + o : M - 1;
+        w[o] = W + (size_t)row * G * Q8G_REC;
+    }
+    float s[NO][1];
+    q8g_dot<1, NO, G>(w, x, G * 256, lane, s);
+    const float gate = q8g_bf16(scalar[0]);
+#pragma unroll
+    for (int o = 0; o < NO; ++o) {
+        float v = s[o][0];
+        for (int offset = 16; offset > 0; offset >>= 1) v += __shfl_down(v, offset);
+        if (lane == 0 && row0 + o < M) {
+            const float lhs = q8g_bf16(residual[row0 + o]);
+            const float rhs = q8g_bf16(v);
+            const float product = q8g_bf16(gate * rhs);
+            residual[row0 + o] = q8g_bf16(lhs + product);
+        }
+    }
+}
+#define Q8G_SADD(NO)                                                                             \
+    __launch_bounds__(64) extern "C" __global__ void gemv_q8g_sadd_g2_o##NO(                     \
+        const unsigned char* __restrict__ W, const float* __restrict__ x,                        \
+        float* __restrict__ residual, const float* __restrict__ scalar, int M) {                 \
+        q8g_sadd_body<NO, 2>(W, x, residual, scalar, M);                                         \
+    }
+Q8G_SADD(1)
+Q8G_SADD(2)
+#undef Q8G_SADD
 
 // Requantize a row-major BF16 [rows, K] weight (K % 256 == 0) to Q8G256, one thread per
 // 32-element block: scale = f16(amax / 127), u = q + 128 with q = round(w / scale) against the

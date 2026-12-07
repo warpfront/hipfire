@@ -666,6 +666,9 @@ pub(super) fn batch_projection(
         DType::Q8_0 => {
             hip(gpu.gemm_q8_0_batched_f32_chunked(weight.buf, x, y, weight.m, weight.k, batch_size))
         }
+        // The exact gfx1201 Q8G256 decode copies: one launch per eight rows, each row bitwise the
+        // one-row GEMV's.
+        DType::Q8G256 => super::project_weight(gpu, weight, x, y, batch_size, None),
         _ => Err(DispatchError::UnsupportedVariant {
             family: "moe",
             variant: "qt44-qt53-shared-projection-dtype",
