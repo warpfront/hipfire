@@ -256,7 +256,7 @@ pub fn retry_candidate_reset_inventory() -> &'static [ResetCoreCoverage] {
         adaptive: false,
         host_position_and_conversation: true,
         eligibility: RetryResetEligibility::Ineligible {
-            reason: "inkling2 skeleton has no generate route yet",
+            reason: "inkling2 GPU fault parity pending",
         },
     };
     // Qwen3.5 multi-vector embedding encoder (arch 17): one-shot requests,

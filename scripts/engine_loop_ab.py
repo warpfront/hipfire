@@ -767,10 +767,13 @@ def miscounted(rows, eos_ids):
     return sorted(k for k, r in rows.items() if isinstance(r, dict) and r.get("type") == "done" and bad(r))
 
 
-def compare(sc, a, b, spec_noise=False, positions=False, eos_ids=()):
+def compare(sc, a, b, spec_noise=False, positions=False, eos_ids=(), legacy_cold=False):
     """Diff two result lists (a = legacy, b = engine). Returns (status, notes);
-    notes are [kind, text]; status is diff|unexercised|intended|equal."""
+    notes are [kind, text]; status is diff|unexercised|intended|equal. legacy_cold:
+    the legacy loop restarts every turn cold (route key `legacy_cold`), so the
+    multi_turn reuse is judged on the engine arm, as MORE_REUSE."""
     notes = []
+    more_reuse = {**MORE_REUSE, "multi_turn": 1} if legacy_cold else MORE_REUSE
 
     def note(kind, text):
         notes.append([kind, text])
@@ -797,11 +800,11 @@ def compare(sc, a, b, spec_noise=False, positions=False, eos_ids=()):
         # coverage, judged on the legacy arm
         if sc == "eos_budget" and i == 0 and dx.get("finish_reason") != "stop":
             note(UNEXERCISED, "the probe hit its budget before EOS")
-        if sc == "multi_turn" and i > 0 and not dx.get("cached_tokens"):
+        if sc == "multi_turn" and i > 0 and not legacy_cold and not dx.get("cached_tokens"):
             note(UNEXERCISED, f"[{i}] turn reused no prefix (cached_tokens {dx.get('cached_tokens')!r})")
         # reuse the legacy loop may lack (one live session record): judged on the
         # engine arm; more reuse than legacy over the same prompt is intended
-        if sc in MORE_REUSE and i >= MORE_REUSE[sc]:
+        if sc in more_reuse and i >= more_reuse[sc]:
             cx, cy = dx.get("cached_tokens") or 0, dy.get("cached_tokens") or 0
             if not cy:
                 note(UNEXERCISED, f"[{i}] the engine reused no prefix")
@@ -919,7 +922,8 @@ def judge(res, route, tvd_max, perf=None):
         if sc == "daemon_rc":
             continue
         status, notes = compare(sc, res["legacy"][sc], res["engine"][sc], route.get("spec_noise", False),
-                                "drafter" in route.get("load", {}), route.get("eos_ids", ()))
+                                "drafter" in route.get("load", {}), route.get("eos_ids", ()),
+                                route.get("legacy_cold", False))
         scenarios[sc] = {"status": status, "notes": notes}
     sampled = sampled_checks(res)
     sampled["ok"] = (sampled["legacy_reproducible"] and sampled["engine_reproducible"]
@@ -1117,6 +1121,13 @@ def self_test():
     assert st("interleaved", lx, il[:2] + [r("c", cached_tokens=6, prefill_tokens=5)]) == "diff"
     assert st("abort_decode", [ab[0], r("x", cached_tokens=0, prefill_tokens=9)],
               [ab[0], r("x", cached_tokens=8, prefill_tokens=1)]) == "intended"
+    # legacy_cold: a legacy loop that restarts every turn cold; engine multi_turn reuse is intended
+    mc = [r("a", cached_tokens=0, prefill_tokens=5), r("b", cached_tokens=0, prefill_tokens=9)]
+    mw = [mc[0], r("b", cached_tokens=8, prefill_tokens=1)]
+    assert st("multi_turn", mc, mw) == "diff"
+    assert st("multi_turn", mc, mw, legacy_cold=True) == "intended"
+    assert st("multi_turn", mc, mc, legacy_cold=True) == "unexercised"
+    assert st("multi_turn", mc, [mc[0], r("b", cached_tokens=8, prefill_tokens=2)], legacy_cold=True) == "diff"
 
     # gates
     def arm(loop=None, tau=1.0, sweep=("abc", "bcd", "cde", "def"), repro=("p", "p"), rc=0, iso="ab"):
@@ -1810,6 +1821,22 @@ def conc_self_test():
                        "arms": {"engine-noslots": {"stateless/4": {"mean": 2.0}, "multiturn/4": {"mean": 2.0}}}}}
     lane = lambda eng, c=lt: cj(eng=eng, leg=runs3("legacy", 3.0), c={"runs": 3, **c})
     assert lane(runs3("engine", 1.71))["ok"]
+    # reasoning-only streams (e.g. Inkling-2 message_frames) carry t_first and empty token text
+    r_row = result("done", [["r", "think"]], [[7, 0]], None, None, {"tokens": 1, "finish_reason": "length"})
+    r_cell = lambda tf, n=1: [{"workload": "stateless", "k": 1, "samples": [{
+        "round": 1, "n": 1, "n_ok": 1, "text_md5": hashlib.md5(b"").hexdigest(),
+        "streams": [{"conv": 0, "turn": 0, "t_send": 0.0, "t_dispatch": 0.01, "t_first": tf, "t_end": 1.0,
+                     "tokens": n, "ok": True}],
+    }], "rejected_samples": []}]
+    reconcile_bench_requests(r_cell(0.1), {"stateless/1/1/0/0": r_row}, [("stateless", 1)])
+    # Also exercise the fallback event counter when `done` omits `tokens`.
+    r_row_no_count = result("done", [["r", "a"], ["r", "b"]], [[7, 0], [8, 1]], None, None, {"finish_reason": "length"})
+    reconcile_bench_requests(r_cell(0.1, n=2), {"stateless/1/1/0/0": r_row_no_count}, [("stateless", 1)])
+    try:
+        reconcile_bench_requests(r_cell(None), {"stateless/1/1/0/0": r_row}, [("stateless", 1)])
+        raise AssertionError("expected t_first mismatch on reasoning-only stream")
+    except ValueError as err:
+        assert "CLI t_first differs" in str(err)
     assert lane(runs3("engine", 1.69))["fails"] == ["engine-noslots: lane tau 2"]
     assert lane(runs3("engine", 2.0))["engine"]["engine-noslots"]["lane_tau"]["multiturn/4"]["n"] == [6, 6]
     no_tau = runs3("engine", 2.0)
@@ -2668,9 +2695,9 @@ def reconcile_bench_requests(cells, reqs, order):
                     if n:
                         return n
                     break
-        # The client falls back to counting token events for zero or absent
-        # counts, including errors received after a partial response.
-        return sum(kind == "t" for kind, _ in row["events"])
+        # The client falls back to counting emitted token/reasoning events for
+        # zero or absent counts, including errors received after a partial response.
+        return sum(kind in ("t", "r") for kind, _ in row["events"])
 
     scheduled = {}
     for cell in order:
@@ -2703,7 +2730,7 @@ def reconcile_bench_requests(cells, reqs, order):
                 raise ValueError(f"{key}: routed keys, success flags, token counts or text differ from CLI")
             for stream in streams:
                 row = rows[stream["conv"], stream["turn"]]
-                if (stream["t_first"] is not None) != any(kind == "t" for kind, _ in row["events"]):
+                if (stream["t_first"] is not None) != any(kind in ("t", "r") for kind, _ in row["events"]):
                     raise ValueError(f"{key}: CLI t_first differs from routed token presence")
     if seen != scheduled.keys():
         raise ValueError("CLI report is missing scheduled cells")

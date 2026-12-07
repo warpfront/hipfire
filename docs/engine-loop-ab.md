@@ -96,6 +96,11 @@ own route files: Qwen4 native MTP via `"mtp_mode": "on"`, a DFlash drafter via
   (or a 1024-token stride snapshot), so short prompts reuse nothing (HIPF-598).
 - `perf_decode_gain` (default false): a G-perf decode gain above +2 % is
   `intended` (intended diff 7). Set it only on a Gemma 4 AR route.
+- `legacy_cold` (default false): the legacy loop of the route restarts every
+  turn cold and reuses nothing. `multi_turn` turns after the first are then
+  judged like intended diff 4: the engine must reuse a prefix, and more reuse
+  than legacy over the same prompt is `intended`. Set it on the Inkling-2
+  route (HIPF-574).
 - `eos_ids` (default `[]`): the terminal EOS ids of the route's model, which a
   committed-id stream ends with and the engine does not count in `tokens`
   (intended diff 2). Set it to the `eos_token_id` list of the model's

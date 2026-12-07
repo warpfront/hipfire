@@ -141,6 +141,37 @@ pub fn stage_continuous_batch(
                         }
                     });
                 }
+                // Inkling-2 lanes run AR rows only: a load with a speculator
+                // keeps its legacy loop (HIPF-544 B1), so it stages none.
+                if m.inkling2().is_some() {
+                    let staged = match m.speculator.as_ref() {
+                        Some(spec) => Err(format!("a speculator ({}) is attached", spec.name())),
+                        None => m.inkling2_mut().expect("checked above").stage_engine_lanes(
+                            gpu,
+                            requested,
+                            req.sampled,
+                        ),
+                    };
+                    return Ok(match staged {
+                        Ok(()) => {
+                            eprintln!("[daemon] inkling2 engine lanes staged: lanes={requested}");
+                            BatchStaging {
+                                capable: true,
+                                slots: requested,
+                                lane_capacity: max_seq,
+                                vmm: true,
+                                row_budget: req.row_budget,
+                                ..BatchStaging::default()
+                            }
+                        }
+                        Err(error) => {
+                            eprintln!(
+                                "[daemon] inkling2 engine lanes refused: {error} — fallback to sequential"
+                            );
+                            BatchStaging::default()
+                        }
+                    });
+                }
             }
             match crate::continuous_batch_route(m.arch_id) {
                 // Qwen35's VMM route stays single-device only.
