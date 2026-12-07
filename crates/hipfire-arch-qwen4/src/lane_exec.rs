@@ -2003,6 +2003,7 @@ fn commit_with_proto(
 /// shorter than the singletons' mean wait, `s * (k + 1) / 2`. gfx1151 (HIPF-675 `fn_prefill_g0`
 /// bench, joint wave over the mean serial wait): k=2 at 45/128/256 rows 0.95/0.96/0.97, k=4 at
 /// 45/178/256 rows 0.82/0.84/0.88; at 384..1100 rows 1.00..1.25 (Loki HIPF-957 S1: 3x1.1k).
+// selector-receipt: receipts/selectors/qwen4_joint_prompt_max_rows.json
 pub(crate) const JOINT_PROMPT_MAX_ROWS: usize = 256;
 
 /// The stage share of a joint lane prompt ([`prefill_joint`]): every row-local stage once over
