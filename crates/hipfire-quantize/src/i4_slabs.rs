@@ -174,6 +174,23 @@ impl SlabGeometry {
         down: DOWN_SHAPE,
     };
 
+    /// Qwen4-35B-A3B: 40 layers × 256 experts, `[1024,2048]` / `[2048,512]`.
+    pub const QWEN4_35B: Self = Self {
+        layers: 40,
+        experts: 256,
+        gate_up: [1024, 2048],
+        down: [2048, 512],
+    };
+
+    /// The `qwen4.expert_slabs` declaration this geometry is written under.
+    /// Test-sized geometries (which no product container uses) keep the
+    /// historical version-1 declaration; the product entry points select
+    /// between [`Self::FN`] and [`Self::QWEN4_35B`] only.
+    pub fn declaration(&self) -> hipfire_arch_qwen4::expert_slabs::SlabGeometry {
+        use hipfire_arch_qwen4::expert_slabs::SlabGeometry as Declared;
+        Declared::from_counts(self.layers as u32, self.experts as u32).unwrap_or(Declared::fn_v1())
+    }
+
     pub fn proj_shape(&self, proj: ExpertProj) -> [u32; 2] {
         match proj {
             ExpertProj::GateUp => self.gate_up,
@@ -1855,9 +1872,10 @@ fn write_inner(
     }
     {
         let obj = metadata.as_object_mut().expect("checked above");
+        let declaration = cfg.geometry.declaration();
         obj.insert(
             EXPERT_SLABS_METADATA_KEY.into(),
-            ExpertSlabsV1::fn_v1().to_json_value(),
+            ExpertSlabsV1::for_geometry(declaration).to_json_value(),
         );
         obj.insert(PROVENANCE_METADATA_KEY.into(), provenance);
         if let Some(keep) = keep {
@@ -2168,9 +2186,12 @@ fn verify_output(
     if got.len() != orig.len() + 2 + usize::from(keep.is_some()) {
         return Err(vf("output metadata has unexpected extra keys".into()));
     }
-    if got.get(EXPERT_SLABS_METADATA_KEY) != Some(&ExpertSlabsV1::fn_v1().to_json_value()) {
+    let expected_declaration = cfg.geometry.declaration();
+    if got.get(EXPERT_SLABS_METADATA_KEY)
+        != Some(&ExpertSlabsV1::for_geometry(expected_declaration).to_json_value())
+    {
         return Err(vf(format!(
-            "`{EXPERT_SLABS_METADATA_KEY}` is not the v1 value"
+            "`{EXPERT_SLABS_METADATA_KEY}` is not the declared geometry's value"
         )));
     }
     if !got.contains_key(PROVENANCE_METADATA_KEY) {
@@ -3998,5 +4019,15 @@ mod tests {
                 "L{layer} below-2^-14 scales"
             );
         }
+    }
+
+    /// The two product geometries declare their own container versions.
+    #[test]
+    fn the_two_product_geometries_declare_their_own_versions() {
+        use hipfire_arch_qwen4::expert_slabs::SlabGeometry as Declared;
+        assert_eq!(SlabGeometry::FN.declaration(), Declared::fn_v1());
+        assert_eq!(SlabGeometry::QWEN4_35B.declaration(), Declared::qwen4_35b());
+        assert_eq!(SlabGeometry::FN.declaration().version(), 1);
+        assert_eq!(SlabGeometry::QWEN4_35B.declaration().version(), 2);
     }
 }

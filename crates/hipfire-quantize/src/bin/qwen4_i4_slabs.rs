@@ -45,6 +45,12 @@ use hipfire_quantize::i4_slabs::{
 };
 
 #[derive(Clone, Copy, Debug, ValueEnum)]
+enum Geometry {
+    FlashNext,
+    Qwen4_35b,
+}
+
+#[derive(Clone, Copy, Debug, ValueEnum)]
 enum Uniform {
     W3,
     W2,
@@ -112,6 +118,9 @@ struct Args {
     /// JSON receipt path (must not exist).
     #[arg(long)]
     receipt: PathBuf,
+    /// Expert geometry of the source model (default: Flash-Next).
+    #[arg(long, value_enum, default_value_t = Geometry::FlashNext)]
+    geometry: Geometry,
     /// Packing worker threads.
     #[arg(long, default_value_t = 8)]
     threads: usize,
@@ -125,8 +134,9 @@ fn provider(
     manifests: Option<PathBuf>,
     packs: Option<PathBuf>,
     format: ExpertFormat,
+    geometry: SlabGeometry,
 ) -> Option<NpzDirProvider> {
-    let mut p = NpzDirProvider::new(records?, format, I4RecordShapes::FN);
+    let mut p = NpzDirProvider::new(records?, format, geometry.record_shapes());
     if let Some(m) = manifests {
         p = p.with_manifests(m);
     }
@@ -145,7 +155,10 @@ fn run(args: Args) -> Result<(), String> {
             ));
         }
     }
-    let geometry = SlabGeometry::FN;
+    let geometry = match args.geometry {
+        Geometry::FlashNext => SlabGeometry::FN,
+        Geometry::Qwen4_35b => SlabGeometry::QWEN4_35B,
+    };
     let keep_json = args
         .expert_keep
         .as_ref()
@@ -162,7 +175,10 @@ fn run(args: Args) -> Result<(), String> {
         .as_ref()
         .is_some_and(|k| k.n_experts() != geometry.experts || k.n_layers() != geometry.layers)
     {
-        return Err("keep geometry must be 48 layers x 512 original ids".into());
+        return Err(format!(
+            "keep geometry must be {} layers x {} original ids",
+            geometry.layers, geometry.experts
+        ));
     }
     if keep.as_ref().is_some_and(|k| {
         (0..k.n_layers()).any(|l| k.kept(l).len() < 10)
@@ -234,12 +250,14 @@ fn run(args: Args) -> Result<(), String> {
         args.manifests_w3.clone(),
         args.cross_check_packs_w3.clone(),
         ExpertFormat::Mq3I4,
+        geometry,
     );
     let w2 = provider(
         args.records_w2.clone(),
         args.manifests_w2.clone(),
         args.cross_check_packs_w2.clone(),
         ExpertFormat::Mq2I4,
+        geometry,
     );
     let e8p = match (
         &args.records_e8p,
