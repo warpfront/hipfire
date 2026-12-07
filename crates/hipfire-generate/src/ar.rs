@@ -3438,6 +3438,7 @@ pub fn generate(
                 stop,
                 min_tokens,
                 enable_thinking,
+                request_seed,
             );
             return;
         }

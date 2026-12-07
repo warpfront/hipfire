@@ -269,6 +269,19 @@ still hold it after its bench returned.
 - `target`: the arm an engine arm must match at k>1 (Qwen4: legacy fn-lanes;
   Gemma4, which has no batched route: legacy-noslots). Omitted, no
   throughput/TTFT gate.
+  A route with no lanes (Raon, HIPF-523) serializes its k>1 requests on both
+  loops, so the aggregate out tok/s of one sample varies by more than the 2 %
+  tolerance. For such a route, run the k>1 cells in both arm orders (AB and
+  BA). Judge them on the engine/legacy ratio of each request's daemon
+  `prefill_ms` and `decode_ms`, paired by request id. Record load,
+  cargo/rustc processes and sclk at 1 Hz. Use only the rounds in which
+  **both** arms ran with at most 2 cargo/rustc processes and no sclk dip
+  below 2300 MHz (ticks below 700 MHz are idle), and keep at least one such
+  round per arm order. The route passes when, per workload, the median paired
+  ratio of `prefill_ms` and of `decode_ms` is within ±2 %. The harness does
+  not compute this gate: it still reports `target` and exits 1 on a `target`
+  failure, so judge the route by hand and treat that aggregate result as
+  report-only.
 - Each configured arm must contain every workload/k cell. Each cell needs at
   least one measured sample. Every group must include its full planned
   population of conversations and turns, including the default prompt count.
