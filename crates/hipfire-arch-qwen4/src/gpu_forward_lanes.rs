@@ -106,7 +106,7 @@
 //! scope emits exactly the operations it always did.
 
 use crate::bundle::Qwen4Bundle;
-use crate::config::LayerType;
+use crate::config::{LayerType, Qwen4Profile};
 use crate::gpu_forward::ep_wave::{
     ep_wave_expected_moe_calls, ep_wave_joint_for_lanes, ep_wave_layer_moe, ep_wave_partial_mask,
     ep_wave_policy_for, ep_wave_refusal, ep_wave_route, ep_wave_scope_rows, ep_wave_tile_exchange,
@@ -444,6 +444,51 @@ pub enum LaneTopology {
     Single,
     Pp,
     Ep,
+}
+
+/// Profile admission shared by [`crate::lane::Qwen4LaneStore::new`] and
+/// [`forward_lanes_scoped`].
+///
+/// - Flash-Next profiles run every lane route (AR, native MTP, external verify,
+///   single-card, PP and EP).
+/// - Qwen4-35B-A3B runs single-card AR lanes only: native MTP lanes,
+///   external-verify lanes, and PP / EP topologies are refused with a stated
+///   reason until evidenced.
+/// - Synthetic profiles never run lanes.
+pub(crate) fn admit_lane_profile(
+    profile: &Qwen4Profile,
+    topology: LaneTopology,
+    spec: bool,
+    external_verify: bool,
+) -> Result<(), String> {
+    if profile.is_flash_next() {
+        return Ok(());
+    }
+    if profile.is_moe_35b() {
+        if topology != LaneTopology::Single {
+            return Err(format!(
+                "{} lanes run only the single-card topology, not {topology:?}",
+                profile.id()
+            ));
+        }
+        if spec {
+            return Err(format!(
+                "{} lanes run the AR route only (native MTP lanes are not admitted)",
+                profile.id()
+            ));
+        }
+        if external_verify {
+            return Err(format!(
+                "{} lanes run the AR route only (external-verify lanes are not admitted)",
+                profile.id()
+            ));
+        }
+        return Ok(());
+    }
+    Err(format!(
+        "lanes run only the Flash-Next and Qwen4-35B-A3B profiles, not {}",
+        profile.id()
+    ))
 }
 
 /// How the step's routed experts are bound.
@@ -3021,14 +3066,21 @@ fn forward_lanes_scoped(
         }
         _ => {}
     }
-    // Lanes are the Flash-Next route: the stage policy, row sharing and
-    // decode copies are evidenced for its recipe only.
-    if !bundle.config.profile.is_flash_next() {
-        return Err(invalid(format!(
-            "lane steps run only the Flash-Next profile, not {}",
-            bundle.config.profile.id()
-        )));
-    }
+    // Lanes run the Flash-Next profiles on every route and Qwen4-35B-A3B on
+    // single-card AR lanes only: the stage policy, row sharing and decode
+    // copies are evidenced for those recipes only.
+    let topology = if ep_lane_step {
+        LaneTopology::Ep
+    } else {
+        crate::lane::lane_topology(bundle)
+    };
+    let spec_step = out.wide_hidden().is_some()
+        || lanes
+            .iter()
+            .any(|lane| matches!(lane.kind, LaneRowKind::Verify { .. }));
+    let external_verify = matches!(out, StepOutputs::Ar(ar) if ar.layer_capture.is_some());
+    admit_lane_profile(&bundle.config.profile, topology, spec_step, external_verify)
+        .map_err(|error| invalid(format!("lane step: {error}")))?;
     // An automatic-default D2 split executes only on a non-prefill lane step.
     fwd.ensure_cpu_splice_eager(gpu, !out.prefill())?;
     let cpu_splice = fwd.has_cpu_deferred_experts();
@@ -3567,7 +3619,8 @@ fn forward_lanes_scoped(
     }
     // PLE rows (input band only): one fetch of every lane's ids (each hashed
     // from its own history), started now so it overlaps the program build.
-    // The lane route is Flash-Next-only, which always carries PLE.
+    // Every admitted lane profile carries PLE (Flash-Next sidecar or table
+    // rows, Qwen4-35B-A3B embedded shard rows).
     let mut ple = if band_scope.input {
         let ple_owner = bundle
             .ple
@@ -4546,7 +4599,7 @@ fn forward_lanes_scoped(
                             // prefill wave seals at its routed rows so a 1-row
                             // lane takes the prefill MoE under the profile.
                             let Qwen4FfnBinding::Moe(moe) = descs[layer - band_first].ffn else {
-                                return Err(invalid("lane steps run only the Flash-Next MoE FFN"));
+                                return Err(invalid("lane steps run only a MoE FFN"));
                             };
                             // The D2 executor is bound only on a non-prefill
                             // step over a whole narrow window (see
@@ -8687,5 +8740,134 @@ mod tests {
                 "{groups:?}: {d:?}"
             );
         }
+    }
+
+    /// HIPF-924: Flash-Next profiles run every lane route; Qwen4-35B-A3B runs
+    /// single-card AR lanes only and refuses MTP, external-verify, PP and EP
+    /// with a stated reason; synthetic profiles never run lanes.
+    #[test]
+    fn lane_profile_admission_guards_35b_to_single_card_ar() {
+        use crate::config::{Qwen4EquationSource, Qwen4SyntheticProfile};
+        let flash_profiles = [
+            Qwen4Profile::FlashNext,
+            Qwen4Profile::FlashNextArOnly,
+            Qwen4Profile::FlashNextStockMtp,
+        ];
+        let topologies = [LaneTopology::Single, LaneTopology::Pp, LaneTopology::Ep];
+        for profile in &flash_profiles {
+            for &topology in &topologies {
+                for spec in [false, true] {
+                    for ext in [false, true] {
+                        assert_eq!(
+                            admit_lane_profile(profile, topology, spec, ext),
+                            Ok(()),
+                            "{profile:?} {topology:?} spec={spec} ext={ext}"
+                        );
+                    }
+                }
+            }
+        }
+        let moe = Qwen4Profile::Moe35bA3b;
+        assert_eq!(
+            admit_lane_profile(&moe, LaneTopology::Single, false, false),
+            Ok(())
+        );
+        for topology in [LaneTopology::Pp, LaneTopology::Ep] {
+            let err = admit_lane_profile(&moe, topology, false, false)
+                .expect_err("35B non-single topology refused");
+            assert!(
+                err.contains(moe.id()) && err.contains("single-card"),
+                "{err}"
+            );
+        }
+        let err = admit_lane_profile(&moe, LaneTopology::Single, true, false)
+            .expect_err("35B native MTP lanes refused");
+        assert!(err.contains(moe.id()) && err.contains("MTP"), "{err}");
+        let err = admit_lane_profile(&moe, LaneTopology::Single, false, true)
+            .expect_err("35B external-verify lanes refused");
+        assert!(
+            err.contains(moe.id()) && err.contains("external-verify"),
+            "{err}"
+        );
+        let synthetic = Qwen4Profile::Synthetic(Qwen4SyntheticProfile {
+            id: "dev".into(),
+            equation_source: Qwen4EquationSource::PinnedUpstream,
+        });
+        for &topology in &topologies {
+            for spec in [false, true] {
+                for ext in [false, true] {
+                    let err = admit_lane_profile(&synthetic, topology, spec, ext)
+                        .expect_err("synthetic profile refused");
+                    assert!(err.contains(synthetic.id()), "{err}");
+                }
+            }
+        }
+    }
+
+    /// HIPF-924: Qwen4-35B-A3B bound stage routes on gfx1151 Single resolve to
+    /// [`LaneStagePolicy::production`] (all 13 non-stateful stages shared,
+    /// including `Moe` and BF16 `PleProject`). On gfx1201 Single, `HcRead`
+    /// (`Q8G256`), `Moe` and `PleProject` stay per lane. On an arch without
+    /// proofs (`gfx1100`), every stage stays per lane.
+    #[test]
+    fn stage_policy_for_35b_bound_routes_matches_arch_proofs() {
+        let mut routes_1151: LaneStageRoutes = std::array::from_fn(|_| Vec::new());
+        routes_1151[StageName::Embed.index()] = vec![StageRoute::Embed(DType::Q8_0)];
+        routes_1151[StageName::PleRows.index()] = vec![StageRoute::PleRows(DType::BF16)];
+        routes_1151[StageName::PleProject.index()] = vec![StageRoute::PleProject([DType::BF16; 2])];
+        routes_1151[StageName::HcRead.index()] = vec![StageRoute::HyperRead([
+            DType::BF16,
+            DType::Q8_0,
+            DType::Q8_0,
+        ])];
+        routes_1151[StageName::HcWrite.index()] = vec![StageRoute::HyperWrite(DType::BF16)];
+        routes_1151[StageName::GdnInProj.index()] = vec![StageRoute::GdnIn([DType::MQ6G256V2; 4])];
+        routes_1151[StageName::GdnOutProj.index()] = vec![StageRoute::Projection(DType::MQ6G256V2)];
+        routes_1151[StageName::QsaInProj.index()] = vec![StageRoute::QsaIn([DType::MQ6G256V2; 4])];
+        routes_1151[StageName::QsaOutProj.index()] = vec![StageRoute::Projection(DType::MQ6G256V2)];
+        routes_1151[StageName::Moe.index()] = vec![StageRoute::Moe {
+            experts: LaneExpertRoute::ResidentPacked,
+            dense: [
+                DType::BF16,
+                DType::Q8_0,
+                DType::Q8_0,
+                DType::Q8_0,
+                DType::BF16,
+            ],
+            decode_admitted: true,
+        }];
+        routes_1151[StageName::FinalHyper.index()] = vec![StageRoute::HyperRead([DType::BF16; 3])];
+        routes_1151[StageName::Head.index()] = vec![StageRoute::Projection(DType::MQ6G256V2)];
+        routes_1151[StageName::Argmax.index()] = vec![StageRoute::Argmax(DType::F32)];
+
+        let res_1151 =
+            LaneStagePolicy::for_bound_routes("gfx1151", LaneTopology::Single, &routes_1151);
+        assert_eq!(res_1151.policy, LaneStagePolicy::production());
+        assert_eq!(
+            res_1151.receipts,
+            vec![GFX1151_LANE_RECEIPT, GFX1151_PLE_PROJECT_RECEIPT]
+        );
+
+        let mut routes_1201 = routes_1151.clone();
+        routes_1201[StageName::HcRead.index()] = vec![StageRoute::HyperRead([
+            DType::BF16,
+            DType::Q8G256,
+            DType::Q8G256,
+        ])];
+        routes_1201[StageName::Moe.index()] = vec![StageRoute::Moe {
+            experts: LaneExpertRoute::ResidentPacked,
+            dense: [DType::BF16; 5],
+            decode_admitted: true,
+        }];
+        let res_1201 =
+            LaneStagePolicy::for_bound_routes("gfx1201", LaneTopology::Single, &routes_1201);
+        assert_eq!(
+            res_1201.policy,
+            production_without(&[StageName::HcRead, StageName::Moe, StageName::PleProject])
+        );
+
+        let res_1100 =
+            LaneStagePolicy::for_bound_routes("gfx1100", LaneTopology::Single, &routes_1151);
+        assert_eq!(res_1100.policy, LaneStagePolicy::all_per_lane());
     }
 }

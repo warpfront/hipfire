@@ -97,7 +97,7 @@ pub const MAX_LANES: usize = 64;
 /// Topology of THIS rank's bundle. Expert parallelism is read from the
 /// rank's own weights (peers hold no root `bundle.ep`); a band that is not the
 /// whole model, or that carries pipeline metadata, is pipeline parallel.
-fn lane_topology(bundle: &Qwen4Bundle) -> LaneTopology {
+pub(crate) fn lane_topology(bundle: &Qwen4Bundle) -> LaneTopology {
     if bundle.weights.ep_placement().is_some() {
         LaneTopology::Ep
     } else if *bundle.weights.band_scope() != Qwen4BandScope::single(&bundle.config)
@@ -2455,12 +2455,13 @@ impl Qwen4LaneStore {
         copy: Option<LaneCopyConfig>,
         external_rows: usize,
     ) -> Result<Self, String> {
-        if !bundle.config.profile.is_flash_next() {
-            return Err(format!(
-                "lane store: lanes run only the Flash-Next profile, not {}",
-                bundle.config.profile.id()
-            ));
-        }
+        crate::gpu_forward_lanes::admit_lane_profile(
+            &bundle.config.profile,
+            lane_topology(bundle),
+            spec.is_some() || copy.is_some(),
+            external_rows > 0,
+        )
+        .map_err(|error| format!("lane store: {error}"))?;
         if max_lanes == 0 || max_lanes > MAX_LANES {
             return Err(format!(
                 "lane store: max_lanes {max_lanes} outside 1..={MAX_LANES}"
