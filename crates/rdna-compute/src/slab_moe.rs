@@ -185,9 +185,15 @@ pub enum SlabK1Module {
 }
 
 /// The module the default dispatch picks: Cn on gfx1151 when `2 <= lanes <= 8` and the switch is
-/// on, K1 in every other case.
-pub const fn slab_k1_default_module(gfx1151: bool, lanes: usize, cn_enabled: bool) -> SlabK1Module {
-    if gfx1151 && cn_enabled && lanes >= 2 && lanes <= SLAB_NARROW_MAX_LANES {
+/// on, K1 in every other case. Cn bakes the fixed slot width, so a non-fixed
+/// [`SlabDecodeDims`] never selects it (its lanes ride the generic K1).
+pub const fn slab_k1_default_module(
+    gfx1151: bool,
+    lanes: usize,
+    cn_enabled: bool,
+    dims: SlabDecodeDims,
+) -> SlabK1Module {
+    if gfx1151 && cn_enabled && dims.is_fixed() && lanes >= 2 && lanes <= SLAB_NARROW_MAX_LANES {
         SlabK1Module::Cn
     } else {
         SlabK1Module::K1
@@ -215,6 +221,7 @@ pub fn slab_k1_pick(
     down: bool,
     m: usize,
     slots: usize,
+    top_k: usize,
 ) -> SlabK1Pick {
     match module {
         SlabK1Module::K1 => SlabK1Pick {
@@ -232,7 +239,7 @@ pub fn slab_k1_pick(
             block: [MQ_I4_MOE_GEMV_CN_BLOCK, 1, 1],
         },
         SlabK1Module::RowTiles => {
-            slab_rowtile_pick(k1, down, m, slots / SLAB_TOP_K).expect("validated rowtile launch")
+            slab_rowtile_pick(k1, down, m, slots / top_k.max(1)).expect("validated rowtile launch")
         }
     }
 }
@@ -248,23 +255,24 @@ pub struct SlabC1Launch {
     pub y_slot_stride: u32,
 }
 
-/// The K1-C1 launch of the gate/up (`down == false`) or down projection: grid
-/// `[M / 8, 10, 1]`, block `[256, 1, 1]`.
-pub const fn slab_c1_launch(down: bool) -> SlabC1Launch {
+/// The K1-C1 launch of the gate/up (`down == false`) or down projection at
+/// `dims`: grid `[M / 8, top_k, 1]`, block `[256, 1, 1]`. The C1 image bakes
+/// the fixed slot width; entry refuses any non-fixed `dims`.
+pub const fn slab_c1_launch(down: bool, dims: SlabDecodeDims) -> SlabC1Launch {
     let (m, k, x_row_div, y_slot_stride) = if down {
-        (SLAB_DOWN_M, SLAB_DOWN_K, 1, SLAB_DOWN_M)
+        (dims.down_m, dims.down_k, 1, dims.down_m)
     } else {
         (
-            SLAB_GATE_UP_M,
-            SLAB_GATE_UP_K,
-            SLAB_TOP_K,
-            SLAB_GATE_UP_M / 2,
+            dims.gate_up_m,
+            dims.gate_up_k,
+            dims.top_k,
+            dims.gate_up_m / 2,
         )
     };
     SlabC1Launch {
         grid: [
             (m / MQ_I4_MOE_GEMV_C1_ROWS_PER_WG) as u32,
-            SLAB_TOP_K as u32,
+            dims.top_k as u32,
             1,
         ],
         block: [MQ_I4_MOE_GEMV_C1_BLOCK, 1, 1],
@@ -453,8 +461,9 @@ static SLAB_COLD_GFX1100_E8P: SlabCold = SlabCold {
     },
 };
 
-/// gfx1100 cold W3 K1 (`mq_i4_moe_gemv_mq3only_pm_gfx1100`): inventory only, never served while
-/// the central table has no gfx1100 W3 K2.
+/// gfx1100 cold W3 K1 (`mq_i4_moe_gemv_mq3only_pm_gfx1100`): the decode half of the
+/// admitted MQ3 tier (the prefill half is the W3 K2 [`crate::gemm::slab_k2_metadata`]
+/// entry the central table serves).
 static SLAB_COLD_GFX1100_W3: SlabCold = SlabCold {
     cold_codec: 1,
     k1: SlabK1 {
@@ -499,7 +508,8 @@ pub fn slab_arch_kernels(arch: &str) -> Option<&'static SlabArchKernels> {
 /// K1 (decode) admission of slab codec byte `codec` on `arch`:
 /// [`crate::expert_capabilities::slab_decodes_codec`], the central table's
 /// [`crate::expert_capabilities::Route::DecodeGemv`] cell. Weaker than `slab_serves_codec` (K1 AND
-/// K2): gfx1100 W3 has a K1 and no K2, so it decodes but never prefills or stages.
+/// K2): a codec with a K1 but no K2 would decode but never prefill or stage; every codec the
+/// central table admits has both.
 fn slab_decode_admitted(arch: &str, codec: u8) -> bool {
     crate::expert_capabilities::slab_decodes_codec(arch, codec)
 }
@@ -509,8 +519,8 @@ fn slab_decode_admitted(arch: &str, codec: u8) -> bool {
 /// ([`slab_decode_admitted`]), so metadata alone never launches or preloads a codec. `None` for MQ4
 /// (0, never cold), every codec the central table refuses on that arch, and W2 (2) everywhere. On
 /// gfx1100 E8P (3) resolves (its K1 [`SLAB_COLD_GFX1100_E8P`]; the matching K2 is `slab_k2_entry`)
-/// and W3 (1) resolves too ([`SLAB_COLD_GFX1100_W3`], decode only: there is no gfx1100 W3 K2, so
-/// `slab_k2_entry` stays `None` for it). On gfx1151 W3 (1) resolves ([`SLAB_COLD_GFX1151_W3`]);
+/// and W3 (1) resolves too ([`SLAB_COLD_GFX1100_W3`], whose matching K2 prefill entry is
+/// [`crate::gemm::slab_k2_metadata`] ("gfx1100", 1)). On gfx1151 W3 (1) resolves ([`SLAB_COLD_GFX1151_W3`]);
 /// E8P (3) resolves ([`SLAB_COLD_GFX1151_E8P`]) only when the central table admits it.
 pub fn slab_cold_kernels(arch: &str, cold_codec: u8) -> Option<&'static SlabCold> {
     if cold_codec == 0 || !slab_decode_admitted(arch, cold_codec) {
@@ -520,7 +530,8 @@ pub fn slab_cold_kernels(arch: &str, cold_codec: u8) -> Option<&'static SlabCold
 }
 
 /// The cold K1 entries that exist per (`arch`, cold codec): gfx1201 W3 (1) and E8P (3), gfx1100
-/// W3 (1, the `mq_i4_moe_gemv_mq3only_pm_gfx1100` K1 only, no K2) and E8P (3, the qualified
+/// W3 (1, the `mq_i4_moe_gemv_mq3only_pm_gfx1100` K1; its K2 is the sealed-slab entry
+/// [`crate::gemm::slab_k2_metadata`] ("gfx1100", 1)) and E8P (3, the qualified
 /// `e8p_i4_moe_gemv_pm_gfx1100` image), gfx1151 W3 (1) and E8P (3, the
 /// `e8p_i4_moe_gemv_pm_gfx1151` image). This is inventory, NOT
 /// permission: serving selection goes through [`slab_cold_kernels`] (admission-gated).
@@ -705,14 +716,20 @@ fn slab_verify_rowtile_pin(module: &str) -> HipResult<()> {
     }
 }
 
-fn slab_plan_geometry(lanes: usize, tiled: bool) -> Option<([u32; 3], [u32; 3], i32)> {
+fn slab_plan_geometry(
+    lanes: usize,
+    tiled: bool,
+    top_k: usize,
+) -> Option<([u32; 3], [u32; 3], i32)> {
     if lanes == 0 || lanes > SLAB_MAX_LANES || (!tiled && lanes > SLAB_NARROW_MAX_LANES) {
         return None;
     }
+    let slots = top_k.checked_mul(lanes)?;
+    let slots_i32 = i32::try_from(slots).ok()?;
     Some(if tiled {
         ([lanes.div_ceil(8) as u32, 1, 1], [128, 1, 1], lanes as i32)
     } else {
-        ([1, 1, 1], [512, 1, 1], (SLAB_TOP_K * lanes) as i32)
+        ([1, 1, 1], [512, 1, 1], slots_i32)
     })
 }
 
@@ -750,6 +767,77 @@ pub const SLAB_GATE_UP_K: usize = 2560;
 /// Down output rows and reduction width.
 pub const SLAB_DOWN_M: usize = 2560;
 pub const SLAB_DOWN_K: usize = 640;
+
+/// Live decode geometry of one K1 launch: the fixed Flash-Next tuple
+/// ([`SlabDecodeDims::fixed`], exactly the [`SLAB_TOP_K`] / [`SLAB_EXPERTS`] /
+/// [`SLAB_GATE_UP_M`] / [`SLAB_GATE_UP_K`] / [`SLAB_DOWN_M`] / [`SLAB_DOWN_K`]
+/// extents) or the Qwen4-35B-A3B tuple (256 experts, top-8, hidden 2048,
+/// intermediate 512). The narrow K1 symbols and the lane-union planner take
+/// every extent as a kernarg (their contracts pin grid `["M","U","1"]`), so
+/// they serve any dims; the fixed-eight-row `_t8`, C1 and Cn images bake the
+/// fixed `U` and stay fixed-geometry-only (refused below for any other dims).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SlabDecodeDims {
+    /// Experts per layer (the pointer-table and codec-table extent).
+    pub experts: usize,
+    /// Routed experts per lane (the union slot width).
+    pub top_k: usize,
+    /// Gate/up output rows (gate half + up half) and reduction width.
+    pub gate_up_m: usize,
+    pub gate_up_k: usize,
+    /// Down output rows and reduction width.
+    pub down_m: usize,
+    pub down_k: usize,
+}
+
+impl SlabDecodeDims {
+    /// Flash-Next decode geometry: exactly the incumbent K1 extents.
+    pub const fn fixed() -> Self {
+        Self {
+            experts: SLAB_EXPERTS,
+            top_k: SLAB_TOP_K,
+            gate_up_m: SLAB_GATE_UP_M,
+            gate_up_k: SLAB_GATE_UP_K,
+            down_m: SLAB_DOWN_M,
+            down_k: SLAB_DOWN_K,
+        }
+    }
+
+    /// Routed-expert geometry: gate/up rows are the gate half plus the up
+    /// half, down inverts hidden and intermediate. Flash-Next
+    /// (512, 10, 2560, 640) reproduces [`Self::fixed`]; A3B
+    /// (256, 8, 2048, 512) is the second served tuple.
+    pub const fn from_routed(
+        experts: usize,
+        top_k: usize,
+        hidden: usize,
+        intermediate: usize,
+    ) -> Self {
+        Self {
+            experts,
+            top_k,
+            gate_up_m: 2 * intermediate,
+            gate_up_k: hidden,
+            down_m: hidden,
+            down_k: intermediate,
+        }
+    }
+
+    /// Whether this is the fixed geometry the rowtile/C1/Cn images serve.
+    pub const fn is_fixed(&self) -> bool {
+        self.experts == SLAB_EXPERTS
+            && self.top_k == SLAB_TOP_K
+            && self.gate_up_m == SLAB_GATE_UP_M
+            && self.gate_up_k == SLAB_GATE_UP_K
+            && self.down_m == SLAB_DOWN_M
+            && self.down_k == SLAB_DOWN_K
+    }
+
+    /// Union slots of a `lanes`-lane window. `None` on overflow.
+    pub const fn slots(&self, lanes: usize) -> Option<usize> {
+        self.top_k.checked_mul(lanes)
+    }
+}
 
 /// Bucket of codec byte `0` (MQ4) and `1` (W3) in the gfx1201 K1 order: W3 first.
 pub const fn slab_bucket_of_codec(codec: u8) -> usize {
@@ -1040,16 +1128,17 @@ impl Gpu {
         })
     }
 
-    /// Plan the lane union of `lanes` decode lanes from `topk` (`[lanes * 10]`
-    /// i32 routed ids, slot = lane * 10 + rank) into the slab union scratch.
+    /// Plan the lane union of `lanes` decode lanes from `topk` (`[lanes * top_k]`
+    /// i32 routed ids, slot = lane * top_k + rank) into the slab union scratch.
     /// Stream-ordered; no readback.
     pub fn qwen4_slab_union_plan(
         &mut self,
         topk: &GpuTensor,
         buckets: SlabBuckets<'_>,
         lanes: usize,
+        dims: SlabDecodeDims,
     ) -> HipResult<()> {
-        self.slab_union_plan_with(topk, buckets, lanes, lanes > SLAB_NARROW_MAX_LANES)
+        self.slab_union_plan_with(topk, buckets, lanes, dims, lanes > SLAB_NARROW_MAX_LANES)
     }
 
     /// Direct byte-oracle planner for the tiled layout at every R=1..64.
@@ -1059,8 +1148,9 @@ impl Gpu {
         topk: &GpuTensor,
         buckets: SlabBuckets<'_>,
         lanes: usize,
+        dims: SlabDecodeDims,
     ) -> HipResult<()> {
-        self.slab_union_plan_with(topk, buckets, lanes, true)
+        self.slab_union_plan_with(topk, buckets, lanes, dims, true)
     }
 
     fn slab_union_plan_with(
@@ -1068,20 +1158,23 @@ impl Gpu {
         topk: &GpuTensor,
         buckets: SlabBuckets<'_>,
         lanes: usize,
+        dims: SlabDecodeDims,
         tiled: bool,
     ) -> HipResult<()> {
         let arch = self.slab_kernels("qwen4_slab_union_plan")?;
-        let (grid, block, sv) = slab_plan_geometry(lanes, tiled).ok_or_else(|| {
+        let (grid, block, sv) = slab_plan_geometry(lanes, tiled, dims.top_k).ok_or_else(|| {
             hip_bridge::HipError::new(
                 0,
                 "qwen4_slab_union_plan: invalid row count or planner geometry",
             )
         })?;
-        let slots = SLAB_TOP_K * lanes;
+        let slots = dims.slots(lanes).ok_or_else(|| {
+            hip_bridge::HipError::new(0, "qwen4_slab_union_plan: slot extent overflows")
+        })?;
         if topk.buf.size() < slots * 4 {
             return Err(hip_bridge::HipError::new(
                 0,
-                "qwen4_slab_union_plan: topk holds fewer than 10 * lanes ids",
+                "qwen4_slab_union_plan: topk holds fewer than top_k * lanes ids",
             ));
         }
         let (codec_ptr, uniform) = match buckets {
@@ -1092,13 +1185,13 @@ impl Gpu {
                 return Err(hip_bridge::HipError::new(
                     0,
                     "qwen4_slab_union_plan: bucket must be 0 or 1",
-                ))
+                ));
             }
             SlabBuckets::Table(table) => {
-                if table.buf.size() < SLAB_EXPERTS {
+                if table.buf.size() < dims.experts {
                     return Err(hip_bridge::HipError::new(
                         0,
-                        "qwen4_slab_union_plan: codec table holds fewer than 512 bytes",
+                        "qwen4_slab_union_plan: codec table holds fewer than n_experts bytes",
                     ));
                 }
                 (table.buf.as_ptr(), -1)
@@ -1113,7 +1206,7 @@ impl Gpu {
             self.ensure_embedded_kernel(module, image, module)?;
             module
         } else {
-            // slab_plan_geometry limits this to <=80 slots, never >320.
+            // slab_plan_geometry limits this to the narrow slot cap, never >320.
             self.ensure_kernel(arch.plan_module, (arch.plan_src)(), PLAN_SYMBOL)?;
             PLAN_SYMBOL
         };
@@ -1126,7 +1219,9 @@ impl Gpu {
         }
         let out = self.slab_union_base()?;
         let tp = topk.buf.as_ptr();
-        let nexp = SLAB_EXPERTS as i32;
+        let nexp = i32::try_from(dims.experts).map_err(|_| {
+            hip_bridge::HipError::new(0, "qwen4_slab_union_plan: n_experts exceeds i32")
+        })?;
         let mut params = [
             &tp as *const _ as *mut c_void,
             &codec_ptr as *const _ as *mut c_void,
@@ -1150,12 +1245,12 @@ impl Gpu {
     /// Launch one K1 projection over every non-empty bucket of the union
     /// [`Gpu::qwen4_slab_union_plan`] wrote for `lanes` lanes.
     ///
-    /// Gate/up (`down == false`): `xrot` `[lanes, 2560]` F32 rotated
-    /// activations, `y0`/`y1` `[lanes, 10, 640]` F32 gate/up. Down: `xrot`
-    /// `[10 * lanes, 640]` F32, `y0` `[lanes, 10, 2560]` F32 (unweighted),
-    /// `y1` `None`. `weight_ptrs` is the layer's `[512]` u64 pointer table of
-    /// the projection. Output rows of every slot are written exactly once. The 96-byte kernarg
-    /// ends `n_experts = SLAB_EXPERTS` and a zero reserved word; an expert id outside
+    /// Gate/up (`down == false`): `xrot` `[lanes, gate_up_k]` F32 rotated
+    /// activations, `y0`/`y1` `[lanes, top_k, gate_up_m / 2]` F32 gate/up.
+    /// Down: `xrot` `[top_k * lanes, down_k]` F32, `y0` `[lanes, top_k, down_m]`
+    /// F32 (unweighted), `y1` `None`. `weight_ptrs` is the layer's `[experts]`
+    /// u64 pointer table of the projection. Output rows of every slot are written exactly once. The 96-byte kernarg
+    /// ends `n_experts = dims.experts` and a zero reserved word; an expert id outside
     /// `[0, n_experts)` skips its workgroup without any load or store: a fault guard for a
     /// corrupt or non-finite-router id, not a routing rule.
     #[allow(clippy::too_many_arguments)]
@@ -1169,6 +1264,7 @@ impl Gpu {
         y1: Option<&GpuTensor>,
         lanes: usize,
         cold_codec: u8,
+        dims: SlabDecodeDims,
     ) -> HipResult<()> {
         self.mq_i4_moe_gemv_slab_with(
             down,
@@ -1179,6 +1275,7 @@ impl Gpu {
             y1,
             lanes,
             cold_codec,
+            dims,
             None,
         )
     }
@@ -1190,6 +1287,8 @@ impl Gpu {
     /// forces both modules over the same union plan to compare them bitwise.
     /// Explicit `RowTiles` bypasses the product family selector, not codec
     /// admission; use the rowtile planner even at R<=8 for that oracle arm.
+    /// The `RowTiles`, `Cn` and C1 images bake the fixed slot width and refuse
+    /// any non-fixed `dims`; the generic K1 schedule serves any `dims`.
     #[allow(clippy::too_many_arguments)]
     pub fn mq_i4_moe_gemv_slab_with(
         &mut self,
@@ -1201,6 +1300,7 @@ impl Gpu {
         y1: Option<&GpuTensor>,
         lanes: usize,
         cold_codec: u8,
+        dims: SlabDecodeDims,
         force: Option<SlabK1Module>,
     ) -> HipResult<()> {
         let arch = self.slab_kernels("mq_i4_moe_gemv_slab")?;
@@ -1211,6 +1311,7 @@ impl Gpu {
                 gfx1151,
                 lanes,
                 self.slab_k1_cn() && k1_rows8_cold_codec(cold_codec),
+                dims,
             )
         });
         if module == SlabK1Module::Cn && !gfx1151 {
@@ -1228,7 +1329,15 @@ impl Gpu {
         if module == SlabK1Module::Cn && !k1_rows8_cold_codec(cold_codec) {
             return Err(hip_bridge::HipError::new(
                 0,
-                &format!("mq_i4_moe_gemv_slab: the K1-Cn kernels serve MQ4/W3 layers only, got cold codec {cold_codec}"),
+                &format!(
+                    "mq_i4_moe_gemv_slab: the K1-Cn kernels serve MQ4/W3 layers only, got cold codec {cold_codec}"
+                ),
+            ));
+        }
+        if !dims.is_fixed() && (module == SlabK1Module::Cn || module == SlabK1Module::RowTiles) {
+            return Err(hip_bridge::HipError::new(
+                0,
+                "mq_i4_moe_gemv_slab: the Cn and fixed-eight-row images serve the fixed geometry only",
             ));
         }
         if lanes == 0 || lanes > SLAB_MAX_LANES {
@@ -1254,16 +1363,18 @@ impl Gpu {
                 "mq_i4_moe_gemv_slab: wide lanes require admitted K1 rowtiles",
             ));
         }
-        let slots = SLAB_TOP_K * lanes;
+        let slots = dims.slots(lanes).ok_or_else(|| {
+            hip_bridge::HipError::new(0, "mq_i4_moe_gemv_slab: slot extent overflows")
+        })?;
         let (m, k, x_row_div, x_src_rows, y_stride) = if down {
-            (SLAB_DOWN_M, SLAB_DOWN_K, 1usize, slots, SLAB_DOWN_M)
+            (dims.down_m, dims.down_k, 1usize, slots, dims.down_m)
         } else {
             (
-                SLAB_GATE_UP_M,
-                SLAB_GATE_UP_K,
-                SLAB_TOP_K,
+                dims.gate_up_m,
+                dims.gate_up_k,
+                dims.top_k,
                 lanes,
-                SLAB_GATE_UP_M / 2,
+                dims.gate_up_m / 2,
             )
         };
         if down == y1.is_some() {
@@ -1272,7 +1383,7 @@ impl Gpu {
                 "mq_i4_moe_gemv_slab: gate/up needs the up output, down has none",
             ));
         }
-        if weight_ptrs.buf.size() < SLAB_EXPERTS * 8
+        if weight_ptrs.buf.size() < dims.experts * 8
             || xrot.buf.size() < x_src_rows * k * 4
             || y0.buf.size() < slots * y_stride * 4
             || y1.is_some_and(|y| y.buf.size() < slots * y_stride * 4)
@@ -1288,10 +1399,10 @@ impl Gpu {
                 return Err(hip_bridge::HipError::new(
                     0,
                     "mq_i4_moe_gemv_slab: bucket must be 0 or 1",
-                ))
+                ));
             }
             SlabBuckets::Table(table) => {
-                if table.buf.size() < SLAB_EXPERTS {
+                if table.buf.size() < dims.experts {
                     return Err(hip_bridge::HipError::new(
                         0,
                         "mq_i4_moe_gemv_slab: short codec table",
@@ -1321,6 +1432,8 @@ impl Gpu {
         self.bind_thread()?;
         let union = self.slab_union_base()? as usize;
         let s = if wide {
+            // Rowtile descriptors reserve the fixed eight-row tile: only the
+            // fixed geometry reaches this arm (refused above otherwise).
             SLAB_TOP_K * SLAB_NARROW_MAX_LANES
         } else {
             slots
@@ -1348,7 +1461,7 @@ impl Gpu {
             let pick = if wide {
                 slab_rowtile_pick(k1, down, m, lanes).expect("validated rowtile launch")
             } else {
-                slab_k1_pick(k1, module, bucket, down, m, s)
+                slab_k1_pick(k1, module, bucket, down, m, s, dims.top_k)
             };
             let func = pick.symbol;
             if wide {
@@ -1365,7 +1478,9 @@ impl Gpu {
                 k as u32,
                 y_stride as u32,
             );
-            let nexp = SLAB_EXPERTS as u32;
+            let nexp = u32::try_from(dims.experts).map_err(|_| {
+                hip_bridge::HipError::new(0, "mq_i4_moe_gemv_slab: n_experts exceeds u32")
+            })?;
             // Metadata lists reserved@92 as argument 17, not implicit struct padding.
             let reserved = 0u32;
             let mut params: [*mut c_void; MQ_I4_MOE_GEMV_KERNARG_COUNT] = [
@@ -1428,12 +1543,14 @@ impl Gpu {
     /// for both codecs, straight from `topk` (no union plan, no union scratch). Bitwise the K1
     /// result of [`Gpu::mq_i4_moe_gemv_slab`] at `lanes == 1` over the plan of the same `topk`.
     ///
-    /// Operand shapes are the `lanes == 1` shapes of [`Gpu::mq_i4_moe_gemv_slab`]: `topk` holds the
-    /// layer's `[10]` i32 routed ids, gate/up `xrot` `[2560]` F32 and `y0`/`y1` `[10, 640]` F32,
-    /// down `xrot` `[10, 640]` F32, `y0` `[10, 2560]` F32 unweighted, `y1` `None`.
+    /// Operand shapes are the `lanes == 1` shapes of [`Gpu::mq_i4_moe_gemv_slab`] at `dims`:
+    /// `topk` holds the layer's `[top_k]` i32 routed ids, gate/up `xrot` `[gate_up_k]` F32 and
+    /// `y0`/`y1` `[top_k, gate_up_m / 2]` F32, down `xrot` `[top_k, down_k]` F32,
+    /// `y0` `[top_k, down_m]` F32 unweighted, `y1` `None`.
     /// [`SlabBuckets::Uniform`] names the one codec (0 = W3, 1 = MQ4: the K1 bucket index);
-    /// [`SlabBuckets::Table`] is the `[512]` u8 codec table. The layer's cold codec must be `0` or
+    /// [`SlabBuckets::Table`] is the `[experts]` u8 codec table. The layer's cold codec must be `0` or
     /// `1` ([`k1_rows8_cold_codec`]); a W3 bucket needs `1`. gfx1151 only: any other device errors.
+    /// The C1 image bakes the fixed slot width and refuses any non-fixed `dims`.
     #[allow(clippy::too_many_arguments)]
     pub fn mq_i4_moe_gemv_slab_c1(
         &mut self,
@@ -1445,6 +1562,7 @@ impl Gpu {
         y0: &GpuTensor,
         y1: Option<&GpuTensor>,
         cold_codec: u8,
+        dims: SlabDecodeDims,
     ) -> HipResult<()> {
         if self.arch != "gfx1151" {
             return Err(hip_bridge::HipError::new(
@@ -1458,11 +1576,19 @@ impl Gpu {
         if !k1_rows8_cold_codec(cold_codec) {
             return Err(hip_bridge::HipError::new(
                 0,
-                &format!("mq_i4_moe_gemv_slab_c1: K1-C1 serves MQ4/W3 layers only, got cold codec {cold_codec}"),
+                &format!(
+                    "mq_i4_moe_gemv_slab_c1: K1-C1 serves MQ4/W3 layers only, got cold codec {cold_codec}"
+                ),
             ));
         }
-        let geo = slab_c1_launch(down);
-        let slots = SLAB_TOP_K;
+        if !dims.is_fixed() {
+            return Err(hip_bridge::HipError::new(
+                0,
+                "mq_i4_moe_gemv_slab_c1: the K1-C1 kernels serve the fixed geometry only",
+            ));
+        }
+        let geo = slab_c1_launch(down, dims);
+        let slots = dims.top_k;
         if down == y1.is_some() {
             return Err(hip_bridge::HipError::new(
                 0,
@@ -1470,7 +1596,7 @@ impl Gpu {
             ));
         }
         let x_src_rows = if down { slots } else { 1 };
-        if weight_ptrs.buf.size() < SLAB_EXPERTS * 8
+        if weight_ptrs.buf.size() < dims.experts * 8
             || topk.buf.size() < slots * 4
             || xrot.buf.size() < x_src_rows * geo.k as usize * 4
             || y0.buf.size() < slots * geo.y_slot_stride as usize * 4
@@ -1487,23 +1613,30 @@ impl Gpu {
                 return Err(hip_bridge::HipError::new(
                     0,
                     "mq_i4_moe_gemv_slab_c1: the cold bucket launches but cold_codec is 0 (no cold codec)",
-                ))
+                ));
             }
-            SlabBuckets::Uniform(bucket) if bucket < 2 => (std::ptr::null_mut::<c_void>(), 1 - bucket as i32),
+            SlabBuckets::Uniform(bucket) if bucket < 2 => {
+                (std::ptr::null_mut::<c_void>(), 1 - bucket as i32)
+            }
             SlabBuckets::Uniform(_) => {
-                return Err(hip_bridge::HipError::new(0, "mq_i4_moe_gemv_slab_c1: bucket must be 0 or 1"))
+                return Err(hip_bridge::HipError::new(
+                    0,
+                    "mq_i4_moe_gemv_slab_c1: bucket must be 0 or 1",
+                ));
             }
             SlabBuckets::Table(table) => {
-                if table.buf.size() < SLAB_EXPERTS {
+                if table.buf.size() < dims.experts {
                     return Err(hip_bridge::HipError::new(
                         0,
-                        "mq_i4_moe_gemv_slab_c1: codec table holds fewer than 512 bytes",
+                        "mq_i4_moe_gemv_slab_c1: codec table holds fewer than n_experts bytes",
                     ));
                 }
                 (table.buf.as_ptr(), -1)
             }
         };
-        let nexp = SLAB_EXPERTS as u32;
+        let nexp = u32::try_from(dims.experts).map_err(|_| {
+            hip_bridge::HipError::new(0, "mq_i4_moe_gemv_slab_c1: n_experts exceeds u32")
+        })?;
         self.bind_thread()?;
         let func = MQ_I4_MOE_GEMV_C1_SYMBOLS[down as usize];
         self.ensure_embedded_kernel(
@@ -1748,10 +1881,13 @@ impl Gpu {
     /// `[grouped_rows, 640]` -> the compact flat-slot `block_i4_128` down sidecar
     /// `[5, total_slots]` (record `g * total_slots + sorted[p]`, 72 bytes), padding rows
     /// emit nothing. The row-local `mq_i4_a4_r128_k640_gfx1100` entry (certified builder
-    /// module `mq_i4_a4_pm_gfx1100`, 48-byte kernarg, grid `5 * grouped_rows`, block 32);
-    /// `k` must be 640. Same handle and ownership as [`Gpu::qwen4_moe_rotate128_i4`]
-    /// (which refuses gfx1100). gfx1100 builds the sidecar with K3; gfx1201 and gfx1151 (no K3, `k3` is `None`)
-    /// delegate to [`Gpu::qwen4_moe_rotate128_i4`] unchanged, before the K3 lookup.
+    /// module `mq_i4_a4_pm_gfx1100`, 48-byte kernarg, grid `5 * grouped_rows`, block 32)
+    /// serves exactly its baked `k` ([`SLAB_DOWN_K`]); any other `k` rides the generic
+    /// down producer ([`Gpu::qwen4_moe_rotate128_i4`]), whose HIP incumbent serves every
+    /// `k % 128 == 0` (the A3B down `k == 512` on gfx1100). Same handle and ownership as
+    /// [`Gpu::qwen4_moe_rotate128_i4`] (which refuses gfx1100). gfx1100 builds the sidecar
+    /// with K3; gfx1201 and gfx1151 (no K3, `k3` is `None`) delegate to
+    /// [`Gpu::qwen4_moe_rotate128_i4`] unchanged, before the K3 lookup.
     pub fn qwen4_moe_rotate128_i4_slab(
         &mut self,
         h: &GpuTensor,
@@ -1773,7 +1909,13 @@ impl Gpu {
                 ),
             ));
         };
-        if k != SLAB_DOWN_K || grouped_rows == 0 || total_slots == 0 {
+        if k != SLAB_DOWN_K {
+            // The K3 entry serves exactly its baked K: any other K rides the generic
+            // down producer, whose HIP incumbent serves every k % 128 == 0 (the A3B
+            // down k == 512 on gfx1100). Zero behavior change at k == 640.
+            return self.qwen4_moe_rotate128_i4(h, sorted, k, grouped_rows, total_slots);
+        }
+        if grouped_rows == 0 || total_slots == 0 {
             return Err(hip_bridge::HipError::new(
                 0,
                 "qwen4_moe_rotate128_i4_slab: need k == 640 and nonzero rows",
@@ -1798,7 +1940,7 @@ impl Gpu {
                 return Err(hip_bridge::HipError::new(
                     0,
                     "qwen4_moe_rotate128_i4_slab: extent overflow",
-                ))
+                ));
             }
         };
         self.bind_thread()?;
@@ -1897,7 +2039,7 @@ impl Gpu {
                 return Err(hip_bridge::HipError::new(
                     0,
                     "qwen4_moe_rotate128_i4: extent overflow",
-                ))
+                ));
             }
         };
         self.bind_thread()?;
@@ -3316,23 +3458,146 @@ mod tests {
     #[test]
     fn planner_geometry_rejects_wide_hip_calls_before_writes() {
         for lanes in 1usize..=64 {
-            let (grid, block, rows) = slab_plan_geometry(lanes, true).unwrap();
+            let (grid, block, rows) = slab_plan_geometry(lanes, true, SLAB_TOP_K).unwrap();
             assert_eq!(grid, [lanes.div_ceil(8) as u32, 1, 1]);
             assert_eq!(block, [128, 1, 1]);
             assert_eq!(rows, lanes as i32);
             if lanes <= 8 {
                 assert_eq!(
-                    slab_plan_geometry(lanes, false),
+                    slab_plan_geometry(lanes, false, SLAB_TOP_K),
                     Some(([1, 1, 1], [512, 1, 1], (lanes * 10) as i32)),
                 );
+                // A3B dims ride the same planner at live slots: sv is top_k * lanes.
+                assert_eq!(
+                    slab_plan_geometry(lanes, false, 8),
+                    Some(([1, 1, 1], [512, 1, 1], (lanes * 8) as i32)),
+                );
             } else {
-                assert!(slab_plan_geometry(lanes, false).is_none());
+                assert!(slab_plan_geometry(lanes, false, SLAB_TOP_K).is_none());
+                assert!(slab_plan_geometry(lanes, false, 8).is_none());
             }
         }
         for lanes in [0, 65, usize::MAX] {
-            assert!(slab_plan_geometry(lanes, false).is_none());
-            assert!(slab_plan_geometry(lanes, true).is_none());
+            assert!(slab_plan_geometry(lanes, false, SLAB_TOP_K).is_none());
+            assert!(slab_plan_geometry(lanes, true, SLAB_TOP_K).is_none());
         }
+    }
+
+    /// [`SlabDecodeDims::fixed`] is exactly the incumbent extents, so the FN
+    /// path launches byte-identical grids; `from_routed` derives the A3B tuple
+    /// (256/8/1024/2048/2048/512) with no second hardcoded constant.
+    #[test]
+    fn decode_dims_fixed_is_the_incumbent_extents() {
+        let fixed = SlabDecodeDims::fixed();
+        assert_eq!((fixed.experts, fixed.top_k), (SLAB_EXPERTS, SLAB_TOP_K));
+        assert_eq!(
+            (fixed.gate_up_m, fixed.gate_up_k),
+            (SLAB_GATE_UP_M, SLAB_GATE_UP_K)
+        );
+        assert_eq!((fixed.down_m, fixed.down_k), (SLAB_DOWN_M, SLAB_DOWN_K));
+        assert!(fixed.is_fixed());
+        assert_eq!(SlabDecodeDims::from_routed(512, 10, 2560, 640), fixed);
+        // The C1 launch at fixed dims is the historical grid and scalars.
+        for down in [false, true] {
+            let geo = slab_c1_launch(down, fixed);
+            let (m, k, x_row_div, y_stride) = if down {
+                (SLAB_DOWN_M, SLAB_DOWN_K, 1, SLAB_DOWN_M)
+            } else {
+                (
+                    SLAB_GATE_UP_M,
+                    SLAB_GATE_UP_K,
+                    SLAB_TOP_K,
+                    SLAB_GATE_UP_M / 2,
+                )
+            };
+            assert_eq!(
+                (
+                    geo.grid,
+                    geo.block,
+                    geo.m,
+                    geo.k,
+                    geo.x_row_div,
+                    geo.y_slot_stride
+                ),
+                (
+                    [
+                        (m / MQ_I4_MOE_GEMV_C1_ROWS_PER_WG) as u32,
+                        SLAB_TOP_K as u32,
+                        1
+                    ],
+                    [MQ_I4_MOE_GEMV_C1_BLOCK, 1, 1],
+                    m as u32,
+                    k as u32,
+                    x_row_div as u32,
+                    y_stride as u32,
+                )
+            );
+        }
+        // Cn stays the default on gfx1151 at fixed dims only; A3B dims ride K1.
+        assert_eq!(
+            slab_k1_default_module(true, 4, true, fixed),
+            SlabK1Module::Cn
+        );
+        assert_eq!(
+            slab_k1_default_module(
+                true,
+                4,
+                true,
+                SlabDecodeDims::from_routed(256, 8, 2048, 512)
+            ),
+            SlabK1Module::K1
+        );
+        assert_eq!(
+            slab_k1_default_module(true, 1, true, fixed),
+            SlabK1Module::K1
+        );
+        assert_eq!(
+            slab_k1_default_module(false, 4, true, fixed),
+            SlabK1Module::K1
+        );
+    }
+
+    #[test]
+    fn decode_dims_a3b_is_the_live_tuple() {
+        let a3b = SlabDecodeDims::from_routed(256, 8, 2048, 512);
+        assert_eq!(
+            (
+                a3b.experts,
+                a3b.top_k,
+                a3b.gate_up_m,
+                a3b.gate_up_k,
+                a3b.down_m,
+                a3b.down_k
+            ),
+            (256, 8, 1024, 2048, 2048, 512)
+        );
+        assert!(!a3b.is_fixed());
+        assert_eq!(a3b.slots(1), Some(8));
+        assert_eq!(a3b.slots(8), Some(64));
+        // The C1 launch at A3B dims carries the live extents (entry refuses to
+        // run them on the fixed-width image; geometry math stays total).
+        let gate = slab_c1_launch(false, a3b);
+        assert_eq!(
+            (
+                gate.grid,
+                gate.m,
+                gate.k,
+                gate.x_row_div,
+                gate.y_slot_stride
+            ),
+            ([128, 8, 1], 1024, 2048, 8, 512)
+        );
+        let down = slab_c1_launch(true, a3b);
+        assert_eq!(
+            (
+                down.grid,
+                down.m,
+                down.k,
+                down.x_row_div,
+                down.y_slot_stride
+            ),
+            ([256, 8, 1], 2048, 512, 1, 2048)
+        );
     }
     /// Inventory is architecture-specific; serving remains codec-admission-gated.
     #[test]
@@ -3512,7 +3777,7 @@ mod tests {
             ] {
                 assert_eq!(m % MQ_I4_MOE_GEMV_CN_ROWS_PER_WG, 0);
                 let mq4 = &slab_arch_kernels("gfx1151").unwrap().mq4_k1;
-                let cn = slab_k1_pick(mq4, SlabK1Module::Cn, bucket, down, m, slots);
+                let cn = slab_k1_pick(mq4, SlabK1Module::Cn, bucket, down, m, slots, SLAB_TOP_K);
                 assert_eq!(cn.module_key, "mq_i4_moe_gemv_cn_pm_gfx1151");
                 assert_eq!(cn.symbol, MQ_I4_MOE_GEMV_CN_SYMBOLS[bucket][down as usize]);
                 assert_eq!(cn.grid, [(m / 8) as u32, slots as u32, 1]);
@@ -3523,7 +3788,8 @@ mod tests {
                     } else {
                         &slab_arch_kernels(arch).unwrap().mq4_k1
                     };
-                    let k1 = slab_k1_pick(entry, SlabK1Module::K1, bucket, down, m, slots);
+                    let k1 =
+                        slab_k1_pick(entry, SlabK1Module::K1, bucket, down, m, slots, SLAB_TOP_K);
                     assert_eq!(
                         (k1.module_key, k1.image.as_ptr()),
                         (entry.module, entry.image.as_ptr()),
@@ -3538,11 +3804,18 @@ mod tests {
         for lanes in 0..=9 {
             let cn_range = (2..=8).contains(&lanes);
             assert_eq!(
-                slab_k1_default_module(true, lanes, true) == SlabK1Module::Cn,
+                slab_k1_default_module(true, lanes, true, SlabDecodeDims::fixed())
+                    == SlabK1Module::Cn,
                 cn_range
             );
-            assert_eq!(slab_k1_default_module(true, lanes, false), SlabK1Module::K1);
-            assert_eq!(slab_k1_default_module(false, lanes, true), SlabK1Module::K1);
+            assert_eq!(
+                slab_k1_default_module(true, lanes, false, SlabDecodeDims::fixed()),
+                SlabK1Module::K1
+            );
+            assert_eq!(
+                slab_k1_default_module(false, lanes, true, SlabDecodeDims::fixed()),
+                SlabK1Module::K1
+            );
         }
     }
 
@@ -3698,7 +3971,7 @@ mod tests {
     #[test]
     fn c1_kernarg_is_the_frozen_80_byte_abi() {
         for (down, n_experts) in [(false, 512u32), (true, 1234)] {
-            let geo = slab_c1_launch(down);
+            let geo = slab_c1_launch(down, SlabDecodeDims::fixed());
             let ptr = |n: usize| (0x1000 * n) as *mut c_void;
             let blob = slab_c1_kernarg(
                 ptr(1),

@@ -879,8 +879,13 @@ impl Mode {
 }
 
 fn k1_plan(gpu: &mut Gpu, l: &Layer, mode: Mode, topk: &GpuTensor, lanes: usize) -> Result<()> {
-    gpu.qwen4_slab_union_plan(topk, mode.buckets(l), lanes)
-        .map_err(err)
+    gpu.qwen4_slab_union_plan(
+        topk,
+        mode.buckets(l),
+        lanes,
+        rdna_compute::slab_moe::SlabDecodeDims::fixed(),
+    )
+    .map_err(err)
 }
 /// Gate/up through one forced K1-family module over the plan already run for `lanes`.
 fn slab_gate(
@@ -901,6 +906,7 @@ fn slab_gate(
         Some(&o.g1),
         lanes,
         COLD_W3,
+        rdna_compute::slab_moe::SlabDecodeDims::fixed(),
         Some(m),
     )
     .map_err(err)
@@ -924,6 +930,7 @@ fn slab_down(
         None,
         lanes,
         COLD_W3,
+        rdna_compute::slab_moe::SlabDecodeDims::fixed(),
         Some(m),
     )
     .map_err(err)
@@ -945,6 +952,7 @@ fn c1_gate(
         &o.g0,
         Some(&o.g1),
         COLD_W3,
+        rdna_compute::slab_moe::SlabDecodeDims::fixed(),
     )
     .map_err(err)
 }
@@ -965,6 +973,7 @@ fn c1_down(
         &o.d0,
         None,
         COLD_W3,
+        rdna_compute::slab_moe::SlabDecodeDims::fixed(),
     )
     .map_err(err)
 }

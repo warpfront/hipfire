@@ -17,14 +17,16 @@
 //! |---------|---------|-------------------------|--------|------------------------------------------|
 //! | gfx1201 | yes     | yes                     | no     | yes                                      |
 //! | gfx1151 | yes     | yes                     | no     | yes ([`SLAB_ROUTE_GFX1151_E8P_RECEIPTS_LANDED`]) |
-//! | gfx1100 | yes     | decode only (K1, no K2) | no     | yes                                      |
+//! | gfx1100 | yes     | yes                     | no     | yes                                      |
 //! | other   | no      | no                      | no     | no                                       |
 //!
 //! "yes" is the DECODE admission ([`qwen4_slab_codec_admitted`], the K1 cell); the PREFILL
-//! admission ([`qwen4_slab_codec_prefill_admitted`], the K2 cell) is the same table except gfx1100
-//! W3. A layer holding a decode-only codec loads and decodes; the forward then tiles every
-//! prompt at the K1 width. gfx1100 serves MQ4-only layers (no cold bucket), MQ4 + E8P layers and
-//! MQ4 + W3 decode-only layers. gfx1151 serves MQ4-only, MQ4 + W3 and
+//! admission ([`qwen4_slab_codec_prefill_admitted`], the K2 cell) is the same table on every
+//! arch. A layer holding a codec that decoded but did not prefill would be a decode-only
+//! cell: its layers would load and decode, and the forward would tile every prompt at the
+//! K1 width. No shipped codec is decode-only on any slab arch. gfx1100 serves MQ4-only
+//! layers (no cold bucket), MQ4 + E8P layers and
+//! MQ4 + W3 layers. gfx1151 serves MQ4-only, MQ4 + W3 and
 //! MQ4 + E8P layers; its E8P kernels (`e8p_i4_moe_gemv_pm_gfx1151`,
 //! `qwen4_moe_iu4_sym_e8p_pm_gfx1151`) are the gfx1100 arm re-emitted for gfx1151, admitted
 //! through the one receipts constant [`SLAB_ROUTE_GFX1151_E8P_RECEIPTS_LANDED`] (every
@@ -178,7 +180,7 @@ pub fn qwen4_slab_layer_cold_codec_with(
                 return Err(SlabLayerCodecError::MixedCold {
                     first,
                     second: codec,
-                })
+                });
             }
             Some(_) => {}
         }
@@ -501,9 +503,9 @@ mod tests {
         }
     }
 
-    /// Decode (K1) and prefill (K2) admission are separate cells: gfx1100 W3 has a K1 and no K2
-    /// (the decode-only tier cell), every other admitted cell has both, and a codec never
-    /// prefills without decoding.
+    /// Decode (K1) and prefill (K2) admission are separate cells: every admitted cell has
+    /// both (a codec that decoded but did not prefill would be a decode-only cell), and a
+    /// codec never prefills without decoding.
     #[test]
     fn prefill_admission_is_a_subset_of_decode_admission() {
         let (mq4, w3, w2, e8p) = (SLAB_CODEC_MQ4, SLAB_CODEC_W3, 2u8, SLAB_CODEC_E8P);

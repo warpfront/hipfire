@@ -1316,12 +1316,15 @@ pub(crate) fn dense_ref<'a>(
 ///
 /// `None` is the declaration of a geometry the sealed fixed-shape grouped
 /// kernels were not built for ([`sealed_grouped_route_geometry`]: the
-/// Flash-Next 512-expert / top-10 / 2560 / 640 shape): a QT44/QT53 or slab layer of any
+/// Flash-Next 512-expert / top-10 / 2560 / 640 shape): a QT44/QT53 layer of any
 /// other expert geometry (Qwen4-35B-A3B: 256 experts, top-8, hidden 2048,
 /// intermediate 512) declares no route policy, so dispatch lowers it through
 /// the generic k8 route and the QT44/QT53 routed-down fallback instead of
-/// refusing it. The stock-FP8 declaration keeps its policy so the
-/// dispatch seal refuses a geometry it does not serve.
+/// refusing it. A slab layer always declares its policy: at the fixed geometry
+/// it rides the sealed route as before, and at the A3B geometry the slab
+/// route's second served geometry admits it to the slab K2 (the gfx1100 W3
+/// image). The stock-FP8 declaration keeps its policy
+/// so the dispatch seal refuses a geometry it does not serve.
 ///
 /// `slab_cold_codec` is a sealed expert-slab layer's cold codec id (W3 = 1,
 /// E8P = 3), read from the layer's load-time slab metadata
@@ -1372,15 +1375,15 @@ pub(crate) fn qwen4_route_geometry(config: &Qwen4Config) -> MoeRouteGeometry {
 }
 
 /// Whether a layer of `capability` over `geometry` declares a [`MoeRoutePolicy`]
-/// ([`qwen4_route_policy`] is `Some`): always for the stock-FP8 declaration,
-/// and for a QT44/QT53 or slab declaration exactly when the sealed grouped
+/// ([`qwen4_route_policy`] is `Some`): always for the slab and stock-FP8
+/// declarations, and for a QT44/QT53 declaration exactly when the sealed grouped
 /// kernels serve the geometry ([`sealed_grouped_route_geometry`]).
 pub(crate) fn qwen4_declares_route_policy(
     capability: MoeRouteCapability,
     geometry: MoeRouteGeometry,
 ) -> bool {
     !capability.is_qt44_qt53_grouped()
-        || (capability.is_slab() && sealed_grouped_route_geometry(geometry))
+        || capability.is_slab()
         || sealed_grouped_route_geometry(geometry)
 }
 
@@ -1876,7 +1879,7 @@ pub(crate) fn layer_desc<'a>(
             return Err(invalid(format!(
                 "layer {} FFN weights and MoE runtime disagree",
                 layer.layer
-            )))
+            )));
         }
     };
     Ok(Qwen4LayerDescription {
@@ -4487,7 +4490,7 @@ fn redirect_owned_entries(
                     _ => {
                         return Err(format!(
                             "G2 EP stage: expert {expert} slot {slot} is outside the {capacity} donor slots or taken twice"
-                        ))
+                        ));
                     }
                 }
                 base + slot * stride
@@ -5625,7 +5628,11 @@ impl Qwen4MoeLayerRuntime {
                 return Err(invalid(format!(
                     "layer {layer_label}: the EP peer source of rank {} does not match this rank's own {} expert tensors",
                     placement.rank,
-                    if unit_arenas.is_some() { "unit arena" } else { "compact" }
+                    if unit_arenas.is_some() {
+                        "unit arena"
+                    } else {
+                        "compact"
+                    }
                 )));
             }
         }
@@ -6540,7 +6547,7 @@ impl Qwen4MoeLayerRuntime {
             _ => {
                 return Err(invalid(format!(
                     "layer {layer_label} declares an expert arena under a non-slab recipe"
-                )))
+                )));
             }
         };
         let (rows_gate_up, hidden, mi) = (
@@ -6619,7 +6626,7 @@ impl Qwen4MoeLayerRuntime {
             _ => {
                 return Err(invalid(format!(
                     "layer {layer_label} uses an unsupported expert source layout"
-                )))
+                )));
             }
         };
         let mut experts = Vec::with_capacity(config.num_experts);
@@ -15471,14 +15478,18 @@ impl Qwen4GpuForward {
             || config.num_experts != 512
             || config.num_experts_per_tok != 10
         {
-            return Err(invalid("exact expert cache requires the admitted single-GPU Flash-Next PCIe route without CPU split or decode-share"));
+            return Err(invalid(
+                "exact expert cache requires the admitted single-GPU Flash-Next PCIe route without CPU split or decode-share",
+            ));
         }
         #[cfg(target_os = "linux")]
         if self.npu_trunk.is_some() {
             return Err(invalid("exact expert cache cannot use the NPU trunk"));
         }
         if crate::expert_cache_config::railgun_check_always().map_err(invalid)? {
-            return Err(invalid("exact expert cache cannot use railgun.check=always: donor slots have mutable physical payloads"));
+            return Err(invalid(
+                "exact expert cache cannot use railgun.check=always: donor slots have mutable physical payloads",
+            ));
         }
         let lease = weights
             .expert_tiers()
@@ -15603,8 +15614,16 @@ impl Qwen4GpuForward {
         self.moe_cache_prefill = prefill_runtimes;
         self.cache_routes = Some(routes);
         self.expert_cache = Some(cache);
-        eprintln!("  qwen4 exact expert cache: decode and native-MTP verify windows, tail cap={:?} bytes (None = default {}% of the ranked device owner), max-inflight={}, routed ids unchanged", policy.tail_bytes_cap, crate::expert_cache_config::DEFAULT_DONOR_PERCENT, policy.max_inflight);
-        eprintln!("  qwen4 exact expert cache: dirty prompt tiles of 2..{} rows read the published tables (one-row tiles the immutable core/host tables)", self.cache_prefill_stage_min_rows(gpu));
+        eprintln!(
+            "  qwen4 exact expert cache: decode and native-MTP verify windows, tail cap={:?} bytes (None = default {}% of the ranked device owner), max-inflight={}, routed ids unchanged",
+            policy.tail_bytes_cap,
+            crate::expert_cache_config::DEFAULT_DONOR_PERCENT,
+            policy.max_inflight
+        );
+        eprintln!(
+            "  qwen4 exact expert cache: dirty prompt tiles of 2..{} rows read the published tables (one-row tiles the immutable core/host tables)",
+            self.cache_prefill_stage_min_rows(gpu)
+        );
         Ok(())
     }
 
@@ -15753,7 +15772,7 @@ impl Qwen4GpuForward {
                     _ => {
                         return Err(invalid(format!(
                             "decode-share: layer {layer} has a runtime in one read view only"
-                        )))
+                        )));
                     }
                 };
                 if resident.host_mapped() != borrowed.host_mapped() {
@@ -17774,7 +17793,9 @@ impl Qwen4GpuForward {
             || self.mesh_segment.is_some()
             || gpu.graphs.capture_mode
         {
-            return Err(invalid("exact expert cache serves singleton AR decode and native-MTP verify windows; prompt entries use the canonical prefill scope"));
+            return Err(invalid(
+                "exact expert cache serves singleton AR decode and native-MTP verify windows; prompt entries use the canonical prefill scope",
+            ));
         }
         let phase = if rows == 1 {
             hipfire_runtime::expert_cache::WindowConsumerPhase::Decode
@@ -18436,12 +18457,12 @@ impl Qwen4GpuForward {
             if bundle.state.mapped_context_tokens() != mapped_before {
                 if let Ok((target, mtp)) = bundle.qsa_context_committed_bytes(gpu) {
                     eprintln!(
-                    "  qwen4 QSA context mapped for {} tokens: {} MiB target + {} MiB MTP committed, {} MiB gather workspace",
-                    bundle.state.mapped_context_tokens(),
-                    target >> 20,
-                    mtp >> 20,
-                    gpu.qsa_gather_scratch_bytes() >> 20
-                );
+                        "  qwen4 QSA context mapped for {} tokens: {} MiB target + {} MiB MTP committed, {} MiB gather workspace",
+                        bundle.state.mapped_context_tokens(),
+                        target >> 20,
+                        mtp >> 20,
+                        gpu.qsa_gather_scratch_bytes() >> 20
+                    );
                 }
             }
         }
@@ -24329,8 +24350,9 @@ mod tests {
         );
     }
 
-    /// A slab layer whose codec has no K2 prefill kernels on the device (W3 on gfx1100) caps the
-    /// whole load at the few-row K1 width; every codec that prefills leaves the load uncapped.
+    /// A slab layer with a codec the device cannot prefill caps the
+    /// whole load at the few-row K1 width; every shipped codec prefills on its
+    /// arch (gfx1100 W3 has a K2), so no shipped load is capped.
     #[test]
     fn decode_only_slab_caps_the_prompt_tile_at_the_k1_width() {
         use crate::expert_arena::{CODEC_E8P, CODEC_MQ4, CODEC_W3};
@@ -25693,10 +25715,11 @@ mod moe_35b_forward_tests {
             .expect("35B fixture admits")
     }
 
-    /// The sealed fixed-shape grouped route is declared for Flash-Next exactly as before and
-    /// not for the 35B, whose QT44/QT53 and slab layers lower through the generic route;
-    /// the stock-FP8 declaration keeps its policy at every geometry so dispatch refuses
-    /// it loudly rather than serving it generically.
+    /// The sealed fixed-shape grouped route is declared for Flash-Next exactly as before.
+    /// The 35B's QT44/QT53 layers declare no policy and lower through the generic route;
+    /// a slab layer always declares its policy (at A3B the slab route's second served
+    /// geometry admits it to the slab K2); the stock-FP8 declaration keeps its policy
+    /// at every geometry so dispatch refuses it loudly rather than serving it generically.
     #[test]
     fn only_the_flash_next_geometry_declares_the_sealed_qt44_qt53_policy() {
         let flash_next = qwen4_route_geometry(&compact_test_config());
@@ -25724,11 +25747,20 @@ mod moe_35b_forward_tests {
         for capability in [
             MoeRouteCapability::Qt44Qt53Grouped,
             MoeRouteCapability::Qt44Qt53GroupedSymmetric,
-            MoeRouteCapability::SlabCodecGrouped,
         ] {
             assert!(qwen4_declares_route_policy(capability, flash_next));
             assert!(!qwen4_declares_route_policy(capability, moe_35b));
         }
+        // A slab layer declares its policy at every geometry: the fixed one (as
+        // before) and the A3B one (whose slab K2 the widened geometry admits).
+        assert!(qwen4_declares_route_policy(
+            MoeRouteCapability::SlabCodecGrouped,
+            flash_next
+        ));
+        assert!(qwen4_declares_route_policy(
+            MoeRouteCapability::SlabCodecGrouped,
+            moe_35b
+        ));
         assert!(qwen4_declares_route_policy(
             MoeRouteCapability::Fp8B128Grouped,
             flash_next

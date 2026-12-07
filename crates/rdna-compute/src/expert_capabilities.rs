@@ -61,8 +61,9 @@
 //! [`crate::Gpu::few_row_limit`] routing rows. PREFILL ([`slab_prefills`]) needs the K2 grouped
 //! GEMMs. [`slab_serves`] is both (and, with them, the stage). The artifact load, the arena and
 //! route selection admit at the decode level (`slab_admission::qwen4_slab_codec_admitted`); a
-//! decode-only cell (gfx1100 W3) loads, and its loads cap the prompt tile at the K1 width
-//! instead of ever reaching a K2.
+//! codec whose K2 prefill kernels were missing would be a decode-only cell, whose loads would
+//! cap the prompt tile at the K1 width instead of ever reaching a K2. No shipped codec is
+//! decode-only on any slab arch.
 
 use crate::dispatch::DType;
 use crate::slab_admission::SLAB_ROUTE_GFX1151_E8P_RECEIPTS_LANDED;

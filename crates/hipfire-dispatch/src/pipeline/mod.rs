@@ -1427,7 +1427,7 @@ mod qwen4_route_tests {
     }
 
     /// The sealed slab route admits gfx1201 MQ4 / W3 / E8P, gfx1151 MQ4 / W3 / E8P (E8P via
-    /// `SLAB_ROUTE_GFX1151_E8P_RECEIPTS_LANDED`) and gfx1100 MQ4 / E8P; every other arch, a
+    /// `SLAB_ROUTE_GFX1151_E8P_RECEIPTS_LANDED`) and gfx1100 MQ4 / W3 / E8P; every other arch, a
     /// crossed pair and W2 (everywhere) refuse, and a declared cold codec must be the one the
     /// dtypes name. Both states of the gfx1151 E8P switch are pure-decided.
     #[test]
@@ -1565,9 +1565,117 @@ mod qwen4_route_tests {
         }
     }
 
+    /// The sealed slab route selects at the A3B geometry (the slab K2 ride for
+    /// the gfx1100 W3 image): a uniform-W3 layer declaring cold 1 and a
+    /// uniform-MQ4 layer select `SlabCodecGrouped` at the exact A3B tuple,
+    /// while the aggregate route keeps refusing that geometry and any
+    /// declaration/live mismatch refuses.
+    #[test]
+    fn slab_route_selects_at_the_a3b_geometry() {
+        use crate::families::moe::A3B_SLAB_ROUTE_GEOMETRY;
+        let w3 = (DType::MQ3I4G128R256, DType::MQ3I4G128R128);
+        let mq4 = (DType::MQ4G256V2, DType::MQ4G128V2);
+        let w2 = (DType::MQ2I4G128R256, DType::MQ2I4G128R128);
+        let select = |arch: &str,
+                      capability: MoeRouteCapability,
+                      (gate_up, down): (DType, DType),
+                      cold: Option<u8>,
+                      geometry: MoeRouteGeometry| {
+            let mut dtypes = canonical_dtypes();
+            (dtypes.routed_gate_up, dtypes.routed_down) = (gate_up, down);
+            let mut declared = policy(DType::MQ4G128V2);
+            declared.capability = capability;
+            declared.geometry = geometry;
+            declared.slab_cold_codec = cold;
+            select_grouped_route(
+                &dtypes,
+                256,
+                8,
+                2048,
+                512,
+                512,
+                2048,
+                2048,
+                512,
+                None,
+                false,
+                Some(declared),
+                arch,
+            )
+            .is_some()
+        };
+        let slab = MoeRouteCapability::SlabCodecGrouped;
+        let deltanet = cfg!(feature = "deltanet");
+        // Uniform W3 (cold 1) and uniform MQ4 ride the slab route at A3B on
+        // every slab arch; unknown arches refuse.
+        for arch in ["gfx1100", "gfx1151", "gfx1201"] {
+            assert_eq!(
+                select(arch, slab, w3, Some(1), A3B_SLAB_ROUTE_GEOMETRY),
+                deltanet,
+                "{arch}"
+            );
+            assert_eq!(
+                select(arch, slab, mq4, None, A3B_SLAB_ROUTE_GEOMETRY),
+                deltanet,
+                "{arch}"
+            );
+        }
+        for arch in ["gfx942", "gfx1200", ""] {
+            assert!(
+                !select(arch, slab, w3, Some(1), A3B_SLAB_ROUTE_GEOMETRY),
+                "{arch:?}"
+            );
+        }
+        // A declaration that disagrees with the dtypes, or a crossed/W2 pair, refuses.
+        assert!(!select(
+            "gfx1100",
+            slab,
+            w3,
+            Some(3),
+            A3B_SLAB_ROUTE_GEOMETRY
+        ));
+        assert!(!select("gfx1100", slab, w3, None, A3B_SLAB_ROUTE_GEOMETRY));
+        assert!(!select(
+            "gfx1100",
+            slab,
+            mq4,
+            Some(1),
+            A3B_SLAB_ROUTE_GEOMETRY
+        ));
+        assert!(!select(
+            "gfx1100",
+            slab,
+            w2,
+            Some(1),
+            A3B_SLAB_ROUTE_GEOMETRY
+        ));
+        // A Flash-Next policy over A3B live dims refuses (policy and live agree or nothing).
+        assert!(!select(
+            "gfx1100",
+            slab,
+            w3,
+            Some(1),
+            MoeRouteGeometry {
+                experts: 512,
+                top_k: 10,
+                hidden: 2560,
+                routed_intermediate: 640,
+                shared_intermediate: 640,
+            }
+        ));
+        // The aggregate route keeps the fixed geometry: A3B never selects it.
+        assert!(!select(
+            "gfx1201",
+            MoeRouteCapability::Qt44Qt53Grouped,
+            mq4,
+            None,
+            A3B_SLAB_ROUTE_GEOMETRY
+        ));
+    }
+
     /// A mixed slab layer (per-expert pairs plus a codec table) is MQ4 plus
     /// exactly one admitted cold codec the policy declares: gfx1100 serves an
-    /// E8P layer (MQ4 first or cold first) and a decode-only W3 layer (K1, no K2), gfx1151 serves
+    /// E8P layer (MQ4 first or cold first) and a W3 layer, gfx1151 serves
     /// a W3 layer and, until
     /// `SLAB_ROUTE_GFX1151_E8P_RECEIPTS_LANDED`, refuses E8P (afterwards it serves an E8P layer
     /// like gfx1100), and every arch refuses W3 + E8P in one
@@ -5919,18 +6027,44 @@ fn decode_route_gpu_stage(
                 router_observer::RouterScoresAfterRoute::Logits,
                 p.recipe.bf16_round_trip(),
             );
-            hip!(gpu.moe_router_softmax_top10_f32(
-                p.router_logits,
-                p.topk_indices,
-                p.topk_weights,
-                1,
-                p.norm_topk_prob,
-                p.recipe.bf16_round_trip(),
-                // Decode is one row; a captured or retained body bakes the launch's
-                // row base in, so a fault reports row 0 (the layer names the site).
-                p.layer_idx as usize,
-                0,
-            ))?;
+            if exact_wave64_router && p.k == 8 {
+                // A3B slab decode (256 experts, top-8): the fixed E512/top-10
+                // router refuses non-(512, 10) geometry without writing, so
+                // the 256-expert k8 exact router serves it. Logits and weights
+                // are rounded like the non-grouped k8 path (the top-10 router
+                // rounds internally, the k8 exact one emulates the rounded
+                // softmax + renorm pair).
+                if p.recipe.bf16_round_trip() {
+                    hip!(gpu.bf16_round_trip_f32(&slice_moe_f32_view(
+                        p.router_logits,
+                        0,
+                        p.n_exp
+                    )))?;
+                }
+                hip!(gpu.moe_router_softmax_topk_k8_wave64_exact(
+                    p.router_logits,
+                    p.topk_indices,
+                    p.topk_weights,
+                    p.n_exp,
+                    p.norm_topk_prob
+                ))?;
+                if p.recipe.bf16_round_trip() {
+                    hip!(gpu.bf16_round_trip_f32(&slice_moe_f32_view(p.topk_weights, 0, p.k)))?;
+                }
+            } else {
+                hip!(gpu.moe_router_softmax_top10_f32(
+                    p.router_logits,
+                    p.topk_indices,
+                    p.topk_weights,
+                    1,
+                    p.norm_topk_prob,
+                    p.recipe.bf16_round_trip(),
+                    // Decode is one row; a captured or retained body bakes the launch's
+                    // row base in, so a fault reports row 0 (the layer names the site).
+                    p.layer_idx as usize,
+                    0,
+                ))?;
+            }
         } else if router_shared_fuse {
             #[cfg(feature = "moe-oracle")]
             router_observer::record(
@@ -6339,9 +6473,9 @@ fn decode_gate_up_stage(
     // when gate_up exact DType equality (per_expert_gate_up uniform).
     let gate_up_varies = gate_up_varies(p.dtypes.per_expert_gate_up.as_deref());
     if route.is_some_and(MoeRouteCapability::is_qt44_qt53_grouped) {
-        let routed_slots = 10usize
-            .checked_mul(p.mi)
-            .ok_or_else(|| DispatchError::Hip("QT44/QT53 routed slot width overflow".into()))?;
+        let routed_slots =
+            p.k.checked_mul(p.mi)
+                .ok_or_else(|| DispatchError::Hip("QT44/QT53 routed slot width overflow".into()))?;
         let gate_batch = slice_moe_f32_view(p.gate_batch, 0, routed_slots);
         let up_batch = slice_moe_f32_view(p.up_batch, 0, routed_slots);
         if route.is_some_and(MoeRouteCapability::is_slab) {
@@ -6362,6 +6496,7 @@ fn decode_gate_up_stage(
                 &gate_batch,
                 &up_batch,
                 1,
+                rdna_compute::slab_moe::SlabDecodeDims::from_routed(p.n_exp, p.k, p.hidden, p.mi),
             )?;
             return Ok(());
         }
@@ -6644,7 +6779,7 @@ fn decode_activation_stage(
                 (true, ..) => {
                     return Err(DispatchError::Hip(
                         "sealed moe: fused shared activation has no shared views".into(),
-                    ))
+                    ));
                 }
                 _ => None,
             };
@@ -6763,11 +6898,16 @@ fn decode_down_stage(
     let down_m = p.routed_down_m;
     let down_k = p.routed_down_k;
     if route.is_some_and(MoeRouteCapability::is_qt44_qt53_grouped) {
-        let routed_slots = 10usize
-            .checked_mul(p.mi)
-            .ok_or_else(|| DispatchError::Hip("QT44/QT53 routed slot width overflow".into()))?;
+        let routed_slots =
+            p.k.checked_mul(p.mi)
+                .ok_or_else(|| DispatchError::Hip("QT44/QT53 routed slot width overflow".into()))?;
         let rot_batch = slice_moe_f32_view(p.rot_batch, 0, routed_slots);
-        let down_expanded = slice_moe_f32_view(p.down_expanded, 0, 10 * p.hidden);
+        let down_expanded = slice_moe_f32_view(
+            p.down_expanded,
+            0,
+            p.k.checked_mul(p.hidden)
+                .ok_or_else(|| DispatchError::Hip("QT44/QT53 routed slot width overflow".into()))?,
+        );
         if route.is_some_and(MoeRouteCapability::is_slab) {
             // One lane of an MQ4/W3 layer runs K1-C1 straight from `topk`; otherwise over the union
             // this call's gate/up planned (same stream, no other slab launch between the two).
@@ -6785,6 +6925,7 @@ fn decode_down_stage(
                 &rot_batch,
                 &down_expanded,
                 1,
+                rdna_compute::slab_moe::SlabDecodeDims::from_routed(p.n_exp, p.k, p.hidden, p.mi),
             )?;
             // The top-10 combine rounds every expert output it reads to BF16; a
             // deferred combine may read the buffer elsewhere, so it keeps the pass.
@@ -7521,17 +7662,36 @@ fn decode_combine_stage(
     )?;
     let dump = moe_dump::fold_begin(gpu, p.layer_idx as usize, p.hidden, p.x_residual, target)?;
     if grouped {
-        let down_expanded = slice_moe_f32_view(p.down_expanded, 0, 10 * p.hidden);
-        leaf.launch(
-            gpu,
-            &down_expanded,
-            p.topk_indices,
-            p.topk_weights,
-            target,
-            p.hidden,
-            1,
-            p.n_exp,
-        )?;
+        // The fixed top-10 kernel bakes 10 slots; the A3B slab's live top-8
+        // rides the k-8 expanded combine over the live slots. Any other live
+        // top-k on a grouped route has no qualified combine: refuse, never run.
+        if p.k == 10 {
+            let down_expanded = slice_moe_f32_view(p.down_expanded, 0, 10 * p.hidden);
+            leaf.launch(
+                gpu,
+                &down_expanded,
+                p.topk_indices,
+                p.topk_weights,
+                target,
+                p.hidden,
+                1,
+                p.n_exp,
+            )?;
+        } else if p.k == crate::families::moe::A3B_SLAB_ROUTE_GEOMETRY.top_k {
+            hip!(gpu.moe_down_combine_k8_batched(
+                p.down_expanded,
+                p.topk_weights,
+                target,
+                p.routed_down_m,
+                p.k,
+                1,
+            ))?;
+        } else {
+            return Err(DispatchError::Hip(format!(
+                "sealed moe: grouped decode combine has no qualified kernel for top-{}",
+                p.k
+            )));
+        }
     } else {
         hip!(gpu.moe_down_combine_k8_batched(
             p.down_expanded,
@@ -7556,10 +7716,14 @@ fn decode_combine_stage(
     }
     if dump.is_some() {
         // Dump-only: the rows the kernel above actually read (stride = its `m`).
-        let (slots, stride) = if grouped {
-            (10, p.hidden)
+        let (slots, stride, path) = if grouped {
+            if p.k == 10 {
+                (10, p.hidden, "expanded_top10_combine")
+            } else {
+                (p.k, p.routed_down_m, "expanded_k8_combine")
+            }
         } else {
-            (p.k, p.routed_down_m)
+            (p.k, p.routed_down_m, "expanded_k8_combine")
         };
         moe_dump::fold_end(
             gpu,
@@ -7567,11 +7731,7 @@ fn decode_combine_stage(
             target,
             p.routed_out.is_some(),
             &moe_dump::FoldInfo {
-                path: if grouped {
-                    "expanded_top10_combine"
-                } else {
-                    "expanded_k8_combine"
-                },
+                path,
                 ep_mode: &format!("{:?}", p.ep_mode),
                 hidden: p.hidden,
                 slots,
@@ -8120,8 +8280,8 @@ fn prefill_down_stage(
                     k_top,
                     n,
                 )),
-                DType::MQ4G128V2 => hip!(gpu
-                    .gemv_mq4g128v2_moe_down_top10_indexed_batched_expanded(
+                DType::MQ4G128V2 => {
+                    hip!(gpu.gemv_mq4g128v2_moe_down_top10_indexed_batched_expanded(
                         p.expert_down_ptrs,
                         p.topk_indices,
                         p.rot_batch,
@@ -8131,7 +8291,8 @@ fn prefill_down_stage(
                         n,
                         p.n_exp,
                         k_top,
-                    )),
+                    ))
+                }
                 DType::MQ5G256 => hip!(gpu.gemv_hfq5g256_moe_down_k8_indexed_batched_expanded(
                     p.expert_down_ptrs,
                     p.topk_indices,

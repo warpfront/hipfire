@@ -568,10 +568,12 @@ pub fn window_route_of(weights: &[hipfire_runtime::weight_manifest::WeightEntry]
 }
 
 /// Whether the sealed route of `layout` serves the routed-expert geometry of `config`: a slab
-/// artifact's expert-slab route and the aggregate QT44/QT53 route declare their route policy
-/// only for the geometry the sealed grouped kernels were built for
+/// artifact's expert-slab route declares its route policy at every geometry and serves the
+/// fixed geometry plus the A3B geometry (256 experts, top-8, hidden 2048, routed width 512);
+/// the aggregate QT44/QT53 route declares its route policy only for the geometry the sealed
+/// grouped kernels were built for
 /// ([`hipfire_dispatch::families::moe::sealed_grouped_route_geometry`]: Flash-Next, 512 experts,
-/// top-10, hidden 2560, routed width 640). A QT44/QT53 or slab layer of any other geometry
+/// top-10, hidden 2560, routed width 640). A QT44/QT53 layer of any other geometry
 /// (Qwen4-35B-A3B: 256 experts, top-8, hidden 2048, routed width 512) declares no route policy,
 /// so every S1 tile call refuses it ("the call declares neither the sealed expert-slab nor the
 /// aggregate QT44/QT53 route") and the load would run the incumbent route at the S1 tile's chunk
@@ -3765,7 +3767,10 @@ mod tests {
         let mq4_slot = crate::expert_slabs::ExpertFormat::Mq4Xts;
         assert_eq!(
             ((gate_up / 512) as usize, (down / 512) as usize),
-            (mq4_slot.gate_up_bytes(crate::expert_slabs::SlabGeometry::fn_v1()), mq4_slot.down_bytes(crate::expert_slabs::SlabGeometry::fn_v1()))
+            (
+                mq4_slot.gate_up_bytes(crate::expert_slabs::SlabGeometry::fn_v1()),
+                mq4_slot.down_bytes(crate::expert_slabs::SlabGeometry::fn_v1())
+            )
         );
         let pages = PanelPageLayout::new(512, gate_up, down).unwrap();
         assert_eq!(pages.experts_per_page, 32);
@@ -5282,13 +5287,12 @@ mod tests {
         }
     }
 
-    /// The S1 window runs the sealed expert-slab route or the aggregate QT44/QT53 route of the
-    /// sealed geometry only: the Flash-Next geometry (512 experts, top-10, hidden 2560, routed
-    /// width 640) is served on every route, the Qwen4-35B-A3B geometry (256 experts, top-8,
-    /// hidden 2048, routed width 512) declares no sealed route policy, so its aggregate
+    /// The S1 window runs the sealed expert-slab route or the aggregate QT44/QT53 route of
+    /// a served geometry only: the Flash-Next geometry (512 experts, top-10, hidden 2560, routed
+    /// width 640) is served on every route, and the Qwen4-35B-A3B geometry (256 experts, top-8,
+    /// hidden 2048, routed width 512) is served on the slab route; its aggregate
     /// layout is declined by `preflight` (the shape's `sealed_route`, before the source header
-    /// scan, the link probe and any S1 charge; a slab layout is still admitted by the shape
-    /// but its tile calls then declare no grouped route) as an
+    /// scan, the link probe and any S1 charge) as an
     /// unsupported mode, never a capacity refusal.
     #[test]
     fn slowlink_admission_declines_a_geometry_with_no_sealed_grouped_route() {
@@ -8876,8 +8880,12 @@ mod tests {
         // reserve at 32K with MTP: 2,220 experts; 15,806 MiB at 262,144: 1,181).
         let (_, experts_32k) = tier_hot_experts(&grown, free);
         let (_, experts_256k) = tier_hot_experts(&kept, free);
-        println!("S1 tier hot experts at {free} B free: 32768 -> {experts_32k} (window {} rows, hold {} MiB), 262144 -> {experts_256k} (window {} rows)",
-            grown.window_rows, grown.free_hold_bytes >> 20, kept.window_rows);
+        println!(
+            "S1 tier hot experts at {free} B free: 32768 -> {experts_32k} (window {} rows, hold {} MiB), 262144 -> {experts_256k} (window {} rows)",
+            grown.window_rows,
+            grown.free_hold_bytes >> 20,
+            kept.window_rows
+        );
         assert!(experts_32k > 2_220, "{experts_32k}");
         assert!(experts_256k > 1_181, "{experts_256k}");
     }

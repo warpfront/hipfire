@@ -2750,7 +2750,12 @@ fn prod_union(cx: &mut Ctx, topk: &[i32], lanes: usize, bucket: usize) -> R<GpuT
     let s = K * lanes;
     let t_top = up_i32(&mut cx.gpu, topk)?;
     cx.gpu
-        .qwen4_slab_union_plan(&t_top, SlabBuckets::Uniform(bucket), lanes)
+        .qwen4_slab_union_plan(
+            &t_top,
+            SlabBuckets::Uniform(bucket),
+            lanes,
+            rdna_compute::slab_moe::SlabDecodeDims::fixed(),
+        )
         .map_err(e)?;
     sync(&cx.gpu)?;
     let words = 6 * s + 2;
@@ -2898,7 +2903,12 @@ fn k1_run(
         K1Path::New => {
             let t_top = up_i32(&mut cx.gpu, topk)?;
             cx.gpu
-                .qwen4_slab_union_plan(&t_top, SlabBuckets::Uniform(tgt.bucket), lanes)
+                .qwen4_slab_union_plan(
+                    &t_top,
+                    SlabBuckets::Uniform(tgt.bucket),
+                    lanes,
+                    rdna_compute::slab_moe::SlabDecodeDims::fixed(),
+                )
                 .map_err(e)?;
             cx.gpu
                 .mq_i4_moe_gemv_slab(
@@ -2910,13 +2920,19 @@ fn k1_run(
                     y1.as_ref(),
                     lanes,
                     tgt.cold_codec,
+                    rdna_compute::slab_moe::SlabDecodeDims::fixed(),
                 )
                 .map_err(e)?;
             extra.push(t_top);
         }
         K1Path::NewDev(t_top) => {
             cx.gpu
-                .qwen4_slab_union_plan(t_top, SlabBuckets::Uniform(tgt.bucket), lanes)
+                .qwen4_slab_union_plan(
+                    t_top,
+                    SlabBuckets::Uniform(tgt.bucket),
+                    lanes,
+                    rdna_compute::slab_moe::SlabDecodeDims::fixed(),
+                )
                 .map_err(e)?;
             cx.gpu
                 .mq_i4_moe_gemv_slab(
@@ -2928,6 +2944,7 @@ fn k1_run(
                     y1.as_ref(),
                     lanes,
                     tgt.cold_codec,
+                    rdna_compute::slab_moe::SlabDecodeDims::fixed(),
                 )
                 .map_err(e)?;
         }

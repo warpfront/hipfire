@@ -454,14 +454,15 @@ pub enum MoeRouteCapability {
     /// FP8 stages; admitted by `pipeline::select_fp8_grouped_route` and
     /// never by generic resolution.
     Fp8B128Grouped,
-    /// Sealed expert-slab route (ctl3-hot): the same fixed
-    /// 512/10/2560/640/640 geometry over experts whose codec is per expert,
+    /// Sealed expert-slab route (ctl3-hot): the fixed 512/10/2560/640/640
+    /// geometry, or the Qwen4-35B-A3B 256/8/2048/512/512 geometry
+    /// ([`A3B_SLAB_ROUTE_GEOMETRY`]), over experts whose codec is per expert,
     /// addressed through the layer's pointer tables. gfx1201 admits MQ4
     /// symmetric QT44/QT53, MQ3-I4 planar qt131/qt132 (W3) and E8P-I4
     /// planar qt135/qt136; gfx1151 admits MQ4 and W3, and E8P-I4 only once
     /// `rdna_compute::slab_admission::SLAB_ROUTE_GFX1151_E8P_RECEIPTS_LANDED` is true (refused
     /// today; its kernels are selectable, the one constant is the admission); gfx1100 admits
-    /// MQ4, E8P-I4 and, decode-only (a K1 and no K2: windows up to `few_row_limit` rows), W3; W2 is
+    /// MQ4, E8P-I4 and W3 (decode K1 plus prefill K2); W2 is
     /// refused on every arch. A layer carries at most one cold codec (W3 or E8P); see
     /// `rdna_compute::qwen4_slab_codec_admitted`. Decode rows
     /// (`route_rows <= 8`) run the K1 lane-union GEMV over the two codec
@@ -532,6 +533,21 @@ const FIXED_ROUTE_GEOMETRY: MoeRouteGeometry = MoeRouteGeometry {
     shared_intermediate: 640,
 };
 
+/// The second geometry the sealed expert-slab route serves: Qwen4-35B-A3B
+/// (256 experts, top-8, hidden 2048, routed/shared intermediate 512), for the
+/// gfx1100 MQ3-I4 (W3) K2 image (`qwen4_moe_iu4_sym_w3_pm_gfx1100`, whose
+/// launchers need `m % 64 == 0` and `k % 256 == 0`: 2048x512 satisfies both).
+/// An exact tuple, with no shared-width slicing (the 35B has no trunk-shard
+/// K-slice). [`FIXED_ROUTE_GEOMETRY`] is untouched: the aggregate QT44/QT53
+/// route keeps exactly it, and the FP8 route its exact geometry.
+pub(crate) const A3B_SLAB_ROUTE_GEOMETRY: MoeRouteGeometry = MoeRouteGeometry {
+    experts: 256,
+    top_k: 8,
+    hidden: 2048,
+    routed_intermediate: 512,
+    shared_intermediate: 512,
+};
+
 /// [`FIXED_ROUTE_GEOMETRY`] but for the shared-expert width, which the QT44/QT53 and slab
 /// routes also take at a K-slice of the model's 640: a trunk shard rank
 /// (`HIPFIRE_QWEN4_EP_TRUNK_SHARD`) runs the shared expert at 384 or 256 and its FFN write
@@ -553,11 +569,13 @@ pub(crate) fn fixed_route_geometry_up_to_shared_width(geometry: MoeRouteGeometry
 
 /// Whether `geometry` is one the sealed QT44/QT53 grouped route's kernels can
 /// serve ([`FIXED_ROUTE_GEOMETRY`], the shared-expert width at its K-slices).
-/// An architecture declares a [`MoeRoutePolicy`] only for such a geometry; any
-/// other routed-expert geometry (for example 256 experts, top-8, hidden 2048,
-/// intermediate 512) declares no policy and lowers through the generic route
+/// An architecture declares an aggregate [`MoeRoutePolicy`] only for such a
+/// geometry; any other routed-expert geometry (for example 256 experts,
+/// top-8, hidden 2048, intermediate 512) declares no aggregate policy and
+/// lowers through the generic route
 /// (the k8 router, `qt53_routed_down_fallback` for a QT44/QT53 expert pair), so
 /// no sealed fixed-shape kernel ever sees dimensions it was not built for.
+/// The slab declaration is separate: it also serves [`A3B_SLAB_ROUTE_GEOMETRY`].
 pub fn sealed_grouped_route_geometry(geometry: MoeRouteGeometry) -> bool {
     fixed_route_geometry_up_to_shared_width(geometry)
 }
@@ -697,8 +715,9 @@ pub fn slab_launch_cold_codec(arch: &str, declared: Option<u8>) -> Option<u8> {
     }
 }
 
-/// Exact geometry and operand contract of the sealed expert-slab route: the
-/// fixed geometry, and routed experts that are either all one codec the
+/// Exact geometry and operand contract of the sealed expert-slab route: a
+/// served geometry (the fixed geometry, or [`A3B_SLAB_ROUTE_GEOMETRY`], both
+/// stated on the policy), and routed experts that are either all one codec the
 /// architecture admits (no per-expert tables) or a per-expert table of admitted codec
 /// pairs, one entry per expert, holding MQ4 and one cold codec. The
 /// policy's declared cold codec must be the one the dtypes name. `admits:
@@ -722,7 +741,8 @@ pub(crate) fn slab_route_geometry_supported(
 ) -> bool {
     let geometry = policy.geometry;
     let shape = policy.capability.is_slab()
-        && fixed_route_geometry_up_to_shared_width(geometry)
+        && (fixed_route_geometry_up_to_shared_width(geometry)
+            || geometry == A3B_SLAB_ROUTE_GEOMETRY)
         && experts == geometry.experts
         && top_k == geometry.top_k
         && hidden == geometry.hidden
@@ -4279,6 +4299,164 @@ mod tests {
             640,
             &uniform_mq4(),
             false,
+        ));
+    }
+
+    fn a3b_policy(capability: MoeRouteCapability, cold: Option<u8>) -> MoeRoutePolicy {
+        MoeRoutePolicy {
+            capability,
+            geometry: A3B_SLAB_ROUTE_GEOMETRY,
+            formats: MoeRouteFormats {
+                router: DType::BF16,
+                shared_selector: DType::BF16,
+                shared_gate: DType::BF16,
+                shared_up: DType::BF16,
+                shared_down: DType::BF16,
+                routed_gate_up: DType::MQ4G256V2,
+                routed_down: DType::MQ4G128V2,
+            },
+            slab_cold_codec: cold,
+            expert_keep_mask: 0,
+        }
+    }
+
+    /// The slab route's second geometry: the exact A3B tuple is served for a
+    /// slab declaration (uniform W3 with cold 1, uniform MQ4 with cold None),
+    /// while the aggregate QT44/QT53 and FP8 declarations keep refusing it
+    /// and any live/policy dim mismatch refuses. [`FIXED_ROUTE_GEOMETRY`] is
+    /// untouched (the Flash-Next assertions above still hold).
+    #[test]
+    fn slab_geometry_serves_the_exact_a3b_tuple_only() {
+        assert_eq!(
+            A3B_SLAB_ROUTE_GEOMETRY,
+            MoeRouteGeometry {
+                experts: 256,
+                top_k: 8,
+                hidden: 2048,
+                routed_intermediate: 512,
+                shared_intermediate: 512,
+            }
+        );
+        let gfx1100 = |codec: u8| matches!(codec, 0 | 1);
+        let w3 = MoeDtypes {
+            routed_gate_up: DType::MQ3I4G128R256,
+            routed_down: DType::MQ3I4G128R128,
+            ..uniform_mq4()
+        };
+        let mq4_slab = MoeDtypes {
+            routed_gate_up: DType::MQ4G256V2,
+            routed_down: DType::MQ4G128V2,
+            ..uniform_mq4()
+        };
+        let live_a3b = |policy: &MoeRoutePolicy,
+                        dtypes: &MoeDtypes<'_>,
+                        admits: Option<&dyn Fn(u8) -> bool>| {
+            slab_route_geometry_supported(
+                admits, policy, 256, 8, 2048, 512, 2048, 2048, 512, dtypes, false,
+            )
+        };
+        // Uniform W3 (cold 1) and uniform MQ4 (cold None) ride the slab K2 at A3B.
+        assert!(live_a3b(
+            &a3b_policy(MoeRouteCapability::SlabCodecGrouped, Some(1)),
+            &w3,
+            Some(&gfx1100)
+        ));
+        assert!(live_a3b(
+            &a3b_policy(MoeRouteCapability::SlabCodecGrouped, None),
+            &mq4_slab,
+            Some(&gfx1100)
+        ));
+        // Lowering trusts selection (admits None); the cold agreement is selection's.
+        assert!(live_a3b(
+            &a3b_policy(MoeRouteCapability::SlabCodecGrouped, Some(1)),
+            &w3,
+            None
+        ));
+        // A declaration that disagrees with the dtypes refuses.
+        assert!(!live_a3b(
+            &a3b_policy(MoeRouteCapability::SlabCodecGrouped, Some(3)),
+            &w3,
+            Some(&gfx1100)
+        ));
+        assert!(!live_a3b(
+            &a3b_policy(MoeRouteCapability::SlabCodecGrouped, Some(1)),
+            &mq4_slab,
+            Some(&gfx1100)
+        ));
+        // The aggregate and FP8 declarations keep the fixed geometry only.
+        for capability in [
+            MoeRouteCapability::Qt44Qt53Grouped,
+            MoeRouteCapability::Qt44Qt53GroupedSymmetric,
+            MoeRouteCapability::Fp8B128Grouped,
+        ] {
+            assert!(
+                !slab_route_geometry_supported(
+                    Some(&gfx1100),
+                    &a3b_policy(capability, Some(1)),
+                    256,
+                    8,
+                    2048,
+                    512,
+                    2048,
+                    2048,
+                    512,
+                    &w3,
+                    false,
+                ),
+                "{capability:?}"
+            );
+            assert!(
+                !grouped_route_geometry_supported(
+                    &a3b_policy(capability, None),
+                    256,
+                    8,
+                    2048,
+                    512,
+                    2048,
+                    2048,
+                    512,
+                    DType::MQ4G256V2,
+                    DType::MQ4G128V2,
+                ),
+                "{capability:?}"
+            );
+        }
+        // Any live/policy dim mismatch refuses, including a shared-width slice.
+        let slab_w3 = a3b_policy(MoeRouteCapability::SlabCodecGrouped, Some(1));
+        for (n_exp, k_top, hidden, mi, gate_up_k, down_m, down_k) in [
+            (255, 8, 2048, 512, 2048, 2048, 512),
+            (256, 7, 2048, 512, 2048, 2048, 512),
+            (256, 8, 2047, 512, 2048, 2048, 512),
+            (256, 8, 2048, 511, 2048, 2048, 512),
+            (256, 8, 2048, 512, 2047, 2048, 512),
+            (256, 8, 2048, 512, 2048, 2047, 512),
+            (256, 8, 2048, 512, 2048, 2048, 511),
+        ] {
+            assert!(
+                !slab_route_geometry_supported(
+                    Some(&gfx1100),
+                    &slab_w3,
+                    n_exp,
+                    k_top,
+                    hidden,
+                    mi,
+                    gate_up_k,
+                    down_m,
+                    down_k,
+                    &w3,
+                    false,
+                ),
+                "{n_exp} {k_top} {hidden} {mi} {gate_up_k} {down_m} {down_k}"
+            );
+        }
+        let mut sliced = slab_w3;
+        sliced.geometry.shared_intermediate = 384;
+        assert!(!live_a3b(&sliced, &w3, Some(&gfx1100)));
+        // A Flash-Next policy over A3B live dims refuses (policy and live agree or nothing).
+        assert!(!live_a3b(
+            &flash_next_policy(MoeRouteCapability::SlabCodecGrouped, 640),
+            &w3,
+            Some(&gfx1100)
         ));
     }
 

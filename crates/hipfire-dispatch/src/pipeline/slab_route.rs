@@ -30,7 +30,7 @@ use super::layer_ops::hip;
 use crate::families::moe::MoeDtypes;
 use crate::types::DispatchError;
 use rdna_compute::slab_moe::{
-    k1_rows8_cold_codec, SlabBuckets, SLAB_EXPERTS, SLAB_NARROW_MAX_LANES,
+    k1_rows8_cold_codec, SlabBuckets, SlabDecodeDims, SLAB_EXPERTS, SLAB_NARROW_MAX_LANES,
 };
 use rdna_compute::{DType, Gpu, GpuTensor};
 
@@ -133,17 +133,19 @@ fn k1_check_lanes(gpu: &Gpu, what: &str, lanes: usize) -> Result<(), DispatchErr
     Ok(())
 }
 
-/// K1 gate/up of `lanes` lanes (up to the shared per-architecture exact cap):
-/// union of `topk` and launches every non-empty bucket. `xr` `[lanes, 2560]`
-/// F32 rotated activations; `gate_out`/`up_out` `[lanes * 10, 640]` F32.
+/// K1 gate/up of `lanes` lanes (up to the shared per-architecture exact cap)
+/// at `dims`: union of `topk` and launches every non-empty bucket. `xr`
+/// `[lanes, gate_up_k]` F32 rotated activations; `gate_out`/`up_out`
+/// `[lanes * top_k, gate_up_m / 2]` F32.
 ///
 /// Wider calls require a tile-capable K1 twin before any planner mutation.
 /// One union-planner launch writes all eight-row tile descriptors; each codec
 /// projection consumes that whole window in one launch. The descriptors remain
 /// immutable across SwiGLU and are reused by [`k1_down`].
 ///
-/// One lane of an MQ4 or W3 layer on gfx1151 (unless `HIPFIRE_QWEN4_SLAB_K1_C1=0`) takes K1-C1
-/// instead: one launch for both codecs straight from `topk`, no union plan (bitwise the K1 result).
+/// One lane of a fixed-geometry MQ4 or W3 layer on gfx1151 (unless
+/// `HIPFIRE_QWEN4_SLAB_K1_C1=0`) takes K1-C1 instead: one launch for both
+/// codecs straight from `topk`, no union plan (bitwise the K1 result).
 /// E8P layers keep the K1 bucket entries.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn k1_gate_up(
@@ -155,9 +157,10 @@ pub(crate) fn k1_gate_up(
     gate_out: &GpuTensor,
     up_out: &GpuTensor,
     lanes: usize,
+    dims: SlabDecodeDims,
 ) -> Result<(), DispatchError> {
     k1_check_lanes(gpu, "k1_gate_up", lanes)?;
-    if lanes == 1 && gpu.slab_k1_c1() && k1_rows8_cold_codec(layer.cold_codec) {
+    if lanes == 1 && dims.is_fixed() && gpu.slab_k1_c1() && k1_rows8_cold_codec(layer.cold_codec) {
         return hip(gpu.mq_i4_moe_gemv_slab_c1(
             false,
             layer.buckets,
@@ -167,6 +170,7 @@ pub(crate) fn k1_gate_up(
             gate_out,
             Some(up_out),
             layer.cold_codec,
+            dims,
         ));
     }
     if lanes > K1_MAX_ROWS && !gpu.qwen4_slab_wide_twin(lanes, layer.cold_codec) {
@@ -174,7 +178,7 @@ pub(crate) fn k1_gate_up(
             "k1_gate_up: wide lanes require an admitted tile-capable K1 twin",
         ));
     }
-    hip(gpu.qwen4_slab_union_plan(topk, layer.buckets, lanes))?;
+    hip(gpu.qwen4_slab_union_plan(topk, layer.buckets, lanes, dims))?;
     hip(gpu.mq_i4_moe_gemv_slab(
         false,
         layer.buckets,
@@ -184,11 +188,13 @@ pub(crate) fn k1_gate_up(
         Some(up_out),
         lanes,
         layer.cold_codec,
+        dims,
     ))
 }
 
-/// K1 down of `lanes` lanes (up to the shared per-architecture exact cap): `xrot`
-/// `[lanes * 10, 640]` F32, `y0` `[lanes * 10, 2560]` F32 unweighted.
+/// K1 down of `lanes` lanes (up to the shared per-architecture exact cap) at
+/// `dims`: `xrot` `[lanes * top_k, down_k]` F32, `y0` `[lanes * top_k, down_m]`
+/// F32 unweighted.
 ///
 /// Narrow and wide tiled calls consume the immutable union descriptors from
 /// gate/up, without replanning after SwiGLU. K1-C1 at one lane reads `topk`
@@ -202,9 +208,10 @@ pub(crate) fn k1_down(
     xrot: &GpuTensor,
     y0: &GpuTensor,
     lanes: usize,
+    dims: SlabDecodeDims,
 ) -> Result<(), DispatchError> {
     k1_check_lanes(gpu, "k1_down", lanes)?;
-    if lanes == 1 && gpu.slab_k1_c1() && k1_rows8_cold_codec(layer.cold_codec) {
+    if lanes == 1 && dims.is_fixed() && gpu.slab_k1_c1() && k1_rows8_cold_codec(layer.cold_codec) {
         return hip(gpu.mq_i4_moe_gemv_slab_c1(
             true,
             layer.buckets,
@@ -214,6 +221,7 @@ pub(crate) fn k1_down(
             y0,
             None,
             layer.cold_codec,
+            dims,
         ));
     }
     if lanes > K1_MAX_ROWS && !gpu.qwen4_slab_wide_twin(lanes, layer.cold_codec) {
@@ -230,6 +238,7 @@ pub(crate) fn k1_down(
         None,
         lanes,
         layer.cold_codec,
+        dims,
     ))
 }
 
@@ -424,7 +433,7 @@ mod tests {
             ),
             (8, 256)
         );
-        let gate = gpu::slab_c1_launch(false);
+        let gate = gpu::slab_c1_launch(false, gpu::SlabDecodeDims::fixed());
         assert_eq!(gate.grid, [1280 / 8, 10, 1]);
         assert_eq!(gate.block, [256, 1, 1]);
         assert_eq!(
@@ -436,7 +445,7 @@ mod tests {
             ),
             (k1::GATE_UP_M, k1::GATE_UP_K, k1::TOP_K, k1::GATE_UP_M / 2)
         );
-        let down = gpu::slab_c1_launch(true);
+        let down = gpu::slab_c1_launch(true, gpu::SlabDecodeDims::fixed());
         assert_eq!(down.grid, [2560 / 8, 10, 1]);
         assert_eq!(down.block, [256, 1, 1]);
         assert_eq!(

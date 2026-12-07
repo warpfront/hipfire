@@ -15001,7 +15001,7 @@ impl Gpu {
                 return Err(hip_bridge::HipError::new(
                     0,
                     "gemm_mq4g256v2_moe_grouped_wmma: BF16 output is gfx11-only",
-                ))
+                ));
             }
         };
         // gfx1100 PM twin (`moe_grouped_k2_pm`): the F32 entry only, same kernargs.
@@ -20807,7 +20807,9 @@ impl Gpu {
             if slab && !isa {
                 return Err(hip_bridge::HipError::new(
                     1,
-                    &format!("slab A4 activations need the gfx1201 _b1s GEMM (m={m} k={k} n={batch_size})"),
+                    &format!(
+                        "slab A4 activations need the gfx1201 _b1s GEMM (m={m} k={k} n={batch_size})"
+                    ),
                 ));
             }
             // The sigmoid-gated residual epilogue lives in the hipcc V3 module's ADD
@@ -22003,7 +22005,7 @@ impl Gpu {
                 return Err(hip_bridge::HipError::new(
                     1,
                     "MQ3V25 A4 gfx1100/gfx1151 kernel requires full M/N tiles",
-                ))
+                ));
             }
         };
         self.bind_thread()?;
@@ -30534,7 +30536,8 @@ impl Gpu {
             0..512 => LdsTile::new(64, 64, 32, 64, 64, false),
             512..1024 => LdsTile::new(128, 128, 32, 64, 64, false),
             _ => {
-                return self.gemm_f16_x_f16_wmma_lds_auto(&w_view, x_f16, y, None, m, k, batch_size)
+                return self
+                    .gemm_f16_x_f16_wmma_lds_auto(&w_view, x_f16, y, None, m, k, batch_size);
             }
         };
         self.gemm_f16_x_f16_wmma_lds_tiled_ld(
@@ -37787,7 +37790,9 @@ impl Gpu {
         if k % 256 != 0 {
             return Err(hip_bridge::HipError::new(
                 0,
-                &format!("gemm_gate_up_mq4g256v2_wmma_gfx11_lloyd: K divisible by 256 required (got {k})"),
+                &format!(
+                    "gemm_gate_up_mq4g256v2_wmma_gfx11_lloyd: K divisible by 256 required (got {k})"
+                ),
             ));
         }
         if !matches!(self.arch.as_str(), "gfx1100" | "gfx1151") {
@@ -39970,7 +39975,9 @@ impl Gpu {
         if k % 256 != 0 {
             return Err(hip_bridge::HipError::new(
                 0,
-                &format!("gemm_mq4g256v2_residual_wmma_gfx11_lloyd: K divisible by 256 required (got {k})"),
+                &format!(
+                    "gemm_mq4g256v2_residual_wmma_gfx11_lloyd: K divisible by 256 required (got {k})"
+                ),
             ));
         }
         if !matches!(self.arch.as_str(), "gfx1100" | "gfx1151") {
@@ -45857,7 +45864,7 @@ impl Gpu {
                 return Err(hip_bridge::HipError::new(
                     1,
                     &format!("gemm_mq6g256v2_residual_wmma_gfx12: no {bt_b}-tile kernel"),
-                ))
+                ));
             }
         };
         let module_v2 = format!("{}_mq5v2", kname);
@@ -51929,8 +51936,9 @@ static SLAB_K2_GFX1151_E8P: SlabK2 = SlabK2 {
     code_bits: 2,
 };
 
-/// The sealed-slab NT1 K2 modules that exist per (`arch`, slab codec `codec`): gfx1100 MQ4 (0) and
-/// E8P (3), gfx1150 MQ4 (0), gfx1201 E8P (3), gfx1151 E8P (3, `qwen4_moe_iu4_sym_e8p_pm_gfx1151`,
+/// The sealed-slab NT1 K2 modules that exist per (`arch`, slab codec `codec`): gfx1100 MQ4 (0),
+/// W3 (1) and E8P (3), gfx1150 MQ4 (0), gfx1201 E8P (3), gfx1151 E8P (3,
+/// `qwen4_moe_iu4_sym_e8p_pm_gfx1151`,
 /// the gfx1100 arm with only arch-forced deltas). Inventory, NOT permission: serving selection goes through
 /// [`slab_k2_entry`] (admission-gated).
 pub(crate) fn slab_k2_metadata(arch: &str, codec: u8) -> Option<&'static SlabK2> {
@@ -51981,10 +51989,10 @@ pub(crate) fn slab_k2_raw(arch: &str, codec: u8) -> Option<(&'static str, [&'sta
 }
 
 /// The sealed-slab NT1 K2 table of slab codec `codec` on `arch` the route SERVES:
-/// [`slab_k2_metadata`] (gfx1100 MQ4 (0) and E8P (3), gfx1201 E8P (3), gfx1151 E8P (3)) restricted to
-/// what [`crate::expert_capabilities::slab_serves_codec`] admits. `None` for everything else and
-/// for every codec the central table refuses (W2 / codec 2 never, gfx1100 W3 never, gfx1151 E8P
-/// while its switch is false): a table entry is not permission.
+/// [`slab_k2_metadata`] (gfx1100 MQ4 (0), W3 (1) and E8P (3), gfx1201 E8P (3), gfx1151 E8P (3))
+/// restricted to what [`crate::expert_capabilities::slab_serves_codec`] admits. `None` for
+/// everything else and for every codec the central table refuses (W2 / codec 2 never, gfx1151
+/// E8P while its switch is false): a table entry is not permission.
 pub(crate) fn slab_k2_entry(arch: &str, codec: u8) -> Option<&'static SlabK2> {
     if !crate::expert_capabilities::slab_serves_codec(arch, codec) {
         return None;
@@ -53413,11 +53421,18 @@ impl Gpu {
         intermediate: usize,
     ) -> HipResult<()> {
         match crate::slab_moe::slab_arch_kernels(&self.arch).map(|arch| arch.arch) {
-            Some("gfx1201" | "gfx1151") => self.reserve_qwen4_moe_sym(max_rows, k_top, experts, hidden, intermediate),
-            Some(_) => self.reserve_qwen4_moe_sym_scratch(max_rows, k_top, experts, hidden, intermediate),
+            Some("gfx1201" | "gfx1151") => {
+                self.reserve_qwen4_moe_sym(max_rows, k_top, experts, hidden, intermediate)
+            }
+            Some(_) => {
+                self.reserve_qwen4_moe_sym_scratch(max_rows, k_top, experts, hidden, intermediate)
+            }
             None => Err(hip_bridge::HipError::new(
                 0,
-                &format!("reserve_qwen4_moe_sym_slab: the sealed expert-slab route is gfx1100/gfx1151/gfx1201-only, got {}", self.arch),
+                &format!(
+                    "reserve_qwen4_moe_sym_slab: the sealed expert-slab route is gfx1100/gfx1151/gfx1201-only, got {}",
+                    self.arch
+                ),
             )),
         }
     }
@@ -53548,7 +53563,15 @@ impl Gpu {
     ) -> HipResult<()> {
         match crate::slab_moe::slab_arch_kernels(&self.arch).map(|arch| arch.arch) {
             Some("gfx1201" | "gfx1151") => self.moe_scatter_stable_top10(
-                topk, counts, offsets, sorted, tiles, inverse, total_slots, experts, grouped_rows,
+                topk,
+                counts,
+                offsets,
+                sorted,
+                tiles,
+                inverse,
+                total_slots,
+                experts,
+                grouped_rows,
             ),
             Some(_) => {
                 let (module, src) = qwen4_moe_group_module_src(self.arch.as_str());
@@ -53561,7 +53584,10 @@ impl Gpu {
             }
             None => Err(hip_bridge::HipError::new(
                 0,
-                &format!("moe_scatter_stable_top10_slab: the sealed expert-slab route is gfx1100/gfx1151/gfx1201-only, got {}", self.arch),
+                &format!(
+                    "moe_scatter_stable_top10_slab: the sealed expert-slab route is gfx1100/gfx1151/gfx1201-only, got {}",
+                    self.arch
+                ),
             )),
         }
     }
@@ -53882,8 +53908,11 @@ impl Gpu {
             None => {
                 return Err(hip_bridge::HipError::new(
                     0,
-                    &format!("qwen4_moe_rotate256_i4_slab: the sealed expert-slab route is gfx1100/gfx1151/gfx1201-only, got {}", self.arch),
-                ))
+                    &format!(
+                        "qwen4_moe_rotate256_i4_slab: the sealed expert-slab route is gfx1100/gfx1151/gfx1201-only, got {}",
+                        self.arch
+                    ),
+                ));
             }
         }
         let mut candidates = self
@@ -54261,7 +54290,7 @@ impl Gpu {
                     &format!(
                         "gemm_qwen4_moe_down_iu4_sym: grouped plane of {rows} rows, launch has {grouped_rows}"
                     ),
-                ))
+                ));
             }
             None => false,
         };
@@ -54545,8 +54574,8 @@ impl Gpu {
     }
 
     /// [`Gpu::qwen4_moe_sym_nt1_gemm`] over the sealed-slab NT1 K2 entries of slab codec `codec`
-    /// on this device ([`slab_k2_entry`]: gfx1100 MQ4 (0) and E8P (3), gfx1201 E8P (3), gfx1151 E8P (3));
-    /// refuses every other arch and codec.
+    /// on this device ([`slab_k2_entry`]: gfx1100 MQ4 (0), W3 (1) and E8P (3), gfx1201 E8P (3),
+    /// gfx1151 E8P (3)); refuses every other arch and codec.
     fn qwen4_moe_sym_slab_gemm(
         &mut self,
         codec: u8,
@@ -54559,7 +54588,7 @@ impl Gpu {
             return Err(hip_bridge::HipError::new(
                 0,
                 &format!(
-                    "the sealed-slab NT1 grouped IU4 MoE entries serve MQ4 (0) and E8P (3) on gfx1100, E8P (3) on gfx1201 and E8P (3) on an admitting gfx1151 only, got codec {codec} on {}",
+                    "the sealed-slab NT1 grouped IU4 MoE entries serve MQ4 (0), W3 (1) and E8P (3) on gfx1100, E8P (3) on gfx1201 and E8P (3) on an admitting gfx1151 only, got codec {codec} on {}",
                     self.arch
                 ),
             ));
@@ -54572,7 +54601,7 @@ impl Gpu {
                 return Err(hip_bridge::HipError::new(
                     0,
                     &format!("qwen4_moe_sym_slab_gemm: no kernel contract for slab codec {other}"),
-                ))
+                ));
             }
         };
         self.qwen4_moe_sym_nt1_gemm(
@@ -55068,7 +55097,9 @@ mod tests {
                     for recording in [false, true] {
                         for capture in [false, true] {
                             assert_eq!(
-                                q8_0_exact_verify_scope(rows, admitted, prefill, recording, capture),
+                                q8_0_exact_verify_scope(
+                                    rows, admitted, prefill, recording, capture
+                                ),
                                 rows != 0 && rows <= admitted && !prefill && !recording && !capture,
                                 "rows={rows} admitted={admitted} prefill={prefill} recording={recording} capture={capture}",
                             );
@@ -56487,7 +56518,10 @@ mod tests {
                 .zip(&want)
                 .filter(|(g, w)| g.to_bits() != w.to_bits())
                 .count();
-            assert_eq!(differing, 0, "plain: builder module differs from hipcc in {differing} cells at M={m} K={k} N={n}");
+            assert_eq!(
+                differing, 0,
+                "plain: builder module differs from hipcc in {differing} cells at M={m} K={k} N={n}"
+            );
             let run_bf16 = |gpu: &mut Gpu, pm: bool| {
                 let y = gpu.zeros(&[n * m], DType::BF16).expect("BF16 y");
                 gpu.mqv2_wmma_gfx11_bt_pm(6, 8, &a, &x_gpu, &y, m, k, n, true, None, pm)
@@ -56503,7 +56537,10 @@ mod tests {
             let got = run_bf16(&mut gpu, true);
             assert!(want.iter().any(|b| *b != 0));
             let differing = got.iter().zip(&want).filter(|(g, w)| g != w).count();
-            assert_eq!(differing, 0, "bf16out: builder module differs from hipcc in {differing} bytes at M={m} K={k} N={n}");
+            assert_eq!(
+                differing, 0,
+                "bf16out: builder module differs from hipcc in {differing} bytes at M={m} K={k} N={n}"
+            );
             gpu.free_tensor(x_gpu).expect("free x");
             gpu.free_tensor(a).expect("free a");
         }
@@ -56560,7 +56597,10 @@ mod tests {
                     .zip(w)
                     .filter(|(g, w)| g.to_bits() != w.to_bits())
                     .count();
-                assert_eq!(differing, 0, "regions: builder module differs from hipcc in {differing} cells of region {region} at M={ms:?} K={k} N={n}");
+                assert_eq!(
+                    differing, 0,
+                    "regions: builder module differs from hipcc in {differing} cells of region {region} at M={ms:?} K={k} N={n}"
+                );
             }
             gpu.free_tensor(x16).expect("free x16");
             gpu.free_tensor(x_gpu).expect("free x");
@@ -58254,6 +58294,27 @@ mod route_selector_tests {
             if let Some(served) = served {
                 assert!(std::ptr::eq(served, slab_k2_metadata(arch, codec).unwrap()));
             }
+        }
+        // The gfx1100 W3 K2 is the wired image the A3B slab route launches:
+        // module, serving entries (never the `_acc` twins), 3-bit code width,
+        // and entries present in the image.
+        let w3 = slab_k2_metadata("gfx1100", 1).unwrap();
+        assert_eq!(w3.module, "qwen4_moe_iu4_sym_w3_pm_gfx1100");
+        assert_eq!(
+            w3.entries,
+            [
+                "qwen4_moe_gate_up_silu_iu4_sym_w3_pm_gfx1100",
+                "qwen4_moe_down_iu4_sym_w3_pm_gfx1100"
+            ]
+        );
+        assert_eq!(w3.image, kernels::QWEN4_MOE_IU4_SYM_W3_PM_GFX1100);
+        assert_eq!(w3.code_bits, 3);
+        for name in w3.entries {
+            assert!(!name.ends_with("_acc"), "{name}");
+            assert!(
+                contains_bytes(w3.image, format!("{name}.kd").as_bytes()),
+                "{name}.kd missing"
+            );
         }
         let halo = slab_k2_metadata("gfx1151", 3).unwrap();
         let xtx = slab_k2_metadata("gfx1100", 3).unwrap();

@@ -3015,7 +3015,7 @@ fn chain_run(
         gpu.hip
             .memset(&descriptor.buf, 0xa5, descriptor.buf.size())
             .map_err(err)?;
-        gpu.qwen4_slab_union_plan_rowtiles(topk, buckets, rows)
+        gpu.qwen4_slab_union_plan_rowtiles(topk, buckets, rows, slab_moe::SlabDecodeDims::fixed())
             .map_err(err)?;
         result.calls += 1;
         let (planner, _) =
@@ -3090,6 +3090,7 @@ fn chain_run(
                 &gate,
                 Some(&up),
                 cold_codec,
+                slab_moe::SlabDecodeDims::fixed(),
             )
             .map_err(err)?;
             let metadata =
@@ -3099,7 +3100,8 @@ fn chain_run(
                 .push(identity(gpu, metadata.symbols[0], arm)?);
         } else {
             if !tiled {
-                gpu.qwen4_slab_union_plan(&tk, buckets, 1).map_err(err)?;
+                gpu.qwen4_slab_union_plan(&tk, buckets, 1, slab_moe::SlabDecodeDims::fixed())
+                    .map_err(err)?;
                 result
                     .identities
                     .push(identity(gpu, "qwen4_slab_union_plan", arm)?);
@@ -3114,6 +3116,7 @@ fn chain_run(
                 Some(&up),
                 count,
                 cold_codec,
+                slab_moe::SlabDecodeDims::fixed(),
                 tiled.then_some(SlabK1Module::RowTiles),
             )
             .map_err(err)?;
@@ -3149,6 +3152,7 @@ fn chain_run(
                     false,
                     GATE_M,
                     count * 10,
+                    slab_moe::SLAB_TOP_K,
                 );
                 result.identities.push(identity(gpu, picked.symbol, arm)?);
             }
@@ -3162,6 +3166,7 @@ fn chain_run(
                     false,
                     GATE_M,
                     count * 10,
+                    slab_moe::SLAB_TOP_K,
                 );
                 result.identities.push(identity(gpu, picked.symbol, arm)?);
             }
@@ -3211,7 +3216,15 @@ fn chain_run(
             )?);
         } else if !tiled && actual_c1 {
             gpu.mq_i4_moe_gemv_slab_c1(
-                true, buckets, down_ptrs, &tk, &rotated, &down, None, cold_codec,
+                true,
+                buckets,
+                down_ptrs,
+                &tk,
+                &rotated,
+                &down,
+                None,
+                cold_codec,
+                slab_moe::SlabDecodeDims::fixed(),
             )
             .map_err(err)?;
             let metadata =
@@ -3230,6 +3243,7 @@ fn chain_run(
                 None,
                 count,
                 cold_codec,
+                slab_moe::SlabDecodeDims::fixed(),
                 tiled.then_some(SlabK1Module::RowTiles),
             )
             .map_err(err)?;
@@ -3262,6 +3276,7 @@ fn chain_run(
                     true,
                     DOWN_M,
                     count * 10,
+                    slab_moe::SLAB_TOP_K,
                 );
                 result.identities.push(identity(gpu, picked.symbol, arm)?);
             }
@@ -3275,6 +3290,7 @@ fn chain_run(
                     true,
                     DOWN_M,
                     count * 10,
+                    slab_moe::SLAB_TOP_K,
                 );
                 result.identities.push(identity(gpu, picked.symbol, arm)?);
             }

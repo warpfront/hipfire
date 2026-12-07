@@ -49,6 +49,7 @@ use crate::families::moe::{
 use crate::types::DispatchError;
 use rdna_compute::moe::SharedExpertActivation;
 use rdna_compute::shared_i8::SharedI8Weights;
+use rdna_compute::slab_moe::SlabDecodeDims;
 use rdna_compute::tensor_ops::{bf16_scaled_add_batched, Bf16ScaledAddBatched};
 use rdna_compute::{DType, Gpu, GpuTensor};
 
@@ -3355,6 +3356,7 @@ fn slab_gate_up(
             p.gate_batch,
             p.up_batch,
             p.batch_size,
+            SlabDecodeDims::from_routed(p.n_exp, p.k_top, p.gate_up_k, p.mi),
         )?;
         if p.recipe.bf16_round_trip() && !super::layer_ops::wide_exact_rows(gpu, p.batch_size) {
             hip(gpu.bf16_round_trip_f32(&f32_view(p.gate_batch, 0, active)))?;
@@ -3487,6 +3489,7 @@ fn slab_down(
             &rot,
             &y0,
             p.batch_size,
+            SlabDecodeDims::from_routed(p.n_exp, p.k_top, p.gate_up_k, p.mi),
         );
     }
     let xq = hip(gpu.qwen4_moe_rotate128_i4_slab(
@@ -4719,6 +4722,7 @@ pub(super) fn slowlink_k1_panel(
         p.gate_batch,
         p.up_batch,
         p.batch_size,
+        SlabDecodeDims::from_routed(p.n_exp, p.k_top, p.gate_up_k, p.mi),
     )?;
     let active = total_slots * p.mi;
     let (gate, up, rot) = (
@@ -4732,7 +4736,16 @@ pub(super) fn slowlink_k1_panel(
     hip(gpu.bf16_round_trip_f32(&rot))?;
     hip(gpu.rotate_x_mq_128_v2(p.rot_batch, p.rot_batch, p.mi, total_slots))?;
     let rot = f32_view(p.rot_batch, 0, active);
-    super::slab_route::k1_down(gpu, layer, ids, down_table, &rot, y0, p.batch_size)
+    super::slab_route::k1_down(
+        gpu,
+        layer,
+        ids,
+        down_table,
+        &rot,
+        y0,
+        p.batch_size,
+        SlabDecodeDims::from_routed(p.n_exp, p.k_top, p.gate_up_k, p.mi),
+    )
 }
 
 /// The shared expert's activation of an aggregate F32-tail tile, run by the window's prepare
