@@ -126,8 +126,10 @@ impl AttachedDraft {
 /// attention, so the replay differs from the HIP route. On the RDNA3.5 APUs
 /// ([`QWEN4_RETAINED_ARCHES`]) the plain-AR (no drafter) body is admitted: on
 /// gfx1151, measured against the HIP route, it decodes about 17% faster at 128
-/// tokens and 13% at 2048; gfx1150 and gfx1152 have no hardware run. An
-/// attached drafter (native MTP) keeps the HIP route there.
+/// tokens and 13% at 2048; gfx1150 and gfx1152 have no hardware run. On
+/// gfx1151 the native MTP head is admitted for the one-row AR step only (the
+/// multi-row verify stays eager); every other drafter, and the MTP head on
+/// gfx1150/gfx1152, keeps the HIP route.
 pub fn retained_redline_default(
     gpu_arch: &str,
     model_arch: &str,
@@ -163,7 +165,8 @@ pub fn retained_redline_default(
             .any(|arch| gpu_arch.eq_ignore_ascii_case(arch))
         && pp == 1
         && tp == 1
-        && !has_drafter
+        && (!has_drafter
+            || (draft == AttachedDraft::NativeMtp && gpu_arch.eq_ignore_ascii_case("gfx1151")))
     {
         return true;
     }
@@ -1404,10 +1407,17 @@ mod tests {
                     );
                 }
             }
-            assert!(
-                !retained_redline_default(gpu_arch, "qwen4", fn_xts, 1, 1, D::NativeMtp),
+            assert_eq!(
+                retained_redline_default(gpu_arch, "qwen4", fn_xts, 1, 1, D::NativeMtp),
+                gpu_arch == "gfx1151",
                 "{gpu_arch}"
             );
+            for draft in [D::Dflash, D::Other] {
+                assert!(
+                    !retained_redline_default(gpu_arch, "qwen4", fn_xts, 1, 1, draft),
+                    "{gpu_arch} {draft:?}"
+                );
+            }
         }
         // HIPF-254: a Flash-Next `.mq4r` stays on HIP on gfx1100; the
         // extension route still admits it on gfx1201 and admits other archs.
@@ -1451,7 +1461,7 @@ mod tests {
         let mq3 = Some(DenseWeights::Mq3V2 { symmetric: true });
         let mq3_asym = Some(DenseWeights::Mq3V2 { symmetric: false });
         let unqualified = Some(DenseWeights::Mq4V2 { symmetric: false });
-        let cells: [(&str, &str, Option<RouteSku>, Option<DenseWeights>, &[D]); 16] = [
+        let cells: [(&str, &str, Option<RouteSku>, Option<DenseWeights>, &[D]); 18] = [
             ("gfx1201", "qwen3_5", None, mq4, &[D::None, D::Dflash]),
             ("gfx1201", "qwen3_5", None, None, &[D::None]),
             ("gfx1201", "qwen3_5", None, mq3, &[D::None]),
@@ -1463,6 +1473,8 @@ mod tests {
             ("gfx1100", "qwen3_5", None, unqualified, &[]),
             ("gfx1151", "qwen3_5", None, mq4, &[]),
             ("gfx1201", "qwen4", None, None, &[D::None, D::NativeMtp]),
+            ("gfx1151", "qwen4", None, None, &[D::None, D::NativeMtp]),
+            ("gfx1150", "qwen4", None, None, &[D::None]),
             ("gfx1201", "qwen3_6_moe", Some(RouteSku::Mq4r), None, &KINDS),
             (
                 "gfx1201",
