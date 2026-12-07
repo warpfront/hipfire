@@ -230,15 +230,16 @@ impl ExpertArenaPlan {
     /// guarantees back-to-back slabs; this re-checks it per layer because the
     /// arena is one read of `[first.gate_up.offset, last.down.end)`.
     pub fn from_table(table: &ExpertSlabTable) -> Result<Self, ExpertArenaError> {
-        let mut layers = Vec::with_capacity(TRUNK_LAYERS as usize);
-        for layer in 0..TRUNK_LAYERS as usize {
+        let geometry = table.geometry();
+        let mut layers = Vec::with_capacity(geometry.trunk_layers as usize);
+        for layer in 0..geometry.trunk_layers as usize {
             let first = table
                 .slab(layer, 0)
                 .ok_or(ExpertArenaError::Noncontiguous { layer, expert: 0 })?;
             let base = first.gate_up.offset;
             let mut cursor = base;
-            let mut experts = Vec::with_capacity(EXPERTS_PER_LAYER as usize);
-            for expert in 0..EXPERTS_PER_LAYER as usize {
+            let mut experts = Vec::with_capacity(geometry.experts_per_layer as usize);
+            for expert in 0..geometry.experts_per_layer as usize {
                 let slab = table
                     .slab(layer, expert)
                     .ok_or(ExpertArenaError::Noncontiguous { layer, expert })?;
@@ -425,7 +426,8 @@ mod tests {
                 let entry = ArenaExpert {
                     format,
                     gate_up_offset: cursor,
-                    down_offset: cursor + format.gate_up_bytes(crate::expert_slabs::SlabGeometry::fn_v1()),
+                    down_offset: cursor
+                        + format.gate_up_bytes(crate::expert_slabs::SlabGeometry::fn_v1()),
                 };
                 cursor += format.slab_bytes(crate::expert_slabs::SlabGeometry::fn_v1());
                 entry
@@ -621,7 +623,11 @@ mod tests {
         assert_eq!(w3_max_read_end(2560, 640), size + 2);
         // Gate/up K2560 (20 epochs, 40 B scale rows): its last scale dword
         // (bytes 36..40) stays inside the tensor.
-        assert!(w3_max_read_end(1280, 2560) <= ExpertFormat::Mq3I4.gate_up_bytes(crate::expert_slabs::SlabGeometry::fn_v1()) + 1);
+        assert!(
+            w3_max_read_end(1280, 2560)
+                <= ExpertFormat::Mq3I4.gate_up_bytes(crate::expert_slabs::SlabGeometry::fn_v1())
+                    + 1
+        );
     }
 
     #[test]
@@ -664,12 +670,26 @@ mod tests {
     fn e8p_extents_are_the_planar_tensor_and_need_no_extra_pad() {
         let e8p = ExpertFormat::E8pI4;
         for (m, k, bytes) in [
-            (1280usize, 2560usize, e8p.gate_up_bytes(crate::expert_slabs::SlabGeometry::fn_v1())),
-            (2560, 640, e8p.down_bytes(crate::expert_slabs::SlabGeometry::fn_v1())),
+            (
+                1280usize,
+                2560usize,
+                e8p.gate_up_bytes(crate::expert_slabs::SlabGeometry::fn_v1()),
+            ),
+            (
+                2560,
+                640,
+                e8p.down_bytes(crate::expert_slabs::SlabGeometry::fn_v1()),
+            ),
         ] {
             assert_eq!(bytes, m * k / 8 * 2 + m * (k / 128) * 2);
         }
-        assert_eq!((e8p.gate_up_bytes(crate::expert_slabs::SlabGeometry::fn_v1()), e8p.down_bytes(crate::expert_slabs::SlabGeometry::fn_v1())), (870_400, 435_200));
+        assert_eq!(
+            (
+                e8p.gate_up_bytes(crate::expert_slabs::SlabGeometry::fn_v1()),
+                e8p.down_bytes(crate::expert_slabs::SlabGeometry::fn_v1())
+            ),
+            (870_400, 435_200)
+        );
         assert!(ARENA_TAIL_PAD_BYTES >= 256);
     }
 
