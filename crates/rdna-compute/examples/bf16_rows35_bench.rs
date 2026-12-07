@@ -20,7 +20,7 @@
 //!   tile:<m1t4|m2t4u10|m4t4|m4t4u5>   the all-rows x4 tiles, direct
 //!
 //!   cargo run --release -p rdna-compute --features lab --example bf16_rows35_bench -- \
-//!     [--model PATH] [--synthetic] [--rows 2,3,4] [--cases a,b] [--x4 w1o1f0p0,...] \
+//!     (--model PATH | --synthetic) [--rows 2,3,4] [--cases a,b] [--x4 w1o1f0p0,...] \
 //!     [--k4 o2f8p4,...] [--tiles] [--reps N] [--no-check] [--no-time]
 //!
 //! Timing is a hipGraph of CALLS launches over a weight ring (>= 192 MiB per matrix, so the
@@ -37,8 +37,6 @@ use std::fs::File;
 use std::os::unix::fs::FileExt;
 use std::time::Instant;
 
-const DEFAULT_MODEL: &str =
-    "/home/kaden/qcal/release-0.5.0/qwen4/quant/qwen4-35b-a3b.mq4-xts-gptq3-mq6t.hfq";
 const GUARD: usize = 64;
 const SENTINEL: u32 = 0x7fc0_beef;
 const LAYERS: usize = 40;
@@ -675,7 +673,15 @@ fn main() {
             .and_then(|i| argv.get(i + 1).cloned())
     };
     let flag = |name: &str| argv.iter().any(|a| a == name);
-    let model = arg("--model").unwrap_or_else(|| DEFAULT_MODEL.into());
+    let synthetic = flag("--synthetic");
+    let model = match arg("--model") {
+        Some(m) => m,
+        None if synthetic => String::new(),
+        None => {
+            eprintln!("bf16_rows35_bench: pass --model PATH (a Qwen4-35B-A3B .hfq) or --synthetic");
+            std::process::exit(2);
+        }
+    };
     let rows: Vec<usize> = arg("--rows")
         .unwrap_or_else(|| "2,3,4,5,6,7,8".into())
         .split(',')
