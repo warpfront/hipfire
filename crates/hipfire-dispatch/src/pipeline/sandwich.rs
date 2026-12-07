@@ -1987,11 +1987,12 @@ impl SandwichAttentionOp<'_> {
             .map_err(hip)?;
         }
         // The split-K pair indexes q, output, partials and positions by lane
-        // (grid z), so it needs batch row `r` to be lane `r`.
-        if let Some(partials) = flash_partials.filter(|_| {
-            row_lane.is_none()
-                && gpu.attention_flash_q8_0_lanes_gemma_admitted(n_heads, n_kv, hd, lane_capacity)
-        }) {
+        // (grid z), so it needs batch row `r` to be lane `r` (`row_lane.is_none()`).
+        if let Some(partials) = split_k_lanes_partials(
+            flash_partials,
+            row_lane,
+            gpu.attention_flash_q8_0_lanes_gemma_admitted(n_heads, n_kv, hd, lane_capacity),
+        ) {
             return gpu
                 .attention_flash_q8_0_lanes_gemma(
                     self.q,
@@ -3324,6 +3325,22 @@ mod windowed_q8_rows_tests {
     }
 }
 
+/// Return `flash_partials` only when [`SandwichAttentionOp::attend_lanes`] can
+/// run the split-K Gemma 4 lane pair. The split-K kernels index query, output,
+/// partials and positions by `blockIdx.z`, so they require batch row `r` to be
+/// lane `r` (`row_lane.is_none()`).
+fn split_k_lanes_partials<'a>(
+    flash_partials: Option<&'a GpuTensor>,
+    row_lane: Option<&GpuTensor>,
+    admitted: bool,
+) -> Option<&'a GpuTensor> {
+    if row_lane.is_none() && admitted {
+        flash_partials
+    } else {
+        None
+    }
+}
+
 #[cfg(test)]
 mod validation_tests {
     use super::*;
@@ -3655,5 +3672,15 @@ mod validation_tests {
             check_kv(RowsRoute::Prefill, STEPS, 0, 4, mapped(CAP / 2, 2, &short)),
             "row lanes holds 3 elements, needs 4",
         );
+    }
+
+    #[test]
+    fn split_k_lanes_rejects_mapped_rows() {
+        let partials = tensor(64);
+        let map = tensor(4);
+        assert!(split_k_lanes_partials(Some(&partials), None, true).is_some());
+        assert!(split_k_lanes_partials(Some(&partials), Some(&map), true).is_none());
+        assert!(split_k_lanes_partials(Some(&partials), None, false).is_none());
+        assert!(split_k_lanes_partials(None, None, true).is_none());
     }
 }

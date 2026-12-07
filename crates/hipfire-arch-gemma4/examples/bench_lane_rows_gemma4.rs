@@ -84,6 +84,25 @@ fn main() {
         t.elapsed().as_secs_f64() * 1e3 / iters as f64
     };
 
+    let profile_attn =
+        |gpu: &mut rdna_compute::Gpu, label: &str, f: &mut dyn FnMut(&mut rdna_compute::Gpu)| {
+            rdna_compute::profile::start();
+            f(gpu);
+            let mut per_kernel = std::collections::BTreeMap::<&str, (f64, usize)>::new();
+            for e in rdna_compute::profile::stop().unwrap_or_default() {
+                if e.category == "attention" {
+                    let k = per_kernel.entry(e.kernel).or_default();
+                    k.0 += e.time_us / 1e3;
+                    k.1 += 1;
+                }
+            }
+            let total: f64 = per_kernel.values().map(|k| k.0).sum();
+            println!("  attention kernels {label}: {total:.3} ms");
+            for (kernel, (kms, launches)) in per_kernel {
+                println!("    {kernel}: {kms:.3} ms over {launches} launches");
+            }
+        };
+
     let eager = time(&mut gpu, &mut |gpu| {
         decode_step_device(&cfg, &weights, &mut state, gpu, token, pos as u32).unwrap();
     });
@@ -128,21 +147,7 @@ fn main() {
             graph * n as f64
         );
         if profile {
-            rdna_compute::profile::start();
-            step(&mut gpu);
-            let mut per_kernel = std::collections::BTreeMap::<&str, (f64, usize)>::new();
-            for e in rdna_compute::profile::stop().unwrap_or_default() {
-                if e.category == "attention" {
-                    let k = per_kernel.entry(e.kernel).or_default();
-                    k.0 += e.time_us / 1e3;
-                    k.1 += 1;
-                }
-            }
-            let total: f64 = per_kernel.values().map(|k| k.0).sum();
-            println!("  attention kernels {n} rows: {total:.3} ms");
-            for (kernel, (kms, launches)) in per_kernel {
-                println!("    {kernel}: {kms:.3} ms over {launches} launches");
-            }
+            profile_attn(&mut gpu, &format!("{n} rows"), &mut step);
         }
     }
     // Shared verify of `rows / (draft + 1)` lanes' blocks: `draft + 1` rows
@@ -156,7 +161,7 @@ fn main() {
         let positions: Vec<usize> = (0..n).map(|r| pos + 37 * (r / block) + r % block).collect();
         let tokens: Vec<u32> = (0..n as u32).map(|r| token + r).collect();
         let mut picks = Vec::new();
-        let ms = time(&mut gpu, &mut |gpu| {
+        let mut step = |gpu: &mut rdna_compute::Gpu| {
             forward_lane_rows(
                 &cfg,
                 &weights,
@@ -175,11 +180,19 @@ fn main() {
                 None,
             )
             .unwrap();
-        });
+        };
+        let ms = time(&mut gpu, &mut step);
         println!(
             "shared verify {} lanes x {block} rows: {ms:.2} ms",
             n / block
         );
+        if profile {
+            profile_attn(
+                &mut gpu,
+                &format!("shared verify {} lanes x {block} rows", n / block),
+                &mut step,
+            );
+        }
     }
 
     // The singleton EAGLE window's drafts, and the same rows through
