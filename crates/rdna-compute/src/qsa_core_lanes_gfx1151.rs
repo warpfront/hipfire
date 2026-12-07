@@ -127,14 +127,109 @@ pub struct QsaCoreLanesGfx1151Plan {
     common: Common,
     table: LaneTable,
     skv: SkvTable,
-    /// Pool norm pointer and yarn of the lanes that pool; `None` when no lane completes a block.
-    pool: Option<(u64, crate::rope::RopeYarn)>,
-    /// Dynamic LDS of the select launch: the widest lane's pooled-capacity score row.
+    /// Pool norm pointer and yarn shared by every admitted lane (`blocks_l > 0` guarantees
+    /// every lane pools).
+    pool: (u64, crate::rope::RopeYarn),
+    /// Dynamic LDS of the select launch: the widest lane's active block score row.
     select_lds: usize,
     /// Lane 0's q / selected / output rows: every lane's rows follow consecutively.
     q0: u64,
     sel0: u64,
     out0: u64,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct QsaLanesGfx1151GpuFacts {
+    enabled: bool,
+    is_gfx1151: bool,
+    recording: bool,
+    capture: bool,
+    extent_check: bool,
+    select_exact: bool,
+    forced_serial: bool,
+}
+
+fn qsa_lanes_gfx1151_gpu_refusal(
+    facts: &QsaLanesGfx1151GpuFacts,
+    lanes: usize,
+    min_lanes: usize,
+) -> Option<&'static str> {
+    if lanes < min_lanes.max(1) || lanes > MAXL {
+        return Some("lane count outside admitted range");
+    }
+    if !facts.enabled {
+        return Some("qwen4_qsa_lanes flag is off");
+    }
+    if !facts.is_gfx1151 {
+        return Some("arch is not exact gfx1151");
+    }
+    if facts.recording {
+        return Some("replay tape is recording");
+    }
+    if facts.capture {
+        return Some("hipGraph capture is open");
+    }
+    if facts.extent_check {
+        return Some("qwen4_qsa_extent_check is enabled");
+    }
+    if facts.select_exact {
+        return Some("QWEN4_QSA_SELECT_EXACT is enabled");
+    }
+    if facts.forced_serial {
+        return Some("QSA select is forced serial");
+    }
+    None
+}
+
+/// Dynamic LDS bytes for the fused BF16 select launch from one lane's active block count.
+/// Eager-only: `qsa_select_batched` clamps `row_block_count <= blocks_l` and indexes
+/// `scores_lds` only in `0..blocks_l`, so `shape_blocks` (`pooled_capacity`) may exceed
+/// the LDS ceiling as long as `shape_blocks >= blocks_l` and `blocks_l` fits in LDS.
+fn select_lds_bytes(blocks_l: usize, shape_blocks: usize) -> Option<usize> {
+    if blocks_l == 0 || shape_blocks < blocks_l {
+        return None;
+    }
+    let lds = blocks_l.checked_mul(4)?;
+    if lds.checked_add(QSA_SELECT_BATCHED_STATIC_LDS_BYTES)? > QSA_SELECT_DYNAMIC_LDS_LIMIT_BYTES {
+        return None;
+    }
+    Some(lds)
+}
+
+/// Checks whether lane `l`'s q, selected, and output rows sit consecutively at `l` rows after
+/// lane 0 (`q0`, `sel0`, `out0`).
+#[allow(clippy::too_many_arguments)]
+fn scratch_rows_contiguous(
+    l: usize,
+    q0: u64,
+    sel0: u64,
+    out0: u64,
+    q: u64,
+    sel: u64,
+    out: u64,
+    q_width: usize,
+    capacity: usize,
+) -> bool {
+    let Some(q_off) = l
+        .checked_mul(2)
+        .and_then(|v| v.checked_mul(q_width))
+        .and_then(|v| v.checked_mul(4))
+    else {
+        return false;
+    };
+    let Some(sel_off) = l.checked_mul(capacity).and_then(|v| v.checked_mul(4)) else {
+        return false;
+    };
+    let Some(out_off) = l.checked_mul(q_width).and_then(|v| v.checked_mul(4)) else {
+        return false;
+    };
+    q0.checked_add(q_off as u64) == Some(q)
+        && sel0.checked_add(sel_off as u64) == Some(sel)
+        && out0.checked_add(out_off as u64) == Some(out)
+}
+
+fn lane_families_disjoint(families: Vec<Vec<(usize, usize)>>) -> bool {
+    families.into_iter().all(disjoint)
 }
 
 /// Admission of the per-lane QSA Core launches of 2..=[`QSA_CORE_LANES_GFX1151_MAX`] one-row
@@ -158,16 +253,16 @@ pub fn qsa_core_lanes_gfx1151_min(
     lanes: &[QsaCoreLane<'_>],
     min_lanes: usize,
 ) -> HipResult<Option<QsaCoreLanesGfx1151Plan>> {
-    if lanes.len() < min_lanes.max(1)
-        || lanes.len() > MAXL
-        || !gpu.flags.qwen4_qsa_lanes_enabled()
-        || !gpu.arch_caps.is_gfx1151()
-        || gpu.replay.is_recording()
-        || gpu.graphs.capture_mode
-        || gpu.flags.qwen4_qsa_extent_check
-        || *QWEN4_QSA_SELECT_EXACT
-        || select_forced_serial()
-    {
+    let facts = QsaLanesGfx1151GpuFacts {
+        enabled: gpu.flags.qwen4_qsa_lanes_enabled(),
+        is_gfx1151: gpu.arch_caps.is_gfx1151(),
+        recording: gpu.replay.is_recording(),
+        capture: gpu.graphs.capture_mode,
+        extent_check: gpu.flags.qwen4_qsa_extent_check,
+        select_exact: *QWEN4_QSA_SELECT_EXACT,
+        forced_serial: select_forced_serial(),
+    };
+    if qsa_lanes_gfx1151_gpu_refusal(&facts, lanes.len(), min_lanes).is_some() {
         return Ok(None);
     }
     // Admission reads metadata only: a failing validator is the per-lane path's error to
@@ -255,9 +350,11 @@ fn admit(gpu: &Gpu, lanes: &[QsaCoreLane<'_>]) -> HipResult<Option<QsaCoreLanesG
         // Select: the per-lane route is the PM score / select pair
         // (`indexed_attention_select_batch_impl` -> `indexed_attention_select_rows8` with
         // `QsaSelectPmArm::Both`, no filter trio), and the fused selector the lane kernel runs
-        // keeps its scores in LDS.
+        // keeps its active-block scores in LDS.
         qsa_select_batch_validate(s)?;
-        let lds = s.shape_blocks.checked_mul(4);
+        let Some(lds) = select_lds_bytes(blocks_l, s.shape_blocks) else {
+            return Ok(None);
+        };
         if !gpu.arch_caps.has_qwen4_parallel_qsa_gdn()
             || s.shape_blocks == 0
             || !qsa_select_pm_fits(gpu, s)
@@ -266,9 +363,6 @@ fn admit(gpu: &Gpu, lanes: &[QsaCoreLane<'_>]) -> HipResult<Option<QsaCoreLanesG
             || p.index_dim > 128
             || s.budget_blocks > QSA_SELECT_FROM_SCORES_MAX_BUDGET
             || qsa_filter_production(gpu, s, QsaSelectPmArm::Both).is_some()
-            || lds.is_none_or(|b| {
-                b + QSA_SELECT_BATCHED_STATIC_LDS_BYTES > QSA_SELECT_DYNAMIC_LDS_LIMIT_BYTES
-            })
             || s.index_heads != p.index_heads
             || s.index_dim != p.index_dim
             || s.query.buf.as_ptr() != p.index_row.buf.as_ptr()
@@ -281,7 +375,7 @@ fn admit(gpu: &Gpu, lanes: &[QsaCoreLane<'_>]) -> HipResult<Option<QsaCoreLanesG
         {
             return Ok(None);
         }
-        select_lds = select_lds.max(s.shape_blocks * 4);
+        select_lds = select_lds.max(lds);
         // Attention: the q8 split-KV route of the lane's one row
         // (`indexed_attention_attention_batch_arena` + `qsa_decode_splitkv_q8_launch_run`).
         let splits = match qsa_decode_attention_policy_for_row(gpu, a, 0) {
@@ -369,10 +463,7 @@ fn admit(gpu: &Gpu, lanes: &[QsaCoreLane<'_>]) -> HipResult<Option<QsaCoreLanesG
         let (q, sel, out) = (ptr(a.q_with_gate), ptr(a.selected), ptr(a.output));
         if l == 0 {
             (q0, sel0, out0) = (q, sel, out);
-        } else if q != q0 + (l * 2 * q_width * 4) as u64
-            || sel != sel0 + (l * a.capacity * 4) as u64
-            || out != out0 + (l * q_width * 4) as u64
-        {
+        } else if !scratch_rows_contiguous(l, q0, sel0, out0, q, sel, out, q_width, a.capacity) {
             return Ok(None);
         }
         // Table slots, in `struct QsaLanesGfx1151` order; the output joins only the overlap
@@ -405,10 +496,10 @@ fn admit(gpu: &Gpu, lanes: &[QsaCoreLane<'_>]) -> HipResult<Option<QsaCoreLanesG
         }
     }
     // Lanes never share a state tensor or a scratch row (their extents are disjoint).
-    if !families.into_iter().all(disjoint) {
+    if !lane_families_disjoint(families) {
         return Ok(None);
     }
-    let Some(common) = common else {
+    let (Some(common), Some(pool)) = (common, pool) else {
         return Ok(None);
     };
     Ok(Some(QsaCoreLanesGfx1151Plan {
@@ -466,7 +557,8 @@ impl QsaCoreLanesGfx1151Plan {
             args.as_mut_slice(),
             crate::dispatch::ReplayLaunchBindings::NONE,
         )?;
-        if let Some((norm, yarn)) = self.pool {
+        let (norm, yarn) = self.pool;
+        {
             let mut args = KernargBlob::new();
             args.push_u64(norm);
             args.push_i32(checked_i32(c.compress, "QSA lane compression")?);
@@ -588,5 +680,207 @@ impl QsaCoreLanesGfx1151Plan {
             merge.as_mut_slice(),
             crate::dispatch::ReplayLaunchBindings::NONE,
         )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn facts() -> QsaLanesGfx1151GpuFacts {
+        QsaLanesGfx1151GpuFacts {
+            enabled: true,
+            is_gfx1151: true,
+            recording: false,
+            capture: false,
+            extent_check: false,
+            select_exact: false,
+            forced_serial: false,
+        }
+    }
+
+    #[test]
+    fn gpu_and_flag_refusals() {
+        assert_eq!(qsa_lanes_gfx1151_gpu_refusal(&facts(), 2, 2), None);
+        assert_eq!(qsa_lanes_gfx1151_gpu_refusal(&facts(), MAXL, 2), None);
+        assert_eq!(qsa_lanes_gfx1151_gpu_refusal(&facts(), 1, 1), None);
+        assert!(qsa_lanes_gfx1151_gpu_refusal(&facts(), 0, 2).is_some());
+        assert!(qsa_lanes_gfx1151_gpu_refusal(&facts(), 1, 2).is_some());
+        assert!(qsa_lanes_gfx1151_gpu_refusal(&facts(), MAXL + 1, 2).is_some());
+
+        for field in [
+            "enabled",
+            "is_gfx1151",
+            "recording",
+            "capture",
+            "extent_check",
+            "select_exact",
+            "forced_serial",
+        ] {
+            let mut f = facts();
+            match field {
+                "enabled" => f.enabled = false,
+                "is_gfx1151" => f.is_gfx1151 = false,
+                "recording" => f.recording = true,
+                "capture" => f.capture = true,
+                "extent_check" => f.extent_check = true,
+                "select_exact" => f.select_exact = true,
+                _ => f.forced_serial = true,
+            }
+            assert!(qsa_lanes_gfx1151_gpu_refusal(&f, 4, 2).is_some(), "{field}");
+        }
+    }
+
+    #[test]
+    fn select_lds_budgets_from_active_blocks_not_shape_capacity() {
+        // 256K max_seq (shape_blocks = 65536) must admit when active blocks fit in LDS.
+        assert_eq!(select_lds_bytes(1, 65536), Some(4));
+        assert_eq!(select_lds_bytes(128, 65536), Some(512));
+        assert_eq!(select_lds_bytes(15360, 65536), Some(61440));
+        // Refuses zero active blocks, active blocks above the LDS ceiling, and shape < active.
+        assert_eq!(select_lds_bytes(0, 65536), None);
+        assert_eq!(select_lds_bytes(15361, 65536), None);
+        assert_eq!(select_lds_bytes(15361, 15361), None);
+        assert_eq!(select_lds_bytes(128, 64), None);
+    }
+
+    #[test]
+    fn scratch_row_contiguity_requires_consecutive_lane_order() {
+        let q_width = 6144usize;
+        let capacity = 2051usize;
+        let q_stride = (2 * q_width * 4) as u64;
+        let sel_stride = (capacity * 4) as u64;
+        let out_stride = (q_width * 4) as u64;
+        let (q0, sel0, out0) = (0x1000_0000, 0x2000_0000, 0x3000_0000);
+
+        for l in 1..MAXL {
+            assert!(scratch_rows_contiguous(
+                l,
+                q0,
+                sel0,
+                out0,
+                q0 + l as u64 * q_stride,
+                sel0 + l as u64 * sel_stride,
+                out0 + l as u64 * out_stride,
+                q_width,
+                capacity,
+            ));
+        }
+        // Misaligned q, selected, or output row declines.
+        assert!(!scratch_rows_contiguous(
+            1,
+            q0,
+            sel0,
+            out0,
+            q0 + 2 * q_stride,
+            sel0 + sel_stride,
+            out0 + out_stride,
+            q_width,
+            capacity,
+        ));
+        assert!(!scratch_rows_contiguous(
+            1,
+            q0,
+            sel0,
+            out0,
+            q0 + q_stride,
+            sel0 + 2 * sel_stride,
+            out0 + out_stride,
+            q_width,
+            capacity,
+        ));
+        assert!(!scratch_rows_contiguous(
+            1,
+            q0,
+            sel0,
+            out0,
+            q0 + q_stride,
+            sel0 + sel_stride,
+            out0 + 2 * out_stride,
+            q_width,
+            capacity,
+        ));
+        // Reversed lane order declines.
+        assert!(!scratch_rows_contiguous(
+            1,
+            q0 + q_stride,
+            sel0 + sel_stride,
+            out0 + out_stride,
+            q0,
+            sel0,
+            out0,
+            q_width,
+            capacity,
+        ));
+    }
+
+    #[test]
+    fn buffer_overlap_refusals() {
+        assert!(lane_families_disjoint(vec![
+            vec![(0x1000, 0x2000), (0x2000, 0x3000)],
+            vec![(0x4000, 0x5000), (0x6000, 0x7000)],
+        ]));
+        // Identical state buffer across two lanes declines.
+        assert!(!lane_families_disjoint(vec![
+            vec![(0x1000, 0x2000), (0x1000, 0x2000)],
+            vec![(0x4000, 0x5000), (0x6000, 0x7000)],
+        ]));
+        // Partial scratch overlap declines.
+        assert!(!lane_families_disjoint(vec![
+            vec![(0x1000, 0x2000), (0x2000, 0x3000)],
+            vec![(0x4000, 0x5001), (0x5000, 0x6000)],
+        ]));
+    }
+
+    #[test]
+    fn gfx1151_q8_attention_policy_is_splitkv_q8() {
+        let flags = std::sync::Arc::new(crate::feature_flags::FeatureFlags::for_test("gfx1151"));
+        let caps = crate::arch_caps::ArchCaps::new("gfx1151", flags);
+        assert!(matches!(
+            super::super::qsa_decode_attention_policy_with(
+                &caps,
+                QsaKvFormat::Q8,
+                256,
+                24,
+                2,
+                2051,
+                2051,
+                true,
+            ),
+            QsaDecodeAttentionPolicy::SplitKvQ8 { splits } if splits > 0
+        ));
+    }
+
+    #[test]
+    fn table_layouts_match_kernel_structs() {
+        let mut table = LaneTable::default();
+        for f in 0..10 {
+            for l in 0..MAXL {
+                table.ptrs[f][l] = ((f as u64) << 8) | l as u64;
+            }
+        }
+        for f in 0..3 {
+            for l in 0..MAXL {
+                table.ints[f][l] = (f * 16 + l) as i32;
+            }
+        }
+        let mut args = KernargBlob::new();
+        push_table(&mut args, &table.ptrs, &table.ints);
+        assert_eq!(args.as_bytes().len(), 10 * MAXL * 8 + 3 * MAXL * 4);
+
+        let mut skv = SkvTable::default();
+        for f in 0..2 {
+            for l in 0..MAXL {
+                skv.ptrs[f][l] = ((f as u64) << 12) | l as u64;
+            }
+        }
+        for f in 0..2 {
+            for l in 0..MAXL {
+                skv.ints[f][l] = (f * 32 + l) as i32;
+            }
+        }
+        let mut args = KernargBlob::new();
+        push_table(&mut args, &skv.ptrs, &skv.ints);
+        assert_eq!(args.as_bytes().len(), 2 * MAXL * 8 + 2 * MAXL * 4);
     }
 }

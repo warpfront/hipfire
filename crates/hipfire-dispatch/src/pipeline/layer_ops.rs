@@ -5998,7 +5998,8 @@ pub fn execute_indexed_attention_core_lanes(
     if gpu.arch_caps.is_gfx942() {
         return super::qsa::execute_core_lanes_gfx942(gpu, &lanes, before_launch);
     }
-    // Exact gfx1151: prologue, pool and split-KV partial over every lane, per-lane PM select.
+    // Exact gfx1151: five launches over every lane (prologue, pool, fused BF16 select,
+    // split-KV partial, merge).
     if gpu.arch_caps.is_gfx1151() {
         return super::qsa::execute_core_lanes_gfx1151(gpu, &lanes, before_launch);
     }
