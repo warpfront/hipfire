@@ -6547,11 +6547,28 @@ impl Qwen4MoeLayerRuntime {
             config.hidden_size,
             config.moe_intermediate_size,
         );
-        if config.num_experts != plan.experts.len()
-            || [rows_gate_up, hidden, mi] != [1280, 2560, 640]
-        {
+        // The slab geometry the config declares (Flash-Next v1 or Qwen4-35B-A3B
+        // v2): the guard and every byte extent below resolve from it, never
+        // from a frozen constant, so v1 computes exactly the old numbers.
+        let Some(geometry) = crate::expert_slabs::SlabGeometry::from_counts(
+            config.num_hidden_layers as u32,
+            config.num_experts as u32,
+        ) else {
             return Err(invalid(format!(
                 "layer {layer_label}: the expert slab geometry is 512 experts of [1280,2560] / [2560,640]"
+            )));
+        };
+        if config.num_experts != plan.experts.len()
+            || [rows_gate_up, hidden, mi]
+                != [
+                    geometry.gate_up_shape[0] as usize,
+                    geometry.gate_up_shape[1] as usize,
+                    geometry.down_shape[1] as usize,
+                ]
+        {
+            return Err(invalid(format!(
+                "layer {layer_label}: the expert slab geometry is {} experts of {:?} / {:?}",
+                geometry.experts_per_layer, geometry.gate_up_shape, geometry.down_shape
             )));
         }
         let arena = weights.resident(arena_ref)?;
@@ -6610,10 +6627,8 @@ impl Qwen4MoeLayerRuntime {
         let mut down_dtypes = Vec::with_capacity(config.num_experts);
         for (expert, (entry, format)) in plan.experts.iter().zip(&formats).enumerate() {
             let (gate_up_dtype, down_dtype) = dtypes_of(*format)?;
-            let (gate_up_bytes, down_bytes) = (
-                format.gate_up_bytes(crate::expert_slabs::SlabGeometry::fn_v1()),
-                format.down_bytes(crate::expert_slabs::SlabGeometry::fn_v1()),
-            );
+            let (gate_up_bytes, down_bytes) =
+                (format.gate_up_bytes(geometry), format.down_bytes(geometry));
             let absent = expert_pruned(config.kept_expert_ids(layer_label, false), expert)
                 && entry.gate_up_offset == entry.down_offset;
             if !absent
@@ -6701,9 +6716,12 @@ impl Qwen4MoeLayerRuntime {
         }
         // The D2 slab span entries: the same plan resolution the D2 default's
         // real-arm probe reads ([`cpu_slab_owner::plan_entries`]).
-        let span_entries =
-            cpu_slab_owner::plan_entries(plan, config.kept_expert_ids(layer_label, false))
-                .map_err(|error| invalid(format!("layer {layer_label}: {error}")))?;
+        let span_entries = cpu_slab_owner::plan_entries(
+            plan,
+            config.kept_expert_ids(layer_label, false),
+            geometry,
+        )
+        .map_err(|error| invalid(format!("layer {layer_label}: {error}")))?;
         let table = ExpertTable::new(metadata)
             .map_err(|error| Qwen4GpuForwardError::Dispatch(format!("expert table: {error:?}")))?;
         let mut cache = table

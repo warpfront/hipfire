@@ -173,7 +173,7 @@ impl ExpertArenaLayer {
     }
 }
 
-/// The 48 trunk layer arenas of one artifact.
+/// The trunk layer arenas of one artifact (48 for v1, 40 for Qwen4-35B-A3B).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ExpertArenaPlan {
     layers: Vec<ExpertArenaLayer>,

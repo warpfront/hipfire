@@ -925,11 +925,28 @@ impl ColdLayerSource {
             }
         };
         let (hidden, mi) = (config.hidden_size, config.moe_intermediate_size);
-        // The plan's per-format extents assume the frozen slab expert geometry,
-        // the same guard the layer build applies.
-        if config.num_experts != plan.experts.len() || [2 * mi, hidden, mi] != [1280, 2560, 640] {
+        // The plan's per-format extents assume the slab geometry the config
+        // declares (Flash-Next v1 or Qwen4-35B-A3B v2), the same guard the
+        // layer build applies.
+        let Some(geometry) = crate::expert_slabs::SlabGeometry::from_counts(
+            config.num_hidden_layers as u32,
+            config.num_experts as u32,
+        ) else {
             return Err(format!(
                 "layer {layer}: the expert slab geometry is 512 experts of [1280,2560] / [2560,640]"
+            ));
+        };
+        if config.num_experts != plan.experts.len()
+            || [2 * mi, hidden, mi]
+                != [
+                    geometry.gate_up_shape[0] as usize,
+                    geometry.gate_up_shape[1] as usize,
+                    geometry.down_shape[1] as usize,
+                ]
+        {
+            return Err(format!(
+                "layer {layer}: the expert slab geometry is {} experts of {:?} / {:?}",
+                geometry.experts_per_layer, geometry.gate_up_shape, geometry.down_shape
             ));
         }
         let arena = weights
@@ -942,15 +959,16 @@ impl ColdLayerSource {
                 plan.bytes
             ));
         }
-        let entries = cpu_slab_owner::plan_entries(plan, config.kept_expert_ids(layer, false))
-            .map_err(|error| format!("layer {layer}: {error}"))?;
+        let entries =
+            cpu_slab_owner::plan_entries(plan, config.kept_expert_ids(layer, false), geometry)
+                .map_err(|error| format!("layer {layer}: {error}"))?;
         let owners =
             cpu_slab_owner::CpuSlabOwners::new(gpu, arena, plan.bytes, entries.into_iter())
                 .map_err(|error| format!("layer {layer}: {error}"))?;
         Ok(Self {
             owner: HostSpanOwner::Slab(owners),
             codecs: ColdCodecs::Slab {
-                gpu_read_bytes: cpu_slab_owner::gpu_read_bytes(plan),
+                gpu_read_bytes: cpu_slab_owner::gpu_read_bytes(plan, geometry),
             },
             experts: config.num_experts,
         })

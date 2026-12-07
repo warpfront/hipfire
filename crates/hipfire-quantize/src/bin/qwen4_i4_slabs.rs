@@ -36,7 +36,6 @@ use std::process::ExitCode;
 use clap::{Parser, ValueEnum};
 use hipfire_arch_qwen4::expert_slabs::ExpertFormat;
 use hipfire_arch_qwen4::ExpertKeep;
-use hipfire_quantize::i4_records::I4RecordShapes;
 use hipfire_quantize::i4_slabs::{
     apply_keep_tiers, load_allocation_cold_e8p_with_keep, load_allocation_with_keep,
     size_i4_expert_slabs, uniform_formats, write_i4_expert_slabs_with_keep, AllocationSource,
@@ -265,7 +264,7 @@ fn run(args: Args) -> Result<(), String> {
         &args.manifest_e8p_sha256,
     ) {
         (Some(dir), Some(manifest), Some(sha)) => Some(
-            E8pVqDirProvider::open(dir.clone(), manifest.clone(), sha, I4RecordShapes::FN)
+            E8pVqDirProvider::open(dir.clone(), manifest.clone(), sha, geometry.record_shapes())
                 .map_err(|e| e.to_string())?,
         ),
         _ => None,

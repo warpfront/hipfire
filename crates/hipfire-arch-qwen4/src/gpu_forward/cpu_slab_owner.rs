@@ -238,14 +238,17 @@ impl CpuSlabOwners {
 
 /// Per-expert span entries of one layer's arena plan, resolved exactly as the
 /// layer build resolves them: each expert's own format (an absent, pruned
-/// expert carries the MQ4 pair and a zero-length span), its payload extents and
-/// its offsets; `kept` is the layer's `qwen4.expert_keep` row (a pruned expert
-/// with zero-byte spans is absent). The one place the plan turns into [`SlabSpanEntry`]s, shared by
-/// the layer build and the D2 default's real-arm probe. MQ2-I4 has no
+/// expert carries the MQ4 pair and a zero-length span), its payload extents at
+/// `geometry` and its offsets; `kept` is the layer's `qwen4.expert_keep` row
+/// (a pruned expert with zero-byte spans is absent). The one place the plan
+/// turns into [`SlabSpanEntry`]s, shared by the layer build and the D2
+/// default's real-arm probe. `geometry` is the guard's geometry (from the
+/// config's counts), so a 35B layer resolves its own extents. MQ2-I4 has no
 /// expert-slab route and is refused.
 pub(super) fn plan_entries(
     plan: &crate::expert_arena::ExpertArenaLayer,
     kept: Option<&[u16]>,
+    geometry: crate::expert_slabs::SlabGeometry,
 ) -> Result<Vec<SlabSpanEntry>, String> {
     plan.experts
         .iter()
@@ -260,9 +263,9 @@ pub(super) fn plan_entries(
             Ok(SlabSpanEntry {
                 absent,
                 gate_up_offset: entry.gate_up_offset,
-                gate_up_len: format.gate_up_bytes(crate::expert_slabs::SlabGeometry::fn_v1()),
+                gate_up_len: format.gate_up_bytes(geometry),
                 down_offset: entry.down_offset,
-                down_len: format.down_bytes(crate::expert_slabs::SlabGeometry::fn_v1()),
+                down_len: format.down_bytes(geometry),
                 gate_up_dtype,
                 down_dtype,
             })
@@ -275,23 +278,20 @@ pub(super) fn plan_entries(
 /// decode and `<=4`-row verify read every routed slot in place in the slot's
 /// OWN codec (the sealed slab kernels bind the per-slot codec tag; see
 /// `slab_stage`: "decode and MTP verify keep reading in place"), so a slot's
-/// traffic is its own format's gate/up and down payload: an E8P slot moves the
-/// E8P bytes, an MQ4 slot the MQ4 bytes. The figure comes from the slot's plan
-/// format (the table the GPU views are built from), never from the CPU span
-/// ranges, the CPU quant, the arena allocation or one constant for the layer.
-pub(super) fn gpu_read_bytes(plan: &crate::expert_arena::ExpertArenaLayer) -> Vec<Option<u64>> {
+/// traffic is its own format's gate/up and down payload at `geometry`: an E8P
+/// slot moves the E8P bytes, an MQ4 slot the MQ4 bytes. The figure comes from
+/// the slot's plan format (the table the GPU views are built from), never from
+/// the CPU span ranges, the CPU quant, the arena allocation or one constant for
+/// the layer.
+pub(super) fn gpu_read_bytes(
+    plan: &crate::expert_arena::ExpertArenaLayer,
+    geometry: crate::expert_slabs::SlabGeometry,
+) -> Vec<Option<u64>> {
     plan.experts
         .iter()
         .map(|entry| {
             (!entry.is_absent())
-                .then(|| {
-                    u64::try_from(
-                        entry
-                            .effective_format()
-                            .slab_bytes(crate::expert_slabs::SlabGeometry::fn_v1()),
-                    )
-                    .ok()
-                })
+                .then(|| u64::try_from(entry.effective_format().slab_bytes(geometry)).ok())
                 .flatten()
         })
         .collect()
@@ -495,7 +495,12 @@ mod tests {
             experts,
         };
         let kept: Vec<u16> = (0..timed as u16).collect();
-        let entries = plan_entries(&plan, Some(&kept)).unwrap();
+        let entries = plan_entries(
+            &plan,
+            Some(&kept),
+            crate::expert_slabs::SlabGeometry::fn_v1(),
+        )
+        .unwrap();
         assert_eq!(entries.len(), timed + 1);
         assert!(entries[timed].absent && !entries[..timed].iter().any(|entry| entry.absent));
         for (expert, entry) in entries[..timed].iter().enumerate() {
@@ -546,7 +551,7 @@ mod tests {
             }
         }
         let owners = CpuSlabOwners::from_host(&host, plan.bytes, entries.iter().copied()).unwrap();
-        let gpu_bytes = gpu_read_bytes(&plan);
+        let gpu_bytes = gpu_read_bytes(&plan, crate::expert_slabs::SlabGeometry::fn_v1());
         assert_eq!(gpu_bytes.len(), timed + 1);
         assert_eq!(gpu_bytes[timed], None, "an absent expert moves no bytes");
         assert!(
@@ -599,5 +604,100 @@ mod tests {
                 E8P_SLOT + MQ4_SLOT
             ]
         );
+    }
+
+    /// The 35B slab geometry flows through the forward path off the frozen v1
+    /// numbers: `from_counts` admits exactly the two shipped geometries, the
+    /// guard's shape triple is each geometry's own shapes (v1 keeps
+    /// 1280/2560/640), and a 256-expert 35B layer resolves contiguous arena
+    /// spans whose `gpu_read_bytes` match the spans. CPU only.
+    #[test]
+    fn slab_35b_geometry_flows_through_forward_extents() {
+        use crate::expert_arena::{ArenaExpert, ExpertArenaLayer};
+        use crate::expert_slabs::{ExpertFormat, SlabGeometry};
+
+        let v1 = SlabGeometry::fn_v1();
+        let g35 = SlabGeometry::qwen4_35b();
+        // The guard compares `[2*mi, hidden, mi]` against the geometry's
+        // shapes: v1 keeps the frozen triple, 35B its own.
+        let triple = |geometry: SlabGeometry| {
+            [
+                geometry.gate_up_shape[0] as usize,
+                geometry.gate_up_shape[1] as usize,
+                geometry.down_shape[1] as usize,
+            ]
+        };
+        assert_eq!(triple(v1), [1280, 2560, 640]);
+        assert_eq!(triple(g35), [1024, 2048, 512]);
+        // `from_counts` admits exactly the two shipped container geometries.
+        assert_eq!(SlabGeometry::from_counts(48, 512), Some(v1));
+        assert_eq!(SlabGeometry::from_counts(40, 256), Some(g35));
+        assert_eq!(SlabGeometry::from_counts(40, 512), None);
+        assert_eq!(SlabGeometry::from_counts(48, 256), None);
+        // MQ4 byte extents at each geometry (v1 unchanged, 35B computed).
+        assert_eq!(
+            (
+                ExpertFormat::Mq4Xts.gate_up_bytes(v1),
+                ExpertFormat::Mq4Xts.down_bytes(v1)
+            ),
+            (1_740_800, 870_400)
+        );
+        assert_eq!(
+            (
+                ExpertFormat::Mq4Xts.gate_up_bytes(g35),
+                ExpertFormat::Mq4Xts.down_bytes(g35)
+            ),
+            (1_114_112, 557_056)
+        );
+        // A 256-expert 35B layer (alternating MQ4/W3) resolves contiguous
+        // spans ending exactly at the plan bytes.
+        let mut experts = Vec::new();
+        let mut at = 0;
+        for expert in 0..256 {
+            let format = if expert % 2 == 0 {
+                ExpertFormat::Mq4Xts
+            } else {
+                ExpertFormat::Mq3I4
+            };
+            experts.push(ArenaExpert {
+                format,
+                gate_up_offset: at,
+                down_offset: at + format.gate_up_bytes(g35),
+            });
+            at += format.slab_bytes(g35);
+        }
+        let plan = ExpertArenaLayer {
+            file_offset: 0,
+            bytes: at,
+            experts,
+        };
+        let entries = plan_entries(&plan, None, g35).unwrap();
+        assert_eq!(entries.len(), 256);
+        assert!(!entries.iter().any(|entry| entry.absent));
+        for (expert, entry) in entries.iter().enumerate() {
+            let format = if expert % 2 == 0 {
+                ExpertFormat::Mq4Xts
+            } else {
+                ExpertFormat::Mq3I4
+            };
+            assert_eq!(
+                (entry.gate_up_len, entry.down_len),
+                (format.gate_up_bytes(g35), format.down_bytes(g35)),
+                "expert {expert}"
+            );
+            assert_eq!(entry.down_offset, entry.gate_up_offset + entry.gate_up_len);
+        }
+        assert_eq!(
+            entries.last().unwrap().down_offset + entries.last().unwrap().down_len,
+            plan.bytes
+        );
+        // `gpu_read_bytes` is each slot's own format extents at the 35B
+        // geometry, matching the spans above.
+        let gpu_bytes = gpu_read_bytes(&plan, g35);
+        assert_eq!(gpu_bytes.len(), 256);
+        for (expert, bytes) in gpu_bytes.iter().enumerate() {
+            let entry = &entries[expert];
+            assert_eq!(*bytes, Some((entry.gate_up_len + entry.down_len) as u64));
+        }
     }
 }
