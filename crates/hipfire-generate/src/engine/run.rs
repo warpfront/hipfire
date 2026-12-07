@@ -217,9 +217,8 @@ impl Job<'_> {
             spec_deferred_seed,
             ..
         } = m;
-        if let Some(reason) = runner.quarantined() {
-            let message = format!("engine mesh quarantined; process restart required: {reason}");
-            emit_active_attempt_error(stdout, Some(id), &message, "gpu", false, false);
+        if let Some(message) = runner.quarantined() {
+            emit_active_attempt_error(stdout, Some(id), message, "gpu", false, false);
             return Outcome::Served;
         }
         let (Some(state), Some(tokenizer)) = (state.as_deref_mut(), tokenizer.as_ref()) else {
@@ -251,7 +250,7 @@ impl Job<'_> {
         let reused = match super::serve::plan_reuse(state, &mut runner.records, gpus, prompt, None)
         {
             Ok(reused) => reused,
-            Err(error) => return unattested_record(stdout, id, runner, error),
+            Err(error) => return unattested_record(stdout, id, runner, gpus, error),
         };
         state.session_request_write_limit(prompt.len().saturating_add(budget).saturating_add(1));
         let t0 = Instant::now();
@@ -451,9 +450,8 @@ impl Job<'_> {
         let drafter = speculator
             .as_mut()
             .expect("load_declines checked the drafter");
-        if let Some(reason) = runner.quarantined() {
-            let message = format!("engine mesh quarantined; process restart required: {reason}");
-            emit_active_attempt_error(stdout, Some(id), &message, "gpu", false, false);
+        if let Some(message) = runner.quarantined() {
+            emit_active_attempt_error(stdout, Some(id), message, "gpu", false, false);
             return Outcome::Served;
         }
         let (Some(model), Some(tokenizer)) = (state.as_deref_mut(), tokenizer.as_ref()) else {
@@ -509,7 +507,7 @@ impl Job<'_> {
             Some(&mut **drafter),
         ) {
             Ok(reused) => reused,
-            Err(error) => return unattested_record(stdout, id, runner, error),
+            Err(error) => return unattested_record(stdout, id, runner, gpus, error),
         };
         let plan = match Plan::new(&mut **drafter, reused, &spec.config, temperature) {
             Ok(plan) => plan,
@@ -582,14 +580,12 @@ fn unattested_record(
     stdout: &mut Stdout,
     id: &str,
     runner: &mut MeshRunner,
+    gpus: &Gpus,
     error: hipfire_runtime::mesh_family::LaneTransferError,
 ) -> Outcome {
-    runner.quarantine(format!("lane record transfer: {error}"));
-    let message = format!(
-        "engine mesh quarantined; process restart required: {}",
-        runner.quarantined().unwrap_or_default()
-    );
-    emit_active_attempt_error(stdout, Some(id), &message, "gpu", false, false);
+    runner.quarantine(gpus, format!("lane record transfer: {error}"));
+    let message = runner.quarantined().unwrap_or_default();
+    emit_active_attempt_error(stdout, Some(id), message, "gpu", false, false);
     Outcome::Served
 }
 

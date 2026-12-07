@@ -3248,14 +3248,16 @@ fn main() {
                 // An engine quarantine (an unattested singleton lane-record
                 // move, or a failed mesh sync) refuses every generate, as the
                 // batch poison does: the legacy loop would run on that state.
-                if let Some(reason) = m.engine.as_ref().and_then(|e| e.quarantined()) {
+                // The message names the remedy: unload/reload for a lane
+                // transfer, a process restart for a failed mesh sync.
+                if let Some(message) = m.engine.as_ref().and_then(|e| e.quarantined()) {
                     emit_poisoned_admission_error(
                         &mut stdout,
                         id,
                         gen_attempt_id,
                         admission,
                         singleton_transfer_from_message.take(),
-                        &format!("engine mesh quarantined; process restart required: {reason}"),
+                        message,
                     );
                     continue;
                 }
