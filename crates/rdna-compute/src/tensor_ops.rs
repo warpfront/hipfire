@@ -20979,6 +20979,7 @@ mod tests {
         }
         if gpu.arch_caps.has_gfx11_plus_simt() {
             formats.push(QsaKvFormat::Q8);
+            formats.push(QsaKvFormat::Q4);
         }
         if formats.is_empty() {
             eprintln!("skip: quantized QSA K/V needs a gfx11, gfx12 or gfx942 GPU");
@@ -21197,12 +21198,12 @@ mod tests {
             let (k_rows, v_rows) = (tail(&decode_k), tail(&decode_v));
             let dequant_k = dequantize_qsa_rows(format, &k_rows, rows, kv_heads, head_dim);
             let dequant_v = dequantize_qsa_rows(format, &v_rows, rows, kv_heads, head_dim);
-            // E4M3 keeps 3 mantissa bits, Q8_0 7 bits per 32-element block. A
-            // wrong head, block or scale lands near 1.
-            let tolerance = if format == QsaKvFormat::Q8 {
-                1e-2
-            } else {
-                5e-2
+            // E4M3 keeps 3 mantissa bits, Q8_0 7 bits per 32-element block,
+            // Q4 only 3 signed bits. A wrong head, block or scale lands near 1.
+            let tolerance = match format {
+                QsaKvFormat::Q8 => 1e-2,
+                QsaKvFormat::Q4 => 0.15,
+                _ => 5e-2,
             };
             for (reference, actual, bytes, what) in [
                 (&normed, &dequant_k, &k_rows, "keys"),
