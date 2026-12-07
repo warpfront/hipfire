@@ -16,7 +16,8 @@
 // when its loads issue is free.
 //
 // What changes is the load schedule and the tiling:
-//  * NO outputs per wave share every X load (k4 ships NO = 2: X traffic, ~16x
+//  * NO outputs per wave share every X load (k4 ships NO = 2, the 35B HC block-inject NO = 1;
+//    x4 ships NO = 1, the 35B shared-expert down NO = 2: X traffic, ~16x
 //    the weight bytes in the incumbent, halves);
 //  * FG > 0 software-pipelines the first FG full 256-element groups of a wave's
 //    K slice: weights WP groups ahead, X one group ahead, the issue points
@@ -271,3 +272,44 @@ GEMV_BF16_XF32_X4_ROWS_OTILE(6, 0, 0)
 GEMV_BF16_XF32_X4_ROWS_OTILE(7, 0, 0)
 GEMV_BF16_XF32_X4_ROWS_OTILE(8, 10, 2)
 #undef GEMV_BF16_XF32_X4_ROWS_OTILE
+
+// x4, two output rows per wave, K = 512 pipelined (the 35B shared-expert down, 2048 x 512,
+// R = 2..7): two outputs share every activation load and the K = 512 slice is two fully
+// pipelined groups, which halves the wave count and the activation traffic of the one-row
+// schedule (14.5 us -> 7.4 us at R = 3). Grid = sum of ceil(M_p / 2) (`BF16_X4_OTILE_O2_ROWS` in
+// gemv.rs). R = 8 keeps the one-row entry (its pipelined schedule is the faster one there).
+#define GEMV_BF16_XF32_X4_ROWS_OTILE_O2(R)                                                  \
+    __launch_bounds__(32) extern "C" __global__ void gemv_bf16_xf32_x4_rows_otile_o2_r##R(  \
+        const unsigned short* __restrict__ W0, const unsigned short* __restrict__ W1,       \
+        const unsigned short* __restrict__ W2, const unsigned short* __restrict__ W3,       \
+        const float* __restrict__ x, float* __restrict__ y0, float* __restrict__ y1,        \
+        float* __restrict__ y2, float* __restrict__ y3, int M0, int M1, int M2, int M3,     \
+        int K) {                                                                            \
+        gemv_bf16_xf32_x4_rows_otile_body<R, 2, 2, 1>(                                      \
+            W0, W1, W2, W3, x, y0, y1, y2, y3, M0, M1, M2, M3, K, (int)blockIdx.x);         \
+    }
+GEMV_BF16_XF32_X4_ROWS_OTILE_O2(2)
+GEMV_BF16_XF32_X4_ROWS_OTILE_O2(3)
+GEMV_BF16_XF32_X4_ROWS_OTILE_O2(4)
+GEMV_BF16_XF32_X4_ROWS_OTILE_O2(5)
+GEMV_BF16_XF32_X4_ROWS_OTILE_O2(6)
+GEMV_BF16_XF32_X4_ROWS_OTILE_O2(7)
+#undef GEMV_BF16_XF32_X4_ROWS_OTILE_O2
+
+// k4, one output row per workgroup, the eight 256-element groups of a K = 8192 quarter
+// pipelined with the weights four groups ahead (the 35B HC block-inject gate, 4 x 8192): four
+// blocks instead of two, no K loop; 4.9 us -> 3.5 us at R = 3. Grid = M.
+#define GEMV_BF16_XF32_K4_ROWS_OTILE_O1(R)                                                  \
+    __launch_bounds__(128) extern "C" __global__ void gemv_bf16_xf32_k4_rows_otile_o1_r##R( \
+        const unsigned short* __restrict__ W, const float* __restrict__ x,                  \
+        float* __restrict__ y, int M, int K, float scale, int hc_act) {                     \
+        gemv_bf16_xf32_k4_rows_otile_body<R, 1, 8, 4>(W, x, y, M, K, scale, hc_act);        \
+    }
+GEMV_BF16_XF32_K4_ROWS_OTILE_O1(2)
+GEMV_BF16_XF32_K4_ROWS_OTILE_O1(3)
+GEMV_BF16_XF32_K4_ROWS_OTILE_O1(4)
+GEMV_BF16_XF32_K4_ROWS_OTILE_O1(5)
+GEMV_BF16_XF32_K4_ROWS_OTILE_O1(6)
+GEMV_BF16_XF32_K4_ROWS_OTILE_O1(7)
+GEMV_BF16_XF32_K4_ROWS_OTILE_O1(8)
+#undef GEMV_BF16_XF32_K4_ROWS_OTILE_O1

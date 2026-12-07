@@ -3280,7 +3280,20 @@ pub fn entries(arch: &str, extra_flags: &str) -> Result<Vec<KernelEntry>, Regist
                     "gemv_bf16_xf32_x4_rows_otile_r5",
                     "gemv_bf16_xf32_x4_rows_otile_r6",
                     "gemv_bf16_xf32_x4_rows_otile_r7",
-                    "gemv_bf16_xf32_x4_rows_otile_r8"
+                    "gemv_bf16_xf32_x4_rows_otile_r8",
+                    "gemv_bf16_xf32_x4_rows_otile_o2_r2",
+                    "gemv_bf16_xf32_x4_rows_otile_o2_r3",
+                    "gemv_bf16_xf32_x4_rows_otile_o2_r4",
+                    "gemv_bf16_xf32_x4_rows_otile_o2_r5",
+                    "gemv_bf16_xf32_x4_rows_otile_o2_r6",
+                    "gemv_bf16_xf32_x4_rows_otile_o2_r7",
+                    "gemv_bf16_xf32_k4_rows_otile_o1_r2",
+                    "gemv_bf16_xf32_k4_rows_otile_o1_r3",
+                    "gemv_bf16_xf32_k4_rows_otile_o1_r4",
+                    "gemv_bf16_xf32_k4_rows_otile_o1_r5",
+                    "gemv_bf16_xf32_k4_rows_otile_o1_r6",
+                    "gemv_bf16_xf32_k4_rows_otile_o1_r7",
+                    "gemv_bf16_xf32_k4_rows_otile_o1_r8"
                 ]
             );
             // Q8G256 decode-copy GEMVs of the Qwen4-35B-A3B HC mixers and their requantizer.

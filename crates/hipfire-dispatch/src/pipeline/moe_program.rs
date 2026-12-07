@@ -1452,6 +1452,10 @@ impl<'a> SealedMoeOp<'a> {
                             }
                             *self.state.natural_x16.borrow_mut() = Some(x16);
                             Ok(())
+                        } else if super::natural_few_row_gate_side_x4(gpu, params) {
+                            // The shared gate/up stage projects the router, the selector and the
+                            // shared gate/up as one few-row x4 launch.
+                            Ok(())
                         } else {
                             super::project_weight(
                                 gpu,

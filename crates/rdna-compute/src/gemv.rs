@@ -64,6 +64,27 @@ fn x4_rows_fit(
 /// template argument in `kernels/src/qwen4_gemv_bf16_xf32_otile.hip`.
 const BF16_K4_OTILE_ROWS_PER_BLOCK: usize = 2;
 
+/// Whether the k4 rows launch takes the one-output-row-per-block, pipelined-quarter entries
+/// `gemv_bf16_xf32_k4_rows_otile_o1_r<R>` (`NO = 1`, the eight groups of a K = 8192 quarter
+/// pipelined, weights four ahead): the 35B HC block-inject gate (M = 4, K = 8192) runs four blocks
+/// instead of two with no K loop (4.9 us -> 3.5 us at three rows). The HC down (M = 256) keeps the
+/// two-row entry (equal there).
+const fn bf16_k4_otile_one_row(m: usize, k: usize) -> bool {
+    k == 8192 && m <= 8
+}
+
+/// Output rows per wave of `gemv_bf16_xf32_x4_rows_otile_o2_r<R>` (the `NO` template argument in
+/// `kernels/src/qwen4_gemv_bf16_xf32_otile.hip`).
+const BF16_X4_OTILE_O2_ROWS: usize = 2;
+
+/// Whether the x4 rows launch of `rows` activation rows over `m_total` output rows of `k` takes
+/// the two-outputs-per-wave entries `gemv_bf16_xf32_x4_rows_otile_o2_r<R>`: the 35B shared-expert
+/// down (2048 x 512), R = 2..=7 (14.5 us -> 7.4 us at three rows; R = 8 stays on the one-row
+/// pipelined entry, faster there).
+const fn bf16_x4_otile_two_rows(m_total: usize, k: usize, rows: usize) -> bool {
+    k == 512 && m_total >= 1024 && rows <= 7
+}
+
 /// Rows of an AWQ scale tensor that carries the gfx1201 A4 RMSNorm producer's
 /// reciprocal planes: `[a 0..K-1][R K..2K-1][Rlo 2K..3K-1]` under shape
 /// `[K, AWQ_RCP_ROWS]`. Every other consumer reads only the first K floats.
@@ -20143,8 +20164,21 @@ impl Gpu {
                 "gemv_bf16_xf32_k4_rows_otile needs K % 32 == 0 and 2..=8 rows",
             ));
         }
+        const O1_FUNCS: [&str; 7] = [
+            "gemv_bf16_xf32_k4_rows_otile_o1_r2",
+            "gemv_bf16_xf32_k4_rows_otile_o1_r3",
+            "gemv_bf16_xf32_k4_rows_otile_o1_r4",
+            "gemv_bf16_xf32_k4_rows_otile_o1_r5",
+            "gemv_bf16_xf32_k4_rows_otile_o1_r6",
+            "gemv_bf16_xf32_k4_rows_otile_o1_r7",
+            "gemv_bf16_xf32_k4_rows_otile_o1_r8",
+        ];
         self.bind_thread()?;
-        let func = FUNCS[rows - 2];
+        let (func, rows_per_block) = if bf16_k4_otile_one_row(m, k) {
+            (O1_FUNCS[rows - 2], 1)
+        } else {
+            (FUNCS[rows - 2], BF16_K4_OTILE_ROWS_PER_BLOCK)
+        };
         self.ensure_kernel(
             "qwen4_gemv_bf16_xf32_otile",
             kernels::QWEN4_GEMV_BF16_XF32_OTILE_SRC,
@@ -20168,7 +20202,7 @@ impl Gpu {
         ];
         self.launch_maybe_blob(
             func,
-            [m.div_ceil(BF16_K4_OTILE_ROWS_PER_BLOCK) as u32, 1, 1],
+            [m.div_ceil(rows_per_block) as u32, 1, 1],
             [128, 1, 1],
             0,
             &mut params,
@@ -23385,6 +23419,7 @@ impl Gpu {
             parts,
             x,
             k,
+            1,
         )
     }
 
@@ -23417,13 +23452,28 @@ impl Gpu {
                 "gemv_bf16_xf32_x4_rows_otile needs K % 8 == 0 and 2..=8 rows",
             ));
         }
+        const O2_FUNCS: [&str; 6] = [
+            "gemv_bf16_xf32_x4_rows_otile_o2_r2",
+            "gemv_bf16_xf32_x4_rows_otile_o2_r3",
+            "gemv_bf16_xf32_x4_rows_otile_o2_r4",
+            "gemv_bf16_xf32_x4_rows_otile_o2_r5",
+            "gemv_bf16_xf32_x4_rows_otile_o2_r6",
+            "gemv_bf16_xf32_x4_rows_otile_o2_r7",
+        ];
+        let m_total: usize = parts.iter().map(|&(_, _, m)| m).sum();
+        let (func, outputs_per_wave) = if bf16_x4_otile_two_rows(m_total, k, rows) {
+            (O2_FUNCS[rows - 2], BF16_X4_OTILE_O2_ROWS)
+        } else {
+            (FUNCS[rows - 2], 1)
+        };
         self.launch_bf16_x4_rows_kernel(
-            FUNCS[rows - 2],
+            func,
             "qwen4_gemv_bf16_xf32_otile",
             kernels::QWEN4_GEMV_BF16_XF32_OTILE_SRC,
             parts,
             x,
             k,
+            outputs_per_wave,
         )
     }
 
@@ -23556,8 +23606,9 @@ impl Gpu {
         self.gemv_bf16_xf32_x4_rows_allrows([(weight, y, m), none, none, none], x, k, rows)
     }
 
-    /// Launch `func` (an incumbent `_x4_rows_r<R>` or `_x4_rows_otile_r<R>` entry,
-    /// same 14-argument ABI, one wave per output row: grid = sum of the part rows).
+    /// Launch `func` (an incumbent `_x4_rows_r<R>`, `_x4_rows_otile_r<R>` or
+    /// `_x4_rows_otile_o2_r<R>` entry, same 14-argument ABI, one wave per tile of
+    /// `outputs_per_wave` output rows: grid = sum of `ceil(part rows / outputs_per_wave)`).
     fn launch_bf16_x4_rows_kernel(
         &mut self,
         func: &str,
@@ -23566,6 +23617,7 @@ impl Gpu {
         parts: [(&GpuTensor, &GpuTensor, usize); 4],
         x: &GpuTensor,
         k: usize,
+        outputs_per_wave: usize,
     ) -> HipResult<()> {
         self.bind_thread()?;
         self.ensure_kernel(module, src, func)?;
@@ -23574,7 +23626,10 @@ impl Gpu {
         let m = parts.map(|(_, _, m)| m as i32);
         let x_ptr = x.buf.as_ptr();
         let k_val = k as i32;
-        let blocks: usize = parts.iter().map(|(_, _, m)| m).sum();
+        let blocks: usize = parts
+            .iter()
+            .map(|&(_, _, m)| m.div_ceil(outputs_per_wave))
+            .sum();
         let mut params: Vec<*mut c_void> = Vec::with_capacity(13);
         for p in &w {
             params.push(p as *const _ as *mut c_void);
@@ -26592,6 +26647,52 @@ mod lane_wmma_row_bounds_tests {
         assert!(LANE_WMMA_MIN_ROWS > FEW_ROW_ROUTE_ROWS);
         assert!(LANE_WMMA_MIN_ROWS <= WIDE_VERIFY_MAX_ROWS);
         assert_eq!(WIDE_VERIFY_MAX_ROWS, 64);
+    }
+}
+#[cfg(test)]
+mod bf16_otile_35b_route_tests {
+    use super::*;
+
+    /// The 35B shared-expert down (2048 x 512) takes the two-output entries at R = 2..=7 only;
+    /// every other shape keeps the one-row entries. The entry bodies carry the template
+    /// arguments the launcher's grid assumes.
+    #[test]
+    fn x4_two_row_route_is_the_35b_shared_down_at_two_to_seven_rows() {
+        for rows in 2..=7usize {
+            assert!(bf16_x4_otile_two_rows(2048, 512, rows), "rows {rows}");
+            assert!(
+                !bf16_x4_otile_two_rows(2048, 2048, rows),
+                "K 2048 rows {rows}"
+            );
+            assert!(
+                !bf16_x4_otile_two_rows(1281, 2048, rows),
+                "gate side rows {rows}"
+            );
+            assert!(
+                !bf16_x4_otile_two_rows(8192, 256, rows),
+                "hc up rows {rows}"
+            );
+            assert!(
+                !bf16_x4_otile_two_rows(256, 512, rows),
+                "short M rows {rows}"
+            );
+        }
+        assert!(!bf16_x4_otile_two_rows(2048, 512, 8));
+        assert!(kernels::QWEN4_GEMV_BF16_XF32_OTILE_SRC
+            .contains("gemv_bf16_xf32_x4_rows_otile_body<R, 2, 2, 1>"));
+        assert_eq!(BF16_X4_OTILE_O2_ROWS, 2);
+    }
+
+    /// The HC block-inject gate (4 x 8192) takes the one-row k4 entries at every R; the HC down
+    /// (256 x 8192) and the Flash-Next K = 10240 call keep the two-row entries.
+    #[test]
+    fn k4_one_row_route_is_the_35b_inject_gate() {
+        assert!(bf16_k4_otile_one_row(4, 8192));
+        assert!(!bf16_k4_otile_one_row(256, 8192));
+        assert!(!bf16_k4_otile_one_row(4, 10240));
+        assert!(!bf16_k4_otile_one_row(320, 10240));
+        assert!(kernels::QWEN4_GEMV_BF16_XF32_OTILE_SRC
+            .contains("gemv_bf16_xf32_k4_rows_otile_body<R, 1, 8, 4>"));
     }
 }
 
