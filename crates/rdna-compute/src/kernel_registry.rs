@@ -5044,6 +5044,13 @@ pub fn entries(arch: &str, extra_flags: &str) -> Result<Vec<KernelEntry>, Regist
         );
     }
     if arch == "gfx1201" {
+        // Qwen4 35B-A3B one-row decode gate/up at M=1024, K=2048: the same body
+        // as the gfx1100 nolds arm (no LDS x staging, no barrier).
+        add!(
+            "gemv_mq4g256v2_moe_gate_up_k8_indexed_k2048_nolds_gfx1201",
+            kernels::GEMV_MQ4G256V2_MOE_GATE_UP_K8_INDEXED_K2048_NOLDS_GFX1201_SRC,
+            ["gemv_mq4g256v2_moe_gate_up_k8_indexed_k2048_nolds_gfx1201"]
+        );
         // A3B decode norm fold: RMSNorm + FWHT rotate
         // inside the MQ4G256V2 projection GEMV that consumes it.
         add!(
@@ -12664,6 +12671,21 @@ mod tests {
                 "{module} must not be a P0 module"
             );
         }
+        // The Qwen4 35B one-row gate/up arm that drops the per-wave LDS x stage (gfx1201).
+        const GATE_UP_NOLDS_ADDED_MODULES: [&str; 1] =
+            ["gemv_mq4g256v2_moe_gate_up_k8_indexed_k2048_nolds_gfx1201"];
+        for module in GATE_UP_NOLDS_ADDED_MODULES {
+            assert!(
+                by_name.contains_key(module),
+                "missing gate/up nolds module {module}"
+            );
+            assert!(
+                !expected
+                    .lines()
+                    .any(|l| l.split('\t').next() == Some(module)),
+                "{module} must not be a P0 module"
+            );
+        }
         // The Qwen4 35B QSA prefill inside the selection budget: fp8 Q pack + output gate.
         const QSA_DENSE_FA_ADDED_MODULES: [&str; 1] = ["qsa_dense_fa_gfx1201"];
         for module in QSA_DENSE_FA_ADDED_MODULES {
@@ -13428,6 +13450,7 @@ mod tests {
                 + MOE_FRONT_ADDED_MODULES.len()
                 + MQ4RS_DECODE_ADDED_MODULES.len()
                 + NINEPATH_BF16RT_ADDED_MODULES.len()
+                + GATE_UP_NOLDS_ADDED_MODULES.len()
                 + QSA_DENSE_FA_ADDED_MODULES.len()
                 + QSA_LONG_ADDED_MODULES.len()
                 + HD64_FLASH_TILE_ADDED_MODULES.len()

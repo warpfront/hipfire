@@ -196,6 +196,11 @@ required-features = ["lab", "rdna-compute/lab"]
 name = "f1_planar_byte_oracle"
 required-features = ["lab"]
 
+# Qwen4 35B-A3B one-row routed gate/up + nine-path down byte oracle and microbench (real layers, on card).
+[[example]]
+name = "qwen4_expert_ar_oracle"
+required-features = ["lab"]
+
 
 # S3 wide-pass routed-expert byte oracle + A/B (production vs g32 gate/up on real expert tensors).
 [[example]]

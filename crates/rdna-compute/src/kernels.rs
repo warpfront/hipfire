@@ -3649,6 +3649,20 @@ pub const GEMV_MQ4G256V2_MOE_GATE_UP_K8_INDEXED_K2048_NOLDS_GFX1100_SRC: &str = 
     include_str!("../../../kernels/src/gemv_mq4g256v2_moe_gate_up_k8_indexed.hip")
 );
 
+/// Exact-shape gfx1201 twin of
+/// [`GEMV_MQ4G256V2_MOE_GATE_UP_K8_INDEXED_K2048_NOLDS_GFX1100_SRC`]: the same
+/// translation unit with the same `HIPFIRE_MQ4V2_GATE_UP_NOLDS` arm (no LDS x
+/// staging, no barrier, dead rows exit before any work), so the per-lane
+/// arithmetic is the incumbent's expression for expression. Symbol
+/// `gemv_mq4g256v2_moe_gate_up_k8_indexed_k2048_nolds_gfx1201`; the host
+/// selects it on exact gfx1201 for M=1024, K=2048 (Qwen4 35B-A3B one-row
+/// decode).
+pub const GEMV_MQ4G256V2_MOE_GATE_UP_K8_INDEXED_K2048_NOLDS_GFX1201_SRC: &str = concat!(
+    "#define HIPFIRE_MQ4V2_GATE_UP_KERNEL gemv_mq4g256v2_moe_gate_up_k8_indexed_k2048_nolds_gfx1201\n",
+    "#define HIPFIRE_MQ4V2_GATE_UP_NOLDS 1\n",
+    include_str!("../../../kernels/src/gemv_mq4g256v2_moe_gate_up_k8_indexed.hip")
+);
+
 /// MQ6G256V2 (qt=47) sister of [`GEMV_MQ4G256V2_MOE_GATE_UP_K8_INDEXED_SRC`].
 /// Same grid/ABI/output split; only group stride (200 B) and 6-bit payload
 /// decode change. V1 f32 header must not collapse into this dual-half path.
@@ -12137,6 +12151,19 @@ mod mqv2_moe {
         assert!(
             GEMV_MQ4G256V2_MOE_GATE_UP_K8_INDEXED_K2048_NOLDS_GFX1100_SRC
                 .contains("void HIPFIRE_MQ4V2_GATE_UP_KERNEL(")
+        );
+        assert!(GEMV_MQ4G256V2_MOE_GATE_UP_K8_INDEXED_K2048_NOLDS_GFX1201_SRC.contains(
+            "#define HIPFIRE_MQ4V2_GATE_UP_KERNEL gemv_mq4g256v2_moe_gate_up_k8_indexed_k2048_nolds_gfx1201"
+        ));
+        assert!(
+            GEMV_MQ4G256V2_MOE_GATE_UP_K8_INDEXED_K2048_NOLDS_GFX1201_SRC
+                .contains("#define HIPFIRE_MQ4V2_GATE_UP_NOLDS 1")
+        );
+        // The gfx1201 twin is the same body as the gfx1100 one: only the symbol differs.
+        assert_eq!(
+            GEMV_MQ4G256V2_MOE_GATE_UP_K8_INDEXED_K2048_NOLDS_GFX1201_SRC
+                .replace("_nolds_gfx1201", "_nolds_gfx1100"),
+            GEMV_MQ4G256V2_MOE_GATE_UP_K8_INDEXED_K2048_NOLDS_GFX1100_SRC
         );
         assert!(GEMV_MQ4G256V2_MOE_NINEPATH_D4_SRC.contains("void HIPFIRE_MQ4V2_NINEPATH_KERNEL("));
         assert!(GEMV_MQ4G256V2_MOE_NINEPATH_D4_SRC

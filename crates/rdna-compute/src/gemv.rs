@@ -16657,8 +16657,23 @@ impl Gpu {
         //
         // Measured on Ornith 1.5 with Q8 EF and retained PM4 replay: the
         // complete admitted gfx1100 stack improved 241.002 -> 246.167 tok/s.
-        let use_nolds = self.arch_caps.is_gfx1100() && m == 1024 && k == 2048;
-        if use_nolds {
+        //
+        // gfx1201 takes the same arm on the same exact shape (Qwen4 35B-A3B
+        // one-row decode): the per-lane arithmetic is the incumbent's, token for
+        // token, and the launch drops the 8 KiB LDS x stage every wave repeated
+        // (4096 waves, 8 KiB each, against 8.9 MB of weights). The dequant chain
+        // is untouched, so the outputs are bit-identical to the generic kernel
+        // (real-layer oracle: qwen4_expert_ar_oracle).
+        let nolds_gfx1100 = self.arch_caps.is_gfx1100() && m == 1024 && k == 2048;
+        let nolds_gfx1201 = self.arch_caps.is_gfx1201() && m == 1024 && k == 2048;
+        let use_nolds = nolds_gfx1100 || nolds_gfx1201;
+        if nolds_gfx1201 {
+            self.ensure_kernel(
+                "gemv_mq4g256v2_moe_gate_up_k8_indexed_k2048_nolds_gfx1201",
+                kernels::GEMV_MQ4G256V2_MOE_GATE_UP_K8_INDEXED_K2048_NOLDS_GFX1201_SRC,
+                "gemv_mq4g256v2_moe_gate_up_k8_indexed_k2048_nolds_gfx1201",
+            )?;
+        } else if nolds_gfx1100 {
             self.ensure_kernel(
                 "gemv_mq4g256v2_moe_gate_up_k8_indexed_k2048_nolds_gfx1100",
                 kernels::GEMV_MQ4G256V2_MOE_GATE_UP_K8_INDEXED_K2048_NOLDS_GFX1100_SRC,
@@ -16691,7 +16706,9 @@ impl Gpu {
         ];
         // Same 136 B/group stride as qt13, so the qt13 byte estimate is exact.
         let bytes = 8 * (crate::profile::gemv_hfq4g256_bytes(m, k) + m * 4);
-        let func_name = if use_nolds {
+        let func_name = if nolds_gfx1201 {
+            "gemv_mq4g256v2_moe_gate_up_k8_indexed_k2048_nolds_gfx1201"
+        } else if nolds_gfx1100 {
             "gemv_mq4g256v2_moe_gate_up_k8_indexed_k2048_nolds_gfx1100"
         } else {
             "gemv_mq4g256v2_moe_gate_up_k8_indexed"
