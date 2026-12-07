@@ -568,10 +568,10 @@ pub fn window_route_of(weights: &[hipfire_runtime::weight_manifest::WeightEntry]
 }
 
 /// Whether the sealed route of `layout` serves the routed-expert geometry of `config`: a slab
-/// artifact's expert-slab route always declares its route policy, the aggregate QT44/QT53 route
+/// artifact's expert-slab route and the aggregate QT44/QT53 route declare their route policy
 /// only for the geometry the sealed grouped kernels were built for
 /// ([`hipfire_dispatch::families::moe::sealed_grouped_route_geometry`]: Flash-Next, 512 experts,
-/// top-10, hidden 2560, routed width 640). A QT44/QT53 layer of any other geometry
+/// top-10, hidden 2560, routed width 640). A QT44/QT53 or slab layer of any other geometry
 /// (Qwen4-35B-A3B: 256 experts, top-8, hidden 2048, routed width 512) declares no route policy,
 /// so every S1 tile call refuses it ("the call declares neither the sealed expert-slab nor the
 /// aggregate QT44/QT53 route") and the load would run the incumbent route at the S1 tile's chunk
@@ -5287,7 +5287,8 @@ mod tests {
     /// width 640) is served on every route, the Qwen4-35B-A3B geometry (256 experts, top-8,
     /// hidden 2048, routed width 512) declares no sealed route policy, so its aggregate
     /// layout is declined by `preflight` (the shape's `sealed_route`, before the source header
-    /// scan, the link probe and any S1 charge; a slab layout would still declare one) as an
+    /// scan, the link probe and any S1 charge; a slab layout is still admitted by the shape
+    /// but its tile calls then declare no grouped route) as an
     /// unsupported mode, never a capacity refusal.
     #[test]
     fn slowlink_admission_declines_a_geometry_with_no_sealed_grouped_route() {

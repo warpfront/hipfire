@@ -1316,12 +1316,12 @@ pub(crate) fn dense_ref<'a>(
 ///
 /// `None` is the declaration of a geometry the sealed fixed-shape grouped
 /// kernels were not built for ([`sealed_grouped_route_geometry`]: the
-/// Flash-Next 512-expert / top-10 / 2560 / 640 shape): a QT44/QT53 layer of any
+/// Flash-Next 512-expert / top-10 / 2560 / 640 shape): a QT44/QT53 or slab layer of any
 /// other expert geometry (Qwen4-35B-A3B: 256 experts, top-8, hidden 2048,
 /// intermediate 512) declares no route policy, so dispatch lowers it through
 /// the generic k8 route and the QT44/QT53 routed-down fallback instead of
-/// refusing it.  The slab and stock-FP8 declarations keep their policy so the
-/// dispatch seal refuses a geometry they do not serve.
+/// refusing it. The stock-FP8 declaration keeps its policy so the
+/// dispatch seal refuses a geometry it does not serve.
 ///
 /// `slab_cold_codec` is a sealed expert-slab layer's cold codec id (W3 = 1,
 /// E8P = 3), read from the layer's load-time slab metadata
@@ -1372,15 +1372,15 @@ pub(crate) fn qwen4_route_geometry(config: &Qwen4Config) -> MoeRouteGeometry {
 }
 
 /// Whether a layer of `capability` over `geometry` declares a [`MoeRoutePolicy`]
-/// ([`qwen4_route_policy`] is `Some`): always for the slab and stock-FP8
-/// declarations, and for a QT44/QT53 declaration exactly when the sealed grouped
+/// ([`qwen4_route_policy`] is `Some`): always for the stock-FP8 declaration,
+/// and for a QT44/QT53 or slab declaration exactly when the sealed grouped
 /// kernels serve the geometry ([`sealed_grouped_route_geometry`]).
 pub(crate) fn qwen4_declares_route_policy(
     capability: MoeRouteCapability,
     geometry: MoeRouteGeometry,
 ) -> bool {
     !capability.is_qt44_qt53_grouped()
-        || capability.is_slab()
+        || (capability.is_slab() && sealed_grouped_route_geometry(geometry))
         || sealed_grouped_route_geometry(geometry)
 }
 
@@ -5128,7 +5128,8 @@ impl Qwen4MoeLayerRuntime {
 
     /// The generic-route symmetric expert capability this layer binds into its prefill MoE
     /// ([`generic_route_expert_iu4`]): `None` for every layer that declares a sealed route
-    /// policy (Flash-Next geometry, slab, stock FP8) and for any layer not verified symmetric.
+    /// policy (Flash-Next geometry, stock FP8) and for any layer not verified symmetric;
+    /// slab layers never bind it, at any geometry.
     ///
     /// `verify_window` is a few-row window: 2..=`Gpu::few_row_limit` physical rows, the bound of
     /// the decode-exact few-row routes (8, or the eager verify scope's wider rows). That is the
@@ -25693,9 +25694,9 @@ mod moe_35b_forward_tests {
     }
 
     /// The sealed fixed-shape grouped route is declared for Flash-Next exactly as before and
-    /// not for the 35B, whose QT44/QT53 layers lower through the generic route; the slab and
-    /// stock-FP8 declarations keep their policy at every geometry so dispatch refuses them
-    /// loudly rather than serving them generically.
+    /// not for the 35B, whose QT44/QT53 and slab layers lower through the generic route;
+    /// the stock-FP8 declaration keeps its policy at every geometry so dispatch refuses
+    /// it loudly rather than serving it generically.
     #[test]
     fn only_the_flash_next_geometry_declares_the_sealed_qt44_qt53_policy() {
         let flash_next = qwen4_route_geometry(&compact_test_config());
@@ -25723,17 +25724,19 @@ mod moe_35b_forward_tests {
         for capability in [
             MoeRouteCapability::Qt44Qt53Grouped,
             MoeRouteCapability::Qt44Qt53GroupedSymmetric,
+            MoeRouteCapability::SlabCodecGrouped,
         ] {
             assert!(qwen4_declares_route_policy(capability, flash_next));
             assert!(!qwen4_declares_route_policy(capability, moe_35b));
         }
-        for capability in [
-            MoeRouteCapability::SlabCodecGrouped,
+        assert!(qwen4_declares_route_policy(
             MoeRouteCapability::Fp8B128Grouped,
-        ] {
-            assert!(qwen4_declares_route_policy(capability, flash_next));
-            assert!(qwen4_declares_route_policy(capability, moe_35b));
-        }
+            flash_next
+        ));
+        assert!(qwen4_declares_route_policy(
+            MoeRouteCapability::Fp8B128Grouped,
+            moe_35b
+        ));
     }
 
     /// Route selection of the generic-route symmetric-IU4 (A4) expert capability: bound exactly for
