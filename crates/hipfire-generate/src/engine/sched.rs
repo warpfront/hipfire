@@ -1485,6 +1485,18 @@ mod tests {
     }
 
     #[test]
+    fn a_non_joinable_prompt_at_the_front_does_not_block_later_joint_prompts() {
+        let reference = alone();
+        let (b, ended) = joint_burst(|b| b.no_join = vec![0]);
+        assert!(ended.iter().all(|e| matches!(e.exit, Exit::Finished(_))));
+        assert_eq!(joints(&b), [vec![1, 2, 3]]);
+        assert!(b.calls.contains(&Call::Prefill(0)));
+        for (idx, tokens) in reference.iter().enumerate() {
+            assert_eq!(&b.emitted[&idx], tokens, "request {idx}");
+        }
+    }
+
+    #[test]
     fn the_row_budget_and_the_free_lanes_bound_a_joint_prefill() {
         let reference = alone();
         // 7 + 5 rows fit 12, the next 10 do not: that prompt takes the

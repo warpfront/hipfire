@@ -2001,8 +2001,9 @@ fn commit_with_proto(
 /// wave of k prompts saves the fixed per-forward cost of k - 1 singletons, but every prompt
 /// waits for the whole wave: it lowers the mean time to first token only while that wave is
 /// shorter than the singletons' mean wait, `s * (k + 1) / 2`. gfx1151 (HIPF-675 `fn_prefill_g0`
-/// bench, joint wave over the mean serial wait): k=2 at 45/128/256 rows 0.95/0.96/0.97, k=4 at
-/// 45/178/256 rows 0.82/0.84/0.88; at 384..1100 rows 1.00..1.25 (Loki HIPF-957 S1: 3x1.1k).
+/// bench, joint wave over the mean serial wait): k=4 at 45 rows 0.8312 (run p8); k=2 at
+/// 128/256 rows 0.9567/0.9679 and k=4 at 256 rows 0.8805; at 384..1100 rows 0.9969..1.2522
+/// (run p10; Loki HIPF-957 S1: 3x1.1k).
 // selector-receipt: receipts/selectors/qwen4_joint_prompt_max_rows.json
 pub(crate) const JOINT_PROMPT_MAX_ROWS: usize = 256;
 

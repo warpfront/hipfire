@@ -112,7 +112,12 @@ impl MeshFamily for RaonBundle {
         self.session_begin(device(gpus)?, prompt, reused, SessionRoute::Ar)
     }
 
-    fn next_prompt_rows(&mut self, _gpus: &mut Gpus, prompt: &[u32]) -> Result<usize> {
+    fn next_prompt_rows(
+        &mut self,
+        _gpus: &mut Gpus,
+        prompt: &[u32],
+        _limit: usize,
+    ) -> Result<usize> {
         let pos = self.n_tokens();
         Ok(self.session_piece_end(pos, prompt.len())? - pos)
     }
