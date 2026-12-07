@@ -9548,8 +9548,12 @@ impl Gpu {
     }
 
     /// Blocking D→H copy of `src`'s first `dst.len()` bytes, ordered on
-    /// [`Self::steady_copy_stream`] and read with one wait on that stream (the blocking
-    /// null-stream copy when there is none), then [`Self::take_device_wait_error`].
+    /// [`Self::steady_copy_stream`] (the legacy null stream when there is none) and read with
+    /// one wait on that stream, then [`Self::take_device_wait_error`]. Outside capture and
+    /// recording the copy lands in the reusable pinned buffer on either stream, so `dst` (often
+    /// a caller's stack array) is never the destination of a HIP copy: on a stream-less hetero
+    /// MTP head a blocking pageable `hipMemcpy` into the draft's stack array was found written
+    /// over the next frame (#1295).
     #[track_caller]
     pub fn dtoh_stream_ordered(
         &self,
@@ -9560,8 +9564,15 @@ impl Gpu {
         let pinned_ok = self.steady_readback_pinned_on
             && !self.graphs.capture_mode
             && !self.replay.is_recording();
-        match self.steady_copy_stream() {
-            Some(stream) if pinned_ok => {
+        let stream = self.steady_copy_stream();
+        match stream {
+            _ if pinned_ok => {
+                if stream.is_none() {
+                    hip_bridge::null_stream::note(
+                        "hipMemcpyAsync D2H pinned readback",
+                        std::panic::Location::caller(),
+                    );
+                }
                 // Land in the reusable pinned buffer (non-blocking async copy), one stream
                 // wait, then copy out: no pageable staging.
                 let mut guard = self
@@ -9575,7 +9586,7 @@ impl Gpu {
                     *guard = Some(self.hip.transfer_buffer(need.max(64 * 1024))?);
                 }
                 let buf = guard.as_mut().expect("pinned readback buffer");
-                buf.download_async(&self.hip, src, 0, need, Some(stream))?;
+                buf.download_async(&self.hip, src, 0, need, stream)?;
                 buf.complete(&self.hip)?;
                 dst.copy_from_slice(&buf.as_bytes_mut()[..need]);
             }
@@ -12517,6 +12528,49 @@ mod tests {
             Ok(gpu) => Some((gpu, guard)),
             Err(_) => None,
         }
+    }
+
+    /// #1295: a `Gpu` with no steady-copy stream (the hetero MTP head's device) still reads
+    /// back through the pinned buffer and copies out on the host, so a caller's stack array is
+    /// never the destination of a blocking pageable `hipMemcpy`. Installing a stream afterwards
+    /// moves the same buffer to it.
+    #[test]
+    fn dtoh_stream_ordered_without_stream_lands_in_pinned_buffer() {
+        let Some((mut gpu, _guard)) = try_gpu() else {
+            eprintln!("skip: no GPU");
+            return;
+        };
+        if !gpu.steady_readback_pinned_on {
+            eprintln!("skip: {}=0", super::STEADY_READBACK_PINNED_ENV);
+            return;
+        }
+        assert!(
+            gpu.steady_copy_stream().is_none(),
+            "a fresh Gpu has no steady-copy stream"
+        );
+        let payload: [u8; 72] = std::array::from_fn(|i| (i as u8).wrapping_mul(7).wrapping_add(3));
+        let t = gpu.upload_raw(&payload, &[payload.len()]).expect("upload");
+
+        let mut top = [0u8; 72];
+        gpu.dtoh_stream_ordered(&mut top, &t.buf)
+            .expect("null-stream readback");
+        assert_eq!(top, payload);
+        assert!(
+            gpu.steady_readback_pinned
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .is_some(),
+            "the null-stream readback must land in the pinned buffer"
+        );
+
+        gpu.ensure_capture_stream().expect("install a stream");
+        assert!(gpu.steady_copy_stream().is_some());
+        let mut again = [0u8; 72];
+        gpu.dtoh_stream_ordered(&mut again, &t.buf)
+            .expect("stream readback after the null stream");
+        assert_eq!(again, payload);
+
+        gpu.free_tensor(t).ok();
     }
 
     /// The CPU-executed offload path reads spilled weight bytes through
