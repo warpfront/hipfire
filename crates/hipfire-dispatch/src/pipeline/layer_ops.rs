@@ -2988,7 +2988,7 @@ pub fn execute_hyper_write_then_read(
         && !write.state_bf16
         && !read.state_bf16
         && write.branches == 4
-        && write.hidden == 2560
+        && rdna_compute::tensor_ops::hyper_write_norm_hidden_supported(gpu, write.hidden)
         && read.hidden == write.hidden
         && read.branches == write.branches
         && read.input.buf.as_ptr() == write.output.buf.as_ptr();

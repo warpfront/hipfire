@@ -1315,6 +1315,40 @@ fn pointer_effects(kernel: &str) -> Option<Vec<PointerEffect>> {
         return Some(vec![read(0), read(8), write(16)]);
     }
 
+    // Qwen4 35B HC write + next read norm at hidden 2048 (11 pointers, 3 i32 = 100 B, padded 112):
+    // input r, mixed r, gates r, quarters_in r (null when unused), output w, norm_weight r,
+    // normalized w, next_norm r, next_inject r, quarters_out w (null when unused), clear w (null
+    // when unused). `output` may alias `input` (streams written in place): the merged access is
+    // a write.
+    if kernel == "hyper_write_norm_h2048_f32" {
+        return Some(vec![
+            read(0),
+            read(8),
+            read(16),
+            read(24),
+            write(32),
+            read(40),
+            write(48),
+            read(56),
+            read(64),
+            write(72),
+            write(80),
+        ]);
+    }
+    // Qwen4 35B HC read norm + paired gate GEMV in one launch at hidden 2048 (7 pointers, 2 i32 =
+    // 64 B): input r, norm_weight r, gate_weight r, normalized w, gates w, quarter scratch w,
+    // row counters w (atomics, reset by the last block).
+    if kernel == "hyper_norm_gate_k4_outputs_h2048_f32" {
+        return Some(vec![
+            read(0),
+            read(8),
+            read(16),
+            write(24),
+            write(32),
+            write(40),
+            write(48),
+        ]);
+    }
     if kernel == "moe_router_softmax_topk_k8_wave64_exact_shared_silu_mq_rotate" {
         return Some(vec![
             read(0),
@@ -2303,6 +2337,12 @@ fn expected_kernarg_bytes(kernel: &str) -> Option<usize> {
         || kernel == "moe_router_softmax_topk_k8_wave_bf16rt"
     {
         return Some(32);
+    }
+    if kernel == "hyper_write_norm_h2048_f32" {
+        return Some(112);
+    }
+    if kernel == "hyper_norm_gate_k4_outputs_h2048_f32" {
+        return Some(64);
     }
     match kernel {
         "softmax_f32" => Some(16),
@@ -9482,6 +9522,8 @@ mod tests {
         "moe_router_softmax_topk_k8_wave64",
         "moe_router_softmax_topk_k8_wave64_bf16rt",
         "moe_router_softmax_topk_k8_wave_bf16rt",
+        "hyper_write_norm_h2048_f32",
+        "hyper_norm_gate_k4_outputs_h2048_f32",
         "moe_router_softmax_topk_k8_wave64_exact",
         "moe_router_softmax_topk_k8_wave64_exact_shared_silu_mq_rotate",
         "fused_silu_mul_mq_rotate",

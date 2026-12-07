@@ -8024,6 +8024,12 @@ pub const QWEN4_GEMV_BF16_XF32_ALLROWS_SRC: &str =
 /// (same per-lane chains, fold, pairing tree and epilogue). Standalone source.
 pub const QWEN4_GEMV_BF16_XF32_DEC35_SRC: &str =
     include_str!("../../../kernels/src/qwen4_gemv_bf16_xf32_dec35.gfx1201.hip");
+/// Module `qwen4_hyper_write_norm_h2048` (exact gfx1201): `hyper_write_norm_h2048_f32`, the
+/// `hyper_write_norm_f32` HC write + next-read norm (+ next write's k4 gate quarters, + absorbed
+/// clear) of `qwen4_gemv_bf16_xf32.hip` at the Qwen4 35B stream width (hidden 2048). Same
+/// expressions and orders at eight columns per thread; standalone source.
+pub const QWEN4_HYPER_WRITE_NORM_H2048_SRC: &str =
+    include_str!("../../../kernels/src/qwen4_hyper_write_norm_h2048.gfx1201.hip");
 /// Module `qsa_pooled_bf16_mirror` (`HIPFIRE_QWEN4_QSA_POOLED_BF16`, exact
 /// gfx1151): `qsa_pooled_f32_to_bf16_mirror`, the lossless high-half copy of
 /// the BF16-rounded F32 pooled index keys, and the lab exactness probe

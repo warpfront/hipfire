@@ -2352,7 +2352,12 @@ extern "C" __global__ __launch_bounds__(256) void hyper_norm_gate_f32(
 // `input` is the HC streams (BF16 bits when `state_bf16`); `gate_weight` is the write's BF16
 // [4, 4 * hidden] block_inject.  Not for recording / graph capture (the counters are one
 // persistent buffer per Gpu); the dispatch pairing guards that.
-template <typename T>
+//
+// `HIDDEN` is the stream width: 2560 (`hyper_norm_gate_k4_outputs_f32`, the Flash-Next
+// 2560-wide mixer) or 2048 (`hyper_norm_gate_k4_outputs_h2048_f32`, the Qwen4 35B mixer). U =
+// HIDDEN / 256 is each thread's column count and each gate-quarter lane's `s` extent (10 or 8);
+// every expression, loop order and reduction is the same text at either width.
+template <typename T, int HIDDEN>
 static __device__ __forceinline__ void hyper_norm_gate_k4_branch(
     const T* input,
     const __hip_bfloat16* norm_weight,
@@ -2361,7 +2366,8 @@ static __device__ __forceinline__ void hyper_norm_gate_k4_branch(
     float* gates,
     float* scratch,
     unsigned int* counters) {
-    constexpr int hidden = 2560;
+    constexpr int hidden = HIDDEN;
+    constexpr int U = HIDDEN / 256;
     constexpr int wide = 4 * hidden;
     const int branch = (int)blockIdx.x;
     const int row = (int)blockIdx.y;
@@ -2374,22 +2380,22 @@ static __device__ __forceinline__ void hyper_norm_gate_k4_branch(
     __shared__ __align__(16) unsigned short xsb[hidden];
     __shared__ unsigned int last_block;
     // Gate row `wave`, quarter `branch`: weights up front (waves 0..3).
-    uint4 wv[10];
+    uint4 wv[U];
     if (wave < 4) {
         const unsigned short* w_row =
             gate_weight + (size_t)wave * wide + weight_offset + lane * 8;
 #pragma unroll
-        for (int s = 0; s < 10; ++s) wv[s] = *(const uint4*)(w_row + s * 256);
+        for (int s = 0; s < U; ++s) wv[s] = *(const uint4*)(w_row + s * 256);
     }
-    float raw[10], weight[10];
+    float raw[U], weight[U];
     float partial = 0.0f;
 #pragma unroll
-    for (int u = 0; u < 10; ++u) {
+    for (int u = 0; u < U; ++u) {
         raw[u] = hc_stream_value(input[offset + tid + u * 256]);
         weight[u] = bf16_to_f32(norm_weight[weight_offset + tid + u * 256]);
     }
 #pragma unroll
-    for (int u = 0; u < 10; ++u) {
+    for (int u = 0; u < U; ++u) {
         const float value = bf16_to_f32(bf16_round(raw[u]));
         partial += value * value;
     }
@@ -2403,7 +2409,7 @@ static __device__ __forceinline__ void hyper_norm_gate_k4_branch(
     }
     const float inv = rsqrtf(rms_sum[0] / (float)hidden + 1.0e-6f);
 #pragma unroll
-    for (int u = 0; u < 10; ++u) {
+    for (int u = 0; u < U; ++u) {
         const float value = bf16_to_f32(bf16_round(
             bf16_to_f32(bf16_round(raw[u])) * inv * (1.0f + weight[u])));
         normalized[offset + tid + u * 256] = value;
@@ -2413,7 +2419,7 @@ static __device__ __forceinline__ void hyper_norm_gate_k4_branch(
     if (wave < 4) {
         float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
 #pragma unroll
-        for (int s = 0; s < 10; ++s) {
+        for (int s = 0; s < U; ++s) {
             const uint4 xv = *(const uint4*)(xsb + lane * 8 + s * 256);
             const float4 xa = {__uint_as_float(xv.x << 16), __uint_as_float(xv.x & 0xFFFF0000u), __uint_as_float(xv.y << 16), __uint_as_float(xv.y & 0xFFFF0000u)};
             const float4 xb = {__uint_as_float(xv.z << 16), __uint_as_float(xv.z & 0xFFFF0000u), __uint_as_float(xv.w << 16), __uint_as_float(xv.w & 0xFFFF0000u)};
@@ -2460,10 +2466,31 @@ extern "C" __global__ __launch_bounds__(256) void hyper_norm_gate_k4_outputs_f32
     int hidden,
     int state_bf16) {
     if (state_bf16)
-        hyper_norm_gate_k4_branch((const unsigned short*)input, norm_weight, gate_weight,
+        hyper_norm_gate_k4_branch<unsigned short, 2560>((const unsigned short*)input, norm_weight, gate_weight,
                                   normalized, gates, scratch, counters);
     else
-        hyper_norm_gate_k4_branch((const float*)input, norm_weight, gate_weight, normalized,
+        hyper_norm_gate_k4_branch<float, 2560>((const float*)input, norm_weight, gate_weight, normalized,
+                                  gates, scratch, counters);
+}
+
+// The 2048-wide twin (Qwen4 35B, exact gfx1201): the same kernel at HIDDEN = 2048, so the
+// norm's partials, LDS tree and the gate quarters keep the text `hyper_norm_f32` and the k4 gate
+// GEMV (`gemv_bf16_xf32_k4*` over K = 4 * 2048) compute at that width.
+extern "C" __global__ __launch_bounds__(256) void hyper_norm_gate_k4_outputs_h2048_f32(
+    const void* input,
+    const __hip_bfloat16* norm_weight,
+    const unsigned short* gate_weight,
+    float* normalized,
+    float* gates,
+    float* scratch,
+    unsigned int* counters,
+    int hidden,
+    int state_bf16) {
+    if (state_bf16)
+        hyper_norm_gate_k4_branch<unsigned short, 2048>((const unsigned short*)input, norm_weight, gate_weight,
+                                  normalized, gates, scratch, counters);
+    else
+        hyper_norm_gate_k4_branch<float, 2048>((const float*)input, norm_weight, gate_weight, normalized,
                                   gates, scratch, counters);
 }
 #endif  // __GFX12__

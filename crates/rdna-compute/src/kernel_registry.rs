@@ -3371,6 +3371,12 @@ pub fn entries(arch: &str, extra_flags: &str) -> Result<Vec<KernelEntry>, Regist
                     "gemv_bf16_xf32_bf16_scaled_add_k512_dec"
                 ]
             );
+            // The Qwen4 35B HC write + next read norm (+ next gate quarters) at hidden 2048.
+            add!(
+                "qwen4_hyper_write_norm_h2048",
+                kernels::QWEN4_HYPER_WRITE_NORM_H2048_SRC,
+                ["hyper_write_norm_h2048_f32"]
+            );
             add!(
                 "moe_route_scatter_top10_f32",
                 kernels::MOE_ROUTE_SCATTER_TOP10_F32_SRC,
@@ -3882,6 +3888,7 @@ pub fn entries(arch: &str, extra_flags: &str) -> Result<Vec<KernelEntry>, Regist
                 "hyper_norm_f32",
                 "hyper_norm_gate_f32",
                 "hyper_norm_gate_k4_outputs_f32",
+                "hyper_norm_gate_k4_outputs_h2048_f32",
                 "hyper_norm_gate_outputs",
                 "hyper_norm_gate_outputs_f32",
                 "hyper_read_f32",
@@ -4000,6 +4007,7 @@ pub fn entries(arch: &str, extra_flags: &str) -> Result<Vec<KernelEntry>, Regist
                 "hyper_norm_f32",
                 "hyper_norm_gate_f32",
                 "hyper_norm_gate_k4_outputs_f32",
+                "hyper_norm_gate_k4_outputs_h2048_f32",
                 "hyper_norm_gate_outputs",
                 "hyper_norm_gate_outputs_f32",
                 "hyper_read_f32",
@@ -7331,6 +7339,7 @@ const QSA_LANES_TU_SYMBOLS: &[&str] = &[
     "hyper_norm_f32",
     "hyper_norm_gate_f32",
     "hyper_norm_gate_k4_outputs_f32",
+    "hyper_norm_gate_k4_outputs_h2048_f32",
     "hyper_norm_gate_outputs",
     "hyper_norm_gate_outputs_f32",
     "hyper_read_f32",
@@ -12744,6 +12753,20 @@ mod tests {
                 "{module} must not be a P0 module"
             );
         }
+        // The Qwen4 35B HC write + next read norm at hidden 2048.
+        const HC_WRITE_NORM_H2048_ADDED_MODULES: [&str; 1] = ["qwen4_hyper_write_norm_h2048"];
+        for module in HC_WRITE_NORM_H2048_ADDED_MODULES {
+            assert!(
+                by_name.contains_key(module),
+                "missing HC write-norm h2048 module {module}"
+            );
+            assert!(
+                !expected
+                    .lines()
+                    .any(|l| l.split('\t').next() == Some(module)),
+                "{module} must not be a P0 module"
+            );
+        }
         // The Qwen4 35B BF16-recipe producer fusions: the wave64 / wave-per-row routers and the
         // routed gate/up GEMV that round their own BF16 storage boundaries.
         const BF16RT_PRODUCER_ADDED_MODULES: [&str; 4] = [
@@ -13547,6 +13570,7 @@ mod tests {
                 + NINEPATH_BF16RT_ADDED_MODULES.len()
                 + GATE_UP_NOLDS_ADDED_MODULES.len()
                 + BF16RT_PRODUCER_ADDED_MODULES.len()
+                + HC_WRITE_NORM_H2048_ADDED_MODULES.len()
                 + QSA_DENSE_FA_ADDED_MODULES.len()
                 + QSA_LONG_ADDED_MODULES.len()
                 + HD64_FLASH_TILE_ADDED_MODULES.len()
@@ -14274,6 +14298,7 @@ mod tests {
             ("hyper_write_bf16x2", true, true),
             ("hyper_write_bf16x8_gfx1201", false, true),
             ("hyper_norm_gate_k4_outputs_f32", false, true),
+            ("hyper_norm_gate_k4_outputs_h2048_f32", false, true),
             ("indexed_attention_decode_prologue_fp8", false, true),
             ("gated_delta_step_pipe128_q8", false, true),
         ] {
