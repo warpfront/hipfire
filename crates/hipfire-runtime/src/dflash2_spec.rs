@@ -1439,6 +1439,7 @@ pub fn build_dflash2_speculator(
             "DFlash2 block {block} is outside 2..={DFLASH_BLOCK_MAX}"
         ));
     }
+    config.validate_causal_route()?;
     let target_streams = target.dflash_streams_per_layer();
     if target_streams != config.target_streams_per_layer {
         return Err(format!(

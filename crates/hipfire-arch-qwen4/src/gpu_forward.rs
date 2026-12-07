@@ -19014,6 +19014,11 @@ impl Qwen4GpuForward {
         let capture_last = capture_layers
             .iter()
             .position(|&layer| layer + 1 == band.end);
+        if self.layer_capture.as_ref().is_some_and(|c| c.mixed_read) && capture_last.is_some() {
+            return Err(invalid(
+                "DFlash2 mixed-read capture cannot capture the last trunk layer",
+            ));
+        }
         if capture_at.len() + usize::from(capture_last.is_some()) != capture_layers.len()
             || capture_layers.len() > 32
         {

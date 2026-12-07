@@ -3,7 +3,7 @@
 // Copyright (c) 2026 Kaden Schutt
 // hipfire — see LICENSE and NOTICE in the project root.
 
-// Faithful non-causal sliding-window DFlash attention.
+// Faithful sliding-window DFlash attention (non-causal or causal).
 //
 // Scalar tiled online-softmax (FlashAttention-style), identical to
 // `kernels/src/attention_dflash.hip` except for visibility masking.
@@ -17,7 +17,7 @@
 //
 // rep = n_heads / n_kv_heads (must divide evenly).
 //
-// Sliding-window contract (matches DFlash2 is_causal=false):
+// Sliding-window contract (supports both is_causal=false and is_causal=true):
 //   Let base be the absolute position of the first block query.
 //   Context keys are the contiguous suffix at absolute positions
 //     base-ctx_span .. base-1   (ctx_span entries, may be 0)

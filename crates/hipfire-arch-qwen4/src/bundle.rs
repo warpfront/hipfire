@@ -5847,6 +5847,12 @@ impl Qwen4Bundle {
         external_rows: usize,
         end_of_turn: Option<u32>,
     ) -> Result<(), BundleError> {
+        if external_rows > 0 && self.dflash.is_some() && self.config.profile.dflash2_mixed_read() {
+            return Err(BundleError::Forward(
+                "DFlash2 external lane windows do not support mixed-read target capture yet (HIPF-926)"
+                    .into(),
+            ));
+        }
         self.stage_lane_store(gpu, max_lanes, row_budget, None, None, external_rows)?;
         if let Some(store) = self.lanes.as_mut() {
             store.set_external_eos(end_of_turn);

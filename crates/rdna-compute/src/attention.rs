@@ -16904,12 +16904,12 @@ impl Gpu {
         }
     }
 
-    /// Faithful non-causal sliding-window DFlash attention (scalar, tiled
+    /// Faithful sliding-window DFlash attention (scalar, tiled
     /// online-softmax). Reuses the `attention_dflash_f32` algorithm and
     /// launch conventions, adding visibility masking per the shared
     /// contract.
     ///
-    /// Contract (mirrors upstream DFlash2 `is_causal=false`):
+    /// Contract (supports both `is_causal=false` and `is_causal=true`):
     /// - Q: [B * n_heads    * head_dim]  (block queries at positions base .. base+B-1)
     /// - K: [L * n_kv_heads * head_dim]  where L = ctx_span + B
     /// - V: [L * n_kv_heads * head_dim]

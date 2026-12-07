@@ -3993,6 +3993,11 @@ fn forward_lanes_scoped(
                     "a DFlash2 lane capture runs on a single-card AR step only",
                 ));
             }
+            if capture.mixed_read {
+                return Err(invalid(
+                    "a DFlash2 lane step captures only the stream mean, not mixed_read",
+                ));
+            }
             if capture
                 .layers
                 .iter()

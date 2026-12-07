@@ -169,6 +169,48 @@ pub struct DflashConfig {
     pub causal: bool,
 }
 
+/// Attention dispatch route selected for one DFlash draft layer.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum DraftAttentionRoute {
+    /// Windowed sliding-window attention (`attention_dflash_sliding_f32`).
+    Sliding { causal: bool },
+    /// Non-causal full-attention family (`AttnFullF32`).
+    Full,
+}
+
+impl DflashConfig {
+    /// Validate load-time attention route invariants for a causal draft.
+    ///
+    /// A causal draft (`is_causal: true`) runs only when every layer uses the
+    /// windowed sliding-window kernel (`declared_window.is_some()` and
+    /// `all_layers_sliding`). The full-attention family has no causal block mask.
+    pub fn validate_causal_route(&self) -> Result<(), String> {
+        if self.causal && !(self.declared_window.is_some() && self.all_layers_sliding) {
+            return Err(
+                "DFlash draft: a causal draft runs only on the windowed sliding route".into(),
+            );
+        }
+        Ok(())
+    }
+
+    /// Select the attention route for one layer, refusing full attention when
+    /// `self.causal` is true.
+    pub(crate) fn select_attention_route(
+        &self,
+        is_swa_layer: bool,
+    ) -> Result<DraftAttentionRoute, String> {
+        if is_swa_layer {
+            Ok(DraftAttentionRoute::Sliding {
+                causal: self.causal,
+            })
+        } else if self.causal {
+            Err("DFlash draft: a causal draft runs only on the windowed sliding route".into())
+        } else {
+            Ok(DraftAttentionRoute::Full)
+        }
+    }
+}
+
 impl DflashConfig {
     /// Returns the number of target hidden layers concatenated into fc input.
     pub fn num_extract(&self) -> usize {
@@ -328,8 +370,8 @@ impl DflashConfig {
         let causal = meta
             .get("config")
             .and_then(|c| c.get("is_causal"))
-            .or_else(|| df.get("is_causal"))
             .and_then(|v| v.as_bool())
+            .or_else(|| df.get("is_causal").and_then(|v| v.as_bool()))
             .unwrap_or(false);
 
         Some(DflashConfig {
@@ -4352,51 +4394,51 @@ fn draft_forward_based_inner(
         // Split drafts: SWA layers sliding, last full stays full.
         // All-sliding DFlash2: every layer sliding with same W.
         let is_swa_layer = windowed && (is_all_sliding_windowed || !is_full_layer);
-        if is_swa_layer {
-            // Faithful SWA: window= swa_w, ctx_span= span (causal per the draft)
-            gpu.attention_dflash_sliding_f32(
-                &scratch.q,
-                k_cat_l,
-                v_cat_l,
-                &scratch.attn_out,
-                b,
-                span + b,
-                cfg.n_heads,
-                cfg.n_kv_heads,
-                hd,
-                span,
-                swa_w,
-                cfg.causal,
-            )?;
-        } else if cfg.causal {
-            // The full-attention family has no causal draft-block mask.
-            return Err(hip_bridge::HipError::new(
-                0,
-                "DFlash draft: a causal draft runs only on the windowed sliding route",
-            ));
-        } else {
-            use crate::llama::{attention_family, DispatchCtx, FullAttnParams, KernelKey};
-            let ctx = DispatchCtx::new(gpu);
-            let family = attention_family();
-            family
-                .run_full_attention(
-                    &ctx,
-                    gpu,
-                    &FullAttnParams {
-                        key: KernelKey::AttnFullF32,
-                        q: &scratch.q,
-                        k: k_cat_l,
-                        v: v_cat_l,
-                        out: &scratch.attn_out,
-                        n: b,
-                        seq_len: span + b,
-                        n_heads: cfg.n_heads,
-                        n_kv_heads: cfg.n_kv_heads,
-                        head_dim: hd,
-                    },
-                )
-                .map_err(|e| hip_bridge::HipError::new(0, &e.to_string()))?;
-        };
+        match cfg
+            .select_attention_route(is_swa_layer)
+            .map_err(|msg| hip_bridge::HipError::new(0, &msg))?
+        {
+            DraftAttentionRoute::Sliding { causal } => {
+                // Faithful SWA: window= swa_w, ctx_span= span (causal per the draft)
+                gpu.attention_dflash_sliding_f32(
+                    &scratch.q,
+                    k_cat_l,
+                    v_cat_l,
+                    &scratch.attn_out,
+                    b,
+                    span + b,
+                    cfg.n_heads,
+                    cfg.n_kv_heads,
+                    hd,
+                    span,
+                    swa_w,
+                    causal,
+                )?;
+            }
+            DraftAttentionRoute::Full => {
+                use crate::llama::{attention_family, DispatchCtx, FullAttnParams, KernelKey};
+                let ctx = DispatchCtx::new(gpu);
+                let family = attention_family();
+                family
+                    .run_full_attention(
+                        &ctx,
+                        gpu,
+                        &FullAttnParams {
+                            key: KernelKey::AttnFullF32,
+                            q: &scratch.q,
+                            k: k_cat_l,
+                            v: v_cat_l,
+                            out: &scratch.attn_out,
+                            n: b,
+                            seq_len: span + b,
+                            n_heads: cfg.n_heads,
+                            n_kv_heads: cfg.n_kv_heads,
+                            head_dim: hd,
+                        },
+                    )
+                    .map_err(|e| hip_bridge::HipError::new(0, &e.to_string()))?;
+            }
+        }
         if let Some(t) = t2 {
             gpu.hip.device_synchronize()?;
             us_attn_kernel += t.elapsed().as_micros();
@@ -4976,8 +5018,55 @@ mod block_policy_tests {
         let mut nested = meta_with(json!({}));
         nested["config"] = json!({"is_causal": true});
         assert!(parse(nested));
+        // JSON null in config.is_causal falls back to dflash.is_causal.
+        let mut null_cfg = meta_with(json!({"is_causal": true}));
+        null_cfg["config"] = json!({"is_causal": null});
+        assert!(parse(null_cfg));
+        // Explicit boolean false in config.is_causal takes precedence over dflash.is_causal.
+        let mut false_cfg = meta_with(json!({"is_causal": true}));
+        false_cfg["config"] = json!({"is_causal": false});
+        assert!(!parse(false_cfg));
         assert!(!parse(meta_with(json!({"is_causal": false}))));
         assert!(!parse(meta_with(json!({}))));
+    }
+
+    #[test]
+    fn causal_route_validation_and_layer_selection() {
+        let mut cfg = DflashConfig::from_metadata(&meta_with(json!({
+            "is_causal": true,
+            "use_sliding_window": true,
+            "sliding_window": 2048,
+            "layer_types": ["sliding_attention", "sliding_attention", "sliding_attention", "sliding_attention", "sliding_attention"],
+        })))
+        .unwrap();
+        assert!(cfg.causal);
+        assert!(cfg.validate_causal_route().is_ok());
+        assert_eq!(
+            cfg.select_attention_route(true),
+            Ok(DraftAttentionRoute::Sliding { causal: true })
+        );
+        assert!(cfg.select_attention_route(false).is_err());
+
+        // Split draft (not all_layers_sliding): refused at load.
+        cfg.all_layers_sliding = false;
+        assert!(cfg.validate_causal_route().is_err());
+
+        // Non-windowed draft (declared_window = None): refused at load.
+        cfg.all_layers_sliding = true;
+        cfg.declared_window = None;
+        assert!(cfg.validate_causal_route().is_err());
+
+        // Non-causal draft: both full and sliding routes are admitted.
+        cfg.causal = false;
+        assert!(cfg.validate_causal_route().is_ok());
+        assert_eq!(
+            cfg.select_attention_route(true),
+            Ok(DraftAttentionRoute::Sliding { causal: false })
+        );
+        assert_eq!(
+            cfg.select_attention_route(false),
+            Ok(DraftAttentionRoute::Full)
+        );
     }
 }
 

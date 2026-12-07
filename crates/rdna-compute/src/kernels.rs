@@ -10061,12 +10061,12 @@ pub const APPLY_ROPE_2D_VISION_SRC: &str =
 /// `kernels/src/attention_dflash.hip` for the full contract.
 pub const ATTENTION_DFLASH_SRC: &str = include_str!("../../../kernels/src/attention_dflash.hip");
 
-/// Faithful non-causal sliding-window DFlash attention (scalar, tiled
+/// Faithful sliding-window DFlash attention (scalar, tiled
 /// online-softmax). Same GQA/tiling/numerical structure as
-/// `ATTENTION_DFLASH_SRC` but applies the DFlash2 is_causal=false mask:
-/// key kj is visible iff abs(ctx_span + qi - kj) < sliding_window,
-/// where ctx_span = L - B, qi is the query's block index, and window
-/// is the training-time `sliding_window`. Context keys are the
+/// `ATTENTION_DFLASH_SRC` with window visibility masking and an optional
+/// `causal` flag: when `causal == 0`, key kj is visible iff
+/// abs(ctx_span + qi - kj) < sliding_window; when `causal != 0`, future
+/// keys (kj > ctx_span + qi) are also hidden. Context keys are the
 /// contiguous suffix base-ctx_span..base-1; block keys are base..base+B-1.
 /// Grid=[n_heads, B], block = next_pow2(max(L, head_dim)).min(256).
 /// See `kernels/src/attention_dflash_sliding.hip`.
