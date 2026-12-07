@@ -764,42 +764,49 @@ fn lane_attention(
     let q_view = shared.q.sub_offset(g.off * qd, b * qd);
     let out_view = shared.attn_out.sub_offset(g.off * qd, b * qd);
     let is_swa_layer = g.windowed && (g.all_sliding_windowed || !is_full_layer);
-    if is_swa_layer {
-        gpu.attention_dflash_sliding_f32(
-            &q_view,
-            k_cat_l,
-            v_cat_l,
-            &out_view,
-            b,
-            span + b,
-            cfg.n_heads,
-            cfg.n_kv_heads,
-            hd,
-            span,
-            swa_w,
-        )?;
-    } else {
-        use crate::llama::{attention_family, DispatchCtx, FullAttnParams, KernelKey};
-        let ctx = DispatchCtx::new(gpu);
-        let family = attention_family();
-        family
-            .run_full_attention(
-                &ctx,
-                gpu,
-                &FullAttnParams {
-                    key: KernelKey::AttnFullF32,
-                    q: &q_view,
-                    k: k_cat_l,
-                    v: v_cat_l,
-                    out: &out_view,
-                    n: b,
-                    seq_len: span + b,
-                    n_heads: cfg.n_heads,
-                    n_kv_heads: cfg.n_kv_heads,
-                    head_dim: hd,
-                },
-            )
-            .map_err(|e| hip_bridge::HipError::new(0, &e.to_string()))?;
+    match cfg
+        .select_attention_route(is_swa_layer)
+        .map_err(|msg| hip_bridge::HipError::new(0, &msg))?
+    {
+        super::DraftAttentionRoute::Sliding { causal } => {
+            gpu.attention_dflash_sliding_f32(
+                &q_view,
+                k_cat_l,
+                v_cat_l,
+                &out_view,
+                b,
+                span + b,
+                cfg.n_heads,
+                cfg.n_kv_heads,
+                hd,
+                span,
+                swa_w,
+                causal,
+            )?;
+        }
+        super::DraftAttentionRoute::Full => {
+            use crate::llama::{attention_family, DispatchCtx, FullAttnParams, KernelKey};
+            let ctx = DispatchCtx::new(gpu);
+            let family = attention_family();
+            family
+                .run_full_attention(
+                    &ctx,
+                    gpu,
+                    &FullAttnParams {
+                        key: KernelKey::AttnFullF32,
+                        q: &q_view,
+                        k: k_cat_l,
+                        v: v_cat_l,
+                        out: &out_view,
+                        n: b,
+                        seq_len: span + b,
+                        n_heads: cfg.n_heads,
+                        n_kv_heads: cfg.n_kv_heads,
+                        head_dim: hd,
+                    },
+                )
+                .map_err(|e| hip_bridge::HipError::new(0, &e.to_string()))?;
+        }
     }
     Ok(())
 }

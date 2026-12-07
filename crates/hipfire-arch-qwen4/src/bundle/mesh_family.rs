@@ -319,9 +319,12 @@ impl Qwen4Bundle {
     }
 
     /// Whether the engine lanes run DFlash2 windows: an external-verify store
-    /// ([`Self::stage_lanes_external`]) under an armed DFlash2 drafter.
-    pub(super) fn dflash_windows(&self) -> bool {
-        self.dflash.is_some() && self.lanes().is_some_and(|store| store.external_rows() > 1)
+    /// ([`Self::stage_lanes_external`]) under an armed DFlash2 drafter whose
+    /// capture mode lane steps support (stream mean; mixed read is HIPF-926).
+    pub(crate) fn dflash_windows(&self) -> bool {
+        self.dflash.is_some()
+            && !self.config.profile.dflash2_mixed_read()
+            && self.lanes().is_some_and(|store| store.external_rows() > 1)
     }
 
     /// DFlash2 contexts of lanes released elsewhere (a poisoned step) become

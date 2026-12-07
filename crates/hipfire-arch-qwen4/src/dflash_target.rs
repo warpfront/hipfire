@@ -4,7 +4,8 @@
 
 //! Qwen4 target side of the DFlash2 drafter (`hipfire_runtime::dflash2_spec`):
 //! the drafter's target features (each listed trunk layer's completed output
-//! averaged over the hyper-connection streams, captured between the
+//! averaged over the hyper-connection streams, or the next layer's HC mixed
+//! read for a profile whose drafter reads that, captured between the
 //! forward's steps), the raw embedding rows of its noise block, and the
 //! target head over draft rows. Speculation itself is the shared runtime's.
 
@@ -45,6 +46,53 @@ impl Qwen4DflashTarget {
 
 fn forward_error(message: impl Into<String>) -> BundleError {
     BundleError::Forward(message.into())
+}
+
+/// Decides whether a lane step attaches DFlash2 layer capture.
+///
+/// Returns `Ok(false)` when engine lanes do not run DFlash2 windows or no
+/// capture buffer was allocated yet, so plain AR lane steps continue without
+/// error. Returns `Err` if a mixed-read drafter ever reaches lane capture
+/// (lane steps capture only the stream mean; mixed read is HIPF-926).
+pub(crate) fn dflash_lane_capture_admitted(
+    dflash_windows: bool,
+    capture_allocated: bool,
+    mixed_read: bool,
+) -> Result<bool, String> {
+    if !dflash_windows || !capture_allocated {
+        return Ok(false);
+    }
+    if mixed_read {
+        return Err(
+            "DFlash2 lane steps capture only the stream mean, not this drafter's mixed read".into(),
+        );
+    }
+    Ok(true)
+}
+
+/// Validates DFlash2 target layer indices against the trunk and capture mode.
+///
+/// With `mixed_read`, each captured layer `L` reads `hc_mixed` before the mixer
+/// of layer `L + 1`, so the last trunk layer (`trunk - 1`) has no capture point.
+pub(crate) fn validate_dflash_target_layers(
+    layers: &[usize],
+    trunk: usize,
+    ple_layer: Option<usize>,
+    mixed_read: bool,
+) -> Result<(), String> {
+    if layers.len() > 8
+        || layers.windows(2).any(|pair| pair[0] >= pair[1])
+        || layers.iter().any(|&layer| layer >= trunk)
+        || layers.iter().any(|&layer| Some(layer + 1) == ple_layer)
+        || (mixed_read && layers.iter().any(|&layer| layer + 1 >= trunk))
+    {
+        return Err(format!(
+            "DFlash2 target layers {layers:?} must be at most 8 ascending trunk layers below \
+             {trunk}, none right before the PLE layer {ple_layer:?} (mixed read: none the \
+             last trunk layer)"
+        ));
+    }
+    Ok(())
 }
 
 impl Qwen4Bundle {
@@ -126,16 +174,11 @@ impl Qwen4Bundle {
             .as_ref()
             .and(self.config.ple_layer_ids.first())
             .and_then(|id| id.checked_sub(1));
-        if layers.len() > 8
-            || layers.windows(2).any(|pair| pair[0] >= pair[1])
-            || layers.iter().any(|&layer| layer >= trunk)
-            || layers.iter().any(|&layer| Some(layer + 1) == ple_layer)
-        {
-            return Err(forward_error(format!(
-                "DFlash2 target layers {layers:?} must be at most 8 ascending trunk layers below \
-                 {trunk}, none right before the PLE layer {ple_layer:?}"
-            )));
-        }
+        // The mixed read of layer `L` is the HC read of layer `L + 1`: the
+        // trunk's last layer has none.
+        let mixed_read = self.config.profile.dflash2_mixed_read();
+        validate_dflash_target_layers(layers, trunk, ple_layer, mixed_read)
+            .map_err(forward_error)?;
         // Per-row rollback points of a `rows`-row verify, so a partial accept
         // keeps its rows without a replay forward.
         let history = self.config.linear_conv_kernel_dim - 1;
@@ -211,19 +254,27 @@ impl Qwen4Bundle {
             layers: target.layers.clone(),
             rows: capture.sub_offset(0, rows * self.dflash_row_width()),
             row: 0,
+            mixed_read: self.config.profile.dflash2_mixed_read(),
         }))
     }
 
-    /// [`Self::dflash_layer_capture`] of a lane step: `None` until a DFlash2
-    /// request allocated the capture (no lane holds a draft context before).
+    /// [`Self::dflash_layer_capture`] of a lane step: `None` when engine lanes
+    /// do not run DFlash2 windows or until a DFlash2 request allocated the
+    /// capture (plain AR lane steps stay unaffected).
     pub(crate) fn dflash_lane_capture(
         &self,
         rows: usize,
     ) -> Result<Option<Qwen4LayerCapture>, BundleError> {
-        if self
+        let capture_allocated = self
             .dflash
             .as_ref()
-            .is_none_or(|target| target.capture.is_none())
+            .is_some_and(|target| target.capture.is_some());
+        if !dflash_lane_capture_admitted(
+            self.dflash_windows(),
+            capture_allocated,
+            self.config.profile.dflash2_mixed_read(),
+        )
+        .map_err(forward_error)?
         {
             return Ok(None);
         }
@@ -340,5 +391,44 @@ impl Qwen4Bundle {
         gpu.lane_rows_scope = rows_scope;
         result.map_err(|error| forward_error(format!("DFlash2 head: {error:?}")))?;
         Ok(logits)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{dflash_lane_capture_admitted, validate_dflash_target_layers};
+
+    #[test]
+    fn mixed_read_rejects_last_trunk_layer_and_allows_35b_layers() {
+        // Qwen4-35B-A3B: 40 trunk layers, 1-based ple_layer_ids = [1] -> ple_layer = Some(0).
+        assert!(validate_dflash_target_layers(&[19, 23, 27, 31, 35], 40, Some(0), true).is_ok());
+        assert!(validate_dflash_target_layers(&[38], 40, Some(0), true).is_ok());
+        assert!(validate_dflash_target_layers(&[39], 40, Some(0), true).is_err());
+        // Stream-mean capture (Flash-Next) allows the last trunk layer.
+        assert!(validate_dflash_target_layers(&[39], 40, None, false).is_ok());
+        assert!(validate_dflash_target_layers(&[40], 40, None, false).is_err());
+        // Both modes reject layer right before PLE, non-ascending, and > 8 layers.
+        assert!(validate_dflash_target_layers(&[14], 40, Some(15), true).is_err());
+        assert!(validate_dflash_target_layers(&[14], 40, Some(15), false).is_err());
+        assert!(validate_dflash_target_layers(&[23, 23], 40, None, true).is_err());
+        assert!(
+            validate_dflash_target_layers(&[0, 1, 2, 3, 4, 5, 6, 7, 8], 40, None, true).is_err()
+        );
+    }
+
+    #[test]
+    fn lane_capture_admitted_skips_non_dflash_and_refuses_mixed_read() {
+        // Plain AR lane steps (dflash_windows = false) never attach capture or error,
+        // even if a resident DFlash2 request already allocated target.capture.
+        assert_eq!(dflash_lane_capture_admitted(false, false, false), Ok(false));
+        assert_eq!(dflash_lane_capture_admitted(false, true, false), Ok(false));
+        assert_eq!(dflash_lane_capture_admitted(false, true, true), Ok(false));
+        // Unallocated capture returns Ok(false).
+        assert_eq!(dflash_lane_capture_admitted(true, false, false), Ok(false));
+        assert_eq!(dflash_lane_capture_admitted(true, false, true), Ok(false));
+        // Active DFlash2 lane windows: stream mean admitted, mixed read refused.
+        assert_eq!(dflash_lane_capture_admitted(true, true, false), Ok(true));
+        let err = dflash_lane_capture_admitted(true, true, true).unwrap_err();
+        assert!(err.contains("mixed read"), "{err}");
     }
 }
