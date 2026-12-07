@@ -858,6 +858,15 @@ fn closed_loop_inner(
                     }
                     false
                 }
+                // Message-frame reasoning models (Inkling-2) emit `reasoning`
+                // before `token`, even with thinking disabled. Count their
+                // first emitted frame as `t_first` so TTFT and decode overlap
+                // reflect the real decode window.
+                Some("reasoning") => {
+                    rec.t_first.get_or_insert(t);
+                    rec.token_times.push(t);
+                    false
+                }
                 Some("commit_ready") => {
                     if let Some(c) = frame.get("cached_tokens").and_then(Value::as_u64) {
                         rec.cached_tokens = rec.cached_tokens.max(c);
@@ -884,7 +893,7 @@ fn closed_loop_inner(
                     );
                     true
                 }
-                // gen_start, reasoning, aborted, tool_calls, ...
+                // gen_start, aborted, tool_calls, ...
                 _ => false,
             },
             // The daemon's stdout is gone: no queued request can get a reply,

@@ -1821,6 +1821,19 @@ def conc_self_test():
                        "arms": {"engine-noslots": {"stateless/4": {"mean": 2.0}, "multiturn/4": {"mean": 2.0}}}}}
     lane = lambda eng, c=lt: cj(eng=eng, leg=runs3("legacy", 3.0), c={"runs": 3, **c})
     assert lane(runs3("engine", 1.71))["ok"]
+    # reasoning-only streams (e.g. Inkling-2 message_frames) carry t_first and empty token text
+    r_row = result("done", [["r", "think"]], [[7, 0]], None, None, {"tokens": 1, "finish_reason": "length"})
+    r_cell = lambda tf: [{"workload": "stateless", "k": 1, "samples": [{
+        "round": 1, "n": 1, "n_ok": 1, "text_md5": hashlib.md5(b"").hexdigest(),
+        "streams": [{"conv": 0, "turn": 0, "t_send": 0.0, "t_dispatch": 0.01, "t_first": tf, "t_end": 1.0,
+                     "tokens": 1, "ok": True}],
+    }], "rejected_samples": []}]
+    reconcile_bench_requests(r_cell(0.1), {"stateless/1/1/0/0": r_row}, [("stateless", 1)])
+    try:
+        reconcile_bench_requests(r_cell(None), {"stateless/1/1/0/0": r_row}, [("stateless", 1)])
+        raise AssertionError("expected t_first mismatch on reasoning-only stream")
+    except ValueError as err:
+        assert "CLI t_first differs" in str(err)
     assert lane(runs3("engine", 1.69))["fails"] == ["engine-noslots: lane tau 2"]
     assert lane(runs3("engine", 2.0))["engine"]["engine-noslots"]["lane_tau"]["multiturn/4"]["n"] == [6, 6]
     no_tau = runs3("engine", 2.0)
@@ -2679,9 +2692,9 @@ def reconcile_bench_requests(cells, reqs, order):
                     if n:
                         return n
                     break
-        # The client falls back to counting token events for zero or absent
-        # counts, including errors received after a partial response.
-        return sum(kind == "t" for kind, _ in row["events"])
+        # The client falls back to counting emitted token/reasoning events for
+        # zero or absent counts, including errors received after a partial response.
+        return sum(kind in ("t", "r") for kind, _ in row["events"])
 
     scheduled = {}
     for cell in order:
@@ -2714,7 +2727,7 @@ def reconcile_bench_requests(cells, reqs, order):
                 raise ValueError(f"{key}: routed keys, success flags, token counts or text differ from CLI")
             for stream in streams:
                 row = rows[stream["conv"], stream["turn"]]
-                if (stream["t_first"] is not None) != any(kind == "t" for kind, _ in row["events"]):
+                if (stream["t_first"] is not None) != any(kind in ("t", "r") for kind, _ in row["events"]):
                     raise ValueError(f"{key}: CLI t_first differs from routed token presence")
     if seen != scheduled.keys():
         raise ValueError("CLI report is missing scheduled cells")
