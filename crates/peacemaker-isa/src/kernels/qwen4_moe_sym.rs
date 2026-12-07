@@ -4,9 +4,15 @@
 
 //! Builder-emitted Qwen4 grouped symmetric IU4 MoE GEMMs (fn-moe-sym route,
 //! `HIPFIRE_QWEN4_MOE_SYM_IU4=1`): the SwiGLU gate/up and the down projection
-//! over packed `block_i4_128` activations, for gfx1151
+//! over packed `block_i4_128` activations, for gfx1100 and gfx1151
 //! (`v_wmma_i32_16x16x16_iu4`, eight K16 steps per K128 epoch) and gfx1201
 //! (`v_wmma_i32_16x16x32_iu4`, four K32 steps).
+//!
+//! gfx1100 builds the NT1 anchor by default and the NT4 expert-run entries
+//! only behind `HIPFIRE_QWEN4_MOE_NT4_GFX1100` ([`gfx1100_nt4_enabled`]); its
+//! descriptor pads the two real user SGPRs to 14
+//! (`FeatureUserSGPRInit16Bug`: user + system >= 16), so the workgroup ids are
+//! s14/s15 and are read before the kernarg block overwrites them.
 //!
 //! Same 64-byte ABI (the 60-byte frozen ABI plus a trailing `n_experts`), grid, block and output bytes as the hand-written
 //! `kernels/src/qwen4_moe_iu4_sym.gfx1151.hip`:
@@ -54,7 +60,7 @@ use crate::{
     reg::Live,
     Arch, Builder, Emitted, KernargLayout, KernelSpec, RegPlan, V,
 };
-use peacemaker_author::{End, Gfx1151, Gfx1201, Scc, Target, WgUniform, Workgroup};
+use peacemaker_author::{End, Gfx1100, Gfx1151, Gfx1201, Scc, Target, WgUniform, Workgroup};
 
 type Wg<'b, T> = Workgroup<'b, T, Builder>;
 
@@ -82,6 +88,7 @@ fn trips_cmp<T: Target>(wg: &mut Wg<T>, cmp: &str, trips: u8) -> Result<WgUnifor
 macro_rules! on_target {
     ($arch:expr, $b:expr, $body:ident($($arg:expr),*)) => {
         match $arch {
+            Arch::Gfx1100 => $body(&mut Workgroup::<Gfx1100, Builder>::new($b)?, $($arg),*),
             Arch::Gfx1151 => $body(&mut Workgroup::<Gfx1151, Builder>::new($b)?, $($arg),*),
             Arch::Gfx1201 => $body(&mut Workgroup::<Gfx1201, Builder>::new($b)?, $($arg),*),
             a => Err(format!("qwen4_moe_sym: no typed target for {}", a.name())),
@@ -175,12 +182,22 @@ pub struct Spec {
     pub codec: WeightCodec,
 }
 
+/// Opt-in NT4 entries on exact gfx1100 (`HIPFIRE_QWEN4_MOE_NT4_GFX1100`), default off: the
+/// route stays on the frozen NT1 entries unless the flag is set, so it can be A/B'd.
+pub fn gfx1100_nt4_enabled() -> bool {
+    std::env::var("HIPFIRE_QWEN4_MOE_NT4_GFX1100")
+        .is_ok_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "on"))
+}
+
 /// Tile widths built per arch: the anchor and the shipped expert-run tiles
-/// (gfx1151 NT4; gfx1201 NT4 for VRAM-resident, NT8 for host-mapped experts).
+/// (gfx1151 NT4; gfx1201 NT4 for VRAM-resident, NT8 for host-mapped experts;
+/// gfx1100 NT4 only under [`gfx1100_nt4_enabled`], NT1 otherwise).
 pub fn tile_widths(arch: Arch) -> &'static [u8] {
     match arch {
         Arch::Gfx1201 => &[1, 4, 8],
-        _ => &[1, 4],
+        Arch::Gfx1151 => &[1, 4],
+        Arch::Gfx1100 if gfx1100_nt4_enabled() => &[1, 4],
+        _ => &[1],
     }
 }
 
@@ -353,8 +370,8 @@ impl Spec {
         }
     }
     pub fn validate(self) -> Result<(), String> {
-        if !matches!(self.arch, Arch::Gfx1151 | Arch::Gfx1201) {
-            return Err("qwen4_moe_sym: built for gfx1151 and gfx1201 only".into());
+        if !matches!(self.arch, Arch::Gfx1100 | Arch::Gfx1151 | Arch::Gfx1201) {
+            return Err("qwen4_moe_sym: built for gfx1100, gfx1151 and gfx1201 only".into());
         }
         // gfx11 operands are twice gfx12's per lane: NT8 exceeds the VGPR file.
         let max_nt = if self.arch.gfx12() { 8 } else { 4 };
@@ -368,7 +385,7 @@ impl Spec {
         if !matches!(self.rr, 1 | 2 | 4) {
             return Err(format!("qwen4_moe_sym: row repeat {} (1, 2 or 4)", self.rr));
         }
-        if self.rr > 1 && (self.kind != Kind::Down || self.nt != 4 || self.arch.gfx12()) {
+        if self.rr > 1 && (self.kind != Kind::Down || self.nt != 4 || self.arch != Arch::Gfx1151) {
             return Err(format!(
                 "qwen4_moe_sym: row repeat {} is built for the gfx1151 down NT4 entry only",
                 self.rr
@@ -846,7 +863,7 @@ impl Gen {
         }
         p.s::<2>("kernarg_ptr", KARG, Live::Whole)?;
         p.s::<4>("srd_y", SRD_Y, epi())?;
-        if !self.arch().gfx12() {
+        if !self.arch().gfx12() && self.arch() != Arch::Gfx1100 {
             p.s::<1>("wg_x_in", 2, Live::Whole)?;
             p.s::<1>("wg_y_in", 3, Live::Whole)?;
         }
@@ -896,6 +913,12 @@ impl Gen {
 /// Kernel arguments, workgroup and lane ids, the wave index, `TILE16`.
 fn pro_front(b: &mut Builder, g: &Gen) -> Result<(), String> {
     let a = g.arch();
+    if a == Arch::Gfx1100 {
+        // FeatureUserSGPRInit16Bug: the descriptor declares the 2 real user SGPRs
+        // padded to 14 so user + system (X, Y) = 16; the workgroup ids are s14/s15.
+        // Read them before the kernarg block below overwrites s14/s15.
+        wg_id_reads(b, 14, 15)?;
+    }
     smem(b, ARGS0, 8, KARG, 0)?;
     smem(b, ARGS1, 2, KARG, 0x20)?;
     smem(b, ARGS1 + 2, 2, KARG, 0x28)?;
@@ -905,9 +928,8 @@ fn pro_front(b: &mut Builder, g: &Gen) -> Result<(), String> {
         // Workgroup ids: ttmp9 (x), ttmp7[15:0] (y).
         sop(b, format!("s_mov_b32 s{WGX}, ttmp9"), &[WGX], &[])?;
         sop(b, format!("s_and_b32 s{WGY}, ttmp7, 0xffff"), &[WGY], &[])?;
-    } else {
-        sop(b, format!("s_mov_b32 s{WGX}, s2"), &[WGX], &[2])?;
-        sop(b, format!("s_mov_b32 s{WGY}, s3"), &[WGY], &[3])?;
+    } else if a != Arch::Gfx1100 {
+        wg_id_reads(b, 2, 3)?;
     }
     // v1 = wave, v2 = lane, v3 = lr, v4 = hi.
     op(b, "v_lshrrev_b32_e32 v1, 5, v0", &[v(1)], &[v(TID)])?;
@@ -928,6 +950,12 @@ fn pro_front(b: &mut Builder, g: &Gen) -> Result<(), String> {
         &[WGY],
     )?;
     Ok(())
+}
+
+/// Copy the native workgroup ids X (SGPR `x`) and Y (`y`) into `WGX`/`WGY`.
+fn wg_id_reads(b: &mut Builder, x: u8, y: u8) -> Result<(), String> {
+    sop(b, format!("s_mov_b32 s{WGX}, s{x}"), &[WGX], &[x])?;
+    sop(b, format!("s_mov_b32 s{WGY}, s{y}"), &[WGY], &[y])
 }
 
 /// `s_cmp_ge_i32 TILE16, m_total`: the tile is past the end (the workgroup returns).
@@ -2248,7 +2276,7 @@ mod nt {
                     p.s::<1>("permlane_sel", PSEL, epi(b))?;
                 }
             }
-            if !gfx12 {
+            if !gfx12 && self.arch() != Arch::Gfx1100 {
                 p.s::<1>("wg_x_in", 2, Live::Whole)?;
                 p.s::<1>("wg_y_in", 3, Live::Whole)?;
             }
@@ -2440,6 +2468,11 @@ mod nt {
                 &[v(LDSA)],
             )?;
         }
+        if a == Arch::Gfx1100 {
+            // FeatureUserSGPRInit16Bug: the ids are s14/s15 (the 2 real user SGPRs are
+            // padded to 14); read them before the kernarg block below overwrites them.
+            super::wg_id_reads(b, 14, 15)?;
+        }
         smem(b, 8, 8, 0, 0)?;
         smem(b, 16, 2, 0, 0x20)?;
         smem(b, 18, 2, 0, 0x28)?;
@@ -2448,9 +2481,8 @@ mod nt {
         if a.gfx12() {
             sop(b, format!("s_mov_b32 s{WGX}, ttmp9"), &[WGX], &[])?;
             sop(b, format!("s_and_b32 s{WGY}, ttmp7, 0xffff"), &[WGY], &[])?;
-        } else {
-            sop(b, format!("s_mov_b32 s{WGX}, s2"), &[WGX], &[2])?;
-            sop(b, format!("s_mov_b32 s{WGY}, s3"), &[WGY], &[3])?;
+        } else if a != Arch::Gfx1100 {
+            super::wg_id_reads(b, 2, 3)?;
         }
         if g.grouped {
             smem(b, 6, 2, 0, 0x40)?;

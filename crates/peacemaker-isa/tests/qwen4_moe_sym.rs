@@ -75,8 +75,17 @@ fn entries_are_deterministic_and_target_only_their_arches() {
             );
         }
     }
+    // gfx1100 is admitted (NT1 always; NT4 is the opt-in module entry).
     assert!(qwen4_moe_sym::emit(Spec {
         arch: Arch::Gfx1100,
+        kind: Kind::Down,
+        nt: 1,
+        rr: 1,
+        codec: qwen4_moe_sym::WeightCodec::Mq4Sym
+    })
+    .is_ok());
+    assert!(qwen4_moe_sym::emit(Spec {
+        arch: Arch::Gfx942,
         kind: Kind::Down,
         nt: 1,
         rr: 1,
@@ -256,10 +265,8 @@ fn geometry_plan_refuses_invalid_shapes() {
         geometry(256, 8, 2048, 128 * 100_000),
         "expert matrix bytes >= 2^32",
     );
-    // Only the certified MQ4 objects on gfx1151/gfx1201.
-    for arch in [Arch::Gfx1100, Arch::Gfx942] {
-        assert!(ok.plan(arch, mq4).is_err(), "{arch:?}");
-    }
+    // Only the certified MQ4 objects on gfx1100/gfx1151/gfx1201.
+    assert!(ok.plan(Arch::Gfx942, mq4).is_err());
     for codec in [
         qwen4_moe_sym::WeightCodec::Mq3I4,
         qwen4_moe_sym::WeightCodec::E8pI4,
@@ -847,4 +854,35 @@ fn streamed_gate_up_bundle_is_fresh_and_arch_only() {
     let e = qwen4_moe_sym::emit_gate_up_stream8(Arch::Gfx1151).unwrap();
     assert_eq!(e.shape.barriers, 2);
     assert_committed_gfx1151_bundle_is_fresh("qwen4_moe_gate_up_stream8_pm_gfx1151", &e.s_text);
+}
+
+/// gfx1100 is the NT1 anchor by default: NT4 is the opt-in module entry
+/// (`HIPFIRE_QWEN4_MOE_NT4_GFX1100`), and the down row repeats stay gfx1151-only.
+#[test]
+fn gfx1100_is_nt1_by_default_without_row_repeats() {
+    if std::env::var_os("HIPFIRE_QWEN4_MOE_NT4_GFX1100").is_none() {
+        assert_eq!(qwen4_moe_sym::tile_widths(Arch::Gfx1100), &[1]);
+        assert_eq!(qwen4_moe_sym::module_specs(Arch::Gfx1100).len(), 2);
+    }
+    assert!(qwen4_moe_sym::row_repeats(Arch::Gfx1100).is_empty());
+    // The flag gates the module, not the emitter: the NT4 entries emit on demand.
+    for kind in Kind::ALL {
+        let spec = Spec {
+            arch: Arch::Gfx1100,
+            kind,
+            nt: 4,
+            rr: 1,
+            codec: qwen4_moe_sym::WeightCodec::Mq4Sym,
+        };
+        assert!(qwen4_moe_sym::emit(spec).is_ok(), "{spec:?}");
+    }
+    // No gfx1100 down row repeats.
+    assert!(qwen4_moe_sym::emit(Spec {
+        arch: Arch::Gfx1100,
+        kind: Kind::Down,
+        nt: 4,
+        rr: 2,
+        codec: qwen4_moe_sym::WeightCodec::Mq4Sym,
+    })
+    .is_err());
 }

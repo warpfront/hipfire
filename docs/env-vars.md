@@ -2533,6 +2533,7 @@ Presence in the inventory means the token appears in source; it does **not** mea
 | `HIPFIRE_QWEN4_MOE_GU_C8_PM_BLOCKS` | crates/rdna-compute/src/gemm.rs | developer |
 | `HIPFIRE_QWEN4_MOE_K512_R2` | crates/rdna-compute/src/gemv.rs | developer |
 | `HIPFIRE_QWEN4_MOE_NINEPATH` | crates/hipfire-dispatch/src/pipeline/moe_program.rs | developer |
+| `HIPFIRE_QWEN4_MOE_NT4_GFX1100` | crates/peacemaker-isa/src/kernels/qwen4_moe_sym.rs, crates/peacemaker-isa/tests/qwen4_moe_sym.rs | developer |
 | `HIPFIRE_QWEN4_MOE_SCATTER_SCAN` | crates/hipfire-config/src/lib.rs, crates/rdna-compute/examples/moe_scatter_scan_oracle.rs | experimental |
 | `HIPFIRE_QWEN4_MOE_SYM_DOWN_RR` | crates/hipfire-kernel-abi/src/families/qwen4_moe_sym.rs, crates/rdna-compute/examples/pm_loop/moe.rs | developer |
 | `HIPFIRE_QWEN4_MOE_SYM_IU4` | crates/hipfire-arch-qwen4/src/gpu_forward.rs, crates/hipfire-arch-qwen4/src/gpu_forward/moe_down_a8.rs | developer |

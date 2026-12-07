@@ -199,6 +199,20 @@ impl Case {
         self.tiles.len() * 16
     }
 
+    /// Scale every weight scale and activation scale down by `f` so the SwiGLU
+    /// denominator stays inside the emulator's measured division range.
+    fn quiet(mut self, f: f32) -> Case {
+        for e in &mut self.experts {
+            for s in &mut e.scales {
+                *s = f16_bits(f16_val(*s) * f);
+            }
+        }
+        for d in &mut self.xd {
+            *d *= f;
+        }
+        self
+    }
+
     fn row_len(&self) -> usize {
         if self.kind == Kind::GateUp {
             self.m / 2
@@ -241,7 +255,7 @@ fn lift(spec: Spec, gp: bool) -> Result<(peacemaker_ir::Program, String), String
         moe::emit(spec)
     }?;
     let symbol = if gp { spec.symbol_gp() } else { spec.symbol() };
-    let elf = native::assemble(&emitted.s_text, ARCH)?;
+    let elf = native::assemble(&emitted.s_text, spec.arch)?;
     let program = peacemaker_lift::lift_object(
         &elf,
         peacemaker_lift::Options {
@@ -259,6 +273,13 @@ fn run(spec: Spec, gp: bool, case: &Case) -> Result<Vec<u8>, String> {
     let planar = spec.codec == WeightCodec::Mq4SymPlanar;
     let (program, symbol) = lift(spec, gp)?;
     let emu = Emulator::new(&program, &symbol)?;
+    // gfx1100 has no hardware-qualified numerical model: run its program (ABI, instruction
+    // tables) on gfx1151's RDNA3.5 numerics, the emulator's documented opt-in.
+    let emu = if spec.arch == Arch::Gfx1100 {
+        emu.gfx1100_as_gfx1151()
+    } else {
+        emu
+    };
     let m_total = case.m_total();
     let mut mem = Memory::default();
     let mut karg = Vec::new();
@@ -445,6 +466,59 @@ fn grouped_position_down_planar_equals_shipped_and_the_flat_fold() {
                 y == down_reference(&case),
                 "down gp nt{nt} K={k}: Y differs from the CPU fold"
             );
+        }
+    }
+}
+
+/// The gfx1100 NT4 entry folds four 16-slot tiles per weight stream with the NT1
+/// entry's exact arithmetic: the same case yields the same `Y_grouped` bytes, for
+/// both GEMMs (the point of the wider tile is the same output from 4x fewer
+/// weight reads).
+#[test]
+fn gfx1100_nt4_equals_nt1() {
+    let run = |kind: Kind, nt: u8, k: usize, case: &Case| {
+        run(
+            Spec {
+                arch: Arch::Gfx1100,
+                kind,
+                nt,
+                rr: 1,
+                codec: WeightCodec::Mq4Sym,
+            },
+            false,
+            case,
+        )
+        .unwrap_or_else(|e| panic!("gfx1100 {kind:?} nt{nt} K={k}: {e}"))
+    };
+    // K/128 = 2, 3 (odd tail), 5 and 8; gate/up needs an even epoch count.
+    for (kind, ks) in [
+        (Kind::GateUp, &[256usize, 768, 1024][..]),
+        (Kind::Down, &[256, 384, 640, 1024][..]),
+    ] {
+        for &k in ks {
+            let case = Case::new(
+                kind,
+                4,
+                k,
+                0x4000 + k as u64 + u64::from(kind == Kind::Down),
+            );
+            // Gate/up runs the SwiGLU division: keep its denominator in the emulator's range.
+            let case = if kind == Kind::GateUp {
+                case.quiet(1.0 / 64.0)
+            } else {
+                case
+            };
+            let nt1 = run(kind, 1, k, &case);
+            let nt4 = run(kind, 4, k, &case);
+            assert_eq!(nt1, nt4, "gfx1100 {kind:?} K={k}: NT4 Y differs from NT1");
+            if kind == Kind::Down {
+                // The NT1 arm is not just the twin's anchor: it is the exact CPU fold, so the
+                // workgroup-id/row arithmetic the two runs share is checked too.
+                assert!(
+                    nt1 == down_reference(&case),
+                    "gfx1100 down K={k}: Y differs from the CPU fold"
+                );
+            }
         }
     }
 }
