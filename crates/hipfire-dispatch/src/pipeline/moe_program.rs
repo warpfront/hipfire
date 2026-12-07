@@ -1669,6 +1669,35 @@ impl<'a> SealedMoeOp<'a> {
                     })
                 })
                 .transpose()?;
+                // The E256/top-8 router + scatter of a 1..=8-row window: only when the next
+                // routed stage is the plain `prefill_scatter_stage` (not a sealed-grouped route,
+                // no router policy mask) and the stage's own refusals would not fire; the
+                // router branch of `produce_prefill_route` takes the fused launch when it is the
+                // multi-row wave router, else the scatter stage runs unchanged.
+                let fuse = match fuse {
+                    Some(fuse) => Some(fuse),
+                    None => (self.state.route_scatter_allowed.get()
+                        && selection.uses_grouped_rows()
+                        && !selection
+                            .route
+                            .is_some_and(MoeRouteCapability::is_sealed_grouped)
+                        && params
+                            .route_policy
+                            .map_or(true, |policy| policy.expert_keep_mask == 0)
+                        && gpu.moe_route_scatter_k8_admitted(
+                            params.batch_size,
+                            params.n_exp,
+                            params.k_top,
+                        )
+                        && super::reject_fp8_moe(&params.dtypes).is_ok()
+                        && super::check_qt53_prefill_fallback(params).is_ok())
+                    .then_some(super::sealed_moe::RouteScatterFuse {
+                        grouped_rows: selection.path2_m_total,
+                        launched: &self.state.route_scatter_done,
+                        owner_mask: None,
+                        mask_written: &self.state.tile_mask_written,
+                    }),
+                };
                 let receipt = super::sealed_moe::produce_prefill_route(
                     self.state.call,
                     gpu,
@@ -2022,6 +2051,10 @@ impl<'a> SealedMoeOp<'a> {
             let mask_written =
                 super::qt44_qt53_prefill::scatter_masked(gpu, params, selection.path2_m_total)?;
             self.state.tile_mask_written.set(mask_written);
+            return Ok(());
+        }
+        // The route stage ran the fused E256/top-8 router + scatter launch.
+        if self.state.route_scatter_done.replace(false) {
             return Ok(());
         }
         super::prefill_scatter_stage(gpu, params, selection.path2_m_total)
@@ -3383,6 +3416,14 @@ fn lower_prefill<'a>(
             }
         }
     }
+    // The gated-shared recipe lowers `Route` straight into `Scatter`: the route stage may run the
+    // E256/top-8 router and the scatter as one launch (see `route`).
+    state.route_scatter_allowed.set(
+        matches!(params.recipe, MoeRecipe::SoftmaxGatedShared { .. })
+            && !selection.cpu_split
+            && !selection.cpu_deferred_experts
+            && selection.uses_grouped_rows(),
+    );
     if !selection.cpu_deferred_experts {
         if selection.uses_grouped_rows() {
             append_step(&mut steps, Step::MoeStage(op(state), MoeStage::Scatter))?;

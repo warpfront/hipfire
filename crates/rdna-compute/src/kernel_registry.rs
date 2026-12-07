@@ -3368,6 +3368,18 @@ pub fn entries(arch: &str, extra_flags: &str) -> Result<Vec<KernelEntry>, Regist
                     "moe_scatter_fused_k8"
                 ]
             );
+            // The Qwen4 35B-A3B E256/top-8 router + scatter of a 1..=8-row (verify) window, one launch.
+            add!(
+                "moe_route_scatter_k8_wave",
+                kernels::moe_route_scatter_k8_wave_src(),
+                [
+                    // The module is the wave router text (as a device function), the scatter body and
+                    // the fused entry.
+                    "moe_route_scatter_k8_wave",
+                    "moe_scatter_fused_k8",
+                    "moe_topk_renorm_k8_batched"
+                ]
+            );
             // Glue folds X8a / X8b: scatter + owner tile mask, and the 9..=64-row
             // router + scatter (+ mask), one launch each.
             add!(
@@ -13101,6 +13113,20 @@ mod tests {
                 "{module} must not be a P0 module"
             );
         }
+        // The 35B-A3B verify window's E256/top-8 router + scatter in one launch (exact gfx1201).
+        const VERIFY_ROUTE_SCATTER_ADDED_MODULES: [&str; 1] = ["moe_route_scatter_k8_wave"];
+        for module in VERIFY_ROUTE_SCATTER_ADDED_MODULES {
+            assert!(
+                by_name.contains_key(module),
+                "missing verify route + scatter module {module}"
+            );
+            assert!(
+                !expected
+                    .lines()
+                    .any(|l| l.split('\t').next() == Some(module)),
+                "{module} must not be a P0 module"
+            );
+        }
         // The all-rows HC k4 GEMV, on for exact gfx1201 and gfx942 only.
         const LANE_HC_ALLROWS_ADDED_MODULES: [&str; 1] = ["qwen4_gemv_bf16_xf32_lane_allrows"];
         for module in LANE_HC_ALLROWS_ADDED_MODULES {
@@ -13473,6 +13499,7 @@ mod tests {
                 + F1_PLANAR_ADDED_MODULES.len()
                 + MOE_EPILOGUE_FUSE_ADDED_MODULES.len()
                 + HCFUSE_ADDED_MODULES.len()
+                + VERIFY_ROUTE_SCATTER_ADDED_MODULES.len()
                 + LANE_HC_ALLROWS_ADDED_MODULES.len()
                 + BF16_ALLROWS_ADDED_MODULES.len()
                 + MOE_DOWN_DNI_ADDED_MODULES.len()

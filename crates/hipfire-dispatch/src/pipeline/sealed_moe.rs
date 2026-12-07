@@ -2814,14 +2814,44 @@ pub(super) fn produce_prefill_route<'a>(
                         params.batch_size,
                         gpu.arch_caps.is_wave32(),
                     ) {
-                        gpu.moe_router_softmax_topk_k8_multirow_prefill(
-                            scores,
-                            topk_indices,
-                            params.topk_weights,
-                            params.n_exp,
-                            normalize,
-                            params.batch_size,
-                        )
+                        // E256/top-8 router + scatter in one launch when the route stage
+                        // offered it and the launcher admits the call; else the router alone.
+                        let fused = match fuse_scatter.as_ref() {
+                            Some(fuse) => gpu.moe_route_scatter_k8_wave(
+                                scores,
+                                topk_indices,
+                                params.topk_weights,
+                                params.batch_size,
+                                normalize,
+                                params.expert_token_counts,
+                                params.expert_offsets,
+                                params.sorted_slot_index,
+                                params.expert_tile_ids,
+                                params.inverse_perm,
+                                params.n_exp,
+                                params.k_top,
+                                fuse.grouped_rows,
+                                crate::families::moe::MOE_GROUPED_BLOCK_M,
+                            ),
+                            None => Ok(false),
+                        };
+                        match fused {
+                            Ok(true) => {
+                                if let Some(fuse) = fuse_scatter.as_ref() {
+                                    fuse.launched.set(true);
+                                }
+                                Ok(())
+                            }
+                            Ok(false) => gpu.moe_router_softmax_topk_k8_multirow_prefill(
+                                scores,
+                                topk_indices,
+                                params.topk_weights,
+                                params.n_exp,
+                                normalize,
+                                params.batch_size,
+                            ),
+                            Err(e) => Err(e),
+                        }
                     } else {
                         gpu.moe_router_softmax_topk_k8_prefill(
                             scores,

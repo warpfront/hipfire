@@ -462,6 +462,19 @@ fn step_json(eager: &Step, key: &Step, bad: &[String], ring_rows: usize) -> Valu
         "eager_launches": eager.out.launches.len(), "key_launches": key.out.launches.len(),
         "launch_diff": launch_diff(&eager.out.launches, &key.out.launches),
         "replay_hip_launches": key.replay_hip_launches,
+        // The eager pass's own digests, for a byte comparison of two builds on one trajectory.
+        "picks": eager.out.picks,
+        "logits_sha": eager.out.logits_sha,
+        "committed_sha": hex(
+            eager
+                .committed
+                .iter()
+                .flat_map(|(name, digest)| [name.as_bytes(), digest.as_bytes()])
+                .flatten()
+                .copied()
+                .collect::<Vec<u8>>()
+                .as_slice(),
+        ),
     })
 }
 

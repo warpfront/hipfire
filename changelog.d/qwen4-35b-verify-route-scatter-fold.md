@@ -1,0 +1,4 @@
+### Qwen4-35B-A3B: the verify window's expert prologue is one launch per layer
+
+- **Changed: the router and the grouped scatter of a 1..=8-row MoE window run as one launch on exact gfx1201.** The 35B-A3B verify window used to launch the wave-per-row router and then a separate single-workgroup scatter on every layer (40 scatter launches per window). The new launch runs the same router body, a workgroup barrier, then the same scatter body in one workgroup, so the window loses those 40 launches. Router outputs, expert counts, offsets and tile ids are bit-identical to the two-launch chain; the slots of one expert's bucket are now always in ascending slot order (the old atomic fill left that order to wave arrival, and the expert block is independent of it).
+- The launch has no cross-workgroup state, so it records and replays in retained verify keys like any single-workgroup kernel. `HIPFIRE_QWEN4_MOE_SCATTER_SCAN=0` keeps the old two-launch chain.

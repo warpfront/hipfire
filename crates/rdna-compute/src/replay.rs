@@ -1325,6 +1325,21 @@ fn pointer_effects(kernel: &str) -> Option<Vec<PointerEffect>> {
             write(64),
         ]);
     }
+    // Fused E256/top-8 router + grouped scatter (`moe_route_scatter_k8_wave`: logits, topk_idx,
+    // topk_w, n_rows, norm_topk, the five scatter tables, m_total_max, block_m). topk_idx is
+    // written by the router phase and re-read by the scatter phase of the same launch: a write.
+    if kernel == "moe_route_scatter_k8_wave" {
+        return Some(vec![
+            read(0),
+            write(8),
+            write(16),
+            write(32),
+            write(40),
+            write(48),
+            write(56),
+            write(64),
+        ]);
+    }
     if kernel == "moe_router_softmax_topk_k8_wave64"
         || kernel == "moe_router_softmax_topk_k8_wave64_exact"
         || kernel == "moe_router_softmax_topk_k8_wave"
@@ -2270,6 +2285,10 @@ fn expected_kernarg_bytes(kernel: &str) -> Option<usize> {
     }
     if kernel == "fused_qkvza_hfq4g256_k2048_scalar_prep" {
         return Some(112);
+    }
+    // 3 ptr + n_rows, norm_topk (32 B), 5 ptr (72 B), m_total_max, block_m: 80 B.
+    if kernel == "moe_route_scatter_k8_wave" {
+        return Some(80);
     }
     if kernel == "moe_router_softmax_topk_k8_wave64"
         || kernel == "moe_router_softmax_topk_k8_wave64_exact"
@@ -11015,6 +11034,46 @@ mod tests {
                 );
             }
         }
+    }
+
+    // The fused E256/top-8 router + scatter of the verify window records once per layer: its
+    // padded recorded kernarg length is the real blob the launcher builds, and its pointer
+    // effects name the logits read and the router / scatter table writes.
+    #[test]
+    fn moe_route_scatter_k8_wave_has_resource_contract() {
+        use RecordedAccessMode::{Read, Write};
+        let mut b = hip_bridge::KernargBlob::new();
+        for _ in 0..3 {
+            b.push_ptr(std::ptr::null());
+        }
+        b.push_i32(0);
+        b.push_i32(0);
+        for _ in 0..5 {
+            b.push_ptr(std::ptr::null());
+        }
+        b.push_i32(0);
+        b.push_i32(0);
+        b.pad_to(16);
+        let kernel = "moe_route_scatter_k8_wave";
+        assert_eq!(expected_kernarg_bytes(kernel), Some(b.len()));
+        let modes: Vec<_> = pointer_effects(kernel)
+            .expect("fused route + scatter pointer contract")
+            .iter()
+            .map(|e| (e.offset, e.mode))
+            .collect();
+        assert_eq!(
+            modes,
+            [
+                (0, Read),
+                (8, Write),
+                (16, Write),
+                (32, Write),
+                (40, Write),
+                (48, Write),
+                (56, Write),
+                (64, Write),
+            ]
+        );
     }
 
     // The grouped BF16-input down combine twins carry a typed contract: the A8 verify window

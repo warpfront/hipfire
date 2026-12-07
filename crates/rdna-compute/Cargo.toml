@@ -1198,6 +1198,10 @@ name = "moe_router_topk_multirow_oracle"
 required-features = ["lab"]
 
 [[example]]
+name = "moe_route_scatter_k8_oracle"
+required-features = ["lab"]
+
+[[example]]
 name = "moe_shared_prepared_iu4_oracle"
 required-features = ["lab"]
 

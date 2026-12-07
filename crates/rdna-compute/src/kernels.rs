@@ -4451,6 +4451,46 @@ pub const MOE_ROUTE_SCATTER_WIDE_SRC: &str = concat!(
     include_str!("../../../kernels/src/qwen4_moe_scatter_fused_k8.hip"),
     include_str!("../../../kernels/src/moe_route_scatter_wide.gfx1201.hip")
 );
+/// Header of the wave-per-row router kernel inside [`MOE_TOPK_RENORM_K8_BATCHED_SRC`] that
+/// [`moe_route_scatter_k8_wave_src`] turns into the device function `moe_router_k8_wave_body`.
+const MOE_ROUTER_K8_WAVE_KERNEL_HEADER: &str = concat!(
+    "extern \"C\" __launch_bounds__(WAVE_ROWS * 32)\n",
+    "__global__ void moe_router_softmax_topk_k8_wave(\n",
+);
+/// Fused Qwen4 E256/top-8 router + grouped scatter in one single-CTA launch (exact gfx1201,
+/// 1..=8 rows; the 35B-A3B verify window). The module is [`MOE_TOPK_RENORM_K8_BATCHED_SRC`] with
+/// ONLY the header of `moe_router_softmax_topk_k8_wave` rewritten to the device function
+/// `moe_router_k8_wave_body` (the body text is the incumbent kernel's, so the router bytes are the
+/// incumbent's by construction), then the scatter body of [`MOE_SCATTER_FUSED_TOP10_SRC`]'s source
+/// and the fused entry `moe_route_scatter_k8_wave`, which runs one after the other behind a
+/// workgroup barrier; no arithmetic is new.
+pub fn moe_route_scatter_k8_wave_src() -> &'static str {
+    static SRC: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
+        assert_eq!(
+            MOE_TOPK_RENORM_K8_BATCHED_SRC
+                .matches(MOE_ROUTER_K8_WAVE_KERNEL_HEADER)
+                .count(),
+            1,
+            "the wave router kernel header drifted from the source"
+        );
+        let router = MOE_TOPK_RENORM_K8_BATCHED_SRC.replacen(
+            MOE_ROUTER_K8_WAVE_KERNEL_HEADER,
+            "__device__ __forceinline__ void moe_router_k8_wave_body(\n",
+            1,
+        );
+        let mut src = router;
+        src.push('\n');
+        src.push_str(include_str!(
+            "../../../kernels/src/qwen4_moe_scatter_fused_k8.hip"
+        ));
+        src.push('\n');
+        src.push_str(include_str!(
+            "../../../kernels/src/moe_route_scatter_k8_wave.gfx1201.hip"
+        ));
+        src
+    });
+    &SRC
+}
 /// Opt-in Qwen4 symmetric IU4 MoE route (fn-moe-sym, gfx1151 and gfx1201),
 /// separately named modules; no incumbent module is extended.
 /// gfx1151 hipcc GEMMs (byte-oracle anchors, not launched by the route) and the gfx1151
