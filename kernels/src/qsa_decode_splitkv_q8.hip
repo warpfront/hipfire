@@ -85,6 +85,38 @@
 #define QSA_SKV_W_OFF 8192
 #define QSA_SKV_T_OFF (8192 + QSA_SKV_GROUP * QSA_SKV_KT)
 
+// 256-point FWHT of one query head held across a wave: lane `l` owns channels
+// 4*l + j (j = 0..3, v[0..3]) and 128 + 4*l + j (v[4..7]). Element bit 0/1 =
+// j, bits 2..6 = lane, bit 7 = the 128 half, so the local butterflies cover
+// j and half and five shfl_xor stages cover the lane bits. Same H as
+// qsa_fwht256_block in tensor_ops.hip, scaled by 1/16 (orthonormal and
+// involutive). One head per wave: no LDS, no barriers.
+static __device__ __forceinline__ void qsa_skv_fwht256_lane(float (&v)[8], int lane) {
+    float t;
+    t = v[0]; v[0] = v[0] + v[1]; v[1] = t - v[1];
+    t = v[2]; v[2] = v[2] + v[3]; v[3] = t - v[3];
+    t = v[4]; v[4] = v[4] + v[5]; v[5] = t - v[5];
+    t = v[6]; v[6] = v[6] + v[7]; v[7] = t - v[7];
+    t = v[0]; v[0] = v[0] + v[2]; v[2] = t - v[2];
+    t = v[1]; v[1] = v[1] + v[3]; v[3] = t - v[3];
+    t = v[4]; v[4] = v[4] + v[6]; v[6] = t - v[6];
+    t = v[5]; v[5] = v[5] + v[7]; v[7] = t - v[7];
+    t = v[0]; v[0] = v[0] + v[4]; v[4] = t - v[4];
+    t = v[1]; v[1] = v[1] + v[5]; v[5] = t - v[5];
+    t = v[2]; v[2] = v[2] + v[6]; v[6] = t - v[6];
+    t = v[3]; v[3] = v[3] + v[7]; v[7] = t - v[7];
+#pragma unroll
+    for (int off = 1; off < 32; off <<= 1) {
+#pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            const float p = __shfl_xor(v[i], off, 32);
+            v[i] = (lane & off) ? p - v[i] : v[i] + p;
+        }
+    }
+#pragma unroll
+    for (int i = 0; i < 8; ++i) v[i] *= 0.0625f;
+}
+
 // Partial q . k over one 128-channel half for all 64 keys of the tile. Per
 // key every lane forms a 4-product FP32 chain over its channels, the 32 lanes
 // reduce it with an xor-16/8/4/2/1 add tree, and lane 0 stores it into the
@@ -186,6 +218,7 @@ static __device__ __forceinline__ float qsa_skv_h2f(uint32_t u) {
 }
 
 struct QsaSkvQ8 {
+    static constexpr bool is_q4 = false;
     struct Stage {
         // A: e[t] = pair dword 1 + j(t); B: e[t] = pair dword 9 + j(t).
         uint32_t e[8];
@@ -292,6 +325,7 @@ struct QsaSkvQ8 {
 // even blk, so each lane loads the enclosing aligned 20 B window (5 dwords)
 // and reads its 16 code bytes at window offset off + 2 (off = start & 3).
 struct QsaSkvQ4 {
+    static constexpr bool is_q4 = true;
     struct Stage {
         uint32_t e[5];  // the aligned 20-byte window covering this group
         int tk;         // validated token of this lane's key (-1 invalid)
@@ -388,7 +422,8 @@ static __device__ __forceinline__ void qsa_skv_partial_body(
     int compress,
     int capacity,
     int full_capacity,
-    int n_splits) {
+    int n_splits,
+    int fwht) {
     float* lds = reinterpret_cast<float*>(qsa_skv_lds4);
     float4* bank4 = qsa_skv_lds4;
     const float4* w4_all = reinterpret_cast<const float4*>(lds + QSA_SKV_W_OFF);
@@ -428,8 +463,18 @@ static __device__ __forceinline__ void qsa_skv_partial_body(
     // Q: lane owns channels 4*lane..+3 (qa) and 128+4*lane..+3 (qb).
     const float4* q4 = reinterpret_cast<const float4*>(
         q_with_gate + ((size_t)row * 2 * n_heads + (size_t)head * 2) * QSA_SKV_HD);
-    const float4 qa = q4[lane];
-    const float4 qb = q4[lane + 32];
+    float4 qa = q4[lane];
+    float4 qb = q4[lane + 32];
+    bool rotated = false;
+    if constexpr (Fmt::is_q4) rotated = fwht != 0;
+    if (rotated) {
+        // K-side FWHT (HIPFIRE_QSA_KV_FWHT_K): the cache holds H K, so this
+        // wave's query head is rotated once in registers.
+        float v[8] = {qa.x, qa.y, qa.z, qa.w, qb.x, qb.y, qb.z, qb.w};
+        qsa_skv_fwht256_lane(v, lane);
+        qa = make_float4(v[0], v[1], v[2], v[3]);
+        qb = make_float4(v[4], v[5], v[6], v[7]);
+    }
 
     float4 oa = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
     float4 ob = oa;
@@ -548,10 +593,11 @@ extern "C" __global__ __launch_bounds__(QSA_SKV_THREADS) void qsa_decode_splitkv
     int compress,
     int capacity,
     int full_capacity,
-    int n_splits) {
+    int n_splits,
+    int fwht) {
     qsa_skv_partial_body<QsaSkvQ8>(q_with_gate, full_keys, full_values, selected, partials, rows,
                                    position_start, n_heads, n_kv_heads, head_dim, budget_blocks,
-                                   compress, capacity, full_capacity, n_splits);
+                                   compress, capacity, full_capacity, n_splits, fwht);
 }
 
 // Q4 cache twin: identical grid/block/LDS contract and partial-record ABI;
@@ -571,10 +617,11 @@ extern "C" __global__ __launch_bounds__(QSA_SKV_THREADS) void qsa_decode_splitkv
     int compress,
     int capacity,
     int full_capacity,
-    int n_splits) {
+    int n_splits,
+    int fwht) {
     qsa_skv_partial_body<QsaSkvQ4>(q_with_gate, full_keys, full_values, selected, partials, rows,
                                    position_start, n_heads, n_kv_heads, head_dim, budget_blocks,
-                                   compress, capacity, full_capacity, n_splits);
+                                   compress, capacity, full_capacity, n_splits, fwht);
 }
 
 // Merge: the dense product LSE merge (attention_q8_0_fa2_gqa_merge_gfx1201,
