@@ -30,8 +30,8 @@ use hipfire_runtime::hfq::HfqTensorInfo;
 use hipfire_runtime::mq_i4::{self, MqI4Error, MqI4Profile};
 
 use crate::expert_slabs::{
-    parse_expert_entry_name, ExpertFormat, ExpertProj, ExpertSlabsV1, EXPERTS_PER_LAYER,
-    MTP_LAYOUT, PAYLOAD_ALIGNMENT, PAYLOAD_ORDER, TRUNK_LAYERS,
+    parse_expert_entry_name, ExpertFormat, ExpertProj, ExpertSlabsV1, SlabGeometry,
+    EXPERTS_PER_LAYER, MTP_LAYOUT, PAYLOAD_ALIGNMENT, PAYLOAD_ORDER, TRUNK_LAYERS,
 };
 
 const LAYERS: usize = TRUNK_LAYERS as usize;
@@ -91,11 +91,13 @@ impl ExpertSlabCounts {
     }
 }
 
-/// Validated per-expert span table, indexed `layer * 512 + expert`.
+/// Validated per-expert span table, indexed `layer * experts + expert` for
+/// its container's [`SlabGeometry`].
 #[derive(Clone, PartialEq, Eq)]
 pub struct ExpertSlabTable {
     slabs: Vec<ExpertSlab>,
     counts: ExpertSlabCounts,
+    geometry: SlabGeometry,
 }
 
 impl fmt::Debug for ExpertSlabTable {
@@ -118,12 +120,21 @@ impl ExpertSlabTable {
         self.counts
     }
 
-    /// The slab of `(layer, expert)`; `None` outside `48 x 512`.
+    /// This container's geometry.
+    pub fn geometry(&self) -> SlabGeometry {
+        self.geometry
+    }
+
+    /// The slab of `(layer, expert)`; `None` outside the geometry's grid.
     pub fn slab(&self, layer: usize, expert: usize) -> Option<&ExpertSlab> {
-        if layer >= LAYERS || expert >= EXPERTS {
+        let (layers, experts) = (
+            self.geometry.trunk_layers as usize,
+            self.geometry.experts_per_layer as usize,
+        );
+        if layer >= layers || expert >= experts {
             return None;
         }
-        self.slabs.get(layer * EXPERTS + expert)
+        self.slabs.get(layer * experts + expert)
     }
 }
 
@@ -136,12 +147,13 @@ pub struct ExpertEntryId {
 }
 
 impl ExpertEntryId {
-    /// Expected id at tensor-index position `index` (`index < ENTRY_COUNT`).
-    fn at(index: usize) -> Self {
+    /// Expected id at tensor-index position `index` of a `geometry` container.
+    fn at(index: usize, geometry: SlabGeometry) -> Self {
         let slab = index / 2;
+        let experts = geometry.experts_per_layer as usize;
         Self {
-            layer: slab / EXPERTS,
-            expert: slab % EXPERTS,
+            layer: slab / experts,
+            expert: slab % experts,
             proj: if index % 2 == 0 {
                 ExpertProj::GateUp
             } else {
@@ -151,8 +163,9 @@ impl ExpertEntryId {
     }
 
     /// Position in canonical payload/index order; inverse of [`Self::at`].
-    fn ordinal(self) -> usize {
-        (self.layer * EXPERTS + self.expert) * 2 + usize::from(self.proj == ExpertProj::Down)
+    fn ordinal(self, geometry: SlabGeometry) -> usize {
+        (self.layer * geometry.experts_per_layer as usize + self.expert) * 2
+            + usize::from(self.proj == ExpertProj::Down)
     }
 }
 
@@ -277,7 +290,7 @@ impl fmt::Display for ExpertSlabTableError {
                 expert,
             } => write!(
                 f,
-                "tensor #{index} names layer {layer} expert {expert}, outside 0..{LAYERS} x 0..{EXPERTS}"
+                "tensor #{index} names layer {layer} expert {expert}, outside the container's expert grid"
             ),
             Self::MissingEntry { index, expected } => {
                 write!(f, "tensor #{index}: missing expert entry ({expected})")
@@ -380,7 +393,7 @@ impl std::error::Error for ExpertSlabTableError {}
 /// Layer of a trunk aggregate expert tensor name
 /// (`model.language_model.layers.{L}.mlp.experts.{gate_up,down}_proj`),
 /// `None` for anything else (MTP names included) or `L >= 48`.
-fn trunk_aggregate_layer(name: &str) -> Option<usize> {
+fn trunk_aggregate_layer(name: &str, geometry: SlabGeometry) -> Option<usize> {
     let rest = name.strip_prefix(AGGREGATE_PREFIX)?;
     let (layer, tail) = rest.split_once(AGGREGATE_MIDDLE)?;
     if tail != "gate_up_proj" && tail != "down_proj" {
@@ -389,7 +402,10 @@ fn trunk_aggregate_layer(name: &str) -> Option<usize> {
     if layer.is_empty() || !layer.bytes().all(|b| b.is_ascii_digit()) {
         return None;
     }
-    layer.parse::<usize>().ok().filter(|&l| l < LAYERS)
+    layer
+        .parse::<usize>()
+        .ok()
+        .filter(|&l| l < geometry.trunk_layers as usize)
 }
 
 /// Frozen `group_size` of an expert qtype.
@@ -404,18 +420,19 @@ fn expected_group(quant_type: u8) -> u32 {
 fn expect_entry(
     tensors: &[HfqTensorInfo],
     index: usize,
+    geometry: SlabGeometry,
 ) -> Result<&HfqTensorInfo, ExpertSlabTableError> {
-    let expected = ExpertEntryId::at(index);
+    let expected = ExpertEntryId::at(index, geometry);
     let Some(info) = tensors.get(index) else {
         return Err(ExpertSlabTableError::MissingEntry { index, expected });
     };
     let Some((layer, expert, proj)) = parse_expert_entry_name(&info.name) else {
-        return Err(match trunk_aggregate_layer(&info.name) {
+        return Err(match trunk_aggregate_layer(&info.name, geometry) {
             Some(layer) => ExpertSlabTableError::AggregateTrunkExperts { index, layer },
             None => ExpertSlabTableError::InvalidName { index },
         });
     };
-    if layer >= LAYERS || expert >= EXPERTS {
+    if layer >= geometry.trunk_layers as usize || expert >= geometry.experts_per_layer as usize {
         return Err(ExpertSlabTableError::IndexOutOfRange {
             index,
             layer,
@@ -427,7 +444,7 @@ fn expect_entry(
         expert,
         proj,
     };
-    let found_ordinal = found.ordinal();
+    let found_ordinal = found.ordinal(geometry);
     if found_ordinal == index {
         return Ok(info);
     }
@@ -451,8 +468,12 @@ fn expect_entry(
     })
 }
 
-fn check_shape(entry: ExpertEntryId, info: &HfqTensorInfo) -> Result<(), ExpertSlabTableError> {
-    let expected = entry.proj.shape(crate::expert_slabs::SlabGeometry::fn_v1());
+fn check_shape(
+    entry: ExpertEntryId,
+    info: &HfqTensorInfo,
+    geometry: SlabGeometry,
+) -> Result<(), ExpertSlabTableError> {
+    let expected = entry.proj.shape(geometry);
     if info.shape.as_slice() != expected {
         return Err(ExpertSlabTableError::Shape {
             entry,
@@ -465,19 +486,14 @@ fn check_shape(entry: ExpertEntryId, info: &HfqTensorInfo) -> Result<(), ExpertS
 
 /// Per-format projection sizes: `[gate_up, down]` for `Mq3I4`, `Mq2I4`,
 /// `Mq4Xts`, `E8pI4`.
-fn format_sizes() -> [[usize; 2]; 4] {
+fn format_sizes(geometry: SlabGeometry) -> [[usize; 2]; 4] {
     [
         ExpertFormat::Mq3I4,
         ExpertFormat::Mq2I4,
         ExpertFormat::Mq4Xts,
         ExpertFormat::E8pI4,
     ]
-    .map(|f| {
-        [
-            f.gate_up_bytes(crate::expert_slabs::SlabGeometry::fn_v1()),
-            f.down_bytes(crate::expert_slabs::SlabGeometry::fn_v1()),
-        ]
-    })
+    .map(|f| [f.gate_up_bytes(geometry), f.down_bytes(geometry)])
 }
 
 fn format_slot(format: ExpertFormat) -> usize {
@@ -540,29 +556,34 @@ pub fn build_expert_slab_table_with_keep(
     tensors: &[HfqTensorInfo],
     keep: Option<&crate::ExpertKeep>,
 ) -> Result<ExpertSlabTable, ExpertSlabTableError> {
-    if metadata.version != 1
-        || metadata.trunk_layers != TRUNK_LAYERS
-        || metadata.experts_per_layer != EXPERTS_PER_LAYER
+    let Some(geometry) = metadata.geometry() else {
+        return Err(ExpertSlabTableError::MetadataMismatch {
+            found: metadata.clone(),
+        });
+    };
+    let layers = geometry.trunk_layers as usize;
+    let experts = geometry.experts_per_layer as usize;
+    if metadata.version != geometry.version()
         || metadata.payload_order != PAYLOAD_ORDER
         || metadata.payload_alignment != PAYLOAD_ALIGNMENT
         || metadata.mtp_layout != MTP_LAYOUT
-        || keep.is_some_and(|keep| keep.n_experts() != EXPERTS || keep.n_layers() != LAYERS)
+        || keep.is_some_and(|keep| keep.n_experts() != experts || keep.n_layers() != layers)
     {
         return Err(ExpertSlabTableError::MetadataMismatch {
             found: metadata.clone(),
         });
     }
     let alignment = PAYLOAD_ALIGNMENT as usize;
-    let sizes = format_sizes();
+    let sizes = format_sizes(geometry);
 
-    let mut slabs = Vec::with_capacity(SLAB_COUNT);
+    let mut slabs = Vec::with_capacity(layers * experts);
     let mut counts = ExpertSlabCounts::default();
     let mut previous_end = keep.map_or(0, |_| tensors.first().map_or(0, |info| info.data_offset));
     let mut index = 0;
 
-    for slab_index in 0..SLAB_COUNT {
-        let gate_entry = ExpertEntryId::at(slab_index * 2);
-        let down_entry = ExpertEntryId::at(slab_index * 2 + 1);
+    for slab_index in 0..layers * experts {
+        let gate_entry = ExpertEntryId::at(slab_index * 2, geometry);
+        let down_entry = ExpertEntryId::at(slab_index * 2 + 1, geometry);
         let (layer, expert) = (gate_entry.layer, gate_entry.expert);
         if keep.is_some_and(|keep| !keep.is_kept(layer, expert)) {
             let offset = if slabs.is_empty() {
@@ -579,17 +600,17 @@ pub fn build_expert_slab_table_with_keep(
         }
 
         let gate = if keep.is_none() {
-            expect_entry(tensors, index)?
+            expect_entry(tensors, index, geometry)?
         } else {
             expect_kept_entry(tensors, index, gate_entry)?
         };
-        check_shape(gate_entry, gate)?;
+        check_shape(gate_entry, gate, geometry)?;
         let down = if keep.is_none() {
-            expect_entry(tensors, index + 1)?
+            expect_entry(tensors, index + 1, geometry)?
         } else {
             expect_kept_entry(tensors, index + 1, down_entry)?
         };
-        check_shape(down_entry, down)?;
+        check_shape(down_entry, down, geometry)?;
         index += 2;
 
         let format = ExpertFormat::from_pair(gate.quant_type, down.quant_type).ok_or(
@@ -652,11 +673,11 @@ pub fn build_expert_slab_table_with_keep(
     }
 
     for (index, info) in tensors.iter().enumerate().skip(index) {
-        if let Some(layer) = trunk_aggregate_layer(&info.name) {
+        if let Some(layer) = trunk_aggregate_layer(&info.name, geometry) {
             return Err(ExpertSlabTableError::AggregateTrunkExperts { index, layer });
         }
         if let Some((layer, expert, proj)) = parse_expert_entry_name(&info.name) {
-            return Err(if layer < LAYERS && expert < EXPERTS {
+            return Err(if layer < layers && expert < experts {
                 ExpertSlabTableError::DuplicateEntry {
                     index,
                     found: ExpertEntryId {
@@ -681,7 +702,11 @@ pub fn build_expert_slab_table_with_keep(
         }
     }
 
-    Ok(ExpertSlabTable { slabs, counts })
+    Ok(ExpertSlabTable {
+        slabs,
+        counts,
+        geometry,
+    })
 }
 
 fn expect_kept_entry(
@@ -785,7 +810,8 @@ pub fn validate_expert_slab_scales<'a>(
         let Some((gate_profile, down_profile)) = mq_i4_profiles(slab.format) else {
             continue;
         };
-        let (layer, expert) = (slab_index / EXPERTS, slab_index % EXPERTS);
+        let experts = table.geometry.experts_per_layer as usize;
+        let (layer, expert) = (slab_index / experts, slab_index % experts);
         for (projection, span, profile) in [
             (ExpertProj::GateUp, slab.gate_up, gate_profile),
             (ExpertProj::Down, slab.down, down_profile),
@@ -798,9 +824,7 @@ pub fn validate_expert_slab_scales<'a>(
                     span,
                 });
             };
-            let [m, k] = projection
-                .shape(crate::expert_slabs::SlabGeometry::fn_v1())
-                .map(|d| d as usize);
+            let [m, k] = projection.shape(table.geometry).map(|d| d as usize);
             mq_i4::decode_tensor(profile, m, k, bytes).map_err(|source| {
                 ExpertSlabScaleError::Codec {
                     layer,
@@ -820,32 +844,34 @@ pub fn validate_expert_slab_scales<'a>(
 /// and the legacy MTP aggregate expert tensors.
 #[cfg(test)]
 pub(crate) fn full_fn_headers(
+    formats: impl FnMut(usize, usize) -> ExpertFormat,
+) -> Vec<HfqTensorInfo> {
+    full_headers(SlabGeometry::fn_v1(), formats)
+}
+
+/// [`full_fn_headers`] for any geometry (the MTP aggregate tensors keep their
+/// Flash-Next shapes: they are the legacy aggregate layout, not slab entries).
+#[cfg(test)]
+pub(crate) fn full_headers(
+    geometry: SlabGeometry,
     mut formats: impl FnMut(usize, usize) -> ExpertFormat,
 ) -> Vec<HfqTensorInfo> {
-    let mut out = Vec::with_capacity(ENTRY_COUNT + 3);
+    let layers = geometry.trunk_layers as usize;
+    let experts = geometry.experts_per_layer as usize;
+    let mut out = Vec::with_capacity(layers * experts * 2 + 3);
     let mut cursor = 4096usize;
-    for layer in 0..LAYERS {
-        for expert in 0..EXPERTS {
+    for layer in 0..layers {
+        for expert in 0..experts {
             let format = formats(layer, expert);
             let (gate_qt, down_qt) = format.pair();
             for (proj, qt, bytes) in [
-                (
-                    ExpertProj::GateUp,
-                    gate_qt,
-                    format.gate_up_bytes(crate::expert_slabs::SlabGeometry::fn_v1()),
-                ),
-                (
-                    ExpertProj::Down,
-                    down_qt,
-                    format.down_bytes(crate::expert_slabs::SlabGeometry::fn_v1()),
-                ),
+                (ExpertProj::GateUp, gate_qt, format.gate_up_bytes(geometry)),
+                (ExpertProj::Down, down_qt, format.down_bytes(geometry)),
             ] {
                 out.push(HfqTensorInfo {
                     name: crate::expert_slabs::expert_entry_name(layer, expert, proj),
                     quant_type: qt,
-                    shape: proj
-                        .shape(crate::expert_slabs::SlabGeometry::fn_v1())
-                        .to_vec(),
+                    shape: proj.shape(geometry).to_vec(),
                     group_size: expected_group(qt),
                     data_offset: cursor,
                     data_size: bytes,
@@ -933,7 +959,7 @@ mod tests {
             expert,
             proj,
         }
-        .ordinal()
+        .ordinal(SlabGeometry::fn_v1())
     }
 
     fn id(layer: usize, expert: usize, proj: ExpertProj) -> ExpertEntryId {
@@ -1617,7 +1643,11 @@ mod tests {
         for s in &slabs {
             counts.add(s.format);
         }
-        ExpertSlabTable { slabs, counts }
+        ExpertSlabTable {
+            slabs,
+            counts,
+            geometry: SlabGeometry::fn_v1(),
+        }
     }
 
     /// Expected `ZeroScaleNonMidpoint` when scale `index` of a fixture tensor
@@ -1841,5 +1871,30 @@ mod tests {
             validate_expert_slab_scales(&table, |_| panic!("MQ4 payload must not be requested")),
             Ok(())
         );
+    }
+
+    /// A version-2 (35B) container builds a table over its own 40 x 256 grid,
+    /// and the grid bounds come from the table's geometry, not the FN consts.
+    #[test]
+    fn version_2_35b_container_builds_its_own_grid() {
+        let geometry = SlabGeometry::qwen4_35b();
+        let metadata = crate::expert_slabs::ExpertSlabs::fn_35b_v2();
+        let tensors = full_headers(geometry, |_, _| ExpertFormat::Mq3I4);
+        let table = build_expert_slab_table(&metadata, &tensors).unwrap();
+        assert_eq!(table.geometry(), geometry);
+        assert_eq!(table.slabs().len(), 40 * 256);
+        assert_eq!(table.counts().w3, 40 * 256);
+        assert!(table.slab(39, 255).is_some());
+        assert!(table.slab(40, 0).is_none());
+        assert!(table.slab(0, 256).is_none());
+        // The v2 metadata is refused by a v1 index: the grid does not match.
+        let fn_tensors = full_fn_headers(|_, _| ExpertFormat::Mq3I4);
+        let err = build_expert_slab_table(&metadata, &fn_tensors).unwrap_err();
+        assert!(matches!(err, ExpertSlabTableError::Shape { .. }), "{err:?}");
+        // And the v1 metadata is refused over the 35B index.
+        assert!(matches!(
+            build_expert_slab_table(&crate::expert_slabs::ExpertSlabs::fn_v1(), &tensors),
+            Err(ExpertSlabTableError::Shape { .. })
+        ));
     }
 }
