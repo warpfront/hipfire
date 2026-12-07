@@ -992,23 +992,39 @@ impl DecodeServe {
         let lab_route_r = self.lab_route_r;
         #[cfg(not(feature = "lab"))]
         let lab_route_r = false;
-        if let PickRoute::Eager(why) = route_of_pick(self.pick(bundle, gpu)) {
-            if !halo_owned_selected(
-                policy,
-                gpu.arch_caps.is_gfx1151(),
-                lab_route_r,
-                &why,
-                gfx1151_unpinned_eager(gpu).as_ref(),
-            ) {
+        match route_of_pick(self.pick(bundle, gpu)) {
+            PickRoute::Refuse(why) => Err(Self::unproven(bundle, why)),
+            PickRoute::Eager(why) => {
+                if halo_owned_selected(
+                    policy,
+                    gpu.arch_caps.is_gfx1151(),
+                    lab_route_r,
+                    &why,
+                    gfx1151_unpinned_eager(gpu).as_ref(),
+                ) {
+                    self.halo_owned_step(bundle, gpu, token_id, pos, host_scratch, why)?;
+                    return crate::lanes::upload_row(gpu, host_scratch, dst);
+                }
                 self.announce(&format!("eager ({why})"));
                 crate::gpu_prefill::forward_decode_device_head(bundle, gpu, token_id, pos, dst)?;
                 self.counts.eager += 1;
                 self.last = Some(ServeRoute::Eager(why));
-                return Ok(());
+                Ok(())
+            }
+            PickRoute::Backend(backend) => {
+                self.step_picked_backend(
+                    bundle,
+                    gpu,
+                    token_id,
+                    pos,
+                    host_scratch,
+                    backend,
+                    policy,
+                    lab_route_r,
+                )?;
+                crate::lanes::upload_row(gpu, host_scratch, dst)
             }
         }
-        self.step(bundle, gpu, token_id, pos, host_scratch)?;
-        crate::lanes::upload_row(gpu, host_scratch, dst)
     }
 
     fn step(
@@ -1045,6 +1061,30 @@ impl DecodeServe {
                 return self.eager_step(bundle, gpu, token_id, pos, logits, why);
             }
         };
+        self.step_picked_backend(
+            bundle,
+            gpu,
+            token_id,
+            pos,
+            logits,
+            backend,
+            policy,
+            lab_route_r,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn step_picked_backend(
+        &mut self,
+        bundle: &mut Inkling2Bundle,
+        gpu: &mut Gpu,
+        token_id: u32,
+        pos: usize,
+        logits: &mut Vec<f32>,
+        backend: DecodeBackend,
+        policy: OwnedDecodePolicy,
+        lab_route_r: bool,
+    ) -> Result<(), String> {
         // Something else (a fail-closed rollback, the daemon) destroyed the
         // Gpu-level graph under the executor: drop its claim before it can
         // select a replay of a graph that no longer exists.

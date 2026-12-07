@@ -7142,13 +7142,6 @@ pub fn generate_inkling(
         return;
     }
 
-    crate::ar::emit_generation_start(
-        crate::ar::active_generation_route().unwrap_or(crate::ar::GenerationRoute::InklingAr),
-        stdout,
-        id,
-        false,
-    );
-
     let spec = inkling_spec_route(
         m,
         temp,
@@ -7158,8 +7151,11 @@ pub fn generate_inkling(
         frequency_penalty,
     );
     // G12: plain AR turns run on the engine loop when the flag is set and the
-    // load admits it; a decline (nothing emitted) keeps the loop below. The
-    // speculative routes stay on their legacy loops.
+    // load admits it; a decline (nothing emitted) keeps the loop below. Dispatch
+    // before `emit_generation_start` (`opened: false`) so engine-side pre-execution
+    // refusals (`max_tokens == 0`, `prompt_len == max_seq - 1`, quarantine) emit
+    // only `error`, matching the batch route. The speculative routes stay on their
+    // legacy loops.
     if crate::engine::runs_on_engine(crate::ar::GenerationRoute::InklingAr) {
         if spec {
             crate::engine::fell_back(
@@ -7187,7 +7183,7 @@ pub fn generate_inkling(
                 },
                 max_tokens,
                 seed: request_seed,
-                opened: true,
+                opened: false,
                 // The legacy admission above checked prompt + max_tokens <=
                 // max_seq; the engine keeps one trailer row, so at the cap it
                 // decodes one token less instead of refusing.
@@ -7212,6 +7208,13 @@ pub fn generate_inkling(
             }
         }
     }
+
+    crate::ar::emit_generation_start(
+        crate::ar::active_generation_route().unwrap_or(crate::ar::GenerationRoute::InklingAr),
+        stdout,
+        id,
+        false,
+    );
 
     // Stateless turn: cold-reset the GPU session (conv states, KV cursors,
     // `seq_pos`) and re-prefill the full prompt from position 0, so

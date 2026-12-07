@@ -20,6 +20,6 @@
   An epoch with two or more eligible rows runs one forward over all of them.
   That forward reads the model weights once, while each lane updates its own
   conv and attends its own KV at its own position. `serve.batch_exact = off`
-  (default) shares greedy, seeded and sampled rows; `greedy` and
-  `greedy_seeded` keep exact-class rows on the one-row eager forward
-  (`C1 == CN`). A load with a speculator stages no lanes.
+  (default) shares greedy, seeded and sampled rows; `greedy` and `seeded` keep
+  exact-class rows on the one-row eager forward (`C1 == CN`). A load with a
+  speculator stages no lanes.

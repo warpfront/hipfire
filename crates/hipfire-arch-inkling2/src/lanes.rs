@@ -27,7 +27,7 @@
 //! is freed.
 
 use crate::arch_model::Inkling2Bundle;
-use crate::gpu::Inkling2GpuState;
+use crate::gpu::{DecodeHealth, Inkling2GpuState};
 use crate::gpu_prefill::{
     forward_decode_device_head, forward_decode_gpu, forward_lane_rows, prefill_chunk_rows,
     prefill_supported,
@@ -65,11 +65,21 @@ pub struct Inkling2Lanes {
 impl Inkling2Lanes {
     pub(crate) fn free_gpu(self, gpu: &mut Gpu) {
         for lane in self.lanes {
-            lane.state.free_gpu(gpu);
+            if lane.state.decode_health() == DecodeHealth::Quarantined {
+                // Unproven device retirement: never return its buffers to the pool.
+                std::mem::forget(lane.state);
+            } else {
+                lane.state.free_gpu(gpu);
+            }
         }
         let _ = gpu.free_tensor(self.logits);
         let _ = gpu.free_tensor(self.top1);
     }
+}
+
+/// Whether `lane` can accept a new parked request: free and not quarantined.
+fn lane_is_parkable(lane: &Lane) -> bool {
+    lane.tag.is_none() && lane.state.decode_health() != DecodeHealth::Quarantined
 }
 
 /// [`Inkling2Bundle::engine_lanes_exact`] of staged lanes: whether every
@@ -141,7 +151,7 @@ fn copy_request_state(
         let planes = src.k_cache[v].iter().chain(&src.v_cache[v]);
         let targets = dst.k_cache[v].iter().chain(&dst.v_cache[v]);
         for (d, s) in targets.zip(planes) {
-            let bytes = position.min(ring) * (s.buf.size() / ring);
+            let bytes = position.min(ring) * (s.byte_size() / ring);
             gpu.memcpy_dtod_at_auto(&d.buf, 0, &s.buf, 0, bytes)
                 .map_err(|e| format!("inkling2 lane KV copy: {e:?}"))?;
         }
@@ -150,7 +160,7 @@ fn copy_request_state(
             0,
             &src.conv[v].buf,
             0,
-            src.conv[v].buf.size(),
+            src.conv[v].byte_size(),
         )
         .map_err(|e| format!("inkling2 lane conv copy: {e:?}"))?;
     }
@@ -279,7 +289,7 @@ impl MeshLanes for Inkling2Bundle {
             staged
                 .lanes
                 .iter()
-                .filter(|lane| lane.tag.is_none())
+                .filter(|lane| lane_is_parkable(lane))
                 .count()
         })
     }
@@ -310,6 +320,8 @@ impl MeshLanes for Inkling2Bundle {
             .gpu_state
             .as_mut()
             .ok_or("inkling2 park: no GPU state")?;
+        gs.check_decode_health()
+            .map_err(|e| LaneTransferError::Refused(e.into()))?;
         if gs.seq_pos != position {
             return Err(LaneTransferError::Refused(format!(
                 "park: the resident state sits at {}, not after its {position} tokens",
@@ -317,7 +329,7 @@ impl MeshLanes for Inkling2Bundle {
             )));
         }
         let mut staged = gs.lanes.take().ok_or("no inkling2 engine lanes staged")?;
-        let copied = match staged.lanes.iter_mut().find(|lane| lane.tag.is_none()) {
+        let copied = match staged.lanes.iter_mut().find(|lane| lane_is_parkable(lane)) {
             None => Err(LaneTransferError::Refused(
                 "no free inkling2 engine lane".into(),
             )),
@@ -507,5 +519,63 @@ mod tests {
         );
         assert_eq!(shared_row_indices(LaneRowExact::Greedy, &picks), vec![2]);
         assert!(shared_row_indices(LaneRowExact::GreedySeeded, &picks).is_empty());
+    }
+
+    #[test]
+    fn borrow_lane_states_mut_reorders_and_rejects_duplicates_and_oob() {
+        let mut lanes: Vec<Lane> = (0..4)
+            .map(|pos| {
+                let mut state = Inkling2GpuState::cpu_stub();
+                state.seq_pos = pos * 10 + 1;
+                Lane { state, tag: None }
+            })
+            .collect();
+
+        // Out-of-order indices preserve the requested order and allow independent mutation.
+        {
+            let mut borrowed = borrow_lane_states_mut(&mut lanes, &[3, 1, 0]).unwrap();
+            let positions: Vec<usize> = borrowed.iter().map(|s| s.seq_pos).collect();
+            assert_eq!(positions, vec![31, 11, 1]);
+            borrowed[0].seq_pos += 100;
+            borrowed[1].seq_pos += 200;
+            borrowed[2].seq_pos += 300;
+        }
+        assert_eq!(lanes[3].state.seq_pos, 131);
+        assert_eq!(lanes[1].state.seq_pos, 211);
+        assert_eq!(lanes[0].state.seq_pos, 301);
+        assert_eq!(lanes[2].state.seq_pos, 21);
+
+        // Duplicate lane index is refused.
+        let dup = borrow_lane_states_mut(&mut lanes, &[2, 0, 2])
+            .err()
+            .expect("duplicate lane index should fail");
+        assert!(dup.contains("duplicate"), "{dup}");
+
+        // Out-of-range lane index is refused.
+        let oob = borrow_lane_states_mut(&mut lanes, &[1, 4])
+            .err()
+            .expect("out-of-range lane index should fail");
+        assert!(oob.contains("out of range"), "{oob}");
+    }
+
+    #[test]
+    fn quarantined_lane_is_excluded_from_parkable_lanes() {
+        let mut lanes: Vec<Lane> = (0..3)
+            .map(|_| Lane {
+                state: Inkling2GpuState::cpu_stub(),
+                tag: None,
+            })
+            .collect();
+        lanes[0].state.latch_decode_quarantined("join failed");
+        lanes[1].state.latch_decode_needs_reset("step failed");
+        lanes[2].tag = Some(7);
+
+        // Lane 0 is Quarantined (unparkable), lane 1 is NeedsReset (parkable
+        // after reset_session_state), lane 2 is occupied.
+        assert!(!lane_is_parkable(&lanes[0]));
+        assert!(lane_is_parkable(&lanes[1]));
+        assert!(!lane_is_parkable(&lanes[2]));
+        let picked = lanes.iter().position(lane_is_parkable);
+        assert_eq!(picked, Some(1));
     }
 }

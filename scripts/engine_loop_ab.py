@@ -1823,12 +1823,15 @@ def conc_self_test():
     assert lane(runs3("engine", 1.71))["ok"]
     # reasoning-only streams (e.g. Inkling-2 message_frames) carry t_first and empty token text
     r_row = result("done", [["r", "think"]], [[7, 0]], None, None, {"tokens": 1, "finish_reason": "length"})
-    r_cell = lambda tf: [{"workload": "stateless", "k": 1, "samples": [{
+    r_cell = lambda tf, n=1: [{"workload": "stateless", "k": 1, "samples": [{
         "round": 1, "n": 1, "n_ok": 1, "text_md5": hashlib.md5(b"").hexdigest(),
         "streams": [{"conv": 0, "turn": 0, "t_send": 0.0, "t_dispatch": 0.01, "t_first": tf, "t_end": 1.0,
-                     "tokens": 1, "ok": True}],
+                     "tokens": n, "ok": True}],
     }], "rejected_samples": []}]
     reconcile_bench_requests(r_cell(0.1), {"stateless/1/1/0/0": r_row}, [("stateless", 1)])
+    # Also exercise the fallback event counter when `done` omits `tokens`.
+    r_row_no_count = result("done", [["r", "a"], ["r", "b"]], [[7, 0], [8, 1]], None, None, {"finish_reason": "length"})
+    reconcile_bench_requests(r_cell(0.1, n=2), {"stateless/1/1/0/0": r_row_no_count}, [("stateless", 1)])
     try:
         reconcile_bench_requests(r_cell(None), {"stateless/1/1/0/0": r_row}, [("stateless", 1)])
         raise AssertionError("expected t_first mismatch on reasoning-only stream")

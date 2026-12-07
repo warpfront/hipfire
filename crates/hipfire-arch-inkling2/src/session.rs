@@ -22,6 +22,7 @@
 //! follow-up restores a snapshot of its prefix and prefills the rest.
 
 use crate::arch_model::Inkling2Bundle;
+use crate::gpu::DecodeHealth;
 use hipfire_runtime::session_cache::{
     stride_boundaries, RowStream, SessionDriver, SessionRoute, SessionState, SnapshotParts,
     StateLayout, StatePart,
@@ -54,6 +55,17 @@ fn slot_tag(slot: usize, p: usize, ring: usize) -> u32 {
         0
     } else {
         (slot + (p - 1 - slot) / ring * ring) as u32
+    }
+}
+
+/// Validate decode health before copying snapshot bytes onto `gs`: `Ok(false)`
+/// = already usable, `Ok(true)` = must run `reset_session_state(gpu)` first,
+/// `Err` = quarantined (unproven device retirement; refuse without touching it).
+fn check_restore_health(gs: &crate::gpu::Inkling2GpuState) -> Result<bool, String> {
+    match gs.decode_health() {
+        DecodeHealth::Usable => Ok(false),
+        DecodeHealth::NeedsReset => Ok(true),
+        DecodeHealth::Quarantined => Err(gs.check_decode_health().unwrap_err().into()),
     }
 }
 
@@ -101,9 +113,9 @@ impl Inkling2Bundle {
                 let kv: usize = gs.k_cache[v]
                     .iter()
                     .chain(&gs.v_cache[v])
-                    .map(|t| t.buf.size() / gs.visit_rows[v] * p.min(gs.visit_rows[v]))
+                    .map(|t| t.byte_size() / gs.visit_rows[v] * p.min(gs.visit_rows[v]))
                     .sum();
-                kv + gs.conv[v].buf.size()
+                kv + gs.conv[v].byte_size()
             })
             .sum()
     }
@@ -120,7 +132,7 @@ impl Inkling2Bundle {
         for v in 0..gs.visit_rows.len() {
             let ring = gs.visit_rows[v];
             for t in gs.k_cache[v].iter().chain(&gs.v_cache[v]) {
-                let row_bytes = t.buf.size() / ring;
+                let row_bytes = t.byte_size() / ring;
                 if ring >= gs.max_seq {
                     rows.push(RowStream {
                         buf: &t.buf,
@@ -138,7 +150,7 @@ impl Inkling2Bundle {
             fixed.push(StatePart {
                 buf: &gs.conv[v].buf,
                 offset: 0,
-                bytes: gs.conv[v].buf.size(),
+                bytes: gs.conv[v].byte_size(),
             });
         }
         Ok(StateLayout { fixed, rows })
@@ -170,7 +182,12 @@ impl SessionState for Inkling2Bundle {
         _route: SessionRoute,
         position: usize,
     ) -> Result<SnapshotParts<'_>, String> {
-        let at = self.gpu_state.as_ref().map_or(0, |gs| gs.seq_pos);
+        let gs = self
+            .gpu_state
+            .as_ref()
+            .ok_or("inkling2 session: no GPU state")?;
+        gs.check_decode_health().map_err(String::from)?;
+        let at = gs.seq_pos;
         if at != position {
             return Err(format!(
                 "inkling2 session capture: state at {at}, not {position}"
@@ -184,20 +201,25 @@ impl SessionState for Inkling2Bundle {
 
     fn restore_parts(
         &mut self,
-        _gpu: &mut Gpu,
+        gpu: &mut Gpu,
         _route: SessionRoute,
         meta: &[u8],
     ) -> Result<StateLayout<'_>, String> {
         let position = meta_position(meta)?;
         let gs = self
             .gpu_state
-            .as_ref()
+            .as_mut()
             .ok_or("inkling2 session: no GPU state")?;
         if position == 0 || position >= gs.max_seq || gs.verify_open {
             return Err(format!(
                 "inkling2 session restore: position {position} on a state of {} rows",
                 gs.max_seq
             ));
+        }
+        if check_restore_health(gs)? {
+            // Clear a NeedsReset latch by joining and zeroing conv before the
+            // snapshot bytes land on the state; a failed join quarantines.
+            gs.reset_session_state(gpu)?;
         }
         self.layout(position)
     }
@@ -214,6 +236,7 @@ impl SessionState for Inkling2Bundle {
             .gpu_state
             .as_mut()
             .ok_or("inkling2 session: no GPU state")?;
+        gs.check_decode_health().map_err(String::from)?;
         for v in 0..gs.visit_rows.len() {
             let ring = gs.visit_rows[v];
             for (slot, tag) in gs.visit_pos_tags[v].iter_mut().enumerate() {
@@ -228,7 +251,8 @@ impl SessionState for Inkling2Bundle {
 
     fn live_position(&self, route: SessionRoute) -> Option<usize> {
         let gs = self.gpu_state.as_ref()?;
-        (route == SessionRoute::Ar && !gs.verify_open).then_some(gs.seq_pos)
+        (route == SessionRoute::Ar && !gs.verify_open && gs.check_decode_health().is_ok())
+            .then_some(gs.seq_pos)
     }
 
     /// The KV and conv state are allocated for the admitted context at load.
@@ -272,5 +296,18 @@ mod tests {
         assert_eq!(boundaries(&prompt, 2048, 2600), vec![2560]);
         assert_eq!(boundaries(&prompt[..100], 0, 100), vec![64]);
         assert!(boundaries(&prompt[..63], 0, 63).is_empty());
+    }
+
+    #[test]
+    fn restore_health_gate_handles_usable_needs_reset_and_quarantined() {
+        let mut gs = crate::gpu::Inkling2GpuState::cpu_stub();
+        assert_eq!(check_restore_health(&gs).unwrap(), false);
+
+        gs.latch_decode_needs_reset("eager step failed");
+        assert_eq!(check_restore_health(&gs).unwrap(), true);
+
+        gs.latch_decode_quarantined("join failed");
+        let err = check_restore_health(&gs).unwrap_err();
+        assert!(err.contains("quarantined"), "{err}");
     }
 }
