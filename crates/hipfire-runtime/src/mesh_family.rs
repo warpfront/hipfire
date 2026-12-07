@@ -372,9 +372,11 @@ pub struct MeshRunner {
     /// An epoch submission failed after it may have enqueued work that no
     /// ticket covers: nothing counts as drained until a successful reset.
     unsettled: bool,
-    /// A failed device synchronization quarantined the mesh. Persistent for
-    /// this runner (the load); the device itself carries the quarantine too,
-    /// so every route, load and unload on it refuses until restart.
+    /// The refusal for all work on this load, once quarantined. Persistent
+    /// for this runner (the load). A failed device synchronization, or a lane
+    /// transfer that faulted the device: the device carries the quarantine
+    /// too, so every route, load and unload on it refuses until restart. An
+    /// unattested lane transfer on a healthy device: unload and load clear it.
     quarantined: Option<String>,
     /// Committed conversations kept in the family's lanes, oldest first.
     pub records: Vec<LaneRecord>,
@@ -410,21 +412,34 @@ impl MeshRunner {
         &self.mesh
     }
 
-    /// Why this load's mesh refuses all work (a failed synchronization).
+    /// The refusal every request on this load gets, once quarantined.
     pub fn quarantined(&self) -> Option<&str> {
         self.quarantined.as_deref()
     }
 
     /// Refuse all further work on this load: state moved outside an epoch
-    /// (a lane transfer) and was not attested.
-    pub fn quarantine(&mut self, reason: String) {
-        self.quarantined.get_or_insert(reason);
+    /// (a lane transfer) and was not attested. On a healthy device a new load
+    /// clears it; a transfer whose GPU work faulted or quarantined a device
+    /// needs a process restart (the daemon exits 75 on its next loop).
+    pub fn quarantine(&mut self, gpus: &Gpus, reason: String) {
+        let device_dead = gpus.mesh_quarantined()
+            || crate::reset_core::gpu_poison().is_some()
+            || gpus.devices.iter().any(|gpu| gpu.quarantined().is_some());
+        let remedy = if device_dead {
+            "process restart required"
+        } else {
+            "unload/reload required"
+        };
+        self.quarantined
+            .get_or_insert_with(|| format!("engine mesh quarantined; {remedy}: {reason}"));
     }
 
     /// Record a quarantine `gpus` reports, so it outlives this request's lend.
     fn note_quarantine(&mut self, gpus: &Gpus, error: &str) {
         if gpus.mesh_quarantined() && self.quarantined.is_none() {
-            self.quarantined = Some(error.to_string());
+            self.quarantined = Some(format!(
+                "engine mesh quarantined; process restart required: {error}"
+            ));
         }
     }
 
@@ -435,10 +450,8 @@ impl MeshRunner {
         if gpus.mesh.epoch() != self.mesh.epoch() {
             return Err("the request's devices carry a different mesh than the runner".into());
         }
-        if let Some(reason) = &self.quarantined {
-            return Err(format!(
-                "engine mesh quarantined; process restart required: {reason}"
-            ));
+        if let Some(message) = &self.quarantined {
+            return Err(message.clone());
         }
         family.admit(gpus)?;
         if gpus.mesh_output_owner().is_none() {
@@ -507,10 +520,8 @@ impl MeshRunner {
             return Err("an epoch failed mid-submission; the device is not drained".into());
         }
         // A quarantined device was never proven idle: the outputs stay leaked.
-        if let Some(reason) = &self.quarantined {
-            return Err(format!(
-                "engine mesh quarantined; process restart required: {reason}"
-            ));
+        if let Some(message) = &self.quarantined {
+            return Err(message.clone());
         }
         if self.outstanding.is_empty() {
             return Ok(());
