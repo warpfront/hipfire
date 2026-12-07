@@ -134,11 +134,25 @@ static QWEN4_QSA_SELECT_EXACT: std::sync::LazyLock<bool> = std::sync::LazyLock::
 /// stored bytes. Read once.
 static QSA_KV_FWHT_K: std::sync::LazyLock<bool> =
     std::sync::LazyLock::new(|| hipfire_config::developer_bool("HIPFIRE_QSA_KV_FWHT_K", false));
+/// `HIPFIRE_QSA_KV_FWHT_V=1` rotates the V side of the Q4 QSA codec with the
+/// same 256-point FWHT: the cache stores H V and every reader un-rotates the
+/// attended output (H symmetric and involutive; the softmax weights are
+/// scalars, so H(sum p V) = sum p (H V)). V only, Q4 only; unset or `0` keeps
+/// today's stored bytes. Read once.
+static QSA_KV_FWHT_V: std::sync::LazyLock<bool> =
+    std::sync::LazyLock::new(|| hipfire_config::developer_bool("HIPFIRE_QSA_KV_FWHT_V", false));
 
 /// The K-side FWHT of a launch: on only for the Q4 codec on gfx1100, where
 /// both covered routes (hg4-lite prefill, split-KV decode) exist.
 fn qsa_kv_fwht_k(gpu: &Gpu, format: QsaKvFormat) -> bool {
     *QSA_KV_FWHT_K && format == QsaKvFormat::Q4 && gpu.arch_caps.is_gfx1100()
+}
+
+/// The V-side FWHT of a launch: same gate as the K side. The store side
+/// (prologue, cache append) always rotates; the attention routes either
+/// un-rotate (hg4-lite prefill, split-KV merge) or refuse.
+fn qsa_kv_fwht_v(gpu: &Gpu, format: QsaKvFormat) -> bool {
+    *QSA_KV_FWHT_V && format == QsaKvFormat::Q4 && gpu.arch_caps.is_gfx1100()
 }
 /// Pooled blocks the exact selector handles; larger contexts keep the
 /// incumbent selector.
@@ -6082,9 +6096,10 @@ pub fn indexed_attention_decode_prologue(
     // both cache rows follow it).
     let position_offset = args.len() - 4;
     p.yarn.push(&mut args);
-    // K-side FWHT flag: only the Q4 prologue kernel takes it.
+    // K/V-side FWHT flags: only the Q4 prologue kernel takes them.
     if p.format == QsaKvFormat::Q4 {
         args.push_i32(i32::from(qsa_kv_fwht_k(gpu, p.format)));
+        args.push_i32(i32::from(qsa_kv_fwht_v(gpu, p.format)));
     }
     args.pad_to(16);
     let position_binding = [crate::replay::ReplayKernargBinding::PositionPlusU32 {
@@ -6288,9 +6303,10 @@ pub fn indexed_attention_append_prologue(
     // both cache rows follow it).
     let position_offset = args.len() - 4;
     p.yarn.push(&mut args);
-    // K-side FWHT flag: only the Q4 prologue kernel takes it.
+    // K/V-side FWHT flags: only the Q4 prologue kernel takes them.
     if p.format == QsaKvFormat::Q4 {
         args.push_i32(i32::from(qsa_kv_fwht_k(gpu, p.format)));
+        args.push_i32(i32::from(qsa_kv_fwht_v(gpu, p.format)));
     }
     args.pad_to(16);
     let position_binding = [crate::replay::ReplayKernargBinding::PositionPlusU32 {
@@ -6712,9 +6728,10 @@ pub fn indexed_attention_cache_append_batch(
             p.head_dim,
             "indexed attention batch head width",
         )?);
-        // K-side FWHT flag: only the Q4 append kernel takes it.
+        // K/V-side FWHT flags: only the Q4 append kernel takes them.
         if p.format == QsaKvFormat::Q4 {
             args.push_i32(i32::from(qsa_kv_fwht_k(gpu, p.format)));
+            args.push_i32(i32::from(qsa_kv_fwht_v(gpu, p.format)));
         }
         [
             checked_u32(p.kv_heads, "indexed attention batch head grid")?,
@@ -10748,12 +10765,12 @@ pub fn indexed_attention_attention(
     {
         return Err(HipError::new(0, &ComputeError::WrongShape.to_string()));
     }
-    // The single-row kernels do not rotate the query back: the K-side FWHT
+    // The single-row kernels do not rotate the query back: the K/V-side FWHT
     // cache is only readable on the hg4-lite prefill and split-KV decode routes.
-    if qsa_kv_fwht_k(gpu, p.format) {
+    if qsa_kv_fwht_k(gpu, p.format) || qsa_kv_fwht_v(gpu, p.format) {
         return Err(HipError::new(
             0,
-            "QSA q4 K-side FWHT is only wired for the hg4-lite prefill and split-KV decode routes",
+            "QSA q4 K/V-side FWHT is only wired for the hg4-lite prefill and split-KV decode routes",
         ));
     }
     let head_elements = checked_product(p.n_heads, p.head_dim, "QSA attention head extent")?;
@@ -11013,6 +11030,10 @@ fn qsa_group_admits(n_heads: usize, n_kv_heads: usize) -> QsaGroupAdmits {
 /// LDS the lite kernel's K-side FWHT adds: four rotated query heads
 /// (`QSA_ATTENTION_HG4_HEADS * 256` F32) after the weight plane.
 const QSA_FWHT_K_LDS_BYTES: usize = QSA_ATTENTION_HG4_HEADS * 256 * 4;
+/// LDS the lite kernel's V-side un-rotation adds when the K rotation is off:
+/// one 256-float FWHT scratch after the weight plane (the K plane serves as
+/// that scratch when both flags are on).
+const QSA_FWHT_V_LDS_BYTES: usize = 256 * 4;
 
 /// Dynamic LDS bytes of the grouped kernel for `shape_selected` selected rows.
 /// Shipped kernels: weights[sel][4] + tokens[sel] + partial maxes[4][256] +
@@ -11047,14 +11068,19 @@ fn qsa_attention_hg4_lds_bytes(
         return None;
     }
     let lite = qsa_attention_hg4_lite(&gpu.arch_caps, p.format);
-    let bytes = qsa_attention_hg4_lds_bytes_for(shape_selected, lite)?.checked_add(
-        // The K-side FWHT rotates the four query heads into LDS.
-        if lite && qsa_kv_fwht_k(gpu, p.format) {
-            QSA_FWHT_K_LDS_BYTES
-        } else {
-            0
-        },
-    )?;
+    // The K-side FWHT rotates the four query heads into LDS; the V-side one
+    // un-rotates the numerator there (one 256-float scratch, which the K
+    // query plane already provides when both are on).
+    let fwht_lds = if !lite {
+        0
+    } else if qsa_kv_fwht_k(gpu, p.format) {
+        QSA_FWHT_K_LDS_BYTES
+    } else if qsa_kv_fwht_v(gpu, p.format) {
+        QSA_FWHT_V_LDS_BYTES
+    } else {
+        0
+    };
+    let bytes = qsa_attention_hg4_lds_bytes_for(shape_selected, lite)?.checked_add(fwht_lds)?;
     (bytes <= QSA_ATTENTION_DYNAMIC_LDS_LIMIT_BYTES).then_some(bytes as u32)
 }
 
@@ -11250,17 +11276,18 @@ fn indexed_attention_attention_batch_launch(
     let end_position = p.position_start + first + run_rows;
     let max_selected = qsa_attention_selected_at(p, first + run_rows - 1);
     let decode = policy.is_some();
-    // The K-side FWHT stores H K: only the Q4 kernels that rotate the query
-    // back may read that cache. The split-KV decode partial and the gfx1100
-    // hg4-lite prefill kernel are covered; every other Q4 route refuses
-    // rather than scoring an unrotated query against rotated keys.
-    if qsa_kv_fwht_k(gpu, p.format)
+    // The K/V-side FWHT stores H K / H V: only the Q4 kernels that rotate the
+    // query back (and un-rotate the output) may read that cache. The split-KV
+    // decode partial+merge and the gfx1100 hg4-lite prefill kernel are
+    // covered; every other Q4 route refuses rather than scoring an unrotated
+    // query against rotated keys or gating a rotated value sum.
+    if (qsa_kv_fwht_k(gpu, p.format) || qsa_kv_fwht_v(gpu, p.format))
         && decode
         && !matches!(policy, Some(QsaDecodeAttentionPolicy::SplitKv { .. }))
     {
         return Err(HipError::new(
             0,
-            "QSA q4 K-side FWHT is only wired for the split-KV decode route",
+            "QSA q4 K/V-side FWHT is only wired for the split-KV decode route",
         ));
     }
     if allow_fast && !decode && qsa_dense_wmma_applies(gpu, p, end_position) {
@@ -11392,13 +11419,13 @@ fn indexed_attention_attention_batch_launch(
         }
     };
     let block = [QSA_ATTENTION_PARALLEL_THREADS, 1, 1];
-    if qsa_kv_fwht_k(gpu, p.format)
+    if (qsa_kv_fwht_k(gpu, p.format) || qsa_kv_fwht_v(gpu, p.format))
         && !decode
         && kernel_name != "indexed_attention_attention_q4_batched_hg4_lite"
     {
         return Err(HipError::new(
             0,
-            "QSA q4 K-side FWHT is only wired for the gfx1100 hg4-lite prefill route",
+            "QSA q4 K/V-side FWHT is only wired for the gfx1100 hg4-lite prefill route",
         ));
     }
     gpu.ensure_kernel_public("tensor_ops", TENSOR_OPS_SRC, kernel_name)?;
@@ -11428,11 +11455,12 @@ fn indexed_attention_attention_batch_launch(
     ] {
         args.push_i32(value);
     }
-    // K-side FWHT flag: only the Q4 lite kernel takes it.
+    // K/V-side FWHT flags: only the Q4 lite kernel takes them.
     if p.format == QsaKvFormat::Q4
         && kernel_name == "indexed_attention_attention_q4_batched_hg4_lite"
     {
         args.push_i32(i32::from(qsa_kv_fwht_k(gpu, p.format)));
+        args.push_i32(i32::from(qsa_kv_fwht_v(gpu, p.format)));
     }
     args.pad_to(16);
     let position_binding = [crate::replay::ReplayKernargBinding::PositionPlusU32 {
@@ -12618,6 +12646,9 @@ fn qsa_decode_splitkv_q8_launch_run(
     for value in [rows, n_heads, head_dim, splits_i] {
         merge.push_i32(value);
     }
+    // V-side FWHT flag: 1 only when the Q4 V rows were stored rotated (a q8
+    // record passes 0 and the merge runs its unchanged per-channel loop).
+    merge.push_i32(i32::from(qsa_kv_fwht_v(gpu, p.format)));
     merge.pad_to(16);
     gpu.launch_blob_recorded(
         qsa_decode_splitkv_partial_name(p.format),

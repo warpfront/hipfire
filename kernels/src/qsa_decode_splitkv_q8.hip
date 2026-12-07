@@ -117,6 +117,35 @@ static __device__ __forceinline__ void qsa_skv_fwht256_lane(float (&v)[8], int l
     for (int i = 0; i < 8; ++i) v[i] *= 0.0625f;
 }
 
+// 256-point FWHT of one merge record held across a wave: lane `l` owns
+// channels l + 32*j (j = 0..7, v[j]), so element bits 0..4 are the lane and
+// bits 5..7 are j. Local butterflies cover j, five shfl_xor stages cover the
+// lane bits. Same H as qsa_skv_fwht256_lane, scaled by 1/16.
+static __device__ __forceinline__ void qsa_skv_merge_fwht256_lane(float (&v)[8], int lane) {
+#pragma unroll
+    for (int stride = 1; stride < 8; stride <<= 1) {
+#pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            if ((i & stride) == 0) {
+                const float a = v[i];
+                const float b = v[i + stride];
+                v[i] = a + b;
+                v[i + stride] = a - b;
+            }
+        }
+    }
+#pragma unroll
+    for (int off = 1; off < 32; off <<= 1) {
+#pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            const float p = __shfl_xor(v[i], off, 32);
+            v[i] = (lane & off) ? p - v[i] : v[i] + p;
+        }
+    }
+#pragma unroll
+    for (int i = 0; i < 8; ++i) v[i] *= 0.0625f;
+}
+
 // Partial q . k over one 128-channel half for all 64 keys of the tile. Per
 // key every lane forms a 4-product FP32 chain over its channels, the 32 lanes
 // reduce it with an xor-16/8/4/2/1 add tree, and lane 0 stores it into the
@@ -638,7 +667,8 @@ extern "C" __global__ __launch_bounds__(256) void qsa_decode_splitkv_merge_f32(
     int rows,
     int n_heads,
     int head_dim,
-    int n_splits) {
+    int n_splits,
+    int fwht_v) {
     if (head_dim != QSA_SKV_HD || n_heads < 1) return;
     if (n_splits < 1 || n_splits > QSA_SKV_MAX_SPLITS) return;
     const int tid = (int)threadIdx.x;
@@ -657,17 +687,48 @@ extern "C" __global__ __launch_bounds__(256) void qsa_decode_splitkv_merge_f32(
     const int head = rec - row * n_heads;
     const float* gate =
         q_with_gate + ((size_t)row * 2 * n_heads + (size_t)head * 2) * QSA_SKV_HD + QSA_SKV_HD;
-    for (int d = lane; d < head_dim; d += 32) {
+    if (fwht_v == 0) {
+        for (int d = lane; d < head_dim; d += 32) {
+            float num = 0.0f;
+            float den = 0.0f;
+            for (int s = 0; s < n_splits; ++s) {
+                const long long record = (long long)rec * n_splits + s;
+                const float split_lse = lse[record];
+                const float w = isfinite(split_lse) ? __expf(split_lse - m) : 0.0f;
+                den += w;
+                num += w * oacc[record * head_dim + d];
+            }
+            out[(long long)rec * head_dim + d] =
+                (den > 0.0f) ? num / den / (1.0f + expf(-gate[d])) : 0.0f;
+        }
+        return;
+    }
+    // V-side FWHT (HIPFIRE_QSA_KV_FWHT_V): every split's normalized O is H O
+    // and the split weights are per-record scalars, so un-rotate ONCE after the
+    // combine and before the gate epilogue.
+    float den = 0.0f;
+    for (int s = 0; s < n_splits; ++s) {
+        const float split_lse = lse[(long long)rec * n_splits + s];
+        den += isfinite(split_lse) ? __expf(split_lse - m) : 0.0f;
+    }
+    float v[8];
+#pragma unroll
+    for (int j = 0; j < 8; ++j) {
+        const int d = lane + 32 * j;
         float num = 0.0f;
-        float den = 0.0f;
         for (int s = 0; s < n_splits; ++s) {
             const long long record = (long long)rec * n_splits + s;
             const float split_lse = lse[record];
             const float w = isfinite(split_lse) ? __expf(split_lse - m) : 0.0f;
-            den += w;
             num += w * oacc[record * head_dim + d];
         }
+        v[j] = den > 0.0f ? num / den : 0.0f;
+    }
+    qsa_skv_merge_fwht256_lane(v, lane);
+#pragma unroll
+    for (int j = 0; j < 8; ++j) {
+        const int d = lane + 32 * j;
         out[(long long)rec * head_dim + d] =
-            (den > 0.0f) ? num / den / (1.0f + expf(-gate[d])) : 0.0f;
+            (den > 0.0f) ? v[j] / (1.0f + expf(-gate[d])) : 0.0f;
     }
 }

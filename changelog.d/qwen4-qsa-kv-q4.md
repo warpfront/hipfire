@@ -17,7 +17,13 @@ layers resident at 1M instead of 10/40.
 
 `HIPFIRE_QSA_KV_FWHT_K=1` optionally rotates the Q4 K rows by the
 orthonormal 256-point FWHT at store (and the query by the same H before
-scoring, so `dot(Hq, HK) = dot(q, K)` exactly); V is untouched. On the
-35B self-teacher KV ladder it lowered mean KLD from 0.3456 to 0.2542
-and from 0.1055 to 0.0382 on two prompts (q8 reference: 0.1506 /
-0.0120). Off by default; Q4 on gfx1100 only.
+scoring, so `dot(Hq, HK) = dot(q, K)` exactly); V is untouched by this
+flag. On the 35B self-teacher KV ladder it lowered mean KLD from 0.3456
+to 0.2542 and from 0.1055 to 0.0382 on two prompts (q8 reference:
+0.1506 / 0.0120). Off by default; Q4 on gfx1100 only.
+
+`HIPFIRE_QSA_KV_FWHT_V=1` (independent of the K flag) rotates the Q4 V
+rows the same way and un-rotates the attended output once before the
+gate (`H(sum p V) = sum p (H V)`): per head in the hg4-lite prefill,
+after the split combination in the split-KV merge. Off by default; Q4
+on gfx1100 only; no KLD pin yet.

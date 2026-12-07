@@ -4162,7 +4162,8 @@ static __device__ __forceinline__ void qsa_decode_prologue(
     int head_dim,
     int position_start,
     RopeYarn yarn,
-    int fwht = 0) {
+    int fwht = 0,
+    int fwht_v = 0) {
     __shared__ float input_row[256];
     __shared__ float row_sum;
     __shared__ float kv_amax[8];
@@ -4207,22 +4208,25 @@ static __device__ __forceinline__ void qsa_decode_prologue(
         } else {
             const float v = c < head_dim ? values[block * head_dim + c] : 0.0f;
             float kvalue = value;
-            // K-side FWHT (HIPFIRE_QSA_KV_FWHT_K): the stored key is H K, so
-            // every reader scores it with H q (H symmetric and involutive).
-            // `input_row` is free again after qsa_norm_rope_head returned.
+            float vvalue = v;
+            // K/V-side FWHT (HIPFIRE_QSA_KV_FWHT_{K,V}): the stored key/value
+            // is H K / H V, so every reader scores with H q and un-rotates the
+            // attended output (H symmetric and involutive). `input_row` is
+            // free again after qsa_norm_rope_head returned.
             if constexpr (F == QSA_KV_Q4) {
-                if (fwht) {
+                if (fwht || fwht_v) {
                     // qsa_norm_rope_head's last reads of input_row precede no
                     // barrier; close them before the FWHT reuses the region.
                     __syncthreads();
-                    kvalue = qsa_fwht256_block(kvalue, input_row);
+                    if (fwht) kvalue = qsa_fwht256_block(kvalue, input_row);
+                    if (fwht_v) vvalue = qsa_fwht256_block(vvalue, input_row);
                 }
             }
             if (c < head_dim) row[c] = kvalue;
             const size_t row_bytes = (size_t)qsa_kv_row_bytes<F>(kv_heads, head_dim);
             qsa_kv_store<F>(full_keys + (size_t)position * row_bytes, kvalue, kv_heads, head_dim,
                             block, c, kv_amax);
-            qsa_kv_store<F>(full_values + (size_t)position * row_bytes, v, kv_heads, head_dim,
+            qsa_kv_store<F>(full_values + (size_t)position * row_bytes, vvalue, kv_heads, head_dim,
                             block, c, kv_amax);
         }
         return;
@@ -4269,18 +4273,18 @@ QSA_DECODE_PROLOGUE(indexed_attention_decode_prologue_q8, QSA_KV_Q8, unsigned ch
                     __hip_bfloat16)
 #endif
 #if defined(QSA_HAS_Q4)
-// Q4 takes the K-side FWHT flag as a trailing int (0 keeps today's bytes).
+// Q4 takes the K/V-side FWHT flags as trailing ints (0 keeps today's bytes).
 extern "C" __global__ __launch_bounds__(256) void indexed_attention_decode_prologue_q4(
     float* index_row, float* qgate, float* keys, const float* values, unsigned char* full_keys,
     unsigned char* full_values, __hip_bfloat16* raw_index_keys,
     const __hip_bfloat16* index_q_norm, const __hip_bfloat16* q_norm,
     const __hip_bfloat16* k_norm, int index_heads, int index_dim, int index_kv_width, int heads,
-    int kv_heads, int head_dim, int position_start, RopeYarn yarn, int fwht) {
+    int kv_heads, int head_dim, int position_start, RopeYarn yarn, int fwht, int fwht_v) {
     qsa_decode_prologue<QSA_KV_Q4, __hip_bfloat16>(
         index_row, qgate, keys, values, reinterpret_cast<unsigned char*>(full_keys),
         reinterpret_cast<unsigned char*>(full_values), raw_index_keys, index_q_norm, q_norm,
         k_norm, index_heads, index_dim, index_kv_width, heads, kv_heads, head_dim,
-        position_start, yarn, fwht);
+        position_start, yarn, fwht, fwht_v);
 }
 #endif
 #undef QSA_DECODE_PROLOGUE
@@ -4328,7 +4332,8 @@ static __device__ __forceinline__ void qsa_cache_append_batched(
     int position_start,
     int kv_heads,
     int head_dim,
-    int fwht = 0) {
+    int fwht = 0,
+    int fwht_v = 0) {
     __shared__ float kv_amax[8];
     const int head = (int)blockIdx.x;
     const int row = (int)blockIdx.y;
@@ -4338,15 +4343,17 @@ static __device__ __forceinline__ void qsa_cache_append_batched(
     const float k = c < head_dim ? key[source] : 0.0f;
     const float v = c < head_dim ? value[source] : 0.0f;
     float kvalue = k;
+    float vvalue = v;
     if constexpr (F == QSA_KV_Q4) {
-        // K-side FWHT (HIPFIRE_QSA_KV_FWHT_K), see the decode prologue.
+        // K/V-side FWHT (HIPFIRE_QSA_KV_FWHT_{K,V}), see the decode prologue.
         __shared__ float fwht_lds[256];
         if (fwht) kvalue = qsa_fwht256_block(kvalue, fwht_lds);
+        if (fwht_v) vvalue = qsa_fwht256_block(vvalue, fwht_lds);
     }
     const size_t row_bytes = (size_t)qsa_kv_row_bytes<F>(kv_heads, head_dim);
     const size_t offset = (size_t)(position_start + row) * row_bytes;
     qsa_kv_store<F>(full_keys + offset, kvalue, kv_heads, head_dim, head, c, kv_amax);
-    qsa_kv_store<F>(full_values + offset, v, kv_heads, head_dim, head, c, kv_amax);
+    qsa_kv_store<F>(full_values + offset, vvalue, kv_heads, head_dim, head, c, kv_amax);
 }
 
 #if defined(__GFX12__)
@@ -4376,9 +4383,9 @@ extern "C" __global__ __launch_bounds__(256) void indexed_attention_cache_append
 #if defined(QSA_HAS_Q4)
 extern "C" __global__ __launch_bounds__(256) void indexed_attention_cache_append_q4_batched(
     const float* key, const float* value, unsigned char* full_keys, unsigned char* full_values,
-    int rows, int position_start, int kv_heads, int head_dim, int fwht) {
+    int rows, int position_start, int kv_heads, int head_dim, int fwht, int fwht_v) {
     qsa_cache_append_batched<QSA_KV_Q4>(key, value, full_keys, full_values, rows,
-                                        position_start, kv_heads, head_dim, fwht);
+                                        position_start, kv_heads, head_dim, fwht, fwht_v);
 }
 #endif
 
@@ -5958,7 +5965,8 @@ static __device__ __forceinline__ void qsa_attention_batched_hg4_lite(
     int compress,
     int capacity,
     int full_capacity,
-    int fwht = 0) {
+    int fwht = 0,
+    int fwht_v = 0) {
     static_assert(F == QSA_KV_Q8 || F == QSA_KV_Q4,
                   "the lite hg4 kernel is the Q8/Q4 K/V twin");
     constexpr int PAIR_WORDS = F == QSA_KV_Q4 ? 9 : 17;
@@ -6191,6 +6199,16 @@ static __device__ __forceinline__ void qsa_attention_batched_hg4_lite(
     // Every thread read the partial maxes in kt before the barrier that precedes PV: the region is free again.
     if (tid < HG) kt[tid] = den_lane;
     __syncthreads();
+    // V-side FWHT (HIPFIRE_QSA_KV_FWHT_V): the cache holds H V, so the attended
+    // numerator H(sum p V) is un-rotated once per head before the gate epilogue.
+    // H is linear and the softmax weights are scalars, so this equals
+    // H(attended output). The scratch is the query plane (free since the score
+    // loop); without the K rotation the Rust side reserves its 256 floats.
+    const bool rotate_v = fwht_v != 0 && F == QSA_KV_Q4;
+    if (rotate_v) {
+#pragma unroll
+        for (int h = 0; h < HG; ++h) numerator[h] = qsa_fwht256_block(numerator[h], q_lds);
+    }
 #pragma unroll
     for (int h = 0; h < HG; ++h) {
         const float denominator = kt[h];
@@ -6535,16 +6553,17 @@ QSA_ATTENTION_BATCHED(indexed_attention_attention_q8_batched_hg4_lite,
 #endif
 #if defined(QSA_HAS_Q4)
 QSA_ATTENTION_KERNELS(q4, QSA_KV_Q4, unsigned char)
-// Q4 lite takes the K-side FWHT flag as a trailing int (0 = today's bytes).
+// Q4 lite takes the K/V-side FWHT flags as trailing ints (0 = today's bytes).
 extern "C" __global__ __launch_bounds__(256) void
 indexed_attention_attention_q4_batched_hg4_lite(
     const float* q_with_gate, const unsigned char* full_keys, const unsigned char* full_values,
     const int* selected_indices, float* output, int rows, int position_start, int n_heads,
     int n_kv_heads, int head_dim, int budget_blocks, int compress, int capacity,
-    int full_capacity, int fwht) {
+    int full_capacity, int fwht, int fwht_v) {
     qsa_attention_batched_hg4_lite<QSA_KV_Q4>(
         q_with_gate, full_keys, full_values, selected_indices, output, rows, position_start,
-        n_heads, n_kv_heads, head_dim, budget_blocks, compress, capacity, full_capacity, fwht);
+        n_heads, n_kv_heads, head_dim, budget_blocks, compress, capacity, full_capacity, fwht,
+        fwht_v);
 }
 #endif
 #undef QSA_ATTENTION_KERNELS
