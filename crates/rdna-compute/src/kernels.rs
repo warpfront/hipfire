@@ -9107,6 +9107,15 @@ pub const ATTENTION_FLASH_Q8_0_TILE_GQA_GFX1151_SRC: &str =
 /// gfx1151 only.
 pub const ATTENTION_FLASH_Q8_0_TILE_GQA_GEMMA_GFX1151_SRC: &str =
     include_str!("../../../kernels/src/attention_flash_q8_0_tile_gqa_gemma.gfx1151.hip");
+/// Engine-lane twins of [`ATTENTION_FLASH_Q8_0_TILE_GQA_GEMMA_GFX1151_SRC`]
+/// (`attention_flash_q8_0_tile_gqa_lanes_d256g2_gfx1151`, `..._d512g8_gfx1151`,
+/// HIPF-697): same TU with `GG_LANES=1`. Grid `[kv heads, y, rows]`,
+/// one lane per grid z; pair with `attention_flash_q8_0_reduce_skip_lanes`
+/// ([`ATTENTION_FLASH_Q8_0_REDUCE_SKIP_SRC`]). gfx1151 only.
+pub const ATTENTION_FLASH_Q8_0_TILE_GQA_GEMMA_LANES_GFX1151_SRC: &str = concat!(
+    "#define GG_LANES 1\n",
+    include_str!("../../../kernels/src/attention_flash_q8_0_tile_gqa_gemma.gfx1151.hip")
+);
 /// gfx1151 twin of [`ATTENTION_FLASH_REDUCE_DSPLIT_GFX1201_SRC`]
 /// (`attention_flash_reduce_dsplit_gfx1151`): byte-identical to
 /// `attention_flash_q8_0_reduce` on the same partials, one workgroup per
