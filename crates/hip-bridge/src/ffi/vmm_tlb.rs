@@ -5,27 +5,40 @@
 //!
 //! The in-tree amdgpu maps a HIP VMM range through the DRM GEM VA ioctl
 //! (ROCm/rocm-systems#11693). For a compute VM its path neither flushes the
-//! TLB nor waits for the page-table update; AMD's amdgpu-dkms does both. Two
+//! TLB nor waits for the page-table update; AMD's amdgpu-dkms does both. Three
 //! failures follow:
 //!
 //! * **VA reuse (page tables written by the CPU, the large-BAR default).** A VA
 //!   that was mapped, unmapped and mapped again keeps its old translation for
 //!   about 1-2 ms: kernels read zeros or write into the previous backing, with
-//!   no fault. Reproduced on gfx1100 and gfx1201 (upstream also on gfx1200).
-//!   hip-bridge never hands a VA back ([`crate::vmm`] retires every range), so
-//!   no hipfire path reaches this today; [`UnmappedVa`] detects a map over a
-//!   range unmapped before, so a future path that reuses a VA gets the flush.
+//!   no fault. Reproduced on gfx1100, gfx1151 and gfx1201 (upstream also on
+//!   gfx1200). On UMA (gfx1151), a readback through the same VA also traverses
+//!   the stale translation, so writes silently clobber the first physical
+//!   handle while the reused VA reads them back. hip-bridge never hands a VA
+//!   back ([`crate::vmm`] retires every range), so no hipfire path reaches
+//!   this today; [`UnmappedVa`] detects a map over a range unmapped before, so
+//!   a future path that reuses a VA gets the flush.
 //! * **Fresh maps when the page tables are written by SDMA** (visible VRAM
 //!   smaller than VRAM, or `amdgpu.vm_update_mode` without the compute CPU
 //!   bit): the ioctl returns before the update lands, and work touching the
 //!   new range faults. Reported on a USB4-attached R9700.
+//! * **Fresh maps on covered APUs (`gfx1151`, Strix Halo).** Even with
+//!   CPU-written compute page tables (`512 MiB` visible VRAM == `512 MiB`
+//!   VRAM, `amdgpu.vm_update_mode=-1`), `amdgpu_vm_update_pdes` advances
+//!   `vm->tlb_seq` on PDE updates and page-table moves while
+//!   `amdgpu_device_flush_hdp` is a no-op on APUs and in-tree
+//!   `amdgpu_gem_va_ioctl` skips `amdgpu_vm_flush_compute_tlb`. Under heavy
+//!   memory pressure an immediate compute write to a fresh VMM map can hit
+//!   `PERMISSION_FAULTS: 0x5` (HIPF-985). [`VMM_TLB_POKE_FRESH_ARCHS`] guards
+//!   every map on those devices on the in-tree driver.
 //!
 //! The poke is a throwaway `hipMalloc` + `hipFree` of [`VMM_TLB_POKE_BYTES`]:
-//! KFD's unmap ioctl waits for the VM's page-table updates and flushes its TLB.
-//! `hipFree` also drains the device, so a poke costs the queued work's time.
-//! `hipMalloc` is refused while a global-mode capture is open on any thread
-//! (or a thread-local one on this thread), and the refusal invalidates that
-//! capture, so [`OpenCaptures`] refuses the map instead of poking then.
+//! KFD's map and unmap ioctls wait for the VM's page-table updates and call
+//! `amdgpu_vm_flush_compute_tlb`. `hipFree` also drains the device, so a poke
+//! costs the queued work's time. `hipMalloc` is refused while a global-mode
+//! capture is open on any thread (or a thread-local one on this thread), and
+//! the refusal invalidates that capture, so [`OpenCaptures`] refuses the map
+//! instead of poking then.
 
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -35,13 +48,18 @@ use std::thread::ThreadId;
 /// `HIPFIRE_VMM_TLB_POKE` (developer): `1` pokes after every VMM map on every
 /// device, `0` never. Unset: on the in-tree amdgpu (no
 /// `/sys/module/amdgpu/version`), poke on [`VMM_TLB_POKE_ARCHS`] devices for a
-/// map over a previously unmapped VA, and for every map on a device whose
-/// compute page tables are written by SDMA.
+/// map over a previously unmapped VA, for every map on a device whose compute
+/// page tables are written by SDMA, and for every map on
+/// [`VMM_TLB_POKE_FRESH_ARCHS`] devices.
 pub const VMM_TLB_POKE_ENV: &str = "HIPFIRE_VMM_TLB_POKE";
 
-/// Archs the default covers: gfx1100 and gfx1201 reproduce the stale
-/// translation (upstream also gfx1200); gfx1030 and gfx1151 did not.
-pub const VMM_TLB_POKE_ARCHS: &[&str] = &["gfx1100", "gfx1200", "gfx1201"];
+/// Archs the default covers: gfx1100, gfx1151 and gfx1201 reproduce the stale
+/// translation (upstream also gfx1200); gfx1030 did not.
+pub const VMM_TLB_POKE_ARCHS: &[&str] = &["gfx1100", "gfx1151", "gfx1200", "gfx1201"];
+
+/// Covered archs where the in-tree default pokes after every VMM map, even
+/// when `vm_update_mode` selects CPU compute page tables (HIPF-985).
+pub const VMM_TLB_POKE_FRESH_ARCHS: &[&str] = &["gfx1151"];
 
 /// Large enough that HIP allocates and frees it through KFD (a 64 KiB block
 /// is served from HIP's cache and issues no ioctl).
@@ -177,6 +195,53 @@ pub(crate) fn sdma_page_tables_sysfs(bdf: &str) -> bool {
     )
 }
 
+/// Per-device auto-mode poke policy on the in-tree amdgpu driver.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum AutoPolicy {
+    /// Device arch is outside [`VMM_TLB_POKE_ARCHS`].
+    None,
+    /// Poke only when the map overlaps a VA unmapped earlier by this process.
+    ReuseOnly,
+    /// Poke after every VMM map because compute page tables are written by SDMA.
+    EveryMapSdma,
+    /// Poke after every VMM map on a covered fresh-map guard arch (HIPF-985).
+    EveryMapFreshArch,
+}
+
+impl AutoPolicy {
+    pub(crate) fn resolve(arch: &str, sdma: bool) -> Self {
+        if !VMM_TLB_POKE_ARCHS.contains(&arch) {
+            return Self::None;
+        }
+        if sdma {
+            Self::EveryMapSdma
+        } else if VMM_TLB_POKE_FRESH_ARCHS.contains(&arch) {
+            Self::EveryMapFreshArch
+        } else {
+            Self::ReuseOnly
+        }
+    }
+
+    pub(crate) fn should_poke(self, reuse: bool) -> bool {
+        match self {
+            Self::None => false,
+            Self::ReuseOnly => reuse,
+            Self::EveryMapSdma | Self::EveryMapFreshArch => true,
+        }
+    }
+
+    pub(crate) fn log_reason(self) -> Option<&'static str> {
+        match self {
+            Self::None => None,
+            Self::ReuseOnly => Some("page tables written by the CPU, only maps over a reused VA"),
+            Self::EveryMapSdma => Some("page tables written by SDMA, every map"),
+            Self::EveryMapFreshArch => Some(
+                "in-tree APU fresh-map guard (CPU page tables without GEM VA TLB flush), every map",
+            ),
+        }
+    }
+}
+
 /// Stream captures opened through [`crate::HipRuntime::stream_begin_capture`]
 /// and not yet ended: `(stream, mode, thread)`.
 #[derive(Default)]
@@ -240,8 +305,12 @@ mod tests {
     #[test]
     fn sdma_page_tables_follow_vm_update_mode_then_bar_size() {
         let gib = 1u64 << 30;
-        // Default: full-visible VRAM means CPU updates (no fresh-map race).
+        // Default: full-visible VRAM means CPU updates (no SDMA fresh-map race).
         assert!(!sdma_page_tables(Some(-1), Some(32 * gib), Some(32 * gib)));
+        assert!(
+            !sdma_page_tables(Some(-1), Some(gib / 2), Some(gib / 2)),
+            "Strix Halo (512 MiB visible == 512 MiB VRAM) sets AMDGPU_VM_USE_CPU_FOR_COMPUTE"
+        );
         assert!(sdma_page_tables(Some(-1), Some(gib / 4), Some(32 * gib)));
         assert!(
             sdma_page_tables(None, None, Some(32 * gib)),
@@ -252,6 +321,52 @@ mod tests {
         assert!(sdma_page_tables(Some(1), Some(32 * gib), Some(32 * gib)));
         assert!(!sdma_page_tables(Some(2), Some(gib / 4), Some(32 * gib)));
         assert!(!sdma_page_tables(Some(3), None, None));
+    }
+
+    #[test]
+    fn auto_policy_covers_gfx1151_fresh_maps_and_keeps_large_bar_dgpus_reuse_only() {
+        for arch in VMM_TLB_POKE_FRESH_ARCHS {
+            assert!(
+                VMM_TLB_POKE_ARCHS.contains(arch),
+                "fresh-map guard arch {arch} must be in VMM_TLB_POKE_ARCHS"
+            );
+        }
+
+        // Strix Halo (gfx1151): pokes every map on in-tree amdgpu even with CPU page tables.
+        let halo_cpu = AutoPolicy::resolve("gfx1151", false);
+        assert_eq!(halo_cpu, AutoPolicy::EveryMapFreshArch);
+        assert!(halo_cpu.should_poke(false));
+        assert!(halo_cpu.should_poke(true));
+        assert!(halo_cpu.log_reason().is_some());
+
+        let halo_sdma = AutoPolicy::resolve("gfx1151", true);
+        assert_eq!(halo_sdma, AutoPolicy::EveryMapSdma);
+        assert!(halo_sdma.should_poke(false));
+        assert!(halo_sdma.should_poke(true));
+
+        // Large-BAR discrete RDNA3/4 stay reuse-only; small-BAR / SDMA pokes every map.
+        for arch in ["gfx1100", "gfx1200", "gfx1201"] {
+            let cpu = AutoPolicy::resolve(arch, false);
+            assert_eq!(cpu, AutoPolicy::ReuseOnly);
+            assert!(!cpu.should_poke(false));
+            assert!(cpu.should_poke(true));
+
+            let sdma = AutoPolicy::resolve(arch, true);
+            assert_eq!(sdma, AutoPolicy::EveryMapSdma);
+            assert!(sdma.should_poke(false));
+            assert!(sdma.should_poke(true));
+        }
+
+        // Uncovered archs stay off in auto mode regardless of SDMA state.
+        for arch in ["gfx90c", "gfx1030", "gfx1036", "gfx942"] {
+            for sdma in [false, true] {
+                let policy = AutoPolicy::resolve(arch, sdma);
+                assert_eq!(policy, AutoPolicy::None);
+                assert!(!policy.should_poke(false));
+                assert!(!policy.should_poke(true));
+                assert_eq!(policy.log_reason(), None);
+            }
+        }
     }
 
     #[test]

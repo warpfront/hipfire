@@ -3459,7 +3459,10 @@ mod tests {
     /// unmapped. On the in-tree amdgpu (CPU-written page tables) the remapped
     /// VA keeps translating to the previous handle for ~1-2 ms, so without
     /// the flush some iterations read back zeros or the previous pattern
-    /// (gfx1100 and gfx1201). The default poke detects the reuse
+    /// (gfx1100 and gfx1201), or on UMA (gfx1151) every write and readback
+    /// through the reused VA silently hits the first handle. Keeping the first
+    /// handle alive and verifying it through a fresh VA at the end catches
+    /// that silent clobber too. The default poke detects the reuse
     /// (`ffi::vmm_tlb`) and flushes; `HIPFIRE_VMM_TLB_POKE=0` is the control
     /// expected to fail there. 300 iterations.
     #[test]
@@ -3481,6 +3484,7 @@ mod tests {
             .map(|i| (size / 16) * i + (i * 4096) % (size / 16))
             .collect();
         let mut corrupt = Vec::new();
+        let mut first_handle: Option<HipMemGenericAllocationHandle> = None;
         for iter in 0..iters {
             let handle = hip.mem_create(size, &prop).unwrap();
             // SAFETY: `va..+size` is this test's reservation, unmapped at this
@@ -3514,19 +3518,52 @@ mod tests {
             }
             // SAFETY: mapped above, nothing in flight (synchronized).
             unsafe { hip.mem_unmap(va, size) }.unwrap();
-            // SAFETY: no mapped range references `handle` any more.
-            unsafe { hip.mem_release(handle) }.unwrap();
+            if iter == 0 {
+                first_handle = Some(handle);
+            } else {
+                // SAFETY: no mapped range references `handle` any more.
+                unsafe { hip.mem_release(handle) }.unwrap();
+            }
+        }
+        // Verify handle 0 through a fresh, never-reused VA: on UMA (gfx1151)
+        // both writes and readbacks through `va` traverse the stale TLB, so
+        // checking handle 0 through a fresh VA catches writes redirected into
+        // handle 0 after iter 0 unmapped it.
+        let mut first_clobbered = 0usize;
+        if let Some(handle0) = first_handle {
+            let verify_va = hip.mem_address_reserve(size, gran).unwrap();
+            // SAFETY: `verify_va..+size` is a fresh reservation; `handle0` is live.
+            unsafe { hip.mem_map(verify_va, size, handle0) }.unwrap();
+            // SAFETY: mapped just above.
+            unsafe { hip.mem_set_access(verify_va, size, &access) }.unwrap();
+            // SAFETY: mapped read-write and outlives `first_buf`.
+            let first_buf = unsafe { DeviceBuffer::from_raw(verify_va, size) };
+            let want0 = 0x5a00_0000i32.to_ne_bytes();
+            for &off in &offsets {
+                let mut words = vec![0u8; probe];
+                hip.memcpy_dtoh_at(&mut words, &first_buf, off).unwrap();
+                first_clobbered += words
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
+                    .filter(|w| **w != want0)
+                    .count();
+            }
+            // SAFETY: mapped above, synchronized.
+            unsafe { hip.mem_unmap(verify_va, size) }.unwrap();
+            // SAFETY: no mapped range references `handle0` any more.
+            unsafe { hip.mem_release(handle0) }.unwrap();
         }
         hip.free(copy).unwrap();
         let pokes = crate::vmm_tlb_pokes() - pokes_before;
         println!(
-            "vmm_va_reuse: {} / {iters} iterations corrupted, {pokes} TLB pokes, first {:?}",
+            "vmm_va_reuse: {} / {iters} iterations corrupted, {first_clobbered} handle-0 words clobbered, {pokes} TLB pokes, first {:?}",
             corrupt.len(),
             corrupt.iter().take(5).collect::<Vec<_>>()
         );
         assert!(
-            corrupt.is_empty(),
-            "{} / {iters} iterations read stale pages through a reused VA ({pokes} pokes)",
+            corrupt.is_empty() && first_clobbered == 0,
+            "{} / {iters} iterations read stale pages and {first_clobbered} handle-0 words were clobbered through a reused VA ({pokes} pokes)",
             corrupt.len()
         );
     }
