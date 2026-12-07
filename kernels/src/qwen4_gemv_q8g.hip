@@ -34,7 +34,7 @@
 // One wave's slice of G records of NO weight rows against R activation rows (activation row
 // stride `x_stride`, `x` already offset to the slice). The partial sum stays per lane:
 // acc[o][r] = (a0 + a1) + (a2 + a3), before the wave tree.
-template <int R, int NO, int G>
+template <int R, int NO, int G, bool PIN = false>
 static __device__ __forceinline__ void q8g_dot(
     const unsigned char* const (&w)[NO],
     const float* __restrict__ x,
@@ -59,37 +59,103 @@ static __device__ __forceinline__ void q8g_dot(
 #pragma unroll
         for (int r = 0; r < R; ++r) a0[o][r] = a1[o][r] = a2[o][r] = a3[o][r] = 0.0f;
     }
+    if constexpr (PIN && R > 3) {
+        // More than three activation rows: the whole-row x of the unrolled record loop spills the
+        // register file (the compiler issues every x load of every record up front). The rows go
+        // through in chunks of three instead: the lane's weights are dequantized once per record, each
+        // chunk re-reads its x rows, and an empty asm on the chunk's accumulators keeps the next
+        // chunk's loads below its FMAs, so one chunk of x is live at a time. Every (o, r) chain sees
+        // the record's elements in the same order, so row r is bitwise the R = 1 launch's.
+        constexpr int CH = 3;
 #pragma unroll
-    for (int g = 0; g < G; ++g) {
-        float4 xa[R], xb[R];
+        for (int g = 0; g < G; ++g) {
+            float wf[NO][8];
 #pragma unroll
-        for (int r = 0; r < R; ++r) {
-            xa[r] = *reinterpret_cast<const float4*>(x + (size_t)r * x_stride + g * 256 + 8 * lane);
-            xb[r] = *reinterpret_cast<const float4*>(x + (size_t)r * x_stride + g * 256 + 8 * lane + 4);
+            for (int o = 0; o < NO; ++o) {
+                const float dd = d[g][o];
+                const float nd = -128.0f * dd;
+                wf[o][0] = __builtin_fmaf(dd, Q8G_U8(q[g][o].x, 0), nd);
+                wf[o][1] = __builtin_fmaf(dd, Q8G_U8(q[g][o].x, 1), nd);
+                wf[o][2] = __builtin_fmaf(dd, Q8G_U8(q[g][o].x, 2), nd);
+                wf[o][3] = __builtin_fmaf(dd, Q8G_U8(q[g][o].x, 3), nd);
+                wf[o][4] = __builtin_fmaf(dd, Q8G_U8(q[g][o].y, 0), nd);
+                wf[o][5] = __builtin_fmaf(dd, Q8G_U8(q[g][o].y, 1), nd);
+                wf[o][6] = __builtin_fmaf(dd, Q8G_U8(q[g][o].y, 2), nd);
+                wf[o][7] = __builtin_fmaf(dd, Q8G_U8(q[g][o].y, 3), nd);
+            }
+#pragma unroll
+            for (int rb = 0; rb < R; rb += CH) {
+                float4 xa[CH], xb[CH];
+#pragma unroll
+                for (int c = 0; c < CH; ++c) {
+                    if (rb + c < R) {
+                        const float* xr = x + (size_t)(rb + c) * x_stride + g * 256 + 8 * lane;
+                        xa[c] = *reinterpret_cast<const float4*>(xr);
+                        xb[c] = *reinterpret_cast<const float4*>(xr + 4);
+                    }
+                }
+#pragma unroll
+                for (int o = 0; o < NO; ++o) {
+#pragma unroll
+                    for (int c = 0; c < CH; ++c) {
+                        if (rb + c < R) {
+                            const int r = rb + c;
+                            a0[o][r] = __builtin_fmaf(wf[o][0], xa[c].x, a0[o][r]);
+                            a1[o][r] = __builtin_fmaf(wf[o][1], xa[c].y, a1[o][r]);
+                            a2[o][r] = __builtin_fmaf(wf[o][2], xa[c].z, a2[o][r]);
+                            a3[o][r] = __builtin_fmaf(wf[o][3], xa[c].w, a3[o][r]);
+                            a0[o][r] = __builtin_fmaf(wf[o][4], xb[c].x, a0[o][r]);
+                            a1[o][r] = __builtin_fmaf(wf[o][5], xb[c].y, a1[o][r]);
+                            a2[o][r] = __builtin_fmaf(wf[o][6], xb[c].z, a2[o][r]);
+                            a3[o][r] = __builtin_fmaf(wf[o][7], xb[c].w, a3[o][r]);
+                        }
+                    }
+                }
+#pragma unroll
+                for (int o = 0; o < NO; ++o) {
+#pragma unroll
+                    for (int c = 0; c < CH; ++c) {
+                        if (rb + c < R) {
+                            const int r = rb + c;
+                            asm volatile("" : "+v"(a0[o][r]), "+v"(a1[o][r]), "+v"(a2[o][r]), "+v"(a3[o][r]) : : "memory");
+                        }
+                    }
+                }
+            }
         }
-#pragma unroll
-        for (int o = 0; o < NO; ++o) {
-            const float dd = d[g][o];
-            const float nd = -128.0f * dd;
-            float wf[8];
-            wf[0] = __builtin_fmaf(dd, Q8G_U8(q[g][o].x, 0), nd);
-            wf[1] = __builtin_fmaf(dd, Q8G_U8(q[g][o].x, 1), nd);
-            wf[2] = __builtin_fmaf(dd, Q8G_U8(q[g][o].x, 2), nd);
-            wf[3] = __builtin_fmaf(dd, Q8G_U8(q[g][o].x, 3), nd);
-            wf[4] = __builtin_fmaf(dd, Q8G_U8(q[g][o].y, 0), nd);
-            wf[5] = __builtin_fmaf(dd, Q8G_U8(q[g][o].y, 1), nd);
-            wf[6] = __builtin_fmaf(dd, Q8G_U8(q[g][o].y, 2), nd);
-            wf[7] = __builtin_fmaf(dd, Q8G_U8(q[g][o].y, 3), nd);
-#pragma unroll
+    } else {
+    #pragma unroll
+        for (int g = 0; g < G; ++g) {
+            float4 xa[R], xb[R];
+    #pragma unroll
             for (int r = 0; r < R; ++r) {
-                a0[o][r] = __builtin_fmaf(wf[0], xa[r].x, a0[o][r]);
-                a1[o][r] = __builtin_fmaf(wf[1], xa[r].y, a1[o][r]);
-                a2[o][r] = __builtin_fmaf(wf[2], xa[r].z, a2[o][r]);
-                a3[o][r] = __builtin_fmaf(wf[3], xa[r].w, a3[o][r]);
-                a0[o][r] = __builtin_fmaf(wf[4], xb[r].x, a0[o][r]);
-                a1[o][r] = __builtin_fmaf(wf[5], xb[r].y, a1[o][r]);
-                a2[o][r] = __builtin_fmaf(wf[6], xb[r].z, a2[o][r]);
-                a3[o][r] = __builtin_fmaf(wf[7], xb[r].w, a3[o][r]);
+                xa[r] = *reinterpret_cast<const float4*>(x + (size_t)r * x_stride + g * 256 + 8 * lane);
+                xb[r] = *reinterpret_cast<const float4*>(x + (size_t)r * x_stride + g * 256 + 8 * lane + 4);
+            }
+    #pragma unroll
+            for (int o = 0; o < NO; ++o) {
+                const float dd = d[g][o];
+                const float nd = -128.0f * dd;
+                float wf[8];
+                wf[0] = __builtin_fmaf(dd, Q8G_U8(q[g][o].x, 0), nd);
+                wf[1] = __builtin_fmaf(dd, Q8G_U8(q[g][o].x, 1), nd);
+                wf[2] = __builtin_fmaf(dd, Q8G_U8(q[g][o].x, 2), nd);
+                wf[3] = __builtin_fmaf(dd, Q8G_U8(q[g][o].x, 3), nd);
+                wf[4] = __builtin_fmaf(dd, Q8G_U8(q[g][o].y, 0), nd);
+                wf[5] = __builtin_fmaf(dd, Q8G_U8(q[g][o].y, 1), nd);
+                wf[6] = __builtin_fmaf(dd, Q8G_U8(q[g][o].y, 2), nd);
+                wf[7] = __builtin_fmaf(dd, Q8G_U8(q[g][o].y, 3), nd);
+    #pragma unroll
+                for (int r = 0; r < R; ++r) {
+                    a0[o][r] = __builtin_fmaf(wf[0], xa[r].x, a0[o][r]);
+                    a1[o][r] = __builtin_fmaf(wf[1], xa[r].y, a1[o][r]);
+                    a2[o][r] = __builtin_fmaf(wf[2], xa[r].z, a2[o][r]);
+                    a3[o][r] = __builtin_fmaf(wf[3], xa[r].w, a3[o][r]);
+                    a0[o][r] = __builtin_fmaf(wf[4], xb[r].x, a0[o][r]);
+                    a1[o][r] = __builtin_fmaf(wf[5], xb[r].y, a1[o][r]);
+                    a2[o][r] = __builtin_fmaf(wf[6], xb[r].z, a2[o][r]);
+                    a3[o][r] = __builtin_fmaf(wf[7], xb[r].w, a3[o][r]);
+                }
             }
         }
     }
@@ -120,7 +186,7 @@ static __device__ __forceinline__ void q8g_rows_body(
         w[o] = W + (size_t)row * G * Q8G_REC;
     }
     float s[NO][R];
-    q8g_dot<R, NO, G>(w, x, G * 256, lane, s);
+    q8g_dot<R, NO, G, (G >= 8)>(w, x, G * 256, lane, s);
 #pragma unroll
     for (int o = 0; o < NO; ++o) {
 #pragma unroll
@@ -262,7 +328,7 @@ static __device__ __forceinline__ void q8g_multi_body(
         w[o] = W + (size_t)row * G * Q8G_REC;
     }
     float s[NO][R];
-    q8g_dot<R, NO, G>(w, x, G * 256, lane, s);
+    q8g_dot<R, NO, G, (G >= 8)>(w, x, G * 256, lane, s);
 #pragma unroll
     for (int o = 0; o < NO; ++o) {
 #pragma unroll

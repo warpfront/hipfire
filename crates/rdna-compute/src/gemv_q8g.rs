@@ -28,7 +28,8 @@ pub const Q8G_MODULE: &str = "qwen4_gemv_q8g";
 /// Bytes of one 256-element record: 256 codes and eight f16 scales.
 pub const Q8G_RECORD_BYTES: usize = 272;
 
-/// Most activation rows one kernel launch serves; the public launchers split more rows
+/// Most activation rows one kernel launch serves (every kernel, K = 2048 included: its row loop
+/// runs the rows in chunks of three); the public launchers split more rows
 /// (up to [`crate::prefill_invariant::WIDE_VERIFY_MAX_ROWS`]) into groups of this many, every group
 /// exact (rows never interact).
 // selector-receipt: receipts/selectors/q8g_max_rows.json
@@ -64,33 +65,21 @@ fn plain_records(k: usize) -> Option<usize> {
 }
 
 /// Output rows per wave of the plain rows GEMV for `rows` activation rows at `k` (what the
-/// microbench measured fastest: two weight rows per wave up to three activation rows, one past
-/// them; one at K = 2048, whose two-row tile spills registers).
+/// microbench measured fastest: the K = 512 shared down always two weight rows per wave, the HC up
+/// (K = 256) two up to three activation rows and one past them, K = 2048 one, whose two-row tile
+/// spills registers at the narrow row counts). Every tile gives the same bits.
 fn plain_tile(k: usize, rows: usize) -> usize {
-    if rows <= 3 && k != Q8G_MULTI_K {
-        2
-    } else {
-        1
+    match k {
+        512 => 2,
+        Q8G_MULTI_K => 1,
+        _ => {
+            if rows <= 3 {
+                2
+            } else {
+                1
+            }
+        }
     }
-}
-
-/// Activation rows per launch of the K = 2048 kernels (eight records per wave: past three rows
-/// the register file spills, and the launch is slower than two smaller ones); eight elsewhere.
-/// Every row is bitwise independent of its group.
-fn launch_rows(k: usize) -> usize {
-    if k == Q8G_MULTI_K {
-        3
-    } else {
-        Q8G_MAX_ROWS
-    }
-}
-
-/// `(first, n)` groups of `rows` activation rows of at most [`launch_rows`] each.
-fn row_groups(k: usize, rows: usize) -> impl Iterator<Item = (usize, usize)> {
-    let step = launch_rows(k);
-    (0..rows)
-        .step_by(step)
-        .map(move |first| (first, step.min(rows - first)))
 }
 
 /// Output rows per workgroup of the K-split HC down.
@@ -219,11 +208,11 @@ impl Gpu {
         k: usize,
         rows: usize,
     ) -> HipResult<()> {
-        if rows > launch_rows(k) {
+        if rows > Q8G_MAX_ROWS {
             if rows > crate::prefill_invariant::WIDE_VERIFY_MAX_ROWS {
                 return Err(invalid("Q8G256 GEMV serves at most 64 activation rows"));
             }
-            for (first, n) in row_groups(k, rows) {
+            for (first, n) in crate::prefill_invariant::few_row_groups(rows) {
                 let xg = x.sub_offset(first * k, n * k);
                 let yg = y.sub_offset(first * m, n * m);
                 self.gemv_q8g_rows_tile(weight, &xg, &yg, m, k, n, plain_tile(k, n))?;
@@ -386,11 +375,11 @@ impl Gpu {
         k: usize,
         rows: usize,
     ) -> HipResult<()> {
-        if rows > launch_rows(k) {
+        if rows > Q8G_MAX_ROWS {
             if rows > crate::prefill_invariant::WIDE_VERIFY_MAX_ROWS {
                 return Err(invalid("Q8G256 GEMV serves at most 64 activation rows"));
             }
-            for (first, n) in row_groups(k, rows) {
+            for (first, n) in crate::prefill_invariant::few_row_groups(rows) {
                 let xg = x.sub_offset(first * k, n * k);
                 let ys: Vec<GpuTensor> = parts
                     .iter()

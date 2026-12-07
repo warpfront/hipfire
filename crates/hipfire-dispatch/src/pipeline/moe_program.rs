@@ -1507,16 +1507,22 @@ impl<'a> SealedMoeOp<'a> {
                         }
                     }
                     // The exact gfx1201 Q8G256 router decode copy: the few-row launch of the verify
-                    // scope, each row bitwise the one-row launch's.
+                    // scope, each row bitwise the one-row launch's. At 2..=8 rows with the selector
+                    // and the shared gate/up Q8G256 too, the shared gate/up stage projects all four
+                    // in one launch and this stage leaves its projection to it.
                     _ if prelude.router.dtype == rdna_compute::DType::Q8G256 => {
-                        super::project_weight(
-                            gpu,
-                            &prelude.router,
-                            x,
-                            prelude.router_logits,
-                            params.batch_size,
-                            None,
-                        )
+                        if super::q8g_few_row_gate_side(gpu, params) {
+                            Ok(())
+                        } else {
+                            super::project_weight(
+                                gpu,
+                                &prelude.router,
+                                x,
+                                prelude.router_logits,
+                                params.batch_size,
+                                None,
+                            )
+                        }
                     }
                     // F16 router mirror over the F16 input basis (Maple).
                     _ if prelude.router.dtype == rdna_compute::DType::F16 => gpu

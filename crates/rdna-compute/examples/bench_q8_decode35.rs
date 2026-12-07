@@ -133,7 +133,8 @@ fn main() {
     let r_sel = make_ring(&mut gpu, 1, 2048, 7);
     let max_rows = *rows_list.iter().max().unwrap();
     let mut s = 77u64;
-    let xmax = max_rows * 8192;
+    // One activation row of slack: the negative controls read the rows shifted by one row.
+    let xmax = (max_rows + 1) * 8192;
     let xh: Vec<u8> = (0..xmax).flat_map(|_| lcg(&mut s).to_le_bytes()).collect();
     let xb = gpu.hip.malloc(xh.len()).unwrap();
     gpu.hip.memcpy_htod(&xb, &xh).unwrap();
@@ -227,6 +228,25 @@ fn main() {
                     );
                 }
             }
+            // Negative control: the same launch on the activation rows shifted by one row must differ
+            // from the one-row launches (the comparison above can fail).
+            let xs = x.sub_offset(k, rows * k);
+            if label == "hc_down" {
+                gpu.gemv_q8g_hc_down_rows_tile(&ring.q8g[0], &xs, &yrows, m, k, act, rows, 1)
+                    .unwrap();
+            } else {
+                gpu.gemv_q8g_rows_tile(&ring.q8g[0], &xs, &yrows, m, k, rows, 1)
+                    .unwrap();
+            }
+            let got = download_f32(&gpu, &yrows, rows * m);
+            let caught =
+                (0..rows).any(|r| (0..m).any(|i| got[r * m + i].to_bits() != ones[r][i].to_bits()));
+            if !caught {
+                bad += 1;
+                println!(
+                    "CHECK {label} rows={rows} negative control: shifted-x launch NOT detected"
+                );
+            }
         }
         println!("CHECK {label} rows-vs-1 done");
     }
@@ -248,18 +268,53 @@ fn main() {
             y2.sub_offset(2 * rows * gm, rows * rm),
             y2.sub_offset(2 * rows * gm + rows * rm, rows),
         );
-        gpu.gemv_q8g_rows(&r_gu.q8g[0], &xr, &oa, gm, k, rows)
-            .unwrap();
-        gpu.gemv_q8g_rows(&r_gu2.q8g[0], &xr, &ob, gm, k, rows)
-            .unwrap();
-        gpu.gemv_q8g_rows(&r_router.q8g[0], &xr, &oc, rm, k, rows)
-            .unwrap();
-        gpu.gemv_q8g_rows(&r_sel.q8g[0], &xr, &od, 1, k, rows)
-            .unwrap();
+        // The reference is the one-row (decode) launch on every activation row; the plain rows launch of
+        // all the rows is checked against it too.
+        for r in 0..rows {
+            let x1 = x.sub_offset(r * k, k);
+            gpu.gemv_q8g_rows(&r_gu.q8g[0], &x1, &oa.sub_offset(r * gm, gm), gm, k, 1)
+                .unwrap();
+            gpu.gemv_q8g_rows(&r_gu2.q8g[0], &x1, &ob.sub_offset(r * gm, gm), gm, k, 1)
+                .unwrap();
+            gpu.gemv_q8g_rows(&r_router.q8g[0], &x1, &oc.sub_offset(r * rm, rm), rm, k, 1)
+                .unwrap();
+            gpu.gemv_q8g_rows(&r_sel.q8g[0], &x1, &od.sub_offset(r, 1), 1, k, 1)
+                .unwrap();
+        }
         let want: Vec<Vec<f32>> = [(&oa, gm), (&ob, gm), (&oc, rm), (&od, 1)]
             .iter()
             .map(|(t, m)| download_f32(&gpu, t, rows * m))
             .collect();
+        let mism_of = |got: &[Vec<f32>]| -> usize {
+            got.iter()
+                .zip(&want)
+                .map(|(g, w)| {
+                    g.iter()
+                        .zip(w)
+                        .filter(|(p, q)| p.to_bits() != q.to_bits())
+                        .count()
+                })
+                .sum()
+        };
+        gpu.gemv_q8g_rows(&r_gu.q8g[0], &xr, &ga, gm, k, rows)
+            .unwrap();
+        gpu.gemv_q8g_rows(&r_gu2.q8g[0], &xr, &gb, gm, k, rows)
+            .unwrap();
+        gpu.gemv_q8g_rows(&r_router.q8g[0], &xr, &gc, rm, k, rows)
+            .unwrap();
+        gpu.gemv_q8g_rows(&r_sel.q8g[0], &xr, &gd, 1, k, rows)
+            .unwrap();
+        let got_rows: Vec<Vec<f32>> = [(&ga, gm), (&gb, gm), (&gc, rm), (&gd, 1)]
+            .iter()
+            .map(|(t, m)| download_f32(&gpu, t, rows * m))
+            .collect();
+        let mism = mism_of(&got_rows);
+        if mism != 0 {
+            bad += 1;
+            println!(
+                "CHECK rows launches rows={rows}: {mism} words differ from the one-row launches"
+            );
+        }
         for no in [1usize, 2] {
             gpu.gemv_q8g_multi_tile(
                 &[
@@ -278,22 +333,60 @@ fn main() {
                 .iter()
                 .map(|(t, m)| download_f32(&gpu, t, rows * m))
                 .collect();
-            let mism: usize = got
-                .iter()
-                .zip(&want)
-                .map(|(g, w)| {
-                    g.iter()
-                        .zip(w)
-                        .filter(|(p, q)| p.to_bits() != q.to_bits())
-                        .count()
-                })
-                .sum();
+            let mism = mism_of(&got);
             if mism != 0 {
                 bad += 1;
                 println!(
-                    "CHECK multi rows={rows} tile={no}: {mism} words differ from the rows launches"
+                    "CHECK multi rows={rows} tile={no}: {mism} words differ from the one-row launches"
                 );
             }
+        }
+        // The product launcher (one launch per row count, its own tile) on the same four parts.
+        gpu.gemv_q8g_multi(
+            &[
+                (&r_gu.q8g[0], &ga, gm),
+                (&r_gu2.q8g[0], &gb, gm),
+                (&r_router.q8g[0], &gc, rm),
+                (&r_sel.q8g[0], &gd, 1),
+            ],
+            &xr,
+            k,
+            rows,
+        )
+        .unwrap();
+        let got: Vec<Vec<f32>> = [(&ga, gm), (&gb, gm), (&gc, rm), (&gd, 1)]
+            .iter()
+            .map(|(t, m)| download_f32(&gpu, t, rows * m))
+            .collect();
+        let mism = mism_of(&got);
+        if mism != 0 {
+            bad += 1;
+            println!("CHECK multi rows={rows} product launcher: {mism} words differ from the one-row launches");
+        }
+        // Negative control: the same launch on the activation rows shifted by one row must be caught
+        // by the comparison (a checker that cannot fail proves nothing).
+        let xs = x.sub_offset(k, rows * k);
+        gpu.gemv_q8g_multi(
+            &[
+                (&r_gu.q8g[0], &ga, gm),
+                (&r_gu2.q8g[0], &gb, gm),
+                (&r_router.q8g[0], &gc, rm),
+                (&r_sel.q8g[0], &gd, 1),
+            ],
+            &xs,
+            k,
+            rows,
+        )
+        .unwrap();
+        let got: Vec<Vec<f32>> = [(&ga, gm), (&gb, gm), (&gc, rm), (&gd, 1)]
+            .iter()
+            .map(|(t, m)| download_f32(&gpu, t, rows * m))
+            .collect();
+        if mism_of(&got) == 0 {
+            bad += 1;
+            println!("CHECK multi rows={rows} negative control: shifted-x launch NOT detected");
+        } else {
+            println!("CHECK multi rows={rows} negative control: detected");
         }
     }
     println!("CHECK multi vs rows done");

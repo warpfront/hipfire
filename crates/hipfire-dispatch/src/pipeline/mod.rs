@@ -4234,6 +4234,46 @@ pub(super) fn natural_f16_shared_x(
         })
 }
 
+/// The Q8G256 counterpart of [`natural_few_row_gate_side_x4`]: the Qwen4-35B-A3B verify at
+/// 2..=[`rdna_compute::prefill_invariant::FEW_ROW_ROUTE_ROWS`] route rows (exact gfx1201) whose
+/// router, selector and shared gate/up are all the Q8G256 decode copies projects the four as ONE
+/// four-part `gemv_q8g_multi` launch in the shared gate/up stage, as the one-row decode does (each
+/// output row bitwise its own single-matrix launch's); the router stage then leaves its projection
+/// to that launch. Pure over the call and device, so both stages agree.
+pub(super) fn q8g_few_row_gate_side(
+    gpu: &Gpu,
+    p: &crate::families::moe::MoePrefillParams<'_>,
+) -> bool {
+    let router = &p.prelude.router;
+    let rows = gpu.route_rows(p.batch_size);
+    gpu.arch_caps.is_gfx1201()
+        && (2..=rdna_compute::prefill_invariant::FEW_ROW_ROUTE_ROWS).contains(&rows)
+        && rows == p.batch_size
+        && p.x_norm_batch.dtype == DType::F32
+        && p.prelude.router_logits.dtype == DType::F32
+        && gpu.flags.dump_hidden.is_none()
+        && !matches!(
+            p.prelude.route,
+            sealed_moe::PrefillRouteMode::AdoptRoot { .. }
+        )
+        && router.dtype == DType::Q8G256
+        && router.awq_scale.is_none()
+        && natural_shared_prefill(p)
+        && p.prelude.shared.as_ref().is_some_and(|shared| {
+            let w = &shared.weights;
+            [&w.selector, &w.gate, &w.up]
+                .iter()
+                .all(|m| m.dtype == DType::Q8G256 && m.k == router.k)
+                && w.gate.m == w.up.m
+                && [shared.scalar, shared.gate_out, shared.up_out]
+                    .iter()
+                    .all(|t| t.dtype == DType::F32)
+                && [router, &w.selector, &w.gate, &w.up]
+                    .iter()
+                    .all(|m| Gpu::gemv_q8g_multi_admits(m.m, m.k, rows))
+        })
+}
+
 /// Whether the generic grouped prefill call of the natural BF16 shared expert (the Qwen4-35B-A3B
 /// verify at 2..=[`rdna_compute::prefill_invariant::FEW_ROW_ROUTE_ROWS`] route rows, exact gfx1201)
 /// projects the router, the selector and the shared gate/up as ONE few-row BF16 x4 launch in the
@@ -4599,6 +4639,20 @@ pub(super) fn prefill_shared_gate_up_stage(
             &shared.weights.gate,
             &shared.weights.up,
         );
+        if q8g_few_row_gate_side(gpu, p) {
+            // Exact gfx1201, 2..=8 route rows, every member a Q8G256 decode copy: the router (its
+            // stage left the projection to this launch), the selector and the shared gate/up are
+            // ONE four-part launch, as the one-row decode runs them.
+            let router = &p.prelude.router;
+            let parts = [
+                (router.buf, p.prelude.router_logits, router.m),
+                (selector.buf, shared.scalar, selector.m),
+                (gate.buf, shared.gate_out, gate.m),
+                (up.buf, shared.up_out, up.m),
+            ];
+            hip!(gpu.gemv_q8g_multi(&parts, p.x_norm_batch, gate.k, n))?;
+            return Ok(());
+        }
         if gate.dtype == DType::Q8G256
             && gate.m == up.m
             && gate.k == up.k
