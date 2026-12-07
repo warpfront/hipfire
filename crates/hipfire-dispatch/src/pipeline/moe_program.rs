@@ -107,6 +107,37 @@ fn router_shared_fuse_allowed(
         && env_enabled
 }
 
+/// Admission of the fused BF16 decode router: the route stage's plain wave64
+/// arm (exact gfx1201, GPU softmax top-k, no expert keep mask, not grouped, no
+/// router/shared fuse, no A3B norm fold) under a BF16 recipe, where the unfused
+/// chain rounds the logits in place before and the top-k weights after it.
+#[allow(clippy::too_many_arguments)]
+fn router_bf16rt_admitted(
+    is_gfx1201: bool,
+    bf16_recipe: bool,
+    use_gpu_topk: bool,
+    grouped: bool,
+    softmax_router: bool,
+    keep_mask: usize,
+    router_shared_fuse: bool,
+    exact_wave64_router: bool,
+    wave64_router: bool,
+    norm_fold: bool,
+    cpu_split: bool,
+) -> bool {
+    is_gfx1201
+        && bf16_recipe
+        && softmax_router
+        && use_gpu_topk
+        && !grouped
+        && keep_mask == 0
+        && !router_shared_fuse
+        && !exact_wave64_router
+        && wave64_router
+        && !norm_fold
+        && !cpu_split
+}
+
 /// Admission of the A3B decode norm fold, static at
 /// seal: the plain norm + FWHT before the exact MQ4G256V2 hidden-2048 router /
 /// selector / shared gate / shared up quartet runs inside that quartet's launch
@@ -216,6 +247,12 @@ pub(super) struct MoeDecodeSelection {
     pub(super) router_shared_fuse: bool,
     pub(super) exact_wave64_router: bool,
     pub(super) wave64_router: bool,
+    /// The decode router rounds its own BF16 storage boundaries
+    /// (`moe_router_softmax_topk_k8_wave64_bf16rt`): the gate stage owes no
+    /// in-place logits round trip and the route stage no top-k weight pass.
+    /// Exact gfx1201 plain wave64 route under a BF16 recipe; see
+    /// [`router_bf16rt_admitted`].
+    pub(super) router_bf16rt: bool,
     pub(super) down_last_combine: bool,
     pub(super) route: Option<crate::families::moe::MoeRouteCapability>,
     pub(super) ninepath_d4: bool,
@@ -1325,6 +1362,7 @@ impl<'a> SealedMoeOp<'a> {
             shared_gate,
             shared_up,
             selection.route,
+            selection.router_bf16rt,
         )
     }
 
@@ -1805,6 +1843,7 @@ impl<'a> SealedMoeOp<'a> {
                             selection.exact_wave64_router,
                             selection.wave64_router,
                             selection.route,
+                            selection.router_bf16rt,
                         )?;
                     }
                 } else {
@@ -1835,6 +1874,7 @@ impl<'a> SealedMoeOp<'a> {
                 shared_gate,
                 shared_up,
                 selection.route,
+                selection.router_bf16rt,
             );
         }
         let (params, selection) = self.state.prefill_parts()?;
@@ -4210,11 +4250,36 @@ pub(super) fn select_decode(
     let ninepath_eligible =
         ninepath_hfq4 || ninepath_mq3l || ninepath_mq4v2 || ninepath_mq4g128v2 || ninepath_mq6v2;
     resolution.check_generic_route(route)?;
+    let norm_fold = a3b_norm_fold_admitted(
+        ctx.arch.is_gfx1201(),
+        params,
+        &resolution,
+        route,
+        router_shared_fuse && !cpu_split,
+        skip_routing,
+        cpu_split,
+    );
+    let router_bf16rt = router_bf16rt_admitted(
+        ctx.arch.is_gfx1201(),
+        params.recipe.bf16_round_trip(),
+        resolution.use_gpu_topk,
+        route.is_some_and(MoeRouteCapability::is_qt44_qt53_grouped),
+        router == MoeRouterInput::SoftmaxTopK && params.recipe != MoeRecipe::SoftmaxRoutedNoShared,
+        params
+            .route_policy
+            .map_or(0, |policy| policy.expert_keep_mask),
+        router_shared_fuse && !cpu_split,
+        exact_wave64_router,
+        wave64_router,
+        norm_fold,
+        cpu_split,
+    );
     Ok(MoeDecodeSelection {
         resolution,
         router_shared_fuse: router_shared_fuse && !cpu_split,
         exact_wave64_router,
         wave64_router,
+        router_bf16rt,
         down_last_combine: down_last_combine && !cpu_split,
         route,
         // The split's routed down always writes the expanded F32 slot rows the
@@ -4229,15 +4294,7 @@ pub(super) fn select_decode(
         cpwait: cpu_split
             && crate::families::moe::cpu_split_executor(params.routed_experts, params.batch_size)
                 .is_some_and(CpuSplitExecutor::cpwait_active),
-        norm_fold: a3b_norm_fold_admitted(
-            ctx.arch.is_gfx1201(),
-            params,
-            &resolution,
-            route,
-            router_shared_fuse && !cpu_split,
-            skip_routing,
-            cpu_split,
-        ),
+        norm_fold,
     })
 }
 

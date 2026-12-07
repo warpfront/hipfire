@@ -14401,9 +14401,55 @@ impl Gpu {
         n_exp: usize,
         norm_topk: bool,
     ) -> HipResult<()> {
+        self.moe_router_softmax_topk_k8_wave64_impl(
+            "moe_router_softmax_topk_k8_wave64",
+            kernels::MOE_ROUTER_SOFTMAX_TOPK_K8_WAVE64_SRC,
+            logits,
+            topk_idx,
+            topk_w,
+            n_exp,
+            norm_topk,
+        )
+    }
+
+    /// [`Self::moe_router_softmax_topk_k8_wave64`] of the Qwen4 BF16 recipe
+    /// (`moe_router_softmax_topk_k8_wave64_bf16rt`): rounds each logit through
+    /// BF16 as it reads it and each stored top-k weight, so the launch is
+    /// bitwise `bf16_round_trip_f32(logits[..n_exp])` + the plain router +
+    /// `bf16_round_trip_f32(topk_w[..8])`. `logits` is left unrounded. Same
+    /// kernarg ABI and grid as the plain entry. Exact gfx1201 only (the router
+    /// the 35B decode selects there).
+    pub fn moe_router_softmax_topk_k8_wave64_bf16rt(
+        &mut self,
+        logits: &GpuTensor,
+        topk_idx: &GpuTensor,
+        topk_w: &GpuTensor,
+        n_exp: usize,
+        norm_topk: bool,
+    ) -> HipResult<()> {
+        self.moe_router_softmax_topk_k8_wave64_impl(
+            "moe_router_softmax_topk_k8_wave64_bf16rt",
+            kernels::MOE_ROUTER_SOFTMAX_TOPK_K8_WAVE64_BF16RT_SRC,
+            logits,
+            topk_idx,
+            topk_w,
+            n_exp,
+            norm_topk,
+        )
+    }
+
+    fn moe_router_softmax_topk_k8_wave64_impl(
+        &mut self,
+        name: &str,
+        src: &str,
+        logits: &GpuTensor,
+        topk_idx: &GpuTensor,
+        topk_w: &GpuTensor,
+        n_exp: usize,
+        norm_topk: bool,
+    ) -> HipResult<()> {
         self.bind_thread()?;
-        let name = "moe_router_softmax_topk_k8_wave64";
-        self.ensure_kernel(name, kernels::MOE_ROUTER_SOFTMAX_TOPK_K8_WAVE64_SRC, name)?;
+        self.ensure_kernel(name, src, name)?;
         let lp = logits.buf.as_ptr();
         let ip = topk_idx.buf.as_ptr();
         let wp = topk_w.buf.as_ptr();
@@ -15945,6 +15991,62 @@ impl Gpu {
         norm_topk: bool,
         batch_size: usize,
     ) -> HipResult<()> {
+        self.moe_router_softmax_topk_k8_multirow_impl(
+            "moe_topk_renorm_k8_batched",
+            "moe_router_softmax_topk_k8_wave",
+            kernels::MOE_TOPK_RENORM_K8_BATCHED_SRC,
+            logits,
+            topk_idx,
+            topk_w,
+            n_exp,
+            norm_topk,
+            batch_size,
+        )
+    }
+
+    /// [`Self::moe_router_softmax_topk_k8_multirow_prefill`] of the Qwen4 BF16
+    /// recipe (`moe_router_softmax_topk_k8_wave_bf16rt`): each logit is rounded
+    /// through BF16 as it is loaded and each stored weight on the way out, so
+    /// the launch is bitwise `bf16_round_trip_f32(logits)` + the plain wave
+    /// router + `bf16_round_trip_f32(topk_w)` over the rows it writes. `logits`
+    /// is left unrounded. Same admission, grid and kernarg ABI as the plain
+    /// entry.
+    #[allow(clippy::too_many_arguments)]
+    pub fn moe_router_softmax_topk_k8_multirow_prefill_bf16rt(
+        &mut self,
+        logits: &GpuTensor,
+        topk_idx: &GpuTensor,
+        topk_w: &GpuTensor,
+        n_exp: usize,
+        norm_topk: bool,
+        batch_size: usize,
+    ) -> HipResult<()> {
+        self.moe_router_softmax_topk_k8_multirow_impl(
+            "moe_router_softmax_topk_k8_wave_bf16rt",
+            "moe_router_softmax_topk_k8_wave_bf16rt",
+            kernels::MOE_ROUTER_SOFTMAX_TOPK_K8_WAVE_BF16RT_SRC,
+            logits,
+            topk_idx,
+            topk_w,
+            n_exp,
+            norm_topk,
+            batch_size,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn moe_router_softmax_topk_k8_multirow_impl(
+        &mut self,
+        module: &str,
+        symbol: &str,
+        src: &str,
+        logits: &GpuTensor,
+        topk_idx: &GpuTensor,
+        topk_w: &GpuTensor,
+        n_exp: usize,
+        norm_topk: bool,
+        batch_size: usize,
+    ) -> HipResult<()> {
         if !Self::moe_router_topk_multirow_admitted(
             true,
             8,
@@ -15964,11 +16066,7 @@ impl Gpu {
             ));
         }
         self.bind_thread()?;
-        self.ensure_kernel(
-            "moe_topk_renorm_k8_batched",
-            kernels::MOE_TOPK_RENORM_K8_BATCHED_SRC,
-            "moe_router_softmax_topk_k8_wave",
-        )?;
+        self.ensure_kernel(module, src, symbol)?;
         let lp = logits.buf.as_ptr();
         let ip = topk_idx.buf.as_ptr();
         let wp = topk_w.buf.as_ptr();
@@ -15989,22 +16087,15 @@ impl Gpu {
             bytes,
         );
         let (grid, block) = Self::moe_router_topk_multirow_geometry(batch_size);
-        let result = self.launch_maybe_blob(
-            "moe_router_softmax_topk_k8_wave",
-            grid,
-            block,
-            0,
-            &mut params,
-            || {
-                let mut b = hip_bridge::KernargBlob::new();
-                b.push_ptr(lp);
-                b.push_ptr(ip);
-                b.push_ptr(wp);
-                b.push_i32(n);
-                b.push_i32(nr);
-                b
-            },
-        );
+        let result = self.launch_maybe_blob(symbol, grid, block, 0, &mut params, || {
+            let mut b = hip_bridge::KernargBlob::new();
+            b.push_ptr(lp);
+            b.push_ptr(ip);
+            b.push_ptr(wp);
+            b.push_i32(n);
+            b.push_i32(nr);
+            b
+        });
         if let Some(t) = timer {
             t.finish(&self.hip);
         }
@@ -16647,6 +16738,66 @@ impl Gpu {
         m: usize,
         k: usize,
     ) -> HipResult<()> {
+        self.gemv_mq4g256v2_moe_gate_up_k8_indexed_impl(
+            expert_ptrs,
+            topk_indices,
+            x,
+            y_gate,
+            y_up,
+            m,
+            k,
+            false,
+        )
+    }
+
+    /// [`Self::gemv_mq4g256v2_moe_gate_up_k8_indexed`] of the Qwen4 BF16 recipe
+    /// (`gemv_mq4g256v2_moe_gate_up_k8_indexed_bf16rt`): both stored
+    /// accumulators are rounded through BF16 in the store, so the launch is
+    /// bitwise the plain one followed by `bf16_round_trip_f32` over `y_gate` and
+    /// `y_up`'s live `k_top * m / 2` words. Same kernarg ABI and grid as the
+    /// plain entry. Exact gfx1201 only; follows the plain launcher's arm there:
+    /// the no-LDS twin at M=1024, K=2048, otherwise the LDS-staged kernel with
+    /// the tight grid.
+    pub fn gemv_mq4g256v2_moe_gate_up_k8_indexed_bf16rt(
+        &mut self,
+        expert_ptrs: &GpuTensor,
+        topk_indices: &GpuTensor,
+        x: &GpuTensor,
+        y_gate: &GpuTensor,
+        y_up: &GpuTensor,
+        m: usize,
+        k: usize,
+    ) -> HipResult<()> {
+        if !self.arch_caps.is_gfx1201() {
+            return Err(hip_bridge::HipError::new(
+                0,
+                "gemv_mq4g256v2_moe_gate_up_k8_indexed_bf16rt: exact gfx1201 only",
+            ));
+        }
+        self.gemv_mq4g256v2_moe_gate_up_k8_indexed_impl(
+            expert_ptrs,
+            topk_indices,
+            x,
+            y_gate,
+            y_up,
+            m,
+            k,
+            true,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn gemv_mq4g256v2_moe_gate_up_k8_indexed_impl(
+        &mut self,
+        expert_ptrs: &GpuTensor,
+        topk_indices: &GpuTensor,
+        x: &GpuTensor,
+        y_gate: &GpuTensor,
+        y_up: &GpuTensor,
+        m: usize,
+        k: usize,
+        bf16rt: bool,
+    ) -> HipResult<()> {
         self.bind_thread()?;
         self.require_shipped_mq4_experts("gemv_mq4g256v2_moe_gate_up_k8_indexed")?;
         // Default gfx1100 exact-shape route: removes dead workgroups, LDS
@@ -16667,7 +16818,21 @@ impl Gpu {
         let nolds_gfx1100 = self.arch_caps.is_gfx1100() && m == 1024 && k == 2048;
         let nolds_gfx1201 = self.arch_caps.is_gfx1201() && m == 1024 && k == 2048;
         let use_nolds = nolds_gfx1100 || nolds_gfx1201;
-        if nolds_gfx1201 {
+        if bf16rt && nolds_gfx1201 {
+            // BF16-recipe twin of the arm above: the same one-wave/row
+            // arithmetic with both stored accumulators rounded through BF16.
+            self.ensure_kernel(
+                "gemv_mq4g256v2_moe_gate_up_k8_indexed_k2048_nolds_bf16rt_gfx1201",
+                kernels::GEMV_MQ4G256V2_MOE_GATE_UP_K8_INDEXED_K2048_NOLDS_BF16RT_GFX1201_SRC,
+                "gemv_mq4g256v2_moe_gate_up_k8_indexed_k2048_nolds_bf16rt_gfx1201",
+            )?;
+        } else if bf16rt {
+            self.ensure_kernel(
+                "gemv_mq4g256v2_moe_gate_up_k8_indexed_bf16rt",
+                kernels::GEMV_MQ4G256V2_MOE_GATE_UP_K8_INDEXED_BF16RT_SRC,
+                "gemv_mq4g256v2_moe_gate_up_k8_indexed_bf16rt",
+            )?;
+        } else if nolds_gfx1201 {
             self.ensure_kernel(
                 "gemv_mq4g256v2_moe_gate_up_k8_indexed_k2048_nolds_gfx1201",
                 kernels::GEMV_MQ4G256V2_MOE_GATE_UP_K8_INDEXED_K2048_NOLDS_GFX1201_SRC,
@@ -16706,7 +16871,11 @@ impl Gpu {
         ];
         // Same 136 B/group stride as qt13, so the qt13 byte estimate is exact.
         let bytes = 8 * (crate::profile::gemv_hfq4g256_bytes(m, k) + m * 4);
-        let func_name = if nolds_gfx1201 {
+        let func_name = if bf16rt && nolds_gfx1201 {
+            "gemv_mq4g256v2_moe_gate_up_k8_indexed_k2048_nolds_bf16rt_gfx1201"
+        } else if bf16rt {
+            "gemv_mq4g256v2_moe_gate_up_k8_indexed_bf16rt"
+        } else if nolds_gfx1201 {
             "gemv_mq4g256v2_moe_gate_up_k8_indexed_k2048_nolds_gfx1201"
         } else if nolds_gfx1100 {
             "gemv_mq4g256v2_moe_gate_up_k8_indexed_k2048_nolds_gfx1100"
@@ -16733,6 +16902,13 @@ impl Gpu {
         let grid_x = if use_nolds {
             // Candidate exact shape: M=1024 => [512,8,1], block [32,1,1], LDS 0.
             (m as u32) >> 1
+        } else if bf16rt {
+            // gfx1201 default arm: tight grid, as the plain entry takes there.
+            if self.flags.mq4v2_gate_up_tight_grid.unwrap_or(true) {
+                (m as u32) >> 1
+            } else {
+                m as u32
+            }
         } else {
             let tight = self
                 .flags

@@ -5386,6 +5386,7 @@ fn decode_gate_side_stage(
     shared_gate: &GpuTensor,
     shared_up: &GpuTensor,
     route: Option<MoeRouteCapability>,
+    router_bf16rt: bool,
 ) -> Result<(), DispatchError> {
     reject_fp8_moe_unless_routed(&p.dtypes, route)?;
     check_qt53_decode_fallback(p, route)?;
@@ -5659,10 +5660,20 @@ fn decode_gate_side_stage(
         // traffic of the one live row, so each boundary is bound to the extent
         // its consumer actually reads: one router row (n_exp), the selector's
         // single scalar, and the already-live-sized shared gate/up slices.
-        hip!(gpu.bf16_round_trip_f32(&slice_moe_f32_view(p.router_logits, 0, p.n_exp)))?;
-        hip!(gpu.bf16_round_trip_f32(&slice_moe_f32_view(scalar_buf, 0, 1)))?;
-        hip!(gpu.bf16_round_trip_f32(shared_gate))?;
-        hip!(gpu.bf16_round_trip_f32(shared_up))?;
+        //
+        // The router rounds its own logits when the fused BF16 router
+        // (`router_bf16rt`) runs, and the natural shared activation
+        // (`shared_expert_activation_bf16_f32`) rounds the selector and the
+        // shared gate/up as it reads them (its only reader of the three), so
+        // those boundaries owe no pass here.
+        if !router_bf16rt {
+            hip!(gpu.bf16_round_trip_f32(&slice_moe_f32_view(p.router_logits, 0, p.n_exp)))?;
+        }
+        if !(natural_shared_decode(p) && !p.skip_shared) {
+            hip!(gpu.bf16_round_trip_f32(&slice_moe_f32_view(scalar_buf, 0, 1)))?;
+            hip!(gpu.bf16_round_trip_f32(shared_gate))?;
+            hip!(gpu.bf16_round_trip_f32(shared_up))?;
+        }
     }
     Ok(())
 }
@@ -5676,6 +5687,7 @@ fn decode_route_gpu_stage(
     exact_wave64_router: bool,
     wave64_router: bool,
     route: Option<MoeRouteCapability>,
+    router_bf16rt: bool,
 ) -> Result<(), DispatchError> {
     reject_fp8_moe_unless_routed(&p.dtypes, route)?;
     check_qt53_decode_fallback(p, route)?;
@@ -5802,15 +5814,27 @@ fn decode_route_gpu_stage(
             router_observer::record(
                 "decode-fused-wave64",
                 router_observer::RouterScoresAfterRoute::Logits,
-                false,
+                router_bf16rt,
             );
-            hip!(gpu.moe_router_softmax_topk_k8_wave64(
-                p.router_logits,
-                p.topk_indices,
-                p.topk_weights,
-                p.n_exp,
-                p.norm_topk_prob
-            ))?;
+            if router_bf16rt {
+                // Rounds the logits as it reads them and the weights as it
+                // stores them: the in-place passes around the plain launch.
+                hip!(gpu.moe_router_softmax_topk_k8_wave64_bf16rt(
+                    p.router_logits,
+                    p.topk_indices,
+                    p.topk_weights,
+                    p.n_exp,
+                    p.norm_topk_prob
+                ))?;
+            } else {
+                hip!(gpu.moe_router_softmax_topk_k8_wave64(
+                    p.router_logits,
+                    p.topk_indices,
+                    p.topk_weights,
+                    p.n_exp,
+                    p.norm_topk_prob
+                ))?;
+            }
         } else {
             #[cfg(feature = "moe-oracle")]
             router_observer::record(
@@ -5829,6 +5853,7 @@ fn decode_route_gpu_stage(
         }
         // The grouped top-10 router stores its weights BF16-rounded itself.
         if p.recipe.bf16_round_trip()
+            && !router_bf16rt
             && !route.is_some_and(MoeRouteCapability::is_qt44_qt53_grouped)
         {
             // Only the selected slots are live; scratch may be prefill-sized.
@@ -6200,6 +6225,20 @@ fn decode_gate_up_stage(
         // the misread is silent — fluent text, wrong numbers. Match on the
         // gate_up dtype (not only the coupled flag) so a split pair still
         // selects the V2 gate decoder.
+        if p.recipe.bf16_round_trip() && gpu.arch_caps.is_gfx1201() {
+            // The BF16 recipe's gate/up storage boundaries ride the GEMV's
+            // store (bitwise the plain launch + the two round trips below).
+            hip!(gpu.gemv_mq4g256v2_moe_gate_up_k8_indexed_bf16rt(
+                p.expert_gate_up_ptrs,
+                p.topk_indices,
+                xr,
+                p.gate_batch,
+                p.up_batch,
+                2 * p.mi,
+                gate_up_k,
+            ))?;
+            return Ok(());
+        }
         hip!(gpu.gemv_mq4g256v2_moe_gate_up_k8_indexed(
             p.expert_gate_up_ptrs,
             p.topk_indices,

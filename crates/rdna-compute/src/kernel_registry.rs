@@ -3393,6 +3393,16 @@ pub fn entries(arch: &str, extra_flags: &str) -> Result<Vec<KernelEntry>, Regist
                     "moe_topk_renorm_k8_batched"
                 ]
             );
+            // Its BF16-recipe twin: the router phase rounds its own logit loads and weight stores.
+            add!(
+                "moe_route_scatter_k8_wave_bf16rt",
+                kernels::moe_route_scatter_k8_wave_bf16rt_src(),
+                [
+                    "moe_route_scatter_k8_wave_bf16rt",
+                    "moe_scatter_fused_k8",
+                    "moe_topk_renorm_k8_batched"
+                ]
+            );
             // Glue folds X8a / X8b: scatter + owner tile mask, and the 9..=64-row
             // router + scatter (+ mask), one launch each.
             add!(
@@ -5016,6 +5026,11 @@ pub fn entries(arch: &str, extra_flags: &str) -> Result<Vec<KernelEntry>, Regist
             ["gemv_mq4g256v2_moe_gate_up_k8_indexed"]
         );
         add!(
+            "gemv_mq4g256v2_moe_gate_up_k8_indexed_bf16rt",
+            kernels::GEMV_MQ4G256V2_MOE_GATE_UP_K8_INDEXED_BF16RT_SRC,
+            ["gemv_mq4g256v2_moe_gate_up_k8_indexed_bf16rt"]
+        );
+        add!(
             "gemv_mq4g256v2_moe_ninepath_d4",
             kernels::GEMV_MQ4G256V2_MOE_NINEPATH_D4_SRC,
             ["gemv_mq4g256v2_moe_ninepath_d4"]
@@ -5075,6 +5090,11 @@ pub fn entries(arch: &str, extra_flags: &str) -> Result<Vec<KernelEntry>, Regist
             "gemv_mq4g256v2_moe_gate_up_k8_indexed_k2048_nolds_gfx1201",
             kernels::GEMV_MQ4G256V2_MOE_GATE_UP_K8_INDEXED_K2048_NOLDS_GFX1201_SRC,
             ["gemv_mq4g256v2_moe_gate_up_k8_indexed_k2048_nolds_gfx1201"]
+        );
+        add!(
+            "gemv_mq4g256v2_moe_gate_up_k8_indexed_k2048_nolds_bf16rt_gfx1201",
+            kernels::GEMV_MQ4G256V2_MOE_GATE_UP_K8_INDEXED_K2048_NOLDS_BF16RT_GFX1201_SRC,
+            ["gemv_mq4g256v2_moe_gate_up_k8_indexed_k2048_nolds_bf16rt_gfx1201"]
         );
         // A3B decode norm fold: RMSNorm + FWHT rotate
         // inside the MQ4G256V2 projection GEMV that consumes it.
@@ -5241,6 +5261,19 @@ pub fn entries(arch: &str, extra_flags: &str) -> Result<Vec<KernelEntry>, Regist
             "moe_router_softmax_topk_k8_wave64",
             kernels::MOE_ROUTER_SOFTMAX_TOPK_K8_WAVE64_SRC,
             ["moe_router_softmax_topk_k8_wave64"]
+        );
+        add!(
+            "moe_router_softmax_topk_k8_wave64_bf16rt",
+            kernels::MOE_ROUTER_SOFTMAX_TOPK_K8_WAVE64_BF16RT_SRC,
+            ["moe_router_softmax_topk_k8_wave64_bf16rt"]
+        );
+        add!(
+            "moe_router_softmax_topk_k8_wave_bf16rt",
+            kernels::MOE_ROUTER_SOFTMAX_TOPK_K8_WAVE_BF16RT_SRC,
+            [
+                "moe_router_softmax_topk_k8_wave_bf16rt",
+                "moe_topk_renorm_k8_batched"
+            ]
         );
         add!(
             "qwen35_fa_prep_gfx1201",
@@ -12711,6 +12744,26 @@ mod tests {
                 "{module} must not be a P0 module"
             );
         }
+        // The Qwen4 35B BF16-recipe producer fusions: the wave64 / wave-per-row routers and the
+        // routed gate/up GEMV that round their own BF16 storage boundaries.
+        const BF16RT_PRODUCER_ADDED_MODULES: [&str; 4] = [
+            "moe_router_softmax_topk_k8_wave64_bf16rt",
+            "moe_router_softmax_topk_k8_wave_bf16rt",
+            "gemv_mq4g256v2_moe_gate_up_k8_indexed_bf16rt",
+            "gemv_mq4g256v2_moe_gate_up_k8_indexed_k2048_nolds_bf16rt_gfx1201",
+        ];
+        for module in BF16RT_PRODUCER_ADDED_MODULES {
+            assert!(
+                by_name.contains_key(module),
+                "missing bf16rt producer module {module}"
+            );
+            assert!(
+                !expected
+                    .lines()
+                    .any(|l| l.split('\t').next() == Some(module)),
+                "{module} must not be a P0 module"
+            );
+        }
         // The Qwen4 35B QSA prefill inside the selection budget: fp8 Q pack + output gate.
         const QSA_DENSE_FA_ADDED_MODULES: [&str; 1] = ["qsa_dense_fa_gfx1201"];
         for module in QSA_DENSE_FA_ADDED_MODULES {
@@ -13127,7 +13180,10 @@ mod tests {
             );
         }
         // The 35B-A3B verify window's E256/top-8 router + scatter in one launch (exact gfx1201).
-        const VERIFY_ROUTE_SCATTER_ADDED_MODULES: [&str; 1] = ["moe_route_scatter_k8_wave"];
+        const VERIFY_ROUTE_SCATTER_ADDED_MODULES: [&str; 2] = [
+            "moe_route_scatter_k8_wave",
+            "moe_route_scatter_k8_wave_bf16rt",
+        ];
         for module in VERIFY_ROUTE_SCATTER_ADDED_MODULES {
             assert!(
                 by_name.contains_key(module),
@@ -13490,6 +13546,7 @@ mod tests {
                 + MQ4RS_DECODE_ADDED_MODULES.len()
                 + NINEPATH_BF16RT_ADDED_MODULES.len()
                 + GATE_UP_NOLDS_ADDED_MODULES.len()
+                + BF16RT_PRODUCER_ADDED_MODULES.len()
                 + QSA_DENSE_FA_ADDED_MODULES.len()
                 + QSA_LONG_ADDED_MODULES.len()
                 + HD64_FLASH_TILE_ADDED_MODULES.len()

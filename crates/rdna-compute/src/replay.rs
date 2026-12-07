@@ -1095,9 +1095,11 @@ fn pointer_effects(kernel: &str) -> Option<Vec<PointerEffect>> {
     if matches!(
         kernel,
         "gemv_mq4g256v2_moe_gate_up_k8_indexed"
+            | "gemv_mq4g256v2_moe_gate_up_k8_indexed_bf16rt"
             | "gemv_mq6g256v2_moe_gate_up_k8_indexed"
             | "gemv_mq4g256v2_moe_gate_up_k8_indexed_k2048_nolds_gfx1100"
             | "gemv_mq4g256v2_moe_gate_up_k8_indexed_k2048_nolds_gfx1201"
+            | "gemv_mq4g256v2_moe_gate_up_k8_indexed_k2048_nolds_bf16rt_gfx1201"
             // Batched Path1 sisters: same pointer set/modes; K_TOP scalar
             // only changes the recorded kernarg length (64 B padded).
             | "gemv_mq4g256v2_moe_gate_up_k8_indexed_batched"
@@ -1328,7 +1330,7 @@ fn pointer_effects(kernel: &str) -> Option<Vec<PointerEffect>> {
     // Fused E256/top-8 router + grouped scatter (`moe_route_scatter_k8_wave`: logits, topk_idx,
     // topk_w, n_rows, norm_topk, the five scatter tables, m_total_max, block_m). topk_idx is
     // written by the router phase and re-read by the scatter phase of the same launch: a write.
-    if kernel == "moe_route_scatter_k8_wave" {
+    if kernel == "moe_route_scatter_k8_wave" || kernel == "moe_route_scatter_k8_wave_bf16rt" {
         return Some(vec![
             read(0),
             write(8),
@@ -1341,8 +1343,10 @@ fn pointer_effects(kernel: &str) -> Option<Vec<PointerEffect>> {
         ]);
     }
     if kernel == "moe_router_softmax_topk_k8_wave64"
+        || kernel == "moe_router_softmax_topk_k8_wave64_bf16rt"
         || kernel == "moe_router_softmax_topk_k8_wave64_exact"
         || kernel == "moe_router_softmax_topk_k8_wave"
+        || kernel == "moe_router_softmax_topk_k8_wave_bf16rt"
     {
         // wave: logits read, topk idx/weights write. 3 pointers + 2 i32 = 32 B.
         // Logits are not stored (the fused softmax stays in registers).
@@ -2128,9 +2132,11 @@ fn expected_kernarg_bytes(kernel: &str) -> Option<usize> {
     if matches!(
         kernel,
         "gemv_mq4g256v2_moe_gate_up_k8_indexed"
+            | "gemv_mq4g256v2_moe_gate_up_k8_indexed_bf16rt"
             | "gemv_mq6g256v2_moe_gate_up_k8_indexed"
             | "gemv_mq4g256v2_moe_gate_up_k8_indexed_k2048_nolds_gfx1100"
             | "gemv_mq4g256v2_moe_gate_up_k8_indexed_k2048_nolds_gfx1201"
+            | "gemv_mq4g256v2_moe_gate_up_k8_indexed_k2048_nolds_bf16rt_gfx1201"
             | "gemv_mq4g256v2_moe_ninepath_d4"
             | "gemv_mq4g256v2_moe_ninepath_rpb8_gfx1100"
             | "gemv_mq4g256v2_moe_ninepath_rpb8_slots_gfx1100"
@@ -2287,12 +2293,14 @@ fn expected_kernarg_bytes(kernel: &str) -> Option<usize> {
         return Some(112);
     }
     // 3 ptr + n_rows, norm_topk (32 B), 5 ptr (72 B), m_total_max, block_m: 80 B.
-    if kernel == "moe_route_scatter_k8_wave" {
+    if kernel == "moe_route_scatter_k8_wave" || kernel == "moe_route_scatter_k8_wave_bf16rt" {
         return Some(80);
     }
     if kernel == "moe_router_softmax_topk_k8_wave64"
+        || kernel == "moe_router_softmax_topk_k8_wave64_bf16rt"
         || kernel == "moe_router_softmax_topk_k8_wave64_exact"
         || kernel == "moe_router_softmax_topk_k8_wave"
+        || kernel == "moe_router_softmax_topk_k8_wave_bf16rt"
     {
         return Some(32);
     }
@@ -9472,6 +9480,8 @@ mod tests {
         "softmax_f32",
         "moe_topk_renorm_k8",
         "moe_router_softmax_topk_k8_wave64",
+        "moe_router_softmax_topk_k8_wave64_bf16rt",
+        "moe_router_softmax_topk_k8_wave_bf16rt",
         "moe_router_softmax_topk_k8_wave64_exact",
         "moe_router_softmax_topk_k8_wave64_exact_shared_silu_mq_rotate",
         "fused_silu_mul_mq_rotate",
@@ -11054,26 +11064,30 @@ mod tests {
         b.push_i32(0);
         b.push_i32(0);
         b.pad_to(16);
-        let kernel = "moe_route_scatter_k8_wave";
-        assert_eq!(expected_kernarg_bytes(kernel), Some(b.len()));
-        let modes: Vec<_> = pointer_effects(kernel)
-            .expect("fused route + scatter pointer contract")
-            .iter()
-            .map(|e| (e.offset, e.mode))
-            .collect();
-        assert_eq!(
-            modes,
-            [
-                (0, Read),
-                (8, Write),
-                (16, Write),
-                (32, Write),
-                (40, Write),
-                (48, Write),
-                (56, Write),
-                (64, Write),
-            ]
-        );
+        for kernel in [
+            "moe_route_scatter_k8_wave",
+            "moe_route_scatter_k8_wave_bf16rt",
+        ] {
+            assert_eq!(expected_kernarg_bytes(kernel), Some(b.len()));
+            let modes: Vec<_> = pointer_effects(kernel)
+                .expect("fused route + scatter pointer contract")
+                .iter()
+                .map(|e| (e.offset, e.mode))
+                .collect();
+            assert_eq!(
+                modes,
+                [
+                    (0, Read),
+                    (8, Write),
+                    (16, Write),
+                    (32, Write),
+                    (40, Write),
+                    (48, Write),
+                    (56, Write),
+                    (64, Write),
+                ]
+            );
+        }
     }
 
     // The grouped BF16-input down combine twins carry a typed contract: the A8 verify window
@@ -11124,6 +11138,7 @@ mod tests {
         // as the generic gate_up, only workgroup/LDS/barrier removal differs.
         for symbol in [
             "gemv_mq4g256v2_moe_gate_up_k8_indexed",
+            "gemv_mq4g256v2_moe_gate_up_k8_indexed_bf16rt",
             "gemv_mq6g256v2_moe_gate_up_k8_indexed",
             "gemv_mq4g256v2_moe_gate_up_k8_indexed_k2048_nolds_gfx1100",
             "gemv_mq4g256v2_moe_gate_up_k8_indexed_k2048_nolds_gfx1201",

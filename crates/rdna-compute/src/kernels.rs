@@ -3064,6 +3064,16 @@ pub const MOE_SOFTMAX_TOPK_K8_SRC: &str =
     include_str!("../../../kernels/src/moe_softmax_topk_k8.hip");
 pub const MOE_ROUTER_SOFTMAX_TOPK_K8_WAVE64_SRC: &str =
     include_str!("../../../kernels/src/moe_router_softmax_topk_k8_wave64.hip");
+/// BF16-recipe twin of [`MOE_ROUTER_SOFTMAX_TOPK_K8_WAVE64_SRC`]: the same source
+/// with `ROUTER_BF16RT` defined, which rounds each logit through BF16 as
+/// it is read and each stored top-k weight, exactly like the Qwen4 BF16 decode
+/// chain's `bf16_round_trip_f32` launches before and after the router. Export
+/// `moe_router_softmax_topk_k8_wave64_bf16rt`.
+pub const MOE_ROUTER_SOFTMAX_TOPK_K8_WAVE64_BF16RT_SRC: &str = concat!(
+    "#define ROUTER_BF16RT 1\n",
+    "#define moe_router_softmax_topk_k8_wave64 moe_router_softmax_topk_k8_wave64_bf16rt\n",
+    include_str!("../../../kernels/src/moe_router_softmax_topk_k8_wave64.hip")
+);
 pub const MOE_ROUTER_SOFTMAX_TOPK_K8_WAVE64_EXACT_SRC: &str =
     include_str!("../../../kernels/src/moe_router_softmax_topk_k8_wave64_exact.hip");
 pub const MOE_ROUTER_SOFTMAX_TOPK_K8_WAVE64_EXACT_SHARED_SILU_MQ_ROTATE_SRC: &str = concat!(
@@ -3087,6 +3097,17 @@ pub const MOE_TOPK_RENORM_K8_SRC: &str =
 /// Same per-block algorithm; one workgroup per token row.
 pub const MOE_TOPK_RENORM_K8_BATCHED_SRC: &str =
     include_str!("../../../kernels/src/moe_topk_renorm_k8_batched.hip");
+/// BF16-recipe twin of the wave-per-row symbol of [`MOE_TOPK_RENORM_K8_BATCHED_SRC`]
+/// (`moe_router_softmax_topk_k8_wave`): the same source with
+/// `ROUTER_WAVE_BF16RT` defined, which rounds each logit through BF16 as
+/// it is loaded and each stored top-k weight, exactly like the Qwen4 BF16 chain's
+/// `bf16_round_trip_f32` launches before and after the router. Export
+/// `moe_router_softmax_topk_k8_wave_bf16rt`.
+pub const MOE_ROUTER_SOFTMAX_TOPK_K8_WAVE_BF16RT_SRC: &str = concat!(
+    "#define ROUTER_WAVE_BF16RT 1\n",
+    "#define moe_router_softmax_topk_k8_wave moe_router_softmax_topk_k8_wave_bf16rt\n",
+    include_str!("../../../kernels/src/moe_topk_renorm_k8_batched.hip")
+);
 /// Batched top-10 companion used by the sealed Qwen4 prefill route.  It
 /// consumes already-softmaxed/sigmoid scores and applies renormalization once.
 pub const MOE_TOPK_RENORM_TOP10_BATCHED_SRC: &str =
@@ -3638,6 +3659,17 @@ pub const GEMV_MQ6G256V2_MOE_DOWN_K8_INDEXED_BATCHED_EXPANDED_SRC: &str = concat
 pub const GEMV_MQ4G256V2_MOE_GATE_UP_K8_INDEXED_SRC: &str =
     include_str!("../../../kernels/src/gemv_mq4g256v2_moe_gate_up_k8_indexed.hip");
 
+/// BF16-recipe twin of [`GEMV_MQ4G256V2_MOE_GATE_UP_K8_INDEXED_SRC`]: the same
+/// source with `MQ4V2_GATE_UP_BF16RT` defined, which rounds both stored
+/// accumulators through BF16 in the store, exactly like the Qwen4 BF16 decode
+/// chain's two `bf16_round_trip_f32` launches over `y_gate` / `y_up`. Export
+/// `gemv_mq4g256v2_moe_gate_up_k8_indexed_bf16rt`.
+pub const GEMV_MQ4G256V2_MOE_GATE_UP_K8_INDEXED_BF16RT_SRC: &str = concat!(
+    "#define HIPFIRE_MQ4V2_GATE_UP_KERNEL gemv_mq4g256v2_moe_gate_up_k8_indexed_bf16rt\n",
+    "#define MQ4V2_GATE_UP_BF16RT 1\n",
+    include_str!("../../../kernels/src/gemv_mq4g256v2_moe_gate_up_k8_indexed.hip")
+);
+
 /// Exact-shape gfx1100 MQ4G256V2 MoE gate_up specialization: drop LDS x
 /// staging and the dead-workgroup barrier while keeping one-wave/row
 /// arithmetic identical to [`GEMV_MQ4G256V2_MOE_GATE_UP_K8_INDEXED_SRC`].
@@ -3660,6 +3692,20 @@ pub const GEMV_MQ4G256V2_MOE_GATE_UP_K8_INDEXED_K2048_NOLDS_GFX1100_SRC: &str = 
 pub const GEMV_MQ4G256V2_MOE_GATE_UP_K8_INDEXED_K2048_NOLDS_GFX1201_SRC: &str = concat!(
     "#define HIPFIRE_MQ4V2_GATE_UP_KERNEL gemv_mq4g256v2_moe_gate_up_k8_indexed_k2048_nolds_gfx1201\n",
     "#define HIPFIRE_MQ4V2_GATE_UP_NOLDS 1\n",
+    include_str!("../../../kernels/src/gemv_mq4g256v2_moe_gate_up_k8_indexed.hip")
+);
+
+/// BF16-recipe twin of
+/// [`GEMV_MQ4G256V2_MOE_GATE_UP_K8_INDEXED_K2048_NOLDS_GFX1201_SRC`]: the same
+/// no-LDS arm with `MQ4V2_GATE_UP_BF16RT` defined, so both stored
+/// accumulators are rounded through BF16 in the store. Symbol
+/// `gemv_mq4g256v2_moe_gate_up_k8_indexed_k2048_nolds_bf16rt_gfx1201`; the host
+/// selects it on exact gfx1201 for M=1024, K=2048 where the plain launcher takes
+/// the no-LDS arm.
+pub const GEMV_MQ4G256V2_MOE_GATE_UP_K8_INDEXED_K2048_NOLDS_BF16RT_GFX1201_SRC: &str = concat!(
+    "#define HIPFIRE_MQ4V2_GATE_UP_KERNEL gemv_mq4g256v2_moe_gate_up_k8_indexed_k2048_nolds_bf16rt_gfx1201\n",
+    "#define HIPFIRE_MQ4V2_GATE_UP_NOLDS 1\n",
+    "#define MQ4V2_GATE_UP_BF16RT 1\n",
     include_str!("../../../kernels/src/gemv_mq4g256v2_moe_gate_up_k8_indexed.hip")
 );
 
@@ -4488,6 +4534,19 @@ pub fn moe_route_scatter_k8_wave_src() -> &'static str {
             "../../../kernels/src/moe_route_scatter_k8_wave.gfx1201.hip"
         ));
         src
+    });
+    &SRC
+}
+/// BF16-recipe twin of [`moe_route_scatter_k8_wave_src`]: the same assembled module with
+/// `ROUTER_WAVE_BF16RT` defined (the router body rounds each logit through BF16 as it loads it and
+/// each stored top-k weight, exactly like [`MOE_ROUTER_SOFTMAX_TOPK_K8_WAVE_BF16RT_SRC`]) and the
+/// fused entry exported as `moe_route_scatter_k8_wave_bf16rt`. The scatter phase is unchanged.
+pub fn moe_route_scatter_k8_wave_bf16rt_src() -> &'static str {
+    static SRC: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
+        format!(
+            "#define ROUTER_WAVE_BF16RT 1\n#define moe_route_scatter_k8_wave moe_route_scatter_k8_wave_bf16rt\n{}",
+            moe_route_scatter_k8_wave_src()
+        )
     });
     &SRC
 }
@@ -12213,6 +12272,13 @@ mod mqv2_moe {
             GEMV_MQ4G256V2_MOE_GATE_UP_K8_INDEXED_K2048_NOLDS_GFX1201_SRC
                 .replace("_nolds_gfx1201", "_nolds_gfx1100"),
             GEMV_MQ4G256V2_MOE_GATE_UP_K8_INDEXED_K2048_NOLDS_GFX1100_SRC
+        );
+        // The BF16-recipe no-LDS twin is the gfx1201 no-LDS body plus the BF16 store macro.
+        assert_eq!(
+            GEMV_MQ4G256V2_MOE_GATE_UP_K8_INDEXED_K2048_NOLDS_BF16RT_GFX1201_SRC
+                .replace("_nolds_bf16rt_gfx1201", "_nolds_gfx1201")
+                .replace("#define MQ4V2_GATE_UP_BF16RT 1\n", ""),
+            GEMV_MQ4G256V2_MOE_GATE_UP_K8_INDEXED_K2048_NOLDS_GFX1201_SRC
         );
         assert!(GEMV_MQ4G256V2_MOE_NINEPATH_D4_SRC.contains("void HIPFIRE_MQ4V2_NINEPATH_KERNEL("));
         assert!(GEMV_MQ4G256V2_MOE_NINEPATH_D4_SRC

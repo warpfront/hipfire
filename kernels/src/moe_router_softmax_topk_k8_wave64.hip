@@ -11,6 +11,25 @@
 #define ROUTER_PER_LANE 4
 #define ROUTER_K 8
 
+// With ROUTER_BF16RT defined (the `_bf16rt` export, see kernels.rs) the
+// kernel owns the two BF16 storage boundaries of the Qwen4 BF16-recipe router:
+// every logit is rounded through BF16 as it is read (the in-place
+// `bf16_round_trip_f32` over the logits row the unfused chain launches first)
+// and every stored top-k weight is rounded (the `bf16_round_trip_f32` over the
+// weights it launches after). Same RN-even, non-finite-unchanged expression as
+// kernels/src/bf16_round_trip.hip. Without the macro the translation unit is
+// unchanged.
+#ifdef ROUTER_BF16RT
+static __device__ __forceinline__ float router_bf16_rt(float v) {
+    if (!isfinite(v)) return v;
+    const unsigned int u = __float_as_uint(v);
+    return __uint_as_float((u + 0x7FFFu + ((u >> 16) & 1u)) & 0xFFFF0000u);
+}
+#define ROUTER_RT(v) router_bf16_rt(v)
+#else
+#define ROUTER_RT(v) (v)
+#endif
+
 __device__ __forceinline__ unsigned router_sortable_u32(float f) {
     unsigned u = __float_as_uint(f);
     return (u & 0x80000000u) ? ~u : (u ^ 0x80000000u);
@@ -59,7 +78,7 @@ __global__ void moe_router_softmax_topk_k8_wave64(
     #pragma unroll
     for (int i = 0; i < ROUTER_PER_LANE; ++i) {
         int e = lane + i * 64;
-        float v = e < n_exp ? logits[e] : -INFINITY;
+        float v = e < n_exp ? ROUTER_RT(logits[e]) : -INFINITY;
         ids[i] = e;
         prob[i] = v;
         row_max = fmaxf(row_max, v);
@@ -117,7 +136,7 @@ __global__ void moe_router_softmax_topk_k8_wave64(
             float w = norm_topk && sum > 0.0f ? picked[r] / sum : picked[r];
             if (idx < 0 || idx >= n_exp) { idx = 0; w = 0.0f; }
             topk_idx[r] = idx;
-            topk_w[r] = w;
+            topk_w[r] = ROUTER_RT(w);
         }
     }
 }

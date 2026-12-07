@@ -2601,14 +2601,41 @@ pub(super) fn produce_prefill_route<'a>(
             // row (prefill chunk offset + row in this batch).
             let router_layer = params.ep_layer_idx as usize;
             let row_base = gpu.router_row_base();
-            // The grouped top-10 router rounds each logit it reads itself.
-            if params.recipe.bf16_round_trip() && !grouped {
-                gpu.bf16_round_trip_f32(scores)
-                    .map_err(|e| DispatchError::Hip(e.to_string()))?;
-            }
             let keep_mask = params
                 .route_policy
                 .map_or(0, |policy| policy.expert_keep_mask);
+            // Exact gfx1201 under a BF16 recipe, the wave-per-row fused router
+            // (the few-row verify route below): the launch rounds each logit
+            // as it loads it and each top-k weight as it stores it
+            // (`moe_router_softmax_topk_k8_wave_bf16rt`), so the in-place
+            // passes around it are not launched.
+            let wave_bf16rt = params.recipe.bf16_round_trip()
+                && !grouped
+                && keep_mask == 0
+                && gpu.arch_caps.is_gfx1201()
+                && params.k_top != 10
+                && Gpu::moe_router_fused_prefill_admitted(
+                    moe_router_fused_prefill_on(&gpu.arch)
+                        || (params.batch_size <= 8
+                            && gpu.arch_caps.is_wave32()
+                            && gpu.slots_decode_scope),
+                    params.k_top,
+                    params.n_exp,
+                    gpu.arch_caps.is_wave32(),
+                )
+                && Gpu::moe_router_topk_multirow_admitted(
+                    moe_router_topk_multirow_on(&gpu.arch)
+                        || (params.batch_size <= 8 && gpu.slots_decode_scope),
+                    params.k_top,
+                    params.n_exp,
+                    params.batch_size,
+                    gpu.arch_caps.is_wave32(),
+                );
+            // The grouped top-10 router rounds each logit it reads itself.
+            if params.recipe.bf16_round_trip() && !grouped && !wave_bf16rt {
+                gpu.bf16_round_trip_f32(scores)
+                    .map_err(|e| DispatchError::Hip(e.to_string()))?;
+            }
             if keep_mask != 0 {
                 // The masked kernel reads unrounded logits whenever the in-place
                 // round above was skipped (a grouped route), so the observer
@@ -2795,12 +2822,13 @@ pub(super) fn produce_prefill_route<'a>(
                     params.n_exp,
                     gpu.arch_caps.is_wave32(),
                 ) {
-                    // Not grouped: the logits were rounded in place above.
+                    // Not grouped: the logits were rounded in place above
+                    // (or the fused BF16 router rounds them as it loads them).
                     #[cfg(feature = "moe-oracle")]
                     super::router_observer::record(
                         "prefill-fused-softmax-topk-k8",
                         super::router_observer::RouterScoresAfterRoute::Logits,
-                        false,
+                        wave_bf16rt,
                     );
                     // Wave-per-row launch (unset on at exact gfx1201 by qualification), nested
                     // under the fused route's own flag and admission: top-8, 256 experts,
@@ -2817,22 +2845,30 @@ pub(super) fn produce_prefill_route<'a>(
                         // E256/top-8 router + scatter in one launch when the route stage
                         // offered it and the launcher admits the call; else the router alone.
                         let fused = match fuse_scatter.as_ref() {
-                            Some(fuse) => gpu.moe_route_scatter_k8_wave(
-                                scores,
-                                topk_indices,
-                                params.topk_weights,
-                                params.batch_size,
-                                normalize,
-                                params.expert_token_counts,
-                                params.expert_offsets,
-                                params.sorted_slot_index,
-                                params.expert_tile_ids,
-                                params.inverse_perm,
-                                params.n_exp,
-                                params.k_top,
-                                fuse.grouped_rows,
-                                crate::families::moe::MOE_GROUPED_BLOCK_M,
-                            ),
+                            Some(fuse) => {
+                                let launch = if wave_bf16rt {
+                                    Gpu::moe_route_scatter_k8_wave_bf16rt
+                                } else {
+                                    Gpu::moe_route_scatter_k8_wave
+                                };
+                                launch(
+                                    gpu,
+                                    scores,
+                                    topk_indices,
+                                    params.topk_weights,
+                                    params.batch_size,
+                                    normalize,
+                                    params.expert_token_counts,
+                                    params.expert_offsets,
+                                    params.sorted_slot_index,
+                                    params.expert_tile_ids,
+                                    params.inverse_perm,
+                                    params.n_exp,
+                                    params.k_top,
+                                    fuse.grouped_rows,
+                                    crate::families::moe::MOE_GROUPED_BLOCK_M,
+                                )
+                            }
                             None => Ok(false),
                         };
                         match fused {
@@ -2842,6 +2878,15 @@ pub(super) fn produce_prefill_route<'a>(
                                 }
                                 Ok(())
                             }
+                            Ok(false) if wave_bf16rt => gpu
+                                .moe_router_softmax_topk_k8_multirow_prefill_bf16rt(
+                                    scores,
+                                    topk_indices,
+                                    params.topk_weights,
+                                    params.n_exp,
+                                    normalize,
+                                    params.batch_size,
+                                ),
                             Ok(false) => gpu.moe_router_softmax_topk_k8_multirow_prefill(
                                 scores,
                                 topk_indices,
@@ -2883,8 +2928,9 @@ pub(super) fn produce_prefill_route<'a>(
                 };
                 result.map_err(|e| DispatchError::Hip(e.to_string()))?;
             }
-            // The grouped router already stores its weights BF16-rounded.
-            if params.recipe.bf16_round_trip() && !grouped {
+            // The grouped router already stores its weights BF16-rounded, as
+            // does the fused BF16 wave router.
+            if params.recipe.bf16_round_trip() && !grouped && !wave_bf16rt {
                 gpu.bf16_round_trip_f32(params.topk_weights)
                     .map_err(|e| DispatchError::Hip(e.to_string()))?;
             }
@@ -9928,6 +9974,7 @@ mod tests {
             router_shared_fuse: false,
             exact_wave64_router: false,
             wave64_router: false,
+            router_bf16rt: false,
             down_last_combine: false,
             route,
             ninepath_d4: false,

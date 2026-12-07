@@ -373,6 +373,8 @@ struct TapeCensus {
     untyped_kernels: Vec<String>,
     replays: u64,
     plan_ready: bool,
+    /// Kernel symbol of every recorded launch, in recorded order.
+    kernels: Vec<String>,
 }
 
 struct ArmRun {
@@ -408,6 +410,11 @@ fn tape_census(identity: String, controller: &ReplayController) -> TapeCensus {
             .collect(),
         replays: controller.replay_observation().count,
         plan_ready: controller.prepared_pm4_plan_ready() || controller.prepared_aql_plan_ready(),
+        kernels: controller
+            .recorded_launches()
+            .iter()
+            .map(|l| l.kernel.clone())
+            .collect(),
     }
 }
 
@@ -616,6 +623,25 @@ fn retained_ar_with_capture_is_byte_identical_across_both_ring_halves() {
             tape.untyped,
             tape.replays,
             tape.plan_ready
+        );
+        // Per-kernel launch counts of the recorded window (the fusion census: which entries the
+        // retained body actually launches).
+        let mut names: Vec<(&str, usize)> = Vec::new();
+        for name in tape.kernels.iter().map(String::as_str) {
+            match names.iter_mut().find(|(n, _)| *n == name) {
+                Some((_, count)) => *count += 1,
+                None => names.push((name, 1)),
+            }
+        }
+        names.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(b.0)));
+        eprintln!(
+            "t0_oracle: tape-kernels {} {}",
+            tape.identity,
+            names
+                .iter()
+                .map(|(n, c)| format!("{n}={c}"))
+                .collect::<Vec<_>>()
+                .join(" ")
         );
     }
     let tapes: Vec<&TapeCensus> = candidate

@@ -3057,14 +3057,111 @@ impl Gpu {
         grouped_rows: usize,
         block_m: usize,
     ) -> HipResult<bool> {
+        self.moe_route_scatter_k8_wave_impl(
+            false,
+            logits,
+            topk_idx,
+            topk_w,
+            rows,
+            norm_topk,
+            expert_token_counts,
+            expert_offsets,
+            sorted_slot_index,
+            expert_tile_ids,
+            inverse_perm,
+            n_experts,
+            k_top,
+            grouped_rows,
+            block_m,
+        )
+    }
+
+    /// [`Gpu::moe_route_scatter_k8_wave`] of the Qwen4 BF16 recipe
+    /// (`moe_route_scatter_k8_wave_bf16rt`): the router phase rounds each logit through BF16 as it
+    /// loads it and each stored top-k weight, so the launch is bitwise `bf16_round_trip_f32` over the
+    /// logits rows, the plain fused launch, then `bf16_round_trip_f32` over the `rows * 8` weights.
+    /// `logits` is left unrounded; the scatter tables are the plain launch's. Same admission, grid and
+    /// kernarg ABI as the plain entry.
+    #[allow(clippy::too_many_arguments)]
+    pub fn moe_route_scatter_k8_wave_bf16rt(
+        &mut self,
+        logits: &GpuTensor,
+        topk_idx: &GpuTensor,
+        topk_w: &GpuTensor,
+        rows: usize,
+        norm_topk: bool,
+        expert_token_counts: &GpuTensor,
+        expert_offsets: &GpuTensor,
+        sorted_slot_index: &GpuTensor,
+        expert_tile_ids: &GpuTensor,
+        inverse_perm: &GpuTensor,
+        n_experts: usize,
+        k_top: usize,
+        grouped_rows: usize,
+        block_m: usize,
+    ) -> HipResult<bool> {
+        self.moe_route_scatter_k8_wave_impl(
+            true,
+            logits,
+            topk_idx,
+            topk_w,
+            rows,
+            norm_topk,
+            expert_token_counts,
+            expert_offsets,
+            sorted_slot_index,
+            expert_tile_ids,
+            inverse_perm,
+            n_experts,
+            k_top,
+            grouped_rows,
+            block_m,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn moe_route_scatter_k8_wave_impl(
+        &mut self,
+        bf16rt: bool,
+        logits: &GpuTensor,
+        topk_idx: &GpuTensor,
+        topk_w: &GpuTensor,
+        rows: usize,
+        norm_topk: bool,
+        expert_token_counts: &GpuTensor,
+        expert_offsets: &GpuTensor,
+        sorted_slot_index: &GpuTensor,
+        expert_tile_ids: &GpuTensor,
+        inverse_perm: &GpuTensor,
+        n_experts: usize,
+        k_top: usize,
+        grouped_rows: usize,
+        block_m: usize,
+    ) -> HipResult<bool> {
         if !self.moe_route_scatter_k8_admitted(rows, n_experts, k_top)
             || !(logits.buf.as_ptr() as usize).is_multiple_of(16)
         {
             return Ok(false);
         }
         self.bind_thread()?;
-        let func = "moe_route_scatter_k8_wave";
-        self.ensure_kernel(func, kernels::moe_route_scatter_k8_wave_src(), func)?;
+        let func = if bf16rt {
+            "moe_route_scatter_k8_wave_bf16rt"
+        } else {
+            "moe_route_scatter_k8_wave"
+        };
+        if bf16rt {
+            self.ensure_kernel(
+                "moe_route_scatter_k8_wave_bf16rt",
+                kernels::moe_route_scatter_k8_wave_bf16rt_src(),
+                "moe_route_scatter_k8_wave_bf16rt",
+            )?;
+        } else {
+            self.ensure_kernel(
+                "moe_route_scatter_k8_wave",
+                kernels::moe_route_scatter_k8_wave_src(),
+                "moe_route_scatter_k8_wave",
+            )?;
+        }
         let lp = logits.buf.as_ptr();
         let ip = topk_idx.buf.as_ptr();
         let wp = topk_w.buf.as_ptr();
