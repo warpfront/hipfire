@@ -25630,7 +25630,7 @@ mod moe_35b_forward_tests {
     /// Per-layer A4 selection precedence: an explicit `developer.moe_sym_iu4` is the layer-wide
     /// verdict (`true` every layer, `false` none, whatever the set says); only an unset key lets
     /// the layer set choose. The chosen verdict then picks the numerics layer by layer: a layer in
-    /// the set binds A4, the others A8, and the profile's gfx1201 default set is layers 0-24 and 35-39.
+    /// the set binds A4, the others A8, and the profile's gfx1201 default set is layers 18-39.
     #[test]
     fn the_a4_selection_is_per_layer_and_an_explicit_global_key_outranks_the_set() {
         use rdna_compute::LayerSet;
@@ -25685,10 +25685,10 @@ mod moe_35b_forward_tests {
         );
         let default = profile.moe_iu4_layers(&caps("gfx1201"));
         for layer in 0..40usize {
-            let member = layer <= 24 || layer >= 35;
+            let member = layer >= 18;
             assert_eq!(generic_layer_a4(None, default, layer), member, "{layer}");
         }
-        assert_eq!(default.len(), 30);
+        assert_eq!(default.len(), 22);
         for arch in ["gfx1100", "gfx1151"] {
             assert!(profile.moe_iu4_layers(&caps(arch)).is_empty(), "{arch}");
         }
