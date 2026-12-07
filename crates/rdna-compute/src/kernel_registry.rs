@@ -3132,6 +3132,19 @@ pub fn entries(arch: &str, extra_flags: &str) -> Result<Vec<KernelEntry>, Regist
             kernels::MOE_COMBINE_ORDER_OWNED_SRC,
             ["moe_combine_order_top10_owned"]
         );
+        // A3B live-k (top-8) BF16-row grouped combine: the eight-slot twin of
+        // the legacy top-10 module at identical arithmetic, its own module and
+        // source so the legacy source keeps its recorded identity.
+        add!(
+            "moe_down_combine_grouped_k8_bf16in",
+            kernels::MOE_DOWN_COMBINE_GROUPED_K8_BF16IN_SRC,
+            [
+                "moe_combine_order_k8",
+                "moe_combine_order_k8_owned",
+                "moe_down_combine_grouped_k8_bf16in",
+                "moe_down_combine_grouped_k8_bf16in_zinit",
+            ]
+        );
         // `HIPFIRE_QWEN4_MOE_COMBINE_INLINE_ORDER` (opt-in): the order computed inside the
         // owner-masked BF16-row combine, its own module for the same reason.
         add!(

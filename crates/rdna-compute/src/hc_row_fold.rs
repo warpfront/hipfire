@@ -217,6 +217,142 @@ impl Gpu {
         )
     }
 
+    /// `moe_combine_order_k8` alone: the per-token rank order (`order`, at
+    /// least `tokens * 8 * 8` bytes) the A3B live-k BF16-row combine consumes.
+    /// The eight-slot twin of [`Gpu::moe_combine_order_top10`] at identical
+    /// arithmetic; the ten-slot symbols are untouched.
+    #[allow(clippy::too_many_arguments)]
+    pub fn moe_combine_order_k8(
+        &mut self,
+        inverse_perm: &GpuTensor,
+        topk_indices: &GpuTensor,
+        topk_weights: &GpuTensor,
+        order: &GpuTensor,
+        grouped_rows: usize,
+        tokens: usize,
+        n_experts: usize,
+    ) -> HipResult<()> {
+        self.moe_combine_order_k8_owned(
+            inverse_perm,
+            topk_indices,
+            topk_weights,
+            order,
+            grouped_rows,
+            tokens,
+            n_experts,
+            None,
+        )
+    }
+
+    /// [`Gpu::moe_combine_order_k8`], with `owners` (the EP partial tile mask):
+    /// the eight-slot twin of [`Gpu::moe_combine_order_top10_owned`].
+    #[allow(clippy::too_many_arguments)]
+    pub fn moe_combine_order_k8_owned(
+        &mut self,
+        inverse_perm: &GpuTensor,
+        topk_indices: &GpuTensor,
+        topk_weights: &GpuTensor,
+        order: &GpuTensor,
+        grouped_rows: usize,
+        tokens: usize,
+        n_experts: usize,
+        owners: Option<CombineOwners<'_>>,
+    ) -> HipResult<()> {
+        self.bind_thread()?;
+        if order.buf.size() < tokens * 8 * 8 {
+            return Err(HipError::new(
+                0,
+                "moe_combine_order_k8: order scratch too small",
+            ));
+        }
+        let ip = inverse_perm.buf.as_ptr();
+        let tp = topk_indices.buf.as_ptr();
+        let wp = topk_weights.buf.as_ptr();
+        let op = order.buf.as_ptr();
+        let gr = grouped_rows as i32;
+        let tv = tokens as i32;
+        let nx = n_experts as i32;
+        let grid = [(tokens as u32).div_ceil(64), 1, 1];
+        let Some(owners) = owners else {
+            self.ensure_kernel(
+                "moe_down_combine_grouped_k8_bf16in",
+                kernels::MOE_DOWN_COMBINE_GROUPED_K8_BF16IN_SRC,
+                "moe_combine_order_k8",
+            )?;
+            let mut params = [
+                &ip as *const _ as *mut c_void,
+                &tp as *const _ as *mut c_void,
+                &wp as *const _ as *mut c_void,
+                &op as *const _ as *mut c_void,
+                &gr as *const _ as *mut c_void,
+                &tv as *const _ as *mut c_void,
+                &nx as *const _ as *mut c_void,
+            ];
+            return self.launch_maybe_blob(
+                "moe_combine_order_k8",
+                grid,
+                [64, 1, 1],
+                0,
+                &mut params,
+                || {
+                    let mut b = KernargBlob::new();
+                    b.push_ptr(ip);
+                    b.push_ptr(tp);
+                    b.push_ptr(wp);
+                    b.push_ptr(op);
+                    b.push_i32(gr);
+                    b.push_i32(tv);
+                    b.push_i32(nx);
+                    b
+                },
+            );
+        };
+        if owners.table.buf.size() < n_experts * 4 || owners.rank > i32::MAX as usize {
+            return Err(HipError::new(
+                0,
+                "moe_combine_order_k8_owned: owner table holds fewer than n_experts i32 or rank exceeds i32",
+            ));
+        }
+        self.ensure_kernel(
+            "moe_down_combine_grouped_k8_bf16in",
+            kernels::MOE_DOWN_COMBINE_GROUPED_K8_BF16IN_SRC,
+            "moe_combine_order_k8_owned",
+        )?;
+        let owner = owners.table.buf.as_ptr();
+        let rank = owners.rank as i32;
+        let mut params = [
+            &ip as *const _ as *mut c_void,
+            &tp as *const _ as *mut c_void,
+            &wp as *const _ as *mut c_void,
+            &op as *const _ as *mut c_void,
+            &gr as *const _ as *mut c_void,
+            &tv as *const _ as *mut c_void,
+            &nx as *const _ as *mut c_void,
+            &owner as *const _ as *mut c_void,
+            &rank as *const _ as *mut c_void,
+        ];
+        self.launch_maybe_blob(
+            "moe_combine_order_k8_owned",
+            grid,
+            [64, 1, 1],
+            0,
+            &mut params,
+            || {
+                let mut b = KernargBlob::new();
+                b.push_ptr(ip);
+                b.push_ptr(tp);
+                b.push_ptr(wp);
+                b.push_ptr(op);
+                b.push_i32(gr);
+                b.push_i32(tv);
+                b.push_i32(nx);
+                b.push_ptr(owner);
+                b.push_i32(rank);
+                b
+            },
+        )
+    }
+
     /// Whether [`Gpu::hc_row_fold_norm_gate`] takes `hidden` columns: exact
     /// gfx1151, four branches of `hidden == 2560` (the width the byte-identity
     /// harness covers; the LDS partition is sized for it).

@@ -3157,6 +3157,25 @@ fn ffn_clear_absorb_a8(gpu: &Gpu, p: &MoePrefillParams<'_>, use_path2: bool) -> 
         && p.recipe.shared_after_combine()
 }
 
+/// Which BF16-row grouped combine the call launches: the fixed ten-slot
+/// kernel (Flash-Next live top-10) or its eight-slot twin at identical
+/// arithmetic (A3B live top-8). Any other live top-k has no qualified kernel:
+/// refuse, never run a ten-slot launch over eight-slot tables.
+pub(crate) enum Bf16InCombine {
+    Top10,
+    K8,
+}
+
+pub(crate) fn bf16in_combine_variant(k_top: usize) -> Result<Bf16InCombine, DispatchError> {
+    match k_top {
+        10 => Ok(Bf16InCombine::Top10),
+        8 => Ok(Bf16InCombine::K8),
+        k => Err(DispatchError::Hip(format!(
+            "qt44 combine: the BF16-row grouped combine has no qualified kernel for live top-{k} (10 or 8 only)"
+        ))),
+    }
+}
+
 /// `initial_zero`: the combine writes the target from +0.0 rather than
 /// accumulating into zeros the caller filled (requires
 /// [`combine_initial_zero_applies`]).
@@ -3236,8 +3255,10 @@ fn combine_stage(
         };
         // `HIPFIRE_QWEN4_MOE_COMBINE_INLINE_ORDER`: the wide-verify chain's owner-masked order
         // and combine as one launch (no order scratch, bytes identical to the pair); on by
-        // default for exact gfx1201, `=0` keeps the pair.
-        let inline_order = if ep_a8_wide(gpu, p, use_path2)
+        // default for exact gfx1201, `=0` keeps the pair. The `_ordered` twin
+        // is ten-slot only, so live top-8 always runs the pair.
+        let inline_order = if p.k_top == 10
+            && ep_a8_wide(gpu, p, use_path2)
             && gpu.flags.qwen4_moe_combine_inline_order_enabled()
         {
             owners
@@ -3258,21 +3279,41 @@ fn combine_stage(
                 p.n_exp,
                 owners,
             ))?;
-        } else {
-            hip(gpu.moe_down_combine_grouped_top10_bf16in_owned(
-                p.y_down_grouped,
-                p.inverse_perm,
-                p.topk_indices,
-                p.topk_weights,
-                target,
-                p.down_expanded,
-                p.down_m,
-                grouped_rows,
-                p.batch_size,
-                initial_zero,
-                p.n_exp,
-                owners,
-            ))?;
+            return Ok(());
+        }
+        match bf16in_combine_variant(p.k_top)? {
+            Bf16InCombine::Top10 => {
+                hip(gpu.moe_down_combine_grouped_top10_bf16in_owned(
+                    p.y_down_grouped,
+                    p.inverse_perm,
+                    p.topk_indices,
+                    p.topk_weights,
+                    target,
+                    p.down_expanded,
+                    p.down_m,
+                    grouped_rows,
+                    p.batch_size,
+                    initial_zero,
+                    p.n_exp,
+                    owners,
+                ))?;
+            }
+            Bf16InCombine::K8 => {
+                hip(gpu.moe_down_combine_grouped_k8_bf16in_owned(
+                    p.y_down_grouped,
+                    p.inverse_perm,
+                    p.topk_indices,
+                    p.topk_weights,
+                    target,
+                    p.down_expanded,
+                    p.down_m,
+                    grouped_rows,
+                    p.batch_size,
+                    initial_zero,
+                    p.n_exp,
+                    owners,
+                ))?;
+            }
         }
     } else if use_path2 {
         super::combine_leaf(super::CombineArm::GroupedF32, partition)?;
@@ -4846,6 +4887,25 @@ mod scratch_tests {
     const K_TOP: usize = 10;
     const N_EXP: usize = 512;
     const WORD: usize = 4;
+
+    /// The live-k BF16-row combine selection: Flash-Next top-10 keeps the
+    /// ten-slot kernel, A3B top-8 takes the eight-slot twin, and any other
+    /// live top-k refuses instead of running a ten-slot launch over
+    /// eight-slot tables.
+    #[test]
+    fn live_top_k_selects_the_matching_bf16in_combine() {
+        assert!(matches!(
+            bf16in_combine_variant(10),
+            Ok(Bf16InCombine::Top10)
+        ));
+        assert!(matches!(bf16in_combine_variant(8), Ok(Bf16InCombine::K8)));
+        for k in [0, 1, 7, 9, 11, 64] {
+            assert!(
+                bf16in_combine_variant(k).is_err(),
+                "live top-{k} must refuse: no qualified BF16-row grouped combine"
+            );
+        }
+    }
 
     #[test]
     fn wide_grouped_down_only_changes_the_rows_above_eight() {

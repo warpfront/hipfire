@@ -2615,6 +2615,160 @@ impl Gpu {
         )
     }
 
+    /// Byte extents of the live-k grouped-combine route slots: the rank-order
+    /// scratch holds 8 bytes per slot, the flat slot tables 4 bytes per slot.
+    /// The ten-slot launchers take `top_k = 10` (exactly the incumbent
+    /// `tokens * 10 * 8` / `[tokens, 10, 4]` extents); the A3B launchers take
+    /// `top_k = 8`. `None` on overflow: the caller refuses, never launches.
+    pub const fn grouped_combine_order_bytes(tokens: usize, top_k: usize) -> Option<usize> {
+        match tokens.checked_mul(top_k) {
+            Some(slots) => slots.checked_mul(8),
+            None => None,
+        }
+    }
+
+    /// Byte extent of one flat `[tokens, top_k]` i32 route-slot table
+    /// (`inverse_perm`, `topk_indices`) at live `top_k`. See
+    /// [`Self::grouped_combine_order_bytes`].
+    pub const fn grouped_combine_slot_i32_bytes(tokens: usize, top_k: usize) -> Option<usize> {
+        match tokens.checked_mul(top_k) {
+            Some(slots) => slots.checked_mul(4),
+            None => None,
+        }
+    }
+
+    /// [`Gpu::moe_down_combine_grouped_top10_bf16in`] at A3B live top-8: the
+    /// same BF16-row rank-order + combine law over `tokens * 8` route slots.
+    /// Any other live top-k has no qualified kernel: the dispatch match
+    /// refuses before this launcher, never run silently.
+    #[allow(clippy::too_many_arguments)]
+    pub fn moe_down_combine_grouped_k8_bf16in(
+        &mut self,
+        grouped_down: &GpuTensor,
+        inverse_perm: &GpuTensor,
+        topk_indices: &GpuTensor,
+        topk_weights: &GpuTensor,
+        residual: &GpuTensor,
+        order: &GpuTensor,
+        hidden: usize,
+        grouped_rows: usize,
+        tokens: usize,
+        initial_zero: bool,
+        n_experts: usize,
+    ) -> HipResult<()> {
+        self.moe_down_combine_grouped_k8_bf16in_owned(
+            grouped_down,
+            inverse_perm,
+            topk_indices,
+            topk_weights,
+            residual,
+            order,
+            hidden,
+            grouped_rows,
+            tokens,
+            initial_zero,
+            n_experts,
+            None,
+        )
+    }
+
+    /// [`Gpu::moe_down_combine_grouped_k8_bf16in`] whose rank order is
+    /// owner-masked ([`Gpu::moe_combine_order_k8_owned`]) when `owners` is
+    /// given: the eight-slot twin of
+    /// [`Gpu::moe_down_combine_grouped_top10_bf16in_owned`].
+    #[allow(clippy::too_many_arguments)]
+    pub fn moe_down_combine_grouped_k8_bf16in_owned(
+        &mut self,
+        grouped_down: &GpuTensor,
+        inverse_perm: &GpuTensor,
+        topk_indices: &GpuTensor,
+        topk_weights: &GpuTensor,
+        residual: &GpuTensor,
+        order: &GpuTensor,
+        hidden: usize,
+        grouped_rows: usize,
+        tokens: usize,
+        initial_zero: bool,
+        n_experts: usize,
+        owners: Option<crate::hc_row_fold::CombineOwners<'_>>,
+    ) -> HipResult<()> {
+        self.bind_thread()?;
+        if hidden % 8 != 0
+            || order.buf.size() < Self::grouped_combine_order_bytes(tokens, 8).unwrap_or(usize::MAX)
+        {
+            return Err(hip_bridge::HipError::new(
+                0,
+                "moe_down_combine_grouped_k8_bf16in: hidden % 8 != 0 or order scratch too small",
+            ));
+        }
+        require_span(
+            grouped_down,
+            &[grouped_rows, hidden, 2],
+            "moe_down_combine_grouped_k8_bf16in grouped rows",
+        )?;
+        require_span(
+            inverse_perm,
+            &[tokens, 8, 4],
+            "moe_down_combine_grouped_k8_bf16in inverse permutation",
+        )?;
+        require_span(
+            residual,
+            &[tokens, hidden, 4],
+            "moe_down_combine_grouped_k8_bf16in target",
+        )?;
+        const MODULE: &str = "moe_down_combine_grouped_k8_bf16in";
+        // H8a (`HIPFIRE_QWEN4_MOE_COMBINE_ZINIT`): `residual` is written, not
+        // accumulated into; the caller then owes no preceding zero fill.
+        let combine: &'static str = if initial_zero {
+            "moe_down_combine_grouped_k8_bf16in_zinit"
+        } else {
+            "moe_down_combine_grouped_k8_bf16in"
+        };
+        self.ensure_kernel(
+            MODULE,
+            kernels::MOE_DOWN_COMBINE_GROUPED_K8_BF16IN_SRC,
+            combine,
+        )?;
+        self.moe_combine_order_k8_owned(
+            inverse_perm,
+            topk_indices,
+            topk_weights,
+            order,
+            grouped_rows,
+            tokens,
+            n_experts,
+            owners,
+        )?;
+        let gp = grouped_down.buf.as_ptr();
+        let rp = residual.buf.as_ptr();
+        let op = order.buf.as_ptr();
+        let hv = hidden as i32;
+        let tv = tokens as i32;
+        let mut params = [
+            &gp as *const _ as *mut c_void,
+            &op as *const _ as *mut c_void,
+            &rp as *const _ as *mut c_void,
+            &hv as *const _ as *mut c_void,
+            &tv as *const _ as *mut c_void,
+        ];
+        self.launch_maybe_blob(
+            combine,
+            [(hidden as u32 / 8).div_ceil(64), tokens as u32, 1],
+            [64, 1, 1],
+            0,
+            &mut params,
+            || {
+                let mut b = hip_bridge::KernargBlob::new();
+                b.push_ptr(gp);
+                b.push_ptr(op);
+                b.push_ptr(rp);
+                b.push_i32(hv);
+                b.push_i32(tv);
+                b
+            },
+        )
+    }
+
     /// [`Gpu::moe_down_combine_grouped_top10_bf16in_owned`] as ONE launch
     /// (`HIPFIRE_QWEN4_MOE_COMBINE_INLINE_ORDER`): the owner-masked rank order is resolved
     /// inside the combine (`moe_down_combine_grouped_top10_bf16in_ordered[_zinit]`), so no
@@ -6346,6 +6500,169 @@ mod tests {
                 differing, 0,
                 "zero-init combine differs in {differing} cells, tokens={tokens}"
             );
+        }
+    }
+
+    /// The live-k slot extents: the rank-order scratch holds 8 bytes per slot
+    /// and each flat slot table 4 bytes per slot. The ten-slot path computes
+    /// exactly the incumbent extents (`tokens * 10 * 8`, `[tokens, 10, 4]`);
+    /// the A3B path takes the same formulas at top-8.
+    #[test]
+    fn grouped_combine_slot_extents_are_live_k() {
+        for tokens in [0usize, 1, 37, 530, 1536] {
+            assert_eq!(
+                Gpu::grouped_combine_order_bytes(tokens, 10),
+                Some(tokens * 10 * 8),
+            );
+            assert_eq!(
+                Gpu::grouped_combine_slot_i32_bytes(tokens, 10),
+                Some(tokens * 10 * 4),
+            );
+            assert_eq!(
+                Gpu::grouped_combine_order_bytes(tokens, 8),
+                Some(tokens * 8 * 8),
+            );
+            assert_eq!(
+                Gpu::grouped_combine_slot_i32_bytes(tokens, 8),
+                Some(tokens * 8 * 4),
+            );
+        }
+        assert_eq!(Gpu::grouped_combine_order_bytes(usize::MAX, 10), None);
+        assert_eq!(Gpu::grouped_combine_slot_i32_bytes(usize::MAX, 8), None);
+    }
+
+    /// The eight-slot BF16-row combine is the ten-slot law at eight slots:
+    /// over the same live ranks (the ten-slot buffers padded with two dead
+    /// ranks per token) both launchers store byte-identical targets, for the
+    /// accumulate and the zero-init arm.
+    #[test]
+    fn combine_k8_bf16in_is_bytewise_the_padded_top10() {
+        let Ok(mut gpu) = crate::gpu_test::init() else {
+            eprintln!("skip: no GPU");
+            return;
+        };
+        const HIDDEN: usize = 512;
+        const N_EXP: usize = 256;
+        for tokens in [1usize, 5, 37] {
+            let grouped_rows = tokens * 8 + 16;
+            let wave = |seed: usize, n: usize| -> Vec<f32> {
+                (0..n)
+                    .map(|i| {
+                        let h = i.wrapping_mul(2_654_435_761).wrapping_add(seed * 131) % 8191;
+                        (h as f32 - 4095.0) / 1365.0
+                    })
+                    .collect()
+            };
+            let grouped: Vec<u8> = wave(1, grouped_rows * HIDDEN)
+                .iter()
+                .flat_map(|v| ((v.to_bits() >> 16) as u16).to_le_bytes())
+                .collect();
+            // Eight live slots per token, with -1 dead ranks mixed in.
+            let experts8: Vec<i32> = (0..tokens * 8)
+                .map(|i| {
+                    if i % 11 == 4 {
+                        -1
+                    } else {
+                        ((i * 37) % N_EXP) as i32
+                    }
+                })
+                .collect();
+            let inverse8: Vec<i32> = (0..tokens * 8)
+                .map(|i| {
+                    if i % 13 == 5 {
+                        -1
+                    } else {
+                        ((i * 7919) % grouped_rows) as i32
+                    }
+                })
+                .collect();
+            let weights8: Vec<f32> = wave(2, tokens * 8).iter().map(|v| v.abs() / 3.0).collect();
+            // Ten-slot padding: the same eight ranks plus two dead ranks
+            // (unrouted id, unmapped row, zero weight: a +0 term either way).
+            let mut experts10 = Vec::with_capacity(tokens * 10);
+            let mut inverse10 = Vec::with_capacity(tokens * 10);
+            let mut weights10 = Vec::with_capacity(tokens * 10);
+            for t in 0..tokens {
+                experts10.extend_from_slice(&experts8[t * 8..t * 8 + 8]);
+                inverse10.extend_from_slice(&inverse8[t * 8..t * 8 + 8]);
+                weights10.extend_from_slice(&weights8[t * 8..t * 8 + 8]);
+                experts10.extend([-1, -1]);
+                inverse10.extend([-1, -1]);
+                weights10.extend([0.0, 0.0]);
+            }
+            let to_bytes = |v: &[i32]| v.iter().flat_map(|x| x.to_le_bytes()).collect::<Vec<u8>>();
+            let grouped = gpu.upload_raw(&grouped, &[grouped.len()]).expect("grouped");
+            let inverse8 = gpu
+                .upload_raw(&to_bytes(&inverse8), &[tokens * 8 * 4])
+                .expect("inverse8");
+            let experts8 = gpu
+                .upload_raw(&to_bytes(&experts8), &[tokens * 8 * 4])
+                .expect("experts8");
+            let weights8 = gpu.upload_f32(&weights8, &[tokens * 8]).expect("weights8");
+            let inverse10 = gpu
+                .upload_raw(&to_bytes(&inverse10), &[tokens * 10 * 4])
+                .expect("inverse10");
+            let experts10 = gpu
+                .upload_raw(&to_bytes(&experts10), &[tokens * 10 * 4])
+                .expect("experts10");
+            let weights10 = gpu
+                .upload_f32(&weights10, &[tokens * 10])
+                .expect("weights10");
+            let order8 = gpu
+                .upload_raw(&vec![0u8; tokens * 8 * 8], &[tokens * 8 * 8])
+                .expect("order8");
+            let order10 = gpu
+                .upload_raw(&vec![0u8; tokens * 10 * 8], &[tokens * 10 * 8])
+                .expect("order10");
+            for initial_zero in [false, true] {
+                let seed: Vec<f32> = if initial_zero {
+                    wave(3, tokens * HIDDEN)
+                } else {
+                    vec![0.0; tokens * HIDDEN]
+                };
+                let target8 = gpu.upload_f32(&seed, &[tokens * HIDDEN]).expect("target8");
+                let target10 = gpu.upload_f32(&seed, &[tokens * HIDDEN]).expect("target10");
+                gpu.moe_down_combine_grouped_k8_bf16in(
+                    &grouped,
+                    &inverse8,
+                    &experts8,
+                    &weights8,
+                    &target8,
+                    &order8,
+                    HIDDEN,
+                    grouped_rows,
+                    tokens,
+                    initial_zero,
+                    N_EXP,
+                )
+                .expect("k8 combine");
+                gpu.moe_down_combine_grouped_top10_bf16in(
+                    &grouped,
+                    &inverse10,
+                    &experts10,
+                    &weights10,
+                    &target10,
+                    &order10,
+                    HIDDEN,
+                    grouped_rows,
+                    tokens,
+                    initial_zero,
+                    N_EXP,
+                )
+                .expect("top10 combine");
+                let a = gpu.download_f32(&target8).expect("download8");
+                let b = gpu.download_f32(&target10).expect("download10");
+                assert!(a.iter().any(|v| *v != 0.0));
+                let differing = a
+                    .iter()
+                    .zip(&b)
+                    .filter(|(x, y)| x.to_bits() != y.to_bits())
+                    .count();
+                assert_eq!(
+                    differing, 0,
+                    "k8 combine differs from padded top10 in {differing} cells, tokens={tokens} initial_zero={initial_zero}"
+                );
+            }
         }
     }
 

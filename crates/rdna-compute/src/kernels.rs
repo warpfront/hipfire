@@ -4432,6 +4432,12 @@ pub const MOE_DOWN_COMBINE_GROUPED_K8_SRC: &str =
 pub const MOE_DOWN_COMBINE_GROUPED_TOP10_SRC: &str =
     include_str!("../../../kernels/src/moe_down_combine_grouped_top10.hip");
 
+/// Qwen4 top-8 (A3B live-k) BF16-input grouped combine.  The eight-slot twin
+/// of the source above at identical arithmetic; its own module and source, so
+/// the legacy top-10 source keeps its recorded identity.
+pub const MOE_DOWN_COMBINE_GROUPED_K8_BF16IN_SRC: &str =
+    include_str!("../../../kernels/src/moe_down_combine_grouped_k8_bf16in.hip");
+
 /// S1 slow-link layer-major prefill kernels (panel combine, ownership masks,
 /// cohort counts, sorted-row remap, row merge): a module of their own, so the
 /// legacy top-10 grouped combine source above keeps its recorded identity.
