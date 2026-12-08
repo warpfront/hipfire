@@ -876,8 +876,8 @@ fn plan_compact_entries(
 /// reports where it is, so the run can be inspected or finished by hand instead
 /// of being repeated. The default deletes the temporary file.
 fn rollback_temporary(temporary: &Path) {
-    let keep = std::env::var_os("HIPFIRE_QWEN4_KEEP_TEMP")
-        .is_some_and(|value| !value.is_empty() && value != "0");
+    let keep = hipfire_config::developer_var("HIPFIRE_QWEN4_KEEP_TEMP")
+        .is_ok_and(|value| !value.is_empty() && value != "0");
     if keep {
         let size = fs::metadata(temporary).map_or(0, |meta| meta.len());
         eprintln!(

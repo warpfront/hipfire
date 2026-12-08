@@ -185,7 +185,7 @@ pub struct Spec {
 /// Opt-in NT4 entries on exact gfx1100 (`HIPFIRE_QWEN4_MOE_NT4_GFX1100`), default off: the
 /// route stays on the frozen NT1 entries unless the flag is set, so it can be A/B'd.
 pub fn gfx1100_nt4_enabled() -> bool {
-    std::env::var("HIPFIRE_QWEN4_MOE_NT4_GFX1100")
+    hipfire_config::developer_var("HIPFIRE_QWEN4_MOE_NT4_GFX1100")
         .is_ok_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "on"))
 }
 
